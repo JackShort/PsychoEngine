@@ -1,0 +1,416 @@
+/// Orders the passes of a render graph, and finds those that may run side by side.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 4. Deterministic Sorting & DAG Helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct TexSortKey {
+    first_slot: u32
+    last_slot: u32
+    res_id: u32
+    _pad: u32 = 0u32
+}
+
+priv fn tex_key_le(a: TexSortKey, b: TexSortKey) -> bool {
+    if a.first_slot != b.first_slot { return a.first_slot < b.first_slot }
+    if a.last_slot != b.last_slot { return a.last_slot < b.last_slot }
+    a.res_id <= b.res_id
+}
+
+priv fn sort_tex_keys(mut items: Vec<TexSortKey>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let scratch = Vec.filled<TexSortKey>(n, TexSortKey { first_slot: 0u32, last_slot: 0u32, res_id: 0u32 })
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = std.num.min<u64>(left + width, n)
+            let right = std.num.min<u64>(left + width * 2u64, n)
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if tex_key_le(items[i], items[j]) {
+                    scratch[k] = items[i]; i += 1u64
+                } else {
+                    scratch[k] = items[j]; j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { scratch[k] = items[i]; i += 1u64; k += 1u64 }
+            while j < right { scratch[k] = items[j]; j += 1u64; k += 1u64 }
+            left = right
+        }
+        for p in 0u64..n { items[p] = scratch[p] }
+        width *= 2u64
+    }
+}
+
+@derive(Copy, Eq)
+priv struct BufSortKey {
+    byte_size: u64
+    first_slot: u32
+    last_slot: u32
+    res_id: u32
+    _pad: u32 = 0u32
+}
+
+priv fn buf_key_le(a: BufSortKey, b: BufSortKey) -> bool {
+    // Descending byte_size so largest transient buffers open physical slots first (best-fit!).
+    if a.byte_size != b.byte_size { return a.byte_size > b.byte_size }
+    if a.first_slot != b.first_slot { return a.first_slot < b.first_slot }
+    if a.last_slot != b.last_slot { return a.last_slot < b.last_slot }
+    a.res_id <= b.res_id
+}
+
+priv fn sort_buf_keys(mut items: Vec<BufSortKey>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let scratch = Vec.filled<BufSortKey>(n, BufSortKey { byte_size: 0u64, first_slot: 0u32, last_slot: 0u32, res_id: 0u32 })
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = std.num.min<u64>(left + width, n)
+            let right = std.num.min<u64>(left + width * 2u64, n)
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if buf_key_le(items[i], items[j]) {
+                    scratch[k] = items[i]; i += 1u64
+                } else {
+                    scratch[k] = items[j]; j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { scratch[k] = items[i]; i += 1u64; k += 1u64 }
+            while j < right { scratch[k] = items[j]; j += 1u64; k += 1u64 }
+            left = right
+        }
+        for p in 0u64..n { items[p] = scratch[p] }
+        width *= 2u64
+    }
+}
+
+@inline
+priv fn access_writes(a: RdgAccess) -> bool {
+    a == .Write || a == .ReadWrite
+}
+
+@inline
+priv fn passes_conflict_on_resource(a: RdgAccess, b: RdgAccess) -> bool {
+    // RAW, WAW, or WAR — concurrent reads do NOT conflict!
+    access_writes(a) || access_writes(b)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Async Compute DAG Dependency & Wave Overlap Scheduler
+// ---------------------------------------------------------------------------
+
+/// Analyzes resource RAW/WAW/WAR + explicit dependencies across all passes in `g`
+/// and schedules independent `AsyncCompute` passes concurrently alongside `Graphics` passes.
+pub fn build_async_compute_schedule(g: RdgGraph) -> AsyncComputeSchedule {
+    let n = g.passes.len()
+    let pass_names = Vec.with_capacity<str>(n)
+    let pass_slots = Vec.with_capacity<SpineSlot>(n)
+    let pass_queues = Vec.with_capacity<RdgQueueKind>(n)
+    for i in 0u64..n {
+        let p: view RdgPassNode = g.passes[i]
+        pass_names.push(p.name.clone())
+        pass_slots.push(p.slot)
+        pass_queues.push(p.queue)
+    }
+
+    // Build flattened `n x n` dependency adjacency matrix `adj[u * n + v] == true` for edge u -> v
+    // and `edge_res[u * n + v]` recording the triggering resource ID (or 0xffff_ffff for explicit).
+    let adj = Vec.filled<bool>(n * n, false)
+    let edge_res = Vec.filled<u32>(n * n, 0xffff_ffffu32)
+
+    // 1. Resource hazard edges + FIFO Graphics-queue SpineSlot ordering.
+    //    On real Metal/D3D12/Vulkan hardware, Graphics passes execute in canonical SpineSlot
+    //    order on the graphics queue while independent AsyncCompute passes float into
+    //    concurrent waves alongside Graphics passes whenever no RAW/WAW/WAR dependency exists.
+    for i in 0u64..n {
+        let pi: view RdgPassNode = g.passes[i]
+        for j in (i + 1u64)..n {
+            let pj: view RdgPassNode = g.passes[j]
+            if pi.queue == .Graphics && pj.queue == .Graphics && pi.slot.ordinal() < pj.slot.ordinal() {
+                adj[i * n + j] = true
+            }
+            let found_res = 0xffff_ffffu32
+            for ui in 0u64..pi.uses.len() {
+                let a = pi.uses[ui]
+                for uj in 0u64..pj.uses.len() {
+                    let b = pj.uses[uj]
+                    if a.res_id == b.res_id && passes_conflict_on_resource(a.access, b.access) {
+                        found_res = a.res_id
+                        break
+                    }
+                }
+                if found_res != 0xffff_ffffu32 { break }
+            }
+            if found_res != 0xffff_ffffu32 {
+                adj[i * n + j] = true
+                edge_res[i * n + j] = found_res
+            }
+        }
+    }
+
+    // 2. Explicit ordering dependencies.
+    for j in 0u64..n {
+        let pj: view RdgPassNode = g.passes[j]
+        for k in 0u64..pj.explicit_deps.len() {
+            let u = pj.explicit_deps[k].to_u64()
+            if u < n && u != j {
+                adj[u * n + j] = true
+            }
+        }
+    }
+
+    // 3. Compute transitive reachability so independent async compute passes can safely float
+    //    into concurrent waves without violating ANY indirect dependency.
+    let reach = Vec.filled<bool>(n * n, false)
+    for idx in 0u64..(n * n) { reach[idx] = adj[idx] }
+    for k in 0u64..n {
+        for i in 0u64..n {
+            if !reach[i * n + k] { continue }
+            for j in 0u64..n {
+                if reach[k * n + j] { reach[i * n + j] = true }
+            }
+        }
+    }
+
+    // 4. ASAP wave assignment:
+    //    `wave[v] = max(wave[u] + 1 for all u -> v)`.
+    //    Graphics passes in strictly later SpineSlots preserve causal ordering across their own
+    //    graphics queue when dependent, while independent AsyncCompute passes automatically
+    //    land in the SAME wave as graphics passes they have zero DAG path to!
+    let pass_wave = Vec.filled<u32>(n, 0u32)
+    let max_wave = 0u32
+    for v in 0u64..n {
+        let w = 0u32
+        for u in 0u64..n {
+            if adj[u * n + v] {
+                let cand = pass_wave[u] + 1u32
+                if cand > w { w = cand }
+            }
+        }
+        pass_wave[v] = w
+        if w > max_wave { max_wave = w }
+    }
+
+    // 5. Collect cross-queue synchronization fences (only where producer -> consumer crosses queue).
+    let all_fences = Vec.new<AsyncFenceSync>()
+    let wave_count = if n == 0u64 { 0u64 } else { max_wave.to_u64() + 1u64 }
+    let waves = Vec.with_capacity<AsyncScheduleWave>(wave_count)
+    for wi in 0u64..wave_count {
+        waves.push(AsyncScheduleWave {
+            wave_index: wi.to_u32()
+            slot_span_start: 9u32
+            slot_span_end: 0u32
+            graphics_passes: Vec.new<u32>()
+            async_compute_passes: Vec.new<u32>()
+            transfer_passes: Vec.new<u32>()
+            sync_fences_before: Vec.new<AsyncFenceSync>()
+            graphics_us: 0u64
+            async_compute_us: 0u64
+            overlapped_us: 0u64
+            saved_us: 0u64
+        })
+    }
+
+    for i in 0u64..n {
+        let p: view RdgPassNode = g.passes[i]
+        let wi = pass_wave[i].to_u64()
+        let sl = p.slot.ordinal()
+        if sl < waves[wi].slot_span_start { waves[wi].slot_span_start = sl }
+        if sl > waves[wi].slot_span_end { waves[wi].slot_span_end = sl }
+        match p.queue {
+            .Graphics => {
+                waves[wi].graphics_passes.push(p.id)
+                waves[wi].graphics_us += p.estimated_gpu_us.to_u64()
+            }
+            .AsyncCompute => {
+                waves[wi].async_compute_passes.push(p.id)
+                waves[wi].async_compute_us += p.estimated_gpu_us.to_u64()
+            }
+            .Transfer => {
+                waves[wi].transfer_passes.push(p.id)
+            }
+        }
+    }
+
+    for u in 0u64..n {
+        for v in 0u64..n {
+            if !adj[u * n + v] { continue }
+            let qu = g.passes[u].queue
+            let qv = g.passes[v].queue
+            if qu != qv {
+                let sync = AsyncFenceSync {
+                    producer_pass: u.to_u32()
+                    consumer_pass: v.to_u32()
+                    res_id: edge_res[u * n + v]
+                    from_queue: qu
+                    to_queue: qv
+                }
+                all_fences.push(sync)
+                let wv = pass_wave[v].to_u64()
+                waves[wv].sync_fences_before.push(sync)
+            }
+        }
+    }
+
+    // 6. Verify ZERO DAG dependency hazards exist inside any concurrent wave AND tally overlap stats.
+    let hazard_count = 0u32
+    let overlapping_wave_count = 0u32
+    let overlapped_compute_passes = 0u32
+    let serial_us = 0u64
+    let overlapped_us = 0u64
+
+    for wi in 0u64..wave_count {
+        let wave: view AsyncScheduleWave = waves[wi]
+        let g_us = wave.graphics_us
+        let c_us = wave.async_compute_us
+        let ser = g_us + c_us
+        let ov = if g_us >= c_us { g_us } else { c_us }
+        let saved = ser - ov
+        waves[wi].overlapped_us = ov
+        waves[wi].saved_us = saved
+        serial_us += ser
+        overlapped_us += ov
+        if !waves[wi].graphics_passes.is_empty() && !waves[wi].async_compute_passes.is_empty() {
+            overlapping_wave_count += 1u32
+            overlapped_compute_passes += waves[wi].async_compute_passes.len().to_u32()
+        }
+        // Check every pair in wave `wi` has zero transitive reachability in either direction.
+        for gi in 0u64..waves[wi].graphics_passes.len() {
+            let gp = waves[wi].graphics_passes[gi].to_u64()
+            for ci in 0u64..waves[wi].async_compute_passes.len() {
+                let cp = waves[wi].async_compute_passes[ci].to_u64()
+                if reach[gp * n + cp] || reach[cp * n + gp] {
+                    hazard_count += 1u32
+                }
+            }
+        }
+    }
+
+    AsyncComputeSchedule {
+        pass_count: n.to_u32()
+        pass_names: move pass_names
+        pass_slots: move pass_slots
+        pass_queues: move pass_queues
+        pass_wave: move pass_wave
+        waves: move waves
+        fences: move all_fences
+        overlapping_wave_count
+        overlapped_compute_passes
+        serial_estimated_us: serial_us
+        overlapped_estimated_us: overlapped_us
+        estimated_saved_us: if serial_us > overlapped_us { serial_us - overlapped_us } else { 0u64 }
+        hazard_count
+    }
+}
+
+/// Compares real GPU hardware interval telemetry (`W10B-TIMESTAMPS`, `gpu_timing_intervals.blood`)
+/// between `serialize_passes=true` and `serialize_passes=false`.
+pub fn compare_async_overlap(
+    serialized: GpuIntervalSummary,
+    overlapped: GpuIntervalSummary,
+) -> AsyncOverlapReport {
+    let ser_union = serialized.union_busy_ms
+    let ov_union = overlapped.union_busy_ms
+    let ser_span = serialized.frame_span_ms
+    let ov_span = overlapped.frame_span_ms
+    let ov_sum = overlapped.sum_inclusive_ms
+    let gpu_saved = ser_union - ov_union
+    let span_saved = ser_span - ov_span
+    let overlap_pct = if ov_sum > 1.0e-6f64 && ov_sum > ov_union {
+        ((ov_sum - ov_union) / ov_sum) * 100.0f64
+    } else {
+        0.0f64
+    }
+    let has_hw = overlapped.has_overlap || overlapped.max_concurrency > 1u32 || overlapped.overlap_ratio > 1.01f64
+    let diag = "serialize=true union=${ser_union}ms span=${ser_span}ms (maxConc=${serialized.max_concurrency}) vs serialize=false union=${ov_union}ms span=${ov_span}ms sumIncl=${ov_sum}ms (overlapRatio=${overlapped.overlap_ratio}x, maxConc=${overlapped.max_concurrency}, savedGpuMs=${gpu_saved}ms)"
+    AsyncOverlapReport {
+        serialized_union_ms: ser_union
+        overlapped_union_ms: ov_union
+        serialized_span_ms: ser_span
+        overlapped_span_ms: ov_span
+        overlapped_sum_inclusive_ms: ov_sum
+        gpu_ms_saved: gpu_saved
+        span_ms_saved: span_saved
+        overlap_ratio: overlapped.overlap_ratio
+        overlap_pct
+        serialized_max_concurrency: serialized.max_concurrency
+        overlapped_max_concurrency: overlapped.max_concurrency
+        overlapping_pass_count: overlapped.overlapping_pass_count
+        has_hardware_overlap: has_hw
+        diagnostic: move diag
+    }
+}
+
+pub fn AsyncOverlapReport.to_json(r: AsyncOverlapReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_f64("serializedUnionMs", r.serialized_union_ms)
+    w.field_f64("overlappedUnionMs", r.overlapped_union_ms)
+    w.field_f64("serializedSpanMs", r.serialized_span_ms)
+    w.field_f64("overlappedSpanMs", r.overlapped_span_ms)
+    w.field_f64("overlappedSumInclusiveMs", r.overlapped_sum_inclusive_ms)
+    w.field_f64("gpuMsSaved", r.gpu_ms_saved)
+    w.field_f64("spanMsSaved", r.span_ms_saved)
+    w.field_f64("overlapRatio", r.overlap_ratio)
+    w.field_f64("overlapPct", r.overlap_pct)
+    w.field_u64("serializedMaxConcurrency", r.serialized_max_concurrency.to_u64())
+    w.field_u64("overlappedMaxConcurrency", r.overlapped_max_concurrency.to_u64())
+    w.field_u64("overlappingPassCount", r.overlapping_pass_count.to_u64())
+    w.field_bool("hasHardwareOverlap", r.has_hardware_overlap)
+    w.field_str("diagnostic", r.diagnostic)
+    w.end_object()
+    w.finish()
+}
+
+pub fn AsyncComputeSchedule.to_json(s: AsyncComputeSchedule) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("passCount", s.pass_count.to_u64())
+    w.field_u64("waveCount", s.waves.len())
+    w.field_u64("overlappingWaveCount", s.overlapping_wave_count.to_u64())
+    w.field_u64("overlappedComputePasses", s.overlapped_compute_passes.to_u64())
+    w.field_u64("crossQueueFences", s.fences.len())
+    w.field_u64("serialEstimatedUs", s.serial_estimated_us)
+    w.field_u64("overlappedEstimatedUs", s.overlapped_estimated_us)
+    w.field_u64("estimatedSavedUs", s.estimated_saved_us)
+    w.field_u64("hazardCount", s.hazard_count.to_u64())
+    w.key("waves")
+    w.begin_array()
+    for wi in 0u64..s.waves.len() {
+        let wave: view AsyncScheduleWave = s.waves[wi]
+        w.begin_object()
+        w.field_u64("wave", wave.wave_index.to_u64())
+        w.field_u64("slotStart", wave.slot_span_start.to_u64())
+        w.field_u64("slotEnd", wave.slot_span_end.to_u64())
+        w.field_u64("graphicsUs", wave.graphics_us)
+        w.field_u64("asyncComputeUs", wave.async_compute_us)
+        w.field_u64("overlappedUs", wave.overlapped_us)
+        w.field_u64("savedUs", wave.saved_us)
+        w.key("graphicsPasses"); w.begin_array()
+        for gi in 0u64..wave.graphics_passes.len() {
+            w.str(s.pass_names[wave.graphics_passes[gi].to_u64()])
+        }
+        w.end_array()
+        w.key("asyncComputePasses"); w.begin_array()
+        for ci in 0u64..wave.async_compute_passes.len() {
+            w.str(s.pass_names[wave.async_compute_passes[ci].to_u64()])
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

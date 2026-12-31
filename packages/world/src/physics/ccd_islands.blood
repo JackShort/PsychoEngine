@@ -1,0 +1,461 @@
+/// Which bodies are fast, and the islands of bodies that meet between two ticks.
+namespace world
+
+// ============================================================================
+// Tick-Level Fast-Mover Classification (`ccd.rs::needs_bullet_toi`)
+// ============================================================================
+
+@deterministic
+priv fn ccd_canon(i: u64, j: u64) -> BodyPair {
+    if i < j { BodyPair { a: i, b: j } } else { BodyPair { a: j, b: i } }
+}
+
+@deterministic
+priv fn ccd_pairs_collide(a: Rigid, b: Rigid, pair: BodyPair, excluded: [BodyPair]) -> bool {
+    (a.layer & b.mask) != 0u32
+        && (b.layer & a.mask) != 0u32
+        && (a.group == 0u32 || a.group != b.group)
+        && !pair_is_excluded(excluded, pair.a, pair.b)
+}
+
+@deterministic
+priv fn ccd_angular_reach(entries: [std.Cow<BodyEntry>], r: Rigid) -> f64 {
+    let com = r.com.length()
+    let e: view BodyEntry = entries[r.entry_idx.to_u64()].view()
+    let b: view Body = e.body.view()
+    let bt: view Built = e.built.view()
+    let sr = match b.shape {
+        .Sphere { .. } => 0.0
+        .Mesh { .. } => match bt { .Tree { tree } => tree.radius, _ => 0.0 }
+        _ => shape_angular_radius(b.shape, bt)
+    }
+    sr + com
+}
+
+@deterministic
+priv fn ccd_travel_bound(entries: [std.Cow<BodyEntry>], bodies: [Rigid], r: Rigid, gravity: pe_math.DVec3, dt: f64) -> f64 {
+    if !r.enabled || r.sleeping || (r.kind is .Static) { return 0.0 }
+    let accel = estimated_accel(bodies, r, gravity)
+    let v0 = r.v
+    let v1 = v0.add(accel.scale(dt))
+    let lin = pe_math.f64_max(
+        v0.scale(dt).add(accel.scale(0.5 * dt * dt)).length(),
+        pe_math.f64_max(v0.length() * dt, v1.length() * dt),
+    )
+    let w_accel = if r.is_dynamic() && !dvec3_is_zero(r.torque) { r.inverse.mul_vec3(r.torque) } else { pe_math.DVec3.zero() }
+    let w_max = pe_math.f64_max(r.w.length(), r.w.add(w_accel.scale(dt)).length())
+    let ang = if w_max > 0.0 { w_max * ccd_angular_reach(entries, r) * dt } else { 0.0 }
+    lin + ang
+}
+
+@deterministic
+pub fn needs_bullet_toi(
+    entries: [std.Cow<BodyEntry>],
+    joints: [Joint],
+    links: [LinkItem],
+    excluded: [BodyPair],
+    rules: TickRules,
+    bodies: [Rigid],
+) -> bool {
+    let end = bodies.len() - 1u64
+    let dt = rules.tick_dt
+    let threshold = 0.5 * rules.spec_cfg
+    let any_sensor = false
+    let ccd_idx = Vec.new<u64>()
+    let ccd_bnd = Vec.new<f64>()
+    let fast_non = Vec.new<u64>()
+
+    for i in 0u64..end {
+        let r = bodies[i]
+        if !r.enabled { continue }
+        if r.sensor { any_sensor = true }
+        if r.ccd {
+            let bound = ccd_travel_bound(entries, bodies, r, rules.gravity, dt)
+            if bound > threshold { return true }
+            ccd_idx.push(i)
+            ccd_bnd.push(bound)
+        } else if !(r.kind is .Static) && !r.sleeping {
+            let bound = ccd_travel_bound(entries, bodies, r, rules.gravity, dt)
+            if bound > threshold { fast_non.push(i) }
+        }
+    }
+    if ccd_idx.is_empty() { return false }
+
+    for li in 0u64..links.len() {
+        let lk = links[li]
+        if !bodies[lk.a].enabled || !bodies[lk.b].enabled { continue }
+        if !bodies[lk.a].ccd && !bodies[lk.b].ccd { continue }
+        let motor_travel = match joints[lk.joint_idx].kind {
+            .Hinge { motor_speed, max_torque, .. } => {
+                if max_torque > 0.0f32 && motor_speed != 0.0f32 {
+                    let ra = if bodies[lk.a].ccd { ccd_angular_reach(entries, bodies[lk.a]) } else { 0.0 }
+                    let rb = if bodies[lk.b].ccd { ccd_angular_reach(entries, bodies[lk.b]) } else { 0.0 }
+                    std.f32.abs(motor_speed).to_f64() * pe_math.f64_max(ra, rb) * dt
+                } else { 0.0 }
+            }
+            .Slider { motor_speed, max_force, .. } => {
+                if max_force > 0.0f32 && motor_speed != 0.0f32 { std.f32.abs(motor_speed).to_f64() * dt } else { 0.0 }
+            }
+            _ => 0.0
+        }
+        if motor_travel > threshold { return true }
+    }
+
+    if !fast_non.is_empty() {
+        let ccd_boxes = Vec.with_capacity<Bounds>(ccd_idx.len())
+        for k in 0u64..ccd_idx.len() {
+            let r = bodies[ccd_idx[k]]
+            let acc = estimated_accel(bodies, r, rules.gravity)
+            let d = r.v.scale(dt).add(acc.scale(0.5 * dt * dt))
+            ccd_boxes.push(rigid_swept_bounds(entries, r, d, r.w.scale(dt)).grow(PHYS_MARGIN))
+        }
+        for fi in 0u64..fast_non.len() {
+            let j = fast_non[fi]
+            let rj = bodies[j]
+            let acc = estimated_accel(bodies, rj, rules.gravity)
+            let dj = rj.v.scale(dt).add(acc.scale(0.5 * dt * dt))
+            let bj = rigid_swept_bounds(entries, rj, dj, rj.w.scale(dt)).grow(PHYS_MARGIN)
+            for k in 0u64..ccd_idx.len() {
+                let i = ccd_idx[k]
+                let pair = ccd_canon(i, j)
+                if ccd_boxes[k].intersects(bj) && ccd_pairs_collide(bodies[i], rj, pair, excluded) {
+                    return true
+                }
+            }
+        }
+    }
+
+    if any_sensor {
+        let ccd_boxes = Vec.with_capacity<Bounds>(ccd_idx.len())
+        for k in 0u64..ccd_idx.len() {
+            let r = bodies[ccd_idx[k]]
+            let acc = estimated_accel(bodies, r, rules.gravity)
+            let d = r.v.scale(dt).add(acc.scale(0.5 * dt * dt))
+            ccd_boxes.push(rigid_swept_bounds(entries, r, d, r.w.scale(dt)).grow(PHYS_MARGIN))
+        }
+        for s in 0u64..end {
+            let rs = bodies[s]
+            if !rs.enabled || !rs.sensor { continue }
+            let sbnd = ccd_travel_bound(entries, bodies, rs, rules.gravity, dt)
+            let acc = estimated_accel(bodies, rs, rules.gravity)
+            let ds = rs.v.scale(dt).add(acc.scale(0.5 * dt * dt))
+            let bs = rigid_swept_bounds(entries, rs, ds, rs.w.scale(dt)).grow(PHYS_MARGIN)
+            for k in 0u64..ccd_idx.len() {
+                let i = ccd_idx[k]
+                if i == s || (ccd_bnd[k] <= PHYS_MARGIN && sbnd <= PHYS_MARGIN) { continue }
+                let pair = ccd_canon(i, s)
+                if ccd_boxes[k].intersects(bs) && ccd_pairs_collide(bodies[i], rs, pair, excluded) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Per-Island Box3D CCD Advancement (`ccd.rs::travel_islands`)
+// ============================================================================
+
+@derive(Copy)
+priv struct InitialHit {
+    // Index the immutable broad-phase list for both identity and tie order.
+    ordinal: u64
+    cast: CastHit
+    sensor: bool
+    passthrough: bool
+}
+
+priv struct CcdIsland {
+    members: Vec<u64>
+    links: Vec<u64>
+    init_fraction: f64
+    init_ordinal: u64
+    init_witness: Option<(BodyPair, Feature)>
+    init_passthroughs: Vec<(BodyPair, CastHit, bool)>
+    any_ccd: bool
+}
+
+@derive(Copy)
+priv struct MemberState {
+    index: u64
+    p: pe_math.DVec3
+    q: pe_math.DQuat
+    v: pe_math.DVec3
+    w: pe_math.DVec3
+    inverse: pe_math.DMat3
+    sleeping: bool
+    quiet: u16
+    up: pe_math.DVec3
+}
+
+priv struct IslandDone {
+    members: Vec<MemberState>
+    member_swept: Vec<Bounds>
+    swept_bounds: Bounds
+    observations: Vec<ObsRec>
+    supports: Vec<(u64, u64, f64)>
+}
+
+priv enum IslandOutcome {
+    Done { done: IslandDone }
+    Escalate { pair: BodyPair }
+}
+
+@deterministic
+priv fn ccd_body_moves(r: Rigid) -> bool {
+    r.enabled && !(r.kind is .Static) && ((r.frame is .Some(_)) || (!r.sleeping && (!dvec3_is_zero(r.v) || !dvec3_is_zero(r.w))))
+}
+
+@deterministic
+priv fn ccd_frame_state_at(base_bodies: [Rigid], fi: u64, t: f64) -> FrameState {
+    let f = base_bodies[fi]
+    if t <= 0.0 || !f.enabled || (f.kind is .Static) || f.sleeping {
+        return FrameState { p: f.p, q: f.q, v: f.v, w: f.w }
+    }
+    let p = f.p.add(f.v.scale(t))
+    let (q, w) = if !dvec3_is_zero(f.w) {
+        drift_body_rotation(f.q, f.w, f.moments, f.inertia_orientation, t)
+    } else {
+        (f.q, f.w)
+    }
+    FrameState { p, q, v: f.v, w }
+}
+
+@deterministic
+priv fn ccd_body_at_time(entries: [std.Cow<BodyEntry>], base_bodies: [Rigid], idx: u64, t: f64) -> Result<Rigid, str> {
+    let r = base_bodies[idx].clone_rigid()
+    if t <= 0.0 || !ccd_body_moves(r) { return .Ok(move r) }
+    if r.frame is .Some(fi) && r.is_dynamic() {
+        let f0 = ccd_frame_state_at(base_bodies, fi, 0.0)
+        let f1 = ccd_frame_state_at(base_bodies, fi, t)
+        r.drift_in_frame(entries, FrameStep { from: f0, to: f1 }, t)?
+        return .Ok(move r)
+    }
+    r.drift_free(entries, t)?
+    .Ok(move r)
+}
+
+priv struct NonMemberCache {
+    t: f64
+    ids: Vec<u64>
+    moved: Vec<Rigid>
+}
+
+fn NonMemberCache.new(t: f64) -> NonMemberCache {
+    NonMemberCache { t, ids: Vec.new<u64>(), moved: Vec.new<Rigid>() }
+}
+
+fn NonMemberCache.ensure(mut c: NonMemberCache, entries: [std.Cow<BodyEntry>], base_bodies: [Rigid], idx: u64) -> Result<(), str> {
+    if c.t <= 0.0 || !ccd_body_moves(base_bodies[idx]) { return .Ok(()) }
+    for i in 0u64..c.ids.len() { if c.ids[i] == idx { return .Ok(()) } }
+    let adv = ccd_body_at_time(entries, base_bodies, idx, c.t)?
+    c.ids.push(idx)
+    c.moved.push(move adv)
+    .Ok(())
+}
+
+priv fn NonMemberCache.get(c: NonMemberCache, base_bodies: [Rigid], idx: u64) -> Rigid {
+    if c.t > 0.0 {
+        for i in 0u64..c.ids.len() {
+            if c.ids[i] == idx { return c.moved[i].clone_rigid() }
+        }
+    }
+    base_bodies[idx].clone_rigid()
+}
+
+@deterministic
+priv fn ccd_find_member(members: [u64], idx: u64) -> u64 {
+    let lo = 0u64
+    let hi = members.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if members[mid] < idx { lo = mid + 1u64 }
+        else if members[mid] > idx { hi = mid }
+        else { return mid }
+    }
+    0u64
+}
+
+@deterministic
+priv fn ccd_lookup(
+    idx: u64, island_id: u32, body_island: [u32], members_idx: [u64],
+    local_members: [Rigid], base_bodies: [Rigid], cache: NonMemberCache,
+) -> Rigid {
+    if body_island[idx] == island_id {
+        local_members[ccd_find_member(members_idx, idx)].clone_rigid()
+    } else {
+        cache.get(base_bodies, idx)
+    }
+}
+
+/// A solid cast from a dynamic box into a fixed or kinematic hull cannot
+/// connect two dynamic islands. Delay these costly casts until other solids
+/// establish a time bound. Keep all sensor and inter-island pairs in order.
+@deterministic
+priv fn ccd_late_solid(entries: [std.Cow<BodyEntry>], bodies: [Rigid], pair: BodyPair) -> bool {
+    if pair.b + 1u64 == bodies.len() || bodies[pair.a].sensor || bodies[pair.b].sensor {
+        return false
+    }
+    let moving_a = bodies[pair.a].is_dynamic()
+    if moving_a == bodies[pair.b].is_dynamic() { return false }
+    let moving = if moving_a { pair.a } else { pair.b }
+    let obstacle = if moving_a { pair.b } else { pair.a }
+    let body_entry: view BodyEntry = entries[bodies[moving].entry_idx.to_u64()].view()
+    let body: view Body = body_entry.body.view()
+    if !(body.shape is .Box { .. }) { return false }
+    let other: view BodyEntry = entries[bodies[obstacle].entry_idx.to_u64()].view()
+    let built: view Built = other.built.view()
+    built is .Hulls { .. }
+}
+
+/// Return original ordinals in execution order. An empty vector means
+/// identity. Keep the source list intact for exact-time witness selection.
+@deterministic
+priv fn ccd_schedule(
+    entries: [std.Cow<BodyEntry>], bodies: [Rigid], pairs: [BodyPair],
+) -> (Vec<u64>, u64) {
+    let count = pairs.len()
+    if count < CCD_CAST_PARALLEL_THRESHOLD { return (Vec.new<u64>(), count) }
+    // Leave ordinary broad phases on the original span. Allocate the
+    // permutation only when an eligible cast actually needs deferring.
+    let front = 0u64
+    while front < count && !ccd_late_solid(entries, bodies, pairs[front]) { front += 1u64 }
+    if front == count { return (Vec.new<u64>(), count) }
+    let order = Vec.filled<u64>(count, 0u64)
+    for k in 0u64..front { order[k] = k }
+    let back = count - 1u64
+    order[back] = front
+    let rest = front + 1u64
+    for k in rest..count {
+        if ccd_late_solid(entries, bodies, pairs[k]) {
+            back -= 1u64
+            order[back] = k
+        } else {
+            order[front] = k
+            front += 1u64
+        }
+    }
+    (move order, front)
+}
+
+/// Keep the first hit at a strictly smaller fraction. Use the
+/// original candidate ordinal only on exact equality. The initial ordinal
+/// is zero so a hit at the untouched 1.0 limit still supplies no witness.
+@deterministic
+@inline
+priv fn ccd_precedes(fraction: f64, ordinal: u64, best: f64, first: u64) -> bool {
+    fraction < best || (fraction == best && ordinal < first)
+}
+
+@deterministic
+priv fn ccd_cast_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrain: bool, terrain: Terrain, dt: f64, plane: Option<Plane>, solved: Option<Feature> = .None, limit: f64 = 1.0) -> Option<CastHit> {
+    let ae: view BodyEntry = entries[a.entry_idx.to_u64()].view()
+    let ab: view Body = ae.body.view()
+    let abt: view Built = ae.built.view()
+    if is_terrain {
+        return surface_cast_moving(ab.shape, abt, rigid_motion(a, dt), terrain)
+    }
+    let be: view BodyEntry = entries[b.entry_idx.to_u64()].view()
+    let bb: view Body = be.body.view()
+    let bbt: view Built = be.built.view()
+    let protective = !a.sensor && !b.sensor && (a.is_dynamic() || b.is_dynamic())
+    cast_moving_in(ab.shape, abt, rigid_motion(a, dt), bb.shape, bbt, rigid_motion(b, dt), plane, solved, limit, protective)
+}
+
+@deterministic
+priv fn ccd_patch_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrain: bool, terrain: Terrain, margin: f64, plane: Option<Plane>, witness: Option<Feature>) -> Patch {
+    let ae: view BodyEntry = entries[a.entry_idx.to_u64()].view()
+    let ab: view Body = ae.body.view()
+    let abt: view Built = ae.built.view()
+    if is_terrain {
+        return surface_contacts(ab.shape, abt, a.origin(), a.q, terrain, margin)
+    }
+    let be: view BodyEntry = entries[b.entry_idx.to_u64()].view()
+    let bb: view Body = be.body.view()
+    let bbt: view Built = be.built.view()
+    if witness is .Some(feat) && plane is .None && (abt.has_parts() || bbt.has_parts())
+        && feat.triangle_a == NONE_U32 && feat.triangle == NONE_U32 {
+        return hull_contacts(ab.shape, abt, a.origin(), a.q, bb.shape, bbt, b.origin(), b.q, margin, witness)
+    }
+    pair_contacts_in(ab.shape, abt, a.origin(), a.q, bb.shape, bbt, b.origin(), b.q, margin, plane)
+}
+
+@deterministic
+priv fn ccd_ground_ok(r: Rigid, terrain: Terrain, config: PhysicsConfig) -> bool {
+    (config.plane is .None)
+        && r.enabled && r.terrain_on && !(r.kind is .Static)
+        && !(terrain.form is .Void)
+        && (config.terrain_layer & r.mask) != 0u32
+}
+
+@deterministic
+priv fn drift_island_members(
+    entries: [std.Cow<BodyEntry>], base_bodies: [Rigid], body_island: [u32], island_id: u32,
+    island: CcdIsland, mut local_members: [Rigid], mut member_swept: [Option<Bounds>],
+    t_elapsed: f64, step_dt: f64,
+) -> Result<(), str> {
+    let nm = local_members.len()
+    let any_frame = false
+    for i in 0u64..nm {
+        if local_members[i].frame is .Some(_) { any_frame = true }
+        let r = local_members[i]
+        let m = rigid_motion(r, step_dt)
+        let seg = rigid_swept_bounds(entries, r, m.travel, m.spin).grow(PHYS_MARGIN)
+        member_swept[i] = match member_swept[i] {
+            .Some(old) => .Some(old.union_b(seg))
+            .None => .Some(seg)
+        }
+    }
+    let t_next = t_elapsed + step_dt
+    if !any_frame {
+        for i in 0u64..nm { local_members[i].drift_free(entries, step_dt)? }
+    } else {
+        let before = Vec.with_capacity<FrameState>(nm)
+        for i in 0u64..nm {
+            before.push(FrameState { p: local_members[i].p, q: local_members[i].q, v: local_members[i].v, w: local_members[i].w })
+        }
+        for i in 0u64..nm {
+            if (local_members[i].frame is .None) || !local_members[i].is_dynamic() {
+                local_members[i].drift_free(entries, step_dt)?
+            }
+        }
+        let after = Vec.with_capacity<FrameState>(nm)
+        for i in 0u64..nm {
+            after.push(FrameState { p: local_members[i].p, q: local_members[i].q, v: local_members[i].v, w: local_members[i].w })
+        }
+        for i in 0u64..nm {
+            let .Some(fi) = local_members[i].frame else { continue }
+            if !local_members[i].enabled || !local_members[i].is_dynamic() { continue }
+            let (f0, f1) = if body_island[fi] == island_id {
+                let fl = ccd_find_member(island.members.view_of(), fi)
+                (before[fl], after[fl])
+            } else {
+                (ccd_frame_state_at(base_bodies, fi, t_elapsed), ccd_frame_state_at(base_bodies, fi, t_next))
+            }
+            local_members[i].drift_in_frame(entries, FrameStep { from: f0, to: f1 }, step_dt)?
+        }
+        for i in 0u64..nm {
+            let end_b = rigid_bounds(entries, local_members[i]).grow(PHYS_MARGIN)
+            member_swept[i] = match member_swept[i] {
+                .Some(old) => .Some(old.union_b(end_b))
+                .None => .Some(end_b)
+            }
+        }
+    }
+    .Ok(())
+}
+
+@deterministic
+priv fn dedup_body_pairs(mut xs: Vec<BodyPair>) {
+    if xs.len() <= 1u64 { return }
+    sort_body_pairs(mut xs)
+    let w = 1u64
+    for r in 1u64..xs.len() {
+        if xs[r].a != xs[w - 1u64].a || xs[r].b != xs[w - 1u64].b {
+            xs[w] = xs[r]
+            w += 1u64
+        }
+    }
+    xs.truncate(w)
+}

@@ -1,0 +1,344 @@
+/// How the resolve shader of the G-buffer stores a surface, and the entry point of every bin.
+namespace pe_render
+
+/// Stores a surface in the G-buffer, and the entry point of every material bin.
+priv const VIS_GBUF_BINS_WGSL: str = r#"fn df_store_gbuf_full(
+    px: u32, py: u32,
+    base: vec3f, metal: f32,
+    n: vec3f, gn: vec3f, spec_rough: f32, base_rough: f32,
+    emission: vec3f, ao: f32,
+    flags_in: u32, wetness: f32,
+    coat: DfCoatInfo,
+    ext_in: vec4u, has_ext: bool,
+) {
+    let coord = vec2<i32>(i32(px), i32(py));
+    let wet_u8 = u32(round(sat(wetness) * 255.0));
+    var flags = flags_in;
+    // When uncoated, `normal_rough.w` carries un-widened `base_rough` so SSR (`motion.w`)
+    // and debug mode 15 match `main.wgsl` 1:1 without losing `spec_rough` AA!
+    var nr_w = clamp(base_rough, 0.04, 1.0);
+    var extra_z = wet_u8;
+    var extra_w = 0u;
+    if (coat.has_coat) {
+        flags |= DF_GBUF_HAS_COAT;
+        nr_w = coat.coat_w;
+        extra_z = wet_u8 | ((coat.coat_r_u8 & 255u) << 8u);
+        extra_w = (coat.coat_ior_u8 & 255u) | ((coat.coat_n_scale_u8 & 255u) << 8u);
+    }
+    if (has_ext) {
+        flags |= DF_GBUF_HAS_EXT;
+        let eidx = py * max(cfg.dims.x, 1u) + px;
+        if (eidx < arrayLength(&gbuf_ext_out)) {
+            gbuf_ext_out[eidx] = ext_in;
+        }
+    }
+    textureStore(gbuf_albedo_metal_out, coord, vec4f(base, metal));
+    textureStore(gbuf_normal_rough_out, coord, vec4f(oct_encode(n), spec_rough, nr_w));
+    textureStore(gbuf_emissive_ao_out, coord, vec4f(emission, ao));
+    textureStore(gbuf_extra_out, coord, vec4u(pack_oct2x8(gn), flags & 0xffffu, extra_z, extra_w));
+}
+
+// Bin 0: SimpleOpaque (zero clearcoat/irid/SSS/hair VGPRs; still handles POM + decals + aniso + lightmap!)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_simple_opaque(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[0u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[8u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot, false);
+    let no_coat = DfCoatInfo(false, 0.0, 0u, 85u, 255u, 0u);
+    let has_aniso = d.aniso_axis.w > 0.004;
+    let has_pom_sh = d.pom_shadow < 0.996;
+    let has_ext = has_aniso || has_pom_sh;
+    var ext = vec4u(0u);
+    if (has_ext) {
+        let pom_u8 = u32(round(sat(d.pom_shadow) * 255.0));
+        let ef = select(0u, DF_EXT_ANISO, has_aniso);
+        let w3 = select(0u, pack_oct2x8(d.aniso_axis.xyz) | (u32(round(sat(d.aniso_axis.w) * 255.0)) << 16u), has_aniso);
+        ext = vec4u((pom_u8 << 16u) | (ef << 24u), 0u, 0u, w3);
+    }
+    df_store_gbuf_full(px, py, d.base, d.metal, d.n, d.gn, d.spec_rough, d.rough, d.emission, d.ao, d.flags, d.wetness, no_coat, ext, has_ext);
+}
+
+// Bin 1: AnisoCoat (clearcoat with `coat_n` + `coat_tint` in `gbuf_ext` + anisotropic GGX!)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_aniso_coat(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[1u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[9u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot, false);
+    let coat = df_extract_coat(d, mslot);
+    let aniso = df_extract_aniso(d, mslot);
+    let has_aniso = aniso.w > 0.004;
+    let has_tint = (coat.coat_tint_w & 0x8000u) != 0u;
+    let has_pom_sh = d.pom_shadow < 0.996;
+    let has_ext = has_aniso || has_tint || has_pom_sh;
+    var ext = vec4u(0u);
+    if (has_ext) {
+        let pom_u8 = u32(round(sat(d.pom_shadow) * 255.0));
+        let ef = select(0u, DF_EXT_ANISO, has_aniso);
+        let w0 = (coat.coat_tint_w & 0xffffu) | (pom_u8 << 16u) | (ef << 24u);
+        let w3 = select(0u, pack_oct2x8(aniso.xyz) | (u32(round(sat(aniso.w) * 255.0)) << 16u), has_aniso);
+        ext = vec4u(w0, 0u, 0u, w3);
+    }
+    df_store_gbuf_full(px, py, d.base, d.metal, d.n, d.gn, d.spec_rough, d.rough, d.emission, d.ao, d.flags, d.wetness, coat, ext, has_ext);
+}
+
+// Bin 2: Subsurface (Burley SSS skin + pores + `SHADE_SKIN_MAPS` + curvature + thickness!)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_subsurface(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[2u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[10u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot, false);
+    let pores = df_skin_pores(d.uv, d.dx, d.dy, d.ds, d.dt);
+    let n_skin = df_cotangent_model(d.n, pores.xy, d.dx, d.dy, d.ds, d.dt, d.tangent);
+    var cavity = pores.z;
+    let relief_w = pores.w;
+    var skin_reach = 1.0;
+    if ((d.primary_slot < DF_MATERIAL_COUNT) && ((f.shading.x & DF_SHADE_SKIN_MAPS) != 0u)) {
+        let link = df_relief_link(d.primary_slot);
+        let rel1 = link.x & 0xffffu;
+        if ((rel1 > 0u) && ((rel1 - 1u) < DF_MATERIAL_COUNT)) {
+            let held = df_baked_res(rel1 - 1u, d.uv, max(length(d.ds), length(d.dt)));
+            skin_reach = held.base.b;
+            cavity *= held.metal;
+        }
+    }
+    var layer_w = select(0.75, d.layer.weight, d.layer.family == 3u);
+    var layer_r = select(1.0, d.layer.rough, d.layer.family == 3u);
+    var layer_f0 = select(0.032, d.layer.reflectance, d.layer.family == 3u);
+    if (d.layer.family != 3u) {
+        let scnt = min(materials[mslot].header.z, 8u);
+        for (var s = 0u; s < scnt; s++) {
+            let sl = materials[mslot].slabs[s];
+            if (sl.info.x == 2u) {
+                layer_w = clamp(sl.b.x * 80.0, 0.25, 1.0);
+                layer_f0 = clamp(sl.c.y, 0.02, 0.12);
+                layer_r = 1.0;
+                break;
+            }
+        }
+    }
+    let skin_level = clamp(u32(round(max(1.0, round(layer_w * skin_reach * 7.0)))), 1u, 7u);
+    let skin_f0 = mix(0.039 + 0.039 * d.wetness, layer_f0, layer_w);
+    let refl_k = sat(cavity * layer_r);
+    let curve = sqrt((dot(d.bend_x, d.bend_x) + dot(d.bend_y, d.bend_y)) / max(1e-12, dot(d.dx, d.dx) + dot(d.dy, d.dy)));
+    let depth_u8 = select(0u, u32(round(d.vcol_a * 255.0)), d.layer.family == 3u);
+    let spec_rough = df_lobe_rough(d.rough, 2.0 * d.spec_var, relief_w);
+    let pom_u8 = u32(round(sat(d.pom_shadow) * 255.0));
+    var ef = DF_EXT_FLESH;
+    if ((d.inst_tag & 1u) == 1u) { ef |= DF_EXT_ENTITY_ODD; }
+    let w0 = (pom_u8 << 16u) | (ef << 24u);
+    let w1 = u32(round(sat(d.rough) * 255.0)) << 24u;
+    let f0_u5 = u32(round(sat(skin_f0 / 0.25) * 31.0)) & 31u;
+    let rk_u8 = u32(round(refl_k * 255.0)) & 255u;
+    let cv_u8 = u32(round(sat(curve / 32.0) * 255.0)) & 255u;
+    let w3 = (skin_level & 7u) | (f0_u5 << 3u) | (rk_u8 << 8u) | (cv_u8 << 16u) | ((depth_u8 & 255u) << 24u);
+    let no_coat = DfCoatInfo(false, 0.0, 0u, 85u, 255u, 0u);
+    df_store_gbuf_full(px, py, d.base, d.metal, n_skin, d.gn, spec_rough, d.rough, d.emission, d.ao, d.flags, d.wetness, no_coat, vec4u(w0, w1, 0u, w3), true);
+}
+
+// Bin 3: ThinFilmFuzz (Belcour-Barla thin-film iridescence + Charlie sheen + legacy fabric — ZERO aliasing!)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_thin_film_fuzz(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[3u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[11u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot, false);
+    let irid = df_extract_irid(d, mslot);
+    let sheen = df_extract_sheen(d, mslot);
+    let is_fab = d.layer.family == 5u;
+    var flags = d.flags;
+    var ef = 0u;
+    if (irid.x != 0u) { flags |= DF_GBUF_HAS_IRID; ef |= DF_EXT_HAS_IRID; }
+    if (sheen.x != 0u) { ef |= DF_EXT_SHEEN; }
+    if (is_fab) { ef |= DF_EXT_LEGACY_FABRIC; }
+    let has_ext = (ef != 0u) || (d.pom_shadow < 0.996);
+    var ext = vec4u(0u);
+    if (has_ext) {
+        let pom_u8 = u32(round(sat(d.pom_shadow) * 255.0));
+        let w0 = (pom_u8 << 16u) | (ef << 24u);
+        let w3 = select(0u, (u32(round(sat(d.layer.weight) * 255.0)) & 255u) | ((u32(round(sat(d.layer.rough) * 255.0)) & 255u) << 8u), is_fab);
+        ext = vec4u(w0, irid.y, sheen.y, w3);
+    }
+    let no_coat = DfCoatInfo(false, 0.0, 0u, 85u, 255u, 0u);
+    df_store_gbuf_full(px, py, d.base, d.metal, d.n, d.gn, d.spec_rough, d.rough, d.emission, d.ao, flags, d.wetness, no_coat, ext, has_ext);
+}
+
+// Bin 4: MultiLayerComplex (Simultaneous ClearCoat + Iridescence + Sheen + Aniso/Skin/Hair/Eye/Fabric — ZERO aliasing!)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_multi_layer_complex(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[4u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[12u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot, true);
+    let coat = df_extract_coat(d, mslot);
+    let irid = df_extract_irid(d, mslot);
+    let sheen = df_extract_sheen(d, mslot);
+    let aniso = df_extract_aniso(d, mslot);
+
+    var n_out = d.n;
+    var spec_rough = d.spec_rough;
+    var flags = d.flags;
+    var ef = 0u;
+    if (irid.x != 0u) { flags |= DF_GBUF_HAS_IRID; ef |= DF_EXT_HAS_IRID; }
+    if (sheen.x != 0u) { ef |= DF_EXT_SHEEN; }
+    var aux_u8 = 0u;
+    var w3 = 0u;
+
+    if (d.layer.family == 3u) {
+        let pores = df_skin_pores(d.uv, d.dx, d.dy, d.ds, d.dt);
+        n_out = df_cotangent_model(d.n, pores.xy, d.dx, d.dy, d.ds, d.dt, d.tangent);
+        var cavity = pores.z;
+        var skin_reach = 1.0;
+        if ((d.primary_slot < DF_MATERIAL_COUNT) && ((f.shading.x & DF_SHADE_SKIN_MAPS) != 0u)) {
+            let link = df_relief_link(d.primary_slot);
+            let rel1 = link.x & 0xffffu;
+            if ((rel1 > 0u) && ((rel1 - 1u) < DF_MATERIAL_COUNT)) {
+                let held = df_baked_res(rel1 - 1u, d.uv, max(length(d.ds), length(d.dt)));
+                skin_reach = held.base.b;
+                cavity *= held.metal;
+            }
+        }
+        spec_rough = df_lobe_rough(d.rough, 2.0 * d.spec_var, pores.w);
+        let skin_level = clamp(u32(round(max(1.0, round(d.layer.weight * skin_reach * 7.0)))), 1u, 7u);
+        let skin_f0 = mix(0.039 + 0.039 * d.wetness, d.layer.reflectance, d.layer.weight);
+        let refl_k = sat(cavity * d.layer.rough);
+        let curve = sqrt((dot(d.bend_x, d.bend_x) + dot(d.bend_y, d.bend_y)) / max(1e-12, dot(d.dx, d.dx) + dot(d.dy, d.dy)));
+        let depth_u8 = u32(round(d.vcol_a * 255.0)) & 255u;
+        ef |= DF_EXT_FLESH;
+        if ((d.inst_tag & 1u) == 1u) { ef |= DF_EXT_ENTITY_ODD; }
+        aux_u8 = u32(round(sat(d.rough) * 255.0)) & 255u;
+        w3 = (skin_level & 7u) | ((u32(round(sat(skin_f0 / 0.25) * 31.0)) & 31u) << 3u)
+            | ((u32(round(refl_k * 255.0)) & 255u) << 8u)
+            | ((u32(round(sat(curve / 32.0) * 255.0)) & 255u) << 16u) | (depth_u8 << 24u);
+    } else if (d.layer.family == 4u) {
+        let stored = df_fibre_flow_world(d.gn, d.vcol_a);
+        let strand = df_fibre_axis(d.n, d.gn, stored, d.dx, d.dy, d.ds, d.dt);
+        let dense = sat((d.veil - d.dye_w) / max(0.02, min(d.dye_w, 1.0 - d.dye_w)));
+        let thin = select(sat(0.2 + 0.8 * max(1.0 - dense * dense * (3.0 - 2.0 * dense), sq(1.0 - sat(dot(d.gn, d.V))))), 0.55, d.dye_w < 0.0);
+        ef |= DF_EXT_HAIR;
+        aux_u8 = u32(round(sat(d.layer.reflectance / 0.25) * 255.0)) & 255u;
+        w3 = pack_oct2x8(strand) | ((u32(round(sat(d.layer.weight) * 63.0)) & 63u) << 16u)
+            | ((u32(round(sat(d.layer.rough) * 63.0)) & 63u) << 22u) | ((u32(round(sat(thin) * 15.0)) & 15u) << 28u);
+    } else if (d.layer.family == 5u) {
+        ef |= DF_EXT_LEGACY_FABRIC;
+        w3 = (u32(round(sat(d.layer.weight) * 255.0)) & 255u) | ((u32(round(sat(d.layer.rough) * 255.0)) & 255u) << 8u);
+    } else if (aniso.w > 0.004) {
+        ef |= DF_EXT_ANISO;
+        w3 = pack_oct2x8(aniso.xyz) | ((u32(round(sat(aniso.w) * 255.0)) & 255u) << 16u);
+    }
+    if (d.detail_cornea > 0.0) {
+        ef |= DF_EXT_EYE;
+        aux_u8 = u32(round(sat(d.detail_iris) * 255.0)) & 255u;
+    }
+
+    let has_tint = (coat.coat_tint_w & 0x8000u) != 0u;
+    let has_ext = (ef != 0u) || has_tint || (d.pom_shadow < 0.996);
+    var ext = vec4u(0u);
+    if (has_ext) {
+        let pom_u8 = u32(round(sat(d.pom_shadow) * 255.0));
+        let w0 = (coat.coat_tint_w & 0xffffu) | (pom_u8 << 16u) | (ef << 24u);
+        let w1 = (irid.y & 0xffffffu) | ((aux_u8 & 255u) << 24u);
+        ext = vec4u(w0, w1, sheen.y, w3);
+    }
+    df_store_gbuf_full(px, py, d.base, d.metal, n_out, d.gn, spec_rough, d.rough, d.emission, d.ao, flags, d.wetness, coat, ext, has_ext);
+}
+
+// Bin 5: HairEye (Marschner Hair `family == 4u` / Substrate Hair + Eye cornea/iris `family == 7u` / Substrate Eye!)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_hair_eye(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[5u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[13u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot, true);
+    var coat = df_extract_coat(d, mslot);
+
+    var is_hair = d.layer.family == 4u;
+    var is_eye = (d.layer.family == 7u) || (d.detail_cornea > 0.0);
+    var hair_w = select(0.85, d.layer.weight, is_hair);
+    var hair_r = select(0.32, d.layer.rough, is_hair);
+    var hair_f0 = select(0.046, d.layer.reflectance, is_hair);
+    var detail_iris = d.detail_iris;
+
+    if (!is_hair && !is_eye) {
+        let scnt = min(materials[mslot].header.z, 8u);
+        for (var s = 0u; s < scnt; s++) {
+            let sl = materials[mslot].slabs[s];
+            if (sl.info.x == 6u) {
+                is_hair = true;
+                hair_r = sat(sl.a.w);
+                hair_f0 = clamp(sl.b.y, 0.02, 0.25);
+                hair_w = 1.0;
+                break;
+            }
+            if (sl.info.x == 7u) {
+                is_eye = true;
+                detail_iris = 1.0;
+                let cr = df_lobe_rough(0.02, 2.0 * d.geom_var, 0.0);
+                coat = DfCoatInfo(true, 1.0, u32(round(sat(cr) * 255.0)), df_f0_to_ior_u8(0.028), 0u, 0u);
+                break;
+            }
+        }
+    }
+
+    var ef = 0u;
+    var aux_u8 = 0u;
+    var w3 = 0u;
+    if (is_hair) {
+        let stored = select(vec3f(0.0), df_fibre_flow_world(d.gn, d.vcol_a), d.layer.family == 4u);
+        let strand = df_fibre_axis(d.n, d.gn, stored, d.dx, d.dy, d.ds, d.dt);
+        let dense = sat((d.veil - d.dye_w) / max(0.02, min(d.dye_w, 1.0 - d.dye_w)));
+        let thin = select(sat(0.2 + 0.8 * max(1.0 - dense * dense * (3.0 - 2.0 * dense), sq(1.0 - sat(dot(d.gn, d.V))))), 0.55, d.dye_w < 0.0);
+        ef |= DF_EXT_HAIR;
+        aux_u8 = u32(round(sat(hair_f0 / 0.25) * 255.0)) & 255u;
+        w3 = pack_oct2x8(strand) | ((u32(round(sat(hair_w) * 63.0)) & 63u) << 16u)
+            | ((u32(round(sat(hair_r) * 63.0)) & 63u) << 22u) | ((u32(round(sat(thin) * 15.0)) & 15u) << 28u);
+    } else if (is_eye) {
+        ef |= DF_EXT_EYE;
+        aux_u8 = u32(round(sat(detail_iris) * 255.0)) & 255u;
+    }
+
+    let has_ext = (ef != 0u) || (d.pom_shadow < 0.996);
+    var ext = vec4u(0u);
+    if (has_ext) {
+        let pom_u8 = u32(round(sat(d.pom_shadow) * 255.0));
+        let w0 = (coat.coat_tint_w & 0xffffu) | (pom_u8 << 16u) | (ef << 24u);
+        let w1 = (aux_u8 & 255u) << 24u;
+        ext = vec4u(w0, w1, 0u, w3);
+    }
+    df_store_gbuf_full(px, py, d.base, d.metal, d.n, d.gn, d.spec_rough, d.rough, d.emission, d.ao, d.flags, d.wetness, coat, ext, has_ext);
+}
+
+// Bin 6: EmissiveOnly (marks pixel unlit so Stage B skips all shadow/lamp/DDGI evaluation!)
+@compute @workgroup_size(64, 1, 1)
+fn vis_gbuf_resolve_emissive_only(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[6u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[14u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let d = df_decode_model_pixel(px, py, mslot, false);
+    let em = select(d.emission, max(materials[mslot].slabs[0u].a.xyz, d.base), all(d.emission <= vec3f(0.0)));
+    let no_coat = DfCoatInfo(false, 0.0, 0u, 85u, 255u, 0u);
+    df_store_gbuf_full(px, py, d.base, 0.0, d.n, d.gn, 1.0, 1.0, em, 1.0, d.flags | DF_GBUF_UNLIT, 0.0, no_coat, vec4u(0u), false);
+}"#

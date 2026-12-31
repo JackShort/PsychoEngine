@@ -1,0 +1,441 @@
+/// Solves one large island of bodies on several threads.
+namespace world
+
+priv fn solve_large_island(
+    w_config: PhysicsConfig,
+    entries: [std.Cow<BodyEntry>],
+    terrain: Terrain,
+    gravity: pe_math.DVec3,
+    water_y: f64,
+    substeps: u64,
+    bias_iters: u64,
+    joint_passes: JointPasses,
+    h: f64,
+    tick_dt: f64,
+    links: [LinkItem],
+    mut bodies: [Rigid],
+    frames: FramePaths,
+    mut impulses_push: [pe_math.DVec3],
+    mut impulses_twist: [pe_math.DVec3],
+    mut peak_push: [f64],
+    mut peak_twist: [f64],
+    patches: [WitnessedPatch],
+    touches: [TouchItem],
+    cached_manifolds: [std.Cow<CachedManifold>],
+    slot: [u32],
+    island_bodies: [u32],
+    island_touches: [u32],
+    island_links: [u32],
+    isl: IslandRange,
+    mut non_active: [u32],
+    mut touch_obs: [Option<ObsRec>],
+    mut exported_manifolds: [Option<std.Cow<CachedManifold>>],
+    mut shared_supports: Vec<SupportMark>,
+) -> Result<(), str> {
+    let inv_h = 1.0 / h
+    let hertz = w_config.contact_hertz.to_f64()
+    let damping_ratio = w_config.contact_damping_ratio.to_f64()
+    let contact_speed = w_config.contact_speed.to_f64()
+
+    let dc = isl.b_hi - isl.b_lo
+    let tc = isl.t_hi - isl.t_lo
+    let lc = isl.l_hi - isl.l_lo
+
+    let moving = Vec.with_capacity<SolverBody>(dc + 16u64)
+    for k in isl.b_lo..isl.b_hi {
+        let bi = island_bodies[k].to_u64()
+        moving.push(bodies[bi].to_solver_body(bi))
+    }
+
+    let touch_pairs = Vec.with_capacity<LocalPair>(tc)
+    let touch_ids = Vec.with_capacity<u32>(tc)
+    let any_restitution = false
+    for k in isl.t_lo..isl.t_hi {
+        let t_idx = island_touches[k]
+        touch_ids.push(t_idx)
+        let pair = patches[touches[t_idx.to_u64()].patch_idx.to_u64()].pair
+        if bodies[pair.a].restitution > 0.0f32 || bodies[pair.b].restitution > 0.0f32 { any_restitution = true }
+        let la = large_resolve_local(bodies, slot, pair.a, mut moving, mut non_active)
+        let lb = large_resolve_local(bodies, slot, pair.b, mut moving, mut non_active)
+        touch_pairs.push(LocalPair { a: la, b: lb })
+    }
+
+    let joint_states = Vec.with_capacity<JointState>(lc)
+    let joint_pairs = Vec.with_capacity<LocalPair>(lc)
+    for k in isl.l_lo..isl.l_hi {
+        let l_idx = island_links[k]
+        let lk = links[l_idx.to_u64()]
+        let la = large_resolve_local(bodies, slot, lk.a, mut moving, mut non_active)
+        let lb = large_resolve_local(bodies, slot, lk.b, mut moving, mut non_active)
+        let lp = LocalPair { a: la, b: lb }
+        joint_states.push(JointState.from_impulses(lp, l_idx, impulses_push[l_idx.to_u64()], impulses_twist[l_idx.to_u64()]))
+        joint_pairs.push(lp)
+    }
+
+    let nm = moving.len()
+    // Reset only the non-active slots touched by this island (O(island) instead of O(world))!
+    for i in dc..nm {
+        non_active[moving[i].global.to_u64()] = NONE_U32
+    }
+    let contacts = Vec.with_capacity<ContactConstraint>(tc)
+    prepare_large_contacts(
+        tc, touch_ids.view_of(), touches, patches, touch_pairs.view_of(),
+        bodies, moving.view_of(), cached_manifolds, hertz, damping_ratio, contact_speed, h, mut contacts,
+    )
+
+    let is_dyn = Vec.with_capacity<bool>(nm)
+    for i in 0u64..nm { is_dyn.push(moving[i].dynamic) }
+
+    let has_loops = lc >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD && count_joint_loops(joint_pairs.view_of(), moving.view_of()) > 0u64
+    let is_trees = !has_loops
+    let most = if is_trees && tc == 0u64 { 1000000000u64 } else { LARGE_JOINT_ISLAND_GRAPH_THRESHOLD }
+    let assem_opt = divide_assemblies(joint_states.view_of(), moving.view_of(), most)
+    let use_colored_joints = assem_opt is .None
+    let assemblies = match assem_opt { .Some(a) => move a, .None => Vec.new<JointAssembly>() }
+    let na = assemblies.len()
+    let free = tc == 0u64
+    if !use_colored_joints { joint_states.clear() }
+
+    let cg = ColorGraph.new()
+    if use_colored_joints {
+        cg.build(is_dyn.view_of(), touch_pairs.view_of(), joint_pairs.view_of())
+    } else {
+        cg.build_contacts_only(is_dyn.view_of(), touch_pairs.view_of())
+    }
+    // Verify sealed Venom `ColorGraphProof` certifying disjoint dynamic bodies per color!
+    let _proof = cg.contacts.build_body_proof(is_dyn.view_of(), touch_pairs.view_of())
+
+    let active_c_colors = cg.contacts.active_colors
+    let wide_batches = Vec.with_capacity<WideColorBatch>(active_c_colors)
+    for c in 0u64..active_c_colors {
+        let wb = WideColorBatch.new()
+        let (lo, hi) = cg.contacts.bucket_range(c)
+        wb.pack(cg.contacts.order.view_of()[lo..hi], contacts.view_of(), moving.view_of())
+        wide_batches.push(move wb)
+    }
+    let (ov_c_lo, ov_c_hi) = cg.contacts.bucket_range(OVERFLOW_COLOR)
+
+    let active_j_colors: u64 = if use_colored_joints { cg.joints.active_colors } else { 0u64 }
+    let joint_batches = Vec.with_capacity<JointColorBatch>(active_j_colors)
+    for _ in 0u64..active_j_colors { joint_batches.push(JointColorBatch.new(true)) }
+    let joint_overflow = JointColorBatch.new(false)
+    let (ov_j_lo, ov_j_hi) = cg.joints.bucket_range(OVERFLOW_COLOR)
+    let colored_ws = JointWorkspace.new()
+    let threads = std.sync.SimPool.configured_threads()
+    let par_assemblies = na >= 2u64 && threads > 1u64 && (na >= 4u64 || lc >= 12u64)
+    let assem_chunk = if par_assemblies {
+        let c_raw = (na + threads * 2u64 - 1u64) / (threads * 2u64)
+        if c_raw < 1u64 { 1u64 } else { c_raw }
+    } else {
+        1u64
+    }
+
+    // A rider also turns when it has no spin of its own, so all touching points are renewed
+    let has_frame = false
+    for i in 0u64..dc {
+        if bodies[moving[i].global.to_u64()].frame is .Some(_) { has_frame = true; break }
+    }
+
+    for s in 0u64..substeps {
+        // 1. Kick dynamic bodies
+        for i in 0u64..dc {
+            if moving[i].sleeping && !moving[i].woken { continue }
+            let g = moving[i].global.to_u64()
+            bodies[g].kick_solver_body_in(entries, mut moving[i], gravity, terrain, water_y, frames.at(bodies[g].frame, s), h)?
+        }
+
+        // 2. Build joint rows & warm-start
+        let has_joint_rows = false
+        if use_colored_joints {
+            for c in 0u64..active_j_colors {
+                let (lo, hi) = cg.joints.bucket_range(c)
+                joint_batches[c].build(
+                    cg.joints.order.view_of()[lo..hi], w_config.joints.view_of(), links,
+                    mut joint_states.slice_mut(0u64, lc), moving.view_of(), h, tick_dt, s == 0u64,
+                )
+            }
+            if ov_j_hi > ov_j_lo {
+                joint_overflow.build(
+                    cg.joints.order.view_of()[ov_j_lo..ov_j_hi], w_config.joints.view_of(), links,
+                    mut joint_states.slice_mut(0u64, lc), moving.view_of(), h, tick_dt, s == 0u64,
+                )
+            } else {
+                joint_overflow.clear()
+            }
+            colored_ws.begin(moving.view_of())
+            for c in 0u64..active_j_colors {
+                joint_batches[c].warm_start(mut moving.slice_mut(0u64, nm))
+                if joint_batches[c].active > 0u64 { has_joint_rows = true }
+            }
+            joint_overflow.warm_start(mut moving.slice_mut(0u64, nm))
+            if joint_overflow.active > 0u64 { has_joint_rows = true }
+        } else if na == 1u64 {
+            build_single_assembly_rows(mut assemblies[0u64], moving.view_of(), w_config.joints.view_of(), links, h, tick_dt, s == 0u64)
+            warm_start_joint_rows(assemblies[0u64].ws.rows.view_of(), mut moving.slice_mut(0u64, nm))
+            has_joint_rows = !assemblies[0u64].ws.rows.is_empty()
+        } else if na > 1u64 {
+            if par_assemblies {
+                let mov_ro = moving.view_of()
+                let joints_ro = w_config.joints.view_of()
+                let asl = assemblies.slice_mut(0u64, na)
+                std.sync.SimPool.par_chunks_mut(mut asl, assem_chunk, |_ci, mut chunk| {
+                    for k in 0u64..chunk.len() {
+                        assembly_begin_substep(mut chunk[k], mov_ro, joints_ro, links, h, tick_dt, s == 0u64)
+                    }
+                })
+                for ai in 0u64..na {
+                    assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
+                    if !assemblies[ai].ws.rows.is_empty() { has_joint_rows = true }
+                }
+            } else {
+                for ai in 0u64..na {
+                    assembly_begin_substep(mut assemblies[ai], moving.view_of(), w_config.joints.view_of(), links, h, tick_dt, s == 0u64)
+                    assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
+                    if !assemblies[ai].ws.rows.is_empty() { has_joint_rows = true }
+                }
+            }
+        }
+
+        // Warm-start contacts via wide color batches
+        for c in 0u64..active_c_colors {
+            wide_batches[c].warm_start(mut contacts.slice_mut(0u64, tc), mut moving.slice_mut(0u64, nm), 1.0)
+        }
+        for oi in ov_c_lo..ov_c_hi {
+            let idx = cg.contacts.order[oi].to_u64()
+            let p = contacts[idx].pair
+            contacts[idx].warm_start_at(mut moving.slice_mut(0u64, nm), p.a.to_u64(), p.b.to_u64(), 1.0)
+        }
+
+        // 3. Bias solve
+        if !has_joint_rows {
+            for _ in 0u64..bias_iters {
+                solve_wide_batches_bias(mut wide_batches.slice_mut(0u64, active_c_colors), cg.contacts.order.view_of(), ov_c_lo, ov_c_hi, mut contacts.slice_mut(0u64, tc), mut moving.slice_mut(0u64, nm), inv_h)
+            }
+        } else if !use_colored_joints {
+            for pass in 0u64..bias_iters {
+                if na == 1u64 {
+                    assemblies[0u64].ws.solve_there(mut moving.slice_mut(0u64, nm), inv_h, free)
+                } else if par_assemblies {
+                    let mov_ro = moving.view_of()
+                    let asl = assemblies.slice_mut(0u64, na)
+                    std.sync.SimPool.par_chunks_mut(mut asl, assem_chunk, |_ci, mut chunk| {
+                        for k in 0u64..chunk.len() {
+                            assembly_solve_there_step(mut chunk[k], mov_ro, inv_h, free)
+                        }
+                    })
+                    for ai in 0u64..na { assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm)) }
+                } else {
+                    for ai in 0u64..na {
+                        assembly_solve_there_step(mut assemblies[ai], moving.view_of(), inv_h, free)
+                        assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
+                    }
+                }
+                solve_wide_batches_bias(mut wide_batches.slice_mut(0u64, active_c_colors), cg.contacts.order.view_of(), ov_c_lo, ov_c_hi, mut contacts.slice_mut(0u64, tc), mut moving.slice_mut(0u64, nm), inv_h)
+                if na == 1u64 {
+                    let ch = assemblies[0u64].ws.solve_back(mut moving.slice_mut(0u64, nm), inv_h, pass, joint_passes, free)
+                    let settled = joint_passes.is_settled(ch)
+                    assemblies[0u64].busy = !settled && joint_passes.bias > bias_iters
+                    if assemblies[0u64].busy && pass + 1u64 == bias_iters {
+                        if !assemblies[0u64].ws.settle(mut moving.slice_mut(0u64, nm), inv_h, bias_iters, joint_passes) {
+                            assemblies[0u64].ws.solve_there(mut moving.slice_mut(0u64, nm), inv_h, free)
+                        } else if free {
+                            assemblies[0u64].busy = false
+                        } else {
+                            assemblies[0u64].ws.guided = false
+                            assemblies[0u64].ws.gradient.interrupt()
+                        }
+                    }
+                } else if par_assemblies {
+                    let mov_ro = moving.view_of()
+                    let asl = assemblies.slice_mut(0u64, na)
+                    std.sync.SimPool.par_chunks_mut(mut asl, assem_chunk, |_ci, mut chunk| {
+                        for k in 0u64..chunk.len() {
+                            assembly_solve_back_step(mut chunk[k], mov_ro, inv_h, pass, bias_iters, joint_passes, free)
+                        }
+                    })
+                    for ai in 0u64..na { assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm)) }
+                } else {
+                    for ai in 0u64..na {
+                        assembly_solve_back_step(mut assemblies[ai], moving.view_of(), inv_h, pass, bias_iters, joint_passes, free)
+                        assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
+                    }
+                }
+            }
+            let any_busy = false
+            for ai in 0u64..na { if assemblies[ai].busy { any_busy = true; break } }
+            if any_busy {
+                solve_wide_batches_bias(mut wide_batches.slice_mut(0u64, active_c_colors), cg.contacts.order.view_of(), ov_c_lo, ov_c_hi, mut contacts.slice_mut(0u64, tc), mut moving.slice_mut(0u64, nm), inv_h)
+                if na == 1u64 {
+                    if assemblies[0u64].busy {
+                        let _ = assemblies[0u64].ws.solve_back(mut moving.slice_mut(0u64, nm), inv_h, joint_passes.bias - 1u64, joint_passes, free)
+                    } else {
+                        let nr = assemblies[0u64].ws.rows.len()
+                        let _ = solve_rows_dir(mut assemblies[0u64].ws.rows.slice_mut(0u64, nr), mut moving.slice_mut(0u64, nm), inv_h, true, false, false)
+                    }
+                } else if par_assemblies {
+                    let mov_ro = moving.view_of()
+                    let asl = assemblies.slice_mut(0u64, na)
+                    std.sync.SimPool.par_chunks_mut(mut asl, assem_chunk, |_ci, mut chunk| {
+                        for k in 0u64..chunk.len() {
+                            assembly_solve_busy_step(mut chunk[k], mov_ro, inv_h, joint_passes, free)
+                        }
+                    })
+                    for ai in 0u64..na { assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm)) }
+                } else {
+                    for ai in 0u64..na {
+                        assembly_solve_busy_step(mut assemblies[ai], moving.view_of(), inv_h, joint_passes, free)
+                        assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
+                    }
+                }
+            }
+        } else {
+            let passes = if bias_iters > joint_passes.bias { bias_iters } else { joint_passes.bias }
+            let done = false
+            for p in 0u64..passes {
+                let run_contacts = p < bias_iters || done || p + 1u64 == passes
+                for c in 0u64..active_j_colors {
+                    let _ = joint_batches[c].sweep(mut moving.slice_mut(0u64, nm), inv_h, true, true, false)
+                }
+                let _ = joint_overflow.sweep(mut moving.slice_mut(0u64, nm), inv_h, true, true, false)
+                if run_contacts {
+                    solve_wide_batches_bias(mut wide_batches.slice_mut(0u64, active_c_colors), cg.contacts.order.view_of(), ov_c_lo, ov_c_hi, mut contacts.slice_mut(0u64, tc), mut moving.slice_mut(0u64, nm), inv_h)
+                }
+                let change = joint_overflow.sweep(mut moving.slice_mut(0u64, nm), inv_h, true, false, true)
+                let c = active_j_colors
+                while c > 0u64 {
+                    c -= 1u64
+                    let ch = joint_batches[c].sweep(mut moving.slice_mut(0u64, nm), inv_h, true, false, true)
+                    if ch > change { change = ch }
+                }
+                if done { break }
+                done = p + 1u64 >= bias_iters && joint_passes.is_settled(change)
+                if done && (run_contacts || free) { break }
+            }
+        }
+
+        // 4. Integrate positions & orientations
+        for i in 0u64..dc {
+            let g = moving[i].global.to_u64()
+            bodies[g].drift_solver_body(entries, mut moving[i], frames.step(bodies[g].frame, s), h)?
+        }
+        for i in dc..nm {
+            if !dvec3_is_zero(moving[i].v) || !dvec3_is_zero(moving[i].w) {
+                moving[i].dp = moving[i].dp.add(moving[i].v.scale(h))
+                if !dvec3_is_zero(moving[i].w) {
+                    moving[i].q = dquat_from_scaled_axis(moving[i].w.scale(h)).mul_quat(moving[i].q).normalize()
+                }
+            }
+        }
+
+        // Refresh contact Jacobians
+        for c in 0u64..active_c_colors {
+            wide_batches[c].refresh_rotating_jacobians(mut contacts.slice_mut(0u64, tc), moving.view_of(), has_frame)
+        }
+        for oi in ov_c_lo..ov_c_hi {
+            let idx = cg.contacts.order[oi].to_u64()
+            let p = contacts[idx].pair
+            let ai = p.a.to_u64()
+            let bi = p.b.to_u64()
+            if has_frame || !dvec3_is_zero(moving[ai].w) || !dvec3_is_zero(moving[bi].w) {
+                contacts[idx].refresh_jacobians_at(moving.view_of(), ai, bi)
+            }
+        }
+
+        // 5. Bias-free velocity relaxation
+        if has_joint_rows {
+            if use_colored_joints {
+                for c in 0u64..active_j_colors {
+                    joint_batches[c].refresh_hinges(moving.view_of())
+                }
+                joint_overflow.refresh_hinges(moving.view_of())
+                for _ in 0u64..joint_passes.relax {
+                    let _ = joint_overflow.sweep(mut moving.slice_mut(0u64, nm), inv_h, false, false, false)
+                    let c = active_j_colors
+                    while c > 0u64 {
+                        c -= 1u64
+                        let _ = joint_batches[c].sweep(mut moving.slice_mut(0u64, nm), inv_h, false, false, false)
+                    }
+                    let ch: f64 = 0.0
+                    for c2 in 0u64..active_j_colors {
+                        let ch2 = joint_batches[c2].sweep(mut moving.slice_mut(0u64, nm), inv_h, false, true, true)
+                        if ch2 > ch { ch = ch2 }
+                    }
+                    let ch_ov = joint_overflow.sweep(mut moving.slice_mut(0u64, nm), inv_h, false, true, true)
+                    if ch_ov > ch { ch = ch_ov }
+                    if joint_passes.is_settled(ch) { break }
+                }
+            } else if na == 1u64 {
+                assemblies[0u64].ws.relax(mut moving.slice_mut(0u64, nm), inv_h, joint_passes, true)
+            } else if par_assemblies {
+                let mov_ro = moving.view_of()
+                let asl = assemblies.slice_mut(0u64, na)
+                std.sync.SimPool.par_chunks_mut(mut asl, assem_chunk, |_ci, mut chunk| {
+                    for k in 0u64..chunk.len() {
+                        assembly_relax_step(mut chunk[k], mov_ro, inv_h, joint_passes)
+                    }
+                })
+                for ai in 0u64..na { assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm)) }
+            } else {
+                for ai in 0u64..na {
+                    assembly_relax_step(mut assemblies[ai], moving.view_of(), inv_h, joint_passes)
+                    assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
+                }
+            }
+        }
+        let oi = ov_c_hi
+        while oi > ov_c_lo {
+            oi -= 1u64
+            let idx = cg.contacts.order[oi].to_u64()
+            let p = contacts[idx].pair
+            contacts[idx].solve_at(mut moving.slice_mut(0u64, nm), p.a.to_u64(), p.b.to_u64(), inv_h, false)
+        }
+        let c = active_c_colors
+        while c > 0u64 {
+            c -= 1u64
+            wide_batches[c].solve(mut contacts.slice_mut(0u64, tc), mut moving.slice_mut(0u64, nm), inv_h, false)
+        }
+
+        // 6. Restitution
+        if any_restitution {
+            for c2 in 0u64..active_c_colors {
+                wide_batches[c2].apply_restitution(mut contacts.slice_mut(0u64, tc), mut moving.slice_mut(0u64, nm))
+            }
+            for oi2 in ov_c_lo..ov_c_hi {
+                let idx = cg.contacts.order[oi2].to_u64()
+                let p = contacts[idx].pair
+                contacts[idx].apply_restitution_at(mut moving.slice_mut(0u64, nm), p.a.to_u64(), p.b.to_u64())
+            }
+        }
+
+        // 7. Record substep impulses
+        if use_colored_joints {
+            for c2 in 0u64..active_j_colors {
+                joint_batches[c2].commit(mut joint_states.slice_mut(0u64, lc))
+            }
+            joint_overflow.commit(mut joint_states.slice_mut(0u64, lc))
+        }
+        for ai in 0u64..na {
+            let ns = assemblies[ai].states.len()
+            commit_all_substep_impulses(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].states.slice_mut(0u64, ns))
+        }
+        for c2 in 0u64..active_c_colors {
+            wide_batches[c2].record_substep_impulse(mut contacts.slice_mut(0u64, tc))
+        }
+        for oi2 in ov_c_lo..ov_c_hi {
+            contacts[cg.contacts.order[oi2].to_u64()].record_substep_impulse()
+        }
+    }
+
+    // Stage 2: Unpack wide batches back into `contacts`
+    for c in 0u64..active_c_colors {
+        wide_batches[c].unpack_back(mut contacts.slice_mut(0u64, tc))
+    }
+
+    export_large_island_results(
+        dc, tc, na, entries, terrain, water_y, moving.view_of(), contacts.view_of(),
+        joint_states.view_of(), assemblies.view_of(), touch_ids.view_of(), touches, cached_manifolds,
+        mut bodies, mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist,
+        mut touch_obs, mut exported_manifolds, mut shared_supports,
+    )
+    .Ok(())
+}

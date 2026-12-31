@@ -1,0 +1,588 @@
+/// Fills, shows and measures groups of actors, and projects their parts and skins.
+namespace pe_render
+
+/// Neighbours in the list of actors, and what they show.
+pub struct ActorGroup {
+    index: u32
+    pub actors: Vec<SceneActor>
+    lists: ActorLists
+    /// Compact static prop cache retained across single-worker and parallel runs (ER-113).
+    props: CompactProps
+}
+
+/// Puts the joints and shapes that the group draws into the tables, and their places into its rows.
+fn ActorGroup.send(mut g: ActorGroup, poses: [PoseModel], mut to: PiecePoses) {
+    for i in 0u64..g.lists.motion_hits.len() { to.motion_hits.push(g.lists.motion_hits[i]) }
+    for i in 0u64..g.lists.sizes.len() {
+        let (part, px) = g.lists.sizes[i]
+        to.hear(part, px)
+    }
+    for i in 0u64..g.lists.pose_asks.len() {
+        let ask: view PoseAsk = g.lists.pose_asks[i]
+        let (joints, morph) = to.send(poses, ask)
+        let direct = ask.shaped
+        if !to.anchors.is_empty() && ask.objects[1u64] != 0u32 {
+            let refs = g.lists.objects[ask.objects[0u64].to_u64()].refs[3u64]
+            if refs & MOTION_STREAM != 0u32 {
+                // All copies already carry the stream and their material
+                // byte. Only the inner row depends on this view's poses.
+                to.resolve_anchor(refs, if morph != 0u32 { morph } else { ask.slab }, ask.fresh)
+                direct = false
+            }
+        }
+        for n in ask.objects[0u64].to_u64()..(ask.objects[0u64] + ask.objects[1u64]).to_u64() {
+            // A row can also belong to a glass part, which has the words of its piece.
+            let refs = g.lists.objects[n].refs
+            if ask.skinned { refs[1u64] = (refs[1u64] & (std.u32.MAX - ROW_JOINT_MASK)) | (((refs[1u64] & ROW_JOINT_MASK) + joints) & ROW_JOINT_MASK) }
+            if direct { refs[3u64] = (refs[3u64] & 0xffu32) | morph }
+            g.lists.objects[n].refs = refs
+        }
+        if ask.skinned { for n in ask.placed[0u64].to_u64()..(ask.placed[0u64] + ask.placed[1u64]).to_u64() { g.lists.placed[n].joints += joints } }
+    }
+}
+
+fn ActorGroup.fill(mut g: ActorGroup, f: ListFrame, models: [DrawModel], states: [ActorState], posed: [PosedPiece], parts: [PosedPart], sections: [SkinSections] = []) {
+    g.lists.clear()
+    g.props.clear()
+    for i in 0u64..g.actors.len() {
+        if !f.excluded.is_empty() && target_hidden(f.excluded.view_of(), g.actors[i].tag) {
+            g.actors[i].audit_drawn = 0u32
+            continue
+        }
+        if f.attribute_sun { g.lists.shadow_actor = g.index.to_u64() * ACTORS_PER_GROUP + i }
+        g.lists.show(g.index, mut g.actors[i], f, models, states, posed, parts, sections)
+    }
+}
+
+/// Direct fill using the compact static-prop cache (`visual_lists.rs::Turns::simple`, ER-113).
+fn ActorGroup.fill_direct(mut g: ActorGroup, f: ListFrame, models: [DrawModel], states: [ActorState], posed: [PosedPiece], parts: [PosedPart], sections: [SkinSections] = []) {
+    if f.attribute_sun {
+        g.fill(f, models, states, posed, parts, sections)
+        return
+    }
+    g.lists.clear()
+    g.props.fit(g.actors, models)
+    let has_boxes = f.boxes is .Some(_)
+    let group_boxes = match f.boxes {
+        .Some(b) => b
+        .None => BoxTest.new(f.sight.views[0u64])
+    }
+    let eye = if f.sight.views.is_empty() { pe_math.Vec3.zero() } else { f.sight.views[0u64].eye }
+    let view_px = if f.sight.views.is_empty() { 0.0f32 } else { f.sight.views[0u64].px }
+    let view_compact = if f.sight.views.is_empty() { false } else { f.sight.views[0u64].compact }
+    for i in 0u64..g.actors.len() {
+        if !f.excluded.is_empty() && target_hidden(f.excluded.view_of(), g.actors[i].tag) {
+            g.actors[i].audit_drawn = 0u32
+            continue
+        }
+        // Update the retained row in place. Its matrices and material
+        // need not be copied into and back out of an option on every draw.
+        let slot = g.props.slots[i]
+        if has_boxes && slot < g.props.rows.len() && g.props.rows[slot].valid {
+            let before = g.lists.stats.submitted
+            if g.props.rows[slot].draw(mut g.lists, g.index, mut g.actors[i], f, group_boxes, eye, view_px, view_compact, models) {
+                let drawn = g.lists.stats.submitted - before
+                if g.actors[i].audit_drawn != drawn { g.actors[i].audit_drawn = drawn }
+                continue
+            }
+            g.props.rows[slot].valid = false
+        }
+        g.lists.show(g.index, mut g.actors[i], f, models, states, posed, parts, sections)
+        if slot != PROP_EXCLUDED {
+            g.props.try_store(i, g.actors[i], models)
+        }
+    }
+}
+
+priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, models: [DrawModel], states: [ActorState], posed: [PosedPiece], parts: [PosedPart], sections: [SkinSections] = []) {
+    a.audit_drawn = 0u32
+    // A dormant driven root still updates the parent used by decals and
+    // inspection. Material, billboard and skin data are irrelevant until it wakes.
+    if a.hidden && a.state is .Some(row) {
+        let old: view ActorState = states[row.to_u64()]
+        if old.known && !old.visible {
+            a.last_parent = pe_math.Mat4.from_scale_rotation_translation(old.scale, old.rotation.normalize(), old.translation).mul_mat4(a.relative)
+            l.stats.hidden += 1u32
+            return
+        }
+    }
+    let fallback_state = ActorState { visible: a.visible }
+    let billboard_state = ActorState { visible: a.visible }
+    let use_billboard = false
+    let state_idx: Option<u64> = .None
+    let parent = a.fallback
+    let ready = false
+    let driven = false
+    if a.state is .Some(k) {
+        let ku = k.to_u64()
+        let src: view ActorState = states[ku]
+        if src.known {
+            if src.visible && src.billboard is .Some(b) && f.facing is .Some(facing) {
+                billboard_state = states[ku]
+                facing.place_state(mut billboard_state, b)
+                use_billboard = true
+            } else {
+                state_idx = .Some(ku)
+            }
+            if !f.audit && src.billboard is .None && a.posed is .Some(first)
+                && pose_part_for_draw(parts, posed, first) is .Some(idx) {
+                let part: view PosedPart = parts[idx]
+                if part.state == a.state && part.relative == a.relative {
+                    parent = part.parent
+                    ready = true
+                }
+            }
+            if !ready {
+                let st_p: view ActorState = if use_billboard { billboard_state } else { states[ku] }
+                parent = pe_math.Mat4.from_scale_rotation_translation(st_p.scale, st_p.rotation.normalize(), st_p.translation).mul_mat4(a.relative)
+            }
+            driven = true
+        }
+    }
+    let state: view ActorState = if use_billboard {
+        billboard_state
+    } else if state_idx is .Some(ku) {
+        states[ku]
+    } else {
+        fallback_state
+    }
+    a.last_parent = parent
+    let lost = a.roams && !driven
+    if lost || !state.visible || (!a.direct && !a.visible) || state.opacity <= 0.0f32 {
+        l.stats.hidden += 1u32
+        if a.hidden { return }
+        a.hidden = true
+        a.look = .None
+        for k in 0u64..a.parts.len() { a.parts[k].withdraw() }
+        return
+    }
+    a.hidden = false
+    let look: Option<ActorLook> = .None
+    if !state.animated {
+        look = .Some(ActorLook {
+            parent, tint: state.tint, emission: state.emission, opacity: state.opacity
+            sections: if driven { .Some(state.sections) } else { .None }
+            wear: state.wear, pieces: state.pieces
+        })
+    }
+    let rests = look is .Some(_) && a.look == look
+    if rests && f.preview_changed {
+        for k in 0u64..a.parts.len() { if a.parts[k].held { rests = false; break } }
+    }
+    // Check the entire rigid group before writing a single piece. A miss on a
+    // later part must leave this actor's motion and glow history untouched.
+    let movable = driven && !f.audit && !state.animated && state.pieces is .None
+        && a.posed is .None && f.boxes is .Some(_) && !a.parts.is_empty()
+    if movable && a.parts.len() > 1u64 {
+        for k in 0u64..a.parts.len() {
+            if (a.parts[k].casts && !a.parts[k].shadow_only) || a.parts[k].gi { movable = false; break }
+        }
+    }
+    let who = PieceOwner { group, tag: a.tag, driven: a.wanders(), sort_offset: state.sort_offset }
+    let before = l.stats.submitted
+    let reuse = false
+    if movable && a.look is .Some(old) && !a.parts[0u64].moving.is_empty() {
+        let previous = old
+        previous.parent = parent
+        reuse = look == .Some(previous) && a.matches_moving_group(who, state, models, f.haze is .Some(_))
+    }
+    a.look = look
+    if reuse && f.boxes is .Some(boxes) {
+        let boxes_v: view BoxTest = boxes
+        for k in 0u64..a.parts.len() {
+            let model: view DrawModel = models[a.parts[k].model.to_u64()]
+            who.part = k.to_u32()
+            l.place_moving(f, who, boxes_v, mut a.parts[k], model, parent, state, rests)
+        }
+        a.audit_drawn = l.stats.submitted - before
+        if l.stats.submitted != before { l.stats.visible += 1u32 }
+        return
+    }
+    let first = a.posed
+    let told = false
+    for k in 0u64..a.parts.len() {
+        who.part = k.to_u32()
+        if !a.parts[k].moving.is_empty() { a.parts[k].moving.clear() }
+        let model: view DrawModel = models[a.parts[k].model.to_u64()]
+        if !told && !model.pieces.is_empty() {
+            if first is .Some(at) { if posed[at.to_u64()].part != 0u32 { l.sizes.push((posed[at.to_u64()].part, .None)) } }
+            told = true
+        }
+        if a.parts[k].stands(state) {
+            let placed: Option<pe_math.Mat4> = .None
+            let skin: Option<SkinView> = .None
+            let prepared: [SkinSection] = []
+            if ready && first is .Some(at) && pose_part_for_draw(parts, posed, at) is .Some(idx) {
+                let part: view PosedPart = parts[idx]
+                if part.model == a.parts[k].model && part.local == a.parts[k].local && part.parent == parent {
+                    placed = .Some(part.stood)
+                    skin = part.projected
+                    if idx < sections.len() { prepared = sections[idx].rows.view_of() }
+                    l.placed_hits += 1u64
+                }
+            }
+            l.show_part(f, who, mut a.parts[k], model, state, parent, driven, rests, posed, first, movable, placed, skin, prepared)
+        } else {
+            a.parts[k].withdraw()
+        }
+        if first is .Some(at) { first = .Some(at + model.pieces.len().to_u32()) }
+    }
+    a.audit_drawn = l.stats.submitted - before
+    if l.stats.submitted != before { l.stats.visible += 1u32 }
+}
+
+/// Whether a broken part's GPU joints have settled and can be kept in the retained draw lists (`73fec69e4`).
+priv fn part_settled(part: ActorPart, model: DrawModel, state: view ActorState, rests: bool, posed: [PosedPiece], first: Option<u32>) -> bool {
+    if part.broken != .Some(true) || state.pieces is .None || !rests || !model.stays(true) { return false }
+    let .Some(at) = first else { return false }
+    let base = at.to_u64()
+    if base + model.pieces.len() > posed.len() { return false }
+    for i in 0u64..model.pieces.len() {
+        let own: view PosedPiece = posed[base + i]
+        if own.settled_joints == 0u32 || own.morph != 0u32 || own.detail_morph != 0u32 || own.simulated { return false }
+    }
+    true
+}
+
+/// Finds the boxes of all pieces, without and with the plants pressed down.
+fn ActorPart.measure(mut p: ActorPart, f: ListFrame, model: DrawModel, world: pe_math.Mat4, rests: bool, settled: bool, posed: [PosedPiece], first: Option<u32>) -> (PieceBounds, PieceBounds) {
+    let (all, seen) = (PieceBounds {}, PieceBounds {})
+    if p.kept && rests {
+        if !p.sways { return (p.bounds, p.bounds) }
+        for i in 0u64..model.pieces.len() {
+            if model.pieces[i].wind is .Some(wind) {
+                let b = blown_box(p.pieces[i].still, wind, f.wind)
+                p.pieces[i].bounds = b
+                p.pieces[i].reach = pressed_box(f.bends, b)
+            }
+            all.join(p.pieces[i].bounds)
+            seen.join(p.pieces[i].reach)
+        }
+        return (all, seen)
+    }
+    let keeps = rests && model.stays(settled)
+    p.sways = false
+    for i in 0u64..model.pieces.len() {
+        let (place, b, travel) = (world, PieceBounds {}, 0.0f32)
+        let moves = false
+        let drift: Option<PoseDrift> = .None
+        if model.pieces[i].posed {
+            if first is .Some(at) {
+                let own: view PosedPiece = posed[at.to_u64() + i]
+                place = own.place
+                b = own.bounds
+                travel = own.travel
+                drift = own.drift
+                moves = true
+            }
+        }
+        if !moves { b = model.pieces[i].rest.moved(world) }
+        let still = b
+        let sways = false
+        if model.pieces[i].wind is .Some(wind) {
+            b = blown_box(b, wind, f.wind)
+            sways = true
+        }
+        let swayed = b
+        for by in [p.paints[i].displaces, p.paints[i].swells, travel] { if by > 0.0f32 { b = b.grown(by) } }
+        if drift is .Some(d) { b = d.around(b) }
+        if sways {
+            p.sways = true
+            // More than the wind moves a piece that its box in still air does not lead back to.
+            if !(still.radius() > 0.015f32 && swayed == b) { keeps = false }
+        }
+        let reach = if sways && !f.bends.is_empty() { pressed_box(f.bends, b) } else { b }
+        p.pieces[i].place = place
+        p.pieces[i].still = still
+        p.pieces[i].bounds = b
+        p.pieces[i].reach = reach
+        all.join(b)
+        seen.join(reach)
+    }
+    p.kept = keeps
+    if keeps {
+        p.bounds = all
+        for i in 0u64..model.pieces.len() { p.pieces[i].ready = false }
+        if p.made.is_empty() { p.made = Vec.with_capacity<MadePiece>(model.pieces.len()) }
+        while p.made.len() < model.pieces.len() { p.made.push(MadePiece.none()) }
+    }
+    (all, seen)
+}
+
+/// A camera and shadow decision without mutations of the retained actor or draw lists.
+/// Worker jobs and the regular walk use the same projection, hysteresis and page policy.
+@derive(Copy)
+struct PartProjection {
+    at: u64
+    visible: bool
+    px: f32
+    diameter: f32
+    sun: u32
+    shadow: bool
+    high: bool
+    step: u8
+    request: Option<u32>
+    finer: Option<u32>
+}
+
+@derive(Copy)
+struct SkinView {
+    bounds: PieceBounds
+    projection: PartProjection
+}
+
+fn ActorPart.project(part: ActorPart, f: ListFrame, model: DrawModel, bounds: PieceBounds, seen: PieceBounds) -> PartProjection {
+    let (center, r) = (bounds.center(), bounds.radius())
+    let eyes = f.eyes(part.held)
+    let hidden = eyes.views.is_empty()
+    let at = if hidden { 0u64 } else { eyes.largest(center, r + 0.05f32) }
+    let view: view ListView = if hidden { f.sight.views[0u64] } else { eyes.views[at] }
+    let (visible, px) = (false, 0.0f32)
+    if !hidden {
+        visible = if !part.held {
+            if f.boxes is .Some(planes) {
+                let pl: view BoxTest = planes
+                pl.visible(seen.lo, seen.hi, 0.05f32)
+            } else {
+                eyes.sees(seen.lo, seen.hi, 0.05f32)
+            }
+        } else {
+            eyes.sees(seen.lo, seen.hi, 0.05f32)
+        }
+        px = 2.0f32 * r * view.px / pe_math.f32_max(center.distance(view.eye) - 0.3f32 * r, if part.held { 0.01f32 } else { 0.05f32 })
+    }
+    let sun = 0u32
+    if part.casts && seen.lo.x <= seen.hi.x {
+        if !f.sun_rows.is_empty() {
+            let maps: [OrthoFrustum] = f.sun_rows
+            let scenter = seen.center()
+            let shalf = seen.half().add(pe_math.Vec3.splat(SUN_PAD))
+            for k in 0u64..SUN_CASCADES {
+                let map: view OrthoFrustum = maps[k]
+                if map.active && map.intersects_padded(scenter, shalf) { sun |= 1u32 << k.to_u32() }
+            }
+        }
+    }
+    let shadow = (f.sun is .None || f.keyed) && part.casts && f.lamp_sees(bounds, center, r)
+    let reset = (f.reset || !part.drawn) && f.filming
+    let high = !reset && part.high
+    let step = if reset { 0u8 } else { part.step }
+    let request: Option<u32> = .None
+    let finer: Option<u32> = .None
+    if model.detail is .Some(detail) {
+        let compact = model_threshold(view, f.model_bias)
+        let limit = detail.threshold * compact
+        if visible && px >= limit * 0.65f32 && model.loaded is .None { request = .Some(detail.page) }
+        if model.leaves && ((visible && px >= limit * 0.65f32) || high) { finer = .Some(detail.page) }
+        let wanted = px >= limit * (if high { 0.82f32 } else { 1.0f32 })
+        step = model.step(px / compact, if high { step } else { 255u8 })
+        high = model.loaded is .Some(_) && !model.fitting && wanted
+    }
+    PartProjection { at, visible, px, diameter: 2.0f32 * r, sun, shadow, high, step, request, finer }
+}
+
+/// A single-view skin whose joints fully describe its reach can be projected now.
+/// Any displacement, simulation, wind, shape, held view or drift needs the complete walk.
+priv fn PosedPart.project_skin(row: view PosedPart, f: ListFrame, actor: SceneActor, models: [DrawModel], posed: [PosedPiece]) -> Option<SkinView> {
+    if (row.need != .Anew && row.need != .Kept) || !(row.rubble is .None) { return .None }
+    let k = row.ordinal.to_u64()
+    if k >= actor.parts.len() { return .None }
+    let part: view ActorPart = actor.parts[k]
+    if part.model != row.model || part.local != row.local || part.held || part.broken == .Some(true) { return .None }
+    let model: view DrawModel = models[row.model.to_u64()]
+    if !model.rigged || model.base is .None || model.pieces.is_empty() || model.strand_pixels > 0.0f32 || model.fitting || model.tying { return .None }
+    let first = row.first.to_u64()
+    if first + model.pieces.len() > posed.len() || part.paints.len() < model.pieces.len() { return .None }
+    let all = PieceBounds {}
+    for i in 0u64..model.pieces.len() {
+        let piece: view ModelPiece = model.pieces[i]
+        if !piece.skinned || !piece.posed || !(piece.wind is .None) || piece.hair != .None { return .None }
+        if part.paints[i].displaces > 0.0f32 || part.paints[i].swells > 0.0f32 { return .None }
+        let own: view PosedPiece = posed[first + i]
+        if own.joints == 0u32 || own.simulated || own.travel > 0.0f32 || own.morph != 0u32 || own.detail_morph != 0u32 { return .None }
+        all.join(own.skin_bounds())
+    }
+    .Some(SkinView { bounds: all, projection: part.project(f, model, all, all) })
+}
+
+/// Parallel per-piece work for projected animated models. Nothing here owns
+/// the final palette, instance offset, proxy budget or ordered draw lists.
+@derive(Copy)
+struct SkinSection {
+    made: Option<MadePiece> = .None
+    hits: PieceHits = PieceHits {}
+    culled: bool = false
+}
+
+struct SkinSections {
+    projected: Option<SkinView> = .None
+    rows: Vec<SkinSection> = []
+    lights: Vec<PreparedSkinLight> = []
+    light_ready: bool = false
+}
+
+@inline
+fn PosedPiece.skin_bounds(row: view PosedPiece) -> PieceBounds {
+    if row.drift is .Some(d) { return d.around(row.bounds) }
+    row.bounds
+}
+
+/// Re-use the exact material and caster builders used by the general walk.
+/// If any section requires a slab, hair, a cut or another pose layout, no
+/// partial result escapes and the whole part follows the normal path.
+priv fn SkinSections.project(
+    mut work: SkinSections, ready: view SkinView, row: view PosedPart, f: ListFrame, actor: SceneActor,
+    models: [DrawModel], states: [ActorState], pieces: [PosedPiece]
+) {
+    let .Some(state_id) = actor.state else { return }
+    if row.state != actor.state || row.relative != actor.relative || state_id.to_u64() >= states.len() { return }
+    let state: view ActorState = states[state_id.to_u64()]
+    if !state.known || !state.visible || state.opacity <= 0.0f32 || !(state.billboard is .None) || (!actor.direct && !actor.visible) { return }
+    let part: view ActorPart = actor.parts[row.ordinal.to_u64()]
+    if !part.stands(state) || !part.jobs.is_empty() || !part.moving.is_empty() || !(part.broken is .None) { return }
+    let model: view DrawModel = models[row.model.to_u64()]
+    let .Some(base) = model.base else { return }
+    let camera: view PartProjection = ready.projection
+    let view: view ListView = f.sight.views[camera.at]
+    let now = PartNow {
+        eye: view.eye, view_px: view.px, compact: view.compact, at: camera.at, visible: camera.visible, px: camera.px
+        diameter: camera.diameter, sun: camera.sun, shadow: camera.shadow
+        sections: state.sections, rigged: true, dynamic: true, moved: part.moved
+        broken: false, rests: false, tested_piece: model.pieces.len() == 1u64
+    }
+    let who = PieceOwner {
+        group: 0u32, part: row.ordinal, tag: actor.tag, driven: actor.wanders(), sort_offset: state.sort_offset + part.sort_offset
+    }
+    let skin_rows: Option<[[f32; 4]; 3]> = .None
+    let skin_prefix: Option<u64> = .None
+    let level = (camera.high, camera.step)
+    for i in 0u64..model.pieces.len() {
+        if i < 32u64 && now.sections & (1u32 << i.to_u32()) == 0u32 {
+            work.rows.push(SkinSection {})
+            continue
+        }
+        let worn = part.wears_level(i, model.pieces.len(), camera.high, camera.step)
+        let paint: view PiecePaint = part.paints[worn]
+        let sample: view PosedPiece = pieces[row.first.to_u64() + i]
+        if paint.slab != 0u32 || sample.part == 0u32 || sample.place != row.stood {
+            work.rows.clear()
+            return
+        }
+        let opacity = paint.fades(state.opacity)
+        if opacity <= 0.0f32 || paint.cutoff > 1.0f32 {
+            work.rows.push(SkinSection {})
+            continue
+        }
+        let color = paint.tinted(state.tint)
+        let shade = paint.shade(color)
+        if now.compact { shade = std.f32.round(shade) }
+        let haze = part.shadow_only && paint.blend && paint.custom[0u64] != 0u32
+        let b = sample.skin_bounds()
+        let hits = if shade > 0.0f32 { now.casts(f, b, b, false, haze) } else { PieceHits {} }
+        hits.visible = now.in_view(f, part, b)
+        if !hits.any() {
+            work.rows.push(SkinSection { culled: true })
+            continue
+        }
+        let sent = PieceSent { hits, place: row.stood, old: row.stood, bounds: b, reach: b, joints: sample.joints }
+        let made = part.make(paint, f, who, now, model, i, state, base, row.stood, sent, opacity, color, shade, haze,
+            sample.pose, hits.near || hits.sun != 0u32, true, level, mut skin_rows, mut skin_prefix)
+        work.rows.push(SkinSection { made: .Some(made), hits })
+    }
+}
+
+/// Fuses skin projection, per-section material/shadow preparation, and GI light preparation into
+/// one parallel `par_chunks_mut` dispatch (eliminating a full worker-pool barrier every frame).
+fn PiecePoses.prepare_skins(mut p: PiecePoses, lists: InstanceLists, states: [ActorState], poses: [PoseModel], shapes: [BounceModel], compact: bool, available: u64) {
+    let count = p.parts.len()
+    if count == 0u64 { return }
+    let enabled = !lists.frame.audit && lists.frame.boxes is .Some(_) && prepare_parallel()
+    if !enabled {
+        p.sections.clear()
+        if p.has_projected {
+            for i in 0u64..count { p.parts[i].projected = .None }
+            p.has_projected = false
+        }
+        return
+    }
+    let sections = std.mem.take(mut p.sections)
+    while sections.len() < count { sections.push(SkinSections {}) }
+    sections.truncate(count)
+    let read: view PiecePoses = p
+    let pieces: [PosedPiece] = p.pieces
+    let parts: [PosedPart] = p.parts
+    let beats: [PoseBeat] = p.beats
+    pe_codec.PreparePool.par_chunks_mut<SkinSections>(mut sections.slice_mut(0u64, count), 16u64, |chunk: u64, mut jobs: [SkinSections]| {
+        let first = chunk * 16u64
+        for i in 0u64..jobs.len() {
+            jobs[i].projected = .None
+            jobs[i].rows.clear()
+            jobs[i].light_ready = false
+            let row: view PosedPart = parts[first + i]
+            let root = beats[row.beat.to_u64()].actor.to_u64()
+            let (g, a) = (root / ACTORS_PER_GROUP, root % ACTORS_PER_GROUP)
+            if g >= lists.groups.len() || a >= lists.groups[g].actors.len() { continue }
+            let actor: view SceneActor = lists.groups[g].actors[a]
+            let proj = row.project_skin(lists.frame, actor, lists.models, pieces)
+            jobs[i].projected = proj
+            let .Some(ready_opt) = proj else { continue }
+            let ready: view SkinView = ready_opt
+            jobs[i].project(ready, row, lists.frame, actor, lists.models, states, pieces)
+            if actor.parts[row.ordinal.to_u64()].gi { jobs[i].prepare_light(first + i, read, poses, shapes, compact, available) }
+        }
+    })
+    for i in 0u64..count { p.parts[i].projected = sections[i].projected }
+    p.has_projected = true
+    p.sections = move sections
+}
+
+/// The final address of a palette depends on earlier visible pieces. Emit in
+/// exactly the ordinary order, including history for culled and hidden rows.
+fn ActorLists.emit_skin(
+    mut l: ActorLists, f: ListFrame, who: PieceOwner, now: view PartNow, mut part: ActorPart, model: DrawModel,
+    posed: [PosedPiece], at: u64, fresh: bool, ready: [SkinSection]
+) {
+    for i in 0u64..ready.len() {
+        let sec: view SkinSection = ready[i]
+        let place = part.pieces[i].place
+        let old = if fresh { place } else { part.pieces[i].previous }
+        part.pieces[i].previous = place
+        if sec.culled { l.stats.culled += 1u32 }
+        let .Some(made_opt) = sec.made else { continue }
+        let made: view MadePiece = made_opt
+        let own: view PosedPiece = posed[at + i]
+        let sent = PieceSent {
+            hits: sec.hits, place, old, bounds: part.pieces[i].bounds, reach: part.pieces[i].reach, joints: own.joints
+        }
+        let objects = l.objects.len().to_u32()
+        let placed = l.placed.len().to_u32()
+        l.piece(f, who, now, mut part, model, i, made, sent)
+        l.pose_asks.push(PoseAsk {
+            part: own.part, piece: i.to_u32(), skinned: true, shaped: false, detail: false, fresh, slab: 0u32
+            objects: [objects, l.objects.len().to_u32() - objects], placed: [placed, l.placed.len().to_u32() - placed]
+        })
+    }
+}
+
+/// Whether a part whose vertices a simulation moves takes its detailed form. The camera and all shadows
+/// draw the same form of it. Where no camera sees it, the densest shadow map with it decides, as the
+/// distance says nothing about a map. The simulation then has fewer vertices to move as well.
+fn ActorPart.moved_detail(part: ActorPart, f: ListFrame, model: DrawModel, p: view PartProjection) -> bool {
+    if !p.high || p.visible || p.shadow || p.sun == 0u32 { return p.high }
+    let .Some(detail) = model.detail else { return p.high }
+    let maps: [OrthoFrustum] = f.sun_rows
+    let texels = 0.0f32
+    for k in 0u64..SUN_CASCADES {
+        if p.sun & (1u32 << k.to_u32()) == 0u32 { continue }
+        if maps[k].caster_texels_per_m <= 0.0f32 { return p.high }
+        texels = pe_math.f32_max(texels, maps[k].caster_texels_per_m)
+    }
+    let across = p.diameter * texels / caster_threshold(f.sight.views[0u64].compact, f.model_bias)
+    across >= detail.threshold * (if part.high { 0.82f32 } else { 1.0f32 })
+}
+
+priv fn streams_vertices(model: DrawModel, posed: [PosedPiece], first: Option<u32>) -> bool {
+    let .Some(at) = first else { return false }
+    for i in 0u64..model.pieces.len() { if posed[at.to_u64() + i].simulated { return true } }
+    false
+}

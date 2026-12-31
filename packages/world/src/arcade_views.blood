@@ -1,0 +1,541 @@
+/// What a game shows between two ticks, and what its scripts see of it.
+namespace world
+
+/// One row of a picture's actor table (`crates/world/src/arcade.rs::ShownRow`).
+/// Physics enabled flags are collected once in a single sorted pass over disabled bodies.
+@derive(Copy, Eq, Show)
+pub struct ShownRow {
+    pub place: u64
+    pub visible: bool
+    pub enabled: bool
+}
+
+/// What the actors show in one picture (`crates/world/src/arcade.rs::Shown`).
+/// Whoever asks for actors in the order of their IDs finds each with one comparison instead of a search.
+pub struct Shown {
+    pub alpha: f32
+    pub rows: Vec<ShownRow>
+    pub next: u64
+}
+
+pub fn Shown.find(s: Shown, a: Arcade, id: str, from: u64) -> Option<u64> {
+    let end = s.rows.len()
+    let start = if from >= end { 0u64 } else { from }
+    // Compare a nearby id just once. A jump back or ahead only needs
+    // a search of the part of the table that could still hold it.
+    let limit = std.num.min(start + 8u64, end)
+    while start < limit {
+        let .Some(row_id) = a.poses.key_at(s.rows[start].place) else { return .None }
+        match pe_codec.cmp_str_bytes(row_id, id) {
+            .Equal => return .Some(start)
+            .Less => start += 1u64
+            .Greater => {
+                if start == from {
+                    end = start
+                    start = 0u64
+                    break
+                }
+                return .None
+            }
+        }
+    }
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(mid_id) = a.poses.key_at(s.rows[mid].place) else { return .None }
+        match pe_codec.cmp_str_bytes(mid_id, id) {
+            .Equal => return .Some(mid)
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+/// An actor that was already hidden often stays hidden. Its last placement still matters,
+/// but there is no reason to build a whole pose. Disabled physics bodies still need sampling
+/// for their interpolated pose.
+pub fn Shown.hidden(mut s: Shown, a: Arcade, id: str) -> Option<PoseView> from { a } {
+    let hint = 18446744073709551615u64
+    s.hidden_at(a, id, mut hint)
+}
+
+/// An index in last frame's rows is only a hint. A new actor, a removed
+/// actor or even a different world cannot make it refer to a stale pose.
+@inline
+priv fn Shown.locate(s: Shown, a: Arcade, id: str, mut hint: u64) -> Option<u64> {
+    if hint < s.rows.len() {
+        if a.poses.key_at(s.rows[hint].place) is .Some(row_id) && row_id == id {
+            return .Some(hint)
+        }
+    }
+    let .Some(at) = s.find(a, id, s.next) else { return .None }
+    hint = at
+    .Some(at)
+}
+
+pub fn Shown.hidden_at(mut s: Shown, a: Arcade, id: str, mut hint: u64) -> Option<PoseView> from { a } {
+    let .Some(at) = s.locate(a, id, mut hint) else { return .None }
+    let row = s.rows[at]
+    let .Some(p) = a.poses.val_at_view(row.place) else { return .None }
+    if p.look.visible { return .None }
+    s.next = at + 1u64
+    .Some(p)
+}
+
+pub fn Shown.get(mut s: Shown, a: Arcade, id: str) -> Option<ActorPose> {
+    let hint = 18446744073709551615u64
+    s.get_at(a, id, mut hint)
+}
+
+/// Update the caller's per-controller hint after a successful lookup.
+pub fn Shown.get_at(mut s: Shown, a: Arcade, id: str, mut hint: u64) -> Option<ActorPose> {
+    let .Some(at) = s.locate(a, id, mut hint) else { return .None }
+    s.next = at + 1u64
+    let row = s.rows[at]
+    let .Some(current) = a.poses.val_at_view(row.place) else { return .None }
+    // Many games keep more actors ready than they show. There is nothing to tell of those but their place.
+    if !current.look.visible {
+        let hidden = ActorPose.new(current.at)
+        hidden.look.visible = false
+        return .Some(move hidden)
+    }
+    a.root_with_enabled(row.place, s.alpha, row.enabled)
+}
+
+/// Samples an actor's root pose without requesting fracture piece joints
+/// (`origin/main:crates/world/src/arcade.rs::Presentation::sample_root`, `a2fcfd164`).
+pub fn PoseView.sample_root(
+    p: PoseView,
+    previous: PoseView,
+    old_seconds: f32,
+    alpha: f32,
+    enabled: bool,
+) -> ActorPose {
+    let pose = p.sample(previous, old_seconds, alpha)
+    pose.look.visible = pose.look.visible && enabled
+    pose
+}
+
+/// A full sample pairs the pose with a caller-owned joint list. Keeping the list outside
+/// ActorPose lets the plugin retain unchanged matrices without growing every actor in the scene.
+/// Lights, decals and emitters use root_presentation and never ask for joints.
+pub fn Run.presentation_into<M: GameplayModule, P: PluginSet + PluginServices>(
+    r: Run<M, P>, id: str, alpha: f32, mut out: ShownPieces,
+) -> Option<ActorPose> {
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let .Some(root) = r.state.root_presentation(id, t) else { out.clear(); return .None }
+    let _ = r.pieces_into(id, t, mut out)
+    .Some(move root)
+}
+
+/// Samples a row of a prepared picture, keeping hidden actors off the fragment path.
+/// Pass the same per-actor list to each call and forget it when seeking.
+pub fn Shown.get_into<M: GameplayModule, P: PluginSet + PluginServices>(
+    mut s: Shown, r: Run<M, P>, id: str, mut out: ShownPieces,
+) -> Option<ActorPose> {
+    let .Some(root) = s.get(r.state.play, id) else { out.clear(); return .None }
+    if r.state.play.poses.get_view(id) is .Some(actor) && actor.look.visible {
+        let _ = r.pieces_into(id, s.alpha, mut out)
+    } else { out.clear() }
+    .Some(move root)
+}
+
+/// Whether an actor can be seen: its pose says so, and its body is not switched off. Builds nothing.
+pub fn Arcade.is_shown(a: Arcade, place: u64) -> bool {
+    let .Some(pose) = a.poses.val_at_view(place) else { return false }
+    let .Some(id) = a.poses.key_at(place) else { return false }
+    if !pose.look.visible { return false }
+    match a.physics.find_body_present(id) {
+        .Some(at) => a.physics.entries[at].view().pose.enabled
+        .None => true
+    }
+}
+
+priv fn Arcade.root_with_enabled(a: Arcade, place: u64, clamped_alpha: f32, enabled: bool) -> Option<ActorPose> {
+    let .Some(pose) = a.poses.val_at_view(place) else { return .None }
+    let .Some(before) = a.poses.before_at(place) else { return .None }
+    .Some(pose.sample_root(before, a.poses.seconds_before(place), clamped_alpha, enabled))
+}
+
+/// How an actor is shown in a picture, `alpha` of the way from the tick before to the last one. Many
+/// games keep more actors ready than they show. There is nothing to tell of those but their place.
+pub fn Arcade.shown(a: Arcade, place: u64, alpha: f32) -> Option<ActorPose> {
+    let .Some(pose) = a.poses.val_at_view(place) else { return .None }
+    if !pose.look.visible {
+        let hidden = ActorPose.new(pose.at)
+        hidden.look.visible = false
+        return .Some(move hidden)
+    }
+    let enabled = a.is_shown(place)
+    let clamped = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    a.root_with_enabled(place, clamped, enabled)
+}
+
+/// Sample the actor without asking any plugin to interpolate each fragment.
+/// Attached lights and decals need only this pose. Use Run.presentation_into for the model and its joints
+/// (`origin/main:crates/world/src/arcade.rs::State::root_presentation`, `a2fcfd164`).
+pub fn Arcade.root_presentation(a: Arcade, id: str, alpha: f32) -> Option<ActorPose> {
+    let .Some(who) = a.poses.ref_of(id) else { return .None }
+    let .Some(place) = a.poses.place_of(who) else { return .None }
+    let enabled = match a.physics.find_body_present(id) {
+        .Some(bplace) => a.physics.entries[bplace].view().pose.enabled
+        .None => true
+    }
+    a.root_with_enabled(place, pe_math.f32_clamp(alpha, 0.0f32, 1.0f32), enabled)
+}
+
+/// What the clock of its clip says in a picture, and at the end of the last tick
+pub fn Arcade.shown_seconds(a: Arcade, id: str, alpha: f32) -> f32 {
+    let .Some(who) = a.poses.ref_of(id) else { return 0.0f32 }
+    let .Some(place) = a.poses.place_of(who) else { return 0.0f32 }
+    a.poses.shown_seconds(place, pe_math.f32_clamp(alpha, 0.0f32, 1.0f32))
+}
+
+pub fn Arcade.clock_of(a: Arcade, id: str) -> f32 { a.poses.clock_of(id) }
+
+/// Sample the actor without asking any plugin to interpolate each fragment
+/// (`origin/main:crates/world/src/arcade.rs::State::root_presentation`, `a2fcfd164`).
+pub fn SimState.root_presentation(s: SimState, id: str, alpha: f32) -> Option<ActorPose> {
+    s.play.root_presentation(id, alpha)
+}
+
+/// Looks up one actor's interpolated display pose by ID (`crates/world/src/arcade.rs::State::presentation`).
+pub fn Arcade.presentation(a: Arcade, id: str, alpha: f32) -> Option<ActorPose> {
+    a.root_presentation(id, alpha)
+}
+
+/// Collects the display pose table for all actors once, scanning disabled physics bodies in one
+/// sorted pass (`crates/world/src/arcade.rs::State::shown`).
+pub fn Arcade.shown_table(a: Arcade, alpha: f32) -> Shown {
+    let clamped = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let n = a.poses.len()
+    let rows = Vec.with_capacity<ShownRow>(n)
+    let phys = a.physics.entries.view_of()
+    let pn = phys.len()
+    let pi = 0u64
+    // Poses and bodies have the same order. Walk the disabled bodies once,
+    // avoiding a separate physics search for every visible actor.
+    while pi < pn && phys[pi].view().pose.enabled { pi += 1u64 }
+    for place in 0u64..n {
+        let visible = match a.poses.val_at_view(place) { .Some(p) => p.look.visible, .None => false }
+        let enabled = true
+        if visible {
+            if a.poses.key_at(place) is .Some(id) {
+                while pi < pn {
+                    let entry = phys[pi].view()
+                    if !(pe_codec.cmp_str_bytes(entry.id, id) is .Less) { break }
+                    pi += 1u64
+                    while pi < pn && phys[pi].view().pose.enabled { pi += 1u64 }
+                }
+                if pi < pn {
+                    let entry = phys[pi].view()
+                    if entry.id == id { enabled = false }
+                }
+            }
+        }
+        rows.push(ShownRow { place, visible, enabled })
+    }
+    Shown { alpha: clamped, rows: move rows, next: 0u64 }
+}
+
+/// Where an actor stands in `sdk.actors`. The poses know the names of all in order. Only a world that
+/// a test puts together by hand has actors that they do not know.
+fn Arcade.actor_index(a: Arcade, id: str) -> Option<u64> {
+    if a.poses.actor_count() != a.sdk.actor_count() { return a.sdk.find_actor(id) }
+    if a.poses.id_of(id) is .Some(who) && a.sdk.actor(who.index.to_u64()).id == id {
+        return .Some(who.index.to_u64())
+    }
+    a.sdk.find_actor(id)
+}
+
+fn arcade_params_view_json(store: ParamStore) -> str {
+    if store.values.is_empty() { return "" }
+    let jb = JsonBuf.with_capacity(128u64)
+    jb.push_byte(123u8)
+    for i in 0u64..store.values.len() {
+        let .Some(k) = store.values.key_at(i) else { continue }
+        let .Some(v) = store.values.val_at_view(i) else { continue }
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(k)
+        match v.to_owned() {
+            .Bool { v: b } => jb.push_bool(b)
+            .Number { v: x } => jb.push_f32(x)
+            .Vec2 { v: p } => {
+                jb.push_byte(91u8)
+                jb.push_f32(p[0u64])
+                jb.push_byte(44u8)
+                jb.push_f32(p[1u64])
+                jb.push_byte(93u8)
+            }
+            .Vec3 { v: p } => jb.push_f32_3(p)
+            .Vec4 { v: p } => jb.push_f32_4(p)
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn arcade_results_view_json(a: Arcade) -> str {
+    let has_hits = !a.hits_json.is_empty() && a.hits_json != "{}"
+    if a.plugin_answers.is_empty() && !has_hits { return "" }
+    let jb = JsonBuf.with_capacity(192u64)
+    jb.push_byte(123u8)
+    let first = true
+    if has_hits {
+        if json_parse(a.hits_json) is .Ok(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                if !first { jb.push_byte(44u8) }
+                jb.push_key(keys[i])
+                jb.push_raw(std.json.encode<std.json.Value>(values[i]))
+                first = false
+            }
+        }
+    }
+    for i in 0u64..a.plugin_answers.len() {
+        let ans = a.plugin_answers[i]
+        if !first { jb.push_byte(44u8) }
+        jb.push_key(ans.key)
+        jb.push_raw(ans.value_json)
+        first = false
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn arcade_nav_view_json(a: Arcade) -> str {
+    let .Some(nav) = a.navigation else { return "" }
+    if nav.followers.is_empty() { return "" }
+    let jb = JsonBuf.with_capacity(512u64)
+    nav_followers(mut jb, nav, true)
+    jb.into_str()
+}
+
+/// A plugin can supply a spot for a plain scene marker. Pull its fixed
+/// transform from the template only when a spot actually needs it. Movable
+/// markers keep reading their live pose each time the view is requested.
+fn Arcade.resolve_static_spots(mut a: Arcade, project: Project) {
+    for i in 0u64..a.runtime.spots.len() {
+        let .Some(id) = a.runtime.spots.key_at(i) else { continue }
+        if a.actor_index(id) is .Some(_) { continue }
+        let .Some(raw) = a.runtime.spots.val_at_view(i) else { continue }
+        let .Ok(v) = json_parse(raw.to_owned()) else { continue }
+        if !v.is_object() || v.get_view("position") is .Some(_) { continue }
+        let .Some(index) = project.find_entity(id) else { continue }
+        let wp = authored_world_pose(project, a.terrain, index)
+        let key = id.to_owned()
+        let text = std.json.encode<std.json.Value>(v)
+        let bytes: [u8] = text
+        let out = JsonBuf.with_capacity(bytes.len() + 64u64)
+        out.push_raw(std.text.from_utf8_lossy(bytes[0u64..(bytes.len() - 1u64)]))
+        if bytes.len() > 2u64 { out.push_byte(44u8) }
+        out.push_raw("\"position\":")
+        out.push_f32_3(wp.translation)
+        out.push_byte(125u8)
+        let _ = a.runtime.spots.insert(move key, out.into_str())
+    }
+}
+
+fn arcade_npc_view_json(a: Arcade) -> str {
+    let rt = a.runtime
+    if !rt.npc_frame_json.is_empty() { return rt.npc_frame_json.clone() }
+    let has_world = !rt.npc_world_json.is_empty()
+    let has_spots = !rt.spots.is_empty()
+    let has_policies = !rt.policies.is_empty()
+    let has_orders = !rt.npc_actor_orders.is_empty()
+    if !has_world && !has_spots && !has_policies && !has_orders { return "" }
+    let world_val: Option<std.json.Value> = if has_world {
+        match json_parse(rt.npc_world_json) { .Ok(v) => .Some(v), .Err(_) => .None }
+    } else {
+        .None
+    }
+    let jb = JsonBuf.with_capacity(256u64)
+    jb.push_byte(123u8)
+    let first = true
+    if has_world {
+        jb.push_raw("\"world\":")
+        jb.push_raw(rt.npc_world_json)
+        first = false
+        if world_val is .Some(wv) {
+            if wv.get_view("agents") is .Some(av) {
+                jb.push_raw(",\"agents\":")
+                jb.push_raw(std.json.encode<std.json.Value>(av))
+            }
+            if !has_spots && wv.get_view("spots") is .Some(sv) {
+                jb.push_raw(",\"spots\":")
+                jb.push_raw(std.json.encode<std.json.Value>(sv))
+            }
+        }
+    }
+    if has_spots {
+        if !first { jb.push_byte(44u8) }
+        jb.push_raw("\"spots\":{")
+        for i in 0u64..rt.spots.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            if rt.spots.key_at(i) is .Some(k) && rt.spots.val_at_view(i) is .Some(v) {
+                let spot_id = k.to_owned()
+                let raw_spot = v.to_owned()
+                jb.push_key(spot_id)
+                let injected = false
+                if json_parse(raw_spot) is .Ok(sv) && sv.is_object() && sv.get_view("position") is .None {
+                    let spot_pos: Option<[f32; 3]> = if a.poses.get_view(spot_id) is .Some(pose) {
+                        .Some(pose.at.translation)
+                    } else if a.actor_index(spot_id) is .Some(ai) {
+                        .Some(a.sdk.spot(ai).translation)
+                    } else {
+                        .None
+                    }
+                    if spot_pos is .Some(pos) {
+                        let sb: [u8] = raw_spot
+                        if sb.len() >= 2u64 && sb[sb.len() - 1u64] == 125u8 {
+                            let pre = std.text.from_utf8_lossy(sb[0u64..(sb.len() - 1u64)])
+                            jb.push_raw(pre)
+                            if sb.len() > 2u64 { jb.push_byte(44u8) }
+                            jb.push_raw("\"position\":")
+                            jb.push_f32_3(pos)
+                            jb.push_byte(125u8)
+                            injected = true
+                        }
+                    }
+                }
+                if !injected { jb.push_raw(raw_spot) }
+            }
+        }
+        jb.push_byte(125u8)
+        first = false
+    }
+    if has_policies {
+        if !first { jb.push_byte(44u8) }
+        jb.push_raw("\"policies\":{")
+        for i in 0u64..rt.policies.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            if rt.policies.key_at(i) is .Some(k) && rt.policies.val_at_view(i) is .Some(v) {
+                jb.push_key(k)
+                jb.push_raw(v)
+            }
+        }
+        jb.push_byte(125u8)
+        first = false
+    }
+    if has_orders {
+        if !first { jb.push_byte(44u8) }
+        jb.push_raw("\"actors\":{")
+        for i in 0u64..rt.npc_actor_orders.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            if rt.npc_actor_orders.key_at(i) is .Some(k) && rt.npc_actor_orders.val_at_view(i) is .Some(v) {
+                jb.push_key(k)
+                jb.push_raw(v)
+            }
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Builds a direct typed `WorldView` of `a` for a hook or external runner step.
+pub fn Arcade.make_world_view(
+    a: Arcade,
+    tick: u32,
+    seat: u32,
+    seed: u32,
+    controls_override: Option<ControlsState>,
+) -> WorldView {
+    let contacts = Vec.with_capacity<ContactEvent>(a.physics.callback_count())
+    for i in 0u64..a.physics.callback_count() {
+        contacts.push(a.physics.events[i].clone_event())
+    }
+    let controls = match controls_override {
+        .Some(c) => c.clone()
+        .None => a.controls.for_sequence(a.runtime.sequences.skip_isolation)
+    }
+    a.runtime.sound_rt.show_clock(mut controls, tick)
+    let level_json = match a.runtime.levels {
+        .Some(lv) => a.level_view_json()
+        .None => ""
+    }
+    let sound_cursors_json = if a.named_sounds.is_empty() { "" } else { a.named_sounds.view_json() }
+    let sequence_json = if a.runtime.sequences.is_active() { a.runtime.sequences.state_json() } else { "" }
+    let actor_views = a.sdk.actor_views()
+    for ai in 0u64..actor_views.len() {
+        if a.poses.get_view(actor_views[ai].id) is .Some(p) {
+            actor_views[ai].clip = match p.look.clip { .Some(c) => .Some(c.clone()), .None => .None }
+            actor_views[ai].seconds = a.clock_of(actor_views[ai].id)
+            if p.look.animation is .Some(anim_b) {
+                let ab = JsonBuf.with_capacity(64u64)
+                push_animation_json(mut ab, anim_b.view())
+                actor_views[ai].animation_json = ab.into_str()
+            }
+        }
+    }
+    WorldView {
+        world_id: a.sdk.world_id.clone()
+        tick: tick
+        seat: seat
+        dt: 1.0 / HZ.to_f64()
+        seed: seed
+        controls: move controls
+        actors: move actor_views
+        free_pools: a.sdk.free_pool_slots()
+        contacts: move contacts
+        camera: .Some(a.camera)
+        weather: a.weather
+        weather_wind: a.weather.wind
+        weather_rain: a.weather.rain
+        level_json: move level_json
+        npc_json: arcade_npc_view_json(a)
+        results_json: arcade_results_view_json(a)
+        params_json: arcade_params_view_json(a.params)
+        triggers_json: a.params.frame_triggers()
+        sound_cursors_json: move sound_cursors_json
+        sequence_json: move sequence_json
+        sequence_events_json: if a.runtime.sequences.tick_events.is_empty() { "" } else { a.runtime.sequences.events_json() }
+        actor_nav_json: arcade_nav_view_json(a)
+    }
+}
+
+/// Lightweight `WorldView` for standalone scripts whose compiled AST only reads
+/// tick/seed/seat/dt/controls/contacts (`!VenomScriptModule.needs_full_view()`).
+/// Avoids cloning all actor views, poses, and optional JSON views on every tick.
+pub fn Arcade.make_world_view_lite(
+    a: Arcade,
+    tick: u32,
+    seat: u32,
+    seed: u32,
+) -> WorldView {
+    let contacts = Vec.with_capacity<ContactEvent>(a.physics.callback_count())
+    for i in 0u64..a.physics.callback_count() {
+        contacts.push(a.physics.events[i].clone_event())
+    }
+    let controls = a.controls.for_sequence(a.runtime.sequences.skip_isolation)
+    a.runtime.sound_rt.show_clock(mut controls, tick)
+    WorldView {
+        world_id: a.sdk.world_id.clone()
+        tick: tick
+        seat: seat
+        dt: 1.0 / HZ.to_f64()
+        seed: seed
+        controls: move controls
+        actors: Vec.new<ActorView>()
+        free_pools: Vec.new<FreePoolSlot>()
+        contacts: move contacts
+        camera: .Some(a.camera)
+        weather: a.weather
+        weather_wind: a.weather.wind
+        weather_rain: a.weather.rain
+        level_json: ""
+        npc_json: ""
+        results_json: ""
+        params_json: ""
+        triggers_json: ""
+        sound_cursors_json: ""
+        sequence_json: ""
+        sequence_events_json: ""
+        actor_nav_json: ""
+    }
+}
+
+priv fn arcade_make_view(a: Arcade, tick: u32, seat: u32, seed: u32) -> WorldView {
+    a.make_world_view(tick, seat, seed, .None)
+}

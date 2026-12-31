@@ -1,0 +1,452 @@
+/// Makes the ground mesh of far cells, simple stand-in shapes, and tufts of plants.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Terrain Mesh Generation (`grid()` with Curvature, Horizon Angles & Skirts)
+// ---------------------------------------------------------------------------
+
+priv fn far_srgb_rgba(rgb: u32, a: u8) -> [u8; 4] {
+    [((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), a]
+}
+
+priv fn far_normal8_curv(n_in: pe_math.Vec3, curv: f32) -> [u8; 4] {
+    let n = if n_in.length_squared() > 1e-12f32 { n_in.normalize() } else { pe_math.Vec3.unit_y() }
+    let c = std.f32.round(pe_math.f32_clamp(curv, -1.0f32, 1.0f32) * 127.0f32).to_i32().to_i8().to_u8()
+    [
+        (n.x * 127.0f32).to_i32().to_i8().to_u8()
+        (n.y * 127.0f32).to_i32().to_i8().to_u8()
+        (n.z * 127.0f32).to_i32().to_i8().to_u8()
+        c
+    ]
+}
+
+priv fn far_push_terrain_vertex(mut vb: Vec<u8>, p: pe_math.Vec3, c: [u8; 4], n: [u8; 4], h: [u8; 4]) {
+    far_push_f32_le(mut vb, p.x)
+    far_push_f32_le(mut vb, p.y)
+    far_push_f32_le(mut vb, p.z)
+    vb.push(c[0u64]); vb.push(c[1u64]); vb.push(c[2u64]); vb.push(c[3u64])
+    vb.push(n[0u64]); vb.push(n[1u64]); vb.push(n[2u64]); vb.push(n[3u64])
+    vb.push(h[0u64]); vb.push(h[1u64]); vb.push(h[2u64]); vb.push(h[3u64])
+}
+
+priv fn far_build_grid(
+    mut vb: Vec<u8>,
+    mut ib: Vec<u32>,
+    w: u64,
+    positions: [pe_math.Vec3],
+    colors: [[u8; 4]],
+    kept: [bool],
+) {
+    if w < 2u64 { return }
+    let base = (vb.len() / FAR_TERRAIN_BYTES).to_u32()
+    let step_xz = pe_math.f32_max(std.f32.abs(positions[1u64].x - positions[0u64].x), 0.25f32)
+    let horizons = Vec.with_capacity<[u8; 4]>(w * w)
+    let dirs: [[i64; 2]; 4] = [[1i64, 0i64], [-1i64, 0i64], [0i64, 1i64], [0i64, -1i64]]
+    let half_pi = std.f32.PI * 0.5f32
+
+    for j in 0u64..w {
+        for i in 0u64..w {
+            let idx = j * w + i
+            let q = positions[idx]
+            let c = colors[idx]
+            let il = if i > 0u64 { i - 1u64 } else { 0u64 }
+            let ir = if i + 1u64 < w { i + 1u64 } else { w - 1u64 }
+            let jd = if j > 0u64 { j - 1u64 } else { 0u64 }
+            let ju = if j + 1u64 < w { j + 1u64 } else { w - 1u64 }
+            let pl = positions[j * w + il]
+            let pr = positions[j * w + ir]
+            let pd = positions[jd * w + i]
+            let pu = positions[ju * w + i]
+            let dx = pr.sub(pl)
+            let dz = pu.sub(pd)
+            let avg_y = (pl.y + pr.y + pd.y + pu.y) * 0.25f32
+            let curv = pe_math.f32_clamp((q.y - avg_y) / (step_xz * 0.5f32), -1.0f32, 1.0f32)
+
+            let h4: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+            for d_idx in 0u64..4u64 {
+                let di = dirs[d_idx][0u64]
+                let dj = dirs[d_idx][1u64]
+                let max_tan = 0.0f32
+                let k: i64 = 1i64
+                while k <= 8i64 {
+                    let ni = i.to_i64() + di * k
+                    let nj = j.to_i64() + dj * k
+                    if ni < 0i64 || nj < 0i64 || ni >= w.to_i64() || nj >= w.to_i64() { break }
+                    let q2 = positions[nj.to_u64() * w + ni.to_u64()]
+                    let ddx = q2.x - q.x
+                    let ddz = q2.z - q.z
+                    let dist = pe_math.f32_max(std.f32.sqrt(ddx * ddx + ddz * ddz), 1e-3f32)
+                    let tan_a = (q2.y - q.y) / dist
+                    if tan_a > max_tan { max_tan = tan_a }
+                    k += 1i64
+                }
+                let norm = pe_math.f32_clamp(std.f32.atan(max_tan) / half_pi, 0.0f32, 1.0f32)
+                h4[d_idx] = std.f32.round(norm * 255.0f32).to_u32().to_u8()
+            }
+            horizons.push(h4)
+            far_push_terrain_vertex(mut vb, q, c, far_normal8_curv(dz.cross(dx), curv), h4)
+        }
+    }
+
+    let qside = w - 1u64
+    for j in 0u64..qside {
+        for i in 0u64..qside {
+            if kept[j * qside + i] {
+                let a = base + (j * w + i).to_u32()
+                let b = base + ((j + 1u64) * w + i).to_u32()
+                let c = base + ((j + 1u64) * w + i + 1u64).to_u32()
+                let d = base + (j * w + i + 1u64).to_u32()
+                ib.push(a); ib.push(b); ib.push(c)
+                ib.push(a); ib.push(c); ib.push(d)
+            }
+        }
+    }
+
+    // Skirts along grid borders and live-cell holes hide T-junctions across LOD levels.
+    let last = qside - 1u64
+    let up_n = far_normal8_curv(pe_math.Vec3.unit_y(), 0.0f32)
+    let emit_skirt = |ai: u64, aj: u64, bi: u64, bj: u64| {
+        let s = (vb.len() / FAR_TERRAIN_BYTES).to_u32()
+        let ia = aj * w + ai
+        let ib_idx = bj * w + bi
+        let qa = positions[ia]; let ca = colors[ia]; let ha = horizons[ia]
+        let qb = positions[ib_idx]; let cb = colors[ib_idx]; let hb = horizons[ib_idx]
+        let ca2: [u8; 4] = [ca[0u64], ca[1u64], ca[2u64], 200u8]
+        let cb2: [u8; 4] = [cb[0u64], cb[1u64], cb[2u64], 200u8]
+        far_push_terrain_vertex(mut vb, qa, ca, up_n, ha)
+        far_push_terrain_vertex(mut vb, pe_math.Vec3.new(qa.x, qa.y - FAR_SKIRT_M, qa.z), ca2, up_n, ha)
+        far_push_terrain_vertex(mut vb, qb, cb, up_n, hb)
+        far_push_terrain_vertex(mut vb, pe_math.Vec3.new(qb.x, qb.y - FAR_SKIRT_M, qb.z), cb2, up_n, hb)
+        ib.push(s); ib.push(s + 1u32); ib.push(s + 3u32)
+        ib.push(s); ib.push(s + 3u32); ib.push(s + 2u32)
+    }
+    for j in 0u64..qside {
+        for i in 0u64..qside {
+            if !kept[j * qside + i] { continue }
+            if j == 0u64 || !kept[(j - 1u64) * qside + i] { emit_skirt(i, j, i + 1u64, j) }
+            if i == last || !kept[j * qside + i + 1u64] { emit_skirt(i + 1u64, j, i + 1u64, j + 1u64) }
+            if j == last || !kept[(j + 1u64) * qside + i] { emit_skirt(i + 1u64, j + 1u64, i, j + 1u64) }
+            if i == 0u64 || !kept[j * qside + i - 1u64] { emit_skirt(i, j + 1u64, i, j) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-In Unit Proxy Geometry (`[-1, 1]^3`)
+// ---------------------------------------------------------------------------
+
+priv fn far_push_proxy_vert(mut vb: Vec<u8>, p: pe_math.Vec3, n: pe_math.Vec3) {
+    far_push_f32_le(mut vb, p.x); far_push_f32_le(mut vb, p.y); far_push_f32_le(mut vb, p.z)
+    far_push_f32_le(mut vb, n.x); far_push_f32_le(mut vb, n.y); far_push_f32_le(mut vb, n.z)
+}
+
+priv fn far_build_box_mesh(height: f32) -> (Vec<u8>, Vec<u32>) {
+    let vb = Vec.with_capacity<u8>(24u64 * FAR_PROXY_BYTES)
+    let ib = Vec.with_capacity<u32>(36u64)
+    let (x, y, z) = (pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z())
+    let axes = [(x, y, z), (x.neg(), z, y), (y, z, x), (y.neg(), x, z), (z, x, y), (z.neg(), y, x)]
+    for face in axes {
+        let base = (vb.len() / FAR_PROXY_BYTES).to_u32()
+        for corner in [(-1.0f32, -1.0f32), (1.0f32, -1.0f32), (1.0f32, 1.0f32), (-1.0f32, 1.0f32)] {
+            let pos = face.0.add(face.1.scale(corner.0)).add(face.2.scale(corner.1))
+            pos.y *= height
+            far_push_proxy_vert(mut vb, pos, face.0)
+        }
+        ib.append_copy([base, base + 1u32, base + 2u32, base, base + 2u32, base + 3u32])
+    }
+    (move vb, move ib)
+}
+
+/// A geodesic sphere has 30 undirected edges. Reuse a midpoint where two faces meet.
+priv fn far_midpoint(a: u32, b: u32, mut points: Vec<pe_math.Vec3>, mut cache: [u32; 144]) -> u32 {
+    let key = (std.num.min(a, b) * 12u32 + std.num.max(a, b)).to_u64()
+    if cache[key] != 0u32 { return cache[key] }
+    let m = points[a.to_u64()].add(points[b.to_u64()]).normalize()
+    cache[key] = points.len().to_u32()
+    points.push(m)
+    cache[key]
+}
+
+priv fn far_build_icosphere() -> (Vec<u8>, Vec<u32>) {
+    let t = (1.0f32 + std.f32.sqrt(5.0f32)) * 0.5f32
+    let points = Vec.with_capacity<pe_math.Vec3>(42u64)
+    let raw: [[f32; 3]; 12] = [
+        [-1.0f32, t, 0.0f32], [1.0f32, t, 0.0f32], [-1.0f32, -t, 0.0f32], [1.0f32, -t, 0.0f32]
+        [0.0f32, -1.0f32, t], [0.0f32, 1.0f32, t], [0.0f32, -1.0f32, -t], [0.0f32, 1.0f32, -t]
+        [t, 0.0f32, -1.0f32], [t, 0.0f32, 1.0f32], [-t, 0.0f32, -1.0f32], [-t, 0.0f32, 1.0f32]
+    ]
+    for p in raw { points.push(pe_math.Vec3.from_array(p).normalize()) }
+    let faces: [[u32; 3]; 20] = [
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11]
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8]
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9]
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]
+    ]
+    let cache = [0u32; 144]
+    let ib = Vec.with_capacity<u32>(240u64)
+    for f in faces {
+        let ab = far_midpoint(f[0], f[1], mut points, mut cache)
+        let bc = far_midpoint(f[1], f[2], mut points, mut cache)
+        let ca = far_midpoint(f[2], f[0], mut points, mut cache)
+        ib.append_copy([f[0], ab, ca, f[1], bc, ab, f[2], ca, bc, ab, bc, ca])
+    }
+    let vb = Vec.with_capacity<u8>(points.len() * FAR_PROXY_BYTES)
+    for p in points { far_push_proxy_vert(mut vb, p, p) }
+    (move vb, move ib)
+}
+
+priv fn far_cap(mut vb: Vec<u8>, mut ib: Vec<u32>, y: f32) {
+    let c = (vb.len() / FAR_PROXY_BYTES).to_u32()
+    let normal = pe_math.Vec3.new(0.0f32, y, 0.0f32)
+    far_push_proxy_vert(mut vb, normal, normal)
+    for i in 0u32..17u32 {
+        let a = std.f32.PI * 2.0f32 * i.to_f32() / 16.0f32
+        far_push_proxy_vert(mut vb, pe_math.Vec3.new(std.f32.cos(a), y, std.f32.sin(a)), normal)
+    }
+    for i in 0u32..16u32 {
+        let a = c + 1u32 + i
+        if y > 0.0f32 { ib.append_copy([c, a + 1u32, a]) } else { ib.append_copy([c, a, a + 1u32]) }
+    }
+}
+
+priv fn far_build_cylinder_mesh() -> (Vec<u8>, Vec<u32>) {
+    let vb = Vec.with_capacity<u8>(70u64 * FAR_PROXY_BYTES)
+    let ib = Vec.with_capacity<u32>(192u64)
+    for s in 0u32..17u32 {
+        let th = std.f32.PI * 2.0f32 * s.to_f32() / 16.0f32
+        let cx = std.f32.cos(th)
+        let sz = std.f32.sin(th)
+        let n = pe_math.Vec3.new(cx, 0.0f32, sz)
+        far_push_proxy_vert(mut vb, pe_math.Vec3.new(cx, -1.0f32, sz), n)
+        far_push_proxy_vert(mut vb, pe_math.Vec3.new(cx, 1.0f32, sz), n)
+    }
+    for s in 0u32..16u32 {
+        let a = s * 2u32
+        ib.append_copy([a, a + 1u32, a + 2u32, a + 2u32, a + 1u32, a + 3u32])
+    }
+    far_cap(mut vb, mut ib, -1.0f32)
+    far_cap(mut vb, mut ib, 1.0f32)
+    (move vb, move ib)
+}
+
+priv fn far_build_capsule_mesh() -> (Vec<u8>, Vec<u32>) {
+    let vb = Vec.with_capacity<u8>(150u64 * FAR_PROXY_BYTES)
+    let ib = Vec.with_capacity<u32>(756u64)
+    for ring in 0u32..10u32 {
+        let t = (std.f32.PI * 0.5f32) * (ring % 5u32).to_f32() / 4.0f32
+        let upper = ring < 5u32
+        let ny = if upper { std.f32.cos(t) } else { -std.f32.sin(t) }
+        let r = if upper { std.f32.sin(t) } else { std.f32.cos(t) }
+        let y = (if upper { 0.5f32 } else { -0.5f32 }) + ny * 0.5f32
+        for s in 0u32..15u32 {
+            let a = std.f32.PI * 2.0f32 * s.to_f32() / 14.0f32
+            let x = r * std.f32.cos(a)
+            let z = r * std.f32.sin(a)
+            far_push_proxy_vert(mut vb, pe_math.Vec3.new(x, y, z), pe_math.Vec3.new(x, ny, z).normalize())
+        }
+    }
+    for ring in 0u32..9u32 {
+        for s in 0u32..14u32 {
+            let a = ring * 15u32 + s
+            let b = a + 15u32
+            ib.append_copy([a, b, a + 1u32, a + 1u32, b, b + 1u32])
+        }
+    }
+    (move vb, move ib)
+}
+
+priv fn far_build_cone_mesh() -> (Vec<u8>, Vec<u32>) {
+    let vb = Vec.with_capacity<u8>(66u64 * FAR_PROXY_BYTES)
+    let ib = Vec.with_capacity<u32>(96u64)
+    let apex = pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let ny = 1.0f32 / std.f32.sqrt(5.0f32)
+    let nr = 2.0f32 / std.f32.sqrt(5.0f32)
+    for s in 0u32..16u32 {
+        let t0 = std.f32.PI * 2.0f32 * s.to_f32() / 16.0f32
+        let t1 = std.f32.PI * 2.0f32 * (s + 1u32).to_f32() / 16.0f32
+        let tm = (t0 + t1) * 0.5f32
+        let base = (vb.len() / FAR_PROXY_BYTES).to_u32()
+        far_push_proxy_vert(mut vb, apex, pe_math.Vec3.new(nr * std.f32.cos(tm), ny, nr * std.f32.sin(tm)))
+        for t in [t0, t1] {
+            let x = std.f32.cos(t)
+            let z = std.f32.sin(t)
+            far_push_proxy_vert(mut vb, pe_math.Vec3.new(x, -1.0f32, z), pe_math.Vec3.new(nr * x, ny, nr * z))
+        }
+        ib.append_copy([base, base + 2u32, base + 1u32])
+    }
+    far_cap(mut vb, mut ib, -1.0f32)
+    (move vb, move ib)
+}
+
+priv fn far_build_grass_mesh() -> (Vec<u8>, Vec<u32>) {
+    let vb = Vec.with_capacity<u8>(15u64 * FAR_PROXY_BYTES)
+    let ib = Vec.with_capacity<u32>(27u64)
+    let up = pe_math.Vec3.unit_y()
+    let offsets = [[0.0f32, 0.0f32, 1.0f32], [0.18f32, -0.10f32, 0.92f32], [-0.16f32, 0.14f32, 0.85f32]]
+    for i in 0u64..3u64 {
+        let angle = i.to_f32() * pe_math.TAU_F32 / 3.0f32
+        let right = pe_math.Vec3.new(std.f32.cos(angle), 0.0f32, std.f32.sin(angle))
+        let front = pe_math.Vec3.new(-right.z, 0.0f32, right.x)
+        let low = pe_math.Vec3.new(offsets[i][0], 0.0f32, offsets[i][1])
+        let mid = low.add(up.scale(offsets[i][2] * 0.52f32)).add(front.scale(0.14f32))
+        let tip = low.add(up.scale(offsets[i][2])).add(front.scale(0.36f32))
+        let lower = up.scale(0.8f32).add(front.scale(0.6f32)).normalize()
+        let upper = up.scale(0.88f32).add(front.scale(0.45f32)).normalize()
+        far_push_proxy_vert(mut vb, low.sub(right.scale(0.24f32)), lower)
+        far_push_proxy_vert(mut vb, low.add(right.scale(0.24f32)), lower)
+        far_push_proxy_vert(mut vb, mid.sub(right.scale(0.15f32)), upper)
+        far_push_proxy_vert(mut vb, mid.add(right.scale(0.15f32)), upper)
+        far_push_proxy_vert(mut vb, tip, up)
+        let base = i.to_u32() * 5u32
+        for j in [0u32, 1u32, 3u32, 0u32, 3u32, 2u32, 2u32, 3u32, 4u32] { ib.push(base + j) }
+    }
+    (move vb, move ib)
+}
+
+/// Vegetation coordinates depend on the cell and its lattice point. Moving
+/// the floating origin or installing the same cells in another order leaves
+/// the plants at the same place on the ground.
+@overflow(wrap)
+priv fn tuft_hash(n: u64) -> u64 {
+    let a = (n ^ (n >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let b = (a ^ (a >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    b ^ (b >> 31u64)
+}
+
+@overflow(wrap)
+fn tuft_seed(c: world.CellCoord, x: u64, z: u64) -> u64 {
+    let a = c.x.to_i64().to_u64().wrapping_mul(0x9e3779b185ebca87u64)
+    let b = c.y.to_i64().to_u64().wrapping_mul(0xc2b2ae3d27d4eb4fu64)
+    let d = c.z.to_i64().to_u64().wrapping_mul(0x165667b19e3779f9u64)
+    tuft_hash(a ^ b.rotate_left(17u64) ^ d.rotate_left(33u64) ^ ((x << 32u64) | z).wrapping_mul(0x27d4eb2f165667c5u64))
+}
+
+@inline
+priv fn tuft_unit(seed: u64) -> f32 { (seed >> 40u64).to_f32() / 16777216.0f32 }
+
+fn FarPack.ground_at(p: FarPack, size: f32, x: f32, z: f32) -> (f32, pe_math.Vec3) {
+    let n = std.num.max(1i64, p.segments).to_u64()
+    let w = n + 1u64
+    if p.heights.len() < w * w { return (0.0f32, pe_math.Vec3.unit_y()) }
+    let u = (x / size + 0.5f32).clamp(0.0f32, 0.9999f32) * n.to_f32()
+    let v = (z / size + 0.5f32).clamp(0.0f32, 0.9999f32) * n.to_f32()
+    let i = std.num.min(u.to_u64(), n - 1u64)
+    let j = std.num.min(v.to_u64(), n - 1u64)
+    let fx = u - i.to_f32()
+    let fz = v - j.to_f32()
+    let k = j * w + i
+    let a = p.heights[k].to_f32() * 0.01f32
+    let b = p.heights[k + 1u64].to_f32() * 0.01f32
+    let d = p.heights[k + w].to_f32() * 0.01f32
+    let e = p.heights[k + w + 1u64].to_f32() * 0.01f32
+    let h = (a * (1.0f32 - fx) + b * fx) * (1.0f32 - fz) + (d * (1.0f32 - fx) + e * fx) * fz
+    let span = std.num.max(0.001f32, size / n.to_f32())
+    let dx = ((b - a) * (1.0f32 - fz) + (e - d) * fz) / span
+    let dz = ((d - a) * (1.0f32 - fx) + (e - b) * fx) / span
+    (h, pe_math.Vec3.new(-dx, 1.0f32, -dz).normalize())
+}
+
+priv fn FarPack.footprints(p: FarPack) -> Vec<[f32; 5]> {
+    let rows = Vec.new<[f32; 5]>()
+    for i in 0u64..p.visuals.len() {
+        let v = p.visuals[i]
+        if !v.static_placement { continue }
+        let q = far_safe_quat(v.rotation)
+        let h = pe_math.Vec3.from_array(v.bounds_half).abs()
+        let radius = q.mul_vec3(pe_math.Vec3.unit_x()).abs().scale(h.x)
+            .add(q.mul_vec3(pe_math.Vec3.unit_y()).abs().scale(h.y))
+            .add(q.mul_vec3(pe_math.Vec3.unit_z()).abs().scale(h.z))
+        let pos = v.translation
+        rows.push([pos[0] - radius.x - 0.35f32, pos[0] + radius.x + 0.35f32, pos[2] - radius.z - 0.35f32, pos[2] + radius.z + 0.35f32, pos[1] - radius.y])
+    }
+    if p.visuals.is_empty() {
+        for i in 0u64..std.num.min(p.proxies.len() / 12u64, p.actors.len()) {
+            if !p.actors[i].is_empty() { continue }
+            let k = i * 12u64
+            let x = p.proxies[k + 1u64]
+            let z = p.proxies[k + 3u64]
+            let dx = std.f32.abs(p.proxies[k + 4u64]) + 0.35f32
+            let dz = std.f32.abs(p.proxies[k + 6u64]) + 0.35f32
+            rows.push([x - dx, x + dx, z - dz, z + dz, p.proxies[k + 2u64] - std.f32.abs(p.proxies[k + 5u64])])
+        }
+    }
+    rows
+}
+
+priv fn tuft_tint(page: Option<view FarPage>, cell: world.CellCoord, size: f32, x: f32, z: f32, seed: u64) -> f32 {
+    let rgb = 0x5b783eu32
+    if page is .Some(p) {
+        let gx = cell.x.to_i64() * p.segments + std.f32.round(x / size * p.segments.to_f32()).to_i64()
+        let gz = cell.z.to_i64() * p.segments + std.f32.round(z / size * p.segments.to_f32()).to_i64()
+        let i = std.num.max(0i64, std.num.min((gx - (p.origin[0] * p.segments - p.segments / 2i64)) / p.stride, p.side - 1i64))
+        let j = std.num.max(0i64, std.num.min((gz - (p.origin[1] * p.segments - p.segments / 2i64)) / p.stride, p.side - 1i64))
+        rgb = p.colors[(j * p.side + i).to_u64()]
+    }
+    let shade = 0.86f32 + 0.28f32 * tuft_unit(seed)
+    let warm = (tuft_unit(seed.rotate_left(19u64)) - 0.5f32) * 14.0f32
+    let r = (((rgb >> 16u32) & 255u32).to_f32() * shade * 0.94f32 + warm).clamp(18.0f32, 235.0f32).to_u32()
+    let g = (((rgb >> 8u32) & 255u32).to_f32() * shade * 1.06f32 + warm * 0.35f32).clamp(24.0f32, 240.0f32).to_u32()
+    let b = ((rgb & 255u32).to_f32() * shade * 0.84f32).clamp(12.0f32, 210.0f32).to_u32()
+    ((r << 16u32) | (g << 8u32) | b).to_f32()
+}
+
+fn FarPack.vegetation(p: FarPack, page: Option<view FarPage>, size: f32, offset: pe_math.Vec3, eye: pe_math.Vec3, budget: u64, mut rows: Vec<(u64, FarInstanceRow)>) {
+    let range_m = (size * 1.85f32).clamp(48.0f32, 96.0f32)
+    if budget == 0u64 || offset.distance(eye) > range_m + size * 0.85f32 { return }
+    let occupied = p.footprints()
+    let end = rows.len() + budget
+    let slot = size / 12.0f32
+    for iz in 0u64..12u64 {
+        for ix in 0u64..12u64 {
+            if rows.len() >= end { return }
+            let h0 = tuft_seed(p.cell, ix, iz)
+            if tuft_unit(h0) > 0.68f32 { continue }
+            let h1 = tuft_hash(h0 ^ 0x517cc1b727220a95u64)
+            let h2 = tuft_hash(h1 ^ 0x94d049bb133111ebu64)
+            let x = -size * 0.5f32 + (ix.to_f32() + 0.15f32 + 0.70f32 * tuft_unit(h0.rotate_left(13u64))) * slot
+            let z = -size * 0.5f32 + (iz.to_f32() + 0.15f32 + 0.70f32 * tuft_unit(h0.rotate_left(29u64))) * slot
+            let (h, n) = p.ground_at(size, x, z)
+            if n.y < 0.84f32 { continue }
+            let blocked = for k in 0u64..occupied.len() {
+                let a = occupied[k]
+                if x >= a[0] && x <= a[1] && z >= a[2] && z <= a[3] && a[4] <= h + 1.4f32 { break true }
+            } else { false }
+            if blocked { continue }
+            let point = offset.add(pe_math.Vec3.new(x, h, z))
+            let dist = point.distance(eye)
+            if dist > range_m { continue }
+            let fade = 1.0f32 - world.terrain_smooth(range_m * 0.62f32, range_m, dist)
+            if fade <= 0.02f32 || tuft_unit(h1) > fade * 1.15f32 { continue }
+            let rgb = tuft_tint(page, p.cell, size, x, z, h2)
+            let yaw = tuft_unit(h1.rotate_left(21u64)) * pe_math.TAU_F32
+            let tilted = n.lerp(pe_math.Vec3.unit_y(), 0.55f32).normalize()
+            let tilt = pe_math.Quat.from_xyzw(tilted.z, 0.0f32, -tilted.x, 1.0f32 + tilted.y).normalize()
+            let rot = tilt.mul_quat(pe_math.Quat.from_rotation_y(yaw)).normalize()
+            let weight = 0.55f32 + 0.45f32 * fade
+            let radius = (0.26f32 + 0.20f32 * tuft_unit(h1.rotate_left(7u64))) * weight
+            let height = (0.30f32 + 0.32f32 * tuft_unit(h2.rotate_left(11u64))) * weight
+            rows.push((FAR_SHAPE_GRASS, FarInstanceRow {
+                centre_mode: [point.x, point.y - 0.03f32, point.z, 2.0f32]
+                rot: rot.to_array()
+                half_color: [radius, height, radius, rgb]
+                material: [0.86f32, 0.0f32, 0.0f32, fade]
+            }))
+        }
+    }
+}
+
+fn far_upload_buffer(mut k: Keeper, label: str, bytes: [u8], usage: u32) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
+    let sz = std.num.max(bytes.len(), 4u64)
+    let aligned = (sz + 3u64) & ~3u64
+    let buf = k.buffer(.Geometry, label, aligned, usage | gpu.BUF_COPY_DST | gpu.BUF_STORAGE)?
+    if !bytes.is_empty() {
+        k.dev.queue_write_buffer(buf, 0u32, bytes)?
+    }
+    buf
+}
+
+priv fn far_upload_u32s(mut k: Keeper, label: str, words: [u32], usage: u32) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
+    let raw = Vec.with_capacity<u8>(words.len() * 4u64)
+    for i in 0u64..words.len() { far_push_u32_le(mut raw, words[i]) }
+    far_upload_buffer(mut k, label, raw.view_of(), usage)?
+}

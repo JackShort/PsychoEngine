@@ -1,0 +1,738 @@
+/// Carries out what scripts ask for: debug lines, levels, sounds, areas and changes of actors.
+namespace world
+
+priv fn arcade_apply_actor_translation(mut a: Arcade, id: str, tr: [f32; 3]) {
+    if a.actor_index(id) is .Some(ai) {
+        let own = a.sdk.edit_spot(ai)
+        own[0u64].translation = tr
+        let rot = a.sdk.spot(ai).rotation
+        let _ = a.physics.apply(id, .Teleport { translation: tr, rotation: rot })
+    }
+}
+
+fn arcade_json_vec3(v: std.json.Value, key: str) -> Option<[f32; 3]> {
+    if v.get_view(key) is .Some(.List { items }) && items.len() == 3u64 {
+        .Some([
+            (items[0u64].as_f64() ?? 0.0).to_f32(),
+            (items[1u64].as_f64() ?? 0.0).to_f32(),
+            (items[2u64].as_f64() ?? 0.0).to_f32(),
+        ])
+    } else {
+        .None
+    }
+}
+
+priv fn arcade_hex_nibble(c: u8) -> u32 {
+    if c >= 97u8 && c <= 102u8 { c.to_u32() - 87u32 }
+    else if c >= 65u8 && c <= 70u8 { c.to_u32() - 55u32 }
+    else if c >= 48u8 && c <= 57u8 { c.to_u32() - 48u32 }
+    else { 0u32 }
+}
+
+priv fn arcade_parse_debug_rgb(v: std.json.Value) -> u32 {
+    if v.get_view("rgb") is .Some(rv) {
+        if rv.as_f64() is .Some(n) { return n.to_u32() }
+    }
+    if v.get_view("color") is .Some(cv) {
+        match cv {
+            .Str { value: s } => {
+                if valid_color(s) {
+                    let b: [u8] = s
+                    let r = arcade_hex_nibble(b[1u64]) * 16u32 + arcade_hex_nibble(b[2u64])
+                    let g = arcade_hex_nibble(b[3u64]) * 16u32 + arcade_hex_nibble(b[4u64])
+                    let bl = arcade_hex_nibble(b[5u64]) * 16u32 + arcade_hex_nibble(b[6u64])
+                    return (r << 16u32) | (g << 8u32) | bl
+                }
+            }
+            .List { items } => {
+                if items.len() >= 3u64 {
+                    let r0 = items[0u64].as_f64() ?? 1.0
+                    let g0 = items[1u64].as_f64() ?? 1.0
+                    let b0 = items[2u64].as_f64() ?? 1.0
+                    let scale = if r0 <= 1.0 && g0 <= 1.0 && b0 <= 1.0 { 255.0 } else { 1.0 }
+                    let rc = pe_math.f32_clamp((r0 * scale).to_f32(), 0.0f32, 255.0f32).to_u32()
+                    let gc = pe_math.f32_clamp((g0 * scale).to_f32(), 0.0f32, 255.0f32).to_u32()
+                    let bc = pe_math.f32_clamp((b0 * scale).to_f32(), 0.0f32, 255.0f32).to_u32()
+                    return (rc << 16u32) | (gc << 8u32) | bc
+                }
+            }
+            .Number { .. } => {
+                if cv.as_f64() is .Some(n) { return n.to_u32() }
+            }
+            _ => {}
+        }
+    }
+    0xffffffu32
+}
+
+fn arcade_apply_debug_draw_json(mut buf: DebugDrawBuffer, text: str) {
+    let .Ok(v) = json_parse(text) else { return }
+    buf.clear()
+    if !buf.enabled { return }
+    if v is .Null { return }
+    buf.raw_json = .Some(text.clone())
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let dv = items[i]
+                let a = arcade_json_vec3(dv, "a") ?? arcade_json_vec3(dv, "from") ?? [0.0f32, 0.0f32, 0.0f32]
+                let b = arcade_json_vec3(dv, "b") ?? arcade_json_vec3(dv, "to") ?? [0.0f32, 1.0f32, 0.0f32]
+                buf.push_line(a, b, arcade_parse_debug_rgb(dv))
+            }
+        }
+        .Object { .. } => {
+            if v.get_view("lines") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let lv = items[i]
+                    let a = arcade_json_vec3(lv, "from") ?? arcade_json_vec3(lv, "a") ?? [0.0f32, 0.0f32, 0.0f32]
+                    let b = arcade_json_vec3(lv, "to") ?? arcade_json_vec3(lv, "b") ?? [0.0f32, 1.0f32, 0.0f32]
+                    buf.push_line(a, b, arcade_parse_debug_rgb(lv))
+                }
+            }
+            if v.get_view("rays") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let rv = items[i]
+                    let orig = arcade_json_vec3(rv, "origin") ?? arcade_json_vec3(rv, "from") ?? arcade_json_vec3(rv, "at") ?? [0.0f32, 0.0f32, 0.0f32]
+                    let dir = arcade_json_vec3(rv, "direction") ?? arcade_json_vec3(rv, "dir") ?? [0.0f32, 1.0f32, 0.0f32]
+                    let len = match rv.get_view("length") {
+                        .Some(x) => (x.as_f64() ?? 1.0).to_f32()
+                        .None => match rv.get_view("distance") {
+                            .Some(x) => (x.as_f64() ?? 1.0).to_f32()
+                            .None => 1.0f32
+                        }
+                    }
+                    let end: [f32; 3] = [
+                        orig[0u64] + dir[0u64] * len,
+                        orig[1u64] + dir[1u64] * len,
+                        orig[2u64] + dir[2u64] * len,
+                    ]
+                    buf.push_line(orig, end, arcade_parse_debug_rgb(rv))
+                }
+            }
+            if v.get_view("spheres") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let sv = items[i]
+                    let center = arcade_json_vec3(sv, "center") ?? arcade_json_vec3(sv, "at") ?? [0.0f32, 0.0f32, 0.0f32]
+                    let radius = match sv.get_view("radius") { .Some(x) => (x.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
+                    buf.prims.push(.Sphere { center, radius, rgb: arcade_parse_debug_rgb(sv) })
+                }
+            }
+            if v.get_view("boxes") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let bv = items[i]
+                    let rgb = arcade_parse_debug_rgb(bv)
+                    if arcade_json_vec3(bv, "min") is .Some(mn) && arcade_json_vec3(bv, "max") is .Some(mx) {
+                        buf.prims.push(.Box { min: mn, max: mx, rgb })
+                    } else {
+                        let center = arcade_json_vec3(bv, "center") ?? arcade_json_vec3(bv, "at") ?? [0.0f32, 0.0f32, 0.0f32]
+                        let half = match arcade_json_vec3(bv, "halfExtents") {
+                            .Some(h) => h
+                            .None => {
+                                let sz = arcade_json_vec3(bv, "size") ?? arcade_json_vec3(bv, "extents") ?? [1.0f32, 1.0f32, 1.0f32]
+                                [sz[0u64] * 0.5f32, sz[1u64] * 0.5f32, sz[2u64] * 0.5f32]
+                            }
+                        }
+                        let mn: [f32; 3] = [center[0u64] - half[0u64], center[1u64] - half[1u64], center[2u64] - half[2u64]]
+                        let mx: [f32; 3] = [center[0u64] + half[0u64], center[1u64] + half[1u64], center[2u64] + half[2u64]]
+                        buf.prims.push(.Box { min: mn, max: mx, rgb })
+                    }
+                }
+            }
+            if v.get_view("points") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let pv = items[i]
+                    let center = arcade_json_vec3(pv, "at") ?? arcade_json_vec3(pv, "position") ?? arcade_json_vec3(pv, "center") ?? [0.0f32, 0.0f32, 0.0f32]
+                    let sz = match pv.get_view("size") { .Some(x) => (x.as_f64() ?? 8.0).to_f32(), .None => 8.0f32 }
+                    let radius = pe_math.f32_max(sz * 0.01f32, 0.05f32)
+                    buf.prims.push(.Sphere { center, radius, rgb: arcade_parse_debug_rgb(pv) })
+                }
+            }
+            if v.get_view("labels") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let lv = items[i]
+                    let center = arcade_json_vec3(lv, "at") ?? arcade_json_vec3(lv, "position") ?? [0.0f32, 0.0f32, 0.0f32]
+                    buf.prims.push(.Sphere { center, radius: 0.05f32, rgb: arcade_parse_debug_rgb(lv) })
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn arcade_normalize_level_request(v: std.json.Value, tick: u32, default_lead: u32) -> str {
+    let .Object { keys, values } = v else { return std.json.encode<std.json.Value>(v) }
+    let has_level = v.get_view("level") is .Some(_) || v.get_view("id") is .Some(_)
+    let has_cancel = v.get_view("cancel") is .Some(_)
+    let has_preload = v.get_view("preload") is .Some(_)
+    let has_at = v.get_view("at") is .Some(_)
+    let has_target = has_level
+    let lead_ticks: u32 = match v.get_view("leadTicks") {
+        .Some(lv) => match lv.as_f64() {
+            .Some(n) => {
+                let c = if n < 1.0 { 1u32 } else if n > LEVEL_MAX_LEAD.to_f64() { LEVEL_MAX_LEAD } else { n.to_u32() }
+                c
+            }
+            .None => default_lead
+        }
+        .None => default_lead
+    }
+    let jb = JsonBuf.with_capacity(128u64)
+    jb.push_byte(123u8)
+    let first = true
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if !has_level && (k == "to" || k == "load" || k == "activate" || k == "switch") && values[i] is .Str { .. } {
+            if !first { jb.push_byte(44u8) }
+            jb.push_key("level")
+            jb.push_raw(std.json.encode<std.json.Value>(values[i]))
+            first = false
+            has_target = true
+            if k == "load" && !has_preload {
+                jb.push_raw(",\"preload\":true")
+                has_preload = true
+            }
+            continue
+        }
+        if !has_cancel && k == "unload" {
+            if !first { jb.push_byte(44u8) }
+            jb.push_raw("\"cancel\":true")
+            first = false
+            has_cancel = true
+            continue
+        }
+        if k == "action" && values[i] is .Str { value: act } {
+            if (act == "preload" || act == "load") && !has_preload {
+                if !first { jb.push_byte(44u8) }
+                jb.push_raw("\"preload\":true")
+                first = false
+                has_preload = true
+            } else if (act == "unload" || act == "cancel") && !has_cancel {
+                if !first { jb.push_byte(44u8) }
+                jb.push_raw("\"cancel\":true")
+                first = false
+                has_cancel = true
+            }
+            continue
+        }
+        if !first { jb.push_byte(44u8) }
+        jb.push_key(k)
+        jb.push_raw(std.json.encode<std.json.Value>(values[i]))
+        first = false
+    }
+    if has_target && !has_at && !has_preload && !has_cancel {
+        if !first { jb.push_byte(44u8) }
+        jb.push_key("at")
+        jb.push_u32(tick + lead_ticks)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+fn arcade_apply_level_json(mut a: Arcade, text: str, tick: u32) -> Result<(), str> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("invalid level request JSON") }
+    let lv = match a.runtime.levels {
+        .Some(lv0) => lv0.clone()
+        .None => LevelRuntime {
+            active_level: a.sdk.scene_id.clone(), entered_tick: 0u32
+            loader: LevelLoaderMachine.new(a.sdk.scene_id)
+            pending_carry: Vec.new<str>(), grid: .None, stream: .None
+            frame_shift: [0.0f64, 0.0f64, 0.0f64], transitions: 0u32
+        }
+    }
+    if v.get_view("leadTicks") is .Some(raw) {
+        let lead = raw.as_i64() ?? 0i64
+        if lead < 1i64 || lead > 600i64 { return .Err("transition needs 1–600 ticks of lead time before the game limit") }
+    }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                lv.request_json(arcade_normalize_level_request(items[i], tick, lv.lead_ticks), tick)?
+            }
+        }
+        .Object { .. } => {
+            lv.request_json(arcade_normalize_level_request(v, tick, lv.lead_ticks), tick)?
+        }
+        _ => return .Err("level request must be an object or array")
+    }
+    a.runtime.levels = .Some(move lv)
+    .Ok(())
+}
+
+fn arcade_enqueue_sound_order(mut a: Arcade, order_json: str) {
+    if a.runtime.sound_rt.scheduled is .Some(_) { a.effects.order(order_json); return }
+    let .Ok(v) = json_parse(order_json) else {
+        a.effects.order(order_json)
+        return
+    }
+    if v.get_view("move") is .Some(.Str { value: inst }) {
+        if arcade_json_vec3(v, "at") is .Some(p) {
+            let _ = a.runtime.sound_rt.active_positions.insert(inst.clone(), p)
+        }
+        if arcade_json_vec3(v, "velocity") is .Some(vel) {
+            let _ = a.runtime.sound_rt.active_velocities.insert(inst.clone(), vel)
+        }
+        a.effects.order(order_json)
+        return
+    }
+    if v.get_view("stop") is .Some(.Str { value: inst }) {
+        let _ = a.runtime.sound_rt.active_positions.remove(inst)
+        let _ = a.runtime.sound_rt.active_velocities.remove(inst)
+        a.effects.order(order_json)
+        return
+    }
+    if v.get_view("instance") is .Some(.Str { value: inst }) {
+        if arcade_json_vec3(v, "at") is .Some(p) {
+            let _ = a.runtime.sound_rt.active_positions.insert(inst.clone(), p)
+        }
+        if arcade_json_vec3(v, "velocity") is .Some(vel) {
+            let _ = a.runtime.sound_rt.active_velocities.insert(inst.clone(), vel)
+        }
+        let has_spatial_key = v.get_view("velocity") is .Some(_) || v.get_view("spatial") is .Some(_) || v.get_view("move") is .Some(_)
+        let is_transport_ctrl = v.get_view("action") is .Some(_) || v.get_view("sourceSample") is .Some(_)
+        if !has_spatial_key && !is_transport_ctrl {
+            if v.get_view("cue") is .Some(.Str { value: cue }) && valid_id(inst) && valid_id(cue) {
+                let is_tracked_source = a.sound_sources.source(cue) is .Some(_)
+                let has_extra_spatial = v.get_view("fade") is .Some(_) || v.get_view("pan") is .Some(_)
+                    || v.get_view("distance") is .Some(_) || v.get_view("rolloff") is .Some(_)
+                    || v.get_view("maxDistance") is .Some(_) || v.get_view("pitch") is .Some(_)
+                    || v.get_view("range") is .Some(_)
+                if !is_tracked_source || has_extra_spatial {
+                    let is_pos = v.get_view("at") is .Some(_) || v.get_view("pan") is .Some(_)
+                        || v.get_view("distance") is .Some(_) || v.get_view("rolloff") is .Some(_)
+                        || v.get_view("maxDistance") is .Some(_) || v.get_view("range") is .Some(_)
+                    let b: [u8] = order_json
+                    if b.len() >= 2u64 && b[b.len() - 1u64] == 125u8 {
+                        let prefix = std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)])
+                        let flag = if is_pos { "true" } else { "false" }
+                        a.effects.order("${prefix},\"spatial\":${flag}}")
+                        return
+                    }
+                }
+            }
+        }
+    }
+    a.effects.order(order_json)
+}
+
+priv fn arcade_apply_put_area(mut a: Arcade, area: str, text: str, tick: u32, mut events: Vec<SimEvent>) -> Result<(), str> {
+    if area == "params" { return a.script_param_changes(text,tick) }
+    if area == "triggers" { return a.params.script_triggers(text,tick,mut events) }
+    if area == "rumble" { return a.runtime.queue_rumble(text) }
+    if area == "decals" {
+        return a.runtime.apply_decal_json(text, tick, a.poses)
+    }
+    if area == "bends" {
+        if json_parse(text) is .Ok(.List { items }) {
+            a.runtime.bends.clear()
+            for bi in 0u64..items.len() {
+                let bv = items[bi]
+                let bid = if bv.get_view("id") is .Some(x) { x.as_str() ?? "bend_${bi}" } else { "bend_${bi}" }
+                let rad = if bv.get_view("radius") is .Some(x) { (x.as_f64() ?? 2.0).to_f32() } else { 2.0f32 }
+                let strg = if bv.get_view("strength") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
+                a.runtime.bends.push(RuntimeBend {
+                    id: move bid
+                    center: arcade_json_vec3(bv, "center") ?? [0.0f32, 0.0f32, 0.0f32]
+                    radius: rad
+                    direction: arcade_json_vec3(bv, "direction") ?? [1.0f32, 0.0f32, 0.0f32]
+                    strength: strg
+                })
+            }
+        }
+        return .Ok(())
+    }
+    if area == "materialParams" { return a.runtime.edit_named_materials(text) }
+    if area == "materials" { return a.runtime.edit_graph(true, text) }
+    if area == "passes" { return a.runtime.edit_graph(false, text) }
+    if area == "post" { return a.runtime.edit_post(text) }
+    if area == "lighting" { return a.runtime.script_weather(mut a.weather, text) }
+    if area == "views" {
+        a.runtime.edit_views(text)?
+        return .Ok(())
+    }
+    if area == "renderTargets" {
+        a.runtime.edit_targets(text)?
+        return .Ok(())
+    }
+    if area == "distant" {
+        a.runtime.distant_json = text.clone()
+        return .Ok(())
+    }
+    if area == "joints" {
+        if json_parse(text) is .Ok(jv) {
+            if jv is .List { items } {
+                for ji in 0u64..items.len() {
+                    let it = items[ji]
+                    if it.get_view("index") is .Some(iv) {
+                        let jidx = (iv.as_f64() ?? 0.0).to_u64()
+                        let bf: Option<f32> = if it.get_view("breakForce") is .Some(x) { match x.as_f64() { .Some(n) => .Some(n.to_f32()), .None => .None } } else { .None }
+                        let bt: Option<f32> = if it.get_view("breakTorque") is .Some(x) { match x.as_f64() { .Some(n) => .Some(n.to_f32()), .None => .None } } else { .None }
+                        a.physics.set_joint_break(jidx, bf, bt)?
+                    }
+                }
+            } else if jv.get_view("index") is .Some(iv) {
+                let jidx = (iv.as_f64() ?? 0.0).to_u64()
+                let bf: Option<f32> = if jv.get_view("breakForce") is .Some(x) { match x.as_f64() { .Some(n) => .Some(n.to_f32()), .None => .None } } else { .None }
+                let bt: Option<f32> = if jv.get_view("breakTorque") is .Some(x) { match x.as_f64() { .Some(n) => .Some(n.to_f32()), .None => .None } } else { .None }
+                a.physics.set_joint_break(jidx, bf, bt)?
+            }
+        }
+        return .Ok(())
+    }
+    .Ok(())
+}
+
+/// Puts an actor into play as it began, at `translation` if there is one. Answers where it stands and
+/// how it is turned.
+priv fn Arcade.wake_actor(mut a: Arcade, actor: u64, translation: Option<[f32; 3]>) -> ([f32; 3], [f32; 4]) {
+    a.sdk.set_active(actor, true)
+    let own = a.sdk.edit_actor(actor)
+    own[0u64].generation += 1u32
+    for bi in 0u64..own[0u64].bindings.len() {
+        own[0u64].bindings[bi].state_json = own[0u64].bindings[bi].initial_state_json.clone()
+    }
+    // #if pe-mesh-patches
+    a.wishes.cancel_patch(actor)
+    // #endif pe-mesh-patches
+    a.poses.begin_life(actor, own[0u64].generation)
+    let spot = a.sdk.edit_spot(actor)
+    spot[0u64].visible = true
+    if translation is .Some(tr) { spot[0u64].translation = tr }
+    (spot[0u64].translation, spot[0u64].rotation)
+}
+
+/// Applies all non-recursive `ScriptIntent` values onto `a` (shared by `arcade_process_intents`
+/// and external runners such as `engine/runner.blood`).
+pub fn Arcade.apply_intents(
+    mut a: Arcade,
+    intents: [ScriptIntent],
+    tick: u32,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), str> {
+    for ii in 0u64..intents.len() {
+        match intents[ii] {
+            .Spawn { target, translation, .. } => {
+                a.sdk_on = true
+                if a.actor_index(target.id) is .Some(ai) {
+                    let (pos, rot) = a.wake_actor(ai, translation)
+                    let _ = a.physics.apply(target.id, .Enabled { enabled: true })
+                    let _ = a.physics.apply(target.id, .Teleport { translation: pos, rotation: rot })
+                }
+            }
+            .Destroy { target, .. } => {
+                a.sdk_on = true
+                if a.actor_index(target.id) is .Some(ai) && a.sdk.actor(ai).active {
+                    a.sdk.set_active(ai, false)
+                    // #if pe-mesh-patches
+                    a.discard_patch(ai)
+                    // #endif pe-mesh-patches
+                    let own = a.sdk.edit_spot(ai)
+                    own[0u64].visible = false
+                    a.sdk.clear_timers_for(target.id)
+                    let _ = a.physics.apply(target.id, .Enabled { enabled: false })
+                }
+            }
+            .SendMessage { from_actor, target, binding, name, data_json } => {
+                a.sdk_on = true
+                let from_gen: u32 = match a.actor_index(from_actor) {
+                    .Some(fi) => a.sdk.actor(fi).generation
+                    .None => 0u32
+                }
+                let to_actor: str = match target {
+                    .Some(tr) => tr.id.clone()
+                    .None => ""
+                }
+                if a.sdk.serial == std.u32.MAX { return .Err("message counter exhausted") }
+                a.sdk.serial += 1u32
+                a.sdk.inbox.push(SdkMessage {
+                    tick, sequence: a.sdk.serial
+                    from_actor: from_actor.clone()
+                    from_gen: from_gen
+                    to_actor: move to_actor
+                    to_binding: binding.clone()
+                    name: name.clone()
+                    data_json: data_json.clone()
+                })
+            }
+            .ChangeTranslation { target, translation, .. } => {
+                let (has_body, _) = a.physics.find_body(target.id)
+                if !has_body { a.sdk_on = true }
+                arcade_apply_actor_translation(mut a, target.id, translation)
+            }
+            .WishActor { actor_id, change, .. } => {
+                if a.actor_index(actor_id) is .Some(ai) {
+                    a.wish_actor(ai, change.clone_change())?
+                }
+            }
+            .WriteComponent { target, key, value_json, .. } => {
+                a.sdk_on = true
+                if a.actor_index(target.id) is .Some(ai) {
+                    let own = a.sdk.edit_actor(ai)
+                    let _ = own[0u64].components.insert(key.clone(), value_json.clone())
+                }
+            }
+            .ScheduleTimer { owner_actor, owner_binding, key, delay, interval, data_json } => {
+                a.sdk_on = true
+                a.sdk.schedule_timer(owner_actor, owner_binding, key, tick + delay, interval, data_json)
+            }
+            .CancelTimer { owner_actor, owner_binding, key } => {
+                let _ = a.sdk.cancel_timer(owner_actor, owner_binding, key)
+            }
+            .Sound { cue, pitch, gain, .. } => {
+                let call = SoundCall.new(cue)
+                if pitch != 1.0f32 { call.pitch = .Some(pitch) }
+                if gain != 1.0f32 { call.gain = .Some(gain) }
+                a.effects.sounds.push(move call)
+            }
+            .SoundOrder { order_json, .. } => {
+                arcade_enqueue_sound_order(mut a, order_json)
+            }
+            .GameEvent { kind, detail_json, .. } => {
+                a.effects.signals.push(ScriptSignal { kind: kind.clone(), detail_json: detail_json.clone() })
+            }
+            .SetUi { ui_json } => {
+                a.ui_json = ui_json.clone()
+            }
+            .Finish { win, reason } => {
+                finish_out = .Some(MatchEnd {
+                    winner: if win { .Some(0u32) } else { .None }
+                    reason: reason.clone()
+                    tick: tick
+                    active: [1u64]
+                })
+            }
+            .WishCamera { lens } => {
+                a.wish_camera(lens)?
+            }
+            .DebugDraw { debug_json } => {
+                arcade_apply_debug_draw_json(mut a.runtime.debug_draw, debug_json)
+            }
+            .Level { level_json } => {
+                arcade_apply_level_json(mut a, level_json, tick)?
+            }
+            .Npc { actor_id, npc_json } => {
+                match actor_id {
+                    .Some(aid) => { let _ = a.runtime.npc_actor_orders.insert(aid.clone(), npc_json.clone()) }
+                    .None => { a.runtime.npc_world_json = npc_json.clone() }
+                }
+            }
+            .Queries { queries_json } => {
+                a.runtime.queries_json = queries_json.clone()
+            }
+            .PluginCall { owner, key, plugin, method, args_json } => {
+                a.wish_plugin(owner, key, plugin, method, args_json)?
+            }
+            .Weather { weather_json } => {
+                a.runtime.script_weather(mut a.weather, weather_json)?
+            }
+            .Sequence { sequence_json } => {
+                a.runtime.sequences.command(sequence_json, tick)?
+            }
+            .Progress { progress_json } => {
+                a.wish_progress(progress_json)?
+            }
+            .PutArea { area, data_json } => {
+                let events = Vec.new<SimEvent>()
+                arcade_apply_put_area(mut a, area, data_json, tick, mut events)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+@inline(never)
+priv fn arcade_process_plain_intent(
+    mut a: Arcade,
+    tick: u32,
+    intent: ScriptIntent,
+    mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    match intent {
+        .Spawn { .. } | .Destroy { .. } => {}
+        .ChangeTranslation { target, translation, .. } => {
+            // Where a body is stands in the physics already
+            let (has_body, _) = a.physics.find_body(target.id)
+            if !has_body { a.sdk_on = true }
+            arcade_apply_actor_translation(mut a, target.id, translation)
+        }
+        .WishActor { actor_id, change, .. } => {
+            if a.actor_index(actor_id) is .Some(ai) {
+                let _ = a.wish_actor(ai, change.clone_change())
+            }
+        }
+        .WriteComponent { target, key, value_json, .. } => {
+            a.sdk_on = true
+            if a.actor_index(target.id) is .Some(ai) {
+                let own = a.sdk.edit_actor(ai)
+                let _ = own[0u64].components.insert(key.clone(), value_json.clone())
+            }
+        }
+        .ScheduleTimer { owner_actor, owner_binding, key, delay, interval, data_json } => {
+            a.sdk_on = true
+            a.sdk.schedule_timer(owner_actor, owner_binding, key, tick + delay, interval, data_json)
+        }
+        .CancelTimer { owner_actor, owner_binding, key } => {
+            if a.sdk.cancel_timer(owner_actor, owner_binding, key) {
+                events.push(SimEvent.new(tick, "timer.cancelled", key))
+            }
+        }
+        .SendMessage { from_actor, target, binding, name, data_json } => {
+            a.sdk_on = true
+            let from_gen: u32 = match a.actor_index(from_actor) {
+                .Some(fi) => a.sdk.actor(fi).generation
+                .None => 0u32
+            }
+            let to_actor: str = match target {
+                .Some(tr) => tr.id.clone()
+                .None => ""
+            }
+            let to_label = if to_actor.len() == 0u64 {
+                "world"
+            } else if binding.len() > 0u64 {
+                let sb = std.bytes.Bytes.with_capacity(to_actor.len() + 1u64 + binding.len())
+                sb.push_str(to_actor); sb.push_byte(47u8); sb.push_str(binding)
+                sb.into_str_lossy()
+            } else {
+                to_actor.clone()
+            }
+            let jb = JsonBuf.with_capacity(128u64)
+            jb.push_raw("{\"from\":")
+            jb.push_str(from_actor)
+            jb.push_raw(",\"to\":")
+            jb.push_str(to_label)
+            jb.push_raw(",\"name\":")
+            jb.push_str(name)
+            jb.push_byte(125u8)
+            events.push(SimEvent.new(tick, "message.sent", jb.into_str()))
+            if a.sdk.serial == std.u32.MAX { return .Err(.Runtime { msg: "message counter exhausted" }) }
+            a.sdk.serial += 1u32
+            a.sdk.inbox.push(SdkMessage {
+                tick, sequence: a.sdk.serial
+                from_actor: from_actor.clone()
+                from_gen: from_gen
+                to_actor: to_actor
+                to_binding: binding.clone()
+                name: name.clone()
+                data_json: data_json.clone()
+            })
+        }
+        .Sound { cue, pitch, gain, .. } => {
+            let call = SoundCall.new(cue)
+            // 1 changes nothing about a cue
+            if pitch != 1.0f32 { call.pitch = .Some(pitch) }
+            if gain != 1.0f32 { call.gain = .Some(gain) }
+            a.effects.sounds.push(move call)
+        }
+        .GameEvent { kind, detail_json, .. } => {
+            a.effects.signals.push(ScriptSignal { kind: kind.clone(), detail_json: detail_json.clone() })
+        }
+        .SetUi { ui_json } => {
+            a.ui_json = ui_json.clone()
+        }
+        .Finish { win, reason } => {
+            finish_out = .Some(MatchEnd {
+                winner: if win { .Some(0u32) } else { .None }
+                reason: reason.clone()
+                tick: tick
+                active: [1u64]
+            })
+        }
+        .WishCamera { lens } => {
+            if a.wish_camera(lens) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+        .SoundOrder { order_json, .. } => {
+            arcade_enqueue_sound_order(mut a, order_json)
+        }
+        .DebugDraw { debug_json } => {
+            arcade_apply_debug_draw_json(mut a.runtime.debug_draw, debug_json)
+        }
+        .Level { level_json } => {
+            if arcade_apply_level_json(mut a, level_json, tick) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+        .Npc { actor_id, npc_json } => {
+            match actor_id {
+                .Some(aid) => { let _ = a.runtime.npc_actor_orders.insert(aid.clone(), npc_json.clone()) }
+                .None => { a.runtime.npc_world_json = npc_json.clone() }
+            }
+        }
+        .Queries { queries_json } => {
+            a.runtime.queries_json = queries_json.clone()
+        }
+        .PluginCall { owner, key, plugin, method, args_json } => {
+            if a.wish_plugin(owner, key, plugin, method, args_json) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+        .Weather { weather_json } => {
+            if a.runtime.script_weather(mut a.weather, weather_json) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+        .Sequence { sequence_json } => {
+            if a.runtime.sequences.command(sequence_json, tick) is .Err(msg) {
+                return .Err(.Runtime { msg })
+            }
+        }
+        .Progress { progress_json } => {
+            if a.wish_progress(progress_json) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+        .PutArea { area, data_json } => {
+            if arcade_apply_put_area(mut a, area, data_json, tick, mut events) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn arcade_process_intents<M: GameplayModule>(
+    mut a: Arcade,
+    mut module: M,
+    tick: u32,
+    seat: u32,
+    seed: u32,
+    intents: [ScriptIntent],
+    mut budget: StepBudget,
+    mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    for ii in 0u64..intents.len() {
+        match intents[ii] {
+            .Spawn { target, translation, .. } => {
+                a.sdk_on = true
+                if a.actor_index(target.id) is .Some(ai) {
+                    let (pos, rot) = a.wake_actor(ai, translation)
+                    let _ = a.physics.apply(target.id, .Enabled { enabled: true })
+                    let _ = a.physics.apply(target.id, .Teleport { translation: pos, rotation: rot })
+                    events.push(SimEvent.new(tick, "entity.spawn", target.id))
+                    let nb = a.sdk.actor(ai).bindings.len()
+                    for bi in 0u64..nb {
+                        arcade_run_behavior_spawn(
+                            mut a, mut module, tick, seat, seed, ai, bi, mut budget, mut events, mut finish_out,
+                        )?
+                    }
+                }
+            }
+            .Destroy { target, .. } => {
+                a.sdk_on = true
+                if a.actor_index(target.id) is .Some(ai) {
+                    if a.sdk.actor(ai).active {
+                        let nb = a.sdk.actor(ai).bindings.len()
+                        for bi in 0u64..nb {
+                            arcade_run_behavior_destroy(
+                                mut a, mut module, tick, seat, seed, ai, bi, mut budget, mut events, mut finish_out,
+                            )?
+                        }
+                        a.sdk.set_active(ai, false)
+                        // #if pe-mesh-patches
+                        a.discard_patch(ai)
+                        // #endif pe-mesh-patches
+                        let own = a.sdk.edit_spot(ai)
+                        own[0u64].visible = false
+                        a.sdk.clear_timers_for(target.id)
+                        let _ = a.physics.apply(target.id, .Enabled { enabled: false })
+                        events.push(SimEvent.new(tick, "entity.destroy", target.id))
+                    }
+                }
+            }
+            _ => {
+                arcade_process_plain_intent(mut a, tick, intents[ii], mut events, mut finish_out)?
+            }
+        }
+    }
+    .Ok(())
+}

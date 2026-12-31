@@ -1,0 +1,280 @@
+/// Commands that change entities later, in a fixed order.
+namespace world
+
+// ============================================================================
+// Deferred Deterministic `CommandBuffer` (Canonical Entity-ID Order at Wave Barriers)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CmdOpKind {
+    Spawn
+    AddComponent
+    RemoveComponent
+    Despawn
+}
+
+/// Compact structural command record (48 bytes < 104 B).
+@derive(Copy, Eq, Show)
+pub struct StructuralCmd {
+    pub kind: CmdOpKind
+    pub sequence: u32
+    pub entity: EcsEntity
+    pub temp_id: u32
+    pub component_id: u32
+    pub mask: ComponentMask
+    pub payload_off: u64
+    pub payload_len: u32
+}
+
+/// Component payload attachment for deferred `Spawn` commands (16 bytes).
+@derive(Copy, Eq, Show)
+pub struct SpawnPayloadSpan {
+    pub spawn_seq: u32
+    pub component_id: u32
+    pub payload_off: u32
+    pub payload_len: u32
+}
+
+/// Deferred structural command buffer safe to populate from workers and apply deterministically
+/// at wave barriers in canonical `(kind_phase, entity_id / temp_id, component_id, sequence)` order.
+pub struct CommandBuffer {
+    pub cmds: Vec<StructuralCmd>
+    pub spawn_spans: Vec<SpawnPayloadSpan>
+    pub payload: Vec<u8>
+    pub next_seq: u32
+}
+
+pub fn CommandBuffer.new() -> CommandBuffer {
+    CommandBuffer {
+        cmds: Vec.new<StructuralCmd>()
+        spawn_spans: Vec.new<SpawnPayloadSpan>()
+        payload: Vec.new<u8>()
+        next_seq: 0u32
+    }
+}
+
+pub fn CommandBuffer.clear(mut cb: CommandBuffer) {
+    cb.cmds.clear()
+    cb.spawn_spans.clear()
+    cb.payload.clear()
+    cb.next_seq = 0u32
+}
+
+@deterministic
+pub fn CommandBuffer.spawn(mut cb: CommandBuffer, temp_id: u32, mask: ComponentMask) -> u32 {
+    let seq = cb.next_seq
+    cb.next_seq = cb.next_seq + 1u32
+    cb.cmds.push(StructuralCmd {
+        kind: .Spawn
+        sequence: seq
+        entity: EcsEntity.null()
+        temp_id
+        component_id: 0u32
+        mask
+        payload_off: 0u64
+        payload_len: 0u32
+    })
+    seq
+}
+
+/// Attaches raw binary component data to a deferred `spawn` command returned by `cb.spawn(...)`.
+@deterministic
+pub fn CommandBuffer.spawn_attach_bytes(
+    mut cb: CommandBuffer,
+    spawn_seq: u32,
+    component_id: u32,
+    raw: [u8],
+) {
+    let off = cb.payload.len().to_u32()
+    for i in 0u64..raw.len() { cb.payload.push(raw[i]) }
+    cb.spawn_spans.push(SpawnPayloadSpan {
+        spawn_seq
+        component_id
+        payload_off: off
+        payload_len: raw.len().to_u32()
+    })
+}
+
+pub fn CommandBuffer.spawn_attach_pod<T: std.Pod + std.Copy>(
+    mut cb: CommandBuffer,
+    spawn_seq: u32,
+    component_id: u32,
+    val: T,
+) {
+    let bs = std.pod.to_bytes<T>(val)
+    cb.spawn_attach_bytes(spawn_seq, component_id, bs.view_of())
+}
+
+@deterministic
+pub fn CommandBuffer.add_component_bytes(
+    mut cb: CommandBuffer,
+    entity: EcsEntity,
+    component_id: u32,
+    raw: [u8],
+) {
+    let seq = cb.next_seq
+    cb.next_seq = cb.next_seq + 1u32
+    let off = cb.payload.len()
+    for i in 0u64..raw.len() { cb.payload.push(raw[i]) }
+    cb.cmds.push(StructuralCmd {
+        kind: .AddComponent
+        sequence: seq
+        entity
+        temp_id: 0u32
+        component_id
+        mask: ComponentMask.empty()
+        payload_off: off
+        payload_len: raw.len().to_u32()
+    })
+}
+
+pub fn CommandBuffer.add_component_pod<T: std.Pod + std.Copy>(
+    mut cb: CommandBuffer,
+    entity: EcsEntity,
+    component_id: u32,
+    val: T,
+) {
+    let bs = std.pod.to_bytes<T>(val)
+    cb.add_component_bytes(entity, component_id, bs.view_of())
+}
+
+@deterministic
+pub fn CommandBuffer.remove_component(mut cb: CommandBuffer, entity: EcsEntity, component_id: u32) {
+    let seq = cb.next_seq
+    cb.next_seq = cb.next_seq + 1u32
+    cb.cmds.push(StructuralCmd {
+        kind: .RemoveComponent
+        sequence: seq
+        entity
+        temp_id: 0u32
+        component_id
+        mask: ComponentMask.empty()
+        payload_off: 0u64
+        payload_len: 0u32
+    })
+}
+
+@deterministic
+pub fn CommandBuffer.despawn(mut cb: CommandBuffer, entity: EcsEntity) {
+    let seq = cb.next_seq
+    cb.next_seq = cb.next_seq + 1u32
+    cb.cmds.push(StructuralCmd {
+        kind: .Despawn
+        sequence: seq
+        entity
+        temp_id: 0u32
+        component_id: 0u32
+        mask: ComponentMask.empty()
+        payload_off: 0u64
+        payload_len: 0u32
+    })
+}
+
+/// Merges a worker-local `CommandBuffer` into `dst` (order-independent after canonical `apply`).
+@deterministic
+pub fn CommandBuffer.merge_from(mut dst: CommandBuffer, src: CommandBuffer) {
+    let base_payload = dst.payload.len()
+    let base_seq = dst.next_seq
+    dst.payload.append_copy(src.payload)
+    for i in 0u64..src.cmds.len() {
+        let c = src.cmds[i]
+        dst.cmds.push(StructuralCmd {
+            kind: c.kind
+            sequence: base_seq + c.sequence
+            entity: c.entity
+            temp_id: c.temp_id
+            component_id: c.component_id
+            mask: c.mask
+            payload_off: base_payload + c.payload_off
+            payload_len: c.payload_len
+        })
+    }
+    for i in 0u64..src.spawn_spans.len() {
+        let sp = src.spawn_spans[i]
+        dst.spawn_spans.push(SpawnPayloadSpan {
+            spawn_seq: base_seq + sp.spawn_seq
+            component_id: sp.component_id
+            payload_off: (base_payload + sp.payload_off.to_u64()).to_u32()
+            payload_len: sp.payload_len
+        })
+    }
+    dst.next_seq = base_seq + src.next_seq
+}
+
+@deterministic
+@inline
+priv fn cmd_phase_rank(k: CmdOpKind) -> u32 {
+    match k {
+        .Spawn => 0u32
+        .AddComponent => 1u32
+        .RemoveComponent => 2u32
+        .Despawn => 3u32
+    }
+}
+
+@deterministic
+priv fn cmp_structural_cmd(a: StructuralCmd, b: StructuralCmd) -> Ordering {
+    let pa = cmd_phase_rank(a.kind)
+    let pb = cmd_phase_rank(b.kind)
+    if pa != pb { return if pa < pb { .Less } else { .Greater } }
+    if a.kind is .Spawn {
+        if a.temp_id != b.temp_id { return if a.temp_id < b.temp_id { .Less } else { .Greater } }
+        let mc = a.mask.cmp_order(b.mask)
+        if mc != 0i32 { return if mc < 0i32 { .Less } else { .Greater } }
+    } else {
+        if a.entity.index != b.entity.index {
+            return if a.entity.index < b.entity.index { .Less } else { .Greater }
+        }
+        if a.entity.generation != b.entity.generation {
+            return if a.entity.generation < b.entity.generation { .Less } else { .Greater }
+        }
+        if a.component_id != b.component_id {
+            return if a.component_id < b.component_id { .Less } else { .Greater }
+        }
+    }
+    if a.sequence < b.sequence { .Less } else if a.sequence > b.sequence { .Greater } else { .Equal }
+}
+
+/// Applies all queued structural commands at a wave barrier in canonical entity-ID order!
+/// Returns the spawned `EcsEntity` handles in canonical `temp_id` order and clears the buffer.
+@deterministic
+pub fn CommandBuffer.apply(mut cb: CommandBuffer, mut w: ArchetypeWorld) -> Vec<EcsEntity> {
+    let spawned = Vec.new<EcsEntity>()
+    if cb.cmds.is_empty() { return spawned }
+    let order = Vec.with_capacity<u64>(cb.cmds.len())
+    for i in 0u64..cb.cmds.len() { order.push(i) }
+    pe_codec.sort_u64_by(mut order, |ia: u64, ib: u64| -> Ordering { cmp_structural_cmd(cb.cmds[ia], cb.cmds[ib]) })
+
+    let pview = cb.payload.view_of()
+    for oi in 0u64..order.len() {
+        let c = cb.cmds[order[oi]]
+        match c.kind {
+            .Spawn => {
+                let ent = w.spawn_with_mask(c.mask)
+                // Apply any attached component payloads for this spawn command in component_id order.
+                for si in 0u64..cb.spawn_spans.len() {
+                    let sp = cb.spawn_spans[si]
+                    if sp.spawn_seq == c.sequence {
+                        let lo = sp.payload_off.to_u64()
+                        let hi = lo + sp.payload_len.to_u64()
+                        let _ = w.set_raw_bytes(ent, sp.component_id, pview[lo..hi])
+                    }
+                }
+                spawned.push(ent)
+            }
+            .AddComponent => {
+                let lo = c.payload_off
+                let hi = lo + c.payload_len.to_u64()
+                let _ = w.add_component_raw(c.entity, c.component_id, pview[lo..hi])
+            }
+            .RemoveComponent => {
+                let _ = w.remove_component(c.entity, c.component_id)
+            }
+            .Despawn => {
+                let _ = w.despawn(c.entity)
+            }
+        }
+    }
+    cb.clear()
+    spawned
+}

@@ -1,0 +1,452 @@
+/// The shapes, falloffs and forces of physics fields.
+namespace world
+
+// ============================================================================
+// Physics Field Types
+// ============================================================================
+
+/// Spatial volume defining where a `PhysicsField` applies.
+@derive(Copy, Eq, Show)
+pub enum FieldShape {
+    /// Sphere of radius `radius > 0` centered at `center`.
+    Sphere { center: [f32; 3], radius: f32 }
+    /// Oriented box centered at `center` with local `half_extents > 0` and orientation quaternion `rotation`.
+    OrientedBox { center: [f32; 3], half_extents: [f32; 3], rotation: [f32; 4] }
+    /// Finite cylinder centered at `center` along unit `axis` with `radius > 0` and `half_height > 0`.
+    Cylinder { center: [f32; 3], axis: [f32; 3], radius: f32, half_height: f32 }
+    /// Cone starting at `apex` extending `length > 0` along unit `axis` with half-angle cosine `cos_half_angle`.
+    Cone { apex: [f32; 3], axis: [f32; 3], length: f32, cos_half_angle: f32 }
+    /// Closed half-space `{ x | dot(x - point, unit(normal)) <= 0 }` with outward unit `normal`.
+    HalfSpace { point: [f32; 3], normal: [f32; 3] }
+    /// Unbounded world-wide volume.
+    Global
+}
+
+/// Spatial attenuation curve evaluated across a `FieldShape`.
+@derive(Copy, Eq, Show)
+pub enum FieldFalloff {
+    /// Uniform weight `1.0` everywhere inside the shape.
+    Constant
+    /// Linear decay `max(0, 1 - norm_dist)` from center (`1.0`) to boundary (`0.0`).
+    Linear
+    /// Quadratic decay `(max(0, 1 - norm_dist))^2` from center (`1.0`) to boundary (`0.0`).
+    Quadratic
+    /// Clamped inverse-square decay `(min_dist / max(dist, min_dist))^2` (`1.0` within `min_dist`).
+    InverseSquare { min_dist: f32 }
+}
+
+/// Physical operation applied by a `PhysicsField` where its weight is positive.
+@derive(Copy, Eq, Show)
+pub enum FieldOp {
+    /// Outward radial continuous force (Newtons; negative magnitude pulls inward).
+    RadialForce { magnitude: f32 }
+    /// Outward radial instantaneous impulse (N*s; negative magnitude pulls inward).
+    RadialImpulse { magnitude: f32 }
+    /// Uniform directional continuous force (Newtons).
+    DirectionalForce { force: [f32; 3] }
+    /// Uniform directional instantaneous impulse (N*s).
+    DirectionalImpulse { impulse: [f32; 3] }
+    /// Swirl acceleration around `axis` passing through shape center (m/s^2).
+    Vortex { axis: [f32; 3], tangential_accel: f32, centripetal_accel: f32 }
+    /// Structural strain impulse for cross-domain fracture/destruction samplers.
+    Strain { amount: f32 }
+    /// Put affected dynamic bodies to sleep.
+    Sleep
+    /// Wake affected sleeping dynamic bodies.
+    Wake
+    /// Pin / immobilize affected dynamic bodies in place while field is active.
+    Anchor
+    /// Disable affected rigid bodies.
+    Disable
+    /// Re-enable disabled rigid bodies.
+    Enable
+    /// Apply implicit linear velocity drag coefficient (1/s).
+    LinearDrag { coefficient: f32 }
+    /// Override local gravitational acceleration (m/s^2).
+    GravityOverride { gravity: [f32; 3] }
+}
+
+/// Single deterministic physics field instance (non-`Copy` to stay below the 104 B copy-struct lint threshold).
+@derive(Eq, Show)
+pub struct PhysicsField {
+    pub id: u32
+    pub enabled: bool
+    /// Optional remaining active ticks (`.Some(1)` fires on the current tick then auto-expires).
+    pub lifetime_ticks: Option<u32>
+    /// Bitmask tested against queried/body collision layer (`(layer & layer_mask) != 0`).
+    pub layer_mask: u32
+    pub shape: FieldShape
+    pub falloff: FieldFalloff
+    pub op: FieldOp
+}
+
+pub fn PhysicsField.clone_field(f: PhysicsField) -> PhysicsField {
+    PhysicsField {
+        id: f.id
+        enabled: f.enabled
+        lifetime_ticks: f.lifetime_ticks
+        layer_mask: f.layer_mask
+        shape: f.shape
+        falloff: f.falloff
+        op: f.op
+    }
+}
+
+@deterministic
+priv fn finite3(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+}
+
+@deterministic
+priv fn finite4(v: [f32; 4]) -> bool {
+    std.f32.is_finite(v[0u64])
+        && std.f32.is_finite(v[1u64])
+        && std.f32.is_finite(v[2u64])
+        && std.f32.is_finite(v[3u64])
+}
+
+@deterministic
+pub fn FieldShape.validate(s: FieldShape) -> Result<(), str> {
+    match s {
+        .Sphere { center, radius } => {
+            if !finite3(center) || !std.f32.is_finite(radius) || radius <= 0.0f32 {
+                return .Err("Sphere field requires finite center and radius > 0")
+            }
+        }
+        .OrientedBox { center, half_extents, rotation } => {
+            if !finite3(center)
+                || !finite3(half_extents)
+                || !finite4(rotation)
+                || half_extents[0u64] <= 0.0f32
+                || half_extents[1u64] <= 0.0f32
+                || half_extents[2u64] <= 0.0f32
+                || !valid_rotation(rotation)
+            {
+                return .Err("OrientedBox field requires finite center, positive half_extents, and valid rotation")
+            }
+        }
+        .Cylinder { center, axis, radius, half_height } => {
+            if !finite3(center)
+                || !finite3(axis)
+                || !std.f32.is_finite(radius)
+                || !std.f32.is_finite(half_height)
+                || radius <= 0.0f32
+                || half_height <= 0.0f32
+                || dvec3_try_normalize(vec3_d(axis)) is .None
+            {
+                return .Err("Cylinder field requires finite center, nonzero axis, and positive radius/half_height")
+            }
+        }
+        .Cone { apex, axis, length, cos_half_angle } => {
+            if !finite3(apex)
+                || !finite3(axis)
+                || !std.f32.is_finite(length)
+                || !std.f32.is_finite(cos_half_angle)
+                || length <= 0.0f32
+                || cos_half_angle < -1.0f32
+                || cos_half_angle > 1.0f32
+                || dvec3_try_normalize(vec3_d(axis)) is .None
+            {
+                return .Err("Cone field requires finite apex, nonzero axis, length > 0, and cos_half_angle in [-1, 1]")
+            }
+        }
+        .HalfSpace { point, normal } => {
+            if !finite3(point) || !finite3(normal) || dvec3_try_normalize(vec3_d(normal)) is .None {
+                return .Err("HalfSpace field requires finite point and nonzero normal")
+            }
+        }
+        .Global => {}
+    }
+    .Ok(())
+}
+
+@deterministic
+pub fn FieldShape.canonical(s: FieldShape) -> FieldShape {
+    match s {
+        .Sphere { center, radius } => .Sphere { center: zero3(center), radius: zero_f32(radius) }
+        .OrientedBox { center, half_extents, rotation } => .OrientedBox {
+            center: zero3(center), half_extents: zero3(half_extents), rotation: unit_quat(rotation)
+        }
+        .Cylinder { center, axis, radius, half_height } => .Cylinder {
+            center: zero3(center), axis: zero3(axis), radius: zero_f32(radius), half_height: zero_f32(half_height)
+        }
+        .Cone { apex, axis, length, cos_half_angle } => .Cone {
+            apex: zero3(apex), axis: zero3(axis), length: zero_f32(length), cos_half_angle: zero_f32(cos_half_angle)
+        }
+        .HalfSpace { point, normal } => .HalfSpace { point: zero3(point), normal: zero3(normal) }
+        .Global => .Global
+    }
+}
+
+/// Translates all absolute world-space anchor points of a `FieldShape` by `offset` (used by `Physics.shift_frame`).
+@deterministic
+pub fn FieldShape.shift_frame(s: FieldShape, offset: [f32; 3]) -> FieldShape {
+    let shift_pt = |p: [f32; 3]| -> [f32; 3] {
+        zero3([p[0u64] + offset[0u64], p[1u64] + offset[1u64], p[2u64] + offset[2u64]])
+    }
+    match s {
+        .Sphere { center, radius } => .Sphere { center: shift_pt(center), radius }
+        .OrientedBox { center, half_extents, rotation } => .OrientedBox {
+            center: shift_pt(center), half_extents, rotation
+        }
+        .Cylinder { center, axis, radius, half_height } => .Cylinder {
+            center: shift_pt(center), axis, radius, half_height
+        }
+        .Cone { apex, axis, length, cos_half_angle } => .Cone {
+            apex: shift_pt(apex), axis, length, cos_half_angle
+        }
+        .HalfSpace { point, normal } => .HalfSpace { point: shift_pt(point), normal }
+        .Global => .Global
+    }
+}
+
+@deterministic
+pub fn FieldFalloff.validate(fo: FieldFalloff) -> Result<(), str> {
+    match fo {
+        .InverseSquare { min_dist } => {
+            if !std.f32.is_finite(min_dist) || min_dist <= 0.0f32 {
+                return .Err("InverseSquare falloff requires finite min_dist > 0")
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+@deterministic
+pub fn FieldFalloff.canonical(fo: FieldFalloff) -> FieldFalloff {
+    match fo {
+        .InverseSquare { min_dist } => .InverseSquare { min_dist: zero_f32(min_dist) }
+        _ => fo
+    }
+}
+
+@deterministic
+pub fn FieldOp.validate(op: FieldOp) -> Result<(), str> {
+    match op {
+        .RadialForce { magnitude } => {
+            if !std.f32.is_finite(magnitude) || std.f32.abs(magnitude) > MAX_FORCE {
+                return .Err("RadialForce magnitude must be finite and within MAX_FORCE")
+            }
+        }
+        .RadialImpulse { magnitude } => {
+            if !std.f32.is_finite(magnitude) || std.f32.abs(magnitude) > MAX_FORCE {
+                return .Err("RadialImpulse magnitude must be finite and within MAX_FORCE")
+            }
+        }
+        .DirectionalForce { force } => {
+            if !bounded3(force, MAX_FORCE) {
+                return .Err("DirectionalForce must be finite and within MAX_FORCE")
+            }
+        }
+        .DirectionalImpulse { impulse } => {
+            if !bounded3(impulse, MAX_FORCE) {
+                return .Err("DirectionalImpulse must be finite and within MAX_FORCE")
+            }
+        }
+        .Vortex { axis, tangential_accel, centripetal_accel } => {
+            if !finite3(axis)
+                || dvec3_try_normalize(vec3_d(axis)) is .None
+                || !std.f32.is_finite(tangential_accel)
+                || !std.f32.is_finite(centripetal_accel)
+                || std.f32.abs(tangential_accel) > MAX_FORCE
+                || std.f32.abs(centripetal_accel) > MAX_FORCE
+            {
+                return .Err("Vortex requires nonzero axis and finite accelerations")
+            }
+        }
+        .Strain { amount } => {
+            if !std.f32.is_finite(amount) {
+                return .Err("Strain amount must be finite")
+            }
+        }
+        .LinearDrag { coefficient } => {
+            if !std.f32.is_finite(coefficient) || coefficient < 0.0f32 {
+                return .Err("LinearDrag coefficient must be finite and >= 0")
+            }
+        }
+        .GravityOverride { gravity } => {
+            if !bounded3(gravity, MAX_FORCE) {
+                return .Err("GravityOverride vector must be finite")
+            }
+        }
+        .Sleep | .Wake | .Anchor | .Disable | .Enable => {}
+    }
+    .Ok(())
+}
+
+@deterministic
+pub fn FieldOp.canonical(op: FieldOp) -> FieldOp {
+    match op {
+        .RadialForce { magnitude } => .RadialForce { magnitude: zero_f32(magnitude) }
+        .RadialImpulse { magnitude } => .RadialImpulse { magnitude: zero_f32(magnitude) }
+        .DirectionalForce { force } => .DirectionalForce { force: zero3(force) }
+        .DirectionalImpulse { impulse } => .DirectionalImpulse { impulse: zero3(impulse) }
+        .Vortex { axis, tangential_accel, centripetal_accel } => .Vortex {
+            axis: zero3(axis)
+            tangential_accel: zero_f32(tangential_accel)
+            centripetal_accel: zero_f32(centripetal_accel)
+        }
+        .Strain { amount } => .Strain { amount: zero_f32(amount) }
+        .LinearDrag { coefficient } => .LinearDrag { coefficient: zero_f32(coefficient) }
+        .GravityOverride { gravity } => .GravityOverride { gravity: zero3(gravity) }
+        _ => op
+    }
+}
+
+@deterministic
+pub fn PhysicsField.validate(f: PhysicsField) -> Result<(), str> {
+    f.shape.validate()?
+    f.falloff.validate()?
+    f.op.validate()?
+    .Ok(())
+}
+
+@deterministic
+pub fn PhysicsField.canonicalize(mut f: PhysicsField) {
+    f.shape = f.shape.canonical()
+    f.falloff = f.falloff.canonical()
+    f.op = f.op.canonical()
+}
+
+// ============================================================================
+// Shape & Falloff Deterministic Evaluation
+// ============================================================================
+
+@derive(Copy)
+priv struct ShapeHit {
+    pub dist: f64
+    pub norm_dist: f64
+    pub radial_dir: pe_math.DVec3
+    pub center: pe_math.DVec3
+}
+
+@deterministic
+priv fn eval_field_shape(shape: FieldShape, pos: pe_math.DVec3) -> Option<ShapeHit> {
+    match shape {
+        .Sphere { center, radius } => {
+            let r = radius.to_f64()
+            if r <= 0.0 { return .None }
+            let c = vec3_d(center)
+            let delta = pos.sub(c)
+            let d = delta.length()
+            if d > r { return .None }
+            let radial = if d > 1.0e-12 { delta.scale(1.0 / d) } else { pe_math.DVec3.zero() }
+            .Some(ShapeHit {
+                dist: d
+                norm_dist: pe_math.f64_clamp(d / r, 0.0, 1.0)
+                radial_dir: radial
+                center: c
+            })
+        }
+        .OrientedBox { center, half_extents, rotation } => {
+            let h = vec3_d(half_extents)
+            if h.x <= 0.0 || h.y <= 0.0 || h.z <= 0.0 { return .None }
+            let c = vec3_d(center)
+            let q = quat_d(rotation)
+            let delta = pos.sub(c)
+            let local = q.conjugate().mul_vec3(delta)
+            let ax = std.f64.abs(local.x)
+            let ay = std.f64.abs(local.y)
+            let az = std.f64.abs(local.z)
+            if ax > h.x || ay > h.y || az > h.z { return .None }
+            let nd = pe_math.f64_max(ax / h.x, pe_math.f64_max(ay / h.y, az / h.z))
+            let d = delta.length()
+            let radial = if d > 1.0e-12 { delta.scale(1.0 / d) } else { pe_math.DVec3.zero() }
+            .Some(ShapeHit {
+                dist: d
+                norm_dist: pe_math.f64_clamp(nd, 0.0, 1.0)
+                radial_dir: radial
+                center: c
+            })
+        }
+        .Cylinder { center, axis, radius, half_height } => {
+            let r = radius.to_f64()
+            let hh = half_height.to_f64()
+            if r <= 0.0 || hh <= 0.0 { return .None }
+            let .Some(u) = dvec3_try_normalize(vec3_d(axis)) else { return .None }
+            let c = vec3_d(center)
+            let delta = pos.sub(c)
+            let h_proj = delta.dot(u)
+            if std.f64.abs(h_proj) > hh { return .None }
+            let rad_vec = delta.sub(u.scale(h_proj))
+            let r_dist = rad_vec.length()
+            if r_dist > r { return .None }
+            let nd = pe_math.f64_max(r_dist / r, std.f64.abs(h_proj) / hh)
+            let d = delta.length()
+            let radial = if r_dist > 1.0e-12 {
+                rad_vec.scale(1.0 / r_dist)
+            } else if d > 1.0e-12 {
+                delta.scale(1.0 / d)
+            } else {
+                pe_math.DVec3.zero()
+            }
+            .Some(ShapeHit {
+                dist: d
+                norm_dist: pe_math.f64_clamp(nd, 0.0, 1.0)
+                radial_dir: radial
+                center: c
+            })
+        }
+        .Cone { apex, axis, length, cos_half_angle } => {
+            let len = length.to_f64()
+            if len <= 0.0 { return .None }
+            let .Some(u) = dvec3_try_normalize(vec3_d(axis)) else { return .None }
+            let a = vec3_d(apex)
+            let delta = pos.sub(a)
+            let along = delta.dot(u)
+            if along < 0.0 || along > len { return .None }
+            let d = delta.length()
+            if d > 1.0e-12 {
+                if (along / d) < cos_half_angle.to_f64() { return .None }
+            }
+            let radial = if d > 1.0e-12 { delta.scale(1.0 / d) } else { u }
+            .Some(ShapeHit {
+                dist: d
+                norm_dist: pe_math.f64_clamp(along / len, 0.0, 1.0)
+                radial_dir: radial
+                center: a
+            })
+        }
+        .HalfSpace { point, normal } => {
+            let .Some(n) = dvec3_try_normalize(vec3_d(normal)) else { return .None }
+            let pt = vec3_d(point)
+            let signed = pos.sub(pt).dot(n)
+            if signed > 0.0 { return .None }
+            .Some(ShapeHit {
+                dist: -signed
+                norm_dist: 0.0
+                radial_dir: n
+                center: pt
+            })
+        }
+        .Global => {
+            let d = pos.length()
+            let radial = if d > 1.0e-12 { pos.scale(1.0 / d) } else { pe_math.DVec3.zero() }
+            .Some(ShapeHit {
+                dist: d
+                norm_dist: 0.0
+                radial_dir: radial
+                center: pe_math.DVec3.zero()
+            })
+        }
+    }
+}
+
+@deterministic
+@inline
+priv fn eval_field_falloff(falloff: FieldFalloff, dist: f64, norm_dist: f64) -> f64 {
+    match falloff {
+        .Constant => 1.0
+        .Linear => pe_math.f64_max(0.0, 1.0 - norm_dist)
+        .Quadratic => {
+            let t = pe_math.f64_max(0.0, 1.0 - norm_dist)
+            t * t
+        }
+        .InverseSquare { min_dist } => {
+            let m = pe_math.f64_max(min_dist.to_f64(), 1.0e-4)
+            let d = pe_math.f64_max(dist, m)
+            (m * m) / (d * d)
+        }
+    }
+}

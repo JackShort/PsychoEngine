@@ -1,0 +1,710 @@
+/// The shader that evaluates compiled material slabs.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// WGSL GPU Substrate DAG Interpreter (`SUBSTRATE_EVAL_WGSL`)
+// ---------------------------------------------------------------------------
+
+/// Shared WGSL Substrate DAG struct definitions, all 9 BSDF slab evaluators, specialized
+/// per-bin fast paths (`SimpleOpaque`, `AnisoCoat`, `Subsurface`, `ThinFilmFuzz`, `HairEye`,
+/// `EmissiveOnly`), and the full 16-node arbitrary DAG bytecode interpreter (`eval_substrate_dag`).
+pub const SUBSTRATE_EVAL_WGSL: str = """
+const SUB_PI: f32 = 3.14159265;
+const SUB_INV_PI: f32 = 0.31830989;
+const SUB_OP_LEAF: u32 = 0u;
+const SUB_OP_VERTICAL_LAYER: u32 = 1u;
+const SUB_OP_HORIZONTAL_MIX: u32 = 2u;
+const SUB_OP_WEIGHT: u32 = 3u;
+const SUB_OP_ADD: u32 = 4u;
+const SUB_OP_ZERO: u32 = 5u;
+
+struct SubstrateSlab {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    info: vec4<u32>,
+}
+
+struct SubstrateMaterial {
+    header: vec4<u32>,
+    inst_ops: array<vec4<u32>, 16>,
+    inst_params: array<vec4<f32>, 16>,
+    slabs: array<SubstrateSlab, 8>,
+}
+
+struct SubstrateEvalIn {
+    n: vec3<f32>,
+    t: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    light_rad: vec3<f32>,
+    amb_rad: vec3<f32>,
+    uv: vec2<f32>,
+}
+
+struct SubstrateEvalOut {
+    bsdf: vec3<f32>,
+    emissive: vec3<f32>,
+    refl: vec3<f32>,
+}
+
+fn sub_fresnel_scalar(cos_t: f32, f0: f32) -> f32 {
+    let om = 1.0 - clamp(cos_t, 0.0, 1.0);
+    let om2 = om * om;
+    return f0 + (1.0 - f0) * (om2 * om2 * om);
+}
+
+fn sub_fresnel_rgb(cos_t: f32, f0: vec3<f32>) -> vec3<f32> {
+    let om = 1.0 - clamp(cos_t, 0.0, 1.0);
+    let om2 = om * om;
+    return f0 + (vec3<f32>(1.0) - f0) * (om2 * om2 * om);
+}
+
+fn sub_p4(y: f32, c0: f32, c1: f32, c2: f32, c3: f32, c4: f32) -> f32 {
+    return c0 + y * (c1 + y * (c2 + y * (c3 + y * c4)));
+}
+
+fn sub_ggx_ess(nv: f32, rough: f32) -> f32 {
+    if (rough < 0.15) { return 1.0; }
+    let x = clamp(nv, 0.02, 1.0);
+    let y = clamp(rough, 0.03, 1.0);
+    let k0x = sub_p4(y, -0.1138431, 1.689592, 3.716014, -9.214408, 4.874023);
+    let k0y = sub_p4(y, 0.2054407, -2.7721, -4.060428, 5.16019, -1.5951);
+    let k1x = sub_p4(y, 7.215432, -42.13005, 73.12699, -48.00529, 7.214236);
+    let k1y = sub_p4(y, -9.396203, 58.37255, -157.5198, 167.2343, -66.04195);
+    let k2x = sub_p4(y, -21.55344, 238.7062, -643.7868, 667.3913, -234.5174);
+    let k2y = sub_p4(y, 20.56777, -217.9992, 611.1631, -680.8568, 279.0395);
+    let k3x = sub_p4(y, 34.481, -528.1975, 1634.019, -1872.083, 722.7097);
+    let k3y = sub_p4(y, -50.35018, 353.5384, -722.7357, 609.9373, -212.7848);
+    let k4x = sub_p4(y, -27.93251, 508.2303, -1672.301, 1999.433, -800.6428);
+    let k4y = sub_p4(y, 35.33278, -302.7799, 438.2005, -110.3802, -40.03159);
+    let k5x = sub_p4(y, 8.925376, -178.866, 608.5026, -744.4217, 303.8376);
+    let k5y = sub_p4(y, -3.123343, 111.9088, -167.5598, 13.10166, 39.33918);
+    let px = k0x + x * (k1x + x * (k2x + x * (k3x + x * (k4x + x * k5x))));
+    let py = k0y + x * (k1y + x * (k2y + x * (k3y + x * (k4y + x * k5y))));
+    let ca = clamp(px, 0.0, 1.0);
+    let cb = max(0.0, exp(py) - 0.001);
+    return clamp(ca + cb, 0.05, 1.0);
+}
+
+fn sub_turquin_gain(f0: vec3<f32>, ess: f32) -> vec3<f32> {
+    let kf = (1.0 - clamp(ess, 0.0, 1.0)) / max(ess, 0.05);
+    return vec3<f32>(1.0) + f0 * kf;
+}
+
+fn sub_iso_ggx_ndf(ndh: f32, rough: f32) -> f32 {
+    let alpha = rough * rough;
+    let a2 = alpha * alpha;
+    let dn = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(SUB_PI * dn * dn, 1.0e-5);
+}
+
+fn sub_iso_smith_vis(ndv: f32, ndl: f32, rough: f32) -> f32 {
+    let alpha = rough * rough;
+    let a2 = alpha * alpha;
+    let gv = ndl * sqrt(a2 + (1.0 - a2) * ndv * ndv);
+    let gl = ndv * sqrt(a2 + (1.0 - a2) * ndl * ndl);
+    return 0.5 / max(gv + gl, 1.0e-5);
+}
+
+fn sub_aniso_ggx_ndf(ndh: f32, tdh: f32, bdh: f32, rough: f32, aniso: f32) -> f32 {
+    let alpha = rough * rough;
+    let aspect = sqrt(1.0 - 0.9 * abs(aniso));
+    let ax = max(0.0016, select(alpha * aspect, alpha / aspect, aniso >= 0.0));
+    let ay = max(0.0016, select(alpha / aspect, alpha * aspect, aniso >= 0.0));
+    let tx = tdh / ax;
+    let ty = bdh / ay;
+    let dn = tx * tx + ty * ty + ndh * ndh;
+    return 1.0 / max(SUB_PI * ax * ay * dn * dn, 1.0e-5);
+}
+
+fn sub_aniso_smith_vis(
+    ndv: f32, ndl: f32,
+    tdv: f32, bdv: f32,
+    tdl: f32, bdl: f32,
+    rough: f32, aniso: f32,
+) -> f32 {
+    let alpha = rough * rough;
+    let aspect = sqrt(1.0 - 0.9 * abs(aniso));
+    let ax = max(0.0016, select(alpha * aspect, alpha / aspect, aniso >= 0.0));
+    let ay = max(0.0016, select(alpha / aspect, alpha * aspect, aniso >= 0.0));
+    let lv = ndl * sqrt((ax * tdv) * (ax * tdv) + (ay * bdv) * (ay * bdv) + ndv * ndv);
+    let ll = ndv * sqrt((ax * tdl) * (ax * tdl) + (ay * bdl) * (ay * bdl) + ndl * ndl);
+    return 0.5 / max(lv + ll, 1.0e-5);
+}
+
+fn sub_irid_sensitivity(opd: f32, sx: f32, sy: f32, sz: f32) -> vec3<f32> {
+    let tau = 6.28318531;
+    let ph = tau * opd * 1.0e-9;
+    let p2 = ph * ph;
+    let x0 = 5.4856e-13 * sqrt(tau * 4.3278e9) * cos(1.6810e6 * ph + sx) * exp(-p2 * 4.3278e9)
+        + 9.7470e-14 * sqrt(tau * 4.5282e9) * cos(2.2399e6 * ph + sx) * exp(-p2 * 4.5282e9);
+    let y0 = 4.4201e-13 * sqrt(tau * 9.3046e9) * cos(1.7953e6 * ph + sy) * exp(-p2 * 9.3046e9);
+    let z0 = 5.2481e-13 * sqrt(tau * 6.6121e9) * cos(2.2084e6 * ph + sz) * exp(-p2 * 6.6121e9);
+    let inv = 1.0 / 1.0685e-7;
+    let xv = x0 * inv;
+    let yv = y0 * inv;
+    let zv = z0 * inv;
+    return vec3<f32>(
+        3.0799545 * xv - 1.5371385 * yv - 0.5428160 * zv,
+        -0.9212582 * xv + 1.8760108 * yv + 0.0452474 * zv,
+        0.0528874 * xv - 0.2040259 * yv + 1.1511385 * zv,
+    );
+}
+
+fn sub_irid_bot(f0c: f32, irid_ior: f32, om25: f32) -> vec2<f32> {
+    let sf = sqrt(clamp(f0c, 0.0, 0.9999));
+    let n3 = (1.0 + sf) / max(1.0 - sf, 1.0e-5);
+    let kf = (irid_ior - n3) / (irid_ior + n3);
+    let r1 = kf * kf;
+    let r23c = clamp(r1 + (1.0 - r1) * om25, 0.0, 0.9999);
+    let p23c = select(0.0, SUB_PI, n3 < irid_ior);
+    return vec2<f32>(r23c, p23c);
+}
+
+fn sub_eval_iridescence(outside_ior: f32, eta2: f32, cos_theta1: f32, thickness_nm: f32, base_f0: vec3<f32>) -> vec3<f32> {
+    let st = clamp(thickness_nm / 30.0, 0.0, 1.0);
+    let sm_t = st * st * (3.0 - 2.0 * st);
+    let irid_ior = outside_ior + (eta2 - outside_ior) * sm_t;
+    let ratio = outside_ior / max(irid_ior, 1.0e-4);
+    let c1 = clamp(cos_theta1, 0.0, 1.0);
+    let cos2_t2 = 1.0 - ratio * ratio * (1.0 - c1 * c1);
+    if (cos2_t2 < 0.0) { return vec3<f32>(1.0); }
+    let cos_t2 = sqrt(cos2_t2);
+    let r0k = (outside_ior - irid_ior) / (outside_ior + irid_ior);
+    let r0 = r0k * r0k;
+    let om1 = 1.0 - c1;
+    let r12 = r0 + (1.0 - r0) * (om1 * om1 * om1 * om1 * om1);
+    let t121 = 1.0 - r12;
+    let phi12 = select(0.0, SUB_PI, irid_ior < outside_ior);
+    let phi21 = SUB_PI - phi12;
+    let om2 = 1.0 - cos_t2;
+    let om25 = om2 * om2 * om2 * om2 * om2;
+    let bx = sub_irid_bot(base_f0.x, irid_ior, om25);
+    let by = sub_irid_bot(base_f0.y, irid_ior, om25);
+    let bz = sub_irid_bot(base_f0.z, irid_ior, om25);
+    let opd = 2.0 * irid_ior * thickness_nm * cos_t2;
+    let px = phi21 + bx.y;
+    let py = phi21 + by.y;
+    let pz = phi21 + bz.y;
+    let r123 = clamp(vec3<f32>(r12 * bx.x, r12 * by.x, r12 * bz.x), vec3<f32>(0.0), vec3<f32>(0.9999));
+    let sr = sqrt(r123);
+    let r23 = vec3<f32>(bx.x, by.x, bz.x);
+    let rs = (t121 * t121) * r23 / max(vec3<f32>(1.0) - r123, vec3<f32>(1.0e-5));
+    var iv = vec3<f32>(r12) + rs;
+    var cm = rs - vec3<f32>(t121);
+    for (var m: u32 = 1u; m < 3u; m = m + 1u) {
+        let fm = f32(m);
+        cm = cm * sr;
+        let sm = sub_irid_sensitivity(fm * opd, fm * px, fm * py, fm * pz);
+        iv = iv + cm * 2.0 * sm;
+    }
+    return clamp(iv, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn sub_beer_transmittance(thick: f32, mfp: vec3<f32>, ndv: f32) -> vec3<f32> {
+    if (thick <= 0.0) { return vec3<f32>(1.0); }
+    let cv = max(ndv, 0.05);
+    return exp(-vec3<f32>(thick) / (max(mfp, vec3<f32>(1.0e-5)) * cv));
+}
+
+fn sub_eval_standard(slab: SubstrateSlab, inp: SubstrateEvalIn, allow_aniso: bool) -> SubstrateEvalOut {
+    let n = normalize(inp.n);
+    let v = normalize(inp.v);
+    let l = normalize(inp.l);
+    let ndv = clamp(dot(n, v), 0.001, 1.0);
+    let ndl = max(dot(n, l), 0.0);
+    let h_raw = v + l;
+    let h = select(n, normalize(h_raw), length(h_raw) > 1.0e-5);
+    let ndh = clamp(dot(n, h), 0.0, 1.0);
+    let vdh = clamp(dot(v, h), 0.0, 1.0);
+
+    let albedo = slab.a.xyz;
+    let rough = clamp(slab.a.w, 0.04, 1.0);
+    let f0_diel = slab.b.xyz;
+    let metallic = clamp(slab.b.w, 0.0, 1.0);
+    let aniso = clamp(slab.c.x, -0.99, 0.99);
+    let ms_w = clamp(slab.c.y, 0.0, 1.0);
+
+    let f0 = mix(f0_diel, albedo, metallic);
+    let diel = 1.0 - metallic;
+    let diff_alb = min(albedo * diel, vec3<f32>(1.0) - f0_diel);
+    let fr = sub_fresnel_rgb(vdh, f0);
+    let ess = sub_ggx_ess(ndv, rough);
+    let ms = mix(vec3<f32>(1.0), sub_turquin_gain(f0, ess), ms_w);
+
+    var dv = sub_iso_ggx_ndf(ndh, rough) * sub_iso_smith_vis(ndv, ndl, rough);
+    if (allow_aniso && (abs(aniso) > 1.0e-4)) {
+        let t_raw = inp.t - n * dot(inp.t, n);
+        let t_dir = select(vec3<f32>(1.0, 0.0, 0.0), normalize(t_raw), length(t_raw) > 1.0e-5);
+        let b_dir = cross(n, t_dir);
+        dv = sub_aniso_ggx_ndf(ndh, dot(t_dir, h), dot(b_dir, h), rough, aniso)
+            * sub_aniso_smith_vis(ndv, ndl, dot(t_dir, v), dot(b_dir, v), dot(t_dir, l), dot(b_dir, l), rough, aniso);
+    }
+
+    let spec = fr * ms * dv;
+    let diff = (vec3<f32>(1.0) - fr) * diff_alb * SUB_INV_PI;
+    let direct = (diff + spec) * inp.light_rad * ndl;
+    let f_env = sub_fresnel_rgb(ndv, f0);
+    let env_w = min(vec3<f32>(1.0), vec3<f32>(ess) * ms);
+    let amb = inp.amb_rad * (diff_alb * (vec3<f32>(1.0) - f_env) + f_env * env_w);
+    return SubstrateEvalOut(direct + amb, vec3<f32>(0.0), clamp(f_env, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn sub_eval_clear_coat(slab: SubstrateSlab, inp: SubstrateEvalIn) -> SubstrateEvalOut {
+    let n = normalize(inp.n);
+    let v = normalize(inp.v);
+    let l = normalize(inp.l);
+    let ndv = clamp(dot(n, v), 0.001, 1.0);
+    let ndl = max(dot(n, l), 0.0);
+    let h_raw = v + l;
+    let h = select(n, normalize(h_raw), length(h_raw) > 1.0e-5);
+    let ndh = clamp(dot(n, h), 0.0, 1.0);
+    let vdh = clamp(dot(v, h), 0.0, 1.0);
+
+    let tint = slab.a.xyz;
+    let rough = clamp(slab.a.w, 0.04, 1.0);
+    let f0c = slab.b.y;
+    let wt = clamp(slab.b.z, 0.0, 1.0);
+    let fc = sub_fresnel_scalar(vdh, f0c) * wt;
+    let ess = sub_ggx_ess(ndv, rough);
+    let ms = sub_turquin_gain(vec3<f32>(f0c), ess).x;
+    let dv = sub_iso_ggx_ndf(ndh, rough) * sub_iso_smith_vis(ndv, ndl, rough);
+    let direct = inp.light_rad * (dv * fc * ms * ndl);
+    let f_env = sub_fresnel_scalar(ndv, f0c) * wt;
+    let amb = inp.amb_rad * (f_env * min(1.0, ess * ms));
+    let t_base = clamp(1.0 - f_env, 0.0, 1.0);
+    let trans = vec3<f32>(t_base) * (vec3<f32>(1.0 - wt) + tint * wt);
+    return SubstrateEvalOut(direct + amb, vec3<f32>(0.0), clamp(vec3<f32>(1.0) - trans, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn sub_eval_fuzz(slab: SubstrateSlab, inp: SubstrateEvalIn) -> SubstrateEvalOut {
+    let n = normalize(inp.n);
+    let v = normalize(inp.v);
+    let l = normalize(inp.l);
+    let ndv = clamp(dot(n, v), 0.001, 1.0);
+    let ndl = max(dot(n, l), 0.0);
+    let h_raw = v + l;
+    let h = select(n, normalize(h_raw), length(h_raw) > 1.0e-5);
+    let ndh = clamp(dot(n, h), 0.0, 1.0);
+
+    let col = slab.a.xyz;
+    let rough = clamp(slab.a.w, 0.04, 1.0);
+    let wt = clamp(slab.b.x, 0.0, 1.0);
+    let inv_r = 1.0 / rough;
+    let sin2h = max(1.0 - ndh * ndh, 0.0078125);
+    let d_ch = (2.0 + inv_r) * pow(sin2h, 0.5 * inv_r) * (0.5 * SUB_INV_PI);
+    let vis_s = 1.0 / max(4.0 * (ndl + ndv - ndl * ndv), 0.05);
+    let direct = col * inp.light_rad * (wt * d_ch * vis_s * ndl);
+    let omv = 1.0 - ndv;
+    let e_sh = wt * (0.2 + 0.5 * omv * omv) * rough;
+    let amb = inp.amb_rad * col * e_sh;
+    return SubstrateEvalOut(direct + amb, vec3<f32>(0.0), min(col * e_sh, vec3<f32>(0.95)));
+}
+
+fn sub_eval_subsurface(slab: SubstrateSlab, inp: SubstrateEvalIn) -> SubstrateEvalOut {
+    let n = normalize(inp.n);
+    let v = normalize(inp.v);
+    let l = normalize(inp.l);
+    let ndv = clamp(dot(n, v), 0.001, 1.0);
+    let raw_ndl = dot(n, l);
+    let ndl = max(raw_ndl, 0.0);
+    let h_raw = v + l;
+    let h = select(n, normalize(h_raw), length(h_raw) > 1.0e-5);
+    let ndh = clamp(dot(n, h), 0.0, 1.0);
+    let vdh = clamp(dot(v, h), 0.0, 1.0);
+
+    let albedo = slab.a.xyz;
+    let rough = clamp(slab.a.w, 0.04, 1.0);
+    let mfp = slab.b.xyz;
+    let phase_g = clamp(slab.b.w, -0.9, 0.9);
+    let f0d = slab.c.x;
+    let back_ndl = max(-raw_ndl, 0.0);
+    let phase_w = clamp(0.5 + 0.5 * phase_g, 0.05, 1.0) * 0.35;
+    let dv_m = clamp(mfp * 25.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    let denom = (vec3<f32>(1.0) + dv_m) * (vec3<f32>(1.0) + dv_m);
+    let wrap_rgb = clamp((vec3<f32>(raw_ndl) + dv_m) / denom, vec3<f32>(0.0), vec3<f32>(1.0)) + dv_m * (back_ndl * phase_w);
+    let f0v = vec3<f32>(f0d);
+    let fr = sub_fresnel_rgb(vdh, f0v);
+    let f_env = sub_fresnel_rgb(ndv, f0v);
+    let ess = sub_ggx_ess(ndv, rough);
+    let ms = sub_turquin_gain(f0v, ess);
+    let dv = sub_iso_ggx_ndf(ndh, rough) * sub_iso_smith_vis(ndv, ndl, rough);
+    let spec = fr * ms * (dv * ndl);
+    let diff = albedo * (vec3<f32>(1.0) - f_env) * SUB_INV_PI * wrap_rgb;
+    let direct = (diff + spec) * inp.light_rad;
+    let amb = inp.amb_rad * (albedo * (vec3<f32>(1.0) - f_env) + f_env * ess);
+    return SubstrateEvalOut(direct + amb, vec3<f32>(0.0), clamp(f_env, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn sub_eval_thin_film(slab: SubstrateSlab, inp: SubstrateEvalIn) -> SubstrateEvalOut {
+    let n = normalize(inp.n);
+    let v = normalize(inp.v);
+    let l = normalize(inp.l);
+    let ndv = clamp(dot(n, v), 0.001, 1.0);
+    let ndl = max(dot(n, l), 0.0);
+    let h_raw = v + l;
+    let h = select(n, normalize(h_raw), length(h_raw) > 1.0e-5);
+    let ndh = clamp(dot(n, h), 0.0, 1.0);
+    let vdh = clamp(dot(v, h), 0.0, 1.0);
+
+    let albedo = slab.a.xyz;
+    let rough = clamp(slab.a.w, 0.04, 1.0);
+    let base_f0 = slab.b.xyz;
+    let film_ior = clamp(slab.b.w, 1.0, 2.5);
+    let thick_nm = clamp(slab.c.x, 0.0, 1200.0);
+    let fac = clamp(slab.c.y, 0.0, 1.0);
+    let out_ior = clamp(slab.c.z, 1.0, 2.0);
+    let metallic = clamp(slab.c.w, 0.0, 1.0);
+    let f0_eff = mix(base_f0, albedo, metallic);
+    let fr = mix(sub_fresnel_rgb(vdh, f0_eff), sub_eval_iridescence(out_ior, film_ior, vdh, thick_nm, f0_eff), fac);
+    let ess = sub_ggx_ess(ndv, rough);
+    let ms = sub_turquin_gain(fr, ess);
+    let dv = sub_iso_ggx_ndf(ndh, rough) * sub_iso_smith_vis(ndv, ndl, rough);
+    let spec = fr * ms * dv;
+    let diel = 1.0 - metallic;
+    let diff_alb = min(albedo * diel, vec3<f32>(1.0) - base_f0);
+    let diff = (vec3<f32>(1.0) - fr) * diff_alb * SUB_INV_PI;
+    let direct = (diff + spec) * inp.light_rad * ndl;
+    let f_env = mix(sub_fresnel_rgb(ndv, f0_eff), sub_eval_iridescence(out_ior, film_ior, ndv, thick_nm, f0_eff), fac);
+    let env_w = min(vec3<f32>(1.0), vec3<f32>(ess) * ms);
+    let amb = inp.amb_rad * (diff_alb * (vec3<f32>(1.0) - f_env) + f_env * env_w);
+    return SubstrateEvalOut(direct + amb, vec3<f32>(0.0), clamp(f_env, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn sub_eval_translucent(slab: SubstrateSlab, inp: SubstrateEvalIn) -> SubstrateEvalOut {
+    let n = normalize(inp.n);
+    let v = normalize(inp.v);
+    let l = normalize(inp.l);
+    let ndv = clamp(dot(n, v), 0.001, 1.0);
+    let ndl = max(dot(n, l), 0.0);
+    let h_raw = v + l;
+    let h = select(n, normalize(h_raw), length(h_raw) > 1.0e-5);
+    let ndh = clamp(dot(n, h), 0.0, 1.0);
+    let vdh = clamp(dot(v, h), 0.0, 1.0);
+
+    let trans = slab.a.xyz;
+    let rough = clamp(slab.a.w, 0.04, 1.0);
+    let sigma_a = slab.b.xyz;
+    let thick = max(slab.c.x, 0.0);
+    let f0t = slab.c.y;
+    let fr = sub_fresnel_scalar(vdh, f0t);
+    let f_env = sub_fresnel_scalar(ndv, f0t);
+    let dv = sub_iso_ggx_ndf(ndh, rough) * sub_iso_smith_vis(ndv, ndl, rough);
+    let spec = inp.light_rad * (dv * fr * ndl);
+    let inv_c = 1.0 / max(ndv, 0.05);
+    let t_col = trans * (1.0 - f_env) * exp(-sigma_a * (thick * inv_c));
+    let bt_dir = normalize(-v + n * 0.25);
+    let cos_bt = max(dot(l, bt_dir), 0.0);
+    let lobe_exp = max(1.0, 16.0 * (1.0 - rough));
+    let trans_lobe = t_col * inp.light_rad * (pow(cos_bt, lobe_exp) * SUB_INV_PI);
+    let amb = inp.amb_rad * (vec3<f32>(f_env) + t_col * 0.5);
+    return SubstrateEvalOut(spec + trans_lobe + amb, vec3<f32>(0.0), clamp(vec3<f32>(1.0) - t_col, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn sub_eval_hair(slab: SubstrateSlab, inp: SubstrateEvalIn) -> SubstrateEvalOut {
+    let n = normalize(inp.n);
+    let t_raw = inp.t - n * dot(inp.t, n);
+    let t_dir = select(vec3<f32>(1.0, 0.0, 0.0), normalize(t_raw), length(t_raw) > 1.0e-5);
+    let v = normalize(inp.v);
+    let l = normalize(inp.l);
+    let ndl = max(dot(n, l), 0.0);
+
+    let tint = slab.a.xyz;
+    let rough = clamp(slab.a.w, 0.06, 1.0);
+    let mel = clamp(slab.b.x, 0.0, 1.0);
+    let red = clamp(slab.b.y, 0.0, 1.0);
+    let az_r = clamp(slab.b.z, 0.06, 1.0);
+    let cut = slab.b.w;
+    let eu = mel * (1.0 - 0.5 * red);
+    let pheo = mel * red;
+    let sig = vec3<f32>(eu * 0.419 + pheo * 0.187, eu * 0.697 + pheo * 0.400, eu * 1.370 + pheo * 1.050);
+    let sin_i = clamp(dot(t_dir, l), -0.999, 0.999);
+    let sin_o = clamp(dot(t_dir, v), -0.999, 0.999);
+    let th_i = asin(sin_i);
+    let th_o = asin(sin_o);
+    let th_h = 0.5 * (th_i + th_o);
+    let cos_d = max(cos(0.5 * (th_o - th_i)), 0.05);
+    let bm = max(0.04, rough * rough);
+    let bn = max(0.04, az_r * az_r);
+    let inv_s2pi = 0.39894228;
+    let dr_m = th_h - cut;
+    let dtt_m = th_h + 0.5 * cut;
+    let dtrt_m = th_h + 1.5 * cut;
+    let m_r = exp(-(dr_m * dr_m) / (2.0 * bm * bm)) * (inv_s2pi / bm);
+    let m_tt = exp(-(dtt_m * dtt_m) / (0.5 * bm * bm)) * (inv_s2pi / (0.5 * bm));
+    let m_trt = exp(-(dtrt_m * dtrt_m) / (8.0 * bm * bm)) * (inv_s2pi / (2.0 * bm));
+    let fh = sub_fresnel_scalar(cos_d, 0.0465);
+    let lp = l - t_dir * sin_i;
+    let vp = v - t_dir * sin_o;
+    let lp_n = select(n, normalize(lp), length(lp) > 1.0e-5);
+    let vp_n = select(n, normalize(vp), length(vp) > 1.0e-5);
+    let cphi = clamp(dot(lp_n, vp_n), -1.0, 1.0);
+    let a_tt = exp(-sig * (2.0 / cos_d));
+    let a_trt = a_tt * a_tt;
+    let n_r = 0.25 * sqrt(max(0.0, 0.5 * (1.0 + cphi)));
+    let p_tt = max(0.0, 1.0 + cphi);
+    let n_tt = exp(-(p_tt * p_tt) / (2.0 * bn)) * 0.35;
+    let n_trt = 0.17 + 0.25 * max(0.0, cphi);
+    let omf = 1.0 - fh;
+    let omf2 = omf * omf;
+    let h_brdf = (vec3<f32>(fh * m_r * n_r) + a_tt * (omf2 * m_tt * n_tt) + a_trt * (fh * omf2 * m_trt * n_trt)) * tint * 0.35;
+    let direct = h_brdf * inp.light_rad * max(ndl, 0.15);
+    let amb_t = exp(-sig * 0.8);
+    let amb = inp.amb_rad * tint * amb_t * 0.5;
+    return SubstrateEvalOut(direct + amb, vec3<f32>(0.0), clamp(vec3<f32>(fh) + amb_t * 0.3, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn sub_eval_eye(slab: SubstrateSlab, inp: SubstrateEvalIn) -> SubstrateEvalOut {
+    let n = normalize(inp.n);
+    let v = normalize(inp.v);
+    let l = normalize(inp.l);
+    let ndv = clamp(dot(n, v), 0.001, 1.0);
+    let ndl = max(dot(n, l), 0.0);
+    let h_raw = v + l;
+    let h = select(n, normalize(h_raw), length(h_raw) > 1.0e-5);
+    let ndh = clamp(dot(n, h), 0.0, 1.0);
+    let vdh = clamp(dot(v, h), 0.0, 1.0);
+
+    let iris_col = slab.a.xyz;
+    let c_rough = clamp(slab.a.w, 0.02, 1.0);
+    let sclera = slab.b.xyz;
+    let c_ior = clamp(slab.b.w, 1.1, 2.0);
+    let irad = slab.c.x;
+    let limb_w = slab.c.z;
+    let r_uv = length(inp.uv - vec2<f32>(0.5, 0.5));
+    let iris_mask = 1.0 - smoothstep(irad * 0.88, irad * 1.05, r_uv);
+    let ld = (r_uv - irad * 0.92) / max(irad * 0.14, 0.01);
+    let limbus = 1.0 - limb_w * exp(-(ld * ld));
+    let base_col = mix(sclera, iris_col * limbus, iris_mask);
+    let kf = (c_ior - 1.0) / (c_ior + 1.0);
+    let f0c = kf * kf;
+    let fc = sub_fresnel_scalar(vdh, f0c);
+    let fc_env = sub_fresnel_scalar(ndv, f0c);
+    let dv = sub_iso_ggx_ndf(ndh, c_rough) * sub_iso_smith_vis(ndv, ndl, c_rough);
+    let direct = (base_col * ((1.0 - fc) * SUB_INV_PI) + vec3<f32>(dv * fc)) * inp.light_rad * ndl;
+    let amb = inp.amb_rad * (base_col * (1.0 - fc_env) + vec3<f32>(fc_env));
+    return SubstrateEvalOut(direct + amb, vec3<f32>(0.0), vec3<f32>(fc_env));
+}
+
+fn sub_eval_emissive(slab: SubstrateSlab) -> SubstrateEvalOut {
+    return SubstrateEvalOut(vec3<f32>(0.0), max(slab.a.xyz, vec3<f32>(0.0)), vec3<f32>(0.0));
+}
+
+fn sub_combine_op(
+    code: u32,
+    pr: vec4<f32>,
+    a_bsdf: vec3<f32>, a_emit: vec3<f32>, a_refl: vec3<f32>,
+    b_bsdf: vec3<f32>, b_emit: vec3<f32>, b_refl: vec3<f32>,
+    ndv: f32,
+) -> SubstrateEvalOut {
+    if (code == SUB_OP_VERTICAL_LAYER) {
+        let t_beer = sub_beer_transmittance(pr.w, pr.xyz, ndv);
+        let atten = clamp(vec3<f32>(1.0) - a_refl, vec3<f32>(0.0), vec3<f32>(1.0)) * t_beer;
+        return SubstrateEvalOut(
+            a_bsdf + atten * b_bsdf,
+            a_emit + atten * b_emit,
+            clamp(a_refl + atten * b_refl, vec3<f32>(0.0), vec3<f32>(1.0)),
+        );
+    }
+    if (code == SUB_OP_HORIZONTAL_MIX) {
+        let wt = clamp(pr.x, 0.0, 1.0);
+        return SubstrateEvalOut(mix(a_bsdf, b_bsdf, wt), mix(a_emit, b_emit, wt), mix(a_refl, b_refl, wt));
+    }
+    if (code == SUB_OP_WEIGHT) {
+        let fc = clamp(pr.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+        return SubstrateEvalOut(fc * a_bsdf, fc * a_emit, fc * a_refl);
+    }
+    if (code == SUB_OP_ADD) {
+        let r_sum = a_refl + b_refl;
+        let sc = vec3<f32>(
+            select(1.0, 1.0 / r_sum.x, r_sum.x > 1.0),
+            select(1.0, 1.0 / r_sum.y, r_sum.y > 1.0),
+            select(1.0, 1.0 / r_sum.z, r_sum.z > 1.0),
+        );
+        return SubstrateEvalOut(
+            (a_bsdf + b_bsdf) * sc,
+            a_emit + b_emit,
+            clamp(r_sum, vec3<f32>(0.0), vec3<f32>(1.0)),
+        );
+    }
+    return SubstrateEvalOut(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+}
+
+// --- Bin 0 Specialized Fast Path: SimpleOpaque (Zero Coat/Fuzz/SSS/Irid/Hair/Eye ALU) ---
+fn eval_substrate_bin_simple_opaque(mat: SubstrateMaterial, inp: SubstrateEvalIn) -> vec3<f32> {
+    let out = sub_eval_standard(mat.slabs[0u], inp, false);
+    return out.bsdf;
+}
+
+// --- Bin 1 Specialized Path: AnisoCoat (Standard Aniso + ClearCoat + DAG ops) ---
+fn eval_substrate_bin_aniso_coat(mat: SubstrateMaterial, inp: SubstrateEvalIn) -> vec3<f32> {
+    let inst_count = min(mat.header.y, 16u);
+    if (inst_count == 0u) { return vec3<f32>(0.0); }
+    let ndv = clamp(dot(normalize(inp.n), normalize(inp.v)), 0.001, 1.0);
+    var rb: array<vec3<f32>, 16>;
+    var re: array<vec3<f32>, 16>;
+    var rr: array<vec3<f32>, 16>;
+    for (var pc: u32 = 0u; pc < inst_count; pc = pc + 1u) {
+        let op = mat.inst_ops[pc];
+        if (op.x == SUB_OP_LEAF) {
+            let sl = mat.slabs[min(op.y, 7u)];
+            var r = SubstrateEvalOut(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+            if (sl.info.x == 1u) { r = sub_eval_clear_coat(sl, inp); }
+            else { r = sub_eval_standard(sl, inp, true); }
+            rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+        } else {
+            let ra = min(op.y, 15u); let rx = min(op.z, 15u);
+            let r = sub_combine_op(op.x, mat.inst_params[pc], rb[ra], re[ra], rr[ra], rb[rx], re[rx], rr[rx], ndv);
+            rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+        }
+    }
+    let root = min(mat.header.w & 255u, inst_count - 1u);
+    return rb[root] + re[root];
+}
+
+// --- Bin 2 Specialized Path: Subsurface (Burley SSS + Standard + DAG ops) ---
+fn eval_substrate_bin_subsurface(mat: SubstrateMaterial, inp: SubstrateEvalIn) -> vec3<f32> {
+    let inst_count = min(mat.header.y, 16u);
+    if (inst_count == 0u) { return vec3<f32>(0.0); }
+    let ndv = clamp(dot(normalize(inp.n), normalize(inp.v)), 0.001, 1.0);
+    var rb: array<vec3<f32>, 16>;
+    var re: array<vec3<f32>, 16>;
+    var rr: array<vec3<f32>, 16>;
+    for (var pc: u32 = 0u; pc < inst_count; pc = pc + 1u) {
+        let op = mat.inst_ops[pc];
+        if (op.x == SUB_OP_LEAF) {
+            let sl = mat.slabs[min(op.y, 7u)];
+            var r = SubstrateEvalOut(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+            if (sl.info.x == 3u) { r = sub_eval_subsurface(sl, inp); }
+            else { r = sub_eval_standard(sl, inp, false); }
+            rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+        } else {
+            let ra = min(op.y, 15u); let rx = min(op.z, 15u);
+            let r = sub_combine_op(op.x, mat.inst_params[pc], rb[ra], re[ra], rr[ra], rb[rx], re[rx], rr[rx], ndv);
+            rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+        }
+    }
+    let root = min(mat.header.w & 255u, inst_count - 1u);
+    return rb[root] + re[root];
+}
+
+// --- Bin 3 Specialized Path: ThinFilmFuzz (Belcour-Barla Iridescence + Charlie Fuzz + DAG ops) ---
+fn eval_substrate_bin_thin_film_fuzz(mat: SubstrateMaterial, inp: SubstrateEvalIn) -> vec3<f32> {
+    let inst_count = min(mat.header.y, 16u);
+    if (inst_count == 0u) { return vec3<f32>(0.0); }
+    let ndv = clamp(dot(normalize(inp.n), normalize(inp.v)), 0.001, 1.0);
+    var rb: array<vec3<f32>, 16>;
+    var re: array<vec3<f32>, 16>;
+    var rr: array<vec3<f32>, 16>;
+    for (var pc: u32 = 0u; pc < inst_count; pc = pc + 1u) {
+        let op = mat.inst_ops[pc];
+        if (op.x == SUB_OP_LEAF) {
+            let sl = mat.slabs[min(op.y, 7u)];
+            var r = SubstrateEvalOut(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+            if (sl.info.x == 4u) { r = sub_eval_thin_film(sl, inp); }
+            else if (sl.info.x == 2u) { r = sub_eval_fuzz(sl, inp); }
+            else { r = sub_eval_standard(sl, inp, false); }
+            rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+        } else {
+            let ra = min(op.y, 15u); let rx = min(op.z, 15u);
+            let r = sub_combine_op(op.x, mat.inst_params[pc], rb[ra], re[ra], rr[ra], rb[rx], re[rx], rr[rx], ndv);
+            rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+        }
+    }
+    let root = min(mat.header.w & 255u, inst_count - 1u);
+    return rb[root] + re[root];
+}
+
+// --- Bin 5 Specialized Path: HairEye (Marschner Hair + Cornea/Iris/Limbus Eye) ---
+fn eval_substrate_bin_hair_eye(mat: SubstrateMaterial, inp: SubstrateEvalIn) -> vec3<f32> {
+    let inst_count = min(mat.header.y, 16u);
+    if (inst_count == 0u) { return vec3<f32>(0.0); }
+    let ndv = clamp(dot(normalize(inp.n), normalize(inp.v)), 0.001, 1.0);
+    var rb: array<vec3<f32>, 16>;
+    var re: array<vec3<f32>, 16>;
+    var rr: array<vec3<f32>, 16>;
+    for (var pc: u32 = 0u; pc < inst_count; pc = pc + 1u) {
+        let op = mat.inst_ops[pc];
+        if (op.x == SUB_OP_LEAF) {
+            let sl = mat.slabs[min(op.y, 7u)];
+            var r = SubstrateEvalOut(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+            if (sl.info.x == 6u) { r = sub_eval_hair(sl, inp); }
+            else if (sl.info.x == 7u) { r = sub_eval_eye(sl, inp); }
+            else { r = sub_eval_standard(sl, inp, true); }
+            rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+        } else {
+            let ra = min(op.y, 15u); let rx = min(op.z, 15u);
+            let r = sub_combine_op(op.x, mat.inst_params[pc], rb[ra], re[ra], rr[ra], rb[rx], re[rx], rr[rx], ndv);
+            rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+        }
+    }
+    let root = min(mat.header.w & 255u, inst_count - 1u);
+    return rb[root] + re[root];
+}
+
+// --- Bin 6 Specialized Fast Path: EmissiveOnly (Zero Lighting / Zero BRDF ALU) ---
+fn eval_substrate_bin_emissive_only(mat: SubstrateMaterial) -> vec3<f32> {
+    let inst_count = min(mat.header.y, 16u);
+    if (inst_count == 0u) { return vec3<f32>(0.0); }
+    var re: array<vec3<f32>, 16>;
+    for (var pc: u32 = 0u; pc < inst_count; pc = pc + 1u) {
+        let op = mat.inst_ops[pc];
+        if (op.x == SUB_OP_LEAF) {
+            re[pc] = max(mat.slabs[min(op.y, 7u)].a.xyz, vec3<f32>(0.0));
+        } else if (op.x == SUB_OP_HORIZONTAL_MIX) {
+            re[pc] = mix(re[min(op.y, 15u)], re[min(op.z, 15u)], clamp(mat.inst_params[pc].x, 0.0, 1.0));
+        } else if (op.x == SUB_OP_WEIGHT) {
+            re[pc] = clamp(mat.inst_params[pc].xyz, vec3<f32>(0.0), vec3<f32>(1.0)) * re[min(op.y, 15u)];
+        } else if (op.x == SUB_OP_ADD) {
+            re[pc] = re[min(op.y, 15u)] + re[min(op.z, 15u)];
+        } else if (op.x == SUB_OP_VERTICAL_LAYER) {
+            let pr = mat.inst_params[pc];
+            let tb = sub_beer_transmittance(pr.w, pr.xyz, 1.0);
+            re[pc] = re[min(op.y, 15u)] + tb * re[min(op.z, 15u)];
+        } else {
+            re[pc] = vec3<f32>(0.0);
+        }
+    }
+    return re[min(mat.header.w & 255u, inst_count - 1u)];
+}
+
+// --- Bin 4 Full Arbitrary 16-Node Substrate DAG Interpreter (All 9 Slabs + All 5 Ops) ---
+fn eval_substrate_dag(mat: SubstrateMaterial, inp: SubstrateEvalIn) -> SubstrateEvalOut {
+    let inst_count = min(mat.header.y, 16u);
+    if (inst_count == 0u) {
+        return SubstrateEvalOut(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
+    let ndv = clamp(dot(normalize(inp.n), normalize(inp.v)), 0.001, 1.0);
+    var rb: array<vec3<f32>, 16>;
+    var re: array<vec3<f32>, 16>;
+    var rr: array<vec3<f32>, 16>;
+    for (var pc: u32 = 0u; pc < inst_count; pc = pc + 1u) {
+        let op = mat.inst_ops[pc];
+        if (op.x == SUB_OP_LEAF) {
+            let sl = mat.slabs[min(op.y, 7u)];
+            var r = SubstrateEvalOut(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+            switch (sl.info.x) {
+                case 0u: { r = sub_eval_standard(sl, inp, true); }
+                case 1u: { r = sub_eval_clear_coat(sl, inp); }
+                case 2u: { r = sub_eval_fuzz(sl, inp); }
+                case 3u: { r = sub_eval_subsurface(sl, inp); }
+                case 4u: { r = sub_eval_thin_film(sl, inp); }
+                case 5u: { r = sub_eval_translucent(sl, inp); }
+                case 6u: { r = sub_eval_hair(sl, inp); }
+                case 7u: { r = sub_eval_eye(sl, inp); }
+                case 8u: { r = sub_eval_emissive(sl); }
+                default: {}
+            }
+            rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+        } else {
+            let ra = min(op.y, 15u);
+            let rx = min(op.z, 15u);
+            let r = sub_combine_op(op.x, mat.inst_params[pc], rb[ra], re[ra], rr[ra], rb[rx], re[rx], rr[rx], ndv);
+            rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+        }
+    }
+    let root = min(mat.header.w & 255u, inst_count - 1u);
+    return SubstrateEvalOut(rb[root], re[root], rr[root]);
+}
+"""

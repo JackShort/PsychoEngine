@@ -1,0 +1,301 @@
+/// Neighbours, welded positions and the kind of every vertex of a mesh to be simplified.
+namespace art
+
+/// The topological vertex is a ring of wedges at one position. Keep the
+/// original wedge IDs on texture boundaries and in the returned indices.
+/// Only position quadrics and the face-flip check weld the ring.
+const Q_NONE: u32 = 0xffff_ffffu32
+priv const Q_MANIFOLD: u8 = 0u8
+priv const Q_BORDER: u8 = 1u8
+priv const Q_SEAM: u8 = 2u8
+priv const Q_COMPLEX: u8 = 3u8
+priv const Q_LOCKED: u8 = 4u8
+
+@derive(Copy)
+priv struct QEdge { next: u32, prev: u32 }
+
+priv struct QAdjacency {
+    starts: Vec<u32>
+    edges: Vec<QEdge>
+}
+
+fn QAdjacency.new(n: u64, count: u64) -> QAdjacency {
+    QAdjacency {
+        starts: Vec.filled<u32>(n + 1u64, 0u32),
+        edges: Vec.filled<QEdge>(count, QEdge { next: 0u32, prev: 0u32 }),
+    }
+}
+
+/// Populate adjacency in face order using the counts as insertion cursors.
+/// Before insertion starts[v+1] gives the first slot for v. After insertion
+/// it gives the first slot for v+1.
+@overflow(wrap)
+fn QAdjacency.rebuild(mut adj: QAdjacency, indices: [u32], remap: [u32]) {
+    let slen = adj.starts.len()
+    let starts = adj.starts.items.slice_mut(0u64, slen)
+    let edges = adj.edges.items.slice_mut(0u64, adj.edges.len())
+    for i in 0u64..slen { starts[i] = 0u32 }
+    let ilen = indices.len()
+    let has_remap = !remap.is_empty()
+    if has_remap {
+        for i in 0u64..ilen { starts[remap[indices[i].to_u64()].to_u64() + 1u64] += 1u32 }
+    } else {
+        for i in 0u64..ilen { starts[indices[i].to_u64() + 1u64] += 1u32 }
+    }
+    let at = 0u32
+    for i in 1u64..slen {
+        let count = starts[i]
+        starts[i] = at
+        at += count
+    }
+    let ntris = ilen / 3u64
+    if has_remap {
+        for i in 0u64..ntris {
+            let tri = i * 3u64
+            let a = remap[indices[tri].to_u64()]
+            let b = remap[indices[tri + 1u64].to_u64()]
+            let c = remap[indices[tri + 2u64].to_u64()]
+            let p = a.to_u64() + 1u64
+            let q = b.to_u64() + 1u64
+            let r = c.to_u64() + 1u64
+            let ep = starts[p]; starts[p] = ep + 1u32; edges[ep.to_u64()] = QEdge { next: b, prev: c }
+            let eq = starts[q]; starts[q] = eq + 1u32; edges[eq.to_u64()] = QEdge { next: c, prev: a }
+            let er = starts[r]; starts[r] = er + 1u32; edges[er.to_u64()] = QEdge { next: a, prev: b }
+        }
+    } else {
+        for i in 0u64..ntris {
+            let tri = i * 3u64
+            let a = indices[tri]
+            let b = indices[tri + 1u64]
+            let c = indices[tri + 2u64]
+            let p = a.to_u64() + 1u64
+            let q = b.to_u64() + 1u64
+            let r = c.to_u64() + 1u64
+            let ep = starts[p]; starts[p] = ep + 1u32; edges[ep.to_u64()] = QEdge { next: b, prev: c }
+            let eq = starts[q]; starts[q] = eq + 1u32; edges[eq.to_u64()] = QEdge { next: c, prev: a }
+            let er = starts[r]; starts[r] = er + 1u32; edges[er.to_u64()] = QEdge { next: a, prev: b }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_adj_has(starts: [u32], edges: [QEdge], a: u32, b: u32) -> bool {
+    let v = a.to_u64()
+    for i in starts[v].to_u64()..starts[v + 1u64].to_u64() {
+        if edges[i].next == b { return true }
+    }
+    false
+}
+
+priv fn QAdjacency.has(adj: QAdjacency, a: u32, b: u32) -> bool {
+    q_adj_has(adj.starts.view_of(), adj.edges.view_of(), a, b)
+}
+
+priv struct QTopology {
+    root: Vec<u32>
+    wedge: Vec<u32>
+    kind: Vec<u8>
+    forward: Vec<u32>
+    reverse: Vec<u32>
+}
+
+@overflow(wrap)
+priv fn q_has_edge(roots: [u32], wedges: [u32], starts: [u32], edges: [QEdge], a: u32, b: u32) -> bool {
+    let rb = roots[b.to_u64()]
+    let v = a.to_u64()
+    loop {
+        for i in starts[v].to_u64()..starts[v + 1u64].to_u64() {
+            if roots[edges[i].next.to_u64()] == rb { return true }
+        }
+        v = wedges[v].to_u64()
+        if v == a.to_u64() { break }
+    }
+    false
+}
+
+priv fn QTopology.has_edge(t: QTopology, adj: QAdjacency, a: u32, b: u32) -> bool {
+    q_has_edge(t.root.view_of(), t.wedge.view_of(), adj.starts.view_of(), adj.edges.view_of(), a, b)
+}
+
+pub fn q_buckets(n: u64) -> u64 {
+    let size = 1u64
+    while size < n + n / 4u64 + 1u64 { size *= 2u64 }
+    size
+}
+
+/// First-appearance order avoids a full vertex-sized remap for a small
+/// cluster using a subset of a much larger source mesh.
+@overflow(wrap)
+priv fn q_sparse(mut indices: Vec<u32>, n: u64) -> Vec<u32> {
+    let seen = Vec.filled<u8>((n + 7u64) / 8u64, 0u8)
+    let seen_m = seen.items.slice_mut(0u64, seen.len())
+    let idx_m = indices.items.slice_mut(0u64, indices.len())
+    let unique = 0u64
+    for i in 0u64..idx_m.len() {
+        let v = idx_m[i]
+        let at = v.to_u64() >> 3u64
+        let bit = 1u8 << (v & 7u32).to_u8()
+        if seen_m[at] & bit == 0u8 { unique += 1u64; seen_m[at] = seen_m[at] | bit }
+    }
+    let size = q_buckets(unique)
+    let mask = size - 1u64
+    let table = Vec.filled<u32>(size, Q_NONE)
+    let table_m = table.items.slice_mut(0u64, size)
+    let source = Vec.with_capacity<u32>(unique)
+    for i in 0u64..idx_m.len() {
+        let v = idx_m[i]
+        let key = (v.to_u64() * 2654435761u64) & mask
+        let step = 1u64
+        while table_m[key] != Q_NONE && source[table_m[key].to_u64()] != v {
+            key = (key + step) & mask
+            step += 1u64
+        }
+        if table_m[key] == Q_NONE {
+            table_m[key] = source.len().to_u32()
+            source.push(v)
+        }
+        idx_m[i] = table_m[key]
+    }
+    move source
+}
+
+@inline(always)
+priv fn q_bits(f: f32) -> u32 {
+    let v = if f == 0.0f32 { 0u32 } else { std.f32.to_bits(f) }
+    v ^ (v >> 17u32)
+}
+
+@inline(always) @overflow(wrap)
+priv fn q_hash(p: pe_math.Vec3) -> u32 {
+    (q_bits(p.x) * 73856093u32) ^ (q_bits(p.y) * 19349663u32) ^ (q_bits(p.z) * 83492791u32)
+}
+
+/// First occurrence of every exact coordinate, including matching signed zero.
+/// Import shells need these representatives without edge and wedge workspaces.
+@overflow(wrap)
+pub fn meshopt_position_remap(points: [pe_math.Vec3]) -> Vec<u32> {
+    let n = points.len()
+    let size = q_buckets(n)
+    let mask = size - 1u64
+    let table = Vec.filled<u32>(size, Q_NONE)
+    let table_m = table.items.slice_mut(0u64, size)
+    let root = Vec.filled<u32>(n, 0u32)
+    let root_m = root.items.slice_mut(0u64, n)
+    for i in 0u64..n {
+        let p = points[i]
+        let key = q_hash(p).to_u64() & mask
+        let step = 1u64
+        while table_m[key] != Q_NONE {
+            let q = points[table_m[key].to_u64()]
+            if p.x == q.x && p.y == q.y && p.z == q.z { break }
+            key = (key + step) & mask
+            step += 1u64
+        }
+        if table_m[key] == Q_NONE { table_m[key] = i.to_u32() }
+        root_m[i] = table_m[key]
+    }
+    move root
+}
+
+@overflow(wrap)
+priv fn q_weld(points: [pe_math.Vec3]) -> QTopology {
+    let n = points.len()
+    let root = meshopt_position_remap(points)
+    let root_s = root.view_of()
+    let wedge = Vec.filled<u32>(n, 0u32)
+    let wedge_m = wedge.items.slice_mut(0u64, n)
+    for i in 0u64..n {
+        let r = root_s[i].to_u64()
+        wedge_m[i] = if r == i { i.to_u32() } else { wedge_m[r] }
+        wedge_m[r] = i.to_u32()
+    }
+    QTopology {
+        root: move root, wedge: move wedge,
+        kind: Vec.filled<u8>(n, Q_LOCKED),
+        forward: Vec.filled<u32>(n, Q_NONE),
+        reverse: Vec.filled<u32>(n, Q_NONE),
+    }
+}
+
+/// Self-links denote multiple open edges. One wedge with two open edges
+/// meeting the same position terminates a seam. Two opposite wedge pairs
+/// can move only together along the seam.
+@overflow(wrap)
+fn QTopology.classify(mut t: QTopology, adj: QAdjacency, locks: [u8], options: u32) {
+    let n = t.root.len()
+    let roots = t.root.view_of()
+    let wedges = t.wedge.view_of()
+    let kind = t.kind.items.slice_mut(0u64, n)
+    let forward = t.forward.items.slice_mut(0u64, n)
+    let reverse = t.reverse.items.slice_mut(0u64, n)
+    let starts = adj.starts.view_of()
+    let edges = adj.edges.view_of()
+    for i in 0u64..n {
+        let v = i.to_u32()
+        for j in starts[i].to_u64()..starts[i + 1u64].to_u64() {
+            let q = edges[j].next
+            let k = q.to_u64()
+            if q == v {
+                reverse[i] = v
+                forward[i] = v
+            } else if !q_adj_has(starts, edges, q, v) {
+                reverse[k] = if reverse[k] == Q_NONE { v } else { q }
+                forward[i] = if forward[i] == Q_NONE { q } else { v }
+            }
+        }
+    }
+    for i in 0u64..n {
+        let v = i.to_u32()
+        if roots[i] != v { kind[i] = kind[roots[i].to_u64()]; continue }
+        let a = reverse[i]
+        let b = forward[i]
+        let w = wedges[i]
+        if w == v {
+            if a == Q_NONE && b == Q_NONE {
+                kind[i] = Q_MANIFOLD
+            } else if a != Q_NONE && b != Q_NONE && roots[a.to_u64()] == roots[b.to_u64()] && a != v {
+                kind[i] = Q_SEAM
+            } else if a != v && b != v {
+                kind[i] = Q_BORDER
+            }
+        } else if wedges[w.to_u64()] == v {
+            let c = reverse[w.to_u64()]
+            let d = forward[w.to_u64()]
+            if a != Q_NONE && a != v && b != Q_NONE && b != v
+                && c != Q_NONE && c != w && d != Q_NONE && d != w
+                && roots[a.to_u64()] == roots[d.to_u64()] && roots[b.to_u64()] == roots[c.to_u64()]
+                && roots[a.to_u64()] != roots[b.to_u64()] {
+                kind[i] = Q_SEAM
+            }
+        }
+    }
+    if options & MESHOPT_OPT_PERMISSIVE != 0u32 {
+        for i in 0u64..n {
+            if kind[i] != Q_SEAM && kind[i] != Q_LOCKED { continue }
+            if roots[i] != i.to_u32() { kind[i] = kind[roots[i].to_u64()]; continue }
+            let v = i
+            let protect = false
+            loop {
+                if !locks.is_empty() && locks[v] & CLUSTER_PROTECT != 0u8 { protect = true; break }
+                for j in starts[v].to_u64()..starts[v + 1u64].to_u64() {
+                    if !q_has_edge(roots, wedges, starts, edges, edges[j].next, v.to_u32()) { protect = true; break }
+                }
+                v = wedges[v].to_u64()
+                if protect || v == i { break }
+            }
+            if !protect { kind[i] = Q_COMPLEX }
+        }
+    }
+    if !locks.is_empty() {
+        for i in 0u64..n {
+            if locks[i] & CLUSTER_LOCK != 0u8 { kind[roots[i].to_u64()] = Q_LOCKED }
+        }
+    }
+    let lock_border = options & MESHOPT_OPT_LOCK_BORDER != 0u32
+    for i in 0u64..n {
+        if kind[roots[i].to_u64()] == Q_LOCKED || (lock_border && kind[i] == Q_BORDER) {
+            kind[i] = Q_LOCKED
+        }
+    }
+}

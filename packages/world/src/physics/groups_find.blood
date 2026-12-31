@@ -1,0 +1,508 @@
+/// Finds the groups of bodies that rest together, and joins partial results.
+namespace world
+
+priv fn build_csr(num_groups: u64, g_ids: [u32], vals: [u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let counts = Vec.with_capacity<u32>(num_groups)
+    for _ in 0u64..num_groups { counts.push(0u32) }
+    for i in 0u64..g_ids.len() { counts[g_ids[i].to_u64()] += 1u32 }
+    let lo = Vec.with_capacity<u32>(num_groups)
+    let hi = Vec.with_capacity<u32>(num_groups)
+    let cur: u32 = 0u32
+    for g in 0u64..num_groups {
+        lo.push(cur)
+        hi.push(cur)
+        cur += counts[g]
+    }
+    let items = Vec.with_capacity<u32>(vals.len())
+    for _ in 0u64..vals.len() { items.push(0u32) }
+    for i in 0u64..g_ids.len() {
+        let grp = g_ids[i].to_u64()
+        let pos = hi[grp]
+        items[pos.to_u64()] = vals[i]
+        hi[grp] = pos + 1u32
+    }
+    (move lo, move hi, move items)
+}
+
+/// Find sleeping groups at the end of a full or partial tick (matching `groups.rs::Groups::find`).
+pub fn find_sleep_groups(
+    world_len: u64,
+    list: [u32],
+    active_joints: [u32],
+    bodies: [Rigid],
+    new_sleeping: [bool],
+    new_has_frame: [bool],
+    changed: [bool],
+    bounds: [Bounds],
+    seen: [ObsRec],
+    links: [LinkItem],
+    patches: [WitnessedPatch],
+    has_old: bool,
+    old_g: SleepGroups,
+    idle: u64,
+    mut watch: SleepWatch,
+    config: PhysicsConfig,
+    terrain: Terrain,
+    water_y: f32,
+    in_field: bool,
+) -> Option<SleepGroups> {
+    let end = list.len()
+    let mover = Vec.with_capacity<bool>(world_len)
+    let parent = Vec.with_capacity<u64>(world_len)
+    for i in 0u64..world_len {
+        mover.push(false)
+        parent.push(i)
+    }
+
+    // Preserve left-out resting groups from `old_g`
+    if has_old {
+        for og in 0u64..old_g.awake.len() {
+            if old_g.awake[og] { continue }
+            let blo = old_g.group_body_lo[og].to_u64()
+            let bhi = old_g.group_body_hi[og].to_u64()
+            if blo >= bhi { continue }
+            let has_first = false
+            let first: u64 = 0u64
+            for k in blo..bhi {
+                let b = old_g.group_bodies[k].to_u64()
+                if old_g.body_group[b] != NONE_U32 {
+                    mover[b] = true
+                    if !has_first {
+                        first = b
+                        has_first = true
+                    } else {
+                        let ra = uf_root(mut parent.slice_mut(0u64, world_len), first)
+                        let rb = uf_root(mut parent.slice_mut(0u64, world_len), b)
+                        if ra < rb { parent[rb] = ra } else { parent[ra] = rb }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..end {
+        if !(bodies[i].kind is .Static) {
+            mover[list[i].to_u64()] = true
+        }
+    }
+
+    // Union mobile bodies across candidate pairs, observations, joints, and frames
+    for k in 0u64..patches.len() {
+        let p = patches[k].pair
+        if p.b == end { continue }
+        if !(bodies[p.a].kind is .Static) && !(bodies[p.b].kind is .Static) {
+            let ga = list[p.a].to_u64()
+            let gb = list[p.b].to_u64()
+            let ra = uf_root(mut parent.slice_mut(0u64, world_len), ga)
+            let rb = uf_root(mut parent.slice_mut(0u64, world_len), gb)
+            if ra < rb { parent[rb] = ra } else { parent[ra] = rb }
+        }
+    }
+    for k in 0u64..seen.len() {
+        let p = seen[k].pair
+        if p.b == end { continue }
+        if !(bodies[p.a].kind is .Static) && !(bodies[p.b].kind is .Static) {
+            let ga = list[p.a].to_u64()
+            let gb = list[p.b].to_u64()
+            let ra = uf_root(mut parent.slice_mut(0u64, world_len), ga)
+            let rb = uf_root(mut parent.slice_mut(0u64, world_len), gb)
+            if ra < rb { parent[rb] = ra } else { parent[ra] = rb }
+        }
+    }
+    for k in 0u64..links.len() {
+        let lk = links[k]
+        if !(bodies[lk.a].kind is .Static) && !(bodies[lk.b].kind is .Static) {
+            let ga = list[lk.a].to_u64()
+            let gb = list[lk.b].to_u64()
+            let ra = uf_root(mut parent.slice_mut(0u64, world_len), ga)
+            let rb = uf_root(mut parent.slice_mut(0u64, world_len), gb)
+            if ra < rb { parent[rb] = ra } else { parent[ra] = rb }
+        }
+    }
+    for i in 0u64..end {
+        if bodies[i].frame is .Some(fi) {
+            if !(bodies[i].kind is .Static) && !(bodies[fi].kind is .Static) {
+                let ga = list[i].to_u64()
+                let gb = list[fi].to_u64()
+                let ra = uf_root(mut parent.slice_mut(0u64, world_len), ga)
+                let rb = uf_root(mut parent.slice_mut(0u64, world_len), gb)
+                if ra < rb { parent[rb] = ra } else { parent[ra] = rb }
+            }
+        }
+    }
+
+    let busy = Vec.with_capacity<bool>(world_len)
+    for _ in 0u64..world_len { busy.push(false) }
+    for i in 0u64..end {
+        if bodies[i].kind is .Static { continue }
+        let rests = if bodies[i].is_dynamic() {
+            new_sleeping[i]
+        } else {
+            dvec3_is_zero(bodies[i].v) && dvec3_is_zero(bodies[i].w)
+        }
+        let stranded = (bodies[i].frame is .None) && new_has_frame[i]
+        let floats = in_field && bodies[i].buoyancy > 0.0f32
+        if changed[i] || stranded || (bodies[i].enabled && (!rests || floats)) {
+            let r = uf_root(mut parent.slice_mut(0u64, world_len), list[i].to_u64())
+            busy[r] = true
+        }
+    }
+
+    let body_group = Vec.with_capacity<u32>(world_len)
+    for _ in 0u64..world_len { body_group.push(NONE_U32) }
+    let awake = Vec.new<bool>()
+    let mb_g = Vec.new<u32>()
+    let mb_b = Vec.new<u32>()
+    for b in 0u64..world_len {
+        if !mover[b] { continue }
+        let r = uf_root(mut parent.slice_mut(0u64, world_len), b)
+        let grp: u32 = if r == b {
+            let id = awake.len().to_u32()
+            awake.push(busy[b])
+            id
+        } else {
+            body_group[r]
+        }
+        body_group[b] = grp
+        mb_g.push(grp)
+        mb_b.push(b.to_u32())
+    }
+    let num_groups = awake.len()
+
+    let j_g = Vec.new<u32>()
+    let j_id = Vec.new<u32>()
+    let group_pairs = Vec.with_capacity<u32>(num_groups)
+    for _ in 0u64..num_groups { group_pairs.push(0u32) }
+    let loose = Vec.new<u32>()
+
+    if has_old {
+        for og in 0u64..old_g.awake.len() {
+            if old_g.awake[og] { continue }
+            let blo = old_g.group_body_lo[og].to_u64()
+            let bhi = old_g.group_body_hi[og].to_u64()
+            if blo >= bhi { continue }
+            let new_grp = NONE_U32
+            for k in blo..bhi {
+                let b = old_g.group_bodies[k].to_u64()
+                if old_g.body_group[b] != NONE_U32 {
+                    new_grp = body_group[b]
+                    break
+                }
+            }
+            if new_grp == NONE_U32 { continue }
+            for k in blo..bhi {
+                let b = old_g.group_bodies[k]
+                if old_g.body_group[b.to_u64()] == NONE_U32 {
+                    mb_g.push(new_grp)
+                    mb_b.push(b)
+                }
+            }
+            let jlo = old_g.group_joint_lo[og].to_u64()
+            let jhi = old_g.group_joint_hi[og].to_u64()
+            for k in jlo..jhi {
+                j_g.push(new_grp)
+                j_id.push(old_g.group_joints[k])
+            }
+            group_pairs[new_grp.to_u64()] += old_g.group_pairs[og]
+            for li in 0u64..old_g.loose.len() {
+                if old_g.loose[li].to_u64() == og { loose.push(new_grp); break }
+            }
+        }
+    }
+
+    for k in 0u64..links.len() {
+        let lk = links[k]
+        let mob = if !(bodies[lk.a].kind is .Static) { lk.a } else { lk.b }
+        let grp = body_group[list[mob].to_u64()]
+        j_g.push(grp)
+        j_id.push(active_joints[k])
+        if bodies[lk.a].kind is .Static { mb_g.push(grp); mb_b.push(list[lk.a]) }
+        if bodies[lk.b].kind is .Static { mb_g.push(grp); mb_b.push(list[lk.b]) }
+    }
+    for i in 0u64..end {
+        if bodies[i].frame is .Some(fi) {
+            let grp = body_group[list[i].to_u64()]
+            loose.push(grp)
+            if bodies[fi].kind is .Static { mb_g.push(grp); mb_b.push(list[fi]) }
+        }
+    }
+    for k in 0u64..patches.len() {
+        let p = patches[k].pair
+        let mob = if p.a < end && !(bodies[p.a].kind is .Static) { p.a } else { p.b }
+        if mob < end {
+            let grp = body_group[list[mob].to_u64()]
+            if grp != NONE_U32 { group_pairs[grp.to_u64()] += 1u32 }
+        }
+    }
+
+    if loose.len() > 1u64 {
+        let nl = loose.len()
+        std.slice.sort_u32(mut loose.slice_mut(0u64, nl))
+        let out_l: u64 = 1u64
+        for i in 1u64..nl {
+            if loose[i] != loose[out_l - 1u64] {
+                loose[out_l] = loose[i]
+                out_l += 1u64
+            }
+        }
+        loose.truncate(out_l)
+    }
+
+    let (gb_lo, gb_hi, gb_items) = build_csr(num_groups, mb_g.view_of(), mb_b.view_of())
+    let (gj_lo, gj_hi, gj_items) = build_csr(num_groups, j_g.view_of(), j_id.view_of())
+
+    let woken = Vec.new<u32>()
+    for grp in 0u64..num_groups {
+        if awake[grp] { woken.push(grp.to_u32()) }
+    }
+    let within = Vec.with_capacity<bool>(world_len)
+    for _ in 0u64..world_len { within.push(false) }
+
+    let any_ccd_world = has_old && old_g.has_ccd
+    if !any_ccd_world {
+        for i in 0u64..end {
+            if bodies[i].ccd { any_ccd_world = true; break }
+        }
+    }
+    let found = SleepGroups {
+        world_len: world_len
+        body_group: move body_group
+        group_body_lo: move gb_lo
+        group_body_hi: move gb_hi
+        group_bodies: move gb_items
+        group_joint_lo: move gj_lo
+        group_joint_hi: move gj_hi
+        group_joints: move gj_items
+        group_pairs: move group_pairs
+        loose: move loose
+        awake: move awake
+        woken: move woken
+        within: move within
+        active_bodies: Vec.new<u32>()
+        active_joints: Vec.new<u32>()
+        event_owners: Vec.new<u32>()
+        active_events: Vec.new<u32>()
+        manifold_owners: Vec.new<u32>()
+        active_manifolds: Vec.new<u32>()
+        idle_pairs: 0u64
+        rest_bvh: std.Cow.new(QueryBvh.empty())
+        stale: true
+        asked: false
+        floats: false
+        has_ccd: any_ccd_world
+        terrain_key: TerrainKey.from_terrain(terrain)
+        settings_key: SettingsKey.from_config(config)
+        water_y_bits: std.f32.to_bits(water_y)
+        age: 0u32
+    }
+
+    if !found.woken.is_empty() {
+        found.unsettle()
+        for k in 0u64..patches.len() {
+            let p = patches[k].pair
+            if p.b == end { continue }
+            let a_mob = !(bodies[p.a].kind is .Static)
+            let b_mob = !(bodies[p.b].kind is .Static)
+            if a_mob != b_mob {
+                let (mob, stat) = if a_mob { (p.a, p.b) } else { (p.b, p.a) }
+                let grp = found.body_group[list[mob].to_u64()]
+                if grp != NONE_U32 && found.awake[grp.to_u64()] {
+                    found.include_body(list[stat])
+                }
+            }
+        }
+    }
+    found.gather()
+
+    let left: u64 = 0u64
+    for b in 0u64..world_len {
+        if !found.within[b] { left += 1u64 }
+    }
+    let old_left: u64 = 0u64
+    if has_old {
+        for b in 0u64..old_g.within.len() {
+            if !old_g.within[b] { old_left += 1u64 }
+        }
+    }
+    let gain: u64 = if left > old_left { left - old_left } else { 0u64 }
+    watch.judge(gain >= (idle + 1u64) / 2u64)
+
+    if !found.active_bodies.is_empty() && (left < SLEEP_LEAST || 4u64 * left < world_len) {
+        return .None
+    }
+
+    // Build `rest_bvh` over all enabled static bodies and all left-out mobile bodies
+    let items = Vec.with_capacity<QueryBvhItem>(left + 16u64)
+    let floats = has_old && old_g.floats
+    for i in 0u64..end {
+        if !bodies[i].enabled { continue }
+        let gi = list[i].to_u64()
+        let is_stat = bodies[i].kind is .Static
+        if is_stat || !found.within[gi] {
+            items.push(QueryBvhItem { bounds: bounds[i], entry_idx: list[i] })
+            if !is_stat && bodies[i].buoyancy > 0.0f32 { floats = true }
+        }
+    }
+    if has_old {
+        for k in 0u64..old_g.rest_bvh.view().items.len() {
+            let it = old_g.rest_bvh.view().items[k]
+            if !old_g.within[it.entry_idx.to_u64()] {
+                items.push(it)
+            }
+        }
+    }
+    found.rest_bvh = std.Cow.new(QueryBvh.build(move items))
+    found.floats = floats
+    .Some(move found)
+}
+
+/// Binary search a sorted `[u32]` slice for `target`. Returns `(found, index)`.
+@inline(always)
+pub fn find_u32_sorted(xs: [u32], target: u32) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == target { return (true, mid) }
+        if v < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    (false, lo)
+}
+
+/// Merge updated active `ContactEvent`s back into `all_events` in canonical `(a, b)` order,
+/// updating `g.event_owners` and `g.active_events`.
+pub fn merge_partial_events(
+    mut g: SleepGroups,
+    mut all_events: Vec<ContactEvent>,
+    move new_events: Vec<ContactEvent>,
+    new_owners: [u32],
+) {
+    let n_act = g.active_events.len()
+    let n_new = new_events.len()
+    let same = n_act == n_new
+    if same {
+        for k in 0u64..n_act {
+            let ei = g.active_events[k].to_u64()
+            if all_events[ei].a != new_events[k].a || all_events[ei].b != new_events[k].b {
+                same = false
+                break
+            }
+        }
+    }
+    if same {
+        for k in 0u64..n_act {
+            let ei = g.active_events[k].to_u64()
+            all_events[ei] = new_events[k].clone_event()
+            g.event_owners[ei] = new_owners[k]
+        }
+        return
+    }
+    let n_all = all_events.len()
+    let merged = Vec.with_capacity<ContactEvent>(n_all - n_act + n_new)
+    let merged_owners = Vec.with_capacity<u32>(n_all - n_act + n_new)
+    let next_active = Vec.with_capacity<u32>(n_new)
+    let oi: u64 = 0u64
+    let ai: u64 = 0u64
+    let ni: u64 = 0u64
+    while oi < n_all || ni < n_new {
+        // Advance `oi` past entries that belonged to `active_events`
+        while oi < n_all && ai < n_act && g.active_events[ai].to_u64() == oi {
+            oi += 1u64
+            ai += 1u64
+        }
+        if oi < n_all && ni < n_new {
+            if cmp_pair_str(all_events[oi].a, all_events[oi].b, new_events[ni].a, new_events[ni].b) is .Less {
+                merged.push(all_events[oi].clone_event())
+                merged_owners.push(g.event_owners[oi])
+                oi += 1u64
+            } else {
+                next_active.push(merged.len().to_u32())
+                merged.push(new_events[ni].clone_event())
+                merged_owners.push(new_owners[ni])
+                ni += 1u64
+            }
+        } else if oi < n_all {
+            merged.push(all_events[oi].clone_event())
+            merged_owners.push(g.event_owners[oi])
+            oi += 1u64
+        } else if ni < n_new {
+            next_active.push(merged.len().to_u32())
+            merged.push(new_events[ni].clone_event())
+            merged_owners.push(new_owners[ni])
+            ni += 1u64
+        }
+    }
+    all_events = move merged
+    g.event_owners = move merged_owners
+    g.active_events = move next_active
+}
+
+/// Merge updated active `CachedManifold`s back into `all_mf` in canonical `(a, b)` order,
+/// updating `g.manifold_owners` and `g.active_manifolds`.
+pub fn merge_partial_manifolds(
+    mut g: SleepGroups,
+    mut all_mf: Vec<std.Cow<CachedManifold>>,
+    move new_mf: Vec<std.Cow<CachedManifold>>,
+    new_owners: [u32],
+) {
+    let n_act = g.active_manifolds.len()
+    let n_new = new_mf.len()
+    let same = n_act == n_new
+    if same {
+        for k in 0u64..n_act {
+            let mi = g.active_manifolds[k].to_u64()
+            let old_m = all_mf[mi].view()
+            let new_m = new_mf[k].view()
+            if old_m.a != new_m.a || old_m.b != new_m.b {
+                same = false
+                break
+            }
+        }
+    }
+    if same {
+        for k in 0u64..n_act {
+            let mi = g.active_manifolds[k].to_u64()
+            all_mf[mi] = new_mf[k].clone()
+            g.manifold_owners[mi] = new_owners[k]
+        }
+        return
+    }
+    let n_all = all_mf.len()
+    let merged = Vec.with_capacity<std.Cow<CachedManifold>>(n_all - n_act + n_new)
+    let merged_owners = Vec.with_capacity<u32>(n_all - n_act + n_new)
+    let next_active = Vec.with_capacity<u32>(n_new)
+    let oi: u64 = 0u64
+    let ai: u64 = 0u64
+    let ni: u64 = 0u64
+    while oi < n_all || ni < n_new {
+        while oi < n_all && ai < n_act && g.active_manifolds[ai].to_u64() == oi {
+            oi += 1u64
+            ai += 1u64
+        }
+        if oi < n_all && ni < n_new {
+            if cmp_pair_str(all_mf[oi].view().a, all_mf[oi].view().b, new_mf[ni].view().a, new_mf[ni].view().b) is .Less {
+                merged.push(all_mf[oi].clone())
+                merged_owners.push(g.manifold_owners[oi])
+                oi += 1u64
+            } else {
+                next_active.push(merged.len().to_u32())
+                merged.push(new_mf[ni].clone())
+                merged_owners.push(new_owners[ni])
+                ni += 1u64
+            }
+        } else if oi < n_all {
+            merged.push(all_mf[oi].clone())
+            merged_owners.push(g.manifold_owners[oi])
+            oi += 1u64
+        } else if ni < n_new {
+            next_active.push(merged.len().to_u32())
+            merged.push(new_mf[ni].clone())
+            merged_owners.push(new_owners[ni])
+            ni += 1u64
+        }
+    }
+    all_mf = move merged
+    g.manifold_owners = move merged_owners
+    g.active_manifolds = move next_active
+}

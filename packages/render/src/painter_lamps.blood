@@ -1,0 +1,633 @@
+/// Lamps, projected decals, haze and screen programs of a painter.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 5. Flickering & IES-Profile Lamps (`lamp_sources.blood`)
+// ---------------------------------------------------------------------------
+
+/// Count the mapped sources even when shared lamp rows have no settled
+/// entries. Reserve the same shadow slots at opening and on later attachment.
+pub fn SceneLamps.shadow_faces(lamps: SceneLamps, streamed_tables: bool) -> u64 {
+    let faces = 0u64
+    for i in 0u64..lamps.sources.len() {
+        let mode = lamps.sources[i].spec.light.shadow ?? .Proxy
+        if mode == .Map {
+            faces += if lamps.sources[i].spec.light.spot is .Some(_) { 1u64 }
+                else if lamps.sources[i].spec.light.source is .Some(.Rect { .. }) { 5u64 }
+                else { 6u64 }
+        }
+    }
+    // A stream can add new mapped sources after opening. Keep all the
+    // plugin layers when there are already lamps in the shared scene.
+    if streamed_tables && faces > 0u64 { faces = LAMP_VIEWS }
+    std.num.min(faces, LAMP_VIEWS)
+}
+
+/// Forward-shader lamp feature bits declared across all sources in `lamps` (or streamed world cells).
+fn SceneLamps.declared_features(lamps: SceneLamps, streamed_tables: bool) -> u32 {
+    if streamed_tables {
+        return FWD_ABSENT_LAMPS | FWD_ABSENT_LAMP_SHAPES | FWD_ABSENT_LOCAL_DEPTH
+    }
+    let feats = if lamps.sources.is_empty() { 0u32 } else { FWD_ABSENT_LAMPS }
+    for i in 0u64..lamps.sources.len() {
+        let spec = lamps.sources[i].spec.light
+        if spec.source is .Some(_) { feats = feats | FWD_ABSENT_LAMP_SHAPES }
+        if (spec.shadow ?? .Proxy) == .Map { feats = feats | FWD_ABSENT_LOCAL_DEPTH }
+    }
+    feats
+}
+
+/// Widens `t.surfaces.absent` upfront (during scene open / `attach_lamps`) so opening
+/// surfaces, fade passes, and custom deferred resolve pipelines never recompile mid-flight.
+fn Painter.widen_forward_features(mut t: Painter, mut k: Keeper, features: u32) fails { KeepError, pe_gpu_abi.AbiError } {
+    if (t.surfaces.absent & features) == 0u32 { return }
+    let next_absent = t.surfaces.absent & ~features
+    let next_surfaces = Surfaces.new(mut k.dev, t.signals, t.module, next_absent, t.reads.view_of(), t.crowd)?
+    t.surfaces.give_back(mut k)
+    t.surfaces = move next_surfaces
+    if !t.scene.is_empty() {
+        for i in 0u64..t.scene[0u64].lit.len() {
+            let entry = t.scene[0u64].lit[i]
+            if (entry.absent & ~next_absent) != 0u32 {
+                let left = entry.absent & next_absent
+                let pipeline = forward_pipeline(mut k.dev, t.signals, t.module, t.signals.lit_vertex(), entry.program.entry_point(), .Surface, left, crowd_layout())?
+                if entry.group is .Some(g) { k.let_go([g.lease]) }
+                k.let_go([entry.pipeline.lease])
+                t.scene[0u64].lit[i] = LitPieces { program: entry.program, absent: left, pipeline, group: .None }
+            }
+        }
+        for ci in 0u64..2u64 {
+            if t.scene[0u64].clear[ci] is .Some(c) && (c.absent & ~next_absent) != 0u32 {
+                let left = c.absent & next_absent
+                let pipeline = clear_pipeline(mut k.dev, t.module, CLEAR_ENTRIES[ci], left)?
+                let _ = c.unbound(mut k, true)
+                k.let_go([c.pipeline.lease])
+                t.scene[0u64].clear[ci] = .Some(ClearProgram { absent: left, pipeline })
+            }
+        }
+        t.ensure_thin_surfaces(mut k)?
+    }
+}
+
+/// Precompiles the distant-world `FarFieldPipelines`, `StandBaker`, `StandLayouts`, and
+/// `StandPipelines` when opening a streamed world so the first distant terrain/proxy/stand-in
+/// draw and lamp transitions compile zero pipelines mid-flight (ER-238).
+pub fn Painter.precompile_far_stands(mut t: Painter, mut k: Keeper) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let lit = (t.surfaces.absent & FWD_ABSENT_LAMPS) == 0u32
+    t.ensure_far_field_programs(mut k, lit)?
+}
+
+/// Attaches a `SceneLamps` driver (flicker, sway, IES profiles, emissive ordering, streamed cells)
+/// to `Painter`. Replaces profile textures/tables on the card if `profiles` is non-empty, and
+/// reserves streamed reach-table space in `light.lamps.cells` when `streamed_tables` is true.
+pub fn Painter.attach_lamps(
+    mut t: Painter,
+    mut k: Keeper,
+    move lamps: SceneLamps,
+    profiles: [LightProfile],
+    tier: QualityTier,
+    streamed_tables: bool,
+) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let need_rebind = false
+    let declared = lamps.declared_features(streamed_tables)
+    let settled = lamps.settled()
+    let want_faces = std.num.max(t.light.lamps.shadows.plan.faces, lamps.shadow_faces(streamed_tables))
+    if want_faces > t.light.lamps.shadows.plan.faces {
+        let new_plan = LampPlan.new(move settled, k.limits.lamps(tier), want_faces)
+        t.light.lamps.shadows = LampShadows.new(mut k, move new_plan, profiles, tier)?
+        t.extras.lamps.profile_count = profiles.len()
+        let worn = worn_of(t.reads.view_of())
+        t.casters = ShadowCast.new(mut k, t.module, t.light, t.frame, t.crowd, worn.view_of())?
+        need_rebind = true
+    } else {
+        if !settled.is_empty() {
+            t.light.lamps.shadows.plan = LampPlan.new(move settled, k.limits.lamps(tier), want_faces)
+        }
+        if !profiles.is_empty() {
+            let new_profiles = profile_image(mut k, profiles, tier)?
+            let tables = Vec.with_capacity<u8>(LAMP_TABLE_BYTES)
+            for i in 0u64..AREA_LOBES.len() { push_word(mut tables, AREA_LOBES[i]) }
+            for i in 0u64..art.MAX_LIGHT_PROFILES.to_u64() {
+                push_word(mut tables, std.f32.to_bits(if i < profiles.len() { profiles[i].gain() } else { 1.0f32 }))
+            }
+            let new_tables = k.filled(.Shadows, "lamp tables", gpu.BUF_UNIFORM, tables.view_of())?
+            k.let_go([t.light.lamps.shadows.profiles.lease])
+            k.release_buffer(.Shadows, t.light.lamps.shadows.tables)
+            t.light.lamps.shadows.profiles = new_profiles
+            t.light.lamps.shadows.tables = new_tables
+            t.extras.lamps.profile_count = profiles.len()
+            need_rebind = true
+        }
+    }
+    if streamed_tables && t.extras.lamps.reach_place is .None {
+        let old_cells = t.light.lamps.cells
+        let place = old_cells.size / 4u64
+        let total_bytes = (place + REACH_MOST * REACH_WORDS) * 4u64
+        let grown = k.buffer(.Rest, "light clusters and reach tables", total_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.copy_buffer_to_buffer(old_cells, 0u32, grown, 0u32, old_cells.size.to_u32())
+        let _ = k.submit(e)?
+        k.release_buffer(.Rest, old_cells)
+        t.light.lamps.cells = grown
+        // Direct scenery and crowd keep their own depth groups. Virtual
+        // requests read decal and relief records from the new cells too.
+        if t.signals.feedback {
+            let worn = worn_of(t.reads.view_of())
+            t.rebind_direct_depth(mut k, mut worn, true)?
+        }
+        t.extras.lamps.reach_place = .Some(place)
+        need_rebind = true
+    }
+    lamps.name(mut t.light.lamps.shadows.plan)
+    t.extras.lamps.sources = .Some(move lamps)
+    t.extras.lamps.sampled_this_frame = false
+    if need_rebind { t.rebind_lamp_resources(mut k)? }
+    if (t.surfaces.absent & declared) != 0u32 { t.widen_forward_features(mut k, declared)? }
+    if streamed_tables { t.precompile_far_stands(mut k)? }
+}
+
+/// Convenience helper: extracts all lamps and IES profiles from a `world.Project` and attaches them.
+pub fn Painter.attach_project_lamps(
+    mut t: Painter,
+    mut k: Keeper,
+    project: world.Project,
+    tier: QualityTier,
+    streamed: bool,
+) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let entities = lamp_entities(project)
+    let uses: Vec<ProfileUse> = []
+    for i in 0u64..entities.len() {
+        let e: view LampEntity = entities[i]
+        if e.spec.profile is .Some(sh) {
+            uses.push(ProfileUse { asset: sh.asset.clone(), lumens: e.spec.light.lumens, radius: e.spec.light.radius })
+        }
+    }
+    let pset = profiles_needed(project.assets, uses.view_of(), art.MAX_LIGHT_PROFILES.to_u64())
+    let profiles_copy = Vec.with_capacity<LightProfile>(pset.profiles.len())
+    for i in 0u64..pset.profiles.len() {
+        profiles_copy.push(LightProfile {
+            projected: pset.profiles[i].projected
+            channels: pset.profiles[i].channels
+            texels: pset.profiles[i].texels.clone()
+            solid_angle: pset.profiles[i].solid_angle
+        })
+    }
+    let lamps = SceneLamps.new(move entities, move pset, streamed)
+    t.attach_lamps(mut k, move lamps, profiles_copy.view_of(), tier, streamed)?
+}
+
+/// Sample dynamic lamps once for a display, including its targets and all eyes.
+pub fn Painter.sample_lamps(mut t: Painter, at: LampMoment, eyes: [pe_math.Vec3], poses: [Option<LampPose>]) {
+    let taken = std.mem.replace(mut t.extras.lamps.sources, Option<SceneLamps>.None)
+    if taken is .Some(s) {
+        s.sample(at, eyes, poses)
+        t.extras.lamps.sources = .Some(move s)
+        t.extras.lamps.sampled_this_frame = true
+    }
+}
+
+/// A level jump may restart the stream's change counters at the same
+/// values. No rows or blends from the previous origin survive the cut.
+pub fn Painter.reset_cell_lamps(mut t: Painter) {
+    if std.mem.take(mut t.extras.lamps.sources) is .Some(s) {
+        s.leave()
+        t.extras.lamps.sources = .Some(move s)
+        t.extras.lamps.sampled_this_frame = false
+    }
+}
+
+/// Overrides scene lamps with an explicit shot list for the next `Painter.draw`.
+pub fn Painter.override_lamps(mut t: Painter, lights: [art.RadianceLight], eyes: [pe_math.Vec3]) {
+    let taken = std.mem.replace(mut t.extras.lamps.sources, Option<SceneLamps>.None)
+    if taken is .Some(s) {
+        s.override_with(lights, eyes)
+        t.extras.lamps.sources = .Some(move s)
+        t.extras.lamps.sampled_this_frame = true
+    }
+}
+
+/// Active sampled lamp rows (from `SceneLamps` if attached, else empty).
+pub fn Painter.active_lamps(t: Painter) -> Vec<art.RadianceLight> {
+    match t.extras.lamps.sources {
+        .Some(s) => s.current.clone()
+        .None => []
+    }
+}
+
+/// Bounded per-frame telemetry summary (`render.rs::frame_report` / `report_impl`, ER-113).
+/// Automatic telemetry caps per-light serialization at 32 entries while preserving exact totals.
+pub struct FrameTelemetryReport {
+    pub lights: Vec<LampReportEntry>
+    pub omitted_lights: u64
+    pub visuals: Option<VisualFrameTotals>
+    pub effects: Option<ParticleFrameReport>
+}
+
+pub fn Painter.frame_report_summary(t: Painter, bounded: bool) -> FrameTelemetryReport {
+    let (lights, omitted_lights): (Vec<LampReportEntry>, u64) = match t.extras.lamps.sources {
+        .Some(s) => if bounded { s.report_lights_limited(32u64) } else { (s.report_lights(), 0u64) }
+        .None => ([], 0u64)
+    }
+    let visuals: Option<VisualFrameTotals> = if !t.scene.is_empty() {
+        .Some(t.scene[0u64].lists.frame_totals())
+    } else {
+        .None
+    }
+    let effects: Option<ParticleFrameReport> = if !t.particles.is_empty() {
+        .Some(t.particles[0u64].frame_report())
+    } else {
+        .None
+    }
+    FrameTelemetryReport { lights: move lights, omitted_lights, visuals, effects }
+}
+
+/// Decides whether this frame needs local lamp caster scans (`render.rs::draw_beside`, ER-113).
+pub fn painter_needs_lamp_casters(
+    f: FrameBlock,
+    has_faces: bool,
+    live: bool,
+    offline: bool,
+    inspecting: bool,
+    audit: bool,
+    debug: u32,
+    tiles_only: bool,
+    settle: bool,
+) -> bool {
+    has_faces && LampShadowView.of(f).needs_casters(live, offline, inspecting, audit, debug, tiles_only, settle)
+}
+
+/// Replaces bindings 28/29/33/44/45/46 in an entry list with the painter's current lamp buffers/views.
+priv fn update_lamp_entries(mut list: Vec<pe_gpu_abi.BindGroupEntry>, lamps: LampLight) {
+    for i in 0u64..list.len() {
+        let b = list[i].binding
+        if b == 28u32 { list[i] = whole(28u32, lamps.rows) }
+        else if b == 29u32 { list[i] = whole(29u32, lamps.cells) }
+        else if b == 33u32 { list[i] = view(33u32, lamps.shadows.atlas) }
+        else if b == 44u32 { list[i] = whole(44u32, lamps.shadows.book) }
+        else if b == 45u32 { list[i] = view(45u32, lamps.shadows.profiles) }
+        else if b == 46u32 { list[i] = whole(46u32, lamps.shadows.tables) }
+    }
+}
+
+/// Rebinds every bind group in `Painter` that references lamp buffers, shadow atlas, or IES profiles.
+fn Painter.rebind_lamp_resources(mut t: Painter, mut k: Keeper) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    update_lamp_entries(mut t.reads, t.light.lamps)
+    update_lamp_entries(mut t.bounce_reads, t.light.lamps)
+    update_lamp_entries(mut t.glossy_reads, t.light.lamps)
+    update_lamp_entries(mut t.compose_reads, t.light.lamps)
+    t.surfaces.bind(mut k, t.reads.view_of(), t.crowd)?
+    t.rebind_particles(mut k)?
+    if !t.scene.is_empty() { t.scene[0u64].unbind(mut k) }
+    k.let_go([t.bounce.lease, t.compose.1[0u64].lease, t.compose.1[1u64].lease])
+    t.bounce = t.light.bounced.card.group(mut k.dev, t.outlook.seen_in(t.bounce_reads.view_of()).view_of())?
+    t.compose.1 = composing(mut k.dev, t.compose.0, t.compose_reads.view_of(), t.outlook)?
+    t.invalidate_w12_compose_g0(mut k)
+    if t.glossy is .Some(both) {
+        let (programs, made) = both
+        t.glossy = .Some((programs, made.lit_by(mut k, programs, t.outlook.seen_in(t.glossy_reads.view_of()).view_of())?))
+    }
+    t.air.inputs.lamps = t.light.lamps.rows
+    t.air.inputs.cells = t.light.lamps.cells
+    t.air.inputs.atlas = t.light.lamps.shadows.atlas
+    t.air.inputs.book = t.light.lamps.shadows.book
+    t.air.inputs.profiles = t.light.lamps.shadows.profiles
+    t.air.inputs.tables = t.light.lamps.shadows.tables
+    t.air.groups.let_go(mut k)
+    t.air.groups = t.air.grid.bind(mut k, t.air.programs, t.air.inputs, t.air.pyramid.coarse)?
+    t.rebind_plugin_frame(mut k)?
+}
+
+/// Collects the active `RadianceLight` rows and feature flags for this frame, advancing `SceneLamps`
+/// flicker/sway/IES sampling and `LampPlan` row naming when attached.
+fn Painter.prepare_frame_lamps(
+    mut t: Painter,
+    p: Picture,
+    aside: pe_math.Vec2,
+) -> (Vec<art.RadianceLight>, u32) {
+    let _ = aside
+    let taken = std.mem.replace(mut t.extras.lamps.sources, Option<SceneLamps>.None)
+    if taken is .Some(s) {
+        if !t.extras.lamps.sampled_this_frame {
+            let tick = (pe_math.f32_max(p.lens.seconds, 0.0f32) * world.HZ.to_f32()).to_u32()
+            s.sample(LampMoment { tick, alpha: 0.0f32, whole: !t.smooth.is_temporal() }, [p.lens.eye], [])
+        }
+        // A display can draw several eyes and off-screen cameras. Reuse
+        // the actual tick and actor poses instead of sampling rest positions
+        // after the first camera has consumed the display's lamps.
+        t.extras.lamps.sampled_this_frame = t.preparing_targets || t.target_plan is .Some(_) || t.seats.active is .Some(_)
+        s.name(mut t.light.lamps.shadows.plan)
+        let rows = s.current.clone()
+        let features = if rows.is_empty() { 0u32 } else { FWD_ABSENT_LAMPS }
+        for i in 0u64..rows.len() {
+            if rows[i].shape_kind() != 0u32 { features = features | FWD_ABSENT_LAMP_SHAPES }
+        }
+        for i in 0u64..t.light.lamps.shadows.plan.ids.len() {
+            if t.light.lamps.shadows.plan.ids[i].mode == .Map {
+                features = features | FWD_ABSENT_LOCAL_DEPTH
+                break
+            }
+        }
+        t.extras.lamps.sources = .Some(move s)
+        return (move rows, features)
+    }
+    ([p.lamps[i].light for i in 0u64..p.lamps.len()], lamp_features(p.lamps.view_of()))
+}
+
+/// What `LampPlan.plan` has to know of a picture beside its lamps.
+@derive(Copy)
+struct LampAsk {
+    camera: LampCamera
+    frame: LampFrame
+    /// Whether the maps need lists of models
+    casters: bool
+}
+
+fn LampPlan.plan_for(mut p: LampPlan, ask: LampAsk, rows: [art.RadianceLight], still: [LampCaster], moving: [LampCaster]) {
+    if ask.casters { p.plan(rows, ask.camera, still, moving, ask.frame) } else { p.plan(rows, ask.camera, [], [], ask.frame) }
+}
+
+/// Assigns the lamps of this display to their cells. `LampPlan.plan_for` comes next, then `finish_frame_lamps`.
+fn begin_frame_lamps(
+    mut lamps: LampLight, extra_lamps: PainterLamps, sways: bool, casters: bool, mut k: Keeper, mut f: FrameBlock,
+    p: Picture, q: ShadingQuality, skip: bool, rows: [art.RadianceLight],
+) -> LampAsk fails { pe_gpu_abi.AbiError } {
+    let compact = q.compact
+    let clusters_on = q.has(SHADE_LIGHT_CLUSTERS)
+    lamps.layout = ClusterLayout.for_view(compact, clusters_on, q.extended_light_grid)
+    lamps.assign(mut k, rows, p.lens.target)?
+    lamps.enter(mut f)
+    let view = LampShadowView.of(f)
+    if q.offline && view.first { lamps.shadows.plan.clear() }
+    let overridden = if extra_lamps.sources is .Some(s) { s.overridden } else { false }
+    let frame = LampFrame {
+        wind: sways && p.now.weather.x != 0.0f32, hold: !q.offline, maps: view.maps,
+        overrides: overridden || !p.extra_boxes.is_empty(), skip
+    }
+    LampAsk { camera: lamp_camera(p.lens, p.lens.sight()), frame, casters }
+}
+
+/// Brings what the plan decided to the card.
+fn finish_frame_lamps(
+    mut lamps: LampLight, mut extra_lamps: PainterLamps, mut k: Keeper, mut f: FrameBlock, q: ShadingQuality, rows: [art.RadianceLight],
+) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    if !q.offline && q.has(SHADE_MESH_TRACING) { lamps.lists.budget_mesh_lamps(mut lamps.shadows.plan.modes, rows, CLUSTER_MAX_MESH_LAMPS) }
+    lamps.shadows.prepare(mut k, mut f, lamps.cells)?
+    if extra_lamps.reach_place is .Some(place) {
+        let taken = std.mem.replace(mut extra_lamps.sources, Option<SceneLamps>.None)
+        if taken is .Some(s) {
+            let res = try s.enter_tables(mut k, mut f, mut extra_lamps.reach_tables, lamps.cells, place)
+            extra_lamps.sources = .Some(move s)
+            if res is .Err(err) { fail err }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// 6. Projected Decals (`decal_rows.blood`)
+// ---------------------------------------------------------------------------
+
+/// Replaces persistent painter-side decals, marks, and actor bearers.
+pub fn Painter.set_decals(mut t: Painter, move scene: Vec<SceneDecal>, move marks: Vec<GameDecal>, move bearers: Vec<DecalBearer>, tick: f32) {
+    t.extras.decals.scene = move scene
+    t.extras.decals.marks = move marks
+    t.extras.decals.bearers = move bearers
+    t.extras.decals.tick = tick
+}
+
+/// Appends one runtime gameplay decal mark to `Painter`.
+pub fn Painter.push_decal_mark(mut t: Painter, mark: GameDecal, tick: f32) {
+    t.extras.decals.marks.push(mark)
+    t.extras.decals.tick = tick
+}
+
+/// Clears all painter-side decals and marks.
+pub fn Painter.clear_decals(mut t: Painter) {
+    t.extras.decals.scene.clear()
+    t.extras.decals.marks.clear()
+    t.extras.decals.bearers.clear()
+}
+
+/// Scores surface texture demand contributed by visible projected decals (`GroundDecals.demand`).
+pub fn Painter.decal_demand(t: Painter, clip: pe_math.Mat4, mut scores: [f32]) {
+    t.air.decals.demand(clip, mut scores)
+}
+
+/// Whether any active decal lies in mesh-local space of a skinned/posed actor.
+pub fn Painter.decals_stick(t: Painter) -> bool { t.air.decals.sticks() }
+
+/// Returns `(active, textured, placed, culled)` decal counts from the last update.
+pub fn Painter.decal_counts(t: Painter) -> (u64, u64, u64, u64) {
+    (t.air.decals.active, t.air.decals.textured, t.air.decals.placed, t.air.decals.culled)
+}
+
+/// Merges painter-side decals with `Picture.air` decals and updates `light.lamps.cells` & `FrameBlock`.
+fn Painter.apply_extra_decals(mut t: Painter, mut k: Keeper, mut f: FrameBlock, p: Picture, q: ShadingQuality) fails { pe_gpu_abi.AbiError } {
+    if t.extras.decals.scene.is_empty() && t.extras.decals.marks.is_empty() { return }
+    let scene: Vec<SceneDecal> = [p.air.decals[i] for i in 0u64..p.air.decals.len()]
+    for i in 0u64..t.extras.decals.scene.len() { scene.push(t.extras.decals.scene[i]) }
+    let marks: Vec<GameDecal> = [p.air.marks[i] for i in 0u64..p.air.marks.len()]
+    for i in 0u64..t.extras.decals.marks.len() { marks.push(t.extras.decals.marks[i]) }
+    let bearers = p.air.project_bearers(mut t.scene, !k.vertex_terms.is_empty())
+    for i in 0u64..t.extras.decals.bearers.len() { bearers.push(t.extras.decals.bearers[i]) }
+    let tick = pe_math.f32_max(p.air.tick, t.extras.decals.tick)
+    let focus = [p.lens.target.x, p.lens.target.z]
+    if t.air.decals.update(t.extras.decals.enabled && q.has(SHADE_DECALS), q.has(SHADE_DECAL_MAPS), focus, scene.view_of(), marks.view_of(), bearers.view_of(), tick) {
+        t.air.decals.write(mut k, t.light.lamps.cells)?
+    }
+    if t.air.decals.link(t.wear.links.view_of()) {
+        t.air.decals.write_links(mut k, t.light.lamps.cells)?
+    }
+    t.air.decals.enter(mut f)
+}
+
+// ---------------------------------------------------------------------------
+// 10. Shadow-Casting Smoke / Haze (`haze_shadow.blood`)
+// ---------------------------------------------------------------------------
+
+/// Registers a custom smoke/haze caster to draw into `Painter`'s `HazeShadow` soft-shadow map.
+pub fn Painter.add_haze_caster(mut t: Painter, caster: HazeCaster) {
+    t.extras.haze.casters.push(caster)
+}
+
+/// Clears manually registered haze casters.
+pub fn Painter.clear_haze_casters(mut t: Painter) {
+    t.extras.haze.casters.clear()
+}
+
+/// Prepares `t.air.haze` atlas & frame rows BEFORE `t.look_out` so binding 47 updates before `scene.bind`.
+fn Painter.prepare_haze_atlas(
+    mut t: Painter,
+    mut k: Keeper,
+    mut f: FrameBlock,
+    haze_view: HazeView,
+) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    let model_haze = !t.scene.is_empty() && !t.scene[0u64].lists.haze.draws.is_empty()
+    let has_haze = model_haze || !t.extras.haze.casters.is_empty()
+    let clouds_side = if t.air.store.images is .Some(_) { t.air.store.side } else { 1u32 }
+    let _ = t.air.haze.prepare(mut k, mut f, if has_haze { .Some(haze_view) } else { .None }, has_haze, clouds_side)?
+    t.extras.haze.last_active = has_haze
+    has_haze
+}
+
+/// Ensures `MaterialPass.Haze` pipelines & groups are built AFTER `scene.dress` for all masters in `lists.haze.draws`.
+fn Painter.prepare_haze_materials(
+    mut t: Painter,
+    mut k: Keeper,
+) fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
+    if t.scene.is_empty() || t.scene[0u64].lists.haze.draws.is_empty() || t.scene[0u64].wear.is_empty() { return }
+    let n_active = t.scene[0u64].wear[0u64].programs.active.len()
+    let needs = Vec.filled<u32>(n_active, 0u32)
+    for i in 0u64..t.scene[0u64].lists.haze.draws.len() {
+        let master = t.scene[0u64].lists.haze.draws[i].master
+        if master != 0u32 { t.scene[0u64].wear[0u64].programs.want(mut needs, master, NEED_HAZE) }
+    }
+    if t.scene[0u64].wear[0u64].programs.ensure(mut k, needs.view_of())? {
+        t.scene[0u64].wear[0u64].bound = false
+        let mat_reads = [t.reads[i] for i in 0u64..t.reads.len()]
+        t.scene[0u64].entries(mut mat_reads)
+        mat_reads.push(whole(16u32, t.scene[0u64].wear[0u64].rows.buffer))
+        rebuild_scene_materials_shown(mut t.scene[0u64].wear[0u64], mut k, mat_reads.view_of())?
+        t.scene[0u64].wear[0u64].bound = true
+    }
+}
+
+/// Records the `"soft shadows"` haze render pass and copies the cloud shadow map beside it (`take_clouds`).
+fn Painter.record_haze(mut t: Painter, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock) {
+    let ctrl = f.row_at(OFF_FRAME_HAZE + 48u64)
+    if ctrl.x > 0.0f32 {
+        t.air.haze.record(mut e, { mut e: pe_gpu_abi.CommandEncoder =>
+            if !t.scene.is_empty() && !t.scene[0u64].lists.haze.draws.is_empty() && !t.scene[0u64].wear.is_empty() {
+                let m: view SceneModels = t.scene[0u64]
+                let w: view SceneMaterials = m.wear[0u64]
+                let bound = 0u32
+                for i in 0u64..m.lists.haze.draws.len() {
+                    let d = m.lists.haze.draws[i]
+                    if d.master == 0u32 { continue }
+                    if d.master != bound {
+                        if !w.shown.bind(mut e, w.programs, d.master, .Haze) { continue }
+                        e.set_vertex_buffer(0u32, m.rows.draw_ids.buffer, 0u32, 0u32)
+                        e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
+                        bound = d.master
+                    }
+                    e.draw_indexed(d.count, d.to - d.from, d.first, 0i32, d.from)
+                }
+            }
+            for i in 0u64..t.extras.haze.casters.len() {
+                let c = t.extras.haze.casters[i]
+                e.set_render_pipeline(c.pipeline)
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, c.group, [])
+                e.set_vertex_buffer(0u32, c.vertices, 0u32, 0u32)
+                e.set_index_buffer(c.indices, .U32, 0u32, 0u32)
+                e.draw_indexed(c.index_count, c.instance_count, c.first_index, 0i32, c.first_instance)
+            }
+        })
+        t.extras.last_passes.push("soft shadows")
+    }
+    if ctrl.y > 0.0f32 && frame_word_at(f, OFF_FRAME_CLOUD_SHELL + 84u64) != 0u32 {
+        if t.air.store.images is .Some(ci) {
+            t.air.haze.take_clouds(mut e, ci.shadow.0)
+            t.extras.last_passes.push("haze take clouds")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Custom Whole-Picture Screen Programs (`screen_programs.blood`)
+// ---------------------------------------------------------------------------
+
+/// Installs a project's `world.ScreenGraph` onto `Painter`:
+/// - Links any graph material surface overrides via `with_graph_surfaces` into the forward shader.
+/// - Compiles and fits all whole-picture `ScreenPrograms` passes over `t.canvas.composed`.
+/// - Rebinds temporal (`together`) and spatial (`alone`) resolve passes to read `ScreenPrograms.result`.
+pub fn Painter.set_screen_graph(mut t: Painter, mut k: Keeper, move graph: world.ScreenGraph, native_timing: bool = false) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let changed = !graph.materials.is_empty()
+    let former = std.mem.replace(mut t.extras.screen.programs, Option<ScreenPrograms>.None)
+    if former is .Some(old) {
+        changed = old.graph.material_shaders_changed(graph)
+        // A new default or actor list does not change shader code, the image plan or profiling.
+        if !changed && !old.graph.pass_shaders_changed(graph) && old.graph.budget == graph.budget
+            && old.graph.dedicated == graph.dedicated && old.native_timing == native_timing {
+            old.graph = move graph
+            t.extras.screen.programs = .Some(move old)
+            return
+        }
+        t.extras.screen.programs = .Some(move old)
+    }
+    let sp = ScreenPrograms.fitted(mut k, move graph, native_timing, t.drawn, t.frame, t.canvas.composed)?
+    let _ = t.remove_screen_programs(mut k)
+    t.extras.screen.programs = .Some(move sp)
+    if changed { t.rebuild_forward_module(mut k)? }
+    t.rebind_resolve_source(mut k)?
+}
+
+/// Only the surface overrides link into game material modules. Frame uniforms
+/// and whole-picture passes stay with the installed screen graph.
+fn Painter.surface_overrides(t: Painter) -> Option<world.ScreenGraph> {
+    let .Some(sp) = t.extras.screen.programs else { return .None }
+    if sp.graph.materials.is_empty() { return .None }
+    .Some(sp.graph.clone_graph())
+}
+
+priv fn Painter.remove_screen_programs(mut t: Painter, mut k: Keeper) -> bool {
+    let former = std.mem.replace(mut t.extras.screen.programs, Option<ScreenPrograms>.None)
+    let .Some(sp) = move former else { return false }
+    let had_mats = !sp.graph.materials.is_empty()
+    sp.give_back(mut k)
+    had_mats
+}
+
+/// Removes any active `world.ScreenGraph` and rebinds resolve passes back to `t.canvas.composed`.
+pub fn Painter.clear_screen_graph(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
+    if t.remove_screen_programs(mut k) { t.rebuild_forward_module(mut k)? }
+    t.rebind_resolve_source(mut k)?
+}
+
+/// Sets entity order and interpolated per-tick parameters for active `ScreenGraph` materials & passes.
+pub fn Painter.set_screen_graph_moves(mut t: Painter, move entities: Vec<str>, move moves: GraphMoves) {
+    t.extras.screen.entities = move entities
+    t.extras.screen.moves = move moves
+}
+
+/// Returns the JSON report of the installed `ScreenPrograms`, or `.None` if no graph is active.
+pub fn Painter.screen_programs_report(t: Painter) -> Option<str> {
+    match t.extras.screen.programs {
+        .Some(sp) => .Some(sp.report())
+        .None => .None
+    }
+}
+
+/// The HDR image view entering temporal/spatial resolve: last `ScreenPrograms` output or `t.canvas.composed`.
+pub fn Painter.resolved_source_view(t: Painter) -> pe_gpu_abi.ImageView {
+    match t.extras.screen.programs {
+        .Some(sp) => sp.result(t.canvas.composed)
+        .None => t.canvas.composed
+    }
+}
+
+/// Rebinds `together` (TSR) and `alone` (`spatial_resolve`) to read `t.resolved_source_view()`.
+fn Painter.rebind_resolve_source(mut t: Painter, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    let src = t.resolved_source_view()
+    k.let_go([t.together.1[0u64].lease, t.together.1[1u64].lease, t.alone.1.lease])
+    let joins = Vec.new<pe_gpu_abi.BindGroup>()
+    for i in 0u64..2u64 {
+        joins.push(drawing(mut k.dev, t.together.0, 0u32, [
+            whole(0u32, t.frame), view(1u32, src), view(2u32, t.canvas.motion), sampler(4u32, t.samplers.smooth), view(5u32, t.canvas.history[1u64 - i]), whole(15u32, t.under.exposure),
+        ])?)
+    }
+    t.together.1 = [joins[0u64], joins[1u64]]
+    t.alone.1 = drawing(mut k.dev, t.alone.0, 0u32, [whole(0u32, t.frame), view(1u32, src), sampler(4u32, t.samplers.smooth)])?
+}
+
+/// Rebinds consumers of `t.canvas.composed` (`ScreenPrograms`, `particles`, `together`, `alone`).
+fn Painter.rebind_composed_consumers(mut t: Painter, mut k: Keeper) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let taken_sp = std.mem.replace(mut t.extras.screen.programs, Option<ScreenPrograms>.None)
+    if taken_sp is .Some(sp) {
+        sp.fit(mut k, t.drawn, t.frame, t.canvas.composed) catch {
+            e => { t.extras.screen.programs = .Some(move sp); fail e }
+        }
+        t.extras.screen.programs = .Some(move sp)
+    }
+    t.rebind_particles(mut k)?
+    t.rebind_resolve_source(mut k)?
+}

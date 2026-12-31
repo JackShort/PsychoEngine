@@ -1,0 +1,426 @@
+/// The layout of a grid container.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Grid Solver (`display: grid`)
+// ---------------------------------------------------------------------------
+
+priv struct GridItem {
+    id: u64
+    col_start: u64
+    col_end: u64
+    row_start: u64
+    row_end: u64
+}
+
+priv fn resolve_grid_span(start: GridPlacement, end: GridPlacement, explicit_count: u64) -> (Option<u64>, u64) {
+    let span: u64 = 1u64
+    let pos: Option<u64> = .None
+    match start {
+        .Line(n) => {
+            let idx = if n > 0i16 {
+                (n - 1i16).to_u64()
+            } else {
+                let total = explicit_count.to_i64() + 1i64 + n.to_i64()
+                if total < 0i64 { 0u64 } else { total.to_u64() }
+            }
+            pos = .Some(idx)
+        }
+        .Span(k) => { span = k.to_u64() }
+        .Auto => {}
+    }
+    match end {
+        .Line(n) => {
+            let e_idx = if n > 0i16 {
+                (n - 1i16).to_u64()
+            } else {
+                let total = explicit_count.to_i64() + 1i64 + n.to_i64()
+                if total < 0i64 { 0u64 } else { total.to_u64() }
+            }
+            match pos {
+                .Some(s_idx) => {
+                    if e_idx > s_idx { span = e_idx - s_idx } else { span = 1u64 }
+                }
+                .None => {
+                    if e_idx >= span { pos = .Some(e_idx - span) } else { pos = .Some(0u64) }
+                }
+            }
+        }
+        .Span(k) => { span = k.to_u64() }
+        .Auto => {}
+    }
+    (pos, if span == 0u64 { 1u64 } else { span })
+}
+
+priv fn grid_cell_free(occ: Vec<bool>, cols: u64, r0: u64, r1: u64, c0: u64, c1: u64) -> bool {
+    for r in r0..r1 {
+        for c in c0..c1 {
+            let idx = r * cols + c
+            if idx < occ.len() && occ[idx] { return false }
+        }
+    }
+    true
+}
+
+priv fn grid_mark_occ(mut occ: Vec<bool>, cols: u64, r0: u64, r1: u64, c0: u64, c1: u64) {
+    let needed = r1 * cols
+    while occ.len() < needed { occ.push(false) }
+    for r in r0..r1 {
+        for c in c0..c1 {
+            occ[r * cols + c] = true
+        }
+    }
+}
+
+priv fn layout_grid<M: MeasureCallback>(
+    mut tree: LayoutTree,
+    id: u64,
+    eff_w: Option<f32>,
+    eff_h: Option<f32>,
+    avail_w: AvailableSpace,
+    avail_h: AvailableSpace,
+    min_w: Option<f32>,
+    max_w: Option<f32>,
+    min_h: Option<f32>,
+    max_h: Option<f32>,
+    padding: ResolvedEdges,
+    border: ResolvedEdges,
+    perform_layout: bool,
+    mut measurer: M,
+) -> (f32, f32, f32, f32) {
+    let pb_h = padding.horiz() + border.horiz()
+    let pb_v = padding.vert() + border.vert()
+    let def_inner_w: Option<f32> = match eff_w { .Some(w) => .Some(f32_max(w - pb_h, 0.0f32)), .None => .None }
+    let def_inner_h: Option<f32> = match eff_h { .Some(h) => .Some(f32_max(h - pb_v, 0.0f32)), .None => .None }
+    let gap_c = f32_max(tree.nodes[id].style.gap_col.resolve_opt(def_inner_w), 0.0f32)
+    let gap_r = f32_max(tree.nodes[id].style.gap_row.resolve_opt(def_inner_h), 0.0f32)
+
+    let exp_cols = tree.nodes[id].style.grid_template_columns.len()
+    let exp_rows = tree.nodes[id].style.grid_template_rows.len()
+    let num_cols: u64 = if exp_cols > 0u64 { exp_cols } else { 1u64 }
+    let num_rows: u64 = exp_rows
+
+    // Collect in-flow items & compute grid cell placement
+    let items = Vec.new<GridItem>()
+    let n = tree.nodes[id].children.len()
+    // First determine max column count needed by explicit placements
+    for ci in 0u64..n {
+        let cid = tree.nodes[id].children[ci]
+        if tree.nodes[cid].style.display == .None || tree.nodes[cid].style.position == .Absolute { continue }
+        let (c_pos, c_span) = resolve_grid_span(tree.nodes[cid].style.grid_column_start, tree.nodes[cid].style.grid_column_end, num_cols)
+        let needed_c = match c_pos { .Some(c) => c + c_span, .None => c_span }
+        if needed_c > num_cols { num_cols = needed_c }
+    }
+
+    let occ = Vec.new<bool>()
+    let cursor_r: u64 = 0u64
+    let cursor_c: u64 = 0u64
+    for ci in 0u64..n {
+        let cid = tree.nodes[id].children[ci]
+        if tree.nodes[cid].style.display == .None {
+            if perform_layout { zero_subtree(mut tree, cid) }
+            continue
+        }
+        if tree.nodes[cid].style.position == .Absolute { continue }
+        let (c_pos, c_span) = resolve_grid_span(tree.nodes[cid].style.grid_column_start, tree.nodes[cid].style.grid_column_end, num_cols)
+        let (r_pos, r_span) = resolve_grid_span(tree.nodes[cid].style.grid_row_start, tree.nodes[cid].style.grid_row_end, u64_max(num_rows, 1u64))
+
+        let (rs, cs) = match (r_pos, c_pos) {
+            (.Some(r), .Some(c)) => (r, c)
+            (.Some(r), .None) => {
+                let c: u64 = 0u64
+                while c + c_span <= num_cols && !grid_cell_free(occ, num_cols, r, r + r_span, c, c + c_span) {
+                    c += 1u64
+                }
+                if c + c_span > num_cols { c = 0u64 }
+                (r, c)
+            }
+            (.None, .Some(c)) => {
+                let r: u64 = 0u64
+                while !grid_cell_free(occ, num_cols, r, r + r_span, c, c + c_span) {
+                    r += 1u64
+                }
+                (r, c)
+            }
+            (.None, .None) => {
+                let r = cursor_r
+                let c = cursor_c
+                loop {
+                    if c + c_span > num_cols {
+                        c = 0u64
+                        r += 1u64
+                    }
+                    if grid_cell_free(occ, num_cols, r, r + r_span, c, c + c_span) {
+                        break
+                    }
+                    c += 1u64
+                }
+                cursor_r = r
+                cursor_c = c + c_span
+                if cursor_c >= num_cols {
+                    cursor_c = 0u64
+                    cursor_r += 1u64
+                }
+                (r, c)
+            }
+        }
+        grid_mark_occ(mut occ, num_cols, rs, rs + r_span, cs, cs + c_span)
+        if rs + r_span > num_rows { num_rows = rs + r_span }
+        items.push(GridItem { id: cid, col_start: cs, col_end: cs + c_span, row_start: rs, row_end: rs + r_span })
+    }
+    if num_rows == 0u64 { num_rows = 1u64 }
+
+    // Track specifications (extend explicit templates with Auto)
+    let col_specs = Vec.with_capacity<GridTrack>(num_cols)
+    for c in 0u64..num_cols {
+        if c < exp_cols { col_specs.push(tree.nodes[id].style.grid_template_columns[c]) }
+        else { col_specs.push(.Auto) }
+    }
+    let row_specs = Vec.with_capacity<GridTrack>(num_rows)
+    for r in 0u64..num_rows {
+        if r < exp_rows { row_specs.push(tree.nodes[id].style.grid_template_rows[r]) }
+        else { row_specs.push(.Auto) }
+    }
+
+    // 1. Size columns
+    let col_sizes = Vec.filled<f32>(num_cols, 0.0f32)
+    let col_fr_sum = 0.0f32
+    let col_fixed_sum = if num_cols > 1u64 { gap_c * (num_cols - 1u64).to_f32() } else { 0.0f32 }
+    for c in 0u64..num_cols {
+        match col_specs[c] {
+            .Px(px) => { col_sizes[c] = f32_max(px, 0.0f32); col_fixed_sum += col_sizes[c] }
+            .Pct(p) => {
+                let sz = match def_inner_w { .Some(w) => f32_max(p * w, 0.0f32), .None => 0.0f32 }
+                col_sizes[c] = sz
+                col_fixed_sum += sz
+            }
+            .Fr(f) => { col_fr_sum += f }
+            .Auto => {}
+        }
+    }
+    // Intrinsic column widths from single-column & multi-span items on Auto/Fr tracks
+    for ii in 0u64..items.len() {
+        let it = items[ii]
+        let span_c = it.col_end - it.col_start
+        let has_auto_or_fr = false
+        for c in it.col_start..it.col_end {
+            if col_specs[c] == .Auto || (col_specs[c] is .Fr(_)) { has_auto_or_fr = true; break }
+        }
+        if !has_auto_or_fr { continue }
+        let cid = it.id
+        let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(def_inner_w)
+        let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(def_inner_w)
+        let (cw, _) = layout_node<M>(mut tree, cid, .None, .None, AvailableSpace.MaxContent, avail_h, def_inner_w, def_inner_h, false, mut measurer)
+        let need = cw + ml + mr
+        if span_c == 1u64 {
+            if col_specs[it.col_start] == .Auto {
+                col_sizes[it.col_start] = f32_max(col_sizes[it.col_start], need)
+            }
+        } else {
+            let cur_sum = gap_c * (span_c - 1u64).to_f32()
+            let auto_cnt: u64 = 0u64
+            for c in it.col_start..it.col_end {
+                cur_sum += col_sizes[c]
+                if col_specs[c] == .Auto { auto_cnt += 1u64 }
+            }
+            if auto_cnt > 0u64 && need > cur_sum {
+                let extra = (need - cur_sum) / auto_cnt.to_f32()
+                for c in it.col_start..it.col_end {
+                    if col_specs[c] == .Auto { col_sizes[c] += extra }
+                }
+            }
+        }
+    }
+    for c in 0u64..num_cols {
+        if col_specs[c] == .Auto { col_fixed_sum += col_sizes[c] }
+    }
+    if col_fr_sum > 0.0f32 {
+        let avail_col_w = match def_inner_w { .Some(w) => w, .None => match avail_w { .Definite(w) => f32_max(w - pb_h, 0.0f32), _ => col_fixed_sum } }
+        let rem = f32_max(avail_col_w - col_fixed_sum, 0.0f32)
+        for c in 0u64..num_cols {
+            if col_specs[c] is .Fr(f) {
+                col_sizes[c] = f32_max(col_sizes[c], rem * (f / col_fr_sum))
+            }
+        }
+    }
+
+    // Compute column x offsets
+    let col_pos = Vec.filled<f32>(num_cols, 0.0f32)
+    let total_col_w = 0.0f32
+    for c in 0u64..num_cols {
+        col_pos[c] = total_col_w
+        total_col_w += col_sizes[c]
+        if c + 1u64 < num_cols { total_col_w += gap_c }
+    }
+
+    // 2. Size rows (using resolved column span widths, including multi-span Auto rows!)
+    let row_sizes = Vec.filled<f32>(num_rows, 0.0f32)
+    let row_fr_sum = 0.0f32
+    let row_fixed_sum = if num_rows > 1u64 { gap_r * (num_rows - 1u64).to_f32() } else { 0.0f32 }
+    for r in 0u64..num_rows {
+        match row_specs[r] {
+            .Px(px) => { row_sizes[r] = f32_max(px, 0.0f32); row_fixed_sum += row_sizes[r] }
+            .Pct(p) => {
+                let sz = match def_inner_h { .Some(h) => f32_max(p * h, 0.0f32), .None => 0.0f32 }
+                row_sizes[r] = sz
+                row_fixed_sum += sz
+            }
+            .Fr(f) => { row_fr_sum += f }
+            .Auto => {}
+        }
+    }
+    for ii in 0u64..items.len() {
+        let it = items[ii]
+        let span_r = it.row_end - it.row_start
+        let auto_cnt: u64 = 0u64
+        for r in it.row_start..it.row_end {
+            if row_specs[r] == .Auto { auto_cnt += 1u64 }
+        }
+        if auto_cnt == 0u64 { continue }
+        let cid = it.id
+        let cell_w = col_pos[it.col_end - 1u64] + col_sizes[it.col_end - 1u64] - col_pos[it.col_start]
+        let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(.Some(cell_w))
+        let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(.Some(cell_w))
+        let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(.Some(cell_w))
+        let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(.Some(cell_w))
+        let j_eff = effective_align(tree.nodes[cid].style.justify_self, tree.nodes[id].style.justify_items)
+        let kw: Option<f32> = match tree.nodes[cid].style.width.resolve(.Some(cell_w)) {
+            .Some(w) => .Some(w)
+            .None => if j_eff == .Stretch { .Some(f32_max(cell_w - ml - mr, 0.0f32)) } else { .None }
+        }
+        let (_, ch) = layout_node<M>(mut tree, cid, kw, .None, AvailableSpace.Definite(f32_max(cell_w - ml - mr, 0.0f32)), avail_h, .Some(cell_w), def_inner_h, false, mut measurer)
+        let need = ch + mt + mb
+        if span_r == 1u64 {
+            row_sizes[it.row_start] = f32_max(row_sizes[it.row_start], need)
+        } else {
+            let cur_sum = gap_r * (span_r - 1u64).to_f32()
+            for r in it.row_start..it.row_end { cur_sum += row_sizes[r] }
+            if need > cur_sum {
+                let extra = (need - cur_sum) / auto_cnt.to_f32()
+                for r in it.row_start..it.row_end {
+                    if row_specs[r] == .Auto { row_sizes[r] += extra }
+                }
+            }
+        }
+    }
+    for r in 0u64..num_rows {
+        if row_specs[r] == .Auto { row_fixed_sum += row_sizes[r] }
+    }
+    if row_fr_sum > 0.0f32 {
+        let avail_row_h = match def_inner_h { .Some(h) => h, .None => match avail_h { .Definite(h) => f32_max(h - pb_v, 0.0f32), _ => row_fixed_sum } }
+        let rem = f32_max(avail_row_h - row_fixed_sum, 0.0f32)
+        for r in 0u64..num_rows {
+            if row_specs[r] is .Fr(f) {
+                row_sizes[r] = f32_max(row_sizes[r], rem * (f / row_fr_sum))
+            }
+        }
+    }
+
+    let row_pos = Vec.filled<f32>(num_rows, 0.0f32)
+    let total_row_h = 0.0f32
+    for r in 0u64..num_rows {
+        row_pos[r] = total_row_h
+        total_row_h += row_sizes[r]
+        if r + 1u64 < num_rows { total_row_h += gap_r }
+    }
+
+    let final_w = match eff_w { .Some(w) => w, .None => clamp_size(total_col_w + pb_h, min_w, max_w, pb_h) }
+    let final_h = match eff_h { .Some(h) => h, .None => clamp_size(total_row_h + pb_v, min_h, max_h, pb_v) }
+    if !perform_layout {
+        return (final_w, final_h, final_w, final_h)
+    }
+
+    let inner_w = f32_max(final_w - pb_h, 0.0f32)
+    let inner_h = f32_max(final_h - pb_v, 0.0f32)
+    // Distribute grid content across tracks (`justify-content` / `align-content` space-between/around/evenly!)
+    let (jc_off, jc_step_gap) = distribute_axis(tree.nodes[id].style.justify_content, inner_w - total_col_w, num_cols, gap_c)
+    let (ac_off, ac_step_gap) = distribute_axis(tree.nodes[id].style.align_content, inner_h - total_row_h, num_rows, gap_r)
+    if jc_step_gap != gap_c {
+        let px_c = 0.0f32
+        for c in 0u64..num_cols {
+            col_pos[c] = px_c
+            px_c += col_sizes[c]
+            if c + 1u64 < num_cols { px_c += jc_step_gap }
+        }
+    }
+    if ac_step_gap != gap_r {
+        let py_r = 0.0f32
+        for r in 0u64..num_rows {
+            row_pos[r] = py_r
+            py_r += row_sizes[r]
+            if r + 1u64 < num_rows { py_r += ac_step_gap }
+        }
+    }
+    let content_max_x = border.left + padding.left
+    let content_max_y = border.top + padding.top
+
+    for ii in 0u64..items.len() {
+        let it = items[ii]
+        let cid = it.id
+        let cell_x = col_pos[it.col_start]
+        let cell_y = row_pos[it.row_start]
+        let cell_w = col_pos[it.col_end - 1u64] + col_sizes[it.col_end - 1u64] - cell_x
+        let cell_h = row_pos[it.row_end - 1u64] + row_sizes[it.row_end - 1u64] - cell_y
+
+        let ml_auto = tree.nodes[cid].style.margin.left == .Auto
+        let mr_auto = tree.nodes[cid].style.margin.right == .Auto
+        let mt_auto = tree.nodes[cid].style.margin.top == .Auto
+        let mb_auto = tree.nodes[cid].style.margin.bottom == .Auto
+        let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(.Some(cell_w))
+        let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(.Some(cell_w))
+        let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(.Some(cell_w))
+        let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(.Some(cell_w))
+
+        let j_eff = effective_align(tree.nodes[cid].style.justify_self, tree.nodes[id].style.justify_items)
+        let a_eff = effective_align(tree.nodes[cid].style.align_self, tree.nodes[id].style.align_items)
+        let kw: Option<f32> = match tree.nodes[cid].style.width.resolve(.Some(cell_w)) {
+            .Some(w) => .Some(w)
+            .None => if j_eff == .Stretch && !ml_auto && !mr_auto { .Some(f32_max(cell_w - ml - mr, 0.0f32)) } else { .None }
+        }
+        let kh: Option<f32> = match tree.nodes[cid].style.height.resolve(.Some(cell_h)) {
+            .Some(h) => .Some(h)
+            .None => if a_eff == .Stretch && !mt_auto && !mb_auto { .Some(f32_max(cell_h - mt - mb, 0.0f32)) } else { .None }
+        }
+        let (cw, ch) = layout_node<M>(
+            mut tree,
+            cid,
+            kw,
+            kh,
+            AvailableSpace.Definite(f32_max(cell_w - ml - mr, 0.0f32)),
+            AvailableSpace.Definite(f32_max(cell_h - mt - mb, 0.0f32)),
+            .Some(cell_w),
+            .Some(cell_h),
+            true,
+            mut measurer,
+        )
+        let free_x = f32_max(cell_w - cw - ml - mr, 0.0f32)
+        let free_y = f32_max(cell_h - ch - mt - mb, 0.0f32)
+        let dx = if ml_auto && mr_auto { free_x * 0.5f32 }
+            else if ml_auto { free_x }
+            else if mr_auto { 0.0f32 }
+            else {
+                match j_eff {
+                    .End => free_x
+                    .Center => free_x * 0.5f32
+                    _ => 0.0f32
+                }
+            }
+        let dy = if mt_auto && mb_auto { free_y * 0.5f32 }
+            else if mt_auto { free_y }
+            else if mb_auto { 0.0f32 }
+            else {
+                match a_eff {
+                    .End => free_y
+                    .Center => free_y * 0.5f32
+                    _ => 0.0f32
+                }
+            }
+        let cx = border.left + padding.left + jc_off + cell_x + ml + dx
+        let cy = border.top + padding.top + ac_off + cell_y + mt + dy
+        tree.nodes[cid].layout.x = cx
+        tree.nodes[cid].layout.y = cy
+        content_max_x = f32_max(content_max_x, cx + cw + mr)
+        content_max_y = f32_max(content_max_y, cy + ch + mb)
+    }
+    (final_w, final_h, content_max_x + padding.right, content_max_y + padding.bottom)
+}

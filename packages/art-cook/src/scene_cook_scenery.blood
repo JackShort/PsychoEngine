@@ -1,0 +1,547 @@
+/// Cooks the scenery of a scene, its places, and the baked light that belongs to it.
+namespace art_cook
+
+// ---------------------------------------------------------------------------
+// Scenery: Props, Prototypes + Clustering, Landscape Valley/Cells & River
+// ---------------------------------------------------------------------------
+
+priv fn clone_mesh(m: art.Mesh) -> art.Mesh {
+    let out = art.Mesh.new()
+    out.verts.append_copy(m.verts)
+    out.indices.append_copy(m.indices)
+    out.xf = m.xf
+    out.bone = m.bone
+    out.tag = m.tag
+    out.normal_xf = m.normal_xf
+    out
+}
+
+/// Decodes a scenery `Mesh` from either an `ART1` geometry page or a `VMD1` model file.
+priv fn decode_scenery_mesh(bytes: [u8]) -> Result<art.Mesh, str> {
+    if bytes.len() >= 20u64 && art.read_u32_le(bytes, 0u64) == art.ART1_MAGIC {
+        let vcount = art.read_u32_le(bytes, 8u64).to_u64()
+        let icount = art.read_u32_le(bytes, 12u64).to_u64()
+        let need = 20u64 + vcount * art.VERTEX_BYTES + icount * 4u64
+        if need > bytes.len() { return .Err("truncated ART1 scenery mesh") }
+        let m = art.Mesh.new()
+        m.verts.reserve(vcount)
+        let pos = 20u64
+        for i in 0u64..vcount { m.verts.push(art.read_vertex_le(bytes, pos + i * art.VERTEX_BYTES)) }
+        pos += vcount * art.VERTEX_BYTES
+        m.indices.reserve(icount)
+        for i in 0u64..icount {
+            let idx = art.read_u32_le(bytes, pos + i * 4u64)
+            if idx.to_u64() >= vcount { return .Err("ART1 mesh index out of bounds") }
+            m.indices.push(idx)
+        }
+        return .Ok(move m)
+    }
+    let mf = art.ModelFile.read(bytes) catch { why => return .Err("${why}") }
+    let m = art.Mesh.new()
+    m.verts.reserve(mf.stream.vertices.len())
+    for i in 0u64..mf.stream.vertices.len() {
+        let v = mf.stream.vertices[i]
+        let rgb = (v.color[0u64].to_u32() << 16u32) | (v.color[1u64].to_u32() << 8u32) | v.color[2u64].to_u32()
+        let n = pe_math.Vec3.new(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32())
+        let _ = m.vert(pe_math.Vec3.from_array(v.pos), n, art.surface_mat(rgb, art.MAT_IMPORTED), pe_math.Vec2.from_array(v.uv))
+    }
+    m.indices.append_copy(mf.stream.indices)
+    .Ok(move m)
+}
+
+/// The importer stores both levels in one authenticated ART1 page. The
+/// first cluster is the coarse mesh and the second is the full-detail mesh.
+priv fn prototype_level(g: art.Geometry, at: u64) -> art.Mesh fails { art.ArtError } {
+    let c = g.clusters[at]
+    let start = c.coarse[0u64].to_u64()
+    let count = c.coarse[1u64].to_u64()
+    if count == 0u64 { fail .InvalidData("empty model") }
+    let first = g.mesh.indices[start]
+    let last = first
+    for i in start..start + count {
+        let index = g.mesh.indices[i]
+        if index < first { first = index }
+        if index > last { last = index }
+    }
+    let out = art.Mesh.new()
+    out.verts.reserve(last.to_u64() + 1u64 - first.to_u64())
+    out.indices.reserve(count)
+    for vi in first.to_u64()..last.to_u64() + 1u64 {
+        let v = g.mesh.verts[vi]
+        if v.finish[2u64] < 32u8 || v.finish[2u64] >= 64u8
+            || !std.f32.is_finite(v.pos[0u64]) || !std.f32.is_finite(v.pos[1u64]) || !std.f32.is_finite(v.pos[2u64]) {
+            fail .InvalidData("invalid model geometry")
+        }
+        out.verts.push(v)
+    }
+    for i in start..start + count { out.indices.push(g.mesh.indices[i] - first) }
+    move out
+}
+
+pub fn decode_prototype(bytes: [u8], settings: std.json.Value) -> (art.Mesh, art.Mesh) fails { art.ArtError } {
+    let .Some(page_v) = settings.get_view("page") else { fail .InvalidFormat("missing prototype geometry page") }
+    let page = art.ScenePage.from_value(page_v)?
+    let g = art.Geometry.decode(page, bytes)?
+    if g.clusters.len() != 2u64 { fail .InvalidData("expected two levels of geometry") }
+    let low = prototype_level(g, 0u64)?
+    let high = prototype_level(g, 1u64)?
+    (move low, move high)
+}
+
+priv fn scenery_levels(
+    key: str, settings: std.json.Value, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>,
+) -> Result<(art.Mesh, art.Mesh, bool), str> {
+    let .Some(source) = sources.get_view(key) else { return .Err("its bytes are missing") }
+    let .Ok(raw) = source else {
+        if source is .Err(why) { return .Err(why.clone()) }
+        return .Err("its bytes are missing")
+    }
+    if !(settings.get_view("page") is .None) || !(settings.get_view("importer") is .None) {
+        let (low, high) = decode_prototype(raw.view_of(), settings) catch { why => return .Err("$why") }
+        return .Ok((move low, move high, true))
+    }
+    // Older in-memory sources predate the two-level page and can supply a
+    // separate base. They must never be used to salvage a bad imported page.
+    let high = decode_scenery_mesh(raw.view_of())?
+    let base_key = "${key}~base"
+    if sources.get_view(base_key) is .Some(base) {
+        if base is .Err(why) { return .Err(why.clone()) }
+        if base is .Ok(low_bytes) {
+            let low = decode_scenery_mesh(low_bytes.view_of())?
+            return .Ok((move low, move high, true))
+        }
+    }
+    let low = clone_mesh(high)
+    .Ok((move low, move high, false))
+}
+
+priv fn scene_cook_scenery<W: art.LandscapeWater>(
+    p: world.Project,
+    sources: pe_codec.SortedMap<Result<Vec<u8>, str>>,
+    native: bool,
+    cell_patch: Option<art.CellTerrainPatch>,
+    water: W,
+    mut g: art.Geometry,
+    mut detail_scenery: Vec<art.Geometry>,
+    mut detail_used: Vec<bool>,
+    mut catalogue: art.Catalogue,
+    mut faults: Vec<world.Issue>,
+    defer_finite: bool = false,
+    compact: Option<bool> = .None,
+) -> bool fails { art.ArtError } {
+    let choices = scene_choices(p)
+    let has_props = false
+    let prop_meshes = pe_codec.SortedMap.new<art.Mesh>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if !e.has_prop { continue }
+        if choices[i] is .Some(_) { continue }
+        has_props = true
+        if prop_spec_of_entity(e) is .Some(pr) {
+            if pr.kind == "mesh" {
+                if pr.asset is .Some(key) && !prop_meshes.contains(key) {
+                    match sources.get_view(key) {
+                        .Some(.Ok(raw)) => match decode_scenery_mesh(raw.view_of()) {
+                            .Ok(mesh) => { let _ = prop_meshes.insert(key.clone(), move mesh) }
+                            .Err(why) => faults.push(asset_issue(key, why))
+                        }
+                        .Some(.Err(why)) => faults.push(asset_issue(key, why.clone()))
+                        .None => faults.push(asset_issue(key, "its bytes are missing"))
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Procedural props + bounce-light box proxies (`cook_scenery_props` + fallback for bare `has_prop`).
+    if has_props {
+        match cook_scenery_props(p, prop_meshes, choices.view_of()) {
+            .Ok((pkg, _)) => {
+                if !pkg.index.pages.is_empty() && !pkg.pages.is_empty() {
+                    let prop_base = art.Geometry.decode_for(pkg.index.pages[0u64], pkg.pages[0u64].view_of(), native)?
+                    g.absorb(prop_base)
+                }
+                for pi in 0u64..pkg.index.proxies.len() {
+                    catalogue.scene.proxies.push(pkg.index.proxies[pi])
+                }
+                for pi in 1u64..pkg.index.pages.len() {
+                    let pg = pkg.index.pages[pi]
+                    let pid = pg.id.to_u64()
+                    if pid >= 1u64 && pid < 9u64 {
+                        let dp = art.Geometry.decode_for(pg, pkg.pages[pi].view_of(), native)?
+                        detail_scenery[pid].absorb(dp)
+                        detail_used[pid] = true
+                    }
+                }
+            }
+            .Err(art.ArtError.LimitExceeded(msg)) => fail .LimitExceeded(msg)
+            .Err(why) => faults.push(world.Issue { path: "scene.props", message: "${why}" })
+        }
+        // Any entity whose `has_prop == true` without raw `Prop` JSON in `custom_json`/`plugin_data`
+        // (for instance parsed via `world.read_project`) still gets its prop geometry + bounce proxy.
+        let has_oak_leaves = p.assets.contains("oak-leaves")
+        for i in 0u64..p.scene.entities.len() {
+            let e = p.scene.entities[i]
+            if !e.has_prop || !(prop_spec_of_entity(e) is .None) { continue }
+            let id = art.SCENE_FIRST_ENTITY + i.to_u32()
+            let spec = PropSpecInput.default(if e.has_torch { "torch" } else { "box" })
+            let m = world.entity_world_matrix(p, e)
+            let mesh = art.Mesh.new()
+            mesh.tag = id
+            mesh.set_xf(m)
+            let d = pe_math.Dice.new(59u32 ^ ((id.to_u64() * 947u64) & 0xffff_ffffu64).to_u32())
+            prop_build_kind(mut mesh, spec, false, 0xffffffu32, has_oak_leaves, mut d)
+            g.add(mesh, id, 0u32, art.SCENE_CAST, 0u32)
+            prop_box_proxies(mut catalogue.scene.proxies, m, spec.kind, spec.tint, id, mesh)
+        }
+        if catalogue.scene.proxies.len() > art.MAX_PROXIES {
+            fail .LimitExceeded("a level holds at most ${art.MAX_PROXIES} bounce light boxes, this one has ${catalogue.scene.proxies.len()}")
+        }
+    }
+
+    // 2. Prototypes (spruce + authored `format == "prototype"` assets) and clustered prototype trees.
+    let prototypes = Vec.new<art.Prototype>()
+    if p.assets.contains("spruce-tip") && p.assets.contains("pine-spray") && p.assets.contains("beech-bark") {
+        let id = 0x700000u32
+        let d_lo = pe_math.Dice.new(1889u32)
+        let d_hi = pe_math.Dice.new(1889u32)
+        let low = art.landscape_spruce(mut d_lo, false)
+        let high = art.landscape_spruce(mut d_hi, true)
+        g.add(low, id, 7u32, art.SCENE_INSTANCE | art.SCENE_PARENT, 237u32)
+        detail_scenery[7u64].add(high, id, 7u32, art.SCENE_INSTANCE, 0u32)
+        detail_used[7u64] = true
+        let instances = prototype_places(p, choices.view_of(), "spruce", high, mut catalogue.scene.proxies)
+        prototypes.push(art.Prototype { id, name: "spruce", role: "pine", scatter: true, instances: move instances })
+    }
+    let geom = p.budgets().geometry
+    let proto_v_lim = geom.vertices / 2u64
+    let proto_i_lim = geom.indices / 2u64
+    let proto_budget = ClusterBudget.with_limits(art.ClusterLimits.of(native))
+    for i in 0u64..p.assets.len() {
+        let .Some(a) = p.assets.val_at_view(i) else { continue }
+        if a.format != "prototype" { continue }
+        let key = p.assets.keys_view()[i]
+        let settings_val = parse_settings_json(a.settings)
+        let (low, high, has_base) = match scenery_levels(key, settings_val, sources) {
+            .Ok(levels) => move levels
+            .Err(why) => { faults.push(asset_issue(key, why)); continue }
+        }
+        let role = match settings_val.get_view("role") {
+            .Some(rv) => match rv.as_str() { .Some(s) => s.clone(), .None => "mesh" }
+            .None => "mesh"
+        }
+        let threshold: u32 = match settings_val.get_view("threshold") {
+            .Some(tv) => match tv.as_u64() {
+                .Some(n) => if n < 2u64 { 2u32 } else if n > 4096u64 { 4096u32 } else { n.to_u32() }
+                .None => 132u32
+            }
+            .None => 132u32
+        }
+        let wild = match settings_val.get_view("wild") {
+            .Some(wv) => wv.as_bool() ?? false
+            .None => false
+        }
+        let scatter = wild
+        let page: u32 = match role {
+            "tree" | "pine" | "shrub" => 7u32
+            "arch" | "ruin" | "wall" => 1u32
+            "rock" => 8u32
+            _ => 6u32
+        }
+        let proto_id = 0x700000u32 + prototypes.len().to_u32()
+        let instances = prototype_places(p, choices.view_of(), key, high, mut catalogue.scene.proxies)
+        let count = if wild || role == "tree" || role == "pine" || role == "shrub" { 0u64 } else { instances.len() }
+        if count == 0u64 && !wild && role != "tree" && role != "pine" && role != "shrub" && clusters_are_requested(settings_val) {
+            count = 1u64
+        }
+        // When no explicit `~base` coarse mesh was provided, pass a target-count stub mesh so
+        // `cook_prototype_clusters` simplifies `high` to a proper coarse root budget.
+        let target_low = if has_base {
+            clone_mesh(low)
+        } else {
+            let stub = art.Mesh.new()
+            let want_tris = art.max_u64(high.indices.len() / 30u64, CLUSTER_FEW_TRIANGLES)
+            for _ in 0u64..(want_tris * 3u64) { stub.indices.push(0u32) }
+            move stub
+        }
+        let base_first = g.mesh.indices.len().to_u32()
+        let page_first = detail_scenery[page.to_u64()].mesh.indices.len().to_u32()
+        let cooked_proto = cook_prototype_clusters(
+            art.PureQemMeshopt {}, settings_val, high, target_low, proto_id, page, count,
+            base_first, page_first, mut proto_budget, proto_v_lim, proto_i_lim,
+        )
+        match move cooked_proto {
+            .Ok(.Ok((root_mesh, rest_mesh, grp))) => {
+                g.add(root_mesh, proto_id, page, art.SCENE_INSTANCE | art.SCENE_PARENT, threshold)
+                detail_scenery[page.to_u64()].add(rest_mesh, proto_id, page, art.SCENE_INSTANCE, 0u32)
+                detail_used[page.to_u64()] = true
+                catalogue.scenery_groups.push(move grp)
+            }
+            .Ok(.Err(why)) => {
+                g.add(low, proto_id, page, art.SCENE_INSTANCE | art.SCENE_PARENT, threshold)
+                detail_scenery[page.to_u64()].add(high, proto_id, page, art.SCENE_INSTANCE, 0u32)
+                detail_used[page.to_u64()] = true
+                if clusters_are_requested(settings_val) || clusters_are_auto(settings_val) {
+                    catalogue.unclustered.push((key.clone(), why.clone()))
+                }
+            }
+            .Err(err) => faults.push(asset_issue(key, "${err}"))
+        }
+        // Use the bounds of both representations. A simplified root may
+        // have dropped the tips that define the fine mesh's outer radius.
+        if !g.clusters.is_empty() && g.clusters[g.clusters.len() - 1u64].coarse[2u64] == proto_id {
+            let last = g.clusters.len() - 1u64
+            let old = g.clusters[last].sphere
+            let hi = high.bounds()
+            let delta = pe_math.Vec3.new(old[0u64] - hi[0u64], old[1u64] - hi[1u64], old[2u64] - hi[2u64])
+            g.clusters[last].sphere[3u64] = pe_math.f32_max(old[3u64], hi[3u64] + delta.length())
+        }
+        prototypes.push(art.Prototype { id: proto_id, name: key.clone(), role: move role, scatter, instances: move instances })
+    }
+
+    // 3. Landscape: valley (terrain, meadow/cover, forest, outcrops, mountains) OR live streamed cells + river ribbon.
+    let t = p.game.terrain_or_default()
+    let is_cells = !(cell_patch is .None)
+    let has_river = !is_cells && t.form != .Void && t.water == .River
+    // Exported players choose their terrain density when opening a view.
+    // Explicit cell patches and direct scenery callers need the full mesh.
+    if !defer_finite || is_cells {
+        let land = art.landscape_at_water(p, compact ?? !native, mut prototypes, cell_patch, water)
+        if has_river {
+            let river = art.landscape_river_ribbon(p.game.environment.water_y, 0x2a6a82u32, 48u32, 8u32)
+            land.add(river, SCENE_RIVER_LABEL, 0u32, art.SCENE_FIXED, 0u32)
+        }
+        g.absorb(land)
+    }
+    catalogue.scene.prototypes = move prototypes
+    has_river
+}
+
+// ---------------------------------------------------------------------------
+// Baked Light (`PELIGHT1` -> `LBP1` `scenery/baked-light.mesh`)
+// ---------------------------------------------------------------------------
+
+priv fn scene_find_kept_light(p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>) -> Option<(str, Result<Vec<u8>, str>)> {
+    for i in 0u64..p.assets.len() {
+        let .Some(a) = p.assets.val_at_view(i) else { continue }
+        if a.format == "light" || a.format == "baked-light" {
+            let key = p.assets.keys_view()[i].clone()
+            let got: Result<Vec<u8>, str> = match sources.get_view(key) {
+                .Some(.Ok(b)) => .Ok(b.clone())
+                .Some(.Err(why)) => .Err(why.clone())
+                .None => .Err("its bytes are missing")
+            }
+            return .Some((move key, move got))
+        }
+    }
+    if sources.get_view("baked-light") is .Some(.Ok(b)) {
+        let ok: Result<Vec<u8>, str> = .Ok(b.clone())
+        return .Some(("baked-light", move ok))
+    }
+    .None
+}
+
+priv struct RoomPlan {
+    book: LightLayout
+    light: art.BakedLight
+    blocks: Vec<LitBlock>
+    kept: art.KeptLight
+}
+
+priv fn light_request(settings: str) -> LightRequest fails { art.ArtError } {
+    let object = parse_settings_json(settings)
+    let ask = LightRequest.default()
+    if object.get_view("ask") is .Some(v) {
+        if v.get_view("texelsPerMeter") is .Some(x) { ask.texels_per_meter = (x.as_f64() ?? 0.0).to_f32() }
+        if v.get_view("margin") is .Some(x) { ask.margin = (x.as_u64() ?? 0u64).to_u32() }
+        if v.get_view("triangles") is .Some(x) { ask.triangles = (x.as_u64() ?? 0u64).to_u32() }
+        if v.get_view("edge") is .Some(x) { ask.edge = (x.as_u64() ?? 0u64).to_u32() }
+        if !(ask.texels_per_meter >= 0.05f32 && ask.texels_per_meter <= 512.0f32) || ask.margin == 0u32 ||
+            ask.margin > 16u32 || ask.edge < 256u32 || ask.edge > 8192u32 || ask.triangles == 0u32 {
+            fail .InvalidData("invalid settings for baked light")
+        }
+    }
+    ask
+}
+
+/// Determine the slots that need a second coordinate before the kitchen
+/// consumes any models. A mesh may also occur in a moving, unlit slot.
+fn SceneKitchen.reserve_light(
+    mut k: SceneKitchen, p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>,str>>, library: world.MaterialLibrary,
+) -> Option<RoomPlan> fails { art.ArtError } {
+    let .Some((name,raw)) = scene_find_kept_light(p,sources) else { return .None }
+    let bytes = match move raw {
+        .Ok(b) => move b
+        .Err(why) => { k.faults.push(asset_issue(name,why)); return .None }
+    }
+    let kept = match art.KeptLight.read(bytes.view_of()) {
+        .Ok(x) => move x
+        .Err(why) => { k.faults.push(asset_issue(name,"${why}")); return .None }
+    }
+    let ask = match p.assets.get_view(name) {
+        .Some(a) => light_request(a.settings)?
+        .None => LightRequest.default()
+    }
+    let has_sidecar = false
+    // Early Venom bakes named the unattenuated slider in the sidecar.
+    // Upgrade only that exact signature, leaving other skies invalid.
+    if p.assets.get_view(name) is .Some(asset) {
+        let settings = parse_settings_json(asset.settings)
+        has_sidecar = settings.get_view("uvDigest") is .Some(_)
+        if has_sidecar && kept.sun[3] == p.game.environment.sun_strength {
+            let sun = light_bake_sun(p.game.environment)
+            if pe_math.Vec3.new(sun[0],sun[1],sun[2]).distance(pe_math.Vec3.new(kept.sun[0],kept.sun[1],kept.sun[2])) <= 0.0001f32 {
+                kept.sun = sun
+            }
+        }
+    }
+    let parts = art.collect_placed_parts(p)
+    let book = LightLayout {}
+    let empty = art.VisualStream.new()
+    let blank = art.Model.none()
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        if part.visual.asset is .Some(id) && k.models.get_view(id) is .Some(.Ok(m)) {
+            book.offer(i,part,library,ask,asset_asks_for_clusters(m.settings),m.model,m.stream,m.detail)
+        } else {
+            book.offer(i,part,library,ask,false,blank,empty,empty)
+        }
+    }
+    if book.entries.is_empty() { return .None }
+    let (light,blocks) = match arrange_atlas(book.entries.view_of(),book.meshes.view_of(),parts.len(),ask) {
+        .Ok(made) => move made
+        .Err(why) => { k.faults.push(asset_issue(name,why)); return .None }
+    }
+    if has_sidecar { accept_early_light_blocks(book,blocks.view_of(),mut kept) }
+    k.lit = Vec.filled<bool>(parts.len(),false)
+    for entry in book.entries { k.lit[entry.slot.to_u64()] = true }
+    .Some(RoomPlan { book: move book, light: move light, blocks: move blocks, kept: move kept })
+}
+
+/// Older Venom sidecars keyed an unwrap by positions alone. A new bake
+/// writes full vertex digests. Keep old projects readable without weakening
+/// the matching rule for current bakes or Rust projects.
+fn accept_early_light_blocks(book: LightLayout, blocks: [LitBlock], mut kept: art.KeptLight) {
+    let saved = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..kept.blocks.len() { let _ = saved.insert(kept.blocks[i].digest.clone(),i) }
+    let old = Vec.filled<str>(book.meshes.len(),"")
+    for i in 0u64..blocks.len() {
+        if saved.contains(blocks[i].digest) { continue }
+        let entry = book.entries[i]
+        let j = entry.mesh_idx
+        if old[j].is_empty() {
+            let lm = book.meshes[j]
+            old[j] = light_mesh_digest(lm.coordinates.view_of(),lm.vertices.view_of(),lm.indices.view_of(),true)
+        }
+        let legacy = light_block_digest(old[j],entry.world)
+        if saved.get_cloned(legacy) is .Some(index) && kept.blocks[index].size == blocks[i].size {
+            kept.blocks[index].digest = blocks[i].digest.clone()
+        }
+    }
+}
+
+/// The unwrapped models are consecutive in the foundation. One coordinate
+/// per vertex covers the whole range, including vertices split at seams.
+fn SceneKitchen.lay_light(
+    mut k: SceneKitchen, move plan: RoomPlan, mut files: pe_codec.SortedMap<Vec<u8>>,
+) fails { art.ArtError } {
+    let RoomPlan { book, light, blocks, kept } = move plan
+    let room = BakedLightRoom.empty()
+    let slots = Vec.with_capacity<u32>(book.meshes.len())
+    light.first = k.base.vertices.len().to_u32()
+    for i in 0u64..book.meshes.len() {
+        let lm = book.meshes[i]
+        room.coordinates.append_copy(lm.coordinates)
+        let stream = art.VisualStream.new()
+        stream.vertices = std.mem.take(mut book.meshes[i].vertices)
+        stream.indices = std.mem.take(mut book.meshes[i].indices)
+        let model = std.mem.replace(mut book.meshes[i].model,art.Model.none())
+        model.mesh_id = scene_mesh_id(model,stream,art.VisualStream.new())
+        let single = Vec.filled<bool>(model.pieces.len(),false)
+        let made = SceneModel {
+            model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [], single: move single, settings: ""
+        }
+        slots.push(k.add("lit/${i}",move made,false,false))
+    }
+    for entry in book.entries {
+        k.catalogue.slots[entry.slot.to_u64()] = slots[entry.mesh_idx]
+    }
+    light.count = room.coordinates.len().to_u32()
+    light.page = k.next_page
+    for b in blocks {
+        room.blocks.push(BakedLightRoomBlock {
+            entity: b.entity.clone(), part: b.part, digest: b.digest.clone(), size: b.size, slot: b.slot, place: b.place
+        })
+    }
+    let pages = Vec.new<Vec<u8>>()
+    let _ = match lay_kept_light_page(mut k.catalogue.scene,mut pages,mut light,mut room,kept) {
+        .Ok(lost) => move lost
+        .Err(why) => fail why
+    }
+    let _ = files.insert("scenery/baked-light.mesh", std.mem.take(mut pages[0u64]))
+    k.catalogue.light = .Some(move light)
+}
+
+priv fn prototype_places(
+    p: world.Project, choices: [Option<str>], name: str, fine: art.Mesh, mut proxies: Vec<art.BoxProxy>,
+) -> Vec<art.Placement> {
+    let instances = Vec.new<art.Placement>()
+    for i in 0u64..choices.len() {
+        if !(choices[i] is .Some(key) && key == name) { continue }
+        let e = p.scene.entities[i]
+        let .Some(spec) = prop_spec_of_entity(e) else { continue }
+        let id = art.SCENE_FIRST_ENTITY + i.to_u32()
+        let m = world.entity_world_matrix(p, e)
+        if spec.kind == "bridge" { m.w_axis.y = e.transform.translation[1u64] + 0.02f32 }
+        m = m.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(spec.size)))
+        let tint = art.linear(art.to_rgb(spec.tint))
+        if spec.kind == "tree" || spec.kind == "pine" || spec.kind == "shrub" || spec.kind == "rock" {
+            let d = pe_math.Dice.new(id.wrapping_mul(87773u32) ^ spec.variant)
+            let r = pe_math.Mat4.from_rotation_y(d.f(-pe_math.PI_F32, pe_math.PI_F32))
+            let scale = pe_math.Vec3.new(d.f(0.81f32, 1.16f32), d.f(0.84f32, 1.21f32), d.f(0.79f32, 1.16f32))
+            m = m.mul_mat4(r.mul_mat4(pe_math.Mat4.from_scale(scale)))
+            tint = tint.mul(if spec.variant % 9u32 == 7u32 { pe_math.Vec3.new(1.46f32, 0.697f32, 0.43f32) }
+                else { pe_math.Vec3.new(d.f(0.73f32, 1.24f32), d.f(0.792f32, 1.08f32), d.f(0.71f32, 1.13f32)) })
+        }
+        instances.push(art.Placement.place(m, tint, id, spec.casts_shadow))
+        if spec.kind == "mesh" {
+            let lo = pe_math.Vec3.splat(std.f32.MAX)
+            let hi = pe_math.Vec3.splat(-std.f32.MAX)
+            for v in fine.verts {
+                let point = m.transform_point3(pe_math.Vec3.from_array(v.pos))
+                lo = lo.min(point)
+                hi = hi.max(point)
+            }
+            if !fine.verts.is_empty() { proxies.push(art.BoxProxy.bounds(lo, hi, tint.scale(0.44f32), id, 0.0f32)) }
+        } else {
+            prop_box_proxies(mut proxies, m, spec.kind, spec.tint, id, fine)
+        }
+    }
+    move instances
+}
+
+/// Standalone pictures and light bakes consume the same foundation, placements
+/// and detail pages as a loaded scene, without repacking models or animations.
+pub fn fixed_scenery(p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, native: bool) -> art.FixedScenery fails { art.ArtError } {
+    make_fixed_scenery(p, sources, native, art.TerrainWater { water_y: p.game.environment.water_y })?
+}
+
+fn make_fixed_scenery<W: art.LandscapeWater>(p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, native: bool, water: W, compact: Option<bool> = .None) -> art.FixedScenery fails { art.ArtError } {
+    let base = art.Geometry.new()
+    base.gather_gas(p, sources)?
+    let detail = Vec.with_capacity<art.Geometry>(9u64)
+    let used = Vec.filled<bool>(9u64, false)
+    for _ in 0u64..9u64 { detail.push(art.Geometry.new()) }
+    let catalogue = art.Catalogue.new()
+    let faults = Vec.new<world.Issue>()
+    let _ = scene_cook_scenery(p, sources, native, art.scene_cell_patch(p), water, mut base, mut detail, mut used, mut catalogue, mut faults, false, compact)?
+    if !faults.is_empty() { fail .InvalidData("${faults[0u64].path}: ${faults[0u64].message}") }
+    let pages = Vec.new<(u32, art.Geometry)>()
+    for i in 1u64..9u64 {
+        if used[i] { pages.push((i.to_u32(), std.mem.replace(mut detail[i], art.Geometry.new()))) }
+    }
+    art.FixedScenery {
+        base: move base, pages: move pages, prototypes: move catalogue.scene.prototypes,
+        groups: move catalogue.scenery_groups, proxies: move catalogue.scene.proxies
+    }
+}

@@ -1,0 +1,436 @@
+/// Walking on a flat map in whole centimetres.
+namespace pe_walk
+
+// ============================================================================
+// Planar 2D Centimetre Navigation (`crates/world/src/navigation.rs` parity)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct PlanarPos {
+    pub x: i32
+    pub z: i32
+}
+
+@deterministic @inline pub fn PlanarPos.zero() -> PlanarPos { PlanarPos { x: 0i32, z: 0i32 } }
+@deterministic @inline pub fn PlanarPos.new(x: i32, z: i32) -> PlanarPos { PlanarPos { x, z } }
+@deterministic @inline pub fn PlanarPos.metres(x: f32, z: f32) -> PlanarPos {
+    PlanarPos { x: round_f32_ties_away(x * 100.0f32).to_i32(), z: round_f32_ties_away(z * 100.0f32).to_i32() }
+}
+@deterministic @inline pub fn PlanarPos.xy(p: PlanarPos) -> [f32; 2] { [p.x.to_f32() * 0.01f32, p.z.to_f32() * 0.01f32] }
+@deterministic @inline pub fn PlanarPos.add(a: PlanarPos, b: PlanarPos) -> PlanarPos { PlanarPos { x: a.x + b.x, z: a.z + b.z } }
+@deterministic @inline pub fn PlanarPos.sub(a: PlanarPos, b: PlanarPos) -> PlanarPos { PlanarPos { x: a.x - b.x, z: a.z - b.z } }
+@deterministic @inline pub fn PlanarPos.dot(a: PlanarPos, b: PlanarPos) -> i32 { a.x * b.x + a.z * b.z }
+@deterministic @inline pub fn PlanarPos.len2(a: PlanarPos) -> i32 { a.dot(a) }
+
+@deterministic
+pub fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0i64 { return 0i64 }
+    let x = std.f64.sqrt(n.to_f64()).to_i64()
+    while (x + 1i64) * (x + 1i64) <= n { x += 1i64 }
+    while x * x > n { x -= 1i64 }
+    x
+}
+
+@deterministic @inline pub fn PlanarPos.len(a: PlanarPos) -> i32 { isqrt_i64(a.len2().to_i64()).to_i32() }
+@deterministic @inline pub fn PlanarPos.dist(a: PlanarPos, b: PlanarPos) -> i32 { a.sub(b).len() }
+
+@deterministic
+priv fn div_round_i32(x: i32, n: i32, d: i32) -> i32 {
+    let v = x.to_i64() * n.to_i64()
+    let sgn: i64 = if v > 0i64 { 1i64 } else if v < 0i64 { -1i64 } else { 0i64 }
+    ((v + sgn * d.to_i64() / 2i64) / d.to_i64()).to_i32()
+}
+
+@deterministic
+pub fn PlanarPos.scale(p: PlanarPos, n: i32, d: i32) -> PlanarPos {
+    PlanarPos { x: div_round_i32(p.x, n, d), z: div_round_i32(p.z, n, d) }
+}
+
+@deterministic
+pub fn PlanarPos.norm(p: PlanarPos, n: i32) -> PlanarPos {
+    let l2 = p.len2().to_i64()
+    if l2 == 0i64 { return PlanarPos.zero() }
+    p.scale(n * 100i32, isqrt_i64(l2 * 10000i64).to_i32())
+}
+
+@deterministic
+pub fn PlanarPos.inside(p: PlanarPos) -> bool {
+    p.x >= -PLANAR_BOUND && p.x <= PLANAR_BOUND && p.z >= -PLANAR_BOUND && p.z <= PLANAR_BOUND
+}
+
+@deterministic
+pub fn PlanarPos.clamp(p: PlanarPos) -> PlanarPos {
+    let cx = if p.x < -PLANAR_BOUND { -PLANAR_BOUND } else if p.x > PLANAR_BOUND { PLANAR_BOUND } else { p.x }
+    let cz = if p.z < -PLANAR_BOUND { -PLANAR_BOUND } else if p.z > PLANAR_BOUND { PLANAR_BOUND } else { p.z }
+    PlanarPos { x: cx, z: cz }
+}
+
+@derive(Eq, Show)
+pub struct PlanarDisc {
+    pub id: str
+    pub center: PlanarPos
+    pub radius: i32
+}
+
+@deterministic
+pub fn PlanarDisc.contains(d: PlanarDisc, p: PlanarPos, r: i32) -> bool {
+    let sum = d.radius + r
+    d.center.sub(p).len2() < sum * sum
+}
+
+@deterministic
+pub fn PlanarDisc.cuts(disc: PlanarDisc, a: PlanarPos, b: PlanarPos, r: i32) -> bool {
+    let v = b.sub(a)
+    let n = v.len2()
+    let d = disc.center.sub(a).dot(v)
+    if d <= 0i32 { return disc.contains(a, r) }
+    if d >= n { return disc.contains(b, r) }
+    disc.contains(a.add(v.scale(d, n)), r)
+}
+
+pub struct PlanarClearance {
+    pub cm: Vec<u16>
+}
+
+@deterministic
+pub fn PlanarClearance.bake(t: NavTerrain, water_y: f32) -> Option<PlanarClearance> {
+    if t.form is .Void || t.is_simple_flat_dry() {
+        return .None
+    }
+    PlanarClearance.on_ground(t, water_y, t.water is .Sea, t.max_grade)
+}
+
+/// Use the same height sampler as the live terrain for every grid point. This
+/// includes height fields, paths and edits that are lost by converting to a plane.
+@deterministic
+pub fn PlanarClearance.on_ground<G: Ground>(t: G, water_y: f32, has_sea: bool, max_grade: f32) -> Option<PlanarClearance> {
+    let n = CLEARANCE_N
+    let total = n * n
+    let level = round_f32_ties_away(water_y * 100.0f32).to_i32()
+    let limit = round_f32_ties_away(t.wade_depth() * 100.0f32).to_i32()
+    let max_g = round_f32_ties_away(max_grade * 50.0f32).to_i32()
+    let h = Vec.filled<i32>(total, 0i32)
+    for k in 0u64..total {
+        let x = (k % n).to_f32() * 0.25f32 - 52.0f32
+        let z = (k / n).to_f32() * 0.25f32 - 52.0f32
+        h[k] = round_f32_ties_away(t.height(x, z) * 100.0f32).to_i32()
+    }
+    let cm = Vec.filled<u16>(total, 65535u16)
+    let any_zero = false
+    for k in 0u64..total {
+        let col = k % n
+        let row = k / n
+        let l_idx = if col == 0u64 { k } else { k - 1u64 }
+        let r_idx = if col + 1u64 == n { k } else { k + 1u64 }
+        let u_idx = if row == 0u64 { col } else { k - n }
+        let d_idx = if row + 1u64 == n { total - n + col } else { k + n }
+        let dx = h[l_idx] - h[r_idx]
+        let dz = h[u_idx] - h[d_idx]
+        let flooded = has_sea && h[k] < level - limit
+        if dx * dx + dz * dz > max_g * max_g || flooded {
+            cm[k] = 0u16
+            any_zero = true
+        }
+    }
+    if !any_zero { return .None }
+    // Two chamfer sweeps (forward + reverse)
+    for _pass in 0u64..2u64 {
+        for k in 0u64..total {
+            let d = cm[k].to_u32()
+            if k % n > 0u64 {
+                let cand = cm[k - 1u64].to_u32() + 25u32
+                if cand < d { d = cand }
+            }
+            if k >= n {
+                let c_up = cm[k - n].to_u32() + 25u32
+                if c_up < d { d = c_up }
+                if k % n > 0u64 {
+                    let c_ul = cm[k - n - 1u64].to_u32() + 35u32
+                    if c_ul < d { d = c_ul }
+                }
+                if k % n + 1u64 < n {
+                    let c_ur = cm[k - n + 1u64].to_u32() + 35u32
+                    if c_ur < d { d = c_ur }
+                }
+            }
+            cm[k] = if d > 65535u32 { 65535u16 } else { d.to_u16() }
+        }
+        // Reverse in place
+        let lo: u64 = 0u64
+        let hi: u64 = total - 1u64
+        while lo < hi {
+            cm.swap(lo, hi)
+            lo += 1u64
+            hi -= 1u64
+        }
+    }
+    .Some(PlanarClearance { cm: move cm })
+}
+
+@deterministic
+pub fn PlanarClearance.distance(c: PlanarClearance, p: PlanarPos) -> i32 {
+    let cl = p.clamp()
+    let ix = ((cl.x + PLANAR_BOUND + 12i32) / CLEARANCE_STEP).to_u64()
+    let iz = ((cl.z + PLANAR_BOUND + 12i32) / CLEARANCE_STEP).to_u64()
+    c.cm[ix + iz * CLEARANCE_N].to_i32()
+}
+
+@deterministic
+pub fn PlanarClearance.allows(c: PlanarClearance, p: PlanarPos, r: i32) -> bool {
+    c.distance(p) > r + 17i32
+}
+
+@deterministic
+pub fn PlanarClearance.segment(c: PlanarClearance, a: PlanarPos, b: PlanarPos, r: i32) -> bool {
+    let v = b.sub(a)
+    let count = (v.len() + 11i32) / 12i32
+    let i: i32 = 1i32
+    while i < count {
+        if !c.allows(a.add(v.scale(i, count)), r) { return false }
+        i += 1i32
+    }
+    true
+}
+
+pub struct PlanarNav {
+    pub clearance: Option<PlanarClearance>
+    pub solids: Vec<PlanarDisc>
+}
+
+pub fn PlanarNav.new(t: NavTerrain, water_y: f32, move solids: Vec<PlanarDisc>) -> PlanarNav {
+    PlanarNav {
+        clearance: PlanarClearance.bake(t, water_y)
+        solids: move solids
+    }
+}
+
+@deterministic
+priv fn planar_centre(i: u64) -> PlanarPos {
+    let r = i.to_i32()
+    PlanarPos {
+        x: (r % PLANAR_W) * PLANAR_TILE - PLANAR_BOUND + 25i32
+        z: (r / PLANAR_W) * PLANAR_TILE - PLANAR_BOUND + 25i32
+    }
+}
+
+@deterministic
+priv fn planar_addr(p: PlanarPos) -> u64 {
+    let cx = (p.x + PLANAR_BOUND) / PLANAR_TILE
+    let cz = (p.z + PLANAR_BOUND) / PLANAR_TILE
+    let cx_c = if cx < 0i32 { 0i32 } else if cx >= PLANAR_W { PLANAR_W - 1i32 } else { cx }
+    let cz_c = if cz < 0i32 { 0i32 } else if cz >= PLANAR_W { PLANAR_W - 1i32 } else { cz }
+    (cz_c * PLANAR_W + cx_c).to_u64()
+}
+
+@deterministic
+pub fn PlanarNav.includes(n: PlanarNav, p: PlanarPos, r: i32) -> bool {
+    if !p.inside() { return false }
+    if n.clearance is .Some(c) { return c.allows(p, r) }
+    true
+}
+
+@deterministic
+pub fn PlanarNav.clear(n: PlanarNav, a: PlanarPos, b: PlanarPos, r: i32) -> bool {
+    if !n.includes(a, r) || !n.includes(b, r) { return false }
+    if n.clearance is .Some(c) {
+        if !c.segment(a, b, r) { return false }
+    }
+    for i in 0u64..n.solids.len() {
+        if n.solids[i].cuts(a, b, r) { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn PlanarNav.valid(n: PlanarNav, p: PlanarPos, r: i32) -> bool {
+    if !n.includes(p, r) { return false }
+    for i in 0u64..n.solids.len() {
+        if n.solids[i].contains(p, r) { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn PlanarNav.separate(n: PlanarNav, p_in: PlanarPos, r: i32) -> PlanarPos {
+    let p = p_in.clamp()
+    for i in 0u64..n.solids.len() {
+        let d = n.solids[i]
+        if d.contains(p, r) {
+            let v = p.sub(d.center)
+            let dir = if v.x == 0i32 && v.z == 0i32 { PlanarPos.new(1i32, 0i32) } else { v }
+            p = d.center.add(dir.norm(d.radius + r + 2i32)).clamp()
+        }
+    }
+    p
+}
+
+@derive(Copy, Eq)
+priv struct PlanarNode {
+    f: i32
+    d: i32
+    idx: u64
+}
+
+@deterministic
+priv fn planar_node_less(a: PlanarNode, b: PlanarNode) -> bool {
+    if a.f != b.f { return a.f < b.f }
+    if a.d != b.d { return a.d < b.d }
+    a.idx < b.idx
+}
+
+@deterministic
+priv fn planar_heap_push(mut h: Vec<PlanarNode>, item: PlanarNode) {
+    h.push(item)
+    let i = h.len() - 1u64
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if planar_node_less(h[i], h[parent]) {
+            h.swap(i, parent)
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+@deterministic
+priv fn planar_heap_pop(mut h: Vec<PlanarNode>) -> Option<PlanarNode> {
+    if h.is_empty() { return .None }
+    let top = h[0u64]
+    let last_idx = h.len() - 1u64
+    h.swap(0u64, last_idx)
+    h.truncate(last_idx)
+    let n = h.len()
+    let i: u64 = 0u64
+    while true {
+        let l = 2u64 * i + 1u64
+        let r = 2u64 * i + 2u64
+        let best = i
+        if l < n && planar_node_less(h[l], h[best]) { best = l }
+        if r < n && planar_node_less(h[r], h[best]) { best = r }
+        if best != i {
+            h.swap(i, best)
+            i = best
+        } else {
+            break
+        }
+    }
+    .Some(top)
+}
+
+/// Exact 8-connected centimetre A* + LOS string-pull matching `crates/world/src/navigation.rs::Navigation::path`.
+@deterministic
+pub fn PlanarNav.path(nav: PlanarNav, a_in: PlanarPos, b: PlanarPos, r: i32) -> Option<Vec<PlanarPos>> {
+    if !nav.valid(b, r) { return .None }
+    let a = nav.separate(a_in, r)
+    if nav.clear(a, b, r) {
+        let single = Vec.with_capacity<PlanarPos>(1u64)
+        single.push(b)
+        return .Some(move single)
+    }
+    let cost = Vec.filled<i32>(PLANAR_NN, 2147483647i32)
+    let prev = Vec.filled<u64>(PLANAR_NN, 18446744073709551615u64)
+    let open = Vec.new<PlanarNode>()
+    let start = planar_addr(a)
+    cost[start] = 0i32
+    planar_heap_push(mut open, PlanarNode { f: a.dist(b), d: 0i32, idx: start })
+    let offsets: [i32; 8] = [-PLANAR_W - 1i32, -PLANAR_W, -PLANAR_W + 1i32, -1i32, 1i32, PLANAR_W - 1i32, PLANAR_W, PLANAR_W + 1i32]
+    while planar_heap_pop(mut open) is .Some(node) {
+        let d = node.d
+        let i = node.idx
+        if d > cost[i] { continue }
+        let p = if i == start { a } else { planar_centre(i) }
+        if nav.clear(p, b, r) {
+            let trail = Vec.new<PlanarPos>()
+            trail.push(b)
+            trail.push(p)
+            let j = i
+            while j != start {
+                j = prev[j]
+                trail.push(if j == start { a } else { planar_centre(j) })
+            }
+            // Reverse trail
+            let lo: u64 = 0u64
+            let hi: u64 = trail.len() - 1u64
+            while lo < hi {
+                trail.swap(lo, hi)
+                lo += 1u64
+                hi -= 1u64
+            }
+            let out = Vec.new<PlanarPos>()
+            let anchor: u64 = 0u64
+            for k in 2u64..trail.len() {
+                if !nav.clear(trail[anchor], trail[k], r) {
+                    out.push(trail[k - 1u64])
+                    anchor = k - 1u64
+                }
+            }
+            out.push(b)
+            return .Some(move out)
+        }
+        let ci = planar_centre(i)
+        for oi in 0u64..8u64 {
+            let to_i = i.to_i32() + offsets[oi]
+            if to_i < 0i32 || to_i.to_u64() >= PLANAR_NN { continue }
+            let to = to_i.to_u64()
+            let q = planar_centre(to)
+            let dx = ci.x - q.x
+            if dx > PLANAR_TILE || dx < -PLANAR_TILE { continue }
+            let next = d + p.dist(q)
+            if next < cost[to] && nav.clear(p, q, r) {
+                prev[to] = i
+                cost[to] = next
+                planar_heap_push(mut open, PlanarNode { f: next + q.dist(b), d: next, idx: to })
+            }
+        }
+    }
+    .None
+}
+
+/// Exact grounded circle sweep matching `crates/world/src/navigation.rs::Navigation::sweep`.
+@deterministic
+pub fn PlanarNav.sweep(nav: PlanarNav, start: PlanarPos, delta: PlanarPos, radius: i32) -> (PlanarPos, Vec<str>) {
+    let touches = pe_codec.SortedMap.new<bool>()
+    let p = start
+    let steps = (delta.len() + 4i32) / 5i32
+    if steps < 1i32 { steps = 1i32 }
+    let i: i32 = 0i32
+    while i < steps {
+        let part = delta.scale(i + 1i32, steps).sub(delta.scale(i, steps))
+        if nav.clear(p, p.add(part), radius) {
+            p = p.add(part)
+            i += 1i32
+            continue
+        }
+        let slide = part
+        if !nav.includes(p.add(part), radius) {
+            let is_terrain = match nav.clearance {
+                .Some(c) => !c.allows(p.add(part), radius)
+                .None => false
+            }
+            let _ = touches.insert(if is_terrain { "terrain" } else { "boundary" }, true)
+        }
+        for si in 0u64..nav.solids.len() {
+            let col = nav.solids[si]
+            if !col.cuts(p, p.add(part), radius) { continue }
+            let _ = touches.insert(col.id.clone(), true)
+            let n = p.sub(col.center).norm(1000i32)
+            let spd = slide.dot(n)
+            if spd < 0i32 { slide = slide.sub(n.scale(spd, 1000000i32)) }
+        }
+        let axes: [PlanarPos; 3] = [slide, PlanarPos.new(part.x, 0i32), PlanarPos.new(0i32, part.z)]
+        let best_dot: i32 = 0i32
+        let best_v: Option<PlanarPos> = .None
+        for ai in 0u64..3u64 {
+            let v = axes[ai]
+            let dp = v.dot(part)
+            if dp > best_dot && nav.clear(p, p.add(v), radius) {
+                best_dot = dp
+                best_v = .Some(v)
+            }
+        }
+        if best_v is .Some(free_v) { p = p.add(free_v) }
+        i += 1i32
+    }
+    (p, touches.keys_cloned())
+}

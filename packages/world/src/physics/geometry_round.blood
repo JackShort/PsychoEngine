@@ -1,0 +1,345 @@
+/// Contacts of spheres and capsules with boxes and triangles.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Round (Sphere / Capsule) Narrowphase
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Round {
+    pub a: pe_math.DVec3
+    pub b: pe_math.DVec3
+    pub r: f64
+}
+
+@deterministic
+pub fn round_round(a: Round, b: Round) -> Contact {
+    let (u, v) = closest_segments(a.a, a.b, b.a, b.b)
+    let d = u.sub(v)
+    let len = d.length()
+    let n = if len > PHYS_EPS {
+        pe_math.DVec3 { x: d.x / len, y: d.y / len, z: d.z / len }
+    } else {
+        let axis = a.b.sub(a.a)
+        let edge = b.b.sub(b.a)
+        match dvec3_try_normalize(axis.cross(edge)) {
+            .Some(v_n) => v_n
+            .None => match dvec3_try_normalize(axis) {
+                .Some(ax) => any_orthonormal_vector(ax)
+                .None => match dvec3_try_normalize(edge) {
+                    .Some(ex) => any_orthonormal_vector(ex)
+                    .None => pe_math.DVec3.unit_x()
+                }
+            }
+        }
+    }
+    Contact {
+        p: u.add(v).add(n.scale(b.r - a.r)).scale(0.5)
+        n: n
+        gap: len - a.r - b.r
+    }
+}
+
+@deterministic
+priv fn segment_box(a: pe_math.DVec3, b: pe_math.DVec3, h: pe_math.DVec3) -> (pe_math.DVec3, pe_math.DVec3) {
+    let u = b.sub(a)
+    let clamped = dvec3_clamp(a, h.neg(), h)
+    if dvec3_eq(a, b) || dvec3_eq(a, clamped) || u.dot(a.sub(clamped)) > PHYS_EPS {
+        return (a, clamped)
+    }
+    let cuts: [f64; 8] = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let count: u64 = 2u64
+    for i in 0u64..3u64 {
+        let ui = dvec3_get(u, i)
+        if std.f64.abs(ui) > PHYS_EPS {
+            let hi = dvec3_get(h, i)
+            let ai = dvec3_get(a, i)
+            let t0 = (-hi - ai) / ui
+            if t0 > 0.0 && t0 < 1.0 { cuts[count] = t0; count += 1u64 }
+            let t1 = (hi - ai) / ui
+            if t1 > 0.0 && t1 < 1.0 { cuts[count] = t1; count += 1u64 }
+        }
+    }
+    // Insertion sort `cuts[0..count]` by `f64_total_cmp`.
+    for i in 1u64..count {
+        let key = cuts[i]
+        let j = i
+        while j > 0u64 && f64_total_cmp(cuts[j - 1u64], key) > 0i32 {
+            cuts[j] = cuts[j - 1u64]
+            j -= 1u64
+        }
+        cuts[j] = key
+    }
+    let best_p = a
+    let best_q = clamped
+    let d2 = dvec3_dist_sq(best_p, best_q)
+    for k in 0u64..(count - 1u64) {
+        let lo = cuts[k]
+        let hi = cuts[k + 1u64]
+        let mid = (lo + hi) * 0.5
+        let m = a.add(u.scale(mid))
+        let linear: f64 = 0.0
+        let quadratic: f64 = 0.0
+        for i in 0u64..3u64 {
+            let mi = dvec3_get(m, i)
+            let hi_e = dvec3_get(h, i)
+            if std.f64.abs(mi) > hi_e {
+                let ui = dvec3_get(u, i)
+                linear += ui * (dvec3_get(a, i) - dvec3_signum(mi) * hi_e)
+                quadratic += ui * ui
+            }
+        }
+        let t = if quadratic > PHYS_EPS * PHYS_EPS {
+            pe_math.f64_clamp(-linear / quadratic, lo, hi)
+        } else {
+            mid
+        }
+        let p = a.add(u.scale(t))
+        let q = dvec3_clamp(p, h.neg(), h)
+        let dist = dvec3_dist_sq(p, q)
+        if dist < d2 {
+            d2 = dist
+            best_p = p
+            best_q = q
+        }
+    }
+    (best_p, best_q)
+}
+
+@deterministic
+pub fn round_box(round: Round, obb: Obb) -> Contact {
+    let a = obb.local(round.a)
+    let b = if dvec3_eq(round.a, round.b) { a } else { obb.local(round.b) }
+    let h = obb.half
+    let (u, v) = segment_box(a, b, h)
+    let d = u.sub(v)
+    let len = d.length()
+    if len > PHYS_EPS {
+        let n = pe_math.DVec3 { x: d.x / len, y: d.y / len, z: d.z / len }
+        let pt = u.add(v).sub(n.scale(round.r)).scale(0.5)
+        Contact { p: obb.world(pt), n: obb.vector(n), gap: len - round.r }
+    } else {
+        let delta = b.sub(a)
+        let axis = pe_math.DVec3.unit_x()
+        let gap: f64 = -1.0e308
+        let bases: [pe_math.DVec3; 3] = [pe_math.DVec3.unit_x(), pe_math.DVec3.unit_y(), pe_math.DVec3.unit_z()]
+        for bi in 0u64..3u64 {
+            let base = bases[bi]
+            let cands: [pe_math.DVec3; 2] = [base, base.cross(delta)]
+            for ci in 0u64..2u64 {
+                let nc = cands[ci]
+                if nc.length_squared() < PHYS_EPS * PHYS_EPS { continue }
+                let n = nc.normalize()
+                if n.dot(a.add(b)) < 0.0 { n = n.neg() }
+                let sep = pe_math.f64_min(n.dot(a), n.dot(b)) - h.dot(n.abs()) - round.r
+                if sep > gap {
+                    gap = sep
+                    axis = n
+                }
+            }
+        }
+        let offset = axis.scale(-gap + CAST_EPS)
+        let (u2, v2) = segment_box(a.add(offset), b.add(offset), h)
+        let pt = u2.sub(offset).add(v2).sub(axis.scale(round.r)).scale(0.5)
+        Contact { p: obb.world(pt), n: obb.vector(axis), gap }
+    }
+}
+
+@deterministic
+priv fn round_triangle_closest(round: Round, tri: [pe_math.DVec3; 3]) -> (pe_math.DVec3, pe_math.DVec3, f64, pe_math.DVec3, f64, f64) {
+    let a = tri[0u64]
+    let b = tri[1u64]
+    let c = tri[2u64]
+    let plane = b.sub(a).cross(c.sub(a)).normalize()
+    let d0 = plane.dot(round.a.sub(a))
+    let d1 = plane.dot(round.b.sub(a))
+    let pair_p = round.a
+    let pair_q = a
+    let d2: f64 = 1.0e308
+    let e0: [pe_math.DVec3; 3] = [a, b, c]
+    let e1: [pe_math.DVec3; 3] = [b, c, a]
+    for ei in 0u64..3u64 {
+        let (u, v) = closest_segments(round.a, round.b, e0[ei], e1[ei])
+        let dist = dvec3_dist_sq(u, v)
+        if dist < d2 { pair_p = u; pair_q = v; d2 = dist }
+    }
+    let v0 = round.a.sub(plane.scale(d0))
+    if e1[0u64].sub(e0[0u64]).cross(v0.sub(e0[0u64])).dot(plane) >= -PHYS_EPS
+        && e1[1u64].sub(e0[1u64]).cross(v0.sub(e0[1u64])).dot(plane) >= -PHYS_EPS
+        && e1[2u64].sub(e0[2u64]).cross(v0.sub(e0[2u64])).dot(plane) >= -PHYS_EPS
+    {
+        let dist = dvec3_dist_sq(round.a, v0)
+        if dist < d2 { pair_p = round.a; pair_q = v0; d2 = dist }
+    }
+    let v1 = round.b.sub(plane.scale(d1))
+    if e1[0u64].sub(e0[0u64]).cross(v1.sub(e0[0u64])).dot(plane) >= -PHYS_EPS
+        && e1[1u64].sub(e0[1u64]).cross(v1.sub(e0[1u64])).dot(plane) >= -PHYS_EPS
+        && e1[2u64].sub(e0[2u64]).cross(v1.sub(e0[2u64])).dot(plane) >= -PHYS_EPS
+    {
+        let dist = dvec3_dist_sq(round.b, v1)
+        if dist < d2 { pair_p = round.b; pair_q = v1; d2 = dist }
+    }
+    if d0 * d1 < 0.0 {
+        let px = round.a.add(round.b.sub(round.a).scale(d0 / (d0 - d1)))
+        if e1[0u64].sub(e0[0u64]).cross(px.sub(e0[0u64])).dot(plane) >= -PHYS_EPS
+            && e1[1u64].sub(e0[1u64]).cross(px.sub(e0[1u64])).dot(plane) >= -PHYS_EPS
+            && e1[2u64].sub(e0[2u64]).cross(px.sub(e0[2u64])).dot(plane) >= -PHYS_EPS
+        {
+            if 0.0 < d2 { pair_p = px; pair_q = px; d2 = 0.0 }
+        }
+    }
+    (pair_p, pair_q, d2, plane, d0, d1)
+}
+
+@deterministic
+pub fn round_triangle(round: Round, tri: [pe_math.DVec3; 3]) -> Contact {
+    let (u, q, d2, plane, d0, d1) = round_triangle_closest(round, tri)
+    if d2 > PHYS_EPS * PHYS_EPS {
+        let len = std.f64.sqrt(d2)
+        let diff = u.sub(q)
+        let n = pe_math.DVec3 { x: diff.x / len, y: diff.y / len, z: diff.z / len }
+        Contact { p: u.add(q).sub(n.scale(round.r)).scale(0.5), n, gap: len - round.r }
+    } else {
+        let n = if d0 + d1 < 0.0 { plane.neg() } else { plane }
+        let gap = pe_math.f64_min(n.dot(round.a.sub(tri[0u64])), n.dot(round.b.sub(tri[0u64]))) - round.r
+        Contact { p: q.add(n.scale(gap * 0.5)), n, gap }
+    }
+}
+
+@deterministic
+fn filter_mesh_normal(
+    tree: MeshTree,
+    mp: pe_math.DVec3,
+    mq: pe_math.DQuat,
+    inv_q: pe_math.DQuat,
+    tri_idx: u64,
+    tri_verts: [u16; 3],
+    tri_local: [pe_math.DVec3; 3],
+    q_world: pe_math.DVec3,
+    n_world: pe_math.DVec3,
+    ref_world: pe_math.DVec3,
+) -> Option<pe_math.DVec3> {
+    let q_local = inv_q.mul_vec3(q_world.sub(mp))
+    let n_local = inv_q.mul_vec3(n_world)
+    let ref_local = inv_q.mul_vec3(ref_world.sub(mp))
+    match tree.filter_normal(tri_idx, tri_verts, tri_local, q_local, n_local, ref_local) {
+        .Some(nf) => .Some(mq.mul_vec3(nf).normalize())
+        .None => .None
+    }
+}
+
+@deterministic
+priv fn round_mesh_triangle(
+    round: Round,
+    tri_world: [pe_math.DVec3; 3],
+    tri_idx: u64,
+    tri_verts: [u16; 3],
+    tri_local: [pe_math.DVec3; 3],
+    tree: MeshTree,
+    mp: pe_math.DVec3,
+    mq: pe_math.DQuat,
+    inv_q: pe_math.DQuat,
+) -> Contact {
+    let (u, q, d2, plane, d0, d1) = round_triangle_closest(round, tri_world)
+    if d2 > PHYS_EPS * PHYS_EPS {
+        let len = std.f64.sqrt(d2)
+        let diff = u.sub(q)
+        let n_raw = pe_math.DVec3 { x: diff.x / len, y: diff.y / len, z: diff.z / len }
+        let gap = len - round.r
+        match filter_mesh_normal(tree, mp, mq, inv_q, tri_idx, tri_verts, tri_local, q, n_raw, u) {
+            .Some(n_filt) => Contact { p: u.sub(n_filt.scale(round.r + 0.5 * gap)), n: n_filt, gap }
+            .None => Contact { p: u.add(q).sub(n_raw.scale(round.r)).scale(0.5), n: n_raw, gap }
+        }
+    } else {
+        let n_raw = if d0 + d1 < 0.0 { plane.neg() } else { plane }
+        let ref_pt = round.a.add(round.b).scale(0.5)
+        let n = match filter_mesh_normal(tree, mp, mq, inv_q, tri_idx, tri_verts, tri_local, q, n_raw, ref_pt) {
+            .Some(nf) => nf
+            .None => n_raw
+        }
+        let gap = pe_math.f64_min(n.dot(round.a.sub(q)), n.dot(round.b.sub(q))) - round.r
+        Contact { p: q.add(n.scale(gap * 0.5)), n, gap }
+    }
+}
+
+@deterministic
+priv fn poly_manifold_mesh(
+    a: Poly,
+    b: Poly,
+    margin: f64,
+    tree: MeshTree,
+    mp: pe_math.DVec3,
+    mq: pe_math.DQuat,
+    inv_q: pe_math.DQuat,
+    tri_idx: u64,
+    tri_verts: [u16; 3],
+    tri_local: [pe_math.DVec3; 3],
+    ref_pt: pe_math.DVec3,
+    flip: bool,
+    feat_tag: Feature,
+    mut out: Patch,
+) {
+    let (n, gap, feat) = separating_axis(a, b)
+    if gap > CAST_EPS && gap > margin { return }
+    let found = [Contact.default(); 13]
+    let count: u64 = 0u64
+    let deepest = poly_witnesses(a, b, n, gap, feat, mut found, mut count)
+    if gap <= CAST_EPS && deepest.gap > margin { return }
+
+    let clamped: Option<pe_math.DVec3> = .None
+    for i in 0u64..count {
+        let c = found[i]
+        if c.gap <= margin {
+            let nf = filter_mesh_normal(tree, mp, mq, inv_q, tri_idx, tri_verts, tri_local, c.on_b(), n, ref_pt)
+            if nf is .Some(v) {
+                clamped = .Some(v)
+                break
+            }
+        }
+    }
+    let .Some(n_filt) = clamped else {
+        for i in 0u64..count {
+            let c = found[i]
+            if c.gap <= margin {
+                out.add_feature(if flip { c.flipped() } else { c }, feat_tag)
+            }
+        }
+        return
+    }
+    if gap > 0.0 { return }
+    match b {
+        .Tri { verts } => {
+            let tri_n = verts[1u64].sub(verts[0u64]).cross(verts[2u64].sub(verts[0u64])).normalize()
+            if std.f64.abs(n_filt.dot(tri_n)) > 1.0 - 1.0e-6 {
+                let face_n = if n_filt.dot(tri_n) >= 0.0 { tri_n } else { tri_n.neg() }
+                let (amin, _) = poly_interval(a, face_n)
+                let (_, bmax) = poly_interval(b, face_n)
+                let face_gap = amin - bmax
+                if face_gap > margin { return }
+                let found2 = [Contact.default(); 13]
+                let count2: u64 = 0u64
+                let _ = poly_witnesses(a, b, face_n, face_gap, .FaceB, mut found2, mut count2)
+                for i in 0u64..count2 {
+                    let c = found2[i]
+                    if c.gap <= margin {
+                        out.add_feature(if flip { c.flipped() } else { c }, feat_tag)
+                    }
+                }
+            } else {
+                let (amin, _) = poly_interval(a, n_filt)
+                let (_, bmax) = poly_interval(b, n_filt)
+                let sep = amin - bmax
+                if sep > margin { return }
+                for i in 0u64..count {
+                    let c = found[i]
+                    if c.gap <= margin {
+                        let q = c.on_b()
+                        let c2 = Contact { p: q.add(n_filt.scale(0.5 * sep)), n: n_filt, gap: sep }
+                        out.add_feature(if flip { c2.flipped() } else { c2 }, feat_tag)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}

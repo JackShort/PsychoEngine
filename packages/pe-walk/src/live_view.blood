@@ -1,0 +1,588 @@
+/// The bodies that stand in the way now, as one search sees them.
+namespace pe_walk
+
+pub const LIVE_BESIDE_RINGS: i32 = 64i32
+
+// ============================================================================
+// Live Blocker Overlay & Additive Revision Hashing (`live.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Block {
+    pub reason: str
+    pub body: Option<str>
+    pub link: Option<str>
+}
+
+pub fn Block.new(reason: str, body: Option<str>, link: Option<str>) -> Block {
+    Block {
+        reason: reason.clone()
+        body: match body { .Some(b) => .Some(b.clone()), .None => .None }
+        link: match link { .Some(l) => .Some(l.clone()), .None => .None }
+    }
+}
+
+pub fn Block.clone_block(b: Block) -> Block {
+    Block.new(b.reason, b.body, b.link)
+}
+
+/// Additive 256-bit pose mark: adding/subtracting one blocker's mark updates the
+/// revision in O(1) so an actor's own motion never changes its `navigationRevision`.
+@derive(Copy, Eq, Show)
+pub struct BlockerMark {
+    pub words: [u64; 4]
+}
+
+@deterministic
+pub fn BlockerMark.zero() -> BlockerMark {
+    BlockerMark { words: [0u64, 0u64, 0u64, 0u64] }
+}
+
+@deterministic
+priv fn u64_from_le_slice(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+        | (b[off + 4u64].to_u64() << 32u64)
+        | (b[off + 5u64].to_u64() << 40u64)
+        | (b[off + 6u64].to_u64() << 48u64)
+        | (b[off + 7u64].to_u64() << 56u64)
+}
+
+@deterministic
+pub fn BlockerMark.from_pose(id: str, at: [f32; 3], rot: [f32; 4]) -> BlockerMark {
+    let b = std.bytes.Bytes.with_capacity(28u64 + id.len())
+    for i in 0u64..3u64 { b.push_u32_le(std.f32.to_bits(at[i])) }
+    for i in 0u64..4u64 { b.push_u32_le(std.f32.to_bits(rot[i])) }
+    b.push_str(id)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let digest = pe_codec.digest_bytes(raw.view_of())
+    BlockerMark {
+        words: [
+            u64_from_le_slice(digest, 0u64),
+            u64_from_le_slice(digest, 8u64),
+            u64_from_le_slice(digest, 16u64),
+            u64_from_le_slice(digest, 24u64),
+        ]
+    }
+}
+
+@deterministic
+@overflow(wrap)
+pub fn BlockerMark.plus(a: BlockerMark, b: BlockerMark) -> BlockerMark {
+    BlockerMark {
+        words: [
+            a.words[0u64] + b.words[0u64],
+            a.words[1u64] + b.words[1u64],
+            a.words[2u64] + b.words[2u64],
+            a.words[3u64] + b.words[3u64],
+        ]
+    }
+}
+
+@deterministic
+@overflow(wrap)
+pub fn BlockerMark.minus(a: BlockerMark, b: BlockerMark) -> BlockerMark {
+    BlockerMark {
+        words: [
+            a.words[0u64] - b.words[0u64],
+            a.words[1u64] - b.words[1u64],
+            a.words[2u64] - b.words[2u64],
+            a.words[3u64] - b.words[3u64],
+        ]
+    }
+}
+
+/// What an actor sees of a mesh and of all bodies in its way: it is the same as long as none of them changes
+@derive(Copy, Eq, Show)
+pub struct Seen { head: [u8; 32], sum: BlockerMark }
+
+/// The text that scripts and tickets know it by
+@deterministic
+pub fn Seen.text(s: Seen, actor: Option<str>) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64 + 32u64)
+    b.push_bytes(s.head)
+    for i in 0u64..4u64 { b.push_u64_le(s.sum.words[i]) }
+    if actor is .Some(aid) { b.push_str(aid) }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    pe_codec.digest(raw.view_of())
+}
+
+/// A body that may be in the way of a walker
+@derive(Copy)
+struct LiveBody {
+    place: u32
+    layer: u32
+    mask: u32
+    /// Of its pose
+    mark: BlockerMark
+    /// Its box
+    box: NearBox
+}
+
+@deterministic @inline
+fn LiveBody.in_way(b: LiveBody, layer: u32, mask: u32) -> bool { (b.mask & layer) != 0u32 && (b.layer & mask) != 0u32 }
+
+/// All that anybody who walks on a mesh can meet in a tick, whatever the profile
+pub struct LiveBodies<X> {
+    /// Those that the mesh does not know, by their place
+    bodies: Vec<LiveBody>
+    index: X
+    /// The same and all that is fixed
+    whole: X
+}
+
+/// What stands in the way of everybody who walks with one profile, for one tick
+pub struct LiveShared<X> {
+    all: view LiveBodies<X>
+    /// How many of them are in the way, and the columns near them
+    pub count: u64
+    pub near_bits: Vec<u64>
+    /// What it is as a number: of all that is in the way
+    pub sum: Seen
+    layer: u32
+    mask: u32
+}
+
+@deterministic
+pub fn validate_static_bodies<B: WalkBodies>(mesh: NavMesh, physics: B) fails { NavError } {
+    // Its keeper repairs in the next tick what changed since the last
+    if mesh.kept { return }
+    // Both lists are in the order of their names
+    let at = 0u64
+    let n = physics.len()
+    for i in 0u64..mesh.fixed.len() {
+        if mesh.fixed.key_at(i) is .Some(id) && mesh.fixed.val_at_view(i) is .Some(pose_pair) {
+            while at < n && pe_codec.cmp_str_bytes(physics.name(at), id) is .Less { at += 1u64 }
+            let same = false
+            if at < n && physics.name(at) == id {
+                let b = physics.look(at)
+                same = b.enabled && b.at == pose_pair.0 && b.turn == pose_pair.1
+            }
+            if !same {
+                fail nav_err("static navigation input ${id} changed. Declare it in navigation.blockers or use a kinematic body")
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn str_in_slice(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn is_live_static_id(cfg: WalkConfig, id: str) -> bool {
+    if str_in_slice(cfg.blockers.view_of(), id) { return true }
+    for i in 0u64..cfg.links.len() {
+        if cfg.links[i].body is .Some(bid) {
+            if bid == id { return true }
+        }
+    }
+    false
+}
+
+/// Every body that a walker on `mesh` can meet, but the live ones that `skip` names by their place (an empty
+/// `skip` names none)
+@deterministic
+pub fn NavMesh.live_bodies<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mesh: NavMesh, _terrain: G, physics: B, skip: [bool]) -> LiveBodies<X> {
+    let layers = 0u32
+    let masks = 0u32
+    for i in 0u64..mesh.layers.len() {
+        if mesh.layers.val_at_view(i) is .Some(l) {
+            layers = layers | l.profile.layer
+            masks = masks | l.profile.mask
+        }
+    }
+    let bodies: Vec<LiveBody> = []
+    let places: Vec<u32> = []
+    let at = 0u64
+    for i in 0u64..physics.len() {
+        let b = physics.look(i)
+        if !b.enabled || b.sensor || (b.mask & layers) == 0u32 || (b.layer & masks) == 0u32 { continue }
+        if i < skip.len() && skip[i] { continue }
+        let id = physics.name(i)
+        let baked = if mesh.is_tiled {
+            (b.kind is .Static) && !is_live_static_id(mesh.config, id)
+        } else {
+            // Both lists are in the order of their names
+            while mesh.fixed.key_at(at) is .Some(k) && pe_codec.cmp_str_bytes(k, id) is .Less { at += 1u64 }
+            mesh.fixed.key_at(at) is .Some(k) && k == id
+        }
+        if baked { continue }
+        bodies.push(LiveBody { place: i.to_u32(), layer: b.layer, mask: b.mask, mark: BlockerMark.from_pose(id, b.at, b.turn), box: physics.bounds(i) })
+        places.push(i.to_u32())
+    }
+    LiveBodies { bodies: move bodies, index: physics.index(places), whole: physics.index_beside(places) }
+}
+
+/// Where the body at a place of the world is among these
+@deterministic
+fn LiveBodies.find<X>(l: LiveBodies<X>, place: u32) -> Option<view LiveBody> {
+    let lo = 0u64
+    let hi = l.bodies.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let at = l.bodies[mid].place
+        if at == place { return .Some(l.bodies[mid]) }
+        if at < place { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+@deterministic
+pub fn LiveShared.collect<X, B: WalkBodies>(mesh: NavMesh, physics: B, all: LiveBodies<X>, profile_name: str) -> LiveShared<X> fails { NavError } {
+    let layer = mesh.layer_view(profile_name)?
+    let profile = layer.profile
+    validate_static_bodies(mesh, physics)?
+    // Build spatial column near-bitset for live blockers
+    let grid = layer.grid
+    let total_cols = grid.count()
+    let nwords = (total_cols + 63u64) / 64u64
+    let near_bits = Vec.filled<u64>(nwords, 0u64)
+    let reach = 2.0f32 * profile.radius + profile.padding + pe_math.Vec2.from_array(grid.spacing).length() + 0.05f32
+    let count = 0u64
+    let sum = BlockerMark.zero()
+    for b in all.bodies {
+        if !b.in_way(profile.layer, profile.mask) { continue }
+        count += 1u64
+        sum = sum.plus(b.mark)
+        let NearBox { lo, hi } = b.box
+        let x0 = std.f32.floor((lo[0u64] - reach - grid.bounds[0u64]) / grid.spacing[0u64]).to_i64()
+        let x1 = std.f32.floor((hi[0u64] + reach - grid.bounds[0u64]) / grid.spacing[0u64]).to_i64()
+        let z0 = std.f32.floor((lo[2u64] - reach - grid.bounds[1u64]) / grid.spacing[1u64]).to_i64()
+        let z1 = std.f32.floor((hi[2u64] + reach - grid.bounds[1u64]) / grid.spacing[1u64]).to_i64()
+        let cx0 = (if x0 < 0i64 { 0i64 } else { x0 }).to_u64()
+        let cx1_end = (if x1 + 1i64 < 0i64 { 0i64 } else if x1 + 1i64 > grid.width.to_i64() { grid.width.to_i64() } else { x1 + 1i64 }).to_u64()
+        let cz0 = (if z0 < 0i64 { 0i64 } else { z0 }).to_u64()
+        let cz1_end = (if z1 + 1i64 < 0i64 { 0i64 } else if z1 + 1i64 > grid.height.to_i64() { grid.height.to_i64() } else { z1 + 1i64 }).to_u64()
+        for row in cz0..cz1_end {
+            for col in cx0..cx1_end {
+                let idx = row * grid.width + col
+                near_bits[idx / 64u64] = near_bits[idx / 64u64] | (1u64 << (idx % 64u64))
+            }
+        }
+    }
+    let hb = std.bytes.Bytes.with_capacity(mesh.revision.len() + profile_name.len() + 8u64)
+    hb.push_str("[\"")
+    hb.push_str(mesh.revision)
+    hb.push_str("\",\"")
+    hb.push_str(profile_name)
+    hb.push_str("\"]")
+    let hraw = std.bytes.Bytes.into_vec(move hb)
+    let head = pe_codec.digest_bytes(hraw.view_of())
+    LiveShared {
+        all
+        count
+        near_bits: move near_bits
+        sum: Seen { head, sum }
+        layer: profile.layer
+        mask: profile.mask
+    }
+}
+
+@deterministic
+pub fn LiveShared.is_near<X>(s: LiveShared<X>, column: u64) -> bool {
+    let w = column / 64u64
+    if w >= s.near_bits.len() { return true }
+    ((s.near_bits[w] >> (column % 64u64)) & 1u64) == 1u64
+}
+
+/// What one walker sees of it: everything but itself
+pub struct LiveView<G, X, B> {
+    shared: view LiveShared<X>
+    terrain: view G
+    physics: view B
+    /// Who asks; an agent under way says it by its `place` alone
+    pub actor: Option<str>
+    /// The walker itself in the list of the world, or `NO_PLACE`
+    place: u32
+    pub seen: Seen
+    /// Whether anything is in its way at all
+    pub live: bool
+}
+
+/// `actor` has passed `Profile.check_actor`
+@deterministic
+fn LiveShared.seen_by<G: Ground, X, B: WalkBodies>(s: LiveShared<X>, here: Lent<G, B>, actor: Option<str>) -> LiveView<G, X, B> {
+    let place = match actor { .Some(id) => match WalkBodies.find<B>(here.bodies, id) { .Some(p) => p.to_u32(), .None => NO_PLACE }, .None => NO_PLACE }
+    let v = s.seen_from(here, place)
+    v.actor = match actor { .Some(id) => .Some(id.clone()), .None => .None }
+    v
+}
+
+/// The same for the walker at `place`
+@deterministic
+fn LiveShared.seen_from<G: Ground, X, B: WalkBodies>(s: LiveShared<X>, here: Lent<G, B>, place: u32) -> LiveView<G, X, B> {
+    let v: LiveView<G, X, B> = LiveView { shared: s, terrain: here.ground, physics: here.bodies, actor: .None, place, seen: s.sum, live: s.count > 0u64 }
+    if s.all.find(place) is .Some(own) && own.in_way(s.layer, s.mask) {
+        v.seen.sum = s.sum.sum.minus(own.mark)
+        v.live = s.count > 1u64
+    }
+    v
+}
+
+@deterministic
+pub fn LiveView.revision<G, X, B>(v: LiveView<G, X, B>) -> str { v.seen.text(v.actor) }
+
+@deterministic
+fn LiveView.name<G, X, B: WalkBodies>(v: LiveView<G, X, B>) -> Option<str> {
+    if v.actor is .Some(a) { return .Some(a.clone()) }
+    if v.place == NO_PLACE { .None } else { .Some(WalkBodies.name<B>(v.physics, v.place.to_u64()).to_owned()) }
+}
+
+/// The bodies in the way now
+@inline
+fn LiveView.among<G, X, B>(v: LiveView<G, X, B>) -> Among<G, X, B> {
+    let a: Among<G, X, B> = Among { ground: v.terrain, bodies: v.physics, index: v.shared.all.index }
+    a
+}
+
+/// These and all that is fixed
+@inline
+fn LiveView.whole<G, X, B>(v: LiveView<G, X, B>) -> Among<G, X, B> {
+    let a: Among<G, X, B> = Among { ground: v.terrain, bodies: v.physics, index: v.shared.all.whole }
+    a
+}
+
+@deterministic
+fn LiveView.in_way<G, X, B: WalkBodies>(v: LiveView<G, X, B>, id: str) -> bool {
+    let .Some(place) = WalkBodies.find<B>(v.physics, id) else { return false }
+    v.shared.all.find(place.to_u32()) is .Some(b) && b.in_way(v.shared.layer, v.shared.mask)
+}
+
+/// For a question of one actor or of nobody: what `seen_by` needs, after the checks of the actor
+@deterministic
+pub fn LiveShared.alone<X, B: WalkBodies>(mesh: NavMesh, physics: B, all: LiveBodies<X>, profile_name: str, actor: Option<str>) -> LiveShared<X> fails { NavError } {
+    let layer = mesh.layer_view(profile_name)?
+    if actor is .Some(aid) {
+        let _ = layer.profile.check_actor(physics, aid)?
+    }
+    LiveShared.collect(mesh, physics, all, profile_name)?
+}
+
+@deterministic
+pub fn LiveView.blocked<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: LiveView<G, X, B>, layer: NavLayer, from: [f32; 3], to: [f32; 3], link: Option<NavLink>) -> Option<Block> {
+    if !v.live { return .None }
+    let near = v.among()
+    let .Some(h) = near.blocked(layer.profile, from, to, v.place) else { return .None }
+    let who = near.name(h.place)
+    let is_door = match link {
+        .Some(l) => match l.body {
+            .Some(bid) => (l.kind is .Door) && bid == who
+            .None => false
+        }
+        .None => false
+    }
+    let link_id: Option<str> = match link { .Some(l) => .Some(l.id.clone()), .None => .None }
+    .Some(Block { reason: if is_door { "doorClosed" } else { "obstacle" }, body: .Some(who), link: link_id })
+}
+
+@deterministic
+pub fn LiveView.wedged<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: LiveView<G, X, B>, layer: NavLayer, from: [f32; 3], to: [f32; 3]) -> bool {
+    let bare = layer.profile
+    bare.padding = 0.0f32
+    v.among().blocked(bare, from, to, v.place) is .Some(_)
+}
+
+@deterministic
+pub fn LiveView.straight<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: LiveView<G, X, B>, layer: NavLayer, a: [f32; 3], b: [f32; 3]) -> bool {
+    let sx = layer.grid.spacing[0u64]
+    let sz = layer.grid.spacing[1u64]
+    let .Some(here) = layer.pick(a) else { return false }
+    let n = pe_math.f32_max(std.f32.ceil(horiz_dist(a, b) / (0.45f32 * pe_math.f32_min(sx, sz))), 1.0f32).to_u64()
+    for i in 1u64..=n {
+        let q = point_lerp(a, b, i.to_f32() / n.to_f32())
+        let .Some(next) = layer.pick([q[0u64], layer.at(here)[1u64], q[2u64]]) else { return false }
+        if next != here {
+            let ok = false
+            let edges = layer.edges(here)
+            for ei in 0u64..edges.len() {
+                if edges[ei].to == next && edges[ei].link is .None { ok = true; break }
+            }
+            if !ok { return false }
+        }
+        here = next
+    }
+    if !(layer.pick(b) is .Some(end_c) && end_c == here) { return false }
+    let bare = layer.profile
+    bare.padding = 0.0f32
+    v.whole().blocked(bare, a, b, v.place) is .None
+}
+
+@deterministic
+pub fn LiveView.beside<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: LiveView<G, X, B>, layer: NavLayer, from: [f32; 3], to: [f32; 3]) -> Option<u32> {
+    let lean = 0.1f32
+    let grid = layer.grid
+    let sx = grid.spacing[0u64]
+    let sz = grid.spacing[1u64]
+    let min_s = pe_math.f32_min(sx, sz)
+    let way = horiz_dist(from, to)
+    let best_score = 0.0f32
+    let best_cell: u32 = 0u32
+    let found = false
+    let ring: i32 = 0i32
+    while ring <= LIVE_BESIDE_RINGS {
+        let near = pe_math.f32_max(ring.to_f32() - 1.0f32, 0.0f32) * min_s
+        if found && best_score <= near + lean * std.f32.abs(way - near) { break }
+        let i: i32 = -ring
+        while i <= ring {
+            let j: i32 = -ring
+            while j <= ring {
+                let ai = if i < 0i32 { -i } else { i }
+                let aj = if j < 0i32 { -j } else { j }
+                if (if ai > aj { ai } else { aj }) == ring {
+                    let probe: [f32; 3] = [to[0u64] + i.to_f32() * sx, to[1u64], to[2u64] + j.to_f32() * sz]
+                    if grid.column(probe) is .Some(col) {
+                        let cvec = layer.columns.at(col)
+                        for ci in 0u64..cvec.len() {
+                            let n = cvec[ci]
+                            let at = layer.at(n)
+                            let score = horiz_dist(to, at) + lean * horiz_dist(from, at) + std.f32.abs(at[1u64] - to[1u64])
+                            let better = !found || score < best_score || (score == best_score && n < best_cell)
+                            if better && v.blocked(layer, at, at, .None) is .None {
+                                found = true
+                                best_score = score
+                                best_cell = n
+                            }
+                        }
+                    }
+                }
+                j += 1i32
+            }
+            i += 1i32
+        }
+        ring += 1i32
+    }
+    if found { .Some(best_cell) } else { .None }
+}
+
+@deterministic
+pub fn LiveView.dock<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: LiveView<G, X, B>, layer: NavLayer, link: NavLink, at: [f32; 3], tolerance: f32) -> bool {
+    let near = v.among()
+    let .Some(hit) = near.support(layer.profile, at, tolerance, v.place) else { return false }
+    match link.body {
+        .Some(bid) => near.name(hit.place) == bid
+        .None => false
+    }
+}
+
+@deterministic
+pub fn LiveView.check_hop<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: LiveView<G, X, B>, layer: NavLayer, l: NavLink, a: [f32; 3], b: [f32; 3]) -> Option<Block> fails { NavError } {
+    if !v.live { return .None }
+    let course = HopCourse.new(layer.profile.traversal, l.kind, a, b)?
+    let pts = course.path()
+    for i in 1u64..pts.len() {
+        if v.blocked(layer, pts[i - 1u64], pts[i], .Some(l.clone_link())) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn LiveView.check_link<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    v: LiveView<G, X, B>,
+    mesh: NavMesh,
+    layer: NavLayer,
+    id: u16,
+) -> Option<Block> fails { NavError } {
+    let l = layer.link_at(mesh.config, id)
+    let pair = match layer.links.at(id.to_u64()) {
+        .Resolved { pair } => pair
+        .Failed { reason } => return .Some(Block.new(reason.clone(), .None, .Some(l.id.clone())))
+    }
+    let a = layer.at(pair[0u64])
+    let b = layer.at(pair[1u64])
+    if l.kind.hop() {
+        return v.check_hop(layer, l, a, b)?
+    }
+    if l.kind is .Platform {
+        let .Some(body_id) = l.body else {
+            return .Some(Block.new("platformDisabled", .None, .Some(l.id.clone())))
+        }
+        let body_enabled = WalkBodies.find<B>(v.physics, body_id) is .Some(place) && WalkBodies.look<B>(v.physics, place).enabled
+        if !body_enabled || !v.in_way(body_id) {
+            return .Some(Block.new("platformDisabled", .Some(body_id.clone()), .Some(l.id.clone())))
+        }
+        if l.ride is .Some(ride) {
+            if v.blocked(layer, a, ride.board, .Some(l.clone_link())) is .Some(hit) { return .Some(hit) }
+            return v.blocked(layer, ride.exit, b, .Some(l.clone_link()))
+        }
+        let n = pe_math.f32_clamp(std.f32.ceil(horiz_dist(a, b) / 0.18f32), 2.0f32, 192.0f32).to_u64()
+        let depth = pe_math.f32_max(layer.profile.step_height, 0.05f32) + 0.035f32
+        let mid = point_lerp(a, b, 0.5f32)
+        if !v.dock(layer, l, mid, depth) {
+            return .Some(Block.new("platformAway", .Some(body_id.clone()), .Some(l.id.clone())))
+        }
+        for i in 1u64..n {
+            let q = point_lerp(a, b, i.to_f32() / n.to_f32())
+            if v.dock(layer, l, q, depth) { continue }
+            if layer.pick(q) is .None {
+                return .Some(Block.new("platformGap", .Some(body_id.clone()), .Some(l.id.clone())))
+            }
+        }
+    }
+    v.blocked(layer, a, b, .Some(l))
+}
+
+@deterministic
+pub fn LiveView.check_edge<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    v: LiveView<G, X, B>,
+    mesh: NavMesh,
+    layer: NavLayer,
+    n: u32,
+    e: NavEdge,
+) -> Option<Block> fails { NavError } {
+    if e.link is .Some(lid) {
+        let link = layer.link_at(mesh.config, lid)
+        if link.kind.hop() {
+            return v.check_hop(layer, link, layer.at(n), layer.at(e.to))?
+        }
+        return v.check_link(mesh, layer, lid)?
+    }
+    if !v.live
+        || (layer.profile.medium.is_walk() && !v.shared.is_near(layer.column_of(n)))
+    {
+        return .None
+    }
+    if e.sides is .Some(sides) {
+        for si in 0u64..2u64 {
+            let pt = layer.at(sides[si])
+            if v.blocked(layer, pt, pt, .None) is .Some(hit) { return .Some(hit) }
+        }
+    }
+    v.check_passage(layer, layer.span_place(n), layer.span_place(e.to))
+}
+
+@deterministic
+priv fn LiveView.check_passage<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: LiveView<G, X, B>, layer: NavLayer, a: SpanPlace, b: SpanPlace) -> Option<Block> {
+    let p = layer.profile
+    let near = v.among()
+    let straight = v.blocked(layer, a.at, b.at, .None)
+    if !p.medium.is_walk() || !a.steps_to(b) { return straight }
+    let filter = p.filter(v.place)
+    let block = match straight {
+        .Some(bl) => bl
+        .None => {
+            let level = pe_math.f32_min(a.normal[1u64], b.normal[1u64]) >= 0.99999f32
+            let (_low, high, front) = step_tread(p, a.at, b.at)
+            let body = p.crown(if level { 0.0f32 } else { p.step_height })
+            match near.swept(body, filter, [front[0u64], high[1u64], front[2u64]], high) {
+                .Some(h) => Block { reason: "obstacle", body: .Some(near.name(h.place)), link: .None }
+                .None => return .None
+            }
+        }
+    }
+    if v.blocked(layer, b.at, b.at, .None) is .Some(_)
+        || near.swept(p.crown(-p.step_height), filter, a.at, b.at) is .Some(_)
+        || v.blocked(layer, a.at, a.at, .None) is .Some(_)
+    {
+        return .Some(block)
+    }
+    if v.whole().walk(p, v.place, [a.at, b.at]) { .None } else { .Some(block) }
+}

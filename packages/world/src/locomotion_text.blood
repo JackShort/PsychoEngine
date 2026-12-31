@@ -1,0 +1,713 @@
+/// Checks motions, reads and writes them as JSON, and makes the sample motions of the tests.
+namespace world
+
+// ============================================================================
+// 3. Validation (`locomotion.rs::validate_tracks`, `animation.rs::validate_motion`)
+// ============================================================================
+
+pub fn validate_gait_tracks(tracks: pe_codec.SortedMap<MotionClip>) -> Result<(), str> {
+    let common_rig: Option<GaitRig> = .None
+    let total: u64 = 0u64
+    let keys = tracks.keys_view()
+    for ci in 0u64..keys.len() {
+        let name = keys[ci]
+        let .Some(c) = tracks.val_at_view(ci) else { continue }
+        let .Some(track) = c.locomotion else { continue }
+        let r = track.rig
+        let n = track.samples.len()
+        let points = 1u64 + r.feet.len() + r.features.len()
+        total += n
+        let names = std.Set.new<str>()
+        let _ = names.insert(r.pelvis.clone())
+        let bad = total > MAX_MOTION_SAMPLES
+            || n < 2u64
+            || !std.f32.is_finite(c.seconds) || c.seconds < 0.01f32 || c.seconds > 1800.0f32
+            || (track.looping && (track.kind == .Start || track.kind == .Stop || track.kind == .Turn))
+            || (n - 1u64).to_f32() > c.seconds * 60.0f32 + 1.01f32
+            || (r.feet.len() < 1u64 || r.feet.len() > 16u64)
+            || points > 64u64
+            || !(track.follow_joint.len() == 0u64 || track.follow_joint.len() == r.feet.len())
+            || !loco_valid_name(r.pelvis)
+        if !bad {
+            if common_rig is .Some(old) && old != r { bad = true }
+        }
+        if !bad {
+            for fi in 0u64..track.follow_joint.len() {
+                if !loco_unit(track.follow_joint[fi]) { bad = true; break }
+            }
+        }
+        if !bad {
+            for fi in 0u64..r.features.len() {
+                if !loco_valid_name(r.features[fi]) || !names.insert(r.features[fi].clone()) {
+                    bad = true; break
+                }
+            }
+        }
+        if !bad {
+            for fi in 0u64..r.feet.len() {
+                let f = r.feet[fi]
+                let toe_bad = match f.toe {
+                    .Some(ts) => !loco_valid_name(ts) || ts == f.node
+                    .None => false
+                }
+                let up_v = pe_math.Vec3.from_array(f.up)
+                let fw_v = pe_math.Vec3.from_array(f.forward)
+                if !names.insert(f.node.clone())
+                    || !loco_valid_name(f.root) || !loco_valid_name(f.joint) || !loco_valid_name(f.node)
+                    || toe_bad
+                    || f.root == f.joint || f.joint == f.node || f.root == f.node
+                    || !loco_valid_point(f.sole) || !loco_valid_point(f.up) || !loco_valid_point(f.forward)
+                    || up_v.length_squared() < 1.0e-15f32
+                    || fw_v.length_squared() < 1.0e-12f32
+                    || !std.f32.is_finite(f.height) || f.height < 0.0f32 || f.height > 4.0f32
+                {
+                    bad = true; break
+                }
+            }
+        }
+        if !bad {
+            let fcnt = r.feet.len().to_u32()
+            for si in 0u64..n {
+                let s = track.samples[si]
+                if s.pose.len() != points || (s.contacts.to_u32() >> fcnt) != 0u32 {
+                    bad = true; break
+                }
+                for c_idx in 0u64..3u64 {
+                    let pv = s.path[c_idx].to_i64()
+                    let apv = if pv < 0i64 { -pv } else { pv }
+                    if apv > 100_000_000i64 { bad = true; break }
+                }
+                if bad { break }
+            }
+        }
+        if !bad && track.samples[0u64].path != [0i32; 3] { bad = true }
+        if bad {
+            return .Err("invalid locomotion samples, common rig or budget for ${name}")
+        }
+        if common_rig is .None {
+            common_rig = .Some(r.clone_rig())
+        }
+    }
+    .Ok(())
+}
+
+pub fn validate_motion(tracks: pe_codec.SortedMap<MotionClip>) -> Result<(), str> {
+    if tracks.len() > MAX_MOTION_CLIPS {
+        return .Err("at most ${MAX_MOTION_CLIPS} motion clips")
+    }
+    validate_gait_tracks(tracks)?
+    let total_root: u64 = 0u64
+    let keys = tracks.keys_view()
+    for ci in 0u64..keys.len() {
+        let key = keys[ci]
+        let .Some(track) = tracks.val_at_view(ci) else { continue }
+        let n = track.root.len()
+        total_root += n
+        let bad = !loco_valid_name(key)
+            || !std.f32.is_finite(track.seconds) || track.seconds < 0.0f32 || track.seconds > 86_400.0f32
+            || track.markers.len() > MAX_CLIP_MARKERS
+            || n == 1u64
+            || n > MAX_MOTION_ROOT_SAMPLES_PER_CLIP
+            || total_root > MAX_MOTION_ROOT_SAMPLES
+            || (n > 0u64 && (!(track.seconds > 0.0f32) || track.root[0u64] != [0.0f32; 3]))
+        if !bad {
+            for mi in 0u64..track.markers.len() {
+                let mk = track.markers[mi]
+                if !valid_id(mk.name) || !std.f32.is_finite(mk.time) || mk.time < 0.0f32 || mk.time > track.seconds {
+                    bad = true; break
+                }
+            }
+        }
+        if !bad {
+            for ri in 0u64..n {
+                if !loco_valid_point(track.root[ri]) { bad = true; break }
+            }
+        }
+        if bad {
+            return .Err("invalid motion metadata or sample budget for ${key}")
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// 4. JSON Parsing (`LocomotionRequest` & `assets.<id>.settings.motion`)
+// ============================================================================
+
+priv fn loco_req_f32(v: std.json.Value, what: str) -> Result<f32, str> {
+    if v.as_f64() is .Some(f) {
+        let f32v = f.to_f32()
+        if std.f32.is_finite(f32v) { return .Ok(f32v) }
+    }
+    if v.as_i64() is .Some(i) { return .Ok(i.to_f32()) }
+    .Err("invalid locomotion ${what}: expected finite number")
+}
+
+priv fn loco_req_u64(v: std.json.Value, what: str) -> Result<u64, str> {
+    if v.as_u64() is .Some(u) { return .Ok(u) }
+    if v.as_i64() is .Some(i) && i >= 0i64 { return .Ok(i.to_u64()) }
+    if v.as_f64() is .Some(f) && std.f64.is_finite(f) && f >= 0.0 && std.f64.trunc(f) == f {
+        return .Ok(f.to_u64())
+    }
+    .Err("invalid locomotion ${what}: expected integer")
+}
+
+priv fn loco_req_i64(v: std.json.Value, what: str) -> Result<i64, str> {
+    if v.as_i64() is .Some(i) { return .Ok(i) }
+    if v.as_u64() is .Some(u) { return .Ok(u.to_i64()) }
+    if v.as_f64() is .Some(f) && std.f64.is_finite(f) && std.f64.trunc(f) == f {
+        return .Ok(f.to_i64())
+    }
+    .Err("invalid locomotion ${what}: expected integer")
+}
+
+priv fn loco_req_f32_2(v: std.json.Value, what: str) -> Result<[f32; 2], str> {
+    let .List { items } = v else { return .Err("invalid locomotion ${what}: expected [x,z]") }
+    if items.len() != 2u64 { return .Err("invalid locomotion ${what}: expected 2 numbers") }
+    .Ok([loco_req_f32(items[0u64], what)?, loco_req_f32(items[1u64], what)?])
+}
+
+priv fn loco_req_f32_3(v: std.json.Value, what: str) -> Result<[f32; 3], str> {
+    let .List { items } = v else { return .Err("invalid locomotion ${what}: expected [x,y,z]") }
+    if items.len() != 3u64 { return .Err("invalid locomotion ${what}: expected 3 numbers") }
+    .Ok([
+        loco_req_f32(items[0u64], what)?,
+        loco_req_f32(items[1u64], what)?,
+        loco_req_f32(items[2u64], what)?,
+    ])
+}
+
+pub fn LocomotionRequest.from_json_value(v: std.json.Value) -> Result<LocomotionRequest, str> {
+    let q = LocomotionRequest.default()
+    if v is .Null { return .Ok(move q) }
+    let .Object { keys, values } = v else {
+        return .Err("invalid locomotion request: expected object")
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "enabled" {
+            let .Some(b) = val.as_bool() else { return .Err("invalid locomotion enabled") }
+            q.enabled = b
+        } else if k == "mode" {
+            let .Some(s) = val.as_str() else { return .Err("invalid locomotion mode") }
+            let .Some(m) = SearchMode.from_str(s) else { return .Err("invalid locomotion mode ${s}") }
+            q.mode = m
+        } else if k == "velocity" {
+            if val is .Null { q.velocity = .None } else { q.velocity = .Some(loco_req_f32_3(val, "velocity")?) }
+        } else if k == "facing" {
+            if val is .Null { q.facing = .None } else { q.facing = .Some(loco_req_f32_2(val, "facing")?) }
+        } else if k == "path" {
+            if val is .Null { q.path = .None } else {
+                let .List { items } = val else { return .Err("invalid locomotion path") }
+                if items.len() != 3u64 { return .Err("invalid locomotion path: expected 3 horizons") }
+                q.path = .Some([
+                    loco_req_f32_2(items[0u64], "path[0]")?,
+                    loco_req_f32_2(items[1u64], "path[1]")?,
+                    loco_req_f32_2(items[2u64], "path[2]")?,
+                ])
+            }
+        } else if k == "action" {
+            if val is .Null { q.action = .None } else {
+                let .Some(s) = val.as_str() else { return .Err("invalid locomotion action") }
+                q.action = .Some(move s)
+            }
+        } else if k == "normal" {
+            if val is .Null { q.normal = .None } else { q.normal = .Some(loco_req_f32_3(val, "normal")?) }
+        } else if k == "grounded" {
+            let .Some(b) = val.as_bool() else { return .Err("invalid locomotion grounded") }
+            q.grounded = b
+        } else if k == "plant" {
+            q.plant = loco_req_f32(val, "plant")?
+        } else if k == "toePlant" {
+            q.toe_plant = loco_req_f32(val, "toePlant")?
+        } else if k == "interval" {
+            let u = loco_req_u64(val, "interval")?
+            if u > 0xffff_ffffu64 { return .Err("invalid locomotion interval") }
+            q.interval = u.to_u32()
+        } else if k == "fade" {
+            q.fade = loco_req_f32(val, "fade")?
+        } else if k == "transitionMode" {
+            let .Some(s) = val.as_str() else { return .Err("invalid locomotion transitionMode") }
+            let .Some(tm) = TransitionMode.from_str(s) else { return .Err("invalid locomotion transitionMode ${s}") }
+            q.transition_mode = tm
+        } else if k == "minRate" {
+            q.min_rate = loco_req_f32(val, "minRate")?
+        } else if k == "maxRate" {
+            q.max_rate = loco_req_f32(val, "maxRate")?
+        } else if k == "stepHeight" {
+            q.step_height = loco_req_f32(val, "stepHeight")?
+        } else if k == "maxPin" {
+            q.max_pin = loco_req_f32(val, "maxPin")?
+        } else if k == "maxSlide" {
+            if val is .Null { q.max_slide = .None } else { q.max_slide = .Some(loco_req_f32(val, "maxSlide")?) }
+        } else if k == "maxDrop" {
+            q.max_drop = loco_req_f32(val, "maxDrop")?
+        } else if k == "slopeLimit" {
+            q.slope_limit = loco_req_f32(val, "slopeLimit")?
+        } else {
+            return .Err("invalid locomotion field '${k}'")
+        }
+    }
+    .Ok(move q)
+}
+
+priv fn parse_gait_foot(v: std.json.Value) -> Result<GaitFoot, str> {
+    let .Object { keys, values } = v else { return .Err("invalid locomotion foot") }
+    let root = ""; let joint = ""; let node = ""
+    let toe: Option<str> = .None
+    let sole = [0.0f32; 3]; let up = [0.0f32; 3]; let forward = [0.0f32; 3]
+    let height: f32 = 0.0f32
+    let has_root = false; let has_joint = false; let has_node = false
+    let has_sole = false; let has_up = false; let has_forward = false; let has_height = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "root" {
+            let .Some(s) = val.as_str() else { return .Err("invalid foot root") }
+            root = move s; has_root = true
+        } else if k == "joint" {
+            let .Some(s) = val.as_str() else { return .Err("invalid foot joint") }
+            joint = move s; has_joint = true
+        } else if k == "node" {
+            let .Some(s) = val.as_str() else { return .Err("invalid foot node") }
+            node = move s; has_node = true
+        } else if k == "toe" {
+            if !(val is .Null) {
+                let .Some(s) = val.as_str() else { return .Err("invalid foot toe") }
+                toe = .Some(move s)
+            }
+        } else if k == "sole" { sole = loco_req_f32_3(val, "foot.sole")?; has_sole = true }
+        else if k == "up" { up = loco_req_f32_3(val, "foot.up")?; has_up = true }
+        else if k == "forward" { forward = loco_req_f32_3(val, "foot.forward")?; has_forward = true }
+        else if k == "height" { height = loco_req_f32(val, "foot.height")?; has_height = true }
+        else { return .Err("unknown foot field '${k}'") }
+    }
+    if !(has_root && has_joint && has_node && has_sole && has_up && has_forward && has_height) {
+        return .Err("incomplete locomotion foot definition")
+    }
+    .Ok(GaitFoot { root, joint, node, toe, sole, up, forward, height })
+}
+
+priv fn parse_gait_rig(v: std.json.Value) -> Result<GaitRig, str> {
+    let .Object { keys, values } = v else { return .Err("invalid locomotion rig") }
+    let pelvis = ""
+    let has_pelvis = false
+    let feet = Vec.new<GaitFoot>()
+    let features = Vec.new<str>()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "pelvis" {
+            let .Some(s) = val.as_str() else { return .Err("invalid rig pelvis") }
+            pelvis = move s; has_pelvis = true
+        } else if k == "feet" {
+            let .List { items } = val else { return .Err("invalid rig feet") }
+            for fi in 0u64..items.len() { feet.push(parse_gait_foot(items[fi])?) }
+        } else if k == "features" {
+            let .List { items } = val else { return .Err("invalid rig features") }
+            for fi in 0u64..items.len() {
+                let .Some(s) = items[fi].as_str() else { return .Err("invalid rig feature") }
+                features.push(move s)
+            }
+        } else {
+            return .Err("unknown rig field '${k}'")
+        }
+    }
+    if !has_pelvis { return .Err("missing locomotion rig pelvis") }
+    .Ok(GaitRig { pelvis, feet: move feet, features: move features })
+}
+
+priv fn parse_gait_sample(v: std.json.Value) -> Result<GaitSample, str> {
+    let .Object { keys, values } = v else { return .Err("invalid gait sample") }
+    let path = [0i32; 3]
+    let pose = Vec.new<[i16; 3]>()
+    let contacts: u8 = 0u8
+    let has_path = false; let has_pose = false; let has_contacts = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "path" {
+            let .List { items } = val else { return .Err("invalid sample path") }
+            if items.len() != 3u64 { return .Err("invalid sample path") }
+            for c in 0u64..3u64 {
+                path[c] = loco_req_i64(items[c], "sample.path")?.to_i32()
+            }
+            has_path = true
+        } else if k == "pose" {
+            let .List { items } = val else { return .Err("invalid sample pose") }
+            for pi in 0u64..items.len() {
+                let .List { items: pt } = items[pi] else { return .Err("invalid sample pose point") }
+                if pt.len() != 3u64 { return .Err("invalid sample pose point") }
+                pose.push([
+                    loco_req_i64(pt[0u64], "pose.x")?.to_i16(),
+                    loco_req_i64(pt[1u64], "pose.y")?.to_i16(),
+                    loco_req_i64(pt[2u64], "pose.z")?.to_i16(),
+                ])
+            }
+            has_pose = true
+        } else if k == "contacts" {
+            let c = loco_req_u64(val, "sample.contacts")?
+            if c > 255u64 { return .Err("invalid sample contacts") }
+            contacts = c.to_u8()
+            has_contacts = true
+        } else {
+            return .Err("unknown sample field '${k}'")
+        }
+    }
+    if !(has_path && has_pose && has_contacts) { return .Err("incomplete gait sample") }
+    .Ok(GaitSample { path, pose: move pose, contacts })
+}
+
+priv fn parse_gait_track(v: std.json.Value) -> Result<GaitTrack, str> {
+    let .Object { keys, values } = v else { return .Err("invalid locomotion track") }
+    let kind: Option<Gait> = .None
+    let looping: Option<bool> = .None
+    let rig: Option<GaitRig> = .None
+    let follow_joint = Vec.new<f32>()
+    let samples = Vec.new<GaitSample>()
+    let has_samples = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "kind" {
+            let .Some(s) = val.as_str() else { return .Err("invalid track kind") }
+            kind = Gait.from_str(s)
+        } else if k == "looping" {
+            looping = val.as_bool()
+        } else if k == "rig" {
+            rig = .Some(parse_gait_rig(val)?)
+        } else if k == "followJoint" {
+            let .List { items } = val else { return .Err("invalid track followJoint") }
+            for fi in 0u64..items.len() { follow_joint.push(loco_req_f32(items[fi], "followJoint")?) }
+        } else if k == "samples" {
+            let .List { items } = val else { return .Err("invalid track samples") }
+            for si in 0u64..items.len() { samples.push(parse_gait_sample(items[si])?) }
+            has_samples = true
+        } else {
+            return .Err("unknown gait track field '${k}'")
+        }
+    }
+    let .Some(k_v) = kind else { return .Err("missing track kind") }
+    let .Some(l_v) = looping else { return .Err("missing track looping") }
+    let .Some(r_v) = move rig else { return .Err("missing track rig") }
+    if !has_samples { return .Err("missing track samples") }
+    .Ok(GaitTrack { kind: k_v, looping: l_v, rig: move r_v, follow_joint: move follow_joint, samples: move samples })
+}
+
+priv fn parse_motion_clip(v: std.json.Value) -> Result<MotionClip, str> {
+    let .Object { keys, values } = v else { return .Err("invalid motion clip entry") }
+    let seconds: f32 = 0.0f32
+    let has_seconds = false
+    let markers = Vec.new<ClipMarker>()
+    let root = Vec.new<[f32; 3]>()
+    let locomotion: Option<GaitTrack> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "seconds" {
+            seconds = loco_req_f32(val, "clip.seconds")?
+            has_seconds = true
+        } else if k == "markers" {
+            let .List { items } = val else { return .Err("invalid clip markers") }
+            for mi in 0u64..items.len() {
+                let .Object { keys: mk, values: mv } = items[mi] else { return .Err("invalid marker object") }
+                let mname = ""; let mtime: f32 = 0.0f32
+                let hn = false; let ht = false
+                for j in 0u64..mk.len() {
+                    if mk[j] == "name" {
+                        let .Some(s) = mv[j].as_str() else { return .Err("invalid marker name") }
+                        mname = move s; hn = true
+                    } else if mk[j] == "time" {
+                        mtime = loco_req_f32(mv[j], "marker.time")?; ht = true
+                    } else {
+                        return .Err("unknown marker field '${mk[j]}'")
+                    }
+                }
+                if !(hn && ht) { return .Err("marker needs name and time") }
+                markers.push(ClipMarker { name: mname, time: mtime })
+            }
+        } else if k == "root" {
+            let .List { items } = val else { return .Err("invalid clip root") }
+            for ri in 0u64..items.len() { root.push(loco_req_f32_3(items[ri], "root")?) }
+        } else if k == "locomotion" {
+            if !(val is .Null) {
+                locomotion = .Some(parse_gait_track(val)?)
+            }
+        } else {
+            return .Err("unknown motion clip field '${k}'")
+        }
+    }
+    if !has_seconds { return .Err("missing clip seconds") }
+    .Ok(MotionClip { seconds, markers: move markers, root: move root, locomotion: move locomotion })
+}
+
+pub fn parse_motion_map(v: std.json.Value) -> Result<pe_codec.SortedMap<MotionClip>, str> {
+    let out = pe_codec.SortedMap.new<MotionClip>()
+    if v is .Null { return .Ok(move out) }
+    let .Object { keys, values } = v else { return .Err("motion metadata must be an object") }
+    for i in 0u64..keys.len() {
+        let clip = parse_motion_clip(values[i])?
+        let _ = out.insert(keys[i].clone(), move clip)
+    }
+    .Ok(move out)
+}
+
+/// Extracts and parses `settings.motion` from an `Asset.settings` JSON string if present.
+pub fn parse_motion_from_settings_json(settings_json: str) -> Result<Option<pe_codec.SortedMap<MotionClip>>, str> {
+    if settings_json.trim().is_empty() { return .Ok(.None) }
+    let root = std.json.Value.parse(settings_json) catch { _ => return .Ok(.None) }
+    let .Some(mv) = root.get_view("motion") else { return .Ok(.None) }
+    if mv is .Null { return .Ok(.None) }
+    let tracks = parse_motion_map(mv.to_owned())?
+    validate_motion(tracks)?
+    .Ok(.Some(move tracks))
+}
+
+// ============================================================================
+// 5. Canonical JSON Serialization (Exact `origin/main` `serde_json` Parity)
+// ============================================================================
+
+priv fn push_f32_2(mut jb: JsonBuf, v: [f32; 2]) {
+    jb.push_byte(91u8)
+    jb.push_f32(v[0u64])
+    jb.push_byte(44u8)
+    jb.push_f32(v[1u64])
+    jb.push_byte(93u8)
+}
+
+priv fn push_gait_foot_json(mut jb: JsonBuf, f: GaitFoot) {
+    jb.push_raw("{\"root\":"); jb.push_str(f.root)
+    jb.push_raw(",\"joint\":"); jb.push_str(f.joint)
+    jb.push_raw(",\"node\":"); jb.push_str(f.node)
+    if f.toe is .Some(t) { jb.push_raw(",\"toe\":"); jb.push_str(t) }
+    jb.push_raw(",\"sole\":"); jb.push_f32_3(f.sole)
+    jb.push_raw(",\"up\":"); jb.push_f32_3(f.up)
+    jb.push_raw(",\"forward\":"); jb.push_f32_3(f.forward)
+    jb.push_raw(",\"height\":"); jb.push_f32(f.height)
+    jb.push_byte(125u8)
+}
+
+pub fn push_locomotion_request_json(mut jb: JsonBuf, q: LocomotionRequest) {
+    jb.push_raw("{\"enabled\":"); jb.push_bool(q.enabled)
+    jb.push_raw(",\"mode\":"); jb.push_str(q.mode.to_str())
+    if q.velocity is .Some(v) { jb.push_raw(",\"velocity\":"); jb.push_f32_3(v) }
+    if q.facing is .Some(v) { jb.push_raw(",\"facing\":"); push_f32_2(mut jb, v) }
+    if q.path is .Some(p) {
+        jb.push_raw(",\"path\":[")
+        push_f32_2(mut jb, p[0u64]); jb.push_byte(44u8)
+        push_f32_2(mut jb, p[1u64]); jb.push_byte(44u8)
+        push_f32_2(mut jb, p[2u64])
+        jb.push_byte(93u8)
+    }
+    if q.action is .Some(a) { jb.push_raw(",\"action\":"); jb.push_str(a) }
+    if q.normal is .Some(n) { jb.push_raw(",\"normal\":"); jb.push_f32_3(n) }
+    jb.push_raw(",\"grounded\":"); jb.push_bool(q.grounded)
+    jb.push_raw(",\"plant\":"); jb.push_f32(q.plant)
+    if q.toe_plant != 1.0f32 { jb.push_raw(",\"toePlant\":"); jb.push_f32(q.toe_plant) }
+    jb.push_raw(",\"interval\":"); jb.push_u32(q.interval)
+    jb.push_raw(",\"fade\":"); jb.push_f32(q.fade)
+    if q.transition_mode != .Blend {
+        jb.push_raw(",\"transitionMode\":"); jb.push_str(q.transition_mode.to_str())
+    }
+    jb.push_raw(",\"minRate\":"); jb.push_f32(q.min_rate)
+    jb.push_raw(",\"maxRate\":"); jb.push_f32(q.max_rate)
+    jb.push_raw(",\"stepHeight\":"); jb.push_f32(q.step_height)
+    jb.push_raw(",\"maxPin\":"); jb.push_f32(q.max_pin)
+    if q.max_slide is .Some(ms) { jb.push_raw(",\"maxSlide\":"); jb.push_f32(ms) }
+    jb.push_raw(",\"maxDrop\":"); jb.push_f32(q.max_drop)
+    jb.push_raw(",\"slopeLimit\":"); jb.push_f32(q.slope_limit)
+    jb.push_byte(125u8)
+}
+
+pub fn push_selection_json(mut jb: JsonBuf, s: Selection) {
+    jb.push_raw("{\"mode\":"); jb.push_str(s.mode.to_str())
+    if s.transition_mode != .Blend {
+        jb.push_raw(",\"transitionMode\":"); jb.push_str(s.transition_mode.to_str())
+    }
+    jb.push_raw(",\"clip\":"); jb.push_str(s.clip)
+    jb.push_raw(",\"kind\":"); jb.push_str(s.kind.to_str())
+    jb.push_raw(",\"frame\":"); jb.push_u64(s.frame)
+    jb.push_raw(",\"seconds\":"); jb.push_f32(s.seconds)
+    jb.push_raw(",\"rate\":"); jb.push_f32(s.rate)
+    jb.push_raw(",\"nominalSpeed\":"); jb.push_f32(s.nominal_speed)
+    jb.push_raw(",\"reason\":"); jb.push_str(s.reason)
+    jb.push_raw(",\"candidates\":"); jb.push_u64(s.candidates)
+    jb.push_raw(",\"contacts\":"); jb.push_u64(s.contacts.to_u64())
+    jb.push_raw(",\"jump\":"); jb.push_bool(s.jump)
+    jb.push_raw(",\"cost\":{\"pose\":"); jb.push_f32(s.cost.pose)
+    jb.push_raw(",\"speed\":"); jb.push_f32(s.cost.speed)
+    jb.push_raw(",\"contact\":"); jb.push_f32(s.cost.contact)
+    jb.push_raw(",\"trajectory\":"); jb.push_f32(s.cost.trajectory)
+    jb.push_raw(",\"facing\":"); jb.push_f32(s.cost.facing)
+    jb.push_raw(",\"transition\":"); jb.push_f32(s.cost.transition)
+    jb.push_raw(",\"total\":"); jb.push_f32(s.cost.total)
+    jb.push_raw("},\"positionRms\":"); jb.push_f32(s.position_rms)
+    jb.push_raw(",\"velocityRms\":"); jb.push_f32(s.velocity_rms)
+    jb.push_raw(",\"changedContacts\":"); jb.push_u32(s.changed_contacts)
+    jb.push_byte(125u8)
+}
+
+pub fn push_plant_json(mut jb: JsonBuf, p: Plant) {
+    jb.push_raw("{\"foot\":"); push_gait_foot_json(mut jb, p.foot)
+    jb.push_raw(",\"contact\":"); jb.push_bool(p.contact)
+    jb.push_raw(",\"since\":"); jb.push_u32(p.since)
+    jb.push_raw(",\"weight\":"); jb.push_f32(p.weight)
+    jb.push_raw(",\"support\":"); jb.push_str(p.support)
+    jb.push_raw(",\"origin\":"); jb.push_f32_3(p.origin)
+    jb.push_raw(",\"rotation\":"); jb.push_f32_4(p.rotation)
+    jb.push_raw(",\"local\":"); jb.push_f32_3(p.local)
+    jb.push_raw(",\"normal\":"); jb.push_f32_3(p.normal)
+    jb.push_raw(",\"raw\":"); jb.push_f32_3(p.raw)
+    jb.push_raw(",\"rawDrift\":"); jb.push_f32(p.raw_drift)
+    jb.push_raw(",\"anchor\":"); jb.push_f32_3(p.anchor)
+    jb.push_raw(",\"target\":"); jb.push_f32_3(p.target)
+    jb.push_raw(",\"bend\":"); jb.push_f32_3(p.bend)
+    if p.follow_joint != 0.0f32 {
+        jb.push_raw(",\"followJoint\":"); jb.push_f32(p.follow_joint)
+    }
+    if p.landed is .Some(ld) {
+        jb.push_raw(",\"landed\":"); jb.push_u32(ld)
+    }
+    if p.settle is .Some(st) {
+        jb.push_raw(",\"settle\":{\"offset\":"); jb.push_f32_3(st.offset)
+        jb.push_raw(",\"normal\":"); jb.push_f32_3(st.normal)
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+}
+
+pub fn push_locomotion_json(mut jb: JsonBuf, l: Locomotion) {
+    jb.push_raw("{\"request\":"); push_locomotion_request_json(mut jb, l.request)
+    if l.decision is .Some(d) {
+        jb.push_raw(",\"decision\":"); push_selection_json(mut jb, d)
+    }
+    jb.push_raw(",\"tick\":"); jb.push_u32(l.tick)
+    jb.push_raw(",\"jumped\":"); jb.push_bool(l.jumped)
+    jb.push_raw(",\"looping\":"); jb.push_bool(l.looping)
+    jb.push_raw(",\"previousLooping\":"); jb.push_bool(l.previous_looping)
+    jb.push_raw(",\"pelvis\":"); jb.push_str(l.pelvis)
+    jb.push_raw(",\"forward\":"); jb.push_f32_3(l.forward)
+    jb.push_raw(",\"scale\":"); jb.push_f32(l.scale)
+    if !l.feet.is_empty() {
+        jb.push_raw(",\"feet\":[")
+        for i in 0u64..l.feet.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_plant_json(mut jb, l.feet[i])
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_raw(",\"velocity\":"); jb.push_f32_3(l.velocity)
+    jb.push_byte(125u8)
+}
+
+// ============================================================================
+// 9. Unit Tests (`origin/main:crates/world/src/visual/locomotion_tests.rs` +
+//    End-to-End Moving/Tilted Deck Parity matching `tests/plugins/model_locomotion.py`)
+// ============================================================================
+
+priv fn test_sample_rig() -> GaitRig {
+    let left = GaitFoot {
+        root: "thigh_l", joint: "calf_l", node: "foot_l", toe: .Some("toe_l")
+        sole: [0.0f32, -0.08f32, 0.0f32], up: [0.0f32, 1.0f32, 0.0f32]
+        forward: [0.0f32, 0.0f32, 1.0f32], height: 0.08f32
+    }
+    let right = GaitFoot {
+        root: "thigh_r", joint: "calf_r", node: "foot_r", toe: .Some("toe_r")
+        sole: [0.0f32, -0.08f32, 0.0f32], up: [0.0f32, 1.0f32, 0.0f32]
+        forward: [0.0f32, 0.0f32, 1.0f32], height: 0.08f32
+    }
+    GaitRig { pelvis: "hips", feet: [move left, move right], features: ["head"] }
+}
+
+priv fn test_synthetic_track(kind: Gait, speed: f32, seconds: f32, frames: u64) -> MotionClip {
+    let rig = test_sample_rig()
+    let samples = Vec.with_capacity<GaitSample>(frames + 1u64)
+    let step = seconds / frames.to_f32()
+    for i in 0u64..(frames + 1u64) {
+        let t = i.to_f32() * step
+        let ph = (i.to_f32() / frames.to_f32()) * LOCO_TAU
+        let z_mm = std.f32.round(speed * t * 1000.0f32).to_i32()
+        let swing = if speed > 0.01f32 { std.f32.sin(ph) * 280.0f32 } else { 0.0f32 }
+        let lift_l = if speed > 0.01f32 { pe_math.f32_max(0.0f32, std.f32.cos(ph)) * 120.0f32 } else { 0.0f32 }
+        let lift_r = if speed > 0.01f32 { pe_math.f32_max(0.0f32, -std.f32.cos(ph)) * 120.0f32 } else { 0.0f32 }
+        let c_l: u8 = if lift_l <= 15.0f32 { 1u8 } else { 0u8 }
+        let c_r: u8 = if lift_r <= 15.0f32 { 2u8 } else { 0u8 }
+        samples.push(GaitSample {
+            path: [0i32, z_mm, 0i32]
+            pose: [
+                [0i16, 950i16, 0i16],
+                [-120i16, std.f32.round(lift_l).to_i16(), std.f32.round(swing).to_i16()],
+                [120i16, std.f32.round(lift_r).to_i16(), std.f32.round(-swing).to_i16()],
+                [0i16, 1650i16, 0i16],
+            ]
+            contacts: c_l | c_r
+        })
+    }
+    MotionClip {
+        seconds
+        markers: []
+        root: []
+        locomotion: .Some(GaitTrack {
+            kind
+            looping: kind.loops()
+            rig: move rig
+            follow_joint: []
+            samples: move samples
+        })
+    }
+}
+
+fn test_motion_db() -> pe_codec.SortedMap<MotionClip> {
+    let db = pe_codec.SortedMap.new<MotionClip>()
+    let _ = db.insert("idle", test_synthetic_track(.Idle, 0.0f32, 1.0f32, 30u64))
+    let _ = db.insert("walk", test_synthetic_track(.Cycle, 1.5f32, 1.0f32, 30u64))
+    let _ = db.insert("run", test_synthetic_track(.Cycle, 4.2f32, 0.7f32, 21u64))
+    db
+}
+
+fn test_motion_settings_json(db: pe_codec.SortedMap<MotionClip>) -> str {
+    let jb = JsonBuf.with_capacity(4096u64)
+    jb.push_raw("{\"motion\":{")
+    let ks = db.keys_view()
+    for ci in 0u64..ks.len() {
+        if ci > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(ks[ci])
+        let .Some(mc) = db.val_at_view(ci) else { continue }
+        jb.push_raw("{\"seconds\":"); jb.push_f32(mc.seconds)
+        if mc.locomotion is .Some(tr) {
+            jb.push_raw(",\"locomotion\":{\"kind\":"); jb.push_str(tr.kind.to_str())
+            jb.push_raw(",\"looping\":"); jb.push_bool(tr.looping)
+            jb.push_raw(",\"rig\":{\"pelvis\":"); jb.push_str(tr.rig.pelvis)
+            jb.push_raw(",\"feet\":[")
+            for fi in 0u64..tr.rig.feet.len() {
+                if fi > 0u64 { jb.push_byte(44u8) }
+                push_gait_foot_json(mut jb, tr.rig.feet[fi])
+            }
+            jb.push_raw("],\"features\":[")
+            for fi in 0u64..tr.rig.features.len() {
+                if fi > 0u64 { jb.push_byte(44u8) }
+                jb.push_str(tr.rig.features[fi])
+            }
+            jb.push_raw("]},\"samples\":[")
+            for si in 0u64..tr.samples.len() {
+                if si > 0u64 { jb.push_byte(44u8) }
+                let s = tr.samples[si]
+                jb.push_raw("{\"path\":[")
+                jb.push_i64(s.path[0u64].to_i64()); jb.push_byte(44u8)
+                jb.push_i64(s.path[1u64].to_i64()); jb.push_byte(44u8)
+                jb.push_i64(s.path[2u64].to_i64())
+                jb.push_raw("],\"pose\":[")
+                for pi in 0u64..s.pose.len() {
+                    if pi > 0u64 { jb.push_byte(44u8) }
+                    jb.push_byte(91u8)
+                    jb.push_i64(s.pose[pi][0u64].to_i64()); jb.push_byte(44u8)
+                    jb.push_i64(s.pose[pi][1u64].to_i64()); jb.push_byte(44u8)
+                    jb.push_i64(s.pose[pi][2u64].to_i64())
+                    jb.push_byte(93u8)
+                }
+                jb.push_raw("],\"contacts\":"); jb.push_u64(s.contacts.to_u64())
+                jb.push_byte(125u8)
+            }
+            jb.push_raw("]}")
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("}}")
+    jb.into_str()
+}

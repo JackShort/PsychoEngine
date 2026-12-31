@@ -1,0 +1,448 @@
+/// The graphics settings of a player: read, stored, listed and compiled.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Scalability Settings (`crates/render/src/scalability.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ScalabilityLevel { Auto, Low, Medium, High }
+
+pub fn ScalabilityLevel.parse(s: str) -> Option<ScalabilityLevel> {
+    match s {
+        "auto"   => .Some(.Auto)
+        "low"    => .Some(.Low)
+        "medium" => .Some(.Medium)
+        "high"   => .Some(.High)
+        _        => .None
+    }
+}
+
+pub fn ScalabilityLevel.name(l: ScalabilityLevel) -> str {
+    match l { .Auto => "auto", .Low => "low", .Medium => "medium", .High => "high" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AoLevel { Auto, Off, Low, High }
+
+pub fn AoLevel.parse(s: str) -> Option<AoLevel> {
+    match s {
+        "auto" => .Some(.Auto)
+        "off"  => .Some(.Off)
+        "low"  => .Some(.Low)
+        "high" => .Some(.High)
+        _      => .None
+    }
+}
+
+pub fn AoLevel.name(a: AoLevel) -> str {
+    match a { .Auto => "auto", .Off => "off", .Low => "low", .High => "high" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScalabilityToggle { Auto, Off, On }
+
+pub fn ScalabilityToggle.parse(s: str) -> Option<ScalabilityToggle> {
+    match s {
+        "auto" => .Some(.Auto)
+        "off"  => .Some(.Off)
+        "on"   => .Some(.On)
+        _      => .None
+    }
+}
+
+pub fn ScalabilityToggle.name(t: ScalabilityToggle) -> str {
+    match t { .Auto => "auto", .Off => "off", .On => "on" }
+}
+
+pub fn ScalabilityToggle.as_bool(t: ScalabilityToggle) -> Option<bool> {
+    match t { .Auto => .None, .Off => .Some(false), .On => .Some(true) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VsyncMode { On, Adaptive, Off }
+
+@derive(Copy, Eq, Show)
+pub struct GraphicsSettings {
+    pub quality: Option<QualityTier> = .None
+    pub shadows: ScalabilityLevel = .Auto
+    pub reflections: ScalabilityLevel = .Auto
+    pub ao: AoLevel = .Auto
+    pub geometry_lod: ScalabilityLevel = .Auto
+    pub surface_detail: ScalabilityLevel = .Auto
+    pub post_process: ScalabilityLevel = .Auto
+    pub bloom: ScalabilityToggle = .Auto
+    pub motion_blur: ScalabilityToggle = .Auto
+    pub depth_of_field: ScalabilityToggle = .Auto
+    pub outer_sun_cascade: ScalabilityToggle = .Auto
+    pub distant_caster_lod: ScalabilityToggle = .Auto
+    pub extended_light_grid: ScalabilityToggle = .Auto
+    pub tsr_sharpening: ScalabilityToggle = .Auto
+    pub soft_shadows: ScalabilityToggle = .Auto
+    pub vis_buffer: ScalabilityToggle = .Auto
+    pub anti_aliasing: AntiAliasing = .Tsr
+    pub vsync: VsyncMode = .On
+}
+
+pub fn GraphicsSettings.default() -> GraphicsSettings {
+    GraphicsSettings {}
+}
+
+pub fn GraphicsSettings.is_auto(g: GraphicsSettings) -> bool {
+    g == GraphicsSettings.default()
+}
+
+pub fn GraphicsSettings.reset(mut g: GraphicsSettings) {
+    g = GraphicsSettings.default()
+}
+
+priv fn gs_parse_level(name: str, v: std.json.Value) -> Result<ScalabilityLevel, str> {
+    let .Some(s) = v.as_str() else { return .Err("Expected ${name} to be auto, low, medium or high") }
+    match ScalabilityLevel.parse(s) {
+        .Some(lv) => .Ok(lv)
+        .None => .Err("Expected ${name} to be auto, low, medium or high")
+    }
+}
+
+priv fn gs_parse_ao(v: std.json.Value) -> Result<AoLevel, str> {
+    let .Some(s) = v.as_str() else { return .Err("Expected ambientOcclusion to be auto, off, low or high") }
+    match AoLevel.parse(s) {
+        .Some(lv) => .Ok(lv)
+        .None => .Err("Expected ambientOcclusion to be auto, off, low or high")
+    }
+}
+
+priv fn gs_parse_toggle(name: str, v: std.json.Value) -> Result<ScalabilityToggle, str> {
+    match v {
+        .Bool { value } => .Ok(if value { .On } else { .Off })
+        .Str { value } => match ScalabilityToggle.parse(value) {
+            .Some(t) => .Ok(t)
+            .None => .Err("Expected ${name} to be auto, off or on")
+        }
+        _ => .Err("Expected ${name} to be auto, off or on")
+    }
+}
+
+/// Applies a JSON graphics patch atomically matching `scalability.rs::GraphicsSettings::apply_patch`.
+pub fn GraphicsSettings.apply_patch(mut g: GraphicsSettings, patch: std.json.Value) -> Result<(), str> {
+    let .Object { keys, values } = patch else { return .Err("Expected a graphics settings object") }
+    let next = g
+    for i in 0u64..keys.len() {
+        if keys[i] == "reset" {
+            let .Some(flag) = values[i].as_bool() else { return .Err("Expected boolean for graphics.reset") }
+            if flag { next.reset() }
+        }
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let v = values[i]
+        match k {
+            "reset" => {}
+            "shadows" => next.shadows = gs_parse_level("shadows", v)?
+            "ambientOcclusion" => next.ao = gs_parse_ao(v)?
+            "reflections" => next.reflections = gs_parse_level("reflections", v)?
+            "geometry" => next.geometry_lod = gs_parse_level("geometry", v)?
+            "surfaceDetail" => next.surface_detail = gs_parse_level("surfaceDetail", v)?
+            "postProcess" => next.post_process = gs_parse_level("postProcess", v)?
+            "bloom" => next.bloom = gs_parse_toggle("bloom", v)?
+            "motionBlur" => next.motion_blur = gs_parse_toggle("motionBlur", v)?
+            "depthOfField" => next.depth_of_field = gs_parse_toggle("depthOfField", v)?
+            "outerSunCascade" => next.outer_sun_cascade = gs_parse_toggle("outerSunCascade", v)?
+            "distantCasterLod" => next.distant_caster_lod = gs_parse_toggle("distantCasterLod", v)?
+            "extendedLightGrid" => next.extended_light_grid = gs_parse_toggle("extendedLightGrid", v)?
+            "tsrSharpening" => next.tsr_sharpening = gs_parse_toggle("tsrSharpening", v)?
+            other => return .Err("Unknown graphics setting ${other}")
+        }
+    }
+    g = next
+    .Ok(())
+}
+
+/// Leniently loads persisted settings JSON matching `scalability.rs::GraphicsSettings::from_stored`.
+pub fn GraphicsSettings.from_stored(text: str) -> GraphicsSettings {
+    GraphicsSettings.default().load_stored(text)
+}
+
+/// Overlay individually valid stored fields without clearing other selections.
+pub fn GraphicsSettings.load_stored(g: GraphicsSettings, text: str) -> GraphicsSettings {
+    let out = g
+    let .Ok(v) = try std.json.Value.parse(text) else { return out }
+    if !(v is .Object { .. }) { return out }
+    if v.get_view("shadows") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityLevel.parse(s) is .Some(lv) { out.shadows = lv } } }
+    if v.get_view("ambientOcclusion") is .Some(x) { if x.as_str() is .Some(s) { if AoLevel.parse(s) is .Some(lv) { out.ao = lv } } }
+    if v.get_view("reflections") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityLevel.parse(s) is .Some(lv) { out.reflections = lv } } }
+    if v.get_view("geometry") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityLevel.parse(s) is .Some(lv) { out.geometry_lod = lv } } }
+    if v.get_view("surfaceDetail") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityLevel.parse(s) is .Some(lv) { out.surface_detail = lv } } }
+    if v.get_view("postProcess") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityLevel.parse(s) is .Some(lv) { out.post_process = lv } } }
+    if v.get_view("bloom") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityToggle.parse(s) is .Some(t) { out.bloom = t } } }
+    if v.get_view("motionBlur") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityToggle.parse(s) is .Some(t) { out.motion_blur = t } } }
+    if v.get_view("depthOfField") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityToggle.parse(s) is .Some(t) { out.depth_of_field = t } } }
+    if v.get_view("outerSunCascade") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityToggle.parse(s) is .Some(t) { out.outer_sun_cascade = t } } }
+    if v.get_view("distantCasterLod") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityToggle.parse(s) is .Some(t) { out.distant_caster_lod = t } } }
+    if v.get_view("extendedLightGrid") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityToggle.parse(s) is .Some(t) { out.extended_light_grid = t } } }
+    if v.get_view("tsrSharpening") is .Some(x) { if x.as_str() is .Some(s) { if ScalabilityToggle.parse(s) is .Some(t) { out.tsr_sharpening = t } } }
+    out
+}
+
+/// Serializes non-auto settings matching `scalability.rs::GraphicsSettings::to_stored`.
+pub fn GraphicsSettings.to_stored(g: GraphicsSettings) -> Option<str> {
+    if g.is_auto() { return .None }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if g.shadows != .Auto { w.field_str("shadows", g.shadows.name()) }
+    if g.ao != .Auto { w.field_str("ambientOcclusion", g.ao.name()) }
+    if g.reflections != .Auto { w.field_str("reflections", g.reflections.name()) }
+    if g.geometry_lod != .Auto { w.field_str("geometry", g.geometry_lod.name()) }
+    if g.surface_detail != .Auto { w.field_str("surfaceDetail", g.surface_detail.name()) }
+    if g.post_process != .Auto { w.field_str("postProcess", g.post_process.name()) }
+    if g.bloom != .Auto { w.field_str("bloom", g.bloom.name()) }
+    if g.motion_blur != .Auto { w.field_str("motionBlur", g.motion_blur.name()) }
+    if g.depth_of_field != .Auto { w.field_str("depthOfField", g.depth_of_field.name()) }
+    if g.outer_sun_cascade != .Auto { w.field_str("outerSunCascade", g.outer_sun_cascade.name()) }
+    if g.distant_caster_lod != .Auto { w.field_str("distantCasterLod", g.distant_caster_lod.name()) }
+    if g.extended_light_grid != .Auto { w.field_str("extendedLightGrid", g.extended_light_grid.name()) }
+    if g.tsr_sharpening != .Auto { w.field_str("tsrSharpening", g.tsr_sharpening.name()) }
+    w.end_object()
+    .Some(w.finish())
+}
+
+pub fn GraphicsSettings.model_json(g: GraphicsSettings) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("shadows", g.shadows.name())
+    w.field_str("ambientOcclusion", g.ao.name())
+    w.field_str("reflections", g.reflections.name())
+    w.field_str("geometry", g.geometry_lod.name())
+    w.field_str("surfaceDetail", g.surface_detail.name())
+    w.field_str("postProcess", g.post_process.name())
+    w.field_str("bloom", g.bloom.name())
+    w.field_str("motionBlur", g.motion_blur.name())
+    w.field_str("depthOfField", g.depth_of_field.name())
+    w.field_str("outerSunCascade", g.outer_sun_cascade.name())
+    w.field_str("distantCasterLod", g.distant_caster_lod.name())
+    w.field_str("extendedLightGrid", g.extended_light_grid.name())
+    w.field_str("tsrSharpening", g.tsr_sharpening.name())
+    w.field_bool("customized", !g.is_auto())
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_str_choices(mut w: std.json.Writer, key: str, choices: [str]) {
+    w.key(key)
+    w.begin_array()
+    for i in 0u64..choices.len() { w.str(choices[i]) }
+    w.end_array()
+}
+
+pub fn GraphicsSettings.options_json() -> str {
+    let lvls: [str; 4] = ["auto", "low", "medium", "high"]
+    let aos: [str; 4] = ["auto", "off", "low", "high"]
+    let togs: [str; 3] = ["auto", "off", "on"]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_str_choices(mut w, "shadows", lvls)
+    write_str_choices(mut w, "ambientOcclusion", aos)
+    write_str_choices(mut w, "reflections", lvls)
+    write_str_choices(mut w, "geometry", lvls)
+    write_str_choices(mut w, "surfaceDetail", lvls)
+    write_str_choices(mut w, "postProcess", lvls)
+    write_str_choices(mut w, "bloom", togs)
+    write_str_choices(mut w, "motionBlur", togs)
+    write_str_choices(mut w, "depthOfField", togs)
+    write_str_choices(mut w, "outerSunCascade", togs)
+    write_str_choices(mut w, "distantCasterLod", togs)
+    write_str_choices(mut w, "extendedLightGrid", togs)
+    write_str_choices(mut w, "tsrSharpening", togs)
+    w.end_object()
+    w.finish()
+}
+
+priv fn gs_put_bool(mut entries: Vec<(str, str)>, k: str, b: bool) {
+    entries.push((k.clone(), if b { "true" } else { "false" }))
+}
+
+priv fn gs_put_str(mut entries: Vec<(str, str)>, k: str, s: str) {
+    entries.push((k.clone(), "\"${s}\""))
+}
+
+/// Compiles explicit shading overrides JSON matching `scalability.rs::GraphicsSettings::compile`.
+pub fn GraphicsSettings.compile_shading_json(g: GraphicsSettings) -> Option<str> {
+    g.compile_shading_with_relief(.None)
+}
+
+/// Whether these settings can ask for rays that hit triangles. Only then does a scene need the copy
+/// of its triangles that they are traced in, which takes tens of megabytes and time to build.
+pub fn GraphicsSettings.wants_traces(g: GraphicsSettings) -> bool { g.reflections == .Auto || g.reflections == .High }
+
+/// Keep automatic relief only for groups the player left on automatic.
+/// Explicit toggles are written last and win over preset values.
+pub fn GraphicsSettings.compile_shading_with_relief(g: GraphicsSettings, relief: Option<std.json.Value>) -> Option<str> {
+    let entries: Vec<(str, str)> = []
+    if relief is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let allow = match keys[i] {
+                "meshTracing" | "glossyPass" | "refraction" => g.reflections == .Auto
+                "sunDetail" | "softShadows" | "localSoftShadows" | "shadowCascades" | "localShadowMaps" => g.shadows == .Auto
+                "ambientOcclusion" | "ambientOcclusionQuality" => g.ao == .Auto
+                _ => true
+            }
+            if allow { entries.push((keys[i].clone(), values[i].encode())) }
+        }
+    }
+    match g.shadows {
+        .Low => {
+            gs_put_bool(mut entries, "shadowCascades", false)
+            gs_put_bool(mut entries, "sunDetail", false)
+            gs_put_bool(mut entries, "softShadows", false)
+            gs_put_bool(mut entries, "localSoftShadows", false)
+            gs_put_bool(mut entries, "localShadowMaps", false)
+        }
+        .Medium => {
+            gs_put_bool(mut entries, "shadowCascades", true)
+            gs_put_bool(mut entries, "sunDetail", false)
+            gs_put_bool(mut entries, "softShadows", false)
+            gs_put_bool(mut entries, "localSoftShadows", false)
+            gs_put_bool(mut entries, "localShadowMaps", true)
+        }
+        .High => {
+            gs_put_bool(mut entries, "shadowCascades", true)
+            gs_put_bool(mut entries, "sunDetail", true)
+            gs_put_bool(mut entries, "softShadows", true)
+            gs_put_bool(mut entries, "localSoftShadows", true)
+            gs_put_bool(mut entries, "localShadowMaps", true)
+        }
+        .Auto => {}
+    }
+    match g.ao {
+        .Off => gs_put_bool(mut entries, "ambientOcclusion", false)
+        .Low => {
+            gs_put_bool(mut entries, "ambientOcclusion", true)
+            gs_put_str(mut entries, "ambientOcclusionQuality", "low")
+        }
+        .High => {
+            gs_put_bool(mut entries, "ambientOcclusion", true)
+            gs_put_str(mut entries, "ambientOcclusionQuality", "high")
+        }
+        .Auto => {}
+    }
+    match g.reflections {
+        .Low => {
+            gs_put_bool(mut entries, "meshTracing", false)
+            gs_put_bool(mut entries, "refraction", false)
+        }
+        .Medium => {
+            gs_put_bool(mut entries, "meshTracing", false)
+            gs_put_bool(mut entries, "refraction", true)
+        }
+        .High => {
+            gs_put_bool(mut entries, "meshTracing", true)
+            gs_put_bool(mut entries, "glossyPass", true)
+            gs_put_bool(mut entries, "refraction", true)
+        }
+        .Auto => {}
+    }
+    if g.surface_detail != .Auto {
+        for key in ["parallax", "strands", "wrinkles"] {
+            gs_put_bool(mut entries, key, g.surface_detail == .High)
+        }
+        for key in ["decals", "decalMaps", "subsurface", "layerBlend", "anisotropy"] {
+            gs_put_bool(mut entries, key, g.surface_detail != .Low)
+        }
+    }
+    match g.post_process {
+        .Low => {
+            gs_put_bool(mut entries, "bloom", false)
+            gs_put_bool(mut entries, "motionBlur", false)
+            gs_put_bool(mut entries, "depthOfField", false)
+            gs_put_bool(mut entries, "tsrSharpening", false)
+        }
+        .Medium => {
+            gs_put_bool(mut entries, "bloom", true)
+            gs_put_bool(mut entries, "motionBlur", false)
+            gs_put_bool(mut entries, "depthOfField", false)
+            gs_put_bool(mut entries, "tsrSharpening", true)
+        }
+        .High => {
+            gs_put_bool(mut entries, "bloom", true)
+            gs_put_bool(mut entries, "motionBlur", true)
+            gs_put_bool(mut entries, "depthOfField", true)
+            gs_put_bool(mut entries, "tsrSharpening", true)
+        }
+        .Auto => {}
+    }
+    if g.bloom.as_bool() is .Some(v) { gs_put_bool(mut entries, "bloom", v) }
+    if g.motion_blur.as_bool() is .Some(v) { gs_put_bool(mut entries, "motionBlur", v) }
+    if g.depth_of_field.as_bool() is .Some(v) { gs_put_bool(mut entries, "depthOfField", v) }
+    if g.outer_sun_cascade.as_bool() is .Some(v) { gs_put_bool(mut entries, "outerSunCascade", v) }
+    if g.distant_caster_lod.as_bool() is .Some(v) { gs_put_bool(mut entries, "distantCasterLod", v) }
+    if g.extended_light_grid.as_bool() is .Some(v) { gs_put_bool(mut entries, "extendedLightGrid", v) }
+    if g.tsr_sharpening.as_bool() is .Some(v) { gs_put_bool(mut entries, "tsrSharpening", v) }
+    if entries.is_empty() { return .None }
+    // Keep last write per key (so per-toggle overrides win over postProcess presets).
+    let dedup_k: Vec<str> = []
+    let dedup_v: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let ek = entries[i].0.clone()
+        let ev = entries[i].1.clone()
+        let found = false
+        for j in 0u64..dedup_k.len() {
+            if dedup_k[j] == ek {
+                dedup_v[j] = ev.clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            dedup_k.push(move ek)
+            dedup_v.push(move ev)
+        }
+    }
+    let out = "{"
+    for i in 0u64..dedup_k.len() {
+        if i > 0u64 { out = "${out}," }
+        let key = std.json.Value.encode(std.json.Value.Str { value: dedup_k[i].clone() })
+        out = "${out}${key}:${dedup_v[i]}"
+    }
+    .Some("${out}}")
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompiledGraphics {
+    pub shading_mask: u32
+    pub ao_slices: u32
+    pub ao_steps: u32
+    pub cluster_error_scale: f32
+    pub reflection_reach_scale: f32
+}
+
+/// None keeps the current profile's cluster error when the player chose auto.
+pub fn GraphicsSettings.cluster_scale(s: GraphicsSettings) -> Option<f32> {
+    match s.geometry_lod {
+        .Low => .Some(3.0f32)
+        .Medium => .Some(1.75f32)
+        .High => .Some(1.0f32)
+        .Auto => .None
+    }
+}
+
+pub fn compile_graphics_settings(tier: QualityTier, s: GraphicsSettings) -> CompiledGraphics {
+    let eff_tier = s.quality ?? tier
+    let request = ShadingOverrides {}
+    if s.compile_shading_json() is .Some(raw) {
+        if (try std.json.Value.parse(raw)) is .Ok(v) && ShadingOverrides.from_json(v) is .Ok(parsed) { request = parsed }
+    }
+    if s.soft_shadows.as_bool() is .Some(soft) {
+        request.soft_shadows = .Some(soft)
+        request.local_soft_shadows = .Some(soft)
+    }
+    request.vis_buffer = s.vis_buffer.as_bool()
+    let q = ShadingQuality.new(eff_tier.is_compact(), false, request, 720.0f32).with_anti_aliasing(s.anti_aliasing)
+    let ao = q.has(SHADE_AMBIENT_OCCLUSION)
+    CompiledGraphics {
+        shading_mask: q.features
+        ao_slices: if ao { q.occlusion[2u64].to_u32() } else { 0u32 }
+        ao_steps: if ao { q.occlusion[3u64].to_u32() } else { 0u32 }
+        cluster_error_scale: s.cluster_scale() ?? 1.0f32
+        reflection_reach_scale: if q.has(SHADE_MESH_TRACING) { 1.0f32 } else { 0.0f32 }
+    }
+}

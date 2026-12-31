@@ -1,0 +1,646 @@
+/// Builds the tree of clusters: reduces, simplifies and divides the triangles, level by level.
+namespace art_cook
+
+@derive(Copy, Eq)
+priv struct TriEdgeKey {
+    a: u32
+    b: u32
+    tri: u32
+}
+
+priv fn tri_edge_cmp(x: TriEdgeKey, y: TriEdgeKey) -> std.Ordering {
+    if x.a != y.a { return x.a.cmp(y.a) }
+    if x.b != y.b { return x.b.cmp(y.b) }
+    x.tri.cmp(y.tri)
+}
+
+@derive(Copy, Eq)
+priv struct TriPair {
+    a: u32
+    b: u32
+}
+
+priv fn tri_pair_cmp(x: TriPair, y: TriPair) -> std.Ordering {
+    if x.a != y.a { return x.a.cmp(y.a) }
+    x.b.cmp(y.b)
+}
+
+priv struct BuildEdges {
+    first: Vec<u32>
+    other: Vec<u32>
+}
+
+@deterministic
+priv fn build_edges_new<V: ClusterVertex>(vertices: [V], faces: [BuildTri]) -> BuildEdges {
+    let nv = vertices.len()
+    let nf = faces.len()
+    let keys = Vec.with_capacity<PosSecPartKey>(nf * 3u64)
+    for fi in 0u64..nf {
+        let f = faces[fi]
+        for k in 0u64..3u64 {
+            let vi = f.v[k]
+            let v = vertices[vi.to_u64()]
+            let p = ClusterVertex.cv_place(v)
+            keys.push(PosSecPartKey {
+                bx: std.f32.to_bits(p[0u64]), by: std.f32.to_bits(p[1u64]), bz: std.f32.to_bits(p[2u64])
+                sec: 0u8, part: cluster_vertex_part(v), vid: vi
+            })
+        }
+    }
+    keys.sort_unstable_by({ a: PosSecPartKey, b: PosSecPartKey => pos_sec_part_cmp(a, b) })
+    let same = Vec.filled<u32>(nv, std.u32.MAX)
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let base = keys[ki]
+        let first = base.vid
+        while ki < keys.len()
+            && keys[ki].bx == base.bx && keys[ki].by == base.by && keys[ki].bz == base.bz
+            && keys[ki].part == base.part
+        {
+            same[keys[ki].vid.to_u64()] = first
+            ki += 1u64
+        }
+    }
+    let edges = Vec.with_capacity<TriEdgeKey>(nf * 3u64)
+    for fi in 0u64..nf {
+        let f = faces[fi]
+        let vs: [u32; 3] = [same[f.v[0u64].to_u64()], same[f.v[1u64].to_u64()], same[f.v[2u64].to_u64()]]
+        let ord = f.ordinal.to_u32()
+        for e in 0u64..3u64 {
+            let a = vs[e]; let b = vs[(e + 1u64) % 3u64]
+            edges.push(TriEdgeKey { a: art.min_u32(a, b), b: art.max_u32(a, b), tri: ord })
+        }
+    }
+    edges.sort_unstable_by({ a: TriEdgeKey, b: TriEdgeKey => tri_edge_cmp(a, b) })
+    let pairs = Vec.new<TriPair>()
+    let ei: u64 = 0u64
+    while ei < edges.len() {
+        let a = edges[ei].a; let b = edges[ei].b
+        let ej = ei + 1u64
+        while ej < edges.len() && edges[ej].a == a && edges[ej].b == b { ej += 1u64 }
+        for k in ei..ej {
+            let lim = art.min_u64(k + 4u64, ej)
+            for l in (k + 1u64)..lim {
+                if edges[k].tri != edges[l].tri {
+                    pairs.push(TriPair { a: edges[k].tri, b: edges[l].tri })
+                    pairs.push(TriPair { a: edges[l].tri, b: edges[k].tri })
+                }
+            }
+        }
+        ei = ej
+    }
+    pairs.sort_unstable_by({ a: TriPair, b: TriPair => tri_pair_cmp(a, b) })
+    let first = Vec.filled<u32>(nf + 1u64, 0u32)
+    for pi in 0u64..pairs.len() { first[pairs[pi].a.to_u64() + 1u64] += 1u32 }
+    for k in 0u64..nf { first[k + 1u64] += first[k] }
+    let other = Vec.with_capacity<u32>(pairs.len())
+    for pi in 0u64..pairs.len() { other.push(pairs[pi].b) }
+    BuildEdges { first: move first, other: move other }
+}
+
+@deterministic
+priv fn halve_tris(mut faces: [BuildTri], count: u64, axis: u64) {
+    if count >= faces.len() { return }
+    art.select_nth<BuildTri>(mut faces, count, |a: BuildTri, b: BuildTri| -> bool {
+        let o = f32_total_cmp(a.center[axis], b.center[axis])
+        if o == .Equal { a.ordinal < b.ordinal } else { o == .Less }
+    })
+}
+
+priv fn edges_mark_side(mut side: [u8], faces: [BuildTri], count: u64) {
+    for k in 0u64..faces.len() {
+        side[faces[k].ordinal] = if k < count { 1u8 } else { 2u8 }
+    }
+}
+
+priv fn BuildEdges.gain_with(ed: BuildEdges, side: [u8], t: u64) -> i32 {
+    let own = side[t]
+    let g: i32 = 0i32
+    let a = ed.first[t].to_u64()
+    let b = ed.first[t + 1u64].to_u64()
+    for i in a..b {
+        let s = side[ed.other[i].to_u64()]
+        if s == 0u8 { continue }
+        if s == own { g -= 1i32 } else { g += 1i32 }
+    }
+    g
+}
+
+@deterministic
+priv fn BuildEdges.split_with(ed: BuildEdges, mut side: [u8], mut faces: [BuildTri], count: u64, slack: u64) -> u64 {
+    let best_cut: u64 = std.u64.MAX
+    let best_axis: u64 = 0u64
+    for axis in 0u64..3u64 {
+        halve_tris(mut faces, count, axis)
+        edges_mark_side(mut side, faces, count)
+        let cut: u64 = 0u64
+        for k in 0u64..count {
+            let t = faces[k].ordinal
+            let a = ed.first[t].to_u64(); let b = ed.first[t + 1u64].to_u64()
+            for i in a..b { if side[ed.other[i].to_u64()] == 2u8 { cut += 1u64 } }
+        }
+        if cut < best_cut { best_cut = cut; best_axis = axis }
+    }
+    halve_tris(mut faces, count, best_axis)
+    edges_mark_side(mut side, faces, count)
+    let low = count
+    for _ in 0u32..8u32 {
+        let moved = false
+        for fi in 0u64..faces.len() {
+            let t = faces[fi].ordinal
+            let leaving = side[t] == 1u8
+            let next = if leaving { low - 1u64 } else { low + 1u64 }
+            if art.abs_diff_u64(next, count) > slack || next == 0u64 || next == faces.len() { continue }
+            let g = ed.gain_with(side, t)
+            if g > 0i32 || (g == 0i32 && art.abs_diff_u64(next, count) < art.abs_diff_u64(low, count)) {
+                side[t] = if leaving { 2u8 } else { 1u8 }
+                low = next
+                moved = true
+            }
+        }
+        if !moved { break }
+    }
+    // Sort faces by (side[ordinal], ordinal)
+    std.slice.sort_unstable_by(mut faces, |a: BuildTri, b: BuildTri| -> std.Ordering {
+        let sa = side[a.ordinal]; let sb = side[b.ordinal]
+        if sa != sb { sa.cmp(sb) } else { a.ordinal.cmp(b.ordinal) }
+    })
+    for fi in 0u64..faces.len() { side[faces[fi].ordinal] = 0u8 }
+    low
+}
+
+priv struct ClusterBuilderState {
+    skinned: bool
+    solid: bool
+    cutout: bool
+    has_rim: bool
+    islands: BuildIslands
+    regions: BuildRegions
+    rim: Vec<bool>
+    edges: BuildEdges
+    target: u64
+    limit: f32
+    regularize: bool = true
+}
+
+@deterministic
+priv fn builder_reduce<O: art.MeshoptSeam>(
+    opt: O,
+    indices: [u32],
+    pos_flat: [f32],
+    vcount: u64,
+    attrs: [f32],
+    locks: [u8],
+    target: u64,
+    limit: f32,
+    open: bool,
+    whole: bool,
+    regularize: bool,
+) -> (Vec<u32>, f32) {
+    let shade: f32 = if open { 0.03f32 } else { 0.012f32 }
+    let paint: f32 = if open { 0.1f32 } else { 0.0f32 }
+    let weights: [f32; 8] = [shade, shade, shade, 0.037f32, 0.037f32, paint, paint, paint]
+    let options = art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE
+    if regularize { options = options | art.MESHOPT_OPT_REGULARIZE }
+    if open { options = options | art.MESHOPT_OPT_PERMISSIVE }
+    if whole {
+        options = options & (0xffff_ffffu32 ^ art.MESHOPT_OPT_LOCK_BORDER)
+        if indices.len() * 4u64 < vcount { options = options | art.MESHOPT_OPT_SPARSE }
+    }
+    let spec = art.MeshoptSimplifySpec {
+        target_index_count: target.to_u32()
+        target_error: limit
+        options
+        vertex_stride: 12u32
+        vertex_count: vcount.to_u32()
+        attribute_count: 8u32
+    }
+    let (out, res) = art.MeshoptSeam.simplify_with_attributes(opt, indices, pos_flat, attrs, weights, locks, spec)
+    (move out, res.result_error)
+}
+
+@deterministic
+priv fn builder_collapse_surface<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    mut remap: [u32],
+    indices: [u32],
+    target_in: u64,
+    limit: f32,
+    whole: bool,
+) -> Option<(Vec<u32>, f32)> {
+    let original = Vec.new<u32>()
+    let local = Vec.with_capacity<u32>(indices.len())
+    for k in 0u64..indices.len() {
+        let v = indices[k]
+        let vu = v.to_u64()
+        if remap[vu] == std.u32.MAX {
+            remap[vu] = original.len().to_u32()
+            original.push(v)
+        }
+        local.push(remap[vu])
+    }
+    let orig_n = original.len()
+    let attrs = Vec.with_capacity<f32>(orig_n * 8u64)
+    let pos_flat = Vec.with_capacity<f32>(orig_n * 3u64)
+    let pkeys = Vec.with_capacity<PosSecPartKey>(orig_n)
+    for i in 0u64..orig_n {
+        let oid = original[i]
+        remap[oid.to_u64()] = std.u32.MAX
+        let v = vertices[oid.to_u64()]
+        let at = ClusterVertex.cv_attributes(v)
+        let pt = ClusterVertex.cv_paint(v)
+        for k in 0u64..5u64 { attrs.push(at[k]) }
+        for k in 0u64..3u64 { attrs.push(pt[k]) }
+        let p = ClusterVertex.cv_place(v)
+        pos_flat.push(p[0u64]); pos_flat.push(p[1u64]); pos_flat.push(p[2u64])
+        pkeys.push(PosSecPartKey {
+            bx: std.f32.to_bits(p[0u64]), by: std.f32.to_bits(p[1u64]), bz: std.f32.to_bits(p[2u64])
+            sec: ClusterVertex.cv_section(v), part: cluster_vertex_part(v), vid: i.to_u32()
+        })
+    }
+    pkeys.sort_unstable_by({ a: PosSecPartKey, b: PosSecPartKey => pos_sec_part_cmp(a, b) })
+    let equivalents = Vec.filled<u32>(orig_n, 0u32)
+    let ki: u64 = 0u64
+    while ki < orig_n {
+        let base = pkeys[ki]
+        let first = base.vid
+        while ki < orig_n
+            && pkeys[ki].bx == base.bx && pkeys[ki].by == base.by && pkeys[ki].bz == base.bz
+            && pkeys[ki].sec == base.sec && pkeys[ki].part == base.part
+        {
+            equivalents[pkeys[ki].vid.to_u64()] = first
+            ki += 1u64
+        }
+    }
+    let locks = Vec.filled<u8>(orig_n, 0u8)
+    let edges = Vec.new<BorderPair>()
+    if !whole || st.has_rim {
+        let topology = Vec.with_capacity<u32>(local.len())
+        for k in 0u64..local.len() { topology.push(equivalents[local[k].to_u64()]) }
+        edges = directed_border(topology.view_of())
+        for ei in 0u64..edges.len() {
+            let ea = edges[ei].a.to_u64(); let eb = edges[ei].b.to_u64()
+            if !whole || st.rim[original[ea].to_u64()] { locks[ea] = CLUSTER_LOCK }
+            if !whole || st.rim[original[eb].to_u64()] { locks[eb] = CLUSTER_LOCK }
+        }
+    }
+    let creases = false
+    for i in 0u64..orig_n {
+        let eq = equivalents[i]
+        locks[i] = locks[eq.to_u64()] & CLUSTER_LOCK
+        if i.to_u32() != eq {
+            let va = vertices[original[i].to_u64()]
+            let vb = vertices[original[eq.to_u64()].to_u64()]
+            let ra = st.regions.of[original[i].to_u64()]
+            let rb = st.regions.of[original[eq.to_u64()].to_u64()]
+            let same = ClusterVertex.cv_creased(va, vb)
+                || (ClusterVertex.cv_alike(va, vb) && ra == rb && ra != std.u32.MAX && st.regions.repeats[ra.to_u64()])
+            if same { creases = true } else { locks[i] = locks[i] | CLUSTER_PROTECT }
+        }
+    }
+    let parent = Vec.with_capacity<u32>(orig_n)
+    for i in 0u64..orig_n { parent.push(equivalents[i]) }
+    let ntris = local.len() / 3u64
+    for t in 0u64..ntris {
+        let a = dsu_find(mut parent.items.slice_mut(0u64, orig_n), local[t * 3u64])
+        let b1 = dsu_find(mut parent.items.slice_mut(0u64, orig_n), local[t * 3u64 + 1u64])
+        parent[b1.to_u64()] = a
+        let b2 = dsu_find(mut parent.items.slice_mut(0u64, orig_n), local[t * 3u64 + 2u64])
+        parent[b2.to_u64()] = a
+    }
+    let seen = Vec.filled<bool>(orig_n, false)
+    for t in 0u64..ntris {
+        let k = dsu_find(mut parent.items.slice_mut(0u64, orig_n), local[t * 3u64]).to_u64()
+        if !seen[k] && !whole {
+            seen[k] = true
+            locks[local[t * 3u64].to_u64()] = locks[local[t * 3u64].to_u64()] | CLUSTER_LOCK
+            locks[local[t * 3u64 + 1u64].to_u64()] = locks[local[t * 3u64 + 1u64].to_u64()] | CLUSTER_LOCK
+            locks[local[t * 3u64 + 2u64].to_u64()] = locks[local[t * 3u64 + 2u64].to_u64()] | CLUSTER_LOCK
+        }
+    }
+    if st.skinned {
+        for t in 0u64..ntris {
+            let tri: [u32; 3] = [local[t * 3u64], local[t * 3u64 + 1u64], local[t * 3u64 + 2u64]]
+            for k in 0u64..3u64 {
+                let a = tri[k].to_u64(); let b = tri[(k + 1u64) % 3u64].to_u64()
+                if cluster_vertex_dominant(vertices[original[a].to_u64()]) != cluster_vertex_dominant(vertices[original[b].to_u64()]) {
+                    locks[a] = locks[a] | CLUSTER_LOCK
+                    locks[b] = locks[b] | CLUSTER_LOCK
+                }
+            }
+        }
+    }
+    let all_locked = for i in 0u64..orig_n { if (locks[i] & CLUSTER_LOCK) == 0u8 { break false } } else { true }
+    if all_locked { return .None }
+
+    let target = art.min_u64(target_in, (local.len() / 6u64) * 3u64)
+    let open = whole && creases
+    let has_cutout = st.cutout
+    let before_area: [f64; 2] = if has_cutout { cluster_area_pair(vertices, indices) } else { [0.0, 0.0] }
+    let reduced = Vec.new<u32>()
+    let error: f32 = 0.0f32
+    while true {
+        let (cand, err) = builder_reduce(opt, local.view_of(), pos_flat.view_of(), orig_n, attrs.view_of(), locks.view_of(), target, limit, open, whole, st.regularize)
+        if creases && !open && !has_cutout && cand.len() > target {
+            open = true
+            continue
+        }
+        if !has_cutout {
+            reduced = move cand
+            error = err
+            break
+        }
+        let mapped = Vec.with_capacity<u32>(cand.len())
+        for k in 0u64..cand.len() { mapped.push(original[cand[k].to_u64()]) }
+        if cluster_covers(before_area, cluster_area_pair(vertices, mapped.view_of())) {
+            reduced = move cand
+            error = err
+            break
+        }
+        let next = ((target + local.len()) / 6u64) * 3u64
+        if next >= local.len() || next <= target { return .None }
+        target = next
+    }
+    if whole {
+        let left = Vec.filled<bool>(orig_n, false)
+        for k in 0u64..reduced.len() {
+            left[dsu_find(mut parent.items.slice_mut(0u64, orig_n), reduced[k]).to_u64()] = true
+        }
+        let gone_keys = Vec.new<u32>()
+        let gone_map = std.Map.new<u32, u64>()
+        let gone_lists = Vec.new<Vec<u32>>()
+        for t in 0u64..ntris {
+            let k = dsu_find(mut parent.items.slice_mut(0u64, orig_n), local[t * 3u64])
+            if !left[k.to_u64()] {
+                let gi = match gone_map.get_cloned(k) {
+                    .Some(idx) => idx
+                    .None => {
+                        let ni = gone_lists.len()
+                        gone_map.insert(k, ni)
+                        gone_keys.push(k)
+                        gone_lists.push(Vec.new<u32>())
+                        ni
+                    }
+                }
+                gone_lists[gi].push(local[t * 3u64])
+                gone_lists[gi].push(local[t * 3u64 + 1u64])
+                gone_lists[gi].push(local[t * 3u64 + 2u64])
+            }
+        }
+        for gi in 0u64..gone_lists.len() {
+            let ids = gone_lists[gi].view_of()
+            let (few, off) = builder_reduce(opt, ids, pos_flat.view_of(), orig_n, attrs.view_of(), locks.view_of(), art.min_u64(ids.len(), 12u64), limit, open, whole, st.regularize)
+            error = pe_math.f32_max(error, off)
+            if few.is_empty() {
+                for k in 0u64..ids.len() { reduced.push(ids[k]) }
+            } else {
+                for k in 0u64..few.len() { reduced.push(few[k]) }
+            }
+        }
+    }
+    if reduced.len() >= indices.len() || reduced.is_empty() || !std.f32.is_finite(error) || error < 0.0f32 {
+        return .None
+    }
+    if !whole {
+        let red_topo = Vec.with_capacity<u32>(reduced.len())
+        for k in 0u64..reduced.len() { red_topo.push(equivalents[reduced[k].to_u64()]) }
+        let red_edges = directed_border(red_topo.view_of())
+        if !borders_equal(red_edges.view_of(), edges.view_of()) { return .None }
+    }
+    for k in 0u64..reduced.len() {
+        seen[dsu_find(mut parent.items.slice_mut(0u64, orig_n), reduced[k]).to_u64()] = false
+    }
+    for i in 0u64..orig_n { if seen[i] { return .None } }
+    let opt_red = art.MeshoptSeam.optimize_vertex_cache(opt, reduced.view_of(), orig_n)
+    let triangles = Vec.with_capacity<u32>(opt_red.len())
+    for k in 0u64..opt_red.len() { triangles.push(original[opt_red[k].to_u64()]) }
+    let rtris = triangles.len() / 3u64
+    for t in 0u64..rtris {
+        let sec = ClusterVertex.cv_section(vertices[triangles[t * 3u64].to_u64()])
+        if ClusterVertex.cv_section(vertices[triangles[t * 3u64 + 1u64].to_u64()]) != sec
+            || ClusterVertex.cv_section(vertices[triangles[t * 3u64 + 2u64].to_u64()]) != sec
+        {
+            return .None
+        }
+    }
+    .Some((move triangles, error))
+}
+
+@deterministic
+priv fn builder_collapse<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    mut remap: [u32],
+    indices: [u32],
+    target: u64,
+    limit: f32,
+    whole_in: bool,
+) -> Option<(Vec<u32>, f32)> {
+    let whole = whole_in && !st.cutout
+    if !st.solid {
+        return builder_collapse_surface(opt, vertices, st, mut remap, indices, if whole { 0u64 } else { target }, limit, whole)
+    }
+    let part_map = std.Map.new<u32, u64>()
+    let part_ids = Vec.new<u32>()
+    let part_lists = Vec.new<Vec<u32>>()
+    let ntris = indices.len() / 3u64
+    for t in 0u64..ntris {
+        let p = cluster_vertex_part(vertices[indices[t * 3u64].to_u64()])
+        let pi = match part_map.get_cloned(p) {
+            .Some(idx) => idx
+            .None => {
+                let ni = part_lists.len()
+                part_map.insert(p, ni)
+                part_ids.push(p)
+                part_lists.push(Vec.new<u32>())
+                ni
+            }
+        }
+        part_lists[pi].push(indices[t * 3u64])
+        part_lists[pi].push(indices[t * 3u64 + 1u64])
+        part_lists[pi].push(indices[t * 3u64 + 2u64])
+    }
+    let order = Vec.with_capacity<u64>(part_ids.len())
+    for i in 0u64..part_ids.len() { order.push(i) }
+    order.sort_unstable_by({ a: u64, b: u64 => part_ids[a].cmp(part_ids[b]) })
+    let out = Vec.with_capacity<u32>(indices.len())
+    let error: f32 = 0.0f32
+    let simpler = false
+    for oi in 0u64..order.len() {
+        let ids = part_lists[order[oi]].view_of()
+        let share = ((target * ids.len()) / art.max_u64(indices.len(), 1u64)) / 3u64 * 3u64
+        match builder_collapse_surface(opt, vertices, st, mut remap, ids, if whole { 0u64 } else { art.max_u64(share, 36u64) }, limit, whole) {
+            .Some((next, off)) => {
+                for k in 0u64..next.len() { out.push(next[k]) }
+                error = pe_math.f32_max(error, off)
+                simpler = true
+            }
+            .None => {
+                for k in 0u64..ids.len() { out.push(ids[k]) }
+            }
+        }
+    }
+    if simpler { .Some((move out, error)) } else { .None }
+}
+
+@deterministic
+priv fn builder_simplify<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    mut remap: [u32],
+    indices: [u32],
+    whole_isl: [u32],
+    inherited: f32,
+) -> Option<(Vec<u32>, f32)> {
+    let target = art.min_u64(st.target * 3u64, (indices.len() / 6u64) * 3u64)
+    let has_best = false
+    let best_ids = Vec.new<u32>()
+    let best_err: f32 = 0.0f32
+    let scales: [f32; 3] = [0.0625f32, 0.25f32, 1.0f32]
+    for si in 0u64..3u64 {
+        let budget = st.limit * scales[si]
+        let dropped = pe_math.f32_max(inherited, budget)
+        let kept = Vec.with_capacity<u32>(indices.len())
+        let lost: f32 = 0.0f32
+        let ntris = indices.len() / 3u64
+        for t in 0u64..ntris {
+            let i0 = indices[t * 3u64]; let i1 = indices[t * 3u64 + 1u64]; let i2 = indices[t * 3u64 + 2u64]
+            let island = st.islands.of[i0.to_u64()]
+            let alone = st.islands.alone[island.to_u64()]
+            if alone <= dropped && !st.cutout && sorted_contains_u32(whole_isl, island) {
+                lost = pe_math.f32_max(lost, alone)
+            } else {
+                kept.push(i0); kept.push(i1); kept.push(i2)
+            }
+        }
+        if kept.is_empty() { break }
+        let reduced = builder_collapse(opt, vertices, st, mut remap, kept.view_of(), target, budget, false)
+        let (next, err) = match move reduced {
+            .Some((n, e)) => (move n, e)
+            .None => (move kept, 0.0f32)
+        }
+        let total_err = pe_math.f32_max(pe_math.f32_max(inherited, err), lost)
+        let cur_len = if has_best { best_ids.len() } else { indices.len() }
+        if next.len() < cur_len {
+            best_ids = move next
+            best_err = total_err
+            has_best = true
+        }
+        if has_best && best_ids.len() <= target { break }
+    }
+    if has_best { .Some((move best_ids, best_err)) } else { .None }
+}
+
+@deterministic
+priv fn builder_node<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    mut remap: [u32],
+    mut side: [u8],
+    mut faces: [BuildTri],
+) -> BuildPatch {
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for fi in 0u64..faces.len() {
+        let f = faces[fi]
+        for k in 0u64..3u64 {
+            let p = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[f.v[k].to_u64()]))
+            lo = lo.min(p); hi = hi.max(p)
+        }
+    }
+    let node = art.ClusterNode {
+        min: [lo.x, lo.y, lo.z]
+        max: [hi.x, hi.y, hi.z]
+        error: 0.0f32
+        geometry: [0u32; 3]
+        children: [0u32; 2]
+    }
+    let parts = art.min_u64(art.div_ceil_u64(faces.len(), st.target), 4u64)
+    let children = Vec.new<BuildPatch>()
+    if parts > 1u64 {
+        builder_partition_serial(opt, vertices, st, mut remap, mut side, mut faces, parts, mut children)
+        let indices = Vec.new<u32>()
+        let inherited: f32 = 0.0f32
+        let all_leaf = true
+        let child_sum: u64 = 0u64
+        for ci in 0u64..children.len() {
+            let c_ids = children[ci].indices.view_of()
+            for k in 0u64..c_ids.len() { indices.push(c_ids[k]) }
+            inherited = pe_math.f32_max(inherited, children[ci].node.error)
+            if !children[ci].children.is_empty() { all_leaf = false }
+            child_sum += c_ids.len()
+        }
+        let whole = st.islands.whole_in(faces)
+        let (final_ids, err) = match builder_simplify(opt, vertices, st, mut remap, indices.view_of(), whole.view_of(), inherited) {
+            .Some((ni, e)) => (move ni, e)
+            .None => (move indices, inherited)
+        }
+        node.error = err
+        if all_leaf && child_sum == final_ids.len() {
+            children.clear()
+        }
+        return BuildPatch { node, indices: move final_ids, children: move children }
+    }
+    let indices = Vec.with_capacity<u32>(faces.len() * 3u64)
+    for fi in 0u64..faces.len() {
+        let f = faces[fi]
+        indices.push(f.v[0u64]); indices.push(f.v[1u64]); indices.push(f.v[2u64])
+    }
+    BuildPatch { node, indices: move indices, children: move children }
+}
+
+@deterministic
+priv fn builder_partition_serial<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    mut remap: [u32],
+    mut side: [u8],
+    mut faces: [BuildTri],
+    parts: u64,
+    mut out: Vec<BuildPatch>,
+) {
+    if parts <= 1u64 {
+        out.push(builder_node(opt, vertices, st, mut remap, mut side, mut faces))
+        return
+    }
+    let middle = parts / 2u64
+    let count = (faces.len() * middle) / parts
+    let room_l = std.u64.saturating_sub(st.target * middle, count)
+    let room_r = std.u64.saturating_sub(st.target * (parts - middle), faces.len() - count)
+    let slack = if faces.len() > st.target * parts { count / 8u64 } else { art.min_u64(room_l, room_r) }
+    let split_at = st.edges.split_with(mut side, mut faces, count, slack)
+    let n_faces = faces.len()
+    builder_partition_serial(opt, vertices, st, mut remap, mut side, mut faces[0u64..split_at], middle, mut out)
+    builder_partition_serial(opt, vertices, st, mut remap, mut side, mut faces[split_at..n_faces], parts - middle, mut out)
+}
+
+@deterministic
+priv fn split_root_ranges(
+    ed: BuildEdges,
+    mut side: [u8],
+    target: u64,
+    mut faces: [BuildTri],
+    base: u64,
+    parts: u64,
+    mut ranges: Vec<(u64, u64)>,
+) {
+    if parts <= 1u64 {
+        ranges.push((base, base + faces.len()))
+        return
+    }
+    let middle = parts / 2u64
+    let count = (faces.len() * middle) / parts
+    let room_l = std.u64.saturating_sub(target * middle, count)
+    let room_r = std.u64.saturating_sub(target * (parts - middle), faces.len() - count)
+    let slack = if faces.len() > target * parts { count / 8u64 } else { art.min_u64(room_l, room_r) }
+    let split_at = ed.split_with(mut side, mut faces, count, slack)
+    let n_faces = faces.len()
+    split_root_ranges(ed, mut side, target, mut faces[0u64..split_at], base, middle, mut ranges)
+    split_root_ranges(ed, mut side, target, mut faces[split_at..n_faces], base + split_at, parts - middle, mut ranges)
+}

@@ -212,7 +212,7 @@ pub fn Fonts.add_face(mut f: Fonts, name: str, move bytes: Vec<u8>, face_index: 
     f.stamp = 0u64
 }
 
-priv fn Fonts.preferred_faces(f: Fonts, family: str) -> Vec<u64> {
+fn Fonts.preferred_faces(f: Fonts, family: str) -> Vec<u64> {
     let out = Vec.new<u64>()
     let faces: view Vec<Font> = f.faces.view()
     let parts = str_split_byte(family, 44u8) // ','
@@ -228,7 +228,7 @@ priv fn Fonts.preferred_faces(f: Fonts, family: str) -> Vec<u64> {
     out
 }
 
-priv fn Fonts.pick_face(f: Fonts, preferred: [u64], cp: u32, mut missing: Vec<u32>) -> u64 {
+fn Fonts.pick_face(f: Fonts, preferred: [u64], cp: u32, mut missing: Vec<u32>) -> u64 {
     let faces: view Vec<Font> = f.faces.view()
     for i in 0u64..preferred.len() {
         let fi = preferred[i]
@@ -247,7 +247,7 @@ priv fn is_run_join_char(cp: u32) -> bool {
     cp == 0x200du32 || cp == 0x200cu32 || (cp >= 0xfe00u32 && cp <= 0xfe0fu32) || (cp >= 0xe0100u32 && cp <= 0xe01efu32)
 }
 
-priv fn Fonts.font_scale_baseline(f: Fonts, font_idx: u64, style: TextStyle) -> (f32, f32) {
+fn Fonts.font_scale_baseline(f: Fonts, font_idx: u64, style: TextStyle) -> (f32, f32) {
     let faces: view Vec<Font> = f.faces.view()
     let info: view SfntInfo = faces[font_idx].info
     let scale = style.size / info.units_per_em.to_f32()
@@ -433,7 +433,7 @@ priv fn Fonts.cache_rebuild_index(mut f: Fonts) {
     f.cache_slots = move slots
 }
 
-priv fn Fonts.cache_find(f: Fonts, key: [u8; 32]) -> Option<u64> {
+fn Fonts.cache_find(f: Fonts, key: [u8; 32]) -> Option<u64> {
     let cap = f.cache_slots.len()
     if cap == 0u64 { return .None }
     let mask = cap - 1u64
@@ -448,7 +448,7 @@ priv fn Fonts.cache_find(f: Fonts, key: [u8; 32]) -> Option<u64> {
     .None
 }
 
-priv fn Fonts.cache_insert(mut f: Fonts, key: [u8; 32], move para: Paragraph, bytes: u64) {
+fn Fonts.cache_insert(mut f: Fonts, key: [u8; 32], move para: Paragraph, bytes: u64) {
     f.trim_cache(bytes)
     f.stamp += 1u64
     f.total_bytes += bytes
@@ -651,267 +651,6 @@ pub fn Fonts.paragraph(mut f: Fonts, text: str, style: TextStyle, width: f32) ->
 
     if text.len() <= MAX_CACHE_BYTES {
         f.cache_insert(key, result.clone_para(), text.len())
-    }
-    result
-}
-
-// ---------------------------------------------------------------------------
-// Rich Text Shaper (`Fonts.rich`, matching `crates/interface/src/text/rich.rs`)
-// ---------------------------------------------------------------------------
-
-priv fn rich_run_at(span_starts: [u64], span_ends: [u64], byte: u64) -> u64 {
-    for i in 0u64..span_starts.len() {
-        if byte >= span_starts[i] && byte < span_ends[i] { return i }
-    }
-    let i: i64 = span_starts.len().to_i64() - 1i64
-    while i >= 0i64 {
-        let idx = i.to_u64()
-        if span_ends[idx] <= byte && span_starts[idx] < span_ends[idx] { return idx }
-        i -= 1i64
-    }
-    0u64
-}
-
-priv fn Fonts.shape_rich_range(
-    f: Fonts,
-    text: str,
-    runs: [Run],
-    span_starts: [u64],
-    span_ends: [u64],
-    preferred_all: [Vec<u64>],
-    rtl_base: bool,
-    range_start: u64,
-    range_end: u64,
-    mut missing: Vec<u32>,
-) -> Line {
-    let line = Line.empty()
-    if f.faces.view().len() == 0u64 || runs.len() == 0u64 { return line }
-    let piece = text[range_start..range_end].clone()
-    let pb: [u8] = piece
-    if pb.len() == 0u64 {
-        let run = rich_run_at(span_starts, span_ends, range_start)
-        line.height = runs[run].style.text.line
-        return line
-    }
-    let above = 0.0f32
-    let below = 0.0f32
-    let tail = 0.0f32
-    let dirs = bidi_directions(piece, rtl_base)
-    let tb: [u8] = text
-
-    for di in 0u64..dirs.len() {
-        let dr = dirs[di]
-        let p_runs = Vec.new<u64>()
-        let p_fonts = Vec.new<Option<u64>>()
-        let p_starts = Vec.new<u64>()
-        let p_ends = Vec.new<u64>()
-
-        let pos = dr.start
-        while pos < dr.end {
-            let dc = decode_utf8_at(pb, pos)
-            let abs_start = range_start + dc.start
-            let abs_end = range_start + dc.end
-            let run = rich_run_at(span_starts, span_ends, abs_start)
-            let font_opt: Option<u64> = if runs[run].style.icon is .Some(_) {
-                .None
-            } else {
-                .Some(f.pick_face(preferred_all[run].view_of(), dc.cp, mut missing))
-            }
-            if p_runs.len() > 0u64 {
-                let last = p_runs.len() - 1u64
-                if p_runs[last] == run && p_fonts[last] == font_opt {
-                    p_ends[last] = abs_end
-                    pos = dc.end
-                    continue
-                }
-            }
-            p_runs.push(run)
-            p_fonts.push(font_opt)
-            p_starts.push(abs_start)
-            p_ends.push(abs_end)
-            pos = dc.end
-        }
-
-        let pc = p_runs.len()
-        for pk in 0u64..pc {
-            let idx = if dr.rtl { pc - 1u64 - pk } else { pk }
-            let run = p_runs[idx]
-            let style = runs[run].style.text
-            let bs = p_starts[idx]
-            let be = p_ends[idx]
-            match p_fonts[idx] {
-                .None => {
-                    let first_fi = if preferred_all[run].len() > 0u64 { preferred_all[run][0u64] } else { 0u64 }
-                    let (_, base0) = f.font_scale_baseline(first_fi, style)
-                    let own = style.line
-                    let img = runs[run].image
-                    let height = style.size
-                    let width = height * img[0u64].to_f32() / u32_max(img[1u64], 1u32).to_f32()
-                    let tall = f32_max(own, height)
-                    let base = base0 + (tall - own) * 0.5f32
-                    let cp_pos = bs
-                    while cp_pos < be {
-                        let dc = decode_utf8_at(tb, cp_pos)
-                        above = f32_max(above, base)
-                        below = f32_max(below, tall - base)
-                        line.icons.push(InlineIcon {
-                            run: run.to_u16()
-                            pos: [line.width, (tall - height) * 0.5f32 - base]
-                            size: [width, height]
-                        })
-                        line.width += width + style.letter
-                        tail = style.letter
-                        cp_pos = dc.end
-                    }
-                }
-                .Some(fi) => {
-                    let (scale, base) = f.font_scale_baseline(fi, style)
-                    above = f32_max(above, base)
-                    below = f32_max(below, style.line - base)
-                    let seg_chars = Vec.new<DecodedChar>()
-                    let sp = bs
-                    while sp < be {
-                        let dc = decode_utf8_at(tb, sp)
-                        seg_chars.push(dc)
-                        sp = dc.end
-                    }
-                    let faces: view Vec<Font> = f.faces.view()
-                    let face: view Font = faces[fi]
-                    let shaped = ot_shape_run(
-                        face.info,
-                        face.bytes.view_of(),
-                        face.raster,
-                        seg_chars.view_of(),
-                        dr.rtl,
-                        style.lang,
-                    )
-                    for gi in 0u64..shaped.len() {
-                        let g = shaped[gi]
-                        line.glyphs.push(Glyph {
-                            font: fi
-                            index: g.glyph_id
-                            run: run.to_u16()
-                            pos: [
-                                line.width + g.x_offset.to_f32() * scale,
-                                -g.y_offset.to_f32() * scale,
-                            ]
-                        })
-                        if g.x_advance != 0i32 {
-                            line.width += g.x_advance.to_f32() * scale + style.letter
-                            tail = style.letter
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if line.glyphs.len() > 0u64 || line.icons.len() > 0u64 {
-        line.width = f32_max(line.width - tail, 0.0f32)
-    }
-    for i in 0u64..line.glyphs.len() { line.glyphs[i].pos[1u64] += above }
-    for i in 0u64..line.icons.len() { line.icons[i].pos[1u64] += above }
-    line.height = above + below
-    line
-}
-
-priv fn make_rich_cache_key(runs: [Run], base: TextStyle, w: f32) -> [u8; 32] {
-    let h = pe_codec.Blake3Hasher.new()
-    h.update_str("rich|")
-    h.update_f32_le(w)
-    h.update_u32_le((if base.wrap { 1u32 } else { 0u32 }) | (if base.rtl { 2u32 } else { 0u32 }))
-    for i in 0u64..runs.len() {
-        let r = runs[i]
-        h.update_str(r.text)
-        h.update_u32_le(0xffu32)
-        h.update_f32_le(r.style.text.size)
-        h.update_f32_le(r.style.text.line)
-        h.update_f32_le(r.style.text.letter)
-        h.update_str(r.style.text.family)
-        h.update_u32_le(r.style.text.weight.to_u32())
-        for c in 0u64..4u64 { h.update_f32_le(r.style.color[c]) }
-        if r.style.icon is .Some(ic) { h.update_str(ic) }
-        h.update_u32_le(r.image[0u64])
-        h.update_u32_le(r.image[1u64])
-    }
-    h.finish_bytes()
-}
-
-/// Shapes and wraps runs of differently styled text & inline icons as one paragraph.
-pub fn Fonts.rich(mut f: Fonts, runs: [Run], base: TextStyle, width: f32) -> Paragraph {
-    let w = if base.wrap { f32_max(width, 0.0f32) } else { F32_INF }
-    let key = make_rich_cache_key(runs, base, w)
-    if f.cache_find(key) is .Some(ci) {
-        f.stamp += 1u64
-        f.cache[ci].used = f.stamp
-        return f.cache[ci].para.clone_para()
-    }
-
-    let text_buf = std.bytes.Bytes.new()
-    let span_starts = Vec.with_capacity<u64>(runs.len())
-    let span_ends = Vec.with_capacity<u64>(runs.len())
-    let preferred_all = Vec.with_capacity<Vec<u64>>(runs.len())
-    for i in 0u64..runs.len() {
-        let from = text_buf.len()
-        text_buf.push_str(runs[i].text)
-        span_starts.push(from)
-        span_ends.push(text_buf.len())
-        preferred_all.push(f.preferred_faces(runs[i].style.text.family))
-    }
-    let full_text = std.text.from_utf8_lossy(text_buf.view_of())
-    let missing = Vec.new<u32>()
-    let result = Paragraph.empty()
-
-    let hard_lines = str_split_byte(full_text, 10u8)
-    let offset: u64 = 0u64
-    for hi in 0u64..hard_lines.len() {
-        let hard = hard_lines[hi]
-        let at = offset
-        offset += hard.len() + 1u64
-        let full = f.shape_rich_range(full_text, runs, span_starts.view_of(), span_ends.view_of(), preferred_all.view_of(), base.rtl, at, at + hard.len(), mut missing)
-        if full.width <= w + 0.01f32 || hard.len() == 0u64 {
-            result.lines.push(move full)
-            continue
-        }
-        let breaks = unicode_linebreaks(hard)
-        let start: u64 = 0u64
-        let previous: u64 = 0u64
-        let advance = 0.0f32
-        for bi in 0u64..breaks.len() {
-            let brk = breaks[bi]
-            let piece = f.shape_rich_range(full_text, runs, span_starts.view_of(), span_ends.view_of(), preferred_all.view_of(), base.rtl, at + previous, at + brk, mut missing).width
-            let unit = hard[previous..brk].clone()
-            let end_space = if str_ends_with(unit, " ") && brk > 0u64 {
-                f.shape_rich_range(full_text, runs, span_starts.view_of(), span_ends.view_of(), preferred_all.view_of(), base.rtl, at + brk - 1u64, at + brk, mut missing).width
-            } else { 0.0f32 }
-            if advance + piece - end_space > w + 0.01f32 && start < previous {
-                let kept = str_trim_end(hard[start..previous].clone()).len()
-                result.lines.push(f.shape_rich_range(full_text, runs, span_starts.view_of(), span_ends.view_of(), preferred_all.view_of(), base.rtl, at + start, at + start + kept, mut missing))
-                start = previous
-                advance = 0.0f32
-            }
-            advance += piece
-            previous = brk
-        }
-        if start < hard.len() {
-            let kept = str_trim_end(hard[start..hard.len()].clone()).len()
-            result.lines.push(f.shape_rich_range(full_text, runs, span_starts.view_of(), span_ends.view_of(), preferred_all.view_of(), base.rtl, at + start, at + start + kept, mut missing))
-        }
-    }
-
-    let max_w = 0.0f32
-    let sum_h = 0.0f32
-    for li in 0u64..result.lines.len() {
-        max_w = f32_max(max_w, result.lines[li].width)
-        sum_h += result.lines[li].height
-    }
-    result.missing = move missing
-    for i in 0u64..runs.len() {
-        result.styles.push(runs[i].style.clone_rs())
-    }
-    result.size = [std.f32.ceil(max_w), std.f32.ceil(sum_h)]
-
-    if full_text.len() <= MAX_CACHE_BYTES {
-        f.cache_insert(key, result.clone_para(), full_text.len())
     }
     result
 }

@@ -1,0 +1,289 @@
+/// The shape of a model that bends: its bones, bounds, wrinkles and decals.
+namespace pe_render
+
+/// A joint in this picture and in the last. The shader has the same.
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct JointRow {
+    pub current: [f32; 16]
+    pub previous: [f32; 16]
+}
+
+/// Vertices that one word of a sparse shape tells of
+priv const SHAPE_GROUP: u64 = 64u64
+/// Bytes of a row and of a displacement
+priv const SHAPE_ROW_BYTES: u64 = 16u64
+priv const SHAPE_STEP_BYTES: u64 = 12u64
+
+/// What has to be known of a piece to pose it.
+pub struct PoseShape {
+    node: Option<u64>
+    skin: Option<u64>
+    rest: PieceBounds
+    /// For each joint of its skin that moves anything, the box of that
+    bones: Vec<(u32, PieceBounds)>
+    /// A triangle that crosses a joint boundary can remain partially visible.
+    pub crosses_joints: bool = false
+    /// Which weights of a pose are for its shapes, and where these are, also those of its detail
+    weights: Option<u64>
+    span: Option<art.MorphSpan>
+    detail: Option<art.MorphSpan>
+    /// How far each shape takes a vertex, at its full weight
+    reach: Vec<PieceBounds>
+    /// How far each shape stretches or compresses the wrinkle regions. Empty without any.
+    wrinkles: Vec<[f32; 4]>
+}
+
+/// The displacements of a shape in the stream: from the first to the end. A shape that moves nothing has none.
+priv fn shape_block(s: art.MorphSpan, t: u64) -> (u64, u64) {
+    let block = t
+    if !s.blocks.is_empty() {
+        let .Some(own) = s.blocks[t] else { return (0u64, 0u64) }
+        block = own.to_u64()
+    }
+    let base = s.first.to_u64()
+    if s.ends.is_empty() {
+        let first = base + block * s.vertices.to_u64()
+        return (first, first + s.vertices.to_u64())
+    }
+    let start = if block == 0u64 { 0u64 } else { s.ends[block - 1u64].to_u64() }
+    (base + start, base + s.ends[block].to_u64())
+}
+
+/// `vertices` and `deltas` say where the stream of the piece begins in the whole buffers.
+fn shifted_span(s: art.MorphSpan, vertices: u32, deltas: u32) -> art.MorphSpan {
+    art.MorphSpan {
+        vertex: s.vertex + vertices, vertices: s.vertices, first: s.first + deltas, scales: s.scales.clone(), blocks: s.blocks.clone(), ends: s.ends.clone()
+    }
+}
+
+fn PoseShape.include(mut p: PoseShape, s: art.MorphSpan, deltas: [art.MorphDelta]) {
+    for t in 0u64..p.reach.len() {
+        let (first, end) = shape_block(s, t)
+        let range = p.reach[t]
+        if end - first < s.vertices.to_u64() {
+            // Where a vertex stays counts too, also if the other level moves it.
+            range.join(PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() })
+            if end > first { first += (s.vertices.to_u64() + SHAPE_GROUP - 1u64) / SHAPE_GROUP }
+        }
+        for i in first..end {
+            let d = deltas[i].displacement(s.scales[t])
+            range.join(PieceBounds { lo: d, hi: d })
+        }
+        p.reach[t] = range
+    }
+}
+
+/// Measures a piece. The stream is the one that its model came with.
+pub fn PoseShape.of(p: art.Piece, m: art.Model, s: art.VisualStream, resident: bool = false) -> PoseShape {
+    let shape = PoseShape {
+        node: p.node, skin: p.skin, rest: PieceBounds { lo: pe_math.Vec3.from_array(p.min), hi: pe_math.Vec3.from_array(p.max) }, bones: []
+        weights: .None, span: .None, detail: .None, reach: [], wrinkles: []
+    }
+    if resident || m.page is .None {
+        if p.skin is .Some(skin) { shape.hang(m.rig.skins[skin].joints.len(), s, p.first, p.count) }
+    }
+    let .Some(span) = p.morph else { return shape }
+    shape.span = .Some(shifted_span(span, 0u32, 0u32))
+    shape.reach = Vec.filled<PieceBounds>(span.scales.len(), PieceBounds {})
+    shape.include(span, s.deltas)
+    let .Some(node) = p.node else { return shape }
+    for i in 0u64..m.rig.morphs.len() {
+        if m.rig.morphs[i].node != node { continue }
+        shape.weights = .Some(i)
+        if p.material.stretched_map is .None && p.material.compressed_map is .None { continue }
+        let any = false
+        for t in 0u64..m.rig.morphs[i].targets.len() { if m.rig.morphs[i].targets[t].wrinkle != [0.0f32; 4] { any = true } }
+        if any { for t in 0u64..m.rig.morphs[i].targets.len() { shape.wrinkles.push(m.rig.morphs[i].targets[t].wrinkle) } }
+    }
+    shape
+}
+
+/// Finds out what each joint moves. Every joint that a vertex follows counts, however little.
+priv fn PoseShape.hang(mut p: PoseShape, joints: u64, s: art.VisualStream, first: u32, count: u32) {
+    let all = Vec.filled<PieceBounds>(joints, PieceBounds {})
+    for b in p.bones { all[b.0.to_u64()] = b.1 }
+    let lead = 0u16
+    for i in first.to_u64()..first.to_u64() + count.to_u64() {
+        let v: view art.ModelVertex = s.vertices[s.indices[i].to_u64()]
+        if !p.crosses_joints {
+            if (i - first.to_u64()) % 3u64 == 0u64 { lead = v.joints[0u64] }
+            p.crosses_joints = v.weights[0u64] != 255u8 || v.joints[0u64] != lead
+        }
+        let at = pe_math.Vec3.from_array(v.pos)
+        for k in 0u64..4u64 { if v.weights[k] != 0u8 { all[v.joints[k].to_u64()].join(PieceBounds { lo: at, hi: at }) } }
+    }
+    p.bones.clear()
+    for i in 0u64..all.len() { if all[i].lo.x <= all[i].hi.x { p.bones.push((i.to_u32(), all[i])) } }
+}
+
+/// The finer mesh of a piece has come in: its indices, counted from the first of `s`, and its shapes.
+/// `vertices` and `deltas` say where that stream begins in the whole buffers.
+pub fn PoseShape.install(mut p: PoseShape, piece: art.Piece, m: art.Model, s: art.VisualStream, range: [u32; 2], vertices: u32, deltas: u32) {
+    if p.skin is .Some(skin) { p.hang(m.rig.skins[skin].joints.len(), s, range[0u64], range[1u64]) }
+    if p.span is .None { return }
+    if piece.detail_morph is .Some(span) {
+        p.include(span, s.deltas)
+        let fine = shifted_span(span, vertices, deltas)
+        // Retain the projection flags if the detail page arrived after binding.
+        if p.span is .Some(base) {
+            for i in 0u64..std.num.min(fine.scales.len(), base.scales.len()) {
+                if base.scales[i] < 0.0f32 { fine.scales[i] = -fine.scales[i] }
+            }
+        }
+        p.detail = .Some(move fine)
+    }
+}
+
+/// The mesh at hand can lack a small part that a finer level of its clusters shows. Those know what each
+/// joint moves in them.
+pub fn PoseShape.include_bones(mut p: PoseShape, g: art.ClusterGroup) {
+    for n in 0u64..std.num.min(g.roots.to_u64(), g.bones.len()) {
+        for b in g.bones[n] {
+            let own = PieceBounds { lo: pe_math.Vec3.from_array(b.min), hi: pe_math.Vec3.from_array(b.max) }
+            let joint = b.joint.to_u32()
+            let known = false
+            for i in 0u64..p.bones.len() { if p.bones[i].0 == joint { p.bones[i].1.join(own); known = true } }
+            if !known { p.bones.push((joint, own)) }
+        }
+    }
+    p.bones.sort_by({ a: (u32, PieceBounds), b: (u32, PieceBounds) => a.0.cmp(b.0) })
+}
+
+/// How far the shapes take the piece in all, at these weights. The sum encloses every vertex.
+fn PoseShape.offset(p: PoseShape, weights: [f32]) -> PieceBounds {
+    let (lo, hi) = (pe_math.Vec3.zero(), pe_math.Vec3.zero())
+    for t in 0u64..std.num.min(weights.len(), p.reach.len()) {
+        if weights[t] == 0.0f32 { continue }
+        let a = p.reach[t].lo.scale(weights[t])
+        let z = p.reach[t].hi.scale(weights[t])
+        lo = lo.add(a.min(z))
+        hi = hi.add(a.max(z))
+    }
+    PieceBounds { lo, hi }
+}
+
+/// A provider may exclude selected morphs from a projected material chart.
+/// Tag the renderer's private spans once. Source assets keep their positive
+/// scales and every unbound model uses the ordinary shape upload path.
+pub fn PoseShape.fit_decal_space(mut p: PoseShape, fit: [bool]) -> bool {
+    if fit.len() != p.reach.len() || p.span is .None { return false }
+    let active = false
+    for i in 0u64..fit.len() { if !fit[i] { active = true; break } }
+    if !active { return false }
+    if p.span.take() is .Some(s) {
+        let row = move s
+        tag_target_space(mut row, fit)
+        p.span = .Some(move row)
+    }
+    if p.detail.take() is .Some(s) {
+        let row = move s
+        tag_target_space(mut row, fit)
+        p.detail = .Some(move row)
+    }
+    true
+}
+
+priv fn tag_target_space(mut span: art.MorphSpan, fit: [bool]) {
+    for i in 0u64..std.num.min(fit.len(), span.scales.len()) {
+        if !fit[i] { span.scales[i] = -std.f32.abs(span.scales[i]) }
+    }
+}
+
+/// Maximum additional world-space travel from the fitted decal coordinates.
+/// The reach already includes both the base and fine stream. A weighted
+/// average of joint displacements cannot exceed the largest one.
+priv fn projected_motion(m: pe_math.Mat4, half: pe_math.Vec3) -> f32 {
+    let x = m.x_axis.truncate().abs().scale(half.x)
+    let y = m.y_axis.truncate().abs().scale(half.y)
+    let z = m.z_axis.truncate().abs().scale(half.z)
+    x.add(y).add(z).length()
+}
+
+@budget(max_heap_allocs: 0)
+fn PoseShape.decal_travel(s: view PoseShape, now: view world.RigPose, place: pe_math.Mat4) -> f32 {
+    let .Some(span) = s.span else { return 0.0f32 }
+    let .Some(w) = s.weights else { return 0.0f32 }
+    let (lo, hi) = (pe_math.Vec3.zero(), pe_math.Vec3.zero())
+    let weights: [f32] = now.weights[w].view_of()
+    for i in 0u64..std.num.min(weights.len(), s.reach.len()) {
+        if weights[i] == 0.0f32 || span.scales[i] >= 0.0f32 { continue }
+        let a = s.reach[i].lo.scale(weights[i])
+        let z = s.reach[i].hi.scale(weights[i])
+        lo = lo.add(a.min(z))
+        hi = hi.add(a.max(z))
+    }
+    let half = lo.abs().max(hi.abs())
+    if half == pe_math.Vec3.zero() { return 0.0f32 }
+    let .Some(skin) = s.skin else { return projected_motion(place, half) }
+    let start = now.starts[skin]
+    let far = 0.0f32
+    for b in s.bones {
+        let joint = now.joints[start + b.0.to_u64()]
+        if !no_size(joint) { far = pe_math.f32_max(far, projected_motion(place.mul_mat4(joint), half)) }
+    }
+    far
+}
+
+/// Which of `bones` follows a joint of its skin. They lie in the order of the joints.
+fn PoseShape.bone_of(p: PoseShape, joint: u32) -> Option<u64> {
+    let (from, to) = (0u64, p.bones.len())
+    while from < to {
+        let mid = (from + to) / 2u64
+        if p.bones[mid].0 < joint { from = mid + 1u64 } else { to = mid }
+    }
+    if from < p.bones.len() && p.bones[from].0 == joint { .Some(from) } else { .None }
+}
+
+/// The weights of the four wrinkle regions as signed bytes: stretched above zero, compressed below.
+fn PoseShape.wrinkle(p: PoseShape, weights: [f32]) -> u32 {
+    if p.wrinkles.is_empty() { return 0u32 }
+    let sum: [f32; 4] = [0.0f32; 4]
+    for t in 0u64..std.num.min(weights.len(), p.wrinkles.len()) { for k in 0u64..4u64 { sum[k] += weights[t] * p.wrinkles[t][k] } }
+    let word = 0u32
+    for k in 0u64..4u64 {
+        let v = std.f32.round(pe_math.f32_clamp(sum[k], -1.0f32, 1.0f32) * 127.0f32).to_i32()
+        word = word | ((if v < 0i32 { v + 256i32 } else { v }).to_u32() << (8u32 * k.to_u32()))
+    }
+    word
+}
+
+/// The box of the piece in the world. `joints` are those of its skin.
+fn PoseShape.bounds(p: PoseShape, place: pe_math.Mat4, joints: [pe_math.Mat4], offset: PieceBounds) -> PieceBounds {
+    let wide = |b: PieceBounds| -> PieceBounds { PieceBounds { lo: b.lo.add(offset.lo), hi: b.hi.add(offset.hi) } }
+    let shaped = !(p.span is .None)
+    if p.skin is .None { return (if shaped { wide(p.rest) } else { p.rest }).moved(place) }
+    let all = PieceBounds {}
+    let hidden = false
+    for bi in 0u64..p.bones.len() {
+        let b: view (u32, PieceBounds) = p.bones[bi]
+        let joint = joints[b.0.to_u64()]
+        // A joint of no size hides what follows it.
+        if no_size(joint) { hidden = true; continue }
+        all.join((if shaped { wide(b.1) } else { b.1 }).moved(place.mul_mat4(joint)))
+    }
+    p.skin_box(all, hidden, place)
+}
+
+/// A hidden joint contributes the zero matrix. The shader takes XYZ
+/// before projection, so the visible part of a mixed triangle can lie
+/// anywhere between its surviving bones and world zero. Rigid triangles
+/// disappear whole. If no joint survives, retain the placement fallback.
+@inline
+fn PoseShape.skin_box(p: view PoseShape, b: PieceBounds, hidden: bool, place: pe_math.Mat4) -> PieceBounds {
+    if b.lo.x > b.hi.x {
+        let at = place.w_axis.truncate()
+        return PieceBounds { lo: at, hi: at }
+    }
+    if hidden && p.crosses_joints {
+        let zero = pe_math.Vec3.zero()
+        return PieceBounds { lo: b.lo.min(zero), hi: b.hi.max(zero) }
+    }
+    b
+}
+
+fn no_size(m: pe_math.Mat4) -> bool {
+    let z = pe_math.Vec4.zero()
+    m.x_axis == z && m.y_axis == z && m.z_axis == z && m.w_axis == z
+}

@@ -1,0 +1,683 @@
+/// Reads drawn geometry back, and reports poses, bounds, joints and shapes of the models.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Submitted GPU Geometry Readback & Exact Pose/Bounds/Joints/Visuals Extraction
+// ---------------------------------------------------------------------------
+
+pub struct GpuDiagMatchedDraw {
+    pub first_index: u32
+    pub index_count: u32
+    pub idx_byte_offset: u64
+    pub instance_indices: Vec<u32>
+}
+
+pub struct GpuDiagGeoReadback {
+    pub has_data: bool
+    pub indices_id: u32
+    pub indices_bytes: u64
+    pub vertices_id: u32
+    pub vertices_bytes: u64
+    pub draws: Vec<GpuDiagMatchedDraw>
+    buffers: Vec<pe_gpu_abi.Buffer>
+}
+
+pub fn GpuDiagGeoReadback.release(mut g: GpuDiagGeoReadback, mut k: Keeper) {
+    for i in 0u64..g.buffers.len() {
+        k.release_buffer(.Rest, g.buffers[i])
+    }
+    g.buffers.clear()
+}
+
+/// Schedules readback of the EXACT GPU index spans and packed GPU vertex buffer submitted
+/// by `Painter` for entities in `low..=high` (mirroring `diagnostics/pose.rs`).
+pub fn Painter.encode_diag_geometry_readback(
+    t: Painter,
+    mut k: Keeper,
+    low: u32,
+    high: u32,
+) -> Result<GpuDiagGeoReadback, str> {
+    let made = encode_diag_geo_inner(t, mut k, low, high) catch {
+        KeepError.Full { label, wanted, left } => return .Err("diagnostic geo ${label} needs ${wanted} bytes (${left} left)")
+        KeepError.Format { label, format } => return .Err("diagnostic geo ${label} bad format ${format}")
+        e => return .Err("diagnostic geo readback error: ${e}")
+    }
+    .Ok(move made)
+}
+
+fn InstanceLists.diag_collect_geo(
+    l: InstanceLists,
+    low: u32,
+    high: u32,
+    mut out: GpuDiagGeoReadback,
+) -> u64 {
+    let total = 0u64
+    for phase in 0u64..DIAG_MODEL_BATCHES {
+        let batch: view PieceBatch = l.diag_batch(phase)
+        for d in batch.draws {
+            let matched = Vec.new<u32>()
+            for ii in d.from..d.to {
+                let slot = l.draw_slot(ii)
+                if slot.to_u64() < l.instances.len() {
+                    let tag = l.instances[slot.to_u64()].refs[0u64] & ROW_TAG_MASK
+                    if tag >= low && tag <= high { matched.push(slot) }
+                }
+            }
+            if !matched.is_empty() && d.count > 0u32 {
+                out.draws.push(GpuDiagMatchedDraw {
+                    first_index: d.first, index_count: d.count, idx_byte_offset: total, instance_indices: move matched
+                })
+                total += d.count.to_u64() * 4u64
+            }
+        }
+    }
+    total
+}
+
+priv fn encode_diag_geo_inner(
+    t: Painter,
+    mut k: Keeper,
+    low: u32,
+    high: u32,
+) -> GpuDiagGeoReadback fails { KeepError, pe_gpu_abi.AbiError } {
+    let out = GpuDiagGeoReadback {
+        has_data: false, indices_id: DIAG_GEO_READBACK_BASE, indices_bytes: 0u64
+        vertices_id: DIAG_GEO_READBACK_BASE + 1u32, vertices_bytes: 0u64, draws: [], buffers: []
+    }
+    if low == 0u32 || t.scene.is_empty() { return move out }
+    let m: view SceneModels = t.scene[0u64]
+    let total_idx_bytes = m.lists.diag_collect_geo(low, high, mut out)
+
+    if out.draws.is_empty() || total_idx_bytes == 0u64 { return move out }
+    let v_bytes = m.geometry.vertices.size
+    if total_idx_bytes + v_bytes > DIAG_MAX_GEO_BYTES || v_bytes == 0u64 { return move out }
+
+    let idx_stage = k.buffer(.Rest, "diag geo indices", total_idx_bytes, gpu.BUF_MAP_READ)?
+    let vtx_stage = k.buffer(.Rest, "diag geo vertices", v_bytes, gpu.BUF_MAP_READ)?
+    out.buffers.push(idx_stage)
+    out.buffers.push(vtx_stage)
+
+    let e = pe_gpu_abi.CommandEncoder.new()
+    for i in 0u64..out.draws.len() {
+        let d: view GpuDiagMatchedDraw = out.draws[i]
+        e.copy_buffer_to_buffer(m.geometry.indices, d.first_index * 4u32, idx_stage, d.idx_byte_offset.to_u32(), d.index_count * 4u32)
+    }
+    e.copy_buffer_to_buffer(m.geometry.vertices, 0u32, vtx_stage, 0u32, v_bytes.to_u32())
+    e.request_readback(out.indices_id, idx_stage, 0u32, total_idx_bytes.to_u32())
+    e.request_readback(out.vertices_id, vtx_stage, 0u32, v_bytes.to_u32())
+    let _ = k.submit(e)?
+
+    out.has_data = true
+    out.indices_bytes = total_idx_bytes
+    out.vertices_bytes = v_bytes
+    move out
+}
+
+priv fn read_le_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) | (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn diag_popcount_u32(x: u32) -> u32 {
+    let v = x - ((x >> 1u32) & 0x5555_5555u32)
+    let v2 = (v & 0x3333_3333u32) + ((v >> 2u32) & 0x3333_3333u32)
+    (((v2 + (v2 >> 4u32)) & 0x0f0f_0f0fu32).wrapping_mul(0x0101_0101u32)) >> 24u32
+}
+
+/// Exact CPU mirror of `main.wgsl::morph_address` against the CPU `delta_words` mirror of `LivingModels.table`.
+priv fn diag_morph_word_addr(delta_words: [u32], delta_base_word: u32, tag: u32, vertex: u32) -> Option<u64> {
+    if (tag & 0x8000_0000u32) == 0u32 {
+        let w = tag + vertex * 3u32
+        if w < delta_base_word { return .None }
+        let local = (w - delta_base_word).to_u64()
+        return if local + 3u64 <= delta_words.len() { .Some(local) } else { .None }
+    }
+    let first = tag & 0x7fff_ffffu32
+    if first < delta_base_word { return .None }
+    let first_local = (first - delta_base_word).to_u64()
+    let table = first_local + (vertex >> 6u32).to_u64() * 3u64
+    if table + 3u64 > delta_words.len() { return .None }
+    let high = (vertex & 32u32) != 0u32
+    let bit = 1u32 << (vertex & 31u32)
+    let lo = delta_words[table + 1u64]
+    let mask = if high { delta_words[table + 2u64] } else { lo }
+    if (mask & bit) == 0u32 { return .None }
+    let rank = diag_popcount_u32(mask & (bit - 1u32)) + (if high { diag_popcount_u32(lo) } else { 0u32 })
+    let out = first_local + (delta_words[table] + rank).to_u64() * 3u64
+    if out + 3u64 <= delta_words.len() { .Some(out) } else { .None }
+}
+
+priv fn diag_unpack_snorm16_pair(w: u32) -> (f32, f32) {
+    let lo_u = w & 0xffffu32
+    let hi_u = (w >> 16u32) & 0xffffu32
+    let lo_i = if lo_u >= 32768u32 { lo_u.to_i32() - 65536i32 } else { lo_u.to_i32() }
+    let hi_i = if hi_u >= 32768u32 { hi_u.to_i32() - 65536i32 } else { hi_u.to_i32() }
+    (pe_math.f32_clamp(lo_i.to_f32() / 32767.0f32, -1.0f32, 1.0f32), pe_math.f32_clamp(hi_i.to_f32() / 32767.0f32, -1.0f32, 1.0f32))
+}
+
+priv fn diag_project_world_json(clip: pe_math.Mat4, w: u32, h: u32, p: pe_math.Vec3) -> str {
+    let q = clip.mul_vec4(p.extend(1.0f32))
+    if q.w <= 0.0f32 { return "null" }
+    let inv_w = 1.0f32 / q.w
+    let nx = q.x * inv_w
+    let ny = q.y * inv_w
+    let nz = q.z * inv_w
+    let px = (nx * 0.5f32 + 0.5f32) * w.to_f32()
+    let py = (0.5f32 - ny * 0.5f32) * h.to_f32()
+    let inside = std.f32.abs(nx) <= 1.0f32 && std.f32.abs(ny) <= 1.0f32 && nz >= 0.0f32 && nz <= 1.0f32
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.key("pixel")
+    jw.begin_array()
+    jw.f64(px.to_f64())
+    jw.f64(py.to_f64())
+    jw.end_array()
+    jw.field_f64("axialMetres", q.w.to_f64())
+    jw.field_f64("deviceDepth", nz.to_f64())
+    jw.field_bool("inside", inside)
+    jw.end_object()
+    jw.finish()
+}
+
+/// Extracted diagnostic JSON fragments produced from the committed GPU state of `Painter`.
+pub struct DiagSceneReport {
+    pub pose_json: str
+    pub visuals_json: str
+    pub draw_groups_json: str
+    pub submissions_json: str
+    pub draw_digest: str
+}
+
+/// Extracts exact posed world bounds (from the read-back GPU indices & packed GPU vertices +
+/// `PiecePoses` morph weights/deltas/skin joints), posed joint rows, `visuals` audit rows,
+/// `drawGroups`, and `submissions`, while adding `bounds`, `skeleton`, and `joints` strokes
+/// to `sketch`.
+pub fn Painter.extract_diag_pose_and_visuals(
+    t: Painter,
+    geo: GpuDiagGeoReadback,
+    indices_raw: [u8],
+    vertices_raw: [u8],
+    delta_words: [u32],
+    labels: [(u32, str)],
+    terrain: world.Terrain,
+    ground_y: Option<f32>,
+    low: u32,
+    high: u32,
+    mut sketch: DiagnosticSketch,
+) -> DiagSceneReport {
+    let (_, drawn_sz, clip_arr, _, _) = t.diag_frame_meta()
+    let (w, h) = (drawn_sz[0u64], drawn_sz[1u64])
+    let clip = pe_math.Mat4.from_cols_array(clip_arr)
+    let label_of = |tag: u32| -> Option<str> {
+        for i in 0u64..labels.len() {
+            if labels[i].0 == tag { return .Some(labels[i].1.clone()) }
+        }
+        .None
+    }
+
+    // 1. `drawGroups`, `submissions`, `drawDigest`
+    let static_tris: u64 = 0u64
+    static_tris += t.scenery.instanced_triangles()
+    for i in 0u64..t.scenery.runs.len() { static_tris += t.scenery.runs[i][1u64].to_u64() / 3u64 }
+    let vis_calls: u64 = 0u64
+    let vis_tris: u64 = 0u64
+    let vis_insts: u64 = 0u64
+    let dg_buf = Vec.new<u8>()
+    push_word(mut dg_buf, static_tris.to_u32())
+    let sub_w = std.json.Writer.new()
+    sub_w.begin_object()
+    let total_subs: u64 = 0u64
+    let sub_rows_w = std.json.Writer.new()
+    sub_rows_w.begin_array()
+    if static_tris > 0u64 {
+        sub_rows_w.begin_object()
+        sub_rows_w.field_str("group", "static")
+        sub_rows_w.field_u64("call", 0u64)
+        sub_rows_w.field_u64("firstIndex", 0u64)
+        sub_rows_w.field_u64("indices", static_tris * 3u64)
+        sub_rows_w.field_u64("firstInstance", 0u64)
+        sub_rows_w.field_u64("instances", 1u64)
+        sub_rows_w.field_u64("indexedTriangles", static_tris)
+        sub_rows_w.end_object()
+        total_subs += 1u64
+    }
+    if !t.scene.is_empty() {
+        let m: view SceneModels = t.scene[0u64]
+        for phase in 0u64..DIAG_MODEL_BATCHES {
+            let batch: view PieceBatch = m.lists.diag_batch(phase)
+            for d in batch.draws {
+                let ninst = (d.to - d.from).to_u64()
+                let tris = (d.count.to_u64() / 3u64) * ninst
+                push_word(mut dg_buf, d.first)
+                push_word(mut dg_buf, d.count)
+                push_word(mut dg_buf, d.from)
+                push_word(mut dg_buf, d.to)
+                if total_subs < 65_536u64 {
+                    sub_rows_w.begin_object()
+                    sub_rows_w.field_str("group", "visual")
+                    sub_rows_w.field_u64("call", vis_calls)
+                    sub_rows_w.field_u64("firstIndex", d.first.to_u64())
+                    sub_rows_w.field_u64("indices", d.count.to_u64())
+                    sub_rows_w.field_u64("firstInstance", d.from.to_u64())
+                    sub_rows_w.field_u64("instances", ninst)
+                    sub_rows_w.field_u64("indexedTriangles", tris)
+                    sub_rows_w.end_object()
+                }
+                vis_calls += 1u64
+                vis_tris += tris
+                vis_insts += ninst
+                total_subs += 1u64
+            }
+        }
+    }
+    sub_rows_w.end_array()
+    sub_w.field_u64("count", total_subs)
+    sub_w.field_u64("omitted", if total_subs > 65_536u64 { total_subs - 65_536u64 } else { 0u64 })
+    jw_field_json(mut sub_w, "rows", sub_rows_w.finish())
+    sub_w.end_object()
+    let submissions_json = sub_w.finish()
+
+    let dg_w = std.json.Writer.new()
+    dg_w.begin_object()
+    dg_w.key("static")
+    dg_w.begin_object()
+    dg_w.field_u64("calls", if static_tris > 0u64 { 1u64 } else { 0u64 })
+    dg_w.field_u64("indexedTriangles", static_tris)
+    dg_w.field_u64("instances", if static_tris > 0u64 { 1u64 } else { 0u64 })
+    dg_w.end_object()
+    dg_w.key("prototype")
+    dg_w.begin_object()
+    dg_w.field_u64("calls", 0u64)
+    dg_w.field_u64("indexedTriangles", 0u64)
+    dg_w.field_u64("instances", 0u64)
+    dg_w.field_u64("sourceRanges", 0u64)
+    dg_w.field_u64("indirect", 0u64)
+    dg_w.end_object()
+    dg_w.key("visual")
+    dg_w.begin_object()
+    dg_w.field_u64("calls", vis_calls)
+    dg_w.field_u64("indexedTriangles", vis_tris)
+    dg_w.field_u64("instances", vis_insts)
+    dg_w.field_u64("sourceRanges", vis_calls)
+    dg_w.field_u64("indirect", 0u64)
+    dg_w.end_object()
+    dg_w.end_object()
+    let draw_groups_json = dg_w.finish()
+    let draw_digest = pe_codec.digest(dg_buf.view_of())
+
+    // 2. Use the same submitted actor rows and evaluated contacts as the live presentation.
+    let vis_w = std.json.Writer.new()
+    vis_w.begin_array()
+    let joint_rows_json = Vec.new<str>()
+    let total_joints: u64 = 0u64
+    if !t.scene.is_empty() && !t.scene[0u64].living.is_empty() {
+        let m: view SceneModels = t.scene[0u64]
+        let l: view LivingModels = m.living[0u64]
+        let p: view PiecePoses = l.posed
+
+        let actor_global = 0u64
+        let first = 0u64
+        for g in 0u64..m.lists.groups.len() {
+            for ai in 0u64..m.lists.groups[g].actors.len() {
+                let actor: view SceneActor = m.lists.groups[g].actors[ai]
+                if actor_global >= l.shown.len() { break }
+                let tag = actor.tag
+                let end = if actor.posed is .None { first } else { first + actor.parts.len() }
+                if end > p.parts.len() { break }
+                write_actor_mark(mut vis_w, l, actor, actor_global, first, end)
+                if low > 0u32 && tag >= low && tag <= high {
+                    for ppi in first..end {
+                        let local_part = ppi - first
+                        let pp: view PosedPart = p.parts[ppi]
+                        let rig: view world.Rig = l.models[pp.model.to_u64()].model.rig
+                        if pp.sample is .Some(samp_u32) {
+                            let samp: view PoseSample = p.samples[samp_u32.to_u64()]
+                            let is_skin_node = Vec.filled<bool>(rig.nodes.len(), false)
+                            for ski in 0u64..rig.skins.len() {
+                                for ji in 0u64..rig.skins[ski].joints.len() {
+                                    let jn = rig.skins[ski].joints[ji]
+                                    if jn < is_skin_node.len() { is_skin_node[jn] = true }
+                                }
+                            }
+                            let node_world = Vec.with_capacity<pe_math.Mat4>(rig.nodes.len())
+                            for ni in 0u64..rig.nodes.len() {
+                                let nm = if ni < samp.pose.nodes.len() { pp.stood.mul_mat4(samp.pose.nodes[ni]) } else { pp.stood }
+                                node_world.push(nm)
+                            }
+                            for ni in 0u64..rig.nodes.len() {
+                                let rn: view world.RigNode = rig.nodes[ni]
+                                let nw = node_world[ni]
+                                let pos3 = nw.w_axis.truncate()
+                                let parent_pos_opt: Option<pe_math.Vec3> = match rn.parent {
+                                    .Some(par) if par < node_world.len() => .Some(node_world[par].w_axis.truncate())
+                                    _ => .None
+                                }
+                                if parent_pos_opt is .Some(ap) {
+                                    sketch.line("skeleton", ap, pos3, DIAG_COLOR_BONE, 1.55f32)
+                                }
+                                let is_sock = !is_skin_node[ni] && rn.name.starts_with("socket.")
+                                let col = if is_sock { DIAG_COLOR_SOCKET } else if parent_pos_opt is .None { DIAG_COLOR_ROOT } else { DIAG_COLOR_JOINT }
+                                sketch.line("skeleton", pos3, pos3, col, 2.6f32)
+                                sketch.line("joints", pos3, pos3, col, 3.4f32)
+                                total_joints += 1u64
+                                if joint_rows_json.len() < DIAG_MAX_JOINTS {
+                                    let jw = std.json.Writer.new()
+                                    jw.begin_object()
+                                    jw.field_u64("tag", tag.to_u64())
+                                    jw.field_u64("part", local_part)
+                                    jw.field_u64("node", ni)
+                                    jw.field_str("name", rn.name)
+                                    jw.field_bool("skin", is_skin_node[ni])
+                                    match rn.parent {
+                                        .Some(par) => jw.field_u64("parent", par)
+                                        .None => jw.field_null("parent")
+                                    }
+                                    jw.key("world")
+                                    jw.begin_array()
+                                    jw.f64(pos3.x.to_f64()); jw.f64(pos3.y.to_f64()); jw.f64(pos3.z.to_f64())
+                                    jw.end_array()
+                                    jw_field_json(mut jw, "projected", diag_project_world_json(clip, w, h, pos3))
+                                    match parent_pos_opt {
+                                        .Some(ap) => jw.field_f64("length", pos3.distance(ap).to_f64())
+                                        .None => jw.field_null("length")
+                                    }
+                                    if is_sock {
+                                        let nb: [u8] = rn.name
+                                        jw.field_str("socket", std.text.from_utf8_lossy(nb[7u64..nb.len()]))
+                                        let cols = nw.to_cols_array()
+                                        jw.key("matrix")
+                                        jw.begin_array()
+                                        for ci in 0u64..16u64 { jw.f64(cols[ci].to_f64()) }
+                                        jw.end_array()
+                                    }
+                                    jw.end_object()
+                                    joint_rows_json.push(jw.finish())
+                                }
+                            }
+                        }
+                    }
+                }
+                first = end
+                actor_global += 1u64
+            }
+        }
+    }
+    vis_w.end_array()
+    let visuals_json = vis_w.finish()
+
+    // 3. Exact submitted GPU vertex bounds for `low..=high` (mirroring `pose.rs::visual_bounds` + `visual.rs`)
+    if low == 0u32 {
+        let pw = std.json.Writer.new()
+        pw.begin_object()
+        pw.field_bool("available", false)
+        pw.field_str("reason", "Choose an entity for posed geometry measurements")
+        pw.key("joints"); pw.begin_array(); pw.end_array()
+        pw.key("bounds"); pw.begin_array(); pw.end_array()
+        pw.end_object()
+        return DiagSceneReport { pose_json: pw.finish(), visuals_json, draw_groups_json, submissions_json, draw_digest }
+    }
+
+    let tag_lo = pe_math.Vec3.new(std.f32.MAX, std.f32.MAX, std.f32.MAX)
+    let tag_hi = pe_math.Vec3.new(-std.f32.MAX, -std.f32.MAX, -std.f32.MAX)
+    let min_gap: f32 = std.f32.INFINITY
+    let closest = pe_math.Vec3.zero()
+    let samples: u64 = 0u64
+    let submitted_tris: u64 = 0u64
+    let draw_groups_n: u64 = 0u64
+    let measured_tag: u32 = low
+    let measured_ok = false
+
+    if geo.has_data && !t.scene.is_empty() && !t.scene[0u64].living.is_empty() && vertices_raw.len() >= 64u64 {
+        let m: view SceneModels = t.scene[0u64]
+        let l: view LivingModels = m.living[0u64]
+        let p: view PiecePoses = l.posed
+        let delta_base_word = (p.room * 4u64).to_u32()
+
+        // Convert packed GPU vertex bytes -> `Vec<u32>` words
+        let v_word_count = vertices_raw.len() / 4u64
+        let v_words = Vec.with_capacity<u32>(v_word_count)
+        for wi in 0u64..v_word_count {
+            v_words.push(read_le_u32(vertices_raw, wi * 4u64))
+        }
+
+        // Cache unpacked vertex groups by block index so each group unpacks at most once
+        let unpacked_groups = std.Map.new<u32, (u32, Vec<art.ModelVertex>)>()
+
+        for di in 0u64..geo.draws.len() {
+            let gd: view GpuDiagMatchedDraw = geo.draws[di]
+            // Gather unique card indices for this draw
+            let card_ids = Vec.with_capacity<u32>(gd.index_count.to_u64())
+            for k in 0u64..gd.index_count.to_u64() {
+                let off = gd.idx_byte_offset + k * 4u64
+                if off + 4u64 <= indices_raw.len() {
+                    card_ids.push(read_le_u32(indices_raw, off))
+                }
+            }
+            card_ids.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
+            card_ids.dedup()
+
+            // Unpack any vertex groups touched by `card_ids`
+            for ci in 0u64..card_ids.len() {
+                let cid = card_ids[ci]
+                let grp = cid >> art.VISUAL_PACK_LOCAL_BITS
+                if unpacked_groups.get_view(grp) is .None {
+                    let word_off = grp.to_u64() * art.VISUAL_PACK_BLOCK
+                    if art.PackHead.read_at(v_words.view_of(), word_off) is .Some(head) {
+                        let gv = Vec.new<art.ModelVertex>()
+                        head.unpack(v_words.view_of(), mut gv)
+                        unpacked_groups.insert(grp, (head.first, move gv))
+                    }
+                }
+            }
+
+            // Evaluate every matched instance in this draw with its EXACT GPU morphs, skin joints, and world matrix!
+            for mi in 0u64..gd.instance_indices.len() {
+                let inst_idx = gd.instance_indices[mi].to_u64()
+                if inst_idx >= m.lists.instances.len() { continue }
+                let row = m.lists.instances[inst_idx]
+                measured_tag = row.refs[0u64] & ROW_TAG_MASK
+                let world_m = rows_place(row.current)
+                let joint_word_val = row.refs[1u64] & ROW_JOINT_MASK
+                let has_joints = joint_word_val > 0u32
+                let joint_base = if has_joints { (joint_word_val - 1u32).to_u64() } else { 0u64 }
+
+                // Locate morph header + target rows in `p.shapes` (`row.refs[3] >> 8`)
+                let morph_row_1 = row.refs[3u64] >> 8u32
+                let has_morph = morph_row_1 > 0u32 && morph_row_1.to_u64() > p.slab_room
+                let shape_head_idx = if has_morph { morph_row_1.to_u64() - 1u64 - p.slab_room } else { 0u64 }
+                let shape_vbase: u32 = 0u32
+                let shape_count: u64 = 0u64
+                if has_morph && shape_head_idx < p.shapes.len() {
+                    shape_vbase = p.shapes[shape_head_idx][0u64]
+                    shape_count = p.shapes[shape_head_idx][1u64].to_u64()
+                    if shape_head_idx + 1u64 + shape_count > p.shapes.len() { shape_count = 0u64 }
+                }
+
+                draw_groups_n += 1u64
+                submitted_tris += gd.index_count.to_u64() / 3u64
+
+                for ci in 0u64..card_ids.len() {
+                    if samples >= DIAG_MAX_SAMPLES { break }
+                    let cid = card_ids[ci]
+                    let grp = cid >> art.VISUAL_PACK_LOCAL_BITS
+                    let local_k = (cid & (art.VISUAL_PACK_GROUP.to_u32() - 1u32)).to_u64()
+                    let .Some(entry) = unpacked_groups.get_view(grp) else { continue }
+                    if local_k >= entry.1.len() { continue }
+                    let vtx = entry.1[local_k]
+                    let v_index = entry.0 + local_k.to_u32()
+
+                    // 1. Apply exact GPU morph deltas (`main.wgsl::morph_vertex`)
+                    let pos = pe_math.Vec3.from_array(vtx.pos)
+                    if shape_count > 0u64 && v_index >= shape_vbase {
+                        let rel_v = v_index - shape_vbase
+                        for ti in 0u64..shape_count {
+                            let trow = p.shapes[shape_head_idx + 1u64 + ti]
+                            let weight = std.f32.from_bits(trow[2u64])
+                            if weight == 0.0f32 { continue }
+                            let scale = std.f32.abs(std.f32.from_bits(trow[1u64]))
+                            if diag_morph_word_addr(delta_words, delta_base_word, trow[0u64], rel_v) is .Some(waddr) {
+                                let (dx, dy) = diag_unpack_snorm16_pair(delta_words[waddr])
+                                let (dz, _) = diag_unpack_snorm16_pair(delta_words[waddr + 1u64])
+                                pos = pos.add(pe_math.Vec3.new(dx * scale * weight, dy * scale * weight, dz * scale * weight))
+                            }
+                        }
+                    }
+
+                    // 2. Apply exact GPU skin joint palette (`p.joints`)
+                    if has_joints {
+                        let skinned = pe_math.Vec3.zero()
+                        let wsum: u32 = 0u32
+                        for bi in 0u64..4u64 {
+                            let bw = vtx.weights[bi]
+                            if bw == 0u8 { continue }
+                            wsum += bw.to_u32()
+                            let ji = joint_base + vtx.joints[bi].to_u64()
+                            if ji >= p.homes && (ji - p.homes) < p.joints.len() {
+                                let jm = pe_math.Mat4.from_cols_array(p.joints[ji - p.homes].current)
+                                skinned = skinned.add(jm.transform_point3(pos).scale(bw.to_f32() / 255.0f32))
+                            } else {
+                                skinned = skinned.add(pos.scale(bw.to_f32() / 255.0f32))
+                            }
+                        }
+                        if wsum > 0u32 { pos = skinned }
+                    }
+
+                    // 3. Apply world instance matrix (`ObjectRow.current`)
+                    let wp = world_m.transform_point3(pos)
+                    if wp.is_finite() {
+                        tag_lo = tag_lo.min(wp)
+                        tag_hi = tag_hi.max(wp)
+                        samples += 1u64
+                        measured_ok = true
+                        let ref_h: Option<f32> = match ground_y {
+                            .Some(gy) => .Some(gy)
+                            .None => if terrain.form != .Void { .Some(terrain.height(wp.x, wp.z)) } else { .None }
+                        }
+                        if ref_h is .Some(hval) {
+                            let gap = wp.y - hval
+                            if gap < min_gap {
+                                min_gap = gap
+                                closest = wp
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build `pose` JSON + emit `bounds` cube & ground-gap strokes
+    let pose_w = std.json.Writer.new()
+    pose_w.begin_object()
+    pose_w.field_bool("available", measured_ok)
+    if measured_ok {
+        pose_w.field_null("reason")
+    } else {
+        pose_w.field_str("reason", "No submitted matching vertices. Check visibility and residency.")
+    }
+    pose_w.key("bounds")
+    pose_w.begin_array()
+    if measured_ok {
+        sketch.cube("bounds", pe_math.Mat4.identity(), tag_lo, tag_hi, DIAG_COLOR_BOUNDS)
+        let ent_name = label_of(measured_tag)
+        pose_w.begin_object()
+        pose_w.field_u64("tag", measured_tag.to_u64())
+        match ent_name { .Some(en) => pose_w.field_str("entity", en), .None => pose_w.field_null("entity") }
+        pose_w.field_str("source", "visual")
+        pose_w.key("min")
+        pose_w.begin_array(); pose_w.f64(tag_lo.x.to_f64()); pose_w.f64(tag_lo.y.to_f64()); pose_w.f64(tag_lo.z.to_f64()); pose_w.end_array()
+        pose_w.key("max")
+        pose_w.begin_array(); pose_w.f64(tag_hi.x.to_f64()); pose_w.f64(tag_hi.y.to_f64()); pose_w.f64(tag_hi.z.to_f64()); pose_w.end_array()
+        let sz = tag_hi.sub(tag_lo)
+        pose_w.key("size")
+        pose_w.begin_array(); pose_w.f64(sz.x.to_f64()); pose_w.f64(sz.y.to_f64()); pose_w.f64(sz.z.to_f64()); pose_w.end_array()
+        pose_w.field_u64("drawGroups", draw_groups_n)
+        pose_w.field_u64("submittedTriangles", submitted_tris)
+        pose_w.field_u64("vertexSamples", samples)
+        pose_w.key("layers"); pose_w.begin_array(); pose_w.end_array()
+        pose_w.key("groundGap")
+        pose_w.begin_object()
+        if std.f32.is_finite(min_gap) {
+            let base_p = closest.sub(pe_math.Vec3.new(0.0f32, min_gap, 0.0f32))
+            let gcol = if min_gap < 0.0f32 { 0xff573bu32 } else { 0xffda75u32 }
+            sketch.line("bounds", closest, base_p, gcol, 2.0f32)
+            sketch.line("bounds", closest, closest, gcol, 3.0f32)
+            pose_w.field_f64("metres", min_gap.to_f64())
+            pose_w.key("point"); pose_w.begin_array(); pose_w.f64(closest.x.to_f64()); pose_w.f64(closest.y.to_f64()); pose_w.f64(closest.z.to_f64()); pose_w.end_array()
+            pose_w.key("ground"); pose_w.begin_array(); pose_w.f64(base_p.x.to_f64()); pose_w.f64(base_p.y.to_f64()); pose_w.f64(base_p.z.to_f64()); pose_w.end_array()
+            jw_field_json(mut pose_w, "pixel", diag_project_world_json(clip, w, h, closest))
+            pose_w.field_str("reference", if !(ground_y is .None) { "plane" } else { "terrain" })
+        } else {
+            pose_w.field_null("metres")
+            pose_w.field_str("reason", "No terrain in this world. Supply groundY for a reference plane.")
+        }
+        pose_w.end_object()
+        pose_w.field_null("rigidSupportRay")
+        pose_w.end_object()
+    }
+    pose_w.end_array()
+    pose_w.field_str("source", "submitted LOD vertices, blend shapes and current skin matrices before shader-only wind and opacity")
+    pose_w.field_u64("geometryReadBytes", geo.indices_bytes + geo.vertices_bytes)
+    pose_w.field_u64("vertexSamples", samples)
+    pose_w.key("joints")
+    pose_w.begin_array()
+    for ji in 0u64..joint_rows_json.len() {
+        jw_elem_json(mut pose_w, joint_rows_json[ji])
+    }
+    pose_w.end_array()
+    pose_w.field_u64("jointCount", total_joints)
+    pose_w.field_u64("jointRowsOmitted", if total_joints > joint_rows_json.len() { total_joints - joint_rows_json.len() } else { 0u64 })
+    pose_w.field_str("jointSource", "sampled visual hierarchy")
+    if total_joints == 0u64 {
+        pose_w.field_str("jointUnavailable", "No active rig for this subject")
+    } else {
+        pose_w.field_null("jointUnavailable")
+    }
+    pose_w.end_object()
+
+    DiagSceneReport {
+        pose_json: pose_w.finish()
+        visuals_json
+        draw_groups_json
+        submissions_json
+        draw_digest
+    }
+}
+
+/// Returns `(detail_page_id, delta_base_offset)` for every model whose finer LOD morph
+/// deltas have been installed into `LivingModels.table`, so the diagnostic host can mirror
+/// `LivingModels.table` delta words for exact CPU bounds verification without mutating GPU state.
+pub fn Painter.diag_refined_delta_offsets(t: Painter) -> Vec<(u32, u32)> {
+    let out = Vec.new<(u32, u32)>()
+    if t.scene.is_empty() || t.scene[0u64].living.is_empty() { return out }
+    let l: view LivingModels = t.scene[0u64].living[0u64]
+    for slot in 0u64..l.models.len() {
+        let m: view art.Model = l.models[slot].model
+        let .Some(det) = m.detail else { continue }
+        for pi in 0u64..m.pieces.len() {
+            if pi >= l.poses[slot].shapes.len() { break }
+            if m.pieces[pi].detail_morph is .Some(orig) {
+                if l.poses[slot].shapes[pi].detail is .Some(inst) {
+                    if inst.first >= orig.first {
+                        out.push((det.page, inst.first - orig.first))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Converts a slice of `art.MorphDelta` into little-endian `u32` words (3 words per delta)
+/// placed at `delta_offset * 3` inside `words` (growing `words` with zeros if needed).
+pub fn diag_put_morph_deltas_words(mut words: Vec<u32>, delta_offset: u32, deltas: [art.MorphDelta]) {
+    if deltas.is_empty() { return }
+    let bytes = std.pod.slice_to_bytes<art.MorphDelta>(deltas)
+    let start_w = delta_offset.to_u64() * 3u64
+    let n_words = bytes.len() / 4u64
+    let need = start_w + n_words
+    while words.len() < need { words.push(0u32) }
+    for i in 0u64..n_words {
+        words[start_w + i] = read_le_u32(bytes, i * 4u64)
+    }
+}

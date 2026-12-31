@@ -1,0 +1,221 @@
+/// Tests of `animated.blood`.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Unit & End-to-End Parity Tests (`animated-regions-export.mjs` 1:1 coverage)
+// ---------------------------------------------------------------------------
+
+priv fn test_bend_arm_rig(elbow_name: str, turn: f32) -> (Rig, Vec<RigKey>) {
+    let rig = Rig.none()
+    rig.nodes.push(RigNode {
+        name: "root"
+        parent: .None
+        rest: BoneTrs { translation: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
+        matrix: .None
+    })
+    rig.nodes.push(RigNode {
+        name: elbow_name.clone()
+        parent: .Some(0u64)
+        rest: BoneTrs { translation: [0.0f32, 1.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
+        matrix: .None
+    })
+    // Bend elbow from 0 deg at t=0 to `turn * 90 deg` around +X at t=0.5s (moves local +Y [0,0.75,0] toward +Z when turn > 0!)
+    let half = turn * 0.7853981633974483f32
+    let sx = std.f32.sin(half)
+    let cx = std.f32.cos(half)
+    let keys = Vec.new<RigKey>()
+    keys.push(RigKey { time: 0.0f32, value: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+    keys.push(RigKey { time: 0.5f32, value: [sx, 0.0f32, 0.0f32, cx] })
+    let chs = Vec.new<RigChannel>()
+    chs.push(RigChannel { node: 1u64, path: .Rotation, curve: .Linear, first: 0u64, count: 2u64 })
+    rig.clips.push(RigClip { name: "bend", length: 0.5f32, channels: move chs })
+    (move rig, move keys)
+}
+
+priv fn test_arm_asset_json(elbow_name: str, turn: f32) -> str {
+    let (rig, keys) = test_bend_arm_rig(elbow_name, turn)
+    let digest = pe_codec.digest_str("arm:${elbow_name}:${turn}")
+    let rig_id = rig_identity(rig, keys.view_of(), [], .None)
+    let pin = match encode_pose_binding_json(digest, digest, .Some(rig_id), rig, keys.view_of(), [], .None) {
+        .Ok(j) => move j
+        .Err(_) => "{}"
+    }
+    "{\"digest\":\"${digest}\",\"format\":\"model\",\"source\":\"assets/data/${digest}.model\",\"license\":\"CC0\",\"author\":\"Test\",\"distribute\":true,\"bytes\":64,\"settings\":{\"visual\":true,\"poseBinding\":${pin}}}"
+}
+
+test "animated: poseBinding encode/decode round-trip and check_hit_regions validation" {
+    let (rig, keys) = test_bend_arm_rig("elbow", 1.0f32)
+    let digest = pe_codec.digest_str("roundtrip-arm")
+    let rig_id = rig_identity(rig, keys.view_of(), [], .None)
+    let .Ok(pin_json) = encode_pose_binding_json(digest, digest, .Some(rig_id.clone()), rig, keys.view_of(), [], .None) else {
+        assert false; return
+    }
+    let .Ok(pin_val) = json_parse(pin_json) else { assert false; return }
+    let .Ok(ba) = decode_pose_binding(pin_val.clone()) else { assert false; return }
+    assert ba.mesh_id == digest && ba.rig_id == rig_id && ba.rig.nodes.len() == 2u64 && ba.tracks.exact.len() == 2u64
+    let .Ok(names) = pose_binding_node_names(pin_val) else { assert false; return }
+    assert names.len() == 2u64 && names[0u64] == "elbow" && names[1u64] == "root"
+
+    // 1. Bound project with valid `elbow` bone passes `check_hit_regions`
+    let game_ok = "{\"schema\":1,\"id\":\"hr-ok\",\"name\":\"HR\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"sdk\":{\"version\":1},\"state\":{},\"controls\":{\"move\":false},\"physics\":{\"hitRegions\":[{\"actor\":\"arm\",\"layer\":4,\"surface\":\"enamel\",\"regions\":[{\"name\":\"tip\",\"bone\":\"elbow\",\"offset\":[0,0.75,0],\"shape\":{\"type\":\"sphere\",\"radius\":0.125}}]}]}}}"
+    let scene_ok = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1,4]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"arm\",\"name\":\"arm\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{\"receive\":false},\"Visual\":{\"kind\":\"model\",\"asset\":\"tube\",\"clip\":\"bend\",\"gi\":false}}}]}"
+    let texts_ok = ProjectTexts.new(game_ok)
+    let _ = texts_ok.scenes.insert("main", scene_ok.clone())
+    let _ = texts_ok.assets.insert("tube", test_arm_asset_json("elbow", 1.0f32))
+    let p_ok = read_project_playable(texts_ok).project
+    assert check_hit_regions(p_ok) is .Ok(_)
+
+    // 2. Unbound asset fails with `hitRegions.arm` + `rebind: true`
+    let texts_unbound = ProjectTexts.new(game_ok)
+    let _ = texts_unbound.scenes.insert("main", scene_ok.clone())
+    let _ = texts_unbound.assets.insert("tube", "{\"digest\":\"${digest}\",\"format\":\"model\",\"source\":\"assets/data/${digest}.model\",\"license\":\"CC0\",\"author\":\"Test\",\"distribute\":true,\"bytes\":64,\"settings\":{\"visual\":true}}")
+    let p_unbound = read_project_playable(texts_unbound).project
+    match check_hit_regions(p_unbound) {
+        .Err(why) => {
+            assert why.contains("hitRegions.arm") && why.contains("rebind: true")
+        }
+        .Ok(_) => { assert false }
+    }
+
+    // 3. Renamed bone (`forearm` instead of `elbow`) fails with `hitRegions.arm` + `tube has no bone elbow`
+    let texts_ren = ProjectTexts.new(game_ok)
+    let _ = texts_ren.scenes.insert("main", scene_ok.clone())
+    let _ = texts_ren.assets.insert("tube", test_arm_asset_json("forearm", -1.0f32))
+    let p_ren = read_project_playable(texts_ren).project
+    match check_hit_regions(p_ren) {
+        .Err(why) => {
+            assert why.contains("hitRegions.arm") && why.contains("tube has no bone elbow")
+        }
+        .Ok(_) => { assert false }
+    }
+}
+
+test "animated: hitRegions + raycast + bone queries + level switch match animated-regions-export.mjs" {
+    let region_script = r##"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let sec = tick.to_f64() / 60.0f64
+    let lid = ci.field("level").str_or("id", "") catch { _ => "" }
+    let tip_res = ci.field("results").field("tip").index(0) catch { _ => std.json.Cursor.new("{}") }
+    let pose_raw = std.text.from_utf8_lossy(tip_res.field("translation").raw() catch { _ => std.text.from_utf8_lossy(cs.field("pose").raw() catch { _ => "null" }) })
+    let px = tip_res.field("translation").index(0).as_f64() catch { _ => 0.0f64 }
+    let py = tip_res.field("translation").index(1).as_f64() catch { _ => 0.0f64 }
+    let pz = tip_res.field("translation").index(2).as_f64() catch { _ => 0.0f64 }
+    let ray_z = pz + 2.0f64
+    let ray_res = ci.field("results").field("ray").index(0) catch { _ => std.json.Cursor.new("{}") }
+    let hit_id = ray_res.str_or("id", "") catch { _ => "" }
+    let hit_raw = std.text.from_utf8_lossy(cs.field("hit").raw() catch { _ => "null" })
+    if hit_id != "" {
+        let hit_reg = ray_res.str_or("region", "") catch { _ => "" }
+        let hit_bone = ray_res.str_or("bone", "") catch { _ => "" }
+        let hit_surf = ray_res.str_or("surface", "") catch { _ => "" }
+        hit_raw = "[\"${hit_id}\",\"${hit_reg}\",\"${hit_bone}\",\"${hit_surf}\"]"
+    }
+    let reqs = "{\"tip\":{\"type\":\"hitRegions\",\"actor\":\"arm\"},\"ray\":{\"type\":\"ray\",\"origin\":[${px},${py},${ray_z}],\"direction\":[0,0,-1],\"distance\":3,\"filter\":{\"terrain\":false,\"hitRegions\":true,\"mask\":4,\"limit\":1}}}"
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":{\"pose\":${pose_raw},\"hit\":${hit_raw},\"level\":\"${lid}\"},\"requests\":${reqs},\"actors\":{\"arm\":{\"clip\":\"bend\",\"seconds\":${sec},\"animation\":{\"rate\":0}}}")
+    if tick == 4u64 {
+        out.push_str(",\"level\":{\"to\":\"vault\"}")
+    }
+    out.push_str("}")
+    .Ok(out.into_str_lossy())
+}
+"##
+    let game_j = "{\"schema\":1,\"id\":\"arm-reg\",\"name\":\"ArmReg\",\"scene\":\"main\",\"seed\":7,\"rules\":\"game\",\"play\":{\"sdk\":{\"version\":1},\"state\":{},\"controls\":{\"move\":false},\"physics\":{\"hitRegions\":[{\"actor\":\"arm\",\"layer\":4,\"surface\":\"enamel\",\"regions\":[{\"name\":\"tip\",\"bone\":\"elbow\",\"offset\":[0,0.75,0],\"shape\":{\"type\":\"sphere\",\"radius\":0.125}}]}]},\"levels\":{\"version\":1,\"initial\":\"shore\",\"shared\":[\"camera\",\"arm\"],\"references\":[\"arm\"],\"scenes\":{\"shore\":{},\"vault\":{\"tags\":[\"vault\"]}}}}}"
+    let scene_j = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1,4]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"arm\",\"name\":\"arm\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{\"receive\":false},\"Visual\":{\"kind\":\"model\",\"asset\":\"tube\",\"clip\":\"bend\",\"gi\":false}}}]}"
+    let texts = ProjectTexts.new(game_j)
+    let _ = texts.scenes.insert("main", scene_j)
+    let _ = texts.scripts.insert("game", region_script)
+    let _ = texts.assets.insert("tube", test_arm_asset_json("elbow", 1.0f32))
+    let proj = read_project_playable(texts).project
+    let vmod = VenomScriptModule.for_project(proj)
+    let .Ok(run) = Run.start_with(proj, "", move vmod, NoPlugins {}, 7u32) else { assert false; return }
+
+    assert run.step_n(5u32) is .Ok(5u32)
+    let early_st = run.module.snapshot_state_json()
+    let .Ok(early_v) = json_parse(early_st) else { assert false; return }
+    assert !(early_v.get_view("pose") is .None) && !(early_v.get_view("pose") is .Some(.Null))
+
+    assert run.step_n(25u32) is .Ok(30u32)
+    let last_st = run.module.snapshot_state_json()
+    let .Ok(last_v) = json_parse(last_st) else { assert false; return }
+    std.test.assert_eq("level switched to vault", last_v.get_view("level") ?? std.json.Value.Null, std.json.Value.Str { value: "vault" })
+    assert std.json.encode<std.json.Value>(early_v.get_view("pose") ?? std.json.Value.Null) != std.json.encode<std.json.Value>(last_v.get_view("pose") ?? std.json.Value.Null)
+    std.test.assert_eq("ray hit region", std.json.encode<std.json.Value>(last_v.get_view("hit") ?? std.json.Value.Null), "[\"arm\",\"tip\",\"elbow\",\"enamel\"]")
+    if last_v.get_view("pose") is .Some(.List { items }) && items.len() == 3u64 {
+        let pz = items[2u64].as_f64() ?? 0.0
+        assert pz > 0.5
+    } else {
+        assert false
+    }
+}
+
+test "animated: cutscene actor look + additive joints staging and skip restore match animated-regions-export.mjs" {
+    let cutscene_script = r##"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let joint_res = ci.field("results").field("joint") catch { _ => std.json.Cursor.new("null") }
+    let matrix_raw = std.text.from_utf8_lossy(joint_res.field("matrix").raw() catch { _ => std.text.from_utf8_lossy(cs.field("matrix").raw() catch { _ => "null" }) })
+    let own_raw = std.text.from_utf8_lossy(ci.field("actors").field("arm").field("animation").raw() catch { _ => "null" })
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":{\"matrix\":${matrix_raw},\"own\":${own_raw}},\"requests\":{\"joint\":{\"type\":\"bone\",\"actor\":\"arm\",\"bone\":\"elbow\"}},\"actors\":{\"arm\":{\"clip\":\"bend\",\"seconds\":0.4,\"animation\":{\"rate\":0}}}")
+    if tick == 59u64 {
+        out.push_str(",\"sequence\":{\"play\":\"point\",\"skip\":true}")
+    } else if tick == 95u64 {
+        out.push_str(",\"sequence\":{\"skip\":true}")
+    }
+    out.push_str("}")
+    .Ok(out.into_str_lossy())
+}
+"##
+    let seq_j = "{\"version\":1,\"fps\":[60,1],\"shots\":[{\"id\":\"point\",\"range\":[0,40],\"tracks\":{\"eye\":[0,1,6],\"target\":[0,1,0],\"focalMm\":50},\"actors\":{\"arm\":{\"pose\":{\"look\":[{\"node\":\"elbow\",\"axis\":[0,1,0],\"limit\":3,\"target\":{\"keys\":[{\"frame\":0,\"value\":[2,1,0]},{\"frame\":30,\"value\":[-1,3,1]}]},\"weight\":{\"keys\":[{\"frame\":0,\"value\":0},{\"frame\":10,\"value\":1}]}}],\"joints\":[{\"node\":\"elbow\",\"additive\":true,\"rotation\":[0,0.6,0,0.8],\"weight\":{\"keys\":[{\"frame\":10,\"value\":0},{\"frame\":30,\"value\":1}]}}]}}}}]}"
+    let game_j = "{\"schema\":1,\"id\":\"arm-seq\",\"name\":\"ArmSeq\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"sdk\":{\"version\":1},\"state\":{},\"controls\":{\"move\":false},\"sequences\":{\"point\":${seq_j}}}}"
+    let scene_j = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1,6]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"arm\",\"name\":\"arm\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{},\"Visual\":{\"kind\":\"model\",\"asset\":\"tube\",\"clip\":\"bend\",\"gi\":false}}}]}"
+    let texts = ProjectTexts.new(game_j)
+    let _ = texts.scenes.insert("main", scene_j)
+    let _ = texts.scripts.insert("game", cutscene_script)
+    let _ = texts.assets.insert("tube", test_arm_asset_json("elbow", 1.0f32))
+    let proj = read_project_playable(texts).project
+    let vmod = VenomScriptModule.for_project(proj)
+    let .Ok(run) = Run.start_with(proj, "", move vmod, NoPlugins {}, 1u32) else { assert false; return }
+
+    let tip_of = |st_json: str| -> ([f64; 3], str) {
+        let .Ok(sv) = json_parse(st_json) else { return ([0.0, 0.0, 0.0], "") }
+        let own = match sv.get_view("own") { .Some(ov) => std.json.encode<std.json.Value>(ov), .None => "" }
+        if sv.get_view("matrix") is .Some(.List { items }) && items.len() == 16u64 {
+            let m = [0.0f64; 16]
+            for i in 0u64..16u64 { m[i] = items[i].as_f64() ?? 0.0 }
+            return ([m[4u64] * 0.75 + m[12u64], m[5u64] * 0.75 + m[13u64], m[6u64] * 0.75 + m[14u64]], move own)
+        }
+        ([0.0, 0.0, 0.0], move own)
+    }
+
+    assert run.step_n(50u32) is .Ok(50u32)
+    let (before_tip, before_own) = tip_of(run.module.snapshot_state_json())
+    assert before_own != "null" && before_own.contains("\"rate\":0")
+
+    // Tick 61 reads frame 0 (weight 0 -> matches before_tip!)
+    assert run.step_n(11u32) is .Ok(61u32)
+    let (f0_tip, f0_own) = tip_of(run.module.snapshot_state_json())
+    std.test.assert_eq("f0 own animation unchanged", f0_own, before_own)
+    let d0 = std.f64.sqrt((f0_tip[0u64] - before_tip[0u64]) * (f0_tip[0u64] - before_tip[0u64]) + (f0_tip[1u64] - before_tip[1u64]) * (f0_tip[1u64] - before_tip[1u64]) + (f0_tip[2u64] - before_tip[2u64]) * (f0_tip[2u64] - before_tip[2u64]))
+    assert d0 < 1e-6
+
+    // Tick 91 reads frame 30 (full look + additive joint -> moved > 0.3m!)
+    assert run.step_n(30u32) is .Ok(91u32)
+    let (f30_tip, f30_own) = tip_of(run.module.snapshot_state_json())
+    std.test.assert_eq("f30 own animation unchanged", f30_own, before_own)
+    let d30 = std.f64.sqrt((f30_tip[0u64] - before_tip[0u64]) * (f30_tip[0u64] - before_tip[0u64]) + (f30_tip[1u64] - before_tip[1u64]) * (f30_tip[1u64] - before_tip[1u64]) + (f30_tip[2u64] - before_tip[2u64]) * (f30_tip[2u64] - before_tip[2u64]))
+    assert d30 > 0.3
+
+    // Tick 95 requests skip -> tick 96 clears staged -> tick 97 matches before_tip!
+    assert run.step_n(6u32) is .Ok(97u32)
+    let (after_tip, after_own) = tip_of(run.module.snapshot_state_json())
+    std.test.assert_eq("after own animation unchanged", after_own, before_own)
+    let da = std.f64.sqrt((after_tip[0u64] - before_tip[0u64]) * (after_tip[0u64] - before_tip[0u64]) + (after_tip[1u64] - before_tip[1u64]) * (after_tip[1u64] - before_tip[1u64]) + (after_tip[2u64] - before_tip[2u64]) * (after_tip[2u64] - before_tip[2u64]))
+    assert da < 1e-6
+}

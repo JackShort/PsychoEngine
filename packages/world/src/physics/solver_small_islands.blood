@@ -1,0 +1,738 @@
+/// Solves small islands of bodies, many at a time.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Assembly Subdivision (matching `constraints.rs::Assembly`)
+// ---------------------------------------------------------------------------
+
+struct JointAssembly {
+    pub states: Vec<JointState>
+    pub ws: JointWorkspace
+    pub bodies: Vec<SolverBody>
+    pub places: Vec<u32>
+    pub busy: bool
+}
+
+@deterministic
+priv fn divide_assemblies(states: [JointState], moving: [SolverBody], most: u64) -> Option<Vec<JointAssembly>> {
+    if states.is_empty() { return .Some(Vec.new<JointAssembly>()) }
+    let nb = moving.len()
+    let bonds = JointBonds.new(nb)
+    for i in 0u64..states.len() {
+        let _ = bonds.join(states[i].pair, moving)
+    }
+    let owner = Vec.with_capacity<u32>(nb)
+    for _ in 0u64..nb { owner.push(NONE_U32) }
+    let assemblies = Vec.new<JointAssembly>()
+    for i in 0u64..states.len() {
+        let st = states[i]
+        let key_b = if moving[st.pair.a.to_u64()].dynamic { st.pair.a } else { st.pair.b }
+        let root_b = bonds.root(key_b).to_u64()
+        let own = owner[root_b]
+        if own == NONE_U32 {
+            let idx = assemblies.len().to_u32()
+            owner[root_b] = idx
+            assemblies.push(JointAssembly {
+                states: Vec.new<JointState>()
+                ws: JointWorkspace.new()
+                bodies: Vec.new<SolverBody>()
+                places: Vec.new<u32>()
+                busy: false
+            })
+            own = idx
+        }
+        assemblies[own.to_u64()].states.push(st)
+    }
+    for i in 0u64..assemblies.len() {
+        if assemblies[i].states.len() >= most { return .None }
+    }
+    let count = assemblies.len()
+    if count > 1u64 {
+        for ai in 0u64..count {
+            let pl = Vec.new<u32>()
+            for si in 0u64..assemblies[ai].states.len() {
+                pl.push(assemblies[ai].states[si].pair.a)
+                pl.push(assemblies[ai].states[si].pair.b)
+            }
+            // Insertion sort & dedup `pl`
+            for i in 1u64..pl.len() {
+                let k = pl[i]
+                let j = i
+                while j > 0u64 && pl[j - 1u64] > k { pl[j] = pl[j - 1u64]; j -= 1u64 }
+                pl[j] = k
+            }
+            let dedup = Vec.with_capacity<u32>(pl.len())
+            for i in 0u64..pl.len() {
+                if i == 0u64 || pl[i] != pl[i - 1u64] { dedup.push(pl[i]) }
+            }
+            for si in 0u64..assemblies[ai].states.len() {
+                let pa = assemblies[ai].states[si].pair.a
+                let pb = assemblies[ai].states[si].pair.b
+                let la: u32 = 0u32
+                let lb: u32 = 0u32
+                for k in 0u64..dedup.len() {
+                    if dedup[k] == pa { la = k.to_u32() }
+                    if dedup[k] == pb { lb = k.to_u32() }
+                }
+                assemblies[ai].states[si].pair = LocalPair { a: la, b: lb }
+            }
+            assemblies[ai].places = move dedup
+        }
+    }
+    .Some(move assemblies)
+}
+
+@deterministic
+priv fn assembly_pull_bodies(mut a: JointAssembly, moving: [SolverBody], moved: bool) {
+    if moved {
+        a.bodies.clear()
+        for i in 0u64..a.places.len() { a.bodies.push(moving[a.places[i].to_u64()]) }
+    } else {
+        for i in 0u64..a.places.len() {
+            let src: view SolverBody = moving[a.places[i].to_u64()]
+            a.bodies[i].v = src.v
+            a.bodies[i].w = src.w
+            a.bodies[i].woken = src.woken
+        }
+    }
+}
+
+@deterministic
+priv fn assembly_push_bodies(a: view JointAssembly, mut moving: [SolverBody]) {
+    for i in 0u64..a.places.len() {
+        let idx = a.places[i].to_u64()
+        let ab: view SolverBody = a.bodies[i]
+        if ab.dynamic {
+            moving[idx].v = ab.v
+            moving[idx].w = ab.w
+            moving[idx].woken = ab.woken
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Reusable Small-Island Scratch & Batched Parallel Output
+// ---------------------------------------------------------------------------
+
+struct SmallIslandScratch {
+    pub moving: Vec<SolverBody>
+    pub contacts: Vec<ContactConstraint>
+    pub joint_states: Vec<JointState>
+}
+
+fn SmallIslandScratch.new() -> SmallIslandScratch {
+    SmallIslandScratch {
+        moving: Vec.with_capacity<SolverBody>(16u64)
+        contacts: Vec.with_capacity<ContactConstraint>(16u64)
+        joint_states: Vec.new<JointState>()
+    }
+}
+
+@derive(Copy)
+struct SmallBodyOut {
+    pub global: u32
+    pub p: pe_math.DVec3
+    pub q: pe_math.DQuat
+    pub v: pe_math.DVec3
+    pub w: pe_math.DVec3
+    pub inv_inertia: pe_math.DMat3
+    pub up: pe_math.DVec3
+    pub woken: bool
+    pub has_lift: bool
+    pub lift: Option<f32>
+}
+
+@derive(Copy)
+struct SmallJointOut {
+    pub l_idx: u32
+    pub push: pe_math.DVec3
+    pub twist: pe_math.DVec3
+    pub peak_push: f64
+    pub peak_twist: f64
+}
+
+@derive(Copy)
+struct SmallDynSupport {
+    pub body_g: u32
+    pub sup_g: u32
+    pub y: f64
+}
+
+struct SmallBatchOut {
+    pub body_outs: Vec<SmallBodyOut>
+    pub joint_outs: Vec<SmallJointOut>
+    pub obs_outs: Vec<(u32, ObsRec)>
+    pub mf_outs: Vec<(u32, std.Cow<CachedManifold>)>
+    pub dyn_supports: Vec<SmallDynSupport>
+    pub shared_supports: Vec<SupportMark>
+    pub err: Option<str>
+}
+
+fn SmallBatchOut.new() -> SmallBatchOut {
+    SmallBatchOut {
+        body_outs: Vec.new<SmallBodyOut>()
+        joint_outs: Vec.new<SmallJointOut>()
+        obs_outs: Vec.new<(u32, ObsRec)>()
+        mf_outs: Vec.new<(u32, std.Cow<CachedManifold>)>()
+        dyn_supports: Vec.new<SmallDynSupport>()
+        shared_supports: Vec.new<SupportMark>()
+        err: .None
+    }
+}
+
+@deterministic
+priv fn solve_contacts_symm_bias(mut contacts: [ContactConstraint], mut moving: [SolverBody], inv_h: f64) {
+    let nc = contacts.len()
+    for c in 0u64..nc {
+        let p = contacts[c].pair
+        contacts[c].solve_at(mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, true)
+    }
+    if nc > 1u64 {
+        let c = nc
+        while c > 0u64 {
+            c -= 1u64
+            let p = contacts[c].pair
+            contacts[c].solve_at(mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, true)
+        }
+    }
+}
+
+@deterministic
+priv fn large_resolve_local(bodies: [Rigid], slot: [u32], bi: u64, mut moving_v: Vec<SolverBody>, mut na_map: [u32]) -> u32 {
+    if bodies[bi].is_dynamic() && !bodies[bi].sleeping {
+        return slot[bi]
+    }
+    let ex = na_map[bi]
+    if ex != NONE_U32 { return ex }
+    let idx = moving_v.len().to_u32()
+    let sb = if bodies[bi].is_dynamic() {
+        bodies[bi].to_immovable_solver_body(bi)
+    } else {
+        bodies[bi].to_solver_body(bi)
+    }
+    moving_v.push(sb)
+    na_map[bi] = idx
+    idx
+}
+
+@deterministic
+pub fn pair_is_excluded(excluded: [BodyPair], lo: u64, hi: u64) -> bool {
+    let l: u64 = 0u64
+    let h_i: u64 = excluded.len()
+    while l < h_i {
+        let m = l + (h_i - l) / 2u64
+        let ep = excluded[m]
+        if ep.a == lo && ep.b == hi { return true }
+        if ep.a < lo || (ep.a == lo && ep.b < hi) { l = m + 1u64 } else { h_i = m }
+    }
+    false
+}
+
+@deterministic
+priv fn solve_wide_batches_bias(
+    mut wb_v: [WideColorBatch],
+    ov_order: [u32],
+    ov_lo: u64,
+    ov_hi: u64,
+    mut cts: [ContactConstraint],
+    mut mov: [SolverBody],
+    inv_h: f64,
+) {
+    for c in 0u64..wb_v.len() {
+        wb_v[c].solve(mut cts, mut mov, inv_h, true)
+    }
+    for oi in ov_lo..ov_hi {
+        let idx = ov_order[oi].to_u64()
+        let p = cts[idx].pair
+        cts[idx].solve_at(mut mov, p.a.to_u64(), p.b.to_u64(), inv_h, true)
+    }
+}
+
+@deterministic
+priv fn pair_island_of(bodies: [Rigid], slot: [u32], still_idx: u64, a: u64, b: u64) -> u64 {
+    if bodies[a].is_dynamic() && !bodies[a].sleeping { slot[a].to_u64() }
+    else if bodies[b].is_dynamic() && !bodies[b].sleeping { slot[b].to_u64() }
+    else { still_idx }
+}
+
+@deterministic
+priv fn small_local_of(bodies: [Rigid], slot: [u32], dc: u64, bi: u64, mut mov: Vec<SolverBody>) -> u32 {
+    if bodies[bi].is_dynamic() && !bodies[bi].sleeping { return slot[bi] }
+    for idx in dc..mov.len() {
+        if mov[idx].global == bi.to_u32() { return idx.to_u32() }
+    }
+    let sb = if bodies[bi].is_dynamic() {
+        bodies[bi].to_immovable_solver_body(bi)
+    } else {
+        bodies[bi].to_solver_body(bi)
+    }
+    mov.push(sb)
+    (mov.len() - 1u64).to_u32()
+}
+
+/// Copies a small group of bodies with its contacts and joints into `sc`.
+@deterministic
+fn prepare_small_island(
+    mut sc: SmallIslandScratch,
+    isl: IslandRange,
+    bodies: [Rigid],
+    links: [LinkItem],
+    patches: [WitnessedPatch],
+    touches: [TouchItem],
+    cached_manifolds: [std.Cow<CachedManifold>],
+    slot: [u32],
+    island_bodies: [u32],
+    island_touches: [u32],
+    island_links: [u32],
+    impulses_push: [pe_math.DVec3],
+    impulses_twist: [pe_math.DVec3],
+    hertz: f64,
+    damping_ratio: f64,
+    contact_speed: f64,
+    h: f64,
+) {
+    sc.moving.clear()
+    sc.contacts.clear()
+    sc.joint_states.clear()
+
+    let dc = isl.b_hi - isl.b_lo
+    for bi_k in isl.b_lo..isl.b_hi {
+        let bi = island_bodies[bi_k].to_u64()
+        sc.moving.push(bodies[bi].to_solver_body(bi))
+    }
+    let empty_pts: [CachedPoint; 0] = []
+    for ti_k in isl.t_lo..isl.t_hi {
+        let t_idx = island_touches[ti_k]
+        let touch = touches[t_idx.to_u64()]
+        let wp: view WitnessedPatch = patches[touch.patch_idx.to_u64()]
+        let la = small_local_of(bodies, slot, dc, wp.pair.a, mut sc.moving)
+        let lb = small_local_of(bodies, slot, dc, wp.pair.b, mut sc.moving)
+        let lp = LocalPair { a: la, b: lb }
+        let fric = std.f64.sqrt(bodies[wp.pair.a].friction.to_f64() * bodies[wp.pair.b].friction.to_f64())
+        let rest = pe_math.f32_max(bodies[wp.pair.a].restitution, bodies[wp.pair.b].restitution).to_f64()
+        let ba: view SolverBody = sc.moving[la.to_u64()]
+        let bb: view SolverBody = sc.moving[lb.to_u64()]
+        if touch.cached_idx != NONE_U32 {
+            let cm: view CachedManifold = cached_manifolds[touch.cached_idx.to_u64()].view()
+            sc.contacts.push(ContactConstraint.prepare(
+                lp, wp.pair.a, wp.pair.b, t_idx, ba, bb,
+                wp.patch, fric, rest, hertz, damping_ratio, contact_speed, PHYS_SLOP, h,
+                .Some(cm.normal), cm.points.view_of(),
+            ))
+        } else {
+            sc.contacts.push(ContactConstraint.prepare(
+                lp, wp.pair.a, wp.pair.b, t_idx, ba, bb,
+                wp.patch, fric, rest, hertz, damping_ratio, contact_speed, PHYS_SLOP, h,
+                .None, empty_pts,
+            ))
+        }
+    }
+    for li_k in isl.l_lo..isl.l_hi {
+        let l_idx = island_links[li_k]
+        let lk = links[l_idx.to_u64()]
+        let la = small_local_of(bodies, slot, dc, lk.a, mut sc.moving)
+        let lb = small_local_of(bodies, slot, dc, lk.b, mut sc.moving)
+        sc.joint_states.push(JointState.from_impulses(LocalPair { a: la, b: lb }, l_idx, impulses_push[l_idx.to_u64()], impulses_twist[l_idx.to_u64()]))
+    }
+}
+
+@deterministic
+fn divide_small_joints(sc: SmallIslandScratch) -> Vec<JointAssembly> {
+    if sc.joint_states.is_empty() { return Vec.new<JointAssembly>() }
+    match divide_assemblies(sc.joint_states.view_of(), sc.moving.view_of(), 1000000000u64) {
+        .Some(a) => move a
+        .None => Vec.new<JointAssembly>()
+    }
+}
+
+/// Builds the rows of the joints for a substep. Joints and contacts begin with their last forces.
+@deterministic
+fn start_small_solve(
+    mut sc: SmallIslandScratch,
+    mut assemblies: Vec<JointAssembly>,
+    joints: [Joint],
+    links: [LinkItem],
+    h: f64,
+    tick_dt: f64,
+    first: bool,
+) {
+    let nc = sc.contacts.len()
+    let nm = sc.moving.len()
+    let na = assemblies.len()
+    if na == 1u64 {
+        assemblies[0u64].ws.begin(sc.moving.view_of())
+        for si in 0u64..assemblies[0u64].states.len() {
+            let pair = assemblies[0u64].states[si].pair
+            let a: view SolverBody = sc.moving[pair.a.to_u64()]
+            let b: view SolverBody = sc.moving[pair.b.to_u64()]
+            let j_idx = links[assemblies[0u64].states[si].joint_index.to_u64()].joint_idx
+            build_substep_rows(joints[j_idx], mut assemblies[0u64].states[si], a, b, h, tick_dt, first, mut assemblies[0u64].ws.rows)
+        }
+        warm_start_joint_rows(assemblies[0u64].ws.rows.view_of(), mut sc.moving.slice_mut(0u64, nm))
+    } else if na > 1u64 {
+        for ai in 0u64..na {
+            assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
+            let nb_a = assemblies[ai].bodies.len()
+            assemblies[ai].ws.begin(assemblies[ai].bodies.view_of())
+            for si in 0u64..assemblies[ai].states.len() {
+                let pair = assemblies[ai].states[si].pair
+                let a: view SolverBody = assemblies[ai].bodies[pair.a.to_u64()]
+                let b: view SolverBody = assemblies[ai].bodies[pair.b.to_u64()]
+                let j_idx = links[assemblies[ai].states[si].joint_index.to_u64()].joint_idx
+                build_substep_rows(joints[j_idx], mut assemblies[ai].states[si], a, b, h, tick_dt, first, mut assemblies[ai].ws.rows)
+            }
+            warm_start_joint_rows(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].bodies.slice_mut(0u64, nb_a))
+            assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
+        }
+    }
+    for c in 0u64..nc {
+        let p = sc.contacts[c].pair
+        sc.contacts[c].warm_start_at(mut sc.moving.slice_mut(0u64, nm), p.a.to_u64(), p.b.to_u64(), 1.0)
+    }
+}
+
+/// The passes before the bodies of a small group move.
+@deterministic
+fn solve_small_bias(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, bias_iters: u64, joint_passes: JointPasses) {
+    let nc = sc.contacts.len()
+    let nm = sc.moving.len()
+    let na = assemblies.len()
+    let free = nc == 0u64
+    for pass in 0u64..bias_iters {
+        if na == 1u64 {
+            assemblies[0u64].ws.solve_there(mut sc.moving.slice_mut(0u64, nm), inv_h, free)
+        } else if na > 1u64 {
+            for ai in 0u64..na {
+                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
+                let nb_a = assemblies[ai].bodies.len()
+                assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
+                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
+            }
+        }
+        if nc > 0u64 {
+            solve_contacts_symm_bias(mut sc.contacts.slice_mut(0u64, nc), mut sc.moving.slice_mut(0u64, nm), inv_h)
+        }
+        if na == 1u64 {
+            let ch = assemblies[0u64].ws.solve_back(mut sc.moving.slice_mut(0u64, nm), inv_h, pass, joint_passes, free)
+            let settled = joint_passes.is_settled(ch)
+            assemblies[0u64].busy = !settled && joint_passes.bias > bias_iters
+            if assemblies[0u64].busy && pass + 1u64 == bias_iters {
+                if !assemblies[0u64].ws.settle(mut sc.moving.slice_mut(0u64, nm), inv_h, bias_iters, joint_passes) {
+                    assemblies[0u64].ws.solve_there(mut sc.moving.slice_mut(0u64, nm), inv_h, free)
+                } else if free {
+                    assemblies[0u64].busy = false
+                } else {
+                    assemblies[0u64].ws.guided = false
+                    assemblies[0u64].ws.gradient.interrupt()
+                }
+            }
+        } else if na > 1u64 {
+            for ai in 0u64..na {
+                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
+                let nb_a = assemblies[ai].bodies.len()
+                let ch = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, pass, joint_passes, free)
+                let settled = joint_passes.is_settled(ch)
+                assemblies[ai].busy = !settled && joint_passes.bias > bias_iters
+                if assemblies[ai].busy && pass + 1u64 == bias_iters {
+                    if !assemblies[ai].ws.settle(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, bias_iters, joint_passes) {
+                        assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
+                    } else if free {
+                        assemblies[ai].busy = false
+                    } else {
+                        assemblies[ai].ws.guided = false
+                        assemblies[ai].ws.gradient.interrupt()
+                    }
+                }
+                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
+            }
+        }
+    }
+    let any_busy = false
+    for ai in 0u64..na { if assemblies[ai].busy { any_busy = true; break } }
+    if any_busy {
+        if nc > 0u64 {
+            solve_contacts_symm_bias(mut sc.contacts.slice_mut(0u64, nc), mut sc.moving.slice_mut(0u64, nm), inv_h)
+        }
+        if na == 1u64 {
+            if assemblies[0u64].busy {
+                let _ = assemblies[0u64].ws.solve_back(mut sc.moving.slice_mut(0u64, nm), inv_h, joint_passes.bias - 1u64, joint_passes, free)
+            } else {
+                let nr = assemblies[0u64].ws.rows.len()
+                let _ = solve_rows_dir(mut assemblies[0u64].ws.rows.slice_mut(0u64, nr), mut sc.moving.slice_mut(0u64, nm), inv_h, true, false, false)
+            }
+        } else {
+            for ai in 0u64..na {
+                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
+                let nb_a = assemblies[ai].bodies.len()
+                if assemblies[ai].busy {
+                    let _ = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes.bias - 1u64, joint_passes, free)
+                } else {
+                    let nr = assemblies[ai].ws.rows.len()
+                    let _ = solve_rows_dir(mut assemblies[ai].ws.rows.slice_mut(0u64, nr), mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, true, false, false)
+                }
+                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
+            }
+        }
+    }
+}
+
+/// The passes after they have moved. Adds up the forces of the substep.
+@deterministic
+fn relax_small_island(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, joint_passes: JointPasses) {
+    let nc = sc.contacts.len()
+    let nm = sc.moving.len()
+    let na = assemblies.len()
+    // Bias-free velocity relaxation
+    if na == 1u64 {
+        assemblies[0u64].ws.relax(mut sc.moving.slice_mut(0u64, nm), inv_h, joint_passes, true)
+    } else if na > 1u64 {
+        for ai in 0u64..na {
+            assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
+            let nb_a = assemblies[ai].bodies.len()
+            assemblies[ai].ws.relax(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes, true)
+            assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
+        }
+    }
+    if nc > 0u64 {
+        let mov_sl = sc.moving.slice_mut(0u64, nm)
+        let c = nc
+        while c > 0u64 {
+            c -= 1u64
+            let p = sc.contacts[c].pair
+            sc.contacts[c].solve_at(mut mov_sl, p.a.to_u64(), p.b.to_u64(), inv_h, false)
+        }
+        if nc > 1u64 {
+            for c2 in 0u64..nc {
+                let p = sc.contacts[c2].pair
+                sc.contacts[c2].solve_at(mut mov_sl, p.a.to_u64(), p.b.to_u64(), inv_h, false)
+            }
+        }
+    }
+
+    // Post-relaxation restitution
+    if nc > 0u64 {
+        let mov_sl = sc.moving.slice_mut(0u64, nm)
+        for c in 0u64..nc {
+            let p = sc.contacts[c].pair
+            sc.contacts[c].apply_restitution_at(mut mov_sl, p.a.to_u64(), p.b.to_u64())
+        }
+    }
+
+    // Commit substep impulses
+    for ai in 0u64..na {
+        let ns = assemblies[ai].states.len()
+        commit_all_substep_impulses(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].states.slice_mut(0u64, ns))
+    }
+    for c in 0u64..nc {
+        sc.contacts[c].record_substep_impulse()
+    }
+}
+
+/// Notes the forces of the joints in `sc`, from where they are handed on.
+@deterministic
+fn keep_small_joints(mut sc: SmallIslandScratch, assemblies: Vec<JointAssembly>) {
+    if assemblies.is_empty() { return }
+    sc.joint_states.clear()
+    for ai in 0u64..assemblies.len() {
+        for si in 0u64..assemblies[ai].states.len() { sc.joint_states.push(assemblies[ai].states[si]) }
+    }
+}
+
+@deterministic
+priv fn prepare_and_solve_small_island(
+    mut sc: SmallIslandScratch,
+    isl: IslandRange,
+    entries: [std.Cow<BodyEntry>],
+    bodies: [Rigid],
+    joints: [Joint],
+    links: [LinkItem],
+    patches: [WitnessedPatch],
+    touches: [TouchItem],
+    cached_manifolds: [std.Cow<CachedManifold>],
+    slot: [u32],
+    island_bodies: [u32],
+    island_touches: [u32],
+    island_links: [u32],
+    impulses_push: [pe_math.DVec3],
+    impulses_twist: [pe_math.DVec3],
+    frames: FramePaths,
+    hertz: f64,
+    damping_ratio: f64,
+    contact_speed: f64,
+    substeps: u64,
+    bias_iters: u64,
+    joint_passes: JointPasses,
+    h: f64,
+    tick_dt: f64,
+    gravity: pe_math.DVec3,
+    water_y: f64,
+    terrain: Terrain,
+) -> Result<(), str> {
+    prepare_small_island(
+        mut sc, isl, bodies, links, patches, touches, cached_manifolds, slot, island_bodies, island_touches, island_links,
+        impulses_push, impulses_twist, hertz, damping_ratio, contact_speed, h,
+    )
+    let dc = isl.b_hi - isl.b_lo
+    let inv_h = 1.0 / h
+    let nc = sc.contacts.len()
+    let nm = sc.moving.len()
+    let assemblies = divide_small_joints(sc)
+
+    for s in 0u64..substeps {
+        // 1. Velocity kick
+        for i in 0u64..dc {
+            if sc.moving[i].sleeping && !sc.moving[i].woken { continue }
+            let g = sc.moving[i].global.to_u64()
+            bodies[g].kick_solver_body_in(entries, mut sc.moving[i], gravity, terrain, water_y, frames.at(bodies[g].frame, s), h)?
+        }
+        // 2. Refresh contact Jacobians after prior substep rotations
+        if s > 0u64 && nc > 0u64 {
+            let mov_v = sc.moving.view_of()
+            for c in 0u64..nc {
+                let p = sc.contacts[c].pair
+                sc.contacts[c].refresh_jacobians_at(mov_v, p.a.to_u64(), p.b.to_u64())
+            }
+        }
+        // 3 and 4. Joint rows, warm start and bias passes
+        start_small_solve(mut sc, mut assemblies, joints, links, h, tick_dt, s == 0u64)
+        solve_small_bias(mut sc, mut assemblies, inv_h, bias_iters, joint_passes)
+
+        // 5. Integrate positions & orientations
+        for i in dc..nm {
+            if !dvec3_is_zero(sc.moving[i].v) || !dvec3_is_zero(sc.moving[i].w) {
+                sc.moving[i].dp = sc.moving[i].dp.add(sc.moving[i].v.scale(h))
+                if !dvec3_is_zero(sc.moving[i].w) {
+                    sc.moving[i].q = dquat_from_scaled_axis(sc.moving[i].w.scale(h)).mul_quat(sc.moving[i].q).normalize()
+                }
+            }
+        }
+        for i in 0u64..dc {
+            let g = sc.moving[i].global.to_u64()
+            bodies[g].drift_solver_body(entries, mut sc.moving[i], frames.step(bodies[g].frame, s), h)?
+        }
+
+        // 6. Refresh rotating contact Jacobians
+        if nc > 0u64 {
+            let mov_v = sc.moving.view_of()
+            for c in 0u64..nc {
+                let p = sc.contacts[c].pair
+                let ai = p.a.to_u64()
+                let bi = p.b.to_u64()
+                if !dvec3_is_zero(mov_v[ai].w) || !dvec3_is_zero(mov_v[bi].w) {
+                    sc.contacts[c].refresh_jacobians_at(mov_v, ai, bi)
+                }
+            }
+        }
+
+        // 7 to 9. Bias-free relaxation, restitution and the forces of the substep
+        relax_small_island(mut sc, mut assemblies, inv_h, joint_passes)
+    }
+
+    keep_small_joints(mut sc, assemblies)
+    .Ok(())
+}
+
+@deterministic
+priv fn export_small_island_batch(
+    sc: SmallIslandScratch,
+    isl: IslandRange,
+    entries: [std.Cow<BodyEntry>],
+    bodies: [Rigid],
+    touches: [TouchItem],
+    cached_manifolds: [std.Cow<CachedManifold>],
+    island_touches: [u32],
+    terrain: Terrain,
+    water_y: f64,
+    mut out: SmallBatchOut,
+) {
+    let dc = isl.b_hi - isl.b_lo
+    for i in 0u64..dc {
+        let sb: view SolverBody = sc.moving[i]
+        let g = sb.global.to_u64()
+        let has_lift = bodies[g].buoyancy > 0.0f32 && bodies[g].frame is .None
+        let lift_v: Option<f32> = if has_lift {
+            let orig = sb.origin()
+            let frac = rigid_surface_immersion(entries, bodies[g], orig, sb.q, terrain, water_y)
+            .Some(zero_f32((frac * bodies[g].buoyancy.to_f64()).to_f32()))
+        } else {
+            .None
+        }
+        out.body_outs.push(SmallBodyOut {
+            global: sb.global, p: sb.com_pos(), q: sb.q, v: sb.v, w: sb.w,
+            inv_inertia: sb.inv_inertia, up: sb.up, woken: sb.woken, has_lift, lift: lift_v,
+        })
+    }
+    for si in 0u64..sc.joint_states.len() {
+        let st: view JointState = sc.joint_states[si]
+        out.joint_outs.push(SmallJointOut {
+            l_idx: st.joint_index, push: st.push, twist: st.twist,
+            peak_push: st.peak_push, peak_twist: st.peak_twist,
+        })
+    }
+    export_small_contacts(sc, isl, entries, bodies, touches, cached_manifolds, island_touches, mut out)
+}
+
+/// What the contacts of a small group came to: what was seen, what holds whom, and the forces that the
+/// next solve begins with.
+@deterministic
+fn export_small_contacts(
+    sc: SmallIslandScratch,
+    isl: IslandRange,
+    entries: [std.Cow<BodyEntry>],
+    bodies: [Rigid],
+    touches: [TouchItem],
+    cached_manifolds: [std.Cow<CachedManifold>],
+    island_touches: [u32],
+    mut out: SmallBatchOut,
+) {
+    for ci in 0u64..sc.contacts.len() {
+        let c: view ContactConstraint = sc.contacts[ci]
+        if !c.any_touched() { continue }
+        let t_idx = island_touches[isl.t_lo + ci]
+        let c_idx = touches[t_idx.to_u64()].cached_idx
+        let ba: view SolverBody = sc.moving[c.pair.a.to_u64()]
+        let bb: view SolverBody = sc.moving[c.pair.b.to_u64()]
+        if c.deepest_touched_detail(ba, bb) is .Some((contact, feat, cs, ts)) {
+            out.obs_outs.push((t_idx, ObsRec {
+                pair: BodyPair { a: c.global_a, b: c.global_b }
+                contact, feature: feat, sensor: false,
+                impulse: c.total_event_impulse(), tangent_impulse: c.total_tangent_impulse(),
+                closing_speed: cs, tangent_speed: ts,
+            }))
+        }
+        for pi in 0u64..c.count {
+            let cp: view ContactPoint = c.points[pi]
+            if !cp.touched { continue }
+            if cp.normal_speed(ba, bb) <= SUPPORT_MAX_VN {
+                let ga = c.global_a; let gb = c.global_b
+                // `bodies` still has what was up when the tick began
+                if bodies[ga].is_dynamic() && !bodies[ga].sleeping {
+                    out.dyn_supports.push(SmallDynSupport { body_g: ga.to_u32(), sup_g: gb.to_u32(), y: cp.n.dot(ba.up) })
+                } else if bodies[ga].is_dynamic() || bodies[ga].kind is .Kinematic {
+                    out.shared_supports.push(SupportMark { touch_idx: t_idx, body_g: ga.to_u32(), sup_g: gb.to_u32(), n: cp.n })
+                }
+                if bodies[gb].is_dynamic() && !bodies[gb].sleeping {
+                    out.dyn_supports.push(SmallDynSupport { body_g: gb.to_u32(), sup_g: ga.to_u32(), y: cp.n.neg().dot(bb.up) })
+                } else if bodies[gb].is_dynamic() || bodies[gb].kind is .Kinematic {
+                    out.shared_supports.push(SupportMark { touch_idx: t_idx, body_g: gb.to_u32(), sup_g: ga.to_u32(), n: cp.n.neg() })
+                }
+            }
+        }
+        if ba.is_still() && bb.is_still() {
+            if c_idx != NONE_U32 && (ba.dynamic || bb.dynamic) {
+                out.mf_outs.push((t_idx, cached_manifolds[c_idx.to_u64()].clone()))
+            }
+        } else {
+            let ea = bodies[c.global_a].entry_idx
+            let eb = bodies[c.global_b].entry_idx
+            let mf_opt = if eb == NONE_U32 {
+                c.export_manifold(entries[ea.to_u64()].view().id, GROUND_ID, ba, bb)
+            } else {
+                c.export_manifold(entries[ea.to_u64()].view().id, entries[eb.to_u64()].view().id, ba, bb)
+            }
+            if mf_opt is .Some(mf) {
+                out.mf_outs.push((t_idx, std.Cow.new(move mf)))
+            }
+        }
+    }
+}

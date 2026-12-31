@@ -1,0 +1,531 @@
+/// Samples the ground and the solids column by column, and links the floors it finds.
+namespace pe_walk
+
+// ============================================================================
+// Baking Context, Downward Column Sampling & Volume Lattice Sampling
+// ============================================================================
+
+pub struct BakeContext<G, X, B, W> {
+    terrain: view G
+    /// The baked bodies
+    all: Among<G, X, B>
+    /// Whether some of them are made of faces or parts, and the others
+    soup: bool
+    plain: Among<G, X, B>
+    pub water: view W
+    pub empty: bool
+    pub ground: bool
+    pub vertical: [f32; 2]
+}
+
+/// Grows [minX, minZ, maxX, maxZ] over a shape at a pose (`rebake.rs::footprint`)
+@deterministic
+pub fn shape_footprint_xz(shape: NavShape, translation: [f32; 3], rotation: [f32; 4], mut out: [f32; 4]) {
+    let q = safe_quat(rotation)
+    let o = pe_math.Vec3.from_array(translation)
+    match shape {
+        .Sphere { radius } => cover_xz(o, radius, mut out)
+        .Capsule { radius, half_height } => {
+            cover_xz(o.add(q.mul_vec3(pe_math.Vec3.new(0.0f32, half_height, 0.0f32))), radius, mut out)
+            cover_xz(o.add(q.mul_vec3(pe_math.Vec3.new(0.0f32, -half_height, 0.0f32))), radius, mut out)
+        }
+        .Box { half_extents } => {
+            for i in 0u32..8u32 {
+                let sign = |bit: u32| -> f32 { if (i & bit) == 0u32 { -1.0f32 } else { 1.0f32 } }
+                let corner = pe_math.Vec3.new(sign(1u32) * half_extents[0u64], sign(2u32) * half_extents[1u64], sign(4u32) * half_extents[2u64])
+                cover_xz(o.add(q.mul_vec3(corner)), 0.0f32, mut out)
+            }
+        }
+        .Convex { vertices, .. } | .Mesh { vertices, .. } => {
+            for v in vertices { cover_xz(o.add(q.mul_vec3(pe_math.Vec3.from_array(v))), 0.0f32, mut out) }
+        }
+        .Compound { parts } => { for part in parts { shape_footprint_xz(part, translation, rotation, mut out) } }
+        // An end disc lies within its radius of its centre, whatever its tilt
+        .Cylinder { radius, half_height, center, axis } | .Cone { radius, half_height, center, axis } => {
+            let c = pe_math.Vec3.from_array(center)
+            let along = pe_math.Vec3.from_array(axis).scale(half_height)
+            cover_xz(o.add(q.mul_vec3(c.sub(along))), radius, mut out)
+            cover_xz(o.add(q.mul_vec3(c.add(along))), radius, mut out)
+        }
+    }
+}
+
+@deterministic
+fn cover_xz(at: pe_math.Vec3, radius: f32, mut out: [f32; 4]) {
+    out[0u64] = pe_math.f32_min(out[0u64], at.x - radius)
+    out[1u64] = pe_math.f32_min(out[1u64], at.z - radius)
+    out[2u64] = pe_math.f32_max(out[2u64], at.x + radius)
+    out[3u64] = pe_math.f32_max(out[3u64], at.z + radius)
+}
+
+/// From the lowest to the highest point of these bodies, with a metre of room
+@deterministic
+fn vertical_range(boxes: [NearBox]) -> [f32; 2] {
+    if boxes.is_empty() { return [-1000.0f32, 1000.0f32] }
+    let lo = 1.0e30f32
+    let hi = -1.0e30f32
+    for b in boxes {
+        lo = pe_math.f32_min(lo, b.lo[1u64])
+        hi = pe_math.f32_max(hi, b.hi[1u64])
+    }
+    [pe_math.f32_clamp(lo - 1.0f32, -100000.0f32, 100000.0f32), pe_math.f32_clamp(hi + 1.0f32, -100000.0f32, 100000.0f32)]
+}
+
+@deterministic
+priv fn BakeContext.rest_height<G: Ground, X, B, W: WaterColumns>(
+    ctx: BakeContext<G, X, B, W>, x: f32, z: f32,
+) -> Option<f32> {
+    if !W.custom(ctx.water) && !G.wet_at(ctx.terrain, x, z) { return .None }
+    W.column(ctx.water, x, z)
+}
+
+@deterministic
+pub fn BakeContext.flooded<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, at: [f32; 3]) -> bool {
+    let limit = match p.wade_depth {
+        .Some(w) => w
+        .None => G.wade_depth(ctx.terrain)
+    }
+    match ctx.rest_height(at[0u64], at[2u64]) {
+        .Some(h) => h - at[1u64] > limit + 0.0001f32
+        .None => false
+    }
+}
+
+@deterministic
+pub fn BakeContext.grade<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, at: [f32; 3]) -> bool {
+    if !ctx.ground || !p.terrain || G.is_void(ctx.terrain) { return false }
+    let x = at[0u64]
+    let y = at[1u64]
+    let z = at[2u64]
+    if G.hole(ctx.terrain, x, z) || !G.walkable(ctx.terrain, x, z) { return false }
+    let height = G.height(ctx.terrain, x, z)
+    let depth = pe_math.f32_max(p.step_height, 0.08f32) + 0.08f32
+    std.f32.abs(y - height) <= depth
+        && G.normal(ctx.terrain, x, z).y + 0.0001f32 >= p.floor_normal()
+        && !ctx.flooded(p, [x, height, z])
+}
+
+@deterministic
+priv fn BakeContext.footprint<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, at: [f32; 3], normal: [f32; 3]) -> bool {
+    let r = match p.support_radius {
+        .Some(sr) => sr
+        .None => p.radius * 0.5f32
+    }
+    if r <= 0.0f32 { return true }
+    let d = r * 0.7071067811865476f32
+    let dirs: [[f32; 2]; 8] = [
+        [r, 0.0f32], [-r, 0.0f32], [0.0f32, r], [0.0f32, -r],
+        [d, d], [d, -d], [-d, d], [-d, -d],
+    ]
+    let depth = pe_math.f32_max(p.step_height, 0.025f32) + 0.04f32
+    for i in 0u64..8u64 {
+        let u = dirs[i][0u64]
+        let v = dirs[i][1u64]
+        let y = at[1u64] - (u * normal[0u64] + v * normal[2u64]) / normal[1u64]
+        let pt: [f32; 3] = [at[0u64] + u, y, at[2u64] + v]
+        if ctx.grade(p, pt) { continue }
+        let .Some(hit) = ctx.all.support(p, pt, depth, NO_PLACE) else {
+            return false
+        }
+        if ctx.flooded(p, hit.point) { return false }
+    }
+    true
+}
+
+/// Whether a fly/swim medium admits a body with feet at `at` (`volume.rs::Context::open`).
+@deterministic
+pub fn BakeContext.volume_open<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, at: [f32; 3]) -> bool {
+    let x = at[0u64]
+    let y = at[1u64]
+    let z = at[2u64]
+    let ground = ctx.ground && p.terrain && !G.is_void(ctx.terrain)
+    let r = p.radius + p.padding
+    let probes: [[f32; 2]; 5] = [[x, z], [x - r, z], [x + r, z], [x, z - r], [x, z + r]]
+    for i in 0u64..5u64 {
+        let u = probes[i][0u64]
+        let v = probes[i][1u64]
+        let fl = if ground { G.floor(ctx.terrain, u, v) } else { -1.0e30f32 }
+        let below = G.has_holes(ctx.terrain) && fl > y + p.height + p.volume.clearance
+        if fl + p.volume.clearance > y && !below {
+            return false
+        }
+    }
+    let surface = ctx.rest_height(x, z)
+    match p.medium {
+        .Swim => match surface {
+            .Some(h) => y + p.height * 0.5f32 <= h + 0.0001f32
+            .None => false
+        }
+        _ => match surface {
+            .Some(h) => y >= h
+            .None => true
+        }
+    }
+}
+
+/// Samples open 3D lattice cells for one column (highest first, `volume.rs::Context::stack`).
+@deterministic
+priv fn BakeContext.volume_stack<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
+    ctx: BakeContext<G, X, B, W>,
+    p: Profile,
+    grid: NavGrid,
+    column: u64,
+    mut stats: BakeStats,
+    mut out: Vec<([f32; 3], [f32; 3], str)>,
+) {
+    let ctr = grid.centre(column)
+    let x = ctr[0u64]
+    let z = ctr[1u64]
+    let r = p.radius + p.padding
+    if x - grid.bounds[0u64] < r || grid.bounds[2u64] - x < r || z - grid.bounds[1u64] < r || grid.bounds[3u64] - z < r {
+        stats.boundary += 1u64
+        return
+    }
+    let medium_id = if p.medium is .Swim { WATER_SUPPORT } else { AIR_SUPPORT }
+    let lvls = p.volume.levels()
+    let rev = lvls
+    while rev > 0u64 {
+        rev -= 1u64
+        let at: [f32; 3] = [x, p.rung(rev), z]
+        stats.samples += 1u64
+        if !ctx.volume_open(p, at) {
+            stats.void_cols += 1u64
+        } else if !ctx.empty && ctx.all.blocked(p, at, at, NO_PLACE) is .Some(_) {
+            stats.blocked += 1u64
+        } else {
+            out.push((at, [0.0f32, 1.0f32, 0.0f32], medium_id.clone()))
+            stats.accepted += 1u64
+        }
+    }
+}
+
+/// Samples straight 3D volume passage between neighboring lattice cells (`volume.rs::Context::passage`).
+@deterministic
+pub fn BakeContext.volume_passage<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, a: [f32; 3], b: [f32; 3]) -> bool {
+    let dist3 = pe_math.Vec3.from_array(b).sub(pe_math.Vec3.from_array(a)).length()
+    let pieces_f = pe_math.f32_max(std.f32.ceil(dist3 / (p.volume.pitch() * 0.5f32)), 2.0f32)
+    let pieces = pieces_f.to_u32()
+    for i in 1u32..pieces {
+        let q = point_lerp(a, b, i.to_f32() / pieces.to_f32())
+        if !ctx.volume_open(p, q) { return false }
+    }
+    ctx.empty || ctx.all.blocked(p, a, b, NO_PLACE) is .None
+}
+
+/// Comparator for column floor candidates: highest Y first, then lexicographical body ID, then highest normal.y.
+@deterministic
+priv fn cand_less(a: ([f32; 3], [f32; 3], str), b: ([f32; 3], [f32; 3], str)) -> bool {
+    match total_cmp_f32(b.0[1u64], a.0[1u64]) {
+        .Less => return true
+        .Greater => return false
+        .Equal => {}
+    }
+    match pe_codec.cmp_str_bytes(a.2, b.2) {
+        .Less => return true
+        .Greater => return false
+        .Equal => {}
+    }
+    total_cmp_f32(b.1[1u64], a.1[1u64]) is .Less
+}
+
+@deterministic
+priv fn face_under_ceiling(faces: [f32], y: f32, raised: f32, low: f32, high: f32) -> bool {
+    let lo = y + raised + low
+    let hi = y + high
+    for i in 0u64..faces.len() {
+        let f = faces[i]
+        if f > lo && f < hi { return true }
+    }
+    false
+}
+
+/// Walkable floor sampling for a single grid column, highest first (`bake.rs::Context::column`).
+@deterministic
+pub fn BakeContext.sample_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
+    ctx: BakeContext<G, X, B, W>,
+    p: Profile,
+    grid: NavGrid,
+    column: u64,
+    mut stats: BakeStats,
+    mut floors: Vec<([f32; 3], [f32; 3], str)>,
+) fails { NavError } {
+    if !p.medium.is_walk() {
+        ctx.volume_stack(p, grid, column, mut stats, mut floors)
+        return
+    }
+    let t = ctx.terrain
+    let r = p.radius + p.padding
+    let floor_y = p.floor_normal()
+    let ctr = grid.centre(column)
+    let x = ctr[0u64]
+    let z = ctr[1u64]
+    if x - grid.bounds[0u64] < r || grid.bounds[2u64] - x < r || z - grid.bounds[1u64] < r || grid.bounds[3u64] - z < r {
+        stats.boundary += 1u64
+        return
+    }
+    let candidates = Vec.new<([f32; 3], [f32; 3], str)>()
+    if ctx.ground && p.terrain && !G.is_void(t) && !G.hole(t, x, z) && G.walkable(t, x, z) {
+        let n = G.normal(t, x, z).to_array()
+        candidates.push(([x, G.height(t, x, z), z], n, GROUND_ID))
+    }
+    if !ctx.empty {
+        let filter = p.filter(NO_PLACE)
+        let hits: Vec<BodyHit> = []
+        if ctx.soup {
+            WalkQuestions.faces<B>(ctx.all.bodies, ctx.all.index, x, z, filter, mut hits)
+            for h in hits { candidates.push((h.point, h.normal, ctx.all.name(h.place))) }
+            if candidates.len() > MAX_COLUMN_SURFACES {
+                fail nav_err("more than ${MAX_COLUMN_SURFACES} surfaces overlap a navigation column")
+            }
+        }
+        let rayed = if ctx.soup { ctx.plain } else { ctx.all }
+        filter.limit = MAX_COLUMN_COLLIDERS + 1u64
+        let y_lo = ctx.vertical[0u64]
+        let top = ctx.vertical[1u64]
+        let total_hits: u64 = 0u64
+        while true {
+            let span = pe_math.f32_max(top - y_lo, 1.0f32)
+            let distance = pe_math.f32_min(span, RAY_CHUNK)
+            let last = span <= RAY_CHUNK
+            WalkQuestions.ray<B>(rayed.bodies, rayed.index, rayed.ground, [x, top, z], [0.0f32, -1.0f32, 0.0f32], distance, filter, mut hits)
+            total_hits += hits.len()
+            if total_hits > MAX_COLUMN_COLLIDERS {
+                fail nav_err("more than ${MAX_COLUMN_COLLIDERS} static colliders overlap a navigation column")
+            }
+            for h in hits { candidates.push((h.point, h.normal, ctx.all.name(h.place))) }
+            if last { break }
+            top = pe_math.f32_max(top - distance + 1.0f32, y_lo)
+        }
+    }
+    if candidates.is_empty() {
+        stats.void_cols += 1u64
+        return
+    }
+    // Sort candidates deterministically
+    let nc = candidates.len()
+    for i in 1u64..nc {
+        let j = i
+        while j > 0u64 && cand_less(candidates[j], candidates[j - 1u64]) {
+            candidates.swap(j, j - 1u64)
+            j -= 1u64
+        }
+    }
+    // Dedup same body within 0.0001 m
+    let dedup = Vec.with_capacity<([f32; 3], [f32; 3], str)>(nc)
+    for i in 0u64..nc {
+        let c = candidates[i]
+        let dup = if dedup.is_empty() {
+            false
+        } else {
+            let prev = dedup[dedup.len() - 1u64]
+            prev.2 == c.2 && std.f32.abs(prev.0[1u64] - c.0[1u64]) < 0.0001f32
+        }
+        if !dup { dedup.push((c.0, c.1, c.2.clone())) }
+    }
+    let shape = p.shape()
+    let (round, hold) = shape
+    let low = hold - round.radius - round.half_height + 0.01f32
+    let high = hold + round.radius + round.half_height - 0.01f32
+    let faces = Vec.new<f32>()
+    for i in 0u64..dedup.len() {
+        if dedup[i].2 != GROUND_ID { faces.push(dedup[i].0[1u64]) }
+    }
+    let base_filter = p.filter(NO_PLACE)
+    for i in 0u64..dedup.len() {
+        let at = dedup[i].0
+        let normal = dedup[i].1
+        let id = dedup[i].2
+        stats.samples += 1u64
+        if normal[1u64] + 0.0001f32 < floor_y {
+            stats.slope += 1u64
+            continue
+        }
+        if ctx.flooded(p, at) {
+            stats.submerged += 1u64
+            continue
+        }
+        if id == GROUND_ID {
+            let bad = false
+            if !G.is_plain(t) || !G.is_dry(t) || W.custom(ctx.water) {
+                let offsets: [[f32; 2]; 4] = [[x - r, z], [x + r, z], [x, z - r], [x, z + r]]
+                for oi in 0u64..4u64 {
+                    let u = offsets[oi][0u64]
+                    let v = offsets[oi][1u64]
+                    if G.normal(t, u, v).y + 0.0001f32 < floor_y
+                        || ctx.flooded(p, [u, G.height(t, u, v), v])
+                        || G.hole(t, u, v)
+                        || !G.walkable(t, u, v)
+                    {
+                        bad = true
+                        break
+                    }
+                }
+            }
+            if bad {
+                stats.boundary += 1u64
+                continue
+            }
+        } else if ctx.ground
+            && p.terrain
+            && !G.is_void(t)
+            && G.floor(t, x, z) > at[1u64] + 0.005f32
+            && !(G.has_holes(t) && G.height(t, x, z) > at[1u64] + p.height)
+        {
+            continue
+        }
+        if normal[1u64] + 0.0001f32 >= floor_y
+            && face_under_ceiling(faces.view_of(), at[1u64], p.step_height + p.radius * (1.0f32 / normal[1u64] - 1.0f32), low, high)
+        {
+            stats.headroom += 1u64
+            continue
+        }
+        if id != GROUND_ID && !ctx.footprint(p, at, normal) {
+            stats.ledge += 1u64
+            continue
+        }
+        at[1u64] = at[1u64] + p.radius * (1.0f32 / normal[1u64] - 1.0f32)
+        // Rounded foot tread lift check
+        let lift = pe_math.f32_min(p.step_height, p.height - 2.0f32 * p.radius)
+        if !ctx.empty && normal[1u64] >= 0.99999f32 && lift > 0.004f32 {
+            let sweep_start: [f32; 3] = [x, at[1u64] + p.radius + lift, z]
+            let sweep_disp: [f32; 3] = [0.0f32, 0.003f32 - lift, 0.0f32]
+            if WalkQuestions.sweep<B>(ctx.all.bodies, ctx.all.index, Round { radius: p.radius, half_height: 0.0f32 }, sweep_start, sweep_disp, base_filter) is .Some(h) {
+                if h.normal[1u64] + 0.0001f32 >= floor_y && h.distance > 0.0f32 && lift - h.distance > 0.004f32 {
+                    at[1u64] = at[1u64] + (lift - h.distance)
+                }
+            }
+        }
+        if !ctx.empty && !ctx.all.free(shape, base_filter, at, at) {
+            if face_under_ceiling(faces.view_of(), at[1u64], 0.0f32, low, high) {
+                stats.headroom += 1u64
+            } else {
+                stats.blocked += 1u64
+            }
+            continue
+        }
+        if !floors.is_empty() {
+            let prev = floors[floors.len() - 1u64]
+            if std.f32.abs(prev.0[1u64] - at[1u64]) <= p.step_height + 0.005f32 {
+                continue
+            }
+        }
+        floors.push((at, normal, id.clone()))
+        stats.accepted += 1u64
+    }
+}
+
+/// Per-column output bucket used for deterministic `SimPool` parallel floor sampling.
+pub struct ColSampleBucket {
+    pub stats: BakeStats
+    pub floors: Vec<([f32; 3], [f32; 3], str)>
+    pub failed: Option<str>
+}
+
+pub fn ColSampleBucket.empty() -> ColSampleBucket {
+    ColSampleBucket {
+        stats: BakeStats.zero()
+        floors: Vec.new<([f32; 3], [f32; 3], str)>()
+        failed: .None
+    }
+}
+
+/// Samples all columns of `layer` (using `SimPool` when multiple columns & threads are configured),
+/// merging column buckets in strict column-index order for bit-exact 1T == NT determinism!
+@deterministic
+pub fn BakeContext.bake_floors<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, mut layer: NavLayer, limit: u64) fails { NavError } {
+    let p = layer.profile
+    let grid = layer.grid
+    let ncols = grid.count()
+    let buckets = Vec.with_capacity<ColSampleBucket>(ncols)
+    for _ in 0u64..ncols { buckets.push(ColSampleBucket.empty()) }
+    let chunk_size: u64 = if ncols >= 64u64 { 32u64 } else { ncols }
+    if chunk_size > 0u64 {
+        std.sync.SimPool.par_chunks_mut<ColSampleBucket>(
+            mut buckets.items.slice_mut(0u64, ncols),
+            chunk_size,
+            |chunk_idx, mut chunk| {
+                let base_col = chunk_idx * chunk_size
+                for local_i in 0u64..chunk.len() {
+                    let col = base_col + local_i
+                    let st = BakeStats.zero()
+                    let fl = Vec.new<([f32; 3], [f32; 3], str)>()
+                    let res = try ctx.sample_column(p, grid, col, mut st, mut fl)
+                    match res {
+                        .Ok(_) => {
+                            chunk[local_i] = ColSampleBucket { stats: st, floors: move fl, failed: .None }
+                        }
+                        .Err(e) => {
+                            chunk[local_i] = ColSampleBucket { stats: st, floors: move fl, failed: .Some(e.message) }
+                        }
+                    }
+                }
+            },
+        )
+    }
+    // Fold buckets strictly in column index order 0..ncols
+    for col in 0u64..ncols {
+        let b = buckets[col]
+        if b.failed is .Some(msg) { fail nav_err(msg) }
+        layer.stats.samples += b.stats.samples
+        layer.stats.slope += b.stats.slope
+        layer.stats.submerged += b.stats.submerged
+        layer.stats.boundary += b.stats.boundary
+        layer.stats.ledge += b.stats.ledge
+        layer.stats.blocked += b.stats.blocked
+        layer.stats.headroom += b.stats.headroom
+        layer.stats.void_cols += b.stats.void_cols
+        layer.stats.accepted += b.stats.accepted
+        for fi in 0u64..b.floors.len() {
+            if layer.spans.len() >= limit {
+                fail nav_err("navigation exceeds ${limit} walkable floor spans")
+            }
+            let slot = layer.spans.len().to_u32()
+            let item = b.floors[fi]
+            layer.spans.push(NavSpan {
+                column: col
+                at: item.0
+                normal: item.1
+                support: item.2.clone()
+                poly: NO_POLY
+                edges: Vec.new<NavEdge>()
+            })
+            layer.add_to_column(col, slot)
+        }
+    }
+}
+
+/// Joins one 3D volume lattice cell to its neighbors across faces and edges (`volume.rs::Layer::lattice`).
+@deterministic
+pub fn NavLayer.connect_lattice_cell<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut layer: NavLayer, ctx: BakeContext<G, X, B, W>, m: u32, mut touched: Vec<u32>) {
+    let p = layer.profile
+    let col = layer.spans.at(m.to_u64()).column
+    let at = layer.spans.at(m.to_u64()).at
+    let level = p.level_of(at[1u64])
+    let dirs: [[i32; 2]; 9] = [
+        [0i32, 0i32], [1i32, 0i32], [-1i32, 0i32], [0i32, 1i32], [0i32, -1i32],
+        [1i32, 1i32], [-1i32, 1i32], [1i32, -1i32], [-1i32, -1i32],
+    ]
+    for di in 0u64..9u64 {
+        let dx = dirs[di][0u64]
+        let dz = dirs[di][1u64]
+        let .Some(next) = layer.grid.offset(col, dx, dz) else { continue }
+        let ncol = layer.columns.at(next).len()
+        for slot in 0u64..ncol {
+            let n = layer.columns.at(next)[slot]
+            if n == m { continue }
+            let other = layer.spans.at(n.to_u64()).at
+            let dy = p.level_of(other[1u64]) - level
+            if dy < -1i32 || dy > 1i32 || (dx != 0i32 && dz != 0i32 && dy != 0i32) { continue }
+            let already = for edge in layer.edges(m) { if edge.to == n { break true } } else { false }
+            if already { continue }
+            let forward = col < next || (col == next && level < level + dy)
+            let a = if forward { m } else { n }
+            let b = if forward { n } else { m }
+            if ctx.volume_passage(p, layer.spans.at(a.to_u64()).at, layer.spans.at(b.to_u64()).at) {
+                let _ = add_span_edges(a, b, mut layer, .None, [true, true])
+                touched.push(n)
+                touched.push(m)
+            }
+        }
+    }
+}

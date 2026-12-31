@@ -1,0 +1,299 @@
+/// Writes the whole physics state as JSON, and its fingerprint.
+namespace world
+
+@cold
+priv fn push_physics_config_links(mut jb: JsonBuf, config: PhysicsConfig) {
+    for i in 0u64..config.joints.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_joint_json(mut jb, config.joints[i])
+    }
+    jb.push_byte(93u8)
+    if !config.ragdolls.is_empty() {
+        jb.push_raw(",\"ragdolls\":[")
+        for i in 0u64..config.ragdolls.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_ragdoll_link_json(mut jb, config.ragdolls[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if !config.hit_regions.is_empty() {
+        jb.push_raw(",\"hitRegions\":[")
+        for i in 0u64..config.hit_regions.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_hit_region_link_json(mut jb, config.hit_regions[i])
+        }
+        jb.push_byte(93u8)
+    }
+}
+
+@inline(never)
+fn push_physics_config_json(mut jb: JsonBuf, config: PhysicsConfig) {
+    jb.push_byte(123u8)
+    if config.plane is .Some(pl) {
+        jb.push_raw("\"plane\":\"")
+        jb.push_raw(pl.json_name())
+        jb.push_raw("\",")
+    }
+    jb.push_raw("\"gravity\":")
+    jb.push_f32_3(config.gravity)
+    jb.push_raw(",\"substeps\":")
+    jb.push_u8(config.substeps)
+    jb.push_raw(",\"iterations\":")
+    jb.push_u8(config.iterations)
+    jb.push_raw(",\"terrainLayer\":")
+    jb.push_u32(config.terrain_layer)
+    jb.push_raw(",\"terrainFriction\":")
+    jb.push_f32(config.terrain_friction)
+    jb.push_raw(",\"terrainRestitution\":")
+    jb.push_f32(config.terrain_restitution)
+    if config.terrain_surface is .Some(ts) {
+        jb.push_raw(",\"terrainSurface\":")
+        jb.push_str(ts)
+    }
+    if config.contact_hertz != DEFAULT_CONTACT_HERTZ {
+        jb.push_raw(",\"contactHertz\":")
+        jb.push_f32(config.contact_hertz)
+    }
+    if config.contact_damping_ratio != DEFAULT_CONTACT_DAMPING_RATIO {
+        jb.push_raw(",\"contactDampingRatio\":")
+        jb.push_f32(config.contact_damping_ratio)
+    }
+    if config.contact_speed != DEFAULT_CONTACT_SPEED {
+        jb.push_raw(",\"contactSpeed\":")
+        jb.push_f32(config.contact_speed)
+    }
+    if config.speculative_distance != DEFAULT_SPECULATIVE_DISTANCE {
+        jb.push_raw(",\"speculativeDistance\":")
+        jb.push_f32(config.speculative_distance)
+    }
+    jb.push_raw(",\"joints\":[")
+    if !config.joints.is_empty() || !config.ragdolls.is_empty() || !config.hit_regions.is_empty() {
+        push_physics_config_links(mut jb, config)
+    } else {
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(125u8)
+}
+
+/// Encodes `Physics` into the exact compact JSON emitted by Rust `serde_json::to_vec(&w)`.
+pub fn Physics.snapshot_json_buf(w: Physics) -> JsonBuf {
+    let jb = JsonBuf.with_capacity(4096u64)
+    w.append_snapshot_json(mut jb)
+    jb
+}
+
+@cold
+priv fn append_physics_bodies_snapshot(w: Physics, mut jb: JsonBuf) {
+    for i in 0u64..w.entries.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let e = w.entries[i].view()
+        jb.push_key(e.id)
+        jb.push_raw("{\"body\":")
+        push_body_json(mut jb, e.body.view())
+        if e.scale_basis is .Some(saved) { saved.view().push_basis(mut jb) }
+        jb.push_raw(",\"pose\":")
+        push_pose_json(mut jb, e.pose)
+        jb.push_raw(",\"force\":")
+        jb.push_f32_3(e.force)
+        jb.push_raw(",\"torque\":")
+        jb.push_f32_3(e.torque)
+        jb.push_raw(",\"quiet\":")
+        jb.push_u16(e.quiet)
+        jb.push_raw(",\"target\":")
+        match e.target {
+            .Some((t, r)) => {
+                jb.push_byte(91u8)
+                jb.push_f32_3(t)
+                jb.push_byte(44u8)
+                jb.push_f32_4(r)
+                jb.push_byte(93u8)
+            }
+            .None => jb.push_raw("null")
+        }
+        if e.controller is .Some(ctrl) {
+            jb.push_raw(",\"controller\":")
+            push_character_move_json(mut jb, ctrl)
+        }
+        if !e.wheels.is_empty() {
+            jb.push_raw(",\"wheels\":[")
+            for wi in 0u64..e.wheels.len() {
+                if wi > 0u64 { jb.push_byte(44u8) }
+                push_wheel_json(mut jb, e.wheels[wi])
+            }
+            jb.push_byte(93u8)
+        }
+        if e.frame_motion is .Some((fv, fw)) {
+            jb.push_raw(",\"frame_motion\":[")
+            jb.push_f32_3(fv)
+            jb.push_byte(44u8)
+            jb.push_f32_3(fw)
+            jb.push_byte(93u8)
+        }
+        if e.lift is .Some(lf) {
+            jb.push_raw(",\"lift\":")
+            jb.push_f32(lf)
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+    let first_cell = true
+    for i in 0u64..w.entries.len() {
+        if w.entries[i].view().cell_owner is .Some(owner) {
+            jb.push_raw(if first_cell { ",\"cellOwners\":{" } else { "," })
+            first_cell = false
+            jb.push_str(w.entries[i].view().id)
+            jb.push_byte(58u8)
+            jb.push_str(owner)
+        }
+    }
+    if !first_cell { jb.push_byte(125u8) }
+    let first = true
+    for i in 0u64..w.entries.len() {
+        if w.entries[i].view().owner is .Some(owner) {
+            jb.push_raw(if first { ",\"pieceOwners\":{" } else { "," })
+            first = false
+            jb.push_str(w.entries[i].view().id)
+            jb.push_byte(58u8)
+            jb.push_str(owner)
+        }
+    }
+    if !first { jb.push_byte(125u8) }
+}
+
+@cold
+priv fn append_physics_tail_snapshot(w: Physics, mut jb: JsonBuf) {
+    for i in 0u64..w.shape_versions.len() {
+        jb.push_raw(if i == 0u64 { ",\"shapeVersions\":{" } else { "," })
+        if w.shape_versions.key_at(i) is .Some(id) { jb.push_str(id) }
+        jb.push_byte(58u8)
+        if w.shape_versions.val_at_view(i) is .Some(n) { jb.push_u64(n) }
+    }
+    if !w.shape_versions.is_empty() { jb.push_byte(125u8) }
+    for i in 0u64..w.shape_changes.len() {
+        jb.push_raw(if i == 0u64 { ",\"shapeChanges\":{" } else { "," })
+        if w.shape_changes.key_at(i) is .Some(id) { jb.push_str(id) }
+        jb.push_byte(58u8)
+        if w.shape_changes.val_at_view(i) is .Some(changes) { push_changes_json(mut jb, changes.view()) }
+    }
+    if !w.shape_changes.is_empty() { jb.push_byte(125u8) }
+    jb.push_raw(",\"events\":[")
+    for i in 0u64..w.events.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_contact_event_json(mut jb, w.events[i])
+    }
+    jb.push_byte(93u8)
+    if !w.broken_joints.is_empty() {
+        jb.push_raw(",\"brokenJoints\":[")
+        for i in 0u64..w.broken_joints.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            let bj = w.broken_joints[i]
+            jb.push_byte(123u8)
+            if bj.id is .Some(bid) {
+                jb.push_raw("\"id\":")
+                jb.push_str(bid)
+                jb.push_byte(44u8)
+            }
+            jb.push_raw("\"index\":")
+            jb.push_u64(bj.index)
+            jb.push_raw(",\"a\":")
+            jb.push_str(bj.a)
+            jb.push_raw(",\"b\":")
+            jb.push_str(bj.b)
+            jb.push_raw(",\"force\":")
+            jb.push_f32(bj.force)
+            jb.push_raw(",\"torque\":")
+            jb.push_f32(bj.torque)
+            jb.push_byte(125u8)
+        }
+        jb.push_byte(93u8)
+    }
+    if !w.joint_impulses.is_empty() {
+        jb.push_raw(",\"jointImpulses\":[")
+        for i in 0u64..w.joint_impulses.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_f32_6(w.joint_impulses[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if !w.contact_impulses.is_empty() {
+        jb.push_raw(",\"contactImpulses\":[")
+        for i in 0u64..w.contact_impulses.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_cached_manifold_json(mut jb, w.contact_impulses[i].view())
+        }
+        jb.push_byte(93u8)
+    }
+}
+
+/// A world snapshot already owns a JSON buffer. Append the physics object
+/// directly so that the body table is encoded once in either entry point.
+@inline(never)
+fn Physics.append_snapshot_json(w: Physics, mut jb: JsonBuf) {
+    jb.push_raw("{\"config\":")
+    push_physics_config_json(mut jb, w.config)
+
+    if w.water_tick is .Some(wt) {
+        jb.push_raw(",\"waterTick\":")
+        jb.push_u32(wt)
+    }
+    if w.impulse_rate != 1.0f32 {
+        jb.push_raw(",\"impulseRate\":")
+        jb.push_f32(w.impulse_rate)
+    }
+
+    jb.push_raw(",\"bodies\":{")
+    if !w.entries.is_empty() {
+        append_physics_bodies_snapshot(w, mut jb)
+    } else {
+        jb.push_byte(125u8)
+    }
+
+    if !w.shape_versions.is_empty() || !w.shape_changes.is_empty() || !w.events.is_empty()
+        || !w.broken_joints.is_empty() || !w.joint_impulses.is_empty() || !w.contact_impulses.is_empty()
+    {
+        append_physics_tail_snapshot(w, mut jb)
+    } else {
+        jb.push_raw(",\"events\":[]")
+    }
+
+    if w.callbacks_consumed {
+        jb.push_raw(",\"callbacksConsumed\":true")
+    }
+    if w.body_limit is .Some(bl) {
+        jb.push_raw(",\"bodyLimit\":")
+        jb.push_u64(bl)
+    }
+    if w.pair_limit is .Some(pl) {
+        jb.push_raw(",\"pairLimit\":")
+        jb.push_u64(pl)
+    }
+    if w.softbodies is .Some(sbw) {
+        if !sbw.view().entries.is_empty() {
+            append_softbodies_snapshot_json(sbw.view(), mut jb)
+        }
+    }
+    if w.fields is .Some(fs) {
+        if !fs.view().fields.is_empty() {
+            append_fields_snapshot_json(fs.view(), mut jb)
+        }
+    }
+    jb.push_byte(125u8)
+}
+
+pub fn Physics.snapshot_json(w: Physics) -> str {
+    w.snapshot_json_buf().into_str()
+}
+
+/// A copy that shares its bodies, their shapes and all that is derived from them with `w`, until
+/// one of the two changes
+@inline
+pub fn Physics.clone_physics(w: Physics) -> Physics { w.clone() }
+
+pub fn Physics.fingerprint(w: Physics) -> str {
+    w.snapshot_json_buf().blake3_hex()
+}
+
+/// 64-bit digest prefix matching `crates/world/examples/physics_portable.rs::digest`.
+pub fn Physics.digest_u64(w: Physics) -> u64 {
+    digest_prefix_u64(w.fingerprint())
+}

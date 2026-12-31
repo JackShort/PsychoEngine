@@ -1,0 +1,312 @@
+/// Targets, selectors, rules and the index that finds the rules of an element.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Target, Ancestor Chain & Cascade
+// ---------------------------------------------------------------------------
+
+pub struct Target {
+    pub tag: str
+    pub id: str
+    pub class_name: str
+    pub active: bool
+    pub focus: bool
+    pub hover: bool
+    pub disabled: bool
+    pub selected: bool
+    pub dragging: bool
+    pub dragover: bool
+}
+
+pub fn Target.default() -> Target {
+    Target {
+        tag: ""
+        id: ""
+        class_name: ""
+        active: false
+        focus: false
+        hover: false
+        disabled: false
+        selected: false
+        dragging: false
+        dragover: false
+    }
+}
+
+pub fn Target.clone_t(t: Target) -> Target {
+    Target {
+        tag: t.tag.clone()
+        id: t.id.clone()
+        class_name: t.class_name.clone()
+        active: t.active
+        focus: t.focus
+        hover: t.hover
+        disabled: t.disabled
+        selected: t.selected
+        dragging: t.dragging
+        dragover: t.dragover
+    }
+}
+
+pub fn Target.eq_t(a: Target, b: Target) -> bool {
+    a.tag == b.tag && a.id == b.id && a.class_name == b.class_name
+        && a.active == b.active && a.focus == b.focus && a.hover == b.hover
+        && a.disabled == b.disabled && a.selected == b.selected
+        && a.dragging == b.dragging && a.dragover == b.dragover
+}
+
+/// One element's inherited properties and target descriptor for ancestor selector matching.
+/// Stored as a stack (`Vec<CascadeEntry>`) when walking the tree.
+pub struct CascadeEntry {
+    pub target: Target
+    pub passed: Fields
+}
+
+pub fn CascadeEntry.from_style(target: Target, style: Fields) -> CascadeEntry {
+    let passed = Fields.new()
+    for i in 0u64..style.len() {
+        if style.key_at(i) is .Some(k) && style.val_at_view(i) is .Some(v) {
+            if css_inherited(k) {
+                let _ = passed.insert(move k.to_owned(), move v.to_owned())
+            }
+        }
+    }
+    CascadeEntry { target: target.clone_t(), passed }
+}
+
+pub fn CascadeEntry.clone_entry(c: CascadeEntry) -> CascadeEntry {
+    CascadeEntry {
+        target: c.target.clone_t()
+        passed: c.passed.clone_map()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selectors, Rules & Rightmost Bucket Index
+// ---------------------------------------------------------------------------
+
+priv fn find_sel_delim(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c == 46u8 || c == 35u8 || c == 58u8 { return i } // '.', '#', ':'
+        i += 1u64
+    }
+    b.len()
+}
+
+priv fn selector_bucket(sel: str) -> (u8, str) {
+    let b: [u8] = sel
+    let pos: u64 = 0u64
+    let best_class: Option<str> = .None
+    let best_tag: Option<str> = .None
+    while pos < b.len() {
+        let sym = b[pos]
+        let start = if sym == 46u8 || sym == 35u8 || sym == 58u8 { pos + 1u64 } else { pos }
+        let end = find_sel_delim(b, start)
+        if end == pos { break }
+        let val = sel[start..end].clone()
+        if sym == 35u8 {
+            return (1u8, val)
+        } else if sym == 46u8 {
+            if best_class is .None { best_class = .Some(val) }
+        } else if sym == 58u8 {
+            // pseudo-class
+        } else if val != "*" {
+            if best_tag is .None { best_tag = .Some(val) }
+        }
+        pos = end
+    }
+    match best_class {
+        .Some(c) => (2u8, c)
+        .None => match best_tag {
+            .Some(t) => (3u8, t)
+            .None => (0u8, "")
+        }
+    }
+}
+
+priv fn match_simple(sel: str, t: Target, is_root: bool) -> bool {
+    let b: [u8] = sel
+    let pos: u64 = 0u64
+    while pos < b.len() {
+        let sym = b[pos]
+        let start = if sym == 46u8 || sym == 35u8 || sym == 58u8 { pos + 1u64 } else { pos }
+        let end = find_sel_delim(b, start)
+        if end == pos { return false }
+        let val = sel[start..end].clone()
+        let hit = if sym == 46u8 {
+            let words = str_split_ws(t.class_name)
+            let found = false
+            for i in 0u64..words.len() {
+                if words[i] == val { found = true; break }
+            }
+            found
+        } else if sym == 35u8 {
+            t.id == val
+        } else if sym == 58u8 {
+            if val == "root" { is_root }
+            else if val == "hover" { t.hover }
+            else if val == "focus" { t.focus }
+            else if val == "disabled" { t.disabled }
+            else if val == "active" { t.active }
+            else if val == "selected" { t.selected }
+            else if val == "dragging" { t.dragging }
+            else if val == "dragover" { t.dragover }
+            else { false }
+        } else {
+            val == "*" || val == t.tag
+        }
+        if !hit { return false }
+        pos = end
+    }
+    true
+}
+
+pub struct Rule {
+    pub selector: Vec<str>
+    pub priority: u64
+    pub min_w: f32
+    pub max_w: f32
+    pub height_range: Option<[f32; 2]>
+    /// [prefers-contrast, prefers-reduced-motion]
+    pub prefers_contrast: Option<bool>
+    pub prefers_reduced: Option<bool>
+    pub props: Fields
+    pub line: u64
+}
+
+pub fn Rule.clone_rule(r: Rule) -> Rule {
+    let sel = Vec.with_capacity<str>(r.selector.len())
+    for i in 0u64..r.selector.len() {
+        sel.push(r.selector[i].clone())
+    }
+    Rule {
+        selector: move sel
+        priority: r.priority
+        min_w: r.min_w
+        max_w: r.max_w
+        height_range: r.height_range
+        prefers_contrast: r.prefers_contrast
+        prefers_reduced: r.prefers_reduced
+        props: r.props.clone_map()
+        line: r.line
+    }
+}
+
+priv fn rule_matches(r: Rule, t: Target, ancestors: [CascadeEntry], view: Viewport, dims: [f32; 2]) -> bool {
+    let width = dims[0u64]
+    let height = dims[1u64]
+    if r.prefers_contrast is .Some(more) {
+        if more != view.contrast { return false }
+    }
+    if r.prefers_reduced is .Some(reduce) {
+        if reduce != view.reduced_motion { return false }
+    }
+    if r.height_range is .Some(hr) {
+        if height < hr[0u64] || height > hr[1u64] { return false }
+    }
+    if width < r.min_w || width > r.max_w { return false }
+    if r.selector.len() == 0u64 { return false }
+    let last_idx = r.selector.len() - 1u64
+    let is_root = ancestors.len() == 0u64
+    if !match_simple(r.selector[last_idx], t, is_root) { return false }
+    if last_idx == 0u64 { return true }
+
+    // Walk ancestor chain backwards matching remaining selector parts
+    let anc_pos: i64 = ancestors.len().to_i64() - 1i64
+    let part_idx: i64 = last_idx.to_i64() - 1i64
+    while part_idx >= 0i64 {
+        let part = r.selector[part_idx.to_u64()]
+        let matched = false
+        while anc_pos >= 0i64 {
+            let a_idx = anc_pos.to_u64()
+            let anc_is_root = a_idx == 0u64
+            anc_pos -= 1i64
+            if match_simple(part, ancestors[a_idx].target, anc_is_root) {
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+        part_idx -= 1i64
+    }
+    true
+}
+
+pub struct Keyframe {
+    pub at: f32
+    pub props: Fields
+}
+
+pub struct KeyframeList {
+    pub name: str
+    pub frames: Vec<Keyframe>
+}
+
+pub struct RuleIndex {
+    pub by_id: pe_codec.SortedMap<Vec<u64>>
+    pub by_class: pe_codec.SortedMap<Vec<u64>>
+    pub by_tag: pe_codec.SortedMap<Vec<u64>>
+    pub universal: Vec<u64>
+}
+
+pub fn RuleIndex.empty() -> RuleIndex {
+    RuleIndex {
+        by_id: pe_codec.SortedMap.new<Vec<u64>>()
+        by_class: pe_codec.SortedMap.new<Vec<u64>>()
+        by_tag: pe_codec.SortedMap.new<Vec<u64>>()
+        universal: Vec.new<u64>()
+    }
+}
+
+priv fn index_push(mut map: pe_codec.SortedMap<Vec<u64>>, key: str, idx: u64) {
+    let existing = map.remove(key)
+    let list = match existing {
+        .Some(v) => v
+        .None => Vec.new<u64>()
+    }
+    list.push(idx)
+    let _ = map.insert(move key.clone(), move list)
+}
+
+pub struct Sheet {
+    pub rules: Vec<Rule>
+    pub frames: Vec<KeyframeList>
+    pub index: RuleIndex
+    pub indexed: bool
+}
+
+pub fn Sheet.empty() -> Sheet {
+    Sheet {
+        rules: Vec.new<Rule>()
+        frames: Vec.new<KeyframeList>()
+        index: RuleIndex.empty()
+        indexed: false
+    }
+}
+
+pub fn Sheet.len(s: Sheet) -> u64 {
+    s.rules.len()
+}
+
+pub fn Sheet.build_index(mut s: Sheet) {
+    let idx = RuleIndex.empty()
+    for i in 0u64..s.rules.len() {
+        let sel = s.rules[i].selector
+        if sel.len() == 0u64 { continue }
+        let last = sel[sel.len() - 1u64]
+        let (kind, key) = selector_bucket(last)
+        if kind == 1u8 {
+            index_push(mut idx.by_id, key, i)
+        } else if kind == 2u8 {
+            index_push(mut idx.by_class, key, i)
+        } else if kind == 3u8 {
+            index_push(mut idx.by_tag, key, i)
+        } else {
+            idx.universal.push(i)
+        }
+    }
+    s.index = move idx
+    s.indexed = true
+}

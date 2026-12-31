@@ -1,0 +1,594 @@
+/// Which systems may run side by side, and how they run over the tables.
+namespace world
+
+// ============================================================================
+// Effect-Checked Disjoint Read/Write Parallel System Scheduler (`SystemSchedule`)
+// ============================================================================
+
+/// Built-in deterministic SoA kernel selector for compiled waves (zero closure-capture overhead!).
+@derive(Copy, Eq, Show)
+pub enum SystemKernel {
+    /// No-op / external user-dispatched system (schedule-only metadata).
+    External
+    /// `dst_vec4 += src_vec4 * dt` (e.g. `pos += vel * dt`, `vel += accel * dt`).
+    IntegrateVec4 { dst_comp: u32, src_comp: u32, scale: f32 }
+    /// `dst_vec4 = dst_vec4 * damping + bias * dt` (drag / gravity / linear decay).
+    DampenVec4 { dst_comp: u32, damping: f32, bias_x: f32, bias_y: f32, bias_z: f32 }
+    /// Health regeneration: `hp = min(max_hp, hp + regen * dt)` in a `Vec4F32` column `[hp, max_hp, regen, shield]`.
+    RegenHealth { health_comp: u32 }
+    /// Updates bounding sphere center `[cx, cy, cz, r]` from position column `[px, py, pz, _]` keeping `r`.
+    SyncBoundsFromPos { bounds_comp: u32, pos_comp: u32 }
+    /// Integrates velocity with drag and clamps max speed (`vel_comp` read+write, `accel_comp` read).
+    IntegrateAccelClamp { vel_comp: u32, accel_comp: u32, max_speed: f32 }
+    /// Integrates position from velocity and wraps/bounces cleanly inside `[-half_extent, +half_extent]`.
+    IntegratePosBounded { pos_comp: u32, vel_comp: u32, half_extent: f32 }
+    /// Computes deterministic 3D swirl/harmonic flow-field acceleration + drag + speed limit on `vel_comp` reading `pos_comp`.
+    TurbulentFieldVel { vel_comp: u32, pos_comp: u32, max_speed: f32 }
+}
+
+/// Static read/write effect declaration for one ECS system (non-Copy, borrowed by default!).
+@derive(Eq, Show)
+pub struct SystemNode {
+    pub id: u32
+    pub reads: ComponentMask
+    pub writes: ComponentMask
+    pub filter: ArchetypeFilter
+    pub kernel: SystemKernel
+    pub chunk_rows: u32
+}
+
+/// Checks whether two systems have a RAW, WAR, or WAW hazard on any overlapping archetype set.
+@deterministic
+pub fn SystemNode.conflicts_with(a: SystemNode, b: SystemNode) -> bool {
+    // Archetype-filter disjointness: if `a` requires a component `b` forbids (or vice versa),
+    // their matched archetype sets are strictly disjoint -> ZERO conflict even on identical writes!
+    if a.filter.with_mask.intersects(b.filter.without_mask) { return false }
+    if b.filter.with_mask.intersects(a.filter.without_mask) { return false }
+    // Component-mask RAW / WAR / WAW check
+    let waw = a.writes.intersects(b.writes)
+    let raw = a.writes.intersects(b.reads)
+    let war = a.reads.intersects(b.writes)
+    waw || raw || war
+}
+
+/// Explicit ordering constraint `before -> after` (8 bytes).
+@derive(Copy, Eq, Show)
+pub struct SystemDep {
+    pub before: u32
+    pub after: u32
+}
+
+/// Static proof produced by `SystemSchedule.compile()` (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct ScheduleProof {
+    pub system_count: u32
+    pub wave_count: u32
+    pub max_wave_width: u32
+    pub conflict_edges: u32
+    pub explicit_edges: u32
+    pub verified_disjoint: bool
+}
+
+/// Compiled parallel execution wave of statically disjoint systems.
+pub struct ScheduleWave {
+    pub wave_index: u32
+    pub systems: Vec<u32>
+}
+
+pub struct SystemSchedule {
+    pub nodes: Vec<SystemNode>
+    pub explicit_deps: Vec<SystemDep>
+    pub waves: Vec<ScheduleWave>
+    pub proof: ScheduleProof
+    pub compiled: bool
+}
+
+pub fn SystemSchedule.new() -> SystemSchedule {
+    SystemSchedule {
+        nodes: Vec.new<SystemNode>()
+        explicit_deps: Vec.new<SystemDep>()
+        waves: Vec.new<ScheduleWave>()
+        proof: ScheduleProof {
+            system_count: 0u32, wave_count: 0u32, max_wave_width: 0u32
+            conflict_edges: 0u32, explicit_edges: 0u32, verified_disjoint: false
+        }
+        compiled: false
+    }
+}
+
+/// Registers a system with static `(reads, writes, filter)` effect masks and kernel.
+pub fn SystemSchedule.add_system(
+    mut sched: SystemSchedule,
+    reads: ComponentMask,
+    writes: ComponentMask,
+    filter: ArchetypeFilter,
+    kernel: SystemKernel,
+    chunk_rows: u64,
+) -> u32 {
+    let id = sched.nodes.len().to_u32()
+    sched.nodes.push(SystemNode {
+        id
+        reads
+        writes
+        filter
+        kernel
+        chunk_rows: if chunk_rows == 0u64 { ECS_DEFAULT_CHUNK_ROWS.to_u32() } else { chunk_rows.to_u32() }
+    })
+    sched.compiled = false
+    id
+}
+
+/// Adds an explicit ordering edge `before_id -> after_id` (enforced in addition to R/W conflicts).
+pub fn SystemSchedule.add_dependency(mut sched: SystemSchedule, before_id: u32, after_id: u32) {
+    sched.explicit_deps.push(SystemDep { before: before_id, after: after_id })
+    sched.compiled = false
+}
+
+/// Compiles all registered systems into a deterministic conflict-free wave DAG.
+/// Detects explicit dependency cycles and verifies every wave has 0 WAW/RAW/WAR hazards!
+@deterministic
+pub fn SystemSchedule.compile(mut sched: SystemSchedule) -> ScheduleProof fails { EcsError } {
+    let n = sched.nodes.len()
+    sched.waves.clear()
+    if n == 0u64 {
+        let p = ScheduleProof {
+            system_count: 0u32, wave_count: 0u32, max_wave_width: 0u32
+            conflict_edges: 0u32, explicit_edges: 0u32, verified_disjoint: true
+        }
+        sched.proof = p
+        sched.compiled = true
+        return p
+    }
+
+    // Build adjacency list & in-degree array for Kahn's topological wave layering.
+    let adj = Vec.with_capacity<Vec<u32>>(n)
+    for _ in 0u64..n { adj.push(Vec.new<u32>()) }
+    let indeg = Vec.filled<u32>(n, 0u32)
+
+    let explicit_cnt: u32 = 0u32
+    for ei in 0u64..sched.explicit_deps.len() {
+        let dep = sched.explicit_deps[ei]
+        if dep.before.to_u64() >= n || dep.after.to_u64() >= n {
+            fail ecs_err("SystemSchedule dependency refers to unknown system id")
+        }
+        if dep.before == dep.after {
+            fail ecs_err("SystemSchedule self-dependency cycle on system ${dep.before}")
+        }
+        let u = dep.before.to_u64()
+        let v = dep.after
+        let dup = for k in 0u64..adj[u].len() { if adj[u][k] == v { break true } } else { false }
+        if !dup {
+            adj[u].push(v)
+            indeg[v.to_u64()] = indeg[v.to_u64()] + 1u32
+            explicit_cnt = explicit_cnt + 1u32
+        }
+    }
+
+    // Add automatic conflict edges (if neither direction already exists via explicit deps,
+    // break ties canonically by registration order `i < j`).
+    let conflict_cnt: u32 = 0u32
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if !sched.nodes[i].conflicts_with(sched.nodes[j]) { continue }
+            // Check if explicit edge `j -> i` or `i -> j` already orders them.
+            let has_ij = for k in 0u64..adj[i].len() { if adj[i][k] == j.to_u32() { break true } } else { false }
+            let has_ji = for k in 0u64..adj[j].len() { if adj[j][k] == i.to_u32() { break true } } else { false }
+            if !has_ij && !has_ji {
+                adj[i].push(j.to_u32())
+                indeg[j] = indeg[j] + 1u32
+                conflict_cnt = conflict_cnt + 1u32
+            }
+        }
+    }
+
+    // Deterministic Kahn wave peeling: each wave takes ALL currently ready systems (`indeg == 0`)
+    // in ascending `system_id` order; every pair in the same wave is guaranteed conflict-free!
+    let placed = Vec.filled<u8>(n, 0u8)
+    let total_placed: u64 = 0u64
+    let max_width: u32 = 0u32
+    let wave_idx: u32 = 0u32
+
+    while total_placed < n {
+        let cur_wave = Vec.new<u32>()
+        for i in 0u64..n {
+            if placed[i] == 0u8 && indeg[i] == 0u32 {
+                cur_wave.push(i.to_u32())
+            }
+        }
+        if cur_wave.is_empty() {
+            fail ecs_err("SystemSchedule detected a cyclic dependency graph")
+        }
+        for k in 0u64..cur_wave.len() {
+            let sid = cur_wave[k].to_u64()
+            placed[sid] = 1u8
+            total_placed = total_placed + 1u64
+            for ei in 0u64..adj[sid].len() {
+                let nxt = adj[sid][ei].to_u64()
+                indeg[nxt] = indeg[nxt] - 1u32
+            }
+        }
+        if cur_wave.len().to_u32() > max_width { max_width = cur_wave.len().to_u32() }
+        sched.waves.push(ScheduleWave { wave_index: wave_idx, systems: move cur_wave })
+        wave_idx = wave_idx + 1u32
+    }
+
+    // Double-check static disjointness proof over every wave (defense-in-depth!).
+    let ok_disjoint: bool = true
+    for wi in 0u64..sched.waves.len() {
+        let ws = sched.waves[wi].systems.view_of()
+        for a in 0u64..ws.len() {
+            for b in (a + 1u64)..ws.len() {
+                if sched.nodes[ws[a].to_u64()].conflicts_with(sched.nodes[ws[b].to_u64()]) {
+                    ok_disjoint = false
+                }
+            }
+        }
+    }
+    if !ok_disjoint {
+        fail ecs_err("SystemSchedule wave disjointness verification failed")
+    }
+
+    let proof = ScheduleProof {
+        system_count: n.to_u32()
+        wave_count: sched.waves.len().to_u32()
+        max_wave_width: max_width
+        conflict_edges: conflict_cnt
+        explicit_edges: explicit_cnt
+        verified_disjoint: true
+    }
+    sched.proof = proof
+    sched.compiled = true
+    proof
+}
+
+// ============================================================================
+// Safe `std.sync.SimPool` Parallel Execution Engine (Wave-Level + Chunk-Level!)
+// ============================================================================
+
+/// Extracted disjoint writable slab slot for concurrent multi-system wave execution.
+priv struct WaveWriteSlot {
+    pub system_id: u32
+    pub archetype_id: u32
+    pub dst_col_idx: u64
+    pub src_col_idx: Option<u64>
+    pub kernel: SystemKernel
+    pub slab: ColumnSlab
+}
+
+/// Runs one SoA kernel over a single contiguous `EcsVec4` slice `[start_row..start_row + dst.len()]`.
+@deterministic
+priv fn run_vec4_kernel_range(
+    kernel: SystemKernel,
+    mut dst: [EcsVec4],
+    src_all: [EcsVec4],
+    base_row: u64,
+    dt: f32,
+) {
+    let n = dst.len()
+    match kernel {
+        .IntegrateVec4 { scale, .. } => {
+            let k = scale * dt
+            for i in 0u64..n {
+                let p = dst[i]
+                let v = src_all[base_row + i]
+                dst[i] = EcsVec4 {
+                    x: p.x + v.x * k
+                    y: p.y + v.y * k
+                    z: p.z + v.z * k
+                    w: p.w
+                }
+            }
+        }
+        .DampenVec4 { damping, bias_x, bias_y, bias_z, .. } => {
+            let bx = bias_x * dt
+            let by = bias_y * dt
+            let bz = bias_z * dt
+            for i in 0u64..n {
+                let v = dst[i]
+                dst[i] = EcsVec4 {
+                    x: v.x * damping + bx
+                    y: v.y * damping + by
+                    z: v.z * damping + bz
+                    w: v.w
+                }
+            }
+        }
+        .RegenHealth { .. } => {
+            for i in 0u64..n {
+                let h = dst[i]
+                let next_hp = h.x + h.z * dt
+                let clamped = if next_hp > h.y { h.y } else if next_hp < 0.0f32 { 0.0f32 } else { next_hp }
+                dst[i] = EcsVec4 { x: clamped, y: h.y, z: h.z, w: h.w }
+            }
+        }
+        .SyncBoundsFromPos { .. } => {
+            for i in 0u64..n {
+                let p = src_all[base_row + i]
+                let b = dst[i]
+                dst[i] = EcsVec4 { x: p.x, y: p.y, z: p.z, w: b.w }
+            }
+        }
+        .IntegrateAccelClamp { max_speed, .. } => {
+            let ms2 = max_speed * max_speed
+            for i in 0u64..n {
+                let v = dst[i]
+                let a = src_all[base_row + i]
+                let drag = pe_math.f32_clamp(1.0f32 - a.w * dt, 0.0f32, 1.0f32)
+                let vx = (v.x + a.x * dt) * drag
+                let vy = (v.y + a.y * dt) * drag
+                let vz = (v.z + a.z * dt) * drag
+                let sp2 = vx * vx + vy * vy + vz * vz
+                if sp2 > ms2 && sp2 > 1.0e-12f32 {
+                    let s = max_speed / std.f32.sqrt(sp2)
+                    dst[i] = EcsVec4 { x: vx * s, y: vy * s, z: vz * s, w: v.w }
+                } else {
+                    dst[i] = EcsVec4 { x: vx, y: vy, z: vz, w: v.w }
+                }
+            }
+        }
+        .IntegratePosBounded { half_extent, .. } => {
+            let neg_h = -half_extent
+            for i in 0u64..n {
+                let p = dst[i]
+                let v = src_all[base_row + i]
+                let nx = p.x + v.x * dt
+                let ny = p.y + v.y * dt
+                let nz = p.z + v.z * dt
+                if nx > half_extent { nx = nx - 2.0f32 * half_extent } else if nx < neg_h { nx = nx + 2.0f32 * half_extent }
+                if nz > half_extent { nz = nz - 2.0f32 * half_extent } else if nz < neg_h { nz = nz + 2.0f32 * half_extent }
+                dst[i] = EcsVec4 { x: nx, y: ny, z: nz, w: p.w }
+            }
+        }
+        .TurbulentFieldVel { max_speed, .. } => {
+            let ms2 = max_speed * max_speed
+            let drag = pe_math.f32_clamp(1.0f32 - 0.15f32 * dt, 0.0f32, 1.0f32)
+            for i in 0u64..n {
+                let v = dst[i]
+                let p = src_all[base_row + i]
+                let px = p.x * 0.04f32
+                let pz = p.z * 0.04f32
+                let sx = std.f32.sin(px + pz * 0.5f32)
+                let cz = std.f32.cos(pz - px * 0.5f32)
+                let swirl = std.f32.sin(px * 0.7f32 - pz * 0.7f32)
+                let ax = (-pz * 0.12f32 + cz * 2.4f32 + swirl * 0.8f32)
+                let az = (px * 0.12f32 + sx * 2.4f32 - swirl * 0.8f32)
+                let ay = -0.5f32 * p.y
+                let vx = (v.x + ax * dt) * drag
+                let vy = (v.y + ay * dt) * drag
+                let vz = (v.z + az * dt) * drag
+                let sp2 = vx * vx + vy * vy + vz * vz
+                if sp2 > ms2 && sp2 > 1.0e-12f32 {
+                    let s = max_speed / std.f32.sqrt(sp2)
+                    dst[i] = EcsVec4 { x: vx * s, y: vy * s, z: vz * s, w: v.w }
+                } else {
+                    dst[i] = EcsVec4 { x: vx, y: vy, z: vz, w: v.w }
+                }
+            }
+        }
+        .External => {}
+    }
+}
+
+@deterministic
+@inline
+priv fn kernel_dst_src(k: SystemKernel) -> (Option<u32>, Option<u32>) {
+    match k {
+        .External => (.None, .None)
+        .IntegrateVec4 { dst_comp, src_comp, .. } => (.Some(dst_comp), .Some(src_comp))
+        .DampenVec4 { dst_comp, .. } => (.Some(dst_comp), .None)
+        .RegenHealth { health_comp } => (.Some(health_comp), .None)
+        .SyncBoundsFromPos { bounds_comp, pos_comp } => (.Some(bounds_comp), .Some(pos_comp))
+        .IntegrateAccelClamp { vel_comp, accel_comp, .. } => (.Some(vel_comp), .Some(accel_comp))
+        .IntegratePosBounded { pos_comp, vel_comp, .. } => (.Some(pos_comp), .Some(vel_comp))
+        .TurbulentFieldVel { vel_comp, pos_comp, .. } => (.Some(vel_comp), .Some(pos_comp))
+    }
+}
+
+/// Executes a single system across all matching archetypes using per-chunk `SimPool.par_chunks_mut`
+/// directly over the contiguous `ColumnSlab` buffers (ZERO temporary allocation, 0-ULP bit-exact!).
+@deterministic
+priv fn execute_system_chunked(mut w: ArchetypeWorld, node: SystemNode, dt: f32) {
+    let (dst_opt, src_opt) = kernel_dst_src(node.kernel)
+    let .Some(dst_cid) = dst_opt else { return }
+    let threads = std.sync.SimPool.configured_threads()
+    let chunk_rows = if node.chunk_rows > 0u32 { node.chunk_rows.to_u64() } else { ECS_DEFAULT_CHUNK_ROWS }
+
+    for ai in 0u64..w.archetypes.len() {
+        if !node.filter.matches(w.archetypes[ai].mask) { continue }
+        let nrows = w.archetypes[ai].len()
+        if nrows == 0u64 { continue }
+        let .Some(dst_ci) = w.archetypes[ai].col_index(dst_cid) else { continue }
+
+        // O(1) extract the writable ColumnSlab so `w.archetypes[ai]` can be borrowed read-only for `src`!
+        let dummy = ColumnSlab.empty(dst_cid, 16u32, .Vec4F32)
+        std.mem.swap(mut dummy, mut w.archetypes[ai].columns[dst_ci])
+
+        let empty_src: [EcsVec4; 0] = []
+        let src_slice: [EcsVec4] = match src_opt {
+            .Some(scid) => match w.archetypes[ai].col_index(scid) {
+                .Some(sci) => w.archetypes[ai].columns[sci].vec4s.view_of()
+                .None => empty_src
+            }
+            .None => empty_src
+        }
+
+        let kern = node.kernel
+        if threads > 1u64 && nrows >= chunk_rows * 2u64 {
+            std.sync.SimPool.par_chunks_mut<EcsVec4>(
+                mut dummy.vec4s.items.slice_mut(0u64, nrows),
+                chunk_rows,
+                |chunk_idx: u64, mut chunk: [EcsVec4]| {
+                    run_vec4_kernel_range(kern, mut chunk, src_slice, chunk_idx * chunk_rows, dt)
+                },
+            )
+        } else {
+            run_vec4_kernel_range(
+                kern,
+                mut dummy.vec4s.items.slice_mut(0u64, nrows),
+                src_slice,
+                0u64,
+                dt,
+            )
+        }
+
+        // O(1) swap writable ColumnSlab back into its ArchetypeTable.
+        std.mem.swap(mut dummy, mut w.archetypes[ai].columns[dst_ci])
+    }
+}
+
+/// Executes all statically disjoint systems in a single wave concurrently across `SimPool`!
+///
+/// Uses a two-tier dispatch strategy (zero nested `SimPool` dispatch, 0-ULP bit-exact `1T==2T==4T`):
+/// - When the wave has multiple disjoint `(system, archetype)` write tasks AND `task_count >= threads`
+///   (or `force_wave_parallel` is true), extracts all disjoint writable `ColumnSlab`s in O(1) via
+///   `std.mem.swap` into `Vec<WaveWriteSlot>` and dispatches ALL non-conflicting systems simultaneously
+///   via `SimPool.par_chunks_mut<WaveWriteSlot>` while read-only columns remain immutably shared!
+/// - When the wave has fewer systems than threads and large tables (e.g. 100,000 entities), runs each
+///   system with full-width per-chunk `SimPool.par_chunks_mut<EcsVec4>` across all cores!
+@deterministic
+pub fn SystemSchedule.execute_wave_impl(
+    sched: SystemSchedule,
+    wave_idx: u64,
+    mut w: ArchetypeWorld,
+    dt: f32,
+    force_wave_parallel: bool,
+) {
+    let ws = sched.waves[wave_idx].systems.view_of()
+    if ws.is_empty() { return }
+    let threads = std.sync.SimPool.configured_threads()
+
+    if ws.len() > 1u64 && threads > 1u64 && force_wave_parallel {
+        // Extract every disjoint writable ColumnSlab across all systems in this wave via O(1) swap!
+        let slots = Vec.new<WaveWriteSlot>()
+        for si in 0u64..ws.len() {
+            let node = sched.nodes[ws[si].to_u64()]
+            let (dst_opt, src_opt) = kernel_dst_src(node.kernel)
+            let .Some(dst_cid) = dst_opt else { continue }
+            for ai in 0u64..w.archetypes.len() {
+                if !node.filter.matches(w.archetypes[ai].mask) { continue }
+                if w.archetypes[ai].len() == 0u64 { continue }
+                let .Some(dst_ci) = w.archetypes[ai].col_index(dst_cid) else { continue }
+                let src_ci: Option<u64> = match src_opt {
+                    .Some(scid) => w.archetypes[ai].col_index(scid)
+                    .None => .None
+                }
+                let extracted = ColumnSlab.empty(dst_cid, 16u32, .Vec4F32)
+                std.mem.swap(mut extracted, mut w.archetypes[ai].columns[dst_ci])
+                slots.push(WaveWriteSlot {
+                    system_id: node.id
+                    archetype_id: ai.to_u32()
+                    dst_col_idx: dst_ci
+                    src_col_idx: src_ci
+                    kernel: node.kernel
+                    slab: move extracted
+                })
+            }
+        }
+        let n_slots = slots.len()
+        if n_slots > 0u64 {
+            let empty_src: [EcsVec4; 0] = []
+            std.sync.SimPool.par_chunks_mut<WaveWriteSlot>(
+                mut slots.items.slice_mut(0u64, n_slots),
+                1u64,
+                |_ti: u64, mut slot_slice: [WaveWriteSlot]| {
+                    let ai = slot_slice[0u64].archetype_id.to_u64()
+                    let nrows = slot_slice[0u64].slab.len
+                    let kern = slot_slice[0u64].kernel
+                    let src_v: [EcsVec4] = match slot_slice[0u64].src_col_idx {
+                        .Some(sci) => w.archetypes[ai].columns[sci].vec4s.view_of()
+                        .None => empty_src
+                    }
+                    run_vec4_kernel_range(
+                        kern,
+                        mut slot_slice[0u64].slab.vec4s.items.slice_mut(0u64, nrows),
+                        src_v,
+                        0u64,
+                        dt,
+                    )
+                },
+            )
+            // O(1) swap all writable ColumnSlabs back into their ArchetypeTables.
+            for k in 0u64..n_slots {
+                let ai = slots[k].archetype_id.to_u64()
+                let dci = slots[k].dst_col_idx
+                std.mem.swap(mut slots[k].slab, mut w.archetypes[ai].columns[dci])
+            }
+        }
+        return
+    }
+
+    // Per-chunk parallel dispatch across each system in the wave (maximizes core utilization on 100k tables!).
+    for si in 0u64..ws.len() {
+        let node = sched.nodes[ws[si].to_u64()]
+        execute_system_chunked(mut w, node, dt)
+    }
+}
+
+/// Runs all compiled waves in topological wave order and advances `w.tick`.
+@deterministic
+pub fn SystemSchedule.run(sched: SystemSchedule, mut w: ArchetypeWorld, dt: f32) fails { EcsError } {
+    if !sched.compiled {
+        fail ecs_err("SystemSchedule.run called before SystemSchedule.compile()")
+    }
+    for wi in 0u64..sched.waves.len() {
+        sched.execute_wave_impl(wi, mut w, dt, false)
+    }
+    w.tick = w.tick + 1u64
+}
+
+/// Runs all compiled waves forcing multi-system concurrent wave dispatch whenever `wave.len() > 1`.
+@deterministic
+pub fn SystemSchedule.run_wave_concurrent(
+    sched: SystemSchedule,
+    mut w: ArchetypeWorld,
+    dt: f32,
+) fails { EcsError } {
+    if !sched.compiled {
+        fail ecs_err("SystemSchedule.run_wave_concurrent called before SystemSchedule.compile()")
+    }
+    for wi in 0u64..sched.waves.len() {
+        sched.execute_wave_impl(wi, mut w, dt, true)
+    }
+    w.tick = w.tick + 1u64
+}
+
+/// Convenience helper for arbitrary user per-chunk parallel iteration over one writable `EcsVec4`
+/// column and one read-only `EcsVec4` column across all archetypes matching `filter` (`1T==2T==4T`!).
+@deterministic
+pub fn ArchetypeWorld.par_for_each_vec4_rw(
+    mut w: ArchetypeWorld,
+    filter: ArchetypeFilter,
+    write_comp: u32,
+    read_comp: u32,
+    chunk_rows: u64,
+    f: |u64, EcsVec4, EcsVec4| -> EcsVec4,
+) {
+    let threads = std.sync.SimPool.configured_threads()
+    let csz = if chunk_rows > 0u64 { chunk_rows } else { ECS_DEFAULT_CHUNK_ROWS }
+    for ai in 0u64..w.archetypes.len() {
+        if !filter.matches(w.archetypes[ai].mask) { continue }
+        let nrows = w.archetypes[ai].len()
+        if nrows == 0u64 { continue }
+        let .Some(wci) = w.archetypes[ai].col_index(write_comp) else { continue }
+        let .Some(rci) = w.archetypes[ai].col_index(read_comp) else { continue }
+        if wci == rci { continue }
+
+        let extracted = ColumnSlab.empty(write_comp, 16u32, .Vec4F32)
+        std.mem.swap(mut extracted, mut w.archetypes[ai].columns[wci])
+        let src_v = w.archetypes[ai].columns[rci].vec4s.view_of()
+
+        let eff_chunk = if threads > 1u64 && nrows >= csz * 2u64 { csz } else { nrows }
+        std.sync.SimPool.par_chunks_mut<EcsVec4>(
+            mut extracted.vec4s.items.slice_mut(0u64, nrows),
+            eff_chunk,
+            |chunk_idx: u64, mut dst: [EcsVec4]| {
+                let base = chunk_idx * eff_chunk
+                for li in 0u64..dst.len() {
+                    let r = base + li
+                    dst[li] = f(r, dst[li], src_v[r])
+                }
+            },
+        )
+        std.mem.swap(mut extracted, mut w.archetypes[ai].columns[wci])
+    }
+}

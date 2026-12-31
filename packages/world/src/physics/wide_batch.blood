@@ -1,0 +1,467 @@
+/// Runs the wide blocks of one colour, on several threads if there are many.
+namespace world
+
+priv const WIDE_WARM_BLOCKS_PER_WORKER: u64 = 256u64
+priv const WIDE_SOLVE_BLOCKS_PER_WORKER: u64 = 64u64
+priv const WIDE_REFRESH_BLOCKS_PER_WORKER: u64 = 128u64
+priv const WIDE2_WARM_BLOCKS_PER_WORKER: u64 = 128u64
+priv const WIDE2_SOLVE_BLOCKS_PER_WORKER: u64 = 48u64
+priv const WIDE2_REFRESH_BLOCKS_PER_WORKER: u64 = 64u64
+priv const WIDE4_WARM_BLOCKS_PER_WORKER: u64 = 64u64
+priv const WIDE4_SOLVE_BLOCKS_PER_WORKER: u64 = 24u64
+priv const WIDE4_REFRESH_BLOCKS_PER_WORKER: u64 = 32u64
+
+@deterministic
+pub fn WideColorBatch.warm_start(mut batch: WideColorBatch, mut contacts: [ContactConstraint], mut moving: [SolverBody], warm_scale: f64) {
+    let threads = std.sync.SimPool.configured_threads()
+    let nb = batch.blocks.len()
+    if nb > 0u64 {
+        let bsl = batch.blocks.slice_mut(0u64, nb)
+        if nb >= 2u64 * WIDE_WARM_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE_WARM_BLOCKS_PER_WORKER { WIDE_WARM_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    warm_start_block_4(mut chunk[b], moving, warm_scale)
+                }
+            })
+            scatter_block_vels(batch.blocks.view_of(), mut moving)
+        } else {
+            for b in 0u64..nb {
+                warm_start_block_4(mut bsl[b], moving, warm_scale)
+                let blk: view WideContactBlock = bsl[b]
+                write_block_vels(blk, mut moving)
+            }
+        }
+    }
+    let nb2 = batch.blocks2.len()
+    if nb2 > 0u64 {
+        let bsl2 = batch.blocks2.slice_mut(0u64, nb2)
+        if nb2 >= 2u64 * WIDE2_WARM_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb2 + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE2_WARM_BLOCKS_PER_WORKER { WIDE2_WARM_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl2, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    warm_start_block2_4(mut chunk[b], moving, warm_scale)
+                }
+            })
+            scatter_block2_vels(batch.blocks2.view_of(), mut moving)
+        } else {
+            for b in 0u64..nb2 {
+                warm_start_block2_4(mut bsl2[b], moving, warm_scale)
+                let blk: view WideContactBlock2 = bsl2[b]
+                write_wide_vels(blk.lane_count.to_u64(), blk.pair_a, blk.pair_b, blk.out_vax, blk.out_vay, blk.out_vaz, blk.out_wax, blk.out_way, blk.out_waz, blk.out_vbx, blk.out_vby, blk.out_vbz, blk.out_wbx, blk.out_wby, blk.out_wbz, blk.out_woken_a, blk.out_woken_b, blk.out_dyn_a, blk.out_dyn_b, mut moving)
+            }
+        }
+    }
+    let nb4 = batch.blocks4.len()
+    if nb4 > 0u64 {
+        let bsl4 = batch.blocks4.slice_mut(0u64, nb4)
+        if nb4 >= 2u64 * WIDE4_WARM_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb4 + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE4_WARM_BLOCKS_PER_WORKER { WIDE4_WARM_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl4, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    warm_start_block4_4(mut chunk[b], moving, warm_scale)
+                }
+            })
+            scatter_block4_vels(batch.blocks4.view_of(), mut moving)
+        } else {
+            for b in 0u64..nb4 {
+                warm_start_block4_4(mut bsl4[b], moving, warm_scale)
+                let blk: view WideContactBlock4 = bsl4[b]
+                write_wide_vels(blk.lane_count.to_u64(), blk.pair_a, blk.pair_b, blk.out_vax, blk.out_vay, blk.out_vaz, blk.out_wax, blk.out_way, blk.out_waz, blk.out_vbx, blk.out_vby, blk.out_vbz, blk.out_wbx, blk.out_wby, blk.out_wbz, blk.out_woken_a, blk.out_woken_b, blk.out_dyn_a, blk.out_dyn_b, mut moving)
+            }
+        }
+    }
+    let nms = batch.multi_slots.len()
+    if nms > 0u64 {
+        for i in 0u64..nms {
+            let p = batch.multi_slots[i].contact.pair
+            batch.multi_slots[i].contact.warm_start_at(mut moving, p.a.to_u64(), p.b.to_u64(), warm_scale)
+        }
+    } else {
+        for i in 0u64..batch.multi.len() {
+            let idx = batch.multi[i].to_u64()
+            let p = contacts[idx].pair
+            contacts[idx].warm_start_at(mut moving, p.a.to_u64(), p.b.to_u64(), warm_scale)
+        }
+    }
+}
+
+@deterministic
+pub fn WideColorBatch.solve(mut batch: WideColorBatch, mut contacts: [ContactConstraint], mut moving: [SolverBody], inv_h: f64, use_bias: bool) {
+    let threads = std.sync.SimPool.configured_threads()
+    let nb = batch.blocks.len()
+    if nb > 0u64 {
+        let bsl = batch.blocks.slice_mut(0u64, nb)
+        if nb >= 2u64 * WIDE_SOLVE_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE_SOLVE_BLOCKS_PER_WORKER { WIDE_SOLVE_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    solve_block_4(mut chunk[b], moving, inv_h, use_bias)
+                }
+            })
+            scatter_block_vels(batch.blocks.view_of(), mut moving)
+        } else {
+            for b in 0u64..nb {
+                solve_block_4(mut bsl[b], moving, inv_h, use_bias)
+                let blk: view WideContactBlock = bsl[b]
+                write_block_vels(blk, mut moving)
+            }
+        }
+    }
+    let nb2 = batch.blocks2.len()
+    if nb2 > 0u64 {
+        let bsl2 = batch.blocks2.slice_mut(0u64, nb2)
+        if nb2 >= 2u64 * WIDE2_SOLVE_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb2 + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE2_SOLVE_BLOCKS_PER_WORKER { WIDE2_SOLVE_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl2, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    solve_block2_4(mut chunk[b], moving, inv_h, use_bias)
+                }
+            })
+            scatter_block2_vels(batch.blocks2.view_of(), mut moving)
+        } else {
+            for b in 0u64..nb2 {
+                solve_block2_4(mut bsl2[b], moving, inv_h, use_bias)
+                let blk: view WideContactBlock2 = bsl2[b]
+                write_wide_vels(blk.lane_count.to_u64(), blk.pair_a, blk.pair_b, blk.out_vax, blk.out_vay, blk.out_vaz, blk.out_wax, blk.out_way, blk.out_waz, blk.out_vbx, blk.out_vby, blk.out_vbz, blk.out_wbx, blk.out_wby, blk.out_wbz, blk.out_woken_a, blk.out_woken_b, blk.out_dyn_a, blk.out_dyn_b, mut moving)
+            }
+        }
+    }
+    let nb4 = batch.blocks4.len()
+    if nb4 > 0u64 {
+        let bsl4 = batch.blocks4.slice_mut(0u64, nb4)
+        if nb4 >= 2u64 * WIDE4_SOLVE_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb4 + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE4_SOLVE_BLOCKS_PER_WORKER { WIDE4_SOLVE_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl4, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    solve_block4_4(mut chunk[b], moving, inv_h, use_bias)
+                }
+            })
+            scatter_block4_vels(batch.blocks4.view_of(), mut moving)
+        } else {
+            for b in 0u64..nb4 {
+                solve_block4_4(mut bsl4[b], moving, inv_h, use_bias)
+                let blk: view WideContactBlock4 = bsl4[b]
+                write_wide_vels(blk.lane_count.to_u64(), blk.pair_a, blk.pair_b, blk.out_vax, blk.out_vay, blk.out_vaz, blk.out_wax, blk.out_way, blk.out_waz, blk.out_vbx, blk.out_vby, blk.out_vbz, blk.out_wbx, blk.out_wby, blk.out_wbz, blk.out_woken_a, blk.out_woken_b, blk.out_dyn_a, blk.out_dyn_b, mut moving)
+            }
+        }
+    }
+    let nms = batch.multi_slots.len()
+    if nms > 0u64 {
+        let msl = batch.multi_slots.slice_mut(0u64, nms)
+        if nms >= 24u64 && threads > 1u64 {
+            let chunk_len = (nms + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_len < 12u64 { 12u64 } else { chunk_len }
+            std.sync.SimPool.par_chunks_mut(mut msl, cl, |_ci, mut chunk| {
+                for i in 0u64..chunk.len() {
+                    solve_multi_slot_readonly(mut chunk[i], moving, inv_h, use_bias)
+                }
+            })
+            for i in 0u64..nms {
+                let slot: view MultiContactSlot = batch.multi_slots[i]
+                if slot.out_dyn_a {
+                    let pa = slot.contact.pair.a.to_u64()
+                    moving[pa].v = slot.out_va
+                    moving[pa].w = slot.out_wa
+                    moving[pa].woken = slot.out_woken_a
+                }
+                if slot.out_dyn_b {
+                    let pb = slot.contact.pair.b.to_u64()
+                    moving[pb].v = slot.out_vb
+                    moving[pb].w = slot.out_wb
+                    moving[pb].woken = slot.out_woken_b
+                }
+            }
+        } else {
+            for i in 0u64..nms {
+                let p = msl[i].contact.pair
+                msl[i].contact.solve_at(mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, use_bias)
+            }
+        }
+    } else {
+        for i in 0u64..batch.multi.len() {
+            let idx = batch.multi[i].to_u64()
+            let p = contacts[idx].pair
+            contacts[idx].solve_at(mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, use_bias)
+        }
+    }
+}
+
+@deterministic
+pub fn WideColorBatch.refresh_rotating_jacobians(mut batch: WideColorBatch, mut contacts: [ContactConstraint], moving: [SolverBody], force_all: bool) {
+    let threads = std.sync.SimPool.configured_threads()
+    let nb = batch.blocks.len()
+    if nb > 0u64 {
+        let bsl = batch.blocks.slice_mut(0u64, nb)
+        if nb >= 2u64 * WIDE_REFRESH_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE_REFRESH_BLOCKS_PER_WORKER { WIDE_REFRESH_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    refresh_jacobians_block_4(mut chunk[b], moving, force_all)
+                }
+            })
+        } else {
+            for b in 0u64..nb {
+                refresh_jacobians_block_4(mut bsl[b], moving, force_all)
+            }
+        }
+    }
+    let nb2 = batch.blocks2.len()
+    if nb2 > 0u64 {
+        let bsl2 = batch.blocks2.slice_mut(0u64, nb2)
+        if nb2 >= 2u64 * WIDE2_REFRESH_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb2 + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE2_REFRESH_BLOCKS_PER_WORKER { WIDE2_REFRESH_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl2, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    refresh_jacobians_block2_4(mut chunk[b], moving, force_all)
+                }
+            })
+        } else {
+            for b in 0u64..nb2 {
+                refresh_jacobians_block2_4(mut bsl2[b], moving, force_all)
+            }
+        }
+    }
+    let nb4 = batch.blocks4.len()
+    if nb4 > 0u64 {
+        let bsl4 = batch.blocks4.slice_mut(0u64, nb4)
+        if nb4 >= 2u64 * WIDE4_REFRESH_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb4 + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE4_REFRESH_BLOCKS_PER_WORKER { WIDE4_REFRESH_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl4, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    refresh_jacobians_block4_4(mut chunk[b], moving, force_all)
+                }
+            })
+        } else {
+            for b in 0u64..nb4 {
+                refresh_jacobians_block4_4(mut bsl4[b], moving, force_all)
+            }
+        }
+    }
+    let nms = batch.multi_slots.len()
+    if nms > 0u64 {
+        if nms >= 32u64 && threads > 1u64 {
+            let msl = batch.multi_slots.slice_mut(0u64, nms)
+            let chunk_len = (nms + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_len < 16u64 { 16u64 } else { chunk_len }
+            std.sync.SimPool.par_chunks_mut(mut msl, cl, |_ci, mut chunk| {
+                for i in 0u64..chunk.len() {
+                    let p = chunk[i].contact.pair
+                    let ai = p.a.to_u64()
+                    let bi = p.b.to_u64()
+                    if force_all || !dvec3_is_zero(moving[ai].w) || !dvec3_is_zero(moving[bi].w) {
+                        chunk[i].contact.refresh_jacobians_at(moving, ai, bi)
+                    }
+                }
+            })
+        } else {
+            for i in 0u64..nms {
+                let p = batch.multi_slots[i].contact.pair
+                let ai = p.a.to_u64()
+                let bi = p.b.to_u64()
+                if force_all || !dvec3_is_zero(moving[ai].w) || !dvec3_is_zero(moving[bi].w) {
+                    batch.multi_slots[i].contact.refresh_jacobians_at(moving, ai, bi)
+                }
+            }
+        }
+    } else {
+        for i in 0u64..batch.multi.len() {
+            let idx = batch.multi[i].to_u64()
+            let p = contacts[idx].pair
+            let ai = p.a.to_u64()
+            let bi = p.b.to_u64()
+            if force_all || !dvec3_is_zero(moving[ai].w) || !dvec3_is_zero(moving[bi].w) {
+                contacts[idx].refresh_jacobians_at(moving, ai, bi)
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn WideColorBatch.apply_restitution(mut batch: WideColorBatch, mut contacts: [ContactConstraint], mut moving: [SolverBody]) {
+    let threads = std.sync.SimPool.configured_threads()
+    let nb = batch.blocks.len()
+    if nb > 0u64 {
+        let bsl = batch.blocks.slice_mut(0u64, nb)
+        if nb >= 2u64 * WIDE_REFRESH_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE_REFRESH_BLOCKS_PER_WORKER { WIDE_REFRESH_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    apply_restitution_block_4_readonly(mut chunk[b], moving)
+                }
+            })
+            scatter_block_vels(batch.blocks.view_of(), mut moving)
+        } else {
+            for b in 0u64..nb {
+                apply_restitution_block_4(mut bsl[b], mut moving)
+            }
+        }
+    }
+    let nb2 = batch.blocks2.len()
+    if nb2 > 0u64 {
+        let bsl2 = batch.blocks2.slice_mut(0u64, nb2)
+        if nb2 >= 2u64 * WIDE2_REFRESH_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb2 + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE2_REFRESH_BLOCKS_PER_WORKER { WIDE2_REFRESH_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl2, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    apply_restitution_block2_4_readonly(mut chunk[b], moving)
+                }
+            })
+            scatter_block2_vels(batch.blocks2.view_of(), mut moving)
+        } else {
+            for b in 0u64..nb2 {
+                apply_restitution_block2_4_readonly(mut bsl2[b], moving)
+                let blk: view WideContactBlock2 = bsl2[b]
+                write_wide_vels(blk.lane_count.to_u64(), blk.pair_a, blk.pair_b, blk.out_vax, blk.out_vay, blk.out_vaz, blk.out_wax, blk.out_way, blk.out_waz, blk.out_vbx, blk.out_vby, blk.out_vbz, blk.out_wbx, blk.out_wby, blk.out_wbz, blk.out_woken_a, blk.out_woken_b, blk.out_dyn_a, blk.out_dyn_b, mut moving)
+            }
+        }
+    }
+    let nb4 = batch.blocks4.len()
+    if nb4 > 0u64 {
+        let bsl4 = batch.blocks4.slice_mut(0u64, nb4)
+        if nb4 >= 2u64 * WIDE4_REFRESH_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb4 + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE4_REFRESH_BLOCKS_PER_WORKER { WIDE4_REFRESH_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl4, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    apply_restitution_block4_4_readonly(mut chunk[b], moving)
+                }
+            })
+            scatter_block4_vels(batch.blocks4.view_of(), mut moving)
+        } else {
+            for b in 0u64..nb4 {
+                apply_restitution_block4_4_readonly(mut bsl4[b], moving)
+                let blk: view WideContactBlock4 = bsl4[b]
+                write_wide_vels(blk.lane_count.to_u64(), blk.pair_a, blk.pair_b, blk.out_vax, blk.out_vay, blk.out_vaz, blk.out_wax, blk.out_way, blk.out_waz, blk.out_vbx, blk.out_vby, blk.out_vbz, blk.out_wbx, blk.out_wby, blk.out_wbz, blk.out_woken_a, blk.out_woken_b, blk.out_dyn_a, blk.out_dyn_b, mut moving)
+            }
+        }
+    }
+    let nms = batch.multi_slots.len()
+    if nms > 0u64 {
+        for i in 0u64..nms {
+            let p = batch.multi_slots[i].contact.pair
+            batch.multi_slots[i].contact.apply_restitution_at(mut moving, p.a.to_u64(), p.b.to_u64())
+        }
+    } else {
+        for i in 0u64..batch.multi.len() {
+            let idx = batch.multi[i].to_u64()
+            let p = contacts[idx].pair
+            contacts[idx].apply_restitution_at(mut moving, p.a.to_u64(), p.b.to_u64())
+        }
+    }
+}
+
+@deterministic
+pub fn WideColorBatch.record_substep_impulse(mut batch: WideColorBatch, mut contacts: [ContactConstraint]) {
+    for b in 0u64..batch.blocks.len() {
+        batch.blocks[b].accum_event_impulse = batch.blocks[b].accum_event_impulse + batch.blocks[b].normal_impulse
+    }
+    for b in 0u64..batch.blocks2.len() {
+        record_point_substep_4(mut batch.blocks2[b].p0)
+        record_point_substep_4(mut batch.blocks2[b].p1)
+    }
+    for b in 0u64..batch.blocks4.len() {
+        record_point_substep_4(mut batch.blocks4[b].p0)
+        record_point_substep_4(mut batch.blocks4[b].p1)
+        record_point_substep_4(mut batch.blocks4[b].p2)
+        if batch.blocks4[b].point_count == 4u8 {
+            record_point_substep_4(mut batch.blocks4[b].p3)
+        }
+    }
+    let nms = batch.multi_slots.len()
+    if nms > 0u64 {
+        for i in 0u64..nms {
+            batch.multi_slots[i].contact.record_substep_impulse()
+        }
+    } else {
+        for i in 0u64..batch.multi.len() {
+            contacts[batch.multi[i].to_u64()].record_substep_impulse()
+        }
+    }
+}
+
+@deterministic
+pub fn WideColorBatch.unpack_back(batch: WideColorBatch, mut contacts: [ContactConstraint]) {
+    for i in 0u64..batch.multi_slots.len() {
+        let slot: view MultiContactSlot = batch.multi_slots[i]
+        contacts[slot.contact_index.to_u64()] = slot.contact
+    }
+    for b in 0u64..batch.blocks2.len() {
+        let blk: view WideContactBlock2 = batch.blocks2[b]
+        let lanes = blk.lane_count.to_u64()
+        unpack_point_4(blk.p0, blk.contact_indices, lanes, 0u64, mut contacts)
+        unpack_point_4(blk.p1, blk.contact_indices, lanes, 1u64, mut contacts)
+    }
+    for b in 0u64..batch.blocks4.len() {
+        let blk: view WideContactBlock4 = batch.blocks4[b]
+        let lanes = blk.lane_count.to_u64()
+        unpack_point_4(blk.p0, blk.contact_indices, lanes, 0u64, mut contacts)
+        unpack_point_4(blk.p1, blk.contact_indices, lanes, 1u64, mut contacts)
+        unpack_point_4(blk.p2, blk.contact_indices, lanes, 2u64, mut contacts)
+        if blk.point_count == 4u8 {
+            unpack_point_4(blk.p3, blk.contact_indices, lanes, 3u64, mut contacts)
+        }
+    }
+    for b in 0u64..batch.blocks.len() {
+        let blk: view WideContactBlock = batch.blocks[b]
+        let lanes = blk.lane_count.to_u64()
+        let nimp = std.simd.f64x4.to_array(blk.normal_impulse)
+        let t0 = std.simd.f64x4.to_array(blk.tangent_0)
+        let t1 = std.simd.f64x4.to_array(blk.tangent_1)
+        let tw = std.simd.f64x4.to_array(blk.twist_impulse)
+        let r0 = std.simd.f64x4.to_array(blk.roll_0)
+        let r1 = std.simd.f64x4.to_array(blk.roll_1)
+        let acce = std.simd.f64x4.to_array(blk.accum_event_impulse)
+        let bnc = std.simd.boolx4.to_array(blk.bounced)
+        let tch = std.simd.boolx4.to_array(blk.touched)
+        let ranx = std.simd.f64x4.to_array(blk.ran_x); let rany = std.simd.f64x4.to_array(blk.ran_y); let ranz = std.simd.f64x4.to_array(blk.ran_z)
+        let rbnx = std.simd.f64x4.to_array(blk.rbn_x); let rbny = std.simd.f64x4.to_array(blk.rbn_y); let rbnz = std.simd.f64x4.to_array(blk.rbn_z)
+        let ianx = std.simd.f64x4.to_array(blk.ian_x); let iany = std.simd.f64x4.to_array(blk.ian_y); let ianz = std.simd.f64x4.to_array(blk.ian_z)
+        let ibnx = std.simd.f64x4.to_array(blk.ibn_x); let ibny = std.simd.f64x4.to_array(blk.ibn_y); let ibnz = std.simd.f64x4.to_array(blk.ibn_z)
+        let nmass = std.simd.f64x4.to_array(blk.normal_mass)
+        let ratx = std.simd.f64x4.to_array(blk.rat_x); let raty = std.simd.f64x4.to_array(blk.rat_y); let ratz = std.simd.f64x4.to_array(blk.rat_z)
+        let rbtx = std.simd.f64x4.to_array(blk.rbt_x); let rbty = std.simd.f64x4.to_array(blk.rbt_y); let rbtz = std.simd.f64x4.to_array(blk.rbt_z)
+        let iatx = std.simd.f64x4.to_array(blk.iat_x); let iaty = std.simd.f64x4.to_array(blk.iat_y); let iatz = std.simd.f64x4.to_array(blk.iat_z)
+        let ibtx = std.simd.f64x4.to_array(blk.ibt_x); let ibty = std.simd.f64x4.to_array(blk.ibt_y); let ibtz = std.simd.f64x4.to_array(blk.ibt_z)
+        let raux = std.simd.f64x4.to_array(blk.rau_x); let rauy = std.simd.f64x4.to_array(blk.rau_y); let rauz = std.simd.f64x4.to_array(blk.rau_z)
+        let rbux = std.simd.f64x4.to_array(blk.rbu_x); let rbuy = std.simd.f64x4.to_array(blk.rbu_y); let rbuz = std.simd.f64x4.to_array(blk.rbu_z)
+        let iaux = std.simd.f64x4.to_array(blk.iau_x); let iauy = std.simd.f64x4.to_array(blk.iau_y); let iauz = std.simd.f64x4.to_array(blk.iau_z)
+        let ibux = std.simd.f64x4.to_array(blk.ibu_x); let ibuy = std.simd.f64x4.to_array(blk.ibu_y); let ibuz = std.simd.f64x4.to_array(blk.ibu_z)
+        let ti0 = std.simd.f64x4.to_array(blk.tinv0); let ti1 = std.simd.f64x4.to_array(blk.tinv1); let ti2 = std.simd.f64x4.to_array(blk.tinv2)
+        for k in 0u64..lanes {
+            let idx = blk.contact_indices[k].to_u64()
+            contacts[idx].points[0u64].normal_impulse = nimp[k]
+            contacts[idx].points[0u64].tangent_impulse = [t0[k], t1[k]]
+            contacts[idx].points[0u64].twist_impulse = tw[k]
+            contacts[idx].points[0u64].roll_impulse = [r0[k], r1[k]]
+            contacts[idx].points[0u64].accumulated_event_impulse = acce[k]
+            contacts[idx].points[0u64].bounced = bnc[k]
+            contacts[idx].points[0u64].touched = tch[k]
+            contacts[idx].points[0u64].ra_n = pe_math.DVec3 { x: ranx[k], y: rany[k], z: ranz[k] }
+            contacts[idx].points[0u64].rb_n = pe_math.DVec3 { x: rbnx[k], y: rbny[k], z: rbnz[k] }
+            contacts[idx].points[0u64].ia_n = pe_math.DVec3 { x: ianx[k], y: iany[k], z: ianz[k] }
+            contacts[idx].points[0u64].ib_n = pe_math.DVec3 { x: ibnx[k], y: ibny[k], z: ibnz[k] }
+            contacts[idx].points[0u64].normal_mass = nmass[k]
+            contacts[idx].points[0u64].ra_t = pe_math.DVec3 { x: ratx[k], y: raty[k], z: ratz[k] }
+            contacts[idx].points[0u64].rb_t = pe_math.DVec3 { x: rbtx[k], y: rbty[k], z: rbtz[k] }
+            contacts[idx].points[0u64].ia_t = pe_math.DVec3 { x: iatx[k], y: iaty[k], z: iatz[k] }
+            contacts[idx].points[0u64].ib_t = pe_math.DVec3 { x: ibtx[k], y: ibty[k], z: ibtz[k] }
+            contacts[idx].points[0u64].ra_u = pe_math.DVec3 { x: raux[k], y: rauy[k], z: rauz[k] }
+            contacts[idx].points[0u64].rb_u = pe_math.DVec3 { x: rbux[k], y: rbuy[k], z: rbuz[k] }
+            contacts[idx].points[0u64].ia_u = pe_math.DVec3 { x: iaux[k], y: iauy[k], z: iauz[k] }
+            contacts[idx].points[0u64].ib_u = pe_math.DVec3 { x: ibux[k], y: ibuy[k], z: ibuz[k] }
+            contacts[idx].points[0u64].tangent_inv = [ti0[k], ti1[k], ti2[k]]
+        }
+    }
+}

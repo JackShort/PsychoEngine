@@ -1,0 +1,313 @@
+/// The rows of visuals, stand-ins and traced parts in far cells.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Per-Frame Preparation (Terrain Rebuild + Instanced Visuals/Stand-ins)
+// ---------------------------------------------------------------------------
+
+priv fn far_legacy_proxy_row(
+    proxies: [f32],
+    base: u64,
+    offset: pe_math.Vec3,
+    fade: f32,
+) -> Option<(u64, FarInstanceRow)> {
+    if base + 12u64 > proxies.len() || fade <= 0.001f32 { return .None }
+    let shape = far_shape_from_proxy_code(proxies[base])
+    let at = pe_math.Vec3.new(proxies[base + 1u64], proxies[base + 2u64], proxies[base + 3u64]).add(offset)
+    let half = pe_math.Vec3.new(
+        pe_math.f32_max(std.f32.abs(proxies[base + 4u64]), 0.02f32),
+        pe_math.f32_max(std.f32.abs(proxies[base + 5u64]), 0.02f32),
+        pe_math.f32_max(std.f32.abs(proxies[base + 6u64]), 0.02f32),
+    )
+    let q = far_safe_quat([proxies[base + 7u64], proxies[base + 8u64], proxies[base + 9u64], proxies[base + 10u64]])
+    let rgb = proxies[base + 11u64]
+    .Some((shape, FarInstanceRow {
+        centre_mode: [at.x, at.y, at.z, FAR_MODE_VISUAL]
+        rot: [q.x, q.y, q.z, q.w]
+        half_color: [half.x, half.y, half.z, rgb]
+        material: [0.76f32, 0.0f32, 0.0f32, pe_math.f32_clamp(fade, 0.0f32, 1.0f32)]
+    }))
+}
+
+priv fn far_visual_shape(v: FarVisualRef, half: pe_math.Vec3) -> u64 {
+    if v.asset is .Some(_) || v.kind == "model" {
+        if half.y > pe_math.f32_max(half.x, half.z) * 1.9f32 { return FAR_SHAPE_CYLINDER }
+        if half.y < pe_math.f32_min(half.x, half.z) * 0.22f32 { return FAR_SHAPE_PLANE }
+        return FAR_SHAPE_BOX
+    }
+    far_shape_from_kind(v.kind)
+}
+
+priv fn far_visual_row(
+    v: FarVisualRef,
+    offset: pe_math.Vec3,
+    fade: f32,
+) -> Option<(u64, FarInstanceRow)> {
+    let op = pe_math.f32_clamp(v.opacity, 0.0f32, 1.0f32) * pe_math.f32_clamp(fade, 0.0f32, 1.0f32)
+    if op <= 0.001f32 { return .None }
+    let at = pe_math.Vec3.from_array(v.translation).add(offset)
+    let q = far_safe_quat(v.rotation)
+    let half = pe_math.Vec3.new(
+        pe_math.f32_max(std.f32.abs(v.bounds_half[0u64]), 0.02f32),
+        pe_math.f32_max(std.f32.abs(v.bounds_half[1u64]), 0.02f32),
+        pe_math.f32_max(std.f32.abs(v.bounds_half[2u64]), 0.02f32),
+    )
+    let rgb = far_parse_hex_rgb(v.color).to_f32()
+    let shape = far_visual_shape(v, half)
+    .Some((shape, FarInstanceRow {
+        centre_mode: [at.x, at.y, at.z, FAR_MODE_VISUAL]
+        rot: [q.x, q.y, q.z, q.w]
+        half_color: [half.x, half.y, half.z, rgb]
+        material: [pe_math.f32_clamp(v.roughness, 0.05f32, 1.0f32), pe_math.f32_clamp(v.metallic, 0.0f32, 1.0f32), pe_math.f32_clamp(v.emission, 0.0f32, 16.0f32), op]
+    }))
+}
+
+priv fn far_moving_visual_row(
+    v: FarVisualRef,
+    root: [f32; 7],
+    live_pos: pe_math.Vec3,
+    live_rot: pe_math.Quat,
+) -> Option<(u64, FarInstanceRow)> {
+    let op = pe_math.f32_clamp(v.opacity, 0.0f32, 1.0f32)
+    if op <= 0.001f32 { return .None }
+    let authored_pos = pe_math.Vec3.new(root[0u64], root[1u64], root[2u64])
+    let authored_inv = far_safe_quat([root[3u64], root[4u64], root[5u64], root[6u64]]).conjugate()
+    let local_at = pe_math.Vec3.from_array(v.translation).sub(authored_pos)
+    let at = live_pos.add(live_rot.mul_vec3(authored_inv.mul_vec3(local_at)))
+    let q = live_rot.mul_quat(authored_inv.mul_quat(far_safe_quat(v.rotation))).normalize()
+    let half = pe_math.Vec3.new(
+        pe_math.f32_max(std.f32.abs(v.bounds_half[0u64]), 0.02f32),
+        pe_math.f32_max(std.f32.abs(v.bounds_half[1u64]), 0.02f32),
+        pe_math.f32_max(std.f32.abs(v.bounds_half[2u64]), 0.02f32),
+    )
+    let rgb = far_parse_hex_rgb(v.color).to_f32()
+    let shape = far_visual_shape(v, half)
+    .Some((shape, FarInstanceRow {
+        centre_mode: [at.x, at.y, at.z, FAR_MODE_VISUAL]
+        rot: [q.x, q.y, q.z, q.w]
+        half_color: [half.x, half.y, half.z, rgb]
+        material: [pe_math.f32_clamp(v.roughness, 0.05f32, 1.0f32), pe_math.f32_clamp(v.metallic, 0.0f32, 1.0f32), pe_math.f32_clamp(v.emission, 0.0f32, 16.0f32), op]
+    }))
+}
+
+/// Distances of the alternating detailed, quadrant and far stand-in bands.
+fn far_crossfade(distance: f32, size: f32, load: f32, release: f32, far: f32, clusters: bool) -> (f32, f32, f32) {
+    if !clusters { return (1.0f32, 0.0f32, 0.0f32) }
+    let start = pe_math.f32_max(load * 0.85f32, size * 0.75f32)
+    let full = pe_math.f32_max(release, start + size * 0.25f32)
+    let end = pe_math.f32_min(full + size * 2.5f32, pe_math.f32_max(far, full + size * 0.5f32))
+    if distance < full {
+        let a = world.terrain_smooth(start, full, distance)
+        return (1.0f32 - a, a, 0.0f32)
+    }
+    let b = world.terrain_smooth(end, end + size * 0.75f32, distance)
+    (0.0f32, 1.0f32 - b, b)
+}
+
+priv fn far_clusters(
+    f: FarField,
+    pack: FarPack,
+    off: pe_math.Vec3,
+    hlod_fade: f32,
+    standin_fade: f32,
+    complementary: bool,
+    mut proxy_rows: Vec<(u64, FarInstanceRow)>,
+    mut mesh_rows: Vec<(str, FarInstanceRow)>,
+    mut imp_rows: Vec<(str, FarHlodImpRow)>,
+) -> (u64, u64, u64, u64, u64, bool) {
+    if hlod_fade <= 0.001f32 && standin_fade <= 0.001f32 { return (0u64, 0u64, 0u64, 0u64, 0u64, false) }
+    let total_clusters: u64 = 0u64
+    let cooked: u64 = 0u64
+    let mesh_drawn: u64 = 0u64
+    let imp_drawn: u64 = 0u64
+    let box_fallbacks: u64 = 0u64
+    let covered_standin = false
+    for c in pack.hlod {
+        let lo = pe_math.Vec3.from_array(c.bounds_min)
+        let hi = pe_math.Vec3.from_array(c.bounds_max)
+        let half = hi.sub(lo).scale(0.5f32).max(pe_math.Vec3.splat(0.15f32))
+        if !half.is_finite() || half.length_squared() < 1e-5f32 { continue }
+        let center = lo.add(hi).scale(0.5f32).add(off)
+        let has_mesh_ref = match c.hlod1_asset { .Some(ref_k) => f.hlod_meshes.contains(ref_k), .None => false }
+        let has_imp_ref = match c.impostor_asset { .Some(ref_k) => f.hlod_impostors.contains(ref_k), .None => false }
+        let is_cooked_meta = !(c.hlod1_asset is .None) || !(c.impostor_asset is .None)
+        let rough = pe_math.f32_clamp(c.roughness, 0.04f32, 1.0f32)
+        let met = pe_math.f32_clamp(c.metallic, 0.0f32, 1.0f32)
+        let rgb_u32 = far_parse_hex_rgb(c.dominant_color)
+
+        // 1. HLOD1 band: draw real cooked `.vmd1` QEM mesh if attached; else real `.imp` impostor if attached;
+        //    fall back to `FAR_SHAPE_BOX` ONLY when no cooked mesh or impostor asset exists.
+        if hlod_fade > 0.001f32 {
+            total_clusters += 1u64
+            if is_cooked_meta { cooked += 1u64 }
+            let signed_fade = if complementary { -hlod_fade } else { hlod_fade }
+            if has_mesh_ref {
+                if c.hlod1_asset is .Some(mk) {
+                    let is_unit = match f.hlod_meshes.get_view(mk) { .Some(mp) => mp.unit_space, .None => false }
+                    let inst_pos = if is_unit { center } else { off }
+                    let inst_scale = if is_unit { [half.x, half.y, half.z] } else { [1.0f32, 1.0f32, 1.0f32] }
+                    mesh_rows.push((mk.clone(), FarInstanceRow {
+                        centre_mode: [inst_pos.x, inst_pos.y, inst_pos.z, FAR_MODE_HLOD]
+                        rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                        half_color: [inst_scale[0u64], inst_scale[1u64], inst_scale[2u64], rgb_u32.to_f32()]
+                        material: [rough, met, 0.0f32, signed_fade]
+                    }))
+                    mesh_drawn += 1u64
+                }
+            } else if has_imp_ref {
+                if c.impostor_asset is .Some(ik) {
+                    let grid_f = match f.hlod_impostors.get_view(ik) {
+                        .Some(ip) => ip.grid_size.to_f32()
+                        .None => c.octahedral_grid.to_f32()
+                    }
+                    imp_rows.push((ik.clone(), FarHlodImpRow {
+                        center_grid: [center.x, center.y, center.z, grid_f]
+                        half_fade: [half.x, half.y, half.z, signed_fade]
+                        color_rough: [1.0f32, 1.0f32, 1.0f32, rough]
+                        meta: [met, half.length(), c.impostor_cards.to_f32(), 1.0f32]
+                    }))
+                    imp_drawn += 1u64
+                }
+            } else {
+                proxy_rows.push((FAR_SHAPE_BOX, FarInstanceRow {
+                    centre_mode: [center.x, center.y, center.z, FAR_MODE_HLOD]
+                    rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                    half_color: [half.x, half.y, half.z, rgb_u32.to_f32()]
+                    material: [rough, met, 0.0f32, signed_fade]
+                }))
+                box_fallbacks += 1u64
+            }
+        }
+
+        // 2. Far HLOD2 band: draw real camera-facing octahedral impostor billboard if `.imp` atlas is attached.
+        if standin_fade > 0.001f32 && has_imp_ref {
+            if c.impostor_asset is .Some(ik) {
+                let grid_f = match f.hlod_impostors.get_view(ik) {
+                    .Some(ip) => ip.grid_size.to_f32()
+                    .None => c.octahedral_grid.to_f32()
+                }
+                if hlod_fade <= 0.001f32 {
+                    total_clusters += 1u64
+                    if is_cooked_meta { cooked += 1u64 }
+                }
+                imp_rows.push((ik.clone(), FarHlodImpRow {
+                    center_grid: [center.x, center.y, center.z, grid_f]
+                    half_fade: [half.x, half.y, half.z, standin_fade]
+                    color_rough: [1.0f32, 1.0f32, 1.0f32, rough]
+                    meta: [met, half.length(), c.impostor_cards.to_f32(), 1.0f32]
+                }))
+                imp_drawn += 1u64
+                covered_standin = true
+            }
+        }
+    }
+    (total_clusters, cooked, mesh_drawn, imp_drawn, box_fallbacks, covered_standin)
+}
+
+/// Geometry in the captured, immutable scene. It is already in the rebased
+/// camera frame, so the tracer and the rasterizer see the same cell transforms.
+pub struct TraceCellPart {
+    pub visual: world.VisualSpec
+    pub at: pe_math.Mat4
+    pub mesh: str
+}
+
+pub struct TraceCell {
+    pub key: str
+    pub distant: bool
+    pub parts: Vec<TraceCellPart>
+}
+
+pub struct TraceCellMask {
+    pub live: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
+    pub distant: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
+    pub count: u32 = 0u32
+    pub models: u64 = 0u64
+}
+
+pub fn FarField.traced(mut f: FarField, mask: TraceCellMask) {
+    f.draws.live = mask.live.clone_map()
+    f.draws.distant = mask.distant.clone_map()
+    f.draws.count = mask.count
+    f.draws.models = mask.models
+}
+
+fn trace_cell(key: str, offset: pe_math.Vec3, visuals: [FarVisualRef], pack: Option<view FarPack>, poses: world.Poses) -> TraceCell {
+    let parts = Vec.with_capacity<TraceCellPart>(visuals.len())
+    for v in visuals {
+        let at = pe_math.Vec3.from_array(v.translation).add(offset)
+        let r = far_safe_quat(v.rotation)
+        if v.actor is .Some(id) && pack is .Some(p) {
+            let .Some(now) = poses.get_view(id) else { continue }
+            if !now.look.visible { continue }
+            let .Some(root) = p.roots.get_view(id) else { continue }
+            let turn = far_safe_quat(now.at.rotation).mul_quat(far_safe_quat([root[3u64], root[4u64], root[5u64], root[6u64]]).conjugate())
+            let relative = pe_math.Vec3.from_array(v.translation).sub(pe_math.Vec3.new(root[0u64], root[1u64], root[2u64]))
+            at = pe_math.Vec3.from_array(now.at.translation).add(turn.mul_vec3(relative))
+            r = turn.mul_quat(r).normalize()
+        }
+        parts.push(TraceCellPart {
+            visual: v.as_visual()
+            at: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(1.0f32), r, at)
+            mesh: v.mesh.clone()
+        })
+    }
+    TraceCell { key: key.clone(), distant: pack is .None, parts: move parts }
+}
+
+pub fn FarField.trace_cells(f: FarField, a: world.Arcade, eye: pe_math.Vec3) -> Vec<TraceCell> {
+    let .Some(lv) = a.runtime.levels else { return [] }
+    let .Some(grid) = lv.grid else { return [] }
+    let .Some(cfg) = grid.stream else { return [] }
+    let .Some(st) = lv.stream else { return [] }
+    let origin = st.origin
+    let size = grid.size
+    let layer = match streamed_ground(a.terrain, eye) { .Some(loc) => loc.layer, .None => origin.y }
+    let focus = match world.CellAddress.new(origin, eye.to_array(), size) {
+        .Ok(address) => address.cell
+        .Err(_) => origin
+    }
+    let offset = |c: world.CellCoord| -> pe_math.Vec3 {
+        pe_math.Vec3.new(
+            ((c.x.to_i64() - origin.x.to_i64()) * size.to_i64()).to_f32(),
+            ((c.y.to_i64() - origin.y.to_i64()) * size.to_i64()).to_f32(),
+            ((c.z.to_i64() - origin.z.to_i64()) * size.to_i64()).to_f32(),
+        )
+    }
+    let out = Vec.new<TraceCell>()
+    let live = pe_codec.SortedMap.new<bool>()
+    for row in st.cells {
+        let key = far_cell_key(row.cell)
+        let _ = live.insert(key.clone(), true)
+        let .Some(pk) = f.packs.get_view(key) else { continue }
+        if pk.visuals.is_empty() { continue }
+        out.push(trace_cell(key, offset(row.cell), pk.visuals, .Some(pk), a.poses))
+    }
+    let order = Vec.new<(i32, u64, u64)>()
+    for pi in 0u64..f.pages.len() {
+        let .Some(page) = f.pages.val_at_view(pi) else { continue }
+        for ci in 0u64..page.cells.len() {
+            let pc = page.cells[ci]
+            if pc.stands.is_empty() { continue }
+            let c = pc.cell
+            let d = far_chebyshev([c.x, c.z], [focus.x, focus.z])
+            if d > cfg.far.cells.to_i32() || live.contains(far_cell_key(c)) || far_shown(grid, cfg, c.x, c.z, layer) != .Some(c.y) { continue }
+            order.push((d, pi, ci))
+        }
+    }
+    order.sort_by { left, right => left.0.cmp(right.0) }
+    for row in order {
+        let .Some(page) = f.pages.val_at_view(row.1) else { continue }
+        let pc = page.cells[row.2]
+        out.push(trace_cell(far_cell_key(pc.cell), offset(pc.cell), pc.stands, .None, a.poses))
+    }
+    out
+}
+
+
+/// Streamed geometry can cross the default clip distance. Give it room up
+/// to the outer corners of the same square used by the horizon ground.
+pub fn FarField.model_horizon(f: FarField, normal: f32) -> f32 {
+    if f.draws.distant.is_empty() { return normal }
+    pe_math.f32_max(normal, f.reach * 1.41421356f32)
+}

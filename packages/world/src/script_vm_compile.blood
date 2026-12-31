@@ -1,0 +1,640 @@
+/// Compiles the text of a script into statements and expressions.
+namespace world
+
+priv struct VmCompiler {
+    slot_names: Vec<str>
+    extra_slot: u32 = VM_NO_SLOT
+    needs_full_view: bool = false
+    stmts: Vec<VmStmt> = []
+    stmt_lists: Vec<u32> = []
+    exprs: Vec<VmExpr> = []
+    arg_ids: Vec<u32> = []
+    str_parts: Vec<VmStrPart> = []
+    if_branches: Vec<VmIfBranch> = []
+    expr_branches: Vec<VmExprBranch> = []
+    field_inits: Vec<VmFieldInit> = []
+}
+
+priv fn VmCompiler.new() -> VmCompiler {
+    let names = Vec.with_capacity<str>(16u64)
+    names.push("state")
+    names.push("input")
+    VmCompiler { slot_names: move names }
+}
+
+priv fn VmCompiler.intern(mut c: VmCompiler, name: str) -> u32 {
+    if name.is_empty() || name == "_" { return VM_NO_SLOT }
+    for i in 0u64..c.slot_names.len() {
+        if c.slot_names[i] == name { return i.to_u32() }
+    }
+    let id = c.slot_names.len().to_u32()
+    c.slot_names.push(name.clone())
+    id
+}
+
+priv fn VmCompiler.add_expr(mut c: VmCompiler, move ex: VmExpr) -> u32 {
+    let id = c.exprs.len().to_u32()
+    c.exprs.push(move ex)
+    id
+}
+
+priv fn VmCompiler.add_stmt(mut c: VmCompiler, move st: VmStmt) -> u32 {
+    let id = c.stmts.len().to_u32()
+    c.stmts.push(move st)
+    id
+}
+
+priv fn VmCompiler.push_stmt_span(mut c: VmCompiler, ids: Vec<u32>) -> VmSpan {
+    let start = c.stmt_lists.len().to_u32()
+    for i in 0u64..ids.len() { c.stmt_lists.push(ids[i]) }
+    VmSpan { start, len: ids.len().to_u32() }
+}
+
+priv fn VmCompiler.push_args(mut c: VmCompiler, ids: Vec<u32>) -> VmSpan {
+    let start = c.arg_ids.len().to_u32()
+    for i in 0u64..ids.len() { c.arg_ids.push(ids[i]) }
+    VmSpan { start, len: ids.len().to_u32() }
+}
+
+priv fn vm_text_mentions_sdk_cmd(text: str) -> bool {
+    text.contains("\"destroy\"") || text.contains("\"write\"") || text.contains("\"send\"")
+        || text.contains("\"commands\"") || text.contains("\"spawn\"")
+}
+
+priv fn vm_is_fast_input_key(key: str) -> bool {
+    key == "tick" || key == "seed" || key == "seat" || key == "dt"
+        || key == "move_x" || key == "move_y" || key == "record"
+        || key == "bellContact" || key == "bounceContact"
+        || (!vm_is_reserved_input_key(key) && key != "seats" && key != "sequenceState" && key != "sequenceEvents")
+}
+
+priv fn VmCompiler.compile_stmts(mut c: VmCompiler, code: str) -> VmSpan {
+    let b: [u8] = code
+    let pos = vm_skip_ws(b, 0u64)
+    let local_ids = Vec.new<u32>()
+    while pos < b.len() {
+        if vm_starts_word_at(b, pos, "for") {
+            let cur = vm_skip_ws(b, pos + 3u64)
+            let .Some(open_b) = vm_find_block_open(b, cur) else { break }
+            let header = vm_slice_str(b, cur, open_b).trim()
+            let .Some(close_b) = vm_matching_delim(b, open_b, 123u8, 125u8) else { break }
+            let body_src = vm_slice_str(b, open_b + 1u64, close_b)
+            let hb: [u8] = header
+            if vm_find_substr(hb, " in ", 0u64) is .Some(in_pos) {
+                let var_name = vm_slice_str(hb, 0u64, in_pos).trim()
+                let range_s = vm_slice_str(hb, in_pos + 4u64, hb.len()).trim()
+                let rb: [u8] = range_s
+                let (lo_s, hi_s, inclusive) = if vm_find_substr(rb, "..=", 0u64) is .Some(dp) {
+                    (vm_slice_str(rb, 0u64, dp).trim(), vm_slice_str(rb, dp + 3u64, rb.len()).trim(), true)
+                } else if vm_find_substr(rb, "..", 0u64) is .Some(dp) {
+                    (vm_slice_str(rb, 0u64, dp).trim(), vm_slice_str(rb, dp + 2u64, rb.len()).trim(), false)
+                } else {
+                    ("0", "0", false)
+                }
+                let var_slot = c.intern(var_name)
+                let lo = c.compile_expr(lo_s)
+                let hi = c.compile_expr(hi_s)
+                let body = c.compile_stmts(body_src)
+                local_ids.push(c.add_stmt(.ForRange { var_slot, lo, hi, inclusive, body }))
+            }
+            pos = vm_skip_ws(b, close_b + 1u64)
+            continue
+        }
+        if vm_starts_word_at(b, pos, "while") {
+            let cur = vm_skip_ws(b, pos + 5u64)
+            let .Some(open_b) = vm_find_block_open(b, cur) else { break }
+            let header = vm_slice_str(b, cur, open_b).trim()
+            let .Some(close_b) = vm_matching_delim(b, open_b, 123u8, 125u8) else { break }
+            let body_src = vm_slice_str(b, open_b + 1u64, close_b)
+            if vm_parse_next_elem_header(header) is .Some((iter_var, elem_var)) {
+                c.needs_full_view = true
+                let iter_slot = c.intern(iter_var)
+                let elem_slot = if elem_var == "_el" { VM_NO_SLOT } else { c.intern(elem_var) }
+                let body = c.compile_stmts(body_src)
+                local_ids.push(c.add_stmt(.WhileNextElem { iter_slot, elem_slot, body }))
+            } else {
+                let cond = c.compile_expr(header)
+                let body = c.compile_stmts(body_src)
+                local_ids.push(c.add_stmt(.WhileCond { cond, body }))
+            }
+            pos = vm_skip_ws(b, close_b + 1u64)
+            continue
+        }
+        if vm_starts_word_at(b, pos, "if") {
+            let cur = pos
+            let branches_local = Vec.new<VmIfBranch>()
+            let else_body = VmSpan {}
+            while cur < b.len() {
+                if vm_starts_word_at(b, cur, "if") {
+                    cur = vm_skip_ws(b, cur + 2u64)
+                    let .Some(open_b) = vm_find_block_open(b, cur) else { break }
+                    let cond_src = vm_slice_str(b, cur, open_b).trim()
+                    let .Some(close_b) = vm_matching_delim(b, open_b, 123u8, 125u8) else { break }
+                    let body_src = vm_slice_str(b, open_b + 1u64, close_b)
+                    let cond = c.compile_expr(cond_src)
+                    let body = c.compile_stmts(body_src)
+                    branches_local.push(VmIfBranch { cond, body })
+                    cur = vm_skip_ws(b, close_b + 1u64)
+                    if vm_starts_word_at(b, cur, "else") {
+                        let after_else = vm_skip_ws(b, cur + 4u64)
+                        if vm_starts_word_at(b, after_else, "if") {
+                            cur = after_else
+                            continue
+                        }
+                        let .Some(eb_open) = vm_find_block_open(b, after_else) else { break }
+                        let .Some(eb_close) = vm_matching_delim(b, eb_open, 123u8, 125u8) else { break }
+                        let ebody = vm_slice_str(b, eb_open + 1u64, eb_close)
+                        else_body = c.compile_stmts(ebody)
+                        cur = vm_skip_ws(b, eb_close + 1u64)
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+            let bstart = c.if_branches.len().to_u32()
+            for bi in 0u64..branches_local.len() { c.if_branches.push(branches_local[bi]) }
+            let branches = VmSpan { start: bstart, len: branches_local.len().to_u32() }
+            local_ids.push(c.add_stmt(.IfChain { branches, else_body }))
+            pos = cur
+            continue
+        }
+
+        let end = vm_find_statement_end(b, pos)
+        let stmt = vm_slice_str(b, pos, end).trim()
+        pos = vm_skip_ws(b, end + 1u64)
+        if stmt.is_empty() { continue }
+
+        if stmt.starts_with("return ") {
+            let sb: [u8] = stmt
+            let rest = vm_slice_str(sb, 7u64, sb.len()).trim()
+            local_ids.push(c.compile_return_stmt(rest))
+            continue
+        }
+        if stmt.starts_with(".Ok(") || stmt.starts_with(".Err(") {
+            local_ids.push(c.compile_return_stmt(stmt))
+            continue
+        }
+        if stmt.starts_with("let ") {
+            let sb: [u8] = stmt
+            let rest = vm_slice_str(sb, 4u64, sb.len()).trim()
+            let rb: [u8] = rest
+            if vm_find_top_byte(rb, 0u64, 61u8) is .Some(eq) {
+                let lhs = vm_slice_str(rb, 0u64, eq).trim()
+                let lb: [u8] = lhs
+                let name = if vm_find_top_byte(lb, 0u64, 58u8) is .Some(colon) {
+                    vm_slice_str(lb, 0u64, colon).trim()
+                } else {
+                    lhs
+                }
+                let rhs = vm_slice_str(rb, eq + 1u64, rb.len()).trim()
+                let expr = c.compile_expr(rhs)
+                let slot = c.intern(name)
+                local_ids.push(c.add_stmt(.Let { slot, expr }))
+            }
+            continue
+        }
+
+        let sb: [u8] = stmt
+        if vm_find_substr(sb, ".push_str(", 0u64) is .Some(dot) {
+            let var_name = vm_slice_str(sb, 0u64, dot).trim()
+            let open_p = dot + 9u64
+            if vm_is_ident_name(var_name) && vm_matching_delim(sb, open_p, 40u8, 41u8) is .Some(close_p) {
+                let arg = vm_slice_str(sb, open_p + 1u64, close_p).trim()
+                let slot = c.intern(var_name)
+                let expr = c.compile_expr(arg)
+                local_ids.push(c.add_stmt(.PushStr { slot, expr }))
+                continue
+            }
+        }
+        if vm_find_substr(sb, ".push_byte(", 0u64) is .Some(dot) {
+            let var_name = vm_slice_str(sb, 0u64, dot).trim()
+            let open_p = dot + 10u64
+            if vm_is_ident_name(var_name) && vm_matching_delim(sb, open_p, 40u8, 41u8) is .Some(close_p) {
+                let arg = vm_slice_str(sb, open_p + 1u64, close_p).trim()
+                let slot = c.intern(var_name)
+                let expr = c.compile_expr(arg)
+                local_ids.push(c.add_stmt(.PushByte { slot, expr }))
+                continue
+            }
+        }
+
+        if vm_find_assign_op(sb) is .Some((op_pos, op_len, op_kind)) {
+            let lhs = vm_slice_str(sb, 0u64, op_pos).trim()
+            let rhs = vm_slice_str(sb, op_pos + op_len, sb.len()).trim()
+            let expr = c.compile_expr(rhs)
+            let lb: [u8] = lhs
+            if vm_find_last_top_dot(lb) is .Some(ldot) {
+                let obj_name = vm_slice_str(lb, 0u64, ldot).trim()
+                let fld_name = vm_slice_str(lb, ldot + 1u64, lb.len()).trim()
+                let obj_slot = c.intern(obj_name)
+                local_ids.push(c.add_stmt(.AssignField { obj_slot, field: move fld_name, op_kind, expr }))
+            } else {
+                let slot = c.intern(lhs)
+                local_ids.push(c.add_stmt(.AssignVar { slot, op_kind, expr }))
+            }
+        }
+    }
+    c.push_stmt_span(local_ids)
+}
+
+priv fn VmCompiler.compile_return_stmt(mut c: VmCompiler, expr: str) -> u32 {
+    let eb: [u8] = expr
+    if expr.starts_with(".Ok(") && eb.len() >= 5u64 && eb[eb.len() - 1u64] == 41u8 {
+        let inner = vm_slice_str(eb, 4u64, eb.len() - 1u64).trim()
+        let ex = c.compile_expr(inner)
+        return c.add_stmt(.Return { kind: 1u8, expr: ex })
+    }
+    if expr.starts_with(".Err(") && eb.len() >= 6u64 && eb[eb.len() - 1u64] == 41u8 {
+        let inner = vm_slice_str(eb, 5u64, eb.len() - 1u64).trim()
+        let ex = c.compile_expr(inner)
+        return c.add_stmt(.Return { kind: 2u8, expr: ex })
+    }
+    let ex = c.compile_expr(expr)
+    c.add_stmt(.Return { kind: 0u8, expr: ex })
+}
+
+priv fn VmCompiler.compile_expr(mut c: VmCompiler, raw: str) -> u32 {
+    let (s, fallback) = vm_split_catch(raw)
+    let inner = c.compile_expr_inner(s)
+    if fallback is .Some(fb) {
+        let fb_id = c.compile_expr(fb)
+        return c.add_expr(.Catch { inner, fallback: fb_id })
+    }
+    inner
+}
+
+priv fn VmCompiler.compile_inline_if(mut c: VmCompiler, b: [u8]) -> u32 {
+    let cur: u64 = 0u64
+    let branches_local = Vec.new<VmExprBranch>()
+    let else_expr = VM_NO_SLOT
+    while cur < b.len() {
+        if vm_starts_word_at(b, cur, "if") {
+            cur = vm_skip_ws(b, cur + 2u64)
+            let .Some(open_b) = vm_find_block_open(b, cur) else { break }
+            let cond_src = vm_slice_str(b, cur, open_b).trim()
+            let .Some(close_b) = vm_matching_delim(b, open_b, 123u8, 125u8) else { break }
+            let body_src = vm_slice_str(b, open_b + 1u64, close_b).trim()
+            let cond = c.compile_expr(cond_src)
+            let val = c.compile_expr(body_src)
+            branches_local.push(VmExprBranch { cond, val })
+            cur = vm_skip_ws(b, close_b + 1u64)
+            if vm_starts_word_at(b, cur, "else") {
+                let after_else = vm_skip_ws(b, cur + 4u64)
+                if vm_starts_word_at(b, after_else, "if") {
+                    cur = after_else
+                    continue
+                }
+                let .Some(eb_open) = vm_find_block_open(b, after_else) else { break }
+                let .Some(eb_close) = vm_matching_delim(b, eb_open, 123u8, 125u8) else { break }
+                else_expr = c.compile_expr(vm_slice_str(b, eb_open + 1u64, eb_close).trim())
+            }
+            break
+        }
+        break
+    }
+    let start = c.expr_branches.len().to_u32()
+    for i in 0u64..branches_local.len() { c.expr_branches.push(branches_local[i]) }
+    let branches = VmSpan { start, len: branches_local.len().to_u32() }
+    c.add_expr(.InlineIf { branches, else_expr })
+}
+
+priv fn VmCompiler.try_compile_struct_literal(mut c: VmCompiler, b: [u8]) -> Option<u32> {
+    if b.len() < 3u64 || b[b.len() - 1u64] != 125u8 || !(b[0u64] >= 65u8 && b[0u64] <= 90u8) {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < b.len() && vm_is_ident_char(b[i]) { i += 1u64 }
+    let ob = vm_skip_ws(b, i)
+    if ob >= b.len() || b[ob] != 123u8 { return .None }
+    let .Some(cb) = vm_matching_delim(b, ob, 123u8, 125u8) else { return .None }
+    if cb != b.len() - 1u64 { return .None }
+    let inner = vm_slice_str(b, ob + 1u64, cb)
+    let ib: [u8] = inner
+    let local_fields = Vec.new<VmFieldInit>()
+    let pos: u64 = 0u64
+    while pos < ib.len() {
+        while pos < ib.len() && (ib[pos] == 32u8 || ib[pos] == 9u8 || ib[pos] == 10u8 || ib[pos] == 13u8 || ib[pos] == 44u8) {
+            pos += 1u64
+        }
+        if pos >= ib.len() { break }
+        let p: i32 = 0i32
+        let br: i32 = 0i32
+        let sq: i32 = 0i32
+        let in_str = false
+        let esc = false
+        let end = pos
+        while end < ib.len() {
+            let ch = ib[end]
+            if in_str {
+                if esc { esc = false }
+                else if ch == 92u8 { esc = true }
+                else if ch == 34u8 { in_str = false }
+            } else {
+                if ch == 34u8 { in_str = true }
+                else if (ch == 10u8 || ch == 44u8) && p == 0i32 && br == 0i32 && sq == 0i32 { break }
+                else if ch == 40u8 { p += 1i32 }
+                else if ch == 41u8 { p -= 1i32 }
+                else if ch == 123u8 { br += 1i32 }
+                else if ch == 125u8 { br -= 1i32 }
+                else if ch == 91u8 { sq += 1i32 }
+                else if ch == 93u8 { sq -= 1i32 }
+            }
+            end += 1u64
+        }
+        let item = vm_slice_str(ib, pos, end).trim()
+        pos = end + 1u64
+        if item.is_empty() { continue }
+        let itb: [u8] = item
+        if vm_find_top_byte(itb, 0u64, 58u8) is .Some(colon) {
+            let fname = vm_slice_str(itb, 0u64, colon).trim()
+            let fexpr = vm_slice_str(itb, colon + 1u64, itb.len()).trim()
+            if vm_is_ident_name(fname) {
+                let ex = c.compile_expr(fexpr)
+                local_fields.push(VmFieldInit { name: move fname, expr: ex })
+            }
+        } else if vm_is_ident_name(item) {
+            let slot = c.intern(item)
+            if slot == 1u32 { c.needs_full_view = true }
+            let ex = c.add_expr(.Var { slot })
+            local_fields.push(VmFieldInit { name: move item, expr: ex })
+        }
+    }
+    let start = c.field_inits.len().to_u32()
+    for fi in 0u64..local_fields.len() {
+        c.field_inits.push(VmFieldInit { name: local_fields[fi].name.clone(), expr: local_fields[fi].expr })
+    }
+    let fields = VmSpan { start, len: local_fields.len().to_u32() }
+    .Some(c.add_expr(.StructLit { fields }))
+}
+
+priv fn VmCompiler.compile_string(mut c: VmCompiler, raw: str) -> u32 {
+    let b: [u8] = raw
+    let lit = std.bytes.Bytes.with_capacity(b.len())
+    let parts = Vec.new<VmStrPart>()
+    let has_interp = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 92u8 && i + 1u64 < b.len() {
+            let nx = b[i + 1u64]
+            if nx == 34u8 { lit.push_byte(34u8) }
+            else if nx == 92u8 { lit.push_byte(92u8) }
+            else if nx == 110u8 { lit.push_byte(10u8) }
+            else if nx == 116u8 { lit.push_byte(9u8) }
+            else if nx == 114u8 { lit.push_byte(13u8) }
+            else { lit.push_byte(nx) }
+            i += 2u64
+            continue
+        }
+        if ch == 36u8 && i + 1u64 < b.len() && b[i + 1u64] == 123u8 {
+            if vm_matching_delim(b, i + 1u64, 123u8, 125u8) is .Some(close_b) {
+                has_interp = true
+                if lit.len() > 0u64 {
+                    let seg = lit.into_str_lossy()
+                    if vm_text_mentions_sdk_cmd(seg) { c.needs_full_view = true }
+                    parts.push(.Lit { text: move seg })
+                    lit = std.bytes.Bytes.with_capacity(b.len() - close_b)
+                }
+                let inner = vm_slice_str(b, i + 2u64, close_b).trim()
+                let ex = c.compile_expr(inner)
+                parts.push(.Expr { expr: ex })
+                i = close_b + 1u64
+                continue
+            }
+        }
+        lit.push_byte(ch)
+        i += 1u64
+    }
+    let tail = lit.into_str_lossy()
+    if vm_text_mentions_sdk_cmd(tail) { c.needs_full_view = true }
+    if !has_interp {
+        return c.add_expr(.StrLit { v: move tail })
+    }
+    if !tail.is_empty() { parts.push(.Lit { text: move tail }) }
+    let start = c.str_parts.len().to_u32()
+    for pi in 0u64..parts.len() {
+        match parts[pi] {
+            .Lit { text } => c.str_parts.push(.Lit { text: text.clone() })
+            .Expr { expr } => c.str_parts.push(.Expr { expr })
+        }
+    }
+    c.add_expr(.StrTemplate { parts: VmSpan { start, len: parts.len().to_u32() } })
+}
+
+priv fn VmCompiler.compile_expr_inner(mut c: VmCompiler, s: str) -> u32 {
+    let b: [u8] = s
+    if b.len() == 0u64 { return c.add_expr(.IntLit { v: 0i64 }) }
+
+    if vm_starts_word_at(b, 0u64, "if") {
+        return c.compile_inline_if(b)
+    }
+
+    if b[0u64] == 40u8 && b[b.len() - 1u64] == 41u8 {
+        if vm_matching_delim(b, 0u64, 40u8, 41u8) is .Some(end) && end == b.len() - 1u64 {
+            return c.compile_expr(vm_slice_str(b, 1u64, b.len() - 1u64))
+        }
+    }
+
+    if vm_find_top_binop2(b, 124u8, 124u8) is .Some(at) {
+        let l = c.compile_expr(vm_slice_str(b, 0u64, at))
+        let r = c.compile_expr(vm_slice_str(b, at + 2u64, b.len()))
+        return c.add_expr(.BinOr { l, r })
+    }
+    if vm_find_top_binop2(b, 38u8, 38u8) is .Some(at) {
+        let l = c.compile_expr(vm_slice_str(b, 0u64, at))
+        let r = c.compile_expr(vm_slice_str(b, at + 2u64, b.len()))
+        return c.add_expr(.BinAnd { l, r })
+    }
+    if vm_find_top_cmp(b) is .Some((at, len, kind)) {
+        let l = c.compile_expr(vm_slice_str(b, 0u64, at))
+        let r = c.compile_expr(vm_slice_str(b, at + len, b.len()))
+        return c.add_expr(.Cmp { kind, l, r })
+    }
+    if vm_find_top_add_sub(b) is .Some((at, op)) {
+        let l = c.compile_expr(vm_slice_str(b, 0u64, at))
+        let r = c.compile_expr(vm_slice_str(b, at + 1u64, b.len()))
+        return c.add_expr(.Arith { op, l, r })
+    }
+    if vm_find_top_mul_div(b) is .Some((at, op)) {
+        let l = c.compile_expr(vm_slice_str(b, 0u64, at))
+        let r = c.compile_expr(vm_slice_str(b, at + 1u64, b.len()))
+        return c.add_expr(.Arith { op, l, r })
+    }
+    if b[0u64] == 33u8 {
+        let inner = c.compile_expr(vm_slice_str(b, 1u64, b.len()))
+        return c.add_expr(.Not { inner })
+    }
+    if b[0u64] == 45u8 {
+        let inner = c.compile_expr(vm_slice_str(b, 1u64, b.len()))
+        return c.add_expr(.Neg { inner })
+    }
+    if b[0u64] == 34u8 && b[b.len() - 1u64] == 34u8 {
+        return c.compile_string(vm_slice_str(b, 1u64, b.len() - 1u64))
+    }
+    if s == "true" { return c.add_expr(.BoolLit { v: true }) }
+    if s == "false" { return c.add_expr(.BoolLit { v: false }) }
+    if s == "Vec3.ZERO" || s == "pe_math.Vec3.ZERO" { return c.add_expr(.Vec3Zero) }
+    if vm_call_arg(s, b, "Vec3.new(") is .Some(arg_src) {
+        let args = vm_split_top_args(arg_src)
+        let x = if args.len() > 0u64 { c.compile_expr(args[0u64]) } else { c.add_expr(.Float32Lit { v: 0.0f32 }) }
+        let y = if args.len() > 1u64 { c.compile_expr(args[1u64]) } else { c.add_expr(.Float32Lit { v: 0.0f32 }) }
+        let z = if args.len() > 2u64 { c.compile_expr(args[2u64]) } else { c.add_expr(.Float32Lit { v: 0.0f32 }) }
+        return c.add_expr(.Vec3New { x, y, z })
+    }
+    if vm_call_arg(s, b, "pe_math.Vec3.new(") is .Some(arg_src) {
+        let args = vm_split_top_args(arg_src)
+        let x = if args.len() > 0u64 { c.compile_expr(args[0u64]) } else { c.add_expr(.Float32Lit { v: 0.0f32 }) }
+        let y = if args.len() > 1u64 { c.compile_expr(args[1u64]) } else { c.add_expr(.Float32Lit { v: 0.0f32 }) }
+        let z = if args.len() > 2u64 { c.compile_expr(args[2u64]) } else { c.add_expr(.Float32Lit { v: 0.0f32 }) }
+        return c.add_expr(.Vec3New { x, y, z })
+    }
+    if vm_call_arg(s, b, "std.f64.sin(") is .Some(arg) { return c.add_expr(.Call1 { fn_kind: VM_CALL_SIN64, arg: c.compile_expr(arg) }) }
+    if vm_call_arg(s, b, "std.f64.cos(") is .Some(arg) { return c.add_expr(.Call1 { fn_kind: VM_CALL_COS64, arg: c.compile_expr(arg) }) }
+    if vm_call_arg(s, b, "std.f64.abs(") is .Some(arg) { return c.add_expr(.Call1 { fn_kind: VM_CALL_ABS64, arg: c.compile_expr(arg) }) }
+    if vm_call_arg(s, b, "std.f32.sin(") is .Some(arg) { return c.add_expr(.Call1 { fn_kind: VM_CALL_SIN32, arg: c.compile_expr(arg) }) }
+    if vm_call_arg(s, b, "std.f32.cos(") is .Some(arg) { return c.add_expr(.Call1 { fn_kind: VM_CALL_COS32, arg: c.compile_expr(arg) }) }
+    if vm_call_arg(s, b, "std.f32.abs(") is .Some(arg) { return c.add_expr(.Call1 { fn_kind: VM_CALL_ABS32, arg: c.compile_expr(arg) }) }
+    if vm_call_arg(s, b, "std.text.from_utf8_lossy(") is .Some(arg) { return c.add_expr(.Call1 { fn_kind: VM_CALL_UTF8, arg: c.compile_expr(arg) }) }
+    if vm_call_arg(s, b, "std.json.Cursor.new(") is .Some(arg) {
+        if arg == "state" { return c.add_expr(.CursorState) }
+        if arg == "input" { return c.add_expr(.CursorInput) }
+        return c.add_expr(.Call1 { fn_kind: VM_CALL_CURSOR, arg: c.compile_expr(arg) })
+    }
+    if vm_call_arg(s, b, "clamp_f32(") is .Some(arg_src) {
+        let args = vm_split_top_args(arg_src)
+        let v = if args.len() > 0u64 { c.compile_expr(args[0u64]) } else { c.add_expr(.Float32Lit { v: 0.0f32 }) }
+        let lo = if args.len() > 1u64 { c.compile_expr(args[1u64]) } else { c.add_expr(.Float32Lit { v: 0.0f32 }) }
+        let hi = if args.len() > 2u64 { c.compile_expr(args[2u64]) } else { c.add_expr(.Float32Lit { v: 1.0f32 }) }
+        return c.add_expr(.Clamp { is_f64: false, v, lo, hi })
+    }
+    if vm_call_arg(s, b, "pe_math.f32_clamp(") is .Some(arg_src) {
+        let args = vm_split_top_args(arg_src)
+        let v = if args.len() > 0u64 { c.compile_expr(args[0u64]) } else { c.add_expr(.Float32Lit { v: 0.0f32 }) }
+        let lo = if args.len() > 1u64 { c.compile_expr(args[1u64]) } else { c.add_expr(.Float32Lit { v: 0.0f32 }) }
+        let hi = if args.len() > 2u64 { c.compile_expr(args[2u64]) } else { c.add_expr(.Float32Lit { v: 1.0f32 }) }
+        return c.add_expr(.Clamp { is_f64: false, v, lo, hi })
+    }
+    if vm_call_arg(s, b, "clamp_f64(") is .Some(arg_src) {
+        let args = vm_split_top_args(arg_src)
+        let v = if args.len() > 0u64 { c.compile_expr(args[0u64]) } else { c.add_expr(.Float64Lit { v: 0.0f64 }) }
+        let lo = if args.len() > 1u64 { c.compile_expr(args[1u64]) } else { c.add_expr(.Float64Lit { v: 0.0f64 }) }
+        let hi = if args.len() > 2u64 { c.compile_expr(args[2u64]) } else { c.add_expr(.Float64Lit { v: 1.0f64 }) }
+        return c.add_expr(.Clamp { is_f64: true, v, lo, hi })
+    }
+    if vm_call_arg(s, b, "pe_math.f64_clamp(") is .Some(arg_src) {
+        let args = vm_split_top_args(arg_src)
+        let v = if args.len() > 0u64 { c.compile_expr(args[0u64]) } else { c.add_expr(.Float64Lit { v: 0.0f64 }) }
+        let lo = if args.len() > 1u64 { c.compile_expr(args[1u64]) } else { c.add_expr(.Float64Lit { v: 0.0f64 }) }
+        let hi = if args.len() > 2u64 { c.compile_expr(args[2u64]) } else { c.add_expr(.Float64Lit { v: 1.0f64 }) }
+        return c.add_expr(.Clamp { is_f64: true, v, lo, hi })
+    }
+    if vm_call_arg(s, b, "std.bytes.Bytes.with_capacity(") is .Some(_) || vm_call_arg(s, b, "std.bytes.Bytes.new(") is .Some(_) {
+        return c.add_expr(.BytesNew)
+    }
+    if c.try_compile_struct_literal(b) is .Some(sv) {
+        return sv
+    }
+
+    if vm_find_last_top_dot(b) is .Some(dot) {
+        let recv_src = vm_slice_str(b, 0u64, dot).trim()
+        let member = vm_slice_str(b, dot + 1u64, b.len()).trim()
+        let is_num = b[0u64] >= 48u8 && b[0u64] <= 57u8
+        if !is_num || member.ends_with(")") {
+            let recv = c.compile_expr(recv_src)
+            return c.compile_member(recv, member)
+        }
+    }
+
+    if b[0u64] >= 48u8 && b[0u64] <= 57u8 {
+        return match vm_parse_number(s) {
+            .Int { v } => c.add_expr(.IntLit { v })
+            .Float32 { v } => c.add_expr(.Float32Lit { v })
+            .Float64 { v } => c.add_expr(.Float64Lit { v })
+            _ => c.add_expr(.IntLit { v: 0i64 })
+        }
+    }
+
+    let slot = c.intern(s)
+    if slot == 1u32 { c.needs_full_view = true }
+    c.add_expr(.Var { slot })
+}
+
+priv fn VmCompiler.compile_member(mut c: VmCompiler, recv: u32, member: str) -> u32 {
+    if member == "x" { return c.add_expr(.Member { recv, kind: VM_MEM_X, field: "", args: VmSpan {} }) }
+    if member == "y" { return c.add_expr(.Member { recv, kind: VM_MEM_Y, field: "", args: VmSpan {} }) }
+    if member == "z" { return c.add_expr(.Member { recv, kind: VM_MEM_Z, field: "", args: VmSpan {} }) }
+    if member == "to_f32()" { return c.add_expr(.Member { recv, kind: VM_MEM_TO_F32, field: "", args: VmSpan {} }) }
+    if member == "to_f64()" { return c.add_expr(.Member { recv, kind: VM_MEM_TO_F64, field: "", args: VmSpan {} }) }
+    if member == "to_i64()" || member == "to_u64()" || member == "to_u32()" || member == "to_i32()" {
+        return c.add_expr(.Member { recv, kind: VM_MEM_TO_INT, field: "", args: VmSpan {} })
+    }
+    if member == "is_empty()" { return c.add_expr(.Member { recv, kind: VM_MEM_IS_EMPTY, field: "", args: VmSpan {} }) }
+    if member == "into_str_lossy()" || member == "into_str()" {
+        return c.add_expr(.Member { recv, kind: VM_MEM_INTO_STR, field: "", args: VmSpan {} })
+    }
+    if member == "raw()" {
+        c.needs_full_view = true
+        return c.add_expr(.Member { recv, kind: VM_MEM_RAW, field: "", args: VmSpan {} })
+    }
+    if member == "as_f64()" { return c.add_expr(.Member { recv, kind: VM_MEM_AS_F64, field: "", args: VmSpan {} }) }
+    if member == "as_f32()" { return c.add_expr(.Member { recv, kind: VM_MEM_AS_F32, field: "", args: VmSpan {} }) }
+    if member == "as_i64()" { return c.add_expr(.Member { recv, kind: VM_MEM_AS_I64, field: "", args: VmSpan {} }) }
+    if member == "as_u64()" { return c.add_expr(.Member { recv, kind: VM_MEM_AS_U64, field: "", args: VmSpan {} }) }
+    if member == "as_str()" { return c.add_expr(.Member { recv, kind: VM_MEM_AS_STR, field: "", args: VmSpan {} }) }
+    if member == "as_bool()" { return c.add_expr(.Member { recv, kind: VM_MEM_AS_BOOL, field: "", args: VmSpan {} }) }
+
+    let mb: [u8] = member
+    if vm_find_top_byte(mb, 0u64, 40u8) is .Some(open_p) && mb[mb.len() - 1u64] == 41u8 {
+        let mname = vm_slice_str(mb, 0u64, open_p)
+        let raw_args = vm_split_top_args(vm_slice_str(mb, open_p + 1u64, mb.len() - 1u64))
+        let arg_ids = Vec.with_capacity<u32>(raw_args.len())
+        for ai in 0u64..raw_args.len() { arg_ids.push(c.compile_expr(raw_args[ai])) }
+        let span = c.push_args(arg_ids)
+        let kind = if mname == "field" { c.needs_full_view = true; VM_MEM_FIELD }
+            else if mname == "index" { c.needs_full_view = true; VM_MEM_INDEX }
+            else if mname == "bool_or" { VM_MEM_BOOL_OR }
+            else if mname == "u64_or" || mname == "i64_or" { VM_MEM_INT_OR }
+            else if mname == "f32_or" { VM_MEM_F32_OR }
+            else if mname == "f64_or" { VM_MEM_F64_OR }
+            else if mname == "str_or" { VM_MEM_STR_OR }
+            else { VM_MEM_NOOP }
+        if kind >= VM_MEM_BOOL_OR && kind <= VM_MEM_STR_OR {
+            let fast_key = false
+            if span.len >= 1u32 {
+                let k_expr = c.arg_ids[span.start.to_u64()]
+                if c.exprs[k_expr.to_u64()] is .StrLit { v: key } && vm_is_fast_input_key(key) {
+                    fast_key = true
+                }
+            }
+            if !fast_key { c.needs_full_view = true }
+        }
+        return c.add_expr(.Member { recv, kind, field: "", args: span })
+    }
+    if vm_is_ident_name(member) {
+        return c.add_expr(.Member { recv, kind: VM_MEM_STRUCT, field: member.clone(), args: VmSpan {} })
+    }
+    c.add_expr(.Member { recv, kind: VM_MEM_NOOP, field: "", args: VmSpan {} })
+}
+
+priv fn vm_compile_body(body: str, extra_param: str) -> VmProgram {
+    let c = VmCompiler.new()
+    if !extra_param.is_empty() && extra_param != "_" {
+        c.extra_slot = c.intern(extra_param)
+    }
+    let root = c.compile_stmts(body)
+    VmProgram {
+        slot_count: c.slot_names.len()
+        extra_slot: c.extra_slot
+        needs_full_view: c.needs_full_view
+        root
+        stmts: move c.stmts
+        stmt_lists: move c.stmt_lists
+        exprs: move c.exprs
+        arg_ids: move c.arg_ids
+        str_parts: move c.str_parts
+        if_branches: move c.if_branches
+        expr_branches: move c.expr_branches
+        field_inits: move c.field_inits
+    }
+}

@@ -1,0 +1,125 @@
+/// Tests of `scene_cook.blood`.
+namespace art_cook
+
+test "scene_cook falls back to conventional levels on web cluster refusal without failing cook" {
+    // Build a transparent model that explicitly requests clustering (`{"clustered":true}`).
+    // Under origin/main, cluster refusal records `visuals.conventional[slot] = "transparent"`
+    // and falls back to conventional levels WITHOUT adding a fatal fault in `cooked.faults`.
+    let verts = Vec.new<art.ModelVertex>()
+    let inds = Vec.new<u32>()
+    for y in 0u32..9u32 {
+        for x in 0u32..9u32 {
+            let pos = pe_math.vec3(x.to_f32() * 0.25f32, y.to_f32() * 0.25f32, 0.0f32)
+            verts.push(art.ModelVertex.new(pos, pe_math.Vec3.unit_z(), pe_math.vec2(x.to_f32() / 8.0f32, y.to_f32() / 8.0f32)))
+        }
+    }
+    for y in 0u32..8u32 {
+        for x in 0u32..8u32 {
+            let a = y * 9u32 + x
+            inds.push(a); inds.push(a + 1u32); inds.push(a + 10u32)
+            inds.push(a + 10u32); inds.push(a + 9u32); inds.push(a)
+        }
+    }
+    let m = art.Model.none()
+    m.source = "glass"
+    let pc = art.Piece { first: 0u32, count: inds.len().to_u32(), min: [0.0f32, 0.0f32, 0.0f32], max: [2.0f32, 2.0f32, 0.0f32] }
+    pc.material.blend = true
+    m.pieces.push(move pc)
+    let st = art.VisualStream.new()
+    st.vertices = move verts
+    st.indices = move inds
+    let mf = art.ModelFile { model: move m, stream: move st, detail: art.VisualStream.new(), maps: [] }
+    let model_bytes = mf.write()
+
+    let g_cfg = world.Game.default("refuse", "Refuse")
+    let void_t = world.Terrain.default()
+    void_t.form = .Void
+    g_cfg.terrain = .Some(move void_t)
+    let b_web = world.Budgets.default()
+    b_web.target = .Some(.Web)
+    g_cfg.budgets = .Some(move b_web)
+    let sc = world.SceneData.new("main")
+    let e = world.Entity.new("pane", "Pane")
+    let vis = world.VisualSpec.default()
+    vis.kind = "model"
+    vis.asset = .Some("glass")
+    e.visual = .Some(move vis)
+    sc.entities.push(move e)
+    let p = world.Project.new(move g_cfg, move sc)
+    let _ = p.assets.insert("glass", world.Asset {
+        digest: pe_codec.digest(model_bytes.view_of()), format: "model", source: "glass.model"
+        license: "CC0-1.0", author: "", distribute: true, bytes: model_bytes.len(), settings: "{\"clustered\":true}", surface: .None
+    })
+
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = sources.insert("glass", .Ok(move model_bytes))
+    let cooked = cook_scene(p, sources) catch { _ => { assert false; return } }
+    assert cooked.faults.is_empty()
+    let .Some(sc_bytes) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let cat = art.Catalogue.read(sc_bytes.view_of()) catch { _ => { assert false; return } }
+    assert cat.groups.is_empty()
+    assert cat.conventional.len() == 1u64
+    assert cat.conventional[0u64].0 == 0u32 && cat.conventional[0u64].1 == "transparent"
+}
+
+test "scene_cook native target lifts 1024-page browser clustering ceiling" {
+    // Build a dense opaque grid model (64x48 quads = 6,144 tris) with small 32 KiB pages.
+    let cols = 64u32
+    let rows = 48u32
+    let verts = Vec.new<art.ModelVertex>()
+    let inds = Vec.new<u32>()
+    for y in 0u32..(rows + 1u32) {
+        for x in 0u32..(cols + 1u32) {
+            let u = x.to_f32() / cols.to_f32()
+            let v = y.to_f32() / rows.to_f32()
+            let z = 0.25f32 * std.f32.sin(u * 12.0f32) * std.f32.cos(v * 9.0f32)
+            verts.push(art.ModelVertex.new(pe_math.vec3(u * 4.0f32, v * 4.0f32, z), pe_math.Vec3.unit_z(), pe_math.vec2(u, v)))
+        }
+    }
+    for y in 0u32..rows {
+        for x in 0u32..cols {
+            let a = y * (cols + 1u32) + x
+            let b = a + 1u32
+            let c = a + cols + 1u32
+            let d = c + 1u32
+            inds.push(a); inds.push(b); inds.push(d)
+            inds.push(d); inds.push(c); inds.push(a)
+        }
+    }
+    let make_model = || -> art.ModelFile {
+        let m = art.Model.none()
+        m.source = "sheet"
+        m.pieces.push(art.Piece { first: 0u32, count: inds.len().to_u32(), min: [0.0f32, 0.0f32, -0.3f32], max: [4.0f32, 4.0f32, 0.3f32] })
+        let st = art.VisualStream.new()
+        st.vertices.append_copy(verts)
+        st.indices.append_copy(inds)
+        art.ModelFile { model: move m, stream: move st, detail: art.VisualStream.new(), maps: [] }
+    }
+    let settings = parse_settings_json("{\"clustered\":{\"pageKiB\":32}}")
+    let near_limit = art.CLUSTER_PORTABLE.max_page_id - 1u32
+
+    // Web/portable target refuses past 1,024 detail pages (max_page_id = 1056) with "page budget"
+    let web_budget = ClusterBudget.with_limits(art.CLUSTER_PORTABLE)
+    let web_mf = make_model()
+    let web_groups = Vec.new<art.ClusterGroup>()
+    let web_pages = std.Map.new<u32, art.VisualStream>()
+    let web_reason = cook_model_clusters(
+        art.PureQemMeshopt {}, settings, 0u32, 1u64, 0u32, near_limit,
+        2_400_000u64, 7_200_000u64, mut web_budget, mut web_mf, mut web_groups, mut web_pages,
+    ) catch { _ => { assert false; return } }
+    assert web_reason == "page budget"
+    assert web_pages.is_empty()
+
+    // Native target lifts the cap past 1,056 into CLUSTER_NATIVE.max_page_id
+    let nat_budget = ClusterBudget.with_limits(art.CLUSTER_NATIVE)
+    let nat_mf = make_model()
+    let nat_groups = Vec.new<art.ClusterGroup>()
+    let nat_pages = std.Map.new<u32, art.VisualStream>()
+    let nat_reason = cook_model_clusters(
+        art.PureQemMeshopt {}, settings, 0u32, 1u64, 0u32, near_limit,
+        2_400_000u64, 7_200_000u64, mut nat_budget, mut nat_mf, mut nat_groups, mut nat_pages,
+    ) catch { _ => { assert false; return } }
+    assert nat_reason == "clustered"
+    assert !nat_groups.is_empty()
+    assert nat_pages.contains(art.CLUSTER_PORTABLE.max_page_id)
+}

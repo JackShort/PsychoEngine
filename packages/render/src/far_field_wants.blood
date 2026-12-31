@@ -1,0 +1,408 @@
+/// Names and numbers of far cells and pages, and the cells that a viewer wants.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Naming, Math & Byte Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn far_div_euclid_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r < 0i32 { q - 1i32 } else { q }
+}
+
+@inline
+priv fn far_div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+@inline
+priv fn far_abs_i32(v: i32) -> i32 { if v < 0i32 { -v } else { v } }
+
+@inline
+priv fn far_chebyshev(a: [i32; 2], b: [i32; 2]) -> i32 {
+    let dx = far_abs_i32(a[0u64] - b[0u64])
+    let dz = far_abs_i32(a[1u64] - b[1u64])
+    if dx > dz { dx } else { dz }
+}
+
+pub fn far_cell_key(c: world.CellCoord) -> str {
+    "c${c.x}_${c.y}_${c.z}"
+}
+
+pub fn far_page_name(page: [i32; 2], y: i32) -> str {
+    "p${page[0u64]}_${y}_${page[1u64]}"
+}
+
+pub fn far_page_of(c: world.CellCoord) -> ([i32; 2], i32) {
+    ([far_div_euclid_i32(c.x, FAR_PAGE_CELLS), far_div_euclid_i32(c.z, FAR_PAGE_CELLS)], c.y)
+}
+
+fn far_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+fn far_push_f32_le(mut out: Vec<u8>, v: f32) {
+    far_push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+priv fn far_put_u32_le(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 255u32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn far_put_f32_le(mut out: Vec<u8>, at: u64, v: f32) {
+    far_put_u32_le(mut out, at, std.f32.to_bits(v))
+}
+
+priv fn far_put_vec4(mut out: Vec<u8>, at: u64, v: pe_math.Vec4) {
+    far_put_f32_le(mut out, at, v.x)
+    far_put_f32_le(mut out, at + 4u64, v.y)
+    far_put_f32_le(mut out, at + 8u64, v.z)
+    far_put_f32_le(mut out, at + 12u64, v.w)
+}
+
+priv fn far_copy_bytes(mut dst: Vec<u8>, dst_at: u64, src: [u8], src_at: u64, len: u64) {
+    for i in 0u64..len {
+        dst[dst_at + i] = src[src_at + i]
+    }
+}
+
+priv fn far_parse_hex_rgb(s: str) -> u32 {
+    let b: [u8] = s
+    let start: u64 = if !b.is_empty() && b[0u64] == 35u8 { 1u64 } else { 0u64 }
+    if b.len() < start + 6u64 { return 0x9aa0a6u32 }
+    let out: u32 = 0u32
+    for i in 0u64..6u64 {
+        let ch = b[start + i]
+        let d: u32 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_u32() }
+            else if ch >= 65u8 && ch <= 70u8 { (ch - 55u8).to_u32() }
+            else if ch >= 97u8 && ch <= 102u8 { (ch - 87u8).to_u32() }
+            else { return 0x9aa0a6u32 }
+        out = (out << 4u32) | d
+    }
+    out
+}
+
+fn far_safe_quat(q: [f32; 4]) -> pe_math.Quat {
+    let n2 = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+    if !std.f32.is_finite(n2) || n2 < 1e-8f32 {
+        return pe_math.Quat.identity()
+    }
+    pe_math.Quat.from_xyzw(q[0u64], q[1u64], q[2u64], q[3u64]).normalize()
+}
+
+priv fn far_shape_from_kind(kind: str) -> u64 {
+    if kind == "sphere" || kind == "ellipsoid" || kind == "ball" || kind == "orb" { return FAR_SHAPE_SPHERE }
+    if kind == "cylinder" || kind == "pillar" || kind == "column" || kind == "tube" || kind == "barrel" || kind == "torus" { return FAR_SHAPE_CYLINDER }
+    if kind == "capsule" || kind == "pill" || kind == "character" { return FAR_SHAPE_CAPSULE }
+    if kind == "cone" || kind == "canopy" || kind == "tree" || kind == "pine" || kind == "pyramid" || kind == "roof" { return FAR_SHAPE_CONE }
+    if kind == "plane" || kind == "slab" || kind == "quad" || kind == "floor" || kind == "platform" || kind == "deck" { return FAR_SHAPE_PLANE }
+    FAR_SHAPE_BOX
+}
+
+priv fn far_shape_from_proxy_code(code: f32) -> u64 {
+    let k = std.f32.round(code).to_i32()
+    if k == 1i32 { return FAR_SHAPE_SPHERE }
+    if k == 2i32 { return FAR_SHAPE_CYLINDER }
+    if k == 3i32 { return FAR_SHAPE_CAPSULE }
+    if k == 4i32 { return FAR_SHAPE_CONE }
+    if k == 5i32 { return FAR_SHAPE_PLANE }
+    FAR_SHAPE_BOX
+}
+
+@overflow(wrap)
+fn far_hash_mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x9e3779b97f4a7c15u64)
+    x ^ (x >> 32u64)
+}
+
+// ---------------------------------------------------------------------------
+// Streamed Cell Wants (`cellWants` / `cellWantsAt`)
+// ---------------------------------------------------------------------------
+
+priv fn far_world_total_cells(grid: world.CellGrid, cfg: world.StreamConfig) -> u64 {
+    let ext_vol: u64 = match cfg.extent {
+        .Some(e) => e.volume()
+        .None => 0u64
+    }
+    let outside: u64 = 0u64
+    for i in 0u64..grid.origins.len() {
+        let c = grid.origins[i].cell
+        let in_ext = match cfg.extent {
+            .Some(e) => e.contains(c)
+            .None => false
+        }
+        if !in_ext { outside += 1u64 }
+    }
+    ext_vol + outside
+}
+
+priv fn far_page_exists(grid: world.CellGrid, cfg: world.StreamConfig, pg: [i32; 2], y: i32) -> bool {
+    let x0 = pg[0u64] * FAR_PAGE_CELLS
+    let z0 = pg[1u64] * FAR_PAGE_CELLS
+    let x1 = x0 + FAR_PAGE_CELLS - 1i32
+    let z1 = z0 + FAR_PAGE_CELLS - 1i32
+    if cfg.extent is .Some(e) {
+        if e.min.y <= y && y <= e.max.y && e.min.x <= x1 && e.max.x >= x0 && e.min.z <= z1 && e.max.z >= z0 {
+            return true
+        }
+    }
+    for i in 0u64..grid.origins.len() {
+        let c = grid.origins[i].cell
+        if c.y == y && c.x >= x0 && c.x <= x1 && c.z >= z0 && c.z <= z1 { return true }
+    }
+    false
+}
+
+priv fn far_shown(grid: world.CellGrid, cfg: world.StreamConfig, x: i32, z: i32, layer: i32) -> Option<i32> {
+    let best: Option<i32> = .None
+    if cfg.extent is .Some(e) && e.contains(world.CellCoord.new(x, e.min.y, z)) {
+        best = .Some(std.num.max(e.min.y, std.num.min(layer, e.max.y)))
+        if best == .Some(layer) { return best }
+    }
+    for entry in grid.origins {
+        let c = entry.cell
+        if c.x == x && c.z == z { best = world.choose_ground_layer(best, c.y, layer) }
+    }
+    best
+}
+
+/// Computes which pages, cell packages, manifests, and bundles the cell renderer still needs,
+/// evicting distant entries outside reach (`origin/main:crates/render/src/far_field.rs::cell_wants_from`).
+pub fn FarField.cell_wants_from(
+    mut f: FarField,
+    grid: world.CellGrid,
+    cfg: world.StreamConfig,
+    origin: world.CellCoord,
+    live_cells: [world.CellCoord],
+    eyes: [[f32; 3]],
+    layers: [i32] = [],
+) -> str {
+    let places = Vec.new<world.CellCoord>()
+    for ei in 0u64..eyes.len() {
+        let focus = match world.CellAddress.new(origin, eyes[ei], grid.size) {
+            .Ok(a) => a.cell
+            .Err(_) => origin
+        }
+        if ei < layers.len() { focus.y = layers[ei] }
+        let dup = for pi in 0u64..places.len() { if places[pi] == focus { break true } } else { false }
+        if !dup { places.push(focus) }
+    }
+    if places.is_empty() { places.push(origin) }
+
+    let paged = far_world_total_cells(grid, cfg) > FAR_PAGED_MANIFEST_THRESHOLD
+    let reach = cfg.far.cells.to_i32()
+    let page_reach = reach / FAR_PAGE_CELLS + 1i32
+
+    let pages = Vec.new<([i32; 2], i32)>()
+    let cells = Vec.with_capacity<world.CellCoord>(live_cells.len() + places.len() * 9u64)
+    for i in 0u64..live_cells.len() { cells.push(live_cells[i]) }
+
+    for pi in 0u64..places.len() {
+        let focus = places[pi]
+        let fpx = far_div_euclid_i32(focus.x, FAR_PAGE_CELLS)
+        let fpz = far_div_euclid_i32(focus.z, FAR_PAGE_CELLS)
+        let around = Vec.new<(i32, [i32; 2], i32)>()
+        let dz = -page_reach
+        while dz <= page_reach {
+            let dx = -page_reach
+            while dx <= page_reach {
+                let pg = [fpx + dx, fpz + dz]
+                let y = if cfg.extent is .Some(e) { std.num.max(e.min.y, std.num.min(focus.y, e.max.y)) } else { focus.y }
+                let dist = far_chebyshev(pg, [fpx, fpz])
+                if far_page_exists(grid, cfg, pg, y) {
+                    around.push((dist, pg, y))
+                }
+                for entry in grid.origins {
+                    let c = entry.cell
+                    if c.y == y || far_page_of(c).0 != pg { continue }
+                    if far_shown(grid, cfg, c.x, c.z, focus.y) == .Some(c.y) {
+                        around.push((dist, pg, c.y))
+                    }
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        around.sort_by(|a: (i32, [i32; 2], i32), b: (i32, [i32; 2], i32)| -> Ordering {
+            if a.0 != b.0 { return a.0.cmp(b.0) }
+            if a.1[0u64] != b.1[0u64] { return a.1[0u64].cmp(b.1[0u64]) }
+            if a.1[1u64] != b.1[1u64] { return a.1[1u64].cmp(b.1[1u64]) }
+            a.2.cmp(b.2)
+        })
+        for ai in 0u64..around.len() {
+            let pg = around[ai].1
+            let py = around[ai].2
+            let seen = for k in 0u64..pages.len() {
+                if pages[k].0[0u64] == pg[0u64] && pages[k].0[1u64] == pg[1u64] && pages[k].1 == py { break true }
+            } else { false }
+            if !seen { pages.push((pg, py)) }
+        }
+        let cdz = -1i32
+        while cdz <= 1i32 {
+            let cdx = -1i32
+            while cdx <= 1i32 {
+                let c = world.CellCoord.new(focus.x + cdx, focus.y, focus.z + cdz)
+                if far_shown(grid, cfg, c.x, c.z, focus.y) is .Some(y) {
+                    c.y = y
+                    let seen_c = for k in 0u64..cells.len() { if cells[k] == c { break true } } else { false }
+                    if !seen_c { cells.push(c) }
+                }
+                cdx += 1i32
+            }
+            cdz += 1i32
+        }
+    }
+
+    // Evict out-of-reach pages, manifests, bundles, and packs to keep memory bounded.
+    let near: i32 = if f.narrow { 0i32 } else { 1i32 }
+    f.narrow = false
+    let drop_pages = Vec.new<str>()
+    for i in 0u64..f.pages.len() {
+        if f.pages.key_at(i) is .Some(k) && f.pages.val_at_view(i) is .Some(pg) {
+            let keep = for pi in 0u64..pages.len() {
+                if pages[pi].1 == pg.y && far_chebyshev(pages[pi].0, pg.page) <= near { break true }
+            } else { false }
+            if !keep { drop_pages.push(k.to_owned()) }
+        }
+    }
+    for i in 0u64..drop_pages.len() { let _ = f.pages.remove(drop_pages[i]) }
+
+    let keep_pnames = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..f.pages.len() {
+        if f.pages.key_at(i) is .Some(k) { let _ = keep_pnames.insert(k.to_owned(), true) }
+    }
+    for i in 0u64..pages.len() {
+        let _ = keep_pnames.insert(far_page_name(pages[i].0, pages[i].1), true)
+    }
+    let drop_man = Vec.new<str>()
+    for i in 0u64..f.manifests.len() {
+        if f.manifests.key_at(i) is .Some(k) && !keep_pnames.contains(k) { drop_man.push(k.to_owned()) }
+    }
+    for i in 0u64..drop_man.len() { let _ = f.manifests.remove(drop_man[i]) }
+    let drop_bun = Vec.new<str>()
+    for i in 0u64..f.bundles.len() {
+        if f.bundles.key_at(i) is .Some(k) && !keep_pnames.contains(k) { drop_bun.push(k.to_owned()) }
+    }
+    for i in 0u64..drop_bun.len() { let _ = f.bundles.remove(drop_bun[i]) }
+
+    let drop_packs = Vec.new<str>()
+    for i in 0u64..f.packs.len() {
+        if f.packs.key_at(i) is .Some(k) && f.packs.val_at_view(i) is .Some(pk) {
+            let in_cells = for ci in 0u64..cells.len() { if cells[ci] == pk.cell { break true } } else { false }
+            let near_eye = if near > 0i32 {
+                for pi in 0u64..places.len() {
+                    if far_chebyshev([pk.cell.x, pk.cell.z], [places[pi].x, places[pi].z]) <= 3i32 { break true }
+                } else { false }
+            } else { false }
+            if !in_cells && !near_eye { drop_packs.push(k.to_owned()) }
+        }
+    }
+    for i in 0u64..drop_packs.len() { let _ = f.packs.remove(drop_packs[i]) }
+    if !drop_packs.is_empty() && (!f.hlod_meshes.is_empty() || !f.hlod_impostors.is_empty()) {
+        f.evicted_hlod_dirty = true
+    }
+
+    let page_paths = Vec.new<str>()
+    for i in 0u64..pages.len() {
+        let pname = far_page_name(pages[i].0, pages[i].1)
+        if !f.pages.contains(pname) {
+            page_paths.push("stream/pages/${pname}.json")
+        }
+    }
+    let cell_paths = Vec.new<str>()
+    let cell_pnames = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..cells.len() {
+        let c = cells[i]
+        let ck = far_cell_key(c)
+        if !f.packs.contains(ck) {
+            cell_paths.push("stream/cells/${ck}.json")
+            let (cpg, cy) = far_page_of(c)
+            let _ = cell_pnames.insert(far_page_name(cpg, cy), true)
+        }
+    }
+    let manifest_paths = Vec.new<str>()
+    let bundle_paths = Vec.new<str>()
+    for i in 0u64..cell_pnames.len() {
+        if cell_pnames.key_at(i) is .Some(k) {
+            let ks = k.to_owned()
+            if !f.manifests.contains(ks) { manifest_paths.push("stream/manifests/${ks}.json") }
+            if !f.bundles.contains(ks) { bundle_paths.push("stream/bundles/${ks}.json") }
+        }
+    }
+
+    let hlod_paths = f.wanted_hlod_assets()
+    f.wanting = .Some(!page_paths.is_empty() || !cell_paths.is_empty() || !manifest_paths.is_empty() || !bundle_paths.is_empty())
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_str("mode", if paged { "paged" } else { "inline" })
+    jw.key("pages")
+    jw.begin_array()
+    for i in 0u64..page_paths.len() { jw.str(page_paths[i]) }
+    jw.end_array()
+    jw.key("cells")
+    jw.begin_array()
+    for i in 0u64..cell_paths.len() { jw.str(cell_paths[i]) }
+    jw.end_array()
+    jw.key("manifests")
+    jw.begin_array()
+    for i in 0u64..manifest_paths.len() { jw.str(manifest_paths[i]) }
+    jw.end_array()
+    jw.key("bundles")
+    jw.begin_array()
+    for i in 0u64..bundle_paths.len() { jw.str(bundle_paths[i]) }
+    jw.end_array()
+    jw.key("hlodAssets")
+    jw.begin_array()
+    for i in 0u64..hlod_paths.len() { jw.str(hlod_paths[i]) }
+    jw.end_array()
+    jw.key("stats")
+    jw.begin_object()
+    jw.field_u64("pages", f.pages.len())
+    jw.field_u64("packs", f.packs.len())
+    jw.field_u64("manifests", f.manifests.len())
+    jw.field_u64("bundles", f.bundles.len())
+    jw.field_u64("vegetationInstances", f.vegetation)
+    jw.field_u64("hlodClusters", f.clusters)
+    jw.field_u64("cookedHlodClusters", f.cooked_hlod_clusters)
+    jw.field_u64("cookedHlodMeshDraws", f.cooked_hlod_mesh_draws)
+    jw.field_u64("cookedHlodImpostorDraws", f.cooked_hlod_impostor_draws)
+    jw.field_u64("hlodProxyBoxFallbacks", f.hlod_proxy_box_fallbacks)
+    jw.field_u64("modelVisuals", f.model_visuals)
+    if !f.stands.is_empty() {
+        let models = f.stands[0u64]
+        jw.key("farModels")
+        jw.begin_object()
+        jw.field_u64("models", models.homes.len())
+        jw.field_u64("cells", models.visible.len())
+        jw.field_u64("looks", models.pictures.len())
+        jw.field_u64("pictureBytes", models.bytes)
+        jw.field_f64("near", 0.5f64)
+        jw.key("shadows")
+        jw.begin_array()
+        for n in models.shadows { jw.u64(n.to_u64()) }
+        jw.end_array()
+        jw.end_object()
+    }
+    jw.field_u64("groundVertices", f.ground_verts)
+    jw.field_u64("groundTriangles", f.ground_tris)
+    jw.field_u64("groundBytes", f.ground_bytes)
+    jw.end_object()
+    jw.key("instances")
+    jw.begin_array()
+    jw.u64(f.counts[0u64].to_u64())
+    jw.u64(f.counts[1u64].to_u64())
+    jw.u64(f.counts[2u64].to_u64())
+    jw.end_array()
+    jw.end_object()
+    jw.finish()
+}

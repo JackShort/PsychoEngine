@@ -1,0 +1,716 @@
+/// Ties a ragdoll to the bones of an actor, and drives it to a pose.
+namespace world
+
+// ============================================================================
+// Ragdoll Links, Live Pose Sync, and Motor Drives (`ragdoll.rs`)
+// ============================================================================
+
+pub const MAX_RAGDOLL_LINKS: u64 = 4096u64
+pub const MAX_RAGDOLL_BONES: u64 = 256u64
+
+pub fn Region.label(r: Region) -> str {
+    match r {
+        .Pelvis => "pelvis"
+        .Spine => "spine"
+        .Chest => "chest"
+        .Head => "head"
+        .UpperArm => "upperArm"
+        .Forearm => "forearm"
+        .Hand => "hand"
+        .Thigh => "thigh"
+        .Shin => "shin"
+        .Foot => "foot"
+    }
+}
+
+pub fn Region.from_label(s: str) -> Option<Region> {
+    if s == "pelvis" { return .Some(.Pelvis) }
+    if s == "spine" { return .Some(.Spine) }
+    if s == "chest" { return .Some(.Chest) }
+    if s == "head" { return .Some(.Head) }
+    if s == "upperArm" { return .Some(.UpperArm) }
+    if s == "forearm" { return .Some(.Forearm) }
+    if s == "hand" { return .Some(.Hand) }
+    if s == "thigh" { return .Some(.Thigh) }
+    if s == "shin" { return .Some(.Shin) }
+    if s == "foot" { return .Some(.Foot) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct RagdollDrive {
+    pub frequency: f32
+    pub damping_ratio: f32
+    pub max_acceleration: f32
+}
+
+pub fn RagdollDrive.default() -> RagdollDrive {
+    RagdollDrive { frequency: 0.0f32, damping_ratio: 1.0f32, max_acceleration: 0.0f32 }
+}
+
+pub fn RagdollDrive.validate(d: RagdollDrive) -> Result<(), str> {
+    if !physics_within(d.frequency, 0.0f32, 100.0f32)
+        || !physics_within(d.damping_ratio, 0.0f32, 100.0f32)
+        || !physics_within(d.max_acceleration, 0.0f32, 1.0e6f32)
+    {
+        return .Err("Ragdoll drive expects frequency 0–100 Hz, dampingRatio 0–100 and maxAcceleration 0–1e6")
+    }
+    .Ok(())
+}
+
+pub struct RagdollDriveProfile {
+    pub frequency: f32
+    pub damping_ratio: f32
+    pub max_acceleration: f32
+    pub region_overrides: pe_codec.SortedMap<RagdollDrive>
+    pub bone_overrides: pe_codec.SortedMap<RagdollDrive>
+}
+
+pub fn RagdollDriveProfile.from_drive(d: RagdollDrive) -> RagdollDriveProfile {
+    RagdollDriveProfile {
+        frequency: d.frequency
+        damping_ratio: d.damping_ratio
+        max_acceleration: d.max_acceleration
+        region_overrides: pe_codec.SortedMap.new<RagdollDrive>()
+        bone_overrides: pe_codec.SortedMap.new<RagdollDrive>()
+    }
+}
+
+pub fn RagdollDriveProfile.validate(p: RagdollDriveProfile) -> Result<(), str> {
+    RagdollDrive { frequency: p.frequency, damping_ratio: p.damping_ratio, max_acceleration: p.max_acceleration }.validate()?
+    for i in 0u64..p.region_overrides.len() {
+        if p.region_overrides.val_at_view(i) is .Some(d) { d.validate()? }
+    }
+    for i in 0u64..p.bone_overrides.len() {
+        if p.bone_overrides.val_at_view(i) is .Some(d) { d.validate()? }
+    }
+    .Ok(())
+}
+
+pub fn RagdollDriveProfile.resolve(p: RagdollDriveProfile, node: str, region_label: Option<str>) -> RagdollDrive {
+    if p.bone_overrides.get_cloned(node) is .Some(d) { return d }
+    if region_label is .Some(rl) {
+        if p.region_overrides.get_cloned(rl) is .Some(d) { return d }
+    }
+    RagdollDrive { frequency: p.frequency, damping_ratio: p.damping_ratio, max_acceleration: p.max_acceleration }
+}
+
+@derive(Eq, Show)
+pub struct RagdollLinkPart {
+    pub body: str
+    pub node: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub offset: [f32; 3]
+    pub node_rotation: [f32; 4]
+    pub body_region: Option<Region>
+    pub parent: Option<u64>
+    pub joint: Option<str>
+    pub inertia: Option<f32>
+    pub rest_angle: Option<f32>
+    pub damping: Option<f32>
+}
+
+pub fn RagdollLinkPart.clone_part(p: RagdollLinkPart) -> RagdollLinkPart {
+    RagdollLinkPart {
+        body: p.body.clone()
+        node: p.node.clone()
+        translation: p.translation
+        rotation: p.rotation
+        offset: p.offset
+        node_rotation: p.node_rotation
+        body_region: p.body_region
+        parent: p.parent
+        joint: match p.joint { .Some(s) => .Some(s.clone()), .None => .None }
+        inertia: p.inertia
+        rest_angle: p.rest_angle
+        damping: p.damping
+    }
+}
+
+/// A bone transform in the frame of an existing part's body. This is a
+/// visual binding only. Mass, joints and drive targets stay on the link.
+@derive(Eq, Show)
+pub struct RagdollSkinPart {
+    pub node: str
+    pub body: str
+    pub offset: [f32; 3] = [0.0f32; 3]
+    pub node_rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+@derive(Eq, Show)
+pub struct RagdollSkinDrivers {
+    pub skins: Vec<str>
+    pub parts: Vec<RagdollSkinPart>
+}
+
+@derive(Eq, Show)
+pub struct RagdollLink {
+    pub actor: str
+    pub parts: Vec<RagdollLinkPart>
+    /// Other visuals driven by the same parts. Each can carry its own
+    /// material overrides, section mask and subset of named bones.
+    pub skins: Vec<str> = []
+    /// Overrides on additional skins only. Unlisted nodes keep their normal
+    /// binding. Several nodes may follow one body after a separation.
+    pub skin_drivers: Vec<RagdollSkinDrivers> = []
+}
+
+pub fn RagdollLink.clone_link(l: RagdollLink) -> RagdollLink {
+    let ps = Vec.with_capacity<RagdollLinkPart>(l.parts.len())
+    for i in 0u64..l.parts.len() { ps.push(l.parts[i].clone_part()) }
+    RagdollLink {
+        actor: l.actor.clone(), parts: move ps, skins: [s.clone() for s in l.skins]
+        skin_drivers: [g.clone() for g in l.skin_drivers]
+    }
+}
+
+/// Resolve at binding time. A replacement always names a physical body
+/// directly, so two overrides in the same group cannot redirect each other.
+pub fn RagdollLink.skin_driver(l: RagdollLink, skin: str, node: str) -> Option<view RagdollSkinPart> from { l } {
+    for i in 0u64..l.skin_drivers.len() {
+        let group: view RagdollSkinDrivers = l.skin_drivers[i]
+        let applies = for name in group.skins { if name == skin { break true } } else { false }
+        if !applies { continue }
+        for j in 0u64..group.parts.len() {
+            if group.parts[j].node == node { return .Some(group.parts[j]) }
+        }
+    }
+    .None
+}
+
+pub fn RagdollLink.validate(l: RagdollLink) -> Result<(), str> {
+    let err = "ragdolls.${l.actor}: expected 1–${MAX_RAGDOLL_BONES} parts with valid unique body IDs other than the actor, unique nodes of 1–512 bytes, rest poses within ±100 km, offsets within ±1000 m and unit quaternions"
+    if !valid_id(l.actor) || l.parts.len() < 1u64 || l.parts.len() > MAX_RAGDOLL_BONES {
+        return .Err(err)
+    }
+    let bodies = pe_codec.SortedMap.new<bool>()
+    if l.skins.len() > MAX_RAGDOLL_BONES { return .Err("ragdolls.${l.actor}: at most ${MAX_RAGDOLL_BONES} additional skins") }
+    for skin in l.skins {
+        if !valid_id(skin) || skin == l.actor || bodies.contains(skin) {
+            return .Err("ragdolls.${l.actor}: skins need unique actor IDs distinct from the primary actor and parts")
+        }
+        let _ = bodies.insert(skin.clone(), true)
+    }
+    let nodes = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..l.parts.len() {
+        let p = l.parts[i]
+        let nb: [u8] = p.node
+        let bad_parent = match p.parent { .Some(pi) => pi >= l.parts.len() || pi == i, .None => false }
+        let bad_joint = match p.joint { .Some(jid) => !valid_id(jid), .None => false }
+        let bad_inertia = match p.inertia { .Some(x) => !physics_within(x, 0.0f32, 1.0e6f32), .None => false }
+        let bad_rest = match p.rest_angle { .Some(x) => !std.f32.is_finite(x) || std.f32.abs(x) > 2.0f32 * pe_math.PI_F32, .None => false }
+        let bad_damp = match p.damping { .Some(x) => !physics_within(x, 0.0f32, 1000.0f32), .None => false }
+        if !valid_id(p.body)
+            || p.body == l.actor
+            || nb.len() < 1u64 || nb.len() > 512u64
+            || bodies.contains(p.body)
+            || nodes.contains(p.node)
+            || !(check_transform(p.translation, p.rotation) is .Ok(_))
+            || !bounded3(p.offset, 1000.0f32)
+            || !valid_rotation(p.node_rotation)
+            || bad_parent || bad_joint || bad_inertia || bad_rest || bad_damp
+        {
+            return .Err(err)
+        }
+        let _ = bodies.insert(p.body.clone(), true)
+        let _ = nodes.insert(p.node.clone(), true)
+    }
+    if !l.skin_drivers.is_empty() { l.validate_skin_drivers()? }
+    .Ok(())
+}
+
+priv fn RagdollLink.validate_skin_drivers(l: RagdollLink) -> Result<(), str> {
+    // The two dimensions have already been bounded by MAX_RAGDOLL_BONES.
+    // A skin may be in several groups, provided their target nodes differ.
+    let pairs = l.skins.len() * l.parts.len()
+    if l.skin_drivers.len() > pairs {
+        return .Err("ragdolls.${l.actor}.skinDrivers: more groups than linked skin and node pairs")
+    }
+    let used = Vec.filled<bool>(pairs, false)
+    let slots = Vec.with_capacity<u64>(l.parts.len())
+    for i in 0u64..l.skin_drivers.len() {
+        let group: view RagdollSkinDrivers = l.skin_drivers[i]
+        if group.skins.is_empty() || group.parts.is_empty() || group.skins.len() > l.skins.len() || group.parts.len() > l.parts.len() {
+            return .Err("ragdolls.${l.actor}.skinDrivers[${i}]: expected nonempty subsets of the link's skins and parts")
+        }
+        slots.clear()
+        for p in group.parts {
+            let node = for k in 0u64..l.parts.len() { if l.parts[k].node == p.node { break k } } else { l.parts.len() }
+            let body = for part in l.parts { if part.body == p.body { break true } } else { false }
+            if node == l.parts.len() || !body {
+                return .Err("ragdolls.${l.actor}.skinDrivers[${i}]: node ${p.node} and body ${p.body} must both belong to the link's parts")
+            }
+            if !bounded3(p.offset, 1000.0f32) || !valid_rotation(p.node_rotation) {
+                return .Err("ragdolls.${l.actor}.skinDrivers[${i}]: ${p.node} needs offset within ±1000 m and unit nodeRotation")
+            }
+            slots.push(node)
+        }
+        for skin in group.skins {
+            let which = for k in 0u64..l.skins.len() { if l.skins[k] == skin { break k } } else { l.skins.len() }
+            if which == l.skins.len() {
+                return .Err("ragdolls.${l.actor}.skinDrivers[${i}]: ${skin} must belong to the link's skins")
+            }
+            for node in slots {
+                let pair = which * l.parts.len() + node
+                if used[pair] {
+                    return .Err("ragdolls.${l.actor}.skinDrivers[${i}]: repeated driver for ${skin} node ${l.parts[node].node}")
+                }
+                used[pair] = true
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn RagdollLink.canonicalize(mut l: RagdollLink) {
+    for i in 0u64..l.parts.len() {
+        l.parts[i].translation = zero3(l.parts[i].translation)
+        l.parts[i].rotation = zero4(l.parts[i].rotation)
+        l.parts[i].offset = zero3(l.parts[i].offset)
+        l.parts[i].node_rotation = zero4(l.parts[i].node_rotation)
+        if l.parts[i].inertia is .Some(x) { l.parts[i].inertia = .Some(zero_f32(x)) }
+        if l.parts[i].rest_angle is .Some(x) { l.parts[i].rest_angle = .Some(zero_f32(x)) }
+        if l.parts[i].damping is .Some(x) { l.parts[i].damping = .Some(zero_f32(x)) }
+    }
+    for i in 0u64..l.skin_drivers.len() {
+        for j in 0u64..l.skin_drivers[i].parts.len() {
+            l.skin_drivers[i].parts[j].offset = zero3(l.skin_drivers[i].parts[j].offset)
+            l.skin_drivers[i].parts[j].node_rotation = zero4(l.skin_drivers[i].parts[j].node_rotation)
+        }
+    }
+}
+
+pub fn RagdollLink.node_regions(l: RagdollLink) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    for i in 0u64..l.parts.len() {
+        if l.parts[i].body_region is .Some(reg) {
+            let _ = out.insert(l.parts[i].node.clone(), reg.label())
+        }
+    }
+    out
+}
+
+pub fn RagdollLink.rest_bone_poses(l: RagdollLink, translation: [f32; 3], rotation: [f32; 4]) -> Result<Vec<([f32; 3], [f32; 4])>, str> {
+    check_transform(translation, rotation)?
+    let p = vec3_d(translation)
+    let q = quat_d(rotation)
+    let out = Vec.with_capacity<([f32; 3], [f32; 4])>(l.parts.len())
+    for i in 0u64..l.parts.len() {
+        let part = l.parts[i]
+        let bp = p.add(q.mul_vec3(vec3_d(part.translation)))
+        let bq = q.mul_quat(quat_d(part.rotation)).normalize()
+        out.push((
+            arr_f32(bp.add(bq.mul_vec3(vec3_d(part.offset)))),
+            ragdoll_turn(bq.mul_quat(quat_d(part.node_rotation)).normalize()),
+        ))
+    }
+    .Ok(move out)
+}
+
+pub fn RagdollLink.live(l: RagdollLink, w: Physics) -> Result<bool, str> {
+    let root = l.parts[0u64].body
+    match w.pose(root) {
+        .Some(p) => .Ok(p.enabled)
+        .None => .Err("ragdolls.${l.actor}: unknown body ${root}")
+    }
+}
+
+pub fn RagdollLink.start(l: RagdollLink, mut w: Physics, translation: [f32; 3], rotation: [f32; 4], velocity: [f32; 3]) -> Result<(), str> {
+    check_transform(translation, rotation)?
+    let p = vec3_d(translation)
+    let q = quat_d(rotation)
+    for i in 0u64..l.parts.len() {
+        let part = l.parts[i]
+        let at = arr_f32(p.add(q.mul_vec3(vec3_d(part.translation))))
+        let turned = ragdoll_turn(q.mul_quat(quat_d(part.rotation)).normalize())
+        w.apply(part.body, .Enabled { enabled: true })?
+        w.apply(part.body, .Teleport { translation: at, rotation: turned })?
+        w.apply(part.body, .Velocity { v: velocity })?
+        w.apply(part.body, .AngularVelocity { w: [0.0f32, 0.0f32, 0.0f32] })?
+    }
+    .Ok(())
+}
+
+pub fn RagdollLink.enter(l: RagdollLink, mut w: Physics, pose: [([f32; 3], [f32; 4])], previous: [([f32; 3], [f32; 4])]) -> Result<(), str> {
+    if pose.len() != l.parts.len() || previous.len() != l.parts.len() {
+        return .Err("Expected one node pose per linked part")
+    }
+    let hz = HZ.to_f64()
+    for i in 0u64..l.parts.len() {
+        let part = l.parts[i]
+        let (t, r) = pose[i]
+        let (t0, r0) = previous[i]
+        let q = quat_d(r).mul_quat(quat_d(part.node_rotation).conjugate()).normalize()
+        let p = vec3_d(t).sub(q.mul_vec3(vec3_d(part.offset)))
+        let q0 = quat_d(r0).mul_quat(quat_d(part.node_rotation).conjugate()).normalize()
+        let p0 = vec3_d(t0).sub(q0.mul_vec3(vec3_d(part.offset)))
+        let vel = clamp_length_max(p.sub(p0).scale(hz), MAX_SPEED.to_f64() * 0.5)
+        let spin = clamp_length_max(rotation_delta(q0, q).scale(hz), MAX_SPIN.to_f64() * 0.5)
+        let at = arr_f32(p)
+        let rot = ragdoll_turn(q)
+        check_transform(at, rot)?
+        w.apply(part.body, .Enabled { enabled: true })?
+        w.apply(part.body, .Teleport { translation: at, rotation: rot })?
+        w.apply(part.body, .Velocity { v: arr_f32(vel) })?
+        w.apply(part.body, .AngularVelocity { w: arr_f32(spin) })?
+    }
+    .Ok(())
+}
+
+pub fn RagdollLink.stop(l: RagdollLink, mut w: Physics) -> Result<(), str> {
+    for i in 0u64..l.parts.len() {
+        w.apply(l.parts[i].body, .Enabled { enabled: false })?
+    }
+    .Ok(())
+}
+
+priv fn tuned_joint_kind(current: JointKind, soft: Spring, aim: Option<(pe_math.DQuat, pe_math.DQuat)>, authored: f32) -> JointKind {
+    let quiet = soft.stiffness + soft.damping <= 0.0f32
+    match current {
+        .Hinge { axis_a, axis_b, motor_speed, max_torque, limits, .. } => {
+            let rest = match aim {
+                .Some((qa, qb)) => JointFrames.new(qa, qb, axis_a, axis_b).hinge().to_f32()
+                .None => authored
+            }
+            let sp = Spring { stiffness: soft.stiffness, damping: soft.damping, rest, max_force: soft.max_force }
+            .Hinge { axis_a, axis_b, motor_speed, max_torque, limits, spring: if !quiet { .Some(sp) } else { .None } }
+        }
+        .ConeTwist { axis_a, axis_b, swing, twist, .. } => {
+            let tgt: Option<[f32; 4]> = match aim {
+                .Some((qa, qb)) => .Some(ragdoll_turn(qa.conjugate().mul_quat(qb).normalize()))
+                .None => .None
+            }
+            .ConeTwist { axis_a, axis_b, swing, twist, spring: if !quiet { .Some(soft) } else { .None }, target: tgt }
+        }
+        other => other
+    }
+}
+
+pub fn RagdollLink.drive(
+    l: RagdollLink,
+    mut w: Physics,
+    target: Option<([([f32; 3], [f32; 4])], RagdollDriveProfile)>,
+) -> Result<(), str> {
+    if target is .Some((poses, profile)) {
+        if poses.len() != l.parts.len() { return .Err("Expected one node pose per linked part") }
+        profile.validate()?
+    }
+    let kinds = Vec.new<(u64, JointKind)>()
+    for i in 0u64..l.parts.len() {
+        let part = l.parts[i]
+        let found: Option<(u64, u64)> = .None
+        if part.joint is .Some(jname) {
+            if w.joint_index(jname) is .Some(idx) {
+                let par: Option<u64> = match part.parent {
+                    .Some(pi) => .Some(pi)
+                    .None => {
+                        let b_id = w.config.joints[idx].b
+                        let p_opt: Option<u64> = .None
+                        for k in 0u64..l.parts.len() { if l.parts[k].body == b_id { p_opt = .Some(k); break } }
+                        p_opt
+                    }
+                }
+                if par is .Some(p_idx) { found = .Some((idx, p_idx)) }
+            }
+        } else {
+            for idx in 0u64..w.config.joints.len() {
+                let j = w.config.joints[idx]
+                if j.a == part.body {
+                    for k in 0u64..l.parts.len() {
+                        if l.parts[k].body == j.b { found = .Some((idx, k)); break }
+                    }
+                    if found is .Some(_) { break }
+                }
+            }
+        }
+        let .Some((joint_index, parent_index)) = found else { continue }
+        let inertia = match part.inertia {
+            .Some(v) => v.to_f64()
+            .None => {
+                let raw = match w.body(part.body) {
+                    .Some(b) => {
+                        let pi = arr_f32(compute_inertia(b))
+                        let mx = pe_math.f32_max(pi[0u64], pe_math.f32_max(pi[1u64], pi[2u64])).to_f64()
+                        mx + b.mass.to_f64() * vec3_d(part.offset).length_squared()
+                    }
+                    .None => 0.05
+                }
+                pe_math.f64_max(raw, 1.0e-4)
+            }
+        }
+        let passive = (part.damping ?? 3.0f32).to_f64()
+        let reg_lbl: Option<str> = match part.body_region {
+            .Some(reg) => .Some(reg.label())
+            .None => match Region.of_name(part.node) { .Some(reg) => .Some(reg.label()), .None => .None }
+        }
+        let limp = Spring { stiffness: 0.0f32, damping: (passive * inertia).to_f32(), rest: 0.0f32, max_force: 0.0f32 }
+        let (soft, aim): (Spring, Option<(pe_math.DQuat, pe_math.DQuat)>) = match target {
+            .Some((poses, profile)) => {
+                let d = profile.resolve(part.node, reg_lbl)
+                if d.frequency > 0.0f32 {
+                    let omega = pe_math.TAU_F64 * d.frequency.to_f64()
+                    let sp = Spring {
+                        stiffness: (omega * omega * inertia).to_f32()
+                        damping: ((2.0 * d.damping_ratio.to_f64() * omega + passive) * inertia).to_f32()
+                        max_force: (d.max_acceleration.to_f64() * inertia).to_f32()
+                        rest: 0.0f32
+                    }
+                    let qa = quat_d(poses[i].1).mul_quat(quat_d(part.node_rotation).conjugate()).normalize()
+                    let qb = quat_d(poses[parent_index].1).mul_quat(quat_d(l.parts[parent_index].node_rotation).conjugate()).normalize()
+                    (sp, .Some((qa, qb)))
+                } else {
+                    (limp, .None)
+                }
+            }
+            .None => (limp, .None)
+        }
+        let authored = part.rest_angle ?? 0.0f32
+        let current = w.config.joints[joint_index].kind
+        let next = tuned_joint_kind(current, soft, aim, authored)
+        if current != next { kinds.push((joint_index, next)) }
+    }
+    w.retune_all(kinds.view_of())
+}
+
+pub fn Ragdoll.link(doll: Ragdoll, actor: str) -> RagdollLink {
+    let parts = Vec.with_capacity<RagdollLinkPart>(doll.parts.len())
+    for i in 0u64..doll.parts.len() {
+        let p = doll.parts[i]
+        let rest_angle: Option<f32> = .None
+        let joint_id: Option<str> = .None
+        if p.joint is .Some(ji) {
+            if ji < doll.joints.len() {
+                if doll.joints[ji].id is .Some(jid) { joint_id = .Some(jid.clone()) }
+                if doll.joints[ji].kind is .Hinge { spring: .Some(sp), .. } { rest_angle = .Some(sp.rest) }
+            }
+        }
+        parts.push(RagdollLinkPart {
+            body: p.id.clone()
+            node: p.name.clone()
+            translation: p.translation
+            rotation: p.rotation
+            offset: p.offset
+            node_rotation: p.joint_rotation
+            body_region: .Some(p.body_region)
+            parent: p.parent
+            joint: move joint_id
+            inertia: .Some(p.inertia)
+            rest_angle: rest_angle
+            damping: .Some(doll.damping)
+        })
+    }
+    RagdollLink { actor: actor.clone(), parts: move parts }
+}
+
+priv fn Ragdoll.body_pose(part: RagdollPart, bone_t: [f32; 3], bone_r: [f32; 4]) -> (pe_math.DVec3, pe_math.DQuat) {
+    let q = quat_d(bone_r).mul_quat(quat_d(part.joint_rotation).conjugate()).normalize()
+    (vec3_d(bone_t).sub(q.mul_vec3(vec3_d(part.offset))), q)
+}
+
+pub fn Ragdoll.enter(
+    doll: Ragdoll, mut w: Physics, pose: [([f32; 3], [f32; 4])], previous: Option<[([f32; 3], [f32; 4])]>,
+) -> Result<(), str> {
+    let staged = w.clone_physics()
+    let hz = HZ.to_f64()
+    for i in 0u64..doll.parts.len() {
+        let part = doll.parts[i]
+        if part.bone >= pose.len() { return .Err("No pose for bone ${part.name}") }
+        let (p, q) = Ragdoll.body_pose(part, pose[part.bone].0, pose[part.bone].1)
+        let vel = pe_math.DVec3.zero()
+        let spin = pe_math.DVec3.zero()
+        if previous is .Some(prev) {
+            if part.bone >= prev.len() { return .Err("No pose for bone ${part.name}") }
+            let (p0, q0) = Ragdoll.body_pose(part, prev[part.bone].0, prev[part.bone].1)
+            vel = clamp_length_max(p.sub(p0).scale(hz), MAX_SPEED.to_f64() * 0.5)
+            spin = clamp_length_max(rotation_delta(q0, q).scale(hz), MAX_SPIN.to_f64() * 0.5)
+        }
+        staged.apply(part.id, .Enabled { enabled: true })?
+        staged.apply(part.id, .Teleport { translation: arr_f32(p), rotation: ragdoll_turn(q) })?
+        staged.apply(part.id, .Velocity { v: arr_f32(vel) })?
+        staged.apply(part.id, .AngularVelocity { w: arr_f32(spin) })?
+    }
+    w = move staged
+    .Ok(())
+}
+
+pub fn Ragdoll.exit(doll: Ragdoll, mut w: Physics) -> Result<(), str> {
+    let staged = w.clone_physics()
+    for i in 0u64..doll.parts.len() {
+        staged.apply(doll.parts[i].id, .Enabled { enabled: false })?
+    }
+    w = move staged
+    .Ok(())
+}
+
+pub fn Ragdoll.active(doll: Ragdoll, w: Physics) -> bool {
+    for i in 0u64..doll.parts.len() {
+        if w.pose(doll.parts[i].id) is .Some(p) {
+            if p.enabled { return true }
+        }
+    }
+    false
+}
+
+pub fn Ragdoll.pose(doll: Ragdoll, w: Physics) -> Result<Vec<(u64, ([f32; 3], [f32; 4]), [f32; 3], [f32; 3])>, str> {
+    let out = Vec.with_capacity<(u64, ([f32; 3], [f32; 4]), [f32; 3], [f32; 3])>(doll.parts.len())
+    for i in 0u64..doll.parts.len() {
+        let part = doll.parts[i]
+        let .Some(pose) = w.pose(part.id) else { return .Err("Unknown body ${part.id}") }
+        let q = quat_d(pose.rotation)
+        let bone = (
+            arr_f32(vec3_d(pose.translation).add(q.mul_vec3(vec3_d(part.offset)))),
+            ragdoll_turn(q.mul_quat(quat_d(part.joint_rotation)).normalize()),
+        )
+        out.push((part.bone, bone, pose.velocity, pose.angular_velocity))
+    }
+    .Ok(move out)
+}
+
+pub fn Ragdoll.drive(doll: Ragdoll, mut w: Physics, target: Option<([([f32; 3], [f32; 4])], RagdollDrive)>) -> Result<(), str> {
+    match target {
+        .Some((poses, d)) => {
+            let prof = RagdollDriveProfile.from_drive(d)
+            doll.drive_profile(mut w, .Some((poses, move prof)))
+        }
+        .None => doll.drive_profile(mut w, .None)
+    }
+}
+
+pub fn Ragdoll.drive_profile(
+    doll: Ragdoll, mut w: Physics, target: Option<([([f32; 3], [f32; 4])], RagdollDriveProfile)>,
+) -> Result<(), str> {
+    if target is .Some((_, prof)) { prof.validate()? }
+    let kinds = Vec.new<(u64, JointKind)>()
+    for i in 0u64..doll.parts.len() {
+        let part = doll.parts[i]
+        let .Some(parent) = part.parent else { continue }
+        let .Some(ji) = part.joint else { continue }
+        let jname = match doll.joints[ji].id { .Some(s) => s, .None => "" }
+        let .Some(index) = w.joint_index(jname) else { return .Err("Unknown joint ${jname}") }
+        let inertia = part.inertia.to_f64()
+        let limp = Spring { stiffness: 0.0f32, damping: (doll.damping.to_f64() * inertia).to_f32(), rest: 0.0f32, max_force: 0.0f32 }
+        let (soft, aim): (Spring, Option<(pe_math.DQuat, pe_math.DQuat)>) = match target {
+            .Some((poses, prof)) => {
+                let d = prof.resolve(part.name, .Some(part.body_region.label()))
+                if d.frequency > 0.0f32 {
+                    let omega = pe_math.TAU_F64 * d.frequency.to_f64()
+                    let sp = Spring {
+                        stiffness: (omega * omega * inertia).to_f32()
+                        damping: ((2.0 * d.damping_ratio.to_f64() * omega + doll.damping.to_f64()) * inertia).to_f32()
+                        max_force: (d.max_acceleration.to_f64() * inertia).to_f32()
+                        rest: 0.0f32
+                    }
+                    if part.bone >= poses.len() { return .Err("No pose for bone ${part.name}") }
+                    let par_part = doll.parts[parent]
+                    if par_part.bone >= poses.len() { return .Err("No pose for bone ${par_part.name}") }
+                    let (_, qa) = Ragdoll.body_pose(part, poses[part.bone].0, poses[part.bone].1)
+                    let (_, qb) = Ragdoll.body_pose(par_part, poses[par_part.bone].0, poses[par_part.bone].1)
+                    (sp, .Some((qa, qb)))
+                } else {
+                    (limp, .None)
+                }
+            }
+            .None => (limp, .None)
+        }
+        let authored = match doll.joints[ji].kind {
+            .Hinge { spring: .Some(s), .. } => s.rest
+            _ => 0.0f32
+        }
+        let kind = tuned_joint_kind(w.config.joints[index].kind, soft, aim, authored)
+        kinds.push((index, kind))
+    }
+    w.retune_all(kinds.view_of())
+}
+
+priv fn push_ragdoll_link_part_json(mut jb: JsonBuf, p: RagdollLinkPart) {
+    jb.push_raw("{\"body\":")
+    jb.push_str(p.body)
+    jb.push_raw(",\"node\":")
+    jb.push_str(p.node)
+    jb.push_raw(",\"translation\":")
+    jb.push_f32_3(p.translation)
+    jb.push_raw(",\"rotation\":")
+    jb.push_f32_4(p.rotation)
+    jb.push_raw(",\"offset\":")
+    jb.push_f32_3(p.offset)
+    jb.push_raw(",\"nodeRotation\":")
+    jb.push_f32_4(p.node_rotation)
+    if p.body_region is .Some(reg) {
+        jb.push_raw(",\"region\":")
+        jb.push_str(reg.label())
+    }
+    if p.parent is .Some(pi) {
+        jb.push_raw(",\"parent\":")
+        jb.push_u64(pi)
+    }
+    if p.joint is .Some(jid) {
+        jb.push_raw(",\"joint\":")
+        jb.push_str(jid)
+    }
+    if p.inertia is .Some(x) {
+        jb.push_raw(",\"inertia\":")
+        jb.push_f32(x)
+    }
+    if p.rest_angle is .Some(x) {
+        jb.push_raw(",\"restAngle\":")
+        jb.push_f32(x)
+    }
+    if p.damping is .Some(x) {
+        jb.push_raw(",\"damping\":")
+        jb.push_f32(x)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_ragdoll_skins(mut jb: JsonBuf, skins: [str]) {
+    jb.push_raw("\"skins\":[")
+    for k in 0u64..skins.len() {
+        if k > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(skins[k])
+    }
+    jb.push_byte(93u8)
+}
+
+priv fn push_skin_drivers_json(mut jb: JsonBuf, group: RagdollSkinDrivers) {
+    jb.push_byte(123u8)
+    push_ragdoll_skins(mut jb, group.skins)
+    jb.push_raw(",\"parts\":[")
+    for j in 0u64..group.parts.len() {
+        let p: view RagdollSkinPart = group.parts[j]
+        if j > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"node\":")
+        jb.push_str(p.node)
+        jb.push_raw(",\"body\":")
+        jb.push_str(p.body)
+        jb.push_raw(",\"offset\":")
+        jb.push_f32_3(p.offset)
+        jb.push_raw(",\"nodeRotation\":")
+        jb.push_f32_4(p.node_rotation)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+}
+
+fn push_ragdoll_link_json(mut jb: JsonBuf, l: RagdollLink) {
+    jb.push_raw("{\"actor\":")
+    jb.push_str(l.actor)
+    if !l.skins.is_empty() {
+        jb.push_byte(44u8)
+        push_ragdoll_skins(mut jb, l.skins)
+    }
+    if !l.skin_drivers.is_empty() {
+        jb.push_raw(",\"skinDrivers\":[")
+        for i in 0u64..l.skin_drivers.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_skin_drivers_json(mut jb, l.skin_drivers[i])
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_raw(",\"parts\":[")
+    for i in 0u64..l.parts.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_ragdoll_link_part_json(mut jb, l.parts[i])
+    }
+    jb.push_raw("]}")
+}

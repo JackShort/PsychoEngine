@@ -1,0 +1,504 @@
+/// The same evaluation as the shader's, in plain code, as its reference.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU Reference Evaluator (Bit-Aligned With `SUBSTRATE_EVAL_WGSL`)
+// ---------------------------------------------------------------------------
+
+/// Surface, view, light & UV inputs for Substrate DAG evaluation.
+pub struct SubstrateEvalInput {
+    pub n: pe_math.Vec3
+    pub t: pe_math.Vec3
+    pub v: pe_math.Vec3
+    pub l: pe_math.Vec3
+    pub light_radiance: pe_math.Vec3
+    pub ambient_radiance: pe_math.Vec3
+    pub uv: pe_math.Vec2
+}
+
+/// Output of evaluating a Substrate slab or DAG node (`48 B`, `< 64 B`).
+@derive(Copy, Eq, Show)
+pub struct SubstrateEvalOutput {
+    pub bsdf: pe_math.Vec3
+    pub emissive: pe_math.Vec3
+    pub reflectance: pe_math.Vec3
+    pub radiance: pe_math.Vec3
+}
+
+pub fn SubstrateEvalOutput.zero() -> SubstrateEvalOutput {
+    SubstrateEvalOutput {
+        bsdf: pe_math.Vec3.zero()
+        emissive: pe_math.Vec3.zero()
+        reflectance: pe_math.Vec3.zero()
+        radiance: pe_math.Vec3.zero()
+    }
+}
+
+priv fn v3_mul(a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(a.x * b.x, a.y * b.y, a.z * b.z)
+}
+
+priv fn v3_add(a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+priv fn v3_mix(a: pe_math.Vec3, b: pe_math.Vec3, t: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+}
+
+priv fn v3_clamp01(v: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(sub_clamp01(v.x), sub_clamp01(v.y), sub_clamp01(v.z))
+}
+
+priv fn sub_fresnel_scalar_cpu(cos_t: f32, f0: f32) -> f32 {
+    let om = 1.0f32 - sub_clamp01(cos_t)
+    let om2 = om * om
+    f0 + (1.0f32 - f0) * (om2 * om2 * om)
+}
+
+priv fn sub_fresnel_rgb_cpu(cos_t: f32, f0: pe_math.Vec3) -> pe_math.Vec3 {
+    let om = 1.0f32 - sub_clamp01(cos_t)
+    let om2 = om * om
+    let p = om2 * om2 * om
+    pe_math.Vec3.new(f0.x + (1.0f32 - f0.x) * p, f0.y + (1.0f32 - f0.y) * p, f0.z + (1.0f32 - f0.z) * p)
+}
+
+priv fn sub_iso_ggx_ndf_cpu(ndh: f32, rough: f32) -> f32 {
+    let a = rough * rough
+    let a2 = a * a
+    let dn = ndh * ndh * (a2 - 1.0f32) + 1.0f32
+    a2 / pe_math.f32_max(SUBSTRATE_PI * dn * dn, 1.0e-5f32)
+}
+
+priv fn sub_iso_smith_vis_cpu(ndv: f32, ndl: f32, rough: f32) -> f32 {
+    let a = rough * rough
+    let a2 = a * a
+    let gv = ndl * std.f32.sqrt(a2 + (1.0f32 - a2) * ndv * ndv)
+    let gl = ndv * std.f32.sqrt(a2 + (1.0f32 - a2) * ndl * ndl)
+    0.5f32 / pe_math.f32_max(gv + gl, 1.0e-5f32)
+}
+
+priv fn sub_aniso_ggx_ndf_cpu(ndh: f32, tdh: f32, bdh: f32, rough: f32, aniso: f32) -> f32 {
+    let a = rough * rough
+    let aspect = std.f32.sqrt(1.0f32 - 0.9f32 * std.f32.abs(aniso))
+    let ax = pe_math.f32_max(0.0016f32, if aniso >= 0.0f32 { a / aspect } else { a * aspect })
+    let ay = pe_math.f32_max(0.0016f32, if aniso >= 0.0f32 { a * aspect } else { a / aspect })
+    let tx = tdh / ax
+    let ty = bdh / ay
+    let d = tx * tx + ty * ty + ndh * ndh
+    1.0f32 / pe_math.f32_max(SUBSTRATE_PI * ax * ay * d * d, 1.0e-5f32)
+}
+
+priv fn sub_aniso_smith_vis_cpu(
+    ndv: f32, ndl: f32,
+    tdv: f32, bdv: f32,
+    tdl: f32, bdl: f32,
+    rough: f32, aniso: f32,
+) -> f32 {
+    let a = rough * rough
+    let aspect = std.f32.sqrt(1.0f32 - 0.9f32 * std.f32.abs(aniso))
+    let ax = pe_math.f32_max(0.0016f32, if aniso >= 0.0f32 { a / aspect } else { a * aspect })
+    let ay = pe_math.f32_max(0.0016f32, if aniso >= 0.0f32 { a * aspect } else { a / aspect })
+    let lv = ndl * std.f32.sqrt((ax * tdv) * (ax * tdv) + (ay * bdv) * (ay * bdv) + ndv * ndv)
+    let ll = ndv * std.f32.sqrt((ax * tdl) * (ax * tdl) + (ay * bdl) * (ay * bdl) + ndl * ndl)
+    0.5f32 / pe_math.f32_max(lv + ll, 1.0e-5f32)
+}
+
+priv fn sub_smoothstep_cpu(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = sub_clamp01((x - e0) / pe_math.f32_max(e1 - e0, 1.0e-6f32))
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Analytical Beer-Lambert vertical layering transmittance `exp(-thickness_m / (mfp_rgb * max(ndv, 0.05)))`.
+@deterministic
+pub fn eval_vertical_layer_transmittance(thickness_m: f32, mfp_rgb: pe_math.Vec3, ndv: f32) -> pe_math.Vec3 {
+    if thickness_m <= 0.0f32 { return pe_math.Vec3.one() }
+    let c = pe_math.f32_max(ndv, 0.05f32)
+    pe_math.Vec3.new(
+        std.f32.exp(-thickness_m / (pe_math.f32_max(mfp_rgb.x, 1.0e-5f32) * c)),
+        std.f32.exp(-thickness_m / (pe_math.f32_max(mfp_rgb.y, 1.0e-5f32) * c)),
+        std.f32.exp(-thickness_m / (pe_math.f32_max(mfp_rgb.z, 1.0e-5f32) * c)),
+    )
+}
+
+/// Evaluates one compiled leaf `SubstrateSlabGpu` on CPU (exact analytical mirror of `SUBSTRATE_EVAL_WGSL`).
+@deterministic
+pub fn eval_substrate_slab_cpu(slab: SubstrateSlabGpu, inp: SubstrateEvalInput) -> SubstrateEvalOutput {
+    let sa = std.simd.f32x4.to_array(slab.a)
+    let sb = std.simd.f32x4.to_array(slab.b)
+    let sc = std.simd.f32x4.to_array(slab.c)
+    let sm = std.simd.u32x4.to_array(slab.info)
+    let kind = sm[0u64]
+
+    if kind == 8u32 {
+        // Emissive
+        let em = pe_math.Vec3.new(pe_math.f32_max(sa[0u64], 0.0f32), pe_math.f32_max(sa[1u64], 0.0f32), pe_math.f32_max(sa[2u64], 0.0f32))
+        return SubstrateEvalOutput { bsdf: pe_math.Vec3.zero(), emissive: em, reflectance: pe_math.Vec3.zero(), radiance: em }
+    }
+
+    let n = inp.n.normalize()
+    let t_raw = inp.t.sub(n.scale(inp.t.dot(n)))
+    let t = if t_raw.length() > 1.0e-5f32 { t_raw.normalize() } else { pe_math.Vec3.unit_x() }
+    let bt = n.cross(t)
+    let v = inp.v.normalize()
+    let l = inp.l.normalize()
+    let ndv = pe_math.f32_clamp(n.dot(v), 0.001f32, 1.0f32)
+    let ndl = pe_math.f32_max(n.dot(l), 0.0f32)
+    let h_raw = v3_add(v, l)
+    let h = if h_raw.length() > 1.0e-5f32 { h_raw.normalize() } else { n }
+    let ndh = sub_clamp01(n.dot(h))
+    let vdh = sub_clamp01(v.dot(h))
+
+    let bsdf = pe_math.Vec3.zero()
+    let refl = pe_math.Vec3.zero()
+
+    if kind == 0u32 {
+        // Standard (isotropic or anisotropic multiscatter GGX)
+        let albedo = pe_math.Vec3.new(sa[0u64], sa[1u64], sa[2u64])
+        let rough = pe_math.f32_clamp(sa[3u64], 0.04f32, 1.0f32)
+        let f0_diel = pe_math.Vec3.new(sb[0u64], sb[1u64], sb[2u64])
+        let metallic = sub_clamp01(sb[3u64])
+        let aniso = pe_math.f32_clamp(sc[0u64], -0.99f32, 0.99f32)
+        let ms_w = sub_clamp01(sc[1u64])
+        let f0 = v3_mix(f0_diel, albedo, metallic)
+        let diel = 1.0f32 - metallic
+        let diff_alb = pe_math.Vec3.new(
+            pe_math.f32_min(albedo.x * diel, 1.0f32 - f0_diel.x),
+            pe_math.f32_min(albedo.y * diel, 1.0f32 - f0_diel.y),
+            pe_math.f32_min(albedo.z * diel, 1.0f32 - f0_diel.z),
+        )
+        let f = sub_fresnel_rgb_cpu(vdh, f0)
+        let ess = ggx_directional_albedo_ess(ndv, rough)
+        let ms = v3_mix(pe_math.Vec3.one(), turquin_multiscatter_gain(f0, ess), ms_w)
+        let dv = if std.f32.abs(aniso) > 1.0e-4f32 {
+            sub_aniso_ggx_ndf_cpu(ndh, t.dot(h), bt.dot(h), rough, aniso)
+                * sub_aniso_smith_vis_cpu(ndv, ndl, t.dot(v), bt.dot(v), t.dot(l), bt.dot(l), rough, aniso)
+        } else {
+            sub_iso_ggx_ndf_cpu(ndh, rough) * sub_iso_smith_vis_cpu(ndv, ndl, rough)
+        }
+        let spec = v3_mul(f, ms).scale(dv)
+        let kd = pe_math.Vec3.new(1.0f32 - f.x, 1.0f32 - f.y, 1.0f32 - f.z)
+        let diff = v3_mul(kd, diff_alb).scale(SUBSTRATE_INV_PI)
+        let direct = v3_mul(v3_add(diff, spec), inp.light_radiance).scale(ndl)
+        let f_env = sub_fresnel_rgb_cpu(ndv, f0)
+        let env_spec_w = pe_math.Vec3.new(
+            pe_math.f32_min(1.0f32, ess * ms.x),
+            pe_math.f32_min(1.0f32, ess * ms.y),
+            pe_math.f32_min(1.0f32, ess * ms.z),
+        )
+        let amb_diff = v3_mul(diff_alb, pe_math.Vec3.new(1.0f32 - f_env.x, 1.0f32 - f_env.y, 1.0f32 - f_env.z))
+        let amb = v3_mul(inp.ambient_radiance, v3_add(amb_diff, v3_mul(f_env, env_spec_w)))
+        bsdf = v3_add(direct, amb)
+        refl = v3_clamp01(f_env)
+    } else if kind == 1u32 {
+        // ClearCoat
+        let tint = pe_math.Vec3.new(sa[0u64], sa[1u64], sa[2u64])
+        let rough = pe_math.f32_clamp(sa[3u64], 0.04f32, 1.0f32)
+        let f0c = sb[1u64]
+        let w = sub_clamp01(sb[2u64])
+        let fc = sub_fresnel_scalar_cpu(vdh, f0c) * w
+        let ess = ggx_directional_albedo_ess(ndv, rough)
+        let ms = turquin_multiscatter_gain(pe_math.Vec3.new(f0c, f0c, f0c), ess).x
+        let dv = sub_iso_ggx_ndf_cpu(ndh, rough) * sub_iso_smith_vis_cpu(ndv, ndl, rough)
+        let spec_s = dv * fc * ms
+        let direct = inp.light_radiance.scale(spec_s * ndl)
+        let f_env = sub_fresnel_scalar_cpu(ndv, f0c) * w
+        let amb = inp.ambient_radiance.scale(f_env * pe_math.f32_min(1.0f32, ess * ms))
+        bsdf = v3_add(direct, amb)
+        // Interface transmittance = (1 - F_env) * (1 - w + w * tint), so refl = 1 - transmittance
+        let t_base = sub_clamp01(1.0f32 - f_env)
+        let tr = t_base * (1.0f32 - w + w * tint.x)
+        let tg = t_base * (1.0f32 - w + w * tint.y)
+        let tb = t_base * (1.0f32 - w + w * tint.z)
+        refl = pe_math.Vec3.new(sub_clamp01(1.0f32 - tr), sub_clamp01(1.0f32 - tg), sub_clamp01(1.0f32 - tb))
+    } else if kind == 2u32 {
+        // Fuzz (Charlie microcylinder sheen)
+        let col = pe_math.Vec3.new(sa[0u64], sa[1u64], sa[2u64])
+        let rough = pe_math.f32_clamp(sa[3u64], 0.04f32, 1.0f32)
+        let w = sub_clamp01(sb[0u64])
+        let inv_r = 1.0f32 / rough
+        let sin2h = pe_math.f32_max(1.0f32 - ndh * ndh, 0.0078125f32)
+        let d_charlie = (2.0f32 + inv_r) * std.f32.pow(sin2h, 0.5f32 * inv_r) * (0.5f32 * SUBSTRATE_INV_PI)
+        let vis_s = 1.0f32 / pe_math.f32_max(4.0f32 * (ndl + ndv - ndl * ndv), 0.05f32)
+        let direct = v3_mul(col, inp.light_radiance).scale(w * d_charlie * vis_s * ndl)
+        let omv = 1.0f32 - ndv
+        let e_sheen = w * (0.2f32 + 0.5f32 * omv * omv) * rough
+        let amb = v3_mul(inp.ambient_radiance, col).scale(e_sheen)
+        bsdf = v3_add(direct, amb)
+        refl = pe_math.Vec3.new(
+            pe_math.f32_min(col.x * e_sheen, 0.95f32),
+            pe_math.f32_min(col.y * e_sheen, 0.95f32),
+            pe_math.f32_min(col.z * e_sheen, 0.95f32),
+        )
+    } else if kind == 3u32 {
+        // Subsurface (Burley normalized diffusion wrap + phase g + dielectric GGX)
+        let albedo = pe_math.Vec3.new(sa[0u64], sa[1u64], sa[2u64])
+        let rough = pe_math.f32_clamp(sa[3u64], 0.04f32, 1.0f32)
+        let mfp = pe_math.Vec3.new(sb[0u64], sb[1u64], sb[2u64])
+        let phase_g = pe_math.f32_clamp(sb[3u64], -0.9f32, 0.9f32)
+        let f0d = sc[0u64]
+        let raw_ndl = n.dot(l)
+        let back_ndl = pe_math.f32_max(-raw_ndl, 0.0f32)
+        let phase_w = pe_math.f32_clamp(0.5f32 + 0.5f32 * phase_g, 0.05f32, 1.0f32) * 0.35f32
+        let dr = sub_clamp01(mfp.x * 25.0f32)
+        let dg = sub_clamp01(mfp.y * 25.0f32)
+        let db = sub_clamp01(mfp.z * 25.0f32)
+        let wr = sub_clamp01((raw_ndl + dr) / ((1.0f32 + dr) * (1.0f32 + dr))) + back_ndl * dr * phase_w
+        let wg = sub_clamp01((raw_ndl + dg) / ((1.0f32 + dg) * (1.0f32 + dg))) + back_ndl * dg * phase_w
+        let wb = sub_clamp01((raw_ndl + db) / ((1.0f32 + db) * (1.0f32 + db))) + back_ndl * db * phase_w
+        let f0v = pe_math.Vec3.new(f0d, f0d, f0d)
+        let f = sub_fresnel_rgb_cpu(vdh, f0v)
+        let f_env = sub_fresnel_rgb_cpu(ndv, f0v)
+        let ess = ggx_directional_albedo_ess(ndv, rough)
+        let ms = turquin_multiscatter_gain(f0v, ess)
+        let dv = sub_iso_ggx_ndf_cpu(ndh, rough) * sub_iso_smith_vis_cpu(ndv, ndl, rough)
+        let spec = v3_mul(f, ms).scale(dv * ndl)
+        let diff = pe_math.Vec3.new(
+            albedo.x * (1.0f32 - f_env.x) * SUBSTRATE_INV_PI * wr,
+            albedo.y * (1.0f32 - f_env.y) * SUBSTRATE_INV_PI * wg,
+            albedo.z * (1.0f32 - f_env.z) * SUBSTRATE_INV_PI * wb,
+        )
+        let direct = v3_mul(v3_add(diff, spec), inp.light_radiance)
+        let amb_diff = v3_mul(albedo, pe_math.Vec3.new(1.0f32 - f_env.x, 1.0f32 - f_env.y, 1.0f32 - f_env.z))
+        let amb = v3_mul(inp.ambient_radiance, v3_add(amb_diff, f_env.scale(ess)))
+        bsdf = v3_add(direct, amb)
+        refl = v3_clamp01(f_env)
+    } else if kind == 4u32 {
+        // ThinFilm (Belcour-Barla 2017 spectral iridescence + multiscatter GGX)
+        let albedo = pe_math.Vec3.new(sa[0u64], sa[1u64], sa[2u64])
+        let rough = pe_math.f32_clamp(sa[3u64], 0.04f32, 1.0f32)
+        let base_f0 = pe_math.Vec3.new(sb[0u64], sb[1u64], sb[2u64])
+        let film_ior = pe_math.f32_clamp(sb[3u64], 1.0f32, 2.5f32)
+        let thick_nm = pe_math.f32_clamp(sc[0u64], 0.0f32, 1200.0f32)
+        let fac = sub_clamp01(sc[1u64])
+        let out_ior = pe_math.f32_clamp(sc[2u64], 1.0f32, 2.0f32)
+        let metallic = sub_clamp01(sc[3u64])
+        let f0_eff = v3_mix(base_f0, albedo, metallic)
+        let f_base = sub_fresnel_rgb_cpu(vdh, f0_eff)
+        let f_irid = eval_iridescence_cpu(out_ior, film_ior, vdh, thick_nm, f0_eff)
+        let f = v3_mix(f_base, f_irid, fac)
+        let ess = ggx_directional_albedo_ess(ndv, rough)
+        let ms = turquin_multiscatter_gain(f, ess)
+        let dv = sub_iso_ggx_ndf_cpu(ndh, rough) * sub_iso_smith_vis_cpu(ndv, ndl, rough)
+        let spec = v3_mul(f, ms).scale(dv)
+        let diel = 1.0f32 - metallic
+        let diff_alb = pe_math.Vec3.new(
+            pe_math.f32_min(albedo.x * diel, 1.0f32 - base_f0.x),
+            pe_math.f32_min(albedo.y * diel, 1.0f32 - base_f0.y),
+            pe_math.f32_min(albedo.z * diel, 1.0f32 - base_f0.z),
+        )
+        let diff = v3_mul(pe_math.Vec3.new(1.0f32 - f.x, 1.0f32 - f.y, 1.0f32 - f.z), diff_alb).scale(SUBSTRATE_INV_PI)
+        let direct = v3_mul(v3_add(diff, spec), inp.light_radiance).scale(ndl)
+        let f_env = v3_mix(
+            sub_fresnel_rgb_cpu(ndv, f0_eff),
+            eval_iridescence_cpu(out_ior, film_ior, ndv, thick_nm, f0_eff),
+            fac,
+        )
+        let env_w = pe_math.Vec3.new(
+            pe_math.f32_min(1.0f32, ess * ms.x),
+            pe_math.f32_min(1.0f32, ess * ms.y),
+            pe_math.f32_min(1.0f32, ess * ms.z),
+        )
+        let amb_diff = v3_mul(diff_alb, pe_math.Vec3.new(1.0f32 - f_env.x, 1.0f32 - f_env.y, 1.0f32 - f_env.z))
+        let amb = v3_mul(inp.ambient_radiance, v3_add(amb_diff, v3_mul(f_env, env_w)))
+        bsdf = v3_add(direct, amb)
+        refl = v3_clamp01(f_env)
+    } else if kind == 5u32 {
+        // Translucent (Fresnel reflection + Beer-Lambert volume absorption transmission)
+        let trans = pe_math.Vec3.new(sa[0u64], sa[1u64], sa[2u64])
+        let rough = pe_math.f32_clamp(sa[3u64], 0.04f32, 1.0f32)
+        let sigma_a = pe_math.Vec3.new(sb[0u64], sb[1u64], sb[2u64])
+        let thick = pe_math.f32_max(sc[0u64], 0.0f32)
+        let f0t = sc[1u64]
+        let f = sub_fresnel_scalar_cpu(vdh, f0t)
+        let f_env = sub_fresnel_scalar_cpu(ndv, f0t)
+        let dv = sub_iso_ggx_ndf_cpu(ndh, rough) * sub_iso_smith_vis_cpu(ndv, ndl, rough)
+        let spec = inp.light_radiance.scale(dv * f * ndl)
+        let inv_c = 1.0f32 / pe_math.f32_max(ndv, 0.05f32)
+        let t_col = pe_math.Vec3.new(
+            trans.x * (1.0f32 - f_env) * std.f32.exp(-sigma_a.x * thick * inv_c),
+            trans.y * (1.0f32 - f_env) * std.f32.exp(-sigma_a.y * thick * inv_c),
+            trans.z * (1.0f32 - f_env) * std.f32.exp(-sigma_a.z * thick * inv_c),
+        )
+        let bt_dir = v3_add(v.scale(-1.0f32), n.scale(0.25f32)).normalize()
+        let cos_bt = pe_math.f32_max(l.dot(bt_dir), 0.0f32)
+        let lobe_exp = pe_math.f32_max(1.0f32, 16.0f32 * (1.0f32 - rough))
+        let trans_lobe = v3_mul(t_col, inp.light_radiance).scale(std.f32.pow(cos_bt, lobe_exp) * SUBSTRATE_INV_PI)
+        let amb = v3_mul(inp.ambient_radiance, pe_math.Vec3.new(f_env + t_col.x * 0.5f32, f_env + t_col.y * 0.5f32, f_env + t_col.z * 0.5f32))
+        bsdf = v3_add(v3_add(spec, trans_lobe), amb)
+        refl = pe_math.Vec3.new(sub_clamp01(1.0f32 - t_col.x), sub_clamp01(1.0f32 - t_col.y), sub_clamp01(1.0f32 - t_col.z))
+    } else if kind == 6u32 {
+        // Hair (Marschner R + TT + TRT analytical fiber lobes)
+        let tint = pe_math.Vec3.new(sa[0u64], sa[1u64], sa[2u64])
+        let rough = pe_math.f32_clamp(sa[3u64], 0.06f32, 1.0f32)
+        let mel = sub_clamp01(sb[0u64])
+        let red = sub_clamp01(sb[1u64])
+        let az_r = pe_math.f32_clamp(sb[2u64], 0.06f32, 1.0f32)
+        let cut = sb[3u64]
+        let eu = mel * (1.0f32 - 0.5f32 * red)
+        let pheo = mel * red
+        let sig = pe_math.Vec3.new(
+            eu * 0.419f32 + pheo * 0.187f32,
+            eu * 0.697f32 + pheo * 0.400f32,
+            eu * 1.370f32 + pheo * 1.050f32,
+        )
+        let sin_i = pe_math.f32_clamp(t.dot(l), -0.999f32, 0.999f32)
+        let sin_o = pe_math.f32_clamp(t.dot(v), -0.999f32, 0.999f32)
+        let th_i = std.f32.asin(sin_i)
+        let th_o = std.f32.asin(sin_o)
+        let th_h = 0.5f32 * (th_i + th_o)
+        let cos_d = pe_math.f32_max(std.f32.cos(0.5f32 * (th_o - th_i)), 0.05f32)
+        let bm = pe_math.f32_max(0.04f32, rough * rough)
+        let bn = pe_math.f32_max(0.04f32, az_r * az_r)
+        let inv_s2pi = 0.39894228f32
+        let dr_m = th_h - cut
+        let dtt_m = th_h + 0.5f32 * cut
+        let dtrt_m = th_h + 1.5f32 * cut
+        let m_r = std.f32.exp(-(dr_m * dr_m) / (2.0f32 * bm * bm)) * (inv_s2pi / bm)
+        let m_tt = std.f32.exp(-(dtt_m * dtt_m) / (0.5f32 * bm * bm)) * (inv_s2pi / (0.5f32 * bm))
+        let m_trt = std.f32.exp(-(dtrt_m * dtrt_m) / (8.0f32 * bm * bm)) * (inv_s2pi / (2.0f32 * bm))
+        let fh = sub_fresnel_scalar_cpu(cos_d, 0.0465f32)
+        let lp = l.sub(t.scale(sin_i))
+        let vp = v.sub(t.scale(sin_o))
+        let lp_n = if lp.length() > 1.0e-5f32 { lp.normalize() } else { n }
+        let vp_n = if vp.length() > 1.0e-5f32 { vp.normalize() } else { n }
+        let cphi = pe_math.f32_clamp(lp_n.dot(vp_n), -1.0f32, 1.0f32)
+        let a_tt = pe_math.Vec3.new(
+            std.f32.exp(-sig.x * 2.0f32 / cos_d),
+            std.f32.exp(-sig.y * 2.0f32 / cos_d),
+            std.f32.exp(-sig.z * 2.0f32 / cos_d),
+        )
+        let a_trt = pe_math.Vec3.new(a_tt.x * a_tt.x, a_tt.y * a_tt.y, a_tt.z * a_tt.z)
+        let n_r = 0.25f32 * std.f32.sqrt(pe_math.f32_max(0.0f32, 0.5f32 * (1.0f32 + cphi)))
+        let p_tt = pe_math.f32_max(0.0f32, 1.0f32 + cphi)
+        let n_tt = std.f32.exp(-(p_tt * p_tt) / (2.0f32 * bn)) * 0.35f32
+        let n_trt = 0.17f32 + 0.25f32 * pe_math.f32_max(0.0f32, cphi)
+        let omf = 1.0f32 - fh
+        let omf2 = omf * omf
+        let lr_term = pe_math.Vec3.new(fh * m_r * n_r, fh * m_r * n_r, fh * m_r * n_r)
+        let tt_term = a_tt.scale(omf2 * m_tt * n_tt)
+        let trt_term = a_trt.scale(fh * omf2 * m_trt * n_trt)
+        let h_brdf = v3_mul(v3_add(v3_add(lr_term, tt_term), trt_term), tint).scale(0.35f32)
+        let direct = v3_mul(h_brdf, inp.light_radiance).scale(pe_math.f32_max(ndl, 0.15f32))
+        let amb_t = pe_math.Vec3.new(
+            std.f32.exp(-sig.x * 0.8f32),
+            std.f32.exp(-sig.y * 0.8f32),
+            std.f32.exp(-sig.z * 0.8f32),
+        )
+        let amb = v3_mul(inp.ambient_radiance, v3_mul(tint, amb_t)).scale(0.5f32)
+        bsdf = v3_add(direct, amb)
+        refl = v3_clamp01(pe_math.Vec3.new(fh + amb_t.x * 0.3f32, fh + amb_t.y * 0.3f32, fh + amb_t.z * 0.3f32))
+    } else if kind == 7u32 {
+        // Eye (cornea GGX + recessed iris + limbus darkening + sclera)
+        let iris_col = pe_math.Vec3.new(sa[0u64], sa[1u64], sa[2u64])
+        let c_rough = pe_math.f32_clamp(sa[3u64], 0.02f32, 1.0f32)
+        let sclera = pe_math.Vec3.new(sb[0u64], sb[1u64], sb[2u64])
+        let c_ior = pe_math.f32_clamp(sb[3u64], 1.1f32, 2.0f32)
+        let irad = sc[0u64]
+        let limb_w = sc[2u64]
+        let du = inp.uv.x - 0.5f32
+        let dv_uv = inp.uv.y - 0.5f32
+        let r_uv = std.f32.sqrt(du * du + dv_uv * dv_uv)
+        let iris_mask = 1.0f32 - sub_smoothstep_cpu(irad * 0.88f32, irad * 1.05f32, r_uv)
+        let ld = (r_uv - irad * 0.92f32) / pe_math.f32_max(irad * 0.14f32, 0.01f32)
+        let limbus = 1.0f32 - limb_w * std.f32.exp(-(ld * ld))
+        let base_col = v3_mix(sclera, iris_col.scale(limbus), iris_mask)
+        let k = (c_ior - 1.0f32) / (c_ior + 1.0f32)
+        let f0c = k * k
+        let fc = sub_fresnel_scalar_cpu(vdh, f0c)
+        let fc_env = sub_fresnel_scalar_cpu(ndv, f0c)
+        let dv = sub_iso_ggx_ndf_cpu(ndh, c_rough) * sub_iso_smith_vis_cpu(ndv, ndl, c_rough)
+        let spec = pe_math.Vec3.new(dv * fc, dv * fc, dv * fc)
+        let diff = base_col.scale((1.0f32 - fc) * SUBSTRATE_INV_PI)
+        let direct = v3_mul(v3_add(diff, spec), inp.light_radiance).scale(ndl)
+        let amb = v3_mul(inp.ambient_radiance, v3_add(base_col.scale(1.0f32 - fc_env), pe_math.Vec3.new(fc_env, fc_env, fc_env)))
+        bsdf = v3_add(direct, amb)
+        refl = pe_math.Vec3.new(fc_env, fc_env, fc_env)
+    }
+
+    SubstrateEvalOutput { bsdf, emissive: pe_math.Vec3.zero(), reflectance: refl, radiance: bsdf }
+}
+
+/// Evaluates an arbitrary compiled `SubstrateMaterialGpu` DAG on CPU in topological SSA bytecode order.
+/// Matches `SUBSTRATE_EVAL_WGSL::eval_substrate_dag` analytically within `< 1e-4`.
+@deterministic
+pub fn eval_substrate_material_cpu(mat: SubstrateMaterialGpu, inp: SubstrateEvalInput) -> SubstrateEvalOutput {
+    let hdr = std.simd.u32x4.to_array(mat.header)
+    let inst_count = std.num.min(hdr[1u64], SUBSTRATE_MAX_NODES)
+    let root_reg = hdr[3u64] & 255u32
+    if inst_count == 0u32 { return SubstrateEvalOutput.zero() }
+
+    let n = inp.n.normalize()
+    let v = inp.v.normalize()
+    let ndv = pe_math.f32_clamp(n.dot(v), 0.001f32, 1.0f32)
+
+    let reg_bsdf = [pe_math.Vec3.zero(); 16]
+    let reg_emit = [pe_math.Vec3.zero(); 16]
+    let reg_refl = [pe_math.Vec3.zero(); 16]
+
+    for pc in 0u32..inst_count {
+        let pcu = pc.to_u64()
+        let op = std.simd.u32x4.to_array(mat.inst_ops[pcu])
+        let pr = std.simd.f32x4.to_array(mat.inst_params[pcu])
+        let code = op[0u64]
+        let a0 = op[1u64]
+        let a1 = op[2u64]
+
+        if code == SUBSTRATE_OP_LEAF {
+            let s_idx = std.num.min(a0, SUBSTRATE_MAX_SLABS - 1u32).to_u64()
+            let r = eval_substrate_slab_cpu(mat.slabs[s_idx], inp)
+            reg_bsdf[pcu] = r.bsdf
+            reg_emit[pcu] = r.emissive
+            reg_refl[pcu] = r.reflectance
+        } else if code == SUBSTRATE_OP_VERTICAL_LAYER {
+            let rt = std.num.min(a0, SUBSTRATE_MAX_NODES - 1u32).to_u64()
+            let rb = std.num.min(a1, SUBSTRATE_MAX_NODES - 1u32).to_u64()
+            let mfp = pe_math.Vec3.new(pr[0u64], pr[1u64], pr[2u64])
+            let thick = pr[3u64]
+            let t_beer = eval_vertical_layer_transmittance(thick, mfp, ndv)
+            let r_top = reg_refl[rt]
+            let atten = pe_math.Vec3.new(
+                sub_clamp01(1.0f32 - r_top.x) * t_beer.x,
+                sub_clamp01(1.0f32 - r_top.y) * t_beer.y,
+                sub_clamp01(1.0f32 - r_top.z) * t_beer.z,
+            )
+            reg_bsdf[pcu] = v3_add(reg_bsdf[rt], v3_mul(atten, reg_bsdf[rb]))
+            reg_emit[pcu] = v3_add(reg_emit[rt], v3_mul(atten, reg_emit[rb]))
+            reg_refl[pcu] = v3_clamp01(v3_add(r_top, v3_mul(atten, reg_refl[rb])))
+        } else if code == SUBSTRATE_OP_HORIZONTAL_MIX {
+            let ra = std.num.min(a0, SUBSTRATE_MAX_NODES - 1u32).to_u64()
+            let rb = std.num.min(a1, SUBSTRATE_MAX_NODES - 1u32).to_u64()
+            let w = sub_clamp01(pr[0u64])
+            reg_bsdf[pcu] = v3_mix(reg_bsdf[ra], reg_bsdf[rb], w)
+            reg_emit[pcu] = v3_mix(reg_emit[ra], reg_emit[rb], w)
+            reg_refl[pcu] = v3_mix(reg_refl[ra], reg_refl[rb], w)
+        } else if code == SUBSTRATE_OP_WEIGHT {
+            let rc = std.num.min(a0, SUBSTRATE_MAX_NODES - 1u32).to_u64()
+            let f = pe_math.Vec3.new(sub_clamp01(pr[0u64]), sub_clamp01(pr[1u64]), sub_clamp01(pr[2u64]))
+            reg_bsdf[pcu] = v3_mul(f, reg_bsdf[rc])
+            reg_emit[pcu] = v3_mul(f, reg_emit[rc])
+            reg_refl[pcu] = v3_mul(f, reg_refl[rc])
+        } else if code == SUBSTRATE_OP_ADD {
+            let ra = std.num.min(a0, SUBSTRATE_MAX_NODES - 1u32).to_u64()
+            let rb = std.num.min(a1, SUBSTRATE_MAX_NODES - 1u32).to_u64()
+            let r_sum = v3_add(reg_refl[ra], reg_refl[rb])
+            let sx = if r_sum.x > 1.0f32 { 1.0f32 / r_sum.x } else { 1.0f32 }
+            let sy = if r_sum.y > 1.0f32 { 1.0f32 / r_sum.y } else { 1.0f32 }
+            let sz = if r_sum.z > 1.0f32 { 1.0f32 / r_sum.z } else { 1.0f32 }
+            let sc_v = pe_math.Vec3.new(sx, sy, sz)
+            reg_bsdf[pcu] = v3_mul(v3_add(reg_bsdf[ra], reg_bsdf[rb]), sc_v)
+            reg_emit[pcu] = v3_add(reg_emit[ra], reg_emit[rb])
+            reg_refl[pcu] = v3_clamp01(r_sum)
+        } else {
+            reg_bsdf[pcu] = pe_math.Vec3.zero()
+            reg_emit[pcu] = pe_math.Vec3.zero()
+            reg_refl[pcu] = pe_math.Vec3.zero()
+        }
+    }
+
+    let r_idx = std.num.min(root_reg, inst_count - 1u32).to_u64()
+    let bsdf = reg_bsdf[r_idx]
+    let emissive = reg_emit[r_idx]
+    let reflectance = reg_refl[r_idx]
+    SubstrateEvalOutput { bsdf, emissive, reflectance, radiance: v3_add(bsdf, emissive) }
+}

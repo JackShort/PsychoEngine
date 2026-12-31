@@ -1,0 +1,425 @@
+/// Which lamp shadows are drawn anew in a frame, what the shaders read, and the reports.
+namespace pe_render
+
+@derive(Copy)
+priv struct LampTurn {
+    at: u64
+    /// It waits for other detail alone.
+    detail: bool
+    changed: bool
+    /// Frames it has waited once that is for long, else 0.
+    late: u64
+    step: f32
+    drawn: u64
+}
+
+priv struct LampTurns {
+    due: Vec<LampTurn>
+    /// How many draws are left for faces with nothing to show.
+    empty: u64
+    /// Faces whose other tile is drawn with what those leave.
+    grown: Vec<u64>
+    /// How many faces are left that wait for a change or for detail.
+    later: u64
+}
+
+/// The faces whose turn it is to draw their still casters among those that
+/// show older depth, and whether they wait for other detail alone. They get
+/// the static draws left over by faces that have nothing to show, so no
+/// change around a lamp ever costs it its shadow.
+///
+/// A shadow steps farther the longer it waits and the closer it is, and the
+/// face that may take the largest step on screen goes first, faces around
+/// which a caster has changed before those where casters only sway. The
+/// importance says nothing of that: it favours the faces that light what the
+/// camera looks at, and all faces of a lamp step alike. Faces whose clustered
+/// casters have other detail by now follow, those with the oldest depth
+/// first. Of all that casters did not change, one that has waited for long
+/// goes ahead.
+priv fn LampPlan.turns(p: LampPlan, requested: u64) -> LampTurns {
+    // The faces of one round share a cut.
+    let round = p.detail.rests || p.generation >= p.refreshed_at + LAMP_ROUND
+    let empty = 0u64
+    let grown: Vec<u64> = []
+    let due: Vec<LampTurn> = []
+    let left = LAMP_VIEWS
+    for i in 0u64..requested {
+        let e = p.entries[i]
+        let .Some(tile) = e.tile else { continue }
+        if left == 0u64 { break }
+        left -= 1u64
+        let now = e.wanted(tile)
+        let wait = p.generation - e.exact
+        let rank = LampTurn {
+            at: i, detail: false, changed: true
+            late: if wait >= LAMP_LATE { wait } else { 0u64 }
+            step: wait.to_f32() * e.scale
+            drawn: e.look.drawn
+        }
+        match e.kept(now, p.cache, p.hold) {
+            .None => if e.shows(now, p.hold) { due.push(rank) } else { empty += 1u64 }
+            .Some(k) => {
+                if k != now {
+                    rank.changed = k.group != now.group || k.clip != now.clip
+                    due.push(rank)
+                } else if e.next is .Some(_) {
+                    grown.push(i)
+                } else if round && e.cut {
+                    let gap = pe_math.f32_max(e.origin.distance(p.look.eye) - e.range, 0.0f32)
+                    if e.look.outdated(p.look, p.detail.rests, gap) {
+                        let wait = p.generation - e.look.drawn
+                        due.push(LampTurn {
+                            at: i, detail: true, changed: false
+                            late: if wait >= LAMP_LONG { wait } else { 0u64 }
+                            step: 0.0f32
+                            drawn: e.look.drawn
+                        })
+                    }
+                }
+            }
+        }
+    }
+    due.sort_by { a, b => {
+        if a.changed != b.changed { if a.changed { .Less } else { .Greater } }
+        else if a.late != b.late { b.late.cmp(a.late) }
+        else if a.step != b.step { b.step.cmp(a.step) }
+        else { a.drawn.cmp(b.drawn) }
+    } }
+    let take = std.num.min(less_or_zero(p.budget.statics, empty), due.len())
+    let later = 0u64
+    for i in take..due.len() {
+        if due[i].detail || due[i].changed { later += 1u64 }
+    }
+    due.truncate(take)
+    let bare = std.num.min(empty, p.budget.empty - take)
+    let change = std.num.min(grown.len(), p.budget.empty - take - bare)
+    later += grown.len() - change
+    grown.truncate(change)
+    LampTurns { empty: bare, grown, due, later }
+}
+
+@derive(Copy)
+priv struct LampMover { at: u64, bare: bool, step: f32 }
+
+/// The faces that draw their moving casters over the depth they have. First
+/// those that can show nothing meanwhile, then those whose casters got
+/// farthest on screen since. A lamp nearby follows in every frame, and one
+/// far away, whose shadow is small, takes a new picture every few frames.
+/// What casters changed without a move, such as one of them being gone,
+/// weighs more the longer it waits.
+///
+/// `drawn` faces draw everything in this frame. Also says how many are left.
+priv fn LampPlan.movers(p: LampPlan, requested: u64, drawn: u64, turns: [bool]) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = []
+    if !p.cache { return (out, 0u64) }
+    let due: Vec<LampMover> = []
+    let left = LAMP_VIEWS
+    for i in 0u64..requested {
+        let e = p.entries[i]
+        let .Some(tile) = e.tile else { continue }
+        if left == 0u64 { break }
+        left -= 1u64
+        let now = e.wanted(tile)
+        let .Some(kept) = e.kept(now, true, p.hold) else { continue }
+        let same = e.shown == Option.Some(kept)
+        if (e.actors == e.shown_actors && same) || turns[i] { continue }
+        let shows = e.shows(now, p.hold)
+        let wait = (p.generation - e.composed).to_f32() / LAMP_LATE.to_f32()
+        let step = pe_math.f32_max(e.drift, LAMP_STEP * wait)
+        if !shows || !same || e.actors == 0u64 || step >= LAMP_STEP { due.push(LampMover { at: i, bare: !shows, step }) }
+    }
+    due.sort_by { a, b => {
+        if a.bare != b.bare { if a.bare { .Less } else { .Greater } } else { b.step.cmp(a.step) }
+    } }
+    let take = std.num.min(less_or_zero(p.budget.composed, drawn), due.len())
+    for i in 0u64..take { out.push(due[i].at) }
+    (out, due.len() - take)
+}
+
+/// Choose this frame's draws within the budget and fill the book.
+fn LampPlan.schedule(mut p: LampPlan) {
+    let count = p.seen_now()
+    for i in 0u64..count {
+        if p.entries[i].actors != 0u64 && p.entries[i].tile is .Some(_) { p.cache = true }
+    }
+    let turns = p.turns(count)
+    let turn = Vec.filled<bool>(count, false)
+    let moves = Vec.filled<bool>(count, false)
+    let detail = Vec.filled<bool>(count, false)
+    for t in turns.due {
+        turn[t.at] = true
+        detail[t.at] = t.detail
+    }
+    for i in turns.grown { turn[i] = true }
+    let (movers, behind) = p.movers(count, turns.empty + turns.due.len() + turns.grown.len(), turn.view_of())
+    for i in movers { moves[i] = true }
+    p.waiting = turns.later + behind
+    // Those that gave their tile away come before all others that show nothing.
+    let room = turns.empty
+    for i in 0u64..count { if p.entries[i].at_once { room = less_or_zero(room, 1u64) } }
+    let slot = 0u64
+    for i in 0u64..count {
+        p.entries[i].valid = false
+        p.entries[i].state = .Proxy
+        let .Some(tile) = p.entries[i].tile else { continue }
+        if p.views.len() >= LAMP_VIEWS { continue }
+        let now = p.entries[i].wanted(tile)
+        let kept = p.entries[i].kept(now, p.cache, p.hold)
+        let shows = p.entries[i].shows(now, p.hold)
+        let first = kept is .None && !shows && (p.entries[i].at_once || room > 0u64)
+        if first && !p.entries[i].at_once { room -= 1u64 }
+        let fresh = turn[i] || first
+        if fresh && p.entries[i].next is .Some(other) {
+            p.tiles.give(tile)
+            tile = other
+            now = p.entries[i].wanted(tile)
+            p.entries[i].tile = .Some(tile)
+            p.entries[i].next = .None
+            p.entries[i].forget()
+        }
+        let compose = p.cache && (fresh || moves[i])
+        // It goes on with what its tile shows.
+        let behind = !fresh && (kept is .None || (p.cache && !compose && (p.entries[i].actors != p.entries[i].shown_actors || p.entries[i].shown != kept)))
+        if behind && !shows {
+            p.waiting_for_depth += 1u64
+            p.waiting += 1u64
+            continue
+        }
+        let key = p.entries[i].key
+        let depth: Option<LampKey> = if fresh { .Some(now) } else if behind { p.entries[i].shown } else { kept }
+        // Older depth is read, and drawn over, from where it was drawn.
+        let from = depth ?? now
+        if detail[i] {
+            p.refreshed += 1u64
+            p.refreshed_at = p.generation
+        }
+        if fresh || compose {
+            let draw = LampDraw {
+                slot, tile
+                clip: from.clip
+                axis: from.stand.axis
+                volume: LampVolume.new(from.clip, from.stand.origin, from.stand.range, from.stand.half)
+            }
+            if fresh {
+                p.updates.push(draw)
+                p.entries[i].look = p.look
+                if p.cache { p.entries[i].drawn = depth }
+            }
+            if compose {
+                p.compositions.push(draw)
+                p.entries[i].shown_actors = p.entries[i].actors
+                p.entries[i].drift = 0.0f32
+                p.entries[i].composed = p.generation
+            }
+            p.entries[i].shown = depth
+            slot += 1u64
+            p.entries[i].age = 0u32
+        } else if p.entries[i].age != std.u32.MAX {
+            p.entries[i].age += 1u32
+        }
+        let right = depth == Option.Some(now)
+        let late = behind || !right
+        let state: LampState = if fresh { .Updated } else if compose { .Composed } else if late { .Held } else { .Cached }
+        p.entries[i].state = state
+        if right { p.entries[i].exact = p.generation }
+        if state == .Cached { p.hits += 1u64 }
+        if late { p.held += 1u64 }
+        p.entries[i].valid = true
+        let index = face_slot(key.lamp, key.face)
+        p.face_words[index / 2u64] |= (p.views.len().to_u32() + 1u32) << (16u64 * (index % 2u64)).to_u32()
+        if key.lamp.to_u64() >= LAMP_UNIFORM_LAMPS { p.overflow_faces_used = true }
+        p.views.push(LampViewGpu.from_tile(
+            from.clip, ShadowTile { x: tile.x, y: tile.y, size: tile.size }, p.edge,
+            p.entries[i].near, p.entries[i].range, p.entries[i].half,
+        ))
+    }
+    p.slots_used = slot
+}
+
+/// Mirror the most important valid faces of the first 64 lamps into
+/// the plugin layers. A layer keeps its face while that face is valid.
+fn LampPlan.export_layers(mut p: LampPlan) {
+    let fresh = Vec.filled<bool>(p.legacy.len(), false)
+    for layer in 0u64..p.legacy.len() {
+        if p.legacy[layer] is .Some(held) {
+            if p.exported(held) is .None { p.legacy[layer] = .None }
+        }
+    }
+    for i in 0u64..p.entries.len() {
+        if !p.entries[i].valid || p.entries[i].key.lamp.to_u64() >= LAMP_TILE_LAMPS { continue }
+        let face = LampLayer { lamp: p.entries[i].key.lamp, face: p.entries[i].key.face }
+        let free = p.legacy.len()
+        let has = false
+        for layer in 0u64..p.legacy.len() {
+            match p.legacy[layer] {
+                .Some(held) => if held == face { has = true }
+                .None => free = std.num.min(free, layer)
+            }
+        }
+        if has { continue }
+        if free == p.legacy.len() { break }
+        p.legacy[free] = .Some(face)
+        fresh[free] = true
+    }
+    for layer in 0u64..p.legacy.len() {
+        let .Some(held) = p.legacy[layer] else { continue }
+        let .Some(i) = p.exported(held) else { continue }
+        let clip = match p.entries[i].shown { .Some(k) => k.clip, .None => p.entries[i].key.clip }
+        p.legacy_matrices[layer] = clip
+        p.legacy_slots[held.lamp.to_u64() * 6u64 + held.face.to_u64()] = layer.to_u8() + 1u8
+        if fresh[layer] || !(p.entries[i].state is .Cached | .Held) {
+            if p.entries[i].tile is .Some(tile) { p.exports.push(LampExport { layer, tile, clip }) }
+        }
+    }
+}
+
+/// The valid entry of a face that plugins may read.
+priv fn LampPlan.exported(p: LampPlan, face: LampLayer) -> Option<u64> {
+    for i in 0u64..p.entries.len() {
+        if p.entries[i].valid && p.entries[i].key.lamp == face.lamp && p.entries[i].key.face == face.face { return .Some(i) }
+    }
+    .None
+}
+
+/// All requested faces using a proxy, including tiles waiting for depth.
+pub fn LampPlan.fallback(p: LampPlan) -> u64 { p.requested - p.views.len() }
+pub fn LampPlan.free_texels(p: LampPlan) -> u64 { p.tiles.free_texels() }
+
+priv fn write_shadow_modes_report(mut w: std.json.Writer, p: LampPlan, proxy_uses_mesh_tracing: bool) {
+    w.begin_object()
+    w.field_u64("total", p.total_lamps)
+    w.field_u64("active", p.active_lamps)
+    w.field_u64("inactive", p.inactive_lamps)
+    w.field_u64("proxy", p.mode_counts[0u64])
+    w.field_u64("map", p.mode_counts[1u64])
+    w.field_u64("none", p.mode_counts[2u64])
+    w.field_u64("mappedViews", p.views.len())
+    w.field_u64("fallbackFaces", std.u64.saturating_sub(p.requested, p.views.len()))
+    w.field_bool("mapsEnabled", p.maps_enabled)
+    w.field_bool("proxyUsesMeshTracing", proxy_uses_mesh_tracing)
+    w.end_object()
+}
+
+/// Shadow mode summary matching `shadows.rs::Plan::shadow_modes_report`.
+pub fn LampPlan.shadow_modes_report_json(p: LampPlan, proxy_uses_mesh_tracing: bool) -> str {
+    let w = std.json.Writer.new()
+    write_shadow_modes_report(mut w, p, proxy_uses_mesh_tracing)
+    w.finish()
+}
+
+/// Compact `localShadows` report section fed to `quality_notices` (`render.rs`, ER-128).
+pub fn LampPlan.local_shadows_summary_json(p: LampPlan) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("fallback", p.fallback())
+    w.field_u64("waitingForDepth", p.waiting_for_depth)
+    w.field_u64("requests", p.requested)
+    w.field_u64("atlas", p.edge.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+/// Full local-shadow diagnostics report matching `shadows.rs::Plan::report` (ER-128).
+pub fn LampPlan.report_json(p: LampPlan) -> str {
+    let parked = 0u64
+    for i in 0u64..p.entries.len() {
+        if p.entries[i].seen != p.generation { parked += 1u64 }
+    }
+    let plugin_layers = 0u64
+    for i in 0u64..p.legacy.len() {
+        if p.legacy[i] is .Some(_) { plugin_layers += 1u64 }
+    }
+    let free = p.tiles.free_texels()
+    let edge_u64 = p.edge.to_u64()
+    let total_texels = edge_u64 * edge_u64
+    let used = std.u64.saturating_sub(total_texels, free)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("atlas", p.edge.to_u64())
+    w.field_u64("wantedAtlas", p.wanted.to_u64())
+    w.field_u64("wantedTexels", p.demand)
+    w.field_u64("resizes", p.resizes.to_u64())
+    w.field_u64("shrinkAtlas", p.shrink.to_u64())
+    match p.resize {
+        .Some(next_edge) => w.field_u64("pendingAtlas", next_edge.to_u64())
+        .None => w.field_null("pendingAtlas")
+    }
+    w.field_u64("shrinkFrames", LAMP_SHRINK_FRAMES.to_u64())
+    w.field_u64("largestTile", p.budget.largest.to_u64())
+    w.field_u64("smallestTile", p.budget.smallest.to_u64())
+    w.field_u64("capacity", LAMP_VIEWS)
+    w.field_u64("updateBudget", p.budget.statics)
+    w.field_u64("emptyBudget", p.budget.empty)
+    w.field_u64("compositionBudget", p.budget.composed)
+    w.field_u64("requests", p.requested)
+    w.field_u64("views", p.views.len())
+    w.field_u64("cached", p.hits)
+    w.field_u64("held", p.held)
+    w.field_u64("updated", p.updates.len())
+    w.field_u64("refreshed", p.refreshed)
+    w.field_u64("cutTurn", p.detail.turn)
+    w.field_u64("waiting", p.waiting)
+    w.field_u64("composed", p.compositions.len())
+    w.field_u64("fallback", p.fallback())
+    w.field_u64("waitingForDepth", p.waiting_for_depth)
+    w.field_u64("parked", parked)
+    w.field_u64("culled", p.culled)
+    w.field_u64("evicted", p.evicted)
+    w.field_bool("staticCache", p.cache)
+    w.field_u64("freeTexels", free)
+    w.field_u64("usedTexels", used)
+    w.field_u64("pluginLayers", plugin_layers)
+    w.key("shadowModes")
+    write_shadow_modes_report(mut w, p, false)
+    w.key("assignments")
+    w.begin_array()
+    for i in 0u64..p.entries.len() {
+        let e: view LampEntry = p.entries[i]
+        let .Some(t) = e.tile else { continue }
+        w.begin_object()
+        let lamp_idx = e.key.lamp.to_u64()
+        if lamp_idx < p.ids.len() {
+            w.field_str("source", p.ids[lamp_idx].id)
+        } else {
+            w.field_null("source")
+        }
+        w.field_u64("index", e.key.lamp.to_u64())
+        w.field_u64("face", e.key.face.to_u64())
+        w.key("tile")
+        w.begin_array()
+        w.u64(t.x.to_u64())
+        w.u64(t.y.to_u64())
+        w.u64(t.size.to_u64())
+        w.end_array()
+        w.field_u64("texels", t.size.to_u64())
+        w.field_u64("wantedTexels", (p.budget.largest >> e.want).to_u64())
+        w.key("direction")
+        w.begin_array()
+        w.f64(e.axis.x.to_f64())
+        w.f64(e.axis.y.to_f64())
+        w.f64(e.axis.z.to_f64())
+        w.end_array()
+        w.field_f64("metresPerTexelAtOneMetre", (2.0f32 * std.f32.tan(e.half) / t.size.to_f32()).to_f64())
+        w.field_f64("range", e.range.to_f64())
+        w.field_f64("importance", e.importance.to_f64())
+        w.field_u64("ageFrames", e.age.to_u64())
+        w.field_u64("swayFrames", if e.valid { p.generation - e.exact } else { 0u64 })
+        w.field_bool("actors", e.actors != 0u64)
+        w.field_bool("clusters", e.cut)
+        w.field_u64("cutTurn", e.look.turn)
+        let state_str = match e.state {
+            .Proxy => if e.seen != p.generation { "parked" } else { "proxy" }
+            .Cached => "cached"
+            .Held => "held"
+            .Updated => "updated"
+            .Composed => "composed"
+        }
+        w.field_str("state", state_str)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("depthFormat", "Depth32Float")
+    w.field_str("bias", "world normal and source offsets proportional to texel width")
+    w.end_object()
+    w.finish()
+}

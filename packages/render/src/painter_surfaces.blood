@@ -1,0 +1,582 @@
+/// Skin light, hair, morph shapes and see-through pieces of a painter.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 7. Light Under Skin / Subsurface Scattering (`skin_light.blood`)
+// ---------------------------------------------------------------------------
+
+/// Overrides the computed skin scattering pixel reach (e.g., for calibration or testing); `.None` restores automatic computation.
+pub fn Painter.set_skin_reach_override(mut t: Painter, reach: Option<f32>) {
+    t.extras.skin.reach_override = reach
+}
+
+/// Computes maximum screen-space red scattering radius (in pixels) across all visible skin surfaces.
+fn Painter.compute_flesh_reach(t: Painter, p: Picture) -> f32 {
+    if t.extras.skin.reach_override is .Some(r) { return r }
+    let reach = 0.0f32
+    if !t.scene.is_empty() {
+        reach = pe_math.f32_max(reach, t.scene[0u64].lists.stats.flesh)
+    }
+    let sight = p.lens.sight()
+    for i in 0u64..p.models.placed.len() {
+        let one = p.models.placed[i]
+        let fam = (one.look.shading >> 8u32) & 7u32
+        if one.look.program != .Living && fam != SHADING_FAMILY_SKIN { continue }
+        let pos = one.place.w_axis.truncate()
+        let axial_c = pos.sub(p.lens.eye).dot(sight.direction)
+        let bound_r = if one.mesh.to_u64() < p.models.meshes.len() && !p.models.meshes[one.mesh.to_u64()].vertices.is_empty() {
+            let max_r = 0.0f32
+            let verts: view Vec<art.ModelVertex> = p.models.meshes[one.mesh.to_u64()].vertices
+            let step = std.num.max(verts.len() / 64u64, 1u64)
+            let vi = 0u64
+            while vi < verts.len() {
+                let r = pe_math.Vec3.from_array(verts[vi].pos).length()
+                if r > max_r { max_r = r }
+                vi += step
+            }
+            let sc = pe_math.f32_max(
+                one.place.x_axis.truncate().length(),
+                pe_math.f32_max(one.place.y_axis.truncate().length(), one.place.z_axis.truncate().length()),
+            )
+            max_r * pe_math.f32_max(sc, 1.0e-3f32)
+        } else {
+            0.0f32
+        }
+        if axial_c + bound_r <= 0.0f32 { continue }
+        let axial = pe_math.f32_max(axial_c - bound_r, pe_math.f32_max(p.lens.near, 0.10f32))
+        let w = if one.look.weight > 0.0f32 { one.look.weight } else { 1.0f32 }
+        reach = pe_math.f32_max(reach, flesh_reach(w, sight.pixels, axial))
+    }
+    reach
+}
+
+/// Precompiles `SkinLight` during `Painter.over` whenever `Signals.scatter` is enabled
+/// so the first close-up skin frame incurs zero mid-flight pipeline compilation (ER-238).
+fn PainterSkin.precompile(
+    mut s: PainterSkin, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.Buffer, depth: pe_gpu_abi.ImageView,
+) fails { ShaderError, pe_gpu_abi.AbiError } {
+    if s.pass is .Some(_) { return }
+    let .Some(scatter_view) = s.scatter_view else { return }
+    let sl = SkinLight.new(mut d)?
+    let bg = sl.bind(mut d, frame, scatter_view, depth)?
+    s.pass = .Some((sl, bg))
+}
+
+/// Ensures `SkinLight` pipeline & bind group exist and records `"skin diffusion"` right before transparents.
+fn Painter.record_skin_diffusion(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, active: bool) fails { ShaderError, pe_gpu_abi.AbiError } {
+    t.extras.skin.last_active = active
+    if !active { return }
+    t.extras.skin.precompile(mut k.dev, t.frame, t.canvas.depth)?
+    if t.extras.skin.pass is .Some((sl, bg)) {
+        sl.record(mut e, bg, t.canvas.color)
+        t.extras.last_passes.push("skin diffusion")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Hair (`hair.blood`) & Blend Shapes / Morph Deltas (`VisualStream.deltas`)
+// ---------------------------------------------------------------------------
+
+/// Begins progressive AABB-tree dense hair guide binding for `model_slot` (`hair_guides.blood::HairTyingJob`).
+pub fn Painter.start_hair_tying(mut t: Painter, model_slot: u32, guides: [HairGuideSegment], vertices: [pe_math.Vec3]) {
+    t.extras.hair.tying_jobs.push(HairTyingJob.new(model_slot, guides, vertices))
+}
+
+/// Advances all active hair guide-binding jobs by up to `budget_vertices` vertices total.
+pub fn Painter.step_hair_tying(mut t: Painter, budget_vertices: u64) -> u64 {
+    let done = 0u64
+    let left = budget_vertices
+    for i in 0u64..t.extras.hair.tying_jobs.len() {
+        if left == 0u64 { break }
+        if !t.extras.hair.tying_jobs[i].is_tying() { continue }
+        let n = t.extras.hair.tying_jobs[i].step(left)
+        done += n
+        left -= n
+    }
+    done
+}
+
+/// Finishes all pending dense hair guide-binding jobs immediately (for stills/films).
+pub fn Painter.finish_hair_tying(mut t: Painter) -> u64 {
+    let done = 0u64
+    for i in 0u64..t.extras.hair.tying_jobs.len() {
+        if t.extras.hair.tying_jobs[i].is_tying() {
+            done += t.extras.hair.tying_jobs[i].finish_fitting()
+        }
+    }
+    done
+}
+
+/// Whether any model is still binding dense hair vertices to guides (draws hair cards until complete).
+pub fn Painter.is_hair_tying(t: Painter) -> bool {
+    for i in 0u64..t.extras.hair.tying_jobs.len() {
+        if t.extras.hair.tying_jobs[i].is_tying() { return true }
+    }
+    false
+}
+
+/// Configures asset-level hair/cloth groom freeze settings (`liveGroom: false`) for `model_slot`.
+pub fn Painter.set_hair_sim_settings(mut t: Painter, model_slot: u32, settings: HairSimSettings) {
+    for i in 0u64..t.extras.hair.sim_settings.len() {
+        if t.extras.hair.sim_settings[i].0 == model_slot {
+            t.extras.hair.sim_settings[i] = (model_slot, settings)
+            return
+        }
+    }
+    t.extras.hair.sim_settings.push((model_slot, settings))
+}
+
+/// Returns whether `model_slot` should run live hair groom simulation (respecting `liveGroom: false`).
+pub fn Painter.hair_should_simulate(t: Painter, model_slot: u32) -> bool {
+    for i in 0u64..t.extras.hair.sim_settings.len() {
+        if t.extras.hair.sim_settings[i].0 == model_slot {
+            return t.extras.hair.sim_settings[i].1.should_simulate_hair()
+        }
+    }
+    true
+}
+
+/// Shader-exact Beer-Lambert RGB transmittance of hair under mapped lamps (`hair.blood`).
+pub fn Painter.hair_transmittance(dye: pe_math.Vec3, deep_m: f32, texel_metres: f32, cos_theta: f32, opaque_blocker: bool) -> pe_math.Vec3 {
+    hair_lamp_block_transmittance(dye, deep_m, texel_metres, cos_theta, opaque_blocker)
+}
+
+/// Registers surface pipeline kinds needed for an incoming level (`SurfaceCompilePlan.expect_level`).
+pub fn Painter.expect_level_surfaces(mut t: Painter, level_kinds: SurfaceKindSet, needs_sim: bool) -> SurfaceKindSet {
+    let waits = t.extras.hair.compile_plan.expect_level(level_kinds, needs_sim)
+    let _ = t.extras.hair.compile_plan.step_compile()
+    waits
+}
+
+/// Enables GPU vertex deformation streaming (`Signals.presentation_sim = true`, linking `WGSL_DEFORMATION`)
+/// and rebuilds the forward shader module & pipelines so live cloth/hair streams deform on GPU.
+pub fn Painter.enable_presentation_sim(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
+    if t.signals.presentation_sim { return }
+    t.signals.presentation_sim = true
+    t.rebuild_forward_module(mut k)?
+}
+
+/// Recompiles `t.module` (with current `t.signals`, `t.wear.has_finer()`, and optional `ScreenGraph` surfaces)
+/// and rebuilds all forward, depth, sky, and shadow caster pipelines & groups.
+fn Painter.rebuild_forward_module(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
+    let overrides = t.surface_overrides()
+    let lighting = lit_host(ForwardText { detail: t.wear.has_finer(), tiles: t.signals.feedback, pictures: !(t.atlas is .None) }, t.signals, overrides)?
+    lighting = k.model_host(move lighting)?
+    let linked = specialize_forward_vsm(
+        t.signals.specialize_linked(linked_text(lighting, TextOptions { lighting: true }, k.bend_program)?),
+        t.ext_shadow_bound,
+    )
+    let module = k.dev.create_shader_module("visual and forward", linked)?
+    let prior = t.module
+    t.module = module
+    if t.ids is .Some(old_ids) { k.let_go([old_ids.fixed.lease, old_ids.models.lease]) }
+    t.ids = .None
+    let worn = worn_of(t.reads.view_of())
+    let surfaces = Surfaces.new(mut k.dev, t.signals, t.module, t.surfaces.absent, t.reads.view_of(), t.crowd)?
+    let casters = ShadowCast.new(mut k, t.module, t.light, t.frame, t.crowd, worn.view_of())?
+    t.surfaces.give_back(mut k)
+    t.casters.give_back(mut k)
+    t.surfaces = move surfaces
+    t.casters = move casters
+    let sky = forward_pipeline(mut k.dev, t.signals, t.module, "fullscreen", "sky", .Sky, 0u32, [])?
+    k.let_go([t.sky.1.lease, t.sky.0.lease])
+    let sky_group = drawing(mut k.dev, sky, 0u32, [whole(0u32, t.frame), view(22u32, t.outlook.background), sampler(23u32, t.samplers.tile)])?
+    t.sky = (sky, sky_group)
+    let depth = ForwardDepth.new(mut k, t.signals, t.module, t.light, t.frame, t.crowd, worn, t.wear)?
+    k.let_go([t.coverage.1.lease, t.coverage.0.lease, t.solid.1.lease, t.solid.0.lease])
+    if t.pierced is .Some((old_p, old_pg)) { k.let_go([old_pg.lease, old_p.lease]) }
+    t.coverage = depth.coverage
+    t.solid = depth.solid
+    t.pierced = depth.pierced
+    if !t.scene.is_empty() {
+        let wanted = t.scene[0u64].active_surface_programs()
+        let pierced = forward_pipeline(mut k.dev, t.signals, t.module, "visual", "coverage", .Depth, 0u32, crowd_layout())?
+        t.scene[0u64].release_forward(mut k)
+        t.scene[0u64].pierced = pierced
+        t.admit_opening_surfaces(mut k, wanted)?
+        if !t.scene[0u64].wear.is_empty() {
+            let _ = t.scene[0u64].wear[0u64].programs.change_graph(mut k, move overrides)?
+        }
+    }
+    k.let_go([prior.lease])
+}
+
+/// Packs one morph-target header + target weight row matching `main.wgsl::model_deltas` & `piece_poses.blood`.
+pub fn pack_morph_rows(
+    span: art.MorphSpan,
+    target_idx: u64,
+    weight_now: f32,
+    weight_prev: f32,
+    header_room: u64,
+    wrinkle_word: u32,
+) -> [[u32; 4]; 2] {
+    let block = if !span.blocks.is_empty() {
+        match span.blocks[target_idx] { .Some(b) => b.to_u64(), .None => 0u64 }
+    } else { target_idx }
+    let first = if span.ends.is_empty() {
+        span.first.to_u64() + block * span.vertices.to_u64()
+    } else if block == 0u64 {
+        span.first.to_u64()
+    } else {
+        span.first.to_u64() + span.ends[block - 1u64].to_u64()
+    }
+    let end = if span.ends.is_empty() {
+        first + span.vertices.to_u64()
+    } else {
+        span.first.to_u64() + span.ends[block].to_u64()
+    }
+    let word = ((header_room * 16u64 + first * 12u64) / 4u64).to_u32()
+    let sparse = if end - first < span.vertices.to_u64() { 0x8000_0000u32 } else { 0u32 }
+    let scale = if target_idx < span.scales.len() { span.scales[target_idx] } else { 1.0f32 }
+    [
+        [span.vertex, 1u32, span.vertices, wrinkle_word],
+        [word | sparse, std.f32.to_bits(scale), std.f32.to_bits(weight_now), std.f32.to_bits(weight_prev)],
+    ]
+}
+
+/// Uploads blend-shape header rows (`slabs` + `shapes`) and packed `art.MorphDelta` payloads into
+/// `@binding(26)` (`model_deltas`), rebinding both `Crowd` and `SceneModels` to read them.
+pub fn Painter.install_morph_deltas(
+    mut t: Painter,
+    mut k: Keeper,
+    slabs: [[u32; 4]],
+    shapes: [[u32; 4]],
+    deltas: [art.MorphDelta],
+) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let header_rows = slabs.len() + shapes.len()
+    let front_bytes = header_rows * 16u64
+    let delta_bytes = deltas.len() * 12u64
+    let total = std.num.max(front_bytes + delta_bytes, 16u64)
+    let buf = k.buffer(.Geometry, "blend shapes and morph deltas", total, gpu.BUF_STORAGE)?
+    if header_rows > 0u64 {
+        let hdr = Vec.with_capacity<u8>(front_bytes)
+        for i in 0u64..slabs.len() { for w in slabs[i] { push_word(mut hdr, w) } }
+        for i in 0u64..shapes.len() { for w in shapes[i] { push_word(mut hdr, w) } }
+        k.dev.queue_write_buffer(buf, 0u32, hdr.view_of())?
+    }
+    if !deltas.is_empty() {
+        k.dev.queue_write_buffer(buf, front_bytes.to_u32(), std.pod.slice_to_bytes<art.MorphDelta>(deltas))?
+    }
+    if t.extras.morphs.custom_buffer is .Some(old) { k.release_buffer(.Geometry, old) }
+    t.extras.morphs.custom_buffer = .Some(buf)
+    t.extras.morphs.header_rows = header_rows
+    t.extras.morphs.delta_count = deltas.len()
+    t.extras.morphs.rows_mirror.invalidate()
+    t.crowd.deltas = buf
+    // Rebind crowd & scene model groups that read binding 26
+    t.surfaces.bind(mut k, t.reads.view_of(), t.crowd)?
+    let worn = worn_of(t.reads.view_of())
+    t.casters.wear(mut k, t.light, t.frame, t.crowd, worn.view_of())?
+    t.rebind_direct_depth(mut k, mut worn, false)?
+    if !t.scene.is_empty() {
+        t.scene[0u64].geometry.deltas = buf
+        t.scene[0u64].unbind(mut k)
+    }
+}
+
+/// Match ForwardDepth.new after a morph buffer or light cell replacement.
+/// Solid coverage reads only the VT table. Masked coverage reads all of
+/// worn, which already includes binding 42.
+fn Painter.rebind_direct_depth(
+    mut t: Painter, mut k: Keeper, mut worn: Vec<pe_gpu_abi.BindGroupEntry>, scenery: bool,
+) fails { pe_gpu_abi.AbiError } {
+    let solid_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, t.frame)]
+    t.crowd.entries(mut solid_entries)
+    if t.signals.feedback {
+        solid_entries.push(whole(29u32, t.light.lamps.cells))
+        if t.wear.tiles.table_entry() is .Some(te) { solid_entries.push(te) }
+    }
+    k.let_go([t.solid.1.lease])
+    t.solid.1 = drawing(mut k.dev, t.solid.0, 0u32, solid_entries.view_of())?
+    worn.push(whole(0u32, t.frame))
+    if t.signals.feedback { worn.push(whole(29u32, t.light.lamps.cells)) }
+    if scenery {
+        k.let_go([t.coverage.1.lease])
+        t.coverage.1 = drawing(mut k.dev, t.coverage.0, 0u32, worn.view_of())?
+    }
+    if t.pierced is .Some((pierced, old_pg)) {
+        k.let_go([old_pg.lease])
+        t.crowd.entries(mut worn)
+        t.pierced = .Some((pierced, drawing(mut k.dev, pierced, 0u32, worn.view_of())?))
+    }
+}
+
+/// Fast per-frame GPU update of the morph weight header rows at the start of `@binding(26)`.
+pub fn Painter.update_morph_rows(mut t: Painter, mut k: Keeper, rows: [[u32; 4]]) fails { pe_gpu_abi.AbiError } {
+    if rows.is_empty() { return }
+    let bytes = Vec.with_capacity<u8>(rows.len() * 16u64)
+    for i in 0u64..rows.len() { for w in rows[i] { push_word(mut bytes, w) } }
+    let buf = if !t.scene.is_empty() { t.scene[0u64].geometry.deltas } else { t.crowd.deltas }
+    t.extras.morphs.rows_mirror.send(mut k.dev, buf, bytes.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// 9. See-Through Pieces With Built-in AND Custom Game Materials
+//    (`glass_pass.blood` + `scene_materials.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn clear_prog_index(program: u32) -> u64 { if program == 0u32 { 0u64 } else { 1u64 } }
+priv const CLEAR_ENTRY_NAMES: [str; 2] = ["transparent_plain", "transparent"]
+
+priv fn make_clear_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, entry: str, absent: u32) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    let over = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+    let shows = pe_gpu_abi.Blend { color: over, alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA } }
+    let mixes = pe_gpu_abi.Blend { color: over, alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA } }
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: entry.clone(), vertex: module, vertex_entry: "visual", buffers: crowd_layout()
+        fragment: .Some(module), fragment_entry: entry.clone(), fragment_constants: [pe_gpu_abi.Constant { name: "oe_forward_absent", value: absent.to_f64() }]
+        targets: [
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, blend: .Some(shows) }
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, write: pe_gpu_abi.WRITE_COLOR, blend: .Some(mixes) }
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG16FLOAT, write: pe_gpu_abi.WRITE_COLOR, blend: .Some(mixes) }
+        ]
+        depth: .Some(pe_gpu_abi.DepthState { write: false, compare: pe_gpu_abi.CMP_GREATER_EQUAL })
+    })?
+}
+
+priv fn PainterSceneCopy.new(mut k: Keeper, blur: [pe_gpu_abi.RenderPipeline; 2], size: [u32; 2], depth: pe_gpu_abi.ImageView, between: pe_gpu_abi.Sampler) -> PainterSceneCopy fails { KeepError, pe_gpu_abi.AbiError } {
+    let mips = refraction_scene_mip_levels(size[0u64], size[1u64])
+    let usage = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    let (image, seen) = k.seen(.Rest, "scene behind glass", pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], mips, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage }, pe_gpu_abi.VIEW_2D)?
+    let (each, sources) = (Vec.new<pe_gpu_abi.ImageView>(), Vec.new<pe_gpu_abi.BindGroup>())
+    for mip in 0u32..mips {
+        if mips == 1u32 { break }
+        each.push(k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, mip, mips: 1u32 })?)
+        if mip == 0u32 { continue }
+        let above = each[mip.to_u64() - 1u64]
+        let reads: Vec<pe_gpu_abi.BindGroupEntry> = if mip == 1u32 { [view(1u32, above), view(3u32, depth), sampler(4u32, between)] } else { [view(1u32, above), sampler(4u32, between)] }
+        sources.push(k.dev.create_bind_group((if mip == 1u32 { blur[0u64] } else { blur[1u64] }).id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, reads.view_of())?)
+    }
+    PainterSceneCopy { image, seen, size, each: move each, sources: move sources }
+}
+
+priv fn PainterSceneCopy.leave(c: PainterSceneCopy, mut k: Keeper) {
+    k.let_go([c.seen.lease])
+    for v in c.each { k.let_go([v.lease]) }
+    for g in c.sources { k.let_go([g.lease]) }
+    k.release(.Rest, c.image)
+}
+
+priv fn PainterSceneCopy.take(c: PainterSceneCopy, mut e: pe_gpu_abi.CommandEncoder, blur: [pe_gpu_abi.RenderPipeline; 2], picture: pe_gpu_abi.Image, frosted: bool, changed: GlassArea) {
+    let .Some(area) = changed.texels(c.size) else { return }
+    let origin = [area[0u64], area[1u64], 0u32]
+    e.copy_image(.Image { image: picture.id, mip: 0u32, origin }, .Image { image: c.image.id, mip: 0u32, origin }, [area[2u64], area[3u64], 1u32])
+    if frosted { glass_levels(mut e, blur, c.each.view_of(), c.sources.view_of(), c.size, area) }
+}
+
+/// Rebuilds `w.shown` bind groups without overlapping borrows on `w`.
+priv fn rebuild_scene_materials_shown(mut w: SceneMaterials, mut k: Keeper, reads: [pe_gpu_abi.BindGroupEntry]) fails { MaterialGroupError, pe_gpu_abi.AbiError } {
+    let shown = std.mem.replace(mut w.shown, MaterialGroups.new(.Scene))
+    shown.make(mut k, w.programs, reads, w.behind) catch {
+        e => { w.shown = move shown; fail e }
+    }
+    w.shown = move shown
+}
+
+/// Prepares the transparent veil, refractive scene copy, built-in clear pipelines, AND wires
+/// `SceneMaterials.look_through` + `MaterialGroups` so custom translucent/refractive materials bind `@group(1)`!
+/// Precompiles the `[scene_first, scene_level]` refractive blur pipelines and linear sampler
+/// upfront in `Painter.over` so glass and refractive materials never compile mid-flight (ER-238).
+fn PainterClear.precompile(mut g: PainterClear, mut k: Keeper, screen: pe_gpu_abi.ShaderModule) fails { pe_gpu_abi.AbiError } {
+    if g.blur is .None {
+        g.blur = .Some([
+            covering(mut k.dev, screen, "scene_first", pe_gpu_abi.FMT_RGBA16FLOAT)?
+            covering(mut k.dev, screen, "scene_level", pe_gpu_abi.FMT_RGBA16FLOAT)?
+        ])
+    }
+    if g.filter is .None {
+        g.filter = .Some(k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+            mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR
+        })?)
+    }
+}
+
+/// Reserve the one-texel scene read by translucent pipelines until a
+/// refracting surface first needs a copy at the full picture resolution.
+fn PainterClear.ensure_scene(mut g: PainterClear, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    if g.copy is .Some(_) { return }
+    let usage = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    let (image, seen) = k.seen(.Rest, "scene behind glass", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage
+    }, pe_gpu_abi.VIEW_2D)?
+    g.copy = .Some(PainterSceneCopy { image, seen, size: [1u32, 1u32], each: [], sources: [] })
+}
+
+fn PainterClear.prepare(
+    mut g: PainterClear,
+    mut k: Keeper,
+    mut m: SceneModels,
+    module: pe_gpu_abi.ShaderModule,
+    screen: pe_gpu_abi.ShaderModule,
+    canvas: Canvas,
+    drawn: [u32; 2],
+    absent: u32,
+    reads: [pe_gpu_abi.BindGroupEntry],
+    samplers: Samplers,
+    light: Light,
+    allow_refract: bool,
+) -> bool fails { KeepError, MaterialGroupError, pe_gpu_abi.AbiError } {
+    let new_veil = g.veil is .None
+    if new_veil {
+        let desc = pe_gpu_abi.ImageDesc { width: drawn[0u64], height: drawn[1u64], format: pe_gpu_abi.FMT_RG16FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED }
+        g.veil = .Some(k.seen(.Rest, "transparent veil", desc, pe_gpu_abi.VIEW_2D)?)
+    }
+    if g.filter is .None { g.filter = .Some(k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR })?) }
+    let .Some(filter) = g.filter else { return new_veil }
+    let refracts = allow_refract && m.refracts()
+    let wanted = if refracts { drawn } else { [1u32, 1u32] }
+    let other = match g.copy { .Some(c) => refracts && c.size != wanted, .None => true }
+    if other {
+        if g.blur is .None { g.blur = .Some([covering(mut k.dev, screen, "scene_first", pe_gpu_abi.FMT_RGBA16FLOAT)?, covering(mut k.dev, screen, "scene_level", pe_gpu_abi.FMT_RGBA16FLOAT)?]) }
+        let .Some(blur) = g.blur else { return new_veil }
+        let made = PainterSceneCopy.new(mut k, blur, wanted, canvas.depth, samplers.smooth)?
+        for i in 0u64..2u64 { if m.clear[i] is .Some(c) { m.clear[i] = .Some(c.unbound(mut k, false)) } }
+        if g.copy is .Some(old) { old.leave(mut k) }
+        g.copy = .Some(move made)
+    }
+    let .Some(copy) = g.copy else { return new_veil }
+
+    // Wire custom translucent materials (`MaterialPass.Blend` / `BlendUnlit`) to read the live `copy.seen`!
+    let has_custom_clear = false
+    let needed = [false, false]
+    for d in m.lists.clear_ones.draws {
+        if d.master == 0u32 {
+            needed[clear_prog_index(d.program)] = true
+        } else {
+            has_custom_clear = true
+            // Also keep built-in fallback available if a custom master has no Blend/BlendUnlit program.
+            let has_own = !m.wear.is_empty() && m.wear[0u64].programs.program(d.master, MaterialPass.blend_of(d.program, d.unlit)) is .Some(_)
+            if !has_own { needed[clear_prog_index(d.program)] = true }
+        }
+    }
+    if has_custom_clear && !m.wear.is_empty() {
+        if g.custom_copy_view_id != copy.seen.id || !m.wear[0u64].bound || !m.wear[0u64].shown.fit(m.wear[0u64].programs) {
+            m.wear[0u64].look_through(copy.seen, canvas.depth, filter)
+            let mat_reads = [reads[n] for n in 0u64..reads.len()]
+            m.entries(mut mat_reads)
+            mat_reads.push(whole(16u32, m.wear[0u64].rows.buffer))
+            rebuild_scene_materials_shown(mut m.wear[0u64], mut k, mat_reads.view_of())?
+            m.wear[0u64].bound = true
+            g.custom_copy_view_id = copy.seen.id
+            let _ = light
+        }
+    }
+
+    for i in 0u64..2u64 {
+        if !needed[i] { continue }
+        let own: Option<ClearProgram> = m.clear[i]
+        if own is .Some(c) {
+            if c.absent & ~absent != 0u32 {
+                let left = c.absent & absent
+                let pipeline = make_clear_pipeline(mut k.dev, module, CLEAR_ENTRY_NAMES[i], left)?
+                let _ = c.unbound(mut k, true)
+                k.let_go([c.pipeline.lease])
+                own = .Some(ClearProgram { absent: left, pipeline })
+                m.clear[i] = own
+            }
+        } else {
+            own = .Some(ClearProgram { absent, pipeline: make_clear_pipeline(mut k.dev, module, CLEAR_ENTRY_NAMES[i], absent)? })
+        }
+        let .Some(c) = own else { continue }
+        if c.group is .None {
+            let all = [reads[n] for n in 0u64..reads.len()]
+            m.entries(mut all)
+            c.group = .Some(k.dev.create_bind_group(c.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, all.view_of())?)
+        }
+        if c.behind is .None {
+            c.behind = .Some(k.dev.create_bind_group(c.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [view(0u32, copy.seen), view(1u32, canvas.depth), sampler(2u32, filter)])?)
+        }
+        m.clear[i] = .Some(c)
+    }
+    new_veil
+}
+
+/// Draws every transparent & refractive layer, binding custom `MaterialPass.Blend` / `BlendUnlit`
+/// programs for `d.master != 0` and built-in `transparent_plain` / `transparent` for `d.master == 0`
+/// (exact 1:1 parity with `origin/main:crates/render/src/render.rs::record_transparent_models`).
+fn PainterClear.record(mut g: PainterClear, mut e: pe_gpu_abi.CommandEncoder, m: SceneModels, canvas: Canvas, allow_refract: bool) {
+    let .Some((_, veil)) = g.veil else { g.last_refracted = false; return }
+    let batch: view PieceBatch = m.lists.clear_ones
+    let bends = |d: ListDraw| -> bool { d.master != 0u32 && m.lists.row_at(d.from).custom[2u64] & PROGRAM_BENDS_SCENE != 0u32 }
+    let layers = if m.lists.stats.bending > 0u32 {
+        let clips = [m.lists.frame.sight.views[i].clip for i in 0u64..m.lists.frame.sight.views.len()]
+        glass_layers(batch.draws.view_of(), batch.reach.view_of(), clips.view_of(), bends)
+    } else {
+        glass_in_turn(batch.draws.view_of(), bends)
+    }
+    let copies = allow_refract && m.refracts()
+    g.last_refracted = copies
+    let passes = if copies { layers.len() } else { 1u64 }
+    for n in 0u64..passes {
+        if copies { if g.copy is .Some(c) { if g.blur is .Some(blur) { c.take(mut e, blur, canvas.painted, layers[n].frosted, glass_update(layers.view_of(), n)) } } }
+        e.begin_wide_pass("transparent over the finished opaque scene", [
+            pe_gpu_abi.PassColor { view: canvas.color.id, load: pe_gpu_abi.LOAD_KEEP }
+            pe_gpu_abi.PassColor { view: canvas.motion.id, load: pe_gpu_abi.LOAD_KEEP }
+            pe_gpu_abi.PassColor { view: veil.id, load: if n == 0u64 { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP } }
+        ], .Some(pe_gpu_abi.PassDepth { view: canvas.depth.id, load: pe_gpu_abi.LOAD_KEEP, read_only: true }), pe_gpu_abi.PassExtra {})
+        if copies {
+            draw_clear_layer_with_custom(m, mut e, layers[n])
+        } else {
+            for i in 0u64..layers.len() { draw_clear_layer_with_custom(m, mut e, layers[i]) }
+        }
+        e.end_render_pass()
+    }
+    g.veiled = true
+}
+
+/// Releases screen-sized transparent veil and refractive scene copy targets while keeping pipelines.
+fn PainterClear.release_targets(mut g: PainterClear, mut k: Keeper) {
+    if std.mem.replace(mut g.veil, Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView)>.None) is .Some((img, seen)) {
+        k.let_go([seen.lease])
+        k.release(.Rest, img)
+    }
+    if std.mem.replace(mut g.copy, Option<PainterSceneCopy>.None) is .Some(old) {
+        old.leave(mut k)
+    }
+    g.veiled = false
+    g.custom_copy_view_id = 0u32
+}
+
+fn PainterClear.rest(mut g: PainterClear, mut e: pe_gpu_abi.CommandEncoder) {
+    g.last_refracted = false
+    if !g.veiled { return }
+    g.veiled = false
+    if g.veil is .Some((_, seen)) {
+        e.begin_wide_pass("clear transparent veil", [pe_gpu_abi.PassColor { view: seen.id }], .None, pe_gpu_abi.PassExtra {})
+        e.end_render_pass()
+    }
+}
+
+priv fn draw_clear_layer_with_custom(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, layer: GlassLayer) {
+    // The master with the slot of its pass, or none and the place of the built-in program
+    let bound: Option<(u32, u64)> = .None
+    let has_wear = !m.wear.is_empty()
+    for run in layer.runs {
+        let d = m.lists.clear_ones.draws[run.draw]
+        let use_custom = false
+        let pass = MaterialPass.blend_of(d.program, d.unlit)
+        if d.master != 0u32 && has_wear {
+            let w: view SceneMaterials = m.wear[0u64]
+            if w.programs.program(d.master, pass) is .Some(_) && w.shown.group(d.master, pass) is .Some(_) {
+                use_custom = true
+            }
+        }
+        let key = if use_custom { (d.master, pass.slot()) } else { (0u32, clear_prog_index(d.program)) }
+        if bound != .Some(key) {
+            if use_custom {
+                let w: view SceneMaterials = m.wear[0u64]
+                if !w.shown.bind(mut e, w.programs, d.master, pass) { continue }
+            } else {
+                let .Some(c) = m.clear[key.1] else { continue }
+                let (.Some(group), .Some(behind)) = (c.group, c.behind) else { continue }
+                e.set_render_pipeline(c.pipeline)
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, behind, [])
+            }
+            e.set_vertex_buffer(0u32, m.rows.draw_ids.buffer, 0u32, 0u32)
+            e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
+            bound = .Some(key)
+        }
+        e.draw_indexed(d.count, run.to - run.from, d.first, 0i32, run.from)
+    }
+}

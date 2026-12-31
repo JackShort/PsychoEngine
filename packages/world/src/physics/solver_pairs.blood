@@ -1,0 +1,458 @@
+/// Finds and examines the pairs of a tick, and wakes the sleepers that they touch.
+namespace world
+
+/// What is the same for all bodies of a tick.
+@derive(Copy)
+struct TickRules {
+    pub gravity: pe_math.DVec3
+    pub water_y: f64
+    /// The tick, if a plugin has water
+    pub water_tick: Option<u32>
+    pub tick_dt: f64
+    pub substeps: u64
+    /// Seconds in a substep
+    pub h: f64
+    pub bias_iters: u64
+    pub joint_passes: JointPasses
+    pub spec_cfg: f64
+    /// How far apart two bodies may be and still get contacts
+    pub spec: f64
+}
+
+@deterministic
+fn TickRules.new(config: PhysicsConfig, water_y: f32, water_tick: Option<u32>, rate: f32) -> TickRules {
+    let tick_dt = rate.to_f64() / HZ.to_f64()
+    let substeps = config.substeps.to_u64()
+    let bias_iters_raw = (config.iterations.to_u64() + substeps - 1u64) / substeps
+    let spec_cfg = if config.plane is .Some(_) { 0.0 } else { config.speculative_distance.to_f64() }
+    TickRules {
+        gravity: vec3_d(config.effective_gravity())
+        water_y: water_y.to_f64()
+        water_tick: if config.plane is .None { water_tick } else { .None }
+        tick_dt: tick_dt
+        substeps: substeps
+        h: tick_dt / substeps.to_f64()
+        bias_iters: if bias_iters_raw < 1u64 { 1u64 } else { bias_iters_raw }
+        joint_passes: JointPasses.new(config.iterations)
+        spec_cfg: spec_cfg
+        spec: if spec_cfg > 0.0 { pe_math.f64_max(spec_cfg, PHYS_MARGIN) } else { PHYS_MARGIN }
+    }
+}
+
+/// The pairs of bodies that may touch, in order, with the ground as the last body: on their way
+/// through the whole tick (`swept`) or where they are now, `pad` larger on every side. False if one
+/// of them reaches bodies that were left out. Those take part now, and the tick has to start over.
+fn find_pairs(
+    mut w: Physics,
+    rules: TickRules,
+    terrain: Terrain,
+    is_partial: bool,
+    bodies: [Rigid],
+    excluded: [BodyPair],
+    swept: bool,
+    pad: f64,
+    mut candidates: Vec<BodyPair>,
+) -> Result<bool, str> {
+    let end = bodies.len() - 1u64
+    let tick_dt = rules.tick_dt
+    let use_broad_bvh = !is_partial && end >= 64u64
+    if use_broad_bvh && !w.static_broad_valid {
+        w.static_broad_bvh = std.Cow.new(build_static_broad_bvh(w.entries.view_of(), w.config.plane))
+        w.static_broad_valid = true
+    }
+    let mobile_ivs = Vec.new<BroadInterval>()
+    let fixed_ivs = Vec.new<BroadInterval>()
+    let flat = terrain.is_flat_plane()
+    let elev = terrain.elevation.to_f64()
+
+    let ev_broad = w.entries.view_of()
+    for i in 0u64..end {
+        let r: view Rigid = bodies[i]
+        if !r.enabled { continue }
+        if r.kind is .Static {
+            if !use_broad_bvh {
+                let b = rigid_bounds(ev_broad, r).grow(PHYS_MARGIN)
+                fixed_ivs.push(BroadInterval { index: i, bounds: b })
+            }
+        } else {
+            let b = if swept {
+                let accel = estimated_accel(bodies, r, rules.gravity)
+                let d = r.v.scale(tick_dt).add(accel.scale(0.5 * tick_dt * tick_dt))
+                rigid_swept_bounds(ev_broad, r, d, r.w.scale(tick_dt)).grow(pad)
+            } else {
+                rigid_bounds(ev_broad, r).grow(pad)
+            }
+            if (w.config.plane is .None) && r.terrain_on && !(terrain.form is .Void) && (w.config.terrain_layer & r.mask) != 0u32 {
+                if !flat || b.min.y <= elev + PHYS_MARGIN {
+                    candidates.push(BodyPair { a: i, b: end })
+                }
+            }
+            mobile_ivs.push(BroadInterval { index: i, bounds: b })
+        }
+    }
+
+    if is_partial {
+        let reached = Vec.new<u32>()
+        for mi in 0u64..mobile_ivs.len() {
+            let idx = mobile_ivs[mi].index
+            let b = mobile_ivs[mi].bounds
+            let r: view Rigid = bodies[idx]
+            let size = pe_math.f64_max(b.max.x - b.min.x, pe_math.f64_max(b.max.y - b.min.y, b.max.z - b.min.z))
+            let near_raw = 0.01 + (r.v.length() + r.w.length() * size) * tick_dt
+            let near = pe_math.f64_min(near_raw, 0.5 * size + 0.01)
+            w.sleep_groups.view().reach(b, 8.0 * near, mut reached)
+        }
+        if !reached.is_empty() {
+            for ri in 0u64..reached.len() {
+                let groups = w.sleep_groups.edit()
+                groups[0u64].include_body(reached[ri])
+            }
+            return .Ok(false)
+        }
+    }
+
+    if use_broad_bvh {
+        broad_collect_pairs_bvh(
+            mobile_ivs.view_of(), w.static_broad_bvh.view(), bodies, excluded, mut candidates,
+        )
+    } else if end >= 64u64 {
+        // Large partial tick (>= 64 active bodies): use O(N log N) 3D BVH instead of O(N^2) X-SAP!
+        let f_items = Vec.with_capacity<QueryBvhItem>(fixed_ivs.len())
+        for fi in 0u64..fixed_ivs.len() {
+            f_items.push(QueryBvhItem { bounds: fixed_ivs[fi].bounds, entry_idx: fixed_ivs[fi].index.to_u32() })
+        }
+        let partial_static_bvh = QueryBvh.build(move f_items)
+        broad_collect_pairs_bvh(
+            mobile_ivs.view_of(), partial_static_bvh, bodies, excluded, mut candidates,
+        )
+    } else {
+        broad_collect_pairs(mobile_ivs.view_of(), fixed_ivs.view_of(), mut candidates, |lo, hi| {
+            let a: view Rigid = bodies[lo]
+            let b: view Rigid = bodies[hi]
+            (a.layer & b.mask) != 0u32
+                && (b.layer & a.mask) != 0u32
+                && (a.group == 0u32 || a.group != b.group)
+                && !pair_is_excluded(excluded, lo, hi)
+        })
+    }
+
+    let most_p = w.most_pairs()
+    let idle_pairs = if is_partial { w.sleep_groups.view().idle_pairs } else { 0u64 }
+    if candidates.len() + idle_pairs > most_p {
+        return .Err("More than ${most_p} pairs of bodies overlap in one tick")
+    }
+    .Ok(true)
+}
+
+@deterministic
+priv fn examine_pair(entries: [std.Cow<BodyEntry>], bodies: [Rigid], rules: TickRules, terrain: Terrain, swept: bool, exact_ccd: bool, pad: f64, p: BodyPair) -> Patch {
+    if swept { return patch_tick_pair(entries, bodies, terrain, rules.gravity, rules.spec_cfg, rules.tick_dt, p.a, p.b) }
+    // Keep TOI pairs out of the speculative manifold until impact. Other
+    // pairs in this substep still need their normal speculative distance.
+    let exact = bodies[p.a].sensor || bodies[p.b].sensor
+        || (exact_ccd && (bodies[p.a].ccd || bodies[p.b].ccd))
+    let margin = if exact { PHYS_MARGIN } else { pad }
+    patch_at_pair(entries, bodies, terrain, p.a, p.b, margin)
+}
+
+/// Where the bodies of each pair touch, or nearly do. Threads share the work if it is worth it
+/// (`WORKER_LOAD = 128`, `POLYHEDRAL = 16`).
+fn examine_pairs(
+    entries: [std.Cow<BodyEntry>],
+    bodies: [Rigid],
+    rules: TickRules,
+    terrain: Terrain,
+    swept: bool,
+    exact_ccd: bool,
+    pad: f64,
+    candidates: [BodyPair],
+) -> Vec<WitnessedPatch> {
+    let end = bodies.len() - 1u64
+    let nc = candidates.len()
+    let patches = Vec.with_capacity<WitnessedPatch>(nc)
+    let np_load: u64 = 0u64
+    for k in 0u64..nc {
+        let p = candidates[k]
+        patches.push(WitnessedPatch { pair: p, patch: Patch.empty() })
+        let ea: view BodyEntry = entries[bodies[p.a].entry_idx.to_u64()].view()
+        let ba: view Body = ea.body.view()
+        let a_round = (ba.shape is .Sphere { .. }) || (ba.shape is .Capsule { .. })
+        let b_round = p.b == end || {
+            let eb: view BodyEntry = entries[bodies[p.b].entry_idx.to_u64()].view()
+            let bb: view Body = eb.body.view()
+            (bb.shape is .Sphere { .. }) || (bb.shape is .Capsule { .. })
+        }
+        np_load += if a_round && b_round { 1u64 } else { 16u64 }
+    }
+    let threads = std.sync.SimPool.configured_threads()
+    if nc >= 4u64 && threads > 1u64 && np_load >= 256u64 {
+        let chunk_raw = (nc + threads * 4u64 - 1u64) / (threads * 4u64)
+        let chunk_len = if chunk_raw < 4u64 { 4u64 } else { chunk_raw }
+        let psl = patches.slice_mut(0u64, nc)
+        std.sync.SimPool.par_chunks_mut(mut psl, chunk_len, |_ci, mut chunk| {
+            for k in 0u64..chunk.len() {
+                let p = chunk[k].pair
+                chunk[k].patch = examine_pair(entries, bodies, rules, terrain, swept, exact_ccd, pad, p)
+            }
+        })
+    } else {
+        for k in 0u64..nc {
+            let p = patches[k].pair
+            patches[k].patch = examine_pair(entries, bodies, rules, terrain, swept, exact_ccd, pad, p)
+        }
+    }
+    patches
+}
+
+/// What the bodies of a tick, or of a part of it, have to do with each other.
+struct Touches {
+    pub touches: Vec<TouchItem>
+    /// Contacts that push nobody
+    pub unseen: Vec<ObsRec>
+    pub has_resting_support: Vec<bool>
+    /// Pairs to look at again after the bodies have moved
+    pub pending_sensors: Vec<BodyPair>
+    pub pending_kinematic: Vec<BodyPair>
+}
+
+/// Sorts what `patches` found. It wakes sleepers that are led or lie otherwise than before. Contacts
+/// begin with the forces of `cached_manifolds`, or only of `some` of them. With `later`, pairs that do
+/// not touch yet are kept for the end of the tick.
+@deterministic
+fn collect_touches(
+    entries: [std.Cow<BodyEntry>],
+    mut bodies: [Rigid],
+    patches: [WitnessedPatch],
+    cached_manifolds: [std.Cow<CachedManifold>],
+    some: [u32],
+    only_some: bool,
+    later: bool,
+) -> Touches {
+    let nc = patches.len()
+    let unseen = Vec.new<ObsRec>()
+    let pending_sensors = Vec.new<BodyPair>()
+    let pending_kinematic = Vec.new<BodyPair>()
+    let touches = Vec.new<TouchItem>()
+    let has_resting_support = Vec.with_capacity<bool>(bodies.len())
+    for _ in 0u64..bodies.len() { has_resting_support.push(false) }
+
+    for k in 0u64..nc {
+        let wp: view WitnessedPatch = patches[k]
+        let i = wp.pair.a
+        let j = wp.pair.b
+        let is_sens = bodies[i].sensor || bodies[j].sensor
+        if is_sens {
+            if wp.patch.deepest_feature() is .Some((c, feat)) {
+                if c.gap <= PHYS_MARGIN {
+                    let (vn, vt) = relative_speeds(bodies[i], bodies[j], c)
+                    unseen.push(ObsRec { pair: wp.pair, contact: c, feature: feat, sensor: true, impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt })
+                } else if later {
+                    pending_sensors.push(wp.pair)
+                }
+            } else if later {
+                pending_sensors.push(wp.pair)
+            }
+            continue
+        }
+        if !bodies[i].is_dynamic() && !bodies[j].is_dynamic() {
+            if wp.patch.deepest_feature() is .Some((c, feat)) {
+                if c.gap <= PHYS_MARGIN {
+                    let (vn, vt) = relative_speeds(bodies[i], bodies[j], c)
+                    unseen.push(ObsRec { pair: wp.pair, contact: c, feature: feat, sensor: false, impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt })
+                    for pi in 0u64..wp.patch.count {
+                        let pc: view Contact = wp.patch.data[pi]
+                        if pc.gap <= PHYS_MARGIN {
+                            bodies[i].mark_support(j, pc.n.dot(bodies[i].up))
+                            bodies[j].mark_support(i, pc.n.neg().dot(bodies[j].up))
+                        }
+                    }
+                } else if later && (!dvec3_is_zero(bodies[i].v) || !dvec3_is_zero(bodies[i].w) || !dvec3_is_zero(bodies[j].v) || !dvec3_is_zero(bodies[j].w)) {
+                    pending_kinematic.push(wp.pair)
+                }
+            } else if later && (!dvec3_is_zero(bodies[i].v) || !dvec3_is_zero(bodies[i].w) || !dvec3_is_zero(bodies[j].v) || !dvec3_is_zero(bodies[j].w)) {
+                pending_kinematic.push(wp.pair)
+            }
+            continue
+        }
+        let .Some(c) = wp.patch.deepest() else { continue }
+        let cached = if bodies[j].entry_idx == NONE_U32 {
+            find_cached_manifold_subset(cached_manifolds, some, only_some, entries[bodies[i].entry_idx.to_u64()].view().id, GROUND_ID)
+        } else {
+            find_cached_manifold_subset(cached_manifolds, some, only_some, entries[bodies[i].entry_idx.to_u64()].view().id, entries[bodies[j].entry_idx.to_u64()].view().id)
+        }
+        if c.gap <= PHYS_MARGIN {
+            // The deck that a sleeper rides on does not wake it
+            if bodies[j].kind is .Kinematic && (!dvec3_is_zero(bodies[j].v) || !dvec3_is_zero(bodies[j].w)) && bodies[i].frame != .Some(j) {
+                bodies[i].wake()
+            }
+            if bodies[i].kind is .Kinematic && (!dvec3_is_zero(bodies[i].v) || !dvec3_is_zero(bodies[i].w)) && bodies[j].frame != .Some(i) {
+                bodies[j].wake()
+            }
+            if c.gap < -PHYS_MARGIN && (bodies[i].sleeping || bodies[j].sleeping) {
+                let changed = if cached == NONE_U32 {
+                    true
+                } else {
+                    let cm: view CachedManifold = cached_manifolds[cached.to_u64()].view()
+                    let ao = bodies[i].origin()
+                    let bo = bodies[j].origin()
+                    let tol = 4.0 * PHYS_MARGIN
+                    let bad_n = c.n.dot(vec3_d(cm.normal)) < 0.999
+                    if bad_n {
+                        true
+                    } else {
+                        let any_ok = false
+                        for pi in 0u64..cm.points.len() {
+                            let wa = cm.points[pi].world_a(ao, bodies[i].q)
+                            let wb = cm.points[pi].world_b(bo, bodies[j].q)
+                            if std.f64.abs(c.p.sub(wa).dot(c.n)) <= tol && std.f64.abs(c.p.sub(wb).dot(c.n)) <= tol {
+                                any_ok = true; break
+                            }
+                        }
+                        !any_ok
+                    }
+                }
+                if changed {
+                    bodies[i].wake()
+                    bodies[j].wake()
+                }
+            }
+            for pi in 0u64..wp.patch.count {
+                let pc: view Contact = wp.patch.data[pi]
+                if pc.gap <= PHYS_MARGIN {
+                    if pc.n.dot(bodies[i].up) > 0.05 { has_resting_support[i] = true }
+                    if pc.n.neg().dot(bodies[j].up) > 0.05 { has_resting_support[j] = true }
+                }
+            }
+        }
+        touches.push(TouchItem { patch_idx: k.to_u32(), cached_idx: cached, rows: wp.patch.count.to_u32() })
+    }
+    Touches {
+        touches: move touches, unseen: move unseen, has_resting_support: move has_resting_support,
+        pending_sensors: move pending_sensors, pending_kinematic: move pending_kinematic,
+    }
+}
+
+@deterministic
+priv fn should_wake_sleeper(
+    entries: [std.Cow<BodyEntry>],
+    aw: view Rigid,
+    sl: view Rigid,
+    c: Contact,
+    n_to_s: pe_math.DVec3,
+    tick_dt: f64,
+    wake_speed_sq: f64,
+    wake_closing: f64,
+) -> bool {
+    let touching = c.gap <= PHYS_MARGIN
+    let va = aw.v.add(aw.w.cross(c.p.sub(aw.p)))
+    let closing = va.dot(n_to_s)
+    let will_hit = touching || (closing > 0.0 && closing * tick_dt >= c.gap - PHYS_MARGIN)
+    if !will_hit { return false }
+    let reach = rigid_reach(entries, aw)
+    let fast = aw.v.length_squared() > wake_speed_sq || aw.w.length_squared() * reach * reach > wake_speed_sq || closing > wake_closing
+    let framed = aw.frame is .Some(_) || sl.frame is .Some(_)
+    fast || (touching && (n_to_s.dot(sl.up) > 0.05 || aw.mass_inv < 0.5 * sl.mass_inv || framed))
+}
+
+/// Wakes sleepers that nothing holds any more, and all that a waking body or joint disturbs.
+@deterministic
+fn wake_sleepers(
+    entries: [std.Cow<BodyEntry>],
+    joints: [Joint],
+    links: [LinkItem],
+    rules: TickRules,
+    mut bodies: [Rigid],
+    patches: [WitnessedPatch],
+    touches: [TouchItem],
+    has_resting_support: [bool],
+) {
+    let nb_all = bodies.len()
+    let n_links = links.len()
+    let tick_dt = rules.tick_dt
+    // Wake unsupported sleepers
+    if !dvec3_is_zero(rules.gravity) {
+        let held_arr = Vec.with_capacity<bool>(nb_all)
+        if !links.is_empty() {
+            let par = Vec.with_capacity<u64>(nb_all)
+            let anc = Vec.with_capacity<bool>(nb_all)
+            for i in 0u64..nb_all {
+                par.push(i)
+                anc.push(bodies[i].enabled && (!bodies[i].is_dynamic() || has_resting_support[i]))
+            }
+            for li in 0u64..n_links {
+                let lk = links[li]
+                if !bodies[lk.a].enabled || !bodies[lk.b].enabled { continue }
+                let ra = uf_root(mut par.slice_mut(0u64, nb_all), lk.a)
+                let rb = uf_root(mut par.slice_mut(0u64, nb_all), lk.b)
+                let mn = if ra < rb { ra } else { rb }
+                let mx = if ra < rb { rb } else { ra }
+                par[mx] = mn
+                anc[mn] = anc[ra] || anc[rb]
+            }
+            for i in 0u64..nb_all { held_arr.push(anc[uf_root(mut par.slice_mut(0u64, nb_all), i)]) }
+        }
+        for i in 0u64..nb_all {
+            let is_h = !held_arr.is_empty() && held_arr[i]
+            if bodies[i].enabled && bodies[i].is_dynamic() && bodies[i].sleeping
+                && bodies[i].gravity_scale != 0.0f32 && !has_resting_support[i] && !is_h
+                && !bodies[i].pulled_out(rules.gravity)
+            {
+                bodies[i].wake()
+            }
+        }
+    }
+
+    // Propagate wake across joints and touches
+    for li in 0u64..n_links {
+        let lk = links[li]
+        if !bodies[lk.a].enabled || !bodies[lk.b].enabled { continue }
+        let any_sl = (bodies[lk.a].is_dynamic() && bodies[lk.a].sleeping) || (bodies[lk.b].is_dynamic() && bodies[lk.b].sleeping)
+        if !any_sl { continue }
+        if wakes_dormant_joint(joints[lk.joint_idx], bodies[lk.a].to_solver_body(lk.a), bodies[lk.b].to_solver_body(lk.b), rules.h, tick_dt) {
+            if bodies[lk.a].is_dynamic() { bodies[lk.a].wake() }
+            if bodies[lk.b].is_dynamic() { bodies[lk.b].wake() }
+        }
+    }
+    let wake_speed_sq: f64 = 0.04
+    let wake_closing: f64 = 0.08
+    for ti in 0u64..touches.len() {
+        let wp: view WitnessedPatch = patches[touches[ti].patch_idx.to_u64()]
+        let .Some(c) = wp.patch.deepest() else { continue }
+        let i = wp.pair.a
+        let j = wp.pair.b
+        if bodies[i].is_dynamic() && !bodies[j].is_dynamic() && bodies[i].sleeping && bodies[i].frame != .Some(j) {
+            if !dvec3_is_zero(bodies[j].v) || !dvec3_is_zero(bodies[j].w) {
+                let vb = bodies[j].v.add(bodies[j].w.cross(c.p.sub(bodies[j].p)))
+                if c.gap <= PHYS_MARGIN || vb.dot(c.n) * tick_dt >= c.gap - PHYS_MARGIN { bodies[i].wake() }
+            }
+        } else if bodies[j].is_dynamic() && !bodies[i].is_dynamic() && bodies[j].sleeping && bodies[j].frame != .Some(i) {
+            if !dvec3_is_zero(bodies[i].v) || !dvec3_is_zero(bodies[i].w) {
+                let va = bodies[i].v.add(bodies[i].w.cross(c.p.sub(bodies[i].p)))
+                if c.gap <= PHYS_MARGIN || va.dot(c.n.neg()) * tick_dt >= c.gap - PHYS_MARGIN { bodies[j].wake() }
+            }
+        }
+    }
+    while true {
+        let changed = false
+        for li in 0u64..n_links {
+            let lk = links[li]
+            if !bodies[lk.a].enabled || !bodies[lk.b].enabled || !bodies[lk.a].is_dynamic() || !bodies[lk.b].is_dynamic() { continue }
+            if !bodies[lk.a].sleeping && bodies[lk.b].sleeping { bodies[lk.b].wake(); changed = true }
+            else if !bodies[lk.b].sleeping && bodies[lk.a].sleeping { bodies[lk.a].wake(); changed = true }
+        }
+        for ti in 0u64..touches.len() {
+            let wp: view WitnessedPatch = patches[touches[ti].patch_idx.to_u64()]
+            let i = wp.pair.a
+            let j = wp.pair.b
+            if !bodies[i].is_dynamic() || !bodies[j].is_dynamic() { continue }
+            if bodies[i].sleeping == bodies[j].sleeping { continue }
+            let .Some(c) = wp.patch.deepest() else { continue }
+            let (awake_i, sleep_i, n_to_s) = if !bodies[i].sleeping { (i, j, c.n.neg()) } else { (j, i, c.n) }
+            if should_wake_sleeper(entries, bodies[awake_i], bodies[sleep_i], c, n_to_s, tick_dt, wake_speed_sq, wake_closing) {
+                bodies[sleep_i].wake()
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+}

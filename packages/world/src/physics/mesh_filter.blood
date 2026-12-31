@@ -1,0 +1,347 @@
+/// Turns the normals of contacts at the inner edges of a mesh.
+namespace world
+
+@deterministic
+priv fn filter_single_edge(
+    edge: MeshEdgeData,
+    p_a: pe_math.DVec3,
+    p_b: pe_math.DVec3,
+    n_t: pe_math.DVec3,
+    q_ref: pe_math.DVec3,
+    n_local: pe_math.DVec3,
+    ref_local: pe_math.DVec3,
+) -> (MeshEdgeFilter, pe_math.DVec3, pe_math.DVec3) {
+    let e_hat = p_b.sub(p_a).normalize_or_zero()
+    let u_1 = e_hat.cross(n_t).normalize_or_zero()
+    if !edge.has_neighbor || dvec3_is_zero(e_hat) || dvec3_is_zero(u_1) {
+        return (.Boundary, e_hat, u_1)
+    }
+    let upper = edge.upper
+    let lower = edge.lower
+    let ref_dir = ref_local.sub(q_ref)
+    let rx = ref_dir.dot(u_1)
+    let ry = ref_dir.dot(n_t)
+    let nx = n_local.dot(u_1)
+    let ny = n_local.dot(n_t)
+    let has_ref = rx * rx + ry * ry > 1.0e-12
+    let has_n = nx * nx + ny * ny > 1.0e-12
+    let alpha_ref = if has_ref { pe_math.libm_atan2(ry, rx) } else { 0.0 }
+    let alpha_n = if has_n { pe_math.libm_atan2(ny, nx) } else { 0.0 }
+
+    let is_upper = if has_ref && alpha_ref > upper + 1.0e-6 {
+        true
+    } else if has_ref && alpha_ref < lower - 1.0e-6 {
+        false
+    } else if has_n && alpha_n > upper + 1.0e-6 {
+        true
+    } else if has_n && alpha_n < lower - 1.0e-6 {
+        false
+    } else if std.f64.abs(ry) > 1.0e-12 {
+        ry >= 0.0
+    } else {
+        ny >= 0.0
+    }
+
+    if is_upper {
+        if upper >= -MESH_FLAT_TOL {
+            let valid = n_local.dot(n_t) > 1.0 - 1.0e-9
+            return (.FlatOrConcave { face_n: n_t, valid }, e_hat, u_1)
+        }
+        let cone_lo = upper + pe_math.FRAC_PI_2_F64
+        let cone_hi = pe_math.FRAC_PI_2_F64
+        if has_n && alpha_n >= cone_lo - 1.0e-5 && alpha_n <= cone_hi + 1.0e-5 {
+            return (.ConvexValid, e_hat, u_1)
+        }
+        let (sin_u, cos_u) = pe_math.libm_sin_cos(upper)
+        let neighbor_n = u_1.scale(-sin_u).add(n_t.scale(cos_u)).normalize()
+        let clamped = if has_n {
+            let n_2d = u_1.scale(nx).add(n_t.scale(ny)).normalize()
+            if n_2d.dot(neighbor_n) > n_2d.dot(n_t) { neighbor_n } else { n_t }
+        } else {
+            n_t
+        }
+        (.ConvexClamped { n: clamped }, e_hat, u_1)
+    } else {
+        let face_n = n_t.neg()
+        if lower <= MESH_FLAT_TOL {
+            let valid = n_local.dot(face_n) > 1.0 - 1.0e-9
+            return (.FlatOrConcave { face_n, valid }, e_hat, u_1)
+        }
+        let cone_lo = -pe_math.FRAC_PI_2_F64
+        let cone_hi = lower - pe_math.FRAC_PI_2_F64
+        if has_n && alpha_n >= cone_lo - 1.0e-5 && alpha_n <= cone_hi + 1.0e-5 {
+            return (.ConvexValid, e_hat, u_1)
+        }
+        let (sin_l, cos_l) = pe_math.libm_sin_cos(lower)
+        let neighbor_n = u_1.scale(sin_l).sub(n_t.scale(cos_l)).normalize()
+        let clamped = if has_n {
+            let n_2d = u_1.scale(nx).add(n_t.scale(ny)).normalize()
+            if n_2d.dot(neighbor_n) > n_2d.dot(face_n) { neighbor_n } else { face_n }
+        } else {
+            face_n
+        }
+        (.ConvexClamped { n: clamped }, e_hat, u_1)
+    }
+}
+
+@deterministic
+priv fn mesh_filter_edge_helper(
+    t: MeshTree,
+    tri: u64,
+    tri_local: [pe_math.DVec3; 3],
+    e: u64,
+    q_ref: pe_math.DVec3,
+    n_local: pe_math.DVec3,
+    ref_local: pe_math.DVec3,
+) -> Option<pe_math.DVec3> {
+    let (outcome, _, _) = filter_single_edge(
+        t.tri_edges[tri][e],
+        tri_local[e],
+        tri_local[(e + 1u64) % 3u64],
+        t.tri_normals[tri],
+        q_ref,
+        n_local,
+        ref_local,
+    )
+    match outcome {
+        .Boundary => .None
+        .ConvexValid => .None
+        .FlatOrConcave { face_n, valid } => if valid { .None } else { .Some(face_n) }
+        .ConvexClamped { n: c } => if c.dot(n_local) > 1.0 - 1.0e-9 { .None } else { .Some(c) }
+    }
+}
+
+@deterministic
+priv fn mesh_filter_mixed_vertex(
+    t: MeshTree,
+    tri: u64,
+    tri_local: [pe_math.DVec3; 3],
+    e_open: u64,
+    q_ref: pe_math.DVec3,
+    n_local: pe_math.DVec3,
+    ref_local: pe_math.DVec3,
+    face_n: pe_math.DVec3,
+    fc_valid: bool,
+    u_fc: pe_math.DVec3,
+    u_open: pe_math.DVec3,
+    open: MeshEdgeFilter,
+) -> Option<pe_math.DVec3> {
+    let out_fc = n_local.dot(u_fc)
+    let out_open = n_local.dot(u_open)
+    if out_fc <= 1.0e-4 {
+        return match open {
+            .ConvexClamped { n: c } => if c.dot(n_local) <= 1.0 - 1.0e-9 { .Some(c) } else { .None }
+            _ => .None
+        }
+    }
+    if out_open <= 1.0e-4 {
+        return if !fc_valid { .Some(face_n) } else { .None }
+    }
+    let proj_raw = n_local.sub(u_fc.scale(out_fc)).normalize_or_zero()
+    let proj = if dvec3_is_zero(proj_raw) { face_n } else { proj_raw }
+    let (recheck, _, _) = filter_single_edge(
+        t.tri_edges[tri][e_open],
+        tri_local[e_open],
+        tri_local[(e_open + 1u64) % 3u64],
+        t.tri_normals[tri],
+        q_ref,
+        proj,
+        ref_local,
+    )
+    let out = match recheck {
+        .ConvexClamped { n: c } => c
+        .FlatOrConcave { face_n: fn2, valid } => if !valid { fn2 } else { proj }
+        _ => proj
+    }
+    if out.dot(n_local) <= 1.0 - 1.0e-9 { .Some(out) } else { .None }
+}
+
+@deterministic
+priv fn mesh_filter_vertex_helper(
+    t: MeshTree,
+    tri: u64,
+    tri_verts: [u16; 3],
+    tri_local: [pe_math.DVec3; 3],
+    k: u64,
+    q_ref: pe_math.DVec3,
+    n_local: pe_math.DVec3,
+    ref_local: pe_math.DVec3,
+) -> Option<pe_math.DVec3> {
+    let cv = t.canon[tri_verts[k].to_u64()].to_u64()
+    let flat_n = t.vertex_flat[cv]
+    if !dvec3_is_zero(flat_n) {
+        let d = ref_local.sub(q_ref).dot(flat_n)
+        let side_n = if std.f64.abs(d) > 1.0e-9 {
+            if d >= 0.0 { flat_n } else { flat_n.neg() }
+        } else if n_local.dot(flat_n) >= 0.0 {
+            flat_n
+        } else {
+            flat_n.neg()
+        }
+        return if n_local.dot(side_n) > 1.0 - 1.0e-9 { .None } else { .Some(side_n) }
+    }
+
+    let e_prev = (k + 2u64) % 3u64
+    let e_next = k
+    let n_t = t.tri_normals[tri]
+    let (f_prev, _, u_prev) = filter_single_edge(
+        t.tri_edges[tri][e_prev],
+        tri_local[e_prev],
+        tri_local[(e_prev + 1u64) % 3u64],
+        n_t,
+        q_ref,
+        n_local,
+        ref_local,
+    )
+    let (f_next, _, u_next) = filter_single_edge(
+        t.tri_edges[tri][e_next],
+        tri_local[e_next],
+        tri_local[(e_next + 1u64) % 3u64],
+        n_t,
+        q_ref,
+        n_local,
+        ref_local,
+    )
+
+    match f_prev {
+        .FlatOrConcave { face_n, valid: v1 } => match f_next {
+            .FlatOrConcave { valid: v2, .. } => if v1 && v2 { .None } else { .Some(face_n) }
+            _ => mesh_filter_mixed_vertex(t, tri, tri_local, e_next, q_ref, n_local, ref_local, face_n, v1, u_prev, u_next, f_next)
+        }
+        .ConvexClamped { n: c1 } => match f_next {
+            .FlatOrConcave { face_n, valid } => mesh_filter_mixed_vertex(t, tri, tri_local, e_prev, q_ref, n_local, ref_local, face_n, valid, u_next, u_prev, f_prev)
+            .ConvexClamped { n: c2 } => {
+                let out = if c1.dot(n_local) >= c2.dot(n_local) { c1 } else { c2 }
+                if out.dot(n_local) <= 1.0 - 1.0e-9 { .Some(out) } else { .None }
+            }
+            _ => {
+                let (recheck, _, _) = filter_single_edge(
+                    t.tri_edges[tri][e_next],
+                    tri_local[e_next],
+                    tri_local[(e_next + 1u64) % 3u64],
+                    n_t,
+                    q_ref,
+                    c1,
+                    ref_local,
+                )
+                let out = match recheck { .ConvexClamped { n: c2 } => c2, _ => c1 }
+                if out.dot(n_local) <= 1.0 - 1.0e-9 { .Some(out) } else { .None }
+            }
+        }
+        _ => match f_next {
+            .FlatOrConcave { face_n, valid } => mesh_filter_mixed_vertex(t, tri, tri_local, e_prev, q_ref, n_local, ref_local, face_n, valid, u_next, u_prev, f_prev)
+            .ConvexClamped { n: c } => {
+                let (recheck, _, _) = filter_single_edge(
+                    t.tri_edges[tri][e_prev],
+                    tri_local[e_prev],
+                    tri_local[(e_prev + 1u64) % 3u64],
+                    n_t,
+                    q_ref,
+                    c,
+                    ref_local,
+                )
+                let out = match recheck { .ConvexClamped { n: c2 } => c2, _ => c }
+                if out.dot(n_local) <= 1.0 - 1.0e-9 { .Some(out) } else { .None }
+            }
+            _ => .None
+        }
+    }
+}
+
+@deterministic
+pub fn MeshTree.filter_normal(
+    t: MeshTree,
+    tri: u64,
+    tri_verts: [u16; 3],
+    tri_local: [pe_math.DVec3; 3],
+    q_local: pe_math.DVec3,
+    n_local: pe_math.DVec3,
+    ref_local: pe_math.DVec3,
+) -> Option<pe_math.DVec3> {
+    let n_t = t.tri_normals[tri]
+    if dvec3_is_zero(n_t) { return .None }
+
+    let edge_d2: [f64; 3] = [0.0, 0.0, 0.0]
+    let edge_len: [f64; 3] = [0.0, 0.0, 0.0]
+    for e in 0u64..3u64 {
+        let a = tri_local[e]
+        let b = tri_local[(e + 1u64) % 3u64]
+        let ab = b.sub(a)
+        let len2 = ab.length_squared()
+        edge_len[e] = std.f64.sqrt(len2)
+        let s = if len2 > MESH_EDGE_EPS * MESH_EDGE_EPS {
+            pe_math.f64_clamp(q_local.sub(a).dot(ab) / len2, 0.0, 1.0)
+        } else {
+            0.0
+        }
+        edge_d2[e] = dvec3_dist_sq(q_local, a.add(ab.scale(s)))
+    }
+
+    let min_edge = pe_math.f64_min(pe_math.f64_min(edge_len[0u64], edge_len[1u64]), edge_len[2u64])
+    let tol = pe_math.f64_max(pe_math.f64_min(1.0e-4, 0.05 * min_edge), 1.0e-9)
+    let tol2 = tol * tol
+    let near_edge: [bool; 3] = [edge_d2[0u64] <= tol2, edge_d2[1u64] <= tol2, edge_d2[2u64] <= tol2]
+
+    let best_v_idx: i64 = -1i64
+    let best_v_d2: f64 = 1.0e308
+    for k in 0u64..3u64 {
+        let d2 = dvec3_dist_sq(q_local, tri_local[k])
+        let both_adj = near_edge[k] && near_edge[(k + 2u64) % 3u64]
+        if (d2 <= tol2 || both_adj) && (best_v_idx < 0i64 || d2 < best_v_d2) {
+            best_v_idx = k.to_i64()
+            best_v_d2 = d2
+        }
+    }
+    if best_v_idx >= 0i64 {
+        let vk = best_v_idx.to_u64()
+        return mesh_filter_vertex_helper(t, tri, tri_verts, tri_local, vk, tri_local[vk], n_local, ref_local)
+    }
+
+    let best_e_idx: i64 = -1i64
+    let best_e_d2: f64 = 1.0e308
+    for e in 0u64..3u64 {
+        if near_edge[e] && (best_e_idx < 0i64 || edge_d2[e] < best_e_d2) {
+            best_e_idx = e.to_i64()
+            best_e_d2 = edge_d2[e]
+        }
+    }
+    if best_e_idx >= 0i64 {
+        return mesh_filter_edge_helper(t, tri, tri_local, best_e_idx.to_u64(), q_local, n_local, ref_local)
+    }
+
+    if std.f64.abs(n_local.dot(n_t)) >= 1.0 - 1.0e-6 {
+        return .None
+    }
+
+    // Fallback for non-face contacts whose witness was placed off-edge (e.g. an unclipped
+    // speculative box-face witness): identify the supporting vertex or edge in direction `+n_local`.
+    let d0 = tri_local[0u64].dot(n_local)
+    let d1 = tri_local[1u64].dot(n_local)
+    let d2 = tri_local[2u64].dot(n_local)
+    let max_dot = pe_math.f64_max(pe_math.f64_max(d0, d1), d2)
+    let max_edge = pe_math.f64_max(pe_math.f64_max(edge_len[0u64], edge_len[1u64]), edge_len[2u64])
+    let sup_tol = 1.0e-4 * pe_math.f64_max(max_edge, 1.0e-3)
+    let in_sup: [bool; 3] = [
+        max_dot - d0 <= sup_tol,
+        max_dot - d1 <= sup_tol,
+        max_dot - d2 <= sup_tol,
+    ]
+    let cnt: u64 = (if in_sup[0u64] { 1u64 } else { 0u64 })
+        + (if in_sup[1u64] { 1u64 } else { 0u64 })
+        + (if in_sup[2u64] { 1u64 } else { 0u64 })
+    if cnt == 2u64 {
+        for e in 0u64..3u64 {
+            if in_sup[e] && in_sup[(e + 1u64) % 3u64] {
+                let mid = tri_local[e].add(tri_local[(e + 1u64) % 3u64]).scale(0.5)
+                return mesh_filter_edge_helper(t, tri, tri_local, e, mid, n_local, ref_local)
+            }
+        }
+    } else if cnt == 1u64 {
+        for k in 0u64..3u64 {
+            if in_sup[k] {
+                return mesh_filter_vertex_helper(t, tri, tri_verts, tri_local, k, tri_local[k], n_local, ref_local)
+            }
+        }
+    }
+    .None
+}

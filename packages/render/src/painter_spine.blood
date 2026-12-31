@@ -1,0 +1,703 @@
+/// The ten slots of a painter's frame: switches, binned visibility and HDR10 output.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 15. W10B-SPINE: Live 10-Slot Execution Spine & Wave W10 GPU Stage Wiring
+//     (`W10-G1..G7`, `RenderToggles`, 0 VRAM when dormant, 0 leaked leases)
+// ---------------------------------------------------------------------------
+
+/// Optional Wave W10 GPU stages (`W10-G2`, `W10-G6`) mounted into `LiveFrameSpine` slots.
+/// Hardware RT TLAS, ReSTIR DI/GI/PT, RT Translucency, and NRC live in `plugins/ray-tracing` behind
+/// `pe_plugin.LightingExtension`; 100k+ Strand Hair Groom lives in `plugins/hair` behind `pe_plugin.RenderPlugin`
+/// (0 GPU allocations in core).
+/// All GPU handles stay `.None` (0 VRAM, 0 GPU leases) until activated via `RenderToggles`
+/// or `game.json`, and release cleanly on toggle-off, resize, or `Painter.give_back`.
+pub struct PainterW10Stages {
+    // Unified Real-Scene Triangle BVH + Shadow-Caster Vertices Cache (shared across external ShadowProvider, LightingExtension, and Path Tracer)
+    pub scene_bvh: Option<GiPtBvh> = .None
+    pub scene_bvh_digest: u64 = 0u64
+    pub vsm_caster_verts: Vec<[f32; 3]> = []
+
+    // W10-G2: Substrate Material-Binned Visibility Buffer Resolve (`VisResolve`)
+    pub vis_binned: Option<MaterialBinnedVisResolve> = .None
+    pub vis_materials: Option<SubstrateMaterialTable> = .None
+    pub vis_scene_cache: Option<VisBinSyntheticScene> = .None
+    pub vis_inst_mat_slots: Vec<u32> = []
+    pub vis_mat_digest: u64 = 0u64
+    pub vis_bindless_views: Vec<u32> = []
+    pub vis_bindless_sampler: u32 = 0u32
+    pub vis_deferred_stage_a_ready: bool = false
+    pub last_vis_binned_used: bool = false
+
+    // W10-G6: HDR10 PQ Rec.2020 / EDR / HLG + SDR-in-HDR UI Compositing (`DisplayEncode`)
+    pub hdr10_config: Hdr10DisplayConfig = Hdr10DisplayConfig.hdr10_1000_nit()
+    pub hdr10_display: Option<Hdr10DisplayStage> = .None
+    pub hdr10_target: Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView, [u32; 2], u32)> = .None
+    pub hdr10_ui_overlay: Option<pe_gpu_abi.ImageView> = .None
+    pub last_hdr10_used: bool = false
+
+    // Upscaler preference metadata forwarded to external `pe_plugin.UpscalerProvider`s (0 GPU resources in core).
+    pub upscaler_policy: UpscalerPolicy = UpscalerPolicy {}
+    pub upscaler_adapter: Option<UpscalerAdapterProfile> = .None
+}
+
+pub fn PainterW10Stages.new() -> PainterW10Stages {
+    PainterW10Stages {}
+}
+
+pub fn PainterW10Stages.has_any_resources(w: PainterW10Stages) -> bool {
+    !(w.vis_binned is .None)
+        || !(w.hdr10_display is .None)
+        || !(w.hdr10_target is .None)
+}
+
+fn PainterW10Stages.release_vis_binned(mut w: PainterW10Stages, mut k: Keeper) {
+    if std.mem.replace(mut w.vis_binned, Option<MaterialBinnedVisResolve>.None) is .Some(v) {
+        v.retire(mut k.dev)
+    }
+    w.vis_scene_cache = .None
+    w.vis_mat_digest = 0u64
+    w.vis_deferred_stage_a_ready = false
+    w.last_vis_binned_used = false
+}
+
+fn PainterW10Stages.release_hdr10_target(mut w: PainterW10Stages, mut k: Keeper) {
+    if std.mem.replace(mut w.hdr10_target, Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView, [u32; 2], u32)>.None) is .Some((img, v, _, _)) {
+        k.let_go([v.lease])
+        k.release(.Rest, img)
+    }
+}
+
+fn PainterW10Stages.release_hdr10(mut w: PainterW10Stages, mut k: Keeper) {
+    w.release_hdr10_target(mut k)
+    if std.mem.replace(mut w.hdr10_display, Option<Hdr10DisplayStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.give_back(mut k)
+    }
+    w.last_hdr10_used = false
+}
+
+fn PainterW10Stages.on_resize(mut w: PainterW10Stages, mut k: Keeper, drawn_changed: bool) {
+    if drawn_changed {
+        w.release_vis_binned(mut k)
+    }
+    w.release_hdr10_target(mut k)
+}
+
+fn PainterW10Stages.give_back(mut w: PainterW10Stages, mut k: Keeper) {
+    w.release_vis_binned(mut k)
+    w.release_hdr10(mut k)
+}
+
+/// Active `RenderToggles` driving `LiveFrameSpine`, `Signals` specialization, and W10 GPU stages.
+pub fn Painter.render_toggles(t: Painter) -> RenderToggles { t.extras.toggles }
+
+/// Updates `RenderToggles` on a live `Painter`:
+/// - Releases any disabled Wave W10 GPU stages immediately (0 retained VRAM / GPU leases).
+/// - Rebuilds `t.module` + forward pipelines when compile-time `Signals` specialization flags change.
+pub fn Painter.set_render_toggles(mut t: Painter, mut k: Keeper, toggles: RenderToggles) fails { ShaderError, pe_gpu_abi.AbiError } {
+    let old = t.extras.toggles
+    t.extras.toggles = toggles
+    if toggles.vsm != old.vsm {
+        t.set_shadow_mode(mut k, if toggles.vsm { .Vsm } else { .Csm })
+    }
+    if toggles.mega_lights != old.mega_lights {
+        t.set_mega_lights(mut k, toggles.mega_lights)
+    }
+    if !toggles.vis_binned { t.extras.w10.release_vis_binned(mut k) }
+    if !toggles.restir_gi_pt && !t.mega_lights_enabled {
+        t.release_w12_compose(mut k)
+    }
+    if !toggles.hdr10_display { t.extras.w10.release_hdr10(mut k) }
+    let next_signals = t.signals.with_toggles(toggles)
+    if Signals.specialization_changed(t.signals, next_signals) {
+        t.signals = next_signals
+        t.rebuild_forward_module(mut k)?
+    }
+}
+
+/// Live 10-slot execution spine snapshot from the last `Painter.draw*` call.
+pub fn Painter.frame_spine(t: Painter) -> view LiveFrameSpine from { t } { t.extras.spine }
+pub fn Painter.frame_spine_json(t: Painter) -> str { t.extras.spine.to_json() }
+pub fn Painter.spine_slot_executed(t: Painter, slot: SpineSlot) -> bool { t.extras.spine.slot_was_executed(slot) }
+pub fn Painter.spine_stage_executed(t: Painter, stage_name: str) -> bool { t.extras.spine.stage_executed(stage_name) }
+pub fn Painter.has_w10_resources(t: Painter) -> bool { t.extras.w10.has_any_resources() }
+
+pub fn Painter.vsm_caster_vert_count(t: Painter) -> u64 { t.extras.w10.vsm_caster_verts.len() }
+pub fn Painter.scene_bvh_tri_count(t: Painter) -> u64 {
+    match t.extras.w10.scene_bvh {
+        .Some(bvh) => bvh.tris.len()
+        .None => 0u64
+    }
+}
+pub fn Painter.uses_vis_binned(t: Painter) -> bool { t.extras.w10.last_vis_binned_used }
+pub fn Painter.uses_hdr10_display(t: Painter) -> bool { t.extras.w10.last_hdr10_used }
+
+/// Installs an optional hardware `binding_array` bindless texture table onto Deferred Material-Binned VisBuffer.
+pub fn Painter.set_vis_bindless_textures(
+    mut t: Painter,
+    mut k: Keeper,
+    texture_views: [u32],
+    sampler_id: u32,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    t.extras.w10.vis_bindless_views = [texture_views[i] for i in 0u64..texture_views.len()]
+    t.extras.w10.vis_bindless_sampler = sampler_id
+    if std.mem.replace(mut t.extras.w10.vis_binned, Option<MaterialBinnedVisResolve>.None) is .Some(vb_in) {
+        let vb = move vb_in
+        let res = try vb.set_deferred_bindless_textures(mut k.dev, texture_views, sampler_id)
+        t.extras.w10.vis_binned = .Some(move vb)
+        match res {
+            .Ok(ok) => { return ok }
+            .Err(err) => { fail err }
+        }
+    }
+    !texture_views.is_empty()
+}
+
+/// Installs an SDR-in-HDR UI overlay view composited before PQ/HLG/EDR transfer encoding in `Hdr10DisplayStage`.
+pub fn Painter.set_hdr10_ui_overlay(mut t: Painter, ui_view: Option<pe_gpu_abi.ImageView>) {
+    t.extras.w10.hdr10_ui_overlay = ui_view
+}
+
+/// Enables direct swapchain view `0` HDR10 PQ presentation (suppressing redundant SDR `Finish.transfer`).
+pub fn Painter.set_hdr10_direct(mut t: Painter, direct: bool) {
+    t.finish.hdr10_direct = direct
+}
+
+/// Returns the offscreen HDR10 encoded target image when `hdr10_display` rendered offscreen.
+pub fn Painter.hdr10_target_image(t: Painter) -> Option<pe_gpu_abi.Image> {
+    match t.extras.w10.hdr10_target {
+        .Some((img, _, _, _)) => .Some(img)
+        .None => .None
+    }
+}
+
+/// Configures HDR10 PQ Rec.2020 / macOS XDR EDR / scRGB / HLG output parameters for `W10-G6`.
+pub fn Painter.set_hdr10_config(mut t: Painter, mut k: Keeper, cfg: Hdr10DisplayConfig) fails { pe_gpu_abi.AbiError } {
+    let cl = cfg.clamped()
+    t.extras.w10.hdr10_config = cl
+    let want_fmt = cl.output_encoding.recommended_format()
+    if std.mem.replace(mut t.extras.w10.hdr10_display, Option<Hdr10DisplayStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.update_config(cl, .None)
+        if st.output_format != want_fmt {
+            st.retarget(mut k, want_fmt) catch {
+                e => { t.extras.w10.hdr10_display = .Some(move st); fail e }
+            }
+            t.extras.w10.release_hdr10_target(mut k)
+        }
+        t.extras.w10.hdr10_display = .Some(move st)
+    }
+}
+
+/// Records upscaler policy metadata & optional hardware adapter profile forwarded to external `UpscalerProvider`s.
+pub fn Painter.set_upscaler_policy(mut t: Painter, policy: UpscalerPolicy, adapter: Option<UpscalerAdapterProfile> = .None) {
+    t.extras.w10.upscaler_policy = policy
+    t.extras.w10.upscaler_adapter = adapter
+}
+
+/// Installs a compiled `SubstrateMaterialTable` for `W10-G2` Material-Binned Visibility Resolve.
+pub fn Painter.set_substrate_material_table(mut t: Painter, move tbl: SubstrateMaterialTable) {
+    t.extras.w10.vis_materials = .Some(move tbl)
+}
+
+@inline
+priv fn w12_hash_u64(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x100_0000_01b3u64)
+}
+
+@inline
+priv fn w12_hash_f32(h: u64, v: f32) -> u64 {
+    let b = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    (h ^ b.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+}
+
+/// W12C-3: Computes a fast deterministic dirty-hash of `TracedScene` instance transforms & refit revision
+/// so `RtTranslucencyStage` re-uploads BVH whenever moving objects move (not only on row count change!).
+priv fn w12_traced_scene_digest(t: view Painter) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let tm: view TraceMesh = t.light.traced.mesh
+    h = w12_hash_u64(h, t.light.traced.rows)
+    h = w12_hash_u64(h, t.light.traced.refits)
+    h = w12_hash_u64(h, tm.tree.to_u64())
+    h = w12_hash_u64(h, tm.rows.len())
+    h = w12_hash_u64(h, tm.model_rows.len())
+    h = w12_hash_u64(h, tm.placed.len())
+    for i in 0u64..tm.placed.len() {
+        let inst = tm.placed[i]
+        h = w12_hash_u64(h, inst.model.to_u64())
+        h = w12_hash_u64(h, if inst.active { 1u64 } else { 0u64 })
+        if !inst.active { continue }
+        h = w12_hash_f32(h, inst.world.x_axis.x)
+        h = w12_hash_f32(h, inst.world.x_axis.y)
+        h = w12_hash_f32(h, inst.world.x_axis.z)
+        h = w12_hash_f32(h, inst.world.y_axis.x)
+        h = w12_hash_f32(h, inst.world.y_axis.y)
+        h = w12_hash_f32(h, inst.world.y_axis.z)
+        h = w12_hash_f32(h, inst.world.z_axis.x)
+        h = w12_hash_f32(h, inst.world.z_axis.y)
+        h = w12_hash_f32(h, inst.world.z_axis.z)
+        h = w12_hash_f32(h, inst.world.w_axis.x)
+        h = w12_hash_f32(h, inst.world.w_axis.y)
+        h = w12_hash_f32(h, inst.world.w_axis.z)
+        h = w12_hash_f32(h, inst.tint.x)
+        h = w12_hash_f32(h, inst.tint.y)
+        h = w12_hash_f32(h, inst.tint.z)
+        h = w12_hash_f32(h, inst.emission)
+    }
+    h
+}
+
+/// W12-WIRE-1 / W12C-3: Computes a fast deterministic digest across ALL real scene geometry sources:
+/// `p.scenery`, `p.models`, `p.still`, `t.light.traced.mesh`, AND `t.scene[0]` (`ScenePages` +
+/// `InstanceLists` + `LivingModels` live moving & skinned actors!).
+priv fn w12_scene_geometry_digest(t: view Painter, p: Picture) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let sv: view Vec<art.Vertex> = p.scenery.mesh.verts
+    let si: view Vec<u32> = p.scenery.mesh.indices
+    let pm: view Vec<art.PrimitiveMesh> = p.models.meshes
+    let pl: view Vec<Placed> = p.models.placed
+    h = w12_hash_u64(h, sv.len())
+    h = w12_hash_u64(h, si.len())
+    h = w12_hash_u64(h, pm.len())
+    h = w12_hash_u64(h, pl.len())
+    h = w12_hash_u64(h, p.still.len())
+    for i in 0u64..pl.len() {
+        let one = pl[i]
+        h = w12_hash_u64(h, one.mesh.to_u64())
+        h = w12_hash_u64(h, one.tag.to_u64())
+        let tr = one.place.w_axis
+        h = w12_hash_f32(h, tr.x)
+        h = w12_hash_f32(h, tr.y)
+        h = w12_hash_f32(h, tr.z)
+        h = w12_hash_f32(h, one.look.color.x)
+        h = w12_hash_f32(h, one.look.color.y)
+        h = w12_hash_f32(h, one.look.color.z)
+        h = w12_hash_f32(h, one.look.glow.x + one.look.glow.y + one.look.glow.z)
+        h = w12_hash_u64(h, if one.casts { 1u64 } else { 0u64 })
+    }
+    // Include `TracedScene` (`ScenePages` + `LiveModels` glTF mesh triangles & live transforms)
+    h = w12_hash_u64(h, w12_traced_scene_digest(t))
+    // Include `t.scene[0]` (`InstanceLists` + `LivingModels` + `ScenePages`)
+    h = w12_hash_u64(h, t.scene.len())
+    if !t.scene.is_empty() {
+        let sm: view SceneModels = t.scene[0u64]
+        h = w12_hash_u64(h, sm.lists.models.len())
+        h = w12_hash_u64(h, sm.lists.groups.len())
+        h = w12_hash_u64(h, sm.lists.instances.len())
+        h = w12_hash_u64(h, sm.lists.boxes.len())
+        h = w12_hash_u64(h, sm.pages.len())
+        h = w12_hash_u64(h, sm.living.len())
+        let inst_lim = std.num.min(sm.lists.instances.len(), 512u64)
+        for ii in 0u64..inst_lim {
+            let row: view ObjectRow = sm.lists.instances[ii]
+            h = w12_hash_f32(h, row.current[0u64][0u64])
+            h = w12_hash_f32(h, row.current[1u64][1u64])
+            h = w12_hash_f32(h, row.current[2u64][2u64])
+            h = w12_hash_f32(h, row.current[0u64][3u64])
+            h = w12_hash_f32(h, row.current[1u64][3u64])
+            h = w12_hash_f32(h, row.current[2u64][3u64])
+            h = w12_hash_f32(h, row.glow[0u64] + row.glow[1u64] + row.glow[2u64])
+            h = w12_hash_u64(h, row.refs[0u64].to_u64())
+            h = w12_hash_u64(h, row.refs[1u64].to_u64())
+        }
+        for gi in 0u64..sm.lists.groups.len() {
+            let actors: view Vec<SceneActor> = sm.lists.groups[gi].actors
+            h = w12_hash_u64(h, actors.len())
+            let alim = std.num.min(actors.len(), 256u64)
+            for ai in 0u64..alim {
+                let a: view SceneActor = actors[ai]
+                h = w12_hash_u64(h, a.tag.to_u64())
+                h = w12_hash_u64(h, if a.visible { 1u64 } else { 0u64 })
+                h = w12_hash_f32(h, a.last_parent.w_axis.x)
+                h = w12_hash_f32(h, a.last_parent.w_axis.y)
+                h = w12_hash_f32(h, a.last_parent.w_axis.z)
+                h = w12_hash_f32(h, a.fallback.w_axis.x)
+                h = w12_hash_f32(h, a.fallback.w_axis.y)
+                h = w12_hash_f32(h, a.fallback.w_axis.z)
+            }
+        }
+        if !sm.living.is_empty() {
+            let liv: view LivingModels = sm.living[0u64]
+            // #if pe-mesh-patches
+            if !liv.patch_hosts.is_empty() { h = sm.patch_proxy_digest(h) }
+            // #endif pe-mesh-patches
+            h = w12_hash_u64(h, liv.posed.joints.len())
+            let jlim = std.num.min(liv.posed.joints.len(), 128u64)
+            for ji in 0u64..jlim {
+                let jc = liv.posed.joints[ji].current
+                h = w12_hash_f32(h, jc[12u64])
+                h = w12_hash_f32(h, jc[13u64])
+                h = w12_hash_f32(h, jc[14u64])
+            }
+        }
+        if !sm.pages.is_empty() {
+            let pg: view ScenePages = sm.pages[0u64]
+            h = w12_hash_u64(h, pg.catalogue.models.len())
+            h = w12_hash_u64(h, pg.catalogue.groups.len())
+        }
+    }
+    h
+}
+
+/// Emits 12 oriented world-space triangles (6 quad faces) for a local `PieceBounds` transformed by `xf`.
+priv fn w12_push_oriented_box(
+    mut tris: Vec<GiPtTriangleGpu>,
+    mut vsm_verts: Vec<[f32; 3]>,
+    lo: pe_math.Vec3,
+    hi: pe_math.Vec3,
+    xf: pe_math.Mat4,
+    mat_id: u32,
+    casts: bool,
+) {
+    if hi.x <= lo.x + 1.0e-4f32 || hi.y <= lo.y + 1.0e-4f32 || hi.z <= lo.z + 1.0e-4f32 { return }
+    let c000 = xf.transform_point3(pe_math.vec3(lo.x, lo.y, lo.z))
+    let c100 = xf.transform_point3(pe_math.vec3(hi.x, lo.y, lo.z))
+    let c110 = xf.transform_point3(pe_math.vec3(hi.x, hi.y, lo.z))
+    let c010 = xf.transform_point3(pe_math.vec3(lo.x, hi.y, lo.z))
+    let c001 = xf.transform_point3(pe_math.vec3(lo.x, lo.y, hi.z))
+    let c101 = xf.transform_point3(pe_math.vec3(hi.x, lo.y, hi.z))
+    let c111 = xf.transform_point3(pe_math.vec3(hi.x, hi.y, hi.z))
+    let c011 = xf.transform_point3(pe_math.vec3(lo.x, hi.y, hi.z))
+    let faces: [[pe_math.Vec3; 4]; 6] = [
+        [c001, c101, c111, c011],
+        [c100, c000, c010, c110],
+        [c101, c100, c110, c111],
+        [c000, c001, c011, c010],
+        [c011, c111, c110, c010],
+        [c000, c100, c101, c001],
+    ]
+    for fi in 0u64..6u64 {
+        let a = faces[fi][0u64]
+        let b0 = faces[fi][1u64]
+        let c = faces[fi][2u64]
+        let d = faces[fi][3u64]
+        tris.push(GiPtTriangleGpu.new(a, b0, c, mat_id, true))
+        tris.push(GiPtTriangleGpu.new(a, c, d, mat_id, true))
+        if casts {
+            vsm_verts.push([a.x, a.y, a.z]); vsm_verts.push([b0.x, b0.y, b0.z]); vsm_verts.push([c.x, c.y, c.z])
+            vsm_verts.push([a.x, a.y, a.z]); vsm_verts.push([c.x, c.y, c.z]); vsm_verts.push([d.x, d.y, d.z])
+        }
+    }
+}
+
+priv fn w12b_look_sort(l: Look) -> u32 {
+    if l.transmission > 0.0f32 { 2u32 } else if l.clear() { 1u32 } else { 0u32 }
+}
+
+priv fn w12b_placed_sort_key(one: Placed) -> [u32; 7] {
+    let part = one.part ?? [0u32; 2]
+    [
+        w12b_look_sort(one.look), one.look.program.index().to_u32(), if one.look.holes { 1u32 } else { 0u32 },
+        one.mesh, part[0u64], part[1u64], if one.casts { 0u32 } else { 1u32 },
+    ]
+}
+
+priv fn w12b_placed_before(a: Placed, b: Placed) -> bool {
+    let (x, y) = (w12b_placed_sort_key(a), w12b_placed_sort_key(b))
+    for i in 0u64..7u64 { if x[i] != y[i] { return x[i] < y[i] } }
+    false
+}
+
+/// Compiles live scene materials (`SubstrateCompiler.from_scene_materials` / `SubstrateCompiler.from_looks`)
+/// and instance->material slot map matching exact `Crowd` / `SceneModels` instance indexing.
+priv fn Painter.ensure_vis_deferred_materials(mut t: Painter, p: Picture) -> bool {
+    let has_custom = !(t.extras.w10.vis_materials is .None)
+    let books_n = if !t.scene.is_empty() { t.scene[0u64].books.len() } else { 0u64 }
+    let inst_n = if !t.scene.is_empty() { t.scene[0u64].lists.instances.len() } else { p.models.placed.len() }
+    let digest = (inst_n << 16u64) ^ (books_n << 4u64) ^ (if has_custom { 1u64 } else { 0u64 }) ^ w12_scene_geometry_digest(t, p)
+    if t.extras.w10.vis_mat_digest == digest && !(t.extras.w10.vis_materials is .None) {
+        return false
+    }
+
+    if t.extras.w10.vis_materials is .None {
+        if !t.scene.is_empty() && !t.scene[0u64].books.is_empty() {
+            let tbl = if !t.scene[0u64].wear.is_empty() {
+                SubstrateCompiler.from_scene_materials(t.scene[0u64].books[0u64], .Some(t.scene[0u64].wear[0u64]), 256u64)
+            } else {
+                SubstrateCompiler.from_scene_materials(t.scene[0u64].books[0u64], .None, 256u64)
+            }
+            t.extras.w10.vis_materials = .Some(move tbl)
+        } else if !p.models.placed.is_empty() {
+            let order = [i for i in 0u64..p.models.placed.len()]
+            order.sort_by(|a: u64, b: u64| if w12b_placed_before(p.models.placed[a], p.models.placed[b]) { std.Ordering.Less } else if w12b_placed_before(p.models.placed[b], p.models.placed[a]) { std.Ordering.Greater } else { std.Ordering.Equal })
+            let looks = Vec.with_capacity<Look>(order.len())
+            let slots = Vec.with_capacity<u32>(order.len())
+            for i in 0u64..order.len() {
+                let one = p.models.placed[order[i]]
+                let mesh_len = if one.mesh.to_u64() < p.models.meshes.len() { p.models.meshes[one.mesh.to_u64()].indices.len().to_u32() } else { 0u32 }
+                let part = one.part ?? [0u32, mesh_len]
+                if part[1u64] == 0u32 { continue }
+                slots.push(looks.len().to_u32())
+                looks.push(one.look)
+            }
+            let tbl = SubstrateCompiler.from_looks(looks.view_of(), std.num.max(looks.len(), 32u64))
+            for li in 0u64..looks.len() {
+                let lk = looks[li]
+                let fam = (lk.shading >> 8u32) & 7u32
+                if lk.program == .Living || fam == SHADING_FAMILY_SKIN || fam == SHADING_FAMILY_FOLIAGE {
+                    let g = SubstrateGraph.new()
+                    let mfp: [f32; 3] = if fam == SHADING_FAMILY_FOLIAGE {
+                        [0.005f32, 0.009f32, 0.002f32]
+                    } else {
+                        [0.008f32, 0.0028f32, 0.0012f32]
+                    }
+                    let root = g.add_leaf(SlabParams.subsurface([lk.color.x, lk.color.y, lk.color.z], mfp, 0.30f32, lk.roughness, 0.032f32))
+                    g.set_root(root)
+                    if SubstrateCompiler.compile(g) is .Ok(compiled) {
+                        let _ = tbl.set(li.to_u32(), compiled)
+                    }
+                }
+            }
+            t.extras.w10.vis_materials = .Some(move tbl)
+            t.extras.w10.vis_inst_mat_slots = move slots
+        } else {
+            let tbl = SubstrateMaterialTable.with_capacity(32u64)
+            t.extras.w10.vis_materials = .Some(move tbl)
+            t.extras.w10.vis_inst_mat_slots.clear()
+        }
+    } else if !t.scene.is_empty() {
+        let n = t.scene[0u64].lists.instances.len()
+        let slots = Vec.with_capacity<u32>(n)
+        for i in 0u64..n {
+            let row = t.scene[0u64].lists.instances[i]
+            let primary = (row.refs[2u64] & 255u32) | (((row.custom[2u64] >> 16u32) & 15u32) << 8u32)
+            slots.push(primary)
+        }
+        t.extras.w10.vis_inst_mat_slots = move slots
+    } else if t.extras.w10.vis_inst_mat_slots.is_empty() && !p.models.placed.is_empty() {
+        let order = [i for i in 0u64..p.models.placed.len()]
+        order.sort_by(|a: u64, b: u64| if w12b_placed_before(p.models.placed[a], p.models.placed[b]) { std.Ordering.Less } else if w12b_placed_before(p.models.placed[b], p.models.placed[a]) { std.Ordering.Greater } else { std.Ordering.Equal })
+        let slots = Vec.with_capacity<u32>(order.len())
+        let idx = 0u32
+        for i in 0u64..order.len() {
+            let one = p.models.placed[order[i]]
+            let mesh_len = if one.mesh.to_u64() < p.models.meshes.len() { p.models.meshes[one.mesh.to_u64()].indices.len().to_u32() } else { 0u32 }
+            let part = one.part ?? [0u32, mesh_len]
+            if part[1u64] == 0u32 { continue }
+            slots.push(idx)
+            idx += 1u32
+        }
+        t.extras.w10.vis_inst_mat_slots = move slots
+    }
+    t.extras.w10.vis_mat_digest = digest
+    true
+}
+
+/// `W10-G2` / `W12B` Stage A: Full-Resolution Material-Binned VisBuffer + Compact 32 B/px Deferred G-Buffer
+/// (`vis_hw_models` + optional SW `ModelVisibility` merge + `scenery_gbuf` + `vis_classify_*` + 7 indirect `vis_gbuf_resolve_*`).
+fn Painter.record_w10_vis_binned(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { ShaderError, pe_gpu_abi.AbiError } {
+    t.extras.w10.vis_deferred_stage_a_ready = false
+    if !t.extras.toggles.vis_binned {
+        t.extras.w10.last_vis_binned_used = false
+        t.extras.spine.record_skipped(.VisResolve, "vis_material_bin", "toggle_off", "toggle", "vis_binned", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let before_draws = e.stream.draw_calls
+    let vw = std.num.max(t.drawn[0u64], 1u32)
+    let vh = std.num.max(t.drawn[1u64], 1u32)
+
+    let need_create = match t.extras.w10.vis_binned {
+        .Some(vb) => !vb.is_deferred_compatible(vw, vh, t.signals, t.ext_shadow_bound)
+        .None => true
+    }
+    if need_create {
+        t.extras.w10.release_vis_binned(mut k)
+        let req_bl: u32 = if !t.extras.w10.vis_bindless_views.is_empty() {
+            std.num.max(t.extras.w10.vis_bindless_views.len().to_u32(), 16u32)
+        } else {
+            0u32
+        }
+        let pipe = MaterialBinnedVisResolve.create_deferred(
+            mut k.dev, vw, vh, 256u32, t.signals, t.ext_shadow_bound, req_bl, k.bend_program,
+        )?
+        if !t.extras.w10.vis_bindless_views.is_empty() {
+            let _ = pipe.set_deferred_bindless_textures(mut k.dev, t.extras.w10.vis_bindless_views.view_of(), t.extras.w10.vis_bindless_sampler)?
+        }
+        t.extras.w10.vis_binned = .Some(move pipe)
+    }
+
+    let upload_mats = t.ensure_vis_deferred_materials(p) || need_create
+    let has_scene_models = !t.scene.is_empty()
+    let has_hw_models = if has_scene_models {
+        !t.scene[0u64].lists.solid.draws.is_empty() || !t.scene[0u64].cuts.is_empty()
+    } else {
+        !t.crowd.draws.is_empty()
+    }
+    let has_scenery = !t.scenery.runs.is_empty() || !t.scenery.props.is_empty()
+    let has_sw_vis = t.visibility_drawn && !t.visibility.is_empty()
+
+    let (joints_buf, instances_buf, deltas_buf, vertices_buf) = if has_scene_models {
+        (t.scene[0u64].geometry.joints, t.scene[0u64].rows.rows.buffer, t.scene[0u64].geometry.deltas, t.scene[0u64].geometry.vertices)
+    } else {
+        (t.crowd.joints, t.crowd.objects, t.crowd.deltas, t.crowd.vertices)
+    }
+    let (sw0_opt, sw1_opt): (Option<pe_gpu_abi.ImageView>, Option<pe_gpu_abi.ImageView>) = if has_sw_vis {
+        (.Some(t.visibility[0u64].gbuf0.1), .Some(t.visibility[0u64].gbuf1.1))
+    } else {
+        (.None, .None)
+    }
+    let df_inputs = VisDeferredInputs {
+        frame: t.frame
+        joints: joints_buf
+        instances: instances_buf
+        deltas: deltas_buf
+        vertices: vertices_buf
+        depth_view: t.canvas.depth
+        sw_gbuf0: sw0_opt
+        sw_gbuf1: sw1_opt
+        reads: t.reads.clone()
+    }
+
+    if std.mem.replace(mut t.extras.w10.vis_binned, Option<MaterialBinnedVisResolve>.None) is .Some(pipe_in) {
+        let pipe = move pipe_in
+        let prep_res: Result<(), pe_gpu_abi.AbiError> = match t.extras.w10.vis_materials {
+            .Some(tbl) => try pipe.prepare_deferred(mut k.dev, df_inputs, tbl, t.extras.w10.vis_inst_mat_slots.view_of(), upload_mats)
+            .None => .Ok(())
+        }
+        if prep_res is .Ok(()) {
+            pipe.encode_deferred_stage_a(
+                mut e,
+                t.canvas.depth,
+                VisDeferredStageAFlags { has_hw_models, has_scenery, has_sw_vis },
+                |mut enc: pe_gpu_abi.CommandEncoder, mp: pe_gpu_abi.RenderPipeline, mbg: pe_gpu_abi.BindGroup| {
+                    if has_scene_models {
+                        let m: view SceneModels = t.scene[0u64]
+                        if !m.cuts.is_empty() {
+                            enc.set_render_pipeline(mp)
+                            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, mbg, [])
+                            m.cuts[0u64].cut.draw(mut enc, m.rows.numbers, 4u32, .None)
+                        }
+                        let total_draws = m.lists.solid.draws.len()
+                        if total_draws > 0u64 {
+                            enc.set_render_pipeline(mp)
+                            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, mbg, [])
+                            enc.set_vertex_buffer(0u32, m.rows.draw_ids.buffer, 0u32, 0u32)
+                            enc.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
+                            if m.behind.culls() {
+                                m.behind.draw(mut enc, 0u64, total_draws, .Seen)
+                            } else {
+                                m.draw_span(mut enc, m.lists.solid, [0u64, total_draws])
+                            }
+                        }
+                    } else {
+                        t.crowd.draw(mut enc, mp, mbg, t.crowd.draws.view_of(), |_r: Run| true)
+                    }
+                },
+                |mut enc: pe_gpu_abi.CommandEncoder, sp: pe_gpu_abi.RenderPipeline, sbg: pe_gpu_abi.BindGroup| {
+                    t.scenery.draw(mut enc, sp, sbg, t.scenery.runs.view_of())
+                },
+            )
+            t.extras.w10.vis_deferred_stage_a_ready = true
+        }
+        t.extras.w10.vis_binned = .Some(move pipe)
+        if prep_res is .Err(err) { fail err }
+    }
+    t.extras.w10.last_vis_binned_used = true
+    t.extras.last_passes.push("vis material bin deferred")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    let draws = std.u32.saturating_sub(e.stream.draw_calls, before_draws)
+    t.extras.spine.record_executed(.VisResolve, "vis_material_bin", "toggle", "vis_binned", true, delta, dispatches, draws)
+}
+
+/// `W12B` Stage B: Full-Fidelity Split Deferred Lighting (`deferred_sun_csm_vsm` -> `deferred_lamps` ->
+/// `deferred_gi_ibl` + far-field + sky + `.Opaque` plugins), replacing monolithic forward opaque draws!
+fn Painter.record_w10_vis_deferred_stage_b(
+    mut t: Painter,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut e: pe_gpu_abi.CommandEncoder,
+    turn: u64,
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+) -> bool {
+    if !t.extras.w10.vis_deferred_stage_a_ready { return false }
+    let .Some(pipe) = t.extras.w10.vis_binned else { return false }
+    let c = t.canvas
+    let formats = t.signals.formats()
+    let into: Vec<pe_gpu_abi.PassColor> = [
+        pe_gpu_abi.PassColor { view: c.color.id },
+        pe_gpu_abi.PassColor { view: c.motion.id },
+    ]
+    for i in 0u64..c.more.len() {
+        let is_tag = formats[i + 2u64] == pe_gpu_abi.FMT_R32UINT
+        let load = if is_tag { pe_gpu_abi.LOAD_KEEP } else { pe_gpu_abi.LOAD_CLEAR }
+        into.push(pe_gpu_abi.PassColor { view: c.more[i].id, load })
+    }
+    let run_lamps = t.extras.toggles.lamps && !t.last_ext_replaces_direct_lamps && !t.signals.strip_lamps && t.light.lamps.filled > 0u64
+    pipe.encode_deferred_stage_b(
+        mut e,
+        c.depth,
+        into.view_of(),
+        run_lamps,
+        |mut enc: pe_gpu_abi.CommandEncoder| {
+            if !t.scene.is_empty() && !t.scene[0u64].wear.is_empty() {
+                t.scene[0u64].draw_own_lit(mut enc)
+            }
+            t.draw_far_field(mut enc)
+            let (sky, sky_group) = t.sky
+            enc.set_render_pipeline(sky)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sky_group, [])
+            enc.draw(3u32, 1u32, 0u32, 0u32)
+        },
+    )
+    let before_op_disp = e.stream.compute_dispatches
+    let before_op_draws = e.stream.draw_calls
+    t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Opaque.ordinal()
+    on_stage(.Opaque, t.make_stage_ctx(.Opaque, c.painted, c.color, t.drawn, turn), mut e, mut d)
+    t.extras.last_opaque_plugin_dispatches += std.u32.saturating_sub(e.stream.compute_dispatches, before_op_disp)
+    t.extras.last_opaque_plugin_draws += std.u32.saturating_sub(e.stream.draw_calls, before_op_draws)
+    t.extras.last_passes.push("deferred split lighting")
+    true
+}
+
+/// `W10-G6`: HDR10 PQ ST.2084 Rec.2020 / macOS XDR EDR / HLG + SDR-in-HDR UI + 32^3 3D LUT (`SpineSlot.DisplayEncode`).
+/// When `t.present_to_swapchain && t.finish.hdr10_direct`, encodes directly to swapchain view `0`!
+fn Painter.record_w10_hdr10_display(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, scene_hdr: pe_gpu_abi.ImageView,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.hdr10_display {
+        t.extras.w10.last_hdr10_used = false
+        t.extras.spine.record_skipped(.DisplayEncode, "hdr10_display", "toggle_off", "toggle", "hdr10_display", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let direct_swapchain = t.present_to_swapchain && t.finish.hdr10_direct
+    let fmt = t.extras.w10.hdr10_config.output_encoding.recommended_format()
+    if t.extras.w10.hdr10_display is .None {
+        t.extras.w10.hdr10_display = .Some(Hdr10DisplayStage.create(mut k, t.extras.w10.hdr10_config, fmt)?)
+    }
+    let target_view = if direct_swapchain {
+        pe_gpu_abi.ImageView { id: 0u32, lease: scene_hdr.lease }
+    } else {
+        let need_target = match t.extras.w10.hdr10_target {
+            .Some((_, _, sz, tfmt)) => sz != t.shown || tfmt != fmt
+            .None => true
+        }
+        if need_target {
+            t.extras.w10.release_hdr10_target(mut k)
+            let (img, v) = k.seen(.Rest, "hdr10 display output", pe_gpu_abi.ImageDesc {
+                width: t.shown[0u64], height: t.shown[1u64], format: fmt, usage: DRAWN | gpu.TEX_COPY_SRC,
+            }, pe_gpu_abi.VIEW_2D)?
+            t.extras.w10.hdr10_target = .Some((img, v, t.shown, fmt))
+        }
+        match t.extras.w10.hdr10_target {
+            .Some((_, tv, _, _)) => tv
+            .None => { return }
+        }
+    }
+    if std.mem.replace(mut t.extras.w10.hdr10_display, Option<Hdr10DisplayStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let res = try t.finish.transfer_hdr10(
+            mut k, mut e, mut st, scene_hdr, t.extras.w10.hdr10_ui_overlay,
+            target_view, t.shown[0u64], t.shown[1u64],
+        )
+        t.extras.w10.hdr10_display = .Some(move st)
+        if res is .Err(err) { fail err }
+    }
+    t.extras.w10.last_hdr10_used = true
+    t.extras.last_passes.push(if direct_swapchain { "hdr10 display direct" } else { "hdr10 display" })
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    t.extras.spine.record_executed(.DisplayEncode, "hdr10_display", "toggle", "hdr10_display", true, delta, 0u32, 1u32)
+}

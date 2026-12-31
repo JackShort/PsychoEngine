@@ -1,0 +1,566 @@
+/// Routes, tickets, goals and proofs, and reading the configuration of walking from JSON.
+namespace pe_walk
+
+// ============================================================================
+// Query / Route / Ticket / Goal / Proof / Frame DTOs
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum OverlayMark {
+    Clear
+    Blocked
+    Edge
+    Portal
+    Link
+    Closed
+    Path
+}
+
+pub struct Preview {
+    pub profile: str
+    pub actor: Option<str>
+    pub from: Option<[f32; 3]>
+    pub to: Option<[f32; 3]>
+    pub budget: Option<u64>
+    pub ceiling: Option<f32>
+    pub every_point: bool
+    /// A query that only reads the table leaves this at zero.
+    pub max_lines: u64 = 0u64
+}
+
+pub struct RouteRequest {
+    pub profile: str
+    pub from: Option<[f32; 3]>
+    pub actor: Option<str>
+    pub to: [f32; 3]
+    pub budget: Option<u64>
+    pub to_level: Option<str>
+    pub exit: Option<[f32; 3]>
+    pub polygons: bool
+}
+
+pub fn RouteRequest.from_point(profile: str, from: [f32; 3], to: [f32; 3]) -> RouteRequest {
+    RouteRequest {
+        profile: profile.clone()
+        from: .Some(from)
+        actor: .None
+        to
+        budget: .None
+        to_level: .None
+        exit: .None
+        polygons: false
+    }
+}
+
+pub fn RouteRequest.from_actor(profile: str, actor: str, to: [f32; 3]) -> RouteRequest {
+    RouteRequest {
+        profile: profile.clone()
+        from: .None
+        actor: .Some(actor.clone())
+        to
+        budget: .None
+        to_level: .None
+        exit: .None
+        polygons: false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TicketLinkEntry {
+    pub index: u64
+    pub link_id: u16
+}
+
+@derive(Eq)
+pub struct Ticket {
+    pub mesh_revision: str
+    pub navigation_revision: str
+    pub profile: str
+    pub actor: Option<str>
+    pub cells: Vec<u32>
+    pub links: Vec<TicketLinkEntry>
+    pub to: [f32; 3]
+}
+
+pub fn Ticket.clone_ticket(t: Ticket) -> Ticket {
+    let cells = Vec.with_capacity<u32>(t.cells.len())
+    for i in 0u64..t.cells.len() { cells.push(t.cells[i]) }
+    let links = Vec.with_capacity<TicketLinkEntry>(t.links.len())
+    for i in 0u64..t.links.len() { links.push(t.links[i]) }
+    Ticket {
+        mesh_revision: t.mesh_revision.clone()
+        navigation_revision: t.navigation_revision.clone()
+        profile: t.profile.clone()
+        actor: match t.actor { .Some(a) => .Some(a.clone()), .None => .None }
+        cells: move cells
+        links: move links
+        to: t.to
+    }
+}
+
+@deterministic
+pub fn Ticket.link_at_index(t: Ticket, idx: u64) -> Option<u16> {
+    for i in 0u64..t.links.len() {
+        if t.links[i].index == idx { return .Some(t.links[i].link_id) }
+    }
+    .None
+}
+
+@deterministic
+pub fn Ticket.next_link_from(t: Ticket, idx: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0u64..t.links.len() {
+        let li = t.links[i].index
+        if li >= idx {
+            let take = match best { .None => true, .Some(b) => li < b }
+            if take { best = .Some(li) }
+        }
+    }
+    best
+}
+
+pub struct RouteCheck {
+    pub ticket: Ticket
+    pub from_index: u64
+}
+
+@derive(Eq)
+pub struct Goal {
+    pub profile: str
+    pub to: [f32; 3]
+    pub speed: f32
+    pub acceptance: f32
+    pub cell: Option<[i32; 3]>
+    pub avoid: bool
+    pub priority: f32
+    pub look_ahead: f32
+    pub partial: bool
+    pub budget: Option<u64>
+    pub to_level: Option<str>
+    pub exit: Option<[f32; 3]>
+}
+
+pub fn Goal.to_point(to: [f32; 3]) -> Goal {
+    Goal {
+        profile: DEFAULT_PROFILE
+        to
+        speed: 3.0f32
+        acceptance: 0.04f32
+        cell: .None
+        avoid: true
+        priority: 1.0f32
+        look_ahead: 0.0f32
+        partial: false
+        budget: .None
+        to_level: .None
+        exit: .None
+    }
+}
+
+pub fn Goal.clone_goal(g: Goal) -> Goal {
+    Goal {
+        profile: g.profile.clone()
+        to: g.to
+        speed: g.speed
+        acceptance: g.acceptance
+        cell: g.cell
+        avoid: g.avoid
+        priority: g.priority
+        look_ahead: g.look_ahead
+        partial: g.partial
+        budget: g.budget
+        to_level: match g.to_level { .Some(s) => .Some(s.clone()), .None => .None }
+        exit: g.exit
+    }
+}
+
+@deterministic
+pub fn Goal.validate(g: Goal) fails { NavError } {
+    if !pe_plugin.valid_id(g.profile)
+        || !finite_point(g.to)
+        || !std.f32.is_finite(g.speed) || g.speed < 0.02f32 || g.speed > 18.0f32
+        || !std.f32.is_finite(g.acceptance) || g.acceptance < 0.002f32 || g.acceptance > 1.0f32
+        || !std.f32.is_finite(g.priority) || g.priority < 0.01f32 || g.priority > 100.0f32
+        || !std.f32.is_finite(g.look_ahead) || g.look_ahead < 0.0f32 || g.look_ahead > 100.0f32
+    {
+        fail nav_err("invalid navigate goal parameters")
+    }
+    if g.to_level is .Some(lid) {
+        if !pe_plugin.valid_id(lid) { fail nav_err("invalid toLevel id") }
+    }
+    if g.exit is .Some(ex) {
+        if !finite_point(ex) { fail nav_err("non-finite exit point") }
+    }
+    if g.budget is .Some(b) {
+        if b == 0u64 { fail nav_err("goal budget must be >= 1") }
+    }
+}
+
+pub struct ProofAction {
+    pub tick: u32
+    pub id: str
+    pub action: NavBodyAction
+}
+
+pub struct Proof {
+    pub actor: str
+    pub goal: Goal
+    pub ticks: u32
+    pub stride: u32
+    pub changes: Vec<ProofAction>
+}
+
+pub struct LevelGrid {
+    pub size: u32
+    pub origins: pe_codec.SortedMap<[i32; 3]>
+}
+
+pub fn LevelGrid.clone_grid(g: LevelGrid) -> LevelGrid {
+    let origins = pe_codec.SortedMap.with_capacity<[i32; 3]>(g.origins.len())
+    for i in 0u64..g.origins.len() {
+        if g.origins.key_at(i) is .Some(k) && g.origins.val_at_view(i) is .Some(v) {
+            let c: [i32; 3] = [v[0u64], v[1u64], v[2u64]]
+            let _ = origins.insert(k.to_owned(), c)
+        }
+    }
+    LevelGrid { size: g.size, origins: move origins }
+}
+
+pub struct LevelFrame {
+    pub level: Option<str>
+    pub grid: Option<LevelGrid>
+}
+
+pub fn LevelFrame.empty() -> LevelFrame {
+    LevelFrame { level: .None, grid: .None }
+}
+
+// ============================================================================
+// JSON Parsing Helpers for WalkConfig / Request / Goal
+// ============================================================================
+
+pub fn parse_f32_array3(v: std.json.Value) -> [f32; 3] fails { NavError } {
+    let .List { items } = v else { fail nav_err("expected 3-element float array") }
+    if items.len() != 3u64 { fail nav_err("expected 3-element float array") }
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..3u64 {
+        let .Number { value } = items[i] else { fail nav_err("array element must be number") }
+        out[i] = parse_num_f32(value.text)?
+    }
+    out
+}
+
+pub fn parse_f32_array4(v: std.json.Value) -> [f32; 4] fails { NavError } {
+    let .List { items } = v else { fail nav_err("expected 4-element float array") }
+    if items.len() != 4u64 { fail nav_err("expected 4-element float array") }
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..4u64 {
+        let .Number { value } = items[i] else { fail nav_err("array element must be number") }
+        out[i] = parse_num_f32(value.text)?
+    }
+    out
+}
+
+pub fn parse_u64_num(v: std.json.Value) -> u64 fails { NavError } {
+    let .Number { value } = v else { fail nav_err("expected non-negative integer") }
+    let f = std.num.parse_f64(value.text) catch { std.Malformed { .. } => fail nav_err("invalid integer") }
+    if !std.f64.is_finite(f) || f < 0.0 || f != std.f64.floor(f) {
+        fail nav_err("expected non-negative integer")
+    }
+    f.to_u64()
+}
+
+pub fn WalkConfig.from_json_value(v: std.json.Value) -> WalkConfig fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("navigation config expects object") }
+    let has_bounds = false
+    let bounds: [f32; 4] = [-8.0f32, -6.0f32, 8.0f32, 6.0f32]
+    let cell = 0.5f32
+    let exp = 768u64
+    let rebake = 32u64
+    let avoidance = Avoidance.default()
+    let profiles = pe_codec.SortedMap.new<Profile>()
+    let has_profiles = false
+    let links = Vec.new<NavLink>()
+    let blockers = Vec.new<str>()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "bounds" {
+            bounds = parse_f32_array4(val)?
+            has_bounds = true
+        } else if k == "cell" {
+            let .Number { value } = val else { fail nav_err("cell expects number") }
+            cell = parse_num_f32(value.text)?
+        } else if k == "expansionsPerTick" {
+            exp = parse_u64_num(val)?
+        } else if k == "rebakePerTick" {
+            rebake = parse_u64_num(val)?
+        } else if k == "avoidance" {
+            avoidance = parse_avoidance(val)?
+        } else if k == "profiles" {
+            has_profiles = true
+            let .Object { keys: pk, values: pv } = val else { fail nav_err("profiles expects object") }
+            for j in 0u64..pk.len() {
+                let p = parse_profile(pv[j])?
+                let _ = profiles.insert(pk[j].clone(), p)
+            }
+        } else if k == "blockers" {
+            let .List { items } = val else { fail nav_err("blockers expects array") }
+            for j in 0u64..items.len() {
+                let .Str { value } = items[j] else { fail nav_err("blocker id expects string") }
+                blockers.push(value.clone())
+            }
+        } else if k == "links" {
+            let .List { items } = val else { fail nav_err("links expects array") }
+            for j in 0u64..items.len() {
+                links.push(parse_nav_link(items[j])?)
+            }
+        } else {
+            fail nav_err("unknown navigation config field '${k}'")
+        }
+    }
+    if !has_bounds { fail nav_err("navigation config requires bounds") }
+    if !has_profiles { let _ = profiles.insert("walk", Profile.default()) }
+    let cfg = WalkConfig {
+        bounds
+        cell
+        profiles: move profiles
+        links: move links
+        blockers: move blockers
+        expansions_per_tick: exp
+        avoidance
+        rebake_per_tick: rebake
+    }
+    cfg.validate()?
+    cfg
+}
+
+priv fn parse_avoidance(v: std.json.Value) -> Avoidance fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("avoidance expects object") }
+    let a = Avoidance.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "enabled" {
+            let .Bool { value } = val else { fail nav_err("avoidance.enabled expects bool") }
+            a.enabled = value
+        } else if k == "horizon" {
+            let .Number { value } = val else { fail nav_err("avoidance.horizon expects number") }
+            a.horizon = parse_num_f32(value.text)?
+        } else if k == "range" {
+            let .Number { value } = val else { fail nav_err("avoidance.range expects number") }
+            a.range = parse_num_f32(value.text)?
+        } else if k == "neighbors" {
+            a.neighbors = parse_u64_num(val)?
+        } else {
+            fail nav_err("unknown avoidance field '${k}'")
+        }
+    }
+    a
+}
+
+priv fn parse_profile(v: std.json.Value) -> Profile fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("profile expects object") }
+    let p = Profile.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "radius" {
+            let .Number { value } = val else { fail nav_err("profile.radius expects number") }
+            p.radius = parse_num_f32(value.text)?
+        } else if k == "height" {
+            let .Number { value } = val else { fail nav_err("profile.height expects number") }
+            p.height = parse_num_f32(value.text)?
+        } else if k == "stepHeight" {
+            let .Number { value } = val else { fail nav_err("profile.stepHeight expects number") }
+            p.step_height = parse_num_f32(value.text)?
+        } else if k == "maxSlopeDegrees" {
+            let .Number { value } = val else { fail nav_err("profile.maxSlopeDegrees expects number") }
+            p.max_slope_degrees = parse_num_f32(value.text)?
+        } else if k == "padding" {
+            let .Number { value } = val else { fail nav_err("profile.padding expects number") }
+            p.padding = parse_num_f32(value.text)?
+        } else if k == "supportRadius" {
+            match val {
+                .Null => { p.support_radius = .None }
+                .Number { value } => { p.support_radius = .Some(parse_num_f32(value.text)?) }
+                _ => fail nav_err("profile.supportRadius expects number")
+            }
+        } else if k == "wadeDepth" {
+            match val {
+                .Null => { p.wade_depth = .None }
+                .Number { value } => { p.wade_depth = .Some(parse_num_f32(value.text)?) }
+                _ => fail nav_err("profile.wadeDepth expects number")
+            }
+        } else if k == "terrain" {
+            let .Bool { value } = val else { fail nav_err("profile.terrain expects bool") }
+            p.terrain = value
+        } else if k == "layer" {
+            p.layer = parse_u64_num(val)?.to_u32()
+        } else if k == "mask" {
+            p.mask = parse_u64_num(val)?.to_u32()
+        } else if k == "medium" {
+            let .Str { value } = val else { fail nav_err("profile.medium expects string") }
+            if value == "walk" { p.medium = .Walk }
+            else if value == "fly" { p.medium = .Fly }
+            else if value == "swim" { p.medium = .Swim }
+            else { fail nav_err("unknown medium '${value}'") }
+        } else if k == "traversal" {
+            p.traversal = parse_traversal(val)?
+        } else if k == "volume" {
+            p.volume = parse_volume(val)?
+        } else {
+            fail nav_err("unknown profile field '${k}'")
+        }
+    }
+    p
+}
+
+priv fn parse_traversal(v: std.json.Value) -> Traversal fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("traversal expects object") }
+    let t = Traversal.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Number { value } = values[i] else { fail nav_err("traversal.${k} expects number") }
+        let n = parse_num_f32(value.text)?
+        if k == "jumpDistance" { t.jump_distance = n }
+        else if k == "jumpHeight" { t.jump_height = n }
+        else if k == "dropHeight" { t.drop_height = n }
+        else if k == "climbHeight" { t.climb_height = n }
+        else if k == "airSpeed" { t.air_speed = n }
+        else if k == "climbSpeed" { t.climb_speed = n }
+        else if k == "gravity" { t.gravity = n }
+        else if k == "jumpCost" { t.jump_cost = n }
+        else if k == "dropCost" { t.drop_cost = n }
+        else if k == "climbCost" { t.climb_cost = n }
+        else { fail nav_err("unknown traversal field '${k}'") }
+    }
+    t
+}
+
+priv fn parse_volume(v: std.json.Value) -> Volume fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("volume expects object") }
+    let vol = Volume.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Number { value } = values[i] else { fail nav_err("volume.${k} expects number") }
+        let n = parse_num_f32(value.text)?
+        if k == "cell" { vol.cell = n }
+        else if k == "floor" { vol.floor = n }
+        else if k == "ceiling" { vol.ceiling = n }
+        else if k == "clearance" { vol.clearance = n }
+        else { fail nav_err("unknown volume field '${k}'") }
+    }
+    vol
+}
+
+priv fn parse_nav_link(v: std.json.Value) -> NavLink fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("link expects object") }
+    let id: str = ""
+    let kind: LinkKind = .Passage
+    let from: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let to: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let has_from = false
+    let has_to = false
+    let body: Option<str> = .None
+    let ride: Option<Ride> = .None
+    let width = 1.5f32
+    let bidir = true
+    let extra_cost = 0.0f32
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "id" {
+            let .Str { value } = val else { fail nav_err("link.id expects string") }
+            id = value.clone()
+        } else if k == "kind" {
+            let .Str { value } = val else { fail nav_err("link.kind expects string") }
+            kind = LinkKind.from_str(value)?
+        } else if k == "from" {
+            from = parse_f32_array3(val)?
+            has_from = true
+        } else if k == "to" {
+            to = parse_f32_array3(val)?
+            has_to = true
+        } else if k == "body" {
+            match val {
+                .Null => { body = .None }
+                .Str { value } => { body = .Some(value.clone()) }
+                _ => fail nav_err("link.body expects string")
+            }
+        } else if k == "width" {
+            let .Number { value } = val else { fail nav_err("link.width expects number") }
+            width = parse_num_f32(value.text)?
+        } else if k == "bidirectional" {
+            let .Bool { value } = val else { fail nav_err("link.bidirectional expects bool") }
+            bidir = value
+        } else if k == "extraCost" {
+            let .Number { value } = val else { fail nav_err("link.extraCost expects number") }
+            extra_cost = parse_num_f32(value.text)?
+        } else if k == "ride" {
+            let .Object { keys: rk, values: rv } = val else { fail nav_err("link.ride expects object") }
+            let board: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let exit: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let tol = 0.1f32
+            for j in 0u64..rk.len() {
+                if rk[j] == "board" { board = parse_f32_array3(rv[j])? }
+                else if rk[j] == "exit" { exit = parse_f32_array3(rv[j])? }
+                else if rk[j] == "tolerance" {
+                    let .Number { value } = rv[j] else { fail nav_err("ride.tolerance expects number") }
+                    tol = parse_num_f32(value.text)?
+                }
+            }
+            ride = .Some(Ride { board, exit, tolerance: tol })
+        }
+    }
+    if id.is_empty() || !has_from || !has_to { fail nav_err("link requires id, from, and to") }
+    NavLink { id, kind, from, to, body: move body, ride, width, bidirectional: bidir, extra_cost }
+}
+
+/// Canonical BLAKE3 fingerprint of a `WalkConfig` for deterministic bake revisions.
+pub fn WalkConfig.fingerprint(c: WalkConfig) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("walk-cfg-v1:")
+    for i in 0u64..4u64 { h.update_f32_le(canon_f32(c.bounds[i])) }
+    h.update_f32_le(canon_f32(c.cell))
+    h.update_u64_le(c.expansions_per_tick)
+    h.update_u64_le(c.rebake_per_tick)
+    h.update_u32_le(if c.avoidance.enabled { 1u32 } else { 0u32 })
+    h.update_f32_le(canon_f32(c.avoidance.horizon))
+    h.update_f32_le(canon_f32(c.avoidance.range))
+    h.update_u64_le(c.avoidance.neighbors)
+    h.update_u64_le(c.profiles.len())
+    for i in 0u64..c.profiles.len() {
+        if c.profiles.key_at(i) is .Some(k) && c.profiles.val_at_view(i) is .Some(p) {
+            h.update_str(k)
+            h.update_f32_le(canon_f32(p.radius))
+            h.update_f32_le(canon_f32(p.height))
+            h.update_f32_le(canon_f32(p.step_height))
+            h.update_f32_le(canon_f32(p.max_slope_degrees))
+            h.update_f32_le(canon_f32(p.padding))
+            h.update_u32_le(p.layer)
+            h.update_u32_le(p.mask)
+            h.update_str(p.medium.name())
+            h.update_f32_le(canon_f32(p.traversal.jump_distance))
+            h.update_f32_le(canon_f32(p.traversal.jump_height))
+            h.update_f32_le(canon_f32(p.traversal.drop_height))
+            h.update_f32_le(canon_f32(p.traversal.climb_height))
+            h.update_f32_le(canon_f32(p.volume.cell))
+            h.update_f32_le(canon_f32(p.volume.floor))
+            h.update_f32_le(canon_f32(p.volume.ceiling))
+            h.update_f32_le(canon_f32(p.volume.clearance))
+        }
+    }
+    h.update_u64_le(c.links.len())
+    for i in 0u64..c.links.len() {
+        let l = c.links[i]
+        h.update_str(l.id)
+        h.update_str(l.kind.name())
+        for k in 0u64..3u64 { h.update_f32_le(canon_f32(l.from[k])); h.update_f32_le(canon_f32(l.to[k])) }
+        h.update_f32_le(canon_f32(l.width))
+        h.update_f32_le(canon_f32(l.extra_cost))
+    }
+    h.update_u64_le(c.blockers.len())
+    for i in 0u64..c.blockers.len() { h.update_str(c.blockers[i]) }
+    h.finish_hex()
+}

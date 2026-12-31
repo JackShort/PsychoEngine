@@ -1,0 +1,320 @@
+/// Colours tetrahedra so that they can be solved in parallel, and solves one.
+namespace world
+
+// ============================================================================
+// Graph-Colored Tetrahedron Partitioning (`build_tet_colors`)
+// ============================================================================
+
+/// Conflict-free vertex-disjoint tetrahedron graph coloring (`128` parallel colors + `1` serial
+/// overflow bucket). Every dynamic vertex (`inv_mass > 0`) appears at most once per parallel color.
+pub struct TetColors {
+    pub starts: [u64; 129]
+    pub ends: [u64; 129]
+    pub active_colors: u64
+    pub has_overflow: bool
+    pub order: Vec<u32>
+}
+
+@deterministic
+pub fn TetColors.empty() -> TetColors {
+    TetColors {
+        starts: [0u64; 129]
+        ends: [0u64; 129]
+        active_colors: 0u64
+        has_overflow: false
+        order: Vec.new<u32>()
+    }
+}
+
+/// Deterministically colors `tets` in canonical index order `0..tets.len()` so no two tetrahedra
+/// in the same parallel color share a dynamic (`inv_mass > 0`) vertex.
+@deterministic
+pub fn build_tet_colors(vert_count: u64, inv_mass: [f64], tets: [[u32; 4]]) -> TetColors {
+    let n = tets.len()
+    if n == 0u64 { return TetColors.empty() }
+
+    // 4 x 32-bit color masks per vertex = 128 parallel colors
+    let mask0 = Vec.filled<u32>(vert_count, 0u32)
+    let mask1 = Vec.filled<u32>(vert_count, 0u32)
+    let mask2 = Vec.filled<u32>(vert_count, 0u32)
+    let mask3 = Vec.filled<u32>(vert_count, 0u32)
+
+    let assigned = Vec.with_capacity<u8>(n)
+    let counts: [u64; 129] = [0u64; 129]
+
+    for k in 0u64..n {
+        let tv = tets[k]
+        let v0 = tv[0u64].to_u64()
+        let v1 = tv[1u64].to_u64()
+        let v2 = tv[2u64].to_u64()
+        let v3 = tv[3u64].to_u64()
+        let d0 = v0 < vert_count && inv_mass[v0] > 0.0
+        let d1 = v1 < vert_count && inv_mass[v1] > 0.0
+        let d2 = v2 < vert_count && inv_mass[v2] > 0.0
+        let d3 = v3 < vert_count && inv_mass[v3] > 0.0
+
+        let occ0: u32 = (if d0 { mask0[v0] } else { 0u32 })
+            | (if d1 { mask0[v1] } else { 0u32 })
+            | (if d2 { mask0[v2] } else { 0u32 })
+            | (if d3 { mask0[v3] } else { 0u32 })
+        let occ1: u32 = (if d0 { mask1[v0] } else { 0u32 })
+            | (if d1 { mask1[v1] } else { 0u32 })
+            | (if d2 { mask1[v2] } else { 0u32 })
+            | (if d3 { mask1[v3] } else { 0u32 })
+        let occ2: u32 = (if d0 { mask2[v0] } else { 0u32 })
+            | (if d1 { mask2[v1] } else { 0u32 })
+            | (if d2 { mask2[v2] } else { 0u32 })
+            | (if d3 { mask2[v3] } else { 0u32 })
+        let occ3: u32 = (if d0 { mask3[v0] } else { 0u32 })
+            | (if d1 { mask3[v1] } else { 0u32 })
+            | (if d2 { mask3[v2] } else { 0u32 })
+            | (if d3 { mask3[v3] } else { 0u32 })
+
+        let free0: u32 = occ0 ^ 0xffff_ffffu32
+        let free1: u32 = occ1 ^ 0xffff_ffffu32
+        let free2: u32 = occ2 ^ 0xffff_ffffu32
+        let free3: u32 = occ3 ^ 0xffff_ffffu32
+
+        let color: u64 = if free0 != 0u32 {
+            let b = std.u32.trailing_zeros(free0)
+            let bit = 1u32 << b
+            if d0 { mask0[v0] = mask0[v0] | bit }
+            if d1 { mask0[v1] = mask0[v1] | bit }
+            if d2 { mask0[v2] = mask0[v2] | bit }
+            if d3 { mask0[v3] = mask0[v3] | bit }
+            b.to_u64()
+        } else if free1 != 0u32 {
+            let b = std.u32.trailing_zeros(free1)
+            let bit = 1u32 << b
+            if d0 { mask1[v0] = mask1[v0] | bit }
+            if d1 { mask1[v1] = mask1[v1] | bit }
+            if d2 { mask1[v2] = mask1[v2] | bit }
+            if d3 { mask1[v3] = mask1[v3] | bit }
+            32u64 + b.to_u64()
+        } else if free2 != 0u32 {
+            let b = std.u32.trailing_zeros(free2)
+            let bit = 1u32 << b
+            if d0 { mask2[v0] = mask2[v0] | bit }
+            if d1 { mask2[v1] = mask2[v1] | bit }
+            if d2 { mask2[v2] = mask2[v2] | bit }
+            if d3 { mask2[v3] = mask2[v3] | bit }
+            64u64 + b.to_u64()
+        } else if free3 != 0u32 {
+            let b = std.u32.trailing_zeros(free3)
+            let bit = 1u32 << b
+            if d0 { mask3[v0] = mask3[v0] | bit }
+            if d1 { mask3[v1] = mask3[v1] | bit }
+            if d2 { mask3[v2] = mask3[v2] | bit }
+            if d3 { mask3[v3] = mask3[v3] | bit }
+            96u64 + b.to_u64()
+        } else {
+            SOFT_OVERFLOW_COLOR
+        }
+        counts[color] += 1u64
+        assigned.push(color.to_u8())
+    }
+
+    let starts: [u64; 129] = [0u64; 129]
+    let ends: [u64; 129] = [0u64; 129]
+    let offsets: [u64; 129] = [0u64; 129]
+    let cursor: u64 = 0u64
+    let active: u64 = 0u64
+    for c in 0u64..SOFT_COLOR_COUNT {
+        let len = counts[c]
+        offsets[c] = cursor
+        starts[c] = cursor
+        ends[c] = cursor + len
+        cursor += len
+        if len > 0u64 { active = c + 1u64 }
+    }
+    let ov_len = counts[SOFT_OVERFLOW_COLOR]
+    offsets[SOFT_OVERFLOW_COLOR] = cursor
+    starts[SOFT_OVERFLOW_COLOR] = cursor
+    ends[SOFT_OVERFLOW_COLOR] = cursor + ov_len
+
+    let order = Vec.filled<u32>(n, 0u32)
+    for idx in 0u64..n {
+        let c = assigned[idx].to_u64()
+        let slot = offsets[c]
+        order[slot] = idx.to_u32()
+        offsets[c] = slot + 1u64
+    }
+
+    TetColors {
+        starts
+        ends
+        active_colors: active
+        has_overflow: ov_len > 0u64
+        order: move order
+    }
+}
+
+/// Builds a sealed Venom `std.sync.ColorGraphProof` certifying pairwise dynamic-vertex
+/// disjointness across every parallel color batch (`0..active_colors`).
+@deterministic
+pub fn TetColors.build_proof(
+    colors: TetColors,
+    inv_mass: [f64],
+    tets: [[u32; 4]],
+) -> Result<std.sync.ColorGraphProof, std.sync.DisjointViolation> {
+    let batches = Vec.with_capacity<Vec<u32>>(colors.active_colors)
+    for c in 0u64..colors.active_colors {
+        let lo = colors.starts[c]
+        let hi = colors.ends[c]
+        let b = Vec.with_capacity<u32>((hi - lo) * 4u64)
+        for k in lo..hi {
+            let tv = tets[colors.order[k].to_u64()]
+            if inv_mass[tv[0u64].to_u64()] > 0.0 { b.push(tv[0u64]) }
+            if inv_mass[tv[1u64].to_u64()] > 0.0 { b.push(tv[1u64]) }
+            if inv_mass[tv[2u64].to_u64()] > 0.0 { b.push(tv[2u64]) }
+            if inv_mass[tv[3u64].to_u64()] > 0.0 { b.push(tv[3u64]) }
+        }
+        batches.push(move b)
+    }
+    std.sync.ColorGraphProof.verify(move batches, inv_mass.len())
+}
+
+// ============================================================================
+// Precomputed Tetrahedron Element & Coupled 2x2 Stable Neo-Hookean XPBD Kernel
+// ============================================================================
+
+/// Color-ordered precomputed tetrahedron element with rest inverse shape matrix `dm_inv`,
+/// rest volume `rest_vol`, XPBD Lagrange multipliers, and lock-free parallel output slots.
+/// Intentionally non-`Copy` so Venom passes it by reference with zero stack-copy overhead.
+pub struct TetElem {
+    pub v: [u32; 4]
+    pub dm_inv: pe_math.DMat3
+    pub rest_vol: f64
+    pub lambda_d: f64
+    pub lambda_h: f64
+    pub dx0: pe_math.DVec3
+    pub dx1: pe_math.DVec3
+    pub dx2: pe_math.DVec3
+    pub dx3: pe_math.DVec3
+}
+
+/// Core coupled 2x2 Stable Neo-Hookean XPBD solve (Macklin & Müller 2021) for a single tet.
+///
+/// Solves the deviatoric constraint `C_D = sqrt(tr(F^T F))` and hydrostatic volume constraint
+/// `C_H = det(F) - (1 + mu / lambda)` simultaneously via their 2x2 symmetric positive-definite
+/// Delassus system, guaranteeing exact rest-state equilibrium (`F = I -> dx = 0`) for any
+/// `(E, nu, h)` and smooth, NaN-free recovery from both planar collapse (`det(F) = 0`) and
+/// negative-volume inversion (`det(F) < 0`).
+@deterministic
+@inline(always)
+priv fn solve_tet_elem(
+    mut t: TetElem,
+    x: [pe_math.DVec3],
+    x_prev: [pe_math.DVec3],
+    inv_mass: [f64],
+    inv_mu_h2: f64,
+    inv_lam_h2: f64,
+    gamma_rest: f64,
+    ray_k: f64,
+) {
+    let i0 = t.v[0u64].to_u64()
+    let i1 = t.v[1u64].to_u64()
+    let i2 = t.v[2u64].to_u64()
+    let i3 = t.v[3u64].to_u64()
+
+    let w0 = inv_mass[i0]
+    let w1 = inv_mass[i1]
+    let w2 = inv_mass[i2]
+    let w3 = inv_mass[i3]
+    if w0 == 0.0 && w1 == 0.0 && w2 == 0.0 && w3 == 0.0 {
+        t.dx0 = pe_math.DVec3.zero()
+        t.dx1 = pe_math.DVec3.zero()
+        t.dx2 = pe_math.DVec3.zero()
+        t.dx3 = pe_math.DVec3.zero()
+        return
+    }
+
+    let x0 = x[i0]
+    let x1 = x[i1]
+    let x2 = x[i2]
+    let x3 = x[i3]
+
+    // Deformation gradient F = D_s * D_m^{-1}
+    let ds = pe_math.DMat3.from_cols(x1.sub(x0), x2.sub(x0), x3.sub(x0))
+    let f = ds.mul_mat3(t.dm_inv)
+    let f1 = f.x_axis
+    let f2 = f.y_axis
+    let f3 = f.z_axis
+
+    let dm_inv_t = t.dm_inv.transpose()
+
+    // Hydrostatic constraint C_H = det(F) - (1 + mu / lambda), dC_H / dF = cof(F)
+    let c1 = f2.cross(f3)
+    let c2 = f3.cross(f1)
+    let c3 = f1.cross(f2)
+    let det_f = f1.dot(c1)
+    let ch = det_f - gamma_rest
+
+    let ph = pe_math.DMat3.from_cols(c1, c2, c3)
+    let gh = ph.mul_mat3(dm_inv_t)
+    let h1 = gh.x_axis
+    let h2 = gh.y_axis
+    let h3 = gh.z_axis
+    let h0 = h1.add(h2).add(h3).neg()
+
+    // Deviatoric constraint C_D = sqrt(tr(F^T F)), dC_D / dF = F / C_D
+    let ic = (f1.length_squared() + f2.length_squared()) + f3.length_squared()
+    let cd = std.f64.sqrt(ic)
+    let d0 = pe_math.DVec3.zero()
+    let d1 = pe_math.DVec3.zero()
+    let d2 = pe_math.DVec3.zero()
+    let d3 = pe_math.DVec3.zero()
+    if cd > 1.0e-12 {
+        let inv_cd = 1.0 / cd
+        let gf = f.mul_mat3(dm_inv_t)
+        d1 = gf.x_axis.scale(inv_cd)
+        d2 = gf.y_axis.scale(inv_cd)
+        d3 = gf.z_axis.scale(inv_cd)
+        d0 = d1.add(d2).add(d3).neg()
+    }
+
+    let inv_v0 = 1.0 / t.rest_vol
+    let alpha_d = inv_mu_h2 * inv_v0
+    let alpha_h = inv_lam_h2 * inv_v0
+
+    let s_dd = ((w0 * d0.length_squared() + w1 * d1.length_squared()) + w2 * d2.length_squared()) + w3 * d3.length_squared()
+    let s_hh = ((w0 * h0.length_squared() + w1 * h1.length_squared()) + w2 * h2.length_squared()) + w3 * h3.length_squared()
+    let s_dh = ((w0 * d0.dot(h0) + w1 * d1.dot(h1)) + w2 * d2.dot(h2)) + w3 * d3.dot(h3)
+
+    let damp_scale = 1.0 + ray_k
+    let a_dd = damp_scale * s_dd + alpha_d
+    let a_hh = damp_scale * s_hh + alpha_h
+    let a_dh = damp_scale * s_dh
+
+    let rd_damp = 0.0
+    let rh_damp = 0.0
+    if ray_k > 0.0 {
+        let v0 = x0.sub(x_prev[i0])
+        let v1 = x1.sub(x_prev[i1])
+        let v2 = x2.sub(x_prev[i2])
+        let v3 = x3.sub(x_prev[i3])
+        rd_damp = ray_k * (((d0.dot(v0) + d1.dot(v1)) + d2.dot(v2)) + d3.dot(v3))
+        rh_damp = ray_k * (((h0.dot(v0) + h1.dot(v1)) + h2.dot(v2)) + h3.dot(v3))
+    }
+
+    let r_d = -(cd + alpha_d * t.lambda_d + rd_damp)
+    let r_h = -(ch + alpha_h * t.lambda_h + rh_damp)
+
+    let det = a_dd * a_hh - a_dh * a_dh
+    if det > 1.0e-30 {
+        let inv_det = 1.0 / det
+        let dl_d = (a_hh * r_d - a_dh * r_h) * inv_det
+        let dl_h = (a_dd * r_h - a_dh * r_d) * inv_det
+        t.lambda_d = t.lambda_d + dl_d
+        t.lambda_h = t.lambda_h + dl_h
+        t.dx0 = if w0 > 0.0 { d0.scale(dl_d).add(h0.scale(dl_h)).scale(w0) } else { pe_math.DVec3.zero() }
+        t.dx1 = if w1 > 0.0 { d1.scale(dl_d).add(h1.scale(dl_h)).scale(w1) } else { pe_math.DVec3.zero() }
+        t.dx2 = if w2 > 0.0 { d2.scale(dl_d).add(h2.scale(dl_h)).scale(w2) } else { pe_math.DVec3.zero() }
+        t.dx3 = if w3 > 0.0 { d3.scale(dl_d).add(h3.scale(dl_h)).scale(w3) } else { pe_math.DVec3.zero() }
+    } else {
+        t.dx0 = pe_math.DVec3.zero()
+        t.dx1 = pe_math.DVec3.zero()
+        t.dx2 = pe_math.DVec3.zero()
+        t.dx3 = pe_math.DVec3.zero()
+    }
+}

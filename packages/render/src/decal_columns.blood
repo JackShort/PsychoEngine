@@ -1,0 +1,376 @@
+/// The columns of the decal grid, and the lists of decals that each receiver reads.
+namespace pe_render
+
+/// The columns around the focus and the decals that each one lists.
+pub struct PaintColumns {
+    pub grids: [pe_math.Vec4; 2]
+    /// Heads of the columns, then the lists end to end
+    pub words: Vec<CellWord>
+    /// Optional upload with a third grid in the same fixed buffer.
+    finer: Vec<CellWord> = Vec.new<CellWord>()
+    pub largest: u64
+    /// Entries left out because a column or the pool was full
+    pub overflow: u64
+    kept: Vec<bool>
+    /// For each column: entries of the scene that fit, the oldest marks to skip, and where the
+    /// next entry goes. While they are counted, the first two hold all entries.
+    scene: Vec<u32>
+    skip: Vec<u32>
+    next: Vec<u32>
+}
+
+pub fn PaintColumns.new() -> PaintColumns {
+    PaintColumns {
+        grids: column_grids([0.0f32, 0.0f32]), words: Vec.filled(ALL_COLUMNS, CellWord { of: 0u32 }), largest: 0u64, overflow: 0u64
+        kept: Vec.new(), scene: Vec.filled(ALL_COLUMNS, 0u32), skip: Vec.filled(ALL_COLUMNS, 0u32), next: Vec.filled(ALL_COLUMNS, 0u32)
+    }
+}
+
+/// Whether the entries of a footprint still fit the pool. Keeps it if so.
+priv fn PaintColumns.keep(mut c: PaintColumns, prints: Vec<Footprint>, i: u64, mut used: u64) {
+    if !prints[i].shown { return }
+    let n = 0u64
+    each_column(c.grids, prints[i].at, { _: u64 => n += 1u64 })
+    if used + n > LIST_POOL {
+        c.overflow += n
+        return
+    }
+    used += n
+    c.kept[i] = true
+}
+
+/// Lists every footprint in order. The first `fixed` belong to the scene. When a column or the
+/// pool runs out, those stay and of the others the oldest go first, so that a new mark always
+/// shows.
+fn PaintColumns.build(mut c: PaintColumns, focus: [f32; 2], prints: Vec<Footprint>, fixed: u64, limit: u32) {
+    c.grids = column_grids(focus)
+    c.overflow = 0u64
+    c.kept.clear()
+    for _ in 0u64..prints.len() { c.kept.push(false) }
+    let used = 0u64
+    let scene = std.num.min(fixed, prints.len())
+    for i in 0u64..scene { c.keep(prints, i, mut used) }
+    for i in scene..prints.len() { c.keep(prints, prints.len() - 1u64 - (i - scene), mut used) }
+    for k in 0u64..ALL_COLUMNS {
+        c.scene[k] = 0u32
+        c.skip[k] = 0u32
+    }
+    for i in 0u64..prints.len() {
+        if !c.kept[i] { continue }
+        let grids = c.grids
+        if i < fixed {
+            each_column(grids, prints[i].at, { k: u64 => c.scene[k] += 1u32 })
+        } else {
+            each_column(grids, prints[i].at, { k: u64 => c.skip[k] += 1u32 })
+        }
+    }
+    c.words.clear()
+    let start = ALL_COLUMNS.to_u32()
+    c.largest = 0u64
+    for k in 0u64..ALL_COLUMNS {
+        let total = c.scene[k] + c.skip[k]
+        let n = std.num.min(total, limit)
+        c.words.push(CellWord { of: (start << LENGTH_BITS) | n })
+        c.next[k] = start
+        start += n
+        c.largest = std.num.max(c.largest, n.to_u64())
+        c.overflow += (total - n).to_u64()
+        c.scene[k] = std.num.min(c.scene[k], limit)
+        c.skip[k] = std.num.min(total - n, c.skip[k])
+    }
+    for _ in c.words.len()..start.to_u64() { c.words.push(CellWord { of: 0u32 }) }
+    for i in 0u64..prints.len() {
+        if !c.kept[i] { continue }
+        let ours = i < fixed
+        let grids = c.grids
+        each_column(grids, prints[i].at, { k: u64 =>
+            let free = if ours { c.scene[k] } else { c.skip[k] }
+            // One of the scene goes in while there is room, a mark once the oldest are skipped.
+            if free > 0u32 { if ours { c.scene[k] = free - 1u32 } else { c.skip[k] = free - 1u32 } }
+            if ours == (free > 0u32) {
+                c.words[c.next[k].to_u64()] = CellWord { of: i.to_u32() }
+                c.next[k] += 1u32
+            }
+        })
+    }
+}
+
+/// Bit 31 of a fine header redirects to [target mask, world header, full
+/// header]. The ordinary headers still point to sorted decal indices. A
+/// possible target match, including a hash collision, uses the full list.
+priv const FILTERED_COLUMN: u32 = 0x8000_0000u32
+/// A filtered cell with bit 30 set holds a base receiver, the world header
+/// and eight headers for consecutive receiver tags. Empty slots use the
+/// world list. The 17-bit pool offset still fits below both flags.
+priv const RECEIVER_COLUMN: u32 = 0x4000_0000u32
+priv const COLUMN_ADDRESS: u32 = 0x3fff_ffffu32
+
+/// Fold adjacent groups of 32 actor tags. Match all four decal shaders.
+priv fn recipient_bit(tag: u32) -> u32 { 1u32 << ((tag + (tag >> 5u32)) & 31u32) }
+
+/// An optional level of half-metre columns for small world-space marks.
+/// The two ordinary grids decide visibility and order first. Every fine
+/// list is a subsequence of its original four-metre column. Marks attached
+/// to actors can move with the skin, so keep those in all its children.
+fn PaintColumns.refine(mut c: PaintColumns, prints: [Footprint]) {
+    c.finer.clear()
+    if c.largest < 24u64 || c.overflow != 0u64 || c.words.len() + COLUMNS >= COLUMN_WORDS { return }
+    let g = c.grids[0u64]
+    let moved = COLUMNS.to_u32() << LENGTH_BITS
+    let spans = Vec.new<[u64; 4]>()
+    let cut = false
+    // The near grid is aligned with the middle eight by eight parent cells.
+    for z in 0u64..8u64 {
+        for x in 0u64..8u64 {
+            let head = c.words[(28u64 + z) * ACROSS + 28u64 + x].of
+            let count = (head & LIST_LIMIT).to_u64()
+            if count < 24u64 { continue }
+            let first = (head >> LENGTH_BITS).to_u64()
+            let ox = g.x - 16.0f32 + x.to_f32() * 4.0f32
+            let oz = g.y - 16.0f32 + z.to_f32() * 4.0f32
+            spans.clear()
+            let used = 0u64
+            let small = 0u64
+            let tags = 0u32
+            let attached = 0u64
+            let compact = 0u64
+            let low = 0x0100_0000u32
+            let high = 0u32
+            let owners = [0u32; 8]
+            let distinct = 0u64
+            for k in first..first + count {
+                let p = prints[c.words[k].of.to_u64()]
+                if p.at.z <= 1.0f32 && p.at.w <= 1.0f32 { compact += 1u64 }
+                let span = [0u64, 7u64, 0u64, 7u64]
+                if p.target != 0u32 {
+                    tags |= recipient_bit(p.target)
+                    attached += 1u64
+                    let bin = (p.target & 7u32).to_u64()
+                    if owners[bin] == 0u32 { distinct += 1u64 }
+                    owners[bin] += 1u32
+                    low = std.num.min(low, p.target)
+                    high = std.num.max(high, p.target)
+                } else if p.fine {
+                    // Include both sides of a seam and room for f32 projection error.
+                    let a = p.at
+                    span = [
+                        subcolumn(a.x - a.z - 0.02f32, ox), subcolumn(a.x + a.z + 0.02f32, ox)
+                        subcolumn(a.y - a.w - 0.02f32, oz), subcolumn(a.y + a.w + 0.02f32, oz)
+                    ]
+                    small += 1u64
+                }
+                used += (1u64 + span[1] - span[0]) * (1u64 + span[3] - span[2])
+                spans.push(span)
+            }
+            // Keep every existing priority and overflow decision. If space
+            // runs out this parent continues to use its original list.
+            let need = if cut { c.finer.len() } else { c.words.len() + COLUMNS }
+            let room = COLUMN_WORDS - need
+            let divide = small >= 16u64 && used < count * 60u64 && used <= room
+            // Every attached row above spans all 64 children. When subdivision
+            // is of little use, the children can share one mask and world list.
+            let alternate = if divide { used - 64u64 * attached + 192u64 } else { count - attached + 3u64 }
+            let primary = if divide { used } else { 0u64 }
+            // Broad projected surfaces recur in many parent lists. Avoid
+            // spending a third grid and its lookup on those alone.
+            let filter = attached >= 8u64 && (divide || compact >= 16u64) && primary + alternate <= room
+            if !divide && !filter { continue }
+            if !cut {
+                c.finer.reserve(need)
+                for j in 0u64..ACROSS {
+                    for i in 0u64..ACROSS {
+                        let parent = (28u64 + j / 8u64) * ACROSS + 28u64 + i / 8u64
+                        c.finer.push(CellWord { of: c.words[parent].of + moved })
+                    }
+                }
+                for j in 0u64..ALL_COLUMNS { c.finer.push(CellWord { of: c.words[j].of + moved }) }
+                for j in ALL_COLUMNS..c.words.len() { c.finer.push(c.words[j]) }
+                cut = true
+            }
+            if !divide {
+                let start = c.finer.len().to_u32()
+                let shared = FILTERED_COLUMN | (start << LENGTH_BITS) | count.to_u32()
+                c.finer.push(CellWord { of: tags })
+                c.finer.push(CellWord { of: ((start + 3u32) << LENGTH_BITS) | (count - attached).to_u32() })
+                c.finer.push(CellWord { of: head + moved })
+                for k in first..first + count {
+                    let index = c.words[k].of
+                    if prints[index.to_u64()].target == 0u32 { c.finer.push(CellWord { of: index }) }
+                }
+                for j in 0u64..8u64 {
+                    for i in 0u64..8u64 { c.finer[(z * 8u64 + j) * ACROSS + x * 8u64 + i].of = shared }
+                }
+                continue
+            }
+            let sizes = [0u32; 64]
+            for span in spans {
+                for j in span[2]..span[3] + 1u64 {
+                    for i in span[0]..span[1] + 1u64 { sizes[j * 8u64 + i] += 1u32 }
+                }
+            }
+            // During a close-up a whole screen may see only one of several
+            // marked actors. Separate their rows only when the complete
+            // parent fits, otherwise retain the ordinary two-list encoding.
+            if filter && attached >= 64u64 && distinct >= 2u64 && high - low < 8u32 {
+                let total = 640u64 + used + distinct * (used - 64u64 * attached)
+                if total <= room {
+                    c.receiver_lists(prints, spans.view_of(), first, z * 8u64 * ACROSS + x * 8u64, sizes, low, owners, attached, total)
+                    continue
+                }
+            }
+            let next = [0u64; 64]
+            let world = [0u64; 64]
+            let start = c.finer.len()
+            let extra = if filter { alternate } else { 0u64 }
+            c.finer.reserve(used + extra)
+            for _ in 0u64..used + extra { c.finer.push(CellWord { of: 0u32 }) }
+            for j in 0u64..8u64 {
+                for i in 0u64..8u64 {
+                    let at = (z * 8u64 + j) * ACROSS + x * 8u64 + i
+                    let slot = j * 8u64 + i
+                    c.finer[at].of = (start.to_u32() << LENGTH_BITS) | sizes[slot]
+                    if filter {
+                        let n = sizes[slot].to_u64()
+                        let free = n - attached
+                        next[slot] = start + 3u64
+                        world[slot] = next[slot] + n
+                        c.finer[at].of |= FILTERED_COLUMN
+                        c.finer[start].of = tags
+                        c.finer[start + 1u64].of = (world[slot].to_u32() << LENGTH_BITS) | free.to_u32()
+                        c.finer[start + 2u64].of = (next[slot].to_u32() << LENGTH_BITS) | sizes[slot]
+                        start = world[slot] + free
+                    } else {
+                        next[slot] = start
+                        start += sizes[slot].to_u64()
+                    }
+                }
+            }
+            for k in 0u64..count {
+                let span = spans[k]
+                let unrestricted = filter && prints[c.words[first + k].of.to_u64()].target == 0u32
+                for j in span[2]..span[3] + 1u64 {
+                    for i in span[0]..span[1] + 1u64 {
+                        let slot = j * 8u64 + i
+                        c.finer[next[slot]] = c.words[first + k]
+                        next[slot] += 1u64
+                        if unrestricted {
+                            c.finer[world[slot]] = c.words[first + k]
+                            world[slot] += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Preserve every world and target overlap in original order. Local marks
+/// stay in all 64 children of the parent regardless of the current pose.
+priv fn PaintColumns.receiver_lists(
+    mut c: PaintColumns, prints: [Footprint], spans: [[u64; 4]], first: u64, origin: u64,
+    sizes: [u32; 64], low: u32, owners: [u32; 8], attached: u64, total: u64,
+) {
+    // One cursor for the world and eight for possible receivers per cell.
+    let next = [0u32; 576]
+    let start = c.finer.len()
+    c.finer.reserve(total)
+    for _ in 0u64..total { c.finer.push(CellWord { of: 0u32 }) }
+    for slot in 0u64..64u64 {
+        let at = origin + (slot / 8u64) * ACROSS + slot % 8u64
+        let n = sizes[slot]
+        let world = n - attached.to_u32()
+        c.finer[at].of = FILTERED_COLUMN | RECEIVER_COLUMN | (start.to_u32() << LENGTH_BITS) | n
+        c.finer[start].of = low
+        let free = ((start + 10u64).to_u32() << LENGTH_BITS) | world
+        c.finer[start + 1u64].of = free
+        next[slot * 9u64] = (start + 10u64).to_u32()
+        let table = start + 2u64
+        start += 10u64 + world.to_u64()
+        for i in 0u64..8u64 {
+            let personal = owners[(low.to_u64() + i) % 8u64]
+            if personal == 0u32 {
+                c.finer[table + i].of = free
+                continue
+            }
+            let count = world + personal
+            c.finer[table + i].of = (start.to_u32() << LENGTH_BITS) | count
+            next[slot * 9u64 + i + 1u64] = start.to_u32()
+            start += count.to_u64()
+        }
+    }
+    for k in 0u64..spans.len() {
+        let id = c.words[first + k].of
+        let target = prints[id.to_u64()].target
+        if target != 0u32 {
+            let offset = 1u64 + (target - low).to_u64()
+            let packed = id | prints[id.to_u64()].outside
+            for slot in 0u64..64u64 {
+                let cursor = slot * 9u64 + offset
+                c.finer[next[cursor].to_u64()].of = packed
+                next[cursor] += 1u32
+            }
+            continue
+        }
+        let span = spans[k]
+        for j in span[2]..span[3] + 1u64 {
+            for i in span[0]..span[1] + 1u64 {
+                let base = 9u64 * (8u64 * j + i)
+                for cursor in base..base + 9u64 {
+                    if next[cursor] == 0u32 { continue }
+                    c.finer[next[cursor].to_u64()].of = id
+                    next[cursor] += 1u32
+                }
+            }
+        }
+    }
+}
+
+priv fn subcolumn(place: f32, origin: f32) -> u64 {
+    pe_math.f32_clamp(std.f32.floor((place - origin) * 2.0f32), 0.0f32, 7.0f32).to_u64()
+}
+
+/// The inverse of a matrix, step by step as the matrices of the Rust renderer work it out.
+pub fn box_inverse(m: pe_math.Mat4) -> pe_math.Mat4 {
+    let (x, y, z, w) = (m.x_axis, m.y_axis, m.z_axis, m.w_axis)
+    let c00 = z.z * w.w - w.z * z.w
+    let c02 = y.z * w.w - w.z * y.w
+    let c03 = y.z * z.w - z.z * y.w
+    let c04 = z.y * w.w - w.y * z.w
+    let c06 = y.y * w.w - w.y * y.w
+    let c07 = y.y * z.w - z.y * y.w
+    let c08 = z.y * w.z - w.y * z.z
+    let c10 = y.y * w.z - w.y * y.z
+    let c11 = y.y * z.z - z.y * y.z
+    let c12 = z.x * w.w - w.x * z.w
+    let c14 = y.x * w.w - w.x * y.w
+    let c15 = y.x * z.w - z.x * y.w
+    let c16 = z.x * w.z - w.x * z.z
+    let c18 = y.x * w.z - w.x * y.z
+    let c19 = y.x * z.z - z.x * y.z
+    let c20 = z.x * w.y - w.x * z.y
+    let c22 = y.x * w.y - w.x * y.y
+    let c23 = y.x * z.y - z.x * y.y
+    let f0 = pe_math.vec4(c00, c00, c02, c03)
+    let f1 = pe_math.vec4(c04, c04, c06, c07)
+    let f2 = pe_math.vec4(c08, c08, c10, c11)
+    let f3 = pe_math.vec4(c12, c12, c14, c15)
+    let f4 = pe_math.vec4(c16, c16, c18, c19)
+    let f5 = pe_math.vec4(c20, c20, c22, c23)
+    let v0 = pe_math.vec4(y.x, x.x, x.x, x.x)
+    let v1 = pe_math.vec4(y.y, x.y, x.y, x.y)
+    let v2 = pe_math.vec4(y.z, x.z, x.z, x.z)
+    let v3 = pe_math.vec4(y.w, x.w, x.w, x.w)
+    let a = pe_math.vec4(1.0f32, -1.0f32, 1.0f32, -1.0f32)
+    let b = pe_math.vec4(-1.0f32, 1.0f32, -1.0f32, 1.0f32)
+    let i0 = v1.mul(f0).sub(v2.mul(f1)).add(v3.mul(f2)).mul(a)
+    let i1 = v0.mul(f0).sub(v2.mul(f3)).add(v3.mul(f4)).mul(b)
+    let i2 = v0.mul(f1).sub(v1.mul(f3)).add(v3.mul(f5)).mul(a)
+    let i3 = v0.mul(f2).sub(v1.mul(f4)).add(v2.mul(f5)).mul(b)
+    let d = x.mul(pe_math.vec4(i0.x, i1.x, i2.x, i3.x))
+    let share = 1.0f32 / (d.x + d.y + d.z + d.w)
+    pe_math.Mat4.from_cols(i0.scale(share), i1.scale(share), i2.scale(share), i3.scale(share))
+}
+
+priv fn all_finite(m: pe_math.Mat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}

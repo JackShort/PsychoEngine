@@ -1,0 +1,485 @@
+/// Joints in colours that can be solved in parallel, and the steps of an assembly.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Large-Island Graph-Colored 4-Wide SoA Solver (`SimPool` + `ColorGraphProof`!)
+// ---------------------------------------------------------------------------
+
+/// Pre-allocated per-joint group inside a graph-colored `JointColorBatch` for zero-alloc
+/// lock-free `SimPool.par_chunks_mut` stepping (disjoint dynamic bodies per color).
+priv struct JointColorGroup {
+    pub rows: Vec<JointRow>
+    pub pair: LocalPair
+    pub state_idx: u32
+    pub out_va: pe_math.DVec3
+    pub out_wa: pe_math.DVec3
+    pub out_woken_a: bool
+    pub out_dyn_a: bool
+    pub out_vb: pe_math.DVec3
+    pub out_wb: pe_math.DVec3
+    pub out_woken_b: bool
+    pub out_dyn_b: bool
+    pub out_change: f64
+}
+
+@deterministic
+priv fn JointColorGroup.new() -> JointColorGroup {
+    let z = pe_math.DVec3.zero()
+    JointColorGroup {
+        rows: Vec.with_capacity<JointRow>(8u64)
+        pair: LocalPair { a: 0u32, b: 0u32 }
+        state_idx: 0u32
+        out_va: z, out_wa: z, out_woken_a: false, out_dyn_a: false
+        out_vb: z, out_wb: z, out_woken_b: false, out_dyn_b: false
+        out_change: 0.0
+    }
+}
+
+priv const JOINT_COLOR_PAR_THRESHOLD: u64 = 24u64
+
+priv struct JointColorBatch {
+    pub groups: Vec<JointColorGroup>
+    pub active: u64
+    pub parallel: bool
+}
+
+@deterministic
+fn JointColorBatch.new(parallel: bool) -> JointColorBatch {
+    JointColorBatch {
+        groups: Vec.new<JointColorGroup>()
+        active: 0u64
+        parallel: parallel
+    }
+}
+
+@deterministic
+fn JointColorBatch.clear(mut b: JointColorBatch) {
+    b.active = 0u64
+}
+
+@deterministic
+fn JointColorBatch.build(
+    mut b: JointColorBatch,
+    bucket: [u32],
+    joints: [Joint],
+    links: [LinkItem],
+    mut states: [JointState],
+    moving: [SolverBody],
+    h: f64, dt: f64, is_first: bool,
+) {
+    b.active = 0u64
+    for k in 0u64..bucket.len() {
+        let ji = bucket[k].to_u64()
+        let orig = states[ji].pair
+        let ba: view SolverBody = moving[orig.a.to_u64()]
+        let bb: view SolverBody = moving[orig.b.to_u64()]
+        let slot = b.active
+        if slot == b.groups.len() { b.groups.push(JointColorGroup.new()) }
+        b.groups[slot].rows.clear()
+        states[ji].pair = LocalPair { a: 0u32, b: 1u32 }
+        let j_idx = links[states[ji].joint_index.to_u64()].joint_idx
+        build_substep_rows(joints[j_idx], mut states[ji], ba, bb, h, dt, is_first, mut b.groups[slot].rows)
+        states[ji].pair = orig
+        if !b.groups[slot].rows.is_empty() {
+            b.groups[slot].pair = orig
+            b.groups[slot].state_idx = ji.to_u32()
+            b.active += 1u64
+        }
+    }
+}
+
+@deterministic @inline(always)
+priv fn warm_start_joint_group_readonly(mut grp: JointColorGroup, moving: [SolverBody]) {
+    let ai = grp.pair.a.to_u64()
+    let bi = grp.pair.b.to_u64()
+    let va = solver_vel_load(moving, ai)
+    let vb = solver_vel_load(moving, bi)
+    let rows_v = grp.rows.view_of()
+    for i in 0u64..rows_v.len() {
+        let j = rows_v[i].impulse
+        if j == 0.0 || std.f64.abs(j) < 1.0e-14 { continue }
+        let n = rows_v[i].axis.n
+        va.apply_axis_impulse(n, rows_v[i].axis.ia, j, 1.0)
+        vb.apply_axis_impulse(n, rows_v[i].axis.ib, j, -1.0)
+    }
+    grp.out_va = va.v; grp.out_wa = va.w; grp.out_woken_a = va.woken; grp.out_dyn_a = va.dynamic
+    grp.out_vb = vb.v; grp.out_wb = vb.w; grp.out_woken_b = vb.woken; grp.out_dyn_b = vb.dynamic
+}
+
+@deterministic @inline(always)
+priv fn solve_joint_group_readonly(mut grp: JointColorGroup, moving: [SolverBody], inv_h: f64, use_bias: bool, measure: bool) {
+    let ai = grp.pair.a.to_u64()
+    let bi = grp.pair.b.to_u64()
+    let va = solver_vel_load(moving, ai)
+    let vb = solver_vel_load(moving, bi)
+    let nr = grp.rows.len()
+    if !measure {
+        solve_joint_group_vel(mut grp.rows.slice_mut(0u64, nr), mut va, mut vb, inv_h, use_bias)
+        grp.out_change = 0.0
+    } else {
+        let av = va.v; let aw = va.w; let bv = vb.v; let bw = vb.w
+        solve_joint_group_vel(mut grp.rows.slice_mut(0u64, nr), mut va, mut vb, inv_h, use_bias)
+        grp.out_change = pe_math.f64_max(vel_change_size(va.v.sub(av), va.w.sub(aw)), vel_change_size(vb.v.sub(bv), vb.w.sub(bw)))
+    }
+    grp.out_va = va.v; grp.out_wa = va.w; grp.out_woken_a = va.woken; grp.out_dyn_a = va.dynamic
+    grp.out_vb = vb.v; grp.out_wb = vb.w; grp.out_woken_b = vb.woken; grp.out_dyn_b = vb.dynamic
+}
+
+@deterministic @inline(always)
+priv fn scatter_joint_group_vels(groups: [JointColorGroup], mut moving: [SolverBody]) {
+    for g in 0u64..groups.len() {
+        let grp: view JointColorGroup = groups[g]
+        if grp.out_dyn_a {
+            let ai = grp.pair.a.to_u64()
+            moving[ai].v = grp.out_va
+            moving[ai].w = grp.out_wa
+            moving[ai].woken = grp.out_woken_a
+        }
+        if grp.out_dyn_b {
+            let bi = grp.pair.b.to_u64()
+            moving[bi].v = grp.out_vb
+            moving[bi].w = grp.out_wb
+            moving[bi].woken = grp.out_woken_b
+        }
+    }
+}
+
+@deterministic
+fn JointColorBatch.warm_start(mut b: JointColorBatch, mut moving: [SolverBody]) {
+    let ng = b.active
+    if ng == 0u64 { return }
+    let threads = std.sync.SimPool.configured_threads()
+    if b.parallel && ng >= JOINT_COLOR_PAR_THRESHOLD && threads > 1u64 {
+        let gsl = b.groups.slice_mut(0u64, ng)
+        let chunk_raw = (ng + threads * 2u64 - 1u64) / (threads * 2u64)
+        let cl = if chunk_raw < 12u64 { 12u64 } else { chunk_raw }
+        std.sync.SimPool.par_chunks_mut(mut gsl, cl, |_ci, mut chunk| {
+            for k in 0u64..chunk.len() {
+                warm_start_joint_group_readonly(mut chunk[k], moving)
+            }
+        })
+        scatter_joint_group_vels(b.groups.view_of()[0u64..ng], mut moving)
+    } else {
+        for g in 0u64..ng {
+            let p = b.groups[g].pair
+            warm_start_joint_rows_pair(b.groups[g].rows.view_of(), mut moving, p.a.to_u64(), p.b.to_u64())
+        }
+    }
+}
+
+@deterministic
+fn JointColorBatch.sweep(mut b: JointColorBatch, mut moving: [SolverBody], inv_h: f64, use_bias: bool, forward: bool, measure: bool) -> f64 {
+    let ng = b.active
+    if ng == 0u64 { return 0.0 }
+    let threads = std.sync.SimPool.configured_threads()
+    if b.parallel && ng >= JOINT_COLOR_PAR_THRESHOLD && threads > 1u64 {
+        // Within one conflict-free color, all dynamic bodies are disjoint so sweep order has zero effect.
+        let gsl = b.groups.slice_mut(0u64, ng)
+        let chunk_raw = (ng + threads * 2u64 - 1u64) / (threads * 2u64)
+        let cl = if chunk_raw < 12u64 { 12u64 } else { chunk_raw }
+        std.sync.SimPool.par_chunks_mut(mut gsl, cl, |_ci, mut chunk| {
+            for k in 0u64..chunk.len() {
+                solve_joint_group_readonly(mut chunk[k], moving, inv_h, use_bias, measure)
+            }
+        })
+        scatter_joint_group_vels(b.groups.view_of()[0u64..ng], mut moving)
+        let change: f64 = 0.0
+        if measure {
+            for g in 0u64..ng {
+                if b.groups[g].out_change > change { change = b.groups[g].out_change }
+            }
+        }
+        return change
+    }
+    let change: f64 = 0.0
+    if forward {
+        for g in 0u64..ng {
+            let p = b.groups[g].pair
+            let nr = b.groups[g].rows.len()
+            let c = solve_joint_measured_at(mut b.groups[g].rows.slice_mut(0u64, nr), mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, use_bias, measure)
+            if c > change { change = c }
+        }
+    } else {
+        let g = ng
+        while g > 0u64 {
+            g -= 1u64
+            let p = b.groups[g].pair
+            let nr = b.groups[g].rows.len()
+            let c = solve_joint_measured_at(mut b.groups[g].rows.slice_mut(0u64, nr), mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, use_bias, measure)
+            if c > change { change = c }
+        }
+    }
+    change
+}
+
+/// Color groups store rows with local (0, 1) indices. Read the two
+/// post-drift tensors from the group's original island pair.
+@deterministic
+fn JointColorBatch.refresh_hinges(mut b: JointColorBatch, moving: [SolverBody]) {
+    for g in 0u64..b.active {
+        let p = b.groups[g].pair
+        let a: view SolverBody = moving[p.a.to_u64()]
+        let other: view SolverBody = moving[p.b.to_u64()]
+        for i in 0u64..b.groups[g].rows.len() {
+            b.groups[g].rows[i].refresh_hinge(a, other)
+        }
+    }
+}
+
+@deterministic
+fn JointColorBatch.commit(b: JointColorBatch, mut states: [JointState]) {
+    for g in 0u64..b.active {
+        let ji = b.groups[g].state_idx.to_u64()
+        commit_substep_impulses(b.groups[g].rows.view_of(), mut states[ji])
+    }
+}
+
+@deterministic
+priv fn assembly_begin_substep(
+    mut a: JointAssembly,
+    moving: [SolverBody],
+    joints: [Joint],
+    links: [LinkItem],
+    h: f64,
+    tick_dt: f64,
+    first: bool,
+) {
+    assembly_pull_bodies(mut a, moving, true)
+    let nb_a = a.bodies.len()
+    a.ws.begin(a.bodies.view_of())
+    for si in 0u64..a.states.len() {
+        let pair = a.states[si].pair
+        let ba: view SolverBody = a.bodies[pair.a.to_u64()]
+        let bb: view SolverBody = a.bodies[pair.b.to_u64()]
+        let j_idx = links[a.states[si].joint_index.to_u64()].joint_idx
+        build_substep_rows(joints[j_idx], mut a.states[si], ba, bb, h, tick_dt, first, mut a.ws.rows)
+    }
+    warm_start_joint_rows(a.ws.rows.view_of(), mut a.bodies.slice_mut(0u64, nb_a))
+}
+
+@deterministic
+priv fn assembly_solve_there_step(mut a: JointAssembly, moving: [SolverBody], inv_h: f64, free: bool) {
+    assembly_pull_bodies(mut a, moving, false)
+    let nb_a = a.bodies.len()
+    a.ws.solve_there(mut a.bodies.slice_mut(0u64, nb_a), inv_h, free)
+}
+
+@deterministic
+priv fn assembly_solve_back_step(
+    mut a: JointAssembly,
+    moving: [SolverBody],
+    inv_h: f64,
+    pass: u64,
+    bias_iters: u64,
+    joint_passes: JointPasses,
+    free: bool,
+) {
+    assembly_pull_bodies(mut a, moving, false)
+    let nb_a = a.bodies.len()
+    let ch = a.ws.solve_back(mut a.bodies.slice_mut(0u64, nb_a), inv_h, pass, joint_passes, free)
+    let settled = joint_passes.is_settled(ch)
+    a.busy = !settled && joint_passes.bias > bias_iters
+    if a.busy && pass + 1u64 == bias_iters {
+        if !a.ws.settle(mut a.bodies.slice_mut(0u64, nb_a), inv_h, bias_iters, joint_passes) {
+            a.ws.solve_there(mut a.bodies.slice_mut(0u64, nb_a), inv_h, free)
+        } else if free {
+            a.busy = false
+        } else {
+            a.ws.guided = false
+            a.ws.gradient.interrupt()
+        }
+    }
+}
+
+@deterministic
+priv fn assembly_solve_busy_step(mut a: JointAssembly, moving: [SolverBody], inv_h: f64, joint_passes: JointPasses, free: bool) {
+    assembly_pull_bodies(mut a, moving, false)
+    let nb_a = a.bodies.len()
+    if a.busy {
+        let _ = a.ws.solve_back(mut a.bodies.slice_mut(0u64, nb_a), inv_h, joint_passes.bias - 1u64, joint_passes, free)
+    } else {
+        let nr = a.ws.rows.len()
+        let _ = solve_rows_dir(mut a.ws.rows.slice_mut(0u64, nr), mut a.bodies.slice_mut(0u64, nb_a), inv_h, true, false, false)
+    }
+}
+
+@deterministic
+priv fn assembly_relax_step(mut a: JointAssembly, moving: [SolverBody], inv_h: f64, joint_passes: JointPasses) {
+    assembly_pull_bodies(mut a, moving, true)
+    let nb_a = a.bodies.len()
+    a.ws.relax(mut a.bodies.slice_mut(0u64, nb_a), inv_h, joint_passes, true)
+}
+
+@deterministic
+priv fn prepare_large_contacts(
+    tc: u64,
+    touch_ids: [u32],
+    touches: [TouchItem],
+    patches: [WitnessedPatch],
+    touch_pairs: [LocalPair],
+    bodies: [Rigid],
+    moving: [SolverBody],
+    cached_manifolds: [std.Cow<CachedManifold>],
+    hertz: f64,
+    damping_ratio: f64,
+    contact_speed: f64,
+    h: f64,
+    mut contacts: Vec<ContactConstraint>,
+) {
+    let empty_pts: [CachedPoint; 0] = []
+    for k in 0u64..tc {
+        let t_idx = touch_ids[k]
+        let touch = touches[t_idx.to_u64()]
+        let wp: view WitnessedPatch = patches[touch.patch_idx.to_u64()]
+        let lp = touch_pairs[k]
+        let fric = std.f64.sqrt(bodies[wp.pair.a].friction.to_f64() * bodies[wp.pair.b].friction.to_f64())
+        let rest = pe_math.f32_max(bodies[wp.pair.a].restitution, bodies[wp.pair.b].restitution).to_f64()
+        let ba: view SolverBody = moving[lp.a.to_u64()]
+        let bb: view SolverBody = moving[lp.b.to_u64()]
+        if touch.cached_idx != NONE_U32 {
+            let cm: view CachedManifold = cached_manifolds[touch.cached_idx.to_u64()].view()
+            contacts.push(ContactConstraint.prepare(
+                lp, wp.pair.a, wp.pair.b, t_idx, ba, bb,
+                wp.patch, fric, rest, hertz, damping_ratio, contact_speed, PHYS_SLOP, h,
+                .Some(cm.normal), cm.points.view_of(),
+            ))
+        } else {
+            contacts.push(ContactConstraint.prepare(
+                lp, wp.pair.a, wp.pair.b, t_idx, ba, bb,
+                wp.patch, fric, rest, hertz, damping_ratio, contact_speed, PHYS_SLOP, h,
+                .None, empty_pts,
+            ))
+        }
+    }
+}
+
+@deterministic
+priv fn build_single_assembly_rows(
+    mut a: JointAssembly,
+    moving: [SolverBody],
+    joints: [Joint],
+    links: [LinkItem],
+    h: f64,
+    tick_dt: f64,
+    first: bool,
+) {
+    a.ws.begin(moving)
+    for si in 0u64..a.states.len() {
+        let pair = a.states[si].pair
+        let ba: view SolverBody = moving[pair.a.to_u64()]
+        let bb: view SolverBody = moving[pair.b.to_u64()]
+        let j_idx = links[a.states[si].joint_index.to_u64()].joint_idx
+        build_substep_rows(joints[j_idx], mut a.states[si], ba, bb, h, tick_dt, first, mut a.ws.rows)
+    }
+}
+
+@deterministic
+priv fn export_large_island_results(
+    dc: u64,
+    tc: u64,
+    na: u64,
+    entries: [std.Cow<BodyEntry>],
+    terrain: Terrain,
+    water_y: f64,
+    moving: [SolverBody],
+    contacts: [ContactConstraint],
+    joint_states: [JointState],
+    assemblies: [JointAssembly],
+    touch_ids: [u32],
+    touches: [TouchItem],
+    cached_manifolds: [std.Cow<CachedManifold>],
+    mut bodies: [Rigid],
+    mut impulses_push: [pe_math.DVec3],
+    mut impulses_twist: [pe_math.DVec3],
+    mut peak_push: [f64],
+    mut peak_twist: [f64],
+    mut touch_obs: [Option<ObsRec>],
+    mut exported_manifolds: [Option<std.Cow<CachedManifold>>],
+    mut shared_supports: Vec<SupportMark>,
+) {
+    for i in 0u64..dc {
+        let sb: view SolverBody = moving[i]
+        let g = sb.global.to_u64()
+        bodies[g].p = sb.com_pos()
+        bodies[g].q = sb.q
+        bodies[g].v = sb.v
+        bodies[g].w = sb.w
+        bodies[g].inverse = sb.inv_inertia
+        bodies[g].up = sb.up
+        if sb.woken { bodies[g].wake() }
+        if bodies[g].buoyancy > 0.0f32 && bodies[g].frame is .None {
+            let frac = rigid_surface_immersion(entries, bodies[g], bodies[g].origin(), bodies[g].q, terrain, water_y)
+            bodies[g].lift = .Some(zero_f32((frac * bodies[g].buoyancy.to_f64()).to_f32()))
+        }
+    }
+    for si in 0u64..joint_states.len() {
+        let st: view JointState = joint_states[si]
+        let j = st.joint_index.to_u64()
+        impulses_push[j] = st.push
+        impulses_twist[j] = st.twist
+        if st.peak_push > peak_push[j] { peak_push[j] = st.peak_push }
+        if st.peak_twist > peak_twist[j] { peak_twist[j] = st.peak_twist }
+    }
+    for ai in 0u64..na {
+        for si in 0u64..assemblies[ai].states.len() {
+            let st: view JointState = assemblies[ai].states[si]
+            let j = st.joint_index.to_u64()
+            impulses_push[j] = st.push
+            impulses_twist[j] = st.twist
+            if st.peak_push > peak_push[j] { peak_push[j] = st.peak_push }
+            if st.peak_twist > peak_twist[j] { peak_twist[j] = st.peak_twist }
+        }
+    }
+    for k in 0u64..tc {
+        let t_idx = touch_ids[k]
+        let c: view ContactConstraint = contacts[k]
+        if !c.any_touched() { continue }
+        let touch = touches[t_idx.to_u64()]
+        let ba: view SolverBody = moving[c.pair.a.to_u64()]
+        let bb: view SolverBody = moving[c.pair.b.to_u64()]
+        if c.deepest_touched_detail(ba, bb) is .Some((contact, feat, cs, ts)) {
+            touch_obs[t_idx.to_u64()] = .Some(ObsRec {
+                pair: BodyPair { a: c.global_a, b: c.global_b }
+                contact, feature: feat, sensor: false,
+                impulse: c.total_event_impulse(), tangent_impulse: c.total_tangent_impulse(),
+                closing_speed: cs, tangent_speed: ts,
+            })
+        }
+        let mf: Option<std.Cow<CachedManifold>> = if ba.is_still() && bb.is_still() {
+            if touch.cached_idx != NONE_U32 && (ba.dynamic || bb.dynamic) {
+                .Some(cached_manifolds[touch.cached_idx.to_u64()].clone())
+            } else {
+                .None
+            }
+        } else {
+            let ea = bodies[c.global_a].entry_idx
+            let eb = bodies[c.global_b].entry_idx
+            let made: Option<CachedManifold> = if eb == NONE_U32 {
+                c.export_manifold(entries[ea.to_u64()].view().id, GROUND_ID, ba, bb)
+            } else {
+                c.export_manifold(entries[ea.to_u64()].view().id, entries[eb.to_u64()].view().id, ba, bb)
+            }
+            match move made { .Some(m) => .Some(std.Cow.new(move m)), .None => .None }
+        }
+        exported_manifolds[t_idx.to_u64()] = move mf
+
+        for pi in 0u64..c.count {
+            let cp: view ContactPoint = c.points[pi]
+            if !cp.touched { continue }
+            if cp.normal_speed(ba, bb) <= SUPPORT_MAX_VN {
+                let ga = c.global_a
+                let gb = c.global_b
+                if bodies[ga].is_dynamic() && !bodies[ga].sleeping {
+                    bodies[ga].mark_support(gb, cp.n.dot(bodies[ga].up))
+                } else if bodies[ga].is_dynamic() || bodies[ga].kind is .Kinematic {
+                    shared_supports.push(SupportMark { touch_idx: t_idx, body_g: ga.to_u32(), sup_g: gb.to_u32(), n: cp.n })
+                }
+                if bodies[gb].is_dynamic() && !bodies[gb].sleeping {
+                    bodies[gb].mark_support(ga, cp.n.neg().dot(bodies[gb].up))
+                } else if bodies[gb].is_dynamic() || bodies[gb].kind is .Kinematic {
+                    shared_supports.push(SupportMark { touch_idx: t_idx, body_g: gb.to_u32(), sup_g: ga.to_u32(), n: cp.n.neg() })
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,318 @@
+/// The motions of the actors of a project, and their steps with all poses.
+namespace world
+
+// ============================================================================
+// 8. Runtime Timelines (`origin/main:crates/world/src/visual/animation.rs::Timelines`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ActorMotionBinding {
+    pub asset: str
+    pub offset: [f32; 3]
+    pub scale: [f32; 3]
+    pub rotation: [f32; 4]
+    pub speed: f32
+    pub looping: bool
+}
+
+pub fn ActorMotionBinding.clone_binding(b: ActorMotionBinding) -> ActorMotionBinding {
+    ActorMotionBinding {
+        asset: b.asset.clone()
+        offset: b.offset
+        scale: b.scale
+        rotation: b.rotation
+        speed: b.speed
+        looping: b.looping
+    }
+}
+
+/// Immutable per-level motion metadata & indexed locomotion databases attached to `Arcade`.
+pub struct Timelines {
+    pub clips: pe_codec.SortedMap<pe_codec.SortedMap<MotionClip>>
+    pub indexes: pe_codec.SortedMap<MotionIndex>
+    pub actors: pe_codec.SortedMap<ActorMotionBinding>
+    pub invalid: Option<str>
+}
+
+pub fn Timelines.empty() -> Timelines {
+    Timelines {
+        clips: pe_codec.SortedMap.new<pe_codec.SortedMap<MotionClip>>()
+        indexes: pe_codec.SortedMap.new<MotionIndex>()
+        actors: pe_codec.SortedMap.new<ActorMotionBinding>()
+        invalid: .None
+    }
+}
+
+pub fn Timelines.from_project(project: Project) -> Timelines {
+    let all = Vec.with_capacity<u64>(project.scene.entities.len())
+    for i in 0u64..project.scene.entities.len() { all.push(i) }
+    Timelines.from_project_entities(project, all.view_of())
+}
+
+pub fn Timelines.from_project_entities(project: Project, indices: [u64]) -> Timelines {
+    let out = Timelines.empty()
+    out.bind(project, indices)
+    out
+}
+
+priv fn Timelines.bind(mut t: Timelines, project: Project, indices: [u64]) {
+    for k in 0u64..indices.len() {
+        let e = project.scene.entities[indices[k]]
+        let .Some(v) = e.visual else { continue }
+        let .Some(asset_id) = v.asset else { continue }
+        let .Some(asset) = project.assets.get_view(asset_id) else { continue }
+        if !t.clips.contains(asset_id) {
+            match parse_motion_from_settings_json(asset.settings) {
+                .Ok(.Some(tracks)) => {
+                    if MotionIndex.new(tracks) is .Ok(index) {
+                        let _ = t.indexes.insert(asset_id.clone(), move index)
+                        // Keep only duration, markers and root displacement in `clips`;
+                        // indexed poses live once in `indexes`.
+                        let stripped = pe_codec.SortedMap.new<MotionClip>()
+                        let ks = tracks.keys_view()
+                        for ci in 0u64..ks.len() {
+                            if tracks.val_at_view(ci) is .Some(mc) {
+                                let c = mc.clone_clip()
+                                c.locomotion = .None
+                                let _ = stripped.insert(ks[ci].clone(), move c)
+                            }
+                        }
+                        let _ = t.clips.insert(asset_id.clone(), move stripped)
+                    } else {
+                        let _ = t.clips.insert(asset_id.clone(), move tracks)
+                    }
+                }
+                .Ok(.None) => { continue }
+                .Err(_) => {
+                    t.invalid = .Some("invalid motion metadata on ${asset_id}")
+                    break
+                }
+            }
+        }
+        let rot = pe_math.Quat.from_array(v.rotation).normalize()
+        let _ = t.actors.insert(
+            e.id.clone(),
+            ActorMotionBinding {
+                asset: asset_id.clone()
+                offset: v.translation
+                scale: [
+                    v.scale[0u64] * v.size[0u64],
+                    v.scale[1u64] * v.size[1u64],
+                    v.scale[2u64] * v.size[2u64],
+                ]
+                rotation: rot.to_array()
+                speed: v.speed
+                looping: v.looping
+            },
+        )
+    }
+}
+
+pub fn Timelines.has_actor(t: Timelines, id: str) -> bool {
+    t.actors.contains(id)
+}
+
+pub fn Timelines.check(t: Timelines) -> Result<(), str> {
+    if t.invalid is .Some(err) { return .Err(err.clone()) }
+    .Ok(())
+}
+
+pub fn Timelines.require_locomotion(t: Timelines, id: str) -> Result<(), str> {
+    let .Some(binding) = t.actors.get_view(id) else {
+        return .Err("actor ${id} needs an indexed root visual")
+    }
+    if !t.indexes.contains(binding.asset) {
+        return .Err("model ${binding.asset} needs settings.locomotion")
+    }
+    .Ok(())
+}
+
+/// Extracts deterministic per-tick `(delta_translation, delta_yaw)` for `(asset_id, clip_name)`
+/// from `Timelines.clips` (3D `MotionClip.root` curves) and/or `Timelines.indexes` (`MotionIndex`
+/// stride & heading curves).
+@deterministic
+pub fn Timelines.sample_clip_root_delta(
+    t: Timelines,
+    asset_id: str,
+    clip_name: str,
+    from_seconds: f32,
+    to_seconds: f32,
+    looping: bool,
+) -> RootMotionDelta {
+    let clip_delta = RootMotionDelta.none()
+    if t.clips.get_view(asset_id) is .Some(clip_map) {
+        if clip_map.get_view(clip_name) is .Some(mc) {
+            clip_delta = mc.sample_root_delta(from_seconds, to_seconds, looping)
+        }
+    }
+    let idx_delta = RootMotionDelta.none()
+    if t.indexes.get_view(asset_id) is .Some(idx) {
+        if idx.sample_root_delta(clip_name, from_seconds, to_seconds) is .Some(d) {
+            idx_delta = d
+        }
+    }
+    if clip_delta.valid {
+        let yaw = if clip_delta.delta_yaw != 0.0f32 { clip_delta.delta_yaw } else if idx_delta.valid { idx_delta.delta_yaw } else { 0.0f32 }
+        return RootMotionDelta.new(clip_delta.translation, yaw)
+    }
+    idx_delta
+}
+
+/// Extracts deterministic per-tick root motion for a bound actor in `Timelines.actors`,
+/// applying the actor visual's playback speed, scale, and local visual rotation.
+@deterministic
+pub fn Timelines.sample_actor_root_delta(
+    t: Timelines,
+    actor_id: str,
+    clip_name: str,
+    from_seconds: f32,
+    to_seconds: f32,
+    looping: bool,
+) -> RootMotionDelta {
+    let .Some(binding) = t.actors.get_view(actor_id) else { return RootMotionDelta.none() }
+    let raw = t.sample_clip_root_delta(
+        binding.asset,
+        clip_name,
+        from_seconds * binding.speed,
+        to_seconds * binding.speed,
+        looping,
+    )
+    if !raw.valid { return raw }
+    let scaled = pe_math.Vec3.new(
+        raw.translation[0u64] * binding.scale[0u64],
+        raw.translation[1u64] * binding.scale[1u64],
+        raw.translation[2u64] * binding.scale[2u64],
+    )
+    let rotated = pe_math.Quat.from_array(binding.rotation).normalize().mul_vec3(scaled)
+    RootMotionDelta.new(rotated.to_array(), raw.delta_yaw)
+}
+
+/// Runs fixed-tick motion matching and foot-plant support raycasts for every actor with
+/// active `animation.locomotion`, mutating `poses` in-place while preserving `before` poses
+/// (`origin/main:crates/world/src/visual/supports.rs::Timelines::locomote`).
+pub fn Timelines.locomote_poses(
+    t: Timelines,
+    terrain: Terrain,
+    physics: Physics,
+    mut poses: Poses,
+    tick: u32,
+) -> Result<(), str> {
+    t.locomote_unlocked(terrain, physics, mut poses, tick, .None)
+}
+
+fn Timelines.locomote_unlocked(
+    t: Timelines, terrain: Terrain, physics: Physics, mut poses: Poses, tick: u32, locks: Option<ExperimentLocks>,
+) -> Result<(), str> {
+    let remaining = poses.locomotion_count()
+    if remaining == 0u64 { return .Ok(()) }
+    let query_index: Option<QueryIndex> = .None
+    let n = poses.len()
+    for place in 0u64..n {
+        if remaining == 0u64 { break }
+        if !poses.locomotes_at(place) { continue }
+        remaining -= 1u64
+        let .Some(id_v) = poses.key_at(place) else { continue }
+        let .Some(pose_v) = poses.val_at_view(place) else { continue }
+        let .Some(anim_b) = pose_v.look.animation else { continue }
+        let anim_v = anim_b.view()
+        let .Some(gait_v) = anim_v.locomotion else { continue }
+        let id = id_v.to_owned()
+        if locks is .Some(l) && l.actor(id) { continue }
+        if t.invalid is .Some(err) { return .Err(err.clone()) }
+        let .Some(binding_v) = t.actors.get_view(id) else {
+            return .Err("actor ${id} needs an indexed root visual")
+        }
+        let binding = binding_v.clone_binding()
+        let .Some(idx_pos) = t.indexes.index_of(binding.asset) else {
+            return .Err("model ${binding.asset} needs settings.locomotion")
+        }
+        let .Some(index) = t.indexes.val_at_view(idx_pos) else {
+            return .Err("model ${binding.asset} needs settings.locomotion")
+        }
+        if query_index is .None {
+            query_index = .Some(physics.query_index())
+        }
+        let .Some(qidx) = query_index else { continue }
+
+        let position = pe_math.Vec3.from_array(pose_v.at.translation)
+        let previous = match poses.before_at(place) {
+            .Some(prev_pose) => pe_math.Vec3.from_array(prev_pose.at.translation)
+            .None => position
+        }
+        let world_mat = pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.from_array(pose_v.at.scale),
+            pe_math.Quat.from_array(pose_v.at.rotation).normalize(),
+            position,
+        ).mul_mat4(pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.from_array(binding.scale),
+            pe_math.Quat.from_array(binding.rotation),
+            pe_math.Vec3.from_array(binding.offset),
+        ))
+
+        // Infer actual support-relative velocity when the controller did not supply
+        // a desired one. Track rotation as well as translation.
+        let support: Option<str> = match physics.pose(id) {
+            .Some(bp) => match bp.support { .Some(s) => .Some(s.clone()), .None => .None }
+            .None => .None
+        }
+        if support is .None {
+            for fi in 0u64..gait_v.feet.len() {
+                if gait_v.feet[fi].contact {
+                    support = .Some(gait_v.feet[fi].support.clone())
+                    break
+                }
+            }
+        }
+        if support is .None && gait_v.request.grounded && (gait_v.request.velocity is .None) {
+            let below = cast_support_surface(
+                id, terrain, physics, qidx, world_mat.transform_point3(pe_math.Vec3.zero()), gait_v.request,
+            )?
+            if below is .Some(surf) {
+                support = .Some(surf.id.clone())
+            }
+        }
+        let carried = match support {
+            .Some(sup_id) => match physics.pose(sup_id) {
+                .Some(body) => match poses.before_of(sup_id) {
+                    .Some(old) => {
+                        let local = pe_math.Quat.from_array(old.at.rotation).conjugate()
+                            .mul_vec3(previous.sub(pe_math.Vec3.from_array(old.at.translation)))
+                        pe_math.Vec3.from_array(body.translation)
+                            .add(pe_math.Quat.from_array(body.rotation).mul_vec3(local))
+                    }
+                    .None => {
+                        let offset = previous.sub(pe_math.Vec3.from_array(body.translation))
+                        let vel_step = pe_math.Vec3.from_array(body.velocity)
+                            .add(pe_math.Vec3.from_array(body.angular_velocity).cross(offset))
+                            .scale(1.0f32 / HZ.to_f32())
+                        previous.add(vel_step)
+                    }
+                }
+                .None => previous
+            }
+            .None => previous
+        }
+        let velocity = position.sub(carried).scale(HZ.to_f32())
+
+        let next_look = pose_v.look.to_owned()
+        let seconds = poses.seconds_at(place)
+        let stepped = index.step_with(
+            mut next_look,
+            mut seconds,
+            .Some(physics),
+            world_mat,
+            binding.speed,
+            velocity,
+            tick,
+            false,
+            |sole: pe_math.Vec3, req: LocomotionRequest| -> Result<Option<SupportSurface>, str> {
+                cast_support_surface(id, terrain, physics, qidx, sole, req)
+            },
+        )
+        if stepped is .Err(why) {
+            return .Err("actors.${id}.animation.locomotion: ${why}")
+        }
+        poses.replace_look_at(place, move next_look, seconds)
+    }
+    .Ok(())
+}

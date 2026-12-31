@@ -1,0 +1,450 @@
+/// Places, debug lines, captions, copies between sorted maps, and simple walking.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Places, Debug Draw, Captions, Progress, Shared Refill Pool, Navigation & NPC
+// (`places.rs`, `debug_draw.rs`, `caption.rs`, `progress.rs`, `shared/refill.rs`, `navigation.rs`, `npc.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct PlaceEntry {
+    pub id: str
+    pub tag: str
+    pub position: [f32; 3]
+    pub radius: f32
+}
+
+/// Finds nearest place matching `tag` within `max_radius` (`places.rs`).
+@deterministic
+pub fn find_nearest_place(places: [PlaceEntry], origin: [f32; 3], tag: str, max_radius: f32) -> Option<u64> {
+    let best_d2 = max_radius * max_radius
+    let best: Option<u64> = .None
+    for i in 0u64..places.len() {
+        if tag != "" && places[i].tag != tag { continue }
+        let dx = places[i].position[0u64] - origin[0u64]
+        let dy = places[i].position[1u64] - origin[1u64]
+        let dz = places[i].position[2u64] - origin[2u64]
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 <= best_d2 {
+            best_d2 = d2
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+@derive(Copy, Eq, Show)
+pub enum DebugDrawPrim {
+    Line { a: [f32; 3], b: [f32; 3], rgb: u32 }
+    Sphere { center: [f32; 3], radius: f32, rgb: u32 }
+    Box { min: [f32; 3], max: [f32; 3], rgb: u32 }
+}
+
+pub struct DebugDrawBuffer {
+    pub prims: Vec<DebugDrawPrim>
+    pub enabled: bool
+    /// Presentation-only raw `debug` JSON value exactly as returned by the step
+    /// (`origin/main:crates/world/src/debug_draw.rs::Layer`), excluded from digests/saves.
+    pub raw_json: Option<str>
+}
+
+pub fn DebugDrawBuffer.new() -> DebugDrawBuffer {
+    DebugDrawBuffer { prims: Vec.new<DebugDrawPrim>(), enabled: true, raw_json: .None }
+}
+
+pub fn DebugDrawBuffer.push_line(mut buf: DebugDrawBuffer, a: [f32; 3], b: [f32; 3], rgb: u32) {
+    if buf.enabled { buf.prims.push(.Line { a, b, rgb }) }
+}
+
+pub fn DebugDrawBuffer.clear(mut buf: DebugDrawBuffer) {
+    buf.prims.clear()
+    buf.raw_json = .None
+}
+
+pub const CAPTION_MAX_BYTES: u64 = pe_codec.CAPTION_BYTES
+pub const PROGRESS_FORMAT: u64 = 1u64
+pub const PROGRESS_MAX_BYTES: u64 = 1_048_576u64
+
+pub struct CaptionEntry {
+    pub locale: str
+    pub text: str
+}
+
+pub struct Caption {
+    pub fallback: str
+    pub localized: Vec<CaptionEntry>
+}
+
+pub fn Caption.read(c: Caption, locale: str) -> str {
+    if c.localized.is_empty() { return c.fallback.clone() }
+    let base = pe_codec.language(locale)
+    let first = 0u64
+    let rank = 4u32
+    for i in 0u64..c.localized.len() {
+        let tag = c.localized[i].locale
+        let r = if tag == locale { 0u32 } else if tag == base { 1u32 } else if tag == "en" { 2u32 } else { 3u32 }
+        if r < rank || (r == rank && pe_codec.cmp_str_bytes(tag, c.localized[first].locale) is .Less) {
+            first = i
+            rank = r
+        }
+    }
+    c.localized[first].text.clone()
+}
+
+pub fn Caption.validate(c: Caption) -> Result<(), str> {
+    if c.localized.is_empty() && c.fallback.len() > CAPTION_MAX_BYTES { return .Err(pe_codec.CAPTION_ERROR) }
+    if c.localized.len() > pe_codec.CAPTION_LOCALES { return .Err(pe_codec.CAPTION_ERROR) }
+    for line in c.localized {
+        if !pe_codec.caption_tag(line.locale) || line.text.len() > CAPTION_MAX_BYTES { return .Err(pe_codec.CAPTION_ERROR) }
+    }
+    .Ok(())
+}
+
+/// Reusable deterministic refill buffer avoiding heap churn across ticks (`shared/refill.rs`).
+pub struct RefillBuffer<T> {
+    pub items: Vec<T>
+    pub refills: u64
+}
+
+pub fn RefillBuffer.new<T>() -> RefillBuffer<T> {
+    RefillBuffer { items: Vec.new<T>(), refills: 0u64 }
+}
+
+pub fn RefillBuffer.refill_copy<T: Copy>(mut dst: RefillBuffer<T>, src: [T]) {
+    // With no per-item heap storage to keep, copy the contiguous slice in one pass.
+    dst.items.clear()
+    dst.items.reserve(src.len())
+    for i in 0u64..src.len() {
+        let item = src[i]
+        dst.items.push(move item)
+    }
+    dst.refills += 1u64
+}
+
+/// Binary-search lower bound of `key` in a `pe_codec.SortedMap`.
+priv fn sorted_map_lower_bound<V>(map: pe_codec.SortedMap<V>, key: str) -> u64 {
+    let lo = 0u64
+    let hi = map.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(k) = map.key_at(mid) else { break }
+        if pe_codec.cmp_str_bytes(k, key) is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Looks up ascending keys by walking along a sorted map. Stays linear for neighbouring keys
+/// (up to 12 steps) and seeks across sparse gaps with a single binary search
+/// (`crates/world/src/shared.rs::Along`).
+@derive(Copy, Eq, Show)
+pub struct AlongCursor {
+    pub pos: u64
+}
+
+pub fn AlongCursor.new() -> AlongCursor { AlongCursor { pos: 0u64 } }
+
+pub fn AlongCursor.from<V>(map: pe_codec.SortedMap<V>, first: str) -> AlongCursor {
+    AlongCursor { pos: sorted_map_lower_bound(map, first) }
+}
+
+/// Seeks the index of `key` in `map`, advancing the cursor. Every call needs a key after the one before.
+pub fn AlongCursor.seek<V>(mut c: AlongCursor, map: pe_codec.SortedMap<V>, key: str) -> Option<u64> {
+    let n = map.len()
+    if c.pos >= n { return .None }
+    // Neighbouring keys are the common case. A sparse reader (for example
+    // emitters mounted on a few actors) can skip thousands in a single seek.
+    let steps = 0u64
+    while steps < 12u64 && c.pos < n {
+        let .Some(k) = map.key_at(c.pos) else { return .None }
+        match pe_codec.cmp_str_bytes(k, key) {
+            .Equal => {
+                let at = c.pos
+                c.pos += 1u64
+                return .Some(at)
+            }
+            .Greater => return .None
+            .Less => {
+                c.pos += 1u64
+                steps += 1u64
+            }
+        }
+    }
+    let lo = c.pos
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(k) = map.key_at(mid) else { break }
+        if pe_codec.cmp_str_bytes(k, key) is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    c.pos = lo
+    if c.pos < n && map.key_at(c.pos) is .Some(k) && k == key {
+        let at = c.pos
+        c.pos += 1u64
+        return .Some(at)
+    }
+    .None
+}
+
+/// Threshold above which `refill_sorted_map_edit` dispatches parallel value refill/edit chunks.
+pub const REFILL_WIDE: u64 = 256u64
+
+priv fn par_refill_chunks<V: std.Storable>(
+    mut vals: [V],
+    ms: [u64],
+    src: pe_codec.SortedMap<V>,
+    refill_val: |mut V, V| -> (),
+    edit: |mut V| -> (),
+) {
+    std.sync.SimPool.par_chunks_mut<V>(mut vals, 64u64, |part: u64, mut chunk: [V]| {
+        let base = part * 64u64
+        for k in 0u64..chunk.len() {
+            let src_idx = ms[base + k]
+            if src_idx != 0xffff_ffff_ffff_ffffu64 {
+                refill_val(mut chunk[k], src.val(src_idx))
+            }
+            edit(mut chunk[k])
+        }
+    })
+}
+
+/// Copies `src` into `dst` while reusing matching ordered entries in one pass and folding a pure
+/// `edit` into each fresh copy (`crates/world/src/shared/refill.rs::over`).
+/// Returns `false` if more than `8 + src.len() / 4` keys differ so the caller can fall back to
+/// cloning `src` cleanly. Deterministic across `SimPool` 1T..8T.
+pub fn refill_sorted_map_edit<V: std.Clone + std.Storable>(
+    mut dst: pe_codec.SortedMap<V>,
+    src: pe_codec.SortedMap<V>,
+    refill_val: |mut V, V| -> (),
+    edit: |mut V| -> (),
+) -> bool {
+    let sn = src.len()
+    let few = 8u64 + sn / 4u64
+    let wide = sn >= REFILL_WIDE && std.sync.SimPool.configured_threads() > 1u64
+    let (dst_keys, dst_vals) = std.mem.replace(mut dst, pe_codec.SortedMap.new<V>()).into_parts()
+    let dn = dst_keys.len()
+    let src_keys = src.keys_view()
+
+    // Most ticks have the same keys. On a single thread pair them directly,
+    // resuming the merge at the first changed key without copying any row twice.
+    let first_diff = 0u64
+    if !wide && dn == sn {
+        let matched_all = true
+        for i in 0u64..sn {
+            if dst_keys[i] != src_keys[i] {
+                first_diff = i
+                matched_all = false
+                break
+            }
+            refill_val(mut dst_vals[i], src.val(i))
+            edit(mut dst_vals[i])
+        }
+        if matched_all {
+            dst = pe_codec.SortedMap.from_sorted(move dst_keys, move dst_vals)
+            return true
+        }
+    }
+
+    // Resume ordered merge from `first_diff` (or 0 when `wide` or lengths differ).
+    let out_keys = Vec.with_capacity<str>(sn)
+    let out_vals = Vec.with_capacity<V>(sn)
+    let matched_src = Vec.with_capacity<u64>(if wide { sn } else { 0u64 })
+    let dst_pool = Vec.with_capacity<Option<V>>(dn)
+    for v in move dst_vals { dst_pool.push(.Some(move v)) }
+    for i in 0u64..first_diff {
+        out_keys.push(dst_keys[i].clone())
+        if std.mem.replace(mut dst_pool[i], Option<V>.None) is .Some(v) {
+            out_vals.push(move v)
+        }
+    }
+    let di = first_diff
+    let si = first_diff
+    let diffs = 0u64
+    while si < sn {
+        let sk = src_keys[si]
+        while di < dn && pe_codec.cmp_str_bytes(dst_keys[di], sk) is .Less {
+            di += 1u64
+            diffs += 1u64
+        }
+        if diffs > few {
+            // Abort: too many keys changed; caller falls back to full copy.
+            return false
+        }
+        if di < dn && dst_keys[di] == sk {
+            out_keys.push(dst_keys[di].clone())
+            if std.mem.replace(mut dst_pool[di], Option<V>.None) is .Some(val) {
+                if wide {
+                    matched_src.push(si)
+                    out_vals.push(move val)
+                } else {
+                    refill_val(mut val, src.val(si))
+                    edit(mut val)
+                    out_vals.push(move val)
+                }
+            }
+            di += 1u64
+        } else {
+            diffs += 1u64
+            if diffs > few { return false }
+            out_keys.push(sk.clone())
+            let .Some(fresh) = src.get_cloned(sk) else { return false }
+            if wide {
+                matched_src.push(0xffff_ffff_ffff_ffffu64)
+                out_vals.push(move fresh)
+            } else {
+                edit(mut fresh)
+                out_vals.push(move fresh)
+            }
+        }
+        si += 1u64
+    }
+    diffs += dn - di
+    if diffs > few { return false }
+
+    if wide && out_vals.len() > 0u64 {
+        let out_n = out_vals.len()
+        par_refill_chunks(mut out_vals.slice_mut(0u64, out_n), matched_src.view_of(), src, refill_val, edit)
+    }
+
+    dst = pe_codec.SortedMap.from_sorted(move out_keys, move out_vals)
+    true
+}
+
+/// Refills `dst` from `src` and applies `edit` to every entry, falling back to cloning `src` when
+/// too many keys differ (`crates/world/src/shared.rs::Shared::edit_values`).
+pub fn refill_or_clone_sorted_map_edit<V: std.Clone + std.Storable>(
+    mut dst: pe_codec.SortedMap<V>,
+    src: pe_codec.SortedMap<V>,
+    refill_val: |mut V, V| -> (),
+    edit: |mut V| -> (),
+) {
+    if refill_sorted_map_edit(mut dst, src, refill_val, edit) { return }
+    let (keys, vals) = src.clone_map().into_parts()
+    let sn = vals.len()
+    if sn >= REFILL_WIDE && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<V>(mut vals.slice_mut(0u64, sn), 64u64, |_part: u64, mut chunk: [V]| {
+            for k in 0u64..chunk.len() { edit(mut chunk[k]) }
+        })
+    } else {
+        for i in 0u64..sn { edit(mut vals[i]) }
+    }
+    dst = pe_codec.SortedMap.from_sorted(move keys, move vals)
+}
+
+/// Integer-centimetre 2D navigation position matching `crates/world/src/navigation.rs::Pos`.
+pub const NAV_BOUND: i32 = 5200i32
+pub const NAV_TILE: i32 = 150i32
+
+@derive(Copy, Eq, Show)
+pub struct NavPos {
+    pub x: i32
+    pub z: i32
+}
+
+@inline @deterministic
+pub fn NavPos.from_metres(x: f32, z: f32) -> NavPos {
+    NavPos { x: std.f32.round(x * 100.0f32).to_i32(), z: std.f32.round(z * 100.0f32).to_i32() }
+}
+
+@inline @deterministic
+pub fn NavPos.to_metres(p: NavPos) -> [f32; 2] {
+    [p.x.to_f32() * 0.01f32, p.z.to_f32() * 0.01f32]
+}
+
+@inline @deterministic
+pub fn NavPos.len2(p: NavPos) -> i64 {
+    p.x.to_i64() * p.x.to_i64() + p.z.to_i64() * p.z.to_i64()
+}
+
+@deterministic
+priv fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0i64 { return 0i64 }
+    let x = n
+    let y = (x + 1i64) / 2i64
+    while y < x {
+        x = y
+        y = (x + n / x) / 2i64
+    }
+    x
+}
+
+@inline @deterministic
+pub fn NavPos.dist(a: NavPos, b: NavPos) -> i32 {
+    let dx = (a.x - b.x).to_i64()
+    let dz = (a.z - b.z).to_i64()
+    isqrt_i64(dx * dx + dz * dz).to_i32()
+}
+
+@deterministic
+pub fn NavPos.toward(a: NavPos, target: NavPos, max_step: i32) -> NavPos {
+    let dx = target.x - a.x
+    let dz = target.z - a.z
+    let d2 = dx.to_i64() * dx.to_i64() + dz.to_i64() * dz.to_i64()
+    let m2 = max_step.to_i64() * max_step.to_i64()
+    if d2 <= m2 || d2 == 0i64 { return target }
+    let d = isqrt_i64(d2)
+    NavPos {
+        x: a.x + ((dx.to_i64() * max_step.to_i64()) / d).to_i32()
+        z: a.z + ((dz.to_i64() * max_step.to_i64()) / d).to_i32()
+    }
+}
+
+pub struct NavDisc {
+    pub id: str
+    pub center: NavPos
+    pub radius: i32
+}
+
+@deterministic
+pub fn NavDisc.contains(d: NavDisc, p: NavPos, extra_r: i32) -> bool {
+    let dx = (d.center.x - p.x).to_i64()
+    let dz = (d.center.z - p.z).to_i64()
+    let rr = (d.radius + extra_r).to_i64()
+    (dx * dx + dz * dz) < (rr * rr)
+}
+
+/// Line-of-sight disc obstruction test (`navigation.rs::Disc::cuts`).
+@deterministic
+pub fn NavDisc.cuts_segment(d: NavDisc, a: NavPos, b: NavPos, extra_r: i32) -> bool {
+    let abx = (b.x - a.x).to_i64()
+    let abz = (b.z - a.z).to_i64()
+    let acx = (d.center.x - a.x).to_i64()
+    let acz = (d.center.z - a.z).to_i64()
+    let ab2 = abx * abx + abz * abz
+    let rr = (d.radius + extra_r).to_i64()
+    if ab2 == 0i64 { return (acx * acx + acz * acz) < rr * rr }
+    let proj = acx * abx + acz * abz
+    let t_clamped = if proj < 0i64 { 0.0 } else if proj > ab2 { 1.0 } else { proj.to_f64() / ab2.to_f64() }
+    let cx = a.x.to_f64() + abx.to_f64() * t_clamped - d.center.x.to_f64()
+    let cz = a.z.to_f64() + abz.to_f64() * t_clamped - d.center.z.to_f64()
+    (cx * cx + cz * cz) < (rr * rr).to_f64()
+}
+
+/// Deterministic NPC steering profile & agent state (`crates/world/src/npc.rs`).
+@derive(Copy, Eq, Show)
+pub enum NpcMode {
+    Idle
+    Patrol
+    Pursue
+    Flee
+}
+
+pub struct NpcAgent {
+    pub id: str
+    pub pos: NavPos
+    pub goal: NavPos
+    pub speed_cm_per_tick: i32
+    pub radius_cm: i32
+    pub mode: NpcMode
+}
+
+@deterministic
+pub fn NpcAgent.step_toward_goal(mut npc: NpcAgent, obstacles: [NavDisc]) -> bool {
+    let next = npc.pos.toward(npc.goal, npc.speed_cm_per_tick)
+    let blocked = for i in 0u64..obstacles.len() {
+        if obstacles[i].contains(next, npc.radius_cm) { break true }
+    } else { false }
+    if !blocked {
+        npc.pos = next
+        return true
+    }
+    false
+}

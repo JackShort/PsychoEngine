@@ -1,0 +1,697 @@
+/// The bodies of a physics step, and small helpers for its pairs.
+namespace world
+
+priv const LIFT_CHANGE: f32 = 0.01f32
+priv const NONE_U32: u32 = 0xffffffffu32
+priv const ACTIVE_U32: u32 = 0xfffffffeu32
+/// Matches Rust release `constraints.rs::LARGE_ISLAND_GRAPH_THRESHOLD`.
+priv const LARGE_ISLAND_GRAPH_THRESHOLD: u64 = 128u64
+/// Matches Rust release `constraints.rs::LARGE_JOINT_ISLAND_GRAPH_THRESHOLD`.
+priv const LARGE_JOINT_ISLAND_GRAPH_THRESHOLD: u64 = 512u64
+
+@deterministic
+@inline
+priv fn dvec3_is_finite(v: pe_math.DVec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+/// Keep a speed or spin within its bound without turning it (`273c81886`).
+@deterministic
+@inline
+pub fn hold_vec(mut v: pe_math.DVec3, most: f32) {
+    let lim = most.to_f64()
+    let size = dvec3_max_elem(v.abs())
+    if dvec3_is_finite(v) && size > lim + 1.0e-6 {
+        v = v.scale(lim / size)
+    }
+}
+
+/// Whether a body at `origin` with speed `v` leaves the world (`eb89a7473`).
+@deterministic
+@inline
+pub fn physics_leaves(origin: pe_math.DVec3, v: pe_math.DVec3) -> bool {
+    let edge = EDGE.to_f64()
+    (std.f64.abs(origin.x) >= edge && origin.x * v.x > 0.0)
+        || (std.f64.abs(origin.y) >= edge && origin.y * v.y > 0.0)
+        || (std.f64.abs(origin.z) >= edge && origin.z * v.z > 0.0)
+}
+
+/// Contradicting joints or a hard press can fling a light body. It keeps the
+/// largest speed and spin then, for the game must not stop (`273c81886`, `eb89a7473`).
+@deterministic
+priv fn check_body_state(
+    id: str,
+    origin: pe_math.DVec3,
+    q: pe_math.DQuat,
+    mut v: pe_math.DVec3,
+    mut w: pe_math.DVec3,
+) -> Result<(), str> {
+    hold_vec(mut v, MAX_SPEED)
+    hold_vec(mut w, MAX_SPIN)
+    if !dvec3_is_finite(origin)
+        || !dquat_is_finite(q)
+        || !dvec3_is_finite(v)
+        || !dvec3_is_finite(w)
+        || dvec3_max_elem(origin.abs()) > MAX_POSITION.to_f64()
+    {
+        return .Err("Physics state outside position bounds or not a number for ${id}")
+    }
+    .Ok(())
+}
+
+pub struct Rigid {
+    pub id: str
+    pub entry_idx: u32
+    pub kind: BodyKind
+    pub shape: Shape
+    pub sensor: bool
+    pub layer: u32
+    pub mask: u32
+    pub group: u32
+    pub terrain_on: bool
+    pub friction: f32
+    pub restitution: f32
+    pub gravity_scale: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub lock_rotation: bool
+    pub can_sleep: bool
+    pub buoyancy: f32
+    pub com: pe_math.DVec3
+    pub inertia_orientation: Option<[f32; 4]>
+    pub surface: Option<str>
+    pub p: pe_math.DVec3
+    pub q: pe_math.DQuat
+    pub v: pe_math.DVec3
+    pub w: pe_math.DVec3
+    pub force: pe_math.DVec3
+    pub torque: pe_math.DVec3
+    pub mass_inv: f64
+    pub moments: pe_math.DVec3
+    pub inverse: pe_math.DMat3
+    pub enabled: bool
+    pub quiet: u16
+    pub sleeping: bool
+    pub lift: Option<f32>
+    pub has_support: bool
+    pub support_idx: u64
+    pub support_y: f64
+    pub supported_up: bool
+    pub frame: Option<u64>
+    pub up: pe_math.DVec3
+    pub plane: Option<Plane>
+    pub ccd: bool
+}
+
+@deterministic
+pub fn Rigid.clone_rigid(r: Rigid) -> Rigid {
+    Rigid {
+        id: r.id.clone(), entry_idx: r.entry_idx, kind: r.kind,
+        shape: r.shape.clone_shape(),
+        sensor: r.sensor, layer: r.layer, mask: r.mask, group: r.group, terrain_on: r.terrain_on,
+        friction: r.friction, restitution: r.restitution, gravity_scale: r.gravity_scale,
+        linear_damping: r.linear_damping, angular_damping: r.angular_damping,
+        lock_rotation: r.lock_rotation, can_sleep: r.can_sleep, buoyancy: r.buoyancy,
+        com: r.com, inertia_orientation: r.inertia_orientation,
+        surface: match r.surface { .Some(s) => .Some(s.clone()), .None => .None },
+        p: r.p, q: r.q, v: r.v, w: r.w, force: r.force, torque: r.torque,
+        mass_inv: r.mass_inv, moments: r.moments, inverse: r.inverse,
+        enabled: r.enabled, quiet: r.quiet, sleeping: r.sleeping, lift: r.lift,
+        has_support: r.has_support, support_idx: r.support_idx, support_y: r.support_y,
+        supported_up: r.supported_up, frame: r.frame, up: r.up, plane: r.plane, ccd: r.ccd,
+    }
+}
+
+@deterministic
+@inline(always)
+pub fn rigid_inv_inertia(q: pe_math.DQuat, moments: pe_math.DVec3, orientation: Option<[f32; 4]>, plane: Option<Plane>) -> pe_math.DMat3 {
+    if dvec3_is_zero(moments) { return pe_math.DMat3.zero() }
+    match plane {
+        .Some(pl) => pe_math.DMat3.from_diagonal(dvec3_over(pl.normal(), moments.x))
+        .None => inv_inertia_world(q, moments, orientation)
+    }
+}
+
+@deterministic
+@inline
+pub fn Rigid.is_dynamic(r: Rigid) -> bool {
+    r.mass_inv > 0.0
+}
+
+@deterministic
+@inline
+pub fn Rigid.origin(r: Rigid) -> pe_math.DVec3 {
+    if dvec3_is_zero(r.com) { r.p } else { r.p.sub(r.q.mul_vec3(r.com)) }
+}
+
+@deterministic
+pub fn Rigid.wake(mut r: Rigid) {
+    if r.sleeping {
+        r.sleeping = false
+        r.quiet = 0u16
+    }
+}
+
+/// Notes how much the water lifts the body, as a multiple of its weight. True if it sleeps and goes
+/// on doing so. It wakes when the lift differs from the one it fell asleep with, and sooner when the
+/// lift now outweighs the body or no longer does.
+@deterministic
+pub fn Rigid.sleeps_on(mut r: Rigid, lift: f64) -> bool {
+    let now = zero_f32(lift.to_f32())
+    if r.sleeping {
+        let old = if r.lift is .Some(before) { before } else { now }
+        let change = std.f32.abs(now - old)
+        if change <= LIFT_CHANGE && (change <= 0.1f32 * LIFT_CHANGE || (now > 1.0f32) == (old > 1.0f32)) {
+            r.lift = .Some(old)
+            return true
+        }
+        r.wake()
+    }
+    r.lift = .Some(now)
+    false
+}
+
+@deterministic
+pub fn Rigid.mark_support(mut r: Rigid, index: u64, y: f64) {
+    if y > 0.05 { r.supported_up = true }
+    if y >= 0.55 && (!r.has_support || y > r.support_y) {
+        r.has_support = true
+        r.support_idx = index
+        r.support_y = y
+    }
+}
+
+@deterministic
+pub fn Rigid.reach(r: Rigid) -> f64 {
+    match r.shape {
+        .Sphere { radius } => radius.to_f64()
+        .Capsule { radius, half_height } => (half_height + radius).to_f64()
+        _ => shape_angular_radius(r.shape, Built.None)
+    }
+}
+
+@deterministic
+pub fn Rigid.to_solver_body(r: Rigid, global: u64) -> SolverBody {
+    SolverBody {
+        v: r.v, w: r.w, dp: pe_math.DVec3.zero(), p0: r.p, q: r.q, q0: r.q,
+        mass_inv: r.mass_inv, inv_inertia: r.inverse, com: r.com, up: r.up,
+        global: global.to_u32(), dynamic: r.is_dynamic(), sleeping: r.sleeping, woken: false,
+        plane: r.plane,
+    }
+}
+
+@deterministic
+pub fn Rigid.to_immovable_solver_body(r: Rigid, global: u64) -> SolverBody {
+    SolverBody {
+        v: pe_math.DVec3.zero(), w: pe_math.DVec3.zero(), dp: pe_math.DVec3.zero(),
+        p0: r.p, q: r.q, q0: r.q,
+        mass_inv: 0.0, inv_inertia: pe_math.DMat3.zero(), com: r.com, up: r.up,
+        global: global.to_u32(), dynamic: false, sleeping: true, woken: false,
+        plane: r.plane,
+    }
+}
+
+/// What falls or flies out of the world stays at its edge, where it can
+/// fall asleep. What a script moves goes where the script says (`eb89a7473`).
+@deterministic
+@inline
+pub fn Rigid.stop_at_edge(r: Rigid, origin: pe_math.DVec3, mut v: pe_math.DVec3, mut w: pe_math.DVec3) {
+    if r.is_dynamic() && physics_leaves(origin, v) {
+        v = pe_math.DVec3.zero()
+        w = pe_math.DVec3.zero()
+    }
+}
+
+/// Whether gravity holds a body at the edge of the world like a floor would (`eb89a7473`).
+@deterministic
+@inline
+pub fn Rigid.pulled_out(r: Rigid, gravity: pe_math.DVec3) -> bool {
+    physics_leaves(r.origin(), gravity.scale(r.gravity_scale.to_f64()))
+}
+
+@deterministic
+@inline
+pub fn Rigid.stop_edge(mut r: Rigid) {
+    let v = r.v
+    let w = r.w
+    r.stop_at_edge(r.origin(), mut v, mut w)
+    r.v = v
+    r.w = w
+}
+
+@deterministic
+@inline
+fn braked(v: pe_math.DVec3, damping: f64, dt: f64) -> pe_math.DVec3 {
+    let by = 1.0 + dt * damping
+    pe_math.DVec3 { x: v.x / by, y: v.y / by, z: v.z / by }
+}
+
+@deterministic
+pub fn Rigid.drift_solver_body(r: Rigid, entries: [std.Cow<BodyEntry>], mut sb: SolverBody, frame: Option<FrameStep>, dt: f64) -> Result<(), str> {
+    if !r.enabled || !sb.dynamic { return .Ok(()) }
+    let sv = sb.v
+    let sw = sb.w
+    r.stop_at_edge(sb.origin(), mut sv, mut sw)
+    sb.v = sv
+    sb.w = sw
+    if frame is .Some(fm) {
+        let dq = fm.to.q.mul_quat(fm.from.q.conjugate()).normalize()
+        sb.up = fm.to.up()
+        let p_cur = sb.com_pos()
+        if sb.sleeping && !sb.woken {
+            let p_new = fm.to.p.add(dq.mul_vec3(p_cur.sub(fm.from.p)))
+            sb.dp = p_new.sub(sb.p0)
+            sb.q = dq.mul_quat(sb.q).normalize()
+            sb.v = fm.to.v.add(fm.to.w.cross(p_new.sub(fm.to.p)))
+            sb.w = fm.to.w
+            sb.inv_inertia = rigid_inv_inertia(sb.q, r.moments, r.inertia_orientation, r.plane)
+            return r.check_solver_body_in(entries, mut sb)
+        }
+        let p_loc = fm.from.q.conjugate().mul_vec3(p_cur.sub(fm.from.p))
+        let q_loc = fm.from.q.conjugate().mul_quat(sb.q).normalize()
+        let v_f0 = fm.from.v.add(fm.from.w.cross(p_cur.sub(fm.from.p)))
+        let v_loc = fm.from.q.conjugate().mul_vec3(sb.v.sub(v_f0))
+        let w_loc = fm.from.q.conjugate().mul_vec3(sb.w.sub(fm.from.w))
+        let p_loc_next = p_loc.add(v_loc.scale(dt))
+        let (q_loc_next, w_loc_next) = if !dvec3_is_zero(w_loc) {
+            drift_body_rotation(q_loc, w_loc, r.moments, r.inertia_orientation, dt)
+        } else {
+            (q_loc, pe_math.DVec3.zero())
+        }
+        let p_new = fm.to.p.add(fm.to.q.mul_vec3(p_loc_next))
+        sb.dp = p_new.sub(sb.p0)
+        sb.q = fm.to.q.mul_quat(q_loc_next).normalize()
+        sb.inv_inertia = rigid_inv_inertia(sb.q, r.moments, r.inertia_orientation, r.plane)
+        sb.v = fm.to.v.add(fm.to.w.cross(p_new.sub(fm.to.p))).add(fm.to.q.mul_vec3(v_loc))
+        sb.w = fm.to.w.add(fm.to.q.mul_vec3(w_loc_next))
+        return r.check_solver_body_in(entries, mut sb)
+    }
+    if sb.sleeping && !sb.woken { return .Ok(()) }
+    let hv = sb.v
+    hold_vec(mut hv, MAX_SPEED)
+    sb.v = hv
+    sb.dp = sb.dp.add(sb.v.scale(dt))
+    if !dvec3_is_zero(sb.w) {
+        let (nq, nw) = drift_body_rotation(sb.q, sb.w, r.moments, r.inertia_orientation, dt)
+        sb.q = nq
+        sb.w = nw
+        sb.inv_inertia = rigid_inv_inertia(sb.q, r.moments, r.inertia_orientation, r.plane)
+    }
+    r.check_solver_body_in(entries, mut sb)
+}
+
+@deterministic
+pub fn Rigid.drift_free(mut r: Rigid, entries: [std.Cow<BodyEntry>], dt: f64) -> Result<(), str> {
+    if !r.enabled || r.sleeping || r.kind is .Static { return .Ok(()) }
+    r.stop_edge()
+    r.p = r.p.add(r.v.scale(dt))
+    if !dvec3_is_zero(r.w) {
+        let (nq, nw) = drift_body_rotation(r.q, r.w, r.moments, r.inertia_orientation, dt)
+        r.q = nq
+        r.w = nw
+        if !dvec3_is_zero(r.moments) {
+            r.inverse = rigid_inv_inertia(r.q, r.moments, r.inertia_orientation, r.plane)
+        }
+    }
+    r.check_state_in(entries)
+}
+
+@deterministic
+fn Rigid.drift_in_frame(mut r: Rigid, entries: [std.Cow<BodyEntry>], fm: FrameStep, dt: f64) -> Result<(), str> {
+    if !r.enabled || !r.is_dynamic() { return .Ok(()) }
+    let dq = fm.to.q.mul_quat(fm.from.q.conjugate()).normalize()
+    r.up = fm.to.up()
+    if r.sleeping {
+        r.p = fm.to.p.add(dq.mul_vec3(r.p.sub(fm.from.p)))
+        r.q = dq.mul_quat(r.q).normalize()
+        r.v = fm.to.v.add(fm.to.w.cross(r.p.sub(fm.to.p)))
+        r.w = fm.to.w
+        if !dvec3_is_zero(r.moments) {
+            r.inverse = rigid_inv_inertia(r.q, r.moments, r.inertia_orientation, r.plane)
+        }
+        return r.check_state_in(entries)
+    }
+    let p_loc = fm.from.q.conjugate().mul_vec3(r.p.sub(fm.from.p))
+    let q_loc = fm.from.q.conjugate().mul_quat(r.q).normalize()
+    let v_f0 = fm.from.v.add(fm.from.w.cross(r.p.sub(fm.from.p)))
+    let v_loc = fm.from.q.conjugate().mul_vec3(r.v.sub(v_f0))
+    let w_loc = fm.from.q.conjugate().mul_vec3(r.w.sub(fm.from.w))
+    let p_loc_next = p_loc.add(v_loc.scale(dt))
+    let (q_loc_next, w_loc_next) = if !dvec3_is_zero(w_loc) {
+        drift_body_rotation(q_loc, w_loc, r.moments, r.inertia_orientation, dt)
+    } else {
+        (q_loc, pe_math.DVec3.zero())
+    }
+    r.p = fm.to.p.add(fm.to.q.mul_vec3(p_loc_next))
+    r.q = fm.to.q.mul_quat(q_loc_next).normalize()
+    if !dvec3_is_zero(r.moments) {
+        r.inverse = rigid_inv_inertia(r.q, r.moments, r.inertia_orientation, r.plane)
+    }
+    r.v = fm.to.v.add(fm.to.w.cross(r.p.sub(fm.to.p))).add(fm.to.q.mul_vec3(v_loc))
+    r.w = fm.to.w.add(fm.to.q.mul_vec3(w_loc_next))
+    r.check_state_in(entries)
+}
+
+// ---------------------------------------------------------------------------
+// Step Support Structures
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct WitnessedPatch {
+    pub pair: BodyPair
+    pub patch: Patch
+}
+
+@derive(Copy)
+struct TouchItem {
+    pub patch_idx: u32
+    pub cached_idx: u32
+    pub rows: u32
+}
+
+@derive(Copy)
+struct ObsRec {
+    pub pair: BodyPair
+    pub contact: Contact
+    pub feature: Feature
+    pub sensor: bool
+    pub impulse: f64
+    pub tangent_impulse: f64
+    pub closing_speed: f64
+    pub tangent_speed: f64
+}
+
+/// Adds another look at the same pair: the deepest contact, the highest speeds, the sum of the forces.
+@deterministic
+fn ObsRec.deepen(mut o: ObsRec, more: view ObsRec) {
+    if more.contact.gap < o.contact.gap { o.contact = more.contact; o.feature = more.feature }
+    if more.closing_speed > o.closing_speed { o.closing_speed = more.closing_speed }
+    if more.tangent_speed > o.tangent_speed { o.tangent_speed = more.tangent_speed }
+    o.impulse += more.impulse
+    o.tangent_impulse += more.tangent_impulse
+}
+
+@derive(Copy)
+struct LinkItem {
+    pub a: u64
+    pub b: u64
+    pub joint_idx: u64
+}
+
+@derive(Copy)
+struct IslandRange {
+    pub b_lo: u64, pub b_hi: u64
+    pub t_lo: u64, pub t_hi: u64
+    pub l_lo: u64, pub l_hi: u64
+    pub dormant: bool
+}
+
+@derive(Copy)
+struct SupportMark {
+    pub touch_idx: u32
+    pub body_g: u32
+    pub sup_g: u32
+    pub n: pe_math.DVec3
+}
+
+@deterministic
+fn relative_speeds(a: view Rigid, b: view Rigid, c: Contact) -> (f64, f64) {
+    let va = a.v.add(a.w.cross(c.p.sub(a.p)))
+    let vb = b.v.add(b.w.cross(c.p.sub(b.p)))
+    let rel = va.sub(vb)
+    let vn = rel.dot(c.n)
+    let closing = pe_math.f64_max(-vn, 0.0)
+    let vt = rel.sub(c.n.scale(vn)).length()
+    (closing, vt)
+}
+
+@deterministic
+fn uf_root(mut parent: [u64], i_in: u64) -> u64 {
+    let i = i_in
+    while parent[i] != i {
+        let gp = parent[parent[i]]
+        parent[i] = gp
+        i = gp
+    }
+    i
+}
+
+priv fn find_cached_manifold(cached: [std.Cow<CachedManifold>], a_id: str, b_id: str) -> u32 {
+    let lo: u64 = 0u64
+    let hi: u64 = cached.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c1 = pe_codec.cmp_str_bytes(cached[mid].view().a, a_id)
+        let cmp = match c1 {
+            .Equal => pe_codec.cmp_str_bytes(cached[mid].view().b, b_id)
+            other => other
+        }
+        match cmp {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return mid.to_u32() }
+        }
+    }
+    NONE_U32
+}
+
+@deterministic
+fn estimated_accel(bodies: [Rigid], r: view Rigid, gravity: pe_math.DVec3) -> pe_math.DVec3 {
+    if !r.is_dynamic() || r.sleeping { return pe_math.DVec3.zero() }
+    let g = match r.frame { .Some(fi) => bodies[fi].q.mul_vec3(gravity), .None => gravity }
+    g.scale(r.gravity_scale.to_f64()).add(r.force.scale(r.mass_inv))
+}
+
+@deterministic
+@inline(always)
+fn rigid_bounds(entries: [std.Cow<BodyEntry>], r: view Rigid) -> Bounds {
+    if r.entry_idx == NONE_U32 {
+        shape_bounds_in(r.shape, Built.None, r.origin(), r.q, r.plane)
+    } else {
+        let e: view BodyEntry = entries[r.entry_idx.to_u64()].view()
+        let b: view Body = e.body.view()
+        let bt: view Built = e.built.view()
+        shape_bounds_in(b.shape, bt, r.origin(), r.q, r.plane)
+    }
+}
+
+@deterministic
+@inline(always)
+fn rigid_swept_bounds(entries: [std.Cow<BodyEntry>], r: view Rigid, d: pe_math.DVec3, wdt: pe_math.DVec3) -> Bounds {
+    if r.entry_idx == NONE_U32 {
+        shape_swept_bounds_in(r.shape, Built.None, r.origin(), r.q, d, wdt, r.com, r.plane)
+    } else {
+        let e: view BodyEntry = entries[r.entry_idx.to_u64()].view()
+        let b: view Body = e.body.view()
+        let bt: view Built = e.built.view()
+        shape_swept_bounds_in(b.shape, bt, r.origin(), r.q, d, wdt, r.com, r.plane)
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn rigid_surface_immersion(entries: [std.Cow<BodyEntry>], r: view Rigid, orig: pe_math.DVec3, q: pe_math.DQuat, terrain: Terrain, water_y: f64) -> f64 {
+    if r.entry_idx == NONE_U32 {
+        surface_immersion(r.shape, Built.None, orig, q, terrain, water_y)
+    } else {
+        let e: view BodyEntry = entries[r.entry_idx.to_u64()].view()
+        let b: view Body = e.body.view()
+        let bt: view Built = e.built.view()
+        surface_immersion(b.shape, bt, orig, q, terrain, water_y)
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn rigid_reach(entries: [std.Cow<BodyEntry>], r: view Rigid) -> f64 {
+    if r.entry_idx == NONE_U32 {
+        r.reach()
+    } else {
+        let e: view BodyEntry = entries[r.entry_idx.to_u64()].view()
+        let b: view Body = e.body.view()
+        match b.shape {
+            .Sphere { radius } => radius.to_f64()
+            .Capsule { radius, half_height } => (half_height + radius).to_f64()
+            .Box { .. } => r.reach()
+            _ => {
+                let bt: view Built = e.built.view()
+                shape_angular_radius(b.shape, bt)
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn Rigid.check_solver_body_in(r: Rigid, entries: [std.Cow<BodyEntry>], mut sb: SolverBody) -> Result<(), str> {
+    let v = sb.v
+    let w = sb.w
+    let orig = sb.origin()
+    r.stop_at_edge(orig, mut v, mut w)
+    if r.entry_idx == NONE_U32 {
+        check_body_state(GROUND_ID, orig, sb.q, mut v, mut w)?;
+    } else {
+        check_body_state(entries[r.entry_idx.to_u64()].view().id, orig, sb.q, mut v, mut w)?;
+    }
+    sb.v = v
+    sb.w = w
+    .Ok(())
+}
+
+/// The same for a body outside of a group.
+@deterministic
+fn Rigid.check_state_in(mut r: Rigid, entries: [std.Cow<BodyEntry>]) -> Result<(), str> {
+    r.stop_edge()
+    let v = r.v
+    let w = r.w
+    if r.entry_idx == NONE_U32 {
+        check_body_state(GROUND_ID, r.origin(), r.q, mut v, mut w)?;
+    } else {
+        check_body_state(entries[r.entry_idx.to_u64()].view().id, r.origin(), r.q, mut v, mut w)?;
+    }
+    r.v = v
+    r.w = w
+    .Ok(())
+}
+
+@deterministic
+pub fn Rigid.kick_solver_body_in(
+    r: Rigid, entries: [std.Cow<BodyEntry>], mut sb: SolverBody, gravity: pe_math.DVec3, terrain: Terrain, water_y: f64,
+    frame: Option<FrameState>, dt: f64,
+) -> Result<(), str> {
+    if !r.enabled || !sb.dynamic || (sb.sleeping && !sb.woken) { return .Ok(()) }
+    let pulled = r.force.scale(sb.mass_inv)
+    let twisted = sb.inv_inertia.mul_vec3(r.torque).scale(dt)
+    if frame is .Some(f) {
+        // Gravity leans with the frame, and what moves with it is not braked
+        let v_f = f.v.add(f.w.cross(sb.com_pos().sub(f.p)))
+        let accel = f.q.mul_vec3(gravity).scale(r.gravity_scale.to_f64()).add(pulled)
+        let v_rel = sb.v.sub(v_f).add(accel.scale(dt))
+        let w_rel = sb.w.sub(f.w).add(twisted)
+        sb.v = v_f.add(braked(v_rel, r.linear_damping.to_f64(), dt))
+        sb.w = f.w.add(braked(w_rel, r.angular_damping.to_f64(), dt))
+        sb.up = f.up()
+        return r.check_solver_body_in(entries, mut sb)
+    }
+    let frac = if r.buoyancy > 0.0f32 {
+        rigid_surface_immersion(entries, r, sb.origin(), sb.q, terrain, water_y)
+    } else {
+        0.0
+    }
+    let lift = frac * r.buoyancy.to_f64()
+    // One factor after the other: the last bit of the product depends on it
+    let accel = gravity.scale(r.gravity_scale.to_f64()).scale(1.0 - lift).add(pulled)
+    sb.v = braked(sb.v.add(accel.scale(dt)), r.linear_damping.to_f64() + frac * 2.5, dt)
+    sb.w = braked(sb.w.add(twisted), r.angular_damping.to_f64() + frac * 1.5, dt)
+    r.check_solver_body_in(entries, mut sb)
+}
+
+@deterministic
+pub fn Rigid.kick_free_in(mut r: Rigid, entries: [std.Cow<BodyEntry>], gravity: pe_math.DVec3, terrain: Terrain, water_y: f64, dt: f64) -> Result<(), str> {
+    let floats = r.buoyancy > 0.0f32
+    if !r.enabled || !r.is_dynamic() || (r.sleeping && !floats) { return .Ok(()) }
+    let frac = if floats { rigid_surface_immersion(entries, r, r.origin(), r.q, terrain, water_y) } else { 0.0 }
+    let lift = frac * r.buoyancy.to_f64()
+    if floats && r.sleeps_on(lift) { return .Ok(()) }
+    let accel = gravity.scale(r.gravity_scale.to_f64()).scale(1.0 - lift).add(r.force.scale(r.mass_inv))
+    r.v = braked(r.v.add(accel.scale(dt)), r.linear_damping.to_f64() + frac * 2.5, dt)
+    r.w = braked(r.w.add(r.inverse.mul_vec3(r.torque).scale(dt)), r.angular_damping.to_f64() + frac * 1.5, dt)
+    r.check_state_in(entries)
+}
+
+/// The same for a body that rides and touches nothing. Water does not lift it.
+@deterministic
+fn Rigid.kick_in_frame(mut r: Rigid, entries: [std.Cow<BodyEntry>], f: FrameState, gravity: pe_math.DVec3, dt: f64) -> Result<(), str> {
+    if !r.enabled || !r.is_dynamic() || r.sleeping { return .Ok(()) }
+    let v_f = f.v.add(f.w.cross(r.p.sub(f.p)))
+    let accel = f.q.mul_vec3(gravity).scale(r.gravity_scale.to_f64()).add(r.force.scale(r.mass_inv))
+    let v_rel = r.v.sub(v_f).add(accel.scale(dt))
+    let w_rel = r.w.sub(f.w).add(r.inverse.mul_vec3(r.torque).scale(dt))
+    r.v = v_f.add(braked(v_rel, r.linear_damping.to_f64(), dt))
+    r.w = f.w.add(braked(w_rel, r.angular_damping.to_f64(), dt))
+    r.up = f.up()
+    r.check_state_in(entries)
+}
+
+@deterministic
+pub fn Rigid.quiet_ticks_in(r: Rigid, entries: [std.Cow<BodyEntry>], bodies: [Rigid], gravity: pe_math.DVec3, held: bool) -> u16 {
+    let under_gravity = !dvec3_is_zero(gravity) && r.gravity_scale != 0.0f32
+    let (v_check, w_check) = match r.frame {
+        .Some(fi) => {
+            let f: view Rigid = bodies[fi]
+            (r.v.sub(f.v.add(f.w.cross(r.p.sub(f.p)))), r.w.sub(f.w))
+        }
+        .None => (r.v, r.w)
+    }
+    let spin = w_check.length_squared()
+    let reach = rigid_reach(entries, r)
+    let turning = spin < 0.0016 || spin * reach * reach < 0.000625
+    let low_motion = v_check.length_squared() < 0.000625 && turning
+    if r.enabled && r.can_sleep && r.is_dynamic() && low_motion
+        && (!under_gravity || r.has_support || r.supported_up || held || r.pulled_out(gravity))
+        && dvec3_is_zero(r.force) && dvec3_is_zero(r.torque)
+    {
+        let next = r.quiet.to_u32() + 1u32
+        if next > SLEEP_TICKS.to_u32() { SLEEP_TICKS } else { next.to_u16() }
+    } else {
+        0u16
+    }
+}
+
+@deterministic
+priv fn patch_at_pair(entries: [std.Cow<BodyEntry>], bodies: [Rigid], terrain: Terrain, i: u64, j: u64, margin: f64) -> Patch {
+    let end = bodies.len() - 1u64
+    let a: view Rigid = bodies[i]
+    let ae: view BodyEntry = entries[a.entry_idx.to_u64()].view()
+    let ab: view Body = ae.body.view()
+    let abt: view Built = ae.built.view()
+    if j == end {
+        surface_contacts(ab.shape, abt, a.origin(), a.q, terrain, margin)
+    } else {
+        let b: view Rigid = bodies[j]
+        let be: view BodyEntry = entries[b.entry_idx.to_u64()].view()
+        let bb: view Body = be.body.view()
+        let bbt: view Built = be.built.view()
+        pair_contacts_in(ab.shape, abt, a.origin(), a.q, bb.shape, bbt, b.origin(), b.q, margin, a.plane)
+    }
+}
+
+/// Only these narrow phases retain their distance tolerance at larger margins.
+/// A cone or cylinder's flat cap can grow a contact patch too early.
+@deterministic
+priv fn allows_extended_margin(shape: Shape) -> bool {
+    match shape {
+        .Sphere { .. } | .Capsule { .. } | .Box { .. } | .Convex { .. } | .Mesh { .. } => true
+        _ => false
+    }
+}
+
+@deterministic
+priv fn patch_tick_pair(entries: [std.Cow<BodyEntry>], bodies: [Rigid], terrain: Terrain, gravity: pe_math.DVec3, spec_cfg: f64, tick_dt: f64, i: u64, j: u64) -> Patch {
+    let a: view Rigid = bodies[i]
+    let b: view Rigid = bodies[j]
+    if a.sensor || b.sensor {
+        return patch_at_pair(entries, bodies, terrain, i, j, PHYS_MARGIN)
+    }
+    let spec = if spec_cfg > 0.0 { pe_math.f64_max(spec_cfg, PHYS_MARGIN) } else { PHYS_MARGIN }
+    let patch = patch_at_pair(entries, bodies, terrain, i, j, spec)
+    if patch.count > 0u64 || spec_cfg <= 0.0 { return patch }
+    let end = bodies.len() - 1u64
+    let is_terrain = j == end
+    if !is_terrain {
+        let ae: view BodyEntry = entries[a.entry_idx.to_u64()].view()
+        let ab: view Body = ae.body.view()
+        let be: view BodyEntry = entries[b.entry_idx.to_u64()].view()
+        let bb: view Body = be.body.view()
+        if !allows_extended_margin(ab.shape) || !allows_extended_margin(bb.shape) {
+            return patch
+        }
+    }
+    let va = a.v.add(estimated_accel(bodies, a, gravity).scale(tick_dt))
+    let vb = b.v.add(estimated_accel(bodies, b, gravity).scale(tick_dt))
+    let dv = pe_math.f64_max(va.sub(vb).length(), a.v.sub(b.v).length())
+    let spin = a.w.length() * rigid_reach(entries, a) + if is_terrain { 0.0 } else { b.w.length() * rigid_reach(entries, b) }
+    let close = (dv + spin) * tick_dt
+    if close <= spec { return patch }
+    let ext = pe_math.f64_min(spec + close, MAX_EXTENDED_SPECULATIVE)
+    patch_at_pair(entries, bodies, terrain, i, j, ext)
+}

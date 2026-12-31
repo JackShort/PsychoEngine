@@ -1,0 +1,663 @@
+/// Plays a cutscene: its shots, votes, subtitles and events.
+namespace world
+
+pub struct PendingCutscenePlay {
+    pub id: str
+    pub at_tick: u32
+    pub hold_input: bool
+    pub active_skippable: bool
+    pub active_skip_control: Option<str>
+    pub skip_by: str
+    pub rate: f64
+    pub blend_in: u32 = 0u32
+    pub blend_out: u32 = 0u32
+}
+
+pub struct SequenceShotSpec {
+    pub id: str
+    pub from_tick: u32
+    pub to_tick: u32
+    pub from_frame: f64
+    pub to_frame: f64
+    pub cut_frame: f64
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub fov: f32
+    pub roll: f32
+    pub up: Option<[f32; 3]>
+    pub follow: Option<str>
+    pub follow_offset: [f32; 3]
+    pub look_at: Option<str>
+    pub look_offset: [f32; 3]
+    pub steady: bool
+    pub lights: Vec<SequenceLightCue>
+    pub staged: Vec<(str, StagedPose)>
+    pub actor_poses: Vec<SeqActorPoseSpec>
+    pub param_tracks: pe_codec.SortedMap<SequenceCurve>
+}
+
+pub struct SequenceSpec {
+    pub id: str
+    pub fps_num: f64
+    pub fps_den: f64
+    pub duration_ticks: u32
+    pub end_frame: f64
+    pub skippable: bool
+    pub skip_control: str
+    pub shots: Vec<SequenceShotSpec>
+    pub events: Vec<(u32, str)>
+    pub subtitles: Vec<pe_codec.Subtitle> = []
+    pub markers: Vec<SequenceMarker> = []
+    pub triggers: Vec<SequenceTrigger> = []
+    pub has_params: bool = false
+}
+
+fn SequenceSpec.frame(spec: SequenceSpec, elapsed: u32, speed: f64) -> f64 {
+    elapsed.to_f64() * spec.fps_num * speed / (spec.fps_den * 60.0f64)
+}
+
+/// Only the currently playing sequence can override a sound caption.
+pub fn CutsceneRuntime.subtitle(rt: CutsceneRuntime) -> Option<view std.json.Value> {
+    let .Some(id) = rt.playing_id else { return .None }
+    let .Some(spec) = rt.sequences.get_view(id) else { return .None }
+    if spec.subtitles.is_empty() { return .None }
+    pe_codec.subtitle_at(spec.subtitles.view_of(), spec.frame(rt.elapsed_ticks, rt.rate))
+}
+
+pub struct CutsceneRuntime {
+    pub sequences: pe_codec.SortedMap<SequenceSpec>
+    pub playing_id: Option<str>
+    pub began_tick: u32
+    pub elapsed_ticks: u32
+    pub paused: bool
+    pub rate: f64
+    pub last_shot_idx: Option<u64>
+    pub steady_prev_fwd: Option<[f64; 3]>
+    pub steady_right: Option<[f64; 3]>
+    pub hold_input: bool = false
+    pub active_skippable: bool = false
+    pub active_skip_control: Option<str> = .None
+    pub skip_by: str = "one"
+    pub voters: Option<Vec<u32>> = .None
+    pub votes_cast: Vec<u32>
+    pub skip_isolation: CutsceneSkipIsolation
+    pub tick_events: Vec<str>
+    pub active_shot_lights: Vec<SequenceLightCue>
+    pub pending_play: Option<PendingCutscenePlay> = .None
+    pub pending_request: Option<str> = .None
+    pub staged_actors: Vec<str> = []
+}
+
+pub fn CutsceneRuntime.new() -> CutsceneRuntime {
+    CutsceneRuntime {
+        sequences: pe_codec.SortedMap.new<SequenceSpec>()
+        playing_id: .None
+        began_tick: 0u32
+        elapsed_ticks: 0u32
+        paused: false
+        rate: 1.0f64
+        last_shot_idx: .None
+        steady_prev_fwd: .None
+        steady_right: .None
+        hold_input: false
+        active_skippable: false
+        active_skip_control: .None
+        skip_by: "one"
+        voters: .None
+        votes_cast: Vec.new<u32>()
+        skip_isolation: CutsceneSkipIsolation { held_input: false, spent_control: .None }
+        tick_events: Vec.new<str>()
+        active_shot_lights: Vec.new<SequenceLightCue>()
+        pending_play: .None
+        pending_request: .None
+        staged_actors: Vec.new<str>()
+    }
+}
+
+pub fn CutsceneRuntime.is_active(c: CutsceneRuntime) -> bool { !(c.playing_id is .None) || !(c.pending_play is .None) }
+
+/// A local control names seat zero directly. Parse only canonical P2..P16
+/// suffixes, without allocating a string per player on each control edge.
+fn cutscene_seat(base: str, name: str) -> Option<u32> {
+    if name == base { return .Some(0u32) }
+    let extra = std.u64.saturating_sub(name.len(),base.len())
+    if (extra != 2u64 && extra != 3u64) || !name.starts_with(base) { return .None }
+    let b: [u8] = name
+    let n = base.len()
+    if b[n] != 80u8 { return .None }
+    let d = b[n+1u64]
+    if extra == 2u64 && d >= 50u8 && d <= 57u8 { return .Some(d.to_u32()-49u32) }
+    if extra == 3u64 && d == 49u8 && b[n+2u64] >= 48u8 && b[n+2u64] <= 54u8 {
+        return .Some(9u32 + (b[n+2u64].to_u32()-48u32))
+    }
+    .None
+}
+
+pub fn cutscene_control_matches(base: str, name: str) -> bool {
+    cutscene_seat(base,name) is .Some(_)
+}
+
+priv fn cutscene_votes_needed(skip_by: str, seats: u64) -> u64 {
+    if skip_by == "all" {
+        if seats > 0u64 { seats } else { 1u64 }
+    } else if skip_by == "majority" {
+        seats / 2u64 + 1u64
+    } else {
+        1u64
+    }
+}
+
+priv fn CutsceneRuntime.hear_voters(mut rt: CutsceneRuntime, controls: ControlsState) {
+    if rt.skip_by == "one" || rt.active_skip_control is .None { return }
+    let .Some(seats) = controls.voters else { return }
+    // read_voters has already sorted the roster and removed duplicates.
+    if rt.voters is .Some(old) && old == seats { return }
+    let kept = Vec.new<u32>()
+    for seat in rt.votes_cast.view_of() { if seats.contains(seat) { kept.push(seat) } }
+    rt.votes_cast = move kept
+    rt.voters = .Some(seats.clone())
+}
+
+/// A scripts lock pauses the scheduled start and every playing clock, but the
+/// roster can change while frozen. Orders are retained until the lock lifts.
+fn CutsceneRuntime.freeze_tick(mut rt: CutsceneRuntime, controls: ControlsState) {
+    rt.tick_events.clear()
+    rt.skip_isolation.spent_control = .None
+    rt.skip_isolation.held_input = rt.hold_input
+    rt.skip_isolation.first_held = false
+    if rt.playing_id is .Some(_) {
+        rt.began_tick = std.u32.saturating_add(rt.began_tick,1u32)
+        rt.hear_voters(controls)
+    }
+    if std.mem.replace(mut rt.pending_play,Option<PendingCutscenePlay>.None) is .Some(p) {
+        p.at_tick = std.u32.saturating_add(p.at_tick,1u32)
+        rt.pending_play = .Some(move p)
+    }
+}
+
+priv fn seq_json_f32_3(v: std.json.Value, key: str, def: [f32; 3]) -> [f32; 3] {
+    if v.get_view(key) is .Some(.List { items }) && items.len() == 3u64 {
+        return [
+            (items[0u64].as_f64() ?? def[0u64].to_f64()).to_f32(),
+            (items[1u64].as_f64() ?? def[1u64].to_f64()).to_f32(),
+            (items[2u64].as_f64() ?? def[2u64].to_f64()).to_f32(),
+        ]
+    }
+    def
+}
+
+priv fn seq_track_f32_3(sh: std.json.Value, key: str, def: [f32; 3]) -> [f32; 3] {
+    if sh.get_view(key) is .Some(_) {
+        return seq_json_f32_3(sh, key, def)
+    }
+    if sh.get_view("tracks") is .Some(tr) && tr.is_object() {
+        if tr.get_view(key) is .Some(.List { items }) && items.len() == 3u64 && (items[0u64].as_f64() is .Some(_)) {
+            return seq_json_f32_3(tr, key, def)
+        }
+        if tr.get_view(key) is .Some(tv) && tv.is_object() {
+            if tv.get_view("keys") is .Some(.List { items }) && items.len() > 0u64 {
+                if items[0u64].get_view("v") is .Some(_) { return seq_json_f32_3(items[0u64], "v", def) }
+                if items[0u64].get_view("value") is .Some(_) { return seq_json_f32_3(items[0u64], "value", def) }
+            }
+        }
+    }
+    def
+}
+
+priv fn seq_track_f32(sh: std.json.Value, key: str, def: f32) -> f32 {
+    if sh.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(n) { return n.to_f32() }
+    }
+    if sh.get_view("tracks") is .Some(tr) && tr.is_object() {
+        if tr.get_view(key) is .Some(x) {
+            if x.as_f64() is .Some(n) { return n.to_f32() }
+            if x.is_object() {
+                if x.get_view("keys") is .Some(.List { items }) && items.len() > 0u64 {
+                    if items[0u64].get_view("v") is .Some(kv) && kv.as_f64() is .Some(n) { return n.to_f32() }
+                    if items[0u64].get_view("value") is .Some(kv) && kv.as_f64() is .Some(n) { return n.to_f32() }
+                }
+            }
+        }
+    }
+    def
+}
+
+/// Parses `game.play.sequences` JSON into compiled `CutsceneRuntime` definitions (supporting both
+/// legacy `durationTicks`/`fromTick`/`toTick` and v1 `fps`/`shots[].range`/`shots[].tracks`).
+pub fn CutsceneRuntime.from_sequences_json(json_text: str) -> CutsceneRuntime {
+    match CutsceneRuntime.load(json_text) { .Ok(rt) => move rt, .Err(_) => CutsceneRuntime.new() }
+}
+
+fn CutsceneRuntime.load(json_text: str) -> Result<CutsceneRuntime, str> {
+    let rt = CutsceneRuntime.new()
+    let .Ok(v) = json_parse(json_text) else { return .Err("sequences: invalid JSON") }
+    let .Object { keys, values } = v else { return .Err("sequences: needs an object") }
+    for i in 0u64..keys.len() {
+        let sv = values[i]
+        if !sv.is_object() { continue }
+        let fps_num = 60.0f64
+        let fps_den = 1.0f64
+        if sv.get_view("fps") is .Some(.List { items }) && items.len() == 2u64 {
+            let n = items[0u64].as_f64() ?? 60.0f64
+            let d = items[1u64].as_f64() ?? 1.0f64
+            if n > 0.0f64 && d > 0.0f64 { fps_num = n; fps_den = d }
+        }
+        let has_explicit_dur = false
+        let dur = if sv.get_view("durationTicks") is .Some(d) {
+            has_explicit_dur = true
+            (d.as_f64() ?? 60.0).to_u32()
+        } else if sv.get_view("duration") is .Some(d) {
+            has_explicit_dur = true
+            std.f64.round((d.as_f64() ?? 1.0) * 60.0).to_u32()
+        } else { 60u32 }
+        let skippable = if sv.get_view("skippable") is .Some(.Bool { value }) { value } else { false }
+        let skip_control = if sv.get_view("skipControl") is .Some(sc) { sc.as_str() ?? "skip" } else { "skip" }
+        let shots = Vec.new<SequenceShotSpec>()
+        let has_params = false
+        let max_shot_to: u32 = 0u32
+        let max_shot_frame: f64 = 0.0f64
+        if sv.get_view("shots") is .Some(.List { items }) {
+            for si in 0u64..items.len() {
+                let sh = items[si]
+                let sid = if sh.get_view("id") is .Some(x) { x.as_str() ?? "shot_${si}" } else { "shot_${si}" }
+                let from_t: u32 = 0u32
+                let to_t: u32 = dur
+                let from_f: f64 = 0.0f64
+                let to_f: f64 = dur.to_f64() * (fps_num / fps_den) / 60.0f64
+                if sh.get_view("range") is .Some(.List { items: ritems }) && ritems.len() == 2u64 {
+                    from_f = ritems[0u64].as_f64() ?? 0.0f64
+                    to_f = ritems[1u64].as_f64() ?? dur.to_f64()
+                    from_t = std.f64.round(from_f * 60.0f64 * fps_den / fps_num).to_u32()
+                    to_t = std.f64.round(to_f * 60.0f64 * fps_den / fps_num).to_u32()
+                } else {
+                    from_t = if sh.get_view("fromTick") is .Some(x) { (x.as_f64() ?? 0.0).to_u32() }
+                        else if sh.get_view("from") is .Some(x) { std.f64.round((x.as_f64() ?? 0.0) * 60.0).to_u32() } else { 0u32 }
+                    to_t = if sh.get_view("toTick") is .Some(x) { (x.as_f64() ?? dur.to_f64()).to_u32() }
+                        else if sh.get_view("to") is .Some(x) { std.f64.round((x.as_f64() ?? (dur.to_f64() / 60.0)) * 60.0).to_u32() } else { dur }
+                    from_f = from_t.to_f64() * (fps_num / fps_den) / 60.0f64
+                    to_f = (to_t + 1u32).to_f64() * (fps_num / fps_den) / 60.0f64
+                }
+                if to_t > max_shot_to { max_shot_to = to_t }
+                if to_f > max_shot_frame { max_shot_frame = to_f }
+                let eye = seq_track_f32_3(sh, "eye", [0.0f32, 2.0f32, 6.0f32])
+                let target = seq_track_f32_3(sh, "target", [0.0f32, 0.0f32, 0.0f32])
+                let fov = seq_track_f32(sh, "fov", 45.0f32)
+                let roll = seq_track_f32(sh, "roll", 0.0f32)
+                let up: Option<[f32; 3]> = if sh.get_view("up") is .Some(_) { .Some(seq_json_f32_3(sh, "up", [0.0f32, 1.0f32, 0.0f32])) } else { .None }
+                let follow: Option<str> = if sh.get_view("follow") is .Some(fv) { fv.as_str() } else { .None }
+                let follow_offset = seq_json_f32_3(sh, "followOffset", [0.0f32, 2.0f32, 5.0f32])
+                let look_at: Option<str> = if sh.get_view("lookAt") is .Some(lv) { lv.as_str() } else if sh.get_view("focusOn") is .Some(lv) { lv.as_str() } else { .None }
+                let look_offset = seq_json_f32_3(sh, "lookOffset", [0.0f32, 0.0f32, 0.0f32])
+                let steady = if sh.get_view("steady") is .Some(.Bool { value }) { value } else { false }
+                let lights = Vec.new<SequenceLightCue>()
+                if sh.get_view("lights") is .Some(.List { items: litems }) {
+                    for li in 0u64..litems.len() {
+                        let lv = litems[li]
+                        let lid = if lv.get_view("id") is .Some(x) { x.as_str() ?? "light_${li}" } else { "light_${li}" }
+                        let col = if lv.get_view("color") is .Some(x) { x.as_str() ?? "#ffffff" } else { "#ffffff" }
+                        let lum = if lv.get_view("lumens") is .Some(x) { (x.as_f64() ?? 100.0).to_f32() } else { 100.0f32 }
+                        let rad = if lv.get_view("radius") is .Some(x) { (x.as_f64() ?? 6.0).to_f32() } else { 6.0f32 }
+                        let pos = seq_json_f32_3(lv, "position", [0.0f32, 3.0f32, 0.0f32])
+                        lights.push(SequenceLightCue { id: move lid, color: move col, lumens: lum, radius: rad, position: pos })
+                    }
+                }
+                let staged = Vec.new<(str, StagedPose)>()
+                if sh.get_view("staged") is .Some(.List { items: sitems }) {
+                    for sti in 0u64..sitems.len() {
+                        let stv = sitems[sti]
+                        let actor = if stv.get_view("actor") is .Some(x) { x.as_str() ?? "" } else { "" }
+                        if actor.is_empty() { continue }
+                        let part = if stv.get_view("part") is .Some(x) { x.as_str() ?? "body" } else { "body" }
+                        let asset = if stv.get_view("asset") is .Some(x) { x.as_str() ?? "" } else { "" }
+                        let inherit = if stv.get_view("inherit") is .Some(.Bool { value }) { value } else { true }
+                        let sp = StagedPose { part: move part, asset: move asset, inherit }
+                        if stv.get_view("clip") is .Some(cv) {
+                            if cv.as_str() is .Some(cname) { sp.layers.push(ClipLayer { clip: move cname }) }
+                        }
+                        staged.push((move actor, move sp))
+                    }
+                }
+                let actor_poses = Vec.new<SeqActorPoseSpec>()
+                if sh.get_view("actors") is .Some(.Object { keys: akeys, values: avals }) {
+                    for ai in 0u64..akeys.len() {
+                        if avals[ai].get_view("pose") is .Some(pv) && pv.is_object() {
+                            actor_poses.push(parse_actor_pose_spec(akeys[ai].clone(), pv.to_owned()))
+                        }
+                    }
+                }
+                let overlap = if sh.get_view("dissolve") is .Some(d) { d.as_f64() ?? 0.0f64 } else { 0.0f64 }
+                let param_tracks = sequence_parameters(sh,from_f,to_f)?
+                if !param_tracks.is_empty() { has_params = true }
+                shots.push(SequenceShotSpec {
+                    param_tracks: move param_tracks
+                    id: move sid, from_tick: from_t, to_tick: to_t
+                    from_frame: from_f, to_frame: to_f, cut_frame: from_f + overlap * 0.5f64
+                    eye, target, fov, roll, up
+                    follow: move follow, follow_offset
+                    look_at: move look_at, look_offset
+                    steady, lights: move lights, staged: move staged, actor_poses: move actor_poses
+                })
+            }
+        }
+        if !has_explicit_dur && max_shot_to > 0u32 {
+            dur = max_shot_to
+        }
+        let end_frame = if max_shot_frame > 0.0f64 { max_shot_frame } else { dur.to_f64() * (fps_num / fps_den) / 60.0f64 }
+        let evs = Vec.new<(u32, str)>()
+        if sv.get_view("events") is .Some(.List { items: eitems }) {
+            for ei in 0u64..eitems.len() {
+                let ev = eitems[ei]
+                let at = if ev.get_view("tick") is .Some(x) { (x.as_f64() ?? 0.0).to_u32() }
+                    else if ev.get_view("at") is .Some(x) { std.f64.round((x.as_f64() ?? 0.0) * 60.0).to_u32() } else { 0u32 }
+                let kind = if ev.get_view("name") is .Some(x) { x.as_str() ?? "cue" }
+                    else if ev.get_view("event") is .Some(x) { x.as_str() ?? "cue" } else { "cue" }
+                evs.push((at, move kind))
+            }
+        }
+        let subtitles = match pe_codec.read_subtitles(sv) {
+            .Ok(lines) => move lines
+            .Err(why) => { return .Err("sequences.${keys[i]}: ${why}") }
+        }
+        if pe_codec.check_subtitles(subtitles.view_of(), end_frame.to_u32(), true) is .Err(why) {
+            return .Err("sequences.${keys[i]}: ${why}")
+        }
+        let markers = sequence_markers(sv, end_frame)?
+        let triggers = sequence_triggers(sv, end_frame)?
+        let _ = rt.sequences.insert(keys[i].clone(), SequenceSpec {
+            id: keys[i].clone(), fps_num, fps_den, duration_ticks: dur, end_frame
+            skippable, skip_control: move skip_control
+            shots: move shots, events: move evs, subtitles: move subtitles, markers: move markers, triggers: move triggers, has_params
+        })
+    }
+    .Ok(move rt)
+}
+
+priv fn CutsceneRuntime.clear_playing(mut rt: CutsceneRuntime) {
+    rt.playing_id = .None
+    rt.active_shot_lights.clear()
+    rt.last_shot_idx = .None
+    rt.hold_input = false
+    rt.active_skippable = false
+    rt.active_skip_control = .None
+    rt.skip_by = "one"
+    rt.voters = .None
+    rt.votes_cast.clear()
+    rt.skip_isolation.held_input = false
+}
+
+pub fn CutsceneRuntime.advance(
+    mut rt: CutsceneRuntime,
+    tick: u32,
+    controls: ControlsState,
+    poses: Poses,
+) -> Option<(Lens, Vec<(str, StagedPose)>)> {
+    rt.advance_with_catalog(tick, controls, poses, AnimatedCatalog.empty())
+}
+
+/// Advances the active sequence on `tick`, carrying out any queued `play`/`skip`/`stop`,
+/// handling multi-seat `voters` skip voting, `holdInput`/`spent_control` isolation, shot cuts,
+/// `follow`/`lookAt` actor tracking, `SteadyControl`, shot lights, and keyframed `StagedPose` overlays.
+pub fn CutsceneRuntime.advance_with_catalog(
+    mut rt: CutsceneRuntime,
+    tick: u32,
+    controls: ControlsState,
+    poses: Poses,
+    catalog: AnimatedCatalog,
+) -> Option<(Lens, Vec<(str, StagedPose)>)> {
+    let events = Vec.new<SimEvent>()
+    // A standalone camera preview has no simulation sink.
+    let params = ParamStore.new()
+    match rt.advance_noted(tick, controls, poses, catalog, mut events, mut params, false) {
+        .Ok(out) => move out
+        .Err(_) => .None
+    }
+}
+
+fn CutsceneRuntime.advance_noted(
+    mut rt: CutsceneRuntime, tick: u32, controls: ControlsState, poses: Poses,
+    catalog: AnimatedCatalog, mut events: Vec<SimEvent>, mut params: ParamStore, commit: bool = true
+) -> Result<Option<(Lens, Vec<(str, StagedPose)>)>,str> {
+    rt.tick_events.clear()
+    rt.skip_isolation.spent_control = .None
+    rt.skip_isolation.held_input = false
+    rt.skip_isolation.first_held = false
+
+    let req = std.mem.replace(mut rt.pending_request, Option<str>.None)
+    if req == .Some("stop") { rt.pending_play = .None }
+    let starting: Option<PendingCutscenePlay> = .None
+    if rt.pending_play is .Some(pp) && pp.at_tick <= tick {
+        starting = std.mem.replace(mut rt.pending_play, Option<PendingCutscenePlay>.None)
+    }
+    if rt.playing_id is .Some(id) && (req == .Some("stop") || starting is .Some(_) || !rt.sequences.contains(id)) {
+        let at = if rt.sequences.get_view(id) is .Some(prev) {
+            let dt = if tick > rt.began_tick { tick - rt.began_tick } else { 0u32 }
+            pe_math.f64_min(prev.end_frame,prev.frame(dt,rt.rate))
+        } else { -1.0f64 }
+        sequence_note(mut rt.tick_events,mut events,tick,id,"stop",at)
+        rt.clear_playing()
+    }
+    if starting is .Some(p) {
+        if rt.sequences.contains(p.id) {
+            rt.playing_id = .Some(p.id.clone())
+            rt.began_tick = tick
+            rt.elapsed_ticks = 0u32
+            rt.paused = false
+            rt.rate = p.rate
+            rt.last_shot_idx = .None
+            rt.steady_prev_fwd = .None
+            rt.steady_right = .None
+            rt.hold_input = p.hold_input
+            rt.active_skippable = p.active_skippable
+            rt.active_skip_control = match p.active_skip_control { .Some(s) => .Some(s.clone()), .None => .None }
+            rt.skip_by = p.skip_by.clone()
+            rt.voters = .None
+            rt.votes_cast.clear()
+            sequence_note(mut rt.tick_events,mut events,tick,p.id,"start",0.0f64)
+        }
+    }
+
+    let .Some(seq_id) = rt.playing_id else {
+        rt.active_shot_lights.clear()
+        return .Ok(.None)
+    }
+    rt.hear_voters(controls)
+    let .Some(spec_v) = rt.sequences.get_view(seq_id) else {
+        rt.clear_playing()
+        return .Ok(.None)
+    }
+
+    let skip_now = req == .Some("skip") && rt.active_skippable
+    let spent_ctrl: Option<str> = .None
+    if rt.active_skippable && rt.active_skip_control is .Some(ctrl_name) {
+        let pressed = controls.cutscene_presses(ctrl_name)
+        if rt.skip_by == "one" {
+            skip_now = skip_now || !pressed.is_empty()
+        } else {
+            for ps in pressed.view_of() {
+                let present = match rt.voters { .Some(vs) => vs.contains(ps), .None => ps == 0u32 }
+                if present && !rt.votes_cast.contains(ps) {
+                    rt.votes_cast.push(ps)
+                    let at = rt.votes_cast.len()-1u64
+                    while at > 0u64 && rt.votes_cast[at-1u64] > ps {
+                        rt.votes_cast.swap(at-1u64,at)
+                        at -= 1u64
+                    }
+                }
+            }
+            // A departure alone can lower the threshold to the votes on hand.
+            let count = match rt.voters { .Some(vs) => vs.len(), .None => 1u64 }
+            skip_now = skip_now || rt.votes_cast.len() >= cutscene_votes_needed(rt.skip_by,count)
+        }
+        if skip_now && (rt.hold_input || spec_v.skippable) && !pressed.is_empty() {
+            spent_ctrl = .Some(ctrl_name.clone())
+        }
+    }
+    // Compute elapsed ticks from `began_tick` so the opening tick shows frame 0 (`elapsed_ticks == 0`).
+    if rt.paused {
+        rt.began_tick += 1u32
+    }
+    let dt_ticks = if tick >= rt.began_tick { tick - rt.began_tick } else { 0u32 }
+    rt.elapsed_ticks = dt_ticks
+    let frame = spec_v.frame(dt_ticks, rt.rate)
+    let ends = skip_now || frame >= spec_v.end_frame
+    let to = if ends { spec_v.end_frame } else { frame }
+    if skip_now {
+        sequence_note(mut rt.tick_events,mut events,tick,seq_id,"skip",pe_math.f64_min(frame,to))
+    }
+    let after = if dt_ticks == 0u32 { -1.0f64 } else { spec_v.frame(dt_ticks-1u32,rt.rate) }
+    if commit && !rt.paused && spec_v.has_params {
+        spec_v.write_parameters(after,to,ends,tick,mut params)
+    }
+    if commit && !spec_v.triggers.is_empty() && !rt.paused {
+        spec_v.fire_between(tick,after,frame,to,skip_now,mut params,mut events)?
+    }
+    if !spec_v.markers.is_empty() && !rt.paused {
+        for i in spec_v.marker_after(after)..spec_v.marker_after(to) {
+            let marker = spec_v.markers[i]
+            let at = marker.frame.to_f64()
+            sequence_note(mut rt.tick_events,mut events,tick,seq_id,"marker",at,skip_now && at > frame,marker.label)
+        }
+    }
+    if ends {
+        sequence_note(mut rt.tick_events,mut events,tick,seq_id,"end",spec_v.end_frame,skip_now)
+        rt.clear_playing()
+        rt.skip_isolation.spent_control = move spent_ctrl
+        return .Ok(.None)
+    }
+    // Cutscene remains active for this tick: apply `holdInput` isolation for gameplay scripts.
+    rt.skip_isolation.held_input = rt.hold_input
+    rt.skip_isolation.first_held = rt.hold_input && tick == rt.began_tick
+    let now_t = rt.elapsed_ticks
+    for ei in 0u64..spec_v.events.len() {
+        if spec_v.events[ei].0 == now_t {
+            rt.tick_events.push(spec_v.events[ei].1.clone())
+        }
+    }
+    let shot_idx = spec_v.shot_at(frame)
+    let .Some(si) = shot_idx else { return .Ok(.None) }
+    let sh = spec_v.shots[si]
+    let is_cut = match rt.last_shot_idx { .Some(prev) => prev != si, .None => true }
+    rt.last_shot_idx = .Some(si)
+
+    let eye = sh.eye
+    if sh.follow is .Some(fid) {
+        if poses.get_view(fid) is .Some(fp) {
+            eye = [
+                fp.at.translation[0u64] + sh.follow_offset[0u64],
+                fp.at.translation[1u64] + sh.follow_offset[1u64],
+                fp.at.translation[2u64] + sh.follow_offset[2u64],
+            ]
+        }
+    }
+    let target = sh.target
+    if sh.look_at is .Some(lid) {
+        if poses.get_view(lid) is .Some(lp) {
+            target = [
+                lp.at.translation[0u64] + sh.look_offset[0u64],
+                lp.at.translation[1u64] + sh.look_offset[1u64],
+                lp.at.translation[2u64] + sh.look_offset[2u64],
+            ]
+        }
+    }
+    let roll = sh.roll
+    if sh.steady {
+        let fwd = pe_math.DVec3.new(
+            (target[0u64] - eye[0u64]).to_f64(),
+            (target[1u64] - eye[1u64]).to_f64(),
+            (target[2u64] - eye[2u64]).to_f64(),
+        ).normalize()
+        if is_cut || rt.steady_prev_fwd is .None {
+            let ctrl = SteadyControl { version: 1u32, mode: .Transport, up: .None }
+            if ctrl.seed(fwd) is .Ok(r) {
+                rt.steady_prev_fwd = .Some([fwd.x, fwd.y, fwd.z])
+                rt.steady_right = .Some([r.x, r.y, r.z])
+            }
+        } else if rt.steady_prev_fwd is .Some(pf) && rt.steady_right is .Some(pr) {
+            let from = pe_math.DVec3.new(pf[0u64], pf[1u64], pf[2u64])
+            let right = pe_math.DVec3.new(pr[0u64], pr[1u64], pr[2u64])
+            if steady_carry(from, right, fwd) is .Ok(nr) {
+                rt.steady_prev_fwd = .Some([fwd.x, fwd.y, fwd.z])
+                rt.steady_right = .Some([nr.x, nr.y, nr.z])
+            }
+        }
+    }
+    rt.active_shot_lights.clear()
+    for li in 0u64..sh.lights.len() {
+        rt.active_shot_lights.push(SequenceLightCue {
+            id: sh.lights[li].id.clone(), color: sh.lights[li].color.clone()
+            lumens: sh.lights[li].lumens, radius: sh.lights[li].radius, position: sh.lights[li].position
+        })
+    }
+    let staged_out = Vec.with_capacity<(str, StagedPose)>(sh.staged.len() + sh.actor_poses.len())
+    for sti in 0u64..sh.staged.len() {
+        staged_out.push((sh.staged[sti].0.clone(), sh.staged[sti].1.clone()))
+    }
+    let clamped_f = if frame < sh.from_frame { sh.from_frame } else if frame > sh.to_frame { sh.to_frame } else { frame }
+    let elapsed_sec = (clamped_f - sh.from_frame) * spec_v.fps_den / spec_v.fps_num
+    for api in 0u64..sh.actor_poses.len() {
+        let ap = sh.actor_poses[api]
+        if sample_actor_pose_spec(ap, clamped_f, elapsed_sec, catalog) is .Some(sp) {
+            staged_out.push((ap.actor.clone(), move sp))
+        }
+    }
+    let lens = Lens.opening(eye, target, sh.fov)
+    lens.roll = roll
+    lens.cut = is_cut
+    .Ok(.Some((lens, move staged_out)))
+}
+
+pub fn CutsceneRuntime.state_json(rt: CutsceneRuntime) -> str {
+    let .Some(id) = rt.playing_id else { return "null" }
+    let .Some(spec) = rt.sequences.get_view(id) else { return "null" }
+    let frame = pe_math.f64_min(spec.frame(rt.elapsed_ticks,rt.rate),spec.end_frame)
+    let fps = spec.fps_num / spec.fps_den
+    let jb = JsonBuf.with_capacity(224u64)
+    jb.push_raw("{\"name\":")
+    jb.push_str(id)
+    jb.push_raw(",\"shot\":")
+    if spec.shot_at(frame) is .Some(i) { jb.push_str(spec.shots[i].id) } else { jb.push_raw("null") }
+    jb.push_raw(",\"frame\":")
+    jb.push_f64(frame)
+    jb.push_raw(",\"frames\":")
+    jb.push_u32(spec.end_frame.to_u32())
+    jb.push_raw(",\"seconds\":")
+    jb.push_f64(frame / fps)
+    jb.push_raw(",\"duration\":")
+    jb.push_f64(spec.end_frame / fps)
+    jb.push_raw(",\"speed\":")
+    jb.push_f64(rt.rate)
+    jb.push_raw(",\"canSkip\":")
+    jb.push_bool(rt.active_skippable)
+    jb.push_raw(",\"holdsInput\":")
+    jb.push_bool(rt.hold_input)
+    if rt.active_skippable && (rt.active_skip_control is .Some(_)) && rt.skip_by != "one" {
+        let of_n: u64 = match rt.voters {
+            .Some(vs) => vs.len()
+            .None => 1u64
+        }
+        let needed = cutscene_votes_needed(rt.skip_by, of_n)
+        jb.push_raw(",\"skipVotes\":{\"seats\":[")
+        for vi in 0u64..rt.votes_cast.len() {
+            if vi > 0u64 { jb.push_byte(44u8) }
+            jb.push_u32(rt.votes_cast[vi])
+        }
+        jb.push_raw("],\"of\":")
+        jb.push_u64(of_n)
+        jb.push_raw(",\"needed\":")
+        jb.push_u64(needed)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("}")
+    jb.into_str()
+}
+
+pub fn CutsceneRuntime.events_json(rt: CutsceneRuntime) -> str {
+    let jb = JsonBuf.with_capacity(64u64)
+    jb.push_byte(91u8)
+    for i in 0u64..rt.tick_events.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(rt.event_json(i))
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}

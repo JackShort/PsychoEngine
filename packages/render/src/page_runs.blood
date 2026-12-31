@@ -1,0 +1,296 @@
+/// Free runs in a buffer, and the pages that ask, move and leave.
+namespace pe_render
+
+/// Where a run can be opened, and how many used elements have to slide for it.
+@derive(Copy, Eq, Show)
+pub struct RunOpening {
+    pub cost: u32
+    pub from: u32
+    pub to: u32
+}
+
+/// The free runs of one buffer, in elements, lowest first. No two of them touch.
+@derive(Eq, Show)
+pub struct RunList {
+    runs: Vec<[u32; 2]>
+    pub capacity: u32
+    /// Free elements in all runs
+    left: u32
+}
+
+pub fn RunList.new(capacity: u32) -> RunList {
+    let runs: Vec<[u32; 2]> = []
+    if capacity > 0u32 { runs.push([0u32, capacity]) }
+    RunList { runs: move runs, capacity, left: capacity }
+}
+
+/// Of `capacity` elements, all free but these runs, which come lowest first.
+pub fn RunList.holding(capacity: u32, taken: [[u32; 2]]) -> RunList {
+    let out = RunList { runs: [], capacity, left: 0u32 }
+    let next = 0u32
+    for r in taken {
+        if r[1u64] == 0u32 { continue }
+        if r[0u64] > next { out.runs.push([next, r[0u64] - next]); out.left += r[0u64] - next }
+        next = r[0u64] + r[1u64]
+    }
+    if next < capacity { out.runs.push([next, capacity - next]); out.left += capacity - next }
+    out
+}
+
+/// Take over what the other holds, in the room that is already there.
+fn RunList.follow(mut l: RunList, other: RunList) {
+    l.runs.clear()
+    l.runs.append_copy(other.runs)
+    l.capacity = other.capacity
+    l.left = other.left
+}
+
+pub fn RunList.used(l: RunList) -> u32 { l.capacity - l.left }
+
+pub fn RunList.largest(l: RunList) -> u32 {
+    let most = 0u32
+    for r in l.runs { most = std.num.max(most, r[1u64]) }
+    most
+}
+
+/// One past the last used element.
+pub fn RunList.end(l: RunList) -> u32 {
+    if l.runs.len() > 0u64 {
+        let last = l.runs[l.runs.len() - 1u64]
+        if last[0u64] + last[1u64] == l.capacity { return last[0u64] }
+    }
+    l.capacity
+}
+
+/// The stretch from one free run to another that holds `n` free elements between them and the
+/// fewest used ones. A single run that is long enough costs nothing.
+pub fn RunList.opening(l: RunList, n: u32) -> Option<RunOpening> {
+    if n == 0u32 { return .Some(RunOpening { cost: 0u32, from: 0u32, to: 0u32 }) }
+    for r in l.runs { if r[1u64] >= n { return .Some(RunOpening { cost: 0u32, from: r[0u64], to: r[0u64] + r[1u64] }) } }
+    if l.left < n { return .None }
+    let low = 0u64
+    let free = 0u32
+    let best: Option<RunOpening> = .None
+    for r in l.runs {
+        free += r[1u64]
+        while free > n && free - l.runs[low][1u64] >= n { free -= l.runs[low][1u64]; low += 1u64 }
+        if free < n { continue }
+        let from = l.runs[low][0u64]
+        let to = r[0u64] + r[1u64]
+        let cost = to - from - free
+        let better = if best is .Some(b) { cost < b.cost } else { true }
+        if better { best = .Some(RunOpening { cost, from, to }) }
+    }
+    best
+}
+
+/// The place of the first run that starts at `at` or behind.
+@inline @overflow(wrap)
+priv fn RunList.behind(l: RunList, at: u32) -> u64 {
+    let from = 0u64
+    let to = l.runs.len()
+    while from < to {
+        let mid = (from + to) >> 1u64
+        if l.runs[mid][0u64] < at { from = mid + 1u64 } else { to = mid }
+    }
+    from
+}
+
+/// Take `n` elements from the lowest run that is long enough.
+pub fn RunList.alloc(mut l: RunList, n: u32) -> Option<u32> {
+    if n == 0u32 { return .Some(0u32) }
+    for i in 0u64..l.runs.len() {
+        let r = l.runs[i]
+        if r[1u64] < n { continue }
+        if r[1u64] == n { let _ = l.runs.try_remove(i) } else { l.runs[i] = [r[0u64] + n, r[1u64] - n] }
+        l.left -= n
+        return .Some(r[0u64])
+    }
+    .None
+}
+
+/// Take `n` elements from the shortest run that is long enough, which leaves the long ones to
+/// others. The lowest of equals goes first.
+pub fn RunList.alloc_tight(mut l: RunList, n: u32) -> Option<u32> {
+    let best = 0u64
+    let size = PAGE_AWAY
+    for i in 0u64..l.runs.len() {
+        let long = l.runs[i][1u64]
+        if long >= n && (long < size || size == PAGE_AWAY) { best = i; size = long }
+    }
+    if size == PAGE_AWAY || n == 0u32 { return .None }
+    let first = l.runs[best][0u64]
+    if size == n { let _ = l.runs.try_remove(best) } else { l.runs[best] = [first + n, size - n] }
+    l.left -= n
+    .Some(first)
+}
+
+pub fn RunList.release(mut l: RunList, start: u32, n: u32) {
+    if n == 0u32 { return }
+    let i = l.behind(start)
+    let before = i > 0u64 && l.runs[i - 1u64][0u64] + l.runs[i - 1u64][1u64] == start
+    let after = i < l.runs.len() && l.runs[i][0u64] == start + n
+    l.left += n
+    if before && after {
+        l.runs[i - 1u64][1u64] += n + l.runs[i][1u64]
+        let _ = l.runs.try_remove(i)
+    } else if before {
+        l.runs[i - 1u64][1u64] += n
+    } else if after {
+        l.runs[i] = [start, n + l.runs[i][1u64]]
+    } else {
+        // `i` is at most the length, so that this cannot miss.
+        l.runs.insert(i, [start, n]) catch { std.NotFound => return }
+    }
+}
+
+/// Add free elements behind the last.
+pub fn RunList.extend(mut l: RunList, more: u32) {
+    let start = l.capacity
+    l.capacity += more
+    l.release(start, more)
+}
+
+/// Make one run from `next` on out of all that begin between `from` and `to`.
+fn RunList.unite(mut l: RunList, from: u32, to: u32, next: u32) {
+    let first = l.behind(from)
+    let last = l.behind(to)
+    if first == last { return }
+    l.runs[first] = [next, to - next]
+    let n = l.runs.len()
+    for k in last..n { l.runs[first + 1u64 + k - last] = l.runs[k] }
+    l.runs.truncate(n - (last - first - 1u64))
+}
+
+/// One page on the card.
+@derive(Copy, Eq, Show)
+pub struct PageEntry {
+    pub page: u32
+    /// First and count among the vertices and among the indices
+    pub vertex: [u32; 2]
+    pub index: [u32; 2]
+    pub bytes: u64
+    /// The frame that brought it
+    pub installed: u64
+}
+
+/// What the card last said it needs: the newest frame that it told of and, for each page, the last
+/// frame whose cut needed it.
+@derive(Eq, Show)
+pub struct PageDemand {
+    pub seen: u64 = 0u64
+    pub needed: Vec<u64> = []
+}
+
+/// An imminent replacement can take space from idle pages, but must
+/// leave the other replacements ready. Never used for a real draw.
+pub fn PageDemand.hold(mut d: PageDemand, pages: [u32]) {
+    let most = 0u64
+    for page in pages {
+        let end = page.to_u64() + 1u64
+        if end > most { most = end }
+    }
+    while d.needed.len() < most { d.needed.push(0u64) }
+    for page in pages { d.needed[page.to_u64()] = d.seen }
+}
+
+@inline
+pub fn PageDemand.last(d: PageDemand, page: u32) -> u64 {
+    let k = page.to_u64()
+    if k < d.needed.len() { d.needed[k] } else { 0u64 }
+}
+
+/// A page that slides toward the front of the buffers: from and to in each.
+@derive(Copy, Eq, Show)
+pub struct PageMove {
+    pub page: u32
+    pub vertex: [u32; 2]
+    pub index: [u32; 2]
+    pub vertices: u32
+    pub indices: u32
+}
+
+/// Where a new page goes.
+@derive(Eq, Show)
+pub struct PagePlace {
+    pub vertex: u32
+    pub index: u32
+    /// Pages that left for it
+    pub evicted: Vec<u32>
+    /// Pages to move, in this order, after the others have left and before the new one is written.
+    pub moves: Vec<PageMove>
+}
+
+/// What the pool needs next to follow a changed budget.
+@derive(Eq, Show)
+pub enum PageFit {
+    Settled
+    /// Pages that the view still needs hold more than the budget. The cut has to ask for less
+    /// before the pool can shrink.
+    Crowded
+    /// Slide these toward the front, in this order.
+    Slide(Vec<PageMove>)
+    /// All pages lie within this many vertices and indices. Make buffers of that size, copy, and
+    /// call `swapped`.
+    Swap([u32; 2])
+}
+
+/// Room for pages. Each takes some of both halves of the pool, and some bytes of the budget.
+/// Whichever runs out first decides: pages with small triangles fill one half while the other
+/// still has room to spare.
+@derive(Copy, Eq, Show)
+pub struct PageRoom {
+    pub bytes: u64
+    pub vertices: u64
+    pub indices: u64
+    stride: u64
+}
+
+@inline
+pub fn PageRoom.holds(r: PageRoom, size: [u32; 2]) -> bool {
+    let v = size[0u64].to_u64()
+    let i = size[1u64].to_u64()
+    v <= r.vertices && i <= r.indices && v * r.stride + i * 4u64 <= r.bytes
+}
+
+@inline
+pub fn PageRoom.take(mut r: PageRoom, size: [u32; 2]) {
+    let v = size[0u64].to_u64()
+    let i = size[1u64].to_u64()
+    r.vertices = std.u64.saturating_sub(r.vertices, v)
+    r.indices = std.u64.saturating_sub(r.indices, i)
+    r.bytes = std.u64.saturating_sub(r.bytes, v * r.stride + i * 4u64)
+}
+
+/// A page that may leave. The least of them goes first: coarse ones after all others, then by when
+/// it was last needed, when it came, and its number.
+@derive(Copy, Eq, Show)
+priv struct PageLeaver {
+    coarse: bool
+    last: u64
+    installed: u64
+    page: u32
+}
+
+@inline
+fn PageLeaver.before(a: PageLeaver, b: PageLeaver) -> bool {
+    if a.coarse != b.coarse { return b.coarse }
+    if a.last != b.last { return a.last < b.last }
+    if a.installed != b.installed { return a.installed < b.installed }
+    a.page < b.page
+}
+
+/// Let the one at `at` sink until none below it leaves before it.
+@overflow(wrap)
+priv fn sink_leaver(mut heap: Vec<PageLeaver>, at: u64) {
+    let n = heap.len()
+    let k = at
+    while true {
+        let low = 2u64 * k + 1u64
+        if low >= n { return }
+        if low + 1u64 < n && heap[low + 1u64].before(heap[low]) { low += 1u64 }
+        if !heap[low].before(heap[k]) { return }
+        heap.swap(k, low)
+        k = low
+    }
+}

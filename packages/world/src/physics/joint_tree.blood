@@ -1,0 +1,703 @@
+/// Solves joints that form a tree in one pass.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Union-Find Bonds & Loop Counting (`joint_tree.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct JointBonds {
+    pub parent: Vec<u32>
+}
+
+@deterministic
+pub fn JointBonds.new(bodies: u64) -> JointBonds {
+    let p = Vec.with_capacity<u32>(bodies)
+    for i in 0u64..bodies { p.push(i.to_u32()) }
+    JointBonds { parent: move p }
+}
+
+@deterministic
+pub fn JointBonds.root(mut b: JointBonds, i_in: u32) -> u32 {
+    let i = i_in
+    while b.parent[i.to_u64()] != i {
+        let gp = b.parent[b.parent[i.to_u64()].to_u64()]
+        b.parent[i.to_u64()] = gp
+        i = gp
+    }
+    i
+}
+
+@deterministic
+pub fn JointBonds.join(mut b: JointBonds, pair: LocalPair, bodies: [SolverBody]) -> bool {
+    if !bodies[pair.a.to_u64()].dynamic || !bodies[pair.b.to_u64()].dynamic { return false }
+    let ra = b.root(pair.a)
+    let rb = b.root(pair.b)
+    b.parent[ra.to_u64()] = rb
+    ra == rb
+}
+
+@deterministic
+pub fn count_joint_loops(pairs: [LocalPair], bodies: [SolverBody]) -> u64 {
+    let bonds = JointBonds.new(bodies.len())
+    let loops: u64 = 0u64
+    for i in 0u64..pairs.len() {
+        if bonds.join(pairs[i], bodies) { loops += 1u64 }
+    }
+    loops
+}
+
+// ---------------------------------------------------------------------------
+// Exact `JointTree` Solver (`joint_tree.rs`)
+// ---------------------------------------------------------------------------
+
+priv const TREE_NOBODY: u32 = 0xffffffffu32
+
+@derive(Copy, Eq)
+priv struct HeldJoint {
+    pub joint: u32
+    pub pair: LocalPair
+    pub moves_a: bool
+    pub moves_b: bool
+    pub rows: [u32; 8]
+    pub count: u64
+}
+
+@derive(Copy)
+priv struct TreeLink {
+    pub held: HeldJoint
+    pub index: u32
+    pub parent: u32
+    pub child: u32
+    pub to_parent: [[f64; 6]; 8]
+    pub to_child: [[f64; 6]; 8]
+    pub soft: [[f64; 8]; 8]
+    pub inverse: [[f64; 8]; 8]
+    pub carry: [[f64; 8]; 6]
+    pub rest: [f64; 8]
+}
+
+@deterministic
+@inline(always)
+priv fn side6_at(rows: [JointRow], idx: u64, body: u32) -> [f64; 6] {
+    if body == rows[idx].pair.a {
+        [rows[idx].axis.n.x, rows[idx].axis.n.y, rows[idx].axis.n.z, rows[idx].axis.ra.x, rows[idx].axis.ra.y, rows[idx].axis.ra.z]
+    } else {
+        [-rows[idx].axis.n.x, -rows[idx].axis.n.y, -rows[idx].axis.n.z, -rows[idx].axis.rb.x, -rows[idx].axis.rb.y, -rows[idx].axis.rb.z]
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn dot6(a: [f64; 6], b: [f64; 6]) -> f64 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+        + a[3u64] * b[3u64] + a[4u64] * b[4u64] + a[5u64] * b[5u64]
+}
+
+@deterministic
+priv fn invert_block_into(mut m: [[f64; 8]; 8], n: u64, mut out: [[f64; 8]; 8]) -> bool {
+    if n <= 3u64 {
+        let lower: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        let d: [f64; 3] = [0.0; 3]
+        for i in 0u64..n {
+            for j in 0u64..(i + 1u64) {
+                let x = m[i][j]
+                for k in 0u64..j {
+                    x -= lower[i][k] * lower[j][k] * d[k]
+                }
+                if i > j {
+                    lower[i][j] = x / d[j]
+                } else if x > 1.0e-12 * m[i][i] {
+                    d[i] = x
+                } else {
+                    return false
+                }
+            }
+        }
+        for col in 0u64..n {
+            let y: [f64; 3] = [0.0; 3]
+            y[col] = 1.0
+            for i in (col + 1u64)..n {
+                for k in col..i {
+                    y[i] -= lower[i][k] * y[k]
+                }
+            }
+            let i = n
+            while i > 0u64 {
+                i -= 1u64
+                y[i] /= d[i]
+                for k in (i + 1u64)..n {
+                    y[i] -= lower[k][i] * y[k]
+                }
+                out[i][col] = y[i]
+            }
+        }
+        return true
+    }
+    let lower: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    let d: [f64; 8] = [0.0; 8]
+    for i in 0u64..n {
+        for j in 0u64..(i + 1u64) {
+            let x = m[i][j]
+            for k in 0u64..j {
+                x -= lower[i][k] * lower[j][k] * d[k]
+            }
+            if i > j {
+                lower[i][j] = x / d[j]
+            } else if x > 1.0e-12 * m[i][i] {
+                d[i] = x
+            } else {
+                return false
+            }
+        }
+    }
+    for col in 0u64..n {
+        let y: [f64; 8] = [0.0; 8]
+        y[col] = 1.0
+        for i in (col + 1u64)..n {
+            for k in col..i {
+                y[i] -= lower[i][k] * y[k]
+            }
+        }
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            y[i] /= d[i]
+            for k in (i + 1u64)..n {
+                y[i] -= lower[k][i] * y[k]
+            }
+            out[i][col] = y[i]
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn block_softness_into(held: HeldJoint, rows: [JointRow], bodies: [SolverBody], bias: bool, mut out: [[f64; 8]; 8]) {
+    let n = held.count
+    for r in 0u64..n {
+        for c in 0u64..n { out[r][c] = 0.0 }
+        let ru = held.rows[r].to_u64()
+        out[r][r] = LEAST_SOFTNESS * rows[ru].axis.inv_mass + rows[ru].gamma
+    }
+    if !bias { return }
+    let ma = if bodies[held.pair.a.to_u64()].dynamic { bodies[held.pair.a.to_u64()].mass_inv } else { 0.0 }
+    let mb = if bodies[held.pair.b.to_u64()].dynamic { bodies[held.pair.b.to_u64()].mass_inv } else { 0.0 }
+    let sum = ma + mb
+    let own: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    for r in 0u64..n {
+        let ru = held.rows[r].to_u64()
+        let xn = rows[ru].axis.n
+        let xra = rows[ru].axis.ra
+        let xrb = rows[ru].axis.rb
+        for c in 0u64..(r + 1u64) {
+            let cu = held.rows[c].to_u64()
+            let v = sum * xn.dot(rows[cu].axis.n) + xra.dot(rows[cu].axis.ia) + xrb.dot(rows[cu].axis.ib)
+            own[r][c] = v
+            own[c][r] = v
+        }
+    }
+    let first = held.rows[0u64].to_u64()
+    let pin: u64 = 0u64
+    while pin < n {
+        let pu = held.rows[pin].to_u64()
+        if (rows[pu].kind is .Rigid) && !rows[pu].axis.is_angular() { pin += 1u64 } else { break }
+    }
+    let leads = first == 0u64 || rows[first - 1u64].joint_index != held.joint
+    let hm: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    let has_pinned = if leads && pin == 2u64 && n > 2u64 {
+        invert_block_into(mut own, 2u64, mut hm)
+    } else if leads && pin == 3u64 && n > 3u64 {
+        invert_block_into(mut own, 3u64, mut hm)
+    } else {
+        false
+    }
+    let ms0 = rows[held.rows[0u64].to_u64()].softness.mass_scale
+    for r in 0u64..n {
+        let ru = held.rows[r].to_u64()
+        let ratio = rows[ru].softness.impulse_scale / rows[ru].softness.mass_scale
+        if ratio == 0.0 { continue }
+        let r_rigid = rows[ru].kind is .Rigid
+        let r_ang = rows[ru].axis.is_angular()
+        for c in 0u64..n {
+            let cu = held.rows[c].to_u64()
+            let blk = r_rigid && (rows[cu].kind is .Rigid) && (r_ang == rows[cu].axis.is_angular())
+            if !(blk || r == c) { continue }
+            let x = own[r][c]
+            if r >= pin && has_pinned {
+                for ii in 0u64..pin {
+                    for kk in 0u64..pin {
+                        x -= ms0 * own[r][ii] * hm[ii][kk] * own[c][kk]
+                    }
+                }
+            }
+            out[r][c] += ratio * x
+        }
+    }
+}
+
+@deterministic
+pub fn block_softness(held: HeldJoint, rows: [JointRow], bodies: [SolverBody], bias: bool) -> [[f64; 8]; 8] {
+    let out: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    block_softness_into(held, rows, bodies, bias, mut out)
+    out
+}
+
+@deterministic
+pub fn own_joint_softness(pair: LocalPair, rows: [JointRow], bodies: [SolverBody]) -> [[f64; 8]; 8] {
+    let cnt = if rows.len() > 8u64 { 8u64 } else { rows.len() }
+    let held = HeldJoint {
+        joint: rows[0u64].joint_index
+        pair: pair
+        moves_a: true
+        moves_b: true
+        rows: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32]
+        count: cnt
+    }
+    block_softness(held, rows, bodies, true)
+}
+
+pub struct JointTree {
+    pub held: Vec<HeldJoint>
+    pub planned: Vec<HeldJoint>
+    pub links: Vec<TreeLink>
+    pub all_rigid: bool
+    pub has_loops: bool
+    pub ready_has: bool
+    pub ready_bias: bool
+    pub inertia: Vec<pe_math.DMat3>
+    pub mass_scratch: Vec<[[f64; 6]; 6]>
+    pub push_scratch: Vec<[f64; 6]>
+}
+
+@deterministic
+pub fn JointTree.new() -> JointTree {
+    JointTree {
+        held: Vec.new<HeldJoint>()
+        planned: Vec.new<HeldJoint>()
+        links: Vec.new<TreeLink>()
+        all_rigid: true
+        has_loops: false
+        ready_has: false
+        ready_bias: false
+        inertia: Vec.new<pe_math.DMat3>()
+        mass_scratch: Vec.new<[[f64; 6]; 6]>()
+        push_scratch: Vec.new<[f64; 6]>()
+    }
+}
+
+@deterministic
+pub fn JointTree.restart(mut jt: JointTree, bodies: [SolverBody]) {
+    jt.ready_has = false
+    jt.inertia.clear()
+    for i in 0u64..bodies.len() { jt.inertia.push(bodies[i].inv_inertia) }
+}
+
+@deterministic
+priv fn JointTree.gather(mut jt: JointTree, rows: [JointRow], bodies: [SolverBody], bias: bool) {
+    jt.held.clear()
+    jt.all_rigid = true
+    let nr = rows.len()
+    let at: u64 = 0u64
+    while at < nr {
+        let ji = rows[at].joint_index
+        let end = at + 1u64
+        while end < nr && rows[end].joint_index == ji { end += 1u64 }
+        let pair = rows[at].pair
+        let h = HeldJoint {
+            joint: ji
+            pair: pair
+            moves_a: bodies[pair.a.to_u64()].dynamic
+            moves_b: bodies[pair.b.to_u64()].dynamic
+            rows: [0u32; 8]
+            count: 0u64
+        }
+        for k in at..end {
+            if !(rows[k].kind is .Rigid) { jt.all_rigid = false }
+            if rows[k].pushes(bias) && h.count < 8u64 {
+                h.rows[h.count] = k.to_u32()
+                h.count += 1u64
+            }
+        }
+        if h.count > 0u64 { jt.held.push(h) }
+        at = end
+    }
+}
+
+@deterministic
+priv fn JointTree.plan(mut jt: JointTree, nb: u64) {
+    jt.links.clear()
+    let start = Vec.with_capacity<u32>(nb + 2u64)
+    for _ in 0u64..(nb + 2u64) { start.push(0u32) }
+    for k in 0u64..jt.held.len() {
+        let h = jt.held[k]
+        if h.moves_a { start[h.pair.a.to_u64() + 2u64] += 1u32 }
+        if h.moves_b { start[h.pair.b.to_u64() + 2u64] += 1u32 }
+    }
+    for i in 2u64..(nb + 2u64) { start[i] += start[i - 1u64] }
+    let total_t = start[nb + 1u64].to_u64()
+    let touching = Vec.with_capacity<u32>(total_t)
+    for _ in 0u64..total_t { touching.push(0u32) }
+    for k in 0u64..jt.held.len() {
+        let h = jt.held[k]
+        if h.moves_a {
+            let slot = start[h.pair.a.to_u64() + 1u64]
+            touching[slot.to_u64()] = k.to_u32()
+            start[h.pair.a.to_u64() + 1u64] = slot + 1u32
+        }
+        if h.moves_b {
+            let slot = start[h.pair.b.to_u64() + 1u64]
+            touching[slot.to_u64()] = k.to_u32()
+            start[h.pair.b.to_u64() + 1u64] = slot + 1u32
+        }
+    }
+    let seen = Vec.with_capacity<bool>(nb)
+    for _ in 0u64..nb { seen.push(false) }
+    let used = Vec.with_capacity<bool>(jt.held.len())
+    for _ in 0u64..jt.held.len() { used.push(false) }
+    let walk = Vec.with_capacity<u32>(nb)
+    for root in 0u64..nb {
+        if seen[root] || start[root] == start[root + 1u64] { continue }
+        seen[root] = true
+        walk.clear()
+        walk.push(root.to_u32())
+        let next: u64 = 0u64
+        while next < walk.len() {
+            let parent = walk[next]
+            next += 1u64
+            let r_lo = start[parent.to_u64()].to_u64()
+            let r_hi = start[parent.to_u64() + 1u64].to_u64()
+            for ti in r_lo..r_hi {
+                let k = touching[ti].to_u64()
+                if used[k] { continue }
+                used[k] = true
+                let h = jt.held[k]
+                let (other, moves) = if h.pair.a == parent { (h.pair.b, h.moves_b) } else { (h.pair.a, h.moves_a) }
+                let child = if moves { other } else { TREE_NOBODY }
+                if child != TREE_NOBODY {
+                    if seen[child.to_u64()] { continue }
+                    seen[child.to_u64()] = true
+                    walk.push(child)
+                }
+                jt.links.push(TreeLink {
+                    held: h, index: k.to_u32(), parent, child,
+                    to_parent: [[0.0; 6]; 8], to_child: [[0.0; 6]; 8],
+                    soft: [[0.0; 8]; 8], inverse: [[0.0; 8]; 8],
+                    carry: [[0.0; 8]; 6], rest: [0.0; 8],
+                })
+            }
+        }
+    }
+    jt.has_loops = jt.links.len() != jt.held.len()
+}
+
+@deterministic
+priv fn fold_tree_link(mut link: TreeLink, mut mass: [[[f64; 6]; 6]]) -> bool {
+    let n = link.held.count
+    let resist: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    for r in 0u64..n {
+        for c in 0u64..n { resist[r][c] = link.soft[r][c] }
+    }
+    if link.child != TREE_NOBODY {
+        let ci = link.child.to_u64()
+        for c in 0u64..n {
+            let b0 = link.to_child[c][0u64]; let b1 = link.to_child[c][1u64]; let b2 = link.to_child[c][2u64]
+            let b3 = link.to_child[c][3u64]; let b4 = link.to_child[c][4u64]; let b5 = link.to_child[c][5u64]
+            let m0 = mass[ci][0u64][0u64] * b0 + mass[ci][0u64][1u64] * b1 + mass[ci][0u64][2u64] * b2
+                + mass[ci][0u64][3u64] * b3 + mass[ci][0u64][4u64] * b4 + mass[ci][0u64][5u64] * b5
+            let m1 = mass[ci][1u64][0u64] * b0 + mass[ci][1u64][1u64] * b1 + mass[ci][1u64][2u64] * b2
+                + mass[ci][1u64][3u64] * b3 + mass[ci][1u64][4u64] * b4 + mass[ci][1u64][5u64] * b5
+            let m2 = mass[ci][2u64][0u64] * b0 + mass[ci][2u64][1u64] * b1 + mass[ci][2u64][2u64] * b2
+                + mass[ci][2u64][3u64] * b3 + mass[ci][2u64][4u64] * b4 + mass[ci][2u64][5u64] * b5
+            let m3 = mass[ci][3u64][0u64] * b0 + mass[ci][3u64][1u64] * b1 + mass[ci][3u64][2u64] * b2
+                + mass[ci][3u64][3u64] * b3 + mass[ci][3u64][4u64] * b4 + mass[ci][3u64][5u64] * b5
+            let m4 = mass[ci][4u64][0u64] * b0 + mass[ci][4u64][1u64] * b1 + mass[ci][4u64][2u64] * b2
+                + mass[ci][4u64][3u64] * b3 + mass[ci][4u64][4u64] * b4 + mass[ci][4u64][5u64] * b5
+            let m5 = mass[ci][5u64][0u64] * b0 + mass[ci][5u64][1u64] * b1 + mass[ci][5u64][2u64] * b2
+                + mass[ci][5u64][3u64] * b3 + mass[ci][5u64][4u64] * b4 + mass[ci][5u64][5u64] * b5
+            for r in 0u64..n {
+                resist[r][c] += link.to_child[r][0u64] * m0 + link.to_child[r][1u64] * m1 + link.to_child[r][2u64] * m2
+                    + link.to_child[r][3u64] * m3 + link.to_child[r][4u64] * m4 + link.to_child[r][5u64] * m5
+            }
+        }
+    }
+    let pi = link.parent.to_u64()
+    let moved_p: [[f64; 6]; 8] = [[0.0; 6]; 8]
+    for r in 0u64..n {
+        let b0 = link.to_parent[r][0u64]; let b1 = link.to_parent[r][1u64]; let b2 = link.to_parent[r][2u64]
+        let b3 = link.to_parent[r][3u64]; let b4 = link.to_parent[r][4u64]; let b5 = link.to_parent[r][5u64]
+        for i in 0u64..6u64 {
+            moved_p[r][i] = mass[pi][i][0u64] * b0 + mass[pi][i][1u64] * b1 + mass[pi][i][2u64] * b2
+                + mass[pi][i][3u64] * b3 + mass[pi][i][4u64] * b4 + mass[pi][i][5u64] * b5
+        }
+    }
+    for r in 0u64..n {
+        let a0 = link.to_parent[r][0u64]; let a1 = link.to_parent[r][1u64]; let a2 = link.to_parent[r][2u64]
+        let a3 = link.to_parent[r][3u64]; let a4 = link.to_parent[r][4u64]; let a5 = link.to_parent[r][5u64]
+        for c in 0u64..n {
+            resist[r][c] += a0 * moved_p[c][0u64] + a1 * moved_p[c][1u64] + a2 * moved_p[c][2u64]
+                + a3 * moved_p[c][3u64] + a4 * moved_p[c][4u64] + a5 * moved_p[c][5u64]
+        }
+    }
+    if !invert_block_into(mut resist, n, mut link.inverse) { return false }
+    for i in 0u64..6u64 {
+        for c in 0u64..n {
+            let s: f64 = 0.0
+            for r in 0u64..n { s += moved_p[r][i] * link.inverse[r][c] }
+            link.carry[i][c] = s
+        }
+    }
+    for i in 0u64..6u64 {
+        for k in 0u64..(i + 1u64) {
+            let s: f64 = 0.0
+            for c in 0u64..n { s += link.carry[i][c] * moved_p[c][k] }
+            let x = mass[pi][i][k] - s
+            mass[pi][i][k] = x
+            mass[pi][k][i] = x
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn prepare_tree_link(mut link: TreeLink, rows: [JointRow], bodies: [SolverBody], bias: bool, mut mass: [[[f64; 6]; 6]]) -> bool {
+    let n = link.held.count
+    let parent = link.parent
+    let child = link.child
+    for r in 0u64..n {
+        let rk = link.held.rows[r].to_u64()
+        link.to_parent[r] = side6_at(rows, rk, parent)
+        if child != TREE_NOBODY { link.to_child[r] = side6_at(rows, rk, child) }
+    }
+    block_softness_into(link.held, rows, bodies, bias, mut link.soft)
+    fold_tree_link(mut link, mut mass)
+}
+
+@deterministic
+priv fn solve_tree_link_up(mut link: TreeLink, rows: [JointRow], bodies: [SolverBody], inv_h: f64, bias: bool, mut push: [[f64; 6]]) {
+    let n = link.held.count
+    let ai = link.held.pair.a.to_u64()
+    let bi = link.held.pair.b.to_u64()
+    let av = bodies[ai].v
+    let aw = bodies[ai].w
+    let bv = bodies[bi].v
+    let bw = bodies[bi].w
+    let dv = av.sub(bv)
+    let parent = link.parent.to_u64()
+    let child = link.child
+    let has_child = child != TREE_NOBODY
+    let child_u = child.to_u64()
+    for r in 0u64..n {
+        let rk = link.held.rows[r].to_u64()
+        let spd = rows[rk].axis.n.dot(dv) + rows[rk].axis.ra.dot(aw) - rows[rk].axis.rb.dot(bw)
+        let x = -spd
+        if bias {
+            x += rows[rk].target(inv_h)
+            for c in 0u64..n { x -= link.soft[r][c] * rows[link.held.rows[c].to_u64()].impulse }
+        }
+        if has_child { x -= dot6(link.to_child[r], push[child_u]) }
+        link.rest[r] = x - dot6(link.to_parent[r], push[parent])
+    }
+    for i in 0u64..6u64 {
+        let s: f64 = 0.0
+        for r in 0u64..n { s += link.carry[i][r] * link.rest[r] }
+        push[parent][i] += s
+    }
+}
+
+@deterministic
+priv fn solve_tree_link_down(mut link: TreeLink, mut push: [[f64; 6]]) {
+    let n = link.held.count
+    let parent = link.parent.to_u64()
+    let near = push[parent]
+    let imp: [f64; 8] = [0.0; 8]
+    for r in 0u64..n {
+        let s1: f64 = 0.0
+        for c in 0u64..n { s1 += link.inverse[r][c] * link.rest[c] }
+        let s2: f64 = 0.0
+        for i in 0u64..6u64 { s2 += link.carry[i][r] * near[i] }
+        imp[r] = s1 - s2
+    }
+    for r in 0u64..n {
+        let ir = imp[r]
+        for i in 0u64..6u64 { push[parent][i] += link.to_parent[r][i] * ir }
+    }
+    if link.child != TREE_NOBODY {
+        let child_u = link.child.to_u64()
+        for r in 0u64..n {
+            let ir = imp[r]
+            for i in 0u64..6u64 { push[child_u][i] += link.to_child[r][i] * ir }
+        }
+    }
+    for r in 0u64..n { link.rest[r] = imp[r] }
+}
+
+@deterministic
+priv fn tree_link_check_limits(
+    mut link: TreeLink,
+    rows: [JointRow],
+    mut share: f64,
+    mut has_stop: bool,
+    mut stop_k: u32,
+    mut stop_bound: f64,
+) {
+    let n = link.held.count
+    for r in 0u64..n {
+        let k = link.held.rows[r]
+        let ku = k.to_u64()
+        let add = link.rest[r]
+        let imp = rows[ku].impulse
+        let bound = if add < 0.0 { rows[ku].min_j } else { rows[ku].max_j }
+        if (imp + add - bound) * add > 0.0 {
+            let reach = pe_math.f64_max((bound - imp) / add, 0.0)
+            if reach < share {
+                share = reach
+                has_stop = true
+                stop_k = k
+                stop_bound = bound
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn tree_link_apply(
+    mut link: TreeLink,
+    mut rows: [JointRow],
+    mut bodies: [SolverBody],
+    share: f64,
+    has_stop: bool,
+    stop_k: u32,
+    stop_bound: f64,
+) {
+    let ai = link.held.pair.a.to_u64()
+    let bi = link.held.pair.b.to_u64()
+    let va = solver_vel_load(bodies, ai)
+    let vb = solver_vel_load(bodies, bi)
+    let n = link.held.count
+    for r in 0u64..n {
+        let k = link.held.rows[r]
+        let ku = k.to_u64()
+        let add = link.rest[r]
+        let imp = rows[ku].impulse
+        let next = if has_stop && stop_k == k {
+            stop_bound
+        } else {
+            pe_math.f64_clamp(imp + share * add, rows[ku].min_j, rows[ku].max_j)
+        }
+        let dj = next - imp
+        rows[ku].impulse = next
+        if std.f64.abs(dj) >= 1.0e-14 {
+            let ax_n = rows[ku].axis.n
+            va.apply_axis_impulse(ax_n, rows[ku].axis.ia, dj, 1.0)
+            vb.apply_axis_impulse(ax_n, rows[ku].axis.ib, dj, -1.0)
+        }
+    }
+    solver_vel_store(mut bodies, ai, va)
+    solver_vel_store(mut bodies, bi, vb)
+}
+
+@deterministic
+priv fn JointTree.prepare(mut jt: JointTree, rows: [JointRow], bodies: [SolverBody], bias: bool) -> bool {
+    if !jt.ready_has || !jt.all_rigid {
+        jt.gather(rows, bodies, bias)
+        let exact_eq = jt.held.len() == jt.planned.len()
+        if exact_eq {
+            for i in 0u64..jt.held.len() {
+                if !(jt.held[i] == jt.planned[i]) { exact_eq = false; break }
+            }
+        }
+        if !exact_eq {
+            let same_topo = jt.held.len() == jt.planned.len()
+            if same_topo {
+                for i in 0u64..jt.held.len() {
+                    let x = jt.held[i]
+                    let y = jt.planned[i]
+                    if x.joint != y.joint || x.pair.a != y.pair.a || x.pair.b != y.pair.b
+                        || x.moves_a != y.moves_a || x.moves_b != y.moves_b
+                    {
+                        same_topo = false; break
+                    }
+                }
+            }
+            jt.planned.clear()
+            for i in 0u64..jt.held.len() { jt.planned.push(jt.held[i]) }
+            if same_topo {
+                for i in 0u64..jt.links.len() {
+                    jt.links[i].held = jt.held[jt.links[i].index.to_u64()]
+                }
+            } else {
+                jt.plan(bodies.len())
+            }
+            jt.ready_has = false
+        }
+    }
+    if jt.links.is_empty() { return false }
+    if jt.ready_has && jt.ready_bias == bias { return true }
+    jt.ready_has = false
+    let nb = bodies.len()
+    while jt.mass_scratch.len() < nb { jt.mass_scratch.push([[0.0; 6]; 6]) }
+    let nlinks = jt.links.len()
+    let mass_sl = jt.mass_scratch.slice_mut(0u64, nb)
+    let links_sl = jt.links.slice_mut(0u64, nlinks)
+    let inertia_s = jt.inertia.view_of()
+    for li in 0u64..nlinks {
+        let ids: [u32; 2] = [links_sl[li].parent, links_sl[li].child]
+        for ii in 0u64..2u64 {
+            let bid = ids[ii]
+            if bid == TREE_NOBODY { continue }
+            let bi = bid.to_u64()
+            let inv_i = inertia_s[bi]
+            let mi = bodies[bi].mass_inv
+            mass_sl[bi][0u64] = [mi, 0.0, 0.0, 0.0, 0.0, 0.0]
+            mass_sl[bi][1u64] = [0.0, mi, 0.0, 0.0, 0.0, 0.0]
+            mass_sl[bi][2u64] = [0.0, 0.0, mi, 0.0, 0.0, 0.0]
+            mass_sl[bi][3u64] = [0.0, 0.0, 0.0, inv_i.x_axis.x, inv_i.y_axis.x, inv_i.z_axis.x]
+            mass_sl[bi][4u64] = [0.0, 0.0, 0.0, inv_i.x_axis.y, inv_i.y_axis.y, inv_i.z_axis.y]
+            mass_sl[bi][5u64] = [0.0, 0.0, 0.0, inv_i.x_axis.z, inv_i.y_axis.z, inv_i.z_axis.z]
+        }
+    }
+    let li = nlinks
+    while li > 0u64 {
+        li -= 1u64
+        if !prepare_tree_link(mut links_sl[li], rows, bodies, bias, mut mass_sl) { return false }
+    }
+    jt.ready_has = true
+    jt.ready_bias = bias
+    true
+}
+
+@deterministic
+pub fn JointTree.solve(mut jt: JointTree, mut rows: [JointRow], mut bodies: [SolverBody], inv_h: f64, bias: bool) -> bool {
+    let nb = bodies.len()
+    while jt.push_scratch.len() < nb { jt.push_scratch.push([0.0; 6]) }
+    for _ in 0u64..TREE_STEPS {
+        if !jt.prepare(rows, bodies, bias) { return false }
+        let nlinks = jt.links.len()
+        let push_sl = jt.push_scratch.slice_mut(0u64, nb)
+        let links_sl = jt.links.slice_mut(0u64, nlinks)
+        for i in 0u64..nb { push_sl[i] = [0.0; 6] }
+        let li = nlinks
+        while li > 0u64 {
+            li -= 1u64
+            solve_tree_link_up(mut links_sl[li], rows, bodies, inv_h, bias, mut push_sl)
+        }
+        for i in 0u64..nb { push_sl[i] = [0.0; 6] }
+        for li2 in 0u64..nlinks {
+            solve_tree_link_down(mut links_sl[li2], mut push_sl)
+        }
+        let share: f64 = 1.0
+        let has_stop = false
+        let stop_k: u32 = 0u32
+        let stop_bound: f64 = 0.0
+        if !jt.all_rigid {
+            for li3 in 0u64..nlinks {
+                tree_link_check_limits(mut links_sl[li3], rows, mut share, mut has_stop, mut stop_k, mut stop_bound)
+            }
+        }
+        for li4 in 0u64..nlinks {
+            tree_link_apply(mut links_sl[li4], mut rows, mut bodies, share, has_stop, stop_k, stop_bound)
+        }
+        if !has_stop { return jt.all_rigid && !jt.has_loops }
+    }
+    false
+}

@@ -1,0 +1,403 @@
+/// The colour half of the ETC2 encoder: halves, pairs and planar blocks.
+namespace art
+
+@derive(Copy)
+priv struct EtcHalf {
+    base: [i32; 3]
+    table: u64
+    err: i32
+    two_a: simd<i16, 8>
+    neg_m: simd<bool, 8>
+}
+
+@derive(Copy)
+priv struct EtcHalfVecs {
+    r: simd<i16, 8>
+    g: simd<i16, 8>
+    b: simd<i16, 8>
+}
+
+/// Fit one 8-texel ETC1 sub-block in `i16x8` (single `v128` per channel) with `i16x8.madd`
+/// and zero vector multiplies inside the 8-table search.
+@inline(always)
+@overflow(wrap)
+@deterministic
+priv fn etc_fit_half_v(v: EtcHalfVecs, base: [i32; 3]) -> EtcHalf {
+    let d0 = v.r - std.simd.i16x8.splat(base[0u64].to_i16())
+    let d1 = v.g - std.simd.i16x8.splat(base[1u64].to_i16())
+    let d2 = v.b - std.simd.i16x8.splat(base[2u64].to_i16())
+    let sum_v = d0 + d1 + d2
+    let fixed = std.simd.i32x4.reduce_add(
+        std.simd.i16x8.madd(d0, d0) + std.simd.i16x8.madd(d1, d1) + std.simd.i16x8.madd(d2, d2)
+    )
+    let z8 = std.simd.i16x8.splat(0i16)
+    let neg_m = sum_v < z8
+    let a_v = std.simd.i16x8.select(neg_m, z8 - sum_v, sum_v)
+    let two_a = a_v + a_v
+    let sum_two_a = std.simd.i16x8.reduce_add(two_a).to_i32()
+
+    let best_delta: i32 = std.i32.MAX
+    let best_t: u64 = 0u64
+    for t in 0u64..8u64 {
+        let big = std.simd.i16x8.splat(ETC_MOD_THRESH_I16[t]) < two_a
+        let big_sum = std.simd.i16x8.reduce_add(std.simd.i16x8.select(big, two_a, z8)).to_i32()
+        let big_cnt = std.u32.popcount(big.bitmask()).to_i32()
+        let delta = ETC_MOD_24S2[t]
+            - ETC_SMALL_I16[t].to_i32() * sum_two_a
+            + big_cnt * ETC_MOD_3DIFFSQ[t]
+            - ETC_MOD_DIFF[t] * big_sum
+        if delta < best_delta {
+            best_delta = delta
+            best_t = t
+        }
+    }
+    EtcHalf { base, table: best_t, err: fixed + best_delta, two_a, neg_m }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn etc_modifier(table: u64, index: u8) -> i32 {
+    let m = ETC_MODIFIERS[table & 7u64][(index & 1u8).to_u64()]
+    if (index & 2u8) != 0u8 { -m } else { m }
+}
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+priv fn etc_half_mv(h: EtcHalf) -> simd<i16, 8> {
+    let t = h.table & 7u64
+    let big = std.simd.i16x8.splat(ETC_MOD_THRESH_I16[t]) < h.two_a
+    let m_abs = std.simd.i16x8.select(
+        big,
+        std.simd.i16x8.splat(ETC_LARGE_I16[t]),
+        std.simd.i16x8.splat(ETC_SMALL_I16[t]),
+    )
+    let z8 = std.simd.i16x8.splat(0i16)
+    std.simd.i16x8.select(h.neg_m, z8 - m_abs, m_abs)
+}
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+priv fn etc_quantize_sum_31(sum: i32) -> i32 {
+    let s = clamp_i32(sum, 0i32, 2040i32).to_u32()
+    ((s * 31u32 + 1020u32) / 2040u32).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+priv fn etc_quantize_sum_15(sum: i32) -> i32 {
+    let s = clamp_i32(sum, 0i32, 2040i32).to_u32()
+    ((s + 68u32) / 136u32).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn etc_near(q: [[i32; 3]; 2]) -> bool {
+    let d0 = q[1u64][0u64] - q[0u64][0u64]
+    let d1 = q[1u64][1u64] - q[0u64][1u64]
+    let d2 = q[1u64][2u64] - q[0u64][2u64]
+    d0 >= -4i32 && d0 <= 3i32 && d1 >= -4i32 && d1 <= 3i32 && d2 >= -4i32 && d2 <= 3i32
+}
+
+priv struct EtcPair {
+    flip: bool
+    differential: bool
+    q: [[i32; 3]; 2]
+    h0: EtcHalf
+    h1: EtcHalf
+}
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+priv fn etc_pair_fits_v(v0: EtcHalfVecs, v1: EtcHalfVecs, differential: bool, q: [[i32; 3]; 2]) -> (EtcHalf, EtcHalf) {
+    let b0: [i32; 3] = if differential {
+        [expand5(q[0u64][0u64]), expand5(q[0u64][1u64]), expand5(q[0u64][2u64])]
+    } else {
+        [expand4(q[0u64][0u64]), expand4(q[0u64][1u64]), expand4(q[0u64][2u64])]
+    }
+    let b1: [i32; 3] = if differential {
+        [expand5(q[1u64][0u64]), expand5(q[1u64][1u64]), expand5(q[1u64][2u64])]
+    } else {
+        [expand4(q[1u64][0u64]), expand4(q[1u64][1u64]), expand4(q[1u64][2u64])]
+    }
+    (etc_fit_half_v(v0, b0), etc_fit_half_v(v1, b1))
+}
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+priv fn etc_pair_new_v(v0: EtcHalfVecs, v1: EtcHalfVecs, flip: bool) -> EtcPair {
+    let s0r = std.simd.i16x8.reduce_add(v0.r).to_i32()
+    let s0g = std.simd.i16x8.reduce_add(v0.g).to_i32()
+    let s0b = std.simd.i16x8.reduce_add(v0.b).to_i32()
+    let s1r = std.simd.i16x8.reduce_add(v1.r).to_i32()
+    let s1g = std.simd.i16x8.reduce_add(v1.g).to_i32()
+    let s1b = std.simd.i16x8.reduce_add(v1.b).to_i32()
+    let coarse: [[i32; 3]; 2] = [
+        [etc_quantize_sum_31(s0r), etc_quantize_sum_31(s0g), etc_quantize_sum_31(s0b)],
+        [etc_quantize_sum_31(s1r), etc_quantize_sum_31(s1g), etc_quantize_sum_31(s1b)],
+    ]
+    let differential = etc_near(coarse)
+    let q: [[i32; 3]; 2] = if differential {
+        coarse
+    } else {
+        [
+            [etc_quantize_sum_15(s0r), etc_quantize_sum_15(s0g), etc_quantize_sum_15(s0b)],
+            [etc_quantize_sum_15(s1r), etc_quantize_sum_15(s1g), etc_quantize_sum_15(s1b)],
+        ]
+    }
+    let (h0, h1) = etc_pair_fits_v(v0, v1, differential, q)
+    EtcPair { flip, differential, q, h0, h1 }
+}
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+priv fn etc_half_error_mv(v: EtcHalfVecs, base: [i32; 3], mv: simd<i16, 8>) -> i32 {
+    let z8 = std.simd.i16x8.splat(0i16)
+    let c255 = std.simd.i16x8.splat(255i16)
+    let dr = v.r - std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.splat(base[0u64].to_i16()) + mv, z8), c255)
+    let dg = v.g - std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.splat(base[1u64].to_i16()) + mv, z8), c255)
+    let db = v.b - std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.splat(base[2u64].to_i16()) + mv, z8), c255)
+    std.simd.i32x4.reduce_add(
+        std.simd.i16x8.madd(dr, dr) + std.simd.i16x8.madd(dg, dg) + std.simd.i16x8.madd(db, db)
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn etc_scatter_side(m: u64) -> u64 {
+    (m & 1u64)
+        | ((m & 2u64) << 3u64)
+        | ((m & 4u64) >> 1u64)
+        | ((m & 8u64) << 2u64)
+        | ((m & 16u64) >> 2u64)
+        | ((m & 32u64) << 1u64)
+        | ((m & 64u64) >> 3u64)
+        | (m & 128u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn etc_scatter_flip(m: u64) -> u64 {
+    ETC_NIBBLE_FLIP[m & 15u64] | (ETC_NIBBLE_FLIP[(m >> 4u64) & 15u64] << 1u64)
+}
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+priv fn etc_pair_pack(p: EtcPair) -> u64 {
+    let hi: u64 = 0u64
+    for c in 0u64..3u64 {
+        let pair: i32 = if p.differential {
+            (p.q[0u64][c] << 3i32) | ((p.q[1u64][c] - p.q[0u64][c]) & 7i32)
+        } else {
+            (p.q[0u64][c] << 4i32) | p.q[1u64][c]
+        }
+        hi |= pair.to_u64() << (24u64 - 8u64 * c)
+    }
+    hi |= (p.h0.table << 5u64) | (p.h1.table << 2u64)
+    hi |= (if p.differential { 2u64 } else { 0u64 }) | (if p.flip { 1u64 } else { 0u64 })
+
+    let big0 = (std.simd.i16x8.splat(ETC_MOD_THRESH_I16[p.h0.table & 7u64]) < p.h0.two_a).bitmask().to_u64()
+    let big1 = (std.simd.i16x8.splat(ETC_MOD_THRESH_I16[p.h1.table & 7u64]) < p.h1.two_a).bitmask().to_u64()
+    let neg0 = p.h0.neg_m.bitmask().to_u64()
+    let neg1 = p.h1.neg_m.bitmask().to_u64()
+    let lsbs: u64 = if p.flip {
+        etc_scatter_flip(big0) | (etc_scatter_flip(big1) << 2u64)
+    } else {
+        etc_scatter_side(big0) | (etc_scatter_side(big1) << 8u64)
+    }
+    let msbs: u64 = if p.flip {
+        etc_scatter_flip(neg0) | (etc_scatter_flip(neg1) << 2u64)
+    } else {
+        etc_scatter_side(neg0) | (etc_scatter_side(neg1) << 8u64)
+    }
+    (hi << 32u64) | lsbs | (msbs << 16u64)
+}
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+pub fn etc2_pack_planar(o: [i32; 3], h: [i32; 3], v: [i32; 3]) -> u64 {
+    let ro = o[0u64].to_u64()
+    let go = o[1u64].to_u64()
+    let bo = o[2u64].to_u64()
+    let rh = h[0u64].to_u64()
+    let gh = h[1u64].to_u64()
+    let bh = h[2u64].to_u64()
+    let rv = v[0u64].to_u64()
+    let gv = v[1u64].to_u64()
+    let bv = v[2u64].to_u64()
+    let bits: u64 = (ro << 57u64) | ((go >> 6u64) << 56u64) | ((go & 63u64) << 49u64) | ((bo >> 5u64) << 48u64)
+    bits |= (((bo >> 3u64) & 3u64) << 43u64) | ((bo & 7u64) << 39u64)
+    bits |= ((rh >> 1u64) << 34u64) | (1u64 << 33u64) | ((rh & 1u64) << 32u64)
+    bits |= (gh << 25u64) | (bh << 19u64) | (rv << 13u64) | (gv << 6u64) | bv
+    if ((bits >> 58u64) & 1u64) != 0u64 {
+        bits |= 1u64 << 63u64
+    }
+    if ((bits >> 50u64) & 1u64) != 0u64 {
+        bits |= 1u64 << 55u64
+    }
+    if ((bits >> 43u64) & 3u64) + ((bits >> 40u64) & 3u64) < 4u64 {
+        bits |= 1u64 << 42u64
+    } else {
+        bits |= 7u64 << 45u64
+    }
+    bits
+}
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+priv fn etc2_planar_ch(
+    v0: simd<i16, 8>,
+    v1: simd<i16, 8>,
+    is_green: bool,
+    wx: simd<i16, 8>,
+    wy0: simd<i16, 8>,
+    wy1: simd<i16, 8>,
+    px_c: simd<i16, 8>,
+    py0: simd<i16, 8>,
+    py1: simd<i16, 8>,
+) -> (i32, i32, i32, i32) {
+    let sh2 = std.simd.i16x8.splat(2i16)
+    let z8 = std.simd.i16x8.splat(0i16)
+    let c255 = std.simd.i16x8.splat(255i16)
+    let s01 = v0 + v1
+    let sum = std.simd.i16x8.reduce_add(s01).to_i32()
+    let dx_i = std.simd.i32x4.reduce_add(std.simd.i16x8.madd(wx, s01))
+    let dy_i = std.simd.i32x4.reduce_add(std.simd.i16x8.madd(wy0, v0) + std.simd.i16x8.madd(wy1, v1))
+    let dx = dx_i.to_f32() / 40.0f32
+    let dy = dy_i.to_f32() / 40.0f32
+    let o_f = sum.to_f32() * 0.0625f32 - 1.5f32 * (dx + dy)
+    let levels: f32 = if is_green { 127.0f32 } else { 63.0f32 }
+    let q0 = art_round_nonneg_f32(art_clamp_f32(o_f, 0.0f32, 255.0f32) * levels / 255.0f32).to_i32()
+    let q1 = art_round_nonneg_f32(art_clamp_f32(o_f + 4.0f32 * dx, 0.0f32, 255.0f32) * levels / 255.0f32).to_i32()
+    let q2 = art_round_nonneg_f32(art_clamp_f32(o_f + 4.0f32 * dy, 0.0f32, 255.0f32) * levels / 255.0f32).to_i32()
+    let eo = if is_green { expand7(q0) } else { expand6(q0) }
+    let eh = if is_green { expand7(q1) } else { expand6(q1) }
+    let ev = if is_green { expand7(q2) } else { expand6(q2) }
+    let dh = std.simd.i16x8.splat((eh - eo).to_i16())
+    let dv = std.simd.i16x8.splat((ev - eo).to_i16())
+    let base_c = std.simd.i16x8.splat((4i32 * eo + 2i32).to_i16())
+    let pred0 = std.simd.i16x8.min(std.simd.i16x8.max((px_c * dh + py0 * dv + base_c) >> sh2, z8), c255)
+    let pred1 = std.simd.i16x8.min(std.simd.i16x8.max((px_c * dh + py1 * dv + base_c) >> sh2, z8), c255)
+    let d0 = v0 - pred0
+    let d1 = v1 - pred1
+    let ch_err = std.simd.i32x4.reduce_add(std.simd.i16x8.madd(d0, d0) + std.simd.i16x8.madd(d1, d1))
+    (q0, q1, q2, ch_err)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn etc2_planar_v(top: EtcHalfVecs, bot: EtcHalfVecs) -> ([[i32; 3]; 3], i32) {
+    let wx = std.simd.i16x8.from_array([-3i16, -1i16, 1i16, 3i16, -3i16, -1i16, 1i16, 3i16])
+    let wy0 = std.simd.i16x8.from_array([-3i16, -3i16, -3i16, -3i16, -1i16, -1i16, -1i16, -1i16])
+    let wy1 = std.simd.i16x8.from_array([1i16, 1i16, 1i16, 1i16, 3i16, 3i16, 3i16, 3i16])
+    let px_c = std.simd.i16x8.from_array([0i16, 1i16, 2i16, 3i16, 0i16, 1i16, 2i16, 3i16])
+    let py0 = std.simd.i16x8.from_array([0i16, 0i16, 0i16, 0i16, 1i16, 1i16, 1i16, 1i16])
+    let py1 = std.simd.i16x8.from_array([2i16, 2i16, 2i16, 2i16, 3i16, 3i16, 3i16, 3i16])
+    let (r0, r1, r2, er) = etc2_planar_ch(top.r, bot.r, false, wx, wy0, wy1, px_c, py0, py1)
+    let (g0, g1, g2, eg) = etc2_planar_ch(top.g, bot.g, true, wx, wy0, wy1, px_c, py0, py1)
+    let (b0, b1, b2, eb) = etc2_planar_ch(top.b, bot.b, false, wx, wy0, wy1, px_c, py0, py1)
+    ([[r0, g0, b0], [r1, g1, b1], [r2, g2, b2]], er + eg + eb)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn etc2_encode_color(pixels: [[u8; 4]; 16]) -> u64 {
+    let r0 = pixels[0u64][0u64].to_i16(); let g0 = pixels[0u64][1u64].to_i16(); let b0 = pixels[0u64][2u64].to_i16()
+    let r1 = pixels[1u64][0u64].to_i16(); let g1 = pixels[1u64][1u64].to_i16(); let b1 = pixels[1u64][2u64].to_i16()
+    let r2 = pixels[2u64][0u64].to_i16(); let g2 = pixels[2u64][1u64].to_i16(); let b2 = pixels[2u64][2u64].to_i16()
+    let r3 = pixels[3u64][0u64].to_i16(); let g3 = pixels[3u64][1u64].to_i16(); let b3 = pixels[3u64][2u64].to_i16()
+    let r4 = pixels[4u64][0u64].to_i16(); let g4 = pixels[4u64][1u64].to_i16(); let b4 = pixels[4u64][2u64].to_i16()
+    let r5 = pixels[5u64][0u64].to_i16(); let g5 = pixels[5u64][1u64].to_i16(); let b5 = pixels[5u64][2u64].to_i16()
+    let r6 = pixels[6u64][0u64].to_i16(); let g6 = pixels[6u64][1u64].to_i16(); let b6 = pixels[6u64][2u64].to_i16()
+    let r7 = pixels[7u64][0u64].to_i16(); let g7 = pixels[7u64][1u64].to_i16(); let b7 = pixels[7u64][2u64].to_i16()
+    let r8 = pixels[8u64][0u64].to_i16(); let g8 = pixels[8u64][1u64].to_i16(); let b8 = pixels[8u64][2u64].to_i16()
+    let r9 = pixels[9u64][0u64].to_i16(); let g9 = pixels[9u64][1u64].to_i16(); let b9 = pixels[9u64][2u64].to_i16()
+    let ra = pixels[10u64][0u64].to_i16(); let ga = pixels[10u64][1u64].to_i16(); let ba = pixels[10u64][2u64].to_i16()
+    let rb = pixels[11u64][0u64].to_i16(); let gb = pixels[11u64][1u64].to_i16(); let bb = pixels[11u64][2u64].to_i16()
+    let rc = pixels[12u64][0u64].to_i16(); let gc = pixels[12u64][1u64].to_i16(); let bc = pixels[12u64][2u64].to_i16()
+    let rd = pixels[13u64][0u64].to_i16(); let gd = pixels[13u64][1u64].to_i16(); let bd = pixels[13u64][2u64].to_i16()
+    let re = pixels[14u64][0u64].to_i16(); let ge = pixels[14u64][1u64].to_i16(); let be = pixels[14u64][2u64].to_i16()
+    let rf = pixels[15u64][0u64].to_i16(); let gf = pixels[15u64][1u64].to_i16(); let bf = pixels[15u64][2u64].to_i16()
+
+    let left = EtcHalfVecs {
+        r: std.simd.i16x8.from_array([r0, r1, r4, r5, r8, r9, rc, rd])
+        g: std.simd.i16x8.from_array([g0, g1, g4, g5, g8, g9, gc, gd])
+        b: std.simd.i16x8.from_array([b0, b1, b4, b5, b8, b9, bc, bd])
+    }
+    let right = EtcHalfVecs {
+        r: std.simd.i16x8.from_array([r2, r3, r6, r7, ra, rb, re, rf])
+        g: std.simd.i16x8.from_array([g2, g3, g6, g7, ga, gb, ge, gf])
+        b: std.simd.i16x8.from_array([b2, b3, b6, b7, ba, bb, be, bf])
+    }
+    let top = EtcHalfVecs {
+        r: std.simd.i16x8.from_array([r0, r1, r2, r3, r4, r5, r6, r7])
+        g: std.simd.i16x8.from_array([g0, g1, g2, g3, g4, g5, g6, g7])
+        b: std.simd.i16x8.from_array([b0, b1, b2, b3, b4, b5, b6, b7])
+    }
+    let bot = EtcHalfVecs {
+        r: std.simd.i16x8.from_array([r8, r9, ra, rb, rc, rd, re, rf])
+        g: std.simd.i16x8.from_array([g8, g9, ga, gb, gc, gd, ge, gf])
+        b: std.simd.i16x8.from_array([b8, b9, ba, bb, bc, bd, be, bf])
+    }
+
+    let side = etc_pair_new_v(left, right, false)
+    let stacked = etc_pair_new_v(top, bot, true)
+    let use_stacked = (stacked.h0.err + stacked.h1.err) < (side.h0.err + side.h1.err)
+    let best = if use_stacked { stacked } else { side }
+    let bv0 = if use_stacked { top } else { left }
+    let bv1 = if use_stacked { bot } else { right }
+
+    // One refinement pass: move each base to the mean its modifiers leave behind, reusing `mv`.
+    let mv0 = etc_half_mv(best.h0)
+    let mv1 = etc_half_mv(best.h1)
+    let s0r = std.simd.i16x8.reduce_add(bv0.r - mv0).to_i32()
+    let s0g = std.simd.i16x8.reduce_add(bv0.g - mv0).to_i32()
+    let s0b = std.simd.i16x8.reduce_add(bv0.b - mv0).to_i32()
+    let s1r = std.simd.i16x8.reduce_add(bv1.r - mv1).to_i32()
+    let s1g = std.simd.i16x8.reduce_add(bv1.g - mv1).to_i32()
+    let s1b = std.simd.i16x8.reduce_add(bv1.b - mv1).to_i32()
+    let moved: [[i32; 3]; 2] = if best.differential {
+        [
+            [etc_quantize_sum_31(s0r), etc_quantize_sum_31(s0g), etc_quantize_sum_31(s0b)],
+            [etc_quantize_sum_31(s1r), etc_quantize_sum_31(s1g), etc_quantize_sum_31(s1b)],
+        ]
+    } else {
+        [
+            [etc_quantize_sum_15(s0r), etc_quantize_sum_15(s0g), etc_quantize_sum_15(s0b)],
+            [etc_quantize_sum_15(s1r), etc_quantize_sum_15(s1g), etc_quantize_sum_15(s1b)],
+        ]
+    }
+    let same = moved[0u64][0u64] == best.q[0u64][0u64]
+        && moved[0u64][1u64] == best.q[0u64][1u64]
+        && moved[0u64][2u64] == best.q[0u64][2u64]
+        && moved[1u64][0u64] == best.q[1u64][0u64]
+        && moved[1u64][1u64] == best.q[1u64][1u64]
+        && moved[1u64][2u64] == best.q[1u64][2u64]
+    if !same && (!best.differential || etc_near(moved)) {
+        let (a0, a1) = etc_pair_fits_v(bv0, bv1, best.differential, moved)
+        if a0.err + a1.err < best.h0.err + best.h1.err {
+            best.q = moved
+            best.h0 = a0
+            best.h1 = a1
+            mv0 = etc_half_mv(best.h0)
+            mv1 = etc_half_mv(best.h1)
+        }
+    }
+
+    let err = etc_half_error_mv(bv0, best.h0.base, mv0) + etc_half_error_mv(bv1, best.h1.base, mv1)
+    if err > 48i32 {
+        let (corners, plane_err) = etc2_planar_v(top, bot)
+        if plane_err < err {
+            return etc2_pack_planar(corners[0u64], corners[1u64], corners[2u64])
+        }
+    }
+    etc_pair_pack(best)
+}

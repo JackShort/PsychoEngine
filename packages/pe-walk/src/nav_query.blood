@@ -1,0 +1,531 @@
+/// Questions to all bodies at once, and the move of a walking capsule.
+namespace pe_walk
+
+// ---------------------------------------------------------------------------
+// Filtered Query Index (`NavQueryIndex`, matching `world::physics::QueryIndex`)
+// ---------------------------------------------------------------------------
+
+/// Some bodies of a physics, for questions
+@derive(Copy)
+struct NavQueryIndex {
+    physics: view NavPhysics
+    tree: view BodyTree
+}
+
+@inline fn NavPhysics.among(p: NavPhysics, tree: BodyTree) -> NavQueryIndex { NavQueryIndex { physics: p, tree } }
+
+@inline fn NavQueryIndex.place(idx: NavQueryIndex, i: u32) -> u32 { idx.tree.places[i.to_u64()] }
+@inline fn NavQueryIndex.body(idx: NavQueryIndex, i: u32) -> view NavBodyEntry { idx.physics.at(idx.place(i).to_u64()) }
+
+@deterministic
+priv fn NavQueryIndex.takes(idx: NavQueryIndex, f: NavQueryFilter, i: u32) -> bool {
+    if idx.place(i) == f.ignore { return false }
+    let e = idx.body(i)
+    if !e.pose.enabled { return false }
+    if !f.sensors && e.body.sensor { return false }
+    (e.body.layer & f.mask) != 0u32 && (e.body.mask & f.layer) != 0u32
+}
+
+@deterministic
+fn NavQueryIndex.ray<G: Ground>(
+    idx: NavQueryIndex,
+    terrain: G,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    distance: f32,
+    filter: NavQueryFilter,
+    mut hits: Vec<BodyHit>,
+) {
+    hits.clear()
+    if filter.terrain && !terrain.is_void() && (idx.physics.terrain_layer & filter.mask) != 0u32 {
+        // Vertical downward ray against terrain
+        if std.f32.abs(direction[0u64]) < 1.0e-5f32 && std.f32.abs(direction[2u64]) < 1.0e-5f32 && direction[1u64] < -0.5f32 {
+            let x = origin[0u64]
+            let z = origin[2u64]
+            if !terrain.hole(x, z) && terrain.walkable(x, z) {
+                let gy = terrain.height(x, z)
+                let t = (origin[1u64] - gy) / (-direction[1u64])
+                if t >= 0.0f32 && t <= distance {
+                    hits.push(BodyHit {
+                        place: NO_PLACE
+                        point: [x, gy, z]
+                        normal: terrain.normal(x, z).to_array()
+                        distance: t
+                        penetration: 0.0f32
+                    })
+                }
+            }
+        }
+    }
+    let walk = idx.tree.around(near_box(origin, [direction[0u64] * distance, direction[1u64] * distance, direction[2u64] * distance], [0.0f32; 3]))
+    while true {
+        let i = idx.tree.next(mut walk)
+        if i == NEAR_NONE { break }
+        if !idx.takes(filter, i) { continue }
+        let e = idx.body(i)
+        if ray_vs_shape(e.body.shape, e.pose.translation, e.pose.rotation, origin, direction, distance) is .Some((d, n)) {
+            let pt = [
+                origin[0u64] + direction[0u64] * d,
+                origin[1u64] + direction[1u64] * d,
+                origin[2u64] + direction[2u64] * d,
+            ]
+            hits.push(BodyHit { place: idx.place(i), point: pt, normal: n, distance: d, penetration: 0.0f32 })
+        }
+    }
+    // By distance, then by name
+    let n = hits.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let cmp_d = total_cmp_f32(hits[j].distance, hits[j - 1u64].distance)
+            let less = match cmp_d {
+                .Less => true
+                .Equal => idx.physics.comes_first(hits[j].place, hits[j - 1u64].place)
+                .Greater => false
+            }
+            if less {
+                hits.swap(j, j - 1u64)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if filter.limit > 0u64 && hits.len() > filter.limit {
+        hits.truncate(filter.limit)
+    }
+}
+
+/// Whether the name at a place comes before that at another, where the ground may be one of them
+@deterministic
+fn NavPhysics.comes_first(p: NavPhysics, a: u32, b: u32) -> bool {
+    if a != NO_PLACE && b != NO_PLACE { return a < b }
+    if a == b { return false }
+    if a == NO_PLACE { return pe_codec.cmp_str_bytes(GROUND_ID, p.at(b.to_u64()).id) is .Less }
+    pe_codec.cmp_str_bytes(p.at(a.to_u64()).id, GROUND_ID) is .Less
+}
+
+@deterministic
+fn NavQueryIndex.vertical_faces(
+    idx: NavQueryIndex,
+    x: f32,
+    z: f32,
+    filter: NavQueryFilter,
+    mut out: Vec<BodyHit>,
+) {
+    let orig: [f32; 3] = [x, 100000.0f32, z]
+    let dir: [f32; 3] = [0.0f32, -1.0f32, 0.0f32]
+    let list = Vec.new<u32>()
+    let walk = idx.tree.around(near_box(orig, [0.0f32, -200000.0f32, 0.0f32], [0.0f32; 3]))
+    while true {
+        let i = idx.tree.next(mut walk)
+        if i == NEAR_NONE { break }
+        if idx.takes(filter, i) && idx.body(i).body.shape.is_soup() { list.push(i) }
+    }
+    list.sort_by(|a, b| a.cmp(b))
+    for i in list {
+        let e = idx.body(i)
+        collect_vertical_faces_shape(e.body.shape, e.pose.translation, e.pose.rotation, idx.place(i), orig, dir, mut out)
+    }
+}
+
+@deterministic
+priv fn collect_vertical_faces_shape(
+    shape: NavShape,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    place: u32,
+    orig: [f32; 3],
+    dir: [f32; 3],
+    mut out: Vec<BodyHit>,
+) {
+    match shape {
+        .Mesh { vertices, triangles } | .Convex { vertices, triangles } => {
+            let q = safe_quat(rotation)
+            let qinv = q.conjugate()
+            let tv = pe_math.Vec3.from_array(translation)
+            let lo = qinv.mul_vec3(pe_math.Vec3.from_array(orig).sub(tv))
+            let ld = qinv.mul_vec3(pe_math.Vec3.from_array(dir))
+            for i in 0u64..triangles.len() {
+                let tri = triangles[i]
+                let v0 = pe_math.Vec3.from_array(vertices[tri[0u64].to_u64()])
+                let v1 = pe_math.Vec3.from_array(vertices[tri[1u64].to_u64()])
+                let v2 = pe_math.Vec3.from_array(vertices[tri[2u64].to_u64()])
+                if ray_triangle(lo, ld, v0, v1, v2, 200000.0f32) is .Some((d, ln)) {
+                    let pt = [orig[0u64], orig[1u64] - d, orig[2u64]]
+                    let wn = q.mul_vec3(ln).normalize_or_zero().to_array()
+                    out.push(BodyHit { place, point: pt, normal: wn, distance: d, penetration: 0.0f32 })
+                }
+            }
+        }
+        .Compound { parts } => {
+            for i in 0u64..parts.len() {
+                if ray_vs_shape(parts[i], translation, rotation, orig, dir, 200000.0f32) is .Some((d, wn)) {
+                    let pt = [orig[0u64], orig[1u64] - d, orig[2u64]]
+                    out.push(BodyHit { place, point: pt, normal: wn, distance: d, penetration: 0.0f32 })
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+@deterministic
+fn NavQueryIndex.overlap_capsule(
+    idx: NavQueryIndex,
+    center: [f32; 3],
+    radius: f32,
+    half_height: f32,
+    filter: NavQueryFilter,
+) -> Option<BodyHit> {
+    // Of all that touch, the one that it is deepest in, and of two the first of the list
+    let first = NEAR_NONE
+    let best: Option<BodyHit> = .None
+    let walk = idx.tree.around(near_capsule(center, radius, half_height, [0.0f32; 3]))
+    while true {
+        let i = idx.tree.next(mut walk)
+        if i == NEAR_NONE { break }
+        if !idx.takes(filter, i) { continue }
+        let e = idx.body(i)
+        if capsule_overlap_shape(center, radius, half_height, e.body.shape, e.pose.translation, e.pose.rotation) is .Some((pen, n, pt)) {
+            if best is .Some(b) && (pen < b.penetration || (pen == b.penetration && i > first)) { continue }
+            first = i
+            best = .Some(BodyHit { place: idx.place(i), point: pt, normal: n, distance: 0.0f32, penetration: pen })
+        }
+    }
+    best
+}
+
+@deterministic
+fn NavQueryIndex.sweep_capsule(
+    idx: NavQueryIndex,
+    center: [f32; 3],
+    radius: f32,
+    half_height: f32,
+    disp: [f32; 3],
+    filter: NavQueryFilter,
+) -> Option<BodyHit> {
+    let best: Option<BodyHit> = .None
+    let walk = idx.tree.around(near_capsule(center, radius, half_height, disp))
+    while true {
+        let i = idx.tree.next(mut walk)
+        if i == NEAR_NONE { break }
+        if !idx.takes(filter, i) { continue }
+        let e = idx.body(i)
+        if capsule_sweep_shape(center, radius, half_height, disp, e.body.shape, e.pose.translation, e.pose.rotation) is .Some((d, n, pt)) {
+            let take = match best {
+                .None => true
+                .Some(b) => d < b.distance || (d == b.distance && idx.place(i) < b.place)
+            }
+            if take {
+                best = .Some(BodyHit { place: idx.place(i), point: pt, normal: n, distance: d, penetration: 0.0f32 })
+            }
+        }
+    }
+    best
+}
+
+@deterministic
+fn NavQueryIndex.touches_capsule(
+    idx: NavQueryIndex,
+    center: [f32; 3],
+    radius: f32,
+    half_height: f32,
+    disp: [f32; 3],
+    filter: NavQueryFilter,
+) -> bool {
+    let dv = pe_math.Vec3.from_array(disp)
+    if dv.length_squared() <= 1.0e-12f32 {
+        return idx.overlap_capsule(center, radius, half_height, filter) is .Some(_)
+    }
+    let walk = idx.tree.around(near_capsule(center, radius, half_height, disp))
+    while true {
+        let i = idx.tree.next(mut walk)
+        if i == NEAR_NONE { break }
+        if !idx.takes(filter, i) { continue }
+        let e = idx.body(i)
+        if capsule_sweep_shape(center, radius, half_height, disp, e.body.shape, e.pose.translation, e.pose.rotation) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic `MoveAndSlide` character controller matching `world::Physics` stepping:
+/// resolves horizontal motion, optional step-up over curbs <= `step_height`, floor snap-down,
+/// slide along walls, and kinematic platform support tracking.
+@deterministic
+fn NavQueryIndex.move_and_slide<G: Ground>(
+    idx: NavQueryIndex,
+    terrain: G,
+    start_center: [f32; 3],
+    radius: f32,
+    half_height: f32,
+    f: NavQueryFilter,
+    mv: CharacterMove,
+) -> ([f32; 3], NavMovement) {
+    let filter = f
+    filter.limit = 8u64
+    let foot_off = radius + half_height
+    let floor_cos = slope_cos(mv.max_slope_degrees)
+    let cur = start_center
+    let hits = Vec.new<NavHit>()
+    let blocked = false
+    let stepped = false
+
+    // 1. Horizontal + vertical displacement with slide & step-up
+    let rem = pe_math.Vec3.from_array(mv.displacement)
+    for _iter in 0u64..3u64 {
+        if rem.length_squared() <= 1.0e-10f32 { break }
+        if idx.sweep_capsule(cur, radius, half_height, rem.to_array(), filter) is .Some(h) {
+            let len = rem.length()
+            let frac = pe_math.f32_clamp(h.distance / len, 0.0f32, 1.0f32)
+            let safe_frac = pe_math.f32_max(frac - 0.002f32 / len, 0.0f32)
+            cur = [
+                cur[0u64] + rem.x * safe_frac,
+                cur[1u64] + rem.y * safe_frac,
+                cur[2u64] + rem.z * safe_frac,
+            ]
+            let left = rem.scale(1.0f32 - safe_frac)
+            let hn = pe_math.Vec3.from_array(h.normal)
+            // Try step-up if hitting a steep obstacle and step_height > 0
+            let did_step = false
+            if mv.step_height > 0.0f32 && hn.y < floor_cos {
+                let raised = [cur[0u64], cur[1u64] + mv.step_height, cur[2u64]]
+                let head_clear = idx.sweep_capsule(cur, radius, half_height, [0.0f32, mv.step_height, 0.0f32], filter) is .None
+                if head_clear {
+                    let h_step = [left.x, 0.0f32, left.z]
+                    let fwd_clear = idx.sweep_capsule(raised, radius, half_height, h_step, filter) is .None
+                    if fwd_clear {
+                        let moved_top = [raised[0u64] + left.x, raised[1u64], raised[2u64] + left.z]
+                        // Drop down onto tread
+                        let down_d = mv.step_height + 0.02f32
+                        if idx.sweep_capsule(moved_top, radius, half_height, [0.0f32, -down_d, 0.0f32], filter) is .Some(dh) {
+                            if dh.normal[1u64] + 0.0001f32 >= floor_cos {
+                                cur = [moved_top[0u64], moved_top[1u64] - dh.distance + 0.001f32, moved_top[2u64]]
+                                stepped = true
+                                did_step = true
+                                rem = pe_math.Vec3.zero()
+                            }
+                        }
+                    }
+                }
+            }
+            if !did_step {
+                blocked = true
+                hits.push(NavHit { id: idx.physics.at(h.place.to_u64()).id.clone(), point: h.point, normal: h.normal, distance: h.distance, penetration: h.penetration })
+                let vn = left.dot(hn)
+                if vn < 0.0f32 {
+                    rem = left.sub(hn.scale(vn))
+                } else {
+                    rem = left
+                }
+            }
+        } else {
+            cur = [cur[0u64] + rem.x, cur[1u64] + rem.y, cur[2u64] + rem.z]
+            rem = pe_math.Vec3.zero()
+            break
+        }
+    }
+
+    // 2. Grounding & snap-down check (bodies + terrain)
+    let grounded = false
+    let support_id: Option<str> = .None
+    let ground_normal: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let foot_y = cur[1u64] - foot_off
+
+    // Check terrain floor
+    if f.terrain && !terrain.is_void() && (idx.physics.terrain_layer & f.mask) != 0u32 && !terrain.hole(cur[0u64], cur[2u64]) {
+        let ty = terrain.height(cur[0u64], cur[2u64])
+        let tn = terrain.normal(cur[0u64], cur[2u64])
+        if foot_y <= ty + 0.005f32 {
+            cur[1u64] = ty + foot_off
+            foot_y = ty
+            if tn.y + 0.0001f32 >= floor_cos {
+                grounded = true
+                support_id = .Some(GROUND_ID)
+                ground_normal = tn.to_array()
+            }
+        } else if mv.snap_distance > 0.0f32 && foot_y - ty <= mv.snap_distance && tn.y + 0.0001f32 >= floor_cos {
+            // Check no body blocks snap
+            let dy = foot_y - ty
+            if idx.sweep_capsule(cur, radius, half_height, [0.0f32, -dy, 0.0f32], filter) is .None {
+                cur[1u64] = ty + foot_off
+                foot_y = ty
+                grounded = true
+                support_id = .Some(GROUND_ID)
+                ground_normal = tn.to_array()
+            }
+        }
+    }
+
+    // Check downward ray/sweep onto solid bodies for support & snap
+    let probe_down = if mv.snap_distance > 0.0f32 { mv.snap_distance + 0.02f32 } else { 0.02f32 }
+    let ray_hits: Vec<BodyHit> = []
+    idx.ray(terrain, [cur[0u64], foot_y + 0.05f32, cur[2u64]], [0.0f32, -1.0f32, 0.0f32], probe_down + 0.05f32, filter, mut ray_hits)
+    for i in 0u64..ray_hits.len() {
+        let rh = ray_hits[i]
+        if rh.normal[1u64] + 0.0001f32 >= floor_cos {
+            let floor_h = rh.point[1u64]
+            if floor_h >= foot_y - probe_down && floor_h <= foot_y + 0.05f32 {
+                if !grounded || floor_h > (cur[1u64] - foot_off) - 0.002f32 {
+                    cur[1u64] = floor_h + foot_off
+                    grounded = true
+                    support_id = .Some(if rh.place == NO_PLACE { GROUND_ID.clone() } else { idx.physics.at(rh.place.to_u64()).id.clone() })
+                    ground_normal = rh.normal
+                }
+            }
+            break
+        }
+    }
+
+    let actual_disp = [
+        cur[0u64] - start_center[0u64],
+        cur[1u64] - start_center[1u64],
+        cur[2u64] - start_center[2u64],
+    ]
+    (cur, NavMovement {
+        displacement: actual_disp
+        grounded
+        stepped
+        blocked
+        support: move support_id
+        normal: ground_normal
+        hits: move hits
+    })
+}
+
+/// Simulates walking a capsule between `ends[0]` and `ends[1]` using the character controller
+/// (`world::physics::QueryIndex::walk` parity, used under low ceilings / steps).
+@deterministic
+fn NavQueryIndex.walk_capsule<G: Ground>(
+    idx: NavQueryIndex,
+    terrain: G,
+    radius: f32,
+    half_height: f32,
+    f: NavQueryFilter,
+    ends: [[f32; 3]; 2],
+    stride_len: f32,
+    template: CharacterMove,
+) -> bool {
+    let cur = ends[0u64]
+    let goal = ends[1u64]
+    let total = horiz_dist(cur, goal)
+    let max_steps = std.f32.ceil(total / pe_math.f32_max(stride_len, 0.02f32)).to_u64() + 4u64
+    if max_steps > 64u64 { max_steps = 64u64 }
+    for _ in 0u64..max_steps {
+        let dx = goal[0u64] - cur[0u64]
+        let dz = goal[2u64] - cur[2u64]
+        let hlen = std.f32.sqrt(dx * dx + dz * dz)
+        if hlen <= 0.01f32 && std.f32.abs(cur[1u64] - goal[1u64]) <= template.step_height + 0.05f32 {
+            return true
+        }
+        let step = pe_math.f32_min(hlen, stride_len)
+        let sx = if hlen > 1.0e-6f32 { dx * (step / hlen) } else { 0.0f32 }
+        let sz = if hlen > 1.0e-6f32 { dz * (step / hlen) } else { 0.0f32 }
+        let mv = CharacterMove {
+            displacement: [sx, 0.0f32, sz]
+            step_height: template.step_height
+            snap_distance: template.snap_distance
+            max_slope_degrees: template.max_slope_degrees
+            carry: template.carry
+        }
+        let (next_pos, res) = idx.move_and_slide(terrain, cur, radius, half_height, f, mv)
+        if !res.grounded { return false }
+        let moved = horiz_dist(cur, next_pos)
+        if moved < step * 0.1f32 && hlen > 0.015f32 { return false }
+        cur = next_pos
+    }
+    horiz_dist(cur, goal) <= 0.03f32 && std.f32.abs(cur[1u64] - goal[1u64]) <= template.step_height + 0.05f32
+}
+
+/// Steps all pending kinematic motions, platform carries, and `MoveAndSlide` actions by 1 tick (`1/60 s`).
+@deterministic
+pub fn NavPhysics.step_at<G: Ground>(mut p: NavPhysics, terrain: G, _water_y: f32, _tick: u32) {
+    let dt = SIM_DT
+    // 1. Advance non-character kinematic/dynamic velocities & targets, recording per-body deltas for carry
+    let deltas = pe_codec.SortedMap.new<[f32; 3]>()
+    let keys = p.entries.keys_cloned()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(old) = p.entries.get_view(id) else { continue }
+        if !old.pose.enabled || old.pending_move is .Some(_) { continue }
+        let e = old.clone_entry()
+        if e.pending_target is .Some((tpos, trot)) {
+            let d = [
+                tpos[0u64] - e.pose.translation[0u64],
+                tpos[1u64] - e.pose.translation[1u64],
+                tpos[2u64] - e.pose.translation[2u64],
+            ]
+            e.pose.velocity = [d[0u64] * SIM_HZ, d[1u64] * SIM_HZ, d[2u64] * SIM_HZ]
+            e.pose.translation = tpos
+            e.pose.rotation = trot
+            e.pending_target = .None
+            let _ = deltas.insert(id.clone(), d)
+            let _ = p.entries.insert(id.clone(), move e)
+        } else {
+            let v = e.pose.velocity
+            if v[0u64] != 0.0f32 || v[1u64] != 0.0f32 || v[2u64] != 0.0f32 {
+                let d = [v[0u64] * dt, v[1u64] * dt, v[2u64] * dt]
+                e.pose.translation = [
+                    e.pose.translation[0u64] + d[0u64],
+                    e.pose.translation[1u64] + d[1u64],
+                    e.pose.translation[2u64] + d[2u64],
+                ]
+                let _ = deltas.insert(id.clone(), d)
+                let _ = p.entries.insert(id.clone(), move e)
+            }
+        }
+    }
+    // 2. Execute pending MoveAndSlide intents against updated world
+    let tree = p.tree_of_all()
+    let idx = p.among(tree)
+    let walked = Vec.new<NavBodyEntry>()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(old) = p.entries.get_view(id) else { continue }
+        let .Some(mv) = old.pending_move else { continue }
+        let e = old.clone_entry()
+        e.pending_move = .None
+        let (rad, hh) = match e.body.shape {
+            .Capsule { radius, half_height } => (radius, half_height)
+            .Sphere { radius } => (radius, 0.0f32)
+            _ => (0.3f32, 0.6f32)
+        }
+        // Apply carry from previous support if grounded on moving platform
+        let total_mv = mv
+        if mv.carry && e.pose.grounded {
+            if e.pose.support is .Some(sup) {
+                if deltas.get_view(sup) is .Some(cd) {
+                    total_mv.displacement = [
+                        total_mv.displacement[0u64] + cd[0u64],
+                        total_mv.displacement[1u64] + cd[1u64],
+                        total_mv.displacement[2u64] + cd[2u64],
+                    ]
+                }
+            }
+        }
+        let (new_pos, res) = idx.move_and_slide(
+            terrain,
+            e.pose.translation,
+            rad,
+            hh,
+            NavQueryFilter {
+                terrain: e.body.terrain, sensors: false, ignore: (p.place_named(id) ?? NO_PLACE.to_u64()).to_u32()
+                limit: 8u64, layer: e.body.layer, mask: e.body.mask
+            },
+            total_mv,
+        )
+        e.pose.translation = new_pos
+        e.pose.grounded = res.grounded
+        e.pose.support = match res.support { .Some(s) => .Some(s.clone()), .None => .None }
+        e.pose.velocity = [
+            res.displacement[0u64] * SIM_HZ,
+            res.displacement[1u64] * SIM_HZ,
+            res.displacement[2u64] * SIM_HZ,
+        ]
+        e.pose.movement = .Some(move res)
+        walked.push(move e)
+    }
+    for e in move walked { let _ = p.entries.insert(e.id.clone(), move e) }
+}

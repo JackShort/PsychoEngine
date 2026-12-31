@@ -1,0 +1,630 @@
+/// The shaders that sort and resolve the live visibility picture.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Live Visibility-Buffer Material-Binned Shaders (Reads `ModelVisibility` Directly
+// + Optional WGSL Subgroups + Optional Hardware `binding_array` Bindless Textures!)
+// ---------------------------------------------------------------------------
+
+/// Live Pass 1A (`vis_bin_count_live`) & Pass 1C (`vis_bin_scatter_live`) reading real
+/// `ModelVisibility` (`vis_gbuf0`) directly with zero CPU per-pixel uploads and 8B compacted worklist.
+pub fn vis_bin_classify_live_wgsl(subgroups: bool) -> str {
+    let ext = if subgroups { "enable subgroups;\n" } else { "" }
+    let header = """
+struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct SubstrateSlab {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    info: vec4<u32>,
+}
+
+struct SubstrateMaterial {
+    header: vec4<u32>,
+    inst_ops: array<vec4<u32>, 16>,
+    inst_params: array<vec4<f32>, 16>,
+    slabs: array<SubstrateSlab, 8>,
+}
+
+struct VisBinPackedItem {
+    xy_packed: u32,
+    mat_inst: u32,
+}
+
+@group(0) @binding(0) var<uniform> cfg: VisBinConfig;
+@group(0) @binding(1) var vis_gbuf0: texture_2d<u32>;
+@group(0) @binding(2) var vis_gbuf1: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read> materials: array<SubstrateMaterial>;
+@group(0) @binding(4) var<storage, read> inst_mat_map: array<u32>;
+@group(0) @binding(5) var<storage, read_write> bin_state: array<atomic<u32>, 24>;
+@group(0) @binding(6) var<storage, read_write> worklist: array<VisBinPackedItem>;
+@group(0) @binding(7) var hdr_live_out: texture_storage_2d<rgba16float, write>;
+
+var<workgroup> wg_cnt: array<atomic<u32>, 8>;
+var<workgroup> wg_base: array<u32, 8>;
+
+fn vis_live_mat_slot(inst_idx: u32) -> u32 {
+    let mat_cap = max(cfg.dims.w, 1u);
+    let map_len = arrayLength(&inst_mat_map);
+    if ((map_len > 0u) && (inst_idx < map_len)) {
+        let mapped = inst_mat_map[inst_idx];
+        if (mapped != 0xffffffffu) {
+            return min(mapped, mat_cap - 1u);
+        }
+    }
+    return inst_idx % mat_cap;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_bin_count_live(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx < 8u) {
+        atomicStore(&wg_cnt[lidx], 0u);
+    }
+    workgroupBarrier();
+
+    let px = gid.x;
+    let py = gid.y;
+    var bin: u32 = 7u;
+    var is_vis: bool = false;
+    if ((px < cfg.dims.x) && (py < cfg.dims.y)) {
+        let g0 = textureLoad(vis_gbuf0, vec2<i32>(i32(px), i32(py)), 0);
+        if (g0.x != 0u) {
+            let inst = g0.y & 0x7fffffu;
+            let mslot = vis_live_mat_slot(inst);
+            let mhdr = materials[mslot].header;
+            var b_raw = min(mhdr.x, 6u);
+            if ((b_raw != 0u) && (b_raw != 4u) && (b_raw != 6u) && (mhdr.y > 3u)) {
+                b_raw = 4u;
+            }
+            bin = b_raw;
+            is_vis = true;
+        } else {
+            textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        }
+    }
+"""
+    let count_reduce = if subgroups {
+        """
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let match_b = select(0u, 1u, is_vis && (bin == b));
+        let sg_total = subgroupAdd(match_b);
+        if (subgroupElect() && (sg_total > 0u)) {
+            atomicAdd(&wg_cnt[b], sg_total);
+        }
+    }
+"""
+    } else {
+        """
+    if (is_vis) {
+        atomicAdd(&wg_cnt[bin], 1u);
+    }
+"""
+    }
+    let mid = """
+    workgroupBarrier();
+    if (lidx < 7u) {
+        let c = atomicLoad(&wg_cnt[lidx]);
+        if (c > 0u) {
+            atomicAdd(&bin_state[lidx], c);
+        }
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_bin_scatter_live(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx < 8u) {
+        atomicStore(&wg_cnt[lidx], 0u);
+        wg_base[lidx] = 0u;
+    }
+    workgroupBarrier();
+
+    let px = gid.x;
+    let py = gid.y;
+    var bin: u32 = 7u;
+    var mslot: u32 = 0u;
+    var inst: u32 = 0u;
+    var is_vis: bool = false;
+    if ((px < cfg.dims.x) && (py < cfg.dims.y)) {
+        let g0 = textureLoad(vis_gbuf0, vec2<i32>(i32(px), i32(py)), 0);
+        if (g0.x != 0u) {
+            inst = g0.y & 0x7fffffu;
+            mslot = vis_live_mat_slot(inst);
+            let mhdr = materials[mslot].header;
+            var b_raw = min(mhdr.x, 6u);
+            if ((b_raw != 0u) && (b_raw != 4u) && (b_raw != 6u) && (mhdr.y > 3u)) {
+                b_raw = 4u;
+            }
+            bin = b_raw;
+            is_vis = true;
+        }
+    }
+
+    var local_slot: u32 = 0u;
+"""
+    let scatter_reduce = if subgroups {
+        """
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let match_b = select(0u, 1u, is_vis && (bin == b));
+        let sg_total = subgroupAdd(match_b);
+        let sg_off = subgroupExclusiveAdd(match_b);
+        var sg_base: u32 = 0u;
+        if (subgroupElect()) {
+            if (sg_total > 0u) {
+                sg_base = atomicAdd(&wg_cnt[b], sg_total);
+            }
+        }
+        let base_b = subgroupBroadcastFirst(sg_base);
+        if (is_vis && (bin == b)) {
+            local_slot = base_b + sg_off;
+        }
+    }
+"""
+    } else {
+        """
+    if (is_vis) {
+        local_slot = atomicAdd(&wg_cnt[bin], 1u);
+    }
+"""
+    }
+    let tail = """
+    workgroupBarrier();
+    if (lidx < 7u) {
+        let c = atomicLoad(&wg_cnt[lidx]);
+        if (c > 0u) {
+            wg_base[lidx] = atomicLoad(&bin_state[8u + lidx]) + atomicAdd(&bin_state[16u + lidx], c);
+        }
+    }
+    workgroupBarrier();
+
+    if (is_vis) {
+        let gslot = wg_base[bin] + local_slot;
+        if (gslot < arrayLength(&worklist)) {
+            let xy_p = (px & 0xffffu) | ((py & 0xffffu) << 16u);
+            let mi_p = (mslot & 0xffffu) | ((inst & 0xffffu) << 16u);
+            worklist[gslot] = VisBinPackedItem(xy_p, mi_p);
+        }
+    }
+}
+"""
+    "${ext}${header}${count_reduce}${mid}${scatter_reduce}${tail}"
+}
+
+/// Live Pass 1B (`vis_bin_build_prefix_indirect`): computes exact exclusive prefix offsets into
+/// `bin_state[8..15]` and writes `DispatchIndirectArgs(ceil(count/64), 1, 1)` (0 for empty bins).
+pub fn vis_bin_build_prefix_indirect_wgsl() -> str {
+    """
+struct VisBinIndirectArgs {
+    dispatch_x: u32,
+    dispatch_y: u32,
+    dispatch_z: u32,
+    pixel_count: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> bin_state: array<atomic<u32>, 24>;
+@group(0) @binding(1) var<storage, read_write> indirect_args: array<VisBinIndirectArgs, 8>;
+
+@compute @workgroup_size(1, 1, 1)
+fn vis_bin_build_prefix_indirect() {
+    var running: u32 = 0u;
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let cnt = atomicLoad(&bin_state[b]);
+        atomicStore(&bin_state[8u + b], running);
+        atomicStore(&bin_state[16u + b], 0u);
+        let wg_x = select(0u, (cnt + 63u) / 64u, cnt > 0u);
+        indirect_args[b] = VisBinIndirectArgs(wg_x, 1u, 1u, cnt);
+        running = running + cnt;
+    }
+    indirect_args[7u] = VisBinIndirectArgs(0u, 1u, 1u, 0u);
+}
+"""
+}
+
+/// Live Pass 2 (`vis_resolve_live_bin_*`): reads real `ModelVisibility` (`vis_gbuf0`, `vis_gbuf1`),
+/// reconstructs surface frame from `Frame` uniform (`@group(1) @binding(0)`), optionally samples
+/// real hardware `binding_array<texture_2d<f32>, N>` (`@group(2)` when `bindless_slots > 0`),
+/// evaluates ONLY that bin's lean-VGPR Substrate shader, and stores linear HDR `rgba16float`.
+pub fn vis_resolve_binned_live_wgsl(bindless_slots: u32) -> str {
+    let bindless_decl = if bindless_slots > 0u32 {
+        """
+@group(2) @binding(0) var bindless_texs: binding_array<texture_2d<f32>, ${bindless_slots}>;
+@group(2) @binding(${bindless_slots}) var bindless_samp: sampler;
+
+fn vis_live_sample_bindless(tex_slot_plus1: u32, uv: vec2<f32>) -> vec3<f32> {
+    if (tex_slot_plus1 == 0u) { return vec3<f32>(1.0); }
+    let tid = (tex_slot_plus1 - 1u) % ${bindless_slots}u;
+    let c = textureSampleLevel(bindless_texs[tid], bindless_samp, uv, 0.0);
+    return c.rgb;
+}
+"""
+    } else {
+        """
+fn vis_live_sample_bindless(tex_slot_plus1: u32, uv: vec2<f32>) -> vec3<f32> {
+    return vec3<f32>(1.0);
+}
+"""
+    }
+    let tail = """
+struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct VisBinPackedItem {
+    xy_packed: u32,
+    mat_inst: u32,
+}
+
+// Exact 432-byte prefix of `global.wgsl::Frame` (`PluginFrame` @binding(0)).
+struct VisFramePrefix {
+    clip: mat4x4<f32>,
+    previous: mat4x4<f32>,
+    inv_clip: mat4x4<f32>,
+    sun_near: mat4x4<f32>,
+    sun_far: mat4x4<f32>,
+    eye: vec4<f32>,
+    view_target: vec4<f32>,
+    sun: vec4<f32>,
+    weather: vec4<f32>,
+    grade: vec4<f32>,
+    screen: vec4<f32>,
+    lens: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> cfg: VisBinConfig;
+@group(0) @binding(1) var vis_gbuf0: texture_2d<u32>;
+@group(0) @binding(2) var vis_gbuf1: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read> materials: array<SubstrateMaterial>;
+@group(0) @binding(4) var<storage, read> inst_mat_map: array<u32>;
+@group(0) @binding(5) var<storage, read_write> bin_state: array<atomic<u32>, 24>;
+@group(0) @binding(6) var<storage, read_write> worklist: array<VisBinPackedItem>;
+@group(0) @binding(7) var hdr_live_out: texture_storage_2d<rgba16float, write>;
+
+@group(1) @binding(0) var<uniform> f_live: VisFramePrefix;
+${bindless_decl}
+
+fn vis_live_oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var v = vec3<f32>(e.x, e.y, (1.0 - abs(e.x)) - abs(e.y));
+    if (v.z < 0.0) {
+        let sx = select(-1.0, 1.0, v.x >= 0.0);
+        let sy = select(-1.0, 1.0, v.y >= 0.0);
+        v = vec3<f32>((1.0 - abs(v.y)) * sx, (1.0 - abs(v.x)) * sy, v.z);
+    }
+    return normalize(v + vec3<f32>(0.0, 1e-20, 0.0));
+}
+
+struct VisLiveUnpacked {
+    inp: SubstrateEvalIn,
+    vcol: vec3<f32>,
+}
+
+fn vis_live_unpack(px: u32, py: u32) -> VisLiveUnpacked {
+    let coord = vec2<i32>(i32(px), i32(py));
+    let g0 = textureLoad(vis_gbuf0, coord, 0);
+    let g1 = textureLoad(vis_gbuf1, coord, 0);
+    let z = bitcast<f32>(g0.x);
+    let uv = vec2<f32>(bitcast<f32>(g0.z), bitcast<f32>(g0.w));
+    let n = vis_live_oct_decode(unpack2x16snorm(g1.x));
+    let vcol_s = unpack4x8unorm(g1.z);
+    let vcol = vcol_s.rgb * vcol_s.rgb;
+    var tan_v = unpack4x8snorm(g1.w).xyz;
+    if (((g0.y & 0x80000000u) == 0u) || (dot(tan_v, tan_v) < 1e-5)) {
+        let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+        tan_v = normalize(cross(up_ref, n) + vec3<f32>(1e-12, 0.0, 0.0));
+    }
+
+    let dim_f = vec2<f32>(f32(max(cfg.dims.x, 1u)), f32(max(cfg.dims.y, 1u)));
+    let screen_uv = (vec2<f32>(f32(px), f32(py)) + vec2<f32>(0.5)) / dim_f;
+    let ndc = vec2<f32>((screen_uv.x * 2.0) - 1.0, 1.0 - (screen_uv.y * 2.0));
+    let wp_h = f_live.inv_clip * vec4<f32>(ndc, z, 1.0);
+    let wp = wp_h.xyz / max(abs(wp_h.w), 1e-5);
+
+    let flags_u = bitcast<u32>(cfg.cam_pos_flags.w);
+    let use_frame = (flags_u & 1u) != 0u;
+    let eye_pos = select(cfg.cam_pos_flags.xyz, f_live.eye.xyz, use_frame && (dot(f_live.screen.xy, f_live.screen.xy) > 1.0));
+    let to_cam = eye_pos - wp;
+    let v_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(to_cam), length(to_cam) > 1e-5);
+
+    let has_frame_sun = use_frame && (f_live.sun.w > 0.0) && (dot(f_live.sun.xyz, f_live.sun.xyz) > 0.25);
+    let l_dir = normalize(select(cfg.light_dir_intensity.xyz, f_live.sun.xyz, has_frame_sun));
+    let l_int = select(cfg.light_dir_intensity.w, f_live.sun.w, has_frame_sun);
+    let l_rad = cfg.light_color_amb.xyz * l_int;
+    let a_rad = vec3<f32>(cfg.light_color_amb.w);
+    return VisLiveUnpacked(
+        SubstrateEvalIn(n, tan_v, v_dir, l_dir, l_rad, a_rad, uv),
+        vcol,
+    );
+}
+
+fn vis_live_load_slab(mslot: u32, slab_idx: u32, uv: vec2<f32>, vcol: vec3<f32>) -> SubstrateSlab {
+    var sl = materials[mslot].slabs[min(slab_idx, 7u)];
+    if (slab_idx == 0u) {
+        let tex_rgb = vis_live_sample_bindless(sl.info.z, uv);
+        let mod_rgb = tex_rgb * vcol;
+        sl.a = vec4<f32>(sl.a.xyz * mod_rgb, sl.a.w);
+    }
+    return sl;
+}
+
+fn vis_live_eval_leaf_aniso(mslot: u32, slab_idx: u32, inp: SubstrateEvalIn, vcol: vec3<f32>) -> SubstrateEvalOut {
+    let sl = vis_live_load_slab(mslot, slab_idx, inp.uv, vcol);
+    if (sl.info.x == 1u) { return sub_eval_clear_coat(sl, inp); }
+    return sub_eval_standard(sl, inp, true);
+}
+
+fn vis_live_eval_leaf_sss(mslot: u32, slab_idx: u32, inp: SubstrateEvalIn, vcol: vec3<f32>) -> SubstrateEvalOut {
+    let sl = vis_live_load_slab(mslot, slab_idx, inp.uv, vcol);
+    if (sl.info.x == 3u) { return sub_eval_subsurface(sl, inp); }
+    return sub_eval_standard(sl, inp, false);
+}
+
+fn vis_live_eval_leaf_tf_fuzz(mslot: u32, slab_idx: u32, inp: SubstrateEvalIn, vcol: vec3<f32>) -> SubstrateEvalOut {
+    let sl = vis_live_load_slab(mslot, slab_idx, inp.uv, vcol);
+    if (sl.info.x == 4u) { return sub_eval_thin_film(sl, inp); }
+    if (sl.info.x == 2u) { return sub_eval_fuzz(sl, inp); }
+    return sub_eval_standard(sl, inp, false);
+}
+
+fn vis_live_eval_leaf_hair_eye(mslot: u32, slab_idx: u32, inp: SubstrateEvalIn, vcol: vec3<f32>) -> SubstrateEvalOut {
+    let sl = vis_live_load_slab(mslot, slab_idx, inp.uv, vcol);
+    if (sl.info.x == 6u) { return sub_eval_hair(sl, inp); }
+    if (sl.info.x == 7u) { return sub_eval_eye(sl, inp); }
+    return sub_eval_standard(sl, inp, true);
+}
+
+fn vis_live_eval_leaf_any(mslot: u32, slab_idx: u32, inp: SubstrateEvalIn, vcol: vec3<f32>) -> SubstrateEvalOut {
+    let sl = vis_live_load_slab(mslot, slab_idx, inp.uv, vcol);
+    switch (sl.info.x) {
+        case 0u: { return sub_eval_standard(sl, inp, true); }
+        case 1u: { return sub_eval_clear_coat(sl, inp); }
+        case 2u: { return sub_eval_fuzz(sl, inp); }
+        case 3u: { return sub_eval_subsurface(sl, inp); }
+        case 4u: { return sub_eval_thin_film(sl, inp); }
+        case 5u: { return sub_eval_translucent(sl, inp); }
+        case 6u: { return sub_eval_hair(sl, inp); }
+        case 7u: { return sub_eval_eye(sl, inp); }
+        case 8u: { return sub_eval_emissive(sl); }
+        default: { return SubstrateEvalOut(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0)); }
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_live_clear_hdr(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if ((gid.x < cfg.dims.x) && (gid.y < cfg.dims.y)) {
+        textureStore(hdr_live_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(0.0, 0.0, 0.0, 0.0));
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_simple_opaque(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[0u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[8u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    // Zero-spill fast path: loads ONLY 64B `slabs[0]` into registers (never copies 1040B SubstrateMaterial!)
+    let s0 = vis_live_load_slab(mslot, 0u, u.inp.uv, u.vcol);
+    let out = sub_eval_standard(s0, u.inp, false);
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(out.bsdf, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_aniso_coat(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[1u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[9u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let inst_count = min(materials[mslot].header.y, 3u);
+    var rad = vec3<f32>(0.0);
+    if (inst_count == 1u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let r0 = vis_live_eval_leaf_aniso(mslot, op0.y, u.inp, u.vcol);
+        rad = r0.bsdf + r0.emissive;
+    } else if (inst_count >= 2u) {
+        // 100% register-resident 2-slab DAG fast path (ZERO local arrays / ZERO stack spill on Apple Silicon!)
+        let op0 = materials[mslot].inst_ops[0u];
+        let op1 = materials[mslot].inst_ops[1u];
+        let op2 = materials[mslot].inst_ops[min(inst_count - 1u, 2u)];
+        let r0 = vis_live_eval_leaf_aniso(mslot, op0.y, u.inp, u.vcol);
+        let r1 = vis_live_eval_leaf_aniso(mslot, op1.y, u.inp, u.vcol);
+        let ndv = clamp(dot(normalize(u.inp.n), normalize(u.inp.v)), 0.001, 1.0);
+        let a0 = op2.y == 0u;
+        let b0 = op2.z == 0u;
+        let ba = select(r1.bsdf, r0.bsdf, a0); let ea = select(r1.emissive, r0.emissive, a0); let ra = select(r1.refl, r0.refl, a0);
+        let bx = select(r1.bsdf, r0.bsdf, b0); let ex = select(r1.emissive, r0.emissive, b0); let rx = select(r1.refl, r0.refl, b0);
+        let rc = sub_combine_op(op2.x, materials[mslot].inst_params[min(inst_count - 1u, 2u)], ba, ea, ra, bx, ex, rx, ndv);
+        rad = rc.bsdf + rc.emissive;
+    }
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_subsurface(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[2u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[10u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let inst_count = min(materials[mslot].header.y, 3u);
+    var rad = vec3<f32>(0.0);
+    if (inst_count == 1u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let r0 = vis_live_eval_leaf_sss(mslot, op0.y, u.inp, u.vcol);
+        rad = r0.bsdf + r0.emissive;
+    } else if (inst_count >= 2u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let op1 = materials[mslot].inst_ops[1u];
+        let op2 = materials[mslot].inst_ops[min(inst_count - 1u, 2u)];
+        let r0 = vis_live_eval_leaf_sss(mslot, op0.y, u.inp, u.vcol);
+        let r1 = vis_live_eval_leaf_sss(mslot, op1.y, u.inp, u.vcol);
+        let ndv = clamp(dot(normalize(u.inp.n), normalize(u.inp.v)), 0.001, 1.0);
+        let a0 = op2.y == 0u;
+        let b0 = op2.z == 0u;
+        let ba = select(r1.bsdf, r0.bsdf, a0); let ea = select(r1.emissive, r0.emissive, a0); let ra = select(r1.refl, r0.refl, a0);
+        let bx = select(r1.bsdf, r0.bsdf, b0); let ex = select(r1.emissive, r0.emissive, b0); let rx = select(r1.refl, r0.refl, b0);
+        let rc = sub_combine_op(op2.x, materials[mslot].inst_params[min(inst_count - 1u, 2u)], ba, ea, ra, bx, ex, rx, ndv);
+        rad = rc.bsdf + rc.emissive;
+    }
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_thin_film_fuzz(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[3u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[11u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let inst_count = min(materials[mslot].header.y, 3u);
+    var rad = vec3<f32>(0.0);
+    if (inst_count == 1u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let r0 = vis_live_eval_leaf_tf_fuzz(mslot, op0.y, u.inp, u.vcol);
+        rad = r0.bsdf + r0.emissive;
+    } else if (inst_count >= 2u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let op1 = materials[mslot].inst_ops[1u];
+        let op2 = materials[mslot].inst_ops[min(inst_count - 1u, 2u)];
+        let r0 = vis_live_eval_leaf_tf_fuzz(mslot, op0.y, u.inp, u.vcol);
+        let r1 = vis_live_eval_leaf_tf_fuzz(mslot, op1.y, u.inp, u.vcol);
+        let ndv = clamp(dot(normalize(u.inp.n), normalize(u.inp.v)), 0.001, 1.0);
+        let a0 = op2.y == 0u;
+        let b0 = op2.z == 0u;
+        let ba = select(r1.bsdf, r0.bsdf, a0); let ea = select(r1.emissive, r0.emissive, a0); let ra = select(r1.refl, r0.refl, a0);
+        let bx = select(r1.bsdf, r0.bsdf, b0); let ex = select(r1.emissive, r0.emissive, b0); let rx = select(r1.refl, r0.refl, b0);
+        let rc = sub_combine_op(op2.x, materials[mslot].inst_params[min(inst_count - 1u, 2u)], ba, ea, ra, bx, ex, rx, ndv);
+        rad = rc.bsdf + rc.emissive;
+    }
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_multi_layer_complex(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[4u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[12u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let hdr = materials[mslot].header;
+    let inst_count = min(hdr.y, 16u);
+    var rad = vec3<f32>(0.0);
+    if (inst_count > 0u) {
+        let ndv = clamp(dot(normalize(u.inp.n), normalize(u.inp.v)), 0.001, 1.0);
+        var rb: array<vec3<f32>, 16>;
+        var re: array<vec3<f32>, 16>;
+        var rr: array<vec3<f32>, 16>;
+        for (var pc: u32 = 0u; pc < inst_count; pc = pc + 1u) {
+            let op = materials[mslot].inst_ops[pc];
+            if (op.x == SUB_OP_LEAF) {
+                let r = vis_live_eval_leaf_any(mslot, op.y, u.inp, u.vcol);
+                rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+            } else {
+                let ra = min(op.y, 15u); let rx = min(op.z, 15u);
+                let r = sub_combine_op(op.x, materials[mslot].inst_params[pc], rb[ra], re[ra], rr[ra], rb[rx], re[rx], rr[rx], ndv);
+                rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+            }
+        }
+        let root = min(hdr.w & 255u, inst_count - 1u);
+        rad = rb[root] + re[root];
+    }
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_hair_eye(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[5u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[13u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let inst_count = min(materials[mslot].header.y, 3u);
+    var rad = vec3<f32>(0.0);
+    if (inst_count == 1u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let r0 = vis_live_eval_leaf_hair_eye(mslot, op0.y, u.inp, u.vcol);
+        rad = r0.bsdf + r0.emissive;
+    } else if (inst_count >= 2u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let op1 = materials[mslot].inst_ops[1u];
+        let op2 = materials[mslot].inst_ops[min(inst_count - 1u, 2u)];
+        let r0 = vis_live_eval_leaf_hair_eye(mslot, op0.y, u.inp, u.vcol);
+        let r1 = vis_live_eval_leaf_hair_eye(mslot, op1.y, u.inp, u.vcol);
+        let ndv = clamp(dot(normalize(u.inp.n), normalize(u.inp.v)), 0.001, 1.0);
+        let a0 = op2.y == 0u;
+        let b0 = op2.z == 0u;
+        let ba = select(r1.bsdf, r0.bsdf, a0); let ea = select(r1.emissive, r0.emissive, a0); let ra = select(r1.refl, r0.refl, a0);
+        let bx = select(r1.bsdf, r0.bsdf, b0); let ex = select(r1.emissive, r0.emissive, b0); let rx = select(r1.refl, r0.refl, b0);
+        let rc = sub_combine_op(op2.x, materials[mslot].inst_params[min(inst_count - 1u, 2u)], ba, ea, ra, bx, ex, rx, ndv);
+        rad = rc.bsdf + rc.emissive;
+    }
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_emissive_only(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[6u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[14u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let s0 = vis_live_load_slab(mslot, 0u, u.inp.uv, u.vcol);
+    let rad = max(s0.a.xyz, vec3<f32>(0.0));
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+"""
+    "${SUBSTRATE_EVAL_WGSL}\n${tail}"
+}
+
+/// Fullscreen compositor shader blending shaded HDR VisBuffer pixels (`hdr_live_out`) onto
+/// `canvas.color` (`FMT_RGBA16FLOAT`, `LOAD_KEEP`), discarding background pixels (`alpha <= 0.001`).
+pub fn vis_bin_composite_shader_wgsl() -> str {
+    """
+@group(0) @binding(0) var hdr_live_tex: texture_2d<f32>;
+
+struct VisCompVert {
+    @builtin(position) pos: vec4<f32>,
+}
+
+@vertex
+fn vis_bin_composite_vs(@builtin(vertex_index) vi: u32) -> VisCompVert {
+    let x = select(-1.0, 3.0, vi == 1u);
+    let y = select(-1.0, 3.0, vi == 2u);
+    return VisCompVert(vec4<f32>(x, y, 0.0, 1.0));
+}
+
+@fragment
+fn vis_bin_composite_fs(in: VisCompVert) -> @location(0) vec4<f32> {
+    let dims = textureDimensions(hdr_live_tex);
+    let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0, 0), vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1));
+    return textureLoad(hdr_live_tex, px, 0);
+}
+"""
+}

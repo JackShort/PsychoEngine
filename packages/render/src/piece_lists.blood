@@ -1,0 +1,519 @@
+/// Lists the pieces that are seen or cast shadows, and the patches of a mesh.
+namespace pe_render
+
+// #if pe-mesh-patches
+/// Only registered meshes come here. Emit after the ordinary actor pass,
+/// retaining the same pose requests, instance slots and caster machinery.
+fn ActorGroup.emit_patch_host(
+    mut g: ActorGroup, f: ListFrame, states: [ActorState], posed: [PosedPiece], model: DrawModel, mut host: PatchHost
+) {
+    let a = host.actor
+    if !f.excluded.is_empty() && target_hidden(f.excluded.view_of(), g.actors[a].tag) { return }
+    if g.actors[a].hidden { g.actors[a].parts[0u64].withdraw(); return }
+    if f.attribute_sun { g.lists.shadow_actor = g.index.to_u64() * ACTORS_PER_GROUP + a }
+    let stand = g.actors[a].stand(states)
+    if stand.state.billboard is .Some(b) && f.facing is .Some(facing) { facing.place_state(mut stand.state, b) }
+    let parent = g.actors[a].last_parent
+    let who = PieceOwner {
+        group: g.index, tag: g.actors[a].tag, driven: g.actors[a].wanders()
+        sort_offset: stand.state.sort_offset + g.actors[a].parts[0u64].sort_offset
+    }
+    let before = g.lists.stats.submitted
+    g.lists.show_patches(f, who, mut g.actors[a].parts[0u64], model, stand.state, parent, stand.driven, posed, mut host)
+    g.actors[a].audit_drawn = g.lists.stats.submitted - before
+    if g.lists.stats.submitted != before { g.lists.stats.visible += 1u32 }
+}
+
+priv fn ActorLists.show_patches(
+    mut l: ActorLists, f: ListFrame, who: PieceOwner, mut part: ActorPart, model: DrawModel,
+    state: view ActorState, parent: pe_math.Mat4, driven: bool, posed: [PosedPiece], mut host: PatchHost
+) {
+    let first = host.first
+    l.sizes.push((posed[first].part, .None))
+    if !part.stands(state) || posed[first].joints == 0u32 { part.withdraw(); return }
+    let fresh = f.reset || !part.drawn
+    let world = preview_placement(part.held, f.viewmodel_preview, parent, part.local)
+    if part.pieces.is_empty() { part.pieces = Vec.with_capacity<PieceState>(model.pieces.len()) }
+    while part.pieces.len() < model.pieces.len() { part.pieces.push(PieceState {}) }
+    part.stamped = false
+    let _ = part.measure(f, model, world, false, false, posed, .Some(first.to_u32()))
+    // A cleared section has a pose for history but no surface to project.
+    let (bounds, seen) = (PieceBounds {}, PieceBounds {})
+    for i in 0u64..model.pieces.len() {
+        if host.sections[i].draws.is_empty() { continue }
+        bounds.join(part.pieces[i].bounds)
+        seen.join(part.pieces[i].reach)
+    }
+    if bounds.lo.x > bounds.hi.x { part.withdraw(); return }
+    let projection = part.project(f, model, bounds, seen)
+    let now = l.choose(f, who, mut part, model, state, world, false, driven, projection)
+    l.sizes.push((posed[first].part, .Some(now.px)))
+    let skin_rows: Option<[[f32; 4]; 3]> = .None
+    let skin_prefix: Option<u64> = .None
+    for i in 0u64..model.pieces.len() {
+        let place = part.pieces[i].place
+        let old = if fresh { place } else { part.pieces[i].previous }
+        part.pieces[i].previous = place
+        if host.sections[i].draws.is_empty() || (i < 32u64 && now.sections & (1u32 << i.to_u32()) == 0u32) { continue }
+        let paint: view PiecePaint = part.paints[part.wears(i, model.pieces.len())]
+        let opacity = paint.fades(state.opacity)
+        if opacity <= 0.0f32 || paint.cutoff > 1.0f32 { continue }
+        let color = paint.tinted(state.tint)
+        let shade = paint.shade(color)
+        if now.compact { shade = std.f32.round(shade) }
+        let haze = part.shadow_only && paint.blend && paint.custom[0u64] != 0u32
+        let own: view PosedPiece = posed[first + i]
+        let slab = paint.slab
+        let sent = PieceSent {
+            hits: PieceHits {}, place, old, bounds: part.pieces[i].bounds, reach: part.pieces[i].reach
+            joints: own.joints, morph: slab
+        }
+        if shade > 0.0f32 { sent.hits = now.casts(f, sent.bounds, sent.reach, false, haze) }
+        sent.hits.visible = now.in_view(f, part, sent.reach)
+        if !sent.hits.any() { l.stats.culled += 1u32; continue }
+        let made = part.make(paint, f, who, now, model, i, state, 0u32, place, sent, opacity, color, shade, haze,
+            own.pose, sent.hits.near || sent.hits.sun != 0u32, place == world, (false, 0u8), mut skin_rows, mut skin_prefix)
+        let info = part.emit_info(i)
+        let (objects, placed) = (l.objects.len().to_u32(), l.placed.len().to_u32())
+        for j in 0u64..host.sections[i].draws.len() {
+            let row: MadePiece = made
+            row.start = host.sections[i].draws[j].first
+            row.count = host.sections[i].draws[j].count
+            let key = ShadowFold { value: made.stamp }
+            key.word(host.sections[i].epoch)
+            key.half_word(row.start)
+            key.half_word(row.count)
+            row.stamp = key.value
+            row.place = row.stamp
+            l.piece_fields(f, who, now, mut host.sections[i].draws[j].state, mut part.moved, info, model, i, row, sent)
+        }
+        // Every span of this piece shares one request and the same palette.
+        l.pose_asks.push(PoseAsk {
+            part: own.part, piece: i.to_u32(), skinned: true, shaped: false, detail: false, fresh, slab
+            objects: [objects, l.objects.len().to_u32() - objects], placed: [placed, l.placed.len().to_u32() - placed]
+        })
+    }
+    part.drawn = now.visible
+}
+// #endif pe-mesh-patches
+
+/// Puts a piece into every list that draws it.
+fn ActorLists.piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, now: view PartNow, mut part: ActorPart, model: DrawModel, i: u64, made: view MadePiece, sent: view PieceSent) {
+    let info = part.emit_info(i)
+    l.piece_fields(f, who, now, mut part.pieces[i], mut part.moved, info, model, i, made, sent)
+}
+
+fn ActorLists.piece_fields(mut l: ActorLists, f: ListFrame, who: PieceOwner, now: view PartNow, mut piece_state: PieceState, mut part_moved: u32, info: PartEmit, model: DrawModel, i: u64, made: view MadePiece, sent: view PieceSent) {
+    let (b, reach, hits) = (sent.bounds, sent.reach, sent.hits)
+    let center = b.center()
+    let away = center.distance_squared(now.eye)
+    l.has_wind = l.has_wind || made.wind
+    let wind_moving = made.wind && f.wind != 0.0f32
+    let bent = false
+    if made.wind && !outside_plants(f.plant_region, reach) {
+        for r in f.bends { if r.touches(reach.lo, reach.hi) { bent = true; break } }
+        if !bent {
+            for old in f.previous_plants {
+                let at = old.truncate()
+                if at.max(reach.lo).min(reach.hi).distance_squared(at) <= old.w { bent = true; break }
+            }
+        }
+    }
+    let skinned = model.pieces[i].skinned
+    let unpressed = made.wind && !skinned && sent.morph == 0u32 && !sent.simulated && sent.place == sent.old
+        && !bent && f.plant_region is .Some(_)
+    let bends = skinned && now.rigged
+    let moving = sent.place != sent.old || bends || (now.dynamic && now.broken) || sent.morph != 0u32 || sent.simulated || wind_moving || made.bulges
+    let glow = made.row.glow
+    let glows = glow[0u64] > 0.0f32 || glow[1u64] > 0.0f32 || glow[2u64] > 0.0f32
+    let live_glow = piece_state.glow.live(glow, made.row.uv, made.glow_map, moving, f.reset) && glows
+    let job = info.job
+    let slot = info.slot_base + i.to_u32()
+    if hits.visible {
+        if now.at == 0u64 && !f.audit && !info.held && !hits.near && hits.sun == 0u32 && !hits.haze
+            && !made.clear && !made.strand && made.family != 2u64 && made.family != 3u64 && job is .None
+        {
+            l.ordinary_slot(f, slot, b, reach, made, sorted_at(away, who.sort_offset), info.high, made.row)
+            let row_idx = l.objects.len() - 1u64
+            if unpressed { l.objects[row_idx].custom[2u64] |= ROW_NO_PRESS }
+            if live_glow { l.objects[row_idx].response[1u64] += ROW_LIVE_GLOW }
+            l.objects[row_idx].previous = if sent.place == sent.old { l.objects[row_idx].current } else { place_rows(sent.old) }
+            if skinned { l.stats.skinned += 1u32 }
+            return
+        }
+        let opacity = made.row.tint[3u64]
+        let eyes = f.eyes(info.held)
+        if !(made.texture is .None && made.emissive is .None) {
+            eyes.ask(now.at, mut l.asks, b, opacity, made.texture, made.emissive, made.clear)
+        }
+        // Relief and second layers are read where the colour map is.
+        if !(made.relief is .None) { eyes.ask(now.at, mut l.asks, b, opacity, made.relief, .None, made.clear) }
+        if !(made.second is .None) { eyes.ask(now.at, mut l.asks, b, opacity, made.second, .None, made.clear) }
+    }
+    let lit = f.lit && made.light != 0u32
+    let glass = made.family == 2u64 && info.refracts
+    let row_idx = l.objects.len()
+    let object = slot
+    l.objects.push(made.row)
+    l.object_slots.push(slot)
+    if unpressed { l.objects[row_idx].custom[2u64] |= ROW_NO_PRESS }
+    if live_glow { l.objects[row_idx].response[1u64] += ROW_LIVE_GLOW }
+    l.objects[row_idx].previous = if sent.place == sent.old { l.objects[row_idx].current } else { place_rows(sent.old) }
+    if lit { l.objects[row_idx].custom[3u64] = made.light }
+    if made.family == 2u64 && !glass { l.objects[row_idx].custom[2u64] |= ROW_STRAIGHT_GLASS }
+    // Tinted glass covers a share of the texels of a shadow map.
+    let caster = object
+    if made.shade < 1.0f32 && (hits.near || hits.sun != 0u32) {
+        let tinted_idx = l.objects.len()
+        caster = EPHEMERAL_BIT | group_number(who.group, tinted_idx)
+        l.objects.push(l.objects[row_idx])
+        l.object_slots.push(EPHEMERAL_SLOT)
+        l.objects[tinted_idx].tint[3u64] = l.objects[row_idx].tint[3u64] * made.shade
+    }
+    if hits.haze {
+        l.haze.push(ListedPiece { start: made.start, count: made.count, object: caster, master: l.objects[row_idx].custom[0u64] })
+        l.stats.haze += 1u32
+    }
+    if hits.visible {
+        l.seen_piece(f, who, now, info, model, i, made, sent, row_idx, object, away, glass, lit, job)
+    } else {
+        l.stats.culled += 1u32
+        // Its shadow is cut by the same posed bounds.
+        if skinned { if job is .Some(own) { l.placed.push(CutPlaced { job: own, joints: sent.joints }) } }
+    }
+    if hits.near || hits.sun != 0u32 { l.cast_piece(f, who, now, mut piece_state, mut part_moved, info, model, i, made, sent, caster, away, wind_moving, bent, bends, job) }
+}
+
+/// Of a piece in view.
+priv fn ActorLists.seen_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, now: view PartNow, info: PartEmit, model: DrawModel, i: u64, made: view MadePiece, sent: view PieceSent, row_idx: u64, object: u32, away: f32, glass: bool, lit: bool, job: Option<u32>) {
+    let (b, reach) = (sent.bounds, sent.reach)
+    let triangles = made.count / 3u32
+    let program = made.program.to_u64()
+    let first = model.pieces[i].parts[0u64].to_u64()
+    let parts = model.pieces[i].parts[1u64].to_u64() - first
+    let row_master = l.objects[row_idx].custom[0u64]
+    let row_flags = l.objects[row_idx].custom[2u64]
+    let is_solid_glass = solid_glass(l.objects[row_idx])
+    let item = ListedPiece {
+        start: made.start, count: made.count, distance: sorted_at(away, who.sort_offset), object
+        frosted: glass && made.roughness > 0.0f32, glass, program: made.program, masked: made.masked, deferred: made.deferred && !lit
+        master: row_master, unlit: row_flags & PROGRAM_UNLIT != 0u32
+        reach: if made.clear { reach.center().extend(reach.radius()) } else { pe_math.Vec4.zero() }
+        faces: is_solid_glass && parts == 1u64
+    }
+    l.stats.families[made.family] += 1u32
+    l.stats.submitted += 1u32
+    if info.high { l.stats.high += 1u32 }
+    if model.pieces[i].skinned { l.stats.skinned += 1u32 }
+    if made.strand {
+        l.stats.strand_parts += 1u32
+        l.stats.strand_triangles += triangles
+    }
+    if !info.held && made.family == 3u64 {
+        // The nearest the piece can be to the eye bounds how far its light spreads on the screen.
+        let nearest = b.center().distance(now.eye) - b.radius()
+        l.stats.flesh = pe_math.f32_max(l.stats.flesh, skin_reach(made.weight, now.view_px, pe_math.f32_max(nearest, 0.05f32)))
+    }
+    if made.clear {
+        l.stats.transparent += 1u32
+        l.stats.transparent_triangles += triangles
+        l.stats.triangles += triangles
+        let on_surface = !info.held && row_master != 0u32 && row_flags & PROGRAM_ON_SURFACE != 0u32
+        if on_surface { l.stats.surface_layers += 1u32 }
+        if info.held {
+            l.stats.hand_clear += 1u32
+            l.stats.hand_triangles += triangles
+        } else {
+            if glass { l.stats.refractive += 1u32 }
+            if item.frosted { l.stats.frosted += 1u32 }
+            if row_master != 0u32 && row_flags & PROGRAM_BENDS_SCENE != 0u32 { l.stats.bending += 1u32 }
+        }
+        // Glass of several parts draws them by themselves while they are large enough to be told apart.
+        let apart = made.family == 2u64 && parts > 1u64 && !info.high && row_master == 0u32 && !model.pieces[i].skinned
+            && sent.morph == 0u32 && !sent.simulated
+            && 2.0f32 * b.radius() * now.view_px / pe_math.f32_max(b.center().distance(now.eye) - b.radius(), 0.05f32) > GLASS_PART_PX * std.f32.sqrt(parts.to_f32())
+        if !apart {
+            if info.held { l.hand_clear.push(item) } else if on_surface { l.surface_layers.push(item) } else { l.clear_ones.push(item) }
+            return
+        }
+        let base_row = l.objects[row_idx]
+        for k in first..first + parts {
+            let (own, middle) = model.glass[k].row(base_row, made.flat, f.eyes(info.held))
+            let body = item
+            body.start = (model.base ?? 0u32) + model.glass[k].first
+            body.count = model.glass[k].count
+            body.distance = sorted_at(middle.distance_squared(now.eye), who.sort_offset)
+            let body_idx = l.objects.len()
+            body.object = EPHEMERAL_BIT | group_number(who.group, body_idx)
+            body.faces = solid_glass(own)
+            l.objects.push(own)
+            l.object_slots.push(EPHEMERAL_SLOT)
+            if info.held { l.hand_clear.push(body) } else if on_surface { l.surface_layers.push(body) } else { l.clear_ones.push(body) }
+        }
+        return
+    }
+    l.stats.programs[program] += 1u32
+    if !info.held && !made.bulges {
+        if job is .Some(own) {
+            let master = row_master
+            let cut = CutPlaced {
+                job: own, row: .Some(object), program: made.program, master, place: sent.place, joints: sent.joints
+                plain: master == 0u32 && program == 0u64 && !made.masked && sent.morph == 0u32 && !sent.simulated && !made.wind
+                foliage: made.foliage, wind: made.wind
+            }
+            if master == 0u32 {
+                l.stats.cut_programs[program] += 1u32
+            } else {
+                l.stats.custom_cuts += 1u32
+                cut.masked = made.masked
+                cut.deferred = made.deferred
+                note_range(mut l.ranges, MasterRange { master, program: made.program, masked: made.masked, deferred: made.deferred, cuts: true })
+            }
+            l.placed.push(cut)
+            return
+        }
+    }
+    l.stats.opaque_triangles += triangles
+    l.stats.triangles += triangles
+    if info.held {
+        l.stats.hand_opaque += 1u32
+        l.stats.hand_triangles += triangles
+        l.hand_opaque.push(item)
+        return
+    }
+    item.boxed = l.boxes.len().to_u32()
+    l.opaque.push(item)
+    l.boxes.push(reach)
+}
+
+fn note_range(mut ranges: Vec<MasterRange>, r: MasterRange) {
+    for i in 0u64..ranges.len() { if ranges[i].alike(r) { return } }
+    ranges.push(r)
+}
+
+/// Record one retained placement in the same order for general pieces and
+/// the one-piece fast path. Placement and geometry have separate hashes.
+@inline(always)
+priv fn ActorLists.still_cast(mut l: ActorLists, k: u64, map: view OrthoFrustum, mixed: u64, place: u64, part: u32, center: pe_math.Vec3, half: pe_math.Vec3) {
+    l.sums.static_hashes[k] = l.sums.static_hashes[k].wrapping_add(mixed)
+    l.sums.static_places[k] = l.sums.static_places[k].wrapping_add(place)
+    l.sums.static_counts[k] += 1u32
+    if k >= 2u64 && k - 2u64 < CASCADE_DISTANT && map.calm {
+        l.stills[k - 2u64].push(SunStill {
+            place: place ^ part.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+            detail: (mixed & 0xffff_ffffu64).to_u32()
+            rect: map.rect(center, half.add(pe_math.Vec3.splat(SUN_PAD)))
+        })
+    }
+}
+
+/// Keep the built-in visual_cutout whenever a caster could discard a
+/// texel. A tint just below one still dithers. Glass can also multiply it
+/// by a separate shade value. Custom passes retain their material keys.
+@inline
+priv fn caster_coverage(made: view MadePiece, checked_alpha: bool) -> bool {
+    // When no vertex stream was supplied the painter uses coverage for
+    // the entire batch. Keep its original ordering in that case.
+    if !checked_alpha || made.shadow_master != 0u32 { return made.shadow_masked }
+    made.masked || made.clear || made.custom_masked || made.bulges ||
+        made.row.custom[0u64] != 0u32 || made.family == 2u64 || made.shade < 1.0f32 ||
+        made.row.tint[3u64] < 1.0f32
+}
+
+/// A caster whose shadow reads no texture, and one with a shadow program of its own that may read any.
+priv const NO_HOLES: u32 = std.u32.MAX
+priv const ANY_HOLES: u32 = std.u32.MAX - 1u32
+
+/// The slot of the texture that decides where a caster lets light through. The same question as in
+/// `visual_cutout`: only a cutoff or a see-through surface asks its texture. A solid surface with a material
+/// of the game has the shadow of any other solid one.
+@inline
+priv fn hole_slot(made: view MadePiece) -> u32 {
+    if made.shadow_master != 0u32 || made.bulges || made.custom_masked { return ANY_HOLES }
+    if made.row.glow[3u64] == 0.0f32 && made.row.response[3u64] <= 0.5f32 { return NO_HOLES }
+    made.row.refs[2u64] & 0xffu32 | ((made.row.custom[2u64] >> PRIMARY_SLOT_HIGH) & 0xfu32) << 8u32
+}
+
+/// The fingerprint of a caster after the texture with its holes. A map that shows none of the casters of a
+/// texture stays as it is when that texture gets finer.
+@inline
+priv fn ListFrame.with_holes(f: ListFrame, stamp: u64, slot: u32) -> u64 {
+    if slot == NO_HOLES { return stamp }
+    let turn = if slot == ANY_HOLES { f.texture_turn } else if slot.to_u64() < f.texture_turns.len() { f.texture_turns[slot.to_u64()] } else { 0u32 }
+    if turn == 0u32 { return stamp }
+    let h = ShadowFold { value: stamp }
+    h.half_word(turn)
+    h.value
+}
+
+/// Takes over how often each texture changed.
+fn ListFrame.hear_textures(mut f: ListFrame, wear: TextureStore) {
+    if f.texture_turn == wear.turn && f.texture_turns.len() == wear.turns.len() { return }
+    f.texture_turn = wear.turn
+    f.texture_turns.clear()
+    f.texture_turns.append_copy(wear.turns)
+}
+
+/// CompactProp.of has excluded wind, displacement, rigging, custom masks
+/// and separate sections. A base mesh in a full-depth pass can share its
+/// submission and both shadow stamps across all the selected cascades.
+fn ActorLists.cast_settled(mut l: ActorLists, f: ListFrame, prop: view CompactProp, mask: u32, object: u32, away: f32) {
+    let center = prop.center
+    let half = prop.half
+    let item = ListedPiece {
+        start: prop.start, count: prop.count, distance: away, object
+        masked: prop.shadow_masked, master: prop.shadow_master
+        reach: center.extend(prop.radius), half
+    }
+    let mixed = if prop.holes == NO_HOLES { prop.sun_mixed } else { spread_word(std.num.max(f.with_holes(prop.stamp, prop.holes) ^ prop.own, 1u64)) }
+    let place = prop.sun_place
+    let remaining = mask
+    while remaining != 0u32 {
+        let k = std.u32.trailing_zeros(remaining).to_u64()
+        remaining &= remaining - 1u32
+        l.sun_static[k].push(item)
+        let map: view OrthoFrustum = f.sun_rows[k]
+        l.still_cast(k, map, mixed, place, 0u32, center, half)
+    }
+    l.masks.push([mask, 0u32])
+}
+
+/// Of a piece whose shadow some map sees.
+fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, now: view PartNow, mut piece_state: PieceState, mut part_moved: u32, info: PartEmit, model: DrawModel, i: u64, made: view MadePiece, sent: view PieceSent, object: u32, away: f32, wind_moving: bool, bent: bool, bends: bool, job: Option<u32>) {
+    let reach = sent.reach
+    let (center, half, radius) = (reach.center(), reach.half(), reach.radius())
+    let suns = f.sun is .Some(_)
+    // Shadow maps cut what the camera would cut.
+    let cut = job is .Some(_) && !made.bulges && !made.clear
+    let lamp_cut = cut && sent.hits.near && f.keyed && suns
+    let item = ListedPiece {
+        start: made.start, count: made.count, distance: away, object, masked: caster_coverage(made, model.checked_alpha), master: made.shadow_master
+        reach: center.extend(radius), half
+    }
+    let shape = f.with_holes(made.stamp, hole_slot(made))
+    // Of its shadow in the wind of this picture, and without that. Zero until asked for.
+    let (blown, still) = (0u64, 0u64)
+    if sent.hits.near {
+        if f.keyed {
+            // Lamps keep depth that only the wind has outdated.
+            still = f.bent_stamp(shape, reach, bent, false, made.bulges)
+            if !wind_moving { blown = still }
+            let turns = now.rigged || now.broken || sent.morph != 0u32 || sent.simulated || made.bulges
+            let caster = LampCaster {
+                center, half, stamp: still
+                sway: if wind_moving { (std.f32.to_bits(f.wind).to_u64() << 32u64) | std.f32.to_bits(f.wind_clock).to_u64() } else { 0u64 }
+                cut: lamp_cut
+                step: if now.rests { 0.0f32 } else if turns { POSED_STRIDE } else { travelled(sent.old, sent.place, radius) }
+            }
+            // What sways has turns of its own. An exposure of a film may not depend on earlier ones, and the
+            // pieces of a broken model move from the first moment on.
+            let moves = piece_state.stir.moves(still) || now.broken
+            if (turns || who.driven) && !wind_moving && !f.filming && moves {
+                radius = -radius
+                item.reach.w = radius
+                l.movers.push(caster)
+            } else {
+                l.keys.push(caster)
+            }
+        }
+        if !lamp_cut { l.shadow.push(item) }
+        if !suns {
+            l.stats.shadow += 1u32
+            l.stats.shadow_triangles += made.count / 3u32
+        }
+    }
+    let masks: [u32; 2] = [0u32; 2]
+    if sent.hits.sun != 0u32 {
+        if !f.sun_rows.is_empty() {
+            let maps: [OrthoFrustum] = f.sun_rows
+            // Without the wind.
+            let moves = now.dynamic || bends || sent.morph != 0u32 || sent.simulated || (bent && f.bends_moving) || made.custom_masked || made.bulges
+            // Tag and piece make sure that two alike cannot cancel out.
+            let own = ((who.tag.to_u64() << 32u64) | i).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+            // The kept depth of a cut follows the camera's detail.
+            let turn = if cut { f.turn.wrapping_mul(0xd6e8_feb8_6659_fd93u64) } else { 0u64 }
+            let place = 0u64
+            // A cluster cut, alpha-tested silhouette or vertex deformation
+            // must use the geometry and bindings chosen for this frame.
+            let can_reduce = info.high && !cut && !made.masked && !made.shadow_masked
+                && !made.bulges && !made.custom_masked && !sent.simulated && sent.morph == 0u32
+                && !made.clear && !made.foliage && !made.strand && !made.wind
+                && job is .None
+            for k in 0u64..SUN_CASCADES {
+                if sent.hits.sun & (1u32 << k.to_u32()) == 0u32 { continue }
+                let map: view OrthoFrustum = maps[k]
+                let sways = wind_moving && !map.calm
+                // A driver entering a held map with no tracked static
+                // drivers must be drawn until its next complete gather.
+                let tracked = who.driven && now.rigged
+                let dynamic = moves || sways || map.misses(now.moved) || (tracked && map.gather == .Movers)
+                if map.gather == .Movers && !dynamic { continue }
+                if wind_moving && !sways {
+                    if still == 0u64 { still = f.bent_stamp(shape, reach, bent, false, made.bulges) }
+                } else if blown == 0u64 {
+                    blown = f.bent_stamp(shape, reach, bent, sways, made.bulges)
+                }
+                let stamp = std.num.max((if wind_moving && !sways { still } else { blown }) ^ own ^ turn, 1u64)
+                let cascade_item = item
+                let coarse = false
+                if can_reduce && map.caster_texels_per_m > 0.0f32 {
+                    let shadow_px = now.diameter * map.caster_texels_per_m / caster_threshold(now.compact, f.model_bias)
+                    if sun_range(model, i, info.step, shadow_px, model.base, model.loaded, made.count) is .Some((r_start, r_count, reduced)) {
+                        coarse = reduced
+                        cascade_item.start = r_start
+                        cascade_item.count = r_count
+                        // Continue the same depth hash as the camera with the
+                        // submitted range. The placement key is unchanged.
+                        let h = ShadowFold { value: made.place }
+                        h.triangles(r_start, r_count, model.came[if reduced { 0u64 } else { 1u64 }])
+                        stamp = std.num.max(f.bent_stamp(h.value, reach, bent, false, false) ^ own, 1u64)
+                    }
+                }
+                if f.attribute_sun {
+                    let detail = if info.high && !coarse { 0u32 } else if cut { 3u32 } else if job is .Some(_) { 2u32 } else { 1u32 }
+                    let reasons = if dynamic { 0u32 } else { SHADOW_REASON_STILL }
+                    if dynamic {
+                        if bends { reasons |= SHADOW_REASON_SKINNED }
+                        if sent.simulated { reasons |= SHADOW_REASON_SIM }
+                        if model.rigged && !model.pieces[i].skinned { reasons |= SHADOW_REASON_MOVED }
+                        if (!now.rigged || model.fixed_nodes) && now.dynamic { reasons |= info.dynamic_reason }
+                        if sent.morph != 0u32 { reasons |= SHADOW_REASON_MORPH }
+                        if sways { reasons |= SHADOW_REASON_WIND }
+                        if bent && f.bends_moving { reasons |= SHADOW_REASON_BEND }
+                        if made.custom_masked || made.bulges { reasons |= SHADOW_REASON_CUSTOM }
+                        if reasons == 0u32 { reasons = 1024u32 }
+                    }
+                    l.shadow_sources.push(ShadowSubmission {
+                        cascade: k.to_u32(), model: info.model, detail, moving: dynamic
+                        instance: (l.shadow_actor << 32u64) | who.part.to_u64()
+                        draw: cascade_item.start.to_u64(), triangles: cascade_item.count / 3u32, bounds: reach
+                        reasons, tag: who.tag
+                    })
+                }
+                let mixed = spread_word(stamp)
+                if dynamic {
+                    if moves { part_moved = f.picture }
+                    if !cut { l.sun_moving[k].push(cascade_item) }
+                    l.sums.dynamic_hashes[k] = l.sums.dynamic_hashes[k].wrapping_add(mixed)
+                    l.sums.dynamic_counts[k] += 1u32
+                    if sways { l.sums.wind_hashes[k] = l.sums.wind_hashes[k].wrapping_add(mixed) }
+                    if !sways || moves { l.sums.non_wind_hashes[k] = l.sums.non_wind_hashes[k].wrapping_add(mixed) }
+                    masks[1u64] |= 1u32 << k.to_u32()
+                    continue
+                }
+                if tracked { l.sums.tracked_static[k] = true }
+                if !cut { l.sun_static[k].push(cascade_item) }
+                if place == 0u64 { place = spread_word(f.bent_stamp(made.place, reach, bent, false, made.bulges) ^ own) }
+                l.still_cast(k, map, mixed, place, who.part, center, half)
+                masks[0u64] |= 1u32 << k.to_u32()
+            }
+            if masks[0u64] != 0u32 || masks[1u64] != 0u32 { l.masks.push(masks) }
+        }
+    }
+    if cut && (lamp_cut || masks[0u64] != 0u32 || masks[1u64] != 0u32) {
+        l.cut_casters.push(CutCaster {
+            master: made.shadow_master, masked: made.shadow_masked, job: job ?? 0u32, object, place: sent.place, wind: made.wind
+            least: made.count, masks, lamps: lamp_cut, reach: center.extend(radius), half
+        })
+    }
+}

@@ -1,0 +1,530 @@
+/// The index of all bodies for queries, and the search in it.
+namespace world
+
+/// Which bodies are near what, for many questions between two ticks. It holds no view into the
+/// world, so it is handed the world again each time. The world must not change in between.
+pub struct QueryIndex {
+    /// Without them every body is looked at, which costs less for a single question.
+    trees: bool
+    /// Whether the world's own trees hold, which it keeps from tick to tick.
+    fixed_kept: bool
+    resting_kept: bool
+    /// Whether tree 0 walks `w.probe_fixed.view().bvh` translated through `probe_remap`.
+    probe_kept: bool
+    /// Generation of `w.probe_fixed` this index references (`0` when not a probe index).
+    pub probe_generation: u64
+    /// When the fixed tree is older, these static bodies have new bounds in `rest`.
+    /// Empty `.Some([])` if bodies only went away; `.None` when the fixed tree matches `w`.
+    pub changed: Option<Vec<str>>
+    /// Maps each `ProbeFixed.rows[row_idx]` to its live `w.entries` index or `NO_PROBE_ENTRY`.
+    probe_remap: Vec<u32>
+    fixed: QueryBvh
+    resting: QueryBvh
+    rest: QueryBvh
+    bodies: u64
+    plane: Option<Plane>
+}
+
+fn QueryIndex.none(w: Physics) -> QueryIndex {
+    QueryIndex {
+        trees: false, fixed_kept: false, resting_kept: false
+        probe_kept: false, probe_generation: 0u64, changed: .None, probe_remap: Vec.new<u32>()
+        fixed: QueryBvh.empty(), resting: QueryBvh.empty(), rest: QueryBvh.empty()
+        bodies: w.entries.len()
+        plane: w.config.plane
+    }
+}
+
+/// A short burst of current-pose queries needs the expensive shape bounds
+/// only once. If the fixed tree is stale, partitioning every body can be
+/// more expensive than scanning a single compact leaf for the whole burst.
+/// Use existing trees directly when available, and partition large worlds
+/// immediately. This index must not outlive the script's frozen scene.
+fn Physics.scene_index(w: Physics, mask: u32) -> QueryIndex {
+    if w.fixed_bvh_valid || w.len() > 2048u64 { return w.query_index() }
+    let x = QueryIndex.none(w)
+    x.trees = true
+    let items = Vec.with_capacity<QueryBvhItem>(w.entries.len())
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i].view()
+        if !e.pose.enabled || (e.body.view().layer & mask) == 0u32 { continue }
+        items.push(QueryBvhItem { bounds: e.bounds_in(w.config.plane), entry_idx: i.to_u32() })
+    }
+    if !items.is_empty() {
+        let bounds = items[0u64].bounds
+        for i in 1u64..items.len() { bounds = bounds.union_b(items[i].bounds) }
+        x.rest.nodes.push(QueryBvhNode { bounds, first: 0u32, right: 0u32, count: items.len().to_u32() })
+        x.rest.items = move items
+    }
+    x
+}
+
+/// Longer bursts amortize a full tree. Reuse the sampled bounds.
+fn QueryIndex.partition_scene(mut x: QueryIndex) {
+    if x.rest.nodes.len() != 1u64 || x.rest.items.len() < 32u64 { return }
+    let items = std.mem.replace(mut x.rest.items, Vec.new<QueryBvhItem>())
+    x.rest = QueryBvh.build(move items)
+}
+
+pub fn Physics.query_index(w: Physics) -> QueryIndex {
+    let bodies = w.entries.view_of()
+    let pl = w.config.plane
+    if !w.fixed_bvh_valid && w.probe_fixed.view().generation > 0u64 {
+        if w.probe_fixed.view().exact_remap(w) is .Some(remap) {
+            return QueryIndex {
+                trees: true, fixed_kept: false, resting_kept: w.resting_bvh_valid
+                probe_kept: true, probe_generation: w.probe_fixed.view().generation, changed: .None, probe_remap: move remap
+                fixed: QueryBvh.empty()
+                resting: if w.resting_bvh_valid { QueryBvh.empty() } else { build_resting_query_bvh(bodies, pl) }
+                rest: build_moving_query_bvh(bodies, pl, w.step_rate)
+                bodies: w.entries.len()
+                plane: pl
+            }
+        }
+    }
+    QueryIndex {
+        trees: true, fixed_kept: w.fixed_bvh_valid, resting_kept: w.resting_bvh_valid
+        probe_kept: false, probe_generation: 0u64, changed: .None, probe_remap: Vec.new<u32>()
+        fixed: if w.fixed_bvh_valid { QueryBvh.empty() } else { build_fixed_query_bvh(bodies, pl) }
+        resting: if w.resting_bvh_valid { QueryBvh.empty() } else { build_resting_query_bvh(bodies, pl) }
+        rest: build_moving_query_bvh(bodies, pl, w.step_rate)
+        bodies: w.entries.len()
+        plane: pl
+    }
+}
+
+/// Sound probes can follow a town losing a few walls every tick. Put
+/// replacements with the mobile bodies instead of rebuilding the town
+/// (`crates/world/src/physics/query_index.rs::Physics::probe_index`).
+pub fn Physics.probe_index(mut w: Physics) -> QueryIndex {
+    if w.probe_fixed.view().for_probes(w) is .Some(idx) {
+        return move idx
+    }
+    let pl = w.config.plane
+    let gen = w.probe_fixed.view().generation + 1u64
+    let rows = Vec.new<ProbeFixedRow>()
+    let fixed_items = Vec.new<QueryBvhItem>()
+    let remap = Vec.new<u32>()
+    let moving = Vec.new<QueryBvhItem>()
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i].view()
+        if !e.pose.enabled { continue }
+        let b = e.bounds_in(pl)
+        if e.body.view().kind is .Static {
+            let row_idx = rows.len().to_u32()
+            fixed_items.push(QueryBvhItem { bounds: b, entry_idx: row_idx })
+            remap.push(i.to_u32())
+            rows.push(ProbeFixedRow {
+                id: e.id.clone()
+                body_ref: BodyRef { index: e.index, generation: w.indices.view().generations[e.index.to_u64()] }
+                shape_version: w.shape_version(e.id)
+                layer: e.body.view().layer
+                mask: e.body.view().mask
+                group: e.body.view().group
+                body: e.body.clone()
+                translation: e.pose.translation
+                rotation: e.pose.rotation
+            })
+        } else {
+            moving.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
+        }
+    }
+    w.probe_fixed = std.Cow.new(ProbeFixed {
+        generation: gen
+        plane: pl
+        rows: move rows
+        bvh: QueryBvh.build(move fixed_items)
+    })
+    QueryIndex {
+        trees: true
+        fixed_kept: false
+        resting_kept: false
+        probe_kept: true
+        probe_generation: gen
+        changed: .None
+        probe_remap: move remap
+        fixed: QueryBvh.empty()
+        resting: QueryBvh.empty()
+        rest: QueryBvh.build(move moving)
+        bodies: w.entries.len()
+        plane: pl
+    }
+}
+
+/// Of the enabled bodies only those that `include` picks, for example what stands still. A filter
+/// still leaves out sensors and other layers.
+pub fn Physics.query_index_where(w: Physics, include: |BodyEntry| -> bool) -> QueryIndex {
+    let x = QueryIndex.none(w)
+    x.trees = true
+    x.rest = w.tree_of(false, include)
+    x
+}
+
+/// Every fixed body, and of the others what `include` picks. The tree over the fixed ones is that
+/// of the world, so in a town this costs far less than `query_index_where`.
+pub fn Physics.query_index_with(w: Physics, include: |BodyEntry| -> bool) -> QueryIndex {
+    let x = QueryIndex.none(w)
+    x.trees = true
+    x.fixed_kept = w.fixed_bvh_valid
+    if !w.fixed_bvh_valid { x.fixed = build_fixed_query_bvh(w.entries.view_of(), w.config.plane) }
+    x.rest = w.tree_of(true, include)
+    x
+}
+
+/// Of the enabled bodies those at `places`, and with `fixed` every fixed one too.
+fn Physics.query_index_of(w: Physics, places: [u32], fixed: bool) -> QueryIndex {
+    let x = QueryIndex.none(w)
+    let pl = w.config.plane
+    x.trees = true
+    if fixed {
+        x.fixed_kept = w.fixed_bvh_valid
+        if !w.fixed_bvh_valid { x.fixed = build_fixed_query_bvh(w.entries.view_of(), pl) }
+    }
+    let items = Vec.with_capacity<QueryBvhItem>(places.len())
+    for place in places {
+        let e = w.entries[place.to_u64()].view()
+        if !e.pose.enabled || (fixed && (e.body.view().kind is .Static) && (e.target is .None)) { continue }
+        items.push(QueryBvhItem { bounds: e.bounds_in(pl), entry_idx: place })
+    }
+    x.rest = QueryBvh.build(move items)
+    x
+}
+
+priv fn Physics.tree_of(w: Physics, no_static: bool, include: |BodyEntry| -> bool) -> QueryBvh {
+    let pl = w.config.plane
+    let items = Vec.new<QueryBvhItem>()
+    for i in 0u64..w.entries.len() {
+        if !w.entries[i].view().pose.enabled { continue }
+        if no_static && (w.entries[i].view().body.view().kind is .Static) && (w.entries[i].view().target is .None) { continue }
+        if !include(w.entries[i].view()) { continue }
+        items.push(QueryBvhItem { bounds: w.entries[i].view().bounds_in(pl), entry_idx: i.to_u32() })
+    }
+    QueryBvh.build(move items)
+}
+
+fn BodyEntry.bounds_in(e: BodyEntry, plane: Option<Plane>) -> Bounds {
+    let eb: view Body = e.body.view()
+    let ebt: view Built = e.built.view()
+    shape_bounds_in(eb.shape, ebt, vec3_d(e.pose.translation), quat_d(e.pose.rotation), plane)
+}
+
+fn BodyEntry.bounds(e: BodyEntry) -> Bounds {
+    e.bounds_in(.None)
+}
+
+/// Notices a world in which bodies came, left or rose since. A moved body it cannot notice.
+fn QueryIndex.check(x: QueryIndex, w: Physics) -> Result<(), str> {
+    let same = x.bodies == w.entries.len()
+        && x.plane == w.config.plane
+        && (!x.fixed_kept || w.fixed_bvh_valid)
+        && (!x.resting_kept || w.resting_bvh_valid)
+        && (!x.probe_kept || w.probe_fixed.view().generation == x.probe_generation)
+    if same { .Ok(()) } else { .Err("The world changed after its index for queries was made") }
+}
+
+/// The bodies whose boxes may meet a region, one after the other and each once. It asks for no memory.
+priv struct Near {
+    /// The next body of a world without trees
+    body: u64
+    tree: u64
+    walk: BvhWalk
+}
+
+fn Near.new() -> Near { Near { body: 0u64, tree: 0u64, walk: BvhWalk.new() } }
+
+fn QueryIndex.next_near_probe(x: QueryIndex, w: Physics, probe: QueryProbe, mut n: Near) -> Option<u64> {
+    if !x.trees {
+        if n.body >= w.entries.len() { return .None }
+        n.body += 1u64
+        return .Some(n.body - 1u64)
+    }
+    while n.tree < 3u64 {
+        if n.tree == 0u64 && x.probe_kept {
+            // A probe's fixed tree may predate removal, disablement, a change to mobile,
+            // or replacement under the same ID. Unchanged rows map straight to live indices.
+            while w.probe_fixed.view().bvh.next_near_probe(probe, mut n.walk) is .Some(row_idx) {
+                let live = x.probe_remap[row_idx]
+                if live != NO_PROBE_ENTRY { return .Some(live.to_u64()) }
+            }
+            n.tree += 1u64
+            n.walk = BvhWalk.new()
+            continue
+        }
+        let next = if n.tree == 0u64 {
+            if x.fixed_kept { w.fixed_bvh.view().next_near_probe(probe, mut n.walk) } else { x.fixed.next_near_probe(probe, mut n.walk) }
+        } else if n.tree == 1u64 {
+            if x.resting_kept { w.resting_bvh.view().next_near_probe(probe, mut n.walk) } else { x.resting.next_near_probe(probe, mut n.walk) }
+        } else {
+            x.rest.next_near_probe(probe, mut n.walk)
+        }
+        if next is .Some(_) { return next }
+        n.tree += 1u64
+        n.walk = BvhWalk.new()
+    }
+    .None
+}
+
+fn QueryIndex.next_near(x: QueryIndex, w: Physics, space: Bounds, mut n: Near) -> Option<u64> {
+    x.next_near_probe(w, QueryProbe.box_only(space), mut n)
+}
+
+/// Counts candidate bodies visited by box-only vs motion-pruned indexed traversal (for ray tests).
+fn QueryIndex.count_near_probe(x: QueryIndex, w: Physics, probe: QueryProbe) -> u64 {
+    let count = 0u64
+    let near = Near.new()
+    while x.next_near_probe(w, probe, mut near) is .Some(_) { count += 1u64 }
+    count
+}
+
+/// All that a question finds, in order.
+fn QueryIndex.find(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked) -> Vec<Found> {
+    let out = Vec.new<Found>()
+    let near = Near.new()
+    let probe = a.probe(x.plane)
+    while x.next_near_probe(w, probe, mut near) is .Some(i) {
+        if a.meets_indexed(w.entries[i].view(), i, x.trees) is .Some(f) { out.push(f) }
+    }
+    if a.meets_ground(w, terrain) is .Some(f) { out.push(f) }
+    let entries = w.entries.view_of()
+    pe_codec.sort_by_indexed(mut out, |m: Found, n: Found| -> Ordering {
+        if m.before(n, entries) { .Less } else if n.before(m, entries) { .Greater } else { .Equal }
+    })
+    out
+}
+
+/// The first one of what `find` finds.
+fn QueryIndex.first(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked) -> Option<Found> {
+    x.first_body(w, a, a.meets_ground(w, terrain))
+}
+
+/// The first body of a question, or `other` if nothing comes before that.
+fn QueryIndex.first_body(x: QueryIndex, w: Physics, a: Asked, other: Option<Found>) -> Option<Found> {
+    let best = other
+    let near = Near.new()
+    let probe = a.probe(x.plane)
+    while x.next_near_probe(w, probe, mut near) is .Some(i) {
+        if a.meets_indexed(w.entries[i].view(), i, x.trees) is .Some(f) {
+            let sooner = match best { .Some(old) => f.before(old, w.entries.view_of()), .None => true }
+            if sooner { best = .Some(f) }
+        }
+    }
+    best
+}
+
+priv fn PhysicsQuery.filter(x: PhysicsQuery) -> QueryFilter {
+    match x {
+        .Ray { filter, .. } => filter.clone_filter()
+        .Sweep { filter, .. } => filter.clone_filter()
+        .Overlap { filter, .. } => filter.clone_filter()
+    }
+}
+
+priv fn cmp_opt_str(a: Option<str>, b: Option<str>) -> Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal
+        (.None, .Some(_)) => .Less
+        (.Some(_), .None) => .Greater
+        (.Some(x), .Some(y)) => pe_codec.cmp_str_bytes(x, y)
+    }
+}
+
+priv fn cmp_hits(a: Hit, b: Hit) -> Ordering {
+    if a.distance != b.distance {
+        return if a.distance < b.distance { .Less } else { .Greater }
+    }
+    if a.penetration != b.penetration {
+        return if a.penetration > b.penetration { .Less } else { .Greater }
+    }
+    let id_ord = pe_codec.cmp_str_bytes(a.id, b.id)
+    if !(id_ord is .Equal) { return id_ord }
+    let reg_ord = cmp_opt_str(a.hit_region, b.hit_region)
+    if !(reg_ord is .Equal) { return reg_ord }
+    cmp_opt_str(a.bone, b.bone)
+}
+
+priv fn body_replaced_by_regions(id: str, w: Physics, regions: [ActorRegions]) -> bool {
+    for i in 0u64..regions.len() {
+        if regions[i].replace_body && regions[i].actor == id { return true }
+    }
+    for i in 0u64..w.config.hit_regions.len() {
+        if w.config.hit_regions[i].replace_body && w.config.hit_regions[i].actor == id { return true }
+    }
+    false
+}
+
+priv fn append_region_hits(a: Asked, filter: QueryFilter, regions: [ActorRegions], mut out: Vec<Hit>) {
+    if filter.layer == 0u32 { return }
+    for ai in 0u64..regions.len() {
+        let ar = regions[ai]
+        if filter.ignore is .Some(ign) { if ign == ar.actor { continue } }
+        for ri in 0u64..ar.regions.len() {
+            let reg = ar.regions[ri]
+            if (reg.layer & filter.mask) == 0u32 { continue }
+            let rp = vec3_d(reg.translation)
+            let rq = quat_d(reg.rotation)
+            let rbuilt = Built.of(reg.shape)
+            if !a.space.intersects(shape_bounds_in(reg.shape, rbuilt, rp, rq, a.plane)) { continue }
+            let cast = if a.length == 0.0 {
+                overlap_shape_at_in(a.shape, a.built.view(), a.p, a.q, reg.shape, rbuilt, rp, rq, a.keep, a.plane)
+            } else {
+                cast_shape_at_in(a.shape, a.built.view(), a.p, a.q, a.travel, reg.shape, rbuilt, rp, rq, a.keep, false, a.plane)
+            }
+            if cast is .Some(c) {
+                let on_b = c.contact.on_b()
+                out.push(Hit {
+                    id: ar.actor.clone()
+                    sensor: false
+                    point: arr_f32(on_b)
+                    normal: arr_f32(c.contact.n)
+                    distance: zero_f32((a.length * c.fraction).to_f32())
+                    fraction: zero_f32(c.fraction.to_f32())
+                    penetration: c.depth()
+                    surface: match reg.surface { .Some(s) => .Some(s.clone()), .None => .None }
+                    triangle: .None
+                    part: .None
+                    section: .None
+                    uv: .None
+                    hit_region: .Some(reg.name.clone())
+                    bone: .Some(reg.bone.clone())
+                })
+            }
+        }
+    }
+}
+
+priv fn QueryIndex.query_core(
+    x: QueryIndex, w: Physics, terrain: Terrain, query: PhysicsQuery,
+    subtick_alpha: Option<f64>,
+    has_prev: bool,
+    prev_map: pe_codec.SortedMap<([f32; 3], [f32; 4])>,
+    hit_regions: Option<[ActorRegions]>,
+) -> Result<Vec<Hit>, str> {
+    x.check(w)?
+    let a = query.check(w.config.plane)?
+    let filter = query.filter()
+    w.check_filter(filter)?
+    a.filter(w, filter)
+    let regions_active = filter.hit_regions && (hit_regions is .Some(_))
+    let use_subtick = match subtick_alpha {
+        .Some(al) => al < 1.0
+        .None => match filter.subtick { .Some(s) => s.to_f64() < 1.0, .None => false }
+    }
+    if !regions_active && !use_subtick {
+        // first and find use the same distance, penetration and id order.
+        // A single result never needs the full sorted intermediate list.
+        if filter.limit == 1u64 {
+            if x.first(w, terrain, a) is .Some(hit) {
+                return .Ok([hit.hit(w.entries.view_of(), terrain, w.config.terrain_surface)])
+            }
+            return .Ok([])
+        }
+        let found = x.find(w, terrain, a)
+        found.truncate(filter.limit)
+        let hits = Vec.with_capacity<Hit>(found.len())
+        for i in 0u64..found.len() { hits.push(found[i].hit(w.entries.view_of(), terrain, w.config.terrain_surface)) }
+        return .Ok(move hits)
+    }
+    let hits = Vec.new<Hit>()
+    let entries = w.entries.view_of()
+    let alpha = match subtick_alpha {
+        .Some(al) => al
+        .None => match filter.subtick { .Some(s) => s.to_f64(), .None => 1.0 }
+    }
+    if use_subtick {
+        for i in 0u64..entries.len() {
+            let e = entries[i].view()
+            if !e.pose.enabled || i == a.left_out[0u64] || i == a.left_out[1u64] { continue }
+            if (e.body.view().layer & a.mask) == 0u32 || (e.body.view().mask & a.layer) == 0u32 || (e.body.view().sensor && !a.sensors) { continue }
+            if regions_active {
+                if hit_regions is .Some(rs) {
+                    if body_replaced_by_regions(e.id, w, rs) { continue }
+                }
+            }
+            let prev: Option<([f32; 3], [f32; 4])> = if has_prev {
+                prev_map.get_cloned(e.id)
+            } else {
+                e.prev_pose
+            }
+            let (bp, bq) = e.stand_interpolated(alpha, prev)
+            let eb: view Body = e.body.view()
+            let ebt: view Built = e.built.view()
+            let abt: view Built = a.built.view()
+            if !a.space.intersects(shape_bounds_in(eb.shape, ebt, bp, bq, a.plane)) { continue }
+            let cast = if a.length == 0.0 {
+                overlap_shape_at_in(a.shape, abt, a.p, a.q, eb.shape, ebt, bp, bq, a.keep, a.plane)
+            } else {
+                cast_shape_at_in(a.shape, abt, a.p, a.q, a.travel, eb.shape, ebt, bp, bq, a.keep, false, a.plane)
+            }
+            if cast is .Some(c) {
+                hits.push(Found.new(i, c, a.length).hit_at(entries, terrain, w.config.terrain_surface, bp, bq))
+            }
+        }
+    } else {
+        let near = Near.new()
+        let probe = a.probe(x.plane)
+        while x.next_near_probe(w, probe, mut near) is .Some(i) {
+            let e = entries[i].view()
+            if regions_active {
+                if hit_regions is .Some(rs) {
+                    if body_replaced_by_regions(e.id, w, rs) { continue }
+                }
+            }
+            if a.meets_indexed(e, i, x.trees) is .Some(f) {
+                hits.push(f.hit(entries, terrain, w.config.terrain_surface))
+            }
+        }
+    }
+    if regions_active {
+        if hit_regions is .Some(rs) { append_region_hits(a, filter, rs, mut hits) }
+    }
+    if a.meets_ground(w, terrain) is .Some(f) {
+        hits.push(f.hit(entries, terrain, w.config.terrain_surface))
+    }
+    pe_codec.sort_by_indexed(mut hits, |m: Hit, n: Hit| -> Ordering { cmp_hits(m, n) })
+    hits.truncate(filter.limit)
+    .Ok(move hits)
+}
+
+/// The nearest hit with each body and with the ground, where bodies are now.
+pub fn Physics.query(w: Physics, terrain: Terrain, query: PhysicsQuery) -> Result<Vec<Hit>, str> {
+    let empty = pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
+    QueryIndex.none(w).query_core(w, terrain, query, .None, false, empty, .None)
+}
+
+/// The same answer as that of `Physics.query`.
+pub fn QueryIndex.query(x: QueryIndex, w: Physics, terrain: Terrain, query: PhysicsQuery) -> Result<Vec<Hit>, str> {
+    let empty = pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
+    x.query_core(w, terrain, query, .None, false, empty, .None)
+}
+
+/// Query against physics bodies, terrain, and caller-supplied posed hit regions (`query.rs::query_with_hit_regions`).
+pub fn Physics.query_with_hit_regions(
+    w: Physics, terrain: Terrain, query: PhysicsQuery, hit_regions: [ActorRegions],
+) -> Result<Vec<Hit>, str> {
+    let empty = pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
+    QueryIndex.none(w).query_core(w, terrain, query, .None, false, empty, .Some(hit_regions))
+}
+
+/// Indexed query against physics bodies, terrain, and posed hit regions.
+pub fn QueryIndex.query_with_hit_regions(
+    x: QueryIndex, w: Physics, terrain: Terrain, query: PhysicsQuery, hit_regions: [ActorRegions],
+) -> Result<Vec<Hit>, str> {
+    let empty = pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
+    x.query_core(w, terrain, query, .None, false, empty, .Some(hit_regions))
+}
+
+/// Deterministic intra-tick query interpolating non-static body colliders between `previous` (`alpha = 0`)
+/// and current physics poses (`alpha = 1`), matching `query.rs::query_subtick`.
+pub fn Physics.query_subtick(
+    w: Physics,
+    terrain: Terrain,
+    query: PhysicsQuery,
+    alpha: f64,
+    previous: pe_codec.SortedMap<([f32; 3], [f32; 4])>,
+    hit_regions: Option<[ActorRegions]>,
+) -> Result<Vec<Hit>, str> {
+    if !std.f64.is_finite(alpha) || alpha < 0.0 || alpha > 1.0 {
+        return .Err("subtick fraction must be a finite number in 0..1")
+    }
+    QueryIndex.none(w).query_core(w, terrain, query, .Some(alpha), true, previous, hit_regions)
+}

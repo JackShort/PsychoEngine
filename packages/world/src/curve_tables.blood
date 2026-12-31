@@ -1,0 +1,411 @@
+/// Tables of curves, read from CSV and JSON.
+namespace world
+
+/// Collection of named scalar curves with O(log C + log K) deterministic evaluation.
+@derive(Eq)
+pub struct CurveTable {
+    pub name: str
+    pub revision: u64
+    pub default_interp: CurveInterpMode = .Linear
+    priv curves: pe_codec.SortedMap<CurveRow>
+}
+
+@deterministic
+pub fn CurveTable.new(name: str, default_interp: CurveInterpMode = .Linear) -> CurveTable {
+    CurveTable {
+        name: name.clone()
+        revision: 1u64
+        default_interp
+        curves: pe_codec.SortedMap.new<CurveRow>()
+    }
+}
+
+@deterministic @inline
+pub fn CurveTable.curve_count(ct: CurveTable) -> u64 {
+    ct.curves.len()
+}
+
+@deterministic @inline
+pub fn CurveTable.is_empty(ct: CurveTable) -> bool {
+    ct.curves.is_empty()
+}
+
+@deterministic @inline
+pub fn CurveTable.has_curve(ct: CurveTable, curve_name: str) -> bool {
+    ct.curves.contains(curve_name)
+}
+
+@deterministic
+pub fn CurveTable.curve_names(ct: CurveTable) -> Vec<str> {
+    ct.curves.keys_cloned()
+}
+
+@deterministic @inline
+pub fn CurveTable.curve_names_view(ct: CurveTable) -> [str] {
+    ct.curves.keys_view()
+}
+
+@deterministic
+pub fn CurveTable.get_curve(ct: CurveTable, curve_name: str) -> Option<view CurveRow> {
+    ct.curves.get_view(curve_name)
+}
+
+@deterministic
+pub fn CurveTable.upsert_curve(mut ct: CurveTable, move curve_name: str, move row: CurveRow) -> Result<(), TableError> {
+    if curve_name.trim().is_empty() {
+        return .Err(TableError.simple("curve name cannot be empty"))
+    }
+    let validated = CurveRow.new(move row.keys, row.pre_extrap, row.post_extrap)?
+    let _ = ct.curves.insert(move curve_name, move validated)
+    ct.revision += 1u64
+    .Ok(())
+}
+
+@deterministic
+pub fn CurveTable.remove_curve(mut ct: CurveTable, curve_name: str) -> bool {
+    if ct.curves.remove(curve_name) is .Some(_) {
+        ct.revision += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+@deterministic
+pub fn CurveTable.eval(ct: CurveTable, curve_name: str, x: f64) -> Option<f64> {
+    let .Some(row) = ct.curves.get_view(curve_name) else { return .None }
+    row.eval(x)
+}
+
+@deterministic
+pub fn CurveTable.eval_derivative(ct: CurveTable, curve_name: str, x: f64) -> Option<f64> {
+    let .Some(row) = ct.curves.get_view(curve_name) else { return .None }
+    row.eval_derivative(x)
+}
+
+@deterministic
+pub fn CurveTable.digest_u64(ct: CurveTable) -> u64 {
+    let h = dt_hash_str(DT_FNV_OFFSET, ct.name)
+    h = dt_hash_u64(h, ct.default_interp.tag())
+    let keys = ct.curves.keys_view()
+    let vals = ct.curves.vals_view()
+    h = dt_hash_u64(h, keys.len())
+    for i in 0u64..keys.len() {
+        h = dt_hash_str(h, keys[i])
+        h = dt_hash_u64(h, vals[i].digest_u64())
+    }
+    h
+}
+
+/// Imports a UE-compatible CurveTable CSV:
+/// - Column 0 header is the label (e.g. `Name` / `""`), columns `1..` are strictly ascending numeric x-axis breakpoints.
+/// - Each row's column 0 is `curve_name`; remaining cells are numeric y-values (empty cell = sparse omitted key).
+@deterministic
+pub fn CurveTable.from_csv(name: str, text: str, default_interp: CurveInterpMode = .Linear) -> Result<CurveTable, TableError> {
+    let records = parse_csv_records(text)?
+    if records.is_empty() {
+        return .Err(TableError.at_line(1u64, "CurveTable CSV is empty (missing header row)"))
+    }
+    let header = records[0u64]
+    let header_line = header.line
+    if header.fields.len() < 2u64 {
+        return .Err(TableError.at_line(header_line, "CurveTable CSV header must have at least one numeric x-axis column"))
+    }
+    let x_count = header.fields.len() - 1u64
+    let xs = Vec.with_capacity<f64>(x_count)
+    for c in 1u64..header.fields.len() {
+        let raw_x = header.fields[c].trim()
+        let xv = std.num.parse_f64(raw_x) catch {
+            _ => return .Err(TableError.new(header_line, raw_x, "", "invalid numeric x-axis breakpoint '${raw_x}'"))
+        }
+        if !std.f64.is_finite(xv) {
+            return .Err(TableError.new(header_line, raw_x, "", "non-finite x-axis breakpoint '${raw_x}'"))
+        }
+        let clean_x = dt_clean_f64(xv)
+        if !xs.is_empty() && clean_x <= xs[xs.len() - 1u64] {
+            return .Err(TableError.new(header_line, raw_x, "", "x-axis breakpoints must be strictly ascending (got ${clean_x})"))
+        }
+        xs.push(clean_x)
+    }
+
+    let table = CurveTable.new(name, default_interp)
+    let seen_curves = pe_codec.SortedMap.new<u64>()
+    let expected_fields = header.fields.len()
+
+    for r in 1u64..records.len() {
+        let rec = records[r]
+        if rec.fields.len() != expected_fields {
+            return .Err(TableError.new(
+                rec.line,
+                "",
+                if !rec.fields.is_empty() { rec.fields[0u64].trim().clone() } else { "" },
+                "expected ${expected_fields} columns, got ${rec.fields.len()}",
+            ))
+        }
+        let cname = rec.fields[0u64].trim().clone()
+        if cname.is_empty() {
+            return .Err(TableError.new(rec.line, "Name", "", "curve name cannot be empty"))
+        }
+        if seen_curves.get_cloned(cname) is .Some(prev_line) {
+            return .Err(TableError.new(rec.line, "Name", cname, "duplicate curve '${cname}' (first seen on line ${prev_line})"))
+        }
+        let _ = seen_curves.insert(cname.clone(), rec.line)
+
+        let keys = Vec.with_capacity<CurveKey>(x_count)
+        for c in 1u64..expected_fields {
+            let cell = rec.fields[c].trim()
+            if cell.is_empty() { continue }
+            let yv = std.num.parse_f64(cell) catch {
+                _ => return .Err(TableError.new(rec.line, header.fields[c].trim(), cname, "invalid numeric curve value '${cell}'"))
+            }
+            if !std.f64.is_finite(yv) {
+                return .Err(TableError.new(rec.line, header.fields[c].trim(), cname, "non-finite curve value '${cell}'"))
+            }
+            keys.push(CurveKey.new(xs[c - 1u64], yv, default_interp))
+        }
+        if keys.is_empty() {
+            return .Err(TableError.new(rec.line, "", cname, "curve '${cname}' has no numeric keys"))
+        }
+        let _ = table.curves.insert(move cname, CurveRow {
+            keys: move keys
+            pre_extrap: .Clamp
+            post_extrap: .Clamp
+        })
+    }
+    .Ok(move table)
+}
+
+/// Exports `CurveTable` to UE-compatible CSV using the sorted union of all x-axis breakpoints.
+@deterministic
+pub fn CurveTable.to_csv(ct: CurveTable) -> str {
+    // Collect unique sorted x-axis breakpoints across all curves
+    let raw_xs = Vec.new<f64>()
+    let vals = ct.curves.vals_view()
+    for i in 0u64..vals.len() {
+        let row = vals[i]
+        for k in 0u64..row.keys.len() {
+            raw_xs.push(dt_clean_f64(row.keys[k].time))
+        }
+    }
+    pe_codec.sort_by_indexed(mut raw_xs, |a: f64, b: f64| -> Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let xs = Vec.with_capacity<f64>(raw_xs.len())
+    for i in 0u64..raw_xs.len() {
+        if xs.is_empty() || raw_xs[i] > xs[xs.len() - 1u64] {
+            xs.push(raw_xs[i])
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(128u64 + ct.curves.len() * 48u64)
+    out.push_str("Name")
+    for j in 0u64..xs.len() {
+        out.push_byte(44u8)
+        out.push_str(pe_codec.fmt_f64_shortest(xs[j]))
+    }
+    out.push_byte(10u8)
+
+    let names = ct.curves.keys_view()
+    for i in 0u64..names.len() {
+        csv_push_field(mut out, names[i], true)
+        let row = vals[i]
+        let ki = 0u64
+        for j in 0u64..xs.len() {
+            out.push_byte(44u8)
+            while ki < row.keys.len() && row.keys[ki].time < xs[j] {
+                ki += 1u64
+            }
+            if ki < row.keys.len() && row.keys[ki].time == xs[j] {
+                out.push_str(pe_codec.fmt_f64_shortest(dt_clean_f64(row.keys[ki].value)))
+                ki += 1u64
+            }
+        }
+        out.push_byte(10u8)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Serializes `CurveTable` to canonical JSON preserving per-key tangents, interp modes, and extrapolation.
+@deterministic
+pub fn CurveTable.to_json(ct: CurveTable) -> str {
+    let jb = JsonBuf.with_capacity(128u64 + ct.curves.len() * 96u64)
+    jb.push_raw("{\"name\":")
+    jb.push_str(ct.name)
+    jb.push_raw(",\"defaultInterp\":")
+    jb.push_str(ct.default_interp.as_str())
+    jb.push_raw(",\"curves\":{")
+    let names = ct.curves.keys_view()
+    let vals = ct.curves.vals_view()
+    for i in 0u64..names.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(names[i])
+        let row = vals[i]
+        jb.push_raw("{\"preExtrap\":")
+        jb.push_str(row.pre_extrap.as_str())
+        jb.push_raw(",\"postExtrap\":")
+        jb.push_str(row.post_extrap.as_str())
+        jb.push_raw(",\"keys\":[")
+        for k in 0u64..row.keys.len() {
+            if k > 0u64 { jb.push_byte(44u8) }
+            let key = row.keys[k]
+            jb.push_raw("{\"time\":")
+            jb.push_f64(dt_clean_f64(key.time))
+            jb.push_raw(",\"value\":")
+            jb.push_f64(dt_clean_f64(key.value))
+            jb.push_raw(",\"interp\":")
+            jb.push_str(key.interp.as_str())
+            jb.push_raw(",\"arriveTangent\":")
+            jb.push_f64(dt_clean_f64(key.arrive_tangent))
+            jb.push_raw(",\"leaveTangent\":")
+            jb.push_f64(dt_clean_f64(key.leave_tangent))
+            jb.push_raw(",\"autoTangent\":")
+            jb.push_bool(key.auto_tangent)
+            jb.push_byte(125u8)
+        }
+        jb.push_raw("]}")
+    }
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+@deterministic
+priv fn parse_json_f64_required(obj: std.json.Value, field: str, curve_name: str) -> Result<f64, TableError> {
+    let .Some(v) = obj.get_view(field) else {
+        return .Err(TableError.new(0u64, field, curve_name, "missing numeric field '${field}'"))
+    }
+    let .Number { value } = v else {
+        return .Err(TableError.new(0u64, field, curve_name, "field '${field}' must be numeric"))
+    }
+    let x = std.num.parse_f64(value.text) catch {
+        _ => return .Err(TableError.new(0u64, field, curve_name, "invalid number for '${field}'"))
+    }
+    if !std.f64.is_finite(x) {
+        return .Err(TableError.new(0u64, field, curve_name, "non-finite number for '${field}'"))
+    }
+    .Ok(dt_clean_f64(x))
+}
+
+@deterministic
+priv fn parse_json_f64_opt(obj: std.json.Value, field: str, default_val: f64, curve_name: str) -> Result<f64, TableError> {
+    let .Some(v) = obj.get_view(field) else { return .Ok(default_val) }
+    if v is .Null { return .Ok(default_val) }
+    let .Number { value } = v else {
+        return .Err(TableError.new(0u64, field, curve_name, "field '${field}' must be numeric"))
+    }
+    let x = std.num.parse_f64(value.text) catch {
+        _ => return .Err(TableError.new(0u64, field, curve_name, "invalid number for '${field}'"))
+    }
+    if !std.f64.is_finite(x) {
+        return .Err(TableError.new(0u64, field, curve_name, "non-finite number for '${field}'"))
+    }
+    .Ok(dt_clean_f64(x))
+}
+
+/// Parses a JSON `CurveTable` document preserving per-key tangents, interpolation, and extrapolation.
+@deterministic
+pub fn CurveTable.from_json(text: str) -> Result<CurveTable, TableError> {
+    CurveTable.from_json_named("", text)
+}
+
+@deterministic
+pub fn CurveTable.from_json_named(fallback_name: str, text: str) -> Result<CurveTable, TableError> {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err(TableError.simple("invalid CurveTable JSON syntax"))
+    }
+    if !root.is_object() {
+        return .Err(TableError.simple("CurveTable JSON root must be an object"))
+    }
+    let name = match root.get_view("name") {
+        .Some(.Str { value }) if !value.trim().is_empty() => value.clone()
+        _ => if !fallback_name.is_empty() { fallback_name.clone() } else { "unnamed" }
+    }
+    let default_interp = match root.get_view("defaultInterp") {
+        .Some(.Str { value }) => match CurveInterpMode.parse(value) {
+            .Some(m) => m
+            .None => return .Err(TableError.new(0u64, "defaultInterp", "", "unknown interp mode '${value}'"))
+        }
+        .Some(_) => return .Err(TableError.new(0u64, "defaultInterp", "", "'defaultInterp' must be a string"))
+        .None => CurveInterpMode.Linear
+    }
+    let .Some(.Object { keys: cnames, values: cvals }) = root.get_view("curves") else {
+        return .Err(TableError.simple("CurveTable JSON missing 'curves' object"))
+    }
+
+    let table = CurveTable.new(name, default_interp)
+    for i in 0u64..cnames.len() {
+        let cname = cnames[i].clone()
+        if cname.trim().is_empty() {
+            return .Err(TableError.simple("curve name cannot be empty"))
+        }
+        if table.curves.contains(cname) {
+            return .Err(TableError.new(0u64, "", cname, "duplicate curve '${cname}' in JSON"))
+        }
+        let cobj = cvals[i]
+        if !cobj.is_object() {
+            return .Err(TableError.new(0u64, "", cname, "curve '${cname}' must be a JSON object"))
+        }
+        let pre_extrap = match cobj.get_view("preExtrap") {
+            .Some(.Str { value }) => match CurveExtrapolation.parse(value) {
+                .Some(e) => e
+                .None => return .Err(TableError.new(0u64, "preExtrap", cname, "unknown preExtrap '${value}'"))
+            }
+            .Some(_) => return .Err(TableError.new(0u64, "preExtrap", cname, "'preExtrap' must be a string"))
+            .None => CurveExtrapolation.Clamp
+        }
+        let post_extrap = match cobj.get_view("postExtrap") {
+            .Some(.Str { value }) => match CurveExtrapolation.parse(value) {
+                .Some(e) => e
+                .None => return .Err(TableError.new(0u64, "postExtrap", cname, "unknown postExtrap '${value}'"))
+            }
+            .Some(_) => return .Err(TableError.new(0u64, "postExtrap", cname, "'postExtrap' must be a string"))
+            .None => CurveExtrapolation.Clamp
+        }
+        let .Some(.List { items: kitems }) = cobj.get_view("keys") else {
+            return .Err(TableError.new(0u64, "keys", cname, "curve '${cname}' missing 'keys' array"))
+        }
+        if kitems.len() == 0u64 {
+            return .Err(TableError.new(0u64, "keys", cname, "curve '${cname}' must have at least one key"))
+        }
+        let keys = Vec.with_capacity<CurveKey>(kitems.len())
+        for ki in 0u64..kitems.len() {
+            let ko = kitems[ki]
+            if !ko.is_object() {
+                return .Err(TableError.new(0u64, "keys", cname, "key ${ki} in curve '${cname}' must be an object"))
+            }
+            let time = parse_json_f64_required(ko, "time", cname)?
+            let value = parse_json_f64_required(ko, "value", cname)?
+            let interp = match ko.get_view("interp") {
+                .Some(.Str { value: ms }) => match CurveInterpMode.parse(ms) {
+                    .Some(m) => m
+                    .None => return .Err(TableError.new(0u64, "interp", cname, "unknown key interp mode '${ms}'"))
+                }
+                .Some(_) => return .Err(TableError.new(0u64, "interp", cname, "key 'interp' must be a string"))
+                .None => default_interp
+            }
+            let arrive = parse_json_f64_opt(ko, "arriveTangent", 0.0f64, cname)?
+            let leave = parse_json_f64_opt(ko, "leaveTangent", 0.0f64, cname)?
+            let auto_t = match ko.get_view("autoTangent") {
+                .Some(.Bool { value: b }) => b
+                .Some(_) => return .Err(TableError.new(0u64, "autoTangent", cname, "key 'autoTangent' must be boolean"))
+                .None => true
+            }
+            if !keys.is_empty() && time <= keys[keys.len() - 1u64].time {
+                return .Err(TableError.new(0u64, "time", cname, "keys in curve '${cname}' must be strictly ascending in time"))
+            }
+            keys.push(CurveKey {
+                time
+                value
+                interp
+                arrive_tangent: arrive
+                leave_tangent: leave
+                auto_tangent: auto_t
+            })
+        }
+        let _ = table.curves.insert(move cname, CurveRow {
+            keys: move keys
+            pre_extrap
+            post_extrap
+        })
+    }
+    .Ok(move table)
+}

@@ -1,0 +1,472 @@
+/// The ground under the feet, and one step of locomotion.
+namespace world
+
+// ============================================================================
+// 7. Support Raycasts & Runtime Stepping (`supports.rs`)
+// ============================================================================
+
+priv struct SupportSurface {
+    id: str
+    point: pe_math.Vec3
+    normal: pe_math.Vec3
+    origin: pe_math.Vec3
+    rotation: pe_math.Quat
+}
+
+@deterministic
+priv fn SupportSurface.local(s: SupportSurface, p: pe_math.Vec3) -> pe_math.Vec3 {
+    s.rotation.conjugate().mul_vec3(p.sub(s.origin))
+}
+
+@deterministic
+priv fn SupportSurface.world(s: SupportSurface, p: pe_math.Vec3) -> pe_math.Vec3 {
+    s.origin.add(s.rotation.mul_vec3(p))
+}
+
+priv fn cast_support_surface(
+    actor: str,
+    terrain: Terrain,
+    physics: Physics,
+    index: QueryIndex,
+    sole: pe_math.Vec3,
+    q: LocomotionRequest,
+) -> Result<Option<SupportSurface>, str> {
+    let filter = QueryFilter.default()
+    filter.ignore = .Some(actor.clone())
+    filter.limit = 8u64
+    let hits = index.query(
+        physics,
+        terrain,
+        PhysicsQuery.Ray {
+            origin: sole.add(pe_math.Vec3.new(0.0f32, q.step_height, 0.0f32)).to_array()
+            direction: [0.0f32, -1.0f32, 0.0f32]
+            distance: 2.0f32 * q.step_height
+            filter: move filter
+        },
+    )?
+    let min_ny = std.f32.cos(q.slope_limit)
+    for i in 0u64..hits.len() {
+        let h = hits[i]
+        if !h.sensor && h.normal[1u64] >= min_ny {
+            let (origin, rotation) = match physics.pose(h.id) {
+                .Some(p) => (pe_math.Vec3.from_array(p.translation), pe_math.Quat.from_array(p.rotation).normalize())
+                .None => (pe_math.Vec3.zero(), pe_math.Quat.identity())
+            }
+            return .Ok(.Some(SupportSurface {
+                id: h.id.clone()
+                point: pe_math.Vec3.from_array(h.point)
+                normal: pe_math.Vec3.from_array(h.normal)
+                origin
+                rotation
+            }))
+        }
+    }
+    .Ok(.None)
+}
+
+/// Stateless native pose inspection (`origin/main:crates/world/src/visual/supports.rs::MotionIndex::preview`).
+pub fn MotionIndex.preview(
+    idx: MotionIndex,
+    mut pose: ActorLook,
+    mut seconds: f32,
+    world_mat: pe_math.Mat4,
+    speed: f32,
+    floor: f32,
+) -> Result<(), str> {
+    if !std.f32.is_finite(floor) || std.f32.abs(floor) > 10000.0f32 {
+        return .Err("invalid preview floor")
+    }
+    idx.step_with(
+        mut pose,
+        mut seconds,
+        .None,
+        world_mat,
+        speed,
+        pe_math.Vec3.zero(),
+        0u32,
+        true,
+        |sole: pe_math.Vec3, q: LocomotionRequest| -> Result<Option<SupportSurface>, str> {
+            if std.f32.abs(sole.y - floor) <= q.step_height {
+                .Ok(.Some(SupportSurface {
+                    id: "@preview"
+                    point: pe_math.Vec3.new(sole.x, floor, sole.z)
+                    normal: pe_math.Vec3.unit_y()
+                    origin: pe_math.Vec3.zero()
+                    rotation: pe_math.Quat.identity()
+                }))
+            } else {
+                .Ok(.None)
+            }
+        },
+    )
+}
+
+fn MotionIndex.step_with(
+    idx: MotionIndex,
+    mut pose: ActorLook,
+    mut seconds: f32,
+    physics_opt: Option<view Physics>,
+    world_mat: pe_math.Mat4,
+    speed: f32,
+    velocity: pe_math.Vec3,
+    tick: u32,
+    preview: bool,
+    cast: |pe_math.Vec3, LocomotionRequest| -> Result<Option<SupportSurface>, str>,
+) -> Result<(), str> {
+    let .Some(anim_b) = pose.animation else { return .Ok(()) }
+    let anim_view = anim_b.view()
+    let .Some(gait_view) = anim_view.locomotion else { return .Ok(()) }
+    if !std.f32.is_finite(speed) || speed < 0.01f32 || speed > 32.0f32
+        || !loco_mat4_is_finite(world_mat)
+        || std.f32.abs(loco_mat4_determinant(world_mat)) < 1.0e-14f32
+    {
+        return .Err("motion matching needs a positive model speed and nonsingular scale")
+    }
+    let anim = anim_b.get()
+    let gait = gait_view.clone_locomotion()
+    let q = gait.request.clone_req()
+    let desired = match q.velocity { .Some(vv) => pe_math.Vec3.from_array(vv), .None => velocity }
+    let old_vel = pe_math.Vec3.from_array(gait.velocity)
+    let inverse = loco_mat4_inverse(world_mat)
+
+    let local = q.clone_req()
+    local.velocity = .Some(inverse.transform_vector3(desired).to_array())
+    if q.facing is .Some(f) {
+        let mv = inverse.transform_vector3(pe_math.Vec3.new(f[0u64], 0.0f32, f[1u64]))
+        let n2 = loco_vec2_normalize_or(pe_math.Vec2.new(mv.x, mv.z), pe_math.Vec2.new(0.0f32, 1.0f32))
+        local.facing = .Some([n2.x, n2.y])
+    }
+    if q.path is .Some(p) {
+        let lp: [[f32; 2]; 3] = [[0.0f32; 2]; 3]
+        for hi in 0u64..3u64 {
+            let mv = inverse.transform_vector3(pe_math.Vec3.new(p[hi][0u64], 0.0f32, p[hi][1u64]))
+            lp[hi] = [mv.x, mv.z]
+        }
+        local.path = .Some(lp)
+    }
+    let contact_normal: Option<[f32; 3]> = match q.normal {
+        .Some(n) => .Some(n)
+        .None => {
+            let found: Option<[f32; 3]> = .None
+            for fi in 0u64..gait.feet.len() {
+                if gait.feet[fi].contact { found = .Some(gait.feet[fi].normal); break }
+            }
+            found
+        }
+    }
+    local.normal = match contact_normal {
+        .Some(n) => {
+            let tn = loco_vec3_normalize_or(
+                world_mat.transpose().transform_vector3(pe_math.Vec3.from_array(n)),
+                pe_math.Vec3.unit_y(),
+            ).to_array()
+            if tn[1u64] > 0.001f32 { .Some(tn) } else { .None }
+        }
+        .None => .None
+    }
+
+    let desired_local = inverse.transform_vector3(desired)
+    let old_local = inverse.transform_vector3(old_vel)
+    let moving_now = pe_math.Vec2.new(desired_local.x, desired_local.z).length() > 0.08f32
+    let moving_old = pe_math.Vec2.new(old_local.x, old_local.z).length() > 0.08f32
+    let changed = match gait.decision {
+        .None => true
+        .Some(prior) => {
+            let clip_diff = match pose.clip { .Some(pc) => prior.clip != pc, .None => true }
+            let action_diff = match q.action { .Some(ac) => ac != prior.clip, .None => false }
+            let action_ended = prior.kind == .Action && (q.action is .None) && q.mode != .Manual
+            prior.mode != q.mode || clip_diff || action_diff || action_ended
+        }
+    }
+    let due = std.u32.saturating_sub(tick, gait.tick) >= q.interval
+    if changed || moving_now != moving_old || due {
+        let selected = idx.select(local, pose.clip.clone(), seconds * speed, anim.rate * speed)?
+        let .Some(sel_ci) = idx.clips.index_of(selected.clip) else { return .Err("no selected motion clip") }
+        let .Some(sel_clip) = idx.clips.val_at_view(sel_ci) else { return .Err("no selected motion clip") }
+        if selected.jump {
+            let previous_looping = gait.previous_looping
+            gait.previous_looping = match pose.clip {
+                .Some(pc) => match idx.clips.index_of(pc) {
+                    .Some(pci) => match idx.clips.val_at_view(pci) { .Some(pclip) => pclip.looping, .None => gait.looping }
+                    .None => gait.looping
+                }
+                .None => gait.looping
+            }
+            let fading = q.fade > 0.0f32 && !preview && pose.clip is .Some(_)
+            if fading && q.transition_mode == .Inertialize {
+                let rate = if q.mode != .Manual { pe_math.f32_clamp(selected.rate / speed, 0.0f32, 32.0f32) } else { anim.rate }
+                let from = CutSample { clip: pose.clip.clone(), seconds, rate: anim.rate, looping: gait.previous_looping, scaled: true }
+                let to = CutSample { clip: .Some(selected.clip.clone()), seconds: selected.seconds / speed, rate, looping: sel_clip.looping, scaled: true }
+                anim.cut_to(q.fade, [move from], [move to])
+            } else {
+                let next_fade: Option<ClipFade> = if fading {
+                    .Some(ClipFade { clip: pose.clip.clone(), seconds, rate: anim.rate, elapsed: 0.0f32, duration: q.fade })
+                } else { .None }
+                anim.replace_transition(move next_fade, .Some(previous_looping))
+            }
+            pose.clip = .Some(selected.clip.clone())
+            seconds = selected.seconds / speed
+            gait.jumped = true
+        }
+        gait.looping = sel_clip.looping
+        if q.mode != .Manual {
+            anim.rate = pe_math.f32_clamp(selected.rate / speed, 0.0f32, 32.0f32)
+        }
+        gait.tick = tick
+        gait.decision = .Some(move selected)
+    }
+
+    gait.velocity = desired.to_array()
+    gait.pelvis = idx.rig.pelvis.clone()
+    gait.forward = loco_vec3_normalize_or(world_mat.transform_vector3(pe_math.Vec3.unit_z()), pe_math.Vec3.unit_z()).to_array()
+    gait.scale = world_mat.transform_vector3(pe_math.Vec3.unit_y()).length()
+
+    let .Some(cur_clip_name) = pose.clip else { return .Err("no selected motion clip") }
+    let .Some(cur_ci) = idx.clips.index_of(cur_clip_name) else { return .Err("no selected motion clip") }
+    let .Some(cur_clip) = idx.clips.val_at_view(cur_ci) else { return .Err("no selected motion clip") }
+
+    let feet = Vec.with_capacity<Plant>(idx.rig.feet.len())
+    for i in 0u64..idx.rig.feet.len() {
+        let foot = idx.rig.feet[i]
+        let old_opt: Option<Plant> = .None
+        for j in 0u64..gait.feet.len() {
+            if gait.feet[j].foot.node == foot.node {
+                old_opt = .Some(gait.feet[j].clone_plant())
+                break
+            }
+        }
+        let (point, contact) = cur_clip.sole(i, seconds * speed)
+        if anim.transition is .Some(tr) {
+            if tr.clip is .Some(tname) {
+                if idx.clips.index_of(tname) is .Some(tci) {
+                    if idx.clips.val_at_view(tci) is .Some(prior_clip) {
+                        let base = prior_clip.sole(i, tr.seconds * speed)
+                        let (start, was) = carry_sole_history(anim.history.view_of(), idx, i, speed, base)
+                        let w = tr.weight()
+                        point = start.lerp(point, w)
+                        if w < 0.5f32 { contact = was }
+                    }
+                }
+            }
+        }
+        let follow_joint = cur_clip.follow_joint_at(i)
+        if !anim.inertialize.is_empty() {
+            follow_joint = carry_joint(anim.inertialize.view_of(), idx, i, follow_joint)
+        } else if anim.transition is .Some(tr) {
+            let prior_fj = match tr.clip {
+                .Some(tname) => match idx.clips.index_of(tname) {
+                    .Some(tci) => match idx.clips.val_at_view(tci) { .Some(pc) => pc.follow_joint_at(i), .None => follow_joint }
+                    .None => follow_joint
+                }
+                .None => follow_joint
+            }
+            let from_fj = carry_follow_joint_history(anim.history.view_of(), idx, i, prior_fj)
+            follow_joint = from_fj + (follow_joint - from_fj) * tr.weight()
+        }
+
+        let sole = world_mat.transform_point3(point)
+        let surface: Option<SupportSurface> = if contact && q.grounded {
+            cast(sole, q)?
+        } else {
+            .None
+        }
+        if surface is .Some(s) {
+            let same: Option<Plant> = match old_opt {
+                .Some(op) if op.contact && op.support == s.id => .Some(op.clone_plant())
+                _ => .None
+            }
+            let apart = match same {
+                .Some(p) => sole.sub(s.world(pe_math.Vec3.from_array(p.local)))
+                .None => pe_math.Vec3.zero()
+            }
+            let apart_len = apart.length()
+            let slide_ok = match q.max_slide {
+                .Some(v) => pe_math.Vec2.new(apart.x, apart.z).length() <= v
+                .None => true
+            }
+            let is_continuing = (same is .Some(_)) && apart_len <= q.max_pin && slide_ok
+            let is_renewed = (same is .Some(_)) && !is_continuing && apart_len <= q.max_pin + q.step_height
+            let raw = s.local(sole)
+            let since: u32 = if is_continuing {
+                match same { .Some(p) => p.since, .None => tick }
+            } else {
+                tick
+            }
+            let local_pt = if is_continuing {
+                match same { .Some(p) => pe_math.Vec3.from_array(p.local), .None => s.local(s.point) }
+            } else {
+                s.local(s.point)
+            }
+            let anchor = if is_continuing { s.world(local_pt) } else { s.point }
+            let normal = s.normal
+            let settle: Option<PlantSettle> = .None
+            if (is_continuing || is_renewed) && same is .Some(p) {
+                let held_n = pe_math.Quat.from_array(p.rotation).conjugate().mul_vec3(pe_math.Vec3.from_array(p.normal))
+                let goal_n = if is_renewed {
+                    s.rotation.conjugate().mul_vec3(s.normal)
+                } else {
+                    match p.settle {
+                        .Some(v) => pe_math.Vec3.from_array(v.normal)
+                        .None => held_n
+                    }
+                }
+                normal = loco_vec3_normalize_or(s.rotation.mul_vec3(goal_n), pe_math.Vec3.unit_y())
+                if is_renewed || !(p.settle is .None) {
+                    let offset = s.rotation.mul_vec3(p.held().sub(local_pt))
+                    if q.max_slide is .Some(v) {
+                        let flat = loco_vec2_clamp_length_max(pe_math.Vec2.new(offset.x, offset.z), 2.0f32 * v)
+                        offset = pe_math.Vec3.new(flat.x, offset.y, flat.y)
+                    }
+                    offset = loco_vec3_clamp_length_max(offset, 2.0f32 * q.max_pin).scale(LOCO_SETTLE)
+                    let eased = loco_vec3_normalize_or(goal_n.lerp(held_n, LOCO_SETTLE), goal_n)
+                    if offset.length() > 1.0e-4f32 || eased.distance(goal_n) > 1.0e-3f32 {
+                        anchor = anchor.add(offset)
+                        normal = loco_vec3_normalize_or(s.rotation.mul_vec3(eased), pe_math.Vec3.unit_y())
+                        settle = .Some(PlantSettle {
+                            offset: s.rotation.conjugate().mul_vec3(offset).to_array()
+                            normal: goal_n.to_array()
+                        })
+                    }
+                }
+            }
+            let landed: u32 = if (is_continuing || is_renewed) && same is .Some(p) {
+                match p.landed { .Some(ld) => ld, .None => p.since }
+            } else {
+                tick
+            }
+            let w: f32 = if preview {
+                1.0f32
+            } else {
+                pe_math.f32_min((std.u32.saturating_sub(tick, landed) + 1u32).to_f32() / 3.0f32, 1.0f32)
+            }
+            let raw_drift: f32 = if is_continuing {
+                match same { .Some(p) => raw.distance(pe_math.Vec3.from_array(p.raw)), .None => 0.0f32 }
+            } else {
+                0.0f32
+            }
+            feet.push(Plant {
+                foot: foot.clone_foot()
+                contact: true
+                since
+                weight: q.plant * w
+                support: s.id.clone()
+                origin: s.origin.to_array()
+                rotation: s.rotation.to_array()
+                local: local_pt.to_array()
+                normal: normal.to_array()
+                raw: raw.to_array()
+                raw_drift
+                anchor: anchor.to_array()
+                target: anchor.add(normal.scale(foot.height * gait.scale)).to_array()
+                bend: loco_vec3_normalize_or(
+                    world_mat.transform_vector3(pe_math.Vec3.from_array(foot.forward)),
+                    pe_math.Vec3.unit_z(),
+                ).to_array()
+                follow_joint
+                landed: if landed != since { .Some(landed) } else { .None }
+                settle
+            })
+        } else if old_opt is .Some(op) && op.weight > 0.001f32 && q.grounded {
+            let p = op.clone_plant()
+            p.contact = false
+            p.follow_joint = follow_joint
+            p.weight = pe_math.f32_clamp(p.weight - 0.25f32, 0.0f32, q.plant)
+            let drop_foot = false
+            if physics_opt is .Some(physics) && p.support != GROUND_ID {
+                match physics.pose(p.support) {
+                    .Some(body) if body.enabled => {
+                        p.carry(
+                            pe_math.Vec3.from_array(body.translation),
+                            pe_math.Quat.from_array(body.rotation).normalize(),
+                            gait.scale,
+                        )
+                    }
+                    _ => { drop_foot = true }
+                }
+            }
+            if !drop_foot {
+                p.raw = p.to_local(sole).to_array()
+                p.raw_drift = 0.0f32
+                feet.push(move p)
+            }
+        }
+    }
+    gait.feet = move feet
+    anim.locomotion = .Some(move gait)
+    pose.set_animation(.Some(move anim))
+    .Ok(())
+}
+
+/// Chronological local-space mix for foot soles across prior interrupted fades
+/// (`origin/main:crates/world/src/visual/fades.rs::FadeHistory::carry`).
+priv fn carry_sole_history(
+    history: [EarlierFade],
+    idx: MotionIndex,
+    foot: u64,
+    speed: f32,
+    target: (pe_math.Vec3, bool),
+) -> (pe_math.Vec3, bool) {
+    let has_from = false
+    let from_pt = target.0
+    let from_on = target.1
+    let from_w: f32 = 0.0f32
+    for hi in 0u64..history.len() {
+        let s = history[hi]
+        let next = match s.fade.clip {
+            .Some(cn) => match idx.clips.index_of(cn) {
+                .Some(ci) => match idx.clips.val_at_view(ci) {
+                    .Some(cl) => cl.sole(foot, s.fade.seconds * speed)
+                    .None => target
+                }
+                .None => target
+            }
+            .None => target
+        }
+        if !has_from {
+            from_pt = next.0
+            from_on = next.1
+            has_from = true
+        } else {
+            from_pt = from_pt.lerp(next.0, from_w)
+            from_on = if from_w < 0.5f32 { from_on } else { next.1 }
+        }
+        from_w = s.weight()
+    }
+    if !has_from {
+        target
+    } else {
+        (from_pt.lerp(target.0, from_w), if from_w < 0.5f32 { from_on } else { target.1 })
+    }
+}
+
+priv fn carry_follow_joint_history(
+    history: [EarlierFade],
+    idx: MotionIndex,
+    foot: u64,
+    target: f32,
+) -> f32 {
+    let has_from = false
+    let from_v: f32 = target
+    let from_w: f32 = 0.0f32
+    for hi in 0u64..history.len() {
+        let s = history[hi]
+        let next: f32 = match s.fade.clip {
+            .Some(cn) => match idx.clips.index_of(cn) {
+                .Some(ci) => match idx.clips.val_at_view(ci) {
+                    .Some(cl) => cl.follow_joint_at(foot)
+                    .None => target
+                }
+                .None => target
+            }
+            .None => target
+        }
+        if !has_from {
+            from_v = next
+            has_from = true
+        } else {
+            from_v = from_v + (next - from_v) * from_w
+        }
+        from_w = s.weight()
+    }
+    if !has_from { target } else { from_v + (target - from_v) * from_w }
+}

@@ -1,0 +1,337 @@
+/// Prepares and makes a step of only the bodies that are awake.
+namespace world
+
+/// Non-generic staged working buffers for `step_subset<W>`.
+priv struct SubsetStage {
+    n_entries: u64
+    list: Vec<u32>
+    active_joints: Vec<u32>
+    end: u64
+    rules: TickRules
+    bodies: Vec<Rigid>
+    local_mover: Vec<u32>
+    links: Vec<LinkItem>
+    excluded: Vec<BodyPair>
+    impulses_push: Vec<pe_math.DVec3>
+    impulses_twist: Vec<pe_math.DVec3>
+    peak_push: Vec<f64>
+    peak_twist: Vec<f64>
+    finds: TickFinds
+    needs_ccd_toi: bool
+    use_substeps: bool
+}
+
+@inline(never)
+priv fn prepare_step_subset(
+    mut w: Physics,
+    water_y: f32,
+    water_tick: Option<u32>,
+    is_partial: bool,
+    mover_globals: [u32],
+    mover_results: [Movement],
+    wheel_plan: WheelPlan,
+) -> Result<SubsetStage, str> {
+    let n_entries = w.entries.len()
+    let list = Vec.new<u32>()
+    let active_joints = Vec.new<u32>()
+    if is_partial {
+        let nb_p = w.sleep_groups.view().active_bodies.len()
+        for k in 0u64..nb_p {
+            list.push(w.sleep_groups.view().active_bodies[k])
+        }
+        let nj_p = w.sleep_groups.view().active_joints.len()
+        for k in 0u64..nj_p {
+            let ji = w.sleep_groups.view().active_joints[k]
+            if w.config.joints[ji.to_u64()].enabled {
+                active_joints.push(ji)
+            }
+        }
+    } else {
+        for i in 0u64..n_entries {
+            list.push(i.to_u32())
+        }
+        for ji in 0u64..w.config.joints.len() {
+            if w.config.joints[ji].enabled {
+                active_joints.push(ji.to_u32())
+            }
+        }
+    }
+    let end = list.len()
+
+    let rules = TickRules.new(w.config, water_y, water_tick, w.step_rate)
+    let hz = 1.0 / rules.tick_dt
+
+    // 2. Stage `Rigid` bodies (+ trailing `@terrain` ground body at index `end`)
+    let bodies = Vec.with_capacity<Rigid>(end + 1u64)
+    let local_mover = Vec.with_capacity<u32>(end)
+    let mc: u64 = 0u64
+    let n_movers = mover_globals.len()
+    for i in 0u64..end {
+        let gi_u32 = list[i]
+        let gi = gi_u32.to_u64()
+        let e = w.entries[gi].view()
+        while mc < n_movers && mover_globals[mc] < gi_u32 {
+            mc += 1u64
+        }
+        let m_slot = if mc < n_movers && mover_globals[mc] == gi_u32 {
+            let s = mc.to_u32()
+            mc += 1u64
+            s
+        } else {
+            NONE_U32
+        }
+        local_mover.push(m_slot)
+        let p = vec3_d(e.pose.translation)
+        let q = quat_d(e.pose.rotation)
+        let (v, av) = if m_slot != NONE_U32 {
+            (vec3_d(mover_results[m_slot.to_u64()].translation).sub(p).scale(hz), pe_math.DVec3.zero())
+        } else {
+            match e.target {
+                .Some((dest, orient)) => (vec3_d(dest).sub(p).scale(hz), rotation_delta(q, quat_d(orient)).scale(hz))
+                .None => {
+                    let pv = vec3_d(e.pose.velocity)
+                    if physics_leaves(p, pv) {
+                        (pe_math.DVec3.zero(), pe_math.DVec3.zero())
+                    } else {
+                        (pv, vec3_d(e.pose.angular_velocity))
+                    }
+                }
+            }
+        }
+        let frame_idx: Option<u64> = match e.pose.frame {
+            .Some(fid) => {
+                let (ff, fi_g) = w.find_body(fid)
+                if !ff || !w.entries[fi_g].view().pose.enabled {
+                    .None
+                } else if !is_partial {
+                    .Some(fi_g)
+                } else {
+                    let (fl, fi_l) = find_u32_sorted(list.view_of(), fi_g.to_u32())
+                    if !fl { return .Err("missing frame body in subset") }
+                    .Some(fi_l)
+                }
+            }
+            .None => .None
+        }
+        let pl = w.config.plane
+        let b_def: view Body = e.body.view()
+        let is_dyn = b_def.kind is .Dynamic
+        let moments = if is_dyn && !b_def.lock_rotation {
+            match pl { .Some(axis) => pe_math.DVec3.splat(axis.moment(b_def)), .None => e.moments }
+        } else {
+            pe_math.DVec3.zero()
+        }
+        let inv_i = rigid_inv_inertia(q, moments, e.principal, pl)
+        let com = vec3_d(b_def.center_of_mass)
+        let p_eff = match pl { .Some(axis) => axis.project(p), .None => p }
+        let v_eff = match pl { .Some(axis) => axis.project(v), .None => v }
+        let light_shape: Shape = match b_def.shape {
+            .Sphere { radius } => .Sphere { radius }
+            .Box { half_extents } => .Box { half_extents }
+            .Capsule { radius, half_height } => .Capsule { radius, half_height }
+            .Mesh { .. } | .Cylinder { .. } | .Cone { .. } | .Convex { .. } | .Compound { .. } => .Sphere { radius: 0.0f32 }
+        }
+        bodies.push(Rigid {
+            id: ""
+            entry_idx: gi_u32
+            kind: b_def.kind
+            shape: move light_shape
+            sensor: b_def.sensor
+            layer: b_def.layer, mask: b_def.mask, group: b_def.group
+            terrain_on: b_def.terrain
+            friction: b_def.friction, restitution: b_def.restitution
+            gravity_scale: b_def.gravity_scale
+            linear_damping: b_def.linear_damping, angular_damping: b_def.angular_damping
+            lock_rotation: b_def.lock_rotation, can_sleep: b_def.can_sleep, buoyancy: b_def.buoyancy
+            com: com, inertia_orientation: e.principal
+            surface: .None
+            p: p_eff.add(q.mul_vec3(com)), q: q, v: v_eff, w: av
+            force: vec3_d(e.force), torque: vec3_d(e.torque)
+            mass_inv: if is_dyn { 1.0 / b_def.mass.to_f64() } else { 0.0 }
+            moments: moments, inverse: inv_i
+            enabled: e.pose.enabled, quiet: e.quiet, sleeping: e.pose.sleeping
+            lift: e.lift, has_support: false, support_idx: 0u64, support_y: 0.0
+            supported_up: false, frame: frame_idx, up: pe_math.DVec3.unit_y()
+            plane: pl, ccd: b_def.ccd
+        })
+    }
+    bodies.push(Rigid {
+        id: GROUND_ID
+        entry_idx: NONE_U32
+        kind: .Static
+        shape: .Sphere { radius: 0.5f32 }
+        sensor: false, layer: 1u32, mask: 0xffffffffu32, group: 0u32, terrain_on: true
+        friction: w.config.terrain_friction, restitution: w.config.terrain_restitution
+        gravity_scale: 1.0f32, linear_damping: 0.0f32, angular_damping: 0.0f32
+        lock_rotation: false, can_sleep: true, buoyancy: 0.0f32
+        com: pe_math.DVec3.zero(), inertia_orientation: .None, surface: .None
+        p: pe_math.DVec3.zero(), q: pe_math.DQuat.identity()
+        v: pe_math.DVec3.zero(), w: pe_math.DVec3.zero()
+        force: pe_math.DVec3.zero(), torque: pe_math.DVec3.zero()
+        mass_inv: 0.0, moments: pe_math.DVec3.zero(), inverse: pe_math.DMat3.zero()
+        enabled: true, quiet: 0u16, sleeping: false, lift: .None
+        has_support: false, support_idx: 0u64, support_y: 0.0, supported_up: false
+        frame: .None, up: pe_math.DVec3.unit_y()
+        plane: w.config.plane, ccd: false
+    })
+
+    // Apply reference-frame velocity carry (`crates/world/src/physics/solver.rs:1855`)
+    let any_framed = false
+    for i in 0u64..end {
+        if bodies[i].frame is .Some(_) { any_framed = true; break }
+    }
+    if any_framed {
+        let f_p = Vec.with_capacity<pe_math.DVec3>(end)
+        let f_q = Vec.with_capacity<pe_math.DQuat>(end)
+        let f_v = Vec.with_capacity<pe_math.DVec3>(end)
+        let f_w = Vec.with_capacity<pe_math.DVec3>(end)
+        for i in 0u64..end {
+            f_p.push(bodies[i].p); f_q.push(bodies[i].q); f_v.push(bodies[i].v); f_w.push(bodies[i].w)
+        }
+        for i in 0u64..end {
+            if bodies[i].frame is .Some(fi) {
+                let fp = f_p[fi]; let fq = f_q[fi]; let fv = f_v[fi]; let fw = f_w[fi]
+                bodies[i].up = fq.mul_vec3(pe_math.DVec3.unit_y()).normalize()
+                if bodies[i].enabled && bodies[i].is_dynamic() {
+                    let gi = list[i].to_u64()
+                    let (v_rel, w_rel) = if bodies[i].sleeping {
+                        (pe_math.DVec3.zero(), pe_math.DVec3.zero())
+                    } else {
+                        match w.entries[gi].view().frame_motion {
+                            .Some((pv, pw)) => (bodies[i].v.sub(vec3_d(pv)), bodies[i].w.sub(vec3_d(pw)))
+                            .None => (bodies[i].v, bodies[i].w)
+                        }
+                    }
+                    let v_f_now = fv.add(fw.cross(bodies[i].p.sub(fp)))
+                    bodies[i].v = v_f_now.add(v_rel)
+                    bodies[i].w = fw.add(w_rel)
+                }
+            }
+        }
+    }
+    if !wheel_plan.force_bodies.is_empty() {
+        for i in 0u64..end {
+            if wheel_plan.force_for(list[i]) is .Some((wf, wt)) {
+                bodies[i].force = bodies[i].force.add(wf)
+                bodies[i].torque = bodies[i].torque.add(wt)
+                bodies[i].wake()
+            }
+        }
+    }
+
+    // 3. Resolve enabled active joints & contact exclusions (using cached global body indices)
+    if !w.joint_body_cache_valid && !w.config.joints.is_empty() {
+        w.joint_body_cache.clear()
+        for ji in 0u64..w.config.joints.len() {
+            let j = w.config.joints[ji]
+            let (fa, ga) = w.find_body(j.a)
+            let (fb, gb) = w.find_body(j.b)
+            w.joint_body_cache.push((if fa { ga.to_u32() } else { NONE_U32 }, if fb { gb.to_u32() } else { NONE_U32 }))
+        }
+        w.joint_body_cache_valid = true
+    }
+    let links = Vec.with_capacity<LinkItem>(active_joints.len())
+    let excluded = Vec.new<BodyPair>()
+    for ak in 0u64..active_joints.len() {
+        let ji = active_joints[ak].to_u64()
+        let j = w.config.joints[ji]
+        let (ga_u, gb_u) = w.joint_body_cache[ji]
+        if ga_u == NONE_U32 || gb_u == NONE_U32 { return .Err("missing joint body") }
+        let ga = ga_u.to_u64()
+        let gb = gb_u.to_u64()
+        let (ia, ib) = if !is_partial {
+            (ga, gb)
+        } else {
+            let (fla, la) = find_u32_sorted(list.view_of(), ga_u)
+            let (flb, lb) = find_u32_sorted(list.view_of(), gb_u)
+            if !fla || !flb { return .Err("missing joint body in subset") }
+            (la, lb)
+        }
+        if !j.contacts {
+            let lo = if ia < ib { ia } else { ib }
+            let hi = if ia < ib { ib } else { ia }
+            excluded.push(BodyPair { a: lo, b: hi })
+        }
+        links.push(LinkItem { a: ia, b: ib, joint_idx: ji })
+    }
+    sort_body_pairs(mut excluded)
+
+    let n_links = links.len()
+    let impulses_push = Vec.with_capacity<pe_math.DVec3>(n_links)
+    let impulses_twist = Vec.with_capacity<pe_math.DVec3>(n_links)
+    let peak_push = Vec.with_capacity<f64>(n_links)
+    let peak_twist = Vec.with_capacity<f64>(n_links)
+    for li in 0u64..n_links {
+        let ji = links[li].joint_idx
+        if ji < w.joint_impulses.len() {
+            let st = w.joint_impulses[ji]
+            impulses_push.push(vec3_d([st[0u64], st[1u64], st[2u64]]))
+            impulses_twist.push(vec3_d([st[3u64], st[4u64], st[5u64]]))
+        } else {
+            impulses_push.push(pe_math.DVec3.zero())
+            impulses_twist.push(pe_math.DVec3.zero())
+        }
+        peak_push.push(0.0)
+        peak_twist.push(0.0)
+    }
+
+    // 4 to 10. Move the bodies
+    let finds = TickFinds {
+        patches: Vec.new<WitnessedPatch>(), seen: Vec.new<ObsRec>(), next_manifolds: Vec.new<std.Cow<CachedManifold>>(),
+    }
+    let deck_pushed = false
+    for i in 0u64..end {
+        if bodies[i].frame is .Some(fi) && bodies[fi].is_dynamic() { deck_pushed = true; break }
+    }
+    let in_water = false
+    if water_tick is .Some(_) {
+        for i in 0u64..end {
+            if bodies[i].enabled && bodies[i].is_dynamic() && bodies[i].buoyancy > 0.0f32 { in_water = true; break }
+        }
+    }
+    let any_ccd = false
+    for i in 0u64..end {
+        if bodies[i].enabled && bodies[i].ccd { any_ccd = true; break }
+    }
+    let is_planar = w.config.plane is .Some(_)
+    let needs_ccd_toi = (any_ccd
+        && (is_planar
+            || in_water
+            || deck_pushed
+            || needs_bullet_toi(w.entries.view_of(), w.config.joints.view_of(), links.view_of(), excluded.view_of(), rules, bodies.view_of())))
+        || (is_partial && w.sleep_groups.view().has_ccd && (is_planar || in_water || deck_pushed))
+    let use_substeps = needs_ccd_toi || deck_pushed || in_water || is_planar
+    .Ok(SubsetStage {
+        n_entries, list, active_joints, end, rules, bodies, local_mover, links, excluded
+        impulses_push, impulses_twist, peak_push, peak_twist, finds, needs_ccd_toi, use_substeps
+    })
+}
+
+priv fn step_subset<W: pe_plugin.WaterField>(
+    mut w: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    water_tick: Option<u32>,
+    field: W,
+    is_partial: bool,
+    mover_globals: [u32],
+    mover_results: [Movement],
+    wheel_plan: WheelPlan,
+) -> Result<bool, str> {
+    let stage = prepare_step_subset(mut w, water_y, water_tick, is_partial, mover_globals, mover_results, wheel_plan)?
+    let all_here = if stage.use_substeps {
+        solve_substeps(
+            mut w, stage.rules, terrain, field, is_partial, stage.needs_ccd_toi,
+            stage.links.view_of(), stage.excluded.view_of(), mut stage.bodies,
+            mut stage.impulses_push, mut stage.impulses_twist, mut stage.peak_push, mut stage.peak_twist, mut stage.finds,
+        )?
+    } else {
+        solve_tick(
+            mut w, stage.rules, terrain, is_partial,
+            stage.links.view_of(), stage.excluded.view_of(), mut stage.bodies,
+            mut stage.impulses_push, mut stage.impulses_twist, mut stage.peak_push, mut stage.peak_twist, mut stage.finds,
+        )?
+    }
+    if !all_here { return .Ok(false) }
+    finish_step_subset(mut w, terrain, water_y, water_tick, is_partial, mover_results, wheel_plan, move stage)
+}

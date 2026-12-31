@@ -1,0 +1,509 @@
+/// Moves glyphs by the GPOS table.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// GPOS Engine (All 9 Lookup Types)
+// ---------------------------------------------------------------------------
+
+priv fn value_record_size(fmt: u16) -> u64 {
+    let bits: u64 = 0u64
+    for b in 0u16..8u16 {
+        if (fmt & (1u16 << b)) != 0u16 { bits += 1u64 }
+    }
+    bits * 2u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ValRec {
+    x_place: i32
+    y_place: i32
+    x_adv: i32
+    y_adv: i32
+}
+
+priv fn read_value_record(bytes: [u8], pos: u64, end: u64, fmt: u16) -> ValRec {
+    let p = pos
+    let xp: i32 = 0i32; let yp: i32 = 0i32; let xa: i32 = 0i32; let ya: i32 = 0i32
+    if (fmt & 0x0001u16) != 0u16 { if p + 2u64 <= end { xp = read_i16_be(bytes, p).to_i32() }; p += 2u64 }
+    if (fmt & 0x0002u16) != 0u16 { if p + 2u64 <= end { yp = read_i16_be(bytes, p).to_i32() }; p += 2u64 }
+    if (fmt & 0x0004u16) != 0u16 { if p + 2u64 <= end { xa = read_i16_be(bytes, p).to_i32() }; p += 2u64 }
+    if (fmt & 0x0008u16) != 0u16 { if p + 2u64 <= end { ya = read_i16_be(bytes, p).to_i32() }; p += 2u64 }
+    ValRec { x_place: xp, y_place: yp, x_adv: xa, y_adv: ya }
+}
+
+priv fn apply_value_record(mut item: ShapeItem, vr: ValRec) {
+    item.x_offset += vr.x_place
+    item.y_offset += vr.y_place
+    item.x_advance += vr.x_adv
+    item.y_advance += vr.y_adv
+}
+
+priv fn read_anchor(bytes: [u8], anchor_pos: u64, end: u64) -> Option<(i32, i32)> {
+    if anchor_pos + 6u64 > end { return .None }
+    let fmt = read_u16_be(bytes, anchor_pos)
+    if fmt < 1u16 || fmt > 3u16 { return .None }
+    let x = read_i16_be(bytes, anchor_pos + 2u64).to_i32()
+    let y = read_i16_be(bytes, anchor_pos + 4u64).to_i32()
+    .Some((x, y))
+}
+
+priv fn read_mark_record(bytes: [u8], mark_arr: u64, end: u64, mark_idx: u64) -> Option<(u16, i32, i32)> {
+    if mark_arr + 2u64 > end { return .None }
+    let cnt = read_u16_be(bytes, mark_arr).to_u64()
+    if mark_idx >= cnt || mark_arr + 2u64 + (mark_idx + 1u64) * 4u64 > end { return .None }
+    let rec = mark_arr + 2u64 + mark_idx * 4u64
+    let mcls = read_u16_be(bytes, rec)
+    let a_rel = read_u16_be(bytes, rec + 2u64).to_u64()
+    if a_rel == 0u64 { return .None }
+    match read_anchor(bytes, mark_arr + a_rel, end) {
+        .Some((ax, ay)) => .Some((mcls, ax, ay))
+        .None => .None
+    }
+}
+
+priv fn gpos_apply_subtable(
+    info: SfntInfo,
+    bytes: [u8],
+    ltype: u16,
+    lflag: u16,
+    mfs: u16,
+    sub_pos: u64,
+    end: u64,
+    pos: u64,
+    mut buf: Vec<ShapeItem>,
+    mut applied_kern: bool,
+    depth: u32,
+) -> Option<u64> {
+    if depth > 8u32 || pos >= buf.len() || sub_pos + 4u64 > end { return .None }
+    let gid = buf[pos].gid
+
+    // Type 9: Extension Positioning
+    if ltype == 9u16 {
+        if sub_pos + 8u64 > end { return .None }
+        if read_u16_be(bytes, sub_pos) != 1u16 { return .None }
+        let ext_type = read_u16_be(bytes, sub_pos + 2u64)
+        let ext_off = read_u32_be(bytes, sub_pos + 4u64).to_u64()
+        if ext_type == 9u16 || sub_pos + ext_off >= end { return .None }
+        return gpos_apply_subtable(info, bytes, ext_type, lflag, mfs, sub_pos + ext_off, end, pos, mut buf, mut applied_kern, depth + 1u32)
+    }
+
+    // Type 1: SinglePos (fmt 1, 2)
+    if ltype == 1u16 {
+        if sub_pos + 6u64 > end { return .None }
+        let fmt = read_u16_be(bytes, sub_pos)
+        let cov_rel = read_u16_be(bytes, sub_pos + 2u64).to_u64()
+        let cov_i = match ot_coverage_index(bytes, sub_pos + cov_rel, end, gid) { .Some(v) => v.to_u64(), .None => return .None }
+        let vfmt = read_u16_be(bytes, sub_pos + 4u64)
+        let vsz = value_record_size(vfmt)
+        if fmt == 1u16 {
+            if sub_pos + 6u64 + vsz > end { return .None }
+            let vr = read_value_record(bytes, sub_pos + 6u64, end, vfmt)
+            let it = buf[pos]
+            apply_value_record(mut it, vr)
+            buf[pos] = it
+            return .Some(pos + 1u64)
+        }
+        if fmt == 2u16 && sub_pos + 8u64 <= end {
+            let vcnt = read_u16_be(bytes, sub_pos + 6u64).to_u64()
+            if cov_i < vcnt && sub_pos + 8u64 + (cov_i + 1u64) * vsz <= end {
+                let vr = read_value_record(bytes, sub_pos + 8u64 + cov_i * vsz, end, vfmt)
+                let it = buf[pos]
+                apply_value_record(mut it, vr)
+                buf[pos] = it
+                return .Some(pos + 1u64)
+            }
+        }
+        return .None
+    }
+
+    // Type 2: PairPos (fmt 1 glyph pairs, fmt 2 class pairs)
+    if ltype == 2u16 {
+        if sub_pos + 10u64 > end { return .None }
+        let fmt = read_u16_be(bytes, sub_pos)
+        let cov_rel = read_u16_be(bytes, sub_pos + 2u64).to_u64()
+        let cov_i = match ot_coverage_index(bytes, sub_pos + cov_rel, end, gid) { .Some(v) => v.to_u64(), .None => return .None }
+        let vf1 = read_u16_be(bytes, sub_pos + 4u64)
+        let vf2 = read_u16_be(bytes, sub_pos + 6u64)
+        let sz1 = value_record_size(vf1)
+        let sz2 = value_record_size(vf2)
+        let next_pos = match ot_next_active(info, bytes, buf.view_of(), pos + 1u64, lflag, mfs) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let g2 = buf[next_pos].gid
+
+        if fmt == 1u16 {
+            let psc = read_u16_be(bytes, sub_pos + 8u64).to_u64()
+            if cov_i >= psc || sub_pos + 10u64 + (cov_i + 1u64) * 2u64 > end { return .None }
+            let ps_pos = sub_pos + read_u16_be(bytes, sub_pos + 10u64 + cov_i * 2u64).to_u64()
+            if ps_pos + 2u64 > end { return .None }
+            let pv_cnt = read_u16_be(bytes, ps_pos).to_u64()
+            let rec_sz = 2u64 + sz1 + sz2
+            if ps_pos + 2u64 + pv_cnt * rec_sz > end { return .None }
+            let lo: u64 = 0u64
+            let hi: u64 = pv_cnt
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let sg = read_u16_be(bytes, ps_pos + 2u64 + mid * rec_sz)
+                if sg < g2 { lo = mid + 1u64 }
+                else if sg > g2 { hi = mid }
+                else {
+                    let rpos = ps_pos + 2u64 + mid * rec_sz
+                    let v1 = read_value_record(bytes, rpos + 2u64, end, vf1)
+                    let v2 = read_value_record(bytes, rpos + 2u64 + sz1, end, vf2)
+                    let it1 = buf[pos]
+                    apply_value_record(mut it1, v1)
+                    it1.unsafe_to_break = true
+                    buf[pos] = it1
+                    if vf2 != 0u16 {
+                        let it2 = buf[next_pos]
+                        apply_value_record(mut it2, v2)
+                        it2.unsafe_to_break = true
+                        buf[next_pos] = it2
+                    }
+                    applied_kern = true
+                    return .Some(if vf2 != 0u16 { next_pos + 1u64 } else { next_pos })
+                }
+            }
+            return .None
+        }
+        if fmt == 2u16 && sub_pos + 16u64 <= end {
+            let cd1 = sub_pos + read_u16_be(bytes, sub_pos + 8u64).to_u64()
+            let cd2 = sub_pos + read_u16_be(bytes, sub_pos + 10u64).to_u64()
+            let c1_cnt = read_u16_be(bytes, sub_pos + 12u64).to_u64()
+            let c2_cnt = read_u16_be(bytes, sub_pos + 14u64).to_u64()
+            let c1 = ot_class_def(bytes, cd1, end, gid).to_u64()
+            let c2 = ot_class_def(bytes, cd2, end, g2).to_u64()
+            if c1 >= c1_cnt || c2 >= c2_cnt { return .None }
+            let pair_sz = sz1 + sz2
+            let cell = sub_pos + 16u64 + (c1 * c2_cnt + c2) * pair_sz
+            if cell + pair_sz > end { return .None }
+            let v1 = read_value_record(bytes, cell, end, vf1)
+            let v2 = read_value_record(bytes, cell + sz1, end, vf2)
+            let nonzero = v1.x_place != 0i32 || v1.y_place != 0i32 || v1.x_adv != 0i32 || v1.y_adv != 0i32
+                || v2.x_place != 0i32 || v2.y_place != 0i32 || v2.x_adv != 0i32 || v2.y_adv != 0i32
+            if nonzero {
+                let it1 = buf[pos]
+                apply_value_record(mut it1, v1)
+                it1.unsafe_to_break = true
+                buf[pos] = it1
+                if vf2 != 0u16 {
+                    let it2 = buf[next_pos]
+                    apply_value_record(mut it2, v2)
+                    it2.unsafe_to_break = true
+                    buf[next_pos] = it2
+                }
+                applied_kern = true
+            }
+            return .Some(if vf2 != 0u16 && (v2.x_place != 0i32 || v2.y_place != 0i32 || v2.x_adv != 0i32 || v2.y_adv != 0i32) { next_pos + 1u64 } else { next_pos })
+        }
+        return .None
+    }
+
+    // Type 3: CursivePos (fmt 1)
+    if ltype == 3u16 {
+        if sub_pos + 6u64 > end || read_u16_be(bytes, sub_pos) != 1u16 { return .None }
+        let cov_rel = read_u16_be(bytes, sub_pos + 2u64).to_u64()
+        let cov1 = match ot_coverage_index(bytes, sub_pos + cov_rel, end, gid) { .Some(v) => v.to_u64(), .None => return .None }
+        let ecnt = read_u16_be(bytes, sub_pos + 4u64).to_u64()
+        if cov1 >= ecnt || sub_pos + 6u64 + (cov1 + 1u64) * 4u64 > end { return .None }
+        let exit_rel = read_u16_be(bytes, sub_pos + 6u64 + cov1 * 4u64 + 2u64).to_u64()
+        if exit_rel == 0u64 { return .None }
+        let next_pos = match ot_next_active(info, bytes, buf.view_of(), pos + 1u64, lflag, mfs) { .Some(v) => v, .None => return .None }
+        let cov2 = match ot_coverage_index(bytes, sub_pos + cov_rel, end, buf[next_pos].gid) { .Some(v) => v.to_u64(), .None => return .None }
+        if cov2 >= ecnt || sub_pos + 6u64 + (cov2 + 1u64) * 4u64 > end { return .None }
+        let entry_rel = read_u16_be(bytes, sub_pos + 6u64 + cov2 * 4u64).to_u64()
+        if entry_rel == 0u64 { return .None }
+        let (ex, ey) = match read_anchor(bytes, sub_pos + exit_rel, end) { .Some(v) => v, .None => return .None }
+        let (nx, ny) = match read_anchor(bytes, sub_pos + entry_rel, end) { .Some(v) => v, .None => return .None }
+        // Adjust advance and vertical cursive offset
+        buf[pos].x_advance = ex - nx
+        buf[pos].unsafe_to_break = true
+        buf[next_pos].unsafe_to_break = true
+        if (lflag & OT_FLAG_RTL) != 0u16 {
+            buf[pos].y_offset = ny - ey
+            buf[pos].attach_parent = next_pos.to_i32()
+            buf[pos].attach_kind = 2u8
+        } else {
+            buf[next_pos].y_offset = ey - ny
+            buf[next_pos].attach_parent = pos.to_i32()
+            buf[next_pos].attach_kind = 2u8
+        }
+        return .Some(next_pos)
+    }
+
+    // Type 4: MarkBasePos (fmt 1)
+    if ltype == 4u16 {
+        if sub_pos + 12u64 > end || read_u16_be(bytes, sub_pos) != 1u16 { return .None }
+        let mark_cov = sub_pos + read_u16_be(bytes, sub_pos + 2u64).to_u64()
+        let mark_i = match ot_coverage_index(bytes, mark_cov, end, gid) { .Some(v) => v.to_u64(), .None => return .None }
+        let base_cov = sub_pos + read_u16_be(bytes, sub_pos + 4u64).to_u64()
+        let cls_cnt = read_u16_be(bytes, sub_pos + 6u64).to_u64()
+        let mark_arr = sub_pos + read_u16_be(bytes, sub_pos + 8u64).to_u64()
+        let base_arr = sub_pos + read_u16_be(bytes, sub_pos + 10u64).to_u64()
+        let (mcls, mx, my) = match read_mark_record(bytes, mark_arr, end, mark_i) { .Some(v) => v, .None => return .None }
+        if mcls.to_u64() >= cls_cnt { return .None }
+
+        // Search backward for preceding non-mark base glyph
+        let b_idx_opt: Option<u64> = .None
+        let p = pos
+        while p > 0u64 {
+            p -= 1u64
+            let gc = gdef_glyph_class(info, bytes, buf[p].class_source ?? buf[p].gid)
+            if gc != 3u16 { b_idx_opt = .Some(p); break }
+        }
+        let b_idx = match b_idx_opt { .Some(v) => v, .None => return .None }
+        let base_i = match ot_coverage_index(bytes, base_cov, end, buf[b_idx].gid) { .Some(v) => v.to_u64(), .None => return .None }
+        if base_arr + 2u64 > end { return .None }
+        let bcnt = read_u16_be(bytes, base_arr).to_u64()
+        if base_i >= bcnt { return .None }
+        let a_off_pos = base_arr + 2u64 + (base_i * cls_cnt + mcls.to_u64()) * 2u64
+        if a_off_pos + 2u64 > end { return .None }
+        let a_rel = read_u16_be(bytes, a_off_pos).to_u64()
+        if a_rel == 0u64 { return .None }
+        let (bx, by) = match read_anchor(bytes, base_arr + a_rel, end) { .Some(v) => v, .None => return .None }
+
+        buf[pos].x_offset = bx - mx
+        buf[pos].y_offset = by - my
+        buf[pos].attach_parent = b_idx.to_i32()
+        buf[pos].attach_kind = 1u8
+        buf[pos].unsafe_to_break = true
+        return .Some(pos + 1u64)
+    }
+
+    // Type 5: MarkLigPos (fmt 1)
+    if ltype == 5u16 {
+        if sub_pos + 12u64 > end || read_u16_be(bytes, sub_pos) != 1u16 { return .None }
+        let mark_cov = sub_pos + read_u16_be(bytes, sub_pos + 2u64).to_u64()
+        let mark_i = match ot_coverage_index(bytes, mark_cov, end, gid) { .Some(v) => v.to_u64(), .None => return .None }
+        let lig_cov = sub_pos + read_u16_be(bytes, sub_pos + 4u64).to_u64()
+        let cls_cnt = read_u16_be(bytes, sub_pos + 6u64).to_u64()
+        let mark_arr = sub_pos + read_u16_be(bytes, sub_pos + 8u64).to_u64()
+        let lig_arr = sub_pos + read_u16_be(bytes, sub_pos + 10u64).to_u64()
+        let (mcls, mx, my) = match read_mark_record(bytes, mark_arr, end, mark_i) { .Some(v) => v, .None => return .None }
+        if mcls.to_u64() >= cls_cnt { return .None }
+
+        let l_idx_opt: Option<u64> = .None
+        let p = pos
+        while p > 0u64 {
+            p -= 1u64
+            let gc = gdef_glyph_class(info, bytes, buf[p].class_source ?? buf[p].gid)
+            if gc != 3u16 { l_idx_opt = .Some(p); break }
+        }
+        let l_idx = match l_idx_opt { .Some(v) => v, .None => return .None }
+        let lig_i = match ot_coverage_index(bytes, lig_cov, end, buf[l_idx].gid) { .Some(v) => v.to_u64(), .None => return .None }
+        if lig_arr + 2u64 > end { return .None }
+        let lcnt = read_u16_be(bytes, lig_arr).to_u64()
+        if lig_i >= lcnt || lig_arr + 2u64 + (lig_i + 1u64) * 2u64 > end { return .None }
+        let la_pos = lig_arr + read_u16_be(bytes, lig_arr + 2u64 + lig_i * 2u64).to_u64()
+        if la_pos + 2u64 > end { return .None }
+        let comp_cnt = read_u16_be(bytes, la_pos).to_u64()
+        if comp_cnt == 0u64 { return .None }
+        let comp_i: u64 = if buf[pos].lig_id != 0u16 && buf[pos].lig_id == buf[l_idx].lig_id && buf[pos].lig_comp > 0u8 {
+            u64_min((buf[pos].lig_comp - 1u8).to_u64(), comp_cnt - 1u64)
+        } else {
+            comp_cnt - 1u64
+        }
+        let a_off_pos = la_pos + 2u64 + (comp_i * cls_cnt + mcls.to_u64()) * 2u64
+        if a_off_pos + 2u64 > end { return .None }
+        let a_rel = read_u16_be(bytes, a_off_pos).to_u64()
+        if a_rel == 0u64 { return .None }
+        let (lx, ly) = match read_anchor(bytes, la_pos + a_rel, end) { .Some(v) => v, .None => return .None }
+
+        buf[pos].x_offset = lx - mx
+        buf[pos].y_offset = ly - my
+        buf[pos].attach_parent = l_idx.to_i32()
+        buf[pos].attach_kind = 1u8
+        buf[pos].unsafe_to_break = true
+        return .Some(pos + 1u64)
+    }
+
+    // Type 6: MarkMarkPos (fmt 1)
+    if ltype == 6u16 {
+        if sub_pos + 12u64 > end || read_u16_be(bytes, sub_pos) != 1u16 { return .None }
+        let m1_cov = sub_pos + read_u16_be(bytes, sub_pos + 2u64).to_u64()
+        let m1_i = match ot_coverage_index(bytes, m1_cov, end, gid) { .Some(v) => v.to_u64(), .None => return .None }
+        let m2_cov = sub_pos + read_u16_be(bytes, sub_pos + 4u64).to_u64()
+        let cls_cnt = read_u16_be(bytes, sub_pos + 6u64).to_u64()
+        let m1_arr = sub_pos + read_u16_be(bytes, sub_pos + 8u64).to_u64()
+        let m2_arr = sub_pos + read_u16_be(bytes, sub_pos + 10u64).to_u64()
+        let (mcls, mx, my) = match read_mark_record(bytes, m1_arr, end, m1_i) { .Some(v) => v, .None => return .None }
+        if mcls.to_u64() >= cls_cnt { return .None }
+
+        let prev_i = match ot_prev_active(info, bytes, buf.view_of(), pos, lflag, mfs) { .Some(v) => v, .None => return .None }
+        if gdef_glyph_class(info, bytes, buf[prev_i].class_source ?? buf[prev_i].gid) != 3u16 { return .None }
+        let m2_i = match ot_coverage_index(bytes, m2_cov, end, buf[prev_i].gid) { .Some(v) => v.to_u64(), .None => return .None }
+        if m2_arr + 2u64 > end { return .None }
+        let m2_cnt = read_u16_be(bytes, m2_arr).to_u64()
+        if m2_i >= m2_cnt { return .None }
+        let a_off_pos = m2_arr + 2u64 + (m2_i * cls_cnt + mcls.to_u64()) * 2u64
+        if a_off_pos + 2u64 > end { return .None }
+        let a_rel = read_u16_be(bytes, a_off_pos).to_u64()
+        if a_rel == 0u64 { return .None }
+        let (bx, by) = match read_anchor(bytes, m2_arr + a_rel, end) { .Some(v) => v, .None => return .None }
+
+        buf[pos].x_offset = bx - mx
+        buf[pos].y_offset = by - my
+        buf[pos].attach_parent = prev_i.to_i32()
+        buf[pos].attach_kind = 1u8
+        buf[pos].unsafe_to_break = true
+        return .Some(pos + 1u64)
+    }
+
+    // Type 7 & 8: ContextPos / ChainContextPos
+    if ltype == 7u16 || ltype == 8u16 {
+        return gpos_apply_context(info, bytes, ltype == 8u16, lflag, mfs, sub_pos, end, pos, mut buf, mut applied_kern, depth)
+    }
+
+    .None
+}
+
+priv fn gpos_apply_seq_records(
+    info: SfntInfo,
+    bytes: [u8],
+    end: u64,
+    input_positions: [u64],
+    recs_off: u64,
+    rec_cnt: u64,
+    mut buf: Vec<ShapeItem>,
+    mut applied_kern: bool,
+    depth: u32,
+) -> u64 {
+    for ri in 0u64..rec_cnt {
+        if recs_off + (ri + 1u64) * 4u64 > end { break }
+        let seq_idx = read_u16_be(bytes, recs_off + ri * 4u64).to_u64()
+        let lk_idx = read_u16_be(bytes, recs_off + ri * 4u64 + 2u64)
+        if seq_idx >= input_positions.len() { continue }
+        let target_pos = input_positions[seq_idx]
+        if target_pos >= buf.len() { continue }
+        if ot_lookup_header(bytes, info.gpos, lk_idx) is .Some((lt, lf, mfs, lpos, scnt)) {
+            for si in 0u64..scnt {
+                let spos = lpos + read_u16_be(bytes, lpos + 6u64 + si * 2u64).to_u64()
+                if gpos_apply_subtable(info, bytes, lt, lf, mfs, spos, end, target_pos, mut buf, mut applied_kern, depth + 1u32) is .Some(_) {
+                    break
+                }
+            }
+        }
+    }
+    if input_positions.len() > 0u64 { u64_min(input_positions[input_positions.len() - 1u64] + 1u64, buf.len()) } else { 0u64 }
+}
+
+priv fn gpos_apply_context(
+    info: SfntInfo,
+    bytes: [u8],
+    chaining: bool,
+    lflag: u16,
+    mfs: u16,
+    sub_pos: u64,
+    end: u64,
+    pos: u64,
+    mut buf: Vec<ShapeItem>,
+    mut applied_kern: bool,
+    depth: u32,
+) -> Option<u64> {
+    if sub_pos + 6u64 > end { return .None }
+    let fmt = read_u16_be(bytes, sub_pos)
+    if !chaining && fmt == 3u16 {
+        let gcnt = read_u16_be(bytes, sub_pos + 2u64).to_u64()
+        let scnt = read_u16_be(bytes, sub_pos + 4u64).to_u64()
+        if gcnt == 0u64 || sub_pos + 6u64 + gcnt * 2u64 > end { return .None }
+        let matched = Vec.with_capacity<u64>(gcnt)
+        let cur = pos
+        for gi in 0u64..gcnt {
+            let ni = if gi == 0u64 { cur } else {
+                match ot_next_active(info, bytes, buf.view_of(), cur, lflag, mfs) { .Some(v) => v, .None => return .None }
+            }
+            let cov = sub_pos + read_u16_be(bytes, sub_pos + 6u64 + gi * 2u64).to_u64()
+            if ot_coverage_index(bytes, cov, end, buf[ni].gid) is .None { return .None }
+            matched.push(ni)
+            cur = ni + 1u64
+        }
+        return .Some(gpos_apply_seq_records(info, bytes, end, matched.view_of(), sub_pos + 6u64 + gcnt * 2u64, scnt, mut buf, mut applied_kern, depth))
+    }
+    if chaining && fmt == 3u16 {
+        let p = sub_pos + 2u64
+        let bcnt = read_u16_be(bytes, p).to_u64(); p += 2u64
+        if p + bcnt * 2u64 + 2u64 > end { return .None }
+        let bp = pos
+        for bi in 0u64..bcnt {
+            match ot_prev_active(info, bytes, buf.view_of(), bp, lflag, mfs) {
+                .Some(pi) => {
+                    let cov = sub_pos + read_u16_be(bytes, p + bi * 2u64).to_u64()
+                    if ot_coverage_index(bytes, cov, end, buf[pi].gid) is .None { return .None }
+                    bp = pi
+                }
+                .None => return .None
+            }
+        }
+        p += bcnt * 2u64
+        let icnt = read_u16_be(bytes, p).to_u64(); p += 2u64
+        if icnt == 0u64 || p + icnt * 2u64 + 2u64 > end { return .None }
+        let matched = Vec.with_capacity<u64>(icnt)
+        let cur = pos
+        for ii in 0u64..icnt {
+            let ni = if ii == 0u64 { cur } else {
+                match ot_next_active(info, bytes, buf.view_of(), cur, lflag, mfs) { .Some(v) => v, .None => return .None }
+            }
+            let cov = sub_pos + read_u16_be(bytes, p + ii * 2u64).to_u64()
+            if ot_coverage_index(bytes, cov, end, buf[ni].gid) is .None { return .None }
+            matched.push(ni)
+            cur = ni + 1u64
+        }
+        p += icnt * 2u64
+        let lcnt = read_u16_be(bytes, p).to_u64(); p += 2u64
+        if p + lcnt * 2u64 + 2u64 > end { return .None }
+        let lp = cur
+        for li in 0u64..lcnt {
+            match ot_next_active(info, bytes, buf.view_of(), lp, lflag, mfs) {
+                .Some(ni) => {
+                    let cov = sub_pos + read_u16_be(bytes, p + li * 2u64).to_u64()
+                    if ot_coverage_index(bytes, cov, end, buf[ni].gid) is .None { return .None }
+                    lp = ni + 1u64
+                }
+                .None => return .None
+            }
+        }
+        p += lcnt * 2u64
+        let scnt = read_u16_be(bytes, p).to_u64(); p += 2u64
+        return .Some(gpos_apply_seq_records(info, bytes, end, matched.view_of(), p, scnt, mut buf, mut applied_kern, depth))
+    }
+    .None
+}
+
+priv fn gpos_run_lookups(
+    info: SfntInfo,
+    bytes: [u8],
+    lookups: [ActiveLookup],
+    mut buf: Vec<ShapeItem>,
+) -> bool {
+    let applied_kern = false
+    if info.gpos.len < 10u64 || lookups.len() == 0u64 || buf.len() == 0u64 { return false }
+    let end = info.gpos.offset + info.gpos.len
+    for li in 0u64..lookups.len() {
+        let al = lookups[li]
+        let (ltype, lflag, mfs, lpos, scnt) = match ot_lookup_header(bytes, info.gpos, al.index) {
+            .Some(v) => v
+            .None => continue
+        }
+        let pos: u64 = 0u64
+        while pos < buf.len() {
+            if (buf[pos].mask & al.mask) != 0u32 && !ot_should_skip(info, bytes, buf[pos], lflag, mfs) {
+                let applied: Option<u64> = .None
+                for si in 0u64..scnt {
+                    let spos = lpos + read_u16_be(bytes, lpos + 6u64 + si * 2u64).to_u64()
+                    if gpos_apply_subtable(info, bytes, ltype, lflag, mfs, spos, end, pos, mut buf, mut applied_kern, 0u32) is .Some(np) {
+                        applied = .Some(np)
+                        break
+                    }
+                }
+                match applied {
+                    .Some(np) => pos = if np > pos { np } else { pos + 1u64 }
+                    .None => pos += 1u64
+                }
+            } else {
+                pos += 1u64
+            }
+        }
+    }
+    applied_kern
+}

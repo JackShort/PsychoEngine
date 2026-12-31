@@ -1,0 +1,318 @@
+/// Steps, seeks, forks and reloads a run of a compiled game.
+namespace world
+
+/// Shared level transaction for directly linked and dynamically loaded
+/// guests. A level can change before code reads its first actor or camera.
+/// Until the complete tick succeeds we must retain the outgoing world.
+pub struct GuestLevel<P> {
+    prior: Option<(SimState, WalkGround, P)>
+}
+
+pub fn Run.begin_guest_level<M: GameplayModule, P: PluginSet + std.Storable>(
+    mut r: Run<M, P>,
+) -> Result<GuestLevel<P>, str> {
+    if r.state.result is .Some(_) { return .Err("match_finished") }
+    if r.paused_error is .Some(why) { return .Err(why.clone()) }
+    r.hand_progress()
+    r.hand_voters()?
+    let next = r.state.tick + 1u32
+    match r.prepare_due_level_transition(next) {
+        .Ok(prior) => .Ok(GuestLevel<P> { prior: move prior })
+        .Err(why) => .Err(r.stop_before_commit(why))
+    }
+}
+
+pub fn Run.finish_guest_level<M: GameplayModule, P: PluginSet + std.Storable>(
+    mut r: Run<M, P>, move level: GuestLevel<P>, move result: Result<(), str>,
+) -> Result<(), str> {
+    if move level.prior is .Some((previous, walk, plugins)) {
+        if result is .Err(_) {
+            r.state = move previous
+            r.walk = move walk
+            r.plugins = move plugins
+        } else {
+            r.retire_state(move previous)
+            r.retire_plugins(move plugins)
+        }
+    }
+    if result is .Err(why) { return .Err(r.stop_before_commit(why)) }
+    move result
+}
+
+/// Polls pending level transitions before `next_tick` (`origin/main:crates/world/src/run/levels.rs::step_level`).
+/// When a transition activates on `next_tick`, returns a rollback checkpoint `(SimState, WalkGround, P)`
+/// so a failing tick leaves the prior level completely intact.
+fn Run.prepare_due_level_transition<M: GameplayModule, P: PluginSet + std.Storable>(
+    mut r: Run<M, P>,
+    next_tick: u32,
+) -> Result<Option<(SimState, WalkGround, P)>, str> {
+    // Only a waiting request needs the authored project. Borrow the
+    // template while polling or activating, including on the rollback path.
+    let .Some(lv0) = r.state.play.runtime.levels else { return .Ok(.None) }
+    let .Some(req) = lv0.loader.pending else { return .Ok(.None) }
+    let .Some(project) = r.template else { return .Ok(.None) }
+    let .Some(play_cfg) = project.game.play else { return .Ok(.None) }
+    if play_cfg.levels is .None { return .Ok(.None) }
+    if req.directive != .Activate || next_tick < req.due_tick {
+        let _ = r.state.play.activate_pending_level(project, next_tick, false)
+        return .Ok(.None)
+    }
+    let cancel = r.level_cancellation()
+    let saved_state = r.state.clone()
+    let saved_walk = r.walk.duplicate()
+    let saved_plugins = PluginSet.duplicate(r.plugins)
+    if r.state.play.activate_pending_level(project, next_tick, cancel) {
+        // #if pe-vegetation
+        if r.state.play.seed_plant_contacts(r.plugins) is .Err(why) {
+            r.state = move saved_state
+            r.walk = move saved_walk
+            r.plugins = move saved_plugins
+            return .Err(move why)
+        }
+        // #endif pe-vegetation
+        if PluginSet.refresh(mut r.plugins, r.state.play.terrain, r.state.play.physics, r.state.play.poses) is .Err(why) {
+            r.state = move saved_state
+            r.walk = move saved_walk
+            r.plugins = move saved_plugins
+            return .Err(move why)
+        }
+        match PluginSet.walk_level(r.plugins, project, r.state.play.terrain, r.state.play.water_y, r.state.play.physics) {
+            .Ok(next_walk) => {
+                r.state.play.navigation = if next_walk.is_there() { .Some(pe_walk.NavAgents.new()) } else { .None }
+                r.walk = move next_walk
+            }
+            .Err(why) => {
+                r.state = move saved_state
+                r.walk = move saved_walk
+                r.plugins = move saved_plugins
+                return .Err(move why)
+            }
+        }
+    }
+    .Ok(.Some((move saved_state, move saved_walk, move saved_plugins)))
+}
+
+/// Steps a compiled `pe.Frame` run by one 60 Hz tick with live `PluginSet` query/rows/command
+/// bridging and full atomic rollback across `Arcade`, `ScriptRun<S>`, and `P`.
+pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+) -> Result<(), str> {
+    if r.paused_error is .Some(why) { return .Err(why.clone()) }
+    r.hand_progress()
+    if !(r.state.result is .None) { return .Err("match_finished") }
+    r.sync_initial_extensions()
+    r.hand_voters()?
+    let next_tick = r.state.tick + 1u32
+    let cmds = r.inputs.at_tick(next_tick)
+    let observation = r.profile.begin()
+    let level_rollback = match r.prepare_due_level_transition(next_tick) {
+        .Ok(rb) => move rb
+        .Err(why) => {
+            return .Err(r.stop_before_commit(why))
+        }
+    }
+
+    let staged: Result<(Vec<SimEvent>, Vec<Receipt>, Option<StreamStepDelta>, Option<MatchEnd>), str> = {
+        let kept = r.state.play.before_tick()
+        let kept_plugins = PluginSet.duplicate(r.plugins)
+        r.state.play.metrics = move observation
+        PluginSet.swap_walk(mut r.plugins, mut r.walk)
+
+        let events = Vec.new<SimEvent>()
+        let receipts = Vec.new<Receipt>()
+        let finish_out: Option<MatchEnd> = .None
+        let delta: Option<StreamStepDelta> = .None
+        let ended: Result<(), str> = match r.state.play.step_pre_scripts_compiled(
+            next_tick, r.state.player, cmds.view_of(), mut events, mut receipts,
+        ) {
+            .Err(why) => .Err(move why)
+            .Ok(cutscene_cam) => {
+                r.state.play.metrics.stamp(1u64)
+                let scripted: Result<(), str> = if r.state.play.sense_people(mut r.plugins, next_tick, r.state.seed) is .Err(why) {
+                    .Err(move why)
+                } else if r.state.play.runtime.frozen("scripts") {
+                    .Ok(())
+                } else {
+                    r.module.step_with_plugins<S, P>(
+                        mut r.state.play, mut r.plugins, next_tick, r.state.player, r.state.seed, mut events, mut finish_out,
+                    )
+                }
+                match scripted {
+                    .Err(why) => .Err(move why)
+                    .Ok(_) => {
+                        r.state.play.metrics.stamp(2u64)
+                        let rest: Result<Option<StreamStepDelta>, str> = match r.state.play.step_post_scripts(
+                            mut r.plugins, next_tick, r.state.seed, cutscene_cam, true, mut events,
+                        ) {
+                            .Ok(_) => r.state.play.stream_project(r.template, mut r.plugins, next_tick, mut events)
+                            .Err(why) => .Err(move why)
+                        }
+                        match move rest {
+                            .Ok(change) => {
+                                delta = move change
+                                r.module.commit_compiled_program()
+                                .Ok(())
+                            }
+                            .Err(why) => {
+                                r.module.rollback_compiled_program()
+                                .Err(move why)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        PluginSet.swap_walk(mut r.plugins, mut r.walk)
+        match move ended {
+            .Err(why) => {
+                r.state.play = move kept
+                r.plugins = move kept_plugins
+                if level_rollback is .Some((saved_state, saved_walk, saved_plugins)) {
+                    r.state = move saved_state
+                    r.walk = move saved_walk
+                    r.plugins = move saved_plugins
+                }
+                .Err(r.stop_before_commit(why))
+            }
+            .Ok(_) => {
+                if level_rollback is .Some((old_state, _, old_plugins)) {
+                    r.retire_state(move old_state)
+                    r.retire_plugins(move old_plugins)
+                }
+                r.retire_plugins(move kept_plugins)
+                .Ok((move events, move receipts, move delta, move finish_out))
+            }
+        }
+    }
+    // `kept` is dropped before `finish_tick` runs infallible `record_emitters(next_tick)`.
+    let (events, receipts, delta, finish_out) = (move staged)?
+    let progress = r.state.finish_tick(next_tick, cmds.len().to_u32(), r.template, move delta, move finish_out)
+    if PluginSet.has_own_water(r.plugins) { r.state.play.water_records = PluginSet.surface_records(r.plugins) }
+    r.paused_error = .None
+    r.commit_stepped(next_tick, cmds.view_of(), SimStep { events: move events, receipts: move receipts, progress: move progress })
+    r.cross_interventions()?
+    .Ok(())
+}
+
+/// Steps a compiled `pe.Frame` run for up to `ticks` ticks (stopping early if the match finishes).
+pub fn Run.step_compiled_n<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+    ticks: u32,
+) -> Result<u32, str> {
+    for _ in 0u32..ticks {
+        if !(r.state.result is .None) { break }
+        r.step_compiled()?
+    }
+    .Ok(r.state.tick)
+}
+
+/// Deterministically seeks a compiled `pe.Frame` run to `target_tick <= horizon`, replaying via
+/// `Run.step_compiled()` so live `PluginSet` query/rows/command bridging is active on every tick
+/// (`origin/main:crates/world/src/run.rs::seek`).
+pub fn Run.seek_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+    target_tick: u32,
+) -> Result<str, str> {
+    if target_tick > r.horizon { return .Err("seek_past_horizon") }
+    if target_tick == r.state.tick && (r.paused_error is .None) { return .Ok(r.digest()) }
+
+    if r.state.tick > target_tick || !(r.paused_error is .None) {
+        while r.cache.len() > 0u64 && r.cache[r.cache.len() - 1u64].state.tick > target_tick {
+            r.cache.truncate(r.cache.len() - 1u64)
+        }
+        if r.cache.len() > 0u64 && !r.module.recording_only() {
+            r.restore_cached(r.cache.len() - 1u64)?
+        } else {
+            r.state = r.initial.clone()
+            r.module.reset_from(r.initial_module)
+            r.plugins = PluginSet.duplicate(r.initial_plugins)
+            r.events.clear()
+            r.events.push(SimEvent.new(0u32, "match.started", ""))
+            r.receipts.clear()
+            r.seek_interventions(.None)
+            r.cross_interventions()?
+        }
+        r.paused_error = .None
+    }
+    while r.state.tick < target_tick && (r.state.result is .None) {
+        r.step_compiled()?
+    }
+    r.state.play.poses.jumped()
+    .Ok(r.digest())
+}
+
+/// Forks an independent compiled `pe.Frame` run branched at `tick` with live `PluginSet` replay.
+/// Call `child.close_fork()` when finished (keeps the parent's loaded library open).
+pub fn Run.fork_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+    tick: u32,
+) -> Result<Run<CompiledProgramModule<S>, P>, str> {
+    let saved_tick = r.state.tick
+    let _ = r.seek_compiled(tick)?
+    let forked_state = r.state.clone()
+    let forked_mod = r.module.clone_module()
+    let forked_tape = r.inputs.clone_tape()
+    forked_tape.cut(tick)
+    let child = Run.assemble(
+        r.initial.clone(), move forked_mod, r.initial_module.clone_module(), PluginSet.duplicate(r.initial_plugins), r.simulation,
+    )?
+    child.simulation = r.simulation.clone()
+    child.interventions = [e.clone_edit() for e in r.interventions]
+    child.applied_interventions = r.applied_interventions
+    child.truncate_interventions()
+    child.state = move forked_state
+    child.state.play.poses.jumped()
+    child.plugins = PluginSet.duplicate(r.plugins)
+    child.is_game = r.is_game
+    child.walk = r.walk.duplicate()
+    child.inputs = move forked_tape
+    child.template = r.template()
+    let ccode = Vec.with_capacity<u8>(r.script_code.len())
+    for i in 0u64..r.script_code.len() { ccode.push(r.script_code[i]) }
+    child.script_code = move ccode
+    child.horizon = tick
+    child.step_budget = r.step_budget
+    child.events.clear()
+    for i in 0u64..r.events.len() {
+        child.events.push(SimEvent.new(r.events[i].tick, r.events[i].kind, r.events[i].detail))
+    }
+    child.receipts.clear()
+    for i in 0u64..r.receipts.len() {
+        let rc = r.receipts[i]
+        child.receipts.push(Receipt { tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone() })
+    }
+    if saved_tick != tick {
+        let _ = r.seek_compiled(saved_tick)?
+    }
+    .Ok(move child)
+}
+
+/// Live hot-reload of a compiled `pe.Frame` program inside a running `world.Run`.
+pub fn Run.reload_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+    new_project: Project,
+    move new_program: S,
+) -> Result<(), str> {
+    r.module.reload<S, P>(new_project, move new_program, mut r.state.play, mut r.plugins, r.state.tick, r.state.player, r.state.seed)?
+    r.template = .Some(new_project.clone_project())
+    r.simulation = new_project.program_identity()
+    r.paused_error = .None
+    .Ok(())
+}
+
+/// Releases the active live handle and closes the loaded `pe.Program` (unloading any dylib).
+/// Call on the root owning `Run`; on a forked child sharing the same dylib, call `Run.close_fork`.
+pub fn Run.close_compiled<S: pe.Program + ProgramFork, P: PluginSet>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+) {
+    r.module.drop_fork()
+    r.initial_module.close()
+}
+
+/// Releases a forked child `Run`'s live script handles without unloading the parent's dylib.
+pub fn Run.close_fork<S: pe.Program + ProgramFork, P: PluginSet>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+) {
+    r.module.drop_fork()
+    r.initial_module.drop_fork()
+}

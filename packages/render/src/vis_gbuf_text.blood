@@ -1,0 +1,589 @@
+/// The resolve shader of the G-buffer: its bindings and how it reads a surface.
+namespace pe_render
+
+/// Stage A Material-Binned G-Buffer Resolve Shader (`vis_gbuf_resolve_live_wgsl`):
+/// Full-fidelity material decoding for all 7 `SubstrateBinClass` bins (model textures / hardware
+/// `binding_array` bindless textures, exact `(ds, dt)` missing-tangent cotangent normal maps,
+/// Tokuyoshi-Kaplanyan `spec_var`, POM + self-shadowing, occlusion, anisotropy, dual-layer blend,
+/// projected decals, UV2 lightmap vs additive emission split, Burley SSS skin + pores + skin_maps,
+/// Marschner hair, Eye cornea refraction, Charlie sheen, legacy fabric, clearcoat `coat_n` +
+/// uncorrupted `coat_tint` + iridescence, foliage canopy/organic fleck, wetness, snow) writing
+/// into the 4 compact Deferred G-Buffer textures + zero-aliasing `gbuf_ext_out` storage buffer.
+pub fn vis_gbuf_resolve_live_wgsl(bindless_slots: u32) -> str fails { ShaderError } {
+    let bl_decl = if bindless_slots > 0u32 {
+        """
+@group(2) @binding(0) var bindless_textures: binding_array<texture_2d<f32>, ${bindless_slots}>;
+@group(2) @binding(${bindless_slots}) var bindless_sampler: sampler;
+fn df_sample_bindless(slot: u32, uv: vec2<f32>) -> vec3<f32> {
+    if (slot == 0xffffffffu) { return vec3<f32>(1.0); }
+    let idx = min(slot, ${bindless_slots - 1u32}u);
+    return rgb(textureSampleLevel(bindless_textures[idx], bindless_sampler, uv, 0.0).rgb);
+}
+"""
+    } else {
+        """
+fn df_sample_bindless(slot: u32, uv: vec2<f32>) -> vec3<f32> {
+    let _u = slot;
+    let _v = uv;
+    return vec3<f32>(1.0);
+}
+"""
+    }
+    let body = "${VIS_GBUF_BINDINGS_WGSL}${bl_decl}${VIS_GBUF_SURFACE_WGSL}${VIS_GBUF_DECODE_WGSL}${VIS_GBUF_BINS_WGSL}"
+    linked_text(body, TextOptions { lighting: false })?
+}
+
+/// What the resolve shader of the material bins writes to.
+priv const VIS_GBUF_BINDINGS_WGSL: str = r#"const DF_GBUF_VALID: u32          = 1u;
+const DF_GBUF_ALLOW_LIGHT: u32    = 2u;
+const DF_GBUF_GROUND_SPEC: u32    = 4u;
+const DF_GBUF_HAS_COAT: u32       = 8u;
+const DF_GBUF_HAS_IRID: u32       = 16u;
+const DF_GBUF_UNLIT: u32          = 32u;
+const DF_GBUF_NO_FOG: u32         = 64u;
+const DF_GBUF_MODEL_SLOT: u32     = 128u;
+const DF_GBUF_CANOPY: u32         = 256u;
+const DF_GBUF_ORGANIC: u32        = 512u;
+const DF_GBUF_CLOTH: u32          = 1024u;
+const DF_GBUF_LIGHTMAPPED: u32    = 2048u;
+const DF_GBUF_CONDUCTS: u32       = 4096u;
+const DF_GBUF_NO_SHADOW_CAST: u32 = 8192u;
+const DF_GBUF_REACTIVE: u32       = 16384u;
+const DF_GBUF_HAS_EXT: u32        = 32768u;
+
+const DF_EXT_SHEEN: u32           = 1u;
+const DF_EXT_ANISO: u32           = 2u;
+const DF_EXT_FLESH: u32           = 4u;
+const DF_EXT_HAIR: u32            = 8u;
+const DF_EXT_EYE: u32             = 16u;
+const DF_EXT_LEGACY_FABRIC: u32   = 32u;
+const DF_EXT_ENTITY_ODD: u32      = 64u;
+const DF_EXT_HAS_IRID: u32        = 128u;
+
+const DF_MATERIAL_COUNT: u32        = 2016u;
+const DF_SLAB_FLAG: u32             = 0x80000000u;
+const DF_SLAB_IRID_FLAG: u32        = 0x80000000u;
+const DF_NO_DECALS: u32             = 16777216u;
+const DF_SHADE_OCCLUSION_MAPS: u32  = 65536u;
+const DF_SHADE_PARALLAX: u32        = 131072u;
+const DF_SHADE_ANISOTROPY: u32      = 262144u;
+const DF_SHADE_EYES: u32            = 1048576u;
+const DF_SHADE_LAYER_BLEND: u32     = 2097152u;
+const DF_SHADE_SKIN_MAPS: u32       = 4194304u;
+const DF_SHADE_VERTEX_TANGENTS: u32 = 8388608u;
+const DF_DECAL_ROW_WORDS: u32       = 24u;
+const DF_DECAL_ROWS: u32            = 4096u;
+const DF_DECAL_SIDE: u32            = 64u;
+const DF_DECAL_COUNT_BITS: u32      = 12u;
+const DF_HEIGHT_STEP_M: f32         = 0.00025;
+const DF_PARALLAX_STEPS: vec3f      = vec3f(8.0, 32.0, 8.0);
+const DF_PARALLAX_PIXELS: f32       = 0.5;
+
+struct DfLayerTable { layer: array<vec4f, DF_MATERIAL_COUNT> }
+struct DfModelInstance {
+    mx: vec4f, my: vec4f, mz: vec4f,
+    lx: vec4f, ly: vec4f, lz: vec4f,
+    tint: vec4f,
+    glow: vec4f,
+    response: vec4f,
+    refs: vec4u,
+    uv_xform: vec4f,
+    custom_mat: vec4u,
+}
+
+@group(0) @binding(8)  var df_material_map: texture_2d<f32>;
+@group(0) @binding(9)  var df_tile_sampler: sampler;
+@group(0) @binding(10) var df_materials_rgb: texture_2d_array<f32>;
+@group(0) @binding(11) var df_materials_orm: texture_2d_array<f32>;
+@group(0) @binding(12) var<uniform> df_surfaces: DfLayerTable;
+@group(0) @binding(15) var<storage, read> df_model_instances: array<DfModelInstance>;
+@group(0) @binding(26) var<storage, read> df_model_deltas: array<u32>;
+@group(0) @binding(29) var<storage, read> df_clusters: array<u32>;
+
+struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct VisBinPackedItem {
+    xy_packed: u32,
+    mat_inst: u32,
+}
+
+struct SubstrateSlab {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    info: vec4<u32>,
+}
+
+struct SubstrateMaterial {
+    header: vec4<u32>,
+    inst_ops: array<vec4<u32>, 16>,
+    inst_params: array<vec4<f32>, 16>,
+    slabs: array<SubstrateSlab, 8>,
+}
+
+@group(1) @binding(0)  var<uniform> cfg: VisBinConfig;
+@group(1) @binding(1)  var vis_gbuf0: texture_2d<u32>;
+@group(1) @binding(2)  var vis_gbuf1: texture_2d<u32>;
+@group(1) @binding(3)  var<storage, read> materials: array<SubstrateMaterial>;
+@group(1) @binding(4)  var<storage, read> inst_mat_map: array<u32>;
+@group(1) @binding(5)  var<storage, read_write> bin_state: array<atomic<u32>>;
+@group(1) @binding(6)  var<storage, read_write> worklist: array<VisBinPackedItem>;
+@group(1) @binding(7)  var gbuf_albedo_metal_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(8)  var gbuf_normal_rough_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(9)  var gbuf_emissive_ao_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(10) var gbuf_extra_out: texture_storage_2d<rgba16uint, write>;
+@group(1) @binding(11) var<storage, read_write> gbuf_ext_out: array<vec4<u32>>;
+"#
+
+/// How the resolve shader reads one surface: textures, slabs, decals, relief, blends and fibres.
+priv const VIS_GBUF_SURFACE_WGSL: str = r#"
+struct DfSurfaceSample {
+    base: vec3f, alpha: f32, detail: vec2f, roughness: f32, metal: f32,
+}
+
+struct DfCoating { family: u32, weight: f32, rough: f32, reflectance: f32 }
+
+fn df_coating(bits: u32) -> DfCoating {
+    let ior = 1.0 + 1.5 * f32(bits >> 25u) / 127.0;
+    return DfCoating((bits >> 8u) & 7u, f32((bits >> 11u) & 127u) / 127.0, f32((bits >> 18u) & 127u) / 127.0, sq((ior - 1.0) / (ior + 1.0)));
+}
+
+fn df_lobe_rough(rough: f32, varies: f32, relief: f32) -> f32 {
+    return sqrt(clamp(rough * rough + min(varies, 0.18) + relief, 0.0016, 1.0));
+}
+
+fn df_baked_res(slot: u32, p: vec2f, span: f32) -> DfSurfaceSample {
+    let config = df_surfaces.layer[slot];
+    let lod = max(config.y, log2(max(0.001, span * config.w)) - 0.36);
+    let tex = textureSampleLevel(df_materials_rgb, df_tile_sampler, p, i32(slot), lod);
+    let nrm = textureSampleLevel(df_materials_orm, df_tile_sampler, p, i32(slot), lod);
+    let tangent = max(vec2f(-1.0), (nrm.xy * 255.0 - 128.0) / 127.0);
+    return DfSurfaceSample(rgb(tex.rgb), tex.a, tangent, nrm.z, nrm.w);
+}
+
+fn df_surface_alpha(slot: u32, p: vec2f, lod: f32) -> f32 {
+    return textureSampleLevel(df_materials_rgb, df_tile_sampler, p, i32(slot), lod).a;
+}
+
+fn df_detail_tex(p: vec2f, lod: f32) -> vec4f {
+    return textureSampleLevel(df_material_map, df_tile_sampler, p, lod);
+}
+
+fn df_cotangent_model(gn: vec3f, bump: vec2f, dx: vec3f, dy: vec3f, ds: vec2f, dt: vec2f, tangent: vec4f) -> vec3f {
+    if ((abs(tangent.w) > 0.5) && ((f.shading.x & DF_SHADE_VERTEX_TANGENTS) != 0u)) {
+        let along = tangent.xyz - gn * dot(gn, tangent.xyz);
+        if (dot(along, along) > 1e-12) {
+            let t_axis = normalize(along);
+            let b_axis = cross(gn, t_axis) * sign(tangent.w);
+            return normalize(gn * sqrt(max(0.035, 1.0 - dot(bump, bump))) + t_axis * bump.x + b_axis * bump.y);
+        }
+    }
+    let a = cross(dy, gn);
+    let b = cross(gn, dx);
+    let t_v = a * ds.x + b * dt.x;
+    let b_v = a * ds.y + b * dt.y;
+    let inv = inverseSqrt(max(1e-15, max(dot(t_v, t_v), dot(b_v, b_v))));
+    return normalize(gn * sqrt(max(0.035, 1.0 - dot(bump, bump))) + (b_v * bump.y - t_v * bump.x) * inv);
+}
+
+fn df_slab_for_res(refs_w: u32) -> vec4u {
+    var row = refs_w >> 8u;
+    if ((refs_w & 0x80000000u) != 0u) {
+        let sh = (((refs_w >> 8u) & 0x7fffffu) - 1u) * 4u;
+        if ((sh + 3u) >= arrayLength(&df_model_deltas)) { return vec4u(0u); }
+        row = df_model_deltas[sh + 3u] >> 8u;
+    }
+    if (row == 0u) { return vec4u(0u); }
+    let head = (row - 1u) * 4u;
+    if ((head + 2u) >= arrayLength(&df_model_deltas)) { return vec4u(0u); }
+    let tag = df_model_deltas[head + 2u];
+    if ((tag & DF_SLAB_FLAG) == 0u) { return vec4u(0u); }
+    let s = ((tag & 0x7fffffffu) - 1u) * 4u;
+    if ((s + 3u) >= arrayLength(&df_model_deltas)) { return vec4u(0u); }
+    return vec4u(df_model_deltas[s], df_model_deltas[s + 1u], df_model_deltas[s + 2u], df_model_deltas[s + 3u]);
+}
+
+fn df_relief_link(slot: u32) -> vec2u {
+    let base_idx = f.decal.z + DF_DECAL_ROWS * DF_DECAL_ROW_WORDS + 2u * slot;
+    if ((base_idx + 1u) >= arrayLength(&df_clusters)) { return vec2u(0u); }
+    return vec2u(df_clusters[base_idx], df_clusters[base_idx + 1u]);
+}
+
+fn df_decal_word(i: u32) -> f32 { return bitcast<f32>(df_clusters[i]); }
+fn df_decal_row(i: u32) -> vec4f { return vec4f(df_decal_word(i), df_decal_word(i + 1u), df_decal_word(i + 2u), df_decal_word(i + 3u)); }
+
+struct DfPaint { base: vec3f, rough: f32, cover: f32, normal: vec3f, metal: f32, glow: vec3f }
+
+fn df_decals_model(p: vec3f, n: vec3f, mapped: vec3f, base: vec3f, rough: f32, dx: vec3f, dy: vec3f, frag_tag: u32) -> DfPaint {
+    var out = DfPaint(base, rough, 0.0, mapped, 0.0, vec3f(0.0));
+    let cl_len = arrayLength(&df_clusters);
+    if (cl_len <= (f.decal.y + DF_DECAL_SIDE * DF_DECAL_SIDE)) { return out; }
+    var level = 0u;
+    for (; (level + 1u) < f.decal.x; level++) {
+        let g = f.decal_grid[level];
+        if (all(abs(p.xz - g.xy) < vec2f(g.w))) { break; }
+    }
+    let g = f.decal_grid[level];
+    let c = vec2u(clamp(floor((p.xz - g.xy + g.w) / g.z), vec2f(0.0), vec2f(f32(DF_DECAL_SIDE - 1u))));
+    let cell_idx = f.decal.y + (level * DF_DECAL_SIDE + c.y) * DF_DECAL_SIDE + c.x;
+    if (cell_idx >= cl_len) { return out; }
+    var cell = df_clusters[cell_idx];
+    if ((cell & 0x80000000u) != 0u) {
+        let paint_start = f.decal.y + ((cell & 0x7fffffffu) >> DF_DECAL_COUNT_BITS);
+        if ((paint_start + 2u) >= cl_len) { return out; }
+        let possible = frag_tag != 0u && (df_clusters[paint_start] & (1u << ((frag_tag + (frag_tag >> 5u)) & 31u))) != 0u;
+        cell = df_clusters[paint_start + select(1u, 2u, possible)];
+    }
+    let first = f.decal.y + (cell >> DF_DECAL_COUNT_BITS);
+    let cnt = extractBits(cell, 0u, DF_DECAL_COUNT_BITS);
+    for (var k = 0u; k < cnt; k++) {
+        if ((first + k) >= cl_len) { break; }
+        let row = f.decal.z + df_clusters[first + k] * DF_DECAL_ROW_WORDS;
+        if ((row + 23u) >= cl_len) { continue; }
+        let raw_shape = df_clusters[row + 16u];
+        let tagged = (raw_shape & 0x80000000u) != 0u;
+        let target_tag = select(0u, (raw_shape >> 2u) & 0x00ffffffu, tagged);
+        if ((target_tag != 0u) && (target_tag != frag_tag)) { continue; }
+        let is_disc = select(bitcast<f32>(raw_shape) > 0.5, (raw_shape & 1u) != 0u, tagged);
+        let across = df_decal_row(row);
+        let along = df_decal_row(row + 4u);
+        let ahead = df_decal_row(row + 8u);
+        let q = vec3f(dot(across, vec4f(p, 1.0)), dot(along, vec4f(p, 1.0)), dot(ahead, vec4f(p, 1.0)));
+        if (any(abs(q) > vec3f(1.0))) { continue; }
+        let tint = df_decal_row(row + 12u);
+        let form = df_decal_row(row + 16u);
+        let more = df_decal_row(row + 20u);
+        let rim = select(max(abs(q.x), abs(q.z)), length(q.xz), is_disc);
+        var a = tint.a * (1.0 - smoothstep(1.0 - max(form.y, 0.001), 1.0, rim))
+            * (1.0 - smoothstep(0.8, 1.0, abs(q.y)))
+            * smoothstep(0.15, 0.45, abs(dot(n, normalize(along.xyz))));
+        var color = tint.rgb;
+        var paint_rough = form.z;
+        var paint_metal = more.w;
+        var light_col = color;
+        if (form.w > 0.0) {
+            let slot = u32(form.w) - 1u;
+            if (slot < DF_MATERIAL_COUNT) {
+                let uv = q.xz * 0.5 + 0.5;
+                let dux = dot(across.xyz, dx);
+                let dvx = dot(ahead.xyz, dx);
+                let duy = dot(across.xyz, dy);
+                let dvy = dot(ahead.xyz, dy);
+                let span = 0.5 * max(length(vec2f(dux, dvx)), length(vec2f(duy, dvy)));
+                let s = df_baked_res(slot, uv, span);
+                color *= s.base;
+                light_col = color;
+                a *= s.alpha;
+                paint_rough = select(s.roughness, form.z, form.z >= 0.0);
+                paint_metal = select(s.metal, more.w, more.w >= 0.0);
+                if (more.z > 0.0) {
+                    let t_dir = normalize(across.xyz - n * dot(across.xyz, n) + vec3f(1e-12, 0.0, 0.0));
+                    let b_dir = normalize(ahead.xyz - n * dot(ahead.xyz, n) + vec3f(1e-12, 0.0, 0.0));
+                    let d_nrm = s.detail * more.z;
+                    let bent = normalize(n * sqrt(max(0.035, 1.0 - dot(d_nrm, d_nrm))) + t_dir * d_nrm.x - b_dir * d_nrm.y);
+                    out.normal = normalize(mix(out.normal, bent, a) + vec3f(1e-12, 0.0, 0.0));
+                }
+                if ((more.x > 0.0) && ((u32(more.x) - 1u) < DF_MATERIAL_COUNT)) {
+                    light_col = tint.rgb * df_baked_res(u32(more.x) - 1u, uv, span).base;
+                }
+            }
+        }
+        out.base = mix(out.base, color, a);
+        if (paint_rough >= 0.0) { out.rough = mix(out.rough, paint_rough, a); }
+        out.metal = select(out.metal * (1.0 - a), mix(out.metal, paint_metal, a), paint_metal >= 0.0);
+        out.glow = mix(out.glow, light_col * more.y, a);
+        out.cover = max(out.cover, a);
+    }
+    return out;
+}
+
+struct DfDetail {
+    uv: vec2f,
+    occlusion: f32,
+    shadow: f32,
+    axis: vec4f,
+    iris: f32,
+    cornea: f32,
+    limbus: f32,
+    forward: vec3f,
+    blend: f32,
+    layer: u32,
+}
+
+fn df_parallax_search(slot: u32, uv: vec2f, shift: vec2f, lod: f32, steps: f32) -> vec3f {
+    let st = 1.0 / steps;
+    var depth_v = 0.0;
+    var gap = 1.0 - df_surface_alpha(slot, uv, lod);
+    var last_depth = 0.0;
+    var last_gap = gap;
+    for (var i = 0.0; (i < steps) && (gap > depth_v); i += 1.0) {
+        last_depth = depth_v;
+        last_gap = gap - depth_v;
+        depth_v += st;
+        gap = 1.0 - df_surface_alpha(slot, uv + shift * depth_v, lod);
+    }
+    var lo = last_depth;
+    var hi = min(depth_v, 1.0);
+    if ((gap <= depth_v) && (hi > lo)) {
+        for (var b = 0; b < 4; b++) {
+            let mid = 0.5 * (lo + hi);
+            let h = 1.0 - df_surface_alpha(slot, uv + shift * mid, lod);
+            if (h > mid) { lo = mid; } else { hi = mid; }
+        }
+        let t = 0.5 * (lo + hi);
+        return vec3f(uv + shift * t, t);
+    }
+    let after = gap - depth_v;
+    let t = mix(last_depth, depth_v, sat(last_gap / max(1e-5, last_gap - after)));
+    return vec3f(uv + shift * t, t);
+}
+
+fn df_parallax_shadow(slot: u32, uv: vec2f, rise: vec2f, depth_v: f32, lod: f32, toward: f32) -> f32 {
+    var over = 0.0;
+    let n_steps = DF_PARALLAX_STEPS.z;
+    for (var k = 1.0; k <= n_steps; k += 1.0) {
+        let s = depth_v * k / n_steps;
+        let ray = 1.0 - depth_v + s;
+        let sample_h = df_surface_alpha(slot, uv + rise * s, lod);
+        let diff = max(0.0, sample_h - ray);
+        let horizon_h = diff / max(s, 0.12);
+        let penumbra = 1.0 - k / (n_steps + 1.0);
+        over = max(over, max(diff * 4.0, horizon_h * 0.55) * penumbra);
+    }
+    let grazing = smoothstep(0.02, 0.18, toward);
+    return 1.0 - sat(over) * grazing;
+}
+
+fn df_eval_blend_mask(slab_z: u32, mask_map: f32, h: f32, ny: f32, vertex_r: f32, world_p: vec3f, blend_byte: u32, blend_weight_mode: bool) -> f32 {
+    let mode = slab_z & 7u;
+    let contrast = f32((slab_z >> 3u) & 127u) * (1.0 / 127.0);
+    let slope_bias = f32((slab_z >> 10u) & 127u) * (2.0 / 127.0) - 1.0;
+    let slope_sharp = f32((slab_z >> 17u) & 127u) * (1.0 / 127.0);
+    let height_bias = f32((slab_z >> 24u) & 127u) * (2.0 / 127.0) - 1.0;
+    let edge = max(0.04, 1.0 - 0.96 * contrast);
+    let slope_edge = max(0.02, 1.0 - 0.96 * slope_sharp);
+    let has_ov = blend_byte != 0u;
+    let ov_weight = select(1.0, f32(blend_byte - 1u) / 254.0, has_ov && blend_weight_mode);
+    let ov_offset = select(0.0, (f32(blend_byte) - 128.0) / 127.0, has_ov && !blend_weight_mode);
+    if (mode == 0u) {
+        if (has_ov && blend_weight_mode) { return ov_weight; }
+        let m = sat(mask_map + ov_offset);
+        return sat((m + height_bias * 0.5 - 0.5) / edge + 0.5);
+    }
+    if (mode == 1u) {
+        let drive = select(sat(mask_map + ov_offset), ov_weight, has_ov && blend_weight_mode);
+        let raw = drive + height_bias * 0.5 + (drive - h) * (0.5 + 0.5 * contrast);
+        return sat((raw - 0.5) / edge + 0.5);
+    }
+    if (mode == 2u) {
+        let sf = sat((ny - slope_bias) / slope_edge + 0.5);
+        let raw = select(sat(sf + ov_offset), sf * ov_weight, has_ov && blend_weight_mode);
+        return sat((raw - 0.5) / edge + 0.5);
+    }
+    if (mode == 3u) {
+        let sf = sat((ny - slope_bias) / slope_edge + 0.5);
+        let cov = select(sat(0.5 + height_bias * 0.5 + ov_offset), ov_weight, has_ov && blend_weight_mode);
+        let raw = cov + (cov - h) * (0.5 + 0.5 * contrast);
+        return sat((raw - 0.5) / edge + 0.5) * sf;
+    }
+    if (mode == 4u) {
+        let drive = select(sat(vertex_r + ov_offset), sat(vertex_r) * ov_weight, has_ov && blend_weight_mode);
+        let raw = drive + height_bias * 0.5 + (drive - h) * (0.5 * contrast);
+        return sat((raw - 0.5) / edge + 0.5);
+    }
+    let np = world_p * 0.75;
+    let no = f.origin.xyz * 0.75;
+    let n0 = anchored_noise(np.xz + vec2f(np.y * 0.37, -np.y * 0.29), no.xz + vec2f(no.y * 0.37, -no.y * 0.29));
+    let n1 = anchored_noise(np.xz * 2.13 + vec2f(17.3 + np.y * 0.81, 9.7 - np.y * 0.63), no.xz * 2.13 + vec2f(no.y * 0.81, -no.y * 0.63));
+    let mn = sat(n0 * 0.65 + n1 * 0.35);
+    let drive = select(sat(mn + ov_offset), sat(mn + (ov_weight - 0.5) * 2.0), has_ov && blend_weight_mode);
+    let raw = drive + height_bias * 0.5 + (drive - h) * (0.35 * contrast);
+    return sat((raw - 0.5) / edge + 0.5);
+}
+
+fn df_surface_detail(
+    slot: u32, layer: DfCoating, uv0: vec2f, gn: vec3f, V: vec3f,
+    dx: vec3f, dy: vec3f, ds: vec2f, dt: vec2f, bend_x: vec3f, bend_y: vec3f,
+    pos_w: f32, blend_byte: u32, blend_weight_mode: bool, world_p: vec3f,
+    vertex_r: f32, slab_z: u32, tangent: vec4f, enable_eye: bool,
+) -> DfDetail {
+    var out = DfDetail(uv0, 1.0, 1.0, vec4f(0.0), 0.0, 0.0, 0.0, gn, 0.0, 0u);
+    let features = f.shading.x;
+    let det = dot(gn, cross(dx, dy));
+    if (abs(det) < 1e-24) { return out; }
+    let a = cross(dy, gn);
+    let b = cross(gn, dx);
+    let gu = (a * ds.x + b * dt.x) / det;
+    let gv = (a * ds.y + b * dt.y) / det;
+    let span = max(length(ds), length(dt));
+
+    if (enable_eye && (layer.family == 7u) && ((features & DF_SHADE_EYES) != 0u)) {
+        let radius = layer.weight * 0.5;
+        let c = uv0 - 0.5;
+        let r0 = length(c);
+        let m = ds.x * dt.y - ds.y * dt.x;
+        if (abs(m) > 1e-14) {
+            let along_u = (bend_x * dt.y - bend_y * ds.y) / m;
+            let along_v = (bend_y * ds.x - bend_x * dt.x) / m;
+            out.forward = normalize(gn - along_u * c.x - along_v * c.y + vec3f(1e-12, 0.0, 0.0));
+        }
+        let lift = 1.0 / max(dot(gn, out.forward), 0.2);
+        let pu = gu - gn * (dot(gu, out.forward) * lift);
+        let pv = gv - gn * (dot(gv, out.forward) * lift);
+        let metres = 2.0 / max(1e-6, length(pu) + length(pv));
+        let deepest = layer.rough * radius * metres;
+        let k = sqrt(layer.reflectance);
+        let ray = refract(-V, gn, (1.0 - k) / (1.0 + k));
+        let down = max(dot(ray, -out.forward), 0.1);
+        var e = uv0;
+        for (var i = 0; i < 2; i++) {
+            let r = length(e - 0.5) / max(radius, 1e-4);
+            let lateral = ray * (deepest * max(0.0, 1.0 - r * r) / down);
+            e = uv0 + vec2f(dot(pu, lateral), dot(pv, lateral));
+        }
+        out.iris = 1.0 - smoothstep(radius * 0.94, radius * 1.02, r0);
+        out.uv = mix(uv0, e, out.iris);
+        out.cornea = 1.0 - smoothstep(radius * 1.04, radius * 1.22, r0);
+        out.limbus = smoothstep(radius * 0.72, radius, r0) * (1.0 - smoothstep(radius, radius * 1.16, r0));
+    }
+
+    if (slot >= DF_MATERIAL_COUNT) { return out; }
+    let link = df_relief_link(slot);
+    let relief_1 = link.x & 0xffffu;
+    if (relief_1 == 0u) { return out; }
+    let relief = relief_1 - 1u;
+    if (relief >= DF_MATERIAL_COUNT) { return out; }
+    let config = df_surfaces.layer[relief];
+    if (config.x <= 0.0) { return out; }
+    let lod = max(config.y, log2(max(0.001, span * config.w)) - 0.36);
+    let is_skin = (link.y & 0x80000000u) != 0u;
+    let height = select(f32(link.y & 255u) * DF_HEIGHT_STEP_M, 0.0, is_skin);
+    let nv = dot(V, gn);
+    if ((height > 0.0) && (nv > 0.0) && ((features & DF_SHADE_PARALLAX) != 0u) && (layer.family != 7u)) {
+        let horizon_fade = smoothstep(0.06, 0.32, nv);
+        let eff_height = height * horizon_fade;
+        let tilt = max(nv, 0.22);
+        let reach = sqrt(max(0.0, 1.0 - nv * nv)) / tilt * eff_height * f.lens.x * pos_w;
+        var hit_depth = -1.0;
+        if ((reach >= DF_PARALLAX_PIXELS) && (eff_height > 0.0)) {
+            let reach_fade = smoothstep(DF_PARALLAX_PIXELS, DF_PARALLAX_PIXELS * 2.5, reach);
+            let shift = -vec2f(dot(gu, V), dot(gv, V)) * (eff_height * reach_fade) / tilt;
+            if (f.settings.x == 1u) {
+                out.uv = uv0 + shift * tilt * (1.0 - df_surface_alpha(relief, uv0, lod));
+            } else {
+                let steps = clamp(min(mix(DF_PARALLAX_STEPS.x, DF_PARALLAX_STEPS.y, 1.0 - nv), reach), DF_PARALLAX_STEPS.x, DF_PARALLAX_STEPS.y);
+                let hit = df_parallax_search(relief, uv0, shift, lod, round(steps));
+                out.uv = hit.xy;
+                hit_depth = hit.z;
+            }
+        }
+        if ((f.settings.x != 1u) && (eff_height > 0.0)) {
+            let toward = dot(f.sun.xyz, gn);
+            if (toward > 0.0) {
+                let sun_tilt = max(toward, 0.16);
+                let sun_reach = sqrt(max(0.0, 1.0 - toward * toward)) / sun_tilt * eff_height * f.lens.x * pos_w;
+                if (sun_reach >= DF_PARALLAX_PIXELS) {
+                    let depth_v = select(1.0 - df_surface_alpha(relief, out.uv, lod), hit_depth, hit_depth >= 0.0);
+                    if (depth_v > 0.0) {
+                        let s_fade = smoothstep(DF_PARALLAX_PIXELS, DF_PARALLAX_PIXELS * 2.5, sun_reach);
+                        let rise = vec2f(dot(gu, f.sun.xyz), dot(gv, f.sun.xyz)) * (eff_height * s_fade) / sun_tilt;
+                        out.shadow = df_parallax_shadow(relief, out.uv, rise, depth_v, lod, toward);
+                    }
+                }
+            }
+        }
+    }
+
+    let held = df_baked_res(relief, out.uv, span);
+    if ((features & DF_SHADE_OCCLUSION_MAPS) != 0u) { out.occlusion = held.base.r; }
+    if (((features & DF_SHADE_ANISOTROPY) != 0u) && (held.roughness > 0.004) && (layer.family <= 1u)) {
+        var t = normalize(gu + vec3f(1e-20, 0.0, 0.0)) * held.detail.x - normalize(gv + vec3f(1e-20, 0.0, 0.0)) * held.detail.y;
+        if ((abs(tangent.w) > 0.5) && ((features & DF_SHADE_VERTEX_TANGENTS) != 0u)) {
+            let along = tangent.xyz - gn * dot(gn, tangent.xyz);
+            if (dot(along, along) > 1e-12) {
+                let t_ax = normalize(along);
+                let b_ax = cross(gn, t_ax) * sign(tangent.w);
+                t = t_ax * held.detail.x + b_ax * held.detail.y;
+            }
+        }
+        out.axis = vec4f(normalize(t - gn * dot(t, gn) + vec3f(1e-12, 0.0, 0.0)), held.roughness);
+    }
+
+    let second = select(link.x >> 16u, 0u, is_skin);
+    if ((second > 0u) && ((second - 1u) < DF_MATERIAL_COUNT) && ((features & DF_SHADE_LAYER_BLEND) != 0u) && (df_surfaces.layer[second - 1u].x > 0.0)) {
+        if ((slab_z & DF_SLAB_FLAG) != 0u) {
+            out.blend = df_eval_blend_mask(slab_z, held.base.g, held.alpha, gn.y, vertex_r, world_p, blend_byte, blend_weight_mode);
+        } else if ((blend_byte != 0u) && blend_weight_mode) {
+            out.blend = f32(blend_byte - 1u) / 254.0;
+        } else {
+            let follow = f32((link.y >> 8u) & 15u) / 15.0;
+            let edge = 1.0 - 0.98 * f32((link.y >> 12u) & 15u) / 15.0;
+            var mask_v = held.base.g;
+            if (blend_byte != 0u) { mask_v = sat(mask_v + (f32(blend_byte) - 128.0) / 127.0); }
+            out.blend = sat((mask_v + follow * (mask_v - held.alpha) - 0.5) / edge + 0.5);
+        }
+        out.layer = second - 1u;
+        out.axis.w *= 1.0 - out.blend;
+    }
+    return out;
+}
+
+fn df_skin_pores(uv: vec2f, dx: vec3f, dy: vec3f, ds: vec2f, dt: vec2f) -> vec4f {
+    let span = max(1e-20, dot(ds, ds) + dot(dt, dt));
+    let level = log2(max(1e-3, sqrt((dot(dx, dx) + dot(dy, dy)) / span) / 0.021));
+    let low = floor(level);
+    let rate = exp2(low);
+    let lod = log2(max(1e-6, 256.0 * rate * sqrt(0.5 * span)));
+    let fine = mix(df_detail_tex(uv * rate, lod), df_detail_tex(uv * rate * 2.0, lod + 1.0), smoothstep(0.35, 0.65, level - low));
+    let lost = sat(lod * 0.4);
+    return vec4f((fine.rg - 0.5) * 0.18, mix(0.7 + 0.3 * smoothstep(0.28, 0.52, fine.a), 0.92, lost), 0.004 * lost);
+}
+
+fn df_fibre_flow_world(gn: vec3f, vcol_a: f32) -> vec3f {
+    let raw_w = vcol_a * 2.0 - 1.0;
+    let st = round(raw_w * 127.0);
+    if (abs(st) < 0.5) { return vec3f(0.0); }
+    let side = normalize(cross(gn, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(gn.y) * 127.0 > 114.5)));
+    let angle = (st - 0.5 * sign(st)) * 0.024736950;
+    return side * cos(angle) + cross(gn, side) * sin(angle);
+}
+
+fn df_fibre_axis(n: vec3f, gn: vec3f, stored: vec3f, dx: vec3f, dy: vec3f, ds: vec2f, dt: vec2f) -> vec3f {
+    let det = ds.x * dt.y - ds.y * dt.x;
+    let span = dot(ds, ds) * dot(dt, dt);
+    var along = stored;
+    if (dot(stored, stored) <= 0.0) {
+        along = (dy * ds.x - dx * dt.x) * select(-1.0, 1.0, det >= 0.0);
+        if ((det * det) <= (1e-6 * span)) {
+            let side = select(-1.0, 1.0, dot(dx, cross(dy, gn)) >= 0.0);
+            along = (cross(dy, gn) * ds.y + cross(gn, dx) * dt.y) * side;
+        }
+    }
+    var flat = along - gn * dot(gn, along);
+    if ((dot(flat, flat) <= (1e-6 * dot(along, along))) || (dot(along, along) < 1e-30)) {
+        let fall = select(vec3f(0.0, -1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(gn.y) > 0.999);
+        flat = fall - gn * dot(gn, fall);
+    }
+    flat = normalize(flat);
+    let bent = flat - n * dot(n, flat);
+    return select(flat, normalize(bent), dot(bent, bent) > 0.06);
+}
+
+fn df_pack_rgb5(c: vec3f) -> u32 {
+    let s = sqrt(clamp(c, vec3f(0.0), vec3f(1.0)));
+    let q = vec3u(round(s * 31.0));
+    return (q.x & 31u) | ((q.y & 31u) << 5u) | ((q.z & 31u) << 10u);
+}
+
+fn df_f0_to_ior_u8(f0_val: f32) -> u32 {
+    let s = sqrt(clamp(f0_val, 0.0, 0.1836));
+    let ior = (1.0 + s) / max(1.0 - s, 0.01);
+    return u32(round(sat((ior - 1.0) / 1.5) * 255.0));
+}
+
+"#

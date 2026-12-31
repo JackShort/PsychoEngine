@@ -1,0 +1,454 @@
+/// The ground, lines and solids of a window into a level.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Window Ground Tiles (`crates/world/src/levels/window/tiles.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct WindowTilesConfig {
+    pub segments: u32
+    pub seed: u32
+    pub relief: f32
+    pub max_seam: f32
+    pub ridges: f32
+}
+
+pub fn WindowTilesConfig.default() -> WindowTilesConfig {
+    WindowTilesConfig {
+        segments: 32u32
+        seed: 83u32
+        relief: 0.0f32
+        max_seam: 0.02f32
+        ridges: 0.0f32
+    }
+}
+
+@inline
+@deterministic
+priv fn tile_rotl(v: u32, k: u32) -> u32 {
+    (v << k) | (v >> (32u32 - k))
+}
+
+@inline
+@deterministic
+priv fn tile_key_i64(v: i64) -> u32 {
+    let lo = (v & 0xffff_ffffi64).to_u32()
+    let hi = ((v >> 32i64) & 0xffff_ffffi64).to_u32()
+    mix(lo) ^ tile_rotl(mix(hi), 13u32)
+}
+
+@inline
+@deterministic
+priv fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+@inline
+@deterministic
+priv fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+/// Exact integer-addressed smooth value noise matching `levels/window/tiles.rs::noise`.
+/// Seam-free across cell boundaries even near `i32` extremes!
+@deterministic
+pub fn window_tile_noise(x: i64, z: i64, period: i64, seed: u32) -> f32 {
+    let p = if period < 1i64 { 1i64 } else { period }
+    let ix = div_euclid_i64(x, p)
+    let iz = div_euclid_i64(z, p)
+    let tx = rem_euclid_i64(x, p).to_f32() / p.to_f32()
+    let tz = rem_euclid_i64(z, p).to_f32() / p.to_f32()
+    let u = tx * tx * (3.0f32 - 2.0f32 * tx)
+    let v = tz * tz * (3.0f32 - 2.0f32 * tz)
+
+    let r00 = (mix(tile_key_i64(ix) ^ tile_rotl(tile_key_i64(iz), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+    let r10 = (mix(tile_key_i64(ix + 1i64) ^ tile_rotl(tile_key_i64(iz), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+    let r01 = (mix(tile_key_i64(ix) ^ tile_rotl(tile_key_i64(iz + 1i64), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+    let r11 = (mix(tile_key_i64(ix + 1i64) ^ tile_rotl(tile_key_i64(iz + 1i64), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+
+    let row0 = r00 * (1.0f32 - u) + r10 * u
+    let row1 = r01 * (1.0f32 - u) + r11 * u
+    row0 * (1.0f32 - v) + row1 * v
+}
+
+/// Adds globally addressed relief & ridges and quantizes to signed centimetres (`tiles.rs::Tiles::finish`).
+@deterministic
+pub fn window_tile_finish(cfg: WindowTilesConfig, h0: f32, gx: i64, gz: i64) -> i16 {
+    let h = h0
+    if cfg.relief > 0.0f32 {
+        h += cfg.relief * (
+            window_tile_noise(gx, gz, 16i64, cfg.seed) * 1.35f32
+            + window_tile_noise(gx, gz, 8i64, cfg.seed ^ 771u32) * 0.50f32
+            + window_tile_noise(gx, gz, 4i64, cfg.seed ^ 23u32) * 0.15f32
+            - 1.0f32
+        )
+    }
+    if cfg.ridges > 0.0f32 {
+        let n = cfg.segments.to_i64()
+        h += cfg.ridges * (
+            window_tile_noise(gx, gz, 8i64 * n, cfg.seed ^ 0x51edu32) * 1.4f32
+            + window_tile_noise(gx, gz, 4i64 * n, cfg.seed ^ 0x2b7eu32) * 0.45f32
+            + window_tile_noise(gx, gz, 2i64 * n, cfg.seed ^ 0x0d3au32) * 0.15f32
+            - 1.0f32
+        )
+    }
+    std.f32.round(pe_math.f32_clamp(h, -327.67f32, 327.67f32) * 100.0f32).to_i16()
+}
+
+/// Exact diagonal triangle evaluation on a ground quad (`tiles.rs::triangle`).
+/// Opposite corners `(0,0)` and `(1,1)` form the diagonal, matching `Mesh.face(a-edge-2, a-1, a, a-edge-1)`.
+@deterministic
+@inline
+pub fn window_triangle(u: f32, v: f32, v00: f32, v10: f32, v01: f32, v11: f32) -> f32 {
+    if u >= v {
+        v00 * (1.0f32 - u) + v10 * (u - v) + v11 * v
+    } else {
+        v00 * (1.0f32 - v) + v01 * (v - u) + v11 * u
+    }
+}
+
+/// Terrain height in metres at an integer sample on an otherwise flat tile.
+@deterministic
+pub fn window_tile_height(cfg: WindowTilesConfig, gx: i64, gz: i64) -> f32 {
+    window_tile_finish(cfg, 0.0f32, gx, gz).to_f32() * 0.01f32
+}
+
+// ---------------------------------------------------------------------------
+// Segment Cell-Plane Traversal (`crates/world/src/levels/window/segment.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct WindowSegment {
+    pub from: [f32; 3]
+    pub to: [f32; 3]
+}
+
+pub struct WindowInterval {
+    pub cell: CellCoord
+    pub owner: Option<str>
+    pub start: f64
+    pub end: f64
+    pub metres: f64
+    pub ground: Option<f32>
+}
+
+pub struct WindowTrace {
+    pub origin: CellCoord
+    pub from: CellAddress
+    pub to: CellAddress
+    pub metres: f64
+    pub intervals: Vec<WindowInterval>
+    pub lookups: u64
+    pub unowned_metres: f64
+}
+
+priv fn sort_dedup_f64(mut xs: Vec<f64>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        if out.len() == 0u64 || xs[i] != out[out.len() - 1u64] {
+            out.push(xs[i])
+        }
+    }
+    xs.clear()
+    for i in 0u64..out.len() { xs.push(out[i]) }
+}
+
+/// Exact 3D cell-plane trace across a level grid (`levels/window/segment.rs::Layout::trace`).
+@deterministic
+pub fn trace_level_segment(
+    grid: CellGrid,
+    origin: CellCoord,
+    terrain: Terrain,
+    seg: WindowSegment,
+) -> Result<WindowTrace, str> {
+    let from = CellAddress.new(origin, seg.from, grid.size)?
+    let to = CellAddress.new(origin, seg.to, grid.size)?
+    let size: f64 = grid.size.to_f64()
+    let ax = seg.from[0u64].to_f64()
+    let ay = seg.from[1u64].to_f64()
+    let az = seg.from[2u64].to_f64()
+    let bx = seg.to[0u64].to_f64()
+    let by = seg.to[1u64].to_f64()
+    let bz = seg.to[2u64].to_f64()
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let metres = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if metres == 0.0 {
+        return .Err("segment endpoints must be distinct")
+    }
+
+    let cuts = Vec.new<f64>()
+    cuts.push(0.0)
+    cuts.push(1.0)
+    let fc = from.cell.to_array()
+    let tc = to.cell.to_array()
+    let oc = origin.to_array()
+    let a_arr: [f64; 3] = [ax, ay, az]
+    let b_arr: [f64; 3] = [bx, by, bz]
+
+    for axis in 0u64..3u64 {
+        let lo = if fc[axis] < tc[axis] { fc[axis] } else { tc[axis] }
+        let hi = if fc[axis] > tc[axis] { fc[axis] } else { tc[axis] }
+        let count = i32_abs_diff(lo, hi).to_u64()
+        if cuts.len() + count > 514u64 {
+            return .Err("segment exceeds 512 cell-plane crossings")
+        }
+        let span = b_arr[axis] - a_arr[axis]
+        if span != 0.0 {
+            for step in 1u64..(count + 1u64) {
+                let off: i64 = lo.to_i64() - oc[axis].to_i64() + step.to_i64()
+                let t = ((off.to_f64() - 0.5) * size - a_arr[axis]) / span
+                if t > 0.0 && t < 1.0 {
+                    cuts.push(t)
+                }
+            }
+        }
+    }
+    sort_dedup_f64(mut cuts)
+
+    let intervals = Vec.with_capacity<WindowInterval>(cuts.len())
+    let unowned: f64 = 0.0
+    for k in 0u64..(cuts.len() - 1u64) {
+        let s0 = cuts[k]
+        let s1 = cuts[k + 1u64]
+        let mid = (s0 + s1) * 0.5
+        let px = ax + dx * mid
+        let py = ay + dy * mid
+        let pz = az + dz * mid
+        let c_arr: [i32; 3] = [0i32; 3]
+        let p_arr: [f64; 3] = [px, py, pz]
+        for axis in 0u64..3u64 {
+            let off_i = std.f64.floor(p_arr[axis] / size + 0.5).to_i32()
+            match checked_add_i32(oc[axis], off_i) {
+                .Some(v) => c_arr[axis] = v
+                .None => return .Err("cell address overflow")
+            }
+        }
+        let cell = CellCoord.from_array(c_arr)
+        let owner = grid.find_name(cell)
+        let length = (s1 - s0) * metres
+        if owner is .None {
+            unowned += length
+        }
+        let ground: Option<f32> = if cell == origin || (cell.y == origin.y && cell_distance(origin, cell) <= 1u32) {
+            .Some(terrain.height(px.to_f32(), pz.to_f32()))
+        } else {
+            .None
+        }
+        intervals.push(WindowInterval {
+            cell: cell
+            owner: move owner
+            start: s0
+            end: s1
+            metres: length
+            ground: ground
+        })
+    }
+    let lookups = intervals.len()
+    .Ok(WindowTrace {
+        origin: origin
+        from: from
+        to: to
+        metres: metres
+        intervals: move intervals
+        lookups: lookups
+        unowned_metres: unowned
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Boundary Collision Window (`crates/world/src/levels/window/collision.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct WindowCollisionConfig {
+    pub tags: Vec<str>
+    pub margin: f32
+    pub limit: u64
+    pub max_triangles: u64
+    pub max_vertices: u64
+}
+
+pub fn WindowCollisionConfig.default() -> WindowCollisionConfig {
+    let tags = Vec.new<str>()
+    tags.push("solid")
+    WindowCollisionConfig {
+        tags: move tags
+        margin: 2.0f32
+        limit: 128u64
+        max_triangles: 32768u64
+        max_vertices: 65536u64
+    }
+}
+
+pub struct BoundarySolid {
+    pub entity_id: str
+    pub owner_cell: CellCoord
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub triangles: u64
+    pub vertices: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoundaryQueryHit {
+    pub solid_index: u64
+    pub t_enter: f32
+    pub t_exit: f32
+    pub hit: bool
+}
+
+/// Static solid index selecting neighboring boundary solids within `size/2 + margin`
+/// and running deterministic AABB/ray boundary queries (with `SimPool` batch support).
+pub struct BoundarySolidIndex {
+    pub cell_size: u32
+    pub margin: f32
+    pub solids: Vec<BoundarySolid>
+}
+
+pub fn BoundarySolidIndex.new(cell_size: u32, margin: f32) -> BoundarySolidIndex {
+    BoundarySolidIndex { cell_size, margin, solids: Vec.new<BoundarySolid>() }
+}
+
+pub fn BoundarySolidIndex.insert(mut idx: BoundarySolidIndex, move solid: BoundarySolid) {
+    idx.solids.push(move solid)
+}
+
+/// Selects solids from neighbor cells whose bounds reach inside `origin`'s boundary margin.
+pub fn BoundarySolidIndex.select_for_cell(
+    idx: BoundarySolidIndex,
+    origin: CellCoord,
+    cfg: WindowCollisionConfig,
+) -> Result<Vec<u64>, str> {
+    let half = idx.cell_size.to_f64() * 0.5
+    let edge = half + cfg.margin.to_f64()
+    let selected = Vec.new<u64>()
+    let total_tris: u64 = 0u64
+    let total_verts: u64 = 0u64
+
+    for i in 0u64..idx.solids.len() {
+        let s = idx.solids[i]
+        let dist = cell_distance(s.owner_cell, origin)
+        if dist == 0u32 || dist > 1u32 { continue }
+        let off = stream_offset(s.owner_cell, origin, idx.cell_size)
+        let lo0 = off[0u64] + s.min[0u64].to_f64()
+        let hi0 = off[0u64] + s.max[0u64].to_f64()
+        let lo1 = off[1u64] + s.min[1u64].to_f64()
+        let hi1 = off[1u64] + s.max[1u64].to_f64()
+        let lo2 = off[2u64] + s.min[2u64].to_f64()
+        let hi2 = off[2u64] + s.max[2u64].to_f64()
+        if hi0 >= -edge && lo0 <= edge && hi1 >= -edge && lo1 <= edge && hi2 >= -edge && lo2 <= edge {
+            if selected.len() >= cfg.limit {
+                return .Err("boundary collision solid count exceeds limit")
+            }
+            total_tris += s.triangles
+            total_verts += s.vertices
+            if total_tris > cfg.max_triangles || total_verts > cfg.max_vertices {
+                return .Err("boundary collision geometry budget exceeded")
+            }
+            selected.push(i)
+        }
+    }
+    .Ok(move selected)
+}
+
+/// Exact slab ray-vs-AABB intersection in `origin`'s frame.
+@deterministic
+priv fn slab_intersect_origin(
+    s: BoundarySolid,
+    origin: CellCoord,
+    cell_size: u32,
+    seg_from: [f32; 3],
+    seg_to: [f32; 3],
+) -> (bool, f32, f32) {
+    let off = stream_offset(s.owner_cell, origin, cell_size)
+    let lo: [f32; 3] = [
+        (off[0u64] + s.min[0u64].to_f64()).to_f32(),
+        (off[1u64] + s.min[1u64].to_f64()).to_f32(),
+        (off[2u64] + s.min[2u64].to_f64()).to_f32(),
+    ]
+    let hi: [f32; 3] = [
+        (off[0u64] + s.max[0u64].to_f64()).to_f32(),
+        (off[1u64] + s.max[1u64].to_f64()).to_f32(),
+        (off[2u64] + s.max[2u64].to_f64()).to_f32(),
+    ]
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = 1.0f32
+    for axis in 0u64..3u64 {
+        let d = seg_to[axis] - seg_from[axis]
+        if std.f32.abs(d) < 1e-8f32 {
+            if seg_from[axis] < lo[axis] || seg_from[axis] > hi[axis] {
+                return (false, 0.0f32, 0.0f32)
+            }
+        } else {
+            let inv = 1.0f32 / d
+            let t0 = (lo[axis] - seg_from[axis]) * inv
+            let t1 = (hi[axis] - seg_from[axis]) * inv
+            let ta = if t0 < t1 { t0 } else { t1 }
+            let tb = if t0 < t1 { t1 } else { t0 }
+            if ta > tmin { tmin = ta }
+            if tb < tmax { tmax = tb }
+            if tmin > tmax { return (false, 0.0f32, 0.0f32) }
+        }
+    }
+    (true, tmin, tmax)
+}
+
+/// Deterministic nearest boundary collision query for a segment in `origin`'s frame.
+@deterministic
+pub fn BoundarySolidIndex.query_segment(
+    idx: BoundarySolidIndex,
+    origin: CellCoord,
+    seg: WindowSegment,
+) -> BoundaryQueryHit {
+    let best = BoundaryQueryHit { solid_index: 0u64, t_enter: 2.0f32, t_exit: 0.0f32, hit: false }
+    for i in 0u64..idx.solids.len() {
+        let (ok, te, tx) = slab_intersect_origin(idx.solids[i], origin, idx.cell_size, seg.from, seg.to)
+        if ok && (!best.hit || te < best.t_enter) {
+            best = BoundaryQueryHit { solid_index: i, t_enter: te, t_exit: tx, hit: true }
+        }
+    }
+    best
+}
+
+/// Deterministic `SimPool`-parallel batch boundary collision query (`1T == 2T == 4T` bit-exact!).
+@deterministic
+pub fn BoundarySolidIndex.query_segments_batch(
+    idx: BoundarySolidIndex,
+    origin: CellCoord,
+    segments: [WindowSegment],
+) -> Vec<BoundaryQueryHit> {
+    let n = segments.len()
+    let out = Vec.filled<BoundaryQueryHit>(
+        n,
+        BoundaryQueryHit { solid_index: 0u64, t_enter: 2.0f32, t_exit: 0.0f32, hit: false },
+    )
+    if n >= 16u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let sl = out.slice_mut(0u64, n)
+        std.sync.SimPool.par_chunks_mut<BoundaryQueryHit>(mut sl, 8u64, |chunk_idx: u64, mut chunk: [BoundaryQueryHit]| {
+            let base = chunk_idx * 8u64
+            for local in 0u64..chunk.len() {
+                chunk[local] = idx.query_segment(origin, segments[base + local])
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            out[i] = idx.query_segment(origin, segments[i])
+        }
+    }
+    out
+}

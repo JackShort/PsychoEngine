@@ -1,0 +1,698 @@
+/// Evaluates the expressions of a script.
+namespace world
+
+priv fn vm_eval_ast(prog: VmProgram, id: u32, mut env: VmEnv, ctx: HookCtx) -> VmVal {
+    match prog.exprs[id.to_u64()] {
+        .IntLit { v } => .Int { v }
+        .Float32Lit { v } => .Float32 { v }
+        .Float64Lit { v } => .Float64 { v }
+        .BoolLit { v } => .Bool { v }
+        .StrLit { v } => .Str { v: v.clone() }
+        .StrTemplate { parts } => {
+            let jb = JsonBuf.with_capacity(128u64)
+            let pend = parts.start.to_u64() + parts.len.to_u64()
+            for pi in parts.start.to_u64()..pend {
+                match prog.str_parts[pi] {
+                    .Lit { text } => jb.push_raw(text)
+                    .Expr { expr: pe } => {
+                        let v = vm_eval_ast(prog, pe, mut env, ctx)
+                        vm_push_val_into(mut jb, v, mut env, ctx)
+                    }
+                }
+            }
+            .Str { v: jb.into_str() }
+        }
+        .Vec3Zero => .Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+        .Vec3New { x, y, z } => {
+            let vx = vm_eval_ast(prog, x, mut env, ctx).as_f32()
+            let vy = vm_eval_ast(prog, y, mut env, ctx).as_f32()
+            let vz = vm_eval_ast(prog, z, mut env, ctx).as_f32()
+            .Vec3 { x: vx, y: vy, z: vz }
+        }
+        .BytesNew => .Bytes { buf: JsonBuf.with_capacity(512u64) }
+        .Var { slot } => {
+            if slot == VM_NO_SLOT { .Int { v: 0i64 } } else { env.slots[slot.to_u64()].clone_val() }
+        }
+        .Catch { inner, fallback } => {
+            let res = vm_eval_ast(prog, inner, mut env, ctx)
+            if res is .Fail && fallback != VM_NO_SLOT {
+                return vm_eval_ast(prog, fallback, mut env, ctx)
+            }
+            move res
+        }
+        .InlineIf { branches, else_expr } => {
+            let bend = branches.start.to_u64() + branches.len.to_u64()
+            for bi in branches.start.to_u64()..bend {
+                let br = prog.expr_branches[bi]
+                if vm_eval_ast(prog, br.cond, mut env, ctx).as_bool() {
+                    return vm_eval_ast(prog, br.val, mut env, ctx)
+                }
+            }
+            if else_expr != VM_NO_SLOT {
+                return vm_eval_ast(prog, else_expr, mut env, ctx)
+            }
+            .Int { v: 0i64 }
+        }
+        .BinOr { l, r } => {
+            if vm_eval_ast(prog, l, mut env, ctx).as_bool() { return .Bool { v: true } }
+            .Bool { v: vm_eval_ast(prog, r, mut env, ctx).as_bool() }
+        }
+        .BinAnd { l, r } => {
+            if !vm_eval_ast(prog, l, mut env, ctx).as_bool() { return .Bool { v: false } }
+            .Bool { v: vm_eval_ast(prog, r, mut env, ctx).as_bool() }
+        }
+        .Cmp { kind, l, r } => {
+            let lv = vm_eval_ast(prog, l, mut env, ctx)
+            let rv = vm_eval_ast(prog, r, mut env, ctx)
+            let res = match (lv, rv) {
+                (.Str { v: a }, .Str { v: c }) => if kind == 1u8 { a == c } else if kind == 2u8 { a != c } else { false }
+                (.StateStr, .Str { v: c }) => if kind == 1u8 { env.state_json == c } else if kind == 2u8 { env.state_json != c } else { false }
+                (.Str { v: a }, .StateStr) => if kind == 1u8 { a == env.state_json } else if kind == 2u8 { a != env.state_json } else { false }
+                (.StateStr, .StateStr) => kind == 1u8
+                (.InputStr, .Str { v: c }) => {
+                    let s = env.ensure_input_json(ctx)
+                    if kind == 1u8 { s == c } else if kind == 2u8 { s != c } else { false }
+                }
+                (.Str { v: a }, .InputStr) => {
+                    let s = env.ensure_input_json(ctx)
+                    if kind == 1u8 { a == s } else if kind == 2u8 { a != s } else { false }
+                }
+                (.Bool { v: a }, .Bool { v: c }) => if kind == 1u8 { a == c } else if kind == 2u8 { a != c } else { false }
+                (.Int { v: x }, .Int { v: y }) => {
+                    if kind == 1u8 { x == y }
+                    else if kind == 2u8 { x != y }
+                    else if kind == 3u8 { x < y }
+                    else if kind == 4u8 { x <= y }
+                    else if kind == 5u8 { x > y }
+                    else { x >= y }
+                }
+                (.Float32 { v: x }, .Float32 { v: y }) => {
+                    if kind == 1u8 { x == y }
+                    else if kind == 2u8 { x != y }
+                    else if kind == 3u8 { x < y }
+                    else if kind == 4u8 { x <= y }
+                    else if kind == 5u8 { x > y }
+                    else { x >= y }
+                }
+                _ => {
+                    let x = lv.as_f64()
+                    let y = rv.as_f64()
+                    if kind == 1u8 { x == y }
+                    else if kind == 2u8 { x != y }
+                    else if kind == 3u8 { x < y }
+                    else if kind == 4u8 { x <= y }
+                    else if kind == 5u8 { x > y }
+                    else { x >= y }
+                }
+            }
+            .Bool { v: res }
+        }
+        .Arith { op, l, r } => {
+            let lv = vm_eval_ast(prog, l, mut env, ctx)
+            let rv = vm_eval_ast(prog, r, mut env, ctx)
+            if op == 43u8 || op == 45u8 {
+                match (lv, rv) {
+                    (.Int { v: x }, .Int { v: y }) => .Int { v: if op == 43u8 { x + y } else { x - y } }
+                    (.Float32 { v: x }, .Float32 { v: y }) => .Float32 { v: if op == 43u8 { x + y } else { x - y } }
+                    _ => .Float64 { v: if op == 43u8 { lv.as_f64() + rv.as_f64() } else { lv.as_f64() - rv.as_f64() } }
+                }
+            } else {
+                match (lv, rv) {
+                    (.Int { v: x }, .Int { v: y }) => {
+                        if op == 42u8 { .Int { v: x * y } }
+                        else if op == 47u8 && y != 0i64 { .Int { v: x / y } }
+                        else if op == 37u8 && y != 0i64 { .Int { v: x % y } }
+                        else { .Int { v: 0i64 } }
+                    }
+                    (.Float32 { v: x }, .Float32 { v: y }) => {
+                        if op == 42u8 { .Float32 { v: x * y } }
+                        else if op == 47u8 && y != 0.0f32 { .Float32 { v: x / y } }
+                        else { .Float32 { v: 0.0f32 } }
+                    }
+                    _ => {
+                        let x = lv.as_f64()
+                        let y = rv.as_f64()
+                        if op == 42u8 { .Float64 { v: x * y } }
+                        else if op == 47u8 && y != 0.0f64 { .Float64 { v: x / y } }
+                        else { .Float64 { v: 0.0f64 } }
+                    }
+                }
+            }
+        }
+        .Not { inner } => .Bool { v: !vm_eval_ast(prog, inner, mut env, ctx).as_bool() }
+        .Neg { inner } => {
+            let v = vm_eval_ast(prog, inner, mut env, ctx)
+            match v {
+                .Int { v: n } => .Int { v: -n }
+                .Float32 { v: f } => .Float32 { v: -f }
+                _ => .Float64 { v: -v.as_f64() }
+            }
+        }
+        .Call1 { fn_kind, arg } => {
+            let av = vm_eval_ast(prog, arg, mut env, ctx)
+            if fn_kind == VM_CALL_SIN64 { .Float64 { v: std.f64.sin(av.as_f64()) } }
+            else if fn_kind == VM_CALL_COS64 { .Float64 { v: std.f64.cos(av.as_f64()) } }
+            else if fn_kind == VM_CALL_ABS64 { .Float64 { v: std.f64.abs(av.as_f64()) } }
+            else if fn_kind == VM_CALL_SIN32 { .Float32 { v: std.f32.sin(av.as_f32()) } }
+            else if fn_kind == VM_CALL_COS32 { .Float32 { v: std.f32.cos(av.as_f32()) } }
+            else if fn_kind == VM_CALL_ABS32 { .Float32 { v: std.f32.abs(av.as_f32()) } }
+            else if fn_kind == VM_CALL_UTF8 {
+                if av is .Fail { .Fail } else { .Str { v: vm_val_to_str(av, mut env, ctx) } }
+            } else {
+                match av {
+                    .StateStr => .StateCursor
+                    .InputStr => .InputCursor
+                    _ => {
+                        let text = vm_val_to_str(av, mut env, ctx)
+                        let parsed = match json_parse(text) {
+                            .Ok(v) => move v
+                            .Err(_) => std.json.Value.Null
+                        }
+                        .Cursor { val: move parsed, is_input: false, iter_idx: 0u64 }
+                    }
+                }
+            }
+        }
+        .CursorState => .StateCursor
+        .CursorInput => .InputCursor
+        .Clamp { is_f64, v, lo, hi } => {
+            if is_f64 {
+                let x = vm_eval_ast(prog, v, mut env, ctx).as_f64()
+                let a = vm_eval_ast(prog, lo, mut env, ctx).as_f64()
+                let b = vm_eval_ast(prog, hi, mut env, ctx).as_f64()
+                .Float64 { v: pe_math.f64_clamp(x, a, b) }
+            } else {
+                let x = vm_eval_ast(prog, v, mut env, ctx).as_f32()
+                let a = vm_eval_ast(prog, lo, mut env, ctx).as_f32()
+                let b = vm_eval_ast(prog, hi, mut env, ctx).as_f32()
+                .Float32 { v: pe_math.f32_clamp(x, a, b) }
+            }
+        }
+        .StructLit { fields } => {
+            let map = pe_codec.SortedMap.new<VmVal>()
+            let fend = fields.start.to_u64() + fields.len.to_u64()
+            for fi in fields.start.to_u64()..fend {
+                let init = prog.field_inits[fi]
+                let val = vm_eval_ast(prog, init.expr, mut env, ctx)
+                let _ = map.insert(init.name.clone(), move val)
+            }
+            .Struct { fields: move map }
+        }
+        .Member { recv, kind, field, args } => {
+            // Borrow slot directly when receiver is a local variable so Cursor / Struct / Bytes
+            // reads never clone a JSON DOM or struct map!
+            if prog.exprs[recv.to_u64()] is .Var { slot } && slot != VM_NO_SLOT {
+                return vm_eval_member_slot(prog, slot.to_u64(), kind, field, args, mut env, ctx)
+            }
+            let rv = vm_eval_ast(prog, recv, mut env, ctx)
+            vm_eval_member_val(prog, move rv, kind, field, args, mut env, ctx)
+        }
+    }
+}
+
+priv fn vm_try_fast_input_or(
+    view: WorldView,
+    env: VmEnv,
+    kind: u8,
+    key: str,
+    def_val: VmVal,
+) -> Option<VmVal> {
+    if key == "tick" {
+        let n = view.tick.to_i64()
+        return .Some(vm_coerce_i64(kind, n))
+    }
+    if key == "seed" {
+        return .Some(vm_coerce_i64(kind, view.seed.to_i64()))
+    }
+    if key == "seat" {
+        return .Some(vm_coerce_i64(kind, shown_seat(view.seat).to_i64()))
+    }
+    if key == "dt" {
+        return .Some(vm_coerce_f64(kind, view.dt))
+    }
+    if key == "move_x" {
+        return .Some(vm_coerce_f64(kind, view.controls.move_x.to_f64()))
+    }
+    if key == "move_y" {
+        return .Some(vm_coerce_f64(kind, view.controls.move_y.to_f64()))
+    }
+    if key == "record" {
+        return .Some(vm_coerce_bool(kind, view.controls.record, def_val))
+    }
+    if key == "bellContact" || key == "bounceContact" {
+        let bell = false
+        let bounce = false
+        for i in 0u64..view.contacts.len() {
+            let c = view.contacts[i]
+            if (c.phase is .Begin) && (c.a == "ball" || c.b == "ball") {
+                if c.a == "bell" || c.b == "bell" { bell = true } else { bounce = true }
+            }
+        }
+        let bval = if key == "bellContact" { bell } else { bounce }
+        return .Some(vm_coerce_bool(kind, bval, def_val))
+    }
+    if !env.extra.is_empty() || vm_is_reserved_input_key(key)
+        || key == "seats" || key == "sequenceState" || key == "sequenceEvents"
+        || view.controls.input_params.contains(key)
+    {
+        return .None
+    }
+    let rows = view.controls.rows(view.seat)
+    for i in 0u64..rows.len() {
+        if rows[i].name == key {
+            let held = (rows[i].flags & pe.CONTROL_HELD) != 0u32
+            if held && std.f32.abs(rows[i].value - 1.0f32) < 0.001f32 {
+                return .Some(vm_coerce_bool(kind, true, def_val))
+            }
+            if !held && rows[i].value == 0.0f32 {
+                return .Some(vm_coerce_bool(kind, false, def_val))
+            }
+            return .Some(vm_coerce_f64(kind, rows[i].value.to_f64()))
+        }
+    }
+    if kind == VM_MEM_BOOL_OR {
+        if view.controls.is_held(key) { return .Some(.Bool { v: true }) }
+        return .Some(.Bool { v: def_val.as_bool() })
+    }
+    if kind == VM_MEM_INT_OR { return .Some(.Int { v: def_val.as_i64() }) }
+    if kind == VM_MEM_F32_OR {
+        if view.controls.is_held(key) { return .Some(.Float32 { v: view.controls.axis(key) }) }
+        return .Some(.Float32 { v: def_val.as_f32() })
+    }
+    if kind == VM_MEM_F64_OR {
+        if view.controls.is_held(key) { return .Some(.Float64 { v: view.controls.axis(key).to_f64() }) }
+        return .Some(.Float64 { v: def_val.as_f64() })
+    }
+    .None
+}
+
+priv fn vm_coerce_i64(kind: u8, n: i64) -> VmVal {
+    if kind == VM_MEM_BOOL_OR { .Bool { v: n != 0i64 } }
+    else if kind == VM_MEM_INT_OR { .Int { v: n } }
+    else if kind == VM_MEM_F32_OR { .Float32 { v: n.to_f32() } }
+    else if kind == VM_MEM_F64_OR { .Float64 { v: n.to_f64() } }
+    else { .Str { v: "" } }
+}
+
+priv fn vm_coerce_f64(kind: u8, f: f64) -> VmVal {
+    if kind == VM_MEM_BOOL_OR { .Bool { v: f != 0.0f64 } }
+    else if kind == VM_MEM_INT_OR { .Int { v: f.to_i64() } }
+    else if kind == VM_MEM_F32_OR { .Float32 { v: f.to_f32() } }
+    else if kind == VM_MEM_F64_OR { .Float64 { v: f } }
+    else { .Str { v: "" } }
+}
+
+priv fn vm_coerce_bool(kind: u8, b: bool, def_val: VmVal) -> VmVal {
+    if kind == VM_MEM_BOOL_OR { .Bool { v: b } }
+    else if kind == VM_MEM_INT_OR { .Int { v: def_val.as_i64() } }
+    else if kind == VM_MEM_F32_OR { .Float32 { v: def_val.as_f32() } }
+    else if kind == VM_MEM_F64_OR { .Float64 { v: def_val.as_f64() } }
+    else { .Str { v: "" } }
+}
+
+priv fn vm_cursor_or_from_json(
+    jv: std.json.Value,
+    is_input: bool,
+    kind: u8,
+    key: str,
+    def_val: VmVal,
+    def_str: str,
+    ctx: HookCtx,
+) -> VmVal {
+    let found = jv.get_view(key)
+    if kind == VM_MEM_BOOL_OR {
+        if found is .Some(.Bool { value }) { return .Bool { v: value } }
+        if found is .Some(v) {
+            if v.as_f64() is .Some(n) { return .Bool { v: n != 0.0f64 } }
+        }
+        if is_input && ctx.view.controls.is_held(key) { return .Bool { v: true } }
+        return .Bool { v: def_val.as_bool() }
+    }
+    if kind == VM_MEM_INT_OR {
+        if found is .Some(v) {
+            if v.as_i64() is .Some(n) { return .Int { v: n } }
+            if v.as_f64() is .Some(f) { return .Int { v: f.to_i64() } }
+        }
+        return .Int { v: def_val.as_i64() }
+    }
+    if kind == VM_MEM_F32_OR {
+        if found is .Some(v) {
+            if v.as_f64() is .Some(f) { return .Float32 { v: f.to_f32() } }
+        }
+        if is_input && ctx.view.controls.is_held(key) { return .Float32 { v: ctx.view.controls.axis(key) } }
+        return .Float32 { v: def_val.as_f32() }
+    }
+    if kind == VM_MEM_F64_OR {
+        if found is .Some(v) {
+            if v.as_f64() is .Some(f) { return .Float64 { v: f } }
+        }
+        if is_input && ctx.view.controls.is_held(key) { return .Float64 { v: ctx.view.controls.axis(key).to_f64() } }
+        return .Float64 { v: def_val.as_f64() }
+    }
+    if found is .Some(.Str { value }) { return .Str { v: value.clone() } }
+    .Str { v: def_str.clone() }
+}
+
+priv fn vm_eval_member_slot(
+    prog: VmProgram,
+    slot: u64,
+    kind: u8,
+    field: str,
+    args: VmSpan,
+    mut env: VmEnv,
+    ctx: HookCtx,
+) -> VmVal {
+    // Fast borrowed paths for Cursor / Struct / Bytes / Str without cloning the receiver!
+    if kind == VM_MEM_STRUCT {
+        if env.slots[slot] is .Struct { fields } {
+            return match fields.get_view(field) {
+                .Some(v) => v.clone_val()
+                .None => .Int { v: 0i64 }
+            }
+        }
+        return env.slots[slot].clone_val()
+    }
+    if kind == VM_MEM_X {
+        return match env.slots[slot] {
+            .Vec3 { x, .. } => .Float32 { v: x }
+            .Struct { fields } => match fields.get_view("x") { .Some(v) => v.clone_val(), .None => .Int { v: 0i64 } }
+            _ => .Float32 { v: 0.0f32 }
+        }
+    }
+    if kind == VM_MEM_Y {
+        return match env.slots[slot] {
+            .Vec3 { y, .. } => .Float32 { v: y }
+            .Struct { fields } => match fields.get_view("y") { .Some(v) => v.clone_val(), .None => .Int { v: 0i64 } }
+            _ => .Float32 { v: 0.0f32 }
+        }
+    }
+    if kind == VM_MEM_Z {
+        return match env.slots[slot] {
+            .Vec3 { z, .. } => .Float32 { v: z }
+            .Struct { fields } => match fields.get_view("z") { .Some(v) => v.clone_val(), .None => .Int { v: 0i64 } }
+            _ => .Float32 { v: 0.0f32 }
+        }
+    }
+    if kind == VM_MEM_IS_EMPTY {
+        return match env.slots[slot] {
+            .Str { v } => .Bool { v: v.is_empty() }
+            .Bytes { buf } => .Bool { v: buf.bytes.len() == 0u64 }
+            .StateStr => .Bool { v: env.state_json.is_empty() }
+            .InputStr => .Bool { v: env.ensure_input_json(ctx).is_empty() }
+            _ => .Bool { v: vm_val_to_str(env.slots[slot].clone_val(), mut env, ctx).is_empty() }
+        }
+    }
+    if kind >= VM_MEM_BOOL_OR && kind <= VM_MEM_STR_OR {
+        let key = if args.len > 0u32 {
+            let ke = prog.arg_ids[args.start.to_u64()]
+            match prog.exprs[ke.to_u64()] {
+                .StrLit { v } => v.clone()
+                _ => vm_val_to_str(vm_eval_ast(prog, ke, mut env, ctx), mut env, ctx)
+            }
+        } else { "" }
+        let def_val = if args.len > 1u32 {
+            vm_eval_ast(prog, prog.arg_ids[args.start.to_u64() + 1u64], mut env, ctx)
+        } else { VmVal.Int { v: 0i64 } }
+        let def_str = if kind == VM_MEM_STR_OR { vm_val_to_str(def_val, mut env, ctx) } else { "" }
+        match env.slots[slot] {
+            .StateCursor => {
+                return vm_cursor_or_from_json(env.state_val, false, kind, key, def_val, def_str, ctx)
+            }
+            .InputCursor => {
+                if kind != VM_MEM_STR_OR {
+                    if vm_try_fast_input_or(ctx.view, env, kind, key, def_val.clone_val()) is .Some(res) {
+                        return move res
+                    }
+                }
+                let _ = env.ensure_input_val(ctx)
+                let .Some(iv) = env.input_val else { return .Int { v: 0i64 } }
+                return vm_cursor_or_from_json(iv, true, kind, key, def_val, def_str, ctx)
+            }
+            .Cursor { val, is_input, .. } => {
+                return vm_cursor_or_from_json(val, is_input, kind, key, def_val, def_str, ctx)
+            }
+            _ => {
+                if kind == VM_MEM_BOOL_OR { return .Bool { v: def_val.as_bool() } }
+                if kind == VM_MEM_INT_OR { return .Int { v: def_val.as_i64() } }
+                if kind == VM_MEM_F32_OR { return .Float32 { v: def_val.as_f32() } }
+                if kind == VM_MEM_F64_OR { return .Float64 { v: def_val.as_f64() } }
+                return .Str { v: move def_str }
+            }
+        }
+    }
+    if kind == VM_MEM_FIELD {
+        let key = if args.len > 0u32 {
+            let ke = prog.arg_ids[args.start.to_u64()]
+            match prog.exprs[ke.to_u64()] {
+                .StrLit { v } => v.clone()
+                _ => vm_val_to_str(vm_eval_ast(prog, ke, mut env, ctx), mut env, ctx)
+            }
+        } else { "" }
+        match env.slots[slot] {
+            .StateCursor => {
+                return match env.state_val.get_view(key) {
+                    .Some(fv) => .Cursor { val: fv.to_owned(), is_input: false, iter_idx: 0u64 }
+                    .None => .Fail
+                }
+            }
+            .InputCursor => {
+                let _ = env.ensure_input_val(ctx)
+                let .Some(iv) = env.input_val else { return .Fail }
+                return match iv.get_view(key) {
+                    .Some(fv) => .Cursor { val: fv.to_owned(), is_input: false, iter_idx: 0u64 }
+                    .None => .Fail
+                }
+            }
+            .Cursor { val, .. } => {
+                return match val.get_view(key) {
+                    .Some(fv) => .Cursor { val: fv.to_owned(), is_input: false, iter_idx: 0u64 }
+                    .None => .Fail
+                }
+            }
+            _ => return .Fail
+        }
+    }
+    if kind == VM_MEM_INDEX {
+        let idx = if args.len > 0u32 { vm_eval_ast(prog, prog.arg_ids[args.start.to_u64()], mut env, ctx).as_i64() } else { -1i64 }
+        if idx < 0i64 { return .Fail }
+        let ui = idx.to_u64()
+        match env.slots[slot] {
+            .Cursor { val, .. } => return match val {
+                .List { items } => if ui < items.len() { .Cursor { val: items[ui].clone(), is_input: false, iter_idx: 0u64 } } else { .Fail }
+                _ => .Fail
+            }
+            .StateCursor => return match env.state_val {
+                .List { items } => if ui < items.len() { .Cursor { val: items[ui].clone(), is_input: false, iter_idx: 0u64 } } else { .Fail }
+                _ => .Fail
+            }
+            _ => return .Fail
+        }
+    }
+    if kind >= VM_MEM_RAW && kind <= VM_MEM_AS_BOOL {
+        match env.slots[slot] {
+            .StateCursor => return vm_cursor_leaf(env.state_val, kind)
+            .InputCursor => {
+                let _ = env.ensure_input_val(ctx)
+                let .Some(iv) = env.input_val else { return .Fail }
+                return vm_cursor_leaf(iv, kind)
+            }
+            .Cursor { val, .. } => return vm_cursor_leaf(val, kind)
+            .Fail => return .Fail
+            _ => {}
+        }
+    }
+    let rv = env.slots[slot].clone_val()
+    vm_eval_member_val(prog, move rv, kind, field, args, mut env, ctx)
+}
+
+priv fn vm_cursor_leaf(val: std.json.Value, kind: u8) -> VmVal {
+    if kind == VM_MEM_RAW { return .Str { v: std.json.encode<std.json.Value>(val) } }
+    if kind == VM_MEM_AS_F64 {
+        return match val.as_f64() { .Some(f) => .Float64 { v: f }, .None => .Fail }
+    }
+    if kind == VM_MEM_AS_F32 {
+        return match val.as_f64() { .Some(f) => .Float32 { v: f.to_f32() }, .None => .Fail }
+    }
+    if kind == VM_MEM_AS_I64 {
+        return match val.as_i64() {
+            .Some(n) => .Int { v: n }
+            .None => match val.as_f64() { .Some(f) => .Int { v: f.to_i64() }, .None => .Fail }
+        }
+    }
+    if kind == VM_MEM_AS_U64 {
+        return match val.as_i64() {
+            .Some(n) => if n >= 0i64 { .Int { v: n } } else { .Fail }
+            .None => match val.as_f64() {
+                .Some(f) => if f >= 0.0f64 { .Int { v: f.to_i64() } } else { .Fail }
+                .None => .Fail
+            }
+        }
+    }
+    if kind == VM_MEM_AS_STR {
+        return match val.as_str() { .Some(s) => .Str { v: s }, .None => .Fail }
+    }
+    match val { .Bool { value } => .Bool { v: value }, _ => .Fail }
+}
+
+priv fn vm_eval_member_val(
+    prog: VmProgram,
+    move recv: VmVal,
+    kind: u8,
+    field: str,
+    args: VmSpan,
+    mut env: VmEnv,
+    ctx: HookCtx,
+) -> VmVal {
+    if kind == VM_MEM_STRUCT {
+        if recv is .Struct { fields } {
+            return match fields.get_view(field) {
+                .Some(v) => v.clone_val()
+                .None => .Int { v: 0i64 }
+            }
+        }
+        return move recv
+    }
+    if kind == VM_MEM_X {
+        return match recv {
+            .Vec3 { x, .. } => .Float32 { v: x }
+            .Struct { fields } => match fields.get_view("x") { .Some(v) => v.clone_val(), .None => .Int { v: 0i64 } }
+            _ => .Float32 { v: 0.0f32 }
+        }
+    }
+    if kind == VM_MEM_Y {
+        return match recv {
+            .Vec3 { y, .. } => .Float32 { v: y }
+            .Struct { fields } => match fields.get_view("y") { .Some(v) => v.clone_val(), .None => .Int { v: 0i64 } }
+            _ => .Float32 { v: 0.0f32 }
+        }
+    }
+    if kind == VM_MEM_Z {
+        return match recv {
+            .Vec3 { z, .. } => .Float32 { v: z }
+            .Struct { fields } => match fields.get_view("z") { .Some(v) => v.clone_val(), .None => .Int { v: 0i64 } }
+            _ => .Float32 { v: 0.0f32 }
+        }
+    }
+    if kind == VM_MEM_TO_F32 { return .Float32 { v: recv.as_f32() } }
+    if kind == VM_MEM_TO_F64 { return .Float64 { v: recv.as_f64() } }
+    if kind == VM_MEM_TO_INT { return .Int { v: recv.as_i64() } }
+    if kind == VM_MEM_IS_EMPTY { return .Bool { v: vm_val_to_str(recv, mut env, ctx).is_empty() } }
+    if kind == VM_MEM_INTO_STR {
+        return match move recv {
+            .Bytes { buf } => .Str { v: buf.into_str() }
+            other => .Str { v: vm_val_to_str(other, mut env, ctx) }
+        }
+    }
+    if kind >= VM_MEM_RAW && kind <= VM_MEM_AS_BOOL {
+        match recv {
+            .StateCursor => return vm_cursor_leaf(env.state_val, kind)
+            .InputCursor => {
+                let _ = env.ensure_input_val(ctx)
+                let .Some(iv) = env.input_val else { return .Fail }
+                return vm_cursor_leaf(iv, kind)
+            }
+            .Cursor { val, .. } => return vm_cursor_leaf(val, kind)
+            .Fail => return .Fail
+            _ => {
+                if kind == VM_MEM_RAW || kind == VM_MEM_AS_STR { return .Str { v: vm_val_to_str(recv, mut env, ctx) } }
+                if kind == VM_MEM_AS_F64 { return .Float64 { v: recv.as_f64() } }
+                if kind == VM_MEM_AS_F32 { return .Float32 { v: recv.as_f32() } }
+                if kind == VM_MEM_AS_I64 || kind == VM_MEM_AS_U64 { return .Int { v: recv.as_i64() } }
+                return .Bool { v: recv.as_bool() }
+            }
+        }
+    }
+    if kind == VM_MEM_FIELD {
+        let key = if args.len > 0u32 {
+            vm_val_to_str(vm_eval_ast(prog, prog.arg_ids[args.start.to_u64()], mut env, ctx), mut env, ctx)
+        } else { "" }
+        return match recv {
+            .StateCursor => match env.state_val.get_view(key) { .Some(fv) => .Cursor { val: fv.to_owned(), is_input: false, iter_idx: 0u64 }, .None => .Fail }
+            .InputCursor => {
+                let _ = env.ensure_input_val(ctx)
+                let .Some(iv) = env.input_val else { return .Fail }
+                match iv.get_view(key) { .Some(fv) => .Cursor { val: fv.to_owned(), is_input: false, iter_idx: 0u64 }, .None => .Fail }
+            }
+            .Cursor { val, .. } => match val.get_view(key) { .Some(fv) => .Cursor { val: fv.to_owned(), is_input: false, iter_idx: 0u64 }, .None => .Fail }
+            _ => .Fail
+        }
+    }
+    if kind == VM_MEM_INDEX {
+        let idx = if args.len > 0u32 { vm_eval_ast(prog, prog.arg_ids[args.start.to_u64()], mut env, ctx).as_i64() } else { -1i64 }
+        if idx < 0i64 { return .Fail }
+        let ui = idx.to_u64()
+        return match recv {
+            .Cursor { val, .. } => match val {
+                .List { items } => if ui < items.len() { .Cursor { val: items[ui].clone(), is_input: false, iter_idx: 0u64 } } else { .Fail }
+                _ => .Fail
+            }
+            _ => .Fail
+        }
+    }
+    if kind >= VM_MEM_BOOL_OR && kind <= VM_MEM_STR_OR {
+        let key = if args.len > 0u32 {
+            vm_val_to_str(vm_eval_ast(prog, prog.arg_ids[args.start.to_u64()], mut env, ctx), mut env, ctx)
+        } else { "" }
+        let def_val = if args.len > 1u32 {
+            vm_eval_ast(prog, prog.arg_ids[args.start.to_u64() + 1u64], mut env, ctx)
+        } else { VmVal.Int { v: 0i64 } }
+        let def_str = if kind == VM_MEM_STR_OR { vm_val_to_str(def_val, mut env, ctx) } else { "" }
+        return match recv {
+            .StateCursor => vm_cursor_or_from_json(env.state_val, false, kind, key, def_val, def_str, ctx)
+            .InputCursor => {
+                if kind != VM_MEM_STR_OR {
+                    if vm_try_fast_input_or(ctx.view, env, kind, key, def_val.clone_val()) is .Some(res) { return move res }
+                }
+                let _ = env.ensure_input_val(ctx)
+                let .Some(iv) = env.input_val else { return .Int { v: 0i64 } }
+                vm_cursor_or_from_json(iv, true, kind, key, def_val, def_str, ctx)
+            }
+            .Cursor { val, is_input, .. } => vm_cursor_or_from_json(val, is_input, kind, key, def_val, def_str, ctx)
+            _ => {
+                if kind == VM_MEM_BOOL_OR { .Bool { v: def_val.as_bool() } }
+                else if kind == VM_MEM_INT_OR { .Int { v: def_val.as_i64() } }
+                else if kind == VM_MEM_F32_OR { .Float32 { v: def_val.as_f32() } }
+                else if kind == VM_MEM_F64_OR { .Float64 { v: def_val.as_f64() } }
+                else { .Str { v: move def_str } }
+            }
+        }
+    }
+    move recv
+}
+
+priv fn vm_parse_number(s: str) -> VmVal {
+    let suffixes: [str; 10] = ["u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8", "f32", "f64"]
+    let clean = s.clone()
+    let is_f32 = false
+    let is_f64 = false
+    for i in 0u64..10u64 {
+        let suf = suffixes[i]
+        if clean.ends_with(suf) {
+            let cb: [u8] = clean
+            clean = vm_slice_str(cb, 0u64, cb.len() - suf.len())
+            if i == 8u64 { is_f32 = true }
+            if i == 9u64 { is_f64 = true }
+            break
+        }
+    }
+    let clean_no_under = clean.replace("_", "")
+    if is_f32 {
+        .Float32 { v: (std.num.parse_f64(clean_no_under) catch { _ => 0.0f64 }).to_f32() }
+    } else if is_f64 || clean_no_under.contains(".") || clean_no_under.contains("e") || clean_no_under.contains("E") {
+        .Float64 { v: std.num.parse_f64(clean_no_under) catch { _ => 0.0f64 } }
+    } else {
+        .Int { v: std.num.parse_i64(clean_no_under) catch { _ => 0i64 } }
+    }
+}
+
+priv fn vm_opt_vec3(obj: std.json.Value, key: str) -> Option<[f32; 3]> {
+    if obj.get_view(key) is .Some(.List { items }) && items.len() == 3u64 {
+        .Some([
+            (items[0u64].as_f64() ?? 0.0f64).to_f32(),
+            (items[1u64].as_f64() ?? 0.0f64).to_f32(),
+            (items[2u64].as_f64() ?? 0.0f64).to_f32(),
+        ])
+    } else {
+        .None
+    }
+}

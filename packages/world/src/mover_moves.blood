@@ -1,0 +1,331 @@
+/// Vaults, mantles and slides of a mover, and its move among the bodies of a world.
+namespace world
+
+// ============================================================================
+// 4. Mode Mechanics (Crouch, Mantle/Vault, Swim, Climb, Root-Motion Sync)
+// ============================================================================
+
+/// Evaluates the deterministic 2-segment C1 cubic Hermite mantle or vault feet trajectory at phase `u in 0..1`.
+@deterministic
+pub fn mover_eval_trajectory(
+    is_vault: bool,
+    start: [f32; 3],
+    apex: [f32; 3],
+    end: [f32; 3],
+    lift_fraction: f32,
+    phase: f32,
+) -> [f32; 3] {
+    let u = pe_math.f32_clamp(phase, 0.0f32, 1.0f32)
+    if u <= 0.0f32 { return mover_zero3(start) }
+    if u >= 1.0f32 { return mover_zero3(end) }
+    let p0 = mover_v3(start)
+    let pa = mover_v3(apex)
+    let p1 = mover_v3(end)
+    let split = pe_math.f32_clamp(lift_fraction, 0.25f32, 0.75f32)
+
+    if !is_vault {
+        // Mantle: purely vertical lift up to ledge lip (clearing lip BEFORE horizontal crosses wall),
+        // then smooth horizontal pull-over onto ledge top.
+        if u <= split {
+            let s = u / split
+            let dy = pa.y - p0.y
+            let m0 = pe_math.Vec3.new(0.0f32, dy * 1.6f32, 0.0f32)
+            let pull_xz = pe_math.Vec3.new(p1.x - pa.x, 0.0f32, p1.z - pa.z)
+            let m1 = pull_xz.scale(0.35f32)
+            return mover_zero3(mover_hermite_v3(p0, m0, pa, m1, s).to_array())
+        } else {
+            let s = (u - split) / (1.0f32 - split)
+            let d = p1.sub(pa)
+            let m0 = pe_math.Vec3.new(d.x * 1.35f32, 0.0f32, d.z * 1.35f32)
+            let m1 = pe_math.Vec3.new(d.x * 0.25f32, pe_math.f32_min(d.y * 1.2f32, -0.15f32), d.z * 0.25f32)
+            return mover_zero3(mover_hermite_v3(pa, m0, p1, m1, s).to_array())
+        }
+    } else {
+        // Vault: rapid upward launch before horizontal enters obstacle front, peak cleanly above obstacle
+        // center, stay above back lip until horizontal clears back face, then descend to landing.
+        if u <= split {
+            let s = u / split
+            let d = pa.sub(p0)
+            let m0 = pe_math.Vec3.new(d.x * 0.10f32, d.y * 2.60f32, d.z * 0.10f32)
+            let m1 = pe_math.Vec3.new(d.x * 1.60f32, 0.0f32, d.z * 1.60f32)
+            return mover_zero3(mover_hermite_v3(p0, m0, pa, m1, s).to_array())
+        } else {
+            let s = (u - split) / (1.0f32 - split)
+            let d = p1.sub(pa)
+            let m0 = pe_math.Vec3.new(d.x * 1.50f32, 0.0f32, d.z * 1.50f32)
+            let m1 = pe_math.Vec3.new(d.x * 0.40f32, d.y * 2.20f32, d.z * 0.40f32)
+            return mover_zero3(mover_hermite_v3(pa, m0, p1, m1, s).to_array())
+        }
+    }
+}
+
+/// Applies deterministic wall-slide clamping against `probe.ground` blocking wall normal.
+/// Returns `(clamped_displacement, was_clamped)`.
+@deterministic
+priv fn mover_clamp_wall_slide(
+    disp: pe_math.Vec3,
+    ground: MoverGroundProbe,
+    wall_skin: f32,
+) -> (pe_math.Vec3, bool) {
+    if !ground.wall_hit { return (disp, false) }
+    let wn = mover_norm_xz(mover_v3(ground.wall_normal), pe_math.Vec3.zero())
+    if wn.length_squared() < 0.5f32 { return (disp, false) }
+    let into = disp.dot(wn)
+    if into >= 0.0f32 { return (disp, false) }
+    let inward_dist = -into
+    let allowed = pe_math.f32_max(ground.wall_distance - wall_skin, 0.0f32)
+    if inward_dist <= allowed { return (disp, false) }
+    // Keep only `allowed` inward travel and preserve 100% of tangential + vertical slide motion!
+    let excess = inward_dist - allowed
+    let clamped = disp.add(wn.scale(excess))
+    (clamped, true)
+}
+
+@deterministic
+priv fn mover_start_mantle(
+    mut s: MoverState,
+    cfg: MoverConfig,
+    feet: pe_math.Vec3,
+    top_point: pe_math.Vec3,
+    wall_point: pe_math.Vec3,
+    wall_normal: pe_math.Vec3,
+) {
+    let into = mover_norm_xz(wall_normal.neg(), mover_yaw_forward(s.yaw))
+    let apex_x = feet.x + (wall_point.x - feet.x) * 0.25f32
+    let apex_z = feet.z + (wall_point.z - feet.z) * 0.25f32
+    let apex_y = top_point.y + cfg.mantle_clearance_y
+
+    s.mode = .Mantling
+    s.mode_ticks = 0u32
+    s.grounded = false
+    s.traj_start = mover_zero3(feet.to_array())
+    s.traj_apex = mover_zero3([apex_x, apex_y, apex_z])
+    s.traj_end = mover_zero3(top_point.to_array())
+    s.traj_forward = mover_zero3(into.to_array())
+    s.traj_tick = 0u32
+    s.traj_total_ticks = if cfg.mantle_ticks >= 2u32 { cfg.mantle_ticks } else { 2u32 }
+    s.yaw = mover_wrap_angle(std.f32.atan2(into.x, into.z))
+    s.velocity = [0.0f32, 0.0f32, 0.0f32]
+}
+
+@deterministic
+priv fn mover_start_vault(
+    mut s: MoverState,
+    cfg: MoverConfig,
+    feet: pe_math.Vec3,
+    top_point: pe_math.Vec3,
+    landing_point: pe_math.Vec3,
+    wall_normal: pe_math.Vec3,
+) {
+    let into = mover_norm_xz(wall_normal.neg(), mover_yaw_forward(s.yaw))
+    let apex = pe_math.Vec3.new(top_point.x, top_point.y + cfg.vault_clearance_y, top_point.z)
+
+    s.mode = .Vaulting
+    s.mode_ticks = 0u32
+    s.grounded = false
+    s.traj_start = mover_zero3(feet.to_array())
+    s.traj_apex = mover_zero3(apex.to_array())
+    s.traj_end = mover_zero3(landing_point.to_array())
+    s.traj_forward = mover_zero3(into.to_array())
+    s.traj_tick = 0u32
+    s.traj_total_ticks = if cfg.vault_ticks >= 2u32 { cfg.vault_ticks } else { 2u32 }
+    s.yaw = mover_wrap_angle(std.f32.atan2(into.x, into.z))
+    s.velocity = [0.0f32, 0.0f32, 0.0f32]
+}
+
+/// Resizes `s.capsule_half_height` toward `target_hh` while keeping feet strictly anchored in world Y.
+@deterministic
+priv fn mover_resize_capsule_anchored(
+    mut s: MoverState,
+    cfg: MoverConfig,
+    target_hh: f32,
+    dt: f32,
+) {
+    let old_hh = s.capsule_half_height
+    let clamped_target = pe_math.f32_clamp(target_hh, cfg.crouch_half_height, cfg.standing_half_height)
+    let new_hh = mover_move_toward(old_hh, clamped_target, cfg.crouch_resize_rate * dt)
+    if new_hh != old_hh {
+        let delta_hh = new_hh - old_hh
+        s.capsule_half_height = mover_zero_f32(new_hh)
+        // Keeping feet anchored: center_y = feet_y + half_height + radius -> center_y += delta_hh!
+        s.position[1u64] = mover_zero_f32(s.position[1u64] + delta_hh)
+    }
+}
+
+@deterministic
+priv fn mover_can_stand(cfg: MoverConfig, ground: MoverGroundProbe) -> bool {
+    !ground.headroom_blocked && ground.headroom_clearance >= cfg.standing_height() + cfg.headroom_margin
+}
+
+// ============================================================================
+// 5. Live `world.Physics` Body Synchronization & Multi-Plane Wall-Slide Helper
+// ============================================================================
+
+/// Sweeps a character capsule through `world.Physics` with iterative wall-slide clamping
+/// (up to 3 planes) so root-motion lunges, swims, and walks never clip corners or walls.
+pub fn mover_sweep_wall_slide_physics(
+    physics: Physics,
+    terrain: Terrain,
+    start_center: [f32; 3],
+    radius: f32,
+    half_height: f32,
+    displacement: [f32; 3],
+    walkable_min_ny: f32,
+    wall_skin: f32,
+    ignore_body: Option<str>,
+) -> ([f32; 3], bool) {
+    let idx = physics.query_index()
+    let pos = mover_v3(start_center)
+    let rem = mover_v3(displacement)
+    let clamped = false
+    let rot = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+    for _ in 0u64..3u64 {
+        let len = rem.length()
+        if len <= 1.0e-6f32 { break }
+        let f = QueryFilter.default()
+        f.ignore = ignore_body.clone()
+        f.limit = 4u64
+        let hits = mover_query_hits(
+            idx,
+            physics,
+            terrain,
+            PhysicsQuery.Sweep {
+                shape: .Capsule { radius, half_height }
+                translation: pos.to_array()
+                rotation: rot
+                displacement: rem.to_array()
+                filter: move f
+            },
+        )
+
+        let blocked_hit: Option<Hit> = .None
+        for i in 0u64..hits.len() {
+            let h = hits[i]
+            if h.sensor { continue }
+            let hn = mover_v3(h.normal)
+            if hn.dot(rem) < -1.0e-5f32 && hn.y < walkable_min_ny {
+                blocked_hit = .Some(h.clone_hit())
+                break
+            }
+        }
+        let .Some(h) = move blocked_hit else {
+            pos = pos.add(rem)
+            rem = pe_math.Vec3.zero()
+            break
+        }
+        clamped = true
+        let travel = pe_math.f32_max(h.distance - wall_skin, 0.0f32)
+        let dir = rem.scale(1.0f32 / len)
+        let step_v = dir.scale(travel)
+        pos = pos.add(step_v)
+        rem = rem.sub(step_v)
+        // Slide remaining displacement along wall tangent plane
+        let wn = mover_norm_xz(mover_v3(h.normal), dir.neg())
+        let into = rem.dot(wn)
+        if into < 0.0f32 {
+            rem = rem.sub(wn.scale(into))
+        }
+    }
+    (mover_zero3(pos.to_array()), clamped)
+}
+
+/// Applies `MoverStepOutput` to a live kinematic or dynamic capsule body in `world.Physics`,
+/// resizing the capsule `half_height` cleanly when crouch/stand height changes.
+pub fn mover_apply_to_physics(
+    mut physics: Physics,
+    body_id: str,
+    out: MoverStepOutput,
+) -> Result<(), str> {
+    let .Some(cur_body) = physics.body(body_id) else {
+        return .Err("unknown mover physics body ${body_id}")
+    }
+    let rot = mover_yaw_quat(out.facing_yaw)
+    let needs_resize = match cur_body.shape {
+        .Capsule { radius, half_height } => {
+            half_height != out.target_capsule_half_height || radius != out.capsule_radius
+        }
+        _ => false
+    }
+    if needs_resize {
+        let next_body = cur_body.clone_body()
+        next_body.shape = .Capsule { radius: out.capsule_radius, half_height: out.target_capsule_half_height }
+        physics.remove_many([body_id.clone()])?
+        physics.insert(body_id, next_body, out.target_position, rot)?;
+        return .Ok(())
+    }
+    match cur_body.kind {
+        .Kinematic => {
+            physics.apply(body_id, .Teleport { translation: out.target_position, rotation: rot })
+        }
+        .Dynamic => {
+            physics.apply(body_id, .Velocity { v: out.desired_linear_vel })?;
+            physics.apply(body_id, .AngularVelocity { w: [0.0f32, out.desired_angular_yaw, 0.0f32] })
+        }
+        .Static => .Err("cannot drive static body ${body_id} with Mover 2.0")
+    }
+}
+
+/// End-to-end deterministic step coupled to a live `world.Physics` + `world.Terrain` world:
+/// probes world geometry, resolves Mover 2.0 modes, applies multi-plane sweep clamping for
+/// non-trajectory modes, and syncs the character body (including dynamic capsule resize!).
+pub fn MoverState.step_in_physics(
+    mut s: MoverState,
+    mut physics: Physics,
+    terrain: Terrain,
+    body_id: Option<str>,
+    water_y: f32,
+    water_current: [f32; 3],
+    input: MoverInput,
+    root_delta: RootMotionDelta,
+    dt: f32,
+) -> Result<MoverStepOutput, str> {
+    let safe_dt = if std.f32.is_finite(dt) && dt > 1.0e-5f32 { dt } else { 1.0f32 / 60.0f32 }
+    let desired_motion = if (input.sync_mode is .FullRootMotion || input.sync_mode is .BlendedRootMotion { .. }) && root_delta.valid {
+        mover_rotate_local_xz(mover_v3(root_delta.translation), s.yaw).to_array()
+    } else {
+        mover_v3(input.move_dir).scale(s.config.view().walk_speed * safe_dt).to_array()
+    }
+    let start_pos = s.position
+    let probe = MoverWorldProbe.from_physics_for_state(
+        physics, terrain, water_y, water_current, s, desired_motion, body_id,
+    )
+    let out = s.step(input, probe, root_delta, safe_dt)
+
+    // Multi-plane physics sweep clamp for RootMotionLocked / Walking / Crouching / Swimming
+    if out.mode != .Mantling && out.mode != .Vaulting && out.mode != .Climbing {
+        let disp = mover_v3(out.target_position).sub(mover_v3(start_pos))
+        let horiz_disp = pe_math.Vec3.new(disp.x, 0.0f32, disp.z)
+        if horiz_disp.length_squared() > 1.0e-10f32 {
+            let sweep_start = [start_pos[0u64], out.target_position[1u64] + 0.02f32, start_pos[2u64]]
+            let (swept, did_clamp) = mover_sweep_wall_slide_physics(
+                physics,
+                terrain,
+                sweep_start,
+                out.capsule_radius,
+                out.target_capsule_half_height,
+                horiz_disp.to_array(),
+                s.config.view().walkable_min_ny,
+                s.config.view().wall_skin,
+                body_id,
+            )
+            if did_clamp {
+                let final_pos = [swept[0u64], out.target_position[1u64], swept[2u64]]
+                let final_disp = mover_v3(final_pos).sub(mover_v3(start_pos))
+                s.position = mover_zero3(final_pos)
+                s.velocity[0u64] = mover_zero_f32(final_disp.x / safe_dt)
+                s.velocity[2u64] = mover_zero_f32(final_disp.z / safe_dt)
+                s.last_root_clamped = true
+                out.target_position = s.position
+                out.feet_position = s.feet_position()
+                out.desired_linear_vel = s.velocity
+                out.wall_clamped = true
+            }
+        }
+    }
+
+    if body_id is .Some(id) {
+        mover_apply_to_physics(mut physics, id, out)?
+    }
+    .Ok(out)
+}

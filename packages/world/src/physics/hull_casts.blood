@@ -1,0 +1,224 @@
+/// Casts of hulls, and hulls on the ground and in water.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Casts
+// ---------------------------------------------------------------------------
+
+/// What a cast meets where the parts of a compound touch each other. It counts only if nothing on
+/// the outside is met.
+@derive(Copy)
+struct Seams {
+    /// A ray has no size, so it can go in exactly between two parts
+    ray: bool
+    /// Whether the way starts at the outside of the other body
+    outside: bool
+    best: Option<CastHit>
+}
+
+@deterministic
+fn Seams.new(shape: Shape) -> Seams {
+    let ray = false
+    if shape is .Sphere { radius } { ray = radius == 0.0f32 }
+    Seams { ray: ray, outside: false, best: .None }
+}
+
+/// Whether a hit of one piece counts for whoever asks.
+@deterministic
+fn CastKeep.admits(
+    k: CastKeep, hit: CastHit, built: Built, i: u64, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
+    to: Built, j: u64, tp: pe_math.DVec3, tq: pe_math.DQuat, mut seams: Seams,
+) -> bool {
+    let shown = built.shows(i, p.add(travel.scale(hit.fraction)), q, hit.contact.flipped()) && to.shows(j, tp, tq, hit.contact)
+    if shown {
+        if hit.fraction == 0.0 { seams.outside = true }
+        return k.takes(hit, travel)
+    }
+    if seams.ray || (hit.fraction == 0.0 && hit.contact.gap <= PHYS_EPS) {
+        if k.takes(hit, travel) && cast_hit_better(hit, seams.best) {
+            let named = hit
+            if to.has_parts() { named.feature.part = j.to_u32() }
+            seams.best = .Some(named)
+        }
+    }
+    false
+}
+
+/// Where one piece of a solid on its way first meets one piece of a body that is no mesh.
+@deterministic
+priv fn cast_piece(
+    shape: Shape, built: Built, i: u64, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
+    to_shape: Shape, to: Built, j: u64, tp: pe_math.DVec3, tq: pe_math.DQuat, ray: bool,
+) -> Option<CastHit> {
+    if ray { if to is .Hulls { set } { return set.hulls[j].ray(p, travel, tp, tq) } }
+    let found = Vec.new<Contact>()
+    let fraction = 0.0
+    for _ in 0u64..48u64 {
+        let at = p.add(travel.scale(fraction))
+        found.clear()
+        let c = match (built, to) {
+            (.Hulls { set: sa }, .Hulls { set: sb }) => {
+                if !(sa.hulls[i].curve is .None) || !(sb.hulls[j].curve is .None) {
+                    support_hulls_separate(sa.hulls[i], at, q, sb.hulls[j], tp, tq)
+                } else {
+                    solids_meet(
+                        sa.hulls[i].corners.placed(at, q), sa.hulls[i].facets,
+                        sb.hulls[j].corners.placed(tp, tq), sb.hulls[j].facets, .None, mut found,
+                    )
+                }
+            }
+            (.Hulls { set }, _) => set.against(i, at, q, shape_primitive(to_shape, tp, tq), true, .None, mut found)
+            (_, .Hulls { set }) => set.against(j, tp, tq, shape_primitive(shape, at, q), false, .None, mut found)
+            _ => prim_separation(shape_primitive(shape, at, q), shape_primitive(to_shape, tp, tq))
+        }
+        if c.gap <= CAST_EPS { return .Some(CastHit { fraction: fraction, contact: c, feature: Feature.none() }) }
+        let approach = -c.n.dot(travel)
+        if approach < PHYS_EPS { return .None }
+        let next = fraction + c.gap / approach
+        if next > 1.0 + PHYS_EPS { return .None }
+        fraction = pe_math.f64_min(next, 1.0)
+    }
+    .None
+}
+
+/// Where a solid on its way first meets a body, if at least one of the two is a `Convex` or a
+/// `Compound`. With `first` any triangle of a mesh will do.
+@deterministic
+fn cast_hulls(
+    shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
+    to_shape: Shape, to: Built, tp: pe_math.DVec3, tq: pe_math.DQuat, keep: CastKeep, first: bool,
+) -> Option<CastHit> {
+    let seams = Seams.new(shape)
+    let ray = seams.ray
+    let parts = to.has_parts()
+    let split = parts || built.has_parts()
+    let boxes = Vec.new<Bounds>()
+    if split { for j in 0u64..to.pieces() { boxes.push(piece_bounds(to_shape, to, j, tp, tq)) } }
+    let best: Option<CastHit> = .None
+    for i in 0u64..built.pieces() {
+        let start = piece_bounds(shape, built, i, p, q)
+        let space = start.union_b(start.translated(travel)).grow(CAST_EPS)
+        for j in 0u64..to.pieces() {
+            if split { if !space.intersects(boxes[j]) { continue } }
+            let met: Option<CastHit> = .None
+            match (to_shape, to) {
+                (.Mesh { vertices, triangles }, .Tree { tree }) => {
+                    met = cast_onto_mesh(
+                        shape, built, i, p, q, travel, vertices.view_of(), triangles.view_of(), tree, tp, tq, keep, first, mut seams,
+                    )
+                }
+                _ => {
+                    if cast_piece(shape, built, i, p, q, travel, to_shape, to, j, tp, tq, ray) is .Some(hit) {
+                        if keep.admits(hit, built, i, p, q, travel, to, j, tp, tq, mut seams) { met = .Some(hit) }
+                    }
+                }
+            }
+            if met is .Some(hit) {
+                let named = hit
+                if parts { named.feature.part = j.to_u32() }
+                if cast_hit_better(named, best) { best = .Some(named) }
+            }
+        }
+    }
+    if !seams.outside {
+        if seams.best is .Some(hit) {
+            let sooner = match best { .Some(old) => hit.fraction < old.fraction, .None => true }
+            if sooner { return .Some(hit) }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// The ground, water and lines straight down
+// ---------------------------------------------------------------------------
+
+/// Contacts with the ground: every corner, and on hills also the middle of each lower face.
+@deterministic
+fn HullSet.on_ground(s: HullSet, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain, flat: bool, margin: f64, mut out: Patch) {
+    let samples = Vec.new<pe_math.DVec3>()
+    for i in 0u64..s.hulls.len() {
+        if s.hulls[i].curve is .Some(fr) {
+            samples.clear()
+            fr.placed(q, p).ground_samples(!flat, mut samples)
+            for k in 0u64..samples.len() {
+                let c = ground_at(t, flat, samples[k], 0.0)
+                if c.gap <= margin { out.add(c) }
+            }
+            continue
+        }
+        for k in 0u64..s.hulls[i].corners.points.len() {
+            let c = ground_at(t, flat, p.add(q.mul_vec3(s.hulls[i].corners.points[k])), 0.0)
+            if c.gap <= margin { out.add(c) }
+        }
+        if flat { continue }
+        for f in 0u64..s.hulls[i].facets.faces.len() {
+            if q.mul_vec3(s.hulls[i].corners.normals[f]).y >= 0.0 { continue }
+            let c = ground_at(t, flat, p.add(q.mul_vec3(s.hulls[i].facets.faces[f].middle)), 0.0)
+            if c.gap > margin { continue }
+            // The corners of one solid come first. Those of several need not lie around this face
+            if s.hulls.len() == 1u64 { out.add_middle(c, BULGE) } else { out.add(c) }
+        }
+    }
+}
+
+/// The deepest or closest of the points that `on_ground` looks at.
+@deterministic
+fn HullSet.nearest_ground(s: HullSet, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain, flat: bool) -> Contact {
+    let best = Contact { p: pe_math.DVec3.zero(), n: pe_math.DVec3.zero(), gap: 1.0e308 }
+    let samples = Vec.new<pe_math.DVec3>()
+    for i in 0u64..s.hulls.len() {
+        if s.hulls[i].curve is .Some(fr) {
+            samples.clear()
+            fr.placed(q, p).ground_samples(!flat, mut samples)
+            for k in 0u64..samples.len() {
+                let c = ground_at(t, flat, samples[k], 0.0)
+                if c.gap < best.gap { best = c }
+            }
+            continue
+        }
+        for k in 0u64..s.hulls[i].corners.points.len() {
+            let c = ground_at(t, flat, p.add(q.mul_vec3(s.hulls[i].corners.points[k])), 0.0)
+            if c.gap < best.gap { best = c }
+        }
+        if flat { continue }
+        for f in 0u64..s.hulls[i].facets.faces.len() {
+            if q.mul_vec3(s.hulls[i].corners.normals[f]).y >= 0.0 { continue }
+            let c = ground_at(t, flat, p.add(q.mul_vec3(s.hulls[i].facets.faces[f].middle)), 0.0)
+            if c.gap < best.gap { best = c }
+        }
+    }
+    best
+}
+
+/// How much of a body lies in the lake of the terrain, from 0 to 1. Each solid counts where its own
+/// middle is, for a boat of several can lie half on the shore.
+@deterministic
+fn HullSet.immersion(s: HullSet, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain, level: f64) -> f64 {
+    let up = q.conjugate().mul_vec3(pe_math.DVec3.unit_y())
+    let sum = 0.0
+    for i in 0u64..s.hulls.len() {
+        let middle = p.add(q.mul_vec3(s.hulls[i].volume.middle))
+        let x = middle.x.to_f32()
+        let z = middle.z.to_f32()
+        if !t.water_at(x, z) { continue }
+        if t.ground(x, z) is .Some(g) { if g.to_f64() >= level { continue } }
+        let (part, _) = s.hulls[i].submerged(up, level - p.y)
+        sum += part * (s.hulls[i].volume.size / s.whole.size)
+    }
+    pe_math.f64_min(sum, 1.0)
+}
+
+/// Where a vertical line enters each part from above. Tops that another part covers are left out.
+fn HullSet.tops_on(s: HullSet, p: pe_math.DVec3, q: pe_math.DQuat, line: Bounds, entry: u64, mut out: Vec<VerticalFace>) {
+    let from = pe_math.DVec3.new(line.min.x * 0.5 + line.max.x * 0.5, line.max.y, line.min.z * 0.5 + line.max.z * 0.5)
+    let way = pe_math.DVec3.unit_y().scale(line.min.y - line.max.y)
+    let into = q.conjugate()
+    for i in 0u64..s.hulls.len() {
+        if !s.hulls[i].bounds(p, q).intersects(line) { continue }
+        let .Some(hit) = s.hulls[i].ray(from, way, p, q) else { continue }
+        let c = hit.contact
+        if !s.is_outside(i, into.mul_vec3(c.on_b().sub(p)), into.mul_vec3(c.n)) { continue }
+        out.push(VerticalFace { entry: entry, point: arr_f32(c.on_b()), normal: arr_f32(c.n) })
+    }
+}

@@ -1,0 +1,681 @@
+/// Chooses the detail of a part, places what moves, and makes the pieces to draw.
+namespace pe_render
+
+/// Finds out where a part is seen and which detail it shows.
+fn ActorLists.choose(mut l: ActorLists, f: ListFrame, who: PieceOwner, mut part: ActorPart, model: DrawModel, state: view ActorState, world: pe_math.Mat4, rests: bool, driven: bool, projection: view PartProjection) -> PartNow {
+    let fresh = f.reset || !part.drawn
+    let broken = part.broken is .Some(true) && state.pieces is .Some(_)
+    let (at, visible, px, sun, shadow) = (projection.at, projection.visible, projection.px, projection.sun, projection.shadow)
+    let eyes = f.eyes(part.held)
+    let view: view ListView = if eyes.views.is_empty() { f.sight.views[0u64] } else { eyes.views[at] }
+    part.refracts = f.filming || part.held || bends_view(px, part.refracts)
+    let (was_high, was_step) = (part.high, part.step)
+    // A picture of a film may not follow the form that the one before it chose.
+    if fresh && f.filming {
+        part.high = false
+        part.step = 0u8
+        part.strands = 0.0f32
+    }
+    part.high = projection.high
+    part.step = projection.step
+    if projection.request is .Some(page) { l.requests.push(page) }
+    if projection.finer is .Some(page) { l.finer.push(page) }
+    let sections = if driven { state.sections } else { part.sections }
+    let rigged = model.rigged && !broken
+    // Modeler gives a rigid prop a node per authored piece. A driver may
+    // move it, but a node alone does not deform it. Use the rigid driver's
+    // history below and retain the actual node matrices, including edits
+    // independent of the root. Per-map wind and deformation still apply.
+    let rigid = !rigged || (model.fixed_nodes && !part.held && !state.animated && !model.fitting && !model.tying)
+    let dynamic = !rigid
+    // A live node edit can move a piece without moving its root. Compare actual
+    // placements before camera visibility resets the motion vectors.
+    if rigged && !dynamic && !f.reset {
+        for i in 0u64..part.pieces.len() {
+            if part.pieces[i].place != part.pieces[i].previous { dynamic = true; break }
+        }
+    }
+    // What moves, fades or changes its detail is drawn over the kept depth for a while, so that it does
+    // not make that worthless in every picture. One that lies still keeps its place in it.
+    if rigid && who.driven && sun != 0u32 {
+        let (place, stamp) = (part.place_stamp, part.stamp)
+        if !(part.stamped && part.high == was_high && part.step == was_step) {
+            let h = ShadowFold {}
+            h.vec4(world.x_axis)
+            h.vec4(world.y_axis)
+            h.vec4(world.z_axis)
+            h.vec4(world.w_axis)
+            h.float(state.opacity)
+            h.half_word(sections)
+            h.word(if broken { state.pieces ?? 0u64 } else { 0u64 })
+            place = std.num.max(h.value, 1u64)
+            h.half_word(if part.high { 1u32 + part.step.to_u32() } else { 0u32 })
+            stamp = std.num.max(h.value, 1u64)
+        }
+        part.stamped = true
+        let changed = part.stamp != 0u64 && (dynamic || part.stamp != stamp)
+        part.dynamic_left = if f.reset {
+            0u8
+        } else if changed {
+            16u8
+        } else if part.dynamic_left > 0u8 {
+            part.dynamic_left - 1u8
+        } else {
+            0u8
+        }
+        if part.dynamic_left == 0u8 {
+            part.dynamic_reason = 0u32
+        } else if changed {
+            part.dynamic_reason = 0u32
+            if dynamic || (part.place_stamp != 0u64 && part.place_stamp != place) { part.dynamic_reason |= SHADOW_REASON_MOVED }
+            if part.high != was_high || part.step != was_step { part.dynamic_reason |= SHADOW_REASON_LOD }
+            if part.dynamic_reason == 0u32 { part.dynamic_reason = 1024u32 }
+        }
+        part.stamp = stamp
+        part.place_stamp = place
+        dynamic = dynamic || part.dynamic_left > 0u8
+    }
+    // Hair shows strands once it is wide enough on the screen, and cards below that. The limit to leave
+    // is lower than the one to enter, and the change takes a few pictures.
+    if model.strand_pixels > 0.0f32 {
+        let wide = 0.0f32
+        for i in 0u64..model.pieces.len() {
+            if model.pieces[i].hair != .Strands { continue }
+            let b = part.pieces[i].bounds
+            let radius = b.radius()
+            wide = pe_math.f32_max(wide, 2.0f32 * radius * view.px / pe_math.f32_max(b.center().distance(view.eye) - 0.3f32 * radius, 0.05f32))
+        }
+        let limit = model.strand_pixels * (if part.strands > 0.0f32 { 0.82f32 } else { 1.0f32 })
+        part.strands = strand_fade(part.strands, f.strands && part.high && wide >= limit && !model.tying, fresh)
+        l.stats.strand_px = pe_math.f32_max(l.stats.strand_px, wide)
+    } else {
+        part.strands = 0.0f32
+    }
+    PartNow {
+        eye: view.eye, view_px: view.px, compact: view.compact, at, visible, px, diameter: projection.diameter, sun, shadow, sections, rigged, dynamic
+        moved: part.moved, broken, rests, tested_piece: model.pieces.len() == 1u64 && !f.audit
+    }
+}
+
+/// Whether a shadow map of a lamp may see a box.
+fn ListFrame.lamp_sees(f: ListFrame, b: PieceBounds, center: pe_math.Vec3, radius: f32) -> bool {
+    if f.lamps_known { return f.lamps.reaches(center, b.half()) }
+    f.sight.distance(center) <= 140.0f32 + radius || (f.pair > 0.0f32 && center.distance(f.focus) <= f.pair + radius)
+}
+
+/// Which maps see the shadow of a piece. `still` is one that surely does not move.
+fn PartNow.casts(now: view PartNow, f: ListFrame, b: PieceBounds, reach: PieceBounds, still: bool, haze: bool) -> PieceHits {
+    let hits = PieceHits {}
+    if haze {
+        if f.haze is .Some(map) {
+            let m: view OrthoFrustum = map
+            hits.haze = m.intersects_aabb(reach.lo, reach.hi, SUN_PAD)
+            return hits
+        }
+    }
+    // A single piece has already been tested against these same lamps and sun
+    // frusta. The gather policy, unlike the box test, can vary with material.
+    if now.tested_piece {
+        hits.near = now.shadow
+        hits.sun = now.sun
+        if still && hits.sun != 0u32 && !f.sun_rows.is_empty() {
+            let maps: [OrthoFrustum] = f.sun_rows
+            for k in 0u64..SUN_CASCADES {
+                let map: view OrthoFrustum = maps[k]
+                if map.gather != .All && !map.misses(now.moved) {
+                    hits.sun &= ~(1u32 << k.to_u32())
+                }
+            }
+        }
+        return hits
+    }
+    hits.near = now.shadow && f.lamp_sees(b, b.center(), b.radius())
+    if now.sun != 0u32 {
+        if !f.sun_rows.is_empty() {
+            let maps: [OrthoFrustum] = f.sun_rows
+            for k in 0u64..SUN_CASCADES {
+                let bit = 1u32 << k.to_u32()
+                let map: view OrthoFrustum = maps[k]
+                if now.sun & bit != 0u32 && (!still || map.gather == .All || map.misses(now.moved)) && map.intersects_aabb(reach.lo, reach.hi, SUN_PAD) {
+                    hits.sun |= bit
+                }
+            }
+        }
+    }
+    hits
+}
+
+priv fn ActorPart.movable(part: ActorPart, model: DrawModel) -> bool {
+    if (part.casts && !part.shadow_only) || part.gi || part.held || part.baked != 0u32 || part.high
+        || model.strand_pixels > 0.0f32
+        || part.broken is .Some(_) || model.rigged || model.detail is .Some(_)
+        || model.pieces.len() != 1u64 || part.paints.len() != 1u64
+        || (!part.jobs.is_empty() && part.jobs[0u64] is .Some(_)) { return false }
+    let piece: view ModelPiece = model.pieces[0u64]
+    let paint: view PiecePaint = part.paints[0u64]
+    piece.hair == .None && !piece.skinned && !piece.posed && piece.wind is .None
+        && !paint.wind && !paint.bulges && paint.slab == 0u32 && paint.displaces <= 0.0f32
+        && paint.swells <= 0.0f32 && paint.transmission <= 0.0f32
+        && paint.family != 2u32 && paint.family != 3u32
+}
+
+priv fn MovingPiece.matches(m: view MovingPiece, who: PieceOwner, part: ActorPart, model: DrawModel, base: u32) -> bool {
+    let piece: view ModelPiece = model.pieces[0u64]
+    m.base == base && m.tag == who.tag && m.decals == part.decals
+        && m.made.start == base + piece.first && m.made.count == piece.count
+        && m.one_joint == piece.one_joint && m.low_alpha == piece.low_alpha
+        && m.paint == part.paints[0u64]
+}
+
+fn SceneActor.matches_moving_group(a: SceneActor, who: PieceOwner, state: view ActorState, models: [DrawModel], haze_map: bool) -> bool {
+    for k in 0u64..a.parts.len() {
+        let p: view ActorPart = a.parts[k]
+        if p.moving.is_empty() || p.pieces.is_empty() || !p.stands(state) { return false }
+        let model: view DrawModel = models[p.model.to_u64()]
+        let .Some(base) = model.base else { return false }
+        let haze = p.moving[0u64].made.haze && haze_map
+        if p.shadow_only != haze || (p.casts && !haze) { return false }
+        if !p.movable(model) || !p.moving[0u64].matches(who, p, model, base) { return false }
+    }
+    true
+}
+
+fn ActorLists.place_moving(
+    mut l: ActorLists, f: ListFrame, who: PieceOwner, boxes: view BoxTest, mut part: ActorPart,
+    model: DrawModel, parent: pe_math.Mat4, state: view ActorState, rests: bool,
+) {
+    let world = parent.mul_mat4(part.local)
+    let old = if f.reset || !part.drawn { world } else { part.pieces[0u64].previous }
+    let b = model.pieces[0u64].rest.moved(world)
+    part.kept = false
+    part.pieces[0u64].place = world
+    part.pieces[0u64].previous = world
+    part.pieces[0u64].still = b
+    part.pieces[0u64].bounds = b
+    part.pieces[0u64].reach = b
+    l.moving_hits += 1u64
+    if part.shadow_only {
+        // A card outside the camera can shade the play area. Keep the ordinary
+        // cascade history too, so switching out of the haze pass remains exact.
+        part.stamped = part.stamped && rests
+        let projection = part.project(f, model, b, b)
+        let now = l.choose(f, who, mut part, model, state, world, rests, true, projection)
+        part.drawn = now.visible
+        let hits = now.casts(f, b, b, false, true)
+        if !hits.haze { l.stats.culled += 1u32; return }
+        let made = part.moving[0u64].made
+        made.row.current = place_rows(world)
+        let sent = PieceSent { hits, place: world, old, bounds: b, reach: b }
+        l.piece(f, who, now, mut part, model, 0u64, made, sent)
+        return
+    }
+    let view_now: view ListView = f.sight.views[0u64]
+    let seen = part.drawn && boxes.visible(b.lo, b.hi, 0.04f32)
+    let visible = seen || boxes.visible(b.lo, b.hi, 0.05f32)
+    let shown = seen || (!part.drawn && visible && boxes.visible(b.lo, b.hi, 0.04f32))
+    let distance = b.center().distance_squared(view_now.eye)
+    let radius = b.radius()
+    let px = 2.0f32 * radius * view_now.px / pe_math.f32_max(std.f32.sqrt(distance) - 0.3f32 * radius, 0.05f32)
+    part.refracts = f.filming || bends_view(px, part.refracts)
+    part.stamped = false
+    part.drawn = visible
+    if !shown { l.stats.culled += 1u32; return }
+    let made: view MadePiece = part.moving[0u64].made
+    l.ordinary_slot(f, part.slot_base, b, b, made, sorted_at(distance, part.sort_offset + state.sort_offset), false, made.row)
+    let idx = l.objects.len() - 1u64
+    let cur = place_rows(world)
+    l.objects[idx].current = cur
+    l.objects[idx].previous = if old == world { cur } else { place_rows(old) }
+    let glow = l.objects[idx].glow
+    let glows = glow[0u64] > 0.0f32 || glow[1u64] > 0.0f32 || glow[2u64] > 0.0f32
+    if part.pieces[0u64].glow.live(glow, l.objects[idx].uv, made.glow_map, world != old, f.reset) && glows {
+        l.objects[idx].response[1u64] += ROW_LIVE_GLOW
+    }
+}
+
+/// Measure the widest simulated surface, excluding its wearer. Both
+/// the radius and the projected part already include displacement bounds.
+priv fn ActorPart.drape(mut part: ActorPart, model: DrawModel, posed: [PosedPiece], first: Option<u32>,
+    px: f32, bounds: PieceBounds, filming: bool, sections: u32) -> Option<f32> {
+    let .Some(at) = first else { return .None }
+    let wide = 0.0f32
+    for i in 0u64..model.pieces.len() {
+        let row: view PosedPiece = posed[at.to_u64()+i]
+        if !row.simulated || (i < 32u64 && sections & (1u32 << i.to_u32()) == 0u32) { continue }
+        let descriptor = if part.high { row.detail_morph } else { row.morph }
+        if descriptor & (MOTION_STREAM | MOTION_REPLACEMENT) == MOTION_STREAM {
+            wide = pe_math.f32_max(wide,part.pieces[i].bounds.radius())
+        }
+    }
+    let across = px * wide / pe_math.f32_max(bounds.radius(), 1.0e-6f32)
+    part.draped = filming || drapes(across,part.draped)
+    if part.draped { .Some(across) } else { .None }
+}
+
+fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner, mut part: ActorPart, model: DrawModel, state: view ActorState, parent: pe_math.Mat4, driven: bool, rests: bool, posed: [PosedPiece], first: Option<u32>, movable: bool, placed: Option<pe_math.Mat4>, skin: Option<SkinView>, prepared: [SkinSection]) {
+    let .Some(base) = model.base else { return }
+    let who = given
+    who.sort_offset += part.sort_offset
+    let fresh = f.reset || !part.drawn
+    let world = match placed {
+        .Some(matrix) => matrix
+        .None => preview_placement(part.held, f.viewmodel_preview, parent, part.local)
+    }
+    part.stamped = part.stamped && rests
+    if part.pieces.is_empty() { part.pieces = Vec.with_capacity<PieceState>(model.pieces.len()) }
+    while part.pieces.len() < model.pieces.len() { part.pieces.push(PieceState {}) }
+    // Once both GPU poses of a broken part have settled, the same look (including fracture version)
+    // keeps its boxes, surfaces, and draw rows (`73fec69e4`). Never keep an unsettled fracture.
+    let settled = !f.audit && part_settled(part, model, state, rests, posed, first)
+    if part.broken == .Some(true) && !settled { part.kept = false }
+    let (projection, bounds, seen) = match skin {
+        .Some(prepared) => {
+            let at = (first ?? 0u32).to_u64()
+            part.kept = false
+            part.sways = false
+            for i in 0u64..model.pieces.len() {
+                let row: view PosedPiece = posed[at + i]
+                part.pieces[i].place = row.place
+                part.pieces[i].still = row.bounds
+                let b = row.skin_bounds()
+                part.pieces[i].bounds = b
+                part.pieces[i].reach = b
+            }
+            (prepared.projection, prepared.bounds, prepared.bounds)
+        }
+        .None => {
+            let (bounds, seen) = part.measure(f, model, world, rests, settled, posed, first)
+            let projection = part.project(f, model, bounds, seen)
+            if projection.high && !projection.visible && streams_vertices(model, posed, first) {
+                projection.high = part.moved_detail(f, model, projection)
+            }
+            (projection, bounds, seen)
+        }
+    }
+    let now = l.choose(f, who, mut part, model, state, world, rests, driven, projection)
+    let motion: Option<f32> = if f.motion_gate { part.drape(model, posed, first, now.px, bounds, f.filming, now.sections) } else { .None }
+    let rigid = movable && part.movable(model)
+    if model.rigged && !model.pieces.is_empty() { if first is .Some(at) { if posed[at.to_u64()].part != 0u32 { l.sizes.push((posed[at.to_u64()].part, .Some(now.px))) } } }
+    if part.kept {
+        let made_for = MadeFor { base }
+        if part.high { made_for = MadeFor { base, page: model.loaded, step: part.step } }
+        if part.made_for != made_for {
+            part.made_for = made_for
+            for i in 0u64..part.pieces.len() { part.pieces[i].ready = false }
+        }
+    }
+    // All skinned pieces use the part's transform. Per-piece material, joint, morph, LOD, and history still vary (`ad4d2e515`).
+    let skin_rows: Option<[[f32; 4]; 3]> = .None
+    let skin_prefix: Option<u64> = .None
+    if !prepared.is_empty() && prepared.len() == model.pieces.len() && skin is .Some(_) {
+        l.emit_skin(f, who, now, mut part, model, posed, (first ?? 0u32).to_u64(), fresh, prepared)
+        part.drawn = now.visible
+        return
+    }
+    for i in 0u64..model.pieces.len() {
+        let paint: view PiecePaint = part.paints[part.wears(i, model.pieces.len())]
+        if part.kept && part.pieces[i].ready && part.pieces[i].shows {
+            let row: view MadePiece = part.made[i]
+            if row.program != paint.program || part.pieces[i].params != paint.params
+                || row.row.custom[0u64] != paint.custom[0u64] || row.row.custom[1u64] != paint.custom[1u64]
+                || row.row.custom[3u64] != paint.custom[3u64] || row.bulges != paint.bulges
+                || row.custom_masked != paint.custom_masked || paint.slab != 0u32 {
+                part.pieces[i].ready = false
+            }
+        }
+        if !(part.kept && part.pieces[i].ready) {
+            let place = if part.kept { world } else { part.pieces[i].place }
+            let old = if fresh { place } else { part.pieces[i].previous }
+            part.pieces[i].previous = place
+            if i < 32u64 && now.sections & (1u32 << i.to_u32()) == 0u32 { continue }
+            let hair = model.pieces[i].hair
+            if hair == .Strands && part.strands <= 0.0f32 { continue }
+            let keeps = part.kept && paint.slab == 0u32
+            if keeps { part.pieces[i].params = paint.params }
+            let opacity = paint.fades(state.opacity)
+            if opacity <= 0.0f32 || paint.cutoff > 1.0f32 {
+                if keeps {
+                    part.pieces[i].ready = true
+                    part.pieces[i].shows = false
+                }
+                continue
+            }
+            let color = paint.tinted(state.tint)
+            // The one comparison of the compact profile would show the dots of a part shadow, so glass
+            // casts a full one or none.
+            let shade = paint.shade(color)
+            if now.compact { shade = std.f32.round(shade) }
+            let haze = part.shadow_only && paint.blend && paint.custom[0u64] != 0u32
+            let moving = rigid && ((!part.casts && !part.shadow_only) || (haze && shade == 1.0f32))
+            let sent = PieceSent { hits: PieceHits {}, place, old, bounds: part.pieces[i].bounds, reach: part.pieces[i].reach }
+            // The cards stay as the body of the hair and go on casting its shadow.
+            if hair != .Strands && shade > 0.0f32 { sent.hits = now.casts(f, sent.bounds, sent.reach, false, haze) }
+            sent.hits.visible = now.in_view(f, part, sent.reach)
+            // Even a first appearance outside the frustum prepares the rigid
+            // template. Its allocation-free material and geometry can be reused
+            // on the next turn without submitting an invisible object.
+            if !keeps && !moving && !sent.hits.any() {
+                l.stats.culled += 1u32
+                continue
+            }
+            let pose = 0u64
+            let ask: Option<PoseAsk> = .None
+            if model.pieces[i].posed {
+                if first is .Some(at) {
+                    let own: view PosedPiece = posed[at.to_u64() + i]
+                    sent.simulated = own.simulated
+                    pose = own.pose
+                    if keeps && settled {
+                        // Fixed GPU address is already settled on GPU; bake final joint index directly.
+                        sent.joints = own.settled_joints
+                    } else {
+                        sent.joints = own.joints
+                        if own.part == 0u32 {
+                            sent.morph = if part.high && own.detail_morph != 0u32 { own.detail_morph } else { own.morph }
+                        } else {
+                            // Simulation and shape levels are independent. In particular the
+                            // detailed mesh may have no stream, or use the base shape span.
+                            let anchored = false
+                            let reset = fresh
+                            if own.simulated {
+                                let level = if part.high { own.detail_morph } else { own.morph }
+                                sent.simulated = level & MOTION_STREAM != 0u32 &&
+                                    (!f.motion_gate || level & MOTION_REPLACEMENT != 0u32 || motion is .Some(_))
+                                if sent.simulated {
+                                    sent.morph = level & MOTION_DESCRIPTOR
+                                    anchored = level & MOTION_ANCHORED != 0u32
+                                    let generation = 0x8000000000000000u64 | own.motion_epoch.to_u64()
+                                    if anchored {
+                                        let stamp = ShadowFold { value: pose }
+                                        stamp.word(generation)
+                                        pose = stamp.value
+                                        reset = fresh || level & MOTION_FRESH != 0u32
+                                        if reset { sent.old = sent.place }
+                                    } else { pose = generation }
+                                }
+                            }
+                            let detail = part.high && own.detail_morph & SHAPES_OF_DETAIL != 0u32
+                            let shapes = if detail { own.detail_morph } else { own.morph }
+                            let shaped = (!sent.simulated || anchored) && shapes & (if reset { SHAPES_NOW } else { SHAPES_NOW | SHAPES_BEFORE }) != 0u32
+                            if shaped && !sent.simulated { sent.morph = SHAPES_PENDING }
+                            if anchored || shaped || own.joints != 0u32 {
+                                ask = .Some(PoseAsk {
+                                    part: own.part, piece: i.to_u32(), skinned: own.joints != 0u32, shaped, detail, fresh: reset, slab: paint.slab
+                                    objects: [l.objects.len().to_u32(), 0u32], placed: [l.placed.len().to_u32(), 0u32]
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            // A slab takes the row of the shapes, and the shapes name it if there are both.
+            if sent.morph == 0u32 { sent.morph = paint.slab }
+            let stamped = keeps || sent.hits.near || sent.hits.sun != 0u32
+            let hoist_skin = model.pieces[i].skinned && place == world
+            if keeps {
+                let info = MakePartInfo { strands: part.strands, held: part.held, decals: part.decals, casts: part.casts, baked: part.baked }
+                make_piece_into(info, part.baked_at, paint, f, who, now, model, i, state, base, place, sent, opacity, color, shade, haze, pose, stamped, hoist_skin, (part.high, part.step), mut skin_rows, mut skin_prefix, mut part.made[i])
+                part.pieces[i].ready = true
+                part.pieces[i].shows = true
+            } else {
+                let made = part.make(paint, f, who, now, model, i, state, base, place, sent, opacity, color, shade, haze, pose, stamped, hoist_skin, (part.high, part.step), mut skin_rows, mut skin_prefix)
+                if moving {
+                    let piece: view ModelPiece = model.pieces[0u64]
+                    part.moving.push(MovingPiece {
+                        made, paint: part.paints[0u64], base, tag: who.tag, decals: part.decals
+                        one_joint: piece.one_joint, low_alpha: piece.low_alpha
+                    })
+                    if !sent.hits.any() {
+                        l.stats.culled += 1u32
+                        continue
+                    }
+                }
+                // Shadow-only rows read the same displacement bank as camera draws.
+                // Retiring it here would leave their descriptor pointing at stale data.
+                let first_row = l.objects.len()
+                l.piece(f, who, now, mut part, model, i, made, sent)
+                if sent.simulated && l.objects.len() != first_row && motion is .Some(px) && first is .Some(at) {
+                    l.motion_hits.push(MotionHit { piece: at.to_u64()+i, px, high: part.high })
+                }
+                if ask is .Some(asked) {
+                    let own = asked
+                    own.objects[1u64] = l.objects.len().to_u32() - own.objects[0u64]
+                    own.placed[1u64] = l.placed.len().to_u32() - own.placed[0u64]
+                    l.pose_asks.push(own)
+                }
+                continue
+            }
+        }
+        if !part.pieces[i].shows { continue }
+        l.retained(f, who, now, mut part, model, i, world)
+    }
+    part.drawn = now.visible
+}
+
+@inline
+fn PartNow.in_view(now: view PartNow, f: ListFrame, part: ActorPart, b: PieceBounds) -> bool {
+    if !now.visible || part.shadow_only { return false }
+    if !part.held {
+        if f.boxes is .Some(planes) {
+            let pl: view BoxTest = planes
+            return pl.visible(b.lo, b.hi, 0.04f32)
+        }
+    }
+    f.eyes(part.held).sees(b.lo, b.hi, 0.04f32)
+}
+
+fn MadePiece.none() -> MadePiece {
+    MadePiece {
+        row: ObjectRow.none(), light: 0u32, start: 0u32, count: 0u32, program: 0u32, masked: false, deferred: false
+        clear: false, haze: false, flat: false, foliage: false, strand: false, wind: false, bulges: false, custom_masked: false
+        shadow_masked: false, shadow_master: 0u32, family: 0u64, weight: 0.0f32, roughness: 0.0f32, shade: 0.0f32
+        glow_map: NO_TEXTURE, texture: .None, emissive: .None, relief: .None, second: .None, place: 0u64, stamp: 0u64
+    }
+}
+
+@derive(Copy)
+priv struct MakePartInfo {
+    strands: f32
+    held: bool
+    decals: bool
+    casts: bool
+    baked: u32
+}
+
+/// Works out how a piece looks directly into `out`, avoiding a 336-byte return copy on retained parts.
+priv fn make_piece_into(info: MakePartInfo, baked_at: [pe_math.Mat4], paint: view PiecePaint, f: ListFrame, who: PieceOwner, now: view PartNow, model: DrawModel, i: u64, state: view ActorState, base: u32, place: pe_math.Mat4, sent: view PieceSent, opacity: f32, color: pe_math.Vec3, shade: f32, haze: bool, pose: u64, stamped: bool, hoist_skin: bool, level: (bool, u8), mut skin_rows: Option<[[f32; 4]; 3]>, mut skin_prefix: Option<u64>, mut out: MadePiece) {
+    let piece: view ModelPiece = model.pieces[i]
+    let strand = piece.hair == .Strands
+    // A strand has no test of its own. The slot tells the shader what it is and how far it has faded in.
+    let cutoff = if strand { -pe_math.f32_clamp(info.strands, 0.015625f32, 1.0f32) } else { paint.cutoff }
+    let glow = paint.shines(color, state)
+    let depth = 0.0f32
+    let pane: Option<GlassPane> = .None
+    // The near side of a thin pane can draw both, since they get the same light. A picture on the glass
+    // differs from side to side, and glass that bends is no flat pane.
+    let flat = paint.transmission > 0.0f32 && !info.held && !piece.skinned && sent.morph == 0u32 && !sent.simulated && paint.custom[0u64] == 0u32
+        && paint.texture is .None && paint.emissive is .None && !paint.screen
+    if paint.transmission > 0.0f32 {
+        let scale = pe_math.vec3(place.x_axis.truncate().length(), place.y_axis.truncate().length(), place.z_axis.truncate().length())
+        depth = match piece.depth {
+            .Some(d) => d.at(scale)
+            .None => piece.rest.hi.sub(piece.rest.lo).mul(scale).min_element()
+        }
+        depth = pe_math.f32_clamp(depth, 0.0f32, 1.0f32)
+        if flat { if piece.panes is .Some(panes) { pane = thin_pane(panes, place, f.sight) } }
+    }
+    // Without a texture nothing reads its coordinates. They say where on the pane a pixel is, and the
+    // repeat along which axis the pane is thin.
+    let (glass, repeat, uv) = (0.25f32 * depth, paint.repeat, paint.uv)
+    if pane is .Some(p) {
+        glass = 0.25f32 * p.depth + PANE_ENTRY
+        repeat = p.axis.to_f32()
+        uv = p.frame()
+    }
+    let words = slot_words(paint.texture ?? NO_TEXTURE, paint.glow_map, paint.bits, sent.morph, paint.custom[2u64])
+    let custom = paint.custom
+    custom[2u64] = words[2u64] | (if info.decals { 0u32 } else { ROW_NO_DECALS }) | (if piece.one_joint { ROW_ONE_JOINT } else { 0u32 })
+    if paint.wind && ((paint.bits >> 25u32) & 15u32) == 0u32 && piece.wind is .Some(w) && w.flutter > 0.0f32 {
+        let fine = pe_math.f32_clamp(std.f32.round(w.flutter * 7500.0f32), 1.0f32, 127.0f32).to_u32()
+        custom[2u64] |= fine << ROW_FINE_FLUTTER
+    }
+    // The see-through pass would light every layer of its inside, and drop its depth.
+    let grain = paint.solid_fade && opacity < 0.9999f32 && !strand && !paint.blend && paint.transmission <= 0.0f32
+    if grain { custom[2u64] |= ROW_SOLID_FADE }
+    let wear = paint.worn(state.wear)
+    let rows = if hoist_skin {
+        match skin_rows {
+            .Some(cached) => cached
+            .None => {
+                let built = place_rows(place)
+                skin_rows = .Some(built)
+                built
+            }
+        }
+    } else {
+        place_rows(place)
+    }
+    // An opaque model below zero casts no shadow. Glass adds its depth in metres, for refraction: a
+    // quarter per metre keeps the blend flag readable on either side of one half.
+    let blend = if (!info.casts || paint.shadowless) && !paint.blend && paint.transmission <= 0.0f32 { -1.0f32 } else if paint.blend { 1.0f32 } else { 0.0f32 }
+    out.row.current = rows
+    out.row.previous = rows
+    out.row.tint = [color.x, color.y, color.z, opacity]
+    out.row.glow = [glow.x, glow.y, glow.z, cutoff]
+    out.row.response = [worn_share(wear.roughness, paint.roughness), worn_share(wear.metallic, paint.metallic), repeat, blend + glass]
+    out.row.refs = [tag_word(who.tag, worn_share(wear.wetness, paint.wetness)), joint_word(sent.joints, wear.flags()), words[0u64], words[1u64]]
+    out.row.uv = uv
+    out.row.custom = custom
+    let (start, count) = (base + piece.first, piece.count)
+    if level.0 {
+        let range = model.range(level.1, i)
+        start = (model.loaded ?? 0u32) + range[0u64]
+        count = range[1u64]
+    }
+    let (kept_place, stamp) = (0u64, 0u64)
+    if stamped {
+        // All that can change its depth, alpha tests and detail among it, but not where it was before.
+        let h = if hoist_skin {
+            let prefix = match skin_prefix {
+                .Some(cached) => cached
+                .None => {
+                    let fold = ShadowFold {}
+                    fold.place(rows, f.origin)
+                    skin_prefix = .Some(fold.value)
+                    fold.value
+                }
+            }
+            ShadowFold { value: prefix }
+        } else {
+            let fold = ShadowFold {}
+            fold.place(rows, f.origin)
+            fold
+        }
+        h.half_word(out.row.refs[2u64])
+        h.half_word((custom[2u64] >> PRIMARY_SLOT_HIGH) & 0xfu32)
+        if paint.wind && (custom[2u64] & 0x7f00u32) != 0u32 { h.half_word(custom[2u64] & 0x7f00u32) }
+        if now.broken { h.word(state.pieces ?? 0u64) } else if pose != 0u64 { h.word(pose) }
+        if paint.slab != 0u32 { h.half_word(paint.slab) }
+        h.float(opacity * shade)
+        h.float(cutoff)
+        h.float(repeat)
+        h.float(out.row.response[3u64])
+        if custom[0u64] != 0u32 {
+            for k in 0u64..4u64 { h.half_word(custom[k]) }
+            if paint.bulges || paint.custom_masked { h.word(paint.params) }
+        }
+        kept_place = h.value
+        h.triangles(start, count, model.came[if level.0 { 1u64 } else { 0u64 }])
+        stamp = h.value
+    }
+    // Baked light holds where the part stands as it stood then, and as solid.
+    let baked = info.baked != 0u32 && !paint.bulges && !paint.blend && opacity >= 0.9999f32 && paint.transmission <= 0.0f32
+        && !paint.screen && i < baked_at.len() && same_place(baked_at[i], place)
+    out.light = if baked { info.baked } else { 0u32 }
+    out.start = start
+    out.count = count
+    out.program = paint.program
+    out.masked = cutoff != 0.0f32 || piece.low_alpha || paint.masked_blend || grain
+    out.deferred = paint.deferred
+    out.clear = !grain && (paint.blend || opacity < 0.9999f32 || paint.transmission > 0.0f32)
+    out.haze = haze
+    out.flat = flat
+    out.foliage = cutoff != 0.0f32 || paint.family == 6u32
+    out.strand = strand
+    out.wind = paint.wind
+    out.bulges = paint.bulges
+    out.custom_masked = paint.custom_masked
+    out.shadow_masked = paint.custom_masked || (paint.bulges && (cutoff != 0.0f32 || piece.low_alpha || paint.blend || opacity < 0.9999f32))
+    out.shadow_master = if paint.bulges || paint.custom_masked { custom[0u64] } else { 0u32 }
+    out.family = paint.family.to_u64()
+    out.weight = paint.weight
+    out.roughness = paint.lobe
+    out.shade = shade
+    out.glow_map = paint.glow_map
+    out.texture = paint.texture
+    out.emissive = if !paint.screen && glow.max_element() > 0.0f32 { paint.emissive } else { .None }
+    out.relief = paint.relief
+    out.second = paint.second
+    out.place = kept_place
+    out.stamp = stamp
+}
+
+/// Works out how a piece looks. Its shadow gets a number only if anybody asks for it.
+fn ActorPart.make(part: ActorPart, paint: view PiecePaint, f: ListFrame, who: PieceOwner, now: view PartNow, model: DrawModel, i: u64, state: view ActorState, base: u32, place: pe_math.Mat4, sent: view PieceSent, opacity: f32, color: pe_math.Vec3, shade: f32, haze: bool, pose: u64, stamped: bool, hoist_skin: bool, level: (bool, u8), mut skin_rows: Option<[[f32; 4]; 3]>, mut skin_prefix: Option<u64>) -> MadePiece {
+    let out = MadePiece.none()
+    let info = MakePartInfo { strands: part.strands, held: part.held, decals: part.decals, casts: part.casts, baked: part.baked }
+    make_piece_into(info, part.baked_at, paint, f, who, now, model, i, state, base, place, sent, opacity, color, shade, haze, pose, stamped, hoist_skin, level, mut skin_rows, mut skin_prefix, mut out)
+    out
+}
+
+priv fn worn_share(over: Option<f32>, own: f32) -> f32 {
+    match over { .Some(v) => pe_math.f32_clamp(v, 0.0f32, 1.0f32), .None => own }
+}
+
+priv fn same_place(a: pe_math.Mat4, b: pe_math.Mat4) -> bool {
+    for (p, q) in [(a.x_axis, b.x_axis), (a.y_axis, b.y_axis), (a.z_axis, b.z_axis), (a.w_axis, b.w_axis)] {
+        let d = p.sub(q)
+        if !(std.f32.abs(d.x) <= 0.001f32 && std.f32.abs(d.y) <= 0.001f32 && std.f32.abs(d.z) <= 0.001f32 && std.f32.abs(d.w) <= 0.001f32) { return false }
+    }
+    true
+}
+
+/// The number of a shadow after what bends its caster, and after the wind if that moves it.
+fn ListFrame.bent_stamp(f: ListFrame, from: u64, reach: PieceBounds, bent: bool, wind: bool, displaced: bool) -> u64 {
+    let h = ShadowFold { value: from }
+    // A retained draw may still move vertices on either clock, even for a calm lamp.
+    if displaced {
+        h.float(f.seconds)
+        h.float(f.wind_clock)
+    }
+    if wind {
+        h.float(f.wind)
+        h.float(f.wind_clock)
+    }
+    if bent {
+        for i in 0u64..f.bends.len() {
+            let r = f.bends[i]
+            if !r.touches(reach.lo, reach.hi) { continue }
+            h.vec4(r.base)
+            h.vec4(r.turn)
+            h.vec4(r.size)
+            h.vec4(r.reach)
+        }
+    }
+    h.value
+}
+
+// From visual_lists::compute_stamp with samples::Fold at da058a3b. Keep independent
+// reference values for clocks alone, wind alone, and the ordering of both.
+test "a displaced caster uses the Rust submission clocks before moving wind" {
+    let f = ListFrame.new()
+    f.seconds = 0.75f32
+    f.wind_clock = 3.5f32
+    f.wind = 1.2f32
+    let bounds = PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.splat(1.0f32) }
+    let from = 0x3e70_0251_127e_4dadu64
+    assert f.bent_stamp(from, bounds, false, false, false) == from
+    assert f.bent_stamp(from, bounds, false, true, false) == 0x0023_4453_48ed_e6eau64
+    assert f.bent_stamp(from, bounds, false, false, true) == 0x4171_082f_f72d_4ef5u64
+    assert f.bent_stamp(from, bounds, false, true, true) == 0x9e4c_8bef_172a_c456u64
+}

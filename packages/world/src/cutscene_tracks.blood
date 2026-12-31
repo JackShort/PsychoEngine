@@ -1,0 +1,393 @@
+/// The tracks and actor poses of a cutscene.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Cutscene / Sequence Playback Runtime (`tests/e2e/cutscene_pictures.py`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SequenceLightCue {
+    pub id: str
+    pub color: str
+    pub lumens: f32
+    pub radius: f32
+    pub position: [f32; 3]
+}
+
+@derive(Copy, Eq, Show)
+pub enum CutsceneInterp {
+    Hold
+    Linear
+    Cubic
+}
+
+@derive(Copy, Eq, Show)
+pub struct CutsceneKey {
+    pub frame: f64
+    pub value: [f64; 4]
+    pub interp: Option<CutsceneInterp>
+    pub in_tangent: [f64; 4]
+    pub out_tangent: [f64; 4]
+}
+
+pub struct CutsceneTrack {
+    pub dim: u8
+    pub default_interp: CutsceneInterp
+    pub constant: [f64; 4]
+    pub keys: Vec<CutsceneKey>
+}
+
+priv fn parse_cutscene_interp(s: str) -> CutsceneInterp {
+    if s == "hold" || s == "step" { return .Hold }
+    if s == "cubic" { return .Cubic }
+    .Linear
+}
+
+priv fn parse_track_value_4(v: std.json.Value) -> (u8, [f64; 4]) {
+    match v {
+        .Number { .. } => (1u8, [v.as_f64() ?? 0.0, 0.0, 0.0, 0.0])
+        .List { items } => {
+            let n = items.len()
+            let a = [0.0f64; 4]
+            let lim = if n < 4u64 { n } else { 4u64 }
+            for i in 0u64..lim { a[i] = items[i].as_f64() ?? 0.0 }
+            (lim.to_u8(), a)
+        }
+        _ => (1u8, [0.0, 0.0, 0.0, 0.0])
+    }
+}
+
+priv fn parse_cutscene_track(v: std.json.Value) -> Option<CutsceneTrack> {
+    if v is .Null { return .None }
+    if v.is_object() {
+        let def_interp: CutsceneInterp = match v.get_view("interpolation") {
+            .Some(.Str { value: s }) => parse_cutscene_interp(s)
+            _ => CutsceneInterp.Linear
+        }
+        let .Some(.List { items }) = v.get_view("keys") else { return .None }
+        if items.len() == 0u64 { return .None }
+        let keys = Vec.with_capacity<CutsceneKey>(items.len())
+        let dim = 1u8
+        for i in 0u64..items.len() {
+            let kv = items[i]
+            let fr = match kv.get_view("frame") { .Some(fv) => fv.as_f64() ?? 0.0, .None => 0.0 }
+            let val_v = match kv.get_view("value") {
+                .Some(vv) => vv.to_owned()
+                .None => match kv.get_view("v") { .Some(vv2) => vv2.to_owned(), .None => std.json.Value.Null }
+            }
+            let (d, arr) = parse_track_value_4(val_v)
+            if i == 0u64 { dim = d }
+            let kinterp: Option<CutsceneInterp> = match kv.get_view("interpolation") {
+                .Some(.Str { value: s }) => .Some(parse_cutscene_interp(s))
+                _ => .None
+            }
+            let (_, in_t) = match kv.get_view("inTangent") { .Some(iv) => parse_track_value_4(iv.to_owned()), .None => (0u8, [0.0f64; 4]) }
+            let (_, out_t) = match kv.get_view("outTangent") { .Some(ov) => parse_track_value_4(ov.to_owned()), .None => (0u8, [0.0f64; 4]) }
+            keys.push(CutsceneKey { frame: fr, value: arr, interp: kinterp, in_tangent: in_t, out_tangent: out_t })
+        }
+        return .Some(CutsceneTrack { dim, default_interp: def_interp, constant: keys[0u64].value, keys: move keys })
+    }
+    let (d, arr) = parse_track_value_4(v)
+    .Some(CutsceneTrack { dim: d, default_interp: .Linear, constant: arr, keys: Vec.new<CutsceneKey>() })
+}
+
+@deterministic
+fn cutscene_dquat_slerp(a0: pe_math.DQuat, b0: pe_math.DQuat, t: f64) -> pe_math.DQuat {
+    let a = a0.normalize()
+    let b = b0.normalize()
+    let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    if dot < 0.0 {
+        b = pe_math.DQuat { x: -b.x, y: -b.y, z: -b.z, w: -b.w }
+        dot = -dot
+    }
+    if dot > 0.9995 {
+        return pe_math.DQuat {
+            x: a.x + (b.x - a.x) * t
+            y: a.y + (b.y - a.y) * t
+            z: a.z + (b.z - a.z) * t
+            w: a.w + (b.w - a.w) * t
+        }.normalize()
+    }
+    let clamped = if dot > 1.0 { 1.0 } else if dot < -1.0 { -1.0 } else { dot }
+    let theta = std.f64.acos(clamped)
+    let sin_t = std.f64.sin(theta)
+    if sin_t <= 1e-12 { return a }
+    let s0 = std.f64.sin((1.0 - t) * theta) / sin_t
+    let s1 = std.f64.sin(t * theta) / sin_t
+    pe_math.DQuat {
+        x: a.x * s0 + b.x * s1
+        y: a.y * s0 + b.y * s1
+        z: a.z * s0 + b.z * s1
+        w: a.w * s0 + b.w * s1
+    }.normalize()
+}
+
+@deterministic
+fn CutsceneTrack.sample(tr: CutsceneTrack, frame: f64, is_rotation: bool) -> [f64; 4] {
+    if tr.keys.is_empty() { return tr.constant }
+    let n = tr.keys.len()
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tr.keys[mid].frame <= frame { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return tr.keys[0u64].value }
+    let a = tr.keys[lo - 1u64]
+    let mode = a.interp ?? tr.default_interp
+    if lo == n || mode == .Hold { return a.value }
+    let b = tr.keys[lo]
+    let length = b.frame - a.frame
+    if !(length > 0.0) { return a.value }
+    let u = (frame - a.frame) / length
+    let ease = u * u * (3.0 - 2.0 * u)
+    if is_rotation && tr.dim == 4u8 {
+        let s = if mode == .Cubic { ease } else { u }
+        let qa = pe_math.DQuat { x: a.value[0u64], y: a.value[1u64], z: a.value[2u64], w: a.value[3u64] }
+        let qb = pe_math.DQuat { x: b.value[0u64], y: b.value[1u64], z: b.value[2u64], w: b.value[3u64] }
+        let rq = cutscene_dquat_slerp(qa, qb, s)
+        return [rq.x, rq.y, rq.z, rq.w]
+    }
+    let out = [0.0f64; 4]
+    if mode == .Linear {
+        for k in 0u64..4u64 { out[k] = a.value[k] + (b.value[k] - a.value[k]) * u }
+        return out
+    }
+    let um1 = u - 1.0
+    let c1 = u * um1 * um1 * length
+    let c2 = u * u * um1 * length
+    for k in 0u64..4u64 {
+        out[k] = a.value[k] + (b.value[k] - a.value[k]) * ease + a.out_tangent[k] * c1 + b.in_tangent[k] * c2
+    }
+    out
+}
+
+pub struct SeqPoseLayerSpec {
+    pub clip: str
+    pub mask: Option<str>
+    pub seconds: Option<CutsceneTrack>
+    pub weight: Option<CutsceneTrack>
+    pub looping: bool
+    pub additive: bool
+}
+
+pub struct SeqPoseJointSpec {
+    pub node: str
+    pub translation: Option<CutsceneTrack>
+    pub rotation: Option<CutsceneTrack>
+    pub scale: Option<CutsceneTrack>
+    pub weight: Option<CutsceneTrack>
+    pub additive: bool
+    pub after_ik: bool
+}
+
+pub struct SeqPoseLookSpec {
+    pub node: str
+    pub target: CutsceneTrack
+    pub axis: [f32; 3]
+    pub limit: f32
+    pub weight: Option<CutsceneTrack>
+}
+
+pub struct SeqPoseIkSpec {
+    pub root: str
+    pub joint: str
+    pub end: str
+    pub target: CutsceneTrack
+    pub pole: Option<CutsceneTrack>
+    pub weight: Option<CutsceneTrack>
+}
+
+pub struct SeqPoseMorphSpec {
+    pub node: str
+    pub target: str
+    pub weight: CutsceneTrack
+    pub mix: Option<CutsceneTrack>
+}
+
+pub struct SeqActorPoseSpec {
+    pub actor: str
+    pub part: str
+    pub inherit: bool
+    pub layers: Vec<SeqPoseLayerSpec>
+    pub joints: Vec<SeqPoseJointSpec>
+    pub look: Vec<SeqPoseLookSpec>
+    pub ik: Vec<SeqPoseIkSpec>
+    pub morphs: Vec<SeqPoseMorphSpec>
+}
+
+priv fn parse_actor_pose_spec(actor: str, pv: std.json.Value) -> SeqActorPoseSpec {
+    let part = match pv.get_view("part") { .Some(x) => x.as_str() ?? "Visual", .None => "Visual" }
+    let inherit = match pv.get_view("inherit") { .Some(.Bool { value }) => value, _ => true }
+    let layers = Vec.new<SeqPoseLayerSpec>()
+    if pv.get_view("layers") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            let clip = match it.get_view("clip") { .Some(c) => c.as_str() ?? "", .None => "" }
+            if clip.is_empty() { continue }
+            let mask: Option<str> = match it.get_view("mask") { .Some(m) => m.as_str(), .None => .None }
+            let seconds: Option<CutsceneTrack> = match it.get_view("seconds") { .Some(sv) => parse_cutscene_track(sv.to_owned()), .None => .None }
+            let weight: Option<CutsceneTrack> = match it.get_view("weight") { .Some(wv) => parse_cutscene_track(wv.to_owned()), .None => .None }
+            let looping = match it.get_view("looping") { .Some(.Bool { value }) => value, _ => true }
+            let additive = match it.get_view("additive") { .Some(.Bool { value }) => value, _ => false }
+            layers.push(SeqPoseLayerSpec { clip: move clip, mask: move mask, seconds: move seconds, weight: move weight, looping, additive })
+        }
+    }
+    let joints = Vec.new<SeqPoseJointSpec>()
+    if pv.get_view("joints") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            let node = match it.get_view("node") { .Some(n) => n.as_str() ?? "", .None => "" }
+            if node.is_empty() { continue }
+            let translation: Option<CutsceneTrack> = match it.get_view("translation") { .Some(tv) => parse_cutscene_track(tv.to_owned()), .None => .None }
+            let rotation: Option<CutsceneTrack> = match it.get_view("rotation") { .Some(rv) => parse_cutscene_track(rv.to_owned()), .None => .None }
+            let scale: Option<CutsceneTrack> = match it.get_view("scale") { .Some(sv) => parse_cutscene_track(sv.to_owned()), .None => .None }
+            let weight: Option<CutsceneTrack> = match it.get_view("weight") { .Some(wv) => parse_cutscene_track(wv.to_owned()), .None => .None }
+            let additive = match it.get_view("additive") { .Some(.Bool { value }) => value, _ => false }
+            // Matches `sequence/pose.rs`: `after_ik` defaults to `true`!
+            let after_ik = match it.get_view("afterIk") { .Some(.Bool { value }) => value, _ => true }
+            joints.push(SeqPoseJointSpec {
+                node: move node, translation: move translation, rotation: move rotation
+                scale: move scale, weight: move weight, additive, after_ik
+            })
+        }
+    }
+    let look = Vec.new<SeqPoseLookSpec>()
+    if pv.get_view("look") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            let node = match it.get_view("node") { .Some(n) => n.as_str() ?? "", .None => "" }
+            if node.is_empty() { continue }
+            let target_opt: Option<CutsceneTrack> = match it.get_view("target") { .Some(tv) => parse_cutscene_track(tv.to_owned()), .None => .None }
+            let .Some(target) = target_opt else { continue }
+            let axis = seq_json_f32_3(it, "axis", [0.0f32, 0.0f32, 1.0f32])
+            let limit = match it.get_view("limit") { .Some(lv) => (lv.as_f64() ?? 3.14159265).to_f32(), .None => 3.14159265f32 }
+            let weight: Option<CutsceneTrack> = match it.get_view("weight") { .Some(wv) => parse_cutscene_track(wv.to_owned()), .None => .None }
+            look.push(SeqPoseLookSpec { node: move node, target: move target, axis, limit, weight: move weight })
+        }
+    }
+    let ik = Vec.new<SeqPoseIkSpec>()
+    if pv.get_view("ik") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            let root = match it.get_view("root") { .Some(n) => n.as_str() ?? "", .None => "" }
+            let joint = match it.get_view("joint") { .Some(n) => n.as_str() ?? "", .None => "" }
+            let end = match it.get_view("end") { .Some(n) => n.as_str() ?? "", .None => "" }
+            if root.is_empty() || joint.is_empty() || end.is_empty() { continue }
+            let target_opt: Option<CutsceneTrack> = match it.get_view("target") { .Some(tv) => parse_cutscene_track(tv.to_owned()), .None => .None }
+            let .Some(target) = target_opt else { continue }
+            let pole: Option<CutsceneTrack> = match it.get_view("pole") { .Some(pv2) => parse_cutscene_track(pv2.to_owned()), .None => .None }
+            let weight: Option<CutsceneTrack> = match it.get_view("weight") { .Some(wv) => parse_cutscene_track(wv.to_owned()), .None => .None }
+            ik.push(SeqPoseIkSpec { root: move root, joint: move joint, end: move end, target: move target, pole: move pole, weight: move weight })
+        }
+    }
+    let morphs = Vec.new<SeqPoseMorphSpec>()
+    if pv.get_view("morphs") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            let node = match it.get_view("node") { .Some(n) => n.as_str() ?? "", .None => "" }
+            let target = match it.get_view("target") { .Some(n) => n.as_str() ?? "", .None => "" }
+            if node.is_empty() || target.is_empty() { continue }
+            let weight_opt: Option<CutsceneTrack> = match it.get_view("weight") { .Some(wv) => parse_cutscene_track(wv.to_owned()), .None => .None }
+            let .Some(weight) = weight_opt else { continue }
+            let mix: Option<CutsceneTrack> = match it.get_view("mix") { .Some(mv) => parse_cutscene_track(mv.to_owned()), .None => .None }
+            morphs.push(SeqPoseMorphSpec { node: move node, target: move target, weight: move weight, mix: move mix })
+        }
+    }
+    SeqActorPoseSpec {
+        actor: actor.clone(), part: move part, inherit
+        layers: move layers, joints: move joints, look: move look, ik: move ik, morphs: move morphs
+    }
+}
+
+priv fn sample_actor_pose_spec(
+    spec: SeqActorPoseSpec,
+    frame: f64,
+    elapsed_sec: f64,
+    catalog: AnimatedCatalog,
+) -> Option<StagedPose> {
+    let .Some(asset_id) = catalog.asset_id_of(spec.actor) else { return .None }
+    let sp = StagedPose { part: spec.part.clone(), asset: move asset_id, inherit: spec.inherit }
+    for i in 0u64..spec.layers.len() {
+        let l = spec.layers[i]
+        let sec = match l.seconds { .Some(tr) => tr.sample(frame, false)[0u64].to_f32(), .None => elapsed_sec.to_f32() }
+        let w = match l.weight { .Some(tr) => pe_math.f32_clamp(tr.sample(frame, false)[0u64].to_f32(), 0.0f32, 1.0f32), .None => 1.0f32 }
+        let mask: Option<str> = match l.mask {
+            .Some(m) => match catalog.resolve_bone_index(spec.actor, m) { .Some(idx) => .Some("#${idx}"), .None => .Some(m.clone()) }
+            .None => .None
+        }
+        sp.layers.push(ClipLayer {
+            clip: l.clip.clone(), seconds: sec, speed: 1.0f32, looping: l.looping, weight: w, additive: l.additive, mask: move mask
+        })
+    }
+    for i in 0u64..spec.joints.len() {
+        let j = spec.joints[i]
+        let .Some(idx) = catalog.resolve_bone_index(spec.actor, j.node) else { continue }
+        let w = match j.weight { .Some(tr) => pe_math.f32_clamp(tr.sample(frame, false)[0u64].to_f32(), 0.0f32, 1.0f32), .None => 1.0f32 }
+        let tr_v: Option<[f32; 3]> = match j.translation {
+            .Some(tr) => {
+                let s = tr.sample(frame, false)
+                .Some([s[0u64].to_f32(), s[1u64].to_f32(), s[2u64].to_f32()])
+            }
+            .None => .None
+        }
+        let rot_v: Option<[f32; 4]> = match j.rotation {
+            .Some(tr) => {
+                let s = tr.sample(frame, true)
+                let q = pe_math.DQuat { x: s[0u64], y: s[1u64], z: s[2u64], w: s[3u64] }.normalize()
+                .Some([q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()])
+            }
+            .None => .None
+        }
+        let sc_v: Option<[f32; 3]> = match j.scale {
+            .Some(tr) => {
+                let s = tr.sample(frame, false)
+                .Some([s[0u64].to_f32(), s[1u64].to_f32(), s[2u64].to_f32()])
+            }
+            .None => .None
+        }
+        sp.joints.push(StagedJoint {
+            node: idx.to_u32(), weight: w, after_ik: j.after_ik, additive: j.additive
+            translation: tr_v, rotation: rot_v, scale: sc_v
+        })
+    }
+    for i in 0u64..spec.look.len() {
+        let l = spec.look[i]
+        let .Some(idx) = catalog.resolve_bone_index(spec.actor, l.node) else { continue }
+        let t = l.target.sample(frame, false)
+        let w = match l.weight { .Some(tr) => pe_math.f32_clamp(tr.sample(frame, false)[0u64].to_f32(), 0.0f32, 1.0f32), .None => 1.0f32 }
+        sp.look.push(LookTarget {
+            node: "#${idx}", axis: l.axis
+            target: [t[0u64].to_f32(), t[1u64].to_f32(), t[2u64].to_f32()]
+            weight: w, limit: l.limit
+        })
+    }
+    for i in 0u64..spec.ik.len() {
+        let k = spec.ik[i]
+        let .Some(ri) = catalog.resolve_bone_index(spec.actor, k.root) else { continue }
+        let .Some(ji) = catalog.resolve_bone_index(spec.actor, k.joint) else { continue }
+        let .Some(ei) = catalog.resolve_bone_index(spec.actor, k.end) else { continue }
+        let t = k.target.sample(frame, false)
+        let pole_v: Option<[f32; 3]> = match k.pole {
+            .Some(tr) => {
+                let p = tr.sample(frame, false)
+                .Some([p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()])
+            }
+            .None => .None
+        }
+        let w = match k.weight { .Some(tr) => pe_math.f32_clamp(tr.sample(frame, false)[0u64].to_f32(), 0.0f32, 1.0f32), .None => 1.0f32 }
+        sp.ik.push(LimbTarget {
+            root: "#${ri}", joint: "#${ji}", end: "#${ei}"
+            target: [t[0u64].to_f32(), t[1u64].to_f32(), t[2u64].to_f32()]
+            pole: pole_v, weight: w
+        })
+    }
+    for i in 0u64..spec.morphs.len() {
+        let m = spec.morphs[i]
+        let .Some(idx) = catalog.resolve_bone_index(spec.actor, m.node) else { continue }
+        let w = m.weight.sample(frame, false)[0u64].to_f32()
+        let mix = match m.mix { .Some(tr) => pe_math.f32_clamp(tr.sample(frame, false)[0u64].to_f32(), 0.0f32, 1.0f32), .None => 1.0f32 }
+        sp.morphs.push(MorphControl { node: "#${idx}", target: m.target.clone(), weight: w, mix })
+    }
+    .Some(move sp)
+}

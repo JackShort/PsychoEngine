@@ -1,0 +1,97 @@
+/// Tests of `world_tick_subsystems.blood`.
+namespace world
+
+test "level_runtime: state_json emits serial, last, and pending for virtual_texturing.py --levels" {
+    let game = r##"{
+        "schema":1,"id":"vt-levels","name":"VT Levels","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat","water":"dry"},
+        "play":{
+            "state":{"n":0},
+            "levels":{
+                "version":1,"initial":"hall","shared":["camera"],
+                "scenes":{"hall":{},"vault":{"tags":["vault"]}}
+            }
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Cam","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,2,0],"fov":50}}},
+            {"id":"marker","name":"Marker","components":{"Transform":{"translation":[0,1,0]}}},
+            {"id":"walls","name":"Walls","tags":["vault"],"components":{"Transform":{"translation":[0,0,0]}}}
+        ]
+    }"##
+    // Exact script pattern from `tests/e2e/virtual_texturing.py --levels` (TRAVEL = 10)
+    let script = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let lvl = ci.field("level") catch { _ => std.json.Cursor.new("{}") }
+    let lid = lvl.str_or("id", "") catch { _ => "" }
+    let pend = std.text.from_utf8_lossy(lvl.field("pending").raw() catch { _ => "null" })
+    if (pend == "null" || pend == "false" || pend == "") && lid == "hall" && tick >= 10u64 {
+        return .Ok("{\"state\":{\"n\":${tick}},\"level\":{\"to\":\"vault\"}}")
+    }
+    .Ok("{\"state\":{\"n\":${tick}}}")
+}
+"#
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", script.clone())
+    let Reading { project: proj, .. } = read_project_playable(texts)
+    let .Ok(run) = Run.start(proj, script, VenomScriptModule.for_script(script, "game"), 1u32) else {
+        assert false
+        return
+    }
+
+    // Before TRAVEL (tick 9): hall, serial=1, entered=0, last=null, pending=null
+    assert run.step_n(9u32) is .Ok(9u32)
+    let .Some(lv9) = run.state.play.runtime.levels else { assert false; return }
+    let j9 = std.json.Value.parse(lv9.state_json()) catch { _ => { assert false; return } }
+    assert j9.get_view("id") is .Some(.Str { value: "hall" })
+    assert j9.get_view("serial") is .Some(v) && v.as_i64() == .Some(1i64)
+    assert j9.get_view("entered") is .Some(v) && v.as_i64() == .Some(0i64)
+    assert j9.get_view("last") is .Some(.Null)
+    assert j9.get_view("pending") is .Some(.Null)
+
+    // Tick 10: script requests vault -> pending={"to":"vault","at":12,"requested":10}
+    assert run.step() is .Ok(_)
+    let .Some(lv10) = run.state.play.runtime.levels else { assert false; return }
+    let j10 = std.json.Value.parse(lv10.state_json()) catch { _ => { assert false; return } }
+    let .Some(p10) = j10.get_view("pending") else { assert false; return }
+    assert p10.get_view("to") is .Some(.Str { value: "vault" })
+    assert p10.get_view("at") is .Some(v) && v.as_i64() == .Some(12i64)
+    assert p10.get_view("requested") is .Some(v) && v.as_i64() == .Some(10i64)
+
+    // Tick 11: script sees pending != null so due_tick stays 12 (not pushed forward!)
+    assert run.step() is .Ok(_)
+    let .Some(lv11) = run.state.play.runtime.levels else { assert false; return }
+    let j11 = std.json.Value.parse(lv11.state_json()) catch { _ => { assert false; return } }
+    let .Some(p11) = j11.get_view("pending") else { assert false; return }
+    assert p11.get_view("at") is .Some(v) && v.as_i64() == .Some(12i64)
+
+    // Tick 12: vault activates! serial=2, entered=12, pending=null, last={"tick":12,"from":"hall","to":"vault","status":"loaded"}
+    assert run.step() is .Ok(_)
+    let .Some(lv12) = run.state.play.runtime.levels else { assert false; return }
+    let j12 = std.json.Value.parse(lv12.state_json()) catch { _ => { assert false; return } }
+    assert j12.get_view("id") is .Some(.Str { value: "vault" })
+    assert j12.get_view("serial") is .Some(v) && v.as_i64() == .Some(2i64)
+    assert j12.get_view("entered") is .Some(v) && v.as_i64() == .Some(12i64)
+    assert j12.get_view("pending") is .Some(.Null)
+    let .Some(last12) = j12.get_view("last") else { assert false; return }
+    assert last12.get_view("tick") is .Some(v) && v.as_i64() == .Some(12i64)
+    assert last12.get_view("from") is .Some(.Str { value: "hall" })
+    assert last12.get_view("to") is .Some(.Str { value: "vault" })
+    assert last12.get_view("status") is .Some(.Str { value: "loaded" })
+}
+
+test "play parameters: hex colors start with linear RGB as previews and slot writes do" {
+    let store = ParamStore.new()
+    load_play_params(r##"{"sky":{"type":"color","default":"#4080ff","slot":4}}"##,"{}",mut store)
+    let .Some(.Vec3 { v }) = store.get("sky") else { assert false; return }
+    // The shared material and parameter convention uses gamma 2.
+    let red = 64.0f32/255.0f32
+    let green = 128.0f32/255.0f32
+    assert v[0u64]==red*red
+    assert v[1u64]==green*green
+    assert v[2u64]==1.0f32
+}
