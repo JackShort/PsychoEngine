@@ -457,8 +457,8 @@ class FullPureVenomAssemblyAndInstallTests(unittest.TestCase):
         (player_dir / "video.mjs").write_text("export default class VideoSurfaceManager {}\n", encoding="utf-8")
 
         native_cli = make_fake_pe_script(work / "host/pe", version, support_guard=support_guard)
-        # Note: release_licenses.py --binary checks binary header when --worklist runs,
-        # while --verify validates manifest & notices; product.package stages any clean executable.
+        # A fixture stands in for the programs of other systems, so only real releases pass
+        # release_licenses.py --binary, which refuses a program of another architecture.
         binaries = {}
         desktop_players = {}
         for tgt in targets:
