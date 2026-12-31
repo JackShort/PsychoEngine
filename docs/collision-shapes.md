@@ -16,6 +16,8 @@ A cylinder is a solid with two flat caps. A cone has a flat base disc `halfHeigh
 
 Both shapes work on static, kinematic and dynamic bodies, including sensors. Contacts use the curved surface itself, not a polygon approximation. A flat cap reports an exact normal and up to four contact points, so a standing cylinder rests and sleeps like a box. A cylinder lying on its side rolls. Rays clip the exact solid. Sweeps and continuous collision use the same separation test as contacts. Terrain contacts sample the lowest point of the solid and points around its rims.
 
+When a flat cap meets a convex face, the solver intersects the face edges with the circular rim. A narrow edge can touch between the four axial points on the disc. The solver keeps that glancing contact and excludes points beyond the rim.
+
 `geometry.convex` reports a cylinder's or cone's volume, centroid and inertia in closed form. It reports no faces or edges. Water buoyancy uses a 12-sided prism of equal volume. Contacts never use that prism.
 
 ### In a compound body

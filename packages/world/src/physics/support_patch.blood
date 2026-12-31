@@ -242,6 +242,150 @@ priv fn sup_clip(move points: Vec<pe_math.DVec3>, reference: [pe_math.DVec3], no
     points
 }
 
+// A flat end of a revolved solid is a disc. Its four body-fixed rim
+// samples seed wide patches. Their convex hull misses glancing contacts.
+@derive(Copy)
+priv struct SupDisc {
+    center: pe_math.DVec3
+    outward: pe_math.DVec3
+    toward: pe_math.DVec3
+    n: pe_math.DVec3
+    alignment: f64
+    margin: f64
+    first: u64
+    border: u64
+}
+
+// Project along the contact normal, pairing the two anchors in the same
+// direction the contact constraints use to recover both local anchors.
+@deterministic
+priv fn sup_disc_offset(d: view SupDisc, p: pe_math.DVec3) -> pe_math.DVec3 {
+    let delta = p.sub(d.center)
+    delta.sub(d.toward.scale(delta.dot(d.outward) / d.alignment))
+}
+
+// A rim sample can be a vertex or an edge intersection too. Do not
+// count that point twice in the separation query's centroid.
+@deterministic
+priv fn sup_disc_emit(d: view SupDisc, p: pe_math.DVec3, gap: f64, check_end: u64, mut out: Vec<Contact>) {
+    for i in d.first..check_end {
+        if dvec3_dist_sq(out[i].p, p) <= PHYS_EPS * PHYS_EPS { return }
+    }
+    out.push(Contact { p, n: d.n, gap })
+}
+
+@deterministic
+priv fn sup_disc_point(d: view SupDisc, v: pe_math.DVec3, mut out: Vec<Contact>) {
+    let gap = v.sub(d.center).dot(d.outward) / d.alignment
+    if gap <= d.margin {
+        sup_disc_emit(d, v.sub(d.toward.scale(gap * 0.5)), gap, d.border, mut out)
+    }
+}
+
+// Project a point of the rim back onto the opposing face. Convex faces
+// may have either winding. Ignore collinear sides at the boundary.
+@deterministic
+priv fn sup_disc_rim(d: view SupDisc, v: pe_math.DVec3, poly: [pe_math.DVec3], face: pe_math.DVec3, mut out: Vec<Contact>) {
+    let slope = d.toward.dot(face)
+    if std.f64.abs(slope) <= PHYS_EPS { return }
+    let gap = if dvec3_eq(face, d.toward.neg()) {
+        v.sub(poly[0u64]).dot(face)
+    } else {
+        poly[0u64].sub(v).dot(face) / slope
+    }
+    if gap > d.margin { return }
+    let p = v.add(d.toward.scale(gap))
+    let positive = false
+    let negative = false
+    let a = poly[poly.len() - 1u64]
+    for i in 0u64..poly.len() {
+        let b = poly[i]
+        let side = b.sub(a).cross(face)
+        let sense = side.dot(p.sub(a))
+        if sense * sense > PHYS_EPS * PHYS_EPS * side.length_squared() {
+            if sense > 0.0 { positive = true } else { negative = true }
+            if positive && negative { return }
+        }
+        a = b
+    }
+    let end = out.len()
+    sup_disc_emit(d, v.add(d.toward.scale(gap * 0.5)), gap, end, mut out)
+}
+
+// Intersect the projected boundary with the actual circle. Keep original
+// vertices in order and evaluate depth on the original, unprojected edge.
+@deterministic
+priv fn sup_disc_patch(
+    rim: [pe_math.DVec3], outward: pe_math.DVec3, incident: [pe_math.DVec3], face: Option<pe_math.DVec3>,
+    toward: pe_math.DVec3, n: pe_math.DVec3, support: pe_math.DVec3, margin: f64, mut out: Vec<Contact>,
+) {
+    let alignment = toward.dot(outward)
+    if alignment <= PHYS_EPS { return }
+    let center = rim[0u64].add(rim[2u64]).scale(0.5)
+    let start = out.len()
+    let d = SupDisc { center, outward, toward, n, alignment, margin, first: start, border: start }
+    let r = rim[0u64].sub(center).length()
+    let bound = (r + PHYS_EPS) * (r + PHYS_EPS)
+    if face is .Some(f) {
+        for i in 0u64..rim.len() { sup_disc_rim(d, rim[i], incident, f, mut out) }
+        // A tilted face can have its deepest point between all four samples.
+        let gradient = f.sub(outward.scale(f.dot(outward)))
+        if gradient.length_squared() * r * r > PHYS_EPS * PHYS_EPS {
+            sup_disc_rim(d, center.sub(gradient.normalize().scale(r)), incident, f, mut out)
+        }
+    }
+    d.border = out.len()
+    let segment = incident.len() == 2u64
+    let count = if segment { 1u64 } else { incident.len() }
+    let a = incident[0u64]
+    let x = sup_disc_offset(d, a)
+    let inside = x.length_squared() <= bound
+    if inside { sup_disc_point(d, a, mut out) }
+    for i in 0u64..count {
+        let j = (i + 1u64) % incident.len()
+        let b = incident[j]
+        let y = sup_disc_offset(d, b)
+        let end_in = y.length_squared() <= bound
+        if !inside || !end_in {
+            let span = y.sub(x)
+            let size = span.length_squared()
+            if size > PHYS_EPS * PHYS_EPS {
+                let foot = -x.dot(span) / size
+                let near = x.add(span.scale(foot)).length_squared()
+                if near <= bound {
+                    let half = std.f64.sqrt(pe_math.f64_max(0.0, r * r - near) / size)
+                    let lo = foot - half
+                    let hi = foot + half
+                    if !inside && lo > 0.0 && lo < 1.0 {
+                        sup_disc_point(d, a.add(b.sub(a).scale(lo)), mut out)
+                    }
+                    if !end_in && hi > 0.0 && hi < 1.0 && half > 0.0 {
+                        sup_disc_point(d, a.add(b.sub(a).scale(hi)), mut out)
+                    }
+                }
+            }
+        }
+        if end_in && j != 0u64 { sup_disc_point(d, b, mut out) }
+        a = b
+        x = y
+        inside = end_in
+    }
+    // A small circular segment can lie entirely between the rim samples.
+    // Add the true arc extremum between its two intersections if supported.
+    if d.border == start && out.len() == start + 2u64 && face is .Some(f) {
+        let u = sup_disc_offset(d, out[start].p)
+        let v = sup_disc_offset(d, out[start + 1u64].p)
+        if dvec3_try_normalize(u.add(v)) is .Some(radial) {
+            sup_disc_rim(d, center.add(radial.scale(r)), incident, f, mut out)
+        }
+    }
+    // A near-flat hull feature can retain just its widest pair. Its
+    // original extremum is still a valid witness if it projects inside.
+    if out.len() == start && sup_disc_offset(d, support).length_squared() <= bound {
+        sup_disc_point(d, support, mut out)
+    }
+}
+
 @deterministic
 priv fn sup_patch(a: SupSolid, b: SupSolid, axis: SupAxis, margin: f64, mut out: Vec<Contact>) {
     let n = axis.n
@@ -252,6 +396,16 @@ priv fn sup_patch(a: SupSolid, b: SupSolid, axis: SupAxis, margin: f64, mut out:
     let single_a = fa.points.len() == 1u64
     let single_b = fb.points.len() == 1u64
     if !single_a && !single_b {
+        let cap_a = fa.curved && (fa.flat is .Some(_))
+        let cap_b = fb.curved && (fb.flat is .Some(_))
+        if cap_a != cap_b {
+            if cap_a && fa.flat is .Some(face) {
+                sup_disc_patch(fa.points.view_of(), face, fb.points.view_of(), fb.flat, n.neg(), n, axis.pb, margin, mut out)
+            } else if cap_b && fb.flat is .Some(face) {
+                sup_disc_patch(fb.points.view_of(), face, fa.points.view_of(), fa.flat, n, n, axis.pa, margin, mut out)
+            }
+            if out.len() > before { return }
+        }
         let use_a = match (fa.flat, fb.flat) {
             (.Some(_), .Some(_)) => fb.curved && !fa.curved
             (.Some(_), .None) => true
