@@ -1,0 +1,718 @@
+/// The text of `packages/pe-play/src/program.blood`.
+/// `scripts/play_texts.py` writes this file. Change the file it names, then run it.
+namespace pe_script
+
+priv const PLAY_PROGRAM: str = r#"/// The scripts of a game as one program: the state of every instance, and the order in which hooks run.
+/// The text around a game's files is generated and only names its functions, see `pe-script`.
+namespace pe
+
+pub const HOOK_SPAWN: u32 = 1u32
+pub const HOOK_START: u32 = 2u32
+pub const HOOK_ENABLE: u32 = 4u32
+pub const HOOK_DISABLE: u32 = 8u32
+pub const HOOK_DESTROY: u32 = 16u32
+pub const HOOK_TICK: u32 = 32u32
+pub const HOOK_BATCH: u32 = 64u32
+pub const HOOK_MESSAGE: u32 = 128u32
+pub const HOOK_TIMER: u32 = 256u32
+pub const HOOK_CONTACT: u32 = 512u32
+pub const HOOK_TRIGGER: u32 = 1024u32
+pub const HOOK_RELOAD: u32 = 2048u32
+pub const HOOK_MARKER: u32 = 4096u32
+pub const HOOK_SEQUENCE: u32 = 8192u32
+pub const HOOK_MIGRATE: u32 = 16384u32
+pub const HOOK_DECIDE: u32 = 32768u32
+pub const HOOK_DECIDE_BATCH: u32 = 65536u32
+
+/// The bit of a hook by the name that a project's files use, such as `onTick`, or 0.
+pub fn hook_bit(name: str) -> u32 {
+    let names = hook_names()
+    for i in 0u64..17u64 { if names[i] == name { break 1u32 << i.to_u32() } } else { 0u32 }
+}
+pub fn hook_name(bit: u32) -> str {
+    let names = hook_names()
+    for i in 0u64..17u64 { if bit == 1u32 << i.to_u32() { break names[i].clone() } } else { "" }
+}
+priv fn hook_names() -> [str; 17] {
+    ["onSpawn", "onStart", "onEnable", "onDisable", "onDestroy", "onTick", "onBatch", "onMessage", "onTimer"
+        , "onContact", "onTrigger", "onReload", "onMarker", "onSequence", "migrate", "onDecide", "onDecideBatch"]
+}
+
+/// All scripts of a game. A loaded library and a program that has them built in both offer this.
+pub trait Game {
+    /// Run what `l.call` says. The rows go to `l.take`. Below 0 the call failed, and `l.take` got the reason.
+    fn enter(mut g: Self, move l: Lent) -> i64
+}
+
+/// A program that the engine can also set back.
+pub trait Program {
+    /// Linked games may keep private, non-JSON state. Their reports are for
+    /// inspection and digests. Restore them by replaying input from tick zero.
+    fn recording_only(_p: Self) -> bool { false }
+    /// As [[Game.enter]]. After a stop inside of a script the states are gone, until [[Program.back]].
+    fn enter(mut p: Self, move l: Lent) -> i64
+    /// Why the last call stopped inside of a script, or an empty text.
+    fn stopped(p: Self) -> str
+    /// Keep all states as they are, for a later return. The answer is their number.
+    fn keep(mut p: Self) -> u64
+    /// Return to what was kept. It stays kept.
+    fn back(mut p: Self, kept: u64) -> bool
+    fn forget(mut p: Self, kept: u64)
+    /// Let go of the program and all that it kept. It must not be called again.
+    fn close(mut p: Self)
+}
+
+/// A game that is built into the program that plays it.
+pub struct BuiltIn<G> {
+    pub game: G
+    priv kept: Vec<Option<G>>
+}
+
+pub fn BuiltIn.new<G>(move game: G) -> BuiltIn<G> { BuiltIn { game, kept: [] } }
+
+impl<G: Game + std.Clone + std.Storable> Program for BuiltIn<G> {
+    fn enter(mut p: BuiltIn<G>, move l: Lent) -> i64 { p.game.enter(move l) }
+    fn stopped(_p: BuiltIn<G>) -> str { "" }
+    fn keep(mut p: BuiltIn<G>) -> u64 {
+        let n = p.kept.len()
+        let at = for i in 0u64..n { if p.kept[i] is .None { break i } } else { n }
+        let one: Option<G> = .Some(twin(p.game))
+        if at < n { p.kept[at] = move one } else { p.kept.push(move one) }
+        at
+    }
+    fn back(mut p: BuiltIn<G>, kept: u64) -> bool {
+        if kept >= p.kept.len() { return false }
+        let copy: Option<G> = if p.kept[kept] is .Some(g) { .Some(twin(g)) } else { .None }
+        let .Some(g) = move copy else { return false }
+        p.game = move g
+        true
+    }
+    fn forget(mut p: BuiltIn<G>, kept: u64) { if kept < p.kept.len() { p.kept[kept] = .None } }
+    fn close(mut p: BuiltIn<G>) { p.kept.clear() }
+}
+
+priv fn twin<T: std.Clone + std.Storable>(x: T) -> T { x.clone() }
+
+// --- The world script
+
+pub struct World<S> {
+    pub state: Option<S>
+    pub streams: Vec<Stream>
+    /// Where the commands of the last call were made.
+    priv sites: Vec<std.Site>
+}
+
+pub fn World.new<S>() -> World<S> { World { state: .None, streams: [], sites: [] } }
+
+pub struct WorldHooks<S> {
+    pub start: fn() -> S
+    pub step: fn(mut S, mut Frame) -> ()
+    pub on_timer: Option<fn(mut S, mut Frame, move Timer) -> ()>
+    pub on_message: Option<fn(mut S, mut Frame, move Message) -> ()>
+    pub on_sequence: Option<fn(mut S, mut Frame, move Note) -> ()>
+    pub on_reload: Option<fn(mut S, mut Frame) -> ()>
+    pub migrate: Option<fn(move std.json.Value, u32) -> S>
+}
+
+/// In a mixed game the host runs the JSON rules against the same pre-commit
+/// world as typed drivers. Keep their state in the same checkpoint as the drivers.
+pub struct JsonRoot { pub state: str }
+
+pub fn JsonRoot.enter(mut root: JsonRoot, move l: Lent) -> i64 {
+    let mode = l.call.mode
+    if mode == MODE_MAKE || mode == MODE_MOVE {
+        let state = l.data_text(l.call.state)
+        if !state.is_empty() && (try std.json.Value.parse(state)) is .Err(_) {
+            return refuse(l, "invalid JSON world state")
+        }
+        root.state = if state.is_empty() { "{}" } else { state.clone() }
+        return 1i64
+    }
+    if mode == MODE_DROP { root.state = "{}"; return 1i64 }
+    if mode == MODE_GIVE { return give(l, root.state, []) }
+    refuse(l, "the host must dispatch the standalone JSON rules")
+}
+
+/// Give the state and the streams of an instance to the engine. The names of streams come in order.
+priv fn give(l: Lent, state: str, streams: Vec<Stream>) -> i64 {
+    let order: Vec<u64> = [i for i in 0u64..streams.len()]
+    order.sort_by({ a: u64, b: u64 => streams[a].name.cmp(streams[b].name) })
+    let data = std.bytes.Bytes.new()
+    data.push_str(state)
+    let row = row_of(OP_PUT, 0u32, 0u32)
+    row.key = Span { from: 0u32, to: data.len().to_u32() }
+    data.push_str("{")
+    for i in 0u64..order.len() {
+        if i > 0u64 { data.push_str(",") }
+        data.push_str("${std.json.encode(streams[order[i]].name)}:${streams[order[i]].value}")
+    }
+    data.push_str("}")
+    row.data = Span { from: row.key.to, to: data.len().to_u32() }
+    let take = l.take
+    if take(l.desk, [row], data.view_of()) { 1i64 } else { -1i64 }
+}
+
+priv fn streams_of(l: Lent) -> Vec<Stream> {
+    let text = l.data_text(l.call.streams)
+    let out: Vec<Stream> = []
+    if text.len() < 3u64 { return out }
+    let v = std.json.Value.parse(text) catch { _ => return out }
+    match v {
+        .Object { keys, values } => { for i in 0u64..keys.len() { out.push(Stream { name: keys[i].clone(), value: (values[i].as_u64() ?? 1u64).to_u32() }) } }
+        _ => {}
+    }
+    out
+}
+
+/// Say where a command was made.
+priv fn say_where(l: Lent, sites: Vec<std.Site>) -> i64 {
+    let i = l.call.slot.to_u64()
+    if i == 0u64 || i > sites.len() { return refuse(l, "") }
+    let line = "${sites[i - 1u64]}"
+    let place = plain_places(line)
+    refuse(l, place)
+}
+
+/// Tell the engine why a call failed.
+priv fn refuse(l: Lent, why: str) -> i64 {
+    let take = l.take
+    let _ = take(l.desk, [], why)
+    -1i64
+}
+
+priv fn hand_over(f: Frame) -> i64 {
+    let take = f.l.take
+    if take(f.l.desk, f.rows.view_of(), f.data.view_of()) { 1i64 } else { -1i64 }
+}
+
+/// The row at the end that says how many steps a call took.
+pub const OP_COST: u32 = 24u32
+
+priv fn Frame.note_cost(mut f: Frame, steps: u64) {
+    let row = row_of(OP_COST, 0u32, 0u32)
+    row.number = (steps & 4294967295u64).to_u32()
+    row.field = (steps >> 32).to_u32()
+    f.rows.push(row)
+}
+
+priv fn out_of_steps(steps: u64) -> str { "the script did not end after ${steps} steps" }
+
+pub fn World.enter<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h: WorldHooks<S>) -> i64 {
+    let mode = l.call.mode
+    if mode == MODE_MAKE || mode == MODE_MOVE { return w.make(move l, h) }
+    if mode == MODE_DROP {
+        w.state = .None
+        return 1i64
+    }
+    if mode == MODE_GIVE {
+        let .Some(s) = w.state else { return refuse(l, "the world script has no state") }
+        return give(l, std.json.encode(s), w.streams)
+    }
+    w.play(move l, h)
+}
+
+/// Run a world whose state stays in the player. Only the game's compact
+/// report travels to the inspector. A report cannot stand in for a save.
+pub fn World.enter_recorded<S: std.Storable>(
+    mut w: World<S>, move l: Lent, start: fn() -> S, step: fn(mut S, mut Frame) -> (), report: fn(S) -> str,
+) -> i64 {
+    if l.call.mode == MODE_ABOUT { return tell_about(l, []) }
+    if l.call.module != 0u32 { return refuse(l, "this linked game has no behavior scripts") }
+    let mode = l.call.mode
+    if mode == MODE_MAKE || mode == MODE_MOVE {
+        if !l.data_text(l.call.state).is_empty() {
+            return refuse(l, "linked games restore from a recording, not a state report")
+        }
+        w.state = .Some(start())
+        w.streams.clear()
+        return 1i64
+    }
+    if mode == MODE_DROP { w.state = .None; return 1i64 }
+    if mode == MODE_GIVE {
+        let .Some(s) = w.state else { return refuse(l, "the linked game has no state") }
+        return give(l, report(s), w.streams)
+    }
+    w.play(move l, WorldHooks {
+        start, step, on_timer: .None, on_message: .None, on_sequence: .None, on_reload: .None, migrate: .None
+    })
+}
+
+priv fn World.play<S: std.Storable>(mut w: World<S>, move l: Lent, h: WorldHooks<S>) -> i64 {
+    if l.call.mode == MODE_WHERE { return say_where(l, w.sites) }
+    let taken = std.mem.replace(mut w.state, .None)
+    let .Some(state) = move taken else { return refuse(l, "the world script has no state") }
+    let streams: Vec<Vec<Stream>> = [std.mem.take(mut w.streams)]
+    let f = Frame.open(move l, move streams)
+    let cost = 0u64
+    if !run_world_for(mut state, mut f, h, l.call, mut cost) { f.fault = out_of_steps(l.call.steps) }
+    f.note_cost(cost)
+    w.state = .Some(move state)
+    if f.streams.len() > 0u64 { w.streams = std.mem.take(mut f.streams[0]) }
+    w.sites = std.mem.take(mut f.sites)
+    let why = f.trouble()
+    if why.len() > 0u64 { return refuse(l, why) }
+    hand_over(f)
+}
+
+/// Run it with a limit. The answer is whether it ended by itself.
+priv fn run_world_for<S: std.Storable>(mut s: S, mut f: Frame, h: WorldHooks<S>, call: CallRow, mut cost: u64) -> bool {
+    if (call.flags & CALL_ALONE) != 0u32 {
+        std.fuel.set(call.steps)
+        run_world(mut s, mut f, h)
+        cost += std.fuel.consumed()
+        std.fuel.disable()
+        return true
+    }
+    let before = if std.fuel.is_active() { std.fuel.consumed() } else { 0u64 }
+    let r = std.fuel.run_metered<bool>(call.steps, || -> bool { run_world(mut s, mut f, h); true })
+    cost += std.fuel.consumed() - before
+    r is .Ok(_)
+}
+
+priv fn World.make<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h: WorldHooks<S>) -> i64 {
+    let text = l.data_text(l.call.state)
+    if text.len() == 0u64 {
+        let start = h.start
+        w.state = .Some(start())
+        w.streams = []
+        return 1i64
+    }
+    match read_state<S>(text, l.call.mode == MODE_MOVE, l.call.from_version, h.migrate) {
+        .Ok(s) => {
+            w.state = .Some(move s)
+            w.streams = streams_of(l)
+            1i64
+        }
+        .Err(why) => refuse(l, why)
+    }
+}
+
+/// A state from its text. A changed script may bring a function that makes the new state from the old one.
+priv fn read_state<S: std.Json>(text: str, moving: bool, from: u32, migrate: Option<fn(move std.json.Value, u32) -> S>) -> Result<S, str> {
+    if moving && migrate is .Some(go) {
+        match try std.json.Value.parse(text) {
+            .Ok(old) => { return .Ok(go(move old, from)) }
+            .Err(e) => { return .Err(e.format()) }
+        }
+    }
+    let read = try std.json.decode<S>(text)
+    match move read {
+        .Ok(s) => {
+            if moving {
+                let old = std.json.Value.parse(text) catch { _ => return .Ok(move s) }
+                let new = std.json.Value.parse(std.json.encode(s)) catch { _ => return .Ok(move s) }
+                let gone = lost_field(old, new)
+                if gone.len() > 0u64 {
+                    let why = "${gone}: the changed script has no such field, and no migrate that drops it"
+                    return .Err(why)
+                }
+            }
+            .Ok(move s)
+        }
+        .Err(e) => .Err(e.format())
+    }
+}
+
+/// The path of a field that a value has and its successor does not, or an empty text.
+priv fn lost_field(old: std.json.Value, new: std.json.Value) -> str {
+    match old {
+        .Object { keys, values } => {
+            if !new.is_object() { return "" }
+            for i in 0u64..keys.len() {
+                let .Some(n) = new.get_view(keys[i]) else { return ".${keys[i]}" }
+                let inner = lost_field(values[i], n.to_owned())
+                if inner.len() > 0u64 { return ".${keys[i]}${inner}" }
+            }
+            ""
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(n) = new.at_view(i) else { return "" }
+                let inner = lost_field(items[i], n.to_owned())
+                if inner.len() > 0u64 { return "[${i}]${inner}" }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn run_world<S: std.Storable>(mut s: S, mut f: Frame, h: WorldHooks<S>) {
+    if f.l.call.mode == MODE_RELOAD {
+        f.mark(HOOK_RELOAD)
+        if h.on_reload is .Some(go) { go(mut s, mut f) }
+        return
+    }
+    let own = f.l.owners[0]
+    if h.on_timer is .Some(go) {
+        f.mark(HOOK_TIMER)
+        for i in own.due.from.to_u64()..own.due.to.to_u64() {
+            let e = f.l.due[i]
+            go(mut s, mut f, move e)
+        }
+    }
+    if h.on_message is .Some(go) {
+        f.mark(HOOK_MESSAGE)
+        for i in own.messages.from.to_u64()..own.messages.to.to_u64() {
+            let e = f.l.messages[i]
+            go(mut s, mut f, move e)
+        }
+    }
+    if h.on_sequence is .Some(go) {
+        f.mark(HOOK_SEQUENCE)
+        for i in f.l.call.sequence.from.to_u64()..f.l.call.sequence.to.to_u64() {
+            let e = f.l.note_at(i)
+            go(mut s, mut f, move e)
+        }
+    }
+    f.answering = true
+    f.mark(0u32)
+    let step = h.step
+    step(mut s, mut f)
+    f.answering = false
+}
+
+// --- Behaviors
+
+/// An instance of a behavior: its state, and the settings that the project gives it.
+pub struct Slot<S, P> {
+    pub state: S
+    pub params: P
+    pub streams: Vec<Stream>
+}
+
+/// All instances of a behavior. The engine gives each a place.
+pub struct Cast<S, P> {
+    pub slots: Vec<Option<Slot<S, P>>>
+    priv sites: Vec<std.Site>
+}
+
+pub fn Cast.new<S, P>() -> Cast<S, P> { Cast { slots: [], sites: [] } }
+
+/// An instance during a call. `on_batch` gets a list of them, and calls [[Frame.speak_for]] with `owner`
+/// before it reads or writes as one of them.
+pub struct Own<S, P> {
+    pub owner: u64
+    pub state: S
+    pub params: P
+}
+
+pub struct Hooks<S, P> {
+    pub on_spawn: Option<fn(mut Own<S, P>, mut Frame) -> ()>
+    pub on_start: Option<fn(mut Own<S, P>, mut Frame) -> ()>
+    pub on_enable: Option<fn(mut Own<S, P>, mut Frame) -> ()>
+    pub on_disable: Option<fn(mut Own<S, P>, mut Frame) -> ()>
+    /// The last word of an instance. It has the state that `on_tick` of the same tick left, and it may only
+    /// send, play sounds and write to the log.
+    pub on_destroy: Option<fn(mut Own<S, P>, mut Frame) -> ()>
+    pub on_tick: Option<fn(mut Own<S, P>, mut Frame) -> ()>
+    pub on_batch: Option<fn(mut Vec<Own<S, P>>, mut Frame) -> ()>
+    pub on_message: Option<fn(mut Own<S, P>, mut Frame, move Message) -> ()>
+    pub on_timer: Option<fn(mut Own<S, P>, mut Frame, move Timer) -> ()>
+    pub on_contact: Option<fn(mut Own<S, P>, mut Frame, move Contact) -> ()>
+    pub on_trigger: Option<fn(mut Own<S, P>, mut Frame, move Contact) -> ()>
+    pub on_marker: Option<fn(mut Own<S, P>, mut Frame, move Note) -> ()>
+    pub on_sequence: Option<fn(mut Own<S, P>, mut Frame, move Note) -> ()>
+    pub on_decide: Option<fn(mut Own<S, P>, mut Frame) -> ()>
+    pub on_decide_batch: Option<fn(mut Vec<Own<S, P>>, mut Frame) -> ()>
+    pub on_reload: Option<fn(mut Own<S, P>, mut Frame) -> ()>
+    pub migrate: Option<fn(move std.json.Value, u32) -> S>
+}
+
+pub fn Cast.enter<S: std.Json + std.Storable, P: std.Json + std.Storable>(mut c: Cast<S, P>, move l: Lent, h: Hooks<S, P>) -> i64 {
+    let mode = l.call.mode
+    let slot = l.call.slot.to_u64()
+    if mode == MODE_MAKE || mode == MODE_MOVE { return c.make(move l, h) }
+    if mode == MODE_DROP {
+        if slot < c.slots.len() { c.slots[slot] = .None }
+        return 1i64
+    }
+    if mode == MODE_GIVE {
+        if slot >= c.slots.len() { return refuse(l, "no instance ${slot}") }
+        let .Some(s) = c.slots[slot] else { return refuse(l, "no instance ${slot}") }
+        return give(l, std.json.encode(s.state), s.streams)
+    }
+    if mode == MODE_WHERE { return say_where(l, c.sites) }
+    c.run(move l, h)
+}
+
+priv fn Cast.make<S: std.Json + std.Storable, P: std.Json + std.Storable>(mut c: Cast<S, P>, move l: Lent, h: Hooks<S, P>) -> i64 {
+    let slot = l.call.slot.to_u64()
+    let params = match try std.json.decode<P>(l.data_text(l.call.params)) {
+        .Ok(p) => move p
+        .Err(e) => { return refuse(l, "params: ${e.format()}") }
+    }
+    match read_state<S>(l.data_text(l.call.state), l.call.mode == MODE_MOVE, l.call.from_version, h.migrate) {
+        .Ok(s) => {
+            while c.slots.len() <= slot { c.slots.push(.None) }
+            c.slots[slot] = .Some(Slot { state: move s, params: move params, streams: streams_of(l) })
+            1i64
+        }
+        .Err(why) => refuse(l, why)
+    }
+}
+
+/// Run the hooks of all owners of a call. Owners go in groups, and each group has its own steps.
+priv fn Cast.run<S: std.Storable, P: std.Storable>(mut c: Cast<S, P>, move l: Lent, h: Hooks<S, P>) -> i64 {
+    let n = l.owners.len()
+    let size = if l.call.batch == 0u32 { 1u64 } else { l.call.batch.to_u64() }
+    let streams: Vec<Vec<Stream>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let slot = l.owners[i].slot.to_u64()
+        let there = slot < c.slots.len() && c.slots[slot] is .Some(_)
+        if !there { return refuse(l, "${l.text(l.owners[i].name)} has no state") }
+        streams.push([])
+    }
+    let f = Frame.open(move l, move streams)
+    let from = 0u64
+    let cost = 0u64
+    let own: Vec<Own<S, P>> = Vec.with_capacity(std.num.min(size, n))
+    while from < n && f.fault.len() == 0u64 {
+        let to = std.num.min(from + size, n)
+        for i in from..to {
+            let slot = f.l.owners[i].slot.to_u64()
+            let taken = std.mem.replace(mut c.slots[slot], .None)
+            if move taken is .Some(s) {
+                let Slot { state, params, streams: mine } = move s
+                f.streams[i] = move mine
+                own.push(Own { owner: i, state: move state, params: move params })
+            }
+        }
+        let call = f.l.call
+        if !run_owners_for(mut own, from, to, mut f, h, call, mut cost) { f.fault = out_of_steps(call.steps) }
+        while own.len() > 0u64 {
+            let .Ok(o) = try own.pop() else { break }
+            let Own { owner, state, params } = move o
+            let slot = f.l.owners[owner].slot.to_u64()
+            c.slots[slot] = .Some(Slot { state: move state, params: move params, streams: std.mem.take(mut f.streams[owner]) })
+        }
+        from = to
+    }
+    f.note_cost(cost)
+    c.sites = std.mem.take(mut f.sites)
+    if f.fault.len() > 0u64 { return refuse(l, f.fault) }
+    hand_over(f)
+}
+
+priv fn run_owners_for<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, from: u64, to: u64, mut f: Frame, h: Hooks<S, P>, call: CallRow, mut cost: u64) -> bool {
+    if (call.flags & CALL_ALONE) != 0u32 {
+        std.fuel.set(call.steps)
+        run_owners(mut own, from, to, mut f, h)
+        cost += std.fuel.consumed()
+        std.fuel.disable()
+        return true
+    }
+    let before = if std.fuel.is_active() { std.fuel.consumed() } else { 0u64 }
+    let r = std.fuel.run_metered<bool>(call.steps, || -> bool { run_owners(mut own, from, to, mut f, h); true })
+    cost += std.fuel.consumed() - before
+    r is .Ok(_)
+}
+
+/// Note which hook of the speaker runs.
+@inline
+priv fn Frame.mark(mut f: Frame, hook: u32) {
+    if f.fault.len() > 0u64 { return }
+    let mark = f.l.mark
+    mark(f.l.desk, f.at, hook)
+}
+priv fn Frame.accepts(f: Frame, hook: u32) -> bool { f.l.call.flags & CALL_HOOKS == 0u32 || f.l.call.hooks & hook != 0u32 }
+
+priv fn run_owners<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, from: u64, to: u64, mut f: Frame, h: Hooks<S, P>) {
+    if f.l.call.mode == MODE_RELOAD {
+        for i in from..to { f.simple(mut own[i - from], HOOK_RELOAD, h.on_reload) }
+        return
+    }
+    if f.l.call.mode == MODE_DESTROY {
+        for i in from..to { if f.l.owners[i].flags & OWNER_ENABLED != 0u32 { f.simple(mut own[i - from], HOOK_DISABLE, h.on_disable) } }
+        for i in from..to { f.simple(mut own[i - from], HOOK_DESTROY, h.on_destroy) }
+        return
+    }
+    if f.l.call.flags & CALL_BATCH == 0u32 || to - from < 2u64 || f.l.call.flags & CALL_POOLED == 0u32 {
+        run_group(mut own, from, from, to, mut f, h)
+        return
+    }
+    // A hook of a later owner that runs before the ticks must not get a free actor before the ticks of
+    // the owners ahead of it do. So a run of owners ends before one that has such a hook.
+    let start = from
+    for i in from + 1u64..to {
+        if f.goes_before(i, h) {
+            run_group(mut own, from, start, i, mut f, h)
+            start = i
+        }
+    }
+    run_group(mut own, from, start, to, mut f, h)
+}
+
+priv fn Frame.goes_before<S: std.Storable, P: std.Storable>(f: Frame, i: u64, h: Hooks<S, P>) -> bool {
+    let o = f.l.owners[i]
+    let on = o.flags & OWNER_ENABLED != 0u32
+    if o.flags & OWNER_STARTED == 0u32 && ((h.on_spawn is .Some(_) && f.accepts(HOOK_SPAWN)) || (h.on_start is .Some(_) && f.accepts(HOOK_START))) { return true }
+    if on != (o.flags & OWNER_ACTIVE != 0u32) && (if on { h.on_enable is .Some(_) && f.accepts(HOOK_ENABLE) } else { h.on_disable is .Some(_) && f.accepts(HOOK_DISABLE) }) { return true }
+    if !on { return false }
+    if o.due.len() > 0u64 && h.on_timer is .Some(_) && f.accepts(HOOK_TIMER) { return true }
+    if o.messages.len() > 0u64 && h.on_message is .Some(_) && f.accepts(HOOK_MESSAGE) { return true }
+    if o.contacts.len() > 0u64 && ((h.on_trigger is .Some(_) && f.accepts(HOOK_TRIGGER)) || (h.on_contact is .Some(_) && f.accepts(HOOK_CONTACT))) { return true }
+    if o.markers.len() > 0u64 && h.on_marker is .Some(_) && f.accepts(HOOK_MARKER) { return true }
+    if f.l.call.sequence.len() > 0u64 && h.on_sequence is .Some(_) && f.accepts(HOOK_SEQUENCE) { return true }
+    o.flags & OWNER_DECIDES != 0u32 && ((h.on_decide is .Some(_) && f.accepts(HOOK_DECIDE)) || (h.on_decide_batch is .Some(_) && f.accepts(HOOK_DECIDE_BATCH)))
+}
+
+/// Run a hook that only takes the state, the settings and the frame.
+priv fn Frame.simple<S: std.Storable, P: std.Storable>(mut f: Frame, mut o: Own<S, P>, bit: u32, hook: Option<fn(mut Own<S, P>, mut Frame) -> ()>) {
+    let .Some(go) = hook else { return }
+    if !f.accepts(bit) || f.fault.len() > 0u64 { return }
+    f.speak_for(o.owner)
+    f.mark(bit)
+    go(mut o, mut f)
+}
+
+/// Run the owners `from` to `to`. The list starts with the owner `base`.
+priv fn run_group<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, base: u64, from: u64, to: u64, mut f: Frame, h: Hooks<S, P>) {
+    let births = false
+    for i in from..to { if f.l.owners[i].flags & (OWNER_STARTED | OWNER_ACTIVE | OWNER_ENABLED) != OWNER_STARTED | OWNER_ACTIVE | OWNER_ENABLED { births = true } }
+    if births {
+        for i in from..to { if f.l.owners[i].flags & OWNER_STARTED == 0u32 { f.simple(mut own[i - base], HOOK_SPAWN, h.on_spawn) } }
+        for i in from..to { if f.l.owners[i].flags & OWNER_STARTED == 0u32 { f.simple(mut own[i - base], HOOK_START, h.on_start) } }
+        for i in from..to {
+            let on = f.l.owners[i].flags & OWNER_ENABLED != 0u32
+            if on == (f.l.owners[i].flags & OWNER_ACTIVE != 0u32) { continue }
+            if on { f.simple(mut own[i - base], HOOK_ENABLE, h.on_enable) } else { f.simple(mut own[i - base], HOOK_DISABLE, h.on_disable) }
+        }
+    }
+    for i in from..to { if f.l.owners[i].flags & OWNER_ENABLED != 0u32 { f.hear(mut own[i - base], h) } }
+    let thinking = 0u64
+    let due = 0u64
+    for i in from..to {
+        let flags = f.l.owners[i].flags
+        if flags & OWNER_ENABLED == 0u32 { continue }
+        if flags & OWNER_DECIDES != 0u32 { thinking += 1u64 }
+        if flags & OWNER_SCHEDULED != 0u32 { due += 1u64 }
+    }
+    let together = f.l.call.flags & CALL_BATCH != 0u32
+    if thinking > 0u64 {
+        if together && h.on_decide_batch is .Some(go) && f.accepts(HOOK_DECIDE_BATCH) { f.together(mut own, base, from, to, OWNER_DECIDES, HOOK_DECIDE_BATCH, go) } else {
+            for i in from..to { if f.l.owners[i].flags & (OWNER_ENABLED | OWNER_DECIDES) == OWNER_ENABLED | OWNER_DECIDES { f.simple(mut own[i - base], HOOK_DECIDE, h.on_decide) } }
+        }
+    }
+    if due == 0u64 { return }
+    if together {
+        if h.on_batch is .Some(go) && f.accepts(HOOK_BATCH) { f.together(mut own, base, from, to, OWNER_SCHEDULED, HOOK_BATCH, go) }
+        return
+    }
+    for i in from..to { if f.l.owners[i].flags & (OWNER_ENABLED | OWNER_SCHEDULED) == OWNER_ENABLED | OWNER_SCHEDULED { f.simple(mut own[i - base], HOOK_TICK, h.on_tick) } }
+}
+
+/// Give a hook all owners of a group that have a flag, in one list.
+priv fn Frame.together<S: std.Storable, P: std.Storable>(mut f: Frame, mut own: Vec<Own<S, P>>, base: u64, from: u64, to: u64, flag: u32, hook: u32, go: fn(mut Vec<Own<S, P>>, mut Frame) -> ()) {
+    if f.fault.len() > 0u64 { return }
+    let all_of_them = from == base && to - from == own.len()
+    for i in from..to { if f.l.owners[i].flags & (OWNER_ENABLED | flag) != OWNER_ENABLED | flag { all_of_them = false } }
+    if all_of_them {
+        f.speak_for(from)
+        f.mark(hook)
+        go(mut own, mut f)
+        return
+    }
+    let rest: Vec<Own<S, P>> = Vec.with_capacity(own.len())
+    let list: Vec<Own<S, P>> = Vec.with_capacity(to - from)
+    let whole = std.mem.take(mut own)
+    for o in move whole {
+        let i = o.owner
+        if i >= from && i < to && f.l.owners[i].flags & (OWNER_ENABLED | flag) == OWNER_ENABLED | flag { list.push(move o) } else { rest.push(move o) }
+    }
+    if list.len() > 0u64 { f.speak_for(list[0].owner) }
+    f.mark(hook)
+    go(mut list, mut f)
+    // Both lists are in order, so one pass puts them together again.
+    let all: Vec<Own<S, P>> = Vec.with_capacity(rest.len() + list.len())
+    let back = move list
+    back.reverse()
+    for o in move rest {
+        while back.len() > 0u64 && back[back.len() - 1u64].owner < o.owner { if (try back.pop()) is .Ok(b) { all.push(move b) } }
+        all.push(move o)
+    }
+    while back.len() > 0u64 { if (try back.pop()) is .Ok(b) { all.push(move b) } }
+    own = move all
+}
+
+/// Timers, messages, contacts, markers and sequences, in this order.
+priv fn Frame.hear<S: std.Storable, P: std.Storable>(mut f: Frame, mut o: Own<S, P>, h: Hooks<S, P>) {
+    let row = f.l.owners[o.owner]
+    if row.due.len() + row.messages.len() + row.contacts.len() + row.markers.len() + f.l.call.sequence.len() == 0u64 { return }
+    f.speak_for(o.owner)
+    if h.on_timer is .Some(go) && f.accepts(HOOK_TIMER) {
+        f.mark(HOOK_TIMER)
+        for i in row.due.from.to_u64()..row.due.to.to_u64() {
+            let e = f.l.due[i]
+            go(mut o, mut f, move e)
+        }
+    }
+    if h.on_message is .Some(go) && f.accepts(HOOK_MESSAGE) {
+        f.mark(HOOK_MESSAGE)
+        for i in row.messages.from.to_u64()..row.messages.to.to_u64() {
+            let e = f.l.messages[i]
+            go(mut o, mut f, move e)
+        }
+    }
+    for i in row.contacts.from.to_u64()..row.contacts.to.to_u64() {
+        let c = f.l.contacts[i]
+        f.mark(if c.sensor { HOOK_TRIGGER } else { HOOK_CONTACT })
+        if c.sensor { if h.on_trigger is .Some(go) && f.accepts(HOOK_TRIGGER) { go(mut o, mut f, move c) } } else {
+            if h.on_contact is .Some(go) && f.accepts(HOOK_CONTACT) { go(mut o, mut f, move c) }
+        }
+    }
+    if f.accepts(HOOK_MARKER) { f.hear_notes(mut o, row.markers, HOOK_MARKER, h.on_marker) }
+    let sequence = f.l.call.sequence
+    if f.accepts(HOOK_SEQUENCE) { f.hear_notes(mut o, sequence, HOOK_SEQUENCE, h.on_sequence) }
+}
+
+priv fn Frame.hear_notes<S: std.Storable, P: std.Storable>(mut f: Frame, mut o: Own<S, P>, notes: Span, bit: u32, hook: Option<fn(mut Own<S, P>, mut Frame, move Note) -> ()>) {
+    let .Some(go) = hook else { return }
+    f.mark(bit)
+    for i in notes.from.to_u64()..notes.to.to_u64() {
+        let n = f.l.note_at(i)
+        go(mut o, mut f, move n)
+    }
+}
+
+/// The hooks of a behavior that its script has, as the text that [[MODE_ABOUT]] gives.
+pub fn Hooks.about<S, P>(h: Hooks<S, P>, name: str) -> str {
+    let has: [(str, bool); 17] = [
+        ("onSpawn", h.on_spawn is .Some(_)), ("onStart", h.on_start is .Some(_)), ("onEnable", h.on_enable is .Some(_))
+        ("onDisable", h.on_disable is .Some(_)), ("onDestroy", h.on_destroy is .Some(_)), ("onTick", h.on_tick is .Some(_))
+        ("onBatch", h.on_batch is .Some(_)), ("onMessage", h.on_message is .Some(_)), ("onTimer", h.on_timer is .Some(_))
+        ("onContact", h.on_contact is .Some(_)), ("onTrigger", h.on_trigger is .Some(_)), ("onReload", h.on_reload is .Some(_))
+        ("onMarker", h.on_marker is .Some(_)), ("onSequence", h.on_sequence is .Some(_)), ("migrate", h.migrate is .Some(_))
+        ("onDecide", h.on_decide is .Some(_)), ("onDecideBatch", h.on_decide_batch is .Some(_))
+    ]
+    let names: Vec<str> = [x.0.clone() for x in has if x.1]
+    "{\"name\":${std.json.encode(name)},\"hooks\":${std.json.encode(names)}}"
+}
+
+/// Answer [[MODE_ABOUT]] with one text of [[Hooks.about]] for every behavior.
+pub fn tell_about(l: Lent, behaviors: [str]) -> i64 {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0u64..behaviors.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(behaviors[i])
+    }
+    out.push_str("]")
+    let take = l.take
+    if take(l.desk, [], out.view_of()) { 1i64 } else { -1i64 }
+}
+
+/// Hooks for a world script that only has a start and a step.
+pub fn WorldHooks.of<S>(start: fn() -> S, step: fn(mut S, mut Frame) -> ()) -> WorldHooks<S> {
+    WorldHooks { start, step, on_timer: .None, on_message: .None, on_sequence: .None, on_reload: .None, migrate: .None }
+}
+
+/// A behavior that does nothing yet.
+pub fn Hooks.none<S, P>() -> Hooks<S, P> {
+    Hooks {
+        on_spawn: .None, on_start: .None, on_enable: .None, on_disable: .None, on_destroy: .None, on_tick: .None, on_batch: .None, on_message: .None
+        on_timer: .None, on_contact: .None, on_trigger: .None, on_marker: .None, on_sequence: .None, on_decide: .None, on_decide_batch: .None
+        on_reload: .None, migrate: .None
+    }
+}
+"#

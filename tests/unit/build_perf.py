@@ -696,12 +696,13 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
                 "packages/render/src/particle_shader_files.blood",
                 "packages/render/shaders/main.wgsl",
                 "packages/world/package.blood",
-                "packages/world/src/game_material_texts.blood",
+                "packages/world/src/game_material_stdlib.blood",
                 "packages/world/shaders/stdlib.wgsl",
                 "packages/engine/package.blood",
                 "packages/engine/src/new_project_files.blood",
                 "plugins/vfx/package.blood",
-                "plugins/vfx/src/shader_files.blood",
+                "plugins/vfx/src/wgsl_particles.blood",
+                "plugins/vfx/src/wgsl_veil.blood",
                 "plugins/vfx/shaders/particles.wgsl",
                 "plugins/vegetation/package.blood",
                 "plugins/vegetation/src/pressure_shaders.blood",
@@ -717,6 +718,9 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
                 p = root / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("", encoding="utf-8")
+            for stem in ("particles", "veil"):
+                (root / f"plugins/vfx/src/wgsl_{stem}.blood").write_text(
+                    f"/// Embedded WGSL source for `plugins/vfx/shaders/{stem}.wgsl`.\n", encoding="utf-8")
 
             plan = changed_targets.plan_changed_targets(
                 root,
@@ -744,9 +748,10 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
             self.assertEqual(plan["lintFiles"], ["packages/pe-script/src/compile.blood"])
             # Shaders map to their generated .blood embeds (falling back to shader_files.blood when unsplit).
             self.assertIn("packages/render/src/shader_files.blood", plan["testTargets"])
-            self.assertIn("packages/world/src/game_material_texts.blood", plan["testTargets"])
+            self.assertIn("packages/world/src/game_material_stdlib.blood", plan["testTargets"])
             self.assertIn("packages/render/src/particle_shader_files.blood", plan["testTargets"])
-            self.assertIn("plugins/vfx/src/shader_files.blood", plan["testTargets"])
+            self.assertIn("plugins/vfx/src/wgsl_particles.blood", plan["testTargets"])
+            self.assertNotIn("plugins/vfx/src/wgsl_veil.blood", plan["testTargets"])
             self.assertIn("plugins/vegetation/src/pressure_shaders.blood", plan["testTargets"])
             # When split per-shader files exist in pe-render-shaders, map directly to those leaf files.
             for rel in (
@@ -767,6 +772,26 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
             self.assertIn("packages/pe-render-shaders/src/wgsl_main_part_0.blood", split_plan["testTargets"])
             self.assertIn("packages/pe-render-shaders/src/particle_particles.blood", split_plan["testTargets"])
             self.assertNotIn("packages/render/src/shader_files.blood", split_plan["testTargets"])
+            # The name of a file in a folder says which texts embed it. A text that was edited by hand is checked too.
+            for rel, text in (
+                ("plugins/fluids/package.blood", ""),
+                ("plugins/fluids/shaders/detail/gasForce.wgsl", ""),
+                ("plugins/fluids/src/wgsl_d_gas_force.blood", "/// Embedded WGSL source for `plugins/fluids/shaders/detail/gasForce.wgsl`.\n"),
+                ("plugins/fluids/src/wgsl_d_gas_advect.blood", "/// Embedded WGSL source for `plugins/fluids/shaders/detail/gasAdvect.wgsl`.\n"),
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+            fluids_plan = changed_targets.plan_changed_targets(root, ["plugins/fluids/shaders/detail/gasForce.wgsl"])
+            self.assertEqual(fluids_plan["testTargets"], ["plugins/fluids/src/wgsl_d_gas_force.blood"])
+            for rel, check in (
+                ("plugins/fluids/src/wgsl_d_gas_force.blood", "checkShaders"),
+                ("packages/render/src/cloud_text_part_0.blood", "checkShaders"),
+                ("packages/pe-render-shaders/src/particle_particles.blood", "checkParticleShaders"),
+                ("targets/pe/src/recipe_files_book.blood", "checkRecipes"),
+                ("packages/pe-script/src/play_files_rows.blood", "checkPlay"),
+            ):
+                self.assertTrue(changed_targets.plan_changed_targets(root, [rel])[check], rel)
             # Native FFI C++ maps to ffi/wgpu package + non-test .blood entry points.
             self.assertIn("ffi/wgpu", plan["testTargets"])
             self.assertIn("ffi/wgpu/raw.blood", plan["testTargets"])

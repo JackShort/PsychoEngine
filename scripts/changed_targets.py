@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Iterable
@@ -103,6 +104,26 @@ def _add_if_file(root: Path, target_set: set[str], rel: str) -> bool:
     return False
 
 
+# Files that a script writes, and the check that compares them with their sources.
+GENERATED_TEXTS = (
+    (re.compile(r"packages/pe-render-shaders/src/particle_|packages/render/src/particle_shader_files\.blood$"), "particle"),
+    (re.compile(r"[^:]*/src/(wgsl_|shader_files\.blood$|storm_text\.blood$|cloud_text|game_material_stdlib)"), "shaders"),
+    (re.compile(r"targets/pe/src/(recipe_files|fluid_recipe\.blood$)"), "recipes"),
+    (re.compile(r"packages/pe-script/src/play_files"), "play"),
+    (re.compile(r"packages/engine/src/new_project_files\.blood$"), "projects"),
+)
+
+
+def _embeds_of(root: Path, pkg: str, rel: str) -> list[str]:
+    """The files of a package that embed a shader. Each names it in its first line."""
+    found = []
+    for path in sorted((root / pkg / "src").glob("wgsl_*.blood")):
+        with path.open(encoding="utf-8") as file:
+            if f"`{rel}`" in file.readline():
+                found.append(path.relative_to(root).as_posix())
+    return found
+
+
 def plan_changed_targets(
     root: Path,
     changed_paths: Iterable[str],
@@ -141,6 +162,13 @@ def plan_changed_targets(
             check_play = True
             _add_if_file(root, test_targets, "packages/pe-script/src/play_files.blood")
 
+        written_by = {check for pattern, check in GENERATED_TEXTS if pattern.match(rel)}
+        check_shaders |= "shaders" in written_by
+        check_particle_shaders |= "particle" in written_by
+        check_recipes |= "recipes" in written_by
+        check_play |= "play" in written_by
+        check_projects |= "projects" in written_by
+
         if pkg and rel.endswith(".blood"):
             if rel == f"{pkg}/package.blood":
                 test_targets.add(pkg)
@@ -164,7 +192,7 @@ def plan_changed_targets(
                 if not _add_if_file(root, test_targets, f"packages/pe-render-shaders/src/wgsl_world_{stem}.blood"):
                     _add_if_file(root, test_targets, "packages/world/src/game_material_texts.blood")
             elif rel.startswith("packages/world/shaders/"):
-                _add_if_file(root, test_targets, "packages/world/src/game_material_texts.blood")
+                _add_if_file(root, test_targets, "packages/world/src/game_material_stdlib.blood")
             elif rel.startswith("plugins/vegetation/shaders/pressure/"):
                 _add_if_file(root, test_targets, "plugins/vegetation/src/pressure_shaders.blood")
             elif rel.startswith("plugins/vfx/shaders/"):
@@ -175,10 +203,9 @@ def plan_changed_targets(
                     test_targets.update(hits)
                 else:
                     _add_if_file(root, test_targets, "packages/render/src/particle_shader_files.blood")
-                _add_if_file(root, test_targets, "plugins/vfx/src/shader_files.blood")
+                test_targets.update(_embeds_of(root, "plugins/vfx", rel) or ["plugins/vfx"])
             elif pkg:
-                src_dir = root / pkg / "src"
-                hits = [p.relative_to(root).as_posix() for p in sorted(src_dir.glob(f"wgsl_{stem}*.blood"))] if src_dir.is_dir() else []
+                hits = _embeds_of(root, pkg, rel)
                 if hits:
                     test_targets.update(hits)
                 elif not _add_if_file(root, test_targets, f"{pkg}/src/shader_files.blood"):

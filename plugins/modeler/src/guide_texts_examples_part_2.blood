@@ -1,0 +1,522 @@
+/// The complete example programs of the modeler's guide, from `recipes/*.venom`.
+/// `scripts/recipe_texts.py` writes this file. Change those, then run it.
+namespace pe_modeler
+
+priv const GUIDE_MODEL_EXAMPLE_LAMP: str = r###"// A sprung desk lamp. Joints are plain points, and rods run between them.
+struct Look { paint: Material, steel: Material }
+
+/// A pivot across the lamp, with a cap on each end.
+fn knuckle(at: [f64; 3], width: f64, look: Look) -> Shape needs { Recipe } {
+    let pin = cylinder(mm(9.0), width, axis: .X).bevel("all", mm(1.5))
+    let cap = cylinder(mm(13.0), mm(6.0), axis: .X).bevel("all", mm(2.0))
+    union([pin, cap.against(pin, "right"), cap.against(pin, "left")]).center_at(at).paint(look.steel)
+}
+
+/// Two parallel rods with a spring stretched between cross pins.
+fn arm(start: [f64; 3], end: [f64; 3], look: Look) -> Shape needs { Recipe } {
+    let rod = sweep(circle(mm(4.0)), line([start, end])).shift([mm(13.0), 0.0, 0.0]).mirror(.X)
+    let along = minus(end, start)
+    let coils = length(along) * 0.42
+    let spring = sweep(circle(mm(1.0)), helix(mm(5.0), coils / 22.0, 22.0)).center_at([0.0, 0.0, 0.0]).facing(along, side: "top").center_at(mix(start, end, 0.32))
+    let clamp = box(mm(34.0), mm(10.0), mm(12.0)).bevel("all", mm(2.0)).facing(along, side: "top").center_at(mix(start, end, 0.6))
+    let pin = cylinder(mm(2.5), mm(28.0), axis: .X)
+    union([rod, spring, pin.center_at(mix(start, end, 0.12)), pin.center_at(mix(start, end, 0.52))]).paint(look.steel).add(clamp.paint(look.paint))
+}
+
+pub fn model() needs { Recipe } {
+    let reach = param("reach", 0.36, min: 0.28, max: 0.6, about: "length of each arm in metres")
+    let paint = material("enamel", .Paint, color: "#2f5d50", roughness: 0.35, wear: 0.2)
+    let steel = material("steel", .Steel, roughness: 0.3)
+    let black = material("rubber", .Rubber)
+    let light = material("bulb", .Plastic, color: "#fff3d6", glow: "#ffd9a0", strength: 2.0)
+    let look = Look { paint, steel }
+
+    let shoulder: [f64; 3] = [0.0, 0.085, 0.03]
+    let elbow = plus(shoulder, [0.0, reach * 0.94, reach * 0.34])
+    let wrist = plus(elbow, [0.0, reach * 0.5, -reach * 0.87])
+
+    let foot = revolve(outline([0.0, 0.0], [
+        to([0.095, 0.0]), arc([0.1, 0.004], [0.097, 0.012]), curve([[0.07, 0.03], [0.03, 0.03]], [0.022, 0.045]), to([0.0, 0.045]),
+    ])).paint(paint)
+    let pad = cylinder(0.09, mm(4.0)).under(foot, gap: -mm(2.0)).paint(black)
+    let fork = box(mm(46.0), mm(74.0), mm(20.0)).cut(box(mm(34.0), mm(60.0), mm(40.0)).shift([0.0, mm(26.0), 0.0]), label: "slot")
+        .bevel("vertical", mm(2.5)).center_at([0.0, shoulder[1] - mm(24.0), shoulder[2]]).paint(paint)
+    let button = cylinder(mm(9.0), mm(8.0)).bevel("top", mm(2.0)).on(foot, align: "front", inset: cm(3.0), gap: -mm(4.0)).paint(black)
+    let cable = sweep(circle(mm(3.0)), spline([[0.0, 0.008, 0.085], [0.0, 0.008, 0.13], [0.03, 0.004, 0.17], [0.09, 0.004, 0.19]])).paint(black)
+    // The foot hides a weight, so that the lamp stands with its arm out.
+    part("base", [foot, pad, fork, button, cable], collider: .Box, mass: 1.8)
+
+    part("lower_arm", [arm(shoulder, elbow, look), knuckle(shoulder, mm(50.0), look)], parent: "base", joint: hinge(RIGHT, point(shoulder), limits: [-40.0, 60.0]), touches: ["base"])
+    part("upper_arm", [arm(elbow, wrist, look), knuckle(elbow, mm(34.0), look)], parent: "lower_arm", joint: hinge(RIGHT, point(elbow), limits: [-60.0, 60.0]), touches: ["lower_arm"])
+
+    // The shade is drawn around its own pivot at [0, 0, 0], then aimed and moved.
+    let wall = mm(2.0)
+    let bell = revolve(outline([0.0, -0.02], [
+        to([0.028, -0.02]), curve([[0.034, -0.06], [0.045, -0.075]], [0.085, -0.14]), to([0.085 - wall, -0.14]),
+        curve([[0.043, -0.077], [0.032, -0.062]], [0.026, -0.024]), to([0.0, -0.024]),
+    ])).bevel("convex", mm(0.6))
+    let collar = cylinder(mm(20.0), mm(26.0)).bevel("top", mm(4.0)).shift([0.0, -mm(14.0), 0.0])
+    let bulb = union([sphere(0.026).shift([0.0, -0.085, 0.0]), cylinder(0.013, 0.05).shift([0.0, -0.048, 0.0])])
+    let head = union([bell.paint(paint), collar.paint(paint), bulb.paint(light)]).facing([0.0, -1.0, -0.55], side: "bottom").shift(wrist)
+    part("shade", [head, knuckle(wrist, mm(34.0), look)], parent: "upper_arm", joint: hinge(RIGHT, point(wrist), limits: [-60.0, 60.0]), touches: ["upper_arm"], sockets: [socket("light", point(wrist), accepts: ["light"])])
+
+    clip("nod", [
+        track("upper_arm", [key(0.0, 0.0, ease: .Smooth), key(1.0, -12.0, ease: .Smooth), key(2.0, 0.0)]),
+        track("shade", [key(0.0, 0.0, ease: .Smooth), key(0.6, 20.0, ease: .Smooth), key(2.0, 0.0)]),
+    ], seconds: 2.0, loops: true)
+    budget(triangles: 30000, size: [0.25, 0.7, 0.5])
+}
+"###
+
+priv const GUIDE_MODEL_EXAMPLE_LANTERN: str = r###"// A hanging iron lantern with six panes, a vented roof and a candle.
+
+/// Regular outlines are turned so that one flat side faces the front.
+fn plan(sides: f64, r: f64) -> Outline needs { Recipe } {
+    let odd = sides / 2.0 != std.f64.floor(sides / 2.0)
+    ngon(sides.to_u32(), r).turn(if odd { 0.0 } else { 180.0 / sides })
+}
+
+pub fn model() needs { Recipe } {
+    let height = param("height", 0.22, min: 0.15, max: 0.4, about: "of the glass")
+    let sides = param("sides", 6.0, min: 4.0, max: 8.0)
+    let lit = param_flag("lit", true, about: "light the candle")
+    let iron = material("iron", .Iron, color: "#3a3836", roughness: 0.6, wear: 0.4)
+    let brass = material("brass", .Brass, wear: 0.4)
+    let glass = material("glass", .Glass, color: "#e8d9a8", opacity: 0.35, roughness: 0.15)
+    let wax = material("wax", .Ceramic, color: "#efe3c2", roughness: 0.6)
+    let flame = if lit { material("flame", .Plastic, color: "#ffc56b", glow: "#ffb347", strength: 4.0) } else { material("flame", .Plastic, color: "#2a2522") }
+
+    let count = sides.to_u32()
+    let radius = 0.085                         // to the corners of the glass
+    let half = 180.0 / sides                   // half the angle of one side
+    let (here, next) = (polar(radius, 0.0), polar(radius, half * 2.0))
+    let flat = length(mix(here, next, 0.5))
+    let pane_width = distance(here, next)
+
+    // Base: three steps, each smaller than the one below.
+    let foot = extrude(plan(sides, radius + cm(2.4)), mm(10.0)).bevel("all", mm(2.5)).on(point([0.0, mm(8.0), 0.0]))
+    let step = extrude(plan(sides, radius + cm(1.6)), mm(10.0)).bevel("top", mm(3.0)).on(foot)
+    let floor = extrude(plan(sides, radius + mm(9.0)), mm(8.0)).bevel("top", mm(2.0)).on(step)
+    let knob = sphere(mm(8.0)).on(ground()).shift(polar(radius + mm(6.0), half)).ring(count)
+    let glass_floor = mm(36.0)
+
+    // Cage: a post on every corner and a cross bar half way up each pane.
+    let post = box(mm(9.0), height, mm(9.0)).bevel("vertical", mm(2.0)).shift(polar(radius, half)).ring(count).on(floor)
+    let bar = box(pane_width, mm(5.0), mm(5.0)).bevel("all", mm(1.0)).shift([0.0, 0.0, -flat]).ring(count).shift([0.0, glass_floor + height * 0.6, 0.0])
+    let pane = box(pane_width, height, mm(2.0)).shift([0.0, 0.0, -flat]).ring(count).on(floor)
+
+    // Roof: a flared pyramid with a chimney, small vents and a ring to hang by.
+    let eave = extrude(plan(sides, radius + cm(2.0)), mm(8.0)).bevel("all", mm(2.5)).on(post)
+    let roof = loft([section(plan(sides, radius + cm(1.5)), 0.0), section(plan(sides, radius * 0.72), cm(4.5)), section(plan(sides, cm(3.4)), cm(8.0))]).on(eave)
+    let vents = box(mm(6.0), cm(1.6), 1.0).bevel("vertical", mm(2.5)).ring(4, angle: 180.0)
+    let chimney = tube(cm(3.0), mm(4.0), cm(3.2)).bevel("all", mm(1.0)).cut(vents, label: "vent").on(roof, gap: -mm(4.0))
+    let hat = revolve(outline([0.0, 0.0], [to([0.042, 0.0]), to([0.042, 0.004]), curve([[0.02, 0.012], [0.016, 0.02]], [0.009, 0.026]), to([0.0, 0.026])]))
+        .bevel(edges(angle: [45.0, 180.0]), mm(1.0)).on(chimney)
+    let eye = torus(mm(11.0), mm(3.0), axis: .Z).on(hat, gap: -mm(3.0))
+
+    let candle = cylinder(cm(2.0), height * 0.42).bevel("top", mm(4.0)).on(floor)
+    let wick = cylinder(mm(1.2), mm(12.0)).on(candle, gap: -mm(2.0))
+    let fire = revolve(outline([0.0, 0.0], [curve([[0.013, 0.004], [0.011, 0.02]], [0.0, 0.042]), to([0.0, 0.02])])).on(candle, gap: mm(5.0))
+    let dish = cylinder(cm(3.0), mm(6.0)).bevel("top", mm(2.0)).on(floor)
+
+    let cage = union([foot, step, floor, post, bar, eave, roof, chimney, hat, eye]).paint(iron)
+    part("body", [cage, knob.paint(brass), dish.paint(brass), pane.paint(glass), candle.paint(wax), wick.paint(iron), fire.paint(flame)],
+        collider: .Capsule, mass: 16.0 * height, sockets: [socket("flame", fire.at("center"), accepts: ["light"])])
+
+    part("ring", torus(cm(3.2), mm(3.5), axis: .X).on(eye, gap: -mm(8.0)).paint(iron), parent: "body", touches: ["body"], joint: hinge(RIGHT, eye.at("center"), limits: [-85.0, 85.0]))
+    clip("sway", [track("ring", [key(0.0, 0.0, ease: .Smooth), key(0.75, 8.0, ease: .Smooth), key(2.25, -8.0, ease: .Smooth), key(3.0, 0.0)])], seconds: 3.0, loops: true)
+    budget(triangles: 30000, size: [0.2, 0.5, 0.22])
+}
+"###
+
+priv const GUIDE_MODEL_EXAMPLE_PICKUP: str = r###"// A short off-road pickup: two doors that open, a tailgate, steering front
+// wheels, a cab with seats and a dashboard. Metres, with the wheels on y = 0.
+// A placed model has room for 32 pieces, one for each material of each part, so
+// the parts that move use few materials.
+const FRONT_Z: f64 = -1.28
+const REAR_Z: f64 = 1.27
+const TYRE: f64 = 0.39
+const TRACK: f64 = 0.76
+const HALF: f64 = 0.81        // half width
+const BELT: f64 = 1.1         // window line
+const LEAN: f64 = 0.2         // how the glass leans in
+const WHEEL: f64 = 40.0       // kilograms, tyre and rim
+const W: f64 = 0.13           // half the width of a tyre
+
+fn both(s: Shape) -> Shape needs { Recipe } { s.mirror(.X) }
+
+fn moved_x(s: Shape, x: f64) -> Shape needs { Recipe } { s.shift([x, 0.0, 0.0]) }
+
+/// A plate seen from the side, [z, y] points, from x = a to x = b.
+fn side(points: Vec<[f64; 2]>, a: f64, b: f64) -> Shape needs { Recipe } { across(polygon(points), a, b) }
+
+fn across(line: Outline, a: f64, b: f64) -> Shape needs { Recipe } { moved_x(extrude(line, b - a, axis: .X), (a + b) / 2.0) }
+
+fn upright_plate(points: Vec<[f64; 2]>, deep: f64, z: f64) -> Shape needs { Recipe } { extrude(polygon(points), deep, axis: .Z).shift([0.0, 0.0, z]) }
+
+/// The sides lean in above the belt. `by` moves every wall inwards.
+fn lean(s: Shape, by: f64) -> Shape needs { Recipe } {
+    s.slice([HALF - by, BELT, 0.0], [-1.0, -LEAN, 0.0]).slice([-(HALF - by), BELT, 0.0], [1.0, -LEAN, 0.0])
+}
+
+fn cabin(by: f64) -> Shape needs { Recipe } {
+    lean(side([
+        [-0.72 + by, 0.5 + by], [-0.72 + by, 1.1], [-0.392 + by, 1.72], [-0.32 + by, 1.79 - by],
+        [0.6 - by, 1.79 - by], [0.66 - by, 1.73], [0.69 - by, 1.09], [0.69 - by, 0.5 + by],
+    ], -HALF + by, HALF - by), by)
+}
+
+fn arch(z: f64, by: f64) -> Outline needs { Recipe } {
+    polygon([[-0.5, 0.1], [-0.5, 0.56], [-0.35, 0.87], [0.35, 0.87], [0.5, 0.56], [0.5, 0.1]]).round(0.07).offset(by).shift([z, 0.0])
+}
+
+/// A rounded square lamp glass, `w` wide and `d` deep.
+fn plug(w: f64, d: f64) -> Shape needs { Recipe } { extrude(rect(w, w * 0.92, round: w * 0.24), d, axis: .Z) }
+
+fn at_lamps(s: Shape) -> Shape needs { Recipe } { both(s.shift([0.53, 0.83, -1.925])) }
+
+fn flare(z: f64) -> Shape needs { Recipe } {
+    moved_x(extrude(arch(z, 0.06).cut([arch(z, 0.0), rect(2.0, 1.0).shift([z, 0.0])]), 0.13, axis: .X), 0.85).bevel(edges(angle: [30.0, 180.0]), 0.016, segments: 2, fit: 0.25)
+}
+
+/// An axle with its differential `off` the middle, springs and dampers.
+fn axle(z: f64, off: f64) -> Shape needs { Recipe } {
+    let coil: Vec<[f64; 3]> = []
+    for n in 0..41 { let i = n.to_f64(); coil.push([0.5 + 0.055 * std.f64.cos(i * std.f64.PI / 5.0), 0.42 + i * 0.0065, z + 0.055 * std.f64.sin(i * std.f64.PI / 5.0)]) }
+    union([
+        cylinder(0.042, 1.3, axis: .X).center_at([0.0, TYRE, z]),
+        sphere(0.115).stretch([1.0, 1.0, 0.9]).center_at([off, TYRE, z]), cylinder(0.12, 0.03, axis: .Z).center_at([off, TYRE, z]),
+        both(sweep(circle(0.011), line(coil))), both(cylinder(0.022, 0.4).turn(.X, 14.0).center_at([0.44, 0.52, z + 0.16])),
+    ])
+}
+
+/// Brake and hub behind a wheel.
+fn upright(x: f64, iron: Material) -> Shape needs { Recipe } {
+    let disc = cylinder(0.15, 0.018, axis: .X)
+    let caliper = box(0.06, 0.13, 0.07).bevel("all", 0.012).shift([0.0, 0.02, 0.13])
+    union([disc, caliper, moved_x(cylinder(0.055, 0.09, axis: .X), -0.045 * x)]).paint(iron).shift([x * (TRACK - 0.035), TYRE, 0.0])
+}
+
+fn seams_in(s: Shape, at: [f64; 3], size: [f64; 3]) -> Shape needs { Recipe } { s.cut(box(size[0], size[1], size[2]).row(4, [0.09, 0.0, 0.0]).center_at(at), label: "seam") }
+
+pub fn model() needs { Recipe } {
+    let color = param_word("color", "#4f6f63", about: "of the body")
+    let roof_color = param_word("roofColor", "#e6dfcc", about: "of the roof")
+    let lamps = param_flag("lamps", true, about: "switch the lights on")
+    let load = param_flag("load", true, about: "spare wheel and case in the bed")
+    let paint = material("body", .Paint, color: color, roughness: 0.35, wear: 0.06, dirt: 0.06)
+    let cream = material("roof", .Paint, color: roof_color.clone(), roughness: 0.4, wear: 0.0, dirt: 0.08)
+    let trim = material("trim", .Plastic, color: "#2b2d30", roughness: 0.75, wear: 0.05)
+    let iron = material("chassis", .Gunmetal, color: "#4b4d50", roughness: 0.6, wear: 0.1, dirt: 0.4)
+    let alloy = material("alloy", .Aluminium, color: "#c9c6bd", roughness: 0.4, wear: 0.1)
+    let rubber = material("rubber", .Rubber, color: "#26272a", dirt: 0.35)
+    let seat = material("seat", .Leather, color: "#8a5f3f", wear: 0.1)
+    let glass = material("glass", .Glass, color: "#a9bfc4", opacity: 0.28, roughness: 0.05, wear: 0.0, dirt: 0.05)
+    let accent = material("accent", .Paint, color: "#e07a2a", wear: 0.1)
+    let lit: Vec<Material> = []
+    for (name, c, glow, strength) in [
+        ("display", "#17323a", "#4fa3a8", 0.5f64), ("headlamp", "#fff1d6", "#fff1d6", 3.0f64), ("tail_lamp", "#c4231c", "#c4231c", 1.5f64), ("indicator", "#f08a1c", "#f08a1c", 1.2f64)
+    ] {
+        lit.push(if lamps { material(name, .Glass, color: c.clone(), roughness: 0.1, wear: 0.0, dirt: 0.0, glow: glow.clone(), strength: strength) }
+            else { material(name, .Glass, color: c.clone(), roughness: 0.1, wear: 0.0, dirt: 0.0) })
+    }
+    let (panel, white, red, amber) = (lit[0], lit[1], lit[2], lit[3])
+
+    // Body shell.
+    let outer = lean(side([
+        [-1.93, 0.6], [-1.95, 0.98], [-1.9, 1.045], [-0.74, 1.1], [-0.4, 1.74], [-0.32, 1.79], [0.6, 1.79], [0.67, 1.73],
+        [0.7, 1.13], [0.7, 1.09], [1.99, 1.09], [1.99, 0.6], [1.75, 0.5], [-1.7, 0.5],
+    ], -HALF, HALF), 0.0).bevel(edges(angle: [20.0, 180.0]), 0.028, segments: 3, fit: 0.25)
+    let arches = both(union([moved_x(extrude(arch(FRONT_Z, 0.0), 0.5, axis: .X), 0.67), moved_x(extrude(arch(REAR_Z, 0.0), 0.5, axis: .X), 0.67)]))
+    let tubs = both(moved_x(extrude(arch(REAR_Z, 0.03), 0.5, axis: .X), 0.64))
+    let bed = box_between([-0.74, 0.68, 0.78], [0.74, 1.5, 1.93]).cut(tubs)
+    let door_line = polygon([[-0.6, 0.57], [-0.6, 1.1], [-0.31, 1.68], [0.5, 1.68], [0.5, 0.57]]).round(0.045)
+    let pane_line = polygon([[-0.53, 1.13], [-0.278, 1.63], [0.445, 1.63], [0.445, 1.13]]).round(0.03)
+    let screen = extrude(polygon([[-0.7, 1.15], [0.7, 1.15], [0.595, 1.69], [-0.595, 1.69]]).round(0.04), 0.7, axis: .Z).shift([0.0, 0.0, -0.55])
+    let rear = extrude(polygon([[-0.62, 1.2], [0.62, 1.2], [0.55, 1.64], [-0.55, 1.64]]).round(0.04), 0.3, axis: .Z).shift([0.0, 0.0, 0.68])
+    let gate = box_between([-0.72, 0.66, 1.9], [0.72, 1.2, 2.1])
+
+    let above_line = box(3.0, 1.0, 3.0).center_at([0.0, 2.2, 0.0])       // two-tone: everything over 1.7 m is roof
+    let swage = both(side([[-1.8, 0.955], [1.85, 0.955], [1.85, 0.93], [-1.8, 0.93]], 0.804, 0.9))     // a pressed line from lamp to lamp
+    let beads = box(0.07, 0.024, 0.72).bevel("top", 0.01).row(4, [0.27, 0.0, 0.0]).center_at([0.0, 1.79, 0.14])
+    let shell = union([outer.cut(above_line).cut(swage, label: "swage").paint(paint), union([outer.intersect(above_line), beads]).paint(cream)]).cut(cabin(0.055).paint(trim), label: "cabin")
+    // Shut lines of the bonnet and between cab and bed.
+    let seams = union([
+        box_between([-0.7, 0.98, -1.86], [0.7, 1.2, -0.8]).cut(box_between([-0.692, 0.9, -1.852], [0.692, 1.3, -0.808])),
+        box_between([-1.0, 0.62, 0.6995], [1.0, 1.12, 0.722]),
+    ]).paint(trim)
+    let gap = 0.005                                                        // all round every door
+    let nose = box_between([-0.68, 0.7, -2.1], [0.68, 0.96, -1.91])         // the recess behind grille and lamps
+    let body = shell.cut(arches.paint(trim), label: "arch").cut(bed.paint(trim), label: "bed")
+        .cut(both(across(door_line, 0.4, 1.0)).paint(paint), label: "door").cut(screen.paint(trim), label: "screen").cut(rear.paint(trim), label: "rear").cut(gate.paint(paint), label: "gate")
+        .cut(nose.paint(trim), label: "nose").cut(seams, label: "seam")
+
+    // Glass is a thin skin of the same cabin, a little inside the paint.
+    let skin = cabin(0.018).cut(cabin(0.024))
+    let windows = union([
+        skin.intersect(upright_plate([[-0.72, 1.13], [0.72, 1.13], [0.61, 1.71], [-0.61, 1.71]], 0.42, -0.56)).paint(glass),
+        skin.intersect(upright_plate([[-0.64, 1.18], [0.64, 1.18], [0.57, 1.66], [-0.57, 1.66]], 0.12, 0.65)).paint(glass),
+    ])
+
+    // Bonnet bulge with a vent, wipers, and a snorkel up the right pillar.
+    let bulge = extrude(polygon([[-0.3, -1.8], [0.3, -1.8], [0.36, -0.86], [-0.36, -0.86]]), 0.09).shift([0.0, 1.065, 0.0])
+        .bevel("top", 0.025, segments: 2).turn(.X, -2.7, pivot: [0.0, 1.07, -1.3])
+        .cut(box(0.4, 0.05, 0.018).row(5, [0.0, 0.0, 0.04]).center_at([0.0, 1.13, -1.02]).paint(trim), label: "vent")
+    let wiper = union([cylinder(0.014, 0.03), box(0.014, 0.012, 0.42).shift([0.0, 0.0, -0.2]).turn(.Y, 74.0)]).turn(.X, 0.0)
+    let wipers = union([wiper.center_at([-0.36, 1.115, -0.735]), wiper.center_at([0.2, 1.115, -0.735])])
+    let snorkel = union([
+        sweep(rect(0.06, 0.075, round: 0.015), line([[0.8, 0.98, -1.05], [0.85, 1.0, -0.9], [0.845, 1.13, -0.76], [0.73, 1.72, -0.44], [0.73, 1.86, -0.4]], round: 0.05)),
+        box(0.1, 0.12, 0.09).bevel("all", 0.018, segments: 2).center_at([0.73, 1.9, -0.41]),
+    ])
+
+    // Front: grille, lamps, bumper.
+    let slats = box(0.76, 0.018, 0.03).bevel("all", 0.004).row(6, [0.0, 0.038, 0.0]).center_at([0.0, 0.83, -1.93])
+    let frame = box(0.8, 0.25, 0.04).cut(box(0.75, 0.2, 1.0), label: "open").bevel("convex", 0.006).center_at([0.0, 0.83, -1.93])
+    let housing = both(plug(0.23, 0.06).cut(plug(0.19, 1.0), label: "open").bevel("convex", 0.006).center_at([0.53, 0.83, -1.925]))
+    // A bright dish, a frame and a core that glow, and a clear cover.
+    let bowl = at_lamps(plug(0.194, 0.02))
+    let bulb = at_lamps(union([plug(0.172, 0.014).cut(plug(0.146, 1.0)), plug(0.075, 0.014)]).shift([0.0, 0.0, -0.013]))
+    let cover = at_lamps(plug(0.194, 0.006).shift([0.0, 0.0, -0.024]))
+    let winks = both(box(0.03, 0.12, 0.05).bevel("all", 0.008).center_at([0.79, 0.83, -1.945]))
+    let bumper = extrude(polygon([[-0.9, -1.86], [-0.9, -1.94], [-0.62, -2.09], [0.62, -2.09], [0.9, -1.94], [0.9, -1.86]]), 0.18).shift([0.0, 0.56, 0.0]).bevel("all", 0.014, segments: 2)
+        .cut(box_between([-0.2, 0.53, -2.2], [0.2, 0.6, -2.05]), label: "winch").cut(both(cylinder(0.055, 0.1, axis: .Z).center_at([0.46, 0.56, -2.09])), label: "fog")
+    let fogs = both(cylinder(0.057, 0.03, axis: .Z).center_at([0.46, 0.56, -2.06]))
+    let drum = union([cylinder(0.03, 0.42, axis: .X).center_at([0.0, 0.565, -2.045])])
+    let hook = extrude(polygon([[-0.05, -0.04], [0.05, -0.04], [0.05, 0.04], [-0.05, 0.04]], holes: [[[-0.026, -0.02], [0.022, -0.02], [0.022, 0.02], [-0.026, 0.02]]]), 0.025, axis: .X).bevel("all", 0.004)
+    let hooks = both(hook.center_at([0.32, 0.5, -2.09]))
+    let hoop = sweep(circle(0.024), line([[0.3, 0.6, -2.02], [0.3, 0.98, -2.06], [-0.3, 0.98, -2.06], [-0.3, 0.6, -2.02]], round: 0.08))
+    let brace = cylinder(0.018, 0.58, axis: .X).center_at([0.0, 0.76, -2.038])
+    let plates = union([box(0.42, 0.11, 0.012).center_at([0.0, 0.7, -2.093]), box(0.42, 0.11, 0.012).center_at([0.0, 0.625, 2.083])])
+
+    // Flares, sills, bed fittings.
+    let flares = both(union([flare(FRONT_Z), flare(REAR_Z)]))
+    let step = both(union([cylinder(0.035, 1.34, axis: .Z).center_at([0.86, 0.42, -0.02]), box(0.46, 0.03, 0.05).row(3, [0.0, 0.0, 0.5]).center_at([0.62, 0.43, -0.02])]))
+    let caps = both(box(0.075, 0.025, 1.24).bevel("top", 0.008).center_at([0.772, 1.095, 1.36]))
+    let hoop_bar = sweep(circle(0.032), line([[0.7, 0.7, 0.84], [0.68, 1.62, 0.84], [-0.68, 1.62, 0.84], [-0.7, 0.7, 0.84]], round: 0.14))
+    let stays = both(sweep(circle(0.026), line([[0.69, 1.4, 0.84], [0.715, 1.09, 1.5]])))
+    let pods: Vec<Shape> = []
+    let beams: Vec<Shape> = []
+    for x in [-0.42f64, -0.14f64, 0.14f64, 0.42f64] {
+        pods.push(cylinder(0.075, 0.07, axis: .Z, top: 0.05).bevel("bottom", 0.008).center_at([x, 1.72, 0.83]))
+        beams.push(cylinder(0.062, 0.02, axis: .Z).center_at([x, 1.72, 0.795]))
+    }
+    let tail = both(union([box(0.07, 0.17, 0.05).bevel("all", 0.01).center_at([0.768, 0.93, 1.985])]))
+    let reverse = both(box(0.07, 0.06, 0.05).bevel("all", 0.01).center_at([0.768, 0.8, 1.985]))
+    let back_bumper = extrude(polygon([[-0.86, 1.86], [0.86, 1.86], [0.86, 1.96], [0.74, 2.08], [-0.74, 2.08], [-0.86, 1.96]]), 0.13).shift([0.0, 0.56, 0.0]).bevel("all", 0.014, segments: 2)
+    let ribs = box(1.1, 0.012, 0.05).row(6, [0.0, 0.0, 0.17]).center_at([0.0, 0.683, 1.36]).cut(tubs)
+
+    // Under the body.
+    let rails = both(box(0.08, 0.11, 3.6).bevel("all", 0.008).center_at([0.36, 0.46, 0.02]))
+    let beam: Vec<Shape> = []
+    for z in [-1.75f64, -0.75f64, 0.3f64, 0.85f64, 1.7f64] { beam.push(box(0.7, 0.08, 0.07).center_at([0.0, 0.46, z])) }
+    let shafts = union([cylinder(0.03, 2.4, axis: .Z).center_at([0.08, 0.42, 0.0]), box(0.26, 0.2, 0.6).bevel("all", 0.03).center_at([0.04, 0.45, -0.35])])
+    let tank = box(0.5, 0.14, 0.55).bevel("all", 0.03).center_at([-0.02, 0.44, 0.58])
+    let pipe = sweep(circle(0.028), line([[-0.24, 0.42, -0.6], [-0.27, 0.4, 0.8], [-0.58, 0.44, 1.7], [-0.58, 0.44, 2.06]], round: 0.15)).cut(cylinder(0.022, 0.2, axis: .Z).center_at([-0.58, 0.44, 2.06]).paint(trim), label: "bore")
+    let plate = side([[-2.02, 0.5], [-1.72, 0.36], [-1.7, 0.375], [-2.0, 0.515]], -0.4, 0.4)
+
+    // Cab.
+    let cushion = seams_in(box(0.5, 0.15, 0.5).bevel("all", 0.045, segments: 3), [0.0, 0.075, 0.0], [0.008, 0.02, 0.6])
+    let backrest = seams_in(box(0.48, 0.62, 0.13).bevel("all", 0.045, segments: 3), [0.0, 0.0, -0.065], [0.008, 0.7, 0.02]).turn(.X, 14.0)
+    let headrest = box(0.26, 0.17, 0.1).bevel("all", 0.035, segments: 3).turn(.X, 8.0)
+    let chair = union([cushion.center_at([0.0, 0.79, 0.12]), backrest.center_at([0.0, 1.1, 0.41]), headrest.center_at([0.0, 1.49, 0.49])])
+    let seats = both(moved_x(chair, 0.36))
+    let mounts = both(moved_x(box(0.36, 0.16, 0.4).center_at([0.0, 0.64, 0.14]), 0.36))
+    let dash = side([[-0.68, 0.8], [-0.5, 0.78], [-0.36, 0.88], [-0.34, 1.03], [-0.4, 1.09], [-0.68, 1.09]], -0.73, 0.73).bevel(edges(angle: [20.0, 180.0]), 0.02, segments: 2, fit: 0.25)
+        .cut(both(box(0.16, 0.06, 0.1).center_at([0.62, 1.0, -0.34])), label: "duct")
+    let binnacle = side([[-0.52, 1.06], [-0.36, 1.06], [-0.33, 1.15], [-0.52, 1.13]], -0.55, -0.17).bevel("all", 0.012)
+    let dial = both(moved_x(cylinder(0.045, 0.02, axis: .Z), 0.075)).shift([-0.36, 1.1, -0.345])
+    let display = box(0.24, 0.13, 0.02).bevel("all", 0.006).center_at([0.02, 0.985, -0.342])
+    let tunnel = box_between([-0.1, 0.55, -0.6], [0.1, 0.74, 0.6]).bevel("top", 0.03, segments: 2)
+    let stick = union([cylinder(0.01, 0.2).turn(.X, 12.0).center_at([0.0, 0.82, -0.22]), sphere(0.028).center_at([0.0, 0.92, -0.2])])
+    let mirror = union([box(0.22, 0.065, 0.025).bevel("all", 0.01).center_at([0.0, 1.62, -0.36]), cylinder(0.008, 0.1).center_at([0.0, 1.69, -0.35])])
+
+    // What things bump into. One hull would fill the cab and the bed.
+    let solid: Vec<Shape> = [
+        box_between([-0.81, 0.87, -1.95], [0.81, 1.08, -0.72]), box_between([-0.42, 0.42, -1.9], [0.42, 0.87, -0.72]),
+        box_between([-0.81, 0.42, -0.76], [0.81, 0.58, 0.76]), box_between([-0.78, 0.58, 0.63], [0.78, 1.75, 0.7]),
+        box_between([-0.68, 1.73, -0.35], [0.68, 1.79, 0.65]), box_between([-0.42, 0.42, 0.7], [0.42, 0.68, 1.95]),
+        box_between([-0.81, 0.68, 0.72], [-0.74, 1.09, 1.98]), box_between([0.74, 0.68, 0.72], [0.81, 1.09, 1.98]),
+        box_between([-0.9, 0.47, -2.09], [0.9, 0.65, -1.86]), box_between([-0.86, 0.5, 1.86], [0.86, 0.63, 2.08]),
+    ]
+    // Drawn as thick solids. The weights are those of the real thing: about 1900 kg for the whole truck.
+    part("chassis", [
+        body, windows, bulge.paint(paint),
+        union(plates).paint(cream), union([wipers, snorkel, slats, frame, flares, caps, ribs, dash, binnacle, tunnel, mirror]).paint(trim),
+        union([housing, bumper, back_bumper, hoop, brace, step, hoop_bar, stays, union(pods)]).paint(trim),
+        union([rails, union(beam), axle(FRONT_Z, 0.16), axle(REAR_Z, 0.0), shafts, tank, pipe, drum, mounts, stick]).paint(iron),
+        upright(1.0, iron).shift([0.0, 0.0, REAR_Z]), upright(-1.0, iron).shift([0.0, 0.0, REAR_Z]),
+        bowl.paint(alloy), cover.paint(glass), plate.paint(alloy), hooks.paint(accent), seats.paint(seat),
+        bulb.paint(white), fogs.paint(white), union(beams).paint(white), reverse.paint(white), dial.paint(panel), display.paint(panel), tail.paint(red), winks.paint(amber),
+    ], decals: [
+        lettering("PE 0417", spot([0.0, 0.7, -2.099], FRONT), 0.07, color: "#2b2d30"),
+        lettering("PE 0417", spot([0.0, 0.625, 2.089], BACK), 0.07, color: "#2b2d30"),
+        lettering("4X4", spot([HALF, 1.02, 1.76], RIGHT), 0.07, color: roof_color.clone()),
+        lettering("4X4", spot([-HALF, 1.02, 1.76], LEFT), 0.07, color: roof_color.clone()),
+    ], collider: .Shapes(solid), mass: 1540.0, sockets: [
+        socket("driver", spot([-0.36, 0.87, 0.14], UP)), socket("passenger", spot([0.36, 0.87, 0.14], UP)), socket("hitch", spot([0.0, 0.62, 2.08], BACK)),
+    ])
+
+    // Doors: the same shell, cut a little smaller, so they always fit.
+    let leaf = shell.cut(arches).intersect(across(door_line.offset(-gap), 0.4, 1.0).paint(paint)).cut(across(pane_line, 0.4, 1.0).paint(trim), label: "pane")
+    let door_trim = union([
+        box_between([0.715, 0.6, -0.54], [0.762, 1.07, 0.44]).bevel("left", 0.012),
+        box_between([0.66, 0.86, -0.2], [0.73, 0.91, 0.3]).bevel("all", 0.014, segments: 2),
+        box_between([0.69, 0.63, -0.45], [0.73, 0.74, 0.1]).bevel("all", 0.01),
+    ])
+    let card = box_between([0.708, 0.93, -0.48], [0.73, 1.05, 0.38]).bevel("all", 0.008)
+    let handle = union([box_between([0.8, 0.985, 0.28], [0.832, 1.012, 0.44]).bevel("all", 0.006), box_between([0.8, 0.965, 0.26], [0.812, 1.032, 0.46]).bevel("all", 0.004)])
+    let wing = union([box(0.17, 0.2, 0.075).bevel("all", 0.022, segments: 2).center_at([0.985, 1.19, -0.44]), box(0.14, 0.025, 0.035).center_at([0.86, 1.105, -0.45])])
+    let wing_glass = box(0.14, 0.165, 0.006).center_at([0.985, 1.19, -0.4])
+    let hinge_pin = cylinder(0.012, 0.07).bevel("all", 0.003)
+    let pins = union([hinge_pin.center_at([0.815, 0.72, -0.6]), hinge_pin.center_at([0.815, 0.98, -0.6])])
+    let door = union([leaf, skin.intersect(across(pane_line.offset(0.02), 0.4, 1.0)).paint(glass), union([door_trim, handle, wing, pins]).paint(trim), wing_glass.paint(glass), card.paint(trim)])
+    part("door_right", door, parent: "chassis", touches: ["chassis"], mass: 32.0, joint: hinge(UP, point([HALF, 0.8, -0.6]), limits: [0.0, 65.0]))
+    part("door_left", door.mirror(.X, both: false), parent: "chassis", touches: ["chassis"], mass: 32.0, joint: hinge(UP, point([-HALF, 0.8, -0.6]), limits: [-65.0, 0.0]))
+
+    // Tailgate: a pressed panel, with a latch. It drops level with the floor.
+    let gate_leaf = box_between([-0.72 + gap, 0.66 + gap, 1.94], [0.72 - gap, 1.09, 1.985]).bevel("all", 0.01, segments: 2)
+        .cut(box_between([-0.6, 0.74, 1.975], [0.6, 1.0, 2.1]).bevel(edges(axis: .Some(.Z)), 0.03).bevel("front", 0.008), label: "panel")
+    let latch = box_between([-0.09, 1.02, 1.975], [0.09, 1.06, 1.995]).bevel("all", 0.005)
+    part("tailgate", [gate_leaf, latch], material: paint, mass: 20.0, parent: "chassis", touches: ["chassis"], joint: hinge(RIGHT, point([0.0, 0.675, 1.985]), limits: [0.0, 90.0]), decals: [
+        lettering("RIDGE", spot([0.0, 0.87, 1.975], BACK), 0.13, color: roof_color.clone()),
+    ])
+
+    // Wheels.
+    let profile: Vec<[f64; 2]> = [[0.215, -W + 0.03], [0.235, -W + 0.008], [0.3, -W - 0.004], [0.355, -W + 0.004], [0.378, -W + 0.016], [TYRE, -W + 0.04]]
+    for i in 0u64..6u64 { let p = profile[5u64 - i]; profile.push([p[0], -p[1]]) }
+    let lug = box(0.075, 0.07, 0.024).turn(.Y, 12.0)
+    let tyre = revolve(polygon(profile), axis: .X, segments: 48)
+        .cut(tube(TYRE + 0.02, 0.036, 0.014, axis: .X).row(2, [0.07, 0.0, 0.0]).center_at([0.0, 0.0, 0.0]), label: "groove")
+        .cut(lug.center_at([W - 0.028, TYRE + 0.008, 0.0]).ring(24, axis: .X), label: "lug")
+        .cut(lug.center_at([-W + 0.028, TYRE + 0.008, 0.0]).ring(24, axis: .X).turn(.X, 7.5), label: "lug_in")
+    let hole = extrude(polygon([[-0.045, 0.1], [0.045, 0.1], [0.062, 0.175], [0.0, 0.188], [-0.062, 0.175]]).round(0.012), 0.2, axis: .X).ring(6, axis: .X)
+    let spokes = moved_x(cylinder(0.212, 0.03, axis: .X, segments: 48).bevel("top", 0.006).cut(hole, label: "window"), 0.06)
+    let hub = moved_x(union([cylinder(0.075, 0.05, axis: .X).bevel("top", 0.01), cylinder(0.042, 0.09, axis: .X).bevel("top", 0.012)]), 0.065)
+    let nut = extrude(ngon(6, 0.012), 0.03, axis: .X).center_at([0.094, 0.058, 0.0]).ring(6, axis: .X)
+    let rim = union([revolve(polygon([[0.21, -0.1], [0.226, -0.1], [0.226, 0.115], [0.205, 0.115], [0.198, 0.08], [0.21, 0.05]]), axis: .X, segments: 48), spokes, hub])
+    let wheel = [tyre.paint(rubber), union([rim, nut]).paint(alloy)]
+    for (hand, x) in [("right", 1.0f64), ("left", -1.0f64)] {
+        part("steer_$hand", upright(x, iron).shift([0.0, 0.0, FRONT_Z]), parent: "chassis", touches: ["chassis"], joint: hinge(UP, point([x * (TRACK - 0.08), TYRE, FRONT_Z]), limits: [-32.0, 32.0]))
+        let fitted = if x > 0.0 { union(wheel) } else { union([wheel[0].mirror(.X, both: false), wheel[1].mirror(.X, both: false)]) }
+        for (end, z, parent) in [("front", FRONT_Z, "steer_$hand"), ("rear", REAR_Z, "chassis".clone())] {
+            part("wheel_${end}_$hand", fitted.center_at([x * TRACK, TYRE, z]), parent: parent.clone(), touches: [parent.clone()], collider: .Hull, mass: WHEEL, joint: spin(RIGHT))
+        }
+    }
+
+    // Steering wheel: turns about its own tilted column.
+    let (tilt, column) = (28.0f64, [-0.36f64, 1.03f64, -0.22f64])
+    let helm = union([
+        torus(0.175, 0.015, axis: .Z),
+        box(0.33, 0.035, 0.014).bevel("all", 0.004), box(0.04, 0.17, 0.014).bevel("all", 0.004).shift([0.0, -0.085, 0.0]),
+        cylinder(0.05, 0.04, axis: .Z).bevel("all", 0.01), cylinder(0.02, 0.18, axis: .Z).shift([0.0, 0.0, -0.09]),
+    ])
+    let (s, c) = (std.f64.sin(tilt * std.f64.PI / 180.0), std.f64.cos(tilt * std.f64.PI / 180.0))
+    part("steering_wheel", helm.turn(.X, -tilt).shift(column).paint(trim), parent: "chassis", touches: ["chassis"], joint: hinge([0.0, s, c], point(column), limits: [-180.0, 180.0]))
+
+    if load {
+        let lid = box(1.0, 0.008, 1.0).cut(box(0.7, 0.1, 0.28)).center_at([0.0, 0.05, 0.0])
+        let case = box(0.72, 0.24, 0.3).bevel("vertical", 0.03, segments: 2).bevel("top", 0.02, segments: 2).cut(lid, label: "lid")
+        part("spare", union(wheel).turn(.Z, 90.0).center_at([0.0, 0.69 + W, 1.2]), parent: "chassis", touches: ["chassis"], mass: WHEEL)
+        part("case", union([case.paint(accent)]).center_at([0.0, 0.81, 1.74]), parent: "chassis", touches: ["chassis"])
+    }
+    let turns: Vec<Track> = []
+    for (name, far_out) in [("steering_wheel", 170.0f64), ("steer_left", 30.0f64), ("steer_right", 30.0f64)] {
+        turns.push(track(name, [key(0.0, 0.0, ease: .Smooth), key(1.0, far_out, ease: .Smooth), key(3.0, -far_out, ease: .Smooth), key(4.0, 0.0)]))
+    }
+    clip("steer", turns, seconds: 4.0, loops: true)
+    finish(detail: [detail("tailgate", 2.0)])
+    budget(triangles: 60000, size: [2.14, 1.96, 4.2])
+}
+"###
+
+priv const GUIDE_MODEL_EXAMPLE_RANGER: str = r###"// A small ranger with a hood and boots, rigged and waving. Drawn in a T-pose.
+fn both(shape: Shape) -> Shape needs { Recipe } { shape.mirror(.X) }
+
+// A fringe under the hood, in thick locks that fall to the side.
+fn lock(i: f64) -> Shape needs { Recipe } {
+    let x = -0.075 + i * 0.03
+    limb([[x * 0.8, 1.165, -0.075], [x, 1.142, -0.108], [x + 0.02, 1.1 + std.f64.abs(i - 2.0) * 0.004, -0.124]], [0.016, 0.0155, 0.005])
+}
+
+pub fn model() needs { Recipe } {
+    let w = param("build", 1.0, min: 0.85, max: 1.2, about: "how stout, 1 is average")
+    let skin = material("skin", .Skin, color: "#d39a76", surface: surface(.Skin, weight: 0.6))
+    let woven = surface(.Fabric, weight: 0.6, roughness: 0.6)
+    let tunic = material("tunic", .Fabric, color: "#3f6b52", surface: woven)
+    let hood = material("hood", .Fabric, color: "#8a3f2e", surface: woven)
+    let legs = material("trousers", .Fabric, color: "#4a4038", surface: woven)
+    let hide = material("leather", .Leather, color: "#5b3b26")
+    let brass = material("brass", .Brass)
+    let seeing = material("eyes", .Plain, iris: "#5a3a1e", surface: surface(.Eye, iris: 0.19, ior: 1.376))
+    let strands = material("hair", .Plain, color: "#6b3a1c", roughness: 0.5, surface: surface(.Hair, weight: 0.8, roughness: 0.35))
+
+    // Torso: chest over belly, with a flared skirt. One color each side of the belt.
+    let chest = ellipsoid(0.30 * w, 0.30, 0.23 * w).center_at([0.0, 0.76, 0.0])
+    let belly = ellipsoid(0.29 * w, 0.28, 0.25 * w).center_at([0.0, 0.62, -0.01])
+    let skirt = limb([[0.0, 0.62, 0.0], [0.0, 0.5, 0.0], [0.0, 0.36, 0.0]], [0.135 * w, 0.17 * w, 0.2 * w], flat: 0.85)
+    // Sleeves widen towards the cuff, so the bare wrist reads as thinner.
+    let sleeve = limb([[0.09, 0.84, 0.0], [0.22, 0.835, 0.005], [0.35, 0.83, 0.005], [0.43, 0.83, 0.0]], [0.062, 0.056, 0.05, 0.057])
+    let body = blend([chest, belly, skirt, both(sleeve)], 0.05).slice([0.0, 0.41, 0.0], UP).paint(tunic)
+
+    let leg = limb([[0.08, 0.50, 0.0], [0.085, 0.33, -0.008], [0.088, 0.14, 0.006]], [0.07, 0.064, 0.052])
+    let trousers = blend([both(leg), ellipsoid(0.22 * w, 0.15, 0.17 * w).center_at([0.0, 0.49, 0.0])], 0.03).paint(legs)
+
+    // Hands are mittens with a thumb. Real fingers would be too thin at this size.
+    let palm = limb([[0.40, 0.83, 0.0], [0.47, 0.83, 0.0], [0.545, 0.822, -0.002]], [0.034, 0.04, 0.03], flat: 0.75)
+    let thumb = limb([[0.47, 0.826, -0.02], [0.515, 0.818, -0.06]], [0.018, 0.014])
+    let hands = both(blend([palm, thumb], 0.02)).paint(skin)
+
+    let shaft = limb([[0.088, 0.24, 0.002], [0.09, 0.09, 0.008]], [0.074, 0.058])
+    let toe = ellipsoid(0.115, 0.10, 0.21).center_at([0.094, 0.045, -0.055])
+    let heel = ellipsoid(0.1, 0.085, 0.1).center_at([0.091, 0.042, 0.03])
+    let cuff = torus(0.066, 0.016).center_at([0.088, 0.235, 0.002])
+    let boots = both(blend([shaft, toe, heel, cuff], 0.03).slice([0.0, 0.0, 0.0], UP)).paint(hide)
+
+    let belt = tube(0.166 * w, 0.03, 0.045).bevel("all", 0.006).stretch([1.0, 1.0, 0.9]).center_at([0.0, 0.565, -0.004]).paint(hide)
+    let buckle = box(0.06, 0.055, 0.02).bevel("all", 0.006).center_at([0.0, 0.565, -0.151 * w]).paint(brass)
+
+    // Head: a big skull, a soft jaw and a hood that opens around the face.
+    let skull = ellipsoid(0.25, 0.26, 0.25).center_at([0.0, 1.07, 0.0])
+    let jaw = ellipsoid(0.18, 0.13, 0.17).center_at([0.0, 0.985, -0.035])
+    let nose = ellipsoid(0.04, 0.036, 0.05).center_at([0.0, 1.03, -0.132])
+    let neck = limb([[0.0, 0.85, 0.0], [0.0, 0.98, 0.0]], [0.055, 0.052])
+    let face = blend([skull, jaw, nose, neck], 0.025).paint(skin)
+    let cowl = blend([
+        ellipsoid(0.32, 0.33, 0.32).center_at([0.0, 1.085, 0.022]),
+        limb([[0.0, 1.17, 0.06], [0.0, 1.18, 0.17], [0.0, 1.12, 0.25]], [0.09, 0.055, 0.022]),
+        ellipsoid(0.29, 0.13, 0.26).center_at([0.0, 0.895, 0.01]),
+    ], 0.05, minus: [ellipsoid(0.225, 0.25, 0.3).center_at([0.0, 1.04, -0.14])]).paint(hood)
+    // Balls deep in the face. Only the front of each shows, so the eyes do not bulge.
+    let eyes = both(ellipsoid(0.032, 0.046, 0.036).center_at([0.046, 1.062, -0.103])).paint(seeing)
+    let locks: Vec<Shape> = []
+    for i in 0..6 { locks.push(lock(i.to_f64())) }
+    let fringe = blend(locks, 0.006).paint(strands)
+
+    part("body", [body, trousers])
+    part("hands", hands, touches: ["body"])
+    part("boots", boots, touches: ["body"])
+    part("belt", [belt, buckle], touches: ["body"])
+    part("face", [face, eyes, fringe], touches: ["body"])
+    part("cowl", cowl, touches: ["body", "face"])
+
+    // `mirror` makes a right and a left bone of each.
+    rig([
+        bone("hips", [0.0, 0.6, 0.0], head: [0.0, 0.5, 0.0]),
+        bone("spine", [0.0, 0.84, 0.0], parent: "hips"),
+        bone("head", [0.0, 1.18, 0.0], parent: "spine", head: [0.0, 0.93, 0.01]),
+        bone("arm", [0.27, 0.833, 0.005], parent: "spine", head: [0.115, 0.84, 0.0], mirror: true),
+        bone("forearm", [0.43, 0.83, 0.0], parent: "arm"),
+        bone("hand", [0.55, 0.822, 0.0], parent: "forearm"),
+        bone("thigh", [0.085, 0.31, -0.008], parent: "hips", head: [0.08, 0.49, 0.0], mirror: true),
+        bone("shin", [0.09, 0.09, 0.008], parent: "thigh"),
+        bone("foot", [0.094, 0.04, -0.13], parent: "shin"),
+    ])
+    clip("wave", [
+        track("arm_left", [pose(0.0, rotate: [0.0, 0.0, 62.0])]),
+        track("arm_right", [pose(0.0, rotate: [0.0, 0.0, 25.0])]),
+        track("forearm_right", [pose(0.0, rotate: [0.0, 0.0, 40.0], ease: .Smooth), pose(0.8, rotate: [0.0, 0.0, 85.0], ease: .Smooth), pose(1.6, rotate: [0.0, 0.0, 40.0])]),
+        track("head", [pose(0.0, rotate: [0.0, -8.0, 4.0], ease: .Smooth), pose(0.8, rotate: [0.0, -8.0, -4.0], ease: .Smooth), pose(1.6, rotate: [0.0, -8.0, 4.0])]),
+    ], seconds: 1.6, loops: true)
+    budget(triangles: 60000, materials: 8, size: [1.15, 1.26, 0.45])
+}
+"###

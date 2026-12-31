@@ -1,0 +1,725 @@
+/// Chunk 1/2 of `packages/recipe/src/stock.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe_modeler
+
+priv const STOCK_SOURCE_PART_0: str = r##"// library {"id":"stock","type":"Stock","version":"1.0.0","author":"PsychoEngine","license":"MIT","about":"Everyday fittings with real sizes: fasteners, hinges, handles, wheels, feet, pipes, a chain, a drawer, a door and a window"}
+
+@derive(Copy)
+pub struct Stock {}
+
+priv fn stock_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn stock_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// Close a sequence of [radius, height] samples on the axis of revolution.
+priv fn stock_turned(points: Vec<[f64; 2]>, segments: u32) -> Shape needs { Recipe } {
+    let profile = Vec.new<[f64; 2]>()
+    profile.push([0.0f64, points[0][1]])
+    for point in points { profile.push(point) }
+    profile.push([0.0f64, points[points.len()-1][1]])
+    revolve(polygon(profile), segments: segments)
+}
+
+/// Uniform Catmull-Rom interpolation of a turned profile.
+priv fn stock_smooth(points: Vec<[f64; 2]>, n: u64 = 4) -> Vec<[f64; 2]> {
+    let profile = Vec.new<[f64; 2]>()
+    for i in 0..points.len() {
+        if i + 1 == points.len() { profile.push(points[i]); break }
+        let a = points[if i == 0 { 0 } else { i-1 }]
+        let b = points[i]
+        let c = points[i+1]
+        let d = points[std.num.min(i+2, points.len()-1)]
+        for k in 0..n {
+            let t = k.to_f64() / n.to_f64()
+            let p = [0.0f64, 0.0]
+            for j in 0..2 {
+                p[j] = b[j] + 0.5*t*(c[j]-a[j] + t*(2.0*a[j]-5.0*b[j]+4.0*c[j]-d[j] + t*(3.0*(b[j]-c[j])+d[j]-a[j])))
+            }
+            profile.push(p)
+        }
+    }
+    profile
+}
+
+priv fn stock_drill(r: f64, deep: f64) -> Shape needs { Recipe } {
+    cylinder(r, deep, segments: 20)
+}
+
+
+/// A flanged pipe terminates at y=0 with its body below the flange.
+priv fn stock_flange(r: f64, metal: Material) -> Shape needs { Recipe } {
+    let thick = r*0.26
+    let plate = cylinder(r*1.75, thick, segments: 48).bevel("top bottom", r*0.035).shift([0.0f64, -thick/2.0, 0.0])
+    let collar = cylinder(r*1.22, r*0.4, top: r*1.02, segments: 48).turn(.X, 180.0).shift([0.0f64, -thick-r*0.18, 0.0])
+    let size = r*0.17
+    let head = extrude(ngon(6, size), size*0.7).bevel("bottom", size*0.1).shift([0.0f64, -thick-size*0.33, -r*1.48]).ring(8)
+    union([union([plate, collar]).paint(metal), head.paint(metal)])
+}
+
+priv fn stock_pipe_ok(r: f64, wall: f64) -> bool needs { Recipe } {
+    fitting(wall < r*0.6, "A wall of $wall is too thick for a pipe of radius $r. Lower wall.")
+}
+
+priv fn stock_tidy(n: f64) -> f64 { std.f64.floor(n*10000.0+0.5) / 10000.0 }
+
+
+priv fn stock_surround(w: f64, h: f64, d: f64, t: f64, sill: bool) -> Shape needs { Recipe } {
+    let posts = box(t, h, d).shift([w/2.0-t/2.0, h/2.0, 0.0]).mirror(.X)
+    let head = box(w-t, t, d).shift([0.0f64, h-t/2.0, 0.0])
+    let list: Vec<Shape> = [posts, head]
+    if sill { list.push(box(w-t, t, d).shift([0.0f64, t/2.0, 0.0])) }
+    union(list)
+}
+
+// entry {"name":"bolt","about":"Bolt or machine screw standing upright, head up. Its mark `seat` is the underside of the head.","tags":["fastener","screw","hex"],"params":{"size":{"about":"thread diameter","max":0.1,"min":0.002,"type":"number","value":0.008},"length":{"about":"shank below the head, 0 for the head alone","max":1,"min":0,"type":"number","value":0.03},"head":{"options":["hex","round","socket"],"type":"text","value":"hex"},"washer":{"about":"with a flat washer","type":"boolean","value":false},"metal":{"about":"metal","type":"material","value":"steel"}}}
+pub struct StockBolt {
+    size: f64 = 0.008
+    length: f64 = 0.03
+    head: str = "hex"
+    washer: bool = false
+    metal: Material = Material {}
+}
+
+pub fn Stock.bolt(_stock: Stock, o: StockBolt = StockBolt {}) -> Shape needs { Recipe } {
+    if !fitting(o.size >= 0.002 && o.size <= 0.1, "stock.bolt: size must be between 0.002 and 0.1.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.length >= 0.0 && o.length <= 1.0, "stock.bolt: length must be between 0.0 and 1.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.head == "hex" || o.head == "round" || o.head == "socket", "stock.bolt: head must be one of hex, round, socket.") { return box(1.0, 1.0, 1.0) }
+    let size = o.size
+    let length = o.length
+    let head = o.head
+    let washer = o.washer
+    let metal = library_material(o.metal, "stock", "steel")
+    let r = size / 2.0
+    let lift = if washer { size * 0.16 } else { 0.0 }
+    let top = if head == "hex" {
+        let edge = stock_turned([[size*0.98, -size*0.33], [size*0.98, size*0.17], [size*0.8, size*0.33]], 36)
+        extrude(ngon(6, size*0.98), size*0.66).intersect(edge).bevel("bottom", size*0.03)
+    } else if head == "round" {
+        let profile = Vec.new<[f64; 2]>()
+        profile.push([size*0.9, -size*0.3])
+        for p in stock_smooth([[size*0.9, -size*0.18], [size*0.78, size*0.08], [size*0.5, size*0.24], [size*0.12, size*0.3]]) {
+            profile.push(p)
+        }
+        let cross = box(size*0.95, size*0.7, size*0.2).add(box(size*0.2, size*0.7, size*0.95))
+        stock_turned(profile, 32).cut(cross.shift([0.0f64, size*0.4, 0.0]), label: "drive")
+    } else {
+        let socket = extrude(ngon(6, size*0.44), size).shift([0.0f64, size*0.55, 0.0])
+        cylinder(size*0.75, size, segments: 32).bevel("top", size*0.08).cut(socket, label: "drive")
+    }
+    let half = if head == "hex" { 0.33 } else if head == "round" { 0.3 } else { 0.5 }
+    let list = Vec.new<Shape>()
+    list.push(top.shift([0.0f64, lift + size*half, 0.0]))
+    if washer {
+        list.push(tube(size*1.15, size*0.65, lift, segments: 36).bevel("top", size*0.03).shift([0.0f64, lift/2.0, 0.0]))
+    }
+    if length > 0.0 {
+        list.push(cylinder(r, length+lift+size*0.2, segments: 24).bevel("bottom", r*0.3).shift([0.0f64, (lift+size*0.2-length)/2.0, 0.0]))
+    }
+    union(list).paint(metal).mark("seat", [0.0f64, 0.0, 0.0], DOWN)
+}
+// end
+
+// entry {"name":"nut","about":"Hex nut around the y axis, with an optional nylon ring on top","tags":["fastener","hex"],"params":{"size":{"about":"diameter of the bolt it fits","max":0.1,"min":0.002,"type":"number","value":0.008},"lock":{"about":"locking nut with a collar","type":"boolean","value":false},"metal":{"about":"metal","type":"material","value":"steel"}}}
+pub struct StockNut {
+    size: f64 = 0.008
+    lock: bool = false
+    metal: Material = Material {}
+}
+
+pub fn Stock.nut(_stock: Stock, o: StockNut = StockNut {}) -> Shape needs { Recipe } {
+    if !fitting(o.size >= 0.002 && o.size <= 0.1, "stock.nut: size must be between 0.002 and 0.1.") { return box(1.0, 1.0, 1.0) }
+    let size = o.size
+    let lock = o.lock
+    let metal = library_material(o.metal, "stock", "steel")
+    let high = size * 0.8
+    let round = stock_turned([[size*0.8, -high/2.0], [size*0.98, -high*0.3], [size*0.98, high*0.3], [size*0.8, high/2.0]], 36)
+    let nut = extrude(ngon(6, size*0.98), high).intersect(round)
+    if lock {
+        nut = nut.add(cylinder(size*0.72, size*0.3, segments: 32).bevel("top", size*0.08).on(nut, gap: -size*0.02))
+    }
+    nut.cut(cylinder(size*0.5, size*4.0, segments: 32), label: "bore")
+        .bevel(edges(between: ["bottom", "bore"]), size*0.05).paint(metal)
+}
+// end
+
+// entry {"name":"screw","about":"Countersunk screw standing upright. The flat top of its head is at y 0, so it sits flush in a surface.","tags":["fastener","wood screw"],"params":{"size":{"about":"shank diameter","max":0.03,"min":0.0015,"type":"number","value":0.004},"length":{"max":0.3,"min":0.004,"type":"number","value":0.03},"drive":{"options":["cross","slot"],"type":"text","value":"cross"},"metal":{"about":"metal","type":"material","value":"steel"}}}
+pub struct StockScrew {
+    size: f64 = 0.004
+    length: f64 = 0.03
+    drive: str = "cross"
+    metal: Material = Material {}
+}
+
+pub fn Stock.screw(_stock: Stock, o: StockScrew = StockScrew {}) -> Shape needs { Recipe } {
+    if !fitting(o.size >= 0.0015 && o.size <= 0.03, "stock.screw: size must be between 0.0015 and 0.03.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.length >= 0.004 && o.length <= 0.3, "stock.screw: length must be between 0.004 and 0.3.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.drive == "cross" || o.drive == "slot", "stock.screw: drive must be one of cross, slot.") { return box(1.0, 1.0, 1.0) }
+    let size = o.size
+    let length = o.length
+    let drive = o.drive
+    let metal = library_material(o.metal, "stock", "steel")
+    if !fitting(length > size*1.5, "A screw of size $size needs a length above ${size*1.5}.") { return box(1.0, 1.0, 1.0) }
+    let r = size / 2.0
+    let body = stock_turned([[r*0.12, -length], [r*0.8, -length+size*1.6], [r, -length+size*2.1], [r, -size*0.6], [size, -size*0.08], [size, 0.0]], 28)
+    let bar = box(size*1.3, size, size*0.24)
+    let recess = if drive == "cross" { union([bar, bar.turn(.Y, 90.0)]) } else { box(size*3.0, size, size*0.26) }
+    let at = if drive == "cross" { 0.12 } else { 0.2 }
+    body.cut(recess.shift([0.0f64, size*at, 0.0]), label: "drive").paint(metal)
+}
+// end
+
+// entry {"name":"rivet","about":"Rivet head on a short shank. Use `gap` to sink the shank, or place it by its mark `seat`.","tags":["fastener"],"params":{"size":{"about":"diameter of the head","max":0.1,"min":0.002,"type":"number","value":0.012},"length":{"about":"shank below the head","max":0.2,"min":0.001,"type":"number","value":0.004},"metal":{"about":"metal","type":"material","value":"steel"}}}
+pub struct StockRivet {
+    size: f64 = 0.012
+    length: f64 = 0.004
+    metal: Material = Material {}
+}
+
+pub fn Stock.rivet(_stock: Stock, o: StockRivet = StockRivet {}) -> Shape needs { Recipe } {
+    if !fitting(o.size >= 0.002 && o.size <= 0.1, "stock.rivet: size must be between 0.002 and 0.1.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.length >= 0.001 && o.length <= 0.2, "stock.rivet: length must be between 0.001 and 0.2.") { return box(1.0, 1.0, 1.0) }
+    let size = o.size
+    let length = o.length
+    let metal = library_material(o.metal, "stock", "steel")
+    let r = size / 2.0
+    let dome = stock_turned(stock_smooth([[r, 0.0], [r*0.94, r*0.3], [r*0.74, r*0.58], [r*0.42, r*0.76], [r*0.08, r*0.82]], 2), 24)
+    let shank = cylinder(r*0.55, length+r*0.2, segments: 24).shift([0.0f64, (r*0.2-length)/2.0, 0.0])
+    dome.add(shank).paint(metal).mark("seat", [0.0f64, 0.0, 0.0], DOWN)
+}
+// end
+
+// entry {"name":"bracket","about":"Angle bracket with a gusset. One plate lies on the ground, the other stands at the back (+Z).","tags":["support","shelf","angle"],"params":{"width":{"max":1,"min":0.01,"type":"number","value":0.04},"height":{"max":1,"min":0.02,"type":"number","value":0.08},"depth":{"max":1,"min":0.02,"type":"number","value":0.08},"thickness":{"max":0.05,"min":0.001,"type":"number","value":0.004},"holes":{"about":"screw holes in each plate","max":6,"min":0,"type":"number","value":2,"whole":true},"metal":{"about":"metal","type":"material","value":"steel"}}}
+pub struct StockBracket {
+    width: f64 = 0.04
+    height: f64 = 0.08
+    depth: f64 = 0.08
+    thickness: f64 = 0.004
+    holes: u32 = 2
+    metal: Material = Material {}
+}
+
+pub fn Stock.bracket(_stock: Stock, o: StockBracket = StockBracket {}) -> Shape needs { Recipe } {
+    if !fitting(o.width >= 0.01 && o.width <= 1.0, "stock.bracket: width must be between 0.01 and 1.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.height >= 0.02 && o.height <= 1.0, "stock.bracket: height must be between 0.02 and 1.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.depth >= 0.02 && o.depth <= 1.0, "stock.bracket: depth must be between 0.02 and 1.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.thickness >= 0.001 && o.thickness <= 0.05, "stock.bracket: thickness must be between 0.001 and 0.05.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.holes >= 0 && o.holes <= 6, "stock.bracket: holes must be between 0 and 6.") { return box(1.0, 1.0, 1.0) }
+    let width = o.width
+    let height = o.height
+    let depth = o.depth
+    let t = o.thickness
+    let holes = o.holes.to_u64()
+    let metal = library_material(o.metal, "stock", "steel")
+    let small = stock_min(width, stock_min(height, depth))
+    if !fitting(t*5.0 < small, "The plates are too thick for this bracket. Lower thickness.") { return box(1.0, 1.0, 1.0) }
+    let b = small * 0.2
+    let plate = box(width, t, depth).bevel(edges(axis: .Some(.Y), max: [9.0, 9.0, 0.0]), b).shift([0.0f64, t/2.0, 0.0])
+    let back = box(width, height, t).bevel(edges(axis: .Some(.Z), min: [-9.0, 0.0, -9.0]), b).shift([0.0f64, height/2.0, depth/2.0-t/2.0])
+    let rib = extrude(polygon([[depth/2.0-t*0.5, t*0.5], [depth/2.0-t*0.5, height*0.62], [-depth*0.12, t*0.5]]), t, axis: .X)
+    let r = stock_min(width*0.1, depth*0.05)
+    let side = width/2.0 - stock_max(r*2.2, width*0.24)
+    let all = union([plate, back, rib])
+    for i in 0..holes {
+        let at = (i.to_f64()+0.75) / (holes.to_f64()+0.25)
+        let x = if i%2 == 1 { side } else { -side }
+        let front = stock_drill(r, t*4.0).shift([x, 0.0, depth/2.0-t-at*(depth-t)*0.92])
+        let rear = cylinder(r, t*4.0, axis: .Z, segments: 20).shift([-x, t+at*(height-t)*0.92, depth/2.0])
+        all = all.cut([front, rear], label: "hole$i")
+    }
+    all.paint(metal)
+}
+// end
+
+// entry {"name":"hinge","about":"Butt hinge that opens. It stands upright with its pin on the y axis, the fixed leaf at -X and the moving one at +X. Its flat back (+Z) goes against the wall, and it opens to the front.","tags":["door","moving"],"params":{"height":{"max":0.6,"min":0.015,"type":"number","value":0.08},"width":{"about":"of both leaves, laid open","max":0.5,"min":0.01,"type":"number","value":0.06},"thickness":{"max":0.02,"min":0.0005,"type":"number","value":0.002},"knuckles":{"max":9,"min":3,"type":"number","value":5,"whole":true},"holes":{"about":"screw holes in each leaf","max":6,"min":0,"type":"number","value":3,"whole":true},"opens":{"about":"degrees","max":270,"min":10,"type":"number","value":180},"metal":{"about":"metal","type":"material","value":"brass"}}}
+pub struct StockHinge {
+    height: f64 = 0.08
+    width: f64 = 0.06
+    thickness: f64 = 0.002
+    knuckles: u32 = 5
+    holes: u32 = 3
+    opens: f64 = 180.0
+    metal: Material = Material {}
+}
+
+pub fn Stock.hinge(_stock: Stock, o: StockHinge = StockHinge {}) -> Shape needs { Recipe } {
+    if !fitting(o.height >= 0.015 && o.height <= 0.6, "stock.hinge: height must be between 0.015 and 0.6.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.width >= 0.01 && o.width <= 0.5, "stock.hinge: width must be between 0.01 and 0.5.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.thickness >= 0.0005 && o.thickness <= 0.02, "stock.hinge: thickness must be between 0.0005 and 0.02.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.knuckles >= 3 && o.knuckles <= 9, "stock.hinge: knuckles must be between 3 and 9.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.holes >= 0 && o.holes <= 6, "stock.hinge: holes must be between 0 and 6.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.opens >= 10.0 && o.opens <= 270.0, "stock.hinge: opens must be between 10.0 and 270.0.") { return box(1.0, 1.0, 1.0) }
+    let height = o.height
+    let width = o.width
+    let t = o.thickness
+    let knuckles = o.knuckles.to_u64()
+    let holes = o.holes.to_u64()
+    let opens = o.opens
+    let metal = library_material(o.metal, "stock", "brass")
+    let r = t*1.7
+    if !fitting(r*4.0 < width, "The leaves are too narrow for this thickness. Raise width.") { return box(1.0, 1.0, 1.0) }
+    let gap = stock_min(0.0004, height*0.004)
+    let step = height/knuckles.to_f64()
+    let reach = width/2.0 - r*0.5
+    let leaves = Vec.new<Shape>()
+    for first in 0u64..2u64 {
+        let side = if first == 0 { -1.0 } else { 1.0 }
+        let outer = if side > 0.0 { edges(axis: .Some(.Z), min: [0.0f64, -9.0, -9.0]) }
+            else { edges(axis: .Some(.Z), max: [0.0f64, 9.0, 9.0]) }
+        let plate = box(reach, height, t).bevel(outer, stock_min(reach, height)*0.12)
+            .shift([side*(width/2.0-reach/2.0), 0.0, r-t/2.0])
+        let teeth = Vec.new<Shape>()
+        let rolls = Vec.new<Shape>()
+        for i in 0..knuckles {
+            let y = (i.to_f64()+0.5)*step-height/2.0
+            if i%2 != first { teeth.push(box(r*2.6, step+gap, r*4.0).shift([side*r*0.1, y, 0.0])) }
+            else { rolls.push(cylinder(r, step-gap*2.0, segments: 24).bevel("top bottom", t*0.15).shift([0.0f64, y, 0.0])) }
+        }
+        let out = plate.cut(teeth, label: "notch").add(rolls)
+        if first == 1 { out = out.cut(cylinder(t*0.8, height*2.0, segments: 20), label: "eye") }
+        if holes > 0 {
+            let hr = stock_min(reach*0.13, height/(holes.to_f64()+1.0)*0.3)
+            let drills = Vec.new<Shape>()
+            let sinks = Vec.new<Shape>()
+            for i in 0..holes {
+                let offset = if i%2 == 1 { 0.42 } else { 0.66 }
+                let x = side*(r+(reach-r)*offset)
+                let y = ((i.to_f64()+0.5)/holes.to_f64()-0.5)*height*0.92
+                drills.push(cylinder(hr, t*6.0, axis: .Z, segments: 20).shift([x, y, r]))
+                sinks.push(cylinder(hr*1.9, t*0.8, axis: .Z, top: hr*0.9, segments: 20).shift([x, y, r-t*0.62]))
+            }
+            out = out.cut(drills, label: "hole").cut(sinks, label: "sink")
+        }
+        leaves.push(out.paint(metal))
+    }
+    let pin = cylinder(t*0.7, height, segments: 20).paint(metal)
+    let caps = sphere(r*0.75, segments: 20).stretch([1.0, 0.6, 1.0]).shift([0.0f64, height/2.0, 0.0]).mirror(.Y).paint(metal)
+    let still = union([leaves[0], pin, caps])
+    let joint = hinge(UP, point([0.0f64, 0.0, 0.0]), limits: [0.0f64, opens])
+    assembly(still, [piece("leaf", leaves[1], touches: ["base"], joint: joint)])
+}
+// end
+
+// entry {"name":"handle","about":"Pull handle for a door, drawer or case. It is `width` wide, stands out to the front and has its feet at the back.","tags":["grip","pull","drawer","door"],"params":{"width":{"about":"between the feet's centres","max":1.5,"min":0.03,"type":"number","value":0.14},"reach":{"about":"how far it stands out","max":0.3,"min":0.01,"type":"number","value":0.035},"thickness":{"max":0.08,"min":0.002,"type":"number","value":0.01},"style":{"options":["bar","bow","flat"],"type":"text","value":"bar"},"metal":{"about":"metal","type":"material","value":"steel"}}}
+pub struct StockHandle {
+    width: f64 = 0.14
+    reach: f64 = 0.035
+    thickness: f64 = 0.01
+    style: str = "bar"
+    metal: Material = Material {}
+}
+
+pub fn Stock.handle(_stock: Stock, o: StockHandle = StockHandle {}) -> Shape needs { Recipe } {
+    if !fitting(o.width >= 0.03 && o.width <= 1.5, "stock.handle: width must be between 0.03 and 1.5.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.reach >= 0.01 && o.reach <= 0.3, "stock.handle: reach must be between 0.01 and 0.3.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.thickness >= 0.002 && o.thickness <= 0.08, "stock.handle: thickness must be between 0.002 and 0.08.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.style == "bar" || o.style == "bow" || o.style == "flat", "stock.handle: style must be one of bar, bow, flat.") { return box(1.0, 1.0, 1.0) }
+    let width = o.width
+    let reach = o.reach
+    let t = o.thickness
+    let style = o.style
+    let metal = library_material(o.metal, "stock", "steel")
+    if !fitting(t*2.0 < reach && t*3.0 < width, "The handle is too thick to hold. Lower thickness, or raise reach and width.") { return box(1.0, 1.0, 1.0) }
+    let foot = cylinder(t*0.95, t*0.35, axis: .Z, segments: 28).bevel("bottom", t*0.1).shift([width/2.0, 0.0, -t*0.175]).mirror(.X)
+    let out = -reach+t/2.0
+    if style == "bar" {
+        let rod = cylinder(t/2.0, width+t*3.0, axis: .X, segments: 28).bevel("top bottom", t*0.1).shift([0.0f64, 0.0, out])
+        let post = cylinder(t*0.38, reach-t*0.6, axis: .Z, segments: 24).shift([width/2.0, 0.0, -(reach-t*0.6)/2.0]).mirror(.X)
+        return union([rod, post, foot]).paint(metal)
+    }
+    if style == "bow" {
+        let bend = stock_min(reach-t*0.8, width*0.4)*0.9
+        let path = line([[-width/2.0, 0.0, -t*0.1], [-width/2.0, 0.0, out], [width/2.0, 0.0, out], [width/2.0, 0.0, -t*0.1]], round: bend)
+        return union([sweep(circle(t/2.0), path, segments: 10), foot]).paint(metal)
+    }
+    let strap = box(width+t*1.8, t*1.8, t*0.6).shift([0.0f64, 0.0, -reach+t*0.3])
+    let legs = box(t*0.8, t*1.8, reach-t*0.3).shift([width/2.0+t*0.5, 0.0, -(reach-t*0.3)/2.0]).mirror(.X)
+    union([strap, legs]).bevel("convex", t*0.12).paint(metal)
+}
+// end
+
+// entry {"name":"lever","about":"Door lever on a round rose. The lever turns down. It stands out to the front, and its rose is at the back.","tags":["door","handle","moving"],"params":{"length":{"max":0.3,"min":0.04,"type":"number","value":0.12},"points":{"about":"side the lever points to","options":["left","right"],"type":"text","value":"left"},"rose":{"about":"radius of the plate","max":0.08,"min":0.015,"type":"number","value":0.026},"metal":{"about":"metal","type":"material","value":"stainless"}}}
+pub struct StockLever {
+    length: f64 = 0.12
+    points: str = "left"
+    rose: f64 = 0.026
+    metal: Material = Material {}
+}
+
+pub fn Stock.lever(_stock: Stock, o: StockLever = StockLever {}) -> Shape needs { Recipe } {
+    if !fitting(o.length >= 0.04 && o.length <= 0.3, "stock.lever: length must be between 0.04 and 0.3.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.points == "left" || o.points == "right", "stock.lever: points must be one of left, right.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.rose >= 0.015 && o.rose <= 0.08, "stock.lever: rose must be between 0.015 and 0.08.") { return box(1.0, 1.0, 1.0) }
+    let length = o.length
+    let points = o.points
+    let rose = o.rose
+    let metal = library_material(o.metal, "stock", "stainless")
+    let side = if points == "left" { -1.0 } else { 1.0 }
+    let r = stock_min(0.0095, rose*0.36)
+    let plate = stock_turned([[rose, 0.0], [rose, rose*0.16], [rose*0.9, rose*0.28], [rose*0.5, rose*0.32], [r*1.35, rose*0.36], [r*1.35, rose*0.62]], 40).turn(.X, -90.0)
+    let out = rose*0.62+0.024
+    let path = line([[0.0f64, 0.0, -rose*0.4], [0.0f64, 0.0, -out], [side*length, 0.0, -out]], round: r*1.2)
+    let arm = sweep(ellipse(r*0.7, r, segments: 28), path, segments: 10)
+    let tip = sphere(r, segments: 24).stretch([0.5, 1.0, 0.7]).shift([side*length, 0.0, -out])
+    let lever = union([arm, tip]).paint(metal)
+    let limits: [f64; 2] = if side < 0.0 { [0.0f64, 45.0] } else { [-45.0, 0.0] }
+    let joint = hinge(BACK, point([0.0f64, 0.0, 0.0]), limits: limits)
+    assembly(plate.paint(metal), [piece("arm", lever, touches: ["base"], joint: joint)])
+}
+// end
+
+// entry {"name":"knob","about":"Round knob for a door or drawer. It stands out to the front with its rose at the back.","tags":["door","drawer","grip"],"params":{"radius":{"max":0.08,"min":0.004,"type":"number","value":0.016},"reach":{"about":"how far it stands out","max":0.15,"min":0.006,"type":"number","value":0.028},"metal":{"about":"material","type":"material","value":"brass"}}}
+pub struct StockKnob {
+    radius: f64 = 0.016
+    reach: f64 = 0.028
+    metal: Material = Material {}
+}
+
+pub fn Stock.knob(_stock: Stock, o: StockKnob = StockKnob {}) -> Shape needs { Recipe } {
+    if !fitting(o.radius >= 0.004 && o.radius <= 0.08, "stock.knob: radius must be between 0.004 and 0.08.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.reach >= 0.006 && o.reach <= 0.15, "stock.knob: reach must be between 0.006 and 0.15.") { return box(1.0, 1.0, 1.0) }
+    let radius = o.radius
+    let reach = o.reach
+    let metal = library_material(o.metal, "stock", "brass")
+    let r = radius
+    let h = reach
+    let shape = Vec.new<[f64; 2]>()
+    shape.push([r*0.72, 0.0])
+    shape.push([r*0.72, h*0.06])
+    for p in stock_smooth([[r*0.6, h*0.11], [r*0.38, h*0.17], [r*0.33, h*0.3], [r*0.44, h*0.42], [r*0.8, h*0.53], [r*0.97, h*0.63], [r, h*0.72], [r*0.95, h*0.83], [r*0.78, h*0.93], [r*0.45, h*0.985], [r*0.1, h]], 2) {
+        shape.push(p)
+    }
+    stock_turned(shape, 36).turn(.X, -90.0).paint(metal)
+}
+// end
+
+// entry {"name":"dial","about":"Control knob that turns, with grips and a pointer. It stands upright on a surface. Turn it with `facing(\"front\", \"top\")` for a panel.","tags":["control","volume","moving","electronics"],"params":{"radius":{"max":0.1,"min":0.004,"type":"number","value":0.012},"height":{"max":0.1,"min":0.004,"type":"number","value":0.014},"grips":{"about":"grooves around the side","max":48,"min":0,"type":"number","value":24,"whole":true},"turns":{"about":"degrees from end to end","max":340,"min":30,"type":"number","value":270},"body":{"type":"material","value":"plastic"},"mark":{"about":"pointer and base ring","type":"material","value":"aluminium"}}}
+pub struct StockDial {
+    radius: f64 = 0.012
+    height: f64 = 0.014
+    grips: u32 = 24
+    turns: f64 = 270.0
+    body: Material = Material {}
+    mark: Material = Material {}
+}
+
+pub fn Stock.dial(_stock: Stock, o: StockDial = StockDial {}) -> Shape needs { Recipe } {
+    if !fitting(o.radius >= 0.004 && o.radius <= 0.1, "stock.dial: radius must be between 0.004 and 0.1.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.height >= 0.004 && o.height <= 0.1, "stock.dial: height must be between 0.004 and 0.1.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.grips >= 0 && o.grips <= 48, "stock.dial: grips must be between 0 and 48.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.turns >= 30.0 && o.turns <= 340.0, "stock.dial: turns must be between 30.0 and 340.0.") { return box(1.0, 1.0, 1.0) }
+    let radius = o.radius
+    let height = o.height
+    let grips = o.grips.to_u64()
+    let turns = o.turns
+    let body = library_material(o.body, "stock", "plastic")
+    let mark = library_material(o.mark, "stock", "aluminium")
+    let r = radius
+    let h = height
+    let base = tube(r*1.12, r*0.4, h*0.08, segments: 48).shift([0.0f64, h*0.04, 0.0]).bevel("top", h*0.02).paint(mark)
+    let cap = cylinder(r, h*0.91, top: r*0.9, segments: 48).shift([0.0f64, h*0.545, 0.0])
+    if grips > 0 {
+        let grooves = cylinder(r*stock_min(0.06, 2.0/grips.to_f64()), h*0.62, segments: 8).shift([0.0f64, h*0.4, -r]).ring(grips.to_u32())
+        cap = cap.cut(grooves, label: "grip")
+    }
+    cap = cap.bevel("top", r*0.08, segments: 3, curve: 1.0, fit: 0.25)
+    let line = box(r*0.1, h*0.1, r*0.6).shift([0.0f64, h*0.97, -r*0.52]).paint(mark)
+    let joint = hinge(UP, point([0.0f64, 0.0, 0.0]), limits: [-turns/2.0, turns/2.0])
+    assembly(base, [piece("cap", union([cap.paint(body), line]), touches: ["base"], joint: joint)])
+}
+// end
+
+// entry {"name":"wheel","about":"Wheel with a tire, turning about the x axis. Give it a joint: `spin({ axis: \"x\" })`.","tags":["vehicle","cart","round"],"params":{"radius":{"max":3,"min":0.02,"type":"number","value":0.3},"width":{"max":1.5,"min":0.005,"type":"number","value":0.1},"spokes":{"about":"0 for a plain disc","max":24,"min":0,"type":"number","value":6,"whole":true},"tread":{"about":"grooves across the tire","type":"boolean","value":true},"tire":{"type":"material","value":"rubber"},"rim":{"type":"material","value":"aluminium"}}}
+pub struct StockWheel {
+    radius: f64 = 0.3
+    width: f64 = 0.1
+    spokes: u32 = 6
+    tread: bool = true
+    tire: Material = Material {}
+    rim: Material = Material {}
+}
+
+pub fn Stock.wheel(_stock: Stock, o: StockWheel = StockWheel {}) -> Shape needs { Recipe } {
+    if !fitting(o.radius >= 0.02 && o.radius <= 3.0, "stock.wheel: radius must be between 0.02 and 3.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.width >= 0.005 && o.width <= 1.5, "stock.wheel: width must be between 0.005 and 1.5.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.spokes >= 0 && o.spokes <= 24, "stock.wheel: spokes must be between 0 and 24.") { return box(1.0, 1.0, 1.0) }
+    let radius = o.radius
+    let width = o.width
+    let spokes = o.spokes.to_u64()
+    let tread = o.tread
+    let tire = library_material(o.tire, "stock", "rubber")
+    let rim = library_material(o.rim, "stock", "aluminium")
+    let r = radius
+    let w = width
+    let edge = stock_min(w*0.22, r*0.09)
+    let inner = r*0.7
+    let ring = revolve(polygon([[inner, -w*0.44], [r-edge, -w/2.0], [r-edge*0.3, -w*0.4], [r, -w*0.25],
+        [r, w*0.25], [r-edge*0.3, w*0.4], [r-edge, w/2.0], [inner, w*0.44]]), axis: .X, segments: 64)
+    if tread {
+        let count = stock_max(12.0, stock_min(40.0, std.f64.floor(r*3.141592653589793*2.0/(w*0.35)+0.5)))
+        let a = box(w*0.42, r*0.05, r*0.035).turn(.Y, 0.0).shift([w*0.31, r, 0.0]).ring(count.to_u32(), axis: .X)
+        let b = box(w*0.42, r*0.05, r*0.035).shift([-w*0.31, r, 0.0]).ring(count.to_u32(), axis: .X).turn(.X, 180.0/count)
+        ring = ring.cut(a, label: "tread").cut(b, label: "tread")
+    }
+    let band = revolve(polygon([[inner*0.88, -w*0.4], [inner+r*0.02, -w*0.46], [inner+r*0.02, -w*0.4], [inner+r*0.004, -w*0.34],
+        [inner+r*0.004, w*0.34], [inner+r*0.02, w*0.4], [inner+r*0.02, w*0.46], [inner*0.88, w*0.4]]), axis: .X, segments: 64)
+    let hub = cylinder(r*0.16, w*0.9, axis: .X, segments: 32).bevel("top bottom", stock_min(r*0.02, w*0.12))
+    let web = if spokes > 0 {
+        extrude(rect(r*0.09, w*0.4, round: stock_min(r*0.02, w*0.1)), inner*0.82, taper: 0.75)
+            .turn(.Y, 90.0).shift([0.0f64, r*0.1+inner*0.41, 0.0]).ring(spokes.to_u32(), axis: .X)
+    } else {
+        revolve(polygon([[r*0.1, -w*0.22], [inner*0.9, -w*0.1], [inner*0.9, w*0.1], [r*0.1, w*0.22]]), axis: .X, segments: 64)
+    }
+    let cap = cylinder(r*0.05, w*0.12, axis: .X, segments: 24).bevel("top bottom", stock_min(r*0.012, w*0.03))
+        .shift([w*0.46, 0.0, 0.0]).mirror(.X)
+    let parts: Vec<Shape> = [band, hub, web, cap]
+    if r > 0.12 {
+        parts.push(cylinder(r*0.022, w*0.06, axis: .X, segments: 6).shift([w*0.46, r*0.1, 0.0]).ring(5, axis: .X).mirror(.X))
+    }
+    union([ring.paint(tire), union(parts).paint(rim)])
+}
+// end
+
+// entry {"name":"caster","about":"Swivel caster under a mounting plate. The fork swivels and the wheel rolls.","tags":["wheel","furniture","cart","moving"],"params":{"radius":{"about":"of the wheel","max":0.2,"min":0.01,"type":"number","value":0.035},"plate":{"about":"side of the mounting plate","max":0.4,"min":0.02,"type":"number","value":0.06},"metal":{"about":"metal","type":"material","value":"steel"},"tire":{"type":"material","value":"rubber"}}}
+pub struct StockCaster {
+    radius: f64 = 0.035
+    plate: f64 = 0.06
+    metal: Material = Material {}
+    tire: Material = Material {}
+}
+
+pub fn Stock.caster(_stock: Stock, o: StockCaster = StockCaster {}) -> Shape needs { Recipe } {
+    if !fitting(o.radius >= 0.01 && o.radius <= 0.2, "stock.caster: radius must be between 0.01 and 0.2.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.plate >= 0.02 && o.plate <= 0.4, "stock.caster: plate must be between 0.02 and 0.4.") { return box(1.0, 1.0, 1.0) }
+    let radius = o.radius
+    let plate = o.plate
+    let metal = library_material(o.metal, "stock", "steel")
+    let tire = library_material(o.tire, "stock", "rubber")
+    let r = radius
+    let w = r*0.62
+    let t = r*0.09
+    let high = r*2.45
+    let side = stock_max(plate, r*1.5)
+    let holes = stock_drill(side*0.06, 1.0).grid([2, 1, 2], [side*0.7, 0.0, side*0.7], centered: true)
+    let slab = box(side, t*1.4, side).bevel("vertical", side*0.12).cut(holes, label: "hole").shift([0.0f64, high+t*1.9, 0.0])
+    let race = cylinder(r*0.5, t*1.4, segments: 36).bevel("bottom", t*0.4).shift([0.0f64, high+t*0.6, 0.0])
+    let back = r*0.42
+    let cheek = hull([box(t, t, r*0.9).shift([w/2.0+t*1.2, high-t*1.5, 0.0]),
+        cylinder(r*0.24, t, axis: .X, segments: 24).shift([w/2.0+t*1.2, r, back])]).mirror(.X)
+    let bridge = box(w+t*3.4, t*1.2, r*0.95).bevel("vertical", t).shift([0.0f64, high-t*0.7, 0.0])
+    let axle = cylinder(r*0.11, w+t*5.0, axis: .X, segments: 20).bevel("top bottom", r*0.03).shift([0.0f64, r, back])
+    let roll = cylinder(r, w, axis: .X, segments: 48).bevel("top bottom", r*0.12, segments: 4, curve: 1.0).paint(tire)
+    let core = cylinder(r*0.6, w*1.04, axis: .X, segments: 40).bevel("top bottom", r*0.04)
+        .add(cylinder(r*0.26, w+t*1.2, axis: .X, segments: 24)).paint(metal)
+    let fork = piece("fork", union([cheek, bridge, axle]).paint(metal), touches: ["base"], joint: spin_at(UP, point([0.0f64, high, 0.0])))
+    let wheel = piece("wheel", union([roll, core]).shift([0.0f64, r, back]), parent: "fork", touches: ["fork"], joint: spin_at(RIGHT, point([0.0f64, r, back])))
+    assembly(union([slab, race]).paint(metal), [fork, wheel])
+}
+// end
+
+// entry {"name":"foot","about":"Foot for furniture or a machine: a rubber bumper, or a levelling foot on a threaded stem","tags":["leg","rubber","leveller"],"params":{"radius":{"max":0.15,"min":0.004,"type":"number","value":0.016},"height":{"max":0.3,"min":0.003,"type":"number","value":0.014},"style":{"options":["bumper","level"],"type":"text","value":"bumper"},"pad":{"type":"material","value":"rubber"},"metal":{"about":"metal","type":"material","value":"steel"}}}
+pub struct StockFoot {
+    radius: f64 = 0.016
+    height: f64 = 0.014
+    style: str = "bumper"
+    pad: Material = Material {}
+    metal: Material = Material {}
+}
+
+pub fn Stock.foot(_stock: Stock, o: StockFoot = StockFoot {}) -> Shape needs { Recipe } {
+    if !fitting(o.radius >= 0.004 && o.radius <= 0.15, "stock.foot: radius must be between 0.004 and 0.15.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.height >= 0.003 && o.height <= 0.3, "stock.foot: height must be between 0.003 and 0.3.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.style == "bumper" || o.style == "level", "stock.foot: style must be one of bumper, level.") { return box(1.0, 1.0, 1.0) }
+    let radius = o.radius
+    let height = o.height
+    let style = o.style
+    let pad = library_material(o.pad, "stock", "rubber")
+    let metal = library_material(o.metal, "stock", "steel")
+    let r = radius
+    let h = height
+    if style == "bumper" {
+        let bumper = stock_turned([[r*0.86, 0.0], [r*0.94, h*0.06], [r, h*0.94], [r*0.95, h]], 36)
+        return bumper.cut(cylinder(r*0.35, h*0.5, segments: 24).center_at([0.0f64, 0.0, 0.0]), label: "recess").paint(pad)
+    }
+    let base = stock_min(h*0.4, r*0.7)
+    let sole = stock_turned([[r*0.95, 0.0], [r, base*0.25], [r, base*0.4], [r*0.95, base*0.45]], 36).paint(pad)
+    let cone = stock_turned([[r*0.93, base*0.4], [r*0.93, base*0.55], [r*0.4, base*0.95], [r*0.36, base]], 36)
+    let stem = cylinder(r*0.24, h-base*0.6, segments: 24).bevel("top", r*0.05).shift([0.0f64, (h+base*0.6)/2.0, 0.0])
+    let thick = stock_min(r*0.32, (h-base)*0.5)
+    let nut = extrude(ngon(6, r*0.46), thick).bevel("top bottom", r*0.04).shift([0.0f64, base+thick*0.5-r*0.02, 0.0])
+    union([sole, union([cone, stem, nut]).paint(metal)])
+}
+// end
+
+// entry {"name":"vent","about":"Louvred grille in a frame. It faces the front, and its slats lean down and out.","tags":["grille","air","louvre","wall"],"params":{"width":{"max":3,"min":0.03,"type":"number","value":0.3},"height":{"max":3,"min":0.03,"type":"number","value":0.2},"depth":{"max":0.3,"min":0.004,"type":"number","value":0.02},"slats":{"max":40,"min":2,"type":"number","value":8,"whole":true},"lean":{"about":"degrees the slats lean","max":65,"min":0,"type":"number","value":40},"backed":{"about":"closed behind the slats","type":"boolean","value":true},"metal":{"about":"frame and slats","type":"material","value":"aluminium"}}}
+pub struct StockVent {
+    width: f64 = 0.3
+    height: f64 = 0.2
+    depth: f64 = 0.02
+    slats: u32 = 8
+    lean: f64 = 40.0
+    backed: bool = true
+    metal: Material = Material {}
+}
+
+pub fn Stock.vent(_stock: Stock, o: StockVent = StockVent {}) -> Shape needs { Recipe } {
+    if !fitting(o.width >= 0.03 && o.width <= 3.0, "stock.vent: width must be between 0.03 and 3.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.height >= 0.03 && o.height <= 3.0, "stock.vent: height must be between 0.03 and 3.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.depth >= 0.004 && o.depth <= 0.3, "stock.vent: depth must be between 0.004 and 0.3.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.slats >= 2 && o.slats <= 40, "stock.vent: slats must be between 2 and 40.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.lean >= 0.0 && o.lean <= 65.0, "stock.vent: lean must be between 0.0 and 65.0.") { return box(1.0, 1.0, 1.0) }
+    let width = o.width
+    let height = o.height
+    let depth = o.depth
+    let slats = o.slats.to_u64()
+    let lean = o.lean
+    let backed = o.backed
+    let metal = library_material(o.metal, "stock", "aluminium")
+    let w = width
+    let h = height
+    let d = depth
+    let rim = stock_min(w, h)*0.09
+    let iw = w-rim*2.0
+    let ih = h-rim*2.0
+    let back = if backed { -d*1.1 } else { 0.0 }
+    let frame = box(w, h, d).cut(box(iw, ih, d*3.0).shift([0.0f64, 0.0, back]), label: "opening")
+        .bevel(edges(between: ["front", "opening"]), stock_min(rim, d)*0.2)
+        .bevel(edges(of: "front", convex: true, min: [-9.0, -9.0, -9.0]), stock_min(rim, d)*0.12, fit: 0.25)
+    let pitch = ih/slats.to_f64()
+    let t = stock_min(pitch*0.12, d*0.12)
+    let angle = lean*3.141592653589793/180.0
+    let long = stock_min(d*0.8/stock_max(0.35, std.f64.cos(angle)), pitch*1.15/stock_max(0.4, std.f64.sin(angle)))
+    let slat = box(iw+rim*0.2, t, long).turn(.X, -lean)
+    let all = slat.shift([0.0f64, pitch/2.0-ih/2.0, 0.0]).row(slats.to_u32(), [0.0f64, pitch, 0.0])
+        .intersect(box(iw+rim*0.2, ih+rim*0.1, d*0.9))
+    union([frame, all]).paint(metal)
+}
+// end
+
+// entry {"name":"pipe","about":"Straight pipe along the y axis, with bolted flanges if wanted. Turn it with `turn(\"x\", 90)`.","tags":["plumbing","industrial","tube"],"params":{"flanges":{"options":["none","top","bottom","both"],"type":"text","value":"both"},"length":{"max":50,"min":0.02,"type":"number","value":0.6},"metal":{"about":"metal","type":"material","value":"steel"},"radius":{"about":"outside","max":1,"min":0.005,"type":"number","value":0.05},"wall":{"max":0.2,"min":0.001,"type":"number","value":0.006}}}
+pub struct StockPipe {
+    flanges: str = "both"
+    length: f64 = 0.6
+    metal: Material = Material {}
+    radius: f64 = 0.05
+    wall: f64 = 0.006
+}
+
+pub fn Stock.pipe(_stock: Stock, o: StockPipe = StockPipe {}) -> Shape needs { Recipe } {
+    if !fitting(o.flanges == "none" || o.flanges == "top" || o.flanges == "bottom" || o.flanges == "both", "stock.pipe: flanges must be one of none, top, bottom, both.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.length >= 0.02 && o.length <= 50.0, "stock.pipe: length must be between 0.02 and 50.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.radius >= 0.005 && o.radius <= 1.0, "stock.pipe: radius must be between 0.005 and 1.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.wall >= 0.001 && o.wall <= 0.2, "stock.pipe: wall must be between 0.001 and 0.2.") { return box(1.0, 1.0, 1.0) }
+    let flanges = o.flanges
+    let length = o.length
+    let metal = library_material(o.metal, "stock", "steel")
+    let radius = o.radius
+    let wall = o.wall
+    let r = radius
+    if !stock_pipe_ok(r, wall) { return box(1.0, 1.0, 1.0) }
+    if !fitting(flanges == "none" || length > r*1.6, "The pipe is too short for its flanges. Raise length, or use flanges: \"none\".") { return box(1.0, 1.0, 1.0) }
+    let list: Vec<Shape> = [cylinder(r, length, segments: 48).paint(metal)]
+    if flanges == "top" || flanges == "both" { list.push(stock_flange(r, metal).shift([0.0f64, length/2.0, 0.0])) }
+    if flanges == "bottom" || flanges == "both" { list.push(stock_flange(r, metal).turn(.X, 180.0).shift([0.0f64, -length/2.0, 0.0])) }
+    union(list).cut(cylinder(r-wall, length*2.0, segments: 48), label: "bore")
+        .mark("inlet", [0.0f64, -length/2.0, 0.0], DOWN).mark("outlet", [0.0f64, length/2.0, 0.0], UP)
+}
+// end
+
+// entry {"name":"elbow","about":"Pipe bend from the bottom to the front. Its marks `inlet` and `outlet` are the open ends.","tags":["plumbing","industrial","bend"],"params":{"bend":{"about":"radius of the bend at the pipe's middle","max":4,"min":0.01,"type":"number","value":0.1},"flanges":{"type":"boolean","value":true},"metal":{"about":"metal","type":"material","value":"steel"},"radius":{"about":"outside","max":1,"min":0.005,"type":"number","value":0.05},"wall":{"max":0.2,"min":0.001,"type":"number","value":0.006}}}
+pub struct StockElbow {
+    bend: f64 = 0.1
+    flanges: bool = true
+    metal: Material = Material {}
+    radius: f64 = 0.05
+    wall: f64 = 0.006
+}
+
+pub fn Stock.elbow(_stock: Stock, o: StockElbow = StockElbow {}) -> Shape needs { Recipe } {
+    if !fitting(o.bend >= 0.01 && o.bend <= 4.0, "stock.elbow: bend must be between 0.01 and 4.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.radius >= 0.005 && o.radius <= 1.0, "stock.elbow: radius must be between 0.005 and 1.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.wall >= 0.001 && o.wall <= 0.2, "stock.elbow: wall must be between 0.001 and 0.2.") { return box(1.0, 1.0, 1.0) }
+    let bend = o.bend
+    let flanges = o.flanges
+    let metal = library_material(o.metal, "stock", "steel")
+    let radius = o.radius
+    let wall = o.wall
+    let r = radius
+    if !stock_pipe_ok(r, wall) { return box(1.0, 1.0, 1.0) }
+    if !fitting(bend >= r*1.3, "A bend of $bend is too tight for a pipe of radius $r. It needs ${stock_tidy(r*1.3)}.") { return box(1.0, 1.0, 1.0) }
+    let extension = if flanges { 0.8 } else { 0.3 }
+    let end = -bend-r*extension
+    let path = line([[0.0f64, end, 0.0], [0.0f64, 0.0, 0.0], [0.0f64, 0.0, end]], round: bend)
+    let list: Vec<Shape> = [sweep(circle(r), path, segments: 14).paint(metal)]
+    if flanges {
+        list.push(stock_flange(r, metal).turn(.X, 180.0).shift([0.0f64, end, 0.0]))
+        list.push(stock_flange(r, metal).turn(.X, -90.0).shift([0.0f64, 0.0, end]))
+    }
+    let over = line([[0.0f64, end-0.001, 0.0], [0.0f64, 0.0, 0.0], [0.0f64, 0.0, end-0.001]], round: bend)
+    union(list).cut(sweep(circle(r-wall), over, segments: 14), label: "bore")
+        .mark("inlet", [0.0f64, end, 0.0], DOWN).mark("outlet", [0.0f64, 0.0, end], FRONT)
+}
+// end
+
+// entry {"name":"tee","about":"Pipe junction. The run is along the y axis and the branch leaves to the front.","tags":["plumbing","industrial","junction"],"params":{"branch":{"about":"outside radius of the branch, at most the run's","max":1,"min":0.005,"type":"number","value":0.05},"flanges":{"type":"boolean","value":true},"metal":{"about":"metal","type":"material","value":"steel"},"radius":{"about":"outside","max":1,"min":0.005,"type":"number","value":0.05},"wall":{"max":0.2,"min":0.001,"type":"number","value":0.006}}}
+pub struct StockTee {
+    branch: f64 = 0.05
+    flanges: bool = true
+    metal: Material = Material {}
+    radius: f64 = 0.05
+    wall: f64 = 0.006
+}
+
+pub fn Stock.tee(_stock: Stock, o: StockTee = StockTee {}) -> Shape needs { Recipe } {
+    if !fitting(o.branch >= 0.005 && o.branch <= 1.0, "stock.tee: branch must be between 0.005 and 1.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.radius >= 0.005 && o.radius <= 1.0, "stock.tee: radius must be between 0.005 and 1.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.wall >= 0.001 && o.wall <= 0.2, "stock.tee: wall must be between 0.001 and 0.2.") { return box(1.0, 1.0, 1.0) }
+    let branch = o.branch
+    let flanges = o.flanges
+    let metal = library_material(o.metal, "stock", "steel")
+    let radius = o.radius
+    let wall = o.wall
+    let r = radius
+    if !stock_pipe_ok(r, wall) || !stock_pipe_ok(branch, wall) { return box(1.0, 1.0, 1.0) }
+    if !fitting(branch <= r, "The branch is wider than the run. Use at most $r.") { return box(1.0, 1.0, 1.0) }
+    let half = r*1.2+branch*1.2
+    let out = r*1.3+branch*1.1
+    let list: Vec<Shape> = [cylinder(r, half*2.0, segments: 48).paint(metal),
+        cylinder(branch, out, axis: .Z, segments: 48).shift([0.0f64, 0.0, -out/2.0]).paint(metal)]
+    if flanges {
+        list.push(stock_flange(r, metal).shift([0.0f64, half, 0.0]))
+        list.push(stock_flange(r, metal).turn(.X, 180.0).shift([0.0f64, -half, 0.0]))
+        list.push(stock_flange(branch, metal).turn(.X, -90.0).shift([0.0f64, 0.0, -out]))
+    }
+    let bore = union([cylinder(r-wall, half*2.2, segments: 48),
+        cylinder(branch-wall, out*1.1, axis: .Z, segments: 48).shift([0.0f64, 0.0, -out*0.55])])
+    union(list).cut(bore, label: "bore").mark("inlet", [0.0f64, -half, 0.0], DOWN)
+        .mark("outlet", [0.0f64, half, 0.0], UP).mark("branch", [0.0f64, 0.0, -out], FRONT)
+}
+// end
+
+// entry {"name":"valve","about":"Gate valve in a pipe along the x axis, with a hand wheel that turns on top","tags":["plumbing","industrial","moving","wheel"],"params":{"metal":{"about":"metal","type":"material","value":"steel"},"radius":{"about":"outside","max":1,"min":0.005,"type":"number","value":0.05},"wall":{"max":0.2,"min":0.001,"type":"number","value":0.006},"wheel":{"about":"hand wheel","type":"material","value":"paint"}}}
+pub struct StockValve {
+    metal: Material = Material {}
+    radius: f64 = 0.05
+    wall: f64 = 0.006
+    wheel: Material = Material {}
+}
+
+pub fn Stock.valve(_stock: Stock, o: StockValve = StockValve {}) -> Shape needs { Recipe } {
+    if !fitting(o.radius >= 0.005 && o.radius <= 1.0, "stock.valve: radius must be between 0.005 and 1.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.wall >= 0.001 && o.wall <= 0.2, "stock.valve: wall must be between 0.001 and 0.2.") { return box(1.0, 1.0, 1.0) }
+    let metal = library_material(o.metal, "stock", "steel")
+    let radius = o.radius
+    let wall = o.wall
+    let wheel = library_material(o.wheel, "stock", "paint")
+    let r = radius
+    if !stock_pipe_ok(r, wall) { return box(1.0, 1.0, 1.0) }
+    let half = r*2.6
+    let run = cylinder(r, half*2.0, axis: .X, segments: 48)
+    let belly = ellipsoid(r*3.0, r*3.0, r*2.9)
+    let neck = cylinder(r*0.85, r*1.5, segments: 40).shift([0.0f64, r*1.75, 0.0])
+    let lid = cylinder(r*1.2, r*0.5, segments: 40).bevel("top bottom", r*0.05).shift([0.0f64, r*2.2, 0.0])
+    let bolts = extrude(ngon(6, r*0.13), r*0.12).shift([0.0f64, r*2.5, -r*1.02]).ring(8)
+    let cone = stock_turned([[r*0.8, r*2.4], [r*0.45, r*2.95], [r*0.36, r*3.3], [r*0.36, r*3.5]], 36)
+    let right = stock_flange(r, metal).turn(.Z, -90.0).shift([half, 0.0, 0.0])
+    let body = union([union([run, belly, neck, lid, bolts, cone]).paint(metal), right, right.turn(.Y, 180.0)])
+"##

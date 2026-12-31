@@ -1,0 +1,578 @@
+/// The text of `packages/pe-play/src/rows.blood`.
+/// `scripts/play_texts.py` writes this file. Change the file it names, then run it.
+namespace pe_script
+
+priv const PLAY_ROWS: str = r#"/// The rows that the engine lends to a script for one call, and the rows that come back.
+/// Names stand once in a table of words. Rows hold the number of a word, or [[NONE]].
+namespace pe
+
+/// No word, no actor, no row.
+pub const NONE: u32 = 4294967295u32
+
+/// Nobody where a row names a seat: the run is only watched. No player ever has this seat.
+pub const SEAT_NOBODY: u32 = NONE
+/// Nobody as a script sees it in [[Frame.seat]].
+pub const SEAT_NOBODY_SEEN: u32 = 255u32
+
+/// An actor. The index stays the same as long as a game runs. The generation says which life of a
+/// pooled actor is meant, so an id kept in a state does not reach whoever comes after it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Id {
+    pub index: u32
+    pub generation: u32
+}
+
+pub fn Id.none() -> Id { Id { index: NONE, generation: 0u32 } }
+pub fn Id.is_none(id: Id) -> bool { id.index == NONE }
+
+/// A part of a list, from the first to before the last.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Span {
+    pub from: u32
+    pub to: u32
+}
+
+pub fn Span.empty() -> Span { Span { from: 0u32, to: 0u32 } }
+@inline
+pub fn Span.len(s: Span) -> u64 { (s.to - s.from).to_u64() }
+
+/// It is in the world.
+pub const ACTOR_LIVE: u32 = 1u32
+/// Scripts can see it.
+pub const ACTOR_SEEN: u32 = 2u32
+pub const ACTOR_BODY: u32 = 4u32
+pub const ACTOR_LIGHT: u32 = 8u32
+pub const ACTOR_EMITTER: u32 = 16u32
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ActorRow {
+    pub name: u32
+    /// Its name in the scene.
+    pub label: u32
+    /// Of its life, or of the last one if it is not in the world.
+    pub generation: u32
+    pub flags: u32
+    pub parent: u32
+    pub pool: u32
+    /// The layer of its body, or 0.
+    pub layer: u32
+    /// Words in `links`.
+    pub tags: Span
+    /// Actors in `links`.
+    pub children: Span
+    /// Words in `links`: the declared components that it has.
+    pub components: Span
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Pose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+}
+
+pub fn Pose.identity() -> Pose {
+    Pose { translation: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Body {
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub mass: f32
+    pub enabled: bool
+    pub sleeping: bool
+    pub grounded: bool
+    /// The actor that it stands on.
+    pub support: u32
+}
+
+pub fn Body.none() -> Body {
+    let zero = [0.0f32, 0.0f32, 0.0f32]
+    Body { velocity: zero, angular_velocity: zero, mass: 0.0f32, enabled: false, sleeping: false, grounded: false, support: NONE }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Look {
+    pub tint: [f32; 3]
+    pub emission: f32
+    pub opacity: f32
+    pub sort_offset: f32
+    pub seconds: f32
+    pub section_mask: u32
+    /// The word of its clip.
+    pub clip: u32
+    pub visible: bool
+}
+
+pub fn Look.default() -> Look {
+    Look {
+        tint: [1.0f32, 1.0f32, 1.0f32], emission: 0.0f32, opacity: 1.0f32, sort_offset: 0.0f32
+        seconds: 0.0f32, section_mask: NONE, clip: NONE, visible: true
+    }
+}
+
+pub const MODE_STEP: u32 = 1u32
+pub const MODE_RELOAD: u32 = 2u32
+pub const MODE_DESTROY: u32 = 3u32
+/// Make the state of an instance from JSON. An empty text means the one that the script starts with.
+pub const MODE_MAKE: u32 = 4u32
+/// Hand out the state of an instance and its streams as JSON, in `key` and `data` of one row.
+pub const MODE_GIVE: u32 = 5u32
+/// Forget an instance.
+pub const MODE_DROP: u32 = 6u32
+/// Replace the state of an instance by what a changed script makes of it.
+pub const MODE_MOVE: u32 = 7u32
+/// Name all behaviors and the hooks of each.
+pub const MODE_ABOUT: u32 = 8u32
+/// Say where in the script a command of the last call was made. `slot` is its number.
+pub const MODE_WHERE: u32 = 9u32
+
+/// The scene has parents and children.
+pub const CALL_GRAPH: u32 = 1u32
+/// All owners of the call go to `on_batch` together.
+pub const CALL_BATCH: u32 = 2u32
+/// The behavior may spawn.
+pub const CALL_POOLED: u32 = 4u32
+/// The behavior may read the level.
+pub const CALL_LEVEL: u32 = 8u32
+/// The behavior names its hooks. The others stay silent.
+pub const CALL_HOOKS: u32 = 16u32
+/// The scripts are a library of their own, and the engine outlives a stop of it. A script that never ends is
+/// stopped where it is then, so that the line can be told.
+pub const CALL_ALONE: u32 = 32u32
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CallRow {
+    pub mode: u32
+    /// 0 is the world script. Behaviors follow in the order of their names.
+    pub module: u32
+    pub flags: u32
+    pub tick: u32
+    pub seat: u32
+    pub seed: u32
+    /// How many steps a group of owners may take.
+    pub steps: u64
+    /// How many owners go together.
+    pub batch: u32
+    /// Which built-in components the script may read, by [[component_bit]].
+    pub readable: u32
+    /// Words in `links`: the declared components that it may read.
+    pub reads: Span
+    /// The hooks that a behavior names, one bit for each.
+    pub hooks: u32
+    /// For an instance: its place in the list of its script, and the state as JSON.
+    pub slot: u32
+    pub state: Span
+    pub params: Span
+    /// Its streams of random numbers as JSON.
+    pub streams: Span
+    pub version: u32
+    pub from_version: u32
+    /// All contacts of the tick, for the world script.
+    pub contacts: Span
+    /// Events of a running sequence, in `notes`.
+    pub sequence: Span
+}
+
+pub fn CallRow.new(mode: u32) -> CallRow {
+    CallRow {
+        mode, module: 0u32, flags: 0u32, tick: 0u32, seat: 0u32, seed: 0u32, steps: 250000u64, batch: 1u32
+        readable: 0u32, reads: Span.empty(), hooks: 0u32, slot: 0u32, state: Span.empty(), params: Span.empty(), streams: Span.empty()
+        version: 1u32, from_version: 1u32, contacts: Span.empty(), sequence: Span.empty()
+    }
+}
+
+pub const OWNER_STARTED: u32 = 1u32
+pub const OWNER_ACTIVE: u32 = 2u32
+pub const OWNER_ENABLED: u32 = 4u32
+/// Its tick is due.
+pub const OWNER_SCHEDULED: u32 = 8u32
+/// Its person has to decide.
+pub const OWNER_DECIDES: u32 = 16u32
+
+/// One instance of a behavior on an actor, or the world.
+@derive(Copy, Eq, Show, std.Json)
+pub struct OwnerRow {
+    /// `actor/binding`, or `world`.
+    pub name: u32
+    pub actor: u32
+    pub binding: u32
+    pub slot: u32
+    pub entropy: u32
+    pub flags: u32
+    pub version: u32
+    pub from_version: u32
+    pub due: Span
+    pub messages: Span
+    pub contacts: Span
+    /// In `notes`.
+    pub markers: Span
+    /// Words in `links`: the keys of the timers that still run.
+    pub timers: Span
+    /// In `notes`.
+    pub results: Span
+    /// In `notes`: what the behavior sees of its person.
+    pub npc: u32
+}
+
+/// A timer that ran out. [[Frame.is]] compares its key, and [[Frame.data]] reads what it carries.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Timer {
+    pub key: u32
+    pub due: u32
+    pub interval: u32
+    pub data: Span
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Message {
+    pub name: u32
+    /// `actor/binding`, or `world`.
+    pub source: u32
+    /// The actor that sent it, or none if it was the world.
+    pub sender: Id
+    pub tick: u32
+    pub sequence: u32
+    pub data: Span
+}
+
+/// A marker of a clip that was passed, or an event of a sequence.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Note { pub data: Span }
+
+pub const PHASE_BEGIN: u32 = 0u32
+pub const PHASE_STAY: u32 = 1u32
+pub const PHASE_END: u32 = 2u32
+
+/// Two bodies that touch. For a behavior `me` is its own actor. For the world script it is the first of both.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Contact {
+    pub me: Id
+    /// None if no script knows it. Its name stands in `other_name` then.
+    pub other: Id
+    pub other_name: u32
+    pub phase: u32
+    pub sensor: bool
+    pub point: [f32; 3]
+    /// From the other one toward `me`.
+    pub normal: [f32; 3]
+    pub penetration: f32
+    pub impulse: f32
+    pub tangent_impulse: f32
+    pub closing_speed: f32
+    pub tangent_speed: f32
+    /// The layer of the other one.
+    pub layer: u32
+    pub part_me: u32
+    pub part_other: u32
+    pub surface_me: u32
+    pub surface_other: u32
+}
+
+/// A value as JSON that few scripts read, by what it is and its name.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ValueRow {
+    pub area: u32
+    pub key: u32
+    pub data: Span
+}
+
+pub const VALUE_WEATHER: u32 = 1u32
+pub const VALUE_LEVEL: u32 = 2u32
+pub const VALUE_NPC: u32 = 3u32
+pub const VALUE_PROGRESS: u32 = 4u32
+pub const VALUE_PARAMS: u32 = 5u32
+pub const VALUE_TRIGGERS: u32 = 6u32
+pub const VALUE_UI_EVENTS: u32 = 7u32
+pub const VALUE_XR: u32 = 8u32
+pub const VALUE_CAMERA: u32 = 9u32
+pub const VALUE_JOINTS: u32 = 10u32
+pub const VALUE_JOINT_BREAKS: u32 = 11u32
+pub const VALUE_SOUND_CURSORS: u32 = 12u32
+pub const VALUE_SOUND_PARAMETERS: u32 = 13u32
+pub const VALUE_SEQUENCE: u32 = 14u32
+pub const VALUE_SEQUENCE_EVENTS: u32 = 15u32
+pub const VALUE_HITS: u32 = 16u32
+pub const VALUE_RESULTS: u32 = 17u32
+pub const VALUE_MARKERS: u32 = 18u32
+
+pub const CONTROL_HELD: u32 = 1u32
+pub const CONTROL_PRESSED: u32 = 2u32
+pub const CONTROL_RELEASED: u32 = 4u32
+/// Its place in the tick is known.
+pub const CONTROL_TIMED: u32 = 8u32
+
+/// A control of the game and what a player does with it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ControlRow {
+    pub name: u32
+    pub seat: u32
+    pub value: f32
+    /// When in the tick it began, from 0 to 1.
+    pub subtick: f32
+    pub flags: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PoolRow {
+    pub name: u32
+    /// Actors in `links` that can be spawned, in the order in which they are given out.
+    pub free: Span
+}
+
+/// A method of a plugin of the engine.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MethodRow {
+    pub plugin: u32
+    pub name: u32
+    /// It changes something, so its answer comes in the next tick.
+    pub command: bool
+}
+
+/// What a script asks for. A command that needs several rows gives all of them the same number in `call`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CommandRow {
+    pub op: u32
+    /// What an actor's row sets, or which output a value goes to.
+    pub field: u32
+    pub owner: u32
+    pub call: u32
+    pub target: Id
+    pub number: u32
+    pub flags: u32
+    pub at: [f32; 4]
+    /// In the data that comes with the rows.
+    pub key: Span
+    pub data: Span
+}
+
+pub const OP_SET: u32 = 1u32
+pub const OP_CHANGE: u32 = 2u32
+pub const OP_WRITE: u32 = 3u32
+pub const OP_ADD: u32 = 4u32
+pub const OP_REMOVE: u32 = 5u32
+pub const OP_SPAWN: u32 = 6u32
+pub const OP_DESTROY: u32 = 7u32
+pub const OP_ENABLE: u32 = 8u32
+pub const OP_SCHEDULE: u32 = 9u32
+pub const OP_CANCEL: u32 = 10u32
+pub const OP_EMIT: u32 = 11u32
+pub const OP_SEND: u32 = 12u32
+pub const OP_SEND_UP: u32 = 13u32
+pub const OP_SEND_DOWN: u32 = 14u32
+pub const OP_REQUEST: u32 = 15u32
+pub const OP_NPC: u32 = 16u32
+pub const OP_JOINT: u32 = 17u32
+pub const OP_SOUND: u32 = 18u32
+pub const OP_SEQUENCE: u32 = 19u32
+pub const OP_EVENT: u32 = 20u32
+pub const OP_FINISH: u32 = 21u32
+/// A value of the world script's own answer, such as the camera.
+pub const OP_PUT: u32 = 22u32
+/// For the tools: a span begins or ends, a counter, a gauge or a track.
+pub const OP_TELL: u32 = 23u32
+
+/// The name of an operation, as errors and the log say it.
+pub fn op_name(op: u32) -> str {
+    let names: [str; 24] = ["", "set", "change", "write", "add", "remove", "spawn", "destroy", "enable", "schedule", "cancel", "emit"
+        , "send", "sendUp", "sendDown", "request", "npc", "joint", "sound", "sequence", "event", "finish", "put", "tell"]
+    if op.to_u64() < 24u64 { names[op.to_u64()].clone() } else { "" }
+}
+
+/// The value is null.
+pub const ROW_NULL: u32 = 1u32
+/// The value stands as JSON in `data`.
+pub const ROW_JSON: u32 = 2u32
+/// The step of the world script set it itself, outside of its commands.
+pub const ROW_DIRECT: u32 = 4u32
+/// The value in `at` replaces just light lumens or emitter rate, or
+/// supplies a complete billboard with its axis and the default offsets.
+pub const ROW_EFFECT: u32 = 8u32
+/// One named control of FIELD_ANIMATION. The name is in key and its weight in at[0].
+pub const ROW_EXPRESSION: u32 = 16u32
+/// A material parameter: `key` is the name of the slot, a zero and the name of the parameter. `number`
+/// says how many numbers of `at` it has.
+pub const ROW_PARAM: u32 = 32u32
+
+pub const PUT_LEVEL: u32 = 0u32
+pub const PUT_DISTANT: u32 = 1u32
+pub const PUT_NPC: u32 = 2u32
+pub const PUT_WEATHER: u32 = 3u32
+pub const PUT_CAMERA: u32 = 4u32
+pub const PUT_UI: u32 = 5u32
+pub const PUT_PARAMS: u32 = 6u32
+pub const PUT_TRIGGERS: u32 = 7u32
+pub const PUT_RUMBLE: u32 = 8u32
+pub const PUT_VIEWS: u32 = 9u32
+pub const PUT_RENDER_TARGETS: u32 = 10u32
+pub const PUT_QUERIES: u32 = 11u32
+pub const PUT_MATERIALS: u32 = 12u32
+pub const PUT_MATERIAL_PARAMS: u32 = 13u32
+pub const PUT_PASSES: u32 = 14u32
+pub const PUT_DECALS: u32 = 15u32
+pub const PUT_BENDS: u32 = 16u32
+pub const PUT_DEBUG: u32 = 17u32
+pub const PUT_PROGRESS: u32 = 18u32
+/// A numeric output in at[0]. Existing areas and the row layout stay unchanged.
+pub const PUT_PHYSICS_TIME_SCALE: u32 = 19u32
+/// The game-driven absolute origin of transient effects in at[0..3].
+pub const PUT_EFFECT_ORIGIN: u32 = 20u32
+pub const PUT_COUNT: u32 = 21u32
+
+/// The name of an output, as the project's files write it.
+pub fn put_name(area: u32) -> str {
+    let names: [str; 21] = ["level", "distant", "npc", "weather", "camera", "ui", "params", "triggers", "rumble", "views", "renderTargets"
+        , "queries", "materials", "materialParams", "passes", "decals", "bends", "debug", "progress", "physicsTimeScale", "effectOrigin"]
+    if area < PUT_COUNT { names[area.to_u64()].clone() } else { "" }
+}
+
+/// Ask for a component of an actor as JSON.
+pub const ASK_READ: u32 = 1u32
+/// Ask for a number inside a component.
+pub const ASK_NUMBER: u32 = 2u32
+/// A query of the scene, as JSON.
+pub const ASK_SCENE: u32 = 3u32
+/// Casts as plain rows.
+pub const ASK_CAST: u32 = 4u32
+/// A query of a plugin that answers with plain rows.
+pub const ASK_ROWS: u32 = 5u32
+/// The rest of an answer that did not fit, or the text of an error.
+pub const ASK_REST: u32 = 6u32
+
+/// A byte of a text. A frame lends its texts as rows of these. With plain bytes the compiler would have to
+/// assume that a call which may write to the frame keeps the text of its argument in there, and would refuse
+/// a text that is put together right in the call.
+@derive(Copy, Eq, Show, std.Pod, std.Json)
+@repr(C)
+pub struct Letter { pub byte: u8 }
+
+pub fn put_letters(mut out: Vec<Letter>, text: [u8]) { for b in text { out.push(Letter { byte: b }) } }
+pub fn spell(letters: [Letter]) -> str { std.pod.with_slice_bytes<Letter, str>(letters, { b => std.text.from_utf8_lossy(b) }) }
+@inline
+pub fn reads(letters: [Letter], text: [u8]) -> bool { letters.len() == text.len() && std.pod.with_slice_bytes<Letter, bool>(letters, { b => b == text }) }
+
+/// Everything that the engine lends for one call. It must not outlive the call.
+@derive(Copy)
+pub struct Lent {
+    pub call: CallRow
+    /// The size of this struct and of the rows, so two builds that disagree find out.
+    pub shape: u64
+    pub texts: [Letter]
+    pub words: [Span]
+    /// A hash table of the words: the number of a word and 1, or 0.
+    pub index: [u32]
+    /// The actor that has the name of a word, and 1, or 0.
+    pub holders: [u32]
+    pub actors: [ActorRow]
+    pub poses: [Pose]
+    pub bodies: [Body]
+    pub looks: [Look]
+    pub links: [u32]
+    /// The actors that scripts can see, by name.
+    pub order: [u32]
+    pub owners: [OwnerRow]
+    pub due: [Timer]
+    pub messages: [Message]
+    pub contacts: [Contact]
+    pub values: [ValueRow]
+    /// The rows that owners and the call point at: markers, answers, persons and events of a sequence.
+    pub notes: [ValueRow]
+    pub controls: [ControlRow]
+    pub pools: [PoolRow]
+    pub methods: [MethodRow]
+    /// Where the scripts are: the place of the owner in `owners` and the hook, or 0 for a step. A script that
+    /// stops halfway cannot say it any more.
+    pub mark: fn(u64, u32, u32) -> ()
+    pub data: [Letter]
+    /// Where the engine's side of the call is, for the functions below.
+    pub desk: u64
+    pub ask: fn(u64, u32, [u8], mut [u8]) -> i64
+    pub take: fn(u64, [CommandRow], [u8]) -> bool
+}
+
+/// Lists for a [[Lent]] without rows.
+@derive(std.Json)
+pub struct Blank {
+    pub texts: Vec<Letter>, pub words: Vec<Span>, pub index: Vec<u32>, pub holders: Vec<u32>, pub actors: Vec<ActorRow>, pub poses: Vec<Pose>, pub bodies: Vec<Body>
+    pub looks: Vec<Look>, pub links: Vec<u32>, pub order: Vec<u32>, pub owners: Vec<OwnerRow>, pub due: Vec<Timer>, pub messages: Vec<Message>, pub contacts: Vec<Contact>
+    pub values: Vec<ValueRow>, pub notes: Vec<ValueRow>, pub controls: Vec<ControlRow>, pub pools: Vec<PoolRow>, pub methods: Vec<MethodRow>, pub data: Vec<Letter>
+}
+pub fn Blank.new() -> Blank {
+    Blank {
+        texts: [], words: [], index: [], holders: [], actors: [], poses: [], bodies: [], looks: [], links: [], order: [], owners: [], due: [], messages: []
+        contacts: [], values: [], notes: [], controls: [], pools: [], methods: [], data: []
+    }
+}
+pub fn Lent.blank(b: Blank) -> Lent {
+    Lent {
+        call: CallRow.new(0u32), shape: 0u64, texts: b.texts, words: b.words, index: b.index, holders: b.holders, actors: b.actors, poses: b.poses
+        bodies: b.bodies, looks: b.looks, links: b.links, order: b.order, owners: b.owners, due: b.due, messages: b.messages, contacts: b.contacts
+        values: b.values, notes: b.notes, controls: b.controls, pools: b.pools, methods: b.methods, mark: mark_nobody, data: b.data, desk: 0u64, ask: ask_nobody, take: take_nothing
+    }
+}
+pub fn mark_nobody(_desk: u64, _at: u32, _hook: u32) {}
+pub fn ask_nobody(_desk: u64, _kind: u32, _question: [u8], mut _answer: [u8]) -> i64 { -1i64 }
+pub fn take_nothing(_desk: u64, _rows: [CommandRow], _data: [u8]) -> bool { false }
+
+/// Changes with any row that both sides share.
+pub fn shape() -> u64 {
+    let h = 14695981039346656037u64
+    for n in [
+        std.mem.size_of<Lent>(), std.mem.size_of<CallRow>(), std.mem.size_of<ActorRow>(), std.mem.size_of<Pose>(), std.mem.size_of<Body>()
+        std.mem.size_of<Look>(), std.mem.size_of<OwnerRow>(), std.mem.size_of<Timer>(), std.mem.size_of<Message>()
+        std.mem.size_of<Contact>(), std.mem.size_of<ValueRow>(), std.mem.size_of<ControlRow>(), std.mem.size_of<PoolRow>()
+        std.mem.size_of<MethodRow>(), std.mem.size_of<CommandRow>(), LAYOUT
+    ] {
+        h = std.u64.wrapping_mul(h ^ n, 1099511628211u64)
+    }
+    h
+}
+
+/// Counts up when a row keeps its size but means something else.
+priv const LAYOUT: u64 = 2u64
+
+/// FNV over a text, for the table of words.
+@inline
+pub fn hash_text(b: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for c in b { h = std.u64.wrapping_mul(h ^ c.to_u64(), 1099511628211u64) }
+    h ^ (h >> 29)
+}
+
+/// Enhanced Input trigger event codes exposed via [[Frame.action_event]].
+pub const TRIGGER_NONE: u32 = 0u32
+pub const TRIGGER_STARTED: u32 = 1u32
+pub const TRIGGER_ONGOING: u32 = 2u32
+pub const TRIGGER_TRIGGERED: u32 = 3u32
+pub const TRIGGER_COMPLETED: u32 = 4u32
+pub const TRIGGER_CANCELED: u32 = 5u32
+
+/// Mover 2.0 locomotion mode codes exposed via [[Frame.mover_mode]].
+pub const MOVER_MODE_NONE: u32 = 0u32
+pub const MOVER_MODE_WALKING: u32 = 1u32
+pub const MOVER_MODE_FALLING: u32 = 2u32
+pub const MOVER_MODE_CROUCHING: u32 = 3u32
+pub const MOVER_MODE_MANTLING: u32 = 4u32
+pub const MOVER_MODE_VAULTING: u32 = 5u32
+pub const MOVER_MODE_SWIMMING: u32 = 6u32
+pub const MOVER_MODE_CLIMBING: u32 = 7u32
+pub const MOVER_MODE_ROOT_MOTION_LOCKED: u32 = 8u32
+
+/// Per-tick Mover 2.0 character movement command (`< 104 B`, `@derive(Copy)`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct MoverCommand {
+    pub move_dir: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub stick: [f32; 2] = [0.0f32, 0.0f32]
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+    pub jump_pressed: bool = false
+    pub jump_held: bool = false
+    pub crouch: bool = false
+    pub sprint: bool = false
+    pub climb_grab: bool = false
+    pub climb_drop: bool = false
+}
+
+pub fn MoverCommand.default() -> MoverCommand { MoverCommand {} }
+"#

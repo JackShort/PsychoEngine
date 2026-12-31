@@ -16,7 +16,7 @@ def verify_chip_faces():
     table = render.split("pub const CHIP_INDICES:", 1)[1].split("= [", 1)[1].split("]", 1)[0]
     indices = list(map(int, re.findall(r"(\d+)u16", table)))
     assert len(indices) == 36, indices
-    for name in ("shaders/fragmentDraw.wgsl", "src/shader_files.blood"):
+    for name in ("shaders/fragmentDraw.wgsl", "src/wgsl_fragmentdraw.blood"):
         source = (base / name).read_text()
         payload = source.split("var faces = array<vec3u, 12>(", 1)[1].split(");", 1)[0]
         faces = [tuple(map(int, re.findall(r"(\d+)u", tri))) for tri in re.findall(r"vec3u\(([^)]+)\)", payload)]

@@ -1,0 +1,398 @@
+/// The text of `packages/pe-play/src/query.blood`.
+/// `scripts/play_texts.py` writes this file. Change the file it names, then run it.
+namespace pe_script
+
+priv const PLAY_QUERY: str = r#"/// Finding actors: by tag, layer, component and place, and through the scene's parents and children.
+/// A query sees the world from before the tick, as all reading does.
+namespace pe
+
+/// Which actors, and what to add up over them. All filters must hold.
+pub struct Query {
+    /// The most rows, up to 65536. More actors still count.
+    pub limit: u32 = 64u32
+    pub tag: Option<str> = .None
+    /// Rows come by their distance to this point then.
+    pub near: Option<[f32; 3]> = .None
+    pub radius: Option<f32> = .None
+    pub min: Option<[f32; 3]> = .None
+    pub max: Option<[f32; 3]> = .None
+    pub layer: Option<u32> = .None
+    pub has: Vec<str> = []
+    pub measures: Vec<Measure> = []
+}
+
+/// A number to add up over all actors that a query finds, such as `["Body", "mass"]` or
+/// `["Transform", "translation", "1"]`.
+pub struct Measure {
+    pub name: str
+    pub path: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Found {
+    pub id: Id
+    /// To the point of the query, or 0.
+    pub distance: f64
+}
+
+@derive(Eq, Show)
+pub struct Total {
+    pub name: str
+    /// How many actors have the number.
+    pub samples: u64
+    pub missing: u64
+    pub sum: f64
+    /// 0 without samples.
+    pub min: f64
+    pub max: f64
+    pub mean: f64
+}
+
+pub struct Answer {
+    /// How many actors fit, with those past the limit.
+    pub count: u64
+    pub truncated: bool
+    pub rows: Vec<Found>
+    pub totals: Vec<Total>
+}
+
+priv const NEEDS_CENTER: str = "invalid_query radius needs a center and nonnegative distance"
+
+priv fn finite(v: [f32; 3]) -> bool { std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]) }
+priv fn wide(v: [f32; 3]) -> [f64; 3] { [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()] }
+
+/// What is wrong with a query, or nothing.
+fn Frame.refused(f: Frame, q: Query) -> Option<str> {
+    if q.limit > 65536u32 { return .Some("invalid_query limit must be 0..65536") }
+    if q.tag is .Some(t) && t.len() == 0u64 { return .Some("invalid_query tag") }
+    for k in q.has { if !f.may_read(k) { return .Some("invalid_query undeclared read ${k}") } }
+    if (q.near is .Some(_) || q.min is .Some(_) || q.max is .Some(_)) && f.l.call.readable & READ_TRANSFORM == 0u32 {
+        return .Some("invalid_query undeclared read Transform")
+    }
+    for v in [q.near, q.min, q.max] {
+        if v is .Some(p) && !finite(p) { return .Some("invalid_query expected a finite three-vector") }
+    }
+    if q.min is .Some(lo) && q.max is .Some(hi) && (lo[0] > hi[0] || lo[1] > hi[1] || lo[2] > hi[2]) { return .Some("invalid_query empty bounds") }
+    if q.radius is .Some(r) && (q.near is .None || !std.f32.is_finite(r) || r < 0.0f32) { return .Some(NEEDS_CENTER) }
+    for m in q.measures {
+        let b: [u8] = m.name
+        if b.len() == 0u64 || b.len() > 64u64 || b[0] == 95u8 { return .Some("invalid_query aggregate name") }
+        if m.path.len() == 0u64 || m.path.len() > 8u64 { return .Some("invalid_query aggregate needs a component path") }
+        if !f.may_read(m.path[0]) { return .Some("invalid_query undeclared read ${m.path[0]}") }
+        for p in m.path { if p.len() == 0u64 || p.len() > 96u64 { return .Some("invalid_query aggregate path") } }
+    }
+    .None
+}
+
+/// The actors that fit a query.
+pub fn Frame.query(mut f: Frame, q: Query, @caller site: std.Site) -> Answer {
+    let out = Answer { count: 0u64, truncated: false, rows: [], totals: [] }
+    if f.refused(q) is .Some(why) {
+        f.note(site, why)
+        return out
+    }
+    for m in q.measures { out.totals.push(Total { name: m.name.clone(), samples: 0u64, missing: 0u64, sum: 0.0, min: 0.0, max: 0.0, mean: 0.0 }) }
+    let tag = if q.tag is .Some(t) { f.l.word(t) } else { NONE }
+    if q.tag is .Some(_) && tag == NONE { return out }
+    let has: Vec<(u32, u32)> = [(component_bit(k), f.l.word(k)) for k in q.has]
+    let near = wide(q.near ?? [0.0f32, 0.0f32, 0.0f32])
+    let radius = (q.radius ?? 0.0f32).to_f64()
+    let (lo, hi) = box_of(q)
+    let some: Option<Vec<u32>> = if q.radius is .None && q.min is .None && q.max is .None { .None } else { f.within(lo, hi) }
+    let n = if some is .Some(list) { list.len() } else { f.l.order.len() }
+    for k in 0u64..n {
+        let at = if some is .Some(list) { list[k].to_u64() } else { k }
+        let index = f.l.order[at]
+        let i = index.to_u64()
+        let a = f.l.actors[i]
+        if tag != NONE && !f.l.has_link(a.tags, tag) { continue }
+        if q.layer is .Some(mask) && a.layer & mask == 0u32 { continue }
+        let all = for h in has { if !f.l.holds(i, h.0, h.1) { break false } } else { true }
+        if !all { continue }
+        let p = f.l.poses[i].translation
+        if q.min is .Some(v) && (p[0] < v[0] || p[1] < v[1] || p[2] < v[2]) { continue }
+        if q.max is .Some(v) && (p[0] > v[0] || p[1] > v[1] || p[2] > v[2]) { continue }
+        let distance = 0.0
+        if q.near is .Some(_) {
+            let d = wide(p)
+            let dx = d[0] - near[0]
+            let dy = d[1] - near[1]
+            let dz = d[2] - near[2]
+            distance = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            if q.radius is .Some(_) && distance > radius { continue }
+        }
+        for j in 0u64..q.measures.len() { f.measure(site, i, q.measures[j], mut out.totals[j]) }
+        out.count += 1u64
+        out.rows.push(Found { id: Id { index, generation: a.generation }, distance })
+    }
+    // The actors come in the order of their names, and a stable sort leaves ties so.
+    if q.near is .Some(_) { out.rows.sort_by({ a, b => a.distance.cmp(b.distance) }) }
+    out.truncated = out.count > q.limit.to_u64()
+    out.rows.truncate(q.limit.to_u64())
+    for i in 0u64..out.totals.len() {
+        if out.totals[i].samples > 0u64 { out.totals[i].mean = out.totals[i].sum / out.totals[i].samples.to_f64() }
+    }
+    out
+}
+
+/// The box that everything lies in that a query can find.
+priv fn box_of(q: Query) -> ([f32; 3], [f32; 3]) {
+    let far = 3.4028235e38f32
+    let lo = q.min ?? [-far, -far, -far]
+    let hi = q.max ?? [far, far, far]
+    if q.near is .Some(c) && q.radius is .Some(r) {
+        for i in 0u64..3u64 {
+            // A little more than the radius, since both ends are rounded. Distances decide.
+            let wider = r + (r + std.f32.abs(c[i])) * 0.000001f32
+            lo[i] = std.num.max(lo[i], c[i] - wider)
+            hi[i] = std.num.min(hi[i], c[i] + wider)
+        }
+    }
+    (lo, hi)
+}
+
+fn Frame.measure(mut f: Frame, site: std.Site, i: u64, m: Measure, mut t: Total) {
+    let v = f.number(site, i, m)
+    if v is .Some(x) {
+        let sum = t.sum + x
+        if !std.f64.is_finite(sum) {
+            let why = "invalid_query ${m.name} requires finite numbers"
+            f.note(site, why)
+            return
+        }
+        if t.samples == 0u64 || x < t.min { t.min = x }
+        if t.samples == 0u64 || x > t.max { t.max = x }
+        t.samples += 1u64
+        t.sum = sum
+    } else { t.missing += 1u64 }
+}
+
+/// A number inside a component. The engine looks for those that do not stand in the rows.
+fn Frame.number(mut f: Frame, site: std.Site, i: u64, m: Measure) -> Option<f64> {
+    let bit = component_bit(m.path[0])
+    if !f.l.holds(i, bit, f.l.word(m.path[0])) { return .None }
+    if m.path.len() == 3u64 {
+        let k = digit(m.path[2])
+        if bit == READ_TRANSFORM && m.path[1] == "translation" && k < 3u64 { return .Some(f.l.poses[i].translation[k].to_f64()) }
+        if bit == READ_TRANSFORM && m.path[1] == "scale" && k < 3u64 { return .Some(f.l.poses[i].scale[k].to_f64()) }
+        if bit == READ_TRANSFORM && m.path[1] == "rotation" && k < 4u64 { return .Some(f.l.poses[i].rotation[k].to_f64()) }
+        if bit == READ_BODY && m.path[1] == "velocity" && k < 3u64 { return .Some(f.l.bodies[i].velocity[k].to_f64()) }
+        if bit == READ_BODY && m.path[1] == "angularVelocity" && k < 3u64 { return .Some(f.l.bodies[i].angular_velocity[k].to_f64()) }
+    }
+    if m.path.len() == 2u64 {
+        if bit == READ_BODY && m.path[1] == "mass" { return .Some(f.l.bodies[i].mass.to_f64()) }
+        if bit == READ_VISUAL && m.path[1] == "seconds" { return .Some(f.l.looks[i].seconds.to_f64()) }
+        if bit == READ_VISUAL && m.path[1] == "emission" { return .Some(f.l.looks[i].emission.to_f64()) }
+        if bit == READ_VISUAL && m.path[1] == "opacity" { return .Some(f.l.looks[i].opacity.to_f64()) }
+    }
+    let question = "[${i},${std.json.encode(m.path)}]"
+    let .Some(text) = f.asked(site, ASK_NUMBER, question) else { return .None }
+    if text.len() == 0u64 { return .None }
+    let v = try std.json.decode<f64>(text)
+    if v is .Ok(x) { return .Some(x) }
+    let why = "invalid_query ${m.name} requires finite numbers"
+    f.note(site, why)
+    .None
+}
+
+priv fn digit(t: str) -> u64 {
+    let b: [u8] = t
+    if b.len() == 1u64 && b[0] >= 48u8 && b[0] <= 57u8 { (b[0] - 48u8).to_u64() } else { 99u64 }
+}
+
+// --- Where actors are
+
+/// The actors of a call by the square of the ground that they stand on, for queries with a box.
+struct Places {
+    from: [f32; 2]
+    /// Squares in a metre.
+    per: [f32; 2]
+    size: [u64; 2]
+    starts: Vec<u32>
+    /// Places in `order`, square after square.
+    list: Vec<u32>
+}
+
+/// The places in `order` of the actors that can be in a box, in ascending order, or nothing if going
+/// through all of them is as good. The first query goes without a table, since it would cost more than it saves.
+fn Frame.within(mut f: Frame, lo: [f32; 3], hi: [f32; 3]) -> Option<Vec<u32>> {
+    if f.l.order.len() < 64u64 { return .None }
+    f.boxes += 1u32
+    if f.boxes < 2u32 { return .None }
+    if f.places is .None { f.places = f.l.sort_places() }
+    let .Some(p) = f.places else { return .None }
+    let x0 = square(lo[0], p.from[0], p.per[0], p.size[0])
+    let x1 = square(hi[0], p.from[0], p.per[0], p.size[0])
+    let z0 = square(lo[2], p.from[1], p.per[1], p.size[1])
+    let z1 = square(hi[2], p.from[1], p.per[1], p.size[1])
+    if x1 < x0 || z1 < z0 { return .Some([]) }
+    if (x1 - x0 + 1u64) * (z1 - z0 + 1u64) * 2u64 > p.size[0] * p.size[1] { return .None }
+    let out: Vec<u32> = []
+    for z in z0..z1 + 1u64 {
+        let row = z * p.size[0]
+        for k in p.starts[row + x0].to_u64()..p.starts[row + x1 + 1u64].to_u64() { out.push(p.list[k]) }
+    }
+    out.sort()
+    .Some(move out)
+}
+
+@inline
+priv fn square(v: f32, from: f32, per: f32, n: u64) -> u64 {
+    let k = (v - from) * per
+    if !(k > 0.0f32) { return 0u64 }
+    let last = (n - 1u64).to_f32()
+    if k >= last { n - 1u64 } else { k.to_u64() }
+}
+
+/// The table, or nothing if an actor is nowhere.
+fn Lent.sort_places(l: Lent) -> Option<Places> {
+    let n = l.order.len()
+    let lo = [3.4028235e38f32, 3.4028235e38f32]
+    let hi = [-3.4028235e38f32, -3.4028235e38f32]
+    for i in l.order {
+        let t = l.poses[i.to_u64()].translation
+        if !finite(t) { return .None }
+        lo = [std.num.min(lo[0], t[0]), std.num.min(lo[1], t[2])]
+        hi = [std.num.max(hi[0], t[0]), std.num.max(hi[1], t[2])]
+    }
+    let side = 1u64
+    while side * side * 2u64 < n { side += 1u64 }
+    let per = [side.to_f32() / std.num.max(hi[0] - lo[0], 0.001f32), side.to_f32() / std.num.max(hi[1] - lo[1], 0.001f32)]
+    let size = [side, side]
+    let starts = Vec.filled<u32>(side * side + 1u64, 0u32)
+    let at: Vec<u32> = Vec.with_capacity(n)
+    for i in l.order {
+        let t = l.poses[i.to_u64()].translation
+        let k = square(t[2], lo[1], per[1], side) * side + square(t[0], lo[0], per[0], side)
+        at.push(k.to_u32())
+        starts[k + 1u64] += 1u32
+    }
+    for k in 0u64..side * side { starts[k + 1u64] += starts[k] }
+    let next = starts.clone()
+    let list = Vec.filled<u32>(n, 0u32)
+    for i in 0u64..n {
+        let k = at[i].to_u64()
+        list[next[k].to_u64()] = i.to_u32()
+        next[k] += 1u32
+    }
+    .Some(Places { from: lo, per, size, starts, list })
+}
+
+// --- Parents and children
+
+fn Frame.graph(mut f: Frame, @caller site: std.Site) -> bool {
+    if f.l.call.flags & CALL_GRAPH == 0u32 { f.note(site, NO_GRAPH) }
+    f.l.call.flags & CALL_GRAPH != 0u32
+}
+
+/// The actor above, if scripts can see it.
+pub fn Frame.parent<W: Who>(mut f: Frame, who: W, @caller site: std.Site) -> Option<Id> {
+    if !f.graph(site) { return .None }
+    let id = f.need(site, who)
+    if id.index == NONE || !f.stands(id) { return .None }
+    f.id_at(f.l.actors[id.index.to_u64()].parent)
+}
+
+pub fn Frame.children<W: Who>(mut f: Frame, who: W, @caller site: std.Site) -> Vec<Id> {
+    if !f.graph(site) { return [] }
+    let id = f.need(site, who)
+    if id.index == NONE || !f.stands(id) { return [] }
+    f.kids(id.index)
+}
+
+fn Frame.kids(f: Frame, index: u32) -> Vec<Id> {
+    let s = f.l.actors[index.to_u64()].children
+    let out: Vec<Id> = []
+    for i in s.from.to_u64()..s.to.to_u64() { if f.id_at(f.l.links[i]) is .Some(id) { out.push(id) } }
+    out
+}
+
+/// All actors above, the nearest first.
+pub fn Frame.ancestors<W: Who>(mut f: Frame, who: W, @caller site: std.Site) -> Vec<Id> {
+    if !f.graph(site) { return [] }
+    let id = f.need(site, who)
+    let out: Vec<Id> = []
+    if id.index == NONE || !f.stands(id) { return out }
+    let at = id.index
+    for _ in 0u64..f.l.actors.len() {
+        let .Some(up) = f.id_at(f.l.actors[at.to_u64()].parent) else { break }
+        if up == id { break }
+        out.push(up)
+        at = up.index
+    }
+    out
+}
+
+/// How deep to look below an actor, and for what.
+pub struct Below {
+    /// From 1 to 32 steps.
+    pub max_depth: Option<u32> = .None
+    /// Only actors with one of these tags.
+    pub tags: Vec<str> = []
+}
+
+/// All actors below, every one before its children.
+pub fn Frame.descendants<W: Who>(mut f: Frame, who: W, below: Below, @caller site: std.Site) -> Vec<Id> {
+    if !f.graph(site) { return [] }
+    if below.max_depth is .Some(d) && (d < 1u32 || d > 32u32) {
+        f.note(site, "invalid_maxDepth")
+        return []
+    }
+    let empty = for t in below.tags { if t.len() == 0u64 { break true } } else { false }
+    if below.tags.len() > 32u64 || empty {
+        f.note(site, "invalid_tags")
+        return []
+    }
+    let id = f.need(site, who)
+    if id.index == NONE || !f.stands(id) { return [] }
+    let deepest = below.max_depth ?? NONE
+    let words: Vec<u32> = [f.l.word(t) for t in below.tags]
+    let out: Vec<Id> = []
+    let open: Vec<(Id, u32)> = []
+    f.push_kids(mut open, id.index, 1u32)
+    // Every actor is a child once, so more steps are a loop.
+    for _ in 0u64..f.l.actors.len() {
+        let .Ok((next, depth)) = try open.pop() else { break }
+        let tags = f.l.actors[next.index.to_u64()].tags
+        let fits = for w in words { if w != NONE && f.l.has_link(tags, w) { break true } } else { words.len() == 0u64 }
+        if fits { out.push(next) }
+        if depth < deepest { f.push_kids(mut open, next.index, depth + 1u32) }
+    }
+    out
+}
+
+fn Frame.push_kids(f: Frame, mut open: Vec<(Id, u32)>, index: u32, depth: u32) {
+    let kids = f.kids(index)
+    let i = kids.len()
+    while i > 0u64 {
+        i -= 1u64
+        open.push((kids[i], depth))
+    }
+}
+
+/// The nearest actor below with that name in the scene. Tags count too, after the names of the same depth.
+pub fn Frame.find_child<W: Who>(mut f: Frame, who: W, name: str, @caller site: std.Site) -> Option<Id> {
+    if !f.graph(site) { return .None }
+    if name.len() == 0u64 {
+        f.note(site, "findChild requires a nonempty name or tag")
+        return .None
+    }
+    let id = f.need(site, who)
+    if id.index == NONE || !f.stands(id) { return .None }
+    let word = f.l.word(name)
+    let suffix = "--${name}"
+    let level = f.kids(id.index)
+    for _ in 0u64..f.l.actors.len() {
+        if level.len() == 0u64 { break }
+        for k in level {
+            let a = f.l.actors[k.index.to_u64()]
+            if (word != NONE && a.label == word) || f.l.text(a.name).ends_with(suffix) { return .Some(k) }
+        }
+        for k in level { if word != NONE && f.l.has_link(f.l.actors[k.index.to_u64()].tags, word) { return .Some(k) } }
+        let next: Vec<Id> = []
+        for k in level { for c in f.kids(k.index) { next.push(c) } }
+        level = next
+    }
+    .None
+}
+"#

@@ -1,0 +1,58 @@
+/// Texts that a program carries in several files: a custom build takes all of them or none.
+namespace pe
+
+priv fn text_files_in(folder: str, start: str) -> Vec<str> needs { std.sys.Fs } {
+    let found = Vec.new<str>()
+    let entries = std.sys.Fs.list(folder) catch { _ => return found }
+    for e in entries {
+        if e.name.starts_with(start) && e.name.ends_with(".blood") { found.push(e.name.clone()) }
+    }
+    pe_codec.sort_strings(mut found)
+    found
+}
+
+priv fn staged_pe(output: str, plugin: str) -> bool needs { std.sys.Fs } {
+    let ids = Vec.new<str>()
+    ids.push(plugin.clone())
+    execute_custom_build(CustomBuildRequest {
+        target: .Pe
+        output_dir: output.clone()
+        project_dir: .None
+        selection: .Explicit { ids: move ids }
+        third_party: Vec.new<ThirdPartyPlugin>()
+        compile: false
+        release: false
+        force: false
+        engine_root: "."
+    }) is .Ok(_)
+}
+
+test "a custom engine holds every file of the recipes with the modeler and none without it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = test_folder.fresh("custom-recipe-files")
+        let all = text_files_in("targets/pe/src", "recipe_files")
+        assert all.len() > 14u64 && all.contains("recipe_files.blood") && all.contains("recipe_files_book.blood")
+
+        assert staged_pe("${tmp}/with", "modeler")
+        std.test.assert_eq("recipes with the modeler", text_files_in("${tmp}/with/program/src", "recipe_files"), all)
+        assert staged_pe("${tmp}/without", "ocean")
+        assert text_files_in("${tmp}/without/program/src", "recipe_files").is_empty()
+        assert std.sys.Fs.exists("${tmp}/without/program/src/main.blood") catch { _ => false }
+    }
+}
+
+test "a custom engine keeps the script interface in one file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let out = "${test_folder.fresh("custom-play-files")}/out"
+        assert text_files_in("packages/pe-script/src", "play_files_").len() > 7u64
+        assert staged_pe(out, "ocean")
+        let files = text_files_in("${out}/packages/pe-script/src", "play_files")
+        assert files.len() == 1u64 && files[0u64] == "play_files.blood"
+        let table = std.sys.Fs.read_text("${out}/packages/pe-script/src/play_files.blood") catch { _ => "" }
+        for name in text_files_in("${out}/packages/pe-play/src", "") {
+            if name.ends_with("_tests.blood") { continue }
+            let source = std.sys.Fs.read_text("${out}/packages/pe-play/src/${name}") catch { _ => "missing" }
+            assert table.contains("(r#\"src/${name}\"#, r#\"${source}\"#),")
+        }
+    }
+}

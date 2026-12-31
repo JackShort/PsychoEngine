@@ -1,0 +1,405 @@
+/// Chunk 2/2 of `plugins/atmosphere/shaders/clouds.wgsl`.
+/// `scripts/cloud_text.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_atmosphere
+
+priv const RAW_WGSL_CLOUDS_PART_1: str = r#"
+// ---------------------------------------------------------------------------
+// Entry Point 4: Sun-aligned 2D Volumetric Cloud Shadow Map
+// Stores (transmittance, bottom_alt_m, top_alt_m, optical_depth) in Rgba16Float.
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8)
+fn cloud_shadow_bake(@builtin(global_invocation_id) gid: vec3u) {
+    let size = textureDimensions(cloud_out_a);
+    if any(gid.xy >= size) { return; }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(size);
+    if f.cloud_ctrl.y == 0u || f.sun.y <= 0.015 {
+        textureStore(cloud_out_a, vec2i(gid.xy), vec4f(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    // Reconstruct the world point on the horizontal plane y = base_world_y that
+    // projects to `uv` under the sun-aligned orthographic rows (cloud_shadow_u, cloud_shadow_v).
+    let l = normalize(f.sun.xyz);
+    let u_axis = f.cloud_shadow_u.xyz;
+    let v_axis = f.cloud_shadow_v.xyz;
+    let u_len2 = max(dot(u_axis, u_axis), 1e-12);
+    let v_len2 = max(dot(v_axis, v_axis), 1e-12);
+    let rx = u_axis / u_len2;
+    let ry = v_axis / v_len2;
+    // Origin on the plane perpendicular to L passing through center C:
+    let du = uv.x - f.cloud_shadow_u.w;
+    let dv = uv.y - f.cloud_shadow_v.w;
+    let p_perp = rx * du + ry * dv;
+    // Shift along L so the sample starts on the cloud base plane y = base_world_y.
+    let base_y = f.cloud_shell.y;
+    let thick = max(f.cloud_shell.z, 100.0);
+    let t_base = (base_y - p_perp.y) / max(l.y, 0.05);
+    let p_base = p_perp + l * t_base;
+    let path_len = min(thick / max(l.y, 0.12), thick * 6.5);
+    let steps = select(12u, 8u, f.settings.x != 0u);
+    let dt = path_len / f32(steps);
+    let h0 = base_y - f.aerial.z;
+    let h1 = h0 + thick;
+    let has_cumulus = f.cloud_shape.x > 0.0001 && f.cloud_shape.z > 0.0001;
+    var tau = 0.0;
+    var bottom_alt = h1;
+    var top_alt = h0;
+    var hit = false;
+    if has_cumulus {
+        for (var i = 0u; i < steps; i++) {
+            let s = (f32(i) + 0.5) * dt;
+            let p = p_base + l * s;
+            let alt = planet_altitude(p);
+            let sig = cloud_density_sample(p, alt, 0.0, false);
+            if sig > 1e-5 {
+                tau += sig * dt;
+                bottom_alt = min(bottom_alt, alt);
+                top_alt = max(top_alt, alt);
+                hit = true;
+            }
+        }
+    }
+    // Multi-scatter softened shadow transmittance controlled by shadows.strength.
+    let raw_t = exp(-tau * 0.65) * 0.72 + exp(-tau * 0.18) * 0.28;
+    let trans = mix(1.0, sat(raw_t), sat(f.cloud_light.z));
+    if !hit {
+        bottom_alt = h0;
+        top_alt = h0;
+    }
+    textureStore(cloud_out_a, vec2i(gid.xy), vec4f(trans, bottom_alt, top_alt, min(tau, 64.0)));
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 5: Cloud-composited Equirectangular Procedural Sky Dome
+// Couples planet-scale clouds into reflections, water, and DDGI probes.
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8)
+fn cloud_sky_bake(@builtin(global_invocation_id) gid: vec3u) {
+    let size = textureDimensions(cloud_out_a);
+    if any(gid.xy >= size) { return; }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(size);
+    let phi = (uv.x - 0.5) * TAU;
+    let theta = uv.y * PI;
+    let sin_t = sin(theta);
+    let ray = normalize(vec3f(cos(phi) * sin_t, cos(theta), sin(phi) * sin_t));
+    var sky = integrated_sky(ray);
+    // Lower hemisphere uses a soft ground-albedo bounce so water/metal/probes
+    // looking downward get consistent overcast bounce when clouds are active.
+    if ray.y < -0.02 && f.trail.w < 0.5 {
+        let ground_alb = select(f.land.rgb, vec3f(0.18, 0.20, 0.16), f.land.w > 0.5);
+        let avg_t = mix(1.0, 0.38, sat(f.cloud_shape.x));
+        let ground_col = ground_alb * (sunlight() * max(0.0, f.sun.y) * avg_t * 0.31831 + sky_ambient() * 0.9);
+        sky = mix(sky, ground_col, smoothstep(-0.02, -0.22, ray.y));
+    }
+    let steps = select(24u, 14u, f.settings.x != 0u);
+    let s_steps = select(4u, 3u, f.settings.x != 0u);
+    let res = cloud_march(f.eye.xyz, ray, 0.0, 1e7, false, 0.5, steps, s_steps, false);
+    let out_rgb = min(sky * res.trans + res.rad, vec3f(65000.0));
+    textureStore(cloud_out_a, vec2i(gid.xy), vec4f(out_rgb, res.trans));
+}
+
+// ---------------------------------------------------------------------------
+// Depth & Temporal Reprojection Helpers
+// ---------------------------------------------------------------------------
+fn cloud_half_depth(cid: vec2u, full_dim: vec2i) -> vec3f {
+    let base = vec2i(cid * 2u);
+    let p00 = clamp(base, vec2i(0), full_dim - vec2i(1));
+    let p10 = clamp(base + vec2i(1, 0), vec2i(0), full_dim - vec2i(1));
+    let p01 = clamp(base + vec2i(0, 1), vec2i(0), full_dim - vec2i(1));
+    let p11 = clamp(base + vec2i(1, 1), vec2i(0), full_dim - vec2i(1));
+    let z00 = textureLoad(cloud_scene_depth, p00, 0);
+    let z10 = textureLoad(cloud_scene_depth, p10, 0);
+    let z01 = textureLoad(cloud_scene_depth, p01, 0);
+    let z11 = textureLoad(cloud_scene_depth, p11, 0);
+    let z_min = min(min(z00, z10), min(z01, z11));
+    let z_max = max(max(z00, z10), max(z01, z11));
+    // Alternate min/max across adjacent half-res texels so every silhouette edge
+    // carries both foreground and background depth in its 2x2 bilateral stencil.
+    let pick_max = ((cid.x + cid.y) & 1u) == 1u;
+    let z_rep = select(z_min, z_max, pick_max);
+    return vec3f(z_rep, z_min, z_max);
+}
+
+fn cloud_ray_and_dist(uv: vec2f, z: f32) -> vec4f {
+    let solid = z > 0.0;
+    let fr = camera_ray(uv);
+    let len_fr = max(length(fr), 1e-6);
+    let dir = fr / len_fr;
+    let d = select(1e7, camera_axial(z) * len_fr, solid);
+    return vec4f(dir, d);
+}
+
+// Trace and resolve must agree on the current 2x2 Bayer phase: [0, 2; 3, 1].
+fn cloud_on_phase(cid: vec2u) -> bool {
+    let order = 2u * ((cid.x ^ cid.y) & 1u) + (cid.y & 1u);
+    return order == (u32(f.cloud_motion.w) & 3u);
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 6: Half-Resolution Depth-Aware Volumetric Cloud Raymarch
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8)
+fn cloud_trace(@builtin(global_invocation_id) gid: vec3u) {
+    let cdim = textureDimensions(cloud_out_a);
+    if any(gid.xy >= cdim) { return; }
+    let full_dim = vec2i(f.screen.xy);
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(cdim);
+    let zs = cloud_half_depth(gid.xy, full_dim);
+    let z_rep = zs.x;
+    let solid = z_rep > 0.0;
+    let rd = cloud_ray_and_dist(uv, z_rep);
+    let ray = rd.xyz;
+    let scene_d = rd.w;
+    let log_scene_d = select(20.0, log2(1.0 + scene_d), solid);
+
+    // A known clear ray is fresh even on the frames between Bayer samples.
+    // Mark it separately to keep the last sky from bleeding into a foreground edge.
+    if solid && below_clouds(scene_d) {
+        textureStore(cloud_out_a, vec2i(gid.xy), vec4f(0.0, 0.0, 0.0, 1.0));
+        textureStore(cloud_out_b, vec2i(gid.xy), vec4f(log_scene_d, 0.0, 2.0, 0.0));
+        return;
+    }
+
+    let temporal_on = (f.cloud_ctrl.w & 1u) != 0u && f.aux.x >= 0.0;
+    let is_reset = f.settings.y != 0u || !temporal_on;
+    var should_trace = is_reset || cloud_on_phase(gid.xy);
+
+    // Force fresh trace at depth silhouette edges or disoccluded regions so
+    // checkerboard skipping never lags behind fast pans or object silhouettes.
+    if !should_trace {
+        let silhouette = ((zs.y > 0.0) != (zs.z > 0.0)) || (camera_axial(zs.y) > camera_axial(zs.z) * 1.18);
+        if silhouette {
+            should_trace = true;
+        } else {
+            let prev_here = textureLoad(cloud_meta_prev, vec2i(gid.xy), 0);
+            let est_d = select(max(120.0, exp2(clamp(prev_here.y, 1.0, 20.0)) - 1.0), scene_d, solid);
+            let p_clip = f.previous * vec4f(f.eye.xyz + ray * est_d, 1.0);
+            let p_uv = uv_for(p_clip);
+            if p_clip.w <= 0.05 || any(p_uv <= vec2f(0.006)) || any(p_uv >= vec2f(0.994)) || prev_here.z < 0.05 {
+                should_trace = true;
+            } else {
+                let p_meta = textureSampleLevel(cloud_meta_prev, cloud_clamp_sampler, p_uv, 0.0);
+                let prev_sky = p_meta.x > 19.0;
+                if solid == prev_sky || abs(log_scene_d - p_meta.x) > 0.35 {
+                    should_trace = true;
+                }
+            }
+        }
+    }
+
+    if !should_trace {
+        textureStore(cloud_out_a, vec2i(gid.xy), vec4f(0.0, 0.0, 0.0, 1.0));
+        textureStore(cloud_out_b, vec2i(gid.xy), vec4f(log_scene_d, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    let ign = fract(52.9829189 * fract(dot(vec2f(gid.xy), vec2f(0.06711056, 0.00583715))));
+    let jitter = select(ign, fract(ign + f32(u32(f.cloud_motion.w) & 63u) * 0.61803399), temporal_on && !is_reset);
+    let film = f.aux.x < 0.0;
+    var steps = select(select(56u, 32u, f.settings.x != 0u), 84u, film);
+    // When a turn uncovers sky, neither cloud history nor the temporal
+    // pass has a previous ray. Split the integration intervals for that
+    // first picture instead of exposing the coarse jitter pattern.
+    if temporal_on && !is_reset && !solid {
+        let previous_ray = f.previous * vec4f(ray, 0.0);
+        if previous_ray.w <= 0.05 || any(abs(uv_for(previous_ray) - 0.5) >= vec2f(0.498)) {
+            steps *= 2u;
+        }
+    }
+    let s_steps = select(select(6u, 4u, f.settings.x != 0u), 6u, film);
+    let near_t = near_along(ray);
+    let res = cloud_march(f.eye.xyz, ray, near_t, scene_d, solid, jitter, steps, s_steps, true);
+    let log_cloud_d = select(0.0, log2(1.0 + res.depth), res.depth > 0.0);
+    textureStore(cloud_out_a, vec2i(gid.xy), vec4f(min(res.rad, vec3f(65000.0)), sat(res.trans)));
+    textureStore(cloud_out_b, vec2i(gid.xy), vec4f(log_scene_d, log_cloud_d, 1.0, 1.0 - sat(res.trans)));
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 7: Temporal Reprojection & Neighborhood-Clamped Cloud Resolve
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8)
+fn cloud_resolve(@builtin(global_invocation_id) gid: vec3u) {
+    let cdim = textureDimensions(cloud_out_a);
+    if any(gid.xy >= cdim) { return; }
+    let ipx = vec2i(gid.xy);
+    let cmax = vec2i(cdim) - vec2i(1);
+    let raw_col = textureLoad(cloud_raw_in, ipx, 0);
+    let raw_meta = textureLoad(cloud_raw_meta_in, ipx, 0);
+    let is_fresh = raw_meta.z > 0.5;
+    let temporal_on = (f.cloud_ctrl.w & 1u) != 0u && f.aux.x >= 0.0;
+    let is_reset = f.settings.y != 0u || !temporal_on;
+
+    if is_reset || raw_meta.z > 1.5 {
+        let out_c = vec4f(max(vec3f(0.0), raw_col.rgb), sat(raw_col.a));
+        textureStore(cloud_out_a, ipx, out_c);
+        textureStore(cloud_out_b, ipx, vec4f(raw_meta.x, raw_meta.y, 0.20, 1.0 - out_c.a));
+        return;
+    }
+
+    // A contiguous 3x3 around a Bayer trace contains only that one fresh
+    // sample. Its zero variance would clamp the entire history to a single
+    // jittered ray. Gather the nine fresh lattice sites instead. Keep the
+    // nearest taps for skipped sites and forced traces at silhouettes.
+    let tap_stride = select(1, 2, cloud_on_phase(gid.xy));
+    let cur_sky = raw_meta.x > 19.0;
+    var m1 = vec4f(0.0);
+    var m2 = vec4f(0.0);
+    var lo = vec4f(65000.0);
+    var hi = vec4f(0.0);
+    var dist_sum = 0.0;
+    var dist_count = 0.0;
+    var count = 0.0;
+    for (var oy = -1; oy <= 1; oy++) {
+        for (var ox = -1; ox <= 1; ox++) {
+            let np = clamp(ipx + vec2i(ox, oy) * tap_stride, vec2i(0), cmax);
+            let nm = textureLoad(cloud_raw_meta_in, np, 0);
+            if nm.z <= 0.5 { continue; }
+            let n_sky = nm.x > 19.0;
+            if n_sky != cur_sky { continue; }
+            if !cur_sky && abs(nm.x - raw_meta.x) > 0.65 { continue; }
+            let nc = textureLoad(cloud_raw_in, np, 0);
+            m1 += nc;
+            m2 += nc * nc;
+            lo = min(lo, nc);
+            hi = max(hi, nc);
+            if nm.y > 0.05 {
+                dist_sum += nm.y;
+                dist_count += 1.0;
+            }
+            count += 1.0;
+        }
+    }
+    let fallback_col = select(raw_col, m1 / max(count, 1.0), !is_fresh && count > 0.0);
+    let fallback_dist = select(raw_meta.y, select(0.0, dist_sum / max(dist_count, 1.0), dist_count > 0.5), !is_fresh && count > 0.0);
+
+    // Reproject using weighted 3D cloud hit point (exact for ground, fly-through & orbit).
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(cdim);
+    let z_approx = select(0.0, textureLoad(cloud_scene_depth, min(vec2i(gid.xy * 2u), vec2i(f.screen.xy) - vec2i(1)), 0), !cur_sky);
+    let rd = cloud_ray_and_dist(uv, z_approx);
+    let prev_local = textureLoad(cloud_meta_prev, ipx, 0);
+    let use_log_d = select(prev_local.y, fallback_dist, fallback_dist > 0.05);
+    let cloud_d = select(max(80.0, exp2(clamp(use_log_d, 1.0, 20.0)) - 1.0), rd.w, !cur_sky && use_log_d <= 0.05);
+    let p_clip = f.previous * vec4f(f.eye.xyz + rd.xyz * cloud_d, 1.0);
+    let p_uv = uv_for(p_clip);
+
+    var out_col = fallback_col;
+    var out_dist = fallback_dist;
+    var out_age = 0.20;
+
+    if p_clip.w > 0.05 && all(p_uv > vec2f(0.002)) && all(p_uv < vec2f(0.998)) {
+        let hist_col = textureSampleLevel(cloud_hist_prev, cloud_clamp_sampler, p_uv, 0.0);
+        let hist_meta = textureSampleLevel(cloud_meta_prev, cloud_clamp_sampler, p_uv, 0.0);
+        let hist_sky = hist_meta.x > 19.0;
+        let depth_ok = (hist_sky == cur_sky) && (cur_sky || abs(hist_meta.x - raw_meta.x) < 0.50);
+        if depth_ok && hist_meta.z > 0.01 {
+            var clamped_h = hist_col;
+            // A skipped texel has no new observation. Re-clamping it to a
+            // different pair of noisy neighbors on every phase makes the
+            // lattice visible even at rest. Ignore subpixel camera jitter,
+            // then restore clipping as the reprojected footprint moves.
+            let motion_px = length((p_uv - uv) * vec2f(cdim));
+            let clip_weight = select(smoothstep(0.75, 2.0, motion_px), 1.0, is_fresh);
+            if count > 0.5 && clip_weight > 0.0 {
+                let mean = m1 / count;
+                let sigma = sqrt(max(vec4f(0.0), m2 / count - mean * mean));
+                let gamma = select(1.45, 1.85, !is_fresh);
+                let pad = vec4f(0.008, 0.008, 0.008, 0.02);
+                let box_lo = max(lo - pad, mean - sigma * gamma - pad);
+                let box_hi = min(hi + pad, mean + sigma * gamma + pad);
+                clamped_h = mix(hist_col, clamp(hist_col, box_lo, box_hi), clip_weight);
+            }
+            if is_fresh {
+                let blend = mix(0.28, 0.86, sat(hist_meta.z)) * exp(-motion_px * 0.08);
+                out_col = mix(raw_col, clamped_h, blend);
+                out_dist = select(raw_meta.y, mix(raw_meta.y, hist_meta.y, blend), hist_meta.y > 0.05 && raw_meta.y > 0.05);
+                out_age = min(1.0, hist_meta.z + 0.12);
+            } else {
+                // Reprojected non-Bayer pixel: blend lightly toward clamped spatial mean when moving rapidly.
+                let move_w = smoothstep(1.5, 12.0, motion_px) * 0.30;
+                out_col = mix(clamped_h, fallback_col, select(0.0, move_w, count > 0.5));
+                out_dist = select(fallback_dist, hist_meta.y, hist_meta.y > 0.05);
+                out_age = min(1.0, hist_meta.z + 0.04);
+            }
+        }
+    }
+
+    out_col = vec4f(max(vec3f(0.0), out_col.rgb), sat(out_col.a));
+    textureStore(cloud_out_a, ipx, out_col);
+    textureStore(cloud_out_b, ipx, vec4f(raw_meta.x, out_dist, out_age, 1.0 - out_col.a));
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 8: Full-Res Depth-Aware Diagnostic Readout (`view.diagnose` / `view.buffer`)
+// Outputs (linear cloud luminance, transmittance, weighted cloud depth km, opacity).
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8)
+fn cloud_diagnostic(@builtin(global_invocation_id) gid: vec3u) {
+    let fdim = textureDimensions(cloud_out_a);
+    if any(gid.xy >= fdim) { return; }
+    if f.cloud_ctrl.x == 0u {
+        textureStore(cloud_out_a, vec2i(gid.xy), vec4f(0.0, 1.0, 0.0, 0.0));
+        return;
+    }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(fdim);
+    let z = textureLoad(cloud_scene_depth, vec2i(gid.xy), 0);
+    let solid = z > 0.0;
+    let rd = cloud_ray_and_dist(uv, z);
+    if solid && below_clouds(rd.w) {
+        textureStore(cloud_out_a, vec2i(gid.xy), vec4f(0.0, 1.0, 0.0, 0.0));
+        return;
+    }
+    let full_log_d = select(20.0, log2(1.0 + rd.w), solid);
+    let cdim = textureDimensions(cloud_hist_prev);
+    let cmax = vec2i(cdim) - vec2i(1);
+    let pos = uv * vec2f(cdim) - vec2f(0.5);
+    let base = vec2i(floor(pos));
+    let frac = fract(pos);
+    var ws = array<f32, 4>(
+        (1.0 - frac.x) * (1.0 - frac.y),
+        frac.x * (1.0 - frac.y),
+        (1.0 - frac.x) * frac.y,
+        frac.x * frac.y,
+    );
+    var offs = array<vec2i, 4>(vec2i(0, 0), vec2i(1, 0), vec2i(0, 1), vec2i(1, 1));
+    var sum_c = vec4f(0.0);
+    var sum_d = 0.0;
+    var dw_sum = 0.0;
+    var w_sum = 0.0;
+    var best_c = vec4f(0.0, 0.0, 0.0, 1.0);
+    var best_d = 0.0;
+    var best_gap = 1e9;
+    for (var k = 0; k < 4; k++) {
+        let p = clamp(base + offs[k], vec2i(0), cmax);
+        let c = textureLoad(cloud_hist_prev, p, 0);
+        let m = textureLoad(cloud_meta_prev, p, 0);
+        let tap_sky = m.x > 19.0;
+        let gap = abs(full_log_d - m.x);
+        if gap < best_gap {
+            best_gap = gap;
+            best_c = c;
+            best_d = m.y;
+        }
+        var bw = ws[k];
+        if solid == tap_sky {
+            bw *= 1e-6;
+        } else if solid {
+            bw *= exp(-gap * 12.0);
+        }
+        sum_c += c * bw;
+        if m.y > 0.05 {
+            let dw = bw * max(1e-4, 1.0 - sat(c.a));
+            sum_d += m.y * dw;
+            dw_sum += dw;
+        }
+        w_sum += bw;
+    }
+    var col = best_c;
+    var log_d = best_d;
+    if w_sum > 1e-4 {
+        col = sum_c / w_sum;
+        log_d = select(0.0, sum_d / dw_sum, dw_sum > 1e-6);
+    }
+    let opacity = sat(1.0 - col.a);
+    let depth_km = select(0.0, (exp2(clamp(log_d, 0.0, 20.0)) - 1.0) * 0.001, opacity > 1e-4 && log_d > 0.01);
+    textureStore(cloud_out_a, vec2i(gid.xy), vec4f(luma(col.rgb), sat(col.a), min(depth_km, 65000.0), opacity));
+}
+"#

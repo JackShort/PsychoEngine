@@ -39,6 +39,9 @@ KINDS = {".blood", ".wgsl", ".c", ".h", ".cpp", ".hpp", ".m", ".mm"}
 # compiled, the second is linked into the browser player with threads. The engine compares the
 # player's JavaScript with its own web folder, so that needs no mark.
 PINS = {PLAYER: ("scripts/dawn_build.py",), WEB_PLAYER: ("scripts/wasm_threads.ll",)}
+# Files that carry shaders as text, some of them in several parts.
+SHADER_TEXTS = re.compile(
+    r"/src/(wgsl_\w+|shader_files|shaders_text|particle_shader_files|cloud_text\w*|storm_text|game_material_(texts|stdlib)\w*)\.blood$")
 SKIPPED = {"tests", "target", "lib", "node_modules"}
 
 
@@ -122,10 +125,7 @@ def digest(root=ROOT, package=PLAYER):
         # The compiler preserves CRLF inside raw strings. A player built from
         # a converted shader table cannot specialize the same multiline marks
         # as its LF counterpart. Reject it before giving it the same stamp.
-        if name.startswith("packages/pe-render-shaders/src/") or name.endswith((
-            "/shader_files.blood", "/particle_shader_files.blood",
-            "/cloud_text.blood", "/storm_text.blood", "/game_material_texts.blood",
-        )):
+        if name.startswith("packages/pe-render-shaders/src/") or SHADER_TEXTS.search(name):
             require(b"\r\n" not in raw, f"{name} contains CRLF. Restore LF line endings in generated shaders before building.")
         content = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
         state.update(f"{name}\0{content}\n".encode())

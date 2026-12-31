@@ -1,0 +1,674 @@
+/// The complete example programs of the modeler's guide, from `recipes/*.venom`.
+/// `scripts/recipe_texts.py` writes this file. Change those, then run it.
+namespace pe_modeler
+
+priv const GUIDE_MODEL_EXAMPLE_DESK: str = r###"// A walnut pedestal desk: five drawers that slide, a cupboard that opens.
+// The side you sit at is the front, -Z.
+@derive(Copy)
+struct Look { walnut: Material, dark: Material, oak: Material, hide: Material, brass: Material }
+
+const THICK: f64 = 0.022      // carcass boards
+const RAIL: f64 = 0.018       // rails between drawers
+const GAP: f64 = 0.0015
+
+fn board(w: f64, h: f64, d: f64) -> Shape needs { Recipe } { box(w, h, d).bevel("all", mm(2.0)) }
+
+/// A panel whose middle rises towards the front (-Z) on wide sloping margins. A bevel cannot
+/// make this: it takes as much from the front as from the side.
+fn fielded(w: f64, h: f64) -> Shape needs { Recipe } {
+    let slope = cm(3.0)
+    loft([section(rect(w, h), 0.0), section(rect(w - slope * 2.0, h - slope * 2.0), mm(8.0))]).turn(.X, -90.0).add(box(w, h, mm(8.0)).shift([0.0, 0.0, mm(3.0)]))
+}
+
+/// A frame with raised panels, facing -Z, centred. Panels sit 4 mm in their grooves.
+fn panelled(look: Look, w: f64, h: f64, count: u32, stile: f64) -> Shape needs { Recipe } {
+    let n = count.to_f64()
+    let field = (w - stile * (n + 1.0)) / n
+    let post = board(stile, h, THICK)
+    let across = board(field + mm(8.0), stile, THICK)
+    let raised = fielded(field + mm(8.0), h - stile * 2.0 + mm(8.0))
+    let frame: Vec<Shape> = []
+    let bars: Vec<Shape> = []
+    let panels: Vec<Shape> = []
+    for i in 0u32..count + 1u32 {
+        let x = -w / 2.0 + stile * (i.to_f64() + 0.5) + field * i.to_f64()
+        frame.push(post.center_at([x, 0.0, 0.0]))
+        if i == count { continue }
+        for s in [1.0f64, -1.0f64] { bars.push(across.center_at([x + (stile + field) / 2.0, s * (h - stile) / 2.0, 0.0])) }
+        panels.push(raised.shift([x + (stile + field) / 2.0, 0.0, 0.0]).paint(look.dark))
+    }
+    for bar in bars { frame.push(bar) }
+    union(frame).paint(look.walnut).add(panels)
+}
+
+/// The plinth's board on bracket feet, its lower edge cut in a shallow ogee.
+fn skirt(w: f64, h: f64) -> Shape needs { Recipe } {
+    let (leg, rise, half) = (cm(11.0), cm(5.0), w / 2.0)
+    extrude(outline([-half, 0.0], [
+        to([-half + leg * 0.6, 0.0]), curve([[-half + leg * 0.75, rise * 0.7]], [-half + leg, rise * 0.75]), curve([[-half + leg * 1.2, rise]], [-half + leg * 1.5, rise]),
+        to([half - leg * 1.5, rise]), curve([[half - leg * 1.2, rise]], [half - leg, rise * 0.75]), curve([[half - leg * 0.75, rise * 0.7]], [half - leg * 0.6, 0.0]),
+        to([half, 0.0]), to([half, h]), to([-half, h]),
+    ]), mm(20.0), axis: .Z).bevel("all", mm(2.0))
+}
+
+/// A drop handle on two roses.
+fn handle(look: Look, span: f64) -> Shape needs { Recipe } {
+    let x = span / 2.0
+    let rose = revolve(polygon([[0.0, 0.0], [mm(13.0), 0.0], [mm(13.0), mm(2.0)], [mm(9.0), mm(4.0)], [mm(6.0), mm(5.0)], [mm(6.0), mm(12.0)], [0.0, mm(14.0)]]), axis: .Z).turn(.Y, 180.0)
+    // The bail bulges past its roses, like a drop of water.
+    let bail = sweep(circle(mm(4.0)), spline([
+        [-x, 0.0, 0.0], [-x - mm(4.0), -mm(10.0), -mm(2.0)], [-x + mm(8.0), -mm(25.0), -mm(4.0)], [0.0, -mm(30.0), -mm(5.0)],
+        [x - mm(8.0), -mm(25.0), -mm(4.0)], [x + mm(4.0), -mm(10.0), -mm(2.0)], [x, 0.0, 0.0],
+    ]), segments: 10)
+    union([rose.shift([x, 0.0, 0.0]).mirror(.X), bail.shift([0.0, 0.0, -mm(9.0)])]).paint(look.brass)
+}
+
+/// A lock plate with a keyhole.
+fn plate_of(look: Look, h: f64) -> Shape needs { Recipe } {
+    let keyhole = cylinder(mm(3.0), 1.0, axis: .Z).add(box(mm(2.4), mm(10.0), 1.0).shift([0.0, -mm(5.0), 0.0]))
+    extrude(ellipse(h * 0.36, h / 2.0), mm(2.0), axis: .Z).cut(keyhole, label: "keyhole").paint(look.brass)
+}
+
+struct Drawer { name: str, x: f64, bottom: f64, h: f64, w: f64, handles: Vec<f64> }
+
+/// A drawer that fills an opening. The front is walnut with a raised bead, the box is thin oak.
+fn drawer(look: Look, d: Drawer, back: f64) needs { Recipe } {
+    let (lip, long, side, up) = (mm(20.0), back * 2.0 - cm(6.0), mm(11.0), d.h - cm(3.0))
+    let (x, y, z, w, h) = (d.x, d.bottom + d.h / 2.0, -back, d.w, d.h)
+    let shapes: Vec<Shape> = [
+        board(w, h, lip).center_at([x, y, z + lip / 2.0]).paint(look.dark),
+        extrude(rect(w, h).cut([rect(w - mm(12.0), h - mm(12.0))]), mm(10.0), axis: .Z).bevel("convex", mm(1.6)).center_at([x, y, z]).paint(look.walnut),
+        box(w - mm(6.0), up, long).cut(box(w - mm(6.0) - side * 2.0, up, long - side * 2.0).shift([0.0, mm(8.0), 0.0]), label: "inside").bevel("top", mm(2.0))
+            .center_at([x, d.bottom + up / 2.0, z + lip + long / 2.0 - mm(3.0)]).paint(look.oak),
+    ]
+    for at in d.handles { shapes.push(handle(look, cm(10.0)).shift([x + at, y + mm(8.0), z + mm(1.0)])) }
+    shapes.push(plate_of(look, mm(34.0)).center_at([x, y + h / 2.0 - cm(2.6), z - mm(0.6)]))
+    let _ = part(d.name, shapes, parent: "body", joint: slider(FRONT, limits: [0.0, long - cm(12.0)]).about("center"), collider: .Hulls)
+}
+
+/// Bottom and height of the opening between two rails.
+fn between(a: f64, b: f64) -> (f64, f64) { (a + RAIL / 2.0 + GAP, b - a - RAIL - GAP * 2.0) }
+
+pub fn model() needs { Recipe } {
+    let width = param("width", 1.5, min: 1.3, max: 1.9)
+    let depth = param("depth", 0.76, min: 0.65, max: 0.9)
+    let open = param("open", 105.0, min: 60.0, max: 115.0, about: "degrees the cupboard opens")
+    let look = Look {
+        walnut: material("walnut", .Walnut, color: "#4d2a18", roughness: 0.34, wear: 0.2)
+        dark: material("panel", .Walnut, color: "#87502c", roughness: 0.32, wear: 0.1)
+        oak: material("oak", .Oak, color: "#b08a5a", roughness: 0.7)       // drawer boxes, seldom seen
+        hide: material("hide", .Leather, color: "#1d4a37", roughness: 0.5, wear: 0.05, dirt: 0.0, scale: 0.35)
+        brass: material("brass", .Brass, color: "#d3a549", roughness: 0.28, wear: 0.15, dirt: 0.1)
+    }
+
+    // Heights that suit a person: the top at 77 cm, knees under 61 cm.
+    let (high, slab, foot) = (0.77f64, mm(32.0), cm(9.0))
+    let under = high - slab                    // underside of the top
+    let frieze = cm(13.0)                      // the row of shallow drawers
+    let back = depth / 2.0 - cm(3.0)
+    let front = -back
+    let outer = width / 2.0 - cm(2.5)          // outside of the pedestals
+    let inner = cm(29.0)                       // half the knee hole
+    let (middle, wide) = ((outer + inner) / 2.0, outer - inner)
+
+    // Carcass. Boards overlap by a few millimetres, as joints do.
+    let tall = under - foot
+    let mid = foot + tall / 2.0
+    let end = panelled(look, back * 2.0, tall, 2, cm(5.5)).turn(.Y, -90.0).center_at([outer - THICK / 2.0, mid, 0.0])
+    let cheek = board(THICK, tall, back * 2.0).center_at([inner + THICK / 2.0, mid, 0.0])
+    let rear = panelled(look, outer * 2.0, tall, 4, cm(5.5)).turn(.Y, 180.0).center_at([0.0, mid, back - THICK / 2.0])
+    let left = -middle
+    let room = wide - THICK * 2.0                                   // clear width between the cheeks
+    let line = under - RAIL - frieze - RAIL / 2.0                   // middle of the rail below the frieze
+    let low = foot + RAIL / 2.0
+    let split = low + (line - low) * 0.53
+    let top_rail = under - RAIL / 2.0
+    // A rail that shows at the front, with a plain oak board behind it that carries the drawer.
+    let dividers: Vec<Shape> = []
+    for (x, y, w) in [(left, low, room), (left, line, room), (left, top_rail, room), (middle, low, room), (middle, line, room), (middle, top_rail, room), (left, split, room), (0.0f64, line, inner * 2.0), (0.0f64, top_rail, inner * 2.0)] {
+        dividers.push(union([
+            board(w + mm(6.0), RAIL, cm(5.0)).center_at([x, y, front + cm(2.5)]).paint(look.walnut),
+            box(w + mm(6.0), RAIL - mm(4.0), back * 2.0 - cm(4.0)).center_at([x, y - mm(2.0), cm(1.0)]).paint(look.oak),
+        ]))
+    }
+    let shelf = board(room + mm(4.0), mm(16.0), back * 2.0 - cm(12.0)).center_at([middle, low + (line - low) * 0.55, cm(3.0)]).paint(look.oak)
+
+    // Plinth: how far it stands out, a moulded board on each side and a cap.
+    let step = mm(14.0)
+    let (w, d, rise) = (wide + step * 2.0, back * 2.0 + step * 2.0, foot - mm(8.0))
+    let face = skirt(w, rise).center_at([0.0, rise / 2.0, -d / 2.0 + mm(10.0)])
+    let flank = skirt(d, rise).turn(.Y, 90.0).center_at([w / 2.0 - mm(10.0), rise / 2.0, 0.0])
+    let cap = box(w, mm(16.0), d).bevel("top", mm(10.0), curve: -1.0, segments: 4).center_at([0.0, foot, 0.0])
+    let block = union([face.mirror(.Z), flank.mirror(.X), cap]).paint(look.walnut)
+
+    // Top: a thick slab with a rounded edge over a hollow moulding, and a leather field with a gilt line.
+    let cove = box(outer * 2.0 + mm(24.0), mm(14.0), back * 2.0 + mm(24.0)).bevel("bottom", mm(11.0), curve: -1.0, segments: 4).center_at([0.0, under - mm(5.0), 0.0])
+    let (fw, fd) = (width - cm(18.0), depth - cm(16.0))
+    let plate = box(width, slab, depth).bevel("vertical", mm(12.0)).bevel("top", mm(12.0), segments: 5).bevel("bottom", mm(5.0))
+        .center_at([0.0, under + slab / 2.0, 0.0]).cut(box(fw, mm(4.0), fd).center_at([0.0, high, 0.0]), label: "inlay")
+    let leather = box(fw - mm(1.0), mm(4.0), fd - mm(1.0)).bevel("top", mm(1.5)).center_at([0.0, high - mm(1.4), 0.0])
+    let rings: Vec<Shape> = []
+    for (inset, wire) in [(cm(3.0), mm(5.0)), (cm(6.0), mm(2.5))] {
+        rings.push(extrude(rect(fw - inset, fd - inset).cut([rect(fw - inset - wire * 2.0, fd - inset - wire * 2.0)]), mm(1.0)))
+    }
+    let gilt = union(rings).center_at([0.0, high + mm(0.6), 0.0])
+
+    let shapes: Vec<Shape> = [end.mirror(.X), cheek.mirror(.X).paint(look.walnut), rear]
+    for one in dividers { shapes.push(one) }
+    for one in [shelf, block.shift([middle, 0.0, 0.0]).mirror(.X), cove.paint(look.walnut), plate.paint(look.walnut), leather.paint(look.hide), gilt.paint(look.brass)] { shapes.push(one) }
+    part("body", shapes, collider: .Hulls)
+
+    let (bottom, h) = between(line, top_rail)
+    let own = room - GAP * 2.0
+    drawer(look, Drawer { name: "drawer_left_top", x: left, bottom, h, w: own, handles: [0.0] }, back)
+    drawer(look, Drawer { name: "drawer_middle", x: 0.0, bottom, h, w: inner * 2.0 - GAP * 2.0, handles: [-cm(15.0), cm(15.0)] }, back)
+    drawer(look, Drawer { name: "drawer_right_top", x: middle, bottom, h, w: own, handles: [0.0] }, back)
+    for (name, a, b) in [("middle", split, line), ("bottom", low, split)] {
+        let (bottom, h) = between(a, b)
+        drawer(look, Drawer { name: "drawer_left_$name", x: left, bottom, h, w: own, handles: [0.0] }, back)
+    }
+
+    // Cupboard door, hung on its outer edge. The knuckles stand proud of the front, so it swings clear.
+    let (door_low, door_high) = between(low, line)
+    let hang: [f64; 3] = [middle + own / 2.0, door_low + door_high / 2.0, front - mm(4.0)]
+    let leaf = panelled(look, own, door_high, 1, cm(5.0)).center_at([middle, hang[1], front + THICK / 2.0])
+    let knuckle = cylinder(mm(4.5), cm(6.0)).bevel("all", mm(1.0)).add(sphere(mm(4.5)).shift([0.0, cm(3.2), 0.0]).mirror(.Y))
+    let knuckles = knuckle.shift([0.0, door_high / 2.0 - cm(7.0), 0.0]).mirror(.Y).shift(hang).paint(look.brass)
+    let lock_x = middle - own / 2.0 + cm(2.6)
+    let knob = revolve(polygon([[0.0, 0.0], [mm(11.0), 0.0], [mm(10.0), mm(3.0)], [mm(6.0), mm(6.0)], [mm(6.0), mm(12.0)], [mm(12.0), mm(18.0)], [mm(12.0), mm(23.0)], [mm(7.0), mm(27.0)], [0.0, mm(28.0)]]), axis: .Z)
+        .turn(.Y, 180.0).shift([lock_x, hang[1] + cm(3.0), front + mm(2.0)]).paint(look.brass)
+    let key_shape = tube(mm(11.0), mm(3.5), mm(4.0), axis: .X).bevel("all", mm(1.0)).stretch([1.0, 1.25, 1.0]).shift([0.0, 0.0, -mm(32.0)])
+        .add([cylinder(mm(2.8), mm(32.0), axis: .Z).shift([0.0, 0.0, -mm(8.0)]), torus(mm(3.4), mm(1.6), axis: .Z).shift([0.0, 0.0, -mm(17.0)])])
+    let lock = plate_of(look, mm(34.0)).add(key_shape.paint(look.brass)).shift([lock_x, hang[1] - cm(3.0), front - mm(0.2)])
+    part("door", [leaf, knuckles, knob, lock], parent: "body", joint: hinge(UP, point(hang), limits: [-open, 0.0]), collider: .Box)
+
+    clip("open_all", [
+        track("drawer_middle", [key(0.0, 0.0, ease: .Smooth), key(0.8, 0.35, ease: .Smooth), key(2.2, 0.35, ease: .Smooth), key(3.0, 0.0)]),
+        track("drawer_left_top", [key(0.2, 0.0, ease: .Smooth), key(1.0, 0.3, ease: .Smooth), key(2.2, 0.3, ease: .Smooth), key(3.0, 0.0)]),
+        track("door", [key(0.3, 0.0, ease: .Smooth), key(1.2, -open, ease: .Smooth), key(2.0, -open, ease: .Smooth), key(3.0, 0.0)]),
+    ], seconds: 3.0)
+    budget(triangles: 30000, materials: 5, size: [1.5, 0.77, 0.8])
+}
+"###
+
+priv const GUIDE_MODEL_EXAMPLE_DUCK: str = r###"// A mallard drake: one soft body in a coat of feathers and down, with folded wings, webbed feet and bones.
+// It waddles, flaps and dabbles. Metres, front is -Z.
+const STEP: f64 = 0.022
+
+fn both(shape: Shape) -> Shape needs { Recipe } { shape.mirror(.X) }
+
+/// The bill is high and narrow at the head, flat and wide at its end.
+fn beak(rows: [(f64, f64, f64, f64)]) -> Shape needs { Recipe } {
+    let sections: Vec<Section> = []
+    for (z, x, y, up) in rows { sections.push(section(ellipse(x, y).shift([0.0, up]), z)) }
+    loft(sections, smooth: true, axis: .Z).turn(.Y, 180.0)
+}
+
+fn sway(time: f64, side: f64) -> Key { pose(time, rotate: [0.0, side * 5.0, side * 7.0], shift: [side * -0.012, -0.012, 0.0], ease: .Smooth) }
+
+fn level(time: f64, side: f64) -> Key { pose(time, rotate: [0.0, side * -4.0, side * -7.0], ease: .Smooth) }
+
+/// The ankle goes back along the ground, then forward through the air. This is its place at one moment.
+fn ankle_at(x: f64, beat: f64) -> [f64; 3] {
+    let phase = if beat >= 1.0 { beat - 1.0 } else { beat }
+    if phase < 0.5 { return [x, 0.012, -STEP + phase * 4.0 * STEP - 0.006] }
+    [x, 0.012 + std.f64.sin((phase - 0.5) * 2.0 * std.f64.PI) * 0.013, STEP - (phase - 0.5) * 4.0 * STEP - 0.006]
+}
+
+fn ankle(x: f64, start: f64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for i in 0..9 { let t = i.to_f64() / 8.0; out.push(pose(t * 0.8, reach: ankle_at(x, t + start))) }
+    out
+}
+
+/// The toes point at a place ahead: level on the ground, hanging in the air.
+fn toes(x: f64, start: f64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for i in 0..9 {
+        let t = i.to_f64() / 8.0
+        let p = ankle_at(x, t + start)
+        out.push(pose(t * 0.8, aim: [x * 1.12, p[1] - 0.008 - (p[1] - 0.012) * 1.4, p[2] - 0.064]))
+    }
+    out
+}
+
+fn turned_to(time: f64, x: f64) -> Key { pose(time, rotate: [x, 0.0, 0.0], ease: .Smooth) }
+
+/// The wings turn about their shoulders: out and up, then down. The left one mirrors y and z.
+fn flap(side: f64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for (i, up) in [(0.0f64, 0.0f64), (1.0f64, 60.0f64), (2.0f64, 5.0f64), (3.0f64, 60.0f64), (4.0f64, 0.0f64)] {
+        out.push(pose(i * 0.12, rotate: if up == 0.0 { [0.0, 0.0, 0.0] } else { [0.0, side * 50.0, side * up] }, ease: .Smooth))
+    }
+    out
+}
+
+pub fn model() needs { Recipe } {
+    let w = param("plump", 1.0, min: 0.85, max: 1.15, about: "how round the body is, 1 is average")
+
+    // Feathers are the family fabric: a soft bright edge and little gloss.
+    let down = surface(.Fabric, weight: 0.35, roughness: 0.7)
+    let gray = material("flank", .Plain, color: "#a9a49a", roughness: 0.85, surface: down)
+    let green = material("head", .Plain, color: "#1d5a3c", roughness: 0.42, surface: surface(.Fabric, weight: 0.5, roughness: 0.35))
+    let white = material("collar", .Plain, color: "#ece8de", roughness: 0.85, surface: down)
+    let chestnut = material("breast", .Plain, color: "#5e3524", roughness: 0.8, surface: down)
+    let black = material("rump", .Plain, color: "#23252a", roughness: 0.7, surface: down)
+    let brown = material("wing", .Plain, color: "#776a5b", roughness: 0.8, surface: down)
+    let horn = material("bill", .Plain, color: "#c9a52f", roughness: 0.45)
+    let web = material("web", .Plain, color: "#d9702a", roughness: 0.55, surface: surface(.Skin, weight: 0.35))
+    // `color` is what lies around the iris. A bird shows no white, so it is dark.
+    let eye = material("eye", .Plain, color: "#2a211a", iris: "#6b4322", surface: surface(.Eye, iris: 0.24))
+
+    // Body, neck, head and tail are one skin, so nothing gapes when it bends.
+    let body = blend([
+        ellipsoid(0.17 * w, 0.15, 0.25).center_at([0.0, 0.165, 0.01]),
+        ellipsoid(0.145 * w, 0.14, 0.14).center_at([0.0, 0.18, -0.08]),
+        ellipsoid(0.085, 0.036, 0.2).turn(.X, -8.0).center_at([0.0, 0.187, 0.15]),
+        limb([[0.0, 0.2, -0.1], [0.0, 0.27, -0.125], [0.0, 0.325, -0.13]], [0.05, 0.033, 0.034]),
+        ellipsoid(0.072, 0.074, 0.098).center_at([0.0, 0.345, -0.145]),
+    ], 0.045).reduce(9000).paint(gray)
+    // The coat: what lies inside a shape takes its color, and the last one wins.
+    let collar = box(0.3, 0.2, 0.3).turn(.X, 8.0)
+    let painted = body
+        .paint_inside(chestnut, ellipsoid(0.4, 0.27, 0.22).center_at([0.0, 0.2, -0.13]))
+        .paint_inside(white, collar.center_at([0.0, 0.37, -0.13]))
+        .paint_inside(green, collar.center_at([0.0, 0.385, -0.13]))
+        .paint_inside(black, ellipsoid(0.3, 0.3, 0.2).center_at([0.0, 0.2, 0.2]))
+    // Balls set into the sides of the head, a third showing. They look outwards by themselves.
+    let eyes = both(ellipsoid(0.017, 0.017, 0.017).center_at([0.0265, 0.357, -0.163])).paint(eye)
+    let lids = both(sphere(0.0125).center_at([0.0275, 0.357, -0.163]))
+    let bill_root = ellipsoid(0.04, 0.035, 0.05).center_at([0.0, 0.336, -0.195])
+    // Down on head and neck, feathers below. Tips point away from the bill, over the back and under the belly to the tail.
+    let face = box_between([-0.1, 0.285, -0.3], [0.1, 0.5, 0.0])
+    let flow = flow_along([[0.0, 0.33, -0.2], [0.0, 0.38, -0.15], [0.0, 0.33, -0.09], [0.0, 0.25, -0.07], [0.0, 0.22, 0.0], [0.0, 0.21, 0.1], [0.0, 0.2, 0.24]])
+    for way in flow_along([[0.0, 0.32, -0.18], [0.0, 0.27, -0.16], [0.0, 0.2, -0.17], [0.0, 0.1, -0.06], [0.0, 0.1, 0.08], [0.0, 0.17, 0.22]]) { flow.push(way) }
+    // Feathers and air: a whole mallard is about 1.1 kg.
+    part("body", painted.add(eyes), mass: 0.9, coats: [
+        coat(.Feathers, length: 0.032, width: 0.02, cover: 6.0, flow: flow.clone(), bare: [patch_inside(face)], triangles: 13000),
+        coat(.Down, length: 0.013, width: 0.008, cover: 8.0, flow: flow.clone(), on: [patch_inside(face)], bare: [patch_inside(lids), patch_inside(bill_root)], triangles: 9000),
+    ])
+
+    // The lower half of the bill is a little shorter.
+    let upper = beak([(0.0f64, 0.017f64, 0.015f64, 0.0f64), (0.02f64, 0.0145f64, 0.0105f64, -0.002f64), (0.045f64, 0.0165f64, 0.005f64, -0.006f64), (0.058f64, 0.012f64, 0.0035f64, -0.0065f64), (0.063f64, 0.005f64, 0.0015f64, -0.007f64)])
+    let lower = beak([(0.0f64, 0.013f64, 0.007f64, -0.012f64), (0.03f64, 0.013f64, 0.004f64, -0.0125f64), (0.052f64, 0.011f64, 0.0025f64, -0.013f64), (0.057f64, 0.005f64, 0.0015f64, -0.0125f64)])
+    part("bill", upper.shift([0.0, 0.336, -0.184]).paint(horn), bone: "head", touches: ["body"])
+    part("bill_low", lower.shift([0.0, 0.336, -0.184]).paint(horn), bone: "jaw", touches: ["body", "bill"])
+
+    // A folded wing: a shield of small feathers over five long ones.
+    let quills: Vec<Shape> = [ellipsoid(0.03, 0.085, 0.17)]
+    for n in 0..5 {
+        let i = n.to_f64()
+        quills.push(limb([[0.0, 0.02 - i * 0.008, 0.0], [0.002, 0.012 - i * 0.011, 0.1], [-0.02, 0.014 - i * 0.011, 0.175 - i * 0.017]], [0.016, 0.015, 0.006], flat: 0.4))
+    }
+    let wing = blend(quills, 0.008).reduce(3500)
+    // The long quills stay bare at their ends.
+    let ends = box_between([-0.2, 0.0, 0.17], [0.2, 0.4, 0.4])
+    part("wings", both(wing.turn(.Z, 14.0).turn(.Y, 4.0).center_at([0.077 * w, 0.185, 0.045])).paint(brown), bone: "wing", touches: ["body"], mass: 0.1, coats: [
+        coat(.Feathers, length: 0.042, width: 0.022, cover: 5.0, lift: 12.0, bend: 12.0, flow: [toward(BACK)], bare: [patch_inside(ends)], triangles: 7000),
+    ])
+
+    // A foot: three toes and a spur, with skin between them that curves in at its edge.
+    let skin = outline([0.0, 0.012], [
+        curve([[0.012, -0.01]], [0.034, -0.052]), curve([[0.014, -0.046]], [0.0, -0.066]), curve([[-0.014, -0.046]], [-0.034, -0.052]), curve([[-0.012, -0.01]], [0.0, 0.012]),
+    ])
+    let bones: Vec<Shape> = [extrude(skin, 0.005).center_at([0.0, 0.0045, -0.027])]
+    for (x, z) in [(0.034f64, -0.052f64), (0.0f64, -0.066f64), (-0.034f64, -0.052f64)] { bones.push(limb([[0.0, 0.01, 0.004], [x, 0.005, z]], [0.0065, 0.0045])) }
+    bones.push(limb([[0.0, 0.01, 0.004], [0.0, 0.006, 0.022]], [0.006, 0.003]))
+    bones.push(limb([[0.0, 0.012, 0.002], [0.0, 0.05, 0.008], [0.0, 0.1, 0.004]], [0.0075, 0.0065, 0.012]))
+    let foot = blend(bones, 0.006).slice([0.0, 0.002, 0.0], UP).reduce(2500)
+    part("legs", both(foot.turn(.Y, -8.0).shift([0.04, -0.002, -0.01])).paint(web), touches: ["body"])
+
+    // Bones run through the middle of what they carry, parents first. Bill, jaw and wings are carried whole,
+    // and a radius of 0 keeps the bones of jaw and wings from pulling at the body.
+    rig([
+        bone("hips", [0.0, 0.18, -0.08], head: [0.0, 0.16, 0.05]),
+        bone("neck", [0.0, 0.315, -0.128], parent: "hips", head: [0.0, 0.215, -0.105]),
+        bone("head", [0.0, 0.35, -0.2], parent: "neck"),
+        bone("jaw", [0.0, 0.323, -0.24], parent: "head", head: [0.0, 0.327, -0.17], radius: 0.0),
+        bone("tail", [0.0, 0.2, 0.23], parent: "hips", head: [0.0, 0.18, 0.12]),
+        bone("wing", [0.075 * w, 0.18, 0.18], parent: "hips", head: [0.07 * w, 0.21, -0.02], radius: 0.0, mirror: true),
+        bone("thigh", [0.04, 0.066, 0.008], parent: "hips", head: [0.04, 0.12, 0.0], mirror: true),
+        bone("shin", [0.04, 0.012, -0.006], parent: "thigh"),
+        bone("foot", [0.045, 0.004, -0.07], parent: "shin"),
+    ])
+
+    // A waddle. The body rolls over the leg that stands and the head stays level. Feet are placed, so they do not slide.
+    clip("walk", [
+        track("hips", [sway(0.0, 1.0), sway(0.4, -1.0), sway(0.8, 1.0)]),
+        track("neck", [level(0.0, 1.0), level(0.4, -1.0), level(0.8, 1.0)]),
+        track("tail", [pose(0.0, rotate: [0.0, 10.0, 0.0], ease: .Smooth), pose(0.4, rotate: [0.0, -10.0, 0.0], ease: .Smooth), pose(0.8, rotate: [0.0, 10.0, 0.0])]),
+        track("shin_right", ankle(0.04, 0.0)), track("shin_left", ankle(-0.04, 0.5)),
+        track("foot_right", toes(0.04, 0.0)), track("foot_left", toes(-0.04, 0.5)),
+    ], seconds: 0.8, loops: true)
+    clip("flap", [
+        track("wing_right", flap(1.0)), track("wing_left", flap(-1.0)),
+        track("neck", [turned_to(0.0, 0.0), turned_to(0.24, 10.0), turned_to(0.6, 0.0)]),
+    ], seconds: 0.6)
+    clip("quack", [
+        track("jaw", [turned_to(0.0, 0.0), turned_to(0.15, -18.0), turned_to(0.4, 0.0)]),
+        track("head", [turned_to(0.0, 0.0), turned_to(0.15, 10.0), turned_to(0.5, 0.0)]),
+    ], seconds: 0.5)
+    budget(triangles: 48000, materials: 9, size: [0.21, 0.385, 0.5])
+}
+"###
+
+priv const GUIDE_MODEL_EXAMPLE_GUARD: str = r###"// A castle guard in plate over a quilted coat, with bones and a salute. Arms hang at 40 degrees.
+// Cloth and gloves bend. Every plate is carried whole by one bone.
+
+// Joints, in metres. Everything on an arm is drawn hanging down from the shoulder, then swung out.
+const SWING: f64 = 40.0
+const ELBOW: f64 = 0.29        // distances down the arm
+const WRIST: f64 = 0.55
+
+fn both(s: Shape) -> Shape needs { Recipe } { s.mirror(.X) }
+
+/// Cross-section of a breastplate or a helmet: round behind, with a keel in front (-Z).
+fn keeled(x: f64, z: f64, keel: f64) -> Outline needs { Recipe } {
+    outline([0.0, -z * keel], [
+        curve([[x * 0.62, -z * 1.02], [x, -z * 0.62]], [x, 0.0]), curve([[x, z * 0.6], [x * 0.6, z]], [0.0, z]),
+        curve([[-x * 0.6, z], [-x, z * 0.6]], [-x, 0.0]), curve([[-x, -z * 0.62], [-x * 0.62, -z * 1.02]], [0.0, -z * keel]),
+    ])
+}
+
+/// Sections from (height, half width, half depth), drawn at their real height. `grow` makes a layer over it.
+fn form(rows: Vec<(f64, f64, f64)>, grow: f64, keel: f64) -> Shape needs { Recipe } {
+    let list: Vec<Section> = []
+    for (y, x, z) in rows { list.push(section(keeled(x + grow, z + grow, keel), y)) }
+    loft(list, smooth: true)
+}
+
+fn band(shape: Shape, y: f64, h: f64) -> Shape needs { Recipe } { shape.intersect(box(2.0, h, 2.0).center_at([0.0, y, 0.0])) }
+
+/// The shoulder of somebody `w` wide.
+fn shoulder(w: f64) -> [f64; 3] { [0.215 * w, 1.415, 0.01] }
+
+fn on_arm(w: f64, s: Shape) -> Shape needs { Recipe } { s.turn(.Z, SWING).shift(shoulder(w)) }
+
+fn down(w: f64, d: f64) -> [f64; 3] {
+    let (s, a) = (shoulder(w), SWING * std.f64.PI / 180.0)
+    [s[0] + d * std.f64.sin(a), s[1] - d * std.f64.cos(a), s[2]]
+}
+
+fn flat(o: Outline, h: f64, z: f64) -> Shape needs { Recipe } { extrude(o, h, axis: .Z).shift([0.0, 0.0, z]) }
+
+fn tower(scale: f64) -> Outline needs { Recipe } {
+    polygon([
+        [-0.05, -0.1], [0.05, -0.1], [0.05, 0.05], [0.066, 0.05], [0.066, 0.11], [0.036, 0.11], [0.036, 0.086], [0.015, 0.086],
+        [0.015, 0.11], [-0.015, 0.11], [-0.015, 0.086], [-0.036, 0.086], [-0.036, 0.11], [-0.066, 0.11], [-0.066, 0.05], [-0.05, 0.05],
+    ]).cut([rect(0.03, 0.06).shift([0.0, -0.075])]).scale(scale)
+}
+
+fn dome(r: f64, y: f64, cut: f64) -> Shape needs { Recipe } {
+    let inside = ellipsoid(r * 2.0 - 0.02, r * 1.9 - 0.02, r * 2.05 - 0.02, segments: 32)
+    ellipsoid(r * 2.0, r * 1.9, r * 2.05, segments: 32).cut(inside, label: "inside").shift([0.0, y, 0.0]).slice([0.0, y + cut, 0.0], UP)
+}
+
+/// A tube down the arm from (distance, radius), listed from the hand up.
+fn tube_of(rows: Vec<(f64, f64)>) -> Shape needs { Recipe } {
+    let list: Vec<Section> = []
+    for (d, r) in rows { list.push(section(ellipse(r, r * 1.04), -d)) }
+    loft(list, smooth: true, segments: 3).bevel("top bottom", mm(3.0))
+}
+
+fn ring_at(d: f64, r: f64, trim: Material) -> Shape needs { Recipe } { tube(r, 0.008, 0.012).bevel("all", mm(2.0)).center_at([0.0, -d, 0.0]).paint(trim) }
+
+fn finger(z: f64, long: f64, out: f64) -> Shape needs { Recipe } {
+    limb([[0.0, -WRIST - 0.09, z], [out, -WRIST - 0.09 - long * 0.5, z * 1.12], [out - 0.012, -WRIST - 0.09 - long, z * 1.1]], [0.0148, 0.0138, 0.0115])
+}
+
+/// Sections of a leg from (height, x, z, half width, half depth).
+fn leg_form(rows: Vec<(f64, f64, f64, f64, f64)>) -> Shape needs { Recipe } {
+    let list: Vec<Section> = []
+    for (y, x, z, r, d) in rows { list.push(section(keeled(r, d, 1.12).shift([x, z]), y)) }
+    loft(list, smooth: true, segments: 3)
+}
+
+fn heater(grow: f64) -> Outline needs { Recipe } {
+    outline([-0.21, 0.24], [
+        to([0.21, 0.24]), to([0.21, 0.02]), curve([[0.2, -0.17], [0.09, -0.27]], [0.0, -0.33]), curve([[-0.09, -0.27], [-0.2, -0.17]], [-0.21, 0.02]),
+    ]).offset(grow)
+}
+
+fn plate_edge() -> EdgeQuery { edges(between: ["side", "top bottom"]) }
+
+pub fn model() needs { Recipe } {
+    let w = param("stout", 1.0, min: 0.9, max: 1.12, about: "width of the body, 1 is average")
+    let steel = material("steel", .Steel, color: "#aeb4bb", roughness: 0.34, wear: 0.25, dirt: 0.2)
+    let trim = material("trim", .Brass, color: "#c79a45", roughness: 0.35, wear: 0.2)
+    let cloth = material("cloth", .Fabric, color: "#8c2430", roughness: 0.9, dirt: 0.15, surface: surface(.Fabric, weight: 0.7, roughness: 0.6))
+    let dark = material("trousers", .Fabric, color: "#3b3532", surface: surface(.Fabric, weight: 0.5, roughness: 0.6))
+    let feathers = material("plume", .Plain, color: "#8c2430", roughness: 0.6, surface: surface(.Hair, weight: 0.7, roughness: 0.4))
+    let hide = material("hide", .Leather, color: "#54341f")
+    let black = material("shadow", .Plain, color: "#0c0b0b", roughness: 1.0)
+    let cream = material("cream", .Paint, color: "#e6d9ba", wear: 0.25)
+    let red = material("shield_red", .Paint, color: "#8c2430", roughness: 0.5, wear: 0.35)
+    let hip: [f64; 3] = [0.098 * w, 0.92, 0.0]
+    let knee: [f64; 3] = [0.108 * w, 0.5, -0.012]
+    let ankle: [f64; 3] = [0.115 * w, 0.1, 0.02]
+
+    // Cloth. The quilting of the coat is a sleeve that swells and narrows every few centimetres.
+    let line_down: Vec<[f64; 3]> = []
+    let puffs: Vec<f64> = []
+    for i in 0u32..17u32 {
+        let t = i.to_f64() / 16.0
+        line_down.push([0.0, -t * 0.47, 0.0])
+        puffs.push((0.075 - t * 0.024) * (if i % 2u32 == 1u32 { 0.94 } else { 1.03 }))
+    }
+    let sleeve = on_arm(w, limb(line_down, puffs))
+    let coat = blend([ellipsoid(0.36 * w, 0.42, 0.25).center_at([0.0, 1.27, 0.01]), ellipsoid(0.3 * w, 0.3, 0.22).center_at([0.0, 1.04, 0.0]), both(sleeve)], 0.03).paint(cloth)
+    // The skirt of the coat hangs in pleats and is open at the front.
+    let pleats = extrude(star(24, 0.252, 0.232).round(0.006), 0.28, taper: 0.7).stretch([w, 1.0, 0.76]).center_at([0.0, 0.838, 0.005])
+        .cut(wedge(0.12, 0.3, 0.3).turn(.X, -90.0).center_at([0.0, 0.712, -0.2])).paint(cloth)
+    let leg = limb([[hip[0], 0.93, 0.0], [knee[0], knee[1], knee[2] + 0.004], [ankle[0], 0.12, 0.018]], [0.088, 0.062, 0.045])
+    let trousers = blend([both(leg), ellipsoid(0.3 * w, 0.18, 0.2).center_at([0.0, 0.92, 0.0])], 0.03).paint(dark)
+    let neck = limb([[0.0, 1.42, 0.01], [0.0, 1.6, 0.0]], [0.062]).paint(dark)
+    // Plates are drawn thick, and nobody is drawn inside the coat. So each part says
+    // what the real thing weighs, together with the body in it: 116 kg in all.
+    part("coat", [coat, pleats, neck], mass: 46.0)
+    part("trousers", trousers, touches: ["coat"], mass: 26.0)
+
+    // Breastplate: one smooth form, cut out at the arms, with brass borders laid over the same form.
+    let chest: Vec<(f64, f64, f64)> = [(1.03, 0.172 * w, 0.132), (1.08, 0.158 * w, 0.124), (1.2, 0.196 * w, 0.156), (1.33, 0.226 * w, 0.172), (1.43, 0.188 * w, 0.136), (1.49, 0.105, 0.092)]
+    let arms = both(ellipsoid(0.17, 0.27, 0.36).turn(.Z, 12.0).center_at([0.262 * w, 1.42, 0.0]))
+    let plate = form(chest, 0.0, 1.14).cut(arms, label: "arm").paint(steel)
+    let over = form(chest, mm(5.0), 1.14)
+    let border = union([band(over, 1.045, 0.024), band(over, 1.475, 0.026)]).paint(trim)
+    let gorget = form([(1.47, 0.125, 0.115), (1.5, 0.092, 0.092), (1.535, 0.088, 0.09)], 0.0, 1.14).bevel("top", mm(3.0)).paint(steel)
+    part("breastplate", [plate, border, gorget], bone: "chest", touches: ["coat"], mass: 8.0)
+
+    // Faulds: three hoops that overlap like tiles, each a little wider, and a belt over the first.
+    let hoops: Vec<Shape> = []
+    for n in 0..3 {
+        let i = n.to_f64()
+        hoops.push(form([(0.97 - i * 0.05, 0.204 * w + i * 0.01, 0.16 + i * 0.009), (1.035 - i * 0.05, 0.176 * w + i * 0.01, 0.136 + i * 0.009)], 0.0, 1.14).bevel("top bottom", mm(4.0)))
+    }
+    let belt = band(form([(0.99, 0.186 * w, 0.146), (1.045, 0.182 * w, 0.142)], mm(4.0), 1.14), 1.018, 0.046).bevel("top bottom", mm(4.0)).paint(hide)
+    let buckle = box(0.062, 0.058, 0.014).cut(box(0.036, 0.032, 1.0), label: "eye").bevel("convex", mm(3.0)).center_at([0.0, 1.018, -0.174]).paint(trim)
+
+    // A cloth tab in front, with the tower of the shield.
+    let cloth_line = polygon([[-0.085, 0.17], [0.085, 0.17], [0.095, -0.2], [0.0, -0.145], [-0.095, -0.2]])
+    let tab = union([
+        flat(cloth_line, 0.008, 0.0).paint(red), flat(cloth_line.cut([cloth_line.offset(-mm(9.0))]), 0.012, 0.0).paint(cream),
+        flat(tower(0.62).shift([0.0, -0.02]), 0.012, -0.001).paint(cream),
+    ])
+    let tabard = tab.turn(.X, 6.0).center_at([0.0, 0.845, -0.198])
+
+    // Helmet: a keeled skull, a visor laid over it, an eye slit, breaths and a plume.
+    let skull: Vec<(f64, f64, f64)> = [(1.5, 0.142, 0.156), (1.545, 0.118, 0.134), (1.61, 0.121, 0.142), (1.72, 0.129, 0.153), (1.81, 0.113, 0.134), (1.865, 0.074, 0.088), (1.89, 0.02, 0.024)]
+    let visor = form(skull, mm(7.0), 1.24).intersect(box(0.4, 0.17, 0.4).center_at([0.0, 1.648, -0.22])).bevel(plate_edge(), mm(2.0), fit: 0.25)
+    let slit = box(0.19, 0.015, 0.14).center_at([0.0, 1.705, -0.165]).paint(black)
+    let breaths = both(cylinder(mm(3.4), 0.14, axis: .Z, segments: 10).grid([3, 3, 1], [0.019, 0.022, 0.0], centered: true).center_at([0.052, 1.625, -0.165])).paint(black)
+    let brow = band(form(skull, mm(9.0), 1.24), 1.745, 0.026).paint(trim)
+    let hem = band(form(skull, mm(4.0), 1.14), 1.512, 0.02).paint(trim)
+    let pins = both(cylinder(0.017, 0.02, axis: .X).bevel("all", mm(4.0)).center_at([0.138, 1.705, 0.0])).paint(trim)
+    let holder = cylinder(0.016, 0.05, top: 0.012).center_at([0.0, 1.9, 0.02]).paint(trim)
+    // Feathers are strands that fan out and curl over. Bumps on one thick tail look like crumpled paper.
+    let strands: Vec<Shape> = []
+    for i in [-3.0f64, -2.0f64, -1.0f64, 0.0f64, 1.0f64, 2.0f64, 3.0f64] {
+        let (out, off) = (i * 0.016, if i < 0.0 { -i } else { i })
+        let lift = -off * 0.011
+        strands.push(limb([
+            [out * 0.3, 1.905, 0.02], [out, 1.99 + lift, 0.05], [out * 1.5, 1.995 + lift, 0.15],
+            [out * 1.7, 1.895 + lift, 0.235 - off * 0.008], [out * 1.3, 1.76 + off * 0.03, 0.262 - off * 0.01],
+        ], [0.012, 0.02, 0.025, 0.022, 0.006], flat: 0.8))
+    }
+    let plume = blend(strands, 0.006, cell: 0.005).reduce(4200).paint(feathers)
+    let helm = form(skull, 0.0, 1.14).paint(steel).add(visor.paint(steel)).cut(slit, label: "slit").cut(breaths, label: "breath")
+    part("helmet", [helm, brow, hem, pins, holder, plume], bone: "head", touches: ["coat", "breastplate"], mass: 8.0)
+
+    // Arms. Shoulder domes over two lames, an elbow cup with a wing, a forearm tube and a cuff.
+    let pauldron = union([dome(0.116, 0.0, -0.005), dome(0.107, -0.038, -0.026), dome(0.098, -0.078, -0.036)]).paint(steel)
+    let brim = tube(0.118, 0.006, 0.012).stretch([1.0, 1.0, 1.03]).center_at([0.0, 0.0, 0.0]).paint(trim)
+    part("pauldrons", both(on_arm(w, union([pauldron, brim]).turn(.Z, 14.0))), bone: "arm", touches: ["coat", "breastplate"], mass: 3.0)
+    let cup = ellipsoid(0.14, 0.14, 0.146).center_at([0.0, -ELBOW, 0.004])
+    let wing = ellipsoid(0.034, 0.104, 0.124, segments: 32).paint(steel).center_at([0.068, -ELBOW, 0.004]).add(ellipsoid(0.03, 0.03, 0.03).center_at([0.08, -ELBOW, 0.004]).paint(trim))
+    let vambrace = tube_of([(WRIST - 0.02, 0.047), (ELBOW + 0.16, 0.06), (ELBOW + 0.08, 0.068), (ELBOW + 0.045, 0.067)])
+    part("vambraces", both(on_arm(w, union([union([cup, vambrace]).paint(steel), wing, ring_at(ELBOW + 0.052, 0.072, trim)]))), bone: "forearm", touches: ["coat", "pauldrons"], mass: 2.0)
+
+    // Hands: leather gloves with four fingers, and a flared steel cuff with a plate on the back.
+    let palm = limb([[0.0, -WRIST + 0.03, 0.0], [0.0, -WRIST - 0.04, 0.0], [0.0, -WRIST - 0.09, 0.0]], [0.032, 0.04, 0.04], flat: 0.62).turn(.Y, 0.0)
+    let thumb = limb([[0.0, -WRIST - 0.03, -0.03], [-0.012, -WRIST - 0.07, -0.062], [-0.018, -WRIST - 0.105, -0.066]], [0.017, 0.0145, 0.012])
+    let hand = blend([palm.turn(.Y, 90.0), finger(-0.036, 0.075, 0.004), finger(-0.012, 0.085, 0.004), finger(0.012, 0.08, 0.004), finger(0.035, 0.065, 0.004), thumb], 0.007, cell: 0.004).reduce(3200)
+    part("gloves", both(on_arm(w, hand)).paint(hide), touches: ["coat", "vambraces"], mass: 1.0)
+    let flare = tube_of([(WRIST + 0.015, 0.047), (WRIST - 0.02, 0.055), (WRIST - 0.055, 0.066)])
+    let back = box(0.012, 0.075, 0.09).bevel("all", mm(5.0)).center_at([0.026, -WRIST - 0.05, 0.0])
+    part("cuffs", both(on_arm(w, union([union([flare, back]).paint(steel), ring_at(WRIST - 0.05, 0.069, trim)]))), bone: "hand", touches: ["coat", "vambraces", "gloves"], mass: 1.2)
+
+    // Legs: thigh plates, knee cups, greaves with a calf, and shoes of overlapping lames.
+    let cuisse = leg_form([(0.56, 0.107 * w, -0.008, 0.08, 0.08), (0.66, 0.106 * w, -0.004, 0.092, 0.092), (0.8, 0.103 * w, 0.0, 0.102, 0.102)]).bevel("top bottom", mm(3.0))
+    part("cuisses", both(cuisse).paint(steel), bone: "thigh", touches: ["trousers", "coat", "faulds"], mass: 3.5)
+    let knee_cup = ellipsoid(0.154, 0.14, 0.164).center_at([knee[0], knee[1] + 0.012, knee[2] - 0.008])
+    let knee_wing = ellipsoid(0.034, 0.1, 0.12, segments: 32).paint(steel).center_at([knee[0] + 0.078, knee[1] + 0.012, knee[2]]).add(ellipsoid(0.03, 0.03, 0.03).center_at([knee[0] + 0.09, knee[1] + 0.012, knee[2]]).paint(trim))
+    let greave = leg_form([(0.085, 0.118 * w, 0.02, 0.064, 0.064), (0.15, 0.116 * w, 0.02, 0.057, 0.057), (0.31, 0.113 * w, 0.024, 0.08, 0.084), (0.4, 0.111 * w, 0.013, 0.077, 0.08), (0.46, 0.109 * w, -0.004, 0.07, 0.07)]).bevel("top bottom", mm(3.0))
+    let garter = band(leg_form([(0.4, 0.11 * w, 0.013, 0.084, 0.087), (0.46, 0.109 * w, -0.004, 0.077, 0.077)]), 0.432, 0.016).paint(trim)
+    part("greaves", both(union([union([knee_cup, greave]).paint(steel), knee_wing, garter])), bone: "shin", touches: ["trousers", "cuisses"], mass: 3.0)
+    let shoe = blend([ellipsoid(0.128, 0.12, 0.16).center_at([0.0, 0.06, 0.02]), ellipsoid(0.134, 0.1, 0.22).center_at([0.0, 0.044, -0.09])], 0.03).slice([0.0, 0.012, 0.0], UP)
+    let lames: Vec<Shape> = []
+    for i in 0..4 { lames.push(box(0.2, 0.2, 0.004).turn(.X, 24.0).center_at([0.0, 0.09, -0.036 - i.to_f64() * 0.036])) }
+    let sabaton = shoe.cut(union(lames), label: "seam").paint(steel)
+    let sole = extrude(outline([-0.052, 0.08], [
+        curve([[-0.07, -0.05], [-0.068, -0.19]], [0.0, -0.212]), curve([[0.068, -0.19], [0.07, -0.05]], [0.052, 0.08]), curve([[0.047, 0.112], [-0.047, 0.112]], [-0.052, 0.08]),
+    ]), 0.02).bevel("top", mm(3.0)).shift([0.0, 0.01, 0.0]).paint(hide)
+    part("shoes", both(union([sabaton, sole]).turn(.Y, -7.0).shift([0.121 * w, 0.0, 0.0])), bone: "foot", touches: ["trousers", "greaves"], mass: 4.0)
+
+    // A heater shield on the left forearm, curved, with a brass rim, a cream pale and a tower.
+    let shield = union([
+        flat(heater(-mm(4.0)), 0.014, 0.0).paint(red), flat(heater(0.0).cut([heater(-mm(16.0))]), 0.022, 0.0).bevel("convex", mm(3.0), fit: 0.25).paint(trim),
+        flat(tower(1.25).shift([0.0, 0.01]), 0.02, -0.004).paint(cream),
+    ]).bend(.X, 60.0, toward: BACK)
+    let strap = box(0.05, 0.03, 0.055).shift([0.0, 0.0, 0.034]).paint(hide)
+    let carried = union([shield, strap]).turn(.Y, -90.0).shift([0.118, -ELBOW - 0.12, 0.0]).turn(.Z, SWING).shift(shoulder(w)).mirror(.X, both: false)
+    part("shield", carried, bone: "forearm_left", touches: ["vambraces", "coat", "cuffs", "gloves"], mass: 5.0)
+
+    // Sword in its scabbard, hung from the belt on the left hip.
+    let blade = extrude(ellipse(0.026, 0.012), 0.72, taper: 0.6).turn(.X, 180.0).shift([0.0, -0.36, 0.0]).paint(hide)
+    let chape = extrude(ellipse(0.019, 0.011), 0.07, taper: 0.6).turn(.X, 180.0).shift([0.0, -0.7, 0.0]).paint(trim)
+    let guard_bar = sweep(ellipse(0.009, 0.009), spline([[-0.095, -0.012, 0.0], [0.0, 0.006, 0.0], [0.095, -0.012, 0.0]])).paint(trim)
+    let grip = cylinder(0.0145, 0.12).stretch([1.0, 1.0, 0.8]).shift([0.0, 0.065, 0.0]).paint(hide)
+    let pommel = sphere(0.023).stretch([1.0, 1.0, 0.7]).shift([0.0, 0.14, 0.0]).paint(trim)
+    let sword = union([blade, chape, guard_bar, grip, pommel]).turn(.Y, 90.0).turn(.X, -24.0).turn(.Z, -5.0)
+    let frog = box(0.03, 0.09, 0.05).bevel("all", mm(5.0)).turn(.X, -24.0).shift([0.02, -0.03, 0.0]).paint(hide)
+    let hung = union([sword, frog]).shift([-0.222 * w - 0.01, 1.0, -0.03])
+    // What one bone carries is one part, whatever it is made of.
+    part("faulds", [union(hoops).paint(steel), belt, buckle, tabard, hung], bone: "hips", touches: ["coat", "trousers", "breastplate", "cuisses"], mass: 5.0)
+
+    rig([
+        bone("hips", [0.0, 1.04, 0.0], head: [0.0, 0.94, 0.0]),
+        bone("spine", [0.0, 1.2, 0.0], parent: "hips"),
+        bone("chest", [0.0, 1.46, 0.0], parent: "spine"),
+        bone("head", [0.0, 1.82, 0.0], parent: "chest", head: [0.0, 1.52, 0.0]),
+        bone("arm", down(w, ELBOW), parent: "chest", head: shoulder(w), mirror: true),
+        bone("forearm", down(w, WRIST), parent: "arm"),
+        bone("hand", down(w, WRIST + 0.16), parent: "forearm"),
+        bone("thigh", knee, parent: "hips", head: hip, mirror: true),
+        bone("shin", ankle, parent: "thigh"),
+        bone("foot", [0.12 * w, 0.035, -0.12], parent: "shin"),
+    ])
+    // Salute: the fist to the breastplate, held, and down again. The left arm and the shield hang.
+    // The wrist goes to a place in the model, and the pole keeps the elbow out and low. The head looks up a little.
+    let fist: [f64; 3] = [0.06, 1.3, -0.24]
+    let heart: [f64; 3] = [-0.14, 1.41, -0.215]
+    let out: [f64; 3] = [1.0, -0.7, 0.2]
+    clip("salute", [
+        track("arm_left", [pose(0.0, rotate: [0.0, 0.0, 26.0])]), track("forearm_left", [pose(0.0, rotate: [12.0, 0.0, 0.0])]),
+        track("arm_right", [pose(0.0, rotate: [0.0, 0.0, -26.0], ease: .Smooth), pose(2.4, rotate: [0.0, 0.0, -26.0])]),
+        track("forearm_right", [pose(0.0, rotate: [12.0, 0.0, 0.0], ease: .Smooth), pose(0.6, reach: fist, pole: out), pose(1.7, reach: fist, pole: out, ease: .Smooth), pose(2.4, rotate: [12.0, 0.0, 0.0])]),
+        track("hand_right", [pose(0.0, rotate: [0.0, 0.0, 0.0], ease: .Smooth), pose(0.6, aim: heart), pose(1.7, aim: heart, ease: .Smooth), pose(2.4, rotate: [0.0, 0.0, 0.0])]),
+        track("head", [pose(0.0, look: [0.0, 1.52, -3.0], ease: .Smooth), pose(0.6, look: [0.0, 1.84, -3.0]), pose(1.7, look: [0.0, 1.84, -3.0], ease: .Smooth), pose(2.4, look: [0.0, 1.52, -3.0])]),
+    ], seconds: 2.4)
+    budget(triangles: 80000, materials: 9, size: [1.45, 2.06, 0.55])
+}
+"###
+
+priv const GUIDE_MODEL_EXAMPLE_GUINEA_PIG: str = r###"// A guinea pig in three colors, in a coat of fur that knows which way to lie. It breathes and looks around.
+// Metres, front is -Z.
+fn fur(name: str, color: str) -> Material needs { Recipe } {
+    material(name, .Plain, color: color.clone(), roughness: 0.8, surface: surface(.Fabric, weight: 0.3, roughness: 0.6))
+}
+
+fn both(shape: Shape) -> Shape needs { Recipe } { shape.mirror(.X) }
+
+/// Short legs that end under the fur.
+fn foot(z: f64, long: f64) -> Shape needs { Recipe } {
+    let toes: Vec<Shape> = [
+        limb([[0.032, 0.008, z + long * 0.2], [0.03, 0.03, z + long * 0.3]], [0.0062, 0.011]),
+        ellipsoid(0.016, 0.014, long).center_at([0.032, 0.0065, z]),
+    ]
+    for i in 0..3 { toes.push(limb([[0.032, 0.006, z - long * 0.3], [0.026 + i.to_f64() * 0.006, 0.0042, z - long * 0.8]], [0.0036, 0.0024])) }
+    blend(toes, 0.004, cell: 0.0014).slice([0.0, 0.0005, 0.0], UP).reduce(700)
+}
+
+fn turned_to(time: f64, x: f64, y: f64, z: f64) -> Key { pose(time, rotate: [x, y, z], ease: .Smooth) }
+
+pub fn model() needs { Recipe } {
+    let ginger = fur("ginger", "#a8622c")
+    let cream = fur("cream", "#eadfca")
+    let dark = fur("dark", "#2d2420")
+    let skin = material("skin", .Skin, color: "#c98d80", roughness: 0.6, surface: surface(.Skin, weight: 0.4))
+    let eye = material("eye", .Plain, color: "#17110e", iris: "#2a1a12", surface: surface(.Eye, iris: 0.45))
+
+    // One body without a neck: a long loaf, a heavy rump, a blunt head.
+    let body = blend([
+        ellipsoid(0.118, 0.106, 0.2).center_at([0.0, 0.058, 0.03]),
+        ellipsoid(0.124, 0.112, 0.12).center_at([0.0, 0.0605, 0.075]),
+        ellipsoid(0.088, 0.09, 0.1).center_at([0.0, 0.064, -0.075]),
+        ellipsoid(0.05, 0.046, 0.05).center_at([0.0, 0.058, -0.112]),
+    ], 0.03).reduce(7000)
+    // The colors are painted on the skin. Each hair takes the one it grows from.
+    let painted = body.paint(ginger)
+        .paint_inside(cream, box_between([-0.1, -0.1, -0.045], [0.1, 0.2, 0.035]).turn(.Y, 12.0))
+        .paint_inside(dark, ellipsoid(0.11, 0.2, 0.12).center_at([0.045, 0.08, 0.125]))
+        .paint_inside(cream, limb([[0.0, 0.12, -0.07], [0.0, 0.09, -0.115], [0.0, 0.05, -0.15]], [0.006, 0.011, 0.024]))
+
+    // Places without fur: round the eyes, the tip of the nose, under the ears.
+    let eye_at: [f64; 3] = [0.0345, 0.078, -0.098]
+    let nose_at: [f64; 3] = [0.0, 0.062, -0.1385]
+    let bare = [patch_inside(both(sphere(0.0085).center_at(eye_at))), patch_inside(ellipsoid(0.018, 0.013, 0.02).center_at(nose_at)), patch_inside(both(sphere(0.008).center_at([0.037, 0.095, -0.066])))]
+    let head = patch_inside(box_between([-0.1, 0.0, -0.2], [0.1, 0.2, -0.06]))
+    // Over the back, and down the sides.
+    let flow = flow_along([[0.0, 0.06, -0.14], [0.0, 0.11, -0.09], [0.0, 0.118, 0.0], [0.0, 0.11, 0.09], [0.0, 0.05, 0.14]])
+    for x in [0.05f64, -0.05f64] { flow.push(toward_at([x, 0.05, -0.08], [x * 4.0, -0.4, 1.0])) }
+    for x in [0.06f64, -0.06f64] { flow.push(toward_at([x, 0.05, 0.05], [0.0, -0.7, 1.0])) }
+    let whole = painted.add(both(sphere(0.0068).center_at(eye_at)).paint(eye)).paint_inside(skin, ellipsoid(0.017, 0.012, 0.02).center_at(nose_at))
+    part("body", whole, mass: 0.9, coats: [
+        coat(.Fur, length: 0.021, width: 0.011, flow: flow.clone(), bare: [bare[0].clone(), bare[1].clone(), bare[2].clone(), head.clone()], triangles: 14000),
+        coat(.Fur, length: 0.011, width: 0.006, flow: flow.clone(), bare: [bare[0].clone(), bare[1].clone(), bare[2].clone()], on: [head.clone()], triangles: 12000),
+    ])
+
+    // Ears like petals, thin and nearly bare.
+    let ear = ellipsoid(0.03, 0.005, 0.026).cut(ellipsoid(0.026, 0.006, 0.021).center_at([0.0, 0.0032, 0.0])).bend(.Z, 40.0).turn(.X, 35.0).turn(.Z, -40.0).center_at([0.043, 0.092, -0.06])
+    part("ears", both(ear).paint(skin), bone: "head", touches: ["body"])
+    part("feet", [both(foot(-0.05, 0.026)).paint(skin), both(foot(0.06, 0.036)).paint(skin)], touches: ["body"])
+
+    rig([
+        bone("hips", [0.0, 0.07, 0.0], head: [0.0, 0.06, 0.1]),
+        bone("chest", [0.0, 0.07, -0.055], parent: "hips"),
+        bone("head", [0.0, 0.06, -0.14], parent: "chest"),
+    ])
+    clip("look", [
+        track("head", [turned_to(0.0, 0.0, 0.0, 0.0), turned_to(0.8, 6.0, 22.0, 0.0), turned_to(1.8, 6.0, 22.0, 0.0), turned_to(2.6, -3.0, -18.0, 4.0), turned_to(3.4, -3.0, -18.0, 4.0), turned_to(4.0, 0.0, 0.0, 0.0)]),
+        track("chest", [turned_to(0.0, 0.0, 0.0, 0.0), turned_to(1.0, 1.5, 0.0, 0.0), turned_to(2.0, 0.0, 0.0, 0.0), turned_to(3.0, 1.5, 0.0, 0.0), turned_to(4.0, 0.0, 0.0, 0.0)]),
+    ], seconds: 4.0, loops: true)
+    budget(triangles: 40000, materials: 5, size: [0.15, 0.14, 0.32])
+}
+"###

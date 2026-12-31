@@ -286,6 +286,7 @@ run_changed() {
 
   if [ "$check_shaders" = "1" ]; then
     python3 -B "$ROOT/scripts/shader_texts.py" --check
+    python3 -B "$ROOT/scripts/cloud_text.py" --check
   fi
   if [ "$check_particle_shaders" = "1" ]; then
     python3 -B "$ROOT/scripts/particle_shader_texts.py" --check
@@ -461,9 +462,10 @@ run_fast() {
     rm -f "$pe_raw.publish.lock" "$player_raw.publish.lock" "$author_raw.publish.lock"
   fi
 
-  echo "==> [fast] library of recipes in the program"
-  python3 -B "$ROOT/scripts/recipe_texts.py" --check
-  python3 -B "$ROOT/scripts/project_texts.py" --check
+  echo "==> [fast] texts in the program: recipes, projects, scripts and shaders"
+  for script in recipe_texts project_texts play_texts shader_texts particle_shader_texts cloud_text; do
+    python3 -B "$ROOT/scripts/$script.py" --check
+  done
 
   if [ "${PE_INCLUDE_SOAKS:-0}" = "1" ]; then
     echo "==> [fast] venom test --release (all tests including @tag(\"soak\") and @tag(\"gpu-bench\"))"

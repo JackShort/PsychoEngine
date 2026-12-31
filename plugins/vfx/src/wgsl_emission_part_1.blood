@@ -1,0 +1,252 @@
+/// Chunk 2/2 of `plugins/vfx/shaders/emission.wgsl`.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_vfx
+
+priv const WGSL_EMISSION_PART_1: str = r#"        st.pos_age.w=-1.;
+        st.state_meta.z=0u;
+        state_out[pid]=st;
+        for(var k=0u;k<stride_sprites;k=k+1u){
+            sprites[sprite_base+k]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
+        }
+        return;
+    }
+
+    let start=st.pos_age.xyz;
+    var prev_p=start;
+    var vel=st.vel_life.xyz;
+    var pos=prev_p;
+    let rel=sat(age/life);
+    let size=st.vel_life.w;
+    let radius=mix(em.size_spin.x,em.size_spin.y,rel)*size;
+    var collided=false;
+    var water_trigger=false;
+    var impact_pos=pos;
+    var impact_n=vec3f(0.,1.,0.);
+    var alive=true;
+    var p_flags=st.state_meta.z&(~PARTICLE_FLAG_BORN);
+
+    for(var i=0u;i<steps&&alive;i=i+1u){
+        let left=f32(steps-1u-i)*dt;
+        // Impacts further back count for the path alone. Their bursts are long over.
+        let recent=left<=max(frame_dt,.02);
+        if dt>0.{
+            prev_p=pos;
+            vel=apply_forces(prev_p,vel,em,dt,time-left);
+            pos=prev_p+vel*dt;
+            let col_r=max(.005,mix(em.size_spin.x,em.size_spin.y,sat((age-left)/life))*size*em.collide_cfg.z);
+
+            // 1. Explicit floor collision.
+            if (flags&SIM_FLAG_FLOOR)!=0u&&pos.y-col_r<em.turb_floor.w{
+                pos.y=em.turb_floor.w+col_r;
+                if vel.y<0.{
+                    vel=reflect_with_friction(vel,vec3f(0.,1.,0.),em.collide_cfg.w,em.collide_cfg.x);
+                }
+                if recent{
+                    atomicAdd(&stats.hit,1u);
+                    collided=true;
+                    impact_pos=pos;
+                    impact_n=vec3f(0.,1.,0.);
+                }
+            }
+
+            // 2. 3D scene BoxProxy BVH collision (works off-screen too).
+            if (flags&SIM_FLAG_COLLIDE_SCENE)!=0u{
+                var solid=collide_scene_bvh(prev_p,pos,col_r);
+                if !solid.hit&&(flags&SIM_FLAG_COLLIDE_DEPTH)!=0u{
+                    // 3. Optional Reverse-Z screen-space depth buffer fallback.
+                    solid=collide_depth_buffer(pos,vel,col_r,dt);
+                }
+                if solid.hit{
+                    pos=solid.pos;
+                    vel=reflect_with_friction(vel,solid.normal,em.collide_cfg.y,em.collide_cfg.x);
+                    if recent{
+                        atomicAdd(&stats.sceneHit,1u);
+                        collided=true;
+                        impact_pos=solid.pos;
+                        impact_n=solid.normal;
+                    }
+                }
+            }
+        }
+
+        // 4. Water surface immersion and optional extinguish/splash sub-emitter.
+        if immersed(pos){
+            if i+1u==steps{atomicAdd(&stats.submerged,1u);}
+            if (p_flags&PARTICLE_FLAG_SUBMERGED)==0u{
+                p_flags=p_flags|PARTICLE_FLAG_SUBMERGED;
+                if recent&&(flags&SIM_FLAG_SUB_WATER)!=0u{
+                    water_trigger=true;
+                    impact_pos=pos;
+                    impact_n=vec3f(0.,1.,0.);
+                }
+            }
+            if (flags&SIM_FLAG_EXTINGUISH_WATER)!=0u{
+                alive=false;
+            }
+        }else{
+            p_flags=p_flags&(~PARTICLE_FLAG_SUBMERGED);
+        }
+    }
+
+    // 5. Atomic sub-emitter burst on solid collision or water entry.
+    let burst_n=u32(em.sub_cfg.x);
+    let sub_cap=sim_params.counts.z;
+    let trigger_sub=burst_n>0u&&sub_cap>0u&&
+        ((collided&&((flags&SIM_FLAG_SUB_COLLISION)!=0u))||water_trigger);
+    if trigger_sub{
+        let base_cursor=atomicAdd(&stats.subCursor,burst_n);
+        atomicAdd(&stats.subSpawned,burst_n);
+        // The order of the bursts in a step is up to the graphics card. Where droplets fly depends
+        // on their particle and on its age alone.
+        let burst=roll_id(rng^u32(age*240.+.5));
+        let sub_life=max(.05,em.sub_color.a);
+        let sub_r=max(.002,em.sub_cfg.w*size);
+        for(var k=0u;k<burst_n;k=k+1u){
+            let sub_slot=(base_cursor+k)%sub_cap;
+            let state_idx=sim_params.counts.y+sub_slot;
+            let spr_idx=sim_params.offsets.x+sub_slot;
+            let s_rng=roll_id(burst+k*747796405u);
+            let jitter=noise3_id(s_rng);
+            var launch_dir=impact_n+jitter*.85;
+            let l_len=length(launch_dir);
+            launch_dir=select(impact_n,launch_dir/l_len,l_len>1e-4);
+            if dot(launch_dir,impact_n)<.05{launch_dir=normalize(launch_dir+impact_n);}
+            let s_vel=launch_dir*em.sub_cfg.z+jitter*em.sub_cfg.y;
+            let s_pos=impact_pos+impact_n*.01;
+            state_out[state_idx]=ParticleState(
+                vec4f(s_pos,.001),
+                vec4f(s_vel,sub_life),
+                vec4f(em.sub_color.rgb,1.),
+                vec4u(em_idx|PARTICLE_SUB_BIT,s_rng,0u,sub_slot),
+                vec4f(s_pos,sub_r),
+            );
+            if enabled&&sprite_visible(s_pos,sub_r,1.,1.){
+                let seg_h=s_vel*(TRAIL_STEP*.5);
+                sprites[spr_idx]=Simulated(
+                    vec4f(s_pos,sub_r),
+                    vec4f(em.sub_color.rgb,1.),
+                    vec4f(7.+lit,seg_h.x,seg_h.y,seg_h.z),
+                );
+            }
+        }
+    }
+
+    st.pos_age=vec4f(pos,select(-1.,age,alive));
+    st.vel_life=vec4f(vel,size);
+    st.state_meta=vec4u(em_idx,rng,p_flags,local_slot);
+    st.prev_pos_size=vec4f(prev_p,radius);
+    state_out[pid]=st;
+
+    let row=em.slot_info.w>>SHEET_SHIFT;
+    var fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));
+    if row>0u{fade=sheet_fade(sheets.at[row-1u],rel);}
+    let shown=select(0.,1.,alive&&enabled);
+    if ribbon_segs==0u{
+        fade*=near_fade((f.clip*vec4f(pos,1.)).w,radius,row);
+    }
+    let opacity=st.color_alpha.a*fade*sat(1.-em.accel_rain.w*f.weather.z)*shown;
+    atomicAdd(&stats.evaluated,1u);
+
+    // A ribbon records its path from birth, before the fade-in makes it visible.
+    if !alive||(opacity<=.001&&ribbon_segs<2u){
+        for(var k=0u;k<stride_sprites;k=k+1u){
+            sprites[sprite_base+k]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
+        }
+        return;
+    }
+
+    let eff_width=select(em.attr_weights.z*size,radius,em.attr_weights.z<=0.);
+    if ribbon_segs>=2u{
+        // Connected multi-segment world-space ribbon trail over the last `ribbon_segs` ticks.
+        // The history keeps one point per tick, on ticks that all particles share.
+        // Stream directly through `state_out` with zero fixed-size private array so any
+        // `ribbon_segs` up to the storage buffer budget works without register pressure.
+        let t_base=em.ribbon_info.z+local_slot*(ribbon_segs+1u);
+        let passed=sim_params.offsets.w;
+        let since=sim_params.dt_time.w;
+        // A particle that caught up with its age has no path to show yet.
+        let from_p=select(start,pos,just_spawned&&span>frame_dt+.001);
+        var any_vis=false;
+        var p_a=pos;
+        var prev_tail=pos;
+        for(var k=0u;k<=ribbon_segs;k=k+1u){
+            var pt:vec3f;
+            if k<passed||just_spawned{
+                pt=mix(pos,from_p,sat((since+f32(k))*TRAIL_STEP/max(span,1e-6)));
+            }else{
+                pt=state_in[t_base+k-passed].pos_age.xyz+carry;
+            }
+            state_out[t_base+k]=ParticleState(vec4f(pt,eff_width),vec4f(0.),vec4f(0.),vec4u(0u),vec4f(0.));
+            if k+1u==ribbon_segs{
+                prev_tail=pt;
+                continue;
+            }
+            // The far end lies between the last two points, so that the length never jumps.
+            let seg_k=select(k,ribbon_segs-1u,k==ribbon_segs);
+            let p_b=select(pt,mix(prev_tail,pt,1.-since),k==ribbon_segs);
+            let half_d=(p_b-p_a)*.5;
+            let mid=(p_a+p_b)*.5;
+            p_a=p_b;
+            let taper=1.-max(0.,f32(seg_k)+since-1.)/f32(ribbon_segs);
+            let seg_w=eff_width*max(.15,taper);
+            let seg_a=opacity*taper;
+            if length(half_d)>1e-4&&sprite_visible(mid,max(seg_w,length(half_d)),1.,seg_a){
+                sprites[sprite_base+seg_k]=Simulated(
+                    vec4f(mid,seg_w),
+                    vec4f(st.color_alpha.rgb,seg_a),
+                    vec4f(6.+lit,half_d.x,half_d.y,half_d.z),
+                );
+                any_vis=true;
+            }else{
+                sprites[sprite_base+seg_k]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
+            }
+        }
+        if any_vis{atomicAdd(&stats.inView,1u);}
+        return;
+    }
+
+    if ribbon_segs==1u{
+        // Velocity-stretched spark.
+        let stretch_dt=TRAIL_STEP*em.attr_weights.w;
+        let half_d=vel*(.5*stretch_dt);
+        let mid=pos-half_d;
+        let bound_r=max(eff_width,length(half_d));
+        if !sprite_visible(mid,bound_r,1.,opacity){
+            sprites[sprite_base]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
+            return;
+        }
+        atomicAdd(&stats.inView,1u);
+        sprites[sprite_base]=Simulated(
+            vec4f(mid,eff_width),
+            vec4f(st.color_alpha.rgb,opacity),
+            vec4f(7.+lit,half_d.x,half_d.y,half_d.z),
+        );
+        return;
+    }
+
+    if row>0u{
+        let sheet=sheets.at[row-1u];
+        if !sprite_visible(pos,radius,sheet.play.w,opacity){
+            sprites[sprite_base]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
+            return;
+        }
+        atomicAdd(&stats.inView,1u);
+        sprites[sprite_base]=sheet_sprite(sheet,em.slot_info.w,pos,radius,vec4f(st.color_alpha.rgb,opacity),age,life,rng,em.size_spin.w);
+        return;
+    }
+
+    // Standard camera-facing billboard sprite (vapor, mote, ember).
+    if !sprite_visible(pos,radius,em.size_spin.z,opacity){
+        sprites[sprite_base]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
+        return;
+    }
+    atomicAdd(&stats.inView,1u);
+    let rand=f32(roll_id(rng+6u)>>8u)/16777216.;
+    let angle=rand*TAU+em.size_spin.w*age;
+    sprites[sprite_base]=Simulated(
+        vec4f(pos,radius),
+        vec4f(st.color_alpha.rgb,opacity),
+        vec4f(f32(em.slot_info.w),angle,rand,em.size_spin.z),
+    );
+}
+"#

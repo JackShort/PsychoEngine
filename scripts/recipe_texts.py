@@ -10,14 +10,15 @@ So that its own functions may have any name but those of the guide, every functi
 that the library keeps to itself gets the prefix `own_` here. A test compares both as well.
 """
 import json
-import pathlib
 import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-OUT = ROOT / "targets/pe/src/recipe_files.blood"
+from shader_texts import MAX_CHUNK_LINES, ROOT, limited, split_shader_files, split_texts, sync_generated_dir
+
+SCRIPT = "scripts/recipe_texts.py"
+OUT = ROOT / "targets/pe/src"
 FLUID = ROOT / "plugins/fluid-studio"
-STOCK_OUT = ROOT / "plugins/modeler/src/stock_source.blood"
+MODELER = ROOT / "plugins/modeler"
 LIBRARY = ROOT / "packages/recipe/src"
 CHAR = re.compile(r"'(\\.|[^\\'])'")
 KEPT = re.compile(r"^(?:priv )?(fn|const) ([A-Za-z_0-9]+)(?=[(<:])", re.M)
@@ -83,19 +84,23 @@ def library():
 
 
 def written():
-    parts = ["/// The library of recipes as text. `scripts/recipe_texts.py` writes this file from\n"
-             "/// `packages/recipe/src`. Change that, then run it.\n"
-             "namespace pe\n"]
-    names = []
+    """`recipe_files.blood` has the table, and `recipe_files_*.blood` have the texts. A custom build
+    without the modeler leaves out all of them (targets/pe/src/custom_player.blood)."""
+    items, rows = [], []
     for file, text in library().items():
-        name = "RECIPE_" + file.removesuffix(".blood").upper()
-        if '"##' in text:
-            sys.exit(f"{file} holds the end mark of a raw string")
-        parts.append(f'const {name}: str = r##"{text}"##\n')
-        names.append((file, name))
-    rows = "".join(f'    ("{file}", {name}),\n' for file, name in names)
-    parts.append(f"/// Every text above with its file.\npub const RECIPE_FILES: [(str, str); {len(names)}] = [\n{rows}]\n")
-    return "\n".join(parts)
+        stem = file.removesuffix(".blood")
+        items.append((stem, "RECIPE_" + stem.upper(), f"packages/recipe/src/{file}", text))
+        rows.append(f'    ("{file}", RECIPE_{stem.upper()}),\n')
+    files = split_shader_files(OUT, "recipe_files_", "pe", items, SCRIPT,
+                               what="The text of", how="", source="file it names", vis="", marks="##")
+    files[OUT / "recipe_files.blood"] = (
+        "/// The library of recipes as text, which is in `recipe_files_*.blood`.\n"
+        f"/// `{SCRIPT}` writes this file from `packages/recipe/src`. Change that, then run it.\n"
+        "namespace pe\n\n"
+        "/// Every text with its file.\n"
+        f"pub const RECIPE_FILES: [(str, str); {len(rows)}] = [\n{''.join(rows)}]\n"
+    )
+    return files
 
 
 def stock_source():
@@ -105,8 +110,9 @@ def stock_source():
     the methods it uses and can still compile against its own earlier edition.
     """
     source = (LIBRARY / "stock.blood").read_text(encoding="utf-8").split("namespace recipe\n", 1)[1].strip() + "\n"
-    if '"##' in source:
-        sys.exit("stock.blood holds the end mark of a raw string")
+    files = split_shader_files(MODELER / "src", "stock_", "pe_modeler",
+                               [("source", "STOCK_SOURCE", "packages/recipe/src/stock.blood", source)], SCRIPT,
+                               what="The text of", how="", source="file it names", vis="", marks="##")
 
     def arg(k, param):
         default = param["value"]
@@ -120,10 +126,9 @@ def stock_source():
         return f'{k}: {getter}(params, "{k}", {json.dumps(default)}){suffix}'
 
     lines = [
-        "/// Generated from packages/recipe/src/stock.blood by scripts/recipe_texts.py.",
+        "/// Makes one part of the library by its name, for a sample of it.",
+        f"/// `{SCRIPT}` writes this file from `packages/recipe/src/stock.blood`. Change that, then run it.",
         "namespace pe_modeler",
-        "",
-        f'const STOCK_SOURCE: str = r##"{source}"##',
         "",
         "fn stock_sample(name: str, params: Map<str, std.json.Value>) -> recipe.Report {",
         "    let result = recipe.Report {}",
@@ -143,11 +148,10 @@ def stock_source():
             "        }",
         ])
     lines.extend(["        result = recipe.report()", "    }", "    result", "}", ""])
-    return "\n".join(lines)
+    files[MODELER / "src/stock_sample.blood"] = "\n".join(lines)
+    return limited(files)
 
 
-MODELER = ROOT / "plugins/modeler"
-GUIDE_OUT = MODELER / "src/guide_texts.blood"
 API_OUT = MODELER / "recipes/API.md"
 
 
@@ -233,17 +237,41 @@ def model_guide():
         topics["model example " + name] = source
     topics["model examples"] = "\n".join(listing)
 
-    lines = ["/// Generated from the modeler guide, recipe API and complete example programs.",
-             "/// Refresh with `python3 scripts/recipe_texts.py`.",
-             "namespace pe_modeler", "", "fn model_guide_text(name: str) -> Option<str> {", "    match name {"]
+    return guide_files(topics)
+
+
+def guide_files(topics):
+    """One constant for each topic, in files by kind, and the function that finds a topic."""
+    about = {
+        "api": "The guide to the recipe API, as `recipes/API.md` has it",
+        "examples": "The complete example programs of the modeler's guide, from `recipes/*.venom`",
+        "topics": "The topics of the modeler's guide, from `src/guide.md` and the recipe API",
+    }
+    files, kinds, rows = {}, {kind: [[]] for kind in about}, []
     for name, body in topics.items():
-        if not body or '"###' in body:
+        if not body:
             sys.exit(f"Invalid text in {name}")
-        lines.append(f'        "{name}" => .Some(r###"{body}"###)')
-    lines.extend(["        _ => .None", "    }", "}", ""])
-    return "\n".join(lines)
-
-
+        const = "GUIDE_" + re.sub(r"\W", "_", name).upper()
+        pieces, joined = split_texts(const, body, vis="priv ", marks="###")
+        rows.append(f'        "{name}" => .Some({const})\n')
+        groups = kinds["api" if name == "model api" else "examples" if name.startswith("model example ") else "topics"]
+        for item in [text for _, text in pieces] + ([joined] if joined else []):
+            if sum(text.count("\n") + 1 for text in groups[-1]) + item.count("\n") > MAX_CHUNK_LINES + 10:
+                groups.append([])
+            groups[-1].append(item)
+    for kind, groups in kinds.items():
+        for idx, items in enumerate(groups):
+            part = f"_part_{idx}" if len(groups) > 1 else ""
+            files[MODELER / f"src/guide_texts_{kind}{part}.blood"] = (
+                f"/// {about[kind]}.\n/// `{SCRIPT}` writes this file. Change those, then run it.\n"
+                "namespace pe_modeler\n\n" + "\n".join(items))
+    files[MODELER / "src/guide_texts.blood"] = (
+        "/// Finds a topic of the modeler's guide. The texts are in `guide_texts_*.blood`.\n"
+        f"/// `{SCRIPT}` writes this file from the guide, the recipe API and the example programs.\n"
+        "namespace pe_modeler\n\n"
+        "fn model_guide_text(name: str) -> Option<str> {\n    match name {\n"
+        + "".join(rows) + "        _ => .None\n    }\n}\n")
+    return limited(files)
 
 
 def fluid_library():
@@ -266,12 +294,13 @@ def fluid_texts():
 
 
 if __name__ == "__main__":
-    for target, text in [(OUT, written()), (STOCK_OUT, stock_source()),
-                         (API_OUT, recipe_api()), (GUIDE_OUT, model_guide()),
-                         (ROOT / "targets/pe/src/fluid_recipe.blood", fluid_library()),
-                         (FLUID / "src/guide_text.blood", fluid_texts())]:
-        if "--check" in sys.argv[1:]:
-            if not target.exists() or target.read_text(encoding="utf-8") != text:
-                sys.exit(f"{target.relative_to(ROOT)} needs updating. Run python3 scripts/recipe_texts.py")
-        else:
-            target.write_text(text, encoding="utf-8", newline="\n")
+    check_only, refresh = "--check" in sys.argv[1:], "python3 " + SCRIPT
+    for folder, pattern, files in (
+        (OUT, "recipe_files*.blood", written()),
+        (MODELER / "src", "stock_source*.blood", stock_source()),
+        (MODELER / "src", "guide_texts*.blood", model_guide()),
+        (MODELER / "recipes", "API.md", {API_OUT: recipe_api()}),
+        (OUT, "fluid_recipe.blood", {OUT / "fluid_recipe.blood": fluid_library()}),
+        (FLUID / "src", "guide_text.blood", {FLUID / "src/guide_text.blood": fluid_texts()}),
+    ):
+        sync_generated_dir(folder, pattern, files, check_only, refresh)

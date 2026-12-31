@@ -1,0 +1,187 @@
+/// The text of `packages/pe-play/src/asks.blood`.
+/// `scripts/play_texts.py` writes this file. Change the file it names, then run it.
+namespace pe_script
+
+priv const PLAY_ASKS: str = r#"/// Questions that the engine answers during the call: rays and other queries of the scene, and queries of
+/// plugins. They see the world from before the tick, like everything else that a script reads.
+namespace pe
+
+/// Query the scene with a value that has a `type`, for example `ray`, `sweep`, `overlap`, `terrain`, `water`,
+/// `route`, `spots`, `bone`, `hitRegions`, `previewMove` or `atmosphere`. The answer comes as a type of the script.
+/// [[Frame.ray]] is faster for rays.
+pub fn Frame.scene<Q: std.Json, T: std.Json>(mut f: Frame, query: Q, @caller site: std.Site) -> Option<T> {
+    let question = std.json.encode(query)
+    let .Some(text) = f.asked(site, ASK_SCENE, question) else { return .None }
+    f.decoded<T>(site, text, "scene")
+}
+
+/// A ray, and what it can hit.
+@derive(Copy)
+pub struct Ray {
+    pub origin: [f32; 3]
+    pub direction: [f32; 3]
+    pub distance: f32
+    pub layer: u32 = 4294967295u32
+    pub mask: u32 = 4294967295u32
+    pub ignore: Option<Id> = .None
+    pub sensors: bool = false
+    pub terrain: bool = true
+    pub hit_regions: bool = false
+    pub limit: u32 = 64u32
+    /// Where in the tick, from 0 to 1. Without it, at its end.
+    pub subtick: Option<f32> = .None
+}
+
+pub const CAST_SENSORS: u32 = 1u32
+pub const CAST_TERRAIN: u32 = 2u32
+pub const CAST_REGIONS: u32 = 4u32
+pub const CAST_TIMED: u32 = 8u32
+
+/// A ray as the engine gets it.
+@derive(Copy, std.Pod)
+@repr(C)
+pub struct CastRow {
+    pub origin: [f32; 3]
+    pub distance: f32
+    pub direction: [f32; 3]
+    pub subtick: f32
+    pub layer: u32
+    pub mask: u32
+    /// An actor, or [[NONE]].
+    pub ignore: u32
+    pub flags: u32
+    pub limit: u32
+    pub spare: [u32; 3]
+}
+
+pub const HIT_SENSOR: u32 = 1u32
+pub const HIT_UV: u32 = 2u32
+
+/// What a ray hit.
+@derive(Copy, std.Pod)
+@repr(C)
+pub struct RayHit {
+    /// The actor and its generation, or [[NONE]] for the ground and for what no script knows.
+    pub actor: u32
+    pub generation: u32
+    pub flags: u32
+    pub triangle: u32
+    pub point: [f32; 3]
+    pub distance: f32
+    pub normal: [f32; 3]
+    pub fraction: f32
+    pub penetration: f32
+    pub part: u32
+    pub section: u32
+    /// The word of its surface.
+    pub surface: u32
+    pub uv: [f32; 2]
+    /// The words of the hit region and of its bone.
+    pub hit_region: u32
+    pub bone: u32
+}
+
+pub fn RayHit.id(h: RayHit) -> Id { if h.actor == NONE { Id.none() } else { Id { index: h.actor, generation: h.generation } } }
+
+/// What a ray hits, the nearest first.
+pub fn Frame.ray(mut f: Frame, ray: Ray, @caller site: std.Site) -> Vec<RayHit> {
+    let ignore = if ray.ignore is .Some(id) { f.need(site, id).index } else { NONE }
+    let flags = 0u32
+    if ray.sensors { flags |= CAST_SENSORS }
+    if ray.terrain { flags |= CAST_TERRAIN }
+    if ray.hit_regions { flags |= CAST_REGIONS }
+    if ray.subtick is .Some(_) { flags |= CAST_TIMED }
+    let row = CastRow {
+        origin: ray.origin, distance: ray.distance, direction: ray.direction, subtick: ray.subtick ?? 1.0f32
+        layer: ray.layer, mask: ray.mask, ignore, flags, limit: ray.limit, spare: [0u32, 0u32, 0u32]
+    }
+    f.rows_of<RayHit>(site, ASK_CAST, std.pod.to_bytes(row).view_of())
+}
+
+/// The nearest thing that a ray hits.
+pub fn Frame.ray_first(mut f: Frame, ray: Ray, @caller site: std.Site) -> Option<RayHit> {
+    let one = ray
+    one.limit = 1u32
+    let hits = f.ray(one, site)
+    if hits.len() == 0u64 { .None } else { .Some(hits[0]) }
+}
+
+/// Plain rows as the answer. The rows start with their size, so a wrong type does not go unseen.
+fn Frame.rows_of<T: std.Pod + std.Copy>(mut f: Frame, site: std.Site, kind: u32, question: [u8]) -> Vec<T> {
+    let ask = f.l.ask
+    let room = Vec.filled<u8>(4096u64, 0u8)
+    let n = ask(f.l.desk, kind, question, mut room.view_of_mut())
+    let size = if n < 0i64 { (-(n + 1i64)).to_u64() } else { n.to_u64() }
+    if size > room.len() {
+        room = Vec.filled<u8>(size, 0u8)
+        let _ = ask(f.l.desk, ASK_REST, [], mut room.view_of_mut())
+    }
+    if n < 0i64 {
+        f.note(site, std.text.from_utf8_lossy(room[0u64..size]))
+        return []
+    }
+    let step = std.mem.size_of<T>()
+    if size < 4u64 { return [] }
+    let stated = std.bytes.load_u32_le(room[0u64..4u64], 0u64).to_u64()
+    if stated != step || (size - 4u64) % step != 0u64 {
+        let why = "rows of ${stated} bytes do not fit a type of ${step}"
+        f.note(site, why)
+        return []
+    }
+    let count = (size - 4u64) / step
+    let out: Vec<T> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let at = 4u64 + i * step
+        if std.pod.from_bytes<T>(room[at..at + step]) is .Ok(row) { out.push(row) }
+    }
+    out
+}
+
+/// A plugin of the engine, by its name.
+@derive(Copy)
+pub struct Plugin {
+    priv name: u32
+}
+
+/// A plugin that the game installed, and that a behavior declared.
+pub fn Frame.plugin(mut f: Frame, name: str, @caller site: std.Site) -> Plugin {
+    let w = f.l.word(name)
+    let known = for m in f.l.methods { if m.plugin == w { break true } } else { false }
+    if w == NONE || !known {
+        let why = "unknown plugin ${name}"
+        f.note(site, why)
+        return Plugin { name: NONE }
+    }
+    Plugin { name: w }
+}
+
+/// Its methods, with whether each is a command.
+pub fn Plugin.methods(p: Plugin, f: Frame) -> Vec<(str, bool)> { [(f.l.text(m.name), m.command) for m in f.l.methods if m.plugin == p.name] }
+
+/// Ask a plugin. The answer comes right away, and the plugin does not change.
+pub fn Plugin.query<A: std.Json, T: std.Json>(p: Plugin, mut f: Frame, method: str, args: A, @caller site: std.Site) -> Option<T> {
+    if p.name == NONE { return .None }
+    let question = call_text(f.l.text(p.name), method, std.json.encode(args))
+    let .Some(text) = f.asked(site, ASK_SCENE, question) else { return .None }
+    f.decoded<T>(site, text, method)
+}
+
+/// The same for a method that answers with plain rows, such as the places of thousands of units.
+pub fn Plugin.rows<A: std.Json, T: std.Pod + std.Copy>(p: Plugin, mut f: Frame, method: str, args: A, @caller site: std.Site) -> Vec<T> {
+    if p.name == NONE { return [] }
+    let question = call_text(f.l.text(p.name), method, std.json.encode(args))
+    f.rows_of<T>(site, ASK_ROWS, question)
+}
+
+/// Tell a plugin to do something. It does so when the tick is over, and its answer is there in the next
+/// one as [[Frame.result]] of that key.
+pub fn Plugin.call<A: std.Json>(p: Plugin, mut f: Frame, key: str, method: str, args: A, @caller site: std.Site) {
+    if p.name == NONE { return }
+    let value = call_text(f.l.text(p.name), method, std.json.encode(args))
+    f.wish_with(site, OP_REQUEST, key, value)
+}
+
+priv fn call_text(plugin: str, method: str, args: str) -> str {
+    "{\"type\":\"nativePlugin\",\"plugin\":${std.json.encode(plugin)},\"method\":${std.json.encode(method)},\"args\":${args}}"
+}
+"#

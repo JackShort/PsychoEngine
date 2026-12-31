@@ -94,6 +94,11 @@ class PlayerSources(unittest.TestCase):
             sources.digest(self.root)
         self.write(name, source)
         self.assertEqual(sources.digest(self.root), expected)
+        for part in ("cloud_text_part_0", "game_material_stdlib", "wgsl_d_move", "storm_text", "shader_files"):
+            path = self.write(f"packages/world/src/{part}.blood", source.replace("\n", "\r\n"))
+            with self.assertRaisesRegex(ValueError, f"{part}.blood contains CRLF"):
+                sources.digest(self.root)
+            path.unlink()
 
     def test_a_missing_package_is_an_error(self):
         self.write("packages/world/package.blood", 'Package { name: "world", deps: [Dep { name: "gone" }] }\n')

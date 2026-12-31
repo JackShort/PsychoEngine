@@ -1,0 +1,456 @@
+/// The complete example programs of the modeler's guide, from `recipes/*.venom`.
+/// `scripts/recipe_texts.py` writes this file. Change those, then run it.
+namespace pe_modeler
+
+priv const GUIDE_MODEL_EXAMPLE_RIFLE: str = r###"// A compact service rifle with a moving bolt, magazine, trigger, charging
+// handle, selector and folding sights. Millimetres are read off two lines: the
+// bore, which runs along Z, and the trigger, which hangs at z = 0.
+
+// The bore is 214 mm up, so the magazine stands on the ground.
+const BORE: f64 = 214.0
+const SIDE: f64 = 18.0        // half the width of the receiver
+
+fn pt(list: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for p in list { out.push([mm(p[0]), mm(p[1] + BORE)]) }
+    out
+}
+
+fn near_bore(x: f64, y: f64, z: f64) -> [f64; 3] { [mm(x), mm(y + BORE), mm(z)] }
+
+/// A plate seen from the side: [z, y] points and a width across.
+fn side(points: Vec<[f64; 2]>, width: f64) -> Shape needs { Recipe } { extrude(polygon(pt(points)), mm(width), axis: .X) }
+
+fn side_round(points: Vec<[f64; 2]>, width: f64, round: f64) -> Shape needs { Recipe } { extrude(polygon(pt(points)).round(mm(round)), mm(width), axis: .X) }
+
+/// A bar with one section, given as [x, y], from z = a (front) back to z = b.
+fn bar_along(points: Vec<[f64; 2]>, a: f64, b: f64) -> Shape needs { Recipe } { extrude(polygon(pt(points)), mm(b - a), axis: .Z).shift([0.0, 0.0, mm((a + b) / 2.0)]) }
+
+fn rod(r: f64, a: f64, b: f64, segments: u32) -> Shape needs { Recipe } { cylinder(mm(r), mm(b - a), axis: .Z, segments: segments).center_at(near_bore(0.0, 0.0, (a + b) / 2.0)) }
+
+fn block(w: f64, h: f64, d: f64, x: f64, y: f64, z: f64) -> Shape needs { Recipe } { box(mm(w), mm(h), mm(d)).center_at(near_bore(x, y, z)) }
+
+fn both(s: Shape) -> Shape needs { Recipe } { s.mirror(.X) }
+
+fn moved_x(s: Shape, x: f64) -> Shape needs { Recipe } { s.shift([mm(x), 0.0, 0.0]) }
+
+fn rail(a: f64, slots: u32) -> Shape needs { Recipe } {
+    bar_along([[-10.6, 25.0], [10.6, 25.0], [10.6, 30.0], [8.0, 35.0], [-8.0, 35.0], [-10.6, 30.0]], a, a + slots.to_f64() * 10.0 + 5.0)
+        .cut(block(30.0, 6.0, 5.2, 0.0, 35.0, a + 7.5).row(slots, [0.0, 0.0, mm(10.0)]), label: "notch")
+}
+
+fn octagon(w: f64, top: f64, low: f64, cut: f64) -> Vec<[f64; 2]> {
+    [[-w + cut, -low], [w - cut, -low], [w, -low + cut], [w, top - cut], [w - cut, top], [-w + cut, top], [-w, top - cut], [-w, -low + cut]]
+}
+
+/// Turned about the bore, from [radius, z].
+fn spun(points: Vec<[f64; 2]>) -> Shape needs { Recipe } {
+    let out: Vec<[f64; 2]> = []
+    for p in points { out.push([mm(p[0]), mm(p[1])]) }
+    revolve(polygon(out), axis: .Z).shift([0.0, mm(BORE), 0.0])
+}
+
+/// The magazine's side `d` below the well: straight inside, then a steady curve towards the front.
+fn curved(z: f64, d: f64) -> [f64; 2] { [z - d * d / 648.0, -96.0 - d] }
+
+fn strip(front: f64, back: f64, a: f64, front_end: f64, back_end: f64) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for i in 0..9 { out.push(curved(front, a + (front_end - a) * (i.to_f64() / 8.0))) }
+    for i in 0..9 { out.push(curved(back, back_end + (a - back_end) * (i.to_f64() / 8.0))) }
+    out
+}
+
+fn sight(name: str, leaf: Shape, black: Material, z: f64, limits: [f64; 2]) needs { Recipe } {
+    let _ = part(name, leaf.shift([0.0, 0.0, mm(z)]).paint(black), parent: "body", touches: ["body"], joint: hinge(RIGHT, point(near_bore(0.0, 44.2, z)), limits: limits))
+}
+
+pub fn model() needs { Recipe } {
+    let furniture = param_word("furniture", "#a98d68", about: "colour of the stock, grip and handguard")
+    let accent_color = param_word("accentColor", "#e8641b", about: "colour of the controls")
+    let sights = param_flag("sights", true, about: "iron sights on the rail")
+    let polymer = material("polymer", .Plastic, color: furniture, roughness: 0.65, wear: 0.12)
+    let metal = material("receiver", .Paint, color: "#4a5159", roughness: 0.45, metallic: 0.3, wear: 0.15)
+    let black = material("black", .Plastic, color: "#303338", roughness: 0.6)
+    let dark = material("barrel", .Gunmetal, color: "#4a4e54", roughness: 0.4, wear: 0.15)
+    let steel = material("steel", .Steel, color: "#a3a8ae", roughness: 0.3)
+    let rubber = material("rubber", .Rubber, color: "#232427")
+    let accent = material("accent", .Paint, color: accent_color, roughness: 0.5, wear: 0.1)
+
+    // Receiver.
+    let cavity = rod(11.0, -128.0, 135.0, 24)
+    let well = block(23.6, 80.0, 63.0, 0.0, -50.0, -91.5)
+    let upper = bar_along([[-14.0, -18.0], [14.0, -18.0], [SIDE, -12.0], [SIDE, 14.0], [11.0, 27.0], [-11.0, 27.0], [-SIDE, 14.0], [-SIDE, -12.0]], -138.0, 80.0)
+        .slice(near_bore(0.0, 27.0, 66.0), [0.0, -1.0, -1.0]).bevel("all", mm(1.6))
+    let lower = side([[-138.0, -14.0], [80.0, -14.0], [80.0, -32.0], [62.0, -47.0], [-48.0, -47.0], [-58.0, -82.0], [-130.0, -74.0], [-130.0, -36.0], [-138.0, -28.0]], 31.0).bevel("all", mm(2.5))
+    let flare = side([[-134.0, -64.0], [-52.0, -70.0], [-54.0, -84.0], [-134.0, -76.0]], 36.0).bevel(edges(angle: [60.0, 180.0]), mm(3.0))
+    let panel = moved_x(side_round([[-122.0, -26.0], [-64.0, -26.0], [-66.0, -58.0], [-122.0, -52.0]], 4.0, 5.0), 16.5)
+    let deflector = bar_along([[15.0, -8.0], [22.0, -2.0], [22.0, 8.0], [15.0, 14.0]], 0.0, 26.0).slice(near_bore(22.0, 0.0, 2.0), [-0.5, 0.0, 1.0]).slice(near_bore(22.0, 0.0, 14.0), [-0.5, 0.0, -1.0]).bevel("convex", mm(1.0), fit: 0.25)
+    let port = block(20.0, 16.0, 62.0, 16.0, 5.0, -34.0)
+    let groove_for_handle = block(20.0, 5.0, 78.0, -16.0, 6.0, -95.0)
+    let pin = cylinder(mm(4.0), mm(38.0), axis: .X, segments: 16).bevel("all", mm(0.8)).cut(cylinder(mm(1.8), 1.0, axis: .X, segments: 6), label: "socket")
+    let pins = union([pin.center_at(near_bore(0.0, -24.0, 66.0)), pin.center_at(near_bore(0.0, -21.0, -130.0))])
+    let receiver = union([upper, both(deflector), lower, flare])
+        .cut(cavity.paint(black), label: "bore").cut(well.paint(black), label: "well")
+        .cut(both(block(4.0, 1.2, 214.0, 18.0, -13.4, -29.0)), label: "seam")
+        .cut(both(panel), label: "panel").cut(port.bevel(edges(axis: .Some(.X)), mm(3.0)).paint(black), label: "port").cut(groove_for_handle.bevel(edges(axis: .Some(.X)), mm(2.0)).paint(black), label: "track")
+        .cut(block(9.0, 30.0, 32.0, 0.0, -45.0, 0.0).paint(black), label: "slot")
+
+    // Trigger guard: one bent strap.
+    let guard = sweep(rect(mm(12.0), mm(3.2)), line([near_bore(0.0, -44.0, -44.0), near_bore(0.0, -79.0, -36.0), near_bore(0.0, -80.0, 34.0)], round: mm(9.0)))
+
+    // Controls: a magazine button behind a fence on the right, a bolt catch on the left.
+    let knurl = cylinder(mm(5.0), mm(5.0), axis: .X, segments: 20).bevel("all", mm(0.8)).center_at(near_bore(17.0, -34.0, -40.0))
+    let fence = moved_x(side([[-52.0, -26.0], [-30.0, -26.0], [-30.0, -29.0], [-48.0, -30.0], [-49.0, -42.0], [-52.0, -42.0]], 5.0).bevel("all", mm(0.8), fit: 0.25), 16.0)
+    let paddle = moved_x(side([[-50.0, -20.0], [-40.0, -20.0], [-41.0, -28.0], [-44.0, -40.0], [-49.0, -40.0]], 5.0).bevel("all", mm(1.0)), -16.5)
+    let controls = union([knurl, fence, paddle])
+    let screw_head = cylinder(mm(3.6), mm(3.0), axis: .X, segments: 16).bevel("top", mm(0.6)).cut(moved_x(extrude(ngon(6, mm(1.8)), mm(3.0), axis: .X), 1.5), label: "socket")
+    let screws = both(screw_head.center_at(near_bore(23.2, 9.0, -144.0)).add(screw_head.center_at(near_bore(23.2, -8.0, -144.0))))
+
+    // Rails.
+    let rails = union([rail(-140.0, 21).slice(near_bore(0.0, 25.0, 72.0), FRONT), rail(-438.0, 8)])
+    let spine = bar_along([[-10.0, 20.0], [10.0, 20.0], [7.0, 31.0], [-7.0, 31.0]], -356.0, -136.0).bevel("all", mm(1.0))
+
+    // Handguard, barrel and brake.
+    let vent = extrude(slot(mm(32.0), mm(8.0)), mm(20.0), axis: .X).center_at(near_bore(24.0, -1.0, -400.0)).row(6, [0.0, 0.0, mm(44.0)])
+    // Small slots on the upper chamfers, half a step behind the ones on the sides.
+    let slit = extrude(slot(mm(22.0), mm(5.0)), mm(16.0), axis: .X).turn(.Z, 45.0).center_at(near_bore(18.5, 22.0, -378.0)).row(5, [0.0, 0.0, mm(44.0)])
+    let under = extrude(slot(mm(8.0), mm(8.0)).add([slot(mm(32.0), mm(8.0)).turn(90.0)]), mm(20.0)).center_at(near_bore(0.0, -30.0, -380.0)).row(5, [0.0, 0.0, mm(44.0)])
+    let handguard = bar_along(octagon(23.0, 27.0, 30.0, 10.0), -446.0, -136.0)
+        .slice(near_bore(0.0, 27.0, -446.0), [0.0, 0.45, 1.0]).bevel("all", mm(2.0))
+        .cut(bar_along(octagon(18.5, 22.0, 25.0, 8.0), -460.0, -150.0), label: "inside")
+        .cut(both(vent), label: "vent").cut(both(slit), label: "slit").cut(under, label: "under")
+        .cut(both(block(4.0, 1.2, 330.0, 23.8, -13.4, -290.0)), label: "seam")
+    let nut = bar_along(octagon(21.0, 24.0, 27.0, 9.0), -152.0, -132.0)
+    let barrel = spun([[0.0, -514.0], [8.0, -514.0], [8.0, -440.0], [9.5, -436.0], [9.5, -330.0], [12.0, -326.0], [12.0, -130.0], [0.0, -130.0]])
+    let gas = union([rod(4.0, -390.0, -140.0, 0).shift([0.0, mm(17.0), 0.0]), side([[-396.0, -10.0], [-366.0, -10.0], [-366.0, 20.0], [-390.0, 20.0]], 20.0).bevel("all", mm(2.0))])
+    let brake = spun([[0.0, -578.0], [9.0, -578.0], [11.5, -575.0], [11.5, -522.0], [9.5, -518.0], [9.5, -508.0], [0.0, -508.0]])
+        .cut(rod(4.0, -600.0, -512.0, 0), label: "crown").cut(block(40.0, 9.0, 8.0, 0.0, 0.0, -564.0).turn(.Y, 0.0).row(3, [0.0, 0.0, mm(14.0)]), label: "port")
+
+    // Grip.
+    let grip_shape = extrude(outline([mm(12.0), mm(BORE - 42.0)], [
+        to([mm(16.0), mm(BORE - 66.0)]), curve([[mm(24.0), mm(BORE - 90.0)]], [mm(42.0), mm(BORE - 148.0)]),
+        to([mm(84.0), mm(BORE - 140.0)]), curve([[mm(62.0), mm(BORE - 86.0)], [mm(56.0), mm(BORE - 74.0)]], [mm(68.0), mm(BORE - 42.0)]),
+    ]), mm(31.0), axis: .X).bevel(edges(angle: [30.0, 180.0]), mm(7.0), segments: 3, fit: 0.25)
+    let groove = extrude(slot(mm(22.0), mm(3.2)), mm(4.0), axis: .X).center_at(near_bore(15.8, 0.0, 0.0)).row(9, [0.0, mm(-6.4), mm(2.2)]).shift([0.0, mm(-80.0), mm(41.0)])
+    let grip = grip_shape.cut(both(groove), label: "groove")
+
+    // Stock.
+    let buffer = union([rod(15.0, 78.0, 250.0, 0), rod(18.0, 80.0, 90.0, 0).bevel("all", mm(1.5))]).cut(rod(11.0, 70.0, 136.0, 24).paint(black), label: "bore")
+    let sleeve = bar_along(octagon(19.0, 19.0, 20.0, 9.0), 126.0, 288.0).slice(near_bore(0.0, 19.0, 126.0), [0.0, 0.5, 1.0]).bevel("all", mm(2.5)).cut(rod(15.2, 100.0, 262.0, 24), label: "bore")
+    let web = side_round([[150.0, -12.0], [288.0, -12.0], [290.0, -122.0], [266.0, -122.0], [226.0, -68.0], [158.0, -30.0]], 25.0, 5.0)
+        .bevel("all", mm(3.0)).cut(side_round([[206.0, -30.0], [268.0, -30.0], [270.0, -96.0], [262.0, -96.0], [236.0, -62.0], [206.0, -44.0]], 60.0, 5.0), label: "window")
+    let cheek = side([[142.0, 14.0], [272.0, 14.0], [272.0, 27.0], [160.0, 27.0]], 30.0).bevel("all", mm(6.0), segments: 3, fit: 0.25)
+    let butt = side([[286.0, 24.0], [296.0, 22.0], [304.0, -20.0], [303.0, -110.0], [297.0, -127.0], [286.0, -127.0]], 37.0)
+        .bevel("all", mm(4.0), segments: 2, fit: 0.25).cut(block(60.0, 2.5, 5.0, 0.0, 8.0, 303.0).row(12, [0.0, mm(-10.0), 0.0]), label: "rib")
+    let lever = side([[176.0, -28.0], [214.0, -28.0], [212.0, -36.0], [182.0, -36.0]], 14.0).bevel("all", mm(1.5))
+
+    let shapes: Vec<Shape> = [
+        union([receiver, guard, rails, spine, nut]).paint(metal),
+        handguard.paint(polymer), grip.paint(polymer), sleeve.paint(polymer), web.paint(polymer), cheek.paint(black), butt.paint(rubber), lever.paint(black),
+    ]
+    if sights {
+        // The feet of the sights, each with two ears around the leaf.
+        let ears = both(moved_x(side([[-6.0, 39.0], [6.0, 39.0], [4.0, 48.0], [-4.0, 48.0]], 3.4).bevel("all", mm(0.8)), 8.2))
+        let mount = union([block(23.0, 6.0, 20.0, 0.0, 37.6, 0.0).bevel("top", mm(1.5)), ears])
+        shapes.push(union([mount.shift([0.0, 0.0, mm(50.0)]), mount.shift([0.0, 0.0, mm(-424.0)])]).paint(black))
+    }
+    for one in [buffer.paint(dark), barrel.paint(dark), gas.paint(dark), brake.paint(dark), pins.paint(steel), screws.paint(steel), controls.paint(black)] { shapes.push(one) }
+    let words = spot(near_bore(-14.5, -42.0, -93.0), LEFT)
+    part("body", shapes, decals: [
+        lettering("PE-7", words, mm(9.0), offset: [0.0, mm(6.0)], color: "#c9ced3"),
+        lettering("5.56 MM  NO. 0417", words, mm(3.6), offset: [0.0, mm(-5.0)], color: "#c9ced3"),
+    ], sockets: [
+        socket("muzzle", brake.at("front"), accepts: ["suppressor", "flash"]),
+        socket("grip", grip.at("center"), accepts: ["hand"]),
+        socket("optic", point(near_bore(0.0, 35.0, -30.0)), accepts: ["sight"]),
+    ])
+
+    // Moving parts.
+    let bolt = union([rod(10.4, -96.0, 50.0, 24).bevel("all", mm(1.0)), rod(7.0, -112.0, -94.0, 12)]).cut(block(8.0, 30.0, 30.0, 12.0, 6.0, 30.0), label: "flat")
+    part("bolt", bolt.paint(steel), parent: "body", joint: slider(BACK, limits: [0.0, mm(65.0)]))
+
+    let stem = block(8.0, 4.0, 8.0, -17.0, 6.0, -124.0)
+    let knob = moved_x(side([[-131.0, 0.0], [-117.0, 0.0], [-115.0, 12.0], [-129.0, 12.0]], 18.0).bevel("all", mm(2.0)).cut(block(4.0, 40.0, 1.6, -9.0, 0.0, -127.0).row(3, [0.0, 0.0, mm(4.0)]), label: "rib"), -29.0)
+    part("charging_handle", union([stem, knob]).paint(accent), parent: "body", touches: ["body"], joint: slider(BACK, limits: [0.0, mm(62.0)]))
+
+    let shell_line: Vec<[f64; 2]> = [[-61.0, -16.0], [-122.0, -16.0]]
+    for p in strip(-122.0, -61.0, 0.0, 90.0, 108.0) { shell_line.push(p) }
+    let shell = side(shell_line, 22.6).bevel(edges(angle: [40.0, 180.0]), mm(2.0))
+    let ribs: Vec<Shape> = []
+    for z in [-112.0f64, -98.0f64, -84.0f64] { ribs.push(side(strip(z, z + 5.0, 2.0, 82.0 + (z + 112.0) * 0.3, 83.5 + (z + 112.0) * 0.3), 3.0)) }
+    let foot = side([[-140.0, -181.0], [-74.0, -201.0], [-78.0, -214.0], [-144.0, -194.0]], 27.0).bevel("all", mm(2.0))
+    part("magazine", [shell.cut(both(moved_x(union(ribs), 11.3)), label: "groove").paint(black), foot.paint(accent)], parent: "body", joint: slider(DOWN, limits: [0.0, 0.18]))
+
+    let trigger = extrude(outline([mm(-5.0), mm(BORE - 33.0)], [
+        to([mm(8.0), mm(BORE - 33.0)]), curve([[mm(3.0), mm(BORE - 52.0)]], [mm(1.0), mm(BORE - 72.0)]),
+        to([mm(-4.0), mm(BORE - 73.0)]), curve([[0.0, mm(BORE - 56.0)]], [mm(-6.0), mm(BORE - 44.0)]),
+    ]), mm(7.0), axis: .X).bevel("all", mm(1.0), fit: 0.25)
+    part("trigger", trigger.paint(steel), parent: "body", touches: ["body"], joint: hinge(RIGHT, point(near_bore(0.0, -38.0, 1.0)), limits: [-10.0, 0.0]))
+
+    let dial = cylinder(mm(6.5), mm(6.0), axis: .X, segments: 20).bevel("bottom", mm(0.8)).center_at(near_bore(-17.5, -28.0, 42.0))
+    let thumb = moved_x(side([[42.0, -24.0], [42.0, -32.0], [22.0, -30.5], [20.0, -28.0], [22.0, -25.0]], 3.4).bevel("all", mm(0.8)), -20.4)
+    part("selector", union([dial, thumb]).paint(accent), parent: "body", touches: ["body"], joint: hinge(RIGHT, point(near_bore(-16.0, -28.0, 42.0)), limits: [0.0, 90.0]))
+
+    if sights {
+        // Both fold down towards the middle, out of the way of an optic.
+        let rear = extrude(polygon(pt([[-6.0, 41.6], [6.0, 41.6], [6.0, 52.0], [10.0, 56.0], [10.0, 66.0], [5.0, 71.0], [-5.0, 71.0], [-10.0, 66.0], [-10.0, 56.0], [-6.0, 52.0]])), mm(5.0), axis: .Z)
+            .bevel(edges(angle: [60.0, 180.0]), mm(1.2)).cut(cylinder(mm(3.2), 1.0, axis: .Z, segments: 20).center_at(near_bore(0.0, 62.0, 0.0)), label: "aperture")
+        let front = extrude(polygon(pt([
+            [-6.0, 41.6], [6.0, 41.6], [6.0, 50.0], [11.0, 54.0], [11.0, 71.0], [8.0, 71.0], [6.0, 58.0], [1.2, 56.0], [1.0, 64.0],
+            [-1.0, 64.0], [-1.2, 56.0], [-6.0, 58.0], [-8.0, 71.0], [-11.0, 71.0], [-11.0, 54.0], [-6.0, 50.0],
+        ])), mm(5.0), axis: .Z)
+        sight("rear_sight", rear, black, 50.0, [-90.0, 0.0])
+        sight("front_sight", front, black, -424.0, [0.0, 90.0])
+    }
+    clip("fire", [
+        track("trigger", [key(0.0, 0.0), key(0.02, -10.0), key(0.08, -10.0), key(0.12, 0.0)]),
+        track("bolt", [key(0.0, 0.0), key(0.02, 0.0), key(0.05, mm(65.0), ease: .Smooth), key(0.1, 0.0)]),
+    ], seconds: 0.12)
+    clip("reload", [
+        track("magazine", [key(0.0, 0.0), key(0.4, 0.18, ease: .Smooth), key(1.0, 0.18, ease: .Smooth), key(1.5, 0.0)]),
+        track("charging_handle", [key(0.0, 0.0), key(1.7, 0.0, ease: .Smooth), key(2.0, mm(62.0)), key(2.15, 0.0)]),
+        track("bolt", [key(0.0, 0.0), key(1.7, 0.0, ease: .Smooth), key(2.0, mm(62.0)), key(2.15, 0.0)]),
+    ], seconds: 2.4)
+    budget(triangles: 16000, size: [0.08, 0.3, 0.9])
+}
+"###
+
+priv const GUIDE_MODEL_EXAMPLE_SWORD: str = r###"// A hand-and-a-half sword that stands on its pommel, one edge to the front.
+// Along Y: pommel, grip, guard, blade. The blade is wide in Z and thin in X.
+const POMMEL: f64 = 0.052
+const GRIP: f64 = 0.2
+const GUARD: f64 = 0.02
+const OVAL: f64 = 0.8
+
+/// The blade's outline: `w` is half the width, `t` half the thickness, `f` half the width of the
+/// fuller and `d` its depth. Every one has the same points, so the loft is clean.
+fn blade_at(w: f64, t: f64, f: f64, d: f64) -> Outline needs { Recipe } {
+    let thin = t * 0.2
+    let e = if thin > mm(0.55) { thin } else { mm(0.55) }
+    let steps: Vec<Segment2> = []
+    for s in [1.0f64, -1.0f64] {
+        if s < 0.0 { steps.push(to([0.0, w])) }
+        steps.push(to([s * e, s * (mm(1.6) - w)]))
+        steps.push(to([s * t, -s * f]))
+        for k in [-0.6f64, 0.0f64, 0.6f64] { steps.push(edge("fuller", to([s * (t - d * (1.0 - k * k)), s * (f * k)]))) }
+        steps.push(edge("fuller", to([s * t, s * f])))
+        steps.push(to([s * e, s * (w - mm(1.6))]))
+    }
+    outline([0.0, -w], steps)
+}
+
+/// The grip's radius, from 0 at the top to 1 at the pommel.
+fn thick(s: f64) -> f64 {
+    let wide = if s * 1.15 < 1.0 { s * 1.15 } else { 1.0 }
+    mm(12.2 + 3.2 * std.f64.sin(std.f64.PI * wide) - 1.4 * s)
+}
+
+/// A line wound around the grip, `out` above it.
+fn winding(out: f64, start: f64, end: f64) -> Route needs { Recipe } {
+    let turns = 15.0
+    let points: Vec<[f64; 3]> = []
+    for n in 0u64..std.f64.ceil((end - start) * turns * 14.0 + 0.5 - 1.0e-9).to_u64() {
+        let i = n.to_f64()
+        let (s, a) = (start + i / (turns * 14.0), i * 360.0 / 14.0 * std.f64.PI / 180.0)
+        let r = thick(1.0 - s) + out
+        points.push([r * OVAL * std.f64.cos(a), POMMEL + GRIP * s, r * std.f64.sin(a)])
+    }
+    line(points)
+}
+
+fn ring_at(s: f64, r: f64) -> Shape needs { Recipe } {
+    torus(thick(1.0 - s) + mm(0.6), mm(r)).stretch([OVAL, 1.0, 1.0]).shift([0.0, POMMEL + GRIP * s, 0.0])
+}
+
+pub fn model() needs { Recipe } {
+    let long = param("length", 0.86, min: 0.6, max: 1.05, about: "of the blade")
+    let metal = param_word("metal", "brass", options: ["brass", "bronze", "steel", "gold"], about: "guard and pommel")
+    let wrap = param_word("wrap", "#5a2a22", about: "colour of the leather")
+    let steel = material("blade", .Steel, color: "#b9bec4", roughness: 0.22, wear: 0.05, dirt: 0.05)
+    let blued = material("fuller", .Steel, color: "#39424f", roughness: 0.35, wear: 0.0, dirt: 0.1)
+    let old = metal == "brass"
+    let fitting = material("fitting", preset(metal), color: if old { "#a5854c" } else { "" }, roughness: 0.35, wear: 0.25, dirt: 0.35)
+    let leather = material("leather", .Leather, color: wrap, roughness: 0.7, wear: 0.15)
+    let wire = material("wire", preset(metal), color: if old { "#b8965a" } else { "" }, roughness: 0.3)
+
+    let grip_top = POMMEL + GRIP
+    let shoulder = grip_top + GUARD
+
+    // Blade: one outline, lofted. Darkened, the fullers leave the bevels as the brightest thing on the sword.
+    let sections: Vec<Section> = []
+    for (share, w, t, f, d) in [
+        (0.0f64, 25.0f64, 3.2f64, 7.0f64, 1.5f64), (0.3f64, 22.8f64, 2.8f64, 6.0f64, 1.4f64), (0.6f64, 20.2f64, 2.4f64, 4.6f64, 1.1f64)
+        (0.68f64, 19.2f64, 2.3f64, 2.2f64, 0.35f64), (0.72f64, 18.6f64, 2.2f64, 0.5f64, 0.02f64), (0.88f64, 15.4f64, 1.8f64, 0.5f64, 0.02f64)
+        (0.95f64, 10.5f64, 1.5f64, 0.4f64, 0.02f64), (0.985f64, 4.8f64, 1.1f64, 0.3f64, 0.02f64), (1.0f64, 2.0f64, 0.9f64, 0.2f64, 0.01f64)
+    ] { sections.push(section(blade_at(mm(w), mm(t), mm(f), mm(d)), long * share)) }
+    let blade = loft(sections).shift([0.0, shoulder, 0.0])
+
+    // Guard.
+    let arm = sweep(rect(mm(13.0), mm(11.0), round: mm(2.5)), spline([[0.0, 0.0, 0.0], [0.0, 0.001, 0.04], [0.0, 0.009, 0.08], [0.0, 0.026, 0.108]]), scale: [1.0, 0.72])
+    let tip = sphere(mm(8.0)).stretch([0.9, 1.0, 1.0]).center_at([0.0, 0.028, 0.109])
+    let block = loft([section(rect(mm(24.0), mm(46.0), round: mm(5.0)), 0.0), section(rect(mm(28.0), mm(58.0), round: mm(7.0)), mm(9.0)), section(rect(mm(17.0), mm(54.0), round: mm(4.0)), mm(22.0))])
+    let guard = union([block, union([arm, tip]).shift([0.0, mm(10.0), 0.0]).mirror(.Z)]).shift([0.0, grip_top, 0.0])
+
+    // Grip: a waisted core with leather wound over cord.
+    let side: Vec<[f64; 2]> = [[0.0, 0.0]]
+    for i in 0..11 { let s = i.to_f64() / 10.0; side.push([thick(1.0 - s), GRIP * s]) }
+    side.push([0.0, GRIP])
+    let core = revolve(polygon(side)).stretch([OVAL, 1.0, 1.0]).shift([0.0, POMMEL, 0.0])
+    let cord = sweep(ellipse(mm(1.5), mm(1.5), segments: 6), winding(mm(0.2), 0.05, 0.95))
+    let rings = union([ring_at(0.02, 2.4), ring_at(0.98, 2.4), ring_at(0.52, 2.2), ring_at(0.5, 1.2), ring_at(0.54, 1.2)])
+
+    // Pommel: a wheel with a coin let into each face.
+    let r = mm(26.0)
+    let rim: Vec<[f64; 2]> = []
+    for p in [[0.0f64, -11.0], [15.0, -11.0], [17.0, -9.0], [23.0, -7.5], [26.0, -4.0], [26.0, 4.0], [23.0, 7.5], [17.0, 9.0], [15.0, 11.0], [0.0, 11.0]] { rim.push([mm(p[0]), mm(p[1])]) }
+    let dish = cylinder(mm(12.5), mm(4.0), axis: .X).shift([mm(11.0), 0.0, 0.0]).mirror(.X)
+    let wheel = revolve(polygon(rim), axis: .X, segments: 40).cut(dish, label: "dish")
+    let coin = extrude(star(8, mm(11.5), mm(5.0)), mm(3.0), axis: .X).shift([mm(9.0), 0.0, 0.0]).mirror(.X)
+    let neck = cylinder(mm(10.0), mm(10.0)).center_at([0.0, r * 2.0, 0.0])
+    let peen = box(mm(9.0), mm(6.0), mm(12.0)).bevel("bottom", mm(1.5))
+    let up: [f64; 3] = [0.0, r + mm(2.0), 0.0]
+    let pommel = union([wheel.shift(up), neck, peen.on(ground())])
+
+    let words = "LUX IN TENEBRIS"
+    part("sword", [
+        blade.paint(steel).paint(blued, on: "fuller"), guard.paint(fitting), pommel.paint(fitting), coin.shift(up).paint(steel),
+        core.paint(leather), cord.paint(leather), rings.paint(wire),
+    ], collider: .Hulls, decals: [
+        lettering(words, spot([mm(1.7), shoulder + 0.13, 0.0], RIGHT), mm(8.0), angle: 90.0, color: "#d9b768"),
+        lettering(words, spot([-mm(1.7), shoulder + 0.13, 0.0], LEFT), mm(8.0), angle: 90.0, color: "#d9b768"),
+    ], sockets: [
+        socket("grip", spot([0.0, POMMEL + GRIP * 0.7, 0.0], FRONT), accepts: ["hand"]),
+        socket("tip", spot([0.0, shoulder + long, 0.0], UP)),
+    ])
+    budget(triangles: 8000, size: [0.03, 1.15, 0.24])
+}
+"###
+
+priv const GUIDE_MODEL_EXAMPLE_TREE: str = r###"// An old bare tree on a mossy bank: a leaning trunk, roots that grip two rocks.
+
+/// Branches fork once. Every fork is thinner than what carries it.
+fn branch(crown: [f64; 3], angle: f64, long: f64, w: f64) -> [Shape; 2] needs { Recipe } {
+    let start: [f64; 3] = [crown[0], crown[1] - 0.12, crown[2]]
+    let fork = plus(start, polar(long * 0.5, angle + 6.0, y: long * 0.5))
+    [
+        limb([start, plus(start, polar(long * 0.25, angle, y: long * 0.2)), fork, plus(start, polar(long * 0.85, angle - 14.0, y: long * 1.05))], [w, w * 0.8, w * 0.6, w * 0.28]),
+        limb([fork, plus(start, polar(long * 0.8, angle + 26.0, y: long * 0.68)), plus(start, polar(long * 1.1, angle + 40.0, y: long * 0.95))], [w * 0.55, w * 0.42, w * 0.25]),
+    ]
+}
+
+pub fn model() needs { Recipe } {
+    let height = param("height", 3.0, min: 2.2, max: 3.8, about: "to the crown")
+    let seed = param("seed", 5.0, min: 1.0, max: 9.0, about: "another tree of the same kind").to_u32()
+    let bark = material("bark", .Wood, color: "#64503d", roughness: 0.95)
+    let stone = material("stone", .Stone, color: "#8d897f")
+    let moss = material("moss", .Fabric, color: "#5c6b35", roughness: 1.0)
+    let r = random("$seed")
+
+    // The trunk leans one way and comes back, so the crown stays over the roots.
+    let lean = r.between(0.05, 0.1) * height / 3.0
+    let spine: Vec<[f64; 3]> = [[0.0, -0.05, 0.0], [lean * 0.6, height * 0.2, 0.02], [-lean * 0.4, height * 0.45, 0.05], [lean * 0.7, height * 0.72, 0.0]]
+    let wood: Vec<Shape> = [limb(spine, [0.27, 0.19, 0.165, 0.13])]
+
+    // Each root leaves the trunk high, bends down and thins out under the ground.
+    for i in 0..6 {
+        let angle = i.to_f64() * 60.0 + r.between(-12.0, 12.0)
+        let reach = r.between(0.75, 0.95)
+        let w = r.between(0.085, 0.115)
+        let bent = angle + r.between(-10.0, 10.0)
+        let end = angle + r.between(-18.0, 18.0)
+        wood.push(limb([
+            polar(0.08, angle, y: 0.45), polar(0.30, angle, y: 0.14),
+            polar(reach * 0.65, bent, y: 0.03), polar(reach + 0.12, end, y: -0.12),
+        ], [w * 1.15, w, w * 0.75, w * 0.5]))
+    }
+    for i in 0..3 {
+        let angle = i.to_f64() * 120.0 + r.between(-20.0, 20.0)
+        for b in branch(spine[3], angle, height * r.between(0.3, 0.36), 0.105) { wood.push(b) }
+    }
+    let grown = blend(wood, 0.1).displace(0.014, 0.08 * (if height > 3.0 { height / 3.0 } else { 1.0 }), relief: .Ridged, along: 6.0, detail: 2, seed: seed).reduce(26000)
+
+    // A low bank, wider than the roots, with a flat underside.
+    let bank = ellipsoid(2.9, 0.44, 2.7).displace(0.05, 0.5, seed: seed).reduce(5000).slice([0.0, 0.0, 0.0], UP)
+    part("ground", bank.paint(moss))
+    part("tree", grown.shift([0.0, 0.21, 0.0]).slice([0.0, 0.02, 0.0], UP).paint(bark), touches: ["ground", "rocks"])
+    part("rocks", [
+        rock(0.55, 0.42, 0.45, seed: seed, worn: 0.4).turn(.Y, 30.0).center_at(polar(0.86, 30.0, y: 0.24)).paint(stone),
+        rock(0.32, 0.24, 0.3, seed: seed + 1u32, worn: 0.4).center_at(polar(1.02, 62.0, y: 0.17)).paint(stone),
+        rock(0.4, 0.3, 0.34, seed: seed + 2u32, worn: 0.5).center_at(polar(0.95, 215.0, y: 0.18)).paint(stone),
+    ], touches: ["ground", "tree"])
+    budget(triangles: 45000, materials: 3)
+}
+"###
+
+priv const GUIDE_MODEL_EXAMPLE_TURRET: str = r###"// A twin-barrel sentry turret. The yoke turns, the gun tilts, barrels recoil.
+pub fn model() needs { Recipe } {
+    let barrel = param("barrel", 1.1, min: 0.6, max: 1.8, about: "barrel length")
+    let armour = param_word("armour", "#c8ccd0", about: "colour of the plates")
+    let plate = material("plate", .Paint, color: armour, roughness: 0.45, wear: 0.25)
+    let dark = material("frame", .Gunmetal, roughness: 0.5)
+    let steel = material("steel", .Steel, roughness: 0.25)
+    let glow = material("sensor", .Plastic, color: "#ff5a2a", glow: "#ff5a2a", strength: 3.0)
+
+    let bolt = cylinder(cm(1.8), cm(1.6)).cut(extrude(ngon(6, cm(1.0)), 1.0).shift([0.0, 0.505, 0.0]), label: "socket").bevel("top", mm(3.0))
+
+    // Base: an octagon that tapers to the turning ring, on four splayed feet.
+    let plinth = extrude(ngon(8, 0.62).turn(22.5), 0.2, taper: 0.8).bevel("top", cm(2.0)).bevel("bottom", cm(1.0))
+    let skirt = extrude(ngon(8, 0.635).turn(22.5), cm(6.0)).bevel("all", mm(8.0))
+    let foot = hull([box(0.24, cm(4.0), 0.2), box(0.16, cm(12.0), cm(8.0)).shift([0.0, cm(4.0), 0.12])]).bevel("all", cm(1.0)).shift([0.0, 0.0, -0.66])
+    let one = union([foot.paint(plate), bolt.facing([0.0, 9.0, -4.0], side: "top").on(foot, align: "front", inset: cm(5.0), gap: -mm(4.0)).paint(steel)])
+    let feet = one.ring(4).turn(.Y, 45.0).on(ground())
+    let lower = skirt.on(point([0.0, cm(3.0), 0.0]))
+    let upper = plinth.on(lower)
+    let bolts = bolt.shift([0.0, 0.0, -0.41]).ring(8).on(upper, gap: -mm(6.0))
+    // Plates around motors, not a solid block.
+    let base = part("base", [feet, lower.paint(dark), upper.paint(plate), bolts.paint(steel)], collider: .Hull, mass: 420.0)
+
+    // Yoke: a turntable with two cheeks that carry the gun between them.
+    let ring = tube(0.34, cm(6.0), cm(5.0)).bevel("all", mm(8.0)).on(upper, gap: -mm(4.0))
+    let table = cylinder(0.31, cm(9.0)).bevel("top", cm(1.5)).on(upper)
+    let trunnion: [f64; 3] = [0.0, 0.78, 0.0]      // the point the gun tilts around
+    let recess = extrude(polygon([[-0.1, 0.06], [0.12, 0.06], [0.08, 0.22], [-0.07, 0.22]]).round(cm(2.0)), cm(3.0), axis: .X)
+    let cheek = extrude(polygon([[-0.2, 0.0], [0.22, 0.0], [0.16, 0.34], [0.06, 0.46], [-0.08, 0.46], [-0.17, 0.32]]).round(cm(2.0)), cm(8.0), axis: .X)
+        .cut(recess.shift([cm(3.0), 0.0, 0.0]), label: "recess").bevel("convex", mm(8.0))
+    let cap = cylinder(cm(7.0), cm(4.0), axis: .X).bevel("top", cm(1.0))
+    let nut = cylinder(cm(3.0), cm(6.0), axis: .X).bevel("top", mm(5.0))
+    let cheeks = union([cheek.paint(plate), cap.center_at([cm(5.0), 0.36, 0.0]).paint(dark), nut.center_at([cm(5.5), 0.36, 0.0]).paint(steel)])
+        .shift([0.25, 0.0, 0.0]).mirror(.X).on(table, gap: -cm(1.0))
+    let yoke = part("yoke", [ring.paint(dark), table.paint(dark), cheeks], joint: spin(UP).about(upper.at("top")), parent: "base", touches: ["base"])
+
+    // Gun: a faceted housing with vents behind, a mantlet and a sensor in front.
+    let vents = box(0.24, cm(1.4), 0.1).row(4, [0.0, cm(3.6), 0.0]).center_at([0.0, 0.03, 0.41])
+    let housing = extrude(polygon([[-0.36, -0.13], [0.34, -0.13], [0.4, -0.04], [0.4, 0.1], [0.3, 0.17], [-0.2, 0.17], [-0.36, 0.07]]), 0.36, axis: .X)
+        .bevel("all", cm(1.2)).cut(vents, label: "vent").center_at(trunnion)
+    let pin = cylinder(cm(4.0), 0.42, axis: .X).center_at(trunnion)
+    let mantlet = box(0.3, 0.2, cm(6.0)).bevel("all", cm(2.0)).against(housing, "front", gap: -cm(1.0))
+    let pod = box(0.14, cm(8.0), 0.2).bevel("all", cm(1.5)).on(housing, gap: -mm(6.0))
+    let lens = cylinder(cm(2.6), cm(2.0), axis: .Z).bevel("bottom", mm(6.0)).against(pod, "front", gap: -mm(8.0))
+    // Each barrel runs in a bore with a wider mouth, so it has room to recoil.
+    let bore = union([cylinder(cm(2.8), 0.3, axis: .Z), cylinder(cm(5.0), 0.2, axis: .Z).shift([0.0, 0.0, -0.05])])
+    let bores = bore.shift([cm(8.0), 0.0, 0.0]).mirror(.X).against(mantlet, "front", gap: -0.15)
+    let block = union([housing.paint(plate), mantlet.paint(dark)]).cut(bores.paint(dark), label: "bore")
+    part("gun", [block, pin.paint(steel), pod.paint(dark), lens.paint(glow)], parent: "yoke", joint: hinge(RIGHT, point(trunnion), limits: [-12.0, 50.0]), touches: ["yoke"])
+
+    // One barrel, drawn once and used on both sides.
+    let shaft = cylinder(cm(2.6), barrel, axis: .Z)
+    let jacket = tube(cm(4.6), cm(2.2), barrel * 0.45, axis: .Z).bevel("all", mm(2.0))
+        .cut(cylinder(cm(1.1), 1.0).row(5, [0.0, 0.0, barrel * 0.075]).center_at([0.0, 0.0, 0.0]), label: "slot")
+    let brake = tube(cm(4.2), cm(2.2), cm(14.0), axis: .Z).bevel("all", mm(3.0))
+        .cut(box(1.0, cm(3.0), cm(2.0)).row(2, [0.0, 0.0, cm(4.0)]).center_at([0.0, 0.0, 0.0]), label: "port")
+    let whole = union([shaft.paint(steel), jacket.against(shaft, "front", gap: -barrel * 0.9).paint(dark), brake.against(shaft, "front", gap: -cm(9.0)).paint(dark)])
+    for (side, x) in [("left", -cm(8.0)), ("right", cm(8.0))] {
+        part("barrel_$side", whole.against(mantlet, "front", gap: -cm(3.0)).shift([x, 0.0, 0.0]), parent: "gun", touches: ["gun"], joint: slider(BACK, limits: [0.0, 0.1]), sockets: [socket("muzzle_$side", "front")])
+    }
+
+    clip("scan", [
+        track("yoke", [key(0.0, 0.0, ease: .Smooth), key(1.5, 60.0, ease: .Smooth), key(4.5, -60.0, ease: .Smooth), key(6.0, 0.0)]),
+        track("gun", [key(0.0, 0.0, ease: .Smooth), key(3.0, 15.0, ease: .Smooth), key(6.0, 0.0)]),
+    ], seconds: 6.0, loops: true)
+    clip("fire", [
+        track("barrel_left", [key(0.0, 0.0), key(0.04, 0.09, ease: .Smooth), key(0.24, 0.0), key(0.5, 0.0)]),
+        track("barrel_right", [key(0.0, 0.0), key(0.25, 0.0), key(0.29, 0.09, ease: .Smooth), key(0.5, 0.0)]),
+    ], seconds: 0.5, loops: true)
+    budget(triangles: 60000, size: [1.5, 1.2, 1.9])
+}
+"###
