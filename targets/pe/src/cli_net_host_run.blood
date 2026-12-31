@@ -26,7 +26,7 @@ priv fn host_room_ready_json(srv: HostServer, idx: u64) -> str {
     jb.push_raw(",\"build\":")
     jb.push_str(r.build_id)
     jb.push_raw(",\"tls\":")
-    jb.push_bool(srv.tls_enabled)
+    jb.push_bool(srv.tls.on())
     jb.push_raw(",\"emptySeconds\":")
     jb.push_u64(r.empty_seconds.to_u64())
     jb.push_raw(",\"lingerSeconds\":")
@@ -49,7 +49,7 @@ pub fn HostServer.ready_summary_json(srv: HostServer) -> str {
     jb.push_raw(",\"healthzUrl\":")
     jb.push_str(srv.healthz_url)
     jb.push_raw(",\"tls\":")
-    jb.push_bool(srv.tls_enabled)
+    jb.push_bool(srv.tls.on())
     jb.push_raw(",\"rooms\":[")
     for i in 0u64..srv.rooms.len() {
         if i > 0u64 { jb.push_byte(44u8) }
@@ -114,6 +114,34 @@ priv fn host_rooms_doc_json(srv: HostServer) -> str {
     jb.into_str()
 }
 
+/// Puts a message to a room. The answer is its status and its JSON.
+priv fn host_ask_room(mut room: HostRoomSlot, inv: str, msg_json: str, now_sec: u64) -> (u16, str) {
+    let op = match engine.parse_json_obj(msg_json) { .Ok(mv) => engine.j_opt_str(mv, "op") ?? "", .Err(_) => "" }
+    if (op == "standby" || op == "standby.register" || op == "standby.pull" ||
+        (op == "sync" && room.rt.room.config.mode == .Lockstep && room.rt.find_invitation(inv) is .Some(_)))
+        && !room.games.is_empty() {
+        room.games[0u64].save(mut room.rt.room)
+    }
+    let mb: [u8] = msg_json
+    let body_vec = Vec.with_capacity<u8>(mb.len())
+    body_vec.push_bytes(mb)
+    let reply = room.rt.handle_request(
+        pe_network.HostRequest.Message { invitation: inv.clone(), body: move body_vec },
+        now_sec,
+    )
+    let body = std.text.from_utf8_lossy(reply.body.view_of())
+    (reply.status, if body.is_empty() { "null" } else { body })
+}
+
+/// Answers a message that comes as a request of its own, `POST /messages`.
+priv fn host_answer_post(mut room: HostRoomSlot, req: pe_network.HttpRequest, now_sec: u64) -> (u16, str) {
+    let auth = req.header("authorization") ?? ""
+    if !auth.starts_with("Bearer ") { return (401u16, "{\"message\":\"This message has no invitation.\"}") }
+    if req.header("content-type") != .Some("application/json") { return (415u16, "{\"message\":\"Send JSON.\"}") }
+    let key = auth[7u64..auth.len()].clone()
+    host_ask_room(mut room, key, std.text.from_utf8_lossy(req.body.view_of()), now_sec)
+}
+
 priv fn host_dispatch_ws_text(mut srv: HostServer, ci: u64, text: str, now_sec: u64) -> Option<str> needs { std.sys.Fs } {
     let room_idx = srv.conns[ci].room_idx
     let .Ok(val) = engine.parse_json_obj(text) else {
@@ -139,11 +167,6 @@ priv fn host_dispatch_ws_text(mut srv: HostServer, ci: u64, text: str, now_sec: 
     let msg_json = engine.j_field_json(val, "message") ?? "{}"
     if engine.parse_json_obj(msg_json) is .Ok(mv) {
         let op = engine.j_opt_str(mv, "op") ?? ""
-        if (op == "standby" || op == "standby.register" || op == "standby.pull" ||
-            (op == "sync" && srv.rooms[room_idx].rt.room.config.mode == .Lockstep && srv.rooms[room_idx].rt.find_invitation(inv) is .Some(_)))
-            && !srv.rooms[room_idx].games.is_empty() {
-            srv.rooms[room_idx].games[0u64].save(mut srv.rooms[room_idx].rt.room)
-        }
         if op == "lobby_info" {
             let code_opt: Option<str> = match engine.j_opt_str(mv, "code") {
                 .Some(c) => .Some(c)
@@ -186,33 +209,43 @@ priv fn host_dispatch_ws_text(mut srv: HostServer, ci: u64, text: str, now_sec: 
             }
         }
     }
-    let mb: [u8] = msg_json
-    let body_vec = Vec.with_capacity<u8>(mb.len())
-    body_vec.push_bytes(mb)
-    let reply = srv.rooms[room_idx].rt.handle_request(
-        pe_network.HostRequest.Message { invitation: inv.clone(), body: move body_vec },
-        now_sec,
-    )
-    let body_str = std.text.from_utf8_lossy(reply.body.view_of())
-    if reply.status == 200u16 && engine.parse_json_obj(body_str) is .Ok(answer) {
+    let (status, body_str) = host_ask_room(mut srv.rooms[room_idx], inv, msg_json, now_sec)
+    if status == 200u16 && engine.parse_json_obj(body_str) is .Ok(answer) {
         if engine.j_opt_bool(answer, "left", false) { srv.conns[ci].invitation = "" }
         else if engine.j_opt_str(answer, "invitation") is .Some(key) { srv.conns[ci].invitation = key }
         else if engine.j_opt_str(answer, "subscription") is .Some(token) { srv.conns[ci].invitation = token }
         else if !inv.is_empty() { srv.conns[ci].invitation = inv.clone() }
     }
-    .Some("{\"type\":\"res\",\"id\":${id_raw},\"status\":${reply.status},\"body\":${body_str}}")
+    .Some("{\"type\":\"res\",\"id\":${id_raw},\"status\":${status},\"body\":${body_str}}")
 }
 
-pub fn HostServer.trigger_drain(mut srv: HostServer, reason: str) needs { std.sys.Poll, std.sys.Net } {
+/// Whether anybody plays a match that goes on.
+priv fn HostServer.match_is_on(srv: HostServer) -> bool {
+    for i in 0u64..srv.rooms.len() {
+        let room = srv.rooms[i]
+        if room.games.is_empty() || !room.rt.lobby.auto_started || room.rt.room.server.world.ended || !room.fault.is_empty() { continue }
+        if host_room_connections(srv, i) > 0u64 { return true }
+    }
+    false
+}
+
+/// Takes no more players, and ends. Asked to stop from outside (`drained`), it first lets a match play on for
+/// as long as `--drain-seconds` allows.
+pub fn HostServer.trigger_drain(mut srv: HostServer, reason: str) needs { std.sys.Poll, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
     if srv.draining { return }
     srv.draining = true
     srv.drain_reason = reason.clone()
+    if reason != "drained" || srv.drain_ns == 0u64 || !srv.match_is_on() { srv.close_players() }
+}
+
+priv fn HostServer.close_players(mut srv: HostServer) needs { std.sys.Poll, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    srv.closing = true
     for i in 0u64..srv.conns.len() {
         if !srv.conns[i].closed && srv.conns[i].upgraded {
             net_queue_ws_close(mut srv.conns[i].tx, 1001u16)
             srv.conns[i].close_after_tx = true
-            net_flush_raw_tx(
-                mut srv.poller, mut srv.conns[i].fd_raw, srv.conns[i].token,
+            net_flush_tx(
+                mut srv.poller, mut srv.conns[i].sock, srv.conns[i].token,
                 mut srv.conns[i].tx, mut srv.conns[i].tx_off, true, mut srv.conns[i].closed,
             )
         }
@@ -226,16 +259,20 @@ priv fn host_room_connections(srv: HostServer, room: u64) -> u64 {
 }
 
 /// Runs one non-blocking Poll step (`timeout_ms`). Returns `true` while server should keep running.
-pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
     let now_ns = std.sys.Clock.now()
     let now_sec = now_ns / 1_000_000_000u64
     if !srv.draining && now_ns >= srv.deadline_ns {
         srv.trigger_drain("expired")
     }
+    if srv.draining && !srv.closing {
+        if srv.drain_until == 0u64 { srv.drain_until = now_ns + srv.drain_ns }
+        if now_ns >= srv.drain_until || !srv.match_is_on() { srv.close_players() }
+    }
 
     let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
-    let wait_ns = if srv.draining { 10_000_000u64 } else { timeout_ms * 1_000_000u64 }
-    if !srv.draining {
+    let wait_ns = if srv.closing { 10_000_000u64 } else { timeout_ms * 1_000_000u64 }
+    if !srv.closing {
         for i in 0u64..srv.rooms.len() {
             let room = srv.rooms[i]
             if room.games.is_empty() || !room.rt.lobby.auto_started || room.rt.room.server.world.ended || !room.fault.is_empty() { continue }
@@ -253,37 +290,22 @@ pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std
             continue
         }
         if tok == NET_POLL_LISTENER {
-            loop {
-                let lfd = std.os.from_raw(srv.listener_raw)
-                let acc = try std.sys.Net.accept_nonblocking(lfd)
-                let _ = std.os.into_raw(move lfd)
-                match move acc {
-                    .Ok(cfd) => {
-                        if srv.conns.len() >= pe_network.server_connections(srv.rooms.len()) {
-                            std.sys.Net.close_quiet(move cfd)
-                            continue
-                        }
-                        let c_raw = std.os.into_raw(move cfd)
-                        let c_tok = srv.next_token
-                        srv.next_token += 1u64
-                        if (try std.sys.Poll.register(mut srv.poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
-                            srv.conns.push(HostConn {
-                                token: c_tok
-                                fd_raw: c_raw
-                                upgraded: false
-                                room_idx: 0u64
-                                rx: std.bytes.Bytes.with_capacity(4096u64)
-                                tx: std.bytes.Bytes.with_capacity(4096u64)
-                                tx_off: 0u64
-                                close_after_tx: true
-                                closed: false
-                                parser: pe_network.WsFrameParser.new(pe_network.MAX_WS_CLIENT_FRAME, true)
-                            })
-                        } else {
-                            raw_fd_close_quiet(c_raw)
-                        }
-                    }
-                    .Err(_) => break
+            while net_accept(mut srv.poller, srv.listener_raw, srv.next_token, srv.tls, srv.conns.len() < pe_network.server_connections(srv.rooms.len())) is .Some(taken) {
+                let c_tok = srv.next_token
+                srv.next_token += 1u64
+                if taken is .Some(sock) {
+                    srv.conns.push(HostConn {
+                        token: c_tok
+                        sock: move sock
+                        upgraded: false
+                        room_idx: 0u64
+                        rx: std.bytes.Bytes.with_capacity(4096u64)
+                        tx: std.bytes.Bytes.with_capacity(4096u64)
+                        tx_off: 0u64
+                        close_after_tx: false
+                        closed: false
+                        parser: pe_network.WsFrameParser.new(pe_network.MAX_WS_CLIENT_FRAME, true)
+                    })
                 }
             }
             continue
@@ -298,8 +320,8 @@ pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std
         if srv.conns[ci].closed { continue }
 
         if ev.writable && srv.conns[ci].tx_off < srv.conns[ci].tx.len() {
-            net_flush_raw_tx(
-                mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token,
+            net_flush_tx(
+                mut srv.poller, mut srv.conns[ci].sock, srv.conns[ci].token,
                 mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed,
             )
             if srv.conns[ci].closed { continue }
@@ -307,22 +329,8 @@ pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std
 
         if ev.readable {
             let chunk = std.bytes.Bytes.with_capacity(4096u64)
-            let got_eof = false
-            loop {
-                chunk.clear()
-                match raw_fd_recv(srv.conns[ci].fd_raw, mut chunk, 4096u64) {
-                    .Ok(n) => {
-                        if n == 0u64 { got_eof = true; break }
-                        if srv.conns[ci].upgraded {
-                            srv.conns[ci].parser.push(chunk.view_of())
-                        } else {
-                            srv.conns[ci].rx.push_bytes(chunk.view_of())
-                        }
-                    }
-                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
-                    .Err(_) => { got_eof = true; break }
-                }
-            }
+            let got_eof = srv.conns[ci].sock.read_all(mut chunk)
+            if srv.conns[ci].upgraded { srv.conns[ci].parser.push(chunk.view_of()) } else { srv.conns[ci].rx.push_bytes(chunk.view_of()) }
 
             if !srv.conns[ci].upgraded {
                 match try_parse_net_http(srv.conns[ci].rx.view_of()) {
@@ -330,7 +338,9 @@ pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std
                         let leftover_start = consumed
                         let path = req.path_only()
                         srv.requests_served += 1u64
-                        let hdrs = pe_network.security_headers(.None)
+                        let page = pe_network.allowed_origin(req, srv.allow_origins.view_of())
+                        let hdrs = pe_network.security_headers(page)
+                        let foreign = req.header("origin") is .Some(_) && page is .None
                         if path == "/healthz" {
                             let status: u16 = if srv.draining { 503u16 } else { 200u16 }
                             let st_txt = if srv.draining { "draining" } else { "ok" }
@@ -366,12 +376,27 @@ pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std
                             }
                             match target_room {
                                 .Some((ri, rel_sub)) => {
-                                    if rel_sub == "/ws" && req.is_websocket_upgrade() && host_room_connections(srv, ri) >= pe_network.MAX_ROOM_PEERS {
-                                        let wire = pe_network.encode_http_response(503u16, "text/plain", hdrs.view_of(), b"room full")
+                                    let joins = rel_sub == "/ws" && req.is_websocket_upgrade()
+                                    if (foreign && (joins || req.method != "GET")) || req.method == "OPTIONS" {
+                                        let refused: [u8] = if foreign { b"origin rejected" } else { b"" }
+                                        let wire = pe_network.encode_http_response(if foreign { 403u16 } else { 204u16 }, "text/plain", hdrs.view_of(), refused)
                                         srv.conns[ci].tx.push_bytes(wire.view_of())
                                         srv.conns[ci].close_after_tx = true
                                         net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
-                                    } else if rel_sub == "/ws" && req.is_websocket_upgrade() && !srv.draining {
+                                    } else if req.method == "POST" && rel_sub == "/messages" {
+                                        let (status, body) = host_answer_post(mut srv.rooms[ri], req, now_sec)
+                                        let bb: [u8] = body
+                                        let wire = pe_network.encode_http_response(status, "application/json", hdrs.view_of(), bb)
+                                        srv.conns[ci].tx.push_bytes(wire.view_of())
+                                        srv.conns[ci].close_after_tx = true
+                                        net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                                    } else if joins && (srv.draining || host_room_connections(srv, ri) >= pe_network.MAX_ROOM_PEERS) {
+                                        let why: [u8] = if srv.draining { b"the server is closing" } else { b"room full" }
+                                        let wire = pe_network.encode_http_response(503u16, "text/plain", hdrs.view_of(), why)
+                                        srv.conns[ci].tx.push_bytes(wire.view_of())
+                                        srv.conns[ci].close_after_tx = true
+                                        net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                                    } else if joins {
                                         let key = req.header("sec-websocket-key") ?? ""
                                         let upg = pe_network.encode_ws_upgrade_response(key)
                                         srv.conns[ci].tx.push_bytes(upg.view_of())
@@ -383,7 +408,7 @@ pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std
                                         }
                                         srv.conns[ci].rx.clear()
                                     } else if rel_sub == "/transport.json" {
-                                        let body = "{\"wsUrl\":${encode_str_json(srv.rooms[ri].ws_url)},\"slug\":${encode_str_json(srv.rooms[ri].slug)},\"mode\":${encode_str_json(srv.rooms[ri].rt.room.config.mode.as_str())}}"
+                                        let body = "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"push\":true,\"binaryDelta\":true,\"lobby\":true,\"wsUrl\":${encode_str_json(srv.rooms[ri].ws_url)},\"slug\":${encode_str_json(srv.rooms[ri].slug)},\"mode\":${encode_str_json(srv.rooms[ri].rt.room.config.mode.as_str())}}"
                                         let bb: [u8] = body
                                         let wire = pe_network.encode_http_response(200u16, "application/json", hdrs.view_of(), bb)
                                         srv.conns[ci].tx.push_bytes(wire.view_of())
@@ -444,25 +469,22 @@ pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std
                 }
             }
 
-            net_flush_raw_tx(
-                mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token,
+            net_flush_tx(
+                mut srv.poller, mut srv.conns[ci].sock, srv.conns[ci].token,
                 mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed,
             )
             if got_eof && !srv.conns[ci].closed && srv.conns[ci].tx_off >= srv.conns[ci].tx.len() {
-                let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[ci].fd_raw)
-                raw_fd_close_quiet(srv.conns[ci].fd_raw)
-                srv.conns[ci].fd_raw = -1i32
-                srv.conns[ci].closed = true
+                net_drop(mut srv.poller, mut srv.conns[ci].sock, mut srv.conns[ci].closed)
             }
         }
     }
 
     srv.conns.retain(|c| !c.closed)
-    if !srv.draining { srv.tick_games() }
+    if !srv.closing { srv.tick_games() }
     if srv.once && srv.requests_served > 0u64 && !srv.draining {
         srv.trigger_drain("completed")
     }
-    if srv.draining {
+    if srv.closing {
         let any_tx = false
         for i in 0u64..srv.conns.len() {
             if !srv.conns[i].closed && srv.conns[i].tx_off < srv.conns[i].tx.len() {
@@ -478,17 +500,14 @@ pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std
     true
 }
 
-pub fn HostServer.finish(mut srv: HostServer) -> str needs { std.sys.Poll, std.sys.Net } {
+pub fn HostServer.finish(mut srv: HostServer) -> str needs { std.sys.Poll, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
     for i in 0u64..srv.rooms.len() {
         for j in 0u64..srv.rooms[i].games.len() { srv.rooms[i].games[j].close() }
         srv.rooms[i].games.clear()
     }
     for i in 0u64..srv.conns.len() {
-        if !srv.conns[i].closed && srv.conns[i].fd_raw >= 0i32 {
-            let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[i].fd_raw)
-            raw_fd_close_quiet(srv.conns[i].fd_raw)
-            srv.conns[i].fd_raw = -1i32
-            srv.conns[i].closed = true
+        if !srv.conns[i].closed {
+            net_drop(mut srv.poller, mut srv.conns[i].sock, mut srv.conns[i].closed)
         }
     }
     if srv.listener_raw >= 0i32 {
@@ -497,6 +516,7 @@ pub fn HostServer.finish(mut srv: HostServer) -> str needs { std.sys.Poll, std.s
         srv.listener_raw = -1i32
     }
     let _ = try std.sys.Poll.close(mut srv.poller)
+    srv.tls.close()
 
     if !srv.multi_room && srv.rooms.len() == 1u64 {
         let r = srv.rooms[0u64]

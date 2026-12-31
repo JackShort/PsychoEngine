@@ -14,13 +14,11 @@ if [ "$#" -gt 0 ]; then
   case "$1" in
     -h|--help)
       cat <<'EOF'
-Usage: ./scripts/wasm.sh [web|release|dev] [--no-lto] [--verification]
+Usage: ./scripts/wasm.sh [web|release|dev] [--verification]
 
 Build the freestanding 0-import Pure-Venom wasm32 WebGPU player (`targets/player-web`)
 and install player_bg.wasm, player.js and the standalone transfer.wasm in target/client.
-Fast local iteration:
-  - `./scripts/wasm.sh web --no-lto` (or `PE_WASM_NO_LTO=1`): skips ThinLTO (`--lto off`)
-  - `./scripts/wasm.sh dev`: fast unthreaded `-O0` build using in-process `libLLVM` (~2x faster than clang)
+Fast local iteration: `./scripts/wasm.sh dev`, an unthreaded `-O0` build using in-process `libLLVM` (~2x faster than clang)
 Set `PE_WEB_THREADS=1` to package the opt-in threaded client separately into
 `target/client-threaded/` with a shared env.memory import. This preserves the default `target/client/` release seed.
 Set `PE_LINK_GAME` to link a game in packages, and `PE_CLIENT_OUT` for another folder than `target/client`.
@@ -37,7 +35,6 @@ EOF
 fi
 
 out="${PE_CLIENT_OUT:-$ROOT/target/client}"
-no_lto="${PE_WASM_NO_LTO:-0}"
 verification=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -47,30 +44,22 @@ while [ "$#" -gt 0 ]; do
     --verification)
       verification=1
       ;;
-    --no-lto)
-      no_lto=1
-      ;;
     *)
-      echo "Unknown option: $1 (expected --no-lto or --verification)" >&2
+      echo "Unknown option: $1 (expected --verification)" >&2
       exit 2
       ;;
   esac
   shift
 done
 
-lto_mode="thin"
-if [ "$no_lto" = "1" ]; then
-  lto_mode="off"
-fi
-
 case "$mode" in
   web)
-    opt_flag="--opt z --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3,pe-ocean=3,pe-ocean-render=3,sound=3,pe-audio=3,pe-codec=3,pe-gpu-abi=3 --lto $lto_mode"
+    opt_flag="--opt z --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3,pe-ocean=3,pe-ocean-render=3,sound=3,pe-audio=3,pe-codec=3,pe-gpu-abi=3 --lto thin"
     sym_flag="--strip-blame"
     expect_zero_names=1
     ;;
   release)
-    opt_flag="--opt 3 --lto $lto_mode"
+    opt_flag="--opt 3 --lto thin"
     sym_flag="--strip-blame"
     expect_zero_names=1
     ;;
@@ -80,7 +69,7 @@ case "$mode" in
     expect_zero_names=0
     ;;
   *)
-    echo "Usage: scripts/wasm.sh [web|release|dev] [--no-lto] [--verification]" >&2
+    echo "Usage: scripts/wasm.sh [web|release|dev] [--verification]" >&2
     exit 2
     ;;
 esac

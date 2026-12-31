@@ -29,9 +29,11 @@ pub fn PlaySession.enable_multiplayer_client(
 /// Opens a live RFC 9221 `QuicEndpoint` + `NetSession` multiplayer transport to `host_addr`,
 /// mounts `DesktopMultiplayerClient` (`WorldRollbackPredictor` + 48 kHz Opus Spatial VOIP) via
 /// `enable_multiplayer_client`, and initiates the non-blocking QUIC handshake!
+/// `invitation` is the player's own from `network.listen`. The host takes the seat from it.
 pub fn PlaySession.connect_multiplayer(
     mut s: PlaySession,
     host_addr: str,
+    invitation: str,
     seat: u16,
     mut speaker: SoundOutput,
     entity_id: str = "",
@@ -39,6 +41,9 @@ pub fn PlaySession.connect_multiplayer(
 ) -> Result<(), str> needs { pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
     let .Some((remote_addr, sni)) = parse_desktop_net_host(host_addr) else {
         return .Err("Invalid multiplayer host address '${host_addr}'")
+    }
+    if invitation.trim().is_empty() {
+        return .Err("No invitation for ${host_addr}. Set PE_NET_INVITATION to the one that network.listen gave this player.")
     }
     let is_loopback = remote_addr.ip[0u64] == 127u8
     let bind_ip: [u8; 16] = if is_loopback {
@@ -72,11 +77,8 @@ pub fn PlaySession.connect_multiplayer(
         mp.quic = .Some(move ep)
         mp.conn_id = conn_id
         mp.connected = true
-        let hello = "{\"type\":\"hello\",\"seat\":${seat},\"entity\":\"${mp.entity_id}\"}"
-        let hb: [u8] = hello
-        let hvec = Vec.with_capacity<u8>(hb.len())
-        hvec.push_bytes(hb)
-        mp.pending_outbound.push(move hvec)
+        mp.invitation = invitation.trim()
+        mp.waits = true
         s.multiplayer = .Some(move mp)
     }
     .Ok(())
@@ -146,9 +148,9 @@ pub fn PlaySession.close_voip_mic(mut s: PlaySession) needs { pe.ffi.sdl3.Sdl3Ra
     s.voip_mic_tried = false
 }
 
-fn desktop_encode_mp_input_wire(seq: u64, tick: u32, seat_id: u16, input_json: str) -> Vec<u8> {
+fn desktop_encode_mp_input_wire(seq: u64, tick: u32, invitation: str, input_json: str) -> Vec<u8> {
     let clean = if input_json.trim().is_empty() { "{}" } else { input_json }
-    let txt = "{\"type\":\"input\",\"seq\":${seq},\"tick\":${tick},\"seat\":${seat_id},\"input\":${clean}}"
+    let txt = "{\"type\":\"input\",\"seq\":${seq},\"tick\":${tick},\"invitation\":${std.json.encode(invitation)},\"input\":${clean}}"
     let bs: [u8] = txt
     let out = Vec.with_capacity<u8>(bs.len())
     out.push_bytes(bs)
@@ -332,6 +334,7 @@ priv fn PlaySession.handle_multiplayer_payload(
         let text = std.text.from_utf8_lossy(raw)
         if (try std.json.Value.parse(text)) is .Ok(v) && v.is_object() {
             let kind = match v.get_view("type") { .Some(.Str { value }) => value.clone(), _ => "" }
+            if (kind == "hello" || kind == "state") && s.hear_host_clock(kind, v) { return true }
             if kind == "authority" || kind == "state" || v.get_view("digest") is .Some(_) || v.get_view("serverDigest") is .Some(_) || v.get_view("poses") is .Some(_) || v.get_view("entities") is .Some(_) {
                 let seat = match s.multiplayer { .Some(mp) => mp.seat_id.to_u32(), .None => 0u32 }
                 if desktop_parse_authority_json(v, seat) is .Some(auth) {
@@ -370,6 +373,28 @@ priv fn PlaySession.handle_multiplayer_payload(
     }
     false
 }
+
+/// Takes from an answer of the host whose seat this is and whether the game runs. The player's own game
+/// stands while it does not. True when the answer says nothing else.
+priv fn PlaySession.hear_host_clock(mut s: PlaySession, kind: str, v: std.json.Value) -> bool {
+    let flag = |name: str| -> bool { match v.get_view(name) { .Some(.Bool { value }) => value, _ => false } }
+    let .Some(mp) = std.mem.replace(mut s.multiplayer, .None) else { return true }
+    let was_waiting = mp.waits
+    if v.get_view("running") is .Some(_) || kind == "hello" { mp.waits = !flag("running") }
+    if v.get_view("seat") is .Some(n) && n.as_u64() is .Some(seat) && seat < world.MAX_SEATS { mp.seat_id = seat.to_u16() }
+    let refused = kind == "hello" && !flag("bound")
+    // A host can start again from an earlier tick
+    if was_waiting && !mp.waits { mp.rollback.stats.last_ack_tick = 0u32 }
+    if refused { mp.last_net_error = "invalid_invitation" }
+    if refused { s.ui.notice = "The host does not know this invitation" }
+    else if mp.waits { s.ui.notice = "Waiting for the host to start the game" }
+    else if was_waiting { s.ui.notice = "" }
+    s.multiplayer = .Some(move mp)
+    kind == "hello"
+}
+
+/// How often a player asks a host that has not started the game.
+priv const HOST_ASK_MS: u32 = 250u32
 
 /// Pumps the live desktop QUIC multiplayer transport once per frame:
 /// 1. Polls `QuicEndpoint` events,
@@ -415,12 +440,16 @@ pub fn PlaySession.pump_multiplayer_transport(
         }
     }
 
-    // 2. Poll QUIC endpoint, flush outbound datagrams, and collect inbound datagrams.
+    // 2. Ask the host whether the game runs, then poll QUIC, flush outbound datagrams and collect inbound ones.
     let inbound = Vec.new<Vec<u8>>()
     if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
         if std.mem.replace(mut mp.quic, .None) is .Some(ep) {
             let _ = ep.poll(32u32)
             let cid = mp.conn_id
+            if mp.waits && ep.stats().handshakes_completed >= 1u32 && (mp.asked_ms is .None || now_ms - (mp.asked_ms ?? 0u32) >= HOST_ASK_MS) {
+                mp.asked_ms = .Some(now_ms)
+                mp.pending_outbound.push(std.bytes.of_str("{\"type\":\"hello\",\"invitation\":${std.json.encode(mp.invitation)}}"))
+            }
             if cid != 0u64 && ep.stats().handshakes_completed >= 1u32 && !mp.pending_outbound.is_empty() {
                 let unsent = Vec.new<Vec<u8>>()
                 for oi in 0u64..mp.pending_outbound.len() {
@@ -485,7 +514,7 @@ pub fn PlaySession.predict_multiplayer_tick(
     let res = mp.rollback.predict_tick(mut run, seq, move cmds)
     if res is .Ok(pred_tick) {
         if mp.connected {
-            mp.pending_outbound.push(desktop_encode_mp_input_wire(seq, pred_tick, mp.seat_id, input_json))
+            mp.pending_outbound.push(desktop_encode_mp_input_wire(seq, pred_tick, mp.invitation, input_json))
         }
         s.hear_committed(run, mut speaker)
     }
@@ -505,7 +534,7 @@ pub fn PlaySession.reconcile_multiplayer_authority(
         s.run = .Some(move run)
         return .Err("Desktop multiplayer rollback client not enabled")
     }
-    let res = mp.rollback.reconcile(mut run, move auth)
+    let res = mp.rollback.follow(mut run, move auth, mp.next_seq - 1u64)
     if res is .Ok(outcome) { mp.last_reconcile = .Some(outcome) }
     s.multiplayer = .Some(move mp)
     s.run = .Some(move run)

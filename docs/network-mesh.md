@@ -46,6 +46,10 @@ pe mesh shard --shard 2 --standby               --bind 127.0.0.1:7102 --coordina
 pe proxy --bind 0.0.0.0:7777 --coordinator 127.0.0.1:7000
 ```
 
+The coordinator changes the cells by itself. A shard, or whatever watches it, reports its load after its `hello` in a `{"type":"shardHealth"}` message: `shard`, `tick`, `seats`, `ownedEntities`, `ghostEntities` and `tickMsP95`. When a shard is over `--split-seats` (or the limits for entities and tick time) and a standby is waiting, the standby gets half of its cells. Two neighbours under `--merge-seats` become one again. `--cooldown-ticks` is the time between two changes. The answer names the change, and `{"type":"topology"}` lists the shards with their bounds.
+
+On the proxy a `slabFrame` needs the same token as the other links, because players connect to that port too. `--max-clients` (default 512) limits its connections.
+
 Each command keeps running and prints one JSON line when it is ready. `--ttl-seconds N` ends it after that time. A shard process holds entities and answers the mesh protocol; it does not load a project. `pe mesh --help` lists every option.
 
 ## Components

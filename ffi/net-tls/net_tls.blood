@@ -19,6 +19,37 @@ pub fn loopback_v4(port: u16) -> PeNetAddr {
     ipv4_addr(127u8, 0u8, 0u8, 1u8, port)
 }
 
+/// The addresses of a host by its name, or by an address in text, best one first. A host can have
+/// several, and a server need not listen on all of them. Waits while the system looks them up.
+pub fn host_addrs(host: str, port: u16) -> Vec<PeNetAddr> needs { NetTlsRaw } {
+    let hb: [u8] = host
+    let room: [PeNetAddr; 8] = [zero_addr(); 8]
+    let count = NetTlsRaw.resolve(hb, port, mut room)
+    let out = Vec.new<PeNetAddr>()
+    for i in 0i32..count { out.push(room[i.to_u64()]) }
+    out
+}
+
+/// `host_addrs` for the sockets of the standard library.
+pub fn resolve_host(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { NetTlsRaw } {
+    let found = host_addrs(host, port)
+    let out = Vec.with_capacity<std.sys.SocketAddr>(found.len())
+    for i in 0u64..found.len() { out.push(found[i].socket_addr()) }
+    out
+}
+
+/// This address for the sockets of the standard library.
+pub fn PeNetAddr.socket_addr(at: PeNetAddr) -> std.sys.SocketAddr {
+    // The bytes of an address, first one first, as one number
+    let word = |from: u64, count: u64| -> u64 {
+        let n = 0u64
+        for i in from..(from + count) { n = (n << 8u64) | at.ip[i].to_u64() }
+        n
+    }
+    if at.family == NET_FAMILY_IPV4 { return .V4 { ip: std.sys.Ipv4Addr { addr: word(0u64, 4u64).to_u32() }, port: at.port } }
+    .V6 { ip: std.sys.Ipv6Addr { hi: word(0u64, 8u64), lo: word(8u64, 8u64) }, port: at.port, scope_id: at.scope_id }
+}
+
 pub fn zero_addr() -> PeNetAddr {
     PeNetAddr {
         ip: [0u8; 16]

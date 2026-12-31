@@ -12,7 +12,7 @@ pub struct MeshProxyServerCli {
     pub ws_url: str
     pub rooms_url: str
     pub healthz_url: str
-    pub tls_enabled: bool
+    priv tls: NetTls
     pub s2s_tls: bool
     pub once: bool
     pub deadline_ns: Option<u64>
@@ -21,16 +21,21 @@ pub struct MeshProxyServerCli {
     pub drain_ticks: u64
     pub requests_served: u64
     pub proxy: pe_network.MeshProxy
+    /// What a shard has to know to send the state of its entities.
+    priv token: str
+    priv max_clients: u64
     priv conns: Vec<HostConn>
     priv next_token: u64
 }
 
 pub fn MeshProxyServerCli.start(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) -> Result<MeshProxyServerCli, engine.EngineFault>
-needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
+    net_check_flags(args, "pe proxy", ["max-clients"],
+        ["bind", "coordinator", "token", "proxy-id", "tls-cert", "tls-key", "s2s-tls-cert", "s2s-tls-key", "s2s-tls-ca"], [])?
     let bind_str = match extract_flag_value(args, "bind") { .Some(b) => b, .None => "127.0.0.1:0" }
     let proxy_id = match extract_flag_value(args, "proxy-id") { .Some(p) => p, .None => "proxy-1" }
     let token = mesh_resolve_token(args)
-    let tls_enabled = extract_flag_value(args, "tls-cert") is .Some(_)
+    let tls = NetTls.public(args)?
     let s2s_tls = extract_flag_value(args, "s2s-tls-cert") is .Some(_)
     let once = has_flag(args, "--once")
     let deadline_ns: Option<u64> = match extract_flag_value(args, "ttl-seconds") {
@@ -40,10 +45,7 @@ needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
 
     // Optional coordinator handshake check
     if extract_flag_value(args, "coordinator") is .Some(coord_addr) {
-        match try pe_network.MeshTcpConnection.connect(coord_addr, proxy_id, .None, token, 3000u64) {
-            .Ok((conn, _welcome)) => conn.close()
-            .Err(e) => return .Err(engine.EngineFault.new("mesh_connect_failed", e.message))
-        }
+        mesh_join(args, coord_addr, proxy_id, .None, token, .None)?
     }
 
     let (listener_raw, actual_port) = net_bind_listener(bind_str)?
@@ -52,7 +54,7 @@ needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
         .Err(f) => { raw_fd_close_quiet(listener_raw); return .Err(f) }
     }
     let bind_display = pe_network.shown_address(bind_str, actual_port)
-    let scheme_http = if tls_enabled { "https" } else { "http" }
+    let scheme_http = if tls.on() { "https" } else { "http" }
     let base_url = "${scheme_http}://${bind_display}"
     let base_ws = net_http_to_ws_url(base_url)
 
@@ -66,7 +68,7 @@ needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
         ws_url: "${base_ws}/ws"
         rooms_url: "${base_url}/rooms.json"
         healthz_url: "${base_url}/healthz"
-        tls_enabled
+        tls
         s2s_tls
         once
         deadline_ns
@@ -75,6 +77,8 @@ needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
         drain_ticks: 0u64
         requests_served: 0u64
         proxy: pe_network.MeshProxy.new()
+        token
+        max_clients: net_parse_u64_flag(args, "max-clients", 512u64)
         conns: Vec.new<HostConn>()
         next_token: NET_POLL_CLIENT_BASE
     })
@@ -95,14 +99,14 @@ pub fn MeshProxyServerCli.ready_json(srv: MeshProxyServerCli) -> str {
     jb.push_raw(",\"healthzUrl\":")
     jb.push_str(srv.healthz_url)
     jb.push_raw(",\"tls\":")
-    jb.push_bool(srv.tls_enabled)
+    jb.push_bool(srv.tls.on())
     jb.push_raw(",\"s2sTls\":")
     jb.push_bool(srv.s2s_tls)
     jb.push_byte(125u8)
     jb.into_str()
 }
 
-pub fn MeshProxyServerCli.step(mut srv: MeshProxyServerCli, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn MeshProxyServerCli.step(mut srv: MeshProxyServerCli, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
     let now_ns = std.sys.Clock.now()
     if !srv.draining {
         if srv.deadline_ns is .Some(dl) && now_ns >= dl { srv.draining = true; srv.drain_reason = "expired" }
@@ -123,26 +127,17 @@ pub fn MeshProxyServerCli.step(mut srv: MeshProxyServerCli, timeout_ms: u64) -> 
         let tok = ev.token.raw
         if tok == NET_POLL_SIGNAL { srv.draining = true; srv.drain_reason = "drained"; continue }
         if tok == NET_POLL_LISTENER {
-            loop {
-                let lfd = std.os.from_raw(srv.listener_raw)
-                let acc = try std.sys.Net.accept_nonblocking(lfd)
-                let _ = std.os.into_raw(move lfd)
-                match move acc {
-                    .Ok(cfd) => {
-                        let c_raw = std.os.into_raw(move cfd)
-                        let c_tok = srv.next_token
-                        srv.next_token += 1u64
-                        if (try std.sys.Poll.register(mut srv.poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
-                            srv.conns.push(HostConn {
-                                token: c_tok, fd_raw: c_raw, upgraded: false, room_idx: 0u64,
-                                rx: std.bytes.Bytes.with_capacity(4096u64),
-                                tx: std.bytes.Bytes.with_capacity(4096u64),
-                                tx_off: 0u64, close_after_tx: true, closed: false,
-                                parser: pe_network.WsFrameParser.new(pe_network.MAX_WS_CLIENT_FRAME, true),
-                            })
-                        } else { raw_fd_close_quiet(c_raw) }
-                    }
-                    .Err(_) => break
+            while net_accept(mut srv.poller, srv.listener_raw, srv.next_token, srv.tls, srv.conns.len() < srv.max_clients) is .Some(taken) {
+                let c_tok = srv.next_token
+                srv.next_token += 1u64
+                if taken is .Some(sock) {
+                    srv.conns.push(HostConn {
+                        token: c_tok, sock: move sock, upgraded: false, room_idx: 0u64,
+                        rx: std.bytes.Bytes.with_capacity(4096u64),
+                        tx: std.bytes.Bytes.with_capacity(4096u64),
+                        tx_off: 0u64, close_after_tx: false, closed: false,
+                        parser: pe_network.WsFrameParser.new(pe_network.MAX_WS_CLIENT_FRAME, true),
+                    })
                 }
             }
             continue
@@ -152,24 +147,13 @@ pub fn MeshProxyServerCli.step(mut srv: MeshProxyServerCli, timeout_ms: u64) -> 
         let .Some(ci) = idx_opt else { continue }
         if srv.conns[ci].closed { continue }
         if ev.writable && srv.conns[ci].tx_off < srv.conns[ci].tx.len() {
-            net_flush_raw_tx(mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
+            net_flush_tx(mut srv.poller, mut srv.conns[ci].sock, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
             if srv.conns[ci].closed { continue }
         }
         if ev.readable {
             let chunk = std.bytes.Bytes.with_capacity(4096u64)
-            let got_eof = false
-            loop {
-                chunk.clear()
-                match raw_fd_recv(srv.conns[ci].fd_raw, mut chunk, 4096u64) {
-                    .Ok(n) => {
-                        if n == 0u64 { got_eof = true; break }
-                        if srv.conns[ci].upgraded { srv.conns[ci].parser.push(chunk.view_of()) }
-                        else { srv.conns[ci].rx.push_bytes(chunk.view_of()) }
-                    }
-                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
-                    .Err(_) => { got_eof = true; break }
-                }
-            }
+            let got_eof = srv.conns[ci].sock.read_all(mut chunk)
+            if srv.conns[ci].upgraded { srv.conns[ci].parser.push(chunk.view_of()) } else { srv.conns[ci].rx.push_bytes(chunk.view_of()) }
             if !srv.conns[ci].upgraded {
                 match try_parse_net_http(srv.conns[ci].rx.view_of()) {
                     .Ok(.Some((req, consumed))) => {
@@ -231,7 +215,10 @@ pub fn MeshProxyServerCli.step(mut srv: MeshProxyServerCli, timeout_ms: u64) -> 
                                 let txt = std.text.from_utf8_lossy(fr.payload.view_of())
                                 if engine.parse_json_obj(txt) is .Ok(v) {
                                     let mt = engine.j_opt_str(v, "type") ?? ""
-                                    if mt == "slabFrame" {
+                                    if mt == "slabFrame" && !mesh_check_token(srv.token, engine.j_opt_str(v, "token") ?? "") {
+                                        // Players are on this port too, and what is in a slab becomes the world of everyone
+                                        net_queue_ws_text(mut srv.conns[ci].tx, "{\"type\":\"error\",\"message\":\"authentication failed\"}")
+                                    } else if mt == "slabFrame" {
                                         if (try pe_network.parse_mesh_slab_frame(v)) is .Ok(frame) {
                                             srv.proxy.ingest_slab(frame)
                                         }
@@ -253,15 +240,13 @@ pub fn MeshProxyServerCli.step(mut srv: MeshProxyServerCli, timeout_ms: u64) -> 
                     }
                 }
             }
-            net_flush_raw_tx(mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
+            net_flush_tx(mut srv.poller, mut srv.conns[ci].sock, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
             if got_eof && !srv.conns[ci].closed && srv.conns[ci].tx_off >= srv.conns[ci].tx.len() {
-                let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[ci].fd_raw)
-                raw_fd_close_quiet(srv.conns[ci].fd_raw)
-                srv.conns[ci].fd_raw = -1i32
-                srv.conns[ci].closed = true
+                net_drop(mut srv.poller, mut srv.conns[ci].sock, mut srv.conns[ci].closed)
             }
         }
     }
+    srv.conns.retain(|c| !c.closed)
     if srv.once && srv.requests_served > 0u64 && !srv.draining {
         srv.draining = true
         srv.drain_reason = "completed"
@@ -269,13 +254,10 @@ pub fn MeshProxyServerCli.step(mut srv: MeshProxyServerCli, timeout_ms: u64) -> 
     true
 }
 
-pub fn MeshProxyServerCli.finish(mut srv: MeshProxyServerCli) -> str needs { std.sys.Poll, std.sys.Net } {
+pub fn MeshProxyServerCli.finish(mut srv: MeshProxyServerCli) -> str needs { std.sys.Poll, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
     for i in 0u64..srv.conns.len() {
-        if !srv.conns[i].closed && srv.conns[i].fd_raw >= 0i32 {
-            let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[i].fd_raw)
-            raw_fd_close_quiet(srv.conns[i].fd_raw)
-            srv.conns[i].fd_raw = -1i32
-            srv.conns[i].closed = true
+        if !srv.conns[i].closed {
+            net_drop(mut srv.poller, mut srv.conns[i].sock, mut srv.conns[i].closed)
         }
     }
     if srv.listener_raw >= 0i32 {
@@ -284,11 +266,12 @@ pub fn MeshProxyServerCli.finish(mut srv: MeshProxyServerCli) -> str needs { std
         srv.listener_raw = -1i32
     }
     let _ = try std.sys.Poll.close(mut srv.poller)
+    srv.tls.close()
     "{\"ended\":true,\"role\":\"proxy\",\"proxyId\":${encode_str_json(srv.proxy_id)},\"reason\":${encode_str_json(srv.drain_reason)},\"mergedEntities\":${srv.proxy.merged_count()}}"
 }
 
 priv fn run_pe_mesh_cli(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>, pretty: bool) -> CliOutcome
-needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw, std.sys.Fs } {
     let sub = if args[0u64] == "proxy" {
         "proxy"
     } else if args.len() > 1u64 {

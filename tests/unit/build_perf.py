@@ -822,7 +822,9 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
         self.assertIn("--opt 1 --pkg-opt world=3,art=3,pe-math=3 --fp-strict --lto off", build_src)
         self.assertIn("--release)", build_src)
         wasm_src = (ROOT / "scripts/wasm.sh").read_text(encoding="utf-8")
-        self.assertIn("--no-lto)", wasm_src)
+        # A release build for WebAssembly needs LTO, so there is no option to leave it out
+        self.assertEqual(wasm_src.count("--lto thin"), 2)
+        self.assertNotIn("no-lto", wasm_src)
         if os.name != "nt":
             out = subprocess.check_output(
                 ["sh", str(ROOT / "scripts/check.sh"), "--changed", "--dry-run", "HEAD"],

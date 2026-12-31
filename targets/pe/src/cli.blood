@@ -63,7 +63,7 @@ priv fn dispatch_program(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, op: str, payload: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe.ffi.net_tls.NetTlsRaw } {
     if browser_game_operation(svc, op, payload) {
         execute_host_runtime_op(mut svc, home, op, payload)
     } else if op == "script.run" {
@@ -99,7 +99,7 @@ priv fn try_mcp_execution_call(
     trimmed: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Option<str>
-needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe.ffi.net_tls.NetTlsRaw } {
     if svc.folder is .None { return .None }
     let .Ok(req) = engine.parse_json_obj(trimmed) else { return .None }
     if (engine.j_opt_str(req, "jsonrpc") ?? "") != "2.0" { return .None }
@@ -165,8 +165,7 @@ priv fn run_mcp_stdio_with(
 needs {
     std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
     std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock,
-    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
-} {
+    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe.ffi.net_tls.NetTlsRaw } {
     let mcp = engine.McpServer.compact(domains, initial_session, include_output_schema)
     let home = engine.discover_engine_home(.None)
     let buf = std.bytes.Bytes.with_capacity(4096u64)
@@ -664,7 +663,7 @@ priv fn execute_direct_network_cli_op(
     payload_json: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
     let state_dir = svc.library.home.clone()
     let ctrl_op = if op == "network.play" { "play" }
         else if op == "network.pause" { "pause" }
@@ -714,15 +713,7 @@ needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Erra
     let out = if op == "network.listen" {
         execute_plugin_job_loop_with(mut svc, bundle, op, payload_json, "", run_compiled_op, new_random_hex()?)?
     } else { run_host_plugin(mut svc, bundle, state_dir, op, payload_json, run_compiled_op)? }
-    if op == "network.listen" || op == "network.standby" {
-        let transport = match engine.parse_json_obj(out) {
-            .Ok(ov) => engine.j_opt_str(ov, "transport") ?? "ws"
-            .Err(_) => "ws"
-        }
-        if transport == "ws" {
-            return cli_nw_spawn_worker(state_dir, op, payload_json, out, svc)
-        }
-    }
+    if op == "network.listen" || op == "network.standby" { return cli_nw_spawn_worker(state_dir, op, payload_json, out, svc) }
     .Ok(out)
 }
 

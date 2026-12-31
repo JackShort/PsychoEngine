@@ -316,7 +316,7 @@ test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
         defer { SoundOutput.close(move speaker) }
         session.begin_sound(mut speaker)
 
-        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", 1u16, mut speaker, "crate") is .Ok(())
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", "invite", 1u16, mut speaker, "crate") is .Ok(())
         defer { session.close_multiplayer_client() }
 
         // Complete QUIC handshake and observe client's `"hello"` datagram on the server!
@@ -526,7 +526,7 @@ test "w12d3_desktop_play_session_voip_mic_headless_safe_lifecycle" {
         defer { SoundOutput.close(move speaker) }
         session.begin_sound(mut speaker)
 
-        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", 0u16, mut speaker, "crate") is .Ok(())
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", "invite", 0u16, mut speaker, "crate") is .Ok(())
         defer { session.close_multiplayer_client() }
 
         // Headless-safe lazy mic open: never crashes when SDL audio isn't initialized or no mic exists.
@@ -619,7 +619,7 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
         ) else { assert false; return }
         defer { srv.close() }
 
-        // Build a real `pe_network.RoomHostRuntime` mirroring `HostNetworkListener`'s `type:"input"` -> `type:"state"` protocol.
+        // The room as `network.listen` hosts it, in the middle of a game that has not started again yet
         let s0 = pe_network.SeatConfig.default()
         s0.axes.push("moveX")
         s0.axes.push("moveY")
@@ -628,7 +628,10 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
         let sim = pe_network.SimWorld.new(1u32, pe_network.MAX_TICKS)
         sim.add_entity(pe_network.SimEntity.new("crate", [0.0f32, 2.0f32, 0.0f32], .Some(0u32)))
         let room = pe_network.Room.new(move cfg, pe_network.NetworkRules.new(), move sim)
+        let _ = (try room.join("alice", 0u32, pe_network.Impairment.default(), pe_network.Interest.default()))
         let rt = pe_network.RoomHostRuntime.new("w12d3-loop", move room, pe_network.Lobby.new(false, .None, 0u64, 0u64), .None, "k-w12d3")
+        let port = pe_network.RoomDatagrams.new()
+        assert (try rt.room.advance(100u32, true)).is_ok()
 
         let root = "tests/fixtures/first-game"
         let read = read_folder(root)
@@ -640,71 +643,72 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
         defer { SoundOutput.close(move speaker) }
         session.begin_sound(mut speaker)
 
-        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", 0u16, mut speaker, "crate") is .Ok(())
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", " ", 0u16, mut speaker, "crate") is .Err(_)
+        let invitation = rt.invitation_of("alice") ?? ""
+        // The host knows the seat, whatever the player believes
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", invitation, 7u16, mut speaker, "crate") is .Ok(())
         defer { session.close_multiplayer_client() }
 
-        // Complete QUIC handshake and accept client's hello.
-        let got_hello = false
-        for _ in 0u32..800u32 {
-            let _ = srv.poll(16u32)
-            let _ = session.pump_multiplayer_transport(mut speaker, 10u32)
-            if srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                let txt = std.text.from_utf8_lossy(rx.data.view_of())
-                if txt.contains("\"type\":\"hello\"") {
-                    let _ = try rt.room.join("quic_seat_0", 0u32, pe_network.Impairment.default(), pe_network.Interest.default())
-                    let rep_b: [u8] = "{\"type\":\"hello\",\"bound\":true,\"ok\":true,\"transport\":\"quic-wt\",\"network\":\"w12d3-loop\"}"
-                    let _ = srv.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rep_b)
-                    got_hello = true
-                    break
-                }
-            }
-        }
-        assert got_hello
-
-        // Predict ticks 1 & 2 on Desktop -> send `type:"input"` -> RoomHostRuntime steps & replies `type:"state"` with `"entities"`!
-        assert session.predict_multiplayer_tick("{\"moveX\":1.0}", mut speaker) is .Ok(1u32)
-        assert session.predict_multiplayer_tick("{\"moveX\":1.0}", mut speaker) is .Ok(2u32)
-
-        let host_inputs: u64 = 0u64
-        let reconciled: u64 = 0u64
-        for step in 0u32..800u32 {
-            let _ = session.pump_multiplayer_transport(mut speaker, 20u32 + step)
+        let serve = |mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams| {
             let _ = srv.poll(16u32)
             while srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                let txt = std.text.from_utf8_lossy(rx.data.view_of())
-                if (try std.json.Value.parse(txt)) is .Ok(v) && v.is_object() {
-                    if interface.j_get_str(v, "type") == .Some("input") {
-                        let seq_n = interface.j_get_u64(v, "seq") ?? 1u64
-                        let tick_n = (interface.j_get_u64(v, "tick") ?? (rt.room.tick().to_u64() + 1u64)).to_u32()
-                        let axes = pe_codec.SortedMap.new<i16>()
-                        if v.get_view("input") is .Some(iv) {
-                            if interface.j_get_f64(iv, "moveX") is .Some(mx) {
-                                let _ = axes.insert("moveX", std.f64.round(mx * 1000.0).to_i16())
-                            }
-                        }
-                        if (try rt.room.submit_input("quic_seat_0", tick_n, 0u32, move axes, .None, "{\"moveX\":1.0}")).is_ok() {
-                            let _ = try rt.room.advance(1u32, true)
-                            host_inputs += 1u64
-                            let ent = rt.room.server.world.entities[0u64]
-                            let state_j = "{\"type\":\"state\",\"tick\":${rt.room.tick()},\"ack\":${seq_n},\"digest\":\"${rt.room.server.world.digest()}\",\"entities\":[{\"id\":\"crate\",\"at\":[${pe_codec.fmt_f32_shortest(ent.translation[0u64])},${pe_codec.fmt_f32_shortest(ent.translation[1u64])},${pe_codec.fmt_f32_shortest(ent.translation[2u64])}],\"rotation\":[0,0,0,1]}]}"
-                            let sb: [u8] = state_j
-                            let _ = srv.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, sb)
-                        }
-                    }
+                if port.answer(mut rt, "${rx.conn_id}", rx.conn_id, "quic-wt", rx.data.view_of(), 1u64) is .Some(reply) {
+                    let text: [u8] = reply
+                    let _ = srv.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, text)
                 }
             }
-            if session.multiplayer is .Some(mp) {
-                reconciled = mp.authority_frames_reconciled
-            }
-            if host_inputs >= 2u64 && reconciled >= 2u64 { break }
         }
-        assert host_inputs == 2u64
-        assert rt.room.tick() == 2u32
-        assert rt.room.server.world.entities[0u64].translation[0u64] > 0.0f32
-        assert reconciled >= 2u64
+        let now_ms = 10u32
+        // The game stands here for as long as it stands there
+        for _ in 0u32..400u32 {
+            now_ms += 1u32
+            let _ = session.pump_multiplayer_transport(mut speaker, now_ms)
+            serve(mut rt, mut port)
+        }
+        let waits = |s: PlaySession| -> bool { match s.multiplayer { .Some(mp) => mp.waits, .None => true } }
+        assert waits(session) && session.ui.notice.contains("Waiting")
+        assert session.multiplayer is .Some(greeted) && greeted.seat_id == 0u16
+        assert rt.room.peers[0u64].next_seq == 1u32 && rt.room.tick() == 100u32
+
+        rt.run_until = 400u32
+        let ticks = 0u32
+        for _ in 0u32..20_000u32 {
+            now_ms += 1u32
+            let _ = session.pump_multiplayer_transport(mut speaker, now_ms)
+            serve(mut rt, mut port)
+            if waits(session) { continue }
+            // One tick here and one there, and then the packets
+            assert session.predict_multiplayer_tick("{\"moveX\":1.0,\"jump\":1.0}", mut speaker) is .Ok(_)
+            assert (try rt.room.advance(1u32, true)).is_ok()
+            ticks += 1u32
+            for _ in 0u32..20u32 {
+                let _ = session.pump_multiplayer_transport(mut speaker, now_ms)
+                serve(mut rt, mut port)
+            }
+            if ticks == 80u32 { break }
+        }
+        assert ticks == 80u32 && rt.room.tick() == 180u32
         let .Some(mp_end) = session.multiplayer else { assert false; return }
+        // Joining moves the player's game to the host's time once, and from then on the two keep together
+        assert mp_end.rollback.stats.hard_snaps == 1u64
+        assert mp_end.authority_frames_reconciled >= 60u64
         let .Some(last_rec) = mp_end.last_reconcile else { assert false; return }
-        assert last_rec.ack_tick == 2u32 && last_rec.ack_seq == 2u64
+        assert last_rec.ack_tick >= 170u32 && !last_rec.hard_snapped
+        let .Some(run_end) = session.run else { assert false; return }
+        assert run_end.state.tick >= rt.room.tick() && run_end.state.tick < rt.room.tick() + 20u32
+        // Its inputs were there in time, each for its own tick
+        assert rt.room.peers[0u64].next_seq >= 60u32
+        assert rt.room.server.world.entities[0u64].translation[0u64] > 0.0f32
+
+        // The host stops the game, and the player's stands again
+        rt.run_until = 0u32
+        assert session.predict_multiplayer_tick("{}", mut speaker) is .Ok(_)
+        for _ in 0u32..200u32 {
+            now_ms += 1u32
+            let _ = session.pump_multiplayer_transport(mut speaker, now_ms)
+            serve(mut rt, mut port)
+        }
+        assert waits(session)
 
         session.close_multiplayer_client()
     }

@@ -1,0 +1,219 @@
+/// TLS on the ports of `pe host`, `pe proxy` and `pe mesh`.
+namespace pe
+
+/// Writes a new certificate and its key into a folder and returns their paths.
+priv fn tls_test_files(dir: str, name: str) -> (str, str) needs { std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
+    let made = pe.ffi.net_tls.TlsIdentity.generate_self_signed(name, 1u32)
+    assert made.is_ok()
+    let (cert, key) = ("${dir}/${name}.pem", "${dir}/${name}.key")
+    if made is .Ok(id) {
+        assert (try std.sys.Fs.write(cert, id.cert_pem)).is_ok()
+        assert (try std.sys.Fs.write(key, id.key_pem)).is_ok()
+    }
+    (cert, key)
+}
+
+priv fn tls_test_dial(port: u16, tls: NetTls, name: str = "") -> NetSocket needs { std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None) catch { _ => std.os.from_raw(-1i32) }
+    assert (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+    NetSocket.wrap(std.os.into_raw(move fd), tls, false, if tls.on() { name } else { "" }) ?? NetSocket { raw: -1i32, tls: 0u64 }
+}
+
+/// Sends a request, steps the server until `until` is in the answer or the connection ends.
+priv fn tls_test_ask(sock: NetSocket, request: str, until: str, step: || -> bool) -> str needs { std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    let tx = std.bytes.Bytes.from_vec(std.bytes.of_str(request))
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let sent: u64 = 0u64
+    for _ in 0u32..400u32 {
+        if sent < tx.len() && sock.send(tx, sent) is .Moved(n) { sent += n }
+        let _ = step()
+        let ended = sent >= tx.len() && sock.read_all(mut rx)
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        if ended || (!until.is_empty() && text.contains(until)) { return text }
+    }
+    std.text.from_utf8_lossy(rx.view_of())
+}
+
+const TLS_TEST_HEALTH: str = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+
+test "a host with a certificate speaks TLS, and one bad client does not disturb the others" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Random.Live, pe.ffi.net_tls.NetTlsRaw,
+    } {
+        let (cert, key) = tls_test_files(test_folder.fresh("net-tls-host"), "localhost")
+        let host = match HostServer.start(["host", "--rooms", "2", "--bind", "127.0.0.1:0", "--tls-cert", cert.clone(), "--tls-key", key.clone()], .None) {
+            .Ok(s) => move s
+            .Err(f) => { assert f.message == ""; return }
+        }
+        assert host.ready_summary_json().contains("\"tls\":true") && host.ready_summary_json().contains("wss://")
+        let .Ok(trust) = NetTls.open(cert, key, .Some(cert.clone()), pe.ffi.net_tls.tls_client_config(true, pe.ffi.net_tls.TLS_VER_1_2)) else { assert false; return }
+
+        // A good client is in the middle of its handshake when somebody speaks plain HTTP to the port.
+        let good = tls_test_dial(host.port, trust)
+        let hello = std.bytes.Bytes.from_vec(std.bytes.of_str(TLS_TEST_HEALTH))
+        assert good.send(hello, 0u64) is .Wait
+        let _ = host.step(2u64)
+        let plain = tls_test_dial(host.port, NetTls {})
+        let refused = tls_test_ask(plain, TLS_TEST_HEALTH, "", || -> bool { host.step(2u64) })
+        assert !refused.contains("HTTP/1.1")
+        plain.close()
+        assert tls_test_ask(good, TLS_TEST_HEALTH, "\"ok\":true", || -> bool { host.step(2u64) }).contains("HTTP/1.1 200 OK")
+        good.close()
+
+        // The certificate is good for `localhost`, so a client that asked for another name leaves
+        let named = |name: str| -> str {
+            let sock = tls_test_dial(host.port, trust, name)
+            let answer = tls_test_ask(sock, TLS_TEST_HEALTH, "\"ok\":true", || -> bool { host.step(2u64) })
+            sock.close()
+            answer
+        }
+        assert named("localhost").contains("HTTP/1.1 200 OK")
+        assert named("play.example").is_empty()
+
+        // The game socket opens over the same port.
+        let game = tls_test_dial(host.port, trust)
+        let upgrade = "GET /room-1/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        assert tls_test_ask(game, upgrade, "\r\n\r\n", || -> bool { host.step(2u64) }).contains("101 Switching Protocols")
+        host.trigger_drain("drained")
+        let left = std.bytes.Bytes.with_capacity(64u64)
+        for _ in 0u32..20u32 { let _ = host.step(2u64); let _ = game.read_all(mut left) }
+        assert left.len() > 0u64
+        game.close()
+        trust.close()
+        assert host.finish().contains("\"reason\":\"drained\"")
+    }
+}
+
+test "a request that arrives in two packets gets its answer" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Random.Live, pe.ffi.net_tls.NetTlsRaw,
+    } {
+        let host = match HostServer.start(["host", "--bind", "127.0.0.1:0"], .None) {
+            .Ok(s) => move s
+            .Err(f) => { assert f.message == ""; return }
+        }
+        let sock = tls_test_dial(host.port, NetTls {})
+        let first = std.bytes.Bytes.from_vec(std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: loc"))
+        assert sock.send(first, 0u64) is .Moved(_)
+        for _ in 0u32..5u32 { let _ = host.step(2u64) }
+        assert tls_test_ask(sock, "alhost\r\nConnection: close\r\n\r\n", "", || -> bool { host.step(2u64) }).contains("HTTP/1.1 200 OK")
+        sock.close()
+        let _ = host.finish()
+    }
+}
+
+test "a proxy with a certificate speaks TLS" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
+        std.sys.Poll.Live, pe.ffi.net_tls.NetTlsRaw,
+    } {
+        let (cert, key) = tls_test_files(test_folder.fresh("net-tls-proxy"), "localhost")
+        let proxy = match MeshProxyServerCli.start(["proxy", "--bind", "127.0.0.1:0", "--tls-cert", cert.clone(), "--tls-key", key.clone()], .None) {
+            .Ok(s) => move s
+            .Err(f) => { assert f.message == ""; return }
+        }
+        let .Ok(trust) = NetTls.open(cert, key, .Some(cert.clone()), pe.ffi.net_tls.tls_client_config(true, pe.ffi.net_tls.TLS_VER_1_2)) else { assert false; return }
+        let sock = tls_test_dial(proxy.port, trust)
+        assert tls_test_ask(sock, TLS_TEST_HEALTH, "\"role\":\"proxy\"", || -> bool { proxy.step(2u64) }).contains("HTTP/1.1 200 OK")
+        sock.close()
+        trust.close()
+        let _ = proxy.finish()
+    }
+}
+
+test "a large reply over TLS arrives whole while more is queued behind it" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, pe.ffi.net_tls.NetTlsRaw } {
+        let (cert, key) = tls_test_files(test_folder.fresh("net-tls-large"), "localhost")
+        let .Ok(serve) = NetTls.open(cert, key, .None, pe.ffi.net_tls.tls_server_config(false, pe.ffi.net_tls.TLS_VER_1_2)) else { assert false; return }
+        let .Ok(trust) = NetTls.open(cert, key, .Some(cert.clone()), pe.ffi.net_tls.tls_client_config(true, pe.ffi.net_tls.TLS_VER_1_2)) else { assert false; return }
+        let .Ok((listener, port)) = net_bind_listener("127.0.0.1:0") else { assert false; return }
+        let .Ok(poller) = net_open_poller(listener, .None) else { assert false; return }
+        let near = tls_test_dial(port, trust)
+        let hello = std.bytes.Bytes.from_vec(std.bytes.of_str("?"))
+        let asked = false
+        let far = NetSocket { raw: -1i32, tls: 0u64 }
+        for _ in 0u32..200u32 {
+            if far.raw < 0i32 && net_accept(mut poller, listener, 100u64, serve, true) is .Some(.Some(got)) { far = move got }
+            if !asked && near.send(hello, 0u64) is .Moved(_) { asked = true }
+            let seen = std.bytes.Bytes.with_capacity(16u64)
+            if far.raw >= 0i32 { let _ = far.read_all(mut seen) }
+            if seen.len() > 0u64 { break }
+        }
+        assert asked && far.raw >= 0i32
+
+        // 6 MiB is far more than the sockets hold, and the queue grows, and so moves, while it waits.
+        let tx = std.bytes.Bytes.with_capacity(16u64)
+        let tx_off: u64 = 0u64
+        let closed = false
+        let got = std.bytes.Bytes.with_capacity(16u64)
+        let block = std.bytes.Bytes.with_capacity(65536u64)
+        for i in 0u64..65536u64 { block.push_byte((i * 31u64 % 251u64).to_u8()) }
+        for round in 0u64..4000u64 {
+            if round < 96u64 { tx.push_bytes(block.view_of()) }
+            net_flush_tx(mut poller, mut far, 100u64, mut tx, mut tx_off, false, mut closed)
+            assert !closed
+            if round % 7u64 == 0u64 { assert !near.read_all(mut got) }
+            if round >= 96u64 && got.len() >= 96u64 * 65536u64 { break }
+        }
+        assert got.len() == 96u64 * 65536u64
+        for i in 0u64..96u64 { assert got.view_of()[i * 65536u64..(i + 1u64) * 65536u64] == block.view_of() }
+        near.close()
+        net_drop(mut poller, mut far, mut closed)
+        raw_fd_close_quiet(listener)
+        let _ = try std.sys.Poll.close(mut poller)
+        serve.close()
+        trust.close()
+    }
+}
+
+test "servers of a mesh let in only certificates of their own authority" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
+        std.sys.Poll.Live, pe.ffi.net_tls.NetTlsRaw,
+    } {
+        let dir = test_folder.fresh("net-tls-mesh")
+        let (cert, key) = tls_test_files(dir, "mesh")
+        let (other_cert, other_key) = tls_test_files(dir, "stranger")
+        let coord = match MeshCoordServerCli.start([
+            "coordinator", "--bind", "127.0.0.1:0", "--token", "secret",
+            "--s2s-tls-cert", cert.clone(), "--s2s-tls-key", key.clone(), "--s2s-tls-ca", cert.clone(),
+        ], .None) {
+            .Ok(s) => move s
+            .Err(f) => { assert f.message == ""; return }
+        }
+        let frame = pe_network.encode_mesh_frame(pe_network.mesh_hello_json("shard-1", .Some(1u16), "secret")) catch { _ => Vec.new<u8>() }
+        let hello = std.bytes.Bytes.with_capacity(frame.len())
+        hello.push_bytes(frame.view_of())
+        let greet = |mine: str, its_key: str| -> str {
+            let .Ok(tls) = NetTls.open(mine, its_key, .Some(cert.clone()), pe.ffi.net_tls.tls_client_config(true, pe.ffi.net_tls.TLS_VER_1_3)) else { return "no context" }
+            let sock = tls_test_dial(coord.port, tls)
+            let rx = std.bytes.Bytes.with_capacity(256u64)
+            let sent = false
+            let ended = false
+            for _ in 0u32..200u32 {
+                if !sent && sock.send(hello, 0u64) is .Moved(_) { sent = true }
+                let _ = coord.step(2u64)
+                if sent && !ended { ended = sock.read_all(mut rx) }
+                if ended || rx.len() > 0u64 { break }
+            }
+            sock.close()
+            tls.close()
+            std.text.from_utf8_lossy(rx.view_of())
+        }
+        assert greet(cert, key).contains("welcome")
+        assert !greet(other_cert, other_key).contains("welcome")
+        let plain = tls_test_dial(coord.port, NetTls {})
+        assert plain.send(hello, 0u64) is .Moved(_)
+        let rx = std.bytes.Bytes.with_capacity(256u64)
+        for _ in 0u32..20u32 { let _ = coord.step(2u64); let _ = plain.read_all(mut rx) }
+        assert !std.text.from_utf8_lossy(rx.view_of()).contains("welcome")
+        plain.close()
+
+        // Half of the options is a mistake, not a plain port.
+        assert NetTls.between_servers(["coordinator", "--s2s-tls-cert", cert.clone()], true).is_err()
+        assert NetTls.public(["host", "--tls-cert", cert.clone()]).is_err()
+        let _ = coord.finish()
+    }
+}

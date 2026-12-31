@@ -178,6 +178,35 @@ pub fn Lobby.new(enabled: bool, join_code: Option<str>, max_spectators: u64, min
     }
 }
 
+/// What a standby needs to keep the lobby open after it has taken over. Spectators join it again.
+fn Lobby.transfer_json(l: Lobby) -> str {
+    let names = Vec.new<str>()
+    for i in 0u64..l.names.len() {
+        if l.names.key_at(i) is .Some(k) && l.names.val_at_view(i) is .Some(v) { names.push("${json_str_lit(k)}:${json_str_lit(v)}") }
+    }
+    let ready = Vec.new<str>()
+    for i in 0u64..l.ready.len() {
+        if l.ready.key_at(i) is .Some(k) && l.ready.val_at_view(i) == .Some(true) { ready.push(json_str_lit(k)) }
+    }
+    let code = match l.join_code { .Some(c) => json_str_lit(c), .None => "null" }
+    "{\"enabled\":${l.enabled},\"joinCode\":${code},\"maxSpectators\":${l.max_spectators},\"minReady\":${l.min_ready},\"autoStarted\":${l.auto_started},\"revision\":${l.revision},\"names\":{${std.text.join(names, ",")}},\"ready\":[${std.text.join(ready, ",")}]}"
+}
+
+fn Lobby.of_transfer(v: std.json.Value) -> Lobby {
+    let l = Lobby.new(json_bool_field(v, "enabled") ?? false, json_str_field(v, "joinCode"),
+        arg_opt_u64(v, "maxSpectators") ?? 0u64, arg_opt_u64(v, "minReady") ?? 1u64)
+    l.auto_started = json_bool_field(v, "autoStarted") ?? false
+    // A page takes only a roster that is newer than the one it has
+    l.revision = (arg_opt_u64(v, "revision") ?? 0u64) + 1u64
+    if arg_opt_val(v, "names") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { if values[i] is .Str { value } { let _ = l.names.insert(keys[i].clone(), value.clone()) } }
+    }
+    if arg_opt_val(v, "ready") is .Some(.List { items }) {
+        for i in 0u64..items.len() { if items[i] is .Str { value } { let _ = l.ready.insert(value.clone(), true) } }
+    }
+    l
+}
+
 pub fn Lobby.verify_code(mut l: Lobby, candidate: Option<str>, now_sec: u64) fails { NetworkError } {
     // Prune bad attempts outside the 60s sliding window.
     let kept = Vec.with_capacity<u64>(l.bad_code_times.len())
@@ -613,175 +642,4 @@ pub fn RelayRouter.drain_rtc_signals(
         }
     }
     fail net_fault("not_found", "unknown relay room")
-}
-
-// ============================================================================
-// 4. Transactional Local Game Services (`services/mod.rs` + `services/local.rs`)
-// ============================================================================
-
-@derive(Copy, Eq, Show)
-pub enum ConflictChoice {
-    Current
-    Incoming
-}
-
-@derive(Copy, Eq, Show)
-pub enum ServiceOpStatus {
-    Pending
-    Committed
-    Conflict
-    Cancelled
-}
-
-pub struct ServiceSaveSlot {
-    pub version: u32
-    pub device: str
-    pub data_json: str
-}
-
-pub struct ServiceConflict {
-    pub id: str
-    pub profile: str
-    pub slot: str
-    pub current_version: u32
-    pub current_json: str
-    pub incoming_device: str
-    pub incoming_json: str
-    pub resolved: bool
-}
-
-pub struct ServiceQueuedOp {
-    pub operation_id: str
-    pub kind: str
-    pub status: ServiceOpStatus
-    pub profile: str
-    pub key: str
-    pub value: str
-    pub num_arg: i64
-    pub base_version: u32
-    pub choice: ConflictChoice
-}
-
-/// Pure-Blood transactional local game service store (identities, lobbies, leaderboards,
-/// versioned cloud saves with conflict detection & explicit resolution).
-pub struct LocalGameServices {
-    pub identities: pe_codec.SortedMap<str>
-    pub scores: pe_codec.SortedMap<i64>
-    pub saves: pe_codec.SortedMap<ServiceSaveSlot>
-    pub conflicts: Vec<ServiceConflict>
-    pub operations: Vec<ServiceQueuedOp>
-}
-
-pub fn LocalGameServices.new() -> LocalGameServices {
-    LocalGameServices {
-        identities: pe_codec.SortedMap.new<str>()
-        scores: pe_codec.SortedMap.new<i64>()
-        saves: pe_codec.SortedMap.new<ServiceSaveSlot>()
-        conflicts: Vec.new<ServiceConflict>()
-        operations: Vec.new<ServiceQueuedOp>()
-    }
-}
-
-pub fn LocalGameServices.enqueue(mut s: LocalGameServices, move op: ServiceQueuedOp) fails { NetworkError } {
-    if !valid_id(op.operation_id) { fail net_err("invalid operation ID") }
-    for i in 0u64..s.operations.len() {
-        if s.operations[i].operation_id == op.operation_id {
-            fail net_err("duplicate service operation ID")
-        }
-    }
-    s.operations.push(move op)
-}
-
-pub fn LocalGameServices.cancel(mut s: LocalGameServices, op_id: str) fails { NetworkError } {
-    for i in 0u64..s.operations.len() {
-        if s.operations[i].operation_id == op_id {
-            if s.operations[i].status != .Pending {
-                fail net_err("committed or resolved operation cannot be cancelled")
-            }
-            s.operations[i].status = .Cancelled
-            return
-        }
-    }
-    fail net_err("unknown operation ID")
-}
-
-/// Applies one queued operation transactionally, returning `Committed` or `Conflict`.
-pub fn LocalGameServices.flush(mut s: LocalGameServices, op_id: str) -> ServiceOpStatus fails { NetworkError } {
-    let idx_opt: Option<u64> = .None
-    for i in 0u64..s.operations.len() {
-        if s.operations[i].operation_id == op_id { idx_opt = .Some(i); break }
-    }
-    let .Some(idx) = idx_opt else { fail net_err("unknown operation ID") }
-    let op = s.operations[idx]
-    if op.status != .Pending { return op.status }
-
-    if op.kind == "identity" {
-        if op.value.trim().is_empty() || op.value.len() > 96u64 { fail net_err("choose display name 1-96 bytes") }
-        let _ = s.identities.insert(op.profile.clone(), op.value.clone())
-        s.operations[idx].status = .Committed
-        return .Committed
-    } else if op.kind == "score" {
-        let board_key = "${op.key}:${op.profile}"
-        let prev: i64 = match s.scores.get_view(board_key) { .Some(v) => v, .None => -9007199254740991i64 }
-        if op.num_arg > prev {
-            let _ = s.scores.insert(move board_key, op.num_arg)
-        }
-        s.operations[idx].status = .Committed
-        return .Committed
-    } else if op.kind == "save" {
-        let save_key = "${op.profile}:${op.key}"
-        let existing = s.saves.get_view(save_key)
-        match existing {
-            .Some(cur) => {
-                if cur.version != op.base_version {
-                    s.conflicts.push(ServiceConflict {
-                        id: op.operation_id.clone()
-                        profile: op.profile.clone()
-                        slot: op.key.clone()
-                        current_version: cur.version
-                        current_json: cur.data_json.clone()
-                        incoming_device: "device"
-                        incoming_json: op.value.clone()
-                        resolved: false
-                    })
-                    s.operations[idx].status = .Conflict
-                    return .Conflict
-                }
-                let _ = s.saves.insert(move save_key, ServiceSaveSlot {
-                    version: cur.version + 1u32
-                    device: "device"
-                    data_json: op.value.clone()
-                })
-            }
-            .None => {
-                if op.base_version != 0u32 { fail net_err("missing base save version") }
-                let _ = s.saves.insert(move save_key, ServiceSaveSlot {
-                    version: 1u32
-                    device: "device"
-                    data_json: op.value.clone()
-                })
-            }
-        }
-        s.operations[idx].status = .Committed
-        return .Committed
-    } else if op.kind == "resolve" {
-        for ci in 0u64..s.conflicts.len() {
-            if s.conflicts[ci].id == op.key && !s.conflicts[ci].resolved {
-                let c = s.conflicts[ci]
-                let save_key = "${c.profile}:${c.slot}"
-                let next_ver = c.current_version + 1u32
-                let next_json = if op.choice == .Incoming { c.incoming_json.clone() } else { c.current_json.clone() }
-                let _ = s.saves.insert(move save_key, ServiceSaveSlot {
-                    version: next_ver
-                    device: "resolved"
-                    data_json: move next_json
-                })
-                s.conflicts[ci].resolved = true
-                s.operations[idx].status = .Committed
-                return .Committed
-            }
-        }
-        fail net_err("unknown or already resolved conflict")
-    }
-    fail net_err("unsupported service change kind")
 }

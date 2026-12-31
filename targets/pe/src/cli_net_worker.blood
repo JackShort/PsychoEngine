@@ -96,11 +96,16 @@ priv fn cli_nw_patch_reply(reply_json: str, ready_v: std.json.Value) -> str {
     if engine.j_opt_str(ready_v, "url") is .Some(u) && !u.is_empty() {
         cli_set_member(mut rv, "url", cli_text(u))
         if engine.j_opt_str(rv, "joinCode") is .Some(jc) && !jc.is_empty() {
-            cli_set_member(mut rv, "shareUrl", cli_text("${u}?code=${jc}"))
+            // Players of a relay need the page of the game from elsewhere, and without one there is nothing to share
+            let share = engine.j_opt_str(ready_v, "share") ?? "${u}?"
+            if share.is_empty() { let _ = cli_remove_member(mut rv, "shareUrl") } else { cli_set_member(mut rv, "shareUrl", cli_text("${share}code=${jc}")) }
         }
     }
     if engine.j_opt_str(ready_v, "wsUrl") is .Some(wu) && !wu.is_empty() {
         cli_set_member(mut rv, "wsUrl", cli_text(wu))
+    }
+    if ready_v.get_view("expiresAt") is .Some(at) && !(at is .Null) {
+        cli_set_member(mut rv, "expiresAt", at.to_owned())
     }
     if ready_v.get_view("datagram") is .Some(dgv) && !(dgv is .Null) {
         cli_set_member(mut rv, "datagram", dgv.to_owned())
@@ -115,7 +120,7 @@ fn cli_nw_spawn_worker(
     reply_json: str,
     svc: engine.EngineService,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.net_tls.NetTlsRaw } {
     let pv = match engine.parse_json_obj(payload_json) { .Ok(v) => move v, .Err(_) => std.json.object().finish() }
     let rv = match engine.parse_json_obj(reply_json) { .Ok(v) => move v, .Err(_) => std.json.object().finish() }
 
@@ -188,6 +193,15 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     jb.push_str(lst_id)
     jb.push_raw(",\"bind\":")
     jb.push_str(bind_str)
+    // The rest of what the caller chose about how players reach the game
+    for name in ["transport", "publicUrl", "allowOrigins", "relay", "relayToken", "minReady", "autoStartTicks", "datagramLoss"] {
+        if engine.j_field_json(pv, name) is .Some(value) && value != "null" {
+            jb.push_raw(",${std.json.encode(name)}:")
+            jb.push_raw(value)
+        }
+    }
+    jb.push_raw(",\"maxSpectators\":")
+    jb.push_u64(engine.j_opt_u64(rv, "maxSpectators", 0u64)?)
     jb.push_raw(",\"ttlSeconds\":")
     jb.push_u64(ttl_secs)
     jb.push_raw(",\"datagram\":")
@@ -282,49 +296,6 @@ const NET_POLL_LISTENER: u64 = 1u64
 const NET_POLL_SIGNAL: u64   = 2u64
 const NET_POLL_CLIENT_BASE: u64 = 100u64
 
-/// Validates audited OpenSSL/BoringSSL TLS or mTLS PEM certificate/key/CA files via `pe.ffi.net_tls.NetTlsRaw`.
-pub fn verify_net_tls_pem_files(
-    cert_path: str,
-    key_path: str,
-    ca_path: Option<str>,
-    require_client_auth: bool,
-) -> Result<u32, engine.EngineFault> needs { std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
-    let cert_pem = std.sys.Fs.read(cert_path) catch {
-        _ => return .Err(engine.EngineFault.new("tls_error", "failed to read TLS cert '${cert_path}'"))
-    }
-    let key_pem = std.sys.Fs.read(key_path) catch {
-        _ => return .Err(engine.EngineFault.new("tls_error", "failed to read TLS key '${key_path}'"))
-    }
-    let ca_pem: Vec<u8> = match ca_path {
-        .Some(cp) => std.sys.Fs.read(cp) catch {
-            _ => return .Err(engine.EngineFault.new("tls_error", "failed to read TLS CA '${cp}'"))
-        }
-        .None => Vec.new<u8>()
-    }
-    let caps = pe.ffi.net_tls.PeNetCaps {
-        tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
-        tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
-    }
-    pe.ffi.net_tls.NetTlsRaw.caps(mut caps)
-    if caps.tls_backend == pe.ffi.net_tls.TLS_BACKEND_NONE {
-        return .Err(engine.EngineFault.new("tls_unavailable", "OpenSSL/BoringSSL TLS backend is unavailable"))
-    }
-    let cfg = pe.ffi.net_tls.tls_server_config(require_client_auth, pe.ffi.net_tls.TLS_VER_1_3)
-    let empty_alpn: [u8; 0] = []
-    let ctx = pe.ffi.net_tls.NetTlsRaw.tls_ctx_new_pem(
-        cfg,
-        cert_pem.view_of(),
-        key_pem.view_of(),
-        ca_pem.view_of(),
-        empty_alpn,
-    )
-    if ctx == 0u64 {
-        return .Err(engine.EngineFault.new("tls_error", "OpenSSL rejected TLS cert/key/CA PEM configuration"))
-    }
-    pe.ffi.net_tls.NetTlsRaw.tls_ctx_free(ctx)
-    .Ok(caps.tls_backend)
-}
-
 /// Every value of a flag that may be given more than once.
 fn extract_flag_values(args: [str], flag: str) -> Vec<str> {
     let out = Vec.new<str>()
@@ -382,57 +353,6 @@ fn net_bytes_consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
     let tail = std.bytes.Bytes.with_capacity(rem)
     tail.push_bytes(buf.view_of()[n..buf.len()])
     buf = move tail
-}
-
-priv fn net_update_interest(mut poller: std.sys.Poller, fd_raw: i32, token: u64, has_tx: bool, closed: bool) needs { std.sys.Poll } {
-    if closed || fd_raw < 0i32 { return }
-    let interest = if has_tx {
-        std.sys.Interest.of(.Readable).with(.Writable)
-    } else {
-        std.sys.Interest.of(.Readable)
-    }
-    let _ = try std.sys.Poll.modify(mut poller, fd_raw, std.sys.Token { raw: token }, interest)
-}
-
-fn net_flush_raw_tx(
-    mut poller: std.sys.Poller,
-    mut fd_raw: i32,
-    token: u64,
-    mut tx: std.bytes.Bytes,
-    mut tx_off: u64,
-    close_after_tx: bool,
-    mut closed: bool,
-) needs { std.sys.Poll, std.sys.Net } {
-    while !closed && tx_off < tx.len() {
-        match raw_fd_send_from(fd_raw, tx, tx_off) {
-            .Ok(n) => {
-                if n == 0u64 { break }
-                tx_off += n
-            }
-            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
-            .Err(_) => {
-                let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
-                raw_fd_close_quiet(fd_raw)
-                fd_raw = -1i32
-                closed = true
-                return
-            }
-        }
-    }
-    if !closed && tx_off >= tx.len() {
-        tx.clear()
-        tx_off = 0u64
-        if close_after_tx {
-            let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
-            raw_fd_close_quiet(fd_raw)
-            fd_raw = -1i32
-            closed = true
-        } else {
-            net_update_interest(mut poller, fd_raw, token, false, closed)
-        }
-    } else if !closed {
-        net_update_interest(mut poller, fd_raw, token, true, closed)
-    }
 }
 
 fn net_open_poller(listener_raw: i32, stop_sig_fd: Option<std.os.BorrowedFd>) -> Result<std.sys.Poller, engine.EngineFault> needs { std.sys.Poll } {
@@ -546,17 +466,6 @@ fn host_bounded(opts: std.json.Value, name: str, fallback: u64, lo: u64, hi: u64
     let n = engine.j_opt_u64(opts, name, fallback)?
     if n < lo || n > hi { return .Err(engine.EngineFault.new("invalid_request", "room ${name} must be ${lo} to ${hi}")) }
     .Ok(n)
-}
-
-struct MeshTcpClient {
-    token: u64
-    fd_raw: i32
-    authed: bool
-    rx: std.bytes.Bytes
-    tx: std.bytes.Bytes
-    tx_off: u64
-    close_after_tx: bool
-    closed: bool
 }
 
 fn mesh_check_token(expected: str, given: str) -> bool {

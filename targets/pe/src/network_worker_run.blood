@@ -5,11 +5,11 @@ priv fn run_network_worker_core(
     args: [str],
     stop_sig_fd: Option<std.os.BorrowedFd>,
     compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
-    open_quic: || -> Option<pe.ffi.net_tls.QuicEndpoint>,
-    pump_quic: |pe.ffi.net_tls.QuicEndpoint, mut pe_network.RoomHostRuntime, mut Vec<u64>, u64| -> (),
+    open_quic: |pe.ffi.net_tls.PeNetAddr| -> Option<pe.ffi.net_tls.QuicEndpoint>,
+    pump_quic: |pe.ffi.net_tls.QuicEndpoint, mut pe_network.RoomHostRuntime, mut pe_network.RoomDatagrams, u64| -> (),
     close_quic: |mut pe.ffi.net_tls.QuicEndpoint| -> (),
 ) -> u8
-needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe_script.ScriptDlRaw } {
+needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw, pe_script.ScriptDlRaw } {
     if args.len() == 0u64 { return 2u8 }
     let .Ok(listener_key) = new_random_hex() else { return 1u8 }
     let worker_dir = args[0u64]
@@ -21,7 +21,12 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
     let state_dir = engine.j_opt_str(sv, "stateDir") ?? worker_dir.clone()
     let initial_net_id = engine.j_opt_str(sv, "network") ?? "net_room"
     let lst_id = engine.j_opt_str(sv, "listener") ?? "lst_${initial_net_id}"
-    let bind_str = engine.j_opt_str(sv, "bind") ?? "127.0.0.1:0"
+    let transport = engine.j_opt_str(sv, "transport") ?? "ws"
+    // Players of a relay do not connect here
+    let bind_str = if transport == "relay" { "127.0.0.1:0" } else { engine.j_opt_str(sv, "bind") ?? "127.0.0.1:0" }
+    let public_url = net_trim_trailing_slash(engine.j_opt_str(sv, "publicUrl") ?? "")
+    let auto_ticks = nw_number(sv, "autoStartTicks", 0u64).to_u32()
+    let auto_started = false
     let ttl_secs = match engine.j_opt_u64(sv, "ttlSeconds", 120u64) { .Ok(n) => n, .Err(_) => 120u64 }
     let want_dg = engine.j_opt_bool(sv, "datagram", false)
     let want_lobby = engine.j_opt_bool(sv, "lobby", false)
@@ -53,6 +58,20 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         }
     }
     rt.game_module = media.files.get_view("scripts/game.wasm") is .Some(_)
+    rt.lobby.min_ready = nw_number(sv, "minReady", rt.lobby.min_ready)
+    rt.lobby.max_spectators = nw_number(sv, "maxSpectators", 0u64)
+    rt.auto_start_ticks = auto_ticks
+
+    let relays = Vec.new<NwRelay>()
+    if transport == "relay" {
+        match NwRelay.open(engine.j_opt_str(sv, "relay") ?? "", engine.j_opt_str(sv, "relayToken") ?? "", ttl_secs, want_lobby, rt.lobby.max_spectators > 0u64) {
+            .Ok(relay) => { if relay.ttl_seconds < ttl_secs { ttl_secs = relay.ttl_seconds }; relays.push(move relay) }
+            .Err(why) => {
+                let _ = nw_write_atomic("${worker_dir}/ready.json", "{\"ready\":false,\"message\":${std.json.encode(why)}}")
+                return 1u8
+            }
+        }
+    }
 
     let (ws_listener_raw, ws_port) = match nw_bind_tcp_raw(bind_str) {
         .Ok(pair) => pair
@@ -78,31 +97,44 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         }
     }
 
+    let base = nw_base_address(public_url, bind_str, ws_port)
+    let dg_host = nw_host_of(base)
+    let bind_host = nw_host_of(bind_str)
     let dg_port: u16 = 0u16
     let worker_quic_port: u16 = 0u16
     let worker_quic_cert: str = ""
     let dg_json_opt: Option<str> = .None
     let worker_quic_ep: Option<pe.ffi.net_tls.QuicEndpoint> = .None
-    let worker_quic_conns = Vec.new<u64>()
+    let loss = nw_number(sv, "datagramLoss", 0u64).to_u32()
+    let datagrams = pe_network.RoomDatagrams.new(loss)
     if want_dg {
-        if open_quic() is .Some(qep) {
+        // The number of the TCP port, if it is free, so that one rule in a firewall names both
+        // and on the address of the TCP port: `localhost` is 127.0.0.1 there
+        let plain_host = if bind_host == "localhost" { "127.0.0.1" } else { bind_host.replace("[", "").replace("]", "") }
+        let opened: Option<pe.ffi.net_tls.QuicEndpoint> = .None
+        for wish in [ws_port, 0u16] {
+            let places = pe.ffi.net_tls.host_addrs(plain_host, wish)
+            if opened is .None && !places.is_empty() { opened = open_quic(places[0u64]) }
+        }
+        if move opened is .Some(qep) {
             worker_quic_port = qep.local_port
             worker_quic_cert = qep.cert_sha256_b64.clone()
             worker_quic_ep = .Some(move qep)
         }
     }
     let udp_peer: Option<pe_network.OsUdpDatagramPeer> = if want_dg {
-        match try pe_network.OsUdpDatagramPeer.bind(std.sys.SocketAddr.localhost(0u16), 0u32) {
+        let wish = if worker_quic_port == ws_port { 0u16 } else { ws_port }
+        match nw_bind_datagrams(bind_host, wish, loss) {
             .Ok(up) => {
                 dg_port = up.local_port
                 let wt_port = if worker_quic_port > 0u16 { worker_quic_port } else { dg_port }
-                let durl = "https://127.0.0.1:${wt_port}/${initial_net_id}/wt"
+                let durl = "https://${dg_host}:${wt_port}/${initial_net_id}/wt"
                 let cert_h = if !worker_quic_cert.is_empty() {
                     worker_quic_cert.clone()
                 } else {
                     pe_network.cert_hash_base64("cert:${lst_id}:${wt_port}")
                 }
-                let proto = if worker_quic_port > 0u16 { "quic-wt-rfc9221" } else { "udp-d1" }
+                let proto = if worker_quic_port > 0u16 { "pe-datagram" } else { "udp-d1" }
                 dg_json_opt = .Some("{\"url\":\"${durl}\",\"port\":${wt_port},\"udpFallbackPort\":${dg_port},\"protocol\":\"${proto}\",\"certificateHashes\":[\"${cert_h}\"],\"maxFrameBytes\":${pe_network.DATAGRAM_MAX_FRAME}}")
                 .Some(move up)
             }
@@ -138,12 +170,26 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         let _ = try std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: NW_TOK_SIGNAL }, std.sys.Interest.of(.Readable))
     }
 
-    let live_url = "http://127.0.0.1:${ws_port}/${initial_net_id}/"
-    let live_ws = "ws://127.0.0.1:${ws_port}/${initial_net_id}/ws"
-    let transport_json = match dg_json_opt {
+    let lines = transport == "tcp-json"
+    let live_url = if lines { "tcp://${dg_host}:${ws_port}" } else { "${base}/${initial_net_id}/" }
+    let live_ws = if lines || transport == "http" { "" } else { "${net_http_to_ws_url(base)}/${initial_net_id}/ws" }
+    // Where a player opens the game. A relay has no pages, so there it is the page of the game elsewhere.
+    let share = "${live_url}?"
+    if !relays.is_empty() {
+        live_url = relays[0u64].url.clone()
+        live_ws = relays[0u64].ws_url.clone()
+        share = if public_url.is_empty() { "" } else { "${public_url}/?ws=${live_ws}&" }
+        let _ = try std.sys.Poll.register(mut poller, relays[0u64].ws.sock.raw, std.sys.Token { raw: NW_TOK_RELAY }, std.sys.Interest.of(.Readable))
+    }
+    let transport_json = if transport == "http" {
+        "{\"transport\":\"http\",\"push\":false,\"lobby\":${want_lobby},\"network\":\"${initial_net_id}\"}"
+    } else { match dg_json_opt {
         .Some(dg) => "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"wsUrl\":\"${live_ws}\",\"push\":true,\"binaryDelta\":true,\"lobby\":${want_lobby},\"network\":\"${initial_net_id}\",\"datagram\":${dg}}"
         .None => "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"wsUrl\":\"${live_ws}\",\"push\":true,\"binaryDelta\":true,\"lobby\":${want_lobby},\"network\":\"${initial_net_id}\"}"
-    }
+    } }
+
+    let door = NwDoor { transport_json, allow_origins: engine.j_opt_str_list(sv, "allowOrigins"), lines, sockets: transport != "http" }
+    if !public_url.is_empty() { door.allow_origins.push(pe_network.origin_of(public_url)) }
 
     let games = Vec.new<NetworkGame>()
     if !is_standby {
@@ -177,6 +223,10 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
     rjb.push_str(live_url)
     rjb.push_raw(",\"wsUrl\":")
     rjb.push_str(live_ws)
+    rjb.push_raw(",\"share\":")
+    rjb.push_str(share)
+    rjb.push_raw(",\"expiresAt\":")
+    rjb.push_u64(ttl_secs)
     rjb.push_raw(",\"port\":")
     rjb.push_u64(ws_port.to_u64())
     rjb.push_raw(",\"ctrlPort\":")
@@ -200,7 +250,7 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
     let deadline_ns = now0_ns + ttl_secs * 1_000_000_000u64
 
     // Standby follower state
-    let standby_ws: Option<pe_network.WsClient> = .None
+    let primary = Vec.new<NetWs>()
     let ever_heard = false
     let last_heard_ns = now0_ns
     let next_standby_poll_ns = now0_ns
@@ -213,6 +263,7 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         let now_sec = now_ns / 1_000_000_000u64
         if now_ns >= deadline_ns { break }
 
+        if !is_standby { rt.run_until = if clock.playing { clock.target_tick } else { 0u32 } }
         let wait_ms: u64 = if clock.playing && !is_standby { 2u64 } else if is_standby { 20u64 } else { 25u64 }
         events.clear()
         let nev = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1_000_000u64)) catch { _ => 0u64 }
@@ -244,7 +295,7 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
                                     rx: std.bytes.Bytes.with_capacity(4096u64)
                                     tx: std.bytes.Bytes.with_capacity(4096u64)
                                     tx_off: 0u64
-                                    close_after_tx: true
+                                    close_after_tx: false
                                     closed: false
                                     parser: pe_network.WsFrameParser.new(pe_network.MAX_WS_CLIENT_FRAME, true)
                                 })
@@ -304,7 +355,7 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
                     if ws_conns[ci].closed { continue }
                 }
                 if ev.readable {
-                    nw_read_player(mut poller, mut ws_conns, ci, mut rt, games.view_of(), media, transport_json, is_standby, now_sec)
+                    nw_read_player(mut poller, mut ws_conns, ci, mut rt, games.view_of(), media, door, is_standby, now_sec)
                 }
                 continue
             }
@@ -330,10 +381,20 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
             }
         }
 
+        if !relays.is_empty() {
+            nw_read_relay(mut poller, mut relays[0u64], mut ws_conns, mut next_tok, mut rt, games.view_of(), media, is_standby, now_sec)
+        }
+
+        // Everybody is ready, so the game runs for the time that the host has allowed
+        if auto_ticks > 0u32 && !auto_started && !is_standby && rt.lobby.auto_started {
+            auto_started = true
+            if !clock.playing { clock.start(rt, auto_ticks) }
+        }
+
         // Pump optional RFC 9221 QUIC/WebTransport endpoint
         worker_quic_ep = match move worker_quic_ep {
             .Some(qep) => {
-                pump_quic(qep, mut rt, mut worker_quic_conns, now_sec)
+                pump_quic(qep, mut rt, mut datagrams, now_sec)
                 .Some(move qep)
             }
             .None => .None
@@ -342,13 +403,7 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         // Pump optional UDP 0xD1 fallback datagrams
         udp_peer = match move udp_peer {
             .Some(up) => {
-                for _ in 0u64..8u64 {
-                    let .Some((from_addr, frame)) = up.try_recv_frame() else { break }
-                    if dispatch_host_datagram_payload(mut rt, rt.network_id, "udp-d1", frame.view_of(), now_sec) is .Some(rep) {
-                        let rb: [u8] = rep
-                        let _ = up.send_frame(from_addr, rb)
-                    }
-                }
+                let _ = answer_udp_port(mut up, mut rt, mut datagrams, 8u64, now_sec)
                 .Some(move up)
             }
             .None => .None
@@ -359,82 +414,45 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         if is_standby && !stop && after_ns >= next_standby_poll_ns {
             next_standby_poll_ns = after_ns + 150_000_000u64
             let polled_ok = false
-            standby_ws = match move standby_ws {
-                .Some(c) => .Some(move c)
-                .None => {
-                    if !following_url.is_empty() {
-                        match try pe_network.WsClient.connect(following_url, [], 400u64) {
-                            .Ok(c) => .Some(move c)
-                            .Err(_) => .None
-                        }
-                    } else {
-                        .None
-                    }
-                }
+            if primary.is_empty() && !following_url.is_empty() {
+                if NetWs.open(following_url, 4u64 * 1024u64 * 1024u64, 1500u64) is .Ok(ws) { primary.push(move ws) }
             }
-            standby_ws = match move standby_ws {
-                .Some(c) => {
-                    let rid = standby_req_id
-                    standby_req_id += 1u32
-                    let dg_field = match dg_json_opt { .Some(dg) => ",\"datagram\":${dg}", .None => "" }
-                    // A client can redirect immediately after seeing the roster.
-                    // Publish the successor only after receiving a complete snapshot.
-                    let offer = if ever_heard {
-                        "{\"op\":\"standby\",\"url\":${std.json.encode(live_url)},\"wsUrl\":${std.json.encode(live_ws)}${dg_field}}"
-                    } else { "{\"op\":\"standby.pull\"}" }
-                    let req_txt = "{\"type\":\"req\",\"id\":${rid},\"invitation\":${std.json.encode(standby_token)},\"message\":${offer}}"
-                    if (try c.send_text(req_txt)).is_ok() {
-                        let got_reply = false
-                        let drop_conn = false
-                        for _ in 0u64..8u64 {
-                            match try c.recv_frame(200u64) {
-                                .Ok(.Some(fr)) => {
-                                    if fr.opcode == .Ping {
-                                        let _ = try c.send_pong(fr.payload.view_of())
-                                    } else if fr.opcode == .Close {
-                                        drop_conn = true
-                                        break
-                                    } else if fr.opcode == .Text {
-                                        let rtxt = std.text.from_utf8_lossy(fr.payload.view_of())
-                                        if engine.parse_json_obj(rtxt) is .Ok(rv) {
-                                            if (engine.j_opt_str(rv, "type") ?? "") == "res" {
-                                                let st = match engine.j_opt_u64(rv, "status", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
-                                                if st == 200u64 {
-                                                    if engine.j_field_json(rv, "body") is .Some(bjson) {
-                                                        last_snapshot_json = bjson
-                                                        ever_heard = true
-                                                        last_heard_ns = std.sys.Clock.now()
-                                                        polled_ok = true
-                                                    }
-                                                }
-                                                got_reply = true
-                                                break
-                                            }
-                                        }
-                                    }
-                                }
-                                .Ok(.None) => break
-                                .Err(_) => { drop_conn = true; break }
-                            }
+            if !primary.is_empty() {
+                let rid = standby_req_id
+                standby_req_id += 1u32
+                let dg_field = match dg_json_opt { .Some(dg) => ",\"datagram\":${dg}", .None => "" }
+                // A client can redirect immediately after seeing the roster.
+                // Publish the successor only after receiving a complete snapshot.
+                let offer = if ever_heard {
+                    "{\"op\":\"standby\",\"url\":${std.json.encode(live_url)},\"wsUrl\":${std.json.encode(live_ws)}${dg_field}}"
+                } else { "{\"op\":\"standby.pull\"}" }
+                let req_txt = "{\"type\":\"req\",\"id\":${rid},\"invitation\":${std.json.encode(standby_token)},\"message\":${offer}}"
+                let got_reply = false
+                if primary[0u64].say(req_txt, 1500u64) {
+                    for _ in 0u64..8u64 {
+                        let .Some(rtxt) = primary[0u64].hear(400u64) else { break }
+                        let .Ok(rv) = engine.parse_json_obj(rtxt) else { continue }
+                        if engine.j_opt_str(rv, "type") != .Some("res") { continue }
+                        got_reply = true
+                        if nw_number(rv, "status", 0u64) == 200u64 && engine.j_field_json(rv, "body") is .Some(bjson) {
+                            last_snapshot_json = bjson
+                            ever_heard = true
+                            last_heard_ns = std.sys.Clock.now()
+                            polled_ok = true
                         }
-                        if drop_conn || !got_reply {
-                            c.close()
-                            .None
-                        } else {
-                            .Some(move c)
-                        }
-                    } else {
-                        c.close()
-                        .None
+                        break
                     }
                 }
-                .None => .None
+                if !got_reply {
+                    primary[0u64].close()
+                    primary.clear()
+                }
             }
             if !polled_ok && ever_heard && (std.sys.Clock.now() - last_heard_ns) >= takeover_secs * 1_000_000_000u64 {
                 match try pe_network.RoomHostRuntime.promote_from_standby_reply(last_snapshot_json, listener_key) {
                     .Ok(promoted_rt) => {
-                        match move standby_ws { .Some(c) => c.close(), .None => () }
-                        standby_ws = .None
+                        for i in 0u64..primary.len() { primary[i].close() }
+                        primary.clear()
                         match NetworkGame.open(project, mut promoted_rt.room, compile) {
                             .Ok(game) => games.push(move game)
                             .Err(why) => {
@@ -456,6 +474,11 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
                         promoted_rt.game_module = media.files.get_view("scripts/game.wasm") is .Some(_)
                         rt = move promoted_rt
                         is_standby = false
+                        auto_ticks = rt.auto_start_ticks
+                        // The old host may have ended after the last player was ready, but before its clock ran
+                        auto_started = rt.lobby.auto_started && (rt.run_until > 0u32 || rt.room.tick() > 0u32)
+                        if rt.lobby.enabled { door.transport_json = door.transport_json.replace("\"lobby\":false", "\"lobby\":true") }
+                        if rt.run_until > rt.room.tick() { clock.start(rt, rt.run_until - rt.room.tick()) }
                         reg_paths.push(nw_register_by_net(state_dir, rt.network_id, lst_id, ctrl_port, ws_port, worker_dir))
                     }
                     .Err(failure) => {
@@ -470,11 +493,18 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         if !is_standby && clock.playing && !stop {
             nw_step_due(mut poller, mut ws_conns, mut rt, mut games, mut clock)
         }
+        if !relays.is_empty() {
+            relays[0u64].send_waiting(mut poller, mut ws_conns)
+            // Its players are gone, and a new room there would have another address
+            if relays[0u64].closed { stop = true }
+        }
+        ws_conns.retain(|c| !c.closed)
+        ctrl_conns.retain(|c| !c.closed)
     }
 
     // Graceful shutdown: close all sockets, script session, and registry files
     for ci in 0u64..ws_conns.len() {
-        if !ws_conns[ci].closed && ws_conns[ci].upgraded {
+        if !ws_conns[ci].closed && ws_conns[ci].upgraded && ws_conns[ci].cid == 0u32 {
             nw_queue_ws_close(mut ws_conns[ci].tx, 1001u16)
             ws_conns[ci].close_after_tx = true
             nw_flush_tx(
@@ -497,7 +527,8 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         close_quic(mut q_own)
     }
     match move udp_peer { .Some(up) => up.close(), .None => () }
-    match move standby_ws { .Some(c) => c.close(), .None => () }
+    for i in 0u64..primary.len() { primary[i].close() }
+    for i in 0u64..relays.len() { relays[i].ws.close() }
     for i in 0u64..games.len() { games[i].close() }
     for ri in 0u64..reg_paths.len() {
         let _ = try std.sys.Fs.remove(reg_paths[ri])
