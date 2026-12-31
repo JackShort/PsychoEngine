@@ -52,6 +52,12 @@ priv fn across_both(u: pe_math.DVec3, v: pe_math.DVec3) -> Option<pe_math.DVec3>
     .Some(dvec3_over(n, std.f64.sqrt(d)))
 }
 
+/// Both far corners on one side of the plane through an edge, or so near to it that only the exact
+/// test can tell.
+@deterministic
+@inline(always)
+priv fn may_end(x: f64, y: f64, slack: f64) -> bool { x <= slack && y <= slack }
+
 /// Looks for a better direction among the normals of one solid. True if it found one that is
 /// `enough`, and the search is over.
 @deterministic
@@ -76,23 +82,50 @@ priv fn Corners.try_faces(
 
 /// Contacts prefer a face where an edge is nearly as good, so that they stay the same from tick to
 /// tick. A check of parts needs the true distance, that is `exact`. The search ends at the first
-/// direction with more than `enough` room.
+/// direction with more than `enough` room. So it does at more than `beyond`, for a caller that has no
+/// use for solids so far apart. Unlike `enough` that changes nothing about nearer ones.
 @deterministic
-priv fn farthest_apart(a: Corners, af: Facets, b: Corners, bf: Facets, exact: bool, enough: Option<f64>) -> HullAxis {
+priv fn farthest_apart(a: Corners, af: Facets, b: Corners, bf: Facets, exact: bool, enough: Option<f64>, beyond: Option<f64> = .None) -> HullAxis {
     let best = HullAxis { n: pe_math.DVec3.zero(), gap: -1.0e308, face: 0u64, second: false, edges: .None }
-    if a.try_faces(af, b, false, exact, enough, mut best) { return best }
-    if b.try_faces(bf, a, true, exact, enough, mut best) { return best }
+    let stop = if enough is .Some(_) { enough } else { beyond }
+    if a.try_faces(af, b, false, exact, stop, mut best) { return best }
+    if b.try_faces(bf, a, true, exact, stop, mut best) { return best }
     if best.gap > (enough ?? 0.01) { return best }
 
     let tie = if exact { 0.0 } else { 1.0e-9 }
     let by_face = best.gap
     let least = FACE_SHARE * by_face + FACE_LEAD
+    // Nearly every pair of edges is one where a solid goes on beyond its edge. That shows without the
+    // length of the direction across both, from products that are the same for a whole row of pairs.
+    // They may be off by the rounding of solids up to 100 km, and what is left gets the exact test.
+    let longest = 0.0
+    for v in bf.edges {
+        longest = pe_math.f64_max(longest, b.points[v.b.to_u64()].sub(b.points[v.a.to_u64()]).length_squared())
+    }
+    longest = std.f64.sqrt(longest)
+    let ap = a.points.view_of()
+    let bp = b.points.view_of()
     for i in 0u64..af.edges.len() {
         let u = af.edges[i]
-        let along = a.points[u.b.to_u64()].sub(a.points[u.a.to_u64()])
+        let from_a = ap[u.a.to_u64()]
+        let along = ap[u.b.to_u64()].sub(from_a)
+        let left = ap[u.across[0u64].to_u64()].sub(from_a).cross(along)
+        let right = ap[u.across[1u64].to_u64()].sub(from_a).cross(along)
+        let slack = 4.0 * PHYS_EPS * along.length() * longest
         for j in 0u64..bf.edges.len() {
             let v = bf.edges[j]
-            let .Some(axis) = across_both(along, b.points[v.b.to_u64()].sub(b.points[v.a.to_u64()])) else { continue }
+            let from_b = bp[v.a.to_u64()]
+            let beside = bp[v.b.to_u64()].sub(from_b)
+            let x = left.dot(beside)
+            let y = right.dot(beside)
+            let ahead = may_end(-x, -y, slack)
+            let behind = may_end(x, y, slack)
+            if !ahead && !behind { continue }
+            let n = along.cross(beside)
+            let p = bp[v.across[0u64].to_u64()].sub(from_b).dot(n)
+            let q = bp[v.across[1u64].to_u64()].sub(from_b).dot(n)
+            if !(ahead && may_end(p, q, slack)) && !(behind && may_end(-p, -q, slack)) { continue }
+            let .Some(axis) = across_both(along, beside) else { continue }
             for side in 0u64..2u64 {
                 let n = if side == 0u64 { axis } else { axis.neg() }
                 // Both solids have to end at their edge, one to each side
@@ -104,7 +137,7 @@ priv fn farthest_apart(a: Corners, af: Facets, b: Corners, bf: Facets, exact: bo
                     best.gap = real
                     best.n = n
                     best.edges = .Some([u, v])
-                    if enough is .Some(limit) { if real > limit { return best } }
+                    if stop is .Some(limit) { if real > limit { return best } }
                 }
             }
         }
@@ -187,10 +220,10 @@ priv fn cut_to_face(r: Corners, rf: Facets, face: u64, s: Corners, sf: Facets, n
 /// that are farther apart have none.
 @deterministic
 priv fn solids_meet(
-    a: Corners, af: Facets, b: Corners, bf: Facets, margin: Option<f64>, mut found: Vec<Contact>,
+    a: Corners, af: Facets, b: Corners, bf: Facets, margin: Option<f64>, mut found: Vec<Contact>, beyond: Option<f64> = .None,
 ) -> Contact {
     let enough: Option<f64> = match margin { .Some(m) => .Some(pe_math.f64_max(m, CAST_EPS)), .None => .None }
-    let axis = farthest_apart(a, af, b, bf, false, enough)
+    let axis = farthest_apart(a, af, b, bf, false, enough, beyond)
     let c = Contact { p: pe_math.DVec3.zero(), n: axis.n, gap: axis.gap }
     let far = match margin { .Some(m) => axis.gap > m, .None => true }
     if axis.gap > CAST_EPS && far { return c }
@@ -549,11 +582,12 @@ priv fn piece_contacts(
     out
 }
 
-/// Narrow-phase separation between any two non-mesh shapes / compound parts (for CCD casts).
+/// Narrow-phase separation between any two non-mesh shapes / compound parts (for CCD casts). Of two that
+/// are more than `beyond` apart, it may tell a smaller distance that is still more than that.
 @deterministic
 fn piece_separation(
     shape_a: Shape, built_a: Built, piece_a: u64, pa: pe_math.DVec3, qa: pe_math.DQuat,
-    shape_b: Shape, built_b: Built, piece_b: u64, pb: pe_math.DVec3, qb: pe_math.DQuat,
+    shape_b: Shape, built_b: Built, piece_b: u64, pb: pe_math.DVec3, qb: pe_math.DQuat, beyond: Option<f64> = .None,
 ) -> Contact {
     match (built_a, built_b) {
         (.Hulls { set: sa }, .Hulls { set: sb }) => {
@@ -564,7 +598,7 @@ fn piece_separation(
             solids_meet(
                 sa.hulls[piece_a].corners.placed(pa, qa), sa.hulls[piece_a].facets,
                 sb.hulls[piece_b].corners.placed(pb, qb), sb.hulls[piece_b].facets,
-                .None, mut dummy,
+                .None, mut dummy, beyond,
             )
         }
         (.Hulls { set: sa }, _) => {

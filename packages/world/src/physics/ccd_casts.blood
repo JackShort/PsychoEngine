@@ -341,8 +341,12 @@ priv fn cast_moving_convex(
         && (piece_is_faceted(ba, pa_idx) || (tri is .None && piece_is_faceted(bb, pb_idx)))
         && !shape_is_curved(sa) && !shape_is_curved(sb)
     let iterations = if rotating_solid { 128u64 } else { 48u64 }
+    let closing = relative.length() + spin_a + spin_b
     for iter in 0u64..iterations {
         if fraction > limit { return .None }
+        // No direction closes faster than that. What is farther apart does not meet in the time left, and
+        // the first direction that shows it will do. A little more keeps the end of the time itself.
+        let beyond = 1.01 * CAST_EPS + closing * (limit - fraction + 1.0e-6)
         let (pat, qat) = a.at(fraction)
         let c = match tri {
             .Some(verts) => piece_vs_tri_separation(sa, ba, pa_idx, pat, qat, verts)
@@ -350,14 +354,15 @@ priv fn cast_moving_convex(
                 let (pbt, qbt) = b.at(fraction)
                 let candidate = if iter == 0u64 && (ba is .Hulls { .. } || bb is .Hulls { .. }) {
                     // Any one support plane closes by at most this much.
-                    let reach = (relative.length() + spin_a + spin_b) * limit
+                    let reach = closing * limit
                     let .Some(start) = first_piece_separation(
-                        sa, ba, pa_idx, pat, qat, sb, bb, pb_idx, pbt, qbt, reach,
+                        sa, ba, pa_idx, pat, qat, sb, bb, pb_idx, pbt, qbt, reach, beyond,
                     ) else { return .None }
                     start
                 } else {
-                    piece_separation(sa, ba, pa_idx, pat, qat, sb, bb, pb_idx, pbt, qbt)
+                    piece_separation(sa, ba, pa_idx, pat, qat, sb, bb, pb_idx, pbt, qbt, .Some(beyond))
                 }
+                if candidate.gap > beyond { return .None }
                 // Restrict the extra test to rotating curved pieces.
                 // For grazing sweeps the normal may improve as we advance.
                 if (spin_a > 0.0 || spin_b > 0.0) && (iter == 0u64 || iter % 8u64 == 3u64)
@@ -653,7 +658,9 @@ priv fn cast_piece_pairs(
         for j in 0u64..nb {
             if !ab.intersects(b_boxes[j]) { continue }
             let same = solved is .Some(f) && (!parts_a || f.part_a == i.to_u32()) && (!parts_b || f.part == j.to_u32())
-            if cast_moving_one(sa, ba, i, a, sb, bb, j, b, same, limit, protective) is .Some(h) {
+            // Only an earlier hit counts from here on.
+            let within = match best { .Some(b) => pe_math.f64_min(limit, b.fraction), .None => limit }
+            if cast_moving_one(sa, ba, i, a, sb, bb, j, b, same, within, protective) is .Some(h) {
                 let hit = h
                 if parts_b { hit.feature.part = j.to_u32() }
                 if parts_a { hit.feature.part_a = i.to_u32() }
