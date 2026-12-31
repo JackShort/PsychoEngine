@@ -334,3 +334,72 @@ test "compact seat controls take a full room, in the order of the seats, and sha
     assert c.seat_axis(1023u32, "moveX") == 0.25f32 && c.seat_axis(5u32, "fire") == 0.0f32
     assert c.previous_seats.len() == 1024u64 && c.script_rows(0u32).len() >= 3u64 * 1024u64
 }
+
+test "w12c8_enhanced_input_raw_keys_work_standalone_without_legacy_play_controls" {
+    let game = r##"{
+        "schema": 1,
+        "id": "raw-ei-standalone",
+        "name": "Raw EI Standalone",
+        "scene": "main",
+        "seed": 1,
+        "tickLimit": 60,
+        "rules": "",
+        "environment": {},
+        "terrain": { "form": "flat" },
+        "inputContexts": [
+            {
+                "id": "standalone_play",
+                "priority": 0,
+                "autoEnable": true,
+                "actions": [
+                    { "name": "Move", "valueKind": "axis2d" },
+                    { "name": "Jump", "valueKind": "digital", "triggers": ["pressed"] },
+                    { "name": "Fire", "valueKind": "digital", "triggers": ["pressed"] }
+                ],
+                "mappings": [
+                    { "action": "Move", "source": "KeyW", "modifiers": ["swizzleYXZ"] },
+                    { "action": "Move", "source": "KeyS", "modifiers": ["swizzleYXZ", "negate"] },
+                    { "action": "Move", "source": "KeyD" },
+                    { "action": "Move", "source": "KeyA", "modifiers": ["negate"] },
+                    { "action": "Jump", "source": "Space" },
+                    { "action": "Fire", "source": "Mouse0" }
+                ]
+            }
+        ]
+    }"##
+    let scene = r##"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let Reading { project, issues } = read_project_playable(texts)
+    assert issues.is_empty()
+
+    // 1. `resolve_project_controls` synthesizes raw key/mouse bindings from standalone `inputContexts`
+    //    even though `game.play.controls` was NEVER declared!
+    let .Ok(plan) = resolve_project_controls(project, "{}") else { assert false; return }
+    let pi = PlayerInput.new(move plan)
+    pi.key_down("KeyW", Modifiers.none())
+    pi.key_down("Space", Modifiers.none())
+    pi.button_down(0u32, Modifiers.none())
+    let offer = pi.offer(InputMoment { playing: true, menu: false, focused: true, locked: false })
+
+    let seats = input_contexts_to_seats(project.game.input_contexts.view_of(), 1u32)
+    let ctrl = ControlsState.default()
+    assert ctrl.apply_full(offer.text(true)) is .Ok(_)
+    ctrl.step_enhanced_seats(mut seats, 1u32)
+    let .Some(s0) = seats.get(0u32) else { assert false; return }
+    assert s0.triggered("Jump")
+    assert s0.triggered("Fire")
+    let mv = s0.value("Move").as_axis2d()
+    assert mv.y > 0.9f32 && std.f32.abs(mv.x) < 1e-4f32
+
+    // 2. Direct `rawKeys` JSON payload + raw key API (`set_raw_key`) also feed `enhanced_frame`!
+    let seats2 = input_contexts_to_seats(project.game.input_contexts.view_of(), 1u32)
+    let ctrl2 = ControlsState.default()
+    assert ctrl2.apply_full("{\"rawKeys\":{\"KeyD\":1,\"Space\":1,\"LMB\":1}}") is .Ok(_)
+    ctrl2.step_enhanced_seats(mut seats2, 1u32)
+    let .Some(st2) = seats2.get(0u32) else { assert false; return }
+    assert st2.triggered("Jump")
+    assert st2.triggered("Fire") // `"LMB"` alias resolved to `"Mouse0"` for active `inputContexts`!
+    let mv2 = st2.value("Move").as_axis2d()
+    assert mv2.x > 0.9f32
+}

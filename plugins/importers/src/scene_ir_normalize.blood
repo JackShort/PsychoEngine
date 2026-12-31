@@ -1,0 +1,410 @@
+/// Packs skin weights, brings scenes to one axis, unit and pivot, and names the codec seam.
+namespace pe_importers
+
+// ============================================================================
+// Exact Skin-Weight Top-4 Packing (1:1 with `plugins/importers/src/model/pipeline.rs::weights`)
+// ============================================================================
+
+/// Selects the top 4 joint influences, validates indices & finiteness, and packs
+/// normalized `u8` weights summing exactly to `255` (or `[0; 4]` if total <= 1e-12).
+@deterministic
+pub fn pack_skin_weights(
+    joints_in: [u16],
+    weights_in: [f32],
+    joint_count: u64,
+) -> ([u16; 4], [u8; 4]) fails { ImportError } {
+    if joints_in.len() != weights_in.len() {
+        fail .InvalidData { reason: "skin joint and weight slice lengths differ" }
+    }
+    let bj: [u16; 4] = [0u16; 4]
+    let bw: [f32; 4] = [0.0f32; 4]
+    for k in 0u64..joints_in.len() {
+        let ji = joints_in[k]
+        let w = weights_in[k]
+        if !std.f32.is_finite(w) || w < 0.0f32 || (w > 0.0f32 && ji.to_u64() >= joint_count) {
+            fail .InvalidData { reason: "invalid joint index or influence" }
+        }
+        if w <= bw[3u64] { continue }
+        bj[3u64] = ji
+        bw[3u64] = w
+        // Insertion sort descending by weight (matching Rust `sort_by(|a, b| b.1.total_cmp(&a.1))`)
+        let p: u64 = 3u64
+        while p > 0u64 && bw[p] > bw[p - 1u64] {
+            let tw = bw[p]; bw[p] = bw[p - 1u64]; bw[p - 1u64] = tw
+            let tj = bj[p]; bj[p] = bj[p - 1u64]; bj[p - 1u64] = tj
+            p -= 1u64
+        }
+    }
+    let total = ((bw[0u64] + bw[1u64]) + bw[2u64]) + bw[3u64]
+    if total <= 1.0e-12f32 {
+        return ([0u16; 4], [0u8; 4])
+    }
+    if !std.f32.is_finite(total) {
+        fail .InvalidData { reason: "invalid skin weight total" }
+    }
+    let out_j: [u16; 4] = [0u16; 4]
+    let out_w: [u8; 4] = [0u8; 4]
+    let left: u8 = 255u8
+    let sum: f32 = 0.0f32
+    for n in 0u64..4u64 {
+        sum += bw[n]
+        let next: u8 = if n == 3u64 {
+            0u8
+        } else {
+            let q = pe_math.f32_clamp(std.f32.round(sum / total * 255.0f32), 0.0f32, 255.0f32).to_u8()
+            255u8 - q
+        }
+        out_j[n] = bj[n]
+        out_w[n] = if left >= next { left - next } else { 0u8 }
+        left = next
+    }
+    (out_j, out_w)
+}
+
+// ============================================================================
+// Coordinate-System & Unit Normalization (matching `pipeline.rs::fits`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum PivotMode {
+    Source
+    Center
+    Floor
+}
+
+@derive(Copy, Eq, Show)
+pub struct NormalizeSettings {
+    pub meters_per_unit: f32
+    pub up_axis: UpAxis
+    pub rotation_euler: [f32; 3]
+    pub offset: [f32; 3]
+    pub fit_width: Option<f32>
+    pub fit_height: Option<f32>
+    pub fit_depth: Option<f32>
+    pub pivot: PivotMode
+}
+
+pub fn NormalizeSettings.default() -> NormalizeSettings {
+    NormalizeSettings {
+        meters_per_unit: 1.0f32
+        up_axis: .Y
+        rotation_euler: [0.0f32; 3]
+        offset: [0.0f32; 3]
+        fit_width: .None
+        fit_height: .None
+        fit_depth: .None
+        pivot: .Source
+    }
+}
+
+@deterministic
+pub fn mat4_from_rotation_x(angle: f32) -> pe_math.Mat4 {
+    let (s, c) = std.f32.sin_cos(angle)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.unit_x()
+        y_axis: pe_math.Vec4 { x: 0.0f32, y: c, z: s, w: 0.0f32 }
+        z_axis: pe_math.Vec4 { x: 0.0f32, y: -s, z: c, w: 0.0f32 }
+        w_axis: pe_math.Vec4.unit_w()
+    }
+}
+
+@deterministic
+pub fn mat4_from_quat(q: pe_math.Quat) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), q, pe_math.Vec3.zero())
+}
+
+@deterministic
+pub fn mat4_determinant(m: pe_math.Mat4) -> f32 {
+    let a = m.x_axis.truncate()
+    let b = m.y_axis.truncate()
+    let c = m.z_axis.truncate()
+    let d = m.w_axis.truncate()
+    let x = m.x_axis.w
+    let y = m.y_axis.w
+    let z = m.z_axis.w
+    let w = m.w_axis.w
+    let s = a.cross(b)
+    let t = c.cross(d)
+    let u = a.scale(y).sub(b.scale(x))
+    let v = c.scale(w).sub(d.scale(z))
+    s.dot(v) + t.dot(u)
+}
+
+@deterministic
+pub fn mat4_inverse(m: pe_math.Mat4) -> pe_math.Mat4 {
+    let a = m.x_axis.truncate()
+    let b = m.y_axis.truncate()
+    let c = m.z_axis.truncate()
+    let d = m.w_axis.truncate()
+    let x = m.x_axis.w
+    let y = m.y_axis.w
+    let z = m.z_axis.w
+    let w = m.w_axis.w
+    let s = a.cross(b)
+    let t = c.cross(d)
+    let u = a.scale(y).sub(b.scale(x))
+    let v = c.scale(w).sub(d.scale(z))
+    let det = s.dot(v) + t.dot(u)
+    if std.f32.abs(det) < 1.0e-20f32 || !std.f32.is_finite(det) {
+        return pe_math.Mat4.identity()
+    }
+    let inv_det = 1.0f32 / det
+    let s1 = s.scale(inv_det)
+    let t1 = t.scale(inv_det)
+    let u1 = u.scale(inv_det)
+    let v1 = v.scale(inv_det)
+    let r0 = b.cross(v1).add(t1.scale(y))
+    let r1 = v1.cross(a).sub(t1.scale(x))
+    let r2 = d.cross(u1).add(s1.scale(w))
+    let r3 = u1.cross(c).sub(s1.scale(z))
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4 { x: r0.x, y: r1.x, z: r2.x, w: r3.x }
+        y_axis: pe_math.Vec4 { x: r0.y, y: r1.y, z: r2.y, w: r3.y }
+        z_axis: pe_math.Vec4 { x: r0.z, y: r1.z, z: r2.z, w: r3.z }
+        w_axis: pe_math.Vec4 { x: -b.dot(t1), y: a.dot(t1), z: -d.dot(s1), w: c.dot(s1) }
+    }
+}
+
+@deterministic
+pub fn up_axis_rotation(axis: UpAxis) -> pe_math.Mat4 {
+    match axis {
+        .Y => pe_math.Mat4.identity()
+        .Z => mat4_from_rotation_x(-pe_math.FRAC_PI_2_F32)
+        .X => art.mat4_from_rotation_z(pe_math.FRAC_PI_2_F32)
+    }
+}
+
+/// Computes the world-space correction matrix and normalized bounds (`lo`, `hi`) for `scene`,
+/// matching `plugins/importers/src/model/pipeline.rs::Source::fits`.
+@deterministic
+pub fn normalize_scene_bounds(mut scene: ImportedScene, cfg: NormalizeSettings) -> (pe_math.Mat4, [f32; 3], [f32; 3]) fails { ImportError } {
+    if !std.f32.is_finite(cfg.meters_per_unit) || cfg.meters_per_unit < 0.000001f32 || cfg.meters_per_unit > 10_000.0f32 {
+        fail .InvalidData { reason: "invalid meters_per_unit scale" }
+    }
+    let stage_basis = pe_math.Mat4.from_scale(pe_math.Vec3.splat(scene.meters_per_unit))
+        .mul_mat4(up_axis_rotation(scene.up_axis))
+    let user_rot = art.trs(
+        pe_math.Vec3.zero(),
+        pe_math.Vec3.from_array(cfg.rotation_euler),
+        pe_math.Vec3.splat(cfg.meters_per_unit),
+    )
+    let m = user_rot.mul_mat4(up_axis_rotation(cfg.up_axis)).mul_mat4(stage_basis)
+    let world = scene.compute_world_matrices()
+
+    let lo = pe_math.Vec3.splat(1.0e30f32)
+    let hi = pe_math.Vec3.splat(-1.0e30f32)
+    let any_pt: bool = false
+    for mi in 0u64..scene.meshes.len() {
+        let mesh = scene.meshes[mi]
+        let node_m = match mesh.node_index {
+            .Some(ni) => if ni.to_u64() < world.len() { world[ni.to_u64()] } else { pe_math.Mat4.identity() }
+            .None => pe_math.Mat4.identity()
+        }
+        let xform = m.mul_mat4(node_m)
+        let pv = mesh.positions.view_of()
+        let n_pv = pv.len()
+        let cols = xform.to_cols_array()
+        let is_id = cols[0u64] == 1.0f32 && cols[5u64] == 1.0f32 && cols[10u64] == 1.0f32 && cols[15u64] == 1.0f32
+            && cols[1u64] == 0.0f32 && cols[2u64] == 0.0f32 && cols[3u64] == 0.0f32
+            && cols[4u64] == 0.0f32 && cols[6u64] == 0.0f32 && cols[7u64] == 0.0f32
+            && cols[8u64] == 0.0f32 && cols[9u64] == 0.0f32 && cols[11u64] == 0.0f32
+            && cols[12u64] == 0.0f32 && cols[13u64] == 0.0f32 && cols[14u64] == 0.0f32
+        if is_id {
+            let lx = lo.x; let ly = lo.y; let lz = lo.z
+            let hx = hi.x; let hy = hi.y; let hz = hi.z
+            for vi in 0u64..n_pv {
+                let p = pv[vi]
+                let x = p[0u64]; let y = p[1u64]; let z = p[2u64]
+                if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+                    fail .InvalidData { reason: "non-finite normalized vertex position" }
+                }
+                if x < lx { lx = x }
+                if y < ly { ly = y }
+                if z < lz { lz = z }
+                if x > hx { hx = x }
+                if y > hy { hy = y }
+                if z > hz { hz = z }
+            }
+            if n_pv > 0u64 {
+                lo = pe_math.Vec3.new(lx, ly, lz)
+                hi = pe_math.Vec3.new(hx, hy, hz)
+                any_pt = true
+            }
+        } else {
+            for vi in 0u64..n_pv {
+                let pt = xform.transform_point3(pe_math.Vec3.from_array(pv[vi]))
+                if !pt.is_finite() {
+                    fail .InvalidData { reason: "non-finite normalized vertex position" }
+                }
+                lo = lo.min(pt)
+                hi = hi.max(pt)
+                any_pt = true
+            }
+        }
+    }
+    if !any_pt {
+        lo = pe_math.Vec3.zero()
+        hi = pe_math.Vec3.zero()
+    }
+    let span = hi.sub(lo)
+    let fit: f32 = 1.0f32
+    let fit_count: u32 = 0u32
+    if cfg.fit_width is .Some(w) {
+        if !std.f32.is_finite(w) || w < 0.00001f32 || w > 4096.0f32 || span.x <= 1.0e-10f32 {
+            fail .InvalidData { reason: "invalid fitWidth on flat or out-of-range mesh" }
+        }
+        fit = w / span.x
+        fit_count += 1u32
+    }
+    if cfg.fit_height is .Some(h) {
+        if fit_count > 0u32 || !std.f32.is_finite(h) || h < 0.00001f32 || h > 4096.0f32 || span.y <= 1.0e-10f32 {
+            fail .InvalidData { reason: "invalid fitHeight on flat or out-of-range mesh" }
+        }
+        fit = h / span.y
+        fit_count += 1u32
+    }
+    if cfg.fit_depth is .Some(d) {
+        if fit_count > 0u32 || !std.f32.is_finite(d) || d < 0.00001f32 || d > 4096.0f32 || span.z <= 1.0e-10f32 {
+            fail .InvalidData { reason: "invalid fitDepth on flat or out-of-range mesh" }
+        }
+        fit = d / span.z
+    }
+    let center = lo.add(hi).scale(0.5f32)
+    let pivot = match cfg.pivot {
+        .Source => pe_math.Vec3.zero()
+        .Center => center
+        .Floor => pe_math.Vec3.new(center.x, lo.y, center.z)
+    }
+    let offset = pe_math.Vec3.from_array(cfg.offset).sub(pivot.scale(fit))
+    let correction = pe_math.Mat4.from_translation(offset)
+        .mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.splat(fit)))
+        .mul_mat4(m)
+    let final_lo = lo.scale(fit).add(offset)
+    let final_hi = hi.scale(fit).add(offset)
+    if !final_lo.is_finite() || !final_hi.is_finite()
+        || final_lo.abs().max(final_hi.abs()).max_element() >= 1.0e6f32
+    {
+        fail .LimitExceeded { reason: "normalized model exceeds 1e6 metre range" }
+    }
+    scene.correction_matrix = correction.to_cols_array()
+    scene.bounds_min = final_lo.to_array()
+    scene.bounds_max = final_hi.to_array()
+    (correction, final_lo.to_array(), final_hi.to_array())
+}
+
+// ============================================================================
+// Pure-Blood `ImporterCodecSeam` (Bridging Native `ffi/codecs` Without FFI)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct CodecCapabilities {
+    pub has_ufbx: bool
+    pub has_draco: bool
+    pub has_basisu: bool
+    pub has_meshopt: bool
+    pub has_miniaudio: bool
+    pub has_brotli: bool
+}
+
+pub fn CodecCapabilities.pure_wasm() -> CodecCapabilities {
+    CodecCapabilities {
+        has_ufbx: true
+        has_draco: true
+        has_basisu: true
+        has_meshopt: true
+        has_miniaudio: true
+        has_brotli: false
+    }
+}
+
+pub struct DracoDecodedPrimitive {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uv0: Vec<[f32; 2]>
+    pub indices: Vec<u32>
+}
+
+pub struct DecodedRgba {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+pub struct DecodedAudioPcm {
+    pub sample_rate: u32
+    pub channels: u32
+    pub samples: Vec<f32>
+}
+
+pub struct MeshOptResult {
+    pub indices: Vec<u32>
+    pub achieved_error: f32
+}
+
+/// Pure-Blood trait decoupling `pe-importers` from native C/C++ codecs in `ffi/codecs`
+/// (`ufbx`, `draco`, `basisu`, `meshoptimizer`, `miniaudio`, `libbrotli`).
+/// Desktop/author hosts may inject an adapter backed by `pe.ffi.codecs.CodecsRaw`;
+/// runtime, tests, and `wasm32-unknown-unknown` use `PureFallbackCodecSeam`, which
+/// implements all codecs (FBX, Draco, BasisU/KTX2, QEM/Forsyth, WAV/FLAC/OGG/MP3)
+/// directly in pure Blood with zero FFI.
+pub trait ImporterCodecSeam {
+    fn capabilities(s: Self) -> CodecCapabilities
+    fn decode_fbx(s: Self, file: str, data: [u8]) -> ImportedScene fails { ImportError }
+    fn decode_draco(s: Self, data: [u8], pos_attr_id: u32, norm_attr_id: Option<u32>, uv_attr_id: Option<u32>) -> DracoDecodedPrimitive fails { ImportError }
+    fn transcode_basisu(s: Self, ktx2_bytes: [u8], width: u32, height: u32, is_uastc: bool) -> DecodedRgba fails { ImportError }
+    fn simplify_mesh(
+        s: Self,
+        vertices: [art.ModelVertex],
+        indices: [u32],
+        target_triangles: u64,
+        target_error: f32,
+        lock_borders: bool,
+    ) -> MeshOptResult fails { ImportError }
+    fn optimize_vertex_cache(s: Self, indices: [u32], vertex_count: u64) -> Vec<u32>
+    fn decode_audio(s: Self, data: [u8], target_channels: u32, target_sample_rate: u32) -> DecodedAudioPcm fails { ImportError }
+}
+
+/// Pure-Blood / Wasm32-clean default codec seam backed by real pure-Blood codecs:
+/// FBX Binary+ASCII (`parse_fbx_scene`), Draco v2.2 (`draco_decode_primitive`),
+/// BasisU/KTX2 (`decode_basisu_ktx2_rgba`), Garland-Heckbert QEM (`qem_simplify_mesh`),
+/// Tom Forsyth cache optimization (`forsyth_optimize_vertex_cache`), and WAV/FLAC/OGG/MP3
+/// (`decode_audio_pure`).
+@derive(Copy, Eq, Show)
+pub struct PureFallbackCodecSeam {}
+
+impl ImporterCodecSeam for PureFallbackCodecSeam {
+    fn capabilities(_s: Self) -> CodecCapabilities {
+        CodecCapabilities.pure_wasm()
+    }
+
+    fn decode_fbx(_s: Self, file: str, data: [u8]) -> ImportedScene fails { ImportError } {
+        parse_fbx_scene(file, data, ImportLimits.default())?
+    }
+
+    fn decode_draco(_s: Self, data: [u8], pos_attr_id: u32, norm_attr_id: Option<u32>, uv_attr_id: Option<u32>) -> DracoDecodedPrimitive fails { ImportError } {
+        draco_decode_primitive(data, pos_attr_id, norm_attr_id, uv_attr_id)?
+    }
+
+    fn transcode_basisu(_s: Self, ktx2_bytes: [u8], width: u32, height: u32, is_uastc: bool) -> DecodedRgba fails { ImportError } {
+        decode_basisu_ktx2_rgba(ktx2_bytes, width, height, is_uastc)?
+    }
+
+    fn simplify_mesh(
+        _s: Self,
+        vertices: [art.ModelVertex],
+        indices: [u32],
+        target_triangles: u64,
+        target_error: f32,
+        lock_borders: bool,
+    ) -> MeshOptResult fails { ImportError } {
+        qem_simplify_mesh(vertices, indices, target_triangles * 3u64, target_error, lock_borders)?
+    }
+
+    fn optimize_vertex_cache(_s: Self, indices: [u32], vertex_count: u64) -> Vec<u32> {
+        forsyth_optimize_vertex_cache(indices, vertex_count)
+    }
+
+    fn decode_audio(_s: Self, data: [u8], target_channels: u32, target_sample_rate: u32) -> DecodedAudioPcm fails { ImportError } {
+        decode_audio_pure(data, target_channels, target_sample_rate)?
+    }
+}

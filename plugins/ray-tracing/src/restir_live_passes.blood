@@ -1,0 +1,596 @@
+/// The passes of `RestirGiPtLiveBridge` in a frame.
+namespace pe_ray_tracing
+
+/// Binds an existing GPU `RestirLight` storage buffer (e.g. `MegaLightsLiveStage.gpu.lights_buf`) for
+/// analytical lamp direct lighting inside `gipt_nrc_collect_train::nb_shade_direct` with zero extra copies.
+pub fn RestirGiPtLiveBridge.bind_nrc_lights_buf(
+    mut b: RestirGiPtLiveBridge,
+    lights_buf: Option<pe_gpu_abi.Buffer>,
+    light_count: u32,
+) {
+    b.nrc_ext_lights_buf = lights_buf
+    b.nrc_light_count = if lights_buf is .Some(_) { light_count } else { 0u32 }
+}
+
+/// Uploads `[RestirLight]` analytical scene lamps for NRC suffix training (`nb_shade_direct`).
+pub fn RestirGiPtLiveBridge.update_nrc_lights(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+    lights: [RestirLight],
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    b.nrc_ext_lights_buf = .None
+    let n = std.num.min<u64>(lights.len(), 4096u64)
+    b.nrc_light_count = n.to_u32()
+    if n == 0u64 { return }
+    let cur_cap = match b.nrc_hook {
+        .Some(hk) => hk.lights_cap
+        .None => return
+    }
+    let grown_buf: Option<(pe_gpu_abi.Buffer, u32)> = if n.to_u32() > cur_cap {
+        let new_cap = std.num.max<u32>(n.to_u32(), cur_cap * 2u32)
+        let nb = k.buffer(
+            .Rest, "gipt nrc lights", new_cap.to_u64() * std.GpuLayout.gpu_size<RestirLight>(), gpu.BUF_STORAGE,
+        )?
+        .Some((nb, new_cap))
+    } else {
+        .None
+    }
+    let .Some(hk_in) = std.mem.replace(mut b.nrc_hook, Option<RestirNrcBridgeHook>.None) else {
+        if grown_buf is .Some((nb, _)) { k.release_buffer(.Rest, nb) }
+        return
+    }
+    let hk = move hk_in
+    if grown_buf is .Some((nb, new_cap)) {
+        k.release_buffer(.Rest, hk.lights_buf)
+        hk.lights_buf = nb
+        hk.lights_cap = new_cap
+    }
+    let lb = std.pod.slice_to_bytes<RestirLight>(lights[0u64..n])
+    let wr = try k.dev.queue_write_buffer(hk.lights_buf, 0u32, lb.view_of())
+    b.nrc_hook = .Some(move hk)
+    if wr is .Err(err) { fail err }
+}
+
+/// Converts & uploads `Picture.lamps` (`[art.RadianceLight]`) directly for NRC suffix training!
+pub fn RestirGiPtLiveBridge.update_nrc_lamps(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+    rows: [art.RadianceLight],
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let converted = Vec.with_capacity<RestirLight>(rows.len())
+    for i in 0u64..rows.len() {
+        let rl = rows[i]
+        if rl.color_watts[3u64] <= 0.0f32 || rl.pos_radius[3u64] <= 1.0e-4f32 { continue }
+        converted.push(RestirLight.from_radiance_light(rl))
+    }
+    b.update_nrc_lights(mut k, converted.view_of())?
+}
+
+priv fn RestirGiPtLiveBridge.encode_nrc_step_common(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    params_buf: pe_gpu_abi.Buffer,
+    tris_buf: pe_gpu_abi.Buffer,
+    bvh_buf: pe_gpu_abi.Buffer,
+    hwrt_tlas_id: u32,
+    use_hwrt_tlas: bool,
+    mats_buf: pe_gpu_abi.Buffer,
+    gbuf_a: pe_gpu_abi.Buffer,
+    gbuf_b: pe_gpu_abi.Buffer,
+    res_spatial: pe_gpu_abi.Buffer,
+    radiance_buf: pe_gpu_abi.Buffer,
+    slot: u32,
+    is_pt: bool,
+) fails { pe_gpu_abi.AbiError } {
+    if b.nrc is .None || b.nrc_hook is .None {
+        b.nrc_frame_ready = false
+        return
+    }
+    let .Some(st_in) = std.mem.replace(mut b.nrc, Option<NeuralRadianceCacheStage>.None) else { return }
+    let .Some(hk_in) = std.mem.replace(mut b.nrc_hook, Option<RestirNrcBridgeHook>.None) else {
+        b.nrc = .Some(move st_in)
+        return
+    }
+    let st = move st_in
+    let hk = move hk_in
+
+    let res_err: Option<pe_gpu_abi.AbiError> = .None
+    let step_r: Result<(), pe_gpu_abi.AbiError> = try {
+        let active_lights_buf = b.nrc_ext_lights_buf ?? hk.lights_buf
+        let want_bvh_id = if use_hwrt_tlas && hwrt_tlas_id != 0u32 { hwrt_tlas_id } else { bvh_buf.id }
+        let want_tlas = use_hwrt_tlas && hwrt_tlas_id != 0u32
+        let bvh_entry = if want_tlas {
+            pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_TLAS, res_id: hwrt_tlas_id, offset: 0u32, size: 0u32 }
+        } else {
+            whole(2u32, bvh_buf)
+        }
+
+        let need_rebind = hk.collect_bg_0 is .None
+            || hk.bound_params_id != params_buf.id
+            || hk.bound_tris_id != tris_buf.id
+            || hk.bound_bvh_id != want_bvh_id
+            || hk.bound_bvh_is_tlas != want_tlas
+            || hk.bound_mats_id != mats_buf.id
+            || hk.bound_gbuf_a_id != gbuf_a.id
+            || hk.bound_gbuf_b_id != gbuf_b.id
+            || hk.bound_res_id != res_spatial.id
+            || hk.bound_res_is_pt != is_pt
+            || hk.bound_base_rad_id != radiance_buf.id
+            || hk.bound_lights_id != active_lights_buf.id
+
+        if need_rebind {
+            if hk.collect_bg_0 is .Some(g) { k.let_go([g.lease]) }
+            if hk.collect_bg_1 is .Some(g) { k.let_go([g.lease]) }
+            if hk.query_gi_bg_0 is .Some(g) { k.let_go([g.lease]) }
+            if hk.query_gi_bg_1 is .Some(g) { k.let_go([g.lease]) }
+            if hk.query_pt_bg_0 is .Some(g) { k.let_go([g.lease]) }
+            if hk.query_pt_bg_1 is .Some(g) { k.let_go([g.lease]) }
+            if hk.inject_bg is .Some(g) { k.let_go([g.lease]) }
+            hk.collect_bg_0 = .None; hk.collect_bg_1 = .None
+            hk.query_gi_bg_0 = .None; hk.query_gi_bg_1 = .None
+            hk.query_pt_bg_0 = .None; hk.query_pt_bg_1 = .None
+            hk.inject_bg = .None
+
+            hk.collect_bg_0 = .Some(k.dev.create_bind_group(hk.collect_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                whole(0u32, params_buf), whole(1u32, tris_buf), bvh_entry, whole(3u32, mats_buf),
+                whole(4u32, gbuf_a), whole(5u32, st.ema_weights_buf), whole(6u32, st.train_records_buf),
+                whole(7u32, st.train_meta_buf), whole(8u32, hk.bridge_u_buf), whole(9u32, active_lights_buf),
+            ])?)
+            hk.collect_bg_1 = .Some(k.dev.create_bind_group(hk.collect_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                whole(0u32, params_buf), whole(1u32, tris_buf), bvh_entry, whole(3u32, mats_buf),
+                whole(4u32, gbuf_b), whole(5u32, st.ema_weights_buf), whole(6u32, st.train_records_buf),
+                whole(7u32, st.train_meta_buf), whole(8u32, hk.bridge_u_buf), whole(9u32, active_lights_buf),
+            ])?)
+            if is_pt {
+                hk.query_pt_bg_0 = .Some(k.dev.create_bind_group(hk.query_pt_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                    whole(0u32, params_buf), whole(1u32, tris_buf), bvh_entry, whole(3u32, mats_buf),
+                    whole(4u32, gbuf_a), whole(5u32, res_spatial), whole(6u32, hk.queries_buf),
+                    whole(7u32, hk.throughput_buf), whole(8u32, hk.bridge_u_buf),
+                ])?)
+                hk.query_pt_bg_1 = .Some(k.dev.create_bind_group(hk.query_pt_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                    whole(0u32, params_buf), whole(1u32, tris_buf), bvh_entry, whole(3u32, mats_buf),
+                    whole(4u32, gbuf_b), whole(5u32, res_spatial), whole(6u32, hk.queries_buf),
+                    whole(7u32, hk.throughput_buf), whole(8u32, hk.bridge_u_buf),
+                ])?)
+            } else {
+                hk.query_gi_bg_0 = .Some(k.dev.create_bind_group(hk.query_gi_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                    whole(0u32, params_buf), whole(1u32, tris_buf), bvh_entry, whole(3u32, mats_buf),
+                    whole(4u32, gbuf_a), whole(5u32, res_spatial), whole(6u32, hk.queries_buf),
+                    whole(7u32, hk.throughput_buf), whole(8u32, hk.bridge_u_buf),
+                ])?)
+                hk.query_gi_bg_1 = .Some(k.dev.create_bind_group(hk.query_gi_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                    whole(0u32, params_buf), whole(1u32, tris_buf), bvh_entry, whole(3u32, mats_buf),
+                    whole(4u32, gbuf_b), whole(5u32, res_spatial), whole(6u32, hk.queries_buf),
+                    whole(7u32, hk.throughput_buf), whole(8u32, hk.bridge_u_buf),
+                ])?)
+            }
+            hk.inject_bg = .Some(k.dev.create_bind_group(hk.inject_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                whole(0u32, params_buf), whole(1u32, radiance_buf), whole(2u32, hk.infer_out_buf),
+                whole(3u32, hk.throughput_buf), whole(4u32, hk.combined_rad_buf),
+            ])?)
+            hk.bound_params_id = params_buf.id
+            hk.bound_tris_id = tris_buf.id
+            hk.bound_bvh_id = want_bvh_id
+            hk.bound_bvh_is_tlas = want_tlas
+            hk.bound_mats_id = mats_buf.id
+            hk.bound_gbuf_a_id = gbuf_a.id
+            hk.bound_gbuf_b_id = gbuf_b.id
+            hk.bound_res_id = res_spatial.id
+            hk.bound_res_is_pt = is_pt
+            hk.bound_base_rad_id = radiance_buf.id
+            hk.bound_lights_id = active_lights_buf.id
+        }
+
+        let tw = (hk.width + 3u32) / 4u32
+        let th = (hk.height + 3u32) / 4u32
+        let inv_x = 1.0f32 / pe_math.f32_max(st.cfg.world_max[0u64] - st.cfg.world_min[0u64], 1.0e-4f32)
+        let inv_y = 1.0f32 / pe_math.f32_max(st.cfg.world_max[1u64] - st.cfg.world_min[1u64], 1.0e-4f32)
+        let inv_z = 1.0f32 / pe_math.f32_max(st.cfg.world_max[2u64] - st.cfg.world_min[2u64], 1.0e-4f32)
+        let br_flags = (if st.is_warmed() { 1u32 } else { 0u32 }) | (if b.nrc_sky_explicit { 2u32 } else { 0u32 })
+        let br_u = GiPtNrcBridgeParamsGpu {
+            tile_cfg: u32x4(tw, th, st.cfg.max_train_records, br_flags)
+            world_min_spread: f32x4(st.cfg.world_min[0u64], st.cfg.world_min[1u64], st.cfg.world_min[2u64], st.cfg.spread_threshold)
+            world_inv_maxrad: f32x4(inv_x, inv_y, inv_z, st.cfg.max_radiance)
+            sky_col_lights: f32x4(b.nrc_sky_col.x, b.nrc_sky_col.y, b.nrc_sky_col.z, std.f32.from_bits(b.nrc_light_count))
+        }
+        let br_b = std.pod.to_bytes<GiPtNrcBridgeParamsGpu>(br_u)
+        k.dev.queue_write_buffer(hk.bridge_u_buf, 0u32, br_b.view_of())?
+
+        let s0 = (slot & 1u32) == 0u32
+        let gx = (hk.width + 7u32) / 8u32
+        let gy = (hk.height + 7u32) / 8u32
+
+        // 1. Reset GPU training record counter & collect sparse 1/16th tiled multi-bounce suffixes
+        st.record_reset_meta(mut enc)
+        let cbg = if s0 { hk.collect_bg_0 } else { hk.collect_bg_1 }
+        if cbg is .Some(g) {
+            enc.begin_wide_compute("gipt_nrc_collect_train", .None)
+            enc.set_compute_pipeline(hk.collect_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g, [])
+            enc.dispatch_workgroups((tw + 7u32) / 8u32, (th + 7u32) / 8u32, 1u32)
+            enc.end_compute_pass()
+        }
+
+        // 2. Online GPU backprop + Adam + EMA update on collected suffix records
+        let max_tile_recs = std.num.min<u32>(tw * th * 3u32, st.cfg.max_train_records)
+        st.record_train_step(mut k.dev, mut enc, NrcTrainStepOpts { record_count: max_tile_recs, use_gpu_counter: true })?
+
+        // 3. Build secondary-bounce NRC queries using Müller et al. 2021 path-spread heuristic
+        if is_pt {
+            let qbg = if s0 { hk.query_pt_bg_0 } else { hk.query_pt_bg_1 }
+            if qbg is .Some(g) {
+                enc.begin_wide_compute("gipt_nrc_build_queries_pt", .None)
+                enc.set_compute_pipeline(hk.query_pt_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g, [])
+                enc.dispatch_workgroups(gx, gy, 1u32)
+                enc.end_compute_pass()
+            }
+        } else {
+            let qbg = if s0 { hk.query_gi_bg_0 } else { hk.query_gi_bg_1 }
+            if qbg is .Some(g) {
+                enc.begin_wide_compute("gipt_nrc_build_queries_gi", .None)
+                enc.set_compute_pipeline(hk.query_gi_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g, [])
+                enc.dispatch_workgroups(gx, gy, 1u32)
+                enc.end_compute_pass()
+            }
+        }
+
+        // 4. Batched GPU NRC inference on EMA weights (`sh_mlp` + 8-level hash grid)
+        st.record_infer_batch(mut k, mut enc, hk.queries_buf, hk.infer_out_buf, hk.width * hk.height)?
+
+        // 5. Inject infinite-bounce NRC radiance cleanly before SVGF denoising
+        if hk.inject_bg is .Some(ig) {
+            enc.begin_wide_compute("gipt_nrc_inject", .None)
+            enc.set_compute_pipeline(hk.inject_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, ig, [])
+            enc.dispatch_workgroups(gx, gy, 1u32)
+            enc.end_compute_pass()
+        }
+    }
+    if step_r is .Err(err) { res_err = .Some(err) }
+
+    b.nrc = .Some(move st)
+    b.nrc_hook = .Some(move hk)
+    if res_err is .Some(err) {
+        b.nrc_frame_ready = false
+        fail err
+    }
+    b.nrc_frame_ready = true
+}
+
+/// Runs the online NRC training suffix pass + Adam/EMA update + secondary-bounce infinite-GI
+/// query & injection for `RestirGiGpuResources` cleanly before SVGF denoising.
+pub fn RestirGiPtLiveBridge.encode_nrc_gi_step(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    gi_res: view RestirGiGpuResources,
+    slot: u32,
+) fails { pe_gpu_abi.AbiError } {
+    b.encode_nrc_step_common(
+        mut k, mut enc,
+        gi_res.params_buf, gi_res.tris_buf, gi_res.bvh_buf, gi_res.hwrt_tlas_id, gi_res.use_hwrt_tlas,
+        gi_res.mats_buf, gi_res.gbuf_a, gi_res.gbuf_b, gi_res.res_spatial, gi_res.radiance_buf,
+        slot, false,
+    )?
+}
+
+/// Runs the online NRC training suffix pass + Adam/EMA update + secondary-bounce infinite-GI
+/// query & injection for `RestirPtGpuResources` cleanly before SVGF denoising.
+pub fn RestirGiPtLiveBridge.encode_nrc_pt_step(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    pt_res: view RestirPtGpuResources,
+    slot: u32,
+) fails { pe_gpu_abi.AbiError } {
+    b.encode_nrc_step_common(
+        mut k, mut enc,
+        pt_res.params_buf, pt_res.tris_buf, pt_res.bvh_buf, pt_res.hwrt_tlas_id, pt_res.use_hwrt_tlas,
+        pt_res.mats_buf, pt_res.gbuf_a, pt_res.gbuf_b, pt_res.res_spatial, pt_res.radiance_buf,
+        slot, true,
+    )?
+}
+
+pub fn RestirGiPtLiveBridge.encode_pack_gbuf_full(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    normal_view: pe_gpu_abi.ImageView,
+    indirect_view: pe_gpu_abi.ImageView,
+    albedo_view: pe_gpu_abi.ImageView,
+    motion_view: pe_gpu_abi.ImageView,
+    gbuf_a: pe_gpu_abi.Buffer,
+    gbuf_b: pe_gpu_abi.Buffer,
+    normal_mode: u32,
+    camera: pe_render.Lens,
+    prev_camera: pe_render.Lens,
+    slot: u32,
+) fails { pe_gpu_abi.AbiError } {
+    if b.pack_bg_0 is .None
+        || b.bound_depth_id != depth_view.id
+        || b.bound_normal_id != normal_view.id
+        || b.bound_ind_id != indirect_view.id
+        || b.bound_albedo_id != albedo_view.id
+        || b.bound_motion_id != motion_view.id
+        || b.bound_gbuf_a_id != gbuf_a.id
+        || b.bound_gbuf_b_id != gbuf_b.id
+    {
+        if b.pack_bg_0 is .Some(old0) { k.let_go([old0.lease]) }
+        if b.pack_bg_1 is .Some(old1) { k.let_go([old1.lease]) }
+        b.pack_bg_0 = .Some(k.dev.create_bind_group(b.pack_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, b.gbuf_info_buf), whole(1u32, b.prev_clip_buf),
+            view(2u32, depth_view), view(3u32, normal_view), view(4u32, indirect_view),
+            whole(5u32, gbuf_a), view(10u32, albedo_view), view(11u32, motion_view),
+        ])?)
+        b.pack_bg_1 = .Some(k.dev.create_bind_group(b.pack_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, b.gbuf_info_buf), whole(1u32, b.prev_clip_buf),
+            view(2u32, depth_view), view(3u32, normal_view), view(4u32, indirect_view),
+            whole(5u32, gbuf_b), view(10u32, albedo_view), view(11u32, motion_view),
+        ])?)
+        b.bound_depth_id = depth_view.id
+        b.bound_normal_id = normal_view.id
+        b.bound_ind_id = indirect_view.id
+        b.bound_albedo_id = albedo_view.id
+        b.bound_motion_id = motion_view.id
+        b.bound_gbuf_a_id = gbuf_a.id
+        b.bound_gbuf_b_id = gbuf_b.id
+    }
+    let sight = camera.sight()
+    let prev_sight = prev_camera.sight()
+    let info = GiPtGbufInfoGpu {
+        inv_clip: pe_render.Mat4Gpu.from_mat4(sight.inverse)
+        dims_flags: std.simd.u32x4.from_array([b.width, b.height, normal_mode, 1u32])
+        eye_near: std.simd.f32x4.from_array([camera.eye.x, camera.eye.y, camera.eye.z, camera.near])
+    }
+    let pclip = GiPtPrevClipGpu { prev_clip: pe_render.Mat4Gpu.from_mat4(prev_sight.clip) }
+    let ib = std.pod.to_bytes<GiPtGbufInfoGpu>(info)
+    let pb = std.pod.to_bytes<GiPtPrevClipGpu>(pclip)
+    k.dev.queue_write_buffer(b.gbuf_info_buf, 0u32, ib.view_of())?
+    k.dev.queue_write_buffer(b.prev_clip_buf, 0u32, pb.view_of())?
+    let bg = if (slot & 1u32) == 0u32 { b.pack_bg_0 } else { b.pack_bg_1 }
+    if bg is .Some(g) {
+        enc.begin_wide_compute("restir_gipt_pack_gbuf", .None)
+        enc.set_compute_pipeline(b.pack_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g, [])
+        enc.dispatch_workgroups((b.width + 7u32) / 8u32, (b.height + 7u32) / 8u32, 1u32)
+        enc.end_compute_pass()
+    }
+}
+
+pub fn RestirGiPtLiveBridge.encode_pack_gbuf(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    normal_view: pe_gpu_abi.ImageView,
+    indirect_view: pe_gpu_abi.ImageView,
+    gbuf_a: pe_gpu_abi.Buffer,
+    gbuf_b: pe_gpu_abi.Buffer,
+    normal_mode: u32,
+    camera: pe_render.Lens,
+    prev_camera: pe_render.Lens,
+    slot: u32,
+) fails { pe_gpu_abi.AbiError } {
+    b.encode_pack_gbuf_full(
+        mut k, mut enc, depth_view, normal_view, indirect_view,
+        b.dummy_f32_view, b.dummy_f32_view, gbuf_a, gbuf_b, normal_mode, camera, prev_camera, slot,
+    )?
+}
+
+@derive(Copy, Eq, Show)
+pub struct GiPtResolveOpts {
+    pub use_svgf: bool = false
+    pub reset: bool = false
+}
+
+pub fn RestirGiPtLiveBridge.encode_resolve_tex_svgf(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    radiance_buf_in: pe_gpu_abi.Buffer,
+    depth_view: pe_gpu_abi.ImageView,
+    motion_view: pe_gpu_abi.ImageView,
+    gbuf_a: pe_gpu_abi.Buffer,
+    gbuf_b: pe_gpu_abi.Buffer,
+    slot: u32,
+    opts: GiPtResolveOpts,
+) fails { pe_gpu_abi.AbiError } {
+    let radiance_buf = if b.nrc_frame_ready {
+        match b.nrc_hook {
+            .Some(hk) => hk.combined_rad_buf
+            .None => radiance_buf_in
+        }
+    } else {
+        radiance_buf_in
+    }
+    b.nrc_frame_ready = false
+    let gx = (b.width + 7u32) / 8u32
+    let gy = (b.height + 7u32) / 8u32
+    if !opts.use_svgf {
+        if b.copy_bg is .None || b.bound_rad_id != radiance_buf.id {
+            if b.copy_bg is .Some(oldc) { k.let_go([oldc.lease]) }
+            b.copy_bg = .Some(k.dev.create_bind_group(b.copy_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                whole(6u32, b.resolve_dims_buf), whole(7u32, radiance_buf), view(8u32, b.resolved_view),
+            ])?)
+            b.bound_rad_id = radiance_buf.id
+        }
+        let dims = GiPtResolveDimsGpu { dims: std.simd.u32x4.from_array([b.width, b.height, 0u32, 0u32]) }
+        let db = std.pod.to_bytes<GiPtResolveDimsGpu>(dims)
+        k.dev.queue_write_buffer(b.resolve_dims_buf, 0u32, db.view_of())?
+        if b.copy_bg is .Some(cg) {
+            enc.begin_wide_compute("restir_gipt_to_tex", .None)
+            enc.set_compute_pipeline(b.copy_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, cg, [])
+            enc.dispatch_workgroups(gx, gy, 1u32)
+            enc.end_compute_pass()
+        }
+        return
+    }
+    if b.svgf_temp_bg_0 is .None
+        || b.svgf_bound_rad_id != radiance_buf.id
+        || b.svgf_bound_depth_id != depth_view.id
+        || b.svgf_bound_motion_id != motion_view.id
+        || b.svgf_bound_gbuf_a_id != gbuf_a.id
+        || b.svgf_bound_gbuf_b_id != gbuf_b.id
+    {
+        if b.svgf_temp_bg_0 is .Some(g) { k.let_go([g.lease]) }
+        if b.svgf_temp_bg_1 is .Some(g) { k.let_go([g.lease]) }
+        if b.svgf_at1_bg_0 is .Some(g) { k.let_go([g.lease]) }
+        if b.svgf_at1_bg_1 is .Some(g) { k.let_go([g.lease]) }
+        if b.svgf_at2_bg_0 is .Some(g) { k.let_go([g.lease]) }
+        if b.svgf_at2_bg_1 is .Some(g) { k.let_go([g.lease]) }
+        if b.svgf_at4_bg_0 is .Some(g) { k.let_go([g.lease]) }
+        if b.svgf_at4_bg_1 is .Some(g) { k.let_go([g.lease]) }
+        b.svgf_temp_bg_0 = .Some(k.dev.create_bind_group(b.svgf_temp_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            view(2u32, depth_view), whole(7u32, radiance_buf), view(11u32, motion_view),
+            whole(12u32, b.svgf_u_temp), whole(13u32, gbuf_a),
+            whole(14u32, b.svgf_hist_b), whole(15u32, b.svgf_hist_a), whole(16u32, b.svgf_ping_buf),
+        ])?)
+        b.svgf_temp_bg_1 = .Some(k.dev.create_bind_group(b.svgf_temp_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            view(2u32, depth_view), whole(7u32, radiance_buf), view(11u32, motion_view),
+            whole(12u32, b.svgf_u_temp), whole(13u32, gbuf_b),
+            whole(14u32, b.svgf_hist_a), whole(15u32, b.svgf_hist_b), whole(16u32, b.svgf_ping_buf),
+        ])?)
+        b.svgf_at1_bg_0 = .Some(k.dev.create_bind_group(b.svgf_atrous_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(12u32, b.svgf_u_at1), whole(13u32, gbuf_a), whole(17u32, b.svgf_ping_buf), whole(16u32, b.svgf_pong_buf),
+        ])?)
+        b.svgf_at1_bg_1 = .Some(k.dev.create_bind_group(b.svgf_atrous_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(12u32, b.svgf_u_at1), whole(13u32, gbuf_b), whole(17u32, b.svgf_ping_buf), whole(16u32, b.svgf_pong_buf),
+        ])?)
+        b.svgf_at2_bg_0 = .Some(k.dev.create_bind_group(b.svgf_atrous_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(12u32, b.svgf_u_at2), whole(13u32, gbuf_a), whole(17u32, b.svgf_pong_buf), whole(16u32, b.svgf_ping_buf),
+        ])?)
+        b.svgf_at2_bg_1 = .Some(k.dev.create_bind_group(b.svgf_atrous_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(12u32, b.svgf_u_at2), whole(13u32, gbuf_b), whole(17u32, b.svgf_pong_buf), whole(16u32, b.svgf_ping_buf),
+        ])?)
+        b.svgf_at4_bg_0 = .Some(k.dev.create_bind_group(b.svgf_final_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(12u32, b.svgf_u_at4), whole(13u32, gbuf_a), whole(17u32, b.svgf_ping_buf), view(8u32, b.resolved_view),
+        ])?)
+        b.svgf_at4_bg_1 = .Some(k.dev.create_bind_group(b.svgf_final_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(12u32, b.svgf_u_at4), whole(13u32, gbuf_b), whole(17u32, b.svgf_ping_buf), view(8u32, b.resolved_view),
+        ])?)
+        b.svgf_bound_rad_id = radiance_buf.id
+        b.svgf_bound_depth_id = depth_view.id
+        b.svgf_bound_motion_id = motion_view.id
+        b.svgf_bound_gbuf_a_id = gbuf_a.id
+        b.svgf_bound_gbuf_b_id = gbuf_b.id
+    }
+    let tp = GiPtSvgfParamsGpu {
+        dims_flags: u32x4(b.width, b.height, if opts.reset { 1u32 } else { 0u32 }, 0u32)
+        sigma: f32x4(1.0f32, 64.0f32, 4.0f32, 0.10f32)
+    }
+    let tp_b = std.pod.to_bytes<GiPtSvgfParamsGpu>(tp)
+    k.dev.queue_write_buffer(b.svgf_u_temp, 0u32, tp_b.view_of())?
+    let s0 = (slot & 1u32) == 0u32
+    let tbg = if s0 { b.svgf_temp_bg_0 } else { b.svgf_temp_bg_1 }
+    let a1bg = if s0 { b.svgf_at1_bg_0 } else { b.svgf_at1_bg_1 }
+    let a2bg = if s0 { b.svgf_at2_bg_0 } else { b.svgf_at2_bg_1 }
+    let a4bg = if s0 { b.svgf_at4_bg_0 } else { b.svgf_at4_bg_1 }
+    if tbg is .Some(g) {
+        enc.begin_wide_compute("restir_gipt_svgf_temporal", .None)
+        enc.set_compute_pipeline(b.svgf_temp_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g, [])
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+    if a1bg is .Some(g) {
+        enc.begin_wide_compute("restir_gipt_svgf_atrous_1", .None)
+        enc.set_compute_pipeline(b.svgf_atrous_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g, [])
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+    if a2bg is .Some(g) {
+        enc.begin_wide_compute("restir_gipt_svgf_atrous_2", .None)
+        enc.set_compute_pipeline(b.svgf_atrous_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g, [])
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+    if a4bg is .Some(g) {
+        enc.begin_wide_compute("restir_gipt_svgf_atrous_4", .None)
+        enc.set_compute_pipeline(b.svgf_final_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g, [])
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+    b.svgf_slot = (b.svgf_slot + 1u32) & 1u32
+}
+
+pub fn RestirGiPtLiveBridge.encode_resolve_tex(
+    mut b: RestirGiPtLiveBridge,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    radiance_buf: pe_gpu_abi.Buffer,
+    use_svgf: bool,
+    reset: bool,
+) fails { pe_gpu_abi.AbiError } {
+    if b.copy_bg is .None || b.bound_rad_id != radiance_buf.id {
+        if b.copy_bg is .Some(oldc) { k.let_go([oldc.lease]) }
+        b.copy_bg = .Some(k.dev.create_bind_group(b.copy_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(6u32, b.resolve_dims_buf), whole(7u32, radiance_buf), view(8u32, b.resolved_view),
+        ])?)
+        b.bound_rad_id = radiance_buf.id
+    }
+    let dims = GiPtResolveDimsGpu { dims: std.simd.u32x4.from_array([b.width, b.height, if reset { 1u32 } else { 0u32 }, 0u32]) }
+    let db = std.pod.to_bytes<GiPtResolveDimsGpu>(dims)
+    k.dev.queue_write_buffer(b.resolve_dims_buf, 0u32, db.view_of())?
+    let gx = (b.width + 7u32) / 8u32
+    let gy = (b.height + 7u32) / 8u32
+    if b.copy_bg is .Some(cg) {
+        let _ = use_svgf
+        enc.begin_wide_compute("restir_gipt_to_tex", .None)
+        enc.set_compute_pipeline(b.copy_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, cg, [])
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+}
+
+pub fn RestirGiPtLiveBridge.leave(b: RestirGiPtLiveBridge, mut k: pe_render.Keeper) {
+    if b.nrc is .Some(st) { st.leave(mut k) }
+    if b.nrc_hook is .Some(hk) { hk.leave(mut k) }
+    k.release(.Rest, b.resolved_tex)
+    k.release(.Rest, b.dummy_f32_tex)
+    k.release_buffer(.Rest, b.gbuf_info_buf)
+    k.release_buffer(.Rest, b.prev_clip_buf)
+    k.release_buffer(.Rest, b.resolve_dims_buf)
+    k.release_buffer(.Rest, b.svgf_u_temp)
+    k.release_buffer(.Rest, b.svgf_u_at1)
+    k.release_buffer(.Rest, b.svgf_u_at2)
+    k.release_buffer(.Rest, b.svgf_u_at4)
+    k.release_buffer(.Rest, b.svgf_hist_a)
+    k.release_buffer(.Rest, b.svgf_hist_b)
+    k.release_buffer(.Rest, b.svgf_ping_buf)
+    k.release_buffer(.Rest, b.svgf_pong_buf)
+    let leases = Vec.with_capacity<gpu.ResourceId>(22u64)
+    leases.push(b.module.lease)
+    leases.push(b.pack_pipe.lease)
+    leases.push(b.copy_pipe.lease)
+    leases.push(b.svgf_temp_pipe.lease)
+    leases.push(b.svgf_atrous_pipe.lease)
+    leases.push(b.svgf_final_pipe.lease)
+    leases.push(b.dummy_f32_view.lease)
+    leases.push(b.resolved_view.lease)
+    if b.pack_bg_0 is .Some(g) { leases.push(g.lease) }
+    if b.pack_bg_1 is .Some(g) { leases.push(g.lease) }
+    if b.copy_bg is .Some(g) { leases.push(g.lease) }
+    if b.svgf_temp_bg_0 is .Some(g) { leases.push(g.lease) }
+    if b.svgf_temp_bg_1 is .Some(g) { leases.push(g.lease) }
+    if b.svgf_at1_bg_0 is .Some(g) { leases.push(g.lease) }
+    if b.svgf_at1_bg_1 is .Some(g) { leases.push(g.lease) }
+    if b.svgf_at2_bg_0 is .Some(g) { leases.push(g.lease) }
+    if b.svgf_at2_bg_1 is .Some(g) { leases.push(g.lease) }
+    if b.svgf_at4_bg_0 is .Some(g) { leases.push(g.lease) }
+    if b.svgf_at4_bg_1 is .Some(g) { leases.push(g.lease) }
+    k.let_go(leases.view_of())
+}
+
+/// Alias matching `pe_render` teardown convention (`give_back` == `leave`).
+pub fn RestirGiPtLiveBridge.give_back(b: RestirGiPtLiveBridge, mut k: pe_render.Keeper) {
+    b.leave(mut k)
+}

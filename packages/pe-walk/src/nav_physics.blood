@@ -1,0 +1,432 @@
+/// The bodies that walking knows: shapes, poses and their changes.
+namespace pe_walk
+
+// ============================================================================
+// Rigid-Body Shapes, Collision Queries & Character Controller (`NavPhysics`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum NavBodyKind {
+    Static
+    Dynamic
+    Kinematic
+}
+
+pub fn NavBodyKind.name(k: NavBodyKind) -> str {
+    match k {
+        .Static => "static"
+        .Dynamic => "dynamic"
+        .Kinematic => "kinematic"
+    }
+}
+
+@derive(Eq)
+pub enum NavShape {
+    Sphere { radius: f32 }
+    Box { half_extents: [f32; 3] }
+    Capsule { radius: f32, half_height: f32 }
+    Cylinder { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
+    Cone { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
+    Convex { vertices: Vec<[f32; 3]>, triangles: Vec<[u32; 3]> }
+    Mesh { vertices: Vec<[f32; 3]>, triangles: Vec<[u32; 3]> }
+    Compound { parts: Vec<NavShape> }
+}
+
+pub fn NavShape.clone_shape(s: NavShape) -> NavShape {
+    match s {
+        .Sphere { radius } => .Sphere { radius }
+        .Box { half_extents } => .Box { half_extents }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Cylinder { radius, half_height, center, axis } => .Cylinder { radius, half_height, center, axis }
+        .Cone { radius, half_height, center, axis } => .Cone { radius, half_height, center, axis }
+        .Convex { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(vertices[i]) }
+            let ts = Vec.with_capacity<[u32; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            .Convex { vertices: move vs, triangles: move ts }
+        }
+        .Mesh { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(vertices[i]) }
+            let ts = Vec.with_capacity<[u32; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            .Mesh { vertices: move vs, triangles: move ts }
+        }
+        .Compound { parts } => {
+            let ps = Vec.with_capacity<NavShape>(parts.len())
+            for i in 0u64..parts.len() { ps.push(parts[i].clone_shape()) }
+            .Compound { parts: move ps }
+        }
+    }
+}
+
+@deterministic
+pub fn NavShape.is_soup(s: NavShape) -> bool {
+    match s {
+        .Mesh { .. } | .Compound { .. } => true
+        _ => false
+    }
+}
+
+@derive(Eq)
+pub struct NavBody {
+    pub kind: NavBodyKind
+    pub shape: NavShape
+    pub sensor: bool
+    pub enabled: bool
+    pub terrain: bool
+    pub layer: u32
+    pub mask: u32
+}
+
+pub fn NavBody.default_static_box(half_extents: [f32; 3]) -> NavBody {
+    NavBody {
+        kind: .Static
+        shape: .Box { half_extents }
+        sensor: false
+        enabled: true
+        terrain: true
+        layer: 1u32
+        mask: 0xffffffffu32
+    }
+}
+
+pub fn NavBody.default_kinematic_capsule(radius: f32, half_height: f32) -> NavBody {
+    NavBody {
+        kind: .Kinematic
+        shape: .Capsule { radius, half_height }
+        sensor: false
+        enabled: true
+        terrain: true
+        layer: 1u32
+        mask: 0xffffffffu32
+    }
+}
+
+pub fn NavBody.clone_body(b: NavBody) -> NavBody {
+    NavBody {
+        kind: b.kind
+        shape: b.shape.clone_shape()
+        sensor: b.sensor
+        enabled: b.enabled
+        terrain: b.terrain
+        layer: b.layer
+        mask: b.mask
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CharacterMove {
+    pub displacement: [f32; 3]
+    pub step_height: f32
+    pub snap_distance: f32
+    pub max_slope_degrees: f32
+    pub carry: bool
+}
+
+pub fn CharacterMove.zero() -> CharacterMove {
+    CharacterMove {
+        displacement: [0.0f32, 0.0f32, 0.0f32]
+        step_height: 0.3f32
+        snap_distance: 0.335f32
+        max_slope_degrees: 45.0f32
+        carry: true
+    }
+}
+
+@derive(Eq)
+pub struct NavHit {
+    pub id: str
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub distance: f32
+    pub penetration: f32
+}
+
+pub fn NavHit.clone_hit(h: NavHit) -> NavHit {
+    NavHit {
+        id: h.id.clone()
+        point: h.point
+        normal: h.normal
+        distance: h.distance
+        penetration: h.penetration
+    }
+}
+
+@derive(Eq)
+pub struct NavMovement {
+    pub displacement: [f32; 3]
+    pub grounded: bool
+    pub stepped: bool
+    pub blocked: bool
+    pub support: Option<str>
+    pub normal: [f32; 3]
+    pub hits: Vec<NavHit>
+}
+
+pub fn NavMovement.clone_movement(m: NavMovement) -> NavMovement {
+    let hits = Vec.with_capacity<NavHit>(m.hits.len())
+    for i in 0u64..m.hits.len() { hits.push(m.hits[i].clone_hit()) }
+    NavMovement {
+        displacement: m.displacement
+        grounded: m.grounded
+        stepped: m.stepped
+        blocked: m.blocked
+        support: match m.support { .Some(s) => .Some(s.clone()), .None => .None }
+        normal: m.normal
+        hits: move hits
+    }
+}
+
+@derive(Eq)
+pub struct NavPose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub enabled: bool
+    pub grounded: bool
+    pub support: Option<str>
+    pub movement: Option<NavMovement>
+}
+
+pub fn NavPose.clone_pose(p: NavPose) -> NavPose {
+    NavPose {
+        translation: p.translation
+        rotation: p.rotation
+        velocity: p.velocity
+        angular_velocity: p.angular_velocity
+        enabled: p.enabled
+        grounded: p.grounded
+        support: match p.support { .Some(s) => .Some(s.clone()), .None => .None }
+        movement: match p.movement { .Some(m) => .Some(m.clone_movement()), .None => .None }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavBodyAction {
+    Enabled { enabled: bool }
+    Velocity { velocity: [f32; 3] }
+    Rotation { rotation: [f32; 4] }
+    AngularVelocity { angular_velocity: [f32; 3] }
+    Teleport { translation: [f32; 3], rotation: [f32; 4] }
+    KinematicTarget { translation: [f32; 3], rotation: [f32; 4] }
+    MoveAndSlide { mv: CharacterMove }
+}
+
+/// The world boxes of all that a version of a shape changed
+@derive(Eq)
+pub struct ShapeChange { pub version: u64, pub boxes: Vec<[[f32; 3]; 2]> }
+
+@derive(Eq)
+pub struct NavBodyEntry {
+    pub id: str
+    pub body: NavBody
+    pub pose: NavPose
+    pub shape_version: u64
+    /// What changed in its last versions, where that is known
+    pub shape_changes: Vec<ShapeChange>
+    pub pending_move: Option<CharacterMove>
+    pub pending_target: Option<([f32; 3], [f32; 4])>
+}
+
+pub fn NavBodyEntry.clone_entry(e: NavBodyEntry) -> NavBodyEntry {
+    NavBodyEntry {
+        id: e.id.clone()
+        body: e.body.clone_body()
+        pose: e.pose.clone_pose()
+        shape_version: e.shape_version
+        shape_changes: Vec.from_fn<ShapeChange>(e.shape_changes.len(), |i| ShapeChange { version: e.shape_changes[i].version, boxes: e.shape_changes[i].boxes.clone() })
+        pending_move: e.pending_move
+        pending_target: e.pending_target
+    }
+}
+
+@derive(Copy, Eq)
+pub struct NavQueryFilter {
+    pub terrain: bool
+    pub sensors: bool
+    /// The place of a body that the question looks through, or `NO_PLACE`
+    pub ignore: u32
+    pub limit: u64
+    pub layer: u32
+    pub mask: u32
+}
+
+pub fn NavQueryFilter.default() -> NavQueryFilter {
+    NavQueryFilter {
+        terrain: false
+        sensors: false
+        ignore: NO_PLACE
+        limit: 1u64
+        layer: 1u32
+        mask: 0xffffffffu32
+    }
+}
+
+/// Deterministic 3D physics world supporting exact static/live queries and `MoveAndSlide`.
+pub struct NavPhysics {
+    pub terrain_layer: u32
+    pub is_2d: bool
+    pub entries: pe_codec.SortedMap<NavBodyEntry>
+}
+
+pub fn NavPhysics.new() -> NavPhysics {
+    NavPhysics {
+        terrain_layer: 1u32
+        is_2d: false
+        entries: pe_codec.SortedMap.new<NavBodyEntry>()
+    }
+}
+
+pub fn NavPhysics.clone_physics(p: NavPhysics) -> NavPhysics {
+    let entries = pe_codec.SortedMap.with_capacity<NavBodyEntry>(p.entries.len())
+    for i in 0u64..p.entries.len() {
+        if p.entries.key_at(i) is .Some(k) && p.entries.val_at_view(i) is .Some(v) {
+            let _ = entries.insert(k.to_owned(), v.clone_entry())
+        }
+    }
+    NavPhysics {
+        terrain_layer: p.terrain_layer
+        is_2d: p.is_2d
+        entries: move entries
+    }
+}
+
+@inline pub fn NavPhysics.len(p: NavPhysics) -> u64 { p.entries.len() }
+
+/// Here a body has the number of its place among the names, which holds until one is added
+@deterministic
+pub fn NavPhysics.number_of(p: NavPhysics, id: str) -> Option<BodyNo> {
+    if p.place_named(id) is .Some(i) { .Some(BodyNo { index: i.to_u32(), generation: 0u32 }) } else { .None }
+}
+
+/// The body at a place below `len`
+@deterministic @inline
+fn NavPhysics.at(p: NavPhysics, place: u64) -> view NavBodyEntry from { p } { p.entries.val(place) }
+
+@deterministic
+fn NavPhysics.place_named(p: NavPhysics, id: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = p.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(k) = p.entries.key_at(mid) else { return .None }
+        match pe_codec.cmp_str_bytes(k, id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+pub fn NavPhysics.insert(
+    mut p: NavPhysics,
+    id: str,
+    body: NavBody,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) fails { NavError } {
+    if !pe_plugin.valid_id(id) { fail nav_err("invalid body id '${id}'") }
+    let pose = NavPose {
+        translation
+        rotation
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+        enabled: body.enabled
+        grounded: false
+        support: .None
+        movement: .None
+    }
+    let _ = p.entries.insert(id.clone(), NavBodyEntry {
+        id: id.clone()
+        body: body.clone_body()
+        pose: move pose
+        shape_version: 0u64
+        shape_changes: Vec.new<ShapeChange>()
+        pending_move: .None
+        pending_target: .None
+    })
+}
+
+pub fn NavPhysics.body_view(p: NavPhysics, id: str) -> Option<view NavBodyEntry> {
+    p.entries.get_view(id)
+}
+
+pub fn NavPhysics.shape_version(p: NavPhysics, id: str) -> u64 {
+    match p.entries.get_view(id) {
+        .Some(e) => e.shape_version
+        .None => 0u64
+    }
+}
+
+pub fn NavPhysics.replace_shape(mut p: NavPhysics, id: str, shape: NavShape) fails { NavError } {
+    let .Some(old) = p.entries.get_view(id) else { fail nav_err("unknown body '${id}'") }
+    let next = old.clone_entry()
+    next.body.shape = shape.clone_shape()
+    next.shape_version += 1u64
+    next.shape_changes.clear()
+    let _ = p.entries.insert(id.clone(), move next)
+}
+
+/// So many versions of a shape `reshaped` remembers
+const SHAPES_KNOWN: u64 = 4u64
+
+/// `replace_shape` where only what lies in `boxes` changed, in the world: a wall that lost a stone, for example
+pub fn NavPhysics.replace_parts(mut p: NavPhysics, id: str, shape: NavShape, boxes: [[[f32; 3]; 2]]) fails { NavError } {
+    let .Some(old) = p.entries.get_view(id) else { fail nav_err("unknown body '${id}'") }
+    let next = old.clone_entry()
+    next.body.shape = shape.clone_shape()
+    next.shape_version += 1u64
+    if next.shape_changes.len() == SHAPES_KNOWN { let _ = next.shape_changes.try_remove(0u64) }
+    next.shape_changes.push(ShapeChange { version: next.shape_version, boxes: boxes.to_vec() })
+    let _ = p.entries.insert(id.clone(), move next)
+}
+
+@deterministic
+fn NavPhysics.changes_of_shape(p: NavPhysics, place: u64, since: u64) -> Option<Vec<[[f32; 3]; 2]>> {
+    let .Some(e) = p.entries.val_at_view(place) else { return .None }
+    let out: Vec<[[f32; 3]; 2]> = []
+    let later = 0u64
+    for c in e.shape_changes {
+        if c.version <= since { continue }
+        later += 1u64
+        for b in c.boxes { out.push(b) }
+    }
+    if since > e.shape_version || later != e.shape_version - since { return .None }
+    .Some(move out)
+}
+
+pub fn NavPhysics.apply(mut p: NavPhysics, id: str, action: NavBodyAction) fails { NavError } {
+    let .Some(old) = p.entries.get_view(id) else { fail nav_err("unknown body '${id}'") }
+    let next = old.clone_entry()
+    match action {
+        .Enabled { enabled } => {
+            next.pose.enabled = enabled
+            next.body.enabled = enabled
+        }
+        .Velocity { velocity } => {
+            next.pose.velocity = velocity
+        }
+        .Rotation { rotation } => {
+            next.pose.rotation = rotation
+        }
+        .AngularVelocity { angular_velocity } => {
+            next.pose.angular_velocity = angular_velocity
+        }
+        .Teleport { translation, rotation } => {
+            next.pose.translation = translation
+            next.pose.rotation = rotation
+            next.pose.velocity = [0.0f32, 0.0f32, 0.0f32]
+        }
+        .KinematicTarget { translation, rotation } => {
+            next.pending_target = .Some((translation, rotation))
+        }
+        .MoveAndSlide { mv } => {
+            next.pending_move = .Some(mv)
+        }
+    }
+    let _ = p.entries.insert(id.clone(), move next)
+}

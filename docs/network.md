@@ -150,7 +150,7 @@ A proposal can include `condition:{tick:52,observer:"pilot",target:"beacon",mete
 
 ### Replace the host transport
 
-The [Venom transport contract](../plugins/network/src/transport.blood) defines `HostRequest` for received messages and file reads, and `HostReply` for status, content type and bytes. The [room host](../plugins/network/src/ws_host.blood) checks the room and processes requests. Socket and TLS resources belong to the native host.
+The [Venom transport contract](../plugins/network/src/transport.blood) defines `HostRequest` for received messages and file reads, and `HostReply` for status, content type and bytes. The [room host](../plugins/network/src/room_requests.blood) checks the room and processes requests. Socket and TLS resources belong to the native host.
 
 With `transport:"tcp-json"`, each native connection sends one line of UTF-8 JSON, such as `{"invitation":"<private>","message":{"op":"sync","handshake":{...}}}`, followed by a newline. The response contains `status` and `body`, followed by a newline and connection close. TCP mode serves messages only. For a reconnect send `disconnect`, then `rejoin` with the handshake and a new random `attempt` string. If that reply is lost, repeat the exact request with the original attempt ID to recover the rotated invitation.
 

@@ -1,0 +1,555 @@
+/// Bit readers, entropy tables, default distributions and the checksum of Zstandard.
+namespace pe_importers
+
+pub const ZSTD_MAGIC: u32 = 0xFD2F_B528u32
+const ZSTD_SKIP_LO: u32 = 0x184D_2A50u32
+const ZSTD_SKIP_HI: u32 = 0x184D_2A5Fu32
+const ZSTD_MAX_BLOCK_SIZE: u64 = 128u64 * 1024u64
+const ZSTD_MAX_WINDOW_SIZE: u64 = 128u64 * 1024u64 * 1024u64
+
+// ============================================================================
+// Forward LSB-first & Reverse MSB-first Bit Readers
+// ============================================================================
+
+priv struct ZstdFwdBits {
+    data: [u8]
+    bit_pos: u64
+}
+
+fn ZstdFwdBits.new(data: [u8]) -> ZstdFwdBits {
+    ZstdFwdBits { data, bit_pos: 0u64 }
+}
+
+fn ZstdFwdBits.get_bits(mut r: ZstdFwdBits, n: u64) -> u32 fails { ImportError } {
+    if n == 0u64 { return 0u32 }
+    if r.bit_pos + n > r.data.len() * 8u64 {
+        fail .InvalidData { reason: "truncated Zstandard bit header" }
+    }
+    let val: u32 = 0u32
+    for i in 0u64..n {
+        let bp = r.bit_pos + i
+        let b = (r.data[bp / 8u64] >> (bp % 8u64).to_u8()) & 1u8
+        val |= b.to_u32() << i.to_u32()
+    }
+    r.bit_pos += n
+    val
+}
+
+priv fn ZstdFwdBits.return_bits(mut r: ZstdFwdBits, n: u64) {
+    if r.bit_pos >= n { r.bit_pos -= n } else { r.bit_pos = 0u64 }
+}
+
+priv fn ZstdFwdBits.bytes_consumed(r: ZstdFwdBits) -> u64 {
+    (r.bit_pos + 7u64) / 8u64
+}
+
+priv struct ZstdRevBits {
+    data: [u8]
+    /// Number of remaining unread bits (can become negative when zero-padded past bit 0).
+    rem: i64
+}
+
+fn ZstdRevBits.init(data: [u8]) -> ZstdRevBits fails { ImportError } {
+    if data.is_empty() {
+        fail .InvalidData { reason: "empty Zstandard reverse bitstream" }
+    }
+    let r = ZstdRevBits { data, rem: (data.len() * 8u64).to_i64() }
+    // Skip trailing 0 padding and consume sentinel 1 bit in the last byte.
+    let skipped: u32 = 0u32
+    while true {
+        let b = r.get_bits(1u8)
+        skipped += 1u32
+        if b == 1u32 || skipped > 8u32 { break }
+    }
+    if skipped > 8u32 {
+        fail .InvalidData { reason: "invalid Zstandard reverse bitstream sentinel" }
+    }
+    r
+}
+
+fn ZstdRevBits.get_bits(mut r: ZstdRevBits, n: u8) -> u32 {
+    if n == 0u8 { return 0u32 }
+    let val: u32 = 0u32
+    let cnt = n.to_i64()
+    for _i in 0i64..cnt {
+        r.rem -= 1i64
+        val = val << 1u32
+        if r.rem >= 0i64 {
+            let bp = r.rem.to_u64()
+            let bit = (r.data[bp / 8u64] >> (bp % 8u64).to_u8()) & 1u8
+            val |= bit.to_u32()
+        }
+    }
+    val
+}
+
+// ============================================================================
+// FSE Table & Decoder
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct FseEntry {
+    base_line: u32
+    num_bits: u8
+    symbol: u8
+}
+
+priv struct FseTable {
+    max_symbol: u8
+    accuracy_log: u8
+    decode: Vec<FseEntry>
+}
+
+fn FseTable.new(max_symbol: u8) -> FseTable {
+    FseTable { max_symbol, accuracy_log: 0u8, decode: Vec.new<FseEntry>() }
+}
+
+priv fn zstd_highest_bit(x: u32) -> u32 {
+    if x == 0u32 { return 0u32 }
+    32u32 - std.u32.leading_zeros(x)
+}
+
+priv fn fse_next_pos(p: u64, table_size: u64) -> u64 {
+    (p + (table_size >> 1u64) + (table_size >> 3u64) + 3u64) & (table_size - 1u64)
+}
+
+priv fn fse_calc_baseline_numbits(total: u32, sym_states: u32, state_num: u32) -> (u32, u8) {
+    if sym_states == 0u32 { return (0u32, 0u8) }
+    let hb = zstd_highest_bit(sym_states)
+    let slices = if (1u32 << (hb - 1u32)) == sym_states { sym_states } else { 1u32 << hb }
+    let double_slices = slices - sym_states
+    let single_slices = sym_states - double_slices
+    let slice_width = total / slices
+    let nbits = zstd_highest_bit(slice_width) - 1u32
+    if state_num < double_slices {
+        let bl = single_slices * slice_width + state_num * slice_width * 2u32
+        (bl, (nbits + 1u32).to_u8())
+    } else {
+        let shifted = state_num - double_slices
+        (shifted * slice_width, nbits.to_u8())
+    }
+}
+
+fn FseTable.build_from_probs(mut t: FseTable, acc_log: u8, probs: [i32]) fails { ImportError } {
+    if acc_log == 0u8 || acc_log > 15u8 {
+        fail .InvalidData { reason: "invalid Zstandard FSE accuracy log" }
+    }
+    if probs.len() > t.max_symbol.to_u64() + 1u64 {
+        fail .InvalidData { reason: "Zstandard FSE table has too many symbols" }
+    }
+    let table_size = 1u64 << acc_log.to_u64()
+    t.accuracy_log = acc_log
+    t.decode = Vec.filled<FseEntry>(table_size, FseEntry { base_line: 0u32, num_bits: 0u8, symbol: 0u8 })
+
+    let neg_idx = table_size
+    for sym in 0u64..probs.len() {
+        if probs[sym] == -1i32 {
+            if neg_idx == 0u64 {
+                fail .InvalidData { reason: "invalid Zstandard FSE probability sum" }
+            }
+            neg_idx -= 1u64
+            t.decode[neg_idx] = FseEntry { base_line: 0u32, num_bits: acc_log, symbol: sym.to_u8() }
+        }
+    }
+
+    let pos: u64 = 0u64
+    let placed: u64 = 0u64
+    for sym in 0u64..probs.len() {
+        let p = probs[sym]
+        if p <= 0i32 { continue }
+        for _k in 0i32..p {
+            if placed >= neg_idx {
+                fail .InvalidData { reason: "Zstandard FSE table overflow" }
+            }
+            t.decode[pos].symbol = sym.to_u8()
+            placed += 1u64
+            pos = fse_next_pos(pos, table_size)
+            let guard: u64 = 0u64
+            while pos >= neg_idx && guard < table_size {
+                pos = fse_next_pos(pos, table_size)
+                guard += 1u64
+            }
+        }
+    }
+    if placed != neg_idx {
+        fail .InvalidData { reason: "Zstandard FSE table incomplete" }
+    }
+
+    let counts = Vec.filled<u32>(probs.len(), 0u32)
+    for idx in 0u64..neg_idx {
+        let sym = t.decode[idx].symbol.to_u64()
+        let prob = probs[sym].to_u32()
+        let c = counts[sym]
+        let (bl, nb) = fse_calc_baseline_numbits(table_size.to_u32(), prob, c)
+        if nb > acc_log {
+            fail .InvalidData { reason: "Zstandard FSE num_bits exceeds accuracy log" }
+        }
+        counts[sym] = c + 1u32
+        t.decode[idx].base_line = bl
+        t.decode[idx].num_bits = nb
+    }
+}
+
+fn FseTable.read_and_build(mut t: FseTable, src: [u8], max_log: u8) -> u64 fails { ImportError } {
+    let br = ZstdFwdBits.new(src)
+    let acc_log = (5u32 + br.get_bits(4u64)?).to_u8()
+    if acc_log > max_log {
+        fail .InvalidData { reason: "Zstandard FSE accuracy log exceeds max" }
+    }
+    let prob_sum = 1u32 << acc_log.to_u32()
+    let prob_cnt: u32 = 0u32
+    let probs = Vec.with_capacity<i32>(64u64)
+
+    while prob_cnt < prob_sum {
+        let max_rem = prob_sum - prob_cnt + 1u32
+        let bits_to_read = zstd_highest_bit(max_rem)
+        let unchecked = br.get_bits(bits_to_read.to_u64())?
+        let low_thresh = ((1u32 << bits_to_read) - 1u32) - max_rem
+        let mask = (1u32 << (bits_to_read - 1u32)) - 1u32
+        let small = unchecked & mask
+        let val = if small < low_thresh {
+            br.return_bits(1u64)
+            small
+        } else if unchecked > mask {
+            unchecked - low_thresh
+        } else {
+            unchecked
+        }
+        let prob = val.to_i32() - 1i32
+        probs.push(prob)
+        if prob != 0i32 {
+            if prob > 0i32 { prob_cnt += prob.to_u32() } else { prob_cnt += 1u32 }
+        } else {
+            while true {
+                let skip = br.get_bits(2u64)?.to_u64()
+                for _s in 0u64..skip { probs.push(0i32) }
+                if probs.len() > t.max_symbol.to_u64() + 2u64 {
+                    fail .InvalidData { reason: "Zstandard FSE zero-run exceeds max symbol" }
+                }
+                if skip != 3u64 { break }
+            }
+        }
+        if probs.len() > t.max_symbol.to_u64() + 1u64 {
+            fail .InvalidData { reason: "Zstandard FSE symbol count exceeds max" }
+        }
+    }
+    if prob_cnt != prob_sum {
+        fail .InvalidData { reason: "Zstandard FSE probability sum mismatch" }
+    }
+    t.build_from_probs(acc_log, probs.view_of())?
+    br.bytes_consumed()
+}
+
+priv fn fse_init_state(t: FseTable, mut br: ZstdRevBits) -> FseEntry fails { ImportError } {
+    if t.accuracy_log == 0u8 || t.decode.is_empty() {
+        fail .InvalidData { reason: "uninitialized Zstandard FSE table" }
+    }
+    let idx = br.get_bits(t.accuracy_log).to_u64()
+    if idx >= t.decode.len() {
+        fail .InvalidData { reason: "Zstandard FSE state out of bounds" }
+    }
+    t.decode[idx]
+}
+
+priv fn fse_update_state(t: FseTable, st: FseEntry, mut br: ZstdRevBits) -> FseEntry fails { ImportError } {
+    let add = br.get_bits(st.num_bits)
+    let next_idx = (st.base_line + add).to_u64()
+    if next_idx >= t.decode.len() {
+        fail .InvalidData { reason: "Zstandard FSE next state out of bounds" }
+    }
+    t.decode[next_idx]
+}
+
+// ============================================================================
+// Huff0 Literals Table & Decoder
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct HuffEntry {
+    symbol: u8
+    num_bits: u8
+}
+
+priv struct ZstdHuffTable {
+    max_num_bits: u8
+    decode: Vec<HuffEntry>
+}
+
+fn ZstdHuffTable.new() -> ZstdHuffTable {
+    ZstdHuffTable { max_num_bits: 0u8, decode: Vec.new<HuffEntry>() }
+}
+
+fn ZstdHuffTable.build(mut ht: ZstdHuffTable, src: [u8]) -> u64 fails { ImportError } {
+    if src.is_empty() {
+        fail .InvalidData { reason: "empty Zstandard Huffman header" }
+    }
+    let header = src[0u64]
+    let weights = Vec.with_capacity<u8>(256u64)
+    let bytes_read: u64 = 0u64
+
+    if header < 128u8 {
+        let comp_len = header.to_u64()
+        if 1u64 + comp_len > src.len() {
+            fail .InvalidData { reason: "truncated Zstandard FSE-compressed Huffman weights" }
+        }
+        let fse_slice = src[1u64..1u64 + comp_len]
+        let fse_tab = FseTable.new(255u8)
+        let fse_hdr_bytes = fse_tab.read_and_build(fse_slice, 6u8)?
+        if fse_hdr_bytes > comp_len {
+            fail .InvalidData { reason: "Zstandard Huffman FSE table exceeds header size" }
+        }
+        let stream = fse_slice[fse_hdr_bytes..comp_len]
+        let br = ZstdRevBits.init(stream)?
+        let st1 = fse_init_state(fse_tab, mut br)?
+        let st2 = fse_init_state(fse_tab, mut br)?
+        while true {
+            weights.push(st1.symbol)
+            st1 = fse_update_state(fse_tab, st1, mut br)?
+            if br.rem <= -1i64 {
+                weights.push(st2.symbol)
+                break
+            }
+            weights.push(st2.symbol)
+            st2 = fse_update_state(fse_tab, st2, mut br)?
+            if br.rem <= -1i64 {
+                weights.push(st1.symbol)
+                break
+            }
+            if weights.len() > 255u64 {
+                fail .InvalidData { reason: "Zstandard Huffman weights exceed 255 symbols" }
+            }
+        }
+        bytes_read = 1u64 + comp_len
+    } else {
+        let num_weights = (header - 127u8).to_u64()
+        let bytes_needed = (num_weights + 1u64) / 2u64
+        if 1u64 + bytes_needed > src.len() {
+            fail .InvalidData { reason: "truncated Zstandard direct Huffman weights" }
+        }
+        for i in 0u64..num_weights {
+            let b = src[1u64 + i / 2u64]
+            let w = if i % 2u64 == 0u64 { b >> 4u8 } else { b & 15u8 }
+            weights.push(w)
+        }
+        bytes_read = 1u64 + bytes_needed
+    }
+
+    let weight_sum: u32 = 0u32
+    for i in 0u64..weights.len() {
+        let w = weights[i]
+        if w > 11u8 {
+            fail .InvalidData { reason: "Zstandard Huffman weight exceeds 11" }
+        }
+        if w > 0u8 { weight_sum += 1u32 << (w - 1u8).to_u32() }
+    }
+    if weight_sum == 0u32 {
+        fail .InvalidData { reason: "Zstandard Huffman table has zero weight sum" }
+    }
+    let max_bits = zstd_highest_bit(weight_sum).to_u8()
+    if max_bits == 0u8 || max_bits > 11u8 {
+        fail .InvalidData { reason: "Zstandard Huffman max_bits out of range" }
+    }
+    let left_over = (1u32 << max_bits.to_u32()) - weight_sum
+    if left_over == 0u32 || (left_over & (left_over - 1u32)) != 0u32 {
+        fail .InvalidData { reason: "Zstandard Huffman leftover weight is not a power of 2" }
+    }
+    let last_weight = zstd_highest_bit(left_over).to_u8()
+
+    let num_syms = weights.len() + 1u64
+    let sym_bits = Vec.filled<u8>(num_syms, 0u8)
+    let bit_ranks = Vec.filled<u32>(max_bits.to_u64() + 1u64, 0u32)
+    for s in 0u64..weights.len() {
+        if weights[s] > 0u8 {
+            let nb = max_bits + 1u8 - weights[s]
+            sym_bits[s] = nb
+            bit_ranks[nb.to_u64()] += 1u32
+        }
+    }
+    let last_nb = max_bits + 1u8 - last_weight
+    sym_bits[weights.len()] = last_nb
+    bit_ranks[last_nb.to_u64()] += 1u32
+
+    let tab_len = 1u64 << max_bits.to_u64()
+    let decode = Vec.filled<HuffEntry>(tab_len, HuffEntry { symbol: 0u8, num_bits: 0u8 })
+    let rank_idx = Vec.filled<u64>(max_bits.to_u64() + 1u64, 0u64)
+    let cur_b = max_bits.to_u64()
+    while cur_b >= 1u64 {
+        rank_idx[cur_b - 1u64] = rank_idx[cur_b] + bit_ranks[cur_b].to_u64() * (1u64 << (max_bits.to_u64() - cur_b))
+        cur_b -= 1u64
+    }
+    if rank_idx[0u64] != tab_len {
+        fail .InvalidData { reason: "Zstandard Huffman table rank mismatch" }
+    }
+    for s in 0u64..num_syms {
+        let nb = sym_bits[s]
+        if nb > 0u8 {
+            let base = rank_idx[nb.to_u64()]
+            let span = 1u64 << (max_bits - nb).to_u64()
+            rank_idx[nb.to_u64()] = base + span
+            for k in 0u64..span {
+                decode[base + k] = HuffEntry { symbol: s.to_u8(), num_bits: nb }
+            }
+        }
+    }
+    ht.max_num_bits = max_bits
+    ht.decode = move decode
+    bytes_read
+}
+
+priv fn huff_decode_stream(ht: ZstdHuffTable, stream: [u8], mut target: Vec<u8>, max_out: u64) fails { ImportError } {
+    let br = ZstdRevBits.init(stream)?
+    let max_b = ht.max_num_bits
+    let mask = (1u64 << max_b.to_u64()) - 1u64
+    let state = br.get_bits(max_b).to_u64()
+    let end_rem = 0i64 - max_b.to_i64()
+    while br.rem > end_rem {
+        if target.len() >= max_out {
+            fail .InvalidData { reason: "Zstandard Huffman literal stream exceeds regenerated size" }
+        }
+        let e = ht.decode[state]
+        target.push(e.symbol)
+        let nb = e.num_bits
+        let next_bits = br.get_bits(nb).to_u64()
+        state = ((state << nb.to_u64()) & mask) | next_bits
+    }
+    if br.rem != end_rem {
+        fail .InvalidData { reason: "Zstandard Huffman literal stream misaligned at end" }
+    }
+}
+
+// ============================================================================
+// Predefined Distributions & Sequence Codes
+// ============================================================================
+
+const LL_DEFAULT_PROBS: [i32; 36] = [
+    4i32, 3i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 1i32, 1i32, 1i32,
+    2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 3i32, 2i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+    -1i32, -1i32, -1i32, -1i32
+]
+
+const ML_DEFAULT_PROBS: [i32; 53] = [
+    1i32, 4i32, 3i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+    1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+    1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+    -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32
+]
+
+const OF_DEFAULT_PROBS: [i32; 29] = [
+    1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 2i32, 2i32, 2i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+    1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, -1i32, -1i32, -1i32, -1i32, -1i32
+]
+
+const LL_BASES: [u32; 36] = [
+    0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32,
+    16u32, 18u32, 20u32, 22u32, 24u32, 28u32, 32u32, 40u32, 48u32, 64u32, 128u32, 256u32, 512u32,
+    1024u32, 2048u32, 4096u32, 8192u32, 16384u32, 32768u32, 65536u32
+]
+const LL_BITS: [u8; 36] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8
+]
+
+const ML_BASES: [u32; 53] = [
+    3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32,
+    19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32, 27u32, 28u32, 29u32, 30u32, 31u32, 32u32, 33u32, 34u32,
+    35u32, 37u32, 39u32, 41u32, 43u32, 47u32, 51u32, 59u32, 67u32, 83u32, 99u32, 131u32, 259u32, 515u32,
+    1027u32, 2051u32, 4099u32, 8195u32, 16387u32, 32771u32, 65539u32
+]
+const ML_BITS: [u8; 53] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 5u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8
+]
+
+// ============================================================================
+// XXH64 Content Checksum (RFC 8878 Section 3.1.1.1.1.4)
+// ============================================================================
+
+const XXH_P1: u64 = 0x9E37_79B1_85EB_CA87u64
+const XXH_P2: u64 = 0xC2B2_AE3D_27D4_EB4Fu64
+const XXH_P3: u64 = 0x1656_67B1_9E37_79F9u64
+const XXH_P4: u64 = 0x85EB_CA77_C2B2_AE63u64
+const XXH_P5: u64 = 0x27D4_EB2F_1656_67C5u64
+
+priv fn xxh_rotl64(x: u64, r: u32) -> u64 {
+    (x << r.to_u64()) | (x >> (64u32 - r).to_u64())
+}
+
+priv fn xxh_round(acc: u64, lane: u64) -> u64 {
+    let a = std.u64.wrapping_add(acc, std.u64.wrapping_mul(lane, XXH_P2))
+    std.u64.wrapping_mul(xxh_rotl64(a, 31u32), XXH_P1)
+}
+
+priv fn xxh_merge(acc: u64, val: u64) -> u64 {
+    let v = xxh_round(0u64, val)
+    let a = acc ^ v
+    std.u64.wrapping_add(std.u64.wrapping_mul(a, XXH_P1), XXH_P4)
+}
+
+priv fn xxh_rd64(b: [u8], at: u64) -> u64 {
+    b[at].to_u64()
+        | (b[at + 1u64].to_u64() << 8u64)
+        | (b[at + 2u64].to_u64() << 16u64)
+        | (b[at + 3u64].to_u64() << 24u64)
+        | (b[at + 4u64].to_u64() << 32u64)
+        | (b[at + 5u64].to_u64() << 40u64)
+        | (b[at + 6u64].to_u64() << 48u64)
+        | (b[at + 7u64].to_u64() << 56u64)
+}
+
+priv fn xxh_rd32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64()
+        | (b[at + 1u64].to_u64() << 8u64)
+        | (b[at + 2u64].to_u64() << 16u64)
+        | (b[at + 3u64].to_u64() << 24u64)
+}
+
+priv fn xxh64(data: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    let p: u64 = 0u64
+    let h: u64 = 0u64
+    if len >= 32u64 {
+        let v1 = std.u64.wrapping_add(std.u64.wrapping_add(seed, XXH_P1), XXH_P2)
+        let v2 = std.u64.wrapping_add(seed, XXH_P2)
+        let v3 = seed
+        let v4 = std.u64.wrapping_sub(seed, XXH_P1)
+        while p + 32u64 <= len {
+            v1 = xxh_round(v1, xxh_rd64(data, p))
+            v2 = xxh_round(v2, xxh_rd64(data, p + 8u64))
+            v3 = xxh_round(v3, xxh_rd64(data, p + 16u64))
+            v4 = xxh_round(v4, xxh_rd64(data, p + 24u64))
+            p += 32u64
+        }
+        h = std.u64.wrapping_add(
+            std.u64.wrapping_add(xxh_rotl64(v1, 1u32), xxh_rotl64(v2, 7u32)),
+            std.u64.wrapping_add(xxh_rotl64(v3, 12u32), xxh_rotl64(v4, 18u32)),
+        )
+        h = xxh_merge(h, v1)
+        h = xxh_merge(h, v2)
+        h = xxh_merge(h, v3)
+        h = xxh_merge(h, v4)
+    } else {
+        h = std.u64.wrapping_add(seed, XXH_P5)
+    }
+    h = std.u64.wrapping_add(h, len)
+    while p + 8u64 <= len {
+        let k1 = xxh_round(0u64, xxh_rd64(data, p))
+        h = std.u64.wrapping_add(std.u64.wrapping_mul(xxh_rotl64(h ^ k1, 27u32), XXH_P1), XXH_P4)
+        p += 8u64
+    }
+    if p + 4u64 <= len {
+        h ^= std.u64.wrapping_mul(xxh_rd32(data, p), XXH_P1)
+        h = std.u64.wrapping_add(std.u64.wrapping_mul(xxh_rotl64(h, 23u32), XXH_P2), XXH_P3)
+        p += 4u64
+    }
+    while p < len {
+        h ^= std.u64.wrapping_mul(data[p].to_u64(), XXH_P5)
+        h = std.u64.wrapping_mul(xxh_rotl64(h, 11u32), XXH_P1)
+        p += 1u64
+    }
+    h ^= h >> 33u64
+    h = std.u64.wrapping_mul(h, XXH_P2)
+    h ^= h >> 29u64
+    h = std.u64.wrapping_mul(h, XXH_P3)
+    h ^ (h >> 32u64)
+}

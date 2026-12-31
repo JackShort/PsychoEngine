@@ -1,0 +1,116 @@
+/// Tests of the effect presentation.
+namespace pe_vfx
+
+// ============================================================================
+// Pure-Venom Wiring Tests (`VfxRenderPlugin` & `VfxPresentation` Lazy Niagara)
+// ============================================================================
+
+test "vfx_render_plugin_lazy_niagara_auto_activation_and_zero_leaks" {
+    let rp = VfxRenderPlugin {}
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 99u64)
+    dev.begin_frame()
+    dev.configure_surface(320u32, 180u32, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let _ = dev.finish_frame()
+
+    // 1. Default dormant/small emitter allocates ZERO Niagara GPU resources!
+    assert !inst.has_niagara_gpu()
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 2.0f32, 8.0f32),
+        sun_dir: pe_math.Vec3.new(0.3f32, 0.8f32, 0.5f32).normalize(),
+        sun_strength: 1.5f32, weather: pe_math.Vec4.zero(), storm: pe_math.Vec4.zero(),
+        screen: pe_math.Vec4.new(320.0f32, 180.0f32, 1.0f32, 1.0f32),
+        time_seconds: 0.1f32, dt: VFX_DT, tick: 1u32, alpha: 1.0f32, gpu_frame: 1u32,
+        reset: false, camera_cut: false, restart: false, compact_profile: false, offline: false,
+        origin: pe_math.Vec3.zero(),
+    }
+    let small_state = VfxState.from_preset("campfire", 1u32, [0.0f32, 0.0f32, 0.0f32])?
+    assert vfx_state_requests_niagara(small_state) is .None
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, small_state, frame)?
+    let _ = dev.finish_frame()
+    assert !inst.has_niagara_gpu()
+    assert !inst.niagara_active
+
+    // 2. Multi-emitter scene (`niagara_sparks` sprites + `niagara_shards` 3D mesh with `OP_COLLIDE`) auto-activates BOTH stages!
+    let doc = parse_json_str(r#"{"schema":1,"id":"niagara_auto","seed":7,"emitters":[{"id":"niagara_sparks","capacity":8192,"spawn":{"rate":1200,"bursts":[{"time":0,"count":2048}]},"shape":{"type":"sphere","radius":1.5},"init":{"life":2.0,"width":0.06,"velocity":[0,3,0],"spread":[1,1,1],"tint":[1.0,0.6,0.2,1.0]},"update":[{"id":"g","type":"gravity","value":[0,-9.81,0]},{"id":"c","type":"curlNoise","strength":2.5,"frequency":0.6,"speed":1.0},{"id":"col","type":"collide","surface":"scene","response":"bounce","restitution":0.6,"friction":0.15}],"render":[{"type":"sprite","blend":"add"}]},{"id":"niagara_shards","capacity":1024,"spawn":{"rate":400,"bursts":[{"time":0,"count":256}]},"shape":{"type":"box","from":[-1,-1,-1],"to":[1,1,1]},"init":{"life":2.0,"width":0.12,"velocity":[0,2,0],"spread":[1,1,1],"tint":[0.8,0.4,0.2,1.0]},"update":[{"id":"g","type":"gravity","value":[0,-9.81,0]}],"render":[{"type":"mesh"}]}]}"#)?
+    let compiled = compile_doc(doc, cook_files_new())?
+    let bundle = ProjectVfxBundle {
+        config: VfxConfig.default()
+        compiled: move compiled
+        config_hash: [7u8; 32]
+        auto_instances: Vec.new<VfxInstanceSpec>()
+    }
+    let no_ids: [str; 0] = []
+    let niag_state = VfxState.from_bundle(move bundle, 7u32, no_ids)
+    let reqs = vfx_state_niagara_requests(niag_state)
+    assert reqs.len() == 2u64
+    assert (reqs[0u64].flags & NIAGARA_FLAG_DEPTH_COLLIDE) != 0u32
+    assert reqs[1u64].render_mode == NIAGARA_MODE_MESH
+
+    let scene_depth_img = dev.create_image("test_scene_depth", pe_gpu_abi.ImageDesc {
+        width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    }) catch { _ => { assert false; return } }
+    let scene_depth_view = dev.create_image_view(scene_depth_img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT, dimension: pe_gpu_abi.VIEW_2D, aspect: pe_gpu_abi.ASPECT_DEPTH
+    }) catch { _ => { assert false; return } }
+    inst.set_scene_depth_view(scene_depth_view.id)
+
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, niag_state, frame)?
+    assert inst.has_niagara_gpu()
+    assert inst.niagara_active
+    assert inst.niagara_stages.len() == 2u64
+    assert inst.niagara_stages[0u64].stage.active_depth_view_id == scene_depth_view.id
+    assert inst.niagara_stages[1u64].stage.active_depth_view_id == scene_depth_view.id
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: scene_depth_view.id, width: 320u32, height: 180u32, origin: pe_math.Vec3.zero()
+    }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc, pass_ctx)?
+    let fence = dev.queue_submit(enc)?
+    let _ = dev.complete_fence(fence)
+    let hdr = dev.finish_frame()
+    assert hdr.compute_dispatches >= 10u32
+    assert hdr.draw_calls >= 3u32
+
+    // 3. `retire_all` retires EVERY legacy + multi-emitter Niagara GPU lease -> 0 leaks!
+    dev.begin_frame()
+    inst.retire_all(mut dev)
+    let _ = dev.retire_resource(scene_depth_view.lease)
+    let _ = dev.retire_resource(scene_depth_img.lease)
+    let _ = dev.finish_frame()
+    std.test.assert_eq("VfxRenderInst.retire_all zero leaks", dev.leases.live_count(), 0u64)
+
+    // 4. `VfxPresentation` lazy dormancy, multi-emitter depth binding & zero-leak retirement
+    let pres = VfxPresentation {}
+    assert !pres.has_gpu()
+    dev.begin_frame()
+    let fl = dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.BIND_UNIFORM),
+    ]) catch { _ => { assert false; return } }
+    let d_img = dev.create_image("pres_scene_depth", pe_gpu_abi.ImageDesc {
+        width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    }) catch { _ => { assert false; return } }
+    let d_view = dev.create_image_view(d_img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT, dimension: pe_gpu_abi.VIEW_2D, aspect: pe_gpu_abi.ASPECT_DEPTH
+    }) catch { _ => { assert false; return } }
+    pres.prepare_niagara_state(mut dev, fl, small_state, frame, d_view.id)?
+    assert !pres.has_gpu() // still 0 GPU allocations for non-Niagara state!
+    pres.prepare_niagara_state(mut dev, fl, niag_state, frame, d_view.id)?
+    assert pres.has_gpu() && pres.niagara_active && pres.niagara_count() == 2u64
+    assert pres.niagara_stages[0u64].stage.active_depth_view_id == d_view.id
+    assert pres.check() is .Ok(())
+    pres.retire_all(mut dev)
+    let _ = dev.retire_resource(d_view.lease)
+    let _ = dev.retire_resource(d_img.lease)
+    let _ = dev.retire_resource(fl.lease)
+    let _ = dev.finish_frame()
+    std.test.assert_eq("VfxPresentation.retire_all zero leaks", dev.leases.live_count(), 0u64)
+}

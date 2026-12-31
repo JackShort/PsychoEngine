@@ -1,0 +1,369 @@
+/// Poses that an editor holds, the manifest of visuals, and their traced meshes.
+namespace pe_render
+
+/// New objects that a hand can show at once (`visual_placed.rs::MOST_NEW`).
+pub const MOST_NEW_HELD: u64 = 32u64
+
+/// Tag base for scene visual roots (`visual.rs::Root::new`: `2000 + index`).
+pub const VISUAL_ROOT_TAG_BASE: u32 = 2000u32
+
+// ---------------------------------------------------------------------------
+// 1. Hex Color & Matrix Helpers
+// ---------------------------------------------------------------------------
+
+priv fn hex_nibble(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+    else { 0u32 }
+}
+
+priv fn srgb_byte_to_linear(v: u32) -> f32 {
+    let c = (v & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    if c <= 0.04045f32 {
+        c * (1.0f32 / 12.92f32)
+    } else {
+        std.f32.pow((c + 0.055f32) * (1.0f32 / 1.055f32), 2.4f32)
+    }
+}
+
+/// Parses `#RRGGBB` into linear RGB `[f32; 3]` (defaulting to `[1, 1, 1]` on malformed text).
+@deterministic
+pub fn parse_hex_linear_rgb(hex: str) -> [f32; 3] {
+    let b: [u8] = hex
+    if b.len() != 7u64 || b[0u64] != 35u8 {
+        return [1.0f32, 1.0f32, 1.0f32]
+    }
+    let r = (hex_nibble(b[1u64]) << 4u32) | hex_nibble(b[2u64])
+    let g = (hex_nibble(b[3u64]) << 4u32) | hex_nibble(b[4u64])
+    let bl = (hex_nibble(b[5u64]) << 4u32) | hex_nibble(b[6u64])
+    [srgb_byte_to_linear(r), srgb_byte_to_linear(g), srgb_byte_to_linear(bl)]
+}
+
+@deterministic
+priv fn mat4_is_finite(m: pe_math.Mat4) -> bool {
+    let c = m.to_cols_array()
+    for i in 0u64..16u64 {
+        if !std.f32.is_finite(c[i]) { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn mat4_exact_eq(a: pe_math.Mat4, b: pe_math.Mat4) -> bool {
+    let ca = a.to_cols_array()
+    let cb = b.to_cols_array()
+    for i in 0u64..16u64 {
+        if ca[i] != cb[i] { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn vec3_exact_eq(a: pe_math.Vec3, b: pe_math.Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+@deterministic
+fn visual_local_matrix(v: world.VisualSpec) -> pe_math.Mat4 {
+    let t = pe_math.Vec3.new(v.translation[0u64], v.translation[1u64], v.translation[2u64])
+    let q = pe_math.Quat.from_xyzw(
+        v.rotation[0u64], v.rotation[1u64], v.rotation[2u64], v.rotation[3u64],
+    ).normalize()
+    let s = pe_math.Vec3.new(v.scale[0u64], v.scale[1u64], v.scale[2u64])
+    pe_math.Mat4.from_scale_rotation_translation(s, q, t)
+}
+
+@deterministic
+priv fn presentation_matrix(state: world.Presentation) -> pe_math.Mat4 {
+    let t = pe_math.Vec3.new(state.translation[0u64], state.translation[1u64], state.translation[2u64])
+    let q = pe_math.Quat.from_xyzw(
+        state.rotation[0u64], state.rotation[1u64], state.rotation[2u64], state.rotation[3u64],
+    ).normalize()
+    let s = pe_math.Vec3.new(state.scale[0u64], state.scale[1u64], state.scale[2u64])
+    pe_math.Mat4.from_scale_rotation_translation(s, q, t)
+}
+
+priv fn eq_opt_str_r(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn eq_opt_u32_r(a: Option<u32>, b: Option<u32>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn str_slice_contains(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 2. Editor Held Poses (`visual_placed.rs::{HeldPose, Held, Replaced}`)
+// ---------------------------------------------------------------------------
+
+/// Where a hand holds an object, as its `Transform` in the project would say it.
+/// It lasts for one picture, and nothing but the picture knows of it
+/// (`crates/render/src/visual_placed.rs::HeldPose`, `599cf247c`).
+@derive(Eq, Show)
+pub struct HeldPose {
+    pub id: str
+    /// The model of an object that the project does not have yet. It shows if the scene has loaded
+    /// this model for something else, and if the model has no skin.
+    pub asset: Option<str>
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+}
+
+pub fn HeldPose.clone_pose(h: HeldPose) -> HeldPose {
+    HeldPose {
+        id: h.id.clone()
+        asset: match h.asset { .Some(a) => .Some(a.clone()), .None => .None }
+        translation: h.translation
+        rotation: h.rotation
+        scale: h.scale
+    }
+}
+
+priv fn json_read_f32_3(v: std.json.Value) -> Option<[f32; 3]> {
+    if v is .List { items } {
+        if items.len() != 3u64 { return .None }
+        let out: [f32; 3] = [0.0f32; 3]
+        for i in 0u64..3u64 {
+            match items[i].as_f64() {
+                .Some(f) => { out[i] = f.to_f32() }
+                .None => return .None
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn json_read_f32_4(v: std.json.Value) -> Option<[f32; 4]> {
+    if v is .List { items } {
+        if items.len() != 4u64 { return .None }
+        let out: [f32; 4] = [0.0f32; 4]
+        for i in 0u64..4u64 {
+            match items[i].as_f64() {
+                .Some(f) => { out[i] = f.to_f32() }
+                .None => return .None
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Parses one `HeldPose` object enforcing `#[serde(rename_all = "camelCase", deny_unknown_fields)]`.
+pub fn HeldPose.from_json(v: std.json.Value) -> Result<HeldPose, str> {
+    let .Object { keys, values } = v else {
+        return .Err("held pose must be a JSON object")
+    }
+    let id: Option<str> = .None
+    let asset: Option<str> = .None
+    let translation: Option<[f32; 3]> = .None
+    let rotation: Option<[f32; 4]> = .None
+    let scale: Option<[f32; 3]> = .None
+    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+    for i in 0u64..n {
+        let k = keys[i]
+        let val = values[i]
+        if k == "id" {
+            match val.as_str() {
+                .Some(s) => { id = .Some(s.clone()) }
+                .None => return .Err("held pose id must be a string")
+            }
+        } else if k == "asset" {
+            match val {
+                .Null => { asset = .None }
+                .Str { value } => { asset = .Some(value.clone()) }
+                _ => return .Err("held pose asset must be a string or null")
+            }
+        } else if k == "translation" {
+            match json_read_f32_3(val) {
+                .Some(a) => { translation = .Some(a) }
+                .None => return .Err("held pose translation must be [f32; 3]")
+            }
+        } else if k == "rotation" {
+            match json_read_f32_4(val) {
+                .Some(a) => { rotation = .Some(a) }
+                .None => return .Err("held pose rotation must be [f32; 4]")
+            }
+        } else if k == "scale" {
+            match json_read_f32_3(val) {
+                .Some(a) => { scale = .Some(a) }
+                .None => return .Err("held pose scale must be [f32; 3]")
+            }
+        } else {
+            return .Err("unknown field in held pose: ${k}")
+        }
+    }
+    let .Some(id_v) = id else { return .Err("missing held pose id") }
+    let .Some(t_v) = translation else { return .Err("missing held pose translation") }
+    let .Some(r_v) = rotation else { return .Err("missing held pose rotation") }
+    let .Some(s_v) = scale else { return .Err("missing held pose scale") }
+    .Ok(HeldPose {
+        id: move id_v
+        asset: move asset
+        translation: t_v
+        rotation: r_v
+        scale: s_v
+    })
+}
+
+/// Parses a JSON array of `HeldPose` entries (such as the `held` field of camera draw options).
+pub fn parse_held_poses_json(text: str) -> Result<Vec<HeldPose>, str> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("invalid held poses JSON") }
+    let .List { items } = v else { return .Err("held poses must be a JSON array") }
+    let out = Vec.with_capacity<HeldPose>(items.len())
+    for i in 0u64..items.len() {
+        out.push(HeldPose.from_json(items[i])?)
+    }
+    .Ok(move out)
+}
+
+/// An object in a hand, and the roots that follow it. One that is new has a root of its own,
+/// which stands behind those of the scene (`visual_placed.rs::Held`).
+pub struct Held {
+    pub id: str
+    pub asset: Option<str>
+    pub roots: Vec<u64>
+}
+
+/// The place and the look that a tree of the traced scene starts with (`visual_placed.rs::Replaced`).
+@derive(Copy, Eq, Show)
+pub struct Replaced {
+    pub slot: u64
+    /// `.None` where the first picture says it (`part.on_nodes`).
+    pub world: Option<pe_math.Mat4>
+    pub tint: pe_math.Vec3
+    pub emission: f32
+}
+
+// ---------------------------------------------------------------------------
+// 3. Visual Manifest & Traced Mesh Instances (`traced.rs` + `art::visual`)
+// ---------------------------------------------------------------------------
+
+pub struct VisualManifestModel {
+    pub source: str
+    pub page: Option<u32>
+    pub has_skins: bool
+    pub index_start: u32
+    pub index_count: u32
+    pub base_color: [f32; 4]
+    pub roughness: f32
+    pub metallic: f32
+    pub emission: f32
+}
+
+pub fn VisualManifestModel.simple(source: str, index_start: u32, index_count: u32) -> VisualManifestModel {
+    VisualManifestModel {
+        source: source.clone()
+        page: .None
+        has_skins: false
+        index_start
+        index_count
+        base_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        roughness: 0.5f32
+        metallic: 0.0f32
+        emission: 0.0f32
+    }
+}
+
+pub fn VisualManifestModel.clone_model(m: VisualManifestModel) -> VisualManifestModel {
+    VisualManifestModel {
+        source: m.source.clone()
+        page: m.page
+        has_skins: m.has_skins
+        index_start: m.index_start
+        index_count: m.index_count
+        base_color: m.base_color
+        roughness: m.roughness
+        metallic: m.metallic
+        emission: m.emission
+    }
+}
+
+pub struct VisualManifest {
+    pub models: Vec<VisualManifestModel>
+    pub slots: Vec<u32>
+    pub has_baked_light: bool
+    pub cells: pe_codec.SortedMap<u32>
+}
+
+pub fn VisualManifest.empty() -> VisualManifest {
+    VisualManifest {
+        models: Vec.new<VisualManifestModel>()
+        slots: Vec.new<u32>()
+        has_baked_light: false
+        cells: pe_codec.SortedMap.new<u32>()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TracedInstance {
+    pub slot: u64
+    pub model_slot: u32
+    pub world: pe_math.Mat4
+    pub tint: pe_math.Vec3
+    pub emission: f32
+    pub active: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct TracedUpdate {
+    pub slot: u64
+    pub world: pe_math.Mat4
+    pub tint: pe_math.Vec3
+    pub emission: f32
+    pub active: bool
+}
+
+/// Resident TLAS instance list of the traced scene (`crates/render/src/traced.rs::Mesh`).
+pub struct TracedMesh {
+    pub placed: Vec<TracedInstance>
+}
+
+pub fn TracedMesh.empty() -> TracedMesh {
+    TracedMesh { placed: Vec.new<TracedInstance>() }
+}
+
+/// Applies per-frame TLAS updates; returns `true` iff any traced instance was updated
+/// (`traced.rs::Mesh::refit_instances(...).is_some()`).
+pub fn TracedMesh.refit_instances(mut mesh: TracedMesh, updates: [TracedUpdate]) -> bool {
+    if updates.len() == 0u64 { return false }
+    let changed = false
+    for i in 0u64..updates.len() {
+        let u = updates[i]
+        if u.slot < mesh.placed.len() {
+            let cur = mesh.placed[u.slot]
+            if cur.active != u.active
+                || !mat4_exact_eq(cur.world, u.world)
+                || !vec3_exact_eq(cur.tint, u.tint)
+                || cur.emission != u.emission
+            {
+                mesh.placed[u.slot] = TracedInstance {
+                    slot: u.slot
+                    model_slot: cur.model_slot
+                    world: u.world
+                    tint: u.tint
+                    emission: u.emission
+                    active: u.active
+                }
+                changed = true
+            }
+        }
+    }
+    changed
+}

@@ -1,0 +1,235 @@
+/// The lights of a cell while it comes and goes, and the tables of their reach.
+namespace pe_render
+
+/// Ticks over which a cell trades its distant boxes for its models, or back.
+pub const CELL_HANDOVER: u32 = world.HZ * 2u32 / 5u32
+/// The part of its reach over which a full light list dims its last lamps, and over which lamps fade
+/// out where the known cells end.
+priv const CELLS_EDGE: f32 = 0.15f32
+/// How much farther live play sees lamps per millisecond while it still finds out what far cells
+/// hold. A lamp takes about as long as a handover.
+priv const CELLS_SPREAD: f32 = 0.0004f32
+/// How much distant lamps may change at once in live play, about. Any change to the list lights the
+/// scene anew, so they keep their light until they would change by this much. More would show as a
+/// step.
+priv const CELLS_STEP: f32 = 1.0f32 / 32.0f32
+priv const NOWHERE: u32 = 0xffff_ffffu32
+
+/// How far a cell that changed state on `tick` is with its handover, from 0 to 1.
+pub fn cell_handover(tick: u32, now: f32) -> f32 {
+    pe_math.f32_clamp((now - tick.to_f32()) / CELL_HANDOVER.to_f32(), 0.0f32, 1.0f32)
+}
+
+/// A lamp as a cell places it.
+pub struct PlacedLamp {
+    pub id: str
+    /// The entity at the top of its tree
+    pub root: str
+    /// Where it rests in the frame of its cell
+    pub rest: pe_math.Mat4
+    /// The entity that moves it while its cell is live, and where it is on that
+    pub controller: Option<str> = .None
+    pub relative: pe_math.Mat4 = pe_math.Mat4.identity()
+    /// Whether nothing can move or change it: no driver and no moving body all the way up
+    pub still: bool = true
+    pub spec: LampSpec
+}
+
+/// What a streamed world knows of its cells.
+pub trait LampCellSource {
+    /// The lamps of a cell, or nothing if the cell cannot be read
+    fn lamps(w: Self, cell: world.CellCoord) -> Option<Vec<PlacedLamp>>;
+    /// Whether the content of a cell is at hand
+    fn cached(w: Self, cell: world.CellCoord) -> bool;
+    /// The cell that places an entity
+    fn home(w: Self, id: str) -> Option<world.CellCoord>;
+}
+
+/// The part of a streamed world that a run is in.
+pub struct LampRegion {
+    /// Which world it is. Lamps forget what they knew when it is another
+    pub world: u64
+    /// Another one whenever the live set changes
+    pub key: str
+    /// Metres along a cell
+    pub size: u32
+}
+
+/// A live cell has no content.
+@derive(Eq, Show)
+pub struct CellError { pub cell: world.CellCoord }
+
+/// One lamp of a cell.
+@derive(Copy)
+priv struct CellKey {
+    cell: world.CellCoord
+    home: u32
+    lamp: u32
+}
+
+fn CellKey.same(a: CellKey, b: CellKey) -> bool { a.cell == b.cell && a.lamp == b.lamp }
+
+fn CellKey.order(a: CellKey, b: CellKey) -> Ordering {
+    let order = world.cell_cmp(a.cell, b.cell)
+    if order != .Equal { order } else { a.lamp.cmp(b.lamp) }
+}
+
+priv struct CellLit {
+    id: str
+    root: str
+    controller: Option<str>
+    /// Whether the controller is the lamp itself
+    own: bool
+    /// Which of the asked poses is its controller's
+    ask: u32
+    still: bool
+    relative: pe_math.Mat4
+    /// Its light where it rests, in the frame of its own cell
+    rest: art.RadianceLight
+    spec: LampSpec
+    profile: Option<WornProfile>
+    /// Whether it is live, or was a moment ago
+    on: bool
+    /// Tick from which it brightens. Zero for a lamp of the opening cells
+    since: u32
+    /// Tick from which it dims, because its cell or its actor left
+    gone: Option<u32>
+    row: u32
+    /// Its shadow in this frame
+    shadow: world.LightShadowMode
+    /// The last sample while it was live, before the limit of the list, in the current frame
+    last: Option<art.RadianceLight>
+    /// How far it shines past what stands around it, for as long as its cell is not live. Empty
+    /// where nothing does
+    table: Vec<u32>
+    /// The last round of `sync`, and of `sample`, that wants it
+    found: u32
+    kept: u32
+}
+
+priv fn CellLit.new(move c: PlacedLamp, profiles: ProfileSet) -> CellLit {
+    let PlacedLamp { id, root, rest, controller, relative, still, spec } = move c
+    let profile = worn_profile(spec, profiles)
+    let own = if controller is .Some(name) { name == id } else { false }
+    CellLit {
+        rest: lit_at(spec, rest, profile), own, ask: NOWHERE, id: move id, root: move root, controller: move controller, still, relative
+        profile, spec: move spec, on: false, since: 0u32, gone: .None, row: NOWHERE, shadow: .None, last: .None, table: [], found: 0u32, kept: 0u32
+    }
+}
+
+/// Whether walls matter to it while its cell is not live.
+fn CellLit.shaded(l: CellLit) -> bool { l.still && l.mode() != .None }
+
+fn CellLit.mode(l: CellLit) -> world.LightShadowMode { l.spec.light.shadow ?? .Proxy }
+
+fn CellLit.resting(l: CellLit, frame: pe_math.Vec3) -> art.RadianceLight {
+    let lamp = l.rest
+    lamp.pos_radius[0u64] += frame.x
+    lamp.pos_radius[1u64] += frame.y
+    lamp.pos_radius[2u64] += frame.z
+    lamp
+}
+
+fn CellLit.off(mut l: CellLit) {
+    l.on = false
+    l.since = 0u32
+    l.gone = .None
+    l.last = .None
+}
+
+/// Its light in this frame, while it is live.
+fn CellLit.live(l: CellLit, poses: [Option<LampPose>], frame: pe_math.Vec3) -> Option<art.RadianceLight> {
+    if l.controller is .None { return .Some(l.resting(frame)) }
+    // An actor that is not there has no light either.
+    if l.ask.to_u64() >= poses.len() { return .None }
+    let .Some(pose) = poses[l.ask.to_u64()] else { return .None }
+    if !pose.visible { return .None }
+    let m = pe_math.Mat4.from_scale_rotation_translation(pose.scale, pose.rotation.normalize(), pose.translation).mul_mat4(l.relative)
+    if l.own && pose.light is .Some(changed) { return .Some(lit_at(changed, m, l.profile)) }
+    .Some(lit_at(l.spec, m, l.profile))
+}
+
+/// The lamps of one cell.
+priv struct CellHome {
+    cell: world.CellCoord
+    lamps: Vec<CellLit>
+    /// A ball around where they rest, in the frame of the cell
+    middle: pe_math.Vec3
+    radius: f32
+    /// Whether the lamps have their tables. See `enclose`
+    enclosed: bool
+}
+
+fn CellHome.new(cell: world.CellCoord, move content: Vec<PlacedLamp>, profiles: ProfileSet) -> CellHome {
+    let lamps = Vec.with_capacity<CellLit>(content.len())
+    for c in move content { lamps.push(CellLit.new(move c, profiles)) }
+    let (lo, hi) = (pe_math.Vec3.splat(std.f32.INFINITY), pe_math.Vec3.splat(std.f32.NEG_INFINITY))
+    for l in lamps {
+        lo = lo.min(lamp_place(l.rest))
+        hi = hi.max(lamp_place(l.rest))
+    }
+    let middle = lo.add(hi).scale(0.5f32)
+    let radius = 0.0f32
+    for l in lamps { radius = pe_math.f32_max(radius, lamp_place(l.rest).distance(middle)) }
+    CellHome { cell, lamps: move lamps, middle, radius, enclosed: false }
+}
+
+/// A cell that is known without being live.
+@derive(Copy)
+priv struct RingCell {
+    cell: world.CellCoord
+    home: u32
+    middle: pe_math.Vec3
+    radius: f32
+}
+
+@derive(Copy)
+priv struct FarCell {
+    far: f32
+    cell: world.CellCoord
+    home: u32
+}
+
+/// A lamp in the order of a frame. `lamp` is its number among the sampled, or `NOWHERE` for one
+/// that has its place but stays dark.
+@derive(Copy)
+priv struct CellTurn {
+    far: f32
+    key: CellKey
+    lamp: u32
+}
+
+/// What the light of distant lamps is measured from.
+priv struct CellSight {
+    eyes: Vec<pe_math.Vec3>
+    metres: f32
+    /// Distance at which a full list ends
+    end: Option<f32>
+    /// Cells of the ring within reach, nearest first
+    order: Vec<FarCell>
+    /// The rows, when nothing but the eye can change them
+    rows: Vec<art.RadianceLight>
+    rests: bool
+}
+
+/// Whether these eyes and this reach would change a lamp by a step.
+fn CellSight.moved(s: CellSight, eyes: [pe_math.Vec3], metres: f32) -> bool {
+    // Without a limit nothing fades. The eye still may not be far off when the list fills up.
+    let fade = 1000.0f32
+    if s.metres > 0.0f32 { fade = pe_math.f32_min(fade, s.metres) }
+    if s.end is .Some(end) { fade = pe_math.f32_min(fade, end) }
+    let step = fade * CELLS_EDGE * CELLS_STEP
+    if s.eyes.is_empty() || eyes[0u64].distance(s.eyes[0u64]) > step { return true }
+    for a in eyes { if eye_distance(s.eyes, a) > step { return true } }
+    std.f32.abs(metres - s.metres) > step
+}
+
+/// Tables for the card: those rows whose lamp has one, and which of them are new to it.
+pub struct ReachTables {
+    pub rows: Vec<u32>
+    pub written: Vec<u32>
+    /// `REACH_WORDS` for each of the written
+    pub words: Vec<u32>
+}
+
+pub fn ReachTables.new() -> ReachTables { ReachTables { rows: [], written: [], words: [] } }

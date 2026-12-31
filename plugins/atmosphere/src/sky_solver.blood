@@ -1,0 +1,577 @@
+/// The resolved clouds, the diffuse light of the sky and `SkySolver`.
+namespace pe_atmosphere
+
+// ============================================================================
+// Planet-Scale Resolved Clouds (`crates/world/src/climate/clouds.rs`)
+// ============================================================================
+
+@deterministic
+pub fn clouds_permitted(env: SkyEnvironment) -> bool {
+    if env.clouds is .Some(c) {
+        if c.enabled is .Some(en) { return en }
+    }
+    !env.has_authored_sky
+}
+
+@deterministic
+pub fn ResolvedClouds.resolve(env: SkyEnvironment, w: world.Weather) -> ResolvedClouds {
+    let optics = env.optics ?? world.AtmosphereOptics.default()
+    let cfg = env.clouds ?? world.Clouds.default()
+    let coverage = pe_math.f32_clamp(w.clouds, 0.0f32, 1.0f32)
+    let cloud_type = pe_math.f32_clamp(w.cloud_type ?? cfg.cloud_type, 0.0f32, 1.0f32)
+    let density = pe_math.f32_clamp(w.cloud_density ?? cfg.density, 0.0f32, 4.0f32)
+    let cirrus = pe_math.f32_clamp(w.cirrus ?? cfg.cirrus, 0.0f32, 1.0f32)
+    let planet_radius = cfg.planet_radius ?? optics.planet_radius_m
+    let perm = clouds_permitted(env)
+    let has_cumulus = coverage > 0.0001f32 && density > 0.0001f32
+    let cirrus_active = perm && cirrus > 0.0001f32
+    let active = perm && (has_cumulus || cirrus_active)
+    let shadow_active = active && has_cumulus && cfg.shadows.strength > 0.0001f32
+    let sky_coupled = active && !env.has_authored_sky
+    ResolvedClouds {
+        active, shadow_active, cirrus_active, sky_coupled,
+        sea_level: optics.sea_level_m, planet_radius,
+        base_altitude: cfg.base_altitude, thickness: cfg.thickness,
+        coverage, cloud_type, density, detail: cfg.detail,
+        erosion: cfg.erosion, curl: cfg.curl, anvil: cfg.anvil,
+        cirrus, cirrus_altitude: cfg.cirrus_altitude,
+        multi_scatter: cfg.multi_scatter, silver_lining: cfg.silver_lining,
+        wind: cfg.wind, evolution: cfg.evolution, seed: cfg.seed,
+        shadows: cfg.shadows,
+    }
+}
+
+@deterministic
+pub fn ResolvedClouds.overcast_factor(rc: ResolvedClouds) -> f32 {
+    if !rc.active { return 0.0f32 }
+    let cumulus = pe_math.f32_clamp(
+        rc.coverage * (0.55f32 + 0.45f32 * pe_math.f32_clamp(rc.density * 0.5f32, 0.0f32, 1.0f32)),
+        0.0f32, 1.0f32,
+    )
+    let cirrus = rc.cirrus * 0.22f32
+    pe_math.f32_clamp(cumulus + cirrus * (1.0f32 - cumulus), 0.0f32, 1.0f32)
+}
+
+@deterministic
+pub fn ResolvedClouds.drawn_cover(rc: ResolvedClouds) -> f32 {
+    if !rc.active { return 0.0f32 }
+    let place = pe_math.f32_clamp(
+        0.575f32 - (1.0f32 - rc.coverage) * 1.05f32 + world.sky_smooth(0.82f32, 1.0f32, rc.coverage) * 0.45f32,
+        0.0f32, 1.0f32,
+    )
+    let threshold = (1.0f32 - place) * (0.82f32 - 0.27f32 * rc.erosion)
+    let opaque = 1.0f32 - pe_math.libm_exp_f32(-rc.density * (1.35f32 + 1.65f32 * rc.cloud_type) * 1.5f32)
+    world.sky_smooth(0.56f32, 0.0f32, threshold) * opaque
+}
+
+@deterministic
+pub fn ResolvedClouds.mean_transmittance(rc: ResolvedClouds, sin_elev: f32) -> f32 {
+    if !rc.active || sin_elev <= 0.0f32 { return 1.0f32 }
+    let path_factor = 1.0f32 / pe_math.f32_clamp(sin_elev, 0.12f32, 1.0f32)
+    let tau = rc.coverage * rc.density * (0.42f32 + 0.55f32 * rc.cloud_type) * path_factor
+        + rc.cirrus * 0.14f32 * path_factor
+    let direct_t = pe_math.libm_exp_f32(-tau)
+    let multi = 0.28f32 * pe_math.f32_clamp(rc.multi_scatter, 0.0f32, 2.0f32) * pe_math.libm_exp_f32(-tau * 0.24f32)
+    pe_math.f32_clamp(direct_t + multi, 0.08f32, 1.0f32)
+}
+
+// ============================================================================
+// 9-Band Spherical Harmonics (`sky_diffuse`) — Exact `dome/solver.rs` Parity
+// ============================================================================
+
+/// Exact 9 real spherical harmonic basis terms matching `crates/art/src/radiance.rs::basis`
+/// and `crates/render/src/shaders/global.wgsl`.
+@deterministic
+@inline
+pub fn sh_basis(n: pe_math.Vec3) -> [f32; 9] {
+    let x = n.x
+    let y = n.y
+    let z = n.z
+    [
+        1.0f32,
+        x,
+        y,
+        z,
+        x * y,
+        y * z,
+        z * x,
+        3.0f32 * y * y - 1.0f32,
+        x * x - z * z,
+    ]
+}
+
+/// Evaluates cosine-weighted diffuse irradiance from 9 SH bands along normal `n`.
+@deterministic
+pub fn sh_eval_diffuse(bands: [pe_math.Vec4; 9], n: pe_math.Vec3) -> pe_math.Vec3 {
+    let terms = sh_basis(n)
+    let rgb = pe_math.Vec3.zero()
+    for i in 0u64..9u64 {
+        rgb = rgb.add(bands[i].truncate().scale(terms[i]))
+    }
+    rgb.max(pe_math.Vec3.zero())
+}
+
+/// Projects clear sky + cloud deck + ground bounce into 9 SH bands (matching `dome/solver.rs::cloud_diffuse`).
+@deterministic
+pub fn project_cloud_diffuse(
+    lk: SkyLookup,
+    o: world.AtmosphereOptics,
+    s: SkySource,
+    clouds: ResolvedClouds,
+) -> [pe_math.Vec4; 9] {
+    let ground_albedo = pe_math.Vec3.from_array(o.ground_albedo)
+    let mean_sun_t = clouds.mean_transmittance(s.primary.y)
+    let overcast = clouds.overcast_factor()
+    let ground_rad = ground_albedo.mul(
+        s.direct.scale(mean_sun_t).scale(pe_math.f32_max(s.primary.y, 0.0f32)).div(pe_math.Vec3.splat(SKY_PI))
+            .add(lk.ambient.scale(1.0f32 - 0.22f32 * overcast)),
+    )
+    let sums: [pe_math.DVec3; 9] = [
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+    ]
+    let n: u64 = 64u64
+    for i in 0u64..n {
+        let y = 1.0f32 - 2.0f32 * (i.to_f32() + 0.5f32) / n.to_f32()
+        let r = std.f32.sqrt(pe_math.f32_max(1.0f32 - y * y, 0.0f32))
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * GOLDEN_ANGLE)
+        let dir = pe_math.Vec3.new(cs * r, y, sn * r)
+        let rad_v = if dir.y < 0.0f32 {
+            ground_rad
+        } else {
+            let clear = lk.sample(dir, s.primary).truncate()
+            let slant = 1.0f32 / pe_math.f32_clamp(dir.y, 0.12f32, 1.0f32)
+            let cum_alpha = clouds.coverage
+                * (1.0f32 - pe_math.libm_exp_f32(-clouds.density * (1.35f32 + 1.65f32 * clouds.cloud_type) * slant))
+            let cir_alpha = clouds.cirrus * (1.0f32 - pe_math.libm_exp_f32(-0.32f32 * slant))
+            let alpha = pe_math.f32_clamp(cum_alpha + cir_alpha * (1.0f32 - cum_alpha), 0.0f32, 1.0f32)
+            let mu = pe_math.f32_clamp(dir.dot(s.primary), -1.0f32, 1.0f32)
+            let p2 = (0.5f32 + 0.5f32 * mu) * (0.5f32 + 0.5f32 * mu)
+            let p4 = p2 * p2
+            let ph = 0.22f32
+                + 0.36f32 * pe_math.f32_clamp(clouds.multi_scatter, 0.0f32, 2.0f32)
+                + 0.38f32 * pe_math.f32_clamp(clouds.silver_lining, 0.0f32, 2.0f32) * p4
+            let cloud_sun = s.direct.scale(mean_sun_t).scale(ph).scale(0.45f32 + 0.55f32 * dir.y)
+            let cloud_amb = lk.ambient.scale(0.52f32 + 0.42f32 * dir.y).add(ground_rad.scale(0.24f32))
+            let cloud_lit = cloud_sun.add(cloud_amb).scale(1.0f32 - 0.22f32 * overcast * (1.0f32 - dir.y))
+            clear.scale(1.0f32 - alpha).add(cloud_lit.scale(alpha))
+        }
+        let rad = rad_v.as_dvec3()
+        let b = sh_basis(dir)
+        for k in 0u64..9u64 {
+            sums[k] = sums[k].add(rad.scale(b[k].to_f64()))
+        }
+    }
+    let norms: [f64; 9] = [1.0, 2.0, 2.0, 2.0, 3.75, 3.75, 3.75, 0.3125, 0.9375]
+    let z = pe_math.Vec4.zero()
+    let out: [pe_math.Vec4; 9] = [z, z, z, z, z, z, z, z, z]
+    for k in 0u64..9u64 {
+        out[k] = sums[k].scale(norms[k] / n.to_f64()).as_vec3().extend(0.0f32)
+    }
+    out
+}
+
+/// Projects drawn cloud cover into 9 SH bands + upper hemisphere mean (matching `dome/solver.rs::drawn_diffuse`).
+@deterministic
+pub fn project_drawn_diffuse(
+    lk: SkyLookup,
+    o: world.AtmosphereOptics,
+    s: SkySource,
+    clouds: ResolvedClouds,
+) -> ([pe_math.Vec4; 9], pe_math.Vec3) {
+    let cover = clouds.drawn_cover()
+    let through = clouds.mean_transmittance(s.primary.y)
+    let ground_albedo = pe_math.Vec3.from_array(o.ground_albedo)
+    let sun = s.direct.scale(pe_math.f32_max(s.primary.y, 0.0f32)).div(pe_math.Vec3.splat(SKY_PI))
+    let ground_rad = ground_albedo.mul(
+        sun.scale(1.0f32 - cover * (1.0f32 - through))
+            .add(lk.ambient.scale(1.0f32 - 0.22f32 * cover)),
+    )
+    let sums: [pe_math.DVec3; 9] = [
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+    ]
+    let upper = pe_math.Vec3.zero()
+    let n: u64 = 256u64
+    for i in 0u64..n {
+        let y = 1.0f32 - 2.0f32 * (i.to_f32() + 0.5f32) / n.to_f32()
+        let r = std.f32.sqrt(pe_math.f32_max(1.0f32 - y * y, 0.0f32))
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * GOLDEN_ANGLE)
+        let dir = pe_math.Vec3.new(cs * r, y, sn * r)
+        let rad_v = if dir.y < 0.0f32 {
+            ground_rad
+        } else {
+            let clear = lk.sample(dir, s.primary).truncate()
+            let cloud = sun.scale(through).scale(0.24f32).scale(0.45f32 + 0.55f32 * dir.y)
+                .add(lk.ambient.scale(0.52f32 + 0.42f32 * dir.y))
+                .add(ground_rad.scale(0.24f32))
+            let rad = sky_mix(clear, cloud, cover)
+            upper = upper.add(rad.scale(2.0f32 / n.to_f32()))
+            rad
+        }
+        let rad = rad_v.as_dvec3()
+        let b = sh_basis(dir)
+        for k in 0u64..9u64 {
+            sums[k] = sums[k].add(rad.scale(b[k].to_f64()))
+        }
+    }
+    let norms: [f64; 9] = [1.0, 2.0, 2.0, 2.0, 3.75, 3.75, 3.75, 0.3125, 0.9375]
+    let z = pe_math.Vec4.zero()
+    let out: [pe_math.Vec4; 9] = [z, z, z, z, z, z, z, z, z]
+    for k in 0u64..9u64 {
+        out[k] = sums[k].scale(norms[k] / n.to_f64()).as_vec3().extend(0.0f32)
+    }
+    (out, upper)
+}
+
+/// Complete physical sky illumination packet matching `crates/render/src/dome/solver.rs::Illumination`.
+@derive(Copy, Eq, Show)
+pub struct SkyIllumination {
+    pub sun: pe_math.Vec4
+    pub direct: pe_math.Vec4
+    pub solar: pe_math.Vec4
+    pub lunar: pe_math.Vec4
+    pub aerial: pe_math.Vec4
+    pub zenith: pe_math.Vec4
+    pub horizon: pe_math.Vec4
+    pub exposure_gain: f32
+    pub ambient_gain: f32
+    pub ambient_color: pe_math.Vec3
+    pub sky_diffuse: [pe_math.Vec4; 9]
+    pub source: SkySource
+}
+
+/// The reference groups nearby cloud settings into thousandths. Keep
+/// those bins, and distinguish the 64-direction and 256-direction models.
+/// The solver discards this entry whenever it replaces the radiance map.
+@derive(Copy, Eq)
+pub struct SkyDiffuseCache {
+    pub key: [i32; 8]
+    pub bands: [pe_math.Vec4; 9]
+    pub ambient: pe_math.Vec3
+}
+
+@deterministic @inline
+priv fn cloud_bin(value: f32) -> i32 {
+    std.f32.round(pe_math.f32_clamp(value, -10.0f32, 10.0f32) * 1000.0f32).to_i32()
+}
+
+@deterministic
+priv fn diffuse_key(drawn: bool, p: pe_math.Vec3, c: ResolvedClouds) -> [i32; 8] {
+    if drawn {
+        return [
+            1i32, cloud_bin(c.drawn_cover()), cloud_bin(c.mean_transmittance(p.y)),
+            cloud_bin(p.x), cloud_bin(p.y), cloud_bin(p.z), 0i32, 0i32,
+        ]
+    }
+    [
+        0i32, cloud_bin(c.coverage), cloud_bin(c.density), cloud_bin(c.cloud_type), cloud_bin(c.cirrus),
+        cloud_bin(c.multi_scatter + c.silver_lining * 0.25f32), cloud_bin(p.x * 0.5f32 + p.y), cloud_bin(p.z),
+    ]
+}
+
+/// Cached procedural sky solver uniting `Air`, `SkyLookup`, Hillaire 2020 4-LUT multi-scattering
+/// (`HillaireSkyCache`), SH `sky_diffuse`, and zenith/horizon feeds.
+pub struct SkySolver {
+    pub quality: SkyQuality
+    pub use_hillaire: bool = false
+    pub air: Option<Air>
+    pub lookup: Option<SkyLookup>
+    pub cached_optics: Option<world.AtmosphereOptics>
+    pub cached_source: Option<SkySource>
+    pub cached_profile: SkyQuality = .Standard
+    pub diffuse_cache: Option<SkyDiffuseCache> = .None
+    pub cache_reason: str = "initial"
+    pub updates: u32
+    pub hillaire: HillaireSkyCache = HillaireSkyCache.new()
+    hillaire_sh_cache: Option<([pe_math.Vec4; 9], pe_math.Vec3)> = .None
+    hillaire_sh_view_gen: u32 = 0u32
+}
+
+pub fn SkySolver.new(quality: SkyQuality) -> SkySolver {
+    SkySolver {
+        quality
+        use_hillaire: false
+        air: .None
+        lookup: .None
+        cached_optics: .None
+        cached_source: .None
+        updates: 0u32
+        hillaire: HillaireSkyCache.new()
+        hillaire_sh_cache: .None
+        hillaire_sh_view_gen: 0u32
+    }
+}
+
+/// Updates the cached Hillaire 2020 4-LUT multi-scattering atmosphere only when medium, sun,
+/// camera altitude, or aerial frustum changes. Returns `true` if any LUT was recomputed.
+@deterministic
+pub fn SkySolver.update_hillaire(
+    mut solver: SkySolver,
+    atmo: PlanetAtmosphere,
+    sun_dir: pe_math.Vec3,
+    altitude_m: f32,
+    frustum: HillaireFrustum,
+    include_aerial: bool,
+) -> bool {
+    solver.hillaire.update(atmo, sun_dir, altitude_m, frustum, include_aerial)
+}
+
+/// Updates the cached Hillaire 2020 4-LUT atmosphere from `SkyEnvironment`, `world.Weather`, and eye position.
+@deterministic
+pub fn SkySolver.update_hillaire_from_env(
+    mut solver: SkySolver,
+    env: SkyEnvironment,
+    w: world.Weather,
+    eye: pe_math.Vec3,
+    seconds: f32,
+    frustum: HillaireFrustum,
+    include_aerial: bool,
+) -> bool {
+    let optics = env.optics ?? world.AtmosphereOptics.default()
+    let src = SkySource.evaluate(optics, w, eye.y, seconds, env.day_cycle)
+    let atmo = PlanetAtmosphere.from_optics(optics)
+    solver.hillaire.update(atmo, src.sun, src.altitude, frustum, include_aerial)
+}
+
+/// Samples the cached Hillaire 2020 `192 x 108` Sky-View LUT along world direction `dir`.
+@deterministic
+pub fn SkySolver.sample_hillaire_sky(solver: SkySolver, dir: pe_math.Vec3) -> pe_math.Vec4 {
+    match solver.hillaire.sky_view {
+        .Some(sv) => sv.sample(solver.hillaire.atmosphere, dir)
+        .None => pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+}
+
+/// Samples the cached Hillaire 2020 `32 x 32 x 32` Aerial Perspective Volume LUT at frustum `(u, v)` and `dist_m`.
+@deterministic
+pub fn SkySolver.sample_hillaire_aerial(solver: SkySolver, u: f32, v: f32, dist_m: f32) -> pe_math.Vec4 {
+    match solver.hillaire.aerial_volume {
+        .Some(av) => av.sample_uv_dist(u, v, dist_m * 0.001f32)
+        .None => pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+}
+
+/// Samples the cached Hillaire 2020 `256 x 64` Transmittance LUT at `altitude_m` and zenith cosine `cos_zenith`.
+@deterministic
+pub fn SkySolver.sample_hillaire_transmittance(solver: SkySolver, altitude_m: f32, cos_zenith: f32) -> pe_math.Vec3 {
+    match solver.hillaire.transmittance {
+        .Some(t) => t.sample(solver.hillaire.atmosphere, solver.hillaire.atmosphere.bottom_radius_km + altitude_m * 0.001f32, cos_zenith)
+        .None => pe_math.Vec3.one()
+    }
+}
+
+/// Samples the cached Hillaire 2020 `32 x 32` Multi-Scattering LUT at `altitude_m` and sun zenith cosine `cos_sun`.
+@deterministic
+pub fn SkySolver.sample_hillaire_multiscatter(solver: SkySolver, altitude_m: f32, cos_sun: f32) -> pe_math.Vec3 {
+    match solver.hillaire.multiscatter {
+        .Some(ms) => ms.sample(solver.hillaire.atmosphere, solver.hillaire.atmosphere.bottom_radius_km + altitude_m * 0.001f32, cos_sun)
+        .None => pe_math.Vec3.zero()
+    }
+}
+
+/// Evaluates sky illumination directly from the Hillaire 2020 4-LUT multi-scattering atmosphere,
+/// updating cached zenith/horizon/ambient/9-band SH diffuse only when medium, sun, or altitude changes.
+@deterministic
+pub fn SkySolver.illuminate_hillaire(
+    mut solver: SkySolver,
+    env: SkyEnvironment,
+    w: world.Weather,
+    eye: pe_math.Vec3,
+    seconds: f32,
+    frustum: HillaireFrustum,
+) -> SkyIllumination {
+    let optics = env.optics ?? world.AtmosphereOptics.default()
+    let source = SkySource.evaluate(optics, w, eye.y, seconds, env.day_cycle)
+    let atmo = PlanetAtmosphere.from_optics(optics)
+    let prev_views = solver.hillaire.view_updates
+    let _ = solver.hillaire.update(atmo, source.sun, source.altitude, frustum, false)
+    if solver.hillaire.view_updates != prev_views {
+        solver.updates += 1u32
+        solver.cache_reason = "hillaire"
+    } else {
+        solver.cache_reason = "retained"
+    }
+
+    let zero4 = pe_math.Vec4.zero()
+    let sky_diffuse: [pe_math.Vec4; 9] = [zero4, zero4, zero4, zero4, zero4, zero4, zero4, zero4, zero4]
+    let ambient_color = pe_math.Vec3.zero()
+    let zenith = pe_math.Vec4.zero()
+    let horizon = pe_math.Vec4.zero()
+
+    if solver.hillaire.sky_view is .Some(sv) {
+        zenith = sv.sample(solver.hillaire.atmosphere, pe_math.Vec3.unit_y())
+        let horiz_dir = world.sky_normalize_or(
+            pe_math.Vec3.new(source.primary.x, 0.0f32, source.primary.z),
+            pe_math.Vec3.unit_x(),
+        )
+        horizon = sv.sample(solver.hillaire.atmosphere, horiz_dir)
+        if solver.hillaire_sh_view_gen != solver.hillaire.view_updates || solver.hillaire_sh_cache is .None {
+            let projected = sv.project_sh9(solver.hillaire.atmosphere)
+            solver.hillaire_sh_cache = .Some(projected)
+            solver.hillaire_sh_view_gen = solver.hillaire.view_updates
+        }
+        if solver.hillaire_sh_cache is .Some(cached) {
+            sky_diffuse = cached.0
+            ambient_color = cached.1
+        }
+    }
+
+    let dir_rgb = direct_light(source, w)
+    let amb_gain = ambient_gain(w)
+    let unattenuated = pe_math.f32_clamp(luma(ambient_color) * 4.0f32, 0.0f32, 1.25f32)
+    let sky_power = unattenuated * amb_gain
+    SkyIllumination {
+        sun: source.primary.extend(luma(dir_rgb))
+        direct: dir_rgb.extend(sky_power)
+        solar: source.sun.extend(source.solar_visibility)
+        lunar: source.moon.extend(source.phase)
+        aerial: aerial(optics, w)
+        zenith
+        horizon
+        exposure_gain: if !env.has_authored_sky { dark_exposure(optics, source) } else { 1.0f32 }
+        ambient_gain: amb_gain
+        ambient_color
+        sky_diffuse
+        source
+    }
+}
+
+/// Encodes the active procedural sky LUT (`Rgba16Float`) from either Hillaire 2020 multi-scattering
+/// (`use_hillaire == true`) or legacy `SkyLookup` (`use_hillaire == false`).
+@deterministic
+pub fn SkySolver.encode_active_sky_lut_rgba16f(solver: SkySolver) -> Option<([u32; 2], Vec<u8>)> {
+    if solver.use_hillaire {
+        if solver.hillaire.sky_view is .Some(sv) {
+            let size: [u32; 2] = if solver.quality is .Compact { [64u32, 24u32] } else { [96u32, 36u32] }
+            let bytes = sv.encode_sky_lut_rgba16f_bytes(solver.hillaire.atmosphere, size[0u64], size[1u64])
+            return .Some((size, move bytes))
+        }
+        return .None
+    }
+    if solver.lookup is .Some(lk) {
+        return .Some((lk.size, lk.encode_rgba16f_bytes()))
+    }
+    .None
+}
+
+@deterministic
+pub fn SkySolver.illuminate(
+    mut solver: SkySolver,
+    env: SkyEnvironment,
+    w: world.Weather,
+    eye: pe_math.Vec3,
+    seconds: f32,
+    offline: bool,
+) -> SkyIllumination {
+    if solver.use_hillaire {
+        return solver.illuminate_hillaire(env, w, eye, seconds, HillaireFrustum.default())
+    }
+    let optics = env.optics ?? world.AtmosphereOptics.default()
+    let source = SkySource.evaluate(optics, w, eye.y, seconds, env.day_cycle)
+    let profile = if offline && (solver.quality is .Standard) { SkyQuality.Offline } else { solver.quality }
+
+    let canonical_alt = source.lookup_height(profile)
+    solver.cache_reason = match (solver.cached_optics, solver.cached_source) {
+        (.Some(co), .Some(cs)) => {
+            if co != optics { "optics" }
+            else if solver.cached_profile != profile { "profile" }
+            else if cs.altitude != canonical_alt { "altitude" }
+            else if cs.sun.y != source.sun.y
+                || cs.moon.y != source.moon.y
+                || cs.is_moon != source.is_moon
+                || cs.solar_energy != source.solar_energy
+                || cs.lunar_energy != source.lunar_energy { "lighting" }
+            else { "retained" }
+        }
+        _ => "initial"
+    }
+
+    if solver.cache_reason != "retained" || solver.lookup is .None {
+        solver.cached_profile = profile
+        let lookup_src = source.for_lookup(optics, w, seconds, env.day_cycle, profile)
+        let use_air = !(profile is .Offline)
+        if use_air {
+            let need_air = match solver.air {
+                .Some(a) => !a.fits(optics)
+                .None => true
+            }
+            if need_air {
+                solver.air = .Some(Air.new(optics))
+            }
+        }
+        // Integration only reads the optical depths. Borrow the cache for
+        // live frames and use exact transmission for the offline profile.
+        let lk = if use_air {
+            SkyLookup.integrate(optics, lookup_src, profile, solver.air)
+        } else {
+            SkyLookup.integrate(optics, lookup_src, profile, .None)
+        }
+        solver.lookup = .Some(move lk)
+        solver.diffuse_cache = .None
+        solver.cached_optics = .Some(optics)
+        solver.cached_source = .Some(lookup_src)
+        solver.updates += 1u32
+    }
+
+    let zero4 = pe_math.Vec4.zero()
+    let sky_diffuse: [pe_math.Vec4; 9] = [zero4, zero4, zero4, zero4, zero4, zero4, zero4, zero4, zero4]
+    let ambient_color = pe_math.Vec3.zero()
+    let zenith = pe_math.Vec4.zero()
+    let horizon = pe_math.Vec4.zero()
+    let resolved_clouds = ResolvedClouds.resolve(env, w)
+    if solver.lookup is .Some(lk) {
+        let clear_ambient = lk.ambient
+        zenith = lk.sample(pe_math.Vec3.unit_y(), source.primary)
+        let horiz_dir = world.sky_normalize_or(pe_math.Vec3.new(source.primary.x, 0.0f32, source.primary.z), pe_math.Vec3.unit_x())
+        horizon = lk.sample(horiz_dir, source.primary)
+        if resolved_clouds.sky_coupled {
+            let key = diffuse_key(env.drawn_light, source.primary, resolved_clouds)
+            if solver.diffuse_cache is .Some(cached) && cached.key == key {
+                sky_diffuse = cached.bands
+                ambient_color = cached.ambient
+            } else {
+                if env.drawn_light {
+                    let (sh, upper) = project_drawn_diffuse(lk, optics, source, resolved_clouds)
+                    sky_diffuse = sh
+                    ambient_color = upper
+                } else {
+                    let sh = project_cloud_diffuse(lk, optics, source, resolved_clouds)
+                    sky_diffuse = sh
+                    let cloud_mean = sh[0u64].truncate().max(pe_math.Vec3.zero())
+                    ambient_color = sky_mix(clear_ambient, cloud_mean, 0.72f32)
+                }
+                solver.diffuse_cache = .Some(SkyDiffuseCache { key, bands: sky_diffuse, ambient: ambient_color })
+            }
+        } else {
+            ambient_color = clear_ambient
+        }
+    }
+
+    let dir_rgb = direct_light(source, w)
+    let amb_gain = ambient_gain(w)
+    let unattenuated = pe_math.f32_clamp(luma(ambient_color) * 4.0f32, 0.0f32, 1.25f32)
+    let sky_power = unattenuated * amb_gain
+    SkyIllumination {
+        sun: source.primary.extend(luma(dir_rgb))
+        direct: dir_rgb.extend(sky_power)
+        solar: source.sun.extend(source.solar_visibility)
+        lunar: source.moon.extend(source.phase)
+        aerial: aerial(optics, w)
+        zenith
+        horizon
+        exposure_gain: if !env.has_authored_sky { dark_exposure(optics, source) } else { 1.0f32 }
+        ambient_gain: amb_gain
+        ambient_color
+        sky_diffuse
+        source
+    }
+}
+
+@deterministic
+@inline
+priv fn vec3_normalize_or(v: pe_math.Vec3, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    world.sky_normalize_or(v, fallback)
+}

@@ -1,0 +1,586 @@
+/// Applies stamps to tiles, rebuilds what they touch, and undoes them.
+namespace pe_terrain
+
+/// Evaluate `stamps` in exact journal order on each disjoint tile in `tile_list` using `SimPool`.
+@deterministic
+fn RuntimeTerrainDeform.eval_stamps_on_tiles_parallel(
+    d: RuntimeTerrainDeform,
+    mut field: TerrainField,
+    tile_list: [u64],
+    stamps: [DeformStamp],
+    aabbs: [([f32; 2], [f32; 2])],
+) {
+    let n_tiles = tile_list.len()
+    if n_tiles == 0u64 || stamps.is_empty() { return }
+    let cols = field.cols
+    let rows = field.rows
+    let mc = field.material_count
+    let bounds = field.bounds
+    let step_x = field.step_x
+    let step_z = field.step_z
+    let tc = d.tile_cells
+    let t_cols = d.dirty_tiles.tile_cols.to_u64()
+    let min_y = bounds.min_y
+    let max_y = bounds.max_y
+
+    let use_par = n_tiles >= 2u64 && std.sync.SimPool.configured_threads() > 1u64
+    if !use_par {
+        let w_len = field.weights.len()
+        for ti in 0u64..n_tiles {
+            let tidx = tile_list[ti]
+            let tx = (tidx % t_cols).to_u32()
+            let tz = (tidx / t_cols).to_u32()
+            let (ix0, iz0, ix1, iz1) = tile_cell_range(tx, tz, tc, cols, rows)
+            let p_lo = field.cell_world_xz(ix0, iz0)
+            let p_hi = field.cell_world_xz(ix1 - 1u64, iz1 - 1u64)
+            for si in 0u64..stamps.len() {
+                let s = stamps[si]
+                if s.kind == .SdfCarve { continue }
+                let (slo, shi) = aabbs[si]
+                if shi[0u64] < p_lo[0u64] || slo[0u64] > p_hi[0u64]
+                    || shi[1u64] < p_lo[1u64] || slo[1u64] > p_hi[1u64]
+                {
+                    continue
+                }
+                for iz in iz0..iz1 {
+                    let row = iz * cols
+                    for ix in ix0..ix1 {
+                        let p = field.cell_world_xz(ix, iz)
+                        let idx = row + ix
+                        let cur_h = field.heights[idx]
+                        let (new_h, alpha) = eval_deform_stamp_at(s, p[0u64], p[1u64], cur_h)
+                        let clamped = pe_math.f32_clamp(new_h, min_y, max_y)
+                        if clamped != cur_h { field.heights[idx] = clamped }
+                        if alpha > 0.0f32 && mc > 0u64 {
+                            apply_cell_splat(mut field.weights.items.slice_mut(0u64, w_len), idx * mc, mc, s.material_idx, alpha)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    let h_ro = field.heights.view_of()
+    let w_ro = field.weights.view_of()
+    let results = Vec.with_capacity<TileStampResult>(n_tiles)
+    for ti in 0u64..n_tiles {
+        let tidx = tile_list[ti]
+        let tx = (tidx % t_cols).to_u32()
+        let tz = (tidx / t_cols).to_u32()
+        let (ix0, iz0, ix1, iz1) = tile_cell_range(tx, tz, tc, cols, rows)
+        results.push(TileStampResult {
+            tile_idx: tidx, ix0, iz0, w: ix1 - ix0, h: iz1 - iz0,
+            heights: Vec.new<f32>(), weights: Vec.new<f32>(),
+        })
+    }
+
+    std.sync.SimPool.par_chunks_mut<TileStampResult>(
+        mut results.items.slice_mut(0u64, n_tiles),
+        1u64,
+        |_ci, mut dst| {
+            let ix0 = dst[0u64].ix0
+            let iz0 = dst[0u64].iz0
+            let w = dst[0u64].w
+            let h = dst[0u64].h
+            let n = w * h
+            let local_h = Vec.with_capacity<f32>(n)
+            let local_w = Vec.with_capacity<f32>(n * mc)
+            for dz in 0u64..h {
+                let row = (iz0 + dz) * cols
+                for dx in 0u64..w {
+                    let idx = row + ix0 + dx
+                    local_h.push(h_ro[idx])
+                    let wb = idx * mc
+                    for m in 0u64..mc { local_w.push(w_ro[wb + m]) }
+                }
+            }
+            let wx0 = if ix0 + 1u64 >= cols { bounds.max[0u64] } else { bounds.min[0u64] + ix0.to_f32() * step_x }
+            let wz0 = if iz0 + 1u64 >= rows { bounds.max[1u64] } else { bounds.min[1u64] + iz0.to_f32() * step_z }
+            let wx1 = if ix0 + w >= cols { bounds.max[0u64] } else { bounds.min[0u64] + (ix0 + w - 1u64).to_f32() * step_x }
+            let wz1 = if iz0 + h >= rows { bounds.max[1u64] } else { bounds.min[1u64] + (iz0 + h - 1u64).to_f32() * step_z }
+            let lw_len = local_w.len()
+
+            for si in 0u64..stamps.len() {
+                let s = stamps[si]
+                if s.kind == .SdfCarve { continue }
+                let (slo, shi) = aabbs[si]
+                if shi[0u64] < wx0 || slo[0u64] > wx1 || shi[1u64] < wz0 || slo[1u64] > wz1 { continue }
+                for dz in 0u64..h {
+                    let iz = iz0 + dz
+                    let wz = if iz + 1u64 >= rows { bounds.max[1u64] } else { bounds.min[1u64] + iz.to_f32() * step_z }
+                    for dx in 0u64..w {
+                        let ix = ix0 + dx
+                        let wx = if ix + 1u64 >= cols { bounds.max[0u64] } else { bounds.min[0u64] + ix.to_f32() * step_x }
+                        let li = dz * w + dx
+                        let cur_h = local_h[li]
+                        let (new_h, alpha) = eval_deform_stamp_at(s, wx, wz, cur_h)
+                        let clamped = pe_math.f32_clamp(new_h, min_y, max_y)
+                        if clamped != cur_h { local_h[li] = clamped }
+                        if alpha > 0.0f32 && mc > 0u64 {
+                            apply_cell_splat(mut local_w.items.slice_mut(0u64, lw_len), li * mc, mc, s.material_idx, alpha)
+                        }
+                    }
+                }
+            }
+            dst[0u64].heights = move local_h
+            dst[0u64].weights = move local_w
+        },
+    )
+
+    // Deterministic scatter-back into live field in row-major tile order.
+    for ti in 0u64..n_tiles {
+        let ix0 = results[ti].ix0
+        let iz0 = results[ti].iz0
+        let w = results[ti].w
+        let h = results[ti].h
+        for dz in 0u64..h {
+            let row = (iz0 + dz) * cols
+            for dx in 0u64..w {
+                let li = dz * w + dx
+                let idx = row + ix0 + dx
+                field.heights[idx] = results[ti].heights[li]
+                let dst_wb = idx * mc
+                let src_wb = li * mc
+                for m in 0u64..mc { field.weights[dst_wb + m] = results[ti].weights[src_wb + m] }
+            }
+        }
+    }
+}
+
+/// Recompute unit normals, slope degrees, curvature, and `TileBounds` ONLY for dirty tiles
+/// using `SimPool.par_chunks_mut`. Guaranteed 100% bit-exact with `TerrainField.recompute_derivatives()`!
+@deterministic
+pub fn RuntimeTerrainDeform.recompute_dirty_tiles(mut d: RuntimeTerrainDeform, mut field: TerrainField) {
+    let dirty_list = d.dirty_tiles.dirty_indices()
+    if dirty_list.is_empty() { return }
+    let cols = field.cols
+    let rows = field.rows
+    if cols == 0u64 || rows == 0u64 { return }
+    let inv_step_x = 1.0f32 / field.step_x
+    let inv_step_z = 1.0f32 / field.step_z
+    let inv_two_step_x = 0.5f32 * inv_step_x
+    let inv_two_step_z = 0.5f32 * inv_step_z
+    let tc = d.tile_cells
+    let t_cols = d.dirty_tiles.tile_cols.to_u64()
+    let h_ro = field.heights.view_of()
+
+    let n_dirty = dirty_list.len()
+    if n_dirty >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let out = Vec.with_capacity<TileDerivResult>(n_dirty)
+        for i in 0u64..n_dirty {
+            let tidx = dirty_list[i]
+            let tx = (tidx % t_cols).to_u32()
+            let tz = (tidx / t_cols).to_u32()
+            let (ix0, iz0, ix1, iz1) = tile_cell_range(tx, tz, tc, cols, rows)
+            out.push(TileDerivResult {
+                tile_idx: tidx, ix0, iz0, w: ix1 - ix0, h: iz1 - iz0,
+                min_y: std.f32.INFINITY, max_y: std.f32.NEG_INFINITY,
+                packed: Vec.new<[f32; 5]>(),
+            })
+        }
+        std.sync.SimPool.par_chunks_mut<TileDerivResult>(
+            mut out.items.slice_mut(0u64, n_dirty),
+            1u64,
+            |_ci, mut dst| {
+                let ix0 = dst[0u64].ix0
+                let iz0 = dst[0u64].iz0
+                let w = dst[0u64].w
+                let h = dst[0u64].h
+                let packed = Vec.with_capacity<[f32; 5]>(w * h)
+                let lo: f32 = std.f32.INFINITY
+                let hi: f32 = std.f32.NEG_INFINITY
+                for dz in 0u64..h {
+                    let iz = iz0 + dz
+                    let row_off = iz * cols
+                    let z_prev = if iz > 0u64 { iz - 1u64 } else { 0u64 }
+                    let z_next = min_u64(iz + 1u64, rows - 1u64)
+                    for dx in 0u64..w {
+                        let ix = ix0 + dx
+                        let idx = row_off + ix
+                        let hv = h_ro[idx]
+                        if hv < lo { lo = hv }
+                        if hv > hi { hi = hv }
+                        let x_prev = if ix > 0u64 { ix - 1u64 } else { 0u64 }
+                        let x_next = min_u64(ix + 1u64, cols - 1u64)
+                        let dh_dx = if ix == 0u64 {
+                            (h_ro[row_off + x_next] - hv) * inv_step_x
+                        } else if ix + 1u64 == cols {
+                            (hv - h_ro[row_off + x_prev]) * inv_step_x
+                        } else {
+                            (h_ro[row_off + x_next] - h_ro[row_off + x_prev]) * inv_two_step_x
+                        }
+                        let dh_dz = if iz == 0u64 {
+                            (h_ro[z_next * cols + ix] - hv) * inv_step_z
+                        } else if iz + 1u64 == rows {
+                            (hv - h_ro[z_prev * cols + ix]) * inv_step_z
+                        } else {
+                            (h_ro[z_next * cols + ix] - h_ro[z_prev * cols + ix]) * inv_two_step_z
+                        }
+                        let n = vec3_normalize_or(pe_math.Vec3.new(-dh_dx, 1.0f32, -dh_dz), pe_math.Vec3.unit_y())
+                        let slope = to_degrees_f32(std.f32.acos(pe_math.f32_clamp(n.y, -1.0f32, 1.0f32)))
+                        let (hl, hcx, hr) = if ix == 0u64 && cols >= 3u64 {
+                            (h_ro[row_off], h_ro[row_off + 1u64], h_ro[row_off + 2u64])
+                        } else if ix + 1u64 == cols && cols >= 3u64 {
+                            (h_ro[row_off + cols - 3u64], h_ro[row_off + cols - 2u64], h_ro[row_off + cols - 1u64])
+                        } else {
+                            (h_ro[row_off + x_prev], hv, h_ro[row_off + x_next])
+                        }
+                        let (hd, hcz, hu) = if iz == 0u64 && rows >= 3u64 {
+                            (h_ro[ix], h_ro[cols + ix], h_ro[2u64 * cols + ix])
+                        } else if iz + 1u64 == rows && rows >= 3u64 {
+                            (h_ro[(rows - 3u64) * cols + ix], h_ro[(rows - 2u64) * cols + ix], h_ro[(rows - 1u64) * cols + ix])
+                        } else {
+                            (h_ro[z_prev * cols + ix], hv, h_ro[z_next * cols + ix])
+                        }
+                        let lap_x = (2.0f32 * hcx - hl - hr) * inv_two_step_x
+                        let lap_z = (2.0f32 * hcz - hd - hu) * inv_two_step_z
+                        packed.push([n.x, n.y, n.z, slope, 0.5f32 * (lap_x + lap_z)])
+                    }
+                }
+                dst[0u64].min_y = if std.f32.is_finite(lo) { lo } else { 0.0f32 }
+                dst[0u64].max_y = if std.f32.is_finite(hi) { hi } else { 0.0f32 }
+                dst[0u64].packed = move packed
+            },
+        )
+        for i in 0u64..n_dirty {
+            let tidx = out[i].tile_idx
+            let ix0 = out[i].ix0
+            let iz0 = out[i].iz0
+            let w = out[i].w
+            let h = out[i].h
+            for dz in 0u64..h {
+                let row = (iz0 + dz) * cols
+                for dx in 0u64..w {
+                    let p = out[i].packed[dz * w + dx]
+                    let idx = row + ix0 + dx
+                    field.normals[idx] = [p[0u64], p[1u64], p[2u64]]
+                    field.slope_deg[idx] = p[3u64]
+                    field.curvature[idx] = p[4u64]
+                }
+            }
+            d.tile_bounds[tidx].min_y = out[i].min_y
+            d.tile_bounds[tidx].max_y = out[i].max_y
+            d.tile_bounds[tidx].version += 1u32
+        }
+        d.dirty_tiles.clear_all()
+        return
+    }
+
+    for i in 0u64..n_dirty {
+        let tidx = dirty_list[i]
+        let tx = (tidx % t_cols).to_u32()
+        let tz = (tidx / t_cols).to_u32()
+        let (ix0, iz0, ix1, iz1) = tile_cell_range(tx, tz, tc, cols, rows)
+        let lo: f32 = std.f32.INFINITY
+        let hi: f32 = std.f32.NEG_INFINITY
+        for iz in iz0..iz1 {
+            let row_off = iz * cols
+            let z_prev = if iz > 0u64 { iz - 1u64 } else { 0u64 }
+            let z_next = min_u64(iz + 1u64, rows - 1u64)
+            for ix in ix0..ix1 {
+                let idx = row_off + ix
+                let hv = h_ro[idx]
+                if hv < lo { lo = hv }
+                if hv > hi { hi = hv }
+                let x_prev = if ix > 0u64 { ix - 1u64 } else { 0u64 }
+                let x_next = min_u64(ix + 1u64, cols - 1u64)
+                let dh_dx = if ix == 0u64 {
+                    (h_ro[row_off + x_next] - hv) * inv_step_x
+                } else if ix + 1u64 == cols {
+                    (hv - h_ro[row_off + x_prev]) * inv_step_x
+                } else {
+                    (h_ro[row_off + x_next] - h_ro[row_off + x_prev]) * inv_two_step_x
+                }
+                let dh_dz = if iz == 0u64 {
+                    (h_ro[z_next * cols + ix] - hv) * inv_step_z
+                } else if iz + 1u64 == rows {
+                    (hv - h_ro[z_prev * cols + ix]) * inv_step_z
+                } else {
+                    (h_ro[z_next * cols + ix] - h_ro[z_prev * cols + ix]) * inv_two_step_z
+                }
+                let n = vec3_normalize_or(pe_math.Vec3.new(-dh_dx, 1.0f32, -dh_dz), pe_math.Vec3.unit_y())
+                field.normals[idx] = n.to_array()
+                field.slope_deg[idx] = to_degrees_f32(std.f32.acos(pe_math.f32_clamp(n.y, -1.0f32, 1.0f32)))
+                let (hl, hcx, hr) = if ix == 0u64 && cols >= 3u64 {
+                    (h_ro[row_off], h_ro[row_off + 1u64], h_ro[row_off + 2u64])
+                } else if ix + 1u64 == cols && cols >= 3u64 {
+                    (h_ro[row_off + cols - 3u64], h_ro[row_off + cols - 2u64], h_ro[row_off + cols - 1u64])
+                } else {
+                    (h_ro[row_off + x_prev], hv, h_ro[row_off + x_next])
+                }
+                let (hd, hcz, hu) = if iz == 0u64 && rows >= 3u64 {
+                    (h_ro[ix], h_ro[cols + ix], h_ro[2u64 * cols + ix])
+                } else if iz + 1u64 == rows && rows >= 3u64 {
+                    (h_ro[(rows - 3u64) * cols + ix], h_ro[(rows - 2u64) * cols + ix], h_ro[(rows - 1u64) * cols + ix])
+                } else {
+                    (h_ro[z_prev * cols + ix], hv, h_ro[z_next * cols + ix])
+                }
+                let lap_x = (2.0f32 * hcx - hl - hr) * inv_two_step_x
+                let lap_z = (2.0f32 * hcz - hd - hu) * inv_two_step_z
+                field.curvature[idx] = 0.5f32 * (lap_x + lap_z)
+            }
+        }
+        d.tile_bounds[tidx].min_y = if std.f32.is_finite(lo) { lo } else { 0.0f32 }
+        d.tile_bounds[tidx].max_y = if std.f32.is_finite(hi) { hi } else { 0.0f32 }
+        d.tile_bounds[tidx].version += 1u32
+    }
+    d.dirty_tiles.clear_all()
+}
+
+/// Incrementally rebuild `TileCollisionChunk` meshes ONLY for tiles marked in `dirty_collision`.
+/// Returns the number of rebuilt collision chunks.
+@deterministic
+pub fn RuntimeTerrainDeform.rebuild_dirty_collision_chunks(
+    mut d: RuntimeTerrainDeform,
+    field: TerrainField,
+) -> u64 {
+    let list = d.dirty_collision.dirty_indices()
+    if list.is_empty() { return 0u64 }
+    let t_cols = d.dirty_collision.tile_cols.to_u64()
+    let cols = field.cols
+    let rows = field.rows
+    for i in 0u64..list.len() {
+        let tidx = list[i]
+        let tx = (tidx % t_cols).to_u32()
+        let tz = (tidx / t_cols).to_u32()
+        let (ix0, iz0, ix1_raw, iz1_raw) = tile_cell_range(tx, tz, d.tile_cells, cols, rows)
+        // Include 1 shared seam vertex on the +X/+Z edge so adjacent tile colliders are watertight.
+        let ix1 = min_u64(ix1_raw + 1u64, cols)
+        let iz1 = min_u64(iz1_raw + 1u64, rows)
+        let w = ix1 - ix0
+        let h = iz1 - iz0
+        if w < 2u64 || h < 2u64 { continue }
+        let verts = Vec.with_capacity<[f32; 3]>(w * h)
+        let lo: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+        let hi: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+        for iz in iz0..iz1 {
+            let row = iz * cols
+            for ix in ix0..ix1 {
+                let xz = field.cell_world_xz(ix, iz)
+                let y = field.heights[row + ix]
+                let v: [f32; 3] = [xz[0u64], y, xz[1u64]]
+                for k in 0u64..3u64 {
+                    if v[k] < lo[k] { lo[k] = v[k] }
+                    if v[k] > hi[k] { hi[k] = v[k] }
+                }
+                verts.push(v)
+            }
+        }
+        let tris = Vec.with_capacity<[u16; 3]>((w - 1u64) * (h - 1u64) * 2u64)
+        for dz in 0u64..(h - 1u64) {
+            for dx in 0u64..(w - 1u64) {
+                let v00 = (dz * w + dx).to_u16()
+                let v10 = (dz * w + dx + 1u64).to_u16()
+                let v01 = ((dz + 1u64) * w + dx).to_u16()
+                let v11 = ((dz + 1u64) * w + dx + 1u64).to_u16()
+                if ((dx + dz) % 2u64) == 0u64 {
+                    tris.push([v00, v01, v10])
+                    tris.push([v10, v01, v11])
+                } else {
+                    tris.push([v00, v01, v11])
+                    tris.push([v00, v11, v10])
+                }
+            }
+        }
+        d.collision_chunks[tidx] = .Some(TileCollisionChunk {
+            tx, tz, version: d.tile_bounds[tidx].version,
+            min: lo, max: hi, vertices: move verts, triangles: move tris,
+        })
+    }
+    let rebuilt = list.len()
+    d.dirty_collision.clear_all()
+    rebuilt
+}
+
+// ---------------------------------------------------------------------------
+// Instant Undo, Checkpoint, Rollback & Reset (100% Bit-Exact!)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+@deterministic
+priv fn journal_prefix_hash(journal: [DeformStamp], count: u64) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let n = min_u64(count, journal.len())
+    for i in 0u64..n {
+        let s = journal[i]
+        h = (h ^ s.id) * 0x1000_0000_01b3u64
+        h = (h ^ s.tick.to_u64()) * 0x1000_0000_01b3u64
+        h = (h ^ s.kind.to_u8().to_u64()) * 0x1000_0000_01b3u64
+        h = (h ^ std.f32.to_bits(canon_f32(s.p0[0u64])).to_u64()) * 0x1000_0000_01b3u64
+        h = (h ^ std.f32.to_bits(canon_f32(s.depth)).to_u64()) * 0x1000_0000_01b3u64
+    }
+    h
+}
+
+@deterministic
+pub fn RuntimeTerrainDeform.checkpoint(d: RuntimeTerrainDeform) -> DeformCheckpoint {
+    DeformCheckpoint {
+        journal_len: d.journal.len().to_u32()
+        next_stamp_id: d.next_stamp_id
+        stamp_hash: journal_prefix_hash(d.journal.view_of(), d.journal.len())
+    }
+}
+
+/// Restore a single tile's pristine heights and material weights from its base page.
+priv fn restore_tile_from_base(d: RuntimeTerrainDeform, mut field: TerrainField, tile_idx: u64) {
+    if tile_idx >= d.tile_base_pages.len() { return }
+    let .Some(pg) = d.tile_base_pages[tile_idx] else { return }
+    let cols = field.cols
+    let mc = field.material_count
+    for dz in 0u64..pg.h {
+        let row = (pg.iz0 + dz) * cols
+        for dx in 0u64..pg.w {
+            let li = dz * pg.w + dx
+            let idx = row + pg.ix0 + dx
+            field.heights[idx] = pg.heights[li]
+            let dst_wb = idx * mc
+            let src_wb = li * mc
+            for m in 0u64..mc { field.weights[dst_wb + m] = pg.weights[src_wb + m] }
+        }
+    }
+}
+
+/// Roll back the stamp journal to `target_len`, restoring ONLY tiles touched by undone stamps
+/// from their pristine base pages and replaying ONLY surviving stamps overlapping those tiles.
+/// 100% bit-exact with applying `journal[0..target_len]` from scratch!
+@deterministic
+pub fn RuntimeTerrainDeform.rollback_to(
+    mut d: RuntimeTerrainDeform,
+    mut field: TerrainField,
+    target_len: u64,
+) {
+    if target_len >= d.journal.len() { return }
+    let affected = DirtyTileBitset.new(field.cols, field.rows, d.tile_cells)
+    let t_cols = d.dirty_tiles.tile_cols.to_u64()
+
+    // Collect every tile touched by any stamp being undone (`target_len..journal.len()`).
+    for i in target_len..d.journal.len() {
+        let s = d.journal[i]
+        let (lo, hi) = s.aabb_xz()
+        let (ix0, iz0, ix1, iz1, hit) = aabb_to_cell_rect(field, lo, hi)
+        if !hit { continue }
+        affected.mark_cell_rect(ix0, iz0, ix1, iz1)
+        let h_ix0 = if ix0 >= 2u64 { ix0 - 2u64 } else { 0u64 }
+        let h_iz0 = if iz0 >= 2u64 { iz0 - 2u64 } else { 0u64 }
+        let h_ix1 = min_u64(ix1 + 2u64, field.cols - 1u64)
+        let h_iz1 = min_u64(iz1 + 2u64, field.rows - 1u64)
+        d.dirty_tiles.mark_cell_rect(h_ix0, h_iz0, h_ix1, h_iz1)
+        d.dirty_collision.mark_cell_rect(ix0, iz0, ix1, iz1)
+    }
+
+    // Truncate journal and rebuild surviving 3D SDF carves.
+    let kept_journal = Vec.with_capacity<DeformStamp>(target_len)
+    let kept_aabbs = Vec.with_capacity<([f32; 2], [f32; 2])>(target_len)
+    d.sdf_carves.clear()
+    for i in 0u64..d.tile_bounds.len() { d.tile_bounds[i].has_sdf_carve = false }
+    let tc = d.tile_cells.to_u64()
+    for i in 0u64..target_len {
+        let s = d.journal[i]
+        kept_journal.push(s)
+        let (lo, hi) = s.aabb_xz()
+        kept_aabbs.push((lo, hi))
+        if s.kind == .SdfCarve {
+            d.sdf_carves.push(SdfCarveVolume.from_stamp(i.to_u32(), s))
+            let (ix0, iz0, ix1, iz1, hit) = aabb_to_cell_rect(field, lo, hi)
+            if hit {
+                let tx0 = min_u64(ix0 / tc, d.dirty_tiles.tile_cols.to_u64() - 1u64).to_u32()
+                let tz0 = min_u64(iz0 / tc, d.dirty_tiles.tile_rows.to_u64() - 1u64).to_u32()
+                let tx1 = min_u64(ix1 / tc, d.dirty_tiles.tile_cols.to_u64() - 1u64).to_u32()
+                let tz1 = min_u64(iz1 / tc, d.dirty_tiles.tile_rows.to_u64() - 1u64).to_u32()
+                for tz in tz0..(tz1 + 1u32) {
+                    for tx in tx0..(tx1 + 1u32) {
+                        d.tile_bounds[tz.to_u64() * t_cols + tx.to_u64()].has_sdf_carve = true
+                    }
+                }
+            }
+        }
+    }
+    d.journal = move kept_journal
+
+    let tile_list = affected.dirty_indices()
+    for i in 0u64..tile_list.len() {
+        restore_tile_from_base(d, mut field, tile_list[i])
+    }
+    if !tile_list.is_empty() && !d.journal.is_empty() {
+        d.eval_stamps_on_tiles_parallel(mut field, tile_list.view_of(), d.journal.view_of(), kept_aabbs.view_of())
+    }
+    d.recompute_dirty_tiles(mut field)
+}
+
+@deterministic
+pub fn RuntimeTerrainDeform.undo(mut d: RuntimeTerrainDeform, mut field: TerrainField, count: u64) -> u64 {
+    let cur = d.journal.len()
+    let undone = min_u64(count, cur)
+    if undone == 0u64 { return 0u64 }
+    d.rollback_to(mut field, cur - undone)
+    undone
+}
+
+@deterministic
+pub fn RuntimeTerrainDeform.rollback_to_checkpoint(
+    mut d: RuntimeTerrainDeform,
+    mut field: TerrainField,
+    cp: DeformCheckpoint,
+) fails { TerrainError } {
+    let target = cp.journal_len.to_u64()
+    if target > d.journal.len() {
+        fail terrain_err("deform checkpoint ahead of current journal length")
+    }
+    let h = journal_prefix_hash(d.journal.view_of(), target)
+    if h != cp.stamp_hash {
+        fail terrain_err("deform checkpoint journal hash mismatch")
+    }
+    d.rollback_to(mut field, target)
+    d.next_stamp_id = cp.next_stamp_id
+}
+
+@deterministic
+pub fn RuntimeTerrainDeform.reset_all(mut d: RuntimeTerrainDeform, mut field: TerrainField) {
+    if d.journal.is_empty() { return }
+    d.rollback_to(mut field, 0u64)
+    d.next_stamp_id = 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Floating-Origin `shift_frame`
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn RuntimeTerrainDeform.shift_frame(mut d: RuntimeTerrainDeform, delta: [f32; 3]) {
+    let dy = delta[1u64]
+    for i in 0u64..d.journal.len() {
+        d.journal[i] = d.journal[i].shift_frame(delta)
+    }
+    for i in 0u64..d.sdf_carves.len() {
+        d.sdf_carves[i] = d.sdf_carves[i].shift_frame(delta)
+    }
+    if dy != 0.0f32 {
+        for i in 0u64..d.tile_bounds.len() {
+            d.tile_bounds[i].min_y += dy
+            d.tile_bounds[i].max_y += dy
+        }
+        for i in 0u64..d.tile_base_pages.len() {
+            let taken = std.mem.replace(mut d.tile_base_pages[i], Option<TileBasePage>.None)
+            if taken is .Some(pg) {
+                for k in 0u64..pg.heights.len() { pg.heights[k] += dy }
+                d.tile_base_pages[i] = .Some(move pg)
+            }
+        }
+    }
+    for i in 0u64..d.collision_chunks.len() {
+        let taken = std.mem.replace(mut d.collision_chunks[i], Option<TileCollisionChunk>.None)
+        if taken is .Some(ch) {
+            for k in 0u64..3u64 {
+                ch.min[k] += delta[k]
+                ch.max[k] += delta[k]
+            }
+            for vi in 0u64..ch.vertices.len() {
+                ch.vertices[vi][0u64] += delta[0u64]
+                ch.vertices[vi][1u64] += delta[1u64]
+                ch.vertices[vi][2u64] += delta[2u64]
+            }
+            d.collision_chunks[i] = .Some(move ch)
+        }
+    }
+}

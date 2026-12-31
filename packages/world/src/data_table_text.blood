@@ -1,0 +1,414 @@
+/// Reads and writes cells as CSV and JSON.
+namespace world
+
+// ============================================================================
+// 4. RFC-4180 CSV Lexer & Formatter
+// ============================================================================
+
+priv struct CsvRecord {
+    line: u64
+    fields: Vec<str>
+}
+
+/// Parses RFC-4180 CSV text into logical records with 1-based source line numbers.
+/// Handles UTF-8 BOM, CRLF & LF endings, quoted fields with commas/embedded newlines,
+/// escaped `""` quotes, blank lines, and `#`-prefixed comment lines outside quotes.
+@deterministic
+priv fn parse_csv_records(text: str) -> Result<Vec<CsvRecord>, TableError> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let pos = 0u64
+    // Strip optional UTF-8 BOM (0xEF 0xBB 0xBF)
+    if n >= 3u64 && bytes[0u64] == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8 {
+        pos = 3u64
+    }
+    let line = 1u64
+    let records = Vec.new<CsvRecord>()
+
+    while pos < n {
+        // Peek ahead past leading spaces/tabs to detect empty lines or `#` comment lines.
+        let scan = pos
+        while scan < n && (bytes[scan] == 32u8 || bytes[scan] == 9u8) {
+            scan += 1u64
+        }
+        if scan >= n {
+            break
+        }
+        if bytes[scan] == 10u8 {
+            pos = scan + 1u64
+            line += 1u64
+            continue
+        }
+        if bytes[scan] == 13u8 {
+            pos = if scan + 1u64 < n && bytes[scan + 1u64] == 10u8 { scan + 2u64 } else { scan + 1u64 }
+            line += 1u64
+            continue
+        }
+        if bytes[scan] == 35u8 {
+            // `#` comment line: skip to end of line
+            pos = scan + 1u64
+            while pos < n && bytes[pos] != 10u8 && bytes[pos] != 13u8 {
+                pos += 1u64
+            }
+            if pos < n {
+                if bytes[pos] == 13u8 && pos + 1u64 < n && bytes[pos + 1u64] == 10u8 {
+                    pos += 2u64
+                } else {
+                    pos += 1u64
+                }
+                line += 1u64
+            }
+            continue
+        }
+
+        // Parse one logical RFC-4180 CSV record
+        let record_line = line
+        let fields = Vec.new<str>()
+        while true {
+            let field_buf = std.bytes.Bytes.with_capacity(24u64)
+            if pos < n && bytes[pos] == 34u8 {
+                // Quoted field
+                pos += 1u64
+                let closed = false
+                while pos < n {
+                    let b = bytes[pos]
+                    if b == 34u8 {
+                        if pos + 1u64 < n && bytes[pos + 1u64] == 34u8 {
+                            field_buf.push_byte(34u8)
+                            pos += 2u64
+                        } else {
+                            pos += 1u64
+                            closed = true
+                            break
+                        }
+                    } else if b == 13u8 {
+                        if pos + 1u64 < n && bytes[pos + 1u64] == 10u8 {
+                            field_buf.push_byte(13u8)
+                            field_buf.push_byte(10u8)
+                            pos += 2u64
+                            line += 1u64
+                        } else {
+                            field_buf.push_byte(13u8)
+                            pos += 1u64
+                            line += 1u64
+                        }
+                    } else if b == 10u8 {
+                        field_buf.push_byte(10u8)
+                        pos += 1u64
+                        line += 1u64
+                    } else {
+                        field_buf.push_byte(b)
+                        pos += 1u64
+                    }
+                }
+                if !closed {
+                    return .Err(TableError.at_line(record_line, "unterminated quoted CSV field"))
+                }
+                // Optional spaces/tabs after closing quote before delimiter or EOL
+                while pos < n && (bytes[pos] == 32u8 || bytes[pos] == 9u8) {
+                    pos += 1u64
+                }
+                if pos < n && bytes[pos] != 44u8 && bytes[pos] != 10u8 && bytes[pos] != 13u8 {
+                    return .Err(TableError.at_line(line, "unexpected character after closing quote in CSV field"))
+                }
+            } else {
+                // Unquoted field
+                while pos < n {
+                    let b = bytes[pos]
+                    if b == 44u8 || b == 10u8 || b == 13u8 {
+                        break
+                    }
+                    if b == 34u8 {
+                        return .Err(TableError.at_line(record_line, "unexpected quote inside unquoted CSV field"))
+                    }
+                    field_buf.push_byte(b)
+                    pos += 1u64
+                }
+            }
+            fields.push(std.text.from_utf8_lossy(field_buf.view_of()))
+
+            if pos >= n {
+                break
+            }
+            if bytes[pos] == 44u8 {
+                pos += 1u64
+                continue
+            }
+            if bytes[pos] == 13u8 {
+                pos = if pos + 1u64 < n && bytes[pos + 1u64] == 10u8 { pos + 2u64 } else { pos + 1u64 }
+                line += 1u64
+                break
+            }
+            if bytes[pos] == 10u8 {
+                pos += 1u64
+                line += 1u64
+                break
+            }
+        }
+        records.push(CsvRecord { line: record_line, fields: move fields })
+    }
+    .Ok(move records)
+}
+
+/// Appends one RFC-4180 CSV cell, quoting whenever needed for lossless roundtrip.
+@deterministic
+priv fn csv_push_field(mut out: std.bytes.Bytes, s: str, is_first_col: bool) {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let needs_quote = false
+    if n > 0u64 {
+        if bytes[0u64] == 32u8 || bytes[0u64] == 9u8 || bytes[n - 1u64] == 32u8 || bytes[n - 1u64] == 9u8 {
+            needs_quote = true
+        }
+        if is_first_col && bytes[0u64] == 35u8 {
+            needs_quote = true
+        }
+    }
+    if !needs_quote {
+        for i in 0u64..n {
+            let b = bytes[i]
+            if b == 44u8 || b == 34u8 || b == 10u8 || b == 13u8 {
+                needs_quote = true
+                break
+            }
+        }
+    }
+    if !needs_quote {
+        out.push_bytes(bytes)
+        return
+    }
+    out.push_byte(34u8)
+    for i in 0u64..n {
+        let b = bytes[i]
+        if b == 34u8 {
+            out.push_byte(34u8)
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+// ============================================================================
+// 5. Typed Cell Parsing & Formatting (CSV + JSON)
+// ============================================================================
+
+@deterministic
+priv fn parse_vec3_text(raw: str, line: u64, col_name: str, row_id: str) -> Result<[f64; 3], TableError> {
+    let s = raw.trim()
+    let sb: [u8] = s
+    let start = 0u64
+    let end = sb.len()
+    if end >= 2u64 {
+        let first = sb[0u64]
+        let last = sb[end - 1u64]
+        if (first == 91u8 && last == 93u8) || (first == 40u8 && last == 41u8) {
+            start = 1u64
+            end -= 1u64
+        }
+    }
+    let inner = std.text.from_utf8_lossy(sb[start..end])
+    let ib: [u8] = inner
+    let sep: u8 = 44u8 // ','
+    for i in 0u64..ib.len() {
+        if ib[i] == 59u8 { // ';'
+            sep = 59u8
+            break
+        }
+    }
+    let parts = Vec.with_capacity<str>(3u64)
+    let p_start = 0u64
+    for i in 0u64..ib.len() {
+        if ib[i] == sep {
+            parts.push(std.text.from_utf8_lossy(ib[p_start..i]).trim().clone())
+            p_start = i + 1u64
+        }
+    }
+    parts.push(std.text.from_utf8_lossy(ib[p_start..ib.len()]).trim().clone())
+    if parts.len() != 3u64 {
+        return .Err(TableError.new(
+            line,
+            col_name,
+            row_id,
+            "invalid vec3 '${raw}': expected 3 components separated by ';' or ','",
+        ))
+    }
+    let out = [0.0f64; 3]
+    for k in 0u64..3u64 {
+        if parts[k].is_empty() {
+            return .Err(TableError.new(line, col_name, row_id, "invalid vec3 '${raw}': empty component"))
+        }
+        let val = std.num.parse_f64(parts[k]) catch {
+            _ => return .Err(TableError.new(line, col_name, row_id, "invalid vec3 component '${parts[k]}'"))
+        }
+        if !std.f64.is_finite(val) {
+            return .Err(TableError.new(line, col_name, row_id, "vec3 component '${parts[k]}' is not finite"))
+        }
+        out[k] = dt_clean_f64(val)
+    }
+    .Ok(out)
+}
+
+@deterministic
+priv fn parse_csv_cell(raw: str, kind: ColumnType, line: u64, col_name: str, row_id: str) -> Result<CellValue, TableError> {
+    match kind {
+        .Bool => {
+            let low = std.text.ascii_lower_str(raw.trim().clone())
+            if low == "true" || low == "1" || low == "yes" {
+                .Ok(.Bool(true))
+            } else if low == "false" || low == "0" || low == "no" {
+                .Ok(.Bool(false))
+            } else {
+                .Err(TableError.new(line, col_name, row_id, "invalid bool value '${raw}'"))
+            }
+        }
+        .Int => {
+            let s = raw.trim()
+            if s.is_empty() {
+                return .Err(TableError.new(line, col_name, row_id, "empty int value"))
+            }
+            let n = std.num.parse_i64(s) catch {
+                _ => return .Err(TableError.new(line, col_name, row_id, "invalid int value '${raw}'"))
+            }
+            .Ok(.Int(n))
+        }
+        .Float => {
+            let s = raw.trim()
+            if s.is_empty() {
+                return .Err(TableError.new(line, col_name, row_id, "empty float value"))
+            }
+            let x = std.num.parse_f64(s) catch {
+                _ => return .Err(TableError.new(line, col_name, row_id, "invalid float value '${raw}'"))
+            }
+            if !std.f64.is_finite(x) {
+                return .Err(TableError.new(line, col_name, row_id, "non-finite float value '${raw}'"))
+            }
+            .Ok(.Float(dt_clean_f64(x)))
+        }
+        .Text => .Ok(.Text(raw.clone()))
+        .Tag => .Ok(.Tag(raw.trim().clone()))
+        .Vec3 => .Ok(.Vec3(parse_vec3_text(raw, line, col_name, row_id)?))
+        .AssetRef => .Ok(.AssetRef(raw.trim().clone()))
+    }
+}
+
+@deterministic
+priv fn format_csv_cell(v: CellValue) -> str {
+    match v {
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(n) => "${n}"
+        .Float(x) => pe_codec.fmt_f64_shortest(dt_clean_f64(x))
+        .Text(s) => s.clone()
+        .Tag(s) => s.clone()
+        .Vec3(a) => {
+            let s0 = pe_codec.fmt_f64_shortest(dt_clean_f64(a[0u64]))
+            let s1 = pe_codec.fmt_f64_shortest(dt_clean_f64(a[1u64]))
+            let s2 = pe_codec.fmt_f64_shortest(dt_clean_f64(a[2u64]))
+            "${s0};${s1};${s2}"
+        }
+        .AssetRef(s) => s.clone()
+    }
+}
+
+@deterministic
+priv fn push_cell_json(v: CellValue, mut jb: JsonBuf) {
+    match v {
+        .Bool(b) => jb.push_bool(b)
+        .Int(n) => jb.push_i64(n)
+        .Float(x) => jb.push_f64(dt_clean_f64(x))
+        .Text(s) => jb.push_str(s)
+        .Tag(s) => jb.push_str(s)
+        .Vec3(a) => {
+            jb.push_byte(91u8)
+            jb.push_f64(dt_clean_f64(a[0u64]))
+            jb.push_byte(44u8)
+            jb.push_f64(dt_clean_f64(a[1u64]))
+            jb.push_byte(44u8)
+            jb.push_f64(dt_clean_f64(a[2u64]))
+            jb.push_byte(93u8)
+        }
+        .AssetRef(s) => jb.push_str(s)
+    }
+}
+
+@deterministic
+priv fn parse_json_cell(jv: std.json.Value, kind: ColumnType, col_name: str, row_id: str) -> Result<CellValue, TableError> {
+    match kind {
+        .Bool => {
+            if jv is .Bool { value } {
+                .Ok(.Bool(value))
+            } else {
+                .Err(TableError.new(0u64, col_name, row_id, "expected JSON boolean"))
+            }
+        }
+        .Int => {
+            if jv is .Number { value } {
+                let n = std.num.parse_i64(value.text) catch {
+                    _ => return .Err(TableError.new(0u64, col_name, row_id, "expected JSON integer, got '${value.text}'"))
+                }
+                .Ok(.Int(n))
+            } else {
+                .Err(TableError.new(0u64, col_name, row_id, "expected JSON integer"))
+            }
+        }
+        .Float => {
+            if jv is .Number { value } {
+                let x = std.num.parse_f64(value.text) catch {
+                    _ => return .Err(TableError.new(0u64, col_name, row_id, "invalid JSON number '${value.text}'"))
+                }
+                if !std.f64.is_finite(x) {
+                    return .Err(TableError.new(0u64, col_name, row_id, "non-finite JSON number"))
+                }
+                .Ok(.Float(dt_clean_f64(x)))
+            } else {
+                .Err(TableError.new(0u64, col_name, row_id, "expected JSON number"))
+            }
+        }
+        .Text => {
+            if jv is .Str { value } {
+                .Ok(.Text(value.clone()))
+            } else {
+                .Err(TableError.new(0u64, col_name, row_id, "expected JSON string"))
+            }
+        }
+        .Tag => {
+            if jv is .Str { value } {
+                .Ok(.Tag(value.clone()))
+            } else {
+                .Err(TableError.new(0u64, col_name, row_id, "expected JSON tag string"))
+            }
+        }
+        .AssetRef => {
+            if jv is .Str { value } {
+                .Ok(.AssetRef(value.clone()))
+            } else {
+                .Err(TableError.new(0u64, col_name, row_id, "expected JSON asset_ref string"))
+            }
+        }
+        .Vec3 => {
+            if jv is .List { items } {
+                if items.len() != 3u64 {
+                    return .Err(TableError.new(0u64, col_name, row_id, "expected JSON vec3 array of length 3, got ${items.len()}"))
+                }
+                let out = [0.0f64; 3]
+                for k in 0u64..3u64 {
+                    if items[k] is .Number { value } {
+                        let x = std.num.parse_f64(value.text) catch {
+                            _ => return .Err(TableError.new(0u64, col_name, row_id, "invalid JSON vec3 element"))
+                        }
+                        if !std.f64.is_finite(x) {
+                            return .Err(TableError.new(0u64, col_name, row_id, "non-finite JSON vec3 element"))
+                        }
+                        out[k] = dt_clean_f64(x)
+                    } else {
+                        return .Err(TableError.new(0u64, col_name, row_id, "expected numeric JSON vec3 element"))
+                    }
+                }
+                .Ok(.Vec3(out))
+            } else {
+                .Err(TableError.new(0u64, col_name, row_id, "expected JSON array [x, y, z] for vec3"))
+            }
+        }
+    }
+}

@@ -311,3 +311,127 @@ test "Wave B3-HAIR: HairRenderPlugin O(1) dormancy, RenderPlugin lifecycle, resi
     assert k.dev.complete_fence(f2)
     assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
 }
+
+// ============================================================================
+// W13-8 Verification: Catmull-Rom Groom Import, Child Clumping & HGRM -> HairGroomGpuStage
+// ============================================================================
+
+priv fn hgrm_test_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn hgrm_test_push_f32_le(mut out: Vec<u8>, v: f32) {
+    hgrm_test_push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+test "w13_8: Catmull-Rom resampling + child clump interpolation + HGRM v1 -> HairGroomAsset -> HairGroomGpuStage (0 leaks)" {
+    // 1. Verify Catmull-Rom smooth curvature vs linear chord
+    let arch: [pe_math.Vec3; 4] = [
+        pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        pe_math.Vec3.new(2.0f32, 1.0f32, 0.0f32),
+        pe_math.Vec3.new(3.0f32, 0.0f32, 0.0f32),
+    ]
+    let cr_pts = Vec.new<pe_math.Vec3>()
+    resample_curve_catmull_rom(arch, 7u32, mut cr_pts)
+    assert cr_pts.len() == 7u64
+    assert cr_pts[3u64].y > 1.12f32
+
+    // 2. Import 16 variable-CV curves with Catmull-Rom + 4 clumped child strands per guide -> 80 strands x 8 CVs
+    let b = HairGroomBuilder.new(8u32)
+    let pts = Vec.new<pe_math.Vec3>()
+    let cnts = Vec.new<u32>()
+    let ws = Vec.new<f32>()
+    for gi in 0u32..16u32 {
+        let nv = 4u32 + (gi % 3u32)
+        cnts.push(nv)
+        let ang = gi.to_f32() * (pe_math.TAU_F32 / 16.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        for k in 0u32..nv {
+            let s = k.to_f32() / (nv - 1u32).to_f32()
+            pts.push(pe_math.Vec3.new(ca * (0.095f32 + 0.04f32 * s), 1.72f32 - 0.30f32 * s * s, sa * (0.095f32 + 0.04f32 * s)))
+            ws.push(0.00009f32 * (1.0f32 - 0.65f32 * s))
+        }
+    }
+    b.import_curves_groom(
+        pts.view_of(), cnts.view_of(), ws.view_of(),
+        .CatmullRom, 1u32, 4u32, 0.006f32, 0.35f32, 0.00009f32, 0.00003f32, 42u32,
+    )
+    let asset_cr = b.build()
+    assert asset_cr.guide_count == 16u32
+    assert asset_cr.strand_count == 80u32
+    assert asset_cr.cvs_per_strand == 8u32
+    assert asset_cr.total_cvs == 640u32
+    assert asset_cr.total_segments == 560u32
+    for i in 0u64..asset_cr.rest_cvs.len() {
+        let pw = asset_cr.rest_cvs[i].pos_width.to_array()
+        assert std.f32.is_finite(pw[0u64]) && std.f32.is_finite(pw[1u64]) && std.f32.is_finite(pw[2u64]) && pw[3u64] > 0.0f32
+    }
+
+    // 3. Construct exact HGRM v1 binary stream matching `pe_importers.CookedHairGroom.encode_hgrm`
+    //    and decode directly into `HairGroomAsset` -> `HairGroomGpuStage` -> 0 GPU leaks!
+    let hgrm = Vec.new<u8>()
+    let g_n = 8u32; let s_n = 24u32; let cvs = 8u32
+    hgrm_test_push_u32_le(mut hgrm, HAIR_HGRM_MAGIC)
+    hgrm_test_push_u32_le(mut hgrm, HAIR_HGRM_VERSION)
+    hgrm_test_push_u32_le(mut hgrm, g_n)
+    hgrm_test_push_u32_le(mut hgrm, s_n)
+    hgrm_test_push_u32_le(mut hgrm, cvs)
+    hgrm_test_push_u32_le(mut hgrm, 0u32) // 0 explicit colliders -> auto head/neck/shoulder colliders!
+    hgrm_test_push_f32_le(mut hgrm, 0.0f32); hgrm_test_push_f32_le(mut hgrm, 1.65f32); hgrm_test_push_f32_le(mut hgrm, 0.0f32); hgrm_test_push_f32_le(mut hgrm, 0.095f32)
+    hgrm_test_push_f32_le(mut hgrm, -0.2f32); hgrm_test_push_f32_le(mut hgrm, 1.3f32); hgrm_test_push_f32_le(mut hgrm, -0.2f32)
+    hgrm_test_push_f32_le(mut hgrm, 0.2f32); hgrm_test_push_f32_le(mut hgrm, 1.8f32); hgrm_test_push_f32_le(mut hgrm, 0.2f32)
+    for gi in 0u32..g_n {
+        let ang = gi.to_f32() * (pe_math.TAU_F32 / g_n.to_f32())
+        let (sa, ca) = std.f32.sin_cos(ang)
+        for k in 0u32..cvs {
+            let s = k.to_f32() / (cvs - 1u32).to_f32()
+            hgrm_test_push_f32_le(mut hgrm, ca * (0.095f32 + 0.03f32 * s))
+            hgrm_test_push_f32_le(mut hgrm, 1.72f32 - 0.28f32 * s * s)
+            hgrm_test_push_f32_le(mut hgrm, sa * (0.095f32 + 0.03f32 * s))
+        }
+    }
+    for si in 0u32..s_n {
+        let ang = si.to_f32() * (pe_math.TAU_F32 / s_n.to_f32())
+        let (sa, ca) = std.f32.sin_cos(ang)
+        for k in 0u32..cvs {
+            let s = k.to_f32() / (cvs - 1u32).to_f32()
+            hgrm_test_push_f32_le(mut hgrm, ca * (0.095f32 + 0.03f32 * s))
+            hgrm_test_push_f32_le(mut hgrm, 1.72f32 - 0.28f32 * s * s)
+            hgrm_test_push_f32_le(mut hgrm, sa * (0.095f32 + 0.03f32 * s))
+        }
+    }
+    for _ in 0u32..s_n {
+        for k in 0u32..cvs {
+            let s = k.to_f32() / (cvs - 1u32).to_f32()
+            hgrm_test_push_f32_le(mut hgrm, 0.00009f32 * (1.0f32 - 0.65f32 * s))
+        }
+    }
+    for si in 0u32..s_n {
+        hgrm_test_push_f32_le(mut hgrm, si.to_f32() / s_n.to_f32())
+        hgrm_test_push_f32_le(mut hgrm, 0.25f32)
+    }
+    for si in 0u32..s_n {
+        hgrm_test_push_f32_le(mut hgrm, 0.35f32)
+        hgrm_test_push_f32_le(mut hgrm, 0.003f32)
+        hgrm_test_push_f32_le(mut hgrm, 1.4f32)
+        hgrm_test_push_u32_le(mut hgrm, si + 1u32)
+    }
+
+    let decoded = HairGroomAsset.from_hgrm_bytes(hgrm.view_of())?
+    assert decoded.guide_count == g_n && decoded.strand_count == s_n && decoded.cvs_per_strand == cvs
+    assert decoded.colliders.len() == 4u64
+    let k = pe_render.Keeper.new(256u32, 256u32, 128u64 << 20u64)
+    let stage = HairGroomGpuStage.create(mut k, decoded, 128u32)?
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    stage.encode_full_frame(mut enc)
+    let f = k.submit(enc)?
+    assert k.dev.complete_fence(f)
+    stage.give_back(mut k)
+    let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_end)
+    assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
+}

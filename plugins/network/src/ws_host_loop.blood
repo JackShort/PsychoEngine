@@ -1,0 +1,522 @@
+/// Serves the connections of a host, and hosts several rooms on one port.
+namespace pe_network
+
+/// An HTTP request that waits for the room authority.
+priv struct HostWait {
+    conn: u64
+    room: u64
+    /// Counts for each room on its own
+    reply_id: u64
+    until_ns: u64
+    headers: Vec<HttpHeader>
+}
+
+/// The loop's side of one or more hosted rooms.
+priv struct RoomTables {
+    events: Vec<SocketEvent>
+    /// WebSocket connection to the index of its room
+    members: std.Map<u64, u64>
+    /// For each room the connections that had something waiting when last looked at
+    busy: Vec<std.Map<u64, bool>>
+    waits: Vec<HostWait>
+    /// The room's datagram socket has something
+    datagrams: bool
+}
+
+fn RoomTables.new(rooms: u64) -> RoomTables {
+    let busy = Vec.with_capacity<std.Map<u64, bool>>(rooms)
+    for _ in 0u64..rooms { busy.push(std.Map.new<u64, bool>()) }
+    RoomTables {
+        events: Vec.new<SocketEvent>(), members: std.Map.new<u64, u64>(), busy: move busy
+        waits: Vec.new<HostWait>(), datagrams: false
+    }
+}
+
+/// Carries what came in to the rooms and what they say to their connections. False once the host has stopped.
+/// `front` belongs to a host of many rooms, which also answers for itself.
+priv fn RoomTables.turn(
+    mut t: RoomTables,
+    mut sockets: SocketLoop,
+    rooms: Vec<MuxRoomEntry>,
+    front: Option<view std.sync.Shared<std.sync.Mutex<MuxHostInner>>>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let events = std.mem.replace(mut t.events, Vec.new<SocketEvent>())
+    sockets.turn(250u64, mut events)
+    let now = std.sys.Clock.now()
+    t.datagrams = false
+    for i in 0u64..events.len() {
+        match std.mem.replace(mut events[i], SocketEvent.Stop) {
+            .Request { conn, request } => t.answer(mut sockets, rooms, front, conn, move request, now)
+            .Frame { conn, frame } => {
+                if t.members.lookup(conn) is .Some(ri) {
+                    if frame.opcode == .Text {
+                        handle_ws_text_frame_shared(frame.payload.view_of(), conn, rooms[ri].shared)
+                    } else {
+                        sockets.end(conn, 1003u16)
+                    }
+                }
+            }
+            .Closed { conn } => {
+                if t.members.remove(conn) is .Some(ri) {
+                    std.sync.Shared.with_mutex(rooms[ri].shared, |mut st| { st.remove_conn(conn) })
+                    let _ = t.busy[ri].remove(conn)
+                }
+                t.waits.retain(|w| w.conn != conn)
+            }
+            .Extra => t.datagrams = true
+            .Stop => {}
+        }
+    }
+    t.events = move events
+
+    let running = match front {
+        .Some(meta) => !std.sync.Shared.with_mutex(meta, |mut m| { m.stop })
+        .None => true
+    }
+    for ri in 0u64..rooms.len() {
+        let waiting = t.busy[ri].keys()
+        let unsent = Vec.with_capacity<u64>(waiting.len())
+        for i in 0u64..waiting.len() { unsent.push(sockets.unsent(waiting[i])) }
+        let (stopped, outbox, replies) = std.sync.Shared.with_mutex(rooms[ri].shared, |mut st| {
+            for i in 0u64..waiting.len() { st.measured(waiting[i], unsent[i]) }
+            (st.stop, st.take_outbox(), std.mem.replace(mut st.http_replies, Vec.new<(u64, HostReply)>()))
+        })
+        for i in 0u64..waiting.len() { if unsent[i] == 0u64 { let _ = t.busy[ri].remove(waiting[i]) } }
+        for i in 0u64..outbox.len() {
+            let conn = outbox[i].0
+            // The room was told that this one gets it. A connection too full for it has lost its thread.
+            if !sockets.send_wire(conn, outbox[i].1.view_of()) { sockets.end(conn, 1011u16) }
+            t.busy[ri].insert(conn, true)
+        }
+        for i in 0u64..replies.len() { t.reply(mut sockets, ri, replies[i].0, replies[i].1) }
+        if !stopped { continue }
+        if front is .None { running = false; continue }
+        let members = t.members.entries()
+        for i in 0u64..members.len() { if members[i].1 == ri { sockets.end(members[i].0, 1001u16) } }
+    }
+    let busy = HostReply.json(503u16, "{\"message\":\"The game host is busy.\"}")
+    let wi: u64 = 0u64
+    while wi < t.waits.len() {
+        if now >= t.waits[wi].until_ns || !running { t.reply(mut sockets, t.waits[wi].room, t.waits[wi].reply_id, busy) } else { wi += 1u64 }
+    }
+    running
+}
+
+priv fn RoomTables.reply(mut t: RoomTables, mut sockets: SocketLoop, room: u64, reply_id: u64, r: HostReply) {
+    for i in 0u64..t.waits.len() {
+        if t.waits[i].room != room || t.waits[i].reply_id != reply_id { continue }
+        let wire = encode_http_response(r.status, r.content_type, t.waits[i].headers.view_of(), r.body.view_of())
+        sockets.respond(t.waits[i].conn, wire.view_of())
+        let _ = try t.waits.swap_remove(i)
+        return
+    }
+}
+
+/// Tells everyone that the host goes, gives them a second to hear it, and lets go of the port.
+priv fn RoomTables.finish(mut t: RoomTables, mut sockets: SocketLoop) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let members = t.members.keys()
+    for i in 0u64..members.len() { sockets.end(members[i], 1001u16) }
+    sockets.flush()
+    let deadline = std.sys.Clock.now() + 1_000_000_000u64
+    while sockets.has_unsent() && std.sys.Clock.now() < deadline { sockets.turn(20u64, mut t.events) }
+    sockets.close()
+}
+
+priv fn answer_plain(mut sockets: SocketLoop, conn: u64, status: u16, kind: str, cors: Option<str>, body: str) {
+    let bb: [u8] = body
+    sockets.respond(conn, encode_http_response(status, kind, security_headers(cors).view_of(), bb).view_of())
+}
+
+fn RoomTables.answer(
+    mut t: RoomTables,
+    mut sockets: SocketLoop,
+    rooms: Vec<MuxRoomEntry>,
+    front: Option<view std.sync.Shared<std.sync.Mutex<MuxHostInner>>>,
+    conn: u64,
+    move req: HttpRequest,
+    now: u64,
+) {
+    let path = req.path_only()
+    if front is .Some(meta) && req.method == "GET" {
+        if path == "/healthz" {
+            let (draining, active) = std.sync.Shared.with_mutex(meta, |mut m| { (m.draining, m.slugs.len()) })
+            answer_plain(mut sockets, conn, if draining { 503u16 } else { 200u16 }, "application/json", .None, "{\"ok\":${!draining},\"active\":${active},\"draining\":${draining}}")
+            return
+        }
+        if path == "/rooms.json" {
+            answer_plain(mut sockets, conn, 200u16, "application/json", .None, std.sync.Shared.with_mutex(meta, |mut m| { m.rooms_json() }))
+            return
+        }
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..rooms.len() { if path.starts_with("/${rooms[i].slug}/") { found = .Some(i); break } }
+    let ri = found.unwrap_or(0u64)
+    let (open, prefix, cors, dg_origin, taken) = std.sync.Shared.with_mutex(rooms[ri].shared, |mut st| {
+        let dgo: Option<str> = match st.datagram_origin { .Some(o) => .Some(o.clone()), .None => .None }
+        (!st.stop && st.valid_host(req.header("host")), st.prefix.clone(), st.allowed_origin(req), move dgo, st.conns.len())
+    })
+    if found is .None || !open {
+        answer_plain(mut sockets, conn, 404u16, "application/json", .None, "{\"message\":\"The host could not find this room or invitation.\"}")
+        return
+    }
+    let rel = str_slice_from(path, prefix.len())
+    if req.method == "OPTIONS" {
+        answer_plain(mut sockets, conn, if cors is .Some(_) { 204u16 } else { 403u16 }, "text/plain", cors, "")
+        return
+    }
+    if rel == "ws" && req.is_websocket_upgrade() {
+        if req.header("origin") is .Some(_) && cors is .None {
+            answer_plain(mut sockets, conn, 403u16, "text/plain", .None, "origin rejected")
+        } else if taken >= MAX_ROOM_PEERS {
+            answer_plain(mut sockets, conn, 503u16, "text/plain", cors, "room full")
+        } else {
+            std.sync.Shared.with_mutex(rooms[ri].shared, |mut st| { st.conns.insert(conn, WsBacklog { queued: 0u64, unsent: 0u64 }) })
+            t.members.insert(conn, ri)
+            sockets.upgrade(conn, req, MAX_WS_CLIENT_FRAME)
+        }
+        return
+    }
+    let headers = policy_headers(content_policy_with_datagram(dg_origin), cors)
+    if req.method == "GET" && rel == "transport.json" {
+        let body = std.sync.Shared.with_mutex(rooms[ri].shared, |mut st| {
+            let tj = Vec.with_capacity<u8>(st.transport_json.len())
+            push_bytes(mut tj, st.transport_json.view_of())
+            tj
+        })
+        sockets.respond(conn, encode_http_response(200u16, "application/json", headers.view_of(), body.view_of()).view_of())
+        return
+    }
+
+    let invitation: Option<str> = match req.header("authorization") {
+        .Some(auth) => if auth.starts_with("Bearer ") { .Some(str_slice_from(auth, 7u64)) } else { .None }
+        .None => .None
+    }
+    let host_req: HostRequest = if req.method == "GET" {
+        .Read { invitation: move invitation, path: move rel }
+    } else if req.method == "POST" && rel == "messages"
+        && (req.header("origin") is .None || cors is .Some(_))
+        && req.header("content-type") == .Some("application/json")
+        && invitation is .Some(inv)
+    {
+        .Message { invitation: move inv, body: move req.body }
+    } else {
+        .Invalid
+    }
+    let reply_id = std.sync.Shared.with_mutex(rooms[ri].shared, |mut st| {
+        let rid = st.next_reply_id
+        st.next_reply_id += 1u64
+        if !st.push_incoming(WsPending { ticket: .Http { reply_id: rid }, request: move host_req }) {
+            st.http_replies.push((rid, HostReply.json(503u16, "{\"message\":\"The game host is busy.\"}")))
+        }
+        rid
+    })
+    t.waits.push(HostWait { conn, room: ri, reply_id, until_ns: now + HTTP_TIMEOUT_MS * 1_000_000u64, headers: move headers })
+}
+
+/// Answers the datagrams that came for a room: a player says which invitation is theirs, or asks for an echo.
+priv fn answer_datagrams(mut up: OsUdpDatagramPeer, shared: view std.sync.Shared<std.sync.Mutex<WsHostShared>>) needs { std.sys.Net } {
+    while up.try_recv_frame() is .Some((from_addr, frame)) {
+        let val = std.json.Value.parse(std.text.from_utf8_lossy(frame.view_of())) catch { _ => continue }
+        let kind = json_str_field(val, "type").unwrap_or("")
+        if kind == "hello" {
+            let inv = json_str_field(val, "invitation").unwrap_or("")
+            let ok = std.sync.Shared.with_mutex(shared, |mut st| {
+                let .Some(cid) = st.sub_conn(inv) else { return false }
+                st.datagram_subs.retain(|d| d.invitation != inv)
+                st.datagram_subs.push(WsDatagramSub { invitation: inv.clone(), conn_id: cid, peer_addr: from_addr })
+                true
+            })
+            let rep = "{\"type\":\"hello\",\"ok\":${ok}}"
+            let rb: [u8] = rep
+            let _ = up.send_frame(from_addr, rb)
+        } else if kind == "ping" {
+            let rep = "{\"type\":\"pong\",\"t\":${json_raw_field(val, "t").unwrap_or("null")}}"
+            let rb: [u8] = rep
+            let _ = up.send_frame(from_addr, rb)
+        }
+    }
+}
+
+priv fn release_rooms(move rooms: Vec<MuxRoomEntry>) {
+    for ent in move rooms {
+        let MuxRoomEntry { slug: _, lobby: _, spectators: _, shared } = move ent
+        std.sync.Shared.with_mutex(shared, |mut st| { st.stop = true })
+        std.sync.Shared.release_mutex<WsHostShared>(move shared)
+    }
+}
+
+/// Runs the room's TCP connections and its optional UDP `0xD1` socket until `WsHostHandle.stop()` is called.
+pub fn WsHostServer.serve(move srv: WsHostServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let WsHostServer { sockets, udp_peer, rooms } = move srv
+    let tables = RoomTables.new(1u64)
+    while tables.turn(mut sockets, rooms, .None) {
+        if !tables.datagrams { continue }
+        udp_peer = match move udp_peer {
+            .Some(up) => { answer_datagrams(mut up, rooms[0u64].shared); .Some(move up) }
+            .None => .None
+        }
+    }
+    tables.finish(mut sockets)
+    match move udp_peer {
+        .Some(up) => up.close()
+        .None => ()
+    }
+    release_rooms(move rooms)
+}
+
+pub fn WsHostHandle.receive(h: WsHostHandle, timeout_ms: u64) -> Option<WsPending> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let got = std.sync.Shared.with_mutex(h.shared, |mut st| { st.pop_incoming() })
+        if got is .Some(p) { return .Some(move p) }
+        if std.sys.Clock.now() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+pub fn WsHostHandle.respond(h: WsHostHandle, move ticket: WsTicket, move reply: HostReply) {
+    std.sync.Shared.with_mutex(h.shared, |mut st| {
+        match move ticket {
+            .Http { reply_id } => st.http_replies.push((reply_id, move reply))
+            .WsJson { id, conn_id, invitation, datagram: _ } => {
+                if reply.content_type == BINARY_DELTA_MIME {
+                    if reply.status == 200u16 && !invitation.is_empty() {
+                        st.register_sub(invitation, conn_id)
+                    }
+                    let _ = st.enqueue_conn(conn_id, .Binary { data: move reply.body })
+                } else {
+                    let body_s = std.text.from_utf8_lossy(reply.body.view_of())
+                    if reply.status == 200u16 {
+                        if (try std.json.Value.parse(body_s)) is .Ok(v) {
+                            if json_bool_field(v, "left").unwrap_or(false) {
+                                st.clear_conn_subs(conn_id)
+                            } else if json_str_field(v, "invitation") is .Some(new_inv) && !new_inv.is_empty() {
+                                st.clear_conn_subs(conn_id)
+                                st.register_sub(new_inv, conn_id)
+                            } else if json_str_field(v, "subscription") is .Some(sub_key) && !sub_key.is_empty() {
+                                st.register_sub(sub_key, conn_id)
+                            } else if !invitation.is_empty() {
+                                st.register_sub(invitation, conn_id)
+                            }
+                        } else if !invitation.is_empty() {
+                            st.register_sub(invitation, conn_id)
+                        }
+                    }
+                    let json_body = if body_s.is_empty() { "null" } else { body_s }
+                    let msg = "{\"type\":\"res\",\"id\":${id},\"status\":${reply.status},\"body\":${json_body}}"
+                    let _ = st.enqueue_conn(conn_id, .Text { text: move msg })
+                }
+            }
+            .WsBinary { id, conn_id } => {
+                let bin = encode_binary_media(id, reply.status, reply.content_type, reply.body.view_of())
+                let _ = st.enqueue_conn(conn_id, .Binary { data: move bin })
+            }
+        }
+    })
+    h.waker.wake()
+}
+
+pub fn WsHostHandle.has_subscriber(h: WsHostHandle, invitation: str) -> bool {
+    if invitation.is_empty() { return false }
+    std.sync.Shared.with_mutex(h.shared, |mut st| { st.has_sub(invitation) })
+}
+
+pub fn WsHostHandle.rekey_subscriber(h: WsHostHandle, old_inv: str, new_inv: str) {
+    std.sync.Shared.with_mutex(h.shared, |mut st| { st.rekey_sub(old_inv, new_inv) })
+}
+
+pub fn WsHostHandle.push(h: WsHostHandle, invitation: str, move reply: HostReply) -> bool {
+    let pushed = std.sync.Shared.with_mutex(h.shared, |mut st| {
+        let targets: Vec<u64> = match st.subscribers.lookup(invitation) { .Some(conns) => move conns, .None => return false }
+        let pushed_any: bool = false
+        if reply.content_type == BINARY_DELTA_MIME {
+            for ti in 0u64..targets.len() {
+                let copy = Vec.with_capacity<u8>(reply.body.len())
+                push_bytes(mut copy, reply.body.view_of())
+                if st.enqueue_conn(targets[ti], .Binary { data: move copy }) { pushed_any = true }
+            }
+        } else {
+            let body_s = std.text.from_utf8_lossy(reply.body.view_of())
+            let json_body = if body_s.is_empty() { "null" } else { body_s }
+            let msg = "{\"type\":\"push\",\"body\":${json_body}}"
+            for ti in 0u64..targets.len() {
+                if st.enqueue_conn(targets[ti], .Text { text: msg.clone() }) { pushed_any = true }
+            }
+        }
+        pushed_any
+    })
+    if pushed { h.waker.wake() }
+    pushed
+}
+
+pub fn WsHostHandle.stop(h: WsHostHandle) {
+    std.sync.Shared.with_mutex(h.shared, |mut st| { st.stop = true })
+    h.waker.wake()
+}
+
+pub fn WsHostHandle.release(move h: WsHostHandle) {
+    h.stop()
+    let WsHostHandle { url: _, ws_url: _, port: _, datagram_port: _, datagram_info_json: _, shared, waker } = move h
+    waker.release()
+    std.sync.Shared.release_mutex<WsHostShared>(move shared)
+}
+
+// ============================================================================
+// 3. Multi-Room Single-Port Dedicated Host Mux (`ws.rs::WsMultiRoomHost` + `dedicated.rs`)
+// ============================================================================
+
+priv struct MuxRoomEntry {
+    pub slug: str
+    pub lobby: bool
+    pub spectators: bool
+    pub shared: std.sync.Shared<std.sync.Mutex<WsHostShared>>
+}
+
+priv struct MuxHostInner {
+    pub bind_port: u16
+    pub base_http: str
+    pub base_ws: str
+    pub draining: bool
+    pub stop: bool
+    pub slugs: Vec<str>
+    pub urls: Vec<str>
+    pub ws_urls: Vec<str>
+    pub lobbies: Vec<bool>
+    pub specs: Vec<bool>
+}
+
+pub linear struct WsMultiRoomServer {
+    priv sockets: SocketLoop
+    pub meta: std.sync.Shared<std.sync.Mutex<MuxHostInner>>
+    priv rooms: Vec<MuxRoomEntry>
+}
+
+pub linear struct WsMultiRoomHandle {
+    pub base_http: str
+    pub base_ws: str
+    pub port: u16
+    pub rooms_url: str
+    pub healthz_url: str
+    pub meta: std.sync.Shared<std.sync.Mutex<MuxHostInner>>
+    priv waker: std.sys.Waker
+}
+
+/// Binds a single TCP port hosting `slugs.len()` isolated rooms (`/<slug>/ws`,
+/// `/<slug>/transport.json`, `/<slug>/messages`) plus `GET /rooms.json` and `GET /healthz`.
+pub fn WsMultiRoomHost.bind(
+    bind_addr: str,
+    slugs: [str],
+    lobby: bool,
+    spectators: bool,
+) -> (WsMultiRoomServer, WsMultiRoomHandle, Vec<WsHostHandle>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetworkError } {
+    if slugs.is_empty() || slugs.len() > 64u64 {
+        fail net_err("multi-room host requires 1 to 64 room slugs")
+    }
+    let sockets = SocketLoop.open(bind_addr, server_connections(slugs.len()), .None)?
+    let waker = match try sockets.waker() {
+        .Ok(w) => move w
+        .Err(e) => { sockets.close(); fail e }
+    }
+    let port = sockets.port
+    let host_port = shown_address(bind_addr, port)
+    let base_http = "http://${host_port}"
+    let base_ws = "ws://${host_port}"
+
+    let rooms = Vec.new_linear<MuxRoomEntry>()
+    let handles = Vec.new_linear<WsHostHandle>()
+    let m_slugs = Vec.new<str>()
+    let m_urls = Vec.new<str>()
+    let m_ws = Vec.new<str>()
+    let m_lob = Vec.new<bool>()
+    let m_spec = Vec.new<bool>()
+
+    for i in 0u64..slugs.len() {
+        let slug = slugs[i]
+        let prefix = "/${slug}/"
+        let url = "${base_http}${prefix}"
+        let ws_url = "${base_ws}${prefix}ws"
+        let tj = "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"wsUrl\":${json_str_lit(ws_url)},\"push\":true,\"binaryDelta\":true,\"lobby\":${lobby},\"spectators\":${spectators}}"
+        let tjb: [u8] = tj
+        let tj_vec = Vec.with_capacity<u8>(tjb.len())
+        push_bytes(mut tj_vec, tjb)
+
+        let st = WsHostShared.new(
+            slug, only_this_machine(bind_addr), port, .None, base_http.clone(), prefix, url.clone(), ws_url.clone(),
+            Vec.new<str>(), move tj_vec, .None, .None, 0u16,
+        )
+        let sh = std.sync.Shared.new_mutex<WsHostShared>(move st)
+        let sh2 = std.sync.Shared.share<std.sync.Mutex<WsHostShared>>(sh)
+        rooms.push(MuxRoomEntry { slug: slug.clone(), lobby, spectators, shared: move sh })
+        handles.push(WsHostHandle {
+            url: url.clone()
+            ws_url: ws_url.clone()
+            port
+            datagram_port: 0u16
+            datagram_info_json: .None
+            shared: move sh2
+            waker: waker.share()
+        })
+        m_slugs.push(slug.clone())
+        m_urls.push(move url)
+        m_ws.push(move ws_url)
+        m_lob.push(lobby)
+        m_spec.push(spectators)
+    }
+
+    let meta = std.sync.Shared.new_mutex<MuxHostInner>(MuxHostInner {
+        bind_port: port, base_http: base_http.clone(), base_ws: base_ws.clone(),
+        draining: false, stop: false, slugs: move m_slugs, urls: move m_urls, ws_urls: move m_ws,
+        lobbies: move m_lob, specs: move m_spec,
+    })
+    let meta2 = std.sync.Shared.share<std.sync.Mutex<MuxHostInner>>(meta)
+    let srv = WsMultiRoomServer { sockets: move sockets, meta: move meta, rooms: move rooms }
+    let h = WsMultiRoomHandle {
+        base_http: base_http.clone()
+        base_ws: base_ws.clone()
+        port
+        rooms_url: "${base_http}/rooms.json"
+        healthz_url: "${base_http}/healthz"
+        meta: move meta2
+        waker: move waker
+    }
+    (move srv, move h, move handles)
+}
+
+priv fn MuxHostInner.rooms_json(m: MuxHostInner) -> str {
+    let out = Vec.new<u8>()
+    let head = "{\"multiRoom\":true,\"tls\":false,\"draining\":${m.draining},\"active\":${m.slugs.len()},\"rooms\":["
+    let hb: [u8] = head; push_bytes(mut out, hb)
+    for i in 0u64..m.slugs.len() {
+        if i > 0u64 { out.push(44u8) }
+        let item = "{\"slug\":${json_str_lit(m.slugs[i])},\"url\":${json_str_lit(m.urls[i])},\"wsUrl\":${json_str_lit(m.ws_urls[i])},\"lobby\":${m.lobbies[i]},\"spectators\":${m.specs[i]}}"
+        let ib: [u8] = item; push_bytes(mut out, ib)
+    }
+    push_bytes(mut out, b"]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Runs the connections of all rooms until `WsMultiRoomHandle.stop()` is called.
+pub fn WsMultiRoomServer.serve(move srv: WsMultiRoomServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let WsMultiRoomServer { sockets, meta, rooms } = move srv
+    let tables = RoomTables.new(rooms.len())
+    while tables.turn(mut sockets, rooms, .Some(meta)) {}
+    tables.finish(mut sockets)
+    release_rooms(move rooms)
+    std.sync.Shared.release_mutex<MuxHostInner>(move meta)
+}
+
+pub fn WsMultiRoomHandle.set_draining(h: WsMultiRoomHandle, draining: bool) {
+    std.sync.Shared.with_mutex(h.meta, |mut m| { m.draining = draining })
+}
+
+pub fn WsMultiRoomHandle.stop(h: WsMultiRoomHandle) {
+    std.sync.Shared.with_mutex(h.meta, |mut m| { m.stop = true })
+    h.waker.wake()
+}
+
+pub fn WsMultiRoomHandle.release(move h: WsMultiRoomHandle) {
+    h.stop()
+    let WsMultiRoomHandle { base_http: _, base_ws: _, port: _, rooms_url: _, healthz_url: _, meta, waker } = move h
+    waker.release()
+    std.sync.Shared.release_mutex<MuxHostInner>(move meta)
+}

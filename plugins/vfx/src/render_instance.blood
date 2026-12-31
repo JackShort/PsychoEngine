@@ -1,0 +1,515 @@
+/// The buffers and bind groups of one drawn effect.
+namespace pe_vfx
+
+// ============================================================================
+// `VfxRenderInst` & `VfxRenderPlugin: pe_plugin.RenderPlugin`
+// ============================================================================
+
+/// Persistent GPU Niagara runtime slot bound to a single emitter index inside `VfxState`.
+pub struct NiagaraEmitterSlot {
+    pub emitter_idx: u64
+    pub render_mode: u32
+    pub burst_emitted: bool
+    pub stage: GpuNiagaraStage
+}
+
+pub struct VfxRenderInst {
+    pub extent: [u32; 2]
+    pub uploaded_config_hash: [u8; 32]
+    pub slot_capacity: u32
+    pub instance_capacity: u32
+    pub live_count: u32
+    pub prev_live_count: u32
+    pub veil_count: u32
+    pub has_presentation: bool
+    pub has_surfaces: bool
+    pub mesh_vertices: u32
+    pub own_mesh: bool
+    pub own_atlas: bool
+    pub passes_encoded: u64
+
+    // Uniforms (separate alpha & glow params so all draws encode in one command buffer)
+    pub uniform_alpha: pe_gpu_abi.Buffer
+    pub uniform_glow: pe_gpu_abi.Buffer
+
+    // Core @group(0) fallback frame/lamp buffers (host Painter may override via `set_external_frame_bg`)
+    pub frame_buf: pe_gpu_abi.Buffer
+    pub frame_lights: pe_gpu_abi.Buffer
+    pub frame_clusters: pe_gpu_abi.Buffer
+    pub frame_bgl: pe_gpu_abi.BindGroupLayout
+    pub frame_bg: pe_gpu_abi.BindGroup
+    pub external_frame_bg: Option<pe_gpu_abi.BindGroup>
+    pub external_frame_layout: Option<pe_gpu_abi.BindGroupLayout>
+
+    // Lazy 1M+ persistent GPU Niagara stages (0 GPU allocations until an emitter requests Niagara mode)
+    pub niagara_stages: Vec<NiagaraEmitterSlot>
+    pub niagara_active: bool
+    pub scene_depth_view_id: u32
+    pub last_gpu_burst_seq: u32
+    pub last_gpu_burst_counts: [u32; 16]
+
+    // Owned ShaderModule & PipelineLayout leases retired cleanly in `retire_all`
+    owned_leases: Vec<gpu.ResourceId>
+
+    // 21 Storage buffers matching `plugins/vfx/src/render.rs` 1:1
+    pub source: pe_gpu_abi.Buffer
+    pub extra: pe_gpu_abi.Buffer
+    pub veils: pe_gpu_abi.Buffer
+    pub pose: pe_gpu_abi.Buffer
+    pub particles: pe_gpu_abi.Buffer
+    pub projected: pe_gpu_abi.Buffer
+    pub counters: pe_gpu_abi.Buffer
+    pub bins: pe_gpu_abi.Buffer
+    pub bits: pe_gpu_abi.Buffer
+    pub ordered: pe_gpu_abi.Buffer
+    pub trails: pe_gpu_abi.Buffer
+    pub links: pe_gpu_abi.Buffer
+    pub lengths: pe_gpu_abi.Buffer
+    pub scratch: pe_gpu_abi.Buffer
+    pub forms: pe_gpu_abi.Buffer
+    pub atlas: pe_gpu_abi.Buffer
+    pub looks: pe_gpu_abi.Buffer
+    pub fields: pe_gpu_abi.Buffer
+    pub controls: pe_gpu_abi.Buffer
+    pub endpoints: pe_gpu_abi.Buffer
+    pub surfaces: pe_gpu_abi.Buffer
+
+    // Scene copy & R32Uint dummy receiver IDs textures
+    pub scene_copy: pe_gpu_abi.Texture
+    pub scene_copy_view: pe_gpu_abi.TextureView
+    pub scene_src: pe_gpu_abi.Texture
+    pub scene_src_view: pe_gpu_abi.TextureView
+    pub receiver_ids: pe_gpu_abi.Image
+    pub receiver_ids_view: pe_gpu_abi.ImageView
+
+    // 14 Explicit BindGroupLayouts (matching `plugins/vfx/src/render.rs` 1:1)
+    pub generate_bgl: pe_gpu_abi.BindGroupLayout
+    pub publish_bgl: pe_gpu_abi.BindGroupLayout
+    pub display_bgl: pe_gpu_abi.BindGroupLayout
+    pub reset_bgl: pe_gpu_abi.BindGroupLayout
+    pub classify_bgl: pe_gpu_abi.BindGroupLayout
+    pub rank_bgl: pe_gpu_abi.BindGroupLayout
+    pub link_bgl: pe_gpu_abi.BindGroupLayout
+    pub accumulate_bgl: pe_gpu_abi.BindGroupLayout
+    pub light_bgl: pe_gpu_abi.BindGroupLayout
+    pub mesh_bgl: pe_gpu_abi.BindGroupLayout
+    pub veil_bgl: pe_gpu_abi.BindGroupLayout
+    pub sheets_bgl: pe_gpu_abi.BindGroupLayout
+    pub receiver_bgl: pe_gpu_abi.BindGroupLayout
+    pub trail_bgl: pe_gpu_abi.BindGroupLayout
+
+    // 8 Compute pipelines & 9 Compute BindGroups (including ping-pong accumulate A->B / B->A)
+    pub generate_pipe: pe_gpu_abi.ComputePipeline
+    pub generate_bg: pe_gpu_abi.BindGroup
+    pub publish_pipe: pe_gpu_abi.ComputePipeline
+    pub publish_bg: pe_gpu_abi.BindGroup
+    pub display_pipe: pe_gpu_abi.ComputePipeline
+    pub display_bg: pe_gpu_abi.BindGroup
+    pub reset_pipe: pe_gpu_abi.ComputePipeline
+    pub reset_bg: pe_gpu_abi.BindGroup
+    pub classify_pipe: pe_gpu_abi.ComputePipeline
+    pub classify_bg: pe_gpu_abi.BindGroup
+    pub rank_pipe: pe_gpu_abi.ComputePipeline
+    pub rank_bg: pe_gpu_abi.BindGroup
+    pub link_pipe: pe_gpu_abi.ComputePipeline
+    pub link_bg: pe_gpu_abi.BindGroup
+    pub accumulate_pipe: pe_gpu_abi.ComputePipeline
+    pub accumulate_bg_ab: pe_gpu_abi.BindGroup
+    pub accumulate_bg_ba: pe_gpu_abi.BindGroup
+
+    // 8 Render pipelines & 8 Render BindGroups (matching `plugins/vfx/src/render.rs` 1:1)
+    pub light_pipe: pe_gpu_abi.RenderPipeline
+    pub light_bg: pe_gpu_abi.BindGroup
+    pub mesh_pipe: pe_gpu_abi.RenderPipeline
+    pub mesh_bg: pe_gpu_abi.BindGroup
+    pub veil_pipe: pe_gpu_abi.RenderPipeline
+    pub veil_bg: pe_gpu_abi.BindGroup
+    pub sprite_pipe: pe_gpu_abi.RenderPipeline
+    pub glow_pipe: pe_gpu_abi.RenderPipeline
+    pub sheets_alpha_bg: pe_gpu_abi.BindGroup
+    pub sheets_glow_bg: pe_gpu_abi.BindGroup
+    pub receiver_pipe: pe_gpu_abi.RenderPipeline
+    pub receiver_bg: pe_gpu_abi.BindGroup
+    pub trail_pipe: pe_gpu_abi.RenderPipeline
+    pub radiant_pipe: pe_gpu_abi.RenderPipeline
+    pub trail_alpha_bg: pe_gpu_abi.BindGroup
+    pub trail_glow_bg: pe_gpu_abi.BindGroup
+}
+
+/// Allows a host renderer (`pe_render.Painter`) to bind its live `@group(0)` `PluginFrame`
+/// bind group directly into VFX translucent draw passes.
+pub fn VfxRenderInst.set_external_frame_bg(mut inst: VfxRenderInst, bg: Option<pe_gpu_abi.BindGroup>) {
+    inst.external_frame_bg = bg
+}
+
+/// Allows a host renderer (`pe_render.Painter`) to supply its `plugin_frame_layout()` for
+/// lazy `GpuNiagaraStage` pipeline creation.
+pub fn VfxRenderInst.set_external_frame_layout(mut inst: VfxRenderInst, layout: Option<pe_gpu_abi.BindGroupLayout>) {
+    inst.external_frame_layout = layout
+}
+
+/// Supplies the live Reverse-Z scene `FMT_DEPTH32FLOAT` texture view ID (`PainterStageCtx.depth_view.id`)
+/// for GPU Niagara screen-space depth collision bounce inside `VfxRenderPlugin.prepare`.
+pub fn VfxRenderInst.set_scene_depth_view(mut inst: VfxRenderInst, depth_view_id: u32) {
+    inst.scene_depth_view_id = depth_view_id
+}
+
+/// Returns `true` iff any lazy 1M+ `GpuNiagaraStage` has allocated GPU resources.
+pub fn VfxRenderInst.has_niagara_gpu(inst: VfxRenderInst) -> bool {
+    !inst.niagara_stages.is_empty()
+}
+
+/// Retires EVERY GPU buffer, texture, view, bind group, layout, shader, pipeline, and any
+/// lazily allocated `GpuNiagaraStage` owned by `VfxRenderInst` -> `0` leaked GPU leases!
+pub fn VfxRenderInst.retire_all(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.GpuDevice) {
+    let old_stages = std.mem.replace(mut inst.niagara_stages, Vec.new<NiagaraEmitterSlot>())
+    for i in 0u64..old_stages.len() {
+        old_stages[i].stage.retire_all(mut dev)
+    }
+    inst.niagara_active = false
+    inst.scene_depth_view_id = 0u32
+    inst.last_gpu_burst_seq = 0u32
+    inst.last_gpu_burst_counts = [0u32; 16]
+
+    let _ = dev.retire_resource(inst.generate_bg.lease)
+    let _ = dev.retire_resource(inst.publish_bg.lease)
+    let _ = dev.retire_resource(inst.display_bg.lease)
+    let _ = dev.retire_resource(inst.reset_bg.lease)
+    let _ = dev.retire_resource(inst.classify_bg.lease)
+    let _ = dev.retire_resource(inst.rank_bg.lease)
+    let _ = dev.retire_resource(inst.link_bg.lease)
+    let _ = dev.retire_resource(inst.accumulate_bg_ab.lease)
+    let _ = dev.retire_resource(inst.accumulate_bg_ba.lease)
+    let _ = dev.retire_resource(inst.light_bg.lease)
+    let _ = dev.retire_resource(inst.mesh_bg.lease)
+    let _ = dev.retire_resource(inst.veil_bg.lease)
+    let _ = dev.retire_resource(inst.sheets_alpha_bg.lease)
+    let _ = dev.retire_resource(inst.sheets_glow_bg.lease)
+    let _ = dev.retire_resource(inst.receiver_bg.lease)
+    let _ = dev.retire_resource(inst.trail_alpha_bg.lease)
+    let _ = dev.retire_resource(inst.trail_glow_bg.lease)
+    let _ = dev.retire_resource(inst.frame_bg.lease)
+
+    let _ = dev.retire_resource(inst.generate_pipe.lease)
+    let _ = dev.retire_resource(inst.publish_pipe.lease)
+    let _ = dev.retire_resource(inst.display_pipe.lease)
+    let _ = dev.retire_resource(inst.reset_pipe.lease)
+    let _ = dev.retire_resource(inst.classify_pipe.lease)
+    let _ = dev.retire_resource(inst.rank_pipe.lease)
+    let _ = dev.retire_resource(inst.link_pipe.lease)
+    let _ = dev.retire_resource(inst.accumulate_pipe.lease)
+    let _ = dev.retire_resource(inst.light_pipe.lease)
+    let _ = dev.retire_resource(inst.mesh_pipe.lease)
+    let _ = dev.retire_resource(inst.veil_pipe.lease)
+    let _ = dev.retire_resource(inst.sprite_pipe.lease)
+    let _ = dev.retire_resource(inst.glow_pipe.lease)
+    let _ = dev.retire_resource(inst.receiver_pipe.lease)
+    let _ = dev.retire_resource(inst.trail_pipe.lease)
+    let _ = dev.retire_resource(inst.radiant_pipe.lease)
+
+    for i in 0u64..inst.owned_leases.len() {
+        let _ = dev.retire_resource(inst.owned_leases[i])
+    }
+    inst.owned_leases.clear()
+
+    let _ = dev.retire_resource(inst.generate_bgl.lease)
+    let _ = dev.retire_resource(inst.publish_bgl.lease)
+    let _ = dev.retire_resource(inst.display_bgl.lease)
+    let _ = dev.retire_resource(inst.reset_bgl.lease)
+    let _ = dev.retire_resource(inst.classify_bgl.lease)
+    let _ = dev.retire_resource(inst.rank_bgl.lease)
+    let _ = dev.retire_resource(inst.link_bgl.lease)
+    let _ = dev.retire_resource(inst.accumulate_bgl.lease)
+    let _ = dev.retire_resource(inst.light_bgl.lease)
+    let _ = dev.retire_resource(inst.mesh_bgl.lease)
+    let _ = dev.retire_resource(inst.veil_bgl.lease)
+    let _ = dev.retire_resource(inst.sheets_bgl.lease)
+    let _ = dev.retire_resource(inst.receiver_bgl.lease)
+    let _ = dev.retire_resource(inst.trail_bgl.lease)
+    let _ = dev.retire_resource(inst.frame_bgl.lease)
+
+    let _ = dev.retire_resource(inst.scene_copy_view.lease)
+    let _ = dev.retire_resource(inst.scene_copy.lease)
+    let _ = dev.retire_resource(inst.scene_src_view.lease)
+    let _ = dev.retire_resource(inst.scene_src.lease)
+    let _ = dev.retire_resource(inst.receiver_ids_view.lease)
+    let _ = dev.retire_resource(inst.receiver_ids.lease)
+
+    let _ = dev.retire_resource(inst.uniform_alpha.lease)
+    let _ = dev.retire_resource(inst.uniform_glow.lease)
+    let _ = dev.retire_resource(inst.frame_buf.lease)
+    let _ = dev.retire_resource(inst.frame_lights.lease)
+    let _ = dev.retire_resource(inst.frame_clusters.lease)
+    let _ = dev.retire_resource(inst.source.lease)
+    let _ = dev.retire_resource(inst.extra.lease)
+    let _ = dev.retire_resource(inst.veils.lease)
+    let _ = dev.retire_resource(inst.pose.lease)
+    let _ = dev.retire_resource(inst.particles.lease)
+    let _ = dev.retire_resource(inst.projected.lease)
+    let _ = dev.retire_resource(inst.counters.lease)
+    let _ = dev.retire_resource(inst.bins.lease)
+    let _ = dev.retire_resource(inst.bits.lease)
+    let _ = dev.retire_resource(inst.ordered.lease)
+    let _ = dev.retire_resource(inst.trails.lease)
+    let _ = dev.retire_resource(inst.links.lease)
+    let _ = dev.retire_resource(inst.lengths.lease)
+    let _ = dev.retire_resource(inst.scratch.lease)
+    let _ = dev.retire_resource(inst.forms.lease)
+    let _ = dev.retire_resource(inst.atlas.lease)
+    let _ = dev.retire_resource(inst.looks.lease)
+    let _ = dev.retire_resource(inst.fields.lease)
+    let _ = dev.retire_resource(inst.controls.lease)
+    let _ = dev.retire_resource(inst.endpoints.lease)
+    let _ = dev.retire_resource(inst.surfaces.lease)
+}
+
+fn VfxRenderInst.rebuild_scene_bind_groups(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.GpuDevice) fails { pe_plugin.PluginError } {
+    let _ = dev.retire_resource(inst.classify_bg.lease)
+    let _ = dev.retire_resource(inst.light_bg.lease)
+    let _ = dev.retire_resource(inst.veil_bg.lease)
+    let _ = dev.retire_resource(inst.sheets_alpha_bg.lease)
+    let _ = dev.retire_resource(inst.sheets_glow_bg.lease)
+    let _ = dev.retire_resource(inst.receiver_bg.lease)
+    let _ = dev.retire_resource(inst.trail_alpha_bg.lease)
+    let _ = dev.retire_resource(inst.trail_glow_bg.lease)
+
+    inst.classify_bg = mk_vfx_bg(mut dev, inst.classify_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.particles), bg_buf(2u32, inst.endpoints),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_buf(5u32, inst.counters),
+        bg_buf(6u32, inst.bins), bg_buf(7u32, inst.bits), bg_tex(8u32, inst.scene_copy_view.id),
+        bg_buf(9u32, inst.trails),
+    ])?
+    inst.light_bg = mk_vfx_bg(mut dev, inst.light_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_tex(5u32, inst.scene_copy_view.id),
+    ])?
+    inst.veil_bg = mk_vfx_bg(mut dev, inst.veil_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.veils), bg_tex(2u32, inst.scene_copy_view.id),
+    ])?
+    inst.sheets_alpha_bg = mk_vfx_bg(mut dev, inst.sheets_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_tex(5u32, inst.scene_copy_view.id),
+        bg_buf(6u32, inst.atlas), bg_buf(7u32, inst.veils),
+    ])?
+    inst.sheets_glow_bg = mk_vfx_bg(mut dev, inst.sheets_bgl, [
+        bg_buf(0u32, inst.uniform_glow), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_tex(5u32, inst.scene_copy_view.id),
+        bg_buf(6u32, inst.atlas), bg_buf(7u32, inst.veils),
+    ])?
+    inst.receiver_bg = mk_vfx_bg(mut dev, inst.receiver_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_tex(5u32, inst.scene_copy_view.id),
+        bg_buf(6u32, inst.atlas), bg_buf(7u32, inst.veils), bg_buf(8u32, inst.surfaces),
+        bg_tex(9u32, inst.receiver_ids_view.id),
+    ])?
+    inst.trail_alpha_bg = mk_vfx_bg(mut dev, inst.trail_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.particles), bg_buf(2u32, inst.pose),
+        bg_buf(3u32, inst.links), bg_buf(4u32, inst.lengths), bg_buf(5u32, inst.ordered),
+        bg_tex(6u32, inst.scene_copy_view.id),
+    ])?
+    inst.trail_glow_bg = mk_vfx_bg(mut dev, inst.trail_bgl, [
+        bg_buf(0u32, inst.uniform_glow), bg_buf(1u32, inst.particles), bg_buf(2u32, inst.pose),
+        bg_buf(3u32, inst.links), bg_buf(4u32, inst.lengths), bg_buf(5u32, inst.ordered),
+        bg_tex(6u32, inst.scene_copy_view.id),
+    ])?
+}
+
+priv fn VfxRenderInst.rebuild_all_bind_groups(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.GpuDevice) fails { pe_plugin.PluginError } {
+    let _ = dev.retire_resource(inst.generate_bg.lease)
+    let _ = dev.retire_resource(inst.publish_bg.lease)
+    let _ = dev.retire_resource(inst.display_bg.lease)
+    let _ = dev.retire_resource(inst.reset_bg.lease)
+    let _ = dev.retire_resource(inst.rank_bg.lease)
+    let _ = dev.retire_resource(inst.link_bg.lease)
+    let _ = dev.retire_resource(inst.accumulate_bg_ab.lease)
+    let _ = dev.retire_resource(inst.accumulate_bg_ba.lease)
+    let _ = dev.retire_resource(inst.mesh_bg.lease)
+
+    inst.generate_bg = mk_vfx_bg(mut dev, inst.generate_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.looks), bg_buf(2u32, inst.controls), bg_buf(3u32, inst.fields),
+    ])?
+    inst.publish_bg = mk_vfx_bg(mut dev, inst.publish_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.source), bg_buf(2u32, inst.particles), bg_buf(3u32, inst.atlas),
+    ])?
+    inst.display_bg = mk_vfx_bg(mut dev, inst.display_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.source), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.atlas), bg_buf(4u32, inst.looks), bg_buf(5u32, inst.controls),
+        bg_buf(6u32, inst.extra), bg_buf(7u32, inst.endpoints), bg_buf(8u32, inst.fields),
+    ])?
+    inst.reset_bg = mk_vfx_bg(mut dev, inst.reset_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.bins), bg_buf(2u32, inst.bits),
+        bg_buf(3u32, inst.counters), bg_buf(4u32, inst.ordered), bg_buf(5u32, inst.trails),
+    ])?
+    inst.rank_bg = mk_vfx_bg(mut dev, inst.rank_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.bins), bg_buf(2u32, inst.bits),
+        bg_buf(3u32, inst.ordered), bg_buf(4u32, inst.counters),
+    ])?
+    inst.link_bg = mk_vfx_bg(mut dev, inst.link_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.particles), bg_buf(2u32, inst.pose),
+        bg_buf(3u32, inst.trails), bg_buf(4u32, inst.counters), bg_buf(5u32, inst.links),
+        bg_buf(6u32, inst.lengths),
+    ])?
+    inst.accumulate_bg_ab = mk_vfx_bg(mut dev, inst.accumulate_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.lengths), bg_buf(2u32, inst.scratch),
+    ])?
+    inst.accumulate_bg_ba = mk_vfx_bg(mut dev, inst.accumulate_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.scratch), bg_buf(2u32, inst.lengths),
+    ])?
+    inst.mesh_bg = mk_vfx_bg(mut dev, inst.mesh_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_buf(5u32, inst.forms),
+    ])?
+    inst.rebuild_scene_bind_groups(mut dev)?
+}
+
+pub fn VfxRenderInst.ensure_capacities(
+    mut inst: VfxRenderInst,
+    mut dev: pe_gpu_abi.GpuDevice,
+    required_slots: u32,
+    required_instances: u32,
+) fails { pe_plugin.PluginError } {
+    let max_inst = ENGINE_INSTANCES.to_u32()
+    let clamped_inst = if required_instances < VFX_DEFAULT_INSTANCES { VFX_DEFAULT_INSTANCES }
+        else if required_instances > max_inst { max_inst } else { required_instances }
+    let p2_inst = next_pow2_u32(clamped_inst)
+    let new_inst = if p2_inst > max_inst { max_inst } else if p2_inst > inst.instance_capacity { p2_inst } else { inst.instance_capacity }
+
+    let hw_max = vfx_max_gpu_slots(new_inst)
+    let min_slots = PLAN_SLOTS.to_u32()
+    let clamped_req = if required_slots < min_slots { min_slots } else { required_slots }
+    let clamped_slots = if clamped_req > hw_max { hw_max } else { clamped_req }
+    let p2_slots = if clamped_slots > 0x8000_0000u32 { hw_max } else { next_pow2_u32(clamped_slots) }
+    let target_slots = if p2_slots > hw_max { hw_max } else { p2_slots }
+    let new_slots = if target_slots > inst.slot_capacity { target_slots } else { inst.slot_capacity }
+
+    let grow_slots = new_slots > inst.slot_capacity
+    let grow_inst = new_inst > inst.instance_capacity
+    if !grow_slots && !grow_inst { return }
+
+    inst.slot_capacity = new_slots
+    inst.instance_capacity = new_inst
+    let slots = inst.slot_capacity.to_u64()
+    let words = ((inst.slot_capacity + 31u32) / 32u32).to_u64()
+    let ic = inst.instance_capacity.to_u64()
+
+    if grow_slots {
+        let _ = dev.retire_resource(inst.source.lease)
+        let _ = dev.retire_resource(inst.extra.lease)
+        let _ = dev.retire_resource(inst.pose.lease)
+        let _ = dev.retire_resource(inst.particles.lease)
+        let _ = dev.retire_resource(inst.projected.lease)
+        let _ = dev.retire_resource(inst.bits.lease)
+        let _ = dev.retire_resource(inst.ordered.lease)
+        let _ = dev.retire_resource(inst.links.lease)
+        let _ = dev.retire_resource(inst.lengths.lease)
+        let _ = dev.retire_resource(inst.scratch.lease)
+        let _ = dev.retire_resource(inst.endpoints.lease)
+        inst.source = mk_vfx_buf(mut dev, "vfx_source", 64u64 * slots, true)?
+        inst.extra = mk_vfx_buf(mut dev, "vfx_extra", 16u64 * slots, true)?
+        inst.pose = mk_vfx_buf(mut dev, "vfx_pose", 16u64 * slots, false)?
+        inst.particles = mk_vfx_buf(mut dev, "vfx_particles", 64u64 * slots, false)?
+        inst.projected = mk_vfx_buf(mut dev, "vfx_projected", 16u64 * slots, false)?
+        inst.bits = mk_vfx_buf(mut dev, "vfx_bits", (2u64 * VFX_BIN_COUNT) * words * 4u64, false)?
+        inst.ordered = mk_vfx_buf(mut dev, "vfx_ordered", 2u64 * slots * 4u64, false)?
+        inst.links = mk_vfx_buf(mut dev, "vfx_links", 2u64 * slots * 4u64, false)?
+        inst.lengths = mk_vfx_buf(mut dev, "vfx_lengths", 2u64 * slots * 4u64, false)?
+        inst.scratch = mk_vfx_buf(mut dev, "vfx_scratch", 2u64 * slots * 4u64, false)?
+        inst.endpoints = mk_vfx_buf(mut dev, "vfx_endpoints", 16u64 * slots, true)?
+        inst.prev_live_count = 0u32
+    }
+    if grow_inst {
+        let _ = dev.retire_resource(inst.veils.lease)
+        let _ = dev.retire_resource(inst.fields.lease)
+        let _ = dev.retire_resource(inst.controls.lease)
+        inst.veils = mk_vfx_buf(mut dev, "vfx_veils", ic * PLAN_EMITTERS * 96u64, true)?
+        inst.fields = mk_vfx_buf(mut dev, "vfx_fields", 4u64 * ic * 66u64 * 16u64, false)?
+        inst.controls = mk_vfx_buf(mut dev, "vfx_controls", 17u64 * ic * 16u64, true)?
+    }
+    let _ = dev.retire_resource(inst.trails.lease)
+    inst.trails = mk_vfx_buf(mut dev, "vfx_trails", ic * words * 4u64, false)?
+    inst.rebuild_all_bind_groups(mut dev)?
+}
+
+fn VfxRenderInst.upload_bank(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.GpuDevice, bank: GraphicsBank) fails { pe_plugin.PluginError } {
+    if !bank.forms.is_empty() || inst.own_mesh {
+        inst.own_mesh = !bank.forms.is_empty()
+        let forms = if inst.own_mesh {
+            let f = Vec.with_capacity<u8>(bank.forms.len())
+            for i in 0u64..bank.forms.len() { f.push(bank.forms[i]) }
+            f
+        } else {
+            default_octahedron_geometry()
+        }
+        if forms.len() > inst.forms.size {
+            let _ = dev.retire_resource(inst.forms.lease)
+            inst.forms = mk_vfx_buf(mut dev, "vfx_forms", forms.len(), true)?
+            let _ = dev.retire_resource(inst.mesh_bg.lease)
+            inst.mesh_bg = mk_vfx_bg(mut dev, inst.mesh_bgl, [
+                bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+                bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_buf(5u32, inst.forms),
+            ])?
+        }
+        dev.queue_write_buffer(inst.forms, 0u32, forms.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        if forms.len() >= 28u64 {
+            let bits = forms[24u64].to_u32()
+                | (forms[25u64].to_u32() << 8u32)
+                | (forms[26u64].to_u32() << 16u32)
+                | (forms[27u64].to_u32() << 24u32)
+            let mv = std.f32.from_bits(bits)
+            inst.mesh_vertices = mv.to_u32()
+        }
+    }
+    if !bank.atlas.is_empty() || inst.own_atlas {
+        inst.own_atlas = !bank.atlas.is_empty()
+        let atlas = if inst.own_atlas {
+            let a = Vec.with_capacity<u8>(bank.atlas.len())
+            for i in 0u64..bank.atlas.len() { a.push(bank.atlas[i]) }
+            a
+        } else {
+            Vec.filled<u8>(32u64, 0u8)
+        }
+        if atlas.len() > inst.atlas.size {
+            let _ = dev.retire_resource(inst.atlas.lease)
+            inst.atlas = mk_vfx_buf(mut dev, "vfx_atlas", atlas.len(), true)?
+            let _ = dev.retire_resource(inst.publish_bg.lease)
+            let _ = dev.retire_resource(inst.display_bg.lease)
+            inst.publish_bg = mk_vfx_bg(mut dev, inst.publish_bgl, [
+                bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.source), bg_buf(2u32, inst.particles), bg_buf(3u32, inst.atlas),
+            ])?
+            inst.display_bg = mk_vfx_bg(mut dev, inst.display_bgl, [
+                bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.source), bg_buf(2u32, inst.particles),
+                bg_buf(3u32, inst.atlas), bg_buf(4u32, inst.looks), bg_buf(5u32, inst.controls),
+                bg_buf(6u32, inst.extra), bg_buf(7u32, inst.endpoints), bg_buf(8u32, inst.fields),
+            ])?
+            inst.rebuild_scene_bind_groups(mut dev)?
+        }
+        dev.queue_write_buffer(inst.atlas, 0u32, atlas.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+    }
+}
+
+pub fn VfxRenderInst.report_json(inst: VfxRenderInst) -> std.json.Value {
+    let o = JObj.new()
+    o.put("plugin", jstr("vfx")); o.put("extent", ju32x2(inst.extent))
+    o.put("liveParticles", ju32(inst.live_count)); o.put("liveRows", ju32(inst.live_count))
+    o.put("activeVeils", ju32(inst.veil_count))
+    o.put("presentationActive", jbool(inst.has_presentation))
+    o.put("surfaceFiltersActive", jbool(inst.has_surfaces))
+    o.put("hasSurfaces", jbool(inst.has_surfaces))
+    o.put("ownMesh", jbool(inst.own_mesh)); o.put("ownFlipbook", jbool(inst.own_atlas))
+    o.put("computePipelines", ju32(8u32)); o.put("renderPipelines", ju32(8u32))
+    o.put("bindGroups", ju32(16u32)); o.put("shaders", ju32(14u32)); o.put("realWgsl", jbool(true))
+    o.put("slots", ju32(inst.slot_capacity)); o.put("instances", ju32(inst.instance_capacity))
+    o.put("emitters", ju64(PLAN_EMITTERS)); o.put("passesEncoded", ju64(inst.passes_encoded))
+    o.put("niagaraActive", jbool(inst.niagara_active))
+    o.put("niagaraEmitters", ju64(inst.niagara_stages.len()))
+    let niag_cap: u32 = 0u32
+    for i in 0u64..inst.niagara_stages.len() {
+        niag_cap = sat_add_u32(niag_cap, inst.niagara_stages[i].stage.capacity)
+    }
+    o.put("niagaraCapacity", ju32(niag_cap))
+    o.build()
+}

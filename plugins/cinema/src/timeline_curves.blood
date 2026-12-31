@@ -1,0 +1,511 @@
+/// Evaluates curves and tracks, and retimes a shot exactly.
+namespace pe_cinema
+
+// ============================================================================
+// Curve Evaluation (`timeline.rs`)
+// ============================================================================
+
+@deterministic
+@inline
+priv fn dvec4_to_unit_quat(v: DVec4) -> pe_math.DQuat {
+    pe_math.DQuat.from_array(v.to_array()).normalize()
+}
+
+/// Partition point: first index `i` where `keys[i].frame as f64 > t`.
+@deterministic
+priv fn keys_partition_point(keys: [Key], t: f64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if keys[mid].frame.to_f64() <= t {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Exact port of `plugins/cinema/src/timeline.rs::evaluate`.
+@deterministic
+pub fn evaluate_keys(keys: [Key], default_mode: CurveMode, t: f64, is_rotation: bool) -> DVec4 {
+    let end = keys_partition_point(keys, t)
+    if end == 0u64 {
+        return keys[0u64].value.unpack()
+    }
+    let a = keys[end - 1u64]
+    let v = a.value.unpack()
+    let mode = match a.interpolation {
+        .Some(m) => m
+        .None => default_mode
+    }
+    if end == keys.len() || mode == .Hold {
+        return v
+    }
+    let b = keys[end]
+    let w = b.value.unpack()
+    let length = (b.frame - a.frame).to_f64()
+    let u = (t - a.frame.to_f64()) / length
+    let ease = u * u * (3.0 - 2.0 * u)
+    if is_rotation && a.value.dim() == 4u8 {
+        let s = if mode == .Cubic { ease } else { u }
+        let rot = dquat_slerp(dvec4_to_unit_quat(v), dvec4_to_unit_quat(w), s)
+        return DVec4.from_array(rot.to_array())
+    }
+    if mode == .Linear {
+        return v.lerp(w, u)
+    }
+    let out_t = match a.out_tangent { .Some(n) => n.unpack(), .None => DVec4.zero() }
+    let in_t = match b.in_tangent { .Some(n) => n.unpack(), .None => DVec4.zero() }
+    let um1 = u - 1.0
+    let term1 = out_t.scale(u * (um1 * um1))
+    let term2 = in_t.scale(u * u * um1)
+    v.lerp(w, ease).add(term1.add(term2).scale(length))
+}
+
+@deterministic
+pub fn Track.sample_value(track: Track, t: f64, is_rotation: bool) -> DVec4 {
+    match track {
+        .Constant { value } => value.unpack()
+        .Animated { curve } => {
+            let v = evaluate_keys(curve.keys.view_of(), curve.interpolation, t, is_rotation)
+            let is_quat_track = is_rotation && !curve.keys.is_empty() && curve.keys[0u64].value.dim() == 4u8
+            for i in 0u64..curve.additive.len() {
+                let layer = curve.additive[i]
+                let add = evaluate_keys(layer.keys.view_of(), layer.interpolation, t, is_rotation)
+                if is_quat_track {
+                    let q = dvec4_to_unit_quat(v).mul_quat(dquat_slerp(pe_math.DQuat.identity(), dvec4_to_unit_quat(add), layer.weight))
+                    v = DVec4.from_array(q.normalize().to_array())
+                } else {
+                    v = v.add(add.scale(layer.weight))
+                }
+            }
+            v
+        }
+    }
+}
+
+@deterministic
+@inline
+pub fn Track.value(track: Track, t: f64) -> DVec4 {
+    track.sample_value(t, true)
+}
+
+@deterministic
+@inline
+pub fn Track.param_value(track: Track, t: f64) -> DVec4 {
+    track.sample_value(t, false)
+}
+
+/// Returns the authored keyframe indices of a track (`[]` for constant tracks, `3b025e53c`).
+@deterministic
+pub fn Track.key_frames(track: Track) -> Vec<u32> {
+    match track {
+        .Constant { .. } => Vec.new<u32>()
+        .Animated { curve } => {
+            let out = Vec.with_capacity<u32>(curve.keys.len())
+            for i in 0u64..curve.keys.len() {
+                out.push(curve.keys[i].frame)
+            }
+            out
+        }
+    }
+}
+
+/// Resolves a rig bone label (`#4`, `role:hand.L`, or unambiguous node name) to its node index
+/// (`3b025e53c`, `acting/controls.rs::bone` & `world::sequence::pose::bone`).
+pub fn resolve_pose_bone(
+    rig_nodes: [str],
+    roles: pe_codec.SortedMap<u64>,
+    label: str,
+) -> u64 fails { CinemaError } {
+    if label.starts_with("role:") {
+        let role = label[5u64..label.len()]
+        if roles.get_cloned(role) is .Some(idx) {
+            if idx < rig_nodes.len() {
+                return idx
+            }
+        }
+        fail cin_err("unknown prepared role ${role}")
+    }
+    if label.starts_with("#") {
+        let num_s = label[1u64..label.len()]
+        let parsed = std.json.Value.parse(num_s) catch { std.json.Bad { .. } => .Null }
+        if parsed.as_u64() is .Some(idx) {
+            if idx < rig_nodes.len() {
+                return idx
+            }
+        }
+        fail cin_err("unknown or ambiguous rig node ${label}")
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..rig_nodes.len() {
+        if rig_nodes[i] == label {
+            if found is .Some(_) {
+                fail cin_err("unknown or ambiguous rig node ${label}")
+            }
+            found = .Some(i)
+        }
+    }
+    match found {
+        .Some(idx) => idx
+        .None => fail cin_err("unknown or ambiguous rig node ${label}")
+    }
+}
+
+priv fn validate_track_number(n: TrackNumber, dim: u8, is_rotation: bool, tangent: bool) fails { CinemaError } {
+    if n.dim() != dim { fail cin_err("expected ${dim} numeric components") }
+    let u = n.unpack()
+    if !u.is_finite() { fail cin_err("curve values must be finite") }
+    if is_rotation {
+        if tangent {
+            fail cin_err("rotation uses shortest-arc interpolation without tangent vectors")
+        }
+        if std.f64.abs(u.length() - 1.0) >= 0.001 {
+            fail cin_err("expected a unit quaternion")
+        }
+    }
+}
+
+priv fn validate_keys_slice(keys: [Key], range: [u32; 2], dim: u8, is_rotation: bool) fails { CinemaError } {
+    if keys.is_empty() { fail cin_err("expected at least one key") }
+    let has_prev = false
+    let prev: u32 = 0u32
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k.frame < range[0u64] || k.frame > range[1u64] {
+            fail cin_err("key at frame ${k.frame} lies outside shot")
+        }
+        if has_prev && prev >= k.frame {
+            fail cin_err("keys must be unique and ordered at frame ${k.frame}")
+        }
+        validate_track_number(k.value, dim, is_rotation, false)?
+        if k.in_tangent is .Some(t) { validate_track_number(t, dim, is_rotation, true)? }
+        if k.out_tangent is .Some(t) { validate_track_number(t, dim, is_rotation, true)? }
+        has_prev = true
+        prev = k.frame
+    }
+}
+
+pub fn Track.validate_inner(track: Track, range: [u32; 2], dim: u8, is_rotation: bool) fails { CinemaError } {
+    match track {
+        .Constant { value } => validate_track_number(value, dim, is_rotation, false)?
+        .Animated { curve } => {
+            validate_keys_slice(curve.keys.view_of(), range, dim, is_rotation)?
+            for i in 0u64..curve.additive.len() {
+                let l = curve.additive[i]
+                if !std.f64.is_finite(l.weight) || l.weight < 0.0 || l.weight > 1.0 {
+                    fail cin_err("layer weight must be 0–1")
+                }
+                validate_keys_slice(l.keys.view_of(), range, dim, is_rotation)?
+            }
+        }
+    }
+}
+
+pub fn Track.validate(track: Track, range: [u32; 2], dim: u8) fails { CinemaError } {
+    track.validate_inner(range, dim, dim == 4u8)?
+}
+
+pub fn Track.validate_param(track: Track, range: [u32; 2], dim: u8) fails { CinemaError } {
+    track.validate_inner(range, dim, false)?
+}
+
+// ============================================================================
+// Exact Analytic Retiming Integral & Inverse (`retime.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RetimeSpan {
+    pub start: f64
+    pub length: f64
+    pub area: f64
+    pub end_area: f64
+    /// speed at local u in [0,1] = a + b*u + c*u^2 + d*u^3
+    pub speed: [f64; 4]
+}
+
+@deterministic
+priv fn retime_coefficients(keys: [Key], default_mode: CurveMode, start: f64, width: f64) -> [f64; 4] {
+    let end = keys_partition_point(keys, start)
+    if end == 0u64 {
+        let v0 = if keys.is_empty() { 0.0 } else { keys[0u64].value.unpack().x }
+        return [v0, 0.0, 0.0, 0.0]
+    }
+    let a = keys[end - 1u64]
+    let v = a.value.unpack().x
+    let mode = match a.interpolation {
+        .Some(m) => m
+        .None => default_mode
+    }
+    if mode == .Hold || end == keys.len() {
+        return [v, 0.0, 0.0, 0.0]
+    }
+    let b = keys[end]
+    let n = (b.frame - a.frame).to_f64()
+    let delta = b.value.unpack().x - v
+    let r: f64 = 0.0
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if mode == .Linear {
+        r = delta
+        s = 0.0
+        t = 0.0
+    } else {
+        let first = match a.out_tangent { .Some(ot) => ot.unpack().x, .None => 0.0 } * n
+        let last = match b.in_tangent { .Some(it) => it.unpack().x, .None => 0.0 } * n
+        r = first
+        s = 3.0 * delta - 2.0 * first - last
+        t = -2.0 * delta + first + last
+    }
+    let x = (start - a.frame.to_f64()) / n
+    let y = width / n
+    [
+        v + x * (r + x * (s + x * t)),
+        y * (r + x * (2.0 * s + 3.0 * x * t)),
+        y * y * (s + 3.0 * x * t),
+        y * y * y * t,
+    ]
+}
+
+@deterministic
+@inline
+pub fn RetimeSpan.rate(sp: RetimeSpan, u: f64) -> f64 {
+    let a = sp.speed[0u64]
+    let b = sp.speed[1u64]
+    let c = sp.speed[2u64]
+    let d = sp.speed[3u64]
+    a + u * (b + u * (c + u * d))
+}
+
+@deterministic
+@inline
+pub fn RetimeSpan.integrated(sp: RetimeSpan, u: f64) -> f64 {
+    let a = sp.speed[0u64]
+    let b = sp.speed[1u64]
+    let c = sp.speed[2u64]
+    let d = sp.speed[3u64]
+    sp.area + sp.length * u * (a + u * (b / 2.0 + u * (c / 3.0 + u * d / 4.0)))
+}
+
+@deterministic
+priv fn sort_and_dedup_f64(mut xs: Vec<f64>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && f64_total_cmp(xs[j - 1u64], xs[j]) is .Greater {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    if n <= 1u64 { return }
+    let w: u64 = 1u64
+    for r in 1u64..n {
+        if xs[r] != xs[w - 1u64] {
+            xs[w] = xs[r]
+            w += 1u64
+        }
+    }
+    xs.truncate(w)
+}
+
+@deterministic
+priv fn sort_and_dedup_u32(mut xs: Vec<u32>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    if n <= 1u64 { return }
+    let w: u64 = 1u64
+    for r in 1u64..n {
+        if xs[r] != xs[w - 1u64] {
+            xs[w] = xs[r]
+            w += 1u64
+        }
+    }
+    xs.truncate(w)
+}
+
+@deterministic
+pub fn RetimeSpan.roots(sp: RetimeSpan) -> Vec<f64> {
+    let a = sp.speed[1u64]
+    let b = sp.speed[2u64]
+    let c = sp.speed[3u64]
+    let d = b * b - 3.0 * c * a
+    let roots = Vec.with_capacity<f64>(4u64)
+    roots.push(0.0)
+    roots.push(1.0)
+    if c == 0.0 {
+        if b != 0.0 {
+            let u = -a / (2.0 * b)
+            if 0.0 < u && u < 1.0 { roots.push(u) }
+        }
+    } else if d >= 0.0 {
+        let v = -b - f64_copysign(std.f64.sqrt(d), b)
+        let u1 = v / (3.0 * c)
+        if 0.0 < u1 && u1 < 1.0 { roots.push(u1) }
+        if v != 0.0 {
+            let u2 = a / v
+            if 0.0 < u2 && u2 < 1.0 { roots.push(u2) }
+        }
+    }
+    sort_and_dedup_f64(mut roots)
+    roots
+}
+
+@derive(Eq, Show)
+pub struct RetimeMap {
+    pub spans: Vec<RetimeSpan>
+    pub distance: [f64; 2]
+    pub speed: [f64; 2]
+}
+
+@deterministic
+@inline
+priv fn range_include(mut range: [f64; 2], v: f64) {
+    range[0u64] = pe_math.f64_min(range[0u64], v)
+    range[1u64] = pe_math.f64_max(range[1u64], v)
+}
+
+/// Exact port of `plugins/cinema/src/retime.rs::Map::build`.
+@deterministic
+pub fn RetimeMap.build(track: Track, range: [u32; 2]) -> RetimeMap {
+    let frames = Vec.with_capacity<u32>(8u64)
+    frames.push(range[0u64])
+    frames.push(range[1u64])
+    if track is .Animated { curve } {
+        for i in 0u64..curve.keys.len() { frames.push(curve.keys[i].frame) }
+        for li in 0u64..curve.additive.len() {
+            let lk = curve.additive[li].keys.view_of()
+            for ki in 0u64..lk.len() { frames.push(lk[ki].frame) }
+        }
+    }
+    sort_and_dedup_u32(mut frames)
+    let speed: [f64; 2] = [f64_inf(), f64_neg_inf()]
+    let distance: [f64; 2] = [0.0, 0.0]
+    let area: f64 = 0.0
+    let spans = Vec.with_capacity<RetimeSpan>(frames.len())
+    if frames.len() >= 2u64 {
+        for pi in 0u64..(frames.len() - 1u64) {
+            let start = frames[pi].to_f64()
+            let length = (frames[pi + 1u64] - frames[pi]).to_f64()
+            let factors: [f64; 4] = match track {
+                .Constant { value } => [value.unpack().x, 0.0, 0.0, 0.0]
+                .Animated { curve } => {
+                    let sum = retime_coefficients(curve.keys.view_of(), curve.interpolation, start, length)
+                    for li in 0u64..curve.additive.len() {
+                        let layer = curve.additive[li]
+                        let add = retime_coefficients(layer.keys.view_of(), layer.interpolation, start, length)
+                        for k in 0u64..4u64 {
+                            sum[k] = sum[k] + layer.weight * add[k]
+                        }
+                    }
+                    sum
+                }
+            }
+            let sp = RetimeSpan { start, length, area, end_area: area, speed: factors }
+            let roots = sp.roots()
+            for ri in 0u64..roots.len() {
+                range_include(mut speed, sp.rate(roots[ri]))
+            }
+            if roots.len() >= 2u64 {
+                for ri in 0u64..(roots.len() - 1u64) {
+                    let l = roots[ri]
+                    let h = roots[ri + 1u64]
+                    let a = sp.rate(l)
+                    let b = sp.rate(h)
+                    if a == 0.0 { range_include(mut distance, sp.integrated(l)) }
+                    if b == 0.0 { range_include(mut distance, sp.integrated(h)) }
+                    if (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0) {
+                        for _ in 0u32..55u32 {
+                            let mid = (l + h) * 0.5
+                            if (sp.rate(mid) < 0.0) == (a < 0.0) { l = mid } else { h = mid }
+                        }
+                        range_include(mut distance, sp.integrated((l + h) * 0.5))
+                    }
+                }
+            }
+            area = sp.integrated(1.0)
+            sp.end_area = area
+            range_include(mut distance, area)
+            spans.push(sp)
+        }
+    }
+    range_include(mut speed, track.value(range[1u64].to_f64()).x)
+    RetimeMap { spans: move spans, distance, speed }
+}
+
+@deterministic
+pub fn RetimeMap.at(m: RetimeMap, frame: f64) -> f64 {
+    if m.spans.is_empty() { return 0.0 }
+    let lo: u64 = 0u64
+    let hi: u64 = m.spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if m.spans[mid].start <= frame { lo = mid + 1u64 } else { hi = mid }
+    }
+    let idx = if lo == 0u64 { 0u64 } else { lo - 1u64 }
+    let s = m.spans[idx]
+    s.integrated(pe_math.f64_clamp((frame - s.start) / s.length, 0.0, 1.0))
+}
+
+@deterministic
+pub fn RetimeMap.invert(m: RetimeMap, area: f64) -> f64 {
+    if m.spans.is_empty() { return 0.0 }
+    let lo: u64 = 0u64
+    let hi: u64 = m.spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if m.spans[mid].end_area < area { lo = mid + 1u64 } else { hi = mid }
+    }
+    let idx = if lo >= m.spans.len() { m.spans.len() - 1u64 } else { lo }
+    let s = m.spans[idx]
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    for _ in 0u32..56u32 {
+        let mid = (low + high) * 0.5
+        if s.integrated(mid) < area { low = mid } else { high = mid }
+    }
+    s.start + s.length * ((low + high) * 0.5)
+}
+
+@deterministic
+pub fn RetimeMap.monotone_keys(m: RetimeMap) -> Vec<f64> {
+    let keys = Vec.with_capacity<f64>(m.spans.len() + 2u64)
+    for si in 0u64..m.spans.len() {
+        let s = m.spans[si]
+        keys.push(s.start)
+        let roots = s.roots()
+        if roots.len() >= 2u64 {
+            for ri in 0u64..(roots.len() - 1u64) {
+                let lo = roots[ri]
+                let hi = roots[ri + 1u64]
+                let a = s.rate(lo)
+                let b = s.rate(hi)
+                if a * b < 0.0 {
+                    for _ in 0u32..56u32 {
+                        let mid = (lo + hi) * 0.5
+                        if (s.rate(mid) < 0.0) == (a < 0.0) { lo = mid } else { hi = mid }
+                    }
+                    keys.push(s.start + s.length * (lo + hi) * 0.5)
+                } else if b == 0.0 && hi < 1.0 {
+                    keys.push(s.start + s.length * hi)
+                }
+            }
+        }
+    }
+    if !m.spans.is_empty() {
+        let last = m.spans[m.spans.len() - 1u64]
+        keys.push(last.start + last.length)
+    }
+    keys
+}

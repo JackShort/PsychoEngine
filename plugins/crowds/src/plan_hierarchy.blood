@@ -1,0 +1,524 @@
+/// The map of tiles and regions above the walk graph, and the fields on it.
+namespace pe_crowds
+
+// ============================================================================
+// Hierarchy Construction, Incremental Portal Refresh & O(1) Spatial Lookup
+// ============================================================================
+
+@deterministic @inline
+priv fn tile_coord_of(v: f32, lo: f32, inv: f32, dim: u32) -> u32 {
+    let raw = std.f32.floor((v - lo) * inv).to_i64()
+    if raw <= 0i64 { 0u32 }
+    else if raw >= dim.to_i64() { dim - 1u32 }
+    else { raw.to_u32() }
+}
+
+/// Builds the full 2-level spatial tile partition, forward CSR, intra-tile connected-component
+/// macro regions, and directed inter-tile portal graph in O(N + E).
+@deterministic
+priv fn Planner.build_hierarchy(mut pl: Planner) {
+    let n = pl.n.to_u64()
+    let e = pl.e.to_u64()
+    if n == 0u64 || n >= pl.nodes.len() {
+        pl.hier = HierIndex.empty()
+        return
+    }
+    let min_x = INF
+    let max_x = -INF
+    let min_z = INF
+    let max_z = -INF
+    let valid_count: u64 = 0u64
+    let anchor_node: u32 = 0u32
+    let anchor_pos = ZERO
+    for j in 1u64..(n + 1u64) {
+        if pl.nodes[j].valid == 0u32 { continue }
+        let p = pl.nodes[j].pos
+        if anchor_node == 0u32 { anchor_node = j.to_u32(); anchor_pos = p }
+        min_x = pe_math.f32_min(min_x, p[0u64])
+        max_x = pe_math.f32_max(max_x, p[0u64])
+        min_z = pe_math.f32_min(min_z, p[2u64])
+        max_z = pe_math.f32_max(max_z, p[2u64])
+        valid_count += 1u64
+    }
+    if valid_count == 0u64 {
+        pl.hier = HierIndex.empty()
+        return
+    }
+    let span_x = pe_math.f32_max(max_x - min_x, 1.0e-3f32)
+    let span_z = pe_math.f32_max(max_z - min_z, 1.0e-3f32)
+    let target_tiles = u64_max(1u64, (valid_count + TILE_TARGET_CELLS - 1u64) / TILE_TARGET_CELLS)
+    let ratio = span_x / span_z
+    let gw_f = std.f32.sqrt(target_tiles.to_f32() * ratio)
+    let gw = std.f32.round(gw_f).to_i64()
+    if gw < 1i64 { gw = 1i64 }
+    if gw > MAX_TILE_DIM.to_i64() { gw = MAX_TILE_DIM.to_i64() }
+    let grid_w = gw.to_u32()
+    let gh = ((target_tiles + grid_w.to_u64() - 1u64) / grid_w.to_u64()).to_i64()
+    if gh < 1i64 { gh = 1i64 }
+    if gh > MAX_TILE_DIM.to_i64() { gh = MAX_TILE_DIM.to_i64() }
+    let grid_h = gh.to_u32()
+    let tile_count = grid_w * grid_h
+    let tile_dx = span_x / grid_w.to_f32()
+    let tile_dz = span_z / grid_h.to_f32()
+    let inv_dx = 1.0f32 / pe_math.f32_max(tile_dx, 1.0e-6f32)
+    let inv_dz = 1.0f32 / pe_math.f32_max(tile_dz, 1.0e-6f32)
+
+    // Assign nodes to spatial tiles & build CSR `tile_off` / `tile_nodes`
+    let node_tile = Vec.filled<u32>(n + 1u64, NO_TILE)
+    let tile_counts = Vec.filled<u32>(tile_count.to_u64(), 0u32)
+    for j in 1u64..(n + 1u64) {
+        if pl.nodes[j].valid == 0u32 { continue }
+        let p = pl.nodes[j].pos
+        let tx = tile_coord_of(p[0u64], min_x, inv_dx, grid_w)
+        let tz = tile_coord_of(p[2u64], min_z, inv_dz, grid_h)
+        let tid = tz * grid_w + tx
+        node_tile[j] = tid
+        tile_counts[tid.to_u64()] = tile_counts[tid.to_u64()] + 1u32
+    }
+    let tile_off = Vec.filled<u32>(tile_count.to_u64() + 1u64, 0u32)
+    let acc: u32 = 0u32
+    for t in 0u64..tile_count.to_u64() {
+        tile_off[t] = acc
+        acc += tile_counts[t]
+    }
+    tile_off[tile_count.to_u64()] = acc
+    let tile_nodes = Vec.filled<u32>(acc.to_u64(), 0u32)
+    let write_pos = Vec.with_capacity<u32>(tile_count.to_u64())
+    for t in 0u64..tile_count.to_u64() { write_pos.push(tile_off[t]) }
+    for j in 1u64..(n + 1u64) {
+        let tid = node_tile[j]
+        if tid == NO_TILE { continue }
+        let slot = write_pos[tid.to_u64()]
+        tile_nodes[slot.to_u64()] = j.to_u32()
+        write_pos[tid.to_u64()] = slot + 1u32
+    }
+
+    // Build forward adjacency CSR `fwd_off` / `fwd_edges` over `1..=e`
+    let fwd_deg = Vec.filled<u32>(n + 1u64, 0u32)
+    let e_hi = if pl.edges.is_empty() { 0u64 } else { u64_min(e, pl.edges.len() - 1u64) }
+    for ei in 1u64..(e_hi + 1u64) {
+        let u = pl.edges[ei].from.to_u64()
+        if u >= 1u64 && u <= n { fwd_deg[u] = fwd_deg[u] + 1u32 }
+    }
+    let fwd_off = Vec.filled<u32>(n + 2u64, 0u32)
+    let e_acc: u32 = 0u32
+    for j in 0u64..(n + 1u64) {
+        fwd_off[j] = e_acc
+        e_acc += fwd_deg[j]
+    }
+    fwd_off[n + 1u64] = e_acc
+    let fwd_edges = Vec.filled<u32>(e_acc.to_u64(), 0u32)
+    let fwd_cur = Vec.with_capacity<u32>(n + 1u64)
+    for j in 0u64..(n + 1u64) { fwd_cur.push(fwd_off[j]) }
+    for ei in 1u64..(e_hi + 1u64) {
+        let u = pl.edges[ei].from.to_u64()
+        if u >= 1u64 && u <= n {
+            let slot = fwd_cur[u]
+            fwd_edges[slot.to_u64()] = ei.to_u32()
+            fwd_cur[u] = slot + 1u32
+        }
+    }
+
+    pl.hier = HierIndex {
+        valid: true, macro_dirty: true, anchor_node, anchor_pos
+        min_x, min_z, tile_dx, tile_dz, inv_dx, inv_dz, grid_w, grid_h
+        tile_count, region_count: 0u32
+        node_tile: move node_tile
+        node_region: Vec.filled<u32>(n + 1u64, NO_TILE)
+        region_tile: Vec.new<u32>()
+        region_center: Vec.new<[f32; 3]>()
+        tile_off: move tile_off
+        tile_nodes: move tile_nodes
+        fwd_off: move fwd_off
+        fwd_edges: move fwd_edges
+        macro_rev_off: Vec.new<u32>()
+        macro_rev_portals: Vec.new<MacroPortal>()
+        tile_exit_off: Vec.new<u32>()
+        tile_exit_portals: Vec.new<MacroPortal>()
+    }
+    pl.rebuild_macro_regions_and_portals()
+}
+
+/// Computes intra-tile connected-component macro regions and inter-region portal CSRs
+/// from the existing spatial tile partition and live `edge.open` state.
+@deterministic
+priv fn Planner.rebuild_macro_regions_and_portals(mut pl: Planner) {
+    let n = pl.n.to_u64()
+    let tc = pl.hier.tile_count.to_u64()
+    if !pl.hier.valid || n == 0u64 || tc == 0u64 { return }
+
+    let node_region = Vec.filled<u32>(n + 1u64, NO_TILE)
+    let region_tile = Vec.new<u32>()
+    let region_center = Vec.new<[f32; 3]>()
+    let bfs_q = Vec.new<u32>()
+
+    // Intra-tile connected-component clustering over open edges (undirected connectivity inside tile)
+    for t in 0u64..tc {
+        let s0 = pl.hier.tile_off[t].to_u64()
+        let s1 = pl.hier.tile_off[t + 1u64].to_u64()
+        for idx in s0..s1 {
+            let root = pl.hier.tile_nodes[idx]
+            if node_region[root.to_u64()] != NO_TILE { continue }
+            let rid = region_tile.len().to_u32()
+            region_tile.push(t.to_u32())
+            bfs_q.clear()
+            bfs_q.push(root)
+            node_region[root.to_u64()] = rid
+            let head: u64 = 0u64
+            let sx = 0.0f32
+            let sy = 0.0f32
+            let sz = 0.0f32
+            let cnt: u32 = 0u32
+            while head < bfs_q.len() {
+                let u = bfs_q[head]
+                head += 1u64
+                let p = pl.nodes[u.to_u64()].pos
+                sx += p[0u64]; sy += p[1u64]; sz += p[2u64]; cnt += 1u32
+                // Outgoing open intra-tile edges
+                let f0 = pl.hier.fwd_off[u.to_u64()].to_u64()
+                let f1 = pl.hier.fwd_off[u.to_u64() + 1u64].to_u64()
+                for fi in f0..f1 {
+                    let ed = pl.edges[pl.hier.fwd_edges[fi].to_u64()]
+                    if ed.open == 0u32 { continue }
+                    let v = ed.to.to_u64()
+                    if v >= 1u64 && v <= n && pl.hier.node_tile[v] == t.to_u32() && node_region[v] == NO_TILE {
+                        node_region[v] = rid
+                        bfs_q.push(v.to_u32())
+                    }
+                }
+                // Incoming open intra-tile edges
+                let lk = pl.nodes[u.to_u64()].head
+                while lk != 0u32 {
+                    let ed = pl.edges[lk.to_u64()]
+                    if ed.open != 0u32 {
+                        let v = ed.from.to_u64()
+                        if v >= 1u64 && v <= n && pl.hier.node_tile[v] == t.to_u32() && node_region[v] == NO_TILE {
+                            node_region[v] = rid
+                            bfs_q.push(v.to_u32())
+                        }
+                    }
+                    lk = ed.next
+                }
+            }
+            let inv_c = if cnt > 0u32 { 1.0f32 / cnt.to_f32() } else { 0.0f32 }
+            region_center.push([sx * inv_c, sy * inv_c, sz * inv_c])
+        }
+    }
+
+    let rcount = region_tile.len()
+    // Collect directed inter-tile / cross-region portals for macro Reverse Dijkstra & tile seeding
+    let raw_portals = Vec.new<MacroPortal>()
+    let rev_deg = Vec.filled<u32>(rcount, 0u32)
+    let exit_deg = Vec.filled<u32>(tc, 0u32)
+    let e_hi = if pl.edges.is_empty() { 0u64 } else { u64_min(pl.e.to_u64(), pl.edges.len() - 1u64) }
+    for ei in 1u64..(e_hi + 1u64) {
+        let ed = pl.edges[ei]
+        if ed.open == 0u32 { continue }
+        let u = ed.from.to_u64()
+        let v = ed.to.to_u64()
+        if u < 1u64 || u > n || v < 1u64 || v > n { continue }
+        let ru = node_region[u]
+        let rv = node_region[v]
+        if ru == NO_TILE || rv == NO_TILE || ru == rv { continue }
+        let tu = pl.hier.node_tile[u]
+        raw_portals.push(MacroPortal {
+            from_region: ru, to_region: rv
+            from_node: u.to_u32(), to_node: v.to_u32()
+            edge_id: ei.to_u32(), cost: ed.cost
+        })
+        rev_deg[rv.to_u64()] = rev_deg[rv.to_u64()] + 1u32
+        exit_deg[tu.to_u64()] = exit_deg[tu.to_u64()] + 1u32
+    }
+
+    let macro_rev_off = Vec.filled<u32>(rcount + 1u64, 0u32)
+    let racc: u32 = 0u32
+    for r in 0u64..rcount { macro_rev_off[r] = racc; racc += rev_deg[r] }
+    macro_rev_off[rcount] = racc
+    let macro_rev_portals = Vec.filled<MacroPortal>(racc.to_u64(), MacroPortal {
+        from_region: 0u32, to_region: 0u32, from_node: 0u32, to_node: 0u32, edge_id: 0u32, cost: 0.0f32
+    })
+    let rev_cur = Vec.with_capacity<u32>(rcount)
+    for r in 0u64..rcount { rev_cur.push(macro_rev_off[r]) }
+
+    let tile_exit_off = Vec.filled<u32>(tc + 1u64, 0u32)
+    let tacc: u32 = 0u32
+    for t in 0u64..tc { tile_exit_off[t] = tacc; tacc += exit_deg[t] }
+    tile_exit_off[tc] = tacc
+    let tile_exit_portals = Vec.filled<MacroPortal>(tacc.to_u64(), MacroPortal {
+        from_region: 0u32, to_region: 0u32, from_node: 0u32, to_node: 0u32, edge_id: 0u32, cost: 0.0f32
+    })
+    let exit_cur = Vec.with_capacity<u32>(tc)
+    for t in 0u64..tc { exit_cur.push(tile_exit_off[t]) }
+
+    for i in 0u64..raw_portals.len() {
+        let pt = raw_portals[i]
+        let rv = pt.to_region.to_u64()
+        let rslot = rev_cur[rv]
+        macro_rev_portals[rslot.to_u64()] = pt
+        rev_cur[rv] = rslot + 1u32
+        let tu = pl.hier.node_tile[pt.from_node.to_u64()].to_u64()
+        let tslot = exit_cur[tu]
+        tile_exit_portals[tslot.to_u64()] = pt
+        exit_cur[tu] = tslot + 1u32
+    }
+
+    pl.hier.macro_dirty = false
+    pl.hier.region_count = rcount.to_u32()
+    pl.hier.node_region = move node_region
+    pl.hier.region_tile = move region_tile
+    pl.hier.region_center = move region_center
+    pl.hier.macro_rev_off = move macro_rev_off
+    pl.hier.macro_rev_portals = move macro_rev_portals
+    pl.hier.tile_exit_off = move tile_exit_off
+    pl.hier.tile_exit_portals = move tile_exit_portals
+}
+
+/// Ensures `pl.hier` is built and synchronized with floating-origin `shift_frame` shifts.
+@deterministic
+fn Planner.ensure_hierarchy(mut pl: Planner) {
+    if pl.n == 0u32 { return }
+    if !pl.hier.valid || pl.hier.node_tile.len() != pl.n.to_u64() + 1u64 {
+        pl.build_hierarchy()
+        return
+    }
+    let an = pl.hier.anchor_node.to_u64()
+    if an >= 1u64 && an < pl.nodes.len() && pl.nodes[an].pos != pl.hier.anchor_pos {
+        let cur = pl.nodes[an].pos
+        let dx = cur[0u64] - pl.hier.anchor_pos[0u64]
+        let dy = cur[1u64] - pl.hier.anchor_pos[1u64]
+        let dz = cur[2u64] - pl.hier.anchor_pos[2u64]
+        pl.hier.min_x += dx
+        pl.hier.min_z += dz
+        for r in 0u64..pl.hier.region_center.len() {
+            let c = pl.hier.region_center[r]
+            pl.hier.region_center[r] = [c[0u64] + dx, c[1u64] + dy, c[2u64] + dz]
+        }
+        pl.hier.anchor_pos = cur
+    }
+}
+
+/// O(1) amortized spatial nearest valid node lookup (exact same tie-breaking as full scan).
+@deterministic
+fn Planner.find_nearest_node(pl: Planner, pos: [f32; 3]) -> u32 {
+    let n = pl.n.to_u64()
+    if n == 0u64 { return 0u32 }
+    if !pl.hier.valid || pl.hier.tile_count <= 1u32 || pl.hier.anchor_node == 0u32 {
+        let best: f32 = INF
+        let chosen: u32 = 0u32
+        for j in 1u64..(n + 1u64) {
+            if pl.nodes[j].valid == 0u32 { continue }
+            let d = v_sub(pl.nodes[j].pos, pos)
+            let score = v_dot(d, d)
+            if score < best {
+                chosen = j.to_u32()
+                best = score
+            }
+        }
+        return chosen
+    }
+    // Account for any floating-origin `shift_frame` delta since `hier` was built
+    let an = pl.hier.anchor_node.to_u64()
+    let sx = pl.nodes[an].pos[0u64] - pl.hier.anchor_pos[0u64]
+    let sz = pl.nodes[an].pos[2u64] - pl.hier.anchor_pos[2u64]
+    let qx = pos[0u64] - sx
+    let qz = pos[2u64] - sz
+    let cx = tile_coord_of(qx, pl.hier.min_x, pl.hier.inv_dx, pl.hier.grid_w).to_i32()
+    let cz = tile_coord_of(qz, pl.hier.min_z, pl.hier.inv_dz, pl.hier.grid_h).to_i32()
+    let gw = pl.hier.grid_w.to_i32()
+    let gh = pl.hier.grid_h.to_i32()
+    let max_ring = if gw > gh { gw } else { gh }
+    let best: f32 = INF
+    let chosen: u32 = 0u32
+    let min_step = pe_math.f32_min(pl.hier.tile_dx, pl.hier.tile_dz)
+    for ring in 0i32..max_ring {
+        if chosen != 0u32 && ring > 1i32 {
+            let min_dist = (ring - 1i32).to_f32() * min_step
+            if min_dist * min_dist > best { break }
+        }
+        let z0 = if cz - ring < 0i32 { 0i32 } else { cz - ring }
+        let z1 = if cz + ring >= gh { gh - 1i32 } else { cz + ring }
+        let x0 = if cx - ring < 0i32 { 0i32 } else { cx - ring }
+        let x1 = if cx + ring >= gw { gw - 1i32 } else { cx + ring }
+        for tz in z0..=z1 {
+            for tx in x0..=x1 {
+                if ring > 0i32 && tz > cz - ring && tz < cz + ring && tx > cx - ring && tx < cx + ring {
+                    continue
+                }
+                let tid = (tz * gw + tx).to_u64()
+                let s0 = pl.hier.tile_off[tid].to_u64()
+                let s1 = pl.hier.tile_off[tid + 1u64].to_u64()
+                for si in s0..s1 {
+                    let j = pl.hier.tile_nodes[si].to_u64()
+                    if pl.nodes[j].valid == 0u32 { continue }
+                    let d = v_sub(pl.nodes[j].pos, pos)
+                    let score = v_dot(d, d)
+                    if score < best || (score == best && j.to_u32() < chosen) {
+                        chosen = j.to_u32()
+                        best = score
+                    }
+                }
+            }
+        }
+    }
+    chosen
+}
+
+// ============================================================================
+// Level 1: Macro-Region HPA* Reverse Dijkstra & Level 2: Local Tiled Flow Field
+// ============================================================================
+
+/// Solves Level-1 coarse macro-region distances from `goal`'s region across all regions
+/// in O(R log R) (~64 regions for 4,096 cells -> <0.02 ms).
+@deterministic
+fn Planner.solve_macro_field(mut pl: Planner, k: u64) {
+    if pl.hier.valid && pl.hier.macro_dirty {
+        pl.rebuild_macro_regions_and_portals()
+    }
+    let rc = pl.hier.region_count.to_u64()
+    if !pl.hier.valid || rc == 0u64 { return }
+    let goal = pl.fields[k].goal.to_u64()
+    if goal == 0u64 || goal >= pl.hier.node_region.len() { return }
+    let gr = pl.hier.node_region[goal]
+    if gr == NO_TILE { return }
+
+    let mdist = Vec.filled<f32>(rc, INF)
+    let mnext = Vec.filled<u32>(rc, NO_TILE)
+    let mport = Vec.filled<u32>(rc, 0u32)
+    let mdone = Vec.filled<u8>(rc, 0u8)
+    mdist[gr.to_u64()] = 0.0f32
+    let h = Vec.with_capacity<HeapItem>(rc)
+    heap_push(mut h, HeapItem { dist: 0.0f32, node: gr })
+    let p_radius = pl.fields[k].radius
+    let p_allow = pl.fields[k].allow
+    let exps: u32 = 0u32
+
+    while heap_pop(mut h) is .Some(top) {
+        let r = top.node.to_u64()
+        if mdone[r] != 0u8 { continue }
+        mdone[r] = 1u8
+        exps += 1u32
+        let center_r = pl.hier.region_center[r]
+        let p0 = pl.hier.macro_rev_off[r].to_u64()
+        let p1 = pl.hier.macro_rev_off[r + 1u64].to_u64()
+        for pi in p0..p1 {
+            let pt = pl.hier.macro_rev_portals[pi]
+            let ed = pl.edges[pt.edge_id.to_u64()]
+            if ed.open == 0u32 || ed.width < 2.0f32 * p_radius || (ed.flags & (p_allow ^ U32_MAX)) != 0u32 {
+                continue
+            }
+            let src_r = pt.from_region.to_u64()
+            if mdone[src_r] != 0u8 { continue }
+            let center_src = pl.hier.region_center[src_r]
+            let hop_est = pe_math.f32_max(v_length(v_sub(center_src, center_r)), pt.cost)
+            let cand = top.dist + hop_est
+            if cand < mdist[src_r] || (cand == mdist[src_r] && pt.edge_id < mport[src_r]) {
+                mdist[src_r] = cand
+                mnext[src_r] = top.node
+                mport[src_r] = pt.edge_id
+                heap_push(mut h, HeapItem { dist: cand, node: pt.from_region })
+            }
+        }
+    }
+    pl.fields[k].macro_dist = move mdist
+    pl.fields[k].macro_next = move mnext
+    pl.fields[k].macro_portal_edge = move mport
+    pl.fields[k].macro_valid = true
+    pl.fields[k].macro_expansions = pl.fields[k].macro_expansions + exps
+}
+
+/// Solves Level-2 local tiled flow field strictly inside tile `tid` (~64 cells), seeded from
+/// `goal` (if inside `tid`) and open exit portals weighted by exact `done[v]` or Level-1 `macro_dist`.
+/// Cached in `local_done`/`local_link`/`local_dist` and shared by all agents in tile `tid`.
+@deterministic
+fn Planner.solve_local_tile(mut pl: Planner, k: u64, tid: u32) {
+    let t = tid.to_u64()
+    if !pl.hier.valid || t >= pl.hier.tile_count.to_u64() { return }
+    let node_count = pl.n.to_u64()
+    pl.fields[k].ensure_nodes(node_count)
+    pl.fields[k].ensure_local(node_count, pl.hier.tile_count.to_u64())
+    if pl.fields[k].tile_state[t] == 2u8 { return }
+
+    let s0 = pl.hier.tile_off[t].to_u64()
+    let s1 = pl.hier.tile_off[t + 1u64].to_u64()
+    for si in s0..s1 {
+        let j = pl.hier.tile_nodes[si].to_u64()
+        pl.fields[k].local_dist[j] = INF
+        pl.fields[k].local_link[j] = 0u32
+        pl.fields[k].local_done[j] = 0u8
+    }
+
+    let p_radius = pl.fields[k].radius
+    let p_allow = pl.fields[k].allow
+    let p_penalty = pl.fields[k].penalty
+    let p_threshold = pl.fields[k].threshold
+    let goal = pl.fields[k].goal
+    let h = Vec.with_capacity<HeapItem>(s1 - s0 + 8u64)
+
+    if goal != 0u32 && goal.to_u64() < pl.hier.node_tile.len() && pl.hier.node_tile[goal.to_u64()] == tid {
+        pl.fields[k].local_dist[goal.to_u64()] = 0.0f32
+        heap_push(mut h, HeapItem { dist: 0.0f32, node: goal })
+    }
+
+    // Seed exit portals leaving tile `tid` toward settled or macro-reachable neighbor regions
+    let e0 = pl.hier.tile_exit_off[t].to_u64()
+    let e1 = pl.hier.tile_exit_off[t + 1u64].to_u64()
+    for ei in e0..e1 {
+        let pt = pl.hier.tile_exit_portals[ei]
+        let ed = pl.edges[pt.edge_id.to_u64()]
+        if ed.open == 0u32 || ed.width < 2.0f32 * p_radius || (ed.flags & (p_allow ^ U32_MAX)) != 0u32 {
+            continue
+        }
+        let u = pt.from_node.to_u64()
+        let v = pt.to_node.to_u64()
+        let base_v: f32 = if v < pl.fields[k].done.len() && pl.fields[k].done[v] != 0u8 {
+            pl.fields[k].dist[v]
+        } else {
+            let rv = pt.to_region.to_u64()
+            if rv < pl.fields[k].macro_dist.len() && pl.fields[k].macro_dist[rv] < INF {
+                pl.fields[k].macro_dist[rv]
+            } else {
+                INF
+            }
+        }
+        if base_v >= INF { continue }
+        let extra = pe_math.f32_min(p_penalty * pl.fields[k].density[v], p_penalty)
+        let change = if pl.fields[k].prior[u] != 0u32 && pl.fields[k].prior[u] != pt.edge_id { p_threshold } else { 0.0f32 }
+        let cand = base_v + ed.cost + extra + change
+        if cand < pl.fields[k].local_dist[u] || (cand == pl.fields[k].local_dist[u] && pt.edge_id < pl.fields[k].local_link[u]) {
+            pl.fields[k].local_dist[u] = cand
+            pl.fields[k].local_link[u] = pt.edge_id
+            heap_push(mut h, HeapItem { dist: cand, node: pt.from_node })
+        }
+    }
+
+    // Intra-tile reverse Dijkstra strictly within `tid`
+    while heap_pop(mut h) is .Some(top) {
+        let v = top.node.to_u64()
+        if pl.fields[k].local_done[v] != 0u8 { continue }
+        pl.fields[k].local_done[v] = 1u8
+        let dens_v = pl.fields[k].density[v]
+        let lk = pl.nodes[v].head
+        while lk != 0u32 {
+            let edge = pl.edges[lk.to_u64()]
+            let j = edge.from.to_u64()
+            if pl.hier.node_tile[j] == tid
+                && edge.open != 0u32
+                && edge.width >= 2.0f32 * p_radius
+                && (edge.flags & (p_allow ^ U32_MAX)) == 0u32
+                && pl.fields[k].local_done[j] == 0u8
+            {
+                let extra = pe_math.f32_min(p_penalty * dens_v, p_penalty)
+                let change = if pl.fields[k].prior[j] != 0u32 && pl.fields[k].prior[j] != lk { p_threshold } else { 0.0f32 }
+                let cand = top.dist + edge.cost + extra + change
+                if cand < pl.fields[k].local_dist[j] || (cand == pl.fields[k].local_dist[j] && lk < pl.fields[k].local_link[j]) {
+                    pl.fields[k].local_dist[j] = cand
+                    pl.fields[k].local_link[j] = lk
+                    heap_push(mut h, HeapItem { dist: cand, node: edge.from })
+                }
+            }
+            lk = edge.next
+        }
+    }
+    pl.fields[k].tile_state[t] = 2u8
+    pl.fields[k].local_tiles_solved = pl.fields[k].local_tiles_solved + 1u32
+}

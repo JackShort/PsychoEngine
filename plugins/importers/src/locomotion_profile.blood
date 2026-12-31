@@ -1,0 +1,653 @@
+/// Clip timing at import, and the profile and landmarks that locomotion sampling needs.
+namespace pe_importers
+
+// ============================================================================
+// 7. Import-Time Timing (`markers` + `rootMotion`, `origin/main:model/timing.rs`)
+// ============================================================================
+
+priv struct RootExtraction {
+    node: str
+    axes: [bool; 3]
+    fps: u32
+    strip: bool
+    clips: Option<Vec<str>>
+}
+
+fn RootExtraction.parse(v: std.json.Value) -> RootExtraction fails { pe_plugin.PluginError } {
+    if v.as_str() is .Some(s) {
+        return RootExtraction { node: "${s}", axes: [true, false, true], fps: 60u32, strip: true, clips: .None }
+    }
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "rootMotion must be a node name or object", "{}")
+    }
+    let out = RootExtraction { node: "", axes: [true, false, true], fps: 60u32, strip: true, clips: .None }
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "node" {
+            let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "rootMotion.node must be a string", "{}") }
+            out.node = "${s}"
+        } else if k == "axes" {
+            let .List { items } = val else { fail pe_plugin.refused("invalid_request", "rootMotion.axes must be [bool;3]", "{}") }
+            if items.len() != 3u64 { fail pe_plugin.refused("invalid_request", "rootMotion.axes must have 3 booleans", "{}") }
+            for c in 0u64..3u64 {
+                let .Some(b) = items[c].as_bool() else { fail pe_plugin.refused("invalid_request", "rootMotion.axes must be booleans", "{}") }
+                out.axes[c] = b
+            }
+        } else if k == "fps" {
+            out.fps = loco_req_u64(val, "rootMotion.fps")?.to_u32()
+        } else if k == "strip" {
+            let .Some(b) = val.as_bool() else { fail pe_plugin.refused("invalid_request", "rootMotion.strip must be bool", "{}") }
+            out.strip = b
+        } else if k == "clips" {
+            if !(val is .Null) {
+                let .List { items } = val else { fail pe_plugin.refused("invalid_request", "rootMotion.clips must be array", "{}") }
+                let list = Vec.with_capacity<str>(items.len())
+                for ci in 0u64..items.len() {
+                    let .Some(s) = items[ci].as_str() else { fail pe_plugin.refused("invalid_request", "rootMotion.clips entries must be strings", "{}") }
+                    list.push("${s}")
+                }
+                out.clips = .Some(move list)
+            }
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown rootMotion field '${k}'", "{}")
+        }
+    }
+    out
+}
+
+/// Builds clip timing metadata (`seconds`, `markers`, optional `rootMotion` extraction & stripping)
+/// matching `origin/main:plugins/importers/src/model/timing.rs::Source::motion`.
+pub fn build_motion_tracks(
+    mut mf: art.ModelFile,
+    settings: std.json.Value,
+    correction: pe_math.Mat4,
+) -> pe_codec.SortedMap<MotionClip> fails { pe_plugin.PluginError } {
+    let tracks = pe_codec.SortedMap.new<MotionClip>()
+    for i in 0u64..mf.model.rig.clips.len() {
+        let c = mf.model.rig.clips[i]
+        let _ = tracks.insert(c.name.clone(), MotionClip.empty(c.length))
+    }
+    if settings.get_view("markers") is .Some(mv) && !(mv is .Null) {
+        let .Object { keys, values } = mv else {
+            fail pe_plugin.refused("invalid_request", "markers must map clip names to cue arrays", "{}")
+        }
+        for i in 0u64..keys.len() {
+            let label = keys[i]
+            let .Some(existing) = tracks.remove(label) else {
+                fail pe_plugin.refused("invalid_request", "unknown marker clip ${label}", "{}")
+            }
+            let .List { items } = values[i] else {
+                fail pe_plugin.refused("invalid_request", "markers.${label} must be an array", "{}")
+            }
+            let list = Vec.with_capacity<ClipMarker>(items.len())
+            for mi in 0u64..items.len() {
+                let .Object { keys: mk, values: mvals } = items[mi] else {
+                    fail pe_plugin.refused("invalid_request", "marker must be an object", "{}")
+                }
+                let mname = ""; let mtime: f32 = 0.0f32
+                let hn = false; let ht = false
+                for j in 0u64..mk.len() {
+                    if mk[j] == "name" {
+                        let .Some(s) = mvals[j].as_str() else { fail pe_plugin.refused("invalid_request", "marker name must be string", "{}") }
+                        mname = "${s}"; hn = true
+                    } else if mk[j] == "time" {
+                        mtime = loco_req_f32(mvals[j], "marker.time")?; ht = true
+                    } else {
+                        fail pe_plugin.refused("invalid_request", "unknown marker field '${mk[j]}'", "{}")
+                    }
+                }
+                if !(hn && ht) { fail pe_plugin.refused("invalid_request", "marker requires name and time", "{}") }
+                list.push(ClipMarker { name: mname, time: mtime })
+            }
+            // Stable sort by time ascending
+            for a in 0u64..list.len() {
+                for b in (a + 1u64)..list.len() {
+                    if list[b].time < list[a].time {
+                        list.swap(a, b)
+                    }
+                }
+            }
+            existing.markers = move list
+            let _ = tracks.insert(label.clone(), move existing)
+        }
+    }
+    validate_motion_map(tracks)?
+    let .Some(rm_val) = settings.get_view("rootMotion") else { return tracks }
+    if rm_val is .Null { return tracks }
+
+    let opt = RootExtraction.parse(rm_val.to_owned())?
+    if opt.fps < 1u32 || opt.fps > 120u32 || !(opt.axes[0u64] || opt.axes[1u64] || opt.axes[2u64]) {
+        fail pe_plugin.refused("invalid_request", "choose at least one root axis and fps 1..120", "{}")
+    }
+    let .Some(target) = mf.model.rig.node(opt.node) else {
+        fail pe_plugin.refused("invalid_request", "rootMotion node ${opt.node} must be unique or addressed by #index", "{}")
+    }
+    if opt.strip && mf.model.rig.nodes[target].matrix is .Some(_) {
+        fail pe_plugin.refused("invalid_request", "rootMotion stripping needs a TRS node", "{}")
+    }
+    if tracks.is_empty() {
+        fail pe_plugin.refused("invalid_request", "rootMotion needs at least one imported clip", "{}")
+    }
+    if opt.clips is .Some(subset) {
+        if subset.is_empty() {
+            fail pe_plugin.refused("invalid_request", "rootMotion.clips must select imported clip names", "{}")
+        }
+        for si in 0u64..subset.len() {
+            if !tracks.contains(subset[si]) {
+                fail pe_plugin.refused("invalid_request", "rootMotion.clips must select imported clip names", "{}")
+            }
+        }
+    }
+
+    let mask = pe_math.Vec3.new(
+        if opt.axes[0u64] { 1.0f32 } else { 0.0f32 },
+        if opt.axes[1u64] { 1.0f32 } else { 0.0f32 },
+        if opt.axes[2u64] { 1.0f32 } else { 0.0f32 },
+    )
+    let rtracks = world.RigTracks { exact: mf.stream.keys.clone(), packed: mf.stream.packed.clone() }
+    let replacements = Vec.with_capacity<Option<Vec<world.RigKey>>>(mf.model.rig.clips.len())
+    for _ in 0u64..mf.model.rig.clips.len() { replacements.push(.None) }
+    let any_rep = false
+    let total: u64 = 0u64
+    let node_parent = mf.model.rig.nodes[target].parent
+    for ci in 0u64..mf.model.rig.clips.len() {
+        let cname = mf.model.rig.clips[ci].name.clone()
+        let clen = mf.model.rig.clips[ci].length
+        if opt.clips is .Some(subset) {
+            let found = false
+            for si in 0u64..subset.len() { if subset[si] == cname { found = true; break } }
+            if !found { continue }
+        }
+        if clen <= 0.0f32 { continue }
+        let steps_f = std.f32.ceil(clen * opt.fps.to_f32())
+        let steps: u64 = if steps_f < 1.0f32 { 1u64 } else { steps_f.to_u64() }
+        total += steps + 1u64
+        if steps >= LOCO_MAX_ROOT_PER_CLIP
+            || total > LOCO_MAX_ROOT_TOTAL
+            || total * mf.model.rig.nodes.len() > 256_000_000u64
+        {
+            fail pe_plugin.refused("invalid_request", "root motion sample budget exceeded. Select fewer clips or lower rootMotion.fps", "{}")
+        }
+        let anchor = pe_math.Vec3.zero()
+        let rkeys = Vec.with_capacity<world.RigKey>(steps + 1u64)
+        let root_pts = Vec.with_capacity<[f32; 3]>(steps + 1u64)
+        for k in 0u64..(steps + 1u64) {
+            let time = (k.to_f32() / steps.to_f32()) * clen
+            let pose = mf.model.rig.pose(rtracks, .Some(ci), time, false)
+            let point = correction.transform_point3(pose.nodes[target].w_axis.truncate())
+            if k == 0u64 { anchor = point }
+            let disp = point.sub(anchor).mul(mask)
+            root_pts.push(disp.to_array())
+            if opt.strip {
+                let parent_m = match node_parent {
+                    .Some(p) => correction.mul_mat4(pose.nodes[p])
+                    .None => correction
+                }
+                if std.f32.abs(loco_mat4_determinant(parent_m)) <= 1.0e-24f32 {
+                    fail pe_plugin.refused("invalid_request", "singular rootMotion parent transform", "{}")
+                }
+                let loc = loco_mat4_inverse(parent_m).transform_point3(point.sub(disp))
+                if !loc.is_finite() {
+                    fail pe_plugin.refused("invalid_request", "invalid stripped translation", "{}")
+                }
+                rkeys.push(world.RigKey { time, value: [loc.x, loc.y, loc.z, 0.0f32] })
+            }
+        }
+        if tracks.remove(cname) is .Some(tc) {
+            tc.root = move root_pts
+            let _ = tracks.insert(cname, move tc)
+        }
+        if opt.strip {
+            replacements[ci] = .Some(move rkeys)
+            any_rep = true
+        }
+    }
+    if any_rep {
+        let prev = mf.stream.keys.clone()
+        mf.stream.keys.clear()
+        for ci in 0u64..mf.model.rig.clips.len() {
+            let has_r = replacements[ci] is .Some(_)
+            let kept = Vec.new<world.RigChannel>()
+            for chi in 0u64..mf.model.rig.clips[ci].channels.len() {
+                let ch = mf.model.rig.clips[ci].channels[chi]
+                if has_r && ch.node == target && ch.path == .Translation { continue }
+                let stride: u64 = if ch.curve == .Cubic { 3u64 } else { 1u64 }
+                let new_first = mf.stream.keys.len()
+                for k in 0u64..(ch.count * stride) { mf.stream.keys.push(prev[ch.first + k]) }
+                kept.push(world.RigChannel { node: ch.node, path: ch.path, curve: ch.curve, first: new_first, count: ch.count })
+            }
+            if std.mem.replace(mut replacements[ci], .None) is .Some(new_keys) {
+                let first_k = mf.stream.keys.len()
+                let cnt = new_keys.len()
+                for k in 0u64..cnt { mf.stream.keys.push(new_keys[k]) }
+                kept.push(world.RigChannel { node: target, path: .Translation, curve: .Linear, first: first_k, count: cnt })
+            }
+            mf.model.rig.clips[ci].channels = move kept
+        }
+        if mf.model.rig.fault(mf.stream.keys.view_of(), mf.stream.packed.view_of()) is .Some(why) {
+            fail pe_plugin.refused("invalid_request", why, "{}")
+        }
+    }
+    validate_motion_map(tracks)?
+    tracks
+}
+
+// ============================================================================
+// 8. Import-Time Locomotion Feature Sampling (`origin/main:model/locomotion.rs`)
+// ============================================================================
+
+priv struct LocoClipProfile {
+    kind: Option<LocoGait>
+    looping: Option<bool>
+    velocity: Option<[f32; 2]>
+    yaw: Option<f32>
+    path: Option<Vec<[f32; 4]>>
+    contacts: pe_codec.SortedMap<Vec<[f32; 2]>>
+    follow_joint: pe_codec.SortedMap<f32>
+}
+
+fn LocoClipProfile.default() -> LocoClipProfile {
+    LocoClipProfile {
+        kind: .None
+        looping: .None
+        velocity: .None
+        yaw: .None
+        path: .None
+        contacts: pe_codec.SortedMap.new<Vec<[f32; 2]>>()
+        follow_joint: pe_codec.SortedMap.new<f32>()
+    }
+}
+
+fn LocoClipProfile.parse(v: std.json.Value) -> LocoClipProfile fails { pe_plugin.PluginError } {
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "locomotion clip profile must be an object", "{}")
+    }
+    let out = LocoClipProfile.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "kind" {
+            if !(val is .Null) {
+                let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "invalid locomotion clip kind", "{}") }
+                let .Some(g) = LocoGait.from_str(s) else { fail pe_plugin.refused("invalid_request", "unknown locomotion kind ${s}", "{}") }
+                out.kind = .Some(g)
+            }
+        } else if k == "looping" {
+            if !(val is .Null) {
+                let .Some(b) = val.as_bool() else { fail pe_plugin.refused("invalid_request", "invalid locomotion looping", "{}") }
+                out.looping = .Some(b)
+            }
+        } else if k == "velocity" {
+            if !(val is .Null) { out.velocity = .Some(loco_req_f32_2(val, "clip.velocity")?) }
+        } else if k == "yaw" {
+            if !(val is .Null) { out.yaw = .Some(loco_req_f32(val, "clip.yaw")?) }
+        } else if k == "path" {
+            if !(val is .Null) {
+                let .List { items } = val else { fail pe_plugin.refused("invalid_request", "invalid clip path", "{}") }
+                let pts = Vec.with_capacity<[f32; 4]>(items.len())
+                for pi in 0u64..items.len() { pts.push(loco_req_f32_4(items[pi], "clip.path")?) }
+                out.path = .Some(move pts)
+            }
+        } else if k == "contacts" {
+            if !(val is .Null) {
+                let .Object { keys: ck, values: cv } = val else { fail pe_plugin.refused("invalid_request", "invalid clip contacts", "{}") }
+                for ci in 0u64..ck.len() {
+                    let .List { items } = cv[ci] else { fail pe_plugin.refused("invalid_request", "invalid contact intervals", "{}") }
+                    let spans = Vec.with_capacity<[f32; 2]>(items.len())
+                    for si in 0u64..items.len() { spans.push(loco_req_f32_2(items[si], "contacts")?) }
+                    let _ = out.contacts.insert(ck[ci].clone(), move spans)
+                }
+            }
+        } else if k == "followJoint" {
+            if !(val is .Null) {
+                let .Object { keys: fk, values: fv } = val else { fail pe_plugin.refused("invalid_request", "invalid followJoint", "{}") }
+                for fi in 0u64..fk.len() {
+                    let _ = out.follow_joint.insert(fk[fi].clone(), loco_req_f32(fv[fi], "followJoint")?)
+                }
+            }
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown locomotion clip field '${k}'", "{}")
+        }
+    }
+    out
+}
+
+priv struct LocoEndpoint {
+    node: str
+    sole: Option<f32>
+    forward: Option<[f32; 3]>
+    toe: Option<str>
+}
+
+fn LocoEndpoint.parse(v: std.json.Value) -> LocoEndpoint fails { pe_plugin.PluginError } {
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "locomotion foot endpoint must be an object", "{}")
+    }
+    let node = ""; let has_node = false
+    let sole: Option<f32> = .None
+    let forward: Option<[f32; 3]> = .None
+    let toe: Option<str> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "node" {
+            let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "foot.node must be string", "{}") }
+            node = "${s}"; has_node = true
+        } else if k == "sole" {
+            if !(val is .Null) { sole = .Some(loco_req_f32(val, "foot.sole")?) }
+        } else if k == "forward" {
+            if !(val is .Null) { forward = .Some(loco_req_f32_3(val, "foot.forward")?) }
+        } else if k == "toe" {
+            if !(val is .Null) {
+                let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "foot.toe must be string", "{}") }
+                toe = .Some("${s}")
+            }
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown locomotion foot field '${k}'", "{}")
+        }
+    }
+    if !has_node { fail pe_plugin.refused("invalid_request", "locomotion foot requires node", "{}") }
+    LocoEndpoint { node, sole, forward, toe }
+}
+
+priv struct LocoProfile {
+    fps: u32
+    pelvis: Option<str>
+    feet: Option<Vec<LocoEndpoint>>
+    features: Option<Vec<str>>
+    clips: Option<pe_codec.SortedMap<LocoClipProfile>>
+    contact_height: f32
+    contact_speed: f32
+}
+
+fn LocoProfile.default() -> LocoProfile {
+    LocoProfile {
+        fps: 24u32
+        pelvis: .None
+        feet: .None
+        features: .None
+        clips: .None
+        contact_height: 0.055f32
+        contact_speed: 0.42f32
+    }
+}
+
+fn LocoProfile.parse(v: std.json.Value) -> LocoProfile fails { pe_plugin.PluginError } {
+    let .Object { keys, values } = v else {
+        fail pe_plugin.refused("invalid_request", "locomotion settings must be bool or object", "{}")
+    }
+    let out = LocoProfile.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "fps" {
+            out.fps = loco_req_u64(val, "locomotion.fps")?.to_u32()
+        } else if k == "pelvis" {
+            if !(val is .Null) {
+                let .Some(s) = val.as_str() else { fail pe_plugin.refused("invalid_request", "locomotion.pelvis must be string", "{}") }
+                out.pelvis = .Some("${s}")
+            }
+        } else if k == "feet" {
+            if !(val is .Null) {
+                let .List { items } = val else { fail pe_plugin.refused("invalid_request", "locomotion.feet must be array", "{}") }
+                let eps = Vec.with_capacity<LocoEndpoint>(items.len())
+                for ei in 0u64..items.len() { eps.push(LocoEndpoint.parse(items[ei])?) }
+                out.feet = .Some(move eps)
+            }
+        } else if k == "features" {
+            if !(val is .Null) {
+                let .List { items } = val else { fail pe_plugin.refused("invalid_request", "locomotion.features must be array", "{}") }
+                let fs = Vec.with_capacity<str>(items.len())
+                for fi in 0u64..items.len() {
+                    let .Some(s) = items[fi].as_str() else { fail pe_plugin.refused("invalid_request", "locomotion.features must be strings", "{}") }
+                    fs.push("${s}")
+                }
+                out.features = .Some(move fs)
+            }
+        } else if k == "clips" {
+            if !(val is .Null) {
+                let .Object { keys: ck, values: cv } = val else { fail pe_plugin.refused("invalid_request", "locomotion.clips must be object", "{}") }
+                let cmap = pe_codec.SortedMap.new<LocoClipProfile>()
+                for ci in 0u64..ck.len() {
+                    let _ = cmap.insert(ck[ci].clone(), LocoClipProfile.parse(cv[ci])?)
+                }
+                out.clips = .Some(move cmap)
+            }
+        } else if k == "contactHeight" {
+            out.contact_height = loco_req_f32(val, "contactHeight")?
+        } else if k == "contactSpeed" {
+            out.contact_speed = loco_req_f32(val, "contactSpeed")?
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown locomotion field '${k}'", "{}")
+        }
+    }
+    out
+}
+
+priv fn loco_unique_node(rig: world.Rig, name: str) -> u64 fails { pe_plugin.PluginError } {
+    match rig.node(name) {
+        .Some(i) => i
+        .None => fail pe_plugin.refused("invalid_request", "locomotion needs a unique node ${name} or its #index", "{}")
+    }
+}
+
+priv fn loco_node_label(rig: world.Rig, i: u64) -> str {
+    let name = rig.nodes[i].name
+    if !name.is_empty() && rig.node(name) == .Some(i) { name.clone() } else { "#${i}" }
+}
+
+priv fn loco_anatomical(rig: world.Rig, role: str) -> Option<str> {
+    let found: Option<u64> = .None
+    for i in 0u64..rig.nodes.len() {
+        if canonical_bone_name(rig.nodes[i].name) == role {
+            if found is .Some(_) { return .None }
+            found = .Some(i)
+        }
+    }
+    match found { .Some(i) => .Some(loco_node_label(rig, i)), .None => .None }
+}
+
+priv fn loco_id_for(rig: world.Rig, role: str) -> str fails { pe_plugin.PluginError } {
+    match loco_anatomical(rig, role) {
+        .Some(s) => s
+        .None => fail pe_plugin.refused(
+            "invalid_request",
+            "no unique anatomical role ${role}. Supply settings.locomotion.pelvis and feet by node",
+            "{}",
+        )
+    }
+}
+
+priv struct LocoLandmarks {
+    rig: GaitRig
+    nodes: Vec<u64>
+}
+
+fn LocoLandmarks.resolve(
+    rig: world.Rig,
+    tracks: world.RigTracks,
+    matrix: pe_math.Mat4,
+    low: pe_math.Vec3,
+    mut config: LocoProfile,
+) -> LocoLandmarks fails { pe_plugin.PluginError } {
+    let pelvis = match config.pelvis.take() {
+        .Some(name) => name
+        .None => loco_id_for(rig, "pelvis")?
+    }
+    let hips = loco_unique_node(rig, pelvis)?
+    if rig.nodes[hips].matrix is .Some(_) {
+        fail pe_plugin.refused("invalid_request", "locomotion needs a TRS pelvis", "{}")
+    }
+    let nodes = Vec.new<u64>()
+    nodes.push(hips)
+    let pose = rig.pose(tracks, .None, 0.0f32, false)
+
+    let endpoints = match config.feet.take() {
+        .Some(v) => move v
+        .None => {
+            let eps = Vec.with_capacity<LocoEndpoint>(2u64)
+            let roles: [str; 2] = ["footl", "footr"]
+            for ri in 0u64..2u64 {
+                eps.push(LocoEndpoint { node: loco_id_for(rig, roles[ri])?, sole: .None, forward: .None, toe: .None })
+            }
+            move eps
+        }
+    }
+    if endpoints.len() < 1u64 || endpoints.len() > 4u64 {
+        fail pe_plugin.refused("invalid_request", "select one to four feet", "{}")
+    }
+    let features = match config.features.take() {
+        .Some(v) => move v
+        .None => {
+            let fs = Vec.new<str>()
+            let roles: [str; 3] = ["handl", "handr", "head"]
+            for ri in 0u64..3u64 {
+                if loco_anatomical(rig, roles[ri]) is .Some(s) { fs.push(s) }
+            }
+            move fs
+        }
+    }
+    if features.len() + endpoints.len() >= 16u64 {
+        fail pe_plugin.refused("invalid_request", "maximum 16 locomotion landmarks including pelvis and feet", "{}")
+    }
+
+    let feet = Vec.with_capacity<GaitFoot>(endpoints.len())
+    for ei in 0u64..endpoints.len() {
+        let e = endpoints[ei]
+        let ankle = loco_unique_node(rig, e.node)?
+        let .Some(joint) = rig.nodes[ankle].parent else {
+            fail pe_plugin.refused("invalid_request", "foot needs a knee parent", "{}")
+        }
+        let .Some(root) = rig.nodes[joint].parent else {
+            fail pe_plugin.refused("invalid_request", "knee needs a hip parent", "{}")
+        }
+        if rig.nodes[root].matrix is .Some(_) || rig.nodes[joint].matrix is .Some(_) || rig.nodes[ankle].matrix is .Some(_) {
+            fail pe_plugin.refused("invalid_request", "foot chain must contain TRS nodes", "{}")
+        }
+        let par = rig.nodes[root].parent
+        while par is .Some(pi) && pi != hips {
+            par = rig.nodes[pi].parent
+        }
+        if par is .None {
+            fail pe_plugin.refused("invalid_request", "${e.node} chain root must descend from the pelvis", "{}")
+        }
+        let to_foot = matrix.mul_mat4(pose.nodes[ankle])
+        if std.f32.abs(loco_mat4_determinant(to_foot)) <= 1.0e-22f32 {
+            fail pe_plugin.refused("invalid_request", "invalid ankle transform", "{}")
+        }
+        let to_local = loco_mat4_inverse(to_foot)
+        let pt_ankle = to_foot.w_axis.truncate()
+        let pt_joint = matrix.mul_mat4(pose.nodes[joint]).w_axis.truncate()
+        let pt_root = matrix.mul_mat4(pose.nodes[root]).w_axis.truncate()
+        let height = match e.sole {
+            .Some(h) => h
+            .None => pe_math.f32_max(pt_ankle.y - low.y, 0.0f32)
+        }
+        if !std.f32.is_finite(height) || height < 0.0f32 || height > 4.0f32 {
+            fail pe_plugin.refused("invalid_request", "set sole height in metres, from ankle centre to floor", "{}")
+        }
+        let toe_idx: Option<u64> = match e.toe {
+            .Some(tname) => .Some(loco_unique_node(rig, tname)?)
+            .None => {
+                let found_t: Option<u64> = .None
+                for ni in 0u64..rig.nodes.len() {
+                    if rig.nodes[ni].parent == .Some(ankle) {
+                        let ln = ascii_lower(rig.nodes[ni].name)
+                        if ln.contains("toe") || ln.contains("ball") {
+                            found_t = .Some(ni)
+                            break
+                        }
+                    }
+                }
+                found_t
+            }
+        }
+        let bend = pt_joint.sub(pt_root.lerp(pt_ankle, 0.5f32))
+        let fwd_raw: pe_math.Vec3 = match e.forward {
+            .Some(f) => pe_math.Vec3.from_array(f)
+            .None => {
+                let from_toe: Option<pe_math.Vec3> = match toe_idx {
+                    .Some(ti) => {
+                        let pt_toe = matrix.mul_mat4(pose.nodes[ti]).w_axis.truncate()
+                        let diff = pt_toe.sub(pt_ankle)
+                        loco_vec3_try_normalize(pe_math.Vec3.new(diff.x, 0.0f32, diff.z))
+                    }
+                    .None => .None
+                }
+                match from_toe {
+                    .Some(ft) => ft
+                    .None => {
+                        let bh = pe_math.Vec3.new(bend.x, 0.0f32, bend.z)
+                        if bh.length() > 0.01f32 { bh } else { pe_math.Vec3.unit_z() }
+                    }
+                }
+            }
+        }
+        let .Some(forward) = loco_vec3_try_normalize(fwd_raw) else {
+            fail pe_plugin.refused("invalid_request", "nonzero knee direction required", "{}")
+        }
+        let up = to_local.transform_vector3(pe_math.Vec3.unit_y())
+        if pt_root.distance(pt_joint) <= 0.0001f32 || pt_joint.distance(pt_ankle) <= 0.0001f32 {
+            fail pe_plugin.refused("invalid_request", "zero-length leg", "{}")
+        }
+        nodes.push(ankle)
+        feet.push(GaitFoot {
+            node: e.node.clone()
+            toe: match e.toe { .Some(ts) => .Some(ts.clone()), .None => .None }
+            root: loco_node_label(rig, root)
+            joint: loco_node_label(rig, joint)
+            sole: up.neg().scale(height).to_array()
+            up: up.normalize().to_array()
+            height
+            forward: forward.to_array()
+        })
+    }
+    for fi in 0u64..features.len() {
+        nodes.push(loco_unique_node(rig, features[fi])?)
+    }
+    // Check all landmark node indices are distinct
+    for a in 0u64..nodes.len() {
+        for b in (a + 1u64)..nodes.len() {
+            if nodes[a] == nodes[b] {
+                fail pe_plugin.refused("invalid_request", "locomotion landmarks must be distinct", "{}")
+            }
+        }
+    }
+    LocoLandmarks {
+        rig: GaitRig { pelvis, feet: move feet, features: move features }
+        nodes: move nodes
+    }
+}
+
+fn LocoLandmarks.sample(
+    lm: LocoLandmarks,
+    rig: world.Rig,
+    tracks: world.RigTracks,
+    matrix: pe_math.Mat4,
+    clip_idx: u64,
+    n: u64,
+) -> Vec<Vec<pe_math.Vec3>> fails { pe_plugin.PluginError } {
+    let c = rig.clips[clip_idx]
+    let points = Vec.with_capacity<Vec<pe_math.Vec3>>(n + 1u64)
+    for frame in 0u64..(n + 1u64) {
+        let t = c.length * frame.to_f32() / n.to_f32()
+        let pose = rig.pose(tracks, .Some(clip_idx), t, false)
+        let row = Vec.with_capacity<pe_math.Vec3>(lm.nodes.len())
+        for j in 0u64..lm.nodes.len() {
+            let offset = if j > 0u64 && j <= lm.rig.feet.len() {
+                pe_math.Vec3.from_array(lm.rig.feet[j - 1u64].sole)
+            } else {
+                pe_math.Vec3.zero()
+            }
+            let p = matrix.mul_mat4(pose.nodes[lm.nodes[j]]).transform_point3(offset)
+            let mx = pe_math.f32_max(std.f32.abs(p.x), pe_math.f32_max(std.f32.abs(p.y), std.f32.abs(p.z)))
+            if !p.is_finite() || mx >= 32.767f32 {
+                fail pe_plugin.refused(
+                    "invalid_request",
+                    "${c.name} landmarks must fit +-32.76 m. Fit the character and strip root displacement first",
+                    "{}",
+                )
+            }
+            row.push(p)
+        }
+        points.push(move row)
+    }
+    points
+}

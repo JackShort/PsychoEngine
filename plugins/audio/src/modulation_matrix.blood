@@ -1,0 +1,663 @@
+/// Adds buses, mixes and generators to the modulation matrix, and evaluates it.
+namespace pe_audio
+
+/// Registers (or updates) a `ControlBus` in the matrix and returns its dense index.
+@deterministic
+pub fn ModulationMatrix.add_bus(mut m: ModulationMatrix, bus: ControlBus) -> u32 {
+    let existing = m.find_bus_idx(bus.name)
+    let bd = BusData {
+        unit: bus.unit, min_value: bus.min_value, max_value: bus.max_value,
+        default_value: bus.default_value, base_value: bus.base_value,
+        attack_ms: bus.attack_ms, release_ms: bus.release_ms,
+        raw_value: bus.raw_value, current_value: bus.current_value,
+        normalized_value: bus.normalized_value,
+    }
+    if existing != MOD_INVALID_BUS {
+        m.bus_data[existing.to_u64()] = move bd
+        m.any_slew_pending = true
+        return existing
+    }
+    let idx = m.bus_data.len().to_u32()
+    m.bus_names.push(bus.name.clone())
+    m.bus_data.push(move bd)
+    m.rebind_bus_indices()
+    idx
+}
+
+/// Updates a bus's live base value without reallocating.
+@deterministic
+pub fn ModulationMatrix.set_bus_base(mut m: ModulationMatrix, name: str, value: f32) -> bool {
+    if !std.f32.is_finite(value) { return false }
+    let idx = m.find_bus_idx(name)
+    if idx == MOD_INVALID_BUS { return false }
+    let i = idx.to_u64()
+    m.bus_data[i].base_value = pe_math.f32_clamp(value, m.bus_data[i].min_value, m.bus_data[i].max_value)
+    m.any_slew_pending = true
+    true
+}
+
+/// Registers (or replaces by name) a layered `ControlBusMix` in the matrix.
+@deterministic
+pub fn ModulationMatrix.add_mix(mut m: ModulationMatrix, move mix: ControlBusMix) -> u32 {
+    let fi = if std.f32.is_finite(mix.fade_in_s) { pe_math.f32_max(mix.fade_in_s, 0.0f32) } else { 0.0f32 }
+    let fo = if std.f32.is_finite(mix.fade_out_s) { pe_math.f32_max(mix.fade_out_s, 0.0f32) } else { 0.0f32 }
+    let dur = if std.f32.is_finite(mix.duration_s) { pe_math.f32_max(mix.duration_s, 0.0f32) } else { 0.0f32 }
+    let init_pos = if mix.active && fi <= 0.0f32 { 1.0f32 } else { 0.0f32 }
+    let existing = m.find_mix_idx(mix.name)
+    if existing != MOD_INVALID_BUS {
+        let ei = existing.to_u64()
+        let old_start = m.mix_data[ei].stage_start.to_u64()
+        let old_count = m.mix_data[ei].stage_count.to_u64()
+        let new_count = mix.stages.len()
+        let stage_start: u32 = if new_count == old_count {
+            for i in 0u64..new_count {
+                let st = mix.stages[i]
+                let bidx = m.find_bus_idx(st.bus_name)
+                let dst = old_start + i
+                m.stage_bus_names[dst] = st.bus_name.clone()
+                m.stage_data[dst] = MixStageData {
+                    bus_index: bidx,
+                    target_value: if std.f32.is_finite(st.target_value) { st.target_value } else { 0.0f32 },
+                    mode: st.mode,
+                    bypass: st.bypass,
+                }
+            }
+            old_start.to_u32()
+        } else {
+            if old_count > 0u64 {
+                let old_end = old_start + old_count
+                let total = m.stage_data.len()
+                if old_end <= total {
+                    let tail_len = total - old_end
+                    for k in 0u64..tail_len {
+                        m.stage_bus_names.swap(old_start + k, old_end + k)
+                        m.stage_data.swap(old_start + k, old_end + k)
+                    }
+                    for _ in 0u64..old_count {
+                        let _ = m.stage_bus_names.pop() catch { _ => break }
+                        let _ = m.stage_data.pop() catch { _ => break }
+                    }
+                    for j in 0u64..m.mix_data.len() {
+                        if j != ei && m.mix_data[j].stage_start.to_u64() >= old_end {
+                            m.mix_data[j].stage_start = (m.mix_data[j].stage_start.to_u64() - old_count).to_u32()
+                        }
+                    }
+                }
+            }
+            let ns = m.stage_data.len().to_u32()
+            for i in 0u64..new_count {
+                let st = mix.stages[i]
+                let bidx = m.find_bus_idx(st.bus_name)
+                m.stage_bus_names.push(st.bus_name.clone())
+                m.stage_data.push(MixStageData {
+                    bus_index: bidx,
+                    target_value: if std.f32.is_finite(st.target_value) { st.target_value } else { 0.0f32 },
+                    mode: st.mode,
+                    bypass: st.bypass,
+                })
+            }
+            ns
+        }
+        m.mix_data[ei] = MixData {
+            priority: mix.priority,
+            fade_in_s: fi,
+            fade_out_s: fo,
+            curve: mix.curve,
+            duration_s: dur,
+            active_elapsed_s: 0.0f32,
+            active: mix.active,
+            linear_pos: init_pos,
+            weight: eval_mix_curve(mix.curve, init_pos),
+            stage_start,
+            stage_count: new_count.to_u32(),
+        }
+        m.any_slew_pending = true
+        m.rebuild_mix_order()
+        m.refresh_liveness()
+        return existing
+    }
+
+    let stage_start = m.stage_data.len().to_u32()
+    let stage_count = mix.stages.len().to_u32()
+    for i in 0u64..mix.stages.len() {
+        let st = mix.stages[i]
+        let bidx = m.find_bus_idx(st.bus_name)
+        m.stage_bus_names.push(st.bus_name.clone())
+        m.stage_data.push(MixStageData {
+            bus_index: bidx,
+            target_value: if std.f32.is_finite(st.target_value) { st.target_value } else { 0.0f32 },
+            mode: st.mode,
+            bypass: st.bypass,
+        })
+    }
+    let idx = m.mix_data.len().to_u32()
+    m.mix_names.push(mix.name.clone())
+    m.mix_data.push(MixData {
+        priority: mix.priority,
+        fade_in_s: fi,
+        fade_out_s: fo,
+        curve: mix.curve,
+        duration_s: dur,
+        active_elapsed_s: 0.0f32,
+        active: mix.active,
+        linear_pos: init_pos,
+        weight: eval_mix_curve(mix.curve, init_pos),
+        stage_start,
+        stage_count,
+    })
+    m.rebuild_mix_order()
+    m.refresh_liveness()
+    idx
+}
+
+/// Registers a `ModulationGenerator` (`Lfo` or `EnvelopeFollower`).
+@deterministic
+pub fn ModulationMatrix.add_generator(mut m: ModulationMatrix, move gen: ModulationGenerator) {
+    match move gen {
+        .Lfo { name, target_bus, shape, freq_hz, phase, amplitude, offset, bipolar, mode, seed, enabled } => {
+            let bidx = m.find_bus_idx(target_bus)
+            let rng = if seed == 0u32 { 0x51a7_2026u32 } else { seed }
+            let held = mod_rng_unit_f32(mut rng)
+            let held_v = if bipolar { held * 2.0f32 - 1.0f32 } else { held }
+            let f_san = if std.f32.is_finite(freq_hz) { pe_math.f32_max(freq_hz, 0.0f32) } else { 0.0f32 }
+            let ph_san = if std.f64.is_finite(phase) { phase - std.f64.floor(phase) } else { 0.0 }
+            let amp_san = if std.f32.is_finite(amplitude) { amplitude } else { 0.0f32 }
+            let off_san = if std.f32.is_finite(offset) { offset } else { 0.0f32 }
+            m.lfo_names.push(move name)
+            m.lfo_bus_names.push(move target_bus)
+            m.lfo_data.push(LfoGenData {
+                bus_index: bidx, shape, freq_hz: f_san, phase: ph_san,
+                amplitude: amp_san, offset: off_san, bipolar, mode,
+                rng_state: rng, held_value: held_v, last_output: 0.0f32, enabled,
+            })
+        }
+        .EnvelopeFollower {
+            name, sidechain_name, target_bus, detect_mode, attack_ms, release_ms,
+            threshold, knee_range, output_at_zero, output_at_full, mode, enabled,
+        } => {
+            let bidx = m.find_bus_idx(target_bus)
+            let atk = if std.f32.is_finite(attack_ms) { pe_math.f32_max(attack_ms, 0.0f32) } else { 0.0f32 }
+            let rel = if std.f32.is_finite(release_ms) { pe_math.f32_max(release_ms, 0.0f32) } else { 0.0f32 }
+            let thr = if std.f32.is_finite(threshold) { pe_math.f32_max(threshold, 0.0f32) } else { 0.0f32 }
+            let kr = if std.f32.is_finite(knee_range) { pe_math.f32_max(knee_range, 1.0e-4f32) } else { 1.0e-4f32 }
+            let oz = if std.f32.is_finite(output_at_zero) { output_at_zero } else { 1.0f32 }
+            let of = if std.f32.is_finite(output_at_full) { output_at_full } else { 1.0f32 }
+            m.follower_names.push(move name)
+            m.follower_sidechains.push(move sidechain_name)
+            m.follower_bus_names.push(move target_bus)
+            m.follower_data.push(FollowerGenData {
+                bus_index: bidx, detect_mode, attack_ms: atk, release_ms: rel,
+                threshold: thr, knee_range: kr,
+                output_at_zero: oz, output_at_full: of, mode,
+                pending_rms: 0.0f32, pending_peak: 0.0f32,
+                pending_sum_sq: 0.0, pending_samples: 0u64, has_pending: false,
+                envelope: 0.0f32, last_output: oz, enabled,
+            })
+        }
+    }
+    m.refresh_liveness()
+}
+
+/// Activates a named `ControlBusMix` (0 heap allocations).
+@deterministic
+pub fn ModulationMatrix.activate_mix(mut m: ModulationMatrix, name: str) -> bool {
+    for i in 0u64..m.mix_names.len() {
+        if m.mix_names[i] == name {
+            m.mix_data[i].active = true
+            m.mix_data[i].active_elapsed_s = 0.0f32
+            if m.mix_data[i].fade_in_s <= 0.0f32 {
+                m.mix_data[i].linear_pos = 1.0f32
+                m.mix_data[i].weight = 1.0f32
+            }
+            m.any_mix_live = true
+            m.any_slew_pending = true
+            return true
+        }
+    }
+    false
+}
+
+/// Deactivates a named `ControlBusMix` so it fades out smoothly (0 heap allocations).
+@deterministic
+pub fn ModulationMatrix.deactivate_mix(mut m: ModulationMatrix, name: str) -> bool {
+    for i in 0u64..m.mix_names.len() {
+        if m.mix_names[i] == name {
+            m.mix_data[i].active = false
+            if m.mix_data[i].fade_out_s <= 0.0f32 {
+                m.mix_data[i].linear_pos = 0.0f32
+                m.mix_data[i].weight = 0.0f32
+            }
+            m.any_slew_pending = true
+            m.refresh_liveness()
+            return true
+        }
+    }
+    false
+}
+
+/// Queries the current fade weight `[0..1]` of a named mix (0 allocs).
+@deterministic
+pub fn ModulationMatrix.mix_weight(m: ModulationMatrix, name: str) -> Option<f32> {
+    for i in 0u64..m.mix_names.len() {
+        if m.mix_names[i] == name { return .Some(m.mix_data[i].weight) }
+    }
+    .None
+}
+
+@deterministic
+priv fn ModulationMatrix.accumulate_sidechain(
+    mut m: ModulationMatrix,
+    sidechain_name: str,
+    sum_sq: f64,
+    valid_count: u64,
+    peak: f32,
+) {
+    if valid_count == 0u64 { return }
+    let wildcard = sidechain_name.is_empty()
+    for i in 0u64..m.follower_sidechains.len() {
+        if m.follower_data[i].enabled && (wildcard || m.follower_sidechains[i] == sidechain_name) {
+            let next_sq = m.follower_data[i].pending_sum_sq + sum_sq
+            let next_cnt = sat_add_u64(m.follower_data[i].pending_samples, valid_count)
+            if std.f64.is_finite(next_sq) {
+                m.follower_data[i].pending_sum_sq = next_sq
+                m.follower_data[i].pending_samples = next_cnt
+            }
+            if peak > m.follower_data[i].pending_peak {
+                m.follower_data[i].pending_peak = peak
+            }
+            let rms = if m.follower_data[i].pending_samples > 0u64 {
+                std.f64.sqrt(m.follower_data[i].pending_sum_sq / m.follower_data[i].pending_samples.to_f64()).to_f32()
+            } else {
+                0.0f32
+            }
+            m.follower_data[i].pending_rms = if std.f32.is_finite(rms) { rms } else { 0.0f32 }
+            m.follower_data[i].has_pending = true
+        }
+    }
+}
+
+/// Feeds a mono PCM sidechain signal block into all `EnvelopeFollower` generators bound
+/// to `sidechain_name` (or ALL enabled followers when `sidechain_name` is empty).
+/// Strictly O(1) when no active followers exist, and **0 heap allocations**.
+/// Non-finite samples (`NaN`/`Inf`) are filtered out, and RMS sum-of-squares/sample-count
+/// + peak max accumulate across multiple blocks fed between `evaluate()` ticks.
+@deterministic
+pub fn ModulationMatrix.feed_sidechain_pcm(mut m: ModulationMatrix, sidechain_name: str, samples: [f32]) {
+    if !m.any_follower_live || samples.is_empty() { return }
+    let sum_sq: f64 = 0.0
+    let valid_count: u64 = 0u64
+    let peak: f32 = 0.0f32
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if !std.f32.is_finite(s) { continue }
+        let a = std.f32.abs(s)
+        if a > peak { peak = a }
+        let sd = s.to_f64()
+        sum_sq = sum_sq + sd * sd
+        valid_count += 1u64
+    }
+    m.accumulate_sidechain(sidechain_name, sum_sq, valid_count, peak)
+}
+
+/// Feeds deinterleaved stereo PCM mixdown (`0.5 * (left + right)`) directly into active
+/// sidechain `EnvelopeFollower` generators matching `sidechain_name` (or ALL enabled
+/// followers when `sidechain_name` is empty). Strictly O(1) when dormant, **0 heap allocations**.
+@deterministic
+pub fn ModulationMatrix.feed_sidechain_stereo(
+    mut m: ModulationMatrix,
+    sidechain_name: str,
+    left: [f32],
+    right: [f32],
+) {
+    if !m.any_follower_live { return }
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    if n == 0u64 { return }
+    let sum_sq: f64 = 0.0
+    let valid_count: u64 = 0u64
+    let peak: f32 = 0.0f32
+    for i in 0u64..n {
+        let l = left[i]
+        let r = right[i]
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) { continue }
+        let s = (l + r) * 0.5f32
+        let a = std.f32.abs(s)
+        if a > peak { peak = a }
+        let sd = s.to_f64()
+        sum_sq = sum_sq + sd * sd
+        valid_count += 1u64
+    }
+    m.accumulate_sidechain(sidechain_name, sum_sq, valid_count, peak)
+}
+
+@deterministic @inline
+priv fn bus_data_to_gain_mult(b: BusData) -> f32 {
+    if !std.f32.is_finite(b.current_value) { return 1.0f32 }
+    match b.unit {
+        .Normalized | .Linear => pe_math.f32_max(b.current_value, 0.0f32)
+        .Decibels => {
+            if b.current_value <= -120.0f32 {
+                0.0f32
+            } else {
+                pe_math.libm_pow(10.0, b.current_value.to_f64() / 20.0).to_f32()
+            }
+        }
+        .Hertz => 1.0f32
+    }
+}
+
+/// Resolves the effective linear gain multiplier for `bus_name` from `"master"` and matching
+/// bus tags (`"music"`, `"sfx"`/`"effects"`, `"ambient"`, `"voice"`/`"dialogue"`, `"ui"`,
+/// or any exact custom control bus name). Strictly 0 heap allocations.
+@deterministic
+pub fn ModulationMatrix.bus_gain_multiplier(m: ModulationMatrix, bus_name: str) -> f32 {
+    if m.bus_data.is_empty() { return 1.0f32 }
+    let mult: f32 = 1.0f32
+    let master_idx = m.find_bus_idx("master")
+    if master_idx != MOD_INVALID_BUS {
+        mult = mult * bus_data_to_gain_mult(m.bus_data[master_idx.to_u64()])
+    }
+    if bus_name != "master" && !bus_name.is_empty() {
+        let idx = m.find_bus_idx(bus_name)
+        if idx == MOD_INVALID_BUS {
+            if bus_name == "effects" {
+                idx = m.find_bus_idx("sfx")
+            } else if bus_name == "sfx" {
+                idx = m.find_bus_idx("effects")
+            } else if bus_name == "dialogue" {
+                idx = m.find_bus_idx("voice")
+            } else if bus_name == "voice" {
+                idx = m.find_bus_idx("dialogue")
+            }
+        }
+        if idx != MOD_INVALID_BUS {
+            mult = mult * bus_data_to_gain_mult(m.bus_data[idx.to_u64()])
+        }
+    }
+    pe_math.f32_clamp(if std.f32.is_finite(mult) { mult } else { 1.0f32 }, 0.0f32, 4.0f32)
+}
+
+/// Feeds a scalar sidechain level directly (e.g. from pre-computed meter RMS/peak, 0 allocs).
+@deterministic
+pub fn ModulationMatrix.set_sidechain_level(mut m: ModulationMatrix, sidechain_name: str, level: f32) {
+    let lv = pe_math.f32_max(if std.f32.is_finite(level) { level } else { 0.0f32 }, 0.0f32)
+    let lvd = lv.to_f64()
+    for i in 0u64..m.follower_sidechains.len() {
+        if m.follower_data[i].enabled && m.follower_sidechains[i] == sidechain_name {
+            m.follower_data[i].pending_rms = lv
+            m.follower_data[i].pending_peak = lv
+            m.follower_data[i].pending_sum_sq = lvd * lvd
+            m.follower_data[i].pending_samples = 1u64
+            m.follower_data[i].has_pending = true
+        }
+    }
+}
+
+/// Reads the current smoothed value of a named `ControlBus` (0 allocs).
+@deterministic
+pub fn ModulationMatrix.bus_value(m: ModulationMatrix, name: str) -> Option<f32> {
+    let idx = m.find_bus_idx(name)
+    if idx == MOD_INVALID_BUS { return .None }
+    .Some(m.bus_data[idx.to_u64()].current_value)
+}
+
+/// Reads the current normalized `[0..1]` value of a named `ControlBus` (0 allocs).
+@deterministic
+pub fn ModulationMatrix.bus_normalized(m: ModulationMatrix, name: str) -> Option<f32> {
+    let idx = m.find_bus_idx(name)
+    if idx == MOD_INVALID_BUS { return .None }
+    .Some(m.bus_data[idx.to_u64()].normalized_value)
+}
+
+/// Reads the current envelope level of a named `EnvelopeFollower` generator (0 allocs).
+@deterministic
+pub fn ModulationMatrix.follower_envelope(m: ModulationMatrix, name: str) -> Option<f32> {
+    for i in 0u64..m.follower_names.len() {
+        if m.follower_names[i] == name { return .Some(m.follower_data[i].envelope) }
+    }
+    .None
+}
+
+// ============================================================================
+// Pure Deterministic Evaluation Math (Strictly 0 Heap Allocations)
+// ============================================================================
+
+@deterministic @overflow(wrap) @inline
+priv fn mod_rng_unit_f32(mut state: u32) -> f32 {
+    let x = state
+    if x == 0u32 { x = 0x51a7_2026u32 }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    state = x
+    (x >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+}
+
+@deterministic @inline
+priv fn eval_mix_curve(curve: MixFadeCurve, t_in: f32) -> f32 {
+    let t = pe_math.f32_clamp(t_in, 0.0f32, 1.0f32)
+    match curve {
+        .Linear => t
+        .SmoothStep => t * t * (3.0f32 - 2.0f32 * t)
+        .Exponential => t * t
+        .EqualPower => {
+            let (sv, _) = pe_math.libm_sin_cos(t.to_f64() * (pe_math.PI_F64 * 0.5))
+            sv.to_f32()
+        }
+    }
+}
+
+@deterministic @inline
+priv fn slew_coeff(dt_s: f64, tau_ms: f32) -> f64 {
+    if tau_ms <= 0.0f32 { return 1.0 }
+    let tau_s = tau_ms.to_f64() * 0.001
+    1.0 - pe_math.libm_exp(-dt_s / tau_s)
+}
+
+@deterministic @inline
+priv fn apply_combine(cur: f32, target: f32, weight: f32, mode: ModCombineMode) -> f32 {
+    match mode {
+        .Additive => cur + target * weight
+        .Multiplicative => {
+            let factor = 1.0f32 + (target - 1.0f32) * weight
+            cur * factor
+        }
+        .Override => cur + (target - cur) * weight
+    }
+}
+
+/// Evaluates all active mixes, LFOs, and sidechain envelope followers into smoothed bus
+/// values for one simulation step `dt_s`. **Strictly O(1) when dormant, 0 allocs always.**
+@deterministic
+pub fn ModulationMatrix.evaluate(mut m: ModulationMatrix, dt_s: f32) {
+    if m.is_dormant() { return }
+    let dt = pe_math.f64_max(if std.f32.is_finite(dt_s) { dt_s.to_f64() } else { 0.0 }, 0.0)
+    let dt_f32 = dt.to_f32()
+    m.tick_count += 1u64
+
+    // 1. Reset bus raw accumulators to base values
+    let nb = m.bus_data.len()
+    for i in 0u64..nb {
+        m.bus_data[i].raw_value = m.bus_data[i].base_value
+    }
+
+    // 2. Step mix fade envelopes & apply stages in canonical (priority ascending, name ascending) order
+    let any_mix = false
+    for oi in 0u64..m.sorted_mix_order.len() {
+        let mi = m.sorted_mix_order[oi].to_u64()
+        if m.mix_data[mi].active {
+            if m.mix_data[mi].duration_s > 0.0f32 {
+                m.mix_data[mi].active_elapsed_s = m.mix_data[mi].active_elapsed_s + dt_f32
+                if m.mix_data[mi].active_elapsed_s >= m.mix_data[mi].duration_s {
+                    m.mix_data[mi].active = false
+                }
+            }
+        }
+        if m.mix_data[mi].active {
+            let fi = m.mix_data[mi].fade_in_s
+            if fi <= 0.0f32 {
+                m.mix_data[mi].linear_pos = 1.0f32
+            } else {
+                m.mix_data[mi].linear_pos = pe_math.f32_clamp(m.mix_data[mi].linear_pos + dt_f32 / fi, 0.0f32, 1.0f32)
+            }
+        } else if m.mix_data[mi].linear_pos > 0.0f32 {
+            let fo = m.mix_data[mi].fade_out_s
+            if fo <= 0.0f32 {
+                m.mix_data[mi].linear_pos = 0.0f32
+            } else {
+                m.mix_data[mi].linear_pos = pe_math.f32_clamp(m.mix_data[mi].linear_pos - dt_f32 / fo, 0.0f32, 1.0f32)
+            }
+        }
+        let w = eval_mix_curve(m.mix_data[mi].curve, m.mix_data[mi].linear_pos)
+        m.mix_data[mi].weight = w
+        if m.mix_data[mi].active || m.mix_data[mi].linear_pos > 0.0f32 {
+            any_mix = true
+        }
+        if w > 0.0f32 {
+            let s0 = m.mix_data[mi].stage_start.to_u64()
+            let s1 = s0 + m.mix_data[mi].stage_count.to_u64()
+            if s0 <= m.stage_data.len() && s1 <= m.stage_data.len() {
+                for si in s0..s1 {
+                    if !m.stage_data[si].bypass {
+                        let bidx = m.stage_data[si].bus_index
+                        if bidx != MOD_INVALID_BUS && bidx.to_u64() < nb {
+                            let bi = bidx.to_u64()
+                            m.bus_data[bi].raw_value = apply_combine(
+                                m.bus_data[bi].raw_value,
+                                m.stage_data[si].target_value,
+                                w,
+                                m.stage_data[si].mode,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Evaluate enabled LFO generators
+    let any_gen = false
+    for li in 0u64..m.lfo_data.len() {
+        if !m.lfo_data[li].enabled { continue }
+        any_gen = true
+        let p = m.lfo_data[li].phase
+        let next_p = p + m.lfo_data[li].freq_hz.to_f64() * dt
+        let wrapped = next_p >= 1.0
+        let p_wrapped = next_p - std.f64.floor(next_p)
+        if wrapped && m.lfo_data[li].shape is .RandomHold {
+            let st = m.lfo_data[li].rng_state
+            let u = mod_rng_unit_f32(mut st)
+            m.lfo_data[li].rng_state = st
+            m.lfo_data[li].held_value = if m.lfo_data[li].bipolar { u * 2.0f32 - 1.0f32 } else { u }
+        }
+        let raw_wave: f32 = match m.lfo_data[li].shape {
+            .Sine => {
+                let (sv, _) = pe_math.libm_sin_cos(pe_math.TAU_F64 * p)
+                if m.lfo_data[li].bipolar { sv.to_f32() } else { (sv * 0.5 + 0.5).to_f32() }
+            }
+            .Triangle => {
+                let tri = (1.0 - 4.0 * std.f64.abs(p - 0.5)).to_f32()
+                if m.lfo_data[li].bipolar { tri } else { tri * 0.5f32 + 0.5f32 }
+            }
+            .Square => {
+                if p < 0.5 { 1.0f32 } else if m.lfo_data[li].bipolar { -1.0f32 } else { 0.0f32 }
+            }
+            .RandomHold => m.lfo_data[li].held_value
+        }
+        m.lfo_data[li].phase = p_wrapped
+        let out_val = m.lfo_data[li].offset + raw_wave * m.lfo_data[li].amplitude
+        m.lfo_data[li].last_output = out_val
+        let bidx = m.lfo_data[li].bus_index
+        if bidx != MOD_INVALID_BUS && bidx.to_u64() < nb {
+            let bi = bidx.to_u64()
+            m.bus_data[bi].raw_value = apply_combine(m.bus_data[bi].raw_value, out_val, 1.0f32, m.lfo_data[li].mode)
+        }
+    }
+
+    // 4. Evaluate enabled Sidechain EnvelopeFollower generators (automatic dialogue ducking, etc.)
+    for fi in 0u64..m.follower_data.len() {
+        if !m.follower_data[fi].enabled { continue }
+        any_gen = true
+        let target_in: f32 = if m.follower_data[fi].has_pending {
+            match m.follower_data[fi].detect_mode {
+                .Rms => {
+                    if m.follower_data[fi].pending_samples > 0u64 {
+                        let r = std.f64.sqrt(m.follower_data[fi].pending_sum_sq / m.follower_data[fi].pending_samples.to_f64()).to_f32()
+                        if std.f32.is_finite(r) && r > 0.0f32 { r } else { 0.0f32 }
+                    } else if std.f32.is_finite(m.follower_data[fi].pending_rms) && m.follower_data[fi].pending_rms > 0.0f32 {
+                        m.follower_data[fi].pending_rms
+                    } else {
+                        0.0f32
+                    }
+                }
+                .Peak => {
+                    if std.f32.is_finite(m.follower_data[fi].pending_peak) && m.follower_data[fi].pending_peak > 0.0f32 {
+                        m.follower_data[fi].pending_peak
+                    } else {
+                        0.0f32
+                    }
+                }
+            }
+        } else {
+            0.0f32
+        }
+        m.follower_data[fi].pending_rms = 0.0f32
+        m.follower_data[fi].pending_peak = 0.0f32
+        m.follower_data[fi].pending_sum_sq = 0.0
+        m.follower_data[fi].pending_samples = 0u64
+        m.follower_data[fi].has_pending = false
+
+        let raw_prev_env = m.follower_data[fi].envelope.to_f64()
+        let prev_env = if std.f64.is_finite(raw_prev_env) && raw_prev_env >= 0.0 { raw_prev_env } else { 0.0 }
+        let tgt = target_in.to_f64()
+        let alpha = if tgt > prev_env {
+            slew_coeff(dt, m.follower_data[fi].attack_ms)
+        } else {
+            slew_coeff(dt, m.follower_data[fi].release_ms)
+        }
+        let next_env = (prev_env + (tgt - prev_env) * alpha).to_f32()
+        m.follower_data[fi].envelope = if !std.f32.is_finite(next_env) || next_env < 1.0e-7f32 { 0.0f32 } else { next_env }
+
+        let above = pe_math.f32_max(m.follower_data[fi].envelope - m.follower_data[fi].threshold, 0.0f32)
+        let kr = pe_math.f32_max(m.follower_data[fi].knee_range, 1.0e-4f32)
+        let norm = pe_math.f32_clamp(above / kr, 0.0f32, 1.0f32)
+        let out_val = m.follower_data[fi].output_at_zero + (m.follower_data[fi].output_at_full - m.follower_data[fi].output_at_zero) * norm
+        m.follower_data[fi].last_output = out_val
+        let bidx = m.follower_data[fi].bus_index
+        if bidx != MOD_INVALID_BUS && bidx.to_u64() < nb {
+            let bi = bidx.to_u64()
+            m.bus_data[bi].raw_value = apply_combine(m.bus_data[bi].raw_value, out_val, 1.0f32, m.follower_data[fi].mode)
+        }
+    }
+
+    // 5. Clamp raw targets and apply asymmetric attack/release slew-rate smoothing per bus
+    let any_slew = false
+    for i in 0u64..nb {
+        let lo = m.bus_data[i].min_value
+        let hi = m.bus_data[i].max_value
+        let raw_v = m.bus_data[i].raw_value
+        let target = pe_math.f32_clamp(if std.f32.is_finite(raw_v) { raw_v } else { m.bus_data[i].default_value }, lo, hi)
+        m.bus_data[i].raw_value = target
+        let cur = if std.f32.is_finite(m.bus_data[i].current_value) { m.bus_data[i].current_value } else { target }
+        let diff = target - cur
+        let tol = pe_math.f32_max(1.0e-6f32, std.f32.abs(target) * 1.0e-5f32)
+        let next_v = if std.f32.abs(diff) <= tol {
+            target
+        } else {
+            let tau_ms = if diff > 0.0f32 { m.bus_data[i].attack_ms } else { m.bus_data[i].release_ms }
+            let c = slew_coeff(dt, tau_ms).to_f32()
+            let v = pe_math.f32_clamp(cur + diff * c, lo, hi)
+            if std.f32.abs(target - v) <= tol || (dt > 0.0 && v == cur) {
+                target
+            } else {
+                any_slew = true
+                v
+            }
+        }
+        m.bus_data[i].current_value = next_v
+        m.bus_data[i].normalized_value = mod_norm_of(next_v, lo, hi)
+    }
+
+    m.any_mix_live = any_mix
+    m.any_gen_live = any_gen
+    m.any_slew_pending = any_slew
+}

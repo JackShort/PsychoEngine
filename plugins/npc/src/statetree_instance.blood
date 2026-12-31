@@ -1,0 +1,353 @@
+/// The blackboard, the intents and the running state of a tree.
+namespace pe_npc
+
+// ============================================================================
+// Runtime Blackboard, Intents, Instance & Step Output
+// ============================================================================
+
+pub struct TreeBlackboard {
+    pub nums: pe_codec.SortedMap<f64>
+    pub bools: pe_codec.SortedMap<bool>
+    pub strs: pe_codec.SortedMap<str>
+    pub tags: Vec<str>
+}
+
+pub fn TreeBlackboard.new() -> TreeBlackboard {
+    TreeBlackboard {
+        nums: pe_codec.SortedMap.new<f64>()
+        bools: pe_codec.SortedMap.new<bool>()
+        strs: pe_codec.SortedMap.new<str>()
+        tags: Vec.new<str>()
+    }
+}
+
+pub fn TreeBlackboard.clone_bb(b: TreeBlackboard) -> TreeBlackboard {
+    let nk = Vec.with_capacity<str>(b.nums.len())
+    let nv = Vec.with_capacity<f64>(b.nums.len())
+    for i in 0u64..b.nums.len() {
+        if b.nums.key_at(i) is .Some(k) && b.nums.val_at_view(i) is .Some(v) {
+            nk.push(k.to_owned()); let x: f64 = v; nv.push(x)
+        }
+    }
+    let bk = Vec.with_capacity<str>(b.bools.len())
+    let bv = Vec.with_capacity<bool>(b.bools.len())
+    for i in 0u64..b.bools.len() {
+        if b.bools.key_at(i) is .Some(k) && b.bools.val_at_view(i) is .Some(v) {
+            bk.push(k.to_owned()); let x: bool = v; bv.push(x)
+        }
+    }
+    let sk = Vec.with_capacity<str>(b.strs.len())
+    let sv = Vec.with_capacity<str>(b.strs.len())
+    for i in 0u64..b.strs.len() {
+        if b.strs.key_at(i) is .Some(k) && b.strs.val_at_view(i) is .Some(v) {
+            sk.push(k.to_owned()); sv.push(v.to_owned())
+        }
+    }
+    TreeBlackboard {
+        nums: pe_codec.SortedMap.from_sorted<f64>(move nk, move nv)
+        bools: pe_codec.SortedMap.from_sorted<bool>(move bk, move bv)
+        strs: pe_codec.SortedMap.from_sorted<str>(move sk, move sv)
+        tags: clone_str_vec(b.tags.view_of())
+    }
+}
+
+pub fn TreeBlackboard.set_num(mut b: TreeBlackboard, key: str, value: f64) {
+    let _ = b.nums.insert(key.clone(), zero_f64(value))
+}
+
+pub fn TreeBlackboard.set_bool(mut b: TreeBlackboard, key: str, value: bool) {
+    let _ = b.bools.insert(key.clone(), value)
+}
+
+pub fn TreeBlackboard.set_str(mut b: TreeBlackboard, key: str, value: str) {
+    let _ = b.strs.insert(key.clone(), value.clone())
+}
+
+pub fn TreeBlackboard.add_tag(mut b: TreeBlackboard, tag: str) {
+    if !vec_contains_str(b.tags.view_of(), tag) {
+        b.tags.push(tag.clone())
+        pe_codec.sort_strings(mut b.tags)
+    }
+}
+
+pub fn TreeBlackboard.has_key(b: TreeBlackboard, key: str) -> bool {
+    b.nums.contains(key) || b.bools.contains(key) || b.strs.contains(key)
+}
+
+pub fn TreeBlackboard.clear(mut b: TreeBlackboard) {
+    b.nums.clear()
+    b.bools.clear()
+    b.strs.clear()
+    b.tags.clear()
+}
+
+/// Deterministic action/intent emitted by StateTree `Enter` / `Tick` / `Exit` task hooks.
+@derive(Eq, Show)
+pub struct TreeIntent {
+    pub agent: str
+    pub tick: u32
+    pub state_id: str
+    pub task_name: str
+    pub phase: TaskPhase
+    pub action: str
+    pub target: Option<str>
+    pub priority: i32
+    pub payload_json: Option<str>
+}
+
+pub fn TreeIntent.clone_intent(x: TreeIntent) -> TreeIntent {
+    TreeIntent {
+        agent: x.agent.clone(), tick: x.tick, state_id: x.state_id.clone(),
+        task_name: x.task_name.clone(), phase: x.phase, action: x.action.clone(),
+        target: match x.target { .Some(s) => .Some(s.clone()), .None => .None },
+        priority: x.priority,
+        payload_json: match x.payload_json { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+pub fn push_json_tree_intent(mut out: std.bytes.Bytes, x: TreeIntent) {
+    out.push_str("{\"action\":"); push_json_str(mut out, x.action)
+    out.push_str(",\"agent\":"); push_json_str(mut out, x.agent)
+    if x.payload_json is .Some(pj) { out.push_str(",\"payload\":"); out.push_str(pj) }
+    out.push_str(",\"phase\":"); push_json_str(mut out, x.phase.name())
+    if x.priority != 0i32 { out.push_str(",\"priority\":"); out.push_i64(x.priority.to_i64()) }
+    out.push_str(",\"state\":"); push_json_str(mut out, x.state_id)
+    if x.target is .Some(tg) { out.push_str(",\"target\":"); push_json_str(mut out, tg) }
+    out.push_str(",\"task\":"); push_json_str(mut out, x.task_name)
+    out.push_str(",\"tick\":"); out.push_u64(x.tick.to_u64())
+    out.push_byte(125u8)
+}
+
+/// Compact per-agent runtime state for an attached `StateTree`.
+pub struct StateTreeInstance {
+    pub tree_id: str
+    pub path: ActiveStatePath
+    pub state_cooldowns: Vec<(u16, u32)>
+    pub trans_cooldowns: Vec<(u32, u32)>
+    pub pending_events: Vec<str>
+    pub blackboard: TreeBlackboard
+    pub last_reason: str
+    pub last_intents: Vec<TreeIntent>
+    pub last_transition_tick: u32
+}
+
+pub fn StateTreeInstance.new(tree_id: str) -> StateTreeInstance {
+    StateTreeInstance {
+        tree_id: tree_id.clone()
+        path: ActiveStatePath.empty()
+        state_cooldowns: Vec.new<(u16, u32)>()
+        trans_cooldowns: Vec.new<(u32, u32)>()
+        pending_events: Vec.new<str>()
+        blackboard: TreeBlackboard.new()
+        last_reason: "init"
+        last_intents: Vec.new<TreeIntent>()
+        last_transition_tick: 0u32
+    }
+}
+
+pub fn StateTreeInstance.clone_inst(s: StateTreeInstance) -> StateTreeInstance {
+    let sc = Vec.with_capacity<(u16, u32)>(s.state_cooldowns.len())
+    for i in 0u64..s.state_cooldowns.len() { sc.push(s.state_cooldowns[i]) }
+    let tc = Vec.with_capacity<(u32, u32)>(s.trans_cooldowns.len())
+    for i in 0u64..s.trans_cooldowns.len() { tc.push(s.trans_cooldowns[i]) }
+    let li = Vec.with_capacity<TreeIntent>(s.last_intents.len())
+    for i in 0u64..s.last_intents.len() { li.push(s.last_intents[i].clone_intent()) }
+    StateTreeInstance {
+        tree_id: s.tree_id.clone()
+        path: s.path
+        state_cooldowns: move sc
+        trans_cooldowns: move tc
+        pending_events: clone_str_vec(s.pending_events.view_of())
+        blackboard: s.blackboard.clone_bb()
+        last_reason: s.last_reason.clone()
+        last_intents: move li
+        last_transition_tick: s.last_transition_tick
+    }
+}
+
+pub fn StateTreeInstance.post_event(mut s: StateTreeInstance, event: str) {
+    if s.pending_events.len() < MAX_STATETREE_EVENTS {
+        s.pending_events.push(event.clone())
+    }
+}
+
+@deterministic
+fn StateTreeInstance.is_state_on_cooldown(s: StateTreeInstance, node_idx: u16, tick: u32) -> bool {
+    for i in 0u64..s.state_cooldowns.len() {
+        if s.state_cooldowns[i].0 == node_idx {
+            return s.state_cooldowns[i].1 > tick
+        }
+    }
+    false
+}
+
+@deterministic
+fn StateTreeInstance.is_trans_on_cooldown(s: StateTreeInstance, trans_idx: u32, tick: u32) -> bool {
+    for i in 0u64..s.trans_cooldowns.len() {
+        if s.trans_cooldowns[i].0 == trans_idx {
+            return s.trans_cooldowns[i].1 > tick
+        }
+    }
+    false
+}
+
+@deterministic
+fn StateTreeInstance.set_state_cooldown(mut s: StateTreeInstance, node_idx: u16, until_tick: u32) {
+    for i in 0u64..s.state_cooldowns.len() {
+        if s.state_cooldowns[i].0 == node_idx {
+            s.state_cooldowns[i] = (node_idx, until_tick)
+            return
+        }
+    }
+    s.state_cooldowns.push((node_idx, until_tick))
+    // Maintain sorted by node_idx asc for canonical determinism
+    let j = s.state_cooldowns.len() - 1u64
+    while j > 0u64 && s.state_cooldowns[j - 1u64].0 > s.state_cooldowns[j].0 {
+        s.state_cooldowns.swap(j - 1u64, j)
+        j -= 1u64
+    }
+}
+
+@deterministic
+fn StateTreeInstance.set_trans_cooldown(mut s: StateTreeInstance, trans_idx: u32, until_tick: u32) {
+    for i in 0u64..s.trans_cooldowns.len() {
+        if s.trans_cooldowns[i].0 == trans_idx {
+            s.trans_cooldowns[i] = (trans_idx, until_tick)
+            return
+        }
+    }
+    s.trans_cooldowns.push((trans_idx, until_tick))
+    let j = s.trans_cooldowns.len() - 1u64
+    while j > 0u64 && s.trans_cooldowns[j - 1u64].0 > s.trans_cooldowns[j].0 {
+        s.trans_cooldowns.swap(j - 1u64, j)
+        j -= 1u64
+    }
+}
+
+@deterministic
+fn StateTreeInstance.prune_cooldowns(mut s: StateTreeInstance, tick: u32) {
+    let w: u64 = 0u64
+    for i in 0u64..s.state_cooldowns.len() {
+        if s.state_cooldowns[i].1 > tick {
+            if w != i { s.state_cooldowns[w] = s.state_cooldowns[i] }
+            w += 1u64
+        }
+    }
+    s.state_cooldowns.truncate(w)
+    let wt: u64 = 0u64
+    for i in 0u64..s.trans_cooldowns.len() {
+        if s.trans_cooldowns[i].1 > tick {
+            if wt != i { s.trans_cooldowns[wt] = s.trans_cooldowns[i] }
+            wt += 1u64
+        }
+    }
+    s.trans_cooldowns.truncate(wt)
+}
+
+pub fn StateTreeInstance.active_path_names(s: StateTreeInstance, tree: StateTree) -> Vec<str> {
+    let n = s.path.len.to_u64()
+    let out = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        let idx = s.path.nodes[i].to_u64()
+        if idx < tree.nodes.len() { out.push(tree.nodes[idx].id.clone()) }
+    }
+    out
+}
+
+pub fn StateTreeInstance.active_leaf_name(s: StateTreeInstance, tree: StateTree) -> str {
+    let leaf = s.path.leaf()
+    if leaf != STATETREE_NONE && leaf.to_u64() < tree.nodes.len() {
+        tree.nodes[leaf.to_u64()].id.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn StateTreeInstance.to_json_str(s: StateTreeInstance, tree: StateTree) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let names = s.active_path_names(tree)
+    out.push_str("{\"activePath\":"); push_json_str_vec(mut out, names.view_of())
+    out.push_str(",\"blackboard\":{\"bools\":{")
+    for i in 0u64..s.blackboard.bools.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if s.blackboard.bools.key_at(i) is .Some(k) && s.blackboard.bools.val_at_view(i) is .Some(v) {
+            push_json_str(mut out, k.to_owned()); out.push_byte(58u8)
+            out.push_str(if v { "true" } else { "false" })
+        }
+    }
+    out.push_str("},\"nums\":{")
+    for i in 0u64..s.blackboard.nums.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if s.blackboard.nums.key_at(i) is .Some(k) && s.blackboard.nums.val_at_view(i) is .Some(v) {
+            push_json_str(mut out, k.to_owned()); out.push_byte(58u8)
+            push_json_f64(mut out, v)
+        }
+    }
+    out.push_str("},\"strs\":{")
+    for i in 0u64..s.blackboard.strs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if s.blackboard.strs.key_at(i) is .Some(k) && s.blackboard.strs.val_at_view(i) is .Some(v) {
+            push_json_str(mut out, k.to_owned()); out.push_byte(58u8)
+            push_json_str(mut out, v.to_owned())
+        }
+    }
+    out.push_str("},\"tags\":"); push_json_str_vec(mut out, s.blackboard.tags.view_of())
+    out.push_str("},\"cooldowns\":[")
+    for i in 0u64..s.state_cooldowns.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let (ni, until) = s.state_cooldowns[i]
+        let sname = if ni.to_u64() < tree.nodes.len() { tree.nodes[ni.to_u64()].id } else { "" }
+        out.push_str("{\"state\":"); push_json_str(mut out, sname)
+        out.push_str(",\"until\":"); out.push_u64(until.to_u64())
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"intents\":[")
+    for i in 0u64..s.last_intents.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_tree_intent(mut out, s.last_intents[i])
+    }
+    out.push_str("],\"lastTick\":"); out.push_u64(s.path.last_tick.to_u64())
+    out.push_str(",\"lastTransitionTick\":"); out.push_u64(s.last_transition_tick.to_u64())
+    out.push_str(",\"leaf\":"); push_json_str(mut out, s.active_leaf_name(tree))
+    out.push_str(",\"reason\":"); push_json_str(mut out, s.last_reason)
+    out.push_str(",\"serial\":"); out.push_u64(s.path.serial.to_u64())
+    out.push_str(",\"status\":"); push_json_str(mut out, TaskStatus.from_code(s.path.status).name())
+    out.push_str(",\"tree\":"); push_json_str(mut out, s.tree_id)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub struct StateTreeStepOutput {
+    pub agent_id: str
+    pub changed: bool
+    pub previous_leaf: str
+    pub current_leaf: str
+    pub path: ActiveStatePath
+    pub reason: str
+    pub intents: Vec<TreeIntent>
+    pub decision: Option<Decision>
+    pub trace: Option<Trace>
+}
+
+pub fn StateTreeStepOutput.empty() -> StateTreeStepOutput {
+    StateTreeStepOutput {
+        agent_id: "", changed: false, previous_leaf: "", current_leaf: "",
+        path: ActiveStatePath.empty(), reason: "", intents: Vec.new<TreeIntent>(),
+        decision: .None, trace: .None,
+    }
+}
+
+/// Combined slot enabling zero-copy in-place `SimPool.par_chunks_mut` parallel evaluation.
+pub struct StateTreeAgentSlot {
+    pub agent_id: str
+    pub instance: StateTreeInstance
+    pub output: StateTreeStepOutput
+}
+
+pub fn StateTreeAgentSlot.new(agent_id: str, tree_id: str) -> StateTreeAgentSlot {
+    StateTreeAgentSlot {
+        agent_id: agent_id.clone()
+        instance: StateTreeInstance.new(tree_id)
+        output: StateTreeStepOutput.empty()
+    }
+}

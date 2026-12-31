@@ -1,0 +1,191 @@
+/// One camera sample with its lens and its JSON, and the cache of the stabilizer.
+namespace pe_cinema
+
+// ============================================================================
+// Camera Sample & Director (`clock.rs`)
+// ============================================================================
+
+@deterministic
+pub fn bounded_f64(name: str, x: f64, lo: f64, hi: f64) -> f64 fails { CinemaError } {
+    if !std.f64.is_finite(x) || x < lo || x > hi {
+        fail cin_err("${name}=${x} outside ${lo}–${hi}")
+    }
+    x
+}
+
+pub struct CameraSample {
+    pub tick: u32
+    pub entry: Option<TakeLevelChange> = .None
+    pub raw: f64
+    pub alpha: f64
+    pub eye: pe_math.DVec3
+    pub target: pe_math.DVec3
+    pub roll: f64
+    pub steady: Option<SteadyAxes>
+    pub planes: ClipPlanes
+    pub fov: f64
+    pub focal: f64
+    pub aperture: f64
+    pub focus: f64
+    pub shutter: f64
+    pub width: u32
+    pub height: u32
+    pub crop: [f64; 4]
+    pub exposure: f64
+    pub grade: Grade
+    pub correction: f64
+    pub sun: [f64; 3]
+    pub sun_strength: f64
+    pub rain: f64
+    pub wind: f64
+    pub fog: f64
+    pub film_lights: Vec<LightCue>
+    pub gains: pe_codec.SortedMap<f64>
+    pub framing_json: str
+    pub params_json: str
+    pub actors_json: str
+    pub rig_json: str = ""
+}
+
+@deterministic
+pub fn CameraSample.axes(c: CameraSample) -> (pe_math.DVec3, pe_math.DVec3) {
+    match c.steady {
+        .Some(ax) => (ax.right, ax.up)
+        .None => camera_basis(c.target.sub(c.eye).normalize(), c.roll)
+    }
+}
+
+@deterministic
+pub fn CameraSample.pupil(c: CameraSample) -> (f64, f64) {
+    let radius = c.focal * 0.0005 / c.aperture
+    let pixels = c.height.to_f64() * 0.5 / std.f64.tan(0.5 * f64_to_radians(c.fov))
+    (radius, pixels)
+}
+
+@deterministic
+pub fn CameraSample.to_view(c: CameraSample) -> CameraView {
+    let (right, up) = c.axes()
+    CameraView.from_params(c.eye, c.target, right, up, c.fov, c.width, c.height, c.crop, c.planes)
+}
+
+pub fn CameraSample.lighting_json(c: CameraSample) -> std.json.Value {
+    let o = JObj.new()
+    o.put("sun", jvec3_f64(c.sun))
+    o.put("strength", jf64(c.sun_strength))
+    o.put("rain", jf64(c.rain))
+    o.put("wind", jf64(c.wind))
+    o.put("fog", jf64(c.fog))
+    o.put("exposure", jf64(c.exposure))
+    if !c.film_lights.is_empty() {
+        let ls = Vec.with_capacity<std.json.Value>(c.film_lights.len())
+        for i in 0u64..c.film_lights.len() { ls.push(c.film_lights[i].to_json()) }
+        o.put("filmLights", jlist(move ls))
+    }
+    o.build()
+}
+
+pub fn CameraSample.optics_json(c: CameraSample, offset: [f64; 2], pupil_uv: [f64; 2]) -> std.json.Value {
+    let (right, up) = c.axes()
+    let (radius, pixels) = c.pupil()
+    let delta = right.scale(pupil_uv[0u64]).add(up.scale(pupil_uv[1u64])).scale(radius)
+    let axis = crop_midpoint(c.crop)
+    let shift: [f64; 2] = [
+        offset[0u64] + pupil_uv[0u64] * radius * pixels / c.focus + (axis.x - 0.5) * c.width.to_f64(),
+        offset[1u64] + pupil_uv[1u64] * radius * pixels / c.focus - (axis.y - 0.5) * c.height.to_f64(),
+    ]
+    let out = c.lighting_json()
+    jset(mut out, "eye", jvec3_f64(c.eye.add(delta).to_array()))
+    jset(mut out, "target", jvec3_f64(c.target.add(delta).to_array()))
+    jset(mut out, "alpha", jf64(c.alpha))
+    jset(mut out, "fov", jf64(c.fov))
+    jset(mut out, "roll", jf64(c.roll))
+    if c.steady is .Some(_) {
+        jset(mut out, "filmUp", jvec3_f64(up.to_array()))
+    }
+    jset(mut out, "seconds", jf64(c.raw / CINEMA_HZ.to_f64()))
+    jset(mut out, "filmShift", jvec2_f64(shift))
+    c.planes.wire(mut out)
+    if !c.actors_json.is_empty() && c.actors_json != "null" {
+        if (try parse_json_str(c.actors_json)) is .Ok(av) {
+            jset(mut out, "filmActors", move av)
+        }
+    }
+    if !c.params_json.is_empty() && c.params_json != "null" {
+        if (try parse_json_str(c.params_json)) is .Ok(pv) {
+            jset(mut out, "filmParams", move pv)
+        }
+    }
+    out
+}
+
+pub fn CameraSample.central_json(c: CameraSample) -> std.json.Value {
+    let o = JObj.new()
+    c.stamp(mut o)
+    o.put("tick", ju32(c.tick))
+    o.put("camera", c.optics_json([0.0, 0.0], [0.0, 0.0]))
+    o.put("reset", jbool(true))
+    o.put("weight", jf64(1.0))
+    o.build()
+}
+
+pub fn CameraSample.info_json(c: CameraSample) -> std.json.Value {
+    let o = JObj.new()
+    c.stamp(mut o)
+    o.put("tick", ju32(c.tick))
+    o.put("takeTick", jf64(c.raw))
+    o.put("alpha", jf64(c.alpha))
+    o.put("eye", jvec3_f64(c.eye.to_array()))
+    o.put("target", jvec3_f64(c.target.to_array()))
+    o.put("roll", jf64(c.roll))
+    o.put("fov", jf64(c.fov))
+    o.put("focalMm", jf64(c.focal))
+    o.put("aperture", jf64(c.aperture))
+    o.put("focusMeters", jf64(c.focus))
+    o.put("shutter", jf64(c.shutter))
+    o.put("exposure", jf64(c.exposure))
+    o.put("grade", c.grade.to_json())
+    let framing_v = if !c.framing_json.is_empty() && c.framing_json != "null" {
+        parse_json_str(c.framing_json) catch { _ => jnull() }
+    } else { jnull() }
+    o.put("framing", move framing_v)
+    o.put("terrainCorrectionMeters", jf64(c.correction))
+    o.put("lighting", c.lighting_json())
+    let go = JObj.new()
+    for i in 0u64..c.gains.len() {
+        if c.gains.key_at(i) is .Some(gk) && c.gains.val_at_view(i) is .Some(gv) {
+            go.put(gk.to_owned(), jf64(gv))
+        }
+    }
+    o.put("gains", go.build())
+    let actors_v = if !c.actors_json.is_empty() && c.actors_json != "null" {
+        parse_json_str(c.actors_json) catch { _ => jnull() }
+    } else { jnull() }
+    o.put("actors", move actors_v)
+    if !c.params_json.is_empty() && c.params_json != "null" {
+        if (try parse_json_str(c.params_json)) is .Ok(pv) {
+            o.put("params", move pv)
+        }
+    }
+    if !c.rig_json.is_empty() && c.rig_json != "null" {
+        if (try parse_json_str(c.rig_json)) is .Ok(rv) {
+            o.put("rig", move rv)
+        }
+    }
+    let out = o.build()
+    c.planes.describe(mut out, c.focus)
+    if c.steady is .Some(ax) {
+        jset(mut out, "stabilization", ax.describe())
+    }
+    out
+}
+
+/// Memoized per-shot parallel-transport horizon marks matching Rust `stabilize::Cache`
+/// (`plugins/cinema/src/stabilize.rs:58-135`), ensuring O(1) amortized evaluation per frame
+/// and per damping tap instead of O(N^2) recomputation from shot start.
+pub struct StabilizeCache {
+    pub marks: pe_codec.SortedMap<Vec<HorizonMark>>
+}
+
+pub fn StabilizeCache.empty() -> StabilizeCache {
+    StabilizeCache { marks: pe_codec.SortedMap.new<Vec<HorizonMark>>() }
+}

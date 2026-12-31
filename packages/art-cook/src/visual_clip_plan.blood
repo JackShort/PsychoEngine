@@ -1,0 +1,500 @@
+/// Plans which keys of an animation clip stay, within the allowed error.
+namespace art_cook
+
+priv struct ClipPlan {
+    draft: world.PackedDraft
+    exact: Vec<u64>
+    lever: Vec<f32>
+    limit: f32
+    fixed: Vec<u32>
+    /// How far a value of each uneven track moves the skin
+    reach: Vec<f32>
+    /// Whether a joint turns by more than 30 degrees between two samples. The blend of packed rotations
+    /// is exact in the middle, so its error has to be measured where it strays most.
+    wide: bool
+}
+
+/// The place between two samples where the blend of packed rotations strays most. The other is as far
+/// from the next sample.
+priv const CLIP_WIDEST: f32 = 0.21f32
+
+@deterministic
+priv fn turns_wide(t: world.MovingTrack) -> bool {
+    if !(t.path is .Rotation) { return false }
+    for i in 1u64..t.samples.len() {
+        if std.f32.abs(pe_math.Quat.from_array(t.samples[i - 1u64]).dot(pe_math.Quat.from_array(t.samples[i]))) < 0.9659f32 { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn clip_plan_keep_still(mut draft: world.PackedDraft, rig: world.Rig, node: u64, path: world.RigPath, val: [f32; 4]) {
+    let r = clip_rest_val(rig, node, path)
+    if val[0u64] == r[0u64] && val[1u64] == r[1u64] && val[2u64] == r[2u64] && val[3u64] == r[3u64] {
+        draft.rest.push((node, path))
+    } else {
+        draft.still.push((node, path, val))
+    }
+}
+
+@deterministic
+priv fn clip_shape_errors(body: ClipBody, m: art.ModelFile, node: u64, moving: [u64], limit: f32) -> Vec<(u64, f32)> {
+    let rig = m.model.rig
+    let out = Vec.with_capacity<(u64, f32)>(moving.len())
+    for i in 0u64..moving.len() { out.push((moving[i], CLIP_WEIGHT_ERROR)) }
+    let rest_locals = Vec.with_capacity<world.BoneTrs>(rig.nodes.len())
+    for i in 0u64..rig.nodes.len() { rest_locals.push(rig.nodes[i].rest) }
+    let world_m = Vec.new<pe_math.Mat4>()
+    for pass in 0u64..2u64 {
+        if pass == 1u64 && m.model.detail is .None { break }
+        for pi in 0u64..m.model.pieces.len() {
+            let p = m.model.pieces[pi]
+            if p.node != .Some(node) { continue }
+            let span_opt = if pass == 0u64 { p.morph } else { p.detail_morph }
+            let .Some(span) = span_opt else { continue }
+            let stream = if pass == 0u64 { m.stream } else { m.detail }
+            let size: f32 = match p.skin {
+                .None => clip_mat4_scale(body.base)
+                .Some(si) => {
+                    if world_m.is_empty() { clip_chain(rig.nodes.view_of(), rest_locals.view_of(), body.base, mut world_m) }
+                    let sk = rig.skins[si]
+                    let mx: f32 = 0.0f32
+                    for j in 0u64..sk.joints.len() {
+                        mx = pe_math.f32_max(mx, clip_mat4_scale(world_m[sk.joints[j]].mul_mat4(sk.inverse[j])))
+                    }
+                    mx
+                }
+            }
+            let n_verts = span.vertices.to_u64()
+            let sum = Vec.filled<f32>(n_verts, 0.0f32)
+            let most = Vec.with_capacity<f32>(moving.len())
+            for mi in 0u64..moving.len() {
+                let t = moving[mi]
+                let lens = Vec.with_capacity<f32>(n_verts)
+                let mx: f32 = 0.0f32
+                for v in 0u64..n_verts {
+                    let dl = span.delta_at(stream, t, span.vertex + v.to_u32()).displacement(span.scales[t]).length() * size
+                    lens.push(dl)
+                    if dl > mx { mx = dl }
+                }
+                if mx > 0.0f32 {
+                    for v in 0u64..n_verts { sum[v] += lens[v] / mx }
+                }
+                most.push(mx)
+            }
+            let together: f32 = 1.0f32
+            for v in 0u64..n_verts { if sum[v] > together { together = sum[v] } }
+            for mi in 0u64..moving.len() {
+                if most[mi] > 0.0f32 {
+                    let lim = limit / together / most[mi]
+                    if lim < out[mi].1 { out[mi].1 = lim }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `uneven` allows tracks with keys of their own.
+@deterministic
+priv fn clip_plan_build(body: ClipBody, m: art.ModelFile, tracks: world.RigTracks, clip_idx: u64, error: f32, uneven: bool) -> Option<ClipPlan> {
+    let rig = m.model.rig
+    let clip = rig.clips[clip_idx]
+    let lever = Vec.filled<f32>(rig.nodes.len(), 0.0f32)
+    let local = Vec.with_capacity<world.BoneTrs>(rig.nodes.len())
+    let world_m = Vec.with_capacity<pe_math.Mat4>(rig.nodes.len())
+    for k in 0u64..13u64 {
+        local.clear()
+        for ni in 0u64..rig.nodes.len() { local.push(rig.nodes[ni].rest) }
+        let t = clip.length * k.to_f32() / 12.0f32
+        for ci in 0u64..clip.channels.len() {
+            let c = clip.channels[ci]
+            if !(c.path is .Weights { .. }) {
+                clip_put_local(mut local, c.node, c.path, c.sample(tracks, t))
+            }
+        }
+        clip_chain(rig.nodes.view_of(), local.view_of(), body.base, mut world_m)
+        for ni in 0u64..rig.nodes.len() {
+            let from = world_m[ni].w_axis.truncate()
+            for bi in 0u64..body.below[ni].len() {
+                let n = body.below[ni][bi]
+                let cs = body.corners[n]
+                for ci in 0u64..8u64 {
+                    let dist = world_m[n].transform_point3(cs[ci]).sub(from).length()
+                    if dist > lever[ni] { lever[ni] = dist }
+                }
+            }
+        }
+    }
+    let weigh = |node: u64, path: world.RigPath| -> f32 {
+        match path {
+            .Rotation => 2.0f32 * lever[node]
+            .Scale => {
+                let sc = rig.nodes[node].rest.scale
+                let mn = pe_math.f32_min(std.f32.abs(sc[0u64]), pe_math.f32_min(std.f32.abs(sc[1u64]), std.f32.abs(sc[2u64])))
+                lever[node] / pe_math.f32_max(mn, 1e-3f32)
+            }
+            .Translation => match rig.nodes[node].parent { .Some(p) => clip_mat4_scale(world_m[p]), .None => clip_mat4_scale(body.base) }
+            .Weights { .. } => 1.0f32
+        }
+    }
+    let draft = world.PackedDraft.new(0u64)
+    let exact = Vec.new<u64>()
+    let moving = Vec.new<u64>()
+    for ci in 0u64..clip.channels.len() {
+        let c = clip.channels[ci]
+        let is_still = true
+        if c.curve != .Cubic {
+            let v0 = tracks.exact[c.first].value
+            for ki in 1u64..c.count {
+                if tracks.exact[c.first + ki].value != v0 { is_still = false; break }
+            }
+        } else if c.count > 1u64 {
+            let v0 = tracks.exact[c.first + 1u64].value
+            let z4: [f32; 4] = [0.0f32; 4]
+            for ki in 0u64..c.count {
+                let k0 = tracks.exact[c.first + ki * 3u64].value
+                let k1 = tracks.exact[c.first + ki * 3u64 + 1u64].value
+                let k2 = tracks.exact[c.first + ki * 3u64 + 2u64].value
+                if k1 != v0 || k0 != z4 || k2 != z4 { is_still = false; break }
+            }
+        }
+        if is_still {
+            clip_plan_keep_still(mut draft, rig, c.node, c.path, c.sample(tracks, 0.0f32))
+        } else if c.curve == .Linear && clip.length > 0.0f32 {
+            moving.push(ci)
+        } else {
+            exact.push(ci)
+        }
+    }
+    let choices = Vec.new<u64>()
+    for ri in 0u64..9u64 {
+        let n = CLIP_STD_RATES[ri] * clip.length
+        if std.f32.abs(n - std.f32.round(n)) < 0.02f32 && n > 0.5f32 && n < 8000000.0f32 {
+            choices.push(std.f32.round(n).to_u64())
+        }
+    }
+    // Count top 4 channel sample counts among moving channels.
+    let raw_counts = Vec.with_capacity<u64>(moving.len())
+    for mi in 0u64..moving.len() {
+        let cnt = clip.channels[moving[mi]].count
+        if cnt > 1u64 { raw_counts.push(cnt - 1u64) }
+    }
+    raw_counts.sort_unstable_by({ a: u64, b: u64 => a.cmp(b) })
+    let freq = Vec.new<(u64, u64)>()
+    let fi: u64 = 0u64
+    while fi < raw_counts.len() {
+        let fj = fi + 1u64
+        while fj < raw_counts.len() && raw_counts[fj] == raw_counts[fi] { fj += 1u64 }
+        freq.push((fj - fi, raw_counts[fi]))
+        fi = fj
+    }
+    freq.sort_unstable_by({ a: (u64, u64), b: (u64, u64) =>
+        if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.cmp(a.1) }
+    })
+    let take_f = art.min_u64(freq.len(), 4u64)
+    for i in 0u64..take_f { choices.push(freq[i].1) }
+    choices.sort_unstable_by({ a: u64, b: u64 => a.cmp(b) })
+    let uniq_choices = Vec.new<u64>()
+    for i in 0u64..choices.len() {
+        if i == 0u64 || choices[i] != choices[i - 1u64] { uniq_choices.push(choices[i]) }
+    }
+    let keyed = Vec.with_capacity<Option<(u64, Vec<u32>)>>(moving.len())
+    // What each takes if it is not sampled evenly
+    let otherwise = Vec.with_capacity<u64>(moving.len())
+    for ci in moving {
+        let c = clip.channels[ci]
+        let steps: Option<(u64, Vec<u32>)> = if uneven { clip_uneven_steps(c, tracks, clip.length) } else { .None }
+        let (raw, few) = (c.count * art.VISUAL_KEY_BYTES, clip_uneven_bytes(c.count))
+        otherwise.push(if steps is .Some(_) && few < raw { few } else { raw })
+        keyed.push(if few < raw { move steps } else { .None })
+    }
+    let best_total: u64 = std.u64.MAX
+    let best_steps: u64 = 0u64
+    let best_suits = Vec.filled<bool>(moving.len(), false)
+    for ci in 0u64..uniq_choices.len() {
+        let steps = uniq_choices[ci]
+        if steps == 0u64 { continue }
+        let total: u64 = 0u64
+        let suits = Vec.with_capacity<bool>(moving.len())
+        for mi in 0u64..moving.len() {
+            let c = clip.channels[moving[mi]]
+            let raw = otherwise[mi]
+            let lv = weigh(c.node, c.path)
+            let eb = clip_est_bytes(steps)
+            let fit = eb < raw && clip_channel_fits(c, tracks, steps, clip.length, lv, error)
+            total += if fit { eb } else { raw }
+            suits.push(fit)
+        }
+        if total < best_total {
+            best_total = total
+            best_steps = steps
+            best_suits = move suits
+        }
+    }
+    draft.steps = best_steps
+    let reach: Vec<f32> = []
+    for mi in 0u64..moving.len() {
+        let ci = moving[mi]
+        let c = clip.channels[ci]
+        if !best_suits[mi] {
+            if std.mem.replace(mut keyed[mi], .None) is .Some((long, steps)) {
+                let values = [tracks.exact[i].value for i in c.first..c.first + c.count]
+                draft.uneven.push(world.UnevenTrack { keys: world.MovingTrack.new(c.node, c.path, move values), steps, long, error })
+                reach.push(pe_math.f32_max(weigh(c.node, c.path), 1e-6f32))
+                continue
+            }
+            exact.push(ci)
+            continue
+        }
+        let samples = Vec.with_capacity<[f32; 4]>(best_steps + 1u64)
+        for k in 0u64..(best_steps + 1u64) {
+            samples.push(c.sample(tracks, clip_grid(k, best_steps, clip.length)))
+        }
+        if !(c.path is .Weights { .. }) {
+            let mid = samples[best_steps / 2u64]
+            let mid_v = pe_math.Vec4.from_array(mid)
+            let max_d: f32 = 0.0f32
+            for k in 0u64..samples.len() {
+                let d = pe_math.Vec4.from_array(samples[k]).sub(mid_v).length()
+                if d > max_d { max_d = d }
+            }
+            if max_d * weigh(c.node, c.path) <= error * 0.1f32 {
+                clip_plan_keep_still(mut draft, rig, c.node, c.path, mid)
+                continue
+            }
+        }
+        draft.moving.push(world.MovingTrack.new(c.node, c.path, move samples))
+    }
+    exact.sort_unstable_by({ a: u64, b: u64 => a.cmp(b) })
+    draft.sort()
+    // Settle blend-shape tracks directly
+    let limit = error
+    let shape_nodes = Vec.new<u64>()
+    for i in 0u64..draft.moving.len() {
+        if draft.moving[i].path is .Weights { .. } {
+            let nd = draft.moving[i].node
+            let has = false
+            for j in 0u64..shape_nodes.len() { if shape_nodes[j] == nd { has = true; break } }
+            if !has { shape_nodes.push(nd) }
+        }
+    }
+    let fixed = Vec.filled<u32>(draft.moving.len(), 0u32)
+    if !shape_nodes.is_empty() {
+        limit = error * (1.0f32 - CLIP_SHAPES_SHARE)
+        for sni in 0u64..shape_nodes.len() {
+            let nd = shape_nodes[sni]
+            let n_targets: u64 = 0u64
+            for mi in 0u64..rig.morphs.len() { if rig.morphs[mi].node == nd { n_targets = rig.morphs[mi].targets.len(); break } }
+            let target_ids = Vec.new<u64>()
+            for i in 0u64..draft.moving.len() {
+                if draft.moving[i].node == nd {
+                    if draft.moving[i].path is .Weights { first } {
+                        for k in 0u64..4u64 {
+                            let tid = first.to_u64() + k
+                            if tid < n_targets { target_ids.push(tid) }
+                        }
+                    }
+                }
+            }
+            let errs = clip_shape_errors(body, m, nd, target_ids.view_of(), error * CLIP_SHAPES_SHARE)
+            for i in 0u64..draft.moving.len() {
+                if draft.moving[i].node != nd { continue }
+                if draft.moving[i].path is .Weights { first } {
+                    let bits: u32 = 0u32
+                    for k in 0u64..4u64 {
+                        let tid = first.to_u64() + k
+                        let tol: Option<f32> = .None
+                        for ei in 0u64..errs.len() { if errs[ei].0 == tid { tol = .Some(errs[ei].1); break } }
+                        if tol is .Some(e) {
+                            let lo: f32 = std.f32.MAX; let hi: f32 = -std.f32.MAX
+                            for si in 0u64..draft.moving[i].samples.len() {
+                                let sv = draft.moving[i].samples[si][k]
+                                if sv < lo { lo = sv }; if sv > hi { hi = sv }
+                            }
+                            let steps_need = (hi - lo) / (2.0f32 * e) + 1.0f32
+                            let b = std.f32.ceil(std.f32.ln(pe_math.f32_max(steps_need, 1.0f32)) / 0.69314718f32).to_u32()
+                            if b > bits { bits = b }
+                        }
+                    }
+                    fixed[i] = art.min_u32(bits, world.PACKED_MOST_BITS)
+                }
+            }
+        }
+    }
+    let fits = draft.rest.len() < 65536u64 && draft.still.len() < 65536u64 && draft.moving.len() < 65536u64 && draft.uneven.len() < 65536u64
+    if !fits || exact.len() >= clip.channels.len() { return .None }
+    let wide = false
+    for t in draft.moving { if turns_wide(t) { wide = true } }
+    for t in draft.uneven { if turns_wide(t.keys) { wide = true } }
+    .Some(ClipPlan { draft: move draft, exact: move exact, lever: move lever, limit, fixed: move fixed, reach: move reach, wide })
+}
+
+@deterministic
+priv fn clip_plan_solve_segment(plan: ClipPlan, body: ClipBody, rig: world.Rig, tracks: world.RigTracks, seg: u64, limit: f32) -> Vec<u32> {
+    let clip: view world.RigClip = rig.clips[0u64]
+    let (r_from, r_end) = plan.draft.range(seg)
+    let n_frames = r_end - r_from
+    let n_nodes = rig.nodes.len()
+    let n_mov = plan.draft.moving.len()
+    let exact_world = Vec.with_capacity<Vec<pe_math.Mat4>>(n_frames)
+    let local = Vec.with_capacity<Vec<world.BoneTrs>>(n_frames)
+    for k in r_from..r_end {
+        let pose = Vec.with_capacity<world.BoneTrs>(n_nodes)
+        for ni in 0u64..n_nodes { pose.push(rig.nodes[ni].rest) }
+        let t = clip_grid(k, plan.draft.steps, clip.length)
+        for ci in 0u64..clip.channels.len() {
+            let c = clip.channels[ci]
+            if !(c.path is .Weights { .. }) {
+                clip_put_local(mut pose, c.node, c.path, c.sample(tracks, t))
+            }
+        }
+        let wm = Vec.with_capacity<pe_math.Mat4>(n_nodes)
+        clip_chain(rig.nodes.view_of(), pose.view_of(), body.base, mut wm)
+        exact_world.push(move wm)
+        for si in 0u64..plan.draft.still.len() {
+            let st = plan.draft.still[si]
+            clip_put_local(mut pose, st.0, st.1, st.2)
+        }
+        local.push(move pose)
+    }
+    let joints = Vec.new<u64>()
+    for t in 0u64..n_mov {
+        if !(plan.draft.moving[t].path is .Weights { .. }) { joints.push(t) }
+    }
+    let counts = Vec.with_capacity<u32>(n_mov)
+    for t in 0u64..n_mov { counts.push(plan.fixed[t]) }
+    if joints.is_empty() { return counts }
+    let span = Vec.with_capacity<f32>(n_mov)
+    for t in 0u64..n_mov {
+        let max_s: f32 = 0.0f32
+        for c in 0u64..3u64 {
+            let lo: f32 = std.f32.MAX; let hi: f32 = -std.f32.MAX
+            for k in r_from..r_end {
+                let v = plan.draft.moving[t].samples[k][c]
+                if v < lo { lo = v }; if v > hi { hi = v }
+            }
+            if hi - lo > max_s { max_s = hi - lo }
+        }
+        span.push(max_s)
+    }
+    let world_cur = Vec.with_capacity<Vec<pe_math.Mat4>>(n_frames)
+    for _ in 0u64..n_frames { world_cur.push(Vec.with_capacity<pe_math.Mat4>(n_nodes)) }
+    let share = Vec.filled<f32>(n_mov, limit * 0.5f32)
+    let has_best = false
+    let best_sum: u32 = std.u32.MAX
+    let best_counts = Vec.filled<u32>(n_mov, 0u32)
+    for round in 0u64..14u64 {
+        for ji in 0u64..joints.len() {
+            let t = joints[ji]
+            let reach = match plan.draft.moving[t].path {
+                .Rotation => 2.0f32 * plan.lever[plan.draft.moving[t].node]
+                .Scale => plan.lever[plan.draft.moving[t].node]
+                _ => 1.0f32
+            }
+            let steps_n = span[t] * pe_math.f32_max(reach, 1e-4f32) / share[t]
+            counts[t] = if steps_n <= 1.0f32 {
+                0u32
+            } else {
+                art.min_u32(std.f32.ceil(std.f32.ln(steps_n + 1.0f32) / 0.69314718f32).to_u32(), world.PACKED_MOST_BITS)
+            }
+        }
+        // Evaluate counts
+        for ji in 0u64..joints.len() {
+            let t = joints[ji]
+            let q = plan.draft.moving[t].quantize(r_from, r_end, counts[t])
+            for f in 0u64..n_frames {
+                clip_put_local(mut local[f], plan.draft.moving[t].node, plan.draft.moving[t].path, q.values[f])
+            }
+        }
+        let worst = Vec.filled<f32>(n_nodes, 0.0f32)
+        let all_ok = true
+        for f in 0u64..n_frames {
+            clip_chain(rig.nodes.view_of(), local[f].view_of(), body.base, mut world_cur[f])
+            for ni in 0u64..n_nodes {
+                let d = body.off(ni, world_cur[f][ni], exact_world[f][ni])
+                if d > worst[ni] { worst[ni] = d }
+                if d > limit { all_ok = false }
+            }
+        }
+        let sum: u32 = 0u32
+        for ji in 0u64..joints.len() { sum += counts[joints[ji]] }
+        if all_ok && (!has_best || sum < best_sum) {
+            has_best = true
+            best_sum = sum
+            for i in 0u64..n_mov { best_counts[i] = counts[i] }
+        }
+        if round >= 8u64 && has_best { break }
+        for ji in 0u64..joints.len() {
+            let t = joints[ji]
+            let nd = plan.draft.moving[t].node
+            let most: f32 = 1e-9f32
+            for bi in 0u64..body.below[nd].len() {
+                let w = worst[body.below[nd][bi]]
+                if w > most { most = w }
+            }
+            share[t] = share[t] * pe_math.f32_clamp(limit * 0.9f32 / most, 0.5f32, 1.4f32)
+        }
+    }
+    if !has_best {
+        for ji in 0u64..joints.len() { counts[joints[ji]] = world.PACKED_MOST_BITS }
+        return counts
+    }
+    for i in 0u64..n_mov { counts[i] = best_counts[i] }
+    // Re-evaluate best counts into `local` and `world_cur`, then trim single bits leaf-first.
+    for ji in 0u64..joints.len() {
+        let t = joints[ji]
+        let q = plan.draft.moving[t].quantize(r_from, r_end, counts[t])
+        for f in 0u64..n_frames {
+            clip_put_local(mut local[f], plan.draft.moving[t].node, plan.draft.moving[t].path, q.values[f])
+        }
+    }
+    for f in 0u64..n_frames {
+        clip_chain(rig.nodes.view_of(), local[f].view_of(), body.base, mut world_cur[f])
+    }
+    joints.sort_by({ a: u64, b: u64 =>
+        body.below[plan.draft.moving[a].node].len().cmp(body.below[plan.draft.moving[b].node].len())
+    })
+    for ji in 0u64..joints.len() {
+        let t = joints[ji]
+        let nd = plan.draft.moving[t].node
+        let path = plan.draft.moving[t].path
+        let below = body.below[nd].view_of()
+        while counts[t] > 0u32 {
+            let q = plan.draft.moving[t].quantize(r_from, r_end, counts[t] - 1u32)
+            let before = Vec.with_capacity<world.BoneTrs>(n_frames)
+            let kept = Vec.with_capacity<Vec<pe_math.Mat4>>(n_frames)
+            for f in 0u64..n_frames {
+                before.push(local[f][nd])
+                let row = Vec.with_capacity<pe_math.Mat4>(below.len())
+                for bi in 0u64..below.len() { row.push(world_cur[f][below[bi]]) }
+                kept.push(move row)
+            }
+            let holds = true
+            for f in 0u64..n_frames {
+                clip_put_local(mut local[f], nd, path, q.values[f])
+                for bi in 0u64..below.len() {
+                    let n = below[bi]
+                    let own = rig.nodes[n].matrix ?? local[f][n].to_mat4()
+                    let pm = match rig.nodes[n].parent { .Some(p) => world_cur[f][p], .None => body.base }
+                    world_cur[f][n] = pm.mul_mat4(own)
+                    if body.off(n, world_cur[f][n], exact_world[f][n]) > limit {
+                        holds = false
+                        break
+                    }
+                }
+                if !holds { break }
+            }
+            if holds {
+                counts[t] -= 1u32
+            } else {
+                for f in 0u64..n_frames {
+                    local[f][nd] = before[f]
+                    for bi in 0u64..below.len() { world_cur[f][below[bi]] = kept[f][bi] }
+                }
+                break
+            }
+        }
+    }
+    counts
+}

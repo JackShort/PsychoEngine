@@ -1,0 +1,510 @@
+/// Extruding faces and bevelling edges.
+namespace pe_modeler
+
+// ============================================================================
+// Topological Operation 1: Extrude Faces (with Inset & Outward Side Walls)
+// ============================================================================
+
+/// Extrude `face_selection` along its area-weighted outward normal by `distance`, with
+/// optional inward planar `inset` in `[0, 0.99]`. Generates watertight outward-facing
+/// side-wall quads bridging the selection boundary rim.
+@deterministic
+pub fn DynamicMesh.extrude_faces(mut m: DynamicMesh, face_selection: [u32], distance: f64, inset: f64) {
+    let nt = m.triangles.len()
+    if nt == 0u64 || face_selection.is_empty() { return }
+
+    let selected = Vec.filled<bool>(nt, false)
+    let sel_count: u64 = 0u64
+    for i in 0u64..face_selection.len() {
+        let fi = face_selection[i].to_u64()
+        if fi < nt && !selected[fi] {
+            selected[fi] = true
+            sel_count += 1u64
+        }
+    }
+    if sel_count == 0u64 { return }
+
+    // Record all directed half-edges inside the selection & compute average normal + centroid
+    let sel_dir_edges = DmU64Map.with_capacity(sel_count * 3u64)
+    let normal_sum = pe_math.DVec3.zero()
+    let nv = m.positions.len()
+    let vert_in_sel = Vec.filled<bool>(nv, false)
+
+    for f in 0u64..nt {
+        if !selected[f] { continue }
+        let t = m.triangles[f]
+        let a = t[0u64]
+        let b = t[1u64]
+        let c = t[2u64]
+        sel_dir_edges.insert(dm_edge_key_directed(a, b), 1u32)
+        sel_dir_edges.insert(dm_edge_key_directed(b, c), 1u32)
+        sel_dir_edges.insert(dm_edge_key_directed(c, a), 1u32)
+        vert_in_sel[a.to_u64()] = true
+        vert_in_sel[b.to_u64()] = true
+        vert_in_sel[c.to_u64()] = true
+        let pa = m.positions[a.to_u64()]
+        let pb = m.positions[b.to_u64()]
+        let pc = m.positions[c.to_u64()]
+        normal_sum = normal_sum.add(pb.sub(pa).cross(pc.sub(pa)))
+    }
+    let extrude_dir = normal_sum.normalize_or_zero()
+    if extrude_dir.length_squared() < 1.0e-18 { return }
+
+    let center_sum = pe_math.DVec3.zero()
+    let sel_v_cnt: u64 = 0u64
+    for v in 0u64..nv {
+        if vert_in_sel[v] {
+            center_sum = center_sum.add(m.positions[v])
+            sel_v_cnt += 1u64
+        }
+    }
+    let centroid = center_sum.scale(1.0 / pe_math.f64_max(sel_v_cnt.to_f64(), 1.0))
+    let inset_t = pe_math.f64_clamp(inset, 0.0, 0.99)
+
+    // Collect boundary directed edges (u -> v) whose twin (v -> u) is NOT in selection
+    let boundary_edges = Vec.new<[u32; 2]>()
+    for f in 0u64..nt {
+        if !selected[f] { continue }
+        let t = m.triangles[f]
+        let pairs: [[u32; 2]; 3] = [[t[0u64], t[1u64]], [t[1u64], t[2u64]], [t[2u64], t[0u64]]]
+        for k in 0u64..3u64 {
+            let u = pairs[k][0u64]
+            let v = pairs[k][1u64]
+            if sel_dir_edges.get(dm_edge_key_directed(v, u)) is .None {
+                boundary_edges.push([u, v])
+            }
+        }
+    }
+
+    // Duplicate vertices referenced by selected faces & offset by inset + distance
+    let dup_map = Vec.filled<u32>(nv, DM_NONE)
+    for v in 0u64..nv {
+        if !vert_in_sel[v] { continue }
+        let p = m.positions[v]
+        // Planar inset perpendicular to extrude_dir toward centroid
+        let to_c = centroid.sub(p)
+        let to_c_planar = to_c.sub(extrude_dir.scale(to_c.dot(extrude_dir)))
+        let p_new = p.add(to_c_planar.scale(inset_t)).add(extrude_dir.scale(distance))
+        dup_map[v] = m.add_vertex(p_new)
+    }
+
+    // Remap selected cap triangles to duplicated vertices
+    for f in 0u64..nt {
+        if !selected[f] { continue }
+        let t = m.triangles[f]
+        m.triangles[f] = [dup_map[t[0u64].to_u64()], dup_map[t[1u64].to_u64()], dup_map[t[2u64].to_u64()]]
+    }
+
+    // Emit outward-facing watertight side-wall quads along every boundary edge (u -> v)
+    let wall_group = 100u32
+    for bi in 0u64..boundary_edges.len() {
+        let u = boundary_edges[bi][0u64]
+        let v = boundary_edges[bi][1u64]
+        let nu = dup_map[u.to_u64()]
+        let nv_id = dup_map[v.to_u64()]
+        let _ = m.add_triangle(u, v, nv_id, wall_group)
+        let _ = m.add_triangle(u, nv_id, nu, wall_group)
+    }
+
+    m.compact_unused_vertices()
+    m.compute_normals(180.0)
+    m.compute_box_uvs(1.0)
+}
+
+// ============================================================================
+// Topological Operation 2: Manifold Edge Bevel / Chamfer
+// ============================================================================
+
+/// Utility: return all undirected sharp edges whose adjacent face normals differ by `>= angle_deg`.
+@deterministic
+pub fn DynamicMesh.select_sharp_edges(m: DynamicMesh, angle_deg: f64) -> Vec<[u32; 2]> {
+    let topo = m.build_half_edges()
+    let rad = pe_math.f64_clamp(angle_deg, 0.0, 180.0) * (pe_math.PI_F64 / 180.0)
+    let (_, cos_thresh) = pe_math.libm_sin_cos(rad)
+    let face_n = Vec.with_capacity<pe_math.DVec3>(m.triangles.len())
+    for i in 0u64..m.triangles.len() {
+        let t = m.triangles[i]
+        let a = m.positions[t[0u64].to_u64()]
+        let b = m.positions[t[1u64].to_u64()]
+        let c = m.positions[t[2u64].to_u64()]
+        face_n.push(b.sub(a).cross(c.sub(a)).normalize_or_zero())
+    }
+    let seen = DmU64Map.with_capacity(topo.undirected_edges.len())
+    let out = Vec.new<[u32; 2]>()
+    for h in 0u64..topo.half_edges.len() {
+        let he = topo.half_edges[h]
+        if he.twin == DM_NONE { continue }
+        let uk = dm_edge_key_undirected(he.origin, he.dest)
+        if seen.get(uk) is .Some(_) { continue }
+        seen.insert(uk, 1u32)
+        let f0 = he.face.to_u64()
+        let f1 = topo.half_edges[he.twin.to_u64()].face.to_u64()
+        if face_n[f0].dot(face_n[f1]) <= cos_thresh + 1.0e-9 {
+            let lo = if he.origin < he.dest { he.origin } else { he.dest }
+            let hi = if he.origin < he.dest { he.dest } else { he.origin }
+            out.push([lo, hi])
+        }
+    }
+    out
+}
+
+/// Watertight manifold edge bevel / chamfer (`width > 0`).
+/// Splits the cyclic face fan around every vertex touched by selected edges into sectors,
+/// insets each sector along its bounding beveled edges, bridges beveled edges with bevel
+/// quads, and closes multi-edge vertices (`>= 3` sectors) with outward corner polygons.
+@deterministic
+pub fn DynamicMesh.bevel_edges(mut m: DynamicMesh, edge_selection: [[u32; 2]], width: f64) {
+    if edge_selection.is_empty() || width <= 1.0e-9 || m.triangles.is_empty() { return }
+    let topo = m.build_half_edges()
+    let nv = m.positions.len()
+    let nt = m.triangles.len()
+
+    // Mark selected undirected manifold edges
+    let sel_map = DmU64Map.with_capacity(edge_selection.len())
+    let sel_list = Vec.new<[u32; 2]>()
+    for i in 0u64..edge_selection.len() {
+        let u = edge_selection[i][0u64]
+        let v = edge_selection[i][1u64]
+        if u == v || u.to_u64() >= nv || v.to_u64() >= nv { continue }
+        let uk = dm_edge_key_undirected(u, v)
+        if sel_map.get(uk) is .Some(_) { continue }
+        sel_map.insert(uk, sel_list.len().to_u32())
+        sel_list.push([if u < v { u } else { v }, if u < v { v } else { u }])
+    }
+    if sel_list.is_empty() { return }
+
+    // Precompute face unit normals
+    let face_n = Vec.with_capacity<pe_math.DVec3>(nt)
+    for f in 0u64..nt {
+        let t = m.triangles[f]
+        let a = m.positions[t[0u64].to_u64()]
+        let b = m.positions[t[1u64].to_u64()]
+        let c = m.positions[t[2u64].to_u64()]
+        face_n.push(b.sub(a).cross(c.sub(a)).normalize_or_zero())
+    }
+
+    // For every triangle corner (3*f + k), map it to its new vertex ID
+    let corner_vid = Vec.filled<u32>(nt * 3u64, DM_NONE)
+    let new_pos = Vec.with_capacity<pe_math.DVec3>(nv + sel_list.len() * 2u64)
+    let corner_caps = Vec.new<Vec<u32>>()
+    let corner_cap_normals = Vec.new<pe_math.DVec3>()
+
+    // Map directed half-edge `hid` -> vertex id assigned to its origin corner (same as corner_vid[hid])
+    for v in 0u64..nv {
+        let outs = topo.vertex_outgoing[v]
+        if outs.is_empty() { continue }
+
+        // Check whether vertex `v` is touched by at least one selected edge
+        let touched = for i in 0u64..outs.len() {
+            let he = topo.half_edges[outs[i].to_u64()]
+            if sel_map.get(dm_edge_key_undirected(he.origin, he.dest)) is .Some(_) {
+                break true
+            }
+        } else { false }
+
+        // Order outgoing half-edges around `v` in closed CCW fan order:
+        // Given outgoing `h` on face `f`, `h.prev` enters `v`, and `h.prev.twin` is the next outgoing half-edge CCW!
+        let fan = Vec.with_capacity<u32>(outs.len())
+        let start_h = outs[0u64]
+        // Prefer starting at a beveled outgoing half-edge so sectors align cleanly
+        for i in 0u64..outs.len() {
+            let he = topo.half_edges[outs[i].to_u64()]
+            if sel_map.get(dm_edge_key_undirected(he.origin, he.dest)) is .Some(_) {
+                start_h = outs[i]
+                break
+            }
+        }
+        let closed_fan = true
+        let cur = start_h
+        for _ in 0u64..outs.len() {
+            fan.push(cur)
+            let prev_he = topo.half_edges[topo.half_edges[cur.to_u64()].prev.to_u64()]
+            if prev_he.twin == DM_NONE {
+                closed_fan = false
+                break
+            }
+            cur = prev_he.twin
+            if cur == start_h { break }
+        }
+        if !touched || !closed_fan || fan.len() != outs.len() {
+            // Unbeveled vertex (or open boundary vertex): keep single vertex
+            let nid = new_pos.len().to_u32()
+            new_pos.push(m.positions[v])
+            for i in 0u64..outs.len() { corner_vid[outs[i].to_u64()] = nid }
+            continue
+        }
+
+        // Partition cyclic fan into contiguous unbeveled sectors bounded by selected edges
+        let nf = fan.len()
+        let is_bev = Vec.with_capacity<bool>(nf)
+        let bev_cnt: u64 = 0u64
+        for i in 0u64..nf {
+            let he = topo.half_edges[fan[i].to_u64()]
+            let b = sel_map.get(dm_edge_key_undirected(he.origin, he.dest)) is .Some(_)
+            is_bev.push(b)
+            if b { bev_cnt += 1u64 }
+        }
+
+        if bev_cnt <= 1u64 {
+            // Pinched endpoint of an open bevel chain: 1 sector, stays at original vertex (watertight!)
+            let nid = new_pos.len().to_u32()
+            new_pos.push(m.positions[v])
+            for i in 0u64..nf { corner_vid[fan[i].to_u64()] = nid }
+            continue
+        }
+
+        // Split into `bev_cnt` sectors (since fan[0] is beveled, sectors start at every index where is_bev[i])
+        let p_v = m.positions[v]
+        let min_edge_len = 1.0e30
+        for i in 0u64..nf {
+            let dest = topo.half_edges[fan[i].to_u64()].dest.to_u64()
+            let el = m.positions[dest].sub(p_v).length()
+            if el < min_edge_len { min_edge_len = el }
+        }
+        let max_off = pe_math.f64_min(width * 2.5, min_edge_len * 0.45)
+
+        let sec_verts = Vec.with_capacity<u32>(bev_cnt)
+        let v_nrm_sum = pe_math.DVec3.zero()
+        let i: u64 = 0u64
+        while i < nf {
+            // Sector starts at beveled edge fan[i], continues until next beveled edge fan[end_idx % nf]
+            let s_start = i
+            let s_end = i + 1u64
+            while s_end < nf && !is_bev[s_end] { s_end += 1u64 }
+            let next_bev_idx = s_end % nf
+
+            // First face in sector is fan[s_start].face (bounded on CW side by beveled edge fan[s_start])
+            let h_first = topo.half_edges[fan[s_start].to_u64()]
+            let f_first = h_first.face.to_u64()
+            let d0 = m.positions[h_first.dest.to_u64()].sub(p_v).normalize_or_zero()
+            let w0 = m.positions[topo.half_edges[h_first.next.to_u64()].dest.to_u64()].sub(p_v)
+            let in0_raw = face_n[f_first].cross(d0).normalize_or_zero()
+            let in0 = if in0_raw.dot(w0) < 0.0 { in0_raw.neg() } else { in0_raw }
+
+            // Last face in sector is fan[s_end - 1].face (bounded on CCW side by beveled edge fan[next_bev_idx])
+            let h_last = topo.half_edges[fan[s_end - 1u64].to_u64()]
+            let f_last = h_last.face.to_u64()
+            let h_end_bev = topo.half_edges[fan[next_bev_idx].to_u64()]
+            let d1 = m.positions[h_end_bev.dest.to_u64()].sub(p_v).normalize_or_zero()
+            let w1 = m.positions[h_last.dest.to_u64()].sub(p_v)
+            let in1_raw = d1.cross(face_n[f_last]).normalize_or_zero()
+            let in1 = if in1_raw.dot(w1) < 0.0 { in1_raw.neg() } else { in1_raw }
+
+            // Compute angle-weighted interior direction across all fan triangles in this sector
+            // so reflex (> 180 deg) and non-coplanar corners never collapse or invert `in0 + in1`.
+            let sec_mid = pe_math.DVec3.zero()
+            for k in s_start..s_end {
+                let hk = topo.half_edges[fan[k].to_u64()]
+                let r0 = m.positions[hk.dest.to_u64()].sub(p_v).normalize_or_zero()
+                let r1 = m.positions[topo.half_edges[hk.next.to_u64()].dest.to_u64()].sub(p_v).normalize_or_zero()
+                let ang_k = std.f64.acos(pe_math.f64_clamp(r0.dot(r1), -1.0, 1.0))
+                let mid_k = r0.add(r1).normalize_or_zero()
+                sec_mid = sec_mid.add(mid_k.scale(ang_k))
+            }
+            let sec_mid_dir = sec_mid.normalize_or_zero()
+
+            let sum_in = in0.add(in1)
+            let sum_len = sum_in.length()
+            let dot_in = pe_math.f64_clamp(in0.dot(in1), -1.0, 1.0)
+            let sin_half = pe_math.f64_max(std.f64.sqrt(pe_math.f64_max((1.0 + dot_in) * 0.5, 0.0)), 0.25)
+            let bis_dir = if sum_len > 1.0e-5 {
+                let cand = sum_in.scale(1.0 / sum_len)
+                if sec_mid_dir.length_squared() > 1.0e-12 && cand.dot(sec_mid_dir) < -0.15 {
+                    sec_mid_dir
+                } else {
+                    cand
+                }
+            } else if sec_mid_dir.length_squared() > 1.0e-12 {
+                sec_mid_dir
+            } else {
+                in0
+            }
+            let off_clamped = bis_dir.scale(pe_math.f64_min(width / sin_half, max_off))
+
+            let sv_id = new_pos.len().to_u32()
+            new_pos.push(p_v.add(off_clamped))
+            sec_verts.push(sv_id)
+            for k in s_start..s_end {
+                corner_vid[fan[k].to_u64()] = sv_id
+                v_nrm_sum = v_nrm_sum.add(face_n[topo.half_edges[fan[k].to_u64()].face.to_u64()])
+            }
+            i = s_end
+        }
+
+        if sec_verts.len() >= 3u64 {
+            corner_caps.push(move sec_verts)
+            corner_cap_normals.push(v_nrm_sum.normalize_or_zero())
+        }
+    }
+
+    // 1. Rebuild original triangles using their inset sector vertices
+    let new_tris = Vec.with_capacity<[u32; 3]>(nt + sel_list.len() * 2u64 + corner_caps.len() * 2u64)
+    let new_grps = Vec.with_capacity<u32>(nt + sel_list.len() * 2u64 + corner_caps.len() * 2u64)
+    for f in 0u64..nt {
+        let base = f * 3u64
+        let a = corner_vid[base]
+        let b = corner_vid[base + 1u64]
+        let c = corner_vid[base + 2u64]
+        if a != b && b != c && c != a {
+            new_tris.push([a, b, c])
+            new_grps.push(if f < m.poly_groups.len() { m.poly_groups[f] } else { 0u32 })
+        }
+    }
+
+    // 2. Emit beveled edge ribbon quads (or pinched triangles) for every selected manifold edge
+    let emitted_edge = DmU64Map.with_capacity(sel_list.len())
+    for h in 0u64..topo.half_edges.len() {
+        let he = topo.half_edges[h]
+        if he.twin == DM_NONE { continue }
+        let uk = dm_edge_key_undirected(he.origin, he.dest)
+        if sel_map.get(uk) is .None { continue }
+        if emitted_edge.get(uk) is .Some(_) { continue }
+        emitted_edge.insert(uk, 1u32)
+
+        // Half-edge `h` runs u -> v on Left face (its corners are `h` at u and `h.next` at v)
+        // Twin `tw` runs v -> u on Right face (its corners are `tw` at v and `tw.next` at u)
+        // To match opposite half-edges seamlessly:
+        // Left face uses (u_L -> v_L), Right face uses (v_R -> u_R).
+        // So bevel quad must run (v_L -> u_L -> u_R -> v_R)!
+        let u_l = corner_vid[h]
+        let v_l = corner_vid[he.next.to_u64()]
+        let tw = he.twin.to_u64()
+        let v_r = corner_vid[tw]
+        let u_r = corner_vid[topo.half_edges[tw].next.to_u64()]
+
+        if u_l != u_r && v_l != v_r {
+            new_tris.push([v_l, u_l, u_r]); new_grps.push(200u32)
+            new_tris.push([v_l, u_r, v_r]); new_grps.push(200u32)
+        } else if u_l == u_r && v_l != v_r {
+            new_tris.push([v_l, u_l, v_r]); new_grps.push(200u32)
+        } else if v_l == v_r && u_l != u_r {
+            new_tris.push([v_l, u_l, u_r]); new_grps.push(200u32)
+        }
+    }
+
+    // 3. Emit outward vertex corner cap polygons for >= 3-sector vertices.
+    // In `sec_verts`, sector k+1 sits CCW around v after sector k.
+    // The bevel quad on the edge between sector k (Right) and sector k+1 (Left) emits edge
+    // `u_L -> u_R` = `sec[k+1] -> sec[k]`, so every corner cap boundary MUST traverse
+    // `sec[k] -> sec[k+1]` consistently (NEVER flip individual fan triangles!).
+    let empty_holes = Vec.new<u64>()
+    for ci in 0u64..corner_caps.len() {
+        let cap = corner_caps[ci]
+        let k = cap.len()
+        if k < 3u64 { continue }
+        if k == 3u64 {
+            let a = cap[0u64]
+            let b = cap[1u64]
+            let c = cap[2u64]
+            if a != b && b != c && c != a {
+                new_tris.push([a, b, c]); new_grps.push(201u32)
+            }
+            continue
+        }
+
+        // For valence >= 4 (including concave / reflex / saddle corner polygons), project onto
+        // the polygon's Newell plane and earcut-triangulate while strictly preserving global
+        // cyclic boundary orientation `cap[s] -> cap[(s + 1) % k]`.
+        let newell = pe_math.DVec3.zero()
+        let center = pe_math.DVec3.zero()
+        for s in 0u64..k {
+            let p = new_pos[cap[s].to_u64()]
+            let q = new_pos[cap[(s + 1u64) % k].to_u64()]
+            center = center.add(p)
+            newell = newell.add(pe_math.DVec3.new(
+                (p.y - q.y) * (p.z + q.z),
+                (p.z - q.z) * (p.x + q.x),
+                (p.x - q.x) * (p.y + q.y),
+            ))
+        }
+        center = center.scale(1.0 / k.to_f64())
+        let proj_n = if newell.length_squared() > 1.0e-18 {
+            newell.normalize()
+        } else if corner_cap_normals[ci].length_squared() > 1.0e-18 {
+            corner_cap_normals[ci].normalize()
+        } else {
+            pe_math.DVec3.unit_y()
+        }
+        let (u_ax, v_ax, _) = dm_orthonormal_basis(proj_n)
+        let pts = Vec.with_capacity<[f64; 2]>(k)
+        for s in 0u64..k {
+            let rel = new_pos[cap[s].to_u64()].sub(center)
+            pts.push([rel.dot(u_ax), rel.dot(v_ax)])
+        }
+        let area2d = dm_signed_area_2d(pts.view_of())
+        let flat = Vec.with_capacity<f64>(k * 2u64)
+        for s in 0u64..k {
+            flat.push(pts[s][0u64])
+            flat.push(if area2d < 0.0 { -pts[s][1u64] } else { pts[s][1u64] })
+        }
+
+        let used_earcut = false
+        let ear_res = try pe_math.triangulate_2d(flat.view_of(), empty_holes.view_of())
+        if ear_res is .Ok(tris) && tris.len() == (k - 2u64) * 3u64 {
+            let fwd_hits: u64 = 0u64
+            let bwd_hits: u64 = 0u64
+            let valid_tri = true
+            let nt_ear = k - 2u64
+            for ti in 0u64..nt_ear {
+                let ia = tris[ti * 3u64]
+                let ib = tris[ti * 3u64 + 1u64]
+                let ic = tris[ti * 3u64 + 2u64]
+                if ia >= k || ib >= k || ic >= k || ia == ib || ib == ic || ic == ia {
+                    valid_tri = false
+                    break
+                }
+                let pa = new_pos[cap[ia].to_u64()]
+                let pb = new_pos[cap[ib].to_u64()]
+                let pc = new_pos[cap[ic].to_u64()]
+                if pb.sub(pa).cross(pc.sub(pa)).length() < 1.0e-12 {
+                    valid_tri = false
+                    break
+                }
+                let pairs: [[u64; 2]; 3] = [[ia, ib], [ib, ic], [ic, ia]]
+                for pi in 0u64..3u64 {
+                    let u = pairs[pi][0u64]
+                    let v = pairs[pi][1u64]
+                    if v == (u + 1u64) % k { fwd_hits += 1u64 }
+                    else if u == (v + 1u64) % k { bwd_hits += 1u64 }
+                }
+            }
+            if valid_tri && ((fwd_hits == k && bwd_hits == 0u64) || (bwd_hits == k && fwd_hits == 0u64)) {
+                let flip_all = bwd_hits == k
+                for ti in 0u64..nt_ear {
+                    let a = cap[tris[ti * 3u64]]
+                    let b = cap[tris[ti * 3u64 + 1u64]]
+                    let c = cap[tris[ti * 3u64 + 2u64]]
+                    if flip_all {
+                        new_tris.push([a, c, b]); new_grps.push(201u32)
+                    } else {
+                        new_tris.push([a, b, c]); new_grps.push(201u32)
+                    }
+                }
+                used_earcut = true
+            }
+        }
+        if !used_earcut {
+            // Guaranteed manifold fallback for warped 3D saddle polygons: centroid star fan
+            // traversing `cap[s] -> cap[(s + 1) % k]` around every boundary edge.
+            let cid = new_pos.len().to_u32()
+            new_pos.push(center)
+            for s in 0u64..k {
+                let a = cap[s]
+                let b = cap[(s + 1u64) % k]
+                if a != b {
+                    new_tris.push([cid, a, b]); new_grps.push(201u32)
+                }
+            }
+        }
+    }
+
+    let out_nv = new_pos.len()
+    m.positions = move new_pos
+    m.normals = Vec.filled<pe_math.DVec3>(out_nv, pe_math.DVec3.unit_y())
+    m.uvs = Vec.filled<pe_math.Vec2>(out_nv, pe_math.Vec2.zero())
+    m.triangles = move new_tris
+    m.poly_groups = move new_grps
+    m.compact_unused_vertices()
+    m.compute_normals(180.0)
+    m.compute_box_uvs(1.0)
+}

@@ -1,0 +1,428 @@
+/// Limits and errors of an import, and helpers for bytes, strings and paths.
+namespace pe_importers
+
+// ============================================================================
+// Constants & Limits (matching `plugins/importers/src/model/{pipeline,gltf_scene,usd_scene,obj_scene}.rs`)
+// ============================================================================
+
+pub const MAX_IMPORT_NODES: u64         = 65_536u64
+pub const MAX_IMPORT_MESHES: u64        = 65_536u64
+pub const MAX_IMPORT_MATERIALS: u64     = 16_384u64
+pub const MAX_IMPORT_IMAGES: u64        = 4_096u64
+pub const MAX_IMPORT_ACCESSORS: u64     = 262_144u64
+pub const MAX_IMPORT_BUFFER_VIEWS: u64  = 262_144u64
+pub const MAX_IMPORT_CLIPS: u64         = 1_024u64
+pub const MAX_IMPORT_DEPTH: u64         = 96u64
+pub const MAX_LEGACY_DEPTH: u64         = 256u64
+pub const MAX_IMPORT_VERTICES: u64      = 16_777_216u64
+pub const MAX_IMPORT_TRIANGLES: u64     = 16_777_216u64
+pub const MAX_IMPORT_MORPH_TARGETS: u64 = 256u64
+pub const MAX_IMPORT_KEYS: u64          = 4_194_304u64
+pub const MAX_ZIP_ENTRIES: u64          = 4_096u64
+pub const MAX_ZIP_TOTAL_BYTES: u64      = 256u64 * 1024u64 * 1024u64
+pub const DEFAULT_FUEL_BUDGET: u64      = 50_000_000u64
+/// Both the CLI and the standalone meter reserve four copies of the input
+/// and a small fixed workspace. Keep the local authoring envelope usable
+/// through the largest permitted file. Explicit and untrusted caps are separate.
+pub const DEFAULT_MODEL_FILE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+pub const DEFAULT_MEM_BUDGET: u64 = DEFAULT_MODEL_FILE_BYTES * 4u64 + 4096u64
+pub const CARRIED_EXTRAS_VERSION: u64   = 1u64
+
+// ============================================================================
+// Error Type
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum ImportError {
+    InvalidFormat { reason: str }
+    InvalidData { reason: str }
+    Truncated { reason: str }
+    LimitExceeded { reason: str }
+    Unsupported { reason: str }
+    ValidationFailed { reason: str }
+    FuelExhausted { consumed: u64, limit: u64 }
+    CodecUnavailable { codec: str }
+}
+
+pub fn ImportError.message(e: ImportError) -> str {
+    match e {
+        .InvalidFormat { reason } => reason.clone()
+        .InvalidData { reason } => reason.clone()
+        .Truncated { reason } => reason.clone()
+        .LimitExceeded { reason } => reason.clone()
+        .Unsupported { reason } => reason.clone()
+        .ValidationFailed { reason } => reason.clone()
+        .FuelExhausted { consumed, limit } => "fuel budget exceeded (${consumed}/${limit})"
+        .CodecUnavailable { codec } => "native codec unavailable: ${codec}"
+    }
+}
+
+// ============================================================================
+// Import Limits & Configuration
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ImportLimits {
+    pub max_file_bytes: u64
+    pub max_vertices: u64
+    pub max_triangles: u64
+    pub max_nodes: u64
+    pub max_materials: u64
+    pub max_images: u64
+    pub max_clips: u64
+    pub max_keys: u64
+    pub max_depth: u64
+    pub max_morph_targets: u64
+    pub max_pixel_bytes: u64
+    pub fuel_budget: u64
+    pub memory_budget: u64
+}
+
+pub fn ImportLimits.default() -> ImportLimits {
+    ImportLimits {
+        max_file_bytes: DEFAULT_MODEL_FILE_BYTES
+        max_vertices: MAX_IMPORT_VERTICES
+        max_triangles: MAX_IMPORT_TRIANGLES
+        max_nodes: MAX_IMPORT_NODES
+        max_materials: MAX_IMPORT_MATERIALS
+        max_images: MAX_IMPORT_IMAGES
+        max_clips: MAX_IMPORT_CLIPS
+        max_keys: MAX_IMPORT_KEYS
+        max_depth: MAX_IMPORT_DEPTH
+        max_morph_targets: MAX_IMPORT_MORPH_TARGETS
+        max_pixel_bytes: 256u64 * 1024u64 * 1024u64
+        fuel_budget: DEFAULT_FUEL_BUDGET
+        memory_budget: DEFAULT_MEM_BUDGET
+    }
+}
+
+/// The authoring host checks the original against the project's conversion
+/// limit before reading. Account for the checked bytes without changing any
+/// independent depth, vertex, pixel, archive or untrusted decoder ceilings.
+pub fn ImportLimits.verified_model(bytes: u64) -> ImportLimits {
+    let limits = ImportLimits.default()
+    if bytes > limits.max_file_bytes && bytes <= world.SAFE_MAX_BYTES {
+        limits.max_file_bytes = bytes
+        limits.memory_budget = bytes * 4u64 + 4096u64
+    }
+    move limits
+}
+
+pub fn ImportLimits.strict_untrusted() -> ImportLimits {
+    ImportLimits {
+        max_file_bytes: 32u64 * 1024u64 * 1024u64
+        max_vertices: 2_000_000u64
+        max_triangles: 2_000_000u64
+        max_nodes: 8_192u64
+        max_materials: 1_024u64
+        max_images: 512u64
+        max_clips: 256u64
+        max_keys: 524_288u64
+        max_depth: 96u64
+        max_morph_targets: 128u64
+        max_pixel_bytes: 64u64 * 1024u64 * 1024u64
+        fuel_budget: 2_000_000u64
+        memory_budget: 32u64 * 1024u64 * 1024u64
+    }
+}
+
+// ============================================================================
+// Byte & String Helpers
+// ============================================================================
+
+@inline
+pub fn read_u16_le(b: [u8], at: u64) -> u16 fails { ImportError } {
+    if at > b.len() || b.len() - at < 2u64 { fail .Truncated { reason: "unexpected EOF reading u16_le" } }
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+@inline
+pub fn read_u16_be(b: [u8], at: u64) -> u16 fails { ImportError } {
+    if at > b.len() || b.len() - at < 2u64 { fail .Truncated { reason: "unexpected EOF reading u16_be" } }
+    (b[at].to_u16() << 8u16) | b[at + 1u64].to_u16()
+}
+
+@inline
+pub fn read_i16_le(b: [u8], at: u64) -> i16 fails { ImportError } {
+    read_u16_le(b, at)?.to_i16()
+}
+
+@inline
+pub fn read_i16_be(b: [u8], at: u64) -> i16 fails { ImportError } {
+    read_u16_be(b, at)?.to_i16()
+}
+
+@inline
+pub fn read_u32_le(b: [u8], at: u64) -> u32 fails { ImportError } {
+    if at > b.len() || b.len() - at < 4u64 { fail .Truncated { reason: "unexpected EOF reading u32_le" } }
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+@inline
+pub fn read_u32_be(b: [u8], at: u64) -> u32 fails { ImportError } {
+    if at > b.len() || b.len() - at < 4u64 { fail .Truncated { reason: "unexpected EOF reading u32_be" } }
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1u64].to_u32() << 16u32)
+        | (b[at + 2u64].to_u32() << 8u32)
+        | b[at + 3u64].to_u32()
+}
+
+@inline
+pub fn read_i32_le(b: [u8], at: u64) -> i32 fails { ImportError } {
+    read_u32_le(b, at)?.to_i32()
+}
+
+@inline
+pub fn read_i32_be(b: [u8], at: u64) -> i32 fails { ImportError } {
+    read_u32_be(b, at)?.to_i32()
+}
+
+@inline
+pub fn read_u64_le(b: [u8], at: u64) -> u64 fails { ImportError } {
+    if at > b.len() || b.len() - at < 8u64 { fail .Truncated { reason: "unexpected EOF reading u64_le" } }
+    let lo = read_u32_le(b, at)?.to_u64()
+    let hi = read_u32_le(b, at + 4u64)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+@inline
+pub fn read_u64_be(b: [u8], at: u64) -> u64 fails { ImportError } {
+    if at > b.len() || b.len() - at < 8u64 { fail .Truncated { reason: "unexpected EOF reading u64_be" } }
+    let hi = read_u32_be(b, at)?.to_u64()
+    let lo = read_u32_be(b, at + 4u64)?.to_u64()
+    (hi << 32u64) | lo
+}
+
+@inline
+pub fn read_f32_le(b: [u8], at: u64) -> f32 fails { ImportError } {
+    std.f32.from_bits(read_u32_le(b, at)?)
+}
+
+@inline
+pub fn read_f32_be(b: [u8], at: u64) -> f32 fails { ImportError } {
+    std.f32.from_bits(read_u32_be(b, at)?)
+}
+
+@inline
+pub fn read_f64_le(b: [u8], at: u64) -> f64 fails { ImportError } {
+    std.f64.from_bits(read_u64_le(b, at)?)
+}
+
+@inline
+pub fn read_f64_be(b: [u8], at: u64) -> f64 fails { ImportError } {
+    std.f64.from_bits(read_u64_be(b, at)?)
+}
+
+@inline
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+@inline
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@inline
+pub fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xffff_ffffu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+@inline
+pub fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+@inline
+pub fn push_f64_le(mut out: Vec<u8>, v: f64) {
+    push_u64_le(mut out, std.f64.to_bits(v))
+}
+
+pub fn push_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let n = src.len()
+    if n == 0u64 { return }
+    dst.reserve(n)
+    for i in 0u64..n { dst.push(src[i]) }
+}
+
+pub fn push_str_bytes(mut dst: Vec<u8>, s: str) {
+    let raw: [u8] = s
+    push_bytes(mut dst, raw)
+}
+
+pub fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if data[i] != prefix[i] { return false }
+    }
+    true
+}
+
+pub fn bytes_starts_with_str(data: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    bytes_starts_with(data, p)
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push(c + 32u8)
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn str_slice(s: str, start: u64, end: u64) -> str {
+    let raw: [u8] = s
+    let n = raw.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else { end }
+    if b <= a { return "" }
+    std.text.from_utf8_lossy(raw[a..b])
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+pub fn str_split_ws(s: str) -> Vec<str> {
+    let raw: [u8] = s
+    let out = Vec.new<str>()
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(raw[i]) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ascii_ws(raw[i]) { i += 1u64 }
+        out.push(std.text.from_utf8_lossy(raw[start..i]))
+    }
+    out
+}
+
+pub fn str_find_byte(s: str, needle: u8) -> Option<u64> {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        if raw[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn str_rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let raw: [u8] = s
+    let i = raw.len()
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn parse_f32_finite(token: str) -> f32 fails { ImportError } {
+    let v = std.num.parse_f64(token) catch {
+        std.Malformed => fail .InvalidData { reason: "invalid float token: ${token}" }
+    }
+    let f = v.to_f32()
+    if !std.f32.is_finite(f) {
+        fail .InvalidData { reason: "non-finite float token: ${token}" }
+    }
+    f
+}
+
+pub fn parse_f64_finite(token: str) -> f64 fails { ImportError } {
+    let v = std.num.parse_f64(token) catch {
+        std.Malformed => fail .InvalidData { reason: "invalid float token: ${token}" }
+    }
+    if !std.f64.is_finite(v) {
+        fail .InvalidData { reason: "non-finite float token: ${token}" }
+    }
+    v
+}
+
+pub fn parse_i64_strict(token: str) -> i64 fails { ImportError } {
+    std.num.parse_i64(token) catch {
+        _ => fail .InvalidData { reason: "invalid integer token: ${token}" }
+    }
+}
+
+pub fn parse_u64_strict(token: str) -> u64 fails { ImportError } {
+    std.num.parse_u64(token) catch {
+        _ => fail .InvalidData { reason: "invalid unsigned integer token: ${token}" }
+    }
+}
+
+pub fn normalize_archive_path(path: str) -> str {
+    let clean = path.replace("\\", "/")
+    let raw: [u8] = clean
+    let parts = Vec.new<str>()
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        while i < n && raw[i] == 47u8 { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && raw[i] != 47u8 { i += 1u64 }
+        let seg = std.text.from_utf8_lossy(raw[start..i])
+        if seg == "." || seg.is_empty() {
+            // skip
+        } else if seg == ".." {
+            if !parts.is_empty() {
+                parts.truncate(parts.len() - 1u64)
+            }
+        } else {
+            parts.push(move seg)
+        }
+    }
+    let out: str = ""
+    for k in 0u64..parts.len() {
+        if k > 0u64 { out = "${out}/${parts[k]}" } else { out = parts[k].clone() }
+    }
+    out
+}
+
+pub fn parent_dir(path: str) -> str {
+    let clean = normalize_archive_path(path)
+    match str_rfind_byte(clean, 47u8) {
+        .Some(pos) => str_slice(clean, 0u64, pos)
+        .None => ""
+    }
+}
+
+pub fn file_basename(path: str) -> str {
+    let clean = normalize_archive_path(path)
+    match str_rfind_byte(clean, 47u8) {
+        .Some(pos) => str_slice(clean, pos + 1u64, clean.len())
+        .None => clean
+    }
+}
+
+pub fn join_relative_path(base_file: str, rel: str) -> str {
+    let clean_rel = rel.replace("\\", "/").replace("%20", " ")
+    let dir = parent_dir(base_file)
+    if dir.is_empty() {
+        normalize_archive_path(clean_rel)
+    } else {
+        normalize_archive_path("${dir}/${clean_rel}")
+    }
+}

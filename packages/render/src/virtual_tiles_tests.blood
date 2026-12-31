@@ -1,0 +1,153 @@
+/// Tests of `virtual_tiles.blood`.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Unit tests (1:1 parity with `crates/render/src/materials/tiles.rs::tests`)
+// ---------------------------------------------------------------------------
+
+test "virtual_tiles: side_for_limit respects budget and texture dimension cap" {
+    assert vt_side_for_limit(8u64 << 20u64, .Bc7, 8192u32) == 15u32
+    assert vt_side_for_limit(64u64 << 20u64, .Bc7, 8192u32) == 42u32
+    assert vt_side_for_limit(64u64 << 20u64, .Rgba8, 8192u32) == 21u32
+    assert vt_side_for_limit(0u64, .Bc7, 8192u32) == 0u32
+    assert vt_side_for_limit(512u64 << 20u64, .Bc7, 8192u32) == 60u32
+    assert vt_side_for_limit(512u64 << 20u64, .Bc7, 16384u32) > 100u32
+}
+
+test "virtual_tiles: small cache biases 3 visible 4K layers down so requestedTiles <= slots and blurredLayers == 3" {
+    let layers = Vec.new<art.MaterialLayer>()
+    for slot in 16u32..20u32 {
+        let l = art.MaterialLayer.default_slot(slot, "plate${slot}", art.MAT_FLAG_MODEL)
+        l.virtual_edge = .Some(4096u32)
+        layers.push(move l)
+    }
+    // 8 MiB BC7 cache -> side 15 -> 225 slots.
+    let side = vt_side_for_limit(8u64 << 20u64, .Bc7, 8192u32)
+    assert side == 15u32
+    let r = VirtualResidency.new(layers.view_of(), side)?
+    // Simulate near-tiles view: 3 visible 4K layers (16, 17, 18) requesting level-0 tiles across screen.
+    let bits = Vec.filled<u32>(r.words.to_u64(), 0u32)
+    let mark = |res: VirtualResidency, mut b: Vec<u32>, slot: u32, x0: u32, x1: u32, y0: u32, y1: u32| {
+        let .Some(e) = res.entries[slot.to_u64()] else { return }
+        let count = art.vt_tiles(e.edge, 0u32)
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let bit = e.bit + y * count + x
+                b[(bit >> 5u32).to_u64()] |= 1u32 << (bit & 31u32)
+            }
+        }
+    }
+    // Center plate 17 sees 18x18 level-0 tiles (~324 > 225); neighbors 16 & 18 see 6x18 each (~108 each).
+    mark(r, mut bits, 16u32, 26u32, 32u32, 7u32, 25u32)
+    mark(r, mut bits, 17u32, 7u32, 25u32, 7u32, 25u32)
+    mark(r, mut bits, 18u32, 0u32, 6u32, 7u32, 25u32)
+    r.frame += 1u64
+    r.consume(bits.view_of())
+    assert r.blurred == 3u64
+    assert r.stats.requested <= side * side
+    // Place all wanted tiles -> next consume reports missingTiles == 0.
+    let todo = r.wanted.clone()
+    for i in 0u64..todo.len() { assert !(r.place(todo[i]) is .None) }
+    r.frame += 1u64
+    r.consume(bits.view_of())
+    assert r.blurred == 3u64
+    assert r.stats.missing == 0u32
+    assert r.stats.requested <= side * side
+    // Under a large cache (side 60 -> 3600 slots), the same feedback wants > 225 tiles with 0 blurred layers.
+    let large = VirtualResidency.new(layers.view_of(), 60u32)?
+    large.frame += 1u64
+    large.consume(bits.view_of())
+    assert large.blurred == 0u64
+    assert large.stats.requested > side * side
+}
+
+test "virtual_tiles: resize preserves needed tiles and rebuilds page table" {
+    let l = art.MaterialLayer.default_slot(1u32, "plate", art.MAT_FLAG_MODEL)
+    l.virtual_edge = .Some(4096u32)
+    let r = VirtualResidency.new([move l], 12u32)?
+    let bits = Vec.filled<u32>(r.words.to_u64(), 0u32)
+    let .Some(e) = r.entries[1u64] else { assert false; return }
+    let count = art.vt_tiles(e.edge, 0u32)
+    for y in 0u32..4u32 {
+        for x in 0u32..4u32 {
+            let bit = e.bit + y * count + x
+            bits[(bit >> 5u32).to_u64()] |= 1u32 << (bit & 31u32)
+        }
+    }
+    r.frame = 1u64
+    r.consume(bits.view_of())
+    let todo = r.wanted.clone()
+    for i in 0u64..todo.len() { assert !(r.place(todo[i]) is .None) }
+    let moves = r.resize(5u32)
+    assert r.side == 5u32 && r.resident.len() == moves.len()
+    let _ = r.rebuild_dirty()
+    assert r.lookup(1u32, 0u32, 3u32, 3u32) != 0u32
+}
+
+test "virtual_tiles: PoolLimits preserves explicit virtualCacheMiB=8 so small 48 MiB pool splits 8 MiB tiles / 40 MiB arrays" {
+    let mib = 1u64 << 20u64
+    let own = BudgetOverrides { texture_pool_mib: .Some(48u32), virtual_cache_mib: .Some(8u32), ..BudgetOverrides.none() }
+    let asked = resolve_render_budgets(.Standard, own, 8192u32)
+    let limits = PoolLimits.of(asked, .None)
+    let room = TextureRoom.of(limits, .Standard)
+    assert room.pool == 48u64 * mib
+    assert room.tiles == 8u64 * mib
+    let layers = Vec.new<art.MaterialLayer>()
+    for i in 0u32..16u32 {
+        let l = art.MaterialLayer.default_slot(i, "a${i}", art.MAT_FLAG_MODEL)
+        l.detail_edge = .Some(2048u32)
+        layers.push(move l)
+    }
+    for i in 16u32..20u32 {
+        let l = art.MaterialLayer.default_slot(i, "v${i}", art.MAT_FLAG_MODEL)
+        l.virtual_edge = .Some(4096u32)
+        layers.push(move l)
+    }
+    let layout = art.DetailLayout.new(layers.view_of())?
+    let shares = share_textures(layers.view_of(), layout, .Bc7, room)
+    assert shares[0u64] == 8u64 * mib
+    assert shares[1u64] == 40u64 * mib
+    let split = split_pairs(layout.count, shares[1u64], pair_bytes(.Bc7), 1008u32)
+    assert split[0u64] == 10u32 && split[1u64] == 1u32
+}
+
+test "virtual_tiles: seek clears history and advances seen frame" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let l = art.MaterialLayer.default_slot(0u32, "grid", art.MAT_FLAG_MODEL)
+    l.virtual_edge = .Some(4096u32)
+    l.height = .Some(0.02f32)
+    let vt = VirtualTiles.new(mut k, [move l], .Bc7, 64u64 << 20u64, 8192u32)?
+    assert vt.active() && !vt.found()
+    vt.state.frame = 10u64
+    vt.history.push([1u32])
+    assert vt.found()
+    vt.seek()
+    assert vt.history.is_empty() && vt.seen == 11u64 && !vt.found()
+    let tw = vt.state.table_words()
+    assert std.f32.from_bits(tw[art.MAX_LAYERS * 4u64]) == 0.02f32
+}
+
+test "virtual_tiles: fresh capture clears atlas mappings and rejects earlier feedback" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let l = art.MaterialLayer.default_slot(0u32, "floor", art.MAT_FLAG_MODEL)
+    l.virtual_edge = .Some(4096u32)
+    let layers = [move l]
+    let vt = VirtualTiles.new(mut k, layers, .Bc7, 64u64 << 20u64, 8192u32)?
+    let side = vt.state.side
+    let bits = Vec.filled<u32>(vt.state.words.to_u64(), 0u32)
+    bits[0u64] = 1u32
+    vt.state.frame = 17u64
+    vt.state.consume(bits.view_of())
+    let wanted = vt.state.wanted.clone()
+    for i in 0u64..wanted.len() { assert vt.state.place(wanted[i]) is .Some(_) }
+    let _ = vt.state.rebuild_dirty()
+    assert !vt.state.resident.is_empty()
+    vt.history.push(move bits)
+    vt.samples = 8u64
+    vt.fresh_capture(layers)?
+    assert vt.state.side == side && vt.state.resident.is_empty() && vt.state.dirty[0u64]
+    assert vt.seen == 18u64 && vt.readback_frame == 17u64 && vt.samples == 0u64
+    assert vt.history.is_empty() && !vt.found()
+    let _ = vt.state.rebuild_dirty()
+    assert vt.state.lookup(0u32, 0u32, 0u32, 0u32) == 0u32
+}

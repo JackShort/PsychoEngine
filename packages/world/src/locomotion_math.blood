@@ -1,0 +1,205 @@
+/// Small mathematical helpers of locomotion.
+namespace world
+
+pub const LOCO_PI: f32 = 3.14159265358979323846f32
+pub const LOCO_TAU: f32 = 6.28318530717958647692f32
+/// Part of a renewed pin's offset left after each tick, half of it after two (`FRAC_1_SQRT_2`).
+pub const LOCO_SETTLE: f32 = 0.70710678118654752440f32
+pub const MOTION_HORIZONS: [f32; 3] = [0.2f32, 0.4f32, 0.7f32]
+pub const MAX_MOTION_SAMPLES: u64 = 262_144u64
+pub const MAX_MOTION_CLIPS: u64 = 4096u64
+pub const MAX_CLIP_MARKERS: u64 = 4096u64
+pub const MAX_MOTION_ROOT_SAMPLES_PER_CLIP: u64 = 65_537u64
+pub const MAX_MOTION_ROOT_SAMPLES: u64 = 1_048_576u64
+
+// ============================================================================
+// 1. Portable Math Helpers (Exact glam/libm Parity)
+// ============================================================================
+
+@deterministic
+priv fn loco_rem_euclid(a: f32, b: f32) -> f32 {
+    let r = a % b
+    if r < 0.0f32 { r + std.f32.abs(b) } else { r }
+}
+
+@deterministic
+priv fn loco_heading(v: pe_math.Vec2) -> f32 {
+    // Matches `glam::Vec2::new(v.y, v.x).to_angle()` == `atan2(v.x, v.y)`
+    std.f32.atan2(v.x, v.y)
+}
+
+@deterministic
+priv fn loco_wrap(a: f32) -> f32 {
+    loco_rem_euclid(a + LOCO_PI, LOCO_TAU) - LOCO_PI
+}
+
+@deterministic
+priv fn loco_rotate(v: pe_math.Vec2, yaw: f32) -> pe_math.Vec2 {
+    let (s, c) = std.f32.sin_cos(yaw)
+    pe_math.Vec2.new(c * v.x + s * v.y, c * v.y - s * v.x)
+}
+
+@deterministic
+priv fn loco_xyz(p: [i16; 3]) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        p[0u64].to_f32() * 0.001f32,
+        p[1u64].to_f32() * 0.001f32,
+        p[2u64].to_f32() * 0.001f32,
+    )
+}
+
+@deterministic
+priv fn loco_vec2_normalize_or(v: pe_math.Vec2, fb: pe_math.Vec2) -> pe_math.Vec2 {
+    let len = v.length()
+    if !std.f32.is_finite(len) || len <= 1.0e-12f32 { return fb }
+    let inv = 1.0f32 / len
+    if !std.f32.is_finite(inv) { return fb }
+    pe_math.Vec2.new(v.x * inv, v.y * inv)
+}
+
+@deterministic
+priv fn loco_vec2_normalize_or_zero(v: pe_math.Vec2) -> pe_math.Vec2 {
+    loco_vec2_normalize_or(v, pe_math.Vec2.zero())
+}
+
+@deterministic
+priv fn loco_vec3_normalize_or(v: pe_math.Vec3, fb: pe_math.Vec3) -> pe_math.Vec3 {
+    let len = v.length()
+    if !std.f32.is_finite(len) || len <= 1.0e-12f32 { return fb }
+    let inv = 1.0f32 / len
+    if !std.f32.is_finite(inv) { return fb }
+    pe_math.Vec3.new(v.x * inv, v.y * inv, v.z * inv)
+}
+
+@deterministic
+priv fn loco_vec2_clamp_length_max(v: pe_math.Vec2, max_len: f32) -> pe_math.Vec2 {
+    let lsq = v.length_squared()
+    if lsq > max_len * max_len {
+        let len = std.f32.sqrt(lsq)
+        if len > 0.0f32 {
+            let s = max_len / len
+            return pe_math.Vec2.new(v.x * s, v.y * s)
+        }
+    }
+    v
+}
+
+@deterministic
+priv fn loco_vec3_clamp_length_max(v: pe_math.Vec3, max_len: f32) -> pe_math.Vec3 {
+    let lsq = v.length_squared()
+    if lsq > max_len * max_len {
+        let len = std.f32.sqrt(lsq)
+        if len > 0.0f32 {
+            let s = max_len / len
+            return pe_math.Vec3.new(v.x * s, v.y * s, v.z * s)
+        }
+    }
+    v
+}
+
+@deterministic
+priv fn loco_mat4_is_finite(m: pe_math.Mat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}
+
+/// Full 4x4 cofactor determinant matching `glam::Mat4::determinant`.
+@deterministic
+priv fn loco_mat4_determinant(m: pe_math.Mat4) -> f32 {
+    let a = m.x_axis; let b = m.y_axis; let c = m.z_axis; let d = m.w_axis
+    let s0 = a.x * b.y - b.x * a.y
+    let s1 = a.x * b.z - b.x * a.z
+    let s2 = a.x * b.w - b.x * a.w
+    let s3 = a.y * b.z - b.y * a.z
+    let s4 = a.y * b.w - b.y * a.w
+    let s5 = a.z * b.w - b.z * a.w
+
+    let c5 = c.z * d.w - d.z * c.w
+    let c4 = c.y * d.w - d.y * c.w
+    let c3 = c.y * d.z - d.y * c.z
+    let c2 = c.x * d.w - d.x * c.w
+    let c1 = c.x * d.z - d.x * c.z
+    let c0 = c.x * d.y - d.x * c.y
+
+    s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+}
+
+/// Full 4x4 cofactor inverse matching `glam::Mat4::inverse`.
+@deterministic
+priv fn loco_mat4_inverse(m: pe_math.Mat4) -> pe_math.Mat4 {
+    let a = m.x_axis; let b = m.y_axis; let c = m.z_axis; let d = m.w_axis
+    let s0 = a.x * b.y - b.x * a.y
+    let s1 = a.x * b.z - b.x * a.z
+    let s2 = a.x * b.w - b.x * a.w
+    let s3 = a.y * b.z - b.y * a.z
+    let s4 = a.y * b.w - b.y * a.w
+    let s5 = a.z * b.w - b.z * a.w
+
+    let c5 = c.z * d.w - d.z * c.w
+    let c4 = c.y * d.w - d.y * c.w
+    let c3 = c.y * d.z - d.y * c.z
+    let c2 = c.x * d.w - d.x * c.w
+    let c1 = c.x * d.z - d.x * c.z
+    let c0 = c.x * d.y - d.x * c.y
+
+    let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+    let inv = 1.0f32 / det
+    if !std.f32.is_finite(inv) {
+        let nan = 0.0f32 / 0.0f32
+        return pe_math.Mat4.from_cols_array([nan; 16])
+    }
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(
+            (b.y * c5 - b.z * c4 + b.w * c3) * inv,
+            (-a.y * c5 + a.z * c4 - a.w * c3) * inv,
+            (d.y * s5 - d.z * s4 + d.w * s3) * inv,
+            (-c.y * s5 + c.z * s4 - c.w * s3) * inv,
+        )
+        y_axis: pe_math.Vec4.new(
+            (-b.x * c5 + b.z * c2 - b.w * c1) * inv,
+            (a.x * c5 - a.z * c2 + a.w * c1) * inv,
+            (-d.x * s5 + d.z * s2 - d.w * s1) * inv,
+            (c.x * s5 - c.z * s2 + c.w * s1) * inv,
+        )
+        z_axis: pe_math.Vec4.new(
+            (b.x * c4 - b.y * c2 + b.w * c0) * inv,
+            (-a.x * c4 + a.y * c2 - a.w * c0) * inv,
+            (d.x * s4 - d.y * s2 + d.w * s0) * inv,
+            (-c.x * s4 + c.y * s2 - c.w * s0) * inv,
+        )
+        w_axis: pe_math.Vec4.new(
+            (-b.x * c3 + b.y * c1 - b.z * c0) * inv,
+            (a.x * c3 - a.y * c1 + a.z * c0) * inv,
+            (-d.x * s3 + d.y * s1 - d.z * s0) * inv,
+            (c.x * s3 - c.y * s1 + c.z * s0) * inv,
+        )
+    }
+}
+
+@deterministic
+priv fn loco_valid_name(s: str) -> bool {
+    let tr = s.trim()
+    !tr.is_empty() && s.len() <= VISUAL_MAX_CLIP_NAME
+}
+
+@deterministic
+priv fn loco_valid_point(p: [f32; 3]) -> bool {
+    for c in 0u64..3u64 {
+        if !std.f32.is_finite(p[c]) || std.f32.abs(p[c]) > 100_000.0f32 { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn loco_unit(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0f32 && v <= 1.0f32
+}
+
+@deterministic
+priv fn loco_count_ones_u8(x: u8) -> u32 {
+    let v = x.to_u32()
+    let c: u32 = 0u32
+    for b in 0u32..8u32 {
+        if ((v >> b) & 1u32) != 0u32 { c += 1u32 }
+    }
+    c
+}

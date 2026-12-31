@@ -1,0 +1,260 @@
+/// Writes and reads physics fields as bytes.
+namespace world
+
+// ============================================================================
+// Lossless Canonical Checkpoint Binary Codec (`PEPF` v1) for `Physics.snapshot_json`
+// ============================================================================
+
+priv const FIELD_SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 80u8, 70u8] // "PEPF"
+priv const FIELD_SNAPSHOT_VERSION: u32 = 1u32
+
+priv fn pf_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn pf_push_f32(mut out: Vec<u8>, v: f32) {
+    pf_push_u32(mut out, std.f32.to_bits(zero_f32(v)))
+}
+
+priv fn pf_push_f32_3(mut out: Vec<u8>, a: [f32; 3]) {
+    pf_push_f32(mut out, a[0u64])
+    pf_push_f32(mut out, a[1u64])
+    pf_push_f32(mut out, a[2u64])
+}
+
+priv fn pf_push_f32_4(mut out: Vec<u8>, a: [f32; 4]) {
+    pf_push_f32(mut out, a[0u64])
+    pf_push_f32(mut out, a[1u64])
+    pf_push_f32(mut out, a[2u64])
+    pf_push_f32(mut out, a[3u64])
+}
+
+priv fn pf_take(mut pos: u64, len: u64, n: u64) -> Result<u64, str> {
+    if n > len || pos > len - n { return .Err("truncated PEPF physics fields snapshot") }
+    let start = pos
+    pos = pos + n
+    .Ok(start)
+}
+
+priv fn pf_read_u8(b: [u8], mut pos: u64) -> Result<u8, str> {
+    let o = pf_take(mut pos, b.len(), 1u64)?
+    .Ok(b[o])
+}
+
+priv fn pf_read_u32(b: [u8], mut pos: u64) -> Result<u32, str> {
+    let o = pf_take(mut pos, b.len(), 4u64)?
+    .Ok(b[o].to_u32() | (b[o + 1u64].to_u32() << 8u32) | (b[o + 2u64].to_u32() << 16u32) | (b[o + 3u64].to_u32() << 24u32))
+}
+
+priv fn pf_read_f32(b: [u8], mut pos: u64) -> Result<f32, str> {
+    let bits = pf_read_u32(b, mut pos)?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) { return .Err("non-finite f32 in PEPF physics fields snapshot") }
+    .Ok(zero_f32(v))
+}
+
+priv fn pf_read_f32_3(b: [u8], mut pos: u64) -> Result<[f32; 3], str> {
+    let x = pf_read_f32(b, mut pos)?
+    let y = pf_read_f32(b, mut pos)?
+    let z = pf_read_f32(b, mut pos)?
+    .Ok([x, y, z])
+}
+
+priv fn pf_read_f32_4(b: [u8], mut pos: u64) -> Result<[f32; 4], str> {
+    let x = pf_read_f32(b, mut pos)?
+    let y = pf_read_f32(b, mut pos)?
+    let z = pf_read_f32(b, mut pos)?
+    let w = pf_read_f32(b, mut pos)?
+    .Ok([x, y, z, w])
+}
+
+/// Serializes all fields in canonical `PEPF` v1 binary format (bit-exact `f32` preservation).
+pub fn PhysicsFieldStore.snapshot_bytes(s: PhysicsFieldStore) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16u64 + s.fields.len() * 64u64)
+    for i in 0u64..4u64 { out.push(FIELD_SNAPSHOT_MAGIC[i]) }
+    pf_push_u32(mut out, FIELD_SNAPSHOT_VERSION)
+    pf_push_u32(mut out, s.fields.len().to_u32())
+    for i in 0u64..s.fields.len() {
+        let f: view PhysicsField = s.fields[i]
+        pf_push_u32(mut out, f.id)
+        out.push(if f.enabled { 1u8 } else { 0u8 })
+        match f.lifetime_ticks {
+            .None => out.push(0u8)
+            .Some(rem) => {
+                out.push(1u8)
+                pf_push_u32(mut out, rem)
+            }
+        }
+        pf_push_u32(mut out, f.layer_mask)
+        match f.shape {
+            .Sphere { center, radius } => {
+                out.push(0u8)
+                pf_push_f32_3(mut out, center)
+                pf_push_f32(mut out, radius)
+            }
+            .OrientedBox { center, half_extents, rotation } => {
+                out.push(1u8)
+                pf_push_f32_3(mut out, center)
+                pf_push_f32_3(mut out, half_extents)
+                pf_push_f32_4(mut out, rotation)
+            }
+            .Cylinder { center, axis, radius, half_height } => {
+                out.push(2u8)
+                pf_push_f32_3(mut out, center)
+                pf_push_f32_3(mut out, axis)
+                pf_push_f32(mut out, radius)
+                pf_push_f32(mut out, half_height)
+            }
+            .Cone { apex, axis, length, cos_half_angle } => {
+                out.push(3u8)
+                pf_push_f32_3(mut out, apex)
+                pf_push_f32_3(mut out, axis)
+                pf_push_f32(mut out, length)
+                pf_push_f32(mut out, cos_half_angle)
+            }
+            .HalfSpace { point, normal } => {
+                out.push(4u8)
+                pf_push_f32_3(mut out, point)
+                pf_push_f32_3(mut out, normal)
+            }
+            .Global => out.push(5u8)
+        }
+        match f.falloff {
+            .Constant => out.push(0u8)
+            .Linear => out.push(1u8)
+            .Quadratic => out.push(2u8)
+            .InverseSquare { min_dist } => {
+                out.push(3u8)
+                pf_push_f32(mut out, min_dist)
+            }
+        }
+        match f.op {
+            .RadialForce { magnitude } => { out.push(0u8); pf_push_f32(mut out, magnitude) }
+            .RadialImpulse { magnitude } => { out.push(1u8); pf_push_f32(mut out, magnitude) }
+            .DirectionalForce { force } => { out.push(2u8); pf_push_f32_3(mut out, force) }
+            .DirectionalImpulse { impulse } => { out.push(3u8); pf_push_f32_3(mut out, impulse) }
+            .Vortex { axis, tangential_accel, centripetal_accel } => {
+                out.push(4u8)
+                pf_push_f32_3(mut out, axis)
+                pf_push_f32(mut out, tangential_accel)
+                pf_push_f32(mut out, centripetal_accel)
+            }
+            .Strain { amount } => { out.push(5u8); pf_push_f32(mut out, amount) }
+            .Sleep => out.push(6u8)
+            .Wake => out.push(7u8)
+            .Anchor => out.push(8u8)
+            .Disable => out.push(9u8)
+            .Enable => out.push(10u8)
+            .LinearDrag { coefficient } => { out.push(11u8); pf_push_f32(mut out, coefficient) }
+            .GravityOverride { gravity } => { out.push(12u8); pf_push_f32_3(mut out, gravity) }
+        }
+    }
+    out
+}
+
+/// Restores a `PhysicsFieldStore` from canonical `PEPF` v1 binary bytes.
+pub fn PhysicsFieldStore.restore_bytes(data: [u8]) -> Result<PhysicsFieldStore, str> {
+    let pos: u64 = 0u64
+    let ms = pf_take(mut pos, data.len(), 4u64)?
+    if data[ms] != FIELD_SNAPSHOT_MAGIC[0u64]
+        || data[ms + 1u64] != FIELD_SNAPSHOT_MAGIC[1u64]
+        || data[ms + 2u64] != FIELD_SNAPSHOT_MAGIC[2u64]
+        || data[ms + 3u64] != FIELD_SNAPSHOT_MAGIC[3u64]
+    {
+        return .Err("invalid PEPF physics fields snapshot magic")
+    }
+    let ver = pf_read_u32(data, mut pos)?
+    if ver != FIELD_SNAPSHOT_VERSION {
+        return .Err("unsupported PEPF physics fields snapshot version ${ver}")
+    }
+    let count = pf_read_u32(data, mut pos)?.to_u64()
+    let store = PhysicsFieldStore.empty()
+    for _ in 0u64..count {
+        let id = pf_read_u32(data, mut pos)?
+        let enabled = pf_read_u8(data, mut pos)? != 0u8
+        let has_life = pf_read_u8(data, mut pos)? != 0u8
+        let lifetime_ticks: Option<u32> = if has_life { .Some(pf_read_u32(data, mut pos)?) } else { .None }
+        let layer_mask = pf_read_u32(data, mut pos)?
+        let stag = pf_read_u8(data, mut pos)?
+        let shape: FieldShape = match stag {
+            0u8 => {
+                let c = pf_read_f32_3(data, mut pos)?
+                let r = pf_read_f32(data, mut pos)?
+                .Sphere { center: c, radius: r }
+            }
+            1u8 => {
+                let c = pf_read_f32_3(data, mut pos)?
+                let h = pf_read_f32_3(data, mut pos)?
+                let rot = pf_read_f32_4(data, mut pos)?
+                .OrientedBox { center: c, half_extents: h, rotation: rot }
+            }
+            2u8 => {
+                let c = pf_read_f32_3(data, mut pos)?
+                let ax = pf_read_f32_3(data, mut pos)?
+                let r = pf_read_f32(data, mut pos)?
+                let hh = pf_read_f32(data, mut pos)?
+                .Cylinder { center: c, axis: ax, radius: r, half_height: hh }
+            }
+            3u8 => {
+                let ap = pf_read_f32_3(data, mut pos)?
+                let ax = pf_read_f32_3(data, mut pos)?
+                let ln = pf_read_f32(data, mut pos)?
+                let cha = pf_read_f32(data, mut pos)?
+                .Cone { apex: ap, axis: ax, length: ln, cos_half_angle: cha }
+            }
+            4u8 => {
+                let pt = pf_read_f32_3(data, mut pos)?
+                let n = pf_read_f32_3(data, mut pos)?
+                .HalfSpace { point: pt, normal: n }
+            }
+            5u8 => .Global
+            _ => return .Err("unknown FieldShape tag ${stag} in PEPF snapshot")
+        }
+        let ftag = pf_read_u8(data, mut pos)?
+        let falloff: FieldFalloff = match ftag {
+            0u8 => .Constant
+            1u8 => .Linear
+            2u8 => .Quadratic
+            3u8 => .InverseSquare { min_dist: pf_read_f32(data, mut pos)? }
+            _ => return .Err("unknown FieldFalloff tag ${ftag} in PEPF snapshot")
+        }
+        let otag = pf_read_u8(data, mut pos)?
+        let op: FieldOp = match otag {
+            0u8 => .RadialForce { magnitude: pf_read_f32(data, mut pos)? }
+            1u8 => .RadialImpulse { magnitude: pf_read_f32(data, mut pos)? }
+            2u8 => .DirectionalForce { force: pf_read_f32_3(data, mut pos)? }
+            3u8 => .DirectionalImpulse { impulse: pf_read_f32_3(data, mut pos)? }
+            4u8 => {
+                let ax = pf_read_f32_3(data, mut pos)?
+                let ta = pf_read_f32(data, mut pos)?
+                let ca = pf_read_f32(data, mut pos)?
+                .Vortex { axis: ax, tangential_accel: ta, centripetal_accel: ca }
+            }
+            5u8 => .Strain { amount: pf_read_f32(data, mut pos)? }
+            6u8 => .Sleep
+            7u8 => .Wake
+            8u8 => .Anchor
+            9u8 => .Disable
+            10u8 => .Enable
+            11u8 => .LinearDrag { coefficient: pf_read_f32(data, mut pos)? }
+            12u8 => .GravityOverride { gravity: pf_read_f32_3(data, mut pos)? }
+            _ => return .Err("unknown FieldOp tag ${otag} in PEPF snapshot")
+        }
+        store.add(PhysicsField {
+            id, enabled, lifetime_ticks, layer_mask, shape, falloff, op
+        })?
+    }
+    if pos != data.len() { return .Err("trailing bytes in PEPF physics fields snapshot") }
+    .Ok(move store)
+}
+
+/// Emits `"fields":"<base64>"` into `Physics.append_snapshot_json` ONLY when non-empty.
+@cold
+fn append_fields_snapshot_json(s: PhysicsFieldStore, mut jb: JsonBuf) {
+    let raw = s.snapshot_bytes()
+    jb.push_raw(",\"fields\":")
+    jb.push_str(pe_codec.base64_encode(raw.view_of()))
+}

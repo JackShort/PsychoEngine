@@ -1,0 +1,562 @@
+/// Snapshots, digests, replacement and rollback of a surface.
+namespace interface
+
+/// Keep the wire order of the interaction structure. Each map inside it
+/// has stable key order while the fields follow the serialized record.
+priv fn Interaction.snapshot_json(input: Interaction) -> std.json.Value {
+    let inp = std.json.object()
+    inp.push("focus", j_str(input.focus))
+    inp.push("hover", j_str(input.hover))
+    inp.push("active", j_str(input.active))
+    inp.push("capture", j_str(input.capture))
+    inp.push("drag", j_str(input.drag))
+    if !input.contacts.is_empty() { inp.push("contacts",input.contacts_json()) }
+    inp.push("text", fields_to_json(input.text))
+    let sels = std.json.object()
+    for i in 0u64..input.selections.len() {
+        if input.selections.key_at(i) is .Some(k) && input.selections.val_at_view(i) is .Some(sel) {
+            let so = std.json.object()
+            so.push("anchor", j_u64(sel.anchor))
+            so.push("caret", j_u64(sel.caret))
+            if sel.upstream { so.push("upstream", j_bool(true)) }
+            sels.push(k.to_owned(), so.finish())
+        }
+    }
+    if input.selections.len()>0u64 { inp.push("selections", sels.finish()) }
+    let scs = std.json.object()
+    for i in 0u64..input.scroll.len() {
+        if input.scroll.key_at(i) is .Some(k) && input.scroll.val_at_view(i) is .Some(val) {
+            scs.push(k.to_owned(), j_f32(val))
+        }
+    }
+    inp.push("scroll", scs.finish())
+    inp.push("pointer", j_f32_arr2(input.pointer))
+    inp.push("composing", j_str(input.composing))
+    if input.column is .Some(col) { inp.push("column", j_f32(col)) }
+    if input.pinned { inp.push("pinned",j_bool(true)) }
+    if !input.popup.is_empty() { inp.push("popup",j_str(input.popup)) }
+    if input.highlight>0u64 { inp.push("highlight",j_u64(input.highlight)) }
+    if !input.typed.is_empty() { inp.push("typed",j_str(input.typed)) }
+    if input.typed_at!=0.0f32 { inp.push("typedAt",j_f32(input.typed_at)) }
+    if !input.carry.is_empty() { inp.push("carry",j_str(input.carry)) }
+    if !input.over.is_empty() { inp.push("over",j_str(input.over)) }
+    if input.ray_hit is .Some(_) { inp.push("rayHit",input.ray_json()) }
+    inp.finish()
+}
+
+// Interaction coordinates are f32 on the wire. The snapshot object is
+// untyped JSON and widens them to f64, so hashing that object's raw number
+// spelling would give a different digest for fractional caret positions.
+priv fn write_input_digest(mut out: std.json.Writer, v: std.json.Value) {
+    match v {
+        .Object { keys, values } => {
+            out.begin_object()
+            for i in 0u64..keys.len() {
+                out.key(keys[i])
+                write_input_digest(mut out,values[i])
+            }
+            out.end_object()
+        }
+        .List { items } => {
+            out.begin_array()
+            for i in 0u64..items.len() { write_input_digest(mut out,items[i]) }
+            out.end_array()
+        }
+        .Number {value} => {
+            if (value.text.contains(".") || value.text.contains("e")) && v.as_f64() is .Some(n) {
+                out.f32(n.to_f32())
+            } else { out.value(v) }
+        }
+        _ => out.value(v)
+    }
+}
+
+/// Hash the player-independent wire tuple. Field boundaries and escaped
+/// strings matter here, including an empty scope and empty overlay list.
+pub fn Surface.digest(s: Surface) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("[")
+    h.update_str(s.state.encode())
+    h.update_str(",")
+    h.update_str(s.local.encode())
+    h.update_str(",")
+    let interaction = std.json.Writer.new()
+    write_input_digest(mut interaction,s.router.input.snapshot_json())
+    h.update_str(interaction.finish())
+    h.update_str(",")
+    h.update_str(fields_to_json(s.router.saved_focus).encode())
+    h.update_str(",")
+    h.update_str(j_str(s.router.scope).encode())
+    h.update_str(",[")
+    for i in 0u64..s.overlays.len() {
+        if i>0u64 { h.update_str(",") }
+        h.update_str(s.overlays[i].encode())
+    }
+    h.update_str("]]")
+    h.finish_hex()
+}
+
+fn snapshot_view(v: Viewport) -> std.json.Value {
+    let out = std.json.object()
+    out.push("size",j_f32_arr2(v.size))
+    out.push("safeArea",j_f32_arr4(v.safe_area))
+    out.push("scale",j_f32(v.scale))
+    out.push("textScale",j_f32(v.text_scale))
+    out.push("pixelRatio",j_f32(v.pixel_ratio))
+    out.push("locale",j_str(v.locale))
+    out.push("theme",j_str(v.theme))
+    out.push("reducedMotion",j_bool(v.reduced_motion))
+    out.push("contrast",j_bool(v.contrast))
+    if v.screen_reader { out.push("screenReader",j_bool(true)) }
+    out.push("variables",fields_to_json(v.variables))
+    out.finish()
+}
+
+priv fn snapshot_number(v: std.json.Value) -> f32 fails { UiError } {
+    let .Some(n) = v.as_f64() else { fail UiError.Invalid("invalid numeric value in UI snapshot") }
+    let x = n.to_f32()
+    if !std.f32.is_finite(x) { fail UiError.Invalid("non-finite value in UI snapshot") }
+    x
+}
+
+priv fn snapshot_tuple(v: std.json.Value, size: u64) -> [f32;16] fails { UiError } {
+    let .List { items } = v else { fail UiError.Invalid("invalid array in UI snapshot") }
+    if items.len()!=size || size>16u64 { fail UiError.Invalid("wrong array length in UI snapshot") }
+    let values = [0.0f32;16]
+    for i in 0u64..size { values[i] = snapshot_number(items[i])? }
+    values
+}
+
+priv fn snapshot_pair(v: std.json.Value) -> [f32;2] fails { UiError } {
+    let values = snapshot_tuple(v,2u64)?
+    [values[0u64],values[1u64]]
+}
+
+priv fn restore_view(v: std.json.Value) -> Viewport fails { UiError } {
+    let .Object { keys, values } = v else { fail UiError.Invalid("invalid UI viewport snapshot") }
+    let out = Viewport.default()
+    for i in 0u64..u64_min(keys.len(),values.len()) {
+        let name = keys[i]
+        let value = values[i]
+        if name=="size" { out.size = snapshot_pair(value)? }
+        else if name=="safeArea" {
+            let dims = snapshot_tuple(value,4u64)?
+            for k in 0u64..4u64 { out.safe_area[k] = dims[k] }
+        } else if name=="scale" { out.scale = snapshot_number(value)? }
+        else if name=="textScale" { out.text_scale = snapshot_number(value)? }
+        else if name=="pixelRatio" { out.pixel_ratio = snapshot_number(value)? }
+        else if name=="locale" || name=="theme" {
+            let .Some(text) = value.as_str() else { fail UiError.Invalid("invalid UI viewport preference") }
+            if name=="locale" { out.locale = text.clone() } else { out.theme = text.clone() }
+        } else if name=="reducedMotion" || name=="contrast" || name=="screenReader" {
+            let .Bool { value: enabled } = value else { fail UiError.Invalid("invalid UI viewport setting") }
+            if name=="reducedMotion" { out.reduced_motion = enabled }
+            else if name=="contrast" { out.contrast = enabled }
+            else { out.screen_reader = enabled }
+        } else if name=="variables" && value.is_object() { out.variables = fields_from_json(value) }
+        else { fail UiError.Invalid("invalid viewport field in UI snapshot") }
+    }
+    out.validate()?
+    move out
+}
+
+/// Decode a viewport under the same validation as a saved frame. The
+/// width/height aliases are understood by the native and web input adapters.
+pub fn Viewport.from_json(v: std.json.Value) -> Viewport fails { UiError } {
+    if !j_has(v,"width") && !j_has(v,"height") { return restore_view(v)? }
+    let out = restore_view(j_remove(j_remove(v,"width"),"height"))?
+    if v.get_view("width") is .Some(x) { out.size[0u64] = snapshot_number(x)? }
+    if v.get_view("height") is .Some(y) { out.size[1u64] = snapshot_number(y)? }
+    out.validate()?
+    move out
+}
+
+pub fn projection_from_json(v: std.json.Value) -> Option<[f32;16]> fails { UiError } {
+    if v is .Null { return .None }
+    .Some(snapshot_tuple(v,16u64)?)
+}
+
+priv fn restore_contact(id: str, item: std.json.Value) -> Contact fails { UiError } {
+    let origin = if j_has(item,"origin") { snapshot_pair(j_get(item,"origin"))? } else { [0.0f32;2] }
+    let .Some(target) = j_get_str(item,"target") else { fail UiError.Invalid("invalid contact target") }
+    let .Some(drag) = j_get_bool(item,"drag") else { fail UiError.Invalid("invalid contact drag") }
+    Contact { id:id.clone(), target, drag, origin, moved:j_get_flag(item,"moved") }
+}
+
+priv fn restore_ray_hit(hit: std.json.Value) -> RayHit fails { UiError } {
+    let .Some(panel) = j_get_str(hit,"panel") else { fail UiError.Invalid("invalid ray panel") }
+    let point = snapshot_tuple(j_get(hit,"point"),3u64)?
+    RayHit {
+        panel
+        local:snapshot_pair(j_get(hit,"local"))?
+        uv:snapshot_pair(j_get(hit,"uv"))?
+        point:[point[0u64],point[1u64],point[2u64]]
+        distance:snapshot_number(j_get(hit,"distance"))?
+        device:j_get_str(hit,"device") ?? ""
+        hand:j_get_str(hit,"hand") ?? ""
+    }
+}
+
+fn Interaction.ray_json(input: Interaction) -> std.json.Value {
+    if input.ray_hit is .Some(hit) {
+        let ray = std.json.object()
+        ray.push("panel",j_str(hit.panel))
+        ray.push("local",j_f32_arr2(hit.local))
+        ray.push("uv",j_f32_arr2(hit.uv))
+        ray.push("point",j_f32_arr3(hit.point))
+        ray.push("distance",j_f32(hit.distance))
+        if !hit.device.is_empty() { ray.push("device",j_str(hit.device)) }
+        if !hit.hand.is_empty() { ray.push("hand",j_str(hit.hand)) }
+        return ray.finish()
+    }
+    .Null
+}
+
+fn Interaction.contacts_json(input: Interaction) -> std.json.Value {
+    if !input.contacts.is_empty() {
+        let cs = std.json.object()
+        for c in input.contacts {
+            let co = std.json.object()
+            co.push("target",j_str(c.target))
+            co.push("drag",j_bool(c.drag))
+            if c.origin[0u64]!=0.0f32 || c.origin[1u64]!=0.0f32 { co.push("origin",j_f32_arr2(c.origin)) }
+            if c.moved { co.push("moved",j_bool(true)) }
+            cs.push(c.id.clone(),co.finish())
+        }
+        return cs.finish()
+    }
+    j_empty_obj()
+}
+
+/// Captures a deterministic JSON snapshot of UI state, interaction, focus stack, scope,
+/// virtual windows, and overlays (`lib.rs::Surface::snapshot`).
+pub fn Surface.snapshot(s: Surface) -> std.json.Value {
+    let out = std.json.object()
+    out.push("version",j_u64(s.package.config.version.to_u64()))
+    out.push("state",s.state)
+    out.push("local",s.local)
+    if s.windows is .Object { keys, .. } && keys.len()>0u64 { out.push("windows",s.windows) }
+    out.push("interaction",s.router.input.snapshot_json())
+    out.push("focusStack",fields_to_json(s.router.saved_focus))
+    out.push("scope",j_str(s.router.scope))
+    out.push("overlays",j_list(s.overlays))
+    out.push("serial",j_u64(s.router.serial))
+    out.push("model",s.bound_model())
+    out.push("view",snapshot_view(s.view))
+    out.push("timeMs",j_f32(s.last_ms))
+    if s.last_matrix is .Some(mat) {
+        let projection = Vec.with_capacity<std.json.Value>(16u64)
+        for i in 0u64..16u64 { projection.push(j_f32(mat[i])) }
+        out.push("projection",j_list(projection))
+    } else { out.push("projection",std.json.Value.Null) }
+    out.finish()
+}
+
+/// Restores a snapshot produced by `Surface.snapshot()` with full limit & finiteness checks
+/// (`lib.rs::Surface::restore`).
+pub fn Surface.restore(mut s: Surface, save: std.json.Value) fails { UiError } {
+    match save {
+        .Object { .. } => {}
+        _ => fail UiError.Invalid("UI snapshot must be an object")
+    }
+    // Early Venom exports wrote input/savedFocus without a version. Keep
+    // those saves readable while writing the engine's versioned wire format.
+    let legacy = !j_has(save,"version") && j_has(save,"input") && j_has(save,"savedFocus")
+    if !legacy && j_get_u64(save,"version")!=.Some(s.package.config.version.to_u64()) {
+        fail UiError.Invalid("incompatible UI state version")
+    }
+    let inp_v = j_get(save,if legacy { "input" } else { "interaction" })
+    let focus_stack = j_get(save,if legacy { "savedFocus" } else { "focusStack" })
+    if !inp_v.is_object() || !focus_stack.is_object() || !j_get(save,"state").is_object()
+        || !j_get(save,"local").is_object() || !(j_get(save,"overlays") is .List { .. }) {
+        fail UiError.Invalid("invalid UI snapshot")
+    }
+    let view = if legacy { s.view.clone_vp() } else { restore_view(j_get(save,"view"))? }
+    let time_ms = if j_has(save,"timeMs") { snapshot_number(j_get(save,"timeMs"))? } else { 0.0f32 }
+    if time_ms<0.0f32 { fail UiError.Invalid("UI clock requires a finite non-negative time") }
+    let matrix: Option<[f32;16]> = if j_get(save,"projection") is .Null { .None }
+        else { .Some(snapshot_tuple(j_get(save,"projection"),16u64)?) }
+    let next_in = Interaction.default()
+    next_in.focus = j_get_str(inp_v, "focus") ?? ""
+    next_in.hover = j_get_str(inp_v, "hover") ?? ""
+    next_in.active = j_get_str(inp_v, "active") ?? ""
+    next_in.capture = j_get_str(inp_v, "capture") ?? ""
+    next_in.drag = j_get_str(inp_v, "drag") ?? ""
+    next_in.composing = j_get_str(inp_v, "composing") ?? ""
+    if j_get_f64(inp_v, "column") is .Some(c) {
+        if !std.f64.is_finite(c) { fail UiError.Invalid("non-finite snapshot column") }
+        next_in.column = .Some(c.to_f32())
+    }
+    next_in.pinned = j_get_flag(inp_v, "pinned")
+    next_in.popup = j_get_str(inp_v, "popup") ?? ""
+    next_in.highlight = j_get_u64(inp_v, "highlight") ?? 0u64
+    next_in.typed = j_get_str(inp_v, "typed") ?? ""
+    let tat = j_get_f64(inp_v, "typedAt") ?? 0.0
+    if !std.f64.is_finite(tat) { fail UiError.Invalid("non-finite snapshot typedAt") }
+    next_in.typed_at = tat.to_f32()
+    next_in.carry = j_get_str(inp_v, "carry") ?? ""
+    next_in.over = j_get_str(inp_v, "over") ?? ""
+
+    if next_in.composing.len()>EDITING_MAX_BYTES || next_in.popup.len()>MAX_ID_LEN
+        || next_in.carry.len()>MAX_ID_LEN || next_in.over.len()>MAX_ID_LEN
+        || next_in.highlight>MAX_CHOICES || next_in.typed.len()>1024u64
+        || !std.f32.is_finite(next_in.typed_at) {
+        fail UiError.Invalid("invalid UI text field snapshot")
+    }
+    if next_in.column is .Some(column) && !std.f32.is_finite(column) {
+        fail UiError.Invalid("invalid UI text column")
+    }
+    if j_has(inp_v,"pointer") { next_in.pointer = snapshot_pair(j_get(inp_v,"pointer"))? }
+    if !(j_get(inp_v,"rayHit") is .Null) {
+        next_in.ray_hit = .Some(restore_ray_hit(j_get(inp_v,"rayHit"))?)
+    }
+    if inp_v.get_view("contacts") is .Some(cv) {
+        match cv {
+            .Object { keys,values } => {
+                let n = u64_min(keys.len(),values.len())
+                if n>MAX_CONTACTS { fail UiError.LimitExceeded("snapshot contact limit exceeded") }
+                for i in 0u64..n { next_in.upsert_contact(restore_contact(keys[i],values[i])?) }
+            }
+            .List { items } => {
+                if !legacy { fail UiError.Invalid("invalid snapshot contact map") }
+                if items.len()>MAX_CONTACTS { fail UiError.LimitExceeded("snapshot contact limit exceeded") }
+                for i in 0u64..items.len() {
+                    let it = items.get(i)
+                    next_in.upsert_contact(restore_contact(j_get_str(it,"id") ?? "",it)?)
+                }
+            }
+            _ => fail UiError.Invalid("invalid snapshot contact map")
+        }
+    }
+    next_in.text = fields_from_json(j_get(inp_v, "text"))
+    for i in 0u64..next_in.text.len() {
+        if next_in.text.val_at_view(i) is .Some(tv) {
+            if tv.len() > EDITING_MAX_BYTES { fail UiError.LimitExceeded("snapshot text exceeds 4 MiB") }
+        }
+    }
+    match inp_v.get_view("selections") {
+        .Some(sv) => match sv {
+            .Object { keys, values } => {
+                let n = u64_min(keys.len(), values.len())
+                if n > MAX_SELECTIONS { fail UiError.LimitExceeded("snapshot selection limit exceeded") }
+                for i in 0u64..n {
+                    let it = values.get(i)
+                    let anchor = j_get_u64(it,"anchor") ?? (EDITING_MAX_BYTES+1u64)
+                    let caret = j_get_u64(it,"caret") ?? (EDITING_MAX_BYTES+1u64)
+                    if keys[i].is_empty() || keys[i].len()>MAX_ID_LEN
+                        || anchor>EDITING_MAX_BYTES || caret>EDITING_MAX_BYTES {
+                        fail UiError.Invalid("invalid UI text field snapshot")
+                    }
+                    let _ = next_in.selections.insert(keys.get(i).clone(), Selection {
+                        anchor
+                        caret
+                        upstream: j_get_flag(it, "upstream")
+                    })
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    match inp_v.get_view("scroll") {
+        .Some(sv) => match sv {
+            .Object { keys, values } => {
+                let n = u64_min(keys.len(), values.len())
+                for i in 0u64..n {
+                    let v = values.get(i).as_f64() ?? 0.0
+                    if !std.f64.is_finite(v) || v < 0.0 { fail UiError.Invalid("invalid scroll offset in snapshot") }
+                    let _ = next_in.scroll.insert(keys.get(i).clone(), v.to_f32())
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+
+    let next_overlays = Vec.new<std.json.Value>()
+    match save.get_view("overlays") {
+        .Some(ov) => match ov {
+            .List { items } => {
+                if items.len() > MAX_OVERLAYS { fail UiError.LimitExceeded("snapshot overlay limit exceeded") }
+                for i in 0u64..items.len() { next_overlays.push(items.get(i).clone()) }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+
+    let next_windows = j_get(save, "windows")
+    if next_windows.is_object() { validate_windows(next_windows)? }
+
+    s.state = j_get(save, "state")
+    s.local = j_get(save, "local")
+    s.windows = if next_windows.is_object() { next_windows } else { j_empty_obj() }
+    s.model = j_get(save, "model")
+    s.live_state = .None
+    s.live_state_rev = 0u64
+    s.router.input = move next_in
+    s.router.saved_focus = fields_from_json(focus_stack)
+    s.router.serial = j_get_u64(save,"serial") ?? 0u64
+    s.view = view.clone_vp()
+    s.requested_view = move view
+    s.last_matrix = matrix
+    s.last_ms = time_ms
+    s.router.scope = j_get_str(save, "scope") ?? ""
+    s.router.events.clear()
+    s.overlays = move next_overlays
+    s.commands.clear()
+    s.invalidate_cache()
+    s.state_version += 1u64
+}
+
+/// Live-edit atomic package replacement with atlas validation & 1-deep rollback backup
+/// (`lib.rs::Surface::replace`). Preserves live state, focus, and scroll on success;
+/// leaves `s` untouched on error.
+pub fn Surface.replace(mut s: Surface, data: [u8]) fails { UiError } {
+    let next_pkg = Package.open_pui(data)?
+    let _ = s.replace_with_atlas(move next_pkg)?
+}
+
+/// Install a decoded package and return the validated atlas for its first
+/// draw. Native hosts can inspect code and presentation before committing
+/// without picking a separate error policy for image or layout failures.
+pub fn Surface.replace_with_atlas(mut s: Surface, move next_pkg: Package) -> Atlas fails { UiError } {
+    s.replace_mounted(move next_pkg,.None)?
+}
+
+/// A host that has already evaluated the incoming program can validate its
+/// new tree directly. A JavaScript host mounts its new tree synchronously
+/// after this call and undoes the install on an exception.
+pub fn Surface.replace_mounted(
+    mut s: Surface, move next_pkg: Package, move mounted: Option<Vec<Piece>>,
+) -> Atlas fails { UiError } {
+    let atlas = s.stage_replacement(move next_pkg,move mounted)?
+    s.accept_replacement()
+    move atlas
+}
+
+/// Defer dismissal of the previous rollback point until a host with its
+/// own script runtime has also verified mounting, input and draw data.
+pub fn Surface.stage_replacement(
+    mut s: Surface, move next_pkg: Package, move mounted: Option<Vec<Piece>>,
+) -> Atlas fails { UiError } {
+    if (next_pkg.config.plane is .Some(_)) != (s.package.config.plane is .Some(_)) {
+        fail UiError.Invalid("switching between spatial and planar rendering requires a new player")
+    }
+    let candidate = Surface.new(move next_pkg)
+    candidate.router = s.router.clone_r()
+    candidate.restore(s.snapshot())?
+    candidate.revision = s.revision + 1u32
+    candidate.shown_opening = s.shown_opening
+    candidate.opens_since = s.opens_since
+    candidate.requested_view = s.requested_view.clone_vp()
+    candidate.last_ms = s.last_ms
+    candidate.last_matrix = s.last_matrix
+    let roots = match move mounted {
+        .Some(pieces) => move pieces
+        .None => {
+            let copied = Vec.with_capacity<Piece>(s.roots.len())
+            for old in s.roots { copied.push(old.clone_piece()) }
+            move copied
+        }
+    }
+    if !roots.is_empty() {
+        candidate.update_pieces(move roots,s.requested_view,s.last_ms,s.last_matrix)?
+    }
+    if candidate.has_commands() { fail UiError.Invalid("UI replacements cannot emit commands during mounting") }
+    let atlas = Atlas.from_package(candidate.package)?
+    atlas.prepare(candidate)?
+    if atlas.dropped>0u64 {
+        fail UiError.LimitExceeded("replacement exceeds the UI atlas or draw budget")
+    }
+    let old = std.mem.replace(mut s,move candidate)
+    // At most one previous surface and its fallback during a synchronous
+    // mount, even if a host did not explicitly finish its last replacement.
+    old.accept_replacement()
+    s.backup.push(move old)
+    move atlas
+}
+
+pub fn Surface.accept_replacement(mut s: Surface) {
+    if !s.backup.is_empty() { s.backup[0u64].backup.clear() }
+}
+
+pub fn Surface.cancel_replacement(mut s: Surface) -> bool {
+    let previous = s.backup.pop() catch { _ => return false }
+    s = move previous
+    true
+}
+
+priv fn rejected_ui_trigger(s: Surface) -> std.json.Value {
+    if s.router.events.is_empty() { return .Null }
+    let idx = s.router.events.len()-1u64
+    for i in 0u64..s.router.events.len() {
+        if !(j_get(s.router.events[i],"action") is .Null) { idx = i }
+    }
+    let ev = s.router.events[idx]
+    let target = j_get_str(ev,"current") ?? (j_get_str(ev,"id") ?? "")
+    let out = std.json.object()
+    out.push("kind",j_get(ev,"kind"))
+    out.push("action",j_get(ev,"action"))
+    out.push("node",j_str(target))
+    match s.tree.find_index(target) {
+        .Some(ni) => out.push("source",j_str(s.tree.nodes[ni].path))
+        .None => out.push("source",std.json.Value.Null)
+    }
+    out.finish()
+}
+
+/// Recover the whole prior surface at the current game tick. Transient
+/// pointer ownership and commands from the rejected event are consumed.
+pub fn Surface.rollback(mut s: Surface, reason: str) -> bool {
+    let previous = s.backup.pop() catch { _ => return false }
+    let bytes: [u8] = reason
+    let end = 0u64
+    for _ in 0u64..2048u64 {
+        if end>=bytes.len() { break }
+        end = decode_utf8_at(bytes,end).end
+    }
+    let report = std.json.object()
+    report.push("rejected",j_str(s.package.digest))
+    report.push("restored",j_str(previous.package.digest))
+    report.push("revision",j_u64(s.revision.to_u64()))
+    report.push("reason",j_str(reason[0u64..end].clone()))
+    report.push("trigger",rejected_ui_trigger(s))
+    report.push("scope",j_str("UI state at the last swap. Gameplay remains at its committed tick."))
+    previous.backup.clear()
+    previous.router.input.contacts.clear()
+    previous.router.input.capture = ""
+    previous.router.input.active = ""
+    previous.router.input.drag = ""
+    previous.router.input.composing = ""
+    previous.router.events.clear()
+    previous.commands.clear()
+    previous.rejection = .Some(report.finish())
+    previous.invalidate_cache()
+    s = move previous
+    true
+}
+
+/// Full UI inspection report matching `crates/interface/src/lib.rs::Surface::inspect`.
+pub fn Surface.inspect(s: Surface, start: u64, limit: u64, hidden: bool) -> std.json.Value {
+    let base = s.tree.inspect(s.router.input, std.num.min(start,MAX_NODES), std.num.max(1u64,std.num.min(limit,4096u64)), hidden)
+    let out = j_set(base, "revision", j_u64(s.revision.to_u64()))
+    out = j_set(out, "digest", j_str(s.digest()))
+    out = j_set(out, "package", j_str(s.package.digest))
+    out = j_set(out, "views", j_u64(s.view_evals))
+    out = j_set(out, "focus", j_str(s.router.input.focus))
+    out = j_set(out, "hover", j_str(s.router.input.hover))
+    out = j_set(out, "active", j_str(s.router.input.active))
+    out = j_set(out, "drag", j_str(s.router.input.drag))
+    out = j_set(out, "over", j_str(s.router.input.over))
+    out = j_set(out, "state", s.state)
+    out = j_set(out, "windows", s.window_report())
+    out = j_set(out, "bindings", s.bound_model())
+    out = j_set(out, "semantics", j_list(s.tree.semantics()))
+    out = j_set(out, "trace", j_list(s.router.trace))
+    if s.rejection is .Some(rej) {
+        out = j_set(out, "rejection", rej)
+        out = j_set(out, "rejectedEdit", rej)
+    }
+    out
+}

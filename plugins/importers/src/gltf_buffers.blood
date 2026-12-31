@@ -1,0 +1,253 @@
+/// Reads the buffers, buffer views and accessors that a glTF document lists.
+namespace pe_importers
+
+/// Decodes the buffers and returns the index of the one that is the GLB chunk, or -1. That one stays empty: `gltf_buf_slice` reads the chunk itself.
+priv fn gltf_read_buffers(
+    doc: std.json.Value,
+    file: str,
+    archive: Option<view ArchiveMap>,
+    limits: ImportLimits,
+    has_glb_bin: bool,
+    glb_bin_slice: [u8],
+    mut buffers: Vec<Vec<u8>>,
+    mut buffer_is_fallback: Vec<bool>,
+) -> i64 fails { ImportError } {
+    let glb_bin_available = has_glb_bin
+    let glb_buf_idx: i64 = -1i64
+    let total_buf_bytes: u64 = 0u64
+    if doc.get_view("buffers") is .Some(bv) {
+        if bv is .List { items } {
+            for i in 0u64..items.len() {
+                let b_item = items[i]
+                let declared_len = json_u64_opt(b_item, "byteLength") ?? 0u64
+                let is_mopt_fallback: bool = match b_item.get_view("extensions") {
+                    .Some(ext) => match ext.get_view("EXT_meshopt_compression") {
+                        .Some(mc) => json_bool(mc, "fallback", false)
+                        .None => false
+                    }
+                    .None => false
+                }
+                match b_item.get_view("uri") {
+                    .Some(uv) => match uv.as_str() {
+                        .Some(uri) => {
+                            let raw = if uri.starts_with("data:") {
+                                decode_data_uri(uri)?
+                            } else {
+                                match archive {
+                                    .Some(arch) => match arch.lookup_view(file, uri) {
+                                        .Some(found) => {
+                                            let cp = Vec.with_capacity<u8>(found.len())
+                                            push_bytes(mut cp, found.view_of())
+                                            move cp
+                                        }
+                                        .None => fail .InvalidData { reason: "missing external glTF buffer ${uri}" }
+                                    }
+                                    .None => fail .InvalidData { reason: "external glTF buffer ${uri} not available without archive" }
+                                }
+                            }
+                            if raw.len() < declared_len {
+                                fail .Truncated { reason: "glTF buffer ${i} shorter than declared byteLength" }
+                            }
+                            total_buf_bytes += raw.len()
+                            if total_buf_bytes > limits.max_file_bytes * 4u64 {
+                                fail .LimitExceeded { reason: "total glTF buffer size exceeds limit" }
+                            }
+                            buffers.push(move raw)
+                            buffer_is_fallback.push(false)
+                        }
+                        .None => fail .InvalidFormat { reason: "glTF buffer uri must be a string" }
+                    }
+                    .None => {
+                        if glb_bin_available && i == 0u64 {
+                            glb_bin_available = false
+                            if glb_bin_slice.len() < declared_len {
+                                fail .Truncated { reason: "glTF buffer ${i} shorter than declared byteLength" }
+                            }
+                            total_buf_bytes += glb_bin_slice.len()
+                            if total_buf_bytes > limits.max_file_bytes * 4u64 {
+                                fail .LimitExceeded { reason: "total glTF buffer size exceeds limit" }
+                            }
+                            glb_buf_idx = buffers.len().to_i64()
+                            buffers.push(Vec.new<u8>())
+                            buffer_is_fallback.push(false)
+                        } else if is_mopt_fallback {
+                            buffers.push(Vec.new<u8>())
+                            buffer_is_fallback.push(true)
+                        } else {
+                            fail .InvalidData { reason: "glTF buffer ${i} has no data" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    glb_buf_idx
+}
+
+/// Reads the buffer views. A view with `EXT_meshopt_compression` is decoded into a buffer of its own.
+priv fn gltf_read_views(
+    doc: std.json.Value,
+    limits: ImportLimits,
+    glb_buf_idx: i64,
+    glb_bin_slice: [u8],
+    mut buffers: Vec<Vec<u8>>,
+    mut buffer_is_fallback: Vec<bool>,
+) -> Vec<GltfBufferView> fails { ImportError } {
+    let views = Vec.new<GltfBufferView>()
+    let mopt_budget = limits.max_file_bytes * 8u64
+    if doc.get_view("bufferViews") is .Some(bvv) {
+        if bvv is .List { items } {
+            if items.len() > MAX_IMPORT_BUFFER_VIEWS {
+                fail .LimitExceeded { reason: "too many bufferViews" }
+            }
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let blen = json_u64_opt(item, "byteLength") ?? 0u64
+                let bstride = json_u64_opt(item, "byteStride")
+
+                let handled_mopt = false
+                if item.get_view("extensions") is .Some(ext) {
+                    if ext.get_view("EXT_meshopt_compression") is .Some(mc) {
+                        handled_mopt = true
+                        let src_buf_idx = json_u64_opt(mc, "buffer") ?? MAX_IMPORT_BUFFER_VIEWS
+                        if src_buf_idx >= buffers.len() {
+                            fail .ValidationFailed { reason: "bufferView ${i} meshopt references missing buffer ${src_buf_idx}" }
+                        }
+                        if buffer_is_fallback[src_buf_idx] {
+                            fail .ValidationFailed { reason: "bufferView ${i} points into a fallback buffer without compressed data" }
+                        }
+                        let src_off = json_u64_opt(mc, "byteOffset") ?? 0u64
+                        let src_len = json_u64_opt(mc, "byteLength") ?? 0u64
+                        let src_slice_all = gltf_buf_slice(src_buf_idx, glb_buf_idx, glb_bin_slice, buffers.view_of())
+                        if src_off > src_slice_all.len() || src_len > src_slice_all.len() - src_off {
+                            fail .Truncated { reason: "invalid glTF buffer view ${i} meshopt range" }
+                        }
+                        let mode = json_str(mc, "mode", "ATTRIBUTES")
+                        let filter = json_str(mc, "filter", "NONE")
+                        let count = json_u64_opt(mc, "count") ?? 0u64
+                        let stride = json_u64_opt(mc, "byteStride") ?? 0u64
+                        let decoded = meshopt_decode_view(
+                            mode,
+                            filter,
+                            count,
+                            stride,
+                            blen,
+                            src_slice_all[src_off..src_off + src_len],
+                            mopt_budget,
+                        )?
+                        let new_buf_idx = buffers.len()
+                        buffers.push(move decoded)
+                        buffer_is_fallback.push(false)
+                        views.push(GltfBufferView {
+                            buffer: new_buf_idx
+                            byte_offset: 0u64
+                            byte_length: blen
+                            byte_stride: bstride
+                        })
+                    }
+                }
+                if !handled_mopt {
+                    let buf_idx = json_u64_opt(item, "buffer") ?? MAX_IMPORT_BUFFER_VIEWS
+                    if buf_idx >= buffers.len() {
+                        fail .ValidationFailed { reason: "bufferView ${i} references missing buffer ${buf_idx}" }
+                    }
+                    if buffer_is_fallback[buf_idx] {
+                        fail .ValidationFailed { reason: "bufferView ${i} points into a fallback buffer without compressed data" }
+                    }
+                    let boff = json_u64_opt(item, "byteOffset") ?? 0u64
+                    let actual_len = if buf_idx.to_i64() == glb_buf_idx { glb_bin_slice.len() } else { buffers[buf_idx].len() }
+                    if boff > actual_len || blen > actual_len - boff {
+                        fail .Truncated { reason: "invalid glTF buffer view ${i}: exceeds buffer bounds" }
+                    }
+                    views.push(GltfBufferView {
+                        buffer: buf_idx
+                        byte_offset: boff
+                        byte_length: blen
+                        byte_stride: bstride
+                    })
+                }
+            }
+        }
+    }
+    views
+}
+
+/// Reads the accessors. One without a buffer view is allowed when `KHR_draco_mesh_compression` fills it later.
+priv fn gltf_read_accessors(doc: std.json.Value, views: [GltfBufferView]) -> Vec<GltfAccessor> fails { ImportError } {
+    let doc_has_draco: bool = false
+    if doc.get_view("extensionsUsed") is .Some(eu) {
+        if eu is .List { items: eitems } {
+            for ei in 0u64..eitems.len() {
+                if eitems[ei].as_str() is .Some(ename) {
+                    if ename == "KHR_draco_mesh_compression" { doc_has_draco = true }
+                }
+            }
+        }
+    }
+    let accessors = Vec.new<GltfAccessor>()
+    if doc.get_view("accessors") is .Some(acv) {
+        if acv is .List { items } {
+            if items.len() > MAX_IMPORT_ACCESSORS {
+                fail .LimitExceeded { reason: "too many accessors" }
+            }
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let bv_opt = json_u64_opt(item, "bufferView")
+                if bv_opt is .Some(bvi) {
+                    if bvi >= views.len() {
+                        fail .ValidationFailed { reason: "accessor ${i} references missing bufferView ${bvi}" }
+                    }
+                }
+                let comp = (json_u64_opt(item, "componentType") ?? 0u64).to_u32()
+                let _ = comp_byte_size(comp)?
+                let tstr = json_str(item, "type", "")
+                let ncomp = type_num_components(tstr)?
+                let cnt = json_u64_opt(item, "count") ?? 0u64
+                if cnt == 0u64 || cnt > 9_000_000u64 {
+                    fail .ValidationFailed { reason: "invalid accessor ${i} count ${cnt}" }
+                }
+                let sp_opt: Option<GltfSparseInfo> = match item.get_view("sparse") {
+                    .Some(sp) => {
+                        if comp != GLTF_COMP_F32 && (ncomp == 2u64 || ncomp == 3u64) {
+                            fail .Unsupported { reason: "sparse quantized accessors are not supported" }
+                        }
+                        let scnt = json_u64_opt(sp, "count") ?? 0u64
+                        if scnt == 0u64 || scnt > cnt {
+                            fail .ValidationFailed { reason: "invalid sparse count on accessor ${i}" }
+                        }
+                        let .Some(sind) = sp.get_view("indices") else { fail .InvalidFormat { reason: "sparse missing indices" } }
+                        let .Some(sval) = sp.get_view("values") else { fail .InvalidFormat { reason: "sparse missing values" } }
+                        let iv = json_u64_opt(sind, "bufferView") ?? MAX_IMPORT_BUFFER_VIEWS
+                        let vv = json_u64_opt(sval, "bufferView") ?? MAX_IMPORT_BUFFER_VIEWS
+                        if iv >= views.len() || vv >= views.len() {
+                            fail .ValidationFailed { reason: "sparse accessor ${i} references missing bufferView" }
+                        }
+                        let icomp = (json_u64_opt(sind, "componentType") ?? 0u64).to_u32()
+                        .Some(GltfSparseInfo {
+                            count: scnt
+                            idx_view: iv
+                            idx_offset: json_u64_opt(sind, "byteOffset") ?? 0u64
+                            idx_comp_type: icomp
+                            val_view: vv
+                            val_offset: json_u64_opt(sval, "byteOffset") ?? 0u64
+                        })
+                    }
+                    .None => .None
+                }
+                if bv_opt is .None && sp_opt is .None && !doc_has_draco {
+                    fail .ValidationFailed { reason: "accessor ${i} has neither bufferView nor sparse data" }
+                }
+                accessors.push(GltfAccessor {
+                    buffer_view: bv_opt
+                    byte_offset: json_u64_opt(item, "byteOffset") ?? 0u64
+                    component_type: comp
+                    normalized: json_bool(item, "normalized", false)
+                    count: cnt
+                    num_components: ncomp
+                    sparse: sp_opt
+                })
+            }
+        }
+    }
+    accessors
+}

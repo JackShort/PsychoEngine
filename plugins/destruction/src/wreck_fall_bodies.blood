@@ -1,0 +1,564 @@
+/// The bodies of fallen lumps: shape, landing, waking and resting.
+namespace pe_destruction
+
+priv fn wreck_land<G: WreckLand>(
+    mut w: Wreck,
+    id: str,
+    def: WreckDef,
+    base: Motion,
+    land: G,
+    tick: u32,
+    mut log: BreakLog,
+    move g_in: LumpGroup,
+    normal: [f32; 3],
+    point: [f32; 3],
+    hit: f32,
+    before: [f32; 3],
+) {
+    let t = def.table
+    let g = move g_in
+    let m = g.motion(g.at)
+    let down = m.turn().conjugate().mul_vec3(base.turn().conjugate().mul_vec3(pe_math.Vec3.from_array(normal).as_dvec3().neg())).as_vec3().to_array()
+
+    let front = -3.4028234e38f32
+    let volume = 0.0f32
+    for i in 0u64..g.parts.len() {
+        let pi = g.parts[i].to_u64()
+        let r = t.parts[pi].reach(down)
+        if r > front { front = r }
+        volume += t.parts[pi].volume
+    }
+    let rep: Option<u64> = if g.parts.len() > 0u64 { .Some(g.parts[0u64].to_u64()) } else { .None }
+    scene_tell_part(
+        id, def, base, land, tick, mut log,
+        .Land, base.back(point), t.pitch, volume, hit, w.cause, rep, normal, false, .None,
+    )
+    let gone: f32 = 0.0f32
+    let rest = Vec.new<u32>()
+    for pi in 0u64..g.parts.len() {
+        let p = g.parts[pi]
+        let idx = p.to_u64()
+        let crushes = wreck_crush_speed(t, idx)
+        let chance = if hit < crushes { 0.0f32 } else { pe_math.f32_min(0.45f32 + (hit - crushes) / 9.0f32, 0.95f32) }
+        if chance > 0.0f32 && t.parts[idx].reach(down) >= front - t.pitch * 0.45f32 && scene_roll(def.seed, idx, tick, 20u32) < chance {
+            let adj = t.touch[idx]
+            for k in 0u64..adj.len() { w.cut.insert(adj[k]) }
+            wreck_crumble(mut w, id, def, base, land, tick, mut log, idx, m, hit)
+            gone += t.mass[idx]
+        } else {
+            rest.push(p)
+        }
+    }
+    if rest.len() == 0u64 { return }
+    if rest.len() == 1u64 && gone == 0.0f32 {
+        w.groups.push(move g)
+        return
+    }
+    let snap = pe_math.f32_clamp((hit - WRECK_CRACKS_SPEED) / 16.0f32, 0.0f32, 0.75f32)
+    let inside = Vec.with_capacity<u32>(rest.len())
+    for i in 0u64..rest.len() { let _ = u32_set_insert(mut inside, rest[i]) }
+    for ri in 0u64..rest.len() {
+        let p = rest[ri].to_u64()
+        let adj = t.touch[p]
+        for k in 0u64..adj.len() {
+            let ji = adj[k]
+            let join = t.joins[ji.to_u64()]
+            let mult = cluster_multiplier(t, ji.to_u64(), def.traits.cluster_strength)
+            let chance = pe_math.f32_clamp(snap / mult, 0.0f32, 0.95f32)
+            if join.a == p && u32_set_has(inside.view_of(), join.b.to_u32()) && scene_roll(def.seed, ji.to_u64(), tick, 21u32) < chance {
+                w.cut.insert(ji)
+            }
+        }
+    }
+    let kept: f32 = 0.0f32
+    for i in 0u64..rest.len() { kept += t.mass[rest[i].to_u64()] }
+    let speed = if gone > 0.0f32 {
+        let f = 0.55f32 + 0.35f32 * kept / (kept + gone)
+        [before[0u64] * f, before[1u64] * f, before[2u64] * f]
+    } else {
+        g.speed
+    }
+    let lumps = wreck_lumps(w, t, rest.view_of())
+    if lumps.len() == 1u64 && gone == 0.0f32 {
+        w.groups.push(move g)
+        return
+    }
+    let middle = g.at.t
+    for li in 0u64..lumps.len() {
+        let lump = lumps[li].clone()
+        let k = lump[0u64].to_u64()
+        let kc = m.at(t.parts[k].center)
+        let out_xz = pe_math.Vec3.new(kc[0u64] - middle[0u64], 0.0f32, kc[2u64] - middle[2u64]).normalize_or_zero()
+        let out_s = out_xz.scale(0.4f32 + 0.12f32 * hit * scene_roll(def.seed, k, tick, 22u32))
+        let out_w = base.out(out_s).to_array()
+        let turn = [
+            g.spin[0u64] + (scene_roll(def.seed, k, tick, 23u32) - 0.5f32) * 0.6f32,
+            g.spin[1u64] + (scene_roll(def.seed, k, tick, 24u32) - 0.5f32) * 0.6f32,
+            g.spin[2u64] + (scene_roll(def.seed, k, tick, 25u32) - 0.5f32) * 0.6f32,
+        ]
+        wreck_release(
+            mut w, id, def, base, land, tick, mut log,
+            move lump, m,
+            [speed[0u64] + out_w[0u64], speed[1u64] + out_w[1u64], speed[2u64] + out_w[2u64]],
+            turn, true,
+        )
+    }
+}
+
+priv fn wreck_rest<G: WreckLand>(
+    mut w: Wreck,
+    id: str,
+    def: WreckDef,
+    base: Motion,
+    land: G,
+    tick: u32,
+    mut log: BreakLog,
+    g: LumpGroup,
+) {
+    let t = def.table
+    let m = g.motion(g.at)
+    let up = m.turn().conjugate().mul_vec3(base.turn().conjugate().mul_vec3(pe_math.DVec3.new(0.0f64, 1.0f64, 0.0f64))).as_vec3().to_array()
+    let neg_up = [-up[0u64], -up[1u64], -up[2u64]]
+    let low = 3.4028234e38f32
+    let high = -3.4028234e38f32
+    for i in 0u64..g.parts.len() {
+        let p = t.parts[g.parts[i].to_u64()]
+        let ft = -p.reach(neg_up)
+        let tp = p.reach(up)
+        if ft < low { low = ft }
+        if tp > high { high = tp }
+    }
+    if w.falling && g.parts.len() > 1u64 && high - low > t.pitch * 1.5f32 {
+        let under = Vec.new<u32>()
+        let rest = Vec.new<u32>()
+        for i in 0u64..g.parts.len() {
+            let p_id = g.parts[i]
+            let ft = -t.parts[p_id.to_u64()].reach(neg_up)
+            if ft < low + t.pitch * 0.4f32 { under.push(p_id) } else { rest.push(p_id) }
+        }
+        for ui in 0u64..under.len() {
+            let pi = under[ui].to_u64()
+            let adj = t.touch[pi]
+            for k in 0u64..adj.len() { w.cut.insert(adj[k]) }
+            wreck_crumble(mut w, id, def, base, land, tick, mut log, pi, m, 0.0f32)
+        }
+        let lumps = wreck_lumps(w, t, rest.view_of())
+        for li in 0u64..lumps.len() {
+            let lump = lumps[li].clone()
+            wreck_release(mut w, id, def, base, land, tick, mut log, move lump, m, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], true)
+        }
+        return
+    }
+    for i in 0u64..g.parts.len() {
+        let p = g.parts[i]
+        w.place[p.to_u64()] = .Rests
+        motion_map_set(mut w.lies, p, m)
+        u32_map_set(mut w.rest_age, p, 0u32)
+    }
+    w.reshape = true
+}
+
+priv fn wreck_bear<G: WreckLand>(
+    mut w: Wreck,
+    id: str,
+    def: WreckDef,
+    base: Motion,
+    land: G,
+    tick: u32,
+    mut log: BreakLog,
+    point: [f32; 3],
+    mass: f32,
+    hit: f32,
+) {
+    let t = def.table
+    let best_i: Option<u64> = .None
+    let best_gap = 3.4028234e38f32
+    let best_k = 0xffff_ffffu32
+    for i in 0u64..t.parts.len() {
+        let p = t.parts[i]
+        let at_opt: Option<[f32; 3]> = match w.place[i] {
+            .Stands => .Some(point)
+            .Rests => {
+                match motion_map_get(w.lies.view_of(), i.to_u32()) {
+                    .Some(m) => .Some(m.back(point))
+                    .None => .None
+                }
+            }
+            _ => .None
+        }
+        let .Some(at) = at_opt else { continue }
+        let gap = box_gap(at, p.center, p.half)
+        if gap < t.pitch * 0.25f32 {
+            let gk = f32_total_order_key(gap)
+            if best_i is .None || gk < best_k {
+                best_gap = gap
+                best_k = gk
+                best_i = .Some(i)
+            }
+        }
+    }
+    let _ = best_gap
+    let .Some(i) = best_i else { return }
+    if t.parts[i].low { return }
+    let u = pe_math.f32_max(hit - WRECK_CRACKS_SPEED * 0.5f32, 0.0f32) / 9.0f32
+    let force = pe_math.f32_min(mass / t.mass[i], 3.0f32) * (u * u) * (0.6f32 + 0.6f32 * t.part_matter(i).brittleness)
+    w.worn[i] = pe_math.f32_min(w.worn[i] + force, 1.0f32)
+    w.unsure = true
+    if w.worn[i] >= 1.0f32 || (w.place[i] is .Rests && scene_roll(def.seed, i, tick, 26u32) < force) {
+        let at = motion_map_get(w.lies.view_of(), i.to_u32()) ?? Motion.still()
+        w.worn[i] = 1.0f32
+        let adj = t.touch[i]
+        for k in 0u64..adj.len() { w.cut.insert(adj[k]) }
+        wreck_crumble(mut w, id, def, base, land, tick, mut log, i, at, hit)
+    }
+}
+
+priv fn wreck_wake<G: WreckLand>(
+    mut w: Wreck,
+    id: str,
+    def: WreckDef,
+    base: Motion,
+    land: G,
+    tick: u32,
+    mut log: BreakLog,
+    room: u64,
+) {
+    if w.holes.len() == 0u64 || room == 0u64 { return }
+    let t = def.table
+    let woken = Vec.new<u32>()
+    for li in 0u64..w.lies.len() {
+        let e = w.lies[li]
+        let pi = e.part.to_u64()
+        if !(w.place[pi] is .Rests) { continue }
+        let p = t.parts[pi]
+        let wp = e.motion.at(p.center)
+        let radius = pe_math.Vec3.from_array(p.half).length() * 0.8f32
+        let hit_hole = false
+        for hi in 0u64..w.holes.len() {
+            let h = w.holes[hi]
+            let dx = wp[0u64] - h.center[0u64]
+            let dy = wp[1u64] - h.center[1u64]
+            let dz = wp[2u64] - h.center[2u64]
+            let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            if dy > -0.2f32 * h.reach && dist < h.reach + radius {
+                hit_hole = true
+                break
+            }
+        }
+        if hit_hole { let _ = u32_set_insert(mut woken, e.part) }
+    }
+    w.holes = Vec.new<HoleEntry>()
+    let stack = Vec.with_capacity<u32>(woken.len())
+    for i in 0u64..woken.len() { stack.push(woken[i]) }
+    while stack.len() > 0u64 {
+        let i = stack.pop() catch { std.NotFound { .. } => break }
+        let mi = motion_map_get(w.lies.view_of(), i) ?? Motion.still()
+        let adj = t.touch[i.to_u64()]
+        for k in 0u64..adj.len() {
+            let ji = adj[k]
+            if w.cut.has(ji) { continue }
+            let other = t.joins[ji.to_u64()].other(i.to_u64()).to_u32()
+            if w.place[other.to_u64()] is .Rests {
+                if motion_map_get(w.lies.view_of(), other) is .Some(mo) && mo == mi {
+                    if u32_set_insert(mut woken, other) { stack.push(other) }
+                }
+            }
+        }
+    }
+    let lumps = wreck_lumps(w, t, woken.view_of())
+    for k in 0u64..lumps.len() {
+        let lump = lumps[k].clone()
+        let at = motion_map_get(w.lies.view_of(), lump[0u64]) ?? Motion.still()
+        if k < room {
+            wreck_release(mut w, id, def, base, land, tick, mut log, move lump, at, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], true)
+        } else {
+            let p = t.parts[lump[0u64].to_u64()]
+            let pc = at.at(p.center)
+            w.holes.push(HoleEntry { center: [pc[0u64], pc[1u64] - 0.1f32, pc[2u64]], reach: 0.0f32 })
+        }
+    }
+    w.change()
+}
+
+priv fn heap_corner(i: u64) -> u64 {
+    if i == 0u64 { 2u64 } else if i == 1u64 { 1u64 } else { 1u64 + i }
+}
+
+priv fn heap_solid_vertices(m: WreckMound, holds: f32) -> [[f32; 3]; 9] {
+    let ring: [[f32; 2]; 8] = [
+        [1.0f32, 0.0f32], [0.7071f32, 0.7071f32], [0.0f32, 1.0f32], [-0.7071f32, 0.7071f32],
+        [-1.0f32, 0.0f32], [-0.7071f32, -0.7071f32], [0.0f32, -1.0f32], [0.7071f32, -0.7071f32],
+    ]
+    let wide = m.radius * (0.4f32 + 0.6f32 * std.f32.sqrt(holds)) * 0.8f32
+    let verts: [[f32; 3]; 9] = [[0.0f32; 3]; 9]
+    verts[0u64] = [m.at[0u64], m.at[1u64] + m.radius * 0.34f32 * holds, m.at[2u64]]
+    // A solid stores its corners in first-use order. The first face visits
+    // the center, the second point on the ring, then the first.
+    for r in 0u64..8u64 {
+        verts[heap_corner(r)] = [m.at[0u64] + ring[r][0u64] * wide, m.at[1u64] - 0.05f32, m.at[2u64] + ring[r][1u64] * wide]
+    }
+    verts
+}
+
+/// Ensures cached rubble heap solids are populated for heaps with `holds >= 0.1`.
+/// Heaps whose `holds` did not change keep their existing `HeapSolid` and `generation`.
+pub fn wreck_ensure_heap_solids(mut w: Wreck, def: WreckDef) {
+    let t = def.table
+    for i in 0u64..w.heaps.len() {
+        let h = w.heaps[i]
+        if h.holds < 0.1f32 || h.solid is .Some(_) { continue }
+        w.solid_gen += 1u64
+        h.solid = .Some(HeapSolid { vertices: heap_solid_vertices(t.mounds[i], h.holds), generation: w.solid_gen })
+        w.heaps[i] = h
+    }
+}
+
+pub fn wreck_solid_body(w: Wreck, def: WreckDef) -> Option<BodyDef> {
+    let t = def.table
+    // The box fallback is decided by all source parts. Reserve buffers
+    // for the parts and rubble that actually take part in collision.
+    let total_pts = 0u64
+    let live_pts = 0u64
+    let live_tris = 0u64
+    let live_parts = 0u64
+    for i in 0u64..t.parts.len() {
+        total_pts += t.parts[i].points.len()
+        if w.place[i] is .Stands || w.place[i] is .Rests {
+            live_pts += t.parts[i].points.len()
+            live_tris += t.parts[i].triangles.len()
+            live_parts += 1u64
+        }
+    }
+    let use_boxes = total_pts > WRECK_MOST_POINTS
+    if use_boxes { live_pts = live_parts * 8u64; live_tris = live_parts * 12u64 }
+    for h in w.heaps {
+        if h.holds >= 0.1f32 { live_pts += 9u64; live_tris += 8u64 }
+    }
+    let vertices = Vec.with_capacity<[f32; 3]>(std.num.min(live_pts, 65535u64))
+    let faces = std.num.min(live_tris, 131072u64)
+    let triangles = Vec.with_capacity<[u16; 3]>(faces)
+    let sections = Vec.with_capacity<u16>(faces)
+    let quads: [[u64; 4]; 6] = [
+        [0u64, 4u64, 6u64, 2u64], [1u64, 3u64, 7u64, 5u64], [0u64, 1u64, 5u64, 4u64],
+        [2u64, 6u64, 7u64, 3u64], [0u64, 2u64, 3u64, 1u64], [4u64, 5u64, 7u64, 6u64],
+    ]
+    for i in 0u64..t.parts.len() {
+        let at_opt: Option<Motion> = match w.place[i] {
+            .Stands => .Some(Motion.still())
+            .Rests => motion_map_get(w.lies.view_of(), i.to_u32())
+            _ => .None
+        }
+        let .Some(at) = at_opt else { continue }
+        let p = t.parts[i]
+        let first = vertices.len()
+        let need = if p.points.len() > 8u64 { p.points.len() } else { 8u64 }
+        if first + need > 65535u64 { break }
+        if use_boxes {
+            for k in 0u64..8u64 {
+                let sx = if (k & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                let sy = if ((k >> 1u64) & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                let sz = if (k >> 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                vertices.push(at.at([
+                    p.center[0u64] + p.half[0u64] * sx,
+                    p.center[1u64] + p.half[1u64] * sy,
+                    p.center[2u64] + p.half[2u64] * sz,
+                ]))
+            }
+            for qi in 0u64..6u64 {
+                let q = quads[qi]
+                let a = (first + q[0u64]).to_u16()
+                let b = (first + q[1u64]).to_u16()
+                let c = (first + q[2u64]).to_u16()
+                let d = (first + q[3u64]).to_u16()
+                triangles.push([a, b, c])
+                triangles.push([a, c, d])
+                sections.push(i.to_u16())
+                sections.push(i.to_u16())
+            }
+        } else {
+            // Standing pieces are already in the model frame. The final
+            // first-use compaction below canonicalizes signed zeroes.
+            if w.place[i] is .Stands { vertices.append_copy(p.points) }
+            else {
+                let offset = at.way()
+                let turn = at.turn()
+                for point in p.points {
+                    let local = pe_math.Vec3.from_array(point).as_dvec3()
+                    vertices.push(offset.add(turn.mul_vec3(local)).as_vec3().to_array())
+                }
+            }
+            let f16 = first.to_u16()
+            for ti in 0u64..p.triangles.len() {
+                let tr = p.triangles[ti]
+                triangles.push([tr[0u64] + f16, tr[1u64] + f16, tr[2u64] + f16])
+                sections.push(i.to_u16())
+            }
+        }
+    }
+    for i in 0u64..w.heaps.len() {
+        let h = w.heaps[i]
+        let first = vertices.len()
+        if h.holds < 0.1f32 || first + 9u64 > 65535u64 { continue }
+        let verts = match h.solid {
+            .Some(cached) => cached.vertices
+            .None => heap_solid_vertices(t.mounds[i], h.holds)
+        }
+        for vi in 0u64..9u64 { vertices.push(verts[vi]) }
+        let sec = (t.parts.len() + i).to_u16()
+        for k in 0u64..8u64 {
+            triangles.push([first.to_u16(), (first + heap_corner((k + 1u64) % 8u64)).to_u16(), (first + heap_corner(k)).to_u16()])
+            sections.push(sec)
+        }
+    }
+    // Filter degenerate slivers
+    let used = Vec.filled<u16>(vertices.len(), 65535u16)
+    let corners = Vec.with_capacity<[f32; 3]>(vertices.len())
+    let kept_tris = Vec.with_capacity<[u16; 3]>(triangles.len())
+    let kept_secs = Vec.with_capacity<u16>(sections.len())
+    for ti in 0u64..triangles.len() {
+        let c = triangles[ti]
+        let p0 = vertices[c[0u64].to_u64()]
+        let p1 = vertices[c[1u64].to_u64()]
+        let p2 = vertices[c[2u64].to_u64()]
+        let e1x = p1[0u64].to_f64() - p0[0u64].to_f64()
+        let e1y = p1[1u64].to_f64() - p0[1u64].to_f64()
+        let e1z = p1[2u64].to_f64() - p0[2u64].to_f64()
+        let e2x = p2[0u64].to_f64() - p0[0u64].to_f64()
+        let e2y = p2[1u64].to_f64() - p0[1u64].to_f64()
+        let e2z = p2[2u64].to_f64() - p0[2u64].to_f64()
+        let cx = e1y * e2z - e1z * e2y
+        let cy = e1z * e2x - e1x * e2z
+        let cz = e1x * e2y - e1y * e2x
+        if cx * cx + cy * cy + cz * cz > 1.0e-10f64 {
+            let face = [0u16; 3]
+            for k in 0u64..3u64 {
+                let v = c[k].to_u64()
+                if used[v] == 65535u16 {
+                    used[v] = corners.len().to_u16()
+                    corners.push(world.zero3(vertices[v]))
+                }
+                face[k] = used[v]
+            }
+            kept_tris.push(face)
+            kept_secs.push(sections[ti])
+        }
+    }
+    if kept_tris.len() == 0u64 { return .None }
+    let bd = BodyDef.default()
+    if def.body is .Some(own) {
+        bd.layer = own.layer
+        bd.mask = own.mask
+        bd.surface = match own.surface { .Some(name) => .Some(name.clone()), .None => .None }
+    }
+    bd.kind = .Static
+    bd.shape = .Mesh { vertices: move corners, triangles: move kept_tris }
+    bd.triangle_sections = move kept_secs
+    bd.group = def.seed | 1u32
+    bd.linear_damping = 0.0f32
+    bd.angular_damping = 0.0f32
+    bd.friction = t.matter.friction
+    bd.restitution = t.matter.restitution * 0.5f32
+    .Some(move bd)
+}
+
+pub fn wreck_lump_shape(def: WreckDef, g: LumpGroup) -> PhysShape {
+    let t = def.table
+    let piv = g.pivot
+    if g.parts.len() > 1u64 && g.parts.len() <= 128u64 {
+        let shrinks = [0.05f32, 0.08f32]
+        for si in 0u64..2u64 {
+            let shrink = shrinks[si]
+            let parts = Vec.with_capacity<world.Shape>(g.parts.len())
+            let nv: u64 = 0u64
+            let nt: u64 = 0u64
+            let fits = true
+            for i in 0u64..g.parts.len() {
+                let p = t.parts[g.parts[i].to_u64()]
+                nv += p.points.len()
+                nt += p.triangles.len()
+                if nv > 16384u64 || nt > 32768u64 || p.points.len() < 4u64 || p.triangles.len() < 4u64 {
+                    fits = false
+                    break
+                }
+                let cx = p.center[0u64] - piv[0u64]
+                let cy = p.center[1u64] - piv[1u64]
+                let cz = p.center[2u64] - piv[2u64]
+                let vs = Vec.with_capacity<[f32; 3]>(p.points.len())
+                for vi in 0u64..p.points.len() {
+                    let v = p.points[vi]
+                    let lx = v[0u64] - piv[0u64]
+                    let ly = v[1u64] - piv[1u64]
+                    let lz = v[2u64] - piv[2u64]
+                    vs.push([
+                        cx + (lx - cx) * (1.0f32 - shrink),
+                        cy + (ly - cy) * (1.0f32 - shrink),
+                        cz + (lz - cz) * (1.0f32 - shrink),
+                    ])
+                }
+                let ts = Vec.with_capacity<[u16; 3]>(p.triangles.len())
+                for ti in 0u64..p.triangles.len() { ts.push(p.triangles[ti]) }
+                parts.push(world.Shape.Convex { vertices: move vs, triangles: move ts })
+            }
+            if !fits { continue }
+            // Pieces that were cut unevenly can still overlap, and the physics refuses that.
+            let whole: world.Shape = .Compound { parts: move parts }
+            if whole.validate() is .Ok(_) { return PhysShape.of_scene(whole) }
+        }
+    }
+    let pts = Vec.new<[f32; 3]>()
+    for i in 0u64..g.parts.len() {
+        let p = t.parts[g.parts[i].to_u64()]
+        for vi in 0u64..p.points.len() {
+            let v = p.points[vi]
+            pts.push([v[0u64] - piv[0u64], v[1u64] - piv[1u64], v[2u64] - piv[2u64]])
+        }
+    }
+    let shell = wreck_hull_around(pts.view_of())
+    let npts = shell.points.len() / 3u64
+    let vs = Vec.with_capacity<[f32; 3]>(npts)
+    for i in 0u64..npts {
+        vs.push([
+            shell.points[i * 3u64].to_f32() * 0.001f32,
+            shell.points[i * 3u64 + 1u64].to_f32() * 0.001f32,
+            shell.points[i * 3u64 + 2u64].to_f32() * 0.001f32,
+        ])
+    }
+    let ntris = shell.triangles.len() / 3u64
+    let ts = Vec.with_capacity<[u16; 3]>(ntris)
+    for i in 0u64..ntris {
+        ts.push([shell.triangles[i * 3u64], shell.triangles[i * 3u64 + 1u64], shell.triangles[i * 3u64 + 2u64]])
+    }
+    PhysShape.Convex { vertices: move vs, triangles: move ts }
+}
+
+priv fn wreck_lump_body(def: WreckDef, g: LumpGroup) -> BodyDef {
+    let t = def.table
+    let shape = wreck_lump_shape(def, g)
+    let f_sum: f32 = 0.0f32
+    let r_sum: f32 = 0.0f32
+    let m_sum: f32 = 0.0f32
+    for i in 0u64..g.parts.len() {
+        let pi = g.parts[i].to_u64()
+        let m = t.mass[pi]
+        let mat = t.part_matter(pi)
+        f_sum += mat.friction * m
+        r_sum += mat.restitution * m
+        m_sum += m
+    }
+    let inv = if m_sum > 0.0f32 { 1.0f32 / m_sum } else { 0.0f32 }
+    let bd = BodyDef.default()
+    if def.body is .Some(own) {
+        bd.layer = own.layer
+        bd.mask = own.mask
+        bd.surface = match own.surface { .Some(name) => .Some(name.clone()), .None => .None }
+    }
+    bd.kind = .Dynamic
+    bd.shape = move shape
+    bd.mass = pe_math.f32_clamp(m_sum, 0.1f32, 1.0e6f32)
+    bd.friction = if inv > 0.0f32 { f_sum * inv } else { t.matter.friction }
+    bd.restitution = (if inv > 0.0f32 { r_sum * inv } else { t.matter.restitution }) * 0.5f32
+    bd.linear_damping = 0.03f32
+    bd.angular_damping = 0.25f32
+    bd.group = if g.free { 0u32 } else { def.seed | 1u32 }
+    bd
+}

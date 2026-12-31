@@ -1,0 +1,518 @@
+/// Components of motion banks, performers, rigs, postures and motion matching.
+namespace pe_animation
+
+// ============================================================================
+// 1. MotionBank & Performer
+// ============================================================================
+
+@derive(Eq)
+pub struct MotionBankComponent {
+    pub count: u32
+    pub first: Vec<[f32; 4]>
+    pub middle: Vec<[f32; 4]>
+    pub last: Vec<[f32; 4]>
+}
+
+pub fn MotionBankComponent.default() -> MotionBankComponent {
+    MotionBankComponent {
+        count: 0u32
+        first: Vec.new<[f32; 4]>()
+        middle: Vec.new<[f32; 4]>()
+        last: Vec.new<[f32; 4]>()
+    }
+}
+
+pub fn MotionBankComponent.clone_comp(c: MotionBankComponent) -> MotionBankComponent {
+    MotionBankComponent {
+        count: c.count
+        first: clone_vec_v4(c.first.view_of())
+        middle: clone_vec_v4(c.middle.view_of())
+        last: clone_vec_v4(c.last.view_of())
+    }
+}
+
+@deterministic
+pub fn MotionBankComponent.validate(c: MotionBankComponent) fails { AnimError } {
+    if c.count.to_u64() > MAX_BANK_SAMPLES {
+        fail anim_err("MotionBank.count must be <= ${MAX_BANK_SAMPLES}")
+    }
+    let max_slice = MAX_BANK_SAMPLES * 8u64
+    if c.first.len() > max_slice || c.middle.len() > max_slice || c.last.len() > max_slice {
+        fail anim_err("MotionBank slice exceeds ${max_slice} vec4 entries")
+    }
+    check_v4_slice(c.first.view_of(), -512.0f32, 512.0f32, "MotionBank.first")?
+    check_v4_slice(c.middle.view_of(), -512.0f32, 512.0f32, "MotionBank.middle")?
+    check_v4_slice(c.last.view_of(), -512.0f32, 512.0f32, "MotionBank.last")?
+}
+
+pub fn MotionBankComponent.encode(c: MotionBankComponent, mut w: BinWriter) {
+    w.u32(c.count)
+    w.vec_v4(c.first.view_of())
+    w.vec_v4(c.middle.view_of())
+    w.vec_v4(c.last.view_of())
+}
+
+pub fn MotionBankComponent.decode(mut r: BinReader, data: [u8]) -> MotionBankComponent fails { AnimError } {
+    MotionBankComponent {
+        count: r.u32(data)?
+        first: r.vec_v4(data)?
+        middle: r.vec_v4(data)?
+        last: r.vec_v4(data)?
+    }
+}
+
+@derive(Eq)
+pub struct PerformerComponent {
+    pub bank: Option<str>
+    pub velocity: [f32; 2]
+    pub facing: [f32; 2]
+    pub style: f32
+    pub hold_feet: u32
+    pub manual_path: bool
+    pub path: [[f32; 2]; 3]
+    pub weights: [f32; 4]
+    pub interval: u32
+    pub grounded: bool
+    pub gaze: [f32; 3]
+    pub reach_l: [f32; 4]
+    pub reach_r: [f32; 4]
+    pub mood: [f32; 4]
+    pub blink: f32
+    pub auto_blink: bool
+    pub speech: [[f32; 4]; 8]
+    pub speech_tick: u32
+    pub speech_rate: f32
+    // Runtime outputs
+    pub status: u32
+    pub solved_tick: u32
+    pub clip: u32
+    pub seconds: f32
+    pub period: f32
+    pub phase: f32
+    pub rate: f32
+    pub contacts: u32
+    pub sample: u32
+    pub searched: u32
+    pub costs: [f32; 4]
+    pub switches: u32
+    pub transition: bool
+    pub hand_l: [f32; 4]
+    pub hand_r: [f32; 4]
+    pub torso: [f32; 3]
+    pub focus: [f32; 3]
+    pub mouth: [f32; 4]
+    pub expression: [f32; 4]
+    pub eyes: [f32; 4]
+    pub inertia: [f32; 4]
+}
+
+pub fn PerformerComponent.default() -> PerformerComponent {
+    PerformerComponent {
+        bank: .None
+        velocity: ZERO_V2
+        facing: [0.0f32, 1.0f32]
+        style: 0.0f32
+        hold_feet: 0u32
+        manual_path: false
+        path: [ZERO_V2, ZERO_V2, ZERO_V2]
+        weights: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        interval: 4u32
+        grounded: true
+        gaze: FORWARD
+        reach_l: ZERO_V4
+        reach_r: ZERO_V4
+        mood: ZERO_V4
+        blink: 0.0f32
+        auto_blink: true
+        speech: [ZERO_V4; 8]
+        speech_tick: 0u32
+        speech_rate: 1.0f32
+        status: 0u32
+        solved_tick: 0u32
+        clip: 0u32
+        seconds: 0.0f32
+        period: 0.0f32
+        phase: 0.0f32
+        rate: 0.0f32
+        contacts: 0u32
+        sample: 0u32
+        searched: 0u32
+        costs: ZERO_V4
+        switches: 0u32
+        transition: false
+        hand_l: ZERO_V4
+        hand_r: ZERO_V4
+        torso: ZERO_V3
+        focus: ZERO_V3
+        mouth: ZERO_V4
+        expression: ZERO_V4
+        eyes: ZERO_V4
+        inertia: ZERO_V4
+    }
+}
+
+pub fn PerformerComponent.clone_comp(c: PerformerComponent) -> PerformerComponent {
+    PerformerComponent {
+        bank: clone_opt_str(c.bank), velocity: c.velocity, facing: c.facing, style: c.style,
+        hold_feet: c.hold_feet, manual_path: c.manual_path, path: c.path, weights: c.weights,
+        interval: c.interval, grounded: c.grounded, gaze: c.gaze, reach_l: c.reach_l, reach_r: c.reach_r,
+        mood: c.mood, blink: c.blink, auto_blink: c.auto_blink, speech: c.speech,
+        speech_tick: c.speech_tick, speech_rate: c.speech_rate, status: c.status,
+        solved_tick: c.solved_tick, clip: c.clip, seconds: c.seconds, period: c.period,
+        phase: c.phase, rate: c.rate, contacts: c.contacts, sample: c.sample, searched: c.searched,
+        costs: c.costs, switches: c.switches, transition: c.transition, hand_l: c.hand_l,
+        hand_r: c.hand_r, torso: c.torso, focus: c.focus, mouth: c.mouth, expression: c.expression,
+        eyes: c.eyes, inertia: c.inertia,
+    }
+}
+
+@deterministic
+pub fn PerformerComponent.validate(c: PerformerComponent) fails { AnimError } {
+    check_opt_id(c.bank, "Performer.bank")?
+    check_v2_range(c.velocity, -48.0f32, 48.0f32, "Performer.velocity")?
+    check_v2_range(c.facing, -1.0f32, 1.0f32, "Performer.facing")?
+    check_f32_range(c.style, 0.0f32, 1.0f32, "Performer.style")?
+    if c.hold_feet > 3u32 { fail anim_err("Performer.holdFeet must be within [0, 3]") }
+    for i in 0u64..3u64 { check_v2_range(c.path[i], -64.0f32, 64.0f32, "Performer.path")? }
+    check_v4_range(c.weights, 0.0f32, 20.0f32, "Performer.weights")?
+    if c.interval < 1u32 || c.interval > 24u32 { fail anim_err("Performer.interval must be within [1, 24]") }
+    check_v3_range(c.gaze, -100.0f32, 100.0f32, "Performer.gaze")?
+    check_v4_range(c.reach_l, -32.0f32, 32.0f32, "Performer.reachL")?
+    check_v4_range(c.reach_r, -32.0f32, 32.0f32, "Performer.reachR")?
+    check_v4_range(c.mood, -1.0f32, 1.0f32, "Performer.mood")?
+    check_f32_range(c.blink, 0.0f32, 1.0f32, "Performer.blink")?
+    check_v4_slice(c.speech, 0.0f32, 86400.0f32, "Performer.speech")?
+    check_f32_range(c.speech_rate, 0.1f32, 4.0f32, "Performer.speechRate")?
+}
+
+pub fn PerformerComponent.encode(c: PerformerComponent, mut w: BinWriter) {
+    w.opt_str(c.bank)
+    w.v2(c.velocity); w.v2(c.facing); w.f32(c.style); w.u32(c.hold_feet)
+    w.bool(c.manual_path); w.v2_3(c.path); w.v4(c.weights); w.u32(c.interval)
+    w.bool(c.grounded); w.v3(c.gaze); w.v4(c.reach_l); w.v4(c.reach_r)
+    w.v4(c.mood); w.f32(c.blink); w.bool(c.auto_blink); w.v4_8(c.speech)
+    w.u32(c.speech_tick); w.f32(c.speech_rate)
+    w.u32(c.status); w.u32(c.solved_tick); w.u32(c.clip); w.f32(c.seconds)
+    w.f32(c.period); w.f32(c.phase); w.f32(c.rate); w.u32(c.contacts)
+    w.u32(c.sample); w.u32(c.searched); w.v4(c.costs); w.u32(c.switches)
+    w.bool(c.transition); w.v4(c.hand_l); w.v4(c.hand_r); w.v3(c.torso)
+    w.v3(c.focus); w.v4(c.mouth); w.v4(c.expression); w.v4(c.eyes); w.v4(c.inertia)
+}
+
+pub fn PerformerComponent.decode(mut r: BinReader, data: [u8]) -> PerformerComponent fails { AnimError } {
+    PerformerComponent {
+        bank: r.opt_str(data)?, velocity: r.v2(data)?, facing: r.v2(data)?, style: r.f32(data)?,
+        hold_feet: r.u32(data)?, manual_path: r.bool(data)?, path: r.v2_3(data)?, weights: r.v4(data)?,
+        interval: r.u32(data)?, grounded: r.bool(data)?, gaze: r.v3(data)?, reach_l: r.v4(data)?,
+        reach_r: r.v4(data)?, mood: r.v4(data)?, blink: r.f32(data)?, auto_blink: r.bool(data)?,
+        speech: r.v4_8(data)?, speech_tick: r.u32(data)?, speech_rate: r.f32(data)?,
+        status: r.u32(data)?, solved_tick: r.u32(data)?, clip: r.u32(data)?, seconds: r.f32(data)?,
+        period: r.f32(data)?, phase: r.f32(data)?, rate: r.f32(data)?, contacts: r.u32(data)?,
+        sample: r.u32(data)?, searched: r.u32(data)?, costs: r.v4(data)?, switches: r.u32(data)?,
+        transition: r.bool(data)?, hand_l: r.v4(data)?, hand_r: r.v4(data)?, torso: r.v3(data)?,
+        focus: r.v3(data)?, mouth: r.v4(data)?, expression: r.v4(data)?, eyes: r.v4(data)?,
+        inertia: r.v4(data)?,
+    }
+}
+
+// ============================================================================
+// 2. Rig & Posture
+// ============================================================================
+
+@derive(Eq)
+pub struct RigComponent {
+    pub version: u32
+    pub joints: u32
+    pub count: u32
+    pub spine: u32
+    pub bind: Vec<[f32; 4]>
+    pub frame: Vec<[f32; 4]>
+    pub limits: Vec<[f32; 4]>
+    pub chains: Vec<[f32; 4]>
+    pub tips: Vec<[f32; 4]>
+    pub digits: Vec<[f32; 4]>
+    pub poles: Vec<[f32; 4]>
+    pub springs: Vec<[f32; 4]>
+    pub colliders: Vec<[f32; 4]>
+    pub axis: Vec<[f32; 4]>
+    pub mirror: Vec<u32>
+    pub control: [f32; 4]
+}
+
+pub fn RigComponent.default() -> RigComponent {
+    RigComponent {
+        version: 1u32, joints: 1u32, count: 0u32, spine: 0u32,
+        bind: Vec.new<[f32; 4]>(), frame: Vec.new<[f32; 4]>(), limits: Vec.new<[f32; 4]>(),
+        chains: Vec.new<[f32; 4]>(), tips: Vec.new<[f32; 4]>(), digits: Vec.new<[f32; 4]>(),
+        poles: Vec.new<[f32; 4]>(), springs: Vec.new<[f32; 4]>(), colliders: Vec.new<[f32; 4]>(),
+        axis: Vec.new<[f32; 4]>(), mirror: Vec.new<u32>(),
+        control: [0.18f32, 0.31f32, 0.2f32, 0.84f32],
+    }
+}
+
+pub fn RigComponent.clone_comp(c: RigComponent) -> RigComponent {
+    RigComponent {
+        version: c.version, joints: c.joints, count: c.count, spine: c.spine,
+        bind: clone_vec_v4(c.bind.view_of()), frame: clone_vec_v4(c.frame.view_of()),
+        limits: clone_vec_v4(c.limits.view_of()), chains: clone_vec_v4(c.chains.view_of()),
+        tips: clone_vec_v4(c.tips.view_of()), digits: clone_vec_v4(c.digits.view_of()),
+        poles: clone_vec_v4(c.poles.view_of()), springs: clone_vec_v4(c.springs.view_of()),
+        colliders: clone_vec_v4(c.colliders.view_of()), axis: clone_vec_v4(c.axis.view_of()),
+        mirror: clone_vec_u32(c.mirror.view_of()), control: c.control,
+    }
+}
+
+@deterministic
+pub fn RigComponent.validate(c: RigComponent) fails { AnimError } {
+    if c.version != 1u32 { fail anim_err("Rig.version must be 1") }
+    if c.joints < 1u32 || c.joints.to_u64() > MAX_RIG_JOINTS {
+        fail anim_err("Rig.joints must be within [1, ${MAX_RIG_JOINTS}]")
+    }
+    if c.count.to_u64() > MAX_RIG_CHAINS {
+        fail anim_err("Rig.count must be within [0, ${MAX_RIG_CHAINS}]")
+    }
+    if c.spine >= c.joints { fail anim_err("Rig.spine must be < Rig.joints") }
+    if c.bind.len() > MAX_RIG_JOINTS || c.frame.len() > MAX_RIG_JOINTS
+        || c.limits.len() > MAX_RIG_JOINTS || c.axis.len() > MAX_RIG_JOINTS || c.mirror.len() > MAX_RIG_JOINTS
+    {
+        fail anim_err("Rig joint arrays exceed ${MAX_RIG_JOINTS} entries")
+    }
+    if c.chains.len() > MAX_RIG_CHAINS || c.tips.len() > MAX_RIG_CHAINS || c.poles.len() > MAX_RIG_CHAINS {
+        fail anim_err("Rig chain arrays exceed ${MAX_RIG_CHAINS} entries")
+    }
+    if c.digits.len() > MAX_RIG_DIGITS { fail anim_err("Rig.digits exceeds ${MAX_RIG_DIGITS} entries") }
+    if c.springs.len() > MAX_RIG_SPRINGS || c.colliders.len() > MAX_RIG_COLLIDERS {
+        fail anim_err("Rig springs/colliders exceed limits")
+    }
+    check_v4_slice(c.bind.view_of(), -10000.0f32, 10000.0f32, "Rig.bind")?
+    for i in 0u64..c.frame.len() { check_quat_val(c.frame[i], "Rig.frame")? }
+    check_v4_slice(c.limits.view_of(), -10000.0f32, 10000.0f32, "Rig.limits")?
+    check_v4_slice(c.chains.view_of(), -10000.0f32, 10000.0f32, "Rig.chains")?
+    check_v4_slice(c.tips.view_of(), -10000.0f32, 10000.0f32, "Rig.tips")?
+    check_v4_slice(c.digits.view_of(), -10000.0f32, 10000.0f32, "Rig.digits")?
+    check_v4_slice(c.poles.view_of(), -10000.0f32, 10000.0f32, "Rig.poles")?
+    check_v4_slice(c.springs.view_of(), -10000.0f32, 10000.0f32, "Rig.springs")?
+    check_v4_slice(c.colliders.view_of(), -10000.0f32, 10000.0f32, "Rig.colliders")?
+    check_v4_slice(c.axis.view_of(), -10000.0f32, 10000.0f32, "Rig.axis")?
+    for i in 0u64..c.mirror.len() {
+        if c.mirror[i].to_u64() >= MAX_RIG_JOINTS {
+            fail anim_err("Rig.mirror index must be < ${MAX_RIG_JOINTS}")
+        }
+    }
+    check_v4_range(c.control, 0.0f32, 10.0f32, "Rig.control")?
+}
+
+pub fn RigComponent.bind_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.joints.to_u64() < MAX_RIG_JOINTS { c.joints.to_u64() } else { MAX_RIG_JOINTS }
+    pad_v4_vec(c.bind.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.frame_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.joints.to_u64() < MAX_RIG_JOINTS { c.joints.to_u64() } else { MAX_RIG_JOINTS }
+    pad_v4_vec(c.frame.view_of(), n, IDENTITY)
+}
+pub fn RigComponent.limits_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.joints.to_u64() < MAX_RIG_JOINTS { c.joints.to_u64() } else { MAX_RIG_JOINTS }
+    pad_v4_vec(c.limits.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.chains_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.count.to_u64() < MAX_RIG_CHAINS { c.count.to_u64() } else { MAX_RIG_CHAINS }
+    pad_v4_vec(c.chains.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.tips_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.count.to_u64() < MAX_RIG_CHAINS { c.count.to_u64() } else { MAX_RIG_CHAINS }
+    pad_v4_vec(c.tips.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.poles_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.count.to_u64() < MAX_RIG_CHAINS { c.count.to_u64() } else { MAX_RIG_CHAINS }
+    pad_v4_vec(c.poles.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.digits_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.digits.len() < MAX_RIG_DIGITS { c.digits.len() } else { MAX_RIG_DIGITS }
+    pad_v4_vec(c.digits.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.springs_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.springs.len() < MAX_RIG_SPRINGS { c.springs.len() } else { MAX_RIG_SPRINGS }
+    pad_v4_vec(c.springs.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.colliders_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.colliders.len() < MAX_RIG_COLLIDERS { c.colliders.len() } else { MAX_RIG_COLLIDERS }
+    pad_v4_vec(c.colliders.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.axis_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.joints.to_u64() < MAX_RIG_JOINTS { c.joints.to_u64() } else { MAX_RIG_JOINTS }
+    pad_v4_vec(c.axis.view_of(), n, ZERO_V4)
+}
+
+pub fn RigComponent.encode(c: RigComponent, mut w: BinWriter) {
+    w.u32(c.version); w.u32(c.joints); w.u32(c.count); w.u32(c.spine)
+    w.vec_v4(c.bind.view_of()); w.vec_v4(c.frame.view_of()); w.vec_v4(c.limits.view_of())
+    w.vec_v4(c.chains.view_of()); w.vec_v4(c.tips.view_of()); w.vec_v4(c.digits.view_of())
+    w.vec_v4(c.poles.view_of()); w.vec_v4(c.springs.view_of()); w.vec_v4(c.colliders.view_of())
+    w.vec_v4(c.axis.view_of()); w.vec_u32(c.mirror.view_of()); w.v4(c.control)
+}
+
+pub fn RigComponent.decode(mut r: BinReader, data: [u8]) -> RigComponent fails { AnimError } {
+    RigComponent {
+        version: r.u32(data)?, joints: r.u32(data)?, count: r.u32(data)?, spine: r.u32(data)?,
+        bind: r.vec_v4(data)?, frame: r.vec_v4(data)?, limits: r.vec_v4(data)?,
+        chains: r.vec_v4(data)?, tips: r.vec_v4(data)?, digits: r.vec_v4(data)?,
+        poles: r.vec_v4(data)?, springs: r.vec_v4(data)?, colliders: r.vec_v4(data)?,
+        axis: r.vec_v4(data)?, mirror: r.vec_u32(data)?, control: r.v4(data)?,
+    }
+}
+
+priv fn parse_json_vec_v4(v: std.json.Value, field: str) -> Vec<[f32; 4]> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${field}: expected array") }
+    let out = Vec.with_capacity<[f32; 4]>(items.len())
+    for i in 0u64..items.len() { out.push(json_parse_v4(items[i], field)?) }
+    out
+}
+
+priv fn parse_json_vec_u32(v: std.json.Value, field: str) -> Vec<u32> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${field}: expected array") }
+    let out = Vec.with_capacity<u32>(items.len())
+    for i in 0u64..items.len() { out.push(json_parse_u32(items[i], field)?) }
+    out
+}
+
+pub fn RigComponent.from_json_value(v: std.json.Value) -> RigComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Rig: expected object") }
+    let c = RigComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "version" { c.version = json_parse_u32(val, "Rig.version")? }
+        else if k == "joints" { c.joints = json_parse_u32(val, "Rig.joints")? }
+        else if k == "count" { c.count = json_parse_u32(val, "Rig.count")? }
+        else if k == "spine" { c.spine = json_parse_u32(val, "Rig.spine")? }
+        else if k == "bind" { c.bind = parse_json_vec_v4(val, "Rig.bind")? }
+        else if k == "frame" { c.frame = parse_json_vec_v4(val, "Rig.frame")? }
+        else if k == "limits" { c.limits = parse_json_vec_v4(val, "Rig.limits")? }
+        else if k == "chains" { c.chains = parse_json_vec_v4(val, "Rig.chains")? }
+        else if k == "tips" { c.tips = parse_json_vec_v4(val, "Rig.tips")? }
+        else if k == "digits" { c.digits = parse_json_vec_v4(val, "Rig.digits")? }
+        else if k == "poles" { c.poles = parse_json_vec_v4(val, "Rig.poles")? }
+        else if k == "springs" { c.springs = parse_json_vec_v4(val, "Rig.springs")? }
+        else if k == "colliders" { c.colliders = parse_json_vec_v4(val, "Rig.colliders")? }
+        else if k == "axis" { c.axis = parse_json_vec_v4(val, "Rig.axis")? }
+        else if k == "mirror" { c.mirror = parse_json_vec_u32(val, "Rig.mirror")? }
+        else if k == "control" { c.control = json_parse_v4(val, "Rig.control")? }
+        else { fail anim_err("Rig: unknown field '${k}'") }
+    }
+    c
+}
+
+@derive(Eq)
+pub struct PostureComponent {
+    pub rig: Option<str>
+    pub iterations: u32
+    pub manual_base: bool
+    pub base: Vec<[f32; 4]>
+    pub basis: Vec<[f32; 4]>
+    pub plant_mask: u32
+    pub ground_mask: u32
+    pub reset: bool
+    pub acceleration: [f32; 3]
+    pub attention: [f32; 3]
+    pub offsets: Vec<[f32; 4]>
+    pub socket: Vec<[f32; 4]>
+    pub socket_rotation: Vec<[f32; 4]>
+    // Outputs
+    pub solved_tick: u32
+    pub status: u32
+    pub used: u32
+    pub active: u32
+    pub worst: f32
+    pub pelvis: [f32; 3]
+    pub lean: [f32; 3]
+    pub achieved: Vec<[f32; 4]>
+    pub orientation: Vec<[f32; 4]>
+    pub targets: Vec<[f32; 4]>
+    pub residuals: Vec<[f32; 4]>
+    pub rotation: Vec<[f32; 4]>
+    pub grips: Vec<[f32; 4]>
+    pub thumb: Vec<f32>
+    pub owners: Vec<Option<str>>
+}
+
+pub fn PostureComponent.default() -> PostureComponent {
+    PostureComponent {
+        rig: .None, iterations: 6u32, manual_base: false,
+        base: Vec.new<[f32; 4]>(), basis: Vec.new<[f32; 4]>(),
+        plant_mask: 0u32, ground_mask: 1u32, reset: false,
+        acceleration: ZERO_V3, attention: FORWARD,
+        offsets: Vec.new<[f32; 4]>(), socket: Vec.new<[f32; 4]>(), socket_rotation: Vec.new<[f32; 4]>(),
+        solved_tick: 0u32, status: 0u32, used: 0u32, active: 0u32, worst: 0.0f32,
+        pelvis: ZERO_V3, lean: ZERO_V3,
+        achieved: Vec.new<[f32; 4]>(), orientation: Vec.new<[f32; 4]>(),
+        targets: Vec.new<[f32; 4]>(), residuals: Vec.new<[f32; 4]>(),
+        rotation: Vec.new<[f32; 4]>(), grips: Vec.new<[f32; 4]>(),
+        thumb: Vec.new<f32>(), owners: Vec.new<Option<str>>(),
+    }
+}
+
+pub fn PostureComponent.clone_comp(c: PostureComponent) -> PostureComponent {
+    PostureComponent {
+        rig: clone_opt_str(c.rig), iterations: c.iterations, manual_base: c.manual_base,
+        base: clone_vec_v4(c.base.view_of()), basis: clone_vec_v4(c.basis.view_of()),
+        plant_mask: c.plant_mask, ground_mask: c.ground_mask, reset: c.reset,
+        acceleration: c.acceleration, attention: c.attention,
+        offsets: clone_vec_v4(c.offsets.view_of()), socket: clone_vec_v4(c.socket.view_of()),
+        socket_rotation: clone_vec_v4(c.socket_rotation.view_of()),
+        solved_tick: c.solved_tick, status: c.status, used: c.used, active: c.active,
+        worst: c.worst, pelvis: c.pelvis, lean: c.lean,
+        achieved: clone_vec_v4(c.achieved.view_of()), orientation: clone_vec_v4(c.orientation.view_of()),
+        targets: clone_vec_v4(c.targets.view_of()), residuals: clone_vec_v4(c.residuals.view_of()),
+        rotation: clone_vec_v4(c.rotation.view_of()), grips: clone_vec_v4(c.grips.view_of()),
+        thumb: clone_vec_f32(c.thumb.view_of()), owners: clone_vec_opt_str(c.owners.view_of()),
+    }
+}
+
+@deterministic
+pub fn PostureComponent.validate(c: PostureComponent) fails { AnimError } {
+    check_opt_id(c.rig, "Posture.rig")?
+    if c.iterations < 1u32 || c.iterations > 10u32 { fail anim_err("Posture.iterations must be within [1, 10]") }
+    if c.base.len() > MAX_RIG_JOINTS || c.basis.len() > MAX_RIG_JOINTS {
+        fail anim_err("Posture base/basis arrays exceed ${MAX_RIG_JOINTS} entries")
+    }
+    if c.offsets.len() > MAX_RIG_CHAINS || c.socket.len() > MAX_RIG_CHAINS || c.socket_rotation.len() > MAX_RIG_CHAINS {
+        fail anim_err("Posture effector arrays exceed ${MAX_RIG_CHAINS} entries")
+    }
+    check_v4_slice(c.base.view_of(), -10000.0f32, 10000.0f32, "Posture.base")?
+    for i in 0u64..c.basis.len() { check_quat_val(c.basis[i], "Posture.basis")? }
+    check_v3_range(c.acceleration, -100.0f32, 100.0f32, "Posture.acceleration")?
+    check_v3_range(c.attention, -100.0f32, 100.0f32, "Posture.attention")?
+    check_v4_slice(c.offsets.view_of(), -10000.0f32, 10000.0f32, "Posture.offsets")?
+    check_v4_slice(c.socket.view_of(), -10000.0f32, 10000.0f32, "Posture.socket")?
+    for i in 0u64..c.socket_rotation.len() { check_quat_val(c.socket_rotation[i], "Posture.socketRotation")? }
+}
+
+pub fn PostureComponent.encode(c: PostureComponent, mut w: BinWriter) {
+    w.opt_str(c.rig); w.u32(c.iterations); w.bool(c.manual_base)
+    w.vec_v4(c.base.view_of()); w.vec_v4(c.basis.view_of())
+    w.u32(c.plant_mask); w.u32(c.ground_mask); w.bool(c.reset)
+    w.v3(c.acceleration); w.v3(c.attention)
+    w.vec_v4(c.offsets.view_of()); w.vec_v4(c.socket.view_of()); w.vec_v4(c.socket_rotation.view_of())
+    w.u32(c.solved_tick); w.u32(c.status); w.u32(c.used); w.u32(c.active); w.f32(c.worst)
+    w.v3(c.pelvis); w.v3(c.lean)
+    w.vec_v4(c.achieved.view_of()); w.vec_v4(c.orientation.view_of())
+    w.vec_v4(c.targets.view_of()); w.vec_v4(c.residuals.view_of())
+    w.vec_v4(c.rotation.view_of()); w.vec_v4(c.grips.view_of())
+    w.vec_f32(c.thumb.view_of()); w.vec_opt_str(c.owners.view_of())
+}
+
+pub fn PostureComponent.decode(mut r: BinReader, data: [u8]) -> PostureComponent fails { AnimError } {
+    PostureComponent {
+        rig: r.opt_str(data)?, iterations: r.u32(data)?, manual_base: r.bool(data)?,
+        base: r.vec_v4(data)?, basis: r.vec_v4(data)?,
+        plant_mask: r.u32(data)?, ground_mask: r.u32(data)?, reset: r.bool(data)?,
+        acceleration: r.v3(data)?, attention: r.v3(data)?,
+        offsets: r.vec_v4(data)?, socket: r.vec_v4(data)?, socket_rotation: r.vec_v4(data)?,
+        solved_tick: r.u32(data)?, status: r.u32(data)?, used: r.u32(data)?, active: r.u32(data)?,
+        worst: r.f32(data)?, pelvis: r.v3(data)?, lean: r.v3(data)?,
+        achieved: r.vec_v4(data)?, orientation: r.vec_v4(data)?,
+        targets: r.vec_v4(data)?, residuals: r.vec_v4(data)?,
+        rotation: r.vec_v4(data)?, grips: r.vec_v4(data)?,
+        thumb: r.vec_f32(data)?, owners: r.vec_opt_str(data)?,
+    }
+}

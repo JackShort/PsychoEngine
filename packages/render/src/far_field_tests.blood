@@ -292,3 +292,163 @@ test "a streamed cell follows a child lamp's moving controller and keeps its aut
     assert lights.current[0u64].pos_radius == [8.0f32, 1.0f32, 0.0f32, 12.0f32]
     assert lights.current[0u64].color_watts[3u64] > 0.0f32
 }
+
+test "w12c5 FarField cooked HLOD .vmd1 mesh & .imp octahedral impostor shaders, routing, fallback, and 0-leak retire" {
+    // 1. Verify BOTH cooked HLOD shaders link cleanly against WGSL_FAR_FIELD + WGSL_FAR_BOUNCE.
+    let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}"
+    let mesh_src = match (try linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, dark.clone(), WGSL_FAR_COOKED_HLOD_MESH]), TextOptions { lighting: true })) {
+        .Ok(s) => move s
+        .Err(e) => { std.test.assert_eq("hlod mesh wgsl link", "${e}", ""); return }
+    }
+    assert mesh_src.contains("@vertex fn hlod_mesh(")
+    assert mesh_src.contains("@vertex fn hlod_mesh_horizon(")
+    let imp_src = match (try linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, dark, WGSL_FAR_COOKED_HLOD_IMPOSTOR]), TextOptions { lighting: true })) {
+        .Ok(s) => move s
+        .Err(e) => { std.test.assert_eq("hlod impostor wgsl link", "${e}", ""); return }
+    }
+    assert imp_src.contains("@vertex fn hlod_impostor(")
+    assert imp_src.contains("@fragment fn shade_hlod_impostor(")
+
+    // 2. Install a cell pack with cooked HLOD cluster metadata (`hlod1Asset` + `impostorAsset`).
+    let grid = world.CellGrid.new(64u32)
+    assert grid.add_origin("start", world.CellCoord.zero()) is .Ok(_)
+    let cfg = world.StreamConfig.default()
+    cfg.extent = .Some(world.StreamExtent { min: world.CellCoord.new(0i32, 0i32, 0i32), max: world.CellCoord.new(4i32, 0i32, 4i32) })
+    cfg.far.cells = 8u32
+    cfg.far.standins = 64u32
+
+    let pack_json = r##"{"cell":[2,0,0],"name":"far_cluster","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"roots":{},"entities":0,"visuals":[],"hlod":{"clusters":[{"boundsMin":[-4,0,-4],"boundsMax":[4,8,4],"dominantColor":"#cc3322","roughness":0.55,"metallic":0.1,"hlod1Asset":"hlod/forest/c2_0_hlod1.vmd1","hlod1Triangles":4,"impostorAsset":"hlod/forest/c2_0_hlod2.imp","impostorCardCount":3,"octahedralGridSize":4}]}}"##
+    let ff = FarField.new()
+    assert ff.install_data(pack_json) is .Ok(_)
+
+    let k = Keeper.new(128u32, 128u32, 1u64 << 28u64)
+    let poses = world.Poses.new()
+    let eye = pe_math.Vec3.new(0.0f32, 5.0f32, 0.0f32)
+
+    // 3. Before attaching cooked assets: cluster falls back cleanly to proxy box (`hlod_proxy_box_fallbacks == 1`).
+    let prep0: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), [world.CellCoord.zero()], eye, poses, 1.0f32)
+    assert prep0 is .Some(_)
+    assert ff.hlod_proxy_box_fallbacks_count() == 1u64
+    assert ff.cooked_hlod_mesh_draws_count() == 0u64
+    assert ff.cooked_hlod_impostor_draws_count() == 0u64
+    assert ff.builtin_ranges[FAR_SHAPE_BOX].1 == 1u32
+
+    // 4. Build a real binary `VMD1` cooked pyramid mesh via `art.ModelFile.write` and attach it!
+    let vs = Vec.new<art.ModelVertex>()
+    vs.push(art.ModelVertex { pos: [0.0f32, 8.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [-4.0f32, 0.0f32, -4.0f32], normal: [-90i8, 90i8, -90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [4.0f32, 0.0f32, -4.0f32], normal: [90i8, 90i8, -90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [4.0f32, 0.0f32, 4.0f32], normal: [90i8, 90i8, 90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [-4.0f32, 0.0f32, 4.0f32], normal: [-90i8, 90i8, 90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    let idxs: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 3u32, 4u32, 0u32, 4u32, 1u32]
+    let model = art.Model.none()
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 12u32, min: [-4.0f32, 0.0f32, -4.0f32], max: [4.0f32, 8.0f32, 4.0f32]
+        material: art.Finish {
+            color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], roughness: 0.55f32, metallic: 0.1f32, average: [0.8f32, 0.2f32, 0.15f32],
+        }
+    })
+    let stream = art.VisualStream.new()
+    stream.vertices = move vs
+    stream.indices = move idxs
+    let vmd_bytes = art.ModelFile.write(art.ModelFile {
+        model: move model
+        stream: move stream
+        detail: art.VisualStream.new()
+        maps: []
+    })
+    assert ff.attach_hlod_mesh("hlod/forest/c2_0_hlod1.vmd1", vmd_bytes.view_of()) is .Ok(_)
+    let prep1: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), [world.CellCoord.zero()], eye, poses, 1.0f32)
+    assert prep1 is .Some(_)
+    assert ff.cooked_hlod_mesh_draws_count() == 1u64
+    assert ff.hlod_proxy_box_fallbacks_count() == 0u64
+    assert ff.builtin_ranges[FAR_SHAPE_BOX].1 == 0u32
+    assert ff.hlod_mesh_ranges.len() == 1u64 && ff.hlod_meshes_gpu.contains("hlod/forest/c2_0_hlod1.vmd1")
+
+    // 5. Attach a real `.imp` octahedral impostor descriptor (`IMP1` binary) and verify far HLOD2 routing!
+    let imp_hdr = Vec.new<u8>()
+    far_push_u32_le(mut imp_hdr, FAR_IMP_MAGIC)
+    far_push_u32_le(mut imp_hdr, 16u32)
+    far_push_u32_le(mut imp_hdr, 16u32)
+    far_push_u32_le(mut imp_hdr, 4u32)
+    far_push_u32_le(mut imp_hdr, 0u32)
+    for _ in 0u64..(16u64 * 16u64) { imp_hdr.push(40u8); imp_hdr.push(200u8); imp_hdr.push(80u8); imp_hdr.push(255u8) }
+    assert ff.attach_impostor_imp("hlod/forest/c2_0_hlod2.imp", imp_hdr.view_of()) is .Ok(_)
+    // Far eye distance pushes `c2_0` into HLOD2 stand-in band -> octahedral impostor billboard!
+    let far_eye = pe_math.Vec3.new(-220.0f32, 12.0f32, 0.0f32)
+    let prep2: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), [world.CellCoord.zero()], far_eye, poses, 1.0f32)
+    assert prep2 is .Some(_)
+    assert ff.cooked_hlod_impostor_draws_count() >= 1u64
+    assert ff.hlod_proxy_box_fallbacks_count() == 0u64
+    assert ff.hlod_imp_ranges.len() == 1u64
+
+    // 6. Clean HLOD GPU teardown retires all cooked HLOD buffers/textures without leaks.
+    let before_ret = k.dev.leases.live_count()
+    ff.retire_hlod_gpu(mut k)
+    let f_ret = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = k.dev.complete_fence(f_ret)
+    assert k.dev.leases.live_count() < before_ret
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+test "w12d2 FarField wanted_hlod_assets, attach_hlod_asset, and eviction prune retire GPU leases with 0 leaks" {
+    let grid = world.CellGrid.new(64u32)
+    assert grid.add_origin("start", world.CellCoord.zero()) is .Ok(_)
+    let cfg = world.StreamConfig.default()
+    cfg.extent = .Some(world.StreamExtent { min: world.CellCoord.new(0i32, 0i32, 0i32), max: world.CellCoord.new(10i32, 0i32, 4i32) })
+    cfg.far.cells = 8u32
+    cfg.far.standins = 64u32
+
+    let pack_json = r##"{"cell":[2,0,0],"name":"far_cluster","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"roots":{},"entities":0,"visuals":[],"hlod":{"clusters":[{"boundsMin":[-4,0,-4],"boundsMax":[4,8,4],"dominantColor":"#cc3322","roughness":0.55,"metallic":0.1,"hlod1Asset":"hlod/demo/spire.vmd1","hlod1Triangles":4,"impostorAsset":"hlod/demo/spire.imp","impostorCardCount":3,"octahedralGridSize":4}]}}"##
+    let ff = FarField.new()
+    assert ff.install_data(pack_json) is .Ok(_)
+
+    // 1. Installed cell pack advertises both missing cooked HLOD assets in `wanted_hlod_assets` & `cell_wants_from` JSON.
+    let wanted0 = ff.wanted_hlod_assets()
+    assert wanted0.len() == 2u64
+    let w_json = ff.cell_wants_from(grid, cfg, world.CellCoord.zero(), [world.CellCoord.zero()], [[0.0f32, 5.0f32, 0.0f32]])
+    assert w_json.contains("\"hlodAssets\":[\"hlod/demo/spire.vmd1\",\"hlod/demo/spire.imp\"]")
+
+    // 2. Attach both via `attach_hlod_asset` dispatcher -> `wanted_hlod_assets` drops to 0.
+    let vs = Vec.new<art.ModelVertex>()
+    vs.push(art.ModelVertex { pos: [0.0f32, 8.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [-4.0f32, 0.0f32, -4.0f32], normal: [-90i8, 90i8, -90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [4.0f32, 0.0f32, -4.0f32], normal: [90i8, 90i8, -90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    let model = art.Model.none()
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 3u32, min: [-4.0f32, 0.0f32, -4.0f32], max: [4.0f32, 8.0f32, 0.0f32]
+        material: art.Finish { color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], roughness: 0.55f32, metallic: 0.1f32, average: [0.8f32, 0.2f32, 0.15f32] }
+    })
+    let stream = art.VisualStream.new()
+    stream.vertices = move vs
+    stream.indices = [0u32, 1u32, 2u32]
+    let vmd = art.ModelFile.write(art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] })
+
+    let imp = Vec.new<u8>()
+    far_push_u32_le(mut imp, FAR_IMP_MAGIC)
+    far_push_u32_le(mut imp, 8u32); far_push_u32_le(mut imp, 8u32); far_push_u32_le(mut imp, 2u32); far_push_u32_le(mut imp, 0u32)
+    for _ in 0u64..64u64 { imp.push(30u8); imp.push(210u8); imp.push(70u8); imp.push(255u8) }
+
+    assert ff.attach_hlod_asset("hlod/demo/spire.vmd1", vmd.view_of()) is .Ok(_)
+    assert ff.attach_hlod_asset("hlod/demo/spire.imp", imp.view_of()) is .Ok(_)
+    assert ff.wanted_hlod_assets().is_empty()
+
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let poses = world.Poses.new()
+    let prep0: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), [world.CellCoord.zero()], pe_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), poses, 1.0f32)
+    assert prep0 is .Some(_)
+    assert ff.cooked_hlod_mesh_draws_count() == 1u64 && ff.hlod_proxy_box_fallbacks_count() == 0u64
+    let leases_with_hlod = k.dev.leases.live_count()
+
+    // 3. Camera moves far away (cell [8,0,0]) -> `cell_wants_from` evicts `c2_0_0`, and next `prepare_cells`
+    //    automatically prunes & retires all unreferenced HLOD GPU buffers/textures with 0 leaks!
+    let _ = ff.cell_wants_from(grid, cfg, world.CellCoord.zero(), [world.CellCoord.new(8i32, 0i32, 0i32)], [[512.0f32, 5.0f32, 0.0f32]])
+    assert ff.packs_loaded() == 0u64
+    let prep1: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), [world.CellCoord.new(8i32, 0i32, 0i32)], pe_math.Vec3.new(512.0f32, 5.0f32, 0.0f32), poses, 1.0f32)
+    assert prep1 is .Some(_)
+    let f_evict = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = k.dev.complete_fence(f_evict)
+    assert ff.attached_hlod_meshes() == 0u64 && ff.attached_impostor_atlases() == 0u64
+    assert k.dev.leases.live_count() < leases_with_hlod
+    assert k.dev.leases.retired_count() == 0u64
+}

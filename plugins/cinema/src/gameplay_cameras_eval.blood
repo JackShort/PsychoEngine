@@ -1,0 +1,448 @@
+/// Evaluates one gameplay camera mode for a tick.
+namespace pe_cinema
+
+// ============================================================================
+// 4. Individual Mode Evaluators (0 Heap Allocations)
+// ============================================================================
+
+/// Closest parameter `u in [0, 1]` on a `DollyRail` to `query_pos` using coarse scan + golden refinement.
+@deterministic
+priv fn gcam_closest_rail_u(rail: DollyRail, query_pos: pe_math.DVec3) -> f64 {
+    if rail.waypoints.len() < 2u64 { return 0.0 }
+    let samples: u64 = 32u64
+    let best_u = 0.0
+    let best_d2 = f64_inf()
+    for i in 0u64..=samples {
+        let u = i.to_f64() / samples.to_f64()
+        let p = rail.eval_raw_position(u)
+        let d2 = p.sub(query_pos).length_squared()
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_u = u
+        }
+    }
+    let step = 1.0 / samples.to_f64()
+    let lo = pe_math.f64_max(0.0, best_u - step)
+    let hi = pe_math.f64_min(1.0, best_u + step)
+    let phi = 0.6180339887498949
+    for _ in 0u32..12u32 {
+        let m1 = hi - phi * (hi - lo)
+        let m2 = lo + phi * (hi - lo)
+        let d1 = rail.eval_raw_position(m1).sub(query_pos).length_squared()
+        let d2 = rail.eval_raw_position(m2).sub(query_pos).length_squared()
+        if d1 < d2 {
+            hi = m2
+        } else {
+            lo = m1
+        }
+    }
+    (lo + hi) * 0.5
+}
+
+@deterministic
+priv fn gcam_eval_orbit<P: CameraCollisionProbe>(
+    cfg: ThirdPersonOrbitConfig,
+    mut rt: CameraModeRuntime,
+    dt: f64,
+    inp: GameplayCameraInput,
+    probe: P,
+) -> GameplayCameraPose {
+    rt.yaw_rad = gcam_wrap_angle_rad(rt.yaw_rad + inp.yaw_delta_rad)
+    rt.pitch_rad = pe_math.f64_clamp(rt.pitch_rad + inp.pitch_delta_rad, cfg.min_pitch_rad, cfg.max_pitch_rad)
+
+    let raw_pivot = inp.player_pos.add(cfg.pivot_offset)
+    let raw_lead_unclamped = inp.player_vel.scale(cfg.velocity_lead_sec)
+    let lead_len = raw_lead_unclamped.length()
+    let raw_lead = if lead_len > cfg.max_lead_distance_m && lead_len > 1e-9 {
+        raw_lead_unclamped.scale(cfg.max_lead_distance_m / lead_len)
+    } else {
+        raw_lead_unclamped
+    }
+
+    if !rt.initialized {
+        rt.smoothed_pivot = raw_pivot
+        rt.smoothed_lead = raw_lead
+        rt.current_arm_length_m = cfg.arm_length_m
+        rt.arm_recovery_vel = 0.0
+        rt.initialized = true
+    } else {
+        let p_alpha = gcam_exp_alpha(cfg.position_lag_rate, dt)
+        rt.smoothed_pivot = rt.smoothed_pivot.lerp(raw_pivot, p_alpha)
+        let l_alpha = gcam_exp_alpha(cfg.lead_lag_rate, dt)
+        rt.smoothed_lead = rt.smoothed_lead.lerp(raw_lead, l_alpha)
+    }
+
+    let fwd = gcam_forward_from_yaw_pitch(rt.yaw_rad, rt.pitch_rad)
+    let (right, up) = camera_basis(fwd, 0.0)
+    let shoulder_world = right.scale(cfg.shoulder_offset.x)
+        .add(up.scale(cfg.shoulder_offset.y))
+        .add(fwd.scale(cfg.shoulder_offset.z))
+    let anchor = rt.smoothed_pivot.add(rt.smoothed_lead)
+    let arm_origin = anchor.add(shoulder_world)
+    let desired_eye = arm_origin.sub(fwd.scale(cfg.arm_length_m))
+
+    // Deterministic sphere-cast collision probe from anchor -> desired_eye
+    let full_span = desired_eye.sub(anchor).length()
+    let target_arm = cfg.arm_length_m
+    let hit_frac = 1.0
+    if full_span > 1e-6 {
+        if CameraCollisionProbe.sphere_cast(probe, anchor, desired_eye, cfg.probe_radius_m) is .Some(hit_t) {
+            let safe_t = pe_math.f64_clamp(hit_t, 0.0, 1.0)
+            let hit_dist = pe_math.f64_max(0.0, safe_t * full_span - cfg.wall_margin_m)
+            // Divide `hit_dist` by `full_span` (NOT `arm_length`) so non-zero shoulder offsets never clip past wall!
+            hit_frac = pe_math.f64_clamp(hit_dist / full_span, 0.0, 1.0)
+            target_arm = pe_math.f64_min(cfg.arm_length_m, hit_frac * cfg.arm_length_m)
+        }
+    }
+
+    // Immediate collision pull-in (never clips through walls) + critically-damped recovery spring!
+    if target_arm < rt.current_arm_length_m {
+        rt.current_arm_length_m = target_arm
+        rt.arm_recovery_vel = 0.0
+    } else if dt > 0.0 && rt.current_arm_length_m < target_arm {
+        let stepped = gcam_spring_step(rt.current_arm_length_m, rt.arm_recovery_vel, target_arm, cfg.recovery_omega, dt)
+        rt.current_arm_length_m = pe_math.f64_clamp(stepped[0u64], 0.0, target_arm)
+        rt.arm_recovery_vel = stepped[1u64]
+    }
+
+    let pull_frac = if cfg.arm_length_m > 1e-6 {
+        pe_math.f64_clamp(rt.current_arm_length_m / cfg.arm_length_m, 0.0, 1.0)
+    } else {
+        hit_frac
+    }
+    rt.last_collision_fraction = pull_frac
+
+    let eye = anchor.add(shoulder_world.scale(pull_frac)).sub(fwd.scale(rt.current_arm_length_m))
+    let target = anchor.add(fwd.scale(6.0))
+    let rot = gcam_look_rotation(fwd, 0.0)
+
+    GameplayCameraPose {
+        active: true
+        eye
+        target
+        rotation: rot
+        fov_deg: cfg.fov_deg
+        focus_distance_m: pe_math.f64_max(anchor.sub(eye).length(), 0.25)
+        aperture: cfg.aperture
+        dof_blur_scale: cfg.dof_blur_scale
+        near_clip_m: cfg.near_clip_m
+        far_clip_m: cfg.far_clip_m
+        roll_rad: 0.0
+        collision_pull_in: pull_frac
+        shake_intensity: 0.0
+        active_mode_count: 1u32
+    }
+}
+
+@deterministic
+priv fn gcam_eval_lock_on<P: CameraCollisionProbe>(
+    cfg: TargetLockOnConfig,
+    mut rt: CameraModeRuntime,
+    dt: f64,
+    inp: GameplayCameraInput,
+    probe: P,
+) -> GameplayCameraPose {
+    let p_anchor = inp.player_pos.add(pe_math.DVec3 { x: 0.0, y: cfg.player_height_offset_m, z: 0.0 })
+    let t_anchor = if inp.has_lock_target {
+        inp.lock_target_pos.add(pe_math.DVec3 { x: 0.0, y: cfg.target_height_offset_m, z: 0.0 })
+    } else {
+        p_anchor.add(gcam_forward_from_yaw_pitch(rt.yaw_rad, 0.0).scale(8.0))
+    }
+
+    let to_target = t_anchor.sub(p_anchor)
+    let horiz_raw = f64_hypot(to_target.x, to_target.z)
+    let horiz = pe_math.f64_max(horiz_raw, 1e-4)
+    // Hold `rt.yaw_rad` when horizontally degenerate (< 1e-4 m) instead of calling `atan2(-0.0, -0.0)`!
+    let desired_yaw = if horiz_raw < 1e-4 {
+        rt.yaw_rad
+    } else {
+        std.f64.atan2(-to_target.x, -to_target.z)
+    }
+    let raw_pitch = std.f64.atan2(to_target.y, horiz) + cfg.pitch_offset_rad
+    let desired_pitch = pe_math.f64_clamp(raw_pitch, cfg.min_pitch_rad, cfg.max_pitch_rad)
+
+    if !rt.initialized {
+        rt.yaw_rad = desired_yaw
+        rt.pitch_rad = desired_pitch
+        rt.smoothed_pivot = p_anchor
+        rt.current_arm_length_m = cfg.base_arm_length_m
+        rt.current_fov_deg = cfg.base_fov_deg
+        rt.initialized = true
+    } else {
+        let a = gcam_exp_alpha(cfg.tracking_rate, dt)
+        let dyaw = gcam_wrap_angle_rad(desired_yaw - rt.yaw_rad)
+        rt.yaw_rad = gcam_wrap_angle_rad(rt.yaw_rad + dyaw * a)
+        rt.pitch_rad = pe_math.f64_clamp(rt.pitch_rad + (desired_pitch - rt.pitch_rad) * a, cfg.min_pitch_rad, cfg.max_pitch_rad)
+        rt.smoothed_pivot = rt.smoothed_pivot.lerp(p_anchor, a)
+    }
+
+    let aim_point = rt.smoothed_pivot.lerp(t_anchor, pe_math.f64_clamp(cfg.target_focus_bias, 0.0, 1.0))
+    let base_fwd = gcam_forward_from_yaw_pitch(rt.yaw_rad, rt.pitch_rad)
+    let (base_right, base_up) = camera_basis(base_fwd, 0.0)
+    let shoulder = base_right.scale(cfg.shoulder_offset.x)
+        .add(base_up.scale(cfg.shoulder_offset.y))
+        .add(base_fwd.scale(cfg.shoulder_offset.z))
+
+    // Solve required vertical FOV & arm pullback so BOTH player & locked target remain inside `cfg.safe_box`.
+    let aspect = pe_math.f64_max(inp.aspect_ratio, 0.25)
+    let safe_l = pe_math.f64_clamp(cfg.safe_box[0u64], 0.02, 0.45)
+    let safe_t = pe_math.f64_clamp(cfg.safe_box[1u64], 0.02, 0.45)
+    let safe_r = pe_math.f64_clamp(cfg.safe_box[2u64], 0.55, 0.98)
+    let safe_b = pe_math.f64_clamp(cfg.safe_box[3u64], 0.55, 0.98)
+
+    let cand_arm = cfg.base_arm_length_m
+    let eye_cand = rt.smoothed_pivot.add(shoulder).sub(base_fwd.scale(cand_arm))
+    let look_fwd = match dvec3_try_normalize(aim_point.sub(eye_cand)) {
+        .Some(f) => f
+        .None => base_fwd
+    }
+    let (r_ax, u_ax) = camera_basis(look_fwd, 0.0)
+
+    let subjects: [pe_math.DVec3; 2] = [p_anchor, t_anchor]
+    let req_tan_y = std.f64.tan(f64_to_radians(cfg.base_fov_deg) * 0.5)
+    let max_tan_y = std.f64.tan(f64_to_radians(cfg.max_fov_deg) * 0.5)
+    let extra_pullback = 0.0
+
+    for si in 0u64..2u64 {
+        let rel = subjects[si].sub(eye_cand)
+        let z = pe_math.f64_max(rel.dot(look_fwd), 0.25)
+        let lx = rel.dot(r_ax)
+        let ly = -rel.dot(u_ax)
+
+        let req_x_tan = if lx > 0.0 {
+            lx / (2.0 * z * pe_math.f64_max(safe_r - 0.5, 0.05))
+        } else {
+            (-lx) / (2.0 * z * pe_math.f64_max(0.5 - safe_l, 0.05))
+        }
+        let req_y_tan = if ly > 0.0 {
+            ly / (2.0 * z * pe_math.f64_max(safe_b - 0.5, 0.05))
+        } else {
+            (-ly) / (2.0 * z * pe_math.f64_max(0.5 - safe_t, 0.05))
+        }
+        let needed_ty = pe_math.f64_max(req_x_tan / aspect, req_y_tan)
+        if needed_ty > req_tan_y {
+            req_tan_y = needed_ty
+        }
+        if needed_ty > max_tan_y && max_tan_y > 1e-4 {
+            // Pull back camera if angular separation exceeds `max_fov_deg`.
+            let needed_z = z * (needed_ty / max_tan_y)
+            extra_pullback = pe_math.f64_max(extra_pullback, needed_z - z)
+        }
+    }
+
+    let desired_fov = pe_math.f64_clamp(f64_to_degrees(2.0 * std.f64.atan(req_tan_y)), cfg.min_fov_deg, cfg.max_fov_deg)
+    let desired_arm = pe_math.f64_clamp(cfg.base_arm_length_m + extra_pullback, cfg.min_arm_length_m, cfg.max_arm_length_m)
+
+    // Collision probe clamp along lock-on arm as well
+    let desired_eye = rt.smoothed_pivot.add(shoulder).sub(base_fwd.scale(desired_arm))
+    let full_span = desired_eye.sub(rt.smoothed_pivot).length()
+    let clamped_arm = desired_arm
+    let hit_frac = 1.0
+    if full_span > 1e-6 {
+        if CameraCollisionProbe.sphere_cast(probe, rt.smoothed_pivot, desired_eye, cfg.probe_radius_m) is .Some(hit_t) {
+            let safe_t = pe_math.f64_clamp(hit_t, 0.0, 1.0)
+            let hit_dist = pe_math.f64_max(0.0, safe_t * full_span - cfg.wall_margin_m)
+            // Divide `hit_dist` by `full_span` (NOT `desired_arm`) so shoulder offsets never clip past wall!
+            hit_frac = pe_math.f64_clamp(hit_dist / full_span, 0.0, 1.0)
+            clamped_arm = pe_math.f64_min(desired_arm, hit_frac * desired_arm)
+        }
+    }
+
+    let fov_alpha = gcam_exp_alpha(cfg.fov_adapt_rate, dt)
+    rt.current_fov_deg = rt.current_fov_deg + (desired_fov - rt.current_fov_deg) * fov_alpha
+
+    if clamped_arm < rt.current_arm_length_m {
+        rt.current_arm_length_m = clamped_arm
+        rt.arm_recovery_vel = 0.0
+    } else if dt > 0.0 {
+        let stepped = gcam_spring_step(rt.current_arm_length_m, rt.arm_recovery_vel, clamped_arm, cfg.recovery_omega, dt)
+        rt.current_arm_length_m = pe_math.f64_clamp(stepped[0u64], 0.0, clamped_arm)
+        rt.arm_recovery_vel = stepped[1u64]
+    }
+
+    let pull_frac = if desired_arm > 1e-6 { pe_math.f64_clamp(rt.current_arm_length_m / desired_arm, 0.0, 1.0) } else { hit_frac }
+    rt.last_collision_fraction = pull_frac
+    let final_eye = rt.smoothed_pivot.add(shoulder.scale(pull_frac)).sub(base_fwd.scale(rt.current_arm_length_m))
+    let final_fwd = match dvec3_try_normalize(aim_point.sub(final_eye)) {
+        .Some(f) => f
+        .None => base_fwd
+    }
+    let rot = gcam_look_rotation(final_fwd, 0.0)
+    let focus_dist = pe_math.f64_max(t_anchor.sub(final_eye).length(), 0.25)
+
+    GameplayCameraPose {
+        active: true
+        eye: final_eye
+        target: aim_point
+        rotation: rot
+        fov_deg: rt.current_fov_deg
+        focus_distance_m: focus_dist
+        aperture: cfg.aperture
+        dof_blur_scale: cfg.dof_blur_scale
+        near_clip_m: cfg.near_clip_m
+        far_clip_m: cfg.far_clip_m
+        roll_rad: 0.0
+        collision_pull_in: pull_frac
+        shake_intensity: 0.0
+        active_mode_count: 1u32
+    }
+}
+
+@deterministic
+priv fn gcam_eval_ads(
+    cfg: AimDownSightsConfig,
+    mut rt: CameraModeRuntime,
+    dt: f64,
+    inp: GameplayCameraInput,
+) -> GameplayCameraPose {
+    rt.yaw_rad = gcam_wrap_angle_rad(rt.yaw_rad + inp.yaw_delta_rad)
+    rt.pitch_rad = pe_math.f64_clamp(rt.pitch_rad + inp.pitch_delta_rad, cfg.min_pitch_rad, cfg.max_pitch_rad)
+    rt.breath_time_sec += pe_math.f64_max(dt, 0.0)
+    rt.initialized = true
+
+    // Damped recoil spring recovery back to 0.0
+    if dt > 0.0 {
+        let sp = gcam_damped_spring_step(rt.recoil_pitch_rad, rt.recoil_pitch_vel, 0.0, cfg.recoil_recovery_omega, cfg.recoil_damping_ratio, dt)
+        rt.recoil_pitch_rad = sp[0u64]; rt.recoil_pitch_vel = sp[1u64]
+        let sy = gcam_damped_spring_step(rt.recoil_yaw_rad, rt.recoil_yaw_vel, 0.0, cfg.recoil_recovery_omega, cfg.recoil_damping_ratio, dt)
+        rt.recoil_yaw_rad = sy[0u64]; rt.recoil_yaw_vel = sy[1u64]
+        let sr = gcam_damped_spring_step(rt.recoil_roll_rad, rt.recoil_roll_vel, 0.0, cfg.recoil_recovery_omega, cfg.recoil_damping_ratio, dt)
+        rt.recoil_roll_rad = sr[0u64]; rt.recoil_roll_vel = sr[1u64]
+        let sk = gcam_damped_spring_step(rt.recoil_kickback_m, rt.recoil_kickback_vel, 0.0, cfg.recoil_recovery_omega, cfg.recoil_damping_ratio, dt)
+        rt.recoil_kickback_m = sk[0u64]; rt.recoil_kickback_vel = sk[1u64]
+    }
+
+    // Deterministic breath sway Lissajous modulated by `1 - hold_breath`
+    let breath_gain = 1.0 - pe_math.f64_clamp(inp.hold_breath, 0.0, 1.0)
+    let phase = pe_math.TAU_F64 * cfg.breath_hz * rt.breath_time_sec
+    let sway_pitch = breath_gain * cfg.breath_pitch_amp_rad * std.f64.sin(phase)
+    let sway_yaw = breath_gain * cfg.breath_yaw_amp_rad * std.f64.sin(phase * 0.5 + 0.45)
+    let sway_roll = breath_gain * cfg.breath_roll_amp_rad * std.f64.cos(phase * 0.5)
+    let sway_vert = breath_gain * cfg.breath_vertical_amp_m * std.f64.sin(phase)
+
+    let total_yaw = gcam_wrap_angle_rad(rt.yaw_rad + rt.recoil_yaw_rad + sway_yaw)
+    let total_pitch = pe_math.f64_clamp(rt.pitch_rad + rt.recoil_pitch_rad + sway_pitch, cfg.min_pitch_rad, cfg.max_pitch_rad)
+    let total_roll = rt.recoil_roll_rad + sway_roll
+
+    let fwd = gcam_forward_from_yaw_pitch(total_yaw, total_pitch)
+    let (right, up) = camera_basis(fwd, total_roll)
+    let pivot = inp.player_pos.add(cfg.eye_pivot_offset)
+    let eye = pivot
+        .add(right.scale(cfg.shoulder_offset.x))
+        .add(up.scale(cfg.shoulder_offset.y + sway_vert))
+        .add(fwd.scale(cfg.shoulder_offset.z - cfg.arm_length_m - rt.recoil_kickback_m))
+    let target = eye.add(fwd.scale(pe_math.f64_max(cfg.focus_distance_m, 1.0)))
+    let rot = gcam_look_rotation(fwd, total_roll)
+
+    GameplayCameraPose {
+        active: true
+        eye
+        target
+        rotation: rot
+        fov_deg: cfg.fov_deg
+        focus_distance_m: cfg.focus_distance_m
+        aperture: cfg.aperture
+        dof_blur_scale: cfg.dof_blur_scale
+        near_clip_m: cfg.near_clip_m
+        far_clip_m: cfg.far_clip_m
+        roll_rad: total_roll
+        collision_pull_in: 1.0
+        shake_intensity: 0.0
+        active_mode_count: 1u32
+    }
+}
+
+@deterministic
+priv fn gcam_eval_rail(
+    mut cfg: RailCameraConfig,
+    is_spline_follow: bool,
+    mut rt: CameraModeRuntime,
+    dt: f64,
+    inp: GameplayCameraInput,
+) -> GameplayCameraPose {
+    if cfg.rail.lut_dirty {
+        cfg.rail.rebuild_arc_lut(32u32)
+    }
+    let player_aim = inp.player_pos.add(pe_math.DVec3 { x: 0.0, y: cfg.target_height_offset_m, z: 0.0 })
+    let desired_u = if is_spline_follow && cfg.auto_advance_mps > 0.0 && cfg.rail.total_length > 1e-6 {
+        rt.rail_distance_m += cfg.auto_advance_mps * pe_math.f64_max(dt, 0.0)
+        if cfg.rail.closed {
+            rt.rail_distance_m = rt.rail_distance_m - cfg.rail.total_length * std.f64.floor(rt.rail_distance_m / cfg.rail.total_length)
+        } else {
+            rt.rail_distance_m = pe_math.f64_clamp(rt.rail_distance_m, 0.0, cfg.rail.total_length)
+        }
+        pe_math.f64_clamp(rt.rail_distance_m / cfg.rail.total_length, 0.0, 1.0)
+    } else {
+        gcam_closest_rail_u(cfg.rail, player_aim)
+    }
+
+    if !rt.initialized {
+        rt.rail_u = desired_u
+        rt.initialized = true
+    } else if !(is_spline_follow && cfg.auto_advance_mps > 0.0) {
+        let a = gcam_exp_alpha(cfg.carriage_lag_rate, dt)
+        rt.rail_u = pe_math.f64_clamp(rt.rail_u + (desired_u - rt.rail_u) * a, 0.0, 1.0)
+    } else {
+        rt.rail_u = desired_u
+    }
+
+    let sample = cfg.rail.sample_at_distance(rt.rail_u * cfg.rail.total_length, 1.0)
+    let eye = sample.position
+    let target = if cfg.look_at_player {
+        player_aim
+    } else {
+        eye.add(sample.tangent.scale(pe_math.f64_max(cfg.look_ahead_m, 1.0)))
+    }
+    let fwd = match dvec3_try_normalize(target.sub(eye)) {
+        .Some(f) => f
+        .None => sample.tangent
+    }
+    let roll = if cfg.use_rail_bank { sample.bank_rad } else { 0.0 }
+    let rot = gcam_look_rotation(fwd, roll)
+    let focus_dist = pe_math.f64_max(target.sub(eye).length(), 0.25)
+
+    GameplayCameraPose {
+        active: true
+        eye
+        target
+        rotation: rot
+        fov_deg: cfg.fov_deg
+        focus_distance_m: focus_dist
+        aperture: cfg.aperture
+        dof_blur_scale: cfg.dof_blur_scale
+        near_clip_m: cfg.near_clip_m
+        far_clip_m: cfg.far_clip_m
+        roll_rad: roll
+        collision_pull_in: 1.0
+        shake_intensity: 0.0
+        active_mode_count: 1u32
+    }
+}
+
+@deterministic
+priv fn gcam_eval_cutscene(cfg: CutsceneOverrideConfig) -> GameplayCameraPose {
+    let fwd = match dvec3_try_normalize(cfg.target.sub(cfg.eye)) {
+        .Some(f) => f
+        .None => pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    }
+    let rot = match cfg.explicit_rotation {
+        .Some(q) => gcam_dquat_normalize_safe(q)
+        .None => gcam_look_rotation(fwd, cfg.roll_rad)
+    }
+    GameplayCameraPose {
+        active: true
+        eye: cfg.eye
+        target: cfg.target
+        rotation: rot
+        fov_deg: cfg.fov_deg
+        focus_distance_m: cfg.focus_distance_m
+        aperture: cfg.aperture
+        dof_blur_scale: cfg.dof_blur_scale
+        near_clip_m: cfg.near_clip_m
+        far_clip_m: cfg.far_clip_m
+        roll_rad: cfg.roll_rad
+        collision_pull_in: 1.0
+        shake_intensity: 0.0
+        active_mode_count: 1u32
+    }
+}

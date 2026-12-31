@@ -1,0 +1,299 @@
+/// The history of all emitters of a game, tick by tick.
+namespace world
+
+/// 1-entry pigment cache matching `crates/world/src/arcade.rs::Emitted::of` (`555c6bda4`):
+/// pool neighbours usually share a pigment, so repeated actor emitter colors skip
+/// `emitter_color(e.color)` hex parsing without heap allocation.
+@derive(Copy)
+struct LastEmitterColor {
+    raw: [u8; 16] = [0u8; 16]
+    len: u8 = 255u8
+    color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+}
+
+fn LastEmitterColor.hit(cache: LastEmitterColor, text: str) -> Option<[f32; 3]> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n > 16u64 || cache.len.to_u64() != n { return .None }
+    for i in 0u64..n {
+        if cache.raw[i] != bytes[i] { return .None }
+    }
+    .Some(cache.color)
+}
+
+fn LastEmitterColor.resolve(mut cache: LastEmitterColor, text: str) -> [f32; 3] {
+    if cache.hit(text) is .Some(color) { return color }
+    let color = emitter_color(text)
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n <= 16u64 {
+        for i in 0u64..n { cache.raw[i] = bytes[i] }
+        cache.len = n.to_u8()
+        cache.color = color
+    }
+    color
+}
+
+priv fn emitter_pose_cached(p: PoseView, off: bool, mut last_color: LastEmitterColor) -> EmitterPose {
+    let setting: Option<EmitterSetting> = .None
+    if p.look.emitter is .Some(eb) {
+        let e = eb.view()
+        setting = .Some(EmitterSetting {
+            rate: e.rate, color: last_color.resolve(e.color)
+            scale: BirthScale { size: e.size, speed: e.speed }
+        })
+    }
+    EmitterPose {
+        translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale, visible: p.look.visible && !off
+        tint: p.look.tint, emission: p.look.emission, opacity: p.look.opacity, setting
+    }
+}
+
+pub fn emitter_pose(p: PoseView, off: bool) -> EmitterPose {
+    let cache = LastEmitterColor {}
+    emitter_pose_cached(p, off, mut cache)
+}
+
+/// Static sites have no driver. Several child emitters can share a driver.
+/// Verify the name before reusing a row after scene changes and actor reordering.
+pub fn follow_emitters(p: Poses, places: [EmitterPlace], mut slots: std.Cow<Vec<Option<u64>>>, mut mounts: Vec<EmitterMount>) {
+    if slots.view().len() != places.len() { slots.set(Vec.filled<Option<u64>>(places.len(), .None)) }
+    // Rows rarely change, and copies share them as long as they do not.
+    let keep = |mut slots: std.Cow<Vec<Option<u64>>>, i: u64, at: Option<u64>| -> () {
+        if slots.view()[i] != at {
+            let own = slots.edit()
+            own[0u64][i] = at
+        }
+    }
+    mounts.clear()
+    let last_color = LastEmitterColor {}
+    let last_before = LastEmitterColor {}
+    for i in 0u64..places.len() {
+        let .Some(id) = places[i].actor else {
+            keep(mut slots, i, .None)
+            mounts.push(EmitterMount {})
+            continue
+        }
+        if i > 0u64 && places[i - 1u64].actor == places[i].actor {
+            let same = slots.view()[i - 1u64]
+            keep(mut slots, i, same)
+            let previous = mounts[i - 1u64]
+            mounts.push(previous)
+            continue
+        }
+        let at: Option<u64> = .None
+        if slots.view()[i] is .Some(slot) && p.key_at(slot) is .Some(name) && name == id {
+            at = .Some(slot)
+        } else if p.ref_of(id) is .Some(who) {
+            at = p.place_of(who)
+        }
+        keep(mut slots, i, at)
+        if at is .Some(place) && p.val_at_view(place) is .Some(now) && p.before_at(place) is .Some(old) {
+            let now_pose = emitter_pose_cached(now, false, mut last_color)
+            let old_pose = if old.look.emitter is .Some(oe_b) && last_color.hit(oe_b.view().color) is .Some(rgb) {
+                let oe = oe_b.view()
+                EmitterPose {
+                    translation: old.at.translation, rotation: old.at.rotation, scale: old.at.scale
+                    visible: old.look.visible, tint: old.look.tint, emission: old.look.emission, opacity: old.look.opacity
+                    setting: .Some(EmitterSetting { rate: oe.rate, color: rgb, scale: BirthScale { size: oe.size, speed: oe.speed } })
+                }
+            } else {
+                emitter_pose_cached(old, false, mut last_before)
+            }
+            mounts.push(EmitterMount {
+                pose: .Some(now_pose), before: .Some(old_pose)
+                enabled: !p.is_off(place)
+            })
+        } else {
+            mounts.push(EmitterMount { member: false })
+        }
+    }
+}
+
+
+/// Per-tick particle history belongs to simulation, including ticks between
+/// pictures and ticks computed by the detached worker. The renderer can keep
+/// a second, hidden branch, but only committed world trails enter the digest.
+pub struct EmitterHistory {
+    pub book: EmitterBook
+    effect_origin: [f32; 3] = [0.0f32; 3]
+    slots: std.Cow<Vec<Option<u64>>> = std.Cow.new(Vec.new<Option<u64>>())
+    /// Room for the mounts of one tick, empty between ticks
+    mounts: Vec<EmitterMount> = []
+}
+
+priv fn resolve_emitter_slots(p: Poses, places: [EmitterPlace], mut slots: std.Cow<Vec<Option<u64>>>) {
+    let next = Vec.with_capacity<Option<u64>>(places.len())
+    let old: view Vec<Option<u64>> = slots.view()
+    let same_len = old.len() == places.len()
+    let changed = !same_len
+    for i in 0u64..places.len() {
+        let .Some(id) = places[i].actor else {
+            next.push(.None)
+            if same_len && old[i] is .Some(_) { changed = true }
+            continue
+        }
+        let at: Option<u64> = if i > 0u64 && places[i - 1u64].actor == places[i].actor {
+            next[i - 1u64]
+        } else if same_len && old[i] is .Some(slot) && p.key_at(slot) is .Some(name) && name == id {
+            .Some(slot)
+        } else if p.ref_of(id) is .Some(who) {
+            p.place_of(who)
+        } else {
+            .None
+        }
+        if same_len && old[i] != at { changed = true }
+        next.push(at)
+    }
+    if changed { slots.set(move next) }
+}
+
+/// Display-only birth history does not participate in the gameplay digest.
+fn EmitterHistory.fits(h: EmitterHistory, tick: u32) -> bool {
+    if h.book.seen is .Some(seen) && seen > tick { return false }
+    let total = 0u64
+    for ci in 0u64..h.book.chunks.len() {
+        let lines: view Vec<BirthLine> = h.book.chunks[ci].view()
+        total += lines.len()
+        for line in lines {
+            if line.life > tick || !line.trail.fits(tick) { return false }
+            if line.shown is .Some(shown) && !shown.view().fits(tick) { return false }
+            if line.rates is .Some(r) && !r.view().fits(tick) { return false }
+        }
+    }
+    total == h.book.len()
+}
+
+pub fn EmitterBook.same_sources(b: EmitterBook, other: EmitterBook) -> bool {
+    if std.Cow.shares(b.places, other.places) { return true }
+    let (all, others): (view Vec<EmitterPlace>, view Vec<EmitterPlace>) = (b.places.view(), other.places.view())
+    if all.len() != others.len() { return false }
+    for i in 0u64..all.len() { if all[i].id != others[i].id { return false } }
+    true
+}
+
+fn Arcade.open_emitters(mut a: Arcade, project: Project, indices: [u64], tick: u32) {
+    let list: Vec<SceneEmitter> = []
+    for i in indices {
+        if project.scene.entities[i].emitter is .Some(raw) {
+            list.push(SceneEmitter { entity: i, emitter: raw.clone() })
+        }
+    }
+    if list.is_empty() { a.history = .None; return }
+    let places = emitter_places(project, list, |name: str| a.poses.contains(name))
+    if places.is_empty() { a.history = .None; return }
+    a.history = .Some(EmitterHistory { book: EmitterBook.new(move places) })
+    a.record_emitters(tick)
+}
+
+fn Arcade.record_emitters(mut a: Arcade, tick: u32) {
+    let .Some(h) = std.mem.take(mut a.history) else { return }
+    // Move old samples before adding this tick's local emitter positions.
+    if h.effect_origin != a.runtime.effect_origin {
+        h.book.move_by(effect_displacement(h.effect_origin, a.runtime.effect_origin))
+        h.effect_origin = a.runtime.effect_origin
+    }
+    let places: view Vec<EmitterPlace> = h.book.places.view()
+    if h.slots.view().len() != places.len() || a.poses.reordered() {
+        resolve_emitter_slots(a.poses, places.view_of(), mut h.slots)
+    }
+    let slots: view Vec<Option<u64>> = h.slots.view()
+    h.book.record_from_poses(tick, a.poses, slots.view_of())
+    a.history = .Some(move h)
+}
+
+fn Arcade.shift_emitters(mut a: Arcade, delta: [f32; 3]) {
+    let .Some(h) = std.mem.take(mut a.history) else { return }
+    h.book.move_by(delta)
+    let places = h.book.places.edit()
+    for place in mut places[0u64] {
+        if place.actor is .None {
+            for i in 0u64..3u64 { place.position[i] += delta[i] }
+        }
+    }
+    a.history = .Some(move h)
+}
+
+priv fn JsonBuf.birth_scale(mut jb: JsonBuf, scale: BirthScale) {
+    jb.push_raw("{\"size\":")
+    jb.push_f32(scale.size)
+    jb.push_raw(",\"speed\":")
+    jb.push_f32(scale.speed)
+    jb.push_byte(125u8)
+}
+
+priv fn EmitterTrail.write_trail(t: EmitterTrail, mut jb: JsonBuf) {
+    jb.push_raw("{\"samples\":[")
+    for i in 0u64..t.samples.len() {
+        let s = t.samples.at(i)
+        if i != 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"tick\":")
+        jb.push_u32(s.tick)
+        jb.push_raw(",\"position\":")
+        jb.push_f32_3(s.position)
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(s.rotation)
+        jb.push_raw(",\"births\":")
+        jb.push_u32(s.births)
+        jb.push_raw(",\"color\":")
+        jb.push_f32_3(s.color)
+        jb.push_raw(",\"opacity\":")
+        jb.push_f32(s.opacity)
+        if !s.scale.is_authored() { jb.push_raw(",\"scale\":"); jb.birth_scale(s.scale) }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("],\"totalBirths\":")
+    jb.push_u32(t.total_births)
+    jb.push_raw(",\"carry\":")
+    jb.push_f32(t.carry)
+    jb.push_raw(",\"lastTick\":")
+    jb.push_u32(t.last_tick)
+    jb.push_raw(",\"lastRate\":")
+    jb.push_f32(t.last_rate)
+    jb.push_raw(",\"lastVisible\":")
+    jb.push_bool(t.last_visible)
+    if !t.last_scale.is_authored() { jb.push_raw(",\"lastScale\":"); jb.birth_scale(t.last_scale) }
+    if t.admit_period > 0u32 { jb.push_raw(",\"admitPeriod\":"); jb.push_u32(t.admit_period) }
+    if t.peak_tick > 0u32 { jb.push_raw(",\"peakTick\":"); jb.push_u32(t.peak_tick) }
+    if t.held { jb.push_raw(",\"held\":true") }
+    jb.push_byte(125u8)
+}
+
+fn EmitterHistory.write_trails(h: EmitterHistory, mut jb: JsonBuf) {
+    let started = false
+    for at in h.book.by_name.view() {
+        if h.book.place(at).config.space == .Local { continue }
+        if started { jb.push_byte(44u8) } else { jb.push_raw(",\"emitterTrails\":{"); started = true }
+        jb.push_key(h.book.place(at).id)
+        h.book.game_trail(at).write_trail(mut jb)
+    }
+    if started { jb.push_byte(125u8) }
+}
+
+/// Apply committed membership and frame edits only after the staged pose
+/// transaction succeeds, preserving birth histories for retained emitters.
+fn Arcade.complete_stream(mut a: Arcade, project: Project, delta: Option<StreamStepDelta>) {
+    let .Some(changes) = delta else { return }
+    if changes.rebased_shift is .Some(d) {
+        a.shift_emitters([-d.x.to_f32(), -d.y.to_f32(), -d.z.to_f32()])
+        a.poses.jumped()
+    }
+    if changes.added.is_empty() && changes.removed.is_empty() { return }
+    let list: Vec<SceneEmitter> = []
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if e.emitter is .Some(raw) && a.sdk.find_actor(e.id) is .Some(_) {
+            list.push(SceneEmitter { entity: i, emitter: raw.clone() })
+        }
+    }
+    if list.is_empty() { a.history = .None; return }
+    let places = emitter_places(project, list, |name: str| a.poses.contains(name))
+    if places.is_empty() { a.history = .None; return }
+    if a.history.take() is .Some(h) {
+        h.book.change(move places)
+        h.slots.set(Vec.new<Option<u64>>())
+        a.history = .Some(move h)
+    } else {
+        a.history = .Some(EmitterHistory { book: EmitterBook.new(move places) })
+    }
+}

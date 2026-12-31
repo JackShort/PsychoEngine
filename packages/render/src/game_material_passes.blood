@@ -1,0 +1,515 @@
+/// The passes that draw a game's materials, what each master needs, and the states of its pipelines.
+namespace pe_render
+
+/// Shaders of each kind that are kept
+priv const KEPT_SHADERS: u64 = 96u64
+
+/// A program of a master, and with it what the program is for.
+@derive(Copy, Eq, Show)
+pub enum MaterialPass {
+    /// Into the thin G-buffer
+    Model
+    /// A layer that lies on surfaces
+    Layer
+    /// Soft shadows of see-through pieces
+    Haze
+    /// Depth and tags of solid pieces whose code moves vertices
+    Solid
+    /// Depth and tags of pieces with holes
+    Holes
+    /// Colour for the pictures that show IDs
+    Tags
+    /// Shadow maps: near and far
+    ShadowNear
+    ShadowFar
+    HolesNear
+    HolesFar
+    /// Depth with a note per pixel: at first, and for what turns out to be in sight after that
+    Note
+    NoteLate
+    /// The thin G-buffer from notes, for any model and for plain ones
+    Fill
+    FillPlain
+    /// The thin G-buffer of pieces with holes
+    ModelHoles
+    /// Lit where they are the nearest surface
+    LitPlain
+    LitDeep
+    LitLiving
+    LitHair
+    /// See-through: any kind of surface, one without skin, hair, a relief map or an eye, and those
+    /// that bring their own light
+    Blend
+    BlendPlain
+    BlendUnlit
+    /// See-through things that the player holds
+    Held
+    Ground
+}
+
+priv const FIRST_LIT: u64 = 15u64
+priv const PASSES: [MaterialPass; 24] = [
+    .Model, .Layer, .Haze, .Solid, .Holes, .Tags, .ShadowNear, .ShadowFar, .HolesNear, .HolesFar, .Note, .NoteLate, .Fill, .FillPlain, .ModelHoles
+    .LitPlain, .LitDeep, .LitLiving, .LitHair, .Blend, .BlendPlain, .BlendUnlit, .Held, .Ground
+]
+
+pub fn MaterialPass.slot(p: MaterialPass) -> u64 {
+    match p {
+        .Model => 0u64, .Layer => 1u64, .Haze => 2u64, .Solid => 3u64, .Holes => 4u64, .Tags => 5u64, .ShadowNear => 6u64, .ShadowFar => 7u64
+        .HolesNear => 8u64, .HolesFar => 9u64, .Note => 10u64, .NoteLate => 11u64, .Fill => 12u64, .FillPlain => 13u64, .ModelHoles => 14u64
+        .LitPlain => 15u64, .LitDeep => 16u64, .LitLiving => 17u64, .LitHair => 18u64, .Blend => 19u64, .BlendPlain => 20u64, .BlendUnlit => 21u64, .Held => 22u64, .Ground => 23u64
+    }
+}
+
+/// The place of a pass among those that see the scene behind them.
+fn MaterialPass.behind(p: MaterialPass) -> Option<u64> {
+    match p { .Blend => .Some(0u64), .BlendPlain => .Some(1u64), .BlendUnlit => .Some(2u64), .Held => .Some(3u64), _ => .None }
+}
+
+/// The program of a see-through piece that `program`, a number of `SurfaceProgram`, would draw solid.
+@inline
+pub fn MaterialPass.blend_of(program: u32, unlit: bool) -> MaterialPass {
+    if unlit { .BlendUnlit } else if program == 0u32 { .BlendPlain } else { .Blend }
+}
+
+// What a master needs, one bit each. A pair of programs shares its bit.
+pub const NEED_MODEL: u32 = 1u32
+pub const NEED_NOTES: u32 = 2u32
+pub const NEED_LAYER: u32 = 4u32
+pub const NEED_HAZE: u32 = 8u32
+pub const NEED_SOLID: u32 = 16u32
+pub const NEED_HOLES: u32 = 32u32
+pub const NEED_TAGS: u32 = 64u32
+pub const NEED_SHADOW: u32 = 128u32
+pub const NEED_SHADOW_HOLES: u32 = 256u32
+/// All that the shader without light can do
+priv const NEEDS_THIN: u32 = 262655u32
+pub const NEED_LIT_PLAIN: u32 = 512u32
+pub const NEED_LIT_DEEP: u32 = 1024u32
+pub const NEED_LIT_LIVING: u32 = 2048u32
+pub const NEED_LIT_HAIR: u32 = 4096u32
+pub const NEED_BLEND: u32 = 8192u32
+pub const NEED_BLEND_UNLIT: u32 = 16384u32
+pub const NEED_HELD: u32 = 32768u32
+pub const NEED_GROUND: u32 = 65536u32
+pub const NEED_BLEND_PLAIN: u32 = 131072u32
+pub const NEED_MODEL_HOLES: u32 = 262144u32
+priv const NEEDS_LIT: u32 = 261632u32
+
+fn MaterialPass.need(p: MaterialPass) -> u32 {
+    match p {
+        .Model => NEED_MODEL, .ModelHoles => NEED_MODEL_HOLES, .Layer => NEED_LAYER, .Haze => NEED_HAZE, .Solid => NEED_SOLID, .Holes => NEED_HOLES, .Tags => NEED_TAGS
+        .ShadowNear => NEED_SHADOW, .ShadowFar => NEED_SHADOW, .HolesNear => NEED_SHADOW_HOLES, .HolesFar => NEED_SHADOW_HOLES
+        .Note => NEED_NOTES, .NoteLate => NEED_NOTES, .Fill => NEED_NOTES, .FillPlain => NEED_NOTES
+        .LitPlain => NEED_LIT_PLAIN, .LitDeep => NEED_LIT_DEEP, .LitLiving => NEED_LIT_LIVING, .LitHair => NEED_LIT_HAIR
+        .Blend => NEED_BLEND, .BlendPlain => NEED_BLEND_PLAIN, .BlendUnlit => NEED_BLEND_UNLIT, .Held => NEED_HELD, .Ground => NEED_GROUND
+    }
+}
+
+/// Whether what it writes follows the tags of a scene. Its programs then differ from one set of
+/// signals to the next while their shader stays.
+fn MaterialPass.tagged(p: MaterialPass) -> bool { p == .Solid || p == .Holes || p == .Tags }
+
+/// What a scene decides about the programs of all masters.
+@derive(Copy, Eq, Show)
+pub struct MaterialEnv {
+    pub signals: Signals = Signals {}
+    /// `ForwardFeatures` of the lit pass
+    pub features: ForwardFeatures = ForwardFeatures { absent: 0u32 }
+    pub detail: bool = false
+    /// Materials may show pictures of other cameras.
+    pub pictures: bool = false
+    /// Lit programs trace rays through the card's own tree. If the card then refuses one of them,
+    /// `change` to the same without.
+    pub rays: bool = false
+    /// Of the code that a project adds to all surfaces. `MaterialPrograms` sets it from its graph.
+    pub graph: [u8; 32] = [0u8; 32]
+    /// Solid materials may draw their geometry once. It changes no program, only which are made.
+    pub notes: bool = false
+}
+
+/// `served` says whether the card can. The tags that a scene asks for come from the depth pass that
+/// draws everything, so with them nothing takes notes.
+pub fn MaterialEnv.with_notes(e: MaterialEnv, served: bool) -> MaterialEnv {
+    let out = e
+    out.notes = served && !e.signals.ids && !e.signals.material_ids
+    out
+}
+
+priv fn bit(b: bool, at: u32) -> u32 { if b { 1u32 << at } else { 0u32 } }
+
+/// The signals that decide the attachments, as a number.
+pub fn Signals.mask(s: Signals) -> u32 {
+    bit(s.normals, 0u32) | bit(s.ids, 1u32) | bit(s.material_ids, 2u32) | bit(s.feedback, 3u32) | bit(s.scatter, 4u32) | bit(s.glossy, 5u32) | bit(s.indirect, 6u32)
+}
+
+priv fn material_key(name: str, fingerprint: [u8; 32], rest: [u8], graph: [u8; 32]) -> [u8; 32] {
+    let b = Vec.with_capacity<u8>(name.len + rest.len() + 64u64)
+    let n: [u8] = name
+    for i in 0u64..n.len() { b.push(n[i]) }
+    for i in 0u64..32u64 { b.push(fingerprint[i]) }
+    for i in 0u64..rest.len() { b.push(rest[i]) }
+    for i in 0u64..32u64 { b.push(graph[i]) }
+    pe_codec.digest_bytes(b.view_of())
+}
+
+/// Names the shader without light of the master with this fingerprint. Light, rays and pictures of
+/// other cameras don't change it.
+pub fn MaterialEnv.thin_key(e: MaterialEnv, fingerprint: [u8; 32]) -> [u8; 32] {
+    let s = e.signals.thin()
+    let bits = bit(e.detail, 0u32) | bit(s.feedback, 1u32) | bit(s.ids, 2u32) | bit(s.material_ids, 3u32) | bit(s.normals, 4u32) | bit(s.presentation_sim, 5u32)
+    material_key("oe-master-gbuf-v3", fingerprint, [bits.to_u8()], e.graph)
+}
+
+pub fn MaterialEnv.lit_key(e: MaterialEnv, fingerprint: [u8; 32]) -> [u8; 32] {
+    let s = e.signals
+    let bits = bit(s.normals, 0u32) | bit(s.ids, 1u32) | bit(s.material_ids, 2u32) | bit(s.presentation_sim, 3u32) | bit(s.scatter, 4u32)
+        | bit(s.feedback, 5u32) | bit(s.indirect, 6u32) | bit(s.glossy, 7u32) | bit(s.baked, 8u32)
+    let rest = Vec.new<u8>()
+    rest.push((bits & 255u32).to_u8())
+    rest.push((bits >> 8u32).to_u8())
+    rest.push_u32_le(e.features.raw_mask())
+    rest.push((bit(e.detail, 0u32) | bit(e.pictures, 1u32) | bit(e.rays, 2u32)).to_u8())
+    material_key("oe-master-pipeline-v2", fingerprint, rest.view_of(), e.graph)
+}
+
+// ---------------------------------------------------------------------------
+// What a project needs
+// ---------------------------------------------------------------------------
+
+/// One master with code, and what it can come to be drawn with from the start.
+pub struct MaterialPlan {
+    /// From 1, in the order of the IDs
+    pub number: u32
+    pub blend: world.MaterialBlend
+    pub displacement: f32
+    pub shader: world.MasterShader
+    pub need: u32
+}
+
+/// Whether a surface reflects in a way that the thin G-buffer has no room for.
+fn beyond_thin(s: world.Shading) -> bool {
+    if s.blend_mask is .Some(_) { return true }
+    if s.family == .Clearcoat && s.weight > 0.0f32 && std.f32.abs(s.ior - 1.5f32) > 0.001f32 { return true }
+    if s.coat is .Some(c) {
+        if c.weight > 0.0f32 {
+            if std.f32.abs(c.ior - 1.5f32) > 0.001f32 { return true }
+            if c.tint is .Some(t) { if t[0u64] < 0.999f32 || t[1u64] < 0.999f32 || t[2u64] < 0.999f32 { return true } }
+            if c.normal_scale is .Some(n) { if n < 0.999f32 { return true } }
+        }
+    }
+    if s.sheen is .Some(f) {
+        if f.weight > 0.0f32 && (f.color[0u64] < 0.999f32 || f.color[1u64] < 0.999f32 || f.color[2u64] < 0.999f32) { return true }
+    }
+    false
+}
+
+/// How a master or one of its instances looks, added up over all of them.
+priv struct Looks {
+    opaque: bool = false
+    masked: bool = false
+    see_through: bool = false
+    /// Programs of the see-through pass
+    blend: u32 = 0u32
+    thin: bool = false
+    /// Programs of the lit pass
+    lit: u32 = 0u32
+}
+
+/// The number of the `SurfaceProgram` that draws such a material solid, without a relief map.
+priv fn solid_program(shading: Option<world.Shading>) -> u32 {
+    let .Some(s) = shading else { return 0u32 }
+    SurfaceProgram.of(s.family.index().to_u32(), false).index().to_u32()
+}
+
+priv fn Looks.add(mut l: Looks, blend: world.MaterialBlend, shading: Option<world.Shading>, unlit: bool) {
+    match blend {
+        .Opaque => { l.opaque = true }
+        .Masked => { l.masked = true }
+        .Translucent => {
+            l.see_through = true
+            l.blend |= MaterialPass.blend_of(solid_program(shading), unlit).need()
+            return
+        }
+    }
+    let .Some(s) = shading else {
+        l.thin = true
+        return
+    }
+    match SurfaceProgram.of(s.family.index().to_u32(), false) {
+        .Deep => { l.lit |= NEED_LIT_DEEP }
+        .Living => { l.lit |= NEED_LIT_LIVING }
+        .Hair => { l.lit |= NEED_LIT_HAIR }
+        _ => { if beyond_thin(s) || (s.family == .Glass && s.weight > 0.0f32) { l.lit |= NEED_LIT_PLAIN } else { l.thin = true } }
+    }
+}
+
+/// The masters among these materials, by their place in the library.
+priv fn masters_of(l: world.MaterialLibrary, ids: [str]) -> Vec<bool> {
+    let out = Vec.filled<bool>(l.masters.len(), false)
+    for i in 0u64..ids.len() { if l.resolve(ids[i]) is .Some(r) { out[r.master] = true } }
+    out
+}
+
+/// Every master of a project that has code. `ground` is the material of the ground, or nothing.
+/// `held` are the materials of things that the player holds, `shade` those of pieces that only cast
+/// a shadow: their programs should be there before the first of them shows.
+pub fn plan_materials(l: world.MaterialLibrary, ground: str, held: [str], shade: [str]) -> Vec<MaterialPlan> fails { world.MaterialError } {
+    let out: Vec<MaterialPlan> = []
+    let in_hand = masters_of(l, held)
+    let in_shade = masters_of(l, shade)
+    let under: Option<u64> = if l.resolve(ground) is .Some(r) { .Some(r.master) } else { .None }
+    for i in 0u64..l.masters.len() {
+        let number = l.master_number(i)
+        if number == 0u32 { continue }
+        let .Some(m) = l.masters.val_at_view(i) else { continue }
+        let shader = l.shader_of(l.masters.keys_view()[i])?
+        let looks = Looks {}
+        looks.add(m.blend, m.shading, m.unlit)
+        for k in 0u64..l.instances.len() {
+            let .Some(v) = l.instances.val_at_view(k) else { continue }
+            if v.parent != l.masters.keys_view()[i] { continue }
+            looks.add(v.blend ?? m.blend, if v.shading is .Some(s) { .Some(s) } else { m.shading }, v.unlit ?? m.unlit)
+        }
+        let need = 0u32
+        let moves = shader.has_vertex
+        if looks.thin && looks.opaque { need |= NEED_MODEL }
+        // While it thins out it is a piece with holes.
+        if looks.thin && (looks.masked || m.solid_fade) { need |= NEED_MODEL_HOLES }
+        if looks.thin && looks.opaque { need |= NEED_NOTES }
+        if m.on_surface { need |= NEED_LAYER }
+        if looks.see_through && (shader.has_surface || shader.has_mask) && in_shade[i] { need |= NEED_HAZE }
+        if moves && looks.opaque { need |= NEED_SOLID | NEED_SHADOW }
+        if looks.masked { need |= NEED_HOLES | NEED_TAGS }
+        if m.solid_fade {
+            need |= NEED_HOLES
+            if moves { need |= NEED_SHADOW_HOLES }
+        }
+        if moves { need |= NEED_TAGS }
+        if looks.masked || (moves && looks.see_through) { need |= NEED_SHADOW_HOLES }
+        need |= looks.lit
+        if !m.on_surface { need |= looks.blend }
+        if looks.see_through && in_hand[i] { need |= NEED_HELD }
+        if under == .Some(i) && shader.has_surface { need |= NEED_GROUND }
+        out.push(MaterialPlan { number, blend: m.blend, displacement: std.num.max(m.max_displacement ?? 0.0f32, 0.0f32), shader: move shader, need })
+    }
+    out
+}
+
+/// A driven animation can fade between poses even if every appearance
+/// started out opaque. Match the passes chosen by MaterialPrograms.want_blend.
+@derive(Copy)
+priv struct FadeUse {
+    driven: bool = false
+    animated: bool = false
+    shadow_only: bool = false
+    held: bool = false
+    opacity: f32 = 1.0f32
+}
+
+priv fn plan_fading_slot(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrary, id: str, used: FadeUse) {
+    let .Some(r) = l.resolve(id) else { return }
+    let n = l.master_number(r.master)
+    if n == 0u32 { return }
+    let i = n.to_u64() - 1u64
+    if used.shadow_only {
+        // A translucent shadow uses the haze pass even before its first
+        // visible impact. An opaque instance of the same master does not.
+        if r.blend == .Translucent && (plans[i].shader.has_surface || plans[i].shader.has_mask) {
+            plans[i].need |= NEED_HAZE
+        }
+        return
+    }
+    if r.blend == .Translucent || (plans[i].need & NEED_LAYER) != 0u32 { return }
+    // It fades in the solid passes, and its programs for that are planned with it.
+    if l.masters.val_at_view(r.master) is .Some(m) && m.solid_fade { return }
+    plans[i].need |= if used.held { NEED_HELD } else { MaterialPass.blend_of(solid_program(r.shading), r.unlit).need() }
+    if plans[i].shader.has_vertex { plans[i].need |= NEED_SHADOW_HOLES }
+}
+
+priv fn plan_fading_visual(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrary, v: world.VisualSpec, parent: FadeUse) {
+    let used = FadeUse {
+        shadow_only: parent.shadow_only || v.shadow_only
+        driven: parent.driven, animated: parent.animated || (parent.driven && !(v.clip is .None))
+        held: parent.held || v.viewmodel, opacity: parent.opacity * v.opacity
+    }
+    if used.shadow_only || used.animated || used.opacity < 0.9999f32 {
+        if v.material is .Some(id) { plan_fading_slot(mut plans, l, id, used) }
+        for i in 0u64..v.materials.len() {
+            if v.materials.val_at_view(i) is .Some(id) { plan_fading_slot(mut plans, l, id, used) }
+        }
+    }
+    for child in v.parts { plan_fading_visual(mut plans, l, child, used) }
+}
+
+fn plan_actor_fades(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrary, entities: [world.Entity]) {
+    for i in 0u64..entities.len() {
+        if entities[i].visual is .Some(v) {
+            plan_fading_visual(mut plans, l, v, FadeUse { driven: !(entities[i].driver is .None) })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pipelines
+// ---------------------------------------------------------------------------
+
+/// The attachments of the thin G-buffer
+pub const THIN_FORMATS: [u32; 2] = [pe_gpu_abi.FMT_RGBA32UINT, pe_gpu_abi.FMT_RGBA32UINT]
+/// Those that layers on surfaces gather in: colour, normal, roughness with metal and wetness, then
+/// the light that they give off
+pub const LAYER_FORMATS: [u32; 4] = [pe_gpu_abi.FMT_RGBA8UNORM_SRGB, pe_gpu_abi.FMT_RGBA8UNORM, pe_gpu_abi.FMT_RGBA8UNORM, pe_gpu_abi.FMT_RGBA16FLOAT]
+/// Those of see-through surfaces: colour, motion, and what they hide at which distance
+priv const VEIL_FORMATS: [u32; 3] = [pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_RG16FLOAT]
+
+/// Object with master, then where the corners of the triangle are listed
+priv const NOTE_FORMAT: u32 = pe_gpu_abi.FMT_RG32UINT
+/// Marks an object that a cut draws. Match notes.wgsl.
+const NOTE_CUT: u32 = 0x8000_0000u32
+/// The most storage buffers that one stage of a program binds that draws geometry once: a surface from
+/// notes reads the corners in two of them, beside those of any surface and one for streamed textures.
+pub const NOTE_TABLES: u32 = 9u32
+/// The most bytes that such a program writes per pixel: `THIN_FORMATS` and a tile of streamed textures
+pub const NOTE_BYTES: u32 = 36u32
+
+priv const OVER: pe_gpu_abi.BlendPart = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+priv const ALPHA_OVER: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
+    color: OVER, alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+}
+/// The alpha below is a share of light that others may still darken. What lies over it scales it by
+/// what it lets through.
+priv const SHARE_OVER: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
+    color: OVER, alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+}
+priv const SUM: pe_gpu_abi.BlendPart = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_ADD }
+
+/// Whether the depth pass writes anything beside depth.
+priv fn Signals.tags(s: Signals) -> bool { s.ids || s.material_ids || s.feedback }
+
+/// The attachments that a program writes, and how.
+priv fn MaterialPass.targets(p: MaterialPass, s: Signals) -> Vec<pe_gpu_abi.Target> {
+    match p {
+        .Model => [pe_gpu_abi.Target { format } for format in THIN_FORMATS]
+        .ModelHoles => [pe_gpu_abi.Target { format } for format in THIN_FORMATS]
+        .Layer => [pe_gpu_abi.Target { format, blend: .Some(SHARE_OVER) } for format in LAYER_FORMATS]
+        .Haze => [pe_gpu_abi.Target { format: HDR, blend: .Some(pe_gpu_abi.Blend { color: SUM, alpha: SUM }) }]
+        .Note => [pe_gpu_abi.Target { format: NOTE_FORMAT }]
+        .NoteLate => [pe_gpu_abi.Target { format: NOTE_FORMAT }]
+        .Fill => fill_targets(s.feedback)
+        .FillPlain => fill_targets(s.feedback)
+        .Blend => veil_targets()
+        .BlendPlain => veil_targets()
+        .BlendUnlit => veil_targets()
+        .ShadowNear => []
+        .ShadowFar => []
+        .HolesNear => []
+        .HolesFar => []
+        _ => {
+            let out: Vec<pe_gpu_abi.Target> = []
+            let formats = s.formats()
+            // Tags follow exact coverage. Only the depth pass writes them, and without any it has no
+            // colours at all.
+            let depth = p == .Solid || p == .Holes
+            if depth && !s.tags() { return out }
+            for i in 0u64..formats.len() {
+                let tag = formats[i] == pe_gpu_abi.FMT_R32UINT
+                if p == .Held {
+                    out.push(pe_gpu_abi.Target { format: formats[i], write: if i < 2u64 { pe_gpu_abi.WRITE_COLOR } else { 0u32 }, blend: if i < 2u64 { .Some(ALPHA_OVER) } else { .None } })
+                    continue
+                }
+                let writes = if i < 2u64 { !depth } else if tag { depth } else { p != .Tags && !depth }
+                out.push(pe_gpu_abi.Target { format: formats[i], write: if writes { pe_gpu_abi.WRITE_ALL } else { 0u32 } })
+            }
+            out
+        }
+    }
+}
+
+/// The thin G-buffer, and the tiles that streamed materials want.
+priv fn fill_targets(tiles: bool) -> Vec<pe_gpu_abi.Target> {
+    let out: Vec<pe_gpu_abi.Target> = [pe_gpu_abi.Target { format } for format in THIN_FORMATS]
+    if tiles { out.push(pe_gpu_abi.Target { format: pe_gpu_abi.FMT_R32UINT }) }
+    out
+}
+
+priv fn veil_targets() -> Vec<pe_gpu_abi.Target> {
+    let out: Vec<pe_gpu_abi.Target> = []
+    for i in 0u64..3u64 {
+        out.push(if i == 0u64 { pe_gpu_abi.Target { format: VEIL_FORMATS[i], blend: .Some(SHARE_OVER) } } else { pe_gpu_abi.Target { format: VEIL_FORMATS[i], write: pe_gpu_abi.WRITE_COLOR, blend: .Some(ALPHA_OVER) } })
+    }
+    out
+}
+
+priv fn MaterialPass.depth(p: MaterialPass) -> Option<pe_gpu_abi.DepthState> {
+    match p {
+        .Haze => .None
+        .ShadowNear => .Some(caster_depth())
+        .ShadowFar => .Some(caster_depth())
+        .HolesNear => .Some(caster_depth())
+        .HolesFar => .Some(caster_depth())
+        .Solid => .Some(pe_gpu_abi.DepthState {})
+        .Holes => .Some(pe_gpu_abi.DepthState {})
+        .Tags => .Some(pe_gpu_abi.DepthState {})
+        .Note => .Some(pe_gpu_abi.DepthState {})
+        .NoteLate => .Some(pe_gpu_abi.DepthState {})
+        // In front of the scene or level with it, and nothing behind it is hidden from the next one.
+        .Layer => .Some(pe_gpu_abi.DepthState { write: false })
+        .Blend => .Some(pe_gpu_abi.DepthState { write: false })
+        .BlendPlain => .Some(pe_gpu_abi.DepthState { write: false })
+        .BlendUnlit => .Some(pe_gpu_abi.DepthState { write: false })
+        .Held => .Some(pe_gpu_abi.DepthState { write: false })
+        _ => .Some(pe_gpu_abi.DepthState { write: false, compare: pe_gpu_abi.CMP_EQUAL })
+    }
+}
+
+/// The vertex and fragment stage. An empty one stands for none.
+fn MaterialPass.stages(p: MaterialPass, s: Signals) -> (str, str) {
+    match p {
+        .Model => ("visual_surface", "custom_gbuf_surface")
+        .ModelHoles => ("visual", "custom_gbuf_holes")
+        .Layer => ("visual", "custom_layer_model")
+        .Haze => ("visual_haze", "custom_haze_model")
+        .Solid => if s.tags() { ("visual", "solid_coverage") } else { ("visual_depth", "solid_depth") }
+        .Holes => ("visual", "coverage")
+        .Tags => ("visual", "id_coverage")
+        .ShadowNear => ("visual_near", "")
+        .ShadowFar => ("visual_far", "")
+        .HolesNear => ("visual_near", "visual_cutout")
+        .HolesFar => ("visual_far", "visual_cutout")
+        .Note => ("visual_note", "note")
+        .NoteLate => ("visual_note", "note")
+        .Fill => ("screen_note", "custom_gbuf_noted")
+        .FillPlain => ("screen_note", "custom_gbuf_noted")
+        .LitPlain => (s.lit_vertex(), "model_surface")
+        .LitDeep => (s.lit_vertex(), "deep_surface")
+        .LitLiving => (s.lit_vertex(), "living_surface")
+        .LitHair => (s.lit_vertex(), "hair_surface")
+        .Blend => ("visual", "transparent")
+        .BlendPlain => ("visual", "transparent_plain")
+        .BlendUnlit => ("visual", "transparent")
+        .Held => ("visual", "transparent_held")
+        .Ground => ("scenery", "surface")
+    }
+}
+
+priv fn MaterialPass.constants(p: MaterialPass, e: MaterialEnv) -> Vec<pe_gpu_abi.Constant> {
+    let absent = e.features.raw_mask() | (if p == .BlendUnlit { FWD_ABSENT_LIT } else { 0u32 })
+    match p {
+        .NoteLate => [pe_gpu_abi.Constant { name: "LATE", value: 1.0f64 }]
+        .FillPlain => [pe_gpu_abi.Constant { name: "PLAIN", value: 1.0f64 }]
+        _ => if p.slot() >= FIRST_LIT { [pe_gpu_abi.Constant { name: "oe_forward_absent", value: absent.to_f64() }] } else { [] }
+    }
+}
+
+fn MaterialPass.make(p: MaterialPass, mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, e: MaterialEnv) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    let (vertex, fragment) = p.stages(e.signals)
+    let screen = p == .Fill || p == .FillPlain
+    let noting = p == .Note || p == .NoteLate
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "game material ${vertex} ${fragment}", vertex: module, vertex_entry: vertex.clone()
+        vertex_constants: if screen || noting { p.constants(e) } else { [] }
+        buffers: if screen { [] } else if p == .Ground { scenery_layout() } else { crowd_layout() }
+        fragment: if fragment.is_empty() { .None } else { .Some(module) }, fragment_entry: fragment.clone(), fragment_constants: p.constants(e)
+        targets: p.targets(e.signals), depth: p.depth()
+    })?
+}

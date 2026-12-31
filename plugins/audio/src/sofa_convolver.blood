@@ -1,0 +1,650 @@
+/// Interpolates responses between directions and convolves a voice with them.
+namespace pe_audio
+
+// ============================================================================
+// Spherical Nearest-3 Delaunay / Barycentric HRIR Interpolator (0 Allocs!)
+// ============================================================================
+
+/// Result of spherical HRIR interpolation weight lookup (32 bytes, `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct SofaInterpWeights {
+    pub indices: [u32; 3]
+    pub weights: [f32; 3]
+    pub count: u32
+    pub used_triangle: bool
+}
+
+@deterministic @inline
+priv fn dot3_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    a[0u64].to_f64() * b[0u64].to_f64()
+        + a[1u64].to_f64() * b[1u64].to_f64()
+        + a[2u64].to_f64() * b[2u64].to_f64()
+}
+
+@deterministic @inline
+priv fn cross3_f64(a: [f32; 3], b: [f32; 3]) -> [f64; 3] {
+    let ax = a[0u64].to_f64(); let ay = a[1u64].to_f64(); let az = a[2u64].to_f64()
+    let bx = b[0u64].to_f64(); let by = b[1u64].to_f64(); let bz = b[2u64].to_f64()
+    [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
+}
+
+@deterministic @inline
+priv fn dot_f32_f64(a: [f32; 3], b: [f64; 3]) -> f64 {
+    a[0u64].to_f64() * b[0u64] + a[1u64].to_f64() * b[1u64] + a[2u64].to_f64() * b[2u64]
+}
+
+/// Computes spherical nearest-3 barycentric (local Delaunay) interpolation weights on S^2.
+/// Strictly **0 heap allocations**.
+@deterministic
+pub fn SofaHrtfDataset.interpolate_weights(
+    ds: SofaHrtfDataset,
+    azim_deg: f32,
+    elev_deg: f32,
+) -> SofaInterpWeights {
+    let m = ds.num_measurements
+    if m == 0u64 {
+        return SofaInterpWeights { indices: [0u32, 0u32, 0u32], weights: [1.0f32, 0.0f32, 0.0f32], count: 0u32, used_triangle: false }
+    }
+    if m == 1u64 {
+        return SofaInterpWeights { indices: [0u32, 0u32, 0u32], weights: [1.0f32, 0.0f32, 0.0f32], count: 1u32, used_triangle: false }
+    }
+
+    let q = sofa_spherical_to_unit(azim_deg, elev_deg)
+    // Maintain top-K (K <= 16) nearest vertices on S^2 sorted by descending dot product
+    let top_idx: [u32; 16] = [0u32; 16]
+    let top_dot: [f64; 16] = [-2.0; 16]
+    let k_max: u64 = if m < 16u64 { m } else { 16u64 }
+    let k_cnt: u64 = 0u64
+
+    for i in 0u64..m {
+        let d = dot3_f64(q, ds.positions[i].unit)
+        if d >= 0.999999 {
+            return SofaInterpWeights {
+                indices: [i.to_u32(), 0u32, 0u32],
+                weights: [1.0f32, 0.0f32, 0.0f32],
+                count: 1u32,
+                used_triangle: false,
+            }
+        }
+        if k_cnt < k_max || d > top_dot[k_max - 1u64] {
+            let ins = if k_cnt < k_max { k_cnt } else { k_max - 1u64 }
+            if k_cnt < k_max { k_cnt += 1u64 }
+            top_idx[ins] = i.to_u32()
+            top_dot[ins] = d
+            let j = ins
+            while j > 0u64 && top_dot[j] > top_dot[j - 1u64] {
+                let td = top_dot[j - 1u64]; top_dot[j - 1u64] = top_dot[j]; top_dot[j] = td
+                let ti = top_idx[j - 1u64]; top_idx[j - 1u64] = top_idx[j]; top_idx[j] = ti
+                j -= 1u64
+            }
+        }
+    }
+
+    // Search local nearest vertices for the tightest containing spherical triangle (Delaunay cell)
+    let found_tri = false
+    let best_cost: f64 = 1.0e30
+    let best_ids: [u32; 3] = [top_idx[0u64], top_idx[1u64], if k_cnt >= 3u64 { top_idx[2u64] } else { top_idx[1u64] }]
+    let best_w: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+
+    if k_cnt >= 3u64 {
+        let search_k = if k_cnt > 12u64 { 12u64 } else { k_cnt }
+        for a in 0u64..search_k {
+            let ia = top_idx[a].to_u64()
+            let pa = ds.positions[ia].unit
+            let ca = 1.0 - top_dot[a]
+            for b in (a + 1u64)..search_k {
+                let ib = top_idx[b].to_u64()
+                let pb = ds.positions[ib].unit
+                let cab = ca + (1.0 - top_dot[b])
+                if cab >= best_cost { continue }
+                let pa_x_pb = cross3_f64(pa, pb)
+                for c in (b + 1u64)..search_k {
+                    let cost = cab + (1.0 - top_dot[c])
+                    if cost >= best_cost { continue }
+                    let ic = top_idx[c].to_u64()
+                    let pc = ds.positions[ic].unit
+                    let pb_x_pc = cross3_f64(pb, pc)
+                    let det = dot_f32_f64(pa, pb_x_pc)
+                    if std.f64.abs(det) < 1.0e-6 { continue }
+                    let inv_det = 1.0 / det
+                    let wa = dot_f32_f64(q, pb_x_pc) * inv_det
+                    if wa < -1.0e-4 { continue }
+                    let pc_x_pa = cross3_f64(pc, pa)
+                    let wb = dot_f32_f64(q, pc_x_pa) * inv_det
+                    if wb < -1.0e-4 { continue }
+                    let wc = dot_f32_f64(q, pa_x_pb) * inv_det
+                    if wc < -1.0e-4 { continue }
+
+                    let ca_w = pe_math.f64_max(wa, 0.0)
+                    let cb_w = pe_math.f64_max(wb, 0.0)
+                    let cc_w = pe_math.f64_max(wc, 0.0)
+                    let wsum = ca_w + cb_w + cc_w
+                    if wsum > 1.0e-9 {
+                        found_tri = true
+                        best_cost = cost
+                        best_ids = [ia.to_u32(), ib.to_u32(), ic.to_u32()]
+                        best_w = [(ca_w / wsum).to_f32(), (cb_w / wsum).to_f32(), (cc_w / wsum).to_f32()]
+                    }
+                }
+            }
+        }
+    }
+
+    if found_tri {
+        return SofaInterpWeights { indices: best_ids, weights: best_w, count: 3u32, used_triangle: true }
+    }
+
+    // Fallback (e.g. outside elevation hull or <3 non-coplanar vertices): inverse-angular-distance nearest-3
+    let use_n: u64 = if k_cnt >= 3u64 { 3u64 } else { k_cnt }
+    let w_raw: [f64; 3] = [0.0, 0.0, 0.0]
+    let w_sum: f64 = 0.0
+    for i in 0u64..use_n {
+        let ang = pe_math.libm_acos(pe_math.f64_clamp(top_dot[i], -1.0, 1.0))
+        let w = 1.0 / pe_math.f64_max(ang * ang, 1.0e-8)
+        w_raw[i] = w
+        w_sum = w_sum + w
+    }
+    let out_ids: [u32; 3] = [
+        top_idx[0u64],
+        if use_n >= 2u64 { top_idx[1u64] } else { top_idx[0u64] },
+        if use_n >= 3u64 { top_idx[2u64] } else { top_idx[0u64] },
+    ]
+    let out_w: [f32; 3] = [
+        (w_raw[0u64] / w_sum).to_f32(),
+        if use_n >= 2u64 { (w_raw[1u64] / w_sum).to_f32() } else { 0.0f32 },
+        if use_n >= 3u64 { (w_raw[2u64] / w_sum).to_f32() } else { 0.0f32 },
+    ]
+    SofaInterpWeights { indices: out_ids, weights: out_w, count: use_n.to_u32(), used_triangle: false }
+}
+
+/// Interpolates ITD-aligned minimum-phase HRIRs into preallocated `out_ir_l`, `out_ir_r` slices
+/// and returns `(delay_left_samples, delay_right_samples, weights)`. **Zero heap allocations.**
+@deterministic
+pub fn SofaHrtfDataset.interpolate_hrir_into(
+    ds: SofaHrtfDataset,
+    azim_deg: f32,
+    elev_deg: f32,
+    mut out_ir_l: [f32],
+    mut out_ir_r: [f32],
+) -> (f32, f32, SofaInterpWeights) {
+    let iw = ds.interpolate_weights(azim_deg, elev_deg)
+    let n = ds.ir_length
+    let lim = if out_ir_l.len() < n { out_ir_l.len() } else { n }
+    let cnt = iw.count.to_u64()
+    if cnt == 0u64 {
+        for k in 0u64..lim { out_ir_l[k] = 0.0f32; out_ir_r[k] = 0.0f32 }
+        return (0.0f32, 0.0f32, iw)
+    }
+
+    let i0 = iw.indices[0u64].to_u64()
+    let w0 = iw.weights[0u64]
+    let b0 = i0 * n
+    if cnt == 1u64 {
+        for k in 0u64..lim {
+            out_ir_l[k] = ds.min_phase_left[b0 + k] * w0
+            out_ir_r[k] = ds.min_phase_right[b0 + k] * w0
+        }
+        return (ds.delay_left[i0], ds.delay_right[i0], iw)
+    }
+
+    let i1 = iw.indices[1u64].to_u64()
+    let w1 = iw.weights[1u64]
+    let b1 = i1 * n
+    if cnt == 2u64 {
+        for k in 0u64..lim {
+            out_ir_l[k] = ds.min_phase_left[b0 + k] * w0 + ds.min_phase_left[b1 + k] * w1
+            out_ir_r[k] = ds.min_phase_right[b0 + k] * w0 + ds.min_phase_right[b1 + k] * w1
+        }
+        let dl = ds.delay_left[i0] * w0 + ds.delay_left[i1] * w1
+        let dr = ds.delay_right[i0] * w0 + ds.delay_right[i1] * w1
+        return (dl, dr, iw)
+    }
+
+    let i2 = iw.indices[2u64].to_u64()
+    let w2 = iw.weights[2u64]
+    let b2 = i2 * n
+    for k in 0u64..lim {
+        out_ir_l[k] = ds.min_phase_left[b0 + k] * w0
+            + ds.min_phase_left[b1 + k] * w1
+            + ds.min_phase_left[b2 + k] * w2
+        out_ir_r[k] = ds.min_phase_right[b0 + k] * w0
+            + ds.min_phase_right[b1 + k] * w1
+            + ds.min_phase_right[b2 + k] * w2
+    }
+    let dl = ds.delay_left[i0] * w0 + ds.delay_left[i1] * w1 + ds.delay_left[i2] * w2
+    let dr = ds.delay_right[i0] * w0 + ds.delay_right[i1] * w1 + ds.delay_right[i2] * w2
+    (dl, dr, iw)
+}
+
+// ============================================================================
+// Minimum-Phase + Fractional-ITD Stereo Convolution Kernel (`SofaHrtfConvolver`)
+// ============================================================================
+
+/// Zero-allocation real-time stereo binaural convolver using ITD-aligned minimum-phase FIR
+/// filtering + 4-point cubic fractional-delay lines + click-free direction crossfading.
+pub struct SofaHrtfConvolver {
+    pub ir_len: u64
+    pub ir_l: Vec<f32>
+    pub ir_r: Vec<f32>
+    pub prev_ir_l: Vec<f32>
+    pub prev_ir_r: Vec<f32>
+    pub mono_hist: Vec<f32>
+    pub hist_pos: u64
+    pub delay_buf_l: Vec<f32>
+    pub delay_buf_r: Vec<f32>
+    pub delay_pos: u64
+    pub cur_delay_l: f32
+    pub cur_delay_r: f32
+    pub target_delay_l: f32
+    pub target_delay_r: f32
+    pub cur_dist_gain: f32
+    pub target_dist_gain: f32
+    pub xfade_rem: u32
+    pub xfade_len: u32
+    pub initialized: bool
+    pub last_azim_deg: f32
+    pub last_elev_deg: f32
+    pub last_dist_m: f32
+    /// Optional CoW-bound SOFA HRTF dataset enabling direct `pe_plugin.HrtfSpatializer` dispatch
+    /// from `sound.Mixer.mix_with_extensions` (default `.None` -> strictly O(1) dormant!).
+    pub dataset: Option<std.Cow<SofaHrtfDataset>> = .None
+}
+
+@deterministic
+pub fn SofaHrtfConvolver.new(ir_len: u64) -> SofaHrtfConvolver {
+    let n = if ir_len < SOFA_MIN_IR_LEN { SOFA_MIN_IR_LEN } else if ir_len > SOFA_MAX_IR_LEN { SOFA_MAX_IR_LEN } else { ir_len }
+    SofaHrtfConvolver {
+        ir_len: n,
+        ir_l: Vec.filled<f32>(n, 0.0f32),
+        ir_r: Vec.filled<f32>(n, 0.0f32),
+        prev_ir_l: Vec.filled<f32>(n, 0.0f32),
+        prev_ir_r: Vec.filled<f32>(n, 0.0f32),
+        mono_hist: Vec.filled<f32>(n, 0.0f32),
+        hist_pos: 0u64,
+        delay_buf_l: Vec.filled<f32>(SOFA_DELAY_RING_CAP, 0.0f32),
+        delay_buf_r: Vec.filled<f32>(SOFA_DELAY_RING_CAP, 0.0f32),
+        delay_pos: 0u64,
+        cur_delay_l: 0.0f32,
+        cur_delay_r: 0.0f32,
+        target_delay_l: 0.0f32,
+        target_delay_r: 0.0f32,
+        cur_dist_gain: 1.0f32,
+        target_dist_gain: 1.0f32,
+        xfade_rem: 0u32,
+        xfade_len: 32u32,
+        initialized: false,
+        last_azim_deg: 0.0f32,
+        last_elev_deg: 0.0f32,
+        last_dist_m: 1.0f32,
+        dataset: .None,
+    }
+}
+
+/// Creates a `SofaHrtfConvolver` pre-bound to `ds` for direct `pe_plugin.HrtfSpatializer` use.
+@deterministic
+pub fn SofaHrtfConvolver.with_dataset(move ds: SofaHrtfDataset) -> SofaHrtfConvolver {
+    let conv = SofaHrtfConvolver.new(ds.ir_length)
+    conv.dataset = .Some(std.Cow.new(move ds))
+    conv
+}
+
+/// Creates a `SofaHrtfConvolver` sharing an existing CoW `SofaHrtfDataset` (zero deep copy!).
+@deterministic
+pub fn SofaHrtfConvolver.with_shared_dataset(ds: std.Cow<SofaHrtfDataset>) -> SofaHrtfConvolver {
+    let ir_len = ds.view().ir_length
+    let conv = SofaHrtfConvolver.new(ir_len)
+    conv.dataset = .Some(ds.clone())
+    conv
+}
+
+/// Binds a `SofaHrtfDataset` onto this convolver, activating `pe_plugin.HrtfSpatializer`.
+@deterministic
+pub fn SofaHrtfConvolver.attach_dataset(mut c: SofaHrtfConvolver, move ds: SofaHrtfDataset) {
+    c.dataset = .Some(std.Cow.new(move ds))
+    c.initialized = false
+}
+
+/// Unbinds any attached `SofaHrtfDataset`, returning `HrtfSpatializer.is_active` to `false` (O(1)).
+@deterministic
+pub fn SofaHrtfConvolver.detach_dataset(mut c: SofaHrtfConvolver) {
+    c.dataset = .None
+    c.initialized = false
+}
+
+@deterministic
+pub fn SofaHrtfConvolver.reset(mut c: SofaHrtfConvolver) {
+    for i in 0u64..c.mono_hist.len() { c.mono_hist[i] = 0.0f32 }
+    for i in 0u64..SOFA_DELAY_RING_CAP {
+        c.delay_buf_l[i] = 0.0f32
+        c.delay_buf_r[i] = 0.0f32
+    }
+    c.hist_pos = 0u64
+    c.delay_pos = 0u64
+    c.xfade_rem = 0u32
+    c.initialized = false
+}
+
+/// Updates interpolated minimum-phase HRIRs & ITD fractional delays for `(azim_deg, elev_deg, dist_m)`.
+/// Strictly **0 heap allocations** when `ds.ir_length == c.ir_len`.
+@deterministic
+pub fn SofaHrtfConvolver.set_direction(
+    mut c: SofaHrtfConvolver,
+    ds: SofaHrtfDataset,
+    azim_deg: f32,
+    elev_deg: f32,
+    dist_m: f32,
+) {
+    let n = c.ir_len
+    if c.initialized {
+        for i in 0u64..n {
+            c.prev_ir_l[i] = c.ir_l[i]
+            c.prev_ir_r[i] = c.ir_r[i]
+        }
+    }
+    let (dl, dr, _) = ds.interpolate_hrir_into(
+        azim_deg,
+        elev_deg,
+        mut c.ir_l.items.slice_mut(0u64, n),
+        mut c.ir_r.items.slice_mut(0u64, n),
+    )
+    if ds.ir_length < n {
+        for i in ds.ir_length..n {
+            c.ir_l[i] = 0.0f32
+            c.ir_r[i] = 0.0f32
+        }
+    }
+    let excess_l = pe_math.f32_clamp(dl - ds.global_min_delay, 0.0f32, 240.0f32)
+    let excess_r = pe_math.f32_clamp(dr - ds.global_min_delay, 0.0f32, 240.0f32)
+    let d_eff = pe_math.f32_max(dist_m, SOFA_REF_DISTANCE_M)
+    let d_gain = SOFA_REF_DISTANCE_M / d_eff
+
+    c.target_delay_l = excess_l
+    c.target_delay_r = excess_r
+    c.target_dist_gain = d_gain
+    c.last_azim_deg = azim_deg
+    c.last_elev_deg = elev_deg
+    c.last_dist_m = dist_m
+
+    if !c.initialized {
+        c.cur_delay_l = excess_l
+        c.cur_delay_r = excess_r
+        c.cur_dist_gain = d_gain
+        c.xfade_rem = 0u32
+        c.initialized = true
+    } else {
+        c.xfade_rem = c.xfade_len
+    }
+}
+
+/// 4-point cubic Catmull-Rom fractional delay read from a 256-sample circular ring buffer.
+@deterministic @inline
+priv fn read_cubic_delay(buf: [f32], write_pos: u64, delay_samples: f32) -> f32 {
+    let d = pe_math.f32_clamp(delay_samples, 0.0f32, 248.0f32)
+    let di = std.f32.floor(d).to_u64()
+    let frac = d - di.to_f32()
+    if frac <= 1.0e-6f32 {
+        return buf[(write_pos + SOFA_DELAY_RING_CAP - di) & SOFA_DELAY_RING_MASK]
+    }
+    let idx0 = (write_pos + SOFA_DELAY_RING_CAP - di) & SOFA_DELAY_RING_MASK
+    let idx_m1 = (idx0 + 1u64) & SOFA_DELAY_RING_MASK
+    let idx_p1 = (idx0 + SOFA_DELAY_RING_CAP - 1u64) & SOFA_DELAY_RING_MASK
+    let idx_p2 = (idx0 + SOFA_DELAY_RING_CAP - 2u64) & SOFA_DELAY_RING_MASK
+    let ym1 = buf[idx_m1]
+    let y0 = buf[idx0]
+    let y1 = buf[idx_p1]
+    let y2 = buf[idx_p2]
+    let c0 = y0
+    let c1 = 0.5f32 * (y1 - ym1)
+    let c2 = ym1 - 2.5f32 * y0 + 2.0f32 * y1 - 0.5f32 * y2
+    let c3 = 0.5f32 * (y2 - ym1) + 1.5f32 * (y0 - y1)
+    ((c3 * frac + c2) * frac + c1) * frac + c0
+}
+
+/// Processes one mono input sample through the minimum-phase FIR + fractional ITD stereo kernel.
+/// Strictly **0 heap allocations**.
+@deterministic
+pub fn SofaHrtfConvolver.process_sample(mut c: SofaHrtfConvolver, mono: f32) -> [f32; 2] {
+    let n = c.ir_len
+    let wp = c.hist_pos
+    c.mono_hist[wp] = mono
+
+    // Minimum-phase FIR convolution (split into 2 linear loops to avoid modulo inside inner loop!)
+    let yl: f32 = 0.0f32
+    let yr: f32 = 0.0f32
+    let first_len = wp + 1u64
+    for k in 0u64..first_len {
+        let s = c.mono_hist[wp - k]
+        yl = yl + s * c.ir_l[k]
+        yr = yr + s * c.ir_r[k]
+    }
+    let rem = n - first_len
+    for j in 0u64..rem {
+        let k = first_len + j
+        let s = c.mono_hist[n - 1u64 - j]
+        yl = yl + s * c.ir_l[k]
+        yr = yr + s * c.ir_r[k]
+    }
+
+    if c.xfade_rem > 0u32 {
+        let pyl: f32 = 0.0f32
+        let pyr: f32 = 0.0f32
+        for k in 0u64..first_len {
+            let s = c.mono_hist[wp - k]
+            pyl = pyl + s * c.prev_ir_l[k]
+            pyr = pyr + s * c.prev_ir_r[k]
+        }
+        for j in 0u64..rem {
+            let k = first_len + j
+            let s = c.mono_hist[n - 1u64 - j]
+            pyl = pyl + s * c.prev_ir_l[k]
+            pyr = pyr + s * c.prev_ir_r[k]
+        }
+        let t = (c.xfade_len - c.xfade_rem + 1u32).to_f32() / c.xfade_len.to_f32()
+        yl = pyl + (yl - pyl) * t
+        yr = pyr + (yr - pyr) * t
+        c.xfade_rem -= 1u32
+    }
+
+    c.hist_pos = if wp + 1u64 >= n { 0u64 } else { wp + 1u64 }
+
+    // Smooth per-sample ITD delay & distance-gain slewing
+    c.cur_delay_l = c.cur_delay_l + (c.target_delay_l - c.cur_delay_l) * 0.125f32
+    c.cur_delay_r = c.cur_delay_r + (c.target_delay_r - c.cur_delay_r) * 0.125f32
+    c.cur_dist_gain = c.cur_dist_gain + (c.target_dist_gain - c.cur_dist_gain) * 0.125f32
+
+    let dp = c.delay_pos
+    c.delay_buf_l[dp] = yl
+    c.delay_buf_r[dp] = yr
+    let out_l = read_cubic_delay(c.delay_buf_l.view_of(), dp, c.cur_delay_l) * c.cur_dist_gain
+    let out_r = read_cubic_delay(c.delay_buf_r.view_of(), dp, c.cur_delay_r) * c.cur_dist_gain
+    c.delay_pos = (dp + 1u64) & SOFA_DELAY_RING_MASK
+    [out_l, out_r]
+}
+
+/// Spatializes a mono PCM block for `(azim_deg, elev_deg, dist_m)` into `stereo_out`.
+/// Strictly **0 heap allocations**.
+@deterministic
+pub fn SofaHrtfConvolver.process_block(
+    mut c: SofaHrtfConvolver,
+    ds: SofaHrtfDataset,
+    azim_deg: f32,
+    elev_deg: f32,
+    dist_m: f32,
+    mono_in: [f32],
+    mut stereo_out: [[f32; 2]],
+) {
+    c.set_direction(ds, azim_deg, elev_deg, dist_m)
+    let frames = if mono_in.len() < stereo_out.len() { mono_in.len() } else { stereo_out.len() }
+    for i in 0u64..frames {
+        stereo_out[i] = c.process_sample(mono_in[i])
+    }
+}
+
+/// Wires `SofaHrtfConvolver` directly onto core `pe_plugin.HrtfSpatializer` so `sound.Mixer`
+/// spatializes placed 3D voices through loaded SOFA HRIR datasets with ZERO heap allocations!
+impl pe_plugin.HrtfSpatializer for SofaHrtfConvolver {
+    fn is_active(s: SofaHrtfConvolver) -> bool {
+        s.dataset is .Some(_)
+    }
+
+    fn render_spatial_voice(
+        mut s: SofaHrtfConvolver,
+        azimuth_deg: f32,
+        elevation_deg: f32,
+        distance_m: f32,
+        mono_in: [f32],
+        mut left_out: [f32],
+        mut right_out: [f32],
+    ) -> bool {
+        if s.dataset is .None { return false }
+        let frames = mono_in.len()
+        if left_out.len() < frames { frames = left_out.len() }
+        if right_out.len() < frames { frames = right_out.len() }
+        if frames == 0u64 { return true }
+        let need_update = !s.initialized
+            || std.f32.abs(azimuth_deg - s.last_azim_deg) > 1.0e-4f32
+            || std.f32.abs(elevation_deg - s.last_elev_deg) > 1.0e-4f32
+            || std.f32.abs(distance_m - s.last_dist_m) > 1.0e-4f32
+        if need_update {
+            if std.mem.replace(mut s.dataset, Option<std.Cow<SofaHrtfDataset>>.None) is .Some(ds_in) {
+                let ds_cow = move ds_in
+                let dsv: view SofaHrtfDataset = ds_cow.view()
+                s.set_direction(dsv, azimuth_deg, elevation_deg, distance_m)
+                s.dataset = .Some(move ds_cow)
+            }
+        }
+        for i in 0u64..frames {
+            let lr = s.process_sample(mono_in[i])
+            left_out[i] = lr[0u64]
+            right_out[i] = lr[1u64]
+        }
+        true
+    }
+}
+
+/// Builds a `SofaHrtfConvolver` bound to the active SOFA dataset on `AudioState`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn AudioState.create_sofa_convolver(s: AudioState) -> Option<SofaHrtfConvolver> {
+    let .Some(cow) = s.sofa_hrtf else { return .None }
+    let cat: view SofaHrtfCatalog = cow.view()
+    let .Some(active_id) = cat.active_id else { return .None }
+    let .Some(ds) = cat.datasets.get_view(active_id) else { return .None }
+    .Some(SofaHrtfConvolver.with_dataset(ds.clone_dataset()))
+}
+
+// ============================================================================
+// Opt-in CoW-Mounted Catalog (`AudioState.sofa_hrtf: Option<std.Cow<SofaHrtfCatalog>>`)
+// ============================================================================
+
+/// CoW-friendly named catalog of loaded custom SOFA HRTF datasets mounted on `AudioState`.
+/// Dormant (`None`) by default -> 0 bytes, 0 allocs, O(1) CPU.
+pub struct SofaHrtfCatalog {
+    pub datasets: pe_codec.SortedMap<SofaHrtfDataset>
+    pub active_id: Option<str>
+}
+
+@deterministic
+pub fn SofaHrtfCatalog.new() -> SofaHrtfCatalog {
+    SofaHrtfCatalog {
+        datasets: pe_codec.SortedMap.new<SofaHrtfDataset>(),
+        active_id: .None,
+    }
+}
+
+@deterministic
+pub fn SofaHrtfCatalog.clone_catalog(cat: SofaHrtfCatalog) -> SofaHrtfCatalog {
+    let ds = pe_codec.SortedMap.with_capacity<SofaHrtfDataset>(cat.datasets.len())
+    for i in 0u64..cat.datasets.len() {
+        if cat.datasets.key_at(i) is .Some(k) && cat.datasets.val_at_view(i) is .Some(v) {
+            let _ = ds.insert(k.to_owned(), v.clone_dataset())
+        }
+    }
+    SofaHrtfCatalog {
+        datasets: move ds,
+        active_id: match cat.active_id { .Some(a) => .Some(a.clone()), .None => .None },
+    }
+}
+
+/// Mounts a named SOFA HRTF dataset onto `AudioState` and selects it if none is active.
+@deterministic
+pub fn AudioState.mount_sofa_dataset(mut s: AudioState, id: str, move ds: SofaHrtfDataset) {
+    if s.sofa_hrtf is .None {
+        let cat = SofaHrtfCatalog.new()
+        let _ = cat.datasets.insert(id.clone(), move ds)
+        cat.active_id = .Some(id.clone())
+        s.sofa_hrtf = .Some(std.Cow.new(move cat))
+        return
+    }
+    if std.mem.replace(mut s.sofa_hrtf, Option<std.Cow<SofaHrtfCatalog>>.None) is .Some(cat_in) {
+        let cow = move cat_in
+        let own = cow.edit()
+        let _ = own[0u64].datasets.insert(id.clone(), move ds)
+        if own[0u64].active_id is .None { own[0u64].active_id = .Some(id.clone()) }
+        s.sofa_hrtf = .Some(move cow)
+    }
+}
+
+/// Selects the active SOFA HRTF dataset ID on `AudioState`. Returns `false` in O(1) if dormant or absent.
+@deterministic
+pub fn AudioState.set_active_sofa(mut s: AudioState, id: str) -> bool {
+    if s.sofa_hrtf is .None { return false }
+    let ok = false
+    if std.mem.replace(mut s.sofa_hrtf, Option<std.Cow<SofaHrtfCatalog>>.None) is .Some(cat_in) {
+        let cow = move cat_in
+        if cow.view().datasets.contains(id) {
+            let own = cow.edit()
+            own[0u64].active_id = .Some(id.clone())
+            ok = true
+        }
+        s.sofa_hrtf = .Some(move cow)
+    }
+    ok
+}
+
+/// Removes all mounted SOFA HRTF datasets and restores zero-cost dormant `.None` state.
+@deterministic
+pub fn AudioState.disable_sofa_hrtf(mut s: AudioState) {
+    s.sofa_hrtf = .None
+}
+
+/// Returns the number of mounted SOFA HRTF datasets (`0` in O(1) when dormant).
+@deterministic @inline
+pub fn AudioState.sofa_dataset_count(s: AudioState) -> u64 {
+    if s.sofa_hrtf is .Some(cow) { return cow.view().datasets.len() }
+    0u64
+}
+
+/// Lossless canonical binary encoder for `SofaHrtfCatalog` (used by `AudioState` `PEAU` `"SOFA"` trailer).
+@deterministic
+pub fn SofaHrtfCatalog.encode_bin(cat: view SofaHrtfCatalog, mut w: BinWriter) {
+    w.push_opt_str(match cat.active_id { .Some(a) => .Some(a.clone()), .None => .None })
+    w.push_u32_le(cat.datasets.len().to_u32())
+    for i in 0u64..cat.datasets.len() {
+        if cat.datasets.key_at(i) is .Some(k) && cat.datasets.val_at_view(i) is .Some(ds) {
+            w.push_str(k.to_owned())
+            let encoded = ds.encode_sof1()
+            w.push_u32_le(encoded.len().to_u32())
+            w.push_bytes(encoded.view_of())
+        }
+    }
+}
+
+/// Lossless canonical binary decoder for `SofaHrtfCatalog` (`"SOFA"` trailer in `PEAU` snapshots).
+@deterministic
+pub fn SofaHrtfCatalog.decode_bin(mut r: BinReader, bytes: [u8]) -> SofaHrtfCatalog fails { AudioError } {
+    let active_id = r.opt_str(bytes, 128u64)?
+    let count = r.u32_le(bytes)?.to_u64()
+    if count > 256u64 { fail audio_err("sofa_hrtf catalog count exceeds limit in snapshot") }
+    let datasets = pe_codec.SortedMap.with_capacity<SofaHrtfDataset>(count)
+    for _ in 0u64..count {
+        let key = r.string(bytes, 128u64)?
+        let blob_len = r.u32_le(bytes)?.to_u64()
+        if blob_len > 64u64 * 1024u64 * 1024u64 { fail audio_err("sofa_hrtf SOF1 blob exceeds limit in snapshot") }
+        let blob = r.take_slice(bytes, blob_len)?
+        let ds = SofaHrtfDataset.decode_sof1(blob) catch {
+            e => fail audio_err("sofa_hrtf snapshot decode failed: ${e.message}")
+        }
+        let _ = datasets.insert(move key, move ds)
+    }
+    SofaHrtfCatalog { datasets: move datasets, active_id: move active_id }
+}

@@ -1,0 +1,768 @@
+/// The bank of sustained sounds, and the schedule of cues and voices along a film.
+namespace pe_cinema
+
+pub const AUDIO_GUARD_SAMPLES: u64 = 512u64
+pub const AUDIO_QUANTUM_SAMPLES: u64 = 128u64
+pub const AUDIO_FRACTIONS: u32 = 65536u32
+pub const AUDIO_REACH: f64 = 10000.0
+pub const AUDIO_MATCH_BLOCK: u64 = 2048u64
+
+// ============================================================================
+// Sustained Audio Bank & Continuous Graph Schema (`world::audio::Bank`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SustainedParamSpec {
+    pub default_val: f32
+    pub min_val: f32
+    pub max_val: f32
+    pub smooth_ms: f32
+}
+
+pub struct SustainedGraphSpec {
+    pub continuous: bool
+    pub fade: f32
+    pub osc_hz: f32
+    pub is_noise: bool
+    pub noise_seed: u32
+    pub duration_sec: f32
+    pub gain: f32
+    pub bus: str
+}
+
+pub struct SustainedCueSpec {
+    pub graph: str
+    pub bus: str
+    pub gain: f32
+    pub hz: f32
+    pub duration_sec: f32
+}
+
+pub struct AmbientBedSpec {
+    pub preset: str
+    pub gain: f32
+    pub rise: f32
+    pub bus: str
+}
+
+pub struct SustainedBank {
+    pub parameters: pe_codec.SortedMap<SustainedParamSpec>
+    pub graphs: pe_codec.SortedMap<SustainedGraphSpec>
+    pub cues: pe_codec.SortedMap<SustainedCueSpec>
+    pub ambient: Vec<AmbientBedSpec>
+}
+
+pub fn SustainedBank.empty() -> SustainedBank {
+    SustainedBank {
+        parameters: pe_codec.SortedMap.new<SustainedParamSpec>()
+        graphs: pe_codec.SortedMap.new<SustainedGraphSpec>()
+        cues: pe_codec.SortedMap.new<SustainedCueSpec>()
+        ambient: Vec.new<AmbientBedSpec>()
+    }
+}
+
+priv fn parse_ambient_bed(av: std.json.Value) -> Option<AmbientBedSpec> fails { CinemaError } {
+    match av {
+        .Str { value } => {
+            if value.is_empty() || value == "none" { return .None }
+            let rise: f32 = if value == "crowd" { 1.6f32 } else { 0.38f32 }
+            .Some(AmbientBedSpec { preset: value.clone(), gain: 0.3f32, rise, bus: "ambience" })
+        }
+        .Object { .. } => {
+            let preset = jread_str(av, "preset", "wind", "audio.ambient")?
+            if preset.is_empty() || preset == "none" { return .None }
+            let gain = pe_math.f32_clamp(jread_f32(av, "gain", 0.3f32, "audio.ambient")?, 0.0f32, 2.0f32)
+            let def_rise: f32 = if preset == "crowd" { 1.6f32 } else { 0.38f32 }
+            let rise = pe_math.f32_clamp(jread_f32(av, "rise", def_rise, "audio.ambient")?, 0.0f32, 10.0f32)
+            let bus = jread_str(av, "bus", "ambience", "audio.ambient")?
+            .Some(AmbientBedSpec { preset, gain, rise, bus })
+        }
+        _ => .None
+    }
+}
+
+pub fn SustainedBank.from_json(v: std.json.Value) -> SustainedBank fails { CinemaError } {
+    let bank = SustainedBank.empty()
+    if !v.is_object() { return bank }
+    if jget(v, "parameters") is .Some(.Object { keys, values }) {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let p = values[i]
+            let spec = SustainedParamSpec {
+                default_val: jread_f32(p, "default", 0.0f32, "audio.parameters")?
+                min_val: jread_f32(p, "min", 0.0f32, "audio.parameters")?
+                max_val: jread_f32(p, "max", 1.0f32, "audio.parameters")?
+                smooth_ms: jread_f32(p, "smoothMs", 0.0f32, "audio.parameters")?
+            }
+            let _ = bank.parameters.insert(keys[i].clone(), spec)
+        }
+    }
+    if jget(v, "graphs") is .Some(.Object { keys, values }) {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let g = values[i]
+            let cont = jread_bool(g, "continuous", false, "audio.graphs")?
+            let fade = jread_f32(g, "fade", 0.0f32, "audio.graphs")?
+            let bus = jread_str(g, "bus", "sfx", "audio.graphs")?
+            let duration_sec = jread_f32(g, "duration", 0.12f32, "audio.graphs")?
+            let has_top_gain = jhas(g, "gain") && !(jget(g, "gain") is .Some(.Null))
+            let gain: f32 = if has_top_gain { jread_f32(g, "gain", 0.5f32, "audio.graphs")? } else { 0.5f32 }
+            let osc_hz: f32 = 220.0f32
+            let is_noise = false
+            let noise_seed: u32 = 1u32
+            if jget(g, "nodes") is .Some(.List { items }) {
+                for ni in 0u64..items.len() {
+                    let nd = items[ni]
+                    let ntype = jread_str(nd, "type", "", "audio.graphs.nodes")?
+                    if ntype == "oscillator" {
+                        osc_hz = jread_f32(nd, "hz", 220.0f32, "audio.graphs.nodes")?
+                    } else if ntype == "noise" {
+                        is_noise = true
+                        noise_seed = jread_u32(nd, "seed", 1u32, "audio.graphs.nodes")?
+                    } else if ntype == "gain" {
+                        let ng = jread_f32(nd, "gain", 1.0f32, "audio.graphs.nodes")?
+                        gain = if has_top_gain { gain * ng } else { ng }
+                    }
+                }
+            }
+            let _ = bank.graphs.insert(keys[i].clone(), SustainedGraphSpec {
+                continuous: cont, fade, osc_hz, is_noise, noise_seed, duration_sec, gain, bus
+            })
+        }
+    }
+    if jget(v, "cues") is .Some(.Object { keys, values }) {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let c = values[i]
+            let graph = jread_str(c, "graph", "", "audio.cues")?
+            let bus = jread_str(c, "bus", "sfx", "audio.cues")?
+            let gain = jread_f32(c, "gain", 0.5f32, "audio.cues")?
+            let hz = jread_f32(c, "hz", 440.0f32, "audio.cues")?
+            let dur = jread_f32(c, "duration", 0.08f32, "audio.cues")?
+            let _ = bank.cues.insert(keys[i].clone(), SustainedCueSpec {
+                graph, bus, gain, hz, duration_sec: dur
+            })
+        }
+    }
+    if jget(v, "ambient") is .Some(amb) {
+        match amb {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if parse_ambient_bed(items[i])? is .Some(bed) {
+                        bank.ambient.push(move bed)
+                    }
+                }
+            }
+            _ => {
+                if parse_ambient_bed(amb)? is .Some(bed) {
+                    bank.ambient.push(move bed)
+                }
+            }
+        }
+    }
+    bank
+}
+
+pub fn SustainedBank.is_continuous(bank: SustainedBank, cue: str) -> bool {
+    if bank.graphs.get_view(cue) is .Some(g) {
+        if g.continuous { return true }
+    }
+    if bank.cues.get_view(cue) is .Some(c) {
+        if !c.graph.is_empty() {
+            if bank.graphs.get_view(c.graph) is .Some(g) {
+                return g.continuous
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Sample-Backed Sound Cursor Retiming (`plugins/cinema/src/sound.rs`)
+// ============================================================================
+
+pub struct ShotWindow {
+    pub shot_index: u64
+    pub left: u32
+    pub right: u32
+}
+
+priv struct SoundCursorRow {
+    tick: u32
+    generation: u64
+    revision: u64
+    cue: str
+    rate: f64
+    source_sample: f64
+    length_samples: f64
+    snapshot: std.json.Value
+}
+
+priv struct SoundSpan {
+    row: SoundCursorRow
+    until: f64
+}
+
+priv fn SoundSpan.source_at(sp: SoundSpan, at_tick: f64) -> Option<f64> {
+    if at_tick < sp.row.tick.to_f64() || at_tick >= sp.until { return .None }
+    let elapsed_ticks = at_tick - sp.row.tick.to_f64()
+    let pos = sp.row.source_sample + elapsed_ticks * (AUDIO_RATE.to_f64() / CINEMA_HZ.to_f64()) * sp.row.rate
+    if sp.row.length_samples > 0.0 && pos >= sp.row.length_samples { return .None }
+    .Some(pos)
+}
+
+/// Exact port of `plugins/cinema/src/sound.rs::schedule`.
+pub fn sound_schedule(
+    seq: Sequence,
+    windows: [ShotWindow],
+    events: [TakeEvent],
+    mut output: Vec<std.json.Value>,
+) fails { CinemaError } {
+    let rows = Vec.new<SoundCursorRow>()
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        let parsed = parse_json_str(ev.data_json) catch { _ => continue }
+        if jget(parsed, "cursor") is .Some(cur) {
+            if !cur.is_object() { continue }
+            let gen = jread_u64(cur, "generation", 0u64, "cursor")?
+            let rev = jread_u64(cur, "revision", 0u64, "cursor")?
+            let cue = jread_str(cur, "cue", jread_str(parsed, "cue", "", "cursor")?, "cursor")?
+            let rate = jread_f64(cur, "rate", 1.0, "cursor")?
+            let src_s = jread_f64(cur, "sourceSample", 0.0, "cursor")? + jread_f64(cur, "sourceFraction", 0.0, "cursor")?
+            let len_s = jread_f64(cur, "lengthSamples", 0.0, "cursor")?
+            rows.push(SoundCursorRow {
+                tick: ev.tick, generation: gen, revision: rev, cue, rate,
+                source_sample: src_s, length_samples: len_s, snapshot: move cur
+            })
+        }
+    }
+    if rows.is_empty() { return }
+    let tick_samples = AUDIO_RATE.to_f64() / CINEMA_HZ.to_f64()
+    // Build spans per generation (each revision ends when the next revision on the same generation begins or stops)
+    let spans = Vec.with_capacity<SoundSpan>(rows.len())
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let stopped = jread_bool(r.snapshot, "stopped", false, "cursor")?
+        if stopped || r.rate <= 0.0 { continue }
+        let until = f64_inf()
+        if r.length_samples > 0.0 {
+            let rem = pe_math.f64_max(r.length_samples - r.source_sample, 0.0)
+            until = r.tick.to_f64() + rem / (tick_samples * r.rate)
+        }
+        for j in (i + 1u64)..rows.len() {
+            if rows[j].generation == r.generation {
+                until = pe_math.f64_min(until, rows[j].tick.to_f64())
+                break
+            }
+        }
+        if until > r.tick.to_f64() {
+            spans.push(SoundSpan {
+                row: SoundCursorRow {
+                    tick: r.tick, generation: r.generation, revision: r.revision,
+                    cue: r.cue.clone(), rate: r.rate, source_sample: r.source_sample,
+                    length_samples: r.length_samples, snapshot: jclone(r.snapshot)
+                }
+                until
+            })
+        }
+    }
+    if spans.is_empty() { return }
+    for wi in 0u64..windows.len() {
+        let win = windows[wi]
+        let shot = seq.shots[win.shot_index]
+        if shot.mute_events { continue }
+        let from = shot.time(seq, win.left.to_f64())
+        let to = shot.time(seq, win.right.to_f64())
+        let frame_step = seq.ticks(1.0) * tick_samples
+        for si in 0u64..spans.len() {
+            let sp = spans[si]
+            let at = pe_math.f64_max(from, sp.row.tick.to_f64())
+            if at >= to { continue }
+            let .Some(source) = sp.source_at(at) else { continue }
+            let sample = if at == from {
+                seq.sample(win.left)
+            } else {
+                std.f64.floor(shot.event_time(seq, at) * tick_samples + 1e-7).to_u64()
+            }
+            let until_s = if sp.until >= to {
+                seq.sample(win.right)
+            } else {
+                std.f64.floor(shot.event_time(seq, sp.until) * tick_samples + 1e-7).to_u64()
+            }
+            if sample >= until_s { continue }
+            let cur = jclone(sp.row.snapshot)
+            let whole = std.f64.floor(source)
+            let fraction = source - whole
+            jset(mut cur, "sourceSample", ju32(whole.to_u32()))
+            jset(mut cur, "sourceFraction", jf64(fraction))
+            jset(mut cur, "sampleRemainder", ju32(std.f64.floor(fraction * AUDIO_FRACTIONS.to_f64()).to_u32()))
+            let pkt = JObj.new()
+            pkt.put("id", jstr("sound-${win.left}-${sp.row.generation}-${sp.row.revision}"))
+            pkt.put("cue", jstr(sp.row.cue))
+            pkt.put("sample", ju64(sample))
+            pkt.put("untilSample", ju64(until_s))
+            pkt.put("tick", ju32(sp.row.tick))
+            pkt.put("takeTick", jf64(at))
+            pkt.put("shot", jstr(shot.id))
+            pkt.put("sourceRateFactor", jf64(sp.row.rate))
+            if shot.tracks.contains("speed") {
+                let prev = sample
+                let rates = Vec.new<std.json.Value>()
+                while prev < until_s {
+                    let next_raw = prev + AUDIO_QUANTUM_SAMPLES - ((prev + AUDIO_GUARD_SAMPLES) % AUDIO_QUANTUM_SAMPLES)
+                    let next = if next_raw < until_s { next_raw } else { until_s }
+                    let t_prev = shot.time(seq, pe_math.f64_clamp(prev.to_f64() / frame_step, win.left.to_f64(), win.right.to_f64()))
+                    let t_next = shot.time(seq, pe_math.f64_clamp(next.to_f64() / frame_step, win.left.to_f64(), win.right.to_f64()))
+                    let speed = (t_next - t_prev) * tick_samples / (next - prev).to_f64()
+                    let pitch = pe_math.f64_max(sp.row.rate * speed, F64_EPSILON)
+                    if prev == sample {
+                        jset(mut cur, "rate", jf64(pitch))
+                    } else {
+                        rates.push(jf64(pitch))
+                    }
+                    prev = next
+                }
+                pkt.put("rates", jlist(move rates))
+            } else {
+                jset(mut cur, "rate", jf64(sp.row.rate * shot.speed))
+            }
+            pkt.put("cursor", move cur)
+            output.push(pkt.build())
+        }
+    }
+}
+
+// ============================================================================
+// Sustained Continuous Voice Carry-In (`plugins/cinema/src/sustained.rs`)
+// ============================================================================
+
+pub fn sustained_owns(bank: SustainedBank, data: std.json.Value) -> bool {
+    if jhas(data, "cursor") { return false }
+    if jget(data, "stop") is .Some(.Str { .. }) { return true }
+    if jget(data, "move") is .Some(.Str { .. }) { return true }
+    if jget(data, "parameter") is .Some(.Str { .. }) { return true }
+    if jget(data, "cue") is .Some(.Str { value }) {
+        return bank.is_continuous(value)
+    }
+    false
+}
+
+priv struct SustainedRow {
+    at: u64
+    tick: u32
+    id: str
+    data: std.json.Value
+}
+
+priv struct SustainedVoice {
+    start_at: u64
+    start_tick: u32
+    start_id: str
+    start_data: std.json.Value
+    origin: Option<pe_math.DVec3>
+    velocity: pe_math.DVec3
+    moved: u64
+}
+
+priv fn SustainedVoice.place(v: SustainedVoice, at: u64) -> Option<pe_math.DVec3> {
+    let seconds = if at >= v.moved { (at - v.moved).to_f64() / 48000.0 } else { 0.0 }
+    match v.origin {
+        .Some(p) => {
+            let reach = pe_math.DVec3.splat(AUDIO_REACH)
+            .Some(dvec3_clamp(p.add(v.velocity.scale(seconds)), reach.neg(), reach))
+        }
+        .None => .None
+    }
+}
+
+priv struct SustainedPlaying {
+    voices: pe_codec.SortedMap<SustainedVoice>
+    params: pe_codec.SortedMap<SustainedRamp>
+}
+
+fn SustainedPlaying.new() -> SustainedPlaying {
+    SustainedPlaying {
+        voices: pe_codec.SortedMap.new<SustainedVoice>()
+        params: pe_codec.SortedMap.new<SustainedRamp>()
+    }
+}
+
+priv fn jread_opt_dvec3(obj: std.json.Value, key: str) -> Option<pe_math.DVec3> fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return .None }
+    if v.is_null() { return .None }
+    let arr = jread_vec3_f64(obj, key, [0.0, 0.0, 0.0], "sustained")?
+    .Some(pe_math.DVec3.from_array(arr))
+}
+
+priv fn SustainedPlaying.apply(mut st: SustainedPlaying, bank: SustainedBank, row: SustainedRow) fails { CinemaError } {
+    let e = row.data
+    let at = row.at
+    if jget(e, "stop") is .Some(.Str { value: id }) {
+        let _ = st.voices.remove(id)
+    } else if jget(e, "parameter") is .Some(.Str { value: id }) {
+        let .Some(spec) = bank.parameters.get_view(id) else {
+            fail cin_err("unknown film graph parameter")
+        }
+        let initial = match st.params.get_view(id) {
+            .Some(p) => p.level(at)
+            .None => spec.default_val
+        }
+        let val_opt: Option<f64> = match jget(e, "value") { .Some(v) => v.as_f64(), .None => .None }
+        let .Some(val_f64) = val_opt else { fail cin_err("missing parameter value") }
+        let length = std.f64.round(spec.smooth_ms.to_f64() * 48.0).to_u64()
+        let _ = st.params.insert(id.clone(), SustainedRamp {
+            initial, value: val_f64.to_f32(), at, length
+        })
+    } else {
+        let origin = jread_opt_dvec3(e, "at")?
+        let velocity = match jread_opt_dvec3(e, "velocity")? { .Some(v) => v, .None => pe_math.DVec3.zero() }
+        if jget(e, "move") is .Some(.Str { value: id }) {
+            if st.voices.remove(id) is .Some(s) {
+                if s.origin is .Some(_) {
+                    let next_origin: Option<pe_math.DVec3> = match origin { .Some(o) => .Some(o), .None => s.place(at) }
+                    s.origin = next_origin
+                    s.velocity = velocity
+                    s.moved = at
+                }
+                let _ = st.voices.insert(id.clone(), move s)
+            }
+        } else {
+            let vid = match jget(e, "instance") {
+                .Some(.Str { value }) => value.clone()
+                _ => jread_str(e, "cue", "", "sustained")?
+            }
+            if vid.is_empty() { fail cin_err("missing cue in sustained event") }
+            let _ = st.voices.insert(vid, SustainedVoice {
+                start_at: row.at, start_tick: row.tick, start_id: row.id.clone(),
+                start_data: jclone(e), origin, velocity, moved: at
+            })
+        }
+    }
+}
+
+priv fn SustainedPlaying.rejoin(
+    next: SustainedPlaying,
+    old: SustainedPlaying,
+    bank: SustainedBank,
+    from: u64,
+    sample: u64,
+    mut out: Vec<std.json.Value>,
+) {
+    for i in 0u64..old.voices.len() {
+        if old.voices.key_at(i) is .Some(id) {
+            if !next.voices.contains(id) {
+                let o = JObj.new()
+                o.put("sample", ju64(sample))
+                o.put("id", jstr("exit-${sample}-${id}"))
+                o.put("stop", jstr(id.to_owned()))
+                out.push(o.build())
+            }
+        }
+    }
+    for i in 0u64..old.params.len() {
+        if old.params.key_at(i) is .Some(id) && old.params.val_at_view(i) is .Some(op) {
+            if !next.params.contains(id) {
+                let def_val = match bank.parameters.get_view(id) { .Some(sp) => sp.default_val.to_f64(), .None => 0.0 }
+                let o = JObj.new()
+                o.put("sample", ju64(sample))
+                o.put("id", jstr("default-${sample}-${id}"))
+                o.put("parameter", jstr(id.to_owned()))
+                o.put("value", jf64(def_val))
+                o.put("sourceElapsed", ju64(op.length))
+                out.push(o.build())
+            }
+        }
+    }
+    for i in 0u64..next.params.len() {
+        if next.params.key_at(i) is .Some(id) && next.params.val_at_view(i) is .Some(param) {
+            let elapsed = if from >= param.at { from - param.at } else { 0u64 }
+            if elapsed < param.length {
+                let go = JObj.new()
+                go.put("sample", ju64(sample))
+                go.put("id", jstr("glide-${sample}-${id}"))
+                go.put("parameter", jstr(id.to_owned()))
+                go.put("value", jf64(param.level(from).to_f64()))
+                go.put("sourceElapsed", ju64(param.length))
+                out.push(go.build())
+            }
+            let to = JObj.new()
+            to.put("sample", ju64(sample))
+            to.put("id", jstr("target-${sample}-${id}"))
+            to.put("parameter", jstr(id.to_owned()))
+            to.put("value", jf64(param.value.to_f64()))
+            to.put("sourceElapsed", ju64(elapsed))
+            out.push(to.build())
+        }
+    }
+    // Sort active voices by start_at to maintain source admission order
+    let vn = next.voices.len()
+    let order = Vec.with_capacity<u64>(vn)
+    let ats = Vec.with_capacity<u64>(vn)
+    for i in 0u64..vn {
+        order.push(i)
+        let sat = match next.voices.val_at_view(i) { .Some(v) => v.start_at, .None => 0u64 }
+        ats.push(sat)
+    }
+    let si: u64 = 1u64
+    while si < vn {
+        let j = si
+        while j > 0u64 && ats[j - 1u64] > ats[j] {
+            order.swap(j - 1u64, j)
+            ats.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        si += 1u64
+    }
+    for oi in 0u64..vn {
+        let idx = order[oi]
+        if next.voices.key_at(idx) is .Some(id) && next.voices.val_at_view(idx) is .Some(voice) {
+            let pkt = jclone(voice.start_data)
+            let _ = jremove(mut pkt, "offsetSamples")
+            jset(mut pkt, "sample", ju64(sample))
+            jset(mut pkt, "tick", ju32(voice.start_tick))
+            let elapsed = if from >= voice.start_at { from - voice.start_at } else { 0u64 }
+            jset(mut pkt, "sourceElapsed", ju64(elapsed))
+            jset(mut pkt, "instance", jstr(id.to_owned()))
+            jset(mut pkt, "id", jstr("join-${sample}-${voice.start_id}"))
+            let place_opt = SustainedVoice {
+                start_at: voice.start_at, start_tick: voice.start_tick, start_id: "",
+                start_data: jnull(), origin: voice.origin, velocity: voice.velocity, moved: voice.moved
+            }.place(from)
+            if place_opt is .Some(at_pos) {
+                jset(mut pkt, "at", jvec3_f64(at_pos.to_array()))
+                jset(mut pkt, "velocity", jvec3_f64(voice.velocity.to_array()))
+            }
+            out.push(move pkt)
+        }
+    }
+}
+
+/// Exact port of `plugins/cinema/src/sustained.rs::schedule`.
+pub fn sustained_schedule(
+    seq: Sequence,
+    windows: [ShotWindow],
+    bank: SustainedBank,
+    events: [TakeEvent],
+    mut out: Vec<std.json.Value>,
+) fails { CinemaError } {
+    let rows = Vec.new<SustainedRow>()
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        let data = parse_json_str(ev.data_json) catch { _ => continue }
+        if !sustained_owns(bank, data) { continue }
+        let delta = jread_u32(data, "offsetSamples", 0u32, "sustained")?
+        if delta >= AUDIO_TICK_SAMPLES { fail cin_err("event offsetSamples outside one tick") }
+        let at = ev.tick.to_u64() * AUDIO_TICK_SAMPLES.to_u64() + delta.to_u64()
+        rows.push(SustainedRow { at, tick: ev.tick, id: ev.id.clone(), data: move data })
+    }
+    if rows.is_empty() { return }
+    // Stable sort rows by `at`
+    let rn = rows.len()
+    let si: u64 = 1u64
+    while si < rn {
+        let j = si
+        while j > 0u64 && rows[j - 1u64].at > rows[j].at {
+            rows.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        si += 1u64
+    }
+    let state = SustainedPlaying.new()
+    let prev_to: Option<u64> = .None
+    for wi in 0u64..windows.len() {
+        let win = windows[wi]
+        let shot = seq.shots[win.shot_index]
+        let sample = seq.sample(win.left)
+        if shot.mute_events {
+            let clear = SustainedPlaying.new()
+            clear.rejoin(state, bank, 0u64, sample, mut out)
+            state = move clear
+            prev_to = .None
+            continue
+        }
+        let from_f = shot.time(seq, win.left.to_f64()) * AUDIO_TICK_SAMPLES.to_f64() - 1e-7
+        let to_f = shot.time(seq, win.right.to_f64()) * AUDIO_TICK_SAMPLES.to_f64() - 1e-7
+        let from = if from_f <= 0.0 { 0u64 } else { std.f64.ceil(from_f).to_u64() }
+        let to = if to_f <= 0.0 { 0u64 } else { std.f64.ceil(to_f).to_u64() }
+        let first: u64 = 0u64
+        while first < rn && rows[first].at < from { first += 1u64 }
+        let contiguous = match prev_to { .Some(pt) => pt == from, .None => false }
+        if !contiguous {
+            let next = SustainedPlaying.new()
+            for ri in 0u64..first {
+                let r = rows[ri]
+                next.apply(bank, SustainedRow { at: r.at, tick: r.tick, id: r.id.clone(), data: jclone(r.data) })?
+            }
+            next.rejoin(state, bank, from, sample, mut out)
+            state = move next
+        }
+        let max_s = seq.sample(win.right) - 1u64
+        let ri = first
+        while ri < rn && rows[ri].at < to {
+            let r = rows[ri]
+            state.apply(bank, SustainedRow { at: r.at, tick: r.tick, id: r.id.clone(), data: jclone(r.data) })?
+            let source = r.at.to_f64() / AUDIO_TICK_SAMPLES.to_f64()
+            let tick_out = shot.event_time(seq, source)
+            let dest_raw = std.f64.floor(tick_out * AUDIO_TICK_SAMPLES.to_f64() + 1e-7).to_u64()
+            let dest = if dest_raw < sample { sample } else if dest_raw > max_s { max_s } else { dest_raw }
+            let dcopy = jclone(r.data)
+            let old_off = jget(dcopy, "offsetSamples")
+            let _ = jremove(mut dcopy, "offsetSamples")
+            if old_off is .Some(ov) {
+                jset(mut dcopy, "sourceOffsetSamples", move ov)
+            }
+            jset(mut dcopy, "id", jstr("${shot.id}-${r.id}"))
+            jset(mut dcopy, "tick", ju32(r.tick))
+            jset(mut dcopy, "sample", ju64(dest))
+            out.push(move dcopy)
+            ri += 1u64
+        }
+        prev_to = .Some(to)
+    }
+}
+
+// ============================================================================
+// Full Director Audio Schedule (`clock.rs::Director::audio`)
+// ============================================================================
+
+pub fn Director.audio_full(mut d: Director, settings: PlanSettings) -> std.json.Value fails { CinemaError } {
+    let start = settings.range[0u64]
+    let end = settings.range[1u64]
+    let origin = d.seq.sample(start)
+    let stop = d.seq.sample(end)
+    let context_end = match settings.mix_through { .Some(m) => m, .None => end }
+    if end > context_end || context_end > d.seq.end() {
+        fail cin_err("mix context outside sequence")
+    }
+    let listeners = Vec.with_capacity<std.json.Value>((end + 1u32).to_u64())
+    let windows = Vec.new<ShotWindow>()
+    let jumped_has = false
+    let jumped_val: u32 = 0u32
+    for frame in 0u32..context_end {
+        let .Some(vs) = d.seq.dominant_view(frame) else { fail cin_err("uncovered listener frame") }
+        let s = d.seq.shots[vs.shot_index]
+        if frame < end {
+            if !windows.is_empty() && d.seq.shots[windows[windows.len() - 1u64].shot_index].id == s.id {
+                windows[windows.len() - 1u64].right = frame + 1u32
+            } else {
+                windows.push(ShotWindow { shot_index: vs.shot_index, left: frame, right: frame + 1u32 })
+            }
+        }
+        if frame > end { continue }
+        let c = d.camera(s, frame.to_f64())?
+        let shift = pe_math.Vec3.from_array(d.take.frames[c.tick.to_u64()]).as_dvec3()
+        let eye = c.eye.sub(shift)
+        let target = c.target.sub(shift)
+        let is_cut = (frame == s.range[0u64] && s.dissolve == 0u32) || d.level_cut(s, c.tick, frame)
+        if s.camera is .Some(cid) {
+            if cid == "game" && c.tick.to_u64() < d.take.jumps.len() {
+                let now_j = d.take.jumps[c.tick.to_u64()]
+                if jumped_has && jumped_val != now_j { is_cut = true }
+                jumped_has = true
+                jumped_val = now_j
+            }
+        }
+        let go = JObj.new()
+        for gi in 0u64..c.gains.len() {
+            if c.gains.key_at(gi) is .Some(gk) && c.gains.val_at_view(gi) is .Some(gv) {
+                go.put(gk.to_owned(), jf64(gv))
+            }
+        }
+        let lo = JObj.new()
+        lo.put("sample", ju64(d.seq.sample(frame)))
+        lo.put("eye", jvec3_f64(eye.to_array()))
+        lo.put("target", jvec3_f64(target.to_array()))
+        lo.put("gains", go.build())
+        lo.put("cut", jbool(is_cut))
+        lo.put("tension", jf64(d.take.rows[c.tick.to_u64()].tension))
+        if c.steady is .Some(ax) {
+            lo.put("up", jvec3_f64(ax.up.to_array()))
+            lo.put("roll", jf64(0.0))
+        } else {
+            lo.put("roll", jf64(c.roll))
+        }
+        listeners.push(lo.build())
+    }
+    let bank = if !d.scene.play_audio_json.is_empty() && d.scene.play_audio_json != "null" {
+        let parsed = parse_json_str(d.scene.play_audio_json) catch { _ => jobj_empty() }
+        SustainedBank.from_json(parsed)?
+    } else { SustainedBank.empty() }
+    let events = Vec.new<std.json.Value>()
+    // 1. Authored sequence cues
+    for i in 0u64..d.seq.cues.len() {
+        let cue = d.seq.cues[i]
+        if cue.frame >= end { continue }
+        let off = match cue.offset_samples { .Some(o) => o.to_u64(), .None => 0u64 }
+        let eo = JObj.new()
+        eo.put("id", jstr("cue-${i}"))
+        eo.put("cue", jstr(cue.cue))
+        eo.put("frame", ju32(cue.frame))
+        eo.put("gain", jf64(cue.gain))
+        eo.put("pitch", jf64(cue.pitch))
+        eo.put("bus", match cue.bus { .Some(b) => jstr(b), .None => jnull() })
+        eo.put("at", match cue.at { .Some(a) => jvec3_f32(a), .None => jnull() })
+        eo.put("caption", match cue.caption { .Some(cp) => jstr(cp), .None => jnull() })
+        eo.put("sample", ju64(d.seq.sample(cue.frame) + off))
+        events.push(eo.build())
+    }
+    // 2. Discrete game take events
+    let tick_s = AUDIO_TICK_SAMPLES.to_f64()
+    for wi in 0u64..windows.len() {
+        let win = windows[wi]
+        let shot = d.seq.shots[win.shot_index]
+        if shot.mute_events { continue }
+        let from_f = shot.time(d.seq, win.left.to_f64()) * tick_s - 1e-7
+        let to_f = shot.time(d.seq, win.right.to_f64()) * tick_s - 1e-7
+        let from = if from_f <= 0.0 { 0u64 } else { std.f64.ceil(from_f).to_u64() }
+        let to = if to_f <= 0.0 { 0u64 } else { std.f64.ceil(to_f).to_u64() }
+        let min_s = d.seq.sample(win.left)
+        let max_s = d.seq.sample(win.right) - 1u64
+        for ei in 0u64..d.take.events.len() {
+            let ev = d.take.events[ei]
+            let data = parse_json_str(ev.data_json) catch { _ => continue }
+            if jhas(data, "cursor") || sustained_owns(bank, data) { continue }
+            let delta = jread_u32(data, "offsetSamples", 0u32, "event")?
+            let at = ev.tick.to_u64() * AUDIO_TICK_SAMPLES.to_u64() + delta.to_u64()
+            if at < from || at >= to { continue }
+            let dest_raw = std.f64.floor(shot.event_time(d.seq, at.to_f64() / tick_s) * tick_s + 1e-7).to_u64()
+            let dest = if dest_raw < min_s { min_s } else if dest_raw > max_s { max_s } else { dest_raw }
+            let dcopy = jclone(data)
+            let _ = jremove(mut dcopy, "offsetSamples")
+            jset(mut dcopy, "id", jstr("${shot.id}-${ev.id}"))
+            jset(mut dcopy, "tick", ju32(ev.tick))
+            jset(mut dcopy, "sample", ju64(dest))
+            events.push(move dcopy)
+        }
+    }
+    // 3. Sample-backed cursor streams & sustained continuous graph voices
+    sound_schedule(d.seq, windows.view_of(), d.take.events.view_of(), mut events)?
+    sustained_schedule(d.seq, windows.view_of(), bank, d.take.events.view_of(), mut events)?
+    // Stable sort events by sample
+    let en = events.len()
+    let esamples = Vec.with_capacity<u64>(en)
+    for i in 0u64..en {
+        let s = match jget(events[i], "sample") { .Some(v) => v.as_u64().unwrap_or(0u64), .None => 0u64 }
+        esamples.push(s)
+    }
+    let si: u64 = 1u64
+    while si < en {
+        let j = si
+        while j > 0u64 && esamples[j - 1u64] > esamples[j] {
+            events.swap(j - 1u64, j)
+            esamples.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        si += 1u64
+    }
+    let listeners_val = jlist(move listeners)
+    let lhash = jfingerprint(listeners_val)
+    let out = JObj.new()
+    out.put("op", jstr("mix"))
+    out.put("events", jlist(move events))
+    out.put("listeners", move listeners_val)
+    out.put("listenerHash", jstr(lhash))
+    out.put("samples", ju64(stop - origin))
+    out.put("offset", ju64(origin))
+    out.put("stems", jstr_list(settings.stems.view_of()))
+    out.build()
+}

@@ -1436,3 +1436,35 @@ test "venom_script: restore_state_json fast path preserves exact JSON validation
     assert m.restore_state_json("{\"a\":1} trailing") is .Err(_)
     assert m.restore_state_json("{\"num\":01}") is .Err(_)
 }
+
+test "venom_script: eval_migrate_fn and for-loop StepBudget exhaustion" {
+    let bad_mig = r##"@deterministic
+pub fn migrate(_state: str, _from: u32) -> Result<str, str> {
+    .Ok("{\"path\":17}")
+}
+@deterministic
+pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }
+"##
+    match eval_migrate_fn(bad_mig, "{}", 1u32) {
+        .Some(.Ok(out)) => std.test.assert_eq("migrate output", out, "{\"path\":17}")
+        _ => { assert false }
+    }
+    assert eval_migrate_fn("pub fn step(s: str, i: str) -> Result<str, str> { .Ok(s) }", "{}", 1u32) is .None
+
+    let loop_src = r##"@deterministic
+pub fn step(state: str, _input: str) -> Result<str, str> {
+    let total = 0u64
+    for i in 0u64..50000u64 {
+        total += i
+    }
+    .Ok("{\"state\":{\"total\":${total}}}")
+}
+"##
+    let m = VenomScriptModule.for_script(loop_src, "game")
+    let view = WorldView {
+        world_id: "main", tick: 1u32, seat: 0u32, dt: 1.0f64 / 60.0f64, seed: 1u32,
+        controls: ControlsState.default(), actors: Vec.new<ActorView>(), free_pools: Vec.new<FreePoolSlot>(),
+    }
+    let ctx = HookCtx.new(move view, "", "", ActorRef { world_id: "main", id: "world", generation: 0u32 }, StepBudget.new(3000u64))
+    assert m.step(mut ctx) is .Err(.BudgetExceeded { .. })
+}

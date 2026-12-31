@@ -1,0 +1,357 @@
+/// Input actions, their mappings, and the contexts that lie on each other.
+namespace world
+
+// ============================================================================
+// 4. Actions, Mappings & Stackable Priority Mapping Contexts
+// ============================================================================
+
+/// Action definition specifying typed value kind, actuation threshold, modifiers, and triggers.
+@derive(Eq, Show)
+pub struct InputAction {
+    pub name: str
+    pub value_kind: InputValueKind = .Digital
+    pub actuation_threshold: f32 = ENHANCED_INPUT_DEFAULT_ACTUATION
+    pub consume_input: bool = true
+    pub modifiers: Vec<InputModifier> = []
+    pub triggers: Vec<InputTrigger> = []
+}
+
+pub fn InputAction.new(name: str, value_kind: InputValueKind) -> InputAction {
+    InputAction {
+        name: name.clone()
+        value_kind
+        actuation_threshold: ENHANCED_INPUT_DEFAULT_ACTUATION
+        consume_input: true
+        modifiers: Vec.new<InputModifier>()
+        triggers: Vec.new<InputTrigger>()
+    }
+}
+
+pub fn InputAction.digital(name: str) -> InputAction { InputAction.new(name, .Digital) }
+pub fn InputAction.axis1d(name: str) -> InputAction { InputAction.new(name, .Axis1D) }
+pub fn InputAction.axis2d(name: str) -> InputAction { InputAction.new(name, .Axis2D) }
+pub fn InputAction.axis3d(name: str) -> InputAction { InputAction.new(name, .Axis3D) }
+
+pub fn InputAction.with_threshold(move a: InputAction, threshold: f32) -> InputAction {
+    a.actuation_threshold = clean_f32(threshold)
+    a
+}
+
+pub fn InputAction.with_consume(move a: InputAction, consume: bool) -> InputAction {
+    a.consume_input = consume
+    a
+}
+
+pub fn InputAction.with_modifier(move a: InputAction, modifier: InputModifier) -> InputAction {
+    a.modifiers.push(modifier)
+    a
+}
+
+pub fn InputAction.with_modifiers(move a: InputAction, move modifiers: Vec<InputModifier>) -> InputAction {
+    for m in move modifiers { a.modifiers.push(m) }
+    a
+}
+
+pub fn InputAction.with_trigger(move a: InputAction, move trigger: InputTrigger) -> InputAction {
+    a.triggers.push(move trigger)
+    a
+}
+
+pub fn InputAction.with_triggers(move a: InputAction, move triggers: Vec<InputTrigger>) -> InputAction {
+    for t in move triggers { a.triggers.push(move t) }
+    a
+}
+
+pub fn InputAction.clone_action(a: InputAction) -> InputAction {
+    let mods = Vec.with_capacity<InputModifier>(a.modifiers.len())
+    for i in 0u64..a.modifiers.len() { mods.push(a.modifiers[i]) }
+    let trigs = Vec.with_capacity<InputTrigger>(a.triggers.len())
+    for i in 0u64..a.triggers.len() { trigs.push(a.triggers[i].clone_trigger()) }
+    InputAction {
+        name: a.name.clone()
+        value_kind: a.value_kind
+        actuation_threshold: a.actuation_threshold
+        consume_input: a.consume_input
+        modifiers: move mods
+        triggers: move trigs
+    }
+}
+
+/// Physical-control-to-action binding inside an `InputMappingContext`.
+@derive(Eq, Show)
+pub struct InputMapping {
+    pub action: str
+    /// Primary physical key/button/axis name (matching `ControlsState` / `EnhancedInputFrame`).
+    pub source: str
+    /// Optional Y source name for native 2D/3D stick bindings.
+    pub source_y: Option<str> = .None
+    /// Optional Z source name for native 3D bindings.
+    pub source_z: Option<str> = .None
+    /// Whether this mapping consumes its physical source(s) for lower-priority contexts.
+    pub consume_input: bool = true
+    /// Per-mapping modifiers applied before accumulating into the action value.
+    pub modifiers: Vec<InputModifier> = []
+    /// Optional per-mapping trigger additions (e.g. `Chord` on a specific key binding).
+    pub triggers: Vec<InputTrigger> = []
+}
+
+pub fn InputMapping.key(action: str, source: str) -> InputMapping {
+    InputMapping {
+        action: action.clone()
+        source: source.clone()
+        source_y: .None
+        source_z: .None
+        consume_input: true
+        modifiers: Vec.new<InputModifier>()
+        triggers: Vec.new<InputTrigger>()
+    }
+}
+
+pub fn InputMapping.axis1d(action: str, source: str) -> InputMapping {
+    InputMapping.key(action, source)
+}
+
+pub fn InputMapping.axis2d(action: str, source_x: str, source_y: str) -> InputMapping {
+    InputMapping {
+        action: action.clone()
+        source: source_x.clone()
+        source_y: .Some(source_y.clone())
+        source_z: .None
+        consume_input: true
+        modifiers: Vec.new<InputModifier>()
+        triggers: Vec.new<InputTrigger>()
+    }
+}
+
+pub fn InputMapping.axis3d(action: str, sources: [str; 3]) -> InputMapping {
+    InputMapping {
+        action: action.clone()
+        source: sources[0u64].clone()
+        source_y: .Some(sources[1u64].clone())
+        source_z: .Some(sources[2u64].clone())
+        consume_input: true
+        modifiers: Vec.new<InputModifier>()
+        triggers: Vec.new<InputTrigger>()
+    }
+}
+
+pub fn InputMapping.with_consume(move m: InputMapping, consume: bool) -> InputMapping {
+    m.consume_input = consume
+    m
+}
+
+pub fn InputMapping.with_modifier(move m: InputMapping, modifier: InputModifier) -> InputMapping {
+    m.modifiers.push(modifier)
+    m
+}
+
+pub fn InputMapping.with_modifiers(move m: InputMapping, move modifiers: Vec<InputModifier>) -> InputMapping {
+    for md in move modifiers { m.modifiers.push(md) }
+    m
+}
+
+pub fn InputMapping.with_trigger(move m: InputMapping, move trigger: InputTrigger) -> InputMapping {
+    m.triggers.push(move trigger)
+    m
+}
+
+pub fn InputMapping.with_triggers(move m: InputMapping, move triggers: Vec<InputTrigger>) -> InputMapping {
+    for t in move triggers { m.triggers.push(move t) }
+    m
+}
+
+/// Immutable mapping context shared via `std.Cow` across simulation clones and seats.
+@derive(Eq, Show)
+pub struct InputMappingContext {
+    pub id: str
+    /// Context-level consumption gate (`false` makes all mappings in this context passthrough).
+    pub consume_input: bool = true
+    /// If `true`, prevents ALL physical inputs (even unbound ones) from reaching lower-priority contexts.
+    pub block_lower_contexts: bool = false
+    /// Action definitions owned by this context.
+    pub actions: Vec<InputAction> = []
+    /// Physical source mappings in deterministic authoring order.
+    pub mappings: Vec<InputMapping> = []
+}
+
+pub fn InputMappingContext.new(id: str) -> InputMappingContext {
+    InputMappingContext {
+        id: id.clone()
+        consume_input: true
+        block_lower_contexts: false
+        actions: Vec.new<InputAction>()
+        mappings: Vec.new<InputMapping>()
+    }
+}
+
+pub fn InputMappingContext.with_consume(move c: InputMappingContext, consume: bool) -> InputMappingContext {
+    c.consume_input = consume
+    c
+}
+
+pub fn InputMappingContext.with_block_lower(move c: InputMappingContext, block: bool) -> InputMappingContext {
+    c.block_lower_contexts = block
+    c
+}
+
+pub fn InputMappingContext.add_action(mut c: InputMappingContext, move action: InputAction) {
+    for i in 0u64..c.actions.len() {
+        if c.actions[i].name == action.name {
+            c.actions[i] = move action
+            return
+        }
+    }
+    c.actions.push(move action)
+}
+
+pub fn InputMappingContext.with_action(move c: InputMappingContext, move action: InputAction) -> InputMappingContext {
+    c.add_action(move action)
+    c
+}
+
+pub fn InputMappingContext.add_mapping(mut c: InputMappingContext, move mapping: InputMapping) {
+    c.mappings.push(move mapping)
+}
+
+pub fn InputMappingContext.with_mapping(move c: InputMappingContext, move mapping: InputMapping) -> InputMappingContext {
+    c.mappings.push(move mapping)
+    c
+}
+
+/// Active context entry in `EnhancedInputStack`.
+@derive(Eq)
+pub struct ActiveMappingContext {
+    pub priority: i32
+    pub context: std.Cow<InputMappingContext>
+}
+
+/// Stackable priority collection of immutable `std.Cow<InputMappingContext>` entries.
+/// Sorted deterministically by `(priority DESC, context.id ASC)`.
+@derive(Eq)
+pub struct EnhancedInputStack {
+    contexts: std.Cow<Vec<ActiveMappingContext>>
+}
+
+pub fn EnhancedInputStack.new() -> EnhancedInputStack {
+    EnhancedInputStack { contexts: std.Cow.new(Vec.new<ActiveMappingContext>()) }
+}
+
+pub fn EnhancedInputStack.len(s: EnhancedInputStack) -> u64 { s.contexts.view().len() }
+pub fn EnhancedInputStack.is_empty(s: EnhancedInputStack) -> bool { s.contexts.view().is_empty() }
+
+/// Returns true iff `a` and `b` share the exact same underlying `Cow` context table.
+pub fn EnhancedInputStack.shares(a: EnhancedInputStack, b: EnhancedInputStack) -> bool {
+    a.contexts.shares(b.contexts)
+}
+
+pub fn EnhancedInputStack.contains(s: EnhancedInputStack, context_id: str) -> bool {
+    let entries: view Vec<ActiveMappingContext> = s.contexts.view()
+    for i in 0u64..entries.len() {
+        let ctx = entries[i].context.view()
+        if ctx.id == context_id { return true }
+    }
+    false
+}
+
+pub fn EnhancedInputStack.priority_of(s: EnhancedInputStack, context_id: str) -> Option<i32> {
+    let entries: view Vec<ActiveMappingContext> = s.contexts.view()
+    for i in 0u64..entries.len() {
+        let ctx = entries[i].context.view()
+        if ctx.id == context_id { return .Some(entries[i].priority) }
+    }
+    .None
+}
+
+/// Returns active context IDs in exact evaluation order `(priority DESC, context_id ASC)`.
+pub fn EnhancedInputStack.ordered_ids(s: EnhancedInputStack) -> Vec<str> {
+    let entries: view Vec<ActiveMappingContext> = s.contexts.view()
+    let out = Vec.with_capacity<str>(entries.len())
+    for i in 0u64..entries.len() {
+        let ctx = entries[i].context.view()
+        out.push(ctx.id.clone())
+    }
+    out
+}
+
+priv fn active_ctx_comes_before(a_prio: i32, a_id: str, b_prio: i32, b_id: str) -> bool {
+    if a_prio != b_prio { return a_prio > b_prio }
+    pe_codec.cmp_str_bytes(a_id, b_id) is .Less
+}
+
+/// Pushes (or updates priority/definition of) a `std.Cow<InputMappingContext>` at `priority`.
+pub fn EnhancedInputStack.push_shared_context(
+    mut s: EnhancedInputStack,
+    ctx: std.Cow<InputMappingContext>,
+    priority: i32,
+) {
+    let target_id = {
+        let cv = ctx.view()
+        cv.id.clone()
+    }
+    let own = s.contexts.edit()
+    // Remove existing entry with same ID if present (preserving deterministic sort).
+    let existing: Option<u64> = .None
+    for i in 0u64..own[0u64].len() {
+        let cv = own[0u64][i].context.view()
+        if cv.id == target_id {
+            existing = .Some(i)
+            break
+        }
+    }
+    if existing is .Some(idx) {
+        let _ = own[0u64].try_remove(idx)
+    }
+    let insert_at = own[0u64].len()
+    for i in 0u64..own[0u64].len() {
+        let cv = own[0u64][i].context.view()
+        if active_ctx_comes_before(priority, target_id, own[0u64][i].priority, cv.id) {
+            insert_at = i
+            break
+        }
+    }
+    let entry = ActiveMappingContext { priority, context: ctx.clone() }
+    if insert_at == own[0u64].len() {
+        own[0u64].push(move entry)
+    } else {
+        own[0u64].insert(insert_at, move entry) catch { NotFound => {} }
+    }
+}
+
+/// Pushes an owned `InputMappingContext` (wrapped into `std.Cow`) at `priority`.
+pub fn EnhancedInputStack.push_context(
+    mut s: EnhancedInputStack,
+    move ctx: InputMappingContext,
+    priority: i32,
+) {
+    s.push_shared_context(std.Cow.new(move ctx), priority)
+}
+
+/// Removes the context with `context_id`. Returns `true` if removed.
+pub fn EnhancedInputStack.remove_context(mut s: EnhancedInputStack, context_id: str) -> bool {
+    let found: Option<u64> = .None
+    {
+        let entries: view Vec<ActiveMappingContext> = s.contexts.view()
+        for i in 0u64..entries.len() {
+            let ctx = entries[i].context.view()
+            if ctx.id == context_id {
+                found = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = found else { return false }
+    let own = s.contexts.edit()
+    let _ = own[0u64].try_remove(idx)
+    true
+}
+
+/// Clears all active contexts from the stack without copying if already shared.
+pub fn EnhancedInputStack.clear_contexts(mut s: EnhancedInputStack) {
+    if s.contexts.view().is_empty() { return }
+    if s.contexts.is_unique() {
+        let own = s.contexts.edit()
+        own[0u64].clear()
+    } else {
+        s.contexts = std.Cow.new(Vec.new<ActiveMappingContext>())
+    }
+}

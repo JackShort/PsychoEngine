@@ -1,0 +1,613 @@
+/// The volume drawn on the processor, which the shader repeats.
+namespace pe_fluid_studio
+
+// ============================================================================
+// `@deterministic` CPU Reference Oracle (1:1 Lockstep with WGSL, 1T == 4T)
+// ============================================================================
+
+@deterministic @inline
+priv fn hv_lookup_brick(dims: [u32; 3], ind: [u32], bx: i32, by: i32, bz: i32) -> u32 {
+    if bx < 0i32 || by < 0i32 || bz < 0i32
+        || bx >= dims[0u64].to_i32() || by >= dims[1u64].to_i32() || bz >= dims[2u64].to_i32()
+    {
+        return 0u32
+    }
+    let flat = bx.to_u64() + dims[0u64].to_u64() * (by.to_u64() + dims[1u64].to_u64() * bz.to_u64())
+    ind[flat]
+}
+
+@deterministic @inline
+priv fn hv_read_voxel_raw(dims: [u32; 3], ind: [u32], voxels: [HeteroVoxelPacked], vx: i32, vy: i32, vz: i32) -> [f32; 4] {
+    if vx < 0i32 || vy < 0i32 || vz < 0i32 { return [0.0f32; 4] }
+    let slot_p1 = hv_lookup_brick(dims, ind, vx >> 3i32, vy >> 3i32, vz >> 3i32)
+    if slot_p1 == 0u32 { return [0.0f32; 4] }
+    let lx = (vx & 7i32).to_u64()
+    let ly = (vy & 7i32).to_u64()
+    let lz = (vz & 7i32).to_u64()
+    let raw = voxels[(slot_p1 - 1u32).to_u64() * SVT_BRICK_VOXELS + svt_voxel_index(lx, ly, lz)]
+    let dt = unpack_f16x2_u32(raw.density_temp)
+    let fs = unpack_f16x2_u32(raw.fuel_speed)
+    [dt[0u64], dt[1u64], fs[0u64], fs[1u64]]
+}
+
+@deterministic @inline
+priv fn hv_read_shadow_raw(dims: [u32; 3], ind: [u32], lut: [[f32; 4]], vx: i32, vy: i32, vz: i32) -> [f32; 4] {
+    if vx < 0i32 || vy < 0i32 || vz < 0i32 { return [0.0f32, 1.0f32, 1.0f32, 1.0f32] }
+    let slot_p1 = hv_lookup_brick(dims, ind, vx >> 3i32, vy >> 3i32, vz >> 3i32)
+    if slot_p1 == 0u32 { return [0.0f32, 1.0f32, 1.0f32, 1.0f32] }
+    let lx = (vx & 7i32).to_u64()
+    let ly = (vy & 7i32).to_u64()
+    let lz = (vz & 7i32).to_u64()
+    lut[(slot_p1 - 1u32).to_u64() * SVT_BRICK_VOXELS + svt_voxel_index(lx, ly, lz)]
+}
+
+@deterministic
+priv fn hv_sample_trilinear(dims: [u32; 3], ind: [u32], voxels: [HeteroVoxelPacked], p: [f32; 3]) -> [f32; 4] {
+    let q0 = p[0u64] - 0.5f32; let q1 = p[1u64] - 0.5f32; let q2 = p[2u64] - 0.5f32
+    let b0 = std.f32.floor(q0); let b1 = std.f32.floor(q1); let b2 = std.f32.floor(q2)
+    let f0 = q0 - b0; let f1 = q1 - b1; let f2 = q2 - b2
+    let ix = b0.to_i32(); let iy = b1.to_i32(); let iz = b2.to_i32()
+    let acc = [0.0f32; 4]
+    for kz in 0i32..2i32 {
+        let wz = if kz == 1i32 { f2 } else { 1.0f32 - f2 }
+        for ky in 0i32..2i32 {
+            let wyz = wz * (if ky == 1i32 { f1 } else { 1.0f32 - f1 })
+            for kx in 0i32..2i32 {
+                let w = wyz * (if kx == 1i32 { f0 } else { 1.0f32 - f0 })
+                let s = hv_read_voxel_raw(dims, ind, voxels, ix + kx, iy + ky, iz + kz)
+                acc[0u64] += w * s[0u64]
+                acc[1u64] += w * s[1u64]
+                acc[2u64] += w * s[2u64]
+                acc[3u64] += w * s[3u64]
+            }
+        }
+    }
+    acc
+}
+
+@deterministic
+priv fn hv_sample_shadow_trilinear(dims: [u32; 3], ind: [u32], lut: [[f32; 4]], p: [f32; 3]) -> [f32; 4] {
+    let q0 = p[0u64] - 0.5f32; let q1 = p[1u64] - 0.5f32; let q2 = p[2u64] - 0.5f32
+    let b0 = std.f32.floor(q0); let b1 = std.f32.floor(q1); let b2 = std.f32.floor(q2)
+    let f0 = q0 - b0; let f1 = q1 - b1; let f2 = q2 - b2
+    let ix = b0.to_i32(); let iy = b1.to_i32(); let iz = b2.to_i32()
+    let acc = [0.0f32; 4]
+    for kz in 0i32..2i32 {
+        let wz = if kz == 1i32 { f2 } else { 1.0f32 - f2 }
+        for ky in 0i32..2i32 {
+            let wyz = wz * (if ky == 1i32 { f1 } else { 1.0f32 - f1 })
+            for kx in 0i32..2i32 {
+                let w = wyz * (if kx == 1i32 { f0 } else { 1.0f32 - f0 })
+                let s = hv_read_shadow_raw(dims, ind, lut, ix + kx, iy + ky, iz + kz)
+                acc[0u64] += w * s[0u64]
+                acc[1u64] += w * s[1u64]
+                acc[2u64] += w * s[2u64]
+                acc[3u64] += w * s[3u64]
+            }
+        }
+    }
+    acc
+}
+
+@deterministic
+priv fn hv_ray_box_cells(dims: [u32; 3], ro: [f32; 3], rd: [f32; 3]) -> [f32; 2] {
+    let box_max: [f32; 3] = [
+        dims[0u64].to_f32() * HETERO_BRICK_EDGE_F,
+        dims[1u64].to_f32() * HETERO_BRICK_EDGE_F,
+        dims[2u64].to_f32() * HETERO_BRICK_EDGE_F,
+    ]
+    let t_near = 0.0f32
+    let t_far = 1.0e30f32
+    for ax in 0u64..3u64 {
+        let d = rd[ax]
+        let o = ro[ax]
+        let hi = box_max[ax]
+        if std.f32.abs(d) < 1.0e-7f32 {
+            if o < 0.0f32 || o > hi { return [1.0f32, 0.0f32] }
+        } else {
+            let inv_d = 1.0f32 / d
+            let t0 = (0.0f32 - o) * inv_d
+            let t1 = (hi - o) * inv_d
+            if t0 > t1 { let tmp = t0; t0 = t1; t1 = tmp }
+            if t0 > t_near { t_near = t0 }
+            if t1 < t_far { t_far = t1 }
+        }
+    }
+    [t_near, t_far]
+}
+
+@deterministic @inline
+priv fn hv_brick_exit_dist(p: [f32; 3], rd: [f32; 3]) -> f32 {
+    let best = 1.0e30f32
+    for ax in 0u64..3u64 {
+        let d = rd[ax]
+        if std.f32.abs(d) > 1.0e-6f32 {
+            let b_lo = std.f32.floor(p[ax] / HETERO_BRICK_EDGE_F) * HETERO_BRICK_EDGE_F
+            let target = if d > 0.0f32 { b_lo + HETERO_BRICK_EDGE_F } else { b_lo }
+            let dist_ax = (target - p[ax]) / d
+            if dist_ax > 1.0e-4f32 && dist_ax < best { best = dist_ax }
+        }
+    }
+    pe_math.f32_min(best, 16.0f32) + 1.0e-3f32
+}
+
+@deterministic
+priv fn hv_march_optical_depth(
+    dims: [u32; 3],
+    ind: [u32],
+    voxels: [HeteroVoxelPacked],
+    cell_size: f32,
+    ext_scale: f32,
+    p_cells: [f32; 3],
+    dir: [f32; 3],
+    max_steps: u32,
+) -> f32 {
+    let span = hv_ray_box_cells(dims, p_cells, dir)
+    if span[1u64] <= span[0u64] { return 0.0f32 }
+    let t_cur = pe_math.f32_max(span[0u64], 0.25f32)
+    let tau = 0.0f32
+    let dt_cells = 0.75f32
+    for _ in 0u32..max_steps {
+        if t_cur >= span[1u64] || tau > 24.0f32 { break }
+        let pos: [f32; 3] = [
+            p_cells[0u64] + dir[0u64] * t_cur,
+            p_cells[1u64] + dir[1u64] * t_cur,
+            p_cells[2u64] + dir[2u64] * t_cur,
+        ]
+        let bx = std.f32.floor(pos[0u64] / HETERO_BRICK_EDGE_F).to_i32()
+        let by = std.f32.floor(pos[1u64] / HETERO_BRICK_EDGE_F).to_i32()
+        let bz = std.f32.floor(pos[2u64] / HETERO_BRICK_EDGE_F).to_i32()
+        let exit_d = hv_brick_exit_dist(pos, dir)
+        if hv_lookup_brick(dims, ind, bx, by, bz) == 0u32 {
+            t_cur += exit_d
+            continue
+        }
+        let seg = pe_math.f32_min(dt_cells, pe_math.f32_min(exit_d, span[1u64] - t_cur))
+        let mid: [f32; 3] = [
+            pos[0u64] + dir[0u64] * (0.5f32 * seg),
+            pos[1u64] + dir[1u64] * (0.5f32 * seg),
+            pos[2u64] + dir[2u64] * (0.5f32 * seg),
+        ]
+        let vox = hv_sample_trilinear(dims, ind, voxels, mid)
+        let sigma_t = pe_math.f32_max(vox[0u64] + 0.35f32 * vox[2u64], 0.0f32) * ext_scale
+        tau += sigma_t * seg * cell_size
+        t_cur += seg
+        dt_cells = pe_math.f32_min(dt_cells * 1.03f32, 2.5f32)
+    }
+    tau
+}
+
+/// CPU Reference Oracle for `cs_volume_shadow` (`SimPool`-parallel, `1T == 4T` bit-exact).
+@deterministic
+pub fn HeterogeneousVolumeRenderer.compute_shadow_lut_cpu(mut r: HeterogeneousVolumeRenderer) {
+    let bdc = r.grid.brick_dims_count.to_array()
+    let dims: [u32; 3] = [bdc[0u64], bdc[1u64], bdc[2u64]]
+    let active_bricks = bdc[3u64].to_u64()
+    if active_bricks == 0u64 { return }
+    let grid_total = (dims[0u64] * dims[1u64] * dims[2u64]).to_u64()
+    let cell_size = r.grid.origin_cell.to_array()[3u64]
+    let sd_arr = r.grid.sun_dir_ext.to_array()
+    let sun_dir = pe_math.Vec3.new(sd_arr[0u64], sd_arr[1u64], sd_arr[2u64]).normalize_or_zero().to_array()
+    let ext_scale = sd_arr[3u64]
+    let powder_str = r.grid.phase_scatter.to_array()[3u64]
+    let cfg = r.render.shadow_march_cfg.to_array()
+    let max_steps = pe_math.f32_max(cfg[2u64], 32.0f32).to_u32()
+    let oct_raw = pe_math.f32_max(cfg[3u64], 1.0f32).to_u32()
+    let octaves = if oct_raw < 1u32 { 1u32 } else if oct_raw > 6u32 { 6u32 } else { oct_raw }
+
+    let ind = r.indirection.view_of()
+    let vox = r.brick_voxels.view_of()
+    let total_v = active_bricks * SVT_BRICK_VOXELS
+
+    let eval_brick = |b_idx: u64, mut slot: [[f32; 4]]| {
+        let bc = unpack_brick_coord_u32(ind[grid_total + b_idx])
+        for lz in 0u32..8u32 {
+            for ly in 0u32..8u32 {
+                for lx in 0u32..8u32 {
+                    let p_cells: [f32; 3] = [
+                        (bc[0u64] * 8u32 + lx).to_f32() + 0.5f32,
+                        (bc[1u64] * 8u32 + ly).to_f32() + 0.5f32,
+                        (bc[2u64] * 8u32 + lz).to_f32() + 0.5f32,
+                    ]
+                    let tau = hv_march_optical_depth(dims, ind, vox, cell_size, ext_scale, p_cells, sun_dir, max_steps)
+                    let t_dir = std.f32.exp(-tau)
+                    let ms_t = 0.0f32; let a_p = 1.0f32; let b_p = 1.0f32; let w_sum = 0.0f32
+                    for _ in 0u32..octaves {
+                        ms_t += a_p * std.f32.exp(-b_p * tau)
+                        w_sum += a_p
+                        a_p *= 0.52f32
+                        b_p *= 0.48f32
+                    }
+                    let ms_norm = ms_t / pe_math.f32_max(w_sum, 1.0e-6f32)
+                    let powder = hv_beer_powder(tau, powder_str)
+                    slot[svt_voxel_index(lx.to_u64(), ly.to_u64(), lz.to_u64())] = [tau, t_dir, ms_norm, powder]
+                }
+            }
+        }
+    }
+
+    if active_bricks >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(
+            mut r.shadow_lut.items.slice_mut(0u64, total_v),
+            SVT_BRICK_VOXELS,
+            |b_idx: u64, mut slot: [[f32; 4]]| {
+                let bc = unpack_brick_coord_u32(ind[grid_total + b_idx])
+                for lz in 0u32..8u32 {
+                    for ly in 0u32..8u32 {
+                        for lx in 0u32..8u32 {
+                            let p_cells: [f32; 3] = [
+                                (bc[0u64] * 8u32 + lx).to_f32() + 0.5f32,
+                                (bc[1u64] * 8u32 + ly).to_f32() + 0.5f32,
+                                (bc[2u64] * 8u32 + lz).to_f32() + 0.5f32,
+                            ]
+                            let tau = hv_march_optical_depth(dims, ind, vox, cell_size, ext_scale, p_cells, sun_dir, max_steps)
+                            let t_dir = std.f32.exp(-tau)
+                            let ms_t = 0.0f32; let a_p = 1.0f32; let b_p = 1.0f32; let w_sum = 0.0f32
+                            for _ in 0u32..octaves {
+                                ms_t += a_p * std.f32.exp(-b_p * tau)
+                                w_sum += a_p
+                                a_p *= 0.52f32
+                                b_p *= 0.48f32
+                            }
+                            let ms_norm = ms_t / pe_math.f32_max(w_sum, 1.0e-6f32)
+                            let powder = hv_beer_powder(tau, powder_str)
+                            slot[svt_voxel_index(lx.to_u64(), ly.to_u64(), lz.to_u64())] = [tau, t_dir, ms_norm, powder]
+                        }
+                    }
+                }
+            },
+        )
+    } else {
+        for bi in 0u64..active_bricks {
+            let off = bi * SVT_BRICK_VOXELS
+            eval_brick(bi, mut r.shadow_lut.items.slice_mut(off, off + SVT_BRICK_VOXELS))
+        }
+    }
+}
+
+/// CPU Reference Oracle for `cs_world_shadow_map` (`SimPool`-parallel, `1T == 4T` bit-exact).
+@deterministic
+pub fn HeterogeneousVolumeRenderer.compute_world_shadow_map_cpu(mut r: HeterogeneousVolumeRenderer) {
+    let bdc = r.grid.brick_dims_count.to_array()
+    let dims: [u32; 3] = [bdc[0u64], bdc[1u64], bdc[2u64]]
+    let sm_w = r.shadow_width.to_u64()
+    let sm_h = r.shadow_height.to_u64()
+    let cell_size = r.grid.origin_cell.to_array()[3u64]
+    let sd_arr = r.grid.sun_dir_ext.to_array()
+    let sun_v = pe_math.Vec3.new(sd_arr[0u64], sd_arr[1u64], sd_arr[2u64]).normalize_or_zero()
+    let ext_scale = sd_arr[3u64]
+    let ref_up = if std.f32.abs(sun_v.y) > 0.95f32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_y() }
+    let light_u = ref_up.cross(sun_v).normalize_or_zero()
+    let light_v = sun_v.cross(light_u)
+
+    let box_c = pe_math.Vec3.new(
+        dims[0u64].to_f32() * HETERO_BRICK_EDGE_F,
+        dims[1u64].to_f32() * HETERO_BRICK_EDGE_F,
+        dims[2u64].to_f32() * HETERO_BRICK_EDGE_F,
+    )
+    let center = box_c.scale(0.5f32)
+    let radius = 0.5f32 * box_c.length()
+    let ray_dir = sun_v.neg().to_array()
+    let step_c = pe_math.f32_max(r.render.cam_fwd_step.to_array()[3u64], 0.5f32)
+    let max_steps = pe_math.f32_max(r.render.shadow_march_cfg.to_array()[2u64], 32.0f32).to_u32()
+
+    let ind = r.indirection.view_of()
+    let vox = r.brick_voxels.view_of()
+
+    let eval_row = |gy: u64, mut row: [[f32; 4]]| {
+        let v_ndc = ((gy.to_f32() + 0.5f32) / sm_h.to_f32()) * 2.0f32 - 1.0f32
+        for gx in 0u64..sm_w {
+            let u_ndc = ((gx.to_f32() + 0.5f32) / sm_w.to_f32()) * 2.0f32 - 1.0f32
+            let ro = center
+                .add(sun_v.scale(radius + 1.0f32))
+                .add(light_u.scale(u_ndc * radius))
+                .add(light_v.scale(v_ndc * radius))
+                .to_array()
+            let span = hv_ray_box_cells(dims, ro, ray_dir)
+            if span[1u64] <= span[0u64] {
+                row[gx] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                continue
+            }
+            let seg_len = span[1u64] - span[0u64]
+            let t_s1 = span[0u64] + seg_len * 0.33333334f32
+            let t_s2 = span[0u64] + seg_len * 0.66666669f32
+            let t_cur = span[0u64] + 1.0e-3f32
+            let tau0 = 0.0f32; let tau1 = 0.0f32; let tau2 = 0.0f32
+            for _ in 0u32..max_steps {
+                if t_cur >= span[1u64] || (tau0 + tau1 + tau2) > 24.0f32 { break }
+                let pos: [f32; 3] = [ro[0u64] + ray_dir[0u64] * t_cur, ro[1u64] + ray_dir[1u64] * t_cur, ro[2u64] + ray_dir[2u64] * t_cur]
+                let bx = std.f32.floor(pos[0u64] / HETERO_BRICK_EDGE_F).to_i32()
+                let by = std.f32.floor(pos[1u64] / HETERO_BRICK_EDGE_F).to_i32()
+                let bz = std.f32.floor(pos[2u64] / HETERO_BRICK_EDGE_F).to_i32()
+                let exit_d = hv_brick_exit_dist(pos, ray_dir)
+                if hv_lookup_brick(dims, ind, bx, by, bz) == 0u32 {
+                    t_cur += exit_d
+                    continue
+                }
+                let seg = pe_math.f32_min(step_c, pe_math.f32_min(exit_d, span[1u64] - t_cur))
+                let mid: [f32; 3] = [pos[0u64] + ray_dir[0u64] * (0.5f32 * seg), pos[1u64] + ray_dir[1u64] * (0.5f32 * seg), pos[2u64] + ray_dir[2u64] * (0.5f32 * seg)]
+                let s = hv_sample_trilinear(dims, ind, vox, mid)
+                let d_tau = pe_math.f32_max(s[0u64] + 0.35f32 * s[2u64], 0.0f32) * ext_scale * seg * cell_size
+                let t_mid = t_cur + 0.5f32 * seg
+                if t_mid < t_s1 { tau0 += d_tau }
+                else if t_mid < t_s2 { tau1 += d_tau }
+                else { tau2 += d_tau }
+                t_cur += seg
+            }
+            row[gx] = [tau0, tau1, tau2, std.f32.exp(-(tau0 + tau1 + tau2))]
+        }
+    }
+
+    if sm_h >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(
+            mut r.world_shadow_map.items.slice_mut(0u64, sm_w * sm_h),
+            sm_w,
+            |gy: u64, mut row: [[f32; 4]]| {
+                let v_ndc = ((gy.to_f32() + 0.5f32) / sm_h.to_f32()) * 2.0f32 - 1.0f32
+                for gx in 0u64..sm_w {
+                    let u_ndc = ((gx.to_f32() + 0.5f32) / sm_w.to_f32()) * 2.0f32 - 1.0f32
+                    let ro = center
+                        .add(sun_v.scale(radius + 1.0f32))
+                        .add(light_u.scale(u_ndc * radius))
+                        .add(light_v.scale(v_ndc * radius))
+                        .to_array()
+                    let span = hv_ray_box_cells(dims, ro, ray_dir)
+                    if span[1u64] <= span[0u64] {
+                        row[gx] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                        continue
+                    }
+                    let seg_len = span[1u64] - span[0u64]
+                    let t_s1 = span[0u64] + seg_len * 0.33333334f32
+                    let t_s2 = span[0u64] + seg_len * 0.66666669f32
+                    let t_cur = span[0u64] + 1.0e-3f32
+                    let tau0 = 0.0f32; let tau1 = 0.0f32; let tau2 = 0.0f32
+                    for _ in 0u32..max_steps {
+                        if t_cur >= span[1u64] || (tau0 + tau1 + tau2) > 24.0f32 { break }
+                        let pos: [f32; 3] = [ro[0u64] + ray_dir[0u64] * t_cur, ro[1u64] + ray_dir[1u64] * t_cur, ro[2u64] + ray_dir[2u64] * t_cur]
+                        let bx = std.f32.floor(pos[0u64] / HETERO_BRICK_EDGE_F).to_i32()
+                        let by = std.f32.floor(pos[1u64] / HETERO_BRICK_EDGE_F).to_i32()
+                        let bz = std.f32.floor(pos[2u64] / HETERO_BRICK_EDGE_F).to_i32()
+                        let exit_d = hv_brick_exit_dist(pos, ray_dir)
+                        if hv_lookup_brick(dims, ind, bx, by, bz) == 0u32 {
+                            t_cur += exit_d
+                            continue
+                        }
+                        let seg = pe_math.f32_min(step_c, pe_math.f32_min(exit_d, span[1u64] - t_cur))
+                        let mid: [f32; 3] = [pos[0u64] + ray_dir[0u64] * (0.5f32 * seg), pos[1u64] + ray_dir[1u64] * (0.5f32 * seg), pos[2u64] + ray_dir[2u64] * (0.5f32 * seg)]
+                        let s = hv_sample_trilinear(dims, ind, vox, mid)
+                        let d_tau = pe_math.f32_max(s[0u64] + 0.35f32 * s[2u64], 0.0f32) * ext_scale * seg * cell_size
+                        let t_mid = t_cur + 0.5f32 * seg
+                        if t_mid < t_s1 { tau0 += d_tau }
+                        else if t_mid < t_s2 { tau1 += d_tau }
+                        else { tau2 += d_tau }
+                        t_cur += seg
+                    }
+                    row[gx] = [tau0, tau1, tau2, std.f32.exp(-(tau0 + tau1 + tau2))]
+                }
+            },
+        )
+    } else {
+        for gy in 0u64..sm_h {
+            eval_row(gy, mut r.world_shadow_map.items.slice_mut(gy * sm_w, (gy + 1u64) * sm_w))
+        }
+    }
+}
+
+/// CPU Reference Oracle for `cs_volume_march` (`SimPool`-parallel, `1T == 4T` bit-exact).
+@deterministic
+pub fn HeterogeneousVolumeRenderer.march_image_cpu(mut r: HeterogeneousVolumeRenderer) {
+    let bdc = r.grid.brick_dims_count.to_array()
+    let dims: [u32; 3] = [bdc[0u64], bdc[1u64], bdc[2u64]]
+    let img_w = r.img_width.to_u64()
+    let img_h = r.img_height.to_u64()
+    let aspect = img_w.to_f32() / img_h.to_f32()
+
+    let oc = r.grid.origin_cell.to_array()
+    let cell_size = oc[3u64]
+    let sd_arr = r.grid.sun_dir_ext.to_array()
+    let sun_dir = pe_math.Vec3.new(sd_arr[0u64], sd_arr[1u64], sd_arr[2u64]).normalize_or_zero()
+    let ext_scale = sd_arr[3u64]
+    let srgb_a = r.grid.sun_rgb_albedo.to_array()
+    let albedo = pe_math.f32_clamp(srgb_a[3u64], 0.0f32, 0.999f32)
+    let ph = r.grid.phase_scatter.to_array()
+    let g_fwd = ph[0u64]; let g_back = ph[1u64]; let mix_w = ph[2u64]; let powder_str = ph[3u64]
+
+    let cpf = r.render.cam_pos_fov.to_array()
+    let crw = r.render.cam_right_w.to_array()
+    let cuh = r.render.cam_up_h.to_array()
+    let cfs = r.render.cam_fwd_step.to_array()
+    let ae = r.render.ambient_emit.to_array()
+    let cfg = r.render.shadow_march_cfg.to_array()
+
+    let tan_half = cpf[3u64]
+    let cam_r = pe_math.Vec3.new(crw[0u64], crw[1u64], crw[2u64])
+    let cam_u = pe_math.Vec3.new(cuh[0u64], cuh[1u64], cuh[2u64])
+    let cam_f = pe_math.Vec3.new(cfs[0u64], cfs[1u64], cfs[2u64])
+    let ro_cells: [f32; 3] = [
+        (cpf[0u64] - oc[0u64]) / cell_size,
+        (cpf[1u64] - oc[1u64]) / cell_size,
+        (cpf[2u64] - oc[2u64]) / cell_size,
+    ]
+    let step_cells = pe_math.f32_max(cfs[3u64], 0.25f32)
+    let max_steps = pe_math.f32_max(cfg[2u64], 32.0f32).to_u32()
+    let octaves = pe_math.f32_max(cfg[3u64], 1.0f32).to_u32()
+
+    let ind = r.indirection.view_of()
+    let vox = r.brick_voxels.view_of()
+    let lut = r.shadow_lut.view_of()
+
+    let eval_row = |gy: u64, mut row: [[f32; 4]]| {
+        let ndc_y = 1.0f32 - ((gy.to_f32() + 0.5f32) / img_h.to_f32()) * 2.0f32
+        for gx in 0u64..img_w {
+            let ndc_x = ((gx.to_f32() + 0.5f32) / img_w.to_f32()) * 2.0f32 - 1.0f32
+            let rd_v = cam_f
+                .add(cam_r.scale(ndc_x * aspect * tan_half))
+                .add(cam_u.scale(ndc_y * tan_half))
+                .normalize_or_zero()
+            let rd = rd_v.to_array()
+            let span = hv_ray_box_cells(dims, ro_cells, rd)
+            if span[1u64] <= span[0u64] {
+                row[gx] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                continue
+            }
+            let cos_theta = rd_v.dot(sun_dir)
+            let t_cur = span[0u64] + 1.0e-3f32
+            let rad_r = 0.0f32; let rad_g = 0.0f32; let rad_b = 0.0f32
+            let trans = 1.0f32
+
+            for _ in 0u32..max_steps {
+                if t_cur >= span[1u64] || trans < 1.0e-3f32 { break }
+                let pos: [f32; 3] = [ro_cells[0u64] + rd[0u64] * t_cur, ro_cells[1u64] + rd[1u64] * t_cur, ro_cells[2u64] + rd[2u64] * t_cur]
+                let bx = std.f32.floor(pos[0u64] / HETERO_BRICK_EDGE_F).to_i32()
+                let by = std.f32.floor(pos[1u64] / HETERO_BRICK_EDGE_F).to_i32()
+                let bz = std.f32.floor(pos[2u64] / HETERO_BRICK_EDGE_F).to_i32()
+                let exit_d = hv_brick_exit_dist(pos, rd)
+                if hv_lookup_brick(dims, ind, bx, by, bz) == 0u32 {
+                    t_cur += exit_d
+                    continue
+                }
+                let seg = pe_math.f32_min(step_cells, pe_math.f32_min(exit_d, span[1u64] - t_cur))
+                let mid: [f32; 3] = [pos[0u64] + rd[0u64] * (0.5f32 * seg), pos[1u64] + rd[1u64] * (0.5f32 * seg), pos[2u64] + rd[2u64] * (0.5f32 * seg)]
+                let s = hv_sample_trilinear(dims, ind, vox, mid)
+                let density = pe_math.f32_max(s[0u64], 0.0f32)
+                let temp_k = pe_math.f32_max(s[1u64], 0.0f32)
+                let fuel = pe_math.f32_max(s[2u64], 0.0f32)
+
+                let sigma_t = (density + 0.35f32 * fuel) * ext_scale
+                let sigma_s = density * ext_scale * albedo
+                let ds_world = seg * cell_size
+
+                let is_r = 0.0f32; let is_g = 0.0f32; let is_b = 0.0f32
+                if sigma_s > 1.0e-6f32 {
+                    let sh = hv_sample_shadow_trilinear(dims, ind, lut, mid)
+                    let sun_ms = hv_wrenninge_multi_scatter(sh[0u64], cos_theta, g_fwd, g_back, mix_w, powder_str, octaves)
+                    let amb_k = (0.35f32 + 0.65f32 * sh[2u64]) * HETERO_INV_4PI
+                    is_r = sigma_s * (srgb_a[0u64] * sun_ms + ae[0u64] * amb_k)
+                    is_g = sigma_s * (srgb_a[1u64] * sun_ms + ae[1u64] * amb_k)
+                    is_b = sigma_s * (srgb_a[2u64] * sun_ms + ae[2u64] * amb_k)
+                }
+
+                let em_r = 0.0f32; let em_g = 0.0f32; let em_b = 0.0f32
+                if temp_k >= 950.0f32 {
+                    let bb = hv_planck_blackbody_rgb(temp_k)
+                    let fw = pe_math.f32_clamp(density + 1.5f32 * fuel, 0.0f32, 2.0f32) * ae[3u64]
+                    em_r = bb[0u64] * fw
+                    em_g = bb[1u64] * fw
+                    em_b = bb[2u64] * fw
+                }
+
+                let src_r = is_r + em_r
+                let src_g = is_g + em_g
+                let src_b = is_b + em_b
+                if sigma_t > 1.0e-6f32 {
+                    let step_t = std.f32.exp(-sigma_t * ds_world)
+                    let k = (1.0f32 - step_t) / sigma_t
+                    rad_r += trans * src_r * k
+                    rad_g += trans * src_g * k
+                    rad_b += trans * src_b * k
+                    trans *= step_t
+                } else {
+                    rad_r += trans * src_r * ds_world
+                    rad_g += trans * src_g * ds_world
+                    rad_b += trans * src_b * ds_world
+                }
+                t_cur += seg
+            }
+            row[gx] = [rad_r, rad_g, rad_b, trans]
+        }
+    }
+
+    if img_h >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(
+            mut r.output_image.items.slice_mut(0u64, img_w * img_h),
+            img_w,
+            |gy: u64, mut row: [[f32; 4]]| {
+                let ndc_y = 1.0f32 - ((gy.to_f32() + 0.5f32) / img_h.to_f32()) * 2.0f32
+                for gx in 0u64..img_w {
+                    let ndc_x = ((gx.to_f32() + 0.5f32) / img_w.to_f32()) * 2.0f32 - 1.0f32
+                    let rd_v = cam_f
+                        .add(cam_r.scale(ndc_x * aspect * tan_half))
+                        .add(cam_u.scale(ndc_y * tan_half))
+                        .normalize_or_zero()
+                    let rd = rd_v.to_array()
+                    let span = hv_ray_box_cells(dims, ro_cells, rd)
+                    if span[1u64] <= span[0u64] {
+                        row[gx] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                        continue
+                    }
+                    let cos_theta = rd_v.dot(sun_dir)
+                    let t_cur = span[0u64] + 1.0e-3f32
+                    let rad_r = 0.0f32; let rad_g = 0.0f32; let rad_b = 0.0f32
+                    let trans = 1.0f32
+                    for _ in 0u32..max_steps {
+                        if t_cur >= span[1u64] || trans < 1.0e-3f32 { break }
+                        let pos: [f32; 3] = [ro_cells[0u64] + rd[0u64] * t_cur, ro_cells[1u64] + rd[1u64] * t_cur, ro_cells[2u64] + rd[2u64] * t_cur]
+                        let bx = std.f32.floor(pos[0u64] / HETERO_BRICK_EDGE_F).to_i32()
+                        let by = std.f32.floor(pos[1u64] / HETERO_BRICK_EDGE_F).to_i32()
+                        let bz = std.f32.floor(pos[2u64] / HETERO_BRICK_EDGE_F).to_i32()
+                        let exit_d = hv_brick_exit_dist(pos, rd)
+                        if hv_lookup_brick(dims, ind, bx, by, bz) == 0u32 {
+                            t_cur += exit_d
+                            continue
+                        }
+                        let seg = pe_math.f32_min(step_cells, pe_math.f32_min(exit_d, span[1u64] - t_cur))
+                        let mid: [f32; 3] = [pos[0u64] + rd[0u64] * (0.5f32 * seg), pos[1u64] + rd[1u64] * (0.5f32 * seg), pos[2u64] + rd[2u64] * (0.5f32 * seg)]
+                        let s = hv_sample_trilinear(dims, ind, vox, mid)
+                        let density = pe_math.f32_max(s[0u64], 0.0f32)
+                        let temp_k = pe_math.f32_max(s[1u64], 0.0f32)
+                        let fuel = pe_math.f32_max(s[2u64], 0.0f32)
+                        let sigma_t = (density + 0.35f32 * fuel) * ext_scale
+                        let sigma_s = density * ext_scale * albedo
+                        let ds_world = seg * cell_size
+                        let is_r = 0.0f32; let is_g = 0.0f32; let is_b = 0.0f32
+                        if sigma_s > 1.0e-6f32 {
+                            let sh = hv_sample_shadow_trilinear(dims, ind, lut, mid)
+                            let sun_ms = hv_wrenninge_multi_scatter(sh[0u64], cos_theta, g_fwd, g_back, mix_w, powder_str, octaves)
+                            let amb_k = (0.35f32 + 0.65f32 * sh[2u64]) * HETERO_INV_4PI
+                            is_r = sigma_s * (srgb_a[0u64] * sun_ms + ae[0u64] * amb_k)
+                            is_g = sigma_s * (srgb_a[1u64] * sun_ms + ae[1u64] * amb_k)
+                            is_b = sigma_s * (srgb_a[2u64] * sun_ms + ae[2u64] * amb_k)
+                        }
+                        let em_r = 0.0f32; let em_g = 0.0f32; let em_b = 0.0f32
+                        if temp_k >= 950.0f32 {
+                            let bb = hv_planck_blackbody_rgb(temp_k)
+                            let fw = pe_math.f32_clamp(density + 1.5f32 * fuel, 0.0f32, 2.0f32) * ae[3u64]
+                            em_r = bb[0u64] * fw
+                            em_g = bb[1u64] * fw
+                            em_b = bb[2u64] * fw
+                        }
+                        let src_r = is_r + em_r
+                        let src_g = is_g + em_g
+                        let src_b = is_b + em_b
+                        if sigma_t > 1.0e-6f32 {
+                            let step_t = std.f32.exp(-sigma_t * ds_world)
+                            let k = (1.0f32 - step_t) / sigma_t
+                            rad_r += trans * src_r * k
+                            rad_g += trans * src_g * k
+                            rad_b += trans * src_b * k
+                            trans *= step_t
+                        } else {
+                            rad_r += trans * src_r * ds_world
+                            rad_g += trans * src_g * ds_world
+                            rad_b += trans * src_b * ds_world
+                        }
+                        t_cur += seg
+                    }
+                    row[gx] = [rad_r, rad_g, rad_b, trans]
+                }
+            },
+        )
+    } else {
+        for gy in 0u64..img_h {
+            eval_row(gy, mut r.output_image.items.slice_mut(gy * img_w, (gy + 1u64) * img_w))
+        }
+    }
+}
+
+/// Runs all 3 passes on the CPU oracle (`cs_volume_shadow` -> `cs_world_shadow_map` -> `cs_volume_march`).
+@deterministic
+pub fn HeterogeneousVolumeRenderer.render_all_cpu(mut r: HeterogeneousVolumeRenderer) {
+    r.compute_shadow_lut_cpu()
+    r.compute_world_shadow_map_cpu()
+    r.march_image_cpu()
+}

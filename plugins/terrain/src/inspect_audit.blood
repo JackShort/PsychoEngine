@@ -1,0 +1,551 @@
+/// Checks a terrain against the rules of play.
+namespace pe_terrain
+
+// ---------------------------------------------------------------------------
+// Automated Gameplay Invariant Audit (`audit_terrain`)
+// ---------------------------------------------------------------------------
+
+pub fn audit_terrain(
+    spec: TerrainSpec,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    input: AuditInput,
+) -> TerrainAudit {
+    let vol: Option<CompiledVolumeModifiers> = match compiled_vol {
+        .Some(c) => .Some(c.clone_compiled())
+        .None => if spec.has_volumetric_3d() { .Some(CompiledVolumeModifiers.compile(spec)) } else { .None }
+    }
+
+    let issues = Vec.new<AuditIssue>()
+    let region_stats = Vec.new<RegionStats>()
+
+    let elevation_range = compute_elevation_range(field)
+    let slope_histogram = compute_slope_histogram(field)
+
+    for ri in 0u64..spec.regions.len() {
+        let r = spec.regions[ri]
+        let m = measure_shape_stats(field, r.id, "region", r.shape, false)
+        region_stats.push(move m.stats)
+    }
+
+    let lakes = collect_lakes(spec)
+
+    for mi in 0u64..spec.modifiers.len() {
+        if spec.modifiers[mi] is .Pad { m } {
+            let pad = m
+            let pad_shape_opt: Option<RegionShape> = match pad.shape {
+                .Some(sh) => .Some(sh.clone_shape())
+                .None => match pad.region_id {
+                    .Some(rid) => match spec.region_view(rid) {
+                        .Some(r) => .Some(r.shape.clone_shape())
+                        .None => .None
+                    }
+                    .None => .None
+                }
+            }
+            let .Some(shape) = move pad_shape_opt else { continue }
+            let measured = measure_shape_stats(field, pad.id, "pad", shape, true)
+            if measured.stats.max_slope_deg > MAX_PAD_SLOPE_DEG {
+                issues.push(AuditIssue {
+                    severity: .Error
+                    category: "pad_flatness"
+                    target: pad.id.clone()
+                    message: "pad ${pad.id} max slope exceeds ${MAX_PAD_SLOPE_DEG} deg flatness limit"
+                    location: .Some(measured.worst_slope_pos)
+                })
+            }
+
+            for li in 0u64..lakes.len() {
+                let lref = lakes[li]
+                if spec.modifiers[lref.mod_idx] is .Lake { m } {
+                    let lake = m
+                    let lshape_opt: Option<RegionShape> = match lref.region_idx {
+                        .Some(ri) => .Some(spec.regions[ri].shape.clone_shape())
+                        .None => match lake.shape {
+                            .Some(sh) => .Some(sh.clone_shape())
+                            .None => .None
+                        }
+                    }
+                    let .Some(lake_shape) = move lshape_opt else { continue }
+                    let ang = pe_math.f32_clamp(lake.shore_slope_deg, 5.0f32, 85.0f32) * DEG_TO_RAD_F32
+                    let shore_run = pe_math.f32_clamp(lake.depth / std.f32.tan(ang), 4.0f32, 64.0f32)
+                    let near_margin = pe_math.f32_max(pad.skirt_width, 0.0f32) + shore_run + 8.0f32
+                    if pad_near_lake(field, shape, lake_shape, near_margin) {
+                        let min_allowed = lake.water_y + MIN_PAD_FLOOD_CLEARANCE_M
+                        if measured.stats.min_y < min_allowed {
+                            issues.push(AuditIssue {
+                                severity: .Error
+                                category: "pad_flood"
+                                target: pad.id.clone()
+                                message: "pad ${pad.id} min elevation is below flood clearance for lake ${lake.id}"
+                                location: .Some(measured.min_y_pos)
+                            })
+                        }
+                    }
+                }
+            }
+            region_stats.push(move measured.stats)
+        }
+    }
+
+    for ri in 0u64..input.road_checks.len() {
+        let rc = input.road_checks[ri]
+        if rc.observed_max_grade > rc.max_grade_limit + ROAD_GRADE_TOLERANCE {
+            let loc = steepest_point_on_polyline(field, rc.centerline.view_of())
+            issues.push(AuditIssue {
+                severity: .Error
+                category: "road_grade"
+                target: rc.id.clone()
+                message: "road ${rc.id} max grade exceeds limit"
+                location: loc
+            })
+        }
+    }
+
+    for ri in 0u64..input.river_monotonic.len() {
+        let rv = input.river_monotonic[ri]
+        if !rv.monotonic {
+            let loc = locate_river_issue(spec, field, rv.id)
+            issues.push(AuditIssue {
+                severity: .Error
+                category: "river_monotonicity"
+                target: rv.id.clone()
+                message: "river ${rv.id} fails downhill monotonicity invariant"
+                location: loc
+            })
+        }
+    }
+
+    let min_headroom_req = if std.f32.is_finite(input.min_cave_headroom_m) && input.min_cave_headroom_m > 0.0f32 {
+        input.min_cave_headroom_m
+    } else {
+        DEFAULT_MIN_CAVE_HEADROOM_M
+    }
+
+    let cave_checks = Vec.new<CaveClearanceCheck>()
+    for mi in 0u64..spec.modifiers.len() {
+        if spec.modifiers[mi] is .Cave { m } {
+            let cave = m
+            let check = audit_cave_clearance(spec, field, vol, cave, min_headroom_req)
+            if !check.ok {
+                issues.push(AuditIssue {
+                    severity: .Error
+                    category: "cave_clearance"
+                    target: cave.id.clone()
+                    message: "cave ${cave.id} vertical headroom is below required clearance"
+                    location: check.worst_location
+                })
+            }
+            cave_checks.push(move check)
+        }
+    }
+
+    let sightline_checks = Vec.with_capacity<ProfileReport>(input.sightlines.len())
+    for si in 0u64..input.sightlines.len() {
+        let q = input.sightlines[si]
+        let rep = sample_profile(spec, field, vol, q.name, q.from, q.to, q.eye_height, 64u64)
+        if !rep.sightline_clear {
+            issues.push(AuditIssue {
+                severity: .Error
+                category: "sightline"
+                target: q.name.clone()
+                message: "sightline ${q.name} is occluded"
+                location: rep.blocked_at
+            })
+        }
+        sightline_checks.push(move rep)
+    }
+
+    let ok = for i in 0u64..issues.len() {
+        if issues[i].severity is .Error { break false }
+    } else { true }
+
+    TerrainAudit {
+        ok
+        issues: move issues
+        region_stats: move region_stats
+        elevation_range
+        slope_histogram
+        cave_checks: move cave_checks
+        sightline_checks: move sightline_checks
+    }
+}
+
+priv struct MeasuredShape {
+    stats: RegionStats
+    min_y_pos: [f32; 3]
+    worst_slope_pos: [f32; 3]
+}
+
+priv fn measure_shape_stats(
+    field: TerrainField,
+    id: str,
+    kind: str,
+    shape: RegionShape,
+    interior_slope_inset: bool,
+) -> MeasuredShape {
+    let (lo, hi) = shape.aabb_xz()
+    let max_col = if field.cols > 0u64 { (field.cols - 1u64).to_f32() } else { 0.0f32 }
+    let max_row = if field.rows > 0u64 { (field.rows - 1u64).to_f32() } else { 0.0f32 }
+
+    let ix0 = pe_math.f32_clamp(std.f32.floor((lo[0u64] - field.bounds.min[0u64]) / pe_math.f32_max(field.step_x, 1.0e-6f32)), 0.0f32, max_col).to_u64()
+    let ix1 = pe_math.f32_clamp(std.f32.ceil((hi[0u64] - field.bounds.min[0u64]) / pe_math.f32_max(field.step_x, 1.0e-6f32)), 0.0f32, max_col).to_u64()
+    let iz0 = pe_math.f32_clamp(std.f32.floor((lo[1u64] - field.bounds.min[1u64]) / pe_math.f32_max(field.step_z, 1.0e-6f32)), 0.0f32, max_row).to_u64()
+    let iz1 = pe_math.f32_clamp(std.f32.ceil((hi[1u64] - field.bounds.min[1u64]) / pe_math.f32_max(field.step_z, 1.0e-6f32)), 0.0f32, max_row).to_u64()
+
+    let inset = pe_math.f32_max(field.step_x, field.step_z)
+
+    let count: u64 = 0u64
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+    let sum_y: f64 = 0.0f64
+    let min_y_pos: [f32; 3] = [0.0f32; 3]
+
+    let all_slope_sum: f64 = 0.0f64
+    let all_max_slope: f32 = 0.0f32
+    let all_worst_slope_pos: [f32; 3] = [0.0f32; 3]
+
+    let inner_count: u64 = 0u64
+    let inner_slope_sum: f64 = 0.0f64
+    let inner_max_slope: f32 = 0.0f32
+    let inner_worst_slope_pos: [f32; 3] = [0.0f32; 3]
+
+    if !field.is_empty() {
+        for iz in iz0..(iz1 + 1u64) {
+            for ix in ix0..(ix1 + 1u64) {
+                let w = field.cell_world_xz(ix, iz)
+                let sd = region_signed_distance(shape, w[0u64], w[1u64])
+                if sd > 0.0f32 { continue }
+                let idx = field.index(ix, iz)
+                let y = field.heights[idx]
+                let slope = field.slope_deg[idx]
+
+                count += 1u64
+                sum_y += y.to_f64()
+                if y < min_y { min_y = y; min_y_pos = [w[0u64], y, w[1u64]] }
+                if y > max_y { max_y = y }
+
+                all_slope_sum += slope.to_f64()
+                if slope >= all_max_slope {
+                    all_max_slope = slope
+                    all_worst_slope_pos = [w[0u64], y, w[1u64]]
+                }
+
+                if interior_slope_inset && sd <= -inset {
+                    inner_count += 1u64
+                    inner_slope_sum += slope.to_f64()
+                    if slope >= inner_max_slope {
+                        inner_max_slope = slope
+                        inner_worst_slope_pos = [w[0u64], y, w[1u64]]
+                    }
+                }
+            }
+        }
+    }
+
+    if count == 0u64 {
+        let c = shape.center_xz()
+        let cy = field.sample_height(c[0u64], c[1u64])
+        let cs = field.sample_slope_deg(c[0u64], c[1u64])
+        return MeasuredShape {
+            stats: RegionStats {
+                id: id.clone()
+                kind: kind.clone()
+                sample_count: 1u64
+                min_y: cy
+                max_y: cy
+                mean_y: cy
+                mean_slope_deg: cs
+                max_slope_deg: cs
+            }
+            min_y_pos: [c[0u64], cy, c[1u64]]
+            worst_slope_pos: [c[0u64], cy, c[1u64]]
+        }
+    }
+
+    let (mean_slope_deg, max_slope_deg, worst_slope_pos) = if interior_slope_inset && inner_count > 0u64 {
+        ((inner_slope_sum / inner_count.to_f64()).to_f32(), inner_max_slope, inner_worst_slope_pos)
+    } else {
+        ((all_slope_sum / count.to_f64()).to_f32(), all_max_slope, all_worst_slope_pos)
+    }
+
+    MeasuredShape {
+        stats: RegionStats {
+            id: id.clone()
+            kind: kind.clone()
+            sample_count: count
+            min_y
+            max_y
+            mean_y: (sum_y / count.to_f64()).to_f32()
+            mean_slope_deg
+            max_slope_deg
+        }
+        min_y_pos
+        worst_slope_pos
+    }
+}
+
+priv fn pad_near_lake(field: TerrainField, pad_shape: RegionShape, lake_shape: RegionShape, margin: f32) -> bool {
+    let (p_lo, p_hi) = pad_shape.aabb_xz()
+    let (l_lo, l_hi) = lake_shape.aabb_xz()
+    if p_hi[0u64] + margin < l_lo[0u64]
+        || p_lo[0u64] - margin > l_hi[0u64]
+        || p_hi[1u64] + margin < l_lo[1u64]
+        || p_lo[1u64] - margin > l_hi[1u64]
+    {
+        return false
+    }
+    let pc = pad_shape.center_xz()
+    if region_signed_distance(lake_shape, pc[0u64], pc[1u64]) <= margin { return true }
+    let lc = lake_shape.center_xz()
+    if region_signed_distance(pad_shape, lc[0u64], lc[1u64]) <= margin { return true }
+    if field.is_empty() { return false }
+
+    let max_col = (field.cols - 1u64).to_f32()
+    let max_row = (field.rows - 1u64).to_f32()
+    let ix0 = pe_math.f32_clamp(std.f32.floor((p_lo[0u64] - field.bounds.min[0u64]) / pe_math.f32_max(field.step_x, 1.0e-6f32)), 0.0f32, max_col).to_u64()
+    let ix1 = pe_math.f32_clamp(std.f32.ceil((p_hi[0u64] - field.bounds.min[0u64]) / pe_math.f32_max(field.step_x, 1.0e-6f32)), 0.0f32, max_col).to_u64()
+    let iz0 = pe_math.f32_clamp(std.f32.floor((p_lo[1u64] - field.bounds.min[1u64]) / pe_math.f32_max(field.step_z, 1.0e-6f32)), 0.0f32, max_row).to_u64()
+    let iz1 = pe_math.f32_clamp(std.f32.ceil((p_hi[1u64] - field.bounds.min[1u64]) / pe_math.f32_max(field.step_z, 1.0e-6f32)), 0.0f32, max_row).to_u64()
+
+    for iz in iz0..(iz1 + 1u64) {
+        for ix in ix0..(ix1 + 1u64) {
+            let w = field.cell_world_xz(ix, iz)
+            if region_signed_distance(pad_shape, w[0u64], w[1u64]) <= 0.0f32
+                && region_signed_distance(lake_shape, w[0u64], w[1u64]) <= margin
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_elevation_range(field: TerrainField) -> [f32; 2] {
+    if field.heights.is_empty() { return [0.0f32, 0.0f32] }
+    let lo: f32 = std.f32.INFINITY
+    let hi: f32 = std.f32.NEG_INFINITY
+    for i in 0u64..field.heights.len() {
+        let h = field.heights[i]
+        if std.f32.is_finite(h) {
+            lo = pe_math.f32_min(lo, h)
+            hi = pe_math.f32_max(hi, h)
+        }
+    }
+    if std.f32.is_finite(lo) && std.f32.is_finite(hi) { [lo, hi] } else { [0.0f32, 0.0f32] }
+}
+
+priv fn compute_slope_histogram(field: TerrainField) -> SlopeHistogram {
+    if field.slope_deg.is_empty() { return SlopeHistogram.default() }
+    let c0: u64 = 0u64; let c1: u64 = 0u64; let c2: u64 = 0u64; let c3: u64 = 0u64
+    for i in 0u64..field.slope_deg.len() {
+        let s = field.slope_deg[i]
+        if s < 15.0f32 { c0 += 1u64 }
+        else if s < 30.0f32 { c1 += 1u64 }
+        else if s < 45.0f32 { c2 += 1u64 }
+        else { c3 += 1u64 }
+    }
+    let inv = 100.0f32 / field.slope_deg.len().to_f32()
+    SlopeHistogram {
+        flat_0_15: c0.to_f32() * inv
+        gentle_15_30: c1.to_f32() * inv
+        steep_30_45: c2.to_f32() * inv
+        cliff_45_plus: c3.to_f32() * inv
+    }
+}
+
+priv fn steepest_point_on_polyline(field: TerrainField, pts: [[f32; 2]]) -> Option<[f32; 3]> {
+    if pts.is_empty() { return .None }
+    if pts.len() == 1u64 {
+        let x = pts[0u64][0u64]; let z = pts[0u64][1u64]
+        return .Some([x, field.sample_height(x, z), z])
+    }
+    let best_grade: f32 = -1.0f32
+    let best_pos: [f32; 3] = [pts[0u64][0u64], field.sample_height(pts[0u64][0u64], pts[0u64][1u64]), pts[0u64][1u64]]
+    for i in 0u64..(pts.len() - 1u64) {
+        let a = pts[i]; let b = pts[i + 1u64]
+        let dx = b[0u64] - a[0u64]; let dz = b[1u64] - a[1u64]
+        let ds = std.f32.sqrt(dx * dx + dz * dz)
+        if ds <= 1.0e-6f32 { continue }
+        let h0 = field.sample_height(a[0u64], a[1u64])
+        let h1 = field.sample_height(b[0u64], b[1u64])
+        let grade = std.f32.abs(h1 - h0) / ds
+        if grade > best_grade {
+            best_grade = grade
+            let mx = 0.5f32 * (a[0u64] + b[0u64])
+            let mz = 0.5f32 * (a[1u64] + b[1u64])
+            best_pos = [mx, field.sample_height(mx, mz), mz]
+        }
+    }
+    .Some(best_pos)
+}
+
+priv fn locate_river_issue(spec: TerrainSpec, field: TerrainField, river_id: str) -> Option<[f32; 3]> {
+    for mi in 0u64..spec.modifiers.len() {
+        if spec.modifiers[mi] is .River { m } {
+            let r = m
+            if r.id != river_id { continue }
+            if r.source is .Spline { points } {
+                if points.is_empty() { return .None }
+                for i in 0u64..(points.len() - 1u64) {
+                    let h0 = field.sample_height(points[i][0u64], points[i][1u64])
+                    let h1 = field.sample_height(points[i + 1u64][0u64], points[i + 1u64][1u64])
+                    if h1 > h0 + 0.05f32 {
+                        return .Some([points[i + 1u64][0u64], h1, points[i + 1u64][1u64]])
+                    }
+                }
+                let mid = points[points.len() / 2u64]
+                return .Some([mid[0u64], field.sample_height(mid[0u64], mid[1u64]), mid[1u64]])
+            }
+        }
+    }
+    .None
+}
+
+priv fn audit_cave_clearance(
+    spec: TerrainSpec,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    cave: CaveModifier,
+    required_headroom_m: f32,
+) -> CaveClearanceCheck {
+    let first_pt: Option<[f32; 3]> = if !cave.points.is_empty() { .Some(cave.points[0u64]) } else { .None }
+    let .Some(vol) = compiled_vol else {
+        return CaveClearanceCheck {
+            id: cave.id.clone(), ok: false, stations_checked: 0u64,
+            min_headroom_m: 0.0f32, required_headroom_m, worst_location: first_pt,
+        }
+    }
+    if cave.points.len() < 2u64 {
+        return CaveClearanceCheck {
+            id: cave.id.clone(), ok: false, stations_checked: 0u64,
+            min_headroom_m: 0.0f32, required_headroom_m, worst_location: first_pt,
+        }
+    }
+
+    let stations = Vec.new<([f32; 3], f32)>()
+    for i in 0u64..(cave.points.len() - 1u64) {
+        let a = pe_math.Vec3.from_array(cave.points[i])
+        let b = pe_math.Vec3.from_array(cave.points[i + 1u64])
+        let ra = pe_math.f32_max(if i < cave.radii.len() { cave.radii[i] } else { cave.radius }, 0.25f32)
+        let rb = pe_math.f32_max(if i + 1u64 < cave.radii.len() { cave.radii[i + 1u64] } else { cave.radius }, 0.25f32)
+        let seg_len = b.sub(a).length()
+        let target_ds = pe_math.f32_clamp(pe_math.f32_min(ra, rb) * 0.6f32, 1.0f32, 3.0f32)
+        let sub = art.clamp_u64(std.f32.ceil(seg_len / target_ds).to_u64(), 1u64, 1024u64)
+        let start_k: u64 = if i == 0u64 { 0u64 } else { 1u64 }
+        for k in start_k..(sub + 1u64) {
+            let t = k.to_f32() / sub.to_f32()
+            let p = a.lerp(b, t)
+            let r = ra + (rb - ra) * t
+            stations.push(([p.x, p.y, p.z], r))
+        }
+    }
+
+    let enclosed_min: f32 = std.f32.INFINITY
+    let worst_loc: Option<[f32; 3]> = .None
+
+    for si in 0u64..stations.len() {
+        let pt = stations[si].0
+        let r = stations[si].1
+        let x = pt[0u64]; let cy = pt[1u64]; let z = pt[2u64]
+        let ground_y = field.sample_height(x, z)
+        let margin = r + pe_math.f32_max(cave.roughness_amplitude, 0.0f32) + 4.0f32
+        let y_lo = pe_math.f32_min(cy - margin, spec.bounds.min_y - 2.0f32)
+        let y_hi = pe_math.f32_min(pe_math.f32_max(cy + margin, ground_y + 2.0f32), spec.bounds.max_y + 4.0f32)
+        let step = pe_math.f32_clamp(r * 0.12f32, 0.1f32, 0.25f32)
+
+        let hits = raycast_column(vol, spec, field, x, z, y_lo, y_hi, step)
+        let s_start = vol.evaluate(spec, field, pe_math.Vec3.new(x, y_lo, z)).sdf
+
+        let in_air = s_start > 0.0f32
+        let air_start: Option<f32> = if in_air { .Some(y_lo) } else { .None }
+        let cavities = Vec.new<(f32, f32)>()
+        for hi in 0u64..hits.len() {
+            if !in_air {
+                in_air = true
+                air_start = .Some(hits[hi].y)
+            } else {
+                in_air = false
+                if air_start is .Some(yf) {
+                    cavities.push((yf, hits[hi].y))
+                    air_start = .None
+                }
+            }
+        }
+        let open_sky_floor: Option<f32> = if in_air { air_start } else { .None }
+
+        let found_containing: Option<f32> = .None
+        for ci in 0u64..cavities.len() {
+            let yf = cavities[ci].0; let yc = cavities[ci].1
+            if cy >= yf - 0.05f32 && cy <= yc + 0.05f32 {
+                found_containing = .Some(pe_math.f32_max(yc - yf, 0.0f32))
+                break
+            }
+        }
+
+        let station_headroom: Option<f32> = if found_containing is .Some(h) {
+            .Some(h)
+        } else if open_sky_floor is .Some(yf) {
+            if cy >= yf - 0.05f32 {
+                .None
+            } else {
+                let band_lo = cy - r
+                let band_hi = cy + r
+                let best_ov: Option<f32> = .None
+                for ci in 0u64..cavities.len() {
+                    let cyf = cavities[ci].0; let cyc = cavities[ci].1
+                    if cyc >= band_lo && cyf <= band_hi {
+                        let hh = pe_math.f32_max(cyc - cyf, 0.0f32)
+                        best_ov = match best_ov {
+                            .Some(a) => .Some(pe_math.f32_max(a, hh))
+                            .None => .Some(hh)
+                        }
+                    }
+                }
+                if best_ov is .Some(h) { .Some(h) }
+                else if yf <= band_hi && cy >= ground_y - 0.25f32 { .None }
+                else { .Some(0.0f32) }
+            }
+        } else {
+            let band_lo = cy - r
+            let band_hi = cy + r
+            let best_ov: Option<f32> = .None
+            for ci in 0u64..cavities.len() {
+                let cyf = cavities[ci].0; let cyc = cavities[ci].1
+                if cyc >= band_lo && cyf <= band_hi {
+                    let hh = pe_math.f32_max(cyc - cyf, 0.0f32)
+                    best_ov = match best_ov {
+                        .Some(a) => .Some(pe_math.f32_max(a, hh))
+                        .None => .Some(hh)
+                    }
+                }
+            }
+            match best_ov {
+                .Some(h) => .Some(h)
+                .None => .Some(0.0f32)
+            }
+        }
+
+        if station_headroom is .Some(headroom) {
+            if headroom < enclosed_min {
+                enclosed_min = headroom
+                worst_loc = .Some(pt)
+            }
+        }
+    }
+
+    let (min_headroom_m, ok) = if std.f32.is_finite(enclosed_min) {
+        (enclosed_min, enclosed_min >= required_headroom_m)
+    } else {
+        (pe_math.f32_max(spec.bounds.height(), required_headroom_m), true)
+    }
+
+    CaveClearanceCheck {
+        id: cave.id.clone()
+        ok
+        stations_checked: stations.len()
+        min_headroom_m
+        required_headroom_m
+        worst_location: if ok { .None } else { worst_loc }
+    }
+}

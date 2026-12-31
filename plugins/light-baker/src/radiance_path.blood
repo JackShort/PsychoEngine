@@ -1,0 +1,556 @@
+/// The light at a texel: sky, sun, lamps and bounces.
+namespace pe_light_baker
+
+// ============================================================================
+// Sky Dome, Direct Sun/Lamps & Multi-Bounce Path Evaluation
+// ============================================================================
+
+/// Evaluates incoming sky dome radiance along `dir` (optional loaded 9-band SH sky or analytical dome).
+@deterministic
+pub fn eval_scene_sky(env: BakeEnvironment, sky_sh: Option<[pe_math.Vec4; 9]>, dir: pe_math.Vec3) -> pe_math.Vec3 {
+    if sky_sh is .Some(bands) {
+        return art.sh_diffuse(bands, dir)
+    }
+    if dir.y >= 0.0f32 {
+        let t = std.f32.pow(pe_math.f32_clamp(dir.y, 0.0f32, 1.0f32), 0.65f32)
+        let sky = env.sky_horizon.lerp(env.sky_zenith, t)
+        // Subtle circumsolar atmospheric glow (excludes the sharp live sun disc itself)
+        let cos_s = pe_math.f32_max(dir.dot(env.sun_dir), 0.0f32)
+        let halo = cos_s * cos_s * cos_s * cos_s * 0.12f32 * pe_math.f32_min(env.sun_strength, 4.0f32)
+        return sky.add(pe_math.Vec3.new(1.0f32, 0.94f32, 0.84f32).scale(halo))
+    }
+    let sky_avg = env.sky_horizon.add(env.sky_zenith).scale(0.5f32)
+    let sun_lit = pe_math.f32_max(env.sun_dir.y, 0.0f32) * env.sun_strength * 0.35f32
+    let ground_lit = sky_avg.add(pe_math.Vec3.new(1.0f32, 0.95f32, 0.86f32).scale(sun_lit))
+    env.ground_albedo.mul(ground_lit)
+}
+
+/// Evaluates direct live sun + live scene lamps arriving at surface point `(pos, n, geo_n)` (irradiance, before albedo/PI).
+@deterministic
+pub fn eval_direct_irradiance(
+    bvh: BakeBvh,
+    tris: [BakeTri],
+    mats: [BakeMat],
+    lamps: [BakeLamp],
+    env: BakeEnvironment,
+    pos: pe_math.Vec3,
+    n: pe_math.Vec3,
+    geo_n: pe_math.Vec3,
+) -> pe_math.Vec3 {
+    let irr = pe_math.Vec3.zero()
+    let nudge = pt_nudge(pos)
+    let shadow_o = pos.add(geo_n.scale(nudge))
+
+    // 1. Directional sun
+    if env.sun_strength > 0.0f32 {
+        let ndl = n.dot(env.sun_dir)
+        if ndl > 0.0f32 && geo_n.dot(env.sun_dir) > 0.0f32 {
+            let vis = trace_shadow_transmittance(bvh, tris, mats, shadow_o, env.sun_dir, 1.0e-4f32, PT_FAR)
+            if vis > 0.0f32 {
+                let sun_rgb = pe_math.Vec3.new(1.0f32, 0.95f32, 0.86f32).scale(env.sun_strength * 2.4f32)
+                irr = irr.add(sun_rgb.scale(ndl * vis))
+            }
+        }
+    }
+
+    // 2. Point / spot / area scene lamps
+    for i in 0u64..lamps.len() {
+        let lp = lamps[i]
+        let to_l = lp.pos.sub(pos)
+        let d2 = to_l.length_squared()
+        if d2 <= 1.0e-6f32 || d2 >= lp.radius * lp.radius { continue }
+        let d = std.f32.sqrt(d2)
+        let ldir = to_l.scale(1.0f32 / d)
+        let ndl = n.dot(ldir)
+        if ndl <= 0.0f32 || geo_n.dot(ldir) <= 0.0f32 { continue }
+        let spot_f: f32 = if lp.is_spot {
+            let ca = ldir.neg().dot(lp.dir)
+            if ca <= lp.cos_outer { continue }
+            let span = pe_math.f32_max(lp.cos_inner - lp.cos_outer, 1.0e-4f32)
+            let t = pe_math.f32_clamp((ca - lp.cos_outer) / span, 0.0f32, 1.0f32)
+            t * t * (3.0f32 - 2.0f32 * t)
+        } else {
+            1.0f32
+        }
+        let ratio = d / lp.radius
+        let r2 = ratio * ratio
+        let w_raw = pe_math.f32_clamp(1.0f32 - r2 * r2, 0.0f32, 1.0f32)
+        let win = w_raw * w_raw
+        let soft_d2 = d2 + pe_math.f32_max(lp.source_radius * lp.source_radius, 0.04f32)
+        let atten = lp.watts * win / soft_d2
+        if atten * spot_f * ndl < 1.0e-5f32 { continue }
+        let vis = trace_shadow_transmittance(bvh, tris, mats, shadow_o, ldir, 1.0e-4f32, pe_math.f32_max(d - nudge * 2.0f32, 1.0e-4f32))
+        if vis > 0.0f32 {
+            irr = irr.add(lp.color.scale(atten * spot_f * ndl * vis))
+        }
+    }
+    irr
+}
+
+@derive(Copy)
+pub struct PathResult {
+    pub radiance: pe_math.Vec3
+    pub buried: bool
+    pub first_t: f32
+}
+
+/// Traces one Monte Carlo radiance path through `bvh` up to `bounces` scatters (`path_trace.wgsl::pt_path`).
+/// At `bounces == 0`, returns direct sky + emissive seen along the ray with zero surface scatters.
+/// At `bounces >= 1`, each hit surface bounces direct sun, direct lamps, emissive, and further indirect light!
+@deterministic
+pub fn trace_bake_path(
+    bvh: BakeBvh,
+    tris: [BakeTri],
+    mats: [BakeMat],
+    lamps: [BakeLamp],
+    env: BakeEnvironment,
+    sky_sh: Option<[pe_math.Vec4; 9]>,
+    start_o: pe_math.Vec3,
+    start_d: pe_math.Vec3,
+    bounces: u32,
+    sample_idx: u32,
+    pixel_seed: u32,
+    pair_start: u32,
+) -> PathResult {
+    let o = start_o
+    let d = start_d
+    let throughput = pe_math.Vec3.one()
+    let rad = pe_math.Vec3.zero()
+    let first_t = PT_FAR
+    let pair = pair_start
+    let depth: u32 = 0u32
+    let glass_hops: u32 = 0u32
+
+    loop {
+        let hit = trace_closest_bvh(bvh, tris, o, d, 1.0e-4f32, PT_FAR)
+        if !hit.hit {
+            rad = rad.add(throughput.mul(eval_scene_sky(env, sky_sh, d)))
+            return PathResult { radiance: sanitize_rgb(rad), buried: false, first_t }
+        }
+        if depth == 0u32 && glass_hops == 0u32 {
+            first_t = hit.t
+        }
+        let tri = tris[hit.tri_idx.to_u64()]
+        let mat = mats[tri.mat_idx.to_u64()]
+        let hit_p = o.add(d.scale(hit.t))
+        let front = d.dot(tri.geo_n) < 0.0f32
+
+        // Glass transmission / Fresnel reflection without consuming a diffuse bounce
+        if mat.is_glass {
+            if glass_hops >= 6u32 {
+                return PathResult { radiance: sanitize_rgb(rad), buried: false, first_t }
+            }
+            glass_hops += 1u32
+            let gn = if front { tri.geo_n } else { tri.geo_n.neg() }
+            let cos_i = pe_math.f32_clamp(d.neg().dot(gn), 0.0f32, 1.0f32)
+            let f0_r = (1.0f32 - mat.ior) / (1.0f32 + mat.ior)
+            let f0 = f0_r * f0_r
+            let om = 1.0f32 - cos_i
+            let om2 = om * om
+            let fresnel = f0 + (1.0f32 - f0) * om2 * om2 * om
+            pair += 1u32
+            let rnd = pt_sobol_pair(sample_idx, pixel_seed, pair)
+            let nudge = pt_nudge(hit_p)
+            if rnd[0u64] < fresnel {
+                d = d.sub(gn.scale(2.0f32 * d.dot(gn))).normalize()
+                o = hit_p.add(gn.scale(nudge))
+            } else {
+                // Straight pass-through with subtle glass tint (thin pane approximation)
+                throughput = throughput.mul(mat.albedo.lerp(pe_math.Vec3.one(), 0.7f32))
+                o = hit_p.sub(gn.scale(nudge))
+            }
+            continue
+        }
+
+        // Backface hit on first step means starting point is buried inside solid geometry!
+        if !front {
+            if depth == 0u32 && glass_hops == 0u32 {
+                return PathResult { radiance: pe_math.Vec3.zero(), buried: true, first_t }
+            }
+            return PathResult { radiance: sanitize_rgb(rad), buried: false, first_t }
+        }
+
+        // Interpolated smooth normal facing the incoming ray
+        let w0 = 1.0f32 - hit.u - hit.v
+        let n_interp = tri.n0.scale(w0).add(tri.n1.scale(hit.u)).add(tri.n2.scale(hit.v)).normalize_or_zero()
+        let n = if n_interp.length_squared() > 0.01f32 && n_interp.dot(tri.geo_n) > 0.0f32 { n_interp } else { tri.geo_n }
+
+        // Emissive contribution (glowing surfaces)
+        if max_comp3(mat.emission) > 0.0f32 {
+            rad = rad.add(throughput.mul(mat.emission))
+        }
+
+        // Stop if we've reached the requested scatter depth (`bounces == 0` -> no bounce scatters!)
+        if depth >= bounces {
+            return PathResult { radiance: sanitize_rgb(rad), buried: false, first_t }
+        }
+
+        // Direct sun + lamps arriving at this hit point and bouncing toward the caller!
+        let direct_irr = eval_direct_irradiance(bvh, tris, mats, lamps, env, hit_p, n, tri.geo_n)
+        let diff_brdf = mat.albedo.scale((1.0f32 - mat.metallic) / pe_math.PI_F32)
+        rad = rad.add(throughput.mul(diff_brdf).mul(direct_irr))
+
+        // Sample next bounce direction (metallic/specular reflection vs diffuse cosine hemisphere)
+        pair += 1u32
+        let rnd = pt_sobol_pair(sample_idx, pixel_seed, pair)
+        let spec_prob = pe_math.f32_clamp(mat.metallic * 0.85f32 + (1.0f32 - mat.roughness) * 0.15f32, 0.0f32, 0.95f32)
+        pair += 1u32
+        let pick = pt_sobol_pair(sample_idx, pixel_seed, pair)
+        let next_d = if pick[0u64] < spec_prob {
+            let refl = d.sub(n.scale(2.0f32 * d.dot(n))).normalize()
+            let spread = mat.roughness * mat.roughness
+            let pert = cosine_hemisphere(refl, rnd[0u64], rnd[1u64])
+            let cand = refl.lerp(pert, spread).normalize_or_zero()
+            let spec_col = pe_math.Vec3.splat(0.04f32).lerp(mat.albedo, mat.metallic)
+            throughput = throughput.mul(spec_col.scale(1.0f32 / pe_math.f32_max(spec_prob, 0.05f32)))
+            cand
+        } else {
+            let diff_w = mat.albedo.scale((1.0f32 - mat.metallic) / pe_math.f32_max(1.0f32 - spec_prob, 0.05f32))
+            throughput = throughput.mul(diff_w)
+            cosine_hemisphere(n, rnd[0u64], rnd[1u64])
+        }
+
+        if next_d.dot(tri.geo_n) <= 1.0e-4f32 || max_comp3(throughput) <= 1.0e-5f32 {
+            return PathResult { radiance: sanitize_rgb(rad), buried: false, first_t }
+        }
+
+        // Russian roulette after 3 bounces
+        depth += 1u32
+        if depth >= 3u32 {
+            let live = pe_math.f32_min(0.95f32, max_comp3(throughput) * 1.4f32)
+            if pick[1u64] >= live {
+                return PathResult { radiance: sanitize_rgb(rad), buried: false, first_t }
+            }
+            throughput = throughput.scale(1.0f32 / live)
+        }
+
+        o = hit_p.add(tri.geo_n.scale(pt_nudge(hit_p)))
+        d = next_d
+    }
+}
+
+// ============================================================================
+// Texel Sampling, Incremental Re-Bake & `SimPool` Parallel Part Baker
+// ============================================================================
+
+@derive(Copy)
+priv struct TexelTraceOut {
+    pub index: u32
+    pub valid: bool
+    pub value: [f32; 12]
+    pub bright: f32
+    pub error: f32
+    pub dropped_lum: f64
+    pub total_lum: f64
+}
+
+/// Traces `samples` paths for a single `CoverTexel` matching `path_bake.wgsl::path_bake` 1:1.
+@deterministic
+priv fn trace_one_texel(
+    scene: BakeScene,
+    texel: CoverTexel,
+    samples: u32,
+    bounces: u32,
+    clamp_max: Option<f32>,
+    seed: u32,
+    place_salt: u32,
+) -> TexelTraceOut {
+    let n_samp = if samples < 4u32 { 4u32 } else { samples }
+    let pixel_seed = pt_hash(texel.index ^ pt_hash(seed ^ place_salt))
+    let sum_a = pe_math.Vec3.zero()
+    let sum_br = pe_math.Vec3.zero()
+    let sum_bg = pe_math.Vec3.zero()
+    let sum_bb = pe_math.Vec3.zero()
+    let lum_sum: f64 = 0.0
+    let lum_sq: f64 = 0.0
+    let drop_lum: f64 = 0.0
+    let tot_lum: f64 = 0.0
+    let valid_n: u32 = 0u32
+
+    for s in 0u32..n_samp {
+        let pick = pt_sobol_pair(s, pixel_seed, 1u32)
+        let qi_raw = std.f32.floor(pick[0u64] * 4.0f32).to_u64()
+        let qi = if qi_raw > 3u64 { 3u64 } else { qi_raw }
+        let sp = texel.spots[qi]
+        let tri = scene.tris[sp.tri_id.to_u64()]
+        let w0 = 1.0f32 - sp.u - sp.v
+        let p = tri.v0.add(tri.e1.scale(sp.u)).add(tri.e2.scale(sp.v))
+        let n_avg = tri.n0.add(tri.n1).add(tri.n2)
+        let g = if tri.geo_n.dot(n_avg) >= 0.0f32 { tri.geo_n } else { tri.geo_n.neg() }
+        let n_i = tri.n0.scale(w0).add(tri.n1.scale(sp.u)).add(tri.n2.scale(sp.v)).normalize_or_zero()
+        let n = if n_i.length_squared() > 0.01f32 && n_i.dot(g) > 0.0f32 { n_i } else { g }
+
+        // Half cosine-weighted, half uniform hemisphere (`path_bake.wgsl` 1:1)
+        let r = pt_sobol_pair(s, pixel_seed, 2u32)
+        let even = pick[1u64] < 0.5f32
+        let c = if even { 1.0f32 - r[0u64] } else { std.f32.sqrt(pe_math.f32_max(1.0f32 - r[0u64], 0.0f32)) }
+        let across = std.f32.sqrt(pe_math.f32_max(1.0f32 - c * c, 0.0f32))
+        let (sin_p, cos_p) = std.f32.sin_cos(pe_math.TAU_F32 * r[1u64])
+        let to = pe_math.Vec3.new(across * cos_p, across * sin_p, c)
+        let density = (c + 0.5f32) / pe_math.TAU_F32
+        let (t_ax, b_ax) = pt_basis(n)
+        let d = t_ax.scale(to.x).add(b_ax.scale(to.y)).add(n.scale(to.z)).normalize()
+        let under = d.dot(g)
+        if under < 1.0e-3f32 {
+            d = d.add(g.scale(2.0e-3f32 - 2.0f32 * pe_math.f32_min(under, 0.0f32))).normalize()
+        }
+
+        let res = trace_bake_path(
+            scene.bvh, scene.tris.view_of(), scene.mats.view_of(), scene.lamps.view_of(),
+            scene.env, scene.sky_sh, p.add(g.scale(pt_nudge(p))), d, bounces, s, pixel_seed, 3u32,
+        )
+        if res.buried { continue }
+        let light = res.radiance
+        let raw_lum = field_brightness([light.x, light.y, light.z]).to_f64()
+        if clamp_max is .Some(cap) {
+            let peak = max_comp3(light)
+            if peak > cap && peak > 1.0e-9f32 {
+                let sc = cap / peak
+                light = light.scale(sc)
+                drop_lum += raw_lum * (1.0 - sc.to_f64())
+            }
+        }
+        tot_lum += raw_lum
+        let weighted = light.scale(1.0f32 / (pe_math.PI_F32 * density))
+        let fit = pb_fit(c)
+        let lean = t_ax.scale(to.x * fit[1u64]).add(b_ax.scale(to.y * fit[1u64])).add(n.scale(fit[0u64]))
+        let l_val = field_brightness([weighted.x, weighted.y, weighted.z]).to_f64() * c.to_f64()
+        sum_a = sum_a.add(weighted.scale(c - fit[0u64]))
+        sum_br = sum_br.add(lean.scale(weighted.x))
+        sum_bg = sum_bg.add(lean.scale(weighted.y))
+        sum_bb = sum_bb.add(lean.scale(weighted.z))
+        lum_sum += l_val
+        lum_sq += l_val * l_val
+        valid_n += 1u32
+    }
+
+    // Reject buried texels (`inside(n, samples, lum_sum)`): < 1/4 valid rays -> treat as inside wall
+    if valid_n == 0u32 || valid_n * 4u32 < n_samp {
+        return TexelTraceOut {
+            index: texel.index, valid: false, value: [0.0f32; 12], bright: 0.0f32, error: 0.0f32,
+            dropped_lum: drop_lum, total_lum: tot_lum,
+        }
+    }
+    let nf = valid_n.to_f32()
+    let inv_n = 1.0f32 / nf
+    let val: [f32; 12] = [
+        sum_a.x * inv_n, sum_a.y * inv_n, sum_a.z * inv_n,
+        sum_br.x * inv_n, sum_br.y * inv_n, sum_br.z * inv_n,
+        sum_bg.x * inv_n, sum_bg.y * inv_n, sum_bg.z * inv_n,
+        sum_bb.x * inv_n, sum_bb.y * inv_n, sum_bb.z * inv_n,
+    ]
+    let br = (lum_sum / nf.to_f64()).to_f32()
+    let denom = if valid_n > 1u32 { (valid_n - 1u32).to_f64() } else { 1.0 }
+    let variance = pe_math.f64_max(lum_sq / nf.to_f64() - br.to_f64() * br.to_f64(), 0.0) / denom
+    TexelTraceOut {
+        index: texel.index, valid: true, value: val, bright: br, error: variance.to_f32(),
+        dropped_lum: drop_lum, total_lum: tot_lum,
+    }
+}
+
+/// Runs `trace_one_texel` across a slice of `CoverTexel`s using `std.sync.SimPool` (bit-exact 1T == NT).
+@deterministic
+priv fn trace_texel_batch(
+    scene: BakeScene,
+    texels: [CoverTexel],
+    samples: u32,
+    bounces: u32,
+    clamp_max: Option<f32>,
+    seed: u32,
+    place_salt: u32,
+) -> Vec<TexelTraceOut> {
+    let n = texels.len()
+    let zero = TexelTraceOut {
+        index: 0u32, valid: false, value: [0.0f32; 12], bright: 0.0f32, error: 0.0f32,
+        dropped_lum: 0.0, total_lum: 0.0,
+    }
+    let out = Vec.filled<TexelTraceOut>(n, zero)
+    if n == 0u64 { return out }
+    let chunk: u64 = 16u64
+    if n >= chunk && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<TexelTraceOut>(mut out.items.slice_mut(0u64, n), chunk, |ci: u64, mut slot: [TexelTraceOut]| {
+            let base_i = ci * chunk
+            for k in 0u64..slot.len() {
+                slot[k] = trace_one_texel(scene, texels[base_i + k], samples, bounces, clamp_max, seed, place_salt)
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            out[i] = trace_one_texel(scene, texels[i], samples, bounces, clamp_max, seed, place_salt)
+        }
+    }
+    out
+}
+
+pub struct PartBakeReport {
+    pub texels: Vec<u32>
+    pub kept_whole: bool
+    pub traced_texels: u64
+    pub noise_sum: f64
+    pub noise_count: u64
+    pub bright_sum: f64
+    pub dropped_sum: f64
+}
+
+/// Computes which tiles of `part` lie within `AGAIN_REACH`/`AGAIN_FAR` of any changed/gone box (`again.rs::near` 1:1).
+@deterministic
+priv fn part_near_tiles(part: BakePart, tris: [BakeTri], texels: [CoverTexel], change_boxes: [[f32; 6]]) -> Vec<bool> {
+    let dims = again_tiles_dims(part.block.size)
+    let out = Vec.filled<bool>(dims[0u64] * dims[1u64], false)
+    let relevant = Vec.new<[f32; 6]>()
+    for ci in 0u64..change_boxes.len() {
+        if aabb_near_change(part.bounds, change_boxes[ci]) {
+            relevant.push(change_boxes[ci])
+        }
+    }
+    if relevant.is_empty() { return out }
+    let w = part.block.size[0u64]
+    for ti in 0u64..texels.len() {
+        let t = texels[ti]
+        let tile_i = again_tile_idx([t.index % w, t.index / w], part.block.size)
+        if out[tile_i] { continue }
+        let sp = t.spots[0u64]
+        let tri = tris[sp.tri_id.to_u64()]
+        let p = tri.v0.add(tri.e1.scale(sp.u)).add(tri.e2.scale(sp.v))
+        let pb: [f32; 6] = [p.x, p.y, p.z, p.x, p.y, p.z]
+        for ri in 0u64..relevant.len() {
+            if aabb_near_change(pb, relevant[ri]) { out[tile_i] = true; break }
+        }
+    }
+    out
+}
+
+/// Bakes one `BakePart` (full or incremental via `old_words` + `change_boxes`) with `calm`,
+/// `smooth`, `fill`, `close`, and 2/4-layer `rgb9e5ufloat` packing.
+@deterministic
+pub fn bake_scene_part(
+    scene: BakeScene,
+    part_idx: u64,
+    trace: TraceOptions,
+    old_words: Option<Vec<u32>>,
+    change_boxes: [[f32; 6]],
+) -> PartBakeReport {
+    let part = scene.parts[part_idx]
+    let size = part.block.size
+    let area = size[0u64].to_u64() * size[1u64].to_u64()
+    let layers: u64 = if trace.shared { 2u64 } else { 4u64 }
+    let cover = build_cover(part.faces.view_of(), size)
+    let field = Field.new(size, cover.chart.clone())
+
+    // Incremental check when a previous bake of the same digest & size exists
+    let stays_opt: Option<Stays> = .None
+    if old_words is .Some(prev) {
+        if prev.len() == area * layers {
+            let near = part_near_tiles(part, scene.tris.view_of(), cover.texels.view_of(), change_boxes)
+            let w = size[0u64]
+            let few = cover.texels.len() < 256u64
+            let probe_list = Vec.new<CoverTexel>()
+            for i in 0u64..cover.texels.len() {
+                let t = cover.texels[i]
+                let tx = t.index % w; let ty = t.index / w
+                if !near[again_tile_idx([tx, ty], size)] && (few || ((tx % AGAIN_STEP) == 1u32 && (ty % AGAIN_STEP) == 1u32)) {
+                    probe_list.push(t)
+                }
+            }
+            let dirty = Vec.filled<bool>(near.len(), false)
+            for i in 0u64..near.len() { dirty[i] = near[i] }
+            if !probe_list.is_empty() {
+                let probe_samps = if trace.samples < 32u32 { trace.samples } else { 32u32 }
+                let probed = trace_texel_batch(scene, probe_list.view_of(), probe_samps, trace.bounces, trace.clamp, trace.seed ^ 0xa9a1_0001u32, part.block.place)
+                let found = Vec.new<AgainFound>()
+                for pi in 0u64..probed.len() {
+                    let r = probed[pi]
+                    if !r.valid { continue }
+                    let idx_u = r.index.to_u64()
+                    let old_w = Vec.with_capacity<u32>(layers)
+                    for l in 0u64..layers { old_w.push(prev[l * area + idx_u]) }
+                    let was_rgb = field_even_from_words(old_w.view_of())
+                    let was_br = field_brightness(was_rgb)
+                    let ratio = pe_math.f32_clamp(was_br / pe_math.f32_max(r.bright, 1.0e-12f32), 0.5f32, 2.0f32)
+                    found.push(AgainFound {
+                        at: [r.index % w, r.index / w]
+                        more: [r.value[0u64] - was_rgb[0u64], r.value[1u64] - was_rgb[1u64], r.value[2u64] - was_rgb[2u64]]
+                        was: was_br
+                        error: std.f32.sqrt(pe_math.f32_max(r.error, 0.0f32)) * ratio
+                    })
+                }
+                let ch = tiles_changed(found.view_of(), size)
+                for i in 0u64..dirty.len() { dirty[i] = dirty[i] || ch[i] }
+            }
+            let any_dirty = false
+            for i in 0u64..dirty.len() { if dirty[i] { any_dirty = true; break } }
+            if !any_dirty {
+                return PartBakeReport {
+                    texels: prev.clone()
+                    kept_whole: true
+                    traced_texels: 0u64
+                    noise_sum: 0.0, noise_count: 0u64, bright_sum: 0.0, dropped_sum: 0.0
+                }
+            }
+            stays_opt = .Some(Stays.new(dirty.view_of(), size, prev.clone()))
+        }
+    }
+
+    // Filter texels to trace, seeding kept tiles into `field` so boundaries blend smoothly
+    let to_trace = Vec.new<CoverTexel>()
+    if stays_opt is .Some(st) {
+        for i in 0u64..cover.texels.len() {
+            let t = cover.texels[i]
+            let idx_u = t.index.to_u64()
+            if st.holds(t.index, size) {
+                let old_w = Vec.with_capacity<u32>(layers)
+                for l in 0u64..layers { old_w.push(st.words[l * area + idx_u]) }
+                let v = field_unpack_value(old_w.view_of())
+                let n = scene.tris[t.spots[0u64].tri_id.to_u64()].geo_n
+                let c0 = v[0u64] + std.f32.abs(pe_math.Vec3.new(v[3u64], v[4u64], v[5u64]).dot(n))
+                let c1 = v[1u64] + std.f32.abs(pe_math.Vec3.new(v[6u64], v[7u64], v[8u64]).dot(n))
+                let c2 = v[2u64] + std.f32.abs(pe_math.Vec3.new(v[9u64], v[10u64], v[11u64]).dot(n))
+                field.known[idx_u] = true
+                field.value[idx_u] = v
+                field.bright[idx_u] = field_brightness([c0, c1, c2])
+            } else {
+                to_trace.push(t)
+            }
+        }
+    } else {
+        for i in 0u64..cover.texels.len() { to_trace.push(cover.texels[i]) }
+    }
+
+    let traced = trace_texel_batch(scene, to_trace.view_of(), trace.samples, trace.bounces, trace.clamp, trace.seed, part.block.place)
+    let noise_sum: f64 = 0.0
+    let noise_count: u64 = 0u64
+    let bright_sum: f64 = 0.0
+    let dropped_sum: f64 = 0.0
+
+    for i in 0u64..traced.len() {
+        let r = traced[i]
+        dropped_sum += r.dropped_lum
+        if !r.valid { continue }
+        let idx_u = r.index.to_u64()
+        field.known[idx_u] = true
+        field.value[idx_u] = r.value
+        field.bright[idx_u] = r.bright
+        field.error[idx_u] = r.error
+        noise_sum += std.f64.sqrt(pe_math.f64_max(r.error.to_f64(), 0.0))
+        bright_sum += r.bright.to_f64()
+        noise_count += 1u64
+    }
+
+    // Post-process: firefly calm -> variance-guided smooth -> dark-preferring fill -> Kaczmarz seam close
+    dropped_sum += field.calm()
+    field.smooth(trace.smooth)
+    let _filled = field.fill()
+    field.close(cover.seams.view_of())
+
+    let packed = field.pack_all(trace.shared)
+    if stays_opt is .Some(st) {
+        st.close(mut packed, size)
+    }
+
+    PartBakeReport {
+        texels: move packed
+        kept_whole: false
+        traced_texels: to_trace.len()
+        noise_sum, noise_count, bright_sum, dropped_sum
+    }
+}

@@ -1,0 +1,432 @@
+/// The answers to queries about plants, sites and surveys.
+namespace pe_vegetation
+
+pub fn VegetationState.query_progress(s: VegetationState) -> std.json.Value {
+    let paused = s.days == 0u32
+    let next = if paused { 0u32 } else { s.last.saturating_add(s.interval) }
+    let profiles = s.book.view().active_count()
+    let o = JObj.new()
+    o.put("tick", ju32(s.tick))
+    o.put("seed", ju32(s.world_seed))
+    o.put("elapsedDays", ju32(s.elapsed))
+    o.put("interval", ju32(s.interval))
+    o.put("days", ju32(s.days))
+    o.put("paused", jbool(paused))
+    o.put("nextUpdate", ju32(next))
+    o.put("visits", ju32(s.visits))
+    o.put("deferred", ju32(s.deferred))
+    o.put("visitLimit", ju32(s.config.view().budgets.max_visits))
+    o.put("plotLimit", ju32(s.config.view().budgets.max_plots))
+    o.put("speciesLimit", ju32(TRAITS_CAP.to_u32()))
+    o.put("profiles", ju32(profiles))
+    o.put("removed", ju32(s.retired.len().to_u32()))
+    o.put("dormant", ju32(s.dormant.len().to_u32()))
+    o.put("dormantLimit", ju32(s.config.view().budgets.max_dormant))
+    o.build()
+}
+
+pub fn VegetationState.query_phenotype(s: VegetationState, args: std.json.Value) -> std.json.Value {
+    let plot_id: str = match jget(args, "plot") {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    let found = false
+    let p = Plant.empty()
+    if !plot_id.is_empty() {
+        for i in 0u64..s.plants.len() {
+            if s.plants[i].entity_id == plot_id {
+                p = s.plants[i].clone_val()
+                found = true
+                break
+            }
+        }
+    }
+    let traits = p.traits(s.book.view())
+    let maturity: u32 = match traits {
+        .Some(t) => t.days
+        .None => if p.species <= 2u32 { 3650u32 } else { 160u32 }
+    }
+    let next: u32 = match traits {
+        .Some(t) => t.next_day(s.day)
+        .None => if s.day < 65u32 || s.day >= 277u32 { 65u32 } else { 277u32 }
+    }
+    let o = JObj.new()
+    o.put("found", jbool(found))
+    o.put("tick", ju32(s.tick))
+    o.put("stable", ju32(p.stable))
+    o.put("patch", jbool(p.patch))
+    o.put("profile", ju32(p.profile))
+    o.put("guild", ju32(p.species))
+    o.put("species", ju32(p.public_species(s.book.view())))
+    o.put("ageDays", ju32(p.age))
+    o.put("normalizedAge", jf32(unit(p.age.to_f32() / maturity.to_f32())))
+    o.put("flowering", jf32(p.flowering))
+    o.put("nextDay", ju32(next))
+    o.put("seedBank", jvec4(p.seed))
+    o.put("removed", jbool(p.removed != 0u32))
+    o.put("event", ju32(p.removed))
+    o.build()
+}
+
+pub fn VegetationState.query_flow(s: VegetationState) -> std.json.Value {
+    let w = s.climate.wind
+    let o = JObj.new()
+    o.put("ready", jbool(w.enabled))
+    o.put("active", jbool(w.enabled))
+    o.put("tick", ju32(s.tick))
+    o.put("sourceTick", ju32(w.source))
+    o.put("receivedTick", ju32(w.received))
+    o.put("responseTicks", ju32(w.response))
+    o.put("mean", jvec3(w.mean))
+    o.put("gust", jvec3(w.gust))
+    o.put("requested", jvec3(w.target()))
+    o.put("wind", jvec3(w.actual))
+    o.put("clipped", jbool(false))
+    o.build()
+}
+
+pub fn VegetationState.query_status(s: VegetationState) -> std.json.Value {
+    let living: u32 = 0u32
+    let cover: f32 = 0.0f32
+    let water: f32 = 0.0f32
+    for i in 0u64..s.plants.len() {
+        let p = s.plants[i]
+        if p.species != 0u32 { living += 1u32 }
+        cover = cover + p.size * p.leaves
+        water = water + p.water
+    }
+    let count = s.plants.len().to_u32()
+    let den = (if count > 1u32 { count } else { 1u32 }).to_f32()
+    let o = JObj.new()
+    o.put("tick", ju32(s.tick))
+    o.put("day", ju32(s.day))
+    o.put("year", ju32(s.year))
+    o.put("season", ju32(season(s.day)))
+    o.put("steps", ju32(s.steps))
+    o.put("plots", ju32(count))
+    o.put("living", ju32(living))
+    o.put("losses", ju32(s.losses))
+    o.put("recruits", ju32(s.recruits))
+    o.put("edits", ju32(s.edits))
+    o.put("meanWater", jf32(water / den))
+    o.put("meanCover", jf32(cover / den))
+    o.build()
+}
+
+pub fn VegetationState.query_plant(s: VegetationState, args: std.json.Value) -> std.json.Value {
+    let plot_id: str = match jget(args, "plot") {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    let found = false
+    let p = Plant.empty()
+    if !plot_id.is_empty() {
+        for i in 0u64..s.plants.len() {
+            if s.plants[i].entity_id == plot_id {
+                p = s.plants[i].clone_val()
+                found = true
+                break
+            }
+        }
+    }
+    let o = JObj.new()
+    o.put("found", jbool(found))
+    o.put("age", ju32(p.age))
+    o.put("height", jf32(p.height(s.book.view())))
+    o.put("radius", jf32(p.radius(s.book.view())))
+    o.put("competition", jf32(p.demand))
+    o.put("snow", jf32(p.snow))
+    o.put("humus", jf32(p.humus))
+    o.put("seedBank", jvec4(p.seed))
+    o.put("recoveryDays", jf32(p.delay))
+    o.put("species", ju32(p.public_species(s.book.view())))
+    o.put("biome", ju32(p.biome))
+    o.put("water", jf32(p.water))
+    o.put("health", jf32(p.health))
+    o.put("light", jf32(p.light))
+    o.put("size", jf32(p.size))
+    o.put("leaves", jf32(p.leaves))
+    o.build()
+}
+
+pub fn VegetationState.query_site<A: pe_plugin.AtmosphereField, W: pe_plugin.WaterField>(
+    s: VegetationState,
+    args: std.json.Value,
+    tick: u32,
+    stage: VegStage,
+    atmosphere: Option<A>,
+    water: Option<W>,
+) -> std.json.Value fails { VegError } {
+    let xz = arg_vec2(args, "point", [0.0f32, 0.0f32])
+    if !valid_vec2(xz, -10_000.0f32, 10_000.0f32) {
+        fail veg_err("vegetation.site point must be finite XZ within +/-10000 m")
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let land = SurfaceSample.sample_with_water<W>(stage.terrain, water, stage.water_y, xz[0u64], xz[1u64], seconds)
+    let air = WeatherSample.sample_with_atmo<A>(
+        pe_math.Vec3.new(xz[0u64], land.height + 1.0f32, xz[1u64]), seconds, stage.weather, atmosphere,
+    )
+    let h = habitat(land, air, s.climate, s.day)
+    let o = JObj.new()
+    o.put("ground", jbool(land.ground))
+    o.put("biome", ju32(h.biome))
+    o.put("height", jf32(h.height))
+    o.put("slope", jf32(h.slope))
+    o.put("temperature", jf32(h.temperature))
+    o.put("rain", jf32(h.rain))
+    o.put("sun", jf32(h.sun))
+    o.put("soil", jf32(h.soil))
+    o.put("flood", jf32(h.flood))
+    o.put("scores", jvec4(h.scores))
+    o.build()
+}
+
+pub fn VegetationState.query_survey<W: pe_plugin.WaterField>(
+    s: VegetationState,
+    args: std.json.Value,
+    tick: u32,
+    stage: VegStage,
+    water: Option<W>,
+) -> std.json.Value fails { VegError } {
+    let pts = Vec.new<[f32; 2]>()
+    if jget(args, "points") is .Some(.List { items }) {
+        if items.len() > MAX_PLOTS {
+            fail veg_err("vegetation.survey accepts at most MAX_PLOTS points")
+        }
+        for i in 0u64..items.len() {
+            match items[i] {
+                .List { items: pair } => {
+                    if pair.len() == 2u64 {
+                        let x = pair[0u64].as_f64().unwrap_or(0.0).to_f32()
+                        let z = pair[1u64].as_f64().unwrap_or(0.0).to_f32()
+                        if !valid_range(x, -10_000.0f32, 10_000.0f32) || !valid_range(z, -10_000.0f32, 10_000.0f32) {
+                            fail veg_err("vegetation.survey point out of +/-10000 m range")
+                        }
+                        pts.push([x, z])
+                    } else {
+                        pts.push([0.0f32, 0.0f32])
+                    }
+                }
+                _ => pts.push([0.0f32, 0.0f32])
+            }
+        }
+    }
+    while pts.len() < 16u64 {
+        pts.push([0.0f32, 0.0f32])
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let air = WeatherSample.default()
+    let biomes = Vec.with_capacity<std.json.Value>(pts.len())
+    let scores = Vec.with_capacity<std.json.Value>(pts.len())
+    for i in 0u64..pts.len() {
+        let pt = pts[i]
+        let land = SurfaceSample.sample_with_water<W>(stage.terrain, water, stage.water_y, pt[0u64], pt[1u64], seconds)
+        let h = habitat(land, air, s.climate, s.day)
+        biomes.push(ju32(h.biome))
+        scores.push(jvec4(h.scores))
+    }
+    let o = JObj.new()
+    o.put("biomes", jlist(move biomes))
+    o.put("scores", jlist(move scores))
+    o.build()
+}
+
+pub fn VegetationState.query_site_world<O: world.PluginServices>(
+    s: VegetationState,
+    args: std.json.Value,
+    tick: u32,
+    terrain: world.Terrain,
+    water_y: f32,
+    weather: VegStageWeather,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    let xz = arg_vec2(args, "point", [0.0f32, 0.0f32])
+    if !valid_vec2(xz, -10_000.0f32, 10_000.0f32) {
+        fail veg_err("vegetation.site point must be finite XZ within +/-10000 m")
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let land = SurfaceSample.sample_world_services<O>(terrain, others, water_y, xz[0u64], xz[1u64], seconds)
+    let air = WeatherSample.sample_with_services<O>(
+        pe_math.Vec3.new(xz[0u64], land.height + 1.0f32, xz[1u64]), seconds, weather, others,
+    )
+    let h = habitat(land, air, s.climate, s.day)
+    let o = JObj.new()
+    o.put("ground", jbool(land.ground))
+    o.put("biome", ju32(h.biome))
+    o.put("height", jf32(h.height))
+    o.put("slope", jf32(h.slope))
+    o.put("temperature", jf32(h.temperature))
+    o.put("rain", jf32(h.rain))
+    o.put("sun", jf32(h.sun))
+    o.put("soil", jf32(h.soil))
+    o.put("flood", jf32(h.flood))
+    o.put("scores", jvec4(h.scores))
+    o.build()
+}
+
+pub fn VegetationState.query_survey_world<O: world.PluginServices>(
+    s: VegetationState,
+    args: std.json.Value,
+    tick: u32,
+    terrain: world.Terrain,
+    water_y: f32,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    let pts = Vec.new<[f32; 2]>()
+    if jget(args, "points") is .Some(.List { items }) {
+        if items.len() > MAX_PLOTS {
+            fail veg_err("vegetation.survey accepts at most MAX_PLOTS points")
+        }
+        for i in 0u64..items.len() {
+            match items[i] {
+                .List { items: pair } => {
+                    if pair.len() == 2u64 {
+                        let x = pair[0u64].as_f64().unwrap_or(0.0).to_f32()
+                        let z = pair[1u64].as_f64().unwrap_or(0.0).to_f32()
+                        if !valid_range(x, -10_000.0f32, 10_000.0f32) || !valid_range(z, -10_000.0f32, 10_000.0f32) {
+                            fail veg_err("vegetation.survey point out of +/-10000 m range")
+                        }
+                        pts.push([x, z])
+                    } else {
+                        pts.push([0.0f32, 0.0f32])
+                    }
+                }
+                _ => pts.push([0.0f32, 0.0f32])
+            }
+        }
+    }
+    while pts.len() < 16u64 {
+        pts.push([0.0f32, 0.0f32])
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let air = WeatherSample.default()
+    let biomes = Vec.with_capacity<std.json.Value>(pts.len())
+    let scores = Vec.with_capacity<std.json.Value>(pts.len())
+    for i in 0u64..pts.len() {
+        let pt = pts[i]
+        let land = SurfaceSample.sample_world_services<O>(terrain, others, water_y, pt[0u64], pt[1u64], seconds)
+        let h = habitat(land, air, s.climate, s.day)
+        biomes.push(ju32(h.biome))
+        scores.push(jvec4(h.scores))
+    }
+    let o = JObj.new()
+    o.put("biomes", jlist(move biomes))
+    o.put("scores", jlist(move scores))
+    o.build()
+}
+
+pub fn VegetationState.query_site_services<O: world.PluginServices>(
+    s: VegetationState,
+    args: std.json.Value,
+    tick: u32,
+    stage: VegStage,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    let xz = arg_vec2(args, "point", [0.0f32, 0.0f32])
+    if !valid_vec2(xz, -10_000.0f32, 10_000.0f32) {
+        fail veg_err("vegetation.site point must be finite XZ within +/-10000 m")
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let land = SurfaceSample.sample_with_services<O>(stage.terrain, others, stage.water_y, xz[0u64], xz[1u64], seconds)
+    let air = WeatherSample.sample_with_services<O>(
+        pe_math.Vec3.new(xz[0u64], land.height + 1.0f32, xz[1u64]), seconds, stage.weather, others,
+    )
+    let h = habitat(land, air, s.climate, s.day)
+    let o = JObj.new()
+    o.put("ground", jbool(land.ground))
+    o.put("biome", ju32(h.biome))
+    o.put("height", jf32(h.height))
+    o.put("slope", jf32(h.slope))
+    o.put("temperature", jf32(h.temperature))
+    o.put("rain", jf32(h.rain))
+    o.put("sun", jf32(h.sun))
+    o.put("soil", jf32(h.soil))
+    o.put("flood", jf32(h.flood))
+    o.put("scores", jvec4(h.scores))
+    o.build()
+}
+
+pub fn VegetationState.query_survey_services<O: world.PluginServices>(
+    s: VegetationState,
+    args: std.json.Value,
+    tick: u32,
+    stage: VegStage,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    let pts = Vec.new<[f32; 2]>()
+    if jget(args, "points") is .Some(.List { items }) {
+        if items.len() > MAX_PLOTS {
+            fail veg_err("vegetation.survey accepts at most MAX_PLOTS points")
+        }
+        for i in 0u64..items.len() {
+            match items[i] {
+                .List { items: pair } => {
+                    if pair.len() == 2u64 {
+                        let x = pair[0u64].as_f64().unwrap_or(0.0).to_f32()
+                        let z = pair[1u64].as_f64().unwrap_or(0.0).to_f32()
+                        if !valid_range(x, -10_000.0f32, 10_000.0f32) || !valid_range(z, -10_000.0f32, 10_000.0f32) {
+                            fail veg_err("vegetation.survey point out of +/-10000 m range")
+                        }
+                        pts.push([x, z])
+                    } else {
+                        pts.push([0.0f32, 0.0f32])
+                    }
+                }
+                _ => pts.push([0.0f32, 0.0f32])
+            }
+        }
+    }
+    while pts.len() < 16u64 {
+        pts.push([0.0f32, 0.0f32])
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let air = WeatherSample.default()
+    let biomes = Vec.with_capacity<std.json.Value>(pts.len())
+    let scores = Vec.with_capacity<std.json.Value>(pts.len())
+    for i in 0u64..pts.len() {
+        let pt = pts[i]
+        let land = SurfaceSample.sample_with_services<O>(stage.terrain, others, stage.water_y, pt[0u64], pt[1u64], seconds)
+        let h = habitat(land, air, s.climate, s.day)
+        biomes.push(ju32(h.biome))
+        scores.push(jvec4(h.scores))
+    }
+    let o = JObj.new()
+    o.put("biomes", jlist(move biomes))
+    o.put("scores", jlist(move scores))
+    o.build()
+}
+
+pub fn VegetationState.query_bend(s: VegetationState, args: std.json.Value) -> std.json.Value fails { VegError } {
+    let xz = arg_vec2(args, "point", [0.0f32, 0.0f32])
+    if !valid_vec2(xz, -10_000.0f32, 10_000.0f32) {
+        fail veg_err("vegetation.bend point must be finite XZ within +/-10000 m")
+    }
+    let eval = if !s.bend_grid.view().is_empty() || !s.trample_grid.view().is_empty() {
+        sample_combined_bend(
+            s.bend_grid.view(),
+            s.trample_grid.view(),
+            xz,
+            s.tick,
+            s.config.view().trampling.recover_ticks,
+            if !s.bend_volumes.view().is_empty() { HIGH_SCALE_MAX_BEND_VOLUMES } else { s.config.view().trampling.max_sources.to_u64() },
+        )
+    } else {
+        sweep_bend(
+            xz,
+            s.contacts.view_of(),
+            Option<BendMemory>.None,
+            s.tick,
+            s.config.view().trampling.recover_ticks,
+            s.config.view().trampling.max_sources.to_u64(),
+        )
+    }
+    let o = JObj.new()
+    o.put("bend", jvec2(eval.bend))
+    o.put("angle", jf32(eval.angle))
+    o.put("rotation", jvec4(eval.rotation))
+    o.put("clipped", jbool(eval.clipped))
+    o.put("wetness", jf32(s.resolved_wetness))
+    o.put("snowCover", jf32(s.resolved_snow))
+    o.put("wind", jvec3(s.resolved_wind))
+    o.build()
+}

@@ -1,0 +1,533 @@
+/// The passes that move and push the gas.
+namespace pe_fluid_studio
+
+/// `forces.wgsl::forces_of` — buoyancy, drag, vorticity confinement, curl turbulence, breakup, and recipe forces.
+@deterministic
+priv fn pass_forces(
+    sp: StepParams,
+    links: [u32],
+    places: [[i32; 4]],
+    active_mask: [bool],
+    max_slot: u64,
+    gas: [[f32; 4]],
+    flow: [[f32; 4]],
+    whirl: [[f32; 4]],
+    forces: [SimForce],
+    noise: [[f32; 4]],
+    mut force_out: Vec<[f32; 4]>,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [[f32; 4]]| {
+        if b_u64 < 2u64 || !active_mask[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        let pl = places[b_u64]
+        let bx8 = pl[0u64] * 8i32; let by8 = pl[1u64] * 8i32; let bz8 = pl[2u64] * 8i32
+        let h = sp.h
+        for cz in 0i32..8i32 {
+            let az = sp.origin[2u64] + ((bz8 + cz).to_f32() + 0.5f32) * h
+            for cy in 0i32..8i32 {
+                let ay = sp.origin[1u64] + ((by8 + cy).to_f32() + 0.5f32) * h
+                for cx in 0i32..8i32 {
+                    let local = grid_inside(cx, cy, cz)
+                    let i = base + local
+                    let g = gas[i]
+                    let ax = sp.origin[0u64] + ((bx8 + cx).to_f32() + 0.5f32) * h
+                    let fx: f32 = 0.0f32
+                    let fy = sp.lift * SOLVER_G * g[1u64] / pe_math.f32_max(sp.air + g[1u64], 50.0f32) - sp.weight * SOLVER_G * g[0u64]
+                    let fz: f32 = 0.0f32
+                    let hx = flow[i][0u64] - sp.wind[0u64]
+                    let hy = flow[i][1u64] - sp.wind[1u64]
+                    let hz = flow[i][2u64] - sp.wind[2u64]
+                    fx -= sp.drag * hx
+                    fy -= sp.drag * hy
+                    fz -= sp.drag * hz
+
+                    let w = whirl[i]
+                    if sp.swirl > 0.0f32 && w[3u64] > 1.0e-4f32 {
+                        let nx = whirl[grid_cell(links, b, cx + 1i32, cy, cz)][3u64] - whirl[grid_cell(links, b, cx - 1i32, cy, cz)][3u64]
+                        let ny = whirl[grid_cell(links, b, cx, cy + 1i32, cz)][3u64] - whirl[grid_cell(links, b, cx, cy - 1i32, cz)][3u64]
+                        let nz = whirl[grid_cell(links, b, cx, cy, cz + 1i32)][3u64] - whirl[grid_cell(links, b, cx, cy, cz - 1i32)][3u64]
+                        let nl = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+                        if nl > 1.0e-5f32 {
+                            let sc = sp.swirl * h / nl
+                            fx += sc * (ny * w[2u64] - nz * w[1u64])
+                            fy += sc * (nz * w[0u64] - nx * w[2u64])
+                            fz += sc * (nx * w[1u64] - ny * w[0u64])
+                        }
+                    }
+
+                    let thick = pe_math.f32_clamp(g[0u64] * 4.0f32 + g[1u64] / 150.0f32 + g[2u64] * 4.0f32, 0.0f32, 1.0f32)
+                    if sp.stir[0u64] > 0.0f32 && thick > 0.0f32 {
+                        let n4 = noise_between(noise, ax * sp.stir[1u64], ay * sp.stir[1u64], az * sp.stir[1u64], sp.shifts[0u64], sp.shifts[1u64], sp.stir[2u64])
+                        let sc = sp.stir[0u64] * thick
+                        fx += sc * n4[0u64]; fy += sc * n4[1u64]; fz += sc * n4[2u64]
+                    }
+                    if sp.shred[0u64] > 0.0f32 && thick > 0.0f32 {
+                        let px_g = gas[grid_cell(links, b, cx + 1i32, cy, cz)]
+                        let mx_g = gas[grid_cell(links, b, cx - 1i32, cy, cz)]
+                        let py_g = gas[grid_cell(links, b, cx, cy + 1i32, cz)]
+                        let my_g = gas[grid_cell(links, b, cx, cy - 1i32, cz)]
+                        let pz_g = gas[grid_cell(links, b, cx, cy, cz + 1i32)]
+                        let mz_g = gas[grid_cell(links, b, cx, cy, cz - 1i32)]
+                        let gx_n = (px_g[0u64] + px_g[1u64] / 600.0f32 + px_g[2u64]) - (mx_g[0u64] + mx_g[1u64] / 600.0f32 + mx_g[2u64])
+                        let gy_n = (py_g[0u64] + py_g[1u64] / 600.0f32 + py_g[2u64]) - (my_g[0u64] + my_g[1u64] / 600.0f32 + my_g[2u64])
+                        let gz_n = (pz_g[0u64] + pz_g[1u64] / 600.0f32 + pz_g[2u64]) - (mz_g[0u64] + mz_g[1u64] / 600.0f32 + mz_g[2u64])
+                        let gl = std.f32.sqrt(gx_n * gx_n + gy_n * gy_n + gz_n * gz_n)
+                        let edge = pe_math.f32_clamp(2.0f32 * gl / (g[0u64] + g[1u64] / 600.0f32 + g[2u64] + 0.05f32), 0.0f32, 1.0f32)
+                        let n4 = noise_between(noise, ax * sp.shred[1u64], ay * sp.shred[1u64], az * sp.shred[1u64], sp.shifts[2u64], sp.shifts[3u64], sp.shred[2u64])
+                        let sc = sp.shred[0u64] * thick * edge
+                        fx += sc * n4[0u64]; fy += sc * n4[1u64]; fz += sc * n4[2u64]
+                    }
+
+                    for k in 0u64..sp.forces_n {
+                        let q = forces[k]
+                        let dx = ax - q.at[0u64]; let dy = ay - q.at[1u64]; let dz = az - q.at[2u64]
+                        let r = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                        let big_r = q.more[0u64]
+                        let soft = pe_math.f32_clamp(1.5f32 - 1.5f32 * r / big_r, 0.0f32, 1.0f32)
+                        let kind = q.at[3u64].to_u32()
+                        if kind == 0u32 {
+                            let sc = q.axis[3u64] * soft
+                            fx += q.axis[0u64] * sc; fy += q.axis[1u64] * sc; fz += q.axis[2u64] * sc
+                        } else if kind == 1u32 {
+                            let dot_da = dx * q.axis[0u64] + dy * q.axis[1u64] + dz * q.axis[2u64]
+                            let ux = dx - q.axis[0u64] * dot_da
+                            let uy = dy - q.axis[1u64] * dot_da
+                            let uz = dz - q.axis[2u64] * dot_da
+                            let l = std.f32.sqrt(ux * ux + uy * uy + uz * uz)
+                            let sc = q.axis[3u64] * pe_math.f32_clamp(1.5f32 - 1.5f32 * l / big_r, 0.0f32, 1.0f32) * pe_math.f32_min(l / (0.3f32 * big_r), 1.0f32) / pe_math.f32_max(l, h)
+                            fx += (q.axis[1u64] * uz - q.axis[2u64] * uy) * sc
+                            fy += (q.axis[2u64] * ux - q.axis[0u64] * uz) * sc
+                            fz += (q.axis[0u64] * uy - q.axis[1u64] * ux) * sc
+                        } else if kind == 2u32 {
+                            let sc = q.axis[3u64] * soft * pe_math.f32_min(r / (0.3f32 * big_r), 1.0f32) * thick / pe_math.f32_max(r, h)
+                            fx -= dx * sc; fy -= dy * sc; fz -= dz * sc
+                        } else if kind == 3u32 {
+                            let sc = q.axis[3u64] * soft
+                            fx -= hx * sc; fy -= hy * sc; fz -= hz * sc
+                        }
+                    }
+                    chunk[local] = [fx, fy, fz, 0.0f32]
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut force_out.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [[f32; 4]]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] { do_brick(b, mut force_out.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+}
+
+/// `flow.wgsl::push` — applies forces to staggered MAC faces and enforces moving/static solid velocities.
+@deterministic
+priv fn pass_push(
+    sp: StepParams,
+    links: [u32],
+    places: [[i32; 4]],
+    active_mask: [bool],
+    max_slot: u64,
+    kinds: [u32],
+    force: [[f32; 4]],
+    things: [SimThing],
+    fields: [MeshField],
+    mut flow: Vec<[f32; 4]>,
+) {
+    let solid_speed = |kind: u32, cx: i32, cy: i32, cz: i32, a: u64| -> f32 {
+        if kind <= CELL_SOLID { return 0.0f32 }
+        let t = things[sp.sources_n + (kind - CELL_SOLID - 1u32).to_u64()]
+        if t.at[3u64] == 5.0f32 { return model_field_sample(fields, t, [cx, cy, cz])[a] }
+        t.speed[a]
+    }
+    let half_dt = 0.5f32 * sp.dt
+    let do_brick = |b_u64: u64, mut chunk: [[f32; 4]]| {
+        if b_u64 < 2u64 || !active_mask[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        let pl = places[b_u64]
+        let bx8 = pl[0u64] * 8i32; let by8 = pl[1u64] * 8i32; let bz8 = pl[2u64] * 8i32
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                for cx in 0i32..8i32 {
+                    let local = grid_inside(cx, cy, cz)
+                    let i = base + local
+                    let v = chunk[local]
+                    let f = force[i]
+                    let kind = kinds[i]
+                    let atx = bx8 + cx; let aty = by8 + cy; let atz = bz8 + cz
+
+                    let j0 = grid_cell(links, b, cx - 1i32, cy, cz)
+                    let o0 = kinds[j0]
+                    if kind >= CELL_SOLID { v[0u64] = solid_speed(kind, atx, aty, atz, 0u64) }
+                    else if o0 >= CELL_SOLID { v[0u64] = solid_speed(o0, atx - 1i32, aty, atz, 0u64) }
+                    else if kind == CELL_GAS || o0 == CELL_GAS { v[0u64] += half_dt * (f[0u64] + force[j0][0u64]) }
+
+                    let j1 = grid_cell(links, b, cx, cy - 1i32, cz)
+                    let o1 = kinds[j1]
+                    if kind >= CELL_SOLID { v[1u64] = solid_speed(kind, atx, aty, atz, 1u64) }
+                    else if o1 >= CELL_SOLID { v[1u64] = solid_speed(o1, atx, aty - 1i32, atz, 1u64) }
+                    else if kind == CELL_GAS || o1 == CELL_GAS { v[1u64] += half_dt * (f[1u64] + force[j1][1u64]) }
+
+                    let j2 = grid_cell(links, b, cx, cy, cz - 1i32)
+                    let o2 = kinds[j2]
+                    if kind >= CELL_SOLID { v[2u64] = solid_speed(kind, atx, aty, atz, 2u64) }
+                    else if o2 >= CELL_SOLID { v[2u64] = solid_speed(o2, atx, aty, atz - 1i32, 2u64) }
+                    else if kind == CELL_GAS || o2 == CELL_GAS { v[2u64] += half_dt * (f[2u64] + force[j2][2u64]) }
+
+                    chunk[local] = v
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut flow.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [[f32; 4]]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] { do_brick(b, mut flow.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+}
+
+/// `project.wgsl::before` — computes pressure RHS `want` and zeroes non-gas pressure on `solved` bricks
+/// (exact 1:1 parity with `origin/main:src/gpu/solver.rs:442`, preserving smooth pressure continuation on demoted halo bricks).
+@deterministic
+priv fn pass_project_before(
+    h: f32,
+    links: [u32],
+    solved_mask: [bool],
+    max_slot: u64,
+    kinds: [u32],
+    flow: [[f32; 4]],
+    swell: [f32],
+    mut want: Vec<f32>,
+    mut pressure: RbPressure,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [f32]| {
+        if b_u64 < 2u64 || !solved_mask[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                for cx in 0i32..8i32 {
+                    let local = grid_inside(cx, cy, cz)
+                    let i = base + local
+                    if kinds[i] != CELL_GAS {
+                        chunk[local] = 0.0f32
+                        continue
+                    }
+                    let v = flow[i]
+                    let div = flow[grid_cell(links, b, cx + 1i32, cy, cz)][0u64] - v[0u64]
+                        + flow[grid_cell(links, b, cx, cy + 1i32, cz)][1u64] - v[1u64]
+                        + flow[grid_cell(links, b, cx, cy, cz + 1i32)][2u64] - v[2u64]
+                    chunk[local] = div - h * swell[i]
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<f32>(mut want.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [f32]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if solved_mask[b] { do_brick(b, mut want.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+    // Zero pressure for non-GAS cells on `solved` bricks (`origin/main:solver.rs:442` + `project.wgsl::before`).
+    for b in 2u64..max_slot {
+        if !solved_mask[b] { continue }
+        let base = b * 512u64
+        for local in 0u64..512u64 {
+            if kinds[base + local] != CELL_GAS {
+                pressure.set(base + local, 0.0f32)
+            }
+        }
+    }
+}
+
+/// `project.wgsl::after` — subtracts pressure gradient from velocity faces across all active bricks.
+@deterministic
+priv fn pass_project_after(
+    wind: [f32; 3],
+    links: [u32],
+    active_mask: [bool],
+    max_slot: u64,
+    kinds: [u32],
+    pressure: RbPressure,
+    mut flow: Vec<[f32; 4]>,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [[f32; 4]]| {
+        if b_u64 < 2u64 || !active_mask[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                for cx in 0i32..8i32 {
+                    let local = grid_inside(cx, cy, cz)
+                    let i = base + local
+                    let ki = kinds[i]
+                    if ki >= CELL_SOLID { continue }
+                    let v = chunk[local]
+                    let p = pressure.get(i)
+
+                    let j0 = grid_cell(links, b, cx - 1i32, cy, cz)
+                    let k0 = kinds[j0]
+                    if k0 < CELL_SOLID {
+                        if ki == CELL_AIR && k0 == CELL_AIR { v[0u64] = wind[0u64] } else { v[0u64] -= p - pressure.get(j0) }
+                    }
+                    let j1 = grid_cell(links, b, cx, cy - 1i32, cz)
+                    let k1 = kinds[j1]
+                    if k1 < CELL_SOLID {
+                        if ki == CELL_AIR && k1 == CELL_AIR { v[1u64] = wind[1u64] } else { v[1u64] -= p - pressure.get(j1) }
+                    }
+                    let j2 = grid_cell(links, b, cx, cy, cz - 1i32)
+                    let k2 = kinds[j2]
+                    if k2 < CELL_SOLID {
+                        if ki == CELL_AIR && k2 == CELL_AIR { v[2u64] = wind[2u64] } else { v[2u64] -= p - pressure.get(j2) }
+                    }
+                    chunk[local] = v
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut flow.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [[f32; 4]]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] { do_brick(b, mut flow.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+}
+
+/// `advect.wgsl::gas_there`
+@deterministic
+priv fn pass_gas_there(
+    sp: StepParams,
+    links: [u32],
+    active_mask: [bool],
+    max_slot: u64,
+    flow: [[f32; 4]],
+    from_gas: [[f32; 4]],
+    kinds: [u32],
+    mut to_gas: Vec<[f32; 4]>,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [[f32; 4]]| {
+        if b_u64 < 2u64 || !active_mask[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        for cz in 0i32..8i32 {
+            let pz = cz.to_f32() + 0.5f32
+            for cy in 0i32..8i32 {
+                let py = cy.to_f32() + 0.5f32
+                for cx in 0i32..8i32 {
+                    let local = grid_inside(cx, cy, cz)
+                    if kinds[base + local] >= CELL_SOLID {
+                        chunk[local] = [0.0f32; 4]
+                        continue
+                    }
+                    let px = cx.to_f32() + 0.5f32
+                    let own = own_speed_cell(links, flow, sp.wind, b, cx, cy, cz)
+                    let q = advect_trace(links, flow, kinds, sp, b, px, py, pz, own[0u64], own[1u64], own[2u64], 1.0f32)
+                    chunk[local] = gas_at_pos(links, kinds, from_gas, b, q[0u64], q[1u64], q[2u64]).val
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut to_gas.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [[f32; 4]]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] { do_brick(b, mut to_gas.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+}
+
+/// Diffusion subtracts from the transported field, which can contain more
+/// material than the corrected field. Preserve signed heat and nonfinite
+/// values so the solver can diagnose numerical failures.
+@inline
+@deterministic
+priv fn transported_mass(n: f32) -> f32 {
+    if n < 0.0f32 && (std.f32.to_bits(n) & 0x7f80_0000u32) != 0x7f80_0000u32 { 0.0f32 } else { n }
+}
+
+/// `advect.wgsl::gas_back` (MacCormack reverse step + min/max clamping + Smagorinsky diffusion)
+@deterministic
+priv fn pass_gas_back(
+    sp: StepParams,
+    links: [u32],
+    active_mask: [bool],
+    max_slot: u64,
+    flow: [[f32; 4]],
+    from_gas: [[f32; 4]],
+    there_gas: [[f32; 4]],
+    kinds: [u32],
+    mut to_gas: Vec<[f32; 4]>,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [[f32; 4]]| {
+        if b_u64 < 2u64 || !active_mask[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        for cz in 0i32..8i32 {
+            let pz = cz.to_f32() + 0.5f32
+            for cy in 0i32..8i32 {
+                let py = cy.to_f32() + 0.5f32
+                for cx in 0i32..8i32 {
+                    let local = grid_inside(cx, cy, cz)
+                    let i = base + local
+                    if kinds[i] >= CELL_SOLID {
+                        chunk[local] = [0.0f32; 4]
+                        continue
+                    }
+                    let px = cx.to_f32() + 0.5f32
+                    let own = own_speed_cell(links, flow, sp.wind, b, cx, cy, cz)
+                    let q1 = advect_trace(links, flow, kinds, sp, b, px, py, pz, own[0u64], own[1u64], own[2u64], 1.0f32)
+                    let came = gas_at_pos(links, kinds, from_gas, b, q1[0u64], q1[1u64], q1[2u64])
+                    let q2 = advect_trace(links, flow, kinds, sp, b, px, py, pz, own[0u64], own[1u64], own[2u64], -1.0f32)
+                    let again = gas_at_pos(links, kinds, there_gas, b, q2[0u64], q2[1u64], q2[2u64]).val
+                    let ti = there_gas[i]
+                    let fi = from_gas[i]
+                    let out: [f32; 4] = [
+                        pe_math.f32_clamp(ti[0u64] + 0.5f32 * (fi[0u64] - again[0u64]), came.low[0u64], came.high[0u64]),
+                        pe_math.f32_clamp(ti[1u64] + 0.5f32 * (fi[1u64] - again[1u64]), came.low[1u64], came.high[1u64]),
+                        pe_math.f32_clamp(ti[2u64] + 0.5f32 * (fi[2u64] - again[2u64]), came.low[2u64], came.high[2u64]),
+                        pe_math.f32_clamp(ti[3u64] + 0.5f32 * (fi[3u64] - again[3u64]), came.low[3u64], came.high[3u64]),
+                    ]
+                    let share = smagorinsky_mixing(links, flow, sp.wind, sp.dt, sp.h, b, cx, cy, cz)
+                    if share > 0.0f32 {
+                        let nb: [u64; 6] = [
+                            grid_cell(links, b, cx - 1i32, cy, cz),
+                            grid_cell(links, b, cx + 1i32, cy, cz),
+                            grid_cell(links, b, cx, cy - 1i32, cz),
+                            grid_cell(links, b, cx, cy + 1i32, cz),
+                            grid_cell(links, b, cx, cy, cz - 1i32),
+                            grid_cell(links, b, cx, cy, cz + 1i32),
+                        ]
+                        for ni in 0u64..6u64 {
+                            let j = nb[ni]
+                            if j >= 512u64 && kinds[j] < CELL_SOLID {
+                                let tj = there_gas[j]
+                                out[0u64] += share * (tj[0u64] - ti[0u64])
+                                out[1u64] += share * (tj[1u64] - ti[1u64])
+                                out[2u64] += share * (tj[2u64] - ti[2u64])
+                                out[3u64] += share * (tj[3u64] - ti[3u64])
+                            }
+                        }
+                    }
+                    out[0u64] = transported_mass(out[0u64])
+                    out[2u64] = transported_mass(out[2u64])
+                    out[3u64] = transported_mass(out[3u64])
+                    chunk[local] = out
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut to_gas.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [[f32; 4]]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] { do_brick(b, mut to_gas.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+}
+
+test "gas diffusion preserves nonnegative mass and signed heat" {
+    let .Ok(solver) = Solver.new(Doc.default()) else { assert false; return }
+    let step = solver.build_step_params(1.0f32, 0u64)
+    step.h = 1.0f32
+    let links = [0u32; 81]
+    let active = [false, false, true]
+    let velocities = Vec.filled<[f32; 4]>(1536u64, [0.0f32; 4])
+    let kinds = Vec.filled<u32>(1536u64, 0u32)
+    let gas = Vec.filled<[f32; 4]>(1536u64, [0.0f32; 4])
+    let mid = 1024u64 + 3u64 + 8u64 * (3u64 + 8u64 * 3u64)
+    for i in 1024u64..1536u64 {
+        kinds[i] = 1u32
+        velocities[i][0u64] = 0.4f32 + 0.2f32 * ((i % 8u64).to_f32() - 3.0f32)
+        gas[i][1u64] = -2.0f32
+    }
+    gas[mid - 1u64] = [0.2f32, -2.0f32, 0.2f32, 0.2f32]
+    gas[mid + 1u64] = [0.85f32, -2.0f32, 0.85f32, 0.85f32]
+    let half = Vec.filled<[f32; 4]>(1536u64, [0.0f32; 4])
+    let end = Vec.filled<[f32; 4]>(1536u64, [0.0f32; 4])
+    pass_gas_there(step, links, active, 3u64, velocities.view_of(), gas.view_of(), kinds.view_of(), mut half)
+    pass_gas_back(step, links, active, 3u64, velocities.view_of(), gas.view_of(), half.view_of(), kinds.view_of(), mut end)
+    assert std.f32.abs(half[mid][0u64] - 0.09f32) < 1.0e-5f32
+    assert std.f32.abs(end[mid][1u64] + 2.0f32) < 1.0e-5f32
+    for k in [0u64, 2u64, 3u64] {
+        assert end[mid - 1u64][k] > 0.0f32
+        for i in 1024u64..1536u64 {
+            assert std.f32.is_finite(end[i][k]) && end[i][k] >= 0.0f32
+        }
+    }
+    for bits in [0xff80_0000u32, 0x7f80_0000u32, 0x7fc0_0000u32] {
+        assert std.f32.to_bits(transported_mass(std.f32.from_bits(bits))) == bits
+    }
+}
+
+/// `advect.wgsl::flow_there`
+@deterministic
+priv fn pass_flow_there(
+    sp: StepParams,
+    links: [u32],
+    active_mask: [bool],
+    max_slot: u64,
+    from_flow: [[f32; 4]],
+    kinds: [u32],
+    mut to_flow: Vec<[f32; 4]>,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [[f32; 4]]| {
+        if b_u64 < 2u64 || !active_mask[b_u64] { return }
+        let b = b_u64.to_u32()
+        for cz in 0i32..8i32 {
+            let czf = cz.to_f32()
+            for cy in 0i32..8i32 {
+                let cyf = cy.to_f32()
+                for cx in 0i32..8i32 {
+                    let cxf = cx.to_f32()
+                    let s0 = side_speed_cell(links, from_flow, sp.wind, b, cx, cy, cz, 0u64)
+                    let q0 = advect_trace(links, from_flow, kinds, sp, b, cxf, cyf + 0.5f32, czf + 0.5f32, s0[0u64], s0[1u64], s0[2u64], 1.0f32)
+                    let v0 = flow_at_pos(links, from_flow, sp.wind, b, q0[0u64], q0[1u64], q0[2u64], 0u64)[0u64]
+
+                    let s1 = side_speed_cell(links, from_flow, sp.wind, b, cx, cy, cz, 1u64)
+                    let q1 = advect_trace(links, from_flow, kinds, sp, b, cxf + 0.5f32, cyf, czf + 0.5f32, s1[0u64], s1[1u64], s1[2u64], 1.0f32)
+                    let v1 = flow_at_pos(links, from_flow, sp.wind, b, q1[0u64], q1[1u64], q1[2u64], 1u64)[0u64]
+
+                    let s2 = side_speed_cell(links, from_flow, sp.wind, b, cx, cy, cz, 2u64)
+                    let q2 = advect_trace(links, from_flow, kinds, sp, b, cxf + 0.5f32, cyf + 0.5f32, czf, s2[0u64], s2[1u64], s2[2u64], 1.0f32)
+                    let v2 = flow_at_pos(links, from_flow, sp.wind, b, q2[0u64], q2[1u64], q2[2u64], 2u64)[0u64]
+
+                    chunk[grid_inside(cx, cy, cz)] = [v0, v1, v2, 0.0f32]
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut to_flow.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [[f32; 4]]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] { do_brick(b, mut to_flow.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+}

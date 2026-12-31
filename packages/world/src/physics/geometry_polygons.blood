@@ -1,0 +1,415 @@
+/// Contacts of boxes and triangles: polygons, clipping and separating axes.
+namespace world
+
+// ---------------------------------------------------------------------------
+// OBB, Poly, Polygon Clipping (exact port of `polygons.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Obb {
+    pub p: pe_math.DVec3
+    pub axes: [pe_math.DVec3; 3]
+    pub half: pe_math.DVec3
+}
+
+@deterministic
+pub fn Obb.new(p: pe_math.DVec3, q: pe_math.DQuat, half: pe_math.DVec3) -> Obb {
+    Obb {
+        p: p
+        axes: [
+            q.mul_vec3(pe_math.DVec3.unit_x()),
+            q.mul_vec3(pe_math.DVec3.unit_y()),
+            q.mul_vec3(pe_math.DVec3.unit_z()),
+        ]
+        half: half
+    }
+}
+
+@deterministic
+@inline
+pub fn Obb.local(b: Obb, pt: pe_math.DVec3) -> pe_math.DVec3 {
+    let d = pt.sub(b.p)
+    pe_math.DVec3 { x: d.dot(b.axes[0u64]), y: d.dot(b.axes[1u64]), z: d.dot(b.axes[2u64]) }
+}
+
+@deterministic
+@inline
+pub fn Obb.vector(b: Obb, d: pe_math.DVec3) -> pe_math.DVec3 {
+    b.axes[0u64].scale(d.x).add(b.axes[1u64].scale(d.y)).add(b.axes[2u64].scale(d.z))
+}
+
+@deterministic
+@inline
+pub fn Obb.world(b: Obb, pt: pe_math.DVec3) -> pe_math.DVec3 {
+    b.p.add(b.vector(pt))
+}
+
+@deterministic
+@inline
+pub fn Obb.radius(b: Obb, n: pe_math.DVec3) -> f64 {
+    let r = pe_math.DVec3 {
+        x: std.f64.abs(b.axes[0u64].dot(n))
+        y: std.f64.abs(b.axes[1u64].dot(n))
+        z: std.f64.abs(b.axes[2u64].dot(n))
+    }
+    b.half.dot(r)
+}
+
+@derive(Copy, Eq, Show)
+priv struct Polygon {
+    pub points: [pe_math.DVec3; 12]
+    pub count: u64
+}
+
+@deterministic
+priv fn Polygon.empty() -> Polygon {
+    let z = pe_math.DVec3.zero()
+    Polygon { points: [z, z, z, z, z, z, z, z, z, z, z, z], count: 0u64 }
+}
+
+@deterministic
+priv fn Polygon.center(poly: Polygon) -> pe_math.DVec3 {
+    let sum = pe_math.DVec3.zero()
+    for i in 0u64..poly.count { sum = sum.add(poly.points[i]) }
+    let c = poly.count.to_f64()
+    pe_math.DVec3 { x: sum.x / c, y: sum.y / c, z: sum.z / c }
+}
+
+@deterministic
+priv fn Polygon.push(mut poly: Polygon, pt: pe_math.DVec3) {
+    if poly.count > 0u64 && dvec3_dist_sq(poly.points[poly.count - 1u64], pt) < PHYS_EPS * PHYS_EPS {
+        return
+    }
+    if poly.count < 12u64 {
+        poly.points[poly.count] = pt
+        poly.count += 1u64
+    }
+}
+
+@deterministic
+priv fn Polygon.clip(poly: Polygon, point: pe_math.DVec3, n: pe_math.DVec3) -> Polygon {
+    if poly.count == 0u64 { return poly }
+    let out = Polygon.empty()
+    let last = poly.points[poly.count - 1u64]
+    let d0 = last.sub(point).dot(n)
+    for i in 0u64..poly.count {
+        let cur = poly.points[i]
+        let d1 = cur.sub(point).dot(n)
+        if (d0 > PHYS_EPS) != (d1 > PHYS_EPS) {
+            let t = pe_math.f64_clamp((d0 - PHYS_EPS) / (d0 - d1), 0.0, 1.0)
+            out.push(last.add(cur.sub(last).scale(t)))
+        }
+        if d1 <= PHYS_EPS {
+            out.push(cur)
+        }
+        d0 = d1
+        last = cur
+    }
+    out
+}
+
+@deterministic
+priv fn Polygon.trim(poly_in: Polygon, reference: Polygon, normal: pe_math.DVec3) -> Polygon {
+    let poly = poly_in
+    let center = reference.center()
+    for i in 0u64..reference.count {
+        let a = reference.points[i]
+        let b = reference.points[(i + 1u64) % reference.count]
+        let axis = b.sub(a).cross(normal).normalize_or_zero()
+        let n = if a.sub(center).dot(axis) < 0.0 { axis.neg() } else { axis }
+        poly = poly.clip(a, n)
+        if poly.count == 0u64 { break }
+    }
+    poly
+}
+
+@deterministic
+priv fn obb_face(b: Obb, normal: pe_math.DVec3) -> Polygon {
+    let i: u64 = 0u64
+    for j in 1u64..3u64 {
+        if std.f64.abs(normal.dot(b.axes[j])) > std.f64.abs(normal.dot(b.axes[i])) {
+            i = j
+        }
+    }
+    let u = (i + 1u64) % 3u64
+    let v = (i + 2u64) % 3u64
+    let p = b.p.add(b.axes[i].scale(dvec3_get(b.half, i) * dvec3_signum(normal.dot(b.axes[i]))))
+    let d = b.axes[u].scale(dvec3_get(b.half, u))
+    let e = b.axes[v].scale(dvec3_get(b.half, v))
+    let out = Polygon.empty()
+    out.points[0u64] = p.sub(d).sub(e)
+    out.points[1u64] = p.add(d).sub(e)
+    out.points[2u64] = p.add(d).add(e)
+    out.points[3u64] = p.sub(d).add(e)
+    out.count = 4u64
+    out
+}
+
+@deterministic
+priv fn obb_edge(b: Obb, index: u64, n: pe_math.DVec3) -> (pe_math.DVec3, pe_math.DVec3) {
+    let center = b.p
+    for i in 0u64..3u64 {
+        if i != index {
+            center = center.add(b.axes[i].scale(dvec3_get(b.half, i) * dvec3_signum(n.dot(b.axes[i]))))
+        }
+    }
+    let delta = b.axes[index].scale(dvec3_get(b.half, index))
+    (center.sub(delta), center.add(delta))
+}
+
+@derive(Copy, Eq, Show)
+pub enum Poly {
+    Box { obb: Obb }
+    Tri { verts: [pe_math.DVec3; 3] }
+}
+
+@deterministic
+priv fn poly_interval(poly: Poly, n: pe_math.DVec3) -> (f64, f64) {
+    match poly {
+        .Box { obb } => {
+            let p = obb.p.dot(n)
+            let h = obb.radius(n)
+            (p - h, p + h)
+        }
+        .Tri { verts } => {
+            let d0 = verts[0u64].dot(n)
+            let d1 = verts[1u64].dot(n)
+            let d2 = verts[2u64].dot(n)
+            (pe_math.f64_min(pe_math.f64_min(d0, d1), d2), pe_math.f64_max(pe_math.f64_max(d0, d1), d2))
+        }
+    }
+}
+
+@deterministic
+priv fn poly_face(poly: Poly, n: pe_math.DVec3) -> Polygon {
+    match poly {
+        .Box { obb } => obb_face(obb, n)
+        .Tri { verts } => {
+            let out = Polygon.empty()
+            out.points[0u64] = verts[0u64]
+            out.points[1u64] = verts[1u64]
+            out.points[2u64] = verts[2u64]
+            out.count = 3u64
+            out
+        }
+    }
+}
+
+@deterministic
+priv fn poly_edge(poly: Poly, idx: u64, n: pe_math.DVec3) -> (pe_math.DVec3, pe_math.DVec3) {
+    match poly {
+        .Box { obb } => obb_edge(obb, idx, n)
+        .Tri { verts } => (verts[idx], verts[(idx + 1u64) % 3u64])
+    }
+}
+
+@deterministic
+priv fn poly_edges(poly: Poly) -> [pe_math.DVec3; 3] {
+    match poly {
+        .Box { obb } => obb.axes
+        .Tri { verts } => [
+            verts[1u64].sub(verts[0u64]),
+            verts[2u64].sub(verts[1u64]),
+            verts[0u64].sub(verts[2u64]),
+        ]
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SatFeature {
+    FaceA
+    FaceB
+    Edge { i: u64, j: u64 }
+}
+
+priv const FACE_REL_BIAS: f64 = 0.98
+priv const FACE_ABS_BIAS: f64 = 1.0e-5
+
+@deterministic
+priv fn test_face_axis(
+    a: Poly,
+    b: Poly,
+    axis_in: pe_math.DVec3,
+    kind: SatFeature,
+    mut best_n: pe_math.DVec3,
+    mut best_gap: f64,
+    mut best_feat: SatFeature,
+) {
+    if axis_in.length_squared() < PHYS_EPS * PHYS_EPS { return }
+    let axis = axis_in.normalize()
+    let (amin, amax) = poly_interval(a, axis)
+    let (bmin, bmax) = poly_interval(b, axis)
+    let pos = amin - bmax
+    let neg = bmin - amax
+    let dist = pe_math.f64_max(pos, neg)
+    if dist > best_gap + PHYS_EPS {
+        best_n = if pos >= neg { axis } else { axis.neg() }
+        best_gap = dist
+        best_feat = kind
+    }
+}
+
+@deterministic
+priv fn separating_axis(a: Poly, b: Poly) -> (pe_math.DVec3, f64, SatFeature) {
+    let best_n = pe_math.DVec3.unit_x()
+    let best_gap: f64 = -1.0e308
+    let best_feat = SatFeature.FaceA
+    match a {
+        .Box { obb } => {
+            for k in 0u64..3u64 {
+                test_face_axis(a, b, obb.axes[k], .FaceA, mut best_n, mut best_gap, mut best_feat)
+            }
+        }
+        .Tri { verts } => {
+            let n = verts[1u64].sub(verts[0u64]).cross(verts[2u64].sub(verts[0u64]))
+            test_face_axis(a, b, n, .FaceA, mut best_n, mut best_gap, mut best_feat)
+        }
+    }
+    match b {
+        .Box { obb } => {
+            for k in 0u64..3u64 {
+                test_face_axis(a, b, obb.axes[k], .FaceB, mut best_n, mut best_gap, mut best_feat)
+            }
+        }
+        .Tri { verts } => {
+            let n = verts[1u64].sub(verts[0u64]).cross(verts[2u64].sub(verts[0u64]))
+            test_face_axis(a, b, n, .FaceB, mut best_n, mut best_gap, mut best_feat)
+        }
+    }
+    let best_face_gap = best_gap
+    let face_threshold = FACE_REL_BIAS * best_face_gap + FACE_ABS_BIAS
+    let edges_a = poly_edges(a)
+    let edges_b = poly_edges(b)
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            let axis_in = edges_a[i].cross(edges_b[j])
+            if axis_in.length_squared() < PHYS_EPS * PHYS_EPS { continue }
+            let axis = axis_in.normalize()
+            let (amin, amax) = poly_interval(a, axis)
+            let (bmin, bmax) = poly_interval(b, axis)
+            let pos = amin - bmax
+            let neg = bmin - amax
+            let dist = pe_math.f64_max(pos, neg)
+            let thresh = if best_face_gap <= 0.0 && dist <= 0.0 {
+                pe_math.f64_max(best_gap + PHYS_EPS, face_threshold)
+            } else {
+                best_gap + PHYS_EPS
+            }
+            if dist > thresh {
+                best_n = if pos >= neg { axis } else { axis.neg() }
+                best_gap = dist
+                best_feat = .Edge { i, j }
+            }
+        }
+    }
+    (best_n, best_gap, best_feat)
+}
+
+@deterministic
+pub fn closest_segments(a: pe_math.DVec3, b: pe_math.DVec3, c: pe_math.DVec3, d: pe_math.DVec3) -> (pe_math.DVec3, pe_math.DVec3) {
+    let u = b.sub(a)
+    let v = d.sub(c)
+    let r = a.sub(c)
+    let uu = u.length_squared()
+    let vv = v.length_squared()
+    let uv = u.dot(v)
+    let ur = u.dot(r)
+    let vr = v.dot(r)
+    if uu < PHYS_EPS * PHYS_EPS && vv < PHYS_EPS * PHYS_EPS {
+        return (a, c)
+    }
+    if uu < PHYS_EPS * PHYS_EPS {
+        return (a, c.add(v.scale(pe_math.f64_clamp(vr / vv, 0.0, 1.0))))
+    }
+    if vv < PHYS_EPS * PHYS_EPS {
+        return (a.add(u.scale(pe_math.f64_clamp(-ur / uu, 0.0, 1.0))), c)
+    }
+    let det = uu * vv - uv * uv
+    let s: f64 = if det > 1.0e-14 * uu * vv {
+        pe_math.f64_clamp((uv * vr - ur * vv) / det, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let t = pe_math.f64_clamp((uv * s + vr) / vv, 0.0, 1.0)
+    s = pe_math.f64_clamp((t * uv - ur) / uu, 0.0, 1.0)
+    (a.add(u.scale(s)), c.add(v.scale(t)))
+}
+
+@deterministic
+priv fn poly_witnesses(
+    a: Poly,
+    b: Poly,
+    n: pe_math.DVec3,
+    gap: f64,
+    feat: SatFeature,
+    mut found: [Contact; 13],
+    mut count: u64,
+) -> Contact {
+    match feat {
+        .Edge { i, j } => {
+            let (u, v) = poly_edge(a, i, n.neg())
+            let (r, s) = poly_edge(b, j, n)
+            let (p, q) = closest_segments(u, v, r, s)
+            let c = Contact { p: p.add(q).scale(0.5), n, gap }
+            found[count] = c
+            count += 1u64
+            return c
+        }
+        _ => {}
+    }
+    let (reference, side, incident) = match feat {
+        .FaceA => (poly_face(a, n.neg()), n.neg(), poly_face(b, n))
+        _ => (poly_face(b, n), n, poly_face(a, n.neg()))
+    }
+    let clipped = incident.trim(reference, side)
+    let deepest = Contact {
+        p: reference.center().add(incident.center()).scale(0.5)
+        n: n
+        gap: 1.0e308
+    }
+    for k in 0u64..clipped.count {
+        let v = clipped.points[k]
+        let dist = v.sub(reference.points[0u64]).dot(side)
+        let c = Contact { p: v.sub(side.scale(dist * 0.5)), n, gap: dist }
+        if dist < deepest.gap { deepest = c }
+        if count < 13u64 {
+            found[count] = c
+            count += 1u64
+        }
+    }
+    if clipped.count == 0u64 || deepest.gap > gap + CAST_EPS {
+        deepest.gap = gap
+        if count < 13u64 {
+            found[count] = deepest
+            count += 1u64
+        }
+    }
+    deepest
+}
+
+@deterministic
+pub fn poly_separate(a: Poly, b: Poly) -> Contact {
+    let (n, gap, feat) = separating_axis(a, b)
+    if gap > CAST_EPS {
+        return Contact { p: pe_math.DVec3.zero(), n, gap }
+    }
+    let found = [Contact.default(); 13]
+    let count: u64 = 0u64
+    poly_witnesses(a, b, n, gap, feat, mut found, mut count)
+}
+
+@deterministic
+pub fn poly_manifold(a: Poly, b: Poly, margin: f64, flip: bool, feat_tag: Feature, mut out: Patch) {
+    let (n, gap, feat) = separating_axis(a, b)
+    if gap > CAST_EPS && gap > margin { return }
+    let found = [Contact.default(); 13]
+    let count: u64 = 0u64
+    let deepest = poly_witnesses(a, b, n, gap, feat, mut found, mut count)
+    if gap <= CAST_EPS && deepest.gap > margin { return }
+    for i in 0u64..count {
+        let c = found[i]
+        if c.gap <= margin {
+            out.add_feature(if flip { c.flipped() } else { c }, feat_tag)
+        }
+    }
+}

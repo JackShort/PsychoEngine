@@ -1,0 +1,578 @@
+/// Runs the statements of a script, and divides expressions at their operators.
+namespace world
+
+priv fn vm_exec_stmts(
+    prog: VmProgram,
+    span: VmSpan,
+    mut env: VmEnv,
+    mut ctx: HookCtx,
+) -> Result<Option<str>, ScriptError> {
+    let end = span.start.to_u64() + span.len.to_u64()
+    for si in span.start.to_u64()..end {
+        ctx.charge(1u64)?
+        let st_idx = prog.stmt_lists[si].to_u64()
+        match prog.stmts[st_idx] {
+            .ForRange { var_slot, lo, hi, inclusive, body } => {
+                let idx = vm_eval_ast(prog, lo, mut env, ctx).as_i64()
+                let lim = vm_eval_ast(prog, hi, mut env, ctx).as_i64()
+                while (if inclusive { idx <= lim } else { idx < lim }) {
+                    ctx.charge(1u64)?
+                    if var_slot != VM_NO_SLOT {
+                        env.slots[var_slot.to_u64()] = .Int { v: idx }
+                    }
+                    let fret = vm_exec_stmts(prog, body, mut env, mut ctx)?
+                    if fret is .Some(r) { return .Ok(.Some(r)) }
+                    idx += 1i64
+                }
+            }
+            .WhileNextElem { iter_slot, elem_slot, body } => {
+                if iter_slot == VM_NO_SLOT { continue }
+                while true {
+                    let prev = std.mem.replace(mut env.slots[iter_slot.to_u64()], .Int { v: 0i64 })
+                    let next_elem: Option<std.json.Value> = match move prev {
+                        .Cursor { val, is_input, iter_idx } => {
+                            let item_opt: Option<std.json.Value> = match val {
+                                .List { items } => if iter_idx < items.len() { .Some(items[iter_idx].clone()) } else { .None }
+                                _ => .None
+                            }
+                            let next_idx = if item_opt is .Some(_) { iter_idx + 1u64 } else { iter_idx }
+                            env.slots[iter_slot.to_u64()] = .Cursor { val: move val, is_input, iter_idx: next_idx }
+                            move item_opt
+                        }
+                        other => {
+                            env.slots[iter_slot.to_u64()] = move other
+                            .None
+                        }
+                    }
+                    let .Some(elem_jv) = next_elem else { break }
+                    ctx.charge(1u64)?
+                    if elem_slot != VM_NO_SLOT {
+                        env.slots[elem_slot.to_u64()] = .Cursor { val: move elem_jv, is_input: false, iter_idx: 0u64 }
+                    }
+                    let wret = vm_exec_stmts(prog, body, mut env, mut ctx)?
+                    if wret is .Some(r) { return .Ok(.Some(r)) }
+                }
+            }
+            .WhileCond { cond, body } => {
+                while vm_eval_ast(prog, cond, mut env, ctx).as_bool() {
+                    ctx.charge(1u64)?
+                    let wret = vm_exec_stmts(prog, body, mut env, mut ctx)?
+                    if wret is .Some(r) { return .Ok(.Some(r)) }
+                }
+            }
+            .IfChain { branches, else_body } => {
+                let taken = false
+                let bend = branches.start.to_u64() + branches.len.to_u64()
+                for bi in branches.start.to_u64()..bend {
+                    let br = prog.if_branches[bi]
+                    if vm_eval_ast(prog, br.cond, mut env, ctx).as_bool() {
+                        taken = true
+                        let r = vm_exec_stmts(prog, br.body, mut env, mut ctx)?
+                        if r is .Some(ret_s) { return .Ok(.Some(ret_s)) }
+                        break
+                    }
+                }
+                if !taken && else_body.len > 0u32 {
+                    let r = vm_exec_stmts(prog, else_body, mut env, mut ctx)?
+                    if r is .Some(ret_s) { return .Ok(.Some(ret_s)) }
+                }
+            }
+            .Return { kind, expr } => {
+                if kind == 2u8 {
+                    let v = vm_eval_ast(prog, expr, mut env, ctx)
+                    return .Err(.Runtime { msg: vm_val_to_str(v, mut env, ctx) })
+                }
+                // Zero-copy fast path for `.Ok(out.into_str_lossy())` / `.Ok(out.into_str())`
+                if prog.exprs[expr.to_u64()] is .Member { recv, kind: mk, .. } && mk == VM_MEM_INTO_STR {
+                    if prog.exprs[recv.to_u64()] is .Var { slot } && slot != VM_NO_SLOT {
+                        let taken = std.mem.replace(mut env.slots[slot.to_u64()], .Int { v: 0i64 })
+                        return match move taken {
+                            .Bytes { buf } => .Ok(.Some(buf.into_str()))
+                            other => .Ok(.Some(vm_val_to_str(other, mut env, ctx)))
+                        }
+                    }
+                }
+                let v = vm_eval_ast(prog, expr, mut env, ctx)
+                return .Ok(.Some(vm_val_to_str(v, mut env, ctx)))
+            }
+            .Let { slot, expr } => {
+                let val = vm_eval_ast(prog, expr, mut env, ctx)
+                if slot != VM_NO_SLOT { env.slots[slot.to_u64()] = move val }
+            }
+            .PushStr { slot, expr } => {
+                if slot == VM_NO_SLOT { continue }
+                let cur = std.mem.replace(mut env.slots[slot.to_u64()], .Int { v: 0i64 })
+                let dst = match move cur {
+                    .Bytes { buf } => move buf
+                    .Str { v } => {
+                        let jb = JsonBuf.with_capacity(v.len() + 256u64)
+                        jb.push_raw(v)
+                        move jb
+                    }
+                    .StateStr => {
+                        let jb = JsonBuf.with_capacity(env.state_json.len() + 256u64)
+                        jb.push_raw(env.state_json)
+                        move jb
+                    }
+                    _ => JsonBuf.with_capacity(512u64)
+                }
+                vm_append_expr_into(mut dst, prog, expr, mut env, ctx)
+                env.slots[slot.to_u64()] = .Bytes { buf: move dst }
+            }
+            .PushByte { slot, expr } => {
+                if slot == VM_NO_SLOT { continue }
+                let code = vm_eval_ast(prog, expr, mut env, ctx).as_i64()
+                let byte_val: u8 = if code >= 0i64 && code <= 255i64 { code.to_u8() } else { 0u8 }
+                let cur = std.mem.replace(mut env.slots[slot.to_u64()], .Int { v: 0i64 })
+                let dst = match move cur {
+                    .Bytes { buf } => move buf
+                    .Str { v } => {
+                        let jb = JsonBuf.with_capacity(v.len() + 64u64)
+                        jb.push_raw(v)
+                        move jb
+                    }
+                    _ => JsonBuf.with_capacity(256u64)
+                }
+                dst.push_byte(byte_val)
+                env.slots[slot.to_u64()] = .Bytes { buf: move dst }
+            }
+            .AssignVar { slot, op_kind, expr } => {
+                let rval = vm_eval_ast(prog, expr, mut env, ctx)
+                if slot == VM_NO_SLOT { continue }
+                if op_kind == 0u8 {
+                    env.slots[slot.to_u64()] = move rval
+                } else {
+                    let cur = std.mem.replace(mut env.slots[slot.to_u64()], .Int { v: 0i64 })
+                    env.slots[slot.to_u64()] = vm_apply_compound(cur, rval, op_kind)
+                }
+            }
+            .AssignField { obj_slot, field, op_kind, expr } => {
+                let rval = vm_eval_ast(prog, expr, mut env, ctx)
+                if obj_slot == VM_NO_SLOT { continue }
+                let cur_obj = std.mem.replace(mut env.slots[obj_slot.to_u64()], .Int { v: 0i64 })
+                match move cur_obj {
+                    .Struct { fields } => {
+                        let nv = if op_kind == 0u8 {
+                            move rval
+                        } else {
+                            let cur = match fields.get_view(field) {
+                                .Some(v) => v.clone_val()
+                                .None => VmVal.Int { v: 0i64 }
+                            }
+                            vm_apply_compound(cur, rval, op_kind)
+                        }
+                        let _ = fields.insert(field.clone(), move nv)
+                        env.slots[obj_slot.to_u64()] = .Struct { fields: move fields }
+                    }
+                    other => {
+                        env.slots[obj_slot.to_u64()] = move other
+                    }
+                }
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn vm_append_expr_into(mut dst: JsonBuf, prog: VmProgram, expr: u32, mut env: VmEnv, ctx: HookCtx) {
+    match prog.exprs[expr.to_u64()] {
+        .StrLit { v } => dst.push_raw(v)
+        .StrTemplate { parts } => {
+            let pend = parts.start.to_u64() + parts.len.to_u64()
+            for pi in parts.start.to_u64()..pend {
+                match prog.str_parts[pi] {
+                    .Lit { text } => dst.push_raw(text)
+                    .Expr { expr: pe } => {
+                        let v = vm_eval_ast(prog, pe, mut env, ctx)
+                        vm_push_val_into(mut dst, v, mut env, ctx)
+                    }
+                }
+            }
+        }
+        _ => {
+            let v = vm_eval_ast(prog, expr, mut env, ctx)
+            vm_push_val_into(mut dst, v, mut env, ctx)
+        }
+    }
+}
+
+priv fn vm_find_assign_op(b: [u8]) -> Option<(u64, u64, u8)> {
+    let p: i32 = 0i32
+    let br: i32 = 0i32
+    let sq: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { p += 1i32 }
+            else if c == 41u8 { p -= 1i32 }
+            else if c == 123u8 { br += 1i32 }
+            else if c == 125u8 { br -= 1i32 }
+            else if c == 91u8 { sq += 1i32 }
+            else if c == 93u8 { sq -= 1i32 }
+            else if p == 0i32 && br == 0i32 && sq == 0i32 && c == 61u8 {
+                let next_eq = i + 1u64 < b.len() && (b[i + 1u64] == 61u8 || b[i + 1u64] == 62u8)
+                if next_eq { i += 2u64; continue }
+                if i > 0u64 {
+                    let prev = b[i - 1u64]
+                    if prev == 43u8 { return .Some((i - 1u64, 2u64, 1u8)) }
+                    if prev == 45u8 { return .Some((i - 1u64, 2u64, 2u8)) }
+                    if prev == 42u8 { return .Some((i - 1u64, 2u64, 3u8)) }
+                    if prev == 47u8 { return .Some((i - 1u64, 2u64, 4u8)) }
+                    if prev == 33u8 || prev == 60u8 || prev == 62u8 { i += 1u64; continue }
+                }
+                return .Some((i, 1u64, 0u8))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn vm_apply_compound(a: VmVal, b: VmVal, kind: u8) -> VmVal {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => {
+            if kind == 1u8 { .Int { v: x + y } }
+            else if kind == 2u8 { .Int { v: x - y } }
+            else if kind == 3u8 { .Int { v: x * y } }
+            else if kind == 4u8 && y != 0i64 { .Int { v: x / y } }
+            else { .Int { v: x } }
+        }
+        (.Float32 { v: x }, .Float32 { v: y }) => {
+            if kind == 1u8 { .Float32 { v: x + y } }
+            else if kind == 2u8 { .Float32 { v: x - y } }
+            else if kind == 3u8 { .Float32 { v: x * y } }
+            else if kind == 4u8 && y != 0.0f32 { .Float32 { v: x / y } }
+            else { .Float32 { v: x } }
+        }
+        _ => {
+            let x = a.as_f64()
+            let y = b.as_f64()
+            if kind == 1u8 { .Float64 { v: x + y } }
+            else if kind == 2u8 { .Float64 { v: x - y } }
+            else if kind == 3u8 { .Float64 { v: x * y } }
+            else if kind == 4u8 && y != 0.0f64 { .Float64 { v: x / y } }
+            else { .Float64 { v: x } }
+        }
+    }
+}
+
+priv fn vm_split_catch(expr: str) -> (str, Option<str>) {
+    let b: [u8] = expr
+    let p: i32 = 0i32
+    let br: i32 = 0i32
+    let sq: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { p += 1i32 }
+            else if c == 41u8 { p -= 1i32 }
+            else if c == 123u8 { br += 1i32 }
+            else if c == 125u8 { br -= 1i32 }
+            else if c == 91u8 { sq += 1i32 }
+            else if c == 93u8 { sq -= 1i32 }
+            else if p == 0i32 && br == 0i32 && sq == 0i32 && vm_starts_word_at(b, i, "catch") {
+                let main_src = vm_slice_str(b, 0u64, i).trim()
+                let ob = vm_skip_ws(b, i + 5u64)
+                if ob < b.len() && b[ob] == 123u8 {
+                    if vm_matching_delim(b, ob, 123u8, 125u8) is .Some(cb) {
+                        let inner = vm_slice_str(b, ob + 1u64, cb)
+                        let ib: [u8] = inner
+                        let ap: i32 = 0i32
+                        let abr: i32 = 0i32
+                        let asq: i32 = 0i32
+                        let ain_str = false
+                        let aesc = false
+                        let j: u64 = 0u64
+                        while j + 1u64 < ib.len() {
+                            let ac = ib[j]
+                            if ain_str {
+                                if aesc { aesc = false }
+                                else if ac == 92u8 { aesc = true }
+                                else if ac == 34u8 { ain_str = false }
+                            } else {
+                                if ac == 34u8 { ain_str = true }
+                                else if ac == 40u8 { ap += 1i32 }
+                                else if ac == 41u8 { ap -= 1i32 }
+                                else if ac == 123u8 { abr += 1i32 }
+                                else if ac == 125u8 { abr -= 1i32 }
+                                else if ac == 91u8 { asq += 1i32 }
+                                else if ac == 93u8 { asq -= 1i32 }
+                                else if ap == 0i32 && abr == 0i32 && asq == 0i32 && ac == 61u8 && ib[j + 1u64] == 62u8 {
+                                    let fb = vm_slice_str(ib, j + 2u64, ib.len()).trim()
+                                    return (move main_src, .Some(move fb))
+                                }
+                            }
+                            j += 1u64
+                        }
+                    }
+                }
+                return (move main_src, .None)
+            }
+        }
+        i += 1u64
+    }
+    (expr.trim(), .None)
+}
+
+priv fn vm_find_top_binop2(b: [u8], op1: u8, op2: u8) -> Option<u64> {
+    let p: i32 = 0i32
+    let br: i32 = 0i32
+    let sq: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + 1u64 < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { p += 1i32 }
+            else if c == 41u8 { p -= 1i32 }
+            else if c == 123u8 { br += 1i32 }
+            else if c == 125u8 { br -= 1i32 }
+            else if c == 91u8 { sq += 1i32 }
+            else if c == 93u8 { sq -= 1i32 }
+            else if p == 0i32 && br == 0i32 && sq == 0i32 && c == op1 && b[i + 1u64] == op2 {
+                found = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn vm_find_top_cmp(b: [u8]) -> Option<(u64, u64, u8)> {
+    let p: i32 = 0i32
+    let br: i32 = 0i32
+    let sq: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { p += 1i32 }
+            else if c == 41u8 { p -= 1i32 }
+            else if c == 123u8 { br += 1i32 }
+            else if c == 125u8 { br -= 1i32 }
+            else if c == 91u8 { sq += 1i32 }
+            else if c == 93u8 { sq -= 1i32 }
+            else if p == 0i32 && br == 0i32 && sq == 0i32 {
+                let has_next = i + 1u64 < b.len()
+                if c == 61u8 && has_next && b[i + 1u64] == 62u8 { i += 2u64; continue }
+                if c == 61u8 && has_next && b[i + 1u64] == 61u8 { return .Some((i, 2u64, 1u8)) }
+                if c == 33u8 && has_next && b[i + 1u64] == 61u8 { return .Some((i, 2u64, 2u8)) }
+                if c == 60u8 && has_next && b[i + 1u64] == 61u8 { return .Some((i, 2u64, 4u8)) }
+                if c == 62u8 && has_next && b[i + 1u64] == 61u8 { return .Some((i, 2u64, 6u8)) }
+                if c == 60u8 { return .Some((i, 1u64, 3u8)) }
+                if c == 62u8 { return .Some((i, 1u64, 5u8)) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn vm_prev_non_ws(b: [u8], pos: u64) -> u8 {
+    let i = pos
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] != 32u8 && b[i] != 9u8 { return b[i] }
+    }
+    0u8
+}
+
+priv fn vm_is_sci_exp(b: [u8], op_pos: u64) -> bool {
+    if op_pos < 2u64 { return false }
+    let e_pos = op_pos - 1u64
+    let ec = b[e_pos]
+    if ec != 101u8 && ec != 69u8 { return false }
+    let j = e_pos
+    let saw_digit = false
+    while j > 0u64 {
+        j -= 1u64
+        let ch = b[j]
+        if ch >= 48u8 && ch <= 57u8 {
+            saw_digit = true
+        } else if ch == 46u8 || ch == 95u8 {
+            // decimal point or numeric underscore
+        } else if vm_is_ident_start(ch) {
+            return false
+        } else {
+            break
+        }
+    }
+    saw_digit
+}
+
+priv fn vm_find_top_add_sub(b: [u8]) -> Option<(u64, u8)> {
+    let p: i32 = 0i32
+    let br: i32 = 0i32
+    let sq: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let found: Option<(u64, u8)> = .None
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { p += 1i32 }
+            else if c == 41u8 { p -= 1i32 }
+            else if c == 123u8 { br += 1i32 }
+            else if c == 125u8 { br -= 1i32 }
+            else if c == 91u8 { sq += 1i32 }
+            else if c == 93u8 { sq -= 1i32 }
+            else if p == 0i32 && br == 0i32 && sq == 0i32 && (c == 43u8 || c == 45u8) && i > 0u64 {
+                let prev = vm_prev_non_ws(b, i)
+                if prev != 0u8 && prev != 40u8 && prev != 44u8 && prev != 43u8 && prev != 45u8
+                    && prev != 42u8 && prev != 47u8 && prev != 61u8 && prev != 60u8 && prev != 62u8
+                    && prev != 38u8 && prev != 124u8 && prev != 33u8 && !vm_is_sci_exp(b, i)
+                {
+                    found = .Some((i, c))
+                }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn vm_find_top_mul_div(b: [u8]) -> Option<(u64, u8)> {
+    let p: i32 = 0i32
+    let br: i32 = 0i32
+    let sq: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let found: Option<(u64, u8)> = .None
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { p += 1i32 }
+            else if c == 41u8 { p -= 1i32 }
+            else if c == 123u8 { br += 1i32 }
+            else if c == 125u8 { br -= 1i32 }
+            else if c == 91u8 { sq += 1i32 }
+            else if c == 93u8 { sq -= 1i32 }
+            else if p == 0i32 && br == 0i32 && sq == 0i32 && (c == 42u8 || c == 47u8 || c == 37u8) {
+                found = .Some((i, c))
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn vm_split_top_args(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let b: [u8] = s
+    let p: i32 = 0i32
+    let br: i32 = 0i32
+    let sq: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { p += 1i32 }
+            else if c == 41u8 { p -= 1i32 }
+            else if c == 123u8 { br += 1i32 }
+            else if c == 125u8 { br -= 1i32 }
+            else if c == 91u8 { sq += 1i32 }
+            else if c == 93u8 { sq -= 1i32 }
+            else if c == 44u8 && p == 0i32 && br == 0i32 && sq == 0i32 {
+                out.push(vm_slice_str(b, start, i).trim())
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    let tail = vm_slice_str(b, start, b.len()).trim()
+    if !tail.is_empty() { out.push(move tail) }
+    out
+}
+
+priv fn vm_find_last_top_dot(b: [u8]) -> Option<u64> {
+    let p: i32 = 0i32
+    let br: i32 = 0i32
+    let sq: i32 = 0i32
+    let in_str = false
+    let esc = false
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { p += 1i32 }
+            else if c == 41u8 { p -= 1i32 }
+            else if c == 123u8 { br += 1i32 }
+            else if c == 125u8 { br -= 1i32 }
+            else if c == 91u8 { sq += 1i32 }
+            else if c == 93u8 { sq -= 1i32 }
+            else if p == 0i32 && br == 0i32 && sq == 0i32 && c == 46u8 {
+                let next_digit = i + 1u64 < b.len() && b[i + 1u64] >= 48u8 && b[i + 1u64] <= 57u8
+                if !next_digit { found = .Some(i) }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn vm_call_arg(s: str, b: [u8], prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) || b.len() <= prefix.len() || b[b.len() - 1u64] != 41u8 {
+        return .None
+    }
+    let open_p = prefix.len() - 1u64
+    if vm_matching_delim(b, open_p, 40u8, 41u8) is .Some(end_p) && end_p == b.len() - 1u64 {
+        return .Some(vm_slice_str(b, prefix.len(), b.len() - 1u64).trim())
+    }
+    .None
+}

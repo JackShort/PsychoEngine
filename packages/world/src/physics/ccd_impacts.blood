@@ -1,0 +1,520 @@
+/// Solves the first impact of an island, and moves it on in time.
+namespace world
+
+// Joint relaxation, friction or another point can bring a solved
+// contact back together. Project only the inward normal residual that
+// would carry it beyond slop over this drift. Do not undo restitution,
+// brake tangential travel or apply a second friction/restitution solve.
+@deterministic
+priv fn ccd_finish_normals(
+    mut contacts: [ContactConstraint], mut moving: [SolverBody], bodies: [Rigid], left: f64,
+) -> bool {
+    if left < 1.0e-12 { return false }
+    let changed = false
+    for ci in 0u64..contacts.len() {
+        let ga = contacts[ci].global_a
+        let gb = contacts[ci].global_b
+        if gb + 1u64 == bodies.len() || (!bodies[ga].ccd && !bodies[gb].ccd) { continue }
+        let ai = contacts[ci].pair.a.to_u64()
+        let bi = contacts[ci].pair.b.to_u64()
+        for pi in 0u64..contacts[ci].count {
+            let cp = contacts[ci].points[pi]
+            if !cp.touched || cp.normal_mass <= 0.0 { continue }
+            let vn = cp.normal_speed(moving[ai], moving[bi])
+            let space = pe_math.f64_max(cp.base_sep, 0.0)
+            if -vn * left <= space + PHYS_SLOP { continue }
+            let delta = cp.normal_mass * (-vn - space / left)
+            moving[ai].apply_axis_impulse(cp.n, cp.ia_n, delta, 1.0)
+            moving[bi].apply_axis_impulse(cp.n, cp.ib_n, delta, -1.0)
+            contacts[ci].points[pi].normal_impulse += delta
+            changed = true
+        }
+    }
+    changed
+}
+
+@deterministic
+priv fn solve_local_impact(
+    config: PhysicsConfig,
+    entries: [std.Cow<BodyEntry>],
+    terrain: Terrain,
+    rules: TickRules,
+    links: [LinkItem],
+    excluded: [BodyPair],
+    fixed_bounds: [(u64, Bounds)],
+    base_bodies: [Rigid],
+    body_island: [u32],
+    mobile_t0_bounds: [(u64, Bounds)],
+    island_id: u32,
+    island: CcdIsland,
+    mut local_members: [Rigid],
+    t_elapsed: f64, left: f64, winner: Option<(BodyPair, Feature)>,
+    allow_escalate: bool,
+    mut local_obs: Vec<ObsRec>,
+    mut local_supports: Vec<(u64, u64, f64)>,
+) -> Result<Option<BodyPair>, str> {
+    let terrain_idx = base_bodies.len() - 1u64
+    let flat = terrain.is_flat_plane()
+    let elev = terrain.elevation.to_f64()
+    let nm = local_members.len()
+    let member_bounds = Vec.with_capacity<Bounds>(nm)
+    for li in 0u64..nm { member_bounds.push(rigid_bounds(entries, local_members[li]).grow(PHYS_MARGIN)) }
+
+    let impact_pairs = Vec.new<BodyPair>()
+    for li in 0u64..nm {
+        let m = island.members[li]
+        let rm = local_members[li]
+        if !rm.enabled { continue }
+        let bm = member_bounds[li]
+        if ccd_ground_ok(rm, terrain, config) && (!flat || bm.min.y <= elev + PHYS_MARGIN) {
+            impact_pairs.push(BodyPair { a: m, b: terrain_idx })
+        }
+        for fi in 0u64..fixed_bounds.len() {
+            let (s, bs) = fixed_bounds[fi]
+            if bm.intersects(bs) {
+                let pair = ccd_canon(m, s)
+                if ccd_pairs_collide(rm, base_bodies[s], pair, excluded) { impact_pairs.push(pair) }
+            }
+        }
+        for lj in (li + 1u64)..nm {
+            let rm2 = local_members[lj]
+            if rm2.enabled && bm.intersects(member_bounds[lj]) {
+                let pair = BodyPair { a: m, b: island.members[lj] }
+                if ccd_pairs_collide(rm, rm2, pair, excluded) { impact_pairs.push(pair) }
+            }
+        }
+        for oi in 0u64..mobile_t0_bounds.len() {
+            let (other, b_other) = mobile_t0_bounds[oi]
+            if body_island[other] == island_id || !bm.intersects(b_other) { continue }
+            let pair = ccd_canon(m, other)
+            if ccd_pairs_collide(rm, base_bodies[other], pair, excluded) { impact_pairs.push(pair) }
+        }
+    }
+    if impact_pairs.is_empty() { return .Ok(.None) }
+    dedup_body_pairs(mut impact_pairs)
+
+    let cache = NonMemberCache.new(t_elapsed)
+    for k in 0u64..impact_pairs.len() {
+        let pair = impact_pairs[k]
+        if body_island[pair.a] != island_id { cache.ensure(entries, base_bodies, pair.a)? }
+        if pair.b != terrain_idx && body_island[pair.b] != island_id { cache.ensure(entries, base_bodies, pair.b)? }
+    }
+
+    let active_patches = Vec.new<WitnessedPatch>()
+    for k in 0u64..impact_pairs.len() {
+        let pair = impact_pairs[k]
+        let is_terrain = pair.b == terrain_idx
+        let a = ccd_lookup(pair.a, island_id, body_island, island.members.view_of(), local_members, base_bodies, cache)
+        let b = if is_terrain { base_bodies[terrain_idx].clone_rigid() } else { ccd_lookup(pair.b, island_id, body_island, island.members.view_of(), local_members, base_bodies, cache) }
+        let witness: Option<Feature> = .None
+        if winner is .Some((cast_pair, feat)) && pair == cast_pair { witness = .Some(feat) }
+        let patch = ccd_patch_pair(entries, a, b, is_terrain, terrain, PHYS_MARGIN, config.plane, witness)
+        let .Some((c, feat)) = patch.deepest_feature() else { continue }
+        let sensor = a.sensor || b.sensor
+        if sensor {
+            let (vn, vt) = relative_speeds(a, b, c)
+            local_obs.push(ObsRec { pair, contact: c, feature: feat, sensor: true, impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt })
+            continue
+        }
+        if !a.is_dynamic() && !b.is_dynamic() {
+            let (vn, vt) = relative_speeds(a, b, c)
+            local_obs.push(ObsRec { pair, contact: c, feature: feat, sensor: false, impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt })
+            continue
+        }
+        let i_out = body_island[pair.a] != island_id && a.is_dynamic()
+        let j_out = !is_terrain && body_island[pair.b] != island_id && b.is_dynamic()
+        if (i_out || j_out) && allow_escalate {
+            return .Ok(.Some(pair))
+        }
+        active_patches.push(WitnessedPatch { pair, patch })
+    }
+    if active_patches.is_empty() { return .Ok(.None) }
+
+    for k in 0u64..island.links.len() {
+        let lk = links[island.links[k]]
+        if body_island[lk.a] != island_id { cache.ensure(entries, base_bodies, lk.a)? }
+        if body_island[lk.b] != island_id { cache.ensure(entries, base_bodies, lk.b)? }
+    }
+
+    let moving = Vec.with_capacity<SolverBody>(nm + 4u64)
+    let ensure_sb = |idx: u64, mut mv: Vec<SolverBody>| -> u32 {
+        for s in 0u64..mv.len() {
+            if mv[s].global == idx.to_u32() { return s.to_u32() }
+        }
+        let r = if idx == terrain_idx {
+            base_bodies[terrain_idx].clone_rigid()
+        } else {
+            ccd_lookup(idx, island_id, body_island, island.members.view_of(), local_members, base_bodies, cache)
+        }
+        let sb = if body_island[idx] != island_id && r.is_dynamic() {
+            r.to_immovable_solver_body(idx)
+        } else {
+            r.to_solver_body(idx)
+        }
+        mv.push(sb)
+        (mv.len() - 1u64).to_u32()
+    }
+
+    let empty_pts: [CachedPoint; 0] = []
+    let contacts = Vec.with_capacity<ContactConstraint>(active_patches.len())
+    for idx in 0u64..active_patches.len() {
+        let wp = active_patches[idx]
+        let la = ensure_sb(wp.pair.a, mut moving)
+        let lb = ensure_sb(wp.pair.b, mut moving)
+        let a_rig = base_bodies[wp.pair.a]
+        let b_rig = base_bodies[wp.pair.b]
+        let friction = std.f64.sqrt(a_rig.friction.to_f64() * b_rig.friction.to_f64())
+        let rest_f = if a_rig.restitution > b_rig.restitution { a_rig.restitution } else { b_rig.restitution }
+        contacts.push(ContactConstraint.prepare(
+            LocalPair { a: la, b: lb }, wp.pair.a, wp.pair.b, idx.to_u32(),
+            moving[la.to_u64()], moving[lb.to_u64()], wp.patch,
+            friction, rest_f.to_f64(), 0.0, 0.0, config.contact_speed.to_f64(), PHYS_SLOP, 0.0,
+            .None, empty_pts,
+        ))
+    }
+
+    let joint_ws = JointWorkspace.new()
+    let joint_states = Vec.with_capacity<JointState>(island.links.len())
+    for k in 0u64..island.links.len() {
+        let l_idx = island.links[k]
+        let lk = links[l_idx]
+        let la = ensure_sb(lk.a, mut moving)
+        let lb = ensure_sb(lk.b, mut moving)
+        joint_states.push(JointState.from_impulses(LocalPair { a: la, b: lb }, l_idx.to_u32(), pe_math.DVec3.zero(), pe_math.DVec3.zero()))
+    }
+    if !joint_states.is_empty() {
+        // begin clears the previous rows. Build this impact's constraints
+        // after that reset so the impulse travels through connected bodies.
+        joint_ws.begin(moving.view_of())
+        for k in 0u64..joint_states.len() {
+            let st = joint_states[k]
+            let lk = links[st.joint_index.to_u64()]
+            build_substep_rows(
+                config.joints[lk.joint_idx], mut joint_states[k],
+                moving[st.pair.a.to_u64()], moving[st.pair.b.to_u64()],
+                0.0, 0.0, false, mut joint_ws.rows,
+            )
+        }
+    }
+
+    let iters = if rules.bias_iters > 4u64 { rules.bias_iters } else { 4u64 }
+    let j_iters = if joint_ws.rows.is_empty() { 0u64 } else { rules.joint_passes.bias }
+    let passes = if iters > j_iters { iters } else { j_iters }
+    let n_mv = moving.len()
+    for p in 0u64..passes {
+        if !joint_ws.rows.is_empty() {
+            let _ = solve_rows_dir(mut joint_ws.rows.slice_mut(0u64, joint_ws.rows.len()), mut moving.slice_mut(0u64, n_mv), 0.0, false, true, false)
+        }
+        if p < iters || (!joint_ws.rows.is_empty() && p + 1u64 == passes) {
+            for ci in 0u64..contacts.len() {
+                let pr = contacts[ci].pair
+                contacts[ci].solve_at(mut moving.slice_mut(0u64, n_mv), pr.a.to_u64(), pr.b.to_u64(), 0.0, true)
+            }
+        }
+        if !joint_ws.rows.is_empty() {
+            let _ = solve_rows_dir(mut joint_ws.rows.slice_mut(0u64, joint_ws.rows.len()), mut moving.slice_mut(0u64, n_mv), 0.0, false, false, false)
+        }
+    }
+    for ci in 0u64..contacts.len() {
+        let pr = contacts[ci].pair
+        contacts[ci].apply_restitution_at(mut moving.slice_mut(0u64, n_mv), pr.a.to_u64(), pr.b.to_u64())
+    }
+    if !joint_ws.rows.is_empty() {
+        joint_ws.relax(mut moving.slice_mut(0u64, n_mv), 0.0, rules.joint_passes, contacts.is_empty())
+    }
+    if config.plane is .None {
+        // Couple any correction back into the existing joint rows, but
+        // never finish an impact with a joint-only pass into the surface.
+        let nc = contacts.len()
+        let nr = joint_ws.rows.len()
+        for pass in 0u64..iters {
+            if !ccd_finish_normals(mut contacts.slice_mut(0u64, nc), mut moving.slice_mut(0u64, n_mv), base_bodies, left) { break }
+            if nr > 0u64 && pass + 1u64 < iters {
+                let _ = solve_rows_dir(mut joint_ws.rows.slice_mut(0u64, nr), mut moving.slice_mut(0u64, n_mv), 0.0, false, true, false)
+                let _ = solve_rows_dir(mut joint_ws.rows.slice_mut(0u64, nr), mut moving.slice_mut(0u64, n_mv), 0.0, false, false, false)
+            }
+        }
+    }
+    for ci in 0u64..contacts.len() { contacts[ci].record_substep_impulse() }
+
+    for s in 0u64..moving.len() {
+        let sb = moving[s]
+        let g = sb.global.to_u64()
+        if body_island[g] != island_id { continue }
+        let li = ccd_find_member(island.members.view_of(), g)
+        local_members[li].v = sb.v
+        local_members[li].w = sb.w
+        if sb.woken { local_members[li].wake() }
+    }
+
+    for ci in 0u64..contacts.len() {
+        let cc = contacts[ci]
+        if !cc.any_touched() { continue }
+        let ba = moving[cc.pair.a.to_u64()]
+        let bb = moving[cc.pair.b.to_u64()]
+        if cc.deepest_touched_detail(ba, bb) is .Some((contact, feature, vn, vt)) {
+            local_obs.push(ObsRec {
+                pair: BodyPair { a: cc.global_a, b: cc.global_b }
+                contact, feature, sensor: false,
+                impulse: cc.total_event_impulse(), tangent_impulse: cc.total_tangent_impulse(),
+                closing_speed: vn, tangent_speed: vt,
+            })
+        }
+        for pi in 0u64..cc.count {
+            let cp = cc.points[pi]
+            if !cp.touched { continue }
+            if cp.normal_speed(ba, bb) <= SUPPORT_MAX_VN {
+                local_supports.push((cc.global_a, cc.global_b, cp.n.dot(ba.up)))
+                local_supports.push((cc.global_b, cc.global_a, cp.n.neg().dot(bb.up)))
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+@deterministic
+priv fn finish_island_done(
+    entries: [std.Cow<BodyEntry>],
+    island: CcdIsland,
+    local_members: [Rigid],
+    member_swept_opt: [Option<Bounds>],
+    move local_obs: Vec<ObsRec>,
+    move local_supports: Vec<(u64, u64, f64)>,
+) -> IslandDone {
+    let nm = local_members.len()
+    let mswept = Vec.with_capacity<Bounds>(nm)
+    for li in 0u64..nm {
+        mswept.push(match member_swept_opt[li] {
+            .Some(b) => b
+            .None => rigid_bounds(entries, local_members[li]).grow(PHYS_MARGIN)
+        })
+    }
+    let total_b = mswept[0u64]
+    for li in 1u64..nm { total_b = total_b.union_b(mswept[li]) }
+    let members = Vec.with_capacity<MemberState>(nm)
+    for li in 0u64..nm {
+        let r = local_members[li]
+        members.push(MemberState {
+            index: island.members[li]
+            p: r.p, q: r.q, v: r.v, w: r.w, inverse: r.inverse,
+            sleeping: r.sleeping, quiet: r.quiet, up: r.up,
+        })
+    }
+    IslandDone {
+        members: move members, member_swept: move mswept, swept_bounds: total_b,
+        observations: move local_obs, supports: move local_supports,
+    }
+}
+
+@deterministic
+priv fn advance_island(
+    config: PhysicsConfig,
+    entries: [std.Cow<BodyEntry>],
+    terrain: Terrain,
+    rules: TickRules,
+    links: [LinkItem],
+    excluded: [BodyPair],
+    fixed_bounds: [(u64, Bounds)],
+    base_bodies: [Rigid],
+    body_island: [u32],
+    mobile_t0_bounds: [(u64, Bounds)],
+    island_id: u32,
+    island: CcdIsland,
+    dt: f64,
+    allow_escalate: bool,
+) -> Result<IslandOutcome, str> {
+    let terrain_idx = base_bodies.len() - 1u64
+    let flat = terrain.is_flat_plane()
+    let elev = terrain.elevation.to_f64()
+    let nm = island.members.len()
+    let local_members = Vec.with_capacity<Rigid>(nm)
+    let member_swept = Vec.with_capacity<Option<Bounds>>(nm)
+    for li in 0u64..nm {
+        local_members.push(base_bodies[island.members[li]].clone_rigid())
+        member_swept.push(.None)
+    }
+    let local_obs = Vec.new<ObsRec>()
+    let last_solve = 0u64
+    let local_supports = Vec.new<(u64, u64, f64)>()
+    let t_elapsed = 0.0
+    let left = dt
+
+    for impact_iter in 0u64..(MAX_ISLAND_IMPACTS + 1u64) {
+        let local_fraction = 1.0
+        let winner: Option<(BodyPair, Feature)> = .None
+        if impact_iter == 0u64 {
+            local_fraction = island.init_fraction
+            winner = island.init_witness
+            for k in 0u64..island.init_passthroughs.len() {
+                let (pair, hit, sensor) = island.init_passthroughs[k]
+                if hit.fraction <= local_fraction + 1.0e-10 {
+                    let (vn, vt) = relative_speeds(base_bodies[pair.a], base_bodies[pair.b], hit.contact)
+                    local_obs.push(ObsRec {
+                        pair, contact: hit.contact, feature: hit.feature, sensor,
+                        impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt,
+                    })
+                }
+            }
+        } else {
+            let mb_list = Vec.with_capacity<Bounds>(nm)
+            for li in 0u64..nm {
+                let r = local_members[li]
+                let m = rigid_motion(r, left)
+                mb_list.push(rigid_swept_bounds(entries, r, m.travel, m.spin).grow(PHYS_MARGIN))
+            }
+            let local_cands = Vec.new<BodyPair>()
+            for li in 0u64..nm {
+                let m = island.members[li]
+                let rm = local_members[li]
+                if !rm.enabled { continue }
+                let bm = mb_list[li]
+                if ccd_ground_ok(rm, terrain, config) && rm.ccd && (!flat || bm.min.y <= elev + PHYS_MARGIN) {
+                    local_cands.push(BodyPair { a: m, b: terrain_idx })
+                }
+                for fi in 0u64..fixed_bounds.len() {
+                    let (s, bs) = fixed_bounds[fi]
+                    if (rm.ccd || base_bodies[s].ccd) && bm.intersects(bs) {
+                        let pair = ccd_canon(m, s)
+                        if ccd_pairs_collide(rm, base_bodies[s], pair, excluded) { local_cands.push(pair) }
+                    }
+                }
+                for lj in (li + 1u64)..nm {
+                    let rm2 = local_members[lj]
+                    if rm2.enabled && (rm.ccd || rm2.ccd) && bm.intersects(mb_list[lj]) {
+                        let pair = BodyPair { a: m, b: island.members[lj] }
+                        if ccd_pairs_collide(rm, rm2, pair, excluded) { local_cands.push(pair) }
+                    }
+                }
+                for oi in 0u64..mobile_t0_bounds.len() {
+                    let (other, b_other) = mobile_t0_bounds[oi]
+                    if body_island[other] == island_id { continue }
+                    if (rm.ccd || base_bodies[other].ccd) && bm.intersects(b_other) {
+                        let pair = ccd_canon(m, other)
+                        if ccd_pairs_collide(rm, base_bodies[other], pair, excluded) { local_cands.push(pair) }
+                    }
+                }
+            }
+            if !local_cands.is_empty() {
+                dedup_body_pairs(mut local_cands)
+                let cache = NonMemberCache.new(t_elapsed)
+                for k in 0u64..local_cands.len() {
+                    let pair = local_cands[k]
+                    if body_island[pair.a] != island_id { cache.ensure(entries, base_bodies, pair.a)? }
+                    if pair.b != terrain_idx && body_island[pair.b] != island_id { cache.ensure(entries, base_bodies, pair.b)? }
+                }
+                let (order, _) = if config.plane is .None {
+                    ccd_schedule(entries, base_bodies, local_cands.view_of())
+                } else { (Vec.new<u64>(), local_cands.len()) }
+                let first_ordinal = 0u64
+                let local_pt = Vec.new<(BodyPair, CastHit, bool)>()
+                let has_out = false
+                let best_out_frac = 2.0
+                let best_out_pair = BodyPair { a: 0u64, b: 0u64 }
+                for k in 0u64..local_cands.len() {
+                    let ordinal = if order.is_empty() { k } else { order[k] }
+                    let pair = local_cands[ordinal]
+                    let is_terrain = pair.b == terrain_idx
+                    let a = ccd_lookup(pair.a, island_id, body_island, island.members.view_of(), local_members.view_of(), base_bodies, cache)
+                    let b = if is_terrain { base_bodies[terrain_idx].clone_rigid() } else { ccd_lookup(pair.b, island_id, body_island, island.members.view_of(), local_members.view_of(), base_bodies, cache) }
+                    if dvec3_eq(a.v, b.v) && dvec3_is_zero(a.w) && dvec3_is_zero(b.w) { continue }
+                    if !is_terrain {
+                        let ma = rigid_motion(a, left)
+                        let mb = rigid_motion(b, left)
+                        let ba_b = rigid_swept_bounds(entries, a, ma.travel, ma.spin).grow(PHYS_MARGIN)
+                        let bb_b = rigid_swept_bounds(entries, b, mb.travel, mb.spin).grow(PHYS_MARGIN)
+                        if !ba_b.intersects(bb_b) { continue }
+                    }
+                    let solved: Option<Feature> = .None
+                    for j in last_solve..local_obs.len() {
+                        if local_obs[j].pair == pair && !local_obs[j].sensor {
+                            // Use the actual manifold point. A separation
+                            // query outside CAST_EPS may only have an axis
+                            // and a gap, with a placeholder point at zero.
+                            let witness = local_obs[j].contact
+                            let va = a.v.add(a.w.cross(witness.p.sub(a.p)))
+                            let vb = b.v.add(b.w.cross(witness.p.sub(b.p)))
+                            if std.f64.abs(va.sub(vb).dot(witness.n)) * left <= PHYS_SLOP {
+                                solved = .Some(local_obs[j].feature)
+                            }
+                            break
+                        }
+                    }
+                    // Later hits cannot affect the island. Include the same
+                    // tie interval used for sensors and escalation below.
+                    let limit = pe_math.f64_min(1.0, local_fraction + 1.0e-10)
+                    let .Some(hit) = ccd_cast_pair(entries, a, b, is_terrain, terrain, left, config.plane, solved, limit) else { continue }
+                    if hit.fraction <= 1.0e-10 { continue }
+                    let sensor = a.sensor || b.sensor
+                    let passthrough = sensor || (!a.is_dynamic() && !b.is_dynamic())
+                    if passthrough {
+                        local_pt.push((pair, hit, sensor))
+                    } else {
+                        let outside_dyn = (body_island[pair.a] != island_id && a.is_dynamic())
+                            || (!is_terrain && body_island[pair.b] != island_id && b.is_dynamic())
+                        if outside_dyn && allow_escalate {
+                            if !has_out || hit.fraction < best_out_frac {
+                                has_out = true
+                                best_out_frac = hit.fraction
+                                best_out_pair = pair
+                            }
+                        } else if ccd_precedes(hit.fraction, ordinal, local_fraction, first_ordinal) {
+                            local_fraction = hit.fraction
+                            first_ordinal = ordinal
+                            winner = .Some((pair, hit.feature))
+                        }
+                    }
+                }
+                if has_out && best_out_frac <= local_fraction + 1.0e-10 {
+                    return .Ok(.Escalate { pair: best_out_pair })
+                }
+                for k in 0u64..local_pt.len() {
+                    let (pair, hit, sensor) = local_pt[k]
+                    if hit.fraction <= local_fraction + 1.0e-10 {
+                        let (vn, vt) = relative_speeds(base_bodies[pair.a], base_bodies[pair.b], hit.contact)
+                        local_obs.push(ObsRec {
+                            pair, contact: hit.contact, feature: hit.feature, sensor,
+                            impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt,
+                        })
+                    }
+                }
+            }
+        }
+
+        let step_dt = left * local_fraction
+        drift_island_members(
+            entries, base_bodies, body_island, island_id, island,
+            mut local_members.slice_mut(0u64, nm), mut member_swept.slice_mut(0u64, nm),
+            t_elapsed, step_dt,
+        )?
+        t_elapsed += step_dt
+
+        if local_fraction >= 1.0 {
+            return .Ok(.Done {
+                done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs, move local_supports)
+            })
+        }
+
+        left *= 1.0 - local_fraction
+        last_solve = local_obs.len()
+        if solve_local_impact(
+            config, entries, terrain, rules, links, excluded, fixed_bounds, base_bodies, body_island,
+            mobile_t0_bounds, island_id, island, mut local_members.slice_mut(0u64, nm),
+            t_elapsed, left, winner, allow_escalate, mut local_obs, mut local_supports,
+        )? is .Some(esc_pair) {
+            return .Ok(.Escalate { pair: esc_pair })
+        }
+
+        if left < 1.0e-12 {
+            return .Ok(.Done {
+                done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs, move local_supports)
+            })
+        }
+    }
+    // Stop just this island at the last resolved time of impact. Advancing
+    // the remaining time without a cast could tunnel through the collider.
+    // Keep the post-impact velocities, contact events and swept bounds so
+    // other islands can finish and the next substep can resume normally.
+    .Ok(.Done {
+        done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs, move local_supports)
+    })
+}

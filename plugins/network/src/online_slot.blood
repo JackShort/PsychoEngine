@@ -1,0 +1,158 @@
+/// The place where a simulation holds the online services, if it uses them.
+namespace pe_network
+
+@deterministic
+pub fn OnlineSubsystemState.sync_social_blocks_to_matchmaking(mut st: OnlineSubsystemState) {
+    st.social.sync_blocks_to_queue(mut st.matchmaking)
+}
+
+@deterministic
+pub fn OnlineSubsystemSlot.dormant() -> OnlineSubsystemSlot {
+    OnlineSubsystemSlot { state: .None }
+}
+
+@inline
+@deterministic
+pub fn OnlineSubsystemSlot.is_dormant(slot: OnlineSubsystemSlot) -> bool {
+    slot.state is .None
+}
+
+@deterministic
+pub fn OnlineSubsystemSlot.mount(mut slot: OnlineSubsystemSlot, move st: OnlineSubsystemState) {
+    slot.state = .Some(std.Cow.new(move st))
+}
+
+@deterministic
+pub fn OnlineSubsystemSlot.unmount(mut slot: OnlineSubsystemSlot) {
+    slot.state = .None
+}
+
+/// O(1) Copy-on-Write refcount clone for rollback / level `carry` (0 allocs when dormant).
+@deterministic
+pub fn OnlineSubsystemSlot.cow_clone(slot: OnlineSubsystemSlot) -> OnlineSubsystemSlot {
+    match slot.state {
+        .Some(cow) => OnlineSubsystemSlot { state: .Some(cow.clone()) }
+        .None => OnlineSubsystemSlot.dormant()
+    }
+}
+
+/// Returns true iff both slots share the same underlying `std.Cow` allocation (O(1) rollback copy).
+@deterministic
+pub fn OnlineSubsystemSlot.shares(a: OnlineSubsystemSlot, b: OnlineSubsystemSlot) -> bool {
+    match (a.state, b.state) {
+        (.Some(ca), .Some(cb)) => ca.shares(cb)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+/// Runs a deterministic read-only query against the mounted state, returning `.None` in O(1) when dormant.
+@deterministic
+pub fn OnlineSubsystemSlot.digest_if_active(slot: OnlineSubsystemSlot) -> Option<str> {
+    let .Some(cow) = slot.state else { return .None }
+    let v: view OnlineSubsystemState = cow.view()
+    .Some(v.canonical_digest())
+}
+
+/// O(1) read-only check for pending matchmaking tickets (never detaches CoW).
+@inline
+@deterministic
+pub fn OnlineSubsystemSlot.has_pending_matchmaking(slot: OnlineSubsystemSlot) -> bool {
+    let .Some(cow) = slot.state else { return false }
+    !cow.view().matchmaking.is_empty()
+}
+
+/// Shifts anti-cheat tracked player world positions by `+delta` on floating-origin rebase.
+/// Strictly O(1) zero-alloc and never detaches CoW when dormant or when no players are tracked.
+@deterministic
+pub fn OnlineSubsystemSlot.shift_frame(mut slot: OnlineSubsystemSlot, delta: pe_math.Vec3) {
+    let needs_shift = match slot.state {
+        .Some(cow) => !cow.view().anti_cheat.players.is_empty()
+        .None => false
+    }
+    if !needs_shift { return }
+    let dx = delta.x.to_f64()
+    let dy = delta.y.to_f64()
+    let dz = delta.z.to_f64()
+    let _ = slot.with_mut(|mut st: OnlineSubsystemState| {
+        for i in 0u64..st.anti_cheat.players.len() {
+            st.anti_cheat.players.with_val_mut(i, |mut ps: PlayerAntiCheatState| {
+                if ps.has_pos {
+                    ps.last_pos = [ps.last_pos[0u64] + dx, ps.last_pos[1u64] + dy, ps.last_pos[2u64] + dz]
+                }
+                if ps.authorized_teleport_pos is .Some(tp) {
+                    ps.authorized_teleport_pos = .Some([tp[0u64] + dx, tp[1u64] + dy, tp[2u64] + dz])
+                }
+            })
+        }
+    })
+}
+
+/// Emits the opt-in `W16O` v1 binary trailer ONLY when mounted (0 bytes when dormant!).
+@deterministic
+pub fn OnlineSubsystemSlot.encode_trailer(slot: OnlineSubsystemSlot, mut out: Vec<u8>) {
+    let .Some(cow) = slot.state else { return }
+    push_bytes(mut out, W16O_TRAILER_MAGIC)
+    out.push(W16O_TRAILER_VERSION)
+    cow.view().encode_snapshot(mut out)
+}
+
+/// Decodes a `W16O` v1 binary trailer into a mounted `OnlineSubsystemSlot`.
+@deterministic
+pub fn OnlineSubsystemSlot.decode_trailer(bytes: [u8], mut pos: u64) -> OnlineSubsystemSlot fails { NetworkError } {
+    if pos + 5u64 > bytes.len()
+        || bytes[pos] != W16O_TRAILER_MAGIC[0u64]
+        || bytes[pos + 1u64] != W16O_TRAILER_MAGIC[1u64]
+        || bytes[pos + 2u64] != W16O_TRAILER_MAGIC[2u64]
+        || bytes[pos + 3u64] != W16O_TRAILER_MAGIC[3u64]
+    {
+        fail net_fault("invalid_w16o", "invalid W16O trailer magic header")
+    }
+    pos += 4u64
+    let ver = w16o_read_u8(bytes, mut pos)?
+    if ver != W16O_TRAILER_VERSION {
+        fail net_fault("unsupported_w16o", "unsupported W16O trailer version")
+    }
+    let st = OnlineSubsystemState.decode_snapshot(bytes, mut pos)?
+    OnlineSubsystemSlot { state: .Some(std.Cow.new(move st)) }
+}
+
+/// Mutates the mounted `OnlineSubsystemState` in place using `std.Cow.edit()` (detaching cleanly
+/// from any shared rollback snapshot). Returns `.None` in O(1) with 0 allocations when dormant!
+@deterministic
+pub fn OnlineSubsystemSlot.with_mut<R>(
+    mut slot: OnlineSubsystemSlot,
+    f: |mut OnlineSubsystemState| -> R from {},
+) -> Option<R> from {} {
+    if slot.state is .None { return .None }
+    if std.mem.replace(mut slot.state, Option<std.Cow<OnlineSubsystemState>>.None) is .Some(s_in) {
+        let cow = move s_in
+        let res = {
+            let own = cow.edit()
+            f(mut own[0u64])
+        }
+        slot.state = .Some(move cow)
+        return .Some(move res)
+    }
+    .None
+}
+
+/// O(1) dormant matchmaking step wrapper: immediately returns an empty `Vec` with 0 allocations
+/// and zero CoW detach when dormant OR when no tickets are queued; otherwise syncs social blocks
+/// and steps matchmaking via `std.Cow.edit()`.
+@deterministic
+pub fn OnlineSubsystemSlot.step_matchmaking_if_active(
+    mut slot: OnlineSubsystemSlot,
+    now_ms: u64,
+) -> Vec<MatchAssignment> {
+    if !slot.has_pending_matchmaking() { return Vec.new<MatchAssignment>() }
+    let res = slot.with_mut(|mut st: OnlineSubsystemState| -> Vec<MatchAssignment> {
+        if st.matchmaking.is_empty() { return Vec.new<MatchAssignment>() }
+        st.social.sync_blocks_to_queue(mut st.matchmaking)
+        st.matchmaking.step(now_ms)
+    })
+    match res {
+        .Some(v) => move v
+        .None => Vec.new<MatchAssignment>()
+    }
+}

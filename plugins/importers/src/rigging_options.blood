@@ -1,0 +1,452 @@
+/// Options, templates and value helpers of rigging.
+namespace pe_importers
+
+priv const RIG_MAX_ZONES: u64 = 256u64
+priv const RIG_MAX_CUSTOM_JOINTS: u64 = 256u64
+priv const RIG_MAX_WEIGHT_COPY_GROUPS: u64 = 8192u64
+priv const RIG_MAX_WEIGHT_COPY_DESTS: u64 = 65536u64
+priv const RIG_MAX_VERT_BY_JOINT: u64 = 80_000_000u64
+
+priv struct RigGuide {
+    name: str
+    parent: Option<str>
+    position: [f32; 3]
+    tip: Option<[f32; 3]>
+    radius: Option<f32>
+}
+
+priv struct RigZoneSpec {
+    pieces: Vec<u64>
+    joints: Vec<str>
+}
+
+priv struct RigWeightCopyGroup {
+    piece: u64
+    from: u64
+    to: Vec<u64>
+}
+
+priv struct RigOptions {
+    mode: str
+    forward: str
+    axis: str
+    segments: u64
+    smooth: u64
+    softness: f32
+    test_pose: bool
+    replace: bool
+    joints: Vec<RigGuide>
+    zones: Vec<RigZoneSpec>
+    weight_copies: Vec<RigWeightCopyGroup>
+}
+
+priv fn RigOptions.default() -> RigOptions {
+    RigOptions {
+        mode: "auto"
+        forward: "+Z"
+        axis: "Y"
+        segments: 6u64
+        smooth: 3u64
+        softness: 0.8f32
+        test_pose: true
+        replace: false
+        joints: Vec.new<RigGuide>()
+        zones: Vec.new<RigZoneSpec>()
+        weight_copies: Vec.new<RigWeightCopyGroup>()
+    }
+}
+
+priv struct RigBone {
+    name: str
+    parent: Option<u64>
+    start: pe_math.Vec3
+    tip: pe_math.Vec3
+    radius: f32
+    turn: pe_math.Vec3
+}
+
+priv struct RigTemplate {
+    bones: Vec<RigBone>
+}
+
+fn RigTemplate.new() -> RigTemplate {
+    RigTemplate { bones: Vec.new<RigBone>() }
+}
+
+fn RigTemplate.add(
+    mut t: RigTemplate,
+    name: str,
+    parent: Option<u64>,
+    start: pe_math.Vec3,
+    tip: pe_math.Vec3,
+    radius: f32,
+    turn: pe_math.Vec3,
+) -> u64 {
+    let idx = t.bones.len()
+    t.bones.push(RigBone { name: name.clone(), parent, start, tip, radius, turn })
+    idx
+}
+
+@derive(Copy, Eq, Show)
+priv struct RigRange {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    has_any: bool
+}
+
+fn RigRange.empty() -> RigRange {
+    RigRange { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero(), has_any: false }
+}
+
+fn RigRange.add(mut r: RigRange, p: pe_math.Vec3) {
+    if !r.has_any {
+        r.lo = p
+        r.hi = p
+        r.has_any = true
+    } else {
+        r.lo = r.lo.min(p)
+        r.hi = r.hi.max(p)
+    }
+}
+
+fn RigRange.valid(r: RigRange) -> bool {
+    r.has_any && r.lo.is_finite() && r.hi.is_finite()
+}
+
+fn RigRange.mid(r: RigRange) -> pe_math.Vec3 {
+    r.lo.add(r.hi).scale(0.5f32)
+}
+
+fn RigRange.extent(r: RigRange) -> pe_math.Vec3 {
+    r.hi.sub(r.lo)
+}
+
+@derive(Copy, Eq, Show)
+priv struct RigMix {
+    joints: [u16; 4]
+    values: [u8; 4]
+}
+
+priv fn rig_vec3_axis(v: pe_math.Vec3, axis: u64) -> f32 {
+    if axis == 0u64 { v.x } else if axis == 1u64 { v.y } else { v.z }
+}
+
+priv fn rig_vec3_set_axis(v: pe_math.Vec3, axis: u64, val: f32) -> pe_math.Vec3 {
+    if axis == 0u64 { pe_math.Vec3.new(val, v.y, v.z) }
+    else if axis == 1u64 { pe_math.Vec3.new(v.x, val, v.z) }
+    else { pe_math.Vec3.new(v.x, v.y, val) }
+}
+
+priv fn rig_vec3_normalize_or(v: pe_math.Vec3, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    let len = v.length()
+    if std.f32.is_finite(len) && len > 1e-12f32 { v.scale(1.0f32 / len) } else { fallback }
+}
+
+/// Exact `glam::Vec3::any_orthonormal_vector` (Frisvad / Duff branchless orthonormal basis).
+priv fn rig_any_orthonormal(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let sign: f32 = if v.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let a = -1.0f32 / (sign + v.z)
+    let b = v.x * v.y * a
+    pe_math.Vec3.new(b, sign + v.y * v.y * a, -v.y)
+}
+
+priv fn rig_quat_from_scaled_axis(v: pe_math.Vec3) -> pe_math.Quat {
+    let angle = v.length()
+    if !std.f32.is_finite(angle) || angle == 0.0f32 {
+        return pe_math.Quat.identity()
+    }
+    // A second normalization perturbs stored clip keys by two ulps.
+    pe_math.Quat.from_axis_angle(v.div(pe_math.Vec3.new(angle, angle, angle)), angle)
+}
+
+priv fn rig_parse_f32_3(v: std.json.Value, what: str) -> [f32; 3] fails { pe_plugin.PluginError } {
+    let .List { items } = v else {
+        fail pe_plugin.refused("invalid_request", "${what} expects [x,y,z]", "{}")
+    }
+    if items.len() != 3u64 {
+        fail pe_plugin.refused("invalid_request", "${what} expects 3 numbers", "{}")
+    }
+    let out = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let .Some(f) = items[i].as_f64() else {
+            fail pe_plugin.refused("invalid_request", "${what}[${i}] expects a number", "{}")
+        }
+        let f32v = f.to_f32()
+        if !std.f32.is_finite(f32v) {
+            fail pe_plugin.refused("invalid_request", "${what}[${i}] must be finite", "{}")
+        }
+        out[i] = f32v
+    }
+    out
+}
+
+priv fn rig_parse_u64_exact(v: std.json.Value, what: str) -> u64 fails { pe_plugin.PluginError } {
+    if v.as_u64() is .Some(u) { return u }
+    if v.as_i64() is .Some(i) && i >= 0i64 { return i.to_u64() }
+    fail pe_plugin.refused("invalid_request", "${what} expects a non-negative integer", "{}")
+}
+
+priv fn rig_parse_f32_exact(v: std.json.Value, what: str) -> f32 fails { pe_plugin.PluginError } {
+    let .Some(f) = v.as_f64() else {
+        fail pe_plugin.refused("invalid_request", "${what} expects a number", "{}")
+    }
+    let f32v = f.to_f32()
+    if !std.f32.is_finite(f32v) {
+        fail pe_plugin.refused("invalid_request", "${what} must be finite", "{}")
+    }
+    f32v
+}
+
+priv fn rig_parse_options(value: std.json.Value) -> RigOptions fails { pe_plugin.PluginError } {
+    if value.as_str() is .Some(mode) {
+        let opts = RigOptions.default()
+        opts.mode = "${mode}"
+        return opts
+    }
+    let .Object { keys, values } = value else {
+        fail pe_plugin.refused("invalid_request", "rig needs a template name or options object", "{}")
+    }
+    let opts = RigOptions.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "type" {
+            let .Some(s) = val.as_str() else {
+                fail pe_plugin.refused("invalid_request", "rig.type expects a string", "{}")
+            }
+            opts.mode = "${s}"
+        } else if k == "forward" {
+            let .Some(s) = val.as_str() else {
+                fail pe_plugin.refused("invalid_request", "rig.forward expects a string", "{}")
+            }
+            opts.forward = "${s}"
+        } else if k == "axis" {
+            let .Some(s) = val.as_str() else {
+                fail pe_plugin.refused("invalid_request", "rig.axis expects a string", "{}")
+            }
+            opts.axis = "${s}"
+        } else if k == "segments" {
+            opts.segments = rig_parse_u64_exact(val, "rig.segments")?
+        } else if k == "smooth" {
+            opts.smooth = rig_parse_u64_exact(val, "rig.smooth")?
+        } else if k == "softness" {
+            opts.softness = rig_parse_f32_exact(val, "rig.softness")?
+        } else if k == "testPose" {
+            let .Some(b) = val.as_bool() else {
+                fail pe_plugin.refused("invalid_request", "rig.testPose expects a boolean", "{}")
+            }
+            opts.test_pose = b
+        } else if k == "replace" {
+            let .Some(b) = val.as_bool() else {
+                fail pe_plugin.refused("invalid_request", "rig.replace expects a boolean", "{}")
+            }
+            opts.replace = b
+        } else if k == "joints" {
+            let .List { items } = val else {
+                fail pe_plugin.refused("invalid_request", "rig.joints expects an array", "{}")
+            }
+            for ji in 0u64..items.len() {
+                let .Object { keys: jk, values: jv } = items[ji] else {
+                    fail pe_plugin.refused("invalid_request", "rig.joints[${ji}] expects an object", "{}")
+                }
+                let has_name = false
+                let name = ""
+                let parent: Option<str> = .None
+                let has_pos = false
+                let position = [0.0f32; 3]
+                let tip: Option<[f32; 3]> = .None
+                let radius: Option<f32> = .None
+                for jj in 0u64..jk.len() {
+                    let fk = jk[jj]
+                    let fv = jv[jj]
+                    if fk == "name" {
+                        let .Some(s) = fv.as_str() else {
+                            fail pe_plugin.refused("invalid_request", "rig.joints[${ji}].name expects a string", "{}")
+                        }
+                        name = "${s}"
+                        has_name = true
+                    } else if fk == "parent" {
+                        if !fv.is_null() {
+                            let .Some(s) = fv.as_str() else {
+                                fail pe_plugin.refused("invalid_request", "rig.joints[${ji}].parent expects a string", "{}")
+                            }
+                            parent = .Some("${s}")
+                        }
+                    } else if fk == "position" {
+                        position = rig_parse_f32_3(fv, "rig.joints[${ji}].position")?
+                        has_pos = true
+                    } else if fk == "tip" {
+                        if !fv.is_null() {
+                            tip = .Some(rig_parse_f32_3(fv, "rig.joints[${ji}].tip")?)
+                        }
+                    } else if fk == "radius" {
+                        if !fv.is_null() {
+                            radius = .Some(rig_parse_f32_exact(fv, "rig.joints[${ji}].radius")?)
+                        }
+                    } else {
+                        fail pe_plugin.refused("invalid_request", "unknown rig joint field '${fk}'", "{}")
+                    }
+                }
+                if !has_name || !has_pos {
+                    fail pe_plugin.refused("invalid_request", "rig.joints[${ji}] requires name and position", "{}")
+                }
+                opts.joints.push(RigGuide { name, parent, position, tip, radius })
+            }
+        } else if k == "zones" {
+            let .List { items } = val else {
+                fail pe_plugin.refused("invalid_request", "rig.zones expects an array", "{}")
+            }
+            for zi in 0u64..items.len() {
+                let .Object { keys: zk, values: zv } = items[zi] else {
+                    fail pe_plugin.refused("invalid_request", "rig.zones[${zi}] expects an object", "{}")
+                }
+                let pieces = Vec.new<u64>()
+                let joints = Vec.new<str>()
+                let has_pieces = false
+                let has_joints = false
+                for zj in 0u64..zk.len() {
+                    let fk = zk[zj]
+                    let fv = zv[zj]
+                    if fk == "pieces" {
+                        let .List { items: ps } = fv else {
+                            fail pe_plugin.refused("invalid_request", "rig.zones[${zi}].pieces expects an array", "{}")
+                        }
+                        for pi in 0u64..ps.len() {
+                            pieces.push(rig_parse_u64_exact(ps[pi], "rig.zones[${zi}].pieces[${pi}]")?)
+                        }
+                        has_pieces = true
+                    } else if fk == "joints" {
+                        let .List { items: js } = fv else {
+                            fail pe_plugin.refused("invalid_request", "rig.zones[${zi}].joints expects an array", "{}")
+                        }
+                        for ji in 0u64..js.len() {
+                            let .Some(s) = js[ji].as_str() else {
+                                fail pe_plugin.refused("invalid_request", "rig.zones[${zi}].joints[${ji}] expects a string", "{}")
+                            }
+                            joints.push("${s}")
+                        }
+                        has_joints = true
+                    } else {
+                        fail pe_plugin.refused("invalid_request", "unknown rig zone field '${fk}'", "{}")
+                    }
+                }
+                if !has_pieces || !has_joints {
+                    fail pe_plugin.refused("invalid_request", "rig zone ${zi} needs pieces and unique joints", "{}")
+                }
+                opts.zones.push(RigZoneSpec { pieces: move pieces, joints: move joints })
+            }
+        } else if k == "weightCopies" {
+            let .List { items } = val else {
+                fail pe_plugin.refused("invalid_request", "rig.weightCopies must be an array of objects", "{}")
+            }
+            for wi in 0u64..items.len() {
+                let .Object { keys: wk, values: wv } = items[wi] else {
+                    fail pe_plugin.refused("invalid_request", "rig.weightCopies must be an array of objects", "{}")
+                }
+                let has_piece = false
+                let piece = 0u64
+                let has_from = false
+                let from = 0u64
+                let has_to = false
+                let to = Vec.new<u64>()
+                for wj in 0u64..wk.len() {
+                    let fk = wk[wj]
+                    let fv = wv[wj]
+                    if fk == "piece" {
+                        piece = rig_parse_u64_exact(fv, "rig.weightCopies[${wi}].piece")?
+                        has_piece = true
+                    } else if fk == "from" {
+                        from = rig_parse_u64_exact(fv, "rig.weightCopies[${wi}].from")?
+                        has_from = true
+                    } else if fk == "to" {
+                        let .List { items: ts } = fv else {
+                            fail pe_plugin.refused("invalid_request", "rig.weightCopies[${wi}].to expects an array", "{}")
+                        }
+                        for ti in 0u64..ts.len() {
+                            to.push(rig_parse_u64_exact(ts[ti], "rig.weightCopies[${wi}].to[${ti}]")?)
+                        }
+                        has_to = true
+                    } else {
+                        fail pe_plugin.refused("invalid_request", "invalid rig with weightCopies. Expected groups of {piece,from,to}", "{}")
+                    }
+                }
+                if !has_piece || !has_from || !has_to {
+                    fail pe_plugin.refused("invalid_request", "invalid rig with weightCopies. Expected groups of {piece,from,to}", "{}")
+                }
+                opts.weight_copies.push(RigWeightCopyGroup { piece, from, to: move to })
+            }
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown rig option '${k}'", "{}")
+        }
+    }
+    opts
+}
+
+priv fn rig_custom_template(spec: [RigGuide], extent: f32) -> RigTemplate fails { pe_plugin.PluginError } {
+    if spec.is_empty() || spec.len() > RIG_MAX_CUSTOM_JOINTS {
+        fail pe_plugin.refused("invalid_request", "provide 1 to 256 custom joints", "{}")
+    }
+    let rig = RigTemplate.new()
+    let names = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..spec.len() {
+        let s = spec[i]
+        let nb: [u8] = s.name
+        if nb.is_empty() || nb.len() > 160u64 || names.contains(s.name) {
+            fail pe_plugin.refused("invalid_request", "expected unique custom joint names", "{}")
+        }
+        let parent: Option<u64> = match s.parent {
+            .Some(pname) => match names.get_cloned(pname) {
+                .Some(pidx) => .Some(pidx)
+                .None => fail pe_plugin.refused("invalid_request", "list a parent joint before its child", "{}")
+            }
+            .None => .None
+        }
+        if (i == 0u64) != (parent is .None) {
+            fail pe_plugin.refused("invalid_request", "custom joints require one root", "{}")
+        }
+        let start = pe_math.Vec3.from_array(s.position)
+        let tip_arr = s.position
+        if s.tip is .Some(t) {
+            tip_arr = t
+        } else {
+            for k in 0u64..spec.len() {
+                if spec[k].parent is .Some(kp) && kp == s.name {
+                    tip_arr = spec[k].position
+                    break
+                }
+            }
+        }
+        let tip = pe_math.Vec3.from_array(tip_arr)
+        let radius = match s.radius {
+            .Some(r) => r
+            .None => pe_math.f32_max(start.distance(tip) * 0.45f32, extent * 0.03f32)
+        }
+        if !start.is_finite() || !tip.is_finite() || !std.f32.is_finite(radius)
+            || start.abs().max_element() >= 1e6f32 || tip.abs().max_element() >= 1e6f32
+            || radius < 1e-6f32 || radius > 1e5f32
+        {
+            fail pe_plugin.refused("invalid_request", "invalid custom joint position or radius", "{}")
+        }
+        let axis = rig_any_orthonormal(rig_vec3_normalize_or(tip.sub(start), pe_math.Vec3.unit_y()))
+        let turn = axis.scale(if i == 0u64 { 0.0f32 } else { 0.25f32 })
+        let idx = rig.add(s.name, parent, start, tip, radius, turn)
+        let _ = names.insert(s.name.clone(), idx)
+    }
+    rig
+}
+
+priv fn rig_mat3_from_mat4(m: pe_math.Mat4) -> pe_math.Mat3 {
+    pe_math.Mat3.from_cols(
+        pe_math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z),
+        pe_math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z),
+        pe_math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z),
+    )
+}
+
+priv fn rig_mat4_add_scaled(acc: pe_math.Mat4, m: pe_math.Mat4, w: f32) -> pe_math.Mat4 {
+    let a = acc.to_cols_array()
+    let b = m.to_cols_array()
+    let out = [0.0f32; 16]
+    for i in 0u64..16u64 { out[i] = a[i] + b[i] * w }
+    pe_math.Mat4.from_cols_array(out)
+}

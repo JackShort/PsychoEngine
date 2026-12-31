@@ -1,0 +1,424 @@
+/// The step of a large crowd with levels of detail.
+namespace pe_crowds
+
+@deterministic
+@inline
+priv fn flat_lane_idx(lane_meta: [FlatLaneMeta], lane_id: u32) -> Option<u64> {
+    if lane_id > 0u32 {
+        let fast = (lane_id - 1u32).to_u64()
+        if fast < lane_meta.len() && lane_meta[fast].id == lane_id { return .Some(fast) }
+    }
+    for i in 0u64..lane_meta.len() {
+        if lane_meta[i].id == lane_id { return .Some(i) }
+    }
+    .None
+}
+
+@deterministic
+@inline
+priv fn flat_wrap_s(meta: FlatLaneMeta, s: f32) -> f32 {
+    if meta.total_length <= 1.0e-6f32 { return 0.0f32 }
+    if meta.closed != 0u32 {
+        let m = s - std.f32.floor(s / meta.total_length) * meta.total_length
+        if m < 0.0f32 { m + meta.total_length } else if m >= meta.total_length { 0.0f32 } else { m }
+    } else {
+        pe_math.f32_clamp(s, 0.0f32, meta.total_length)
+    }
+}
+
+/// Evaluates one agent (Tier 0 ORCA, Tier 1 ZoneGraph Logical, or Tier 2 Ambient Statistical)
+/// using PURE ZERO-COPY SLICE VIEWS (`0` heap allocations per tick, `0-ULP` bit-exact 1T == 2T == 4T!).
+@deterministic
+priv fn step_single_lod_agent(
+    idx: u32,
+    a: LodAgent,
+    grid_offsets: [u32],
+    grid_entries: [CsrAgentEntry],
+    grid_mask: u64,
+    grid_cell_size: f32,
+    grid_inv_cell_size: f32,
+    lane_meta: [FlatLaneMeta],
+    lut_pos: [[f32; 3]],
+    lut_tan: [[f32; 3]],
+    lut_right: [[f32; 3]],
+    lut_speed: [f32],
+    merge_branches: [MergeBranch],
+    merge_owners: [u32],
+    lane_bin_offsets: [u32],
+    lane_bin_counts: [u32],
+    lane_bin_sizes: [u32],
+    orca_params: OrcaParams,
+    lod_cfg: CrowdLodConfig,
+    tick: u32,
+    dt: f32,
+) -> LodAgent {
+    if (a.tier_flags & AGENT_FLAG_ACTIVE) == 0u32 || (a.tier_flags & AGENT_FLAG_FIXED) != 0u32 {
+        return a
+    }
+    let tier = a.tier()
+    let out = a
+
+    // --- TIER 2: Statistical Ambient / Far Instancing (ZERO heap alloc, O(1) flat LUT!) ---
+    if tier == LOD_TIER_AMBIENT {
+        if a.lane_id != 0u32 {
+            if flat_lane_idx(lane_meta, a.lane_id) is .Some(lidx) {
+                let lm = lane_meta[lidx]
+                let nominal_spd = a.max_speed * 0.92f32
+                let next_s = a.lane_s + nominal_spd * dt
+                if lm.closed == 0u32 && next_s >= lm.total_length {
+                    if lm.next_lane_id != 0u32 {
+                        out.lane_id = lm.next_lane_id
+                        out.lane_s = next_s - lm.total_length
+                    } else {
+                        out.lane_s = lm.total_length
+                    }
+                } else {
+                    out.lane_s = flat_wrap_s(lm, next_s)
+                }
+                let stride = u32_max(lod_cfg.ambient_stride, 1u32)
+                if stride == 1u32 || ((tick + a.id) % stride) == 0u32 {
+                    let samp = flat_sample_lane(lm, lut_pos, lut_tan, lut_right, lut_speed, out.lane_s, out.lateral)
+                    out.px = samp.pos[0u64]; out.py = samp.pos[1u64]; out.pz = samp.pos[2u64]
+                    out.vx = samp.tangent[0u64] * nominal_spd
+                    out.vy = samp.tangent[1u64] * nominal_spd
+                    out.vz = samp.tangent[2u64] * nominal_spd
+                }
+            }
+        }
+        return out
+    }
+
+    // --- Check MergeZone speed cap only if merges exist (pure flat slice scan, zero Vec clone!) ---
+    let merge_cap = a.max_speed
+    let yielding: bool = false
+    if !merge_branches.is_empty() && a.lane_id != 0u32 {
+        let granted: bool = false
+        for oi in 0u64..merge_owners.len() {
+            if merge_owners[oi] == a.id { granted = true; break }
+        }
+        for bi in 0u64..merge_branches.len() {
+            let br = merge_branches[bi]
+            if br.lane_id != a.lane_id { continue }
+            if a.lane_s >= br.trigger_s && a.lane_s <= br.stop_s {
+                if br.open == 0u32 || !granted {
+                    let gap = pe_math.f32_max(br.stop_s - a.lane_s, 0.0f32)
+                    let v_brake = sqrt_f32(7.0f32 * gap)
+                    if v_brake < merge_cap { merge_cap = v_brake }
+                    yielding = true
+                }
+            }
+        }
+    }
+    if yielding {
+        out = out.with_wait_ticks(a.wait_ticks() + 1u32)
+        out.tier_flags = out.tier_flags | AGENT_FLAG_YIELDING
+    } else if (a.tier_flags & AGENT_FLAG_YIELDING) != 0u32 {
+        out = out.with_wait_ticks(0u32)
+        out.tier_flags = out.tier_flags & (AGENT_FLAG_YIELDING ^ 0xffff_ffffu32)
+    }
+
+    // --- TIER 1: ZoneGraph Curved-Lane Logical Simulation + Density Throttling (ZERO heap alloc!) ---
+    if tier == LOD_TIER_ZONEGRAPH {
+        if a.lane_id != 0u32 {
+            if flat_lane_idx(lane_meta, a.lane_id) is .Some(lidx) {
+                let lm = lane_meta[lidx]
+                let sub_lanes = u32_max(lm.sub_lanes_and_cap & 0xffffu32, 1u32)
+                let density_cap = pe_math.f32_max(((lm.sub_lanes_and_cap >> 16u32) & 0xffffu32).to_f32() * 0.01f32, 0.5f32)
+                out.lateral = step_lane_change_offset(a.lateral, a.target_lateral, lm.lc_rate, dt)
+
+                let throttle = 1.0f32
+                if lidx < lane_bin_sizes.len() && lane_bin_sizes[lidx] > 0u32 {
+                    let bin_sz = pe_math.f32_max(lod_cfg.density_bin_size, 0.5f32)
+                    let nb = lane_bin_sizes[lidx]
+                    let b = u32_min((pe_math.f32_max(a.lane_s, 0.0f32) / bin_sz).to_u32(), nb - 1u32)
+                    let cnt = lane_bin_counts[(lane_bin_offsets[lidx] + b).to_u64()].to_f32()
+                    let area = pe_math.f32_max(bin_sz * sub_lanes.to_f32() * 1.2f32, 1.0f32)
+                    let dens = cnt / area
+                    if dens > density_cap {
+                        throttle = pe_math.f32_clamp(1.0f32 / (1.0f32 + (dens - density_cap) * 0.45f32), 0.25f32, 1.0f32)
+                    }
+                }
+
+                let cur_samp = flat_sample_lane(lm, lut_pos, lut_tan, lut_right, lut_speed, a.lane_s, out.lateral)
+                let target_spd = pe_math.f32_min(pe_math.f32_min(a.max_speed, cur_samp.speed_limit) * throttle, merge_cap)
+                let next_s = a.lane_s + target_spd * dt
+                if lm.closed == 0u32 && next_s >= lm.total_length {
+                    if lm.next_lane_id != 0u32 {
+                        out.lane_id = lm.next_lane_id
+                        out.lane_s = next_s - lm.total_length
+                    } else {
+                        out.lane_s = lm.total_length
+                        target_spd = 0.0f32
+                    }
+                } else {
+                    out.lane_s = flat_wrap_s(lm, next_s)
+                }
+                let next_samp = flat_sample_lane(lm, lut_pos, lut_tan, lut_right, lut_speed, out.lane_s, out.lateral)
+                out.px = next_samp.pos[0u64]; out.py = next_samp.pos[1u64]; out.pz = next_samp.pos[2u64]
+                out.vx = canon_f32(next_samp.tangent[0u64] * target_spd)
+                out.vy = canon_f32(next_samp.tangent[1u64] * target_spd)
+                out.vz = canon_f32(next_samp.tangent[2u64] * target_spd)
+            }
+        }
+        return out
+    }
+
+    // --- TIER 0: Full Physical 2D/3D ORCA + ZoneGraph Curved-Lane Steering (ZERO heap alloc!) ---
+    let pref_xz: [f32; 2] = [0.0f32, 0.0f32]
+    let target_y = a.py
+    let eff_max_speed = pe_math.f32_min(a.max_speed, merge_cap)
+    let lane_idx_opt: Option<u64> = if a.lane_id != 0u32 { flat_lane_idx(lane_meta, a.lane_id) } else { .None }
+
+    if (a.tier_flags & AGENT_FLAG_HAS_GOAL) != 0u32 {
+        let gx = a.goal_x - a.px
+        let gz = a.goal_z - a.pz
+        let d2 = gx * gx + gz * gz
+        if d2 > 1.0e-4f32 {
+            let d = sqrt_f32(d2)
+            let stop_spd = pe_math.f32_min(eff_max_speed, d / pe_math.f32_max(dt * 4.0f32, 0.05f32))
+            pref_xz = [gx * (stop_spd / d), gz * (stop_spd / d)]
+        }
+    } else if lane_idx_opt is .Some(lidx) {
+        let lm = lane_meta[lidx]
+        out.lateral = step_lane_change_offset(a.lateral, a.target_lateral, lm.lc_rate, dt)
+        let lookahead = pe_math.f32_max(eff_max_speed * 0.85f32, 1.0f32)
+        let ahead_s = flat_wrap_s(lm, a.lane_s + lookahead)
+        let samp = flat_sample_lane(lm, lut_pos, lut_tan, lut_right, lut_speed, ahead_s, out.lateral)
+        target_y = samp.pos[1u64]
+        let to_x = samp.pos[0u64] - a.px
+        let to_z = samp.pos[2u64] - a.pz
+        let d2 = to_x * to_x + to_z * to_z
+        let cap_spd = pe_math.f32_min(eff_max_speed, samp.speed_limit)
+        if d2 > 1.0e-6f32 {
+            let d = sqrt_f32(d2)
+            pref_xz = [to_x * (cap_spd / d), to_z * (cap_spd / d)]
+        } else {
+            pref_xz = [samp.tangent[0u64] * cap_spd, samp.tangent[2u64] * cap_spd]
+        }
+    }
+
+    let (orca_v, _, _) = solve_tier0_agent_orca(
+        grid_offsets, grid_entries, grid_mask, grid_cell_size, grid_inv_cell_size,
+        idx, a, pref_xz, orca_params,
+    )
+    out.vx = canon_f32(orca_v[0u64])
+    out.vz = canon_f32(orca_v[1u64])
+    out.vy = canon_f32(pe_math.f32_clamp((target_y - a.py) / pe_math.f32_max(dt, 1.0e-4f32), -eff_max_speed, eff_max_speed))
+    out.px = canon_f32(a.px + out.vx * dt)
+    out.py = canon_f32(a.py + out.vy * dt)
+    out.pz = canon_f32(a.pz + out.vz * dt)
+
+    if lane_idx_opt is .Some(lidx) {
+        let lm = lane_meta[lidx]
+        let cur_samp = flat_sample_lane(lm, lut_pos, lut_tan, lut_right, lut_speed, a.lane_s, out.lateral)
+        let fwd_prog = (out.vx * cur_samp.tangent[0u64] + out.vz * cur_samp.tangent[2u64]) * dt
+        let next_s = a.lane_s + pe_math.f32_max(fwd_prog, 0.0f32)
+        if lm.closed == 0u32 && next_s >= lm.total_length && lm.next_lane_id != 0u32 {
+            out.lane_id = lm.next_lane_id
+            out.lane_s = next_s - lm.total_length
+        } else {
+            out.lane_s = flat_wrap_s(lm, next_s)
+        }
+    }
+    out
+}
+
+/// Advances all 50,000+ agents across Tier 0 (ORCA), Tier 1 (ZoneGraph Logical), and Tier 2 (Ambient)
+/// using `std.sync.SimPool.par_chunks_mut` with **0-ULP bit-exact `1T == 2T == 4T` determinism**!
+@deterministic
+pub fn CrowdLodWorld.step(mut w: CrowdLodWorld, mut zg: ZoneGraph, dt: f32) {
+    zg.ensure_flat_lut()
+    w.begin_step(zg)
+    w.arbitrate_merges(mut zg)
+    w.finish_step(zg, dt)
+}
+
+/// The first part of a step: the level of detail of each agent, the grid of the near ones and how full the
+/// lanes are. The lanes must have their flat tables (`ensure_flat_lut`).
+@deterministic
+pub fn CrowdLodWorld.begin_step(mut w: CrowdLodWorld, zg: ZoneGraph) {
+    w.tick = w.tick + 1u32
+    w.merge_branches_flat.clear()
+    w.merge_owners_flat.clear()
+    if w.agents.is_empty() { return }
+    // One pass gives the level of detail, the grid and the density
+    w.prepare_lod_grid_and_bins(zg)
+}
+
+/// The second part: who may pass where lanes meet. Only a graph with such places is written to.
+@deterministic
+pub fn CrowdLodWorld.arbitrate_merges(mut w: CrowdLodWorld, mut zg: ZoneGraph) {
+    let n = w.agents.len()
+    if n == 0u64 { return }
+    for mi in 0u64..zg.merges.len() {
+        let bids = Vec.new<MergeBid>()
+        let branches = zg.merges[mi].branches.view_of()
+        for ai in 0u64..n {
+            let a = w.agents[ai]
+            if (a.tier_flags & AGENT_FLAG_ACTIVE) == 0u32 || a.tier() == LOD_TIER_AMBIENT || a.lane_id == 0u32 { continue }
+            for bi in 0u64..branches.len() {
+                let br = branches[bi]
+                if br.lane_id != a.lane_id { continue }
+                if a.lane_s >= br.trigger_s && a.lane_s <= br.exit_s {
+                    bids.push(MergeBid {
+                        agent_id: a.id
+                        branch_idx: bi.to_u32()
+                        priority: br.priority
+                        wait_ticks: a.wait_ticks()
+                        dist_to_stop: pe_math.f32_max(br.stop_s - a.lane_s, 0.0f32)
+                        inside: if a.lane_s > br.stop_s { 1u32 } else { 0u32 }
+                    })
+                    break
+                }
+            }
+        }
+        zg.merges[mi].arbitrate(bids.view_of())
+        w.merge_branches_flat.append_copy(zg.merges[mi].branches)
+        w.merge_owners_flat.append_copy(zg.merges[mi].active_owners)
+    }
+}
+
+/// The last part: every agent moves.
+@deterministic
+pub fn CrowdLodWorld.finish_step(mut w: CrowdLodWorld, zg: ZoneGraph, dt: f32) {
+    let n = w.agents.len()
+    if n == 0u64 { return }
+    if w.scratch_next.len() != n {
+        w.scratch_next = Vec.filled<LodAgent>(n, LodAgent.default())
+    }
+
+    // 4. Parallel double-buffered step across ALL agents via `std.sync.SimPool.par_chunks_mut`!
+    //    Captures ZERO `Vec`-owning structs — strictly zero-copy slices (`0` heap allocs / tick!)
+    let threads = std.sync.SimPool.configured_threads()
+    let agents_v = w.agents.view_of()
+    let lbo_v = w.lane_bin_offsets.view_of()
+    let lbc_v = w.lane_bin_counts.view_of()
+    let lbs_v = w.lane_bin_sizes.view_of()
+    let orca_p = w.orca_params
+    let lod_c = w.lod_cfg
+    let tick_cur = w.tick
+    let grid_off_v = w.grid.bucket_offsets.view_of()
+    let grid_ent_v = w.grid.entries.view_of()
+    let grid_mask = w.grid.bucket_mask
+    let grid_cs = w.grid.cell_size
+    let grid_inv_cs = w.grid.inv_cell_size
+    let meta_v = zg.flat_meta.view_of()
+    let fpos_v = zg.flat_pos.view_of()
+    let ftan_v = zg.flat_tan.view_of()
+    let frgt_v = zg.flat_right.view_of()
+    let fspd_v = zg.flat_speed.view_of()
+    let mbr_v = w.merge_branches_flat.view_of()
+    let mown_v = w.merge_owners_flat.view_of()
+
+    let chunk = if threads > 1u64 && n >= 1024u64 {
+        1024u64
+    } else {
+        n
+    }
+
+    std.sync.SimPool.par_chunks_mut<LodAgent>(
+        mut w.scratch_next.items.slice_mut(0u64, n),
+        chunk,
+        |chunk_idx: u64, mut dst: [LodAgent]| {
+            let base = chunk_idx * chunk
+            for li in 0u64..dst.len() {
+                let idx = base + li
+                dst[li] = step_single_lod_agent(
+                    idx.to_u32(),
+                    agents_v[idx],
+                    grid_off_v,
+                    grid_ent_v,
+                    grid_mask,
+                    grid_cs,
+                    grid_inv_cs,
+                    meta_v,
+                    fpos_v,
+                    ftan_v,
+                    frgt_v,
+                    fspd_v,
+                    mbr_v,
+                    mown_v,
+                    lbo_v,
+                    lbc_v,
+                    lbs_v,
+                    orca_p,
+                    lod_c,
+                    tick_cur,
+                    dt,
+                )
+            }
+        },
+    )
+
+    // 5. O(1) double-buffer swap (zero per-tick allocations!)
+    std.mem.swap(mut w.agents, mut w.scratch_next)
+}
+
+/// Floating-origin shift for all 50k LOD agents, focus point, and free-roam goals.
+@deterministic
+pub fn CrowdLodWorld.shift(mut w: CrowdLodWorld, delta: [f32; 3]) {
+    w.lod_cfg.focus = shift_v3(w.lod_cfg.focus, delta)
+    for i in 0u64..w.agents.len() {
+        w.agents[i].px = w.agents[i].px + delta[0u64]
+        w.agents[i].py = w.agents[i].py + delta[1u64]
+        w.agents[i].pz = w.agents[i].pz + delta[2u64]
+        w.agents[i].goal_x = w.agents[i].goal_x + delta[0u64]
+        w.agents[i].goal_z = w.agents[i].goal_z + delta[2u64]
+    }
+}
+
+/// Measures maximum pairwise physical overlap depth and count of overlapping pairs across Tier 0 agents.
+@deterministic
+pub fn CrowdLodWorld.measure_tier0_overlap(w: CrowdLodWorld, eps: f32) -> (f32, u32) {
+    let max_pen: f32 = 0.0f32
+    let pairs: u32 = 0u32
+    let n = w.agents.len()
+    for i in 0u64..n {
+        let a = w.agents[i]
+        if (a.tier_flags & AGENT_FLAG_ACTIVE) == 0u32 || a.tier() != LOD_TIER_ORCA { continue }
+        for j in (i + 1u64)..n {
+            let b = w.agents[j]
+            if (b.tier_flags & AGENT_FLAG_ACTIVE) == 0u32 || b.tier() != LOD_TIER_ORCA { continue }
+            let dx = a.px - b.px
+            let dz = a.pz - b.pz
+            let d = sqrt_f32(dx * dx + dz * dz)
+            let pen = (a.radius + b.radius) - d
+            if pen > max_pen { max_pen = pen }
+            if pen > eps { pairs = pairs + 1u32 }
+        }
+    }
+    (max_pen, pairs)
+}
+
+/// Deterministic 64-bit FNV-1a digest over all 50,000+ agents (`1T == 2T == 4T` bit-exact verification!).
+@deterministic
+@overflow(wrap)
+pub fn CrowdLodWorld.digest_u64(w: CrowdLodWorld) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    h = (h ^ w.tick.to_u64()) * 0x0000_0100_0000_01b3u64
+    h = (h ^ w.agents.len()) * 0x0000_0100_0000_01b3u64
+    for i in 0u64..w.agents.len() {
+        let a = w.agents[i]
+        h = (h ^ ((a.id.to_u64() << 32u64) | a.lane_id.to_u64())) * 0x0000_0100_0000_01b3u64
+        h = (h ^ ((std.f32.to_bits(canon_f32(a.px)).to_u64() << 32u64) | std.f32.to_bits(canon_f32(a.pz)).to_u64())) * 0x0000_0100_0000_01b3u64
+        h = (h ^ ((std.f32.to_bits(canon_f32(a.vx)).to_u64() << 32u64) | std.f32.to_bits(canon_f32(a.vz)).to_u64())) * 0x0000_0100_0000_01b3u64
+        h = (h ^ ((std.f32.to_bits(canon_f32(a.lane_s)).to_u64() << 32u64) | a.tier_flags.to_u64())) * 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+/// Returns JSON summary of the hierarchical 50k LOD engine.
+pub fn CrowdLodWorld.query_summary_json(w: CrowdLodWorld) -> std.json.Value {
+    let o = JObj.new()
+    o.put("tick", ju32(w.tick))
+    o.put("total", ju64(w.agents.len()))
+    o.put("tier0", ju32(w.stats.tier0_count))
+    o.put("tier1", ju32(w.stats.tier1_count))
+    o.put("tier2", ju32(w.stats.tier2_count))
+    o.put("promotions", ju32(w.stats.promotions))
+    o.put("demotions", ju32(w.stats.demotions))
+    o.put("focus", jvec3(w.lod_cfg.focus))
+    o.put("tier0Radius", jf32(w.lod_cfg.tier0_radius))
+    o.put("tier1Radius", jf32(w.lod_cfg.tier1_radius))
+    o.build()
+}

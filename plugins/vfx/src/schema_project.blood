@@ -1,0 +1,479 @@
+/// Collects the effects of a project into one plan.
+namespace pe_vfx
+
+// ============================================================================
+// Project View, Dormancy & Unified Project Compilation
+// ============================================================================
+
+pub struct VfxEntityView {
+    pub id: str
+    pub has_core_emitter: bool
+    pub plugin_data: pe_codec.SortedMap<std.json.Value>
+}
+
+pub fn VfxEntityView.new(id: str) -> VfxEntityView {
+    VfxEntityView {
+        id: id.clone()
+        has_core_emitter: false
+        plugin_data: pe_codec.SortedMap.new<std.json.Value>()
+    }
+}
+
+pub struct VfxProjectView {
+    pub plugin_config_raw: Option<std.json.Value>
+    pub entities: Vec<VfxEntityView>
+    pub rain: f32
+    pub snow: f32
+    pub script_mentions_particles: bool
+    pub prefab_has_core_emitter: bool = false
+}
+
+pub fn VfxProjectView.default() -> VfxProjectView {
+    VfxProjectView {
+        plugin_config_raw: .None
+        entities: Vec.new<VfxEntityView>()
+        rain: 0.0f32
+        snow: 0.0f32
+        script_mentions_particles: false
+        prefab_has_core_emitter: false
+    }
+}
+
+pub fn entity_has_vfx(e: VfxEntityView) -> bool {
+    e.plugin_data.contains(COMP_VFX_EMITTER)
+        || e.plugin_data.contains(COMP_VFX_SOURCE)
+        || e.plugin_data.contains(COMP_VFX_DECAL)
+}
+
+/// Dormancy predicate matching `plugins/vfx/src/schema.rs::is_project_active`.
+pub fn is_project_active(proj: VfxProjectView) -> bool {
+    if proj.plugin_config_raw is .Some(raw) {
+        let off = (raw is .Bool { value: false }) || (jget_or_null(raw, "enabled") is .Bool { value: false })
+        if !off { return true }
+    }
+    for i in 0u64..proj.entities.len() {
+        if entity_has_vfx(proj.entities[i]) { return true }
+    }
+    false
+}
+
+/// Engine-particle usage predicate matching `plugins/vfx/src/schema.rs::uses_engine_particles`.
+pub fn uses_engine_particles(proj: VfxProjectView) -> bool {
+    if proj.rain > 0.0f32 || proj.snow > 0.0f32 || proj.script_mentions_particles || proj.prefab_has_core_emitter {
+        return true
+    }
+    for i in 0u64..proj.entities.len() {
+        if proj.entities[i].has_core_emitter { return true }
+    }
+    false
+}
+
+pub fn emitter_json_from_source(id: str, src: VfxSourceComponent) -> std.json.Value {
+    let updates = Vec.new<std.json.Value>()
+    if src.acceleration[0u64] != 0.0f32 || src.acceleration[1u64] != 0.0f32 || src.acceleration[2u64] != 0.0f32 {
+        let u = JObj.new(); u.put("id", jstr("accel")); u.put("type", jstr("gravity")); u.put("value", jvec3(src.acceleration))
+        updates.push(u.build())
+    }
+    if src.drag > 0.0f32 {
+        let u = JObj.new(); u.put("id", jstr("drag")); u.put("type", jstr("drag")); u.put("value", jf32(src.drag))
+        updates.push(u.build())
+    }
+    if src.wind > 0.0f32 {
+        let u = JObj.new(); u.put("id", jstr("wind")); u.put("type", jstr("wind")); u.put("coupling", jf32(src.wind))
+        updates.push(u.build())
+    }
+    let start_w = pe_math.f32_max(src.radius[0u64] * 2.0f32, 0.001f32)
+    let end_ratio = if src.radius[0u64] > 1.0e-6f32 {
+        pe_math.f32_clamp(src.radius[1u64] / src.radius[0u64], 0.0f32, 16.0f32)
+    } else {
+        1.0f32
+    }
+    if std.f32.abs(end_ratio - 1.0f32) > 1.0e-4f32 {
+        let ks = Vec.new<std.json.Value>()
+        ks.push(jvec2([0.0f32, 1.0f32])); ks.push(jvec2([1.0f32, end_ratio]))
+        let u = JObj.new(); u.put("id", jstr("size")); u.put("type", jstr("sizeOverLife")); u.put("keys", jlist(move ks))
+        updates.push(u.build())
+    }
+    let spawn = JObj.new()
+    spawn.put("rate", jf32(src.rate))
+    if src.burst > 0u32 {
+        let b0 = JObj.new()
+        b0.put("time", jf32(0.0f32))
+        b0.put("count", ju32(if src.burst < SAFE_MAX_U32 { src.burst } else { SAFE_MAX_U32 }))
+        let bl = Vec.new<std.json.Value>(); bl.push(b0.build())
+        spawn.put("bursts", jlist(move bl))
+    }
+    let rl = Vec.new<std.json.Value>()
+    if src.light_lumens > 0.0f32 {
+        let r0 = JObj.new()
+        r0.put("type", jstr("light")); r0.put("transport", jstr("native"))
+        r0.put("lumens", jf32(src.light_lumens)); r0.put("radius", jf32(src.light_radius))
+        r0.put("priority", ju32(10u32)); r0.put("scattering", jf32(0.1f32))
+        rl.push(r0.build())
+    } else {
+        let r0 = JObj.new()
+        r0.put("type", jstr("sprite")); r0.put("appearance", jstr(src.kind))
+        r0.put("blend", jstr(src.blend))
+        r0.put("align", jstr(if src.aspect > 1.05f32 { "velocity" } else { "camera" }))
+        r0.put("soft", jbool(true))
+        rl.push(r0.build())
+    }
+    let tint = src.color
+    tint[3u64] = pe_math.f32_clamp(tint[3u64] * src.opacity, 0.0f32, 1.0f32)
+    let life = 0.5f32 * (src.lifetime[0u64] + src.lifetime[1u64])
+    let sh = JObj.new(); sh.put("type", jstr("point")); sh.put("at", jvec3([0.0f32; 3]))
+    let ini = JObj.new()
+    ini.put("life", jf32(life)); ini.put("width", jf32(start_w)); ini.put("stretch", jf32(src.aspect))
+    ini.put("velocity", jvec3(src.velocity)); ini.put("spread", jvec3(src.spread)); ini.put("tint", jvec4(tint))
+    let em = JObj.new()
+    em.put("id", jstr(id)); em.put("capacity", ju32(src.capacity)); em.put("space", jstr(src.space))
+    em.put("spawn", spawn.build()); em.put("shape", sh.build()); em.put("init", ini.build())
+    em.put("update", jlist(move updates)); em.put("render", jlist(move rl))
+    em.put("gpuSim", jbool(src.gpu_sim))
+    em.build()
+}
+
+priv fn emitter_json_from_decal(id: str, decal: VfxDecalComponent) -> std.json.Value {
+    let life = if decal.lifetime > 0.0f32 { pe_math.f32_max(decal.lifetime, 1.0f32 / 60.0f32) } else { 3600.0f32 }
+    let fade_start = if decal.fade > 0.0f32 && decal.fade < life {
+        pe_math.f32_clamp(1.0f32 - decal.fade / life, 0.05f32, 0.99f32)
+    } else {
+        0.95f32
+    }
+    let r0 = JObj.new(); r0.put("type", jstr("decal")); r0.put("blend", jstr("alpha"))
+    if decal.filter_mode is .Some(mode) {
+        let mf = JObj.new(); mf.put("version", ju32(1u32)); mf.put("mode", jstr(mode))
+        let il = Vec.with_capacity<std.json.Value>(decal.material_ids.len())
+        for i in 0u64..decal.material_ids.len() { il.push(ju32(decal.material_ids[i])) }
+        mf.put("ids", jlist(move il))
+        r0.put("materialFilter", mf.build())
+    }
+    let rl = Vec.new<std.json.Value>(); rl.push(r0.build())
+    let boost = 1.0f32 + pe_math.f32_max(decal.emissive, 0.0f32)
+    let tint: [f32; 4] = [
+        decal.color[0u64] * boost,
+        decal.color[1u64] * boost,
+        decal.color[2u64] * boost,
+        pe_math.f32_clamp(decal.color[3u64] * decal.opacity, 0.0f32, 1.0f32),
+    ]
+    let b0 = JObj.new(); b0.put("time", jf32(0.0f32)); b0.put("count", ju32(1u32))
+    let bl = Vec.new<std.json.Value>(); bl.push(b0.build())
+    let sp = JObj.new(); sp.put("bursts", jlist(move bl))
+    let sh = JObj.new(); sh.put("type", jstr("point")); sh.put("at", jvec3([0.0f32; 3]))
+    let ini = JObj.new()
+    ini.put("life", jf32(life))
+    ini.put("width", jf32(pe_math.f32_max(decal.size[0u64], decal.size[2u64])))
+    ini.put("tint", jvec4(tint))
+    let ks = Vec.new<std.json.Value>()
+    ks.push(jvec2([0.0f32, 1.0f32])); ks.push(jvec2([fade_start, 1.0f32])); ks.push(jvec2([1.0f32, 0.0f32]))
+    let u0 = JObj.new(); u0.put("id", jstr("fade")); u0.put("type", jstr("opacityOverLife")); u0.put("keys", jlist(move ks))
+    let ul = Vec.new<std.json.Value>(); ul.push(u0.build())
+    let em = JObj.new()
+    em.put("id", jstr(id)); em.put("capacity", ju32(4u32)); em.put("space", jstr("local"))
+    em.put("spawn", sp.build()); em.put("shape", sh.build()); em.put("init", ini.build())
+    em.put("update", jlist(move ul)); em.put("render", jlist(move rl))
+    em.build()
+}
+
+pub struct ProjectVfxBundle {
+    pub config: VfxConfig
+    pub compiled: CompiledEffect
+    pub auto_instances: Vec<VfxInstanceSpec>
+    pub config_hash: [u8; 32]
+    pub gpu_sim_mask: u32 = 0u32
+}
+
+priv fn strip_emitter_gpu_sim(em: std.json.Value) -> (std.json.Value, bool) {
+    let clean = jclone(em)
+    let wants_gpu = match jget(clean, "gpuSim") {
+        .Some(v) => v.as_bool().unwrap_or(false)
+        .None => false
+    }
+    let _ = jremove(mut clean, "gpuSim")
+    (move clean, wants_gpu)
+}
+
+/// Extracts per-emitter `"gpuSim": true` flags into a 16-bit mask matching flat emitter order
+/// across both single-effect `"emitters"` and compound `"members"` documents, and strips
+/// `"gpuSim"` from the copy forwarded to the strict vfx.plan binary cooker.
+pub fn extract_and_strip_gpu_sim_mask(doc: std.json.Value) -> (std.json.Value, u32) {
+    let out = jclone(doc)
+    let mask: u32 = 0u32
+    if jget(out, "emitters") is .Some(.List { items }) {
+        let cleaned = Vec.with_capacity<std.json.Value>(items.len())
+        for i in 0u64..items.len() {
+            let (em, is_gpu) = strip_emitter_gpu_sim(items[i])
+            if is_gpu && i < PLAN_EMITTERS {
+                mask = mask | (1u32 << i.to_u32())
+            }
+            cleaned.push(move em)
+        }
+        jset(mut out, "emitters", jlist(move cleaned))
+        return (move out, mask)
+    }
+    if jget(out, "members") is .Some(.List { items }) {
+        let flat_idx: u64 = 0u64
+        let cleaned_mems = Vec.with_capacity<std.json.Value>(items.len())
+        for mi in 0u64..items.len() {
+            let mem = jclone(items[mi])
+            if jget(mem, "source") is .Some(src_val) {
+                let src_clean = jclone(src_val)
+                if jget(src_clean, "emitters") is .Some(.List { items: ems }) {
+                    let cleaned_ems = Vec.with_capacity<std.json.Value>(ems.len())
+                    for ei in 0u64..ems.len() {
+                        let (em, is_gpu) = strip_emitter_gpu_sim(ems[ei])
+                        if is_gpu && flat_idx < PLAN_EMITTERS {
+                            mask = mask | (1u32 << flat_idx.to_u32())
+                        }
+                        flat_idx += 1u64
+                        cleaned_ems.push(move em)
+                    }
+                    jset(mut src_clean, "emitters", jlist(move cleaned_ems))
+                }
+                jset(mut mem, "source", move src_clean)
+            }
+            cleaned_mems.push(move mem)
+        }
+        jset(mut out, "members", jlist(move cleaned_mems))
+    }
+    (move out, mask)
+}
+
+priv struct SynthArch {
+    pub alias: str
+    pub emitter: std.json.Value
+    pub per_instance_capacity: u32
+    pub count: u32
+}
+
+priv struct SynthOwner {
+    pub arch_idx: u64
+    pub owner: str
+    pub pos: [f32; 3]
+    pub seed: u32
+    pub reduced: bool
+}
+
+/// Compile a project's `game.pluginConfigs["vfx"]` + entity `vfx.*` components
+/// into a single deterministic `ProjectVfxBundle`.
+pub fn compile_project_vfx(proj: VfxProjectView) -> ProjectVfxBundle fails { VfxError } {
+    let config = match proj.plugin_config_raw {
+        .Some(raw) => parse_vfx_config(raw)?
+        .None => VfxConfig.default()
+    }
+    config.validate()?
+    let auto_instances = Vec.with_capacity<VfxInstanceSpec>(config.instances.len())
+    for i in 0u64..config.instances.len() { auto_instances.push(config.instances[i].duplicate()) }
+    let standalone_preset: Option<str> = .None
+    let archetypes = Vec.new<SynthArch>()
+    let arch_by_key = pe_codec.SortedMap.new<u64>()
+    let synthetic_owners = Vec.new<SynthOwner>()
+
+    for idx in 0u64..proj.entities.len() {
+        let ent = proj.entities[idx]
+        if ent.plugin_data.get_view(COMP_VFX_EMITTER) is .Some(raw) {
+            let comp = parse_vfx_emitter_component(raw)?
+            comp.validate()?
+            if standalone_preset is .None && comp.preset is .Some(p) { standalone_preset = .Some(p.clone()) }
+            if comp.auto_play {
+                let spec = VfxInstanceSpec.default()
+                spec.effect = match comp.effect { .Some(e) => .Some(e.clone()), .None => .None }
+                spec.position = comp.offset
+                spec.owner = .Some(ent.id.clone())
+                spec.seed = comp.seed; spec.priority = comp.priority
+                spec.reduced_flash = comp.reduced_flash || config.reduced_flash
+                auto_instances.push(move spec)
+            }
+        }
+        if ent.plugin_data.get_view(COMP_VFX_SOURCE) is .Some(raw) {
+            let comp = parse_vfx_source_component(raw)?
+            comp.validate()?
+            let template = emitter_json_from_source("main", comp)
+            let key = jencode_canonical(template)
+            let arch_idx: u64 = match arch_by_key.get_cloned(key) {
+                .Some(ai) => {
+                    let cur = archetypes[ai].count
+                    archetypes[ai].count = if cur < 0xffff_ffffu32 { cur + 1u32 } else { 0xffff_ffffu32 }
+                    ai
+                }
+                .None => {
+                    let ai = archetypes.len()
+                    let alias = "src${ai}"
+                    let em = jclone(template)
+                    jset(mut em, "id", jstr(alias))
+                    archetypes.push(SynthArch {
+                        alias: move alias, emitter: move em,
+                        per_instance_capacity: comp.capacity, count: 1u32,
+                    })
+                    let _ = arch_by_key.insert(move key, ai)
+                    ai
+                }
+            }
+            synthetic_owners.push(SynthOwner {
+                arch_idx, owner: ent.id.clone(), pos: [0.0f32; 3],
+                seed: (idx.to_u32() * 2u32) + 1u32, reduced: config.reduced_flash,
+            })
+        }
+        if ent.plugin_data.get_view(COMP_VFX_DECAL) is .Some(raw) {
+            let comp = parse_vfx_decal_component(raw)?
+            comp.validate()?
+            let template = emitter_json_from_decal("main", comp)
+            let key = jencode_canonical(template)
+            let arch_idx: u64 = match arch_by_key.get_cloned(key) {
+                .Some(ai) => {
+                    let cur = archetypes[ai].count
+                    archetypes[ai].count = if cur < 0xffff_ffffu32 { cur + 1u32 } else { 0xffff_ffffu32 }
+                    ai
+                }
+                .None => {
+                    let ai = archetypes.len()
+                    let alias = "decal${ai}"
+                    let em = jclone(template)
+                    jset(mut em, "id", jstr(alias))
+                    archetypes.push(SynthArch {
+                        alias: move alias, emitter: move em,
+                        per_instance_capacity: 4u32, count: 1u32,
+                    })
+                    let _ = arch_by_key.insert(move key, ai)
+                    ai
+                }
+            }
+            synthetic_owners.push(SynthOwner {
+                arch_idx, owner: ent.id.clone(), pos: [0.0f32; 3],
+                seed: (idx.to_u32() * 2u32) + 2u32, reduced: config.reduced_flash,
+            })
+        }
+    }
+
+    let doc: std.json.Value = if config.effect is .Some(eff) {
+        jclone(eff)
+    } else if config.preset is .Some(p) {
+        preset_doc(p)?
+    } else if !archetypes.is_empty() {
+        if archetypes.len() > PLAN_EMITTERS {
+            fail vfx_err("scene declares ${archetypes.len()} distinct vfx.Source/vfx.Decal archetypes, exceeding the ${PLAN_EMITTERS} emitter slots per compiled VFX plan")
+        }
+        for i in 0u64..archetypes.len() {
+            let prod = archetypes[i].per_instance_capacity.to_u64() * archetypes[i].count.to_u64()
+            let cap = if prod < 1u64 { 1u32 } else if prod > PLAN_MAX_SLOTS.to_u64() { PLAN_MAX_SLOTS } else { prod.to_u32() }
+            jset(mut archetypes[i].emitter, "capacity", ju32(cap))
+        }
+        let quality = match config.budgets.quality { .Adaptive => "adaptive", .Fixed => "fixed" }
+        if archetypes.len() == 1u64 {
+            for i in 0u64..synthetic_owners.len() {
+                let so = synthetic_owners[i]
+                let spec = VfxInstanceSpec.default()
+                spec.position = so.pos; spec.owner = .Some(so.owner.clone())
+                spec.seed = so.seed; spec.reduced_flash = so.reduced
+                auto_instances.push(move spec)
+            }
+            let ems = Vec.new<std.json.Value>(); ems.push(jclone(archetypes[0u64].emitter))
+            let d = JObj.new()
+            d.put("schema", ju32(1u32)); d.put("id", jstr("scene_vfx")); d.put("seed", ju32(1u32))
+            d.put("quality", jstr(quality)); d.put("emitters", jlist(move ems))
+            d.build()
+        } else {
+            for i in 0u64..synthetic_owners.len() {
+                let so = synthetic_owners[i]
+                let spec = VfxInstanceSpec.default()
+                spec.effect = .Some(archetypes[so.arch_idx].alias.clone())
+                spec.position = so.pos; spec.owner = .Some(so.owner.clone())
+                spec.seed = so.seed; spec.reduced_flash = so.reduced
+                auto_instances.push(move spec)
+            }
+            let mems = Vec.with_capacity<std.json.Value>(archetypes.len())
+            for i in 0u64..archetypes.len() {
+                let ems = Vec.new<std.json.Value>(); ems.push(jclone(archetypes[i].emitter))
+                let sdoc = JObj.new()
+                sdoc.put("schema", ju32(1u32)); sdoc.put("id", jstr(archetypes[i].alias))
+                sdoc.put("seed", ju32(1u32)); sdoc.put("quality", jstr(quality))
+                sdoc.put("emitters", jlist(move ems))
+                let mo = JObj.new(); mo.put("id", jstr(archetypes[i].alias)); mo.put("source", sdoc.build())
+                mems.push(mo.build())
+            }
+            let d = JObj.new()
+            d.put("schema", ju32(1u32)); d.put("id", jstr("scene_vfx")); d.put("members", jlist(move mems))
+            d.build()
+        }
+    } else if standalone_preset is .Some(p) {
+        preset_doc(p)?
+    } else {
+        let sp = JObj.new(); sp.put("eventOnly", jbool(true))
+        let sh = JObj.new(); sh.put("type", jstr("point")); sh.put("at", jvec3([0.0f32; 3]))
+        let ini = JObj.new(); ini.put("life", jf32(1.0f32)); ini.put("width", jf32(0.1f32))
+        let r0 = JObj.new(); r0.put("type", jstr("sprite"))
+        let rl = Vec.new<std.json.Value>(); rl.push(r0.build())
+        let em = JObj.new()
+        em.put("id", jstr("idle")); em.put("capacity", ju32(16u32))
+        em.put("spawn", sp.build()); em.put("shape", sh.build())
+        em.put("init", ini.build()); em.put("render", jlist(move rl))
+        let el = Vec.new<std.json.Value>(); el.push(em.build())
+        let d = JObj.new()
+        d.put("schema", ju32(1u32)); d.put("id", jstr("vfx_empty"))
+        d.put("seed", ju32(1u32)); d.put("emitters", jlist(move el))
+        d.build()
+    }
+
+    let (clean_doc, gpu_sim_mask) = extract_and_strip_gpu_sim_mask(doc)
+    let compiled = compile_doc(clean_doc, cook_files_new())?
+    let config_hash = compiled.hash()
+    ProjectVfxBundle {
+        config: move config
+        compiled: move compiled
+        auto_instances: move auto_instances
+        config_hash
+        gpu_sim_mask
+    }
+}
+
+pub fn validate_project_issues(proj: VfxProjectView) -> Vec<ValidationIssue> {
+    let issues = Vec.new<ValidationIssue>()
+    if !is_project_active(proj) { return issues }
+    if proj.plugin_config_raw is .Some(raw) {
+        let parsed = try parse_vfx_config(raw)
+        if parsed is .Err(VfxError { message }) {
+            issues.push(ValidationIssue { rule: "vfx.config", path: "game.pluginConfigs.vfx", message })
+            return issues
+        }
+    }
+    for i in 0u64..proj.entities.len() {
+        let e = proj.entities[i]
+        if e.plugin_data.get_view(COMP_VFX_EMITTER) is .Some(raw) {
+            let res: Result<(), VfxError> = try { let c = parse_vfx_emitter_component(raw)?; c.validate()? }
+            if res is .Err(VfxError { message }) {
+                issues.push(ValidationIssue {
+                    rule: "vfx.component"
+                    path: "scene.entities[${i}].pluginData.vfx.Emitter"
+                    message
+                })
+            }
+        }
+        if e.plugin_data.get_view(COMP_VFX_SOURCE) is .Some(raw) {
+            let res: Result<(), VfxError> = try { let c = parse_vfx_source_component(raw)?; c.validate()? }
+            if res is .Err(VfxError { message }) {
+                issues.push(ValidationIssue {
+                    rule: "vfx.component"
+                    path: "scene.entities[${i}].pluginData.vfx.Source"
+                    message
+                })
+            }
+        }
+        if e.plugin_data.get_view(COMP_VFX_DECAL) is .Some(raw) {
+            let res: Result<(), VfxError> = try { let c = parse_vfx_decal_component(raw)?; c.validate()? }
+            if res is .Err(VfxError { message }) {
+                issues.push(ValidationIssue {
+                    rule: "vfx.component"
+                    path: "scene.entities[${i}].pluginData.vfx.Decal"
+                    message
+                })
+            }
+        }
+    }
+    if issues.is_empty() {
+        let res = try compile_project_vfx(proj)
+        if res is .Err(VfxError { message }) {
+            issues.push(ValidationIssue { rule: "vfx.compile", path: "game.pluginConfigs.vfx", message })
+        }
+    }
+    issues
+}

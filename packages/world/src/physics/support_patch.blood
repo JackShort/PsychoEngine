@@ -1,0 +1,474 @@
+/// The contacts of two solids from their support points.
+namespace world
+
+@deterministic
+priv fn sup_after_gjk(a: SupSolid, b: SupSolid, apart: Option<(GjkVertex, f64, pe_math.DVec3)>) -> SupAxis {
+    let radii = a.radius + b.radius
+    let use_apart = false
+    let apart_near = GjkVertex.zero()
+    let apart_n = pe_math.DVec3.zero()
+    if apart is .Some((near, lower, n)) {
+        if lower > 0.5 * SUP_NEAR {
+            use_apart = true
+            apart_near = near
+            apart_n = n
+        }
+    }
+    let axis = if use_apart {
+        sup_finish(a, b, apart_near, apart_n, sup_along(a, b, apart_n).gap)
+    } else {
+        let starts = Vec.with_capacity<SupAxis>(48u64)
+        if apart is .Some((_, _, n)) { starts.push(sup_along(a, b, n)) }
+        sup_seeds(a, b, mut starts)
+        // Sort descending by `gap` (exact `total_cmp` matching Rust `starts.sort_by(|x, y| y.gap.total_cmp(&x.gap))`)
+        pe_codec.sort_by_indexed(mut starts, |x: SupAxis, y: SupAxis| -> Ordering {
+            let c = f64_total_cmp(y.gap, x.gap)
+            if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+        })
+        let best = sup_climb(a, b, radii, starts[0u64])
+        if best.gap + radii < -SUP_DEEP {
+            let used = Vec.with_capacity<pe_math.DVec3>(SUP_DEEP_STARTS)
+            used.push(starts[0u64].n)
+            for si in 1u64..starts.len() {
+                if used.len() == SUP_DEEP_STARTS { break }
+                let cand = starts[si]
+                let too_close = false
+                for ui in 0u64..used.len() {
+                    if used[ui].dot(cand.n) > 0.8 { too_close = true; break }
+                }
+                if too_close { continue }
+                used.push(cand.n)
+                let other = sup_climb(a, b, radii, cand)
+                if other.gap > best.gap { best = other }
+            }
+        }
+        best
+    }
+    // Prefer the exact normal of a flat feature over its iterated estimate.
+    let snapped = false
+    let axes_a = Vec.new<pe_math.DVec3>()
+    a.collect_axes(mut axes_a)
+    let axes_b = Vec.new<pe_math.DVec3>()
+    b.collect_axes(mut axes_b)
+    for pass in 0u64..2u64 {
+        let want_curved = pass == 1u64
+        for side in 0u64..2u64 {
+            let is_c = if side == 0u64 { a.is_curved() } else { b.is_curved() }
+            if snapped || is_c != want_curved { continue }
+            let list = if side == 0u64 { axes_a.view_of() } else { axes_b.view_of() }
+            for i in 0u64..list.len() {
+                if snapped { break }
+                let c = list[i]
+                if c.dot(axis.n) < 0.0 { c = c.neg() }
+                if c.dot(axis.n) < 1.0 - 5.0e-9 { continue }
+                let exact = sup_along(a, b, c)
+                if exact.gap >= axis.gap - 1.0e-9 {
+                    axis = exact
+                    snapped = true
+                }
+            }
+        }
+    }
+    axis
+}
+
+priv struct SupFeature {
+    points: Vec<pe_math.DVec3>
+    flat: Option<pe_math.DVec3>
+    curved: bool
+}
+
+@deterministic
+priv fn sup_feature(s: SupSolid, d: pe_math.DVec3, tolerance: f64) -> SupFeature {
+    let lift = d.scale(s.radius)
+    let flat: Option<pe_math.DVec3> = .None
+    let points = Vec.new<pe_math.DVec3>()
+    match s.core {
+        .Segment { a, b } => {
+            let x = a.dot(d)
+            let y = b.dot(d)
+            if !dvec3_eq(a, b) && std.f64.abs(x - y) <= tolerance {
+                points.push(a.add(lift))
+                points.push(b.add(lift))
+            } else if y > x {
+                points.push(b.add(lift))
+            } else {
+                points.push(a.add(lift))
+            }
+        }
+        .Box { obb } => {
+            let corner = obb.p
+            let free: [u64; 3] = [0u64, 0u64, 0u64]
+            let count = 0u64
+            for i in 0u64..3u64 {
+                let t = d.dot(obb.axes[i])
+                let hi = dvec3_get(obb.half, i)
+                if std.f64.abs(t) * 2.0 * hi <= tolerance {
+                    free[count] = i
+                    count += 1u64
+                } else {
+                    let sgn = dvec3_signum(t)
+                    corner = corner.add(obb.axes[i].scale(hi * sgn))
+                    if flat is .None { flat = .Some(obb.axes[i].scale(sgn)) }
+                }
+            }
+            if count == 0u64 {
+                points.push(corner)
+            } else if count == 1u64 {
+                let e = obb.axes[free[0u64]].scale(dvec3_get(obb.half, free[0u64]))
+                points.push(corner.sub(e))
+                points.push(corner.add(e))
+            } else if count == 2u64 {
+                let e = obb.axes[free[0u64]].scale(dvec3_get(obb.half, free[0u64]))
+                let f = obb.axes[free[1u64]].scale(dvec3_get(obb.half, free[1u64]))
+                points.push(corner.sub(e).sub(f))
+                points.push(corner.add(e).sub(f))
+                points.push(corner.add(e).add(f))
+                points.push(corner.sub(e).add(f))
+            } else {
+                points.push(obb_support(obb, d))
+            }
+        }
+        .Tri { verts } => {
+            let reach = pe_math.f64_max(pe_math.f64_max(verts[0u64].dot(d), verts[1u64].dot(d)), verts[2u64].dot(d))
+            for i in 0u64..3u64 {
+                if reach - verts[i].dot(d) <= tolerance { points.push(verts[i]) }
+            }
+            let n = verts[1u64].sub(verts[0u64]).cross(verts[2u64].sub(verts[0u64])).normalize()
+            flat = .Some(if n.dot(d) < 0.0 { n.neg() } else { n })
+        }
+        .Hull { hull, p, q } => {
+            let local = q.conjugate().mul_vec3(d)
+            let reach = -1.0e308
+            for i in 0u64..hull.corners.points.len() {
+                reach = pe_math.f64_max(reach, hull.corners.points[i].dot(local))
+            }
+            let face = 0u64
+            let best_dot = hull.corners.normals[0u64].dot(local)
+            for i in 1u64..hull.corners.normals.len() {
+                let nd = hull.corners.normals[i].dot(local)
+                if nd > best_dot { best_dot = nd; face = i }
+            }
+            let hf = hull.facets.faces[face]
+            let all_near = true
+            for k in 0u64..hf.count.to_u64() {
+                let pt = hull.corners.points[hull.facets.ring[hf.first.to_u64() + k].to_u64()]
+                if reach - pt.dot(local) > tolerance { all_near = false; break }
+            }
+            if all_near {
+                flat = .Some(q.mul_vec3(hull.corners.normals[face]))
+                for k in 0u64..hf.count.to_u64() {
+                    let pt = hull.corners.points[hull.facets.ring[hf.first.to_u64() + k].to_u64()]
+                    points.push(p.add(q.mul_vec3(pt)))
+                }
+            } else {
+                let on = Vec.new<pe_math.DVec3>()
+                for i in 0u64..hull.corners.points.len() {
+                    let pt = hull.corners.points[i]
+                    if reach - pt.dot(local) <= tolerance { on.push(pt) }
+                }
+                let pa = on[0u64]
+                let pb = on[0u64]
+                let span = 0.0
+                for i in 0u64..on.len() {
+                    for j in (i + 1u64)..on.len() {
+                        let d2 = dvec3_dist_sq(on[i], on[j])
+                        if d2 > span { span = d2; pa = on[i]; pb = on[j] }
+                    }
+                }
+                points.push(p.add(q.mul_vec3(pa)))
+                if span > 0.0 { points.push(p.add(q.mul_vec3(pb))) }
+            }
+        }
+        .Frustum { f } => {
+            let x = d.dot(f.a)
+            let radial = d.sub(f.a.scale(x))
+            let s_len = radial.length()
+            let high = f.h * x + f.top * s_len
+            let low = -f.h * x + f.r * s_len
+            let end = if x > 0.0 { f.tip() } else { f.base() }
+            let radius = if x > 0.0 { f.top } else { f.r }
+            let value = if x > 0.0 { high } else { low }
+            let u = if s_len > 1.0e-9 { dvec3_over(radial, s_len) } else { any_orthonormal_vector(f.a) }
+            if radius > 0.0 && value >= pe_math.f64_max(high, low) - tolerance && 2.0 * radius * s_len <= tolerance {
+                let across = f.x
+                let side = f.a.cross(f.x)
+                flat = .Some(if x > 0.0 { f.a } else { f.a.neg() })
+                points.push(end.add(across.scale(radius)))
+                points.push(end.add(side.scale(radius)))
+                points.push(end.sub(across.scale(radius)))
+                points.push(end.sub(side.scale(radius)))
+            } else if s_len > 1.0e-9 && std.f64.abs(high - low) <= tolerance {
+                points.push(f.base().add(u.scale(f.r)))
+                points.push(f.tip().add(u.scale(f.top)))
+            } else {
+                points.push(f.support(d))
+            }
+        }
+    }
+    if points.len() < 3u64 { flat = .None }
+    SupFeature { points: move points, flat: flat, curved: s.is_curved() }
+}
+
+@deterministic
+priv fn sup_clip(move points: Vec<pe_math.DVec3>, reference: [pe_math.DVec3], normal: pe_math.DVec3) -> Vec<pe_math.DVec3> {
+    let center = pe_math.DVec3.zero()
+    for i in 0u64..reference.len() { center = center.add(reference[i]) }
+    center = dvec3_over(center, reference.len().to_f64())
+    let next = Vec.with_capacity<pe_math.DVec3>(points.len() + reference.len())
+    for i in 0u64..reference.len() {
+        let a = reference[i]
+        let b = reference[(i + 1u64) % reference.len()]
+        let .Some(side_raw) = dvec3_try_normalize(b.sub(a).cross(normal)) else { continue }
+        let side = if a.sub(center).dot(side_raw) < 0.0 { side_raw.neg() } else { side_raw }
+        next.clear()
+        let closed = points.len() > 2u64
+        let last = points[points.len() - 1u64]
+        let d0 = last.sub(a).dot(side)
+        for k in 0u64..points.len() {
+            let current = points[k]
+            let d1 = current.sub(a).dot(side)
+            if (closed || k > 0u64) && ((d0 > PHYS_EPS) != (d1 > PHYS_EPS)) {
+                let frac = pe_math.f64_clamp(d0 / (d0 - d1), 0.0, 1.0)
+                next.push(last.add(current.sub(last).scale(frac)))
+            }
+            if d1 <= PHYS_EPS { next.push(current) }
+            last = current
+            d0 = d1
+        }
+        std.mem.swap(mut points, mut next)
+        if points.is_empty() { break }
+    }
+    points
+}
+
+@deterministic
+priv fn sup_patch(a: SupSolid, b: SupSolid, axis: SupAxis, margin: f64, mut out: Vec<Contact>) {
+    let n = axis.n
+    let tolerance = 2.0 * pe_math.f64_max(margin, 0.0) + 1.0e-7
+    let fa = sup_feature(a, n.neg(), tolerance)
+    let fb = sup_feature(b, n, tolerance)
+    let before = out.len()
+    let single_a = fa.points.len() == 1u64
+    let single_b = fb.points.len() == 1u64
+    if !single_a && !single_b {
+        let use_a = match (fa.flat, fb.flat) {
+            (.Some(_), .Some(_)) => fb.curved && !fa.curved
+            (.Some(_), .None) => true
+            _ => false
+        }
+        let ref_flat = if use_a { fa.flat } else { fb.flat }
+        if ref_flat is .Some(out_n) {
+            let ref_pts = if use_a { fa.points.view_of() } else { fb.points.view_of() }
+            let inc_src = if use_a { fb.points.view_of() } else { fa.points.view_of() }
+            let inc_copy = Vec.with_capacity<pe_math.DVec3>(inc_src.len())
+            for i in 0u64..inc_src.len() { inc_copy.push(inc_src[i]) }
+            let clipped = sup_clip(move inc_copy, ref_pts, out_n)
+            let anchor = ref_pts[0u64]
+            for i in 0u64..clipped.len() {
+                let v = clipped[i]
+                let gap = v.sub(anchor).dot(out_n)
+                if gap <= margin {
+                    out.push(Contact { p: v.sub(out_n.scale(gap * 0.5)), n: n, gap: gap })
+                }
+            }
+        } else {
+            let a0 = fa.points[0u64]
+            let a1 = fa.points[1u64]
+            let b0 = fb.points[0u64]
+            let b1 = fb.points[1u64]
+            let ua = a1.sub(a0)
+            let ub = b1.sub(b0)
+            let length = ub.length()
+            let dir = dvec3_over(ub, length)
+            let t0 = a0.sub(b0).dot(dir)
+            let t1 = a1.sub(b0).dot(dir)
+            if ua.cross(ub).length_squared() <= 1.0e-6 * ua.length_squared() * ub.length_squared()
+                && std.f64.abs(t1 - t0) > PHYS_EPS
+            {
+                let lo = pe_math.f64_max(pe_math.f64_min(t0, t1), 0.0)
+                let hi = pe_math.f64_min(pe_math.f64_max(t0, t1), length)
+                if lo <= hi {
+                    let ts: [f64; 2] = [lo, hi]
+                    for k in 0u64..2u64 {
+                        let t = ts[k]
+                        let xa = a0.add(ua.scale((t - t0) / (t1 - t0)))
+                        let xb = b0.add(dir.scale(t))
+                        let gap = xa.sub(xb).dot(n)
+                        if gap <= margin {
+                            out.push(Contact { p: xa.add(xb).scale(0.5), n: n, gap: gap })
+                        }
+                    }
+                }
+            } else {
+                let (x, y) = closest_segments(a0, a1, b0, b1)
+                if axis.gap <= margin {
+                    out.push(Contact { p: x.add(y).scale(0.5), n: n, gap: axis.gap })
+                }
+            }
+        }
+    } else if single_a && !single_b {
+        if axis.gap <= margin {
+            out.push(Contact { p: fa.points[0u64].sub(n.scale(axis.gap * 0.5)), n: n, gap: axis.gap })
+        }
+    } else if single_b && !single_a {
+        if axis.gap <= margin {
+            out.push(Contact { p: fb.points[0u64].add(n.scale(axis.gap * 0.5)), n: n, gap: axis.gap })
+        }
+    }
+    if out.len() == before && axis.gap <= margin {
+        out.push(Contact { p: axis.pa.add(axis.pb).scale(0.5), n: n, gap: axis.gap })
+    }
+}
+
+@deterministic
+priv fn cast_curve_origin(built: Built, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat) -> Option<pe_math.DVec3> {
+    if built is .Hulls { set } && set.hulls[piece].curve is .Some(f) {
+        return .Some(f.placed(q, p).c)
+    }
+    .None
+}
+
+@deterministic
+priv fn cast_solid(
+    shape: Shape, built: Built, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat, origin: pe_math.DVec3,
+) -> SupSolid {
+    match built {
+        .Hulls { set } => SupSolid.from_hull(set.hulls[piece], p, q, origin)
+        _ => SupSolid.from_prim(shape_primitive(shape, p, q), origin)
+    }
+}
+
+/// Only for the first sample of a moving, non-mesh convex cast. A cast
+/// starting in contact is ignored by cast_moving_one. The island still
+/// builds its usual contact manifold, and casts the other pieces.
+@deterministic
+fn first_piece_separation(
+    sa: Shape, ba: Built, ia: u64, pa: pe_math.DVec3, qa: pe_math.DQuat,
+    sb: Shape, bb: Built, ib: u64, pb: pe_math.DVec3, qb: pe_math.DQuat,
+    reach: f64,
+) -> Option<Contact> {
+    let origin = match cast_curve_origin(ba, ia, pa, qa) {
+        .Some(o) => o
+        .None => match cast_curve_origin(bb, ib, pb, qb) {
+            .Some(o) => o
+            .None => return .Some(piece_separation(sa, ba, ia, pa, qa, sb, bb, ib, pb, qb))
+        }
+    }
+    let a = cast_solid(sa, ba, ia, pa, qa, origin)
+    let b = cast_solid(sb, bb, ib, pb, qb, origin)
+    let apart = gjk_run(a, b, pe_math.DVec3.zero(), reach)
+    if apart is .None { return .None }
+    let axis = sup_after_gjk(a, b, apart)
+    if axis.gap <= CAST_EPS { return .None }
+    .Some(Contact { p: axis.pa.add(axis.pb).scale(0.5).add(origin), n: axis.n, gap: axis.gap })
+}
+
+@deterministic
+priv fn support_separate_solids(a: SupSolid, b: SupSolid, origin: pe_math.DVec3) -> Contact {
+    let axis = sup_solve(a, b)
+    let p = axis.pa.add(axis.pb).scale(0.5)
+    if axis.gap <= CAST_EPS {
+        let pts = Vec.new<Contact>()
+        sup_patch(a, b, axis, pe_math.f64_max(CAST_EPS, axis.gap + CAST_EPS), mut pts)
+        if !pts.is_empty() {
+            let sum = pe_math.DVec3.zero()
+            for i in 0u64..pts.len() { sum = sum.add(pts[i].p) }
+            p = dvec3_over(sum, pts.len().to_f64())
+        }
+    }
+    Contact { p: p.add(origin), n: axis.n, gap: axis.gap }
+}
+
+@deterministic
+priv fn support_manifold_solids(a: SupSolid, b: SupSolid, origin: pe_math.DVec3, margin: f64, mut found: Vec<Contact>) -> Contact {
+    let axis = sup_solve(a, b)
+    let from = found.len()
+    if axis.gap <= margin {
+        sup_patch(a, b, axis, margin, mut found)
+        for i in from..found.len() { found[i].p = found[i].p.add(origin) }
+    }
+    if found.len() > from {
+        let deepest = found[from]
+        for i in (from + 1u64)..found.len() {
+            if found[i].gap < deepest.gap { deepest = found[i] }
+        }
+        return deepest
+    }
+    Contact { p: axis.pa.add(axis.pb).scale(0.5).add(origin), n: axis.n, gap: axis.gap }
+}
+
+@deterministic
+priv fn curved_origin(h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> pe_math.DVec3 {
+    match h.curve {
+        .Some(f) => f.placed(q, p).c
+        .None => pe_math.DVec3.zero()
+    }
+}
+
+/// Separation between a curved hull (at `p, q`) and a primitive `other`.
+/// When `first == true`, hull is A and `other` is B (normal points from B toward A).
+@deterministic
+pub fn support_hull_prim_separate(h: Hull, p: pe_math.DVec3, q: pe_math.DQuat, other: Prim, first: bool) -> Contact {
+    let o = curved_origin(h, p, q)
+    let sh = SupSolid.from_hull(h, p, q, o)
+    let sp = SupSolid.from_prim(other, o)
+    if first {
+        support_separate_solids(sh, sp, o)
+    } else {
+        support_separate_solids(sp, sh, o)
+    }
+}
+
+/// Contact manifold between a curved hull (at `p, q`) and a primitive `other`.
+@deterministic
+pub fn support_hull_prim_manifold(
+    h: Hull, p: pe_math.DVec3, q: pe_math.DQuat, other: Prim, first: bool, margin: f64, mut found: Vec<Contact>,
+) -> Contact {
+    let o = curved_origin(h, p, q)
+    let sh = SupSolid.from_hull(h, p, q, o)
+    let sp = SupSolid.from_prim(other, o)
+    if first {
+        support_manifold_solids(sh, sp, o, margin, mut found)
+    } else {
+        support_manifold_solids(sp, sh, o, margin, mut found)
+    }
+}
+
+/// Separation between two hulls where at least one is a cylinder or cone.
+@deterministic
+pub fn support_hulls_separate(
+    ha: Hull, pa: pe_math.DVec3, qa: pe_math.DQuat,
+    hb: Hull, pb: pe_math.DVec3, qb: pe_math.DQuat,
+) -> Contact {
+    let o = match ha.curve {
+        .Some(f) => f.placed(qa, pa).c
+        .None => curved_origin(hb, pb, qb)
+    }
+    let sa = SupSolid.from_hull(ha, pa, qa, o)
+    let sb = SupSolid.from_hull(hb, pb, qb, o)
+    support_separate_solids(sa, sb, o)
+}
+
+/// Contact manifold between two hulls where at least one is a cylinder or cone.
+@deterministic
+pub fn support_hulls_manifold(
+    ha: Hull, pa: pe_math.DVec3, qa: pe_math.DQuat,
+    hb: Hull, pb: pe_math.DVec3, qb: pe_math.DQuat,
+    margin: f64, mut found: Vec<Contact>,
+) -> Contact {
+    let o = match ha.curve {
+        .Some(f) => f.placed(qa, pa).c
+        .None => curved_origin(hb, pb, qb)
+    }
+    let sa = SupSolid.from_hull(ha, pa, qa, o)
+    let sb = SupSolid.from_hull(hb, pb, qb, o)
+    support_manifold_solids(sa, sb, o, margin, mut found)
+}
+
+/// Signed gap between two prepared solids in one local frame.
+@deterministic
+pub fn support_local_gap(a: Hull, b: Hull) -> f64 {
+    let o = a.volume.middle
+    sup_solve(SupSolid.from_local_hull(a, o), SupSolid.from_local_hull(b, o)).gap
+}

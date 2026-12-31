@@ -1,0 +1,286 @@
+/// The compact binary form and the JSON form of a head-related response set.
+namespace pe_audio
+
+// ============================================================================
+// Compact Binary `SOF1` Round-Trip Encoder & Decoder
+// ============================================================================
+
+/// Encodes a `SofaHrtfDataset` into compact binary `SOF1` (`SimpleFreeFieldHRIR`) bytes.
+@deterministic
+pub fn SofaHrtfDataset.encode_sof1(ds: SofaHrtfDataset) -> Vec<u8> {
+    let est = 128u64 + ds.num_measurements * (12u64 + ds.ir_length * 8u64)
+    let w = BinWriter.with_capacity(est)
+    // Magic "SOF1"
+    w.push_u8(83u8); w.push_u8(79u8); w.push_u8(70u8); w.push_u8(49u8)
+    w.push_u16_le(1u16) // format version
+    w.push_u16_le(0u16) // flags
+    w.push_str(ds.convention)
+    w.push_str(ds.version)
+    w.push_str(ds.title)
+    w.push_f64_le(ds.sample_rate)
+    w.push_f32x3_le(ds.listener_position)
+    w.push_f32x3_le(ds.listener_view)
+    w.push_f32x3_le(ds.listener_up)
+    w.push_u32_le(ds.num_measurements.to_u32())
+    w.push_u32_le(2u32) // R = 2 receivers (left, right)
+    w.push_u32_le(ds.ir_length.to_u32())
+    for m in 0u64..ds.num_measurements {
+        let p = ds.positions[m]
+        w.push_f32_le(p.azim_deg)
+        w.push_f32_le(p.elev_deg)
+        w.push_f32_le(p.dist_m)
+    }
+    // Data.IR in canonical [M, R, N] order
+    let n = ds.ir_length
+    for m in 0u64..ds.num_measurements {
+        let base = m * n
+        for i in 0u64..n { w.push_f32_le(ds.raw_ir_left[base + i]) }
+        for i in 0u64..n { w.push_f32_le(ds.raw_ir_right[base + i]) }
+    }
+    move w.data
+}
+
+/// Decodes a compact binary `SOF1` buffer into a validated, minimum-phase-aligned `SofaHrtfDataset`.
+@deterministic
+pub fn SofaHrtfDataset.decode_sof1(bytes: [u8]) -> SofaHrtfDataset fails { SofaError } {
+    if bytes.len() < 8u64 {
+        fail sofa_err(.TruncatedData, "SOF1 buffer shorter than 8-byte header")
+    }
+    if !(bytes[0u64] == 83u8 && bytes[1u64] == 79u8 && bytes[2u64] == 70u8 && bytes[3u64] == 49u8) {
+        fail sofa_err(.InvalidFormat, "invalid SOF1 magic bytes")
+    }
+    let r = BinReader { pos: 4u64 }
+    let ver_lo = r.u8(bytes) catch { _ => fail sofa_err(.TruncatedData, "truncated SOF1 version") }
+    let ver_hi = r.u8(bytes) catch { _ => fail sofa_err(.TruncatedData, "truncated SOF1 version") }
+    let fmt_ver = ver_lo.to_u16() | (ver_hi.to_u16() << 8u16)
+    if fmt_ver != 1u16 {
+        fail sofa_err(.UnsupportedVersion, "unsupported SOF1 version ${fmt_ver}")
+    }
+    let _fl0 = r.u8(bytes) catch { _ => fail sofa_err(.TruncatedData, "truncated SOF1 flags") }
+    let _fl1 = r.u8(bytes) catch { _ => fail sofa_err(.TruncatedData, "truncated SOF1 flags") }
+
+    let convention = r.string(bytes, 128u64) catch { e => fail sofa_err(.TruncatedData, e.message) }
+    let sofa_ver = r.string(bytes, 64u64) catch { e => fail sofa_err(.TruncatedData, e.message) }
+    let title = r.string(bytes, 512u64) catch { e => fail sofa_err(.TruncatedData, e.message) }
+    let sample_rate = r.f64_le(bytes) catch { e => fail sofa_err(.InvalidValues, e.message) }
+    let l_pos = r.f32x3_le(bytes) catch { e => fail sofa_err(.InvalidValues, e.message) }
+    let l_view = r.f32x3_le(bytes) catch { e => fail sofa_err(.InvalidValues, e.message) }
+    let l_up = r.f32x3_le(bytes) catch { e => fail sofa_err(.InvalidValues, e.message) }
+
+    let m = (r.u32_le(bytes) catch { e => fail sofa_err(.TruncatedData, e.message) }).to_u64()
+    let recv = (r.u32_le(bytes) catch { e => fail sofa_err(.TruncatedData, e.message) }).to_u64()
+    let n = (r.u32_le(bytes) catch { e => fail sofa_err(.TruncatedData, e.message) }).to_u64()
+    if recv != 2u64 {
+        fail sofa_err(.InvalidShape, "SOF1 receiver count must be 2 for SimpleFreeFieldHRIR (got ${recv})")
+    }
+    if m == 0u64 || m > SOFA_MAX_MEASUREMENTS || n < SOFA_MIN_IR_LEN || n > SOFA_MAX_IR_LEN {
+        fail sofa_err(.InvalidShape, "SOF1 dimensions [M=${m}, R=${recv}, N=${n}] out of supported bounds")
+    }
+    let needed_bytes = m * (12u64 + 2u64 * n * 4u64)
+    if bytes.len() - r.pos < needed_bytes {
+        fail sofa_err(.TruncatedData, "SOF1 payload truncated (need ${needed_bytes} bytes, have ${bytes.len() - r.pos})")
+    }
+
+    let positions = Vec.with_capacity<SofaSourcePos>(m)
+    for _ in 0u64..m {
+        let az = r.f32_le(bytes) catch { e => fail sofa_err(.InvalidValues, e.message) }
+        let el = r.f32_le(bytes) catch { e => fail sofa_err(.InvalidValues, e.message) }
+        let dist = r.f32_le(bytes) catch { e => fail sofa_err(.InvalidValues, e.message) }
+        positions.push(SofaSourcePos.from_spherical(az, el, dist))
+    }
+
+    let raw_l = Vec.with_capacity<f32>(m * n)
+    let raw_r = Vec.with_capacity<f32>(m * n)
+    for _ in 0u64..m {
+        for _ in 0u64..n {
+            raw_l.push(r.f32_le(bytes) catch { e => fail sofa_err(.InvalidValues, e.message) })
+        }
+        for _ in 0u64..n {
+            raw_r.push(r.f32_le(bytes) catch { e => fail sofa_err(.InvalidValues, e.message) })
+        }
+    }
+
+    SofaHrtfDataset.from_raw(
+        convention, sofa_ver, title, sample_rate, l_pos, l_view, l_up,
+        move positions, n, move raw_l, move raw_r,
+    )?
+}
+
+// ============================================================================
+// SOFA-JSON Encoder & Decoder (`SimpleFreeFieldHRIR`)
+// ============================================================================
+
+/// Serializes a `SofaHrtfDataset` into canonical SOFA-JSON (`SimpleFreeFieldHRIR`).
+pub fn SofaHrtfDataset.to_sofa_json(ds: SofaHrtfDataset) -> std.json.Value {
+    let sp_list = Vec.with_capacity<std.json.Value>(ds.num_measurements)
+    let ir_list = Vec.with_capacity<std.json.Value>(ds.num_measurements)
+    let n = ds.ir_length
+    for m in 0u64..ds.num_measurements {
+        let p = ds.positions[m]
+        sp_list.push(jvec3([p.azim_deg, p.elev_deg, p.dist_m]))
+        let base = m * n
+        let ch_l = Vec.with_capacity<std.json.Value>(n)
+        let ch_r = Vec.with_capacity<std.json.Value>(n)
+        for i in 0u64..n {
+            ch_l.push(jf32(ds.raw_ir_left[base + i]))
+            ch_r.push(jf32(ds.raw_ir_right[base + i]))
+        }
+        let pair = Vec.with_capacity<std.json.Value>(2u64)
+        pair.push(jlist(move ch_l))
+        pair.push(jlist(move ch_r))
+        ir_list.push(jlist(move pair))
+    }
+    let o = JObj.new()
+    o.put("SOFAConventions", jstr(ds.convention))
+    o.put("SOFAConventionsVersion", jstr(ds.version))
+    o.put("Title", jstr(ds.title))
+    o.put("Data.SamplingRate", jf64(ds.sample_rate))
+    o.put("SourcePosition:Type", jstr("spherical"))
+    o.put("SourcePosition:Units", jstr("degree, degree, metre"))
+    o.put("SourcePosition", jlist(move sp_list))
+    o.put("ListenerPosition", jvec3(ds.listener_position))
+    o.put("ListenerView", jvec3(ds.listener_view))
+    o.put("ListenerUp", jvec3(ds.listener_up))
+    o.put("Data.IR", jlist(move ir_list))
+    o.build()
+}
+
+priv fn parse_json_vec3_opt(obj: std.json.Value, key: str, def: [f32; 3]) -> [f32; 3] fails { SofaError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v.is_null() { return def }
+    match v {
+        .List { items } => {
+            if items.len() == 1u64 && items[0u64] is .List { .. } {
+                return jparse_vec3(items[0u64], key) catch { AudioError { message } => fail sofa_ds_err(.InvalidShape, key, message) }
+            }
+            jparse_vec3(v, key) catch { AudioError { message } => fail sofa_ds_err(.InvalidShape, key, message) }
+        }
+        _ => fail sofa_ds_err(.InvalidShape, key, "${key} must be [x, y, z]")
+    }
+}
+
+/// Parses a SOFA-JSON document (supports both flat dotted `"Data.IR"` / `"Data.SamplingRate"`
+/// and nested `"Data": { "IR": ..., "SamplingRate": ... }` schemas, spherical or cartesian).
+pub fn SofaHrtfDataset.parse_sofa_json(text: str) -> SofaHrtfDataset fails { SofaError } {
+    let root = jparse_str(text) catch { AudioError { message } => fail sofa_err(.InvalidFormat, message) }
+    if !root.is_object() { fail sofa_err(.InvalidFormat, "SOFA-JSON root must be an object") }
+    let conv = match jget(root, "SOFAConventions") {
+        .Some(v) => match jas_str(v) { .Some(s) => s, .None => fail sofa_err(.InvalidFormat, "SOFAConventions must be string") }
+        .None => "SimpleFreeFieldHRIR"
+    }
+    let ver = match jget(root, "SOFAConventionsVersion") {
+        .Some(v) => match jas_str(v) { .Some(s) => s, .None => "1.0" }
+        .None => "1.0"
+    }
+    let title = match jget(root, "Title") {
+        .Some(v) => match jas_str(v) { .Some(s) => s, .None => "" }
+        .None => ""
+    }
+
+    let sr_val: Option<std.json.Value> = match jget(root, "Data.SamplingRate") {
+        .Some(v) => .Some(move v)
+        .None => match jget(root, "Data") {
+            .Some(d) => jget(d, "SamplingRate")
+            .None => .None
+        }
+    }
+    let .Some(srv) = sr_val else { fail sofa_ds_err(.MissingDataset, "Data.SamplingRate", "missing Data.SamplingRate") }
+    let sample_rate: f64 = match srv {
+        .List { items } => {
+            if items.len() == 0u64 { fail sofa_ds_err(.InvalidShape, "Data.SamplingRate", "empty Data.SamplingRate") }
+            match jas_f64(items[0u64]) { .Some(x) => x, .None => fail sofa_ds_err(.InvalidValues, "Data.SamplingRate", "non-numeric Data.SamplingRate") }
+        }
+        _ => match jas_f64(srv) { .Some(x) => x, .None => fail sofa_ds_err(.InvalidValues, "Data.SamplingRate", "non-numeric Data.SamplingRate") }
+    }
+
+    let sp_type = match jget(root, "SourcePosition:Type") {
+        .Some(v) => match jas_str(v) { .Some(s) => s, .None => "spherical" }
+        .None => "spherical"
+    }
+    let is_cartesian = sp_type == "cartesian"
+
+    let .Some(sp_val) = jget(root, "SourcePosition") else {
+        fail sofa_ds_err(.MissingDataset, "SourcePosition", "missing SourcePosition")
+    }
+    let positions = Vec.new<SofaSourcePos>()
+    match sp_val {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let p3 = jparse_vec3(items[i], "SourcePosition[${i}]") catch {
+                    AudioError { message } => fail sofa_ds_err(.InvalidShape, "SourcePosition", message)
+                }
+                if is_cartesian {
+                    positions.push(SofaSourcePos.from_cartesian(p3))
+                } else {
+                    positions.push(SofaSourcePos.from_spherical(p3[0u64], p3[1u64], p3[2u64]))
+                }
+            }
+        }
+        _ => fail sofa_ds_err(.InvalidShape, "SourcePosition", "SourcePosition must be [[a, e, d], ...]")
+    }
+
+    let l_pos = parse_json_vec3_opt(root, "ListenerPosition", [0.0f32, 0.0f32, 0.0f32])?
+    let l_view = parse_json_vec3_opt(root, "ListenerView", [1.0f32, 0.0f32, 0.0f32])?
+    let l_up = parse_json_vec3_opt(root, "ListenerUp", [0.0f32, 0.0f32, 1.0f32])?
+
+    let ir_val_opt: Option<std.json.Value> = match jget(root, "Data.IR") {
+        .Some(v) => .Some(move v)
+        .None => match jget(root, "Data") {
+            .Some(d) => jget(d, "IR")
+            .None => .None
+        }
+    }
+    let .Some(ir_val) = ir_val_opt else { fail sofa_ds_err(.MissingDataset, "Data.IR", "missing Data.IR") }
+    let m = positions.len()
+    let ir_len: u64 = 0u64
+    let raw_l = Vec.new<f32>()
+    let raw_r = Vec.new<f32>()
+    match ir_val {
+        .List { items } => {
+            if items.len() != m {
+                fail sofa_ds_err(.InvalidShape, "Data.IR", "Data.IR measurement count ${items.len()} != SourcePosition count ${m}")
+            }
+            for mi in 0u64..m {
+                match items[mi] {
+                    .List { items: chans } => {
+                        if chans.len() != 2u64 {
+                            fail sofa_ds_err(.InvalidShape, "Data.IR", "Data.IR[${mi}] must have 2 receiver channels")
+                        }
+                        match chans[0u64] {
+                            .List { items: ls } => {
+                                if mi == 0u64 { ir_len = ls.len() }
+                                else if ls.len() != ir_len {
+                                    fail sofa_ds_err(.InvalidShape, "Data.IR", "inconsistent left IR length at measurement ${mi}")
+                                }
+                                for k in 0u64..ls.len() {
+                                    let .Some(f) = jas_f32(ls[k]) else { fail sofa_ds_err(.InvalidValues, "Data.IR", "non-numeric IR sample") }
+                                    raw_l.push(f)
+                                }
+                            }
+                            _ => fail sofa_ds_err(.InvalidShape, "Data.IR", "Data.IR[${mi}][0] must be number array")
+                        }
+                        match chans[1u64] {
+                            .List { items: rs } => {
+                                if rs.len() != ir_len {
+                                    fail sofa_ds_err(.InvalidShape, "Data.IR", "right IR length mismatch at measurement ${mi}")
+                                }
+                                for k in 0u64..rs.len() {
+                                    let .Some(f) = jas_f32(rs[k]) else { fail sofa_ds_err(.InvalidValues, "Data.IR", "non-numeric IR sample") }
+                                    raw_r.push(f)
+                                }
+                            }
+                            _ => fail sofa_ds_err(.InvalidShape, "Data.IR", "Data.IR[${mi}][1] must be number array")
+                        }
+                    }
+                    _ => fail sofa_ds_err(.InvalidShape, "Data.IR", "Data.IR[${mi}] must be [left, right]")
+                }
+            }
+        }
+        _ => fail sofa_ds_err(.InvalidShape, "Data.IR", "Data.IR must be 3D array [M][2][N]")
+    }
+
+    SofaHrtfDataset.from_raw(
+        conv, ver, title, sample_rate, l_pos, l_view, l_up,
+        move positions, ir_len, move raw_l, move raw_r,
+    )?
+}

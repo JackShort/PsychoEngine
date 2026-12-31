@@ -1,0 +1,776 @@
+/// Binary frames between the servers of a mesh.
+namespace pe_network
+
+pub const MAX_MESH_FRAME_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const MESH_FRAME_HEADER: u64    = 7u64
+
+// `"PM\x02"` Binary S2S Message Type Tags
+pub const MESH_MSG_HELLO: u8              = 1u8
+pub const MESH_MSG_WELCOME: u8            = 2u8
+pub const MESH_MSG_SLAB_FRAME: u8         = 3u8
+pub const MESH_MSG_GHOST_SYNC: u8         = 4u8
+pub const MESH_MSG_HANDOFF_OFFER: u8      = 5u8
+pub const MESH_MSG_HANDOFF_ACK: u8        = 6u8
+pub const MESH_MSG_SHARD_HEALTH: u8       = 7u8
+pub const MESH_MSG_CROSS_SHARD_INTENT: u8 = 8u8
+pub const MESH_MSG_REBALANCE_PLAN: u8     = 9u8
+
+// Compact per-entity bitflags in `"PM\x02"` SlabFrame & GhostSync records
+priv const MESH_ENT_AUTHORITATIVE: u8     = 1u8 << 0u8
+priv const MESH_ENT_VISIBLE: u8           = 1u8 << 1u8
+priv const MESH_ENT_HAS_SCALE: u8         = 1u8 << 2u8
+priv const MESH_ENT_HAS_VEL: u8           = 1u8 << 3u8
+priv const MESH_ENT_HAS_SLAB: u8          = 1u8 << 4u8
+priv const MESH_ENT_HAS_NAME: u8          = 1u8 << 5u8
+priv const MESH_ENT_SAME_ORIGIN_OWNER: u8 = 1u8 << 6u8
+priv const MESH_ENT_EPOCH_ONE: u8         = 1u8 << 7u8
+
+@inline
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+@inline
+fn read_u16_le(input: [u8], mut pos: u64) -> u16 fails { NetworkError } {
+    if pos + 2u64 > input.len() { fail net_err("truncated u16 in PMv2 mesh frame") }
+    let v = input[pos].to_u16() | (input[pos + 1u64].to_u16() << 8u16)
+    pos += 2u64
+    v
+}
+
+@inline
+priv fn push_i32_le(mut out: Vec<u8>, v: i32) {
+    push_u32_le(mut out, v.to_u32())
+}
+
+@inline
+priv fn read_i32_le(input: [u8], mut pos: u64) -> i32 fails { NetworkError } {
+    read_u32_le(input, mut pos)?.to_i32()
+}
+
+priv fn push_u16_len_str(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    let n = if b.len() > 65535u64 { 65535u64 } else { b.len() }
+    push_u16_le(mut out, n.to_u16())
+    push_bytes(mut out, b[0u64..n])
+}
+
+priv fn read_u16_len_str(input: [u8], mut pos: u64, max_len: u64) -> str fails { NetworkError } {
+    let len = read_u16_le(input, mut pos)?.to_u64()
+    if len > max_len || input.len() - pos < len { fail net_err("truncated u16-length string in PMv2 mesh frame") }
+    let s = utf8_from_slice(input[pos..(pos + len)])?
+    pos += len
+    s
+}
+
+/// Compact quantized border-ghost record carried in `"PM\x02"` `GhostSync` frames.
+pub struct BinaryGhostRecord {
+    pub global_id: GlobalNetId
+    pub id: str
+    pub pos_mm: [i32; 3]
+    pub rot: u32
+    pub vel_mm: [i32; 3]
+    pub scale: [i32; 3]
+    pub visible: bool
+    pub component_slab: Vec<u8>
+}
+
+pub fn BinaryGhostRecord.duplicate(g: BinaryGhostRecord) -> BinaryGhostRecord {
+    let slab = Vec.with_capacity<u8>(g.component_slab.len())
+    if !g.component_slab.is_empty() { push_bytes(mut slab, g.component_slab.view_of()) }
+    BinaryGhostRecord {
+        global_id: g.global_id
+        id: g.id.clone()
+        pos_mm: g.pos_mm
+        rot: g.rot
+        vel_mm: g.vel_mm
+        scale: g.scale
+        visible: g.visible
+        component_slab: move slab
+    }
+}
+
+/// Unified typed S2S server-mesh message decoded from either `"PM\x02"` (native binary)
+/// or `"PM\x01"` (backwards-compatible JSON fallback).
+pub enum MeshMessage {
+    Hello { sender: str, shard: Option<u16>, token: str, protocol_version: u8 }
+    Welcome { topology_version: u64, cell_size: f32, shard_count: u64 }
+    Slab { frame: SlabFrame }
+    GhostSync { shard: u16, tick: u32, ghosts: Vec<BinaryGhostRecord> }
+    HandoffOffer {
+        handoff_id: u64
+        from_shard: u16
+        to_shard: u16
+        tick: u32
+        root_global_id: GlobalNetId
+        root_id: str
+        authority_epoch: u32
+        owner_seat: Option<u32>
+        pos_mm: [i32; 3]
+        rot: u32
+        vel_mm: [i32; 3]
+        buffered_seq: u32
+        component_slab: Vec<u8>
+    }
+    HandoffAck {
+        handoff_id: u64
+        root_global_id: GlobalNetId
+        new_owner: u16
+        new_epoch: u32
+        accepted_tick: u32
+        seat: Option<u32>
+    }
+    Health { health: ShardHealth }
+    Intent {
+        origin_shard: u16
+        intent_id: u64
+        target_shard: u16
+        target_entity: GlobalNetId
+        source_tick: u32
+        kind: str
+        payload: Vec<u8>
+    }
+    Rebalance { plan: RebalancePlan }
+}
+
+priv fn write_mesh_digest_compact(mut out: Vec<u8>, digest: str) {
+    if digest.is_empty() {
+        out.push(0u8)
+        return
+    }
+    if digest.len() == 64u64 {
+        if (try pe_codec.hex_decode(digest)) is .Ok(raw) && raw.len() == 32u64 {
+            out.push(32u8)
+            push_bytes(mut out, raw.view_of())
+            return
+        }
+    }
+    let b: [u8] = digest
+    let n = if b.len() > 64u64 { 64u64 } else { b.len() }
+    out.push(n.to_u8())
+    push_bytes(mut out, b[0u64..n])
+}
+
+priv fn read_mesh_digest_compact(input: [u8], mut pos: u64) -> str fails { NetworkError } {
+    if pos >= input.len() { fail net_err("truncated PMv2 digest length") }
+    let n = input[pos].to_u64()
+    pos += 1u64
+    if n == 0u64 { return "" }
+    if pos + n > input.len() { fail net_err("truncated PMv2 digest payload") }
+    let sl = input[pos..(pos + n)]
+    pos += n
+    if n == 32u64 {
+        pe_codec.hex_encode(sl)
+    } else {
+        utf8_from_slice(sl)?
+    }
+}
+
+/// Encodes one typed `MeshMessage` into compact binary `"PM\x02"` framing:
+/// `['P', 'M', 2, payload_len_le_u32, msg_tag_u8, fixed_le_header + quantized_transforms + raw_slabs]`.
+/// Zero JSON formatting, zero field-key strings, zero float-to-decimal conversion!
+pub fn encode_mesh_binary_frame(msg: MeshMessage) -> Vec<u8> fails { NetworkError } {
+    let est: u64 = match msg {
+        .Slab { frame } => 48u64 + frame.entities.len() * 32u64 + frame.removed.len() * 6u64
+        .GhostSync { ghosts, .. } => 24u64 + ghosts.len() * 40u64
+        _ => 96u64
+    }
+    let out = Vec.with_capacity<u8>(MESH_FRAME_HEADER + est)
+    out.push(80u8) // 'P'
+    out.push(77u8) // 'M'
+    out.push(MESH_PROTOCOL_BINARY_VERSION)
+    // Reserve 4-byte LE payload length placeholder at offsets 3..7
+    out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8)
+
+    match msg {
+        .Hello { sender, shard, token, protocol_version } => {
+            out.push(MESH_MSG_HELLO)
+            out.push(protocol_version)
+            match shard {
+                .Some(s) => { out.push(1u8); push_u16_le(mut out, s) }
+                .None => { out.push(0u8); push_u16_le(mut out, 0u16) }
+            }
+            push_u16_len_str(mut out, sender)
+            push_u16_len_str(mut out, token)
+        }
+        .Welcome { topology_version, cell_size, shard_count } => {
+            out.push(MESH_MSG_WELCOME)
+            push_u64_le(mut out, topology_version)
+            push_f32_le(mut out, cell_size)
+            push_u32_le(mut out, shard_count.to_u32())
+        }
+        .Slab { frame } => {
+            out.push(MESH_MSG_SLAB_FRAME)
+            push_u16_le(mut out, frame.shard)
+            push_u32_le(mut out, frame.tick)
+            push_u64_le(mut out, frame.topology_version)
+            push_u32_le(mut out, frame.entities.len().to_u32())
+            push_u32_le(mut out, frame.removed.len().to_u32())
+            write_mesh_digest_compact(mut out, frame.digest)
+            for i in 0u64..frame.entities.len() {
+                let e = frame.entities[i]
+                let non_unit_scale = e.scale[0u64] != 1000i32 || e.scale[1u64] != 1000i32 || e.scale[2u64] != 1000i32
+                let has_vel = e.vel[0u64] != 0i32 || e.vel[1u64] != 0i32 || e.vel[2u64] != 0i32
+                let has_slab = !e.component_slab.is_empty()
+                let has_name = !e.id.is_empty()
+                let same_shard = e.global_id.origin_shard == frame.shard && e.owner_shard == frame.shard
+                let ep_one = e.authority_epoch == 1u32
+                let ef: u8 = (if e.authoritative { MESH_ENT_AUTHORITATIVE } else { 0u8 })
+                    | (if e.visible { MESH_ENT_VISIBLE } else { 0u8 })
+                    | (if non_unit_scale { MESH_ENT_HAS_SCALE } else { 0u8 })
+                    | (if has_vel { MESH_ENT_HAS_VEL } else { 0u8 })
+                    | (if has_slab { MESH_ENT_HAS_SLAB } else { 0u8 })
+                    | (if has_name { MESH_ENT_HAS_NAME } else { 0u8 })
+                    | (if same_shard { MESH_ENT_SAME_ORIGIN_OWNER } else { 0u8 })
+                    | (if ep_one { MESH_ENT_EPOCH_ONE } else { 0u8 })
+                out.push(ef)
+                push_u32_le(mut out, e.global_id.local_id)
+                if !same_shard {
+                    push_u16_le(mut out, e.global_id.origin_shard)
+                    push_u16_le(mut out, e.owner_shard)
+                }
+                if !ep_one {
+                    push_u32_le(mut out, e.authority_epoch)
+                }
+                push_i32_le(mut out, e.pos[0u64])
+                push_i32_le(mut out, e.pos[1u64])
+                push_i32_le(mut out, e.pos[2u64])
+                push_u32_le(mut out, e.rot)
+                if non_unit_scale {
+                    push_i32_le(mut out, e.scale[0u64])
+                    push_i32_le(mut out, e.scale[1u64])
+                    push_i32_le(mut out, e.scale[2u64])
+                }
+                if has_vel {
+                    push_i32_le(mut out, e.vel[0u64])
+                    push_i32_le(mut out, e.vel[1u64])
+                    push_i32_le(mut out, e.vel[2u64])
+                }
+                if has_name {
+                    let nb: [u8] = e.id
+                    let nl = if nb.len() > 255u64 { 255u64 } else { nb.len() }
+                    out.push(nl.to_u8())
+                    push_bytes(mut out, nb[0u64..nl])
+                }
+                if has_slab {
+                    push_u32_le(mut out, e.component_slab.len().to_u32())
+                    push_bytes(mut out, e.component_slab.view_of())
+                }
+            }
+            for ri in 0u64..frame.removed.len() {
+                push_u16_le(mut out, frame.removed[ri].origin_shard)
+                push_u32_le(mut out, frame.removed[ri].local_id)
+            }
+        }
+        .GhostSync { shard, tick, ghosts } => {
+            out.push(MESH_MSG_GHOST_SYNC)
+            push_u16_le(mut out, shard)
+            push_u32_le(mut out, tick)
+            push_u32_le(mut out, ghosts.len().to_u32())
+            for i in 0u64..ghosts.len() {
+                let g = ghosts[i]
+                let non_unit_scale = g.scale[0u64] != 1000i32 || g.scale[1u64] != 1000i32 || g.scale[2u64] != 1000i32
+                let has_vel = g.vel_mm[0u64] != 0i32 || g.vel_mm[1u64] != 0i32 || g.vel_mm[2u64] != 0i32
+                let has_slab = !g.component_slab.is_empty()
+                let has_name = !g.id.is_empty()
+                let same_origin = g.global_id.origin_shard == shard
+                let gf: u8 = (if g.visible { MESH_ENT_VISIBLE } else { 0u8 })
+                    | (if non_unit_scale { MESH_ENT_HAS_SCALE } else { 0u8 })
+                    | (if has_vel { MESH_ENT_HAS_VEL } else { 0u8 })
+                    | (if has_slab { MESH_ENT_HAS_SLAB } else { 0u8 })
+                    | (if has_name { MESH_ENT_HAS_NAME } else { 0u8 })
+                    | (if same_origin { MESH_ENT_SAME_ORIGIN_OWNER } else { 0u8 })
+                out.push(gf)
+                push_u32_le(mut out, g.global_id.local_id)
+                if !same_origin { push_u16_le(mut out, g.global_id.origin_shard) }
+                push_i32_le(mut out, g.pos_mm[0u64])
+                push_i32_le(mut out, g.pos_mm[1u64])
+                push_i32_le(mut out, g.pos_mm[2u64])
+                push_u32_le(mut out, g.rot)
+                if non_unit_scale {
+                    push_i32_le(mut out, g.scale[0u64])
+                    push_i32_le(mut out, g.scale[1u64])
+                    push_i32_le(mut out, g.scale[2u64])
+                }
+                if has_vel {
+                    push_i32_le(mut out, g.vel_mm[0u64])
+                    push_i32_le(mut out, g.vel_mm[1u64])
+                    push_i32_le(mut out, g.vel_mm[2u64])
+                }
+                if has_name {
+                    let nb: [u8] = g.id
+                    let nl = if nb.len() > 255u64 { 255u64 } else { nb.len() }
+                    out.push(nl.to_u8())
+                    push_bytes(mut out, nb[0u64..nl])
+                }
+                if has_slab {
+                    push_u32_le(mut out, g.component_slab.len().to_u32())
+                    push_bytes(mut out, g.component_slab.view_of())
+                }
+            }
+        }
+        .HandoffOffer {
+            handoff_id, from_shard, to_shard, tick, root_global_id, root_id,
+            authority_epoch, owner_seat, pos_mm, rot, vel_mm, buffered_seq, component_slab,
+        } => {
+            out.push(MESH_MSG_HANDOFF_OFFER)
+            push_u64_le(mut out, handoff_id)
+            push_u16_le(mut out, from_shard)
+            push_u16_le(mut out, to_shard)
+            push_u32_le(mut out, tick)
+            push_u16_le(mut out, root_global_id.origin_shard)
+            push_u32_le(mut out, root_global_id.local_id)
+            push_u32_le(mut out, authority_epoch)
+            push_u16_le(mut out, packed_seat(owner_seat))
+            push_i32_le(mut out, pos_mm[0u64])
+            push_i32_le(mut out, pos_mm[1u64])
+            push_i32_le(mut out, pos_mm[2u64])
+            push_u32_le(mut out, rot)
+            push_i32_le(mut out, vel_mm[0u64])
+            push_i32_le(mut out, vel_mm[1u64])
+            push_i32_le(mut out, vel_mm[2u64])
+            push_u32_le(mut out, buffered_seq)
+            push_u16_len_str(mut out, root_id)
+            push_u32_le(mut out, component_slab.len().to_u32())
+            push_bytes(mut out, component_slab.view_of())
+        }
+        .HandoffAck { handoff_id, root_global_id, new_owner, new_epoch, accepted_tick, seat } => {
+            out.push(MESH_MSG_HANDOFF_ACK)
+            push_u64_le(mut out, handoff_id)
+            push_u16_le(mut out, root_global_id.origin_shard)
+            push_u32_le(mut out, root_global_id.local_id)
+            push_u16_le(mut out, new_owner)
+            push_u32_le(mut out, new_epoch)
+            push_u32_le(mut out, accepted_tick)
+            push_u16_le(mut out, packed_seat(seat))
+        }
+        .Health { health } => {
+            out.push(MESH_MSG_SHARD_HEALTH)
+            push_u16_le(mut out, health.shard)
+            push_u32_le(mut out, health.tick)
+            push_u32_le(mut out, health.seats.to_u32())
+            push_u32_le(mut out, health.owned_entities.to_u32())
+            push_u32_le(mut out, health.ghost_entities.to_u32())
+            push_f32_le(mut out, health.tick_ms_p95)
+        }
+        .Intent { origin_shard, intent_id, target_shard, target_entity, source_tick, kind, payload } => {
+            out.push(MESH_MSG_CROSS_SHARD_INTENT)
+            push_u16_le(mut out, origin_shard)
+            push_u64_le(mut out, intent_id)
+            push_u16_le(mut out, target_shard)
+            push_u16_le(mut out, target_entity.origin_shard)
+            push_u32_le(mut out, target_entity.local_id)
+            push_u32_le(mut out, source_tick)
+            push_u16_len_str(mut out, kind)
+            push_u32_le(mut out, payload.len().to_u32())
+            push_bytes(mut out, payload.view_of())
+        }
+        .Rebalance { plan } => {
+            out.push(MESH_MSG_REBALANCE_PLAN)
+            match plan {
+                .Split { from_shard, new_shard, keep_bounds, transfer_bounds, new_topology_version } => {
+                    out.push(1u8)
+                    push_u16_le(mut out, from_shard)
+                    push_u16_le(mut out, new_shard)
+                    for a in 0u64..3u64 { push_i32_le(mut out, keep_bounds.min[a]) }
+                    for a in 0u64..3u64 { push_i32_le(mut out, keep_bounds.max[a]) }
+                    for a in 0u64..3u64 { push_i32_le(mut out, transfer_bounds.min[a]) }
+                    for a in 0u64..3u64 { push_i32_le(mut out, transfer_bounds.max[a]) }
+                    push_u64_le(mut out, new_topology_version)
+                }
+                .Merge { absorbed_shard, into_shard, merged_bounds, new_topology_version } => {
+                    out.push(2u8)
+                    push_u16_le(mut out, absorbed_shard)
+                    push_u16_le(mut out, into_shard)
+                    for a in 0u64..3u64 { push_i32_le(mut out, merged_bounds.min[a]) }
+                    for a in 0u64..3u64 { push_i32_le(mut out, merged_bounds.max[a]) }
+                    push_u64_le(mut out, new_topology_version)
+                }
+            }
+        }
+    }
+
+    let payload_len = out.len() - MESH_FRAME_HEADER
+    if payload_len > MAX_MESH_FRAME_BYTES {
+        fail net_err("PMv2 mesh frame exceeds 64 MiB limit")
+    }
+    let plen = payload_len.to_u32()
+    out[3u64] = (plen & 0xFFu32).to_u8()
+    out[4u64] = ((plen >> 8u32) & 0xFFu32).to_u8()
+    out[5u64] = ((plen >> 16u32) & 0xFFu32).to_u8()
+    out[6u64] = ((plen >> 24u32) & 0xFFu32).to_u8()
+    out
+}
+
+/// Reads a JSON mesh message. Whoever takes one reads it here, so that all of them read the same.
+pub fn read_mesh_json(text: str) -> MeshMessage fails { NetworkError } {
+    let val = std.json.Value.parse(text) catch { _ => fail net_err("malformed PMv1 JSON payload") }
+    let ty = json_str_field(val, "type").unwrap_or("")
+    if ty == "hello" {
+        let sender = json_str_field(val, "sender").unwrap_or("")
+        let shard: Option<u16> = match json_u32_field(val, "shard") { .Some(s) => .Some(s.to_u16()), .None => .None }
+        let token = json_str_field(val, "token").unwrap_or("")
+        let pver = json_u32_field(val, "protocolVersion").unwrap_or(1u32).to_u8()
+        return .Hello { sender: move sender, shard, token: move token, protocol_version: pver }
+    }
+    if ty == "welcome" {
+        let mut_ver: u64 = 1u64
+        let mut_cs: f32 = 64.0f32
+        let mut_sc: u64 = 1u64
+        if val is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if keys[i] == "topology" {
+                    let tv = values[i]
+                    mut_ver = json_u32_field(tv, "version").unwrap_or(1u32).to_u64()
+                    mut_sc = json_u32_field(tv, "shardCount").unwrap_or(1u32).to_u64()
+                    if tv.get_view("cellSize") is .Some(cs) {
+                        mut_cs = (cs.as_f64() ?? 64.0).to_f32()
+                    }
+                }
+            }
+        }
+        return .Welcome { topology_version: mut_ver, cell_size: mut_cs, shard_count: mut_sc }
+    }
+    if ty == "slabFrame" {
+        let frame = parse_mesh_slab_frame(val)?
+        return .Slab { frame: move frame }
+    }
+    if ty == "handoffOffer" {
+        let hid = json_u32_field(val, "handoffId").unwrap_or(0u32).to_u64()
+        let fs = json_u32_field(val, "fromShard").unwrap_or(0u32).to_u16()
+        let ts = json_u32_field(val, "toShard").unwrap_or(0u32).to_u16()
+        let tick = json_u32_field(val, "tick").unwrap_or(0u32)
+        let os = json_u32_field(val, "rootOriginShard").unwrap_or(0u32).to_u16()
+        let lid = json_u32_field(val, "rootLocalId").unwrap_or(0u32)
+        let rid = json_str_field(val, "rootId").unwrap_or("")
+        let ep = json_u32_field(val, "authorityEpoch").unwrap_or(1u32)
+        let seat = mesh_seat(val, "ownerSeat")?
+        let bseq = json_u32_field(val, "bufferedSeq").unwrap_or(0u32)
+        let pos_f: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        if val.get_view("pos") is .Some(.List { items }) && items.len() == 3u64 {
+            for a in 0u64..3u64 { pos_f[a] = (items[a].as_f64() ?? 0.0).to_f32() }
+        }
+        return .HandoffOffer {
+            handoff_id: hid, from_shard: fs, to_shard: ts, tick
+            root_global_id: GlobalNetId { origin_shard: os, local_id: lid }
+            root_id: move rid, authority_epoch: ep, owner_seat: seat
+            pos_mm: quantize_pos(pos_f), rot: pack_quat_smallest_three([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            vel_mm: [0i32, 0i32, 0i32], buffered_seq: bseq, component_slab: Vec.new<u8>()
+        }
+    }
+    if ty == "handoffAck" {
+        let hid = json_u32_field(val, "handoffId").unwrap_or(0u32).to_u64()
+        let os = json_u32_field(val, "rootOriginShard").unwrap_or(0u32).to_u16()
+        let lid = json_u32_field(val, "rootLocalId").unwrap_or(0u32)
+        let own = json_u32_field(val, "newOwner").unwrap_or(0u32).to_u16()
+        let ep = json_u32_field(val, "newEpoch").unwrap_or(1u32)
+        let atick = json_u32_field(val, "acceptedTick").unwrap_or(0u32)
+        let seat = mesh_seat(val, "seat")?
+        return .HandoffAck {
+            handoff_id: hid, root_global_id: GlobalNetId { origin_shard: os, local_id: lid }
+            new_owner: own, new_epoch: ep, accepted_tick: atick, seat
+        }
+    }
+    fail net_err("unsupported PMv1 JSON mesh message type: ${ty}")
+}
+
+/// Decodes one complete `"PM\x02"` binary mesh frame (OR transparently falls back to `"PM\x01"` JSON)
+/// from the front of `buf`, returning `Some((MeshMessage, consumed_bytes))` or `None` if incomplete.
+pub fn decode_mesh_binary_frame(buf: [u8]) -> Option<(MeshMessage, u64)> fails { NetworkError } {
+    if buf.len() < MESH_FRAME_HEADER { return .None }
+    if buf[0u64] != 80u8 || buf[1u64] != 77u8 {
+        fail net_err("invalid mesh frame magic (expected PM)")
+    }
+    let ver = buf[2u64]
+    let len = u32_from_le_bytes_at(buf, 3u64).to_u64()
+    if len > MAX_MESH_FRAME_BYTES {
+        fail net_err("mesh frame payload exceeds 64 MiB limit")
+    }
+    let total = MESH_FRAME_HEADER + len
+    if buf.len() < total { return .None }
+
+    if ver == MESH_PROTOCOL_VERSION {
+        let text = utf8_from_slice(buf[MESH_FRAME_HEADER..total])?
+        let msg = read_mesh_json(text)?
+        return .Some((move msg, total))
+    }
+    if ver != MESH_PROTOCOL_BINARY_VERSION {
+        fail net_err("unsupported mesh protocol version")
+    }
+    if len == 0u64 { fail net_err("empty PMv2 mesh frame payload") }
+
+    let payload = buf[MESH_FRAME_HEADER..total]
+    let tag = payload[0u64]
+    let pos: u64 = 1u64
+
+    if tag == MESH_MSG_HELLO {
+        if pos + 4u64 > payload.len() { fail net_err("truncated PMv2 Hello") }
+        let protocol_version = payload[pos]; pos += 1u64
+        let has_shard = payload[pos] != 0u8; pos += 1u64
+        let shard_v = read_u16_le(payload, mut pos)?
+        let sender = read_u16_len_str(payload, mut pos, 256u64)?
+        let token = read_u16_len_str(payload, mut pos, 512u64)?
+        let shard: Option<u16> = if has_shard { .Some(shard_v) } else { .None }
+        return .Some((.Hello { sender: move sender, shard, token: move token, protocol_version }, total))
+    }
+    if tag == MESH_MSG_WELCOME {
+        let topology_version = read_u64_le(payload, mut pos)?
+        let cell_size = read_f32_le(payload, mut pos)?
+        let shard_count = read_u32_le(payload, mut pos)?.to_u64()
+        return .Some((.Welcome { topology_version, cell_size, shard_count }, total))
+    }
+    if tag == MESH_MSG_SLAB_FRAME {
+        let shard = read_u16_le(payload, mut pos)?
+        let tick = read_u32_le(payload, mut pos)?
+        let topology_version = read_u64_le(payload, mut pos)?
+        let ent_count = read_u32_le(payload, mut pos)?.to_u64()
+        let rem_count = read_u32_le(payload, mut pos)?.to_u64()
+        if ent_count > 1_000_000u64 || rem_count > 1_000_000u64 {
+            fail net_err("PMv2 SlabFrame count exceeds safety cap")
+        }
+        let digest = read_mesh_digest_compact(payload, mut pos)?
+        let entities = Vec.with_capacity<MeshEntity>(u64_min(ent_count, (payload.len() - pos) / 16u64 + 1u64))
+        for _ in 0u64..ent_count {
+            if pos >= payload.len() { fail net_err("truncated PMv2 entity flags") }
+            let ef = payload[pos]; pos += 1u64
+            let local_id = read_u32_le(payload, mut pos)?
+            let origin_shard: u16 = shard
+            let owner_shard: u16 = shard
+            if (ef & MESH_ENT_SAME_ORIGIN_OWNER) == 0u8 {
+                origin_shard = read_u16_le(payload, mut pos)?
+                owner_shard = read_u16_le(payload, mut pos)?
+            }
+            let authority_epoch: u32 = if (ef & MESH_ENT_EPOCH_ONE) != 0u8 {
+                1u32
+            } else {
+                read_u32_le(payload, mut pos)?
+            }
+            let px = read_i32_le(payload, mut pos)?
+            let py = read_i32_le(payload, mut pos)?
+            let pz = read_i32_le(payload, mut pos)?
+            let rot = read_u32_le(payload, mut pos)?
+            let scale: [i32; 3] = if (ef & MESH_ENT_HAS_SCALE) != 0u8 {
+                [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+            } else {
+                [1000i32, 1000i32, 1000i32]
+            }
+            let vel: [i32; 3] = if (ef & MESH_ENT_HAS_VEL) != 0u8 {
+                [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+            } else {
+                [0i32, 0i32, 0i32]
+            }
+            let id: str = if (ef & MESH_ENT_HAS_NAME) != 0u8 {
+                if pos >= payload.len() { fail net_err("truncated PMv2 entity name len") }
+                let nl = payload[pos].to_u64(); pos += 1u64
+                if pos + nl > payload.len() { fail net_err("truncated PMv2 entity name") }
+                let nm = utf8_from_slice(payload[pos..(pos + nl)])?
+                pos += nl
+                move nm
+            } else {
+                ""
+            }
+            let component_slab = if (ef & MESH_ENT_HAS_SLAB) != 0u8 {
+                let slen = read_u32_le(payload, mut pos)?.to_u64()
+                if slen > MAX_MESH_FRAME_BYTES || payload.len() - pos < slen {
+                    fail net_err("truncated PMv2 entity component slab")
+                }
+                let sbuf = Vec.with_capacity<u8>(slen)
+                push_bytes(mut sbuf, payload[pos..(pos + slen)])
+                pos += slen
+                move sbuf
+            } else {
+                Vec.new<u8>()
+            }
+            entities.push(MeshEntity {
+                global_id: GlobalNetId { origin_shard, local_id }
+                id: move id
+                owner_shard
+                authority_epoch
+                authoritative: (ef & MESH_ENT_AUTHORITATIVE) != 0u8
+                pos: [px, py, pz]
+                rot
+                scale
+                visible: (ef & MESH_ENT_VISIBLE) != 0u8
+                state_hash: authority_epoch.to_u64()
+                last_changed_tick: tick
+                vel
+                component_slab: move component_slab
+            })
+        }
+        let removed = Vec.with_capacity<GlobalNetId>(u64_min(rem_count, (payload.len() - pos) / 6u64 + 1u64))
+        for _ in 0u64..rem_count {
+            let os = read_u16_le(payload, mut pos)?
+            let lid = read_u32_le(payload, mut pos)?
+            removed.push(GlobalNetId { origin_shard: os, local_id: lid })
+        }
+        return .Some((.Slab {
+            frame: SlabFrame {
+                shard, tick, topology_version, digest: move digest
+                entities: move entities, removed: move removed
+            }
+        }, total))
+    }
+    if tag == MESH_MSG_GHOST_SYNC {
+        let shard = read_u16_le(payload, mut pos)?
+        let tick = read_u32_le(payload, mut pos)?
+        let count = read_u32_le(payload, mut pos)?.to_u64()
+        if count > 1_000_000u64 { fail net_err("PMv2 GhostSync count exceeds safety cap") }
+        let ghosts = Vec.with_capacity<BinaryGhostRecord>(u64_min(count, (payload.len() - pos) / 16u64 + 1u64))
+        for _ in 0u64..count {
+            if pos >= payload.len() { fail net_err("truncated PMv2 ghost flags") }
+            let gf = payload[pos]; pos += 1u64
+            let local_id = read_u32_le(payload, mut pos)?
+            let origin_shard: u16 = if (gf & MESH_ENT_SAME_ORIGIN_OWNER) != 0u8 {
+                shard
+            } else {
+                read_u16_le(payload, mut pos)?
+            }
+            let pos_mm: [i32; 3] = [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+            let rot = read_u32_le(payload, mut pos)?
+            let scale: [i32; 3] = if (gf & MESH_ENT_HAS_SCALE) != 0u8 {
+                [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+            } else {
+                [1000i32, 1000i32, 1000i32]
+            }
+            let vel_mm: [i32; 3] = if (gf & MESH_ENT_HAS_VEL) != 0u8 {
+                [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+            } else {
+                [0i32, 0i32, 0i32]
+            }
+            let id: str = if (gf & MESH_ENT_HAS_NAME) != 0u8 {
+                if pos >= payload.len() { fail net_err("truncated PMv2 ghost name len") }
+                let nl = payload[pos].to_u64(); pos += 1u64
+                if pos + nl > payload.len() { fail net_err("truncated PMv2 ghost name") }
+                let nm = utf8_from_slice(payload[pos..(pos + nl)])?
+                pos += nl
+                move nm
+            } else {
+                ""
+            }
+            let component_slab = if (gf & MESH_ENT_HAS_SLAB) != 0u8 {
+                let slen = read_u32_le(payload, mut pos)?.to_u64()
+                if slen > MAX_MESH_FRAME_BYTES || payload.len() - pos < slen {
+                    fail net_err("truncated PMv2 ghost component slab")
+                }
+                let sbuf = Vec.with_capacity<u8>(slen)
+                push_bytes(mut sbuf, payload[pos..(pos + slen)])
+                pos += slen
+                move sbuf
+            } else {
+                Vec.new<u8>()
+            }
+            ghosts.push(BinaryGhostRecord {
+                global_id: GlobalNetId { origin_shard, local_id }
+                id: move id, pos_mm, rot, vel_mm, scale
+                visible: (gf & MESH_ENT_VISIBLE) != 0u8
+                component_slab: move component_slab
+            })
+        }
+        return .Some((.GhostSync { shard, tick, ghosts: move ghosts }, total))
+    }
+    if tag == MESH_MSG_HANDOFF_OFFER {
+        let handoff_id = read_u64_le(payload, mut pos)?
+        let from_shard = read_u16_le(payload, mut pos)?
+        let to_shard = read_u16_le(payload, mut pos)?
+        let tick = read_u32_le(payload, mut pos)?
+        let origin_shard = read_u16_le(payload, mut pos)?
+        let local_id = read_u32_le(payload, mut pos)?
+        let authority_epoch = read_u32_le(payload, mut pos)?
+        let owner_seat = unpacked_seat(read_u16_le(payload, mut pos)?)?
+        let pos_mm: [i32; 3] = [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+        let rot = read_u32_le(payload, mut pos)?
+        let vel_mm: [i32; 3] = [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+        let buffered_seq = read_u32_le(payload, mut pos)?
+        let root_id = read_u16_len_str(payload, mut pos, 256u64)?
+        let slen = read_u32_le(payload, mut pos)?.to_u64()
+        if slen > MAX_MESH_FRAME_BYTES || payload.len() - pos < slen {
+            fail net_err("truncated PMv2 HandoffOffer component slab")
+        }
+        let component_slab = Vec.with_capacity<u8>(slen)
+        if slen > 0u64 { push_bytes(mut component_slab, payload[pos..(pos + slen)]) }
+        return .Some((.HandoffOffer {
+            handoff_id, from_shard, to_shard, tick
+            root_global_id: GlobalNetId { origin_shard, local_id }
+            root_id: move root_id, authority_epoch, owner_seat
+            pos_mm, rot, vel_mm, buffered_seq, component_slab: move component_slab
+        }, total))
+    }
+    if tag == MESH_MSG_HANDOFF_ACK {
+        let handoff_id = read_u64_le(payload, mut pos)?
+        let origin_shard = read_u16_le(payload, mut pos)?
+        let local_id = read_u32_le(payload, mut pos)?
+        let new_owner = read_u16_le(payload, mut pos)?
+        let new_epoch = read_u32_le(payload, mut pos)?
+        let accepted_tick = read_u32_le(payload, mut pos)?
+        let seat = unpacked_seat(read_u16_le(payload, mut pos)?)?
+        return .Some((.HandoffAck {
+            handoff_id, root_global_id: GlobalNetId { origin_shard, local_id }
+            new_owner, new_epoch, accepted_tick, seat
+        }, total))
+    }
+    if tag == MESH_MSG_SHARD_HEALTH {
+        let shard = read_u16_le(payload, mut pos)?
+        let tick = read_u32_le(payload, mut pos)?
+        let seats = read_u32_le(payload, mut pos)?.to_u64()
+        let owned_entities = read_u32_le(payload, mut pos)?.to_u64()
+        let ghost_entities = read_u32_le(payload, mut pos)?.to_u64()
+        let tick_ms_p95 = read_f32_le(payload, mut pos)?
+        return .Some((.Health {
+            health: ShardHealth { shard, tick, seats, owned_entities, ghost_entities, tick_ms_p95 }
+        }, total))
+    }
+    if tag == MESH_MSG_CROSS_SHARD_INTENT {
+        let origin_shard = read_u16_le(payload, mut pos)?
+        let intent_id = read_u64_le(payload, mut pos)?
+        let target_shard = read_u16_le(payload, mut pos)?
+        let to_s = read_u16_le(payload, mut pos)?
+        let tlid = read_u32_le(payload, mut pos)?
+        let source_tick = read_u32_le(payload, mut pos)?
+        let kind = read_u16_len_str(payload, mut pos, 256u64)?
+        let plen = read_u32_le(payload, mut pos)?.to_u64()
+        if plen > MAX_MESH_FRAME_BYTES || payload.len() - pos < plen {
+            fail net_err("truncated PMv2 CrossShardIntent payload")
+        }
+        let pbuf = Vec.with_capacity<u8>(plen)
+        if plen > 0u64 { push_bytes(mut pbuf, payload[pos..(pos + plen)]) }
+        return .Some((.Intent {
+            origin_shard, intent_id, target_shard
+            target_entity: GlobalNetId { origin_shard: to_s, local_id: tlid }
+            source_tick, kind: move kind, payload: move pbuf
+        }, total))
+    }
+    if tag == MESH_MSG_REBALANCE_PLAN {
+        if pos >= payload.len() { fail net_err("truncated PMv2 RebalancePlan") }
+        let kind = payload[pos]; pos += 1u64
+        let sa = read_u16_le(payload, mut pos)?
+        let sb = read_u16_le(payload, mut pos)?
+        let amin: [i32; 3] = [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+        let amax: [i32; 3] = [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+        if kind == 1u8 {
+            let bmin: [i32; 3] = [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+            let bmax: [i32; 3] = [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
+            let ver = read_u64_le(payload, mut pos)?
+            return .Some((.Rebalance {
+                plan: .Split {
+                    from_shard: sa, new_shard: sb
+                    keep_bounds: CellBounds { min: amin, max: amax }
+                    transfer_bounds: CellBounds { min: bmin, max: bmax }
+                    new_topology_version: ver
+                }
+            }, total))
+        }
+        if kind == 2u8 {
+            let ver = read_u64_le(payload, mut pos)?
+            return .Some((.Rebalance {
+                plan: .Merge {
+                    absorbed_shard: sa, into_shard: sb
+                    merged_bounds: CellBounds { min: amin, max: amax }
+                    new_topology_version: ver
+                }
+            }, total))
+        }
+        fail net_err("unknown PMv2 RebalancePlan kind")
+    }
+    fail net_err("unknown PMv2 mesh message tag")
+}

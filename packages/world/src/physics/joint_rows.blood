@@ -1,0 +1,588 @@
+/// The frames, axes and rows of a joint.
+namespace world
+
+pub const MAX_LINEAR_BIAS: f64 = 10.0
+pub const MAX_ANGULAR_BIAS: f64 = 20.0
+priv const SETTLED_ARM: f64 = 0.2
+priv const PASSES_BEFORE_TREES: u64 = 4u64
+priv const JOINTS_PER_LOOP: u64 = 4u64
+priv const LEAST_SOFTNESS: f64 = 1.0e-9
+priv const TREE_STEPS: u64 = 4u64
+
+// ---------------------------------------------------------------------------
+// Joint Coordinate Frames (`joints.rs`)
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn rest_arc(axis_a: [f32; 3], axis_b: [f32; 3]) -> pe_math.DQuat {
+    dquat_from_rotation_arc(vec3_d(axis_b).normalize(), vec3_d(axis_a).normalize())
+}
+
+@derive(Copy, Eq, Show)
+pub struct JointFrames {
+    pub aa: pe_math.DVec3
+    pub ab: pe_math.DVec3
+    pub pa: pe_math.DVec3
+    pub pb: pe_math.DVec3
+}
+
+@deterministic
+pub fn JointFrames.new(qa: pe_math.DQuat, qb: pe_math.DQuat, axis_a: [f32; 3], axis_b: [f32; 3]) -> JointFrames {
+    let local = vec3_d(axis_a).normalize()
+    let reference = any_orthonormal_vector(local)
+    JointFrames {
+        aa: qa.mul_vec3(local)
+        ab: qb.mul_vec3(vec3_d(axis_b)).normalize()
+        pa: qa.mul_vec3(reference)
+        pb: qb.mul_vec3(rest_arc(axis_a, axis_b).conjugate().mul_vec3(reference))
+    }
+}
+
+@deterministic
+pub fn JointFrames.hinge(f: JointFrames) -> f64 {
+    angle_cos_sin(f.pb.dot(f.pa), f.pb.cross(f.pa).dot(f.aa))
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConeAngles {
+    pub swing: f64
+    pub swing_axis: Option<pe_math.DVec3>
+    pub twist: f64
+    pub twist_axis: pe_math.DVec3
+}
+
+@deterministic
+pub fn JointFrames.cone(f: JointFrames) -> ConeAngles {
+    let cross = f.ab.cross(f.aa)
+    let sin_v = cross.length()
+    let cos_v = f.aa.dot(f.ab)
+    let carried = dquat_from_rotation_arc(f.ab, f.aa).mul_vec3(f.pb)
+    let swing_axis: Option<pe_math.DVec3> = if sin_v > 1.0e-9 {
+        .Some(pe_math.DVec3 { x: cross.x / sin_v, y: cross.y / sin_v, z: cross.z / sin_v })
+    } else {
+        .None
+    }
+    let denom = pe_math.f64_max(1.0 + cos_v, 0.1)
+    let sum = f.aa.add(f.ab)
+    ConeAngles {
+        swing: angle_cos_sin(cos_v, sin_v)
+        swing_axis: swing_axis
+        twist: angle_cos_sin(carried.dot(f.pa), carried.cross(f.pa).dot(f.aa))
+        twist_axis: pe_math.DVec3 { x: sum.x / denom, y: sum.y / denom, z: sum.z / denom }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Joint Passes, Rows, State & Solver (`joint_solver.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct JointPasses {
+    pub bias: u64
+    pub relax: u64
+    pub settled: f64
+}
+
+@deterministic
+pub fn JointPasses.new(iterations: u8) -> JointPasses {
+    let it = iterations.to_u64()
+    JointPasses { bias: 4u64 * it, relax: 3u64 * it, settled: 1.0e-4 }
+}
+
+@deterministic
+@inline
+pub fn JointPasses.is_settled(jp: JointPasses, change: f64) -> bool {
+    change <= jp.settled * jp.settled
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowKind {
+    Rigid
+    Limit
+    Motor
+    Spring
+}
+
+@derive(Copy, Eq, Show)
+pub struct JointState {
+    pub pair: LocalPair
+    pub joint_index: u32
+    pub push: pe_math.DVec3
+    pub twist: pe_math.DVec3
+    pub motor_used: f64
+    pub peak_push: f64
+    pub peak_twist: f64
+    pub active: bool
+}
+
+@deterministic
+pub fn JointState.from_impulses(pair: LocalPair, joint_index: u32, push: pe_math.DVec3, twist: pe_math.DVec3) -> JointState {
+    JointState {
+        pair, joint_index, push, twist,
+        motor_used: 0.0, peak_push: 0.0, peak_twist: 0.0, active: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct JointAxis {
+    pub n: pe_math.DVec3
+    pub ra: pe_math.DVec3
+    pub rb: pe_math.DVec3
+    pub ia: pe_math.DVec3
+    pub ib: pe_math.DVec3
+    pub inv_mass: f64
+    pub eff_mass: f64
+}
+
+@deterministic
+pub fn JointAxis.new(a: SolverBody, b: SolverBody, n: pe_math.DVec3, ra: pe_math.DVec3, rb: pe_math.DVec3) -> JointAxis {
+    let ma = if a.dynamic { a.mass_inv } else { 0.0 }
+    let mb = if b.dynamic { b.mass_inv } else { 0.0 }
+    let ia = if a.dynamic { a.inv_inertia.mul_vec3(ra) } else { pe_math.DVec3.zero() }
+    let ib = if b.dynamic { b.inv_inertia.mul_vec3(rb) } else { pe_math.DVec3.zero() }
+    let inv_mass = (ma + mb) * n.length_squared() + ra.dot(ia) + rb.dot(ib)
+    let eff_mass = if inv_mass >= 1.0e-14 { 1.0 / inv_mass } else { 0.0 }
+    JointAxis { n, ra, rb, ia, ib, inv_mass, eff_mass }
+}
+
+/// A rotor turning about a principal axis has no gyroscopic coupling to
+/// the two locked directions. Ignore roundoff in the normalized axis.
+@deterministic
+@inline
+priv fn skew_hinge_axis(body: SolverBody, axis: pe_math.DVec3) -> bool {
+    if !body.dynamic { return false }
+    let response = body.inv_inertia.mul_vec3(axis)
+    response.cross(axis).length_squared() > 1.0e-14 * response.length_squared()
+}
+
+@deterministic
+@inline
+pub fn JointAxis.linear(a: SolverBody, b: SolverBody, u: pe_math.DVec3, v: pe_math.DVec3, n: pe_math.DVec3) -> JointAxis {
+    JointAxis.new(a, b, n, u.cross(n), v.cross(n))
+}
+
+@deterministic
+@inline
+pub fn JointAxis.angular(a: SolverBody, b: SolverBody, n: pe_math.DVec3) -> JointAxis {
+    JointAxis.new(a, b, pe_math.DVec3.zero(), n, n)
+}
+
+@deterministic
+@inline(always)
+pub fn JointAxis.is_angular(ax: JointAxis) -> bool {
+    dvec3_is_zero(ax.n)
+}
+
+@deterministic
+@inline(always)
+pub fn JointAxis.speed(ax: JointAxis, a: SolverBody, b: SolverBody) -> f64 {
+    ax.n.dot(a.v.sub(b.v)) + ax.ra.dot(a.w) - ax.rb.dot(b.w)
+}
+
+@deterministic
+@inline(always)
+pub fn JointAxis.speed_vel(ax: JointAxis, va: SolverVel, vb: SolverVel) -> f64 {
+    ax.n.dot(va.v.sub(vb.v)) + ax.ra.dot(va.w) - ax.rb.dot(vb.w)
+}
+
+@deterministic
+@inline(always)
+pub fn JointAxis.apply(ax: JointAxis, mut a: SolverBody, mut b: SolverBody, j: f64) {
+    if std.f64.abs(j) < 1.0e-14 { return }
+    a.apply_axis_impulse(ax.n, ax.ia, j, 1.0)
+    b.apply_axis_impulse(ax.n, ax.ib, j, -1.0)
+}
+
+@deterministic
+@inline(always)
+pub fn JointAxis.apply_vel(ax: JointAxis, mut va: SolverVel, mut vb: SolverVel, j: f64) {
+    if std.f64.abs(j) < 1.0e-14 { return }
+    va.apply_axis_impulse(ax.n, ax.ia, j, 1.0)
+    vb.apply_axis_impulse(ax.n, ax.ib, j, -1.0)
+}
+
+@derive(Copy, Eq, Show)
+pub struct JointRow {
+    pub pair: LocalPair
+    pub joint_index: u32
+    pub kind: RowKind
+    pub skew_hinge: bool = false
+    pub axis: JointAxis
+    pub softness: Softness
+    pub bias: f64
+    pub slack: f64
+    pub limit_sign: f64
+    pub gamma: f64
+    pub min_j: f64
+    pub max_j: f64
+    pub impulse: f64
+    pub rest_error: f64
+}
+
+/// On a skew hinge the rotor's free spin changes its inertia relative
+/// to the locked directions. Using the pre-drift response can do work
+/// on a passive rotor. Retain the row directions and impulse for this
+/// substep, but project with both bodies' current inverse inertia.
+@deterministic
+@inline
+pub fn JointRow.refresh_hinge(mut row: JointRow, a: SolverBody, b: SolverBody) {
+    if !row.skew_hinge { return }
+    row.axis = JointAxis.new(a, b, row.axis.n, row.axis.ra, row.axis.rb)
+}
+
+priv const F64_INF: f64 = 1.0e308
+priv const F64_NEG_INF: f64 = -1.0e308
+
+@deterministic
+@inline(always)
+priv fn is_unbounded(v: f64) -> bool {
+    std.f64.abs(v) >= 1.0e300
+}
+
+@deterministic
+priv fn JointRow.rigid(pair: LocalPair, joint_index: u32, axis: JointAxis, err: f64, softness: Softness) -> JointRow {
+    let max_b = if axis.is_angular() { MAX_ANGULAR_BIAS } else { MAX_LINEAR_BIAS }
+    let bias = pe_math.f64_clamp(softness.bias_rate * err, -max_b, max_b)
+    JointRow {
+        pair, joint_index, kind: .Rigid, axis, softness, bias,
+        slack: 0.0, limit_sign: 0.0, gamma: 0.0,
+        min_j: F64_NEG_INF, max_j: F64_INF, impulse: 0.0, rest_error: std.f64.abs(err),
+    }
+}
+
+@deterministic
+priv fn JointRow.limit(pair: LocalPair, joint_index: u32, axis: JointAxis, slack: f64, sign: f64, softness: Softness) -> JointRow {
+    let min_j = if sign > 0.0 { 0.0 } else { F64_NEG_INF }
+    let max_j = if sign > 0.0 { F64_INF } else { 0.0 }
+    if slack > 0.0 {
+        JointRow {
+            pair, joint_index, kind: .Limit, axis, softness: Softness.rigid(), bias: 0.0,
+            slack, limit_sign: sign, gamma: 0.0, min_j, max_j, impulse: 0.0, rest_error: 0.0,
+        }
+    } else {
+        let pen = pe_math.f64_max(-slack - LIMIT_SLOP, 0.0)
+        let max_b = if axis.is_angular() { MAX_ANGULAR_BIAS } else { MAX_LINEAR_BIAS }
+        let bias = pe_math.f64_clamp(sign * softness.bias_rate * pen, -max_b, max_b)
+        JointRow {
+            pair, joint_index, kind: .Limit, axis, softness, bias,
+            slack, limit_sign: sign, gamma: 0.0, min_j, max_j, impulse: 0.0, rest_error: pen,
+        }
+    }
+}
+
+@deterministic
+priv fn JointRow.motor(
+    pair: LocalPair, joint_index: u32, axis: JointAxis,
+    target_speed: f64, max_force: f64, h: f64, dt: f64, motor_used: f64,
+) -> JointRow {
+    let max_sub = max_force * h
+    let max_tick = max_force * dt
+    let rem_min = pe_math.f64_min(-max_tick - motor_used, 0.0)
+    let rem_max = pe_math.f64_max(max_tick - motor_used, 0.0)
+    let min_j = pe_math.f64_max(-max_sub, rem_min)
+    let max_j = pe_math.f64_min(max_sub, rem_max)
+    JointRow {
+        pair, joint_index, kind: .Motor, axis, softness: Softness.rigid(), bias: target_speed,
+        slack: 0.0, limit_sign: 0.0, gamma: 0.0, min_j, max_j, impulse: 0.0, rest_error: 0.0,
+    }
+}
+
+@deterministic
+priv fn JointRow.spring(pair: LocalPair, joint_index: u32, axis: JointAxis, err: f64, s: Spring, h: f64) -> Option<JointRow> {
+    let k = s.stiffness.to_f64()
+    let c = s.damping.to_f64()
+    let scale = c + h * k
+    if h <= 0.0 || scale <= 1.0e-14 { return .None }
+    let gamma = 1.0 / (h * scale)
+    let target = -err * k / scale
+    let (min_j, max_j) = if s.max_force > 0.0f32 {
+        let cap = s.max_force.to_f64() * h
+        (-cap, cap)
+    } else {
+        (F64_NEG_INF, F64_INF)
+    }
+    .Some(JointRow {
+        pair, joint_index, kind: .Spring, axis, softness: Softness.rigid(), bias: target,
+        slack: 0.0, limit_sign: 0.0, gamma, min_j, max_j, impulse: 0.0, rest_error: 0.0,
+    })
+}
+
+@deterministic
+@inline(always)
+pub fn JointRow.wakes_sleeper(r: JointRow) -> bool {
+    match r.kind {
+        .Rigid => r.rest_error > JOINT_REST
+        .Limit => r.rest_error > JOINT_REST
+        .Motor => r.bias != 0.0
+        .Spring => false
+    }
+}
+
+@deterministic
+@inline(always)
+pub fn JointRow.pushes(r: JointRow, use_bias: bool) -> bool {
+    if r.axis.eff_mass <= 0.0 { return false }
+    match r.kind {
+        .Rigid => true
+        .Limit => r.impulse != 0.0
+        .Motor => use_bias && r.min_j < r.impulse && r.impulse < r.max_j
+        .Spring => use_bias && r.min_j < r.impulse && r.impulse < r.max_j
+    }
+}
+
+@deterministic
+@inline(always)
+pub fn JointRow.target(r: JointRow, inv_h: f64) -> f64 {
+    if r.kind is .Limit && r.slack > 0.0 {
+        -r.limit_sign * r.slack * inv_h
+    } else {
+        r.bias
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn JointRow.is_idle(r: JointRow, speed: f64, inv_h: f64, use_bias: bool) -> bool {
+    if !(r.kind is .Limit) || r.impulse != 0.0 { return false }
+    let tgt = if use_bias { r.target(inv_h) } else { 0.0 }
+    (tgt - speed) * r.limit_sign <= 0.0
+}
+
+@deterministic
+@inline(always)
+priv fn JointRow.can_warm_start(r: JointRow) -> bool {
+    match r.kind {
+        .Rigid => true
+        .Limit => r.slack <= 0.0
+        .Motor => false
+        .Spring => false
+    }
+}
+
+@deterministic
+priv fn push_limit_rows(
+    pair: LocalPair, joint_index: u32, axis: JointAxis,
+    value_in: f64, limits: [f32; 2], turns: bool, softness: Softness,
+    mut rows: Vec<JointRow>,
+) {
+    let low = limits[0u64].to_f64()
+    let high = limits[1u64].to_f64()
+    if turns && high - low >= pe_math.TAU_F64 { return }
+    let mid = 0.5 * (low + high)
+    let value = if turns { mid + wrap_angle(value_in - mid) } else { value_in }
+    if low == high {
+        rows.push(JointRow.rigid(pair, joint_index, axis, low - value, softness))
+        return
+    }
+    rows.push(JointRow.limit(pair, joint_index, axis, value - low, 1.0, softness))
+    rows.push(JointRow.limit(pair, joint_index, axis, high - value, -1.0, softness))
+}
+
+/// Builds fresh substep constraint rows for one joint and seeds warm-start impulses.
+@deterministic
+pub fn build_substep_rows(
+    joint: Joint,
+    mut state: JointState,
+    a: SolverBody,
+    b: SolverBody,
+    h: f64,
+    dt: f64,
+    is_first_substep: bool,
+    mut rows: Vec<JointRow>,
+) {
+    if is_first_substep { state.motor_used = 0.0 }
+    if !a.dynamic && !b.dynamic {
+        state.active = false
+        return
+    }
+    let safe_h = pe_math.f64_max(h, 0.0)
+    let safe_dt = pe_math.f64_max(dt, safe_h)
+    let softness = Softness.for_rigid_joint(safe_h)
+    let pair = state.pair
+    let ji = state.joint_index
+    let first = rows.len()
+
+    let plane: Option<Plane> = match a.plane { .Some(p) => .Some(p), .None => b.plane }
+    let u = a.q.mul_vec3(vec3_d(joint.anchor_a).sub(a.com))
+    let v = b.q.mul_vec3(vec3_d(joint.anchor_b).sub(b.com))
+    let delta = a.com_pos().add(u).sub(b.com_pos().add(v))
+    if plane is .Some(pl) {
+        u = pl.project(u)
+        v = pl.project(v)
+        delta = pl.project(delta)
+    }
+    let xyz: [pe_math.DVec3; 3] = [pe_math.DVec3.unit_x(), pe_math.DVec3.unit_y(), pe_math.DVec3.unit_z()]
+
+    match joint.kind {
+        .Ball => {
+            for k in 0u64..3u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) > 0.5 { continue }
+                rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
+            }
+        }
+        .Distance { distance, spring } => {
+            match spring {
+                .Some(s) => {
+                    let n = match dvec3_try_normalize(delta) { .Some(vn) => vn, .None => pe_math.DVec3.unit_x() }
+                    let stretch = delta.length() - distance.to_f64()
+                    if JointRow.spring(pair, ji, JointAxis.linear(a, b, u, v, n), stretch, s, safe_h) is .Some(row) {
+                        rows.push(row)
+                    }
+                }
+                .None => {
+                    if distance > 0.0f32 {
+                        let d = delta.length()
+                        let n = match dvec3_try_normalize(delta) { .Some(vn) => vn, .None => pe_math.DVec3.unit_x() }
+                        rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, n), distance.to_f64() - d, softness))
+                    } else {
+                        for k in 0u64..3u64 {
+                            if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) > 0.5 { continue }
+                            rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
+                        }
+                    }
+                }
+            }
+        }
+        .Rope { length } => {
+            if length > 0.0f32 {
+                let d = delta.length()
+                let n = match dvec3_try_normalize(delta) { .Some(vn) => vn, .None => pe_math.DVec3.unit_x() }
+                rows.push(JointRow.limit(pair, ji, JointAxis.linear(a, b, u, v, n), length.to_f64() - d, -1.0, softness))
+            } else {
+                for k in 0u64..3u64 {
+                    if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) > 0.5 { continue }
+                    rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
+                }
+            }
+        }
+        .Fixed { rotation } => {
+            for k in 0u64..3u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) > 0.5 { continue }
+                rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
+            }
+            let target = rotation_delta(a.q.mul_quat(quat_d(rotation)), b.q)
+            for k in 0u64..3u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) < 0.5 { continue }
+                rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, xyz[k]), target.dot(xyz[k]), softness))
+            }
+        }
+        .Hinge { axis_a, axis_b, motor_speed, max_torque, limits, spring } => {
+            let aa = a.q.mul_vec3(vec3_d(axis_a)).normalize()
+            let ab = b.q.mul_vec3(vec3_d(axis_b)).normalize()
+            let has_turned = limits is .Some(_) || spring is .Some(_)
+            let turned = if has_turned { JointFrames.new(a.q, b.q, axis_a, axis_b).hinge() } else { 0.0 }
+            for k in 0u64..3u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) > 0.5 { continue }
+                rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
+            }
+            if max_torque > 0.0f32 {
+                rows.push(JointRow.motor(pair, ji, JointAxis.angular(a, b, aa), motor_speed.to_f64(), max_torque.to_f64(), safe_h, safe_dt, state.motor_used))
+            }
+            if spring is .Some(s) {
+                let err = wrap_angle(turned - s.rest.to_f64())
+                if JointRow.spring(pair, ji, JointAxis.angular(a, b, aa), err, s, safe_h) is .Some(row) {
+                    rows.push(row)
+                }
+            }
+            if limits is .Some(lim) {
+                push_limit_rows(pair, ji, JointAxis.angular(a, b, aa), turned, lim, true, softness, mut rows)
+            }
+            if plane is .None {
+                let t = any_orthonormal_vector(aa)
+                let cross = aa.cross(ab)
+                let ang = angle_cos_sin(aa.dot(ab), cross.length())
+                let dir = match dvec3_try_normalize(cross) { .Some(c) => c, .None => t }
+                let target = dir.scale(ang)
+                let n0 = t
+                let n1 = aa.cross(t)
+                rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, n0), target.dot(n0), softness))
+                rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, n1), target.dot(n1), softness))
+                if skew_hinge_axis(a, aa) || skew_hinge_axis(b, ab) {
+                    for ri in first..rows.len() { rows[ri].skew_hinge = true }
+                }
+            }
+        }
+        .Slider { axis_b, rotation, limits, motor_speed, max_force, spring } => {
+            let axis = b.q.mul_vec3(vec3_d(axis_b)).normalize()
+            if plane is .Some(pl) {
+                axis = match dvec3_try_normalize(pl.project(axis)) { .Some(v) => v, .None => pe_math.DVec3.unit_x() }
+            }
+            let vb = v.add(delta)
+            let travel = delta.dot(axis)
+            if max_force > 0.0f32 {
+                rows.push(JointRow.motor(pair, ji, JointAxis.linear(a, b, u, vb, axis), motor_speed.to_f64(), max_force.to_f64(), safe_h, safe_dt, state.motor_used))
+            }
+            if spring is .Some(s) {
+                if JointRow.spring(pair, ji, JointAxis.linear(a, b, u, vb, axis), travel - s.rest.to_f64(), s, safe_h) is .Some(row) {
+                    rows.push(row)
+                }
+            }
+            if limits is .Some(lim) {
+                push_limit_rows(pair, ji, JointAxis.linear(a, b, u, vb, axis), travel, lim, false, softness, mut rows)
+            }
+            let t = match plane {
+                .Some(pl) => match dvec3_try_normalize(pl.normal().cross(axis)) { .Some(v) => v, .None => pe_math.DVec3.unit_x() }
+                .None => any_orthonormal_vector(axis)
+            }
+            let n1 = axis.cross(t)
+            let perps: [pe_math.DVec3; 2] = [t, n1]
+            for pk in 0u64..2u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(perps[pk])) > 0.5 { continue }
+                rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, vb, perps[pk]), -delta.dot(perps[pk]), softness))
+            }
+            let target = rotation_delta(a.q.mul_quat(quat_d(rotation)), b.q)
+            for k in 0u64..3u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) < 0.5 { continue }
+                rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, xyz[k]), target.dot(xyz[k]), softness))
+            }
+        }
+        .ConeTwist { axis_a, axis_b, swing, twist, spring, target } => {
+            let cone = JointFrames.new(a.q, b.q, axis_a, axis_b).cone()
+            for k in 0u64..3u64 {
+                rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
+            }
+            if spring is .Some(s) {
+                let rest = match target { .Some(tq) => quat_d(tq), .None => rest_arc(axis_a, axis_b) }
+                let err = rotation_delta(a.q.mul_quat(rest), b.q)
+                for k in 0u64..3u64 {
+                    if JointRow.spring(pair, ji, JointAxis.angular(a, b, xyz[k]), -err.dot(xyz[k]), s, safe_h) is .Some(row) {
+                        rows.push(row)
+                    }
+                }
+            }
+            if swing < pe_math.PI_F32 {
+                if cone.swing_axis is .Some(n) {
+                    rows.push(JointRow.limit(pair, ji, JointAxis.angular(a, b, n), swing.to_f64() - cone.swing, -1.0, softness))
+                }
+            }
+            if twist is .Some(lim) {
+                push_limit_rows(pair, ji, JointAxis.angular(a, b, cone.twist_axis), cone.twist, lim, true, softness, mut rows)
+            }
+        }
+    }
+
+    if a.is_still() && b.is_still() {
+        let needs_wake = false
+        for i in first..rows.len() {
+            if rows[i].wakes_sleeper() { needs_wake = true; break }
+        }
+        if !needs_wake {
+            rows.truncate(first)
+            state.active = false
+            return
+        }
+    }
+
+    state.active = true
+    for i in first..rows.len() {
+        if !rows[i].can_warm_start() { continue }
+        let (ax_v, stored) = if rows[i].axis.is_angular() {
+            (rows[i].axis.ra, state.twist)
+        } else {
+            (rows[i].axis.n, state.push)
+        }
+        let sc = ax_v.length_squared()
+        if sc == 0.0 { continue }
+        rows[i].impulse = pe_math.f64_clamp(stored.dot(ax_v) / sc, rows[i].min_j, rows[i].max_j)
+    }
+}

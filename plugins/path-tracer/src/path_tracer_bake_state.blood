@@ -1,0 +1,662 @@
+/// The state of a bake that goes on in steps.
+namespace pe_path_tracer
+
+// ---------------------------------------------------------------------------
+// 7. Stateful Incremental Driver (`again.rs::Again`, `air.rs::Run`, `mirror.rs::Run`, `bake.rs::Bake`)
+// ---------------------------------------------------------------------------
+
+/// One part being compared against its previous bake (`again.rs::Look`).
+pub struct BakeLook {
+    pub part: BakePart
+    pub words: Vec<u32>
+    pub near: Vec<bool>
+    pub texels: Vec<BakeTexel>
+    pub sent: u64
+    pub back: u64
+    pub found: Vec<BakeFound>
+}
+
+/// Incremental re-bake comparison driver (`again.rs::Again`).
+pub struct BakeAgain {
+    pub left: Vec<(BakePart, Vec<u32>)>
+    pub open: Vec<BakeLook>
+    pub changes: Vec<BakeBox3>
+    pub asked: u64
+    pub changed: Vec<BakePart>
+    pub kept: u64
+}
+
+pub fn BakeAgain.empty() -> BakeAgain {
+    BakeAgain { left: [], open: [], changes: [], asked: 0u64, changed: [], kept: 0u64 }
+}
+
+/// Separates parts with size-matching prior light into `BakeAgain.left` (`again.rs::Again::new`).
+pub fn BakeAgain.new(
+    mut parts: Vec<BakePart>,
+    mut known: std.Map<u32, BakeFinished>,
+    move changes: Vec<BakeBox3>,
+    layers: u64,
+) -> BakeAgain {
+    let out = BakeAgain { left: [], open: [], changes: move changes, asked: 0u64, changed: [], kept: 0u64 }
+    let prev = std.mem.replace(mut parts, Vec.new<BakePart>())
+    for part in move prev {
+        let fits = match known.get_view(part.place) {
+            .Some(f) => f.size == part.size && f.texels.len() == part.area() * layers
+            .None => false
+        }
+        if fits {
+            if known.remove(part.place) is .Some(f) {
+                out.left.push((move part, move f.texels))
+            } else {
+                parts.push(move part)
+            }
+        } else {
+            parts.push(move part)
+        }
+    }
+    out.asked = out.left.len()
+    // Store `left` in reverse so `BakeAgain.fill` pops from the back in O(1) FIFO order.
+    let nleft = out.left.len()
+    for i in 0u64..(nleft / 2u64) {
+        out.left.swap(i, nleft - 1u64 - i)
+    }
+    out
+}
+
+/// Marks tiles of `part` that lie close to any box in `a.changes` (`again.rs::Again::near`).
+pub fn BakeAgain.near(a: BakeAgain, part: BakePart, texels: [BakeTexel]) -> Vec<bool> {
+    let ts = bake_tiles(part.size)
+    let out = Vec.filled<bool>(ts[0u64] * ts[1u64], false)
+    let pbox = bake_around(part)
+    let nearby: Vec<BakeBox3> = []
+    for ci in 0u64..a.changes.len() {
+        if bake_box_near(pbox, a.changes[ci]) { nearby.push(a.changes[ci]) }
+    }
+    if nearby.is_empty() { return out }
+    let faces = std.Map.new<u32, BakeFace>()
+    for fi in 0u64..part.faces.len() {
+        let _ = faces.insert(part.faces[fi].id, part.faces[fi])
+    }
+    let w = part.size[0u64]
+    for ti in 0u64..texels.len() {
+        let t = texels[ti]
+        let tile_idx = bake_tile_of([t.index % w, t.index / w], part.size)
+        if out[tile_idx] { continue }
+        let sp = t.spots[0u64]
+        let .Some(face) = faces.get_cloned(sp.id) else { continue }
+        let pa = face.corners[0u64]
+        let pb = face.corners[1u64]
+        let pc = face.corners[2u64]
+        let p = pa.add(pb.sub(pa).scale(sp.bary[0u64])).add(pc.sub(pa).scale(sp.bary[1u64]))
+        let pt_box = BakeBox3 { lo: p, hi: p }
+        for ni in 0u64..nearby.len() {
+            if bake_box_near(pt_box, nearby[ni]) {
+                out[tile_idx] = true
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Hands out up to `BAKE_BATCH` comparison texels (`again.rs::Again::fill`).
+pub fn BakeAgain.fill(mut a: BakeAgain) -> Vec<(u64, u32, [f32; 28])> {
+    let rows: Vec<(u64, u32, [f32; 28])> = []
+    while rows.len() < BAKE_BATCH {
+        let need_open = if a.open.is_empty() {
+            true
+        } else {
+            let last_i = a.open.len() - 1u64
+            a.open[last_i].sent == a.open[last_i].texels.len()
+        }
+        if need_open {
+            let (part, words) = try { a.left.pop()? } catch { std.NotFound { .. } => break }
+            let cover = bake_cover(part.faces.view_of(), part.size)
+            let near = a.near(part, cover.texels.view_of())
+            let few = cover.texels.len() < 256u64
+            let w = part.size[0u64]
+            let texels: Vec<BakeTexel> = []
+            for ti in 0u64..cover.texels.len() {
+                let t = cover.texels[ti]
+                let tx = t.index % w
+                let ty = t.index / w
+                if !near[bake_tile_of([tx, ty], part.size)] && (few || (tx % BAKE_AGAIN_STEP == 1u32 && ty % BAKE_AGAIN_STEP == 1u32)) {
+                    texels.push(t)
+                }
+            }
+            if texels.is_empty() {
+                let any_near = false
+                for ni in 0u64..near.len() {
+                    if near[ni] { any_near = true; break }
+                }
+                if any_near {
+                    part.stays = .Some(BakeStays.new(near.view_of(), part.size, move words))
+                }
+                a.changed.push(move part)
+                continue
+            }
+            a.open.push(BakeLook { part: move part, words: move words, near: move near, texels: move texels, sent: 0u64, back: 0u64, found: [] })
+        }
+        let last_i = a.open.len() - 1u64
+        let avail = a.open[last_i].texels.len() - a.open[last_i].sent
+        let room = std.num.min(avail, BAKE_BATCH - rows.len())
+        let place = a.open[last_i].part.place.to_u64()
+        for k in 0u64..room {
+            let t = a.open[last_i].texels[a.open[last_i].sent + k]
+            rows.push((place, t.index, bake_texel_row(t)))
+        }
+        a.open[last_i].sent += room
+    }
+    rows
+}
+
+/// Absorbs one comparison texel's traced sums (`again.rs::Again::take`).
+pub fn BakeAgain.take(mut a: BakeAgain, place: u64, texel: u32, sums: [f32], samples: u32) {
+    let idx: Option<u64> = .None
+    for i in 0u64..a.open.len() {
+        if a.open[i].part.place.to_u64() == place { idx = .Some(i); break }
+    }
+    let .Some(li) = idx else { return }
+    a.open[li].back += 1u64
+    let n = sums[3u64]
+    if bake_inside(n, samples, sums[7u64]) { return }
+    let w = a.open[li].part.size[0u64]
+    let area = a.open[li].part.area()
+    let layers = a.open[li].words.len() / area
+    let ws: [u32; 4] = [0u32; 4]
+    for k in 0u64..layers { ws[k] = a.open[li].words[k * area + texel.to_u64()] }
+    let was = bake_even_words(ws[0u64..layers])
+    let bright = sums[7u64] / n
+    let spread = pe_math.f32_max(sums[11u64] / n - bright * bright, 0.0f32) / pe_math.f32_max(n - 1.0f32, 1.0f32)
+    let was_bright = bake_brightness(was)
+    let ratio = pe_math.f32_clamp(was_bright / pe_math.f32_max(bright, 1.0e-12f32), 0.5f32, 2.0f32)
+    a.open[li].found.push(BakeFound {
+        at: [texel % w, texel / w]
+        more: [sums[0u64] / n - was[0u64], sums[1u64] / n - was[1u64], sums[2u64] / n - was[2u64]]
+        was: was_bright
+        error: std.f32.sqrt(spread) * ratio
+    })
+}
+
+/// Decides which completed comparison parts keep their light vs re-trace (`again.rs::Again::settle`).
+pub fn BakeAgain.settle(mut a: BakeAgain, layers: u64) -> Vec<BakeFinished> {
+    let out: Vec<BakeFinished> = []
+    let done = 0u64
+    while done < a.open.len() && a.open[done].back == a.open[done].texels.len() {
+        done += 1u64
+    }
+    if done == 0u64 { return out }
+    let prev_open = std.mem.replace(mut a.open, Vec.with_capacity<BakeLook>(a.open.len() - done))
+    let idx = 0u64
+    for look in move prev_open {
+        if idx < done {
+            let other = bake_changed(look.found.view_of(), look.part.size)
+            let any_other = false
+            for i in 0u64..other.len() {
+                if look.near[i] { other[i] = true }
+                if other[i] { any_other = true }
+            }
+            if any_other {
+                look.part.stays = .Some(BakeStays.new(other.view_of(), look.part.size, move look.words))
+                a.changed.push(move look.part)
+            } else {
+                a.kept += 1u64
+                let _ = layers
+                out.push(BakeFinished { place: look.part.place, size: look.part.size, texels: move look.words })
+            }
+        } else {
+            a.open.push(move look)
+        }
+        idx += 1u64
+    }
+    out
+}
+
+/// Stateful air-probe bake runner (`air.rs::Run`).
+pub struct BakeAirRun {
+    pub air: art.LightAirGrid
+    pub walk: BakeWalk
+    pub looking: bool
+    pub valid: Vec<bool>
+    pub samples: u32
+    pub inside: u32
+    pub moved: u32
+}
+
+pub fn BakeAirRun.new(air: art.LightAirGrid, samples: u32) -> BakeAirRun {
+    let spots = bake_air_probe_candidates(air)
+    BakeAirRun {
+        air
+        walk: BakeWalk.new(bake_air_rows(spots.view_of()), BAKE_AIR_LOOK, 0u32)
+        looking: true
+        valid: []
+        samples: samples * BAKE_AIR_MORE
+        inside: 0u32
+        moved: 0u32
+    }
+}
+
+pub fn BakeAirRun.area(r: BakeAirRun) -> u64 {
+    r.air.count() * BAKE_AIR_MORE.to_u64()
+}
+
+pub fn BakeAirRun.share(r: BakeAirRun) -> f64 {
+    if r.looking { 0.0 } else { r.walk.share() }
+}
+
+pub fn BakeAirRun.settle(mut r: BakeAirRun) {
+    let (spots, valid_out, inside, moved) = bake_air_settle(r.air, r.walk.rows.view_of(), r.walk.done.view_of())
+    r.inside = inside
+    r.moved = moved
+    r.valid = move valid_out
+    r.walk = BakeWalk.new(bake_air_rows(spots.view_of()), r.samples, std.u32.MAX)
+    r.looking = false
+}
+
+/// Completes one air-probe pass; returns `true` if the lighting pass is now queued, `false` when finished (`air.rs::Run::turn`).
+pub fn BakeAirRun.turn(mut r: BakeAirRun, mut ready: Vec<BakeFinished>) -> bool {
+    if r.looking {
+        r.settle()
+        return true
+    }
+    let count = r.air.count()
+    let texels = Vec.with_capacity<u32>(count * 16u64)
+    for i in 0u64..count {
+        let off = i * BAKE_AIR_WIDTH
+        let at = pe_math.Vec3.new(r.walk.rows[off], r.walk.rows[off + 1u64], r.walk.rows[off + 2u64])
+        let packed = bake_air_pack(r.walk.done[off..off + BAKE_AIR_WIDTH], at, r.valid[i])
+        for k in 0u64..16u64 { texels.push(packed[k]) }
+    }
+    ready.push(BakeFinished { place: 0u32, size: [16u32, count.to_u32()], texels: move texels })
+    false
+}
+
+/// Stateful reflection-volume cube bake runner (`mirror.rs::Run`).
+pub struct BakeMirrorRun {
+    pub mirror: art.LightMirrorSpec
+    pub walk: BakeWalk
+    pub left: Vec<u64>
+    pub known: std.Map<u64, Vec<u32>>
+    pub looking: bool
+    pub kept: u64
+    pub count: u64
+    pub samples: u32
+    pub inside: Vec<u64>
+}
+
+pub fn BakeMirrorRun.new(
+    move mirror: art.LightMirrorSpec,
+    move left: Vec<u64>,
+    samples: u32,
+    mut known_in: std.Map<u32, BakeFinished>,
+) -> BakeMirrorRun {
+    let known = std.Map.new<u64, Vec<u32>>()
+    let each = 0u64
+    for lvl in 0u32..mirror.levels { each += mirror.level_texels(lvl) }
+    for i in 0u64..left.len() {
+        let v = left[i]
+        let key = 1u32 + v.to_u32()
+        let fits = match known_in.get_view(key) {
+            .Some(f) => f.texels.len() == each
+            .None => false
+        }
+        if fits {
+            if known_in.remove(key) is .Some(f) {
+                let _ = known.insert(v, move f.texels)
+            }
+        }
+    }
+    let count = left.len()
+    let out = BakeMirrorRun {
+        mirror: move mirror
+        walk: BakeWalk.new([], samples, 0u32)
+        left: move left
+        known: move known
+        looking: false
+        kept: 0u64
+        count
+        samples
+        inside: []
+    }
+    let _ = out.next()
+    out
+}
+
+pub fn BakeMirrorRun.next(mut r: BakeMirrorRun) -> bool {
+    if r.left.is_empty() { return false }
+    let vol = r.left[0u64]
+    r.looking = r.known.get_view(vol) is .Some(_)
+    let every = if r.looking { BAKE_MIRROR_LOOK } else { 1u32 }
+    r.walk = BakeWalk.new(bake_mirror_rows(r.mirror, vol, every), r.samples, std.u32.MAX)
+    true
+}
+
+pub fn BakeMirrorRun.holds(r: BakeMirrorRun, picture: [u32]) -> bool {
+    let side = r.mirror.side
+    let n = r.walk.done.len() / BAKE_MIRROR_WIDTH
+    let found = Vec.with_capacity<BakeFound>(n)
+    for i in 0u64..n {
+        let off = i * BAKE_MIRROR_WIDTH
+        let texel = i.to_u32() * BAKE_MIRROR_LOOK + BAKE_MIRROR_LOOK / 2u32
+        let was = path_light_unpack_rgb9e5(picture[texel.to_u64()])
+        let denom = pe_math.f32_max(r.walk.done[off + 7u64], 1.0f32)
+        let wb = bake_brightness(was)
+        found.push(BakeFound {
+            at: [texel % side, texel / side]
+            more: [
+                r.walk.done[off + 4u64] / denom - was[0u64],
+                r.walk.done[off + 5u64] / denom - was[1u64],
+                r.walk.done[off + 6u64] / denom - was[2u64],
+            ]
+            was: wb
+            error: wb * 0.3f32
+        })
+    }
+    let chg = bake_changed(found.view_of(), [side, side * 6u32])
+    for i in 0u64..chg.len() {
+        if chg[i] { return false }
+    }
+    true
+}
+
+pub fn BakeMirrorRun.area(r: BakeMirrorRun) -> u64 {
+    r.count * r.mirror.level_texels(0u32)
+}
+
+pub fn BakeMirrorRun.share(r: BakeMirrorRun) -> f64 {
+    if r.count == 0u64 { return 1.0 }
+    (r.count.to_f64() - r.left.len().to_f64() + r.walk.share()) / r.count.to_f64()
+}
+
+pub fn BakeMirrorRun.turn(mut r: BakeMirrorRun, mut ready: Vec<BakeFinished>) -> bool {
+    if r.looking {
+        let vol = r.left[0u64]
+        if r.known.remove(vol) is .Some(picture) {
+            if r.holds(picture.view_of()) {
+                let _ = try { r.left.remove(0u64)? } catch { std.NotFound { .. } => 0u64 }
+                let plen = picture.len().to_u32()
+                ready.push(BakeFinished { place: 1u32 + vol.to_u32(), size: [6u32, plen / 6u32], texels: move picture })
+                r.kept += 1u64
+            }
+        }
+        return r.next()
+    }
+    let vol = try { r.left.remove(0u64)? } catch { std.NotFound { .. } => return false }
+    let n = r.walk.done.len() / BAKE_MIRROR_WIDTH
+    let seen = 0.0f32
+    let cube = Vec.with_capacity<pe_math.Vec3>(n)
+    for i in 0u64..n {
+        let off = i * BAKE_MIRROR_WIDTH
+        let cnt = r.walk.done[off + 7u64]
+        seen += cnt
+        let inv = 1.0f32 / pe_math.f32_max(cnt, 1.0f32)
+        cube.push(pe_math.Vec3.new(r.walk.done[off + 4u64] * inv, r.walk.done[off + 5u64] * inv, r.walk.done[off + 6u64] * inv))
+    }
+    if seen < 0.5f32 * r.samples.to_f32() * n.to_f32() {
+        r.inside.push(vol)
+    }
+    let lvls = bake_cube_levels(move cube, r.mirror.side, r.mirror.levels)
+    let texels = Vec.with_capacity<u32>(lvls.len())
+    for i in 0u64..lvls.len() {
+        let c = lvls[i]
+        texels.push(path_light_pack_rgb9e5([c.x, c.y, c.z]))
+    }
+    let tlen = texels.len().to_u32()
+    ready.push(BakeFinished { place: 1u32 + vol.to_u32(), size: [6u32, tlen / 6u32], texels: move texels })
+    r.next()
+}
+
+/// One open surface part accumulating traced texels (`bake.rs::Open`).
+pub struct BakeOpen {
+    pub part: u64
+    pub cover: BakeCover
+    pub field: BakeField
+    pub sent: u64
+    pub back: u64
+    pub lost: u64
+}
+
+/// One dispatched batch of surface texels (`bake.rs::Batch`).
+pub struct BakeBatch {
+    pub look: bool
+    pub texels: Vec<(u64, u32)>
+    pub samples: u32
+    pub first: u32
+}
+
+/// Per-block summary emitted upon bake completion.
+@derive(Copy, Eq, Show)
+pub struct BakeBlockSummary {
+    pub place: u32
+    pub size: [u32; 2]
+    pub texels: u64
+    pub inside: u64
+    pub brightness: f64
+}
+
+/// Full stateful surface + incremental + extra light bake driver (`bake.rs::Bake`).
+pub struct BakeState {
+    pub options: BakeOptions
+    pub parts: Vec<BakePart>
+    pub again: BakeAgain
+    pub next: u64
+    pub area: u64
+    pub done_area: u64
+    pub open: Vec<BakeOpen>
+    pub batch: Option<BakeBatch> = .None
+    pub job: u32 = 8192u32
+    pub ready: Vec<BakeFinished>
+    pub traced_ms: f64 = 0.0
+    pub finish_ms: f64 = 0.0
+    pub texels: u64 = 0u64
+    pub filled: u64 = 0u64
+    pub noise: [f64; 3] = [0.0; 3]
+    pub blocks: Vec<BakeBlockSummary>
+    pub done: bool = false
+}
+
+pub fn BakeState.new(
+    move options: BakeOptions,
+    move parts: Vec<BakePart>,
+    mut known: std.Map<u32, BakeFinished>,
+    move changes: Vec<BakeBox3>,
+) -> BakeState {
+    let area = 0u64
+    for i in 0u64..parts.len() { area += parts[i].area() }
+    let layers: u64 = if options.shared { 2u64 } else { 4u64 }
+    let again = BakeAgain.new(mut parts, mut known, move changes, layers)
+    BakeState {
+        options: move options
+        parts: move parts
+        again: move again
+        next: 0u64
+        area
+        done_area: 0u64
+        open: []
+        ready: []
+        blocks: []
+    }
+}
+
+/// Opens parts until a batch of up to `BAKE_BATCH` texels is ready (`bake.rs::Bake::fill`).
+pub fn BakeState.fill(mut st: BakeState) -> Option<(BakeBatch, Vec<[f32; 28]>)> {
+    let look_rows = st.again.fill()
+    if !look_rows.is_empty() {
+        let texels = Vec.with_capacity<(u64, u32)>(look_rows.len())
+        let words = Vec.with_capacity<[f32; 28]>(look_rows.len())
+        for i in 0u64..look_rows.len() {
+            texels.push((look_rows[i].0, look_rows[i].1))
+            words.push(look_rows[i].2)
+        }
+        return .Some((BakeBatch { look: true, texels: move texels, samples: 0u32, first: 0u32 }, move words))
+    }
+    if !st.again.changed.is_empty() {
+        let moved = std.mem.replace(mut st.again.changed, Vec.new<BakePart>())
+        for p in move moved { st.parts.push(move p) }
+    }
+    let texels: Vec<(u64, u32)> = []
+    let words: Vec<[f32; 28]> = []
+    while true {
+        let need_open = if st.open.is_empty() {
+            true
+        } else {
+            let li = st.open.len() - 1u64
+            st.open[li].sent == st.open[li].cover.texels.len()
+        }
+        if need_open {
+            if st.next >= st.parts.len() { break }
+            let pi = st.next
+            let cover = bake_cover(st.parts[pi].faces.view_of(), st.parts[pi].size)
+            let field = BakeField.new(st.parts[pi].size, cover.chart.clone())
+            if st.parts[pi].stays is .Some(stays) {
+                stays.open(mut cover, mut field, st.parts[pi].faces.view_of())
+            }
+            st.open.push(BakeOpen { part: pi, cover: move cover, field: move field, sent: 0u64, back: 0u64, lost: 0u64 })
+            st.next += 1u64
+        }
+        let li = st.open.len() - 1u64
+        let avail = st.open[li].cover.texels.len() - st.open[li].sent
+        let room = std.num.min(BAKE_BATCH - texels.len(), avail)
+        let part_idx = st.open[li].part
+        for k in 0u64..room {
+            let t = st.open[li].cover.texels[st.open[li].sent + k]
+            words.push(bake_texel_row(t))
+            texels.push((part_idx, t.index))
+        }
+        st.open[li].sent += room
+        if texels.len() == BAKE_BATCH { break }
+    }
+    if texels.is_empty() {
+        .None
+    } else {
+        .Some((BakeBatch { look: false, texels: move texels, samples: 0u32, first: 0u32 }, move words))
+    }
+}
+
+/// Absorbs one finished batch of 28-float rows and finishes any completed parts (`bake.rs::Bake::absorb`).
+pub fn BakeState.absorb(mut st: BakeState, batch: BakeBatch, rows: [[f32; 28]]) {
+    let layers: u64 = if st.options.shared { 2u64 } else { 4u64 }
+    if batch.look {
+        for i in 0u64..batch.texels.len() {
+            let (place, texel) = batch.texels[i]
+            let row = rows[i]
+            st.again.take(place, texel, row[12u64..28u64], batch.samples)
+        }
+        let kept = st.again.settle(layers)
+        for k in move kept {
+            st.done_area += k.size[0u64].to_u64() * k.size[1u64].to_u64()
+            st.ready.push(move k)
+        }
+        return
+    }
+    let at = 0u64
+    for ri in 0u64..batch.texels.len() {
+        let (part, texel) = batch.texels[ri]
+        while st.open[at].part != part { at += 1u64 }
+        let row = rows[ri]
+        let n = row[15u64]
+        st.open[at].back += 1u64
+        st.texels += 1u64
+        if bake_inside(n, batch.samples, row[19u64]) {
+            st.open[at].lost += 1u64
+            continue
+        }
+        let val: [f32; 12] = [
+            row[12u64] / n, row[13u64] / n, row[14u64] / n,
+            row[16u64] / n, row[17u64] / n, row[18u64] / n,
+            row[20u64] / n, row[21u64] / n, row[22u64] / n,
+            row[24u64] / n, row[25u64] / n, row[26u64] / n,
+        ]
+        let ti = texel.to_u64()
+        let bright = row[19u64] / n
+        let err = pe_math.f32_max(row[23u64] / n - bright * bright, 0.0f32) / pe_math.f32_max(n - 1.0f32, 1.0f32)
+        st.open[at].field.known[ti] = true
+        st.open[at].field.value[ti] = val
+        st.open[at].field.bright[ti] = bright
+        st.open[at].field.error[ti] = err
+        st.noise[0u64] += std.f32.sqrt(err).to_f64()
+        st.noise[1u64] += bright.to_f64()
+    }
+    let done = 0u64
+    while done < st.open.len() && st.open[done].back == st.open[done].cover.texels.len() {
+        done += 1u64
+    }
+    if done > 0u64 {
+        let prev_open = std.mem.replace(mut st.open, Vec.with_capacity<BakeOpen>(st.open.len() - done))
+        let idx = 0u64
+        for open in move prev_open {
+            if idx < done {
+                let part_idx = open.part
+                let smooth_r = st.options.smooth
+                let shared = st.options.shared
+                let dropped = if smooth_r > 0u32 { open.field.calm() } else { 0.0 }
+                st.noise[2u64] += dropped
+                open.field.smooth(smooth_r.to_u64())
+                let filled = open.field.fill()
+                open.field.close(open.cover.seams.view_of())
+                st.filled += filled
+                let area = st.parts[part_idx].area()
+                st.done_area += area
+                let words = Vec.filled<u32>(area * layers, 0u32)
+                for i in 0u64..open.field.value.len() {
+                    let (packed, n) = bake_field_pack(open.field.value[i], shared)
+                    for k in 0u64..n { words[k * area + i] = packed[k] }
+                }
+                if st.parts[part_idx].stays is .Some(stays) {
+                    stays.close(mut words.items.slice_mut(0u64, words.len()), st.parts[part_idx].size)
+                }
+                st.ready.push(BakeFinished { place: st.parts[part_idx].place, size: st.parts[part_idx].size, texels: move words })
+                let tcount = open.cover.texels.len()
+                let bsum = 0.0
+                for i in 0u64..open.field.chart.len() {
+                    if open.field.chart[i] != 0u32 { bsum += open.field.bright[i].to_f64() }
+                }
+                st.blocks.push(BakeBlockSummary {
+                    place: st.parts[part_idx].place
+                    size: st.parts[part_idx].size
+                    texels: tcount
+                    inside: open.lost
+                    brightness: bsum / std.num.max(tcount, 1u64).to_f64()
+                })
+            } else {
+                st.open.push(move open)
+            }
+            idx += 1u64
+        }
+    }
+}
+
+/// Adapts `job` batch size toward `PATH_JOB_MS` (`bake.rs::Bake::timed`).
+pub fn BakeState.timed(mut st: BakeState, elapsed_ms: f64, spent: u32) {
+    let ms = pe_math.f64_max(elapsed_ms, 0.1)
+    st.traced_ms += ms
+    let fit = spent.to_f64() * PT_JOB_MS / ms
+    let lim = pe_math.f64_min(fit, st.job.to_f64() * 2.0)
+    let clamped = pe_math.f64_clamp(lim, 1024.0, 4194304.0)
+    st.job = clamped.to_u32()
+}
+
+/// Progress in `[0, 1]` matching `bake.rs::Bake::status`.
+pub fn BakeState.progress(st: BakeState, extra_done: f64) -> f64 {
+    if st.done { return 1.0 }
+    let open_back = 0u64
+    for i in 0u64..st.open.len() { open_back += st.open[i].back }
+    let batch_prog = match st.batch {
+        .Some(b) => if b.look { 0.0 } else {
+            b.texels.len().to_f64() * (b.samples.to_f64() + b.first.to_f64() / std.num.max(b.texels.len(), 1u64).to_f64()) / st.options.samples.to_f64()
+        }
+        .None => 0.0
+    }
+    pe_math.f64_min((st.done_area.to_f64() + open_back.to_f64() + batch_prog + extra_done) / std.num.max(st.area, 1u64).to_f64(), 0.999)
+}
+
+/// Serializes bake progress and diagnostics to JSON (`bake.rs::Bake::status`).
+pub fn BakeState.status_json(st: BakeState, extra_done: f64) -> str {
+    let denom = pe_math.f64_max(st.noise[1u64], 1.0e-12)
+    let noise_v = st.noise[0u64] / denom
+    let drop_v = st.noise[2u64] / denom
+    let kept_s = if st.again.asked > 0u64 { ",\"kept\":${st.again.kept}" } else { "" }
+    let done_s = if st.done { "true" } else { "false" }
+    let prog = st.progress(extra_done)
+    "{\"progress\":${prog},\"parts\":${st.parts.len()}${kept_s},\"texels\":${st.texels},\"filled\":${st.filled},\"noise\":${noise_v},\"dropped\":${drop_v},\"traceMs\":${st.traced_ms},\"finishMs\":${st.finish_ms},\"samples\":${st.options.samples},\"bounces\":${st.options.bounces},\"done\":${done_s}}"
+}

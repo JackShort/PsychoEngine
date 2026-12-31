@@ -1,0 +1,304 @@
+/// Patches that a running room applies at the same tick everywhere.
+namespace pe_network
+
+// ============================================================================
+// 4. Synchronized Live Room Hot-Patching (`hotpatch.rs`)
+// ============================================================================
+
+pub fn sorted_raw_json_map(m: pe_codec.SortedMap<str>) -> str {
+    let out = Vec.new<u8>()
+    out.push(123u8)
+    for i in 0u64..m.len() {
+        if i > 0u64 { out.push(44u8) }
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            append_json_escaped_str(mut out, k)
+            out.push(58u8)
+            let vb: [u8] = v
+            push_bytes(mut out, vb)
+        }
+    }
+    out.push(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn clone_str_sorted_map(m: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    out
+}
+
+pub struct HotPatch {
+    pub patch_id: str
+    pub version: u32
+    pub apply_tick: u32
+    pub speed_scale: Option<f32>
+    pub drag: Option<f32>
+    pub script_sha256: Option<str>
+    pub description: Option<str>
+    pub tuning: pe_codec.SortedMap<str>
+    pub tables: pe_codec.SortedMap<str>
+    pub digest: str
+}
+
+/// Computes the deterministic SHA-256 content digest verifiable identically in Rust,
+/// Venom, and browser JS (`web/network.mjs::verifyHotPatchDigest` & `hotpatch.rs::compute_digest`).
+pub fn HotPatch.compute_digest(hp: HotPatch) -> str {
+    let ssha = match hp.script_sha256 {
+        .Some(s) => json_str_lit(s)
+        .None => "null"
+    }
+    let tables_j = sorted_raw_json_map(hp.tables)
+    let tuning_j = sorted_raw_json_map(hp.tuning)
+    patch_content_digest("${hp.apply_tick}", json_str_lit(hp.patch_id), ssha, tables_j, tuning_j, "${hp.version}")
+}
+
+fn patch_content_digest(tick: str, id: str, ssha: str, tables_j: str, tuning_j: str, version: str) -> str {
+    let canonical = "{\"applyTick\":${tick},\"patchId\":${id},\"scriptSha256\":${ssha},\"tables\":${tables_j},\"tuning\":${tuning_j},\"version\":${version}}"
+    pe_codec.sha256_str(canonical)
+}
+
+pub fn HotPatch.wire_json(hp: HotPatch, status: str) -> str {
+    let ssha = match hp.script_sha256 {
+        .Some(s) => json_str_lit(s)
+        .None => "null"
+    }
+    let has_script = hp.script_sha256 is .Some(_)
+    let desc_f = match hp.description {
+        .Some(d) => ",\"description\":${json_str_lit(d)}"
+        .None => ""
+    }
+    "{\"kind\":\"hotpatch\",\"patchId\":${json_str_lit(hp.patch_id)},\"version\":${hp.version},\"applyTick\":${hp.apply_tick},\"digest\":${json_str_lit(hp.digest)},\"status\":${json_str_lit(status)},\"hasScript\":${has_script},\"scriptSha256\":${ssha},\"tuning\":${sorted_raw_json_map(hp.tuning)},\"tables\":${sorted_raw_json_map(hp.tables)}${desc_f}}"
+}
+
+pub fn HotPatch.duplicate(hp: HotPatch) -> HotPatch {
+    HotPatch {
+        patch_id: hp.patch_id.clone()
+        version: hp.version
+        apply_tick: hp.apply_tick
+        speed_scale: hp.speed_scale
+        drag: hp.drag
+        script_sha256: match hp.script_sha256 { .Some(s) => .Some(s.clone()), .None => .None }
+        description: match hp.description { .Some(d) => .Some(d.clone()), .None => .None }
+        tuning: clone_str_sorted_map(hp.tuning)
+        tables: clone_str_sorted_map(hp.tables)
+        digest: hp.digest.clone()
+    }
+}
+
+pub struct AppliedHotPatch {
+    pub patch_id: str
+    pub version: u32
+    pub apply_tick: u32
+    pub digest: str
+    pub script_sha256: Option<str>
+    pub tuning: pe_codec.SortedMap<str>
+    pub tables: pe_codec.SortedMap<str>
+    pub description: Option<str>
+    pub before_digest: str
+    pub after_digest: str
+}
+
+pub fn AppliedHotPatch.to_json(a: AppliedHotPatch) -> str {
+    let ssha_f = match a.script_sha256 {
+        .Some(s) => ",\"scriptSha256\":${json_str_lit(s)}"
+        .None => ""
+    }
+    let tun_f = if a.tuning.is_empty() { "" } else { ",\"tuning\":${sorted_raw_json_map(a.tuning)}" }
+    let tab_f = if a.tables.is_empty() { "" } else { ",\"tables\":${sorted_raw_json_map(a.tables)}" }
+    let desc_f = match a.description {
+        .Some(d) => ",\"description\":${json_str_lit(d)}"
+        .None => ""
+    }
+    "{\"patchId\":${json_str_lit(a.patch_id)},\"version\":${a.version},\"applyTick\":${a.apply_tick},\"digest\":${json_str_lit(a.digest)}${ssha_f}${tun_f}${tab_f}${desc_f},\"beforeDigest\":${json_str_lit(a.before_digest)},\"afterDigest\":${json_str_lit(a.after_digest)}}"
+}
+
+pub struct HotPatchRuntime {
+    pub scheduled: Vec<HotPatch>
+    pub applied: Vec<AppliedHotPatch>
+    pub applied_ids: Vec<str>
+    pub pending_broadcasts: Vec<str>
+    pub scheduled_count: u64
+    pub applied_count: u64
+    pub rejected_invalid: u64
+    pub rolled_back: u64
+    pub peer_acks: u64
+}
+
+pub fn HotPatchRuntime.new() -> HotPatchRuntime {
+    HotPatchRuntime {
+        scheduled: Vec.new<HotPatch>()
+        applied: Vec.new<AppliedHotPatch>()
+        applied_ids: Vec.new<str>()
+        pending_broadcasts: Vec.new<str>()
+        scheduled_count: 0u64
+        applied_count: 0u64
+        rejected_invalid: 0u64
+        rolled_back: 0u64
+        peer_acks: 0u64
+    }
+}
+
+pub fn HotPatchRuntime.is_empty(r: HotPatchRuntime) -> bool {
+    r.scheduled.is_empty() && r.applied.is_empty() && r.applied_ids.is_empty()
+}
+
+pub fn HotPatchRuntime.latest_version(r: HotPatchRuntime) -> u32 {
+    let best: u32 = 0u32
+    for i in 0u64..r.applied.len() {
+        if r.applied[i].version > best { best = r.applied[i].version }
+    }
+    for i in 0u64..r.scheduled.len() {
+        if r.scheduled[i].version > best { best = r.scheduled[i].version }
+    }
+    best
+}
+
+pub fn HotPatchRuntime.drain_broadcasts(mut r: HotPatchRuntime) -> Vec<str> {
+    let out = Vec.with_capacity<str>(r.pending_broadcasts.len())
+    for i in 0u64..r.pending_broadcasts.len() { out.push(r.pending_broadcasts[i].clone()) }
+    r.pending_broadcasts.clear()
+    out
+}
+
+pub fn HotPatchRuntime.schedule(mut r: HotPatchRuntime, current_tick: u32, move patch: HotPatch) fails { NetworkError } {
+    if !valid_id(patch.patch_id) {
+        r.rejected_invalid += 1u64
+        fail net_err("invalid hotpatch patchId")
+    }
+    if patch.version < 1u32 {
+        r.rejected_invalid += 1u64
+        fail net_err("hotpatch version must be >= 1")
+    }
+    if patch.apply_tick <= current_tick {
+        r.rejected_invalid += 1u64
+        fail net_err("hotpatch applyTick must be strictly in the future")
+    }
+    if patch.speed_scale is .Some(s) && (!std.f32.is_finite(s) || s <= 0.0f32 || s > 100.0f32) {
+        r.rejected_invalid += 1u64
+        fail net_err("invalid hotpatch speedScale")
+    }
+    if patch.drag is .Some(d) && (!std.f32.is_finite(d) || d < 0.0f32 || d > 1.0f32) {
+        r.rejected_invalid += 1u64
+        fail net_err("invalid hotpatch drag")
+    }
+    for i in 0u64..r.scheduled.len() {
+        if r.scheduled[i].patch_id == patch.patch_id {
+            r.rejected_invalid += 1u64
+            fail net_err("duplicate scheduled patchId")
+        }
+    }
+    patch.digest = patch.compute_digest()
+    let msg = patch.wire_json("scheduled")
+    r.pending_broadcasts.push(move msg)
+    r.scheduled_count += 1u64
+    r.scheduled.push(move patch)
+}
+
+pub fn HotPatchRuntime.rollback_with_reason(
+    mut r: HotPatchRuntime,
+    patch_id: str,
+    reason: str,
+    current_tick: u32,
+) -> Option<str> {
+    for i in 0u64..r.scheduled.len() {
+        if r.scheduled[i].patch_id == patch_id {
+            let ver = r.scheduled[i].version
+            let atick = r.scheduled[i].apply_tick
+            let dig = r.scheduled[i].digest.clone()
+            let last = r.scheduled.len() - 1u64
+            if i != last { r.scheduled.swap(i, last) }
+            r.scheduled.truncate(last)
+            r.rolled_back += 1u64
+            let msg = "{\"kind\":\"hotpatch_rollback\",\"patchId\":${json_str_lit(patch_id)},\"version\":${ver},\"applyTick\":${atick},\"digest\":${json_str_lit(dig)},\"reason\":${json_str_lit(reason)},\"tick\":${current_tick}}"
+            r.pending_broadcasts.push(msg.clone())
+            return .Some(move msg)
+        }
+    }
+    .None
+}
+
+pub fn HotPatchRuntime.rollback(mut r: HotPatchRuntime, patch_id: str) -> bool {
+    r.rollback_with_reason(patch_id, "operator_rollback", 0u32) is .Some(_)
+}
+
+pub fn HotPatchRuntime.apply_due(mut r: HotPatchRuntime, mut world: SimWorld, tick: u32) -> u32 {
+    let applied: u32 = 0u32
+    let remaining = Vec.new<HotPatch>()
+    for i in 0u64..r.scheduled.len() {
+        let hp = r.scheduled[i]
+        if hp.apply_tick == tick {
+            let before_dig = world.digest()
+            if hp.speed_scale is .Some(s) { world.speed_scale = s }
+            if hp.drag is .Some(d) { world.drag = d }
+            let after_dig = world.digest()
+            r.applied_ids.push(hp.patch_id.clone())
+            r.applied.push(AppliedHotPatch {
+                patch_id: hp.patch_id.clone()
+                version: hp.version
+                apply_tick: hp.apply_tick
+                digest: hp.digest.clone()
+                script_sha256: match hp.script_sha256 { .Some(s) => .Some(s.clone()), .None => .None }
+                tuning: clone_str_sorted_map(hp.tuning)
+                tables: clone_str_sorted_map(hp.tables)
+                description: match hp.description { .Some(d) => .Some(d.clone()), .None => .None }
+                before_digest: move before_dig
+                after_digest: move after_dig
+            })
+            r.applied_count += 1u64
+            applied += 1u32
+        } else {
+            remaining.push(hp.duplicate())
+        }
+    }
+    r.scheduled = move remaining
+    applied
+}
+
+pub fn HotPatchRuntime.baseline_entries_json(r: HotPatchRuntime) -> str {
+    let out = Vec.new<u8>()
+    out.push(91u8)
+    let count: u64 = 0u64
+    for i in 0u64..r.applied.len() {
+        if count > 0u64 { out.push(44u8) }
+        let a = r.applied[i]
+        let ssha = match a.script_sha256 { .Some(s) => json_str_lit(s), .None => "null" }
+        let has_s = a.script_sha256 is .Some(_)
+        let desc_f = match a.description { .Some(d) => ",\"description\":${json_str_lit(d)}", .None => "" }
+        let item = "{\"patchId\":${json_str_lit(a.patch_id)},\"version\":${a.version},\"applyTick\":${a.apply_tick},\"digest\":${json_str_lit(a.digest)},\"status\":\"applied\",\"hasScript\":${has_s},\"scriptSha256\":${ssha},\"tuning\":${sorted_raw_json_map(a.tuning)},\"tables\":${sorted_raw_json_map(a.tables)}${desc_f}}"
+        let ib: [u8] = item; push_bytes(mut out, ib)
+        count += 1u64
+    }
+    for i in 0u64..r.scheduled.len() {
+        if count > 0u64 { out.push(44u8) }
+        let item = r.scheduled[i].wire_json("scheduled")
+        let ib: [u8] = item; push_bytes(mut out, ib)
+        count += 1u64
+    }
+    out.push(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn HotPatchRuntime.summary_json(r: HotPatchRuntime) -> str {
+    let out = Vec.new<u8>()
+    push_bytes(mut out, b"{\"applied\":[")
+    for i in 0u64..r.applied.len() {
+        if i > 0u64 { out.push(44u8) }
+        let s = r.applied[i].to_json()
+        let sb: [u8] = s; push_bytes(mut out, sb)
+    }
+    push_bytes(mut out, b"],\"scheduled\":[")
+    for i in 0u64..r.scheduled.len() {
+        if i > 0u64 { out.push(44u8) }
+        let hp = r.scheduled[i]
+        let has_s = hp.script_sha256 is .Some(_)
+        let s = "{\"patchId\":${json_str_lit(hp.patch_id)},\"version\":${hp.version},\"applyTick\":${hp.apply_tick},\"digest\":${json_str_lit(hp.digest)},\"hasScript\":${has_s}}"
+        let sb: [u8] = s; push_bytes(mut out, sb)
+    }
+    let tail = "],\"telemetry\":{\"scheduled\":${r.scheduled_count},\"applied\":${r.applied_count},\"rejectedInvalid\":${r.rejected_invalid},\"rollbacks\":${r.rolled_back},\"peerAcks\":${r.peer_acks}}}"
+    let tb: [u8] = tail; push_bytes(mut out, tb)
+    std.text.from_utf8_lossy(out.view_of())
+}

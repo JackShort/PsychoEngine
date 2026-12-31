@@ -1,0 +1,661 @@
+/// The shaders that sort pixels into material bins.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 3-Pass Material-Binned Compute Shaders (Portable Atomics & Optional WGSL Subgroups)
+// ---------------------------------------------------------------------------
+
+/// Pass 1 WGSL (`vis_bin_classify`): classifies visible pixels into `SubstrateBinClass` (`0..7`),
+/// counts per-bin pixels with workgroup prefix counters (or `enable subgroups;` wave aggregation),
+/// and compacts `VisBinWorkItem` entries into contiguous per-bin worklists.
+pub fn vis_bin_classify_shader_wgsl(subgroups: bool) -> str {
+    let ext = if subgroups { "enable subgroups;\n" } else { "" }
+    let header = """
+struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct SubstrateSlab {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    info: vec4<u32>,
+}
+
+struct SubstrateMaterial {
+    header: vec4<u32>,
+    inst_ops: array<vec4<u32>, 16>,
+    inst_params: array<vec4<f32>, 16>,
+    slabs: array<SubstrateSlab, 8>,
+}
+
+struct VisBinWorkItem {
+    pixel_x: u32,
+    pixel_y: u32,
+    material_slot: u32,
+    tri_payload: u32,
+}
+
+@group(0) @binding(0) var<uniform> cfg: VisBinConfig;
+@group(0) @binding(1) var<storage, read> vis_payload: array<u32>;
+@group(0) @binding(2) var<storage, read> vis_mat_slot: array<u32>;
+@group(0) @binding(3) var<storage, read> materials: array<SubstrateMaterial>;
+@group(0) @binding(4) var<storage, read_write> bin_counts: array<atomic<u32>, 8>;
+@group(0) @binding(5) var<storage, read_write> worklist: array<VisBinWorkItem>;
+
+var<workgroup> wg_counts: array<atomic<u32>, 8>;
+var<workgroup> wg_bases: array<u32, 8>;
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_bin_classify(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx < 8u) {
+        atomicStore(&wg_counts[lidx], 0u);
+        wg_bases[lidx] = 0u;
+    }
+    workgroupBarrier();
+
+    let px = gid.x;
+    let py = gid.y;
+    let in_bounds = (px < cfg.dims.x) && (py < cfg.dims.y);
+    var payload: u32 = 0u;
+    var mat_slot: u32 = 0u;
+    var bin: u32 = 7u;
+    var is_vis: bool = false;
+
+    if (in_bounds) {
+        let pix = py * cfg.dims.x + px;
+        payload = vis_payload[pix];
+        if (payload != 0u) {
+            let max_mat = max(cfg.dims.w, 1u) - 1u;
+            mat_slot = min(vis_mat_slot[pix], max_mat);
+            bin = min(materials[mat_slot].header.x, 6u);
+            is_vis = true;
+        }
+    }
+
+    var local_slot: u32 = 0u;
+"""
+    let count_body = if subgroups {
+        """
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let match_b = select(0u, 1u, is_vis && (bin == b));
+        let sg_total = subgroupAdd(match_b);
+        let sg_off = subgroupExclusiveAdd(match_b);
+        var sg_base: u32 = 0u;
+        if (subgroupElect()) {
+            if (sg_total > 0u) {
+                sg_base = atomicAdd(&wg_counts[b], sg_total);
+            }
+        }
+        let base_b = subgroupBroadcastFirst(sg_base);
+        if (is_vis && (bin == b)) {
+            local_slot = base_b + sg_off;
+        }
+    }
+"""
+    } else {
+        """
+    if (is_vis) {
+        local_slot = atomicAdd(&wg_counts[bin], 1u);
+    }
+"""
+    }
+    let tail = """
+    workgroupBarrier();
+
+    if (lidx < 7u) {
+        let cnt = atomicLoad(&wg_counts[lidx]);
+        if (cnt > 0u) {
+            wg_bases[lidx] = atomicAdd(&bin_counts[lidx], cnt);
+        }
+    }
+    workgroupBarrier();
+
+    if (is_vis) {
+        let gslot = wg_bases[bin] + local_slot;
+        if (gslot < cfg.dims.z) {
+            worklist[bin * cfg.dims.z + gslot] = VisBinWorkItem(px, py, mat_slot, payload);
+        }
+    }
+}
+"""
+    "${ext}${header}${count_body}${tail}"
+}
+
+/// Pass 2 WGSL (`vis_bin_build_indirect`): converts per-bin pixel counts into exact
+/// `DispatchIndirectArgs(ceil(count / 64), 1, 1)` commands (0 workgroups for empty bins!).
+pub fn vis_bin_build_indirect_shader_wgsl() -> str {
+    """
+struct VisBinIndirectArgs {
+    dispatch_x: u32,
+    dispatch_y: u32,
+    dispatch_z: u32,
+    pixel_count: u32,
+}
+
+@group(0) @binding(0) var<storage, read> bin_counts: array<u32, 8>;
+@group(0) @binding(1) var<storage, read_write> indirect_args: array<VisBinIndirectArgs, 8>;
+
+@compute @workgroup_size(8, 1, 1)
+fn vis_bin_build_indirect(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let b = gid.x;
+    if (b < 7u) {
+        let cnt = bin_counts[b];
+        let wg_x = select(0u, (cnt + 63u) / 64u, cnt > 0u);
+        indirect_args[b] = VisBinIndirectArgs(wg_x, 1u, 1u, cnt);
+    } else if (b == 7u) {
+        indirect_args[7u] = VisBinIndirectArgs(0u, 1u, 1u, 0u);
+    }
+}
+"""
+}
+
+/// Pass 3 WGSL (`vis_resolve_binned`): 7 specialized compute entry points (one per
+/// `SubstrateBinClass`, each executing only its bin's Substrate shading features via
+/// `dispatch_indirect`) plus `vis_resolve_clear_hdr`.
+pub fn vis_resolve_binned_shader_wgsl() -> str {
+    let tail = """
+struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct VisBinSurface {
+    normal_u: vec4<f32>,
+    tangent_v: vec4<f32>,
+    world_pos_depth: vec4<f32>,
+}
+
+struct VisBinWorkItem {
+    pixel_x: u32,
+    pixel_y: u32,
+    material_slot: u32,
+    tri_payload: u32,
+}
+
+@group(0) @binding(0) var<uniform> cfg: VisBinConfig;
+@group(0) @binding(1) var<storage, read> materials: array<SubstrateMaterial>;
+@group(0) @binding(2) var<storage, read> surfaces: array<VisBinSurface>;
+@group(0) @binding(3) var<storage, read> worklist: array<VisBinWorkItem>;
+@group(0) @binding(4) var<storage, read> bin_counts: array<u32, 8>;
+@group(0) @binding(5) var hdr_out: texture_storage_2d<rgba32float, write>;
+
+fn vis_bin_build_eval_in(surf: VisBinSurface) -> SubstrateEvalIn {
+    let to_cam = cfg.cam_pos_flags.xyz - surf.world_pos_depth.xyz;
+    let v_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(to_cam), length(to_cam) > 1.0e-5);
+    let l_dir = normalize(cfg.light_dir_intensity.xyz);
+    let l_rad = cfg.light_color_amb.xyz * cfg.light_dir_intensity.w;
+    let a_rad = vec3<f32>(cfg.light_color_amb.w);
+    return SubstrateEvalIn(
+        surf.normal_u.xyz,
+        surf.tangent_v.xyz,
+        v_dir,
+        l_dir,
+        l_rad,
+        a_rad,
+        vec2<f32>(surf.normal_u.w, surf.tangent_v.w),
+    );
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_resolve_clear_hdr(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if ((gid.x < cfg.dims.x) && (gid.y < cfg.dims.y)) {
+        textureStore(hdr_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(0.0, 0.0, 0.0, 0.0));
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_simple_opaque(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[0u]) { return; }
+    let item = worklist[idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let rad = eval_substrate_bin_simple_opaque(materials[item.material_slot], inp);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_aniso_coat(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[1u]) { return; }
+    let item = worklist[1u * cfg.dims.z + idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let rad = eval_substrate_bin_aniso_coat(materials[item.material_slot], inp);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_subsurface(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[2u]) { return; }
+    let item = worklist[2u * cfg.dims.z + idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let rad = eval_substrate_bin_subsurface(materials[item.material_slot], inp);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_thin_film_fuzz(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[3u]) { return; }
+    let item = worklist[3u * cfg.dims.z + idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let rad = eval_substrate_bin_thin_film_fuzz(materials[item.material_slot], inp);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_multi_layer_complex(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[4u]) { return; }
+    let item = worklist[4u * cfg.dims.z + idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let out = eval_substrate_dag(materials[item.material_slot], inp);
+    let rad = out.bsdf + out.emissive;
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_hair_eye(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[5u]) { return; }
+    let item = worklist[5u * cfg.dims.z + idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let rad = eval_substrate_bin_hair_eye(materials[item.material_slot], inp);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_emissive_only(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[6u]) { return; }
+    let item = worklist[6u * cfg.dims.z + idx];
+    let rad = eval_substrate_bin_emissive_only(materials[item.material_slot]);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+"""
+    "${SUBSTRATE_EVAL_WGSL}\n${tail}"
+}
+
+/// Exact 8-byte `std430` compacted live worklist item (`px | (py << 16)`, `(mat_slot & 0xffff) | ((inst & 0xffff) << 16)`).
+/// Fits 3.68M 1440p pixels in just 29.5 MB (14x smaller than 7-bin worst-case stride).
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(Copy, Eq, Show, abi.C, abi.Wgsl)
+pub struct VisBinPackedItemGpu {
+    pub xy_packed: u32
+    pub mat_inst: u32
+}
+
+/// Injects hardware `binding_array<texture_2d<f32>, N>` bindless texture sampling into `main.wgsl`
+/// (lifting the 16-texture binding cap when `device.has_bindless_textures()` is true; returns `source`
+/// unchanged when `array_count == 0u32` for 100% portable WebGPU browser fallback).
+pub fn link_bindless_main_wgsl(source: str, array_count: u32) -> str fails { ShaderError } {
+    if array_count == 0u32 { return source.clone() }
+    let decl = """
+@group(2) @binding(0) var bindless_albedo: binding_array<texture_2d<f32>, ${array_count}>;
+@group(2) @binding(${array_count}) var bindless_sampler: sampler;
+"""
+    let color_hook = """
+    if ((slot < ${array_count}u) && (surfaces.layer[slot].x <= 0.0)) {
+        return textureSampleLevel(bindless_albedo[slot], bindless_sampler, p, lod);
+    }
+"""
+    let pair_hook = """
+    if ((slot < ${array_count}u) && (surfaces.layer[slot].x <= 0.0)) {
+        let btex = textureSampleLevel(bindless_albedo[slot], bindless_sampler, p, max(0.0, log2(max(0.001, span * 512.0))));
+        return SurfaceSample(rgb(btex.rgb), btex.a, vec2f(0.0), 0.5, 0.0);
+    }
+"""
+    let t = put_code(source, "/*OE_BINDLESS_DECL*/", decl, 1u64)?
+    t = put_code(t, "/*OE_BINDLESS_COLOR*/", color_hook, 1u64)?
+    put_code(t, "/*OE_BINDLESS_PAIR*/", pair_hook, 1u64)?
+}
+
+// ===========================================================================
+// W12B: Full-Fidelity 2-Stage Deferred Material-Binned VisBuffer + Split
+//       Full Lighting (`deferred_light.wgsl` + 7-Bin Substrate G-Buffer Resolve)
+// ===========================================================================
+
+/// Links `WGSL_DEFERRED_LIGHT` with `global`/`world`/`light`/`area`/`trace`, active `Signals`
+/// output attachments (`sceneNormal`, `scatter`, `glossyNote`, `indirect`), external shadow bindings
+/// (`vsm_forward_bound`), and compile-time `Signals.specialize_linked` stripping.
+pub fn deferred_link_wgsl(signals: Signals, vsm_forward_bound: bool, bends: Option<BendProgram> = .None) -> str fails { ShaderError } {
+    let text = WGSL_DEFERRED_LIGHT.clone()
+    let fields = std.bytes.Bytes.new()
+    let tags = std.bytes.Bytes.new()
+    let at = 2u32
+    if signals.normals { fields.push_str("@location(${at}) sceneNormal: vec4f,"); at += 1u32 }
+    if signals.ids { fields.push_str("@location(${at}) objectTag: u32,"); tags.push_str("o.objectTag = 0u;"); at += 1u32 }
+    if signals.material_ids { fields.push_str("@location(${at}) materialId: u32,"); tags.push_str("o.materialId = 0u;"); at += 1u32 }
+    if signals.feedback { fields.push_str("@location(${at}) tileRequest: u32,"); tags.push_str("o.tileRequest = 0u;"); at += 1u32 }
+    if signals.scatter { fields.push_str("@location(${at}) scatter: vec4f,"); at += 1u32 }
+    let glossy_held: str = ""
+    let glossy_dither: str = ""
+    let refl_glossy_skip: str = "let glossy_skip = false;"
+    if signals.glossy {
+        if signals.notes_apart() { fields.push_str("@location(${at}) glossyNote: i32,"); at += 1u32 }
+        glossy_held = "if ((f.occlusion_range.w > 0.0) && (spec_rough >= f.occlusion_range.w * (1.25 + 0.5 * note_noise(floor(q.pos.xy * 0.5)))) && (spec_rough < f.mesh_reach.z) && !(has_coat || is_hair || is_flesh || canopy || has_aniso || is_eye) && (max(split.x, max(split.y, split.z)) > MESH_SHARE.x)) { glossy_note = note_surface(n, spec_rough); }"
+        refl_glossy_skip = "let glossy_skip = (f.occlusion_range.w > 0.0) && (spec_rough >= f.occlusion_range.w * (1.25 + 0.5 * note_noise(floor(pos_xy * 0.5)))) && (spec_rough < f.mesh_reach.z) && !(has_coat || is_hair || is_flesh || canopy || has_aniso || is_eye) && (max(split.x, max(split.y, split.z)) > MESH_SHARE.x);"
+        let dither = "let u_gn = note_noise(q.pos.xy); ambient_spec = note_light(ambient_spec, u_gn); spec_weight = note_weight(spec_weight, -u_gn);"
+        glossy_dither = match signals.kept() ?? .Apart {
+            .NoteInSkin => "if (glossy_note != 0u) { ${dither} scatter = note_in_light(glossy_note); }"
+            .LightInSkin => "if (glossy_note != 0u) { scatter = specular_in_light(Specular(ambient_spec * through, note_weight(spec_weight * through, note_noise(q.pos.xy)))); }"
+            .Apart => "if (glossy_note != 0u) { ${dither} }"
+        }
+        text = join_text([WGSL_SURFACE_NOTE, text])
+    }
+    if signals.indirect { fields.push_str("@location(${at}) indirect: vec4u,") }
+    text = put_code(text, "/*OE_DF_SIGNAL_FIELDS*/", fields.into_str_lossy(), 1u64)?
+    text = put_code(text, "/*OE_DF_NORMAL_OUT*/", if signals.normals { "o.sceneNormal = vec4f(0.5 + 0.5 * n, 1.0);" } else { "" }, 1u64)?
+    text = put_code(text, "/*OE_DF_TAG_OUT*/", tags.into_str_lossy(), 1u64)?
+    text = put_code(text, "/*OE_DF_SCATTER_OUT*/", if signals.scatter { "o.scatter = scatter;" } else { "" }, 1u64)?
+    text = put_code(text, "/*OE_DF_GLOSSY_HELD*/", glossy_held, 1u64)?
+    text = put_code(text, "/*OE_DF_REFL_GLOSSY_SKIP*/", refl_glossy_skip, 1u64)?
+    text = put_code(text, "/*OE_DF_GLOSSY_DITHER*/", glossy_dither, 1u64)?
+    text = put_code(text, "/*OE_DF_GLOSSY_OUT*/", if signals.notes_apart() { "o.glossyNote = bitcast<i32>(glossy_note);" } else { "" }, 1u64)?
+    text = put_code(text, "/*OE_DF_INDIRECT_OUT*/", if signals.indirect { "o.indirect = indirect_packed;" } else { "" }, 1u64)?
+    let linked = linked_text(text, TextOptions { lighting: true }, bends)?
+    let specialized = signals.specialize_linked(linked)
+    let df_spec = if signals.strip_lamps {
+        replace_wgsl_fn_body(specialized, "fn df_hit_lamps(", "return vec3f(0.0);")
+    } else {
+        move specialized
+    }
+    specialize_forward_vsm(df_spec, vsm_forward_bound)
+}
+
+/// Fullscreen Reverse-Z merge shader copying closer SW-rasterized `ModelVisibility` pixels into
+/// `(vis_hw_gbuf0, vis_hw_gbuf1, canvas.depth)` when SW virtual geometry clusters are active.
+pub fn vis_sw_merge_wgsl() -> str {
+    """
+@group(0) @binding(0) var sw_gbuf0: texture_2d<u32>;
+@group(0) @binding(1) var sw_gbuf1: texture_2d<u32>;
+
+struct SwMergeVert {
+    @builtin(position) pos: vec4<f32>,
+}
+
+struct SwMergeOut {
+    @location(0) gbuf0: vec4<u32>,
+    @location(1) gbuf1: vec4<u32>,
+    @builtin(frag_depth) depth: f32,
+}
+
+@vertex
+fn vis_sw_merge_vs(@builtin(vertex_index) vi: u32) -> SwMergeVert {
+    let x = select(-1.0, 3.0, vi == 1u);
+    let y = select(-1.0, 3.0, vi == 2u);
+    return SwMergeVert(vec4<f32>(x, y, 0.0, 1.0));
+}
+
+@fragment
+fn vis_sw_merge_fs(in: SwMergeVert) -> SwMergeOut {
+    let dims = textureDimensions(sw_gbuf0);
+    let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1));
+    let g0 = textureLoad(sw_gbuf0, px, 0);
+    if (g0.x == 0u) { discard; }
+    let g1 = textureLoad(sw_gbuf1, px, 0);
+    return SwMergeOut(g0, g1, bitcast<f32>(g0.x));
+}
+"""
+}
+
+/// Deferred G-Buffer VisBuffer pixel classifier (`vis_bin_count_gbuf` + `vis_bin_scatter_gbuf`).
+/// Reads `vis_gbuf0` (`vis_hw_models` + merged `ModelVisibility`) and compacts visible model pixels
+/// into per-`SubstrateBinClass` worklists WITHOUT disturbing scenery pixels in the G-Buffer.
+pub fn vis_bin_classify_gbuf_wgsl(subgroups: bool) -> str {
+    let sg_head = if subgroups { "enable subgroups;\n" } else { "" }
+    let count_body = if subgroups {
+        """
+    let is_elect = subgroupElect();
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let match_val = select(0u, 1u, valid && (bin == b));
+        let wave_cnt = subgroupAdd(match_val);
+        if (is_elect && (wave_cnt > 0u)) {
+            atomicAdd(&wg_counts[b], wave_cnt);
+        }
+    }
+"""
+    } else {
+        """
+    if (valid) {
+        atomicAdd(&wg_counts[bin], 1u);
+    }
+"""
+    }
+    let scatter_body = if subgroups {
+        """
+    let is_elect = subgroupElect();
+    var my_local: u32 = 0u;
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let match_val = select(0u, 1u, valid && (bin == b));
+        let wave_cnt = subgroupAdd(match_val);
+        let lane_off = subgroupExclusiveAdd(match_val);
+        var wave_base: u32 = 0u;
+        if (is_elect && (wave_cnt > 0u)) {
+            wave_base = atomicAdd(&wg_counts[b], wave_cnt);
+        }
+        let bcast_base = subgroupBroadcastFirst(wave_base);
+        if (valid && (bin == b)) {
+            my_local = bcast_base + lane_off;
+        }
+    }
+    local_slot = my_local;
+"""
+    } else {
+        """
+    if (valid) {
+        local_slot = atomicAdd(&wg_counts[bin], 1u);
+    }
+"""
+    }
+    """
+${sg_head}struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct VisBinPackedItem {
+    xy_packed: u32,
+    mat_inst: u32,
+}
+
+struct SubstrateSlab {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    info: vec4<u32>,
+}
+
+struct SubstrateMaterial {
+    header: vec4<u32>,
+    inst_ops: array<vec4<u32>, 16>,
+    inst_params: array<vec4<f32>, 16>,
+    slabs: array<SubstrateSlab, 8>,
+}
+
+struct DfModelInstanceCls {
+    mx: vec4<f32>, my: vec4<f32>, mz: vec4<f32>,
+    lx: vec4<f32>, ly: vec4<f32>, lz: vec4<f32>,
+    tint: vec4<f32>,
+    glow: vec4<f32>,
+    response: vec4<f32>,
+    refs: vec4<u32>,
+    uv_xform: vec4<f32>,
+    custom_mat: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> cfg: VisBinConfig;
+@group(0) @binding(1) var vis_gbuf0: texture_2d<u32>;
+@group(0) @binding(2) var vis_gbuf1: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read> materials: array<SubstrateMaterial>;
+@group(0) @binding(4) var<storage, read> inst_mat_map: array<u32>;
+@group(0) @binding(5) var<storage, read_write> bin_state: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> worklist: array<VisBinPackedItem>;
+@group(0) @binding(7) var<storage, read> df_model_instances: array<DfModelInstanceCls>;
+@group(0) @binding(8) var<storage, read> df_model_deltas: array<u32>;
+
+var<workgroup> wg_counts: array<atomic<u32>, 7>;
+var<workgroup> wg_global_base: array<u32, 7>;
+
+fn df_lookup_mat_slot(inst: u32) -> u32 {
+    let map_len = arrayLength(&inst_mat_map);
+    let mat_count = max(cfg.dims.w, 1u);
+    var mslot = inst % mat_count;
+    if (inst < map_len) {
+        let mapped = inst_mat_map[inst];
+        if (mapped != 0xffffffffu) {
+            mslot = min(mapped, mat_count - 1u);
+        }
+    }
+    return mslot;
+}
+
+fn df_slab_for_cls(refs_w: u32) -> vec4<u32> {
+    var row = refs_w >> 8u;
+    if ((refs_w & 0x80000000u) != 0u) {
+        let sh = (((refs_w >> 8u) & 0x7fffffu) - 1u) * 4u;
+        if ((sh + 3u) >= arrayLength(&df_model_deltas)) { return vec4<u32>(0u); }
+        row = df_model_deltas[sh + 3u] >> 8u;
+    }
+    if (row == 0u) { return vec4<u32>(0u); }
+    let head = (row - 1u) * 4u;
+    if ((head + 2u) >= arrayLength(&df_model_deltas)) { return vec4<u32>(0u); }
+    let tag = df_model_deltas[head + 2u];
+    if ((tag & 0x80000000u) == 0u) { return vec4<u32>(0u); }
+    let s = ((tag & 0x7fffffffu) - 1u) * 4u;
+    if ((s + 3u) >= arrayLength(&df_model_deltas)) { return vec4<u32>(0u); }
+    return vec4<u32>(df_model_deltas[s], df_model_deltas[s + 1u], df_model_deltas[s + 2u], df_model_deltas[s + 3u]);
+}
+
+fn df_classify_bin(inst: u32, mslot: u32) -> u32 {
+    var b = min(materials[mslot].header.x, 6u);
+    let ilen = arrayLength(&df_model_instances);
+    if (ilen == 0u) { return b; }
+    let row = df_model_instances[min(inst, ilen - 1u)];
+    let fam = (row.refs.z >> 8u) & 7u;
+    let slab = df_slab_for_cls(row.refs.w);
+    let has_coat = (fam == 1u) || ((slab.x & 255u) > 0u);
+    let has_sheen = (fam == 5u) || ((slab.y & 255u) > 0u);
+    let has_irid = ((slab.y & 0x80000000u) != 0u) && ((slab.z & 0x80000000u) == 0u);
+    if (b == 0u) {
+        if (fam == 3u) {
+            b = select(2u, 4u, has_coat || has_sheen || has_irid);
+        } else if ((fam == 4u) || (fam == 7u)) {
+            b = select(5u, 4u, has_coat || has_sheen || has_irid);
+        } else if (has_coat && (has_sheen || has_irid)) {
+            b = 4u;
+        } else if (has_sheen || has_irid) {
+            b = 3u;
+        } else if (has_coat) {
+            b = 1u;
+        }
+    } else if ((b == 1u) && (has_sheen || has_irid)) {
+        b = 4u;
+    } else if ((b == 3u) && has_coat) {
+        b = 4u;
+    }
+    return b;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_bin_count_gbuf(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx < 7u) { atomicStore(&wg_counts[lidx], 0u); }
+    workgroupBarrier();
+
+    let w = cfg.dims.x;
+    let h = cfg.dims.y;
+    var valid = false;
+    var bin: u32 = 0u;
+
+    if ((gid.x < w) && (gid.y < h)) {
+        let g0 = textureLoad(vis_gbuf0, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
+        if (g0.x != 0u) {
+            let inst = g0.y & 0x7fffffu;
+            let mslot = df_lookup_mat_slot(inst);
+            bin = df_classify_bin(inst, mslot);
+            valid = true;
+        }
+    }
+${count_body}
+    workgroupBarrier();
+    if (lidx < 7u) {
+        let c = atomicLoad(&wg_counts[lidx]);
+        if (c > 0u) {
+            atomicAdd(&bin_state[lidx], c);
+        }
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_bin_scatter_gbuf(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx < 7u) {
+        atomicStore(&wg_counts[lidx], 0u);
+        wg_global_base[lidx] = 0u;
+    }
+    workgroupBarrier();
+
+    let w = cfg.dims.x;
+    let h = cfg.dims.y;
+    var valid = false;
+    var bin: u32 = 0u;
+    var mslot: u32 = 0u;
+    var inst: u32 = 0u;
+    var local_slot: u32 = 0u;
+
+    if ((gid.x < w) && (gid.y < h)) {
+        let g0 = textureLoad(vis_gbuf0, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
+        if (g0.x != 0u) {
+            inst = g0.y & 0x7fffffu;
+            mslot = df_lookup_mat_slot(inst);
+            bin = df_classify_bin(inst, mslot);
+            valid = true;
+        }
+    }
+${scatter_body}
+    workgroupBarrier();
+    if (lidx < 7u) {
+        let c = atomicLoad(&wg_counts[lidx]);
+        if (c > 0u) {
+            wg_global_base[lidx] = atomicAdd(&bin_state[16u + lidx], c);
+        }
+    }
+    workgroupBarrier();
+
+    if (valid) {
+        let base_off = atomicLoad(&bin_state[8u + bin]);
+        let dst = base_off + wg_global_base[bin] + local_slot;
+        if (dst < arrayLength(&worklist)) {
+            let xy = (gid.x & 0xffffu) | ((gid.y & 0xffffu) << 16u);
+            let mi = (mslot & 0xffffu) | ((inst & 0xffffu) << 16u);
+            worklist[dst] = VisBinPackedItem(xy, mi);
+        }
+    }
+}
+"""
+}

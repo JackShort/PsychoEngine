@@ -1,0 +1,708 @@
+/// `ClothAuthorPlugin`, its commands and the description of the cooker.
+namespace pe_cloth
+
+priv fn cook_probe(
+    p: CookedPattern,
+    anchors: std.json.Value,
+    records: std.json.Value,
+    cost: std.json.Value,
+    mut rep: JObj,
+) -> Option<std.json.Value> {
+    let targets = cook_references(p.fabric, anchors)
+    rep.put("dependencies", jstr_slice(targets.view_of()))
+    let transfer_on = match jget(cost, "transfer") { .Some(.Bool { value }) => value, _ => false }
+    let active_off = match jget(cost, "active") { .Some(.Bool { value }) => !value, _ => false }
+    if !targets.is_empty() || transfer_on || active_off {
+        rep.put("probeAvailable", jbool(false))
+        rep.put("probeReason", jstr("Use a project scene for external dependencies, reaction forces or inactive panels."))
+        return .None
+    }
+    let entity = JObj.new()
+    entity.put("id", jstr("rig"))
+    let at_v = Vec.with_capacity<std.json.Value>(3u64)
+    at_v.push(ju32(0u32)); at_v.push(ju32(3u32)); at_v.push(ju32(0u32))
+    entity.put("at", jlist(move at_v))
+    entity.put("components", jclone(records))
+    if jget(p.fabric, "collideOwner") is .Some(.Bool { value: true }) {
+        let shape = JObj.new()
+        shape.put("type", jstr("capsule"))
+        shape.put("radius", jf64(0.282))
+        shape.put("halfHeight", jf64(0.365))
+        let body = JObj.new()
+        body.put("kind", jstr("static"))
+        body.put("shape", shape.build())
+        entity.put("body", body.build())
+    }
+    rep.put("probeAvailable", jbool(true))
+    let terrain = JObj.new()
+    terrain.put("form", jstr("flat"))
+    terrain.put("water", jstr("dry"))
+    let ents = Vec.with_capacity<std.json.Value>(1u64)
+    ents.push(entity.build())
+    let call_args = JObj.new()
+    call_args.put("target", jstr("rig"))
+    let call0 = JObj.new()
+    call0.put("tick", ju32(3u32))
+    call0.put("method", jstr("budget"))
+    call0.put("args", call_args.build())
+    let calls = Vec.with_capacity<std.json.Value>(1u64)
+    calls.push(call0.build())
+    let case_o = JObj.new()
+    case_o.put("ticks", ju32(3u32))
+    case_o.put("terrain", terrain.build())
+    case_o.put("entities", jlist(move ents))
+    case_o.put("calls", jlist(move calls))
+    let probe = JObj.new()
+    probe.put("id", jstr("cloth"))
+    probe.put("case", case_o.build())
+    .Some(probe.build())
+}
+
+pub fn describe_cloth() -> std.json.Value fails { ClothError } {
+    let controls = jparse(CONTROLS_JSON)?
+    let presets_list: [str; 6] = ["banner", "sheet", "cape", "curtain", "sail", "net"]
+    let patterns = JObj.new()
+    for pi in 0u64..6u64 {
+        let preset = presets_list[pi]
+        let doc = JObj.new()
+        doc.put("schema", ju32(1u32))
+        doc.put("preset", jstr(preset))
+        let pat = build_pattern(doc.build(), controls)?
+        let nodes = jlen(jget(pat.mesh, "positions") ?? jnull())
+        let grps = jget(pat.mesh, "groups") ?? jobj_empty()
+        let cols = if preset == "sail" {
+            jlen(jget(grps, "yard") ?? jnull()) / 2u64 - 1u64
+        } else {
+            jlen(jget(grps, "rail") ?? jnull()) - 1u64
+        }
+        let mult: u64 = if preset == "sail" { 2u64 } else { 1u64 }
+        let rows = nodes / ((cols + 1u64) * mult) - 1u64
+        let po = JObj.new()
+        po.put("width", jget(pat.fabric, "width") ?? jf64(1.0))
+        po.put("height", jget(pat.fabric, "height") ?? jf64(1.0))
+        po.put("columns", ju64(cols))
+        po.put("rows", ju64(rows))
+        po.put("nodes", ju64(nodes))
+        po.put("triangles", ju64(jlen(jget(pat.mesh, "triangles") ?? jnull())))
+        po.put("groups", jget(pat.mesh, "groups") ?? jobj_empty())
+        po.put("edgeGroups", jget(pat.mesh, "edgeGroups") ?? jobj_empty())
+        po.put("seams", jget(pat.mesh, "seams") ?? jnull())
+        po.put("attachments", move pat.attachments)
+        po.put("fabric", move pat.fabric)
+        po.put("solver", move pat.solver)
+        po.put("material", move pat.material)
+        patterns.put(preset, po.build())
+    }
+    let mnames = all_mat_names()
+    let mat_ranges = JObj.new()
+    for i in 0u64..9u64 {
+        if mat_bounds(mnames[i]) is .Some((lo, hi)) {
+            let b = JObj.new()
+            b.put("min", jf64(lo)); b.put("max", jf64(hi))
+            mat_ranges.put(mnames[i], b.build())
+        }
+    }
+
+    let fields = JObj.new()
+    fields.put("schema", jstr("1"))
+    fields.put("preset", jstr("Select a named generator or use mesh for indexed input."))
+    fields.put("shape", jstr("width, height in metres and columns, rows in cells. The net has fixed holes. The sail counts columns per half and accepts camber, tension, breakLoad and duration."))
+    fields.put("mesh", jstr("positions, triangles, optional ids, uv, cornerUV, panels, faceIds, groups, edgeGroups and seams. Use zero-based triangle indices and named group members."))
+    fields.put("attachments", jstr("Replace defaults with an array selecting group or vertices. Each has id, optional target, weight, mode, compliance, maxDistance, radius, offset, normal and transfer. Choose local, transform, world or a bound socket or bone."))
+    fields.put("material", jstr("preset plus optional per-property overrides"))
+    fields.put("maps", jstr("Bounded material overrides selecting a vertex group or edgeGroup by property and value."))
+    fields.put("compact", jstr("auto uses mini when possible. full and mini force that layout."))
+    fields.put("rig", jstr("entity, partKey, assetKey, meshId and a bone or socket dictionary of {poseKey}."))
+    fields.put("fabric", jget(controls, "Fabric") ?? jobj_empty())
+    fields.put("solver", jget(controls, "Surface") ?? jobj_empty())
+
+    let sc_size = JObj.new()
+    sc_size.put("width", jparse("[0.08,10]")?)
+    sc_size.put("height", jparse("[0.08,10]")?)
+    let sc_grid = JObj.new()
+    let gc = Vec.with_capacity<std.json.Value>(2u64); gc.push(ju32(1u32)); gc.push(ju64(SAFE_MAX_COUNT))
+    let gr = Vec.with_capacity<std.json.Value>(2u64); gr.push(ju32(1u32)); gr.push(ju64(SAFE_MAX_COUNT))
+    sc_grid.put("columns", jlist(move gc))
+    sc_grid.put("rows", jlist(move gr))
+    sc_grid.put("note", jstr("The net keeps a fixed topology. The sail uses columns per side."))
+    let sc_sail = JObj.new()
+    sc_sail.put("camber", jparse("[-2,2]")?)
+    sc_sail.put("tension", jparse("[0,1]")?)
+    sc_sail.put("breakLoad", jparse("[0,50000]")?)
+    sc_sail.put("duration", jparse("[1,65535]")?)
+    let sc_curtain = JObj.new()
+    sc_curtain.put("folds", jparse("[1,24]")?)
+    sc_curtain.put("depth", jparse("[0,2]")?)
+    let sc_cape = JObj.new()
+    sc_cape.put("flare", jparse("[0,6]")?)
+    sc_cape.put("trail", jparse("[-2,2]")?)
+    let shape_controls = JObj.new()
+    shape_controls.put("size", sc_size.build())
+    shape_controls.put("grid", sc_grid.build())
+    shape_controls.put("sail", sc_sail.build())
+    shape_controls.put("curtain", sc_curtain.build())
+    shape_controls.put("cape", sc_cape.build())
+
+    let anchor_modes: [str; 5] = ["pin", "drive", "tether", "maxDistance", "backstop"]
+    let transfer_modes: [str; 3] = ["none", "script", "auto"]
+    let mesh_example = jparse(r#"{"positions":[[0,0,0],[0,-1,0],[1,0,0]],"triangles":[[0,1,2]],"uv":[[0,1],[0,0],[1,1]],"ids":["port","hem","starboard"],"groups":{"rail":["port","starboard"]}}"#)?
+
+    let units = JObj.new()
+    units.put("distance", jstr("m"))
+    units.put("density", jstr("kg/m\u{00b2}"))
+    units.put("loads", jstr("N"))
+    units.put("speed", jstr("m/s"))
+    units.put("grain", jstr("degrees"))
+    units.put("compliance", jstr("m/N"))
+    units.put("tick", jstr("1/60 s"))
+
+    let mini = JObj.new()
+    mini.put("vertices", ju32(16u32))
+    mini.put("triangles", ju32(24u32))
+    mini.put("edges", ju32(40u32))
+    mini.put("bends", ju32(36u32))
+    mini.put("stitches", ju32(8u32))
+    mini.put("attachments", ju32(4u32))
+    mini.put("renderVertices", ju32(64u32))
+    mini.put("renderTriangles", ju32(64u32))
+
+    let lim = JObj.new()
+    lim.put("vertices", ju64(SAFE_MAX_COUNT))
+    lim.put("triangles", ju64(SAFE_MAX_COUNT))
+    lim.put("edges", ju64(SAFE_MAX_COUNT))
+    lim.put("bends", ju64(SAFE_MAX_COUNT))
+    lim.put("seamChains", ju64(SAFE_MAX_COUNT))
+    lim.put("stitches", ju64(SAFE_MAX_COUNT))
+    lim.put("attachments", ju64(SAFE_MAX_COUNT))
+    lim.put("maps", ju64(SAFE_MAX_COUNT))
+    lim.put("renderVertices", ju64(SAFE_MAX_COUNT))
+    lim.put("renderTriangles", ju64(SAFE_MAX_COUNT))
+    lim.put("work", ju32(SAFE_MAX_U32))
+    lim.put("contactsPerPanel", ju64(SAFE_MAX_COUNT))
+    lim.put("sceneCasts", ju32(SAFE_MAX_U32))
+    lim.put("documentBytes", ju64(MAX_SOURCE_BYTES))
+    lim.put("mini", mini.build())
+
+    let workflow: [str; 3] = [
+        "Call cloth.create with a preset. Keep the source product as a project document.",
+        "Inspect or edit using inline source. Merge patches replace arrays and null removes overrides.",
+        "Compile, inspect records, and bind under PluginData cloth.* or Extensions.cloth after review.",
+    ]
+    let rt_outputs: [str; 4] = ["source", "records", "ids", "probe"]
+    let runtime = JObj.new()
+    runtime.put("binding", jstr("component records"))
+    runtime.put("render", jstr("identity attachment with independently split UV corners"))
+    runtime.put("outputs", jstr_slice(rt_outputs[0u64..4u64]))
+    runtime.put("config", jbool(true))
+
+    let all_presets: [str; 7] = ["banner", "sheet", "cape", "curtain", "sail", "net", "mesh"]
+    let o = JObj.new()
+    o.put("version", ju32(1u32))
+    o.put("document", jstr("Cloth recipe"))
+    o.put("methods", jparse(TOOLS_JSON)?)
+    o.put("presets", jstr_slice(all_presets[0u64..7u64]))
+    o.put("fields", fields.build())
+    o.put("patternDefaults", patterns.build())
+    o.put("shapeControls", shape_controls.build())
+    o.put("anchorModes", jstr_slice(anchor_modes[0u64..5u64]))
+    o.put("transferModes", jstr_slice(transfer_modes[0u64..3u64]))
+    o.put("meshExample", move mesh_example)
+    o.put("materialRanges", mat_ranges.build())
+    o.put("materials", jparse(PRESETS_JSON)?)
+    o.put("units", units.build())
+    o.put("limits", lim.build())
+    o.put("workflow", jstr_slice(workflow[0u64..3u64]))
+    o.put("runtime", runtime.build())
+    o.build()
+}
+
+/// Pure Blood Cloth cooker entry point supporting `describe`, `create`, `edit`, `validate`, `compile`, `load`.
+pub fn cook_tool(method: str, args: std.json.Value) -> std.json.Value fails { ClothError } {
+    if !j_is_object(args) { fail cook_err("args", "expected an object") }
+    if method == "describe" {
+        let empty_allowed: [str; 0] = []
+        cook_check_fields(args, "args", empty_allowed)?
+        return describe_cloth()?
+    }
+    if !(method == "create" || method == "edit" || method == "validate" || method == "compile" || method == "load") {
+        fail cook_err("method", "unknown Cloth tool")
+    }
+    let doc = if method == "create" {
+        let d = jclone(args)
+        if !jhas(d, "schema") { jset(mut d, "schema", ju32(1u32)) }
+        if !jhas(d, "preset") {
+            jset(mut d, "preset", jstr(if jhas(d, "mesh") { "mesh" } else { "banner" }))
+        }
+        move d
+    } else {
+        if method == "edit" {
+            let a_ed: [str; 3] = ["source", "patch", "expected"]
+            cook_check_fields(args, "args", a_ed)?
+        } else if method == "load" {
+            let a_ld: [str; 2] = ["source", "wind"]
+            cook_check_fields(args, "args", a_ld)?
+        } else {
+            let a_s: [str; 1] = ["source"]
+            cook_check_fields(args, "args", a_s)?
+        }
+        let .Some(d) = jget(args, "source") else {
+            fail cook_err("source", "attach an editable Cloth document")
+        }
+        if !j_is_object(d) { fail cook_err("source", "expected an object") }
+        let sch_ok = match jget(d, "schema") { .Some(v) => j_as_u64(v) == .Some(1u64), .None => false }
+        if !sch_ok { fail cook_err("schema", "expected Cloth document version 1") }
+        if method == "edit" {
+            if jget(args, "expected") is .Some(exp) {
+                if j_as_str(exp) != .Some(canonical_sha256(d)) {
+                    fail cook_err("expected", "source changed, inspect it again")
+                }
+            }
+            let patch = jget(args, "patch") ?? jnull()
+            if !j_is_object(patch) || jlen(patch) == 0u64 || jhas(patch, "schema") {
+                fail cook_err("patch", "edit at least one field and keep schema fixed")
+            }
+            jmerge(mut d, patch)
+        }
+        move d
+    }
+
+    let doc_enc = jencode_sorted_raw(doc)
+    let doc_bytes: [u8] = doc_enc
+    if doc_bytes.len() > MAX_SOURCE_BYTES { fail cook_err("source", "document exceeds maximum size") }
+    let controls = jparse(CONTROLS_JSON)?
+    let p = build_pattern(doc, controls)?
+    let m = cook_mesh(p.mesh)?
+    for i in 0u64..m.xyz.len() {
+        let px = m.xyz[i][0u64].to_f32()
+        let py = m.xyz[i][1u64].to_f32()
+        let pz = m.xyz[i][2u64].to_f32()
+        if px * px + py * py + pz * pz > 1.0e8f32 {
+            fail cook_err("mesh.positions", "a vertex is more than 10000 m from the origin")
+        }
+    }
+    let (textile, material) = cook_material(p, m, doc)?
+    let anchors = cook_anchors(p, mut m, doc)?
+    let cost = cook_budget(m, p, anchors)?
+
+    let idx_obj = JObj.new()
+    for ii in 0u64..m.index.len() {
+        if m.index.key_at(ii) is .Some(k) && m.index.val_at_view(ii) is .Some(vi) {
+            idx_obj.put(k.to_owned(), ju64(vi))
+        }
+    }
+    let rest_obj = JObj.new()
+    rest_obj.put("surface", jclone(m.surface))
+    rest_obj.put("ids", idx_obj.build())
+    rest_obj.put("panels", jget(p.mesh, "panels") ?? jnull())
+    rest_obj.put("faces", jget(m.names, "faces") ?? jnull())
+    rest_obj.put("pairs", jget(m.stitches, "pairs") ?? jnull())
+    rest_obj.put("seams", jget(m.stitches, "seam") ?? jnull())
+    let rest_sha = canonical_sha256(rest_obj.build())
+
+    let bind_obj = JObj.new()
+    bind_obj.put("rest", jstr(rest_sha))
+    bind_obj.put("render", jclone(m.render))
+    bind_obj.put("anchors", jclone(anchors))
+    let binding_sha = canonical_sha256(bind_obj.build())
+
+    let topo_tok = stable_token(rest_sha)?
+    let bind_tok = stable_token(binding_sha)?
+    jset(mut m.surface, "topology", ju32(topo_tok))
+    jset(mut m.surface, "binding", ju32(bind_tok))
+    jmerge(mut m.surface, p.solver)
+    let (records, layout) = cook_records(m, p, anchors, textile, controls, doc)?
+
+    let total_area: f64 = 0.0
+    for i in 0u64..m.areas.len() { total_area = total_area + m.areas[i] }
+    let cnt = JObj.new()
+    cnt.put("nodes", ju64(m.xyz.len()))
+    cnt.put("triangles", ju64(m.faces.len()))
+    cnt.put("links", ju64(m.links.len()))
+    cnt.put("hinges", ju64(m.hinges.len()))
+    cnt.put("stitches", jget(m.stitches, "count") ?? ju32(0u32))
+    cnt.put("mounts", jget(anchors, "count") ?? ju32(0u32))
+    cnt.put("renderVertices", jget(m.render, "vertices") ?? ju32(0u32))
+    cnt.put("renderFaces", jget(m.render, "triangles") ?? ju32(0u32))
+
+    let rep = JObj.new()
+    rep.put("valid", jbool(true))
+    rep.put("schema", ju32(1u32))
+    rep.put("preset", jget(doc, "preset") ?? jstr(""))
+    rep.put("layout", jstr(layout))
+    rep.put("sourceSha256", jstr(canonical_sha256(doc)))
+    rep.put("restSha256", jstr(rest_sha))
+    rep.put("bindingSha256", jstr(binding_sha))
+    rep.put("assetSha256", jstr(canonical_sha256(records)))
+    rep.put("topology", ju32(topo_tok))
+    rep.put("binding", ju32(bind_tok))
+    rep.put("counts", cnt.build())
+    let mass_kg = jget(material, "massKg") ?? jf64(0.0)
+    rep.put("material", move material)
+    rep.put("massKg", mass_kg)
+    rep.put("areaM2", jf64(total_area))
+    rep.put("diagnostics", jclone(m.diagnostics))
+    rep.put("cost", jclone(cost))
+    let probe_opt = cook_probe(p, anchors, records, cost, mut rep)
+
+    if method == "load" {
+        rep.put("load", cook_load(p, m, textile, jget(args, "wind") ?? jnull())?)
+    }
+    if method == "create" || method == "edit" {
+        rep.put("source", move doc)
+    }
+    if method == "create" || method == "edit" || method == "compile" {
+        rep.put("records", move records)
+        rep.put("ids", move m.names)
+        if probe_opt is .Some(probe_val) {
+            rep.put("probe", move probe_val)
+        }
+    }
+    rep.build()
+}
+
+// ============================================================================
+// `pe_plugin.AuthorPlugin` Implementation (9 Commands + 16 @component Schemas)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ClothAuthorPlugin {}
+
+impl pe_plugin.AuthorPlugin for ClothAuthorPlugin {
+    fn id(_p: ClothAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn register_commands(_p: ClothAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        // 6 Cooker commands (read-only)
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.describe", domain: "cloth", grant: .None, effect: .Read,
+            signature: "",
+            result: "version:integer document presets:array patternDefaults:object materials:object limits:object",
+            summary: "Inspect supported Cloth patterns, indexed mesh fields, material presets, attachment modes, edit syntax, and solver limits.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.create", domain: "cloth", grant: .None, effect: .Read,
+            signature: "preset? shape?:object material?:object fabric?:object solver?:object attachments?:array mesh?:object maps?:array compact?",
+            result: "valid:boolean source:object records:object ids:object assetSha256",
+            summary: "Create a Cloth v1 recipe document (banner, sheet, cape, curtain, net, sail, or mesh) and compile typed component records.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.edit", domain: "cloth", grant: .None, effect: .Read,
+            signature: "source:object patch:object expected?",
+            result: "valid:boolean source:object records:object ids:object assetSha256",
+            summary: "Apply a JSON merge patch to a Cloth source document, recalculate geometry, and refuse invalid changes.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.validate", domain: "cloth", grant: .None, effect: .Read,
+            signature: "source:object",
+            result: "valid:boolean counts:object material:object diagnostics:object cost:object",
+            summary: "Validate an editable Cloth source against solver capacities and report physical mass, panel boundaries, seam counts, and work cost.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.compile", domain: "cloth", grant: .None, effect: .Read,
+            signature: "source:object",
+            result: "valid:boolean records:object ids:object assetSha256",
+            summary: "Derive typed Cloth component records and stable ID tables.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.load", domain: "cloth", grant: .None, effect: .Read,
+            signature: "source:object wind:array",
+            result: "valid:boolean load:object",
+            summary: "Estimate steady aerodynamic pressure and tangential drag force (N) and torque (N m) on a rest cloth mesh under a world wind vector.",
+        })?
+        // 3 Project commands with explicit Grants
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.configure", domain: "cloth", grant: .Some(.Stage), effect: .Edit,
+            signature: "base level? value:object",
+            result: "revision details:object",
+            summary: "Set game.pluginConfigs.cloth with solver, wind, capacity, collider, panel, and garment configuration.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.clear", domain: "cloth", grant: .Some(.Stage), effect: .Edit,
+            signature: "base level?",
+            result: "revision details:object",
+            summary: "Remove game.pluginConfigs.cloth so cloth becomes dormant unless entities declare cloth components.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.inspect", domain: "cloth", grant: .Some(.Read), effect: .Read,
+            signature: "revision? level?",
+            result: "revision configured:boolean active:boolean config:object limits:object",
+            summary: "Inspect authored game.pluginConfigs.cloth and runtime budget limits.",
+        })?
+    }
+
+    fn register_schemas(_p: ClothAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_FABRIC, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Physical cloth fabric material, aerodynamic pressure/skin drag, wind, obstacle collision, and reaction coupling.",
+            schema_json: std.Component.component_schema_json<FabricMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_REACTION_BODY, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Authorizes a dynamic rigid body to receive reaction force and torque impulses from attached cloth.",
+            schema_json: std.Component.component_schema_json<ReactionBodyMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_SURFACE, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Indexed triangle-mesh cloth topology, solver substeps/iterations, contact budgets, and diagnostic overlay mode.",
+            schema_json: std.Component.component_schema_json<SurfaceMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_TEXTILE, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Per-node physical density/thickness/friction/damping/mass and anisotropic warp/weft/shear/bend compliance.",
+            schema_json: std.Component.component_schema_json<TextileMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_ANCHORS, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Named cloth attachment groups binding mesh nodes to bodies, world space, sockets, or skeletal bones.",
+            schema_json: std.Component.component_schema_json<AnchorsMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_STITCHES, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Tearable seam stitches joining cloth boundary pairs with compliance, break load, and overload duration.",
+            schema_json: std.Component.component_schema_json<StitchesMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_RENDER, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Render-mesh UV and barycentric skinning map projecting simulated cloth triangles onto display geometry.",
+            schema_json: std.Component.component_schema_json<RenderMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_SCATTER, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "GPU vertex-scatter slot mapping indexed cloth deformation outputs into the core vertex-delta stream.",
+            schema_json: std.Component.component_schema_json<ScatterMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_PLAYBACK, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Deterministic keyframe playback and seek state for pre-recorded cloth timelines.",
+            schema_json: std.Component.component_schema_json<PlaybackMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_GARMENT, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Cosmetic GPU-draped garment (cape/cloak/banner) attached to an actor or skeletal joint.",
+            schema_json: std.Component.component_schema_json<GarmentMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_WARDROBE, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Batched cosmetic wardrobe driving multiple actor garments from one shared wind and LOD range.",
+            schema_json: std.Component.component_schema_json<WardrobeMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_GARMENT_SET, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Grouped cosmetic garments sharing dimensions, orientation, wind, and optional skeletal joint.",
+            schema_json: std.Component.component_schema_json<GarmentSetMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_SUPPORT_START, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Initial velocity and angular velocity override for moving support obstacle bodies.",
+            schema_json: std.Component.component_schema_json<SupportStartMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_QUALITY_RANGE, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Distance-based cosmetic LOD and distant-clip representation switching for non-authoritative cloth.",
+            schema_json: std.Component.component_schema_json<QualityRangeMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_EDGE_CURVES, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Signed cubic boundary curves smoothing open cloth rims in GPU shaders.",
+            schema_json: std.Component.component_schema_json<EdgeCurvesMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_EMBLEM, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "32-bit-packed heraldic motif bitmask rendered onto indexed cloth surfaces.",
+            schema_json: std.Component.component_schema_json<EmblemMeta>(),
+        })?
+    }
+
+    fn execute_command(
+        _p: ClothAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
+        }
+        let cooker_names: [str; 6] = [
+            "cloth.describe", "cloth.create", "cloth.edit",
+            "cloth.validate", "cloth.compile", "cloth.load",
+        ]
+        for i in 0u64..6u64 {
+            if cmd == cooker_names[i] {
+                let short_m = cmd[6u64..cmd.len()]
+                let res = cook_tool(short_m, args) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+                }
+                return jencode_ordered(res)
+            }
+        }
+        if cmd == "cloth.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let (cfg, cfg_val) = checked_authored_cloth(args)?
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
+            let serialized = jencode_canonical(jclone(cfg_val))
+            let game_rec = ctx.record("game.json")?
+            if game_rec is .Some(game_text) {
+                let game = std.json.Value.parse(game_text) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json record" }
+                }
+                if level_opt is .Some(level_id) {
+                    let play_opt = jget(game, "play")
+                    let levels_opt: Option<std.json.Value> = match play_opt { .Some(p) => jget(p, "levels"), .None => .None }
+                    let scenes_opt: Option<std.json.Value> = match levels_opt { .Some(l) => jget(l, "scenes"), .None => .None }
+                    let .Some(scenes) = scenes_opt else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "set level.configure first" }
+                    }
+                    if !jhas(scenes, level_id) {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "unknown level ${level_id}" }
+                    }
+                }
+                let pcfgs = match jget(game, "pluginConfigs") {
+                    .Some(pc) => if j_is_object(pc) { pc } else { jobj_empty() }
+                    .None => jobj_empty()
+                }
+                jset(mut pcfgs, PLUGIN_ID.clone(), jclone(cfg_val))
+                jset(mut game, "pluginConfigs", move pcfgs)
+                ctx.write("game.json", jencode_ordered(game))
+            }
+            let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), serialized)
+            let out = JObj.new()
+            out.put("revision", jstr(ctx.revision))
+            out.put("level", match level_opt { .Some(l) => jstr(l), .None => jnull() })
+            out.put("configured", jbool(true))
+            out.put("panels", ju64(cfg.panels.len()))
+            out.put("garments", ju64(cfg.garments.len()))
+            out.put("colliders", ju64(cfg.colliders.len()))
+            out.put("config", move cfg_val)
+            return jencode_canonical(out.build())
+        }
+        if cmd == "cloth.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
+            let game_rec = ctx.record("game.json")?
+            let cleared = false
+            if game_rec is .Some(game_text) {
+                let game = std.json.Value.parse(game_text) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json record" }
+                }
+                if level_opt is .Some(level_id) {
+                    let play_opt = jget(game, "play")
+                    let levels_opt: Option<std.json.Value> = match play_opt { .Some(p) => jget(p, "levels"), .None => .None }
+                    let scenes_opt: Option<std.json.Value> = match levels_opt { .Some(l) => jget(l, "scenes"), .None => .None }
+                    let .Some(scenes) = scenes_opt else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "set level.configure first" }
+                    }
+                    if !jhas(scenes, level_id) {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "unknown level ${level_id}" }
+                    }
+                }
+                let pcfgs = match jget(game, "pluginConfigs") {
+                    .Some(pc) => if j_is_object(pc) { pc } else { jobj_empty() }
+                    .None => jobj_empty()
+                }
+                if jhas(pcfgs, PLUGIN_ID) {
+                    jremove(mut pcfgs, PLUGIN_ID)
+                    jset(mut game, "pluginConfigs", move pcfgs)
+                    ctx.write("game.json", jencode_ordered(game))
+                    cleared = true
+                }
+                let _ = ctx.plugin_configs.remove(PLUGIN_ID)
+            } else {
+                cleared = ctx.plugin_configs.remove(PLUGIN_ID).is_some()
+            }
+            let out = JObj.new()
+            out.put("revision", jstr(ctx.revision))
+            out.put("level", match level_opt { .Some(l) => jstr(l), .None => jnull() })
+            out.put("cleared", jbool(cleared))
+            out.put("active", jbool(false))
+            return jencode_canonical(out.build())
+        }
+        if cmd == "cloth.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
+            let game_rec = ctx.record("game.json")?
+            let configured = false
+            let presentation_only = false
+            let cfg_val = ClothConfig.default().to_json_norm0()
+            let scene_name = "main"
+            let fabrics = 0u64
+            let surfaces = 0u64
+            let garments = 0u64
+            let wardrobes = 0u64
+            let reactions = 0u64
+            if game_rec is .Some(game_text) {
+                let game = std.json.Value.parse(game_text) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json record" }
+                }
+                if jget(game, "scene") is .Some(sc) {
+                    if j_as_str(sc) is .Some(sn) { scene_name = sn }
+                }
+                if level_opt is .Some(level_id) {
+                    let play_opt = jget(game, "play")
+                    let levels_opt: Option<std.json.Value> = match play_opt { .Some(p) => jget(p, "levels"), .None => .None }
+                    let scenes_opt: Option<std.json.Value> = match levels_opt { .Some(l) => jget(l, "scenes"), .None => .None }
+                    let .Some(scenes) = scenes_opt else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "set level.configure first" }
+                    }
+                    let .Some(lvl_sc) = jget(scenes, level_id) else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "unknown level ${level_id}" }
+                    }
+                    if j_as_str(lvl_sc) is .Some(sn) { scene_name = sn }
+                }
+                if jget(game, "pluginConfigs") is .Some(pcfgs) {
+                    if jget(pcfgs, PLUGIN_ID) is .Some(raw_cfg) {
+                        configured = true
+                        let cfg = ClothConfig.from_json(raw_cfg) catch { ClothError { .. } => ClothConfig.default() }
+                        cfg_val = authored_cloth_config(cfg,raw_cfg)
+                        presentation_only = only_presentation_cloth(raw_cfg)
+                    }
+                }
+                if ctx.record("scenes/${scene_name}.scene.json")? is .Some(scene_text) {
+                    let scene = std.json.Value.parse(scene_text) catch { std.json.Bad { .. } => jobj_empty() }
+                    if jget(scene, "entities") is .Some(.List { items }) {
+                        for i in 0u64..items.len() {
+                            let comps = jget(items[i], "components") ?? jobj_empty()
+                            let pd = jget(comps, "PluginData") ?? jobj_empty()
+                            if jhas(pd, COMP_FABRIC) { fabrics += 1u64 }
+                            if jhas(pd, COMP_SURFACE) { surfaces += 1u64 }
+                            if jhas(pd, COMP_GARMENT) { garments += 1u64 }
+                            if jhas(pd, COMP_WARDROBE) { wardrobes += 1u64 }
+                            if jhas(pd, COMP_REACTION_BODY) { reactions += 1u64 }
+                        }
+                    }
+                }
+            } else if ctx.plugin_configs.get_cloned(PLUGIN_ID) is .Some(s) {
+                configured = true
+                let v = std.json.Value.parse(s) catch { std.json.Bad { .. } => jobj_empty() }
+                let cfg = ClothConfig.from_json(v) catch { ClothError { .. } => ClothConfig.default() }
+                cfg_val = authored_cloth_config(cfg,v)
+                presentation_only = only_presentation_cloth(v)
+            }
+            let active = (configured && !presentation_only) || fabrics > 0u64 || surfaces > 0u64 || garments > 0u64 || wardrobes > 0u64
+            let lim = JObj.new()
+            lim.put("maxPanels", ju64(SAFE_MAX_COUNT))
+            lim.put("maxSheets", ju64(SAFE_MAX_COUNT))
+            lim.put("maxGarments", ju64(SAFE_MAX_COUNT))
+            lim.put("workBudget", ju32(SAFE_MAX_U32))
+            lim.put("defaultMaxPanels", ju64(DEFAULT_MAX_PANELS))
+            lim.put("defaultMaxSheets", ju64(DEFAULT_MAX_SHEETS))
+            lim.put("defaultMaxGarments", ju64(DEFAULT_MAX_GARMENTS))
+            lim.put("defaultWorkBudget", ju32(DEFAULT_WORK_BUDGET))
+            let ent_counts = JObj.new()
+            ent_counts.put("fabrics", ju64(fabrics))
+            ent_counts.put("surfaces", ju64(surfaces))
+            ent_counts.put("garments", ju64(garments))
+            ent_counts.put("wardrobes", ju64(wardrobes))
+            ent_counts.put("reactionBodies", ju64(reactions))
+            let out = JObj.new()
+            out.put("revision", jstr(ctx.revision))
+            out.put("configured", jbool(configured))
+            out.put("active", jbool(active))
+            out.put("config", move cfg_val)
+            out.put("entities", ent_counts.build())
+            out.put("limits", lim.build())
+            return jencode_canonical(out.build())
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }
+    }
+}

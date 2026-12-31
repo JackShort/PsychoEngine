@@ -1,0 +1,389 @@
+/// The ring buffer of one live subject.
+namespace pe_cinema
+
+// ============================================================================
+// 3. Time-Indexed Fixed-Capacity Ring Buffer (`LiveLinkSubjectBuffer`)
+// ============================================================================
+
+/// A single timecode-stamped frame stored inside `LiveLinkSubjectBuffer`.
+pub struct LiveLinkFrame {
+    pub timecode: SmpteTimecode
+    pub subframe: f64
+    pub timestamp_sec: f64
+    pub arrival_sec: f64
+    pub payload: LiveLinkFramePayload
+}
+
+@deterministic
+pub fn LiveLinkFrame.from_timecode(
+    timecode: SmpteTimecode,
+    subframe_in: f64,
+    arrival_sec_in: f64,
+    move payload: LiveLinkFramePayload,
+) -> LiveLinkFrame {
+    let subframe = pe_math.f64_clamp(ll_finite_or(subframe_in, 0.0), 0.0, 0.999999)
+    let ts = timecode.to_seconds() + subframe * timecode.rate.frame_duration_sec()
+    let arrival = ll_finite_or(arrival_sec_in, ts)
+    LiveLinkFrame {
+        timecode
+        subframe
+        timestamp_sec: ts
+        arrival_sec: arrival
+        payload: move payload
+    }
+}
+
+@deterministic
+pub fn LiveLinkFrame.clone_frame(f: LiveLinkFrame) -> LiveLinkFrame {
+    LiveLinkFrame {
+        timecode: f.timecode
+        subframe: f.subframe
+        timestamp_sec: f.timestamp_sec
+        arrival_sec: f.arrival_sec
+        payload: f.payload.clone_payload()
+    }
+}
+
+/// Evaluation result returned by `LiveLinkSubjectBuffer.evaluate_*`.
+pub struct LiveLinkEvaluatedFrame {
+    pub subject_name: str
+    pub role: LiveLinkRoleKind
+    pub evaluated_timecode: SmpteTimecode
+    pub evaluated_sec: f64
+    pub alpha: f64
+    pub interpolated: bool
+    pub stale: bool
+    pub payload: LiveLinkFramePayload
+}
+
+/// Fixed-capacity circular ring buffer for a single LiveLink subject.
+/// Never calls `Vec.remove(0)`; supports jitter buffering, latency compensation,
+/// out-of-order insertion, shortest-arc SLERP interpolation, and stale timeout detection.
+pub struct LiveLinkSubjectBuffer {
+    pub subject_name: str
+    pub role: LiveLinkRoleKind
+    pub rate: SmpteFrameRate
+    pub capacity: u64
+    /// Evaluation latency offset / jitter buffer (seconds subtracted from target eval time).
+    pub eval_offset_sec: f64
+    /// Timeout threshold (seconds since `last_arrival_sec`) after which subject is flagged stale.
+    pub stale_timeout_sec: f64
+    pub last_arrival_sec: f64
+    pub has_arrival: bool
+    pub dropped_late_packets: u64
+    pub skeleton_meta: LiveLinkSkeletonMeta
+    pub blendshape_names: Vec<str>
+    /// Fixed-capacity circular storage (logical index `i` -> physical `(head + i) % capacity`).
+    slots: Vec<LiveLinkFrame>
+    head: u64
+    len: u64
+}
+
+@deterministic
+pub fn LiveLinkSubjectBuffer.new(
+    subject_name: str,
+    role: LiveLinkRoleKind,
+    rate: SmpteFrameRate,
+    capacity_in: u64,
+    eval_offset_sec: f64,
+    stale_timeout_sec: f64,
+) -> LiveLinkSubjectBuffer {
+    let cap = if capacity_in == 0u64 {
+        16u64
+    } else if capacity_in > LLK1_MAX_RING_CAPACITY {
+        LLK1_MAX_RING_CAPACITY
+    } else {
+        capacity_in
+    }
+    LiveLinkSubjectBuffer {
+        subject_name: subject_name.clone()
+        role
+        rate
+        capacity: cap
+        eval_offset_sec: pe_math.f64_max(ll_finite_or(eval_offset_sec, 0.0), 0.0)
+        stale_timeout_sec: pe_math.f64_max(ll_finite_or(stale_timeout_sec, 0.5), 0.001)
+        last_arrival_sec: 0.0
+        has_arrival: false
+        dropped_late_packets: 0u64
+        skeleton_meta: LiveLinkSkeletonMeta.empty()
+        blendshape_names: Vec.new<str>()
+        slots: Vec.with_capacity<LiveLinkFrame>(cap)
+        head: 0u64
+        len: 0u64
+    }
+}
+
+@deterministic
+pub fn LiveLinkSubjectBuffer.clone_buffer(b: LiveLinkSubjectBuffer) -> LiveLinkSubjectBuffer {
+    let bnames = Vec.with_capacity<str>(b.blendshape_names.len())
+    for i in 0u64..b.blendshape_names.len() { bnames.push(b.blendshape_names[i].clone()) }
+    let sl = Vec.with_capacity<LiveLinkFrame>(b.slots.len())
+    for i in 0u64..b.slots.len() { sl.push(b.slots[i].clone_frame()) }
+    LiveLinkSubjectBuffer {
+        subject_name: b.subject_name.clone()
+        role: b.role
+        rate: b.rate
+        capacity: b.capacity
+        eval_offset_sec: b.eval_offset_sec
+        stale_timeout_sec: b.stale_timeout_sec
+        last_arrival_sec: b.last_arrival_sec
+        has_arrival: b.has_arrival
+        dropped_late_packets: b.dropped_late_packets
+        skeleton_meta: b.skeleton_meta.clone_meta()
+        blendshape_names: move bnames
+        slots: move sl
+        head: b.head
+        len: b.len
+    }
+}
+
+@deterministic
+@inline
+pub fn LiveLinkSubjectBuffer.buffered_len(b: LiveLinkSubjectBuffer) -> u64 { b.len }
+
+@deterministic
+@inline
+pub fn LiveLinkSubjectBuffer.is_empty(b: LiveLinkSubjectBuffer) -> bool { b.len == 0u64 }
+
+@deterministic
+@inline
+fn LiveLinkSubjectBuffer.phys_idx(b: LiveLinkSubjectBuffer, logical: u64) -> u64 {
+    (b.head + logical) % b.capacity
+}
+
+/// Returns `true` if no frames have arrived or `(current_clock_sec - last_arrival_sec) > stale_timeout_sec`.
+@deterministic
+pub fn LiveLinkSubjectBuffer.is_stale(b: LiveLinkSubjectBuffer, current_clock_sec: f64) -> bool {
+    if !b.has_arrival || b.len == 0u64 { return true }
+    if !std.f64.is_finite(current_clock_sec) { return true }
+    let age = current_clock_sec - b.last_arrival_sec
+    age > b.stale_timeout_sec
+}
+
+@deterministic
+pub fn LiveLinkSubjectBuffer.set_skeleton_meta(mut b: LiveLinkSubjectBuffer, move meta: LiveLinkSkeletonMeta) {
+    b.skeleton_meta = move meta
+}
+
+@deterministic
+pub fn LiveLinkSubjectBuffer.set_blendshape_names(mut b: LiveLinkSubjectBuffer, names: [str]) {
+    b.blendshape_names.clear()
+    for i in 0u64..names.len() { b.blendshape_names.push(names[i].clone()) }
+}
+
+/// Floating-origin rebasing of buffered world-space Transform/Camera translations.
+@deterministic
+pub fn LiveLinkSubjectBuffer.shift_frame(mut b: LiveLinkSubjectBuffer, delta: pe_math.Vec3) {
+    if b.len == 0u64 { return }
+    let d = pe_math.DVec3 { x: delta.x.to_f64(), y: delta.y.to_f64(), z: delta.z.to_f64() }
+    for i in 0u64..b.len {
+        let p = b.phys_idx(i)
+        if b.slots[p].payload is .Transform { data } {
+            let tr = LiveLinkTransformData {
+                translation: data.translation.add(d)
+                rotation: data.rotation
+                scale: data.scale
+            }
+            b.slots[p].payload = .Transform { data: move tr }
+        } else if b.slots[p].payload is .Camera { data } {
+            let cam = LiveLinkCameraData {
+                transform: LiveLinkTransformData {
+                    translation: data.transform.translation.add(d)
+                    rotation: data.transform.rotation
+                    scale: data.transform.scale
+                }
+                fov_deg: data.fov_deg
+                focal_length_mm: data.focal_length_mm
+                aperture: data.aperture
+                focus_distance_m: data.focus_distance_m
+                filmback_width_mm: data.filmback_width_mm
+                filmback_height_mm: data.filmback_height_mm
+            }
+            b.slots[p].payload = .Camera { data: move cam }
+        }
+    }
+}
+
+/// Inserts a `LiveLinkFrame` in time-sorted order into the fixed-capacity ring buffer.
+/// O(1) fast path for in-order packets; O(K) swap-insertion for out-of-order jitter packets.
+/// Rejects role mismatch or non-finite timestamps cleanly without panicking.
+@deterministic
+pub fn LiveLinkSubjectBuffer.push_frame(mut b: LiveLinkSubjectBuffer, move frame: LiveLinkFrame) -> bool {
+    if frame.payload.role_kind() != b.role { return false }
+    if !std.f64.is_finite(frame.timestamp_sec) || !std.f64.is_finite(frame.arrival_sec) { return false }
+
+    if !b.has_arrival || frame.arrival_sec > b.last_arrival_sec {
+        b.last_arrival_sec = frame.arrival_sec
+        b.has_arrival = true
+    }
+
+    // Empty ring buffer
+    if b.len == 0u64 {
+        if b.slots.is_empty() {
+            b.slots.push(move frame)
+        } else {
+            b.slots[0u64] = move frame
+        }
+        b.head = 0u64
+        b.len = 1u64
+        return true
+    }
+
+    // Check duplicate timestamp overwrite first (fast scan from newest)
+    let tail_phys = b.phys_idx(b.len - 1u64)
+    let tail_ts = b.slots[tail_phys].timestamp_sec
+    if std.f64.abs(frame.timestamp_sec - tail_ts) <= 1e-12 {
+        b.slots[tail_phys] = move frame
+        return true
+    }
+
+    // If buffer is full and incoming packet is strictly older than oldest buffered frame, drop it.
+    let head_ts = b.slots[b.head].timestamp_sec
+    if b.len == b.capacity && frame.timestamp_sec < head_ts {
+        b.dropped_late_packets += 1u64
+        return false
+    }
+
+    // Check if an existing interior slot matches exact timestamp -> overwrite in-place
+    if frame.timestamp_sec < tail_ts {
+        for i in 0u64..b.len {
+            let p = b.phys_idx(i)
+            if std.f64.abs(b.slots[p].timestamp_sec - frame.timestamp_sec) <= 1e-12 {
+                b.slots[p] = move frame
+                return true
+            }
+        }
+    }
+
+    // Append at ring tail (evicting oldest slot at `head` in O(1) when at capacity)
+    if b.len < b.capacity {
+        let write_phys = b.phys_idx(b.len)
+        if write_phys == b.slots.len() {
+            b.slots.push(move frame)
+        } else {
+            b.slots[write_phys] = move frame
+        }
+        b.len += 1u64
+    } else {
+        b.slots[b.head] = move frame
+        b.head = (b.head + 1u64) % b.capacity
+    }
+
+    // If packet arrived out-of-order, bubble backward inside ring to preserve monotonic timestamps.
+    let cur = b.len - 1u64
+    while cur > 0u64 {
+        let p_cur = b.phys_idx(cur)
+        let p_prev = b.phys_idx(cur - 1u64)
+        if b.slots[p_cur].timestamp_sec < b.slots[p_prev].timestamp_sec {
+            let dummy = LiveLinkFrame {
+                timecode: SmpteTimecode.zero(b.rate)
+                subframe: 0.0
+                timestamp_sec: 0.0
+                arrival_sec: 0.0
+                payload: .Transform { data: LiveLinkTransformData.identity() }
+            }
+            let prev_val = std.mem.replace(mut b.slots[p_prev], move dummy)
+            let cur_val = std.mem.replace(mut b.slots[p_cur], move prev_val)
+            b.slots[p_prev] = move cur_val
+            cur -= 1u64
+        } else {
+            break
+        }
+    }
+    true
+}
+
+/// Evaluates the subject at `target_sec` (applying `eval_offset_sec` jitter-buffer latency
+/// compensation), interpolating smoothly between bracketing frames (shortest-arc SLERP + LERP).
+/// Safe against `NaN`/`Inf` inputs (never panics or indexes out-of-bounds).
+@deterministic
+pub fn LiveLinkSubjectBuffer.evaluate_at_seconds(
+    b: LiveLinkSubjectBuffer,
+    target_sec: f64,
+    current_clock_sec: f64,
+) -> Option<LiveLinkEvaluatedFrame> {
+    if b.len == 0u64 { return .None }
+    let stale = b.is_stale(current_clock_sec)
+    let safe_target = if std.f64.is_finite(target_sec) {
+        target_sec
+    } else {
+        let newest_p = b.phys_idx(b.len - 1u64)
+        b.slots[newest_p].timestamp_sec + b.eval_offset_sec
+    }
+    let query_sec = safe_target - b.eval_offset_sec
+    let eval_tc = SmpteTimecode.from_seconds(query_sec, b.rate)
+
+    let first_p = b.phys_idx(0u64)
+    if b.len == 1u64 || query_sec <= b.slots[first_p].timestamp_sec {
+        return .Some(LiveLinkEvaluatedFrame {
+            subject_name: b.subject_name.clone()
+            role: b.role
+            evaluated_timecode: eval_tc
+            evaluated_sec: query_sec
+            alpha: 0.0
+            interpolated: false
+            stale
+            payload: b.slots[first_p].payload.clone_payload()
+        })
+    }
+
+    let last_p = b.phys_idx(b.len - 1u64)
+    if query_sec >= b.slots[last_p].timestamp_sec {
+        return .Some(LiveLinkEvaluatedFrame {
+            subject_name: b.subject_name.clone()
+            role: b.role
+            evaluated_timecode: eval_tc
+            evaluated_sec: query_sec
+            alpha: 1.0
+            interpolated: false
+            stale
+            payload: b.slots[last_p].payload.clone_payload()
+        })
+    }
+
+    // Binary search for bracketing pair `slots[lo].timestamp_sec <= query_sec <= slots[lo+1].timestamp_sec`
+    let lo: u64 = 0u64
+    let hi: u64 = b.len - 1u64
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mp = b.phys_idx(mid)
+        if b.slots[mp].timestamp_sec <= query_sec {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+
+    let p0 = b.phys_idx(lo)
+    let p1 = b.phys_idx(hi)
+    let t0 = b.slots[p0].timestamp_sec
+    let t1 = b.slots[p1].timestamp_sec
+    let span = t1 - t0
+    let alpha = if span > 1e-12 { pe_math.f64_clamp((query_sec - t0) / span, 0.0, 1.0) } else { 0.0 }
+    let blended = b.slots[p0].payload.lerp(b.slots[p1].payload, alpha)
+
+    .Some(LiveLinkEvaluatedFrame {
+        subject_name: b.subject_name.clone()
+        role: b.role
+        evaluated_timecode: eval_tc
+        evaluated_sec: query_sec
+        alpha
+        interpolated: true
+        stale
+        payload: move blended
+    })
+}
+
+/// Timecode-aligned subject evaluation (`target_tc` + fractional `subframe in [0, 1)`).
+@deterministic
+pub fn LiveLinkSubjectBuffer.evaluate_at_timecode(
+    b: LiveLinkSubjectBuffer,
+    target_tc: SmpteTimecode,
+    subframe_in: f64,
+    current_clock_sec: f64,
+) -> Option<LiveLinkEvaluatedFrame> {
+    if b.len == 0u64 { return .None }
+    let sf = pe_math.f64_clamp(ll_finite_or(subframe_in, 0.0), 0.0, 0.999999)
+    let target_sec = target_tc.to_seconds() + sf * target_tc.rate.frame_duration_sec()
+    b.evaluate_at_seconds(target_sec, current_clock_sec)
+}

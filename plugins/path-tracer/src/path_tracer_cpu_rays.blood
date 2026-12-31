@@ -1,0 +1,567 @@
+/// Fog, rays through the scene, and its surfaces.
+namespace pe_path_tracer
+
+// ---------------------------------------------------------------------------
+// Participating Media (`path_volumes.wgsl` 1:1 port)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct PtCpuVolPoint {
+    pub extinction: f32
+    pub albedo: pe_math.Vec3
+    pub absorption: pe_math.Vec3
+    pub glow: pe_math.Vec3
+}
+
+@derive(Copy, Eq, Show)
+priv struct PtCpuPlumeResult {
+    pub t: f32
+    pub albedo: pe_math.Vec3
+    pub kept: pe_math.Vec3
+    pub glow: pe_math.Vec3
+    pub found: bool
+}
+
+@deterministic
+priv fn pt_cpu_vol_next(v: PtCpuVolume, k: u32, o: pe_math.Vec3, d: pe_math.Vec3, start: f32, range: f32) -> TracedSpanGpu {
+    let inv = pe_math.Vec3.new(
+        1.0f32 / (if std.f32.abs(d.x) > 1.0e-9f32 { d.x } else { 1.0e-9f32 }),
+        1.0f32 / (if std.f32.abs(d.y) > 1.0e-9f32 { d.y } else { 1.0e-9f32 }),
+        1.0f32 / (if std.f32.abs(d.z) > 1.0e-9f32 { d.z } else { 1.0e-9f32 }),
+    )
+    let lo = pe_math.Vec3.new(v.low[0u64], v.low[1u64], v.low[2u64])
+    let hi = pe_math.Vec3.new(v.high[0u64], v.high[1u64], v.high[2u64])
+    let a = lo.sub(o).mul(inv)
+    let b = hi.sub(o).mul(inv)
+    let l = a.min(b)
+    let h = a.max(b)
+    let near = pe_math.f32_max(start, pe_math.f32_max(l.x, pe_math.f32_max(l.y, l.z)))
+    let far = pe_math.f32_min(range, pe_math.f32_min(h.x, pe_math.f32_min(h.y, h.z)))
+    if far <= near { return TracedSpanGpu { start: 0.0f32, end: 0.0f32, most: 0.0f32, step: 0.0f32 } }
+    let i = std.f32.floor(near / 0.23f32 + 1.0e-3f32).to_u32()
+    let inv_slices = 1.0f32 / std.num.max(v.slices, 1u32).to_f32()
+    let abs_max = pe_math.f32_max(v.absorption[0u64], pe_math.f32_max(v.absorption[1u64], v.absorption[2u64]))
+    let end_t = pe_math.f32_min(far, (i.to_f32() + 1.0f32) * 0.23f32 + 1.0e-4f32)
+    if v.glow > 0.0f32 {
+        TracedSpanGpu { start: near, end: end_t, most: v.extinction * inv_slices + abs_max, step: 0.1f32 }
+    } else {
+        let bound = (v.extinction + abs_max) * inv_slices * (1.0f32 + ((i + k) % 3u32).to_f32() * 2.0f32)
+        TracedSpanGpu { start: near, end: end_t, most: bound, step: 0.0f32 }
+    }
+}
+
+@deterministic
+priv fn pt_cpu_vol_at(v: PtCpuVolume, p: pe_math.Vec3) -> PtCpuVolPoint {
+    let inv_slices = 1.0f32 / std.num.max(v.slices, 1u32).to_f32()
+    if v.round {
+        let cy = 0.5f32 * (v.low[1u64] + v.high[1u64])
+        let cz = 0.5f32 * (v.low[2u64] + v.high[2u64])
+        let dy = p.y - cy
+        let dz = p.z - cz
+        let rad = 0.5f32 * (v.high[1u64] - v.low[1u64])
+        if dy * dy + dz * dz > rad * rad {
+            return PtCpuVolPoint { extinction: 0.0f32, albedo: pe_math.Vec3.zero(), absorption: pe_math.Vec3.zero(), glow: pe_math.Vec3.zero() }
+        }
+    }
+    let abs_v = pe_math.Vec3.new(v.absorption[0u64], v.absorption[1u64], v.absorption[2u64])
+    if v.glow > 0.0f32 {
+        let wave = 0.5f32 + 0.5f32 * std.f32.cos(pe_math.TAU_F32 * (p.z - v.low[2u64]) / 0.4f32)
+        PtCpuVolPoint {
+            extinction: v.extinction * inv_slices
+            albedo: pe_math.Vec3.splat(v.albedo)
+            absorption: abs_v.scale(wave)
+            glow: pe_math.Vec3.splat(v.glow * wave)
+        }
+    } else {
+        PtCpuVolPoint {
+            extinction: v.extinction * inv_slices
+            albedo: pe_math.Vec3.splat(v.albedo)
+            absorption: abs_v.scale(inv_slices)
+            glow: pe_math.Vec3.zero()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PtCpuWalk {
+    pub vol_idx: u64
+    pub sub_k: u32
+    pub span: TracedSpanGpu
+    pub meet: f32
+    pub read: f32
+    pub begin: f32
+    pub end: f32
+    pub part: f32
+    pub parts: f32
+    pub absorption: pe_math.Vec3
+    pub glow: pe_math.Vec3
+}
+
+@deterministic
+priv fn pt_cpu_walk_meet(start: f32, s: TracedSpanGpu, mut rng: PtCpuRng) -> f32 {
+    if s.most <= 0.0f32 { return PT_FAR }
+    let t = start - std.f32.ln(pe_math.f32_max(1.0f32 - rng.coin(), 1.0e-9f32)) / s.most
+    if t < s.end { t } else { PT_FAR }
+}
+
+@deterministic
+priv fn pt_cpu_walk_on(
+    vols: [PtCpuVolume],
+    o: pe_math.Vec3,
+    d: pe_math.Vec3,
+    range: f32,
+    fine: f32,
+    old: PtCpuWalk,
+    mut rng: PtCpuRng,
+) -> PtCpuWalk {
+    let w = old
+    w.read = PT_FAR
+    w.absorption = pe_math.Vec3.zero()
+    w.glow = pe_math.Vec3.zero()
+    let vol = vols[w.vol_idx]
+    if w.part >= w.parts {
+        let past = w.span.end
+        let s = pt_cpu_vol_next(vol, w.sub_k, o, d, past, range)
+        s.end = pe_math.f32_min(s.end, range)
+        w.meet = PT_FAR
+        w.end = PT_FAR
+        if s.end <= pe_math.f32_max(s.start, past) { return w }
+        w.span = s
+        w.meet = pt_cpu_walk_meet(s.start, s, mut rng)
+        w.part = 0.0f32
+        w.parts = 1.0f32
+        if s.step > 0.0f32 {
+            w.parts = pe_math.f32_clamp(std.f32.ceil(fine * (s.end - s.start) / s.step), 1.0f32, 64.0f32)
+        }
+    }
+    w.begin = w.span.start + (w.span.end - w.span.start) * (w.part / w.parts)
+    w.part += 1.0f32
+    w.end = w.span.start + (w.span.end - w.span.start) * (w.part / w.parts)
+    if w.span.step > 0.0f32 {
+        w.read = pe_math.f32_min(w.begin + (w.end - w.begin) * rng.coin(), w.end)
+        let at = pt_cpu_vol_at(vol, o.add(d.scale(w.read)))
+        w.absorption = at.absorption
+        w.glow = at.glow.scale(w.end - w.begin)
+    }
+    w
+}
+
+/// Residual ratio tracking + Woodcock delta tracking matching `path_volumes.wgsl::pt_plumes`.
+@deterministic
+priv fn pt_cpu_plumes(
+    vols: [PtCpuVolume],
+    o: pe_math.Vec3,
+    d: pe_math.Vec3,
+    least: f32,
+    range: f32,
+    haze: f32,
+    mut rng: PtCpuRng,
+) -> PtCpuPlumeResult {
+    let out = PtCpuPlumeResult { t: range, albedo: pe_math.Vec3.one(), kept: pe_math.Vec3.one(), glow: pe_math.Vec3.zero(), found: false }
+    if vols.len() == 0u64 { return out }
+    let fine = if haze >= 0.0f32 { 1.0f32 } else { 0.2f32 }
+    let walks: Vec<PtCpuWalk> = []
+    for vi in 0u64..vols.len() {
+        let sl = std.num.max(vols[vi].slices, 1u32)
+        for sk in 0u32..sl {
+            if walks.len() >= PT_MAX_PLUMES.to_u64() { break }
+            let init = PtCpuWalk {
+                vol_idx: vi, sub_k: sk
+                span: TracedSpanGpu { start: least, end: least, most: 0.0f32, step: 0.0f32 }
+                meet: PT_FAR, read: PT_FAR, begin: least, end: least, part: 0.0f32, parts: 0.0f32
+                absorption: pe_math.Vec3.zero(), glow: pe_math.Vec3.zero()
+            }
+            walks.push(pt_cpu_walk_on(vols, o, d, range, fine, init, mut rng))
+        }
+    }
+    let count = walks.len()
+    let last = least
+    for _ in 0u32..16384u32 {
+        let k = 0u64
+        let t = PT_FAR
+        for j in 0u64..count {
+            let wj = walks[j]
+            let n = pe_math.f32_min(wj.meet, pe_math.f32_min(wj.read, wj.end))
+            if n < t { t = n; k = j }
+        }
+        if t >= PT_FAR { break }
+        let absorbs = pe_math.Vec3.zero()
+        for j in 0u64..count {
+            let wj = walks[j]
+            let seg = pe_math.f32_max(0.0f32, t - pe_math.f32_max(last, wj.begin))
+            absorbs = absorbs.add(wj.absorption.scale(seg))
+        }
+        out.kept = out.kept.mul(pe_math.Vec3.new(std.f32.exp(-absorbs.x), std.f32.exp(-absorbs.y), std.f32.exp(-absorbs.z)))
+        last = t
+        if t == walks[k].read {
+            out.glow = out.glow.add(out.kept.mul(walks[k].glow))
+            walks[k].read = PT_FAR
+        } else if t == walks[k].meet {
+            let vol = vols[walks[k].vol_idx]
+            let at = pt_cpu_vol_at(vol, o.add(d.scale(t)))
+            let most = pe_math.f32_max(walks[k].span.most, 1.0e-12f32)
+            let scatters = pe_math.f32_max(at.extinction, 0.0f32) / most
+            if rng.coin() < scatters {
+                out.t = t
+                out.albedo = at.albedo
+                out.found = true
+                return out
+            }
+            let res = at.absorption.sub(walks[k].absorption).scale(1.0f32 / most)
+            let denom = pe_math.f32_max(1.0f32 - scatters, 1.0e-6f32)
+            let keep = pe_math.Vec3.new(
+                pe_math.f32_max(1.0f32 - scatters - res.x, 0.0f32) / denom,
+                pe_math.f32_max(1.0f32 - scatters - res.y, 0.0f32) / denom,
+                pe_math.f32_max(1.0f32 - scatters - res.z, 0.0f32) / denom,
+            )
+            out.kept = out.kept.mul(keep)
+            walks[k].meet = pt_cpu_walk_meet(t, walks[k].span, mut rng)
+        } else {
+            walks[k] = pt_cpu_walk_on(vols, o, d, range, fine, walks[k], mut rng)
+        }
+    }
+    out
+}
+
+/// Shadow transmittance through participating volumes (`path_volumes.wgsl::pt_plumes_open`).
+@deterministic
+priv fn pt_cpu_plumes_open(vols: [PtCpuVolume], o: pe_math.Vec3, d: pe_math.Vec3, range: f32, mut rng: PtCpuRng) -> pe_math.Vec3 {
+    let kept = pe_math.Vec3.one()
+    for vi in 0u64..vols.len() {
+        let vol = vols[vi]
+        let sl = std.num.max(vol.slices, 1u32)
+        for sk in 0u32..sl {
+            let span = TracedSpanGpu { start: 0.0f32, end: 0.0f32, most: 0.0f32, step: 0.0f32 }
+            for _ in 0u32..4096u32 {
+                let t = pt_cpu_walk_meet(span.start, span, mut rng)
+                if t >= span.end {
+                    let past = span.end
+                    span = pt_cpu_vol_next(vol, sk, o, d, past, range)
+                    span.end = pe_math.f32_min(span.end, range)
+                    if span.end <= pe_math.f32_max(span.start, past) { break }
+                    continue
+                }
+                span.start = t
+                if t >= range { break }
+                let at = pt_cpu_vol_at(vol, o.add(d.scale(t)))
+                let most = pe_math.f32_max(span.most, 1.0e-12f32)
+                let rem = pe_math.Vec3.new(
+                    pe_math.f32_clamp(1.0f32 - (at.extinction + at.absorption.x) / most, 0.0f32, 1.0f32),
+                    pe_math.f32_clamp(1.0f32 - (at.extinction + at.absorption.y) / most, 0.0f32, 1.0f32),
+                    pe_math.f32_clamp(1.0f32 - (at.extinction + at.absorption.z) / most, 0.0f32, 1.0f32),
+                )
+                kept = kept.mul(rem)
+                if pt_cpu_most(kept) < 1.0e-4f32 { return pe_math.Vec3.zero() }
+            }
+        }
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// BVH Traversal & Decal Projection
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct PtCpuHit {
+    pub t: f32
+    pub index: u32
+    pub u: f32
+    pub v: f32
+}
+
+@deterministic
+@inline
+priv fn pt_cpu_slab_dist(lo: pe_math.Vec3, hi: pe_math.Vec3, o: pe_math.Vec3, inv: pe_math.Vec3, far: f32) -> f32 {
+    let a = lo.sub(o).mul(inv)
+    let b = hi.sub(o).mul(inv)
+    let l = a.min(b)
+    let u = a.max(b)
+    let near = pe_math.f32_max(pe_math.f32_max(l.x, l.y), pe_math.f32_max(l.z, 0.0f32))
+    let exit = pe_math.f32_min(pe_math.f32_min(u.x, u.y), pe_math.f32_min(u.z, far))
+    if near <= exit * 1.0000004f32 { near } else { PT_FAR * 4.0f32 }
+}
+
+@deterministic
+priv fn pt_cpu_closest(scene: PtCpuScene, o: pe_math.Vec3, d: pe_math.Vec3, least: f32, range: f32, mut rng: PtCpuRng) -> PtCpuHit {
+    let hit = PtCpuHit { t: range, index: std.u32.MAX, u: 0.0f32, v: 0.0f32 }
+    if scene.nodes.is_empty() { return hit }
+    let inv = pe_math.Vec3.new(
+        1.0f32 / (if std.f32.abs(d.x) > 1.0e-20f32 { d.x } else { 1.0e-20f32 }),
+        1.0f32 / (if std.f32.abs(d.y) > 1.0e-20f32 { d.y } else { 1.0e-20f32 }),
+        1.0f32 / (if std.f32.abs(d.z) > 1.0e-20f32 { d.z } else { 1.0e-20f32 }),
+    )
+    let stack: [u32; 48] = [0u32; 48]
+    let top = 0u64
+    let node_idx = 0u32
+    while true {
+        let n = scene.nodes[node_idx.to_u64()]
+        let ta = pt_cpu_slab_dist(pt_node_lo(n), pt_node_hi(n), o, inv, hit.t)
+        let tb = pt_cpu_slab_dist(pt_node_lo2(n), pt_node_hi2(n), o, inv, hit.t)
+        let next = std.u32.MAX
+        let left_first = ta <= tb
+        for side in 0u32..2u32 {
+            let first = (side == 0u32) == left_first
+            let dist = if first { ta } else { tb }
+            if dist >= hit.t { continue }
+            let start = if first { pt_node_first(n) } else { pt_node_first2(n) }
+            let count = if first { pt_node_count(n) } else { pt_node_count2(n) }
+            if count == 0u32 {
+                if next == std.u32.MAX { next = start }
+                else if top < 48u64 { stack[top] = start; top += 1u64 }
+                continue
+            }
+            for k in 0u32..count {
+                let ti = start + k
+                let tri = scene.tris[ti.to_u64()]
+                if path_scene_meet_bary(tri, o, d) is .Some((t, bu, bv)) {
+                    if t <= least || t >= hit.t { continue }
+                    let meta = scene.leaf_meta[ti.to_u64()]
+                    let mat = scene.materials[meta.material.to_u64()]
+                    if mat.opacity < 1.0f32 {
+                        let open = 1.0f32 - mat.opacity
+                        if open >= 1.0f32 || rng.coin() < open { continue }
+                    }
+                    hit = PtCpuHit { t, index: ti, u: bu, v: bv }
+                }
+            }
+        }
+        if next != std.u32.MAX { node_idx = next; continue }
+        if top == 0u64 { break }
+        top -= 1u64
+        node_idx = stack[top]
+    }
+    hit
+}
+
+@deterministic
+priv fn pt_cpu_visible(scene: PtCpuScene, o: pe_math.Vec3, d: pe_math.Vec3, range: f32) -> pe_math.Vec3 {
+    if scene.nodes.is_empty() { return pe_math.Vec3.one() }
+    let through = pe_math.Vec3.one()
+    let inv = pe_math.Vec3.new(
+        1.0f32 / (if std.f32.abs(d.x) > 1.0e-20f32 { d.x } else { 1.0e-20f32 }),
+        1.0f32 / (if std.f32.abs(d.y) > 1.0e-20f32 { d.y } else { 1.0e-20f32 }),
+        1.0f32 / (if std.f32.abs(d.z) > 1.0e-20f32 { d.z } else { 1.0e-20f32 }),
+    )
+    let stack: [u32; 48] = [0u32; 48]
+    let top = 0u64
+    let node_idx = 0u32
+    while true {
+        let n = scene.nodes[node_idx.to_u64()]
+        let next = std.u32.MAX
+        for side in 0u32..2u32 {
+            let first = side == 0u32
+            let bmin = if first { pt_node_lo(n) } else { pt_node_lo2(n) }
+            let bmax = if first { pt_node_hi(n) } else { pt_node_hi2(n) }
+            if pt_cpu_slab_dist(bmin, bmax, o, inv, range) >= range { continue }
+            let start = if first { pt_node_first(n) } else { pt_node_first2(n) }
+            let count = if first { pt_node_count(n) } else { pt_node_count2(n) }
+            if count == 0u32 {
+                if next == std.u32.MAX { next = start }
+                else if top < 48u64 { stack[top] = start; top += 1u64 }
+                continue
+            }
+            for k in 0u32..count {
+                let ti = start + k
+                let tri = scene.tris[ti.to_u64()]
+                let fl = pt_tri_flags(tri)
+                if (fl & PT_FLAG_SHADE) == 0u32 { continue }
+                if path_scene_meet_bary(tri, o, d) is .Some((t, _, _)) {
+                    if t <= 0.0f32 || t >= range { continue }
+                    if (fl & (PT_FLAG_TEST | PT_FLAG_GLASS)) == 0u32 { return pe_math.Vec3.zero() }
+                    let meta = scene.leaf_meta[ti.to_u64()]
+                    let mat = scene.materials[meta.material.to_u64()]
+                    if (fl & PT_FLAG_GLASS) != 0u32 {
+                        let gn = pt_cpu_unit(pt_tri_e1(tri).cross(pt_tri_e2(tri)))
+                        let c = pe_math.f32_max(std.f32.abs(gn.dot(d)), 1.0e-4f32)
+                        let tr = 1.0f32 - pt_cpu_boundary(c, mat.ior)
+                        let pass = tr / pe_math.f32_max(2.0f32 - tr, 1.0e-4f32)
+                        through = through.mul(pe_math.Vec3.new(mat.tint[0u64], mat.tint[1u64], mat.tint[2u64]).scale(pass))
+                    } else {
+                        through = through.scale(1.0f32 - mat.opacity)
+                    }
+                    if pt_cpu_most(through) < 1.0e-4f32 { return pe_math.Vec3.zero() }
+                }
+            }
+        }
+        if next != std.u32.MAX { node_idx = next; continue }
+        if top == 0u64 { break }
+        top -= 1u64
+        node_idx = stack[top]
+    }
+    through
+}
+
+@deterministic
+priv fn pt_cpu_apply_decals(
+    decals: [PtCpuDecal],
+    world_p: pe_math.Vec3,
+    rest_p: pe_math.Vec3,
+    object_id: u32,
+    base_in: pe_math.Vec3,
+    rough_in: f32,
+) -> (pe_math.Vec3, f32) {
+    let base = base_in
+    let rough = rough_in
+    for i in 0u64..decals.len() {
+        let dec = decals[i]
+        if dec.target_id != 0u32 && dec.target_id != object_id { continue }
+        let sample_p = if dec.local_space { rest_p } else { world_p }
+        let rel = sample_p.sub(dec.center)
+        let lx = rel.dot(dec.axis_x)
+        let ly = rel.dot(dec.axis_y)
+        let lz = rel.dot(dec.axis_z)
+        if std.f32.abs(lx) <= dec.half_size.x && std.f32.abs(ly) <= dec.half_size.y && std.f32.abs(lz) <= dec.half_size.z {
+            base = pe_math.Vec3.new(dec.color[0u64], dec.color[1u64], dec.color[2u64])
+            rough = dec.roughness
+        }
+    }
+    (base, rough)
+}
+
+// ---------------------------------------------------------------------------
+// Surface Views (`surface_views.wgsl` + `path_trace.wgsl::pt_view` 1:1 port)
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn pt_cpu_view_clay(n: pe_math.Vec3) -> pe_math.Vec3 {
+    let sat = |x: f32| -> f32 { pe_math.f32_clamp(x, 0.0f32, 1.0f32) }
+    let key = pt_cpu_unit(pe_math.Vec3.new(-0.45f32, 0.65f32, 0.6f32))
+    let fill = pt_cpu_unit(pe_math.Vec3.new(0.75f32, -0.3f32, 0.45f32))
+    let half_v = pt_cpu_unit(key.add(pe_math.Vec3.unit_z()))
+    let k1 = std.f32.pow(sat(n.dot(key) * 0.85f32 + 0.15f32), 1.6f32)
+    let k2 = sat(n.dot(fill))
+    let k3 = std.f32.pow(sat(n.dot(half_v)), 48.0f32)
+    let c = pe_math.Vec3.new(0.034f32, 0.031f32, 0.03f32)
+        .add(pe_math.Vec3.new(0.46f32, 0.41f32, 0.37f32).scale(k1))
+        .add(pe_math.Vec3.new(0.05f32, 0.06f32, 0.078f32).scale(k2))
+        .add(pe_math.Vec3.splat(0.42f32 * k3))
+    let t = sat(n.z / 0.45f32)
+    let sm = t * t * (3.0f32 - 2.0f32 * t)
+    c.scale(0.45f32 + 0.55f32 * sm)
+}
+
+@deterministic
+priv fn pt_cpu_view_matcap(n: pe_math.Vec3, eye: pe_math.Vec3, up: pe_math.Vec3) -> pe_math.Vec3 {
+    let x = pt_cpu_unit(pt_cpu_unit(up).cross(eye))
+    let seen = if n.dot(eye) < 0.0f32 { n.scale(-1.0f32) } else { n }
+    pt_cpu_view_clay(pe_math.Vec3.new(seen.dot(x), seen.dot(eye.cross(x)), seen.dot(eye)))
+}
+
+@deterministic
+priv fn pt_cpu_view_along(dx: pe_math.Vec3, dy: pe_math.Vec3, s: [f32; 2], t: [f32; 2]) -> (pe_math.Vec3, pe_math.Vec3) {
+    let area = s[0u64] * t[1u64] - s[1u64] * t[0u64]
+    if std.f32.abs(area) < 1.0e-20f32 { return (pe_math.Vec3.zero(), pe_math.Vec3.zero()) }
+    let side = if area >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    (
+        dx.scale(t[1u64]).sub(dy.scale(s[1u64])).scale(side),
+        dx.scale(t[0u64]).sub(dy.scale(s[0u64])).scale(side),
+    )
+}
+
+/// Evaluates any of the 12 surface diagnostic views (`path_trace.wgsl::pt_view`) for a camera hit.
+@deterministic
+priv fn pt_cpu_eval_view(
+    scene: PtCpuScene,
+    cam: PtCpuCamera,
+    cam_fwd: pe_math.Vec3,
+    cam_right: pe_math.Vec3,
+    cam_up: pe_math.Vec3,
+    view_code: u32,
+    hit: PtCpuHit,
+    ray_dir: pe_math.Vec3,
+) -> [f32; 4] {
+    let meta = scene.leaf_meta[hit.index.to_u64()]
+    let mat = scene.materials[meta.material.to_u64()]
+    let w0 = 1.0f32 - hit.u - hit.v
+    let p = meta.v0.pos.scale(w0).add(meta.v1.pos.scale(hit.u)).add(meta.v2.pos.scale(hit.v))
+    let rp = meta.v0.rest_pos.scale(w0).add(meta.v1.rest_pos.scale(hit.u)).add(meta.v2.rest_pos.scale(hit.v))
+    let vn_raw = meta.v0.normal.scale(w0).add(meta.v1.normal.scale(hit.u)).add(meta.v2.normal.scale(hit.v))
+    let g_raw = pt_cpu_unit(meta.v1.pos.sub(meta.v0.pos).cross(meta.v2.pos.sub(meta.v0.pos)))
+    let turn = if g_raw.dot(ray_dir) > 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let vn = pt_cpu_unit(vn_raw)
+    let uv = [
+        meta.v0.uv[0u64] * w0 + meta.v1.uv[0u64] * hit.u + meta.v2.uv[0u64] * hit.v,
+        meta.v0.uv[1u64] * w0 + meta.v1.uv[1u64] * hit.u + meta.v2.uv[1u64] * hit.v,
+    ]
+    let tang = [
+        meta.v0.tangent[0u64] * w0 + meta.v1.tangent[0u64] * hit.u + meta.v2.tangent[0u64] * hit.v,
+        meta.v0.tangent[1u64] * w0 + meta.v1.tangent[1u64] * hit.u + meta.v2.tangent[1u64] * hit.v,
+        meta.v0.tangent[2u64] * w0 + meta.v1.tangent[2u64] * hit.u + meta.v2.tangent[2u64] * hit.v,
+        meta.v0.tangent[3u64] * w0 + meta.v1.tangent[3u64] * hit.u + meta.v2.tangent[3u64] * hit.v,
+    ]
+    let (base, rough) = pt_cpu_apply_decals(scene.decals.view_of(), p, rp, meta.object_id, pe_math.Vec3.new(mat.base[0u64], mat.base[1u64], mat.base[2u64]), mat.roughness)
+
+    if view_code == 1u32 { // sight
+        let depth = p.sub(cam.eye).dot(cam_fwd)
+        return [
+            std.f32.from_bits(meta.material),
+            std.f32.from_bits(meta.object_id + 1u32),
+            depth,
+            1.0f32 / pe_math.f32_max(depth, 0.05f32),
+        ]
+    }
+    if view_code == 2u32 { return [base.x, base.y, base.z, 1.0f32] } // albedo
+    if view_code == 3u32 { return [rough, mat.metallic, 1.0f32, 1.0f32] } // material
+    if view_code == 4u32 { return [vn.x, vn.y, vn.z, 1.0f32] } // normals
+    let dx = meta.v1.pos.sub(meta.v0.pos)
+    let dy = meta.v2.pos.sub(meta.v0.pos)
+    let ds = [meta.v1.uv[0u64] - meta.v0.uv[0u64], meta.v1.uv[1u64] - meta.v0.uv[1u64]]
+    let dt = [meta.v2.uv[0u64] - meta.v0.uv[0u64], meta.v2.uv[1u64] - meta.v0.uv[1u64]]
+    if view_code == 30u32 { // uv + footprint
+        let tan_half = std.f32.tan(cam.fov_deg * pe_math.PI_F32 / 360.0f32)
+        let aspect = cam.width.to_f32() / pe_math.f32_max(cam.height.to_f32(), 1.0f32)
+        let px_step_x = cam_right.scale(2.0f32 * tan_half * aspect / cam.width.to_f32())
+        let px_step_y = cam_up.scale(2.0f32 * tan_half / cam.height.to_f32())
+        let to = p.sub(cam.eye)
+        let g = g_raw.scale(turn)
+        let g00 = dx.dot(dx)
+        let g01 = dx.dot(dy)
+        let g11 = dy.dot(dy)
+        let gdet = g00 * g11 - g01 * g01
+        let uv_step = |step: pe_math.Vec3| -> f32 {
+            let turn_v = step.scale(to.dot(cam_fwd))
+            let denom = to.dot(g)
+            let along = if std.f32.abs(denom) > 1.0e-12f32 { turn_v.sub(to.scale(turn_v.dot(g) / denom)) } else { turn_v }
+            if std.f32.abs(gdet) < 1.0e-20f32 { return 0.0f32 }
+            let a1 = along.dot(dx)
+            let a2 = along.dot(dy)
+            let fx = (g11 * a1 - g01 * a2) / gdet
+            let fy = (g00 * a2 - g01 * a1) / gdet
+            let du = ds[0u64] * fx + dt[0u64] * fy
+            let dv = ds[1u64] * fx + dt[1u64] * fy
+            std.f32.sqrt(du * du + dv * dv)
+        }
+        return [uv[0u64], uv[1u64], pe_math.f32_max(uv_step(px_step_x), uv_step(px_step_y)), 1.0f32]
+    }
+    if view_code == 31u32 { return [p.x, p.y, p.z, 1.0f32] } // position
+    if view_code == 32u32 { return [vn.x, vn.y, vn.z, 1.0f32] } // geomNormals
+    if view_code == 33u32 { // backfaces (`select(0., 1., select(q.turn>0., q.wound, q.model))`)
+        let bad = if turn > 0.0f32 { !meta.wound } else { meta.is_model }
+        let v_bf = if bad { 1.0f32 } else { 0.0f32 }
+        return [v_bf, v_bf, v_bf, 1.0f32]
+    }
+    if view_code == 34u32 { // matcap
+        let eye_v = pt_cpu_unit(cam.eye.sub(p))
+        let mc = pt_cpu_view_matcap(vn, eye_v, cam_up)
+        return [mc.x, mc.y, mc.z, 1.0f32]
+    }
+    let stored = meta.is_model && std.f32.abs(tang[3u64]) > 0.5f32 && cam.use_vertex_tangents
+    let (al0, al1) = pt_cpu_view_along(dx, dy, ds, dt)
+    let turn_dot = vn.cross(al0).dot(al1)
+    let turn_s = if turn_dot > 0.0f32 { 1.0f32 } else if turn_dot < 0.0f32 { -1.0f32 } else { 0.0f32 }
+    let t_vec = if stored {
+        let tv = pe_math.Vec3.new(tang[0u64], tang[1u64], tang[2u64])
+        pt_cpu_unit(tv.sub(vn.scale(tv.dot(vn))))
+    } else {
+        pt_cpu_unit(al0.sub(vn.scale(al0.dot(vn))))
+    }
+    let hand = if stored { if tang[3u64] >= 0.0f32 { 1.0f32 } else { -1.0f32 } } else { turn_s }
+    let stored_f = if stored { 1.0f32 } else { 0.0f32 }
+    if view_code == 35u32 { return [t_vec.x, t_vec.y, t_vec.z, 1.0f32] } // tangents
+    if view_code == 36u32 { // bitangents
+        let bt = vn.cross(t_vec).scale(hand)
+        return [bt.x, bt.y, bt.z, 1.0f32]
+    }
+    [hand, turn_s, stored_f, 1.0f32] // tangentSign (37)
+}

@@ -1,0 +1,583 @@
+/// Reading and writing the components of cloth as JSON.
+namespace pe_cloth
+
+// ============================================================================
+// Portable Vec Clone Helpers
+// ============================================================================
+
+pub fn clone_vec_u32(src: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_f32(src: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_bool(src: [bool]) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_vec3(src: [pe_math.Vec3]) -> Vec<pe_math.Vec3> {
+    let out = Vec.with_capacity<pe_math.Vec3>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_arr2_f32(src: [[f32; 2]]) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_arr3_f32(src: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_arr4_f32(src: [[f32; 4]]) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_arr3_u32(src: [[u32; 3]]) -> Vec<[u32; 3]> {
+    let out = Vec.with_capacity<[u32; 3]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_arr4_u32(src: [[u32; 4]]) -> Vec<[u32; 4]> {
+    let out = Vec.with_capacity<[u32; 4]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_opt_str(src: [Option<str>]) -> Vec<Option<str>> {
+    let out = Vec.with_capacity<Option<str>>(src.len())
+    for i in 0u64..src.len() {
+        out.push(match src[i] { .Some(s) => .Some(s.clone()), .None => .None })
+    }
+    out
+}
+
+// ============================================================================
+// JSON Parsers & Canonical Serializers for Config & All 16 Components
+// ============================================================================
+
+priv fn read_f32_field(obj: std.json.Value, key: str, default_val: f32) -> f32 fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return default_val }
+    if j_is_null(v) { return default_val }
+    let .Some(f) = j_as_f32(v) else { fail cloth_err("${key}: expected number") }
+    f
+}
+
+priv fn read_u32_field(obj: std.json.Value, key: str, default_val: u32) -> u32 fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return default_val }
+    if j_is_null(v) { return default_val }
+    let .Some(u) = j_as_u64(v) else { fail cloth_err("${key}: expected unsigned integer") }
+    if u > 4_294_967_295u64 { fail cloth_err("${key}: integer exceeds u32") }
+    u.to_u32()
+}
+
+priv fn read_u64_field(obj: std.json.Value, key: str, default_val: u64) -> u64 fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return default_val }
+    if j_is_null(v) { return default_val }
+    let .Some(u) = j_as_u64(v) else { fail cloth_err("${key}: expected unsigned integer") }
+    u
+}
+
+priv fn read_bool_field(obj: std.json.Value, key: str, default_val: bool) -> bool fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return default_val }
+    if j_is_null(v) { return default_val }
+    let .Some(b) = j_as_bool(v) else { fail cloth_err("${key}: expected boolean") }
+    b
+}
+
+priv fn read_opt_str_field(obj: std.json.Value, key: str) -> Option<str> fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return .None }
+    if j_is_null(v) { return .None }
+    let .Some(s) = j_as_str(v) else { fail cloth_err("${key}: expected string or null") }
+    .Some(move s)
+}
+
+priv fn read_arr2_f32(v: std.json.Value, path: str) -> [f32; 2] fails { ClothError } {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { fail cloth_err("${path}: expected 2 numbers") }
+            let .Some(x) = j_as_f32(items[0u64]) else { fail cloth_err("${path}[0]: expected number") }
+            let .Some(y) = j_as_f32(items[1u64]) else { fail cloth_err("${path}[1]: expected number") }
+            [x, y]
+        }
+        _ => fail cloth_err("${path}: expected array")
+    }
+}
+
+priv fn read_arr3_f32(v: std.json.Value, path: str) -> [f32; 3] fails { ClothError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail cloth_err("${path}: expected 3 numbers") }
+            let .Some(x) = j_as_f32(items[0u64]) else { fail cloth_err("${path}[0]: expected number") }
+            let .Some(y) = j_as_f32(items[1u64]) else { fail cloth_err("${path}[1]: expected number") }
+            let .Some(z) = j_as_f32(items[2u64]) else { fail cloth_err("${path}[2]: expected number") }
+            [x, y, z]
+        }
+        _ => fail cloth_err("${path}: expected array")
+    }
+}
+
+priv fn read_arr4_f32(v: std.json.Value, path: str) -> [f32; 4] fails { ClothError } {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { fail cloth_err("${path}: expected 4 numbers") }
+            let .Some(x) = j_as_f32(items[0u64]) else { fail cloth_err("${path}[0]: expected number") }
+            let .Some(y) = j_as_f32(items[1u64]) else { fail cloth_err("${path}[1]: expected number") }
+            let .Some(z) = j_as_f32(items[2u64]) else { fail cloth_err("${path}[2]: expected number") }
+            let .Some(w) = j_as_f32(items[3u64]) else { fail cloth_err("${path}[3]: expected number") }
+            [x, y, z, w]
+        }
+        _ => fail cloth_err("${path}: expected array")
+    }
+}
+
+priv fn read_arr2_f32_field(obj: std.json.Value, key: str, def: [f32; 2]) -> [f32; 2] fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if j_is_null(v) { return def }
+    read_arr2_f32(v, key)?
+}
+
+priv fn read_arr3_f32_field(obj: std.json.Value, key: str, def: [f32; 3]) -> [f32; 3] fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if j_is_null(v) { return def }
+    read_arr3_f32(v, key)?
+}
+
+priv fn read_arr4_f32_field(obj: std.json.Value, key: str, def: [f32; 4]) -> [f32; 4] fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if j_is_null(v) { return def }
+    read_arr4_f32(v, key)?
+}
+
+priv fn read_vec_u32_field(obj: std.json.Value, key: str) -> Vec<u32> fails { ClothError } {
+    let out = Vec.new<u32>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(u) = j_as_u64(items[i]) else { fail cloth_err("${key}[${i}]: expected u32") }
+                out.push(u.to_u32())
+            }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_f32_field(obj: std.json.Value, key: str) -> Vec<f32> fails { ClothError } {
+    let out = Vec.new<f32>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(f) = j_as_f32(items[i]) else { fail cloth_err("${key}[${i}]: expected f32") }
+                out.push(f)
+            }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_bool_field(obj: std.json.Value, key: str) -> Vec<bool> fails { ClothError } {
+    let out = Vec.new<bool>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(b) = j_as_bool(items[i]) else { fail cloth_err("${key}[${i}]: expected bool") }
+                out.push(b)
+            }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_opt_str_field(obj: std.json.Value, key: str) -> Vec<Option<str>> fails { ClothError } {
+    let out = Vec.new<Option<str>>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if j_is_null(items[i]) {
+                    out.push(.None)
+                } else if j_as_str(items[i]) is .Some(s) {
+                    out.push(.Some(move s))
+                } else {
+                    fail cloth_err("${key}[${i}]: expected string or null")
+                }
+            }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_arr2_f32_field(obj: std.json.Value, key: str) -> Vec<[f32; 2]> fails { ClothError } {
+    let out = Vec.new<[f32; 2]>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() { out.push(read_arr2_f32(items[i], key)?) }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_arr3_f32_field(obj: std.json.Value, key: str) -> Vec<[f32; 3]> fails { ClothError } {
+    let out = Vec.new<[f32; 3]>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() { out.push(read_arr3_f32(items[i], key)?) }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_arr4_f32_field(obj: std.json.Value, key: str) -> Vec<[f32; 4]> fails { ClothError } {
+    let out = Vec.new<[f32; 4]>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() { out.push(read_arr4_f32(items[i], key)?) }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_arr3_u32_field(obj: std.json.Value, key: str) -> Vec<[u32; 3]> fails { ClothError } {
+    let out = Vec.new<[u32; 3]>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: sub } => {
+                        if sub.len() != 3u64 { fail cloth_err("${key}[${i}]: expected 3 u32") }
+                        let .Some(a) = j_as_u64(sub[0u64]) else { fail cloth_err("${key}: bad u32") }
+                        let .Some(b) = j_as_u64(sub[1u64]) else { fail cloth_err("${key}: bad u32") }
+                        let .Some(c) = j_as_u64(sub[2u64]) else { fail cloth_err("${key}: bad u32") }
+                        out.push([a.to_u32(), b.to_u32(), c.to_u32()])
+                    }
+                    _ => fail cloth_err("${key}[${i}]: expected array")
+                }
+            }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+pub fn FabricComponent.from_json(v: std.json.Value) -> FabricComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Fabric: expected JSON object") }
+    let d = FabricComponent.default()
+    d.kind = read_u32_field(v, "kind", d.kind)?
+    d.motif = read_u32_field(v, "motif", d.motif)?
+    d.pins = read_u32_field(v, "pins", d.pins)?
+    d.width = read_f32_field(v, "width", d.width)?
+    d.hem = read_f32_field(v, "hem", d.hem)?
+    d.height = read_f32_field(v, "height", d.height)?
+    d.offset = read_arr3_f32_field(v, "offset", d.offset)?
+    d.orientation = read_arr4_f32_field(v, "orientation", d.orientation)?
+    d.camber = read_f32_field(v, "camber", d.camber)?
+    d.wrap = read_f32_field(v, "wrap", d.wrap)?
+    d.pleat = read_f32_field(v, "pleat", d.pleat)?
+    d.trail = read_f32_field(v, "trail", d.trail)?
+    d.ease = read_f32_field(v, "ease", d.ease)?
+    d.density = read_f32_field(v, "density", d.density)?
+    d.warp = read_f32_field(v, "warp", d.warp)?
+    d.weft = read_f32_field(v, "weft", d.weft)?
+    d.shear = read_f32_field(v, "shear", d.shear)?
+    d.bend = read_f32_field(v, "bend", d.bend)?
+    d.stitch = read_f32_field(v, "stitch", d.stitch)?
+    d.damping = read_f32_field(v, "damping", d.damping)?
+    d.wind = read_arr3_f32_field(v, "wind", d.wind)?
+    d.climate = read_arr3_f32_field(v, "climate", d.climate)?
+    d.advection = read_f32_field(v, "advection", d.advection)?
+    d.pressure = read_f32_field(v, "pressure", d.pressure)?
+    d.skin = read_f32_field(v, "skin", d.skin)?
+    d.terrain = read_bool_field(v, "terrain", d.terrain)?
+    d.collide_owner = read_bool_field(v, "collideOwner", d.collide_owner)?
+    if jget(v, "supports") is .Some(sv) && !j_is_null(sv) {
+        match sv {
+            .List { items } => {
+                if items.len() >= 1u64 && !j_is_null(items[0u64]) { d.supports0 = j_as_str(items[0u64]) }
+                if items.len() >= 2u64 && !j_is_null(items[1u64]) { d.supports1 = j_as_str(items[1u64]) }
+            }
+            _ => fail cloth_err("cloth.Fabric.supports: expected array")
+        }
+    }
+    d.friction = read_f32_field(v, "friction", d.friction)?
+    d.clearance = read_f32_field(v, "clearance", d.clearance)?
+    d.break_load = read_f32_field(v, "breakLoad", d.break_load)?
+    d.transfer = read_f32_field(v, "transfer", d.transfer)?
+    d.tint = read_arr3_f32_field(v, "tint", d.tint)?
+    d.trim = read_arr3_f32_field(v, "trim", d.trim)?
+    d.air = read_arr3_f32_field(v, "air", d.air)?
+    d.reaction = read_arr3_f32_field(v, "reaction", d.reaction)?
+    d.strain = read_arr3_f32_field(v, "strain", d.strain)?
+    d.contacts = read_u32_field(v, "contacts", d.contacts)?
+    d.torn = read_u32_field(v, "torn", d.torn)?
+    d.opening = read_f32_field(v, "opening", d.opening)?
+    d
+}
+
+pub fn FabricComponent.to_json_norm0(f: FabricComponent) -> std.json.Value {
+    let o = jobj_empty()
+    jset(mut o, "kind", ju32(f.kind))
+    jset(mut o, "motif", ju32(f.motif))
+    jset(mut o, "pins", ju32(f.pins))
+    jset(mut o, "width", jf32_norm0(f.width))
+    jset(mut o, "hem", jf32_norm0(f.hem))
+    jset(mut o, "height", jf32_norm0(f.height))
+    jset(mut o, "offset", jvec3_norm0(f.offset))
+    jset(mut o, "orientation", jvec4_norm0(f.orientation))
+    jset(mut o, "camber", jf32_norm0(f.camber))
+    jset(mut o, "wrap", jf32_norm0(f.wrap))
+    jset(mut o, "pleat", jf32_norm0(f.pleat))
+    jset(mut o, "trail", jf32_norm0(f.trail))
+    jset(mut o, "ease", jf32_norm0(f.ease))
+    jset(mut o, "density", jf32_norm0(f.density))
+    jset(mut o, "warp", jf32_norm0(f.warp))
+    jset(mut o, "weft", jf32_norm0(f.weft))
+    jset(mut o, "shear", jf32_norm0(f.shear))
+    jset(mut o, "bend", jf32_norm0(f.bend))
+    jset(mut o, "stitch", jf32_norm0(f.stitch))
+    jset(mut o, "damping", jf32_norm0(f.damping))
+    jset(mut o, "wind", jvec3_norm0(f.wind))
+    jset(mut o, "climate", jvec3_norm0(f.climate))
+    jset(mut o, "advection", jf32_norm0(f.advection))
+    jset(mut o, "pressure", jf32_norm0(f.pressure))
+    jset(mut o, "skin", jf32_norm0(f.skin))
+    jset(mut o, "terrain", jbool(f.terrain))
+    jset(mut o, "collideOwner", jbool(f.collide_owner))
+    let sups = Vec.with_capacity<std.json.Value>(2u64)
+    sups.push(match f.supports0 { .Some(s) => jstr(s), .None => jnull() })
+    sups.push(match f.supports1 { .Some(s) => jstr(s), .None => jnull() })
+    jset(mut o, "supports", jlist(move sups))
+    jset(mut o, "friction", jf32_norm0(f.friction))
+    jset(mut o, "clearance", jf32_norm0(f.clearance))
+    jset(mut o, "breakLoad", jf32_norm0(f.break_load))
+    jset(mut o, "transfer", jf32_norm0(f.transfer))
+    jset(mut o, "tint", jvec3_norm0(f.tint))
+    jset(mut o, "trim", jvec3_norm0(f.trim))
+    jset(mut o, "air", jvec3_norm0(f.air))
+    jset(mut o, "reaction", jvec3_norm0(f.reaction))
+    jset(mut o, "strain", jvec3_norm0(f.strain))
+    jset(mut o, "contacts", ju32(f.contacts))
+    jset(mut o, "torn", ju32(f.torn))
+    jset(mut o, "opening", jf32_norm0(f.opening))
+    o
+}
+
+pub fn SurfaceComponent.from_json(v: std.json.Value) -> SurfaceComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Surface: expected JSON object") }
+    let d = SurfaceComponent.default()
+    d.version = read_u32_field(v, "version", d.version)?
+    d.topology = read_u32_field(v, "topology", d.topology)?
+    d.binding = read_u32_field(v, "binding", d.binding)?
+    d.vertices = read_u32_field(v, "vertices", d.vertices)?
+    d.triangles = read_u32_field(v, "triangles", d.triangles)?
+    d.edges = read_u32_field(v, "edges", d.edges)?
+    d.bends = read_u32_field(v, "bends", d.bends)?
+    d.rest = read_vec_arr3_f32_field(v, "rest")?
+    d.uv = read_vec_arr2_f32_field(v, "uv")?
+    d.faces = read_vec_u32_field(v, "faces")?
+    d.links = read_vec_u32_field(v, "links")?
+    d.hinges = read_vec_u32_field(v, "hinges")?
+    d.directions = read_vec_arr2_f32_field(v, "directions")?
+    d.active = read_bool_field(v, "active", d.active)?
+    d.authority = read_bool_field(v, "authority", d.authority)?
+    d.substeps = read_u32_field(v, "substeps", d.substeps)?
+    d.iterations = read_u32_field(v, "iterations", d.iterations)?
+    d.self_contact = read_bool_field(v, "selfContact", d.self_contact)?
+    d.continuous = read_bool_field(v, "continuous", d.continuous)?
+    d.scene_contact = read_bool_field(v, "sceneContact", d.scene_contact)?
+    d.contact_budget = read_u32_field(v, "contactBudget", d.contact_budget)?
+    d.collision_group = read_u32_field(v, "collisionGroup", d.collision_group)?
+    d.collision_mask = read_u32_field(v, "collisionMask", d.collision_mask)?
+    d.quality = read_u32_field(v, "quality", d.quality)?
+    d.teleport = read_f32_field(v, "teleport", d.teleport)?
+    d.lift = read_f32_field(v, "lift", d.lift)?
+    d.overlay = read_u32_field(v, "overlay", d.overlay)?
+    d.rebase = read_arr3_f32_field(v, "rebase", d.rebase)?
+    d.return_impulse = read_f32_field(v, "returnImpulse", d.return_impulse)?
+    d.layer = std.num.min(read_u32_field(v, "layer", d.layer)?, 255u32)
+    d.lra_tethers = read_bool_field(v, "lraTethers", d.lra_tethers)?
+    d.tether_scale = pe_math.f32_clamp(read_f32_field(v, "tetherScale", d.tether_scale)?, 0.5f32, 2.0f32)
+    d.tether_stiffness = pe_math.f32_clamp(read_f32_field(v, "tetherStiffness", d.tether_stiffness)?, 0.0f32, 1.0f32)
+    d
+}
+
+pub fn TextileComponent.from_json(v: std.json.Value) -> TextileComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Textile: expected JSON object") }
+    TextileComponent {
+        fabric: read_vec_arr4_f32_field(v, "fabric")?
+        mass: read_vec_f32_field(v, "mass")?
+        compliance: read_vec_arr4_f32_field(v, "compliance")?
+        bend: read_vec_f32_field(v, "bend")?
+        grain: read_vec_arr2_f32_field(v, "grain")?
+        region_id: read_vec_u32_field(v, "region")?
+        edge_group: read_vec_u32_field(v, "edgeGroup")?
+    }
+}
+
+pub fn AnchorsComponent.from_json(v: std.json.Value) -> AnchorsComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Anchors: expected JSON object") }
+    AnchorsComponent {
+        count: read_u32_field(v, "count", 0u32)?
+        ids: read_vec_u32_field(v, "ids")?
+        targets: read_vec_opt_str_field(v, "targets")?
+        spaces: read_vec_u32_field(v, "spaces")?
+        nodes: read_vec_u32_field(v, "nodes")?
+        parts: read_vec_u32_field(v, "parts")?
+        assets: read_vec_u32_field(v, "assets")?
+        mesh_words: read_vec_u32_field(v, "meshWords")?
+        modes: read_vec_u32_field(v, "modes")?
+        auto: read_vec_bool_field(v, "auto")?
+        params: read_vec_arr4_f32_field(v, "params")?
+        slots: read_vec_u32_field(v, "slots")?
+        local: read_vec_arr3_f32_field(v, "local")?
+        normal: read_vec_arr3_f32_field(v, "normal")?
+        weight: read_vec_f32_field(v, "weight")?
+    }
+}
+
+pub fn StitchesComponent.from_json(v: std.json.Value) -> StitchesComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Stitches: expected JSON object") }
+    StitchesComponent {
+        count: read_u32_field(v, "count", 0u32)?
+        seam: read_vec_u32_field(v, "seam")?
+        segment: read_vec_u32_field(v, "segment")?
+        pairs: read_vec_u32_field(v, "pairs")?
+        compliance: read_vec_f32_field(v, "compliance")?
+        load: read_vec_f32_field(v, "load")?
+        duration: read_vec_u32_field(v, "duration")?
+    }
+}
+
+pub fn RenderComponent.from_json(v: std.json.Value) -> RenderComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Render: expected JSON object") }
+    RenderComponent {
+        vertices: read_u32_field(v, "vertices", 0u32)?
+        triangles: read_u32_field(v, "triangles", 0u32)?
+        uv: read_vec_arr2_f32_field(v, "uv")?
+        map_a: read_vec_arr4_f32_field(v, "mapA")?
+        map_b: read_vec_arr4_f32_field(v, "mapB")?
+        faces: read_vec_u32_field(v, "faces")?
+        indices: read_vec_u32_field(v, "indices")?
+        display_faces: read_vec_arr3_u32_field(v, "displayFaces")?
+    }
+}
+
+pub fn ScatterComponent.from_json(v: std.json.Value) -> ScatterComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Scatter: expected JSON object") }
+    ScatterComponent {
+        slot: read_u32_field(v, "slot", 0u32)?
+        count: read_u32_field(v, "count", 0u32)?
+        map: read_vec_u32_field(v, "map")?
+    }
+}
+
+pub fn PlaybackComponent.from_json(v: std.json.Value) -> PlaybackComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Playback: expected JSON object") }
+    PlaybackComponent {
+        enabled: read_bool_field(v, "enabled", false)?
+        solver: read_u32_field(v, "solver", 0u32)?
+        topology: read_u32_field(v, "topology", 0u32)?
+        binding: read_u32_field(v, "binding", 0u32)?
+        sample_tick: read_u32_field(v, "sampleTick", 0u32)?
+        origin: read_arr3_f32_field(v, "origin", [0.0f32, 0.0f32, 0.0f32])?
+        previous_origin: read_arr3_f32_field(v, "previousOrigin", [0.0f32, 0.0f32, 0.0f32])?
+        current: read_vec_arr3_f32_field(v, "current")?
+        previous: read_vec_arr3_f32_field(v, "previous")?
+        wind: read_arr3_f32_field(v, "wind", [0.0f32, 0.0f32, 0.0f32])?
+        pressure: read_f32_field(v, "pressure", 0.0f32)?
+        pinned: read_vec_bool_field(v, "pinned")?
+        events: read_u32_field(v, "events", 0u32)?
+        discontinuity: read_bool_field(v, "discontinuity", false)?
+        opened: read_vec_u32_field(v, "opened")?
+    }
+}
+
+pub fn GarmentComponent.from_json(v: std.json.Value) -> GarmentComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Garment: expected JSON object") }
+    let d = GarmentComponent.default()
+    d.offset = read_arr3_f32_field(v, "offset", d.offset)?
+    d.orientation = read_arr4_f32_field(v, "orientation", d.orientation)?
+    d.dimensions = read_arr4_f32_field(v, "dimensions", d.dimensions)?
+    d.tint = read_arr3_f32_field(v, "tint", d.tint)?
+    d.trim = read_arr3_f32_field(v, "trim", d.trim)?
+    d.wind = read_arr3_f32_field(v, "wind", d.wind)?
+    d.distance = read_arr2_f32_field(v, "distance", d.distance)?
+    d.motif = read_u32_field(v, "motif", d.motif)?
+    d.damage = read_u32_field(v, "damage", d.damage)?
+    let jv = read_vec_u32_field(v, "joint")?
+    if jv.len() >= 3u64 { d.joint = [jv[0u64], jv[1u64], jv[2u64]] }
+    let mv = read_vec_u32_field(v, "mesh")?
+    for i in 0u64..8u64 { if i < mv.len() { d.mesh[i] = mv[i] } }
+    d
+}
+
+pub fn GarmentComponent.to_json_norm0(g: GarmentComponent) -> std.json.Value {
+    let o = jobj_empty()
+    jset(mut o, "offset", jvec3_norm0(g.offset))
+    jset(mut o, "orientation", jvec4_norm0(g.orientation))
+    jset(mut o, "dimensions", jvec4_norm0(g.dimensions))
+    jset(mut o, "tint", jvec3_norm0(g.tint))
+    jset(mut o, "trim", jvec3_norm0(g.trim))
+    jset(mut o, "wind", jvec3_norm0(g.wind))
+    let dv = Vec.with_capacity<std.json.Value>(2u64)
+    dv.push(jf32_norm0(g.distance[0u64])); dv.push(jf32_norm0(g.distance[1u64]))
+    jset(mut o, "distance", jlist(move dv))
+    jset(mut o, "motif", ju32(g.motif))
+    jset(mut o, "damage", ju32(g.damage))
+    jset(mut o, "joint", ju32_slice(g.joint))
+    jset(mut o, "mesh", ju32_slice(g.mesh))
+    o
+}
+
+pub fn WardrobeComponent.from_json(v: std.json.Value) -> WardrobeComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Wardrobe: expected JSON object") }
+    WardrobeComponent {
+        count: read_u32_field(v, "count", 0u32)?
+        actors: read_vec_opt_str_field(v, "actors")?
+        offset: read_vec_arr3_f32_field(v, "offset")?
+        dimensions: read_vec_arr4_f32_field(v, "dimensions")?
+        tint: read_vec_arr3_f32_field(v, "tint")?
+        trim: read_vec_arr3_f32_field(v, "trim")?
+        motif: read_vec_u32_field(v, "motif")?
+        damage: read_vec_u32_field(v, "damage")?
+        wind: read_arr3_f32_field(v, "wind", [0.0f32, 0.0f32, 0.0f32])?
+        near: read_f32_field(v, "near", 0.0f32)?
+        far: read_f32_field(v, "far", 0.0f32)?
+    }
+}

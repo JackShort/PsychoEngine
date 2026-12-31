@@ -1,0 +1,612 @@
+/// The second half of the shader for whole paths: shifting paths and its passes.
+namespace pe_ray_tracing
+
+priv const WGSL_RESTIR_PT_PART_1: str = r#"fn pt_trace_canonical(surf: GiPtSurface, seed_in: u32) -> PtTraceResult {
+    var rng = seed_in;
+    let max_b = clamp(pt_params.extra_cfg.x, 1u, 6u);
+    let mat_cnt = max(pt_params.extra_cfg.z, 1u);
+    let d_min = pt_params.thresholds.w;
+    let sun_i = pt_params.sun_dir_intensity.w;
+    let sun_dir = normalize(pt_params.sun_dir_intensity.xyz);
+
+    var cur_p = surf.pos_depth.xyz;
+    var cur_n = surf.norm_rough.xyz;
+    var cur_r = surf.norm_rough.w;
+    var cur_alb = surf.albedo_metal.rgb;
+    var cur_met = surf.albedo_metal.w;
+    let v0_raw = pt_params.camera_pos_radius.xyz - cur_p;
+    var cur_v = select(cur_n, v0_raw / length(v0_raw), length(v0_raw) > 1e-5);
+
+    var thru = vec3f(1.0);
+    var total_f = vec3f(0.0);
+
+    var found_rc = false;
+    var k_rc = 0u;
+    var x_rc = vec3f(0.0);
+    var n_rc = vec3f(0.0, 1.0, 0.0);
+    var rough_rc = 1.0;
+    var prefix_thru = vec3f(1.0);
+    var rc_geom = 0.0;
+    var rc_src_pdf = 1.0;
+    var lo_rc = vec3f(0.0);
+    var li_rc = vec3f(0.0);
+    var suffix_thru = vec3f(1.0);
+    var p_flags = select(0u, PT_FLAG_SPECULAR_BASE, cur_r < PT_ROUGH_THRESH);
+
+    for (var b = 0u; b < max_b; b = b + 1u) {
+        let smp = pt_sample_bsdf(cur_n, cur_v, cur_alb, cur_r, cur_met, &rng);
+        let wi = smp.xyz;
+        let pdf = smp.w;
+        let ndl = max(dot(cur_n, wi), 0.0);
+        if (pdf <= 1e-6) || (ndl <= 1e-6) {
+            break;
+        }
+        let bp = pt_eval_brdf_and_pdf(cur_n, cur_v, wi, cur_alb, cur_r, cur_met);
+        let step_w = (bp.rgb * ndl) / pdf;
+        let hit = pt_trace_closest(cur_p + (cur_n * 1.5e-3), wi, 1e-4, 1e4);
+        if !hit.hit {
+            break;
+        }
+        let cos_hit = dot(hit.norm, -wi);
+        if cos_hit <= 1e-4 {
+            break;
+        }
+        let mat = pt_mats[min(hit.mat_id, mat_cnt - 1u)];
+        let hit_r = mat.albedo_rough.w;
+
+        // First rough-to-rough bounce with distance > d_min becomes the reconnection vertex x_rc!
+        var just_reconnected = false;
+        if (!found_rc) && (cur_r >= PT_ROUGH_THRESH) && (hit_r >= PT_ROUGH_THRESH) && (hit.t > d_min) {
+            found_rc = true;
+            just_reconnected = true;
+            k_rc = b + 1u;
+            x_rc = hit.pos;
+            n_rc = hit.norm;
+            rough_rc = hit_r;
+            prefix_thru = thru;
+            rc_geom = cos_hit / max(hit.t * hit.t, 1e-8);
+            rc_src_pdf = pdf;
+            suffix_thru = vec3f(1.0);
+            p_flags = p_flags | PT_FLAG_RECONNECTABLE;
+        }
+
+        thru = thru * step_w;
+        if found_rc && (!just_reconnected) {
+            suffix_thru = suffix_thru * step_w;
+        }
+
+        // Emissive contribution at hit
+        let em = mat.emissive_metal.rgb;
+        if pt_luma(em) > 0.0 {
+            total_f = total_f + (thru * em);
+            p_flags = p_flags | PT_FLAG_EMISSIVE_HIT;
+            if found_rc {
+                lo_rc = lo_rc + (suffix_thru * em);
+                if !just_reconnected {
+                    li_rc = li_rc + em;
+                }
+            }
+            // Terminate on pure emitter hit to avoid double counting
+            break;
+        }
+
+        // Direct sun illumination at hit
+        if sun_i > 0.0 {
+            let s_ndl = max(dot(hit.norm, sun_dir), 0.0);
+            if (s_ndl > 0.0) && (!pt_trace_occluded(hit.pos, hit.norm, hit.pos + (sun_dir * 50.0))) {
+                let s_rad = ((mat.albedo_rough.rgb * GIPT_INV_PI) * (sun_i * s_ndl));
+                total_f = total_f + (thru * s_rad);
+                if found_rc {
+                    lo_rc = lo_rc + (suffix_thru * s_rad);
+                    if just_reconnected {
+                        li_rc = li_rc + vec3f(sun_i * s_ndl);
+                    }
+                }
+            }
+        }
+
+        if b >= 1u {
+            p_flags = p_flags | PT_FLAG_MULTI_BOUNCE;
+        }
+        cur_p = hit.pos;
+        cur_n = hit.norm;
+        cur_r = hit_r;
+        cur_alb = mat.albedo_rough.rgb;
+        cur_met = mat.emissive_metal.w;
+        cur_v = -wi;
+    }
+
+    if pt_luma(total_f) > 0.0 {
+        p_flags = p_flags | PT_FLAG_VALID;
+    }
+    let meta_y = (k_rc & 0xffu) | (p_flags << 8u);
+    let vert = PtPathVertex(
+        vec4f(x_rc, rough_rc),
+        vec4f(lo_rc, bitcast<f32>(pt_pack_oct(n_rc))),
+        vec4f(prefix_thru, rc_geom),
+        vec4u(seed_in, meta_y, pt_pack_rgb9e5(li_rc), bitcast<u32>(rc_src_pdf)),
+    );
+    return PtTraceResult(total_f, vert);
+}
+
+// Reconstructs the exact RGB path contribution of a reservoir's stored vertex at its own pixel.
+fn pt_eval_own_radiance(surf: GiPtSurface, v: PtPathVertex) -> vec3f {
+    let v_flags = pt_vertex_flags(v);
+    if (v_flags & PT_FLAG_VALID) == 0u {
+        return vec3f(0.0);
+    }
+    let k_rc = pt_vertex_k_rc(v);
+    if ((v_flags & PT_FLAG_RECONNECTABLE) != 0u) && (k_rc == 1u) {
+        let xv = surf.pos_depth.xyz;
+        let nv = surf.norm_rough.xyz;
+        let delta = v.x_rc_rough.xyz - xv;
+        let dist = length(delta);
+        if dist <= 1e-4 {
+            return vec3f(0.0);
+        }
+        let wi = delta / dist;
+        let cos_v = max(dot(nv, wi), 0.0);
+        let v_raw = pt_params.camera_pos_radius.xyz - xv;
+        let v_dir = select(nv, v_raw / length(v_raw), length(v_raw) > 1e-5);
+        let bp = pt_eval_brdf_and_pdf(nv, v_dir, wi, surf.albedo_metal.rgb, surf.norm_rough.w, surf.albedo_metal.w);
+        let src_pdf = max(bitcast<f32>(v.flags_meta.w), 1e-6);
+        return ((v.prefix_geom.xyz * bp.rgb) * (cos_v / src_pdf)) * v.lo_rc_nrc.rgb;
+    }
+    return pt_trace_canonical(surf, v.flags_meta.x).f_mc;
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid Shift Mapping (`restir_pt_shift` — Lin et al. SIGGRAPH 2022)
+// ---------------------------------------------------------------------------
+fn restir_pt_shift(src_v: PtPathVertex, dst_surf: GiPtSurface) -> PtShiftResult {
+    var out = PtShiftResult(false, false, false, vec3f(0.0), 0.0, 0.0, 0.0, pt_empty_vertex());
+    let src_flags = pt_vertex_flags(src_v);
+    if (src_flags & PT_FLAG_VALID) == 0u {
+        return out;
+    }
+    let k_rc = pt_vertex_k_rc(src_v);
+    let rough_rc = src_v.x_rc_rough.w;
+    let d_min = pt_params.thresholds.w;
+    let j_max = pt_params.thresholds.z;
+    let hybrid_replay = (pt_params.frame_cfg.w & GIPT_FLAG_HYBRID_REPLAY) != 0u;
+
+    // 1. Reconnection Shift when path has rough reconnection vertex (roughness >= 0.2) & distance > d_min
+    if ((src_flags & PT_FLAG_RECONNECTABLE) != 0u) && (k_rc >= 1u) && (rough_rc >= PT_ROUGH_THRESH) {
+        let x_rc = src_v.x_rc_rough.xyz;
+        let n_rc = pt_unpack_oct(bitcast<u32>(src_v.lo_rc_nrc.w));
+        let lo_rc = src_v.lo_rc_nrc.rgb;
+        let old_geom = src_v.prefix_geom.w;
+        let old_src_pdf = bitcast<f32>(src_v.flags_meta.w);
+        if (old_geom <= 1e-8) || (old_src_pdf <= 1e-8) {
+            return out;
+        }
+
+        // Prefix replay up to base vertex k_rc - 1 (for k_rc == 1, base vertex IS dst_surf!)
+        var base_p = dst_surf.pos_depth.xyz;
+        var base_n = dst_surf.norm_rough.xyz;
+        var base_r = dst_surf.norm_rough.w;
+        var base_alb = dst_surf.albedo_metal.rgb;
+        var base_met = dst_surf.albedo_metal.w;
+        let v0_raw = pt_params.camera_pos_radius.xyz - base_p;
+        var base_v = select(base_n, v0_raw / length(v0_raw), length(v0_raw) > 1e-5);
+        var pref_thru = vec3f(1.0);
+
+        if k_rc > 1u {
+            var rng_p = src_v.flags_meta.x;
+            let mat_cnt = max(pt_params.extra_cfg.z, 1u);
+            for (var pb = 0u; pb < (k_rc - 1u); pb = pb + 1u) {
+                let smp = pt_sample_bsdf(base_n, base_v, base_alb, base_r, base_met, &rng_p);
+                let wi = smp.xyz;
+                let pdf = smp.w;
+                let ndl = max(dot(base_n, wi), 0.0);
+                if (pdf <= 1e-6) || (ndl <= 1e-6) { return out; }
+                let bp = pt_eval_brdf_and_pdf(base_n, base_v, wi, base_alb, base_r, base_met);
+                let h = pt_trace_closest(base_p + (base_n * 1.5e-3), wi, 1e-4, 1e4);
+                if (!h.hit) || (dot(h.norm, -wi) <= 1e-4) { return out; }
+                let m = pt_mats[min(h.mat_id, mat_cnt - 1u)];
+                // Invertibility: an earlier rough-rough bounce would have reconnected earlier!
+                if (base_r >= PT_ROUGH_THRESH) && (m.albedo_rough.w >= PT_ROUGH_THRESH) && (h.t > d_min) {
+                    return out;
+                }
+                pref_thru = pref_thru * ((bp.rgb * ndl) / pdf);
+                base_p = h.pos;
+                base_n = h.norm;
+                base_r = m.albedo_rough.w;
+                base_alb = m.albedo_rough.rgb;
+                base_met = m.emissive_metal.w;
+                base_v = -wi;
+            }
+        }
+
+        let delta = x_rc - base_p;
+        let d_new = length(delta);
+        if (base_r < PT_ROUGH_THRESH) || (d_new <= d_min) {
+            // Reconnection criteria not met at destination -> shift not invertible as reconnection
+            return out;
+        }
+        let wi_new = delta / d_new;
+        let cos_b_new = dot(base_n, wi_new);
+        let cos_rc_new = dot(n_rc, -wi_new);
+        if (cos_b_new <= 1e-4) || (cos_rc_new <= 1e-4) {
+            return out;
+        }
+        // Visibility verification ray between base vertex and reconnection vertex!
+        if pt_trace_occluded(base_p, base_n, x_rc) {
+            return out;
+        }
+
+        // Exact solid-angle Jacobian: |J_rc| = (|cos(theta_rc')| / |cos(theta_rc)|) * (d_old^2 / d_new^2)
+        let new_geom = cos_rc_new / max(d_new * d_new, 1e-8);
+        let j_sa_raw = new_geom / old_geom;
+        let clamped = j_sa_raw > j_max;
+        let j_sa = clamp(j_sa_raw, 0.0, j_max);
+        if j_sa <= 0.0 {
+            return out;
+        }
+
+        let bp_new = pt_eval_brdf_and_pdf(base_n, base_v, wi_new, base_alb, base_r, base_met);
+        let new_pdf = max(bp_new.w, 1e-6);
+        let f_sa_new = ((pref_thru * bp_new.rgb) * cos_b_new) * lo_rc;
+        let f_mc_dst = f_sa_new / new_pdf;
+        let f_hat_dst = pt_luma(f_mc_dst);
+        let j_pss = j_sa * (new_pdf / old_src_pdf);
+        if (f_hat_dst <= 0.0) || (j_pss <= 0.0) {
+            return out;
+        }
+
+        var shifted = src_v;
+        shifted.prefix_geom = vec4f(pref_thru, new_geom);
+        shifted.flags_meta.w = bitcast<u32>(new_pdf);
+
+        out.valid = true;
+        out.used_reconnection = true;
+        out.jacobian_clamped = clamped;
+        out.f_mc_dst = f_mc_dst;
+        out.f_hat_dst = f_hat_dst;
+        out.jacobian_pss = j_pss;
+        out.jacobian_sa = j_sa;
+        out.vertex = shifted;
+        return out;
+    }
+
+    // 2. Random Replay Shift fallback (specular/delta roughness < 0.2 or close distance <= d_min)
+    if !hybrid_replay {
+        return out;
+    }
+    let rep = pt_trace_canonical(dst_surf, src_v.flags_meta.x);
+    let rep_flags = pt_vertex_flags(rep.vertex);
+    // Exact Lin et al. 2022 §5.3 invertibility: if replay became reconnectable when source wasn't, reject!
+    if (rep_flags & PT_FLAG_RECONNECTABLE) != 0u {
+        return out;
+    }
+    let f_hat = pt_luma(rep.f_mc);
+    if f_hat <= 0.0 {
+        return out;
+    }
+    out.valid = true;
+    out.used_reconnection = false;
+    out.jacobian_clamped = false;
+    out.f_mc_dst = rep.f_mc;
+    out.f_hat_dst = f_hat;
+    out.jacobian_pss = 1.0;
+    out.jacobian_sa = 1.0;
+    out.vertex = rep.vertex;
+    return out;
+}
+
+fn pt_geom_similar(a: GiPtSurface, b: GiPtSurface, check_id: bool) -> bool {
+    if (a.pos_depth.w <= 0.0) || (b.pos_depth.w <= 0.0) {
+        return false;
+    }
+    if dot(a.norm_rough.xyz, b.norm_rough.xyz) < pt_params.thresholds.x {
+        return false;
+    }
+    let plane_d = abs(dot(b.pos_depth.xyz - a.pos_depth.xyz, a.norm_rough.xyz));
+    if plane_d > pt_params.thresholds.y {
+        return false;
+    }
+    let a_spec = a.norm_rough.w < PT_ROUGH_THRESH;
+    let b_spec = b.norm_rough.w < PT_ROUGH_THRESH;
+    if a_spec != b_spec {
+        return false;
+    }
+    if check_id {
+        let ida = bitcast<u32>(a.motion_id.z);
+        let idb = bitcast<u32>(b.motion_id.z);
+        if (ida != 0u) && (idb != 0u) && (ida != idb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: `restir_pt_initial` — 1-SPP Multi-Bounce Canonical Path Tracing
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn restir_pt_initial(@builtin(global_invocation_id) gid: vec3u) {
+    let w = pt_params.screen_dims.x;
+    let h = pt_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let surf = pt_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        pt_res_out[idx] = pt_empty_reservoir();
+        pt_radiance_out[idx] = vec4f(0.0);
+        return;
+    }
+
+    let seed0 = pt_seed(gid.x, gid.y, pt_params.frame_cfg.x, 0x51a7u + pt_params.extra_cfg.w);
+    let tr = pt_trace_canonical(surf, seed0);
+    let f_hat = pt_luma(tr.f_mc);
+    var res = pt_empty_reservoir();
+    res.vertex = tr.vertex;
+    res.f_hat = f_hat;
+    res.M = 1u;
+    res.age = 0u;
+    res.last_jacobian = 1.0;
+    if f_hat > 0.0 {
+        res.w_sum = f_hat;
+        res.W = 1.0;
+        res.flags = PT_RFLAG_VALID;
+    }
+    pt_res_out[idx] = res;
+    pt_radiance_out[idx] = vec4f(tr.f_mc, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: `restir_pt_temporal` — Temporal Reprojection + Hybrid Shift + Talbot MIS
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn restir_pt_temporal(@builtin(global_invocation_id) gid: vec3u) {
+    let w = pt_params.screen_dims.x;
+    let h = pt_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let surf = pt_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        pt_res_out[idx] = pt_empty_reservoir();
+        return;
+    }
+
+    let curr = pt_res_out[idx];
+    let pflags = pt_params.frame_cfg.w;
+    if ((pflags & GIPT_FLAG_TEMPORAL_RESET) != 0u) || ((pflags & GIPT_FLAG_RAW_MC_ONLY) != 0u) {
+        return;
+    }
+
+    let prev_uv = surf.motion_id.xy;
+    if (prev_uv.x < 0.0) || (prev_uv.x >= 1.0) || (prev_uv.y < 0.0) || (prev_uv.y >= 1.0) {
+        return;
+    }
+    let px_prev = min(u32(prev_uv.x * f32(w)), w - 1u);
+    let py_prev = min(u32(prev_uv.y * f32(h)), h - 1u);
+    let prev_idx = (py_prev * w) + px_prev;
+    let prev_surf = pt_prev_gbuf[prev_idx];
+    if !pt_geom_similar(surf, prev_surf, true) {
+        return;
+    }
+
+    let prev_raw = pt_res_in[prev_idx];
+    if prev_raw.M == 0u {
+        return;
+    }
+    let m_max = clamp(pt_params.frame_cfg.y, 1u, 30u);
+    let m_curr = max(curr.M, 1u);
+    let m_prev = min(prev_raw.M, max(m_max - 1u, 1u));
+    var rng = pt_seed(gid.x, gid.y, pt_params.frame_cfg.x, 0x62b8u + pt_params.extra_cfg.w);
+
+    var out = pt_empty_reservoir();
+
+    // 1. Canonical path (domain 0) with Talbot / Generalized Balance MIS
+    if (curr.W > 0.0) && (curr.f_hat > 0.0) {
+        let s_01 = restir_pt_shift(curr.vertex, prev_surf);
+        let p0 = f32(m_curr) * curr.f_hat;
+        let p1 = select(0.0, (f32(m_prev) * s_01.f_hat_dst) * s_01.jacobian_pss, s_01.valid);
+        let mis0 = p0 / max(p0 + p1, 1e-12);
+        let w0 = (mis0 * curr.f_hat) * curr.W;
+        out.w_sum = w0;
+        out.vertex = curr.vertex;
+        out.f_hat = curr.f_hat;
+        out.age = 0u;
+        out.flags = curr.flags;
+        out.last_jacobian = 1.0;
+    }
+
+    // 2. Temporal path (domain 1 -> domain 0) via Hybrid Shift + Talbot MIS
+    if (prev_raw.W > 0.0) && (prev_raw.f_hat > 0.0) {
+        let s_10 = restir_pt_shift(prev_raw.vertex, surf);
+        if s_10.valid && (s_10.f_hat_dst > 0.0) && (s_10.jacobian_pss > 0.0) {
+            let p1 = (f32(m_prev) * prev_raw.f_hat) / max(s_10.jacobian_pss, 1e-8);
+            let p0 = f32(m_curr) * s_10.f_hat_dst;
+            let mis1 = p1 / max(p0 + p1, 1e-12);
+            let w1 = ((mis1 * s_10.f_hat_dst) * s_10.jacobian_pss) * prev_raw.W;
+            out.w_sum = out.w_sum + w1;
+            if (out.w_sum > 0.0) && ((pt_next_f32(&rng) * out.w_sum) < w1) {
+                out.vertex = s_10.vertex;
+                out.f_hat = s_10.f_hat_dst;
+                out.age = prev_raw.age + 1u;
+                out.last_jacobian = s_10.jacobian_sa;
+                var rf = PT_RFLAG_VALID;
+                if s_10.used_reconnection {
+                    rf = rf | PT_RFLAG_USED_RECONNECTION;
+                } else {
+                    rf = rf | PT_RFLAG_USED_RANDOM_REPLAY;
+                }
+                if s_10.jacobian_clamped {
+                    rf = rf | PT_RFLAG_JACOBIAN_CLAMPED;
+                }
+                out.flags = rf;
+            }
+        }
+    }
+
+    out.M = min(m_curr + m_prev, m_max);
+    out.W = select(0.0, out.w_sum / out.f_hat, (out.f_hat > 1e-12) && (out.w_sum > 0.0));
+    pt_res_out[idx] = out;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: `restir_pt_spatial` — Hybrid Shift Spatial Reuse + Talbot MIS
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn restir_pt_spatial(@builtin(global_invocation_id) gid: vec3u) {
+    let w = pt_params.screen_dims.x;
+    let h = pt_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let surf = pt_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        pt_res_out[idx] = pt_empty_reservoir();
+        pt_radiance_out[idx] = vec4f(0.0);
+        return;
+    }
+
+    let curr = pt_res_in[idx];
+    let pflags = pt_params.frame_cfg.w;
+    let n_nb_req = clamp(pt_params.frame_cfg.z, 0u, 4u);
+    if ((pflags & GIPT_FLAG_RAW_MC_ONLY) != 0u) || (n_nb_req == 0u) {
+        pt_res_out[idx] = curr;
+        let solo_rgb = select(vec3f(0.0), pt_eval_own_radiance(surf, curr.vertex) * curr.W, curr.W > 0.0);
+        pt_radiance_out[idx] = vec4f(solo_rgb, f32(curr.M));
+        return;
+    }
+
+    let radius_px = max(pt_params.camera_pos_radius.w, 1.0);
+    let m_max = clamp(pt_params.frame_cfg.y, 1u, 30u);
+    var rng = pt_seed(gid.x, gid.y, pt_params.frame_cfg.x, 0x73c9u + pt_params.extra_cfg.w);
+
+    // Collect domains: domain 0 = canonical pixel, domains 1..dom_cnt-1 = valid disk neighbors
+    var dom_idx: array<u32, 5>;
+    dom_idx[0u] = idx;
+    var dom_cnt = 1u;
+    let base_angle = pt_next_f32(&rng) * GIPT_TAU;
+    for (var k = 0u; k < n_nb_req; k = k + 1u) {
+        let ang = base_angle + (f32(k) * (GIPT_TAU / f32(n_nb_req))) + ((pt_next_f32(&rng) - 0.5) * 0.5);
+        let rad_r = sqrt((f32(k) + 0.35 + (pt_next_f32(&rng) * 0.65)) / f32(n_nb_req)) * radius_px;
+        let nx = i32(gid.x) + i32(round(cos(ang) * rad_r));
+        let ny = i32(gid.y) + i32(round(sin(ang) * rad_r));
+        if (nx < 0) || (ny < 0) || (nx >= i32(w)) || (ny >= i32(h)) { continue; }
+        let n_id = (u32(ny) * w) + u32(nx);
+        if n_id == idx { continue; }
+        if !pt_geom_similar(surf, pt_gbuf[n_id], false) { continue; }
+        if pt_res_in[n_id].M == 0u { continue; }
+        dom_idx[dom_cnt] = n_id;
+        dom_cnt = dom_cnt + 1u;
+    }
+
+    if dom_cnt == 1u {
+        pt_res_out[idx] = curr;
+        let solo_rgb = select(vec3f(0.0), pt_eval_own_radiance(surf, curr.vertex) * curr.W, curr.W > 0.0);
+        pt_radiance_out[idx] = vec4f(solo_rgb, f32(curr.M));
+        return;
+    }
+
+    var out = pt_empty_reservoir();
+    var sel_rgb = vec3f(0.0);
+    var m_total = 0u;
+    for (var d_k = 0u; d_k < dom_cnt; d_k = d_k + 1u) {
+        m_total = m_total + pt_res_in[dom_idx[d_k]].M;
+    }
+
+    // Exact Talbot / Generalized Balance MIS: m_i = p_i / sum_j p_j across all domains 0..dom_cnt-1
+    for (var i = 0u; i < dom_cnt; i = i + 1u) {
+        let r_i = pt_res_in[dom_idx[i]];
+        if (r_i.W <= 0.0) || (r_i.f_hat <= 0.0) {
+            continue;
+        }
+        var cand_v = r_i.vertex;
+        var cand_rgb = vec3f(0.0);
+        var cand_fhat = r_i.f_hat;
+        var cand_j_pss = 1.0;
+        var cand_j_sa = 1.0;
+        var cand_flags = r_i.flags;
+        if i == 0u {
+            cand_rgb = pt_eval_own_radiance(surf, r_i.vertex);
+            cand_fhat = pt_luma(cand_rgb);
+            if cand_fhat <= 0.0 { continue; }
+        } else {
+            let sh = restir_pt_shift(r_i.vertex, surf);
+            if (!sh.valid) || (sh.f_hat_dst <= 0.0) || (sh.jacobian_pss <= 0.0) {
+                continue;
+            }
+            cand_v = sh.vertex;
+            cand_rgb = sh.f_mc_dst;
+            cand_fhat = sh.f_hat_dst;
+            cand_j_pss = sh.jacobian_pss;
+            cand_j_sa = sh.jacobian_sa;
+            cand_flags = PT_RFLAG_VALID
+                | select(PT_RFLAG_USED_RANDOM_REPLAY, PT_RFLAG_USED_RECONNECTION, sh.used_reconnection)
+                | select(0u, PT_RFLAG_JACOBIAN_CLAMPED, sh.jacobian_clamped);
+        }
+
+        var p_sum = 0.0;
+        var p_num = 0.0;
+        for (var j = 0u; j < dom_cnt; j = j + 1u) {
+            let m_j = f32(pt_res_in[dom_idx[j]].M);
+            var p_j = 0.0;
+            if j == 0u {
+                p_j = m_j * cand_fhat;
+            } else if j == i {
+                p_j = (m_j * r_i.f_hat) / max(cand_j_pss, 1e-8);
+            } else {
+                let s_0j = restir_pt_shift(cand_v, pt_gbuf[dom_idx[j]]);
+                if s_0j.valid {
+                    p_j = (m_j * s_0j.f_hat_dst) * s_0j.jacobian_pss;
+                }
+            }
+            p_sum = p_sum + p_j;
+            if j == i {
+                p_num = p_j;
+            }
+        }
+        let mis_i = select(0.0, p_num / p_sum, p_sum > 1e-12);
+        let w_i = ((mis_i * cand_fhat) * cand_j_pss) * r_i.W;
+        out.w_sum = out.w_sum + w_i;
+        if (out.w_sum > 0.0) && ((pt_next_f32(&rng) * out.w_sum) < w_i) {
+            out.vertex = cand_v;
+            out.f_hat = cand_fhat;
+            out.age = r_i.age;
+            out.flags = cand_flags;
+            out.last_jacobian = cand_j_sa;
+            sel_rgb = cand_rgb;
+        }
+    }
+
+    out.M = min(m_total, m_max * 5u);
+    out.W = select(0.0, out.w_sum / out.f_hat, (out.f_hat > 1e-12) && (out.w_sum > 0.0));
+    pt_res_out[idx] = out;
+    pt_radiance_out[idx] = vec4f(sel_rgb * out.W, f32(out.M));
+}
+
+// ---------------------------------------------------------------------------
+// Reference Pass: `restir_pt_reference` — Multi-SPP Unbiased Path-Traced GT
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn restir_pt_reference(@builtin(global_invocation_id) gid: vec3u) {
+    let w = pt_params.screen_dims.x;
+    let h = pt_params.screen_dims.y;
+    if (gid.x >= w) || (gid.y >= h) {
+        return;
+    }
+    let idx = (gid.y * w) + gid.x;
+    let surf = pt_gbuf[idx];
+    if surf.pos_depth.w <= 0.0 {
+        pt_radiance_out[idx] = vec4f(0.0);
+        return;
+    }
+    let spp = max(pt_params.extra_cfg.y, 1u);
+    var acc = vec3f(0.0);
+    for (var s = 0u; s < spp; s = s + 1u) {
+        let sd = pt_seed(gid.x, gid.y, pt_params.frame_cfg.x + (s * 17u), 0x91e3u + pt_params.extra_cfg.w);
+        acc = acc + pt_trace_canonical(surf, sd).f_mc;
+    }
+    pt_radiance_out[idx] = vec4f(acc / f32(spp), f32(spp));
+}
+"#

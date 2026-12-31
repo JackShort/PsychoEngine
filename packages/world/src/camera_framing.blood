@@ -1,0 +1,303 @@
+/// The arm of a camera, steady horizons, the framing of shots, and key modifiers.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Camera Arm & Sequence Framing / Parallel-Transport Steady Horizon / Cutscene
+// (`camera_arm.rs`, `sequence.rs`, `sequence/{aim,framing,lights,steady}.rs`, `cutscene.rs`)
+// ---------------------------------------------------------------------------
+
+pub const CUTSCENE_MAX_SEQUENCES: u64 = 64u64
+pub const CUTSCENE_MAX_MARKERS: u64 = 64u64
+pub const CUTSCENE_MAX_CUES: u64 = 1024u64
+pub const CUTSCENE_MAX_SHOTS: u64 = 256u64
+pub const CUTSCENE_MAX_TICKS: f64 = 216_000.0
+pub const SEQUENCE_MAX_GAIN: f64 = 3.0
+
+pub struct CameraArm {
+    pub radius: f32
+    pub padding: f32
+    pub minimum: f32
+    pub return_half_life: f32
+    pub look_ahead: Option<f32>
+    pub margin: f32
+    pub max_fov: Option<f32>
+    pub ignore: Option<str>
+    pub subjects: Vec<[f32; 4]>
+}
+
+pub fn CameraArm.default() -> CameraArm {
+    CameraArm {
+        radius: 0.45f32
+        padding: 0.2f32
+        minimum: 1.0f32
+        return_half_life: 0.25f32
+        look_ahead: .None
+        margin: 0.08f32
+        max_fov: .None
+        ignore: .None
+        subjects: Vec.new<[f32; 4]>()
+    }
+}
+
+@deterministic
+pub fn CameraArm.validate(arm: CameraArm) -> Result<(), str> {
+    let la = match arm.look_ahead { .Some(v) => v, .None => 0.0f32 }
+    let mf = match arm.max_fov { .Some(v) => v, .None => 155.0f32 }
+    if arm.radius < 0.02f32 || arm.radius > 2.0f32
+        || arm.padding < 0.0f32 || arm.padding > 2.0f32
+        || arm.minimum < 0.1f32 || arm.minimum > 100.0f32
+        || arm.return_half_life < 0.01f32 || arm.return_half_life > 10.0f32
+        || la < 0.0f32 || la > 0.3f32
+        || arm.margin < 0.0f32 || arm.margin > 0.45f32
+        || mf < 5.0f32 || mf > 155.0f32
+        || arm.subjects.len() > 8u64
+    {
+        return .Err("camera.arm parameters out of range")
+    }
+    if arm.ignore is .Some(ig) {
+        if !valid_id(ig) { return .Err("camera.arm.ignore requires valid entity ID") }
+    }
+    for i in 0u64..arm.subjects.len() {
+        let s = arm.subjects[i]
+        if std.f32.abs(s[0u64]) > 100_000.0f32 || std.f32.abs(s[1u64]) > 100_000.0f32
+            || std.f32.abs(s[2u64]) > 100_000.0f32 || s[3u64] < 0.0f32 || s[3u64] > 100.0f32
+        {
+            return .Err("camera.arm.subjects out of bounds")
+        }
+    }
+    .Ok(())
+}
+
+/// Solves spring-damped camera arm pullback distance given an obstacle hit fraction.
+@deterministic
+pub fn step_camera_arm_distance(
+    current_dist: f32,
+    desired_dist: f32,
+    hit_dist: Option<f32>,
+    arm: CameraArm,
+    dt: f32,
+) -> f32 {
+    let target = match hit_dist {
+        .Some(hd) => pe_math.f32_clamp(hd - arm.padding, arm.minimum, desired_dist)
+        .None => desired_dist
+    }
+    if target <= current_dist {
+        target // Immediate pull-in on obstruction
+    } else {
+        let decay = std.f32.exp(-0.6931472f32 * dt / pe_math.f32_max(arm.return_half_life, 1e-3f32))
+        target + (current_dist - target) * decay
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SteadyMode {
+    Transport
+    WorldUp
+}
+
+@derive(Copy, Eq, Show)
+pub struct SteadyControl {
+    pub version: u32
+    pub mode: SteadyMode
+    pub up: Option<[f64; 3]>
+}
+
+/// Default world-up axis when a look-at view approaches the vertical pole (`sequence/steady.rs::pole`).
+@deterministic
+pub fn steady_pole(forward: pe_math.DVec3) -> pe_math.DVec3 {
+    if std.f64.abs(forward.y) > 0.99995 {
+        pe_math.DVec3.new(0.0, 0.0, -1.0)
+    } else {
+        pe_math.DVec3.new(0.0, 1.0, 0.0)
+    }
+}
+
+/// Seeds initial horizon right-vector (`sequence/steady.rs::Control::seed`).
+@deterministic
+pub fn SteadyControl.seed(ctrl: SteadyControl, forward: pe_math.DVec3) -> Result<pe_math.DVec3, str> {
+    let up = match ctrl.up {
+        .Some(a) => {
+            let v = pe_math.DVec3.new(a[0u64], a[1u64], a[2u64])
+            let l = v.length()
+            if !(l > 1e-9) { return .Err("stabilization.up must be nonzero") }
+            v.scale(1.0 / l)
+        }
+        .None => if ctrl.mode == .Transport { steady_pole(forward) } else { pe_math.DVec3.new(0.0, 1.0, 0.0) }
+    }
+    let r = forward.cross(up)
+    if r.dot(r) > 1e-10 {
+        .Ok(r.normalize())
+    } else {
+        .Err("stabilization.up parallel to view")
+    }
+}
+
+/// Parallel-transports the camera right-vector from `from` to `forward` without pole flips (`steady.rs::carry`).
+@deterministic
+pub fn steady_carry(from: pe_math.DVec3, right: pe_math.DVec3, forward: pe_math.DVec3) -> Result<pe_math.DVec3, str> {
+    let denom = 1.0 + from.dot(forward)
+    if denom > 1e-8 {
+        let sum = from.add(forward)
+        let r = right.sub(sum.scale(right.dot(forward) / denom))
+        let proj = r.sub(forward.scale(r.dot(forward)))
+        let len = proj.length()
+        if len > 1e-9 {
+            .Ok(proj.scale(1.0 / len))
+        } else {
+            .Err("degenerate stabilization basis")
+        }
+    } else {
+        .Err("ambiguous 180-degree stabilization reversal")
+    }
+}
+
+/// Framing safe-area box (`sequence/framing.rs::Box3`).
+@derive(Copy, Eq, Show)
+pub struct FramingBox3 {
+    pub min: pe_math.DVec3
+    pub max: pe_math.DVec3
+}
+
+pub fn FramingBox3.empty() -> FramingBox3 {
+    let inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let ninf = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+    FramingBox3 { min: pe_math.DVec3.new(inf, inf, inf), max: pe_math.DVec3.new(ninf, ninf, ninf) }
+}
+
+@deterministic
+pub fn FramingBox3.add_point(mut b: FramingBox3, v: pe_math.DVec3) {
+    if v.x < b.min.x { b.min.x = v.x }
+    if v.y < b.min.y { b.min.y = v.y }
+    if v.z < b.min.z { b.min.z = v.z }
+    if v.x > b.max.x { b.max.x = v.x }
+    if v.y > b.max.y { b.max.y = v.y }
+    if v.z > b.max.z { b.max.z = v.z }
+}
+
+@deterministic
+pub fn FramingBox3.center(b: FramingBox3) -> pe_math.DVec3 {
+    b.min.add(b.max).scale(0.5)
+}
+
+@deterministic
+pub fn FramingBox3.size(b: FramingBox3) -> pe_math.DVec3 {
+    b.max.sub(b.min)
+}
+
+/// Cutscene shot & timeline cue evaluation (`cutscene.rs`, `sequence.rs`).
+pub struct SequenceShot {
+    pub id: str
+    pub start_tick: u32
+    pub end_tick: u32
+    pub fov_deg: f32
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub roll_rad: f32
+    pub steady: Option<SteadyControl>
+}
+
+pub struct SequenceCue {
+    pub tick: u32
+    pub channel: str
+    pub value: f32
+}
+
+pub struct CutscenePlayer {
+    pub sequence_id: str
+    pub shots: Vec<SequenceShot>
+    pub cues: Vec<SequenceCue>
+    pub tick: u32
+    pub duration_ticks: u32
+    pub playing: bool
+}
+
+pub fn CutscenePlayer.new(sequence_id: str, duration_ticks: u32) -> CutscenePlayer {
+    CutscenePlayer {
+        sequence_id: sequence_id.clone()
+        shots: Vec.new<SequenceShot>()
+        cues: Vec.new<SequenceCue>()
+        tick: 0u32
+        duration_ticks: duration_ticks
+        playing: true
+    }
+}
+
+/// Returns active shot index at `tick` and fires cues due on `tick`.
+@deterministic
+pub fn CutscenePlayer.step(mut cp: CutscenePlayer) -> (Option<u64>, Vec<u64>) {
+    let fired = Vec.new<u64>()
+    if !cp.playing { return (.None, move fired) }
+    let t = cp.tick
+    let active_shot: Option<u64> = for i in 0u64..cp.shots.len() {
+        if t >= cp.shots[i].start_tick && t < cp.shots[i].end_tick {
+            break .Some(i)
+        }
+    } else { .None }
+    for i in 0u64..cp.cues.len() {
+        if cp.cues[i].tick == t { fired.push(i) }
+    }
+    if cp.tick + 1u32 >= cp.duration_ticks {
+        cp.playing = false
+    } else {
+        cp.tick += 1u32
+    }
+    (active_shot, move fired)
+}
+
+// ---------------------------------------------------------------------------
+// Input Controls & Modifier Chords (`crates/world/src/controls/chord.rs`)
+// ---------------------------------------------------------------------------
+
+pub const CHORD_ANY: u16 = 0xfu16
+pub const CHORD_SHIFT: u16 = 2u16
+
+/// Exact 12-bit modifier state (`Control=1, Shift=2, Alt=4, Meta=8`, Left=`<<4`, Right=`<<8`).
+@derive(Copy, Eq, Show)
+pub struct KeyModifiers {
+    pub bits: u16
+}
+
+@inline @deterministic
+pub fn KeyModifiers.from_bits(bits: u16) -> KeyModifiers {
+    KeyModifiers { bits: bits & 0xfffu16 }
+}
+
+@deterministic
+pub fn KeyModifiers.from_code(code: str) -> Option<KeyModifiers> {
+    let side: u16 = 0u16
+    let base = code.clone()
+    let raw: [u8] = code
+    if raw.len() > 4u64
+        && raw[raw.len() - 4u64] == 76u8 && raw[raw.len() - 3u64] == 101u8
+        && raw[raw.len() - 2u64] == 102u8 && raw[raw.len() - 1u64] == 116u8
+    {
+        side = 4u16
+        let b = std.bytes.Bytes.with_capacity(raw.len() - 4u64)
+        for i in 0u64..(raw.len() - 4u64) { b.push_byte(raw[i]) }
+        base = b.into_str_lossy()
+    } else if raw.len() > 5u64
+        && raw[raw.len() - 5u64] == 82u8 && raw[raw.len() - 4u64] == 105u8
+        && raw[raw.len() - 3u64] == 103u8 && raw[raw.len() - 2u64] == 104u8 && raw[raw.len() - 1u64] == 116u8
+    {
+        side = 8u16
+        let b = std.bytes.Bytes.with_capacity(raw.len() - 5u64)
+        for i in 0u64..(raw.len() - 5u64) { b.push_byte(raw[i]) }
+        base = b.into_str_lossy()
+    }
+    let bit: u16 = if base == "Control" || base == "Ctrl" { 1u16 }
+        else if base == "Shift" { CHORD_SHIFT }
+        else if base == "Alt" || base == "Option" { 4u16 }
+        else if base == "Meta" || base == "Command" || base == "Cmd" { 8u16 }
+        else { return .None }
+    .Some(KeyModifiers { bits: bit | (bit << side) })
+}
+
+@inline @deterministic pub fn KeyModifiers.union(a: KeyModifiers, b: KeyModifiers) -> KeyModifiers { KeyModifiers { bits: a.bits | b.bits } }
+@inline @deterministic pub fn KeyModifiers.without(a: KeyModifiers, released: KeyModifiers) -> KeyModifiers {
+    let retained = a.bits & (released.bits ^ 0xfffu16)
+    KeyModifiers { bits: retained | (((retained >> 4u16) | (retained >> 8u16)) & CHORD_ANY) }
+}
+@inline @deterministic pub fn KeyModifiers.contains(a: KeyModifiers, req: KeyModifiers) -> bool { (a.bits & req.bits) == req.bits }
+@inline @deterministic pub fn KeyModifiers.permits_key(a: KeyModifiers, req: KeyModifiers) -> bool {
+    (a.bits & CHORD_ANY & (CHORD_SHIFT ^ 0xfffu16) & (req.bits ^ 0xfffu16)) == 0u16
+}

@@ -1,0 +1,371 @@
+/// Bakes the far proxy and whole cells, and makes simple solid meshes.
+namespace pe_pcg
+
+// ============================================================================
+// Tier 2: HLOD2 — Far Proxy / Octahedral Impostor Card Descriptor (>500m)
+// ============================================================================
+
+@deterministic
+priv fn make_box_proxy_mesh(b: Bounds) -> Mesh fails { PcgError } {
+    let x0 = b.min[0u64]; let y0 = b.min[1u64]; let z0 = b.min[2u64]
+    let x1 = pe_math.f32_max(b.max[0u64], x0 + 0.05f32)
+    let y1 = pe_math.f32_max(b.max[1u64], y0 + 0.05f32)
+    let z1 = pe_math.f32_max(b.max[2u64], z0 + 0.05f32)
+    let pos = Vec.with_capacity<[f32; 3]>(8u64)
+    pos.push([x0, y0, z0]); pos.push([x1, y0, z0]); pos.push([x1, y0, z1]); pos.push([x0, y0, z1])
+    pos.push([x0, y1, z0]); pos.push([x1, y1, z0]); pos.push([x1, y1, z1]); pos.push([x0, y1, z1])
+    let idx_arr: [u32; 36] = [
+        0u32, 1u32, 2u32, 0u32, 2u32, 3u32, // bottom
+        4u32, 6u32, 5u32, 4u32, 7u32, 6u32, // top
+        0u32, 5u32, 1u32, 0u32, 4u32, 5u32, // -Z
+        2u32, 7u32, 3u32, 2u32, 6u32, 7u32, // +Z
+        0u32, 3u32, 7u32, 0u32, 7u32, 4u32, // -X
+        1u32, 5u32, 6u32, 1u32, 6u32, 2u32, // +X
+    ]
+    let idx = Vec.with_capacity<u32>(36u64)
+    for i in 0u64..36u64 { idx.push(idx_arr[i]) }
+    let m = Mesh { positions: move pos, indices: move idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+    m.build()?
+}
+
+@deterministic
+priv fn bake_hlod2(
+    input: HlodCellInput,
+    assets: [HlodMeshAsset],
+    materials: [HlodMaterialSpec],
+    hlod1_bounds: Bounds,
+    config: HlodBakeConfig,
+) -> Hlod2Layer fails { PcgError } {
+    // Accumulate surface-area-weighted PBR radiance across every source instance in the cell
+    let tot_area = 0.0
+    let col_r = 0.0; let col_g = 0.0; let col_b = 0.0
+    let rough_sum = 0.0; let met_sum = 0.0
+    let em_r = 0.0; let em_g = 0.0; let em_b = 0.0
+
+    for ii in 0u64..input.instances.len() {
+        let inst = input.instances[ii]
+        let .Some(ai) = find_mesh_asset_idx(assets, inst.mesh_id) else { continue }
+        let mat = find_material_spec(materials, inst.material_id)
+        let mesh = assets[ai].mesh
+        let n_tris = mesh.indices.len() / 3u64
+        let inst_area = 0.0
+        for ti in 0u64..n_tris {
+            let p0 = transform_point_dvec3(inst.transform, mesh.positions[mesh.indices[ti * 3u64].to_u64()])
+            let p1 = transform_point_dvec3(inst.transform, mesh.positions[mesh.indices[ti * 3u64 + 1u64].to_u64()])
+            let p2 = transform_point_dvec3(inst.transform, mesh.positions[mesh.indices[ti * 3u64 + 2u64].to_u64()])
+            inst_area += p1.sub(p0).cross(p2.sub(p0)).length() * 0.5
+        }
+        tot_area += inst_area
+        col_r += mat.base_color[0u64].to_f64() * inst_area
+        col_g += mat.base_color[1u64].to_f64() * inst_area
+        col_b += mat.base_color[2u64].to_f64() * inst_area
+        rough_sum += mat.roughness.to_f64() * inst_area
+        met_sum += mat.metallic.to_f64() * inst_area
+        em_r += mat.emissive[0u64].to_f64() * inst_area
+        em_g += mat.emissive[1u64].to_f64() * inst_area
+        em_b += mat.emissive[2u64].to_f64() * inst_area
+    }
+
+    let inv_a = if tot_area > 1.0e-9 { 1.0 / tot_area } else { 1.0 }
+    let albedo: [f32; 3] = [
+        canonical_f32((col_r * inv_a).to_f32()),
+        canonical_f32((col_g * inv_a).to_f32()),
+        canonical_f32((col_b * inv_a).to_f32()),
+    ]
+    let roughness = canonical_f32((rough_sum * inv_a).to_f32())
+    let metallic = canonical_f32((met_sum * inv_a).to_f32())
+    let emissive: [f32; 3] = [
+        canonical_f32((em_r * inv_a).to_f32()),
+        canonical_f32((em_g * inv_a).to_f32()),
+        canonical_f32((em_b * inv_a).to_f32()),
+    ]
+
+    let center = hlod1_bounds.center()
+    let hx = 0.5f32 * (hlod1_bounds.max[0u64] - hlod1_bounds.min[0u64])
+    let hy = 0.5f32 * (hlod1_bounds.max[1u64] - hlod1_bounds.min[1u64])
+    let hz = 0.5f32 * (hlod1_bounds.max[2u64] - hlod1_bounds.min[2u64])
+    let radius = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+
+    let cell_w = pe_math.f32_max(input.cell_bounds.max[0u64] - input.cell_bounds.min[0u64], 1.0f32)
+    let cell_d = pe_math.f32_max(input.cell_bounds.max[2u64] - input.cell_bounds.min[2u64], 1.0f32)
+    let coverage = pe_math.f32_clamp((4.0f32 * hx * hz) / (cell_w * cell_d), 0.0f32, 1.0f32)
+
+    let oct_grid = if config.hlod2_octa_grid < 2u32 { 2u32 } else { config.hlod2_octa_grid }
+    // Emit 3 orthogonal billboard/impostor card descriptors (Z-facing, X-facing, Top-down)
+    let cards = Vec.with_capacity<HlodImpostorCard>(3u64)
+    cards.push(HlodImpostorCard {
+        center, half_extents: [pe_math.f32_max(hx, 0.1f32), pe_math.f32_max(hy, 0.1f32)],
+        normal: [0.0f32, 0.0f32, 1.0f32], up: [0.0f32, 1.0f32, 0.0f32],
+        average_color: albedo, roughness, uv_rect: [0.0f32, 0.0f32, 0.5f32, 0.5f32],
+    })
+    cards.push(HlodImpostorCard {
+        center, half_extents: [pe_math.f32_max(hz, 0.1f32), pe_math.f32_max(hy, 0.1f32)],
+        normal: [1.0f32, 0.0f32, 0.0f32], up: [0.0f32, 1.0f32, 0.0f32],
+        average_color: albedo, roughness, uv_rect: [0.5f32, 0.0f32, 1.0f32, 0.5f32],
+    })
+    cards.push(HlodImpostorCard {
+        center, half_extents: [pe_math.f32_max(hx, 0.1f32), pe_math.f32_max(hz, 0.1f32)],
+        normal: [0.0f32, 1.0f32, 0.0f32], up: [0.0f32, 0.0f32, -1.0f32],
+        average_color: albedo, roughness, uv_rect: [0.0f32, 0.5f32, 0.5f32, 1.0f32],
+    })
+
+    let proxy_mesh = make_box_proxy_mesh(hlod1_bounds)?
+
+    Hlod2Layer {
+        bounds: hlod1_bounds
+        bounding_sphere: [center[0u64], center[1u64], center[2u64], radius]
+        dominant_albedo: albedo
+        dominant_roughness: roughness
+        dominant_metallic: metallic
+        emissive_radiance: emissive
+        coverage_ratio: coverage
+        octahedral_grid_size: oct_grid
+        octahedral_view_count: oct_grid * oct_grid
+        impostor_cards: move cards
+        proxy_mesh: move proxy_mesh
+        min_distance_m: config.hlod1_distance_m
+    }
+}
+
+// ============================================================================
+// Complete 3-Tier Cell Baker & Deterministic `SimPool` World Baker
+// ============================================================================
+
+@deterministic
+priv fn hash_hlod_result(
+    cell_x: i32,
+    cell_z: i32,
+    hlod0: Hlod0Layer,
+    hlod1: Hlod1Layer,
+    hlod2: Hlod2Layer,
+) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe.pcg.hlod.v1")
+    h.update_u32_le(cell_x.to_u32())
+    h.update_u32_le(cell_z.to_u32())
+    h.update_u32_le(hlod0.draw_calls)
+    h.update_u32_le(hlod0.total_instances)
+    for bi in 0u64..hlod0.batches.len() {
+        let b = hlod0.batches[bi]
+        h.update_u32_le(b.mesh_id)
+        h.update_u32_le(b.material_id)
+        h.update_u32_le(b.instance_count)
+    }
+    h.update_str(hlod1.mesh.digest())
+    for vi in 0u64..hlod1.vertex_colors.len() {
+        let c = hlod1.vertex_colors[vi]
+        for k in 0u64..4u64 { h.update_u32_le(std.f32.to_bits(c[k])) }
+    }
+    for k in 0u64..4u64 { h.update_u32_le(std.f32.to_bits(hlod2.bounding_sphere[k])) }
+    for k in 0u64..3u64 { h.update_u32_le(std.f32.to_bits(hlod2.dominant_albedo[k])) }
+    h.update_u32_le(std.f32.to_bits(hlod2.dominant_roughness))
+    h.update_str(hlod2.proxy_mesh.digest())
+    h.finish_hex()
+}
+
+/// Bakes a single world cell into all 3 HLOD tiers (`HLOD0` instanced + `HLOD1` QEM merged
+/// proxy + `HLOD2` far impostor card descriptor & proxy hull).
+@deterministic
+pub fn bake_cell_hlod(
+    input: HlodCellInput,
+    assets: [HlodMeshAsset],
+    materials: [HlodMaterialSpec],
+    config: HlodBakeConfig,
+) -> HlodCellResult fails { PcgError } {
+    let hlod0 = bake_hlod0(input, assets, config)?
+    let hlod1 = bake_hlod1(input, assets, materials, config)?
+    let hlod2 = bake_hlod2(input, assets, materials, hlod1.bounds, config)?
+    let digest_hex = hash_hlod_result(input.cell_x, input.cell_z, hlod0, hlod1, hlod2)
+    HlodCellResult {
+        cell_x: input.cell_x, cell_z: input.cell_z,
+        hlod0: move hlod0, hlod1: move hlod1, hlod2: move hlod2,
+        digest_hex,
+    }
+}
+
+/// Deterministic `SimPool`-parallel multi-cell HLOD baker (100% bit-exact across 1/2/4/8 threads).
+@deterministic
+pub fn bake_world_hlod_parallel(
+    cells: [HlodCellInput],
+    assets: [HlodMeshAsset],
+    materials: [HlodMaterialSpec],
+    config: HlodBakeConfig,
+) -> Vec<Option<HlodCellResult>> {
+    let n = cells.len()
+    let out = Vec.with_capacity<Option<HlodCellResult>>(n)
+    for _ in 0u64..n { out.push(.None) }
+    if n == 0u64 { return out }
+    std.sync.SimPool.par_chunks_mut<Option<HlodCellResult>>(mut out.items.slice_mut(0u64, n), 1u64, |ci, mut dst| {
+        if (try bake_cell_hlod(cells[ci], assets, materials, config)) is .Ok(res) {
+            dst[0u64] = .Some(move res)
+        }
+    })
+    out
+}
+
+/// Converts GPU-PCG compacted `GpuPcgInstanceGpu` outputs directly into an `HlodCellInput`
+/// so GPU PCG & Hi-Gen streamed cells feed seamlessly into the 3-tier HLOD baker.
+@deterministic
+pub fn hlod_input_from_gpu_instances(
+    cell_x: i32,
+    cell_z: i32,
+    cell_bounds: Bounds,
+    instances: [GpuPcgInstanceGpu],
+) -> HlodCellInput {
+    let out = Vec.with_capacity<HlodSourceInstance>(instances.len())
+    for i in 0u64..instances.len() {
+        let inst = instances[i]
+        let ids = std.simd.u32x4.to_array(inst.ids)
+        out.push(HlodSourceInstance {
+            mesh_id: ids[2u64]
+            material_id: ids[3u64]
+            transform: inst.to_transform()
+        })
+    }
+    HlodCellInput { cell_x, cell_z, cell_bounds, instances: move out }
+}
+
+/// Converts a streamed `HiGenCellData` cell into an `HlodCellInput` ready for 3-tier HLOD baking.
+@deterministic
+pub fn hlod_input_from_higen_cell(cell: HiGenCellData, min_y: f32, max_y: f32) -> HlodCellInput {
+    let b = Bounds {
+        min: [cell.bounds[0u64], min_y, cell.bounds[1u64]]
+        max: [cell.bounds[2u64], max_y, cell.bounds[3u64]]
+    }
+    hlod_input_from_gpu_instances(cell.coord.cx, cell.coord.cz, b, cell.eval.instances.view_of())
+}
+
+// ============================================================================
+// Procedural Solid Mesh Primitives (Closed Outward-Wound Meshes for Baking)
+// ============================================================================
+
+/// Builds a closed outward-wound subdivided box (`2*(nx*ny + ny*nz + nx*nz)*2` triangles).
+@deterministic
+pub fn hlod_make_subdivided_box(
+    sx: f32, sy: f32, sz: f32, nx: u32, ny: u32, nz: u32,
+) -> Mesh fails { PcgError } {
+    let hx = sx * 0.5f32; let hz = sz * 0.5f32
+    let pos = Vec.new<[f32; 3]>()
+    let idx = Vec.new<u32>()
+    // 6 faces: (+Z, -Z, +X, -X, +Y, -Y)
+    for face in 0u32..6u32 {
+        let su = if face < 2u32 { nx } else if face < 4u32 { nz } else { nx }
+        let sv = if face < 4u32 { ny } else { nz }
+        let base = pos.len().to_u32()
+        for iv in 0u32..=sv {
+            let fv = iv.to_f32() / sv.to_f32()
+            for iu in 0u32..=su {
+                let fu = iu.to_f32() / su.to_f32()
+                let u = fu * 2.0f32 - 1.0f32
+                let v = fv * 2.0f32 - 1.0f32
+                let p: [f32; 3] = if face == 0u32 { [u * hx, (fv) * sy, hz] }
+                    else if face == 1u32 { [-u * hx, (fv) * sy, -hz] }
+                    else if face == 2u32 { [hx, (fv) * sy, -u * hz] }
+                    else if face == 3u32 { [-hx, (fv) * sy, u * hz] }
+                    else if face == 4u32 { [u * hx, sy, -v * hz] }
+                    else { [u * hx, 0.0f32, v * hz] }
+                pos.push(p)
+            }
+        }
+        let stride = su + 1u32
+        for iv in 0u32..sv {
+            for iu in 0u32..su {
+                let a = base + iv * stride + iu
+                let b = a + 1u32
+                let c = a + stride + 1u32
+                let d = a + stride
+                idx.push(a); idx.push(b); idx.push(c)
+                idx.push(a); idx.push(c); idx.push(d)
+            }
+        }
+    }
+    let m = Mesh { positions: move pos, indices: move idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+    m.build()?
+}
+
+/// Builds a closed outward-wound UV sphere centered at `(0, center_y, 0)`.
+@deterministic
+pub fn hlod_make_uv_sphere(radius: f32, center_y: f32, rings: u32, sectors: u32) -> Mesh fails { PcgError } {
+    if rings < 3u32 || sectors < 4u32 { fail pcg_err("UV sphere requires rings>=3, sectors>=4") }
+    let pos = Vec.new<[f32; 3]>()
+    let idx = Vec.new<u32>()
+    pos.push([0.0f32, center_y + radius, 0.0f32]) // north pole = 0
+    for r in 1u32..rings {
+        let phi = pe_math.PI_F32 * r.to_f32() / rings.to_f32()
+        let sp = std.f32.sin(phi); let cp = std.f32.cos(phi)
+        for s in 0u32..sectors {
+            let theta = GPU_PCG_TAU_F32 * s.to_f32() / sectors.to_f32()
+            pos.push([radius * sp * std.f32.cos(theta), center_y + radius * cp, radius * sp * std.f32.sin(theta)])
+        }
+    }
+    let south = pos.len().to_u32()
+    pos.push([0.0f32, center_y - radius, 0.0f32])
+
+    // North cap
+    for s in 0u32..sectors {
+        let s1 = (s + 1u32) % sectors
+        idx.push(0u32); idx.push(1u32 + s1); idx.push(1u32 + s)
+    }
+    // Middle quads
+    for r in 0u32..(rings - 2u32) {
+        let row0 = 1u32 + r * sectors
+        let row1 = row0 + sectors
+        for s in 0u32..sectors {
+            let s1 = (s + 1u32) % sectors
+            let a = row0 + s; let b = row0 + s1
+            let c = row1 + s1; let d = row1 + s
+            idx.push(a); idx.push(b); idx.push(c)
+            idx.push(a); idx.push(c); idx.push(d)
+        }
+    }
+    // South cap
+    let last_row = 1u32 + (rings - 2u32) * sectors
+    for s in 0u32..sectors {
+        let s1 = (s + 1u32) % sectors
+        idx.push(south); idx.push(last_row + s); idx.push(last_row + s1)
+    }
+    let m = Mesh { positions: move pos, indices: move idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+    m.build()?
+}
+
+/// Builds a closed outward-wound tapered cylinder (e.g. tree trunk or column) from `y=0` to `y=height`.
+@deterministic
+pub fn hlod_make_cylinder(
+    r_bot: f32, r_top: f32, height: f32, radial_segs: u32, height_segs: u32,
+) -> Mesh fails { PcgError } {
+    if radial_segs < 4u32 || height_segs < 1u32 { fail pcg_err("Cylinder requires radial_segs>=4, height_segs>=1") }
+    let pos = Vec.new<[f32; 3]>()
+    let idx = Vec.new<u32>()
+    for h in 0u32..=height_segs {
+        let f = h.to_f32() / height_segs.to_f32()
+        let y = f * height
+        let r = r_bot + (r_top - r_bot) * f
+        for s in 0u32..radial_segs {
+            let ang = GPU_PCG_TAU_F32 * s.to_f32() / radial_segs.to_f32()
+            pos.push([r * std.f32.cos(ang), y, r * std.f32.sin(ang)])
+        }
+    }
+    for h in 0u32..height_segs {
+        let r0 = h * radial_segs
+        let r1 = r0 + radial_segs
+        for s in 0u32..radial_segs {
+            let s1 = (s + 1u32) % radial_segs
+            let a = r0 + s; let b = r0 + s1
+            let c = r1 + s1; let d = r1 + s
+            idx.push(a); idx.push(d); idx.push(c)
+            idx.push(a); idx.push(c); idx.push(b)
+        }
+    }
+    let bot_c = pos.len().to_u32()
+    pos.push([0.0f32, 0.0f32, 0.0f32])
+    let top_c = pos.len().to_u32()
+    pos.push([0.0f32, height, 0.0f32])
+    let top_row = height_segs * radial_segs
+    for s in 0u32..radial_segs {
+        let s1 = (s + 1u32) % radial_segs
+        idx.push(bot_c); idx.push(s); idx.push(s1)
+        idx.push(top_c); idx.push(top_row + s1); idx.push(top_row + s)
+    }
+    let m = Mesh { positions: move pos, indices: move idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+    m.build()?
+}

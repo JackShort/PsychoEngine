@@ -1,0 +1,600 @@
+/// Reads binary USD stages, and writes a small mesh crate.
+namespace pe_importers
+
+// ============================================================================
+// Pure-Blood Binary USDC Crate (`PXR-USDC`) Reader & Writer (v0.4..0.12)
+// ============================================================================
+
+pub const USDC_TYPE_BOOL: u8       = 1u8
+pub const USDC_TYPE_INT: u8        = 3u8
+pub const USDC_TYPE_UINT: u8       = 4u8
+pub const USDC_TYPE_INT64: u8      = 5u8
+pub const USDC_TYPE_HALF: u8       = 7u8
+pub const USDC_TYPE_FLOAT: u8      = 8u8
+pub const USDC_TYPE_DOUBLE: u8     = 9u8
+pub const USDC_TYPE_STRING: u8     = 10u8
+pub const USDC_TYPE_TOKEN: u8      = 11u8
+pub const USDC_TYPE_ASSET: u8      = 12u8
+pub const USDC_TYPE_MATRIX4D: u8   = 16u8
+pub const USDC_TYPE_QUATF: u8      = 19u8
+pub const USDC_TYPE_VEC2F: u8      = 23u8
+pub const USDC_TYPE_VEC3F: u8      = 26u8
+pub const USDC_TYPE_VEC4F: u8      = 29u8
+
+pub const USDC_SPEC_ATTRIBUTE: u32    = 1u32
+pub const USDC_SPEC_PRIM: u32         = 6u32
+pub const USDC_SPEC_PSEUDOROOT: u32   = 5u32
+pub const USDC_SPEC_RELATIONSHIP: u32 = 7u32
+
+@derive(Copy, Eq, Show)
+priv struct UsdcSection {
+    start: u64
+    size: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct UsdcField {
+    token_idx: u32
+    value_rep: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct UsdcSpec {
+    path_idx: u32
+    fieldset_idx: u32
+    spec_type: u32
+}
+
+priv fn decode_usdc_value(
+    bytes: [u8],
+    rep: u64,
+    tokens: [str],
+    strings: [u32],
+    narrow_count: bool,
+) -> Option<UsdValue> fails { ImportError } {
+    let is_array = (rep & (1u64 << 63u64)) != 0u64
+    let is_inlined = (rep & (1u64 << 62u64)) != 0u64
+    let is_compressed = (rep & (1u64 << 61u64)) != 0u64
+    let type_id = ((rep >> 48u64) & 0xffu64).to_u8()
+    let payload = rep & ((1u64 << 48u64) - 1u64)
+
+    if !is_array {
+        if is_inlined {
+            if type_id == USDC_TYPE_BOOL { return .Some(.Bool { v: payload != 0u64 }) }
+            if type_id == USDC_TYPE_INT { return .Some(.Int { v: payload.to_u32().to_i32().to_i64() }) }
+            if type_id == USDC_TYPE_UINT { return .Some(.Int { v: payload.to_u32().to_i64() }) }
+            if type_id == USDC_TYPE_INT64 { return .Some(.Int { v: payload.to_i64() }) }
+            if type_id == USDC_TYPE_FLOAT { return .Some(.Float { v: std.f32.from_bits(payload.to_u32()).to_f64() }) }
+            if type_id == USDC_TYPE_HALF { return .Some(.Float { v: pe_math.f16_to_f32(payload.to_u16()).to_f64() }) }
+            if type_id == USDC_TYPE_DOUBLE { return .Some(.Float { v: std.f32.from_bits(payload.to_u32()).to_f64() }) }
+            if type_id == USDC_TYPE_TOKEN {
+                let ti = payload
+                if ti < tokens.len() { return .Some(.Str { v: tokens[ti].clone() }) }
+            }
+            if type_id == USDC_TYPE_STRING {
+                let si = payload
+                if si < strings.len() && strings[si].to_u64() < tokens.len() {
+                    return .Some(.Str { v: tokens[strings[si].to_u64()].clone() })
+                }
+            }
+            if type_id == USDC_TYPE_ASSET {
+                let ti = payload
+                if ti < tokens.len() { return .Some(.Asset { path: tokens[ti].clone() }) }
+            }
+            if type_id == USDC_TYPE_VEC3F {
+                let x = (payload & 0xffu64).to_u8().to_i8().to_f32()
+                let y = ((payload >> 8u64) & 0xffu64).to_u8().to_i8().to_f32()
+                let z = ((payload >> 16u64) & 0xffu64).to_u8().to_i8().to_f32()
+                return .Some(.Vec3 { v: [x, y, z] })
+            }
+            return .None
+        }
+        // Out-of-line scalar
+        if payload == 0u64 || payload >= bytes.len() { return .None }
+        if type_id == USDC_TYPE_DOUBLE { return .Some(.Float { v: read_f64_le(bytes, payload)? }) }
+        if type_id == USDC_TYPE_FLOAT { return .Some(.Float { v: read_f32_le(bytes, payload)?.to_f64() }) }
+        if type_id == USDC_TYPE_INT64 { return .Some(.Int { v: read_u64_le(bytes, payload)?.to_i64() }) }
+        if type_id == USDC_TYPE_VEC2F {
+            return .Some(.Vec2 { v: [read_f32_le(bytes, payload)?, read_f32_le(bytes, payload + 4u64)?] })
+        }
+        if type_id == USDC_TYPE_VEC3F {
+            return .Some(.Vec3 { v: [read_f32_le(bytes, payload)?, read_f32_le(bytes, payload + 4u64)?, read_f32_le(bytes, payload + 8u64)?] })
+        }
+        if type_id == USDC_TYPE_VEC4F || type_id == USDC_TYPE_QUATF {
+            let a = read_f32_le(bytes, payload)?
+            let b = read_f32_le(bytes, payload + 4u64)?
+            let c = read_f32_le(bytes, payload + 8u64)?
+            let d = read_f32_le(bytes, payload + 12u64)?
+            // OpenUSD Quatf stores (real, i, j, k) or (i, j, k, real); standard GfQuatf in crate is (real, i, j, k)
+            if type_id == USDC_TYPE_QUATF { return .Some(.Vec4 { v: [b, c, d, a] }) }
+            return .Some(.Vec4 { v: [a, b, c, d] })
+        }
+        if type_id == USDC_TYPE_MATRIX4D {
+            let m: [f32; 16] = [0.0f32; 16]
+            for k in 0u64..16u64 { m[k] = read_f64_le(bytes, payload + k * 8u64)?.to_f32() }
+            return .Some(.Mat4 { v: m })
+        }
+        return .None
+    }
+
+    // Array payload
+    if payload == 0u64 {
+        if type_id == USDC_TYPE_INT { return .Some(.IntList { items: Vec.new<i64>() }) }
+        if type_id == USDC_TYPE_FLOAT { return .Some(.FloatList { items: Vec.new<f32>() }) }
+        if type_id == USDC_TYPE_TOKEN || type_id == USDC_TYPE_STRING { return .Some(.StrList { items: Vec.new<str>() }) }
+        if type_id == USDC_TYPE_VEC2F { return .Some(.Vec2List { items: Vec.new<[f32; 2]>() }) }
+        if type_id == USDC_TYPE_VEC3F { return .Some(.Vec3List { items: Vec.new<[f32; 3]>() }) }
+        if type_id == USDC_TYPE_MATRIX4D { return .Some(.Mat4List { items: Vec.new<[f32; 16]>() }) }
+        return .None
+    }
+    let count_hdr_len: u64 = if narrow_count { 4u64 } else { 8u64 }
+    check_usd_bounds(bytes.len(), payload, count_hdr_len, "USDC array count header out of bounds")?
+    let count = if narrow_count { read_u32_le(bytes, payload)?.to_u64() } else { read_u64_le(bytes, payload)? }
+    if count > USDC_MAX_ARRAY_ELEMS {
+        fail .LimitExceeded { reason: "USDC array element count exceeds safety budget" }
+    }
+    let data_at = payload + count_hdr_len
+
+    if type_id == USDC_TYPE_INT {
+        if is_compressed {
+            check_usd_bounds(bytes.len(), data_at, 8u64, "USDC compressed int[] length header out of bounds")?
+            let clen = read_u64_le(bytes, data_at)?
+            let payload_at = data_at + 8u64
+            check_usd_bounds(bytes.len(), payload_at, clen, "USDC compressed int[] payload out of bounds")?
+            let ints = usd_decode_ints(bytes[payload_at..payload_at + clen], count)?
+            if ints.len() < count { fail .Truncated { reason: "USDC compressed int[] decoded fewer items than declared" } }
+            let out = Vec.with_capacity<i64>(count)
+            for i in 0u64..count { out.push(ints[i].to_i64()) }
+            return .Some(.IntList { items: move out })
+        }
+        check_usd_bounds(bytes.len(), data_at, count * 4u64, "USDC int[] payload out of bounds")?
+        let out = Vec.with_capacity<i64>(count)
+        for i in 0u64..count { out.push(read_i32_le(bytes, data_at + i * 4u64)?.to_i64()) }
+        return .Some(.IntList { items: move out })
+    }
+    if type_id == USDC_TYPE_FLOAT {
+        let raw_bytes = count * 4u64
+        if raw_bytes > USDC_MAX_ARRAY_BYTES {
+            fail .LimitExceeded { reason: "USDC float[] byte size exceeds safety budget" }
+        }
+        if is_compressed {
+            check_usd_bounds(bytes.len(), data_at, 8u64, "USDC compressed float[] length header out of bounds")?
+            let clen = read_u64_le(bytes, data_at)?
+            let payload_at = data_at + 8u64
+            check_usd_bounds(bytes.len(), payload_at, clen, "USDC compressed float[] payload out of bounds")?
+            let raw = usd_lz4_decompress(bytes[payload_at..payload_at + clen], raw_bytes)?
+            let out = Vec.with_capacity<f32>(count)
+            for i in 0u64..count { out.push(read_f32_le(raw.view_of(), i * 4u64)?) }
+            return .Some(.FloatList { items: move out })
+        }
+        check_usd_bounds(bytes.len(), data_at, raw_bytes, "USDC float[] payload out of bounds")?
+        let out = Vec.with_capacity<f32>(count)
+        for i in 0u64..count { out.push(read_f32_le(bytes, data_at + i * 4u64)?) }
+        return .Some(.FloatList { items: move out })
+    }
+    if type_id == USDC_TYPE_VEC2F {
+        let raw_bytes = count * 8u64
+        if raw_bytes > USDC_MAX_ARRAY_BYTES {
+            fail .LimitExceeded { reason: "USDC vec2f[] byte size exceeds safety budget" }
+        }
+        if is_compressed {
+            check_usd_bounds(bytes.len(), data_at, 8u64, "USDC compressed vec2f[] length header out of bounds")?
+            let clen = read_u64_le(bytes, data_at)?
+            let payload_at = data_at + 8u64
+            check_usd_bounds(bytes.len(), payload_at, clen, "USDC compressed vec2f[] payload out of bounds")?
+            let raw = usd_lz4_decompress(bytes[payload_at..payload_at + clen], raw_bytes)?
+            let out = Vec.with_capacity<[f32; 2]>(count)
+            for i in 0u64..count {
+                out.push([read_f32_le(raw.view_of(), i * 8u64)?, read_f32_le(raw.view_of(), i * 8u64 + 4u64)?])
+            }
+            return .Some(.Vec2List { items: move out })
+        }
+        check_usd_bounds(bytes.len(), data_at, raw_bytes, "USDC vec2f[] payload out of bounds")?
+        let out = Vec.with_capacity<[f32; 2]>(count)
+        for i in 0u64..count {
+            out.push([read_f32_le(bytes, data_at + i * 8u64)?, read_f32_le(bytes, data_at + i * 8u64 + 4u64)?])
+        }
+        return .Some(.Vec2List { items: move out })
+    }
+    if type_id == USDC_TYPE_VEC3F {
+        let raw_bytes = count * 12u64
+        if raw_bytes > USDC_MAX_ARRAY_BYTES {
+            fail .LimitExceeded { reason: "USDC vec3f[] byte size exceeds safety budget" }
+        }
+        if is_compressed {
+            check_usd_bounds(bytes.len(), data_at, 8u64, "USDC compressed vec3f[] length header out of bounds")?
+            let clen = read_u64_le(bytes, data_at)?
+            let payload_at = data_at + 8u64
+            check_usd_bounds(bytes.len(), payload_at, clen, "USDC compressed vec3f[] payload out of bounds")?
+            let raw = usd_lz4_decompress(bytes[payload_at..payload_at + clen], raw_bytes)?
+            let out = Vec.with_capacity<[f32; 3]>(count)
+            for i in 0u64..count {
+                out.push([
+                    read_f32_le(raw.view_of(), i * 12u64)?,
+                    read_f32_le(raw.view_of(), i * 12u64 + 4u64)?,
+                    read_f32_le(raw.view_of(), i * 12u64 + 8u64)?,
+                ])
+            }
+            return .Some(.Vec3List { items: move out })
+        }
+        check_usd_bounds(bytes.len(), data_at, raw_bytes, "USDC vec3f[] payload out of bounds")?
+        let out = Vec.with_capacity<[f32; 3]>(count)
+        for i in 0u64..count {
+            out.push([
+                read_f32_le(bytes, data_at + i * 12u64)?,
+                read_f32_le(bytes, data_at + i * 12u64 + 4u64)?,
+                read_f32_le(bytes, data_at + i * 12u64 + 8u64)?,
+            ])
+        }
+        return .Some(.Vec3List { items: move out })
+    }
+    if type_id == USDC_TYPE_TOKEN {
+        check_usd_bounds(bytes.len(), data_at, count * 4u64, "USDC token[] payload out of bounds")?
+        let out = Vec.with_capacity<str>(count)
+        for i in 0u64..count {
+            let ti = read_u32_le(bytes, data_at + i * 4u64)?.to_u64()
+            if ti < tokens.len() { out.push(tokens[ti].clone()) } else { out.push("") }
+        }
+        return .Some(.StrList { items: move out })
+    }
+    if type_id == USDC_TYPE_MATRIX4D {
+        let raw_bytes = count * 128u64
+        if raw_bytes > USDC_MAX_ARRAY_BYTES {
+            fail .LimitExceeded { reason: "USDC matrix4d[] byte size exceeds safety budget" }
+        }
+        check_usd_bounds(bytes.len(), data_at, raw_bytes, "USDC matrix4d[] payload out of bounds")?
+        let out = Vec.with_capacity<[f32; 16]>(count)
+        for i in 0u64..count {
+            let m: [f32; 16] = [0.0f32; 16]
+            for k in 0u64..16u64 { m[k] = read_f64_le(bytes, data_at + i * 128u64 + k * 8u64)?.to_f32() }
+            out.push(m)
+        }
+        return .Some(.Mat4List { items: move out })
+    }
+    .None
+}
+
+/// Parses a binary OpenUSD Crate (`PXR-USDC`) file into a `UsdStage` in 100% pure Blood,
+/// including LZ4-compressed `TOKENS`, integer-coded `FIELDS`/`FIELDSETS`/`PATHS`/`SPECS`,
+/// and both compressed & uncompressed `ValueRep` payloads.
+pub fn parse_usdc_stage(bytes: [u8]) -> UsdStage fails { ImportError } {
+    let hdr = validate_usdc_budget(bytes)?
+    let narrow_count = hdr.minor < 7u8
+
+    // Read section directory
+    let sec_tokens: Option<UsdcSection> = .None
+    let sec_strings: Option<UsdcSection> = .None
+    let sec_fields: Option<UsdcSection> = .None
+    let sec_fieldsets: Option<UsdcSection> = .None
+    let sec_paths: Option<UsdcSection> = .None
+    let sec_specs: Option<UsdcSection> = .None
+
+    for i in 0u64..hdr.section_count {
+        let at = hdr.toc_offset + 8u64 + i * 32u64
+        let end_lbl: u64 = 0u64
+        while end_lbl < 16u64 && bytes[at + end_lbl] != 0u8 { end_lbl += 1u64 }
+        let label = std.text.from_utf8_lossy(bytes[at..at + end_lbl])
+        let sec = UsdcSection { start: read_u64_le(bytes, at + 16u64)?, size: read_u64_le(bytes, at + 24u64)? }
+        if label == "TOKENS" { sec_tokens = .Some(sec) }
+        else if label == "STRINGS" { sec_strings = .Some(sec) }
+        else if label == "FIELDS" { sec_fields = .Some(sec) }
+        else if label == "FIELDSETS" { sec_fieldsets = .Some(sec) }
+        else if label == "PATHS" { sec_paths = .Some(sec) }
+        else if label == "SPECS" { sec_specs = .Some(sec) }
+    }
+
+    // 1. Decode TOKENS (LZ4-compressed null-terminated strings)
+    let tokens = Vec.new<str>()
+    if sec_tokens is .Some(st) {
+        if st.size >= 24u64 {
+            check_usd_bounds(bytes.len(), st.start, 24u64, "USDC TOKENS header out of bounds")?
+            let num_tokens = read_u64_le(bytes, st.start)?
+            let uncomp_sz = read_u64_le(bytes, st.start + 8u64)?
+            let comp_sz = read_u64_le(bytes, st.start + 16u64)?
+            if num_tokens > USDC_MAX_TABLE || uncomp_sz > USDC_MAX_TEXT {
+                fail .LimitExceeded { reason: "USDC TOKENS table exceeds budget" }
+            }
+            let tok_data = st.start + 24u64
+            let raw_toks = if comp_sz > 0u64 {
+                check_usd_bounds(bytes.len(), tok_data, comp_sz, "USDC compressed TOKENS payload out of bounds")?
+                usd_lz4_decompress(bytes[tok_data..tok_data + comp_sz], uncomp_sz)?
+            } else {
+                check_usd_bounds(bytes.len(), tok_data, uncomp_sz, "USDC uncompressed TOKENS payload out of bounds")?
+                let cp = Vec.with_capacity<u8>(uncomp_sz)
+                push_bytes(mut cp, bytes[tok_data..tok_data + uncomp_sz])
+                move cp
+            }
+            let cur: u64 = 0u64
+            for _ in 0u64..num_tokens {
+                let s0 = cur
+                while cur < raw_toks.len() && raw_toks[cur] != 0u8 { cur += 1u64 }
+                tokens.push(std.text.from_utf8_lossy(raw_toks.view_of()[s0..cur]))
+                if cur < raw_toks.len() { cur += 1u64 }
+            }
+        }
+    }
+
+    // 2. Decode STRINGS
+    let strings = Vec.new<u32>()
+    if sec_strings is .Some(ss) {
+        if ss.size >= 8u64 {
+            check_usd_bounds(bytes.len(), ss.start, 8u64, "USDC STRINGS header out of bounds")?
+            let cnt = read_u64_le(bytes, ss.start)?
+            if cnt > USDC_MAX_TABLE { fail .LimitExceeded { reason: "USDC STRINGS exceeds budget" } }
+            check_usd_bounds(bytes.len(), ss.start + 8u64, cnt * 4u64, "USDC STRINGS payload out of bounds")?
+            for i in 0u64..cnt {
+                strings.push(read_u32_le(bytes, ss.start + 8u64 + i * 4u64)?)
+            }
+        }
+    }
+
+    // 3. Decode FIELDS
+    let fields = Vec.new<UsdcField>()
+    if sec_fields is .Some(sf) {
+        if sf.size >= 8u64 {
+            check_usd_bounds(bytes.len(), sf.start, 8u64, "USDC FIELDS header out of bounds")?
+            let cnt = read_u64_le(bytes, sf.start)?
+            if cnt > USDC_MAX_TABLE { fail .LimitExceeded { reason: "USDC FIELDS exceeds budget" } }
+            let pos = sf.start + 8u64
+            check_usd_bounds(bytes.len(), pos, 8u64, "USDC FIELDS token-index size out of bounds")?
+            let tok_comp_sz = read_u64_le(bytes, pos)?; pos += 8u64
+            check_usd_bounds(bytes.len(), pos, tok_comp_sz, "USDC FIELDS token-index payload out of bounds")?
+            let tok_idxs = usd_decode_ints(bytes[pos..pos + tok_comp_sz], cnt)?
+            pos += tok_comp_sz
+            check_usd_bounds(bytes.len(), pos, 8u64, "USDC FIELDS value-rep size out of bounds")?
+            let rep_comp_sz = read_u64_le(bytes, pos)?; pos += 8u64
+            check_usd_bounds(bytes.len(), pos, rep_comp_sz, "USDC FIELDS value-rep payload out of bounds")?
+            let rep_raw = usd_lz4_decompress(bytes[pos..pos + rep_comp_sz], cnt * 8u64)?
+            if tok_idxs.len() < cnt || rep_raw.len() < cnt * 8u64 {
+                fail .Truncated { reason: "USDC FIELDS decoded table shorter than count" }
+            }
+            for i in 0u64..cnt {
+                fields.push(UsdcField {
+                    token_idx: tok_idxs[i].to_u32()
+                    value_rep: read_u64_le(rep_raw.view_of(), i * 8u64)?
+                })
+            }
+        }
+    }
+
+    // 4. Decode FIELDSETS
+    let fieldset_indices = Vec.new<i32>()
+    if sec_fieldsets is .Some(sfs) {
+        if sfs.size >= 16u64 {
+            check_usd_bounds(bytes.len(), sfs.start, 16u64, "USDC FIELDSETS header out of bounds")?
+            let cnt = read_u64_le(bytes, sfs.start)?
+            if cnt > USDC_MAX_TABLE * 8u64 { fail .LimitExceeded { reason: "USDC FIELDSETS exceeds budget" } }
+            let csz = read_u64_le(bytes, sfs.start + 8u64)?
+            let fs_at = sfs.start + 16u64
+            check_usd_bounds(bytes.len(), fs_at, csz, "USDC FIELDSETS payload out of bounds")?
+            fieldset_indices = usd_decode_ints(bytes[fs_at..fs_at + csz], cnt)?
+        }
+    }
+
+    // 5. Decode PATHS (compressed hierarchical path tree)
+    let paths = Vec.new<str>()
+    if sec_paths is .Some(sp) {
+        if sp.size >= 16u64 {
+            check_usd_bounds(bytes.len(), sp.start, 16u64, "USDC PATHS header out of bounds")?
+            let num_paths = read_u64_le(bytes, sp.start)?
+            let num_encoded = read_u64_le(bytes, sp.start + 8u64)?
+            if num_paths > USDC_MAX_TABLE || num_encoded > USDC_MAX_TABLE {
+                fail .LimitExceeded { reason: "USDC PATHS exceeds budget" }
+            }
+            for _ in 0u64..num_paths { paths.push("") }
+            let pos = sp.start + 16u64
+            check_usd_bounds(bytes.len(), pos, 8u64, "USDC PATHS index-size out of bounds")?
+            let pi_sz = read_u64_le(bytes, pos)?; pos += 8u64
+            check_usd_bounds(bytes.len(), pos, pi_sz, "USDC PATHS index payload out of bounds")?
+            let p_idxs = usd_decode_ints(bytes[pos..pos + pi_sz], num_encoded)?; pos += pi_sz
+            check_usd_bounds(bytes.len(), pos, 8u64, "USDC PATHS token-size out of bounds")?
+            let et_sz = read_u64_le(bytes, pos)?; pos += 8u64
+            check_usd_bounds(bytes.len(), pos, et_sz, "USDC PATHS token payload out of bounds")?
+            let elem_toks = usd_decode_ints(bytes[pos..pos + et_sz], num_encoded)?; pos += et_sz
+            check_usd_bounds(bytes.len(), pos, 8u64, "USDC PATHS jump-size out of bounds")?
+            let jp_sz = read_u64_le(bytes, pos)?; pos += 8u64
+            check_usd_bounds(bytes.len(), pos, jp_sz, "USDC PATHS jump payload out of bounds")?
+            let jumps = usd_decode_ints(bytes[pos..pos + jp_sz], num_encoded)?
+            if p_idxs.len() < num_encoded || elem_toks.len() < num_encoded || jumps.len() < num_encoded {
+                fail .Truncated { reason: "USDC PATHS decoded table shorter than num_encoded" }
+            }
+
+            // Iterative tree walk reconstructing full SdfPath strings (visited-guarded against DAG blowup)
+            let visited = Vec.filled<bool>(num_encoded, false)
+            let st_idx = Vec.new<u64>()
+            let st_par = Vec.new<str>()
+            if num_encoded > 0u64 {
+                st_idx.push(0u64)
+                st_par.push("")
+            }
+            while !st_idx.is_empty() {
+                std.fuel.charge(1u64)
+                let .Ok(cur) = try st_idx.pop() else { break }
+                let .Ok(parent_str) = try st_par.pop() else { break }
+                if cur >= num_encoded || visited[cur] { continue }
+                visited[cur] = true
+                let p_idx = p_idxs[cur].to_u64()
+                let et = elem_toks[cur]
+                let full_p = if et == 0i32 && parent_str.is_empty() {
+                    "/"
+                } else if et < 0i32 {
+                    let ti = (-et.to_i64()).to_u64()
+                    let prop = if ti < tokens.len() { tokens[ti] } else { "" }
+                    if parent_str == "/" { "/.${prop}" } else { "${parent_str}.${prop}" }
+                } else {
+                    let ti = et.to_u64()
+                    let child = if ti < tokens.len() { tokens[ti] } else { "" }
+                    if parent_str.is_empty() || parent_str == "/" { "/${child}" } else { "${parent_str}/${child}" }
+                }
+                if p_idx < paths.len() { paths[p_idx] = full_p.clone() }
+                let jump = jumps[cur]
+                let has_child = jump == -1i32 || jump > 0i32
+                let has_sibling = jump == 0i32 || jump > 0i32
+                if has_sibling {
+                    let sib_delta: u64 = if jump == 0i32 { 1u64 } else { jump.to_u64() }
+                    if sib_delta < num_encoded - cur {
+                        let sib_i = cur + sib_delta
+                        if !visited[sib_i] {
+                            st_idx.push(sib_i)
+                            st_par.push(parent_str.clone())
+                        }
+                    }
+                }
+                if has_child && cur + 1u64 < num_encoded && !visited[cur + 1u64] {
+                    st_idx.push(cur + 1u64)
+                    st_par.push(move full_p)
+                }
+            }
+        }
+    }
+
+    // 6. Decode SPECS
+    let specs = Vec.new<UsdcSpec>()
+    if sec_specs is .Some(ssp) {
+        if ssp.size >= 8u64 {
+            check_usd_bounds(bytes.len(), ssp.start, 8u64, "USDC SPECS header out of bounds")?
+            let cnt = read_u64_le(bytes, ssp.start)?
+            if cnt > USDC_MAX_TABLE { fail .LimitExceeded { reason: "USDC SPECS exceeds budget" } }
+            let pos = ssp.start + 8u64
+            check_usd_bounds(bytes.len(), pos, 8u64, "USDC SPECS path-size out of bounds")?
+            let p_sz = read_u64_le(bytes, pos)?; pos += 8u64
+            check_usd_bounds(bytes.len(), pos, p_sz, "USDC SPECS path payload out of bounds")?
+            let sp_paths = usd_decode_ints(bytes[pos..pos + p_sz], cnt)?; pos += p_sz
+            check_usd_bounds(bytes.len(), pos, 8u64, "USDC SPECS fieldset-size out of bounds")?
+            let f_sz = read_u64_le(bytes, pos)?; pos += 8u64
+            check_usd_bounds(bytes.len(), pos, f_sz, "USDC SPECS fieldset payload out of bounds")?
+            let sp_fsets = usd_decode_ints(bytes[pos..pos + f_sz], cnt)?; pos += f_sz
+            check_usd_bounds(bytes.len(), pos, 8u64, "USDC SPECS type-size out of bounds")?
+            let t_sz = read_u64_le(bytes, pos)?; pos += 8u64
+            check_usd_bounds(bytes.len(), pos, t_sz, "USDC SPECS type payload out of bounds")?
+            let sp_types = usd_decode_ints(bytes[pos..pos + t_sz], cnt)?
+            if sp_paths.len() < cnt || sp_fsets.len() < cnt || sp_types.len() < cnt {
+                fail .Truncated { reason: "USDC SPECS decoded table shorter than count" }
+            }
+            for i in 0u64..cnt {
+                specs.push(UsdcSpec {
+                    path_idx: sp_paths[i].to_u32()
+                    fieldset_idx: sp_fsets[i].to_u32()
+                    spec_type: sp_types[i].to_u32()
+                })
+            }
+        }
+    }
+
+    // 7. Assemble UsdStage from specs & fieldsets
+    let stage = UsdStage.new()
+    // First pass: create prim specs & root metadata
+    for si in 0u64..specs.len() {
+        let sp = specs[si]
+        if sp.path_idx.to_u64() >= paths.len() { continue }
+        let ppath = paths[sp.path_idx.to_u64()]
+        if sp.spec_type == USDC_SPEC_PSEUDOROOT {
+            let fi = sp.fieldset_idx.to_u64()
+            while fi < fieldset_indices.len() && fieldset_indices[fi] >= 0i32 {
+                let fld_idx = fieldset_indices[fi].to_u64()
+                fi += 1u64
+                if fld_idx >= fields.len() { continue }
+                let fld = fields[fld_idx]
+                let fname = if fld.token_idx.to_u64() < tokens.len() { tokens[fld.token_idx.to_u64()] } else { "" }
+                if decode_usdc_value(bytes, fld.value_rep, tokens.view_of(), strings.view_of(), narrow_count)? is .Some(val) {
+                    if fname == "upAxis" {
+                        if usd_val_as_str(val) is .Some(ax) {
+                            if ax == "Z" { stage.up_axis = .Z } else if ax == "Y" { stage.up_axis = .Y }
+                        }
+                    } else if fname == "metersPerUnit" {
+                        if usd_val_as_f64(val) is .Some(mpu) { stage.meters_per_unit = mpu.to_f32() }
+                    }
+                }
+            }
+        } else if sp.spec_type == USDC_SPEC_PRIM {
+            let type_name: str = ""
+            let fi = sp.fieldset_idx.to_u64()
+            while fi < fieldset_indices.len() && fieldset_indices[fi] >= 0i32 {
+                let fld_idx = fieldset_indices[fi].to_u64()
+                fi += 1u64
+                if fld_idx >= fields.len() { continue }
+                let fld = fields[fld_idx]
+                let fname = if fld.token_idx.to_u64() < tokens.len() { tokens[fld.token_idx.to_u64()] } else { "" }
+                if fname == "typeName" {
+                    if decode_usdc_value(bytes, fld.value_rep, tokens.view_of(), strings.view_of(), narrow_count)? is .Some(val) {
+                        if usd_val_as_str(val) is .Some(tn) { type_name = move tn }
+                    }
+                }
+            }
+            let par_path = match str_rfind_byte(ppath, 47u8) {
+                .Some(pos) => if pos == 0u64 { "/" } else { str_slice(ppath, 0u64, pos) }
+                .None => "/"
+            }
+            let pname = match str_rfind_byte(ppath, 47u8) {
+                .Some(pos) => str_slice(ppath, pos + 1u64, ppath.len())
+                .None => ppath.clone()
+            }
+            let parent_idx = stage.find_prim(par_path) ?? 0u32
+            let new_idx = stage.prims.len().to_u32()
+            stage.prims.push(UsdPrim {
+                path: ppath.clone()
+                name: pname
+                type_name
+                parent: .Some(parent_idx)
+                children: Vec.new<u32>()
+                attrs: Vec.new<UsdAttr>()
+                rels: Vec.new<UsdRel>()
+            })
+            stage.prims[parent_idx.to_u64()].children.push(new_idx)
+        }
+    }
+
+    // Second pass: populate attribute & relationship specs
+    for si in 0u64..specs.len() {
+        let sp = specs[si]
+        if sp.path_idx.to_u64() >= paths.len() { continue }
+        let ppath = paths[sp.path_idx.to_u64()]
+        if sp.spec_type != USDC_SPEC_ATTRIBUTE && sp.spec_type != USDC_SPEC_RELATIONSHIP { continue }
+        let .Some(dot) = str_find_byte(ppath, 46u8) else { continue }
+        let owner_path = str_slice(ppath, 0u64, dot)
+        let prop_name = str_slice(ppath, dot + 1u64, ppath.len())
+        let .Some(owner_idx) = stage.find_prim(owner_path) else { continue }
+
+        let default_val: Option<UsdValue> = .None
+        let interp: Option<str> = .None
+        let rel_targets = Vec.new<str>()
+        let fi = sp.fieldset_idx.to_u64()
+        while fi < fieldset_indices.len() && fieldset_indices[fi] >= 0i32 {
+            let fld_idx = fieldset_indices[fi].to_u64()
+            fi += 1u64
+            if fld_idx >= fields.len() { continue }
+            let fld = fields[fld_idx]
+            let fname = if fld.token_idx.to_u64() < tokens.len() { tokens[fld.token_idx.to_u64()] } else { "" }
+            if decode_usdc_value(bytes, fld.value_rep, tokens.view_of(), strings.view_of(), narrow_count)? is .Some(val) {
+                if fname == "default" {
+                    default_val = .Some(move val)
+                } else if fname == "interpolation" {
+                    interp = usd_val_as_str(val)
+                } else if fname == "targetPaths" {
+                    if val is .StrList { items } {
+                        for k in 0u64..items.len() { rel_targets.push(items[k].clone()) }
+                    } else if usd_val_as_str(val) is .Some(s) {
+                        rel_targets.push(move s)
+                    }
+                }
+            }
+        }
+        if sp.spec_type == USDC_SPEC_ATTRIBUTE {
+            stage.prims[owner_idx.to_u64()].attrs.push(UsdAttr {
+                name: prop_name
+                value: default_val
+                time_samples: Vec.new<UsdTimeSample>()
+                interpolation: interp
+                element_size: .None
+                weight: .None
+                connection: .None
+            })
+        } else {
+            stage.prims[owner_idx.to_u64()].rels.push(UsdRel {
+                name: prop_name
+                targets: move rel_targets
+            })
+        }
+    }
+    stage
+}

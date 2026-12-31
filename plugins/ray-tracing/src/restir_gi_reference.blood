@@ -1,0 +1,540 @@
+/// The indirect light worked out on the processor, which the shader repeats.
+namespace pe_ray_tracing
+
+@deterministic
+priv fn gipt_eval_brdf_pdf_cpu(
+    n_dir: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    l_dir: pe_math.Vec3,
+    albedo: pe_math.Vec3,
+    rough_in: f32,
+    metallic: f32,
+) -> (pe_math.Vec3, f32) {
+    let ndl = pe_math.f32_max(n_dir.dot(l_dir), 0.0f32)
+    if ndl <= 1.0e-6f32 { return (pe_math.Vec3.zero(), 0.0f32) }
+    let sp = gipt_spec_prob_cpu(rough_in, metallic)
+    let p_diff = ndl * GIPT_INV_PI
+    if sp <= 0.0f32 { return (albedo.scale(GIPT_INV_PI), p_diff) }
+    let ndv = pe_math.f32_max(n_dir.dot(v_dir), 1.0e-4f32)
+    let h_raw = v_dir.add(l_dir)
+    let h_len = h_raw.length()
+    let h_dir = if h_len > 1.0e-6f32 { h_raw.scale(1.0f32 / h_len) } else { n_dir }
+    let ndh = pe_math.f32_max(n_dir.dot(h_dir), 1.0e-6f32)
+    let vdh = pe_math.f32_max(v_dir.dot(h_dir), 1.0e-6f32)
+    let rough = pe_math.f32_clamp(rough_in, 0.04f32, 1.0f32)
+    let alpha = rough * rough
+    let a2 = alpha * alpha
+    let d_term = ndh * ndh * (a2 - 1.0f32) + 1.0f32
+    let ndf = a2 / pe_math.f32_max(GIPT_PI * d_term * d_term, 1.0e-7f32)
+    let gv = ndl * std.f32.sqrt(ndv * ndv * (1.0f32 - a2) + a2)
+    let gl = ndv * std.f32.sqrt(ndl * ndl * (1.0f32 - a2) + a2)
+    let vis = 0.5f32 / pe_math.f32_max(gv + gl, 1.0e-6f32)
+    let f0 = pe_math.vec3(0.04f32 + (albedo.x - 0.04f32) * metallic, 0.04f32 + (albedo.y - 0.04f32) * metallic, 0.04f32 + (albedo.z - 0.04f32) * metallic)
+    let om = pe_math.f32_clamp(1.0f32 - vdh, 0.0f32, 1.0f32)
+    let om5 = om * om * om * om * om
+    let fres = pe_math.vec3(f0.x + (1.0f32 - f0.x) * om5, f0.y + (1.0f32 - f0.y) * om5, f0.z + (1.0f32 - f0.z) * om5)
+    let diff = pe_math.vec3(
+        albedo.x * (1.0f32 - metallic) * GIPT_INV_PI * (1.0f32 - fres.x),
+        albedo.y * (1.0f32 - metallic) * GIPT_INV_PI * (1.0f32 - fres.y),
+        albedo.z * (1.0f32 - metallic) * GIPT_INV_PI * (1.0f32 - fres.z),
+    )
+    let spec = fres.scale(ndf * vis)
+    let p_spec = (ndf * ndh) / pe_math.f32_max(4.0f32 * vdh, 1.0e-6f32)
+    let pdf = pe_math.f32_max((1.0f32 - sp) * p_diff + sp * p_spec, 1.0e-6f32)
+    (diff.add(spec), pdf)
+}
+
+@deterministic
+priv fn gipt_sample_bsdf_cpu(
+    n_dir: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    albedo: pe_math.Vec3,
+    rough_in: f32,
+    metallic: f32,
+    mut rng: u32,
+) -> (pe_math.Vec3, f32) {
+    let sp = gipt_spec_prob_cpu(rough_in, metallic)
+    let u_sel = gipt_next_f32(mut rng)
+    let u1 = gipt_next_f32(mut rng)
+    let u2 = gipt_next_f32(mut rng)
+    let (t, b, wn) = gipt_basis_cpu(n_dir)
+    if sp > 0.0f32 && u_sel < sp {
+        let rough = pe_math.f32_clamp(rough_in, 0.04f32, 1.0f32)
+        let alpha = rough * rough
+        let a2 = alpha * alpha
+        let cos2_t = (1.0f32 - u1) / pe_math.f32_max(1.0f32 + (a2 - 1.0f32) * u1, 1.0e-6f32)
+        let cos_t = std.f32.sqrt(pe_math.f32_clamp(cos2_t, 0.0f32, 1.0f32))
+        let sin_t = std.f32.sqrt(pe_math.f32_max(1.0f32 - cos2_t, 0.0f32))
+        let (s, c) = std.f32.sin_cos(GIPT_TAU * u2)
+        let h_dir = t.scale(sin_t * c).add(b.scale(sin_t * s)).add(wn.scale(cos_t)).normalize()
+        let l_dir = h_dir.scale(2.0f32 * v_dir.dot(h_dir)).sub(v_dir).normalize()
+        let (_, pdf) = gipt_eval_brdf_pdf_cpu(n_dir, v_dir, l_dir, albedo, rough_in, metallic)
+        return (l_dir, pdf)
+    }
+    let r = std.f32.sqrt(pe_math.f32_max(u1, 0.0f32))
+    let (s, c) = std.f32.sin_cos(GIPT_TAU * u2)
+    let lz = std.f32.sqrt(pe_math.f32_max(1.0f32 - u1, 0.0f32))
+    let l_dir = t.scale(r * c).add(b.scale(r * s)).add(wn.scale(lz)).normalize()
+    let (_, pdf) = gipt_eval_brdf_pdf_cpu(n_dir, v_dir, l_dir, albedo, rough_in, metallic)
+    (l_dir, pdf)
+}
+
+@deterministic
+priv fn gi_shade_hit_cpu(bvh: view pe_render.GiPtBvh, hit: GiPtCpuHit, max_bounces: u32, sun_dir: pe_math.Vec3, sun_i: f32, mut rng: u32) -> pe_math.Vec3 {
+    let mat_idx = std.num.min<u64>(hit.mat_id.to_u64(), bvh.materials.len() - 1u64)
+    let mat = bvh.materials[mat_idx]
+    let ma = gipt_f4(mat.albedo_rough)
+    let me = gipt_f4(mat.emissive_metal)
+    let alb = pe_math.vec3(ma[0u64], ma[1u64], ma[2u64])
+    let lo = pe_math.vec3(me[0u64], me[1u64], me[2u64])
+    if sun_i > 0.0f32 {
+        let sdir = sun_dir.normalize()
+        let ndl = pe_math.f32_max(hit.norm.dot(sdir), 0.0f32)
+        if ndl > 0.0f32 && !gipt_trace_occluded_cpu(bvh, hit.pos, hit.norm, hit.pos.add(sdir.scale(50.0f32))) {
+            lo = lo.add(alb.scale(GIPT_INV_PI * sun_i * ndl))
+        }
+    }
+    if max_bounces >= 2u32 && gipt_luma(lo) <= 1.0e-5f32 {
+        let u1 = gipt_next_f32(mut rng)
+        let u2 = gipt_next_f32(mut rng)
+        let (bd, _) = gipt_sample_cosine_cpu(hit.norm, u1, u2)
+        let h2 = gipt_trace_closest_cpu(bvh, hit.pos.add(hit.norm.scale(1.5e-3f32)), bd, 1.0e-4f32, 1.0e4f32)
+        if h2.hit && h2.norm.dot(bd.scale(-1.0f32)) > 0.0f32 {
+            let m2 = bvh.materials[std.num.min<u64>(h2.mat_id.to_u64(), bvh.materials.len() - 1u64)]
+            let m2a = gipt_f4(m2.albedo_rough)
+            let m2e = gipt_f4(m2.emissive_metal)
+            let l2 = pe_math.vec3(m2e[0u64], m2e[1u64], m2e[2u64])
+            if sun_i > 0.0f32 {
+                let sdir = sun_dir.normalize()
+                let ndl2 = pe_math.f32_max(h2.norm.dot(sdir), 0.0f32)
+                if ndl2 > 0.0f32 && !gipt_trace_occluded_cpu(bvh, h2.pos, h2.norm, h2.pos.add(sdir.scale(50.0f32))) {
+                    l2 = l2.add(pe_math.vec3(m2a[0u64], m2a[1u64], m2a[2u64]).scale(GIPT_INV_PI * sun_i * ndl2))
+                }
+            }
+            lo = lo.add(pe_math.vec3(alb.x * l2.x, alb.y * l2.y, alb.z * l2.z))
+        }
+    }
+    lo
+}
+
+@deterministic
+priv fn gi_eval_integrand_cpu(surf: GiPtSurfaceGpu, eye: pe_math.Vec3, xs: pe_math.Vec3, lo: pe_math.Vec3) -> pe_math.Vec3 {
+    let sp = gipt_f4(surf.pos_depth)
+    let sn = gipt_f4(surf.norm_rough)
+    let sa = gipt_f4(surf.albedo_metal)
+    let xv = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
+    let nv = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
+    let delta = xs.sub(xv)
+    let dist = delta.length()
+    if dist <= 1.0e-4f32 { return pe_math.Vec3.zero() }
+    let wi = delta.scale(1.0f32 / dist)
+    let cos_v = pe_math.f32_max(nv.dot(wi), 0.0f32)
+    if cos_v <= 0.0f32 { return pe_math.Vec3.zero() }
+    let v_raw = eye.sub(xv)
+    let v_dir = if v_raw.length() > 1.0e-5f32 { v_raw.normalize() } else { nv }
+    let (brdf, _) = gipt_eval_brdf_pdf_cpu(nv, v_dir, wi, pe_math.vec3(sa[0u64], sa[1u64], sa[2u64]), sn[3u64], sa[3u64])
+    pe_math.vec3(brdf.x * lo.x * cos_v, brdf.y * lo.y * cos_v, brdf.z * lo.z * cos_v)
+}
+
+@deterministic
+priv fn gi_eval_target_pdf_cpu(surf: GiPtSurfaceGpu, eye: pe_math.Vec3, xs: pe_math.Vec3, ns: pe_math.Vec3, lo: pe_math.Vec3) -> f32 {
+    let sp = gipt_f4(surf.pos_depth)
+    let delta = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64]).sub(xs)
+    let dist = delta.length()
+    if dist <= 1.0e-4f32 { return 0.0f32 }
+    if ns.dot(delta.scale(1.0f32 / dist)) <= 1.0e-4f32 { return 0.0f32 }
+    gipt_luma(gi_eval_integrand_cpu(surf, eye, xs, lo))
+}
+
+@deterministic
+priv fn gi_geom_similar_cpu(a: GiPtSurfaceGpu, b: GiPtSurfaceGpu, cfg: RestirGiPtConfig, check_id: bool, check_spec: bool) -> bool {
+    let ap = gipt_f4(a.pos_depth); let bp = gipt_f4(b.pos_depth)
+    if ap[3u64] <= 0.0f32 || bp[3u64] <= 0.0f32 { return false }
+    let an = gipt_f4(a.norm_rough); let bn = gipt_f4(b.norm_rough)
+    let n_a = pe_math.vec3(an[0u64], an[1u64], an[2u64])
+    let n_b = pe_math.vec3(bn[0u64], bn[1u64], bn[2u64])
+    if n_a.dot(n_b) < cfg.normal_dot_min { return false }
+    let p_a = pe_math.vec3(ap[0u64], ap[1u64], ap[2u64])
+    let p_b = pe_math.vec3(bp[0u64], bp[1u64], bp[2u64])
+    if std.f32.abs(p_b.sub(p_a).dot(n_a)) > cfg.plane_dist_max { return false }
+    if std.f32.abs(bp[3u64] - ap[3u64]) / pe_math.f32_max(ap[3u64], 0.1f32) > 0.25f32 { return false }
+    if check_spec && ((an[3u64] < RESTIR_PT_ROUGHNESS_THRESH) != (bn[3u64] < RESTIR_PT_ROUGHNESS_THRESH)) { return false }
+    if check_id {
+        let ida = std.f32.to_bits(gipt_f4(a.motion_id)[2u64])
+        let idb = std.f32.to_bits(gipt_f4(b.motion_id)[2u64])
+        if ida != 0u32 && idb != 0u32 && ida != idb { return false }
+    }
+    true
+}
+
+/// 1:1 `@deterministic` CPU reference runner for **ReSTIR GI** (Initial -> Temporal -> Spatial).
+pub struct RestirGiCpu {
+    pub width: u32
+    pub height: u32
+    pub cfg: RestirGiPtConfig
+    pub frame_index: u32
+    pub prev_gbuf: Vec<GiPtSurfaceGpu>
+    pub prev_temporal: Vec<GiReservoirGpu>
+    pub curr_temporal: Vec<GiReservoirGpu>
+    pub spatial_out: Vec<GiReservoirGpu>
+    pub raw_mc_out: Vec<[f32; 4]>
+    pub radiance_out: Vec<[f32; 4]>
+}
+
+pub fn RestirGiCpu.new(width: u32, height: u32, cfg: RestirGiPtConfig) -> RestirGiCpu {
+    let n = (width * height).to_u64()
+    RestirGiCpu {
+        width, height, cfg, frame_index: 0u32
+        prev_gbuf: Vec.filled<GiPtSurfaceGpu>(n, GiPtSurfaceGpu {
+            pos_depth: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            norm_rough: f32x4(0.0f32, 1.0f32, 0.0f32, 1.0f32)
+            albedo_metal: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            motion_id: f32x4(-1.0f32, -1.0f32, 0.0f32, 0.0f32)
+        })
+        prev_temporal: Vec.filled<GiReservoirGpu>(n, GiReservoirGpu.empty())
+        curr_temporal: Vec.filled<GiReservoirGpu>(n, GiReservoirGpu.empty())
+        spatial_out: Vec.filled<GiReservoirGpu>(n, GiReservoirGpu.empty())
+        raw_mc_out: Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+        radiance_out: Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+    }
+}
+
+/// Executes 1 frame of ReSTIR GI (Pass 1 initial + Pass 2 temporal + Pass 3 spatial) on CPU.
+@deterministic
+pub fn RestirGiCpu.step_frame(
+    mut s: RestirGiCpu,
+    bvh: view pe_render.GiPtBvh,
+    gbuf: [GiPtSurfaceGpu],
+    eye: pe_math.Vec3,
+    sun_dir: pe_math.Vec3,
+    sun_i: f32,
+    temporal_reset: bool,
+) {
+    let w = s.width; let h = s.height
+    let m_max = std.num.clamp<u32>(s.cfg.m_max, 1u32, RESTIR_GI_MAX_M)
+    let j_max = s.cfg.jacobian_max
+
+    // Pass 1: Initial 1-SPP bounce + raw MC output
+    for py in 0u32..h {
+        for px in 0u32..w {
+            let idx = (py * w + px).to_u64()
+            let surf = gbuf[idx]
+            let sp = gipt_f4(surf.pos_depth)
+            if sp[3u64] <= 0.0f32 {
+                s.curr_temporal[idx] = GiReservoirGpu.empty()
+                s.raw_mc_out[idx] = [0.0f32; 4]
+                continue
+            }
+            let sn = gipt_f4(surf.norm_rough)
+            let xv = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
+            let nv = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
+            let rng = gipt_seed(px, py, s.frame_index, 0x1101u32)
+            let seed0 = rng
+            let u1 = gipt_next_f32(mut rng)
+            let u2 = gipt_next_f32(mut rng)
+            let (wi, src_pdf) = gipt_sample_cosine_cpu(nv, u1, u2)
+            let hit = gipt_trace_closest_cpu(bvh, xv.add(nv.scale(1.5e-3f32)), wi, 1.0e-4f32, 1.0e4f32)
+            let res = GiReservoirGpu.empty()
+            res.M = 1u32
+            res.seed = seed0
+            res.sample.xv_nv = f32x4(xv.x, xv.y, xv.z, std.f32.from_bits(gipt_pack_oct(nv)))
+            let rad = pe_math.Vec3.zero()
+            if hit.hit && hit.norm.dot(wi.scale(-1.0f32)) > 1.0e-4f32 {
+                let lo = gi_shade_hit_cpu(bvh, hit, s.cfg.max_bounces, sun_dir, sun_i, mut rng)
+                let f_val = gi_eval_integrand_cpu(surf, eye, hit.pos, lo)
+                let p_hat = gipt_luma(f_val)
+                let s_flags = GI_SAMPLE_FLAG_VALID | (if s.cfg.max_bounces >= 2u32 { GI_SAMPLE_FLAG_BOUNCE2 } else { 0u32 })
+                res.sample.xs_ns = f32x4(hit.pos.x, hit.pos.y, hit.pos.z, std.f32.from_bits(gipt_pack_oct(hit.norm)))
+                res.sample.lo_pdf = f32x4(lo.x, lo.y, lo.z, src_pdf)
+                res.sample.flags_meta = u32x4(s_flags, seed0, hit.mat_id, 0u32)
+                res.target_pdf = p_hat
+                if p_hat > 0.0f32 {
+                    let w_ris = p_hat / pe_math.f32_max(src_pdf, 1.0e-6f32)
+                    res.w_sum = w_ris
+                    res.W = w_ris / p_hat
+                    res.flags = GI_SAMPLE_FLAG_VALID
+                    rad = f_val.scale(res.W)
+                }
+            }
+            s.curr_temporal[idx] = res
+            s.raw_mc_out[idx] = [rad.x, rad.y, rad.z, 1.0f32]
+        }
+    }
+
+    // Pass 2: Temporal reprojection + exact Jacobian shift + Generalized Balance MIS
+    if !temporal_reset && !s.cfg.raw_mc_only {
+        for py in 0u32..h {
+            for px in 0u32..w {
+                let idx = (py * w + px).to_u64()
+                let surf = gbuf[idx]
+                if gipt_f4(surf.pos_depth)[3u64] <= 0.0f32 { continue }
+                let mi = gipt_f4(surf.motion_id)
+                if mi[0u64] < 0.0f32 || mi[0u64] >= 1.0f32 || mi[1u64] < 0.0f32 || mi[1u64] >= 1.0f32 { continue }
+                let px_p = std.num.min<u32>((mi[0u64] * w.to_f32()).to_u32(), w - 1u32)
+                let py_p = std.num.min<u32>((mi[1u64] * h.to_f32()).to_u32(), h - 1u32)
+                let prev_idx = (py_p * w + px_p).to_u64()
+                let prev_surf = s.prev_gbuf[prev_idx]
+                if !gi_geom_similar_cpu(surf, prev_surf, s.cfg, true, false) { continue }
+                let prev_raw = s.prev_temporal[prev_idx]
+                if prev_raw.M == 0u32 { continue }
+
+                let curr = s.curr_temporal[idx]
+                let m_curr = std.num.max<u32>(curr.M, 1u32)
+                let m_prev = std.num.min<u32>(prev_raw.M, std.num.max<u32>(m_max - 1u32, 1u32))
+                let rng = gipt_seed(px, py, s.frame_index, 0x2202u32)
+                let sp = gipt_f4(surf.pos_depth); let sn = gipt_f4(surf.norm_rough)
+                let xv_c = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
+                let nv_c = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
+                let pp = gipt_f4(prev_surf.pos_depth)
+                let xv_p_surf = pe_math.vec3(pp[0u64], pp[1u64], pp[2u64])
+
+                let out = GiReservoirGpu.empty()
+                out.seed = curr.seed
+                out.sample.xv_nv = f32x4(xv_c.x, xv_c.y, xv_c.z, std.f32.from_bits(gipt_pack_oct(nv_c)))
+
+                if curr.W > 0.0f32 && curr.target_pdf > 0.0f32 && (gipt_u4(curr.sample.flags_meta)[0u64] & GI_SAMPLE_FLAG_VALID) != 0u32 {
+                    let xsa = gipt_f4(curr.sample.xs_ns); let loa = gipt_f4(curr.sample.lo_pdf)
+                    let xs_c = pe_math.vec3(xsa[0u64], xsa[1u64], xsa[2u64])
+                    let ns_c = gipt_unpack_oct(std.f32.to_bits(xsa[3u64]))
+                    let lo_c = pe_math.vec3(loa[0u64], loa[1u64], loa[2u64])
+                    let j_cp = restir_gi_jacobian_cpu(xv_c, xv_p_surf, xs_c, ns_c, j_max)
+                    let p_pc = if j_cp > 0.0f32 { gi_eval_target_pdf_cpu(prev_surf, eye, xs_c, ns_c, lo_c) } else { 0.0f32 }
+                    let p0 = m_curr.to_f32() * curr.target_pdf
+                    let p1 = m_prev.to_f32() * p_pc * j_cp
+                    let mis_c = p0 / pe_math.f32_max(p0 + p1, 1.0e-12f32)
+                    out.w_sum = mis_c * curr.target_pdf * curr.W
+                    out.sample = curr.sample
+                    out.target_pdf = curr.target_pdf
+                    out.age = 0u32
+                    out.flags = curr.flags
+                }
+
+                if prev_raw.W > 0.0f32 && prev_raw.target_pdf > 0.0f32 && (gipt_u4(prev_raw.sample.flags_meta)[0u64] & GI_SAMPLE_FLAG_VALID) != 0u32 {
+                    let xva = gipt_f4(prev_raw.sample.xv_nv); let xsa = gipt_f4(prev_raw.sample.xs_ns); let loa = gipt_f4(prev_raw.sample.lo_pdf)
+                    let xv_p = pe_math.vec3(xva[0u64], xva[1u64], xva[2u64])
+                    let xs_p = pe_math.vec3(xsa[0u64], xsa[1u64], xsa[2u64])
+                    let ns_p = gipt_unpack_oct(std.f32.to_bits(xsa[3u64]))
+                    let lo_p = pe_math.vec3(loa[0u64], loa[1u64], loa[2u64])
+                    let j_pc = restir_gi_jacobian_cpu(xv_p, xv_c, xs_p, ns_p, j_max)
+                    let p_cp = if j_pc > 0.0f32 { gi_eval_target_pdf_cpu(surf, eye, xs_p, ns_p, lo_p) } else { 0.0f32 }
+                    if p_cp > 0.0f32 && j_pc > 0.0f32 {
+                        let p1 = m_prev.to_f32() * prev_raw.target_pdf
+                        let p0 = m_curr.to_f32() * p_cp * j_pc
+                        let mis_p = p1 / pe_math.f32_max(p0 + p1, 1.0e-12f32)
+                        let w_prev = mis_p * p_cp * j_pc * prev_raw.W
+                        out.w_sum += w_prev
+                        if out.w_sum > 0.0f32 && (gipt_next_f32(mut rng) * out.w_sum) < w_prev {
+                            out.sample = prev_raw.sample
+                            out.sample.xv_nv = f32x4(xv_c.x, xv_c.y, xv_c.z, std.f32.from_bits(gipt_pack_oct(nv_c)))
+                            let ma = gipt_u4(out.sample.flags_meta)
+                            out.sample.flags_meta = u32x4(ma[0u64] | GI_SAMPLE_FLAG_TEMPORAL, ma[1u64], ma[2u64], ma[3u64])
+                            out.target_pdf = p_cp
+                            out.age = prev_raw.age + 1u32
+                            out.flags = prev_raw.flags | GI_SAMPLE_FLAG_TEMPORAL
+                        }
+                    }
+                }
+                out.M = std.num.min<u32>(m_curr + m_prev, m_max)
+                out.W = if out.target_pdf > 1.0e-12f32 && out.w_sum > 0.0f32 { out.w_sum / out.target_pdf } else { 0.0f32 }
+                s.curr_temporal[idx] = out
+            }
+        }
+    }
+
+    // Pass 3: Spatial disk reuse + Defensive Pairwise MIS + visibility verification ray
+    let n_nb_req = std.num.min<u32>(s.cfg.spatial_neighbors, 5u32)
+    let radius_px = pe_math.f32_max(s.cfg.spatial_radius_px, 1.0f32)
+    for py in 0u32..h {
+        for px in 0u32..w {
+            let idx = (py * w + px).to_u64()
+            let surf = gbuf[idx]
+            let sp = gipt_f4(surf.pos_depth)
+            if sp[3u64] <= 0.0f32 {
+                s.spatial_out[idx] = GiReservoirGpu.empty()
+                s.radiance_out[idx] = [0.0f32; 4]
+                continue
+            }
+            let curr = s.curr_temporal[idx]
+            if s.cfg.raw_mc_only || n_nb_req == 0u32 {
+                s.spatial_out[idx] = curr
+                let rad = if curr.W > 0.0f32 && (gipt_u4(curr.sample.flags_meta)[0u64] & GI_SAMPLE_FLAG_VALID) != 0u32 {
+                    let xsa = gipt_f4(curr.sample.xs_ns); let loa = gipt_f4(curr.sample.lo_pdf)
+                    gi_eval_integrand_cpu(surf, eye, pe_math.vec3(xsa[0u64], xsa[1u64], xsa[2u64]), pe_math.vec3(loa[0u64], loa[1u64], loa[2u64])).scale(curr.W)
+                } else { pe_math.Vec3.zero() }
+                s.radiance_out[idx] = [rad.x, rad.y, rad.z, curr.M.to_f32()]
+                continue
+            }
+
+            let rng = gipt_seed(px, py, s.frame_index, 0x3303u32)
+            let nb_idx = [0u64; 5]
+            let nb_cnt = 0u64
+            let base_ang = gipt_next_f32(mut rng) * GIPT_TAU
+            for k in 0u32..n_nb_req {
+                let ang = base_ang + (k.to_f32() * (GIPT_TAU / n_nb_req.to_f32())) + ((gipt_next_f32(mut rng) - 0.5f32) * 0.5f32)
+                let rad_r = std.f32.sqrt((k.to_f32() + 0.35f32 + gipt_next_f32(mut rng) * 0.65f32) / n_nb_req.to_f32()) * radius_px
+                let (sa, ca) = std.f32.sin_cos(ang)
+                let nx = px.to_i32() + std.f32.round(ca * rad_r).to_i32()
+                let ny = py.to_i32() + std.f32.round(sa * rad_r).to_i32()
+                if nx < 0i32 || ny < 0i32 || nx >= w.to_i32() || ny >= h.to_i32() { continue }
+                let n_id = (ny.to_u32() * w + nx.to_u32()).to_u64()
+                if n_id == idx { continue }
+                if !gi_geom_similar_cpu(surf, gbuf[n_id], s.cfg, false, false) { continue }
+                if s.curr_temporal[n_id].M == 0u32 { continue }
+                nb_idx[nb_cnt] = n_id
+                nb_cnt += 1u64
+            }
+
+            if nb_cnt == 0u64 {
+                s.spatial_out[idx] = curr
+                let rad = if curr.W > 0.0f32 && (gipt_u4(curr.sample.flags_meta)[0u64] & GI_SAMPLE_FLAG_VALID) != 0u32 {
+                    let xsa = gipt_f4(curr.sample.xs_ns); let loa = gipt_f4(curr.sample.lo_pdf)
+                    gi_eval_integrand_cpu(surf, eye, pe_math.vec3(xsa[0u64], xsa[1u64], xsa[2u64]), pe_math.vec3(loa[0u64], loa[1u64], loa[2u64])).scale(curr.W)
+                } else { pe_math.Vec3.zero() }
+                s.radiance_out[idx] = [rad.x, rad.y, rad.z, curr.M.to_f32()]
+                continue
+            }
+
+            let inv_k = 1.0f32 / nb_cnt.to_f32()
+            let m_c = std.num.max<u32>(curr.M, 1u32).to_f32()
+            let c_c = m_c * inv_k
+            let sn = gipt_f4(surf.norm_rough)
+            let xv_c = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
+            let nv_c = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
+            let curr_valid = curr.W > 0.0f32 && curr.target_pdf > 0.0f32 && (gipt_u4(curr.sample.flags_meta)[0u64] & GI_SAMPLE_FLAG_VALID) != 0u32
+            let xsc_a = gipt_f4(curr.sample.xs_ns); let loc_a = gipt_f4(curr.sample.lo_pdf)
+            let xs_c = pe_math.vec3(xsc_a[0u64], xsc_a[1u64], xsc_a[2u64])
+            let ns_c = gipt_unpack_oct(std.f32.to_bits(xsc_a[3u64]))
+            let lo_c = pe_math.vec3(loc_a[0u64], loc_a[1u64], loc_a[2u64])
+
+            let out = GiReservoirGpu.empty()
+            out.seed = curr.seed
+            out.sample.xv_nv = f32x4(xv_c.x, xv_c.y, xv_c.z, std.f32.from_bits(gipt_pack_oct(nv_c)))
+            let m_c_mis = 0.0f32
+            let m_total = curr.M
+
+            for i in 0u64..nb_cnt {
+                let n_id = nb_idx[i]
+                let nb_surf = gbuf[n_id]
+                let nb_res = s.curr_temporal[n_id]
+                let m_i = nb_res.M.to_f32()
+                m_total += nb_res.M
+
+                if nb_res.W > 0.0f32 && nb_res.target_pdf > 0.0f32 && (gipt_u4(nb_res.sample.flags_meta)[0u64] & GI_SAMPLE_FLAG_VALID) != 0u32 {
+                    let xva = gipt_f4(nb_res.sample.xv_nv); let xsa = gipt_f4(nb_res.sample.xs_ns); let loa = gipt_f4(nb_res.sample.lo_pdf)
+                    let xv_i = pe_math.vec3(xva[0u64], xva[1u64], xva[2u64])
+                    let xs_i = pe_math.vec3(xsa[0u64], xsa[1u64], xsa[2u64])
+                    let ns_i = gipt_unpack_oct(std.f32.to_bits(xsa[3u64]))
+                    let lo_i = pe_math.vec3(loa[0u64], loa[1u64], loa[2u64])
+                    let j_ic = restir_gi_jacobian_cpu(xv_i, xv_c, xs_i, ns_i, j_max)
+                    let p_ci = if j_ic > 0.0f32 { gi_eval_target_pdf_cpu(surf, eye, xs_i, ns_i, lo_i) } else { 0.0f32 }
+                    if p_ci > 0.0f32 && s.cfg.vis_check_spatial {
+                        if gipt_trace_occluded_cpu(bvh, xv_c, nv_c, xs_i) { p_ci = 0.0f32 }
+                    }
+                    if p_ci > 0.0f32 && j_ic > 0.0f32 {
+                        let num_i = m_i * nb_res.target_pdf
+                        let den_i = num_i + c_c * p_ci * j_ic
+                        let mis_i = (num_i / pe_math.f32_max(den_i, 1.0e-12f32)) * inv_k
+                        let w_i = mis_i * p_ci * j_ic * nb_res.W
+                        out.w_sum += w_i
+                        if out.w_sum > 0.0f32 && (gipt_next_f32(mut rng) * out.w_sum) < w_i {
+                            out.sample = nb_res.sample
+                            out.sample.xv_nv = f32x4(xv_c.x, xv_c.y, xv_c.z, std.f32.from_bits(gipt_pack_oct(nv_c)))
+                            let ma = gipt_u4(out.sample.flags_meta)
+                            let vf = if s.cfg.vis_check_spatial { GI_SAMPLE_FLAG_VIS_VERIFIED } else { 0u32 }
+                            out.sample.flags_meta = u32x4(ma[0u64] | GI_SAMPLE_FLAG_SPATIAL | vf, ma[1u64], ma[2u64], ma[3u64])
+                            out.target_pdf = p_ci
+                            out.age = nb_res.age
+                            out.flags = nb_res.flags | GI_SAMPLE_FLAG_SPATIAL
+                        }
+                    }
+                }
+
+                if curr_valid {
+                    let np = gipt_f4(nb_surf.pos_depth); let nn = gipt_f4(nb_surf.norm_rough)
+                    let xv_nb = pe_math.vec3(np[0u64], np[1u64], np[2u64])
+                    let nv_nb = pe_math.vec3(nn[0u64], nn[1u64], nn[2u64])
+                    let j_ci = restir_gi_jacobian_cpu(xv_c, xv_nb, xs_c, ns_c, j_max)
+                    let p_ic = if j_ci > 0.0f32 { gi_eval_target_pdf_cpu(nb_surf, eye, xs_c, ns_c, lo_c) } else { 0.0f32 }
+                    if p_ic > 0.0f32 && s.cfg.vis_check_spatial {
+                        if gipt_trace_occluded_cpu(bvh, xv_nb, nv_nb, xs_c) { p_ic = 0.0f32 }
+                    }
+                    let b_c = c_c * curr.target_pdf
+                    let a_i = m_i * p_ic * j_ci
+                    m_c_mis += (b_c / pe_math.f32_max(b_c + a_i, 1.0e-12f32)) * inv_k
+                }
+            }
+
+            if curr_valid && m_c_mis > 0.0f32 {
+                let w_c = m_c_mis * curr.target_pdf * curr.W
+                out.w_sum += w_c
+                if out.w_sum > 0.0f32 && (gipt_next_f32(mut rng) * out.w_sum) < w_c {
+                    out.sample = curr.sample
+                    out.target_pdf = curr.target_pdf
+                    out.age = curr.age
+                    out.flags = curr.flags
+                }
+            }
+
+            out.M = std.num.min<u32>(m_total, m_max * 6u32)
+            out.W = if out.target_pdf > 1.0e-12f32 && out.w_sum > 0.0f32 { out.w_sum / out.target_pdf } else { 0.0f32 }
+            s.spatial_out[idx] = out
+            let final_rad = if out.W > 0.0f32 && (gipt_u4(out.sample.flags_meta)[0u64] & GI_SAMPLE_FLAG_VALID) != 0u32 {
+                let xsa = gipt_f4(out.sample.xs_ns); let loa = gipt_f4(out.sample.lo_pdf)
+                gi_eval_integrand_cpu(surf, eye, pe_math.vec3(xsa[0u64], xsa[1u64], xsa[2u64]), pe_math.vec3(loa[0u64], loa[1u64], loa[2u64])).scale(out.W)
+            } else { pe_math.Vec3.zero() }
+            s.radiance_out[idx] = [final_rad.x, final_rad.y, final_rad.z, out.M.to_f32()]
+        }
+    }
+
+    // Advance history buffers
+    for i in 0u64..gbuf.len() {
+        s.prev_gbuf[i] = gbuf[i]
+        s.prev_temporal[i] = s.curr_temporal[i]
+    }
+    s.frame_index += 1u32
+}
+
+/// Multi-SPP unbiased Monte Carlo ground-truth reference for ReSTIR GI on CPU.
+@deterministic
+pub fn restir_gi_reference_cpu(
+    bvh: view pe_render.GiPtBvh,
+    gbuf: [GiPtSurfaceGpu],
+    width: u32,
+    height: u32,
+    eye: pe_math.Vec3,
+    sun_dir: pe_math.Vec3,
+    sun_i: f32,
+    max_bounces: u32,
+    spp: u32,
+) -> Vec<[f32; 4]> {
+    let n = (width * height).to_u64()
+    let out = Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+    let samples = std.num.max<u32>(spp, 1u32)
+    let inv_s = 1.0f32 / samples.to_f32()
+    for py in 0u32..height {
+        for px in 0u32..width {
+            let idx = (py * width + px).to_u64()
+            let surf = gbuf[idx]
+            let sp = gipt_f4(surf.pos_depth)
+            if sp[3u64] <= 0.0f32 { continue }
+            let sn = gipt_f4(surf.norm_rough)
+            let xv = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
+            let nv = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
+            let acc = pe_math.Vec3.zero()
+            let rng = gipt_seed(px, py, 0u32, 0x7707u32)
+            for _ in 0u32..samples {
+                let u1 = gipt_next_f32(mut rng)
+                let u2 = gipt_next_f32(mut rng)
+                let (wi, pdf) = gipt_sample_cosine_cpu(nv, u1, u2)
+                let hit = gipt_trace_closest_cpu(bvh, xv.add(nv.scale(1.5e-3f32)), wi, 1.0e-4f32, 1.0e4f32)
+                if hit.hit && hit.norm.dot(wi.scale(-1.0f32)) > 1.0e-4f32 {
+                    let lo = gi_shade_hit_cpu(bvh, hit, max_bounces, sun_dir, sun_i, mut rng)
+                    let fv = gi_eval_integrand_cpu(surf, eye, hit.pos, lo)
+                    acc = acc.add(fv.scale(1.0f32 / pe_math.f32_max(pdf, 1.0e-6f32)))
+                }
+            }
+            out[idx] = [acc.x * inv_s, acc.y * inv_s, acc.z * inv_s, samples.to_f32()]
+        }
+    }
+    move out
+}

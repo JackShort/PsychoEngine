@@ -1,0 +1,263 @@
+/// Lines, shapes and material stamps that the constraints share.
+namespace pe_terrain
+
+// ---------------------------------------------------------------------------
+// Shared Geometric & Material Helpers
+// ---------------------------------------------------------------------------
+
+priv fn resolve_shape_cloned(shape: Option<RegionShape>, region_id: Option<str>, spec: TerrainSpec, ctx: str) -> RegionShape fails { TerrainError } {
+    if shape is .Some(s) { return s.clone_shape() }
+    if region_id is .Some(rid) {
+        if spec.region_view(rid) is .Some(r) { return r.shape.clone_shape() }
+        fail terrain_err("$ctx references unknown region \"$rid\"")
+    }
+    fail terrain_err("$ctx requires either shape or region")
+}
+
+priv fn resolve_optional_material(mat: Option<str>, spec: TerrainSpec, ctx: str) -> Option<u64> fails { TerrainError } {
+    match mat {
+        .Some(id) => match spec.material_index(id) {
+            .Some(idx) => .Some(idx)
+            .None => fail terrain_err("$ctx references unknown material \"$id\"")
+        }
+        .None => .None
+    }
+}
+
+priv fn stamp_material(mut field: TerrainField, mut state: ConstraintState, cell_idx: u64, mat_idx: u64, alpha: f32) {
+    let a = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    if a <= 1.0e-6f32 { return }
+    blend_cell_material(mut field, cell_idx, mat_idx, a)
+    state.material_stamps.push(MaterialStamp { cell_idx, material_idx: mat_idx, alpha: a })
+}
+
+priv fn blend_cell_material(mut field: TerrainField, idx: u64, mat_idx: u64, alpha: f32) {
+    let mat_count = field.material_count
+    if mat_count == 0u64 || mat_idx >= mat_count { return }
+    let a = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    if a <= 1.0e-6f32 { return }
+    let base = idx * mat_count
+    if base + mat_count > field.weights.len() { return }
+
+    let sum: f32 = 0.0f32
+    for m in 0u64..mat_count { sum += pe_math.f32_max(field.weights[base + m], 0.0f32) }
+    if sum <= 1.0e-6f32 { field.weights[base] = 1.0f32 }
+
+    let keep = 1.0f32 - a
+    for m in 0u64..mat_count { field.weights[base + m] = pe_math.f32_max(field.weights[base + m], 0.0f32) * keep }
+    field.weights[base + mat_idx] += a
+
+    let norm: f32 = 0.0f32
+    for m in 0u64..mat_count { norm += field.weights[base + m] }
+    if norm > 1.0e-6f32 {
+        let inv = 1.0f32 / norm
+        for m in 0u64..mat_count { field.weights[base + m] *= inv }
+    } else {
+        for m in 0u64..mat_count { field.weights[base + m] = 0.0f32 }
+        field.weights[base + mat_idx] = 1.0f32
+    }
+}
+
+@deterministic @inline priv fn dist_2d(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let dx = b[0u64] - a[0u64]
+    let dz = b[1u64] - a[1u64]
+    std.f32.sqrt(dx * dx + dz * dz)
+}
+
+@deterministic
+@inline
+priv fn point_segment_dist_sq_and_t(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> (f32, f32) {
+    let ex = b[0u64] - a[0u64]
+    let ez = b[1u64] - a[1u64]
+    let wx = p[0u64] - a[0u64]
+    let wz = p[1u64] - a[1u64]
+    let len_sq = ex * ex + ez * ez
+    let t = if len_sq > 1.0e-12f32 { pe_math.f32_clamp((wx * ex + wz * ez) / len_sq, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let dx = wx - ex * t
+    let dz = wz - ez * t
+    (dx * dx + dz * dz, t)
+}
+
+priv fn aabb_to_grid_range(field: TerrainField, lo: [f32; 2], hi: [f32; 2], pad: f32) -> (u64, u64, u64, u64) {
+    let cols = field.cols.to_i64()
+    let rows = field.rows.to_i64()
+    let ix0 = clamp_i64(std.f32.floor((lo[0u64] - pad - field.bounds.min[0u64]) / field.step_x).to_i64(), 0i64, cols - 1i64).to_u64()
+    let ix1 = clamp_i64(std.f32.ceil((hi[0u64] + pad - field.bounds.min[0u64]) / field.step_x).to_i64(), 0i64, cols - 1i64).to_u64()
+    let iz0 = clamp_i64(std.f32.floor((lo[1u64] - pad - field.bounds.min[1u64]) / field.step_z).to_i64(), 0i64, rows - 1i64).to_u64()
+    let iz1 = clamp_i64(std.f32.ceil((hi[1u64] + pad - field.bounds.min[1u64]) / field.step_z).to_i64(), 0i64, rows - 1i64).to_u64()
+    (ix0, ix1, iz0, iz1)
+}
+
+@deterministic
+priv fn polyline_length_2d(points: [[f32; 2]]) -> f32 {
+    if points.len() < 2u64 { return 0.0f32 }
+    let sum: f32 = 0.0f32
+    for i in 0u64..(points.len() - 1u64) { sum += dist_2d(points[i], points[i + 1u64]) }
+    sum
+}
+
+@deterministic
+priv fn segment_intersection_2d(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> Option<[f32; 2]> {
+    let rx = b[0u64] - a[0u64]
+    let rz = b[1u64] - a[1u64]
+    let sx = d[0u64] - c[0u64]
+    let sz = d[1u64] - c[1u64]
+    let denom = rx * sz - rz * sx
+    if std.f32.abs(denom) <= 1.0e-8f32 { return .None }
+    let qpx = c[0u64] - a[0u64]
+    let qpz = c[1u64] - a[1u64]
+    let t = (qpx * sz - qpz * sx) / denom
+    let u = (qpx * rz - qpz * rx) / denom
+    if t > 1.0e-4f32 && t < 1.0f32 - 1.0e-4f32 && u > 1.0e-4f32 && u < 1.0f32 - 1.0e-4f32 {
+        .Some([a[0u64] + t * rx, a[1u64] + t * rz])
+    } else { .None }
+}
+
+@deterministic
+priv fn remove_self_intersections_2d(mut pts: Vec<[f32; 2]>) {
+    let changed: bool = true
+    let guard: u64 = 0u64
+    while changed && pts.len() >= 4u64 && guard < 512u64 {
+        changed = false
+        guard += 1u64
+        let n = pts.len()
+        for i in 0u64..(n - 3u64) {
+            let j = n - 1u64
+            while j > i + 2u64 {
+                j -= 1u64
+                if segment_intersection_2d(pts[i], pts[i + 1u64], pts[j], pts[j + 1u64]) is .Some(ip) {
+                    let next = Vec.with_capacity<[f32; 2]>(n - (j - i) + 1u64)
+                    for k in 0u64..(i + 1u64) { next.push(pts[k]) }
+                    next.push(ip)
+                    for k in (j + 1u64)..n { next.push(pts[k]) }
+                    pts = move next
+                    changed = true
+                    break
+                }
+            }
+            if changed { break }
+        }
+    }
+}
+
+priv fn remove_vec2_at(mut pts: Vec<[f32; 2]>, remove_idx: u64) {
+    let n = pts.len()
+    if remove_idx >= n { return }
+    for i in remove_idx..(n - 1u64) { pts[i] = pts[i + 1u64] }
+    pts.truncate(n - 1u64)
+}
+
+@deterministic
+priv fn trim_endpoint_snap_hooks(mut pts: Vec<[f32; 2]>, nav_step: f32) {
+    let thresh = nav_step * 1.6f32
+    while pts.len() >= 3u64 {
+        let n = pts.len()
+        let a = pts[n - 3u64]
+        let b = pts[n - 2u64]
+        let c = pts[n - 1u64]
+        if dist_2d(b, c) <= thresh {
+            let dot = (b[0u64] - a[0u64]) * (c[0u64] - b[0u64]) + (b[1u64] - a[1u64]) * (c[1u64] - b[1u64])
+            if dot < 0.0f32 { remove_vec2_at(mut pts, n - 2u64); continue }
+        }
+        break
+    }
+    while pts.len() >= 3u64 {
+        let a = pts[0u64]
+        let b = pts[1u64]
+        let c = pts[2u64]
+        if dist_2d(a, b) <= thresh {
+            let dot = (b[0u64] - a[0u64]) * (c[0u64] - b[0u64]) + (b[1u64] - a[1u64]) * (c[1u64] - b[1u64])
+            if dot < 0.0f32 { remove_vec2_at(mut pts, 1u64); continue }
+        }
+        break
+    }
+}
+
+priv fn append_polyline(mut dst: Vec<[f32; 2]>, leg: [[f32; 2]]) {
+    for i in 0u64..leg.len() {
+        let p = leg[i]
+        if !dst.is_empty() && dist_2d(dst[dst.len() - 1u64], p) <= 1.0e-4f32 { continue }
+        dst.push(p)
+    }
+}
+
+@deterministic
+priv fn subdivide_polyline_max_step(points: [[f32; 2]], max_step: f32) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(points.len() * 2u64)
+    if points.len() < 2u64 {
+        for i in 0u64..points.len() { out.push(points[i]) }
+        return out
+    }
+    let step = pe_math.f32_max(max_step, 0.25f32)
+    out.push(points[0u64])
+    for i in 0u64..(points.len() - 1u64) {
+        let a = points[i]
+        let b = points[i + 1u64]
+        let len = dist_2d(a, b)
+        if len <= 1.0e-5f32 { continue }
+        let n = max_u64(std.f32.ceil(len / step).to_u64(), 1u64)
+        for k in 1u64..(n + 1u64) {
+            let t = k.to_f32() / n.to_f32()
+            out.push([a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t])
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn chaikin_smooth_2d(points: [[f32; 2]], passes: u64) -> Vec<[f32; 2]> {
+    let cur = Vec.with_capacity<[f32; 2]>(points.len())
+    for i in 0u64..points.len() { cur.push(points[i]) }
+    if cur.len() < 3u64 || passes == 0u64 { return cur }
+    for _p in 0u64..passes {
+        if cur.len() < 3u64 { break }
+        let next = Vec.with_capacity<[f32; 2]>(cur.len() * 2u64)
+        next.push(cur[0u64])
+        for i in 0u64..(cur.len() - 1u64) {
+            let p0 = cur[i]
+            let p1 = cur[i + 1u64]
+            next.push([0.75f32 * p0[0u64] + 0.25f32 * p1[0u64], 0.75f32 * p0[1u64] + 0.25f32 * p1[1u64]])
+            next.push([0.25f32 * p0[0u64] + 0.75f32 * p1[0u64], 0.25f32 * p0[1u64] + 0.75f32 * p1[1u64]])
+        }
+        next.push(cur[cur.len() - 1u64])
+        cur = move next
+    }
+    cur
+}
+
+@deterministic
+priv fn resample_polyline_2d(points: [[f32; 2]], spacing: f32) -> Vec<[f32; 2]> {
+    let out = Vec.new<[f32; 2]>()
+    if points.len() < 2u64 {
+        for i in 0u64..points.len() { out.push(points[i]) }
+        return out
+    }
+    let total = polyline_length_2d(points)
+    if total <= 1.0e-5f32 {
+        out.push(points[0u64])
+        return out
+    }
+    let sp = pe_math.f32_max(spacing, 0.1f32)
+    let segments = max_u64(std.f32.ceil(total / sp).to_u64(), 1u64)
+    let step = total / segments.to_f32()
+    out.reserve(segments + 1u64)
+    out.push(points[0u64])
+
+    let seg_idx: u64 = 0u64
+    let seg_start_s: f32 = 0.0f32
+    let seg_len = dist_2d(points[0u64], points[1u64])
+    for k in 1u64..segments {
+        let target_s = k.to_f32() * step
+        while seg_idx + 1u64 < points.len() - 1u64 && seg_start_s + seg_len < target_s {
+            seg_start_s += seg_len
+            seg_idx += 1u64
+            seg_len = dist_2d(points[seg_idx], points[seg_idx + 1u64])
+        }
+        let t = if seg_len > 1.0e-6f32 { pe_math.f32_clamp((target_s - seg_start_s) / seg_len, 0.0f32, 1.0f32) } else { 0.0f32 }
+        let a = points[seg_idx]
+        let b = points[seg_idx + 1u64]
+        out.push([a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t])
+    }
+    out.push(points[points.len() - 1u64])
+    out
+}

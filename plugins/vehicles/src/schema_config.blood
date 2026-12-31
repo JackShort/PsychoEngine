@@ -1,0 +1,555 @@
+/// The component for mass, `VehiclesConfig`, and the checks of a project.
+namespace pe_vehicles
+
+// ============================================================================
+// Entity Component 6: `vehicles.Mass`
+// ============================================================================
+
+pub struct MassComponent {
+    pub count: u32
+    pub base: [f32; 4]
+    pub inertia: [f32; 3]
+    pub wheel_slot_offset: u32
+    pub slots: Vec<u32>
+    pub free: Vec<Option<str>>
+    pub solids: Vec<[f32; 4]>
+    pub moments: Vec<[f32; 3]>
+    pub fixed_products: [f32; 3]
+    pub products: Vec<[f32; 3]>
+}
+
+pub fn MassComponent.default() -> MassComponent {
+    let free = Vec.with_capacity<Option<str>>(DEFAULT_SLOTS)
+    for _i in 0u64..DEFAULT_SLOTS { free.push(.None) }
+    MassComponent {
+        count: 0u32
+        base: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        inertia: [0.0f32, 0.0f32, 0.0f32]
+        wheel_slot_offset: DEFAULT_SLOTS.to_u32()
+        slots: Vec.filled<u32>(DEFAULT_SLOTS, 0u32)
+        free: move free
+        solids: Vec.filled<[f32; 4]>(DEFAULT_SLOTS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        moments: Vec.filled<[f32; 3]>(DEFAULT_SLOTS, [0.0f32, 0.0f32, 0.0f32])
+        fixed_products: [0.0f32, 0.0f32, 0.0f32]
+        products: Vec.filled<[f32; 3]>(DEFAULT_SLOTS, [0.0f32, 0.0f32, 0.0f32])
+    }
+}
+
+pub fn MassComponent.clone_comp(m: MassComponent) -> MassComponent {
+    MassComponent {
+        count: m.count, base: m.base, inertia: m.inertia, wheel_slot_offset: m.wheel_slot_offset,
+        slots: clone_u32_vec(m.slots.view_of()), free: clone_opt_str_vec(m.free.view_of()),
+        solids: clone_v4_vec(m.solids.view_of()), moments: clone_v3_vec(m.moments.view_of()),
+        fixed_products: m.fixed_products, products: clone_v3_vec(m.products.view_of()),
+    }
+}
+
+pub fn MassComponent.ensure_len(mut m: MassComponent) {
+    let cnt = m.count.to_u64()
+    let n = if cnt > DEFAULT_SLOTS { cnt } else { DEFAULT_SLOTS }
+    while m.slots.len() < n { m.slots.push(0u32) }
+    while m.free.len() < n { m.free.push(.None) }
+    while m.solids.len() < n { m.solids.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    while m.moments.len() < n { m.moments.push([0.0f32, 0.0f32, 0.0f32]) }
+    while m.products.len() < n { m.products.push([0.0f32, 0.0f32, 0.0f32]) }
+}
+
+pub fn MassComponent.validate(m: MassComponent, owner_id: str) fails { VehiclesError } {
+    let n = m.count.to_u64()
+    if n > MAX_PARTS { fail veh_err("vehicles.Mass.count must be in 0..=${MAX_PARTS}") }
+    if m.wheel_slot_offset == 0u32 { fail veh_err("vehicles.Mass.wheelSlotOffset must be >= 1") }
+    if m.slots.len() < n || m.free.len() < n || m.solids.len() < n || m.moments.len() < n || m.products.len() < n {
+        fail veh_err("vehicles.Mass arrays must have at least ${n} entries")
+    }
+    if !arr4_in_range(m.base, -1.0e6f32, 1.0e6f32)
+        || !arr3_in_range(m.inertia, 0.0f32, 1.0e13f32)
+        || !arr3_in_range(m.fixed_products, -1.0e13f32, 1.0e13f32)
+    {
+        fail veh_err("vehicles.Mass base mass/inertia out of valid range")
+    }
+    let seen_slots = Vec.new<u32>()
+    let seen_free = Vec.new<str>()
+    for i in 0u64..n {
+        if u32_vec_contains(seen_slots.view_of(), m.slots[i]) {
+            fail veh_err("vehicles.Mass.slots[${i}] duplicate slot ${m.slots[i]}")
+        }
+        seen_slots.push(m.slots[i])
+        if !arr4_in_range(m.solids[i], -1.0e6f32, 1.0e6f32) || m.solids[i][0u64] < 0.001f32 {
+            fail veh_err("vehicles.Mass.solids[${i}] requires mass >= 0.001 kg")
+        }
+        if !arr3_in_range(m.moments[i], 0.0f32, 1.0e13f32) || !arr3_in_range(m.products[i], -1.0e13f32, 1.0e13f32) {
+            fail veh_err("vehicles.Mass inertia out of range at slot ${i}")
+        }
+        let .Some(child) = m.free[i] else {
+            fail veh_err("vehicles.Mass.free[${i}] requires a release body ID")
+        }
+        if !pe_plugin.valid_id(child) || child == owner_id {
+            fail veh_err("vehicles.Mass.free[${i}] invalid release body ID ${child}")
+        }
+        if str_vec_contains(seen_free.view_of(), child) {
+            fail veh_err("vehicles.Mass.free[${i}] duplicates release body ${child}")
+        }
+        seen_free.push(child.clone())
+    }
+}
+
+pub fn MassComponent.from_json(v: std.json.Value) -> MassComponent fails { VehiclesError } {
+    reject_unknown_keys(v, [
+        "count", "base", "inertia", "wheelSlotOffset", "slots", "free",
+        "solids", "moments", "fixedProducts", "products",
+    ], "vehicles.Mass")?
+    let m = MassComponent.default()
+    if jget(v, "count") is .Some(x) { m.count = parse_u32_field(x, "count")? }
+    if jget(v, "base") is .Some(x) { m.base = parse_vec4(x, "base")? }
+    if jget(v, "inertia") is .Some(x) { m.inertia = parse_vec3(x, "inertia")? }
+    if jget(v, "wheelSlotOffset") is .Some(x) { m.wheel_slot_offset = parse_u32_field(x, "wheelSlotOffset")? }
+    if jget(v, "slots") is .Some(x) { m.slots = parse_u32_vec(x, "slots")? }
+    if jget(v, "free") is .Some(x) { m.free = parse_opt_str_vec(x, "free")? }
+    if jget(v, "solids") is .Some(x) { m.solids = parse_vec4_vec(x, "solids")? }
+    if jget(v, "moments") is .Some(x) { m.moments = parse_vec3_vec(x, "moments")? }
+    if jget(v, "fixedProducts") is .Some(x) { m.fixed_products = parse_vec3(x, "fixedProducts")? }
+    if jget(v, "products") is .Some(x) { m.products = parse_vec3_vec(x, "products")? }
+    m
+}
+
+pub fn MassComponent.to_json_norm0(m: MassComponent) -> std.json.Value {
+    let o = JObj.new()
+    o.put("base", jvec4_norm0(m.base))
+    o.put("count", ju32(m.count))
+    o.put("fixedProducts", jvec3_norm0(m.fixed_products))
+    o.put("free", jopt_str_slice(m.free.view_of()))
+    o.put("inertia", jvec3_norm0(m.inertia))
+    o.put("moments", jvec3_slice_norm0(m.moments.view_of()))
+    o.put("products", jvec3_slice_norm0(m.products.view_of()))
+    o.put("slots", ju32_slice(m.slots.view_of()))
+    o.put("solids", jvec4_slice_norm0(m.solids.view_of()))
+    o.put("wheelSlotOffset", ju32(m.wheel_slot_offset))
+    o.build()
+}
+
+// ============================================================================
+// VehicleDefinition & VehiclesConfig
+// ============================================================================
+
+pub struct VehicleDefinition {
+    pub vehicle: VehicleComponent
+    pub ground: Option<GroundComponent>
+    pub drive: Option<DriveComponent>
+    pub parts: Option<PartsComponent>
+    pub mass: Option<MassComponent>
+}
+
+pub fn VehicleDefinition.default() -> VehicleDefinition {
+    VehicleDefinition {
+        vehicle: VehicleComponent.default()
+        ground: .None, drive: .None, parts: .None, mass: .None,
+    }
+}
+
+pub fn VehicleDefinition.clone_def(d: VehicleDefinition) -> VehicleDefinition {
+    VehicleDefinition {
+        vehicle: d.vehicle.clone_comp()
+        ground: match d.ground { .Some(x) => .Some(x.clone_comp()), .None => .None }
+        drive: match d.drive { .Some(x) => .Some(x.clone_comp()), .None => .None }
+        parts: match d.parts { .Some(x) => .Some(x.clone_comp()), .None => .None }
+        mass: match d.mass { .Some(x) => .Some(x.clone_comp()), .None => .None }
+    }
+}
+
+pub fn VehicleDefinition.validate(d: VehicleDefinition, id: str) fails { VehiclesError } {
+    d.vehicle.validate()?
+    if d.ground is .Some(g) { g.validate(d.vehicle.count.to_u64())? }
+    if d.drive is .Some(dr) { dr.validate()? }
+    if d.parts is .Some(p) { p.validate()? }
+    if d.mass is .Some(m) { m.validate(id)? }
+}
+
+pub fn VehicleDefinition.from_json(v: std.json.Value) -> VehicleDefinition fails { VehiclesError } {
+    reject_unknown_keys(v, ["vehicle", "ground", "drive", "parts", "mass"], "vehicles.vehicles")?
+    let d = VehicleDefinition.default()
+    if jget(v, "vehicle") is .Some(x) { d.vehicle = VehicleComponent.from_json(x)? }
+    if jget(v, "ground") is .Some(x) { if !j_is_null(x) { d.ground = .Some(GroundComponent.from_json(x)?) } }
+    if jget(v, "drive") is .Some(x) { if !j_is_null(x) { d.drive = .Some(DriveComponent.from_json(x)?) } }
+    if jget(v, "parts") is .Some(x) { if !j_is_null(x) { d.parts = .Some(PartsComponent.from_json(x)?) } }
+    if jget(v, "mass") is .Some(x) { if !j_is_null(x) { d.mass = .Some(MassComponent.from_json(x)?) } }
+    d
+}
+
+pub fn VehicleDefinition.to_json_norm0(d: VehicleDefinition) -> std.json.Value {
+    let o = JObj.new()
+    if d.drive is .Some(x) { o.put("drive", x.to_json_norm0()) }
+    if d.ground is .Some(x) { o.put("ground", x.to_json_norm0()) }
+    if d.mass is .Some(x) { o.put("mass", x.to_json_norm0()) }
+    if d.parts is .Some(x) { o.put("parts", x.to_json_norm0()) }
+    o.put("vehicle", d.vehicle.to_json_norm0())
+    o.build()
+}
+
+pub struct VehiclesConfig {
+    pub enabled: bool
+    pub budgets: VehiclesBudgets
+    pub surfaces: pe_codec.SortedMap<SurfaceGrip>
+    pub water_coupling: WaterCouplingConfig
+    pub wind_coupling: WindCouplingConfig
+    pub vehicles: pe_codec.SortedMap<VehicleDefinition>
+    pub roads: pe_codec.SortedMap<RoadComponent>
+}
+
+pub fn VehiclesConfig.default() -> VehiclesConfig {
+    VehiclesConfig {
+        enabled: true
+        budgets: VehiclesBudgets.default()
+        surfaces: pe_codec.SortedMap.new<SurfaceGrip>()
+        water_coupling: WaterCouplingConfig.default()
+        wind_coupling: WindCouplingConfig.default()
+        vehicles: pe_codec.SortedMap.new<VehicleDefinition>()
+        roads: pe_codec.SortedMap.new<RoadComponent>()
+    }
+}
+
+pub fn VehiclesConfig.clone_cfg(c: VehiclesConfig) -> VehiclesConfig {
+    let surfs = pe_codec.SortedMap.with_capacity<SurfaceGrip>(c.surfaces.len())
+    for i in 0u64..c.surfaces.len() {
+        if c.surfaces.key_at(i) is .Some(k) && c.surfaces.val_at_view(i) is .Some(v) {
+            let _ = surfs.insert(k.to_owned(), SurfaceGrip { grip: v.grip, rolling: v.rolling, wet_loss: v.wet_loss, material: v.material })
+        }
+    }
+    let vehs = pe_codec.SortedMap.with_capacity<VehicleDefinition>(c.vehicles.len())
+    for i in 0u64..c.vehicles.len() {
+        if c.vehicles.key_at(i) is .Some(k) && c.vehicles.val_at_view(i) is .Some(v) {
+            let _ = vehs.insert(k.to_owned(), v.clone_def())
+        }
+    }
+    let rds = pe_codec.SortedMap.with_capacity<RoadComponent>(c.roads.len())
+    for i in 0u64..c.roads.len() {
+        if c.roads.key_at(i) is .Some(k) && c.roads.val_at_view(i) is .Some(v) {
+            let _ = rds.insert(k.to_owned(), RoadComponent { grip: v.grip, rolling: v.rolling, belt: v.belt, reaction: v.reaction, material: v.material })
+        }
+    }
+    VehiclesConfig {
+        enabled: c.enabled
+        budgets: c.budgets
+        surfaces: move surfs
+        water_coupling: c.water_coupling
+        wind_coupling: c.wind_coupling
+        vehicles: move vehs
+        roads: move rds
+    }
+}
+
+pub fn VehiclesConfig.from_json(v: std.json.Value) -> VehiclesConfig fails { VehiclesError } {
+    match v {
+        .Null => return VehiclesConfig.default()
+        .Bool { value } => {
+            if value { return VehiclesConfig.default() }
+            fail veh_err("vehicles plugin is explicitly disabled")
+        }
+        .Object { .. } => {}
+        _ => fail veh_err("invalid vehicles plugin config")
+    }
+    reject_unknown_keys(v, [
+        "enabled", "budgets", "surfaces", "waterCoupling", "windCoupling", "vehicles", "roads",
+    ], "vehicles")?
+    let cfg = VehiclesConfig.default()
+    if jget(v, "enabled") is .Some(x) { cfg.enabled = parse_bool_field(x, "enabled")? }
+    if jget(v, "budgets") is .Some(x) { cfg.budgets = VehiclesBudgets.from_json(x)? }
+    if jget(v, "waterCoupling") is .Some(x) { cfg.water_coupling = WaterCouplingConfig.from_json(x)? }
+    if jget(v, "windCoupling") is .Some(x) { cfg.wind_coupling = WindCouplingConfig.from_json(x)? }
+    if jget(v, "surfaces") is .Some(x) {
+        match x {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    let sg = SurfaceGrip.from_json(values[i])?
+                    let _ = cfg.surfaces.insert(keys[i].clone(), sg)
+                }
+            }
+            _ => fail veh_err("vehicles.surfaces: expected object")
+        }
+    }
+    if jget(v, "vehicles") is .Some(x) {
+        match x {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    let vd = VehicleDefinition.from_json(values[i])?
+                    let _ = cfg.vehicles.insert(keys[i].clone(), move vd)
+                }
+            }
+            _ => fail veh_err("vehicles.vehicles: expected object")
+        }
+    }
+    if jget(v, "roads") is .Some(x) {
+        match x {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    let rc = RoadComponent.from_json(values[i])?
+                    let _ = cfg.roads.insert(keys[i].clone(), rc)
+                }
+            }
+            _ => fail veh_err("vehicles.roads: expected object")
+        }
+    }
+    cfg
+}
+
+pub fn VehiclesConfig.from_project(project: ProjectView) -> Option<VehiclesConfig> fails { VehiclesError } {
+    let .Some(raw) = project.plugin_configs.get_view("vehicles") else { return .None }
+    if j_as_bool(raw) == .Some(false) { return .None }
+    let cfg = VehiclesConfig.from_json(jclone(raw))?
+    if !cfg.enabled { return .None }
+    .Some(move cfg)
+}
+
+pub fn VehiclesConfig.validate(c: VehiclesConfig) fails { VehiclesError } {
+    c.budgets.validate()?
+    c.water_coupling.validate()?
+    c.wind_coupling.validate()?
+    for i in 0u64..c.surfaces.len() {
+        if c.surfaces.key_at(i) is .Some(name) && c.surfaces.val_at_view(i) is .Some(surf) {
+            if name.trim().is_empty() || name.len() > 64u64 {
+                fail veh_err("vehicles.surfaces.${name}: invalid surface name")
+            }
+            surf.validate(name.to_owned())?
+        }
+    }
+    for i in 0u64..c.vehicles.len() {
+        if c.vehicles.key_at(i) is .Some(id) && c.vehicles.val_at_view(i) is .Some(def) {
+            if !pe_plugin.valid_id(id) {
+                fail veh_err("vehicles.vehicles.${id}: invalid entity ID")
+            }
+            def.validate(id.to_owned())?
+        }
+    }
+    for i in 0u64..c.roads.len() {
+        if c.roads.key_at(i) is .Some(id) && c.roads.val_at_view(i) is .Some(road) {
+            if !pe_plugin.valid_id(id) {
+                fail veh_err("vehicles.roads.${id}: invalid entity ID")
+            }
+            road.validate()?
+        }
+    }
+}
+
+/// Exact canonical JSON serialization matching Rust `serde_json::to_value(&config)` + `normalize_json_floats`
+/// (struct declaration order, `skip_serializing_if` empty maps, `0.0` -> `0`).
+pub fn VehiclesConfig.to_json_norm0(c: VehiclesConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("enabled", jbool(c.enabled))
+    o.put("budgets", c.budgets.to_json())
+    if !c.surfaces.is_empty() {
+        let so = JObj.new()
+        for i in 0u64..c.surfaces.len() {
+            if c.surfaces.key_at(i) is .Some(k) && c.surfaces.val_at_view(i) is .Some(v) {
+                so.put(k.to_owned(), v.to_json_norm0())
+            }
+        }
+        o.put("surfaces", so.build())
+    }
+    o.put("waterCoupling", c.water_coupling.to_json_norm0())
+    o.put("windCoupling", c.wind_coupling.to_json_norm0())
+    if !c.roads.is_empty() {
+        let ro = JObj.new()
+        for i in 0u64..c.roads.len() {
+            if c.roads.key_at(i) is .Some(k) && c.roads.val_at_view(i) is .Some(v) {
+                ro.put(k.to_owned(), v.to_json_norm0())
+            }
+        }
+        o.put("roads", ro.build())
+    }
+    if !c.vehicles.is_empty() {
+        let vo = JObj.new()
+        for i in 0u64..c.vehicles.len() {
+            if c.vehicles.key_at(i) is .Some(k) && c.vehicles.val_at_view(i) is .Some(v) {
+                vo.put(k.to_owned(), v.to_json_norm0())
+            }
+        }
+        o.put("vehicles", vo.build())
+    }
+    o.build()
+}
+
+pub fn validate_project_issues(project: ProjectView) -> Vec<ValidationIssue> {
+    let issues = Vec.new<ValidationIssue>()
+    let budgets = VehiclesBudgets.default()
+    let vehicle_counts = pe_codec.SortedMap.new<[u64; 3]>()
+
+    if project.plugin_configs.get_view("vehicles") is .Some(raw) {
+        if j_as_bool(raw) != .Some(false) {
+            match try VehiclesConfig.from_json(jclone(raw)) {
+                .Ok(cfg) => {
+                    budgets = cfg.budgets
+                    if (try cfg.validate()) is .Err(e) {
+                        issues.push(ValidationIssue { rule: "vehicles.config", path: "game.pluginConfigs.vehicles", message: e.message })
+                    }
+                    for i in 0u64..cfg.vehicles.len() {
+                        if cfg.vehicles.key_at(i) is .Some(id) && cfg.vehicles.val_at_view(i) is .Some(def) {
+                            let (pn, hn) = match def.parts {
+                                .Some(p) => (p.count.to_u64(), p.hover_count())
+                                .None => (0u64, 0u64)
+                            }
+                            let _ = vehicle_counts.insert(id.to_owned(), [def.vehicle.count.to_u64(), pn, hn])
+                        }
+                    }
+                }
+                .Err(e) => {
+                    issues.push(ValidationIssue { rule: "vehicles.config", path: "game.pluginConfigs.vehicles", message: e.message })
+                }
+            }
+        }
+    }
+
+    for i in 0u64..project.entities.len() {
+        let entity = project.entities[i]
+        let wheel_count = 0u64
+        let has_vehicle = false
+        if entity.read_vehicle_data("Vehicle") is .Some(raw) {
+            has_vehicle = true
+            match try VehicleComponent.from_json(raw) {
+                .Ok(c) => {
+                    wheel_count = c.count.to_u64()
+                    if (try c.validate()) is .Err(e) {
+                        issues.push(ValidationIssue {
+                            rule: "vehicles.vehicle"
+                            path: "scene.entities.${entity.id}.components.PluginData.vehicles.Vehicle"
+                            message: e.message
+                        })
+                    }
+                }
+                .Err(e) => issues.push(ValidationIssue {
+                    rule: "vehicles.vehicle"
+                    path: "scene.entities.${entity.id}.components.PluginData.vehicles.Vehicle"
+                    message: "invalid vehicles.Vehicle: ${e.message}"
+                })
+            }
+        }
+        if entity.read_vehicle_data("Ground") is .Some(raw) {
+            match try GroundComponent.from_json(raw) {
+                .Ok(c) => {
+                    if (try c.validate(wheel_count)) is .Err(e) {
+                        issues.push(ValidationIssue {
+                            rule: "vehicles.ground"
+                            path: "scene.entities.${entity.id}.components.PluginData.vehicles.Ground"
+                            message: e.message
+                        })
+                    }
+                }
+                .Err(e) => issues.push(ValidationIssue {
+                    rule: "vehicles.ground"
+                    path: "scene.entities.${entity.id}.components.PluginData.vehicles.Ground"
+                    message: "invalid vehicles.Ground: ${e.message}"
+                })
+            }
+        }
+        if entity.read_vehicle_data("Drive") is .Some(raw) {
+            match try DriveComponent.from_json(raw) {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(e) {
+                        issues.push(ValidationIssue {
+                            rule: "vehicles.drive"
+                            path: "scene.entities.${entity.id}.components.PluginData.vehicles.Drive"
+                            message: e.message
+                        })
+                    }
+                }
+                .Err(e) => issues.push(ValidationIssue {
+                    rule: "vehicles.drive"
+                    path: "scene.entities.${entity.id}.components.PluginData.vehicles.Drive"
+                    message: "invalid vehicles.Drive: ${e.message}"
+                })
+            }
+        }
+        let parts_count = 0u64
+        let hover_count = 0u64
+        if entity.read_vehicle_data("Parts") is .Some(raw) {
+            match try PartsComponent.from_json(raw) {
+                .Ok(c) => {
+                    parts_count = c.count.to_u64()
+                    hover_count = c.hover_count()
+                    if (try c.validate()) is .Err(e) {
+                        issues.push(ValidationIssue {
+                            rule: "vehicles.parts"
+                            path: "scene.entities.${entity.id}.components.PluginData.vehicles.Parts"
+                            message: e.message
+                        })
+                    }
+                }
+                .Err(e) => issues.push(ValidationIssue {
+                    rule: "vehicles.parts"
+                    path: "scene.entities.${entity.id}.components.PluginData.vehicles.Parts"
+                    message: "invalid vehicles.Parts: ${e.message}"
+                })
+            }
+        }
+        if entity.read_vehicle_data("Road") is .Some(raw) {
+            match try RoadComponent.from_json(raw) {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(e) {
+                        issues.push(ValidationIssue {
+                            rule: "vehicles.road"
+                            path: "scene.entities.${entity.id}.components.PluginData.vehicles.Road"
+                            message: e.message
+                        })
+                    }
+                }
+                .Err(e) => issues.push(ValidationIssue {
+                    rule: "vehicles.road"
+                    path: "scene.entities.${entity.id}.components.PluginData.vehicles.Road"
+                    message: "invalid vehicles.Road: ${e.message}"
+                })
+            }
+        }
+        if entity.read_vehicle_data("Mass") is .Some(raw) {
+            match try MassComponent.from_json(raw) {
+                .Ok(c) => {
+                    if (try c.validate(entity.id)) is .Err(e) {
+                        issues.push(ValidationIssue {
+                            rule: "vehicles.mass"
+                            path: "scene.entities.${entity.id}.components.PluginData.vehicles.Mass"
+                            message: e.message
+                        })
+                    }
+                }
+                .Err(e) => issues.push(ValidationIssue {
+                    rule: "vehicles.mass"
+                    path: "scene.entities.${entity.id}.components.PluginData.vehicles.Mass"
+                    message: "invalid vehicles.Mass: ${e.message}"
+                })
+            }
+        }
+        if has_vehicle {
+            let _ = vehicle_counts.insert(entity.id.clone(), [wheel_count, parts_count, hover_count])
+        }
+    }
+
+    if vehicle_counts.len() > budgets.max_vehicles {
+        issues.push(ValidationIssue {
+            rule: "vehicles.capacity", path: "scene.entities"
+            message: "vehicles budget allows at most ${budgets.max_vehicles} vehicles (found ${vehicle_counts.len()})"
+        })
+    }
+    let total_probes = 0u64
+    for i in 0u64..vehicle_counts.len() {
+        if vehicle_counts.key_at(i) is .Some(id) && vehicle_counts.val_at_view(i) is .Some(cnts) {
+            let w = cnts[0u64]; let p = cnts[1u64]; let h = cnts[2u64]
+            total_probes += w + h
+            if w > budgets.max_wheels {
+                issues.push(ValidationIssue {
+                    rule: "vehicles.capacity", path: "scene.entities.${id}"
+                    message: "vehicles budget allows at most ${budgets.max_wheels} wheels per vehicle (found ${w})"
+                })
+            }
+            if p > budgets.max_parts {
+                issues.push(ValidationIssue {
+                    rule: "vehicles.capacity", path: "scene.entities.${id}"
+                    message: "vehicles budget allows at most ${budgets.max_parts} parts per vehicle (found ${p})"
+                })
+            }
+        }
+    }
+    if total_probes > budgets.max_probes {
+        issues.push(ValidationIssue {
+            rule: "vehicles.capacity", path: "scene.entities"
+            message: "vehicles budget allows at most ${budgets.max_probes} probes (found ${total_probes})"
+        })
+    }
+    issues
+}

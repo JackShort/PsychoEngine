@@ -1,0 +1,607 @@
+/// Starts a game: its defaults, its actors and its first state.
+namespace world
+
+/// Builds a fresh deterministic `Arcade` from a `Project` (resolving parent-child world poses,
+/// terrain elevation for root entities, `locals`, `poses`, SDK actors, and Physics bodies).
+pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> { arcade_of(project, true) }
+
+/// The same as it stands before play, for a picture of it. Nothing in it can be moved by a force, so a
+/// project whose bodies this version cannot play has one too.
+pub fn Arcade.at_rest(project: Project) -> Result<Arcade, str> { arcade_of(project, false) }
+
+priv fn arcade_schema_defaults_json(schema: std.json.Value) -> str {
+    let .Some(.Object { keys, values }) = schema.get_view("properties") else { return "{}" }
+    let out = std.json.object()
+    for i in 0u64..keys.len() {
+        let prop = values[i]
+        let def_v: std.json.Value = match prop.get_view("default") {
+            .Some(dv) => dv.to_owned()
+            .None => {
+                let ty = match prop.get_view("type") { .Some(.Str { value }) => value.clone(), _ => "" }
+                if ty == "integer" || ty == "number" {
+                    std.json.Value.from_i64(0i64)
+                } else if ty == "boolean" {
+                    std.json.Value.Bool { value: false }
+                } else if ty == "string" {
+                    std.json.Value.Str { value: "" }
+                } else if ty == "array" {
+                    std.json.Value.List { items: Vec.new<std.json.Value>().items }
+                } else if ty == "object" {
+                    std.json.object().finish()
+                } else {
+                    std.json.Value.Null
+                }
+            }
+        }
+        out.push(keys[i], def_v)
+    }
+    std.json.encode<std.json.Value>(out.finish())
+}
+
+fn arcade_merge_json_objs(base_v: std.json.Value, over_v: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if base_v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if over_v.get_view(keys[i]) is .None {
+                out.push(keys[i], values[i].clone())
+            }
+        }
+    }
+    if over_v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            out.push(keys[i], values[i].clone())
+        }
+    }
+    out.finish()
+}
+
+/// Component and behavior defaults are identical on initial spawn, cell
+/// activation and level changes. Read the schemas once per admitted batch.
+struct ActorSetup {
+    roster: ActorRoster
+    parked: std.Set<str>
+    comp_defaults: pe_codec.SortedMap<str>
+    beh_state_defaults: pe_codec.SortedMap<str>
+    beh_param_defaults: pe_codec.SortedMap<str>
+    versions: pe_codec.SortedMap<u32>
+    enabled: bool
+}
+
+fn ActorSetup.read(project: Project, mut sdk: SdkStore) -> ActorSetup {
+    // Hydrate `game.play.sdk` behaviors & component/behavior schema defaults (zero impact when absent).
+    let beh_state_defaults = pe_codec.SortedMap.new<str>()
+    let beh_param_defaults = pe_codec.SortedMap.new<str>()
+    let versions = pe_codec.SortedMap.new<u32>()
+    let comp_defaults = pe_codec.SortedMap.new<str>()
+    let enabled = false
+    if project.game.play is .Some(play_cfg) && play_cfg.sdk_json is .Some(sdk_text) {
+        if json_parse(sdk_text) is .Ok(sdk_v) {
+            sdk.version = match sdk_v.get_view("version") {
+                .Some(v) => (v.as_u64() ?? 1u64).to_u32()
+                .None => 1u32
+            }
+            sdk.world_id = project.game.id.clone()
+            enabled = true
+            if sdk_v.get_view("components") is .Some(.Object { keys, values }) {
+                for ci in 0u64..keys.len() {
+                    let _ = comp_defaults.insert(keys[ci].clone(), arcade_schema_defaults_json(values[ci]))
+                }
+            }
+            if sdk_v.get_view("behaviors") is .Some(.Object { keys, values }) {
+                for bi in 0u64..keys.len() {
+                    let bname = keys[bi].clone()
+                    let bdef = values[bi]
+                    let is_batch = bdef.get_view("batch") is .Some(.Bool { value: true })
+                    sdk.register_behavior(bname, is_batch)
+                    if bdef.get_view("version") is .Some(v) {
+                        let _ = versions.insert(bname.clone(), (v.as_u64() ?? 1u64).to_u32())
+                    }
+                    let def_st = match bdef.get_view("state") {
+                        .Some(sv) => arcade_schema_defaults_json(sv.to_owned())
+                        .None => "{}"
+                    }
+                    let _ = beh_state_defaults.insert(bname.clone(), move def_st)
+                    let def_pr = match bdef.get_view("params") {
+                        .Some(pv) => arcade_schema_defaults_json(pv.to_owned())
+                        .None => "{}"
+                    }
+                    let _ = beh_param_defaults.insert(move bname, move def_pr)
+                    enabled = true
+                }
+            }
+        }
+    }
+
+    let roster = ActorRoster.of(project)
+    let parked = roster.parked_descendants(project)
+    ActorSetup { roster: move roster, parked: move parked, versions: move versions, comp_defaults: move comp_defaults, beh_param_defaults: move beh_param_defaults,
+        beh_state_defaults: move beh_state_defaults, enabled }
+}
+
+/// The simulation and both script interfaces use Rust Cast::new's actor
+/// selection. Authored scenery remains in the project for rendering, ray
+/// queries, emitters and navigation. A graph parent needs a live pose even
+/// when its only authored component is its transform.
+struct ActorRoster {
+    // The older, pre-SDK world view exposes scene objects by ID as well.
+    legacy_view: bool
+    graph: bool
+    parents: std.Set<str>
+}
+
+fn ActorRoster.of(project: Project) -> ActorRoster {
+    let graph = project.uses_scene_graph()
+    let parents = std.Set.new<str>()
+    if graph {
+        for i in 0u64..project.scene.entities.len() {
+            if project.scene.entities[i].parent is .Some(id) { let _ = parents.insert(id.clone()) }
+        }
+    }
+    let legacy_view = !(project.game.play is .Some(play) && play.sdk_json is .Some(_))
+    ActorRoster { legacy_view, graph, parents: move parents }
+}
+
+fn ActorRoster.includes(roster: ActorRoster, e: Entity) -> bool {
+    roster.legacy_view || e.has_pose() || !(e.mover is .None) || !e.custom_json.is_empty() ||
+        (roster.graph && (e.parent is .Some(_) || roster.parents.contains(e.id)))
+}
+
+fn ActorRoster.count(roster: ActorRoster, project: Project, indices: [u64]) -> u64 {
+    if roster.legacy_view { return indices.len() }
+    let count = 0u64
+    for i in indices {
+        if roster.includes(project.scene.entities[i]) { count += 1u64 }
+    }
+    count
+}
+
+fn ActorRoster.live_links(roster: ActorRoster) -> bool {
+    roster.legacy_view || roster.graph
+}
+
+fn ActorRoster.links(roster: ActorRoster, project: Project, indices: [u64]) -> Vec<HierarchyLink> {
+    if !roster.live_links() || (roster.graph && roster.parents.is_empty()) { return [] }
+    build_hierarchy_links(project.scene.entities.view_of(), indices)
+}
+
+/// Park the whole subtree of a pooled root. Descendants do not themselves
+/// provide free slots. Visit each edge once even when children precede their
+/// parent in the file. Scenes without pools never build a child index.
+fn ActorRoster.parked_descendants(roster: ActorRoster, project: Project) -> std.Set<str> {
+    let parked = std.Set.new<str>()
+    if !roster.graph || roster.parents.is_empty() { return move parked }
+    let queue = Vec.new<u64>()
+    let size = project.scene.entities.len()
+    for i in 0u64..size {
+        let e = project.scene.entities[i]
+        if e.plugin_data.get_view("driver.pool") is .Some(text) &&
+           json_parse(text.to_owned()) is .Ok(.Str { value }) && !value.is_empty() {
+            let _ = parked.insert(e.id.clone())
+            queue.push(i)
+        }
+    }
+    if queue.is_empty() { return move parked }
+    let first = std.Map.new<str, u64>()
+    let next = Vec.filled<u64>(size, size)
+    for i in 0u64..size {
+        if project.scene.entities[i].parent is .Some(name) {
+            next[i] = first.lookup(name) ?? size
+            let _ = first.insert(name.clone(), i)
+        }
+    }
+    let head = 0u64
+    while head < queue.len() {
+        let id = project.scene.entities[queue[head]].id
+        let child = first.lookup(id) ?? size
+        while child < size {
+            if parked.insert(project.scene.entities[child].id.clone()) { queue.push(child) }
+            child = next[child]
+        }
+        head += 1u64
+    }
+    move parked
+}
+
+fn ActorSetup.instantiate(mut setup: ActorSetup, e: Entity, wp: Presentation) -> (Option<ActorPose>, SdkActor) {
+    let pool_name: Option<str> = match e.plugin_data.get_view("driver.pool") {
+        .Some(pt) => match json_parse(pt.to_owned()) {
+            .Ok(.Str { value }) if !value.is_empty() => .Some(move value)
+            _ => .None
+        }
+        .None => .None
+    }
+    let is_pooled = !(pool_name is .None) || setup.parked.contains(e.id)
+    if is_pooled { setup.enabled = true }
+    let pose: Option<ActorPose> = if e.has_pose() || !(e.mover is .None) || (setup.roster.graph && (e.parent is .Some(_) || setup.roster.parents.contains(e.id))) {
+        let pose = ActorPose.new(wp)
+        let hidden = is_pooled || (match e.driver { .Some(d) => d.hidden, .None => false })
+        pose.look.visible = !hidden && (match e.visual { .Some(v) => v.visible, .None => true })
+        if e.visual is .Some(v) { pose.look.section_mask = v.section_mask }
+        pose.look.clip = match e.visual { .Some(v) => v.clip.clone(), .None => .None }
+        pose.look.set_light(match e.light { .Some(l) => .Some(l.in_game()), .None => .None })
+        if e.emitter is .Some(em) {
+            pose.look.set_emitter(.Some(ActorEmission { color: em.color.clone(), rate: em.rate, size: 1.0f32, speed: 1.0f32 }))
+        }
+        .Some(move pose)
+    } else {
+        .None
+    }
+    let actor_comps = clone_str_map(e.custom_json)
+    if e.plugin_data.get_view("driver.components") is .Some(ctext) {
+        if json_parse(ctext.to_owned()) is .Ok(.Object { keys: ckeys, values: cvals }) {
+            for ci in 0u64..ckeys.len() {
+                let cname = ckeys[ci].clone()
+                let merged = match setup.comp_defaults.get_cloned(cname) {
+                    .Some(def_s) => match json_parse(def_s) {
+                        .Ok(base_v) => arcade_merge_json_objs(base_v, cvals[ci])
+                        .Err(_) => cvals[ci].clone()
+                    }
+                    .None => cvals[ci].clone()
+                }
+                let _ = actor_comps.insert(move cname, std.json.encode<std.json.Value>(merged))
+                setup.enabled = true
+            }
+        }
+    }
+    let actor_binds = Vec.new<BehaviorBinding>()
+    if e.plugin_data.get_view("driver.bindings") is .Some(btext) {
+        if json_parse(btext.to_owned()) is .Ok(.Object { keys: bkeys, values: bvals }) {
+            for bi in 0u64..bkeys.len() {
+                let bname = bkeys[bi].clone()
+                let bobj = bvals[bi]
+                let mod_name = match bobj.get_view("module") { .Some(.Str { value }) => value.clone(), _ => "" }
+                if mod_name.is_empty() { continue }
+                let def_p_val = match setup.beh_param_defaults.get_cloned(mod_name) {
+                    .Some(ps) => match json_parse(ps) { .Ok(v) => v, .Err(_) => std.json.object().finish() }
+                    .None => std.json.object().finish()
+                }
+                let params_val = match bobj.get_view("params") {
+                    .Some(pv) if pv.is_object() => arcade_merge_json_objs(def_p_val, pv.to_owned())
+                    _ => move def_p_val
+                }
+                let def_s_val = match setup.beh_state_defaults.get_cloned(mod_name) {
+                    .Some(ss) => match json_parse(ss) { .Ok(v) => v, .Err(_) => std.json.object().finish() }
+                    .None => std.json.object().finish()
+                }
+                let state_val = match bobj.get_view("state") {
+                    .Some(sv) if sv.is_object() => arcade_merge_json_objs(def_s_val, sv.to_owned())
+                    _ => move def_s_val
+                }
+                let init_st = std.json.encode<std.json.Value>(state_val)
+                actor_binds.push(BehaviorBinding {
+                    name: move bname
+                    version: setup.versions.get_cloned(mod_name) ?? 1u32
+                    enabled: !(bobj.get_view("disabled") is .Some(.Bool { value: true }))
+                    module: move mod_name
+                    params_json: std.json.encode<std.json.Value>(params_val)
+                    state_json: init_st.clone()
+                    initial_state_json: move init_st
+                })
+                setup.enabled = true
+            }
+        }
+    }
+    let receives = if e.driver is .Some(driver) && driver.receive is .Some(value) {
+        value
+    } else { !(e.body is .Some(body) && body.kind is .Static) }
+    let actor = SdkActor {
+        id: e.id.clone()
+        receives: pose is .Some(_) && receives
+        pool: move pool_name
+        active: !is_pooled
+        generation: if is_pooled { 0u32 } else { 1u32 }
+        components: move actor_comps
+        bindings: move actor_binds
+    }
+    (move pose, move actor)
+}
+
+/// RunningScene resolves the sky from live weather every frame. Seed that weather
+/// from the same environment that was used to cook the incoming scene.
+fn Arcade.enter_environment(mut a: Arcade, env: Environment) {
+    a.water_y = env.water_y
+    a.weather = TickWeather.of(env)
+    a.render_toggles = env.render_toggles
+    a.atmosphere = match env.atmosphere { .Some(air) => air.clone(), .None => Atmosphere {} }
+    a.day_cycle = env.day_cycle
+    a.runtime.weather_set = false
+    a.runtime.weather_tx = .None
+}
+
+priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
+    let settings = match project.game.play { .Some(p) => p.physics.clone_config(), .None => PhysicsConfig.default() }
+    // A still keeps the project's plane and world settings, but has no
+    // bodies. Leave out their links too, before Physics builds its tables.
+    if !bodies {
+        settings.joints.clear()
+        settings.ragdolls.clear()
+        settings.hit_regions.clear()
+    }
+    let budgets = project.budgets()
+    let phys = Physics.with_body_limit(move settings, budgets.world.bodies)?
+    phys.limit_pairs(budgets.world.pairs)
+    let sdk = SdkStore.new(project.scene.scene)
+
+    let setup = ActorSetup.read(project, mut sdk)
+    // Determine which entities start in the opening level (discrete multi-level OR streamed cells!)
+    let level_rt = LevelRuntime.from_project(project)?
+    let placement = if level_rt is .Some(lv) { project.shared_placement(lv.active_level)? } else { SharedPlacement {} }
+    let terrain = if level_rt is .Some(lv) && project.game.play is .Some(play) && play.levels is .Some(plan) {
+        project.level_ground(plan, lv.active_level, lv.grid, lv.stream)?
+    } else { project.game.terrain_or_default() }
+    let indices: Vec<u64> = if project.game.play is .Some(play) && play.levels is .Some(plan) {
+        if plan.streamed {
+            match level_rt {
+                .Some(lv) => match (lv.grid, lv.stream) {
+                    (.Some(g), .Some(st)) => {
+                        let res = Vec.with_capacity<CellCoord>(st.cells.len())
+                        for ci in 0u64..st.cells.len() { res.push(st.cells[ci].cell) }
+                        stream_resident_indices(st.layout.view_of(), res.view_of())
+                    }
+                    _ => {
+                        let all = Vec.with_capacity<u64>(project.scene.entities.len())
+                        for i in 0u64..project.scene.entities.len() { all.push(i) }
+                        move all
+                    }
+                }
+                .None => {
+                    let all = Vec.with_capacity<u64>(project.scene.entities.len())
+                    for i in 0u64..project.scene.entities.len() { all.push(i) }
+                    move all
+                }
+            }
+        } else {
+            project.opening_entities()?
+        }
+    } else {
+        let all = Vec.with_capacity<u64>(project.scene.entities.len())
+        for i in 0u64..project.scene.entities.len() { all.push(i) }
+        move all
+    }
+
+    let slots = setup.roster.count(project, indices.view_of())
+    if !setup.roster.legacy_view { check_script_slots(slots, budgets.simulation.sdk_slots)? }
+    let names = Vec.with_capacity<str>(slots)
+    let poses = Vec.with_capacity<Option<ActorPose>>(slots)
+    let locals = pe_codec.SortedMap.new<Transform>()
+    let spots = pe_codec.SortedMap.new<str>()
+    let policies = pe_codec.SortedMap.new<str>()
+
+    for k in 0u64..indices.len() {
+        let i = indices[k]
+        let e = project.scene.entities[i]
+        if !setup.roster.includes(e) { continue }
+        let wp = match level_rt {
+            .Some(lv) if lv.stream is .Some(_) => stream_member_pose(project, terrain, lv.stream, lv.grid, i, .None)?
+            _ => pose_from_root(project, terrain, i, .None, placement.offset(i))
+        }
+        let (pose, actor) = setup.instantiate(e, wp)
+        let is_pooled = !actor.active
+        poses.push(move pose)
+        names.push(e.id.clone())
+        if setup.roster.live_links() && e.parent is .Some(_) {
+            let _ = locals.insert(e.id.clone(), e.transform)
+        }
+        if e.plugin_data.get_view("npc.Spot") is .Some(sv) {
+            let _ = spots.insert(e.id.clone(), sv.to_owned())
+        }
+        if e.plugin_data.get_view("npc.Policy") is .Some(pv) {
+            let _ = policies.insert(e.id.clone(), pv.to_owned())
+        }
+        sdk.register_actor(move actor, ActorSpot.of(wp, !is_pooled))
+        if bodies && e.body is .Some(b) {
+            if !setup.roster.graph && !(e.parent is .None) && !(b.kind is .Static) { return .Err("${e.id}: Body belongs on scene roots") }
+            phys.insert(e.id, b, wp.translation, wp.rotation)?
+            if is_pooled {
+                let _ = phys.apply(e.id, .Enabled { enabled: false })
+            }
+        }
+    }
+    if bodies { project.install_cell_solids(mut phys, terrain, "")? }
+    phys.check_links()?
+    if bodies {
+        for k in 0u64..indices.len() {
+            let i = indices[k]
+            let e = project.scene.entities[i]
+            if !setup.roster.includes(e) { continue }
+            let .Some(spec) = e.soft_body else { continue }
+            let wp = match level_rt {
+                .Some(lv) if lv.stream is .Some(_) => stream_member_pose(project, terrain, lv.stream, lv.grid, i, .None)?
+                _ => pose_from_root(project, terrain, i, .None, placement.offset(i))
+            }
+            let entry = spec.instantiate(e.id, wp, phys)?
+            phys.insert_softbody_entry(move entry)?
+        }
+    }
+
+    let (tb, ta, ts, tst) = phys.body_counts()
+    let tel = BudgetTelemetry.default()
+    tel.bodies = tb
+    tel.bodies_active = ta
+    tel.bodies_sleeping = ts
+    tel.bodies_static = tst
+
+    let a = Arcade.bare(move phys, move terrain, project.game.environment.water_y, move sdk)
+    let scene_env: Option<Environment> = if level_rt is .Some(lv) && project.game.play is .Some(play) && play.levels is .Some(plan) {
+        plan.scene_environment(lv.active_level)?
+    } else { .None }
+    if scene_env is .Some(env) { a.enter_environment(env) }
+    else { a.enter_environment(project.game.environment) }
+    a.sdk_on = setup.enabled
+    a.poses = Poses.of(move names, move poses)
+    a.open_plant_bends(project, indices)?
+    a.open_emitters(project, indices, 0u32)
+    a.locals = move locals
+    if !a.locals.is_empty() { a.locals_revision += 1u64 }
+    a.set_links(setup.roster.links(project, indices.view_of()))
+    check_hit_regions(project)?
+    a.animated_catalog = AnimatedCatalog.from_project(project)
+    a.timelines = Timelines.from_project_entities(project, indices.view_of())
+    a.sound_sources = SoundSources.of_project(project)
+    a.telemetry = move tel
+    a.telemetry.limits = budgets.simulation
+    if !setup.roster.legacy_view { a.telemetry.record_slots(slots) }
+    a.progress.most = progress_limit(budgets.simulation)
+    a.runtime.open_targets(project)?
+    a.runtime.material_schema = project.material_schema.clone()
+    a.runtime.open_graph(project.game.gpu)
+    a.runtime.levels = move level_rt
+    a.runtime.spots = move spots
+    a.runtime.policies = move policies
+    if project.game.play is .Some(play) {
+        a.runtime.sequences = CutsceneRuntime.load(play.sequences_json)?
+        a.runtime.sound_rt = SoundRuntime.from_audio_json(play.audio_json, project.game.seed)
+        a.params = ParamStore.read(play.params_json, play.triggers_json)?
+        a.runtime.sequences.validate_bindings(a.params)?
+    }
+    // Wire W11-3 Enhanced Input mapping contexts from `game.inputContexts` (0 allocations when absent).
+    if !project.game.input_contexts.is_empty() {
+        let seats_n: u32 = match project.game.play {
+            .Some(play_cfg) => if play_cfg.controls.players > 0u32 { play_cfg.controls.players } else { 1u32 }
+            .None => 1u32
+        }
+        let (seats, icat) = build_enhanced_input_seats(project.game.input_contexts.view_of(), seats_n)
+        a.enhanced_input = .Some(std.Cow.new(move seats))
+        a.input_context_catalog = .Some(std.Cow.new(move icat))
+    }
+    // Wire W11-4 Mover 2.0 character controllers from entity `Mover` components (0 allocations when absent).
+    let movers_map = pe_codec.SortedMap.new<std.Cow<MoverState>>()
+    let sync_map = pe_codec.SortedMap.new<RootMotionSyncMode>()
+    let player_seats_map = pe_codec.SortedMap.new<u32>()
+    for k in 0u64..indices.len() {
+        let idx = indices[k]
+        let e = project.scene.entities[idx]
+        let .Some(mcfg) = e.mover else { continue }
+        let wp: Presentation = match a.poses.get_view(e.id) {
+            .Some(p) => p.at.to_owned()
+            .None => pose_from_root(project, a.terrain, idx, .None, placement.offset(idx))
+        }
+        let yaw = arcade_quat_yaw(wp.rotation)
+        let has_capsule = match e.body {
+            .Some(b) => b.shape is .Capsule { .. }
+            .None => false
+        }
+        let mst = if has_capsule {
+            MoverState.new(mcfg, wp.translation, yaw)
+        } else {
+            MoverState.from_feet(mcfg, wp.translation, yaw)
+        }
+        let _ = movers_map.insert(e.id.clone(), std.Cow.new(move mst))
+        let _ = sync_map.insert(e.id.clone(), e.mover_sync)
+        if mover_entity_player_seat(e) is .Some(seat) {
+            let _ = player_seats_map.insert(e.id.clone(), seat)
+        }
+    }
+    if !movers_map.is_empty() {
+        a.movers = .Some(move movers_map)
+        a.mover_sync_modes = .Some(std.Cow.new(move sync_map))
+        if !player_seats_map.is_empty() {
+            a.mover_player_seats = .Some(std.Cow.new(move player_seats_map))
+        }
+    }
+    // Wire W9 ArchetypeEcs opt-in scene/game flag (`archetypeEcs: true`, 0 overhead when false).
+    // When `game.json` sets `"archetypeEcs": true`, automatically seed dynamic/non-static scene
+    // entities into `ArchetypeWorld` with `ecs_entity_bindings` so `ecs_count() > 0` on load.
+    if project.game.archetype_ecs || project.scene.archetype_ecs {
+        a.enable_archetype_ecs()?
+        if project.game.archetype_ecs {
+            let _ = a.seed_archetype_ecs_from_project(project, indices.view_of(), setup.roster)?
+        }
+    }
+    if project.opening_lens() is .Some(lens) {
+        a.camera = lens
+        a.previous_camera = lens
+    } else if indices.len() > 0u64 {
+        // Streamed level fallback: pick first camera among instantiated entities
+        for k in 0u64..indices.len() {
+            let e = project.scene.entities[indices[k]]
+            if e.camera is .Some(cam) {
+                let eye = project.position(e)
+                let lens = Lens.opening(eye, cam.target, cam.fov)
+                lens.reference_aspect = cam.reference_aspect
+                a.camera = lens
+                a.previous_camera = lens
+                break
+            }
+        }
+    }
+    a.center_cells()?
+    if bodies { a.open_stamps(project, 0u32)? }
+    a.save_level_generations(0u32, [])?
+    .Ok(move a)
+}
+
+/// Builds the exact G12 `echo` scene (`ground`, `gate`, `player`, `left`, `right`, pooled
+/// `afterimage` prefab, zero-gravity sensor physics, `pads` & `rewind` behaviors).
+pub fn echo_build_arcade() -> Result<Arcade, str> {
+    let cfg = PhysicsConfig.default()
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let phys = Physics.new(move cfg)?
+
+    let kin_body = Body.default()
+    kin_body.kind = .Kinematic
+    kin_body.terrain = false
+    kin_body.shape = .Sphere { radius: 0.27f32 }
+    kin_body.layer = 2u32
+    kin_body.mask = 4u32
+
+    let sens_body = Body.default()
+    sens_body.kind = .Static
+    sens_body.sensor = true
+    sens_body.terrain = false
+    sens_body.shape = .Box { half_extents: [0.41f32, 0.52f32, 0.47f32] }
+    sens_body.layer = 4u32
+    sens_body.mask = 2u32
+
+    phys.insert("player", kin_body, [-3.0f32, 0.39f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    phys.insert("left", sens_body, [-3.0f32, 0.06f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    phys.insert("right", sens_body, [3.0f32, 0.06f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    phys.insert("afterimage_0", kin_body, [-3.0f32, 0.39f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    phys.apply("afterimage_0", .Enabled { enabled: false })?
+
+    let sdk = SdkStore.new("main")
+    sdk.register_behavior("pads", true)
+    sdk.register_behavior("rewind", false)
+
+    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let unit_s: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+
+    sdk.register_actor(SdkActor {
+        id: "player", pool: .None, active: true, generation: 1u32,
+        components: pe_codec.SortedMap.new<str>(), bindings: Vec.new<BehaviorBinding>(),
+    }, ActorSpot { translation: [-3.0f32, 0.39f32, 0.0f32], rotation: id_q, scale: unit_s, visible: true })
+    sdk.register_actor(SdkActor {
+        id: "gate", pool: .None, active: true, generation: 1u32,
+        components: pe_codec.SortedMap.new<str>(), bindings: Vec.new<BehaviorBinding>(),
+    }, ActorSpot { translation: [0.0f32, 1.1f32, -2.41f32], rotation: id_q, scale: unit_s, visible: true })
+    let plate_names: [str; 2] = ["left", "right"]
+    let plate_xs: [f32; 2] = [-3.0f32, 3.0f32]
+    for i in 0u64..2u64 {
+        let comps = pe_codec.SortedMap.new<str>()
+        let _ = comps.insert("Plate", "{\"player\":false,\"copy\":false}")
+        let binds = Vec.new<BehaviorBinding>()
+        binds.push(BehaviorBinding {
+            name: "switch", module: "pads", params_json: "{}",
+            state_json: "{\"player\":false,\"copy\":false,\"dirty\":false}",
+            initial_state_json: "{\"player\":false,\"copy\":false,\"dirty\":false}",
+        })
+        sdk.register_actor(SdkActor {
+            id: plate_names[i].clone(), pool: .None, active: true, generation: 1u32,
+            components: move comps, bindings: move binds,
+        }, ActorSpot { translation: [plate_xs[i], 0.06f32, 0.0f32], rotation: id_q, scale: unit_s, visible: true })
+    }
+    let echo_comps = pe_codec.SortedMap.new<str>()
+    let _ = echo_comps.insert("Memory", "{\"path\":[]}")
+    let echo_binds = Vec.new<BehaviorBinding>()
+    echo_binds.push(BehaviorBinding {
+        name: "walk", module: "rewind", params_json: "{\"hold\":48}",
+        state_json: "{\"positions\":[],\"started\":false,\"done\":false}",
+        initial_state_json: "{\"positions\":[],\"started\":false,\"done\":false}",
+    })
+    sdk.register_actor(SdkActor {
+        id: "afterimage_0", pool: .Some("afterimage"), active: false, generation: 0u32,
+        components: move echo_comps, bindings: move echo_binds,
+    }, ActorSpot { translation: [-3.0f32, 0.39f32, 0.0f32], rotation: id_q, scale: unit_s, visible: false })
+
+    .Ok(Arcade.bare(move phys, Terrain.default(), -1000.0f32, move sdk))
+}

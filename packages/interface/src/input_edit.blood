@@ -1,0 +1,523 @@
+/// Sends events to elements, edits text, and works the lists of choices.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Primary contact & Event Emission (`send`)
+// ---------------------------------------------------------------------------
+
+pub fn Router.primary(mut r: Router, preferred: str) {
+    let pad_idx: Option<u64> = match r.input.find_contact(preferred) {
+        .Some(i) => .Some(i)
+        .None => if r.input.contacts.len() > 0u64 { .Some(0u64) } else { .None }
+    }
+    match pad_idx {
+        .Some(i) => {
+            let c = r.input.contacts[i]
+            r.input.capture = c.target.clone()
+            r.input.active = c.target.clone()
+            r.input.drag = if c.drag { c.target.clone() } else { r.input.carry.clone() }
+        }
+        .None => {
+            r.input.capture = ""
+            r.input.active = ""
+            r.input.drag = r.input.carry.clone()
+        }
+    }
+}
+
+pub fn Router.send(
+    mut r: Router, tree: Tree, id: str, kind: str, original: std.json.Value, detail_in: std.json.Value,
+    point: Option<(pe_math.Vec2, bool)> = .None,
+) {
+    let detail = if kind == "key" || kind == "pointerDown" || kind == "pointerUp"
+        || kind == "press" || kind == "wheel" || kind == "drag" || kind == "dragstart"
+        || kind == "dragend" || kind == "dragenter" || kind == "dragleave"
+        || kind == "drop" || kind == "hover"
+    {
+        with_input_modifiers(detail_in, original)
+    } else {
+        detail_in
+    }
+
+    let handler = if kind == "press" { "onPress" }
+        else if kind == "drop" { "onDrop" }
+        else if kind == "drag" { "onDrag" }
+        else if kind == "input" { "onInput" }
+        else if kind == "selection" { "onSelect" }
+        else if kind == "change" { "onChange" }
+        else if kind == "focus" { "onFocus" }
+        else if kind == "blur" { "onBlur" }
+        else if kind == "key" { "onKey" }
+        else if kind == "pointerDown" { "onPointerDown" }
+        else if kind == "pointerUp" { "onPointerUp" }
+        else if kind == "dismiss" { "onDismiss" }
+        else if kind == "dragstart" { "onDragStart" }
+        else if kind == "dragend" { "onDragEnd" }
+        else if kind == "dragenter" { "onDragEnter" }
+        else if kind == "dragleave" { "onDragLeave" }
+        else if kind == "scroll" { "onScroll" }
+        else if kind == "wheel" { "onWheel" }
+        else if kind == "cancel" { "onCancel" }
+        else if kind == "submit" { "onSubmit" }
+        else if kind == "composition" { "onComposition" }
+        else if kind == "hover" { "onHover" }
+        else { "onEvent" }
+
+    let route = tree.ancestors(id)
+    let path = Vec.with_capacity<std.json.Value>(route.len())
+    let handlers = Vec.new<std.json.Value>()
+    let handled = false
+    let source = match j_get_str(original, "source") { .Some(s) => s, .None => "device" }
+
+    for depth in 0u64..route.len() {
+        let node = tree.nodes[route[depth]]
+        path.push(j_str(node.id))
+        let has_action = j_has(node.props, handler) || (kind == "press" && j_has(node.props, "action"))
+        if has_action {
+            let action = if j_has(node.props, handler) { j_get(node.props, handler) } else { j_get(node.props, "action") }
+            handled = true
+            let ho = std.json.object()
+            ho.push("id", j_str(node.id))
+            ho.push("action", action)
+            ho.push("source", j_str(node.path))
+            handlers.push(ho.finish())
+
+            let ev = std.json.object()
+            ev.push("kind", j_str(kind))
+            ev.push("id", j_str(id))
+            ev.push("current", j_str(node.id))
+            ev.push("action", action)
+            // A captured pointer may be over another node or outside the surface.
+            // Measure it against each handler, including the ancestors it bubbles to.
+            if point is .Some(at) &&
+                node_fraction_at(node.matrix, node.local, tree.node_panel_opt(node), at.0, at.1) is .Some(fraction) {
+                ev.push("detail", j_set(detail, "fraction", j_arr2(fraction)))
+            } else {
+                ev.push("detail", detail)
+            }
+            ev.push("value", j_get(node.props, "value"))
+            ev.push("serial", j_u64(r.serial))
+            ev.push("source", j_str(source))
+            ev.push("phase", j_str(if depth == 0u64 { "target" } else { "bubble" }))
+            r.events.push(ev.finish())
+        }
+        if node.flag("stopPropagation") || kind == "dismiss"
+            || (handled && (kind == "drop" || kind == "dragenter" || kind == "dragleave"))
+        {
+            break
+        }
+    }
+    if !handled {
+        let ev = std.json.object()
+        ev.push("kind", j_str(kind))
+        ev.push("id", j_str(id))
+        ev.push("current", j_str(id))
+        ev.push("detail", detail)
+        ev.push("serial", j_u64(r.serial))
+        ev.push("source", j_str(source))
+        ev.push("phase", j_str("target"))
+        r.events.push(ev.finish())
+    }
+
+    let tr = std.json.object()
+    tr.push("serial", j_u64(r.serial))
+    tr.push("kind", j_str(kind))
+    tr.push("target", j_str(id))
+    tr.push("path", j_list(path))
+    tr.push("detail", detail)
+    tr.push("source", j_str(source))
+    tr.push("handled", j_bool(handled))
+    tr.push("handlers", j_list(handlers))
+    tr.push("focus", j_str(r.input.focus))
+    tr.push("timeMs", j_f64(tree.time.to_f64()))
+    r.push_trace(tr.finish(), MAX_TRACE_ENTRIES)
+}
+
+// ---------------------------------------------------------------------------
+// Text Editing Helpers
+// ---------------------------------------------------------------------------
+
+fn Router.editing_value(r: Router, tree: Tree, id: str) -> str {
+    let i: i64 = r.events.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let ev = r.events[i.to_u64()]
+        if event_key(ev, "kind") == "input" && event_key(ev, "id") == id {
+            let det = j_get(ev, "detail")
+            if j_get_str(det, "text") is .Some(t) { return t }
+        }
+        i -= 1i64
+    }
+    if tree.find_index(id) is .Some(idx) {
+        if tree.nodes[idx].edit_value is .Some(ev) { return ev.clone() }
+    }
+    ""
+}
+
+priv fn Router.pending_input(r: Router, id: str) -> bool {
+    for i in 0u64..r.events.len() {
+        let ev = r.events[i]
+        if event_key(ev, "kind") == "input" && event_key(ev, "id") == id { return true }
+    }
+    false
+}
+
+priv fn Router.select_range(mut r: Router, t: Tree, e: std.json.Value, id: str, sel: Selection) {
+    r.input.composing = ""
+    r.input.column = .None
+    r.input.pinned = false
+    let _ = r.input.selections.insert(id.clone(), sel)
+    r.send(t, id, "selection", e, sel.to_json())
+}
+
+fn Router.place(mut r: Router, t: Tree, e: std.json.Value, node_idx: u64, p: pe_math.Vec2, extend: bool, is_local: bool) {
+    let n = t.nodes[node_idx]
+    if n.id != r.input.focus || n.flag("draggable") { return }
+    let hit: Option<(u64, bool)> = match n.field {
+        .Some(f) => if is_local { f.hit_local_with(n.matrix, p) } else { f.hit_with(n.matrix, t.node_panel_opt(n), p) }
+        .None => return
+    }
+    let field_len: u64 = match n.field { .Some(f) => f.length, .None => 0u64 }
+    let field_sel: Selection = match n.field { .Some(f) => f.selection, .None => Selection.at(0u64) }
+    if hit is .Some((caret, upstream)) {
+        let current = match r.input.selections.get_view(n.id) { .Some(sv) => sv.to_owned(), .None => field_sel }
+        let next = current.clamp(field_len).move_to(caret, extend)
+        next.upstream = upstream && next.anchor == next.caret
+        let clicks = match j_get_u64(e, "clicks") { .Some(c) => c, .None => 1u64 }
+        if clicks > 1u64 && !extend {
+            let text = r.editing_value(t, n.id)
+            let content = EditContent.new(text, .Some(next))
+            if clicks == 2u64 {
+                next = content.word_at(next.caret)
+            } else {
+                let (anchor, c_end) = content.hard_line(next.caret)
+                next = Selection { anchor, caret: c_end, upstream: false }
+            }
+        }
+        if next != current {
+            r.select_range(t, e, n.id, next)
+        }
+    }
+}
+
+fn Router.edit(mut r: Router, t: Tree, e: std.json.Value, id: str, key: str) fails { UiError } {
+    let text = r.editing_value(t, id)
+    let node_idx = t.find_index(id)
+    let multiline = match node_idx { .Some(idx) => t.nodes[idx].multiline(), .None => false }
+    let sel_opt: Option<Selection> = match r.input.selections.get_view(id) { .Some(sv) => .Some(sv.to_owned()), .None => .None }
+    let content = EditContent.new(text, sel_opt)
+    let selected = content.selection
+    let length = content.len()
+    let extend = j_get_flag(e, "shift")
+    let word = j_get_flag(e, "control") || j_get_flag(e, "alt") || j_get_flag(e, "word")
+
+    if key == "selection" {
+        let a = match j_get_u64(e, "anchor") {
+            .Some(v) => if v <= length { v } else { fail UiError.Invalid("selection anchor out of range") }
+            .None => fail UiError.Invalid("selection anchor must be a grapheme offset")
+        }
+        let c = match j_get_u64(e, "caret") {
+            .Some(v) => if v <= length { v } else { fail UiError.Invalid("selection caret out of range") }
+            .None => fail UiError.Invalid("selection caret must be a grapheme offset")
+        }
+        r.select_range(t, e, id, Selection { anchor: a, caret: c, upstream: false })
+        return
+    }
+
+    let range = selected
+    let insert = ""
+
+    if key == "copy" || key == "cut" {
+        let chosen = content.text(selected)
+        if chosen.len() == 0u64 { return }
+        let co = std.json.object()
+        co.push("kind", j_str("platform"))
+        co.push("name", j_str("clipboard"))
+        let dat = std.json.object()
+        dat.push("text", j_str(chosen))
+        co.push("data", dat.finish())
+        r.outbox.push(co.finish())
+        if key == "copy" { return }
+        range = selected
+        insert = ""
+    } else if key == "Backspace" || key == "Delete" {
+        let back = key == "Backspace"
+        range = if word && selected.anchor == selected.caret {
+            selected.move_to(content.word(selected.caret, !back), true)
+        } else {
+            selected.delete_range(back, length)
+        }
+        if range.anchor == range.caret { return }
+        insert = ""
+    } else if key == "Enter" {
+        range = selected
+        insert = "\n"
+    } else if key == "text" || key == "paste" || key == "composition" || key == "compositionend" {
+        let raw_val = match j_get_str(e, "text") { .Some(s) => s, .None => fail UiError.Invalid("expected text input") }
+        if raw_val.len() > EDITING_MAX_BYTES {
+            fail UiError.LimitExceeded("text event exceeds maximum byte limit")
+        }
+        let cleaned = clean_edit_text(raw_val, multiline)
+        if key == "composition" {
+            let _ = content.replace(selected, cleaned)?
+            r.input.composing = cleaned.clone()
+            r.input.pinned = false
+            let det = std.json.object()
+            det.push("text", j_str(cleaned))
+            det.push("selection", selected.to_json())
+            r.send(t, id, "composition", e, det.finish())
+            return
+        }
+        r.input.composing = ""
+        if cleaned.len() == 0u64 { return }
+        range = selected
+        insert = cleaned
+    } else {
+        let rtl = match node_idx { .Some(idx) => t.nodes[idx].paint.text.rtl, .None => false }
+        let fresh = !r.pending_input(id)
+        let has_fresh_field = match node_idx {
+            .Some(idx) => match t.nodes[idx].field {
+                .Some(f) => multiline && fresh && f.length == length && !f.composing()
+                .None => false
+            }
+            .None => false
+        }
+        let column: Option<f32> = .None
+        let next = if (key == "ArrowLeft" || key == "ArrowRight") && word {
+            let forward = (key == "ArrowRight") != rtl
+            selected.move_to(content.word(selected.caret, forward), extend)
+        } else if (key == "ArrowUp" || key == "ArrowDown" || key == "PageUp" || key == "PageDown") && multiline && !word {
+            let page: i64 = if has_fresh_field {
+                match node_idx {
+                    .Some(idx) => match t.nodes[idx].field { .Some(f) => f.page(), .None => 1i64 }
+                    .None => 1i64
+                }
+            } else { 1i64 }
+            let lines: i64 = if key == "ArrowUp" { -1i64 }
+                else if key == "ArrowDown" { 1i64 }
+                else if key == "PageUp" { -page }
+                else { page }
+            if has_fresh_field {
+                let idx = match node_idx { .Some(i) => i, .None => 0u64 }
+                let (c_new, up_new, x_goal) = match t.nodes[idx].field {
+                    .Some(f) => f.vertical(selected.caret, selected.upstream, lines, r.input.column)
+                    .None => (selected.caret, false, 0.0f32)
+                }
+                column = .Some(x_goal)
+                let moved = selected.move_to(c_new, extend)
+                Selection { anchor: moved.anchor, caret: moved.caret, upstream: up_new && !extend }
+            } else {
+                selected.move_to(content.line_step(selected.caret, lines), extend)
+            }
+        } else if (key == "Home" || key == "End") && multiline && !word {
+            let is_end = key == "End"
+            if has_fresh_field {
+                let idx = match node_idx { .Some(i) => i, .None => 0u64 }
+                let (c_new, up_new) = match t.nodes[idx].field {
+                    .Some(f) => f.edge(selected.caret, selected.upstream, is_end)
+                    .None => (selected.caret, false)
+                }
+                let moved = selected.move_to(c_new, extend)
+                Selection { anchor: moved.anchor, caret: moved.caret, upstream: up_new }
+            } else {
+                let (a, b) = content.hard_line(selected.caret)
+                selected.move_to(if is_end { b } else { a }, extend)
+            }
+        } else if key == "PageUp" {
+            selected.navigate("Home", length, extend, rtl)
+        } else if key == "PageDown" {
+            selected.navigate("End", length, extend, rtl)
+        } else {
+            selected.navigate(key, length, extend, rtl)
+        }
+        if next != selected {
+            r.select_range(t, e, id, next)
+        }
+        r.input.column = column
+        return
+    }
+
+    let (new_text, new_sel) = content.replace(range, insert)?
+    r.input.column = .None
+    r.input.pinned = false
+    let _ = r.input.selections.insert(id.clone(), new_sel)
+    let _ = r.input.text.insert(id.clone(), new_text.clone())
+    let det = std.json.object()
+    det.push("text", j_str(new_text))
+    det.push("selection", new_sel.to_json())
+    r.send(t, id, "input", e, det.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Select / Popup Interaction (`choice.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn Router.close_popup(mut r: Router) {
+    r.input.popup = ""
+    r.input.highlight = 0u64
+    r.input.typed = ""
+}
+
+priv fn Router.open_popup(mut r: Router, node_id: str, sel: Select) {
+    r.input.popup = node_id.clone()
+    let hi: u64 = match sel.selected {
+        .Some(i) => if i < sel.choices.len() && !sel.choices[i].disabled { i } else { match sel.edge(false) { .Some(e) => e, .None => 0u64 } }
+        .None => match sel.edge(false) { .Some(e) => e, .None => 0u64 }
+    }
+    r.input.highlight = hi
+    r.input.pinned = false
+    r.input.typed = ""
+}
+
+priv fn Router.choose(mut r: Router, t: Tree, e: std.json.Value, node_id: str, sel: Select, index: u64) {
+    if index >= sel.choices.len() || sel.choices[index].disabled { return }
+    let same = match sel.selected { .Some(si) => si == index, .None => false }
+    if !same {
+        let prev: std.json.Value = match sel.selected { .Some(si) => sel.choices[si].value.clone(), .None => .Null }
+        let det = std.json.object()
+        det.push("value", sel.choices[index].value.clone())
+        det.push("previous", prev)
+        det.push("index", j_u64(index))
+        det.push("label", j_str(sel.choices[index].label))
+        r.send(t, node_id, "change", e, det.finish())
+    }
+}
+
+pub fn Router.choose_press(mut r: Router, t: Tree, e: std.json.Value, node_idx: u64) -> bool {
+    let n = t.nodes[node_idx]
+    if n.select is .Some(sel) {
+        if sel.open { r.close_popup() } else { r.open_popup(n.id, sel) }
+        return true
+    }
+    if j_has(n.props, "listOf") { return true }
+    if n.attr("optionOf") is .Some(owner_id) {
+        if t.find_index(owner_id) is .Some(oi) {
+            if t.nodes[oi].select is .Some(sel) {
+                if j_get_u64(n.props, "optionIndex") is .Some(idx) {
+                    r.choose(t, e, t.nodes[oi].id, sel, idx)
+                    r.close_popup()
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn Router.in_popup(r: Router, n: Node) -> bool {
+    if n.id == r.input.popup { return true }
+    if n.attr("optionOf") is .Some(s) { if s == r.input.popup { return true } }
+    if n.attr("listOf") is .Some(s) { if s == r.input.popup { return true } }
+    false
+}
+
+pub fn Router.choose_hover(mut r: Router, n: Node) {
+    if n.disabled { return }
+    let matches_pop = match n.attr("optionOf") { .Some(s) => s == r.input.popup, .None => false }
+    if matches_pop {
+        if j_get_u64(n.props, "optionIndex") is .Some(i) {
+            if r.input.highlight != i {
+                r.input.highlight = i
+                r.input.pinned = true
+            }
+        }
+    }
+}
+
+pub fn Router.choose_key(mut r: Router, t: Tree, e: std.json.Value, key: str) -> Option<bool> {
+    let idx = match t.find_index(r.input.focus) { .Some(i) => i, .None => return .None }
+    let n = t.nodes[idx]
+    let sel = match n.select { .Some(s) => s, .None => return .None }
+    if sel.choices.len() == 0u64 || n.disabled { return .None }
+
+    let dt = t.time - r.input.typed_at
+    if dt < 0.0f32 || dt > 800.0f32 { r.input.typed = "" }
+
+    let typed: Option<str> = match choice_typed_letter(e, key) {
+        .Some(c) => .Some(c)
+        .None => if (key == "Space" || key == " ") && r.input.typed.len() > 0u64 { .Some(" ") } else { .None }
+    }
+    if typed is .Some(c) {
+        let buf = "${r.input.typed}${c}"
+        let from: Option<u64> = if sel.open { .Some(sel.highlight) } else { sel.selected }
+        match sel.find(buf, from) {
+            .Some(found) => {
+                r.input.typed = buf
+                r.input.typed_at = t.time
+                if sel.open {
+                    r.input.highlight = found
+                    r.input.pinned = false
+                } else {
+                    r.choose(t, e, n.id, sel, found)
+                }
+                return .Some(true)
+            }
+            .None => return if sel.open { .Some(true) } else { .None }
+        }
+    }
+
+    if sel.open {
+        let at: Option<u64> = .Some(sel.highlight)
+        if key == "Enter" || key == "Space" || key == " " || key == "Accept" {
+            r.choose(t, e, n.id, sel, sel.highlight)
+            r.close_popup()
+            return .Some(true)
+        }
+        if key == "Tab" || key == "Next" || key == "Previous" {
+            r.choose(t, e, n.id, sel, sel.highlight)
+            r.close_popup()
+            return .None
+        }
+        if key == "Escape" || key == "Back" {
+            r.close_popup()
+            return .Some(true)
+        }
+        let moved: Option<u64> = if key == "ArrowDown" || key == "DPadDown" {
+            sel.step(at, true)
+        } else if key == "ArrowUp" || key == "DPadUp" {
+            sel.step(at, false)
+        } else if key == "PageDown" {
+            let cur = at
+            for _k in 0u64..5u64 {
+                if sel.step(cur, true) is .Some(nxt) { cur = .Some(nxt) }
+            }
+            cur
+        } else if key == "PageUp" {
+            let cur = at
+            for _k in 0u64..5u64 {
+                if sel.step(cur, false) is .Some(nxt) { cur = .Some(nxt) }
+            }
+            cur
+        } else if key == "Home" {
+            sel.edge(false)
+        } else if key == "End" {
+            sel.edge(true)
+        } else {
+            return .Some(true)
+        }
+        if moved is .Some(mi) {
+            r.input.highlight = mi
+            r.input.pinned = false
+        }
+        return .Some(true)
+    }
+
+    if key == "Enter" || key == "Space" || key == " " || key == "Accept"
+        || ((key == "ArrowDown" || key == "ArrowUp") && j_get_flag(e, "alt"))
+    {
+        r.open_popup(n.id, sel)
+        return .Some(true)
+    }
+    let next: Option<u64> = if key == "ArrowDown" {
+        sel.step(sel.selected, true)
+    } else if key == "ArrowUp" {
+        sel.step(sel.selected, false)
+    } else if key == "Home" {
+        sel.edge(false)
+    } else if key == "End" {
+        sel.edge(true)
+    } else {
+        return .None
+    }
+    if next is .Some(ni) { r.choose(t, e, n.id, sel, ni) }
+    .Some(true)
+}

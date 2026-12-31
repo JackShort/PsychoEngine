@@ -1,0 +1,546 @@
+/// Buffers, shaders and pipelines of the far field.
+namespace pe_render
+
+fn FarFieldGpu.create(mut k: Keeper) -> FarFieldGpu fails { KeepError, pe_gpu_abi.AbiError } {
+    let uniform = k.buffer(.Rest, "far field uniform", FAR_UNIFORM_BYTES, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let shapes_vb = Vec.with_capacity<pe_gpu_abi.Buffer>(FAR_BUILTIN_SHAPES)
+    let shapes_ib = Vec.with_capacity<pe_gpu_abi.Buffer>(FAR_BUILTIN_SHAPES)
+    let shapes_ic = Vec.with_capacity<u32>(FAR_BUILTIN_SHAPES)
+    let meshes = [
+        far_build_box_mesh(1.0f32)
+        far_build_icosphere()
+        far_build_cylinder_mesh()
+        far_build_capsule_mesh()
+        far_build_cone_mesh()
+        far_build_box_mesh(0.12f32)
+        far_build_grass_mesh()
+    ]
+    for i in 0u64..FAR_BUILTIN_SHAPES {
+        let (vb, ib) = (meshes[i].0.view_of(), meshes[i].1.view_of())
+        shapes_vb.push(far_upload_buffer(mut k, "far shape vb", vb, gpu.BUF_VERTEX)?)
+        shapes_ib.push(far_upload_u32s(mut k, "far shape ib", ib, gpu.BUF_INDEX)?)
+        shapes_ic.push(ib.len().to_u32())
+    }
+    FarFieldGpu {
+        shadow_views: k.buffer(.Rest, "cell shadow views", 1280u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+        uniform
+        shapes_vb: move shapes_vb
+        shapes_ib: move shapes_ib
+        shapes_ic: move shapes_ic
+        terrain_vb: .None
+        terrain_ib: .None
+        terrain_ic: 0u32
+        instances_vb: .None
+        instances_cap: 0u64
+        bind_group: .None
+        bound_ids: [0u32, 0u32, 0u32, 0u32]
+    }
+}
+
+priv fn far_format_sig(formats: [u32]) -> u64 {
+    let h: u64 = formats.len()
+    for i in 0u64..formats.len() { h = far_hash_mix(h, formats[i].to_u64() + i * 31u64) }
+    h
+}
+
+fn FarFieldPipelines.create(
+    mut k: Keeper,
+    plugin_layout: pe_gpu_abi.BindGroupLayout,
+    formats: [u32],
+    lit: bool,
+) -> FarFieldPipelines fails { ShaderError, pe_gpu_abi.AbiError } {
+    let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}"
+    let src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark }]), TextOptions { lighting: true }, k.bend_program)?
+    let module = k.dev.create_shader_module("far_field", src)?
+    let (vs, fs) = (pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.STAGE_FRAGMENT)
+    let own_layout = k.dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, vs | fs, pe_gpu_abi.BIND_UNIFORM)
+        pe_gpu_abi.Slot.texture(1u32, fs, pe_gpu_abi.SAMPLE_DEPTH, pe_gpu_abi.VIEW_2D_ARRAY)
+        pe_gpu_abi.Slot.texture(2u32, fs, pe_gpu_abi.SAMPLE_DEPTH, pe_gpu_abi.VIEW_2D_ARRAY)
+        pe_gpu_abi.Slot.sampler(3u32, fs, pe_gpu_abi.SAMPLER_COMPARISON)
+        pe_gpu_abi.Slot.texture(4u32, fs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D)
+        pe_gpu_abi.Slot.sampler(5u32, fs, pe_gpu_abi.SAMPLER_FILTERING)
+        pe_gpu_abi.Slot.buffer(6u32, vs, pe_gpu_abi.BIND_READ_STORAGE)
+    ])?
+    let pipe_layout = k.dev.create_pipeline_layout([plugin_layout, own_layout])?
+
+    let mk_targets = || -> Vec<pe_gpu_abi.Target> {
+        let ts = Vec.with_capacity<pe_gpu_abi.Target>(formats.len())
+        for i in 0u64..formats.len() {
+            let wm = if i < 2u64 { pe_gpu_abi.WRITE_ALL } else { 0u32 }
+            ts.push(pe_gpu_abi.Target { format: formats[i], write: wm })
+        }
+        ts
+    }
+    let mk_terrain_bufs = || -> Vec<pe_gpu_abi.VertexLayout> {
+        [pe_gpu_abi.VertexLayout {
+            stride: FAR_TERRAIN_BYTES.to_u32()
+            step: pe_gpu_abi.STEP_VERTEX
+            attributes: [
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 0u32, location: 0u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_UNORM8X4, offset: 12u32, location: 1u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_SNORM8X4, offset: 16u32, location: 2u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_UNORM8X4, offset: 20u32, location: 3u32 }
+            ]
+        }]
+    }
+    let mk_proxy_bufs = || -> Vec<pe_gpu_abi.VertexLayout> {
+        [
+            pe_gpu_abi.VertexLayout {
+                stride: FAR_PROXY_BYTES.to_u32()
+                step: pe_gpu_abi.STEP_VERTEX
+                attributes: [
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 0u32, location: 0u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 12u32, location: 1u32 }
+                ]
+            }
+            pe_gpu_abi.VertexLayout {
+                stride: FAR_INSTANCE_BYTES.to_u32()
+                step: pe_gpu_abi.STEP_INSTANCE
+                attributes: [
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 0u32, location: 2u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 16u32, location: 3u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 32u32, location: 4u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 48u32, location: 5u32 }
+                ]
+            }
+        ]
+    }
+    let depth: Option<pe_gpu_abi.DepthState> = .Some(pe_gpu_abi.DepthState {
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        write: true
+        compare: pe_gpu_abi.CMP_GREATER_EQUAL
+    })
+
+    let near = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far terrain"
+        layout: pipe_layout.id
+        vertex: module, vertex_entry: "terrain"
+        buffers: mk_terrain_bufs()
+        fragment: .Some(module), fragment_entry: "shade"
+        targets: mk_targets()
+        depth
+    })?
+    let horizon = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far terrain horizon"
+        layout: pipe_layout.id
+        vertex: module, vertex_entry: "terrain_horizon"
+        buffers: mk_terrain_bufs()
+        fragment: .Some(module), fragment_entry: "shade"
+        targets: mk_targets()
+        depth
+    })?
+    let proxy = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far proxy"
+        layout: pipe_layout.id
+        vertex: module, vertex_entry: "proxy"
+        buffers: mk_proxy_bufs()
+        fragment: .Some(module), fragment_entry: "shade"
+        targets: mk_targets()
+        depth
+    })?
+    let proxy_horizon = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far proxy horizon"
+        layout: pipe_layout.id
+        vertex: module, vertex_entry: "proxy_horizon"
+        buffers: mk_proxy_bufs()
+        fragment: .Some(module), fragment_entry: "shade"
+        targets: mk_targets()
+        depth
+    })?
+    let shadows = k.dev.create_shader_module("cell shadow", WGSL_FAR_PROXY_SHADOW)?
+    let cast = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "streamed shadows"
+        vertex: shadows, vertex_entry: "cast_proxy"
+        buffers: mk_proxy_bufs()
+        fragment: .Some(shadows), fragment_entry: "cast_cover"
+        depth: .Some(caster_depth())
+    })?
+    k.let_go([module.lease, shadows.lease])
+    FarFieldPipelines {
+        cast
+        near, horizon, proxy, proxy_horizon, own_layout, pipe_layout, format_sig: far_format_sig(formats), lit
+    }
+}
+
+priv const WGSL_FAR_COOKED_HLOD_MESH: str = r#"
+fn hlod_mesh_vert(
+    p: vec3f, n: vec3f, col_rough: vec4f,
+    off_mode: vec4f, rot: vec4f, scale_col: vec4f, mat: vec4f,
+) -> V {
+    let local = p * scale_col.xyz;
+    let world = off_mode.xyz + rotate(rot, local);
+    let wn = normalize(rotate(rot, select(vec3f(0.0, 1.0, 0.0), n, dot(n, n) > 1e-6)));
+    var v: V;
+    v.pos = u.clip * vec4f(world, 1.0);
+    v.old = u.previous * vec4f(world, 1.0);
+    v.p = world;
+    v.n = wn;
+    v.c = clamp(col_rough.rgb, vec3f(0.0), vec3f(1.0));
+    v.mat = vec4f(clamp(col_rough.w, 0.04, 1.0), clamp(mat.y, 0.0, 1.0), max(mat.z, 0.0), mat.w);
+    v.aux = vec4f(1.0, 0.0, 1.0, 0.0);
+    v.surf = vec4f(1.0, 0.0, 1.0, 0.0);
+    let fill = far_fill(world);
+    v.red = fill.red;
+    v.green = fill.green;
+    v.blue = fill.blue;
+    v.balance = fill.balance;
+    return v;
+}
+
+@vertex fn hlod_mesh(
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) col_rough: vec4f,
+    @location(3) off_mode: vec4f,
+    @location(4) rot: vec4f,
+    @location(5) scale_col: vec4f,
+    @location(6) mat: vec4f,
+) -> V {
+    return hlod_mesh_vert(p, n, col_rough, off_mode, rot, scale_col, mat);
+}
+
+@vertex fn hlod_mesh_horizon(
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) col_rough: vec4f,
+    @location(3) off_mode: vec4f,
+    @location(4) rot: vec4f,
+    @location(5) scale_col: vec4f,
+    @location(6) mat: vec4f,
+) -> V {
+    return behind(hlod_mesh_vert(p, n, col_rough, off_mode, rot, scale_col, mat));
+}
+"#
+
+priv const WGSL_FAR_COOKED_HLOD_IMPOSTOR: str = r#"
+@group(2) @binding(0) var hlod_imp_albedo: texture_2d<f32>;
+@group(2) @binding(1) var hlod_imp_normal: texture_2d<f32>;
+@group(2) @binding(2) var hlod_imp_sampler: sampler;
+
+struct HlodImpV {
+    @builtin(position) pos: vec4f,
+    @location(0) p: vec3f,
+    @location(1) uv_tile: vec4f,
+    @location(2) old: vec4f,
+    @location(3) tint_rough: vec4f,
+    @location(4) meta_fade: vec4f,
+    @location(5) right: vec3f,
+    @location(6) up: vec3f,
+    @location(7) view_dir: vec3f,
+    @location(8) red: vec4f,
+    @location(9) green: vec4f,
+    @location(10) blue: vec4f,
+    @location(11) balance: vec3f,
+}
+
+fn hlod_hemi_octa_uv(d_in: vec3f) -> vec2f {
+    let d = normalize(vec3f(d_in.x, max(d_in.y, 0.0), d_in.z));
+    let sum = abs(d.x) + abs(d.y) + abs(d.z);
+    let p = d.xz / max(sum, 1e-5);
+    let oct = vec2f(p.x + p.y, p.x - p.y);
+    return clamp(oct * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(0.9999));
+}
+
+fn hlod_imp_vert(
+    corner: u32,
+    center_grid: vec4f,
+    half_fade: vec4f,
+    color_rough: vec4f,
+    imp_params: vec4f,
+) -> HlodImpV {
+    let center = center_grid.xyz;
+    let grid = max(round(center_grid.w), 1.0);
+    let to_eye = u.eye.xyz - center;
+    let dist = max(length(to_eye), 1e-4);
+    let view_dir = to_eye / dist;
+    let up_ref = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(view_dir.y) > 0.98);
+    let right = normalize(cross(up_ref, view_dir));
+    let up = normalize(cross(view_dir, right));
+
+    let cx = f32(corner & 1u) * 2.0 - 1.0;
+    let cy = f32(corner >> 1u) * 2.0 - 1.0;
+    let half_w = max(half_fade.x * abs(right.x) + half_fade.z * abs(right.z) + half_fade.y * abs(right.y), 0.15);
+    let half_h = max(half_fade.x * abs(up.x) + half_fade.z * abs(up.z) + half_fade.y * abs(up.y), 0.15);
+    let world = center + right * (cx * half_w) + up * (cy * half_h);
+
+    let oct_uv = hlod_hemi_octa_uv(view_dir);
+    let cell = floor(oct_uv * grid);
+    let local_uv = vec2f(cx * 0.5 + 0.5, 0.5 - cy * 0.5);
+    let tile_uv = (cell + clamp(local_uv, vec2f(0.02), vec2f(0.98))) / grid;
+
+    var o: HlodImpV;
+    o.pos = u.clip * vec4f(world, 1.0);
+    o.old = u.previous * vec4f(world, 1.0);
+    o.p = world;
+    o.uv_tile = vec4f(tile_uv, cx, cy);
+    o.tint_rough = color_rough;
+    o.meta_fade = vec4f(clamp(imp_params.x, 0.0, 1.0), half_fade.w, 0.0, 0.0);
+    o.right = right;
+    o.up = up;
+    o.view_dir = view_dir;
+    let fill = far_fill(world);
+    o.red = fill.red;
+    o.green = fill.green;
+    o.blue = fill.blue;
+    o.balance = fill.balance;
+    return o;
+}
+
+@vertex fn hlod_impostor(
+    @builtin(vertex_index) corner: u32,
+    @location(0) center_grid: vec4f,
+    @location(1) half_fade: vec4f,
+    @location(2) color_rough: vec4f,
+    @location(3) imp_params: vec4f,
+) -> HlodImpV {
+    return hlod_imp_vert(corner, center_grid, half_fade, color_rough, imp_params);
+}
+
+@vertex fn hlod_impostor_horizon(
+    @builtin(vertex_index) corner: u32,
+    @location(0) center_grid: vec4f,
+    @location(1) half_fade: vec4f,
+    @location(2) color_rough: vec4f,
+    @location(3) imp_params: vec4f,
+) -> HlodImpV {
+    var o = hlod_imp_vert(corner, center_grid, half_fade, color_rough, imp_params);
+    var b: V;
+    b.pos = o.pos;
+    b.p = o.p;
+    o.pos = behind(b).pos;
+    return o;
+}
+
+@fragment fn shade_hlod_impostor(in: HlodImpV) -> Pixel {
+    let fade = in.meta_fade.y;
+    if abs(fade) < 0.999 {
+        if abs(fade) <= 0.001 { discard; }
+        let b = bayer4(vec2u(in.pos.xy));
+        if fade >= 0.0 {
+            if b >= fade { discard; }
+        } else {
+            if b < 1.0 + fade { discard; }
+        }
+    }
+    let tex = textureSampleLevel(hlod_imp_albedo, hlod_imp_sampler, in.uv_tile.xy, 0.0);
+    if tex.a < 0.25 { discard; }
+    let n_tex = textureSampleLevel(hlod_imp_normal, hlod_imp_sampler, in.uv_tile.xy, 0.0).xyz * 2.0 - vec3f(1.0);
+    let wn_raw = in.right * n_tex.x + in.up * n_tex.y + in.view_dir * max(n_tex.z, 0.15);
+    let wn = normalize(select(in.view_dir, wn_raw, dot(wn_raw, wn_raw) > 1e-6));
+    let albedo = srgb(tex.rgb) * in.tint_rough.rgb;
+    let rough = clamp(in.tint_rough.w, 0.05, 1.0);
+    let met = in.meta_fade.x;
+    var v: V;
+    v.pos = in.pos;
+    v.p = in.p;
+    v.n = wn;
+    v.c = albedo;
+    v.old = in.old;
+    v.mat = vec4f(rough, met, 0.0, 1.0);
+    v.aux = vec4f(1.0, 0.0, 1.0, 0.0);
+    v.surf = vec4f(1.0, 0.0, 1.0, 0.0);
+    v.red = in.red;
+    v.green = in.green;
+    v.blue = in.blue;
+    v.balance = in.balance;
+    return light(v, Matter(wn, albedo, rough, met, 0.0, 1.0, 0.96, 0.0));
+}
+"#
+
+fn FarHlodPipelines.create(
+    mut k: Keeper,
+    plugin_layout: pe_gpu_abi.BindGroupLayout,
+    own_layout: pe_gpu_abi.BindGroupLayout,
+    pipe_layout: pe_gpu_abi.PipelineLayout,
+    formats: [u32],
+    lit: bool,
+) -> FarHlodPipelines fails { ShaderError, pe_gpu_abi.AbiError } {
+    let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}"
+    let mesh_src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark.clone() }, WGSL_FAR_COOKED_HLOD_MESH]), TextOptions { lighting: true }, k.bend_program)?
+    let imp_src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark }, WGSL_FAR_COOKED_HLOD_IMPOSTOR]), TextOptions { lighting: true }, k.bend_program)?
+    let mesh_mod = k.dev.create_shader_module("far_hlod_mesh", mesh_src)?
+    let imp_mod = k.dev.create_shader_module("far_hlod_impostor", imp_src)?
+
+    let fs = pe_gpu_abi.STAGE_FRAGMENT
+    let imp_layout = k.dev.create_layout([
+        pe_gpu_abi.Slot.texture(0u32, fs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D)
+        pe_gpu_abi.Slot.texture(1u32, fs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D)
+        pe_gpu_abi.Slot.sampler(2u32, fs, pe_gpu_abi.SAMPLER_FILTERING)
+    ])?
+    let imp_pipe_layout = k.dev.create_pipeline_layout([plugin_layout, own_layout, imp_layout])?
+    let imp_sampler = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR
+        min: pe_gpu_abi.LINEAR
+    })?
+
+    let mk_targets = || -> Vec<pe_gpu_abi.Target> {
+        let ts = Vec.with_capacity<pe_gpu_abi.Target>(formats.len())
+        for i in 0u64..formats.len() {
+            let wm = if i < 2u64 { pe_gpu_abi.WRITE_ALL } else { 0u32 }
+            ts.push(pe_gpu_abi.Target { format: formats[i], write: wm })
+        }
+        ts
+    }
+    let mk_mesh_bufs = || -> Vec<pe_gpu_abi.VertexLayout> {
+        [
+            pe_gpu_abi.VertexLayout {
+                stride: FAR_HLOD_MESH_VERT_BYTES.to_u32()
+                step: pe_gpu_abi.STEP_VERTEX
+                attributes: [
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 0u32, location: 0u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 12u32, location: 1u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 24u32, location: 2u32 }
+                ]
+            }
+            pe_gpu_abi.VertexLayout {
+                stride: FAR_INSTANCE_BYTES.to_u32()
+                step: pe_gpu_abi.STEP_INSTANCE
+                attributes: [
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 0u32, location: 3u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 16u32, location: 4u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 32u32, location: 5u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 48u32, location: 6u32 }
+                ]
+            }
+        ]
+    }
+    let mk_imp_bufs = || -> Vec<pe_gpu_abi.VertexLayout> {
+        [pe_gpu_abi.VertexLayout {
+            stride: FAR_HLOD_IMP_INST_BYTES.to_u32()
+            step: pe_gpu_abi.STEP_INSTANCE
+            attributes: [
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 0u32, location: 0u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 16u32, location: 1u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 32u32, location: 2u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 48u32, location: 3u32 }
+            ]
+        }]
+    }
+    let depth: Option<pe_gpu_abi.DepthState> = .Some(pe_gpu_abi.DepthState {
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        write: true
+        compare: pe_gpu_abi.CMP_GREATER_EQUAL
+    })
+
+    let mesh_near = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far hlod mesh"
+        layout: pipe_layout.id
+        vertex: mesh_mod, vertex_entry: "hlod_mesh"
+        buffers: mk_mesh_bufs()
+        fragment: .Some(mesh_mod), fragment_entry: "shade"
+        targets: mk_targets()
+        depth
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+    let mesh_horizon = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far hlod mesh horizon"
+        layout: pipe_layout.id
+        vertex: mesh_mod, vertex_entry: "hlod_mesh_horizon"
+        buffers: mk_mesh_bufs()
+        fragment: .Some(mesh_mod), fragment_entry: "shade"
+        targets: mk_targets()
+        depth
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+    let imp_near = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far hlod impostor"
+        layout: imp_pipe_layout.id
+        vertex: imp_mod, vertex_entry: "hlod_impostor"
+        buffers: mk_imp_bufs()
+        fragment: .Some(imp_mod), fragment_entry: "shade_hlod_impostor"
+        targets: mk_targets()
+        topology: pe_gpu_abi.TRIANGLE_STRIP
+        depth
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+    let imp_horizon = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far hlod impostor horizon"
+        layout: imp_pipe_layout.id
+        vertex: imp_mod, vertex_entry: "hlod_impostor_horizon"
+        buffers: mk_imp_bufs()
+        fragment: .Some(imp_mod), fragment_entry: "shade_hlod_impostor"
+        targets: mk_targets()
+        topology: pe_gpu_abi.TRIANGLE_STRIP
+        depth
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+    k.let_go([mesh_mod.lease, imp_mod.lease])
+    FarHlodPipelines {
+        mesh_near, mesh_horizon, imp_near, imp_horizon
+        imp_layout, imp_pipe_layout, imp_sampler
+        format_sig: far_format_sig(formats), lit
+    }
+}
+
+fn FarField.sync_hlod_meshes_gpu(mut f: FarField, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    for i in 0u64..f.hlod_meshes.len() {
+        let .Some(key_v) = f.hlod_meshes.key_at(i) else { continue }
+        let .Some(payload) = f.hlod_meshes.val_at_view(i) else { continue }
+        let key = key_v.to_owned()
+        let up_to_date = match f.hlod_meshes_gpu.get_view(key) {
+            .Some(mg) => mg.version == payload.version
+            .None => false
+        }
+        if up_to_date { continue }
+        if f.hlod_meshes_gpu.remove(key) is .Some(old) {
+            k.release_buffer(.Geometry, old.vb)
+            k.release_buffer(.Geometry, old.ib)
+        }
+        let vb = far_upload_buffer(mut k, "far hlod mesh vb", payload.vb_bytes.view_of(), gpu.BUF_VERTEX)?
+        let ib = far_upload_u32s(mut k, "far hlod mesh ib", payload.indices.view_of(), gpu.BUF_INDEX)?
+        let _ = f.hlod_meshes_gpu.insert(move key, CookedHlodMeshGpu {
+            vb, ib, index_count: payload.indices.len().to_u32(), version: payload.version
+        })
+    }
+}
+
+fn FarField.sync_hlod_impostors_gpu(
+    mut f: FarField, mut k: Keeper, imp_layout: pe_gpu_abi.BindGroupLayout, imp_sampler: pe_gpu_abi.Sampler,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    for i in 0u64..f.hlod_impostors.len() {
+        let .Some(key_v) = f.hlod_impostors.key_at(i) else { continue }
+        let .Some(payload) = f.hlod_impostors.val_at_view(i) else { continue }
+        let key = key_v.to_owned()
+        let up_to_date = match f.hlod_impostors_gpu.get_view(key) {
+            .Some(ig) => ig.version == payload.version
+            .None => false
+        }
+        if up_to_date { continue }
+        if f.hlod_impostors_gpu.remove(key) is .Some(old) {
+            k.let_go([old.bind_group.lease, old.albedo_view.lease, old.normal_view.lease])
+            k.release(.Rest, old.albedo_tex)
+            k.release(.Rest, old.normal_tex)
+        }
+        let desc = pe_gpu_abi.ImageDesc {
+            width: payload.width, height: payload.height
+            format: pe_gpu_abi.FMT_RGBA8UNORM
+            usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        }
+        let (alb_img, alb_view) = k.seen(.Rest, "far hlod imp albedo", desc, pe_gpu_abi.VIEW_2D)?
+        let (nrm_img, nrm_view) = k.seen(.Rest, "far hlod imp normal", desc, pe_gpu_abi.VIEW_2D)?
+        k.dev.write_image(alb_img, 0u32, [0u32, 0u32, 0u32], [payload.width, payload.height, 1u32], payload.width * 4u32, payload.height, payload.albedo_rgba8.view_of())?
+        k.dev.write_image(nrm_img, 0u32, [0u32, 0u32, 0u32], [payload.width, payload.height, 1u32], payload.width * 4u32, payload.height, payload.normal_rgba8.view_of())?
+        let bg = k.dev.create_bind_group(
+            imp_layout.id,
+            pe_gpu_abi.BG_LAYOUT_EXPLICIT,
+            2u32,
+            [
+                view(0u32, alb_view)
+                view(1u32, nrm_view)
+                sampler(2u32, imp_sampler)
+            ],
+        )?
+        let _ = f.hlod_impostors_gpu.insert(move key, CookedImpostorGpu {
+            albedo_tex: alb_img
+            albedo_view: alb_view
+            normal_tex: nrm_img
+            normal_view: nrm_view
+            bind_group: bg
+            width: payload.width
+            height: payload.height
+            grid_size: payload.grid_size
+            version: payload.version
+        })
+    }
+}

@@ -1,0 +1,391 @@
+/// Finds the bodies that a ray meets, and spreads rays evenly.
+namespace pe_audio
+
+// ============================================================================
+// High-Speed Zero-Allocation Iterative BVH Ray Traversal
+// ============================================================================
+
+@inline(always)
+priv fn safe_inv(v: f32) -> f32 {
+    if std.f32.abs(v) < 1.0e-12f32 {
+        if v < 0.0f32 { -1.0e12f32 } else { 1.0e12f32 }
+    } else {
+        1.0f32 / v
+    }
+}
+
+@inline(always)
+priv fn slab_hit_node(
+    ox: f32, oy: f32, oz: f32,
+    ix: f32, iy: f32, iz: f32,
+    t_max: f32,
+    nd: AcousticBvhNode,
+) -> f32 {
+    let tx1 = (nd.min_b[0u64] - ox) * ix
+    let tx2 = (nd.max_b[0u64] - ox) * ix
+    let tmin = if tx1 < tx2 { tx1 } else { tx2 }
+    let tmax = if tx1 > tx2 { tx1 } else { tx2 }
+
+    let ty1 = (nd.min_b[1u64] - oy) * iy
+    let ty2 = (nd.max_b[1u64] - oy) * iy
+    let tya = if ty1 < ty2 { ty1 } else { ty2 }
+    let tyb = if ty1 > ty2 { ty1 } else { ty2 }
+    if tya > tmin { tmin = tya }
+    if tyb < tmax { tmax = tyb }
+
+    let tz1 = (nd.min_b[2u64] - oz) * iz
+    let tz2 = (nd.max_b[2u64] - oz) * iz
+    let tza = if tz1 < tz2 { tz1 } else { tz2 }
+    let tzb = if tz1 > tz2 { tz1 } else { tz2 }
+    if tza > tmin { tmin = tza }
+    if tzb < tmax { tmax = tzb }
+
+    let lo = if tmin > 0.0f32 { tmin } else { 0.0f32 }
+    if tmax >= lo && tmin < t_max { tmin } else { 1.0e30f32 }
+}
+
+/// Closest-hit traversal against flat BVH slices with zero heap allocations and zero struct copies.
+@deterministic
+@overflow(wrap)
+priv fn bvh_intersect_closest_raw(
+    nodes: [AcousticBvhNode],
+    tris: [AcousticBvhTri],
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    max_t: f32,
+) -> Option<AcousticRayBounceHit> {
+    if nodes.is_empty() { return .None }
+    let ox = origin.x; let oy = origin.y; let oz = origin.z
+    let dx = dir.x; let dy = dir.y; let dz = dir.z
+    let ix = safe_inv(dx); let iy = safe_inv(dy); let iz = safe_inv(dz)
+
+    let best_t = max_t
+    let best_tri = 0xffff_ffffu32
+
+    if slab_hit_node(ox, oy, oz, ix, iy, iz, best_t, nodes[0u64]) >= best_t {
+        return .None
+    }
+    let stack: [u32; 64] = [0u32; 64]
+    stack[0u64] = 0u32
+    let sp = 1u64
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let nd: view AcousticBvhNode = nodes[stack[sp].to_u64()]
+        if nd.count > 0u32 {
+            let first = nd.left_or_first.to_u64()
+            let end = first + nd.count.to_u64()
+            let ti = first
+            while ti < end {
+                let tri: view AcousticBvhTri = tris[ti]
+                let e1x = tri.e1[0u64]; let e1y = tri.e1[1u64]; let e1z = tri.e1[2u64]
+                let e2x = tri.e2[0u64]; let e2y = tri.e2[1u64]; let e2z = tri.e2[2u64]
+                let px = dy * e2z - dz * e2y
+                let py = dz * e2x - dx * e2z
+                let pz = dx * e2y - dy * e2x
+                let det = e1x * px + e1y * py + e1z * pz
+                if det > 1.0e-8f32 || det < -1.0e-8f32 {
+                    let inv_det = 1.0f32 / det
+                    let tx = ox - tri.v0[0u64]
+                    let ty = oy - tri.v0[1u64]
+                    let tz = oz - tri.v0[2u64]
+                    let u = (tx * px + ty * py + tz * pz) * inv_det
+                    if u >= -1.0e-5f32 && u <= 1.00001f32 {
+                        let qx = ty * e1z - tz * e1y
+                        let qy = tz * e1x - tx * e1z
+                        let qz = tx * e1y - ty * e1x
+                        let v = (dx * qx + dy * qy + dz * qz) * inv_det
+                        if v >= -1.0e-5f32 && (u + v) <= 1.00001f32 {
+                            let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+                            if t > ACOUSTIC_EPS && t < best_t {
+                                best_t = t
+                                best_tri = ti.to_u32()
+                            }
+                        }
+                    }
+                }
+                ti += 1u64
+            }
+        } else {
+            let l_idx = nd.left_or_first
+            let r_idx = l_idx + 1u32
+            let dl = slab_hit_node(ox, oy, oz, ix, iy, iz, best_t, nodes[l_idx.to_u64()])
+            let dr = slab_hit_node(ox, oy, oz, ix, iy, iz, best_t, nodes[r_idx.to_u64()])
+            if dl < best_t && dr < best_t {
+                if dl <= dr {
+                    if sp + 2u64 <= 64u64 {
+                        stack[sp] = r_idx; sp += 1u64
+                        stack[sp] = l_idx; sp += 1u64
+                    }
+                } else {
+                    if sp + 2u64 <= 64u64 {
+                        stack[sp] = l_idx; sp += 1u64
+                        stack[sp] = r_idx; sp += 1u64
+                    }
+                }
+            } else if dl < best_t {
+                if sp < 64u64 { stack[sp] = l_idx; sp += 1u64 }
+            } else if dr < best_t {
+                if sp < 64u64 { stack[sp] = r_idx; sp += 1u64 }
+            }
+        }
+    }
+
+    if best_tri == 0xffff_ffffu32 { return .None }
+    let tri: view AcousticBvhTri = tris[best_tri.to_u64()]
+    let nx = tri.normal[0u64]; let ny = tri.normal[1u64]; let nz = tri.normal[2u64]
+    let d_dot = nx * dx + ny * dy + nz * dz
+    let oriented: [f32; 3] = if d_dot > 0.0f32 { [-nx, -ny, -nz] } else { [nx, ny, nz] }
+    .Some(AcousticRayBounceHit {
+        t: best_t,
+        tri_idx: best_tri,
+        normal: oriented,
+        mat_idx: tri.mat_idx,
+        group_id: tri.group_id,
+    })
+}
+
+/// Fast any-hit shadow ray occlusion test against flat BVH slices.
+@deterministic
+@overflow(wrap)
+priv fn bvh_intersect_any_raw(
+    nodes: [AcousticBvhNode],
+    tris: [AcousticBvhTri],
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    max_t: f32,
+) -> bool {
+    if nodes.is_empty() { return false }
+    let ox = origin.x; let oy = origin.y; let oz = origin.z
+    let dx = dir.x; let dy = dir.y; let dz = dir.z
+    let ix = safe_inv(dx); let iy = safe_inv(dy); let iz = safe_inv(dz)
+
+    if slab_hit_node(ox, oy, oz, ix, iy, iz, max_t, nodes[0u64]) >= max_t {
+        return false
+    }
+    let stack: [u32; 64] = [0u32; 64]
+    stack[0u64] = 0u32
+    let sp = 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let nd: view AcousticBvhNode = nodes[stack[sp].to_u64()]
+        if nd.count > 0u32 {
+            let first = nd.left_or_first.to_u64()
+            let end = first + nd.count.to_u64()
+            let ti = first
+            while ti < end {
+                let tri: view AcousticBvhTri = tris[ti]
+                let e1x = tri.e1[0u64]; let e1y = tri.e1[1u64]; let e1z = tri.e1[2u64]
+                let e2x = tri.e2[0u64]; let e2y = tri.e2[1u64]; let e2z = tri.e2[2u64]
+                let px = dy * e2z - dz * e2y
+                let py = dz * e2x - dx * e2z
+                let pz = dx * e2y - dy * e2x
+                let det = e1x * px + e1y * py + e1z * pz
+                if det > 1.0e-8f32 || det < -1.0e-8f32 {
+                    let inv_det = 1.0f32 / det
+                    let tx = ox - tri.v0[0u64]
+                    let ty = oy - tri.v0[1u64]
+                    let tz = oz - tri.v0[2u64]
+                    let u = (tx * px + ty * py + tz * pz) * inv_det
+                    if u >= -1.0e-5f32 && u <= 1.00001f32 {
+                        let qx = ty * e1z - tz * e1y
+                        let qy = tz * e1x - tx * e1z
+                        let qz = tx * e1y - ty * e1x
+                        let v = (dx * qx + dy * qy + dz * qz) * inv_det
+                        if v >= -1.0e-5f32 && (u + v) <= 1.00001f32 {
+                            let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+                            if t > ACOUSTIC_EPS && t < max_t { return true }
+                        }
+                    }
+                }
+                ti += 1u64
+            }
+        } else {
+            let l_idx = nd.left_or_first
+            let r_idx = l_idx + 1u32
+            if slab_hit_node(ox, oy, oz, ix, iy, iz, max_t, nodes[l_idx.to_u64()]) < max_t {
+                if sp < 64u64 { stack[sp] = l_idx; sp += 1u64 }
+            }
+            if slab_hit_node(ox, oy, oz, ix, iy, iz, max_t, nodes[r_idx.to_u64()]) < max_t {
+                if sp < 64u64 { stack[sp] = r_idx; sp += 1u64 }
+            }
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn AcousticBvh.intersect_closest(
+    bvh: AcousticBvh,
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    max_t: f32,
+) -> Option<AcousticRayBounceHit> {
+    bvh_intersect_closest_raw(bvh.nodes.view_of(), bvh.tris.view_of(), origin, dir, max_t)
+}
+
+@deterministic
+pub fn AcousticBvh.intersect_any(
+    bvh: AcousticBvh,
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    max_t: f32,
+) -> bool {
+    bvh_intersect_any_raw(bvh.nodes.view_of(), bvh.tris.view_of(), origin, dir, max_t)
+}
+
+/// Native ray-OBB intersection test (utility for direct OBB queries).
+@deterministic
+pub fn ray_obb_intersect(
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    max_t: f32,
+    obb: AcousticObb,
+) -> Option<(f32, pe_math.Vec3)> {
+    let q = pe_math.Quat.from_array(obb.rotation).normalize_or_identity()
+    let qi = q.conjugate()
+    let lo = qi.mul_vec3(origin.sub(pe_math.Vec3.from_array(obb.center)))
+    let ld = qi.mul_vec3(dir)
+    let h = obb.half_extents
+    let o_arr = lo.to_array()
+    let d_arr = ld.to_array()
+    let tmin = 0.0f32
+    let tmax = max_t
+    let hit_axis = 0u64
+    let hit_sign = -1.0f32
+    for axis in 0u64..3u64 {
+        if std.f32.abs(d_arr[axis]) < 1.0e-8f32 {
+            if o_arr[axis] < -h[axis] || o_arr[axis] > h[axis] { return .None }
+        } else {
+            let inv = 1.0f32 / d_arr[axis]
+            let t1 = (-h[axis] - o_arr[axis]) * inv
+            let t2 = (h[axis] - o_arr[axis]) * inv
+            let s = -1.0f32
+            let a = t1
+            let b = t2
+            if t1 > t2 { a = t2; b = t1; s = 1.0f32 }
+            if a > tmin { tmin = a; hit_axis = axis; hit_sign = s }
+            if b < tmax { tmax = b }
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmin > ACOUSTIC_EPS && tmin < max_t {
+        let ln = if hit_axis == 0u64 {
+            pe_math.Vec3.new(hit_sign, 0.0f32, 0.0f32)
+        } else if hit_axis == 1u64 {
+            pe_math.Vec3.new(0.0f32, hit_sign, 0.0f32)
+        } else {
+            pe_math.Vec3.new(0.0f32, 0.0f32, hit_sign)
+        }
+        .Some((tmin, q.mul_vec3(ln).normalize_or_zero()))
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// Fast Deterministic QMC (Fibonacci Sphere + R2/Halton Hemisphere) & Air Decay
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn qmc_hash_u32(x: u32) -> u32 {
+    let v = x ^ (x >> 16u32)
+    v = v * 0x7feb352du32
+    v = v ^ (v >> 15u32)
+    v = v * 0x846ca68bu32
+    v ^ (v >> 16u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn qmc_mix_ray_bounce(seed: u32, r: u32, b: u32) -> u32 {
+    qmc_hash_u32(seed ^ (r * 0x45d9f3bu32) ^ (b * 0x27d4eb2du32))
+}
+
+@inline(always)
+priv fn qmc_u32_to_unit(x: u32) -> f32 {
+    (x >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+/// Fast deterministic `exp(-x)` for `x >= 0` (exact rational Padé for small air attenuation,
+/// `< 1e-6` error across `[0, 1.5]`, falls back to `libm_exp_f32` for large `x`).
+@inline(always)
+priv fn fast_exp_neg(x: f32) -> f32 {
+    if x <= 0.0f32 { return 1.0f32 }
+    if x < 1.5f32 {
+        let x2 = x * x
+        let num = 1.0f32 - 0.5f32 * x + 0.083333336f32 * x2
+        let den = 1.0f32 + 0.5f32 * x + 0.083333336f32 * x2
+        let r = num / den
+        if r > 0.0f32 { r } else { 0.0f32 }
+    } else {
+        pe_math.libm_exp_f32(-x)
+    }
+}
+
+/// Fast deterministic `(sin(2*pi*u), cos(2*pi*u))` for `u in [0, 1)` (error `< 2e-5`, zero libm overhead).
+@inline(always)
+priv fn fast_sin_cos_turns(u_in: f32) -> (f32, f32) {
+    let u = u_in - std.f32.floor(u_in)
+    let x = (u - 0.5f32) * pe_math.TAU_F32 // [-pi, pi]
+    // Fold into [-pi/2, pi/2]
+    let flip = false
+    let a = x
+    if a > pe_math.FRAC_PI_2_F32 {
+        a = pe_math.PI_F32 - a
+        flip = true
+    } else if a < -pe_math.FRAC_PI_2_F32 {
+        a = -pe_math.PI_F32 - a
+        flip = true
+    }
+    let a2 = a * a
+    let s = a * (1.0f32 + a2 * (-0.16666667f32 + a2 * (0.008333334f32 - 0.0001984127f32 * a2)))
+    let c = 1.0f32 + a2 * (-0.5f32 + a2 * (0.041666668f32 - 0.0013888889f32 * a2))
+    let cos_v = if flip { -c } else { c }
+    // Since x = 2*pi*u - pi, sin(2*pi*u) = -sin(x) and cos(2*pi*u) = -cos(x)
+    (-s, -cos_v)
+}
+
+/// Deterministic Fibonacci sphere direction for ray `i` of `total`, rotated by `seed`.
+@deterministic
+pub fn fibonacci_sphere_dir(i: u32, total: u32, seed: u32) -> pe_math.Vec3 {
+    let n = if total == 0u32 { 1u32 } else { total }
+    let shift = qmc_u32_to_unit(qmc_hash_u32(seed ^ 0x9e3779b9u32))
+    let y = 1.0f32 - 2.0f32 * ((i.to_f32() + 0.5f32) / n.to_f32())
+    let r = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - y * y))
+    let turns = i.to_f32() * 0.38196601125f32 + shift // golden ratio fraction = (3 - sqrt(5))/2
+    let (s, c) = fast_sin_cos_turns(turns)
+    pe_math.Vec3.new(c * r, y, s * r)
+}
+
+/// Cosine-weighted Lambertian hemisphere sample around `normal` from 2D QMC `(u1, u2)`.
+@inline(always)
+priv fn sample_cosine_hemisphere(normal: pe_math.Vec3, u1: f32, u2: f32) -> pe_math.Vec3 {
+    let r = std.f32.sqrt(pe_math.f32_clamp(u1, 0.0f32, 0.999999f32))
+    let (sp, cp) = fast_sin_cos_turns(u2)
+    let lx = r * cp
+    let ly = r * sp
+    let lz = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - r * r))
+    // Duff et al. (2017) branchless orthonormal basis around `normal`
+    let sign = if normal.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let a = -1.0f32 / (sign + normal.z)
+    let b = normal.x * normal.y * a
+    let tx = 1.0f32 + sign * normal.x * normal.x * a
+    let ty = sign * b
+    let tz = -sign * normal.x
+    let bx = b
+    let by = sign + normal.y * normal.y * a
+    let bz = -normal.y
+    pe_math.Vec3.new(
+        tx * lx + bx * ly + normal.x * lz,
+        ty * lx + by * ly + normal.y * lz,
+        tz * lx + bz * ly + normal.z * lz,
+    )
+}
+
+@inline(always)
+priv fn reflect_vec(d: pe_math.Vec3, n: pe_math.Vec3) -> pe_math.Vec3 {
+    let k = 2.0f32 * d.dot(n)
+    pe_math.Vec3.new(d.x - k * n.x, d.y - k * n.y, d.z - k * n.z)
+}

@@ -1,0 +1,383 @@
+/// Resolves the resources of an effect.
+namespace pe_vfx
+
+// ============================================================================
+// Resource Resolution (`plugins/vfx/src/cook/resolve.rs`)
+// ============================================================================
+
+priv fn res_kind(data: std.json.Value) -> str fails { VfxError } {
+    let _ = check_selector(data, "type", "curve gradient vectorField distanceField mesh mask spline", "")?
+    check_fields(data, "type data")?
+    check_obj(jget_or_null(data, "data"), "resource.data")?
+    check_string(data, "type")?
+}
+
+priv fn res_check_decl(d: std.json.Value) -> (str, str) fails { VfxError } {
+    check_fields(d, "id type digest file optional fallback provenance")?
+    let id = check_name(check_string(d, "id")?)?
+    let _ = check_selector(d, "type", "curve gradient vectorField distanceField mesh mask spline", "")?
+    if jget(d, "file") is .Some(fv) {
+        let .Some(fs) = fv.as_str() else { fail vfx_err("expected a named input") }
+        let _ = check_name(fs)?
+    }
+    if jget(d, "digest") is .Some(h) {
+        let .Some(hs) = h.as_str() else { fail vfx_err("dependencies.${id}.digest: expected lowercase SHA-256") }
+        if !is_valid_sha256_hex(hs) { fail vfx_err("dependencies.${id}.digest: expected lowercase SHA-256") }
+    } else if jhas(d, "file") {
+        fail vfx_err("dependencies.${id}.digest required for imports")
+    }
+    if jhas(d, "provenance") { let _ = check_text(d, "provenance", "")? }
+    let ty = check_string(d, "type")?
+    if check_flag(d, "optional")? {
+        let .Some(fb) = jget(d, "fallback") else { fail vfx_err("dependencies.${id}.fallback required") }
+        if res_kind(fb)? != ty { fail vfx_err("dependencies.${id}.fallback: expected ${ty}") }
+    } else if jhas(d, "fallback") {
+        fail vfx_err("dependencies.${id}.fallback needs optional:true")
+    }
+    (id, ty)
+}
+
+pub fn assets_read_file(files: pe_codec.SortedMap<Vec<u8>>, k: str) -> std.json.Value fails { VfxError } {
+    let .Some(data) = files.get_view(k) else { fail vfx_err("missing ${k} input") }
+    parse_json_bytes(data.view_of()) catch {
+        VfxError { message } => fail vfx_err("${k}: ${message}")
+    }
+}
+
+pub fn resolve_include(mut doc: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) fails { VfxError } {
+    if jget(doc, "members") is .Some(mems) {
+        if mems is .List { items } {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                let m = jclone(items[i])
+                if jget(m, "source") is .Some(src) {
+                    if jhas(src, "members") { fail vfx_err("nested library") }
+                    resolve_include(mut src, files)?
+                    jset(mut m, "source", move src)
+                }
+                out.push(move m)
+            }
+            jset(mut doc, "members", jlist(move out))
+        }
+        return
+    }
+    let deps = check_arr(doc, "dependencies", 0u64, PLAN_CURVES)?
+    let existing = jget_or_null(doc, "resources")
+    let imported = pe_codec.SortedMap.new<std.json.Value>()
+    for i in 0u64..deps.len() {
+        let (id, _) = res_check_decl(deps[i])?
+        if jhas(existing, id) { continue }
+        if jget_or_null(deps[i], "file").as_str() is .Some(file) {
+            if files.contains(file) {
+                let _ = imported.insert(id.clone(), assets_read_file(files, file)?)
+            }
+        }
+    }
+    if !imported.is_empty() {
+        let res_obj = if jhas(doc, "resources") {
+            let r = jget_or_null(doc, "resources")
+            if !r.is_object() { fail vfx_err("resources must be a map") }
+            r
+        } else {
+            jobj_empty()
+        }
+        let iks = imported.keys_cloned()
+        for i in 0u64..iks.len() {
+            if imported.get_view(iks[i]) is .Some(v) { jset(mut res_obj, iks[i], jclone(v)) }
+        }
+        jset(mut doc, "resources", move res_obj)
+    }
+}
+
+priv struct ResTable {
+    pub data: pe_codec.SortedMap<std.json.Value>
+    pub paths: pe_codec.SortedMap<Vec<str>>
+    pub optional: pe_codec.SortedMap<bool>
+}
+
+priv fn ResTable.load(doc: std.json.Value) -> ResTable fails { VfxError } {
+    let data = pe_codec.SortedMap.new<std.json.Value>()
+    let optional = pe_codec.SortedMap.new<bool>()
+    if jget(doc, "resources") is .Some(resources) {
+        check_obj(resources, "resources")?
+        if resources is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            if n > PLAN_CURVES { fail vfx_err("resources: limit ${PLAN_CURVES}") }
+            for i in 0u64..n {
+                let _ = check_name(keys[i])?
+                let _ = res_kind(values[i]) catch {
+                    VfxError { message } => fail vfx_err("resources.${keys[i]}.${message}")
+                }
+                let _ = data.insert(keys[i].clone(), jclone(values[i]))
+            }
+        }
+    }
+    let names = pe_codec.SortedMap.new<bool>()
+    let deps = check_arr(doc, "dependencies", 0u64, PLAN_CURVES)?
+    for i in 0u64..deps.len() {
+        let d = deps[i]
+        let (id, ty) = res_check_decl(d)?
+        if names.contains(id) { fail vfx_err("dependencies.${id}: duplicate") }
+        let _ = names.insert(id.clone(), true)
+        if data.get_view(id) is .Some(actual) {
+            if res_kind(actual)? != ty { fail vfx_err("dependencies.${id}: expected ${ty}") }
+            let found = doc_digest(actual)
+            if jget(d, "digest") is .Some(pin) && pin.as_str().unwrap_or("") != found {
+                fail vfx_err("dependencies.${id}.digest: found ${found}, expected ${jbrief(pin)}")
+            }
+        } else if check_flag(d, "optional")? {
+            let _ = optional.insert(id.clone(), true)
+            let _ = data.insert(id.clone(), jget_or_null(d, "fallback"))
+        } else {
+            fail vfx_err("dependencies.${id}: missing required ${ty}")
+        }
+    }
+    if data.len() > PLAN_CURVES { fail vfx_err("resources: limit ${PLAN_CURVES} including fallbacks") }
+    ResTable { data: move data, paths: pe_codec.SortedMap.new<Vec<str>>(), optional: move optional }
+}
+
+priv fn ResTable.apply(mut t: ResTable, mut node: std.json.Value, path: str, shape: bool) fails { VfxError } {
+    if !jhas(node, "asset") { return }
+    let id = check_name(check_string(node, "asset")?)?
+    let .Some(item_ref) = t.data.get_view(id) else { fail vfx_err("${path}.asset: missing ${id}") }
+    let item = jclone(item_ref)
+    let ty = res_kind(item)?
+    let expected: str = if shape {
+        let st = check_text(node, "type", ty)?
+        if st != "spline" && st != "mesh" && st != "mask" {
+            fail vfx_err("${path}.asset: invalid shape ${st}")
+        }
+        st
+    } else {
+        let mt = check_string(node, "type")?
+        if mt == "colorOverLife" { "gradient" }
+        else if mt == "opacityOverLife" || mt == "sizeOverLife" || mt == "stretchOverLife"
+            || mt == "dragOverLife" || mt == "rotationOverLife" || mt == "temperatureOverLife" { "curve" }
+        else if mt == "collide" && jget_or_null(node, "surface").as_str().unwrap_or("") == "sdf" { "distanceField" }
+        else if mt == "vectorField" { "vectorField" }
+        else { fail vfx_err("${path}.asset not supported on ${mt}") }
+    }
+    if ty != expected { fail vfx_err("${path}.asset: ${id} has type ${ty}, expected ${expected}") }
+    if !node.is_object() { fail vfx_err("expected object") }
+    let _ = jremove(mut node, "asset")
+    if shape { jset(mut node, "type", jstr(ty)) }
+    let allowed = if ty == "mesh" { "triangles" }
+        else if ty == "spline" { "points" }
+        else if ty == "mask" { "points weights" }
+        else if ty == "vectorField" || ty == "distanceField" { "origin spacing dimensions values" }
+        else { "keys interpolation extrapolate" }
+    let rdata = jget_or_null(item, "data")
+    check_fields(rdata, allowed) catch {
+        VfxError { message } => fail vfx_err("resources.${id}.data.${message}")
+    }
+    if rdata is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for k in 0u64..n {
+            if jhas(node, keys[k]) {
+                fail vfx_err("${path}.${keys[k]}: conflicts with resource ${id}")
+            }
+            jset(mut node, keys[k], jclone(values[k]))
+        }
+    }
+    if t.paths.remove(id) is .Some(list) {
+        list.push(path.clone())
+        let _ = t.paths.insert(id.clone(), move list)
+    } else {
+        let v = Vec.new<str>(); v.push(path.clone())
+        let _ = t.paths.insert(id.clone(), move v)
+    }
+}
+
+priv fn ResTable.select(
+    mut t: ResTable,
+    doc: std.json.Value,
+    mut variants: pe_codec.SortedMap<VariantChoice>,
+    emitter: str,
+    step: str,
+    mut node: std.json.Value,
+) fails { VfxError } {
+    let shape = step.is_empty()
+    let path = if shape { "emitters.${emitter}.shape" } else { "emitters.${emitter}.update.${step}" }
+    let asset_val = jget_or_null(node, "asset")
+    if !asset_val.is_object() {
+        t.apply(mut node, path, shape)?
+        return
+    }
+    check_fields(asset_val, "param")?
+    let param = check_name(check_string(asset_val, "param")?)?
+    let d = jget_or_null(jget_or_null(doc, "params"), param)
+    let dt = jget_or_null(d, "type").as_str().unwrap_or("")
+    let ty: str = if dt == "asset" {
+        check_string(d, "kind")?
+    } else if dt == "curve" || dt == "gradient" {
+        dt.clone()
+    } else {
+        fail vfx_err("${path}.asset.param: expected a declared curve, gradient or asset, got ${param}")
+    }
+    let vals = check_arr(d, "values", 1u64, 32u64)?
+    let items = Vec.with_capacity<std.json.Value>(vals.len())
+    for n in 0u64..vals.len() {
+        let .Some(ls) = vals[n].as_str() else { fail vfx_err("expected a resource ID") }
+        let id = check_name(ls)?
+        let field = "params.${param}.values[${n}]"
+        let .Some(data_ref) = t.data.get_view(id) else {
+            fail vfx_err("${field}: missing ${ty} resource ${id} for ${path}")
+        }
+        let dk = res_kind(data_ref)?
+        if dk != ty { fail vfx_err("${field}: expected ${ty} for ${path}, got ${dk} resource ${id}") }
+        let item = jclone(node)
+        jset(mut item, "asset", jstr(id))
+        t.apply(mut item, "${path}.asset.${param}.${id}", shape)?
+        items.push(move item)
+    }
+    node = jclone(items[0u64])
+    let _ = variants.insert(variant_key(emitter, step), VariantChoice { param, items: move items })
+}
+
+priv fn resolve_expand(doc: std.json.Value) -> (std.json.Value, Vec<std.json.Value>, pe_codec.SortedMap<VariantChoice>) fails { VfxError } {
+    let t = ResTable.load(doc)?
+    let variants = pe_codec.SortedMap.new<VariantChoice>()
+    let source = jclone(doc)
+    let _ = jremove(mut source, "resources")
+    let _ = jremove(mut source, "dependencies")
+    if jget(source, "emitters") is .Some(em_val) {
+        if em_val is .List { items } {
+            let new_ems = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                let e = jclone(items[i])
+                let label = check_string(e, "id")?
+                if jget(e, "shape") is .Some(sh) {
+                    t.select(doc, mut variants, label, "", mut sh)?
+                    jset(mut e, "shape", move sh)
+                }
+                if jget(e, "update") is .Some(up) {
+                    if up is .List { items: uitems } {
+                        let new_up = Vec.with_capacity<std.json.Value>(uitems.len())
+                        for ui in 0u64..uitems.len() {
+                            let m = jclone(uitems[ui])
+                            let id = check_string(m, "id")?
+                            t.select(doc, mut variants, label, id, mut m)?
+                            new_up.push(move m)
+                        }
+                        jset(mut e, "update", jlist(move new_up))
+                    }
+                }
+                new_ems.push(move e)
+            }
+            jset(mut source, "emitters", jlist(move new_ems))
+        }
+    }
+    let locks = Vec.new<std.json.Value>()
+    let dkeys = t.data.keys_cloned()
+    for i in 0u64..dkeys.len() {
+        let id = dkeys[i]
+        let .Some(r) = t.data.get_view(id) else { continue }
+        let .Some(ps) = t.paths.get_view(id) else {
+            fail vfx_err("resources.${id}: not referenced")
+        }
+        let lo = JObj.new()
+        lo.put("id", jstr(id)); lo.put("type", jget_or_null(r, "type"))
+        lo.put("digest", jstr(doc_digest(r)))
+        lo.put("fallback", jbool(t.optional.contains(id)))
+        lo.put("paths", jstrs(ps.view_of()))
+        locks.push(lo.build())
+    }
+    (move source, move locks, move variants)
+}
+
+pub fn resolve_needed(doc: std.json.Value) -> bool {
+    if jhas(doc, "resources") || jhas(doc, "dependencies") { return true }
+    if jget(doc, "params") is .Some(p) {
+        if p is .Object { values, .. } {
+            for i in 0u64..values.len() {
+                let ty = jget_or_null(values[i], "type").as_str().unwrap_or("")
+                if ty == "asset" || ty == "curve" || ty == "gradient" { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn resolve_validated(doc: std.json.Value) -> (std.json.Value, CookSystem) fails { VfxError } {
+    if !resolve_needed(doc) { return (jclone(doc), lower_single(doc)?) }
+    let (flat, locks, variants) = resolve_expand(doc)?
+    let sys = lower_with_variants(flat, move variants)?
+    if jget(doc, "resources") is .Some(res_val) && res_val.is_object() {
+        let backup = jclone(res_val)
+        let deps = check_arr(doc, "dependencies", 0u64, PLAN_CURVES)?
+        let removed_any = false
+        for i in 0u64..deps.len() {
+            if check_flag(deps[i], "optional")? {
+                if jremove(mut backup, check_string(deps[i], "id")?) { removed_any = true }
+            }
+        }
+        if removed_any {
+            let fb_doc = jclone(doc)
+            jset(mut fb_doc, "resources", move backup)
+            let (sub, _, ch) = resolve_expand(fb_doc)?
+            let _ = lower_with_variants(sub, move ch) catch {
+                VfxError { message } => fail vfx_err("fallback.${message}")
+            }
+        }
+    }
+    for i in 0u64..locks.len() {
+        if jget_or_null(locks[i], "fallback").as_bool().unwrap_or(false) {
+            let w = JObj.new()
+            w.put("rule", jstr("asset.fallback"))
+            w.put("path", jstr("dependencies.${check_string(locks[i], "id")?}"))
+            w.put("resource", jclone(locks[i]))
+            sys.warnings.push(w.build())
+        }
+    }
+    sys.resources = move locks
+    (move flat, move sys)
+}
+
+pub fn resolve_resource(args: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> (std.json.Value, Vec<CookProduct>) fails { VfxError } {
+    check_fields(args, "resource target")?
+    if files.contains("resource") == jhas(args, "resource") {
+        fail vfx_err("choose one resource argument or resource input")
+    }
+    let value = if jget(args, "resource") is .Some(v) { v } else { assets_read_file(files, "resource")? }
+    let ty = res_kind(value)?
+    if ty != "curve" && jhas(args, "target") { fail vfx_err("target applies to scalar curves") }
+    let target: str = if ty == "curve" { check_text(args, "target", "sizeOverLife")? }
+        else if ty == "gradient" { "colorOverLife" }
+        else if ty == "vectorField" { "vectorField" }
+        else if ty == "distanceField" { "collide" }
+        else { "shape" }
+    let item = JObj.new()
+    item.put("id", jstr("probe")); item.put("capacity", ju32(1u32))
+    let sp = JObj.new(); sp.put("rate", ju32(1u32)); item.put("spawn", sp.build())
+    let ini = JObj.new(); ini.put("life", ju32(1u32)); item.put("init", ini.build())
+    let r0 = JObj.new(); r0.put("type", jstr("sprite"))
+    let rl = Vec.new<std.json.Value>(); rl.push(r0.build()); item.put("render", jlist(move rl))
+    if target == "shape" {
+        let sh = JObj.new(); sh.put("asset", jstr("value")); item.put("shape", sh.build())
+    } else {
+        let u0 = JObj.new()
+        u0.put("id", jstr("sample")); u0.put("type", jstr(target)); u0.put("asset", jstr("value"))
+        if ty == "distanceField" { u0.put("surface", jstr("sdf")) }
+        let ul = Vec.new<std.json.Value>(); ul.push(u0.build()); item.put("update", jlist(move ul))
+    }
+    let res_map = JObj.new(); res_map.put("value", jclone(value))
+    let ems = Vec.new<std.json.Value>(); ems.push(item.build())
+    let src = JObj.new()
+    src.put("schema", ju32(1u32)); src.put("id", jstr("test"))
+    src.put("resources", res_map.build()); src.put("emitters", jlist(move ems))
+    let s = lower_compile(src.build())?
+    let dg = doc_digest(value)
+    let dep = JObj.new()
+    dep.put("id", jstr("value")); dep.put("type", jstr(ty))
+    dep.put("file", jstr("resource")); dep.put("digest", jstr(dg))
+    let curves_out = Vec.with_capacity<std.json.Value>(s.curves.len())
+    for i in 0u64..s.curves.len() { curves_out.push(jclone(s.curves[i])) }
+    let rep = JObj.new()
+    rep.put("schema", ju32(1u32)); rep.put("type", jstr(ty)); rep.put("target", jstr(target))
+    rep.put("digest", jstr(dg)); rep.put("samples", jlist(move curves_out))
+    rep.put("dependency", dep.build())
+    let prods = Vec.new<CookProduct>()
+    prods.push(cook_json_product("resource", jclone(value)))
+    prods.push(cook_json_product("source", jclone(value)))
+    (rep.build(), move prods)
+}

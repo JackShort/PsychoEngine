@@ -1,0 +1,588 @@
+/// Ground, weather and water, and `VehiclePhysicsWorld` with its bodies.
+namespace pe_vehicles
+
+// ============================================================================
+// Terrain, Weather, Atmosphere & Water Service Bridges
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TerrainForm {
+    Flat
+    Void
+    /// Tilted infinite plane `y = height_offset + slope_x * x + slope_z * z`.
+    Slope { height_offset: f32, slope_x: f32, slope_z: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TerrainWater {
+    Dry
+    Flat
+}
+
+@derive(Copy, Eq, Show)
+pub struct TerrainView {
+    pub form: TerrainForm
+    pub water: TerrainWater
+    pub surface_id: u32
+}
+
+pub fn TerrainView.flat() -> TerrainView {
+    TerrainView { form: .Flat, water: .Dry, surface_id: 0u32 }
+}
+
+pub fn TerrainView.void_terrain() -> TerrainView {
+    TerrainView { form: .Void, water: .Dry, surface_id: 0u32 }
+}
+
+@deterministic
+pub fn TerrainView.height_and_normal(t: TerrainView, x: f32, z: f32) -> Option<(f32, pe_math.Vec3)> {
+    match t.form {
+        .Void => .None
+        .Flat => .Some((0.0f32, pe_math.Vec3.unit_y()))
+        .Slope { height_offset, slope_x, slope_z } => {
+            let y = height_offset + slope_x * x + slope_z * z
+            let n = unit_safe(pe_math.Vec3.new(-slope_x, 1.0f32, -slope_z))
+            .Some((y, n))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WeatherView {
+    pub wind: f32
+    pub rain: f32
+    pub wetness: Option<f32>
+}
+
+pub fn WeatherView.default() -> WeatherView {
+    WeatherView { wind: 0.0f32, rain: 0.0f32, wetness: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AtmoVolumeView {
+    pub center: [f32; 3]
+    pub radii: [f32; 3]
+    pub velocity: [f32; 3]
+    pub density: f32
+}
+
+@deterministic
+pub fn AtmoVolumeView.sample(v: AtmoVolumeView, point: pe_math.Vec3) -> f32 {
+    let rx = f32_max(v.radii[0u64], 1.0e-4f32)
+    let ry = f32_max(v.radii[1u64], 1.0e-4f32)
+    let rz = f32_max(v.radii[2u64], 1.0e-4f32)
+    let dx = (point.x - v.center[0u64]) / rx
+    let dy = (point.y - v.center[1u64]) / ry
+    let dz = (point.z - v.center[2u64]) / rz
+    let r2 = dx * dx + dy * dy + dz * dz
+    if r2 >= 1.0f32 { 0.0f32 } else { v.density * (1.0f32 - r2) }
+}
+
+pub struct StageView {
+    pub terrain: TerrainView
+    pub water_y: f32
+    pub weather: WeatherView
+    pub volumes: Vec<AtmoVolumeView>
+    pub terrain_surface: Option<str>
+}
+
+pub fn StageView.default() -> StageView {
+    StageView {
+        terrain: TerrainView.flat()
+        water_y: 0.0f32
+        weather: WeatherView.default()
+        volumes: Vec.new<AtmoVolumeView>()
+        terrain_surface: .None
+    }
+}
+
+pub fn StageView.clone_stage(s: StageView) -> StageView {
+    let vols = Vec.with_capacity<AtmoVolumeView>(s.volumes.len())
+    for i in 0u64..s.volumes.len() { vols.push(s.volumes[i]) }
+    StageView {
+        terrain: s.terrain
+        water_y: s.water_y
+        weather: s.weather
+        volumes: move vols
+        terrain_surface: match s.terrain_surface { .Some(t) => .Some(t.clone()), .None => .None }
+    }
+}
+
+/// Optional uniform `AtmosphereField` implementation for cross-domain wind/wetness coupling.
+@derive(Copy, Eq, Show)
+pub struct UniformAtmoField {
+    pub active: bool
+    pub wind: pe_math.Vec3
+    pub wetness: f32
+}
+
+pub fn UniformAtmoField.none() -> UniformAtmoField {
+    UniformAtmoField { active: false, wind: pe_math.Vec3.zero(), wetness: 0.0f32 }
+}
+
+pub fn UniformAtmoField.constant(wind: pe_math.Vec3, wetness: f32) -> UniformAtmoField {
+    UniformAtmoField { active: true, wind, wetness }
+}
+
+impl pe_plugin.AtmosphereField for UniformAtmoField {
+    fn sample(f: Self, _point: pe_math.Vec3, _seconds: f32) -> pe_plugin.AtmosphereSample {
+        let s = pe_plugin.AtmosphereSample.default()
+        s.wind = f.wind
+        s.wetness = f.wetness
+        s.rain = f.wetness
+        s
+    }
+}
+
+/// Optional uniform `WaterField` implementation for cross-domain marine & wading coupling.
+@derive(Copy, Eq, Show)
+pub struct UniformWaterField {
+    pub active: bool
+    pub height: f32
+    pub velocity: pe_math.Vec3
+    pub density: f32
+}
+
+pub fn UniformWaterField.none() -> UniformWaterField {
+    UniformWaterField { active: false, height: 0.0f32, velocity: pe_math.Vec3.zero(), density: 1.0f32 }
+}
+
+pub fn UniformWaterField.constant(height: f32, velocity: pe_math.Vec3, density: f32) -> UniformWaterField {
+    UniformWaterField { active: true, height, velocity, density }
+}
+
+impl pe_plugin.WaterField for UniformWaterField {
+    fn sample(f: Self, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        if !f.active { return .None }
+        let s = pe_plugin.WaterSurfaceSample.default()
+        s.height = f.height
+        s.velocity = f.velocity
+        s.density = f.density
+        .Some(s)
+    }
+}
+
+// ============================================================================
+// VehiclePhysicsWorld: Bodies, Joints, Actions, Queries & 4-Substep Solver
+// ============================================================================
+
+pub struct VehiclePhysicsWorld {
+    pub gravity: [f32; 3]
+    pub substeps: u32
+    pub entries: pe_codec.SortedMap<PhysicsEntry>
+    pub joints: Vec<PhysicsJoint>
+}
+
+pub fn VehiclePhysicsWorld.new() -> VehiclePhysicsWorld {
+    VehiclePhysicsWorld {
+        gravity: [0.0f32, -9.81f32, 0.0f32]
+        substeps: 4u32
+        entries: pe_codec.SortedMap.new<PhysicsEntry>()
+        joints: Vec.new<PhysicsJoint>()
+    }
+}
+
+pub fn VehiclePhysicsWorld.clone_world(w: VehiclePhysicsWorld) -> VehiclePhysicsWorld {
+    let out = VehiclePhysicsWorld {
+        gravity: w.gravity
+        substeps: w.substeps
+        entries: pe_codec.SortedMap.with_capacity<PhysicsEntry>(w.entries.len())
+        joints: Vec.with_capacity<PhysicsJoint>(w.joints.len())
+    }
+    for i in 0u64..w.entries.len() {
+        if w.entries.key_at(i) is .Some(k) && w.entries.val_at_view(i) is .Some(e) {
+            let _ = out.entries.insert(k.to_owned(), e.clone_entry())
+        }
+    }
+    for i in 0u64..w.joints.len() {
+        out.joints.push(w.joints[i].clone_joint())
+    }
+    out
+}
+
+pub fn VehiclePhysicsWorld.insert(
+    mut w: VehiclePhysicsWorld,
+    id: str,
+    move body: RigidBody,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) {
+    let pose = RigidPose {
+        enabled: body.enabled
+        translation: norm_v(translation)
+        rotation: norm_q(pe_math.Quat.from_array(rotation).normalize().to_array())
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+    }
+    let _ = w.entries.insert(id.clone(), PhysicsEntry {
+        body: move body
+        pose
+        force: [0.0, 0.0, 0.0]
+        torque: [0.0, 0.0, 0.0]
+    })
+}
+
+pub fn VehiclePhysicsWorld.insert_with_vel(
+    mut w: VehiclePhysicsWorld,
+    id: str,
+    move body: RigidBody,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    velocity: [f32; 3],
+    angular_velocity: [f32; 3],
+) {
+    let pose = RigidPose {
+        enabled: body.enabled
+        translation: norm_v(translation)
+        rotation: norm_q(pe_math.Quat.from_array(rotation).normalize().to_array())
+        velocity: norm_v(velocity)
+        angular_velocity: norm_v(angular_velocity)
+    }
+    let _ = w.entries.insert(id.clone(), PhysicsEntry {
+        body: move body
+        pose
+        force: [0.0, 0.0, 0.0]
+        torque: [0.0, 0.0, 0.0]
+    })
+}
+
+pub fn VehiclePhysicsWorld.add_joint(mut w: VehiclePhysicsWorld, move joint: PhysicsJoint) {
+    w.joints.push(move joint)
+}
+
+pub fn VehiclePhysicsWorld.remove_joint(mut w: VehiclePhysicsWorld, idx: u64) {
+    if idx < w.joints.len() {
+        let last = w.joints.len() - 1u64
+        let j = idx
+        while j < last {
+            w.joints.swap(j, j + 1u64)
+            j += 1u64
+        }
+        w.joints.truncate(last)
+    }
+}
+
+pub fn VehiclePhysicsWorld.body(w: VehiclePhysicsWorld, id: str) -> Option<RigidBody> {
+    match w.entries.get_view(id) {
+        .Some(e) => .Some(e.body.clone_body())
+        .None => .None
+    }
+}
+
+pub fn VehiclePhysicsWorld.pose(w: VehiclePhysicsWorld, id: str) -> Option<RigidPose> {
+    match w.entries.get_view(id) {
+        .Some(e) => .Some(e.pose)
+        .None => .None
+    }
+}
+
+pub fn VehiclePhysicsWorld.mass_frame(w: VehiclePhysicsWorld, id: str) -> Option<MassFrameData> {
+    let .Some(e) = w.entries.get_view(id) else { return .None }
+    .Some(MassFrameData {
+        mass: e.body.mass
+        inertia: body_principal_inertia(e.body)
+        center_of_mass: e.body.center_of_mass
+        inertia_orientation: body_principal_orientation(e.body)
+        auto_inertia: e.body.inertia.is_none()
+    })
+}
+
+pub fn VehiclePhysicsWorld.body_snapshot(w: VehiclePhysicsWorld, id: str) -> Option<BodySnapshot> {
+    let .Some(e) = w.entries.get_view(id) else { return .None }
+    .Some(BodySnapshot {
+        id: id.clone()
+        kind: e.body.kind
+        enabled: e.pose.enabled
+        sensor: e.body.sensor
+        layer: e.body.layer
+        mask: e.body.mask
+        terrain: e.body.terrain
+        translation: pe_math.Vec3.from_array(e.pose.translation)
+        rotation: e.pose.rotation
+        velocity: pe_math.Vec3.from_array(e.pose.velocity)
+        angular_velocity: pe_math.Vec3.from_array(e.pose.angular_velocity)
+        mass: e.body.mass
+        axis_inertia: body_axis_inertia(e.body)
+        gravity_scale: e.body.gravity_scale
+        friction: e.body.friction
+        buoyancy: e.body.buoyancy
+    })
+}
+
+pub fn VehiclePhysicsWorld.motion_of(w: VehiclePhysicsWorld, id: str, active: bool) -> Option<Motion> {
+    let .Some(snap) = w.body_snapshot(id) else { return .None }
+    let frame = if snap.kind == .Dynamic {
+        w.mass_frame(id) ?? MassFrameData {
+            mass: snap.mass
+            inertia: snap.axis_inertia
+            center_of_mass: [0.0f32, 0.0f32, 0.0f32]
+            inertia_orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            auto_inertia: true
+        }
+    } else {
+        MassFrameData {
+            mass: snap.mass
+            inertia: snap.axis_inertia
+            center_of_mass: [0.0f32, 0.0f32, 0.0f32]
+            inertia_orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            auto_inertia: true
+        }
+    }
+    .Some(Motion.at_frame(snap.translation, snap.rotation, snap.velocity, snap.angular_velocity, active, frame))
+}
+
+/// Shift all body poses by `delta` metres on floating-origin `shift_frame`.
+pub fn VehiclePhysicsWorld.shift_frame(mut w: VehiclePhysicsWorld, delta: [f32; 3]) {
+    let keys = w.entries.keys_cloned()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        if w.entries.remove(id) is .Some(e) {
+            e.pose.translation = norm_v([
+                e.pose.translation[0u64] + delta[0u64],
+                e.pose.translation[1u64] + delta[1u64],
+                e.pose.translation[2u64] + delta[2u64],
+            ])
+            let _ = w.entries.insert(id.clone(), move e)
+        }
+    }
+}
+
+/// Apply one `BodyAction` identically to `crates/world/src/physics/{motion.rs, mass.rs}`.
+@deterministic
+pub fn VehiclePhysicsWorld.apply(mut w: VehiclePhysicsWorld, id: str, action: BodyAction) fails { VehiclesError } {
+    let .Some(e) = w.entries.remove(id) else {
+        fail veh_err("unknown physics body ${id}")
+    }
+    let res = try apply_entry_action(mut e, action)
+    let _ = w.entries.insert(id.clone(), move e)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => fail err
+    }
+}
+
+@deterministic
+priv fn apply_entry_action(mut e: PhysicsEntry, action: BodyAction) fails { VehiclesError } {
+    let dynamic = e.body.kind == .Dynamic
+    let q = dquat_from_f32(e.pose.rotation).normalize()
+    let center = dvec3_from_f32(e.pose.translation).add(q.mul_vec3(dvec3_from_f32(e.body.center_of_mass)))
+    match action {
+        .Force { v } => {
+            if !dynamic { fail veh_err("Forces require a dynamic body") }
+            e.force = round_f32_3([e.force[0u64] + v[0u64].to_f64(), e.force[1u64] + v[1u64].to_f64(), e.force[2u64] + v[2u64].to_f64()])
+        }
+        .Torque { v } => {
+            if !dynamic { fail veh_err("Torques require a dynamic body") }
+            if !e.body.lock_rotation {
+                e.torque = round_f32_3([e.torque[0u64] + v[0u64].to_f64(), e.torque[1u64] + v[1u64].to_f64(), e.torque[2u64] + v[2u64].to_f64()])
+            }
+        }
+        .ForceAt { force, point } => {
+            if !dynamic { fail veh_err("Forces require a dynamic body") }
+            let fv = dvec3_from_f32(force)
+            let lv = dvec3_from_f32(point).sub(center)
+            e.force = round_f32_3([e.force[0u64] + fv.x, e.force[1u64] + fv.y, e.force[2u64] + fv.z])
+            if !e.body.lock_rotation {
+                let tv = lv.cross(fv)
+                e.torque = round_f32_3([e.torque[0u64] + tv.x, e.torque[1u64] + tv.y, e.torque[2u64] + tv.z])
+            }
+        }
+        .Impulse { v } => {
+            if !dynamic { fail veh_err("Impulses require a dynamic body") }
+            let inv_m = 1.0 / e.body.mass.to_f64()
+            let cur = dvec3_from_f32(e.pose.velocity)
+            let next = cur.add(dvec3_from_f32(v).scale(inv_m))
+            e.pose.velocity = dvec3_to_f32(next)
+        }
+        .AngularImpulse { v } => {
+            if !dynamic { fail veh_err("Angular impulses require a dynamic body") }
+            if !e.body.lock_rotation {
+                let mom = body_moments_f64(e.body)
+                let inv_i = pe_math.DVec3.new(1.0 / mom.x, 1.0 / mom.y, 1.0 / mom.z)
+                let dw = transform_tensor_f64(principal_rot_f64(e.body, q), inv_i, dvec3_from_f32(v))
+                let cur = dvec3_from_f32(e.pose.angular_velocity)
+                e.pose.angular_velocity = dvec3_to_f32(cur.add(dw))
+            }
+        }
+        .Velocity { v } => {
+            e.pose.velocity = norm_v(v)
+        }
+        .AngularVelocity { v } => {
+            e.pose.angular_velocity = norm_v(v)
+        }
+        .Teleport { translation, rotation } => {
+            e.pose.translation = norm_v(translation)
+            e.pose.rotation = norm_q(pe_math.Quat.from_array(rotation).normalize().to_array())
+        }
+        .Enabled { enabled } => {
+            e.pose.enabled = enabled
+            e.body.enabled = enabled
+            if !enabled {
+                e.force = [0.0, 0.0, 0.0]
+                e.torque = [0.0, 0.0, 0.0]
+            }
+        }
+        .MassProperties { patch } => {
+            if !dynamic { fail veh_err("Changing mass properties requires a dynamic body") }
+            let old_com = dvec3_from_f32(e.body.center_of_mass)
+            let old_mass = e.body.mass.to_f64()
+            let old_mom = body_moments_f64(e.body)
+            let old_prot = principal_rot_f64(e.body, q)
+
+            if patch.mass is .Some(m) { e.body.mass = m }
+            if patch.center_of_mass is .Some(c) { e.body.center_of_mass = norm_v(c) }
+            if patch.auto_inertia || patch.inertia.is_some() {
+                e.body.inertia = patch.inertia
+                e.body.inertia_orientation = patch.inertia_orientation
+            }
+
+            let new_com = dvec3_from_f32(e.body.center_of_mass)
+            let shift = q.mul_vec3(new_com.sub(old_com))
+            let v_old = dvec3_from_f32(e.pose.velocity)
+            let w_old = dvec3_from_f32(e.pose.angular_velocity)
+            match patch.keep {
+                .Velocity => {
+                    e.pose.velocity = dvec3_to_f32(v_old.add(w_old.cross(shift)))
+                }
+                .Momentum => {
+                    let p = v_old.scale(old_mass)
+                    let new_mom = body_moments_f64(e.body)
+                    let new_prot = principal_rot_f64(e.body, q)
+                    let l = transform_tensor_f64(old_prot, old_mom, w_old).sub(shift.cross(p))
+                    let inv_new = pe_math.DVec3.new(1.0 / new_mom.x, 1.0 / new_mom.y, 1.0 / new_mom.z)
+                    let w_new = transform_tensor_f64(new_prot, inv_new, l)
+                    e.pose.velocity = dvec3_to_f32(p.scale(1.0 / e.body.mass.to_f64()))
+                    e.pose.angular_velocity = dvec3_to_f32(w_new)
+                }
+            }
+            if !e.body.lock_rotation {
+                let f_vec = pe_math.DVec3.new(e.force[0u64], e.force[1u64], e.force[2u64])
+                let t_vec = pe_math.DVec3.new(e.torque[0u64], e.torque[1u64], e.torque[2u64]).sub(shift.cross(f_vec))
+                e.torque = [t_vec.x, t_vec.y, t_vec.z]
+            } else {
+                e.torque = [0.0, 0.0, 0.0]
+            }
+        }
+    }
+}
+
+/// Exact analytic ray / sphere-sweep against terrain and oriented box/sphere bodies.
+@deterministic
+pub fn VehiclePhysicsWorld.query(w: VehiclePhysicsWorld, stage: StageView, query: PhysicsQuery) -> Vec<PhysicsHit> {
+    let hits = Vec.new<PhysicsHit>()
+    match query {
+        .Ray { origin, direction, distance, filter } => {
+            if distance <= 0.0f32 { return hits }
+            let o = pe_math.Vec3.from_array(origin)
+            let d = unit_safe(pe_math.Vec3.from_array(direction))
+            if filter.terrain {
+                if ray_vs_terrain(stage, o, d, distance) is .Some(h) {
+                    hits.push(move h)
+                }
+            }
+            for i in 0u64..w.entries.len() {
+                if w.entries.key_at(i) is .Some(id) && w.entries.val_at_view(i) is .Some(e) {
+                    if !filter_admits(filter, id, e) { continue }
+                    if ray_vs_body(id.to_owned(), e, o, d, distance) is .Some(h) {
+                        hits.push(move h)
+                    }
+                }
+            }
+        }
+        .SweepSphere { radius, translation, displacement, filter } => {
+            let disp = pe_math.Vec3.from_array(displacement)
+            let dist = sqrt_f32(disp.length_squared())
+            if dist <= 1.0e-7f32 { return hits }
+            let o = pe_math.Vec3.from_array(translation)
+            let d = pe_math.Vec3.new(disp.x / dist, disp.y / dist, disp.z / dist)
+            if filter.terrain {
+                if sweep_sphere_vs_terrain_raw(stage, translation, displacement, radius) is .Some(h) {
+                    hits.push(move h)
+                }
+            }
+            for i in 0u64..w.entries.len() {
+                if w.entries.key_at(i) is .Some(id) && w.entries.val_at_view(i) is .Some(e) {
+                    if !filter_admits(filter, id, e) { continue }
+                    if sweep_sphere_vs_body(id.to_owned(), e, o, d, dist, radius) is .Some(h) {
+                        hits.push(move h)
+                    }
+                }
+            }
+        }
+    }
+    // Deterministically sort hits by (fraction, id)
+    let n = hits.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && hit_less(hits[j], hits[j - 1u64]) {
+            hits.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let lim = match query { .Ray { filter, .. } => filter.limit, .SweepSphere { filter, .. } => filter.limit }
+    if hits.len() > lim { hits.truncate(lim) }
+    hits
+}
+
+@deterministic
+priv fn hit_less(a: PhysicsHit, b: PhysicsHit) -> bool {
+    if a.fraction < b.fraction { return true }
+    if a.fraction > b.fraction { return false }
+    pe_codec.cmp_str_bytes(a.id, b.id) is .Less
+}
+
+@deterministic
+priv fn filter_admits(f: QueryFilter, id: str, e: PhysicsEntry) -> bool {
+    if !e.pose.enabled { return false }
+    if (e.body.layer & f.mask) == 0u32 || (e.body.mask & f.layer) == 0u32 { return false }
+    if !f.sensors && e.body.sensor { return false }
+    if f.ignore is .Some(ig) {
+        if ig == id { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn ray_vs_terrain(stage: StageView, o: pe_math.Vec3, d: pe_math.Vec3, max_dist: f32) -> Option<PhysicsHit> {
+    let (h0, n) = match stage.terrain.form {
+        .Void => return .None
+        .Flat => (0.0f32, pe_math.Vec3.unit_y())
+        .Slope { height_offset, slope_x, slope_z } => {
+            let norm = unit_safe(pe_math.Vec3.new(-slope_x, 1.0f32, -slope_z))
+            (height_offset, norm)
+        }
+    }
+    // Plane equation: n . p = h0 * n.y
+    let plane_d = h0 * n.y
+    let signed_o = n.dot(o) - plane_d
+    if signed_o <= 0.0f32 {
+        let pt = o.sub(n.scale(signed_o))
+        return .Some(PhysicsHit {
+            id: GROUND_ID
+            sensor: false
+            point: norm_v(pt.to_array())
+            normal: norm_v(n.to_array())
+            distance: 0.0f32
+            fraction: 0.0f32
+            penetration: norm_f32(-signed_o)
+            surface: match stage.terrain_surface { .Some(s) => .Some(s.clone()), .None => .None }
+        })
+    }
+    let denom = n.dot(d)
+    if denom >= -1.0e-7f32 { return .None }
+    let t = -signed_o / denom
+    if t < 0.0f32 || t > max_dist { return .None }
+    let pt = o.add(d.scale(t))
+    .Some(PhysicsHit {
+        id: GROUND_ID
+        sensor: false
+        point: norm_v(pt.to_array())
+        normal: norm_v(n.to_array())
+        distance: norm_f32(t)
+        fraction: norm_f32(t / max_dist)
+        penetration: 0.0f32
+        surface: match stage.terrain_surface { .Some(s) => .Some(s.clone()), .None => .None }
+    })
+}

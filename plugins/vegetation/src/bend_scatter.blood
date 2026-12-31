@@ -1,0 +1,558 @@
+/// Scattering plants over the ground, and their data for the graphics card.
+namespace pe_vegetation
+
+// ============================================================================
+// Deterministic Xorshift32 & Procedural Scatter (`bend.rs` 1:1)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct VegRng {
+    pub state: u32
+}
+
+@deterministic @inline
+priv fn VegRng.new(seed: u32) -> VegRng {
+    VegRng { state: if seed == 0u32 { 0x9e37_79b9u32 } else { seed } }
+}
+
+@deterministic
+@overflow(wrap)
+priv fn VegRng.next_u32(mut r: VegRng) -> u32 {
+    let x = r.state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    r.state = x
+    x
+}
+
+@deterministic @inline
+priv fn VegRng.unit(mut r: VegRng) -> f32 {
+    (r.next_u32() >> 8u32).to_f32() / 16_777_216.0f32
+}
+
+@deterministic @inline
+priv fn VegRng.range(mut r: VegRng, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * r.unit()
+}
+
+@deterministic
+@overflow(wrap)
+pub fn mix_u32(x0: u32) -> u32 {
+    let x = x0 ^ (x0 >> 16u32)
+    x = x * 0x7feb_352du32
+    x = x ^ (x >> 15u32)
+    x = x * 0x846c_a68bu32
+    x ^ (x >> 16u32)
+}
+
+@deterministic @inline
+priv fn round_nonneg_f32_to_u64(v: f32) -> u64 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 { return 0u64 }
+    // Rust f32::round() rounds ties away from zero; for v >= 0 this is floor(v + 0.5)
+    std.f32.floor(v + 0.5f32).to_u64()
+}
+
+@deterministic @inline
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub struct StandEntityEntry {
+    pub origin: pe_math.Vec3
+    pub comp: StandComponent
+}
+
+pub fn StandEntityEntry.clone_val(e: StandEntityEntry) -> StandEntityEntry {
+    StandEntityEntry { origin: e.origin, comp: e.comp.clone_val() }
+}
+
+/// Core deterministic foliage instance scatter parameterized by a surface sampler callback,
+/// shared by `WaterField`-based calls and live `world.PluginServices` calls.
+@deterministic
+pub fn build_gpu_instances_with_sampler(
+    config: VegetationConfig,
+    frame: [f32; 3],
+    world_seed: u32,
+    terrain: VegTerrain,
+    day: u32,
+    stand_entities: [StandEntityEntry],
+    plants: [Plant],
+    book: SpeciesBook,
+    sample_surface: |f32, f32| -> SurfaceSample,
+) -> Vec<GpuFoliageInstance> {
+    let cap = config.budgets.max_gpu_instances.to_u64()
+    if cap == 0u64 || !config.active {
+        return Vec.new<GpuFoliageInstance>()
+    }
+    let master_seed = if config.seed != 0u32 { config.seed } else { world_seed }
+    let init_cap = if cap < 2048u64 { cap } else { 2048u64 }
+    let out = Vec.with_capacity<GpuFoliageInstance>(init_cap)
+
+    // 1. Live ecology plots always emit representative tufts/canopies first.
+    for pi in 0u64..plants.len() {
+        if out.len() >= cap { break }
+        let p = plants[pi]
+        if p.removed != 0u32 || p.species == 0u32 || p.size <= 0.02f32 || p.leaves <= 0.02f32 {
+            continue
+        }
+        let surf = sample_surface(p.x, p.z)
+        let y = if surf.ground { surf.height } else { 0.0f32 }
+        let normal: [f32; 3] = if surf.ground { surf.normal } else { [0.0f32, 1.0f32, 0.0f32] }
+        let height = clamp_f32(p.height(book) * 0.35f32, 0.18f32, 6.0f32)
+        let width = clamp_f32(p.radius(book) * 0.22f32, 0.04f32, 1.6f32)
+        let tint = p.tint(day, book)
+        let yaw = p.variation * VEG_TAU
+        out.push(GpuFoliageInstance.from_arrays(
+            [p.x, y, p.z, height],
+            [normal[0u64], normal[1u64], normal[2u64], yaw],
+            [tint[0u64], tint[1u64], tint[2u64], width],
+            [p.variation, config.wind.stiffness, p.species.to_f32(), clamp_f32(p.size * p.leaves, 0.05f32, 1.0f32)],
+        ))
+    }
+
+    // 2. Authored canopies.
+    for ci in 0u64..config.canopies.len() {
+        let canopy = config.canopies[ci].clone_val()
+        canopy.center[0u64] = canopy.center[0u64] + frame[0u64]
+        canopy.center[1u64] = canopy.center[1u64] + frame[1u64]
+        canopy.center[2u64] = canopy.center[2u64] + frame[2u64]
+        scatter_canopy_sampled(mut out, cap, canopy, master_seed ^ mix_u32(ci.to_u32() + 31u32), terrain, config, sample_surface)
+    }
+
+    // 3. Authored stands (config stands + entity Stand components).
+    for si in 0u64..config.stands.len() {
+        let stand = config.stands[si].clone_val()
+        stand.bounds[0u64] = stand.bounds[0u64] + frame[0u64]
+        stand.bounds[1u64] = stand.bounds[1u64] + frame[2u64]
+        stand.bounds[2u64] = stand.bounds[2u64] + frame[0u64]
+        stand.bounds[3u64] = stand.bounds[3u64] + frame[2u64]
+        scatter_stand_sampled(mut out, cap, stand, master_seed ^ mix_u32(si.to_u32() + 101u32), terrain, config, sample_surface)
+    }
+    for ei in 0u64..stand_entities.len() {
+        let origin = stand_entities[ei].origin
+        let comp = stand_entities[ei].comp
+        let stand = StandConfig {
+            id: "entity_${ei}"
+            biome: comp.biome.clone()
+            bounds: [
+                origin.x - comp.radius_m,
+                origin.z - comp.radius_m,
+                origin.x + comp.radius_m,
+                origin.z + comp.radius_m,
+            ]
+            seed: comp.seed
+            density: comp.density
+            canopy_height_m: comp.canopy_height_m
+            canopy_radius_m: comp.radius_m * 0.25f32
+            max_slope_deg: comp.max_slope_deg
+            shore_margin_m: config.groundcover.shore_clearance_m
+        }
+        scatter_stand_sampled(mut out, cap, stand, master_seed ^ mix_u32(ei.to_u32() + 503u32), terrain, config, sample_surface)
+    }
+
+    // 4. Default groundcover field around the authored origin when enabled and budget remains.
+    if config.groundcover.enabled && config.groundcover.density > 0.0f32 && terrain.has_ground() {
+        scatter_groundcover_sampled(mut out, cap, config.groundcover, frame, config.wind.stiffness, master_seed, terrain, sample_surface)
+    }
+    out
+}
+
+/// Deterministically scatter procedural GPU foliage instances across configured groundcover,
+/// stands, canopies, and live plots, respecting terrain slope, road clearance, and `WaterField`
+/// shoreline bank clearance (1:1 bit-exact port of `bend.rs::build_gpu_instances`).
+@deterministic
+pub fn build_gpu_instances_with_water<W: pe_plugin.WaterField>(
+    config: VegetationConfig,
+    frame: [f32; 3],
+    world_seed: u32,
+    terrain: VegTerrain,
+    water: Option<W>,
+    water_y: f32,
+    day: u32,
+    stand_entities: [StandEntityEntry],
+    plants: [Plant],
+    book: SpeciesBook,
+) -> Vec<GpuFoliageInstance> {
+    build_gpu_instances_with_sampler(
+        config, frame, world_seed, terrain, day, stand_entities, plants, book,
+        |x: f32, z: f32| -> SurfaceSample {
+            SurfaceSample.sample_with_water<W>(terrain, water, water_y, x, z, 0.0f32)
+        },
+    )
+}
+
+/// Deterministically scatter procedural GPU foliage instances using live `world.PluginServices`.
+@deterministic
+pub fn build_gpu_instances_with_services<O: world.PluginServices>(
+    config: VegetationConfig,
+    frame: [f32; 3],
+    world_seed: u32,
+    terrain: VegTerrain,
+    others: O,
+    water_y: f32,
+    day: u32,
+    stand_entities: [StandEntityEntry],
+    plants: [Plant],
+    book: SpeciesBook,
+) -> Vec<GpuFoliageInstance> {
+    build_gpu_instances_with_sampler(
+        config, frame, world_seed, terrain, day, stand_entities, plants, book,
+        |x: f32, z: f32| -> SurfaceSample {
+            SurfaceSample.sample_with_services<O>(terrain, others, water_y, x, z, 0.0f32)
+        },
+    )
+}
+
+@deterministic
+pub fn build_gpu_instances_plain(
+    config: VegetationConfig,
+    frame: [f32; 3],
+    world_seed: u32,
+    terrain: VegTerrain,
+    water_y: f32,
+    day: u32,
+    stand_entities: [StandEntityEntry],
+    plants: [Plant],
+    book: SpeciesBook,
+) -> Vec<GpuFoliageInstance> {
+    build_gpu_instances_with_water<NoWaterField>(
+        config, frame, world_seed, terrain, Option<NoWaterField>.None, water_y, day, stand_entities, plants, book,
+    )
+}
+
+@deterministic
+priv fn scatter_canopy_sampled(
+    mut out: Vec<GpuFoliageInstance>,
+    cap: u64,
+    canopy: CanopyConfig,
+    seed: u32,
+    terrain: VegTerrain,
+    config: VegetationConfig,
+    sample_surface: |f32, f32| -> SurfaceSample,
+) {
+    let rng = VegRng.new(seed)
+    let remaining = if cap > out.len() { cap - out.len() } else { 0u64 }
+    let raw_cnt = round_nonneg_f32_to_u64(canopy.radius_m * canopy.radius_m * 0.5f32 * canopy.density)
+    let at_least = if raw_cnt > 4u64 { raw_cnt } else { 4u64 }
+    let count = if at_least < remaining { at_least } else { remaining }
+    for _ in 0u64..count {
+        if out.len() >= cap { break }
+        let r = canopy.radius_m * std.f32.sqrt(rng.unit())
+        let ang = rng.unit() * VEG_TAU
+        let x = canopy.center[0u64] + r * std.f32.cos(ang)
+        let z = canopy.center[2u64] + r * std.f32.sin(ang)
+        if terrain.hole(x, z) { continue }
+        let surf = sample_surface(x, z)
+        let y = if surf.ground { surf.height } else { canopy.center[1u64] }
+        let n: [f32; 3] = if surf.ground { surf.normal } else { [0.0f32, 1.0f32, 0.0f32] }
+        let var = rng.unit()
+        let h = clamp_f32(canopy.height_m * rng.range(0.12f32, 0.28f32), 0.18f32, 4.5f32)
+        let w = clamp_f32(canopy.radius_m * rng.range(0.04f32, 0.09f32), 0.04f32, 0.85f32)
+        out.push(GpuFoliageInstance.from_arrays(
+            [x, y, z, h],
+            [n[0u64], n[1u64], n[2u64], rng.unit() * VEG_TAU],
+            [canopy.tint[0u64], canopy.tint[1u64], canopy.tint[2u64], w],
+            [var, config.wind.stiffness, canopy.guild.to_f32(), 1.0f32],
+        ))
+    }
+}
+
+@deterministic
+priv fn scatter_stand_sampled(
+    mut out: Vec<GpuFoliageInstance>,
+    cap: u64,
+    stand: StandConfig,
+    seed: u32,
+    terrain: VegTerrain,
+    config: VegetationConfig,
+    sample_surface: |f32, f32| -> SurfaceSample,
+) {
+    let x0 = stand.bounds[0u64]
+    let z0 = stand.bounds[1u64]
+    let x1 = stand.bounds[2u64]
+    let z1 = stand.bounds[3u64]
+    let dx = if x1 > x0 { x1 - x0 } else { 0.0f32 }
+    let dz = if z1 > z0 { z1 - z0 } else { 0.0f32 }
+    let area = dx * dz
+    if area <= 0.0f32 || stand.density <= 0.0f32 { return }
+    let rng = VegRng.new(if stand.seed != 0u32 { stand.seed } else { seed })
+    let max_cos = std.f32.cos(stand.max_slope_deg * VEG_DEG2RAD)
+    let remaining = if cap > out.len() { cap - out.len() } else { 0u64 }
+    let raw_att = round_nonneg_f32_to_u64(area * 0.08f32 * stand.density)
+    let at_least = if raw_att > 8u64 { raw_att } else { 8u64 }
+    let attempts = if at_least < remaining { at_least } else { remaining }
+    let guild: f32 = if stand.biome == "pine" {
+        2.0f32
+    } else if stand.biome == "wetland" {
+        4.0f32
+    } else if stand.biome == "meadow" || stand.biome == "steppe" || stand.biome == "verge" {
+        3.0f32
+    } else {
+        1.0f32
+    }
+    let tint = config.groundcover.albedo
+    for _ in 0u64..attempts {
+        if out.len() >= cap { break }
+        let x = rng.range(x0, x1)
+        let z = rng.range(z0, z1)
+        let surf = sample_surface(x, z)
+        if !surf.ground || surf.normal[1u64] < max_cos || surf.bank < stand.shore_margin_m {
+            continue
+        }
+        if terrain.hole(x, z) { continue }
+        if terrain.road(x, z) < config.groundcover.road_clearance_m { continue }
+        let var = rng.unit()
+        let h = rng.range(config.groundcover.blade_height_m[0u64], config.groundcover.blade_height_m[1u64]) * (0.8f32 + 0.4f32 * var)
+        let shade = 0.82f32 + 0.30f32 * var
+        out.push(GpuFoliageInstance.from_arrays(
+            [x, surf.height, z, h],
+            [surf.normal[0u64], surf.normal[1u64], surf.normal[2u64], rng.unit() * VEG_TAU],
+            [tint[0u64] * shade, tint[1u64] * shade, tint[2u64] * shade, config.groundcover.blade_width_m],
+            [var, config.wind.stiffness, guild, 1.0f32],
+        ))
+    }
+}
+
+@deterministic
+priv fn scatter_groundcover_sampled(
+    mut out: Vec<GpuFoliageInstance>,
+    cap: u64,
+    gc: GroundcoverConfig,
+    frame: [f32; 3],
+    stiffness: f32,
+    seed: u32,
+    terrain: VegTerrain,
+    sample_surface: |f32, f32| -> SurfaceSample,
+) {
+    let remaining = if cap > out.len() { cap - out.len() } else { 0u64 }
+    if remaining == 0u64 { return }
+    let span = gc.max_distance_m
+    let raw_tgt = round_nonneg_f32_to_u64(span * span * 0.25f32 * gc.density)
+    let target = if raw_tgt < remaining { raw_tgt } else { remaining }
+    let rng = VegRng.new(mix_u32(seed ^ 0x51a7_3c19u32))
+    let max_cos = std.f32.cos(gc.max_slope_deg * VEG_DEG2RAD)
+
+    for _ in 0u64..target {
+        let x = frame[0u64] + rng.range(-span, span)
+        let z = frame[2u64] + rng.range(-span, span)
+        let surf = sample_surface(x, z)
+        if !surf.ground
+            || surf.normal[1u64] < max_cos
+            || surf.bank < gc.shore_clearance_m
+            || terrain.road(x, z) < gc.road_clearance_m
+            || terrain.hole(x, z)
+        {
+            continue
+        }
+        let var = rng.unit()
+        let h = rng.range(gc.blade_height_m[0u64], gc.blade_height_m[1u64])
+        let shade = 0.78f32 + 0.34f32 * var
+        let guild = if surf.bank < 1.2f32 { 4.0f32 } else { 3.0f32 }
+        out.push(GpuFoliageInstance.from_arrays(
+            [x, surf.height - 0.012f32, z, h],
+            [surf.normal[0u64], surf.normal[1u64], surf.normal[2u64], rng.unit() * VEG_TAU],
+            [gc.albedo[0u64] * shade, gc.albedo[1u64] * shade, gc.albedo[2u64] * shade, gc.blade_width_m],
+            [var, stiffness, guild, 1.0f32],
+        ))
+    }
+}
+
+/// Deterministic `SimPool` parallel cell scatter across a uniform grid of XZ cells
+/// (each cell gets an independent deterministic `VegRng` seed; outputs are compacted
+/// in strict cell order -> 100% bit-exact 1T == 2T == 4T == 8T!).
+@derive(Copy, Eq, Show)
+pub struct CellScatterSpec {
+    pub x0: f32
+    pub z0: f32
+    pub x1: f32
+    pub z1: f32
+    pub seed: u32
+    pub count: u32
+    pub guild: u32
+}
+
+@deterministic
+pub fn scatter_cells_parallel(
+    cells: [CellScatterSpec],
+    gc: GroundcoverConfig,
+    stiffness: f32,
+    terrain: VegTerrain,
+    water_y: f32,
+) -> Vec<GpuFoliageInstance> {
+    let total_attempts: u64 = 0u64
+    let max_per_cell: u64 = 0u64
+    for i in 0u64..cells.len() {
+        let cnt = cells[i].count.to_u64()
+        total_attempts += cnt
+        if cnt > max_per_cell { max_per_cell = cnt }
+    }
+    if total_attempts == 0u64 || !terrain.has_ground() {
+        return Vec.new<GpuFoliageInstance>()
+    }
+    let max_cos = std.f32.cos(gc.max_slope_deg * VEG_DEG2RAD)
+    let n_cells = cells.len()
+    let stride = if max_per_cell > 0u64 { max_per_cell } else { 1u64 }
+
+    // Sentinel `params.w == 0.0` marks rejected attempts; accepted instances always have `params.w == 1.0`.
+    let grid = Vec.filled<GpuFoliageInstance>(n_cells * stride, GpuFoliageInstance.zero())
+
+    if n_cells >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let sl = grid.items.slice_mut(0u64, n_cells * stride)
+        std.sync.SimPool.par_chunks_mut<GpuFoliageInstance>(mut sl, stride, |ci, mut dst| {
+            let c = cells[ci]
+            let rng = VegRng.new(c.seed)
+            for k in 0u64..c.count.to_u64() {
+                let x = rng.range(c.x0, c.x1)
+                let z = rng.range(c.z0, c.z1)
+                let surf = SurfaceSample.sample_plain(terrain, water_y, x, z)
+                if !surf.ground
+                    || surf.normal[1u64] < max_cos
+                    || surf.bank < gc.shore_clearance_m
+                    || terrain.road(x, z) < gc.road_clearance_m
+                    || terrain.hole(x, z)
+                {
+                    continue
+                }
+                let var = rng.unit()
+                let h = rng.range(gc.blade_height_m[0u64], gc.blade_height_m[1u64])
+                let shade = 0.78f32 + 0.34f32 * var
+                dst[k] = GpuFoliageInstance.from_arrays(
+                    [x, surf.height - 0.012f32, z, h],
+                    [surf.normal[0u64], surf.normal[1u64], surf.normal[2u64], rng.unit() * VEG_TAU],
+                    [gc.albedo[0u64] * shade, gc.albedo[1u64] * shade, gc.albedo[2u64] * shade, gc.blade_width_m],
+                    [var, stiffness, c.guild.to_f32(), 1.0f32],
+                )
+            }
+        })
+    } else {
+        for ci in 0u64..n_cells {
+            let c = cells[ci]
+            let base = ci * stride
+            let rng = VegRng.new(c.seed)
+            for k in 0u64..c.count.to_u64() {
+                let x = rng.range(c.x0, c.x1)
+                let z = rng.range(c.z0, c.z1)
+                let surf = SurfaceSample.sample_plain(terrain, water_y, x, z)
+                if !surf.ground
+                    || surf.normal[1u64] < max_cos
+                    || surf.bank < gc.shore_clearance_m
+                    || terrain.road(x, z) < gc.road_clearance_m
+                    || terrain.hole(x, z)
+                {
+                    continue
+                }
+                let var = rng.unit()
+                let h = rng.range(gc.blade_height_m[0u64], gc.blade_height_m[1u64])
+                let shade = 0.78f32 + 0.34f32 * var
+                grid[base + k] = GpuFoliageInstance.from_arrays(
+                    [x, surf.height - 0.012f32, z, h],
+                    [surf.normal[0u64], surf.normal[1u64], surf.normal[2u64], rng.unit() * VEG_TAU],
+                    [gc.albedo[0u64] * shade, gc.albedo[1u64] * shade, gc.albedo[2u64] * shade, gc.blade_width_m],
+                    [var, stiffness, c.guild.to_f32(), 1.0f32],
+                )
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<GpuFoliageInstance>(total_attempts)
+    for ci in 0u64..n_cells {
+        let base = ci * stride
+        for k in 0u64..cells[ci].count.to_u64() {
+            let inst = grid[base + k]
+            let p = std.simd.f32x4.to_array(inst.params)
+            if p[3u64] > 0.0f32 {
+                out.push(inst)
+            }
+        }
+    }
+    out
+}
+
+/// Normalize a 2D vector with fallback `(0, 1)`.
+@deterministic
+pub fn safe_dir_xz(v: [f32; 2]) -> [f32; 2] {
+    let len = std.f32.sqrt(v[0u64] * v[0u64] + v[1u64] * v[1u64])
+    if len > 1.0e-5f32 {
+        [v[0u64] / len, v[1u64] / len]
+    } else {
+        [0.0f32, 1.0f32]
+    }
+}
+
+/// Pack XZ displacement between previous and current position for continuous swept contacts.
+@deterministic
+pub fn step_contact(
+    prev: Option<[f32; 2]>,
+    curr: [f32; 2],
+    radius: f32,
+    strength: f32,
+    heading: [f32; 2],
+    tick: u32,
+    max_step_m: f32,
+) -> BendContact {
+    let from = match prev {
+        .Some(old) => {
+            let dx = curr[0u64] - old[0u64]
+            let dz = curr[1u64] - old[1u64]
+            if std.f32.sqrt(dx * dx + dz * dz) <= max_step_m { old } else { curr }
+        }
+        .None => curr
+    }
+    BendContact {
+        from
+        to: curr
+        radius
+        strength
+        heading: safe_dir_xz(heading)
+        born_tick: tick
+    }
+}
+
+/// Rotated horizontal building clearing rectangle excluding grass/groundcover underneath
+/// placed structures (`0a24f097d`, `b96f5bcfb`, matching `crates/art/src/clearing.rs::Area`).
+@derive(Copy, Eq, Show)
+pub struct BuildingClearing {
+    pub at: pe_math.Vec3
+    pub turn: pe_math.Quat
+    pub center: pe_math.Vec2
+    pub half: pe_math.Vec2
+}
+
+/// Returns `true` when world point `p` falls inside the horizontal footprint of `clearing`.
+@deterministic
+pub fn BuildingClearing.contains(clearing: BuildingClearing, p: pe_math.Vec3) -> bool {
+    let inv_q = clearing.turn.normalize().conjugate()
+    let local = inv_q.mul_vec3(p.sub(clearing.at))
+    std.f32.abs(local.x - clearing.center.x) <= clearing.half.x
+        && std.f32.abs(local.z - clearing.center.y) <= clearing.half.y
+}
+
+/// Filters scattered `GpuFoliageInstance` grass/groundcover outside every building clearing
+/// (`0a24f097d`, `b96f5bcfb`), returning how many instances were mowed away.
+@deterministic
+pub fn exclude_groundcover_in_clearings(
+    mut instances: Vec<GpuFoliageInstance>,
+    clearings: [BuildingClearing],
+) -> u64 {
+    if clearings.len() == 0u64 || instances.is_empty() {
+        return 0u64
+    }
+    let kept = Vec.with_capacity<GpuFoliageInstance>(instances.len())
+    let removed: u64 = 0u64
+    for i in 0u64..instances.len() {
+        let inst = instances[i]
+        let pos_h = std.simd.f32x4.to_array(inst.pos_height)
+        let p = pe_math.Vec3.new(pos_h[0u64], pos_h[1u64], pos_h[2u64])
+        let inside = for ci in 0u64..clearings.len() {
+            if clearings[ci].contains(p) { break true }
+        } else { false }
+        if inside {
+            removed += 1u64
+        } else {
+            kept.push(inst)
+        }
+    }
+    instances = move kept
+    removed
+}

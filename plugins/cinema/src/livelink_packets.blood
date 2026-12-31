@@ -1,0 +1,429 @@
+/// Encodes and decodes live link packets.
+namespace pe_cinema
+
+// ============================================================================
+// 4. Bounds-Checked Lossless Binary Packet Codec (`LLK1`)
+// ============================================================================
+
+/// Wire-level decoded LiveLink packet (`LLK1`) with optional static metadata.
+pub struct LiveLinkPacket {
+    pub subject_name: str
+    pub frame: LiveLinkFrame
+    pub skeleton_meta: Option<LiveLinkSkeletonMeta>
+    pub blendshape_names: Option<Vec<str>>
+}
+
+@deterministic
+priv fn ll_put_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+@deterministic
+priv fn ll_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@deterministic
+priv fn ll_put_i32(mut out: Vec<u8>, v: i32) {
+    ll_put_u32(mut out, v.to_u32())
+}
+
+@deterministic
+priv fn ll_put_u64(mut out: Vec<u8>, v: u64) {
+    for k in 0u64..8u64 { out.push(((v >> (k * 8u64)) & 0xffu64).to_u8()) }
+}
+
+@deterministic
+priv fn ll_put_f64(mut out: Vec<u8>, v: f64) {
+    ll_put_u64(mut out, std.f64.to_bits(v))
+}
+
+@deterministic
+priv fn ll_put_dvec3(mut out: Vec<u8>, v: pe_math.DVec3) {
+    ll_put_f64(mut out, v.x); ll_put_f64(mut out, v.y); ll_put_f64(mut out, v.z)
+}
+
+@deterministic
+priv fn ll_put_dquat(mut out: Vec<u8>, q: pe_math.DQuat) {
+    ll_put_f64(mut out, q.x); ll_put_f64(mut out, q.y); ll_put_f64(mut out, q.z); ll_put_f64(mut out, q.w)
+}
+
+@deterministic
+priv fn ll_put_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    ll_put_u32(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+@deterministic
+priv fn ll_get_u8(bs: [u8], mut off: u64) -> u8 fails { CinemaError } {
+    if off >= bs.len() { fail cin_err("LLK1 truncated u8") }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+@deterministic
+priv fn ll_get_u16(bs: [u8], mut off: u64) -> u16 fails { CinemaError } {
+    if off + 2u64 > bs.len() { fail cin_err("LLK1 truncated u16") }
+    let v = bs[off].to_u16() | (bs[off + 1u64].to_u16() << 8u16)
+    off += 2u64
+    v
+}
+
+@deterministic
+priv fn ll_get_u32(bs: [u8], mut off: u64) -> u32 fails { CinemaError } {
+    if off + 4u64 > bs.len() { fail cin_err("LLK1 truncated u32") }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+@deterministic
+priv fn ll_get_i32(bs: [u8], mut off: u64) -> i32 fails { CinemaError } {
+    ll_get_u32(bs, mut off)?.to_i32()
+}
+
+@deterministic
+priv fn ll_get_u64(bs: [u8], mut off: u64) -> u64 fails { CinemaError } {
+    let lo = ll_get_u32(bs, mut off)?.to_u64()
+    let hi = ll_get_u32(bs, mut off)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+@deterministic
+priv fn ll_get_finite_f64(bs: [u8], mut off: u64) -> f64 fails { CinemaError } {
+    let v = std.f64.from_bits(ll_get_u64(bs, mut off)?)
+    if !std.f64.is_finite(v) { fail cin_err("LLK1 non-finite f64 rejected") }
+    v
+}
+
+@deterministic
+priv fn ll_get_dvec3(bs: [u8], mut off: u64) -> pe_math.DVec3 fails { CinemaError } {
+    let x = ll_get_finite_f64(bs, mut off)?
+    let y = ll_get_finite_f64(bs, mut off)?
+    let z = ll_get_finite_f64(bs, mut off)?
+    pe_math.DVec3 { x, y, z }
+}
+
+@deterministic
+priv fn ll_get_dquat(bs: [u8], mut off: u64) -> pe_math.DQuat fails { CinemaError } {
+    let x = ll_get_finite_f64(bs, mut off)?
+    let y = ll_get_finite_f64(bs, mut off)?
+    let z = ll_get_finite_f64(bs, mut off)?
+    let w = ll_get_finite_f64(bs, mut off)?
+    let q = pe_math.DQuat { x, y, z, w }
+    let l2 = q.dot(q)
+    if !std.f64.is_finite(l2) || l2 < 1e-24 { fail cin_err("LLK1 degenerate zero quaternion") }
+    let inv = 1.0 / std.f64.sqrt(l2)
+    pe_math.DQuat { x: x * inv, y: y * inv, z: z * inv, w: w * inv }
+}
+
+@deterministic
+priv fn ll_get_str(bs: [u8], mut off: u64, max_len: u64) -> str fails { CinemaError } {
+    let len = ll_get_u32(bs, mut off)?.to_u64()
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    if len > max_len || len > rem {
+        fail cin_err("LLK1 string length exceeds cap or remaining bytes")
+    }
+    let s = std.text.from_utf8_lossy(bs[off..(off + len)])
+    off += len
+    s
+}
+
+/// Validates a decoded `u32` count against BOTH a hard cap and `remaining / min_item_bytes`
+/// BEFORE `Vec.with_capacity(...)`, eliminating OOM DoS on crafted `LLK1` payloads.
+@deterministic
+priv fn ll_checked_count(
+    bs: [u8],
+    mut off: u64,
+    min_item_bytes: u64,
+    max_count: u64,
+    label: str,
+) -> u64 fails { CinemaError } {
+    let count = ll_get_u32(bs, mut off)?.to_u64()
+    if count > max_count {
+        fail cin_err("LLK1 count exceeds cap: ${label}")
+    }
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    let min_b = if min_item_bytes > 0u64 { min_item_bytes } else { 1u64 }
+    if count > rem / min_b {
+        fail cin_err("LLK1 count exceeds remaining payload bytes: ${label}")
+    }
+    count
+}
+
+/// Encodes a `LiveLinkPacket` into the canonical lossless `LLK1` binary wire format.
+@deterministic
+pub fn encode_livelink_packet(pkt: LiveLinkPacket) -> Vec<u8> fails { CinemaError } {
+    if pkt.subject_name.is_empty() { fail cin_err("LLK1 subject_name cannot be empty") }
+    let sb: [u8] = pkt.subject_name
+    if sb.len() > LLK1_MAX_SUBJECT_NAME { fail cin_err("LLK1 subject_name exceeds 1024 bytes") }
+    if !pkt.frame.timecode.is_valid() { fail cin_err("LLK1 invalid SMPTE timecode") }
+    if !std.f64.is_finite(pkt.frame.subframe) || pkt.frame.subframe < 0.0 || pkt.frame.subframe >= 1.0 {
+        fail cin_err("LLK1 subframe must be finite in [0, 1)")
+    }
+    if !std.f64.is_finite(pkt.frame.timestamp_sec) { fail cin_err("LLK1 non-finite timestamp_sec") }
+
+    let out = Vec.with_capacity<u8>(160u64)
+    for i in 0u64..4u64 { out.push(LLK1_MAGIC[i]) }
+    out.push(LLK1_VERSION)
+    out.push(pkt.frame.payload.role_kind().to_u8())
+
+    let has_meta = match pkt.frame.payload {
+        .Animation { data: _ } => pkt.skeleton_meta is .Some(_)
+        .BlendShape { data: _ } => pkt.blendshape_names is .Some(_)
+        _ => false
+    }
+    ll_put_u16(mut out, if has_meta { LLK1_FLAG_HAS_STATIC_META } else { 0u16 })
+    ll_put_str(mut out, pkt.subject_name)
+    out.push(pkt.frame.timecode.hours)
+    out.push(pkt.frame.timecode.minutes)
+    out.push(pkt.frame.timecode.seconds)
+    out.push(pkt.frame.timecode.frames)
+    out.push(pkt.frame.timecode.rate.to_u8())
+    ll_put_f64(mut out, pkt.frame.subframe)
+    ll_put_f64(mut out, pkt.frame.timestamp_sec)
+
+    match pkt.frame.payload {
+        .Transform { data } => {
+            if !ll_dvec3_finite(data.translation) || !dquat_is_finite(data.rotation) || !ll_dvec3_finite(data.scale) {
+                fail cin_err("LLK1 non-finite Transform payload")
+            }
+            ll_put_dvec3(mut out, data.translation)
+            ll_put_dquat(mut out, ll_quat_norm_safe(data.rotation))
+            ll_put_dvec3(mut out, data.scale)
+        }
+        .Camera { data } => {
+            if !ll_dvec3_finite(data.transform.translation) || !dquat_is_finite(data.transform.rotation) || !ll_dvec3_finite(data.transform.scale) {
+                fail cin_err("LLK1 non-finite Camera transform")
+            }
+            ll_put_dvec3(mut out, data.transform.translation)
+            ll_put_dquat(mut out, ll_quat_norm_safe(data.transform.rotation))
+            ll_put_dvec3(mut out, data.transform.scale)
+            ll_put_f64(mut out, data.fov_deg)
+            ll_put_f64(mut out, data.focal_length_mm)
+            ll_put_f64(mut out, data.aperture)
+            ll_put_f64(mut out, data.focus_distance_m)
+            ll_put_f64(mut out, data.filmback_width_mm)
+            ll_put_f64(mut out, data.filmback_height_mm)
+        }
+        .Animation { data } => {
+            if data.bones.len() > LLK1_MAX_BONES { fail cin_err("LLK1 bone count exceeds cap") }
+            ll_put_u32(mut out, data.bones.len().to_u32())
+            if pkt.skeleton_meta is .Some(meta) {
+                if meta.bone_names.len() != data.bones.len() || meta.bone_parents.len() != data.bones.len() {
+                    fail cin_err("LLK1 skeleton metadata length mismatches bone count")
+                }
+                ll_put_u32(mut out, meta.bone_names.len().to_u32())
+                for i in 0u64..meta.bone_names.len() {
+                    ll_put_str(mut out, meta.bone_names[i])
+                    ll_put_i32(mut out, meta.bone_parents[i])
+                }
+            }
+            for i in 0u64..data.bones.len() {
+                let b = data.bones[i]
+                ll_put_dvec3(mut out, b.translation)
+                ll_put_dquat(mut out, ll_quat_norm_safe(b.rotation))
+                ll_put_dvec3(mut out, b.scale)
+            }
+        }
+        .BlendShape { data } => {
+            if data.weights.len() > LLK1_MAX_BLENDSHAPES { fail cin_err("LLK1 blendshape count exceeds cap") }
+            ll_put_u32(mut out, data.weights.len().to_u32())
+            if pkt.blendshape_names is .Some(names) {
+                if names.len() != data.weights.len() {
+                    fail cin_err("LLK1 blendshape names length mismatches weight count")
+                }
+                ll_put_u32(mut out, names.len().to_u32())
+                for i in 0u64..names.len() { ll_put_str(mut out, names[i]) }
+            }
+            for i in 0u64..data.weights.len() {
+                if !std.f64.is_finite(data.weights[i]) { fail cin_err("LLK1 non-finite blendshape weight") }
+                ll_put_f64(mut out, data.weights[i])
+            }
+        }
+    }
+    out
+}
+
+/// Bounds-checked `LLK1` binary packet decoder.
+/// Validates EVERY count & string length against remaining bytes BEFORE allocating `Vec`,
+/// rejecting OOM DoS payloads, non-finite floats, invalid timecodes, and trailing garbage.
+@deterministic
+pub fn decode_livelink_packet(bytes: [u8], arrival_sec: f64) -> LiveLinkPacket fails { CinemaError } {
+    if bytes.len() < 33u64 {
+        fail cin_err("LLK1 packet shorter than minimum header")
+    }
+    for i in 0u64..4u64 {
+        if bytes[i] != LLK1_MAGIC[i] { fail cin_err("invalid LLK1 magic") }
+    }
+    let off: u64 = 4u64
+    let ver = ll_get_u8(bytes, mut off)?
+    if ver != LLK1_VERSION { fail cin_err("unsupported LLK1 version") }
+    let role = LiveLinkRoleKind.from_u8(ll_get_u8(bytes, mut off)?)?
+    let flags = ll_get_u16(bytes, mut off)?
+    if (flags & (~LLK1_FLAG_HAS_STATIC_META)) != 0u16 {
+        fail cin_err("unsupported LLK1 flag bits")
+    }
+    let has_meta = (flags & LLK1_FLAG_HAS_STATIC_META) != 0u16
+    let subject_name = ll_get_str(bytes, mut off, LLK1_MAX_SUBJECT_NAME)?
+    if subject_name.is_empty() { fail cin_err("LLK1 empty subject_name") }
+
+    let tc_h = ll_get_u8(bytes, mut off)?
+    let tc_m = ll_get_u8(bytes, mut off)?
+    let tc_s = ll_get_u8(bytes, mut off)?
+    let tc_f = ll_get_u8(bytes, mut off)?
+    let rate = SmpteFrameRate.from_u8(ll_get_u8(bytes, mut off)?)?
+    let timecode = SmpteTimecode.new(tc_h, tc_m, tc_s, tc_f, rate)?
+    let subframe = ll_get_finite_f64(bytes, mut off)?
+    if subframe < 0.0 || subframe >= 1.0 { fail cin_err("LLK1 subframe out of [0, 1)") }
+    let timestamp_sec = ll_get_finite_f64(bytes, mut off)?
+    let clean_arrival = if std.f64.is_finite(arrival_sec) { arrival_sec } else { timestamp_sec }
+
+    let skel_meta: Option<LiveLinkSkeletonMeta> = .None
+    let bs_names: Option<Vec<str>> = .None
+
+    let payload = match role {
+        .TransformRole => {
+            if has_meta { fail cin_err("LLK1 TransformRole cannot carry static metadata") }
+            let translation = ll_get_dvec3(bytes, mut off)?
+            let rotation = ll_get_dquat(bytes, mut off)?
+            let scale = ll_get_dvec3(bytes, mut off)?
+            LiveLinkFramePayload.Transform { data: LiveLinkTransformData { translation, rotation, scale } }
+        }
+        .CameraRole => {
+            if has_meta { fail cin_err("LLK1 CameraRole cannot carry static metadata") }
+            let translation = ll_get_dvec3(bytes, mut off)?
+            let rotation = ll_get_dquat(bytes, mut off)?
+            let scale = ll_get_dvec3(bytes, mut off)?
+            let fov_deg = ll_get_finite_f64(bytes, mut off)?
+            let focal_length_mm = ll_get_finite_f64(bytes, mut off)?
+            let aperture = ll_get_finite_f64(bytes, mut off)?
+            let focus_distance_m = ll_get_finite_f64(bytes, mut off)?
+            let filmback_width_mm = ll_get_finite_f64(bytes, mut off)?
+            let filmback_height_mm = ll_get_finite_f64(bytes, mut off)?
+            if fov_deg <= 0.0 || fov_deg >= 180.0 || focal_length_mm <= 0.0 || aperture <= 0.0 || focus_distance_m <= 0.0 || filmback_width_mm <= 0.0 || filmback_height_mm <= 0.0 {
+                fail cin_err("LLK1 CameraRole optics out of physical positive bounds")
+            }
+            LiveLinkFramePayload.Camera {
+                data: LiveLinkCameraData {
+                    transform: LiveLinkTransformData { translation, rotation, scale }
+                    fov_deg
+                    focal_length_mm
+                    aperture
+                    focus_distance_m
+                    filmback_width_mm
+                    filmback_height_mm
+                }
+            }
+        }
+        .AnimationRole => {
+            // Each bone transform requires 80 B (3+4+3 f64); if has_meta add 8 B/bone min.
+            let min_per_bone = if has_meta { 88u64 } else { 80u64 }
+            let bone_count = ll_checked_count(bytes, mut off, min_per_bone, LLK1_MAX_BONES, "bone_count")?
+            if has_meta {
+                let meta_count = ll_checked_count(bytes, mut off, 8u64, LLK1_MAX_BONES, "meta_count")?
+                if meta_count != bone_count {
+                    fail cin_err("LLK1 skeleton meta_count mismatches bone_count")
+                }
+                let names = Vec.with_capacity<str>(meta_count)
+                let parents = Vec.with_capacity<i32>(meta_count)
+                for bi in 0u64..meta_count {
+                    let bn = ll_get_str(bytes, mut off, LLK1_MAX_ITEM_NAME)?
+                    let parent = ll_get_i32(bytes, mut off)?
+                    if parent < -1i32 || parent.to_i64() >= bone_count.to_i64() || parent.to_i64() == bi.to_i64() {
+                        fail cin_err("LLK1 invalid bone parent index")
+                    }
+                    names.push(move bn)
+                    parents.push(parent)
+                }
+                // Verify parent hierarchy is strictly acyclic (O(N) 3-color visit).
+                let visit = Vec.with_capacity<u8>(meta_count)
+                for _ in 0u64..meta_count { visit.push(0u8) }
+                for start_i in 0u64..meta_count {
+                    if visit[start_i] != 0u8 { continue }
+                    let cur: i64 = start_i.to_i64()
+                    while cur >= 0i64 {
+                        let cu = cur.to_u64()
+                        if visit[cu] == 1u8 {
+                            fail cin_err("LLK1 cyclic bone parent hierarchy")
+                        }
+                        if visit[cu] == 2u8 { break }
+                        visit[cu] = 1u8
+                        cur = parents[cu].to_i64()
+                    }
+                    let mark: i64 = start_i.to_i64()
+                    while mark >= 0i64 {
+                        let mu = mark.to_u64()
+                        if visit[mu] == 2u8 { break }
+                        visit[mu] = 2u8
+                        mark = parents[mu].to_i64()
+                    }
+                }
+                skel_meta = .Some(LiveLinkSkeletonMeta { bone_names: move names, bone_parents: move parents })
+            }
+            // Re-verify remaining bytes cover all bone transforms before allocating!
+            let rem = if off <= bytes.len() { bytes.len() - off } else { 0u64 }
+            if bone_count > rem / 80u64 {
+                fail cin_err("LLK1 truncated AnimationRole bone transforms")
+            }
+            let bones = Vec.with_capacity<AnimBoneTransform>(bone_count)
+            for _ in 0u64..bone_count {
+                let translation = ll_get_dvec3(bytes, mut off)?
+                let rotation = ll_get_dquat(bytes, mut off)?
+                let scale = ll_get_dvec3(bytes, mut off)?
+                bones.push(AnimBoneTransform { translation, rotation, scale })
+            }
+            LiveLinkFramePayload.Animation { data: LiveLinkAnimationData { bones: move bones } }
+        }
+        .BasicBlendShapeRole => {
+            let min_per_curve = if has_meta { 12u64 } else { 8u64 }
+            let weight_count = ll_checked_count(bytes, mut off, min_per_curve, LLK1_MAX_BLENDSHAPES, "weight_count")?
+            if has_meta {
+                let name_count = ll_checked_count(bytes, mut off, 4u64, LLK1_MAX_BLENDSHAPES, "name_count")?
+                if name_count != weight_count {
+                    fail cin_err("LLK1 blendshape name_count mismatches weight_count")
+                }
+                let names = Vec.with_capacity<str>(name_count)
+                for _ in 0u64..name_count {
+                    names.push(ll_get_str(bytes, mut off, LLK1_MAX_ITEM_NAME)?)
+                }
+                bs_names = .Some(move names)
+            }
+            let rem = if off <= bytes.len() { bytes.len() - off } else { 0u64 }
+            if weight_count > rem / 8u64 {
+                fail cin_err("LLK1 truncated BasicBlendShapeRole weights")
+            }
+            let weights = Vec.with_capacity<f64>(weight_count)
+            for _ in 0u64..weight_count {
+                weights.push(ll_get_finite_f64(bytes, mut off)?)
+            }
+            LiveLinkFramePayload.BlendShape { data: LiveLinkBlendShapeData { weights: move weights } }
+        }
+    }
+
+    if off != bytes.len() {
+        fail cin_err("LLK1 unexpected trailing bytes")
+    }
+
+    LiveLinkPacket {
+        subject_name: move subject_name
+        frame: LiveLinkFrame {
+            timecode
+            subframe
+            timestamp_sec
+            arrival_sec: clean_arrival
+            payload: move payload
+        }
+        skeleton_meta: move skel_meta
+        blendshape_names: move bs_names
+    }
+}

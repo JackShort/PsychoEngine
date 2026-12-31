@@ -1,0 +1,695 @@
+/// Arguments of the network commands, and the commands of the online services.
+namespace pe_network
+
+// ============================================================================
+// 1. JSON Extraction Helpers & Project Record Paths
+// ============================================================================
+
+priv fn parse_args_obj(args_json: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    let val = std.json.Value.parse(args_json) catch {
+        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed command args JSON" }
+    }
+    if !(val is .Object { .. }) {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "command args must be a JSON object" }
+    }
+    val
+}
+
+priv fn arg_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    json_str_field(v, key)
+}
+
+priv fn arg_req_str(v: std.json.Value, key: str) -> str fails { pe_plugin.PluginError } {
+    match json_str_field(v, key) {
+        .Some(s) => s
+        .None => fail pe_plugin.refused("missing_field", "missing required string field `${key}`", "{\"field\":${json_str_lit(key)}}")
+    }
+}
+
+priv fn arg_opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Number { value } {
+                        return (try parse_u64_decimal(value.text)).ok()
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn arg_opt_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Number { value } {
+                        return (try std.num.parse_i64(value.text)).ok()
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn arg_opt_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Number { value } {
+                        return (try std.num.parse_f64(value.text)).ok()
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn arg_opt_bool(v: std.json.Value, key: str) -> Option<bool> {
+    json_bool_field(v, key)
+}
+
+priv fn arg_opt_val(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn net_err_to_plugin(e: NetworkError) -> pe_plugin.PluginError {
+    pe_plugin.refused(e.code, e.message, "{}")
+}
+
+priv fn room_record_path(net_id: str) -> str {
+    "documents/network-room-${net_id}.json"
+}
+
+priv fn service_record_path(space: str) -> str {
+    "documents/network-services-${space}.json"
+}
+
+priv fn online_record_path(space: str) -> str {
+    "documents/network-online-${space}.json"
+}
+
+priv fn export_record_path(slug: str) -> str {
+    "documents/network-export-${slug}.json"
+}
+
+// ============================================================================
+// 1b. Opt-In Wave W16-1 Online Subsystem Config, Persistence & Author Dispatch
+// ============================================================================
+
+/// Builds an `OnlineSubsystemState` from an opt-in JSON configuration object
+/// (shared by `NetworkSimPlugin.init` and `network.enqueue/flush` `"online.init"`).
+pub fn online_state_from_config_json(
+    cfg: std.json.Value,
+    default_seed: u32,
+) -> OnlineSubsystemState fails { NetworkError } {
+    let seed = arg_opt_u64(cfg, "seed").unwrap_or(default_seed.to_u64()).to_u32()
+    let issuer = arg_opt_str(cfg, "issuer").unwrap_or("https://auth.psychoengine.local")
+    let audience = arg_opt_str(cfg, "audience").unwrap_or("pe-game")
+    let secret = arg_opt_str(cfg, "signingSecret").unwrap_or("pe-online-default-signing-secret-v1")
+    let team_count = arg_opt_u64(cfg, "teamCount").unwrap_or(2u64).to_u32()
+    let team_size = arg_opt_u64(cfg, "teamSize").unwrap_or(1u64).to_u32()
+    let mm_cfg = MatchmakingConfig.default(team_count, team_size)
+    if arg_opt_f64(cfg, "baseSkillWindow") is .Some(v) { mm_cfg.base_skill_window = v }
+    if arg_opt_f64(cfg, "skillExpandPerSec") is .Some(v) { mm_cfg.skill_expand_per_sec = v }
+    if arg_opt_f64(cfg, "maxSkillWindow") is .Some(v) { mm_cfg.max_skill_window = v }
+    if arg_opt_u64(cfg, "baseMaxPingMs") is .Some(v) { mm_cfg.base_max_ping_ms = v.to_u32() }
+    if arg_opt_u64(cfg, "pingExpandPerSecMs") is .Some(v) { mm_cfg.ping_expand_per_sec_ms = v.to_u32() }
+    if arg_opt_u64(cfg, "maxPingMs") is .Some(v) { mm_cfg.max_ping_ms = v.to_u32() }
+    if arg_opt_f64(cfg, "partySkillBonus") is .Some(v) { mm_cfg.party_skill_bonus = v }
+    let st = OnlineSubsystemState.new(seed, issuer, audience, secret, mm_cfg)?
+    if arg_opt_f64(cfg, "maxSpeedMps") is .Some(v) && std.f64.is_finite(v) && v > 0.0 {
+        st.anti_cheat.config.max_speed_mps = v
+    }
+    if arg_opt_f64(cfg, "teleportThresholdM") is .Some(v) && std.f64.is_finite(v) && v > 0.0 {
+        st.anti_cheat.config.teleport_threshold_m = v
+    }
+    if arg_opt_i64(cfg, "maxResourceGain") is .Some(v) && v > 0i64 {
+        st.anti_cheat.config.max_resource_gain_per_event = v
+    }
+    st
+}
+
+priv fn is_valid_online_op_kind(kind: str) -> bool {
+    kind == "online.init"
+        || kind == "online.identity.register"
+        || kind == "online.identity.link"
+        || kind == "online.jwt.mint"
+        || kind == "online.jwt.verify"
+        || kind == "online.matchmaking.enqueue"
+        || kind == "online.matchmaking.tick"
+        || kind == "online.matchmaking.glicko2"
+        || kind == "online.social.invite"
+        || kind == "online.social.accept"
+        || kind == "online.social.block"
+        || kind == "online.social.unblock"
+        || kind == "online.social.presence"
+        || kind == "online.cloud_save.sync"
+        || kind == "online.anticheat.kinematic"
+        || kind == "online.anticheat.economy"
+        || kind == "online.entitlements.grant"
+        || kind == "online.entitlements.consume"
+        || kind == "online.entitlements.revoke"
+}
+
+priv fn load_online_slot_record(
+    mut ctx: pe_plugin.AuthorCtx,
+    space: str,
+) -> OnlineSubsystemSlot fails { pe_plugin.PluginError } {
+    let raw_opt = ctx.record(online_record_path(space))?
+    let .Some(raw) = raw_opt else { return OnlineSubsystemSlot.dormant() }
+    let val = parse_args_obj(raw)?
+    let .Some(b64) = arg_opt_str(val, "snapshot") else { return OnlineSubsystemSlot.dormant() }
+    if b64.is_empty() { return OnlineSubsystemSlot.dormant() }
+    let wire = pe_codec.base64_decode(b64) catch {
+        _ => fail pe_plugin.refused("corrupt_online_snapshot", "invalid base64 in online subsystem record", "{}")
+    }
+    let pos: u64 = 0u64
+    let slot = OnlineSubsystemSlot.decode_trailer(wire.view_of(), mut pos) catch {
+        e => fail net_err_to_plugin(e)
+    }
+    if pos != wire.len() {
+        fail pe_plugin.refused("corrupt_online_snapshot", "trailing bytes in online subsystem record", "{}")
+    }
+    slot
+}
+
+priv fn save_online_slot_record(
+    mut ctx: pe_plugin.AuthorCtx,
+    space: str,
+    slot: OnlineSubsystemSlot,
+) {
+    if slot.is_dormant() { return }
+    let wire = Vec.with_capacity<u8>(256u64)
+    slot.encode_trailer(mut wire)
+    let b64 = pe_codec.base64_encode(wire.view_of())
+    let doc = "{\"format\":\"W16O\",\"version\":1,\"snapshot\":${json_str_lit(b64)}}"
+    ctx.write(online_record_path(space), doc)
+}
+
+priv fn parse_presence_status_str(s: str) -> PresenceStatus fails { pe_plugin.PluginError } {
+    if s == "offline" { return .Offline }
+    if s == "online" { return .Online }
+    if s == "away" { return .Away }
+    if s == "in_lobby" { return .InLobby }
+    if s == "in_match" { return .InMatch }
+    fail pe_plugin.refused("invalid_presence", "unknown presence status `${s}`", "{}")
+}
+
+priv fn parse_conflict_policy_str(s: str) -> ConflictPolicy fails { pe_plugin.PluginError } {
+    if s == "keepLocal" || s == "keep_local" { return .KeepLocal }
+    if s == "keepRemote" || s == "keep_remote" { return .KeepRemote }
+    if s == "keepNewest" || s == "keep_newest" { return .KeepNewest }
+    if s == "keepHigherProgress" || s == "keep_higher_progress" { return .KeepHigherProgress }
+    fail pe_plugin.refused("invalid_policy", "unknown cloud save conflict policy `${s}`", "{}")
+}
+
+priv fn conflict_kind_str(k: ConflictKind) -> str {
+    match k { .Clean => "clean", .FastForward => "fast_forward", .Conflict => "conflict" }
+}
+
+priv fn conflict_policy_str(p: ConflictPolicy) -> str {
+    match p {
+        .KeepLocal => "keepLocal"
+        .KeepRemote => "keepRemote"
+        .KeepNewest => "keepNewest"
+        .KeepHigherProgress => "keepHigherProgress"
+        .CustomMerge => "customMerge"
+    }
+}
+
+priv fn ac_flag_kind_str(k: AntiCheatFlagKind) -> str {
+    match k {
+        .SpeedHack => "speed_hack"
+        .Teleport => "teleport"
+        .FireRateAnomaly => "fire_rate_anomaly"
+        .CooldownViolation => "cooldown_violation"
+        .EconomyOverflow => "economy_overflow"
+        .TimestampTamper => "timestamp_tamper"
+    }
+}
+
+priv fn ac_severity_str(s: AntiCheatSeverity) -> str {
+    match s { .Low => "low", .Medium => "medium", .High => "high", .Critical => "critical" }
+}
+
+priv fn parse_entitlement_kind_str(s: str) -> EntitlementKind fails { pe_plugin.PluginError } {
+    if s == "durable" { return .Durable }
+    if s == "consumable" { return .Consumable }
+    fail pe_plugin.refused("invalid_entitlement_kind", "entitlementKind must be durable or consumable", "{}")
+}
+
+priv fn json_str_array(items: [str]) -> str {
+    let out = Vec.new<u8>()
+    out.push(91u8)
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(44u8) }
+        append_json_escaped_str(mut out, items[i])
+    }
+    out.push(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn exec_online_query(
+    mut ctx: pe_plugin.AuthorCtx,
+    space: str,
+    qkind: str,
+    qv: Option<std.json.Value>,
+) -> str fails { pe_plugin.PluginError } {
+    let slot = load_online_slot_record(mut ctx, space)?
+    if slot.is_dormant() {
+        if qkind == "online.summary" {
+            return "{\"mounted\":false}"
+        }
+        return "null"
+    }
+    let .Some(cow) = slot.state else { return "null" }
+    let st: view OnlineSubsystemState = cow.view()
+
+    if qkind == "online.summary" {
+        return "{\"mounted\":true,\"digest\":${json_str_lit(st.canonical_digest())},\"profiles\":${st.identity.profiles.len()},\"queuedTickets\":${st.matchmaking.tickets.len()},\"friendsUsers\":${st.social.friends.len()},\"blockedUsers\":${st.social.blocks.len()},\"cloudSavePlayers\":${st.cloud_saves.player_slots.len()},\"antiCheatEvents\":${st.anti_cheat.events.len()},\"ledgerEntries\":${st.entitlements.entries.len()},\"ledgerDigest\":${json_str_lit(st.entitlements.ledger_digest)}}"
+    }
+    if qkind == "online.identity" {
+        let puid_opt: Option<str> = match qv { .Some(q) => arg_opt_str(q, "puid"), .None => .None }
+        let resolved_puid: Option<str> = match puid_opt {
+            .Some(p) => .Some(st.identity.resolve_canonical_puid(p))
+            .None => {
+                let plat_s = match qv { .Some(q) => arg_opt_str(q, "platform").unwrap_or(""), .None => "" }
+                let ext_s = match qv { .Some(q) => arg_opt_str(q, "externalId").unwrap_or(""), .None => "" }
+                if plat_s.is_empty() || ext_s.is_empty() {
+                    .None
+                } else {
+                    let plat = PlatformKind.parse(plat_s) catch { e => fail net_err_to_plugin(e) }
+                    let acc = AccountId.new(plat, ext_s) catch { e => fail net_err_to_plugin(e) }
+                    st.identity.resolve_puid(acc)
+                }
+            }
+        }
+        let .Some(puid) = resolved_puid else { return "null" }
+        let .Some(prof) = st.identity.profile_view(puid) else { return "null" }
+        let accs = Vec.with_capacity<str>(prof.linked.len())
+        for i in 0u64..prof.linked.len() { accs.push(prof.linked[i].canonical_key()) }
+        return "{\"puid\":${json_str_lit(prof.puid)},\"displayName\":${json_str_lit(prof.display_name)},\"scopes\":${json_str_lit(format_scopes(prof.scopes))},\"linked\":${json_str_array(accs.view_of())}}"
+    }
+    if qkind == "online.jwt.verify" {
+        let .Some(q) = qv else { fail pe_plugin.refused("missing_query", "online.jwt.verify requires query object", "{}") }
+        let jwt = arg_req_str(q, "jwt")?
+        let now_ms = arg_opt_u64(q, "nowMs").unwrap_or(0u64)
+        let copy_val = TokenValidator {
+            expected_issuer: st.tokens.expected_issuer.clone()
+            expected_audience: st.tokens.expected_audience.clone()
+            clock_skew_ms: st.tokens.clock_skew_ms
+            keys: pe_codec.SortedMap.new<str>()
+            revoked_before_ms: pe_codec.SortedMap.new<u64>()
+            seen_nonces: pe_codec.SortedMap.new<u64>()
+            max_nonce_cache: st.tokens.max_nonce_cache
+        }
+        for i in 0u64..st.tokens.keys.len() {
+            if st.tokens.keys.key_at(i) is .Some(k) && st.tokens.keys.val_at_view(i) is .Some(v) {
+                let _ = copy_val.keys.insert(k.to_owned(), v.to_owned())
+            }
+        }
+        for i in 0u64..st.tokens.revoked_before_ms.len() {
+            if st.tokens.revoked_before_ms.key_at(i) is .Some(k) && st.tokens.revoked_before_ms.val_at_view(i) is .Some(v) {
+                let _ = copy_val.revoked_before_ms.insert(k.to_owned(), v)
+            }
+        }
+        let claims = copy_val.verify_jwt(jwt, now_ms, false) catch { e => fail net_err_to_plugin(e) }
+        if arg_opt_str(q, "requiredScopes") is .Some(rs) {
+            let req = parse_scopes(rs) catch { e => fail net_err_to_plugin(e) }
+            claims.require_scopes(req) catch { e => fail net_err_to_plugin(e) }
+        }
+        return "{\"valid\":true,\"sub\":${json_str_lit(claims.sub)},\"platform\":${json_str_lit(claims.platform.as_str())},\"externalId\":${json_str_lit(claims.external_id)},\"scopes\":${json_str_lit(format_scopes(claims.scopes))},\"sessionGen\":${claims.session_gen}}"
+    }
+    if qkind == "online.social" {
+        let .Some(q) = qv else { return "null" }
+        let puid = arg_req_str(q, "puid")?
+        let fr = st.social.friends_of(puid)
+        let bl = st.social.blocked_by(puid)
+        let pres_j: str = match st.social.presence_view(puid) {
+            .Some(p) => "{\"status\":${json_str_lit(p.status.as_str())},\"activity\":${json_str_lit(p.activity)},\"joinable\":${p.joinable},\"friendsOnly\":${p.friends_only},\"partySize\":${p.party_size},\"partyMax\":${p.party_max}}"
+            .None => "null"
+        }
+        let join_j: str = match arg_opt_str(q, "canJoinTarget") {
+            .Some(tgt) => ",\"canJoinTarget\":${st.social.can_join_lobby(puid, tgt)}"
+            .None => ""
+        }
+        return "{\"puid\":${json_str_lit(puid)},\"friends\":${json_str_array(fr.view_of())},\"blocked\":${json_str_array(bl.view_of())},\"presence\":${pres_j}${join_j}}"
+    }
+    if qkind == "online.cloud_save" {
+        let .Some(q) = qv else { return "null" }
+        let puid = arg_req_str(q, "puid")?
+        let slot_name = arg_req_str(q, "slot")?
+        let .Some(sl) = st.cloud_saves.get_slot(puid, slot_name) else { return "null" }
+        let b64 = pe_codec.base64_encode(sl.payload.view_of())
+        let txt = std.text.from_utf8_lossy(sl.payload.view_of())
+        return "{\"puid\":${json_str_lit(puid)},\"slot\":${json_str_lit(sl.slot_name)},\"revision\":${sl.revision},\"baseRevision\":${sl.base_revision},\"contentSha256\":${json_str_lit(sl.content_sha256)},\"deviceId\":${json_str_lit(sl.device_id)},\"progressScore\":${sl.progress_score},\"payload\":${json_str_lit(txt)},\"payloadBase64\":${json_str_lit(b64)}}"
+    }
+    if qkind == "online.anticheat" {
+        let .Some(q) = qv else { return "null" }
+        let puid = arg_req_str(q, "puid")?
+        let trust = st.anti_cheat.trust_score(puid)
+        let flagged = st.anti_cheat.is_flagged(puid)
+        return "{\"puid\":${json_str_lit(puid)},\"trustScore\":${trust},\"flagged\":${flagged},\"totalEvents\":${st.anti_cheat.events.len()}}"
+    }
+    if qkind == "online.entitlements" {
+        let .Some(q) = qv else { return "null" }
+        let puid = arg_req_str(q, "puid")?
+        let item_id = arg_req_str(q, "itemId")?
+        let bal = st.entitlements.balance(puid, item_id)
+        let has_e = st.entitlements.has_entitlement(puid, item_id)
+        let chain_ok = st.entitlements.verify_chain_digest()
+        return "{\"puid\":${json_str_lit(puid)},\"itemId\":${json_str_lit(item_id)},\"balance\":${bal},\"hasEntitlement\":${has_e},\"chainValid\":${chain_ok},\"ledgerDigest\":${json_str_lit(st.entitlements.ledger_digest)}}"
+    }
+    fail pe_plugin.refused("unknown_online_query", "unsupported online query kind `${qkind}`", "{}")
+}
+
+priv fn exec_online_flush_op(
+    mut ctx: pe_plugin.AuthorCtx,
+    space: str,
+    kind: str,
+    raw_change_json: str,
+) -> (ServiceOpStatus, str) fails { pe_plugin.PluginError } {
+    let ch = parse_args_obj(raw_change_json)?
+    let slot = load_online_slot_record(mut ctx, space)?
+
+    if kind == "online.init" {
+        let st = online_state_from_config_json(ch, 1u32) catch { e => fail net_err_to_plugin(e) }
+        let dig = st.canonical_digest()
+        slot.mount(move st)
+        save_online_slot_record(mut ctx, space, slot)
+        return (.Committed, "{\"applied\":true,\"conflict\":false,\"mounted\":true,\"digest\":${json_str_lit(dig)}}")
+    }
+
+    if slot.is_dormant() {
+        fail pe_plugin.refused("online_not_initialized", "online subsystem is dormant for space `${space}`; flush `online.init` first", "{}")
+    }
+    let .Some(cow_in) = std.mem.replace(mut slot.state, Option<std.Cow<OnlineSubsystemState>>.None) else {
+        fail pe_plugin.refused("online_not_initialized", "online subsystem state missing", "{}")
+    }
+    let cow = move cow_in
+    let own = cow.edit()
+    let res_json: str = ""
+    let was_conflict: bool = false
+
+    if kind == "online.identity.register" {
+        let plat_s = arg_req_str(ch, "platform")?
+        let ext_id = arg_req_str(ch, "externalId")?
+        let display = arg_req_str(ch, "displayName")?
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let plat = PlatformKind.parse(plat_s) catch { e => fail net_err_to_plugin(e) }
+        let acc = AccountId.new(plat, ext_id) catch { e => fail net_err_to_plugin(e) }
+        let puid = own[0u64].identity.register_or_get(acc, display, now_ms) catch { e => fail net_err_to_plugin(e) }
+        res_json = "{\"applied\":true,\"conflict\":false,\"puid\":${json_str_lit(puid)},\"platform\":${json_str_lit(plat.as_str())},\"externalId\":${json_str_lit(ext_id)},\"displayName\":${json_str_lit(display)}}"
+    } else if kind == "online.identity.link" {
+        let puid = arg_req_str(ch, "puid")?
+        let plat_s = arg_req_str(ch, "platform")?
+        let ext_id = arg_req_str(ch, "externalId")?
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let plat = PlatformKind.parse(plat_s) catch { e => fail net_err_to_plugin(e) }
+        let acc = AccountId.new(plat, ext_id) catch { e => fail net_err_to_plugin(e) }
+        own[0u64].identity.link_account(puid, acc, now_ms) catch { e => fail net_err_to_plugin(e) }
+        let cnt = own[0u64].identity.linked_accounts(puid).len()
+        res_json = "{\"applied\":true,\"conflict\":false,\"puid\":${json_str_lit(puid)},\"linkedCount\":${cnt}}"
+    } else if kind == "online.jwt.mint" {
+        let puid = arg_req_str(ch, "puid")?
+        let plat_s = arg_opt_str(ch, "platform").unwrap_or("native")
+        let ext_id = arg_opt_str(ch, "externalId").unwrap_or(puid.clone())
+        let jti = arg_req_str(ch, "jti")?
+        let iat_ms = arg_opt_u64(ch, "iatMs").unwrap_or(1000u64)
+        let nbf_ms = arg_opt_u64(ch, "nbfMs").unwrap_or(iat_ms)
+        let exp_ms = arg_opt_u64(ch, "expMs").unwrap_or(iat_ms + 300_000u64)
+        let gen = arg_opt_u64(ch, "sessionGen").unwrap_or(1u64).to_u32()
+        let scopes_s = arg_opt_str(ch, "scopes").unwrap_or("play matchmaking friends cloud_save:read cloud_save:write entitlements:read")
+        let scopes = parse_scopes(scopes_s) catch { e => fail net_err_to_plugin(e) }
+        let plat = PlatformKind.parse(plat_s) catch { e => fail net_err_to_plugin(e) }
+        let kid = arg_opt_str(ch, "kid")
+        let secret = match arg_opt_str(ch, "signingSecret") {
+            .Some(s) => s
+            .None => {
+                let key_name = match kid { .Some(k) => k.clone(), .None => "default" }
+                match own[0u64].tokens.keys.get_view(key_name) {
+                    .Some(sv) => sv.to_owned()
+                    .None => fail pe_plugin.refused("unknown_kid", "signing key `${key_name}` not found", "{}")
+                }
+            }
+        }
+        let claims = SessionClaims {
+            sub: puid.clone()
+            platform: plat
+            external_id: ext_id.clone()
+            iss: own[0u64].tokens.expected_issuer.clone()
+            aud: own[0u64].tokens.expected_audience.clone()
+            iat_ms
+            nbf_ms
+            exp_ms
+            jti: jti.clone()
+            scopes
+            session_gen: gen
+        }
+        let jwt = mint_session_jwt(claims, secret, kid) catch { e => fail net_err_to_plugin(e) }
+        res_json = "{\"applied\":true,\"conflict\":false,\"jwt\":${json_str_lit(jwt)},\"puid\":${json_str_lit(puid)},\"jti\":${json_str_lit(jti)}}"
+    } else if kind == "online.jwt.verify" {
+        let jwt = arg_req_str(ch, "jwt")?
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let check_replay = arg_opt_bool(ch, "checkReplay").unwrap_or(true)
+        let claims = own[0u64].tokens.verify_jwt(jwt, now_ms, check_replay) catch { e => fail net_err_to_plugin(e) }
+        if arg_opt_str(ch, "requiredScopes") is .Some(rs) {
+            let req = parse_scopes(rs) catch { e => fail net_err_to_plugin(e) }
+            claims.require_scopes(req) catch { e => fail net_err_to_plugin(e) }
+        }
+        res_json = "{\"applied\":true,\"conflict\":false,\"valid\":true,\"sub\":${json_str_lit(claims.sub)},\"platform\":${json_str_lit(claims.platform.as_str())},\"externalId\":${json_str_lit(claims.external_id)},\"scopes\":${json_str_lit(format_scopes(claims.scopes))},\"sessionGen\":${claims.session_gen}}"
+    } else if kind == "online.matchmaking.enqueue" {
+        let ticket_id = arg_req_str(ch, "ticketId")?
+        let party_id = arg_opt_str(ch, "partyId")
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let allow_backfill = arg_opt_bool(ch, "allowBackfill").unwrap_or(false)
+        let .Some(.List { items: mem_items }) = arg_opt_val(ch, "members") else {
+            fail pe_plugin.refused("missing_members", "online.matchmaking.enqueue requires `members` array", "{}")
+        }
+        let members = Vec.with_capacity<PartyMember>(mem_items.len())
+        for mi in 0u64..mem_items.len() {
+            let mv = mem_items[mi]
+            let mpuid = arg_req_str(mv, "puid")?
+            let r_val = arg_opt_f64(mv, "rating").unwrap_or(GLICKO2_DEFAULT_RATING)
+            let rd_val = arg_opt_f64(mv, "rd").unwrap_or(GLICKO2_DEFAULT_RD)
+            let vol_val = arg_opt_f64(mv, "volatility").unwrap_or(GLICKO2_DEFAULT_VOLATILITY)
+            let gr = Glicko2Rating.new(r_val, rd_val, vol_val) catch { e => fail net_err_to_plugin(e) }
+            let pings = pe_codec.SortedMap.new<u32>()
+            if arg_opt_val(mv, "pings") is .Some(.Object { keys: pk, values: pv }) {
+                for pi in 0u64..pk.len() {
+                    if pv[pi] is .Number { value } {
+                        let ms = (std.num.parse_u64(value.text) catch { _ => 0u64 }).to_u32()
+                        let _ = pings.insert(pk[pi].clone(), ms)
+                    }
+                }
+            }
+            members.push(PartyMember.new(mpuid, gr, move pings))
+        }
+        own[0u64].matchmaking.enqueue(ticket_id, party_id, move members, now_ms, allow_backfill) catch { e => fail net_err_to_plugin(e) }
+        res_json = "{\"applied\":true,\"conflict\":false,\"ticketId\":${json_str_lit(ticket_id)},\"queuedTickets\":${own[0u64].matchmaking.tickets.len()}}"
+    } else if kind == "online.matchmaking.tick" {
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        own[0u64].sync_social_blocks_to_matchmaking()
+        let matches = own[0u64].matchmaking.step(now_ms)
+        let mb = Vec.new<u8>()
+        mb.push(91u8)
+        for i in 0u64..matches.len() {
+            if i > 0u64 { mb.push(44u8) }
+            let m = matches[i]
+            let tb = Vec.new<u8>()
+            tb.push(91u8)
+            for ti in 0u64..m.teams.len() {
+                if ti > 0u64 { tb.push(44u8) }
+                let tm = m.teams[ti]
+                let ts = "{\"teamIndex\":${tm.team_index},\"puids\":${json_str_array(tm.puids.view_of())},\"meanRating\":${tm.mean_rating},\"maxPingMs\":${tm.max_ping_ms}}"
+                let tsb: [u8] = ts
+                push_bytes(mut tb, tsb)
+            }
+            tb.push(93u8)
+            let ms_str = "{\"matchId\":${json_str_lit(m.match_id)},\"regionId\":${json_str_lit(m.region_id)},\"skillSpread\":${m.skill_spread},\"partySplits\":${m.party_splits},\"teams\":${std.text.from_utf8_lossy(tb.view_of())}}"
+            let msb: [u8] = ms_str
+            push_bytes(mut mb, msb)
+        }
+        mb.push(93u8)
+        res_json = "{\"applied\":true,\"conflict\":false,\"matchCount\":${matches.len()},\"queuedRemaining\":${own[0u64].matchmaking.tickets.len()},\"matches\":${std.text.from_utf8_lossy(mb.view_of())}}"
+    } else if kind == "online.matchmaking.glicko2" {
+        let r_val = arg_opt_f64(ch, "rating").unwrap_or(GLICKO2_DEFAULT_RATING)
+        let rd_val = arg_opt_f64(ch, "rd").unwrap_or(GLICKO2_DEFAULT_RD)
+        let vol_val = arg_opt_f64(ch, "volatility").unwrap_or(GLICKO2_DEFAULT_VOLATILITY)
+        let tau = arg_opt_f64(ch, "tau").unwrap_or(GLICKO2_DEFAULT_TAU)
+        let base_r = Glicko2Rating.new(r_val, rd_val, vol_val) catch { e => fail net_err_to_plugin(e) }
+        let .Some(.List { items: out_items }) = arg_opt_val(ch, "outcomes") else {
+            fail pe_plugin.refused("missing_outcomes", "online.matchmaking.glicko2 requires `outcomes` array", "{}")
+        }
+        let outcomes = Vec.with_capacity<Glicko2Outcome>(out_items.len())
+        for oi in 0u64..out_items.len() {
+            let ov = out_items[oi]
+            let orat = arg_opt_f64(ov, "opponentRating").unwrap_or(GLICKO2_DEFAULT_RATING)
+            let ord = arg_opt_f64(ov, "opponentRd").unwrap_or(GLICKO2_DEFAULT_RD)
+            let sc = arg_opt_f64(ov, "score").unwrap_or(0.5)
+            outcomes.push(Glicko2Outcome { opponent_rating: orat, opponent_rd: ord, score: sc })
+        }
+        let next_r = base_r.update(outcomes.view_of(), tau) catch { e => fail net_err_to_plugin(e) }
+        res_json = "{\"applied\":true,\"conflict\":false,\"rating\":${next_r.rating},\"rd\":${next_r.rd},\"volatility\":${next_r.volatility},\"matchesPlayed\":${next_r.matches_played}}"
+    } else if kind == "online.social.invite" {
+        let from_puid = arg_req_str(ch, "fromPuid")?
+        let to_puid = arg_req_str(ch, "toPuid")?
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let auto_acc = own[0u64].social.send_friend_invite(from_puid, to_puid, now_ms) catch { e => fail net_err_to_plugin(e) }
+        let friends_now = own[0u64].social.are_friends(from_puid, to_puid)
+        res_json = "{\"applied\":true,\"conflict\":false,\"autoAccepted\":${auto_acc},\"areFriends\":${friends_now}}"
+    } else if kind == "online.social.accept" {
+        let acc_puid = arg_req_str(ch, "acceptorPuid")?
+        let from_puid = arg_req_str(ch, "fromPuid")?
+        own[0u64].social.accept_friend_invite(acc_puid, from_puid) catch { e => fail net_err_to_plugin(e) }
+        res_json = "{\"applied\":true,\"conflict\":false,\"areFriends\":${own[0u64].social.are_friends(acc_puid, from_puid)}}"
+    } else if kind == "online.social.block" {
+        let blocker = arg_req_str(ch, "blocker")?
+        let target = arg_req_str(ch, "target")?
+        own[0u64].social.block_user(blocker, target) catch { e => fail net_err_to_plugin(e) }
+        own[0u64].sync_social_blocks_to_matchmaking()
+        res_json = "{\"applied\":true,\"conflict\":false,\"blocked\":true}"
+    } else if kind == "online.social.unblock" {
+        let blocker = arg_req_str(ch, "blocker")?
+        let target = arg_req_str(ch, "target")?
+        let removed = own[0u64].social.unblock_user(blocker, target)
+        own[0u64].sync_social_blocks_to_matchmaking()
+        res_json = "{\"applied\":true,\"conflict\":false,\"unblocked\":${removed}}"
+    } else if kind == "online.social.presence" {
+        let puid = arg_req_str(ch, "puid")?
+        let status = parse_presence_status_str(arg_opt_str(ch, "status").unwrap_or("online"))?
+        let activity = arg_opt_str(ch, "activity").unwrap_or("")
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let pr = RichPresence.new(puid, status, activity, now_ms)
+        pr.lobby_id = arg_opt_str(ch, "lobbyId")
+        pr.joinable = arg_opt_bool(ch, "joinable").unwrap_or(false)
+        pr.friends_only = arg_opt_bool(ch, "friendsOnly").unwrap_or(true)
+        pr.party_size = arg_opt_u64(ch, "partySize").unwrap_or(1u64).to_u32()
+        pr.party_max = arg_opt_u64(ch, "partyMax").unwrap_or(1u64).to_u32()
+        let joinable = pr.joinable
+        own[0u64].social.set_presence(move pr) catch { e => fail net_err_to_plugin(e) }
+        res_json = "{\"applied\":true,\"conflict\":false,\"puid\":${json_str_lit(puid)},\"status\":${json_str_lit(status.as_str())},\"joinable\":${joinable}}"
+    } else if kind == "online.cloud_save.sync" {
+        let puid = arg_req_str(ch, "puid")?
+        let slot_name = arg_req_str(ch, "slot")?
+        let revision = arg_opt_u64(ch, "revision").unwrap_or(1u64)
+        let base_revision = arg_opt_u64(ch, "baseRevision").unwrap_or(0u64)
+        let base_sha = arg_opt_str(ch, "baseContentSha256")
+        let device_id = arg_opt_str(ch, "deviceId").unwrap_or("device-1")
+        let ts_ms = arg_opt_u64(ch, "timestampMs").unwrap_or(1000u64)
+        let progress = arg_opt_u64(ch, "progressScore").unwrap_or(0u64)
+        let policy = parse_conflict_policy_str(arg_opt_str(ch, "policy").unwrap_or("keepHigherProgress"))?
+        let payload_bytes: Vec<u8> = match arg_opt_str(ch, "payloadBase64") {
+            .Some(b64) => pe_codec.base64_decode(b64) catch {
+                _ => fail pe_plugin.refused("invalid_payload", "invalid base64 in payloadBase64", "{}")
+            }
+            .None => {
+                let raw_s = arg_opt_str(ch, "payload").unwrap_or("")
+                let sb: [u8] = raw_s
+                let out_b = Vec.with_capacity<u8>(sb.len())
+                push_bytes(mut out_b, sb)
+                move out_b
+            }
+        }
+        let local_slot = CloudSaveSlot.new(
+            slot_name, revision, base_revision, base_sha, device_id, ts_ms, progress, move payload_bytes,
+        ) catch { e => fail net_err_to_plugin(e) }
+        let outcome = own[0u64].cloud_saves.sync_slot(
+            puid, local_slot, policy, ts_ms,
+            |_l: view CloudSaveSlot, _r: view CloudSaveSlot| -> Vec<u8> { Vec.new<u8>() },
+        ) catch { e => fail net_err_to_plugin(e) }
+        was_conflict = outcome.kind == .Conflict
+        let pol_j: str = match outcome.policy_applied {
+            .Some(p) => json_str_lit(conflict_policy_str(p))
+            .None => "null"
+        }
+        let res_txt = std.text.from_utf8_lossy(outcome.resolved.payload.view_of())
+        let res_b64 = pe_codec.base64_encode(outcome.resolved.payload.view_of())
+        res_json = "{\"applied\":true,\"conflict\":${was_conflict},\"syncKind\":${json_str_lit(conflict_kind_str(outcome.kind))},\"policyApplied\":${pol_j},\"revision\":${outcome.resolved.revision},\"baseRevision\":${outcome.resolved.base_revision},\"contentSha256\":${json_str_lit(outcome.resolved.content_sha256)},\"progressScore\":${outcome.resolved.progress_score},\"payload\":${json_str_lit(res_txt)},\"payloadBase64\":${json_str_lit(res_b64)}}"
+    } else if kind == "online.anticheat.kinematic" {
+        let puid = arg_req_str(ch, "puid")?
+        let .Some(.List { items: p_items }) = arg_opt_val(ch, "pos") else {
+            fail pe_plugin.refused("missing_pos", "online.anticheat.kinematic requires `pos: [x,y,z]`", "{}")
+        }
+        if p_items.len() != 3u64 {
+            fail pe_plugin.refused("invalid_pos", "`pos` must have 3 coordinates", "{}")
+        }
+        let pos3: [f64; 3] = [0.0, 0.0, 0.0]
+        for a in 0u64..3u64 {
+            if p_items[a] is .Number { value } {
+                pos3[a] = std.num.parse_f64(value.text) catch { _ => 0.0 }
+            }
+        }
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let rtt_ms = arg_opt_u64(ch, "rttMs").unwrap_or(40u64).to_u32()
+        let flag_opt = own[0u64].anti_cheat.validate_kinematic(puid, pos3, now_ms, rtt_ms)
+        let trust = own[0u64].anti_cheat.trust_score(puid)
+        let kick = own[0u64].anti_cheat.is_flagged(puid)
+        res_json = match flag_opt {
+            .Some(fl) => "{\"applied\":true,\"conflict\":false,\"flagged\":true,\"flagKind\":${json_str_lit(ac_flag_kind_str(fl.kind))},\"severity\":${json_str_lit(ac_severity_str(fl.severity))},\"detail\":${json_str_lit(fl.detail)},\"trustScore\":${trust},\"kickRecommended\":${kick}}"
+            .None => "{\"applied\":true,\"conflict\":false,\"flagged\":false,\"trustScore\":${trust},\"kickRecommended\":${kick}}"
+        }
+    } else if kind == "online.anticheat.economy" {
+        let puid = arg_req_str(ch, "puid")?
+        let balance = arg_opt_i64(ch, "balance").unwrap_or(0i64)
+        let delta = arg_opt_i64(ch, "delta").unwrap_or(0i64)
+        let allow_spend = arg_opt_bool(ch, "allowSpend").unwrap_or(false)
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let flag_opt = own[0u64].anti_cheat.validate_economy_delta(puid, balance, delta, allow_spend, now_ms)
+        let trust = own[0u64].anti_cheat.trust_score(puid)
+        let kick = own[0u64].anti_cheat.is_flagged(puid)
+        res_json = match flag_opt {
+            .Some(fl) => "{\"applied\":true,\"conflict\":false,\"flagged\":true,\"flagKind\":${json_str_lit(ac_flag_kind_str(fl.kind))},\"severity\":${json_str_lit(ac_severity_str(fl.severity))},\"detail\":${json_str_lit(fl.detail)},\"trustScore\":${trust},\"kickRecommended\":${kick}}"
+            .None => "{\"applied\":true,\"conflict\":false,\"flagged\":false,\"trustScore\":${trust},\"kickRecommended\":${kick}}"
+        }
+    } else if kind == "online.entitlements.grant" {
+        let tx_id = arg_req_str(ch, "txId")?
+        let puid = arg_req_str(ch, "puid")?
+        let item_id = arg_req_str(ch, "itemId")?
+        let ek = parse_entitlement_kind_str(arg_opt_str(ch, "entitlementKind").unwrap_or("consumable"))?
+        let qty = arg_opt_u64(ch, "quantity").unwrap_or(1u64)
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let rcpt = own[0u64].entitlements.grant(tx_id, puid, item_id, ek, qty, now_ms) catch { e => fail net_err_to_plugin(e) }
+        res_json = "{\"applied\":true,\"conflict\":false,\"seq\":${rcpt.seq},\"txId\":${json_str_lit(rcpt.tx_id)},\"idempotentReplay\":${rcpt.idempotent_replay},\"newQuantity\":${rcpt.new_quantity},\"ledgerDigest\":${json_str_lit(rcpt.ledger_digest)}}"
+    } else if kind == "online.entitlements.consume" {
+        let tx_id = arg_req_str(ch, "txId")?
+        let puid = arg_req_str(ch, "puid")?
+        let item_id = arg_req_str(ch, "itemId")?
+        let qty = arg_opt_u64(ch, "quantity").unwrap_or(1u64)
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let rcpt = own[0u64].entitlements.consume(tx_id, puid, item_id, qty, now_ms) catch { e => fail net_err_to_plugin(e) }
+        res_json = "{\"applied\":true,\"conflict\":false,\"seq\":${rcpt.seq},\"txId\":${json_str_lit(rcpt.tx_id)},\"idempotentReplay\":${rcpt.idempotent_replay},\"newQuantity\":${rcpt.new_quantity},\"ledgerDigest\":${json_str_lit(rcpt.ledger_digest)}}"
+    } else if kind == "online.entitlements.revoke" {
+        let tx_id = arg_req_str(ch, "txId")?
+        let puid = arg_req_str(ch, "puid")?
+        let item_id = arg_req_str(ch, "itemId")?
+        let ek = parse_entitlement_kind_str(arg_opt_str(ch, "entitlementKind").unwrap_or("durable"))?
+        let now_ms = arg_opt_u64(ch, "nowMs").unwrap_or(1000u64)
+        let rcpt = own[0u64].entitlements.revoke(tx_id, puid, item_id, ek, now_ms) catch { e => fail net_err_to_plugin(e) }
+        res_json = "{\"applied\":true,\"conflict\":false,\"seq\":${rcpt.seq},\"txId\":${json_str_lit(rcpt.tx_id)},\"idempotentReplay\":${rcpt.idempotent_replay},\"newQuantity\":${rcpt.new_quantity},\"ledgerDigest\":${json_str_lit(rcpt.ledger_digest)}}"
+    } else {
+        fail pe_plugin.refused("unknown_online_op", "unsupported online operation kind `${kind}`", "{}")
+    }
+
+    slot.state = .Some(move cow)
+    save_online_slot_record(mut ctx, space, slot)
+    (.Committed, move res_json)
+}

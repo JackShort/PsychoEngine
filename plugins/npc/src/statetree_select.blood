@@ -1,0 +1,664 @@
+/// Conditions, scores and the choice of the next state.
+namespace pe_npc
+
+// ============================================================================
+// Deterministic Evaluator, Condition & Utility Score Execution
+// ============================================================================
+
+@deterministic
+priv fn check_tag_present(
+    tree: StateTree,
+    path: ActiveStatePath,
+    eval_bb: TreeBlackboard,
+    pers_bb: TreeBlackboard,
+    actor_tags: [str],
+    want_tag: str,
+) -> bool {
+    if vec_contains_str(actor_tags, want_tag) { return true }
+    if vec_contains_str(eval_bb.tags.view_of(), want_tag) { return true }
+    if vec_contains_str(pers_bb.tags.view_of(), want_tag) { return true }
+    let plen = path.len.to_u64()
+    for i in 0u64..plen {
+        let idx = path.nodes[i].to_u64()
+        if idx < tree.nodes.len() {
+            if tree.nodes[idx].tag is .Some(st) {
+                if st == want_tag { return true }
+            }
+        }
+    }
+    false
+}
+
+@deterministic
+priv fn eval_tree_evaluators(
+    tree: StateTree,
+    inst: StateTreeInstance,
+    obs: Observation,
+    actor_tags: [str],
+    tick: u32,
+) -> TreeBlackboard {
+    let bb = TreeBlackboard.new()
+    let ticks_in_leaf = inst.path.ticks_in_leaf(tick)
+    for i in 0u64..tree.evaluators.len() {
+        let ev = tree.evaluators[i]
+        match ev.kind {
+            .SensorCopy => {
+                if ev.sensor is .Some(s) {
+                    if s.is_bool() {
+                        let b = sample_bool_sensor(obs, s, ev.category, ev.target, ev.tag)
+                        bb.set_bool(ev.output_key, b)
+                        if b {
+                            if ev.output_tag is .Some(ot) { bb.add_tag(ot) }
+                        }
+                    } else {
+                        let val = match sample_numeric_sensor(obs, s, ev.category, ev.target, ev.tag, ticks_in_leaf) {
+                            .Some(v) => v
+                            .None => 0.0
+                        }
+                        bb.set_num(ev.output_key, val)
+                        if val >= ev.threshold.to_f64() {
+                            if ev.output_tag is .Some(ot) { bb.add_tag(ot) }
+                        }
+                    }
+                }
+            }
+            .ThreatLevel => {
+                let vis_n = obs.visible.len().to_f64()
+                let prox_n = obs.proximity.len().to_f64()
+                let heard_i = match sample_numeric_sensor(obs, .MaxHeardIntensity, ev.category, ev.target, ev.tag, ticks_in_leaf) {
+                    .Some(v) => v, .None => 0.0
+                }
+                let near_d = match sample_numeric_sensor(obs, .NearestVisibleDistance, ev.category, ev.target, ev.tag, ticks_in_leaf) {
+                    .Some(d) => pe_math.f64_clamp(1.0 - d / pe_math.f64_max(ev.range[1u64].to_f64(), 1.0), 0.0, 1.0)
+                    .None => 0.0
+                }
+                let vis_term = if vis_n > 0.0 { 0.55 + 0.30 * near_d } else { 0.0 }
+                let prox_term = if prox_n > 0.0 { 0.45 } else { 0.0 }
+                let heard_term = pe_math.f64_clamp(heard_i, 0.0, 1.0) * 0.40
+                let threat = pe_math.f64_clamp(vis_term + prox_term + heard_term, 0.0, 1.0)
+                bb.set_num(ev.output_key, threat)
+                if threat >= ev.threshold.to_f64() {
+                    if ev.output_tag is .Some(ot) { bb.add_tag(ot) }
+                }
+            }
+            .FactRemap => {
+                let key = match ev.fact { .Some(k) => k, .None => "" }
+                let raw_opt: Option<f64> = if inst.blackboard.nums.get_view(key) is .Some(bn) {
+                    .Some(bn)
+                } else if obs.facts.get_view(key) is .Some(f) {
+                    let ff = match ev.field { .Some(fld) => fld, .None => FactField.Value }
+                    match ff {
+                        .Value => f.value.as_f64()
+                        .Confidence => .Some(f.confidence.to_f64())
+                        .Age => .Some((if tick >= f.tick { tick - f.tick } else { 0u32 }).to_f64())
+                        .Exists => .Some(1.0)
+                    }
+                } else { .None }
+                let mapped = match raw_opt {
+                    .Some(x) => {
+                        let lo = ev.range[0u64].to_f64()
+                        let hi = ev.range[1u64].to_f64()
+                        let span = if hi > lo { hi - lo } else { 1.0 }
+                        ev.curve.eval((x - lo) / span)
+                    }
+                    .None => 0.0
+                }
+                bb.set_num(ev.output_key, mapped)
+                if mapped >= ev.threshold.to_f64() {
+                    if ev.output_tag is .Some(ot) { bb.add_tag(ot) }
+                }
+            }
+            .TagCheck => {
+                let want = match ev.tag { .Some(t) => t, .None => "" }
+                let found = check_tag_present(tree, inst.path, bb, inst.blackboard, actor_tags, want)
+                bb.set_bool(ev.output_key, found)
+                if found {
+                    if ev.output_tag is .Some(ot) { bb.add_tag(ot) }
+                }
+            }
+            .CooldownReady => {
+                let ready = if ev.target_state_idx != STATETREE_NONE {
+                    !inst.is_state_on_cooldown(ev.target_state_idx, tick)
+                } else { true }
+                bb.set_bool(ev.output_key, ready)
+                if ready {
+                    if ev.output_tag is .Some(ot) { bb.add_tag(ot) }
+                }
+            }
+        }
+    }
+    bb
+}
+
+@deterministic
+priv fn eval_tree_condition(
+    c: TreeCondition,
+    tree: StateTree,
+    path: ActiveStatePath,
+    eval_bb: TreeBlackboard,
+    pers_bb: TreeBlackboard,
+    obs: Observation,
+    actor_tags: [str],
+    tick: u32,
+    ticks_in_state: u32,
+) -> bool {
+    let raw_pass = false
+    if c.has_tag is .Some(want_tag) {
+        let present = check_tag_present(tree, path, eval_bb, pers_bb, actor_tags, want_tag)
+        let want = match c.value { .Some(.Bool { value: w }) => w, _ => true }
+        let is_ne = match c.op { .Some(.Ne) => true, _ => false }
+        raw_pass = (present == want) != is_ne
+    } else if c.sensor is .Some(sensor) {
+        if sensor.is_bool() {
+            let actual = sample_bool_sensor(obs, sensor, c.category, c.target, c.tag)
+            let wanted = match c.value { .Some(.Bool { value: w }) => w, _ => true }
+            let is_ne = match c.op { .Some(.Ne) => true, _ => false }
+            raw_pass = (actual == wanted) != is_ne
+        } else {
+            let actual = sample_numeric_sensor(obs, sensor, c.category, c.target, c.tag, ticks_in_state)
+            let rhs = match c.value { .Some(.Num { value: n }) => n, _ => 0.0 }
+            let op = match c.op { .Some(o) => o, .None => CompareOp.Eq }
+            raw_pass = match actual { .Some(lhs) => op.eval_f64(lhs, rhs), .None => false }
+        }
+    } else if c.fact is .Some(key) {
+        // Check transient evaluator blackboard -> persistent instance blackboard -> Observation.facts
+        let in_eval = eval_bb.has_key(key)
+        let in_pers = pers_bb.has_key(key)
+        let fact_opt = obs.facts.get_view(key)
+        let any_exists = in_eval || in_pers || (fact_opt is .Some(_))
+        if c.exists is .Some(want_exists) {
+            raw_pass = any_exists == want_exists
+        } else {
+            let ff = match c.field { .Some(f) => f, .None => FactField.Value }
+            match ff {
+                .Exists => {
+                    let wanted = match c.value { .Some(.Bool { value: w }) => w, _ => true }
+                    let is_ne = match c.op { .Some(.Ne) => true, _ => false }
+                    raw_pass = (any_exists == wanted) != is_ne
+                }
+                .Confidence => {
+                    let rhs = match c.value { .Some(.Num { value: n }) => n, _ => 0.0 }
+                    let op = match c.op { .Some(o) => o, .None => CompareOp.Ge }
+                    raw_pass = match fact_opt { .Some(f) => op.eval_f64(f.confidence.to_f64(), rhs), .None => false }
+                }
+                .Age => {
+                    let rhs = match c.value { .Some(.Num { value: n }) => n, _ => 0.0 }
+                    let op = match c.op { .Some(o) => o, .None => CompareOp.Le }
+                    raw_pass = match fact_opt {
+                        .Some(f) => op.eval_f64((if tick >= f.tick { tick - f.tick } else { 0u32 }).to_f64(), rhs)
+                        .None => false
+                    }
+                }
+                .Value => {
+                    let is_ne = match c.op { .Some(.Ne) => true, _ => false }
+                    if in_eval || in_pers {
+                        let src_num: Option<f64> = match eval_bb.nums.get_view(key) {
+                            .Some(v) => .Some(v)
+                            .None => match pers_bb.nums.get_view(key) { .Some(v) => .Some(v), .None => .None }
+                        }
+                        let src_bool: Option<bool> = match eval_bb.bools.get_view(key) {
+                            .Some(v) => .Some(v)
+                            .None => match pers_bb.bools.get_view(key) { .Some(v) => .Some(v), .None => .None }
+                        }
+                        let src_str: Option<str> = match eval_bb.strs.get_view(key) {
+                            .Some(v) => .Some(v.to_owned())
+                            .None => match pers_bb.strs.get_view(key) { .Some(v) => .Some(v.to_owned()), .None => .None }
+                        }
+                        match c.value {
+                            .None => { raw_pass = match src_bool { .Some(b) => b, .None => true } }
+                            .Some(.Bool { value: w }) => {
+                                raw_pass = match src_bool { .Some(a) => (a == w) != is_ne, .None => false }
+                            }
+                            .Some(.Str { value: w }) => {
+                                raw_pass = match src_str { .Some(a) => (a == w) != is_ne, .None => false }
+                            }
+                            .Some(.Num { value: rhs }) => {
+                                let op = match c.op { .Some(o) => o, .None => CompareOp.Eq }
+                                raw_pass = match src_num { .Some(lhs) => op.eval_f64(lhs, rhs), .None => false }
+                            }
+                            .Some(.Invalid) => { raw_pass = false }
+                        }
+                    } else if fact_opt is .Some(f) {
+                        match c.value {
+                            .None => { raw_pass = match f.value.as_bool() { .Some(b) => b, .None => true } }
+                            .Some(.Bool { value: w }) => {
+                                raw_pass = match f.value.as_bool() { .Some(a) => (a == w) != is_ne, .None => false }
+                            }
+                            .Some(.Str { value: w }) => {
+                                raw_pass = match f.value.as_str() { .Some(a) => (a == w) != is_ne, .None => false }
+                            }
+                            .Some(.Num { value: rhs }) => {
+                                let op = match c.op { .Some(o) => o, .None => CompareOp.Eq }
+                                raw_pass = match f.value.as_f64() { .Some(lhs) => op.eval_f64(lhs, rhs), .None => false }
+                            }
+                            .Some(.Invalid) => { raw_pass = false }
+                        }
+                    } else {
+                        raw_pass = false
+                    }
+                }
+            }
+        }
+    }
+    if c.invert { !raw_pass } else { raw_pass }
+}
+
+@deterministic
+priv fn eval_cond_range(
+    tree: StateTree,
+    start: u32,
+    len: u16,
+    path: ActiveStatePath,
+    eval_bb: TreeBlackboard,
+    pers_bb: TreeBlackboard,
+    obs: Observation,
+    actor_tags: [str],
+    tick: u32,
+    ticks_in_state: u32,
+) -> bool {
+    let s = start.to_u64()
+    let n = len.to_u64()
+    for i in 0u64..n {
+        if !eval_tree_condition(tree.conditions[s + i], tree, path, eval_bb, pers_bb, obs, actor_tags, tick, ticks_in_state) {
+            return false
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn eval_node_utility(
+    tree: StateTree,
+    node_idx: u16,
+    is_active: bool,
+    eval_bb: TreeBlackboard,
+    pers_bb: TreeBlackboard,
+    obs: Observation,
+    tick: u32,
+    ticks_in_state: u32,
+) -> f64 {
+    let nd = tree.nodes[node_idx.to_u64()]
+    let total = nd.utility_base.to_f64()
+    let s = nd.score_start.to_u64()
+    let n = nd.score_len.to_u64()
+    for i in 0u64..n {
+        let term = tree.score_terms[s + i]
+        let raw: Option<f64> = if term.sensor is .Some(sensor) {
+            if sensor.is_bool() {
+                .Some(if sample_bool_sensor(obs, sensor, term.category, term.target, term.tag) { 1.0 } else { 0.0 })
+            } else {
+                sample_numeric_sensor(obs, sensor, term.category, term.target, term.tag, ticks_in_state)
+            }
+        } else {
+            let key = match term.fact { .Some(k) => k, .None => "" }
+            if eval_bb.nums.get_view(key) is .Some(v) { .Some(v) }
+            else if pers_bb.nums.get_view(key) is .Some(v) { .Some(v) }
+            else if eval_bb.bools.get_view(key) is .Some(b) { .Some(if b { 1.0 } else { 0.0 }) }
+            else if pers_bb.bools.get_view(key) is .Some(b) { .Some(if b { 1.0 } else { 0.0 }) }
+            else if obs.facts.get_view(key) is .Some(f) {
+                match f.value.as_f64() {
+                    .Some(v) => .Some(v)
+                    .None => match f.value.as_bool() { .Some(b) => .Some(if b { 1.0 } else { 0.0 }), .None => .None }
+                }
+            } else { .None }
+        }
+        let contrib = match raw {
+            .Some(x) => {
+                let lo = term.range[0u64].to_f64()
+                let hi = term.range[1u64].to_f64()
+                let span = if hi > lo { hi - lo } else { 1.0 }
+                term.curve.eval((x - lo) / span) * term.weight.to_f64()
+            }
+            .None => term.missing.to_f64()
+        }
+        total += contrib
+    }
+    if is_active { total += nd.utility_stay_bonus.to_f64() }
+    zero_f32(total.to_f32()).to_f64()
+}
+
+// ============================================================================
+// Zero-Recursion Iterative State Selection & Task Lifecycle Execution
+// ============================================================================
+
+/// Builds the ancestor prefix up to `target` without recursion.
+/// If `target` lives inside a linked subtree currently active on `cur_path`, preserves
+/// the active prefix through the linking `Linked` state.
+@deterministic
+priv fn build_ancestor_prefix(
+    tree: StateTree,
+    target: u16,
+    cur_path: ActiveStatePath,
+) -> ([u16; 8], u64) {
+    let rev: [u16; 8] = [STATETREE_NONE; 8]
+    let rlen: u64 = 0u64
+    let cur = target
+    while cur != STATETREE_NONE && rlen < STATETREE_MAX_DEPTH {
+        rev[rlen] = cur
+        rlen += 1u64
+        cur = tree.nodes[cur.to_u64()].parent
+    }
+    let out: [u16; 8] = [STATETREE_NONE; 8]
+    let olen: u64 = 0u64
+    // If top of `rev` is a Subtree root (not tree.root), prepend active prefix up to its Linked parent
+    if rlen > 0u64 {
+        let top = rev[rlen - 1u64]
+        if top != tree.root && (tree.nodes[top.to_u64()].kind is .Subtree) {
+            let cp_len = cur_path.len.to_u64()
+            for ci in 0u64..cp_len {
+                let cn = cur_path.nodes[ci]
+                if olen < STATETREE_MAX_DEPTH {
+                    out[olen] = cn
+                    olen += 1u64
+                }
+                if tree.nodes[cn.to_u64()].linked_root == top { break }
+            }
+        }
+    }
+    let k = rlen
+    while k > 0u64 && olen < STATETREE_MAX_DEPTH {
+        k -= 1u64
+        out[olen] = rev[k]
+        olen += 1u64
+    }
+    (out, olen)
+}
+
+/// Zero-recursion iterative path selection descending from `entry_node` into a valid active leaf path.
+/// Supports enter conditions, cooldowns, linked subtrees, ordered selection with backtracking,
+/// and utility-scored child selection.
+@deterministic
+priv fn select_state_path(
+    tree: StateTree,
+    entry_node: u16,
+    inst: StateTreeInstance,
+    eval_bb: TreeBlackboard,
+    obs: Observation,
+    actor_tags: [str],
+    tick: u32,
+) -> Option<ActiveStatePath> {
+    let (prefix, plen) = build_ancestor_prefix(tree, entry_node, inst.path)
+    if plen == 0u64 || plen > STATETREE_MAX_DEPTH { return .None }
+
+    // Verify enter conditions & cooldowns for any newly entered nodes in the prefix
+    let ticks_leaf = inst.path.ticks_in_leaf(tick)
+    for i in 0u64..plen {
+        let nid = prefix[i]
+        let already_active = i < inst.path.len.to_u64() && inst.path.nodes[i] == nid
+        if !already_active {
+            if inst.is_state_on_cooldown(nid, tick) { return .None }
+            let nd = tree.nodes[nid.to_u64()]
+            if !eval_cond_range(tree, nd.enter_cond_start, nd.enter_cond_len, inst.path, eval_bb, inst.blackboard, obs, actor_tags, tick, ticks_leaf) {
+                return .None
+            }
+        }
+    }
+
+    // Fixed-depth iterative backtracking stack (ZERO heap allocations, ZERO recursion!)
+    let path_nodes = prefix
+    let path_len = plen
+    // For each depth d >= plen - 1: stores next sibling to try if backtracking occurs.
+    let next_sib: [u16; 8] = [STATETREE_NONE; 8]
+    let started_children: [bool; 8] = [false; 8]
+
+    // Utility-ordered child lists are tiny; use a small stack only if ChildrenByUtility is encountered.
+    loop {
+        let depth = path_len - 1u64
+        let cur_id = path_nodes[depth]
+        let nd = tree.nodes[cur_id.to_u64()]
+
+        // Linked state: descend directly into linked_root
+        if nd.kind is .Linked && nd.linked_root != STATETREE_NONE {
+            if !started_children[depth] {
+                started_children[depth] = true
+                let lr = nd.linked_root
+                let can_enter = path_len < STATETREE_MAX_DEPTH
+                    && !inst.is_state_on_cooldown(lr, tick)
+                    && eval_cond_range(tree, tree.nodes[lr.to_u64()].enter_cond_start, tree.nodes[lr.to_u64()].enter_cond_len, inst.path, eval_bb, inst.blackboard, obs, actor_tags, tick, ticks_leaf)
+                if can_enter {
+                    path_nodes[path_len] = lr
+                    started_children[path_len] = false
+                    next_sib[path_len] = STATETREE_NONE
+                    path_len += 1u64
+                    continue
+                }
+            }
+            // Linked target could not enter -> backtrack
+            if path_len <= plen { return .None }
+            path_len -= 1u64
+            continue
+        }
+
+        // Leaf or TryEnter state: valid terminal selection!
+        if nd.child_count == 0u16 || (nd.selection is .TryEnter) {
+            if nd.kind is .Group {
+                if path_len <= plen { return .None }
+                path_len -= 1u64
+                continue
+            }
+            let out = ActiveStatePath.empty()
+            out.len = path_len.to_u8()
+            out.nodes = path_nodes
+            out.last_tick = tick
+            return .Some(out)
+        }
+
+        // Has children: pick next child to attempt
+        if !started_children[depth] {
+            started_children[depth] = true
+            if nd.selection is .ChildrenByUtility {
+                // Evaluate eligible children, sort deterministically by (score desc, priority desc, is_active desc, id asc)
+                let c_ids = Vec.with_capacity<u16>(nd.child_count.to_u64())
+                let c_scores = Vec.with_capacity<f64>(nd.child_count.to_u64())
+                let c_prio = Vec.with_capacity<i32>(nd.child_count.to_u64())
+                let c_act = Vec.with_capacity<bool>(nd.child_count.to_u64())
+                let ch = nd.first_child
+                while ch != STATETREE_NONE {
+                    let cnd = tree.nodes[ch.to_u64()]
+                    let active_ch = inst.path.contains(ch)
+                    if (active_ch || !inst.is_state_on_cooldown(ch, tick))
+                        && eval_cond_range(tree, cnd.enter_cond_start, cnd.enter_cond_len, inst.path, eval_bb, inst.blackboard, obs, actor_tags, tick, ticks_leaf)
+                    {
+                        c_ids.push(ch)
+                        c_scores.push(eval_node_utility(tree, ch, active_ch, eval_bb, inst.blackboard, obs, tick, ticks_leaf))
+                        c_prio.push(cnd.priority)
+                        c_act.push(active_ch)
+                    }
+                    ch = cnd.next_sibling
+                }
+                let ci: u64 = 1u64
+                while ci < c_ids.len() {
+                    let cj = ci
+                    while cj > 0u64 {
+                        let sc = total_cmp_f64(c_scores[cj], c_scores[cj - 1u64])
+                        let better = match sc {
+                            .Greater => true
+                            .Less => false
+                            .Equal => if c_prio[cj] != c_prio[cj - 1u64] {
+                                c_prio[cj] > c_prio[cj - 1u64]
+                            } else if c_act[cj] != c_act[cj - 1u64] {
+                                c_act[cj]
+                            } else {
+                                c_ids[cj] < c_ids[cj - 1u64]
+                            }
+                        }
+                        if !better { break }
+                        c_ids.swap(cj - 1u64, cj)
+                        c_scores.swap(cj - 1u64, cj)
+                        c_prio.swap(cj - 1u64, cj)
+                        c_act.swap(cj - 1u64, cj)
+                        cj -= 1u64
+                    }
+                    ci += 1u64
+                }
+                if !c_ids.is_empty() && path_len < STATETREE_MAX_DEPTH {
+                    let chosen = c_ids[0u64]
+                    path_nodes[path_len] = chosen
+                    started_children[path_len] = false
+                    next_sib[path_len] = STATETREE_NONE
+                    path_len += 1u64
+                    continue
+                }
+            } else {
+                // ChildrenInOrder: push first eligible child and remember next_sibling for backtracking
+                let ch = nd.first_child
+                let picked = STATETREE_NONE
+                while ch != STATETREE_NONE {
+                    let cnd = tree.nodes[ch.to_u64()]
+                    let active_ch = inst.path.contains(ch)
+                    if (active_ch || !inst.is_state_on_cooldown(ch, tick))
+                        && eval_cond_range(tree, cnd.enter_cond_start, cnd.enter_cond_len, inst.path, eval_bb, inst.blackboard, obs, actor_tags, tick, ticks_leaf)
+                    {
+                        picked = ch
+                        break
+                    }
+                    ch = cnd.next_sibling
+                }
+                if picked != STATETREE_NONE && path_len < STATETREE_MAX_DEPTH {
+                    next_sib[depth] = tree.nodes[picked.to_u64()].next_sibling
+                    path_nodes[path_len] = picked
+                    started_children[path_len] = false
+                    next_sib[path_len] = STATETREE_NONE
+                    path_len += 1u64
+                    continue
+                }
+            }
+        } else if next_sib[depth] != STATETREE_NONE {
+            // Backtrack continuation: try remaining siblings at `depth`
+            let ch = next_sib[depth]
+            let picked = STATETREE_NONE
+            while ch != STATETREE_NONE {
+                let cnd = tree.nodes[ch.to_u64()]
+                let active_ch = inst.path.contains(ch)
+                if (active_ch || !inst.is_state_on_cooldown(ch, tick))
+                    && eval_cond_range(tree, cnd.enter_cond_start, cnd.enter_cond_len, inst.path, eval_bb, inst.blackboard, obs, actor_tags, tick, ticks_leaf)
+                {
+                    picked = ch
+                    break
+                }
+                ch = cnd.next_sibling
+            }
+            if picked != STATETREE_NONE && path_len < STATETREE_MAX_DEPTH {
+                next_sib[depth] = tree.nodes[picked.to_u64()].next_sibling
+                path_nodes[path_len] = picked
+                started_children[path_len] = false
+                next_sib[path_len] = STATETREE_NONE
+                path_len += 1u64
+                continue
+            }
+            next_sib[depth] = STATETREE_NONE
+        }
+
+        // No eligible child succeeded: non-Group State can stay on self; Group must backtrack
+        if !(nd.kind is .Group) {
+            let out = ActiveStatePath.empty()
+            out.len = path_len.to_u8()
+            out.nodes = path_nodes
+            out.last_tick = tick
+            return .Some(out)
+        }
+        if path_len <= plen { return .None }
+        path_len -= 1u64
+    }
+}
+
+/// Runs all tasks on `node_idx` for `phase` (`Enter` / `Tick` / `Exit`), updating `inst.blackboard`
+/// and appending deterministic `TreeIntent`s into `intents`. Returns aggregate `TaskStatus`.
+@deterministic
+priv fn run_node_tasks(
+    tree: StateTree,
+    node_idx: u16,
+    phase: TaskPhase,
+    agent_id: str,
+    mut inst: StateTreeInstance,
+    eval_bb: TreeBlackboard,
+    obs: Observation,
+    actor_tags: [str],
+    tick: u32,
+    ticks_in_state: u32,
+    mut intents: Vec<TreeIntent>,
+) -> TaskStatus {
+    let nd = tree.nodes[node_idx.to_u64()]
+    let s = nd.task_start.to_u64()
+    let n = nd.task_len.to_u64()
+    if n == 0u64 { return .Running }
+    let any_completed = false
+    let any_running = false
+    for i in 0u64..n {
+        let tk = tree.tasks[s + i]
+        let active_phase = match phase {
+            .Enter => tk.on_enter
+            .Tick => tk.on_tick
+            .Exit => tk.on_exit
+        }
+        if !active_phase { continue }
+        match tk.kind {
+            .EmitIntent => {
+                intents.push(TreeIntent {
+                    agent: agent_id.clone()
+                    tick
+                    state_id: nd.id.clone()
+                    task_name: tk.name.clone()
+                    phase
+                    action: tk.action.clone()
+                    target: match tk.target { .Some(t) => .Some(t.clone()), .None => .None }
+                    priority: tk.priority
+                    payload_json: match tk.payload_json { .Some(p) => .Some(p.clone()), .None => .None }
+                })
+                any_running = true
+            }
+            .WriteBlackboard => {
+                if tk.blackboard_key is .Some(bk) {
+                    match tk.blackboard_val {
+                        .Some(.Num { value }) => inst.blackboard.set_num(bk, value)
+                        .Some(.Bool { value }) => inst.blackboard.set_bool(bk, value)
+                        .Some(.Str { value }) => inst.blackboard.set_str(bk, value)
+                        _ => {}
+                    }
+                }
+                if tk.blackboard_tag is .Some(bt) {
+                    inst.blackboard.add_tag(bt)
+                }
+            }
+            .Delay => {
+                if phase is .Tick {
+                    if ticks_in_state >= tk.duration_ticks {
+                        any_completed = true
+                    } else {
+                        any_running = true
+                    }
+                }
+            }
+            .ClaimSmartSlot => {
+                intents.push(TreeIntent {
+                    agent: agent_id.clone()
+                    tick
+                    state_id: nd.id.clone()
+                    task_name: tk.name.clone()
+                    phase
+                    action: "smartObject.claim"
+                    target: match tk.target { .Some(t) => .Some(t.clone()), .None => .None }
+                    priority: tk.priority
+                    payload_json: match tk.payload_json { .Some(p) => .Some(p.clone()), .None => .None }
+                })
+                any_running = true
+            }
+            .CheckCondition => {
+                if tk.cond_idx != STATETREE_NO_COND && tk.cond_idx.to_u64() < tree.conditions.len() {
+                    let ok = eval_tree_condition(
+                        tree.conditions[tk.cond_idx.to_u64()], tree, inst.path, eval_bb, inst.blackboard,
+                        obs, actor_tags, tick, ticks_in_state,
+                    )
+                    if ok {
+                        any_completed = true
+                    } else if tk.fail_on_false {
+                        return .Failed
+                    } else {
+                        any_running = true
+                    }
+                }
+            }
+        }
+    }
+    if any_completed && !any_running { .Succeeded } else { .Running }
+}

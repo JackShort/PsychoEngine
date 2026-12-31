@@ -1,0 +1,492 @@
+/// Cameras, lamps, entities, scenes and the game itself, with their commands and events.
+namespace world
+
+/// What a camera looks at and how wide, in degrees. Without distances it sees from 0.07 to 490 m.
+@derive(Copy, Eq, Show)
+pub struct CameraSpec {
+    pub target: [f32; 3]
+    pub fov: f32
+    pub near_meters: Option<f32>
+    pub far_meters: Option<f32>
+    pub viewmodel_fov: Option<f32> = .None
+    pub viewmodel_near_meters: Option<f32> = .None
+    pub viewmodel: Option<bool> = .None
+    /// Goes before the grade of the environment
+    pub grade: Option<Grade> = .None
+    /// Without one everything is sharp
+    pub optics: Option<CameraOptics> = .None
+    pub reference_aspect: Option<f32> = .None
+}
+
+/// The beam of a lamp: full inside `inner` degrees, dark past `outer`.
+@derive(Copy, Eq, Show)
+pub struct SpotSpec {
+    pub direction: [f32; 3]
+    pub inner: f32
+    pub outer: f32
+}
+
+/// A light that is as unsteady as a fire. Its lumens and its place stay the mean.
+@derive(Copy, Eq, Show)
+pub struct FlickerSpec {
+    /// How much brighter and darker it gets, as a share of its lumens
+    pub amount: f32
+    /// How many times a second it tends somewhere else
+    pub rate: f32
+    /// How far it strays from its place, in metres
+    pub sway: f32 = 0.0f32
+}
+
+@deterministic
+pub fn FlickerSpec.valid(f: FlickerSpec) -> bool {
+    f.amount >= 0.0f32 && f.amount <= 1.0f32 && f.rate >= 0.1f32 && f.rate <= 60.0f32 && f.sway >= 0.0f32 && f.sway <= 10.0f32
+}
+
+/// How the light of a spot is spread, from an asset with the format `profile`.
+@derive(Eq, Show)
+pub struct ProfileSpec {
+    pub asset: str
+    /// Degrees by which it is turned about the beam
+    pub roll: f32 = 0.0f32
+}
+
+/// Entity light component specification (`crates/world/src/illumination.rs::Light`, `599cf247c`).
+pub struct LightSpec {
+    pub color: str
+    pub lumens: f32
+    pub radius: f32
+    pub source: Option<LightSourceShape>
+    pub shadow: Option<LightShadowMode>
+    pub spot: Option<SpotSpec>
+    pub scattering: Option<f32>
+    pub flicker: Option<FlickerSpec> = .None
+    /// Only pictures know it. No rule of a game sees it.
+    pub profile: Option<ProfileSpec> = .None
+    /// The entity whose torch glows as this light does
+    pub emissive: Option<str> = .None
+}
+
+pub fn LightSpec.default() -> LightSpec {
+    LightSpec {
+        color: "#ffffff"
+        lumens: 100.0f32
+        radius: 6.0f32
+        source: .None
+        shadow: .None
+        spot: .None
+        scattering: .None
+    }
+}
+
+pub fn LightSpec.clone_light(l: LightSpec) -> LightSpec {
+    LightSpec {
+        color: l.color.clone()
+        lumens: l.lumens
+        radius: l.radius
+        source: l.source
+        shadow: l.shadow
+        spot: l.spot
+        scattering: l.scattering
+        flicker: l.flicker
+        profile: match l.profile { .Some(p) => .Some(ProfileSpec { asset: p.asset.clone(), roll: p.roll }), .None => .None }
+        emissive: match l.emissive { .Some(id) => .Some(id.clone()), .None => .None }
+    }
+}
+
+/// Makes an entity one that the game moves, so that it has a pose and what hangs on it follows.
+@derive(Eq)
+pub struct Driver {
+    /// What this entity alone tells the game, as JSON text. Empty without any
+    pub data: str = ""
+    /// Whether it starts out of sight
+    pub hidden: bool = false
+    /// Whether the script of the game is shown it in each tick. Without one it is unless its body stands
+    /// still.
+    pub receive: Option<bool> = .None
+}
+
+pub fn Driver.clone_driver(d: Driver) -> Driver { Driver { data: d.data.clone(), hidden: d.hidden, receive: d.receive } }
+
+pub struct Entity {
+    pub id: str
+    pub name: str
+    pub parent: Option<str>
+    pub tags: Vec<str>
+    pub transform: Transform
+    pub body: Option<Body>
+    pub soft_body: Option<SoftBodySpec> = .None
+    /// Optional Mover 2.0 character controller configuration (`components.Mover`).
+    pub mover: Option<MoverConfig> = .None
+    /// Default root-motion synchronization mode authored on `components.Mover`.
+    pub mover_sync: RootMotionSyncMode = .PhysicsDriven
+    pub driver: Option<Driver> = .None
+    pub visual: Option<VisualSpec>
+    pub light: Option<LightSpec>
+    pub camera: Option<CameraSpec>
+    pub has_prop: bool
+    /// Whether that is a torch, which a light can drive
+    pub has_torch: bool = false
+    pub has_water: bool = false
+    pub has_clearing: bool
+    pub has_render_target: bool
+    pub has_emitter: bool
+    pub emitter: Option<Emitter>
+    pub gas: Option<Gas> = .None
+    pub has_decal: bool
+    pub has_bend_volume: bool
+    pub plugin_data: pe_codec.SortedMap<str>
+    pub custom_json: pe_codec.SortedMap<str>
+}
+
+pub fn Entity.new(id: str, name: str) -> Entity {
+    Entity {
+        id: id.clone()
+        name: name.clone()
+        parent: .None
+        tags: Vec.new<str>()
+        transform: Transform.default()
+        body: .None
+        visual: .None
+        light: .None
+        camera: .None
+        has_prop: false
+        has_clearing: false
+        has_render_target: false
+        has_emitter: false
+        emitter: .None
+        has_decal: false
+        has_bend_volume: false
+        plugin_data: pe_codec.SortedMap.new<str>()
+        custom_json: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn Entity.clone_entity(e: Entity) -> Entity {
+    let tags = Vec.with_capacity<str>(e.tags.len())
+    for i in 0u64..e.tags.len() { tags.push(e.tags[i].clone()) }
+    Entity {
+        id: e.id.clone()
+        name: e.name.clone()
+        parent: match e.parent { .Some(p) => .Some(p.clone()), .None => .None }
+        tags: move tags
+        transform: e.transform
+        body: match e.body { .Some(b) => .Some(b.clone_body()), .None => .None }
+        soft_body: e.soft_body.clone()
+        mover: e.mover.clone()
+        mover_sync: e.mover_sync
+        driver: match e.driver { .Some(d) => .Some(d.clone_driver()), .None => .None }
+        visual: match e.visual { .Some(v) => .Some(v.clone_visual()), .None => .None }
+        light: match e.light { .Some(l) => .Some(l.clone_light()), .None => .None }
+        camera: e.camera
+        has_prop: e.has_prop
+        has_torch: e.has_torch
+        has_water: e.has_water
+        has_clearing: e.has_clearing
+        has_render_target: e.has_render_target
+        has_emitter: e.has_emitter
+        emitter: e.emitter.clone()
+        gas: e.gas.clone()
+        has_decal: e.has_decal
+        has_bend_volume: e.has_bend_volume
+        plugin_data: clone_str_map(e.plugin_data)
+        custom_json: clone_str_map(e.custom_json)
+    }
+}
+
+pub struct SceneData {
+    pub schema: u32
+    pub scene: str
+    pub entities: Vec<Entity>
+    pub prefabs: pe_codec.SortedMap<Prefab>
+    /// What the editor made parts of the scene from, each as JSON text
+    pub recipes: pe_codec.SortedMap<str>
+    /// The copies of prefabs by the ID of their root
+    pub instances: pe_codec.SortedMap<PrefabInstance>
+    /// Opt-in flag enabling `ArchetypeEcs` automatically on this scene.
+    pub archetype_ecs: bool = false
+}
+
+pub fn SceneData.new(name: str) -> SceneData {
+    SceneData {
+        schema: ENGINE_API
+        scene: name.clone()
+        entities: Vec.new<Entity>()
+        prefabs: pe_codec.SortedMap.new<Prefab>()
+        recipes: pe_codec.SortedMap.new<str>()
+        instances: pe_codec.SortedMap.new<PrefabInstance>()
+        archetype_ecs: false
+    }
+}
+
+pub fn SceneData.clone_scene(s: SceneData) -> SceneData {
+    let ents = Vec.with_capacity<Entity>(s.entities.len())
+    for i in 0u64..s.entities.len() { ents.push(s.entities[i].clone_entity()) }
+    let pref = pe_codec.SortedMap.new<Prefab>()
+    for i in 0u64..s.prefabs.len() {
+        if s.prefabs.val_at_view(i) is .Some(p) { let _ = pref.insert((s.prefabs.key_at(i) ?? "").to_owned(), p.clone_prefab()) }
+    }
+    let instances = pe_codec.SortedMap.new<PrefabInstance>()
+    for i in 0u64..s.instances.len() {
+        if s.instances.val_at_view(i) is .Some(n) { let _ = instances.insert((s.instances.key_at(i) ?? "").to_owned(), n.clone_instance()) }
+    }
+    SceneData {
+        schema: s.schema
+        scene: s.scene.clone()
+        entities: move ents
+        prefabs: move pref
+        recipes: s.recipes.clone_map()
+        instances: move instances
+        archetype_ecs: s.archetype_ecs
+    }
+}
+
+pub struct Game {
+    pub schema: u32
+    pub id: str
+    pub name: str
+    pub scene: str
+    pub seed: u32
+    pub tick_limit: u32
+    pub rules: str
+    /// Keep periodic in-memory checkpoints for backwards seeks. No effect on recording or simulation identity.
+    pub cache_seeks: Option<bool> = .None
+    pub environment: Environment
+    pub budgets: Option<Budgets>
+    pub terrain: Option<Terrain>
+    pub plugin_configs: pe_codec.SortedMap<str>
+    /// The kits that the game needs.
+    pub requirements: Vec<str>
+    pub description: str
+    /// Without it nothing runs, and the project is a scene to look at.
+    pub play: Option<Play>
+    /// Optional custom WGSL material & post-processing graph (`game.gpu`).
+    pub gpu: Option<ScreenGraph> = .None
+    /// Optional pre-rendered cutscene & runtime video tracks (`game.videos`).
+    pub videos: Vec<CutsceneVideoSpec> = Vec.new<CutsceneVideoSpec>()
+    /// Optional Enhanced Input mapping contexts (`game.inputContexts`).
+    pub input_contexts: Vec<InputContextSpec> = Vec.new<InputContextSpec>()
+    /// Opt-in flag enabling `ArchetypeEcs` automatically at world start (`game.archetypeEcs`).
+    pub archetype_ecs: bool = false
+}
+
+pub fn Game.default(id: str, name: str) -> Game {
+    Game {
+        schema: ENGINE_API
+        id: id.clone()
+        name: name.clone()
+        scene: "main"
+        seed: 1u32
+        tick_limit: 3600u32
+        rules: ""
+        cache_seeks: .None
+        environment: Environment.default()
+        budgets: .None
+        terrain: .None
+        plugin_configs: pe_codec.SortedMap.new<str>()
+        requirements: Vec.new<str>()
+        description: ""
+        play: .None
+        gpu: .None
+        videos: Vec.new<CutsceneVideoSpec>()
+        input_contexts: Vec.new<InputContextSpec>()
+        archetype_ecs: false
+    }
+}
+
+pub fn Game.clone_game(g: Game) -> Game {
+    let videos = Vec.with_capacity<CutsceneVideoSpec>(g.videos.len())
+    for i in 0u64..g.videos.len() { videos.push(g.videos[i].clone_spec()) }
+    let input_contexts = Vec.with_capacity<InputContextSpec>(g.input_contexts.len())
+    for i in 0u64..g.input_contexts.len() { input_contexts.push(g.input_contexts[i].clone_spec()) }
+    Game {
+        schema: g.schema
+        id: g.id.clone()
+        name: g.name.clone()
+        scene: g.scene.clone()
+        seed: g.seed
+        tick_limit: g.tick_limit
+        rules: g.rules.clone()
+        cache_seeks: g.cache_seeks
+        environment: g.environment.clone_env()
+        budgets: match g.budgets { .Some(b) => .Some(b.clone_budgets()), .None => .None }
+        terrain: match g.terrain { .Some(t) => .Some(t.clone_terrain()), .None => .None }
+        plugin_configs: clone_str_map(g.plugin_configs)
+        requirements: g.requirements.clone()
+        description: g.description.clone()
+        play: match g.play { .Some(p) => .Some(p.clone_play()), .None => .None }
+        gpu: match g.gpu { .Some(sg) => .Some(sg.clone_graph()), .None => .None }
+        videos: move videos
+        input_contexts: move input_contexts
+        archetype_ecs: g.archetype_ecs
+    }
+}
+
+/// The ground of the game: its own, or the valley.
+pub fn Game.terrain_or_default(g: Game) -> Terrain {
+    match g.terrain {
+        .Some(t) => t.clone_terrain()
+        .None => Terrain.valley()
+    }
+}
+
+/// Which row of the textures a surface has, and the `MAT_FLAG_…` of `art` that say how it is read.
+@derive(Copy, Eq, Show)
+pub struct SurfaceSlot {
+    pub slot: u32
+    pub flags: u32
+}
+
+/// A file that a project brought in: what it is and where its bytes lie.
+@derive(Eq, Show)
+pub struct Asset {
+    /// BLAKE3 of the bytes
+    pub digest: str
+    pub format: str
+    /// In the project's folder
+    pub source: str
+    pub license: str
+    pub author: str
+    pub distribute: bool
+    pub bytes: u64
+    /// How it was brought in, as JSON text. Empty without any.
+    pub settings: str
+    /// For a surface
+    pub surface: Option<SurfaceSlot>
+}
+
+pub fn Asset.clone_asset(a: Asset) -> Asset {
+    Asset {
+        digest: a.digest.clone(), format: a.format.clone(), source: a.source.clone(), license: a.license.clone(), author: a.author.clone(),
+        distribute: a.distribute, bytes: a.bytes, settings: a.settings.clone(), surface: a.surface,
+    }
+}
+
+pub struct Project {
+    pub material_schema: MaterialSchema = MaterialSchema {}
+    pub game: Game
+    pub scene: SceneData
+    pub scripts: pe_codec.SortedMap<str>
+    pub assets: pe_codec.SortedMap<Asset>
+    /// The settings of the interface as their text. Empty without one.
+    pub ui: str
+}
+
+pub fn Project.new(move game: Game, move scene: SceneData) -> Project {
+    Project {
+        game: move game
+        scene: move scene
+        scripts: pe_codec.SortedMap.new<str>()
+        assets: pe_codec.SortedMap.new<Asset>()
+        ui: ""
+    }
+}
+
+/// The limits of this project. Those of one that says nothing, or nothing that makes sense, are the
+/// usual ones: what is wrong is among the issues that `read_project` found.
+pub fn Project.budgets(p: Project) -> ResolvedBudgets {
+    if p.game.budgets is .Some(b) {
+        if b.resolve() is .Ok(out) { return out }
+    }
+    ResolvedBudgets.default()
+}
+
+pub fn Project.clone_project(p: Project) -> Project {
+    let assets = pe_codec.SortedMap.new<Asset>()
+    for i in 0u64..p.assets.len() {
+        if p.assets.val_at_view(i) is .Some(a) { let _ = assets.insert(p.assets.keys_view()[i].clone(), a.clone_asset()) }
+    }
+    Project {
+        material_schema: p.material_schema.clone()
+        game: p.game.clone_game()
+        scene: p.scene.clone_scene()
+        scripts: clone_str_map(p.scripts)
+        assets: move assets
+        ui: p.ui.clone()
+    }
+}
+
+/// The surface that a look wears, if the project has it.
+pub fn Project.surface_of(p: Project, v: VisualSpec) -> Option<SurfaceSlot> {
+    let .Some(id) = v.material else { return .None }
+    let .Some(a) = p.assets.get_view(id) else { return .None }
+    a.surface
+}
+
+/// Where an entity stands without the height of the ground below it, as for a camera.
+/// The scale of its parents doesn't move it.
+pub fn Project.position(p: Project, e: Entity) -> [f32; 3] {
+    let v = pe_math.Vec3.from_array(e.transform.translation)
+    let above = e.parent
+    // No way up is longer than the scene, unless it is a loop.
+    for _ in 0u64..p.scene.entities.len() {
+        let .Some(id) = above else { break }
+        let .Some(i) = p.find_entity(id) else { break }
+        let t = p.scene.entities[i].transform
+        let turn = pe_math.Quat.from_xyzw(t.rotation[0u64], t.rotation[1u64], t.rotation[2u64], t.rotation[3u64]).normalize()
+        v = pe_math.Vec3.from_array(t.translation).add(turn.mul_vec3(v))
+        above = p.scene.entities[i].parent
+    }
+    v.to_array()
+}
+
+pub fn Project.find_entity(p: Project, id: str) -> Option<u64> {
+    for i in 0u64..p.scene.entities.len() {
+        if p.scene.entities[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Simulation command matching `crates/world/src/sim.rs::Command`.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Input
+}
+
+pub fn Action.name(a: Action) -> str {
+    match a {
+        .Input => "input"
+    }
+}
+
+pub struct Command {
+    pub action: Action
+    pub seat: u32
+    pub input_json: str
+    pub id: str
+    pub tick: u32
+}
+
+pub fn Command.input(id: str, tick: u32, seat: u32, input_json: str) -> Command {
+    Command {
+        action: .Input
+        seat: seat
+        input_json: input_json.clone()
+        id: id.clone()
+        tick: tick
+    }
+}
+
+pub struct MatchEnd {
+    /// The seat that won
+    pub winner: Option<u32>
+    pub reason: str
+    pub tick: u32
+    pub active: Vec<u64>
+}
+
+pub struct SimEvent {
+    pub tick: u32
+    pub kind: str
+    pub detail: str
+}
+
+pub fn SimEvent.new(tick: u32, kind: str, detail: str) -> SimEvent {
+    SimEvent { tick, kind: kind.clone(), detail: detail.clone() }
+}
+
+pub struct Receipt {
+    pub tick: u32
+    pub id: str
+    pub accepted: bool
+    pub reason: str
+}

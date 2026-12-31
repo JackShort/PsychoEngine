@@ -1,0 +1,647 @@
+/// The whole description of a terrain, with its checks and presets.
+namespace pe_terrain
+
+// ---------------------------------------------------------------------------
+// Root TerrainSpec
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct TerrainSpec {
+    pub id: str
+    pub seed: u32
+    pub bounds: TerrainBounds
+    pub partition_size: f32
+    pub resolution: ResolutionSpec
+    pub materials: Vec<TerrainMaterial>
+    pub regions: Vec<SemanticRegion>
+    pub modifiers: Vec<TerrainModifier>
+    pub tags: Vec<str>
+    pub collision: bool
+}
+
+pub fn TerrainSpec.clone_spec(s: TerrainSpec) -> TerrainSpec {
+    let mats = Vec.with_capacity<TerrainMaterial>(s.materials.len())
+    for i in 0u64..s.materials.len() { mats.push(s.materials[i].clone_mat()) }
+    let regs = Vec.with_capacity<SemanticRegion>(s.regions.len())
+    for i in 0u64..s.regions.len() { regs.push(s.regions[i].clone_region()) }
+    let mods = Vec.with_capacity<TerrainModifier>(s.modifiers.len())
+    for i in 0u64..s.modifiers.len() { mods.push(s.modifiers[i].clone_mod()) }
+    let tags = Vec.with_capacity<str>(s.tags.len())
+    for i in 0u64..s.tags.len() { tags.push(s.tags[i].clone()) }
+    TerrainSpec {
+        id: s.id.clone()
+        seed: s.seed
+        bounds: s.bounds
+        partition_size: s.partition_size
+        resolution: s.resolution
+        materials: move mats
+        regions: move regs
+        modifiers: move mods
+        tags: move tags
+        collision: s.collision
+    }
+}
+
+pub fn TerrainSpec.region_index(s: TerrainSpec, id: str) -> Option<u64> {
+    for i in 0u64..s.regions.len() {
+        if s.regions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TerrainSpec.region_view(s: TerrainSpec, id: str) -> Option<view SemanticRegion> {
+    for i in 0u64..s.regions.len() {
+        if s.regions[i].id == id { return .Some(s.regions[i]) }
+    }
+    .None
+}
+
+pub fn TerrainSpec.material_index(s: TerrainSpec, id: str) -> Option<u64> {
+    for i in 0u64..s.materials.len() {
+        if s.materials[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TerrainSpec.has_volumetric_3d(s: TerrainSpec) -> bool {
+    for i in 0u64..s.modifiers.len() {
+        if s.modifiers[i].is_volumetric_3d() { return true }
+    }
+    false
+}
+
+/// Shift every world-space coordinate in `TerrainSpec` by `delta` (`[dx, dy, dz]`) for floating-origin rebasing.
+@deterministic
+pub fn TerrainSpec.shift_frame(mut s: TerrainSpec, delta: [f32; 3]) {
+    let dxz = [delta[0u64], delta[2u64]]
+    let dy = delta[1u64]
+    s.bounds = s.bounds.shift(delta)
+    for i in 0u64..s.regions.len() {
+        let sh = s.regions[i].shape.shift(dxz)
+        s.regions[i].shape = move sh
+        if s.regions[i].elevation_hint is .Some(eh) {
+            s.regions[i].elevation_hint = .Some(eh + dy)
+        }
+    }
+    for i in 0u64..s.modifiers.len() {
+        let shifted = shift_modifier(s.modifiers[i], delta)
+        s.modifiers[i] = move shifted
+    }
+}
+
+priv fn shift_modifier(tm: TerrainModifier, delta: [f32; 3]) -> TerrainModifier {
+    let dxz = [delta[0u64], delta[2u64]]
+    let dy = delta[1u64]
+    let out = tm.clone_mod()
+    match move out {
+        .Landform { m } => {
+            m.offset_y += dy
+            let next_hm = match move m.heightmap {
+                .Some(hm) => {
+                    hm.low += dy
+                    hm.high += dy
+                    Option<InlineHeightmap>.Some(move hm)
+                }
+                .None => Option<InlineHeightmap>.None
+            }
+            m.heightmap = move next_hm
+            .Landform { m: move m }
+        }
+        .Pad { m } => {
+            let next_sh = match m.shape {
+                .Some(sh) => Option<RegionShape>.Some(sh.shift(dxz))
+                .None => Option<RegionShape>.None
+            }
+            m.shape = move next_sh
+            if m.elevation is .Some(e) { m.elevation = .Some(e + dy) }
+            .Pad { m: move m }
+        }
+        .Road { m } => {
+            if m.from is .Point { pos } { m.from = .Point { pos: [pos[0u64] + dxz[0u64], pos[1u64] + dxz[1u64]] } }
+            if m.to is .Point { pos } { m.to = .Point { pos: [pos[0u64] + dxz[0u64], pos[1u64] + dxz[1u64]] } }
+            for i in 0u64..m.waypoints.len() {
+                m.waypoints[i] = [m.waypoints[i][0u64] + dxz[0u64], m.waypoints[i][1u64] + dxz[1u64]]
+            }
+            .Road { m: move m }
+        }
+        .River { m } => {
+            let next_src = match move m.source {
+                .Spline { points } => {
+                    for i in 0u64..points.len() {
+                        points[i] = [points[i][0u64] + dxz[0u64], points[i][1u64] + dxz[1u64]]
+                    }
+                    RiverSource.Spline { points: move points }
+                }
+                other => move other
+            }
+            m.source = move next_src
+            .River { m: move m }
+        }
+        .Lake { m } => {
+            let next_sh = match m.shape {
+                .Some(sh) => Option<RegionShape>.Some(sh.shift(dxz))
+                .None => Option<RegionShape>.None
+            }
+            m.shape = move next_sh
+            m.water_y += dy
+            .Lake { m: move m }
+        }
+        .Cave { m } => {
+            for i in 0u64..m.points.len() {
+                m.points[i] = [m.points[i][0u64] + delta[0u64], m.points[i][1u64] + dy, m.points[i][2u64] + delta[2u64]]
+            }
+            .Cave { m: move m }
+        }
+        .Arch { m } => {
+            m.start = [m.start[0u64] + delta[0u64], m.start[1u64] + dy, m.start[2u64] + delta[2u64]]
+            m.end = [m.end[0u64] + delta[0u64], m.end[1u64] + dy, m.end[2u64] + delta[2u64]]
+            .Arch { m: move m }
+        }
+        .Overhang { m } => {
+            for i in 0u64..m.points.len() {
+                m.points[i] = [m.points[i][0u64] + dxz[0u64], m.points[i][1u64] + dxz[1u64]]
+            }
+            m.base_y += dy
+            m.crest_y += dy
+            .Overhang { m: move m }
+        }
+        .Boolean { m } => {
+            m.center = [m.center[0u64] + delta[0u64], m.center[1u64] + dy, m.center[2u64] + delta[2u64]]
+            .Boolean { m: move m }
+        }
+        .Weights { m } => {
+            for i in 0u64..m.rules.len() {
+                if m.rules[i].min_elevation is .Some(x) { m.rules[i].min_elevation = .Some(x + dy) }
+                if m.rules[i].max_elevation is .Some(x) { m.rules[i].max_elevation = .Some(x + dy) }
+            }
+            .Weights { m: move m }
+        }
+        .Paint { m } => {
+            for i in 0u64..m.points.len() {
+                m.points[i] = [m.points[i][0u64] + dxz[0u64], m.points[i][1u64] + dxz[1u64]]
+            }
+            .Paint { m: move m }
+        }
+        other => move other
+    }
+}
+
+priv fn check_opt_region(s: TerrainSpec, reg: Option<str>, ctx: str) fails { TerrainError } {
+    if reg is .Some(r) {
+        if s.region_index(r) is .None {
+            fail terrain_err("$ctx references unknown region \"$r\"")
+        }
+    }
+}
+
+priv fn check_opt_mat(s: TerrainSpec, mat: Option<str>, ctx: str) fails { TerrainError } {
+    if mat is .Some(id) {
+        if s.material_index(id) is .None {
+            fail terrain_err("$ctx references unknown terrain material \"$id\"")
+        }
+    }
+}
+
+/// Complete deterministic validation matching `plugins/terrain/src/schema.rs::TerrainSpec::validate`.
+@deterministic
+pub fn TerrainSpec.validate(s: TerrainSpec) fails { TerrainError } {
+    if !valid_id(s.id) {
+        fail terrain_err("invalid terrain id \"${s.id}\": use letters, digits, underscores, dots or hyphens")
+    }
+    s.bounds.validate()?
+    if !std.f32.is_finite(s.partition_size) || s.partition_size < MIN_PARTITION_SIZE || s.partition_size > MAX_PARTITION_SIZE {
+        fail terrain_err("partitionSize must be within 16..=2048 metres")
+    }
+    s.resolution.validate()?
+
+    if s.materials.is_empty() || s.materials.len() > MAX_MATERIALS {
+        fail terrain_err("terrain must declare 1..=64 materials")
+    }
+    let mat_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..s.materials.len() {
+        let m = s.materials[i]
+        if !valid_id(m.id) { fail terrain_err("invalid terrain material id \"${m.id}\"") }
+        if mat_ids.contains(m.id) { fail terrain_err("duplicate terrain material id \"${m.id}\"") }
+        let _ = mat_ids.insert(m.id.clone(), true)
+        if !valid_color(m.color) { fail terrain_err("invalid hex color \"${m.color}\" on terrain material \"${m.id}\"") }
+        if !(m.roughness >= 0.0f32 && m.roughness <= 1.0f32
+            && m.metallic >= 0.0f32 && m.metallic <= 1.0f32
+            && m.height_contrast >= 0.0f32 && m.height_contrast <= 1.0f32
+            && std.f32.is_finite(m.triplanar_meters)
+            && m.triplanar_meters >= 0.1f32 && m.triplanar_meters <= 1000.0f32)
+        {
+            fail terrain_err("invalid shading parameters on terrain material \"${m.id}\"")
+        }
+    }
+
+    if s.regions.len() > MAX_REGIONS {
+        fail terrain_err("terrain may declare at most 32768 semantic regions")
+    }
+    let region_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..s.regions.len() {
+        let r = s.regions[i]
+        if !valid_id(r.id) { fail terrain_err("invalid region id \"${r.id}\"") }
+        if region_ids.contains(r.id) { fail terrain_err("duplicate region id \"${r.id}\"") }
+        let _ = region_ids.insert(r.id.clone(), true)
+        r.shape.validate()?
+        if !std.f32.is_finite(r.falloff) || r.falloff < 0.0f32 || r.falloff > 4096.0f32 {
+            fail terrain_err("region \"${r.id}\" falloff must be within 0..=4096 m")
+        }
+        if r.elevation_hint is .Some(y) {
+            if !std.f32.is_finite(y) { fail terrain_err("region \"${r.id}\" elevationHint must be finite") }
+        }
+    }
+
+    if s.modifiers.len() > MAX_MODIFIERS {
+        fail terrain_err("terrain may declare at most 65536 modifiers")
+    }
+
+    let named_anchors = region_ids.clone_map()
+    for i in 0u64..s.modifiers.len() {
+        if s.modifiers[i] is .Pad { m } {
+            if !valid_id(m.id) { fail terrain_err("invalid pad id \"${m.id}\"") }
+            let _ = named_anchors.insert(m.id.clone(), true)
+        }
+    }
+
+    for idx in 0u64..s.modifiers.len() {
+        let modifier = s.modifiers[idx]
+        let kname = modifier.kind_name()
+        let ctx = "modifier[$idx] ($kname)"
+        match modifier {
+            .Landform { m } => {
+                check_opt_region(s, m.region_id, ctx)?
+                if !(std.f32.is_finite(m.amplitude) && std.f32.is_finite(m.wavelength) && m.wavelength > 0.0f32
+                    && m.octaves <= 12u8 && std.f32.is_finite(m.lacunarity)
+                    && m.lacunarity >= 1.0f32 && m.lacunarity <= 8.0f32
+                    && std.f32.is_finite(m.gain) && m.gain >= 0.0f32 && m.gain <= 1.0f32
+                    && std.f32.is_finite(m.offset_y))
+                {
+                    fail terrain_err("$ctx has out-of-range landform noise parameters")
+                }
+                if m.primitive == .Heightmap {
+                    let .Some(hm) = m.heightmap else {
+                        fail terrain_err("$ctx with primitive \"heightmap\" requires a heightmap object")
+                    }
+                    if hm.columns < 2u32 || hm.columns > MAX_HEIGHTMAP_DIM || hm.rows < 2u32 || hm.rows > MAX_HEIGHTMAP_DIM {
+                        fail terrain_err("$ctx heightmap dimensions must be 2..=8193")
+                    }
+                    if !std.f32.is_finite(hm.low) || !std.f32.is_finite(hm.high) || hm.high < hm.low {
+                        fail terrain_err("$ctx heightmap low/high must be finite with high >= low")
+                    }
+                    let expected = hm.columns.to_u64() * hm.rows.to_u64()
+                    if hm.values.len() != expected {
+                        fail terrain_err("$ctx heightmap values length must equal columns * rows")
+                    }
+                    for j in 0u64..hm.values.len() {
+                        if !std.f32.is_finite(hm.values[j]) {
+                            fail terrain_err("$ctx heightmap values must be finite")
+                        }
+                    }
+                }
+            }
+            .Erosion { m } => {
+                check_opt_region(s, m.region_id, ctx)?
+                if m.iterations < 1u32 || m.iterations > 2048u32 {
+                    fail terrain_err("$ctx iterations must be within 1..=2048")
+                }
+                if !(m.hydraulic.rain_rate >= 0.0f32 && m.hydraulic.evaporation >= 0.0f32 && m.hydraulic.evaporation <= 1.0f32
+                    && m.hydraulic.sediment_capacity >= 0.0f32 && m.hydraulic.erosion_rate >= 0.0f32
+                    && m.hydraulic.deposition_rate >= 0.0f32 && m.hydraulic.bedrock_depth >= 0.0f32
+                    && m.hydraulic.strata_strength >= 0.0f32)
+                {
+                    fail terrain_err("$ctx hydraulic parameters must be non-negative (evaporation <= 1)")
+                }
+                if !(m.thermal.talus_angle_deg >= 5.0f32 && m.thermal.talus_angle_deg <= 85.0f32
+                    && m.thermal.rate >= 0.0f32 && m.thermal.rate <= 1.0f32
+                    && m.thermal.crumble >= 0.0f32 && m.thermal.crumble <= 1.0f32)
+                {
+                    fail terrain_err("$ctx thermal parameters out of range")
+                }
+            }
+            .Pad { m } => {
+                if !valid_id(m.id) { fail terrain_err("$ctx has invalid pad id") }
+                check_opt_region(s, m.region_id, ctx)?
+                check_opt_mat(s, m.material, ctx)?
+                if m.region_id is .None && m.shape is .None {
+                    fail terrain_err("$ctx requires either region or shape")
+                }
+                if m.shape is .Some(sh) { sh.validate()? }
+                if !(std.f32.is_finite(m.skirt_width) && m.skirt_width >= 0.0f32
+                    && m.skirt_slope_deg >= 5.0f32 && m.skirt_slope_deg <= 85.0f32)
+                {
+                    fail terrain_err("$ctx invalid skirt parameters")
+                }
+            }
+            .Road { m } => {
+                if !valid_id(m.id) { fail terrain_err("$ctx has invalid road id") }
+                check_opt_mat(s, m.material, ctx)?
+                validate_anchor(m.from, named_anchors, ctx, "from")?
+                validate_anchor(m.to, named_anchors, ctx, "to")?
+                if !(std.f32.is_finite(m.width) && m.width >= 0.5f32 && m.width <= 256.0f32
+                    && std.f32.is_finite(m.max_grade) && m.max_grade >= 0.01f32 && m.max_grade <= 1.0f32
+                    && m.bank_slope_deg >= 5.0f32 && m.bank_slope_deg <= 85.0f32
+                    && m.clearance_margin >= 0.0f32)
+                {
+                    fail terrain_err("$ctx road dimensions or grade out of range")
+                }
+            }
+            .River { m } => {
+                if !valid_id(m.id) { fail terrain_err("$ctx has invalid river id") }
+                check_opt_mat(s, m.bed_material, ctx)?
+                check_opt_mat(s, m.bank_material, ctx)?
+                if !(m.width >= 0.5f32 && m.width <= 1024.0f32
+                    && m.depth >= 0.1f32 && m.depth <= 256.0f32
+                    && m.bank_slope_deg >= 5.0f32 && m.bank_slope_deg <= 85.0f32)
+                {
+                    fail terrain_err("$ctx river dimensions out of range")
+                }
+                match m.source {
+                    .AutoFlow { min_accumulation, count } => {
+                        if !(min_accumulation >= 0.0f32 && min_accumulation <= 1.0f32 && count >= 1u8 && count <= 128u8) {
+                            fail terrain_err("$ctx autoFlow requires minAccumulation in 0..=1 and count 1..=128")
+                        }
+                    }
+                    .Spline { points } => {
+                        if points.len() < 2u64 || points.len() > MAX_POLY_POINTS {
+                            fail terrain_err("$ctx river spline requires 2..=16384 points")
+                        }
+                        for j in 0u64..points.len() {
+                            if !std.f32.is_finite(points[j][0u64]) || !std.f32.is_finite(points[j][1u64]) {
+                                fail terrain_err("$ctx river spline points must be finite")
+                            }
+                        }
+                    }
+                }
+            }
+            .Lake { m } => {
+                if !valid_id(m.id) { fail terrain_err("$ctx has invalid lake id") }
+                check_opt_region(s, m.region_id, ctx)?
+                check_opt_mat(s, m.bed_material, ctx)?
+                if m.region_id is .None && m.shape is .None {
+                    fail terrain_err("$ctx requires either region or shape")
+                }
+                if m.shape is .Some(sh) { sh.validate()? }
+                if !(std.f32.is_finite(m.water_y) && std.f32.is_finite(m.depth) && m.depth > 0.0f32
+                    && m.shore_slope_deg >= 5.0f32 && m.shore_slope_deg <= 85.0f32)
+                {
+                    fail terrain_err("$ctx lake parameters out of range")
+                }
+            }
+            .Cave { m } => {
+                if !valid_id(m.id) { fail terrain_err("$ctx has invalid cave id") }
+                check_opt_mat(s, m.wall_material, ctx)?
+                check_opt_mat(s, m.floor_material, ctx)?
+                if m.points.len() < 2u64 || m.points.len() > MAX_POLY_POINTS {
+                    fail terrain_err("$ctx cave requires 2..=16384 3D centerline points")
+                }
+                for j in 0u64..m.points.len() {
+                    if !std.f32.is_finite(m.points[j][0u64]) || !std.f32.is_finite(m.points[j][1u64]) || !std.f32.is_finite(m.points[j][2u64]) {
+                        fail terrain_err("$ctx cave points must be finite")
+                    }
+                }
+                if !std.f32.is_finite(m.radius) || m.radius < 0.5f32 || m.radius > 256.0f32 {
+                    fail terrain_err("$ctx cave radius must be within 0.5..=256 m")
+                }
+                if !m.radii.is_empty() && m.radii.len() != m.points.len() {
+                    fail terrain_err("$ctx cave radii must be empty or match points.len()")
+                }
+                for j in 0u64..m.radii.len() {
+                    if !std.f32.is_finite(m.radii[j]) || m.radii[j] < 0.5f32 || m.radii[j] > 256.0f32 {
+                        fail terrain_err("$ctx cave radii entries must be within 0.5..=256 m")
+                    }
+                }
+                if !(m.floor_flatness >= 0.0f32 && m.floor_flatness <= 1.0f32
+                    && m.roughness_amplitude >= 0.0f32 && m.roughness_wavelength > 0.0f32)
+                {
+                    fail terrain_err("$ctx cave shape parameters out of range")
+                }
+            }
+            .Arch { m } => {
+                if !valid_id(m.id) { fail terrain_err("$ctx has invalid arch id") }
+                check_opt_mat(s, m.material, ctx)?
+                if !(std.f32.is_finite(m.start[0u64]) && std.f32.is_finite(m.start[1u64]) && std.f32.is_finite(m.start[2u64])
+                    && std.f32.is_finite(m.end[0u64]) && std.f32.is_finite(m.end[1u64]) && std.f32.is_finite(m.end[2u64])
+                    && m.rise > 0.0f32 && m.thickness > 0.2f32 && m.width > 0.2f32)
+                {
+                    fail terrain_err("$ctx arch parameters out of range")
+                }
+            }
+            .Overhang { m } => {
+                if !valid_id(m.id) { fail terrain_err("$ctx has invalid overhang id") }
+                check_opt_mat(s, m.material, ctx)?
+                if m.points.len() < 2u64 || m.points.len() > MAX_POLY_POINTS {
+                    fail terrain_err("$ctx overhang requires 2..=16384 crest points")
+                }
+                let dlen2 = m.direction[0u64] * m.direction[0u64] + m.direction[1u64] * m.direction[1u64]
+                if !(m.crest_y > m.base_y && m.depth > 0.1f32 && m.lip_thickness > 0.2f32 && dlen2 > 1.0e-6f32) {
+                    fail terrain_err("$ctx overhang parameters invalid")
+                }
+            }
+            .Boolean { m } => {
+                if !valid_id(m.id) { fail terrain_err("$ctx has invalid boolean id") }
+                check_opt_mat(s, m.material, ctx)?
+                if !(std.f32.is_finite(m.center[0u64]) && std.f32.is_finite(m.center[1u64]) && std.f32.is_finite(m.center[2u64])
+                    && std.f32.is_finite(m.rotation_deg[0u64]) && std.f32.is_finite(m.rotation_deg[1u64]) && std.f32.is_finite(m.rotation_deg[2u64])
+                    && std.f32.is_finite(m.size[0u64]) && m.size[0u64] > 0.05f32
+                    && std.f32.is_finite(m.size[1u64]) && m.size[1u64] > 0.05f32
+                    && std.f32.is_finite(m.size[2u64]) && m.size[2u64] > 0.05f32
+                    && m.smooth_k >= 0.0f32)
+                {
+                    fail terrain_err("$ctx boolean parameters invalid")
+                }
+            }
+            .Noise3d { m } => {
+                check_opt_region(s, m.region_id, ctx)?
+                if !(std.f32.is_finite(m.amplitude) && m.wavelength > 0.0f32 && m.octaves <= 8u8
+                    && m.min_slope_deg >= 0.0f32 && m.min_slope_deg <= 90.0f32)
+                {
+                    fail terrain_err("$ctx noise3d parameters out of range")
+                }
+            }
+            .Remesh { m } => {
+                check_opt_region(s, m.region_id, ctx)?
+                if !(m.min_edge >= 0.1f32 && m.min_edge <= 128.0f32
+                    && m.max_edge >= m.min_edge && m.max_edge <= 512.0f32
+                    && m.curvature_weight >= 0.0f32 && m.curvature_weight <= 1.0f32)
+                {
+                    fail terrain_err("$ctx remesh parameters out of range")
+                }
+            }
+            .Weights { m } => {
+                if m.rules.is_empty() { fail terrain_err("$ctx requires at least one weight rule") }
+                for j in 0u64..m.rules.len() {
+                    let rule = m.rules[j]
+                    if !mat_ids.contains(rule.material) {
+                        fail terrain_err("$ctx weight rule references unknown material \"${rule.material}\"")
+                    }
+                    if !(rule.strength >= 0.0f32 && rule.strength <= 1.0f32
+                        && rule.sharpness >= 0.0f32 && rule.sharpness <= 1.0f32)
+                    {
+                        fail terrain_err("$ctx weight rule strength/sharpness must be in 0..=1")
+                    }
+                    check_opt_region(s, rule.region_id, ctx)?
+                }
+            }
+            .Paint { m } => {
+                if !mat_ids.contains(m.material) {
+                    fail terrain_err("$ctx paint references unknown material \"${m.material}\"")
+                }
+                if m.points.is_empty() || m.points.len() > MAX_POLY_POINTS || !(m.radius > 0.0f32)
+                    || !(m.core >= 0.0f32 && m.core <= 1.0f32)
+                    || !(m.weight >= 0.0f32 && m.weight <= 1.0f32)
+                {
+                    fail terrain_err("$ctx paint stroke parameters out of range")
+                }
+                for j in 0u64..m.points.len() {
+                    if !std.f32.is_finite(m.points[j][0u64]) || !std.f32.is_finite(m.points[j][1u64]) {
+                        fail terrain_err("$ctx paint stroke parameters out of range")
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..s.tags.len() {
+        if !valid_id(s.tags[i]) { fail terrain_err("invalid terrain tag \"${s.tags[i]}\"") }
+    }
+}
+
+priv fn validate_anchor(a: SpatialAnchor, named: pe_codec.SortedMap<bool>, ctx: str, label: str) fails { TerrainError } {
+    match a {
+        .Point { pos } => {
+            if !std.f32.is_finite(pos[0u64]) || !std.f32.is_finite(pos[1u64]) {
+                fail terrain_err("$ctx $label point not finite")
+            }
+        }
+        .Named { name } => {
+            if !named.contains(name) {
+                fail terrain_err("$ctx $label references unknown region or pad \"$name\"")
+            }
+        }
+    }
+}
+
+pub fn TerrainSpec.to_json(s: TerrainSpec) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(10u64)
+    let vs = Vec.with_capacity<std.json.Value>(10u64)
+    jpush_kv(mut ks, mut vs, "id", jstr(s.id))
+    jpush_kv(mut ks, mut vs, "seed", ju32(s.seed))
+    jpush_kv(mut ks, mut vs, "bounds", s.bounds.to_json())
+    jpush_kv(mut ks, mut vs, "partitionSize", jf32(s.partition_size))
+    jpush_kv(mut ks, mut vs, "resolution", s.resolution.to_json())
+
+    let mats = Vec.with_capacity<std.json.Value>(s.materials.len())
+    for i in 0u64..s.materials.len() { mats.push(s.materials[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "materials", jlist(move mats))
+
+    if !s.regions.is_empty() {
+        let regs = Vec.with_capacity<std.json.Value>(s.regions.len())
+        for i in 0u64..s.regions.len() { regs.push(s.regions[i].to_json()) }
+        jpush_kv(mut ks, mut vs, "regions", jlist(move regs))
+    }
+    if !s.modifiers.is_empty() {
+        let mods = Vec.with_capacity<std.json.Value>(s.modifiers.len())
+        for i in 0u64..s.modifiers.len() { mods.push(s.modifiers[i].to_json()) }
+        jpush_kv(mut ks, mut vs, "modifiers", jlist(move mods))
+    }
+    let tags = Vec.with_capacity<std.json.Value>(s.tags.len())
+    for i in 0u64..s.tags.len() { tags.push(jstr(s.tags[i])) }
+    jpush_kv(mut ks, mut vs, "tags", jlist(move tags))
+    jpush_kv(mut ks, mut vs, "collision", jbool(s.collision))
+    jobj(move ks, move vs)
+}
+
+pub fn TerrainSpec.from_json(v: std.json.Value) -> TerrainSpec fails { TerrainError } {
+    jcheck_allowed_keys(v, ["id", "seed", "bounds", "partitionSize", "resolution", "materials", "regions", "modifiers", "tags", "collision"], "spec")?
+    let .Some(bv) = jget(v, "bounds") else { fail terrain_err("spec: missing required field \"bounds\"") }
+    let res = match jget(v, "resolution") {
+        .Some(rv) => match rv { .Null => ResolutionSpec.default(), _ => ResolutionSpec.from_json(rv)? }
+        .None => ResolutionSpec.default()
+    }
+    let materials = match jget(v, "materials") {
+        .Some(mv) => match mv {
+            .Null => default_materials()
+            .List { items } => {
+                let out = Vec.with_capacity<TerrainMaterial>(items.len())
+                for i in 0u64..items.len() { out.push(TerrainMaterial.from_json(items[i])?) }
+                out
+            }
+            _ => fail terrain_err("spec.materials: expected array")
+        }
+        .None => default_materials()
+    }
+    let regions = match jget(v, "regions") {
+        .Some(rv) => match rv {
+            .Null => Vec.new<SemanticRegion>()
+            .List { items } => {
+                let out = Vec.with_capacity<SemanticRegion>(items.len())
+                for i in 0u64..items.len() { out.push(SemanticRegion.from_json(items[i])?) }
+                out
+            }
+            _ => fail terrain_err("spec.regions: expected array")
+        }
+        .None => Vec.new<SemanticRegion>()
+    }
+    let modifiers = match jget(v, "modifiers") {
+        .Some(mv) => match mv {
+            .Null => Vec.new<TerrainModifier>()
+            .List { items } => {
+                let out = Vec.with_capacity<TerrainModifier>(items.len())
+                for i in 0u64..items.len() { out.push(TerrainModifier.from_json(items[i])?) }
+                out
+            }
+            _ => fail terrain_err("spec.modifiers: expected array")
+        }
+        .None => Vec.new<TerrainModifier>()
+    }
+    let def_tags = Vec.with_capacity<str>(1u64)
+    def_tags.push("terrain")
+    TerrainSpec {
+        id: jreq_str(v, "id", "spec")?
+        seed: jdef_u32(v, "seed", 1u32, "spec")?
+        bounds: TerrainBounds.from_json(bv)?
+        partition_size: jdef_f32(v, "partitionSize", 64.0f32, "spec")?
+        resolution: res
+        materials: move materials
+        regions: move regions
+        modifiers: move modifiers
+        tags: jdef_str_list(v, "tags", move def_tags, "spec")?
+        collision: jdef_bool(v, "collision", true, "spec")?
+    }
+}
+
+pub fn TerrainSpec.from_json_str(text: str) -> TerrainSpec fails { TerrainError } {
+    TerrainSpec.from_json(jparse(text)?)?
+}
+
+pub fn TerrainSpec.to_json_str(s: TerrainSpec) -> str {
+    jencode(s.to_json())
+}
+
+/// Stock terrain presets for authoring & verification.
+pub const TERRAIN_PRESET_NAMES: [str; 4] = ["coastal_isle", "alpine_pass", "mesa_canyon", "flat_plain"]
+
+pub fn terrain_preset(name: str) -> TerrainSpec fails { TerrainError } {
+    if name == "coastal_isle" {
+        return TerrainSpec.from_json_str(
+            "{\"id\":\"coastal_isle\",\"seed\":7,\"bounds\":{\"min\":[-64,-64],\"max\":[64,64],\"minY\":-32,\"maxY\":160},\"partitionSize\":64,\"resolution\":\"draft\",\"regions\":[{\"id\":\"watchtower_ridge\",\"shape\":{\"type\":\"circle\",\"center\":[24,-24],\"radius\":12},\"falloff\":8},{\"id\":\"harbor_pad_zone\",\"shape\":{\"type\":\"rect\",\"min\":[-44,12],\"max\":[-16,36]},\"falloff\":6}],\"modifiers\":[{\"kind\":\"landform\",\"primitive\":\"island\",\"amplitude\":60,\"wavelength\":80},{\"kind\":\"erosion\",\"iterations\":24},{\"kind\":\"pad\",\"id\":\"harbor_pad\",\"region\":\"harbor_pad_zone\"},{\"kind\":\"road\",\"id\":\"ridge_road\",\"from\":\"harbor_pad\",\"to\":\"watchtower_ridge\",\"maxGrade\":0.10,\"width\":4.5},{\"kind\":\"cave\",\"id\":\"smuggler_cave\",\"points\":[[36,6,30],[16,8,24]],\"radius\":3.5},{\"kind\":\"weights\",\"rules\":[{\"material\":\"rock\",\"minSlopeDeg\":38,\"minWear\":0.4},{\"material\":\"scree\",\"minTalus\":0.3}]}]}"
+        )?
+    }
+    if name == "alpine_pass" {
+        return TerrainSpec.from_json_str(
+            "{\"id\":\"alpine_pass\",\"seed\":17,\"bounds\":{\"min\":[-64,-64],\"max\":[64,64],\"minY\":-20,\"maxY\":120},\"partitionSize\":64,\"resolution\":\"draft\",\"regions\":[{\"id\":\"camp\",\"shape\":{\"type\":\"circle\",\"center\":[-28,24],\"radius\":10},\"falloff\":6},{\"id\":\"summit\",\"shape\":{\"type\":\"circle\",\"center\":[24,-24],\"radius\":10},\"falloff\":6}],\"modifiers\":[{\"kind\":\"landform\",\"primitive\":\"ridged\",\"amplitude\":36,\"wavelength\":70,\"octaves\":4,\"offsetY\":6},{\"kind\":\"erosion\",\"iterations\":24},{\"kind\":\"pad\",\"id\":\"camp_pad\",\"region\":\"camp\",\"material\":\"soil\"},{\"kind\":\"pad\",\"id\":\"summit_pad\",\"region\":\"summit\",\"material\":\"soil\"},{\"kind\":\"road\",\"id\":\"pass_road\",\"from\":\"camp_pad\",\"to\":\"summit_pad\",\"width\":4.5,\"maxGrade\":0.09,\"autoSwitchback\":true,\"material\":\"scree\"},{\"kind\":\"cave\",\"id\":\"pass_tunnel\",\"points\":[[-10,8,-12],[12,8,-12]],\"radius\":3.5,\"floorFlatness\":0.85}]}"
+        )?
+    }
+    if name == "mesa_canyon" {
+        return TerrainSpec.from_json_str(
+            "{\"id\":\"mesa_canyon\",\"seed\":29,\"bounds\":{\"min\":[-64,-64],\"max\":[64,64],\"minY\":-16,\"maxY\":128},\"partitionSize\":64,\"resolution\":\"draft\",\"modifiers\":[{\"kind\":\"landform\",\"primitive\":\"mesa\",\"amplitude\":42,\"wavelength\":72,\"terraceSteps\":4,\"offsetY\":4},{\"kind\":\"erosion\",\"iterations\":20},{\"kind\":\"river\",\"id\":\"canyon_river\",\"source\":{\"mode\":\"spline\",\"points\":[[0,-52],[6,0],[0,52]]},\"width\":6.0,\"depth\":2.5,\"monotonic\":true,\"bedMaterial\":\"rock\",\"bankMaterial\":\"soil\"}]}"
+        )?
+    }
+    if name == "flat_plain" {
+        return TerrainSpec.from_json_str(
+            "{\"id\":\"flat_plain\",\"seed\":1,\"bounds\":{\"min\":[-64,-64],\"max\":[64,64],\"minY\":-16,\"maxY\":64},\"partitionSize\":64,\"resolution\":\"draft\",\"modifiers\":[{\"kind\":\"landform\",\"primitive\":\"flat\",\"offsetY\":10.0}]}"
+        )?
+    }
+    fail terrain_err("unknown terrain preset \"$name\"")
+}

@@ -1,0 +1,336 @@
+/// The ledger of what a player owns, where each operation counts once.
+namespace pe_network
+
+// ============================================================================
+// 5. Idempotent Entitlements & Inventory Ledger (`EntitlementLedger`)
+// ============================================================================
+
+pub const LEDGER_MAX_ID_BYTES: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+pub enum EntitlementKind {
+    Durable
+    Consumable
+}
+
+@deterministic
+pub fn EntitlementKind.to_u8(k: EntitlementKind) -> u8 {
+    match k { .Durable => 1u8, .Consumable => 2u8 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LedgerOpKind {
+    Grant
+    Consume
+    Revoke
+}
+
+@deterministic
+pub fn LedgerOpKind.to_u8(o: LedgerOpKind) -> u8 {
+    match o { .Grant => 1u8, .Consume => 2u8, .Revoke => 3u8 }
+}
+
+@derive(Eq, Show)
+pub struct LedgerEntry {
+    pub seq: u64
+    pub tx_id: str
+    pub puid: str
+    pub item_id: str
+    pub kind: EntitlementKind
+    pub op: LedgerOpKind
+    pub quantity: u64
+    pub timestamp_ms: u64
+    pub chain_digest: str
+}
+
+@derive(Eq, Show)
+pub struct InventoryItem {
+    pub item_id: str
+    pub kind: EntitlementKind
+    pub quantity: u64
+    pub revoked: bool
+}
+
+@derive(Eq, Show)
+pub struct LedgerReceipt {
+    pub seq: u64
+    pub tx_id: str
+    pub idempotent_replay: bool
+    pub new_quantity: u64
+    pub ledger_digest: str
+}
+
+/// Deterministic idempotent inventory & entitlement ledger preventing double-spend,
+/// transaction replay, and parameter tampering, anchored by a chained BLAKE3 digest.
+@derive(Eq)
+pub struct EntitlementLedger {
+    pub entries: Vec<LedgerEntry>
+    pub tx_index: pe_codec.SortedMap<u64>
+    pub inventories: pe_codec.SortedMap<pe_codec.SortedMap<InventoryItem>>
+    pub ledger_digest: str
+}
+
+@deterministic
+priv fn ledger_genesis_digest() -> str {
+    pe_codec.digest_str("pe:entitlement-ledger:v1:genesis")
+}
+
+@inline
+@deterministic
+priv fn svc_hash_len_str(mut h: pe_codec.Blake3Hasher, s: str) {
+    h.update_u64_le(s.len())
+    h.update_str(s)
+}
+
+@deterministic
+priv fn chain_entry_digest(
+    prev_digest: str,
+    seq: u64,
+    tx_id: str,
+    puid: str,
+    item_id: str,
+    kind: EntitlementKind,
+    op: LedgerOpKind,
+    quantity: u64,
+    timestamp_ms: u64,
+) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe:ledger-entry:v2:")
+    svc_hash_len_str(mut h, prev_digest)
+    h.update_u64_le(seq)
+    svc_hash_len_str(mut h, tx_id)
+    svc_hash_len_str(mut h, puid)
+    svc_hash_len_str(mut h, item_id)
+    h.update_u32_le(kind.to_u8().to_u32())
+    h.update_u32_le(op.to_u8().to_u32())
+    h.update_u64_le(quantity)
+    h.update_u64_le(timestamp_ms)
+    h.finish_hex()
+}
+
+@deterministic
+pub fn EntitlementLedger.new() -> EntitlementLedger {
+    EntitlementLedger {
+        entries: Vec.new<LedgerEntry>()
+        tx_index: pe_codec.SortedMap.new<u64>()
+        inventories: pe_codec.SortedMap.new<pe_codec.SortedMap<InventoryItem>>()
+        ledger_digest: ledger_genesis_digest()
+    }
+}
+
+@deterministic
+pub fn EntitlementLedger.balance(l: EntitlementLedger, puid: str, item_id: str) -> u64 {
+    let .Some(inv) = l.inventories.get_view(puid) else { return 0u64 }
+    let .Some(item) = inv.get_view(item_id) else { return 0u64 }
+    if item.revoked { 0u64 } else { item.quantity }
+}
+
+@deterministic
+pub fn EntitlementLedger.has_entitlement(l: EntitlementLedger, puid: str, item_id: str) -> bool {
+    l.balance(puid, item_id) > 0u64
+}
+
+@deterministic
+priv fn EntitlementLedger.apply_op(
+    mut l: EntitlementLedger,
+    tx_id: str,
+    puid: str,
+    item_id: str,
+    kind: EntitlementKind,
+    op: LedgerOpKind,
+    quantity: u64,
+    timestamp_ms: u64,
+) -> LedgerReceipt fails { NetworkError } {
+    if tx_id.is_empty() || tx_id.len() > LEDGER_MAX_ID_BYTES
+        || puid.is_empty() || puid.len() > ONLINE_MAX_PUID_BYTES
+        || item_id.is_empty() || item_id.len() > LEDGER_MAX_ID_BYTES
+    {
+        fail net_fault("invalid_ledger_op", "tx_id, puid, and item_id must be non-empty and within bounds")
+    }
+    if op != .Revoke && quantity == 0u64 {
+        fail net_fault("invalid_quantity", "grant/consume quantity must be > 0")
+    }
+    if kind == .Durable && op == .Grant && quantity != 1u64 {
+        fail net_fault("invalid_quantity", "durable entitlement grant quantity must be 1")
+    }
+    if kind == .Durable && op == .Consume {
+        fail net_fault("durable_not_consumable", "durable entitlements cannot be consumed; use revoke")
+    }
+
+    // 1. Idempotency & anti-tamper replay guard on `tx_id`!
+    if l.tx_index.get_view(tx_id) is .Some(existing_idx) {
+        let e = l.entries[existing_idx]
+        if e.puid == puid
+            && e.item_id == item_id
+            && e.kind == kind
+            && e.op == op
+            && e.quantity == quantity
+        {
+            return LedgerReceipt {
+                seq: e.seq
+                tx_id: e.tx_id.clone()
+                idempotent_replay: true
+                new_quantity: l.balance(puid, item_id)
+                ledger_digest: l.ledger_digest.clone()
+            }
+        }
+        fail net_fault("tx_id_conflict", "tx_id '${tx_id}' already committed with different parameters")
+    }
+
+    // 2. Validate state transition against current inventory before mutating.
+    let cur_opt: Option<InventoryItem> = match l.inventories.get_view(puid) {
+        .Some(inv) => match inv.get_view(item_id) {
+            .Some(it) => .Some(InventoryItem {
+                item_id: it.item_id.clone()
+                kind: it.kind
+                quantity: it.quantity
+                revoked: it.revoked
+            })
+            .None => .None
+        }
+        .None => .None
+    }
+    if cur_opt is .Some(existing_item) {
+        if existing_item.kind != kind {
+            fail net_fault("kind_mismatch", "item '${item_id}' kind mismatch in inventory")
+        }
+    }
+
+    let next_qty: u64 = 0u64
+    let next_revoked = false
+    match op {
+        .Grant => {
+            match cur_opt {
+                .Some(cur) => {
+                    if kind == .Durable {
+                        if !cur.revoked && cur.quantity > 0u64 {
+                            fail net_fault("durable_already_owned", "durable entitlement '${item_id}' already owned")
+                        }
+                        next_qty = 1u64
+                        next_revoked = false
+                    } else {
+                        let base_q = if cur.revoked { 0u64 } else { cur.quantity }
+                        if base_q > 18446744073709551615u64 - quantity {
+                            fail net_fault("quantity_overflow", "consumable inventory quantity overflow")
+                        }
+                        next_qty = base_q + quantity
+                        next_revoked = false
+                    }
+                }
+                .None => {
+                    next_qty = quantity
+                    next_revoked = false
+                }
+            }
+        }
+        .Consume => {
+            let .Some(cur) = cur_opt else {
+                fail net_fault("insufficient_balance", "cannot consume unowned item '${item_id}'")
+            }
+            if cur.revoked || cur.quantity < quantity {
+                fail net_fault("insufficient_balance", "insufficient balance to consume '${item_id}'")
+            }
+            next_qty = cur.quantity - quantity
+            next_revoked = false
+        }
+        .Revoke => {
+            let .Some(_cur) = cur_opt else {
+                fail net_fault("not_owned", "cannot revoke unowned item '${item_id}'")
+            }
+            next_qty = 0u64
+            next_revoked = true
+        }
+    }
+
+    // 3. Commit atomically into inventory + append-only chained BLAKE3 ledger.
+    if !l.inventories.contains(puid) {
+        let _ = l.inventories.insert(puid.clone(), pe_codec.SortedMap.new<InventoryItem>())
+    }
+    let .Some(p_idx) = l.inventories.index_of(puid) else {
+        fail net_fault("internal_error", "inventory slot missing")
+    }
+    let new_item = InventoryItem {
+        item_id: item_id.clone()
+        kind
+        quantity: next_qty
+        revoked: next_revoked
+    }
+    l.inventories.with_val_mut_arg(p_idx, move new_item, |mut inv: pe_codec.SortedMap<InventoryItem>, move it: InventoryItem| {
+        let k = it.item_id.clone()
+        let _ = inv.insert(move k, move it)
+    })
+
+    let seq = l.entries.len() + 1u64
+    let next_dig = chain_entry_digest(l.ledger_digest, seq, tx_id, puid, item_id, kind, op, quantity, timestamp_ms)
+    let entry_idx = l.entries.len()
+    l.entries.push(LedgerEntry {
+        seq
+        tx_id: tx_id.clone()
+        puid: puid.clone()
+        item_id: item_id.clone()
+        kind
+        op
+        quantity
+        timestamp_ms
+        chain_digest: next_dig.clone()
+    })
+    let _ = l.tx_index.insert(tx_id.clone(), entry_idx)
+    l.ledger_digest = next_dig.clone()
+
+    LedgerReceipt {
+        seq
+        tx_id: tx_id.clone()
+        idempotent_replay: false
+        new_quantity: if next_revoked { 0u64 } else { next_qty }
+        ledger_digest: move next_dig
+    }
+}
+
+@deterministic
+pub fn EntitlementLedger.grant(
+    mut l: EntitlementLedger,
+    tx_id: str,
+    puid: str,
+    item_id: str,
+    kind: EntitlementKind,
+    quantity: u64,
+    timestamp_ms: u64,
+) -> LedgerReceipt fails { NetworkError } {
+    l.apply_op(tx_id, puid, item_id, kind, .Grant, quantity, timestamp_ms)?
+}
+
+@deterministic
+pub fn EntitlementLedger.consume(
+    mut l: EntitlementLedger,
+    tx_id: str,
+    puid: str,
+    item_id: str,
+    quantity: u64,
+    timestamp_ms: u64,
+) -> LedgerReceipt fails { NetworkError } {
+    l.apply_op(tx_id, puid, item_id, .Consumable, .Consume, quantity, timestamp_ms)?
+}
+
+@deterministic
+pub fn EntitlementLedger.revoke(
+    mut l: EntitlementLedger,
+    tx_id: str,
+    puid: str,
+    item_id: str,
+    kind: EntitlementKind,
+    timestamp_ms: u64,
+) -> LedgerReceipt fails { NetworkError } {
+    l.apply_op(tx_id, puid, item_id, kind, .Revoke, 0u64, timestamp_ms)?
+}
+
+/// Recomputes the full chained BLAKE3 digest across all ledger entries to audit integrity.
+@deterministic
+pub fn EntitlementLedger.verify_chain_digest(l: EntitlementLedger) -> bool {
+    let acc = ledger_genesis_digest()
+    for i in 0u64..l.entries.len() {
+        let e = l.entries[i]
+        acc = chain_entry_digest(acc, e.seq, e.tx_id, e.puid, e.item_id, e.kind, e.op, e.quantity, e.timestamp_ms)
+        if acc != e.chain_digest { return false }
+    }
+    acc == l.ledger_digest
+}

@@ -1,0 +1,582 @@
+/// The scene to bake: its materials, triangles and their tree.
+namespace pe_light_baker
+
+priv fn build_bake_bvh_rec(
+    mut nodes: Vec<BakeBvhNode>,
+    mut order: Vec<u32>,
+    tris: [BakeTri],
+    first: u64,
+    count: u64,
+    depth: u32,
+) {
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    let clo = pe_math.Vec3.splat(std.f32.MAX)
+    let chi = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in first..(first + count) {
+        let t = tris[order[i].to_u64()]
+        let (tlo, thi) = bake_tri_bounds(t)
+        lo = lo.min(tlo); hi = hi.max(thi)
+        let c = bake_tri_centroid(t)
+        clo = clo.min(c); chi = chi.max(c)
+    }
+    let idx = nodes.len()
+    nodes.push(BakeBvhNode { lo, hi, first: first.to_u32(), count: count.to_u32(), right: 0u32 })
+
+    if count <= 4u64 || depth >= 40u32 {
+        return
+    }
+
+    let best_cost = box_half_area(lo, hi) * count.to_f32()
+    let best_axis: u64 = 0u64
+    let best_split: f32 = 0.0f32
+    let found = false
+
+    for axis in 0u64..3u64 {
+        let a_lo = v3_axis(clo, axis)
+        let a_hi = v3_axis(chi, axis)
+        let span = a_hi - a_lo
+        if span <= 1.0e-6f32 { continue }
+        let b_cnt: [u32; 12] = [0u32; 12]
+        let b_lo: [pe_math.Vec3; 12] = [pe_math.Vec3.splat(std.f32.MAX); 12]
+        let b_hi: [pe_math.Vec3; 12] = [pe_math.Vec3.splat(-std.f32.MAX); 12]
+        let sc = 12.0f32 / span
+        for i in first..(first + count) {
+            let t = tris[order[i].to_u64()]
+            let c = v3_axis(bake_tri_centroid(t), axis)
+            let bi_raw = std.f32.floor((c - a_lo) * sc).to_u64()
+            let bi = if bi_raw > 11u64 { 11u64 } else { bi_raw }
+            b_cnt[bi] += 1u32
+            let (tlo, thi) = bake_tri_bounds(t)
+            b_lo[bi] = b_lo[bi].min(tlo)
+            b_hi[bi] = b_hi[bi].max(thi)
+        }
+        let l_area: [f32; 11] = [0.0f32; 11]
+        let l_cnt: [u32; 11] = [0u32; 11]
+        let llo = pe_math.Vec3.splat(std.f32.MAX)
+        let lhi = pe_math.Vec3.splat(-std.f32.MAX)
+        let lc: u32 = 0u32
+        for k in 0u64..11u64 {
+            if b_cnt[k] > 0u32 { llo = llo.min(b_lo[k]); lhi = lhi.max(b_hi[k]) }
+            lc += b_cnt[k]
+            l_area[k] = box_half_area(llo, lhi)
+            l_cnt[k] = lc
+        }
+        let rlo = pe_math.Vec3.splat(std.f32.MAX)
+        let rhi = pe_math.Vec3.splat(-std.f32.MAX)
+        let rc: u32 = 0u32
+        let k: u64 = 11u64
+        while k > 0u64 {
+            k -= 1u64
+            if b_cnt[k + 1u64] > 0u32 { rlo = rlo.min(b_lo[k + 1u64]); rhi = rhi.max(b_hi[k + 1u64]) }
+            rc += b_cnt[k + 1u64]
+            if l_cnt[k] > 0u32 && rc > 0u32 {
+                let cost = l_area[k] * l_cnt[k].to_f32() + box_half_area(rlo, rhi) * rc.to_f32()
+                if cost < best_cost {
+                    best_cost = cost
+                    best_axis = axis
+                    best_split = a_lo + span * ((k + 1u64).to_f32() / 12.0f32)
+                    found = true
+                }
+            }
+        }
+    }
+
+    let mid = first
+    if found {
+        for i in first..(first + count) {
+            if v3_axis(bake_tri_centroid(tris[order[i].to_u64()]), best_axis) < best_split {
+                order.swap(mid, i)
+                mid += 1u64
+            }
+        }
+    }
+    if !found || mid == first || mid == first + count {
+        // Fallback median split along longest centroid axis if SAH found no gain and leaf is big
+        if count <= 8u64 { return }
+        mid = first + count / 2u64
+    }
+    let left_n = mid - first
+    nodes[idx].count = 0u32
+    build_bake_bvh_rec(mut nodes, mut order, tris, first, left_n, depth + 1u32)
+    let right_idx = nodes.len().to_u32()
+    nodes[idx].right = right_idx
+    build_bake_bvh_rec(mut nodes, mut order, tris, mid, count - left_n, depth + 1u32)
+}
+
+@deterministic
+pub fn build_bake_bvh(tris: [BakeTri], include_moving: bool) -> BakeBvh {
+    let order = Vec.new<u32>()
+    for i in 0u64..tris.len() {
+        if include_moving || !tris[i].moving {
+            order.push(i.to_u32())
+        }
+    }
+    let nodes = Vec.new<BakeBvhNode>()
+    if !order.is_empty() {
+        build_bake_bvh_rec(mut nodes, mut order, tris, 0u64, order.len(), 0u32)
+    }
+    BakeBvh { nodes: move nodes, order: move order }
+}
+
+
+@derive(Copy)
+priv struct PieceMatSummary {
+    pub color: [f32; 4]
+    pub glow: [f32; 3]
+    pub roughness: f32
+    pub metallic: f32
+    pub shading: Option<world.Shading>
+}
+
+priv fn summarize_finish(f: art.Finish) -> PieceMatSummary {
+    PieceMatSummary {
+        color: f.color
+        glow: f.glow
+        roughness: f.roughness
+        metallic: f.metallic
+        shading: f.shading
+    }
+}
+
+priv fn part_material(lib: world.MaterialLibrary, v: world.VisualSpec, piece_finish: Option<PieceMatSummary>) -> BakeMat {
+    let worn: Option<art_cook.ResolvedMatInfo> = match v.material {
+        .Some(id) => art_cook.resolve_material_info(lib, id)
+        .None => .None
+    }
+    let base_rgb = match world.parse_hex_color_linear(v.color) {
+        .Ok(c) => pe_math.Vec3.from_array(c)
+        .Err(_) => pe_math.Vec3.splat(0.7f32)
+    }
+    let albedo = match worn {
+        .Some(w) => match w.color {
+            .Some(mc) => match world.parse_hex_color_linear(mc) {
+                .Ok(c) => pe_math.Vec3.from_array(c)
+                .Err(_) => base_rgb
+            }
+            .None => match piece_finish {
+                .Some(f) => pe_math.Vec3.new(f.color[0u64] * base_rgb.x, f.color[1u64] * base_rgb.y, f.color[2u64] * base_rgb.z)
+                .None => base_rgb
+            }
+        }
+        .None => match piece_finish {
+            .Some(f) => pe_math.Vec3.new(f.color[0u64] * base_rgb.x, f.color[1u64] * base_rgb.y, f.color[2u64] * base_rgb.z)
+            .None => base_rgb
+        }
+    }
+    let rough = match worn {
+        .Some(w) => match w.roughness { .Some(r) => r, .None => match piece_finish { .Some(f) => f.roughness, .None => v.roughness } }
+        .None => match piece_finish { .Some(f) => f.roughness, .None => v.roughness }
+    }
+    let metal = match worn {
+        .Some(w) => match w.metallic { .Some(m) => m, .None => match piece_finish { .Some(f) => f.metallic, .None => v.metallic } }
+        .None => match piece_finish { .Some(f) => f.metallic, .None => v.metallic }
+    }
+    let emis_s = match worn {
+        .Some(w) => w.emission ?? v.emission
+        .None => v.emission
+    }
+    let emission = match piece_finish {
+        .Some(f) => pe_math.Vec3.from_array(f.glow).add(albedo.scale(emis_s))
+        .None => albedo.scale(emis_s)
+    }
+    let shading: Option<world.Shading> = match v.shading {
+        .Some(s) => .Some(s)
+        .None => match worn {
+            .Some(w) => match w.shading {
+                .Some(ms) => .Some(ms)
+                .None => match piece_finish { .Some(f) => f.shading, .None => .None }
+            }
+            .None => match piece_finish { .Some(f) => f.shading, .None => .None }
+        }
+    }
+    let is_glass = match shading { .Some(s) => s.family == .Glass, .None => false }
+    let ior = match shading { .Some(s) => pe_math.f32_max(s.ior, 1.0f32), .None => 1.5f32 }
+    let opacity = match worn { .Some(w) => (w.opacity ?? 1.0f32) * v.opacity, .None => v.opacity }
+    BakeMat {
+        albedo
+        emission
+        roughness: pe_math.f32_clamp(rough, 0.04f32, 1.0f32)
+        metallic: pe_math.f32_clamp(metal, 0.0f32, 1.0f32)
+        is_glass
+        ior
+        opacity
+    }
+}
+
+priv fn decode_vertex_normal(n: [i8; 4]) -> pe_math.Vec3 {
+    pe_math.Vec3.new(n[0u64].to_f32() / 127.0f32, n[1u64].to_f32() / 127.0f32, n[2u64].to_f32() / 127.0f32).normalize_or_zero()
+}
+
+priv fn normal_matrix(m: pe_math.Mat4) -> pe_math.Mat3 {
+    let m3 = pe_math.Mat3.from_cols(m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate())
+    let inv = m3.inverse()
+    // Transpose of inverse 3×3
+    pe_math.Mat3.from_cols(
+        pe_math.Vec3.new(inv.x_axis.x, inv.y_axis.x, inv.z_axis.x),
+        pe_math.Vec3.new(inv.x_axis.y, inv.y_axis.y, inv.z_axis.y),
+        pe_math.Vec3.new(inv.x_axis.z, inv.y_axis.z, inv.z_axis.z),
+    )
+}
+
+/// Extracts the full bakeable & raytraceable scene from a real `world.Project`, unwrapping
+/// every eligible static visual part, packing atlas pages, building BVHs, lamps, and environment.
+pub fn extract_bake_scene(
+    p: world.Project,
+    lib: world.MaterialLibrary,
+    models: pe_codec.SortedMap<art.ModelFile>,
+    clustered_assets: pe_codec.SortedMap<bool>,
+    sky_sh: Option<[pe_math.Vec4; 9]>,
+    ask: Ask,
+) -> Result<BakeScene, str> {
+    let placed = art.collect_placed_parts(p)
+    let book = art_cook.LightLayout {}
+    let request = art_cook.LightRequest {
+        texels_per_meter: ask.texels_per_meter, margin: ask.margin, triangles: ask.triangles, edge: ask.edge
+    }
+    let blank = art.Model.none()
+    let empty = art.VisualStream.new()
+    for pi in 0u64..placed.len() {
+        let pl = placed[pi]
+        let clustered = false
+        if pl.visual.asset is .Some(id) {
+            clustered = clustered_assets.get_cloned(id) ?? false
+            if models.get_view(id) is .Some(m) {
+                book.offer(pi,pl,lib,request,clustered,m.model,m.stream,m.detail)
+                continue
+            }
+        }
+        book.offer(pi,pl,lib,request,clustered,blank,empty,empty)
+    }
+    let left = Vec.with_capacity<Left>(book.left.len())
+    for l in book.left { left.push(Left { entity: l.entity.clone(), part: l.part, why: l.why.clone() }) }
+    let light = Light.default()
+    let blocks = Vec.with_capacity<Block>(book.entries.len())
+    if !book.entries.is_empty() {
+        let (atlas,found) = art_cook.arrange_atlas(book.entries.view_of(),book.meshes.view_of(),placed.len(),request)?
+        light.size = atlas.size
+        light.pages = atlas.pages
+        light.places = move atlas.places
+        for b in found {
+            blocks.push(Block {
+                entity: b.entity.clone(), part: b.part, slot: b.slot, place: b.place, size: b.size,
+                charts: b.charts, texels_per_meter: b.texels_per_meter, digest: b.digest.clone()
+            })
+        }
+    }
+
+    // Build all scene triangles (both lit parts and unlit static/moving parts) + CoverFaces
+    let tris = Vec.new<BakeTri>()
+    let corners = Vec.new<[pe_math.Vec3; 3]>()
+    let mats = Vec.new<BakeMat>()
+    let parts = Vec.with_capacity<BakePart>(blocks.len())
+    let scene_lo = pe_math.Vec3.splat(std.f32.MAX)
+    let scene_hi = pe_math.Vec3.splat(-std.f32.MAX)
+    let lit_lo = pe_math.Vec3.splat(std.f32.MAX)
+    let lit_hi = pe_math.Vec3.splat(-std.f32.MAX)
+
+    let baked_placed = pe_codec.SortedMap.new<u64>()
+    for bi in 0u64..blocks.len() {
+        let pi = book.entries[bi].slot.to_u64()
+        let _ = baked_placed.insert("${pi}", bi)
+        let pl = placed[pi]
+        let v = pl.visual
+        let lm = book.meshes[book.entries[bi].mesh_idx]
+        let fit_m = book.entries[bi].world
+        let n_mat = normal_matrix(fit_m)
+        let part_lo = pe_math.Vec3.splat(std.f32.MAX)
+        let part_hi = pe_math.Vec3.splat(-std.f32.MAX)
+        let end_u: f32 = 0.0f32
+        let end_v: f32 = 0.0f32
+        let faces = Vec.new<CoverFace>()
+
+        let model_ref_opt: Option<view art.ModelFile> = match v.asset {
+            .Some(aid) => models.get_view(aid)
+            .None => .None
+        }
+
+        for piece_i in 0u64..lm.piece_ranges.len() {
+            let pr = lm.piece_ranges[piece_i]
+            let piece_finish: Option<PieceMatSummary> = match model_ref_opt {
+                .Some(mf) => if piece_i < mf.model.pieces.len() { .Some(summarize_finish(mf.model.pieces[piece_i].material)) } else { .None }
+                .None => .None
+            }
+            let mat_idx = mats.len().to_u32()
+            mats.push(part_material(lib, v, piece_finish))
+
+            let start = pr[0u64].to_u64()
+            let tcnt = pr[1u64].to_u64() / 3u64
+            for ti in 0u64..tcnt {
+                let i0 = lm.indices[start + ti * 3u64].to_u64()
+                let i1 = lm.indices[start + ti * 3u64 + 1u64].to_u64()
+                let i2 = lm.indices[start + ti * 3u64 + 2u64].to_u64()
+                let p0 = fit_m.transform_point3(pe_math.Vec3.from_array(lm.vertices[i0].pos))
+                let p1 = fit_m.transform_point3(pe_math.Vec3.from_array(lm.vertices[i1].pos))
+                let p2 = fit_m.transform_point3(pe_math.Vec3.from_array(lm.vertices[i2].pos))
+                let e1 = p1.sub(p0)
+                let e2 = p2.sub(p0)
+                let cr = e1.cross(e2)
+                if cr.length_squared() <= 1.0e-14f32 { continue }
+                let geo_n = cr.normalize()
+                let n0 = n_mat.mul_vec3(decode_vertex_normal(lm.vertices[i0].normal)).normalize_or_zero()
+                let n1 = n_mat.mul_vec3(decode_vertex_normal(lm.vertices[i1].normal)).normalize_or_zero()
+                let n2 = n_mat.mul_vec3(decode_vertex_normal(lm.vertices[i2].normal)).normalize_or_zero()
+                let sn0 = if n0.length_squared() > 0.01f32 { n0 } else { geo_n }
+                let sn1 = if n1.length_squared() > 0.01f32 { n1 } else { geo_n }
+                let sn2 = if n2.length_squared() > 0.01f32 { n2 } else { geo_n }
+
+                let c0 = lm.coordinates[i0]
+                let c1 = lm.coordinates[i1]
+                let c2 = lm.coordinates[i2]
+                let inv_st = 1.0f32 / STEPS.to_f32()
+                let uv0 = [(c0 & 0xffffu32).to_f32() * inv_st, (c0 >> 16u32).to_f32() * inv_st]
+                let uv1 = [(c1 & 0xffffu32).to_f32() * inv_st, (c1 >> 16u32).to_f32() * inv_st]
+                let uv2 = [(c2 & 0xffffu32).to_f32() * inv_st, (c2 >> 16u32).to_f32() * inv_st]
+
+                let tri_id = tris.len().to_u32()
+                tris.push(BakeTri {
+                    v0: p0, e1, e2, n0: sn0, n1: sn1, n2: sn2, geo_n
+                    uv0, uv1, uv2
+                    mat_idx, part_idx: bi.to_u32(), seat: [piece_i.to_u32(), ti.to_u32()], moving: false
+                })
+                corners.push([p0, p1, p2])
+                if c0 != NOWHERE && c1 != NOWHERE && c2 != NOWHERE {
+                    end_u = pe_math.f32_max(end_u, pe_math.f32_max(uv0[0u64], pe_math.f32_max(uv1[0u64], uv2[0u64])))
+                    end_v = pe_math.f32_max(end_v, pe_math.f32_max(uv0[1u64], pe_math.f32_max(uv1[1u64], uv2[1u64])))
+                    faces.push(CoverFace { tri_id, uv: [uv0, uv1, uv2], corners: [p0, p1, p2] })
+                }
+                part_lo = part_lo.min(p0).min(p1).min(p2)
+                part_hi = part_hi.max(p0).max(p1).max(p2)
+            }
+        }
+        scene_lo = scene_lo.min(part_lo); scene_hi = scene_hi.max(part_hi)
+        lit_lo = lit_lo.min(part_lo); lit_hi = lit_hi.max(part_hi)
+        // Match Rust `crates/render/src/path_tracer/bake.rs::parts`: store the tight UV
+        // extent `[ceil(max_u), ceil(max_v)]` (without trailing atlas margin) in `Part.size`
+        // while keeping `light.size` from `arrange_atlas` for padded page packing.
+        let tight_size: [u32; 2] = if !faces.is_empty() {
+            let wu = std.f32.ceil(end_u).to_u32()
+            let hv = std.f32.ceil(end_v).to_u32()
+            [
+                if wu > blocks[bi].size[0u64] { blocks[bi].size[0u64] } else { wu },
+                if hv > blocks[bi].size[1u64] { blocks[bi].size[1u64] } else { hv },
+            ]
+        } else {
+            blocks[bi].size
+        }
+        parts.push(BakePart {
+            block: Block {
+                entity: blocks[bi].entity.clone()
+                part: blocks[bi].part
+                slot: blocks[bi].slot
+                place: blocks[bi].place
+                size: tight_size
+                charts: blocks[bi].charts
+                texels_per_meter: blocks[bi].texels_per_meter
+                digest: blocks[bi].digest.clone()
+            }
+            faces: move faces
+            bounds: [part_lo.x, part_lo.y, part_lo.z, part_hi.x, part_hi.y, part_hi.z]
+        })
+    }
+
+    // Add remaining unbaked parts (glass windows, clustered models, moving objects like `ball`)
+    // Static unbaked parts (e.g. glass) enter the bake BVH; moving parts enter ONLY `compare_bvh`!
+    for pi in 0u64..placed.len() {
+        if baked_placed.contains("${pi}") { continue }
+        let pl = placed[pi]
+        let v = pl.visual
+        if !v.visible || v.viewmodel || v.shadow_only { continue }
+        let mesh_opt: Option<(Vec<art.ModelVertex>, Vec<u32>, Option<pe_math.Mat4>, Option<PieceMatSummary>)> = match v.asset {
+            .Some(aid) => match models.get_view(aid) {
+                .Some(mf) => {
+                    let fin: Option<PieceMatSummary> = if !mf.model.pieces.is_empty() { .Some(summarize_finish(mf.model.pieces[0u64].material)) } else { .None }
+                    .Some((mf.stream.vertices.clone(), mf.stream.indices.clone(), mf.model.correction, fin))
+                }
+                .None => .None
+            }
+            .None => match art_cook.light_primitive(v) {
+                .Ok((_m, s)) => .Some((move s.vertices, move s.indices, .None, .None))
+                .Err(_) => .None
+            }
+        }
+        let .Some((verts, inds, corr, fin)) = move mesh_opt else { continue }
+        let fit_m = world.visual_placement_fit(pl.local, v.size, corr)
+        let n_mat = normal_matrix(fit_m)
+        let mat_idx = mats.len().to_u32()
+        mats.push(part_material(lib, v, fin))
+        let tcnt = inds.len() / 3u64
+        for ti in 0u64..tcnt {
+            let i0 = inds[ti * 3u64].to_u64()
+            let i1 = inds[ti * 3u64 + 1u64].to_u64()
+            let i2 = inds[ti * 3u64 + 2u64].to_u64()
+            let p0 = fit_m.transform_point3(pe_math.Vec3.from_array(verts[i0].pos))
+            let p1 = fit_m.transform_point3(pe_math.Vec3.from_array(verts[i1].pos))
+            let p2 = fit_m.transform_point3(pe_math.Vec3.from_array(verts[i2].pos))
+            let e1 = p1.sub(p0); let e2 = p2.sub(p0)
+            let cr = e1.cross(e2)
+            if cr.length_squared() <= 1.0e-14f32 { continue }
+            let geo_n = cr.normalize()
+            let n0 = n_mat.mul_vec3(decode_vertex_normal(verts[i0].normal)).normalize_or_zero()
+            let n1 = n_mat.mul_vec3(decode_vertex_normal(verts[i1].normal)).normalize_or_zero()
+            let n2 = n_mat.mul_vec3(decode_vertex_normal(verts[i2].normal)).normalize_or_zero()
+            let sn0 = if n0.length_squared() > 0.01f32 { n0 } else { geo_n }
+            let sn1 = if n1.length_squared() > 0.01f32 { n1 } else { geo_n }
+            let sn2 = if n2.length_squared() > 0.01f32 { n2 } else { geo_n }
+            tris.push(BakeTri {
+                v0: p0, e1, e2, n0: sn0, n1: sn1, n2: sn2, geo_n
+                uv0: [0.0f32, 0.0f32], uv1: [0.0f32, 0.0f32], uv2: [0.0f32, 0.0f32]
+                mat_idx, part_idx: unwrap.NONE_U32, moving: !pl.is_static
+            })
+            corners.push([p0, p1, p2])
+            if pl.is_static {
+                scene_lo = scene_lo.min(p0).min(p1).min(p2)
+                scene_hi = scene_hi.max(p0).max(p1).max(p2)
+            }
+        }
+    }
+
+    // Add terrain ground triangles around the scene if terrain is not `.Void`
+    let terrain = p.game.terrain_or_default()
+    if terrain.form != .Void && lit_lo.x <= lit_hi.x {
+        let margin: f32 = 16.0f32
+        let tx0 = lit_lo.x - margin; let tx1 = lit_hi.x + margin
+        let tz0 = lit_lo.z - margin; let tz1 = lit_hi.z + margin
+        let cells: u64 = 12u64
+        let turf = terrain.turf
+        let tr = ((turf >> 16u32) & 255u32).to_f32() / 255.0f32
+        let tg = ((turf >> 8u32) & 255u32).to_f32() / 255.0f32
+        let tb = (turf & 255u32).to_f32() / 255.0f32
+        let t_mat = mats.len().to_u32()
+        mats.push(BakeMat {
+            albedo: pe_math.Vec3.new(tr * tr, tg * tg, tb * tb)
+            emission: pe_math.Vec3.zero()
+            roughness: 0.92f32, metallic: 0.0f32, is_glass: false, ior: 1.5f32, opacity: 1.0f32
+        })
+        let dx = (tx1 - tx0) / cells.to_f32()
+        let dz = (tz1 - tz0) / cells.to_f32()
+        for gz in 0u64..cells {
+            for gx in 0u64..cells {
+                let x0 = tx0 + gx.to_f32() * dx; let x1 = x0 + dx
+                let z0 = tz0 + gz.to_f32() * dz; let z1 = z0 + dz
+                let p00 = pe_math.Vec3.new(x0, terrain.height(x0, z0), z0)
+                let p10 = pe_math.Vec3.new(x1, terrain.height(x1, z0), z0)
+                let p01 = pe_math.Vec3.new(x0, terrain.height(x0, z1), z1)
+                let p11 = pe_math.Vec3.new(x1, terrain.height(x1, z1), z1)
+                let emit_tri = |mut tris_ref: Vec<BakeTri>, mut corners_ref: Vec<[pe_math.Vec3; 3]>, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3| {
+                    let e1 = b.sub(a); let e2 = c.sub(a)
+                    let gn = e1.cross(e2).normalize_or_zero()
+                    if gn.length_squared() > 0.01f32 {
+                        tris_ref.push(BakeTri {
+                            v0: a, e1, e2, n0: gn, n1: gn, n2: gn, geo_n: gn
+                            uv0: [0.0f32, 0.0f32], uv1: [0.0f32, 0.0f32], uv2: [0.0f32, 0.0f32]
+                            mat_idx: t_mat, part_idx: unwrap.NONE_U32, moving: false
+                        })
+                        corners_ref.push([a, b, c])
+                    }
+                }
+                emit_tri(mut tris, mut corners, p00, p01, p11)
+                emit_tri(mut tris, mut corners, p00, p11, p10)
+            }
+        }
+    }
+
+    // Extract live scene lamps (`LightSpec` components)
+    let lamps = Vec.new<BakeLamp>()
+    for ei in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[ei]
+        let .Some(ls) = e.light else { continue }
+        let wm = world.entity_world_matrix(p, e)
+        let pos = wm.w_axis.truncate()
+        let col = match world.parse_hex_color_linear(ls.color) {
+            .Ok(c) => pe_math.Vec3.from_array(c)
+            .Err(_) => pe_math.Vec3.one()
+        }
+        let watts = ls.lumens * 0.0159f32
+        let is_spot = false
+        let sdir = pe_math.Vec3.unit_z().neg()
+        let c_in = 0.0f32
+        let c_out = 0.0f32
+        if ls.spot is .Some(sp) {
+            is_spot = true
+            c_in = std.f32.cos(sp.inner * (pe_math.PI_F32 / 180.0f32))
+            c_out = std.f32.cos(sp.outer * (pe_math.PI_F32 / 180.0f32))
+            let ld = pe_math.Vec3.from_array(sp.direction)
+            let wd = wm.transform_vector3(ld).normalize_or_zero()
+            sdir = if wd.length_squared() > 0.01f32 { wd } else { pe_math.Vec3.unit_z().neg() }
+            let boost = pe_math.f32_min(2.0f32 / pe_math.f32_max(1.0f32 - (c_out + c_in) * 0.5f32, 1.0e-4f32), 32.0f32)
+            watts = watts * boost
+        }
+        let src_r = match ls.source {
+            .Some(s) => s.penumbra_radius()
+            .None => 0.05f32
+        }
+        lamps.push(BakeLamp {
+            pos, color: col, watts, radius: ls.radius
+            is_spot, dir: sdir, cos_inner: c_in, cos_outer: c_out, source_radius: src_r
+        })
+    }
+
+    // Build Environment from `p.game.environment`
+    let ge = p.game.environment
+    let sun = art_cook.light_bake_sun(ge)
+    let sun_d = pe_math.Vec3.new(sun[0],sun[1],sun[2])
+    let sky_bright: f32 = match ge.sky { .Some(sk) => sk.brightness * sk.ambient, .None => 1.0f32 }
+    let sky_tint: pe_math.Vec3 = match ge.sky {
+        .Some(sk) => match world.parse_hex_color_linear(sk.tint) {
+            .Ok(c) => pe_math.Vec3.from_array(c)
+            .Err(_) => pe_math.Vec3.one()
+        }
+        .None => pe_math.Vec3.one()
+    }
+    let env = BakeEnvironment {
+        sky_zenith: pe_math.Vec3.new(0.24f32, 0.42f32, 0.78f32).mul(sky_tint).scale(sky_bright)
+        sky_horizon: pe_math.Vec3.new(0.58f32, 0.66f32, 0.76f32).mul(sky_tint).scale(sky_bright)
+        ground_albedo: pe_math.Vec3.new(0.18f32, 0.16f32, 0.14f32)
+        sun_dir: sun_d
+        sun_strength: sun[3]
+    }
+
+    // Extract opening camera
+    let opening_cam: Option<CompareCamera> = .None
+    for ei in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[ei]
+        if e.camera is .Some(cam) {
+            let eye = world.entity_world_matrix(p, e).w_axis.truncate().to_array()
+            opening_cam = .Some(CompareCamera { eye, target: cam.target, fov: cam.fov })
+            break
+        }
+    }
+
+    let bvh = build_bake_bvh(tris.view_of(), false)
+    let compare_bvh = build_bake_bvh(tris.view_of(), true)
+
+    let sc_bounds = if scene_lo.x <= scene_hi.x {
+        [scene_lo.x, scene_lo.y, scene_lo.z, scene_hi.x, scene_hi.y, scene_hi.z]
+    } else {
+        [0.0f32; 6]
+    }
+    let lb_bounds = if lit_lo.x <= lit_hi.x {
+        [lit_lo.x, lit_lo.y, lit_lo.z, lit_hi.x, lit_hi.y, lit_hi.z]
+    } else {
+        [0.0f32; 6]
+    }
+
+    .Ok(BakeScene {
+        tris: move tris
+        corners: move corners
+        mats: move mats
+        bvh: move bvh
+        compare_bvh: move compare_bvh
+        lamps: move lamps
+        env
+        sky_sh
+        parts: move parts
+        left: move left
+        light: move light
+        reflection_probes: ge.reflection_probes.clone()
+        opening_camera: opening_cam
+        bounds: sc_bounds
+        lit_bounds: lb_bounds
+    })
+}

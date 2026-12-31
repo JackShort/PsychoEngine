@@ -1,0 +1,468 @@
+/// Lamps with a shadow: budgets, stands, entries, views and the tiles of the atlas.
+namespace pe_render
+
+/// Faces mirrored into the fixed layers of the public plugin ABI.
+pub const LAMP_LEGACY: u64 = 12u64
+/// The first lamps, which the plugin ABI knows.
+pub const LAMP_TILE_LAMPS: u64 = 64u64
+/// Views the shader can read in one frame: every face of every lamp. The first
+/// `LAMP_UNIFORM_VIEWS` live in the fast-path uniform `LampBook`, the others in `clusters`.
+pub const LAMP_VIEWS: u64 = CLUSTER_MAX_LAMPS * 6u64
+/// Lamps whose face directory lives in the fast-path uniform `LampBook`.
+pub const LAMP_UNIFORM_LAMPS: u64 = 256u64
+/// Views stored in the fast-path uniform `LampBook` (44,032 B total, keeping
+/// WebGPU's 64 KiB uniform limit and 49,152 B headroom intact).
+pub const LAMP_UNIFORM_VIEWS: u64 = 512u64
+/// Words of the face directory of all lamps, two 16-bit view numbers in each.
+pub const LAMP_FACE_WORDS: u64 = CLUSTER_MAX_LAMPS * 3u64
+/// Those of them that the uniform holds. The others go to `clusters`.
+pub const LAMP_UNIFORM_FACE_WORDS: u64 = LAMP_UNIFORM_LAMPS * 3u64
+pub const LAMP_EXTRA_FACE_WORDS: u64 = LAMP_FACE_WORDS - LAMP_UNIFORM_FACE_WORDS
+/// `u32` words per packed view (80 B).
+pub const LAMP_VIEW_WORDS: u64 = 20u64
+pub const LAMP_EXTRA_VIEWS: u64 = LAMP_VIEWS - LAMP_UNIFORM_VIEWS
+/// `u32` words appended to `clusters` for the lamps and views past the uniform's.
+pub const LAMP_OVERFLOW_WORDS: u64 = LAMP_EXTRA_FACE_WORDS + LAMP_EXTRA_VIEWS * LAMP_VIEW_WORDS
+/// How far a position rounds, at most, when the frame of a streamed world
+/// moves, in metres.
+priv const LAMP_CARRIED: f32 = 2.0e-3f32
+/// Frames in a row that the view must need at most half of the atlas
+/// before it shrinks. Growing waits for no more than the next frame.
+pub const LAMP_SHRINK_FRAMES: u32 = 120u32
+/// Frames after which a face that shows older depth goes before all others that
+/// wait for the same reason, however small it is on screen.
+pub const LAMP_LATE: u64 = 8u64
+/// How far a lamp may get from where its depth was drawn, as a share of its
+/// range, and the cosine of how far it may turn, for that depth to stand in.
+priv const LAMP_STRAY: f32 = 0.08f32
+priv const LAMP_TURNED: f32 = 0.995f32
+/// How far moving casters get on screen, in pixels, before their shadow follows.
+priv const LAMP_STEP: f32 = 0.5f32
+/// Frames between two rounds of new detail while the camera moves. The
+/// faces of one round share a cut.
+priv const LAMP_ROUND: u64 = 4u64
+/// Frames after which a face takes up a new cut whatever the camera did,
+/// as when its pages arrive.
+priv const LAMP_LONG: u64 = 60u64
+priv const NO_ENTRY: u32 = 0xffff_ffffu32
+/// Lamps that one thread looks at before it takes more.
+priv const LAMPS_PER_PART: u64 = 16u64
+
+/// Atlas and update limits of one graphics profile.
+@derive(Copy, Eq, Show)
+pub struct LampBudget {
+    /// Largest atlas edge in texels.
+    pub edge: u32
+    pub largest: u32
+    pub smallest: u32
+    /// Tile edge a face at the middle of its range wants.
+    pub preferred: u32
+    /// Texels across a face per pixel of the light's projected radius.
+    pub detail: f32
+    /// Faces whose static casters may be drawn in one frame.
+    pub statics: u64
+    /// The same for faces that have nothing to show yet. Until then every pixel
+    /// that their lamp reaches walks the proxy hierarchy, which costs more.
+    pub empty: u64
+    /// Faces that may restore their static depth and draw moving casters over
+    /// it in one frame.
+    pub composed: u64
+    /// Edge and layers of the copy that plugins read.
+    pub legacy_edge: u32
+    pub legacy_layers: u64
+}
+
+pub fn LampBudget.new(tier: QualityTier) -> LampBudget {
+    match tier {
+        .Standard => LampBudget { edge: 4096, largest: 1024, smallest: 64, preferred: 512, detail: 1.0, statics: 4, empty: 24, composed: 24, legacy_edge: 256, legacy_layers: 12 }
+        .Compact => LampBudget { edge: 2048, largest: 512, smallest: 64, preferred: 256, detail: 0.6, statics: 2, empty: 16, composed: 8, legacy_edge: 128, legacy_layers: 6 }
+        .Mobile => LampBudget { edge: 1024, largest: 256, smallest: 32, preferred: 128, detail: 0.4, statics: 1, empty: 6, composed: 4, legacy_edge: 128, legacy_layers: 6 }
+        .High => LampBudget { edge: 8192, largest: 2048, smallest: 64, preferred: 1024, detail: 1.5, statics: 8, empty: 32, composed: 48, legacy_edge: 256, legacy_layers: 12 }
+        .Ultra => LampBudget { edge: 8192, largest: 2048, smallest: 64, preferred: 1024, detail: 2.0, statics: 12, empty: 48, composed: 64, legacy_edge: 256, legacy_layers: 12 }
+    }
+}
+
+pub fn LampBudget.with_edge(tier: QualityTier, max_edge: u32) -> LampBudget {
+    let b = LampBudget.new(tier)
+    let edge = std.num.clamp(next_pow2_u32(max_edge), b.smallest, 16384u32)
+    b.edge = edge
+    b.largest = std.num.min(b.largest, edge)
+    b.preferred = std.num.min(b.preferred, b.largest)
+    b
+}
+
+pub fn LampBudget.levels(b: LampBudget) -> u32 {
+    trailing_zeros_u32(b.largest / b.smallest) + 1u32
+}
+
+/// Atlas edge for `faces` tiles wanting `texels` in all: the smallest
+/// power of two they fill to at most three quarters, at least one
+/// largest tile and at most the profile's edge. A lone face may fill
+/// all of it, so a single spot is not given four times its tile.
+pub fn LampBudget.atlas(b: LampBudget, texels: u64, faces: u64) -> u32 {
+    let side = std.num.max(std.f64.ceil(std.f64.sqrt(texels.to_f64() * lamp_fill(faces))).to_u32(), 1u32)
+    std.num.clamp(next_pow2_u32(side), b.largest, b.edge)
+}
+
+/// The atlas area per wished texel: a quarter is left over for hysteresis
+/// and fragmentation, which one face alone does not have.
+priv fn lamp_fill(faces: u64) -> f64 { if faces == 1u64 { 1.0 } else { 4.0 / 3.0 } }
+
+@derive(Copy)
+pub struct LampCaster {
+    pub center: pe_math.Vec3
+    /// Half the size of its box. A ball around a wide ship would reach every
+    /// lamp that it passes high above.
+    pub half: pe_math.Vec3
+    /// Everything that makes older depth of it wrong.
+    pub stamp: u64
+    /// The wind that bends it, which leaves older depth only a little
+    /// behind. Zero for one that holds still.
+    pub sway: u64
+    /// Whether it draws clusters, whose detail follows the camera.
+    pub cut: bool
+    /// How far any of it got since the last frame, at most, in metres. Only
+    /// moving casters are asked for it.
+    pub step: f32
+}
+
+/// Which cut a face draws its clustered casters from.
+@derive(Copy, Eq, Show)
+pub struct LampDetail {
+    /// Moves on with what the cut depends on.
+    pub turn: u64
+    /// Nothing that it depends on changed since the last frame.
+    pub rests: bool
+}
+
+/// The view that a face's clustered casters were cut for.
+@derive(Copy)
+priv struct LampLook {
+    turn: u64
+    /// The frame it was drawn in.
+    drawn: u64
+    eye: pe_math.Vec3
+    forward: pe_math.Vec3
+    focal: f32
+}
+
+/// Whether the cut has changed enough since for the shadow to show it.
+/// `gap` is the distance from the camera to what the lamp reaches.
+fn LampLook.outdated(l: LampLook, now: LampLook, rests: bool, gap: f32) -> bool {
+    if l.turn == now.turn { return false }
+    let zoom = l.focal / now.focal
+    rests
+        || now.drawn >= l.drawn + LAMP_LONG
+        || l.eye.distance(now.eye) > 0.2f32 * (gap + 1.0f32)
+        || l.forward.dot(now.forward) < 0.97f32
+        || !(zoom >= 0.8f32 && zoom < 1.25f32)
+}
+
+/// Where a face of a lamp looks from, and how.
+@derive(Copy, Eq, Show)
+pub struct LampStand {
+    pub origin: pe_math.Vec3
+    pub axis: pe_math.Vec3
+    pub range: f32
+    pub half: f32
+}
+
+/// Whether depth from here still shows about the same as from `now`. A lamp
+/// that is carried or that sways like a flame gets a step in a frame, and its
+/// shadow may follow a few frames behind. One that is lit somewhere else has
+/// nothing to show.
+fn LampStand.near(s: LampStand, now: LampStand) -> bool {
+    s.range == now.range && s.half == now.half
+        && s.origin.distance(now.origin) <= LAMP_STRAY * now.range
+        && s.axis.dot(now.axis) >= LAMP_TURNED
+}
+
+/// What a static draw must match to be reused.
+@derive(Copy, Eq, Show)
+pub struct LampKey {
+    pub lamp: u32
+    pub face: u32
+    pub clip: pe_math.Mat4
+    pub stand: LampStand
+    pub group: u64
+    pub sway: u64
+}
+
+/// Whether depth drawn for this key can stand in for `now` until its turn:
+/// casters around the lamp have changed, or it went a little way itself.
+/// Whoever reads the depth takes the view that it was drawn with.
+priv fn LampKey.serves(k: LampKey, now: LampKey) -> bool {
+    k.lamp == now.lamp && k.face == now.face && (k.clip == now.clip || k.stand.near(now.stand))
+}
+
+@derive(Copy, Eq, Show)
+pub struct LampTile {
+    pub level: u32
+    pub x: u32
+    pub y: u32
+    pub size: u32
+}
+
+fn LampTile.place(t: LampTile) -> u64 { (t.x.to_u64() << 32u64) | t.y.to_u64() }
+
+@derive(Copy, Eq, Show)
+pub enum LampState {
+    Proxy
+    Cached
+    /// Its depth is as old as the last turn it had. Its casters have changed
+    /// or moved since.
+    Held
+    Updated
+    Composed
+}
+
+pub struct LampEntry {
+    pub key: LampKey
+    pub axis: pe_math.Vec3
+    pub range: f32
+    pub half: f32
+    pub near: f32
+    pub importance: f32
+    /// Pixels that a metre may take on screen where the lamp reaches.
+    priv scale: f32
+    pub want: u32
+    /// The tile that its depth is in.
+    pub tile: Option<LampTile>
+    /// One of another size that takes over as soon as its depth is drawn.
+    /// Until then the face shows what it has.
+    pub next: Option<LampTile>
+    /// Its tile had to go for the new one, whose depth this frame must draw.
+    priv at_once: bool
+    pub age: u32
+    /// The shader reads this face's tile this frame.
+    pub valid: bool
+    /// Stamp of the moving casters that overlap the face this frame, or zero.
+    pub actors: u64
+    /// Static depth held by the cache tile.
+    priv drawn: Option<LampKey>
+    /// Static depth under the atlas tile, and the stamp of the moving casters
+    /// that are drawn over it.
+    priv shown: Option<LampKey>
+    priv shown_actors: u64
+    /// How far moving casters got on screen since they were last drawn, in
+    /// pixels, and the generation of that.
+    priv drift: f32
+    priv composed: u64
+    /// Generation in which the depth it shows last matched its casters' sway.
+    priv exact: u64
+    priv seen: u64
+    /// Clustered casters reach into the face this frame.
+    priv cut: bool
+    /// What the static depth was drawn for.
+    priv look: LampLook
+    pub state: LampState
+    /// Where the lamp stands, and whether the frame moved since it was drawn.
+    priv origin: pe_math.Vec3
+    priv carried: bool
+}
+
+/// What the static depth in `tile` must match this frame.
+fn LampEntry.wanted(e: LampEntry, tile: LampTile) -> LampKey {
+    LampKey { group: e.key.group ^ tile.place(), ..e.key }
+}
+
+/// The static depth this face can show without a new draw: under its
+/// tile, or in the cache for one that moving casters are drawn over. With
+/// `hold` it may be behind its casters.
+fn LampEntry.kept(e: LampEntry, now: LampKey, cache: bool, hold: bool) -> Option<LampKey> {
+    if !cache || (e.actors == 0u64 && e.shown_actors == 0u64) {
+        if e.shown is .Some(k) {
+            if k == now || (hold && k.serves(now)) { return .Some(k) }
+        }
+    }
+    if cache {
+        if e.drawn is .Some(k) {
+            if k == now || (hold && k.serves(now)) { return .Some(k) }
+        }
+    }
+    .None
+}
+
+/// Whether its tile has a picture that can stay until its turn. It is of
+/// this lamp, and what has changed since are casters.
+fn LampEntry.shows(e: LampEntry, now: LampKey, hold: bool) -> bool {
+    match e.shown {
+        .Some(k) => hold && k.serves(now)
+        .None => false
+    }
+}
+
+fn LampEntry.forget(mut e: LampEntry) {
+    e.drawn = .None
+    e.shown = .None
+}
+
+/// One face to draw this frame. `slot` names its pose uniform.
+@derive(Copy)
+pub struct LampDraw {
+    pub slot: u64
+    pub tile: LampTile
+    pub clip: pe_math.Mat4
+    pub axis: pe_math.Vec3
+    pub volume: LampVolume
+}
+
+/// The space one lamp face draws, to leave out the casters outside it.
+@derive(Copy)
+pub struct LampVolume {
+    planes: [pe_math.Vec4; 6]
+    origin: pe_math.Vec3
+    /// Distance from the lamp to the far corners.
+    far: f32
+}
+
+pub fn LampVolume.new(clip: pe_math.Mat4, origin: pe_math.Vec3, range: f32, half: f32) -> LampVolume {
+    let t = std.f32.tan(half)
+    LampVolume { planes: clip_planes(clip), origin, far: range * std.f32.sqrt(1.0f32 + 2.0f32 * t * t) }
+}
+
+/// Whether a box may touch it. `half` is half the box's size.
+pub fn LampVolume.touches(v: LampVolume, center: pe_math.Vec3, half: pe_math.Vec3) -> bool {
+    // Most casters are far away, which the first test tells alone.
+    if box_apart(center.sub(v.origin), half) > v.far * v.far { return false }
+    for i in 0u64..6u64 {
+        let n = v.planes[i].truncate()
+        if n.dot(center) + v.planes[i].w < -n.abs().dot(half) { return false }
+    }
+    true
+}
+
+/// The view of the camera that decides which faces matter.
+@derive(Copy)
+pub struct LampCamera {
+    pub eye: pe_math.Vec3
+    pub forward: pe_math.Vec3
+    pub clip: pe_math.Mat4
+    /// Focal length in pixels.
+    pub focal: f32
+}
+
+/// The inward planes of the frustum of a WebGPU clip matrix.
+pub fn clip_planes(clip: pe_math.Mat4) -> [pe_math.Vec4; 6] {
+    let r0 = pe_math.vec4(clip.x_axis.x, clip.y_axis.x, clip.z_axis.x, clip.w_axis.x)
+    let r1 = pe_math.vec4(clip.x_axis.y, clip.y_axis.y, clip.z_axis.y, clip.w_axis.y)
+    let r2 = pe_math.vec4(clip.x_axis.z, clip.y_axis.z, clip.z_axis.z, clip.w_axis.z)
+    let r3 = pe_math.vec4(clip.x_axis.w, clip.y_axis.w, clip.z_axis.w, clip.w_axis.w)
+    [
+        unit_plane(r3.add(r0)), unit_plane(r3.sub(r0)), unit_plane(r3.add(r1)),
+        unit_plane(r3.sub(r1)), unit_plane(r2), unit_plane(r3.sub(r2)),
+    ]
+}
+
+priv fn unit_plane(p: pe_math.Vec4) -> pe_math.Vec4 {
+    let long = pe_math.f32_max(p.truncate().length(), 1.0e-12f32)
+    pe_math.vec4(p.x / long, p.y / long, p.z / long, p.w / long)
+}
+
+/// Whether a sphere touches the space between inward planes.
+pub fn planes_hold(planes: [pe_math.Vec4; 6], center: pe_math.Vec3, radius: f32) -> bool {
+    for i in 0u64..6u64 {
+        if planes[i].truncate().dot(center) + planes[i].w < -radius { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Tiles
+// ---------------------------------------------------------------------------
+
+/// Quadtree buddy allocation of square tiles. Each level halves the edge.
+pub struct LampTiles {
+    priv largest: u32
+    /// Free tiles of every level by `y << 32 | x`.
+    priv free: Vec<std.BTreeSet<u64>>
+}
+
+priv fn corner(x: u32, y: u32) -> u64 { (y.to_u64() << 32u64) | x.to_u64() }
+
+pub fn LampTiles.new(edge: u32, largest: u32, levels: u32) -> LampTiles {
+    let free: Vec<std.BTreeSet<u64>> = []
+    for _ in 0u32..levels { free.push(std.BTreeSet.new<u64>()) }
+    let y = 0u32
+    while y < edge {
+        let x = 0u32
+        while x < edge {
+            let _ = free[0u64].insert(corner(x, y))
+            x += largest
+        }
+        y += largest
+    }
+    LampTiles { largest, free }
+}
+
+priv fn LampTiles.size(t: LampTiles, level: u32) -> u32 { t.largest >> level }
+
+/// The first free tile of `level`, splitting the smallest larger block.
+pub fn LampTiles.take(mut t: LampTiles, level: u32) -> Option<LampTile> {
+    let k = level
+    while t.free[k.to_u64()].is_empty() {
+        if k == 0u32 { return .None }
+        k -= 1u32
+    }
+    let .Some(at) = t.free[k.to_u64()].pop_first() else { return .None }
+    let (x, y) = ((at & 0xffff_ffffu64).to_u32(), (at >> 32u64).to_u32())
+    while k < level {
+        k += 1u32
+        let s = t.size(k)
+        let _ = t.free[k.to_u64()].insert(corner(x + s, y))
+        let _ = t.free[k.to_u64()].insert(corner(x, y + s))
+        let _ = t.free[k.to_u64()].insert(corner(x + s, y + s))
+    }
+    .Some(LampTile { level, x, y, size: t.size(level) })
+}
+
+/// Return a tile, merging it with free siblings into their parent.
+pub fn LampTiles.give(mut t: LampTiles, tile: LampTile) {
+    let (level, x, y) = (tile.level, tile.x, tile.y)
+    while level > 0u32 {
+        let s = t.size(level)
+        let (px, py) = (x / (2u32 * s) * (2u32 * s), y / (2u32 * s) * (2u32 * s))
+        let own = corner(x, y)
+        let four: [u64; 4] = [corner(px, py), corner(px + s, py), corner(px, py + s), corner(px + s, py + s)]
+        let whole = true
+        for b in four {
+            if b != own && !t.free[level.to_u64()].contains(b) { whole = false }
+        }
+        if !whole { break }
+        for b in four {
+            if b != own { let _ = t.free[level.to_u64()].remove(b) }
+        }
+        level -= 1u32
+        x = px
+        y = py
+    }
+    let _ = t.free[level.to_u64()].insert(corner(x, y))
+}
+
+/// Whether there is room for a tile of `level` once this one is given back.
+fn LampTiles.holds(t: LampTiles, tile: LampTile, level: u32) -> bool {
+    for k in 0u32..level + 1u32 { if !t.free[k.to_u64()].is_empty() { return true } }
+    let at = tile.level
+    let (x, y) = (tile.x, tile.y)
+    while at > level {
+        let s = t.size(at)
+        let (px, py) = (x / (2u32 * s) * (2u32 * s), y / (2u32 * s) * (2u32 * s))
+        let four: [u64; 4] = [corner(px, py), corner(px + s, py), corner(px, py + s), corner(px + s, py + s)]
+        for b in four {
+            if b != corner(x, y) && !t.free[at.to_u64()].contains(b) { return false }
+        }
+        at -= 1u32
+        x = px
+        y = py
+    }
+    true
+}
+
+pub fn LampTiles.free_texels(t: LampTiles) -> u64 {
+    let sum = 0u64
+    for k in 0u64..t.free.len() {
+        let s = t.size(k.to_u32()).to_u64()
+        sum += t.free[k].len() * s * s
+    }
+    sum
+}

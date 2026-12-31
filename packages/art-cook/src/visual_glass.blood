@@ -1,0 +1,650 @@
+/// The depth of glass bodies, thin panes, and the division of glass into separate bodies.
+namespace art_cook
+
+// ---------------------------------------------------------------------------
+// Glass Depth, Thin Panes & Multi-Body Splitting (`visual/{glass,pane,bodies}.rs`)
+// ---------------------------------------------------------------------------
+
+priv const GLASS_DEPTH_RAYS: u64 = 15u64
+priv const GLASS_PANE_DEEPEST: f32 = 0.05f32
+priv const GLASS_PANE_WIDER: f32 = 12.0f32
+priv const GLASS_PANE_RIM: f32 = 0.12f32
+priv const GLASS_PANE_MOST: u64 = 20_000u64
+priv const GLASS_PANE_SIDE: f32 = 0.9f32
+priv const GLASS_BODY_MOST: u64 = 32u64
+priv const GLASS_BODY_TRIANGLES: u64 = 20_000u64
+
+@inline @deterministic
+priv fn f32_total_ord(a: f32, b: f32) -> std.Ordering {
+    let ba = a.to_bits().to_i32()
+    let bb = b.to_bits().to_i32()
+    let ka = ba ^ (((ba >> 31i32) & 0x7fff_ffffi32))
+    let kb = bb ^ (((bb >> 31i32) & 0x7fff_ffffi32))
+    ka.cmp(kb)
+}
+
+@inline @deterministic
+priv fn vec3_get(v: pe_math.Vec3, axis: u64) -> f32 {
+    if axis == 0u64 { v.x } else if axis == 1u64 { v.y } else { v.z }
+}
+
+@inline @deterministic
+priv fn vec3_set(v: pe_math.Vec3, axis: u64, val: f32) -> pe_math.Vec3 {
+    if axis == 0u64 { pe_math.Vec3.new(val, v.y, v.z) }
+    else if axis == 1u64 { pe_math.Vec3.new(v.x, val, v.z) }
+    else { pe_math.Vec3.new(v.x, v.y, val) }
+}
+
+@inline @deterministic
+priv fn ivec3_cmp(a: [i32; 3], b: [i32; 3]) -> std.Ordering {
+    if a[0u64] != b[0u64] { return a[0u64].cmp(b[0u64]) }
+    if a[1u64] != b[1u64] { return a[1u64].cmp(b[1u64]) }
+    a[2u64].cmp(b[2u64])
+}
+
+@derive(Copy, Eq)
+priv struct GlassEdgeRec {
+    a: [i32; 3]
+    b: [i32; 3]
+    sign: i32
+}
+
+/// Returns `true` iff every edge after position welding (`1e-6 * max_extent`) joins exactly two
+/// triangles crossing it in opposite directions (`crates/art/src/trace.rs::closed`).
+@deterministic
+pub fn glass_mesh_is_closed(faces: [[pe_math.Vec3; 3]]) -> bool {
+    if faces.len() < 4u64 { return false }
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in 0u64..faces.len() {
+        for k in 0u64..3u64 {
+            lo = lo.min(faces[i][k]); hi = hi.max(faces[i][k])
+        }
+    }
+    let ext = hi.sub(lo)
+    let max_e = pe_math.f32_max(ext.x, pe_math.f32_max(ext.y, ext.z))
+    let cell = pe_math.f32_max(max_e * 1e-6f32, 1e-9f32)
+    let inv_cell = 1.0f32 / cell
+    let edges = Vec.with_capacity<GlassEdgeRec>(faces.len() * 3u64)
+    for i in 0u64..faces.len() {
+        let t = faces[i]
+        let ks: [[i32; 3]; 3] = [[0i32; 3]; 3]
+        for q in 0u64..3u64 {
+            let d = t[q].sub(lo).scale(inv_cell)
+            ks[q] = [std.f32.round(d.x).to_i32(), std.f32.round(d.y).to_i32(), std.f32.round(d.z).to_i32()]
+        }
+        if ks[0u64] == ks[1u64] || ks[1u64] == ks[2u64] || ks[2u64] == ks[0u64] { continue }
+        let pairs: [(u64, u64); 3] = [(0u64, 1u64), (1u64, 2u64), (2u64, 0u64)]
+        for pi in 0u64..3u64 {
+            let a = ks[pairs[pi].0]
+            let c = ks[pairs[pi].1]
+            if ivec3_cmp(a, c) == .Less {
+                edges.push(GlassEdgeRec { a, b: c, sign: 1i32 })
+            } else {
+                edges.push(GlassEdgeRec { a: c, b: a, sign: -1i32 })
+            }
+        }
+    }
+    if edges.is_empty() { return false }
+    edges.sort_unstable_by({ x: GlassEdgeRec, y: GlassEdgeRec =>
+        let c1 = ivec3_cmp(x.a, y.a)
+        if c1 != .Equal { c1 } else { ivec3_cmp(x.b, y.b) }
+    })
+    let i: u64 = 0u64
+    let n = edges.len()
+    while i < n {
+        let j = i + 1u64
+        let sum: i32 = edges[i].sign + 16i32
+        while j < n && edges[j].a == edges[i].a && edges[j].b == edges[i].b {
+            sum += edges[j].sign + 16i32
+            j += 1u64
+        }
+        if sum != 32i32 { return false }
+        i = j
+    }
+    true
+}
+
+@derive(Copy)
+priv struct GlassTriNode {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    first: u32
+    count: u32
+}
+
+priv struct GlassTriTree {
+    nodes: Vec<GlassTriNode>
+    tris: Vec<[pe_math.Vec3; 3]>
+}
+
+@deterministic
+priv fn glass_tree_split(mut nodes: Vec<GlassTriNode>, mut tris: Vec<[pe_math.Vec3; 3]>, first: u64, count: u64) {
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in first..(first + count) {
+        for k in 0u64..3u64 { lo = lo.min(tris[i][k]); hi = hi.max(tris[i][k]) }
+    }
+    let at = nodes.len()
+    nodes.push(GlassTriNode { lo, hi, first: first.to_u32(), count: count.to_u32() })
+    if count <= 4u64 { return }
+    let sz = hi.sub(lo)
+    let axis: u64 = if sz.x >= sz.y && sz.x >= sz.z { 0u64 } else if sz.y >= sz.z { 1u64 } else { 2u64 }
+    let half = count / 2u64
+    // Sort subslice deterministically by centroid sum along axis.
+    let sub = Vec.with_capacity<[pe_math.Vec3; 3]>(count)
+    for i in first..(first + count) { sub.push(tris[i]) }
+    sub.sort_unstable_by({ a: [pe_math.Vec3; 3], b: [pe_math.Vec3; 3] =>
+        let ca = vec3_get(a[0u64], axis) + vec3_get(a[1u64], axis) + vec3_get(a[2u64], axis)
+        let cb = vec3_get(b[0u64], axis) + vec3_get(b[1u64], axis) + vec3_get(b[2u64], axis)
+        f32_total_ord(ca, cb)
+    })
+    for i in 0u64..count { tris[first + i] = sub[i] }
+    glass_tree_split(mut nodes, mut tris, first, half)
+    let right = nodes.len()
+    glass_tree_split(mut nodes, mut tris, first + half, count - half)
+    nodes[at].first = right.to_u32()
+    nodes[at].count = 0u32
+}
+
+@deterministic
+priv fn GlassTriTree.build(move tris: Vec<[pe_math.Vec3; 3]>) -> GlassTriTree {
+    let nodes = Vec.with_capacity<GlassTriNode>(tris.len() / 2u64 + 1u64)
+    let n = tris.len()
+    if n > 0u64 { glass_tree_split(mut nodes, mut tris, 0u64, n) }
+    GlassTriTree { nodes: move nodes, tris: move tris }
+}
+
+@deterministic
+priv fn GlassTriTree.nearest(tree: GlassTriTree, origin: pe_math.Vec3, dir: pe_math.Vec3, near: f32, far_in: f32) -> f32 {
+    if tree.nodes.is_empty() { return far_in }
+    let far = far_in
+    let inv = pe_math.Vec3.new(1.0f32 / dir.x, 1.0f32 / dir.y, 1.0f32 / dir.z)
+    let stack: [u32; 64] = [0u32; 64]
+    let top: u64 = 1u64
+    while top > 0u64 {
+        top -= 1u64
+        let idx = stack[top].to_u64()
+        let nd = tree.nodes[idx]
+        let a = nd.lo.sub(origin).mul(inv)
+        let b = nd.hi.sub(origin).mul(inv)
+        // NaN-safe slab check matching Rust glam `min`/`max`: if a ray component is 0 inside the slab, 0*inf = NaN, which keeps the node.
+        let lo_v = a.min(b)
+        let hi_v = a.max(b)
+        let enter = pe_math.f32_max(pe_math.f32_max(lo_v.x, pe_math.f32_max(lo_v.y, lo_v.z)), near)
+        let exit = pe_math.f32_min(pe_math.f32_min(hi_v.x, pe_math.f32_min(hi_v.y, hi_v.z)), far)
+        if enter > exit { continue }
+        if nd.count == 0u32 {
+            if top + 2u64 <= 64u64 {
+                stack[top] = nd.first
+                stack[top + 1u64] = idx.to_u32() + 1u32
+                top += 2u64
+            }
+            continue
+        }
+        let f0 = nd.first.to_u64()
+        let f1 = f0 + nd.count.to_u64()
+        for ti in f0..f1 {
+            let t = tree.tris[ti]
+            let e1 = t[1u64].sub(t[0u64])
+            let e2 = t[2u64].sub(t[0u64])
+            let p = dir.cross(e2)
+            let det = e1.dot(p)
+            if std.f32.abs(det) < 1e-20f32 { continue }
+            let s = origin.sub(t[0u64])
+            let u = s.dot(p) / det
+            if u < 0.0f32 || u > 1.0f32 { continue }
+            let q = s.cross(e1)
+            let v = dir.dot(q) / det
+            if v < 0.0f32 || u + v > 1.0f32 { continue }
+            let dist = e2.dot(q) / det
+            if dist >= near && dist < far { far = dist }
+        }
+    }
+    far
+}
+
+@derive(Copy)
+priv struct GlassFaceSample {
+    from: pe_math.Vec3
+    normal: pe_math.Vec3
+    area: f32
+}
+
+/// For faces looking along X, Y, Z: median depth behind them and total area (`visual/glass.rs::Depth`).
+@derive(Copy, Eq, Show)
+pub struct GlassDepth {
+    pub axes: [[f32; 2]; 3]
+}
+
+@deterministic
+pub fn GlassDepth.measure(vertices: [art.ModelVertex], indices: [u32]) -> Option<GlassDepth> {
+    let nv = vertices.len()
+    let faces0 = Vec.new<GlassFaceSample>()
+    let faces1 = Vec.new<GlassFaceSample>()
+    let faces2 = Vec.new<GlassFaceSample>()
+    let tris = Vec.new<[pe_math.Vec3; 3]>()
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    let n_tri = indices.len() / 3u64
+    for t in 0u64..n_tri {
+        let i0 = indices[t * 3u64].to_u64()
+        let i1 = indices[t * 3u64 + 1u64].to_u64()
+        let i2 = indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { return .None }
+        let v0 = vertices[i0]; let v1 = vertices[i1]; let v2 = vertices[i2]
+        let p0 = pe_math.Vec3.from_array(v0.pos)
+        let p1 = pe_math.Vec3.from_array(v1.pos)
+        let p2 = pe_math.Vec3.from_array(v2.pos)
+        let across = p1.sub(p0).cross(p2.sub(p0))
+        let area = across.length() * 0.5f32
+        if !(area > 0.0f32 && std.f32.is_finite(area)) { continue }
+        let outward = pe_math.Vec3.new(
+            v0.normal[0u64].to_f32() + v1.normal[0u64].to_f32() + v2.normal[0u64].to_f32(),
+            v0.normal[1u64].to_f32() + v1.normal[1u64].to_f32() + v2.normal[1u64].to_f32(),
+            v0.normal[2u64].to_f32() + v1.normal[2u64].to_f32() + v2.normal[2u64].to_f32(),
+        )
+        let sign: f32 = if across.dot(outward) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let normal = across.normalize().scale(sign)
+        let sz = normal.abs()
+        let sample = GlassFaceSample { from: p0.add(p1).add(p2).scale(1.0f32 / 3.0f32), normal, area }
+        if sz.x >= sz.y && sz.x >= sz.z { faces0.push(sample) }
+        else if sz.y >= sz.z { faces1.push(sample) }
+        else { faces2.push(sample) }
+        lo = lo.min(p0).min(p1).min(p2)
+        hi = hi.max(p0).max(p1).max(p2)
+        tris.push([p0, p1, p2])
+    }
+    if tris.is_empty() { return .None }
+    let tree = GlassTriTree.build(move tris)
+    let far = hi.sub(lo).length() * 1.01f32
+    let axes: [[f32; 2]; 3] = [[0.0f32; 2]; 3]
+    for ax in 0u64..3u64 {
+        let list: view Vec<GlassFaceSample> = if ax == 0u64 { faces0 } else if ax == 1u64 { faces1 } else { faces2 }
+        let area: f32 = 0.0f32
+        for i in 0u64..list.len() { area += list[i].area }
+        let depths = Vec.with_capacity<f32>(GLASS_DEPTH_RAYS)
+        let passed: f32 = 0.0f32
+        let next: u64 = 0u64
+        for i in 0u64..list.len() {
+            let f = list[i]
+            passed += f.area
+            while next < GLASS_DEPTH_RAYS && (next.to_f32() + 0.5f32) / GLASS_DEPTH_RAYS.to_f32() * area <= passed {
+                let d = tree.nearest(f.from, f.normal.neg(), far * 1e-5f32, far)
+                depths.push(if d < far { d } else { 0.0f32 })
+                next += 1u64
+            }
+        }
+        depths.sort_unstable_by({ a: f32, b: f32 => f32_total_ord(a, b) })
+        let med = if depths.is_empty() { 0.0f32 } else { depths[depths.len() / 2u64] }
+        axes[ax] = [med, area]
+    }
+    .Some(GlassDepth { axes })
+}
+
+/// Depth behind the largest faces of a piece drawn at `scale` (`visual/glass.rs::Depth::at`).
+@deterministic
+pub fn GlassDepth.at(d: GlassDepth, scale: pe_math.Vec3) -> f32 {
+    let s0 = d.axes[0u64][1u64] * scale.y * scale.z
+    let s1 = d.axes[1u64][1u64] * scale.z * scale.x
+    let s2 = d.axes[2u64][1u64] * scale.x * scale.y
+    let axis: u64 = if s0 >= s1 && s0 >= s2 { 0u64 } else if s1 >= s2 { 1u64 } else { 2u64 }
+    d.axes[axis][0u64] * vec3_get(scale, axis)
+}
+
+@derive(Copy, Eq, Show)
+priv struct GlassPaneSides {
+    middle: pe_math.Vec3
+    half: pe_math.Vec2
+    depth: f32
+    rim: pe_math.Vec3
+}
+
+/// A thin glass pane where it stands (`visual/pane.rs::Pane`).
+@derive(Copy, Eq, Show)
+pub struct GlassPane {
+    pub axis: u64
+    pub middle: pe_math.Vec3
+    pub half: pe_math.Vec2
+    pub depth: f32
+}
+
+/// Broad rectangular sides of a closed mesh across X, Y, Z (`visual/pane.rs::Panes`).
+@derive(Eq, Show)
+pub struct GlassPanes {
+    sides: [Option<GlassPaneSides>; 3]
+}
+
+@deterministic
+priv fn glass_find_sides(faces: [[pe_math.Vec3; 3]], normals: [pe_math.Vec3], axis: u64) -> Option<GlassPaneSides> {
+    let a = (axis + 1u64) % 3u64
+    let b = (axis + 2u64) % 3u64
+    let lo: f32 = std.f32.MAX
+    let hi: f32 = -std.f32.MAX
+    for i in 0u64..faces.len() {
+        for k in 0u64..3u64 {
+            let v = vec3_get(faces[i][k], axis)
+            if v < lo { lo = v }; if v > hi { hi = v }
+        }
+    }
+    let depth = hi - lo
+    let from0 = pe_math.Vec2.splat(std.f32.MAX); let to0 = pe_math.Vec2.splat(-std.f32.MAX); let sum0: f32 = 0.0f32
+    let from1 = pe_math.Vec2.splat(std.f32.MAX); let to1 = pe_math.Vec2.splat(-std.f32.MAX); let sum1: f32 = 0.0f32
+    let rim = pe_math.Vec3.zero()
+    for fi in 0u64..faces.len() {
+        let p = faces[fi]
+        let n0 = normals[fi * 3u64]; let n1 = normals[fi * 3u64 + 1u64]; let n2 = normals[fi * 3u64 + 2u64]
+        let area = p[1u64].sub(p[0u64]).cross(p[2u64].sub(p[0u64])).scale(0.5f32)
+        let tol = depth * 1e-3f32
+        let is_lo = std.f32.abs(vec3_get(p[0u64], axis) - lo) <= tol
+            && std.f32.abs(vec3_get(p[1u64], axis) - lo) <= tol
+            && std.f32.abs(vec3_get(p[2u64], axis) - lo) <= tol
+            && -vec3_get(n0, axis) > 0.995f32 && -vec3_get(n1, axis) > 0.995f32 && -vec3_get(n2, axis) > 0.995f32
+        let is_hi = std.f32.abs(vec3_get(p[0u64], axis) - hi) <= tol
+            && std.f32.abs(vec3_get(p[1u64], axis) - hi) <= tol
+            && std.f32.abs(vec3_get(p[2u64], axis) - hi) <= tol
+            && vec3_get(n0, axis) > 0.995f32 && vec3_get(n1, axis) > 0.995f32 && vec3_get(n2, axis) > 0.995f32
+        if is_lo {
+            for k in 0u64..3u64 {
+                let q = pe_math.Vec2.new(vec3_get(p[k], a), vec3_get(p[k], b))
+                from0 = from0.min(q); to0 = to0.max(q)
+            }
+            sum0 += std.f32.abs(vec3_get(area, axis))
+        } else if is_hi {
+            for k in 0u64..3u64 {
+                let q = pe_math.Vec2.new(vec3_get(p[k], a), vec3_get(p[k], b))
+                from1 = from1.min(q); to1 = to1.max(q)
+            }
+            sum1 += std.f32.abs(vec3_get(area, axis))
+        } else if std.f32.abs(vec3_get(n0, axis)) >= GLASS_PANE_SIDE - 0.05f32
+            || std.f32.abs(vec3_get(n1, axis)) >= GLASS_PANE_SIDE - 0.05f32
+            || std.f32.abs(vec3_get(n2, axis)) >= GLASS_PANE_SIDE - 0.05f32
+        {
+            return .None
+        } else {
+            rim = rim.add(area.abs())
+        }
+    }
+    let sz = to0.sub(from0)
+    let whole = sz.x * sz.y
+    let df = from0.sub(from1).abs().max(to0.sub(to1).abs())
+    let max_diff = pe_math.f32_max(df.x, df.y)
+    let max_sz = pe_math.f32_max(sz.x, sz.y)
+    let same = max_diff <= max_sz * 1e-3f32
+    let mid2 = from0.add(to0).scale(0.5f32)
+    let middle = pe_math.Vec3.splat((lo + hi) * 0.5f32)
+    middle = vec3_set(middle, a, mid2.x)
+    middle = vec3_set(middle, b, mid2.y)
+    let full0 = std.f32.abs(sum0 / whole - 1.0f32) < 2e-3f32
+    let full1 = std.f32.abs(sum1 / whole - 1.0f32) < 2e-3f32
+    if depth > 0.0f32 && whole > 0.0f32 && same && full0 && full1 {
+        .Some(GlassPaneSides { middle, half: sz.scale(0.5f32), depth, rim })
+    } else {
+        .None
+    }
+}
+
+@deterministic
+pub fn GlassPanes.find(vertices: [art.ModelVertex], indices: [u32]) -> Option<GlassPanes> {
+    let n_tri = indices.len() / 3u64
+    if indices.is_empty() || n_tri > GLASS_PANE_MOST { return .None }
+    let nv = vertices.len()
+    let i_first = indices[0u64].to_u64()
+    if i_first >= nv { return .None }
+    let base_color = vertices[i_first].color
+    let faces = Vec.with_capacity<[pe_math.Vec3; 3]>(n_tri)
+    let normals = Vec.with_capacity<pe_math.Vec3>(n_tri * 3u64)
+    for t in 0u64..n_tri {
+        let i0 = indices[t * 3u64].to_u64()
+        let i1 = indices[t * 3u64 + 1u64].to_u64()
+        let i2 = indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { return .None }
+        let v0 = vertices[i0]; let v1 = vertices[i1]; let v2 = vertices[i2]
+        if v0.color != base_color || v1.color != base_color || v2.color != base_color { return .None }
+        faces.push([pe_math.Vec3.from_array(v0.pos), pe_math.Vec3.from_array(v1.pos), pe_math.Vec3.from_array(v2.pos)])
+        normals.push(pe_math.Vec3.new(v0.normal[0u64].to_f32(), v0.normal[1u64].to_f32(), v0.normal[2u64].to_f32()).normalize_or_zero())
+        normals.push(pe_math.Vec3.new(v1.normal[0u64].to_f32(), v1.normal[1u64].to_f32(), v1.normal[2u64].to_f32()).normalize_or_zero())
+        normals.push(pe_math.Vec3.new(v2.normal[0u64].to_f32(), v2.normal[1u64].to_f32(), v2.normal[2u64].to_f32()).normalize_or_zero())
+    }
+    if !glass_mesh_is_closed(faces.view_of()) { return .None }
+    let s0 = glass_find_sides(faces.view_of(), normals.view_of(), 0u64)
+    let s1 = glass_find_sides(faces.view_of(), normals.view_of(), 1u64)
+    let s2 = glass_find_sides(faces.view_of(), normals.view_of(), 2u64)
+    if s0 is .None && s1 is .None && s2 is .None { return .None }
+    .Some(GlassPanes { sides: [s0, s1, s2] })
+}
+
+@deterministic
+pub fn GlassPanes.at(p: GlassPanes, place: pe_math.Mat4) -> Option<GlassPane> {
+    let ax = place.x_axis.truncate()
+    let ay = place.y_axis.truncate()
+    let az = place.z_axis.truncate()
+    let scale = pe_math.Vec3.new(ax.length(), ay.length(), az.length())
+    let min_s = pe_math.f32_min(scale.x, pe_math.f32_min(scale.y, scale.z))
+    if !(min_s > 0.0f32 && scale.is_finite()) { return .None }
+    let x = ax.scale(1.0f32 / scale.x)
+    let y = ay.scale(1.0f32 / scale.y)
+    let z = az.scale(1.0f32 / scale.z)
+    let skew = pe_math.f32_max(std.f32.abs(x.dot(y)), pe_math.f32_max(std.f32.abs(y.dot(z)), std.f32.abs(z.dot(x))))
+    if skew > 1e-3f32 { return .None }
+    for axis in 0u64..3u64 {
+        if p.sides[axis] is .Some(s) {
+            let across = pe_math.Vec2.new(vec3_get(scale, (axis + 1u64) % 3u64), vec3_get(scale, (axis + 2u64) % 3u64))
+            let size = s.half.scale(2.0f32).mul(across)
+            let depth = s.depth * vec3_get(scale, axis)
+            let rim = s.rim.x * scale.y * scale.z + s.rim.y * scale.z * scale.x + s.rim.z * scale.x * scale.y
+            let min_side = pe_math.f32_min(size.x, size.y)
+            if depth <= GLASS_PANE_DEEPEST && min_side >= depth * GLASS_PANE_WIDER && rim <= GLASS_PANE_RIM * (rim + 2.0f32 * size.x * size.y) {
+                return .Some(GlassPane { axis, middle: s.middle, half: s.half, depth })
+            }
+        }
+    }
+    .None
+}
+
+/// Scale and offset mapping a point along the pane's two broad axes to `[-1, 1]` (`visual/pane.rs::Pane::frame`).
+@deterministic
+pub fn GlassPane.frame(p: GlassPane) -> [f32; 4] {
+    let mx = vec3_get(p.middle, (p.axis + 1u64) % 3u64)
+    let my = vec3_get(p.middle, (p.axis + 2u64) % 3u64)
+    [1.0f32 / p.half.x, 1.0f32 / p.half.y, -mx / p.half.x, -my / p.half.y]
+}
+
+@deterministic
+priv fn mat4_inv_point3(m: pe_math.Mat4, pt: pe_math.Vec3) -> pe_math.Vec3 {
+    let c0 = m.x_axis.truncate()
+    let c1 = m.y_axis.truncate()
+    let c2 = m.z_axis.truncate()
+    let d = pt.sub(m.w_axis.truncate())
+    let r0 = c1.cross(c2)
+    let r1 = c2.cross(c0)
+    let r2 = c0.cross(c1)
+    let det = c0.dot(r0)
+    if std.f32.abs(det) < 1e-20f32 { return pe_math.Vec3.zero() }
+    let inv = 1.0f32 / det
+    pe_math.Vec3.new(r0.dot(d) * inv, r1.dot(d) * inv, r2.dot(d) * inv)
+}
+
+/// Metres from `from` to the nearest side of this pane standing at `place` (`visual/pane.rs::Pane::distance`).
+@deterministic
+pub fn GlassPane.distance(p: GlassPane, place: pe_math.Mat4, from: pe_math.Vec3) -> f32 {
+    let scale = pe_math.Vec3.new(place.x_axis.truncate().length(), place.y_axis.truncate().length(), place.z_axis.truncate().length())
+    let away = mat4_inv_point3(place, from).sub(p.middle).abs().mul(scale)
+    let a = (p.axis + 1u64) % 3u64
+    let b = (p.axis + 2u64) % 3u64
+    let out = pe_math.Vec3.new(
+        vec3_get(away, p.axis) - p.depth * 0.5f32,
+        vec3_get(away, a) - p.half.x * vec3_get(scale, a),
+        vec3_get(away, b) - p.half.y * vec3_get(scale, b),
+    )
+    out.max(pe_math.Vec3.zero()).length()
+}
+
+/// One connected body of a piece of glass (`visual/bodies.rs::Body`).
+pub struct GlassBody {
+    pub middle: pe_math.Vec3
+    pub first: u32
+    pub count: u32
+    pub depth: Option<GlassDepth>
+    pub panes: Option<GlassPanes>
+}
+
+@derive(Copy, Eq)
+priv struct GlassCornerKey {
+    cell: [i32; 3]
+    tri: u32
+}
+
+priv struct GlassBodyGroup {
+    bounds: TraceBounds
+    tris: Vec<u32>
+}
+
+@deterministic
+priv fn glass_dsu_root(mut up: Vec<u32>, i_in: u32) -> u32 {
+    let i = i_in
+    while up[i.to_u64()] != i {
+        let p = up[i.to_u64()]
+        up[i.to_u64()] = up[p.to_u64()]
+        i = up[i.to_u64()]
+    }
+    i
+}
+
+/// Splits a glass mesh into connected bodies, merging nested inner shells into their enclosing body
+/// (`visual/bodies.rs::split`). Returns an empty index vector when bodies already occupy contiguous runs.
+@deterministic
+pub fn glass_bodies_split(vertices: [art.ModelVertex], indices: [u32]) -> Option<(Vec<GlassBody>, Vec<u32>)> {
+    let n_tri = indices.len() / 3u64
+    if indices.is_empty() || n_tri > GLASS_BODY_TRIANGLES { return .None }
+    let nv = vertices.len()
+    let corners = Vec.with_capacity<pe_math.Vec3>(n_tri * 3u64)
+    let all = TraceBounds.empty()
+    for i in 0u64..(n_tri * 3u64) {
+        let vi = indices[i].to_u64()
+        if vi >= nv { return .None }
+        let p = pe_math.Vec3.from_array(vertices[vi].pos)
+        all = all.with(p)
+        corners.push(p)
+    }
+    let ext = all.hi.sub(all.lo)
+    let cell = pe_math.f32_max(pe_math.f32_max(ext.x, pe_math.f32_max(ext.y, ext.z)) * 1e-6f32, 1e-9f32)
+    let inv_cell = 1.0f32 / cell
+    let keys = Vec.with_capacity<GlassCornerKey>(corners.len())
+    for i in 0u64..corners.len() {
+        let d = corners[i].sub(all.lo).scale(inv_cell)
+        keys.push(GlassCornerKey {
+            cell: [std.f32.round(d.x).to_i32(), std.f32.round(d.y).to_i32(), std.f32.round(d.z).to_i32()]
+            tri: (i / 3u64).to_u32()
+        })
+    }
+    keys.sort_unstable_by({ a: GlassCornerKey, b: GlassCornerKey =>
+        let c = ivec3_cmp(a.cell, b.cell)
+        if c != .Equal { c } else { a.tri.cmp(b.tri) }
+    })
+    let up = Vec.with_capacity<u32>(n_tri)
+    for t in 0u64..n_tri { up.push(t.to_u32()) }
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let first_tri = keys[ki].tri
+        let kj = ki + 1u64
+        while kj < keys.len() && keys[kj].cell == keys[ki].cell {
+            let a = glass_dsu_root(mut up, first_tri)
+            let b = glass_dsu_root(mut up, keys[kj].tri)
+            if a < b { up[b.to_u64()] = a } else { up[a.to_u64()] = b }
+            kj += 1u64
+        }
+        ki = kj
+    }
+    // Group by root ID in ascending order of first triangle.
+    let root_to_group = Vec.filled<u32>(n_tri, 0xffff_ffffu32)
+    let found = Vec.new<GlassBodyGroup>()
+    for t in 0u64..n_tri {
+        let r = glass_dsu_root(mut up, t.to_u32()).to_u64()
+        let g_idx = root_to_group[r]
+        if g_idx == 0xffff_ffffu32 {
+            if found.len() >= GLASS_BODY_MOST * 2u64 { return .None }
+            g_idx = found.len().to_u32()
+            root_to_group[r] = g_idx
+            found.push(GlassBodyGroup { bounds: TraceBounds.empty(), tris: [] })
+        }
+        let gi = g_idx.to_u64()
+        found[gi].bounds = found[gi].bounds.with(corners[t * 3u64]).with(corners[t * 3u64 + 1u64]).with(corners[t * 3u64 + 2u64])
+        found[gi].tris.push(t.to_u32())
+    }
+    // Sort widest first so outer shells precede enclosed inner shells.
+    let ord = Vec.with_capacity<u64>(found.len())
+    for i in 0u64..found.len() { ord.push(i) }
+    ord.sort_by({ a: u64, b: u64 =>
+        let sa = found[a].bounds.hi.sub(found[a].bounds.lo).length_squared()
+        let sb = found[b].bounds.hi.sub(found[b].bounds.lo).length_squared()
+        f32_total_ord(sb, sa)
+    })
+    let whole = Vec.new<GlassBodyGroup>()
+    for oi in 0u64..ord.len() {
+        let g = found[ord[oi]]
+        let merged = false
+        for wi in 0u64..whole.len() {
+            let b = whole[wi].bounds
+            if b.lo.x <= g.bounds.lo.x && b.lo.y <= g.bounds.lo.y && b.lo.z <= g.bounds.lo.z
+                && b.hi.x >= g.bounds.hi.x && b.hi.y >= g.bounds.hi.y && b.hi.z >= g.bounds.hi.z
+            {
+                for ti in 0u64..g.tris.len() { whole[wi].tris.push(g.tris[ti]) }
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            let tris_copy = Vec.with_capacity<u32>(g.tris.len())
+            for ti in 0u64..g.tris.len() { tris_copy.push(g.tris[ti]) }
+            whole.push(GlassBodyGroup { bounds: g.bounds, tris: move tris_copy })
+        }
+    }
+    if whole.len() > GLASS_BODY_MOST { return .None }
+    let placed = true
+    for wi in 0u64..whole.len() {
+        let list = whole[wi].tris.view_of()
+        if list.is_empty() { placed = false; break }
+        let mn = list[0u64]; let mx = list[0u64]
+        for i in 1u64..list.len() {
+            if list[i] < mn { mn = list[i] }
+            if list[i] > mx { mx = list[i] }
+        }
+        if (mx - mn + 1u32).to_u64() != list.len() { placed = false; break }
+    }
+    let order = Vec.with_capacity<u32>(if placed { 0u64 } else { indices.len() })
+    let bodies = Vec.with_capacity<GlassBody>(whole.len())
+    for wi in 0u64..whole.len() {
+        if placed {
+            whole[wi].tris.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
+        }
+        let own = Vec.with_capacity<u32>(whole[wi].tris.len() * 3u64)
+        for ti in 0u64..whole[wi].tris.len() {
+            let base = whole[wi].tris[ti].to_u64() * 3u64
+            own.push(indices[base]); own.push(indices[base + 1u64]); own.push(indices[base + 2u64])
+        }
+        let first_idx = if placed { whole[wi].tris[0u64] * 3u32 } else { order.len().to_u32() }
+        let body = GlassBody {
+            middle: whole[wi].bounds.center()
+            first: first_idx
+            count: own.len().to_u32()
+            depth: GlassDepth.measure(vertices, own.view_of())
+            panes: GlassPanes.find(vertices, own.view_of())
+        }
+        if !placed {
+            for k in 0u64..own.len() { order.push(own[k]) }
+        }
+        bodies.push(move body)
+    }
+    .Some((move bodies, move order))
+}
+
+/// Reorders `indices` in-place so each glass body occupies one contiguous run (`visual/bodies.rs::arrange`).
+@deterministic
+pub fn glass_bodies_arrange(vertices: [art.ModelVertex], mut indices: Vec<u32>) {
+    if glass_bodies_split(vertices, indices.view_of()) is .Some((_, order)) {
+        if !order.is_empty() {
+            for i in 0u64..order.len() { indices[i] = order[i] }
+        }
+    }
+}

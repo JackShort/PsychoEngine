@@ -1,0 +1,250 @@
+/// The thermal pass of the erosion: loose rock slides down slopes that are too steep.
+namespace pe_terrain
+
+/// Moves rock from each cell to its lower neighbours for one iteration. Reads the heights of the last pass
+/// and adds up the changes, so that the order of the cells does not matter.
+/// Returns `total_talus_moved` with the volume of this iteration added.
+@deterministic
+priv fn erode_thermal_pass(
+    mut field: TerrainField,
+    thm: ThermalParams,
+    seed: u32,
+    iter: u32,
+    has_mask: bool,
+    mask: [f32],
+    use_par: bool,
+    chunk_cells: u64,
+    cell_area: f32,
+    nbr_dists: [f32; 8],
+    talus_thresh: [f32; 8],
+    talus_max_slope: f32,
+    crumble_thresh_slope: f32,
+    mut thm_buf: Vec<ThermalCellOut>,
+    mut delta_h: Vec<f32>,
+    mut talus_acc: Vec<f32>,
+    moved_before: f64,
+) -> f64 {
+    let cols = field.cols
+    let rows = field.rows
+    let len = field.len()
+    let min_y = field.bounds.min_y
+    let max_y = field.bounds.max_y
+    let total_talus_moved = moved_before
+    for i in 0u64..len { delta_h[i] = 0.0f32 }
+    let cols_i = cols.to_i64()
+    let rows_i = rows.to_i64()
+    let h_ro_t = field.heights.view_of()
+    let m_ro_t = mask
+
+    if use_par {
+        let nbr_off: [i64; 8] = [-1i64, 1i64, -cols_i, cols_i, -cols_i - 1i64, -cols_i + 1i64, cols_i - 1i64, cols_i + 1i64]
+        let fast_thermal = !has_mask && thm.crumble <= 0.0f32
+        std.sync.SimPool.par_chunks_mut<ThermalCellOut>(mut thm_buf.items.slice_mut(0u64, len), chunk_cells, |ci, mut dst| {
+            let z0 = ci * EROSION_PAR_ROWS_PER_CHUNK
+            let rcnt = dst.len() / cols
+            for dz in 0u64..rcnt {
+                let iz = z0 + dz
+                let iz_i = iz.to_i64()
+                let row_off = iz * cols
+                let d_off = dz * cols
+                let z_interior = iz > 0u64 && iz + 1u64 < rows
+                for ix in 0u64..cols {
+                    let i = row_off + ix
+                    if fast_thermal && z_interior && ix > 0u64 && ix + 1u64 < cols {
+                        let h_i = h_ro_t[i]
+                        let i_s = i.to_i64()
+                        let excess: [f32; 8] = [0.0f32; 8]
+                        let nbr_k: [u8; 8] = [0u8; 8]
+                        let count: u64 = 0u64
+                        let sum_excess: f32 = 0.0f32
+                        let max_excess: f32 = 0.0f32
+                        for k in 0u64..8u64 {
+                            let n_idx = (i_s + nbr_off[k]).to_u64()
+                            let raw_ex = h_i - h_ro_t[n_idx] - talus_thresh[k]
+                            if raw_ex > 0.0f32 {
+                                excess[count] = raw_ex
+                                nbr_k[count] = k.to_u8()
+                                sum_excess += raw_ex
+                                if raw_ex > max_excess { max_excess = raw_ex }
+                                count += 1u64
+                            }
+                        }
+                        if count > 0u64 && sum_excess > 1.0e-12f32 {
+                            let rec = ThermalCellOut.zero()
+                            let total_out = thm.rate * 0.5f32 * max_excess
+                            let inv_sum = 1.0f32 / sum_excess
+                            rec.total_out = total_out
+                            rec.count = count.to_u8()
+                            for j in 0u64..count {
+                                rec.dir_k[j] = nbr_k[j]
+                                rec.amt[j] = total_out * (excess[j] * inv_sum)
+                            }
+                            dst[d_off + ix] = rec
+                        } else {
+                            dst[d_off + ix].count = 0u8
+                        }
+                        continue
+                    }
+                    let mask_i = if has_mask { m_ro_t[i] } else { 1.0f32 }
+                    if mask_i <= 0.0f32 {
+                        dst[d_off + ix].count = 0u8
+                        continue
+                    }
+                    let ix_i = ix.to_i64()
+                    let h_i = h_ro_t[i]
+                    let eff_slope = if thm.crumble > 0.0f32 {
+                        let steepest: f32 = 0.0f32
+                        for k in 0u64..8u64 {
+                            let nx = ix_i + COMPASS_8_DX[k]
+                            let nz = iz_i + COMPASS_8_DZ[k]
+                            if nx >= 0i64 && nx < cols_i && nz >= 0i64 && nz < rows_i {
+                                let n_idx = nz.to_u64() * cols + nx.to_u64()
+                                let s = (h_i - h_ro_t[n_idx]) / nbr_dists[k]
+                                if s > steepest { steepest = s }
+                            }
+                        }
+                        if steepest <= crumble_thresh_slope {
+                            dst[d_off + ix].count = 0u8
+                            continue
+                        }
+                        let rnd = hash_cell_iter(ix.to_u32(), iz.to_u32(), seed, iter)
+                        let destab = pe_math.f32_clamp(thm.crumble * EROSION_CRUMBLE_RELIEF * rnd, 0.0f32, 0.5f32)
+                        talus_max_slope * (1.0f32 - destab)
+                    } else { talus_max_slope }
+
+                    let excess: [f32; 8] = [0.0f32; 8]
+                    let nbr_k: [u8; 8] = [0u8; 8]
+                    let count: u64 = 0u64
+                    let sum_excess: f32 = 0.0f32
+                    let max_excess: f32 = 0.0f32
+                    for k in 0u64..8u64 {
+                        let nx = ix_i + COMPASS_8_DX[k]
+                        let nz = iz_i + COMPASS_8_DZ[k]
+                        if nx >= 0i64 && nx < cols_i && nz >= 0i64 && nz < rows_i {
+                            let n_idx = nz.to_u64() * cols + nx.to_u64()
+                            let pair_mask = if has_mask { pe_math.f32_min(mask_i, m_ro_t[n_idx]) } else { 1.0f32 }
+                            if pair_mask > 0.0f32 {
+                                let raw_ex = h_i - h_ro_t[n_idx] - eff_slope * nbr_dists[k]
+                                if raw_ex > 0.0f32 {
+                                    let ex = raw_ex * pair_mask
+                                    excess[count] = ex
+                                    nbr_k[count] = k.to_u8()
+                                    sum_excess += ex
+                                    if ex > max_excess { max_excess = ex }
+                                    count += 1u64
+                                }
+                            }
+                        }
+                    }
+                    if count > 0u64 && sum_excess > 1.0e-12f32 {
+                        let rec = ThermalCellOut.zero()
+                        let total_out = thm.rate * 0.5f32 * max_excess
+                        let inv_sum = 1.0f32 / sum_excess
+                        rec.total_out = total_out
+                        rec.count = count.to_u8()
+                        for j in 0u64..count {
+                            rec.dir_k[j] = nbr_k[j]
+                            rec.amt[j] = total_out * (excess[j] * inv_sum)
+                        }
+                        dst[d_off + ix] = rec
+                    } else {
+                        dst[d_off + ix].count = 0u8
+                    }
+                }
+            }
+        })
+        for iz in 0u64..rows {
+            let iz_i = iz.to_i64()
+            let row_off = iz * cols
+            for ix in 0u64..cols {
+                let i = row_off + ix
+                if thm_buf[i].count > 0u8 {
+                    let rec = thm_buf[i]
+                    let ix_i = ix.to_i64()
+                    delta_h[i] -= rec.total_out
+                    let cnt = rec.count.to_u64()
+                    for j in 0u64..cnt {
+                        let k = rec.dir_k[j].to_u64()
+                        let nx = (ix_i + COMPASS_8_DX[k]).to_u64()
+                        let nz = (iz_i + COMPASS_8_DZ[k]).to_u64()
+                        let d = nz * cols + nx
+                        let tr = rec.amt[j]
+                        delta_h[d] += tr
+                        talus_acc[d] += tr
+                    }
+                    total_talus_moved += rec.total_out.to_f64() * cell_area.to_f64()
+                }
+            }
+        }
+    } else {
+        for iz in 0u64..rows {
+            let iz_i = iz.to_i64()
+            let row_off = iz * cols
+            for ix in 0u64..cols {
+                let i = row_off + ix
+                let mask_i = if has_mask { m_ro_t[i] } else { 1.0f32 }
+                if mask_i <= 0.0f32 { continue }
+                let ix_i = ix.to_i64()
+                let h_i = h_ro_t[i]
+                let eff_slope = if thm.crumble > 0.0f32 {
+                    let steepest: f32 = 0.0f32
+                    for k in 0u64..8u64 {
+                        let nx = ix_i + COMPASS_8_DX[k]
+                        let nz = iz_i + COMPASS_8_DZ[k]
+                        if nx >= 0i64 && nx < cols_i && nz >= 0i64 && nz < rows_i {
+                            let n_idx = nz.to_u64() * cols + nx.to_u64()
+                            let s = (h_i - h_ro_t[n_idx]) / nbr_dists[k]
+                            if s > steepest { steepest = s }
+                        }
+                    }
+                    if steepest > crumble_thresh_slope {
+                        let rnd = hash_cell_iter(ix.to_u32(), iz.to_u32(), seed, iter)
+                        let destab = pe_math.f32_clamp(thm.crumble * EROSION_CRUMBLE_RELIEF * rnd, 0.0f32, 0.5f32)
+                        talus_max_slope * (1.0f32 - destab)
+                    } else { talus_max_slope }
+                } else { talus_max_slope }
+
+                let excess: [f32; 8] = [0.0f32; 8]
+                let nbr_idx: [u64; 8] = [0u64; 8]
+                let count: u64 = 0u64
+                let sum_excess: f32 = 0.0f32
+                let max_excess: f32 = 0.0f32
+                for k in 0u64..8u64 {
+                    let nx = ix_i + COMPASS_8_DX[k]
+                    let nz = iz_i + COMPASS_8_DZ[k]
+                    if nx >= 0i64 && nx < cols_i && nz >= 0i64 && nz < rows_i {
+                        let n_idx = nz.to_u64() * cols + nx.to_u64()
+                        let pair_mask = if has_mask { pe_math.f32_min(mask_i, m_ro_t[n_idx]) } else { 1.0f32 }
+                        if pair_mask > 0.0f32 {
+                            let raw_ex = h_i - h_ro_t[n_idx] - eff_slope * nbr_dists[k]
+                            if raw_ex > 0.0f32 {
+                                let ex = raw_ex * pair_mask
+                                excess[count] = ex
+                                nbr_idx[count] = n_idx
+                                sum_excess += ex
+                                if ex > max_excess { max_excess = ex }
+                                count += 1u64
+                            }
+                        }
+                    }
+                }
+                if count > 0u64 && sum_excess > 1.0e-12f32 {
+                    let total_out = thm.rate * 0.5f32 * max_excess
+                    delta_h[i] -= total_out
+                    let inv_sum = 1.0f32 / sum_excess
+                    for j in 0u64..count {
+                        let transfer = total_out * (excess[j] * inv_sum)
+                        let d = nbr_idx[j]
+                        delta_h[d] += transfer
+                        talus_acc[d] += transfer
+                    }
+                    total_talus_moved += total_out.to_f64() * cell_area.to_f64()
+                }
+            }
+        }
+    }
+    for i in 0u64..len {
+        field.heights[i] = pe_math.f32_clamp(field.heights[i] + delta_h[i], min_y, max_y)
+    }
+    total_talus_moved
+}

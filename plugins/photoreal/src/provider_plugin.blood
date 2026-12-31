@@ -1,0 +1,716 @@
+/// `PhotorealRenderState` and `PhotorealRenderPlugin`.
+namespace pe_photoreal
+
+// ---------------------------------------------------------------------------
+// 3. `PhotorealRenderPlugin` & `PhotorealRenderState` (RVT + Eye Photoreal)
+// ---------------------------------------------------------------------------
+
+/// Input descriptor for standalone `pe_plugin.RenderPlugin.prepare(...)` calls.
+pub struct PhotorealFrameInput {
+    pub rvt_enabled: bool = false
+    pub eye_enabled: bool = false
+    pub width: u32 = 1u32
+    pub height: u32 = 1u32
+    pub depth_view_id: u32 = 0u32
+    pub ground_y: f32 = 0.0f32
+    pub exposure: f32 = 1.0f32
+    pub fov_y_rad: f32 = 0.78539816f32
+    pub sun_color: pe_math.Vec3 = pe_math.vec3(1.0f32, 0.96f32, 0.90f32)
+    pub ambient_luma: f32 = 0.18f32
+    pub target: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub eyes: Vec<EyeSceneInstance> = []
+}
+
+/// Persistent GPU & configuration state for `PhotorealRenderPlugin` (RVT + Photorealistic Eye).
+/// Strictly O(1) dormant: holds `0` GPU resources until `rvt` or `eye_photoreal` is enabled!
+pub struct PhotorealRenderState {
+    // RVT
+    pub rvt_config: RvtConfig = RvtConfig {}
+    pub rvt_pending_decals: Vec<RvtDecalStampGpu> = []
+    rvt: Option<RvtStage> = .None
+    rvt_active: bool = false
+    rvt_baked_this_frame: bool = false
+    rvt_last_cam: Option<RvtFeedbackCameraGpu> = .None
+    rvt_last_comp: Option<RvtCompositeUniformsGpu> = .None
+    pub last_rvt_used: bool = false
+    pub last_rvt_baked_pages: u32 = 0u32
+
+    // Cinematic Eye Photorealism
+    pub eye_preset: EyeIrisPreset = .HazelGreen
+    pub eye_optics_override: Option<EyeOpticsParamsGpu> = .None
+    pub eye_view_override: Option<EyeViewParamsGpu> = .None
+    pub eye_instances: Vec<EyeSceneInstance> = []
+    eye: Option<EyePhotorealStage> = .None
+    eye_active: bool = false
+    pub last_eye_used: bool = false
+    last_eye_target_img: Option<pe_gpu_abi.Image> = .None
+
+    pub active: bool = false
+    pub fault: Option<str> = .None
+}
+
+pub fn PhotorealRenderState.dormant() -> PhotorealRenderState {
+    PhotorealRenderState {}
+}
+
+@inline
+pub fn PhotorealRenderState.has_rvt(s: view PhotorealRenderState) -> bool {
+    !(s.rvt is .None)
+}
+
+@inline
+pub fn PhotorealRenderState.has_eye_photoreal(s: view PhotorealRenderState) -> bool {
+    !(s.eye is .None)
+}
+
+@inline
+pub fn PhotorealRenderState.has_gpu(s: view PhotorealRenderState) -> bool {
+    s.has_rvt() || s.has_eye_photoreal()
+}
+
+@inline
+pub fn PhotorealRenderState.uses_rvt(s: view PhotorealRenderState) -> bool {
+    s.last_rvt_used
+}
+
+@inline
+pub fn PhotorealRenderState.uses_eye_photoreal(s: view PhotorealRenderState) -> bool {
+    s.last_eye_used
+}
+
+pub fn PhotorealRenderState.rvt_stats(s: view PhotorealRenderState) -> Option<RvtStats> {
+    match s.rvt {
+        .Some(st) => .Some(st.stats())
+        .None => .None
+    }
+}
+
+@inline
+pub fn PhotorealRenderState.eye_photoreal_draws(s: view PhotorealRenderState) -> u64 {
+    match s.eye {
+        .Some(st) => st.draws
+        .None => 0u64
+    }
+}
+
+@inline
+pub fn PhotorealRenderState.eye_photoreal_target_image(s: view PhotorealRenderState) -> Option<pe_gpu_abi.Image> {
+    if s.last_eye_used { s.last_eye_target_img } else { .None }
+}
+
+pub fn PhotorealRenderState.set_rvt_config(
+    mut s: PhotorealRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    cfg: RvtConfig,
+) {
+    s.rvt_config = cfg.clamped()
+    s.release_rvt(mut dev)
+}
+
+pub fn PhotorealRenderState.push_rvt_decal(mut s: PhotorealRenderState, decal: RvtDecalStampGpu) {
+    s.rvt_pending_decals.push(decal)
+}
+
+pub fn PhotorealRenderState.ingest_rvt_feedback_bytes(
+    mut s: PhotorealRenderState,
+    feedback_bytes: [u8],
+    frame_num: u64,
+) -> RvtDemandResult {
+    let out = RvtDemandResult {}
+    if std.mem.replace(mut s.rvt, Option<RvtStage>.None) is .Some(st_in) {
+        let st = move st_in
+        out = st.ingest_gpu_feedback(feedback_bytes, frame_num)
+        s.rvt = .Some(move st)
+    }
+    out
+}
+
+pub fn PhotorealRenderState.set_eye_photoreal_preset(mut s: PhotorealRenderState, preset: EyeIrisPreset) {
+    s.eye_preset = preset
+}
+
+pub fn PhotorealRenderState.set_eye_photoreal_overrides(
+    mut s: PhotorealRenderState,
+    optics: Option<EyeOpticsParamsGpu>,
+    view_u: Option<EyeViewParamsGpu>,
+) {
+    s.eye_optics_override = optics
+    s.eye_view_override = view_u
+}
+
+pub fn PhotorealRenderState.push_eye_instance(
+    mut s: PhotorealRenderState,
+    world_pos: pe_math.Vec3,
+    radius: f32,
+    look_dir: pe_math.Vec3,
+    preset: EyeIrisPreset = .HazelGreen,
+) {
+    if s.eye_instances.len().to_u32() >= EYE_MAX_OVERLAY_INSTANCES { return }
+    s.eye_instances.push(EyeSceneInstance { world_pos, radius, look_dir, preset, depth_bias: 0.0f32 })
+}
+
+pub fn PhotorealRenderState.clear_eye_instances(mut s: PhotorealRenderState) {
+    s.eye_instances.clear()
+}
+
+@inline
+pub fn PhotorealRenderState.eye_instance_count(s: view PhotorealRenderState) -> u64 {
+    s.eye_instances.len()
+}
+
+pub fn PhotorealRenderState.release_rvt(mut s: PhotorealRenderState, mut dev: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut s.rvt, Option<RvtStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.retire(mut dev)
+    }
+    s.rvt_active = false
+    s.rvt_baked_this_frame = false
+    s.rvt_last_cam = .None
+    s.rvt_last_comp = .None
+    s.last_rvt_used = false
+    s.last_rvt_baked_pages = 0u32
+    s.active = s.eye_active
+}
+
+pub fn PhotorealRenderState.release_eye_photoreal(mut s: PhotorealRenderState, mut dev: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut s.eye, Option<EyePhotorealStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.retire(mut dev)
+    }
+    s.eye_active = false
+    s.last_eye_used = false
+    s.last_eye_target_img = .None
+    s.active = s.rvt_active
+}
+
+pub fn PhotorealRenderState.sync_render_toggles(
+    mut s: PhotorealRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    toggles: pe_render.RenderToggles,
+) {
+    if !toggles.rvt && s.has_rvt() { s.release_rvt(mut dev) }
+    if !toggles.eye_photoreal && s.has_eye_photoreal() { s.release_eye_photoreal(mut dev) }
+}
+
+pub fn PhotorealRenderState.retire(mut s: PhotorealRenderState, mut dev: pe_gpu_abi.GpuDevice) {
+    s.release_rvt(mut dev)
+    s.release_eye_photoreal(mut dev)
+    s.active = false
+    s.fault = .None
+}
+
+pub fn PhotorealRenderState.give_back(mut s: PhotorealRenderState, mut k: pe_render.Keeper) {
+    s.retire(mut k.dev)
+}
+
+pub fn PhotorealRenderState.check(s: view PhotorealRenderState) -> Result<(), str> {
+    if s.fault is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+priv fn PhotorealRenderState.make_eye_params(
+    s: view PhotorealRenderState,
+    sun_dir_raw: pe_math.Vec3,
+    sun_rgb: pe_math.Vec3,
+    exposure: f32,
+    seconds: f32,
+    fov_rad: f32,
+    w: u32,
+    h: u32,
+) -> (EyeOpticsParamsGpu, EyeViewParamsGpu) {
+    let sun_dir = if sun_dir_raw.length_squared() > 1.0e-6f32 {
+        sun_dir_raw.normalize()
+    } else {
+        pe_math.vec3(0.45f32, 0.70f32, 0.55f32).normalize()
+    }
+    let scene_nits = pe_math.f32_max(exposure * 180.0f32, 1.0f32)
+    let optics = match s.eye_optics_override {
+        .Some(ov) => ov
+        .None => EyeOpticsParamsGpu.from_preset(s.eye_preset, 0.28f32, sun_dir)
+            .with_exposure_luminance(scene_nits)
+            .with_tear_meniscus(1.0f32, seconds)
+    }
+    let view_u = match s.eye_view_override {
+        .Some(ov) => ov
+        .None => {
+            let base = EyeViewParamsGpu.default_closeup(w, h)
+            let cp = base.cam_pos_fov.to_array()
+            let vp = base.viewport_exp.to_array()
+            EyeViewParamsGpu {
+                cam_pos_fov: f32x4(cp[0u64], cp[1u64], cp[2u64], pe_math.f32_clamp(fov_rad, 0.35f32, 1.25f32))
+                gaze_scale: base.gaze_scale
+                light_col_amb: f32x4(sun_rgb.x, sun_rgb.y, sun_rgb.z, 0.24f32)
+                viewport_exp: f32x4(w.to_f32(), h.to_f32(), pe_math.f32_max(exposure, 0.1f32), vp[3u64])
+            }
+        }
+    }
+    (optics, view_u)
+}
+
+priv fn PhotorealRenderState.prepare_rvt_core(
+    mut s: PhotorealRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    inv_clip: pe_math.Mat4,
+    eye_pos: pe_math.Vec3,
+    target_pos: pe_math.Vec3,
+    ground_y: f32,
+    sun_dir: pe_math.Vec3,
+    sun_strength: f32,
+    ambient_luma: f32,
+    frame_num: u64,
+    depth_view_id: u32,
+    init_layers: [RvtTerrainLayerGpu],
+) fails { pe_gpu_abi.AbiError } {
+    if s.rvt is .None {
+        let made = RvtStage.create_on_device(mut dev, s.rvt_config)?
+        if !init_layers.is_empty() {
+            made.set_terrain_layers_on_device(mut dev, init_layers)?
+        } else {
+            let def_layers = rvt_default_terrain_layers(16u32)
+            made.set_terrain_layers_on_device(mut dev, def_layers.view_of())?
+        }
+        s.rvt = .Some(move made)
+    }
+    let prepared_bakes = 0u32
+    if std.mem.replace(mut s.rvt, Option<RvtStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let a_err: Option<pe_gpu_abi.AbiError> = .None
+        if !s.rvt_pending_decals.is_empty() {
+            for i in 0u64..s.rvt_pending_decals.len() {
+                st.push_decal(s.rvt_pending_decals[i])
+            }
+            s.rvt_pending_decals.clear()
+            if (try st.upload_decals_on_device(mut dev)) is .Err(err) { a_err = .Some(err) }
+        }
+        if a_err is .None {
+            let keys = Vec.with_capacity<u32>(48u64)
+            let max_mip = if st.pool.mip_count > 0u32 { st.pool.mip_count - 1u32 } else { 0u32 }
+            keys.push(rvt_pack_vpage_key(0u32, 0u32, max_mip))
+            for di in 0u64..std.num.min(st.decals_cpu.len(), 16u64) {
+                let ch = st.decals_cpu[di].center_half.to_array()
+                let (dx, dy) = st.pool.world_to_vpage(ch[0u64], ch[1u64], 0u32)
+                keys.push(rvt_pack_vpage_key(dx, dy, 0u32))
+            }
+            let foci: [[f32; 2]; 2] = [
+                [target_pos.x, target_pos.z],
+                [eye_pos.x, eye_pos.z],
+            ]
+            for fi in 0u64..2u64 {
+                let fine_mip = if fi == 0u64 { 0u32 } else { std.num.min(1u32, max_mip) }
+                let (cx, cy) = st.pool.world_to_vpage(foci[fi][0u64], foci[fi][1u64], fine_mip)
+                let side = st.pool.mip_sides[fine_mip.to_u64()]
+                for dy in 0u32..3u32 {
+                    for dx in 0u32..3u32 {
+                        let px = if cx + dx > 0u32 { std.num.min(cx + dx - 1u32, side - 1u32) } else { 0u32 }
+                        let py = if cy + dy > 0u32 { std.num.min(cy + dy - 1u32, side - 1u32) } else { 0u32 }
+                        keys.push(rvt_pack_vpage_key(px, py, fine_mip))
+                    }
+                }
+            }
+            let ndc_xs: [f32; 3] = [-0.65f32, 0.0f32, 0.65f32]
+            let ndc_ys: [f32; 3] = [-0.75f32, -0.35f32, 0.15f32]
+            for ny in ndc_ys {
+                for nx in ndc_xs {
+                    let hn = inv_clip.mul_vec4(pe_math.vec4(nx, ny, 1.0f32, 1.0f32))
+                    let hf = inv_clip.mul_vec4(pe_math.vec4(nx, ny, 0.0f32, 1.0f32))
+                    let pn = hn.truncate().scale(1.0f32 / pe_math.f32_max(std.f32.abs(hn.w), 1.0e-6f32))
+                    let pf = hf.truncate().scale(1.0f32 / pe_math.f32_max(std.f32.abs(hf.w), 1.0e-6f32))
+                    let rd = pf.sub(pn).normalize()
+                    if rd.y < -0.02f32 {
+                        let t_hit = pe_math.f32_clamp((ground_y - eye_pos.y) / rd.y, 0.5f32, 128.0f32)
+                        let hx = eye_pos.x + rd.x * t_hit
+                        let hz = eye_pos.z + rd.z * t_hit
+                        let (vx, vy) = st.pool.world_to_vpage(hx, hz, 0u32)
+                        keys.push(rvt_pack_vpage_key(vx, vy, 0u32))
+                    }
+                }
+            }
+            let fb_bytes = Vec.with_capacity<u8>((keys.len() + 1u64) * 4u64)
+            photoreal_push_u32_le(mut fb_bytes, keys.len().to_u32())
+            for ki in 0u64..keys.len() { photoreal_push_u32_le(mut fb_bytes, keys[ki]) }
+            let _ = st.ingest_gpu_feedback(fb_bytes.view_of(), frame_num)
+            match try st.prepare_bake_on_device(mut dev) {
+                .Ok(n) => { prepared_bakes = n }
+                .Err(err) => { a_err = .Some(err) }
+            }
+        }
+        if a_err is .None {
+            let cam = RvtFeedbackCameraGpu.from_camera(
+                inv_clip, eye_pos, 0.0f32, st.cfg.feedback_width, st.cfg.feedback_height, frame_num.to_u32(),
+            )
+            let comp_u = RvtCompositeUniformsGpu.make(
+                inv_clip, eye_pos, ground_y, sun_dir, sun_strength, ambient_luma,
+            )
+            if (try st.prepare_feedback_and_composite_on_device(mut dev, cam, comp_u, depth_view_id)) is .Err(err) {
+                a_err = .Some(err)
+            } else {
+                s.rvt_last_cam = .Some(cam)
+                s.rvt_last_comp = .Some(move comp_u)
+            }
+        }
+        s.rvt = .Some(move st)
+        if a_err is .Some(err) { fail err }
+    }
+    s.rvt_active = true
+    s.rvt_baked_this_frame = false
+    s.last_rvt_baked_pages = prepared_bakes
+}
+
+priv fn PhotorealRenderState.prepare_eye_core(
+    mut s: PhotorealRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    clip: pe_math.Mat4,
+    eye_pos: pe_math.Vec3,
+    sun_dir: pe_math.Vec3,
+    sun_rgb: pe_math.Vec3,
+    sun_strength: f32,
+    exposure: f32,
+    seconds: f32,
+    fov_rad: f32,
+    w: u32,
+    h: u32,
+    active_eyes: [EyeSceneInstance],
+) fails { pe_gpu_abi.AbiError } {
+    if active_eyes.is_empty() {
+        s.eye_active = false
+        s.last_eye_used = false
+        return
+    }
+    let (optics, view_u) = s.make_eye_params(sun_dir, sun_rgb, exposure, seconds, fov_rad, w, h)
+    if s.eye is .None {
+        s.eye = .Some(EyePhotorealStage.create_on_device(mut dev, pe_gpu_abi.FMT_RGBA16FLOAT, optics, view_u)?)
+    }
+    let cam_u = EyeOverlayCameraGpu.make(clip, eye_pos, seconds, sun_dir, exposure)
+    let pupil_r = optics.eye_geometry.to_array()[3u64]
+    let light_int = pe_math.f32_max(sun_strength, 1.2f32)
+    let gpu_insts = Vec.with_capacity<EyeOverlayInstanceGpu>(active_eyes.len())
+    for i in 0u64..active_eyes.len() {
+        gpu_insts.push(EyeOverlayInstanceGpu.from_scene(active_eyes[i], pupil_r, sun_rgb, light_int))
+    }
+    if std.mem.replace(mut s.eye, Option<EyePhotorealStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let r: Result<(), pe_gpu_abi.AbiError> = try {
+            st.update_optics_on_device(mut dev, optics)?
+            st.update_view_on_device(mut dev, view_u)?
+            st.prepare_live_overlay_on_device(mut dev, cam_u, gpu_insts.view_of())?
+        }
+        s.eye = .Some(move st)
+        if r is .Err(err) { fail err }
+    }
+    s.eye_active = true
+}
+
+/// Prepares RVT and/or Photorealistic Eye directly from live `Painter` and `Picture`.
+/// Strictly O(1) dormant (`0` GPU allocations, `0` heap allocations) when both toggles are `false`.
+pub fn PhotorealRenderState.prepare_from_painter(
+    mut s: PhotorealRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    painter: view pe_render.Painter,
+    picture: view pe_render.Picture,
+) -> Result<(), str> {
+    s.fault = .None
+    s.rvt_active = false
+    s.eye_active = false
+    s.last_rvt_used = false
+    s.last_eye_used = false
+    let toggles = painter.render_toggles()
+    if !toggles.rvt && !toggles.eye_photoreal {
+        if s.has_gpu() { s.retire(mut dev) }
+        s.active = false
+        return .Ok(())
+    }
+    if !toggles.rvt && s.has_rvt() { s.release_rvt(mut dev) }
+    if !toggles.eye_photoreal && s.has_eye_photoreal() { s.release_eye_photoreal(mut dev) }
+
+    let srv = painter.scene_render_view(picture, false)
+    let w = std.num.max(srv.drawn[0u64], 1u32)
+    let h = std.num.max(srv.drawn[1u64], 1u32)
+    let cur_lens = pe_render.Lens { width: w, height: h, ..picture.lens }
+    let sight = cur_lens.sight()
+
+    if toggles.rvt {
+        let ground_y = photoreal_scene_ground_y(picture)
+        let amb_luma = pe_math.f32_max(
+            0.2126f32 * picture.sky.ambient.x + 0.7152f32 * picture.sky.ambient.y + 0.0722f32 * picture.sky.ambient.z,
+            0.04f32,
+        ) * pe_math.f32_max(picture.sky.ambient_gain, 0.1f32)
+        let init_layers: Vec<RvtTerrainLayerGpu> = if s.rvt is .None {
+            photoreal_build_rvt_terrain_layers(picture)
+        } else {
+            []
+        }
+        s.prepare_rvt_core(
+            mut dev, sight.inverse, cur_lens.eye, cur_lens.target, ground_y,
+            picture.sky.sun.truncate(), picture.sky.sun.w, amb_luma,
+            srv.frame_index, srv.depth_view, init_layers.view_of(),
+        ) catch {
+            err => return .Err("photoreal rvt prepare: ${err}")
+        }
+    }
+
+    if toggles.eye_photoreal {
+        let active_eyes = Vec.with_capacity<EyeSceneInstance>(EYE_MAX_OVERLAY_INSTANCES.to_u64())
+        for i in 0u64..std.num.min(s.eye_instances.len(), EYE_MAX_OVERLAY_INSTANCES.to_u64()) {
+            active_eyes.push(s.eye_instances[i])
+        }
+        let placed: view Vec<pe_render.Placed> = picture.models.placed
+        let meshes: view Vec<art.PrimitiveMesh> = picture.models.meshes
+        for pi in 0u64..placed.len() {
+            if active_eyes.len().to_u32() >= EYE_MAX_OVERLAY_INSTANCES { break }
+            let one = placed[pi]
+            if ((one.look.shading >> 8u32) & 7u32) != pe_render.SHADING_FAMILY_EYE { continue }
+            let center = one.place.w_axis.truncate()
+            let sx = one.place.x_axis.truncate().length()
+            let mesh_r = if one.mesh.to_u64() < meshes.len() && !meshes[one.mesh.to_u64()].vertices.is_empty() {
+                let max_r = 0.0f32
+                let verts: view Vec<art.ModelVertex> = meshes[one.mesh.to_u64()].vertices
+                for vi in 0u64..std.num.min(verts.len(), 256u64) {
+                    let r = pe_math.Vec3.from_array(verts[vi].pos).length()
+                    if r > max_r { max_r = r }
+                }
+                if max_r > 1.0e-3f32 { max_r } else { 0.5f32 }
+            } else {
+                0.5f32
+            }
+            let rad = pe_math.f32_max(mesh_r * sx, 0.02f32)
+            let z_dir = one.place.z_axis.truncate().normalize()
+            let to_cam = picture.lens.eye.sub(center).normalize()
+            let look = if z_dir.dot(to_cam) >= 0.0f32 { z_dir } else { to_cam }
+            active_eyes.push(EyeSceneInstance {
+                world_pos: center, radius: rad, look_dir: look, preset: s.eye_preset, depth_bias: 0.0006f32,
+            })
+        }
+        let fov_rad = cur_lens.projected_fov() * (std.f32.PI / 180.0f32)
+        s.prepare_eye_core(
+            mut dev, sight.clip, cur_lens.eye, picture.sky.sun.truncate(), picture.sky.direct.truncate(),
+            picture.sky.sun.w, picture.now.exposure, picture.lens.seconds, fov_rad, w, h, active_eyes.view_of(),
+        ) catch {
+            err => return .Err("photoreal eye prepare: ${err}")
+        }
+    }
+
+    s.active = s.rvt_active || s.eye_active
+    .Ok(())
+}
+
+/// Live stage hook invoked from `Painter.draw_with_stages_and_extensions` across
+/// `.PreCompute` (RVT page baking), `.Opaque` (RVT GPU depth feedback & world-surface composite),
+/// and `.Translucent` (Reverse-Z depth-tested cinematic eye overlay).
+pub fn PhotorealRenderState.encode_stage(
+    mut s: PhotorealRenderState,
+    stage: pe_plugin.RenderStage,
+    ctx: pe_render.PainterStageCtx,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    mut dev: pe_gpu_abi.GpuDevice,
+) {
+    if !s.active || s.fault is .Some(_) || ctx.path_shown { return }
+    if stage == .PreCompute {
+        if s.rvt_active && !s.rvt_baked_this_frame {
+            s.rvt_baked_this_frame = true
+            if std.mem.replace(mut s.rvt, Option<RvtStage>.None) is .Some(st_in) {
+                let st = move st_in
+                let n_baked = st.encode_prepared_bake(mut enc, .None)
+                s.last_rvt_baked_pages = n_baked
+                s.rvt = .Some(move st)
+                s.last_rvt_used = true
+            }
+        }
+        return
+    }
+    if stage == .Opaque {
+        if s.rvt_active && ctx.color_view.id != 0u32 && ctx.depth_view.id != 0u32 {
+            if std.mem.replace(mut s.rvt, Option<RvtStage>.None) is .Some(st_in) {
+                let st = move st_in
+                let needs_rebind = st.composite_depth_view_id != ctx.depth_view.id
+                    || st.feedback_depth_view_id != ctx.depth_view.id
+                if needs_rebind {
+                    if s.rvt_last_cam is .Some(cam) && s.rvt_last_comp is .Some(comp_u) {
+                        st.prepare_feedback_and_composite_on_device(mut dev, cam, comp_u, ctx.depth_view.id) catch {
+                            why => { s.fault = .Some("photoreal rvt rebind: ${why}") }
+                        }
+                    }
+                }
+                if s.fault is .None {
+                    enc.track_lease(ctx.depth_view.lease)
+                    st.encode_prepared_feedback_and_composite(mut enc, ctx.color_view.id, .None)
+                    s.last_rvt_used = true
+                }
+                s.rvt = .Some(move st)
+            }
+        }
+        return
+    }
+    if stage == .Translucent {
+        if s.eye_active && ctx.color_view.id != 0u32 && ctx.depth_view.id != 0u32 {
+            if std.mem.replace(mut s.eye, Option<EyePhotorealStage>.None) is .Some(st_in) {
+                let st = move st_in
+                st.encode_prepared_overlay(mut enc, ctx.color_view.id, ctx.depth_view.id)
+                s.eye = .Some(move st)
+                s.last_eye_used = true
+                s.last_eye_target_img = .Some(ctx.color_image)
+            }
+        }
+    }
+}
+
+/// Engine-owned `pe_plugin.RenderPlugin` contract implementation for `plugins/photoreal`.
+/// Registers `.PreCompute` (RVT page streaming/decal baking), `.Opaque` (RVT feedback & live composite),
+/// and `.Translucent` (Photorealistic Eye world-projected overlay).
+@derive(Copy, Eq, Show)
+pub struct PhotorealRenderPlugin {}
+
+impl pe_plugin.RenderPlugin<PhotorealFrameInput, PhotorealRenderState> for PhotorealRenderPlugin {
+    fn id(_p: PhotorealRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("photoreal")
+    }
+
+    fn stages(_p: PhotorealRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        [.PreCompute, .Opaque, .Translucent]
+    }
+
+    fn draws_overlay(_p: PhotorealRenderPlugin) -> bool {
+        false
+    }
+
+    fn create(_p: PhotorealRenderPlugin, mut _device: pe_gpu_abi.GpuDevice) -> PhotorealRenderState fails { pe_plugin.PluginError } {
+        PhotorealRenderState.dormant()
+    }
+
+    fn prepare(
+        _p: PhotorealRenderPlugin,
+        mut inst: PhotorealRenderState,
+        mut device: pe_gpu_abi.GpuDevice,
+        sim: PhotorealFrameInput,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        inst.fault = .None
+        inst.rvt_active = false
+        inst.eye_active = false
+        inst.last_rvt_used = false
+        inst.last_eye_used = false
+        if !sim.rvt_enabled && !sim.eye_enabled {
+            if inst.has_gpu() { inst.retire(mut device) }
+            inst.active = false
+            return
+        }
+        if !sim.rvt_enabled && inst.has_rvt() { inst.release_rvt(mut device) }
+        if !sim.eye_enabled && inst.has_eye_photoreal() { inst.release_eye_photoreal(mut device) }
+
+        if sim.rvt_enabled {
+            let no_layers: [RvtTerrainLayerGpu; 0] = []
+            inst.prepare_rvt_core(
+                mut device, frame.inverse_clip, frame.eye, sim.target, sim.ground_y,
+                frame.sun_dir, frame.sun_strength, sim.ambient_luma,
+                frame.gpu_frame.to_u64(), sim.depth_view_id, no_layers,
+            ) catch {
+                err => fail pe_plugin.PluginError.GpuFailed { inner: err }
+            }
+        }
+        if sim.eye_enabled {
+            let active_eyes = Vec.with_capacity<EyeSceneInstance>(EYE_MAX_OVERLAY_INSTANCES.to_u64())
+            for i in 0u64..std.num.min(inst.eye_instances.len(), EYE_MAX_OVERLAY_INSTANCES.to_u64()) {
+                active_eyes.push(inst.eye_instances[i])
+            }
+            for i in 0u64..sim.eyes.len() {
+                if active_eyes.len().to_u32() >= EYE_MAX_OVERLAY_INSTANCES { break }
+                active_eyes.push(sim.eyes[i])
+            }
+            inst.prepare_eye_core(
+                mut device, frame.clip, frame.eye, frame.sun_dir, sim.sun_color,
+                frame.sun_strength, sim.exposure, frame.time_seconds, sim.fov_y_rad,
+                std.num.max(sim.width, 1u32), std.num.max(sim.height, 1u32), active_eyes.view_of(),
+            ) catch {
+                err => fail pe_plugin.PluginError.GpuFailed { inner: err }
+            }
+        }
+        inst.active = inst.rvt_active || inst.eye_active
+    }
+
+    fn encode(
+        _p: PhotorealRenderPlugin,
+        mut inst: PhotorealRenderState,
+        stage: pe_plugin.RenderStage,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        if !inst.active { return }
+        if stage == .PreCompute {
+            if inst.rvt_active && !inst.rvt_baked_this_frame {
+                inst.rvt_baked_this_frame = true
+                if std.mem.replace(mut inst.rvt, Option<RvtStage>.None) is .Some(st_in) {
+                    let st = move st_in
+                    inst.last_rvt_baked_pages = st.encode_prepared_bake(mut enc, .None)
+                    inst.rvt = .Some(move st)
+                    inst.last_rvt_used = true
+                }
+            }
+            return
+        }
+        if stage == .Opaque {
+            if inst.rvt_active && ctx.color_view_id != 0u32 {
+                if std.mem.replace(mut inst.rvt, Option<RvtStage>.None) is .Some(st_in) {
+                    let st = move st_in
+                    st.encode_prepared_feedback_and_composite(mut enc, ctx.color_view_id, .None)
+                    inst.rvt = .Some(move st)
+                    inst.last_rvt_used = true
+                }
+            }
+            return
+        }
+        if stage == .Translucent {
+            if inst.eye_active && ctx.color_view_id != 0u32 && ctx.depth_view_id != 0u32 {
+                if std.mem.replace(mut inst.eye, Option<EyePhotorealStage>.None) is .Some(st_in) {
+                    let st = move st_in
+                    st.encode_prepared_overlay(mut enc, ctx.color_view_id, ctx.depth_view_id)
+                    inst.eye = .Some(move st)
+                    inst.last_eye_used = true
+                }
+            }
+        }
+    }
+
+    fn resize(
+        _p: PhotorealRenderPlugin,
+        mut _inst: PhotorealRenderState,
+        mut _device: pe_gpu_abi.GpuDevice,
+        _width: u32,
+        _height: u32,
+    ) fails { pe_plugin.PluginError } {}
+}
+
+/// Convenience zero-overhead `pe_plugin.RenderExtensionBundle` combining `PhotorealBloomExt` and
+/// `PhotorealSubsurfaceExt` for `Painter.draw_with_extensions` / `draw_with_stages_and_extensions`.
+pub fn photoreal_extensions(
+    move bloom: PhotorealBloomExt,
+    move subsurface: PhotorealSubsurfaceExt,
+) -> pe_plugin.RenderExtensionBundle<
+    pe_plugin.NoUpscaler,
+    pe_plugin.NoShadowProvider,
+    PhotorealBloomExt,
+    PhotorealSubsurfaceExt,
+    pe_plugin.NoLightingExtension,
+> {
+    pe_plugin.RenderExtensionBundle {
+        upscaler: pe_plugin.NoUpscaler {}
+        shadow: pe_plugin.NoShadowProvider {}
+        bloom: move bloom
+        subsurface: move subsurface
+        lighting: pe_plugin.NoLightingExtension {}
+    }
+}
+
+/// Constructs a `PhotorealBloomExt` + `PhotorealSubsurfaceExt` bundle directly from `RenderToggles`.
+pub fn photoreal_extensions_from_toggles(
+    toggles: pe_render.RenderToggles,
+) -> pe_plugin.RenderExtensionBundle<
+    pe_plugin.NoUpscaler,
+    pe_plugin.NoShadowProvider,
+    PhotorealBloomExt,
+    PhotorealSubsurfaceExt,
+    pe_plugin.NoLightingExtension,
+> {
+    photoreal_extensions(
+        PhotorealBloomExt.from_toggles(toggles),
+        PhotorealSubsurfaceExt.from_toggles(toggles),
+    )
+}

@@ -1,0 +1,675 @@
+/// The report and the pictures of a simulated fluid.
+namespace pe_fluid_studio
+
+// ============================================================================
+// Surface Decode, Preview JPEG, Simulation Report, Bake Helpers & `AuthorPlugin`
+// (Exact 1:1 port of `origin/main:plugins/fluid-studio/src/author/{mod,bake}.rs`)
+// ============================================================================
+
+priv const MAX_THUMBNAIL_BYTES: u64 = 262_144u64
+priv const RECORD_KIND: str = "fluid-studio"
+priv const LIGHT_BEHAVIOR_ID: str = "film-light"
+
+/// Decodes the finest mip tile of a stored `MAT1`/`MLB1` surface stream into `(FilmSheet, motion_rgba)`
+/// (`origin/main:plugins/fluid-studio/src/author/bake.rs::largest`).
+@deterministic
+pub fn decode_largest_surface(content: [u8]) -> Result<(FilmSheet, Vec<u8>), str> {
+    let spans = art.parse_material_stream(content) catch { e => return .Err("${e}") }
+    if spans.is_empty() { return .Err("the surface is empty") }
+    let best_i: u64 = 0u64
+    for i in 1u64..spans.len() {
+        if spans[i].edge > spans[best_i].edge { best_i = i }
+    }
+    let tile = art.decode_material_tile(content, spans[best_i]) catch { e => return .Err("${e}") }
+    let n = tile.edge.to_u64() * tile.edge.to_u64()
+    let heat = Vec.with_capacity<u8>(n)
+    let bright = Vec.with_capacity<u8>(n)
+    let motion = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0u64..n {
+        let base = i * 4u64
+        motion.push(tile.response[base])
+        motion.push(tile.response[base + 1u64])
+        motion.push(0u8)
+        motion.push(255u8)
+        bright.push(tile.response[base + 2u64])
+        heat.push(tile.response[base + 3u64])
+    }
+    .Ok((FilmSheet { edge: tile.edge, rgba: move tile.color, heat: move heat, bright: move bright }, move motion))
+}
+
+/// Encodes a contact sheet as an RGB8 JPEG `<= 256 KiB` (`origin/main:author/mod.rs::jpeg`).
+@deterministic
+pub fn encode_preview_jpeg(img: StudioImage) -> Result<Vec<u8>, str> {
+    let cur = StudioImage { width: img.width, height: img.height, pixels: img.pixels.clone() }
+    let qualities: [u32; 3] = [90u32, 80u32, 68u32]
+    loop {
+        let n = cur.width.to_u64() * cur.height.to_u64()
+        let rgb = Vec.with_capacity<u8>(n * 3u64)
+        for i in 0u64..n {
+            rgb.push(cur.pixels[4u64 * i])
+            rgb.push(cur.pixels[4u64 * i + 1u64])
+            rgb.push(cur.pixels[4u64 * i + 2u64])
+        }
+        for qi in 0u64..3u64 {
+            let enc = art.jpeg_encode_baseline(rgb.view_of(), cur.width, cur.height, 3u8, qualities[qi]) catch { e => return .Err("${e}") }
+            if enc.len() <= MAX_THUMBNAIL_BYTES { return .Ok(move enc) }
+        }
+        let nw = cur.width * 3u32 / 4u32
+        let nh = cur.height * 3u32 / 4u32
+        if nw <= 64u32 || nh <= 64u32 {
+            return .Err("the preview cannot be made small enough to send")
+        }
+        cur = cur.resize_bilinear(nw, nh)
+    }
+}
+
+priv fn json_f64_arr3(v: [f64; 3]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    b.push(std.json.Value.from_f64(v[0u64]))
+    b.push(std.json.Value.from_f64(v[1u64]))
+    b.push(std.json.Value.from_f64(v[2u64]))
+    .List { items: move b }
+}
+
+priv fn json_f32_arr2(v: [f32; 2]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    b.push(std.json.Value.from_f64(round_sig3(v[0u64].to_f64())))
+    b.push(std.json.Value.from_f64(round_sig3(v[1u64].to_f64())))
+    .List { items: move b }
+}
+
+priv fn json_f32_arr3(v: [f32; 3]) -> std.json.Value {
+    json_f64_arr3([round_sig3(v[0u64].to_f64()), round_sig3(v[1u64].to_f64()), round_sig3(v[2u64].to_f64())])
+}
+
+priv fn json_str_list(xs: [str]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0u64..xs.len() { b.push(.Str { value: xs[i].clone() }) }
+    .List { items: move b }
+}
+
+priv fn sorted_map_to_json(m: pe_codec.SortedMap<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0u64..m.len() {
+        let k = (m.key_at(i) ?? "").to_owned()
+        if m.val_at_view(i) is .Some(v) { o.push(k, v.clone()) }
+    }
+    o.finish()
+}
+
+priv fn merge_param_values(declared: pe_codec.SortedMap<std.json.Value>, overrides: pe_codec.SortedMap<std.json.Value>) -> std.json.Value {
+    let out = declared.clone_map()
+    for i in 0u64..overrides.len() {
+        let k = (overrides.key_at(i) ?? "").to_owned()
+        if overrides.val_at_view(i) is .Some(v) { let _ = out.insert(k, v.to_owned()) }
+    }
+    sorted_map_to_json(out)
+}
+
+priv fn moment_to_json(m: Moment, fps: f32) -> std.json.Value {
+    let o = std.json.object()
+    o.push("frame", std.json.Value.from_u64(m.frame.to_u64()))
+    o.push("seconds", std.json.Value.from_f64(m.frame.to_f64() / fps.to_f64()))
+    o.push("bricks", std.json.Value.from_u64(m.bricks.to_u64()))
+    o.push("smoke", std.json.Value.from_f64(m.smoke))
+    o.push("hottest", std.json.Value.from_f64(m.hottest.to_f64()))
+    o.push("fastest", std.json.Value.from_f64(m.fastest.to_f64()))
+    o.push("fuel", std.json.Value.from_f64(m.fuel))
+    if m.visible is .Some(r) {
+        let pair = std.buf.new<std.json.Value>()
+        pair.push(json_f64_arr3([r.lo[0u64].to_f64(), r.lo[1u64].to_f64(), r.lo[2u64].to_f64()]))
+        pair.push(json_f64_arr3([r.hi[0u64].to_f64(), r.hi[1u64].to_f64(), r.hi[2u64].to_f64()]))
+        o.push("visible", .List { items: move pair })
+    } else {
+        o.push("visible", .Null)
+    }
+    if m.whole is .Some(r) {
+        let pair = std.buf.new<std.json.Value>()
+        pair.push(json_f64_arr3([r.lo[0u64].to_f64(), r.lo[1u64].to_f64(), r.lo[2u64].to_f64()]))
+        pair.push(json_f64_arr3([r.hi[0u64].to_f64(), r.hi[1u64].to_f64(), r.hi[2u64].to_f64()]))
+        o.push("whole", .List { items: move pair })
+    } else {
+        o.push("whole", .Null)
+    }
+    o.finish()
+}
+
+/// Checks whether a loop plume is still climbing (`origin/main:author/mod.rs::climbs`).
+priv fn run_climbs(run: SimRun) -> Option<(f32, f32)> {
+    if run.moments.is_empty() { return .None }
+    let begins = match run.moments[0u64].visible { .Some(r) => r.hi[1u64] - r.lo[1u64], .None => 0.0f32 }
+    let reaches = begins
+    for i in 1u64..run.moments.len() {
+        let h = match run.moments[i].visible { .Some(r) => r.hi[1u64] - r.lo[1u64], .None => 0.0f32 }
+        if h > reaches { reaches = h }
+    }
+    if reaches > 1.3f32 * begins { .Some((begins, reaches)) } else { .None }
+}
+
+/// Builds the full `origin/main:author/mod.rs::report` JSON fields + all physical notices.
+pub fn build_sim_report_pairs(doc: Doc, run: SimRun) -> Vec<(str, std.json.Value)> {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    let t = run.tally
+    let hottest: f32 = 0.0f32
+    let fastest: f32 = 0.0f32
+    for i in 0u64..run.moments.len() {
+        if run.moments[i].hottest > hottest { hottest = run.moments[i].hottest }
+        if run.moments[i].fastest > fastest { fastest = run.moments[i].fastest }
+    }
+    let last_smoke = if run.moments.len() > 0u64 { run.moments[run.moments.len() - 1u64].smoke } else { 0.0 }
+    pairs.push(("digest", .Str { value: run.digest.clone() }))
+    pairs.push(("frames", std.json.Value.from_u64(run.moments.len())))
+    pairs.push(("bricks", std.json.Value.from_u64(t.bricks_most.to_u64())))
+    pairs.push(("cells", std.json.Value.from_u64(t.cells_most)))
+    pairs.push(("memoryMiB", std.json.Value.from_u64(t.bytes >> 20u64)))
+    pairs.push(("smoke", std.json.Value.from_f64(round_sig3(last_smoke))))
+    pairs.push(("hottest", std.json.Value.from_f64(std.f64.round(hottest.to_f64()))))
+    pairs.push(("fastest", std.json.Value.from_f64(round_sig3(fastest.to_f64()))))
+    match run.range {
+        .Some(r) => pairs.push(("size", json_f32_arr3([r.hi[0u64] - r.lo[0u64], r.hi[1u64] - r.lo[1u64], r.hi[2u64] - r.lo[2u64]])))
+        .None => pairs.push(("size", .Null))
+    }
+    let div_o = std.json.object()
+    div_o.push("mean", std.json.Value.from_f64(round_sig3(t.swelling_mean.to_f64())))
+    div_o.push("worst", std.json.Value.from_f64(round_sig3(t.swelling.to_f64())))
+    div_o.push("share", std.json.Value.from_f64(round_sig3(t.swelling_share.to_f64())))
+    pairs.push(("divergence", div_o.finish()))
+    pairs.push(("steps", std.json.Value.from_u64(t.steps.to_u64())))
+    pairs.push(("took", std.json.Value.from_f64(round_sig3(t.seconds))))
+    pairs.push(("card", .Str { value: run.card.clone() }))
+
+    let told = model_notices(doc)
+    if run.limited is .Some(l) {
+        let at = l.frame.to_f64() / doc.fps.to_f64()
+        let lo = std.json.object()
+        lo.push("at", std.json.Value.from_f64(round_sig3(at)))
+        lo.push("bricks", std.json.Value.from_u64(l.bricks))
+        lo.push("room", std.json.Value.from_u64(l.room))
+        lo.push("needsMiB", std.json.Value.from_u64(l.needs))
+        pairs.push(("limited", lo.finish()))
+        let rec_raw = l.needs * 3u64 / 2u64
+        let rem = rec_raw % 256u64
+        let rec = if rem == 0u64 { rec_raw } else { rec_raw + (256u64 - rem) }
+        told.push("The memory was full at ${round_sig3(at)} s, so the simulation ends there. This moment needs ${l.bricks} bricks and there is room for ${l.room}. Set fluid({ memory: ${rec} }) in MiB or more, use larger cells, or let smoke fade.")
+    }
+    if t.hurried > 0u32 {
+        told.push("${t.hurried} frames moved too fast for their steps and are less exact. Use larger cells, a higher fps, or less speed or pressure.")
+    }
+    if t.corrected > 0.03f32 {
+        told.push("A step changed the amount of smoke by ${round_sig3((t.corrected * 100.0f32).to_f64())} % before it was corrected. A finer cell keeps thin smoke better.")
+    }
+    if t.swelling_mean > 0.2f32 {
+        told.push("Gas is pressed into a place that it cannot leave, so it is squeezed. Give a closed room an opening, or its source no pressure and less heat.")
+    }
+    if run.seam is .Some(sm) {
+        let so = std.json.object()
+        so.push("difference", std.json.Value.from_f64(round_sig3(sm.seam.to_f64())))
+        so.push("betweenFrames", std.json.Value.from_f64(round_sig3(sm.step.to_f64())))
+        pairs.push(("seam", so.finish()))
+        if sm.seam > sm.step {
+            told.push("The end of the loop differs from its beginning by more than two frames that follow each other. Use a longer blend.")
+        }
+    }
+    if doc.repeat is .Some(r) {
+        let least: f64 = 1.0e30
+        let most: f64 = 0.0
+        for i in 0u64..run.moments.len() {
+            let sm = run.moments[i].smoke
+            if sm < least { least = sm }
+            if sm > most { most = sm }
+        }
+        let enough = pe_math.f32_max(r.seconds + r.blend, 2.0f32)
+        if doc.warm < enough && most > 1.4 * least {
+            let pct = std.f64.round((most / (if least > 1.0e-9 { least } else { 1.0e-9 }) - 1.0) * 100.0).to_i64()
+            told.push("The loop begins while the gas still grows, so it rises and starts over: ${pct} % more smoke at its height. Leave `warm` out of fluid(...), or give at least ${short_num(enough)} s.")
+        } else if run_climbs(run) is .Some((begins, reaches)) {
+            let warm_s = std.f32.ceil(pe_math.f32_min(doc.warm * 1.5f32 + r.seconds, 120.0f32)).to_u32()
+            told.push("The gas still climbs while the loop plays: it is ${short_num(begins)} m tall at the start and ${short_num(reaches)} m later, so it sinks back each time. fluid({ warm: ${warm_s} }) lets it come to rest first, and gas({ fade: ... }) keeps it lower.")
+        }
+    }
+    if run.range is .None {
+        told.push("Nothing is thick enough to be seen. Give the source more smoke, or look({ density: ... }) a higher value.")
+    }
+    if !told.is_empty() {
+        pairs.push(("notices", json_str_list(told.view_of())))
+    }
+    pairs
+}
+
+/// Computes emitter stand position (`origin/main:author/bake.rs::stand`).
+@deterministic
+pub fn emitter_stand(doc: Doc, film: Film, azimuth: f32, elevation: f32, hide: bool) -> [f32; 3] {
+    let at = pe_math.Vec3.from_array(film.lens.at)
+    if !hide { return film.lens.at }
+    let axes = lens_axes(azimuth, elevation)
+    let ahead = axes[2u64]
+    let horiz = pe_math.Vec3.new(-ahead.x, 0.0f32, -ahead.z)
+    let hl = horiz.length()
+    let toward = if hl > 1.0e-6f32 { horiz.scale(1.0f32 / hl) } else { pe_math.Vec3.zero() }
+    let near = at.dot(toward)
+    let top = at.y
+    for i in 0u64..doc.colliders.len() {
+        let (_, b_t) = doc.colliders[i].body.along(toward)
+        if b_t > near { near = b_t }
+        let (_, b_y) = doc.colliders[i].body.along(pe_math.Vec3.unit_y())
+        if b_y > top { top = b_y }
+    }
+    let out = at.add(toward.scale(near - at.dot(toward) + 0.02f32 + 0.1f32 * (top - at.y)))
+    [out.x, out.y, out.z]
+}
+
+priv struct FluidRecord {
+    source: str
+    params: pe_codec.SortedMap<std.json.Value>
+    quality: str
+}
+
+/// A document stores the exact source, independent of the filename chosen by
+/// its author. New Venom recipes and existing expressions use the same effects.
+priv fn author_recipe(mut ctx: pe_plugin.AuthorCtx, rec: FluidRecord, scale: f32) -> RecipeRun fails { pe_plugin.PluginError } {
+    let limits = RecipeLimits.default()
+    if rec.source.len() > MAX_RECIPE_SOURCE {
+        fail fault_to_plugin_error(Fault.new("recipe_too_long", "The recipe has ${rec.source.len()} bytes. It may have ${MAX_RECIPE_SOURCE}."))
+    }
+    for row in rec.source.split("\n") {
+        let line = row.trim()
+        if line.starts_with("pub fn run(") || line.starts_with("@deterministic pub fn run(") {
+            let text = ctx.script("fluid_recipe", rec.source, sorted_map_to_json(rec.params).encode())?
+            return read_compiled_recipe(text, rec.params, scale, limits) catch { f => fail fault_to_plugin_error(f) }
+        }
+    }
+    run_recipe_scaled(rec.source, rec.params.clone_map(), scale, limits) catch { f => fail fault_to_plugin_error(f) }
+}
+
+fn FluidRecord.to_json(r: FluidRecord) -> str {
+    let o = std.json.object()
+    o.push("kind", .Str { value: RECORD_KIND })
+    o.push("version", std.json.Value.from_u64(1u64))
+    o.push("source", .Str { value: r.source.clone() })
+    if r.params.len() > 0u64 {
+        o.push("params", sorted_map_to_json(r.params))
+    }
+    o.push("quality", .Str { value: r.quality.clone() })
+    o.finish().encode()
+}
+
+priv fn parse_fluid_record(text: str, id: str) -> Result<FluidRecord, pe_plugin.PluginError> {
+    let v = std.json.Value.parse(text) catch {
+        _ => return .Err(pe_plugin.refused("corrupt_fluid", "Fluid document `${id}` is not valid JSON.", "{}"))
+    }
+    let kind: str = match v.get_view("kind") { .Some(.Str { value }) => value.clone(), _ => "" }
+    if kind != RECORD_KIND {
+        return .Err(pe_plugin.refused("id_taken", "`${id}` is another document of this project.", "{\"fix\":\"id: \\\"${id}-smoke\\\"\"}"))
+    }
+    let source: str = match v.get_view("source") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let quality: str = match v.get_view("quality") { .Some(.Str { value }) => value.clone(), _ => "standard" }
+    let params = extract_params_map(v)
+    .Ok(FluidRecord { source, params: move params, quality })
+}
+
+priv fn quality_scale(q: str) -> f32 fails { Fault } {
+    if q == "draft" { return 2.0f32 }
+    if q == "standard" { return 1.0f32 }
+    if q == "high" { return 0.5f32 }
+    fail unknown("quality", q, STUDIO_QUALITIES)
+}
+
+priv fn extract_params_map(args: std.json.Value) -> pe_codec.SortedMap<std.json.Value> {
+    let out = pe_codec.SortedMap.new<std.json.Value>()
+    match args.get_view("params") {
+        .Some(.Object { keys, values }) => {
+            for i in 0u64..keys.len() {
+                if !(values[i] is .Null) {
+                    let _ = out.insert(keys[i].clone(), values[i].clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn keep_preview_image(mut ctx: pe_plugin.AuthorCtx, img: StudioImage, mut previews: Vec<str>, mut thumbs: Vec<str>) {
+    let png = encode_png_rgba(img)
+    let png_dig = ctx.keep("png", move png)
+    previews.push(".engine/previews/${png_dig}.png")
+    match encode_preview_jpeg(img) {
+        .Ok(jpg) => {
+            let jpg_dig = ctx.keep("jpeg", move jpg)
+            thumbs.push(jpg_dig)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Dispatches a simulation + GPU painting `Order` through the `AuthorCtx.script`
+/// host errand (`FLUID_GPU_HOST_LIBRARY`), serviced by `targets/pe/src/fluid_gpu_host.blood`
+/// -> authoring `psychoengine-player --fluid-worker` running all 31 real WGSL shaders on `wgpu`.
+/// Refuses cleanly with `gpu_host_unavailable` if no GPU host is connected (ZERO silent CPU fallback).
+fn execute_order_via_gpu_host(
+    mut ctx: pe_plugin.AuthorCtx,
+    move order: Order,
+    sim_key: str,
+    timing: Option<GasTiming> = .None,
+) -> Result<SimWorkResult, str> fails { pe_plugin.PluginError } {
+    let models = collect_doc_model_blobs(order.doc)
+    let env_json = encode_fluid_gpu_envelope(FluidGpuOrderEnvelope {
+        sim_key: sim_key.clone()
+        order: move order
+        models: move models
+        timing
+    })
+    let reply_json = ctx.script(FLUID_GPU_HOST_LIBRARY, env_json, sim_key)?
+    if reply_json.is_empty() {
+        fail pe_plugin.refused(
+            "gpu_host_unavailable",
+            "Fluid GPU host is not connected; run fluid commands through `pe` with the authoring `wgpu` player.",
+            "{}",
+        )
+    }
+    let reply = match decode_fluid_gpu_reply(reply_json) {
+        .Ok(r) => r
+        .Err((code, message)) => {
+            if code == "gpu_host_unavailable" {
+                fail pe_plugin.refused(code, message, "{}")
+            }
+            return .Err(message)
+        }
+    }
+    let shot_n = reply.shots.len()
+    let pictures_rgba = Vec.with_capacity<Option<PaintPicture>>(shot_n)
+    let pictures_f16 = Vec.with_capacity<Option<Vec<u8>>>(shot_n)
+    for i in 0u64..shot_n {
+        match reply.shots[i] {
+            .Some(sh) => {
+                if sh.is_film {
+                    pictures_rgba.push(.None)
+                    pictures_f16.push(.Some(sh.bytes.clone()))
+                } else {
+                    pictures_rgba.push(.Some(PaintPicture {
+                        width: sh.width
+                        height: sh.height
+                        rgba: sh.bytes.clone()
+                        most: sh.most
+                    }))
+                    pictures_f16.push(.None)
+                }
+            }
+            .None => {
+                pictures_rgba.push(.None)
+                pictures_f16.push(.None)
+            }
+        }
+    }
+    .Ok(SimWorkResult {
+        run: move reply.run
+        volumes: Vec.new<(u32, Volume)>()
+        pictures_rgba: move pictures_rgba
+        pictures_f16: move pictures_f16
+        tops: move reply.tops
+        volume: move reply.volume
+    })
+}
+
+priv fn run_build_or_inspect_sheets(
+    mut ctx: pe_plugin.AuthorCtx,
+    doc: Doc,
+    sheets: [ViewSheet],
+) -> Result<(SimWorkResult, Vec<str>, Vec<str>), str> fails { pe_plugin.PluginError } {
+    let all_shots = Vec.new<Shot>()
+    for si in 0u64..sheets.len() {
+        for j in 0u64..sheets[si].shots.len() { all_shots.push(sheets[si].shots[j]) }
+    }
+    let keep = Vec.new<u32>()
+    for i in 0u64..all_shots.len() { keep.push(all_shots[i].frame) }
+    let sim_key = doc.sim_key()
+    let order = Order { doc: doc.clone_doc(), run_dir: "", keep: move keep, shots: move all_shots, passing: false }
+    let work = match execute_order_via_gpu_host(mut ctx, move order, sim_key)? {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let previews = Vec.new<str>()
+    let thumbs = Vec.new<str>()
+    let cursor: u64 = 0u64
+    for si in 0u64..sheets.len() {
+        let sh = sheets[si]
+        let tiles = Vec.with_capacity<SheetTile>(sh.shots.len())
+        for j in 0u64..sh.shots.len() {
+            if cursor < work.pictures_rgba.len() {
+                if work.pictures_rgba[cursor] is .Some(pic) {
+                    let unit = sh.shots[j].channel.unit()
+                    let top_opt: Option<str> = if pic.most > 0.0f32 {
+                        .Some(if unit.is_empty() { short_num(pic.most) } else { "${short_num(pic.most)} ${unit}" })
+                    } else {
+                        .None
+                    }
+                    tiles.push(SheetTile {
+                        image: pic.to_studio_image()
+                        label: sh.labels[j].clone()
+                        top: move top_opt
+                    })
+                }
+            }
+            cursor += 1u64
+        }
+        if !tiles.is_empty() {
+            let sheet_img = compose_sheet(tiles.view_of(), sh.columns)
+            keep_preview_image(mut ctx, sheet_img, mut previews, mut thumbs)
+        }
+    }
+    .Ok((move work, move previews, move thumbs))
+}
+
+priv fn build_bake_lamp_json(film: Film, lights: [[f32; 3]], ground: GroundMeasure, up_off: f32) -> Option<std.json.Value> {
+    let up_world = film.lens.at[1u64] + up_off
+    let scaled = Vec.with_capacity<[f32; 3]>(lights.len())
+    let mean: [f32; 3] = [0.0f32; 3]
+    let course = Vec.with_capacity<FilmLightKey>(lights.len())
+    let peak: f64 = 0.0
+    let peak_idx: u64 = 0u64
+    for i in 0u64..lights.len() {
+        let sh = ground.share(i, up_world)
+        let l: [f32; 3] = [lights[i][0u64] * sh, lights[i][1u64] * sh, lights[i][2u64] * sh]
+        scaled.push(l)
+        mean[0u64] += l[0u64]; mean[1u64] += l[1u64]; mean[2u64] += l[2u64]
+        let most = pe_math.f32_max(pe_math.f32_max(l[0u64], l[1u64]), l[2u64])
+        let lumens = most.to_f64() / 0.0159
+        if lumens > peak { peak = lumens; peak_idx = i }
+        let d = pe_math.f32_max(most, 1.0e-9f32)
+        let col = rgb_hex(film_color([l[0u64] / d, l[1u64] / d, l[2u64] / d]))
+        course.push(FilmLightKey { at: film.time(i), lumens, color: move col })
+    }
+    if peak <= 0.0 || lights.is_empty() { return .None }
+    let n_f = lights.len().to_f32()
+    let (lumens, color) = if film.looped {
+        let m: [f32; 3] = [mean[0u64] / n_f, mean[1u64] / n_f, mean[2u64] / n_f]
+        let most = pe_math.f32_max(pe_math.f32_max(m[0u64], m[1u64]), m[2u64])
+        let d = pe_math.f32_max(most, 1.0e-9f32)
+        (most.to_f64() / 0.0159, rgb_hex(film_color([m[0u64] / d, m[1u64] / d, m[2u64] / d])))
+    } else {
+        (course[peak_idx].lumens, course[peak_idx].color.clone())
+    }
+    let reach = lamp_reach_m(lumens)
+    let lo = std.json.object()
+    lo.push("color", .Str { value: color })
+    lo.push("lumens", std.json.Value.from_f64(round_sig3(lumens)))
+    lo.push("radius", std.json.Value.from_f64(round_sig3(reach)))
+    let out = std.json.object()
+    out.push("Light", lo.finish())
+    out.push("place", json_f32_arr3([film.lens.at[0u64], film.lens.at[1u64] + up_off, film.lens.at[2u64]]))
+    if !film.looped {
+        let ks = simplify_light_keys(course.view_of(), peak, film.seconds)
+        let karr = std.buf.new<std.json.Value>()
+        for i in 0u64..ks.len() {
+            let ko = std.json.object()
+            ko.push("at", std.json.Value.from_f64(round_sig3(ks[i].at.to_f64())))
+            ko.push("lumens", std.json.Value.from_f64(round_sig3(ks[i].lumens)))
+            ko.push("color", .Str { value: ks[i].color.clone() })
+            karr.push(ko.finish())
+        }
+        out.push("keys", .List { items: move karr })
+    }
+    .Some(out.finish())
+}
+
+priv fn build_bake_notices(doc: Doc, run: SimRun, film: Film, az: f32, el: f32, hide: bool, right_sun: bool, edge: u32, wish_edge: u32, max_bytes: u32) -> Vec<str> {
+    let told = Vec.new<str>()
+    if std.f32.abs(el) < 50.0f32 {
+        told.push("The film is a picture from the side that turns with the camera. It looks wrong from straight above or below, when the camera flies through it, and nearer than sharpFrom it is soft.")
+    } else {
+        told.push("The film is taken from above or below and turns with the camera, so it looks wrong from the side.")
+    }
+    if run.limited is .Some(l) {
+        told.push("The memory was full at ${round_sig3((l.frame.to_f32() / doc.fps).to_f64())} s, so the film ends there. See fluid.build.")
+    }
+    let (same, fps) = film.twice()
+    if !film.looped && same > 2u64 {
+        told.push("${same} pictures show the same moment as the one before. fluid({ fps: ${fps} }) in the recipe gives each its own, or take fewer frames.")
+    }
+    let axes = lens_axes(az, el)
+    let right_v = axes[0u64]
+    let middle = right_v.dot(pe_math.Vec3.from_array(film.lens.at))
+    let sl: f32 = 0.0f32; let sr: f32 = 0.0f32
+    for i in 0u64..run.moments.len() {
+        if run.moments[i].visible is .Some(b) {
+            let (a_p, b_p) = lens_along(b, right_v)
+            if middle - a_p > sl { sl = middle - a_p }
+            if b_p - middle > sr { sr = b_p - middle }
+        }
+    }
+    if pe_math.f32_max(sl, sr) > 2.0f32 * pe_math.f32_min(sl, sr) {
+        let mirrored = if hide { "" } else { " The film is mirrored to agree with the sun, so it can lean either way in a game." }
+        told.push("The gas leans ${short_num(pe_math.f32_max(sl, sr))} m to one side, so much of every picture is empty.${mirrored} Less wind in the recipe suits a film better.")
+    }
+    if hide {
+        let side_s = if right_sun { "right" } else { "left" }
+        told.push("The film leaves out what the colliders hide from its side and stands before them, so it fits views from about there and no others. It is lit from the ${side_s}, where the sun of this game stands. Bake again if you move that to the other side.")
+    } else {
+        let found_in = false
+        for si in 0u64..doc.sources.len() {
+            if found_in { break }
+            let src = doc.sources[si]
+            if src.body.shape is .Model(_) { continue }
+            let at = pe_math.Vec3.from_array(src.body.at)
+            for ci in 0u64..doc.colliders.len() {
+                let col = doc.colliders[ci]
+                if !(col.body.shape is .Model(_)) { continue }
+                let (ax, bx) = col.body.along(pe_math.Vec3.unit_x())
+                let (ay, by) = col.body.along(pe_math.Vec3.unit_y())
+                let (az_b, bz_b) = col.body.along(pe_math.Vec3.unit_z())
+                if at.x >= ax && at.x <= bx && at.y >= ay && at.y <= by && at.z >= az_b && at.z <= bz_b {
+                    told.push("The source `${src.name}` is inside the model `${col.name}`, and the film shows the gas in there too. If walls hide it, hide: true films only what can be seen from `view`.")
+                    found_in = true
+                    break
+                }
+            }
+        }
+    }
+    if !film.looped && run.moments.len() > 0u64 && run.moments[0u64].visible is .Some(_) {
+        told.push("The recipe does not loop, so the emitter plays it once. repeat({ seconds, blend }) makes a fire or a plume that stays.")
+    }
+    let df = doc.frames()
+    let fl = film.frames.len().to_u32()
+    if film.looped && fl > 0u32 && df > fl && (df % fl) != 0u32 {
+        let fit_s = fl.to_f32() * std.f32.round(df.to_f32() / fl.to_f32()) / doc.fps
+        told.push("${df} moments go into ${fl} pictures unevenly. repeat({ seconds: ${short_num(fit_s)} }) makes them fit.")
+    }
+    if edge < wish_edge {
+        told.push("The sheet is ${edge} pixels wide, as a larger one takes more than maxBytes: ${max_bytes}.")
+    }
+    told
+}
+
+priv fn build_bake_strip(film: Film, planes: [Plane], stored_sheet: FilmSheet, fire: Fire, doc: Doc) -> StudioImage {
+    let count = film.frames.len()
+    let show_n = if count < 8u64 { count } else { 8u64 }
+    let w_tile = stored_sheet.edge / film.columns
+    let h_tile = stored_sheet.edge / film.rows
+    let (wide, tall) = if film.lens.aspect > 1.0f32 {
+        let ww = (256.0f32 / film.lens.aspect).to_u32()
+        (if ww < 8u32 { 8u32 } else { ww }, 256u32)
+    } else {
+        let hh = (256.0f32 * film.lens.aspect).to_u32()
+        (256u32, if hh < 8u32 { 8u32 } else { hh })
+    }
+    let sc_day = StudioScene.day()
+    let played_tiles = Vec.with_capacity<SheetTile>(show_n)
+    let drawn_tiles = Vec.with_capacity<SheetTile>(show_n)
+    let denom = if show_n > 1u64 { show_n - 1u64 } else { 1u64 }
+    for i in 0u64..show_n {
+        let n = (i * (count - 1u64) / denom)
+        let lbl = "${short_num(film.time(n))} s"
+        let p_cols = stored_sheet.play(film.columns, film.rows, n.to_u32(), fire, doc.look.smoke, sc_day)
+        let p_bytes = Vec.with_capacity<u8>(p_cols.len() * 4u64)
+        for k in 0u64..p_cols.len() {
+            let rgb = film_screen(p_cols[k])
+            p_bytes.push(rgb[0u64]); p_bytes.push(rgb[1u64]); p_bytes.push(rgb[2u64]); p_bytes.push(255u8)
+        }
+        let p_img = StudioImage.from_rgba(w_tile, h_tile, move p_bytes).resize_bilinear(wide, tall)
+        played_tiles.push(SheetTile { image: move p_img, label: move lbl, top: .None })
+
+        let d_cols = sc_day.studio(planes[n], doc.look.smoke)
+        let d_bytes = Vec.with_capacity<u8>(d_cols.len() * 4u64)
+        for k in 0u64..d_cols.len() {
+            let rgb = film_screen(d_cols[k])
+            d_bytes.push(rgb[0u64]); d_bytes.push(rgb[1u64]); d_bytes.push(rgb[2u64]); d_bytes.push(255u8)
+        }
+        let d_img = StudioImage.from_rgba(planes[n].width, planes[n].height, move d_bytes).resize_bilinear(wide, tall)
+        drawn_tiles.push(SheetTile { image: move d_img, label: "drawn", top: .None })
+    }
+    let all_tiles = Vec.with_capacity<SheetTile>(show_n * 2u64)
+    for i in 0u64..played_tiles.len() {
+        all_tiles.push(SheetTile { image: StudioImage { width: played_tiles[i].image.width, height: played_tiles[i].image.height, pixels: played_tiles[i].image.pixels.clone() }, label: played_tiles[i].label.clone(), top: .None })
+    }
+    for i in 0u64..drawn_tiles.len() {
+        all_tiles.push(SheetTile { image: StudioImage { width: drawn_tiles[i].image.width, height: drawn_tiles[i].image.height, pixels: drawn_tiles[i].image.pixels.clone() }, label: drawn_tiles[i].label.clone(), top: .None })
+    }
+    compose_sheet(all_tiles.view_of(), show_n)
+}
+
+priv fn json_f32_triple_or(v: std.json.Value, def: [f32; 3]) -> [f32; 3] {
+    match v {
+        .List { items } => {
+            if items.len() == 3u64 {
+                let x = (items[0u64].as_f64() ?? def[0u64].to_f64()).to_f32()
+                let y = (items[1u64].as_f64() ?? def[1u64].to_f64()).to_f32()
+                let z = (items[2u64].as_f64() ?? def[2u64].to_f64()).to_f32()
+                [x, y, z]
+            } else { def }
+        }
+        _ => def
+    }
+}
+
+priv fn find_rival_lamp(scene_val: std.json.Value, effect_id: str, at: [f32; 3], lift: f32, radius: f32) -> Option<str> {
+    let own = "${effect_id}-light"
+    let .Some(.List { items: ents }) = scene_val.get_view("entities") else { return .None }
+    let effect_parent: str = ""
+    for i in 0u64..ents.len() {
+        if ents[i].get_view("id") is .Some(.Str { value }) {
+            if value == effect_id {
+                if ents[i].get_view("parent") is .Some(.Str { value: pv }) { effect_parent = pv.clone() }
+                break
+            }
+        }
+    }
+    let thresh = pe_math.f32_max(radius * 0.25f32, 0.1f32)
+    for i in 0u64..ents.len() {
+        let e = ents[i]
+        let eid: str = match e.get_view("id") { .Some(.Str { value }) => value.clone(), _ => continue }
+        if eid == own { continue }
+        let epar: str = match e.get_view("parent") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if epar != effect_parent { continue }
+        let .Some(comps) = e.get_view("components") else { continue }
+        if comps.get_view("Light") is .None { continue }
+        let tr = match comps.get_view("Transform") {
+            .Some(tv) => match tv.get_view("translation") { .Some(trv) => json_f32_triple_or(trv, [0.0f32; 3]), .None => [0.0f32; 3] }
+            .None => [0.0f32; 3]
+        }
+        let dx = tr[0u64] - at[0u64]; let dy = tr[1u64] - at[1u64]; let dz = tr[2u64] - at[2u64]
+        let d0 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        let d1 = std.f32.sqrt(dx * dx + (dy + lift) * (dy + lift) + dz * dz)
+        if pe_math.f32_min(d0, d1) <= thresh { return .Some(eid) }
+    }
+    .None
+}

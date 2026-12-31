@@ -1,0 +1,243 @@
+/// Reads and writes PNG pictures with 8 bits a channel.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Pure-Blood PNG Decoder / Encoder (8-bit Gray/GrayA/RGB/RGBA, all 5 filters)
+// ---------------------------------------------------------------------------
+
+pub struct RgbaImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+@overflow(wrap)
+priv fn crc32_update(crc_in: u32, data: [u8]) -> u32 {
+    let crc = crc_in
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u32..8u32 {
+            let mask = 0u32.wrapping_sub(crc & 1u32)
+            crc = (crc >> 1u32) ^ (0xedb8_8320u32 & mask)
+        }
+    }
+    crc
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = abs_i32(p - ai)
+    let pb = abs_i32(p - bi)
+    let pc = abs_i32(p - ci)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+@overflow(wrap)
+priv fn png_unfilter_row(filt: u8, src: [u8], prev: [u8], mut cur: [u8], bpp: u64, row_bytes: u64) fails { ArtError } {
+    if filt == 0u8 {
+        let _ = std.slice.copy_bytes(mut cur, src)
+    } else if filt == 1u8 {
+        for x in 0u64..bpp { cur[x] = src[x] }
+        for x in bpp..row_bytes { cur[x] = src[x] + cur[x - bpp] }
+    } else if filt == 2u8 {
+        for x in 0u64..row_bytes { cur[x] = src[x] + prev[x] }
+    } else if filt == 3u8 {
+        for x in 0u64..bpp { cur[x] = src[x] + (prev[x] >> 1u8) }
+        for x in bpp..row_bytes {
+            cur[x] = src[x] + (((cur[x - bpp].to_u32() + prev[x].to_u32()) >> 1u32).to_u8())
+        }
+    } else if filt == 4u8 {
+        for x in 0u64..bpp { cur[x] = src[x] + prev[x] }
+        for x in bpp..row_bytes {
+            cur[x] = src[x] + paeth_predictor(cur[x - bpp], prev[x], prev[x - bpp])
+        }
+    } else {
+        fail .InvalidData("invalid PNG scanline filter")
+    }
+}
+
+@overflow(wrap)
+priv fn png_expand_row_rgba(color_type: u8, cur: [u8], mut dst: [u8], w: u64) {
+    if color_type == 6u8 {
+        let _ = std.slice.copy_bytes(mut dst, cur)
+    } else if color_type == 2u8 {
+        let si = 0u64
+        let di = 0u64
+        for _ in 0u64..w {
+            dst[di] = cur[si]
+            dst[di + 1u64] = cur[si + 1u64]
+            dst[di + 2u64] = cur[si + 2u64]
+            dst[di + 3u64] = 255u8
+            si += 3u64
+            di += 4u64
+        }
+    } else if color_type == 4u8 {
+        let si = 0u64
+        let di = 0u64
+        for _ in 0u64..w {
+            let g = cur[si]
+            dst[di] = g; dst[di + 1u64] = g; dst[di + 2u64] = g; dst[di + 3u64] = cur[si + 1u64]
+            si += 2u64
+            di += 4u64
+        }
+    } else {
+        let di = 0u64
+        for x in 0u64..w {
+            let g = cur[x]
+            dst[di] = g; dst[di + 1u64] = g; dst[di + 2u64] = g; dst[di + 3u64] = 255u8
+            di += 4u64
+        }
+    }
+}
+
+/// Pure-Blood non-interlaced 8-bit PNG decoder (color types 0, 2, 4, 6) into RGBA8.
+pub fn png_decode_rgba(data: [u8]) -> RgbaImage fails { ArtError } {
+    png_decode_rgba_bounded(data, std.u32.MAX)?
+}
+
+/// Check every IHDR before using its dimensions to size the inflate and pixel buffers.
+@overflow(wrap)
+pub fn png_decode_rgba_bounded(data: [u8], max_edge: u32) -> RgbaImage fails { ArtError } {
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    if data.len() < 33u64 { fail .Truncated("truncated PNG") }
+    for i in 0u64..8u64 {
+        if data[i] != sig[i] { fail .InvalidData("invalid PNG signature") }
+    }
+    let pos: u64 = 8u64
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let color_type: u8 = 0u8
+    let seen_ihdr = false
+    let idat = Vec.new<u8>()
+
+    while pos + 12u64 <= data.len() {
+        let len = read_u32_be(data, pos).to_u64()
+        let typ_off = pos + 4u64
+        let body_off = pos + 8u64
+        if body_off + len + 4u64 > data.len() { fail .Truncated("truncated PNG chunk") }
+        let is_ihdr = data[typ_off] == 73u8 && data[typ_off + 1u64] == 72u8 && data[typ_off + 2u64] == 68u8 && data[typ_off + 3u64] == 82u8
+        let is_idat = data[typ_off] == 73u8 && data[typ_off + 1u64] == 68u8 && data[typ_off + 2u64] == 65u8 && data[typ_off + 3u64] == 84u8
+        let is_iend = data[typ_off] == 73u8 && data[typ_off + 1u64] == 69u8 && data[typ_off + 2u64] == 78u8 && data[typ_off + 3u64] == 68u8
+        if is_ihdr {
+            if len != 13u64 { fail .InvalidData("invalid IHDR length") }
+            width = read_u32_be(data, body_off)
+            height = read_u32_be(data, body_off + 4u64)
+            if width > max_edge || height > max_edge {
+                fail .LimitExceeded("PNG exceeds ${max_edge} pixels on an edge")
+            }
+            let depth = data[body_off + 8u64]
+            color_type = data[body_off + 9u64]
+            let interlace = data[body_off + 12u64]
+            if width == 0u32 || height == 0u32 || depth != 8u8 || interlace != 0u8 {
+                fail .Unsupported("only 8-bit non-interlaced PNG is supported")
+            }
+            seen_ihdr = true
+        } else if is_idat {
+            push_slice(mut idat, data[body_off..body_off + len])
+        } else if is_iend {
+            break
+        }
+        pos = body_off + len + 4u64
+    }
+    if !seen_ihdr { fail .InvalidData("PNG missing IHDR") }
+
+    let bpp: u64 = match color_type {
+        0u8 => 1u64
+        2u8 => 3u64
+        4u8 => 2u64
+        6u8 => 4u64
+        _ => fail .Unsupported("unsupported PNG color type")
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_bytes = w * bpp
+    let expected = h * (row_bytes + 1u64)
+    let raw = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options { max_out: expected, max_blocks: std.u64.MAX, size_hint: expected })?
+    } catch {
+        _ => fail .InvalidData("invalid PNG zlib stream")
+    }
+    if raw.len() != expected { fail .InvalidData("unexpected PNG decompressed size") }
+
+    let raw_s = raw.view_of()
+    let buf_a = Vec.filled<u8>(row_bytes, 0u8)
+    let buf_b = Vec.filled<u8>(row_bytes, 0u8)
+    let rgba_len = w * h * 4u64
+    let rgba = Vec.filled<u8>(rgba_len, 0u8)
+    let rgba_m = rgba.items.slice_mut(0u64, rgba_len)
+    let out_stride = w * 4u64
+    let in_stride = row_bytes + 1u64
+    let use_a = true
+    for y in 0u64..h {
+        let src_row = y * in_stride
+        let filt = raw_s[src_row]
+        let src_sl = raw_s[src_row + 1u64..src_row + in_stride]
+        let dst_lo = y * out_stride
+        let dst_hi = dst_lo + out_stride
+        if use_a {
+            png_unfilter_row(filt, src_sl, buf_b.view_of(), mut buf_a.items.slice_mut(0u64, row_bytes), bpp, row_bytes)?
+            png_expand_row_rgba(color_type, buf_a.view_of(), mut rgba_m[dst_lo..dst_hi], w)
+        } else {
+            png_unfilter_row(filt, src_sl, buf_a.view_of(), mut buf_b.items.slice_mut(0u64, row_bytes), bpp, row_bytes)?
+            png_expand_row_rgba(color_type, buf_b.view_of(), mut rgba_m[dst_lo..dst_hi], w)
+        }
+        use_a = !use_a
+    }
+    RgbaImage { width, height, rgba: move rgba }
+}
+
+priv fn push_png_chunk(mut out: Vec<u8>, tag: [u8; 4], body: [u8]) {
+    push_u32_be(mut out, body.len().to_u32())
+    for i in 0u64..4u64 { out.push(tag[i]) }
+    push_slice(mut out, body)
+    let crc = crc32_update(crc32_update(0xffff_ffffu32, tag), body) ^ 0xffff_ffffu32
+    push_u32_be(mut out, crc)
+}
+
+/// Pure-Blood RGBA8 PNG encoder using `std.compress.deflate.deflate_zlib`.
+pub fn png_encode_rgba(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { ArtError } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if width == 0u32 || height == 0u32 || rgba.len() != w * h * 4u64 {
+        fail .InvalidDimensions("png_encode_rgba buffer size mismatch")
+    }
+    let out = Vec.with_capacity<u8>(w * h * 4u64 + 128u64)
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0u64..8u64 { out.push(sig[i]) }
+
+    let ihdr = Vec.with_capacity<u8>(13u64)
+    push_u32_be(mut ihdr, width)
+    push_u32_be(mut ihdr, height)
+    ihdr.push(8u8); ihdr.push(6u8); ihdr.push(0u8); ihdr.push(0u8); ihdr.push(0u8)
+    push_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr.view_of())
+
+    let scanlines = Vec.with_capacity<u8>(h * (w * 4u64 + 1u64))
+    for y in 0u64..h {
+        scanlines.push(0u8)
+        let row_start = y * w * 4u64
+        push_slice(mut scanlines, rgba[row_start..row_start + w * 4u64])
+    }
+    let compressed = std.compress.deflate.deflate_zlib_level(scanlines.view_of(), 1u8)
+    push_png_chunk(mut out, [73u8, 68u8, 65u8, 84u8], compressed.view_of())
+    let empty: [u8; 0] = []
+    push_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
+    out
+}
+
+/// Convert raw RGB24 bytes into RGBA8 (alpha = 255).
+pub fn rgb_to_rgba(rgb: [u8]) -> Vec<u8> {
+    let pixels = rgb.len() / 3u64
+    let out = Vec.with_capacity<u8>(pixels * 4u64)
+    for i in 0u64..pixels {
+        out.push(rgb[i * 3u64])
+        out.push(rgb[i * 3u64 + 1u64])
+        out.push(rgb[i * 3u64 + 2u64])
+        out.push(255u8)
+    }
+    out
+}

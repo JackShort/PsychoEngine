@@ -1,0 +1,225 @@
+/// The traits through which animation reads physics and poses, and who implements them.
+namespace pe_animation
+
+// ============================================================================
+// Zero-Clone Borrowed World Traits (`AnimPhysicsApi<T>`, `AnimPosesApi`)
+// Enables `world.WorldPlugin` to operate directly on borrowed `world.Physics`,
+// `world.Terrain`, and `world.Poses` with ZERO per-tick clones, while keeping
+// standalone `AnimPhysics`/`AnimTerrain`/`SortedMap<AnimPresentation>` working.
+// ============================================================================
+
+pub trait AnimPhysicsApi<T> {
+    fn phys_gravity(p: Self) -> [f32; 3]
+    fn phys_body_pose(p: Self, id: str) -> Option<AnimBodyPose>
+    fn phys_body_info(p: Self, id: str) -> Option<(AnimBodyKind, f32, [f32; 3])>
+    fn phys_query_ray(
+        p: Self,
+        terrain: T,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        max_dist: f32,
+        mask: u32,
+        ignore: Option<str>,
+        include_terrain: bool,
+    ) -> Option<AnimHit>
+    fn phys_query_overlap_capsule(
+        p: Self,
+        terrain: T,
+        radius: f32,
+        half_height: f32,
+        translation: [f32; 3],
+        mask: u32,
+        ignore: Option<str>,
+    ) -> bool
+    fn phys_apply(mut p: Self, id: str, action: AnimBodyAction)
+}
+
+pub trait AnimPosesApi {
+    fn pose_transform(s: Self, id: str) -> Option<([f32; 3], [f32; 4], [f32; 3])>
+}
+
+impl AnimPhysicsApi<AnimTerrain> for AnimPhysics {
+    fn phys_gravity(p: AnimPhysics) -> [f32; 3] { p.gravity }
+    fn phys_body_pose(p: AnimPhysics, id: str) -> Option<AnimBodyPose> { p.pose_view(id) }
+    fn phys_body_info(p: AnimPhysics, id: str) -> Option<(AnimBodyKind, f32, [f32; 3])> {
+        if p.entries.get_view(id) is .Some(e) {
+            .Some((e.body.kind, e.body.mass, e.body.principal_inertia()))
+        } else {
+            .None
+        }
+    }
+    fn phys_query_ray(
+        p: AnimPhysics,
+        terrain: AnimTerrain,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        max_dist: f32,
+        mask: u32,
+        ignore: Option<str>,
+        include_terrain: bool,
+    ) -> Option<AnimHit> {
+        p.query_ray(terrain, origin, direction, max_dist, mask, ignore, include_terrain)
+    }
+    fn phys_query_overlap_capsule(
+        p: AnimPhysics,
+        _terrain: AnimTerrain,
+        radius: f32,
+        half_height: f32,
+        translation: [f32; 3],
+        mask: u32,
+        ignore: Option<str>,
+    ) -> bool {
+        p.query_overlap_capsule(radius, half_height, translation, mask, ignore)
+    }
+    fn phys_apply(mut p: AnimPhysics, id: str, action: AnimBodyAction) {
+        p.apply(id, action)
+    }
+}
+
+impl AnimPhysicsApi<world.Terrain> for world.Physics {
+    fn phys_gravity(p: world.Physics) -> [f32; 3] { p.gravity() }
+    fn phys_body_pose(p: world.Physics, id: str) -> Option<AnimBodyPose> {
+        let (found, idx) = p.find_body(id)
+        if !found { return .None }
+        let bp = p.entries[idx].view().pose
+        .Some(AnimBodyPose {
+            translation: bp.translation
+            rotation: bp.rotation
+            velocity: bp.velocity
+            angular_velocity: bp.angular_velocity
+            enabled: bp.enabled
+        })
+    }
+    fn phys_body_info(p: world.Physics, id: str) -> Option<(AnimBodyKind, f32, [f32; 3])> {
+        let (found, idx) = p.find_body(id)
+        if !found { return .None }
+        let kind = anim_kind_of_world(p.entries[idx].view().body.view().kind)
+        let mass = p.entries[idx].view().body.view().mass
+        let mom = match p.principal_inertia(id) {
+            .Some(m) => m
+            .None => [0.1f32, 0.1f32, 0.1f32]
+        }
+        .Some((kind, mass, mom))
+    }
+    fn phys_query_ray(
+        p: world.Physics,
+        terrain: world.Terrain,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        max_dist: f32,
+        mask: u32,
+        ignore: Option<str>,
+        include_terrain: bool,
+    ) -> Option<AnimHit> {
+        let filter = world.QueryFilter {
+            layer: 0xffff_ffffu32
+            mask
+            ignore: clone_opt_str(ignore)
+            sensors: false
+            terrain: include_terrain
+            limit: 1u64
+        }
+        let q = world.PhysicsQuery.Ray {
+            origin
+            direction
+            distance: max_dist
+            filter: move filter
+        }
+        if p.query(terrain, q) is .Ok(hits) && !hits.is_empty() {
+            let h = hits[0u64]
+            return .Some(AnimHit {
+                id: h.id.clone()
+                point: h.point
+                normal: h.normal
+                distance: h.distance
+            })
+        }
+        .None
+    }
+    fn phys_query_overlap_capsule(
+        p: world.Physics,
+        terrain: world.Terrain,
+        radius: f32,
+        half_height: f32,
+        translation: [f32; 3],
+        mask: u32,
+        ignore: Option<str>,
+    ) -> bool {
+        let filter = world.QueryFilter {
+            layer: 0xffff_ffffu32
+            mask
+            ignore: clone_opt_str(ignore)
+            sensors: false
+            terrain: false
+            limit: 1u64
+        }
+        let q = world.PhysicsQuery.Overlap {
+            shape: .Capsule { radius, half_height }
+            translation
+            rotation: IDENTITY
+            filter: move filter
+        }
+        if p.query(terrain, q) is .Ok(hits) {
+            return !hits.is_empty()
+        }
+        false
+    }
+    fn phys_apply(mut p: world.Physics, id: str, action: AnimBodyAction) {
+        let world_act = match action {
+            .Force { value } => world.BodyAction.Force { v: value }
+            .Torque { value } => world.BodyAction.Torque { w: value }
+            .Impulse { value } => world.BodyAction.Impulse { v: value }
+            .AngularImpulse { value } => world.BodyAction.AngularImpulse { w: value }
+        }
+        let _ = p.apply(id, world_act)
+    }
+}
+
+impl AnimPosesApi for pe_codec.SortedMap<AnimPresentation> {
+    fn pose_transform(s: pe_codec.SortedMap<AnimPresentation>, id: str) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
+        if s.get_view(id) is .Some(pres) {
+            .Some((pres.translation, pres.rotation, pres.scale))
+        } else {
+            .None
+        }
+    }
+}
+
+impl AnimPosesApi for world.Poses {
+    fn pose_transform(s: world.Poses, id: str) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
+        if s.get_view(id) is .Some(ap) {
+            .Some((ap.at.translation, ap.at.rotation, ap.at.scale))
+        } else {
+            .None
+        }
+    }
+}
+
+/// Resolve an entity's authoritative world root pose through generic zero-clone adapters.
+@deterministic
+pub fn actor_pose_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    id: str,
+    physics: P,
+    poses: S,
+) -> Option<ActorPose> {
+    if poses.pose_transform(id) is .Some((t, r, sc)) {
+        if physics.phys_body_pose(id) is .Some(bp) {
+            return .Some(ActorPose.from_arrays(bp.translation, bp.rotation, sc))
+        }
+        return .Some(ActorPose.from_arrays(t, r, sc))
+    }
+    if physics.phys_body_pose(id) is .Some(bp) {
+        return .Some(ActorPose.from_arrays(bp.translation, bp.rotation, [1.0f32, 1.0f32, 1.0f32]))
+    }
+    .None
+}
+
+/// Resolve an entity's authoritative world root pose from `AnimPhysics` and `AnimPresentation`.
+@deterministic
+pub fn actor_pose(
+    id: str,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> Option<ActorPose> {
+    actor_pose_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(id, physics, poses)
+}

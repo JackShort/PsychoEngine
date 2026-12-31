@@ -1,0 +1,94 @@
+/// Tests of `rvt.blood`.
+namespace pe_photoreal
+
+// ---------------------------------------------------------------------------
+// 8. Pure-Venom Unit Tests (Wasm32-Clean, Zero FFI)
+// ---------------------------------------------------------------------------
+
+test "W13-3 RVT: 65536x65536 page table packing, coarse-mip fallback, O(1) LRU eviction & decal invalidation" {
+    let key = rvt_pack_vpage_key(511u32, 307u32, 4u32)
+    assert rvt_key_is_valid(key)
+    let (vx, vy, mip) = rvt_unpack_vpage_key(key)
+    assert vx == 511u32 && vy == 307u32 && mip == 4u32
+
+    let pte = rvt_pack_pte(14u32, 9u32, 2u32, true)
+    assert rvt_pte_is_valid(pte) && rvt_pte_is_exact(pte)
+    assert rvt_pte_phys_x(pte) == 14u32 && rvt_pte_phys_y(pte) == 9u32 && rvt_pte_resident_mip(pte) == 2u32
+
+    // Full 65536x65536 virtual world with compact 2x2=4 physical slots (1 pinned root + 3 LRU)
+    let cfg = RvtConfig {
+        world_origin_x: -1024.0f32
+        world_origin_z: -1024.0f32
+        world_size_x: 2048.0f32
+        world_size_z: 2048.0f32
+        virtual_res: RVT_MAX_VIRTUAL_RES
+        phys_pages_x: 2u32
+        phys_pages_y: 2u32
+        max_bakes_per_frame: 2u32
+    }
+    let pool = RvtPagePool.new(cfg)
+    assert pool.page_table_res == 512u32
+    assert pool.mip_count == 10u32
+    assert pool.pin_root_page(0u64) is .Some(_)
+    let _ = pool.take_bake_jobs()
+
+    // Every mip-0 page immediately resolves via O(1) coarse fallback to pinned mip 9!
+    let .Some(i0) = pool.flat_index(256u32, 256u32, 0u32) else { assert false; return }
+    assert rvt_pte_is_valid(pool.pte_words[i0.to_u64()])
+    assert !rvt_pte_is_exact(pool.pte_words[i0.to_u64()])
+    assert rvt_pte_resident_mip(pool.pte_words[i0.to_u64()]) == 9u32
+
+    // Request 4 pages in frame 1 -> budget caps at 2 queued bakes (2 deferred)!
+    let dr1 = pool.update_demand([
+        RvtPageRequest { vpage_x: 256u32, vpage_y: 256u32, mip: 0u32 },
+        RvtPageRequest { vpage_x: 257u32, vpage_y: 256u32, mip: 0u32 },
+        RvtPageRequest { vpage_x: 258u32, vpage_y: 256u32, mip: 0u32 },
+        RvtPageRequest { vpage_x: 259u32, vpage_y: 256u32, mip: 0u32 },
+    ], 1u64)
+    assert dr1.allocated == 2u32 && dr1.queued_bakes == 2u32 && dr1.deferred_by_budget == 2u32
+    let _ = pool.take_bake_jobs()
+    assert rvt_pte_is_exact(pool.pte_words[i0.to_u64()])
+    assert rvt_pte_resident_mip(pool.pte_words[i0.to_u64()]) == 0u32
+
+    // Frame 2: fill 3rd dynamic slot + evict LRU page (256, 256) cleanly!
+    let dr2 = pool.update_demand([
+        RvtPageRequest { vpage_x: 258u32, vpage_y: 256u32, mip: 0u32 },
+        RvtPageRequest { vpage_x: 259u32, vpage_y: 256u32, mip: 0u32 },
+    ], 2u64)
+    assert dr2.allocated == 2u32 && dr2.evicted == 1u32
+    assert pool.resident_count == 4u32 && pool.peak_resident_count == 4u32
+    // Evicted page (256, 256) automatically reverted to pinned root mip 9 fallback!
+    assert rvt_pte_is_valid(pool.pte_words[i0.to_u64()])
+    assert !rvt_pte_is_exact(pool.pte_words[i0.to_u64()])
+    assert rvt_pte_resident_mip(pool.pte_words[i0.to_u64()]) == 9u32
+
+    // Localized decal invalidation marks ONLY overlapping pages dirty!
+    let _ = pool.take_bake_jobs()
+    let inv = pool.invalidate_world_rect(9.0f32, 1.0f32, 11.0f32, 3.0f32)
+    assert inv >= 1u32
+}
+
+test "W13-3 RVT: RvtStage lifecycle, painter_entries, and 0 leaked GPU leases on give_back" {
+    let k = pe_render.Keeper.new(640u32, 480u32, 256u64 << 20u64)
+    assert k.dev.leases.live_count() == 0u64
+    let stage = RvtStage.create(mut k, RvtConfig {
+        virtual_res: 2048u32
+        phys_pages_x: 4u32
+        phys_pages_y: 4u32
+        max_bakes_per_frame: 4u32
+    })?
+    let entries = stage.painter_entries(10u32)
+    assert entries.len() == 6u64 && entries[0u64].binding == 10u32 && entries[5u64].binding == 15u32
+    let layers = rvt_default_terrain_layers(56u32)
+    stage.set_terrain_layers(mut k, layers.view_of())?
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    assert stage.bake_dirty_pages(mut k, mut enc, .None)? == 1u32
+    let f1 = k.submit(enc)?
+    stage.give_back(mut k)
+    stage.give_back(mut k)
+    let f2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f1)
+    assert k.dev.complete_fence(f2)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}

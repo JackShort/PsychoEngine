@@ -1,0 +1,481 @@
+/// Roles and payloads of live links, and their conversion to cameras, bones and takes.
+namespace pe_cinema
+
+pub const LLK1_MAGIC: [u8; 4] = [76u8, 76u8, 75u8, 49u8] // "LLK1"
+pub const LLK1_VERSION: u8 = 1u8
+priv const LLK1_FLAG_HAS_STATIC_META: u16 = 0x0001u16
+priv const LLK1_MAX_SUBJECT_NAME: u64 = 1024u64
+priv const LLK1_MAX_ITEM_NAME: u64 = 256u64
+priv const LLK1_MAX_BONES: u64 = 4096u64
+priv const LLK1_MAX_BLENDSHAPES: u64 = 1024u64
+priv const LLK1_MAX_RING_CAPACITY: u64 = 4096u64
+priv const LLK1_MAX_SUBJECTS: u64 = 512u64
+
+// ============================================================================
+// 1. LiveLink Role Kinds, Payloads & Canonical 52-FACS ARKit / MetaHuman Table
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum LiveLinkRoleKind {
+    TransformRole
+    CameraRole
+    AnimationRole
+    BasicBlendShapeRole
+}
+
+@deterministic
+pub fn LiveLinkRoleKind.to_u8(r: LiveLinkRoleKind) -> u8 {
+    match r {
+        .TransformRole => 0u8
+        .CameraRole => 1u8
+        .AnimationRole => 2u8
+        .BasicBlendShapeRole => 3u8
+    }
+}
+
+@deterministic
+pub fn LiveLinkRoleKind.from_u8(v: u8) -> LiveLinkRoleKind fails { CinemaError } {
+    match v {
+        0u8 => .TransformRole
+        1u8 => .CameraRole
+        2u8 => .AnimationRole
+        3u8 => .BasicBlendShapeRole
+        _ => fail cin_err("invalid LiveLinkRoleKind discriminant")
+    }
+}
+
+/// Canonical 52 ARKit / MetaHuman FACS blendshape curve names.
+@deterministic
+pub fn livelink_arkit52_names() -> Vec<str> {
+    let out = Vec.with_capacity<str>(52u64)
+    out.push("eyeBlinkLeft"); out.push("eyeLookDownLeft"); out.push("eyeLookInLeft"); out.push("eyeLookOutLeft")
+    out.push("eyeLookUpLeft"); out.push("eyeSquintLeft"); out.push("eyeWideLeft"); out.push("eyeBlinkRight")
+    out.push("eyeLookDownRight"); out.push("eyeLookInRight"); out.push("eyeLookOutRight"); out.push("eyeLookUpRight")
+    out.push("eyeSquintRight"); out.push("eyeWideRight"); out.push("jawForward"); out.push("jawLeft")
+    out.push("jawRight"); out.push("jawOpen"); out.push("mouthClose"); out.push("mouthFunnel")
+    out.push("mouthPucker"); out.push("mouthLeft"); out.push("mouthRight"); out.push("mouthSmileLeft")
+    out.push("mouthSmileRight"); out.push("mouthFrownLeft"); out.push("mouthFrownRight"); out.push("mouthDimpleLeft")
+    out.push("mouthDimpleRight"); out.push("mouthStretchLeft"); out.push("mouthStretchRight"); out.push("mouthRollLower")
+    out.push("mouthRollUpper"); out.push("mouthShrugLower"); out.push("mouthShrugUpper"); out.push("mouthPressLeft")
+    out.push("mouthPressRight"); out.push("mouthLowerDownLeft"); out.push("mouthLowerDownRight"); out.push("mouthUpperUpLeft")
+    out.push("mouthUpperUpRight"); out.push("browDownLeft"); out.push("browDownRight"); out.push("browInnerUp")
+    out.push("browOuterUpLeft"); out.push("browOuterUpRight"); out.push("cheekPuff"); out.push("cheekSquintLeft")
+    out.push("cheekSquintRight"); out.push("noseSneerLeft"); out.push("noseSneerRight"); out.push("tongueOut")
+    out
+}
+
+@deterministic
+priv fn ll_finite_or(v: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { fallback }
+}
+
+@deterministic
+priv fn ll_dvec3_finite(v: pe_math.DVec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+@deterministic
+priv fn ll_quat_norm_safe(q: pe_math.DQuat) -> pe_math.DQuat {
+    if !dquat_is_finite(q) { return pe_math.DQuat.identity() }
+    let l2 = q.dot(q)
+    if !std.f64.is_finite(l2) || l2 < 1e-24 { return pe_math.DQuat.identity() }
+    let inv = 1.0 / std.f64.sqrt(l2)
+    pe_math.DQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+/// Exact shortest-arc normalized quaternion SLERP (zero 360-degree flips, zero NaNs).
+@deterministic
+pub fn ll_slerp_shortest(a_in: pe_math.DQuat, b_in: pe_math.DQuat, t_in: f64) -> pe_math.DQuat {
+    let t = pe_math.f64_clamp(ll_finite_or(t_in, 0.0), 0.0, 1.0)
+    let a = ll_quat_norm_safe(a_in)
+    let b0 = ll_quat_norm_safe(b_in)
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b0 }
+    let dot_raw = a.dot(b0)
+    let b = if dot_raw < 0.0 { dquat_neg(b0) } else { b0 }
+    let dot = pe_math.f64_clamp(std.f64.abs(dot_raw), 0.0, 1.0)
+    if dot > 0.99995 {
+        return ll_quat_norm_safe(pe_math.DQuat {
+            x: a.x + (b.x - a.x) * t
+            y: a.y + (b.y - a.y) * t
+            z: a.z + (b.z - a.z) * t
+            w: a.w + (b.w - a.w) * t
+        })
+    }
+    let theta = std.f64.acos(dot)
+    let sin_t = std.f64.sin(theta)
+    let w1 = std.f64.sin((1.0 - t) * theta) / sin_t
+    let w2 = std.f64.sin(t * theta) / sin_t
+    ll_quat_norm_safe(pe_math.DQuat {
+        x: a.x * w1 + b.x * w2
+        y: a.y * w1 + b.y * w2
+        z: a.z * w1 + b.z * w2
+        w: a.w * w1 + b.w * w2
+    })
+}
+
+/// LiveLink `TransformRole` payload (80 B — move-only).
+@derive(Eq, Show)
+pub struct LiveLinkTransformData {
+    pub translation: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+    pub scale: pe_math.DVec3
+}
+
+@deterministic
+pub fn LiveLinkTransformData.identity() -> LiveLinkTransformData {
+    LiveLinkTransformData {
+        translation: pe_math.DVec3.zero()
+        rotation: pe_math.DQuat.identity()
+        scale: pe_math.DVec3.one()
+    }
+}
+
+@deterministic
+pub fn LiveLinkTransformData.clone_tr(t: LiveLinkTransformData) -> LiveLinkTransformData {
+    LiveLinkTransformData { translation: t.translation, rotation: t.rotation, scale: t.scale }
+}
+
+@deterministic
+pub fn LiveLinkTransformData.lerp(a: LiveLinkTransformData, b: LiveLinkTransformData, alpha_in: f64) -> LiveLinkTransformData {
+    let alpha = pe_math.f64_clamp(ll_finite_or(alpha_in, 0.0), 0.0, 1.0)
+    LiveLinkTransformData {
+        translation: a.translation.lerp(b.translation, alpha)
+        rotation: ll_slerp_shortest(a.rotation, b.rotation, alpha)
+        scale: a.scale.lerp(b.scale, alpha)
+    }
+}
+
+/// LiveLink `CameraRole` payload: transform + cinema lens optics (128 B — move-only).
+@derive(Eq, Show)
+pub struct LiveLinkCameraData {
+    pub transform: LiveLinkTransformData
+    pub fov_deg: f64
+    pub focal_length_mm: f64
+    pub aperture: f64
+    pub focus_distance_m: f64
+    pub filmback_width_mm: f64
+    pub filmback_height_mm: f64
+}
+
+@deterministic
+pub fn LiveLinkCameraData.default() -> LiveLinkCameraData {
+    LiveLinkCameraData {
+        transform: LiveLinkTransformData.identity()
+        fov_deg: 39.6
+        focal_length_mm: 50.0
+        aperture: 2.8
+        focus_distance_m: 5.0
+        filmback_width_mm: 36.0
+        filmback_height_mm: 20.25
+    }
+}
+
+@deterministic
+pub fn LiveLinkCameraData.clone_cam(c: LiveLinkCameraData) -> LiveLinkCameraData {
+    LiveLinkCameraData {
+        transform: c.transform.clone_tr()
+        fov_deg: c.fov_deg
+        focal_length_mm: c.focal_length_mm
+        aperture: c.aperture
+        focus_distance_m: c.focus_distance_m
+        filmback_width_mm: c.filmback_width_mm
+        filmback_height_mm: c.filmback_height_mm
+    }
+}
+
+@deterministic
+pub fn LiveLinkCameraData.lerp(a: LiveLinkCameraData, b: LiveLinkCameraData, alpha_in: f64) -> LiveLinkCameraData {
+    let alpha = pe_math.f64_clamp(ll_finite_or(alpha_in, 0.0), 0.0, 1.0)
+    let inv = 1.0 - alpha
+    LiveLinkCameraData {
+        transform: a.transform.lerp(b.transform, alpha)
+        fov_deg: a.fov_deg * inv + b.fov_deg * alpha
+        focal_length_mm: a.focal_length_mm * inv + b.focal_length_mm * alpha
+        aperture: a.aperture * inv + b.aperture * alpha
+        focus_distance_m: a.focus_distance_m * inv + b.focus_distance_m * alpha
+        filmback_width_mm: a.filmback_width_mm * inv + b.filmback_width_mm * alpha
+        filmback_height_mm: a.filmback_height_mm * inv + b.filmback_height_mm * alpha
+    }
+}
+
+/// Static skeletal hierarchy metadata for an `AnimationRole` subject.
+pub struct LiveLinkSkeletonMeta {
+    pub bone_names: Vec<str>
+    pub bone_parents: Vec<i32>
+}
+
+@deterministic
+pub fn LiveLinkSkeletonMeta.empty() -> LiveLinkSkeletonMeta {
+    LiveLinkSkeletonMeta {
+        bone_names: Vec.new<str>()
+        bone_parents: Vec.new<i32>()
+    }
+}
+
+@deterministic
+pub fn LiveLinkSkeletonMeta.clone_meta(m: LiveLinkSkeletonMeta) -> LiveLinkSkeletonMeta {
+    let names = Vec.with_capacity<str>(m.bone_names.len())
+    for i in 0u64..m.bone_names.len() { names.push(m.bone_names[i].clone()) }
+    let parents = Vec.with_capacity<i32>(m.bone_parents.len())
+    for i in 0u64..m.bone_parents.len() { parents.push(m.bone_parents[i]) }
+    LiveLinkSkeletonMeta { bone_names: move names, bone_parents: move parents }
+}
+
+/// Per-frame `AnimationRole` payload containing local skeletal bone transforms.
+pub struct LiveLinkAnimationData {
+    pub bones: Vec<AnimBoneTransform>
+}
+
+@deterministic
+pub fn LiveLinkAnimationData.clone_anim(a: LiveLinkAnimationData) -> LiveLinkAnimationData {
+    let bs = Vec.with_capacity<AnimBoneTransform>(a.bones.len())
+    for i in 0u64..a.bones.len() { bs.push(a.bones[i].clone_tr()) }
+    LiveLinkAnimationData { bones: move bs }
+}
+
+@deterministic
+pub fn LiveLinkAnimationData.lerp(a: LiveLinkAnimationData, b: LiveLinkAnimationData, alpha_in: f64) -> LiveLinkAnimationData {
+    let alpha = pe_math.f64_clamp(ll_finite_or(alpha_in, 0.0), 0.0, 1.0)
+    let n = std.num.min(a.bones.len(), b.bones.len())
+    let bs = Vec.with_capacity<AnimBoneTransform>(n)
+    for i in 0u64..n {
+        bs.push(a.bones[i].lerp(b.bones[i], alpha))
+    }
+    LiveLinkAnimationData { bones: move bs }
+}
+
+/// Per-frame `BasicBlendShapeRole` payload (e.g., 52-FACS ARKit / MetaHuman weights).
+pub struct LiveLinkBlendShapeData {
+    pub weights: Vec<f64>
+}
+
+@deterministic
+pub fn LiveLinkBlendShapeData.clone_bs(b: LiveLinkBlendShapeData) -> LiveLinkBlendShapeData {
+    let ws = Vec.with_capacity<f64>(b.weights.len())
+    for i in 0u64..b.weights.len() { ws.push(b.weights[i]) }
+    LiveLinkBlendShapeData { weights: move ws }
+}
+
+@deterministic
+pub fn LiveLinkBlendShapeData.lerp(a: LiveLinkBlendShapeData, b: LiveLinkBlendShapeData, alpha_in: f64) -> LiveLinkBlendShapeData {
+    let alpha = pe_math.f64_clamp(ll_finite_or(alpha_in, 0.0), 0.0, 1.0)
+    let inv = 1.0 - alpha
+    let n = std.num.min(a.weights.len(), b.weights.len())
+    let ws = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        ws.push(a.weights[i] * inv + b.weights[i] * alpha)
+    }
+    LiveLinkBlendShapeData { weights: move ws }
+}
+
+/// Tagged role payload carried inside a `LiveLinkFrame` or `LLK1` packet.
+pub enum LiveLinkFramePayload {
+    Transform { data: LiveLinkTransformData }
+    Camera { data: LiveLinkCameraData }
+    Animation { data: LiveLinkAnimationData }
+    BlendShape { data: LiveLinkBlendShapeData }
+}
+
+@deterministic
+pub fn LiveLinkFramePayload.role_kind(p: LiveLinkFramePayload) -> LiveLinkRoleKind {
+    match p {
+        .Transform { data: _ } => .TransformRole
+        .Camera { data: _ } => .CameraRole
+        .Animation { data: _ } => .AnimationRole
+        .BlendShape { data: _ } => .BasicBlendShapeRole
+    }
+}
+
+@deterministic
+pub fn LiveLinkFramePayload.clone_payload(p: LiveLinkFramePayload) -> LiveLinkFramePayload {
+    match p {
+        .Transform { data } => .Transform { data: data.clone_tr() }
+        .Camera { data } => .Camera { data: data.clone_cam() }
+        .Animation { data } => .Animation { data: data.clone_anim() }
+        .BlendShape { data } => .BlendShape { data: data.clone_bs() }
+    }
+}
+
+@deterministic
+pub fn LiveLinkFramePayload.lerp(a: LiveLinkFramePayload, b: LiveLinkFramePayload, alpha: f64) -> LiveLinkFramePayload {
+    match a {
+        .Transform { data: da } => {
+            if b is .Transform { data: db } {
+                .Transform { data: da.lerp(db, alpha) }
+            } else {
+                .Transform { data: da.clone_tr() }
+            }
+        }
+        .Camera { data: da } => {
+            if b is .Camera { data: db } {
+                .Camera { data: da.lerp(db, alpha) }
+            } else {
+                .Camera { data: da.clone_cam() }
+            }
+        }
+        .Animation { data: da } => {
+            if b is .Animation { data: db } {
+                .Animation { data: da.lerp(db, alpha) }
+            } else {
+                .Animation { data: da.clone_anim() }
+            }
+        }
+        .BlendShape { data: da } => {
+            if b is .BlendShape { data: db } {
+                .BlendShape { data: da.lerp(db, alpha) }
+            } else {
+                .BlendShape { data: da.clone_bs() }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Direct Conversions to `pe_cinema` Types (`CameraRigSample`, `AnimBoneTransform`, `TakeRecorder`)
+// ============================================================================
+
+/// Converts a LiveLink `TransformRole` payload into an `AnimBoneTransform`.
+@deterministic
+pub fn LiveLinkTransformData.to_anim_bone_transform(t: LiveLinkTransformData) -> AnimBoneTransform {
+    AnimBoneTransform.from_trs(t.translation, t.rotation, t.scale)
+}
+
+/// Converts a LiveLink `TransformRole` payload into a `TakeActorSample`.
+@deterministic
+pub fn LiveLinkTransformData.to_take_actor_sample(t: LiveLinkTransformData, actor_id: str) -> TakeActorSample {
+    TakeActorSample {
+        actor_id: actor_id.clone()
+        position: t.translation
+        rotation: ll_quat_norm_safe(t.rotation)
+        scale: t.scale
+    }
+}
+
+/// Converts a LiveLink `CameraRole` payload directly into `pe_cinema.CameraRigSample`
+/// with physically evaluated `FocusOpticsResult` from focal length, filmback, aperture & focus distance.
+@deterministic
+pub fn LiveLinkCameraData.to_camera_rig_sample(c: LiveLinkCameraData, look_distance_m: f64) -> CameraRigSample {
+    let q = ll_quat_norm_safe(c.transform.rotation)
+    let eye = c.transform.translation
+    let fwd = match dvec3_try_normalize(q.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 })) {
+        .Some(v) => v
+        .None => pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    }
+    let right = match dvec3_try_normalize(q.mul_vec3(pe_math.DVec3.unit_x())) {
+        .Some(v) => v
+        .None => pe_math.DVec3.unit_x()
+    }
+    let up = match dvec3_try_normalize(q.mul_vec3(pe_math.DVec3.unit_y())) {
+        .Some(v) => v
+        .None => pe_math.DVec3.unit_y()
+    }
+    let dist = pe_math.f64_max(ll_finite_or(look_distance_m, c.focus_distance_m), 0.1)
+    let target = eye.add(fwd.scale(dist))
+
+    // Extract camera roll/bank relative to world-up.
+    let world_up = pe_math.DVec3.unit_y()
+    let bank_rad = if std.f64.abs(fwd.dot(world_up)) < 0.999 {
+        let level_right = match dvec3_try_normalize(fwd.cross(world_up)) {
+            .Some(v) => v
+            .None => right
+        }
+        let level_up = level_right.cross(fwd)
+        std.f64.atan2(right.dot(level_up), right.dot(level_right))
+    } else {
+        0.0
+    }
+
+    let sw = pe_math.f64_max(ll_finite_or(c.filmback_width_mm, 36.0), 4.0)
+    let sh = pe_math.f64_max(ll_finite_or(c.filmback_height_mm, 20.25), 2.25)
+    let focal = pe_math.f64_max(ll_finite_or(c.focal_length_mm, 50.0), 4.0)
+    let fstop = pe_math.f64_clamp(ll_finite_or(c.aperture, 2.8), 0.7, 64.0)
+    let focus_m = pe_math.f64_max(ll_finite_or(c.focus_distance_m, 5.0), 0.1)
+    let lens = LensProfile {
+        focal_length_mm: focal
+        f_stop: fstop
+        sensor_width_mm: sw
+        sensor_height_mm: sh
+        coc_limit_mm: f64_hypot(sw, sh) / 1500.0
+        breathing_strength: 0.0
+    }
+    let optics = lens.evaluate_optics(focus_m, dist)
+    if std.f64.is_finite(c.fov_deg) && c.fov_deg > 1.0 && c.fov_deg < 175.0 {
+        optics.effective_fov_y_deg = c.fov_deg
+    }
+
+    CameraRigSample {
+        eye
+        target
+        forward: fwd
+        right
+        up
+        rotation: q
+        bank_rad
+        optics
+        shake: ShakeOffset.zero()
+        rail_distance_m: 0.0
+        rail_normalized_s: 0.0
+    }
+}
+
+/// Converts a LiveLink `CameraRole` payload into a `TakeCameraSample` for `TakeRecorder`.
+@deterministic
+pub fn LiveLinkCameraData.to_take_camera_sample(c: LiveLinkCameraData, camera_id: str) -> TakeCameraSample {
+    let fov = if std.f64.is_finite(c.fov_deg) && c.fov_deg > 1.0 && c.fov_deg < 175.0 {
+        c.fov_deg
+    } else {
+        let sh = pe_math.f64_max(ll_finite_or(c.filmback_height_mm, 20.25), 2.25)
+        let f = pe_math.f64_max(ll_finite_or(c.focal_length_mm, 50.0), 4.0)
+        2.0 * f64_to_degrees(std.f64.atan(sh / (2.0 * f)))
+    }
+    TakeCameraSample {
+        camera_id: camera_id.clone()
+        position: c.transform.translation
+        rotation: ll_quat_norm_safe(c.transform.rotation)
+        fov_deg: fov
+        focus_distance_m: pe_math.f64_max(ll_finite_or(c.focus_distance_m, 5.0), 0.1)
+        aperture: pe_math.f64_clamp(ll_finite_or(c.aperture, 2.8), 0.7, 64.0)
+    }
+}
+
+/// Converts a LiveLink `AnimationRole` payload into a `TakeSkeletonSample` (with optional blendshapes).
+@deterministic
+pub fn LiveLinkAnimationData.to_take_skeleton_sample(
+    a: LiveLinkAnimationData,
+    actor_id: str,
+    blendshape_names: [str],
+    blendshapes: [f64],
+) -> TakeSkeletonSample {
+    let bs = Vec.with_capacity<AnimBoneTransform>(a.bones.len())
+    for i in 0u64..a.bones.len() { bs.push(a.bones[i].clone_tr()) }
+    let names = Vec.with_capacity<str>(blendshape_names.len())
+    for i in 0u64..blendshape_names.len() { names.push(blendshape_names[i].clone()) }
+    let ws = Vec.with_capacity<f64>(blendshapes.len())
+    for i in 0u64..blendshapes.len() { ws.push(blendshapes[i]) }
+    TakeSkeletonSample {
+        actor_id: actor_id.clone()
+        bones: move bs
+        blendshape_names: move names
+        blendshapes: move ws
+    }
+}
+
+/// Converts a LiveLink `BasicBlendShapeRole` payload into a `TakeSkeletonSample`.
+@deterministic
+pub fn LiveLinkBlendShapeData.to_take_skeleton_sample(
+    b: LiveLinkBlendShapeData,
+    actor_id: str,
+    curve_names: [str],
+) -> TakeSkeletonSample {
+    let names = Vec.with_capacity<str>(curve_names.len())
+    for i in 0u64..curve_names.len() { names.push(curve_names[i].clone()) }
+    let ws = Vec.with_capacity<f64>(b.weights.len())
+    for i in 0u64..b.weights.len() { ws.push(b.weights[i]) }
+    TakeSkeletonSample {
+        actor_id: actor_id.clone()
+        bones: Vec.new<AnimBoneTransform>()
+        blendshape_names: move names
+        blendshapes: move ws
+    }
+}

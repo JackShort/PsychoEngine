@@ -1,0 +1,591 @@
+/// `VsmLiveStage`: making it and preparing a frame.
+namespace pe_vsm
+
+// ============================================================================
+// Painter-Ready `VsmLiveStage` (`UE6-T2-F` Live GPU Bridge)
+// ============================================================================
+//
+// Connects directly to `Painter`'s existing `Keeper`, Reverse-Z screen `Depth`
+// view, `Lens`, sun direction, and shadow casters so W9-B1 can wire
+// `if shadow_mode == .Vsm { ... }` in `painter.blood` with zero glue code.
+
+pub const VSM_MAX_PAGE_DRAWS_DEFAULT: u32 = 512u32
+
+/// Compact 32-byte world-space caster AABB (`< 104 B` copy ratchet).
+@derive(Copy, Eq, Show)
+pub struct VsmCasterBox {
+    pub center: pe_math.Vec3
+    pub half_ext: pe_math.Vec3
+    pub is_dynamic: bool
+    pub caster_id: u32
+}
+
+pub fn VsmCasterBox.from_min_max(lo: pe_math.Vec3, hi: pe_math.Vec3, is_dynamic: bool, caster_id: u32) -> VsmCasterBox {
+    VsmCasterBox {
+        center: lo.add(hi).scale(0.5f32)
+        half_ext: hi.sub(lo).scale(0.5f32).max(pe_math.Vec3.splat(1.0e-4f32))
+        is_dynamic
+        caster_id
+    }
+}
+
+pub fn VsmCasterBox.from_box_proxy(b: art.BoxProxy, is_dynamic: bool, caster_id: u32) -> VsmCasterBox {
+    let lo = pe_math.vec3(b.min[0u64], b.min[1u64], b.min[2u64])
+    let hi = pe_math.vec3(b.max[0u64], b.max[1u64], b.max[2u64])
+    VsmCasterBox.from_min_max(lo, hi, is_dynamic, caster_id)
+}
+
+/// 80-byte GPU per-page clip transform uploaded to `page_draws_buf` (`vsm_page_raster`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct VsmPageDrawGpu {
+    pub page_view_proj: pe_render.Mat4Gpu
+    pub page_meta: simd<u32, 4> // x=level, y=vx, z=vy, w=flags
+}
+
+/// One physical 128x128 clipmap page scheduled for depth rasterization in the current frame.
+pub struct VsmPageDrawEntry {
+    pub level: u32
+    pub vx: u32
+    pub vy: u32
+    pub phys_x: u32
+    pub phys_y: u32
+    pub static_dirty: bool
+    pub dynamic_dirty: bool
+    pub page_view_proj: pe_math.Mat4
+    pub draw_index: u32 = 0u32
+}
+
+/// Draw handle passed into `VsmLiveStage.encode_passes_with_draw` callbacks to rasterize
+/// real scene triangle geometry into each dirty 128x128 physical page without borrow conflicts.
+pub struct VsmTriDrawHandle {
+    pub tri_pipe: pe_gpu_abi.RenderPipeline
+    pub tri_bg: pe_gpu_abi.BindGroup
+    pub tri_vert_count: u32
+}
+
+pub fn VsmTriDrawHandle.draw_page(h: view VsmTriDrawHandle, mut enc: pe_gpu_abi.CommandEncoder, draw_index: u32) {
+    if h.tri_vert_count < 3u32 { return }
+    enc.set_render_pipeline(h.tri_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, h.tri_bg, [])
+    enc.draw(h.tri_vert_count, 1u32, 0u32, draw_index)
+}
+
+/// Compact 64-byte live telemetry snapshot returned by `VsmLiveStage.stats()` (`< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct VsmLiveStats {
+    pub frame: u64 = 0u64
+    pub clipmap_levels: u32 = 0u32
+    pub active_casters: u32 = 0u32
+    pub active_locals: u32 = 0u32
+    pub dirty_page_draws: u32 = 0u32
+    pub requested_pages: u32 = 0u32
+    pub allocated_pages: u32 = 0u32
+    pub pool_capacity: u32 = 0u32
+    pub static_cache_hits: u32 = 0u32
+    pub static_pages_rendered: u32 = 0u32
+    pub dynamic_pages_rendered: u32 = 0u32
+    pub evictions: u32 = 0u32
+    pub depth_rebinds: u32 = 0u32
+    pub subgroups_enabled: bool = false
+    pub dual_static_cache: bool = true
+}
+
+/// Inline WGSL depth-only physical page clear + directional clipmap caster rasterizer.
+/// Keeps `packages/render/shaders/*.wgsl` untouched while giving `VsmLiveStage` real Metal/WebGPU
+/// directional clipmap page rasterization into the 128x128 physical `Depth32Float` pool!
+priv const WGSL_VSM_PAGE_RASTER: str = r#"
+struct VsmPageDraw {
+    page_view_proj: mat4x4f,
+    page_meta: vec4u,
+};
+
+struct VsmCasterBox {
+    center_kind: vec4f,
+    half_id: vec4f,
+};
+
+@group(0) @binding(0) var<storage, read> vsm_page_draws: array<VsmPageDraw>;
+@group(0) @binding(1) var<storage, read> vsm_casters: array<VsmCasterBox>;
+@group(0) @binding(2) var<storage, read> vsm_cull_masks: array<u32>;
+@group(0) @binding(3) var<storage, read> vsm_scene_tris: array<vec4f>;
+
+@vertex
+fn vs_vsm_page_clear(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
+    var pos = array<vec2f, 3>(
+        vec2f(-1.0, -1.0),
+        vec2f( 3.0, -1.0),
+        vec2f(-1.0,  3.0),
+    );
+    return vec4f(pos[vid], 1.0, 1.0);
+}
+
+fn vsm_cube_corner(vid: u32) -> vec3f {
+    var corners = array<vec3f, 36>(
+        // +Z face
+        vec3f(-1.0, -1.0,  1.0), vec3f( 1.0, -1.0,  1.0), vec3f( 1.0,  1.0,  1.0),
+        vec3f(-1.0, -1.0,  1.0), vec3f( 1.0,  1.0,  1.0), vec3f(-1.0,  1.0,  1.0),
+        // -Z face
+        vec3f( 1.0, -1.0, -1.0), vec3f(-1.0, -1.0, -1.0), vec3f(-1.0,  1.0, -1.0),
+        vec3f( 1.0, -1.0, -1.0), vec3f(-1.0,  1.0, -1.0), vec3f( 1.0,  1.0, -1.0),
+        // +X face
+        vec3f( 1.0, -1.0,  1.0), vec3f( 1.0, -1.0, -1.0), vec3f( 1.0,  1.0, -1.0),
+        vec3f( 1.0, -1.0,  1.0), vec3f( 1.0,  1.0, -1.0), vec3f( 1.0,  1.0,  1.0),
+        // -X face
+        vec3f(-1.0, -1.0, -1.0), vec3f(-1.0, -1.0,  1.0), vec3f(-1.0,  1.0,  1.0),
+        vec3f(-1.0, -1.0, -1.0), vec3f(-1.0,  1.0,  1.0), vec3f(-1.0,  1.0, -1.0),
+        // +Y face
+        vec3f(-1.0,  1.0,  1.0), vec3f( 1.0,  1.0,  1.0), vec3f( 1.0,  1.0, -1.0),
+        vec3f(-1.0,  1.0,  1.0), vec3f( 1.0,  1.0, -1.0), vec3f(-1.0,  1.0, -1.0),
+        // -Y face
+        vec3f(-1.0, -1.0, -1.0), vec3f( 1.0, -1.0, -1.0), vec3f( 1.0, -1.0,  1.0),
+        vec3f(-1.0, -1.0, -1.0), vec3f( 1.0, -1.0,  1.0), vec3f(-1.0, -1.0,  1.0),
+    );
+    return corners[min(vid, 35u)];
+}
+
+@vertex
+fn vs_vsm_page_box(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> @builtin(position) vec4f {
+    let draw_idx = iid >> 16u;
+    let caster_idx = iid & 0xffffu;
+    if (draw_idx >= arrayLength(&vsm_page_draws)) || (caster_idx >= arrayLength(&vsm_casters)) {
+        return vec4f(2.0, 2.0, 2.0, 1.0);
+    }
+    let pd = vsm_page_draws[draw_idx];
+    let lvl_bit = 1u << pd.page_meta.x;
+    if (caster_idx < arrayLength(&vsm_cull_masks)) && ((vsm_cull_masks[caster_idx] & lvl_bit) == 0u) {
+        return vec4f(2.0, 2.0, 2.0, 1.0);
+    }
+    let c = vsm_casters[caster_idx];
+    let wp = c.center_kind.xyz + (vsm_cube_corner(vid) * c.half_id.xyz);
+    return pd.page_view_proj * vec4f(wp, 1.0);
+}
+
+@vertex
+fn vs_vsm_page_tri(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) draw_idx: u32,
+) -> @builtin(position) vec4f {
+    if (draw_idx >= arrayLength(&vsm_page_draws)) || (vid >= arrayLength(&vsm_scene_tris)) {
+        return vec4f(2.0, 2.0, 2.0, 1.0);
+    }
+    let pd = vsm_page_draws[draw_idx];
+    let wp = vsm_scene_tris[vid].xyz;
+    return pd.page_view_proj * vec4f(wp, 1.0);
+}
+"#
+
+/// Builds the clip-space matrix zooming clipmap orthographic `view_proj` onto virtual page `(vx, vy)`
+/// (`0..127`) so `[-1, 1]^2` maps 1:1 to a `128x128` physical pool viewport!
+@deterministic
+pub fn vsm_page_zoom_matrix(view_proj: pe_math.Mat4, vx: u32, vy: u32) -> pe_math.Mat4 {
+    let scale = VSM_PAGE_TABLE_RES.to_f32()
+    let tx = (scale - 1.0f32) - 2.0f32 * vx.to_f32()
+    let ty = 2.0f32 * vy.to_f32() - (scale - 1.0f32)
+    let zoom = pe_math.Mat4.from_cols(
+        pe_math.vec4(scale, 0.0f32, 0.0f32, 0.0f32),
+        pe_math.vec4(0.0f32, scale, 0.0f32, 0.0f32),
+        pe_math.vec4(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+        pe_math.vec4(tx, ty, 0.0f32, 1.0f32),
+    )
+    zoom.mul_mat4(view_proj)
+}
+
+/// Complete `Painter`-ready 16k^2 Virtual Shadow Map live GPU stage uniting:
+///   - `VsmSystem` toroidal clipmaps, O(1) LRU physical pool allocator & dual static/dynamic cache
+///   - `VsmPipelines` + `VsmGpuResources` (`vsm_mark_pages`, 2-pass SPD HPB build, HPB caster culling, PCF/PCSS eval)
+///   - Physical `128x128` `Depth32Float` page clearing & directional clipmap rasterization
+pub struct VsmLiveStage {
+    pub sys: VsmSystem
+    pub pipes: VsmPipelines
+    pub gpu: VsmGpuResources
+    pub raster_module: pe_gpu_abi.ShaderModule
+    pub clear_page_pipe: pe_gpu_abi.RenderPipeline
+    pub raster_pipe: pe_gpu_abi.RenderPipeline
+    pub tri_pipe: pe_gpu_abi.RenderPipeline
+    pub page_draws_buf: pe_gpu_abi.Buffer
+    pub scene_tris_buf: pe_gpu_abi.Buffer
+    pub raster_bg: pe_gpu_abi.BindGroup
+    pub tri_bg: pe_gpu_abi.BindGroup
+    pub scene_tri_cap: u32
+    pub scene_tri_verts: u32
+    pub scene_tri_digest: u64
+    pub max_page_draws: u32
+    pub bound_depth_view_id: u32
+    pub screen_w: u32
+    pub screen_h: u32
+    pub frame: u64
+    pub active_casters: u32
+    pub active_locals: u32
+    pub first_frame: bool
+    pub depth_rebinds: u32
+    pub page_draws: Vec<VsmPageDrawEntry>
+    pub last_stats: VsmLiveStats
+}
+
+/// Creates a `Painter`-ready `VsmLiveStage` directly on `pe_gpu_abi.GpuDevice`.
+pub fn VsmLiveStage.create_on_device(
+    mut d: pe_gpu_abi.GpuDevice,
+    config: VsmQualityConfig,
+    depth_view_id: u32,
+    max_casters: u32 = 4096u32,
+    max_page_draws: u32 = VSM_MAX_PAGE_DRAWS_DEFAULT,
+    subgroups: Option<bool> = .None,
+) -> VsmLiveStage fails { pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    let sg = subgroups ?? d.has_subgroups()
+    let src = vsm_shader_wgsl(sg)?
+    let module = d.create_shader_module(if sg { "vsm_subgroups" } else { "vsm_portable" }, src)?
+    let pipes = VsmPipelines {
+        subgroups: sg
+        module
+        mark_pages: d.create_compute_pipeline(0u32, module, "vsm_mark_pages", false)?
+        hpb_0_to_4: d.create_compute_pipeline(0u32, module, "vsm_hpb_build_0_to_4", false)?
+        hpb_4_to_7: d.create_compute_pipeline(0u32, module, "vsm_hpb_build_4_to_7", false)?
+        cull_casters: d.create_compute_pipeline(0u32, module, "vsm_cull_casters", false)?
+        eval_samples: d.create_compute_pipeline(0u32, module, "vsm_eval_shadow_samples", false)?
+    }
+    let gpu_res = VsmGpuResources.new_on_device(mut d, pipes, config, depth_view_id, max_casters)?
+    let sys = VsmSystem.new(config)
+
+    let raster_module = d.create_shader_module("vsm_page_raster", WGSL_VSM_PAGE_RASTER)?
+    let clear_page_pipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "vsm_page_clear"
+        vertex: raster_module
+        vertex_entry: "vs_vsm_page_clear"
+        fragment: .None
+        depth: .Some(pe_gpu_abi.DepthState { write: true, compare: pe_gpu_abi.CMP_ALWAYS })
+    })?
+    let raster_pipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "vsm_page_raster"
+        vertex: raster_module
+        vertex_entry: "vs_vsm_page_box"
+        fragment: .None
+        cull: pe_gpu_abi.CULL_NONE
+        depth: .Some(pe_render.caster_depth())
+    })?
+    let tri_pipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "vsm_page_tri_raster"
+        vertex: raster_module
+        vertex_entry: "vs_vsm_page_tri"
+        fragment: .None
+        cull: pe_gpu_abi.CULL_NONE
+        depth: .Some(pe_render.caster_depth())
+    })?
+    let draw_cap = std.num.max(max_page_draws, 64u32)
+    let page_draws_buf = vsm_create_buffer(mut d, "vsm page draws", draw_cap.to_u64() * std.GpuLayout.gpu_size<VsmPageDrawGpu>(), gpu.BUF_STORAGE)?
+    let init_tri_cap = 192u32
+    let scene_tris_buf = vsm_create_buffer(mut d, "vsm scene tris", init_tri_cap.to_u64() * 16u64, gpu.BUF_STORAGE)?
+    let raster_bg = d.create_bind_group(raster_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        pe_render.whole(0u32, page_draws_buf), pe_render.whole(1u32, gpu_res.casters_buf), pe_render.whole(2u32, gpu_res.cull_masks_buf),
+    ])?
+    let tri_bg = d.create_bind_group(tri_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        pe_render.whole(0u32, page_draws_buf), pe_render.whole(3u32, scene_tris_buf),
+    ])?
+
+    let stats = VsmLiveStats {
+        clipmap_levels: sys.clipmaps.len().to_u32()
+        pool_capacity: sys.pool.capacity
+        subgroups_enabled: sg
+        dual_static_cache: config.dual_static_cache
+    }
+    VsmLiveStage {
+        sys: move sys, pipes, gpu: gpu_res, raster_module, clear_page_pipe, raster_pipe, tri_pipe
+        page_draws_buf, scene_tris_buf, raster_bg, tri_bg
+        scene_tri_cap: init_tri_cap, scene_tri_verts: 0u32, scene_tri_digest: 0u64
+        max_page_draws: draw_cap
+        bound_depth_view_id: depth_view_id
+        screen_w: 1u32, screen_h: 1u32
+        frame: 0u64, active_casters: 0u32, active_locals: 0u32
+        first_frame: true, depth_rebinds: 0u32
+        page_draws: Vec.new<VsmPageDrawEntry>()
+        last_stats: stats
+    }
+}
+
+/// Creates a `Painter`-ready `VsmLiveStage` with explicit `VsmQualityConfig` and subgroup mode.
+pub fn VsmLiveStage.create_with_config(
+    mut k: pe_render.Keeper,
+    config: VsmQualityConfig,
+    depth_view: pe_gpu_abi.ImageView,
+    max_casters: u32 = 4096u32,
+    max_page_draws: u32 = VSM_MAX_PAGE_DRAWS_DEFAULT,
+    subgroups: Option<bool> = .None,
+) -> VsmLiveStage fails { pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    VsmLiveStage.create_on_device(mut k.dev, config, depth_view.id, max_casters, max_page_draws, subgroups)?
+}
+
+/// Creates a `Painter`-ready `VsmLiveStage` sized for `tier`.
+pub fn VsmLiveStage.create(
+    mut k: pe_render.Keeper,
+    tier: pe_render.QualityTier,
+    depth_view: pe_gpu_abi.ImageView,
+    max_casters: u32 = 4096u32,
+) -> VsmLiveStage fails { pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    VsmLiveStage.create_with_config(mut k, VsmQualityConfig.for_tier(tier), depth_view, max_casters)?
+}
+
+/// Updates toroidal clipmaps, registers shadow-casting local lights, marks visible & moving caster
+/// pages, allocates 128x128 physical pool slots, schedules dirty page draws, and uploads all
+/// uniforms/storage buffers to the GPU directly on `pe_gpu_abi.GpuDevice`.
+pub fn VsmLiveStage.prepare_frame_on_device(
+    mut s: VsmLiveStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    camera: pe_render.Lens,
+    sun_dir: pe_math.Vec3,
+    casters: [VsmCasterBox],
+    lamps: [art.RadianceLight] = [],
+) -> VsmLiveStats fails { pe_gpu_abi.AbiError } {
+    s.frame += 1u64
+    let frame = s.frame
+    let w = std.num.max(camera.width, 1u32)
+    let h = std.num.max(camera.height, 1u32)
+    s.screen_w = w
+    s.screen_h = h
+
+    let sight = camera.sight()
+    let sun = sun_dir.normalize()
+    let _ = s.sys.update_clipmaps(camera.eye, sun, frame)
+
+    // Register shadow-casting local spot lights sharing the single physical pool.
+    let local_cap = s.sys.locals.len().to_u32()
+    let local_n = 0u32
+    for li in 0u64..lamps.len() {
+        if local_n >= local_cap { break }
+        let rl = lamps[li]
+        let watts = rl.color_watts[3u64]
+        let radius = rl.pos_radius[3u64]
+        let cos_outer = rl.cone[1u64]
+        // Spot lamps (`cos_outer > -0.99`) with positive flux and range get a local VSM view.
+        if watts > 0.0f32 && radius > 0.1f32 && cos_outer > -0.98f32 && cos_outer < 0.999f32 {
+            let lpos = pe_math.vec3(rl.pos_radius[0u64], rl.pos_radius[1u64], rl.pos_radius[2u64])
+            let ldir = pe_math.vec3(rl.direction[0u64], rl.direction[1u64], rl.direction[2u64]).normalize()
+            let up_ref = if std.f32.abs(ldir.y) > 0.98f32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_y() }
+            let view_m = pe_math.Mat4.look_to_rh(lpos, ldir, up_ref)
+            let half_ang = pe_math.f32_clamp(pe_math.libm_acos_f32(cos_outer), 0.08f32, 1.35f32)
+            let near_m = pe_math.f32_clamp(radius * 0.01f32, 0.05f32, 0.5f32)
+            let f_cot = 1.0f32 / pe_math.f32_max(std.f32.tan(half_ang), 0.05f32)
+            let inv_span = 1.0f32 / pe_math.f32_max(radius - near_m, 0.1f32)
+            let proj_m = pe_math.Mat4.from_cols(
+                pe_math.vec4(f_cot, 0.0f32, 0.0f32, 0.0f32),
+                pe_math.vec4(0.0f32, f_cot, 0.0f32, 0.0f32),
+                pe_math.vec4(0.0f32, 0.0f32, -radius * inv_span, -1.0f32),
+                pe_math.vec4(0.0f32, 0.0f32, -(near_m * radius) * inv_span, 0.0f32),
+            )
+            let _ = s.sys.set_local_view(local_n, li.to_u32(), 0u32, lpos, radius, near_m, radius, proj_m.mul_mat4(view_m))
+            local_n += 1u32
+        }
+    }
+    for inactive in local_n..local_cap {
+        s.sys.locals[inactive.to_u64()].active = false
+    }
+    s.active_locals = local_n
+
+    // Pack casters & mark dynamic AABBs + seed visible clipmap pages touched by casters, shadow
+    // footprints along -sun_dir, and camera-target receiver footprint so Frame 1 has mapped pages!
+    let c_count = std.num.min(casters.len().to_u32(), s.gpu.max_casters)
+    s.active_casters = c_count
+    let caster_gpu = Vec.with_capacity<VsmCasterGpu>(std.num.max(c_count.to_u64(), 1u64))
+    let focus_lvl = s.sys.select_clipmap_level(camera.target, camera.eye, sight.pixels)
+    let seed_region = |mut sys: VsmSystem, lvl_idx: u32, center: pe_math.Vec3, half_ext: pe_math.Vec3, max_span: u32| {
+        if lvl_idx.to_u64() >= sys.clipmaps.len() { return }
+        let lvl: view VsmClipmapLevel = sys.clipmaps[lvl_idx.to_u64()]
+        if vsm_project_aabb_to_pages(lvl.view_proj, center, half_ext) is .Some(r) {
+            let ox = lvl.origin_x
+            let oy = lvl.origin_y
+            let base = lvl.page_table_base
+            let cx = (r[0u64] + r[2u64]) / 2u32
+            let cy = (r[1u64] + r[3u64]) / 2u32
+            let half_s = max_span / 2u32
+            let x_lo = std.num.max(r[0u64], std.u32.saturating_sub(cx, half_s))
+            let y_lo = std.num.max(r[1u64], std.u32.saturating_sub(cy, half_s))
+            let x_hi = std.num.min(r[2u64], x_lo + max_span)
+            let y_hi = std.num.min(r[3u64], y_lo + max_span)
+            for vy in y_lo..(y_hi + 1u32) {
+                let ty = vsm_toroidal_coord(vy.to_i32() + oy)
+                for vx in x_lo..(x_hi + 1u32) {
+                    let tx = vsm_toroidal_coord(vx.to_i32() + ox)
+                    let pt_i = (base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()
+                    sys.page_table[pt_i] = sys.page_table[pt_i] | VSM_FLAG_REQUESTED
+                }
+            }
+        }
+    }
+    let focus_span = pe_math.f32_clamp(camera.eye.distance(camera.target) * 0.75f32, 3.0f32, 16.0f32)
+    seed_region(mut s.sys, focus_lvl, camera.target, pe_math.Vec3.splat(focus_span), 10u32)
+    if focus_lvl + 1u32 < s.sys.clipmaps.len().to_u32() {
+        seed_region(mut s.sys, focus_lvl + 1u32, camera.target, pe_math.Vec3.splat(focus_span * 1.5f32), 8u32)
+    }
+    if focus_lvl + 2u32 < s.sys.clipmaps.len().to_u32() {
+        seed_region(mut s.sys, focus_lvl + 2u32, camera.target, pe_math.Vec3.splat(focus_span * 3.0f32), 6u32)
+    }
+    for ci in 0u64..c_count.to_u64() {
+        let cb = casters[ci]
+        let lo = cb.center.sub(cb.half_ext)
+        let hi = cb.center.add(cb.half_ext)
+        if cb.is_dynamic {
+            let _ = s.sys.mark_dynamic_aabb(lo, hi)
+        }
+        // Request the clipmap pages covering this caster (and its coarser fallback level) so
+        // physical pages are resident immediately on frame 1 with zero readback latency.
+        let lvl_idx = s.sys.select_clipmap_level(cb.center, camera.eye, sight.pixels)
+        seed_region(mut s.sys, lvl_idx, cb.center, cb.half_ext.add(pe_math.Vec3.splat(1.0f32)), 8u32)
+        if lvl_idx + 1u32 < s.sys.clipmaps.len().to_u32() {
+            seed_region(mut s.sys, lvl_idx + 1u32, cb.center, cb.half_ext.add(pe_math.Vec3.splat(1.5f32)), 6u32)
+        }
+        caster_gpu.push(VsmCasterGpu {
+            center_kind: std.simd.f32x4.from_array([cb.center.x, cb.center.y, cb.center.z, if cb.is_dynamic { 1.0f32 } else { 0.0f32 }])
+            half_id: std.simd.f32x4.from_array([cb.half_ext.x, cb.half_ext.y, cb.half_ext.z, cb.caster_id.to_f32()])
+        })
+    }
+    if caster_gpu.is_empty() {
+        caster_gpu.push(VsmCasterGpu {
+            center_kind: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            half_id: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        })
+    }
+
+    // Allocate physical 128x128 pages via O(1) LRU pool and collect all dirty pages to rasterize.
+    let alloc_stats = s.sys.allocate_requested_pages(frame)
+    s.page_draws.clear()
+    let gpu_draws = Vec.new<VsmPageDrawGpu>()
+    // Snapshot page table for GPU upload: mark scheduled pages as MAPPED while keeping their
+    // STATIC_DIRTY / DYNAMIC_DIRTY bits set so GPU HPB + caster culling + post-raster sampling
+    // all operate seamlessly in the same command submission!
+    let gpu_pt = s.sys.page_table.clone()
+
+    for li in 0u64..s.sys.clipmaps.len() {
+        let lvl: view VsmClipmapLevel = s.sys.clipmaps[li]
+        let ox = lvl.origin_x
+        let oy = lvl.origin_y
+        let base = lvl.page_table_base
+        for vy in 0u32..VSM_PAGE_TABLE_RES {
+            let ty = vsm_toroidal_coord(vy.to_i32() + oy)
+            for vx in 0u32..VSM_PAGE_TABLE_RES {
+                let tx = vsm_toroidal_coord(vx.to_i32() + ox)
+                let pt_i = (base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()
+                let entry = s.sys.page_table[pt_i]
+                if (entry & (VSM_FLAG_REQUESTED | VSM_FLAG_ALLOCATED)) != (VSM_FLAG_REQUESTED | VSM_FLAG_ALLOCATED) {
+                    continue
+                }
+                let s_dirty = (entry & VSM_FLAG_STATIC_DIRTY) != 0u32 || (entry & VSM_FLAG_STATIC_CACHED) == 0u32
+                let d_dirty = s_dirty || (entry & VSM_FLAG_DYNAMIC_DIRTY) != 0u32 || (entry & VSM_FLAG_MAPPED) == 0u32
+                if (s_dirty || d_dirty) && s.page_draws.len().to_u32() < s.max_page_draws {
+                    let phys_x = vsm_entry_phys_x(entry)
+                    let phys_y = vsm_entry_phys_y(entry)
+                    let pvp = vsm_page_zoom_matrix(lvl.view_proj, vx, vy)
+                    let draw_flags = (if s_dirty { 1u32 } else { 0u32 }) | (if d_dirty { 2u32 } else { 0u32 })
+                    let draw_index = s.page_draws.len().to_u32()
+                    s.page_draws.push(VsmPageDrawEntry {
+                        level: li.to_u32(), vx, vy, phys_x, phys_y
+                        static_dirty: s_dirty, dynamic_dirty: d_dirty
+                        page_view_proj: pvp
+                        draw_index
+                    })
+                    gpu_draws.push(VsmPageDrawGpu {
+                        page_view_proj: pe_render.Mat4Gpu.from_mat4(pvp)
+                        page_meta: std.simd.u32x4.from_array([li.to_u32(), vx, vy, draw_flags])
+                    })
+                    gpu_pt[pt_i] = entry | VSM_FLAG_MAPPED
+                }
+            }
+        }
+    }
+    if gpu_draws.is_empty() {
+        gpu_draws.push(VsmPageDrawGpu {
+            page_view_proj: pe_render.Mat4Gpu.from_mat4(pe_math.Mat4.identity())
+            page_meta: std.simd.u32x4.from_array([0u32, 0u32, 0u32, 0u32])
+        })
+    }
+
+    s.sys.rebuild_hpb()
+
+    // Upload all GPU uniform & storage buffers cleanly.
+    let pages_side = s.sys.config.pool_pages_per_side()
+    let layers = if s.sys.config.dual_static_cache { 2u32 } else { 1u32 }
+    let params_u = VsmParamsGpu {
+        screen_dims: std.simd.u32x4.from_array([w, h, s.sys.clipmaps.len().to_u32(), local_n])
+        pool_dims: std.simd.u32x4.from_array([pages_side, pages_side, VSM_PAGE_SIZE, layers])
+        camera_clip: std.simd.f32x4.from_array([camera.near, camera.far, 0.0f32, s.sys.config.lod_bias])
+        sun_dir: std.simd.f32x4.from_array([sun.x, sun.y, sun.z, 0.0f32])
+    }
+    let base_texel = if s.sys.clipmaps.is_empty() { 0.01f32 } else { s.sys.clipmaps[0u64].texel_world_m }
+    let cam_u = VsmCameraGpu {
+        inv_clip: pe_render.Mat4Gpu.from_mat4(sight.inverse)
+        eye_pos: std.simd.f32x4.from_array([camera.eye.x, camera.eye.y, camera.eye.z, base_texel])
+        screen_inv: std.simd.f32x4.from_array([1.0f32 / w.to_f32(), 1.0f32 / h.to_f32(), sight.pixels, 0.045f32])
+    }
+    let clip_gpu = Vec.with_capacity<VsmClipmapLevelGpu>(s.sys.clipmaps.len())
+    for li in 0u64..s.sys.clipmaps.len() {
+        let lvl: view VsmClipmapLevel = s.sys.clipmaps[li]
+        clip_gpu.push(VsmClipmapLevelGpu {
+            view_proj: pe_render.Mat4Gpu.from_mat4(lvl.view_proj)
+            origin_pages: std.simd.i32x4.from_array([lvl.origin_x, lvl.origin_y, lvl.delta_x, lvl.delta_y])
+            metrics: std.simd.f32x4.from_array([
+                lvl.world_width_m, lvl.texel_world_m, lvl.depth_span_m, std.f32.from_bits(lvl.page_table_base),
+            ])
+        })
+    }
+    let loc_gpu = Vec.with_capacity<VsmLocalViewGpu>(std.num.max(s.sys.locals.len(), 1u64))
+    for li in 0u64..s.sys.locals.len() {
+        let lv: view VsmLocalView = s.sys.locals[li]
+        loc_gpu.push(VsmLocalViewGpu {
+            view_proj: pe_render.Mat4Gpu.from_mat4(lv.view_proj)
+            pos_radius: std.simd.f32x4.from_array([lv.pos.x, lv.pos.y, lv.pos.z, lv.radius])
+            params: std.simd.f32x4.from_array([lv.near_m, lv.far_m, lv.face.to_f32(), std.f32.from_bits(lv.page_table_base)])
+        })
+    }
+    if loc_gpu.is_empty() {
+        loc_gpu.push(VsmLocalViewGpu {
+            view_proj: pe_render.Mat4Gpu.from_mat4(pe_math.Mat4.identity())
+            pos_radius: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            params: std.simd.f32x4.from_array([0.05f32, 1.0f32, 0.0f32, 0.0f32])
+        })
+    }
+
+    let p_bytes = std.pod.to_bytes<VsmParamsGpu>(params_u)
+    let c_bytes = std.pod.to_bytes<VsmCameraGpu>(cam_u)
+    let cl_bytes = std.pod.slice_to_bytes<VsmClipmapLevelGpu>(clip_gpu.view_of())
+    let lo_bytes = std.pod.slice_to_bytes<VsmLocalViewGpu>(loc_gpu.view_of())
+    let ca_bytes = std.pod.slice_to_bytes<VsmCasterGpu>(caster_gpu.view_of())
+    let pt_buf = std.bytes.Bytes.with_capacity(gpu_pt.len() * 4u64)
+    for pi in 0u64..gpu_pt.len() { pt_buf.push_u32_le(gpu_pt[pi]) }
+    let pt_bytes = std.bytes.Bytes.into_vec(move pt_buf)
+    let dr_bytes = std.pod.slice_to_bytes<VsmPageDrawGpu>(gpu_draws.view_of())
+
+    d.queue_write_buffer(s.gpu.params_buf, 0u32, p_bytes.view_of())?
+    d.queue_write_buffer(s.gpu.camera_buf, 0u32, c_bytes.view_of())?
+    d.queue_write_buffer(s.gpu.clipmaps_buf, 0u32, cl_bytes.view_of())?
+    d.queue_write_buffer(s.gpu.locals_buf, 0u32, lo_bytes.view_of())?
+    d.queue_write_buffer(s.gpu.casters_buf, 0u32, ca_bytes.view_of())?
+    d.queue_write_buffer(s.gpu.page_table_buf, 0u32, pt_bytes.view_of())?
+    d.queue_write_buffer(s.page_draws_buf, 0u32, dr_bytes.view_of())?
+
+    // Commit CPU cache state so subsequent static frames get 100% static page cache hits!
+    s.sys.commit_rendered_pages()
+
+    let stats = VsmLiveStats {
+        frame
+        clipmap_levels: s.sys.clipmaps.len().to_u32()
+        active_casters: c_count
+        active_locals: local_n
+        dirty_page_draws: s.page_draws.len().to_u32()
+        requested_pages: alloc_stats.requested_pages.to_u32()
+        allocated_pages: s.sys.pool.allocated_count
+        pool_capacity: s.sys.pool.capacity
+        static_cache_hits: alloc_stats.static_cache_hits.to_u32()
+        static_pages_rendered: alloc_stats.static_pages_rendered.to_u32()
+        dynamic_pages_rendered: alloc_stats.dynamic_pages_rendered.to_u32()
+        evictions: s.sys.pool.total_evictions.to_u32()
+        depth_rebinds: s.depth_rebinds
+        subgroups_enabled: s.pipes.subgroups
+        dual_static_cache: s.sys.config.dual_static_cache
+    }
+    s.last_stats = stats
+    stats
+}

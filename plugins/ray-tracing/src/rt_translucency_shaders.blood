@@ -1,0 +1,486 @@
+/// The shaders that extract, clean and composite, and the whole texts.
+namespace pe_ray_tracing
+
+priv const RT_TRANSLUCENCY_DENOISE_BODY_WGSL: str = r#"
+@group(0) @binding(0) var<storage, read> rt_params: RtTranslucencyParams;
+@group(0) @binding(1) var<uniform> rt_camera: RtTranslucencyCamera;
+@group(0) @binding(2) var<uniform> rt_reproj: RtTranslucencyReproj;
+@group(0) @binding(3) var<storage, read> rt_surfaces: array<RtTranslucencySurface>;
+@group(0) @binding(4) var<storage, read> rt_hits: array<RtTranslucencyHit>;
+@group(0) @binding(5) var<storage, read> rt_hist_prev: array<RtTranslucencyHistory>;
+@group(0) @binding(6) var<storage, read_write> rt_hist_curr: array<RtTranslucencyHistory>;
+@group(0) @binding(7) var<storage, read_write> rt_denoised: array<vec4f>;
+
+fn rt_proj_uv(clip_mat: mat4x4f, wp: vec3f) -> vec3f {
+    let ch = clip_mat * vec4f(wp, 1.0);
+    if (ch.w <= 1e-5) {
+        return vec3f(-1.0, -1.0, 0.0);
+    }
+    let ndc = ch.xy / ch.w;
+    return vec3f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, 1.0);
+}
+
+fn rt_sample_hist_bilinear(uv: vec2f, w: u32, h: u32, max_len: u32) -> RtTranslucencyHistory {
+    let fx = clamp(uv.x * f32(w) - 0.5, 0.0, f32(w - 1u));
+    let fy = clamp(uv.y * f32(h) - 0.5, 0.0, f32(h - 1u));
+    let x0 = u32(floor(fx));
+    let y0 = u32(floor(fy));
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let i00 = min(y0 * w + x0, max_len - 1u);
+    let i10 = min(y0 * w + x1, max_len - 1u);
+    let i01 = min(y1 * w + x0, max_len - 1u);
+    let i11 = min(y1 * w + x1, max_len - 1u);
+    let h00 = rt_hist_prev[i00];
+    let h10 = rt_hist_prev[i10];
+    let h01 = rt_hist_prev[i01];
+    let h11 = rt_hist_prev[i11];
+    let top_r = mix(h00.refl_rad_dist, h10.refl_rad_dist, tx);
+    let bot_r = mix(h01.refl_rad_dist, h11.refl_rad_dist, tx);
+    let top_t = mix(h00.refr_rad_var, h10.refr_rad_var, tx);
+    let bot_t = mix(h01.refr_rad_var, h11.refr_rad_var, tx);
+    let top_m = mix(h00.moments_history, h10.moments_history, tx);
+    let bot_m = mix(h01.moments_history, h11.moments_history, tx);
+    let top_o = mix(h00.resolved_out, h10.resolved_out, tx);
+    let bot_o = mix(h01.resolved_out, h11.resolved_out, tx);
+    return RtTranslucencyHistory(
+        mix(top_r, bot_r, ty),
+        mix(top_t, bot_t, ty),
+        mix(top_m, bot_m, ty),
+        mix(top_o, bot_o, ty),
+    );
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn rt_translucency_denoise(@builtin(global_invocation_id) gid: vec3u) {
+    let w = rt_params.dims_frame_bounces.x;
+    let h = rt_params.dims_frame_bounces.y;
+    if ((gid.x >= w) || (gid.y >= h)) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let max_len = arrayLength(&rt_hist_prev);
+    if ((idx >= arrayLength(&rt_surfaces)) || (idx >= arrayLength(&rt_hits)) || (idx >= max_len) || (idx >= arrayLength(&rt_hist_curr)) || (idx >= arrayLength(&rt_denoised))) {
+        return;
+    }
+
+    let surf = rt_surfaces[idx];
+    let sflags = surf.flags_meta.x;
+    if ((sflags & RT_SURF_ACTIVE) == 0u) {
+        rt_hist_curr[idx] = RtTranslucencyHistory(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));
+        rt_denoised[idx] = vec4f(0.0);
+        return;
+    }
+
+    let hit = rt_hits[idx];
+    let center_refl = hit.refl_rad_dist.xyz;
+    let center_dist = max(hit.refl_rad_dist.w, 0.05);
+    let center_refr = hit.refr_rad_path.xyz;
+    let center_f = hit.combined_fresnel.w;
+    let center_p = surf.pos_depth.xyz;
+    let center_depth = max(surf.pos_depth.w, 0.01);
+    let center_n = rt_safe_norm(surf.shading_normal_rough.xyz, vec3f(0.0, 1.0, 0.0));
+    let center_rough = clamp(surf.shading_normal_rough.w, 0.0, 1.0);
+    let center_class = sflags & (RT_SURF_WATER | RT_SURF_THIN_GLASS | RT_SURF_THICK_REFRACTIVE);
+    let center_mat = surf.flags_meta.y;
+
+    let sigma_n = max(rt_reproj.edge_weights.x, 1.0);
+    let sigma_z = max(rt_reproj.edge_weights.y, 0.005);
+    let sigma_r = max(rt_reproj.edge_weights.z, 0.01);
+    let sigma_l = max(rt_reproj.edge_weights.w, 0.1);
+    let step_px = i32(max(rt_params.scene_bvh.w & 15u, 1u));
+
+    // 1. Local 3x3 edge-aware moments for variance guidance & neighborhood clamping.
+    var nb_refl_mean = vec3f(0.0);
+    var nb_refl_sq = vec3f(0.0);
+    var nb_refr_mean = vec3f(0.0);
+    var nb_refr_sq = vec3f(0.0);
+    var nb_cnt = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let qx = clamp(i32(gid.x) + dx, 0, i32(w) - 1);
+            let qy = clamp(i32(gid.y) + dy, 0, i32(h) - 1);
+            let qi = u32(qy) * w + u32(qx);
+            let qs = rt_surfaces[qi];
+            if ((qs.flags_meta.x & RT_SURF_ACTIVE) == 0u) {
+                continue;
+            }
+            if ((qs.flags_meta.x & (RT_SURF_WATER | RT_SURF_THIN_GLASS | RT_SURF_THICK_REFRACTIVE)) != center_class) {
+                continue;
+            }
+            if (qs.flags_meta.y != center_mat) {
+                continue;
+            }
+            let qn = rt_safe_norm(qs.shading_normal_rough.xyz, center_n);
+            if (dot(center_n, qn) < 0.85) {
+                continue;
+            }
+            let qh = rt_hits[qi];
+            let qr = qh.refl_rad_dist.xyz;
+            let qt = qh.refr_rad_path.xyz;
+            nb_refl_mean = nb_refl_mean + qr;
+            nb_refl_sq = nb_refl_sq + qr * qr;
+            nb_refr_mean = nb_refr_mean + qt;
+            nb_refr_sq = nb_refr_sq + qt * qt;
+            nb_cnt = nb_cnt + 1.0;
+        }
+    }
+    nb_cnt = max(nb_cnt, 1.0);
+    nb_refl_mean = nb_refl_mean / nb_cnt;
+    nb_refl_sq = nb_refl_sq / nb_cnt;
+    nb_refr_mean = nb_refr_mean / nb_cnt;
+    nb_refr_sq = nb_refr_sq / nb_cnt;
+    let refl_std = sqrt(max(nb_refl_sq - nb_refl_mean * nb_refl_mean, vec3f(0.0)));
+    let refr_std = sqrt(max(nb_refr_sq - nb_refr_mean * nb_refr_mean, vec3f(0.0)));
+    let local_var = max(rt_luma(refl_std * refl_std), 1e-5);
+
+    // 2. Variance-guided 3x3 A-Trous bilateral spatial filter (zero smear on mirror-sharp surfaces!).
+    let spatial_strength = smoothstep(0.015, 0.08, center_rough);
+    var sum_refl = center_refl;
+    var sum_refr = center_refr;
+    var sum_dist = center_dist;
+    var w_total = 1.0;
+    let center_luma = rt_luma(center_refl);
+    let luma_denom = max(sigma_l * sqrt(local_var), 0.04);
+
+    if (spatial_strength > 1e-4) {
+        let k_w = array<f32, 3>(0.25, 0.5, 0.25);
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                if ((dx == 0) && (dy == 0)) {
+                    continue;
+                }
+                let qx = i32(gid.x) + dx * step_px;
+                let qy = i32(gid.y) + dy * step_px;
+                if ((qx < 0) || (qx >= i32(w)) || (qy < 0) || (qy >= i32(h))) {
+                    continue;
+                }
+                let qi = u32(qy) * w + u32(qx);
+                let qs = rt_surfaces[qi];
+                if ((qs.flags_meta.x & RT_SURF_ACTIVE) == 0u) {
+                    continue;
+                }
+                if ((qs.flags_meta.x & (RT_SURF_WATER | RT_SURF_THIN_GLASS | RT_SURF_THICK_REFRACTIVE)) != center_class) {
+                    continue;
+                }
+                if (qs.flags_meta.y != center_mat) {
+                    continue;
+                }
+                let qn = rt_safe_norm(qs.shading_normal_rough.xyz, center_n);
+                let qd = max(qs.pos_depth.w, 0.01);
+                let qr_val = clamp(qs.shading_normal_rough.w, 0.0, 1.0);
+                let qh = rt_hits[qi];
+
+                let w_n = pow(max(dot(center_n, qn), 0.0), sigma_n);
+                let w_z = exp(-abs(center_depth - qd) / max(sigma_z * center_depth, 1e-4));
+                let w_r = exp(-abs(center_rough - qr_val) / sigma_r);
+                let w_l = exp(-abs(center_luma - rt_luma(qh.refl_rad_dist.xyz)) / luma_denom);
+                let k_g = k_w[u32(dx + 1)] * k_w[u32(dy + 1)] * 4.0;
+                let w_tap = spatial_strength * k_g * w_n * w_z * w_r * w_l;
+
+                sum_refl = sum_refl + qh.refl_rad_dist.xyz * w_tap;
+                sum_refr = sum_refr + qh.refr_rad_path.xyz * w_tap;
+                sum_dist = sum_dist + max(qh.refl_rad_dist.w, 0.05) * w_tap;
+                w_total = w_total + w_tap;
+            }
+        }
+    }
+    let refl_sp = sum_refl / w_total;
+    let refr_sp = sum_refr / w_total;
+    let dist_sp = sum_dist / w_total;
+
+    // 3. Spatiotemporal reprojection via Virtual Reflection Parallax!
+    let do_reset = ((rt_params.dims_frame_bounces.w & RT_PARAM_TEMPORAL_RESET) != 0u) || (rt_params.dims_frame_bounces.z == 0u);
+    var refl_out = refl_sp;
+    var refr_out = refr_sp;
+    var m1 = rt_luma(refl_sp);
+    var m2 = m1 * m1;
+    var hist_len = 1.0;
+    var var_out = local_var;
+
+    if (!do_reset) {
+        let cam_p = rt_camera.cam_pos_time.xyz;
+        let to_surf = center_p - cam_p;
+        let view_d = max(length(to_surf), 1e-3);
+        let view_ray = to_surf / view_d;
+        // Virtual reflection point lies behind the reflector along the primary view ray at (view_d + refl_dist).
+        let virtual_p = cam_p + view_ray * (view_d + dist_sp);
+        let p_virt = rt_proj_uv(rt_reproj.prev_view_proj, virtual_p);
+        let p_surf = rt_proj_uv(rt_reproj.prev_view_proj, center_p);
+
+        let virt_ok = (p_virt.z > 0.5) && (p_virt.x >= 0.0) && (p_virt.x <= 1.0) && (p_virt.y >= 0.0) && (p_virt.y <= 1.0);
+        let surf_ok = (p_surf.z > 0.5) && (p_surf.x >= 0.0) && (p_surf.x <= 1.0) && (p_surf.y >= 0.0) && (p_surf.y <= 1.0);
+
+        if (virt_ok || surf_ok) {
+            let uv_refl = select(p_surf.xy, p_virt.xy, virt_ok && ((center_rough < 0.35) || (!surf_ok)));
+            let uv_refr = select(p_virt.xy, p_surf.xy, surf_ok);
+            let h_refl = rt_sample_hist_bilinear(uv_refl, w, h, max_len);
+            let h_refr = rt_sample_hist_bilinear(uv_refr, w, h, max_len);
+
+            let prev_depth = max(h_refr.resolved_out.w, 0.01);
+            let depth_ok = abs(prev_depth - center_depth) <= max(sigma_z * center_depth * 3.0, 0.25);
+            let prev_valid = (h_refl.moments_history.z > 0.5) && depth_ok;
+
+            if (prev_valid) {
+                // Mirror-sharp surfaces reject any mismatched virtual-parallax color immediately so edges stay crisp!
+                let clamp_k = mix(0.35, 2.25, smoothstep(0.015, 0.12, center_rough));
+                let r_lo = max(nb_refl_mean - refl_std * clamp_k - vec3f(0.01), vec3f(0.0));
+                let r_hi = nb_refl_mean + refl_std * clamp_k + vec3f(0.01);
+                let t_lo = max(nb_refr_mean - refr_std * clamp_k - vec3f(0.01), vec3f(0.0));
+                let t_hi = nb_refr_mean + refr_std * clamp_k + vec3f(0.01);
+
+                let prev_refl_c = clamp(h_refl.refl_rad_dist.xyz, r_lo, r_hi);
+                let prev_refr_c = clamp(h_refr.refr_rad_var.xyz, t_lo, t_hi);
+
+                // For razor-sharp mirrors (`rough <= 0.015`), trust current frame directly to keep 1-pixel edges lossless.
+                if (center_rough <= 0.015) {
+                    hist_len = min(h_refl.moments_history.z + 1.0, 32.0);
+                    refl_out = refl_sp;
+                    refr_out = refr_sp;
+                    m1 = rt_luma(refl_out);
+                    m2 = m1 * m1;
+                    var_out = 0.0;
+                } else {
+                    hist_len = min(h_refl.moments_history.z + 1.0, 32.0);
+                    let alpha_min = clamp(rt_reproj.prev_cam_alpha.w, 0.02, 1.0);
+                    let alpha = max(alpha_min, 1.0 / hist_len);
+                    refl_out = mix(prev_refl_c, refl_sp, alpha);
+                    refr_out = mix(prev_refr_c, refr_sp, alpha);
+                    let l_cur = rt_luma(refl_sp);
+                    m1 = mix(h_refl.moments_history.x, l_cur, alpha);
+                    m2 = mix(h_refl.moments_history.y, l_cur * l_cur, alpha);
+                    var_out = max(0.0, m2 - m1 * m1);
+                }
+            }
+        }
+    }
+
+    let l_final = refl_out * center_f + refr_out * (1.0 - center_f);
+    rt_hist_curr[idx] = RtTranslucencyHistory(
+        vec4f(refl_out, dist_sp),
+        vec4f(refr_out, var_out),
+        vec4f(m1, m2, hist_len, center_f),
+        vec4f(l_final, center_depth),
+    );
+    rt_denoised[idx] = vec4f(l_final, center_f);
+}
+"#
+
+/// Returns the complete WGSL source for Pass 1 (`rt_water_translucency_trace`).
+pub fn rt_translucency_trace_wgsl() -> str {
+    pe_render.join_text([RT_TRANSLUCENCY_COMMON_WGSL, RT_TRANSLUCENCY_TRACE_BODY_WGSL])
+}
+
+/// Returns Pass 1 WGSL with optional hardware `binding_array<texture_2d<f32>, N>` bindless texture
+/// sampling at `@group(1)` when `bindless_slots > 0u32` (portable fallback when `0u32`).
+pub fn rt_translucency_trace_wgsl_bindless(bindless_slots: u32) -> str {
+    if bindless_slots == 0u32 { return rt_translucency_trace_wgsl() }
+    let base = rt_translucency_trace_wgsl()
+    let bindless_hdr = """
+@group(1) @binding(0) var rt_bindless_texs: binding_array<texture_2d<f32>, ${bindless_slots}>;
+@group(1) @binding(${bindless_slots}) var rt_bindless_samp: sampler;
+
+fn rt_sample_bindless_tint(mat_id: u32, uv: vec2f) -> vec3f {
+    if (mat_id == 0u) { return vec3f(1.0); }
+    let tid = (mat_id - 1u) % ${bindless_slots}u;
+    return textureSampleLevel(rt_bindless_texs[tid], rt_bindless_samp, uv, 0.0).rgb;
+}
+"""
+    // Modulate reflection/refraction tint with bindless material texture when active
+    let hooked = match place(base, "let surf_tint = clamp(surf.tint_dispersion.xyz, vec3f(0.0), vec3f(1.0));") {
+        .Some(pos) => {
+            let needle = "let surf_tint = clamp(surf.tint_dispersion.xyz, vec3f(0.0), vec3f(1.0));"
+            let repl = "let surf_tint = clamp(surf.tint_dispersion.xyz * rt_sample_bindless_tint(surf.flags_meta.y, fract(world_p.xz * 0.25)), vec3f(0.0), vec3f(1.0));"
+            "${base[0u64..pos]}${repl}${base[pos + needle.len..base.len]}"
+        }
+        .None => base
+    }
+    "${hooked}\n${bindless_hdr}"
+}
+
+/// Live GPU Surface Extractor shader (`rt_translucency_extract_surfaces`):
+/// reads live Reverse-Z `scene_depth` + optional `vis_gbuf0`/`vis_gbuf1` + `RtTranslucencyCamera`
+/// and extracts active water-plane and translucent glass surfaces into `rt_surfaces` directly on the GPU!
+pub fn rt_translucency_extract_wgsl() -> str {
+    let body = r#"
+const RT_EXTRACT_WATER_PLANE: u32 = 1u;
+const RT_EXTRACT_GBUF_GLASS: u32 = 2u;
+const RT_EXTRACT_WAVE_PERTURB: u32 = 4u;
+
+struct RtSurfaceExtractConfig {
+    dims_flags: vec4u,
+    water_optics: vec4f,
+    sigma_a_thick: vec4f,
+    tint_composite: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> ext_cfg: RtSurfaceExtractConfig;
+@group(0) @binding(1) var<uniform> ext_cam: RtTranslucencyCamera;
+@group(0) @binding(2) var scene_depth: texture_depth_2d;
+@group(0) @binding(3) var vis_gbuf0: texture_2d<u32>;
+@group(0) @binding(4) var vis_gbuf1: texture_2d<u32>;
+@group(0) @binding(5) var<storage, read_write> out_surfaces: array<RtTranslucencySurface>;
+
+fn ext_oct_decode(e: vec2f) -> vec3f {
+    var v = vec3f(e.x, e.y, (1.0 - abs(e.x)) - abs(e.y));
+    if (v.z < 0.0) {
+        let sx = select(-1.0, 1.0, v.x >= 0.0);
+        let sy = select(-1.0, 1.0, v.y >= 0.0);
+        v = vec3f((1.0 - abs(v.y)) * sx, (1.0 - abs(v.x)) * sy, v.z);
+    }
+    return rt_safe_norm(v, vec3f(0.0, 1.0, 0.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn rt_translucency_extract_surfaces(@builtin(global_invocation_id) gid: vec3u) {
+    let w = ext_cfg.dims_flags.x;
+    let h = ext_cfg.dims_flags.y;
+    if ((gid.x >= w) || (gid.y >= h)) { return; }
+    let idx = (gid.y * w) + gid.x;
+    if (idx >= arrayLength(&out_surfaces)) { return; }
+
+    let flags = ext_cfg.dims_flags.z;
+    let uv = (vec2f(f32(gid.x), f32(gid.y)) + vec2f(0.5)) / vec2f(f32(max(w, 1u)), f32(max(h, 1u)));
+    let ndc = vec2f((uv.x * 2.0) - 1.0, 1.0 - (uv.y * 2.0));
+
+    let cam_p = ext_cam.cam_pos_time.xyz;
+    let near_h = ext_cam.inv_proj_view * vec4f(ndc, 1.0, 1.0);
+    let far_h = ext_cam.inv_proj_view * vec4f(ndc, 0.001, 1.0);
+    let p_near = near_h.xyz / max(abs(near_h.w), 1e-5);
+    let p_far = far_h.xyz / max(abs(far_h.w), 1e-5);
+    let ray_d = rt_safe_norm(p_far - p_near, vec3f(0.0, -1.0, 0.0));
+
+    // Sample live Reverse-Z scene depth (near=1.0, far=0.0) at corresponding texel
+    let d_dims = textureDimensions(scene_depth);
+    let d_px = clamp(vec2i(uv * vec2f(d_dims)), vec2i(0), vec2i(d_dims) - vec2i(1));
+    let scene_z = textureLoad(scene_depth, d_px, 0);
+    var scene_dist = 1e6;
+    if (scene_z > 1e-6) {
+        let sp_h = ext_cam.inv_proj_view * vec4f(ndc, scene_z, 1.0);
+        if (abs(sp_h.w) > 1e-5) {
+            scene_dist = length((sp_h.xyz / sp_h.w) - cam_p);
+        }
+    }
+
+    var surf = RtTranslucencySurface(
+        vec4f(0.0),
+        vec4f(0.0, 1.0, 0.0, 1.0),
+        vec4f(0.0, 1.0, 0.0, 0.0),
+        vec4f(0.0),
+        vec4f(1.0, 1.0, 1.0, 0.0),
+        vec4u(0u),
+    );
+
+    // 1. Live water plane extraction against scene depth (visible where water is closer than seabed/opaque)
+    if ((flags & RT_EXTRACT_WATER_PLANE) != 0u) {
+        let water_y = ext_cfg.water_optics.x;
+        let denom = ray_d.y;
+        if (abs(denom) > 1e-5) {
+            let t_w = (water_y - cam_p.y) / denom;
+            if ((t_w > 0.05) && (t_w < min(scene_dist, 256.0))) {
+                let wp = cam_p + (ray_d * t_w);
+                let sflags = RT_SURF_ACTIVE | RT_SURF_WATER | select(0u, RT_SURF_WAVE_PERTURB, (flags & RT_EXTRACT_WAVE_PERTURB) != 0u);
+                surf = RtTranslucencySurface(
+                    vec4f(wp, t_w),
+                    vec4f(0.0, 1.0, 0.0, ext_cfg.water_optics.z),
+                    vec4f(0.0, 1.0, 0.0, ext_cfg.water_optics.y),
+                    ext_cfg.sigma_a_thick,
+                    vec4f(ext_cfg.tint_composite.xyz, 0.0),
+                    vec4u(sflags, ext_cfg.dims_flags.w, 0u, 0u),
+                );
+            }
+        }
+    }
+
+    // 2. Optional G-buffer translucent/glass extraction from `vis_gbuf0`/`vis_gbuf1`.
+    // Strictly gated on true glass/translucent bit (`g0.x & 0x80000000u`), NEVER `g0.x != 0u`
+    // (opaque Reverse-Z depth pixels always have bit 31 == 0 and MUST NOT be extracted as glass!).
+    if (((flags & RT_EXTRACT_GBUF_GLASS) != 0u) && ((surf.flags_meta.x & RT_SURF_ACTIVE) == 0u)) {
+        let g_dims = textureDimensions(vis_gbuf0);
+        if ((g_dims.x > 1u) || (g_dims.y > 1u)) {
+            let g_px = clamp(vec2i(uv * vec2f(g_dims)), vec2i(0), vec2i(g_dims) - vec2i(1));
+            let g0 = textureLoad(vis_gbuf0, g_px, 0);
+            if ((g0.x & 0x80000000u) != 0u) {
+                let z_g = bitcast<f32>(g0.x & 0x7fffffffu);
+                if ((z_g > 1e-6) && (z_g <= 1.0)) {
+                    let gp_h = ext_cam.inv_proj_view * vec4f(ndc, z_g, 1.0);
+                    if (abs(gp_h.w) > 1e-5) {
+                        let wp = gp_h.xyz / gp_h.w;
+                        let g1 = textureLoad(vis_gbuf1, g_px, 0);
+                        let gn_raw = ext_oct_decode(unpack2x16snorm(g1.x));
+                        let gn = select(gn_raw, -gn_raw, dot(gn_raw, ray_d) > 0.0);
+                        let dist_g = length(wp - cam_p);
+                        surf = RtTranslucencySurface(
+                            vec4f(wp, dist_g),
+                            vec4f(gn, ext_cfg.water_optics.w),
+                            vec4f(gn, ext_cfg.water_optics.y),
+                            ext_cfg.sigma_a_thick,
+                            vec4f(ext_cfg.tint_composite.xyz, 0.025),
+                            vec4u(RT_SURF_ACTIVE | RT_SURF_THICK_REFRACTIVE | RT_SURF_DISPERSION, ext_cfg.dims_flags.w, 3u, 0u),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    out_surfaces[idx] = surf;
+}
+"#
+    pe_render.join_text([RT_TRANSLUCENCY_COMMON_WGSL, body])
+}
+
+/// Fullscreen compositor shader blending `rt_denoised` (`denoised_buf`) cleanly onto `canvas.color`
+/// / `canvas.composed` (`FMT_RGBA16FLOAT`, `LOAD_KEEP`, alpha-blending active translucent pixels only).
+pub fn rt_translucency_composite_wgsl() -> str {
+    let body = r#"
+@group(0) @binding(0) var<storage, read> rt_params: RtTranslucencyParams;
+@group(0) @binding(1) var<storage, read> rt_surfaces: array<RtTranslucencySurface>;
+@group(0) @binding(2) var<storage, read> rt_denoised: array<vec4f>;
+
+struct RtCompVert {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex
+fn rt_translucency_composite_vs(@builtin(vertex_index) vi: u32) -> RtCompVert {
+    let x = select(-1.0, 3.0, vi == 1u);
+    let y = select(-1.0, 3.0, vi == 2u);
+    let u = (x * 0.5) + 0.5;
+    let v = 0.5 - (y * 0.5);
+    return RtCompVert(vec4f(x, y, 0.0, 1.0), vec2f(u, v));
+}
+
+@fragment
+fn rt_translucency_composite_fs(in: RtCompVert) -> @location(0) vec4f {
+    let w = max(rt_params.dims_frame_bounces.x, 1u);
+    let h = max(rt_params.dims_frame_bounces.y, 1u);
+    let px = clamp(u32(floor(in.uv.x * f32(w))), 0u, w - 1u);
+    let py = clamp(u32(floor(in.uv.y * f32(h))), 0u, h - 1u);
+    let idx = (py * w) + px;
+    if ((idx >= arrayLength(&rt_surfaces)) || (idx >= arrayLength(&rt_denoised))) {
+        discard;
+    }
+    let surf = rt_surfaces[idx];
+    if ((surf.flags_meta.x & RT_SURF_ACTIVE) == 0u) {
+        discard;
+    }
+    let den = rt_denoised[idx];
+    let fresnel = clamp(den.w, 0.0, 1.0);
+    // Physical water/glass composite alpha: fully replaces water/thick-glass pixels with traced
+    // Fresnel reflection + refracted underwater/background radiance (smooth blend on thin glass).
+    let is_thin = (surf.flags_meta.x & RT_SURF_THIN_GLASS) != 0u;
+    let alpha = select(clamp(0.85 + (0.15 * fresnel), 0.0, 1.0), clamp(0.45 + (0.55 * fresnel), 0.0, 1.0), is_thin);
+    return vec4f(max(den.rgb, vec3f(0.0)), alpha);
+}
+"#
+    pe_render.join_text([RT_TRANSLUCENCY_COMMON_WGSL, body])
+}
+
+/// Returns the complete WGSL source for Pass 2 (`rt_translucency_denoise`).
+pub fn rt_translucency_denoise_wgsl() -> str {
+    pe_render.join_text([RT_TRANSLUCENCY_COMMON_WGSL, RT_TRANSLUCENCY_DENOISE_BODY_WGSL])
+}

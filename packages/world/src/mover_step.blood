@@ -1,0 +1,715 @@
+/// One step of a mover in its current mode.
+namespace world
+
+/// Main Mover 2.0 deterministic priority state machine & physics integrator.
+///
+/// Advances `s` by one fixed timestep `dt` using pure `MoverInput`, `MoverWorldProbe`, and
+/// optional clip `RootMotionDelta`, returning exact velocity, yaw, and capsule target outputs.
+@deterministic
+pub fn MoverState.step(
+    mut s: MoverState,
+    input: MoverInput,
+    probe: MoverWorldProbe,
+    root_delta: RootMotionDelta,
+    dt: f32,
+) -> MoverStepOutput {
+    let cfg: view MoverConfig = s.config.view()
+    let safe_dt = if std.f32.is_finite(dt) && dt > 1.0e-5f32 { dt } else { 1.0f32 / 60.0f32 }
+    let prev_mode = s.mode
+    let prev_feet = mover_v3(s.feet_position())
+    let prev_yaw = s.yaw
+    let r = cfg.capsule_radius
+
+    s.tick += 1u32
+    if s.climb_cooldown_ticks > 0u32 { s.climb_cooldown_ticks -= 1u32 }
+    s.headroom_blocked = false
+    s.root_motion_active = false
+    s.last_root_clamped = false
+
+    let wall_clamped = false
+    let traj_phase = 0.0f32
+    let can_stand = mover_can_stand(cfg, probe.ground)
+
+    // ========================================================================
+    // Priority 1: Active Atomic Trajectory (Mantling / Vaulting)
+    // ========================================================================
+    if s.mode == .Mantling || s.mode == .Vaulting {
+        let is_vault = s.mode == .Vaulting
+        s.traj_tick += 1u32
+        let total = if s.traj_total_ticks >= 1u32 { s.traj_total_ticks } else { 1u32 }
+        let phase = pe_math.f32_clamp(s.traj_tick.to_f32() / total.to_f32(), 0.0f32, 1.0f32)
+        traj_phase = phase
+        let lift_frac = if is_vault { cfg.vault_lift_fraction } else { cfg.mantle_lift_fraction }
+        let next_feet = mover_v3(mover_eval_trajectory(is_vault, s.traj_start, s.traj_apex, s.traj_end, lift_frac, phase))
+        let vel = next_feet.sub(prev_feet).scale(1.0f32 / safe_dt)
+
+        s.position = mover_zero3([next_feet.x, next_feet.y + s.capsule_half_height + r, next_feet.z])
+        s.velocity = mover_zero3(vel.to_array())
+        s.mode_ticks += 1u32
+
+        if s.traj_tick >= total {
+            // Clean deterministic completion: anchor exactly on `traj_end`.
+            let end_feet = mover_v3(s.traj_end)
+            s.position = mover_zero3([end_feet.x, end_feet.y + s.capsule_half_height + r, end_feet.z])
+            if is_vault {
+                let exit_v = mover_v3(s.traj_forward).scale(cfg.vault_exit_speed)
+                s.velocity = mover_zero3(exit_v.to_array())
+            } else {
+                s.velocity = [0.0f32, 0.0f32, 0.0f32]
+            }
+            if probe.water.in_water && probe.water.submersion_depth >= cfg.swim_entry_depth {
+                s.mode = .Swimming
+                s.grounded = false
+            } else if input.crouch_held || !can_stand {
+                s.mode = .Crouching
+                s.grounded = true
+                s.headroom_blocked = !can_stand
+            } else {
+                s.mode = .Walking
+                s.grounded = true
+            }
+            s.mode_ticks = 0u32
+        }
+        let end_feet_now = mover_v3(s.feet_position())
+        let ang_yaw = mover_wrap_angle(s.yaw - prev_yaw) / safe_dt
+        return MoverStepOutput {
+            mode: s.mode
+            prev_mode
+            mode_changed: s.mode != prev_mode
+            grounded: s.grounded
+            wall_clamped: false
+            headroom_blocked: s.headroom_blocked
+            target_position: s.position
+            feet_position: mover_zero3(end_feet_now.to_array())
+            desired_linear_vel: s.velocity
+            desired_angular_yaw: mover_zero_f32(ang_yaw)
+            facing_yaw: s.yaw
+            target_capsule_half_height: s.capsule_half_height
+            capsule_radius: r
+            trajectory_phase: traj_phase
+        }
+    }
+
+    // ========================================================================
+    // Priority 2: Full Root Motion Lock (with Wall-Slide Collision Clamping)
+    // ========================================================================
+    if input.sync_mode is .FullRootMotion && root_delta.valid {
+        s.mode = .RootMotionLocked
+        s.root_motion_active = true
+        let world_disp = mover_rotate_local_xz(mover_v3(root_delta.translation), s.yaw)
+        let (clamped_disp, did_clamp) = mover_clamp_wall_slide(world_disp, probe.ground, cfg.wall_skin)
+        wall_clamped = did_clamp
+        s.last_root_clamped = did_clamp
+
+        let next_feet = prev_feet.add(clamped_disp)
+        if probe.ground.grounded && probe.ground.walkable && clamped_disp.y <= 0.0f32 {
+            next_feet.y = probe.ground.ground_y
+            s.grounded = true
+            s.ground_normal = probe.ground.ground_normal
+        } else if cfg.root_motion_gravity && !probe.ground.grounded {
+            let vy = pe_math.f32_max(s.velocity[1u64] - cfg.gravity * safe_dt, -cfg.max_fall_speed)
+            next_feet.y = prev_feet.y + vy * safe_dt
+            s.grounded = false
+        } else {
+            s.grounded = probe.ground.grounded && probe.ground.walkable
+        }
+
+        let target_hh = if input.crouch_held || !can_stand { cfg.crouch_half_height } else { cfg.standing_half_height }
+        s.position = mover_zero3([next_feet.x, next_feet.y + s.capsule_half_height + r, next_feet.z])
+        mover_resize_capsule_anchored(mut s, cfg, target_hh, safe_dt)
+        let actual_vel = next_feet.sub(prev_feet).scale(1.0f32 / safe_dt)
+        s.velocity = mover_zero3(actual_vel.to_array())
+        s.yaw = mover_wrap_angle(s.yaw + root_delta.delta_yaw)
+        let ang_yaw = root_delta.delta_yaw / safe_dt
+        if s.mode == prev_mode { s.mode_ticks += 1u32 } else { s.mode_ticks = 0u32 }
+        return MoverStepOutput {
+            mode: s.mode
+            prev_mode
+            mode_changed: s.mode != prev_mode
+            grounded: s.grounded
+            wall_clamped
+            headroom_blocked: !can_stand
+            target_position: s.position
+            feet_position: mover_zero3(next_feet.to_array())
+            desired_linear_vel: s.velocity
+            desired_angular_yaw: mover_zero_f32(ang_yaw)
+            facing_yaw: s.yaw
+            target_capsule_half_height: s.capsule_half_height
+            capsule_radius: r
+            trajectory_phase: 0.0f32
+        }
+    } else if s.mode == .RootMotionLocked {
+        // Exited FullRootMotion: re-resolve base posture cleanly
+        if probe.water.in_water && probe.water.submersion_depth >= cfg.swim_entry_depth {
+            s.mode = .Swimming
+        } else if probe.ground.grounded && probe.ground.walkable {
+            s.mode = if input.crouch_held || !can_stand { .Crouching } else { .Walking }
+        } else {
+            s.mode = .Falling
+        }
+        s.mode_ticks = 0u32
+    }
+
+    // ========================================================================
+    // Priority 3: Water-Coupled Swim Transition (with Hysteresis!)
+    // ========================================================================
+    if s.mode == .Swimming {
+        // Check mantle out of water onto dock/ledge first
+        if input.jump_pressed && probe.ledge.detected && probe.ledge.top_headroom_ok
+            && probe.ledge.ledge_height >= cfg.min_ledge_height
+            && probe.ledge.ledge_height <= cfg.max_mantle_height
+            && probe.ledge.top_normal[1u64] >= cfg.walkable_min_ny
+        {
+            mover_start_mantle(mut s, cfg, prev_feet, mover_v3(probe.ledge.top_point), mover_v3(probe.ledge.wall_point), mover_v3(probe.ledge.wall_normal))
+            return s.step(input, probe, root_delta, safe_dt)
+        }
+
+        // Hysteresis exit: stay swimming until submersion drops at or below `swim_exit_depth`
+        if !probe.water.in_water || probe.water.submersion_depth <= cfg.swim_exit_depth {
+            s.submersion_fraction = pe_math.f32_clamp(probe.water.submersion_depth / s.active_height(), 0.0f32, 1.0f32)
+            if probe.ground.grounded && probe.ground.walkable && s.velocity[1u64] <= 0.5f32 {
+                s.mode = if input.crouch_held || !can_stand { .Crouching } else { .Walking }
+                s.grounded = true
+                s.ground_normal = probe.ground.ground_normal
+                s.velocity[1u64] = 0.0f32
+            } else {
+                s.mode = .Falling
+                s.grounded = false
+            }
+            s.mode_ticks = 0u32
+        }
+    } else {
+        // Enter swimming only once submersion reaches `swim_entry_depth`
+        if probe.water.in_water && probe.water.submersion_depth >= cfg.swim_entry_depth {
+            s.mode = .Swimming
+            s.mode_ticks = 0u32
+            s.grounded = false
+        }
+    }
+
+    // ========================================================================
+    // Priority 4: Mantle / Vault Trigger (from Walking, Crouching, Falling)
+    // ========================================================================
+    if (s.mode == .Walking || s.mode == .Crouching || s.mode == .Falling)
+        && probe.ledge.detected
+        && probe.ledge.top_headroom_ok
+        && probe.ledge.ledge_height >= cfg.min_ledge_height
+        && probe.ledge.ledge_height <= cfg.max_mantle_height
+        && probe.ledge.top_normal[1u64] >= cfg.walkable_min_ny
+    {
+        let wants_ledge = input.jump_pressed || (s.mode == .Falling && input.jump_held)
+        let into = mover_norm_xz(mover_v3(probe.ledge.wall_normal).neg(), mover_yaw_forward(s.yaw))
+        let move_v = mover_v3(input.move_dir)
+        let not_pulling_away = move_v.length_squared() < 0.01f32 || mover_norm_xz(move_v, into).dot(into) > -0.25f32
+        if wants_ledge && not_pulling_away {
+            let can_vault = probe.ledge.vaultable
+                && probe.ledge.landing_clear
+                && probe.ledge.obstacle_depth <= cfg.max_vault_thickness
+                && probe.ledge.ledge_height <= cfg.max_vault_height
+            if can_vault {
+                mover_start_vault(
+                    mut s, cfg, prev_feet,
+                    mover_v3(probe.ledge.top_point),
+                    mover_v3(probe.ledge.landing_point),
+                    mover_v3(probe.ledge.wall_normal),
+                )
+            } else {
+                mover_start_mantle(
+                    mut s, cfg, prev_feet,
+                    mover_v3(probe.ledge.top_point),
+                    mover_v3(probe.ledge.wall_point),
+                    mover_v3(probe.ledge.wall_normal),
+                )
+            }
+            // Advance tick 1 immediately so the caller gets non-zero launch motion on the trigger tick
+            s.traj_tick = 1u32
+            let is_vault = s.mode == .Vaulting
+            let total = if s.traj_total_ticks >= 1u32 { s.traj_total_ticks } else { 1u32 }
+            let phase = pe_math.f32_clamp(1.0f32 / total.to_f32(), 0.0f32, 1.0f32)
+            let lift_frac = if is_vault { cfg.vault_lift_fraction } else { cfg.mantle_lift_fraction }
+            let next_feet = mover_v3(mover_eval_trajectory(is_vault, s.traj_start, s.traj_apex, s.traj_end, lift_frac, phase))
+            let vel = next_feet.sub(prev_feet).scale(1.0f32 / safe_dt)
+            s.position = mover_zero3([next_feet.x, next_feet.y + s.capsule_half_height + r, next_feet.z])
+            s.velocity = mover_zero3(vel.to_array())
+            s.mode_ticks = 1u32
+            let ang_yaw = mover_wrap_angle(s.yaw - prev_yaw) / safe_dt
+            return MoverStepOutput {
+                mode: s.mode
+                prev_mode
+                mode_changed: true
+                grounded: false
+                wall_clamped: false
+                headroom_blocked: false
+                target_position: s.position
+                feet_position: mover_zero3(next_feet.to_array())
+                desired_linear_vel: s.velocity
+                desired_angular_yaw: mover_zero_f32(ang_yaw)
+                facing_yaw: s.yaw
+                target_capsule_half_height: s.capsule_half_height
+                capsule_radius: r
+                trajectory_phase: phase
+            }
+        }
+    }
+
+    // ========================================================================
+    // Priority 5: Climbing Entry & Update (Wall/Ladder Tangent + Re-projection)
+    // ========================================================================
+    if s.mode != .Swimming && s.mode != .Climbing
+        && s.climb_cooldown_ticks == 0u32
+        && input.climb_grab
+        && probe.climb.detected
+        && std.f32.abs(probe.climb.wall_normal[1u64]) < cfg.climb_max_abs_ny
+        && probe.climb.wall_distance <= cfg.climb_reach
+    {
+        s.mode = .Climbing
+        s.mode_ticks = 0u32
+        s.grounded = false
+        s.climb_normal = probe.climb.wall_normal
+        s.climb_point = probe.climb.wall_point
+        s.velocity = [0.0f32, 0.0f32, 0.0f32]
+    }
+
+    if s.mode == .Climbing {
+        let stick_right = pe_math.f32_clamp(input.stick_xy[0u64], -1.0f32, 1.0f32)
+        let stick_up = pe_math.f32_clamp(input.stick_xy[1u64], -1.0f32, 1.0f32)
+
+        // Top-out auto-mantle at ledge crest!
+        if probe.climb.at_top_crest && (stick_up > 0.15f32 || input.jump_pressed) {
+            mover_start_mantle(
+                mut s, cfg, prev_feet,
+                mover_v3(probe.climb.crest_top_point),
+                mover_v3(probe.climb.wall_point),
+                mover_v3(probe.climb.wall_normal),
+            )
+            s.traj_tick = 1u32
+            let total = if s.traj_total_ticks >= 1u32 { s.traj_total_ticks } else { 1u32 }
+            let phase = pe_math.f32_clamp(1.0f32 / total.to_f32(), 0.0f32, 1.0f32)
+            let next_feet = mover_v3(mover_eval_trajectory(false, s.traj_start, s.traj_apex, s.traj_end, cfg.mantle_lift_fraction, phase))
+            let vel = next_feet.sub(prev_feet).scale(1.0f32 / safe_dt)
+            s.position = mover_zero3([next_feet.x, next_feet.y + s.capsule_half_height + r, next_feet.z])
+            s.velocity = mover_zero3(vel.to_array())
+            s.mode_ticks = 1u32
+            let ang_yaw = mover_wrap_angle(s.yaw - prev_yaw) / safe_dt
+            return MoverStepOutput {
+                mode: s.mode
+                prev_mode
+                mode_changed: true
+                grounded: false
+                wall_clamped: false
+                headroom_blocked: false
+                target_position: s.position
+                feet_position: mover_zero3(next_feet.to_array())
+                desired_linear_vel: s.velocity
+                desired_angular_yaw: mover_zero_f32(ang_yaw)
+                facing_yaw: s.yaw
+                target_capsule_half_height: s.capsule_half_height
+                capsule_radius: r
+                trajectory_phase: phase
+            }
+        }
+
+        // Drop-off or lost climbable wall
+        if input.climb_drop || !probe.climb.detected {
+            let n = mover_norm3(mover_v3(s.climb_normal), pe_math.Vec3.unit_z())
+            s.climb_cooldown_ticks = cfg.climb_detach_cooldown_ticks
+            if probe.ground.grounded && probe.ground.walkable {
+                s.mode = .Walking
+                s.grounded = true
+                s.velocity = mover_zero3(n.scale(0.4f32).to_array())
+            } else {
+                s.mode = .Falling
+                s.grounded = false
+                s.velocity = mover_zero3(n.scale(0.6f32).to_array())
+            }
+            s.mode_ticks = 0u32
+        } else if input.jump_pressed {
+            // Crisp wall-jump detach!
+            let n = mover_norm3(mover_v3(probe.climb.wall_normal), mover_v3(s.climb_normal))
+            let wall_up = mover_norm3(pe_math.Vec3.unit_y().sub(n.scale(n.y)), pe_math.Vec3.unit_y())
+            let wall_right = mover_norm3(wall_up.cross(n), pe_math.Vec3.unit_x())
+            let launch = n.scale(cfg.wall_jump_push_speed)
+                .add(pe_math.Vec3.new(0.0f32, cfg.wall_jump_up_speed, 0.0f32))
+                .add(wall_right.scale(stick_right * cfg.wall_jump_lateral_speed))
+            let next_feet = prev_feet.add(launch.scale(safe_dt))
+            s.mode = .Falling
+            s.mode_ticks = 0u32
+            s.grounded = false
+            s.climb_cooldown_ticks = cfg.climb_detach_cooldown_ticks
+            s.velocity = mover_zero3(launch.to_array())
+            s.position = mover_zero3([next_feet.x, next_feet.y + s.capsule_half_height + r, next_feet.z])
+            let away_xz = mover_norm_xz(launch, n)
+            s.yaw = mover_wrap_angle(std.f32.atan2(away_xz.x, away_xz.z))
+            let ang_yaw = mover_wrap_angle(s.yaw - prev_yaw) / safe_dt
+            return MoverStepOutput {
+                mode: s.mode
+                prev_mode
+                mode_changed: true
+                grounded: false
+                wall_clamped: false
+                headroom_blocked: false
+                target_position: s.position
+                feet_position: mover_zero3(next_feet.to_array())
+                desired_linear_vel: s.velocity
+                desired_angular_yaw: mover_zero_f32(ang_yaw)
+                facing_yaw: s.yaw
+                target_capsule_half_height: s.capsule_half_height
+                capsule_radius: r
+                trajectory_phase: 0.0f32
+            }
+        } else {
+            // Active climbing on wall tangent plane `(wall_right, wall_up)` with ZERO gravity slip!
+            let n = mover_norm3(mover_v3(probe.climb.wall_normal), mover_v3(s.climb_normal))
+            let wall_up = mover_norm3(pe_math.Vec3.unit_y().sub(n.scale(n.y)), pe_math.Vec3.unit_y())
+            let wall_right = mover_norm3(wall_up.cross(n), pe_math.Vec3.unit_x())
+
+            // Clamp 2D stick magnitude <= 1.0
+            let mag = std.f32.sqrt(stick_right * stick_right + stick_up * stick_up)
+            let (sr, su) = if mag > 1.0f32 { (stick_right / mag, stick_up / mag) } else { (stick_right, stick_up) }
+            let tangent_vel = wall_right.scale(sr * cfg.climb_speed).add(wall_up.scale(su * cfg.climb_speed))
+
+            // Step along tangent plane
+            let stepped_center = mover_v3(s.position).add(tangent_vel.scale(safe_dt))
+
+            // Continuous re-projection onto curved / angled surface at exact standoff distance
+            let wp = mover_v3(probe.climb.wall_point)
+            let plane_dist = stepped_center.sub(wp).dot(n)
+            let desired_dist = r + cfg.climb_standoff
+            let snap_err = pe_math.f32_clamp(desired_dist - plane_dist, -cfg.climb_reproject_max_step, cfg.climb_reproject_max_step)
+            let projected_center = stepped_center.add(n.scale(snap_err))
+            let next_feet = pe_math.Vec3.new(projected_center.x, projected_center.y - (s.capsule_half_height + r), projected_center.z)
+
+            // Clamp within vertical grip bounds (and dismount cleanly if climbing down onto walkable floor)
+            if probe.ground.grounded && probe.ground.walkable && su < -0.15f32 && next_feet.y <= probe.ground.ground_y + 0.05f32 {
+                next_feet.y = probe.ground.ground_y
+                s.mode = .Walking
+                s.mode_ticks = 0u32
+                s.grounded = true
+                s.ground_normal = probe.ground.ground_normal
+                s.climb_cooldown_ticks = cfg.climb_detach_cooldown_ticks / 2u32
+                s.velocity = [0.0f32, 0.0f32, 0.0f32]
+            } else {
+                if next_feet.y < probe.climb.grip_min_y { next_feet.y = probe.climb.grip_min_y }
+                let max_feet = probe.climb.grip_max_y - s.capsule_half_height * 0.5f32
+                if probe.climb.grip_max_y < MOVER_FAR_DIST * 0.5f32 && !probe.climb.at_top_crest && next_feet.y > max_feet {
+                    next_feet.y = max_feet
+                }
+                s.grounded = false
+                s.climb_normal = mover_zero3(n.to_array())
+                s.climb_point = probe.climb.wall_point
+                s.velocity = mover_zero3(next_feet.sub(prev_feet).scale(1.0f32 / safe_dt).to_array())
+                if s.mode == prev_mode { s.mode_ticks += 1u32 } else { s.mode_ticks = 0u32 }
+            }
+
+            s.position = mover_zero3([next_feet.x, next_feet.y + s.capsule_half_height + r, next_feet.z])
+            let into_xz = mover_norm_xz(n.neg(), mover_yaw_forward(s.yaw))
+            s.yaw = mover_wrap_angle(std.f32.atan2(into_xz.x, into_xz.z))
+            let ang_yaw = mover_wrap_angle(s.yaw - prev_yaw) / safe_dt
+            return MoverStepOutput {
+                mode: s.mode
+                prev_mode
+                mode_changed: s.mode != prev_mode
+                grounded: s.grounded
+                wall_clamped: false
+                headroom_blocked: false
+                target_position: s.position
+                feet_position: mover_zero3(next_feet.to_array())
+                desired_linear_vel: s.velocity
+                desired_angular_yaw: mover_zero_f32(ang_yaw)
+                facing_yaw: s.yaw
+                target_capsule_half_height: s.capsule_half_height
+                capsule_radius: r
+                trajectory_phase: 0.0f32
+            }
+        }
+    }
+
+    // ========================================================================
+    // Mode Update: Water-Coupled Swim
+    // ========================================================================
+    if s.mode == .Swimming {
+        let total_h = s.active_height()
+        let sub_depth = pe_math.f32_max(probe.water.surface_y - prev_feet.y, 0.0f32)
+        let sub_frac = pe_math.f32_clamp(sub_depth / pe_math.f32_max(total_h, 0.1f32), 0.0f32, 1.0f32)
+        s.submersion_fraction = mover_zero_f32(sub_frac)
+        s.water_surface_y = probe.water.surface_y
+        let pitch = pe_math.f32_clamp(input.look_pitch, -1.25f32, 1.25f32)
+        s.swim_pitch = mover_zero_f32(pitch)
+
+        let v = mover_v3(s.velocity)
+        let v_cur = mover_v3(probe.water.current_vel)
+
+        // 1. Archimedes buoyancy + gravity
+        let net_buoy_y = sub_frac * cfg.buoyancy_accel * probe.water.density - cfg.swim_gravity
+        v.y += net_buoy_y * safe_dt
+
+        // 2. 3D Swim Propulsion (pitch-controlled dive/surface + jump-to-surface + crouch-to-dive)
+        let mv = mover_v3(input.move_dir)
+        let mv_xz_len = pe_math.Vec2.new(mv.x, mv.z).length()
+        let thrust = pe_math.Vec3.zero()
+        if mv_xz_len > 1.0e-4f32 {
+            let dir_xz = mover_norm_xz(mv, mover_yaw_forward(s.yaw))
+            let (sp, cp) = std.f32.sin_cos(pitch)
+            let mag = pe_math.f32_min(mv_xz_len, 1.0f32)
+            let swim_dir = pe_math.Vec3.new(dir_xz.x * cp, sp + pe_math.f32_clamp(mv.y, -1.0f32, 1.0f32), dir_xz.z * cp)
+            let swim_unit = mover_norm3(swim_dir, dir_xz)
+            let sprint_mul = if input.sprint_held { 1.25f32 } else { 1.0f32 }
+            thrust = thrust.add(swim_unit.scale(cfg.swim_accel * mag * sprint_mul))
+            // Smoothly steer facing toward horizontal swim direction
+            let desired_yaw = std.f32.atan2(dir_xz.x, dir_xz.z)
+            let dy = mover_wrap_angle(desired_yaw - s.yaw)
+            s.yaw = mover_wrap_angle(s.yaw + pe_math.f32_clamp(dy, -cfg.yaw_turn_rate * safe_dt, cfg.yaw_turn_rate * safe_dt))
+        } else if std.f32.abs(mv.y) > 1.0e-4f32 {
+            thrust.y += pe_math.f32_clamp(mv.y, -1.0f32, 1.0f32) * cfg.swim_vertical_accel
+        }
+        if input.jump_held {
+            thrust.y += cfg.swim_vertical_accel
+        }
+        if input.crouch_held {
+            thrust.y -= cfg.swim_vertical_accel
+        }
+        v = v.add(thrust.scale(safe_dt))
+
+        // Breach impulse when pressing jump near the waterline
+        if input.jump_pressed && sub_frac < 0.92f32 && sub_depth < total_h * 0.95f32 {
+            if v.y < cfg.swim_breach_speed { v.y = cfg.swim_breach_speed }
+        }
+
+        // 3. Quadratic hydrodynamic drag + linear damping relative to water current velocity
+        let v_rel = v.sub(v_cur)
+        let rel_speed = v_rel.length()
+        if rel_speed > 1.0e-6f32 {
+            let drag_coeff = probe.water.drag_scale * pe_math.f32_max(sub_frac, 0.25f32)
+            let quad_rate = cfg.swim_quad_drag * drag_coeff * rel_speed
+            let lin_rate = cfg.swim_linear_drag * drag_coeff
+            let damp = 1.0f32 / (1.0f32 + (quad_rate + lin_rate) * safe_dt)
+            v_rel = v_rel.scale(damp)
+            // Cap self-propelled speed relative to water while preserving arbitrary current speed
+            let max_rel = if input.sprint_held { cfg.swim_max_speed * 1.25f32 } else { cfg.swim_max_speed }
+            let post_speed = v_rel.length()
+            if post_speed > max_rel && !input.jump_pressed {
+                v_rel = v_rel.scale(max_rel / post_speed)
+            }
+        }
+        v = v_cur.add(v_rel)
+
+        // Blend root motion if in BlendedRootMotion mode
+        if input.sync_mode is .BlendedRootMotion { weight } && root_delta.valid {
+            let w = pe_math.f32_clamp(weight, 0.0f32, 1.0f32)
+            let rm_vel = mover_rotate_local_xz(mover_v3(root_delta.translation), s.yaw).scale(1.0f32 / safe_dt)
+            v = v.lerp(rm_vel, w)
+            s.yaw = mover_wrap_angle(s.yaw + root_delta.delta_yaw * w)
+            s.root_motion_active = true
+        }
+
+        let raw_disp = v.scale(safe_dt)
+        let (clamped_disp, did_clamp) = mover_clamp_wall_slide(raw_disp, probe.ground, cfg.wall_skin)
+        wall_clamped = did_clamp
+        let next_feet = prev_feet.add(clamped_disp)
+
+        // Never sink below seabed / sloped riverbed
+        if probe.ground.ground_y > -MOVER_FAR_DIST * 0.5f32 && next_feet.y < probe.ground.ground_y {
+            next_feet.y = probe.ground.ground_y
+            if v.y < 0.0f32 { v.y = 0.0f32 }
+        }
+
+        // Update capsule smoothly toward standing height while swimming
+        s.position = mover_zero3([next_feet.x, next_feet.y + s.capsule_half_height + r, next_feet.z])
+        if can_stand {
+            mover_resize_capsule_anchored(mut s, cfg, cfg.standing_half_height, safe_dt)
+        }
+        s.velocity = mover_zero3(v.to_array())
+        s.grounded = false
+        if s.mode == prev_mode { s.mode_ticks += 1u32 } else { s.mode_ticks = 0u32 }
+
+        // Check immediate wade-out onto shore after moving horizontally up a slope
+        let new_sub = pe_math.f32_max(probe.water.surface_y - next_feet.y, 0.0f32)
+        s.submersion_fraction = mover_zero_f32(pe_math.f32_clamp(new_sub / pe_math.f32_max(s.active_height(), 0.1f32), 0.0f32, 1.0f32))
+        if new_sub <= cfg.swim_exit_depth && probe.ground.grounded && probe.ground.walkable && next_feet.y <= probe.ground.ground_y + cfg.ground_snap_distance {
+            s.mode = if input.crouch_held || !can_stand { .Crouching } else { .Walking }
+            s.mode_ticks = 0u32
+            s.grounded = true
+            s.ground_normal = probe.ground.ground_normal
+            s.velocity[1u64] = 0.0f32
+        }
+
+        let ang_yaw = mover_wrap_angle(s.yaw - prev_yaw) / safe_dt
+        return MoverStepOutput {
+            mode: s.mode
+            prev_mode
+            mode_changed: s.mode != prev_mode
+            grounded: s.grounded
+            wall_clamped
+            headroom_blocked: !can_stand
+            target_position: s.position
+            feet_position: mover_zero3(next_feet.to_array())
+            desired_linear_vel: s.velocity
+            desired_angular_yaw: mover_zero_f32(ang_yaw)
+            facing_yaw: s.yaw
+            target_capsule_half_height: s.capsule_half_height
+            capsule_radius: r
+            trajectory_phase: 0.0f32
+        }
+    }
+
+    // ========================================================================
+    // Priority 6: Grounded (Walking / Crouching) vs Airborne (Falling)
+    // ========================================================================
+    let on_ground = probe.ground.grounded && probe.ground.walkable && s.velocity[1u64] <= 0.15f32
+    if on_ground {
+        s.grounded = true
+        s.ground_normal = probe.ground.ground_normal
+
+        // Crouch state & headroom-gated uncrouch
+        if s.mode == .Crouching {
+            if !input.crouch_held {
+                if can_stand {
+                    s.mode = .Walking
+                    s.mode_ticks = 0u32
+                    s.uncrouch_pending = false
+                    s.headroom_blocked = false
+                } else {
+                    // Ceiling blocks standing up: stay Crouching!
+                    s.uncrouch_pending = true
+                    s.headroom_blocked = true
+                }
+            } else {
+                s.uncrouch_pending = false
+                s.headroom_blocked = !can_stand
+            }
+        } else {
+            if input.crouch_held || !can_stand {
+                s.mode = .Crouching
+                s.mode_ticks = 0u32
+                s.headroom_blocked = !can_stand
+                s.uncrouch_pending = !input.crouch_held && !can_stand
+            } else if s.mode != .Walking {
+                s.mode = .Walking
+                s.mode_ticks = 0u32
+            }
+        }
+
+        // Jump from Walking (or Crouching only if headroom permits standing)
+        if input.jump_pressed && can_stand {
+            s.mode = .Falling
+            s.mode_ticks = 0u32
+            s.grounded = false
+            s.velocity[1u64] = cfg.jump_speed
+            s.uncrouch_pending = false
+        }
+    } else {
+        if s.mode != .Falling {
+            s.mode = .Falling
+            s.mode_ticks = 0u32
+        }
+        s.grounded = false
+    }
+
+    // Compute physics-driven linear velocity
+    let v = mover_v3(s.velocity)
+    let mv = mover_v3(input.move_dir)
+    let mv_xz = pe_math.Vec3.new(mv.x, 0.0f32, mv.z)
+    let mv_len = mv_xz.length()
+    let wish_dir = if mv_len > 1.0e-5f32 { mv_xz.scale(1.0f32 / mv_len) } else { pe_math.Vec3.zero() }
+    let wish_mag = pe_math.f32_min(mv_len, 1.0f32)
+
+    let max_speed = if s.mode == .Crouching {
+        cfg.walk_speed * cfg.crouch_speed_scale
+    } else if input.sprint_held {
+        cfg.sprint_speed
+    } else {
+        cfg.walk_speed
+    }
+    let wish_vel_xz = wish_dir.scale(max_speed * wish_mag)
+    let cur_xz = pe_math.Vec3.new(v.x, 0.0f32, v.z)
+
+    if s.grounded {
+        let accel = if wish_mag > 1.0e-4f32 { cfg.ground_accel } else { cfg.ground_decel }
+        let next_xz = mover_move_toward_v3(cur_xz, wish_vel_xz, accel * safe_dt)
+        v.x = next_xz.x
+        v.z = next_xz.z
+        v.y = 0.0f32
+    } else {
+        let next_xz = if wish_mag > 1.0e-4f32 {
+            mover_move_toward_v3(cur_xz, wish_vel_xz, cfg.air_accel * safe_dt)
+        } else {
+            cur_xz
+        }
+        v.x = next_xz.x
+        v.z = next_xz.z
+        v.y = pe_math.f32_max(v.y - cfg.gravity * safe_dt, -cfg.max_fall_speed)
+    }
+
+    // Steer facing yaw smoothly toward look_yaw (or wish_dir if moving)
+    let target_yaw = mover_wrap_angle(input.look_yaw)
+    let steer_dy = pe_math.f32_clamp(mover_wrap_angle(target_yaw - s.yaw), -cfg.yaw_turn_rate * safe_dt, cfg.yaw_turn_rate * safe_dt)
+    let delta_yaw = steer_dy
+
+    // Blended Root Motion Sync (combining authored clip curve with player steering)
+    if input.sync_mode is .BlendedRootMotion { weight } && root_delta.valid {
+        let w = pe_math.f32_clamp(weight, 0.0f32, 1.0f32)
+        let rm_vel = mover_rotate_local_xz(mover_v3(root_delta.translation), s.yaw).scale(1.0f32 / safe_dt)
+        v.x = v.x + (rm_vel.x - v.x) * w
+        v.z = v.z + (rm_vel.z - v.z) * w
+        if !s.grounded && std.f32.abs(rm_vel.y) > 1.0e-4f32 {
+            v.y = v.y + (rm_vel.y - v.y) * w
+        }
+        delta_yaw = steer_dy + (root_delta.delta_yaw - steer_dy) * w
+        s.root_motion_active = true
+    }
+
+    // Wall-slide collision clamping so walking / crouching / blended root-motion never penetrate walls
+    let raw_disp = v.scale(safe_dt)
+    let (clamped_disp, did_clamp) = mover_clamp_wall_slide(raw_disp, probe.ground, cfg.wall_skin)
+    wall_clamped = did_clamp
+    s.last_root_clamped = did_clamp
+    let next_feet = prev_feet.add(clamped_disp)
+
+    // Ground snap when grounded (or landing this tick)
+    if s.grounded {
+        next_feet.y = probe.ground.ground_y
+        v.y = 0.0f32
+    } else if probe.ground.ground_y > -MOVER_FAR_DIST * 0.5f32 && probe.ground.walkable
+        && v.y < 0.0f32 && next_feet.y <= probe.ground.ground_y
+    {
+        next_feet.y = probe.ground.ground_y
+        v.y = 0.0f32
+        s.grounded = true
+        s.ground_normal = probe.ground.ground_normal
+        s.mode = if input.crouch_held || !can_stand { .Crouching } else { .Walking }
+        s.mode_ticks = 0u32
+    }
+
+    // Update position & dynamic capsule height (feet strictly anchored!)
+    s.position = mover_zero3([next_feet.x, next_feet.y + s.capsule_half_height + r, next_feet.z])
+    let target_hh = if s.mode == .Crouching || !can_stand { cfg.crouch_half_height } else { cfg.standing_half_height }
+    mover_resize_capsule_anchored(mut s, cfg, target_hh, safe_dt)
+
+    if did_clamp {
+        let clamped_v = clamped_disp.scale(1.0f32 / safe_dt)
+        v.x = clamped_v.x
+        v.z = clamped_v.z
+    }
+    s.velocity = mover_zero3(v.to_array())
+    s.yaw = mover_wrap_angle(s.yaw + delta_yaw)
+    if s.mode == prev_mode { s.mode_ticks += 1u32 } else { s.mode_ticks = 0u32 }
+
+    let out_feet = mover_v3(s.feet_position())
+    let ang_yaw = delta_yaw / safe_dt
+    MoverStepOutput {
+        mode: s.mode
+        prev_mode
+        mode_changed: s.mode != prev_mode
+        grounded: s.grounded
+        wall_clamped
+        headroom_blocked: s.headroom_blocked
+        target_position: s.position
+        feet_position: mover_zero3(out_feet.to_array())
+        desired_linear_vel: s.velocity
+        desired_angular_yaw: mover_zero_f32(ang_yaw)
+        facing_yaw: s.yaw
+        target_capsule_half_height: s.capsule_half_height
+        capsule_radius: r
+        trajectory_phase: 0.0f32
+    }
+}

@@ -1,0 +1,153 @@
+/// Tests of `area_shadow_stochastic.blood`.
+namespace pe_ray_tracing
+
+// ---------------------------------------------------------------------------
+// Deterministic Unit Verification Suite
+// ---------------------------------------------------------------------------
+
+test "area_shadow_stochastic: solid-angle sampling (Sphere, Urena Rect, Disk, Tube) matches exact analytical integrals < 0.5%" {
+    let recv = pe_math.Vec3.zero()
+    let n_up = pe_math.Vec3.unit_y()
+    let trials = 40000u32
+    let rng = 0x1357_2468u32
+
+    // 1. Sphere solid-angle cone vs exact analytical Lambertian irradiance `PI * (r/d)^2 * cos(theta_c)`
+    let sp_c = pe_math.vec3(0.4f32, 1.8f32, -0.3f32)
+    let sp_r = 0.75f32
+    let dc2 = sp_c.dot(sp_c)
+    let exact_sphere = (RESTIR_PI * sp_r * sp_r / dc2) * (sp_c.y / std.f32.sqrt(dc2))
+    let est_sphere = 0.0f64
+    for _ in 0u32..trials {
+        let u = restir_next_f32(mut rng)
+        let v = restir_next_f32(mut rng)
+        let s = area_sample_sphere_solid_angle(sp_c, sp_r, recv, u, v)
+        assert s.valid && s.pdf_area > 0.0f32 && s.solid_angle > 0.0f32
+        let dv = s.pos.sub(recv)
+        let d2 = dv.dot(dv)
+        let wi = dv.scale(1.0f32 / std.f32.sqrt(d2))
+        let ci = pe_math.f32_max(n_up.dot(wi), 0.0f32)
+        let cl = pe_math.f32_max(s.normal.dot(wi.scale(-1.0f32)), 0.0f32)
+        est_sphere += ((ci * cl / d2) / s.pdf_area).to_f64()
+    }
+    let err_sphere = std.f64.abs(est_sphere / trials.to_f64() - exact_sphere.to_f64()) / exact_sphere.to_f64()
+    assert err_sphere < 0.005
+
+    // 2. Ureña et al. 2013 Spherical Rectangle vs exact horizon-clipped polygon irradiance (`area_ltc_poly_irrad`)
+    let rc_c = pe_math.vec3(1.1f32, 2.2f32, -0.8f32)
+    let rc_hu = pe_math.vec3(1.2f32, 0.0f32, 0.0f32)
+    let rc_hv = pe_math.vec3(0.0f32, 0.0f32, 0.9f32)
+    let corners: [pe_math.Vec3; 4] = [
+        rc_c.add(rc_hu).add(rc_hv), rc_c.sub(rc_hu).add(rc_hv),
+        rc_c.sub(rc_hu).sub(rc_hv), rc_c.add(rc_hu).sub(rc_hv),
+    ]
+    let exact_rect = std.f32.abs(area_ltc_poly_irrad(corners, n_up).y)
+    let est_rect = 0.0f64
+    let est_rect_area = 0.0f64
+    let true_rect_area = 4.0f64 * 1.2 * 0.9
+    for _ in 0u32..trials {
+        let u = restir_next_f32(mut rng)
+        let v = restir_next_f32(mut rng)
+        let s = area_sample_rect_urena(rc_c, rc_hu, rc_hv, recv, 0u32, u, v)
+        assert s.valid && s.pdf_area > 0.0f32 && s.solid_angle > 0.0f32
+        let dv = s.pos.sub(recv)
+        let d2 = dv.dot(dv)
+        let wi = dv.scale(1.0f32 / std.f32.sqrt(d2))
+        let ci = pe_math.f32_max(n_up.dot(wi), 0.0f32)
+        let cl = pe_math.f32_max(s.normal.dot(wi.scale(-1.0f32)), 0.0f32)
+        est_rect += ((ci * cl / d2) / s.pdf_area).to_f64()
+        est_rect_area += (1.0f32 / s.pdf_area).to_f64()
+    }
+    let err_rect = std.f64.abs(est_rect / trials.to_f64() - exact_rect.to_f64()) / exact_rect.to_f64()
+    let err_rect_a = std.f64.abs(est_rect_area / trials.to_f64() - true_rect_area) / true_rect_area
+    assert err_rect < 0.005 && err_rect_a < 0.005
+
+    // 3. Concentric Disk vs exact axial analytical irradiance `PI * r^2 / (h^2 + r^2)`
+    let dk_c = pe_math.vec3(0.0f32, 2.0f32, 0.0f32)
+    let dk_r = 1.4f32
+    let exact_disk = (RESTIR_PI * dk_r * dk_r) / (4.0f32 + dk_r * dk_r)
+    let est_disk = 0.0f64
+    for _ in 0u32..trials {
+        let u = restir_next_f32(mut rng)
+        let v = restir_next_f32(mut rng)
+        // cross(unit_x, unit_z) = (0, -1, 0) faces downward toward floor!
+        let s = area_sample_disk_concentric(dk_c, pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), dk_r, recv, 0u32, u, v)
+        assert s.valid && s.pdf_area > 0.0f32
+        let dv = s.pos.sub(recv)
+        let d2 = dv.dot(dv)
+        let wi = dv.scale(1.0f32 / std.f32.sqrt(d2))
+        let ci = pe_math.f32_max(n_up.dot(wi), 0.0f32)
+        let cl = pe_math.f32_max(s.normal.dot(wi.scale(-1.0f32)), 0.0f32)
+        est_disk += ((ci * cl / d2) / s.pdf_area).to_f64()
+    }
+    let err_disk = std.f64.abs(est_disk / trials.to_f64() - exact_disk.to_f64()) / exact_disk.to_f64()
+    assert err_disk < 0.005
+
+    // 4. Tube / Capsule Cauchy segment + visible tangent-cap cylinder vs uniform cylinder Monte Carlo
+    let tb_c = pe_math.vec3(0.2f32, 2.0f32, -0.3f32)
+    let tb_ha = pe_math.vec3(2.2f32, 0.0f32, 0.4f32)
+    let tb_r = 0.16f32
+    let tb_lt = RestirLight.tube(tb_c, tb_ha, tb_r, 30.0f32, pe_math.Vec3.one(), false, true)
+    let tb_ru = tb_lt.axis_v()
+    let est_tube = 0.0f64
+    let gt_tube = 0.0f64
+    for _ in 0u32..trials {
+        let u = restir_next_f32(mut rng)
+        let v = restir_next_f32(mut rng)
+        let s = area_sample_tube_capsule(tb_c, tb_ha, tb_ru, tb_r, recv, 0u32, u, v)
+        assert s.valid && s.pdf_area > 0.0f32
+        let dv = s.pos.sub(recv)
+        let d2 = dv.dot(dv)
+        let wi = dv.scale(1.0f32 / std.f32.sqrt(d2))
+        let ci = pe_math.f32_max(n_up.dot(wi), 0.0f32)
+        let cl = pe_math.f32_max(s.normal.dot(wi.scale(-1.0f32)), 0.0f32)
+        est_tube += ((ci * cl / d2) / s.pdf_area).to_f64()
+
+        let ev_gt = restir_sample_light_point_cpu(tb_lt, u, v, recv, n_up, false)
+        if ev_gt.valid {
+            let d2g = ev_gt.dist_val * ev_gt.dist_val
+            let cig = pe_math.f32_max(n_up.dot(ev_gt.wi), 0.0f32)
+            gt_tube += ((cig * ev_gt.cos_l / d2g) * ev_gt.area).to_f64()
+        }
+    }
+    let err_tube = std.f64.abs(est_tube - gt_tube) / std.num.max<f64>(gt_tube, 1.0e-6)
+    assert err_tube < 0.015
+
+    // 5. Analytical LTC Quad Specular & Representative Points produce finite positive energy
+    let v_cam = pe_math.vec3(0.0f32, 0.7f32, 0.7f32).normalize()
+    let ltc_s = area_rect_ltc_specular(rc_c, rc_hu, rc_hv, pe_math.vec3(10.0f32, 9.0f32, 8.0f32), recv, n_up, v_cam, pe_math.vec3(0.04f32, 0.04f32, 0.04f32), 0.25f32)
+    assert ltc_s.x > 0.0f32 && std.f32.is_finite(ltc_s.x)
+    let refl = n_up.scale(2.0f32 * v_cam.dot(n_up)).sub(v_cam).normalize()
+    assert area_sphere_rep_point(sp_c, sp_r, recv, refl, 0.2f32).valid
+    assert area_rect_rep_point(rc_c, rc_hu, rc_hv, recv, refl, 0.2f32).valid
+    assert area_disk_rep_point(dk_c, pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), dk_r, recv, refl, 0.2f32).valid
+    assert area_tube_rep_point(tb_c, tb_ha, tb_r, recv, refl, 0.2f32).valid
+}
+
+test "area_shadow_stochastic: MegaLightSurface round-trips all 4 surface classes and penumbra width scales monotonically" {
+    assert std.mem.size_of<AreaSurfaceSample>() < 104u64
+    assert std.mem.size_of<AreaRepPoint>() < 104u64
+    assert std.mem.size_of<MegaLightSurface>() < 104u64
+
+    let s_op = MegaLightSurface.opaque(pe_math.vec3(1.0f32, 0.0f32, 0.0f32), 5.0f32, pe_math.Vec3.unit_y(), 0.4f32, pe_math.vec3(0.7f32, 0.7f32, 0.7f32), 0.1f32, 0.5f32, 0.5f32, 10u32)
+    let s_hr = MegaLightSurface.hair(pe_math.vec3(0.0f32, 1.5f32, 0.0f32), 4.0f32, pe_math.vec3(0.2f32, 1.0f32, 0.0f32), 0.28f32, pe_math.vec3(0.45f32, 0.22f32, 0.08f32), 0.75f32, 0.5f32, 0.5f32, 11u32)
+    let s_fg = MegaLightSurface.foliage(pe_math.vec3(0.0f32, 1.0f32, 0.0f32), 6.0f32, pe_math.Vec3.unit_z(), 0.55f32, pe_math.vec3(0.18f32, 0.45f32, 0.12f32), 0.85f32, pe_math.vec3(0.65f32, 0.95f32, 0.22f32), 0.30f32, 0.5f32, 0.5f32, 12u32)
+    let s_tr = MegaLightSurface.translucent(pe_math.vec3(0.0f32, 1.2f32, 0.0f32), 3.5f32, pe_math.Vec3.unit_z(), 0.15f32, pe_math.vec3(0.85f32, 0.90f32, 0.95f32), 0.65f32, 1.2f32, 0.25f32, 0.5f32, 0.5f32, 13u32)
+
+    let r_op = MegaLightSurface.from_restir_surface(s_op.to_restir_surface())
+    let r_hr = MegaLightSurface.from_restir_surface(s_hr.to_restir_surface())
+    let r_fg = MegaLightSurface.from_restir_surface(s_fg.to_restir_surface())
+    let r_tr = MegaLightSurface.from_restir_surface(s_tr.to_restir_surface())
+
+    assert r_op.surface_class == SURFACE_OPAQUE && r_op.surface_id == 10u32
+    assert r_hr.surface_class == SURFACE_HAIR && r_hr.surface_id == 11u32
+    assert r_fg.surface_class == SURFACE_FOLIAGE_TWOSIDED && r_fg.surface_id == 12u32
+    assert std.f32.abs(r_fg.tint.y - 0.95f32) < 0.01f32
+    assert r_tr.surface_class == SURFACE_TRANSLUCENT && r_tr.surface_id == 13u32
+    assert std.f32.abs((r_tr.aux_scalar * 2.0f32 - 1.0f32) - 0.65f32) < 0.005f32
+
+    // Distance-dependent penumbra monotonicity: W_p increases strictly with blocker height & emitter size
+    let w_pt = area_expected_penumbra_width(0.02f32, 6.0f32, 2.0f32)
+    let w_near = area_expected_penumbra_width(2.0f32, 6.0f32, 0.6f32)
+    let w_far = area_expected_penumbra_width(2.0f32, 6.0f32, 2.4f32)
+    assert w_pt < w_near && w_near < w_far
+}

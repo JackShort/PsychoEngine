@@ -1,0 +1,516 @@
+/// Gathering the solids and the ground near a cloth.
+namespace pe_cloth
+
+/// The surroundings of one cloth (nearby solid bodies + local ground/mesh heightfield).
+pub struct Around {
+    pub solids: Vec<SurrNear>
+    pub ground: Option<SurrGround>
+}
+
+pub fn Around.empty() -> Around {
+    Around { solids: Vec.new<SurrNear>(), ground: .None }
+}
+
+pub fn Around.clone_around(a: Around) -> Around {
+    let ss = Vec.with_capacity<SurrNear>(a.solids.len())
+    for i in 0u64..a.solids.len() { ss.push(a.solids[i].clone_near()) }
+    let gr: Option<SurrGround> = match a.ground { .Some(g) => .Some(g.clone_ground()), .None => .None }
+    Around { solids: move ss, ground: move gr }
+}
+
+pub fn Around.is_empty(a: Around) -> bool {
+    a.solids.is_empty() && a.ground.is_none()
+}
+
+pub fn Around.ids(a: Around) -> Vec<str> {
+    let out = Vec.with_capacity<str>(a.solids.len())
+    for i in 0u64..a.solids.len() { out.push(a.solids[i].id.clone()) }
+    out
+}
+
+/// Transition smoothly from the previous frame's surroundings, matching solids by `(id, part)`
+/// so thin moving bodies sweep continuously (`surroundings.rs::Around::follow`).
+pub fn Around.follow(mut a: Around, move next: Around, at_once: bool) {
+    if !at_once {
+        for ni in 0u64..next.solids.len() {
+            let n_id = next.solids[ni].id
+            let n_part = next.solids[ni].part
+            for oi in 0u64..a.solids.len() {
+                if a.solids[oi].part == n_part && a.solids[oi].id == n_id {
+                    let prev = a.solids[oi].now
+                    if prev.turn.dot(next.solids[ni].now.turn) < 0.0f32 {
+                        prev.turn = pe_math.Quat.from_xyzw(-prev.turn.x, -prev.turn.y, -prev.turn.z, -prev.turn.w)
+                    }
+                    next.solids[ni].before = prev
+                    break
+                }
+            }
+        }
+    }
+    a.solids = move next.solids
+    a.ground = move next.ground
+}
+
+/// Shift surroundings with a floating-origin rebase (`surroundings.rs::Around::shift`).
+pub fn Around.shift(mut a: Around, by: pe_math.Vec3) {
+    for i in 0u64..a.solids.len() {
+        a.solids[i].now.at = a.solids[i].now.at.add(by)
+        a.solids[i].before.at = a.solids[i].before.at.add(by)
+    }
+    a.ground = .None
+}
+
+@deterministic
+priv fn surr_meet_capsule(half: f32, radius: f32, p: pe_math.Vec3) -> Option<ColliderPush> {
+    let end = pe_math.Vec3.new(0.0f32, half, 0.0f32)
+    ClothCollider.Capsule { a: end.neg(), b: end, radius }.push_out(p, 0.0f32)
+}
+
+/// Swept convex-polyhedron half-space intersection (`surroundings.rs::meet_planes`).
+/// Prevents tunneling through thin moving boards!
+@deterministic
+priv fn surr_meet_planes(sides: [pe_math.Vec4], thickness: f32, p: pe_math.Vec3, q: pe_math.Vec3) -> Option<ColliderPush> {
+    let enter: f32 = -1.0f32
+    let leave: f32 = 2.0f32
+    let nearest: f32 = -1.0e9f32
+    let out: bool = false
+    let by = pe_math.Vec4.zero()
+    let by_nearest = pe_math.Vec4.zero()
+    let inside: bool = true
+
+    for i in 0u64..sides.len() {
+        let s = sides[i]
+        let sn = pe_math.Vec3.new(s.x, s.y, s.z)
+        let end = sn.dot(p) - s.w - thickness
+        let start = sn.dot(q) - s.w - thickness
+        if !(end < 0.0f32) { inside = false }
+        if start >= -SURR_ON {
+            if end >= 0.0f32 { return .None }
+            out = true
+            let t = pe_math.f32_max(start, 0.0f32) / pe_math.f32_max(start - end, 1.0e-9f32)
+            if t > enter {
+                enter = t
+                by = pe_math.Vec4.new(s.x, s.y, s.z, -end)
+            }
+        } else {
+            if end > 0.0f32 {
+                let lv = start / (start - end)
+                if lv < leave { leave = lv }
+            }
+            if start > nearest {
+                nearest = start
+                by_nearest = pe_math.Vec4.new(s.x, s.y, s.z, -end)
+            }
+        }
+    }
+    if out {
+        if enter <= leave {
+            let n = pe_math.Vec3.new(by.x, by.y, by.z)
+            return .Some(ColliderPush { pos: p.add(n.scale(by.w)), normal: n, depth: by.w })
+        }
+        return .None
+    }
+    if inside {
+        let depth = pe_math.f32_min(by_nearest.w, SURR_EASE)
+        let n = pe_math.Vec3.new(by_nearest.x, by_nearest.y, by_nearest.z)
+        return .Some(ColliderPush { pos: p.add(n.scale(depth)), normal: n, depth })
+    }
+    .None
+}
+
+@deterministic
+priv fn surr_meet_ground(g: SurrGround, pos: pe_math.Vec3, start: pe_math.Vec3, thickness: f32) -> Option<SurrMeeting> {
+    let .Some((height, normal)) = g.at(pos) else { return .None }
+    let depth = thickness - (pos.y - height) * normal.y
+    if depth <= 0.0f32 || start.y < height - SURR_SUNK { return .None }
+    .Some(SurrMeeting {
+        pos: pos.add(normal.scale(depth))
+        normal
+        depth
+        carried: pe_math.Vec3.zero()
+    })
+}
+
+/// Resolve ground and all nearby swept solids for a cloth point moving from `start` to `pos`.
+/// Returns `(resolved_pos, applied_meetings)` for Coulomb friction and surface-carry updates.
+@deterministic
+pub fn Around.meet(
+    a: Around,
+    pos_in: pe_math.Vec3,
+    start: pe_math.Vec3,
+    back: f32,
+    step: f32,
+    thickness: f32,
+    mut meetings: Vec<SurrMeeting>,
+) -> pe_math.Vec3 {
+    meetings.clear()
+    let pos = pos_in
+    if a.ground is .Some(g) {
+        if surr_meet_ground(g, pos, start, thickness) is .Some(m) {
+            pos = m.pos
+            meetings.push(m)
+        }
+    }
+    for i in 0u64..a.solids.len() {
+        let s = a.solids[i]
+        let now = s.now.toward(s.before, back)
+        let was = s.now.toward(s.before, back + step)
+        let hit = match s.solid.form {
+            .Capsule { half, radius } => surr_meet_capsule(half, radius + thickness, now.into(pos))
+            .Planes { sides } => surr_meet_planes(sides.view_of(), thickness, now.into(pos), was.into(start))
+        }
+        if hit is .Some(h) {
+            let world_pos = now.out(h.pos)
+            pos = world_pos
+            meetings.push(SurrMeeting {
+                pos: world_pos
+                normal: now.turn.mul_vec3(h.normal)
+                depth: h.depth
+                carried: world_pos.sub(was.out(h.pos))
+            })
+        }
+    }
+    pos
+}
+
+/// Pack surroundings into exact 64-byte `ColliderGpu` rows matching `sim_xpbd.wgsl`.
+@deterministic
+pub fn Around.pack_rows(a: Around, mut out: Vec<ColliderGpu>) {
+    let z4 = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    if a.ground is .Some(g) {
+        out.push(ColliderGpu {
+            a_radius: std.simd.f32x4.from_array([g.from_x, 0.0f32, g.from_z, (GROUND_ROWS - 1u64).to_f32()])
+            b_margin: std.simd.f32x4.from_array([g.spacing, SURR_SIDE.to_f32(), 0.0f32, 0.0f32])
+            a_back: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, KIND_GROUND])
+            b_back: z4
+        })
+        let idx: u64 = 0u64
+        while idx + 16u64 <= g.heights.len() {
+            out.push(ColliderGpu {
+                a_radius: std.simd.f32x4.from_array([g.heights[idx], g.heights[idx + 1u64], g.heights[idx + 2u64], g.heights[idx + 3u64]])
+                b_margin: std.simd.f32x4.from_array([g.heights[idx + 4u64], g.heights[idx + 5u64], g.heights[idx + 6u64], g.heights[idx + 7u64]])
+                a_back: std.simd.f32x4.from_array([g.heights[idx + 8u64], g.heights[idx + 9u64], g.heights[idx + 10u64], g.heights[idx + 11u64]])
+                b_back: std.simd.f32x4.from_array([g.heights[idx + 12u64], g.heights[idx + 13u64], g.heights[idx + 14u64], g.heights[idx + 15u64]])
+            })
+            idx += 16u64
+        }
+    }
+    for i in 0u64..a.solids.len() {
+        let s = a.solids[i]
+        let kind = match s.solid.form { .Capsule { .. } => KIND_CAPSULE, .Planes { .. } => KIND_PLANES }
+        let d_at = s.before.at.sub(s.now.at)
+        out.push(ColliderGpu {
+            a_radius: std.simd.f32x4.from_array([s.now.at.x, s.now.at.y, s.now.at.z, s.solid.rows().to_f32()])
+            b_margin: std.simd.f32x4.from_array([s.now.turn.x, s.now.turn.y, s.now.turn.z, s.now.turn.w])
+            a_back: std.simd.f32x4.from_array([d_at.x, d_at.y, d_at.z, kind])
+            b_back: std.simd.f32x4.from_array([s.before.turn.x, s.before.turn.y, s.before.turn.z, s.before.turn.w])
+        })
+        match s.solid.form {
+            .Capsule { half, radius } => {
+                out.push(ColliderGpu {
+                    a_radius: std.simd.f32x4.from_array([half, radius, 0.0f32, 0.0f32])
+                    b_margin: z4
+                    a_back: z4
+                    b_back: z4
+                })
+            }
+            .Planes { sides } => {
+                let k: u64 = 0u64
+                let far = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32])
+                while k < sides.len() {
+                    let s0 = sides[k]
+                    let r0 = std.simd.f32x4.from_array([s0.x, s0.y, s0.z, s0.w])
+                    let r1 = if k + 1u64 < sides.len() { let v = sides[k + 1u64]; std.simd.f32x4.from_array([v.x, v.y, v.z, v.w]) } else { far }
+                    let r2 = if k + 2u64 < sides.len() { let v = sides[k + 2u64]; std.simd.f32x4.from_array([v.x, v.y, v.z, v.w]) } else { far }
+                    let r3 = if k + 3u64 < sides.len() { let v = sides[k + 3u64]; std.simd.f32x4.from_array([v.x, v.y, v.z, v.w]) } else { far }
+                    out.push(ColliderGpu { a_radius: r0, b_margin: r1, a_back: r2, b_back: r3 })
+                    k += 4u64
+                }
+            }
+        }
+    }
+}
+
+/// Reach envelope of a cloth in root-local coordinates (`surroundings.rs::Reach`).
+@derive(Copy, Eq, Show)
+pub struct Reach {
+    pub pins: pe_math.Vec3
+    pub radius: f32
+}
+
+@deterministic
+pub fn Reach.new(rest: [pe_math.Vec3], inv_masses: [f32]) -> Reach {
+    let pin_sum = pe_math.Vec3.zero()
+    let pin_cnt: u64 = 0u64
+    for i in 0u64..rest.len() {
+        if i < inv_masses.len() && inv_masses[i] == 0.0f32 {
+            pin_sum = pin_sum.add(rest[i])
+            pin_cnt += 1u64
+        }
+    }
+    let pins = if pin_cnt > 0u64 {
+        pin_sum.scale(1.0f32 / pin_cnt.to_f32())
+    } else if !rest.is_empty() {
+        let all = pe_math.Vec3.zero()
+        for i in 0u64..rest.len() { all = all.add(rest[i]) }
+        all.scale(1.0f32 / rest.len().to_f32())
+    } else {
+        pe_math.Vec3.zero()
+    }
+    let max_d: f32 = 0.0f32
+    for i in 0u64..rest.len() {
+        let d = vec_len(rest[i].sub(pins))
+        if d > max_d { max_d = d }
+    }
+    Reach { pins, radius: 1.25f32 * max_d }
+}
+
+priv struct CandSolid {
+    pub dist: f32
+    pub id: str
+    pub part: u64
+    pub entry_idx: u64
+    pub now: SurrPlace
+}
+
+@deterministic
+priv fn cbrt_f32(v: f32) -> f32 {
+    if v == 0.0f32 { return 0.0f32 }
+    let s = if v < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    s * std.f32.pow(std.f32.abs(v), 1.0f32 / 3.0f32)
+}
+
+priv fn str_in_slice(id: str, xs: [str]) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == id { return true }
+    }
+    false
+}
+
+/// The world builds mesh bounds when a collider is inserted. Reuse them for
+/// all cloths presented together. Flat games have no depth for fabric to touch.
+fn fabric_candidates(physics: world.Physics, needed: bool) -> world.Nearby {
+    if !needed || physics.config.plane is .Some(_) { return world.Nearby { items: [] } }
+    physics.nearby()
+}
+
+/// Gather the nearest solid bodies (every `world.Shape` variant!) and terrain/triangle-mesh floor
+/// grid around a cloth hanging from `root`, matching `surroundings.rs::Gather::around` 1:1.
+pub fn gather_around(
+    physics: world.Physics, terrain: Option<world.Terrain>, tick: u32,
+    owners: [str], root: pe_math.Mat4, reach: Reach, last: Around,
+) -> Around {
+    let index = fabric_candidates(physics, true)
+    if terrain is .Some(t) { return gather_around_view(physics, index, .Some(t), tick, owners, root, reach, last) }
+    gather_around_view(physics, index, .None, tick, owners, root, reach, last)
+}
+
+/// The presentation pass borrows the live terrain, including its streamed window.
+fn gather_around_view(
+    physics: world.Physics,
+    index: world.Nearby,
+    terrain: Option<view world.Terrain>,
+    tick: u32,
+    owners: [str],
+    root: pe_math.Mat4,
+    reach: Reach,
+    last: Around,
+) -> Around {
+    let scale = cbrt_f32(std.f32.abs(mat4_det3(root)))
+    let pins = root.transform_point3(reach.pins)
+    let radius = reach.radius * scale
+    if !pins.is_finite() || !(radius > 0.0f32 && radius < 1000.0f32) {
+        return Around.empty()
+    }
+
+    let found = Vec.new<CandSolid>()
+    let floor_entries = Vec.new<u64>()
+    let meshes_hash: u64 = 0xcbf2_9ce4_8422_2325u64
+    let envelope = world.Bounds {
+        min: world.vec3_d([pins.x - radius, pins.y - radius, pins.z - radius]),
+        max: world.vec3_d([pins.x + radius, pins.y + radius, pins.z + radius]),
+    }
+    let filter = world.QueryFilter.default()
+    // The nearby list follows body ID order. Use its entry index directly
+    // to keep the floor key stable without another name lookup per hit.
+    for bi in 0u64..index.items.len() {
+        let (bounds, ei) = index.items[bi]
+        if !bounds.intersects(envelope) { continue }
+        let e = physics.entries[ei].view()
+        let b = e.body.view()
+        if !e.pose.enabled || !filter.admits(e.id, b) || str_in_slice(e.id, owners) { continue }
+        if b.shape is .Mesh { .. } {
+            floor_entries.push(ei)
+            meshes_hash = hash_mix(meshes_hash, fnv1a_32(e.id).to_u64())
+            continue
+        }
+        let now = SurrPlace {
+            at: pe_math.Vec3.from_array(e.pose.translation)
+            turn: pe_math.Quat.from_array(e.pose.rotation).normalize_or_identity()
+        }
+        match b.shape {
+            .Compound { parts } => {
+                for pi in 0u64..parts.len() {
+                    if surr_shape_ball(parts[pi]) is .Some((mid, r)) {
+                        let d = vec_len(now.out(mid).sub(pins)) - r
+                        if d < radius {
+                            found.push(CandSolid { dist: d, id: e.id.clone(), part: pi, entry_idx: ei, now })
+                        }
+                    }
+                }
+            }
+            _ => {
+                if surr_shape_ball(b.shape) is .Some((mid, r)) {
+                    let d = vec_len(now.out(mid).sub(pins)) - r
+                    if d < radius {
+                        found.push(CandSolid { dist: d, id: e.id.clone(), part: 0u64, entry_idx: ei, now })
+                    }
+                }
+            }
+        }
+    }
+
+    // Nearest first, then deterministic tie-break by (id, part)
+    found.sort_by(|a: CandSolid, b: CandSolid| -> Ordering {
+        if a.dist < b.dist { return .Less }
+        if a.dist > b.dist { return .Greater }
+        let c = pe_codec.cmp_str_bytes(a.id, b.id)
+        if !(c is .Equal) { return c }
+        if a.part < b.part { .Less } else if a.part > b.part { .Greater } else { .Equal }
+    })
+
+    let room = WORLD_ROWS - GROUND_ROWS
+    let solids = Vec.new<SurrNear>()
+    for fi in 0u64..found.len() {
+        if solids.len() >= MAX_SOLIDS { break }
+        let cand = found[fi]
+        let ent = physics.entries[cand.entry_idx].view()
+        let eb = ent.body.view()
+        let solid_opt: Option<SurrSolid> = match eb.shape {
+            .Compound { parts } => {
+                if cand.part < parts.len() { SurrSolid.from_shape(parts[cand.part]) } else { .None }
+            }
+            _ => SurrSolid.from_shape(eb.shape)
+        }
+        let .Some(solid) = solid_opt else { continue }
+        let rows = 1u64 + solid.rows()
+        if rows <= room && solid.depth(cand.now.into(pins)) < SURR_AROUND {
+            room -= rows
+            solids.push(SurrNear {
+                id: cand.id.clone()
+                part: cand.part
+                solid: move solid
+                now: cand.now
+                before: cand.now
+            })
+        }
+    }
+
+    let ground = gather_ground(physics, index, terrain, tick, pins, radius, floor_entries.view_of(), meshes_hash, last)
+    Around { solids: move solids, ground: move ground }
+}
+
+priv fn terrain_has_ground(t: world.Terrain) -> bool {
+    !(t.form is .Void)
+}
+
+priv fn gather_ground(
+    physics: world.Physics,
+    index: world.Nearby,
+    terrain_opt: Option<view world.Terrain>,
+    tick: u32,
+    pins: pe_math.Vec3,
+    radius: f32,
+    floor_entries: [u64],
+    meshes_hash: u64,
+    last: Around,
+) -> Option<SurrGround> {
+    let has_t = match terrain_opt { .Some(t) => terrain_has_ground(t), .None => false }
+    if !has_t && floor_entries.is_empty() { return .None }
+
+    let spacing = 2.0f32 * radius / (SURR_SIDE - 3u64).to_f32()
+    let cell_x = std.f32.floor((pins.x - radius) / spacing).to_i32()
+    let cell_z = std.f32.floor((pins.z - radius) / spacing).to_i32()
+    let top = std.f32.ceil((pins.y + 0.25f32) / 0.25f32) * 0.25f32
+    let key = hash_mix(
+        hash_mix(std.f32.to_bits(spacing).to_u64(), meshes_hash),
+        (tick / SURR_STALE).to_u64(),
+    )
+    if !floor_entries.is_empty() {
+        key = hash_mix(key, std.f32.to_bits(top).to_u64())
+    }
+
+    let old_match: Option<SurrGround> = match last.ground {
+        .Some(og) => if og.key == key { .Some(og.clone_ground()) } else { .None }
+        .None => .None
+    }
+    if old_match is .Some(og) {
+        if og.cell_x == cell_x && og.cell_z == cell_z {
+            return move old_match
+        }
+    }
+
+    let from_x = cell_x.to_f32() * spacing
+    let from_z = cell_z.to_f32() * spacing
+    let total = SURR_SIDE * SURR_SIDE
+    let heights = Vec.filled<f32>(total, GROUND_NONE)
+    let new_cells = Vec.new<u64>()
+
+    for i in 0u64..total {
+        let ix = (i % SURR_SIDE).to_i32()
+        let iz = (i / SURR_SIDE).to_i32()
+        let reused = false
+        if old_match is .Some(og) {
+            let ox = ix + cell_x - og.cell_x
+            let oz = iz + cell_z - og.cell_z
+            if ox >= 0i32 && oz >= 0i32 && ox < SURR_SIDE.to_i32() && oz < SURR_SIDE.to_i32() {
+                heights[i] = og.heights[oz.to_u64() * SURR_SIDE + ox.to_u64()]
+                reused = true
+            }
+        }
+        if !reused {
+            new_cells.push(i)
+            let px = from_x + ix.to_f32() * spacing
+            let pz = from_z + iz.to_f32() * spacing
+            let h = GROUND_NONE
+            if has_t {
+                if terrain_opt is .Some(t) {
+                    if !t.hole(px, pz) {
+                        if t.ground(px, pz) is .Some(gh) { h = gh }
+                    }
+                }
+            }
+            heights[i] = h
+        }
+    }
+
+    if !floor_entries.is_empty() && !new_cells.is_empty() {
+        // Submit just the new columns as a packet. Physics traverses each
+        // selected mesh tree directly and shares triangle transforms.
+        let lines = Vec.with_capacity<[f32; 2]>(new_cells.len())
+        for ni in 0u64..new_cells.len() {
+            let ci = new_cells[ni]
+            lines.push([from_x + (ci % SURR_SIDE).to_f32() * spacing,
+                        from_z + (ci / SURR_SIDE).to_f32() * spacing])
+        }
+        for fe in 0u64..floor_entries.len() {
+            let id = physics.entries[floor_entries[fe]].view().id
+            index.faces_below(physics, id, lines.view_of(), |k: u64, point: [f32; 3], normal: [f32; 3]| {
+                let cell = new_cells[k]
+                if normal[1] > 0.2f32 && point[1] <= top && point[1] > heights[cell] {
+                    heights[cell] = point[1]
+                }
+            })
+        }
+    }
+
+    .Some(SurrGround {
+        key
+        cell_x
+        cell_z
+        from_x
+        from_z
+        spacing
+        heights: move heights
+    })
+}

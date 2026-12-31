@@ -1,0 +1,596 @@
+/// The work of the wrecks before and after the physics of a tick.
+namespace pe_destruction
+
+/// Before the physics: fields, what still carries what, and bodies for the lumps that came off, of
+/// which there are `most` at once.
+pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand + std.Shareable>(
+    mut w: Wrecks, models: WreckModels, mut bodies: B, stands: P, land: G, now: u32, most: u64,
+) -> Result<(), str> {
+    if w.clock.held() { return .Ok(()) }
+    if w.clock.paused() {
+        for i in 0u64..w.live.len() {
+            let wk = w.live.at(i)
+            for j in 0u64..wk.groups.len() {
+                let g = wk.groups[j]
+                if g.solid { WreckBodies.hold_piece(mut bodies, g.body(w.live.ids()[i])) }
+            }
+        }
+        return .Ok(())
+    }
+    let tick = w.clock.effective(now)
+    if w.fields.len() > 0u64 {
+        let due = Vec.new<ScheduledWreckField>()
+        for i in 0u64..w.fields.len() {
+            let sf = w.fields[i]
+            if tick >= sf.start && tick <= sf.end { due.push(sf.clone()) }
+        }
+        for i in 0u64..due.len() {
+            let sf = due[i]
+            let tgt: Option<str> = match sf.target {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            let _ = w.apply_field_now(models, mut bodies, stands, land, tick, move tgt, sf.field)?
+        }
+        let kept = Vec.new<ScheduledWreckField>()
+        for i in 0u64..w.fields.len() {
+            if tick < w.fields[i].end { kept.push(w.fields[i].clone()) }
+        }
+        w.fields = move kept
+    }
+    if w.live.is_empty() { return .Ok(()) }
+    let gravity = WreckBodies.pull(bodies)
+    let union_handled = settle_unions(mut w, models, stands, land, tick, gravity)
+    let def_keys = models.defs.keys_view()
+    // Every model looks after itself which of its pieces still hold. Only then is it known how many
+    // lumps there are, so none of them may get a body before
+    let settle_cur = SortedCursor.new()
+    let due = Vec.new<(u64, Settling)>()
+    for i in 0u64..w.live.len() {
+        if !w.live.at(i).unsure { continue }
+        let id = w.live.ids()[i].clone()
+        if str_set_has(union_handled.view_of(), id) || w.playbacks.contains(id) { continue }
+        let .Some(di) = settle_cur.seek(def_keys, id) else { continue }
+        let def = models.defs.val(di)
+        if ((tick ^ def.seed) % WRECK_PACE_TICKS) != 0u32 { continue }
+        let .Some(base) = WreckStands.stand(stands, id) else { continue }
+        due.push((i, Settling { id: move id, def: di, base, log: BreakLog.default() }))
+    }
+    for s in w.live.edit_many(move due, |mut wreck: Wreck, mut s: Settling| {
+        wreck_settle(mut wreck, s.id, models.defs.val(s.def), s.base, land, tick, mut s.log, gravity)
+    }) { w.log.append(s.log) }
+    let solid: u64 = 0u64
+    let changed = Vec.new<u64>()
+    let changed_bases = Vec.new<Motion>()
+    let changed_defs = Vec.new<u64>()
+    let fresh = Vec.new<NewLump>()
+    for i in 0u64..w.live.len() {
+        let wk = w.live.at(i)
+        for gi in 0u64..wk.groups.len() {
+            if wk.groups[gi].solid { solid += 1u64 }
+        }
+    }
+    let def_cur = SortedCursor.new()
+    for i in 0u64..w.live.len() {
+        let id = w.live.ids()[i].clone()
+        if w.playbacks.contains(id) { continue }
+        // A hole can wake a piece only when there is room for its body.
+        // Keep the queue shared even if a whole level runs with zero slots.
+        // Earlier models can consume or free slots, so test the live count.
+        let room = if most > solid { most - solid } else { 0u64 }
+        let wk = w.live.at(i)
+        let active = wk.reshape || wk.groups.len() > 0u64 || (room > 0u64 && wk.holes.len() > 0u64)
+        let stale = wk.broken
+            && (wk.reshape || (WreckBodies.owner_of(bodies, id) is .None && WreckBodies.has_body(bodies, id)))
+        if !active && !stale { continue }
+        let .Some(di) = def_cur.seek(def_keys, id) else { continue }
+        let def = models.defs.val(di)
+        let .Some(base) = WreckStands.stand(stands, id) else { continue }
+        if !active {
+            // The physics world was replaced, but the model did not change.
+            if def.traits.collision {
+                changed.push(i)
+                changed_bases.push(base)
+                changed_defs.push(di)
+            }
+            continue
+        }
+        let now = w.live.edit(i)
+        wreck_wake(mut now[0u64], id, def, base, land, tick, mut w.log, room)
+        // The group owns a list of parts. Activation changes only the
+        // flags, and the surrounding transaction already holds a checkpoint.
+        for g in mut now[0u64].groups {
+            let dx = g.at.t[0u64] - g.pivot[0u64]
+            let dy = g.at.t[1u64] - g.pivot[1u64]
+            let dz = g.at.t[2u64] - g.pivot[2u64]
+            let is_out = std.f32.sqrt(dx * dx + dy * dy + dz * dz) >= def.table.pitch * 0.8f32
+            let clear = !g.free && g.age >= WRECK_CLEAR_TICKS && (!g.thrown || g.age >= WRECK_THROWN_TICKS || is_out)
+            let enters = false
+            let name = ""
+            if g.solid || solid < most {
+                name = g.body(id)
+                if WreckBodies.owner_of(bodies, name) is .None {
+                    if g.solid {
+                        // Another physics world took over.
+                        g.solid = false
+                        if solid > 0u64 { solid -= 1u64 }
+                    }
+                    if solid < most {
+                        g.solid = true
+                        solid += 1u64
+                        enters = true
+                    }
+                }
+                if clear && g.solid && !enters {
+                    WreckBodies.free_lump(mut bodies, name)?
+                }
+            }
+            if clear { g.free = true }
+            if enters {
+                fresh.push(NewLump {
+                    owner: id.clone(), id: move name, body: wreck_lump_body(def, g), at: base.after(g.at), speed: g.speed, spin: g.spin
+                })
+            }
+        }
+        // A piece that woke leaves a hole
+        let reshape = now[0u64].reshape
+        now[0u64].reshape = false
+        if (stale || (reshape && now[0u64].broken)) && def.traits.collision {
+            wreck_ensure_heap_solids(mut now[0u64], def)
+            changed.push(i)
+            changed_bases.push(base)
+            changed_defs.push(di)
+        }
+    }
+    WreckBodies.put_lumps(mut bodies, move fresh)?
+    if changed.is_empty() { return .Ok(()) }
+    let count = changed.len()
+    let remains = Vec.with_capacity<WreckRemains>(count)
+    for ci in 0u64..count {
+        remains.push(WreckRemains { id: w.live.ids()[changed[ci]].clone(), body: .None, at: changed_bases[ci] })
+    }
+    let live: view WreckLive = w.live
+    pe_codec.PreparePool.par_chunks_mut<WreckRemains>(mut remains.slice_mut(0u64, count), 1u64, |ci: u64, mut one: [WreckRemains]| {
+        one[0u64].body = wreck_solid_body(live.at(changed[ci]), models.defs.val(changed_defs[ci]))
+    })
+    WreckBodies.leave_all(mut bodies, move remains)
+}
+
+priv struct StrongExtHit {
+    pub id: str
+    pub impulse: f32
+    pub closing_speed: f32
+    pub point: [f32; 3]
+    pub into: [f32; 3]
+}
+
+priv fn external_impacts<B: WreckBodies, P: WreckStands, G: WreckLand>(
+    mut w: Wrecks, models: WreckModels, bodies: B, touches: [WreckTouch], stands: P, land: G, tick: u32, min_impact_floor: f32,
+) {
+    if models.defs.len() == 0u64 || touches.len() == 0u64 { return }
+    let strongest = pe_codec.SortedMap.new<StrongExtHit>()
+    for i in 0u64..touches.len() {
+        let e = touches[i]
+        let pairs = [(e.a.clone(), e.b.clone(), 1.0f32), (e.b.clone(), e.a.clone(), -1.0f32)]
+        for pi in 0u64..2u64 {
+            let id = pairs[pi].0.clone()
+            let on = pairs[pi].1.clone()
+            let side = pairs[pi].2
+            if on == GROUND_ID { continue }
+            let .Some(def) = models.defs.get_view(id) else { continue }
+            if !def.traits.impact_damage { continue }
+            if WreckBodies.owner_of(bodies, on) is .Some(owner) && owner == id { continue }
+            let imp = e.impulse
+            if imp <= min_impact_floor { continue }
+            let into = pe_math.Vec3.new(-e.normal[0u64] * side, -e.normal[1u64] * side, -e.normal[2u64] * side).normalize_or_zero().to_array()
+            let key = "$id\u{0000}$on"
+            let replace = match strongest.get_view(key) {
+                .Some(prev) => prev.impulse < imp
+                .None => true
+            }
+            if replace {
+                let _ = strongest.insert(move key, StrongExtHit {
+                    id: move id
+                    impulse: imp
+                    closing_speed: e.closing_speed
+                    point: e.point
+                    into
+                })
+            }
+        }
+    }
+    let skeys = strongest.keys_cloned()
+    for i in 0u64..skeys.len() {
+        let .Some(h) = strongest.get_view(skeys[i]) else { continue }
+        let .Some(def) = models.defs.get_view(h.id) else { continue }
+        let res = pe_math.f32_max(def.table.matter.resistance, 0.05f32)
+        let explicit = def.traits.impact_threshold is .Some(_) || def.traits.impact_scale is .Some(_)
+        if !explicit {
+            let min_speed = 2.0f32 * (0.4f32 + 0.6f32 * res)
+            if h.closing_speed < min_speed { continue }
+        }
+        let thr_raw = match def.traits.impact_threshold {
+            .Some(v) => v
+            .None => pe_math.f32_clamp(std.f32.sqrt(def.table.typical_mass) * 20.0f32 * res, 5.0f32, 2000.0f32)
+        }
+        let threshold = pe_math.f32_max(thr_raw, min_impact_floor)
+        if h.impulse <= threshold { continue }
+        let scale = match def.traits.impact_scale {
+            .Some(v) => v
+            .None => (0.0045f32 / res) * pe_math.f32_clamp(h.closing_speed / 10.0f32, 0.5f32, 4.0f32)
+        }
+        if scale <= 0.0f32 { continue }
+        let cap = if def.traits.impact_scale is .Some(_) {
+            def.traits.health
+        } else {
+            pe_math.f32_max(def.traits.health * 0.5f32, 1.0f32)
+        }
+        let damage = pe_math.f32_min((h.impulse - threshold) * scale, cap)
+        if damage <= 1.0e-4f32 { continue }
+        let radius = match def.traits.impact_radius {
+            .Some(v) => v
+            .None => pe_math.f32_clamp(def.table.pitch * 1.25f32, 0.35f32, 12.0f32)
+        }
+        let blow = Strike {
+            from: h.point
+            to: [
+                h.point[0u64] + h.into[0u64] * radius * 0.25f32,
+                h.point[1u64] + h.into[1u64] * radius * 0.25f32,
+                h.point[2u64] + h.into[2u64] * radius * 0.25f32,
+            ]
+            radius
+            damage
+            impulse: .Some(h.impulse)
+            cause: EV_HIT
+        }
+        let _ = w.strike(models, stands, land, tick, .Some(h.id.clone()), blow)
+    }
+}
+
+/// After the physics: what hit the models, how far their lumps came, what breaks up where it lands and
+/// what lies still. `water` knows how high the water stands at a place, if there is any.
+pub fn Wrecks.after_with_config<B: WreckBodies, P: WreckStands, G: WreckLand>(
+    mut w: Wrecks,
+    models: WreckModels,
+    mut bodies: B,
+    stands: P,
+    land: G,
+    now: u32,
+    dt: f32,
+    min_impact_floor: f32,
+    water: |pe_math.Vec3| -> Option<f32>,
+) -> Result<(), str> {
+    let tick = w.clock.effective(now)
+    if w.clock.held() { return .Ok(()) }
+    if w.clock.paused() {
+        w.tick_caches(models, stands, land, tick)
+        return .Ok(())
+    }
+    let touches = WreckBodies.touches(bodies, models)
+    external_impacts(mut w, models, bodies, touches.view_of(), stands, land, tick, min_impact_floor)
+    let removes_sleepers = w.removes_sleepers || models.removes_sleepers
+    let any_active = false
+    for i in 0u64..w.live.len() {
+        let wk = w.live.at(i)
+        if wk.moves() { any_active = true; break }
+        if removes_sleepers && wk.rest_age.len() > 0u64 {
+            if models.defs.get_view(w.live.ids()[i]) is .Some(d) && d.traits.remove_after_ticks > 0u32 {
+                any_active = true
+                break
+            }
+        }
+    }
+    if !any_active {
+        w.tick_caches(models, stands, land, tick)
+        return .Ok(())
+    }
+    let struck = collect_lump_hits(bodies, touches.view_of())
+    let trapped = wreck_trapped(bodies, touches.view_of())
+    let pull = WreckBodies.pull(bodies)
+    let gone = Vec.new<str>()
+    let def_keys = models.defs.keys_view()
+    let def_cur = SortedCursor.new()
+    for i in 0u64..w.live.len() {
+        let moves = w.live.at(i).moves()
+        if !moves && (!removes_sleepers || w.live.at(i).rest_age.len() == 0u64) { continue }
+        let id = w.live.ids()[i].clone()
+        let .Some(di) = def_cur.seek(def_keys, id) else { continue }
+        let def = models.defs.val(di)
+        let rem_ticks = def.traits.remove_after_ticks
+        let has_removal = rem_ticks > 0u32 && w.live.at(i).rest_age.len() > 0u64
+        if !moves && !has_removal { continue }
+        let .Some(base) = WreckStands.stand(stands, id) else { continue }
+        let now = w.live.edit(i)
+        let home = base.undo()
+        if has_removal {
+            let expired = Vec.new<u32>()
+            for ri in 0u64..now[0u64].rest_age.len() {
+                let p = now[0u64].rest_age[ri].part
+                if now[0u64].place[p.to_u64()] is .Rests {
+                    let next_age = now[0u64].rest_age[ri].value.saturating_add(1u32)
+                    now[0u64].rest_age[ri] = PartU32Entry { part: p, value: next_age }
+                    if next_age >= rem_ticks { expired.push(p) }
+                }
+            }
+            if expired.len() > 0u64 {
+                for ei in 0u64..expired.len() {
+                    let p = expired[ei]
+                    u32_map_remove(mut now[0u64].rest_age, p)
+                    if motion_map_get(now[0u64].lies.view_of(), p) is .Some(at) {
+                        wreck_crumble(mut now[0u64], id, def, base, land, tick, mut w.log, p.to_u64(), at, 0.0f32)
+                    }
+                }
+                now[0u64].change()
+            }
+        }
+        for hi in 0u64..now[0u64].heaps.len() {
+            let h = now[0u64].heaps[hi]
+            h.showed = h.shows
+            h.shows = h.shows + pe_math.f32_clamp(h.holds - h.shows, 0.0f32, 0.025f32)
+            now[0u64].heaps[hi] = h
+        }
+        for pi in 0u64..now[0u64].place.len() {
+            match now[0u64].place[pi] {
+                .Crumbles { left } => {
+                    if left == 0u32 {
+                        now[0u64].place[pi] = .Gone
+                        if now[0u64].rest_age.len() > 0u64 {
+                            u32_map_remove(mut now[0u64].rest_age, pi.to_u32())
+                        }
+                        motion_map_remove(mut now[0u64].lies, pi.to_u32())
+                    } else {
+                        now[0u64].place[pi] = .Crumbles { left: left - 1u32 }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let gcap = now[0u64].groups.len()
+        let old_groups = std.mem.replace(mut now[0u64].groups, Vec.with_capacity<LumpGroup>(gcap))
+        for g_in in move old_groups {
+            let g = move g_in
+            g.was = g.at
+            g.age += 1u32
+            let before = g.speed
+            let name_opt: Option<str> = if g.solid { .Some(g.body(id)) } else { .None }
+            let hit_opt: Option<LumpHit> = .None
+            let asleep = false
+            let posed = false
+            if name_opt is .Some(bname) {
+                if WreckBodies.pose_of(bodies, bname) is .Some(pose) {
+                    posed = true
+                    g.at = home.after(Motion { t: pose.translation, q: pose.rotation })
+                    g.speed = pose.velocity
+                    g.spin = pose.angular_velocity
+                    asleep = pose.sleeping
+                    if g.thrown && g.age <= WRECK_THROWN_TICKS + 1u32 && g.parts.len() == 1u64 && trapped.get_view(bname) is .Some(ti) {
+                        let e = touches[ti]
+                        let part = g.parts[0u64].to_u64()
+                        let mass = pe_math.f32_clamp(def.table.mass[part], 0.1f32, 1.0e6f32)
+                        let h = def.table.parts[part].half
+                        let depth = pe_math.f32_min(h[0u64], pe_math.f32_min(h[1u64], h[2u64]))
+                        if e.penetration >= depth && e.impulse >= mass * wreck_crush_speed(def.table, part) {
+                            wreck_crumble(mut now[0u64], id, def, base, land, tick, mut w.log, part, g.motion(g.at), e.closing_speed)
+                            str_set_insert(mut gone, bname)
+                            continue
+                        }
+                    }
+                    if struck.get_view(bname) is .Some(sh) {
+                        let on_c: Option<str> = match sh.on {
+                            .Some(s) => .Some(s.clone())
+                            .None => .None
+                        }
+                        hit_opt = .Some(LumpHit { speed: sh.speed, normal: sh.normal, point: sh.point, on: move on_c })
+                    }
+                }
+            }
+            if !posed {
+                let speed = [before[0u64] + pull[0u64] * dt, before[1u64] + pull[1u64] * dt, before[2u64] + pull[2u64] * dt]
+                let world = base.after(g.at)
+                let half = pe_math.Vec3.from_array(g.spin).scale(dt).scale(0.5f32)
+                let q = world.turn()
+                let more = pe_math.DQuat.from_xyzw(half.x.to_f64(), half.y.to_f64(), half.z.to_f64(), 0.0f64).mul_quat(q)
+                let turned = pe_math.DQuat.from_xyzw(q.x + more.x, q.y + more.y, q.z + more.z, q.w + more.w)
+                let p = [world.t[0u64] + speed[0u64] * dt, world.t[1u64] + speed[1u64] * dt, world.t[2u64] + speed[2u64] * dt]
+                let m = g.motion(g.at)
+                let low = 3.4028234e38f32
+                for pi in 0u64..g.parts.len() {
+                    let pt = def.table.parts[g.parts[pi].to_u64()]
+                    let wy = base.at(m.at(pt.center))[1u64] - pe_math.f32_min(pt.half[0u64], pe_math.f32_min(pt.half[1u64], pt.half[2u64]))
+                    if wy < low { low = wy }
+                }
+                let floor = pe_math.f32_max(WreckLand.height_at(land, p[0u64], p[2u64]), base.t[1u64] + def.table.floor)
+                g.speed = speed
+                if low <= floor && speed[1u64] < 0.0f32 {
+                    p[1u64] = p[1u64] + pe_math.f32_min(floor - low, 1.0f32)
+                    hit_opt = .Some(LumpHit { speed: -speed[1u64], normal: [0.0f32, 1.0f32, 0.0f32], point: [p[0u64], floor, p[2u64]], on: .None })
+                    g.speed = [0.0f32, 0.0f32, 0.0f32]
+                    g.spin = [0.0f32, 0.0f32, 0.0f32]
+                    asleep = true
+                }
+                g.at = home.after(Motion.new(pe_math.Vec3.from_array(p).as_dvec3(), turned))
+            }
+            let wp = base.at(g.at.t)
+            if water(pe_math.Vec3.from_array(wp)) is .Some(level) {
+                if wp[1u64] <= level && !g.submerged {
+                    g.submerged = true
+                    let vol: f32 = 0.0f32
+                    for pi in 0u64..g.parts.len() { vol += def.table.parts[g.parts[pi].to_u64()].volume }
+                    let spd = pe_math.Vec3.from_array(g.speed).length()
+                    let rep: Option<u64> = if g.parts.len() > 0u64 { .Some(g.parts[0u64].to_u64()) } else { .None }
+                    let at_water = base.back([wp[0u64], level, wp[2u64]])
+                    scene_tell_part(
+                        id, def, base, land, tick, mut w.log,
+                        .Land, at_water, def.table.pitch, vol, spd, now[0u64].cause, rep,
+                        [0.0f32, 1.0f32, 0.0f32], true, .Some(level),
+                    )
+                } else if wp[1u64] > level + 0.25f32 {
+                    g.submerged = false
+                }
+            }
+            let before_len = pe_math.Vec3.from_array(before).length()
+            let is_hard = match hit_opt {
+                .Some(h) => h.speed >= WRECK_CRACKS_SPEED && (g.parts.len() > 1u64 || h.speed >= WRECK_CRUSHES_SPEED * 0.75f32) && before_len > WRECK_CRACKS_SPEED * 0.7f32
+                .None => false
+            }
+            if is_hard {
+                if hit_opt is .Some(h) {
+                    if h.on is .Some(on_id) && on_id == id {
+                        let mass: f32 = 0.0f32
+                        for pi in 0u64..g.parts.len() { mass += def.table.mass[g.parts[pi].to_u64()] }
+                        wreck_bear(mut now[0u64], id, def, base, land, tick, mut w.log, base.back(h.point), mass, h.speed)
+                    }
+                    // It keeps its name only when it stays one lump, and then gets its body back.
+                    let first = now[0u64].groups.len()
+                    let previous = g.id
+                    g.solid = false
+                    wreck_land(mut now[0u64], id, def, base, land, tick, mut w.log, move g, h.normal, h.point, h.speed, before)
+                    let kept = false
+                    for k in first..now[0u64].groups.len() {
+                        if now[0u64].groups[k].id == previous {
+                            now[0u64].groups[k].solid = true
+                            kept = true
+                            break
+                        }
+                    }
+                    if !kept {
+                        if name_opt is .Some(bname) { str_set_insert(mut gone, bname) }
+                    }
+                }
+                continue
+            }
+            let reach = WRECK_STILL_DIST * (1.0f32 + g.age.to_f32() / 300.0f32)
+            let dx = g.at.t[0u64] - g.mark.t[0u64]
+            let dy = g.at.t[1u64] - g.mark.t[1u64]
+            let dz = g.at.t[2u64] - g.mark.t[2u64]
+            let went = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            if went > reach || g.at.angle_between(g.mark) > reach {
+                g.mark = g.at
+                g.quiet = 0u32
+            }
+            g.quiet += 1u32
+            let far_away = std.f32.abs(g.at.t[0u64]) > 5000.0f32 || std.f32.abs(g.at.t[1u64]) > 5000.0f32 || std.f32.abs(g.at.t[2u64]) > 5000.0f32
+            if asleep || g.quiet >= WRECK_CALM_TICKS || g.age > WRECK_LONGEST_TICKS || far_away {
+                if name_opt is .Some(bname) { str_set_insert(mut gone, bname) }
+                wreck_rest(mut now[0u64], id, def, base, land, tick, mut w.log, g)
+                continue
+            }
+            now[0u64].groups.push(move g)
+        }
+        // What only waits to be taken away counts for the state as on `main`, but looks the same.
+        if moves {
+            now[0u64].change()
+        } else {
+            now[0u64].version = now[0u64].version.wrapping_add(1u32)
+            now[0u64].refresh_changing()
+        }
+    }
+    WreckBodies.take_lumps(mut bodies, gone.view_of())?
+    w.tick_caches(models, stands, land, tick)
+    .Ok(())
+}
+
+pub fn Wrecks.submit_field<B: WreckBodies, P: WreckStands, G: WreckLand>(
+    mut w: Wrecks,
+    models: WreckModels,
+    mut bodies: B,
+    stands: P,
+    land: G,
+    tick: u32,
+    move target: Option<str>,
+    field_in: WreckField,
+) -> Result<(u32, u32), str> {
+    let duration = if field_in.duration == 0u32 { 1u32 } else { field_in.duration }
+    if field_in.delay == 0u32 && duration == 1u32 {
+        let affected = w.apply_field_now(models, mut bodies, stands, land, tick, move target, field_in)?
+        return .Ok((affected, tick))
+    }
+    if w.fields.len() >= MAX_WRECK_FIELDS {
+        return .Err("too many concurrent scheduled breakable fields")
+    }
+    let nf = w.next_field.saturating_add(1u32)
+    w.next_field = if nf == 0u32 { 1u32 } else { nf }
+    let id = w.next_field
+    let start = tick.saturating_add(field_in.delay)
+    let end = start.saturating_add(duration - 1u32)
+    let stored = field_in
+    stored.duration = duration
+    w.fields.push(ScheduledWreckField { id, target: move target, start, end, field: stored })
+    .Ok((id, start))
+}
+
+pub fn Wrecks.cancel_field(mut w: Wrecks, id: u32) -> bool {
+    let before = w.fields.len()
+    let kept = Vec.with_capacity<ScheduledWreckField>(before)
+    for i in 0u64..before {
+        if w.fields[i].id != id { kept.push(w.fields[i].clone()) }
+    }
+    w.fields = move kept
+    w.fields.len() != before
+}
+
+/// The direction from the point of a field to `wp`.
+priv fn field_away(field: WreckField, wp: [f32; 3]) -> pe_math.Vec3 {
+    unit_or_up(pe_math.Vec3.from_array(wp).sub(pe_math.Vec3.from_array(field.point)))
+}
+
+/// Where a field pushes at `wp`. The length is made 1 once more even where it already is, since the
+/// Rust engine does so and the last bit depends on it.
+priv fn field_direction(field: WreckField, wp: [f32; 3]) -> pe_math.Vec3 {
+    let way = match field.direction {
+        .Some(d) => pe_math.Vec3.from_array(d)
+        .None => field_away(field, wp)
+    }
+    unit_or_up(way)
+}
+
+/// How much of a strain field falls on each piece.
+priv struct WreckStrain {
+    weights: Vec<f32>
+    standing: f32
+    all: f32
+    any: bool
+}
+
+priv fn wreck_strain(wk: Wreck, t: WreckTable, base: Motion, field: WreckField) -> WreckStrain {
+    let n = t.parts.len()
+    let out = WreckStrain { weights: Vec.with_capacity<f32>(n), standing: 0.0f32, all: 0.0f32, any: false }
+    for i in 0u64..n {
+        let p = t.parts[i]
+        let wp_opt: Option<[f32; 3]> = match wk.place[i] {
+            .Stands => if !p.low { .Some(base.at(p.center)) } else { .None }
+            .Rests => {
+                let m = motion_map_get(wk.lies.view_of(), i.to_u32()) ?? Motion.still()
+                .Some(base.at(m.at(p.center)))
+            }
+            _ => .None
+        }
+        let wt = match wp_opt {
+            .Some(wp) => if wk.worn[i] < 1.0f32 { wreck_field_weight(field, wp) } else { 0.0f32 }
+            .None => 0.0f32
+        }
+        out.weights.push(wt)
+        if wt > 0.0f32 {
+            out.any = true
+            out.all += wt
+            if wk.stands(i) { out.standing += wt }
+        }
+    }
+    out
+}
+
+/// The pieces, standing or lying, that a field reaches, and how far each has moved.
+priv fn wreck_in_field(wk: Wreck, t: WreckTable, base: Motion, field: WreckField) -> Vec<(u64, Motion)> {
+    let out = Vec.new<(u64, Motion)>()
+    for i in 0u64..t.parts.len() {
+        if t.parts[i].low { continue }
+        let at_opt: Option<Motion> = match wk.place[i] {
+            .Stands => .Some(Motion.still())
+            .Rests => .Some(motion_map_get(wk.lies.view_of(), i.to_u32()) ?? Motion.still())
+            _ => .None
+        }
+        let .Some(at) = at_opt else { continue }
+        if wreck_field_weight(field, base.at(at.at(t.parts[i].center))) > 0.0f32 { out.push((i, at)) }
+    }
+    out
+}

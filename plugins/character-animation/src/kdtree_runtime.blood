@@ -1,0 +1,352 @@
+/// Builds the pose search trees of libraries and banks, and keeps them in step.
+namespace pe_animation
+
+// ============================================================================
+// 1. PCA KD-Tree Mode Predicate & Feature Extraction / Index Building
+// ============================================================================
+
+/// Returns true when the PCA + Balanced KD-Tree fast path should run for a motion database.
+/// Legacy `<= 2,048`-frame libraries in `Auto` mode remain on the exact linear Rust-parity path.
+@deterministic
+@inline
+pub fn should_use_kdtree(mode: PoseSearchMode, total_frames: u64) -> bool {
+    match mode {
+        .Linear => false
+        .KdTree => total_frames > 0u64
+        .Auto => total_frames > POSE_SEARCH_LINEAR_THRESHOLD
+    }
+}
+
+@deterministic
+pub fn library_total_frames(lib: LibraryComponent) -> u64 {
+    let n_pages = lib.count.to_u64()
+    let total = 0u64
+    let lim = if n_pages < lib.format.len() { n_pages } else { lib.format.len() }
+    for j in 0u64..lim {
+        let cnt = lib.format[j][0u64]
+        if cnt > 0.0f32 { total += cnt.to_u64() }
+    }
+    total
+}
+
+@deterministic
+@overflow(wrap)
+priv fn mix_u64_fp(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x * 0x100000001b3u64
+}
+
+/// Fast deterministic fingerprint over a `Library` + its referenced `MotionPage`s so `writeComponent`
+/// edits invalidate and rebuild the cached `std.Cow<LibraryKdIndex>` cleanly without per-tick cost.
+@deterministic
+@overflow(wrap)
+pub fn library_fingerprint(
+    lib: LibraryComponent,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    h = mix_u64_fp(h, lib.count.to_u64())
+    h = mix_u64_fp(h, lib.points.to_u64())
+    h = mix_u64_fp(h, lib.fallback.to_u64())
+    for k in 0u64..4u64 {
+        h = mix_u64_fp(h, std.f32.to_bits(canon_f32(lib.normalization[k])).to_u64())
+    }
+    let n_pages = lib.count.to_u64()
+    let lim = if n_pages < lib.pages.len() { n_pages } else { lib.pages.len() }
+    for j in 0u64..lim {
+        if j < lib.format.len() {
+            h = mix_u64_fp(h, std.f32.to_bits(canon_f32(lib.format[j][0u64])).to_u64())
+            h = mix_u64_fp(h, std.f32.to_bits(canon_f32(lib.format[j][1u64])).to_u64())
+        }
+        if j < lib.tags.len() {
+            h = mix_u64_fp(h, std.f32.to_bits(canon_f32(lib.tags[j][0u64])).to_u64())
+            h = mix_u64_fp(h, std.f32.to_bits(canon_f32(lib.tags[j][3u64])).to_u64())
+        }
+        if lib.pages[j] is .Some(pid) && !pid.is_empty() {
+            h = mix_u64_fp(h, fnv1a_32(pid).to_u64())
+            if pages.get_view(pid) is .Some(page) {
+                let slen = page.samples.len()
+                h = mix_u64_fp(h, slen)
+                if slen > 0u64 {
+                    h = mix_u64_fp(h, std.f32.to_bits(canon_f32(page.samples[0u64][0u64])).to_u64())
+                    h = mix_u64_fp(h, std.f32.to_bits(canon_f32(page.samples[slen - 1u64][0u64])).to_u64())
+                }
+            }
+        }
+    }
+    h
+}
+
+@deterministic
+priv fn ue6_matcher_vel(s_tail: [[f32; 4]], i: u64, vel_base: u64) -> [f32; 3] {
+    let k = (i % 2u64) * 2u64
+    let r_idx = vel_base + i / 2u64
+    let vrow = if r_idx < s_tail.len() { s_tail[r_idx] } else { ZERO_V4 }
+    let vy = if i < s_tail.len() { s_tail[i][3u64] } else { 0.0f32 }
+    [vrow[k], vy, vrow[k + 1u64]]
+}
+
+/// Packs one `MotionPage` sample slice (`stride` vec4s) into the canonical 24D `PoseKdTree` feature vector.
+@deterministic
+pub fn pack_library_sample_24d(s: [[f32; 4]], points: u64) -> [f32; 24] {
+    if s.len() < 4u64 { return [0.0f32; 24] }
+    let vel_base = vel_block_offset(points)
+    let dir = normalized2([s[1u64][2u64], s[1u64][3u64]], [0.0f32, 1.0f32])
+    let s_tail = s[4u64..s.len()]
+    let lf_pos = if points >= 1u64 && s.len() > 4u64 { xyz(s[4u64]) } else { ZERO_V3 }
+    let rf_pos = if points >= 2u64 && s.len() > 5u64 { xyz(s[5u64]) } else { ZERO_V3 }
+    let lf_v3 = if points >= 1u64 { ue6_matcher_vel(s_tail, 0u64, vel_base) } else { ZERO_V3 }
+    let rf_v3 = if points >= 2u64 { ue6_matcher_vel(s_tail, 1u64, vel_base) } else { ZERO_V3 }
+    pack_pose_feature(PoseSampleInput {
+        traj_pos_20: [s[2u64][0u64], s[2u64][1u64]]
+        traj_dir_20: dir
+        traj_pos_40: [s[2u64][2u64], s[2u64][3u64]]
+        traj_dir_40: dir
+        traj_pos_60: [s[3u64][0u64], s[3u64][1u64]]
+        traj_dir_60: dir
+        left_foot_pos: lf_pos
+        right_foot_pos: rf_pos
+        left_foot_vel: [lf_v3[0u64], lf_v3[2u64]]
+        right_foot_vel: [rf_v3[0u64], rf_v3[2u64]]
+        hip_vel: [s[1u64][0u64], s[1u64][1u64]]
+    })
+}
+
+/// Packs a `Mover` intent request + optional landmark history into the canonical 24D query vector.
+@deterministic
+pub fn pack_mover_query_24d(
+    req: [[f32; 4]; 6],
+    points: u64,
+    has_history: bool,
+    history: [[f32; 4]],
+) -> [f32; 24] {
+    let dir = normalized2([req[0u64][2u64], req[0u64][3u64]], [0.0f32, 1.0f32])
+    let vel_base = vel_block_offset(points)
+    let lf_pos = if has_history && points >= 1u64 && history.len() >= 1u64 { xyz(history[0u64]) } else { ZERO_V3 }
+    let rf_pos = if has_history && points >= 2u64 && history.len() >= 2u64 { xyz(history[1u64]) } else { ZERO_V3 }
+    let lf_v3 = if has_history && points >= 1u64 { ue6_matcher_vel(history, 0u64, vel_base) } else { ZERO_V3 }
+    let rf_v3 = if has_history && points >= 2u64 { ue6_matcher_vel(history, 1u64, vel_base) } else { ZERO_V3 }
+    pack_pose_feature(PoseSampleInput {
+        traj_pos_20: [req[1u64][0u64], req[1u64][1u64]]
+        traj_dir_20: dir
+        traj_pos_40: [req[1u64][2u64], req[1u64][3u64]]
+        traj_dir_40: dir
+        traj_pos_60: [req[2u64][0u64], req[2u64][1u64]]
+        traj_dir_60: dir
+        left_foot_pos: lf_pos
+        right_foot_pos: rf_pos
+        left_foot_vel: [lf_v3[0u64], lf_v3[2u64]]
+        right_foot_vel: [rf_v3[0u64], rf_v3[2u64]]
+        hip_vel: [req[0u64][0u64], req[0u64][1u64]]
+    })
+}
+
+/// Builds a `LibraryKdIndex` (24D -> 8D PCA + balanced KD-Tree) for a paged `Library` + `MotionPage`s.
+@deterministic
+pub fn build_library_kd_index(
+    lib: LibraryComponent,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+) -> LibraryKdIndex {
+    let n_pages = lib.count.to_u64()
+    let points = lib.points.to_u64()
+    let stride = sample_stride(points)
+    let est_frames = library_total_frames(lib)
+    let builder = PoseDatabaseBuilder.with_capacity(est_frames, default_pose_feature_weights())
+    let refs = Vec.with_capacity<KdFrameRef>(est_frames)
+
+    let lim = if n_pages < lib.pages.len() { n_pages } else { lib.pages.len() }
+    for j in 0u64..lim {
+        if j >= lib.format.len() || j >= lib.tags.len() { break }
+        let fmt = lib.format[j]
+        let tag = lib.tags[j]
+        let local_n = fmt[0u64].to_u64()
+        let base_idx = fmt[1u64].to_u64()
+        let clip_id = tag[0u64].to_u32()
+        let style_id = tag[1u64].to_u32()
+        let action_id = tag[2u64].to_u32()
+        let .Some(pid) = lib.pages[j] else { continue }
+        if pid.is_empty() { continue }
+        let .Some(page) = pages.get_view(pid) else { continue }
+        for local in 0u64..local_n {
+            let start = local * stride
+            if start + stride > page.samples.len() { break }
+            let s = page.samples.view_of()[start..start + stride]
+            let mask = s[0u64][2u64].to_u32()
+            let seg = s[3u64][2u64].to_u32()
+            let global_idx = (base_idx + local).to_u32()
+            let feat = pack_library_sample_24d(s, points)
+            builder.add_frame(clip_id, global_idx, mask, feat)
+            refs.push(KdFrameRef {
+                page_idx: j.to_u32()
+                local_idx: local.to_u32()
+                global_idx
+                clip_id
+                style_id
+                action_id
+                mask
+                segment: seg
+            })
+        }
+    }
+
+    let fp = library_fingerprint(lib, pages)
+    let count = refs.len()
+    let tree = PoseKdTree.build(builder)
+    LibraryKdIndex {
+        is_derived: true
+        source_fingerprint: fp
+        total_frames: count
+        tree: move tree
+        frame_refs: move refs
+    }
+}
+
+/// Packs one legacy `MotionBank` sample (8 vec4s) into the canonical 24D `PoseKdTree` feature vector.
+@deterministic
+pub fn pack_bank_sample_24d(s: [[f32; 4]; 8]) -> [f32; 24] {
+    let dir = normalized2([s[2u64][2u64], s[2u64][3u64]], [0.0f32, 1.0f32])
+    let ref_speed = s[4u64][3u64]
+    pack_pose_feature(PoseSampleInput {
+        traj_pos_20: [s[1u64][0u64], s[1u64][1u64]]
+        traj_dir_20: dir
+        traj_pos_40: [s[1u64][2u64], s[1u64][3u64]]
+        traj_dir_40: dir
+        traj_pos_60: [s[2u64][0u64], s[2u64][1u64]]
+        traj_dir_60: dir
+        left_foot_pos: xyz(s[3u64])
+        right_foot_pos: xyz(s[4u64])
+        left_foot_vel: [s[5u64][0u64], s[5u64][1u64]]
+        right_foot_vel: [s[5u64][2u64], s[5u64][3u64]]
+        hip_vel: [dir[0u64] * ref_speed, dir[1u64] * ref_speed]
+    })
+}
+
+@deterministic
+@overflow(wrap)
+pub fn bank_fingerprint(bank: MotionBankComponent) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    h = mix_u64_fp(h, bank.count.to_u64())
+    h = mix_u64_fp(h, bank.first.len())
+    h = mix_u64_fp(h, bank.middle.len())
+    h = mix_u64_fp(h, bank.last.len())
+    if !bank.first.is_empty() {
+        h = mix_u64_fp(h, std.f32.to_bits(canon_f32(bank.first[0u64][0u64])).to_u64())
+        h = mix_u64_fp(h, std.f32.to_bits(canon_f32(bank.first[bank.first.len() - 1u64][0u64])).to_u64())
+    }
+    h
+}
+
+@deterministic
+pub fn build_bank_kd_index(bank: MotionBankComponent) -> Option<LibraryKdIndex> {
+    let .Some(samples) = extract_bank(bank) else { return .None }
+    let n = samples.len()
+    let builder = PoseDatabaseBuilder.with_capacity(n, default_pose_feature_weights())
+    let refs = Vec.with_capacity<KdFrameRef>(n)
+    for i in 0u64..n {
+        let s = samples[i]
+        let clip_id = s[0u64][0u64].to_u32() + 1u32
+        let mask = s[0u64][3u64].to_u32()
+        builder.add_frame(clip_id, i.to_u32(), mask, pack_bank_sample_24d(s))
+        refs.push(KdFrameRef {
+            page_idx: 0u32
+            local_idx: i.to_u32()
+            global_idx: i.to_u32()
+            clip_id
+            style_id: 0u32
+            action_id: 0u32
+            mask
+            segment: 0u32
+        })
+    }
+    let fp = bank_fingerprint(bank)
+    let tree = PoseKdTree.build(builder)
+    .Some(LibraryKdIndex {
+        is_derived: true
+        source_fingerprint: fp
+        total_frames: n
+        tree: move tree
+        frame_refs: move refs
+    })
+}
+
+/// CoW-clean lazy sync for derived `Library` KD-Tree indices.
+/// Does ZERO writes and ZERO allocations on steady-state ticks (or when linear mode is active).
+@deterministic
+pub fn sync_library_kd_trees(
+    mode: PoseSearchMode,
+    libraries: pe_codec.SortedMap<LibraryComponent>,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+    mut kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+) {
+    if libraries.is_empty() { return }
+    for i in 0u64..libraries.len() {
+        let .Some(lib_id_v) = libraries.key_at(i) else { continue }
+        let lib = libraries.val(i)
+        let total = library_total_frames(lib)
+        if !should_use_kdtree(mode, total) { continue }
+        let fp = library_fingerprint(lib, pages)
+        let up_to_date = match kd_trees.get_view(lib_id_v) {
+            .Some(cow) => cow.view().is_derived && cow.view().source_fingerprint == fp && cow.view().total_frames == total
+            .None => false
+        }
+        if up_to_date { continue }
+        let idx_built = build_library_kd_index(lib, pages)
+        let _ = kd_trees.insert(lib_id_v.to_owned(), std.Cow.new(move idx_built))
+    }
+}
+
+/// CoW-clean lazy sync for derived `MotionBank` KD-Tree indices (keyed as `"@bank:<id>"`).
+@deterministic
+pub fn sync_bank_kd_trees(
+    mode: PoseSearchMode,
+    banks: pe_codec.SortedMap<MotionBankComponent>,
+    mut kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+) {
+    if banks.is_empty() { return }
+    for i in 0u64..banks.len() {
+        let .Some(bank_id_v) = banks.key_at(i) else { continue }
+        let bank = banks.val(i)
+        let total = bank.count.to_u64()
+        if !should_use_kdtree(mode, total) { continue }
+        let key = "@bank:${bank_id_v}"
+        let fp = bank_fingerprint(bank)
+        let up_to_date = match kd_trees.get_view(key) {
+            .Some(cow) => cow.view().is_derived && cow.view().source_fingerprint == fp && cow.view().total_frames == total
+            .None => false
+        }
+        if up_to_date { continue }
+        if build_bank_kd_index(bank) is .Some(idx_built) {
+            let _ = kd_trees.insert(move key, std.Cow.new(move idx_built))
+        }
+    }
+}
+
+/// Wraps a standalone `PoseKdTree` (e.g. a 100k-frame locomotion database) into a `LibraryKdIndex`.
+pub fn make_standalone_kd_index(move tree: PoseKdTree) -> LibraryKdIndex {
+    let total = tree.frame_count
+    LibraryKdIndex {
+        is_derived: false
+        source_fingerprint: 0u64
+        total_frames: total
+        tree: move tree
+        frame_refs: Vec.new<KdFrameRef>()
+    }
+}
+
+/// Look up the `PoseSearchConfig` for a given library/database ID (falling back to fast PCA default).
+@deterministic
+pub fn resolve_kd_search_config(
+    kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
+    db_id: str,
+) -> PoseSearchConfig {
+    if kd_configs.get_view(db_id) is .Some(cfg) {
+        return PoseSearchConfig {
+            same_clip_bonus: cfg.same_clip_bonus
+            exact_full_dim: cfg.exact_full_dim
+            min_blend_jump_frames: cfg.min_blend_jump_frames
+            blend_duration: cfg.blend_duration
+            max_leaves: cfg.max_leaves
+        }
+    }
+    PoseSearchConfig.fast_pca(0.15f32)
+}

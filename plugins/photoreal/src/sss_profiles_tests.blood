@@ -1,0 +1,74 @@
+/// Tests of `sss_profiles.blood`.
+namespace pe_photoreal
+
+// ---------------------------------------------------------------------------
+// 6. Pure Deterministic Unit Tests (Burley Exactness, LUT Energy, Presets)
+// ---------------------------------------------------------------------------
+
+test "Christensen-Burley 2015 radial diffusion profile normalization & exactness" {
+    // Verify 2*pi*r*R(r) integrates to 1.0 over r in [0, 30*d] and matches analytical CDF
+    let d = 2.4f32
+    let r_max = 30.0f32 * d
+    let n = 4096u32
+    let dr = r_max / n.to_f32()
+    let area = 0.0f32
+    for i in 0u32..n {
+        let r = (i.to_f32() + 0.5f32) * dr
+        let pdf = 2.0f32 * SSS_PI * r * burley_diffusion_r(r, d)
+        area += pdf * dr
+    }
+    assert std.f32.abs(area - 1.0f32) < 1.0e-3f32
+    assert std.f32.abs(burley_radial_cdf(0.0f32, d)) < 1.0e-6f32
+    assert burley_radial_cdf(5.0f32 * d, d) > 0.85f32 && burley_radial_cdf(5.0f32 * d, d) < 0.90f32
+}
+
+test "SssProfileCatalog presets, 32-slot capacity & energy-conserving 256x32 RGBA16F LUT" {
+    let cat = SssProfileCatalog.with_builtin_presets()
+    assert cat.count() == 8u32
+    assert SssProfilePreset.HumanSkinCaucasian.mask_id() == 1u32
+    assert SssProfilePreset.Marble.mask_id() == 4u32
+    assert SssProfilePreset.Jade.mask_id() == 5u32
+
+    // Fill up to 32 simultaneous profiles
+    let custom = SssProfileDesc {
+        mean_free_path_mm: [4.2f32, 2.1f32, 1.1f32]
+        scatter_color: [0.92f32, 0.80f32, 0.72f32]
+        dual_lobe_weight: 0.2f32
+        boundary_bleed: 0.15f32
+    }
+    for _ in 0u32..24u32 {
+        assert cat.register(custom) is .Some(_)
+    }
+    assert cat.count() == 32u32
+    assert cat.register(custom) is .None
+
+    // Verify tap weights sum strictly to 1.0 per RGB channel and distinct RGB spread across presets
+    let (_, w_skin, _, _) = sss_integrate_profile_taps(SssProfileDesc.from_preset(.HumanSkinCaucasian))
+    let (_, w_jade, _, _) = sss_integrate_profile_taps(SssProfileDesc.from_preset(.Jade))
+    let (_, w_marble, _, _) = sss_integrate_profile_taps(SssProfileDesc.from_preset(.Marble))
+    for c in 0u64..3u64 {
+        let ss = 0.0f32; let sj = 0.0f32; let sm = 0.0f32
+        for t in 0u64..13u64 {
+            ss += w_skin[t][c]
+            sj += w_jade[t][c]
+            sm += w_marble[t][c]
+        }
+        assert std.f32.abs(ss - 1.0f32) < 1.0e-5f32
+        assert std.f32.abs(sj - 1.0f32) < 1.0e-5f32
+        assert std.f32.abs(sm - 1.0f32) < 1.0e-5f32
+    }
+    // Skin scatters red wider than blue -> outer red tap weight > outer blue tap weight
+    assert w_skin[10u64][0u64] > w_skin[10u64][2u64] * 3.0f32
+    // Jade scatters green wider than red -> outer green tap weight > outer red tap weight
+    assert w_jade[10u64][1u64] > w_jade[10u64][0u64] * 3.0f32
+    // Marble scatters blue much wider than skin
+    assert w_marble[10u64][2u64] > w_skin[10u64][2u64] * 2.0f32
+
+    let lut = cat.bake_lut_rgba16f()
+    assert lut.len() == (SSS_LUT_WIDTH * SSS_LUT_HEIGHT * 8u32).to_u64()
+
+    // Octahedral normal roundtrip precision
+    let n = pe_math.Vec3.new(0.35f32, -0.52f32, 0.778f32).normalize()
+    let dec = sss_oct_decode(sss_oct_encode(n))
+    assert n.sub(dec).length() < 1.0e-5f32
+}

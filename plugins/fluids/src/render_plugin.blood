@@ -1,0 +1,612 @@
+/// `FluidsRenderPlugin` and the passes of a frame.
+namespace pe_fluids
+
+priv fn upload_uniforms(
+    mut device: pe_gpu_abi.GpuDevice,
+    uniform: pe_gpu_abi.Buffer,
+    ids: [u32; 4],
+    sun: [f32; 4],
+    extra: [u32; 4],
+) fails { pe_plugin.PluginError } {
+    let params_table: [[u32; 4]; 4] = [
+        [0u32, 0u32, 0u32, 0u32],
+        [1u32, 0u32, 0u32, 0u32],
+        [0u32, 3u32, 0u32, 0u32],
+        [1u32, 1u32, 0u32, 0u32],
+    ]
+    let total = UNIFORM_STRIDE * UNIFORM_SLOTS
+    let staging = Vec.filled<u8>(total, 0u8)
+    for i in 0u64..UNIFORM_SLOTS {
+        let u = FluidsUniformGpu {
+            ids: std.simd.u32x4.from_array(ids)
+            sun: std.simd.f32x4.from_array(sun)
+            params: std.simd.u32x4.from_array(params_table[i])
+            extra: std.simd.u32x4.from_array(extra)
+        }
+        let bytes = std.pod.to_bytes<FluidsUniformGpu>(u)
+        let off = i * UNIFORM_STRIDE
+        let _ = std.slice.copy_bytes(mut staging.items.slice_mut(off, off + bytes.len()), bytes.view_of())
+    }
+    device.queue_write_buffer(uniform, 0u32, staging.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+priv fn pack_f32_slice_bytes(xs: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(xs.len() * 4u64)
+    for i in 0u64..xs.len() { out.push_u32_le(std.f32.to_bits(xs[i])) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `.PreCompute` (5 coarse + 39 detail compute dispatches at `@group(0)`) or
+/// `.Translucent` (coarse + detail passes with core `@group(0)` frame bind group when supplied
+/// and fluids `@group(1)` bind groups, matching `render.rs::encode` 1:1).
+priv fn FluidsRenderInst.copy_scene(inst: FluidsRenderInst, mut enc: pe_gpu_abi.CommandEncoder, source: Option<u32>, ctx: pe_plugin.RenderPassCtx) {
+    if source is .Some(id) {
+        let w = if ctx.width < inst.extent[0u64] { ctx.width } else { inst.extent[0u64] }
+        let h = if ctx.height < inst.extent[1u64] { ctx.height } else { inst.extent[1u64] }
+        if w > 0u32 && h > 0u32 {
+            enc.copy_image(
+                .Image { image: id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                .Image { image: inst.scene_copy.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                [w, h, 1u32],
+            )
+        }
+    }
+}
+
+pub fn FluidsRenderInst.encode_with_frame(
+    mut inst: FluidsRenderInst,
+    stage: pe_plugin.RenderStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    ctx: pe_plugin.RenderPassCtx,
+    frame_bg: Option<pe_gpu_abi.BindGroup>,
+    color_image: Option<u32> = .None,
+    motion_view: u32 = 0u32,
+) fails { pe_plugin.PluginError } {
+    if !inst.has_coarse_visible && !inst.has_detail_active && !inst.has_hetero_active {
+        return
+    }
+
+    let off0 = SLOT_DEFAULT * UNIFORM_STRIDE.to_u32()
+    let off1 = SLOT_STEP_1 * UNIFORM_STRIDE.to_u32()
+    let off_r3 = SLOT_RELAX_THREE * UNIFORM_STRIDE.to_u32()
+    let off_r4 = SLOT_RELAX_FOUR * UNIFORM_STRIDE.to_u32()
+
+    match stage {
+        .PreCompute => {
+            // 1. Coarse presentation reconstruction passes (5 compute dispatches)
+            if inst.has_coarse_visible {
+                let slots = inst.coarse.slots
+                let dp = if inst.coarse.dispatch_parcels > 1u32 { inst.coarse.dispatch_parcels } else { 1u32 }
+                enc.begin_compute_pass("pe-fluids.coarse.precompute")
+
+                enc.set_compute_pipeline(inst.coarse.clear_mass_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.coarse.clear_mass_bg, [off0])
+                enc.dispatch_workgroups(8u32, 8u32, 16u32 * slots)
+
+                enc.set_compute_pipeline(inst.coarse.splat_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.coarse.clear_mass_bg, [off0])
+                enc.dispatch_workgroups(dp, slots, 2u32)
+
+                enc.set_compute_pipeline(inst.coarse.reconstruct_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.coarse.reconstruct_bg, [off0])
+                enc.dispatch_workgroups(8u32, 8u32, 16u32 * slots)
+
+                enc.set_compute_pipeline(inst.coarse.illuminate_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.coarse.illuminate_bg, [off0])
+                enc.dispatch_workgroups(8u32, 8u32, 16u32 * slots)
+
+                enc.set_compute_pipeline(inst.coarse.survey_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.coarse.survey_bg, [off0])
+                enc.dispatch_workgroups(slots, 1u32, 1u32)
+
+                enc.end_compute_pass()
+                inst.passes_encoded += 5u64
+            }
+
+            // 2. Detailed 3D GPU solver passes (exact 39 compute dispatches when tick advanced)
+            if inst.has_detail_active && inst.should_step_sim {
+                if inst.detail is .Some(det) {
+                    let brick_rows_1 = div_ceil_u32(det.bricks, 32u32)
+                    let brick_rows_2 = div_ceil_u32(det.bricks * 2u32, 32u32)
+                    let skin_rows = div_ceil_u32(det.bricks * 8u32, 64u32)
+                    let particle_groups = div_ceil_u32(det.particles, 256u32)
+
+                    enc.begin_compute_pass("pe-fluids.detail.precompute")
+
+                    // 1. setup
+                    enc.set_compute_pipeline(det.setup_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.setup_bg, [off0])
+                    enc.dispatch_workgroups(det.slots, 1u32, 1u32)
+
+                    // 2. gasAdvect
+                    enc.set_compute_pipeline(det.gas_advect_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.gas_advect_bg, [off0])
+                    enc.dispatch_workgroups(32u32, brick_rows_2, 1u32)
+
+                    // 3. gasForce
+                    enc.set_compute_pipeline(det.gas_force_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.gas_force_bg, [off0])
+                    enc.dispatch_workgroups(32u32, brick_rows_2, 1u32)
+
+                    // 2 half-step liquid/multigrid substeps (2 * 15 = 30 dispatches)
+                    let step_offs: [u32; 2] = [off0, off1]
+                    let color_offs: [u32; 2] = [off0, off1]
+                    for si in 0u64..2u64 {
+                        let step_off = step_offs[si]
+
+                        enc.set_compute_pipeline(det.scatter_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.scatter_bg, [off0])
+                        enc.dispatch_workgroups(particle_groups, 1u32, 1u32)
+
+                        enc.set_compute_pipeline(det.prepare_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.prepare_bg, [step_off])
+                        enc.dispatch_workgroups(32u32, brick_rows_2, 1u32)
+
+                        // 2 turns x 2 red-black colors implicit Bingham viscosity (4 dispatches)
+                        for _turn in 0u32..2u32 {
+                            for ci in 0u64..2u64 {
+                                enc.set_compute_pipeline(det.viscous_pipe)
+                                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.viscous_bg, [color_offs[ci]])
+                                enc.dispatch_workgroups(32u32, brick_rows_1, 1u32)
+                            }
+                        }
+
+                        enc.set_compute_pipeline(det.divergence_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.divergence_bg, [step_off])
+                        enc.dispatch_workgroups(32u32, brick_rows_2, 1u32)
+
+                        // Brick-level V-cycle multigrid pressure solve (6 dispatches)
+                        enc.set_compute_pipeline(det.relax_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.relax_bg, [off0])
+                        enc.dispatch_workgroups(32u32, brick_rows_1, 1u32)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.relax_bg, [off1])
+                        enc.dispatch_workgroups(32u32, brick_rows_1, 1u32)
+
+                        enc.set_compute_pipeline(det.restrict_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.restrict_bg, [off0])
+                        enc.dispatch_workgroups(32u32, brick_rows_1, 1u32)
+
+                        enc.set_compute_pipeline(det.lift_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.lift_bg, [off0])
+                        enc.dispatch_workgroups(det.slots, 1u32, 1u32)
+
+                        enc.set_compute_pipeline(det.relax_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.relax_bg, [off_r3])
+                        enc.dispatch_workgroups(32u32, brick_rows_1, 1u32)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.relax_bg, [off_r4])
+                        enc.dispatch_workgroups(32u32, brick_rows_1, 1u32)
+
+                        enc.set_compute_pipeline(det.project_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.project_bg, [step_off])
+                        enc.dispatch_workgroups(32u32, brick_rows_2, 1u32)
+
+                        enc.set_compute_pipeline(det.move_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.move_bg, [step_off])
+                        enc.dispatch_workgroups(particle_groups, 1u32, 1u32)
+                    }
+
+                    // Surface skinning + brick reduction + fire glow + Beer sunmap (6 dispatches)
+                    enc.set_compute_pipeline(det.spread_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.spread_bg, [off0])
+                    enc.dispatch_workgroups(particle_groups, 1u32, 1u32)
+
+                    enc.set_compute_pipeline(det.skin_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.skin_a_bg, [off0])
+                    enc.dispatch_workgroups(64u32, skin_rows, 1u32)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.skin_b_bg, [off1])
+                    enc.dispatch_workgroups(64u32, skin_rows, 1u32)
+
+                    enc.set_compute_pipeline(det.reduce_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.reduce_bg, [off0])
+                    enc.dispatch_workgroups(32u32, brick_rows_1, 1u32)
+
+                    enc.set_compute_pipeline(det.glow_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.glow_bg, [off0])
+                    enc.dispatch_workgroups(32u32, brick_rows_1, 1u32)
+
+                    enc.set_compute_pipeline(det.shade_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, det.shade_bg, [off0])
+                    enc.dispatch_workgroups(det.sun_cols * 32u32, det.sun_rows * 32u32, 1u32)
+
+                    enc.end_compute_pass()
+                    inst.passes_encoded += 39u64
+                }
+            }
+
+            // 3. Heterogeneous multi-scatter SVT1 volume shadows + blackbody march (3 compute dispatches)
+            if inst.has_hetero_active {
+                if inst.hetero is .Some(h) {
+                    h.encode_precompute(mut enc)
+                    inst.passes_encoded += h.pass_count()
+                }
+            }
+        }
+
+        .Translucent => {
+            let hdr = pe_gpu_abi.PassColor { view: ctx.color_view_id, load: pe_gpu_abi.LOAD_KEEP }
+            let mot_id = if motion_view != 0u32 { motion_view } else { inst.scene_copy_view.id }
+            let velocity = pe_gpu_abi.PassColor { view: mot_id, load: pe_gpu_abi.LOAD_KEEP }
+            let depth = pe_gpu_abi.PassDepth { view: ctx.depth_view_id, load: pe_gpu_abi.LOAD_KEEP }
+
+            // 1. Coarse fluid translucent rendering (1 compute + 3 render passes; @group(0) frame, @group(1) fluids)
+            if inst.has_coarse_visible {
+                let slots = inst.coarse.slots
+                let (gx, gy) = if inst.compact_profile { (128u32, 144u32) } else { (256u32, 288u32) }
+                inst.copy_scene(mut enc, color_image, ctx)
+                enc.begin_compute_pass("pe-fluids.integrate")
+                enc.set_compute_pipeline(inst.coarse.integrate_pipe)
+                if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, fbg, []) }
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.coarse.integrate_bg, [off0])
+                enc.dispatch_workgroups(gx, gy, slots)
+                enc.end_compute_pass()
+
+                enc.begin_wide_pass("pe-fluids.resolve", [hdr], .None, pe_gpu_abi.PassExtra {})
+                enc.set_render_pipeline(inst.coarse.resolve_pipe)
+                if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.coarse.resolve_bg, [off0])
+                enc.draw(3u32, 1u32, 0u32, 0u32)
+                enc.end_render_pass()
+
+                enc.begin_wide_pass("pe-fluids.glints", [hdr, velocity], .None, pe_gpu_abi.PassExtra {})
+                enc.set_render_pipeline(inst.coarse.glints_pipe)
+                if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.coarse.resolve_bg, [off0])
+                enc.draw(3u32, 2u32 * slots, 0u32, 0u32)
+                enc.end_render_pass()
+
+                enc.begin_wide_pass("pe-fluids.spray", [hdr, velocity], .Some(depth), pe_gpu_abi.PassExtra {})
+                enc.set_render_pipeline(inst.coarse.spray_pipe)
+                if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.coarse.spray_bg, [off0])
+                enc.draw(6u32, slots * 96u32 * 6u32, 0u32, 0u32)
+                enc.end_render_pass()
+
+                inst.passes_encoded += 4u64
+            }
+
+            // 2. Detailed 3D fluid translucent rendering (1 compute + 3 render passes; @group(0) frame, @group(1) fluids)
+            if inst.has_detail_active {
+                if inst.detail is .Some(det) {
+                    let (gx, gy) = if inst.compact_profile { (40u32, 23u32) } else { (64u32, 36u32) }
+                    inst.copy_scene(mut enc, color_image, ctx)
+                    enc.begin_compute_pass("pe-fluids.detail.march")
+                    enc.set_compute_pipeline(det.march_pipe)
+                    if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, fbg, []) }
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, det.march_bg, [off0])
+                    enc.dispatch_workgroups(gx, gy, det.slots)
+                    enc.end_compute_pass()
+
+                    enc.begin_wide_pass("pe-fluids.detail.dim", [hdr, velocity], .None, pe_gpu_abi.PassExtra {})
+                    enc.set_render_pipeline(det.dim_pipe)
+                    if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, det.dim_bg, [off0])
+                    enc.draw(3u32, det.slots, 0u32, 0u32)
+                    enc.end_render_pass()
+
+                    inst.copy_scene(mut enc, color_image, ctx)
+                    enc.begin_wide_pass("pe-fluids.detail.detail", [hdr, velocity], .None, pe_gpu_abi.PassExtra {})
+                    enc.set_render_pipeline(det.detail_pipe)
+                    if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, det.detail_bg, [off0])
+                    enc.draw(6u32, 1u32, 0u32, 0u32)
+                    enc.end_render_pass()
+
+                    enc.begin_wide_pass("pe-fluids.detail.drops", [hdr, velocity], .Some(depth), pe_gpu_abi.PassExtra {})
+                    enc.set_render_pipeline(det.drops_pipe)
+                    if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, det.drops_bg, [off0])
+                    enc.draw(6u32 * 65_536u32, div_ceil_u32(det.particles, 65_536u32), 0u32, 0u32)
+                    enc.end_render_pass()
+
+                    inst.passes_encoded += 4u64
+                }
+            }
+
+            // 3. Heterogeneous SVT1 volume depth-aware translucent composite pass into `ctx.color_view_id`
+            if inst.has_hetero_active && ctx.color_view_id != 0u32 {
+                let taken_h = std.mem.replace(mut inst.hetero, Option<HeterogeneousGpu>.None)
+                if taken_h is .Some(hg) {
+                    hg.encode_translucent_composite(mut enc, ctx.color_view_id)
+                    inst.passes_encoded += 1u64
+                    inst.hetero = .Some(move hg)
+                }
+            }
+        }
+
+        _ => {}
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FluidsRenderPlugin {}
+
+impl pe_plugin.RenderPlugin<FluidsState, FluidsRenderInst> for FluidsRenderPlugin {
+    fn id(_p: FluidsRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn stages(_p: FluidsRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        [.PreCompute, .Translucent]
+    }
+
+    fn create(_p: FluidsRenderPlugin, mut device: pe_gpu_abi.GpuDevice) -> FluidsRenderInst fails { pe_plugin.PluginError } {
+        let frame_bgl = create_plugin_frame_bgl(mut device)?
+        FluidsRenderInst.new_with_frame_layout(mut device, frame_bgl)?
+    }
+
+    fn prepare(
+        _p: FluidsRenderPlugin,
+        mut inst: FluidsRenderInst,
+        mut device: pe_gpu_abi.GpuDevice,
+        sim: FluidsState,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        inst.compact_profile = frame.compact_profile
+        inst.has_coarse_visible = sim.has_coarse_visible
+        inst.has_detail_active = sim.has_detail_active
+        inst.tracing.show(sim)
+
+        // Grow coarse presentation slots and per-slot flow stride dynamically.
+        let flow_n = sim.gpu_flow.view().len().to_u32()
+        let wanted_slots = if flow_n > GPU_SLOTS.to_u32() { flow_n } else { GPU_SLOTS.to_u32() }
+        let wanted_stride = sim.gpu_flow_stride()
+        let coarse_grown = inst.coarse.ensure_layout(mut device, inst.scene_copy_view, wanted_slots, wanted_stride)?
+
+        // Lazily allocate (or resize) DetailGpu ONLY when detailed fluids become active.
+        let detail_reallocated = false
+        if inst.has_detail_active {
+            let (want_bricks, want_particles) = clamp_detail_pool(
+                DEFAULT_MAX_TEX_DIM, DEFAULT_MAX_STORAGE_BINDING, sim.detail_bricks(), sim.detail_particles(),
+            )
+            let raw_detail_slots: u32 = match sim.gpu_detail.view() {
+                .Some(p) => p.spec.len().to_u32()
+                .None => GPU_SLOTS.to_u32()
+            }
+            let max_ds = max_detail_slots(DEFAULT_MAX_TEX_DIM, DEFAULT_MAX_STORAGE_BINDING, want_bricks)
+            let min_ds = GPU_SLOTS.to_u32()
+            let want_detail_slots = if raw_detail_slots < min_ds { min_ds } else if raw_detail_slots > max_ds { max_ds } else { raw_detail_slots }
+            let ah0 = atlas_height_for_bricks_and_slots(want_bricks, want_detail_slots)
+            let want_atlas_h = if ah0 < DEFAULT_MAX_TEX_DIM { ah0 } else { DEFAULT_MAX_TEX_DIM }
+            let gh0 = glow_height_for_bricks_and_slots(want_bricks, want_detail_slots)
+            let want_glow_h = if gh0 < DEFAULT_MAX_TEX_DIM { gh0 } else { DEFAULT_MAX_TEX_DIM }
+
+            let needs_alloc = match inst.detail {
+                .None => true
+                .Some(d) => d.slots != want_detail_slots
+                    || d.bricks != want_bricks
+                    || d.particles != want_particles
+                    || d.atlas_h != want_atlas_h
+                    || d.glow_h != want_glow_h
+            }
+            if needs_alloc {
+                let prev = std.mem.replace(mut inst.detail, Option<DetailGpu>.None)
+                if prev is .Some(old_det) { old_det.retire_all(mut device) }
+                let nd = inst.new_detail(mut device, want_detail_slots, want_bricks, want_particles)?
+                inst.detail = .Some(move nd)
+                inst.last_ground_gen = 0u32
+                detail_reallocated = true
+            } else if coarse_grown {
+                let taken = std.mem.replace(mut inst.detail, Option<DetailGpu>.None)
+                if taken is .Some(det) {
+                    det.rebuild_coarse_bgs(mut device, inst.coarse, inst.scene_copy_view)?
+                    inst.detail = .Some(move det)
+                }
+            }
+        } else if coarse_grown {
+            let taken = std.mem.replace(mut inst.detail, Option<DetailGpu>.None)
+            if taken is .Some(det) {
+                det.rebuild_coarse_bgs(mut device, inst.coarse, inst.scene_copy_view)?
+                inst.detail = .Some(move det)
+            }
+        }
+
+        // Camera-distance prioritization when active detailed regions exceed GPU detail slots.
+        let active_detail_gpu_slots: u64 = match inst.detail {
+            .Some(d) => d.slots.to_u64()
+            .None => 0u64
+        }
+        let raw_detail_count: u64 = match sim.gpu_detail.view() {
+            .Some(p) => {
+                let c: u64 = 0u64
+                for i in 0u64..p.region_ids.len() {
+                    if p.region_ids[i] != 0u32 { c += 1u64 }
+                }
+                c
+            }
+            .None => 0u64
+        }
+        let prioritized_detail = inst.has_detail_active && active_detail_gpu_slots > 0u64 && raw_detail_count > active_detail_gpu_slots
+        let slot_order = Vec.with_capacity<u64>(sim.gpu_flow.view().len())
+        for i in 0u64..sim.gpu_flow.view().len() { slot_order.push(i) }
+
+        if prioritized_detail {
+            if sim.gpu_detail.view() is .Some(packets) {
+                let eye = frame.eye
+                let det_indices = Vec.with_capacity<u64>(raw_detail_count)
+                for i in 0u64..raw_detail_count { det_indices.push(i) }
+                // Insertion sort by squared distance to camera eye, tie-break by region_id
+                let idx: u64 = 1u64
+                while idx < det_indices.len() {
+                    let j = idx
+                    while j > 0u64 {
+                        let a = det_indices[j - 1u64]
+                        let b = det_indices[j]
+                        let ca = packets.spec[a][1u64]
+                        let cb = packets.spec[b][1u64]
+                        let da = (ca[0u64] - eye.x) * (ca[0u64] - eye.x)
+                            + (ca[1u64] - eye.y) * (ca[1u64] - eye.y)
+                            + (ca[2u64] - eye.z) * (ca[2u64] - eye.z)
+                        let db = (cb[0u64] - eye.x) * (cb[0u64] - eye.x)
+                            + (cb[1u64] - eye.y) * (cb[1u64] - eye.y)
+                            + (cb[2u64] - eye.z) * (cb[2u64] - eye.z)
+                        let swap_it = da > db || (da == db && packets.region_ids[a] > packets.region_ids[b])
+                        if swap_it { det_indices.swap(j - 1u64, j); j -= 1u64 } else { break }
+                    }
+                    idx += 1u64
+                }
+                for dst in 0u64..det_indices.len() {
+                    if dst < slot_order.len() { slot_order[dst] = det_indices[dst] }
+                }
+                inst.has_coarse_visible = true
+            }
+        }
+
+        // Upload dynamic coarse flow slots whenever any visible fluid exists.
+        if inst.has_coarse_visible || inst.has_detail_active {
+            let slot_cap = inst.coarse.slots.to_u64()
+            let stride = inst.coarse.flow_stride.to_u64()
+            let total_rows = slot_cap * stride
+            let staged_rows = Vec.filled<[f32; 4]>(total_rows, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            let max_parcels: u32 = 1u32
+            let limit = if slot_order.len() < slot_cap { slot_order.len() } else { slot_cap }
+            let gpu_flow: view Vec<GpuDisplaySlot> = sim.gpu_flow.view()
+            for dst_idx in 0u64..limit {
+                let src_idx = slot_order[dst_idx]
+                let slot: view GpuDisplaySlot = gpu_flow[src_idx]
+                let copy_rows = if slot.rows.len() < stride { slot.rows.len() } else { stride }
+                let row_off = dst_idx * stride
+                for r in 0u64..copy_rows {
+                    staged_rows[row_off + r] = slot.rows[r]
+                }
+                // Clear detail handoff bit on deprioritized detailed regions so coarse draws them.
+                if dst_idx >= active_detail_gpu_slots && copy_rows > 15u64 && slot.rows[15u64][0u64] > 0.5f32 {
+                    let row15 = slot.rows[15u64]
+                    row15[0u64] = 0.0f32
+                    staged_rows[row_off + 15u64] = row15
+                }
+                if copy_rows > 3u64 {
+                    let p = slot.rows[3u64][3u64].to_u32()
+                    if p > max_parcels { max_parcels = p }
+                }
+            }
+            let p_cap = if GPU_PARCELS.to_u32() < DEFAULT_MAX_WG { GPU_PARCELS.to_u32() } else { DEFAULT_MAX_WG }
+            inst.coarse.dispatch_parcels = if max_parcels < 1u32 { 1u32 } else if max_parcels > p_cap { p_cap } else { max_parcels }
+            let flow_bytes = pack_rows_pod_bytes(staged_rows.view_of())
+            device.queue_write_buffer(inst.coarse.flow, 0u32, flow_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+
+        // Upload detailed 3D GPU spec rows & ground heightmap.
+        if sim.gpu_detail.view() is .Some(packets) {
+            if inst.detail is .Some(det) {
+                let slot_cap = det.slots.to_u64()
+                let total_spec_rows = slot_cap * DETAIL_ROWS
+                let staged_spec = Vec.filled<[f32; 4]>(total_spec_rows, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+                let b_cmp = det.bricks / 4u32
+                let bricks_pair: [u32; 2] = [det.bricks, if b_cmp > 32u32 { b_cmp } else { 32u32 }]
+                let eff_share: u32 = if slot_cap > 1u64 { slot_cap.to_u32() } else { 1u32 }
+                let limit = if slot_order.len() < slot_cap { slot_order.len() } else { slot_cap }
+                for dst_slot in 0u64..limit {
+                    let src_slot = slot_order[dst_slot]
+                    if src_slot >= packets.spec.len() { continue }
+                    let row_block = packets.spec[src_slot]
+                    let off = dst_slot * DETAIL_ROWS
+                    for r in 0u64..DETAIL_ROWS {
+                        staged_spec[off + r] = row_block[r]
+                    }
+                    if prioritized_detail && row_block[0u64][1u64] > 0.5f32 {
+                        staged_spec[off + 1u64][3u64] = eff_share.to_f32()
+                        for q in 0u64..2u64 {
+                            let bs = bricks_pair[q] / eff_share
+                            let bricks_slot = if bs > 1u32 { bs } else { 1u32 }
+                            staged_spec[off + 4u64 + q][3u64] = (dst_slot.to_u32() * bricks_slot).to_f32()
+                        }
+                    }
+                }
+                let spec_bytes = pack_rows_pod_bytes(staged_spec.view_of())
+                device.queue_write_buffer(det.spec, 0u32, spec_bytes.view_of()) catch {
+                    e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+                }
+
+                if packets.ground_generation != inst.last_ground_gen || prioritized_detail {
+                    let g_cells = DETAIL_GRID * DETAIL_GRID
+                    let staged_ground = Vec.filled<f32>(slot_cap * g_cells, 0.0f32)
+                    for dst_slot in 0u64..limit {
+                        let src_slot = slot_order[dst_slot]
+                        if src_slot >= packets.ground.len() { continue }
+                        let off = dst_slot * g_cells
+                        let gsrc = packets.ground[src_slot]
+                        let gn = if gsrc.len() < g_cells { gsrc.len() } else { g_cells }
+                        for k in 0u64..gn { staged_ground[off + k] = gsrc[k] }
+                    }
+                    let gbytes = pack_f32_slice_bytes(staged_ground.view_of())
+                    device.queue_write_buffer(det.ground, 0u32, gbytes.view_of()) catch {
+                        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+                    }
+                    inst.last_ground_gen = packets.ground_generation
+                }
+            }
+        }
+
+        let tick = sim.tick
+        let (gap, reset_flag) = match inst.last_tick {
+            .None => (1u32, true)
+            .Some(prev) => if frame.restart || detail_reallocated || tick < prev {
+                (1u32, true)
+            } else {
+                (tick - prev, false)
+            }
+        }
+        inst.should_step_sim = (inst.last_tick is .None) || gap > 0u32 || reset_flag
+        inst.last_tick = .Some(tick)
+        if frame.reset && !inst.has_detail_active {
+            inst.last_tick = .None
+        }
+
+        let flags: u32 = (if reset_flag { 1u32 } else { 0u32 }) | (if frame.compact_profile { 4u32 } else { 0u32 })
+        let ids: [u32; 4] = [tick, if gap > 1u32 { gap } else { 1u32 }, inst.coarse.slots, flags]
+        let sun_dir = frame.sun_dir.normalize_or_zero()
+        let sun: [f32; 4] = [sun_dir.x, sun_dir.y, sun_dir.z, frame.sun_strength]
+        let (det_slots, sun_cols) = match inst.detail {
+            .Some(d) => (d.slots, d.sun_cols)
+            .None => (GPU_SLOTS.to_u32(), 2u32)
+        }
+        let extra: [u32; 4] = [inst.coarse.flow_stride, det_slots, sun_cols, 0u32]
+        upload_uniforms(mut device, inst.coarse.uniform, ids, sun, extra)?
+
+        if inst.has_hetero_active {
+            let taken_h = std.mem.replace(mut inst.hetero, Option<HeterogeneousGpu>.None)
+            if taken_h is .Some(hg) {
+                hg.sync_from_frame(mut device, frame)?
+                inst.hetero = .Some(move hg)
+            }
+        }
+    }
+
+    fn encode(
+        _p: FluidsRenderPlugin,
+        mut inst: FluidsRenderInst,
+        stage: pe_plugin.RenderStage,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        inst.encode_with_frame(stage, mut enc, ctx, .None)?
+    }
+
+    fn resize(
+        _p: FluidsRenderPlugin,
+        mut inst: FluidsRenderInst,
+        mut device: pe_gpu_abi.GpuDevice,
+        width: u32,
+        height: u32,
+    ) fails { pe_plugin.PluginError } {
+        let cw = if width > 1u32 { width } else { 1u32 }
+        let ch = if height > 1u32 { height } else { 1u32 }
+        if inst.extent[0u64] == cw && inst.extent[1u64] == ch { return }
+        inst.extent = [cw, ch]
+        let _ = device.retire_resource(inst.scene_copy_view.lease)
+        let _ = device.retire_resource(inst.scene_copy.lease)
+        let (tex, view) = mk_scene_copy(mut device, cw, ch)?
+        inst.scene_copy = tex
+        inst.scene_copy_view = view
+        inst.coarse.rebuild_scene_bgs(mut device, inst.scene_copy_view)?
+        let taken = std.mem.replace(mut inst.detail, Option<DetailGpu>.None)
+        if taken is .Some(det) {
+            det.rebuild_scene_bgs(mut device, inst.coarse, inst.scene_copy_view)?
+            inst.detail = .Some(move det)
+        }
+    }
+}

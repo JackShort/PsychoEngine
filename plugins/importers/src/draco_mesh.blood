@@ -1,0 +1,425 @@
+/// Decodes a complete Draco mesh and one glTF primitive.
+namespace pe_importers
+
+// ============================================================================
+// Top-Level Draco v2.2 Mesh Decoder
+// ============================================================================
+
+priv struct DracoAttrMeta {
+    attr_type: u8
+    data_type: u8
+    num_components: u8
+    normalized: bool
+    unique_id: u32
+    decoder_type: u8
+}
+
+priv fn pack_i32_to_dt(v: i32, dt: u8, mut dst: Vec<u8>) {
+    if dt == 1u8 || dt == 2u8 || dt == 11u8 {
+        dst.push((v & 0xFFi32).to_u8())
+    } else if dt == 3u8 || dt == 4u8 {
+        dst.push((v & 0xFFi32).to_u8())
+        dst.push(((v >> 8i32) & 0xFFi32).to_u8())
+    } else if dt == 5u8 || dt == 6u8 || dt == 9u8 {
+        push_u32_le(mut dst, v.to_u32())
+    } else {
+        push_u64_le(mut dst, v.to_i64().to_u64())
+    }
+}
+
+/// Decodes a Draco v2.2 mesh bitstream (`"DRACO"`) supporting both Sequential
+/// and EdgeBreaker (Standard + Valence) connectivity and all attributes.
+pub fn draco_decode_mesh(bytes: [u8], limits: ImportLimits) -> DracoDecodedMesh fails { ImportError } {
+    if bytes.len() < 11u64 || !bytes_starts_with_str(bytes, "DRACO") {
+        fail .InvalidFormat { reason: "Draco stream rejected: missing DRACO magic" }
+    }
+    let b = DracoBuf.new(bytes)
+    b.pos = 5u64
+    let major = b.u8()?
+    let minor = b.u8()?
+    b.version = (major.to_u16() << 8u16) | minor.to_u16()
+    if major != 2u8 || minor < 2u8 {
+        fail .Unsupported { reason: "Draco stream rejected: bitstream version ${major}.${minor} unsupported (requires 2.2+)" }
+    }
+    let geom_type = b.u8()?
+    if geom_type != 1u8 {
+        fail .Unsupported { reason: "Draco stream rejected: expected triangular mesh geometry" }
+    }
+    let method = b.u8()?
+    let flags = b.u16()?
+    if (flags & 0x8000u16) != 0u16 {
+        draco_skip_geometry_metadata(mut b)?
+    }
+
+    // 1. Decode connectivity
+    let num_points: u64 = 0u64
+    let num_faces: u64 = 0u64
+    let faces = Vec.new<u32>()
+    let eb_opt: Option<DracoEbResult> = .None
+
+    if method == 0u8 {
+        // Sequential connectivity
+        num_faces = b.varint_u32()?.to_u64()
+        num_points = b.varint_u32()?.to_u64()
+        if num_faces == 0u64 || num_points == 0u64 || num_faces > limits.max_triangles || num_points > limits.max_vertices {
+            fail .LimitExceeded { reason: "Draco stream rejected: sequential mesh exceeds limits" }
+        }
+        let num_indices = num_faces * 3u64
+        let conn_method = b.u8()?
+        if conn_method == 0u8 {
+            let syms = draco_decode_symbols(num_indices, 1u64, mut b)?
+            let last_v: i32 = 0i32
+            faces = Vec.with_capacity<u32>(num_indices)
+            for i in 0u64..syms.len() {
+                let ev = syms[i]
+                let mag = (ev >> 1u32).to_i32()
+                let diff = if (ev & 1u32) != 0u32 { 0i32 - mag } else { mag }
+                let idx = last_v + diff
+                if idx < 0i32 || idx.to_u64() >= num_points {
+                    fail .InvalidData { reason: "Draco stream rejected: sequential index out of bounds" }
+                }
+                faces.push(idx.to_u32())
+                last_v = idx
+            }
+        } else if conn_method == 1u8 {
+            faces = Vec.with_capacity<u32>(num_indices)
+            if num_points < 256u64 {
+                let raw = b.slice(num_indices)?
+                for i in 0u64..num_indices {
+                    let idx = raw[i].to_u32()
+                    if idx.to_u64() >= num_points { fail .InvalidData { reason: "Draco stream rejected: index OOB" } }
+                    faces.push(idx)
+                }
+            } else if num_points < 65536u64 {
+                let raw = b.slice(num_indices * 2u64)?
+                for i in 0u64..num_indices {
+                    let idx = read_u16_le(raw, i * 2u64)?.to_u32()
+                    if idx.to_u64() >= num_points { fail .InvalidData { reason: "Draco stream rejected: index OOB" } }
+                    faces.push(idx)
+                }
+            } else if num_points < (1u64 << 21u64) {
+                for _i in 0u64..num_indices {
+                    let idx = b.varint_u32()?
+                    if idx.to_u64() >= num_points { fail .InvalidData { reason: "Draco stream rejected: index OOB" } }
+                    faces.push(idx)
+                }
+            } else {
+                let raw = b.slice(num_indices * 4u64)?
+                for i in 0u64..num_indices {
+                    let idx = read_u32_le(raw, i * 4u64)?
+                    if idx.to_u64() >= num_points { fail .InvalidData { reason: "Draco stream rejected: index OOB" } }
+                    faces.push(idx)
+                }
+            }
+        } else {
+            fail .Unsupported { reason: "Draco stream rejected: unsupported sequential connectivity method ${conn_method}" }
+        }
+    } else if method == 1u8 {
+        let eb = draco_decode_edgebreaker(mut b, limits)?
+        num_points = eb.num_points
+        num_faces = eb.faces.len() / 3u64
+        for i in 0u64..eb.faces.len() { faces.push(eb.faces[i]) }
+        eb_opt = .Some(move eb)
+    } else {
+        fail .Unsupported { reason: "Draco stream rejected: unsupported mesh encoding method ${method}" }
+    }
+
+    // 2. Decode attribute decoders metadata
+    let num_decoders = b.u8()?.to_u64()
+    if num_decoders > 64u64 { fail .LimitExceeded { reason: "Draco stream rejected: too many attribute decoders" } }
+    let att_data_id = Vec.filled<u8>(num_decoders, 0u8)
+    let enc_type = Vec.filled<u8>(num_decoders, 0u8)
+    let trav_method = Vec.filled<u8>(num_decoders, 0u8)
+    if method == 1u8 {
+        for i in 0u64..num_decoders {
+            att_data_id[i] = b.u8()?
+            enc_type[i] = b.u8()?
+            trav_method[i] = b.u8()?
+        }
+    }
+
+    let dec_attrs = Vec.new<Vec<DracoAttrMeta>>()
+    for _di in 0u64..num_decoders {
+        let na = b.varint_u32()?.to_u64()
+        if na == 0u64 || na > 64u64 { fail .InvalidData { reason: "Draco stream rejected: invalid attribute count" } }
+        let list = Vec.with_capacity<DracoAttrMeta>(na)
+        for _ai in 0u64..na {
+            let at = b.u8()?
+            let dt = b.u8()?
+            let nc = b.u8()?
+            if nc == 0u8 { fail .InvalidData { reason: "Draco stream rejected: zero components" } }
+            let _ = draco_data_type_byte_len(dt)?
+            let norm = b.u8()? != 0u8
+            let uid = b.varint_u32()?
+            list.push(DracoAttrMeta { attr_type: at, data_type: dt, num_components: nc, normalized: norm, unique_id: uid, decoder_type: 0u8 })
+        }
+        for ai in 0u64..na {
+            list[ai].decoder_type = b.u8()?
+        }
+        dec_attrs.push(move list)
+    }
+
+    // 3. Decode attribute payloads
+    let out_attrs = Vec.new<DracoDecodedAttribute>()
+    let has_pos_parent = false
+    let pos_parent_vals = Vec.new<i32>() // indexed by point_id * 3
+
+    for di in 0u64..num_decoders {
+        let attrs = dec_attrs[di]
+        let use_ct = false
+        let cur_ct = DracoCornerTable.new()
+        let cur_d2c = Vec.new<u32>()
+        let cur_v2d = Vec.new<i32>()
+        let cur_pids = Vec.new<u32>()
+        let num_entries = num_points
+
+        if method == 1u8 {
+            if eb_opt is .Some(eb) {
+                let aid = att_data_id[di].to_u64()
+                let use_attr_ct = att_data_id[di] != 0xFFu8 && enc_type[di] != 0u8 && aid < eb.attr_cts.len()
+                cur_ct = if use_attr_ct { eb.attr_cts[aid].clone_ct() } else { eb.ct.clone_ct() }
+                use_ct = true
+                let trv = if !use_attr_ct && trav_method[di] == 1u8 {
+                    draco_traverse_max_pred_degree(cur_ct, faces.view_of())
+                } else {
+                    draco_traverse_dfs(cur_ct, faces.view_of())
+                }
+                cur_pids = move trv.point_ids
+                cur_d2c = move trv.data_to_corner
+                cur_v2d = move trv.vert_to_data
+                num_entries = cur_pids.len()
+            }
+        } else {
+            cur_pids = Vec.with_capacity<u32>(num_points)
+            for p in 0u64..num_points { cur_pids.push(p.to_u32()) }
+        }
+
+        // Build point_to_entry map for EdgeBreaker (or identity for Sequential)
+        let p2e = Vec.filled<u32>(num_points, DRACO_INVALID_U32)
+        if method == 1u8 {
+            for ci in 0u64..cur_ct.num_corners() {
+                if ci >= faces.len() { break }
+                let v = cur_ct.corner_to_vertex[ci]
+                if v == DRACO_INVALID_U32 || v.to_u64() >= cur_v2d.len() { continue }
+                let did = cur_v2d[v.to_u64()]
+                if did < 0i32 { continue }
+                let pt = faces[ci].to_u64()
+                if pt < num_points { p2e[pt] = did.to_u32() }
+            }
+        } else {
+            for p in 0u64..num_points { p2e[p] = p.to_u32() }
+        }
+
+        // Decode raw / portable integer values for all attributes in this decoder first
+        let decoded_raw_bytes = Vec.new<Vec<u8>>()
+        let decoded_int_vals = Vec.new<Vec<i32>>()
+        for ai in 0u64..attrs.len() {
+            let am = attrs[ai]
+            let dt_len = draco_data_type_byte_len(am.data_type)?
+            if am.decoder_type == 0u8 {
+                // Generic: raw entry bytes
+                let raw = b.slice(num_entries * am.num_components.to_u64() * dt_len)?
+                let copy = Vec.with_capacity<u8>(raw.len())
+                push_bytes(mut copy, raw)
+                decoded_raw_bytes.push(move copy)
+                decoded_int_vals.push(Vec.new<i32>())
+            } else if am.decoder_type == 1u8 || am.decoder_type == 2u8 {
+                let iv = draco_decode_integer_values(
+                    mut b,
+                    num_entries,
+                    am.num_components.to_u64(),
+                    use_ct,
+                    cur_ct,
+                    cur_d2c.view_of(),
+                    cur_v2d.view_of(),
+                    cur_pids.view_of(),
+                    has_pos_parent,
+                    pos_parent_vals.view_of(),
+                )?
+                decoded_raw_bytes.push(Vec.new<u8>())
+                decoded_int_vals.push(move iv)
+            } else if am.decoder_type == 3u8 {
+                // Octahedral normals always code 2 integer components
+                let iv = draco_decode_integer_values(
+                    mut b,
+                    num_entries,
+                    2u64,
+                    use_ct,
+                    cur_ct,
+                    cur_d2c.view_of(),
+                    cur_v2d.view_of(),
+                    cur_pids.view_of(),
+                    has_pos_parent,
+                    pos_parent_vals.view_of(),
+                )?
+                decoded_raw_bytes.push(Vec.new<u8>())
+                decoded_int_vals.push(move iv)
+            } else {
+                fail .Unsupported { reason: "Draco stream rejected: unsupported sequential decoder type ${am.decoder_type}" }
+            }
+        }
+
+        // Decode transform parameters (v2.0+ stored after all values of this decoder) & inverse transform
+        for ai in 0u64..attrs.len() {
+            let am = attrs[ai]
+            let nc = am.num_components.to_u64()
+            let dt_len = draco_data_type_byte_len(am.data_type)?
+            let stride = nc * dt_len
+
+            if am.decoder_type == 0u8 {
+                let raw = decoded_raw_bytes[ai].view_of()
+                let packed = Vec.with_capacity<u8>(num_points * stride)
+                for p in 0u64..num_points {
+                    let eid = p2e[p].to_u64()
+                    if eid >= num_entries {
+                        for _z in 0u64..stride { packed.push(0u8) }
+                    } else {
+                        push_bytes(mut packed, raw[eid * stride..eid * stride + stride])
+                    }
+                }
+                out_attrs.push(DracoDecodedAttribute {
+                    unique_id: am.unique_id, attr_type: am.attr_type, data_type: am.data_type,
+                    num_components: am.num_components, normalized: am.normalized, data: move packed,
+                })
+            } else if am.decoder_type == 1u8 {
+                let iv = decoded_int_vals[ai].view_of()
+                if am.attr_type == 0u8 && nc == 3u64 {
+                    pos_parent_vals = Vec.filled<i32>(num_points * 3u64, 0i32)
+                    for p in 0u64..num_points {
+                        let eid = p2e[p].to_u64()
+                        if eid < num_entries {
+                            pos_parent_vals[p * 3u64] = iv[eid * 3u64]
+                            pos_parent_vals[p * 3u64 + 1u64] = iv[eid * 3u64 + 1u64]
+                            pos_parent_vals[p * 3u64 + 2u64] = iv[eid * 3u64 + 2u64]
+                        }
+                    }
+                    has_pos_parent = true
+                }
+                let packed = Vec.with_capacity<u8>(num_points * stride)
+                for p in 0u64..num_points {
+                    let eid = p2e[p].to_u64()
+                    for c in 0u64..nc {
+                        let v = if eid < num_entries { iv[eid * nc + c] } else { 0i32 }
+                        pack_i32_to_dt(v, am.data_type, mut packed)
+                    }
+                }
+                out_attrs.push(DracoDecodedAttribute {
+                    unique_id: am.unique_id, attr_type: am.attr_type, data_type: am.data_type,
+                    num_components: am.num_components, normalized: am.normalized, data: move packed,
+                })
+            } else if am.decoder_type == 2u8 {
+                // Quantization transform
+                let mins = Vec.with_capacity<f32>(nc)
+                for _c in 0u64..nc { mins.push(b.f32()?) }
+                let range = b.f32()?
+                let qbits = b.u8()?.to_i32()
+                if qbits < 1i32 || qbits > 30i32 {
+                    fail .InvalidData { reason: "Draco stream rejected: invalid quantization bits ${qbits}" }
+                }
+                let max_q = ((1u64 << qbits.to_u64()) - 1u64).to_f32()
+                let delta = range / max_q
+                let iv = decoded_int_vals[ai].view_of()
+
+                if am.attr_type == 0u8 && nc == 3u64 {
+                    pos_parent_vals = Vec.filled<i32>(num_points * 3u64, 0i32)
+                    for p in 0u64..num_points {
+                        let eid = p2e[p].to_u64()
+                        if eid < num_entries {
+                            pos_parent_vals[p * 3u64] = iv[eid * 3u64]
+                            pos_parent_vals[p * 3u64 + 1u64] = iv[eid * 3u64 + 1u64]
+                            pos_parent_vals[p * 3u64 + 2u64] = iv[eid * 3u64 + 2u64]
+                        }
+                    }
+                    has_pos_parent = true
+                }
+
+                let packed = Vec.with_capacity<u8>(num_points * nc * 4u64)
+                for p in 0u64..num_points {
+                    let eid = p2e[p].to_u64()
+                    for c in 0u64..nc {
+                        let qv = if eid < num_entries { iv[eid * nc + c] } else { 0i32 }
+                        let fv = qv.to_f32() * delta + mins[c]
+                        push_f32_le(mut packed, fv)
+                    }
+                }
+                out_attrs.push(DracoDecodedAttribute {
+                    unique_id: am.unique_id, attr_type: am.attr_type, data_type: 9u8,
+                    num_components: am.num_components, normalized: false, data: move packed,
+                })
+            } else {
+                // Octahedral normals
+                let qbits = b.u8()?.to_i32()
+                let oct = DracoOctBox.from_bits(qbits)?
+                let iv = decoded_int_vals[ai].view_of()
+                let packed = Vec.with_capacity<u8>(num_points * 12u64)
+                for p in 0u64..num_points {
+                    let eid = p2e[p].to_u64()
+                    let s = if eid < num_entries { iv[eid * 2u64] } else { 0i32 }
+                    let t = if eid < num_entries { iv[eid * 2u64 + 1u64] } else { 0i32 }
+                    let n = oct.oct_to_unit_vec(s, t)
+                    push_f32_le(mut packed, n[0u64])
+                    push_f32_le(mut packed, n[1u64])
+                    push_f32_le(mut packed, n[2u64])
+                }
+                out_attrs.push(DracoDecodedAttribute {
+                    unique_id: am.unique_id, attr_type: am.attr_type, data_type: 9u8,
+                    num_components: 3u8, normalized: false, data: move packed,
+                })
+            }
+        }
+    }
+
+    DracoDecodedMesh {
+        num_points
+        num_faces
+        indices: move faces
+        attributes: move out_attrs
+    }
+}
+
+/// Decodes a Draco bitstream into `DracoDecodedPrimitive` for `ImporterCodecSeam`.
+pub fn draco_decode_primitive(
+    data: [u8],
+    pos_attr_id: u32,
+    norm_attr_id: Option<u32>,
+    uv_attr_id: Option<u32>,
+) -> DracoDecodedPrimitive fails { ImportError } {
+    let mesh = draco_decode_mesh(data, ImportLimits.default())?
+    let np = mesh.num_points
+    let positions = Vec.new<[f32; 3]>()
+    let normals = Vec.new<[f32; 3]>()
+    let uv0 = Vec.new<[f32; 2]>()
+
+    for ai in 0u64..mesh.attributes.len() {
+        let a = mesh.attributes[ai]
+        if a.unique_id == pos_attr_id && a.data_type == 9u8 && a.num_components == 3u8 {
+            positions = Vec.with_capacity<[f32; 3]>(np)
+            let d = a.data.view_of()
+            for i in 0u64..np {
+                positions.push([read_f32_le(d, i * 12u64)?, read_f32_le(d, i * 12u64 + 4u64)?, read_f32_le(d, i * 12u64 + 8u64)?])
+            }
+        }
+        if norm_attr_id is .Some(nid) {
+            if a.unique_id == nid && a.data_type == 9u8 && a.num_components == 3u8 {
+                normals = Vec.with_capacity<[f32; 3]>(np)
+                let d = a.data.view_of()
+                for i in 0u64..np {
+                    normals.push([read_f32_le(d, i * 12u64)?, read_f32_le(d, i * 12u64 + 4u64)?, read_f32_le(d, i * 12u64 + 8u64)?])
+                }
+            }
+        }
+        if uv_attr_id is .Some(uid) {
+            if a.unique_id == uid && a.data_type == 9u8 && a.num_components == 2u8 {
+                uv0 = Vec.with_capacity<[f32; 2]>(np)
+                let d = a.data.view_of()
+                for i in 0u64..np {
+                    uv0.push([read_f32_le(d, i * 8u64)?, read_f32_le(d, i * 8u64 + 4u64)?])
+                }
+            }
+        }
+    }
+    if positions.len() != np {
+        fail .InvalidData { reason: "Draco stream has no attribute ${pos_attr_id} for POSITION" }
+    }
+    DracoDecodedPrimitive { positions: move positions, normals: move normals, uv0: move uv0, indices: move mesh.indices }
+}

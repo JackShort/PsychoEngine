@@ -1,0 +1,373 @@
+/// Plays a recorded take at any tick, with interpolation.
+namespace pe_cinema
+
+// ============================================================================
+// 4. TakePlayer (`seek(tick)` with Exact Linear / Cubic + SLERP Interpolation)
+// ============================================================================
+
+pub struct PlaybackSkeletonPose {
+    pub actor_id: str
+    pub bones: Vec<AnimBoneTransform>
+    pub blendshapes: Vec<f64>
+}
+
+pub struct TakePlaybackSample {
+    pub tick: f64
+    pub actors: Vec<TakeActorSample>
+    pub cameras: Vec<TakeCameraSample>
+    pub skeletons: Vec<PlaybackSkeletonPose>
+    pub events_at_tick: Vec<RecordedTakeEvent>
+}
+
+pub struct TakePlayer {
+    pub take: RecordedTake
+    pub interpolation: TakeInterpolationMode
+}
+
+@deterministic
+pub fn TakePlayer.new(move take: RecordedTake, interpolation: TakeInterpolationMode) -> TakePlayer {
+    TakePlayer { take: move take, interpolation }
+}
+
+/// Non-uniform Catmull-Rom cubic scalar interpolation over 4 samples `(t0,v0)..(t3,v3)`.
+@deterministic
+priv fn trec_cubic_f64(
+    t0: f64, v0: f64,
+    t1: f64, v1: f64,
+    t2: f64, v2: f64,
+    t3: f64, v3: f64,
+    t: f64,
+) -> f64 {
+    let dt12 = t2 - t1
+    if dt12 <= 1e-12 { return v1 }
+    let u = pe_math.f64_clamp((t - t1) / dt12, 0.0, 1.0)
+    let m1 = if t2 - t0 > 1e-12 { (v2 - v0) / (t2 - t0) } else { (v2 - v1) / dt12 }
+    let m2 = if t3 - t1 > 1e-12 { (v3 - v1) / (t3 - t1) } else { (v2 - v1) / dt12 }
+    let u2 = u * u
+    let u3 = u2 * u
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    let h10 = u3 - 2.0 * u2 + u
+    let h01 = -2.0 * u3 + 3.0 * u2
+    let h11 = u3 - u2
+    h00 * v1 + h10 * (m1 * dt12) + h01 * v2 + h11 * (m2 * dt12)
+}
+
+@deterministic
+priv fn trec_cubic_dvec3(
+    t0: f64, p0: pe_math.DVec3,
+    t1: f64, p1: pe_math.DVec3,
+    t2: f64, p2: pe_math.DVec3,
+    t3: f64, p3: pe_math.DVec3,
+    t: f64,
+) -> pe_math.DVec3 {
+    pe_math.DVec3 {
+        x: trec_cubic_f64(t0, p0.x, t1, p1.x, t2, p2.x, t3, p3.x, t)
+        y: trec_cubic_f64(t0, p0.y, t1, p1.y, t2, p2.y, t3, p3.y, t)
+        z: trec_cubic_f64(t0, p0.z, t1, p1.z, t2, p2.z, t3, p3.z, t)
+    }
+}
+
+@deterministic
+priv fn trec_eval_actor_track(tr: RecordedActorTrack, tick: f64, mode: TakeInterpolationMode) -> TakeActorSample {
+    let n = tr.keyframes.len()
+    if n == 0u64 {
+        return TakeActorSample {
+            actor_id: tr.actor_id.clone()
+            position: pe_math.DVec3.zero()
+            rotation: pe_math.DQuat.identity()
+            scale: pe_math.DVec3.one()
+        }
+    }
+    if !std.f64.is_finite(tick) {
+        let k = if tick > 0.0 { tr.keyframes[n - 1u64] } else { tr.keyframes[0u64] }
+        return TakeActorSample { actor_id: tr.actor_id.clone(), position: k.position, rotation: k.rotation, scale: k.scale }
+    }
+    if n == 1u64 || tick <= tr.keyframes[0u64].tick.to_f64() {
+        let k = tr.keyframes[0u64]
+        return TakeActorSample { actor_id: tr.actor_id.clone(), position: k.position, rotation: k.rotation, scale: k.scale }
+    }
+    if tick >= tr.keyframes[n - 1u64].tick.to_f64() {
+        let k = tr.keyframes[n - 1u64]
+        return TakeActorSample { actor_id: tr.actor_id.clone(), position: k.position, rotation: k.rotation, scale: k.scale }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tr.keyframes[mid].tick.to_f64() <= tick { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 {
+        let k = tr.keyframes[0u64]
+        return TakeActorSample { actor_id: tr.actor_id.clone(), position: k.position, rotation: k.rotation, scale: k.scale }
+    }
+    if lo >= n {
+        let k = tr.keyframes[n - 1u64]
+        return TakeActorSample { actor_id: tr.actor_id.clone(), position: k.position, rotation: k.rotation, scale: k.scale }
+    }
+    let i2 = lo
+    let i1 = i2 - 1u64
+    let k1 = tr.keyframes[i1]
+    let k2 = tr.keyframes[i2]
+    let t1 = k1.tick.to_f64()
+    let t2 = k2.tick.to_f64()
+    let u = pe_math.f64_clamp((tick - t1) / pe_math.f64_max(t2 - t1, 1e-12), 0.0, 1.0)
+    let rot = dquat_slerp(k1.rotation, k2.rotation, u).normalize()
+    match mode {
+        .Linear => TakeActorSample {
+            actor_id: tr.actor_id.clone()
+            position: k1.position.lerp(k2.position, u)
+            rotation: rot
+            scale: k1.scale.lerp(k2.scale, u)
+        }
+        .Cubic => {
+            let i0 = if i1 > 0u64 { i1 - 1u64 } else { i1 }
+            let i3 = if i2 + 1u64 < n { i2 + 1u64 } else { i2 }
+            let k0 = tr.keyframes[i0]
+            let k3 = tr.keyframes[i3]
+            TakeActorSample {
+                actor_id: tr.actor_id.clone()
+                position: trec_cubic_dvec3(k0.tick.to_f64(), k0.position, t1, k1.position, t2, k2.position, k3.tick.to_f64(), k3.position, tick)
+                rotation: rot
+                scale: trec_cubic_dvec3(k0.tick.to_f64(), k0.scale, t1, k1.scale, t2, k2.scale, k3.tick.to_f64(), k3.scale, tick)
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn trec_eval_camera_track(tr: RecordedCameraTrack, tick: f64, mode: TakeInterpolationMode) -> TakeCameraSample {
+    let n = tr.keyframes.len()
+    if n == 0u64 {
+        return TakeCameraSample {
+            camera_id: tr.camera_id.clone()
+            position: pe_math.DVec3.zero()
+            rotation: pe_math.DQuat.identity()
+            fov_deg: 60.0
+            focus_distance_m: 10.0
+            aperture: 4.0
+        }
+    }
+    if !std.f64.is_finite(tick) {
+        let k = if tick > 0.0 { tr.keyframes[n - 1u64] } else { tr.keyframes[0u64] }
+        return TakeCameraSample {
+            camera_id: tr.camera_id.clone(), position: k.position, rotation: k.rotation,
+            fov_deg: k.fov_deg, focus_distance_m: k.focus_distance_m, aperture: k.aperture
+        }
+    }
+    if n == 1u64 || tick <= tr.keyframes[0u64].tick.to_f64() {
+        let k = tr.keyframes[0u64]
+        return TakeCameraSample {
+            camera_id: tr.camera_id.clone(), position: k.position, rotation: k.rotation,
+            fov_deg: k.fov_deg, focus_distance_m: k.focus_distance_m, aperture: k.aperture
+        }
+    }
+    if tick >= tr.keyframes[n - 1u64].tick.to_f64() {
+        let k = tr.keyframes[n - 1u64]
+        return TakeCameraSample {
+            camera_id: tr.camera_id.clone(), position: k.position, rotation: k.rotation,
+            fov_deg: k.fov_deg, focus_distance_m: k.focus_distance_m, aperture: k.aperture
+        }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tr.keyframes[mid].tick.to_f64() <= tick { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 {
+        let k = tr.keyframes[0u64]
+        return TakeCameraSample {
+            camera_id: tr.camera_id.clone(), position: k.position, rotation: k.rotation,
+            fov_deg: k.fov_deg, focus_distance_m: k.focus_distance_m, aperture: k.aperture
+        }
+    }
+    if lo >= n {
+        let k = tr.keyframes[n - 1u64]
+        return TakeCameraSample {
+            camera_id: tr.camera_id.clone(), position: k.position, rotation: k.rotation,
+            fov_deg: k.fov_deg, focus_distance_m: k.focus_distance_m, aperture: k.aperture
+        }
+    }
+    let i2 = lo
+    let i1 = i2 - 1u64
+    let k1 = tr.keyframes[i1]
+    let k2 = tr.keyframes[i2]
+    let t1 = k1.tick.to_f64()
+    let t2 = k2.tick.to_f64()
+    let u = pe_math.f64_clamp((tick - t1) / pe_math.f64_max(t2 - t1, 1e-12), 0.0, 1.0)
+    let rot = dquat_slerp(k1.rotation, k2.rotation, u).normalize()
+    match mode {
+        .Linear => TakeCameraSample {
+            camera_id: tr.camera_id.clone()
+            position: k1.position.lerp(k2.position, u)
+            rotation: rot
+            fov_deg: k1.fov_deg + (k2.fov_deg - k1.fov_deg) * u
+            focus_distance_m: k1.focus_distance_m + (k2.focus_distance_m - k1.focus_distance_m) * u
+            aperture: k1.aperture + (k2.aperture - k1.aperture) * u
+        }
+        .Cubic => {
+            let i0 = if i1 > 0u64 { i1 - 1u64 } else { i1 }
+            let i3 = if i2 + 1u64 < n { i2 + 1u64 } else { i2 }
+            let k0 = tr.keyframes[i0]
+            let k3 = tr.keyframes[i3]
+            let t0 = k0.tick.to_f64()
+            let t3 = k3.tick.to_f64()
+            TakeCameraSample {
+                camera_id: tr.camera_id.clone()
+                position: trec_cubic_dvec3(t0, k0.position, t1, k1.position, t2, k2.position, t3, k3.position, tick)
+                rotation: rot
+                fov_deg: trec_cubic_f64(t0, k0.fov_deg, t1, k1.fov_deg, t2, k2.fov_deg, t3, k3.fov_deg, tick)
+                focus_distance_m: trec_cubic_f64(t0, k0.focus_distance_m, t1, k1.focus_distance_m, t2, k2.focus_distance_m, t3, k3.focus_distance_m, tick)
+                aperture: trec_cubic_f64(t0, k0.aperture, t1, k1.aperture, t2, k2.aperture, t3, k3.aperture, tick)
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn trec_eval_skeleton_track(tr: RecordedSkeletonTrack, tick_in: f64) -> PlaybackSkeletonPose {
+    let b_count = tr.bone_count.to_u64()
+    let s_count = tr.blendshape_names.len()
+    let tick = if std.f64.is_finite(tick_in) {
+        tick_in
+    } else if tr.keyframes.is_empty() {
+        0.0
+    } else if tick_in > 0.0 {
+        tr.keyframes[tr.keyframes.len() - 1u64].tick.to_f64()
+    } else {
+        tr.keyframes[0u64].tick.to_f64()
+    }
+
+    let bones = Vec.with_capacity<AnimBoneTransform>(b_count)
+    let prev_b_val = Vec.with_capacity<AnimBoneTransform>(b_count)
+    let prev_b_t = Vec.with_capacity<f64>(b_count)
+    let has_prev_b = Vec.with_capacity<bool>(b_count)
+    let next_b_val = Vec.with_capacity<AnimBoneTransform>(b_count)
+    let next_b_t = Vec.with_capacity<f64>(b_count)
+    let has_next_b = Vec.with_capacity<bool>(b_count)
+    for _ in 0u64..b_count {
+        bones.push(AnimBoneTransform.identity())
+        prev_b_val.push(AnimBoneTransform.identity()); prev_b_t.push(0.0); has_prev_b.push(false)
+        next_b_val.push(AnimBoneTransform.identity()); next_b_t.push(0.0); has_next_b.push(false)
+    }
+
+    let shapes = Vec.with_capacity<f64>(s_count)
+    let prev_s_val = Vec.with_capacity<f64>(s_count)
+    let prev_s_t = Vec.with_capacity<f64>(s_count)
+    let has_prev_s = Vec.with_capacity<bool>(s_count)
+    let next_s_val = Vec.with_capacity<f64>(s_count)
+    let next_s_t = Vec.with_capacity<f64>(s_count)
+    let has_next_s = Vec.with_capacity<bool>(s_count)
+    for _ in 0u64..s_count {
+        shapes.push(0.0)
+        prev_s_val.push(0.0); prev_s_t.push(0.0); has_prev_s.push(false)
+        next_s_val.push(0.0); next_s_t.push(0.0); has_next_s.push(false)
+    }
+
+    for ki in 0u64..tr.keyframes.len() {
+        let kf = tr.keyframes[ki]
+        let kt = kf.tick.to_f64()
+        let is_le = kt <= tick
+        for di in 0u64..kf.bone_deltas.len() {
+            let bd = kf.bone_deltas[di]
+            let bi = bd.bone_index.to_u64()
+            if bi >= b_count { continue }
+            let val = AnimBoneTransform { translation: bd.translation, rotation: bd.rotation, scale: bd.scale }
+            if is_le {
+                prev_b_val[bi] = move val; prev_b_t[bi] = kt; has_prev_b[bi] = true
+            } else if !has_next_b[bi] {
+                next_b_val[bi] = move val; next_b_t[bi] = kt; has_next_b[bi] = true
+            }
+        }
+        for si in 0u64..kf.blendshape_deltas.len() {
+            let sd = kf.blendshape_deltas[si]
+            let idx = sd.shape_index.to_u64()
+            if idx >= s_count { continue }
+            if is_le {
+                prev_s_val[idx] = sd.weight; prev_s_t[idx] = kt; has_prev_s[idx] = true
+            } else if !has_next_s[idx] {
+                next_s_val[idx] = sd.weight; next_s_t[idx] = kt; has_next_s[idx] = true
+            }
+        }
+    }
+
+    for bi in 0u64..b_count {
+        if has_prev_b[bi] && has_next_b[bi] {
+            let span = next_b_t[bi] - prev_b_t[bi]
+            let u = if span > 1e-12 { pe_math.f64_clamp((tick - prev_b_t[bi]) / span, 0.0, 1.0) } else { 0.0 }
+            bones[bi] = AnimBoneTransform.lerp(prev_b_val[bi], next_b_val[bi], u)
+        } else if has_prev_b[bi] {
+            bones[bi] = prev_b_val[bi].clone_tr()
+        } else if has_next_b[bi] {
+            bones[bi] = next_b_val[bi].clone_tr()
+        }
+    }
+    for si in 0u64..s_count {
+        if has_prev_s[si] && has_next_s[si] {
+            let span = next_s_t[si] - prev_s_t[si]
+            let u = if span > 1e-12 { pe_math.f64_clamp((tick - prev_s_t[si]) / span, 0.0, 1.0) } else { 0.0 }
+            shapes[si] = prev_s_val[si] + (next_s_val[si] - prev_s_val[si]) * u
+        } else if has_prev_s[si] {
+            shapes[si] = prev_s_val[si]
+        } else if has_next_s[si] {
+            shapes[si] = next_s_val[si]
+        }
+    }
+
+    PlaybackSkeletonPose { actor_id: tr.actor_id.clone(), bones: move bones, blendshapes: move shapes }
+}
+
+/// Seeks the `RecordedTake` to any deterministic fractional tick `tick`.
+/// Safely guards non-finite ticks (`NaN`, `+Inf`, `-Inf`) without panic or integer underflow.
+@deterministic
+pub fn TakePlayer.seek(p: TakePlayer, tick: f64) -> TakePlaybackSample {
+    let finite = std.f64.is_finite(tick)
+    let safe_tick = if finite {
+        tick
+    } else if tick > 0.0 {
+        p.take.end_tick.to_f64()
+    } else {
+        p.take.start_tick.to_f64()
+    }
+    let actors = Vec.with_capacity<TakeActorSample>(p.take.actor_tracks.len())
+    for i in 0u64..p.take.actor_tracks.len() {
+        actors.push(trec_eval_actor_track(p.take.actor_tracks[i], tick, p.interpolation))
+    }
+    let cameras = Vec.with_capacity<TakeCameraSample>(p.take.camera_tracks.len())
+    for i in 0u64..p.take.camera_tracks.len() {
+        cameras.push(trec_eval_camera_track(p.take.camera_tracks[i], tick, p.interpolation))
+    }
+    let skeletons = Vec.with_capacity<PlaybackSkeletonPose>(p.take.skeleton_tracks.len())
+    for i in 0u64..p.take.skeleton_tracks.len() {
+        skeletons.push(trec_eval_skeleton_track(p.take.skeleton_tracks[i], tick))
+    }
+    let evs = Vec.new<RecordedTakeEvent>()
+    if finite {
+        let tick_i = std.f64.floor(tick).to_i64()
+        for i in 0u64..p.take.events.len() {
+            if p.take.events[i].tick.to_i64() == tick_i {
+                evs.push(p.take.events[i].clone_event())
+            }
+        }
+    }
+    TakePlaybackSample {
+        tick: safe_tick
+        actors: move actors
+        cameras: move cameras
+        skeletons: move skeletons
+        events_at_tick: move evs
+    }
+}
+
+/// Collects all events with `prev_tick < event.tick <= cur_tick`.
+@deterministic
+pub fn TakePlayer.events_in_range(p: TakePlayer, prev_tick: i64, cur_tick: i64) -> Vec<RecordedTakeEvent> {
+    let out = Vec.new<RecordedTakeEvent>()
+    for i in 0u64..p.take.events.len() {
+        let et = p.take.events[i].tick.to_i64()
+        if et > prev_tick && et <= cur_tick {
+            out.push(p.take.events[i].clone_event())
+        }
+    }
+    out
+}

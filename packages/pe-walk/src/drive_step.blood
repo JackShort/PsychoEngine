@@ -1,0 +1,559 @@
+/// One step of an agent on its way: aim, search, settle and go.
+namespace pe_walk
+
+/// Where somebody who looks ahead goes next
+@derive(Copy)
+priv struct Aim {
+    /// The next point of the route after that
+    next: u64
+    to: [f32; 3]
+    /// Whether it is off its route and sees no way back
+    lost: bool
+    /// Whether that is the end of the route
+    end: bool
+}
+
+/// The furthest point of the route that a straight way leads to. Nothing while a link is in use or begins
+/// here, since these take exact steps.
+@deterministic
+priv fn NavAgent.ahead<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(a: NavAgent, v: LiveView<G, X, B>, layer: NavLayer, at: [f32; 3]) -> Option<Aim> {
+    let look = a.goal.look_ahead
+    if !(look > 0.0f32) || !(a.track.phase is .Ground) || !layer.profile.medium.is_walk() { return .None }
+    let .Some(ticket) = a.route else { return .None }
+    let path = ticket.view()
+    let n = path.cells.len()
+    let index = if a.track.index < n { a.track.index } else { n }
+    if index > 0u64 && path.link_at_index(index - 1u64) is .Some(_) { return .None }
+    let place = |k: u64| -> [f32; 3] { if k < n { layer.at(path.cells[k]) } else { path.to } }
+    // The corridor is open up to the next link, or to the end
+    let stop = path.next_link_from(index) ?? n
+    if stop < n && horiz_dist(at, place(stop)) <= a.goal.acceptance { return .None }
+    // How far along it the body has come. It never counts as further back than before.
+    let first = if index > 0u64 { index - 1u64 } else { 0u64 }
+    let feet = horiz_vec2(at)
+    let off = std.f32.MAX
+    let leg = first
+    let part = 0.0f32
+    let run = 0.0f32
+    for k in first..stop {
+        let from = horiz_vec2(place(k))
+        let edge = horiz_vec2(place(k + 1u64)).sub(from)
+        let length = edge.length()
+        let t = if length > 0.0f32 { pe_math.f32_clamp(feet.sub(from).dot(edge) / (length * length), 0.0f32, 1.0f32) } else { 1.0f32 }
+        let d = feet.sub(from.add(edge.scale(t))).length()
+        if d < off - 0.0001f32 {
+            off = d
+            leg = k
+            part = t
+        }
+        run += length
+        if run > 2.0f32 * look + off { break }
+    }
+    if first == stop {
+        off = horiz_dist(at, place(stop))
+        part = 0.0f32
+    }
+    let on = |k: u64, t: f32| -> [f32; 3] { point_lerp(place(k), place(if k + 1u64 < stop { k + 1u64 } else { stop }), t) }
+    // A leg close by can be on the other side of a wall
+    if leg > first && !v.straight(layer, at, on(leg, part)) {
+        leg = first
+        part = 0.0f32
+    }
+    let next = stop
+    if first != stop {
+        next = if leg + 1u64 > index { leg + 1u64 } else { index }
+        if next > stop { next = stop }
+    }
+    // The whole distance, then shorter ones
+    for share in [1.0f32, 0.6f32, 0.35f32, 0.15f32] {
+        let k = leg
+        let t = part
+        let left = look * share
+        while k < stop {
+            let length = horiz_dist(place(k), place(k + 1u64))
+            if (1.0f32 - t) * length > left {
+                t += left / length
+                break
+            }
+            left -= (1.0f32 - t) * length
+            k += 1u64
+            t = 0.0f32
+        }
+        let to = if k < stop { on(k, t) } else { place(stop) }
+        if v.straight(layer, at, to) { return .Some(Aim { next, to, lost: false, end: stop == n && k >= stop }) }
+    }
+    let far = off > pe_math.f32_max(layer.grid.spacing[0u64], layer.grid.spacing[1u64]) + layer.profile.radius
+    let to = place(next)
+    .Some(Aim { next, to, lost: far && !v.straight(layer, at, to), end: next == n })
+}
+
+@deterministic
+priv fn NavAgent.direct<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    mut a: NavAgent,
+    v: LiveView<G, X, B>,
+    mesh: NavMesh,
+    layer: NavLayer,
+    at: [f32; 3],
+    leave: Option<LeavePlan>,
+) -> CharacterMove fails { NavError } {
+    let profile = layer.profile
+    let stationary = profile.controller([0.0f32, 0.0f32, 0.0f32])
+    let aim = a.ahead(v, layer, at)
+    let lost = match aim {
+        .Some(ahead) => ahead.lost
+        .None => a.steer.loose > 0u8 && !a.steer.crowded && (a.track.phase is .Ground) && a.astray(layer, mesh.config, at)
+    }
+    if lost {
+        a.invalidate_with(Block.new("displaced", .None, .None))
+        a.track.status = "planning"
+        return stationary
+    }
+    let .Some(ticket) = a.route else { return stationary }
+    let path = ticket.view()
+    let grounded = WalkBodies.look<B>(v.physics, v.place.to_u64()).grounded
+    let threshold = pe_math.f32_clamp(a.goal.speed / SIM_HZ * 0.26f32, 0.002f32, 0.035f32)
+    if a.goal.look_ahead > 0.0f32 && a.goal.acceptance > threshold { threshold = a.goal.acceptance }
+    let height_tol = layer.height_tolerance()
+    let volume = !profile.medium.is_walk()
+    let target = path.to
+    a.track.status = "moving"
+    a.track.handoff = .None
+    a.track.link = .None
+    a.steer.free = true
+
+    if aim is .Some(ahead) {
+        a.track.index = ahead.next
+        target = ahead.to
+    }
+    // Loose sidestep advancement
+    if aim is .None && a.steer.loose > 0u8 {
+        if layer.pick(at) is .Some(here) {
+            let from = a.track.index
+            let ahead = if from + 4u64 < path.cells.len() { from + 4u64 } else { path.cells.len() }
+            let k = ahead
+            while k > from {
+                k -= 1u64
+                if path.cells[k] == here {
+                    let all_plain = for m in from..=k {
+                        if path.link_at_index(m) is .Some(_) || (m > 0u64 && path.link_at_index(m - 1u64) is .Some(_)) {
+                            break false
+                        }
+                    } else { true }
+                    if all_plain { a.track.index = k + 1u64 }
+                    break
+                }
+            }
+        }
+    }
+
+    while aim is .None && a.track.index < path.cells.len() {
+        let i = a.track.index
+        let next = layer.at(path.cells[i])
+        if i > 0u64 {
+            if path.link_at_index(i - 1u64) is .Some(lid) {
+                let link = layer.link_at(mesh.config, lid)
+                a.track.link = .Some(link.id.clone())
+                if link.kind.hop() {
+                    a.steer.free = false
+                    let from_pt = layer.at(path.cells[i - 1u64])
+                    if a.track.phase is .Ground {
+                        if v.check_hop(layer, link, from_pt, next)? is .Some(hit) {
+                            a.track.status = "waiting"
+                            a.track.blocked = .Some(move hit)
+                            a.track.next = .Some(next)
+                            return stationary
+                        }
+                        a.track.blocked = .None
+                        a.track.phase = .Hop
+                        a.track.hop = 0u16
+                    }
+                    if a.track.phase is .Hop {
+                        let course = HopCourse.new(profile.traversal, link.kind, from_pt, next)?
+                        let total = course.ticks()
+                        let k = a.track.hop.to_u32() + 1u32
+                        let lag = pe_math.Vec3.from_array(course.at(k)).sub(pe_math.Vec3.from_array(at))
+                        if k > total + 30u32 || lag.length() > HOP_LAG {
+                            a.invalidate_with(Block.new("missedLanding", .None, .Some(link.id.clone())))
+                            a.track.status = "falling"
+                            return stationary
+                        }
+                        a.track.hop = k.to_u16()
+                        if k <= total {
+                            a.track.status = link.kind.verb()
+                            a.track.next = .Some(next)
+                            return hop_controller(profile, lag.to_array())
+                        }
+                    }
+                }
+                if link.ride is .Some(ride) {
+                    a.steer.free = false
+                    let pair = match layer.links.at(lid.to_u64()) {
+                        .Resolved { pair } => pair
+                        .Failed { reason } => fail nav_err(reason.clone())
+                    }
+                    let forward = pair[0u64] == path.cells[i - 1u64]
+                    let board = if forward { ride.board } else { ride.exit }
+                    let exit_pt = if forward { ride.exit } else { ride.board }
+                    let deck: Option<u64> = match link.body { .Some(bid) => WalkBodies.find<B>(v.physics, bid), .None => .None }
+                    let aboard = grounded && deck is .Some(_) && WalkBodies.stands_on<B>(v.physics, v.place.to_u64()) == deck
+                    if a.track.phase is .Ground {
+                        if !v.dock(layer, link, board, ride.tolerance) {
+                            a.track.next = .Some(board)
+                            a.track.status = "waiting"
+                            return stationary
+                        }
+                        let .Some(on) = deck else { fail nav_err("missing boarding platform") }
+                        let deck_e = WalkBodies.look<B>(v.physics, on)
+                        let orient = safe_quat(deck_e.turn)
+                        let rel = orient.conjugate().mul_vec3(pe_math.Vec3.from_array(board).sub(pe_math.Vec3.from_array(deck_e.at)))
+                        a.board_offset = .Some(rel.to_array())
+                        a.track.phase = .Board
+                    }
+                    if a.track.phase is .Board {
+                        let marker = if aboard && a.board_offset is .Some(off) {
+                            let .Some(on) = deck else { fail nav_err("missing occupied platform") }
+                            let deck_e = WalkBodies.look<B>(v.physics, on)
+                            let orient = safe_quat(deck_e.turn)
+                            pe_math.Vec3.from_array(deck_e.at).add(orient.mul_vec3(pe_math.Vec3.from_array(off))).to_array()
+                        } else { board }
+                        let board_tol = pe_math.f32_max(threshold, 0.04f32)
+                        if aboard && horiz_dist(at, marker) <= board_tol {
+                            a.track.phase = .Ride
+                        } else if !aboard && !v.dock(layer, link, board, ride.tolerance) {
+                            a.track.phase = .Ground
+                            a.board_offset = .None
+                            a.track.status = "waiting"
+                            a.track.next = .Some(board)
+                            return stationary
+                        } else {
+                            target = marker
+                            a.track.status = "boarding"
+                            break
+                        }
+                    }
+                    if a.track.phase is .Ride {
+                        if !aboard {
+                            a.fail_with(Block.new("lostPlatform", link.body, .Some(link.id.clone())))
+                            return stationary
+                        }
+                        a.track.blocked = .None
+                        let exit_tol = pe_math.f32_max(ride.tolerance, 0.08f32)
+                        if v.dock(layer, link, exit_pt, ride.tolerance) && horiz_dist(at, exit_pt) <= exit_tol {
+                            if v.blocked(layer, at, next, .Some(link.clone_link())) is .Some(hit) {
+                                a.track.status = "waiting"
+                                a.track.blocked = .Some(move hit)
+                                a.track.next = .Some(next)
+                                return stationary
+                            }
+                            a.track.phase = .Depart
+                        } else {
+                            a.track.next = .Some(exit_pt)
+                            a.track.status = "riding"
+                            return stationary
+                        }
+                    }
+                    a.track.status = "departing"
+                }
+            }
+        }
+        let is_reached = if volume {
+            pe_math.Vec3.from_array(at).sub(pe_math.Vec3.from_array(next)).length() <= threshold
+        } else {
+            horiz_dist(at, next) <= threshold && std.f32.abs(at[1u64] - next[1u64]) <= height_tol
+        }
+        if is_reached {
+            if a.track.phase is .Depart { a.track.seen = .None }
+            a.track.phase = .Ground
+            a.track.hop = 0u16
+            a.board_offset = .None
+            a.track.index += 1u64
+            a.track.link = .None
+            continue
+        }
+        target = next
+        break
+    }
+
+    let at_end = match aim { .Some(ahead) => ahead.end, .None => a.track.index >= path.cells.len() }
+    let reached_goal = if volume {
+        pe_math.Vec3.from_array(at).sub(pe_math.Vec3.from_array(target)).length() <= a.goal.acceptance
+    } else {
+        horiz_dist(at, target) <= a.goal.acceptance && std.f32.abs(at[1u64] - target[1u64]) <= height_tol
+    }
+    if at_end && reached_goal && (volume || grounded) {
+        a.track.next = .None
+        a.steer.free = false
+        if leave is .Some(lp) {
+            a.track.handoff = lp.handoff(layer, path.to)
+            a.track.status = "handoff"
+            return stationary
+        }
+        a.track.status = "arrived"
+        return stationary
+    }
+    a.track.next = .Some(target)
+    let step_speed = a.goal.speed / SIM_HZ
+    if volume {
+        let d = vec3_clamp_len_max(pe_math.Vec3.from_array(target).sub(pe_math.Vec3.from_array(at)), step_speed)
+        return hop_controller(profile, d.to_array())
+    }
+    let delta = horiz_vec2(target).sub(horiz_vec2(at))
+    let d2 = vec2_clamp_len_max(delta, step_speed)
+    profile.controller([d2.x, 0.0f32, d2.y])
+}
+
+/// Somebody whose foot lost its floor on the rounded edge of a step gets neither up nor down by walking on.
+/// It sinks beside the edge, but only onto a fixed floor that lies less than a step below.
+@deterministic
+priv fn NavAgent.settle<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut a: NavAgent, v: LiveView<G, X, B>, layer: NavLayer, at: [f32; 3]) -> Option<CharacterMove> {
+    let p = layer.profile
+    let me = v.place.to_u64()
+    if WalkBodies.look<B>(v.physics, me).grounded || !(p.step_height > 0.0f32) { return .None }
+    if a.track.hop == 0u16 && !WalkBodies.on_edge<B>(v.physics, me, p.floor_normal()) { return .None }
+    let f = p.filter(v.place)
+    f.terrain = p.terrain
+    let hits: Vec<BodyHit> = []
+    let here = v.whole()
+    WalkQuestions.ray<B>(here.bodies, here.index, here.ground, at, [0.0f32, -1.0f32, 0.0f32], p.step_height, f, mut hits)
+    if hits.is_empty() { return .None }
+    let h = hits[0u64]
+    if h.normal[1u64] < p.floor_normal() || !(h.distance > 0.0f32) { return .None }
+    if h.place != NO_PLACE && !(WalkBodies.look<B>(v.physics, h.place.to_u64()).kind is .Static) { return .None }
+    if a.track.hop == 0u16 {
+        a.invalidate_with(Block.new("supportLost", .None, .None))
+        a.track.next = .None
+        a.track.expansions = 0u64
+        a.track.status = "falling"
+    }
+    a.last = at
+    a.track.hop += 1u16
+    if a.track.hop > 60u16 {
+        a.fail_with(Block.new("startBlocked", .None, .None))
+        return .Some(p.controller([0.0f32, 0.0f32, 0.0f32]))
+    }
+    let fall = hop_fall(p, a.track.hop.to_u32())
+    fall.displacement[1u64] = pe_math.f32_max(fall.displacement[1u64], -h.distance)
+    .Some(fall)
+}
+
+/// Begins the tick with what the actor wants now; another aim ends the way that it was on
+@deterministic
+fn NavAgent.take_goal(mut a: NavAgent, goal: Goal) {
+    if a.goal.profile != goal.profile || a.goal.to != goal.to || a.goal.to_level != goal.to_level || a.goal.exit != goal.exit {
+        let airborne = (a.track.phase is .Hop) || (a.track.phase is .Fall)
+        let held: Option<Spending> = if a.goal.budget == goal.budget { a.spending } else { .None }
+        let prev_bl: Option<Block> = match held {
+            .Some(sp) => if sp.wait > 0u8 {
+                match a.track.blocked { .Some(b) => .Some(b.clone_block()), .None => .None }
+            } else { .None }
+            .None => .None
+        }
+        a = NavAgent.new(goal)
+        if held is .Some(sp) { a.spending = .Some(sp) }
+        if prev_bl is .Some(bl) {
+            a.track.status = "blocked"
+            a.track.blocked = .Some(move bl)
+        }
+        if airborne { a.track.phase = .Fall }
+    } else {
+        if a.goal.budget != goal.budget {
+            a.spending = match goal.budget { .Some(_) => .Some(Spending { spent: 0u64, wait: 0u8 }), .None => .None }
+            if a.exhausted() { a.track.seen = .None }
+        }
+        a.goal.speed = goal.speed
+        a.goal.acceptance = goal.acceptance
+        a.goal.cell = goal.cell
+        a.goal.avoid = goal.avoid
+        a.goal.priority = goal.priority
+        a.goal.look_ahead = goal.look_ahead
+        a.goal.partial = goal.partial
+        a.goal.budget = goal.budget
+    }
+}
+
+@deterministic
+fn NavAgent.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    mut a: NavAgent,
+    v: LiveView<G, X, B>,
+    mesh: NavMesh,
+    layer: NavLayer,
+    leave: Option<LeavePlan>,
+    at: [f32; 3],
+) -> Option<CharacterMove> fails { NavError } {
+    if a.search is .Some(s) {
+        if !s.view().matches_tiles(mesh) { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
+    }
+    if a.route is .Some(_) {
+        if a.on_mesh != mesh.version { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
+    }
+    a.steer.free = false
+    if (a.track.phase is .Ground) && layer.profile.medium.is_walk() {
+        if a.settle(v, layer, at) is .Some(down) { return .Some(down) }
+        a.track.hop = 0u16
+    }
+    if a.track.phase is .Fall {
+        a.last = at
+        a.track.expansions = 0u64
+        if WalkBodies.look<B>(v.physics, v.place.to_u64()).grounded || a.track.hop >= 600u16 {
+            a.track.phase = .Ground
+            a.track.hop = 0u16
+        } else {
+            a.track.hop += 1u16
+            a.track.status = "falling"
+            a.track.next = .None
+            a.track.link = .None
+            return .Some(hop_fall(layer.profile, a.track.hop.to_u32()))
+        }
+    }
+
+    let changed = !(a.track.seen is .Some(s) && s == v.seen)
+    a.track.seen = .Some(v.seen)
+    a.track.expansions = 0u64
+    let shift = if layer.profile.medium.is_walk() {
+        horiz_dist(at, a.last)
+    } else {
+        pe_math.Vec3.from_array(at).sub(pe_math.Vec3.from_array(a.last)).length()
+    }
+    let jump = shift > a.goal.speed / SIM_HZ * 1.4f32 + 0.2f32
+    if a.track.phase is .Ground {
+        if a.route is .Some(_) && jump {
+            a.invalidate_with(Block.new("actorMoved", .None, .None))
+        } else if a.route is .Some(_) && a.track.status == "moving" && !a.steer.crowded && shift < a.goal.speed / SIM_HZ * 0.03f32 {
+            a.track.stuck += 1u8
+            if a.track.stuck >= 12u8 { a.invalidate_with(Block.new("noProgress", .None, .None)) }
+        } else {
+            a.track.stuck = 0u8
+        }
+        if a.route is .Some(shared) && changed {
+            let r = shared.view()
+            let st = if a.track.index > 0u64 { a.track.index - 1u64 } else { 0u64 }
+            let start_i = if st < r.cells.len() { st } else { r.cells.len() - 1u64 }
+            if r.verify(v, mesh, layer, start_i)? is .Some((_, bl)) {
+                a.invalidate_with(bl)
+            }
+        }
+    }
+    a.last = at
+    if a.route is .Some(_) {
+        return .Some(a.direct(v, mesh, layer, at, leave)?)
+    }
+    if a.spending is .Some(sp) && sp.wait > 0u8 {
+        if changed || jump { a.track.seen = .None }
+        let sp2 = sp
+        sp2.wait -= 1u8
+        a.spending = .Some(sp2)
+        return .Some(a.direct(v, mesh, layer, at, leave)?)
+    }
+    let stay_blocked = a.track.status == "blocked" && !changed && !jump && match a.track.blocked {
+        .Some(b) => b.reason != "changedDuringSearch"
+        .None => false
+    }
+    if stay_blocked {
+        return .Some(a.direct(v, mesh, layer, at, leave)?)
+    }
+    a.track.blocked = .None
+    a.track.link = .None
+    a.track.next = .None
+    a.track.status = "planning"
+    if a.search is .Some(shared) {
+        let s = shared.view()
+        let base_c = match s.stood { .Some(st) => st, .None => s.start }
+        if !(layer.pick(at) is .Some(pc) && pc == base_c) {
+            a.invalidate_with(Block.new("actorMoved", .None, .None))
+            a.track.status = "planning"
+        }
+    }
+    if a.search is .None {
+        a.track.plans += 1u32
+        let init = match leave {
+            .Some(lp) => match lp.exit {
+                .Some(ex) => NavSearch.new_direct(v, mesh, layer, at, ex)
+                .None => {
+                    let open: [bool; 4] = [lp.sides[0u64] is .Some(_), lp.sides[1u64] is .Some(_), lp.sides[2u64] is .Some(_), lp.sides[3u64] is .Some(_)]
+                    NavSearch.new_leave(v, mesh, layer, at, lp.toward, open, lp.half)
+                }
+            }
+            .None => if a.goal.partial { NavSearch.new_partial(v, mesh, layer, at, a.goal.to) } else { NavSearch.new_direct(v, mesh, layer, at, a.goal.to) }
+        }
+        match init {
+            .Started { search } => { a.search = .Some(std.Cow.new(move search)) }
+            .Blocked { block } => {
+                a.fail_with(block)
+                return .Some(a.direct(v, mesh, layer, at, leave)?)
+            }
+        }
+    }
+    .None
+}
+
+/// Goes on with the open search of `step`, over at most `budget` cells: the move and the cells it took
+@deterministic
+fn NavAgent.search_on<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    mut a: NavAgent,
+    v: LiveView<G, X, B>,
+    mesh: NavMesh,
+    layer: NavLayer,
+    leave: Option<LeavePlan>,
+    at: [f32; 3],
+    budget: u64,
+) -> (CharacterMove, u64) fails { NavError } {
+    let .Some(kept) = std.mem.take(mut a.search) else { return (a.direct(v, mesh, layer, at, leave)?, 0u64) }
+    let prior = kept.view().expansions
+    let to_pt = match leave {
+        .Some(lp) => match lp.exit { .Some(ex) => ex, .None => match kept.view().near { .Some(np) => np, .None => a.goal.to } }
+        .None => match kept.view().near { .Some(np) => np, .None => a.goal.to }
+    }
+    let left_b = match (a.goal.budget, a.spending) {
+        (.Some(lim), .Some(sp)) => if lim > sp.spent { lim - sp.spent } else { 0u64 }
+        _ => MAX_SEARCH
+    }
+    let step_b = if budget < left_b { budget } else { left_b }
+    let outcome = if step_b == 0u64 && kept.view().waits(layer) {
+        SearchOutcome.Pending
+    } else {
+        let own = kept.edit()
+        own[0u64].advance(v, mesh, layer, a.goal.profile, to_pt, step_b, MAX_SEARCH)?
+    }
+    let spent = kept.view().expansions - prior
+    if a.spending is .Some(sp) {
+        let keep_open = match outcome {
+            .Pending => true
+            .Ready { .. } => false
+            .Failed { block } => block.reason == "changedDuringSearch"
+        }
+        let sp2 = sp
+        sp2.spent = if keep_open { sp.spent + spent } else { 0u64 }
+        a.spending = .Some(sp2)
+    }
+    a.track.expansions = spent
+    a.track.total_expansions += spent
+    match outcome {
+        .Ready { ticket, .. } => {
+            a.track.index = first_waypoint_index(v, layer, at, ticket)
+            a.track.points = ticket.cells.len()
+            a.route = .Some(std.Cow.new(move ticket))
+            a.on_mesh = mesh.version
+            a.search = .None
+        }
+        .Failed { block } => {
+            let bl = if block.reason == "disconnected" && !kept.view().blockers.is_empty() {
+                kept.view().blockers[0u64].clone_block()
+            } else {
+                block
+            }
+            a.fail_with(bl)
+        }
+        .Pending => {
+            if spent == left_b {
+                let whole = match a.goal.budget { .Some(lim) => kept.view().expansions >= lim, .None => true }
+                a.fail_with(Block.new(EXHAUSTED, .None, .None))
+                if !whole { a.track.seen = .None }
+                a.spending = .Some(Spending { spent: 0u64, wait: AGENT_RETRY_TICKS })
+            } else {
+                a.search = .Some(move kept)
+            }
+        }
+    }
+    let mv = a.direct(v, mesh, layer, at, leave)?
+    (mv, spent)
+}

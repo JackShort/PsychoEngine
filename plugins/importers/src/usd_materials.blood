@@ -1,0 +1,225 @@
+/// Transforms, blend shape weights and materials of USD prims.
+namespace pe_importers
+
+// ============================================================================
+// Progressive Blend-Shape Weight Interpolation (`usd_scene.rs::effective_progressive`)
+// ============================================================================
+
+@deterministic
+pub fn usd_effective_progressive(keys: [f64], weight: f64, mut out: [f32]) {
+    for i in 0u64..out.len() { out[i] = 0.0f32 }
+    if weight == 0.0 || keys.is_empty() { return }
+    let zero: u64 = 0u64
+    while zero < keys.len() && keys[zero] < 0.0 { zero += 1u64 }
+    let n = keys.len().to_i64()
+    let start: i64 = if weight > 0.0 { zero.to_i64() } else { zero.to_i64() - 1i64 }
+    let step: i64 = if weight > 0.0 { 1i64 } else { -1i64 }
+    let end_i: i64 = if weight > 0.0 { n } else { -1i64 }
+    if start == end_i {
+        let first = if weight > 0.0 { keys.len() - 1u64 } else { 0u64 }
+        out[first] = (weight / keys[first]).to_f32()
+        return
+    }
+    let to = start
+    while to + step != end_i && std.f64.abs(keys[to.to_u64()]) <= std.f64.abs(weight) {
+        to += step
+    }
+    let a = if to == start { 0.0 } else { keys[(to - step).to_u64()] }
+    let t = ((weight - a) / (keys[to.to_u64()] - a)).to_f32()
+    if to != start {
+        out[(to - step).to_u64()] = 1.0f32 - t
+    }
+    out[to.to_u64()] = t
+}
+
+// ============================================================================
+// Unified UsdStage -> ImportedScene Extraction
+// ============================================================================
+
+@deterministic
+priv fn eval_usd_xform(prim: UsdPrim) -> (pe_math.Mat4, bool) {
+    let .Some(ord_ai) = prim.find_attr_idx("xformOpOrder") else {
+        return (pe_math.Mat4.identity(), false)
+    }
+    let .Some(ord_val) = prim.attrs[ord_ai].value else {
+        return (pe_math.Mat4.identity(), false)
+    }
+    let .StrList { items: order } = ord_val else {
+        return (pe_math.Mat4.identity(), false)
+    }
+    let total = pe_math.Mat4.identity()
+    let reset = false
+    for oi in 0u64..order.len() {
+        let op = order[oi]
+        if op == "!resetXformStack!" {
+            reset = true
+            total = pe_math.Mat4.identity()
+            continue
+        }
+        let invert = op.starts_with("!invert!")
+        let aname = if invert { str_slice(op, 8u64, op.len()) } else { op.clone() }
+        let .Some(ai) = prim.find_attr_idx(aname) else { continue }
+        let .Some(val) = prim.attrs[ai].value else { continue }
+
+        let deg_to_rad: f32 = pe_math.PI_F32 / 180.0f32
+        let rot_axis = |axis: u8, deg: f32| -> pe_math.Mat4 {
+            let rad = deg * deg_to_rad
+            if axis == 88u8 { mat4_from_rotation_x(rad) }
+            else if axis == 89u8 { pe_math.Mat4.from_rotation_y(rad) }
+            else { art.mat4_from_rotation_z(rad) }
+        }
+        let step = if aname.starts_with("xformOp:translate") {
+            match usd_val_as_vec3(val) {
+                .Some(v) => pe_math.Mat4.from_translation(pe_math.Vec3.from_array(v))
+                .None => pe_math.Mat4.identity()
+            }
+        } else if aname.starts_with("xformOp:scale") {
+            match usd_val_as_vec3(val) {
+                .Some(v) => pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v))
+                .None => pe_math.Mat4.identity()
+            }
+        } else if aname.starts_with("xformOp:rotateX") {
+            match usd_val_as_f64(val) { .Some(d) => rot_axis(88u8, d.to_f32()), .None => pe_math.Mat4.identity() }
+        } else if aname.starts_with("xformOp:rotateY") {
+            match usd_val_as_f64(val) { .Some(d) => rot_axis(89u8, d.to_f32()), .None => pe_math.Mat4.identity() }
+        } else if aname.starts_with("xformOp:rotateZ") {
+            match usd_val_as_f64(val) { .Some(d) => rot_axis(90u8, d.to_f32()), .None => pe_math.Mat4.identity() }
+        } else if aname.starts_with("xformOp:rotate") {
+            // rotateXYZ, rotateYXZ, rotateZYX, etc.
+            match usd_val_as_vec3(val) {
+                .Some(angles) => {
+                    let rb: [u8] = aname
+                    let m = pe_math.Mat4.identity()
+                    if rb.len() >= 17u64 {
+                        for k in 14u64..17u64 {
+                            let ax = rb[k]
+                            let deg = if ax == 88u8 { angles[0u64] } else if ax == 89u8 { angles[1u64] } else { angles[2u64] }
+                            m = rot_axis(ax, deg).mul_mat4(m)
+                        }
+                    }
+                    m
+                }
+                .None => pe_math.Mat4.identity()
+            }
+        } else if aname.starts_with("xformOp:orient") {
+            match val {
+                .Vec4 { v } => mat4_from_quat(pe_math.Quat.from_array(v).normalize_or_identity())
+                _ => pe_math.Mat4.identity()
+            }
+        } else if aname.starts_with("xformOp:transform") {
+            match val {
+                .Mat4 { v } => pe_math.Mat4.from_cols_array(v)
+                _ => pe_math.Mat4.identity()
+            }
+        } else {
+            pe_math.Mat4.identity()
+        }
+        let applied = if invert { mat4_inverse(step) } else { step }
+        total = total.mul_mat4(applied)
+    }
+    (total, reset)
+}
+
+priv fn extract_usd_material(stage: UsdStage, mat_prim_idx: u32, mut scene: ImportedScene) -> u32 {
+    let mp = stage.prims[mat_prim_idx.to_u64()]
+    // Check if already extracted
+    for i in 0u64..scene.materials.len() {
+        if scene.materials[i].name == mp.name { return i.to_u32() }
+    }
+    let mat = PbrMaterial.default_named(mp.name)
+    mat.base_color = [0.18f32, 0.18f32, 0.18f32, 1.0f32]
+    mat.roughness = 0.5f32
+    mat.metallic = 0.0f32
+
+    // Locate UsdPreviewSurface shader child or connected outputs:surface
+    let shader_idx: Option<u32> = .None
+    if mp.find_attr_idx("outputs:surface") is .Some(ai) {
+        if mp.attrs[ai].connection is .Some(conn) {
+            let owner = match str_find_byte(conn, 46u8) {
+                .Some(dot) => str_slice(conn, 0u64, dot)
+                .None => conn.clone()
+            }
+            shader_idx = stage.find_prim(owner)
+        }
+    }
+    if shader_idx is .None {
+        for ci in 0u64..mp.children.len() {
+            let cp = stage.prims[mp.children[ci].to_u64()]
+            if cp.type_name == "Shader" {
+                shader_idx = .Some(mp.children[ci])
+                break
+            }
+        }
+    }
+
+    if shader_idx is .Some(si) {
+        let sh = stage.prims[si.to_u64()]
+        if sh.find_attr_idx("inputs:diffuseColor") is .Some(ai) {
+            if sh.attrs[ai].value is .Some(v) {
+                if usd_val_as_vec3(v) is .Some(c) {
+                    mat.base_color[0u64] = pe_math.f32_clamp(c[0u64], 0.0f32, 1.0f32)
+                    mat.base_color[1u64] = pe_math.f32_clamp(c[1u64], 0.0f32, 1.0f32)
+                    mat.base_color[2u64] = pe_math.f32_clamp(c[2u64], 0.0f32, 1.0f32)
+                }
+            }
+        }
+        if sh.find_attr_idx("inputs:emissiveColor") is .Some(ai) {
+            if sh.attrs[ai].value is .Some(v) {
+                if usd_val_as_vec3(v) is .Some(c) {
+                    mat.emissive = [
+                        pe_math.f32_clamp(c[0u64], 0.0f32, 128.0f32),
+                        pe_math.f32_clamp(c[1u64], 0.0f32, 128.0f32),
+                        pe_math.f32_clamp(c[2u64], 0.0f32, 128.0f32),
+                    ]
+                }
+            }
+        }
+        if sh.find_attr_idx("inputs:roughness") is .Some(ai) {
+            if sh.attrs[ai].value is .Some(v) {
+                if usd_val_as_f64(v) is .Some(f) { mat.roughness = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32) }
+            }
+        }
+        if sh.find_attr_idx("inputs:metallic") is .Some(ai) {
+            if sh.attrs[ai].value is .Some(v) {
+                if usd_val_as_f64(v) is .Some(f) { mat.metallic = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32) }
+            }
+        }
+        if sh.find_attr_idx("inputs:ior") is .Some(ai) {
+            if sh.attrs[ai].value is .Some(v) {
+                if usd_val_as_f64(v) is .Some(f) { mat.ior = pe_math.f32_clamp(f.to_f32(), 1.0f32, 2.5f32) }
+            }
+        }
+        if sh.find_attr_idx("inputs:clearcoat") is .Some(ai) {
+            if sh.attrs[ai].value is .Some(v) {
+                if usd_val_as_f64(v) is .Some(f) {
+                    mat.clearcoat = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32)
+                    if mat.clearcoat > 0.0f32 { mat.shading_family = .Clearcoat }
+                }
+            }
+        }
+        if sh.find_attr_idx("inputs:clearcoatRoughness") is .Some(ai) {
+            if sh.attrs[ai].value is .Some(v) {
+                if usd_val_as_f64(v) is .Some(f) { mat.clearcoat_roughness = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32) }
+            }
+        }
+        let opacity: f32 = 1.0f32
+        let cutoff: f32 = 0.0f32
+        if sh.find_attr_idx("inputs:opacity") is .Some(ai) {
+            if sh.attrs[ai].value is .Some(v) {
+                if usd_val_as_f64(v) is .Some(f) { opacity = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32) }
+            }
+        }
+        if sh.find_attr_idx("inputs:opacityThreshold") is .Some(ai) {
+            if sh.attrs[ai].value is .Some(v) {
+                if usd_val_as_f64(v) is .Some(f) { cutoff = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32) }
+            }
+        }
+        mat.base_color[3u64] = opacity
+        if opacity < 0.999f32 {
+            if cutoff > 0.0f32 { mat.alpha_mode = .Mask; mat.alpha_cutoff = cutoff }
+            else { mat.alpha_mode = .Blend }
+        }
+    }
+    scene.materials.push(move mat)
+    (scene.materials.len() - 1u64).to_u32()
+}

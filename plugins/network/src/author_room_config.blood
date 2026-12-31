@@ -1,0 +1,382 @@
+/// Reads a room document, submits its records and builds the settings of a room.
+namespace pe_network
+
+/// Host boundary for a persisted room. Keep credentials, listener and pacer
+/// metadata confined to this module while the host runs the gameplay batch.
+pub fn RoomDocument.read(raw: str) -> Result<RoomDocument, str> {
+    let doc = room_doc_from_json(raw) catch { _ => return .Err("invalid network room document") }
+    .Ok(move doc)
+}
+
+pub fn RoomDocument.text(d: RoomDocument) -> str { room_doc_to_json(d) }
+
+pub fn RoomDocument.clock_json(doc: RoomDocument) -> str {
+        if doc.clock.id.is_empty() {
+            "null"
+        } else {
+            let cs = match doc.clock.state {
+                .Idle => "idle"
+                .Queued => "queued"
+                .Running => "running"
+                .Paused => "paused"
+                .Finished => "finished"
+                .Expired => "expired"
+                .Failed => "failed"
+            }
+            "{\"id\":${json_str_lit(doc.clock.id)},\"listener\":${json_str_lit(doc.clock.listener)},\"state\":${json_str_lit(cs)},\"startTick\":${doc.clock.start_tick},\"targetTick\":${doc.clock.target_tick},\"tick\":${doc.clock.tick}}"
+        }
+}
+
+pub fn Room.confirmed_tick(r: Room) -> u32 {
+    let tick = r.tick()
+    for i in 0u64..r.peers.len() {
+        let p = r.peers[i]
+        if p.disconnected_until is .None && p.confirmed_tick < tick { tick = p.confirmed_tick }
+    }
+    tick
+}
+
+pub fn Room.game_overview(
+    r: Room, client: str, view_name: str, state: str, inputs: u64, clock_json: str, version: u64,
+) -> str {
+    let server = r.server
+    let slab = r.slab
+    let sl = "{\"tick\":${slab.tick},\"entities\":${slab.current.len()},\"lastTickDirty\":${slab.last_tick_dirty},\"slabBytes\":${slab.bytes.len()},\"totalQuantizations\":${slab.total_quantizations}}"
+    let authority = "{\"tick\":${r.tick()},\"digest\":${json_str_lit(server.world.digest())},\"inputs\":${inputs},\"events\":${server.world.events.len()},\"pending\":${server.scheduled.len()},\"ended\":${server.world.ended}}"
+    let head = "{\"build\":${json_str_lit(r.config.build)},\"revision\":${json_str_lit(r.config.revision)},\"version\":${version},\"mode\":${json_str_lit(r.config.mode.as_str())},\"diagnostics\":${json_str_lit(r.config.diagnostics.as_str())},\"compactInputs\":${r.config.compact_inputs},\"view\":${json_str_lit(view_name)},\"client\":${json_str_lit(client)},\"configured\":true,\"closed\":${r.closed},\"converged\":${r.is_converged()},\"confirmedTick\":${r.confirmed_tick()},\"handshake\":${r.config.handshake_json()},\"clock\":${clock_json}"
+    "${head},\"wireTick\":${r.wire_clock},\"snapshotTicks\":${r.config.snapshot_ticks},\"maxPrediction\":${r.config.max_prediction},\"diagnostic\":${r.interventions>0u32},\"simSteps\":{\"authority\":${r.server.authority_steps},\"replicas\":${total_replica_steps(r)}},\"hotpatches\":${r.hotpatches.summary_json()},\"ownership\":${r.ownership_json()},\"clients\":${clients_summary_json(r)},\"server\":${authority},\"slab\":${sl},${state[1u64..state.len()]}"
+}
+
+/// Parse one untrusted player envelope for both author calls and live peers.
+/// The server controls identity, sequencing and the tick at which the command commits.
+priv fn input_number(args: std.json.Value, name: str, fallback: u32) -> u32 fails { NetworkError } {
+    if args.get_view(name) is .None { return fallback }
+    let .Some(n) = arg_opt_u64(args, name) else { fail net_err("expected an unsigned integer for ${name}") }
+    if n > 4294967295u64 { fail net_err("integer out of range for ${name}") }
+    n.to_u32()
+}
+
+priv fn input_condition(args: std.json.Value) -> Option<RangeCheck> fails { NetworkError } {
+    let .Some(cv) = args.get_view("condition") else { return .None }
+    let .Object { keys, .. } = cv else { fail net_err("condition needs an observer, target, tick and meters") }
+    if keys.len() != 4u64 || cv.get_view("tick") is .None { fail net_err("condition needs an observer, target, tick and meters") }
+    let .Some(observer) = arg_opt_str(cv, "observer") else { fail net_err("condition needs an observer") }
+    let .Some(target) = arg_opt_str(cv, "target") else { fail net_err("condition needs a target") }
+    let .Some(value) = arg_opt_f64(cv, "meters") else { fail net_err("condition needs meters") }
+    if !(value >= 0.0f64 && value <= 100000.0f64) { fail net_err("invalid requested distance") }
+    .Some(RangeCheck { tick: input_number(cv, "tick", 0u32)?, observer, target, meters: value.to_f32() })
+}
+
+pub fn Room.submit_record(mut r: Room, client: str, args: std.json.Value) -> (u32, u32) fails { NetworkError } {
+    let .Some(idx) = r.find_peer(client) else { fail net_err("unknown network client") }
+    let seat = r.peers[idx].seat
+    let expected = r.peers[idx].next_seq
+    if input_number(args, "sequence", expected)? != expected { fail net_err("expected sequence ${expected}") }
+    let last = if r.peers[idx].last_requested > r.tick() { r.peers[idx].last_requested } else { r.tick() }
+    let tick = input_number(args, "tick", last + 1u32)?
+    let delay = input_number(args, "delayTicks", 0u32)?
+    let input = match (args.get_view("input"), args.get_view("command")) {
+        (.Some(v), .None) => v.to_owned()
+        (.None, .Some(cmd)) => {
+            let .Object { keys, .. } = cmd else { fail net_err("expected a command") }
+            for index in 0u64..keys.len() {
+                let key = keys[index]
+                if key == "tick" || key == "seat" || key == "id" { fail net_err("the server assigns ${key}") }
+                if key != "input" && key != "action" { fail net_err("unknown command field ${key}") }
+            }
+            if cmd.get_view("action") is .Some(_) && arg_opt_str(cmd, "action") != .Some("input") {
+                fail net_err("scripted scene expects a control record")
+            }
+            let .Some(v) = cmd.get_view("input") else { fail net_err("missing command input") }
+            v.to_owned()
+        }
+        _ => fail net_err("supply exactly one input record or command")
+    }
+    let .Object { keys, values } = input else { fail net_err("expected an input record") }
+    let axes = pe_codec.SortedMap.new<i16>()
+    let extended = false
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if key == "uiEvents" {
+            if !r.config.seats[seat.to_u64()].ui { fail net_err("seat ${seat} does not own uiEvents") }
+            let .List { items } = values[i] else { fail net_err("uiEvents must be a list") }
+            if items.len() > 32u64 || std.json.encode<std.json.Value>(values[i]).len() > 8192u64 {
+                fail net_err("seat ${seat} UI event list exceeds per-seat budget")
+            }
+            for j in 0u64..items.len() { if !items[j].is_object() { fail net_err("UI event must be an object") } }
+            extended = true
+            continue
+        }
+        if !r.config.seats[seat.to_u64()].has_axis(key) { fail net_err("seat ${seat} does not own ${key}") }
+        if !valid_id(key) || key == "params" || key == "triggers" || key == "subtick" || key == "xr" {
+            fail net_err("invalid control")
+        }
+        let .Some(value) = values[i].as_f64() else { fail net_err("input action must be a number") }
+        if !(value >= -1.0f64 && value <= 1.0f64) { fail net_err("invalid control or range, expected -1..1") }
+        let q = std.f64.round(value * 1000.0f64).to_i16()
+        if value != q.to_f64() / 1000.0f64 || q == 0i16 { extended = true }
+        if q != 0i16 { let _ = axes.insert(key.clone(), q) }
+    }
+    let raw = std.json.encode<std.json.Value>(input)
+    let command_id = "net-${pe_codec.digest_str(client)[0u64..16u64]}-${expected}"
+    let overhead = "{\"action\":\"input\",\"seat\":${seat},\"input\":,\"id\":\"${command_id}\",\"tick\":${tick}}"
+    if overhead.len() + raw.len() > 16384u64 { fail net_err("input exceeds 16 KiB") }
+    let extra = if extended { raw.clone() } else { "" }
+    let condition = input_condition(args)?
+    let sequence = r.submit_input(client, tick, delay, move axes, move condition, extra)?
+    (sequence, tick)
+}
+
+priv fn configured_ticks(args: std.json.Value, name: str, fallback: u32, low: u32, high: u32) -> u32 fails { pe_plugin.PluginError } {
+    let n = input_number(args, name, fallback) catch { e => fail net_err_to_plugin(e) }
+    if n < low || n > high { fail pe_plugin.refused("invalid_ticks", "${name} must be ${low}–${high} ticks", "{}") }
+    n
+}
+
+pub fn network_scene_path(game_text: Option<str>) -> str {
+    let scene_id = "main"
+    if game_text is .Some(game_raw) && (try std.json.Value.parse(game_raw)) is .Ok(gv) {
+        if arg_opt_str(gv, "scene") is .Some(sid) && !sid.is_empty() {
+            scene_id = move sid
+        } else if arg_opt_val(gv, "levels") is .Some(lv) {
+            if arg_opt_str(lv, "initial") is .Some(init_s) && !init_s.is_empty() {
+                scene_id = move init_s
+            }
+        }
+    }
+    "scenes/${scene_id}.scene.json"
+}
+
+pub fn RoomConfig.projection(mut cfg: RoomConfig, game_text: Option<str>, scene_text: Option<str>,
+    args: std.json.Value,
+) -> (NetworkRules, SimWorld) fails { NetworkError } {
+    // Load declarative project state, `game.play.network` rules & active scene entities.
+    let rules = NetworkRules.new()
+    let world = SimWorld.new(cfg.seed, MAX_TICKS)
+    if game_text is .Some(game_raw) {
+        if (try std.json.Value.parse(game_raw)) is .Ok(gv) {
+            if arg_opt_val(gv, "terrain") is .Some(tv) {
+                let form = arg_opt_str(tv, "form").unwrap_or("flat")
+                if form == "void" {
+                    rules.terrain_elevation = .None
+                } else {
+                    rules.terrain_elevation = .Some(arg_opt_f64(tv, "elevation").unwrap_or(0.0).to_f32())
+                }
+            } else {
+                rules.terrain_elevation = .Some(0.0f32)
+            }
+            if arg_opt_val(gv, "play") is .Some(pv) {
+                if arg_opt_val(pv, "state") is .Some(stv) && !(stv is .Null) {
+                    world.play_state_json = canonical_json_value(stv)
+                }
+                if arg_opt_val(pv, "network") is .Some(pnv) {
+                    if arg_opt_val(pnv, "relevancy") is .Some(rv) {
+                        parse_relevancy_overrides(mut cfg.relevancy, rv)
+                    }
+                    rules.merge_from_json(pnv)
+                }
+            }
+        }
+    }
+    if arg_opt_val(args, "relevancy") is .Some(rv) {
+        parse_relevancy_overrides(mut cfg.relevancy, rv)
+    }
+    cfg.relevancy.validate()?
+
+    if scene_text is .Some(scene_raw) {
+        if (try std.json.Value.parse(scene_raw)) is .Ok(sv) {
+            if arg_opt_val(sv, "entities") is .Some(.List { items }) {
+                for ei in 0u64..items.len() {
+                    let ev = items[ei]
+                    let .Some(eid) = arg_opt_str(ev, "id") else { continue }
+                    if eid.is_empty() || world.find_entity(eid) is .Some(_) { continue }
+                    let tr: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    let rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                    let sc: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+                    let vis_flag: bool = true
+                    let comps = ComponentMap.new()
+                    let parent_id: Option<str> = match rules.parents.get_view(eid) {
+                        .Some(p) => .Some(p.to_owned())
+                        .None => arg_opt_str(ev, "parent")
+                    }
+                    if parent_id is .Some(p) && !rules.parents.contains(eid) {
+                        let _ = rules.parents.insert(eid.clone(), p.clone())
+                    }
+                    if arg_opt_val(ev, "components") is .Some(cv) {
+                        if arg_opt_val(cv, "Transform") is .Some(tv) {
+                            if arg_opt_val(tv, "translation") is .Some(v) { tr = parse_f32_3(v, tr) }
+                            if arg_opt_val(tv, "rotation") is .Some(v) { rot = parse_f32_4(v, rot) }
+                            if arg_opt_val(tv, "scale") is .Some(v) { sc = parse_f32_3(v, sc) }
+                        }
+                        if arg_opt_val(cv, "Driver") is .Some(dv) {
+                            if arg_opt_bool(dv, "hidden").unwrap_or(false) { vis_flag = false }
+                            if arg_opt_str(dv, "visibility") is .Some(vs) {
+                                if !rules.entity_visibility.contains(eid) {
+                                    if parse_visibility(vs) is .Some(pv_enum) {
+                                        let _ = rules.entity_visibility.insert(eid.clone(), pv_enum)
+                                    }
+                                }
+                            }
+                            if arg_opt_val(dv, "componentVisibility") is .Some(.Object { keys: ck, values: cv_list }) {
+                                for ci in 0u64..ck.len() {
+                                    if cv_list[ci] is .Str { value } {
+                                        let scoped = "${eid}.${ck[ci]}"
+                                        if !rules.component_visibility.contains(scoped) {
+                                            if parse_visibility(value) is .Some(pv_enum) {
+                                                let _ = rules.component_visibility.insert(move scoped, pv_enum)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if arg_opt_val(dv, "components") is .Some(.Object { keys: dk, values: dvals }) {
+                                for di in 0u64..dk.len() {
+                                    comps.insert(dk[di], canonical_json_value(dvals[di]))
+                                }
+                            }
+                            if arg_opt_val(dv, "data") is .Some(datav) && !(datav is .Null) {
+                                comps.insert("data", canonical_json_value(datav))
+                            }
+                        }
+                        if arg_opt_val(cv, "Body") is .Some(bv) {
+                            let is_sensor = arg_opt_bool(bv, "sensor").unwrap_or(false)
+                            let is_enabled = arg_opt_bool(bv, "enabled").unwrap_or(true)
+                            if !is_sensor && is_enabled {
+                                let sh_v_opt = arg_opt_val(bv, "shape")
+                                let shape: OcclusionShape = match sh_v_opt {
+                                    .Some(sh) => {
+                                        let sty = arg_opt_str(sh, "type").unwrap_or("box")
+                                        if sty == "sphere" {
+                                            OcclusionShape.Sphere { radius: arg_opt_f64(sh, "radius").unwrap_or(0.5).to_f32() }
+                                        } else if sty == "capsule" {
+                                            OcclusionShape.Capsule {
+                                                radius: arg_opt_f64(sh, "radius").unwrap_or(0.35).to_f32()
+                                                half_height: arg_opt_f64(sh, "halfHeight").unwrap_or(0.5).to_f32()
+                                            }
+                                        } else if sty == "cylinder" {
+                                            OcclusionShape.Cylinder {
+                                                radius: arg_opt_f64(sh, "radius").unwrap_or(0.5).to_f32()
+                                                half_height: arg_opt_f64(sh, "halfHeight").unwrap_or(0.5).to_f32()
+                                            }
+                                        } else {
+                                            let he = match arg_opt_val(sh, "halfExtents") {
+                                                .Some(hev) => parse_f32_3(hev, [0.5f32, 0.5f32, 0.5f32])
+                                                .None => [0.5f32, 0.5f32, 0.5f32]
+                                            }
+                                            OcclusionShape.Box { hx: he[0u64], hy: he[1u64], hz: he[2u64] }
+                                        }
+                                    }
+                                    .None => OcclusionShape.Box { hx: 0.5f32, hy: 0.5f32, hz: 0.5f32 }
+                                }
+                                let oc_pos = tr
+                                if parent_id is .None {
+                                    if rules.terrain_elevation is .Some(elev) {
+                                        oc_pos[1u64] = oc_pos[1u64] + elev
+                                    }
+                                }
+                                rules.occluders.push(OcclusionBody {
+                                    id: eid.clone()
+                                    shape
+                                    default_pos: oc_pos
+                                    default_rot: rot
+                                    enabled: true
+                                })
+                            }
+                        }
+                    }
+                    let owner: Option<u32> = .None
+                    for si in 0u64..cfg.seats.len() {
+                        if cfg.seats[si].owns_entity(eid) { owner = .Some(si.to_u32()); break }
+                    }
+                    let ent = SimEntity {
+                        id: move eid
+                        translation: tr
+                        rotation: rot
+                        scale: sc
+                        velocity: [0.0f32, 0.0f32, 0.0f32]
+                        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+                        visible: vis_flag
+                        parent_id: move parent_id
+                        owner_seat: owner
+                        components: move comps
+                    }
+                    world.add_entity(move ent)
+                }
+            }
+        }
+    }
+    (move rules, move world)
+}
+
+/// Both authoring and dedicated rooms use the same seat and simulation
+/// limits. Project and manifest identity are set by the owning host.
+pub fn RoomConfig.open_args(
+    args: std.json.Value, build_id: str, default_seed: u32,
+    default_mode: str, default_diagnostics: Option<DiagnosticsMode>,
+) -> RoomConfig fails { pe_plugin.PluginError } {
+    let build = build_id.clone()
+    let seed = arg_opt_u64(args, "seed").unwrap_or(default_seed.to_u64()).to_u32()
+    // Default mode is "lockstep" matching Rust `config.rs:177` (projected requires explicit mode:"projected").
+    let mode_s = arg_opt_str(args, "mode").unwrap_or(default_mode.clone())
+    let mode = if mode_s == "lockstep" { ReplicationMode.Lockstep }
+        else if mode_s == "projected" { ReplicationMode.Projected }
+        else { fail pe_plugin.refused("invalid_mode", "mode must be lockstep or projected", "{}") }
+
+    let seats = Vec.new<SeatConfig>()
+    if arg_opt_val(args, "seats") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let sv = items[i]
+            let sc = SeatConfig.default()
+            if arg_opt_val(sv, "axes") is .Some(.List { items: ax }) {
+                for j in 0u64..ax.len() { if ax[j] is .Str { value } { sc.axes.push(value.clone()) } }
+            }
+            if arg_opt_val(sv, "entities") is .Some(.List { items: en }) {
+                for j in 0u64..en.len() { if en[j] is .Str { value } { sc.entities.push(value.clone()) } }
+            }
+            sc.ui = arg_opt_bool(sv, "ui").unwrap_or(false)
+            sc.team = arg_opt_str(sv, "team")
+            seats.push(move sc)
+        }
+    }
+    if args.get_view("seats") is .Some(_) && seats.is_empty() {
+        fail pe_plugin.refused("invalid_seats", "provide at least one seat", "{}")
+    }
+    if seats.is_empty() {
+        let s0 = SeatConfig.default()
+        s0.axes.push("moveX"); s0.axes.push("moveY"); s0.entities.push("p0")
+        seats.push(move s0)
+    }
+    let explicit_compact = arg_opt_bool(args, "compactInputs").unwrap_or(false)
+    let compact = validate_seats_with_mode(seats.view_of(), mode, explicit_compact) catch { e => fail net_err_to_plugin(e) }
+
+    let cfg = RoomConfig.default_with_seats(move seats, seed)
+    cfg.build = move build
+    cfg.mode = mode
+    cfg.compact_inputs = compact
+    if mode == .Projected { cfg.checkpoint_journal = true; cfg.retain_recording = false }
+    cfg.diagnostics = default_diagnostics ?? RoomConfig.default_diagnostics(mode, cfg.seats.len())
+    if arg_opt_str(args, "diagnostics") is .Some(ds) {
+        cfg.diagnostics = if ds == "off" { .Off } else if ds == "sampled" { .Sampled } else if ds == "all" { .All }
+            else { fail pe_plugin.refused("invalid_diagnostics", "diagnostics must be all, sampled, or off", "{}") }
+    }
+    if arg_opt_u64(args, "diagnosticsSample") is .Some(ds) { cfg.diagnostics_sample = ds }
+    if arg_opt_bool(args, "checkpointJournal") is .Some(cj) { cfg.checkpoint_journal = cj }
+    if arg_opt_bool(args, "retainRecording") is .Some(rr) { cfg.retain_recording = rr }
+    if arg_opt_u64(args, "checkpointBytes") is .Some(cb) { cfg.checkpoint_bytes = cb }
+    if arg_opt_u64(args, "checkpointOps") is .Some(co) { cfg.checkpoint_ops = co }
+    if cfg.diagnostics_sample < 1u64 || cfg.diagnostics_sample > 16u64 {
+        fail pe_plugin.refused("invalid_diagnostics", "diagnosticsSample must be 1–16", "{}")
+    }
+    if cfg.checkpoint_bytes != 0u64 && (cfg.checkpoint_bytes < 4096u64 || cfg.checkpoint_bytes > 134217728u64) {
+        fail pe_plugin.refused("invalid_checkpoint", "checkpointBytes must be 0 or 4096–134217728", "{}")
+    }
+    if cfg.checkpoint_ops > 400000u64 { fail pe_plugin.refused("invalid_checkpoint", "checkpointOps must be 0–400000", "{}") }
+    cfg.snapshot_ticks = configured_ticks(args, "snapshotTicks", 3u32, 1u32, 60u32)?
+    cfg.max_prediction = configured_ticks(args, "maxPrediction", 12u32, 1u32, 120u32)?
+    cfg.grace_ticks = configured_ticks(args, "graceTicks", 180u32, 1u32, 1800u32)?
+    cfg.lag_ticks = configured_ticks(args, "lagTicks", 24u32, 0u32, 120u32)?
+    if arg_opt_val(args, "link") is .Some(lv) {
+        cfg.link = parse_impairment(lv) catch { e => fail net_err_to_plugin(e) }
+    }
+    move cfg
+}

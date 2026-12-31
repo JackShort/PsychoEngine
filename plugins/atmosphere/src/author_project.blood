@@ -1,0 +1,524 @@
+/// The atmosphere records of a project: reading, writing and querying them.
+namespace pe_atmosphere
+
+// ============================================================================
+// Project Record Helpers (`AuthorCtx` -> `game.json` & `scenes/<scene>.scene.json`)
+// ============================================================================
+
+priv fn atmo_check_level_in_game(game_val: std.json.Value, args: std.json.Value) -> Option<str> fails { pe_plugin.PluginError } {
+    let .Some(lv) = jget(args, "level") else { return .None }
+    if lv.is_null() { return .None }
+    let .Some(level_id) = lv.as_str() else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "level must be a string" }
+    }
+    let play = jget(game_val, "play") ?? jnull()
+    let levels = jget(play, "levels") ?? jnull()
+    let scenes = jget(levels, "scenes") ?? jnull()
+    if !scenes.is_object() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "set level.configure first" }
+    }
+    let .Some(scene_val) = jget(scenes, level_id) else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${level_id}" }
+    }
+    match scene_val.as_str() {
+        .Some(sname) => .Some(sname.clone())
+        .None => fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${level_id}" }
+    }
+}
+
+priv fn atmo_scene_name_for_level(game_val: std.json.Value, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    match atmo_check_level_in_game(game_val, args)? {
+        .Some(s) => s
+        .None => (jget(game_val, "scene") ?? jstr("main")).as_str() ?? "main"
+    }
+}
+
+priv fn load_scene_record_opt(mut ctx: pe_plugin.AuthorCtx, scene_name: str) -> Option<std.json.Value> fails { pe_plugin.PluginError } {
+    match ctx.record("scenes/${scene_name}.scene.json")? {
+        .Some(stxt) => {
+            let sv = std.json.Value.parse(stxt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in scenes/${scene_name}.scene.json" }
+            }
+            .Some(move sv)
+        }
+        .None => .None
+    }
+}
+
+priv fn read_scene_atmo_comp_json(ent: std.json.Value, kind: str) -> Option<std.json.Value> {
+    let comps = jget(ent, "components") ?? jnull()
+    let key = "atmosphere.${kind}"
+    if jget(comps, "PluginData") is .Some(pd) {
+        if jget(pd, key) is .Some(v) { return .Some(v) }
+    }
+    if jget(comps, "Extensions") is .Some(ext) {
+        if jget(ext, "atmosphere") is .Some(ao) {
+            if jget(ao, kind) is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+priv fn parse_game_baseline_weather(game_val: std.json.Value) -> world.Weather {
+    let w = world.Weather.default()
+    let .Some(env) = jget(game_val, "environment") else { return w }
+    if jget(env, "fog") is .Some(v) && v.as_f64() is .Some(x) { w.fog = x.to_f32() }
+    if jget(env, "rain") is .Some(v) && v.as_f64() is .Some(x) { w.rain = x.to_f32() }
+    if jget(env, "clouds") is .Some(v) && v.as_f64() is .Some(x) { w.clouds = x.to_f32() }
+    if jget(env, "wind") is .Some(v) && v.as_f64() is .Some(x) { w.wind = x.to_f32() }
+    if jget(env, "sunStrength") is .Some(v) && v.as_f64() is .Some(x) { w.sun_strength = x.to_f32() }
+    if jget(env, "exposure") is .Some(v) && v.as_f64() is .Some(x) { w.exposure = x.to_f32() }
+    if jget(env, "sun") is .Some(v) && v is .List { items } && items.len() == 3u64 {
+        w.sun = [
+            (items[0u64].as_f64() ?? w.sun[0u64].to_f64()).to_f32(),
+            (items[1u64].as_f64() ?? w.sun[1u64].to_f64()).to_f32(),
+            (items[2u64].as_f64() ?? w.sun[2u64].to_f64()).to_f32(),
+        ]
+    }
+    if jget(env, "atmosphere") is .Some(atmo) {
+        if jget(atmo, "snow") is .Some(v) && v.as_f64() is .Some(x) { w.snow = x.to_f32() }
+        if jget(atmo, "lightning") is .Some(v) && v.as_f64() is .Some(x) { w.lightning = x.to_f32() }
+        if jget(atmo, "wetness") is .Some(v) && v.as_f64() is .Some(x) { w.wetness = .Some(x.to_f32()) }
+        if jget(atmo, "snowCover") is .Some(v) && v.as_f64() is .Some(x) { w.snow_cover = .Some(x.to_f32()) }
+        if jget(atmo, "clouds") is .Some(cl) && jget(cl, "coverage") is .Some(v) && v.as_f64() is .Some(x) {
+            w.clouds = x.to_f32()
+        }
+    }
+    w
+}
+
+priv fn build_atmo_view_from_records(
+    game_val: std.json.Value,
+    scene_opt: Option<std.json.Value>,
+) -> (AtmosphereProjectView, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<ValidationIssue>) {
+    let view = AtmosphereProjectView.default()
+    view.baseline_weather = parse_game_baseline_weather(game_val)
+    let pcfgs = jget(game_val, "pluginConfigs") ?? jobj_empty()
+    if jget(pcfgs, PLUGIN_ID) is .Some(raw_cfg) {
+        view.plugin_config_raw = .Some(jencode_canonical(raw_cfg))
+    }
+
+    let region_ids = Vec.new<str>()
+    let cloud_ids = Vec.new<str>()
+    let surface_ids = Vec.new<str>()
+    let lightning_ids = Vec.new<str>()
+    let parse_issues = Vec.new<ValidationIssue>()
+
+    if scene_opt is .Some(scene_val) {
+        if jget(scene_val, "entities") is .Some(ents_val) && ents_val is .List { items } {
+            for i in 0u64..items.len() {
+                let e = items[i]
+                let eid = (jget(e, "id") ?? jstr("")).as_str() ?? ""
+                let comps = jget(e, "components") ?? jobj_empty()
+                let tr = jget(comps, "Transform") ?? jobj_empty()
+                let pos = arg_vec3(tr, "translation", [0.0f32, 0.0f32, 0.0f32])
+                let rot: [f32; 4] = match jget(tr, "rotation") {
+                    .Some(rv) => match rv {
+                        .List { items: rvs } => if rvs.len() == 4u64 {
+                            [
+                                (rvs[0u64].as_f64() ?? 0.0).to_f32(),
+                                (rvs[1u64].as_f64() ?? 0.0).to_f32(),
+                                (rvs[2u64].as_f64() ?? 0.0).to_f32(),
+                                (rvs[3u64].as_f64() ?? 1.0).to_f32(),
+                            ]
+                        } else { ROT_IDENTITY }
+                        _ => ROT_IDENTITY
+                    }
+                    .None => ROT_IDENTITY
+                }
+                let ev = AtmosphereEntityView.new(eid, pos, rot)
+                if read_scene_atmo_comp_json(e, "WeatherRegion") is .Some(v) {
+                    region_ids.push(eid.clone())
+                    match try WeatherRegionComponent.from_json(v) {
+                        .Ok(c) => { ev.weather_region = .Some(move c) }
+                        .Err(err) => parse_issues.push(ValidationIssue {
+                            rule: "atmosphere.component"
+                            path: "scene.entities.${eid}.components.PluginData.atmosphere.WeatherRegion"
+                            message: "invalid atmosphere.WeatherRegion: ${err.message}"
+                        })
+                    }
+                }
+                if read_scene_atmo_comp_json(e, "CloudVolume") is .Some(v) {
+                    cloud_ids.push(eid.clone())
+                    match try CloudVolumeComponent.from_json(v) {
+                        .Ok(c) => { ev.cloud_volume = .Some(move c) }
+                        .Err(err) => parse_issues.push(ValidationIssue {
+                            rule: "atmosphere.component"
+                            path: "scene.entities.${eid}.components.PluginData.atmosphere.CloudVolume"
+                            message: "invalid atmosphere.CloudVolume: ${err.message}"
+                        })
+                    }
+                }
+                if read_scene_atmo_comp_json(e, "SurfaceReceiver") is .Some(v) {
+                    surface_ids.push(eid.clone())
+                    match try SurfaceReceiverComponent.from_json(v) {
+                        .Ok(c) => { ev.surface_receiver = .Some(move c) }
+                        .Err(err) => parse_issues.push(ValidationIssue {
+                            rule: "atmosphere.component"
+                            path: "scene.entities.${eid}.components.PluginData.atmosphere.SurfaceReceiver"
+                            message: "invalid atmosphere.SurfaceReceiver: ${err.message}"
+                        })
+                    }
+                }
+                if read_scene_atmo_comp_json(e, "LightningAnchor") is .Some(v) {
+                    lightning_ids.push(eid.clone())
+                    match try LightningAnchorComponent.from_json(v) {
+                        .Ok(c) => { ev.lightning_anchor = .Some(move c) }
+                        .Err(err) => parse_issues.push(ValidationIssue {
+                            rule: "atmosphere.component"
+                            path: "scene.entities.${eid}.components.PluginData.atmosphere.LightningAnchor"
+                            message: "invalid atmosphere.LightningAnchor: ${err.message}"
+                        })
+                    }
+                }
+                view.entities.push(move ev)
+            }
+        }
+    }
+    (view, region_ids, cloud_ids, surface_ids, lightning_ids, parse_issues)
+}
+
+/// Applies `atmosphere.configure` or `atmosphere.clear` to `game.json` and validates against
+/// real scene records (1:1 with `origin/main:plugins/atmosphere/src/author.rs::apply_atmosphere_edit`).
+pub fn apply_atmosphere_game_edit(
+    game_val: std.json.Value,
+    scene_opt: Option<std.json.Value>,
+    op: str,
+    args: std.json.Value,
+    rev: str,
+) -> (std.json.Value, std.json.Value) fails { pe_plugin.PluginError } {
+    if !game_val.is_object() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "game.json must be a JSON object" }
+    }
+    let level_val = jget(args, "level") ?? jnull()
+    let updated_game = jclone(game_val)
+    let pcfgs = jget(updated_game, "pluginConfigs") ?? jobj_empty()
+    if !pcfgs.is_object() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "game.pluginConfigs must be a JSON object" }
+    }
+
+    if op == "atmosphere.configure" {
+        let .Some(raw_val) = jget(args, "value") else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "atmosphere.configure requires value: object" }
+        }
+        let cfg = AtmosphereConfig.from_json(raw_val) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+        }
+        cfg.validate() catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+        }
+        let norm_cfg = jclone(raw_val)
+        jset(mut pcfgs, PLUGIN_ID, jclone(norm_cfg))
+        jset(mut updated_game, "pluginConfigs", move pcfgs)
+
+        // Validate updated game against real scene entities (attach targets, components, caps)
+        let (view, _, _, _, _, parse_issues) = build_atmo_view_from_records(updated_game, scene_opt)
+        if !parse_issues.is_empty() {
+            fail pe_plugin.PluginError.ValidationFailed { reason: parse_issues[0u64].message.clone() }
+        }
+        let issues = validate_project_issues(view)
+        if !issues.is_empty() {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "atmosphere config invalid for project: ${issues[0u64].message}" }
+        }
+
+        let out = JObj.new()
+        out.put("op", jstr(op))
+        out.put("level", move level_val)
+        out.put("revision", jstr(rev))
+        out.put("active", jbool(cfg.active))
+        match cfg.preset {
+            .Some(p) => out.put("preset", jstr(p))
+            .None => out.put("preset", jnull())
+        }
+        out.put("regions", ju64(cfg.regions.len()))
+        out.put("clouds", ju64(cfg.clouds.len()))
+        out.put("surfaces", ju64(cfg.surfaces.len()))
+        out.put("strikes", ju64(cfg.strikes.len()))
+        return (updated_game, out.build())
+    }
+
+    if op == "atmosphere.clear" {
+        if !jhas(pcfgs, PLUGIN_ID) {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "game.pluginConfigs.atmosphere is not configured" }
+        }
+        let _ = jremove(mut pcfgs, PLUGIN_ID)
+        jset(mut updated_game, "pluginConfigs", move pcfgs)
+        let out = JObj.new()
+        out.put("op", jstr(op))
+        out.put("level", move level_val)
+        out.put("revision", jstr(rev))
+        out.put("cleared", jbool(true))
+        return (updated_game, out.build())
+    }
+
+    fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: op.clone() }
+}
+
+priv fn jstr_array(xs: [str]) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { out.push(jstr(xs[i])) }
+    jlist(move out)
+}
+
+/// Inspects a project from raw `game.json` and `scenes/<scene>.scene.json` records
+/// (1:1 with `origin/main:plugins/atmosphere/src/author.rs::inspect_authored`).
+pub fn inspect_atmosphere_records(
+    rev: str,
+    game_val: std.json.Value,
+    scene_opt: Option<std.json.Value>,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let (view, region_ids, cloud_ids, surface_ids, lightning_ids, parse_issues) =
+        build_atmo_view_from_records(game_val, scene_opt)
+    let pcfgs = jget(game_val, "pluginConfigs") ?? jobj_empty()
+    let raw_cfg_opt = jget(pcfgs, PLUGIN_ID)
+    let configured = false
+    let config_out = jnull()
+    if raw_cfg_opt is .Some(rv) {
+        if !(rv.as_bool() == .Some(false)) {
+            let _ = AtmosphereConfig.from_json(rv) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            }
+            configured = true
+            config_out = jclone(rv)
+        }
+    }
+    let active = is_project_active(view)
+    let issues = validate_project_issues(view)
+    let issue_rows = Vec.with_capacity<std.json.Value>(issues.len() + parse_issues.len())
+    for i in 0u64..issues.len() {
+        let im = JObj.new()
+        im.put("rule", jstr(issues[i].rule))
+        im.put("path", jstr(issues[i].path))
+        im.put("message", jstr(issues[i].message))
+        issue_rows.push(im.build())
+    }
+    for i in 0u64..parse_issues.len() {
+        let im = JObj.new()
+        im.put("rule", jstr(parse_issues[i].rule))
+        im.put("path", jstr(parse_issues[i].path))
+        im.put("message", jstr(parse_issues[i].message))
+        issue_rows.push(im.build())
+    }
+
+    let ents = JObj.new()
+    ents.put("weatherRegions", jstr_array(region_ids.view_of()))
+    ents.put("cloudVolumes", jstr_array(cloud_ids.view_of()))
+    ents.put("surfaceReceivers", jstr_array(surface_ids.view_of()))
+    ents.put("lightningAnchors", jstr_array(lightning_ids.view_of()))
+
+    let lim = JObj.new()
+    lim.put("maxRegions", ju64(CAP))
+    lim.put("maxClouds", ju64(CAP))
+    lim.put("maxSurfaces", ju64(CAP))
+    lim.put("maxStrikes", ju64(CAP))
+    lim.put("maxGridCells", ju32(MAX_GRID_CELLS))
+    lim.put("stormGpuBytes", ju64(STORM_GPU_BYTES))
+    lim.put("travelGpuBytes", ju64(TRAVEL_GPU_BYTES))
+
+    let out = JObj.new()
+    out.put("revision", jstr(rev))
+    out.put("configured", jbool(configured))
+    out.put("active", jbool(active))
+    out.put("config", move config_out)
+    out.put("entities", ents.build())
+    out.put("issues", jlist(move issue_rows))
+    out.put("limits", lim.build())
+    out.build()
+}
+
+/// Samples authored atmosphere configuration & scene entities at `tick` for `atmosphere.sample` / `atmosphere.query`.
+pub fn sample_atmosphere_records(
+    rev: str,
+    game_val: std.json.Value,
+    scene_opt: Option<std.json.Value>,
+    args: std.json.Value,
+    include_live: bool,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let pts_v = jget(args, "points") ?? jnull()
+    let pts = Vec.new<[f32; 3]>()
+    match pts_v {
+        .List { items } => {
+            if items.len() == 0u64 {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "points expects at least 1 entry" }
+            }
+            for i in 0u64..items.len() {
+                let p = check_xyz(items[i], "points", -100_000.0, 100_000.0) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+                }
+                pts.push([p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()])
+            }
+        }
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "points must be an array" }
+    }
+    let tick = arg_u32(args, "tick", 0u32)
+    let secs = tick.to_f32() / 60.0f32
+    let (view, _, _, _, _, parse_issues) = build_atmo_view_from_records(game_val, scene_opt)
+    if !parse_issues.is_empty() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: parse_issues[0u64].message.clone() }
+    }
+    let cfg = match view.plugin_config_raw {
+        .Some(raw) => {
+            if raw.trim() == "false" {
+                let d = AtmosphereConfig.default()
+                d.active = false
+                d
+            } else {
+                AtmosphereConfig.from_json_str(raw) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+                }
+            }
+        }
+        .None => AtmosphereConfig.default()
+    }
+    let state = AtmosphereState.from_project(view, cfg) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+    }
+    state.tick = tick
+    state.sync_packet_header(tick)
+    state.update_strikes(tick)
+    state.update_bolts()
+
+    let samples = Vec.with_capacity<std.json.Value>(pts.len())
+    for i in 0u64..pts.len() {
+        samples.push(sample_point_json(state, pts[i], secs))
+    }
+    let out = JObj.new()
+    out.put("revision", jstr(rev))
+    out.put("tick", ju32(tick))
+    out.put("seconds", jf32(secs))
+    out.put("active", jbool(state.active))
+    out.put("samples", jlist(move samples))
+    if include_live {
+        let lights = Vec.new<pe_plugin.PluginLight>()
+        pe_plugin.LightFeed.collect_lights(state, mut lights)
+        let lrows = Vec.with_capacity<std.json.Value>(lights.len())
+        for i in 0u64..lights.len() {
+            let l = lights[i]
+            let lm = JObj.new()
+            lm.put("id", ju32(l.id))
+            lm.put("priority", ju32(l.priority))
+            lm.put("position", jvec3(l.position.to_array()))
+            lm.put("radius", jf32(l.radius))
+            lm.put("color", jvec3(l.color.to_array()))
+            lm.put("lumens", jf32(l.lumens))
+            lm.put("previousLumens", jf32(l.previous_lumens))
+            lm.put("scattering", jf32(l.scattering))
+            lrows.push(lm.build())
+        }
+        out.put("lights", jlist(move lrows))
+        out.put("status", state.status_query())
+        out.put("budget", state.budget_query())
+    }
+    out.build()
+}
+
+priv fn parse_live_query_points(args_json: str) -> Vec<[f32; 3]> fails { pe_plugin.PluginError } {
+    let args = std.json.Value.parse(args_json) catch {
+        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed atmosphere.query JSON" }
+    }
+    let pts_v = jget(args, "points") ?? jnull()
+    let pts = Vec.new<[f32; 3]>()
+    match pts_v {
+        .List { items } => {
+            if items.len() == 0u64 {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "points expects at least 1 entry" }
+            }
+            for i in 0u64..items.len() {
+                let p = check_xyz(items[i], "points", -100_000.0, 100_000.0) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+                }
+                pts.push([p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()])
+            }
+        }
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "points must be an array" }
+    }
+    pts
+}
+
+/// Evaluates `atmosphere.query` directly against a borrowed live `AtmosphereState` + `tick`
+/// without copying state (1:1 port of `origin/main:plugins/atmosphere/src/author.rs::query_live`).
+pub fn query_live_atmosphere_state(
+    state: AtmosphereState,
+    tick: u32,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let pts = parse_live_query_points(args_json)?
+    let secs = tick.to_f32() / 60.0f32
+    let samples = Vec.with_capacity<std.json.Value>(pts.len())
+    for i in 0u64..pts.len() {
+        samples.push(sample_point_json(state, pts[i], secs))
+    }
+    let lights = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(state, mut lights)
+    let lrows = Vec.with_capacity<std.json.Value>(lights.len())
+    for i in 0u64..lights.len() {
+        let l = lights[i]
+        let lm = JObj.new()
+        lm.put("id", ju32(l.id))
+        lm.put("priority", ju32(l.priority))
+        lm.put("position", jvec3(l.position.to_array()))
+        lm.put("radius", jf32(l.radius))
+        lm.put("color", jvec3(l.color.to_array()))
+        lm.put("lumens", jf32(l.lumens))
+        lm.put("previousLumens", jf32(l.previous_lumens))
+        lm.put("scattering", jf32(l.scattering))
+        lrows.push(lm.build())
+    }
+    let out = JObj.new()
+    out.put("tick", ju32(tick))
+    out.put("active", jbool(state.active))
+    out.put("samples", jlist(move samples))
+    out.put("lights", jlist(move lrows))
+    out.put("status", state.status_query())
+    out.put("budget", state.budget_query())
+    jencode_canonical(out.build())
+}
+
+/// Evaluates `atmosphere.query` when the atmosphere plugin is dormant/inactive on a live run.
+pub fn query_live_atmosphere_inactive(tick: u32, args_json: str) -> str fails { pe_plugin.PluginError } {
+    let pts = parse_live_query_points(args_json)?
+    let samples = Vec.with_capacity<std.json.Value>(pts.len())
+    for i in 0u64..pts.len() {
+        let row = JObj.new()
+        row.put("point", jvec3(pts[i]))
+        row.put("active", jbool(false))
+        samples.push(row.build())
+    }
+    let out = JObj.new()
+    out.put("tick", ju32(tick))
+    out.put("active", jbool(false))
+    out.put("samples", jlist(move samples))
+    out.put("lights", jlist(Vec.new<std.json.Value>()))
+    out.put("status", jnull())
+    out.put("budget", jnull())
+    jencode_canonical(out.build())
+}
+
+/// Evaluates `atmosphere.query` directly against a committed live `Option<AtmosphereState>` + `tick`.
+pub fn query_live_atmosphere(
+    state_opt: Option<AtmosphereState>,
+    tick: u32,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    match state_opt {
+        .Some(state) => query_live_atmosphere_state(state, tick, args_json)?
+        .None => query_live_atmosphere_inactive(tick, args_json)?
+    }
+}
+
+/// Live `world.PluginTick` adapter matching `pe_ocean.query_water` for `targets/pe/src/world_plugins.blood`
+/// and `packages/engine/src/run_reads.blood`.
+pub fn query_atmosphere_sim(
+    state_opt: Option<std.Cow<SimState>>,
+    args_json: str,
+    at: world.PluginTick,
+) -> Result<str, str> {
+    let res = match state_opt {
+        .Some(st) => try query_live_atmosphere_state(st.view().atmosphere, at.tick, args_json)
+        .None => try query_live_atmosphere_inactive(at.tick, args_json)
+    }
+    match res {
+        .Ok(s) => .Ok(s)
+        .Err(e) => .Err("${e}")
+    }
+}

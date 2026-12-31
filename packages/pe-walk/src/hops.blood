@@ -1,0 +1,251 @@
+/// Hops, drops and climbs between floors, and the check of their course.
+namespace pe_walk
+
+// ============================================================================
+// Airborne & Climbing Traversal Courses (`hop.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum HopForm {
+    Arc { time: f32, launch: f32 }
+    Rise
+    Descend
+    Fall
+}
+
+@derive(Copy, Eq, Show)
+pub struct HopCourse {
+    pub form: HopForm
+    pub a: [f32; 3]
+    pub b: [f32; 3]
+    pub first: u32
+    pub second: u32
+    pub gravity: f32
+}
+
+@deterministic
+priv fn hop_tick_count(length: f32, speed: f32) -> u32 {
+    let c = std.f32.ceil(length * SIM_HZ / speed).to_u32()
+    if c < 1u32 { 1u32 } else { c }
+}
+
+@deterministic
+pub fn HopCourse.new(t: Traversal, kind: LinkKind, a: [f32; 3], b: [f32; 3]) -> HopCourse fails { NavError } {
+    let g = t.gravity
+    let rise = b[1u64] - a[1u64]
+    let across = horiz_dist(a, b)
+    match kind {
+        .Jump => {
+            let over = std.f32.sqrt(2.0f32 * pe_math.f32_max(rise, 0.0f32) / g) + 0.12f32
+            let off = (HOP_LAUNCH + std.f32.sqrt(HOP_LAUNCH * HOP_LAUNCH + 2.0f32 * g * pe_math.f32_max(-rise, 0.0f32))) / g
+            let time = pe_math.f32_max(pe_math.f32_max(across / t.air_speed, over), off)
+            let launch = rise / time + 0.5f32 * g * time
+            HopCourse { form: .Arc { time, launch }, a, b, first: std.f32.ceil(time * SIM_HZ).to_u32(), second: 0u32, gravity: g }
+        }
+        .Drop => {
+            if rise >= -0.01f32 { fail nav_err("dropRises") }
+            HopCourse {
+                form: .Fall
+                a, b
+                first: hop_tick_count(across, t.air_speed)
+                second: std.f32.ceil(std.f32.sqrt(2.0f32 * (-rise) / g) * SIM_HZ).to_u32()
+                gravity: g
+            }
+        }
+        .Climb | .Ladder => {
+            if rise > 0.01f32 {
+                HopCourse {
+                    form: .Rise
+                    a, b
+                    first: hop_tick_count(rise + HOP_LIFT, t.climb_speed)
+                    second: hop_tick_count(across, t.climb_speed)
+                    gravity: g
+                }
+            } else if rise < -0.01f32 {
+                HopCourse {
+                    form: .Descend
+                    a, b
+                    first: hop_tick_count(across, t.climb_speed)
+                    second: hop_tick_count(-rise + HOP_LIFT, t.climb_speed)
+                    gravity: g
+                }
+            } else {
+                fail nav_err("levelClimb")
+            }
+        }
+        _ => fail nav_err("notTraversal")
+    }
+}
+
+@deterministic @inline pub fn HopCourse.ticks(c: HopCourse) -> u32 { c.first + c.second }
+
+@deterministic
+priv fn part_ratio(i: u32, n: u32) -> f32 {
+    let m = if i < n { i } else { n }
+    let d = if n < 1u32 { 1u32 } else { n }
+    m.to_f32() / d.to_f32()
+}
+
+@deterministic
+pub fn HopCourse.at(c: HopCourse, k: u32) -> [f32; 3] {
+    let a = c.a
+    let b = c.b
+    if k >= c.ticks() {
+        return match c.form {
+            .Rise => [b[0u64], b[1u64] + HOP_LIFT, b[2u64]]
+            _ => b
+        }
+    }
+    let late = if k > c.first { k - c.first } else { 0u32 }
+    match c.form {
+        .Arc { time, launch } => {
+            let u = part_ratio(k, c.first)
+            let s = time * u
+            [a[0u64] + (b[0u64] - a[0u64]) * u, a[1u64] + launch * s - 0.5f32 * c.gravity * s * s, a[2u64] + (b[2u64] - a[2u64]) * u]
+        }
+        .Rise => {
+            let top = b[1u64] + HOP_LIFT
+            if k <= c.first {
+                [a[0u64], a[1u64] + (top - a[1u64]) * part_ratio(k, c.first), a[2u64]]
+            } else {
+                let u = part_ratio(late, c.second)
+                [a[0u64] + (b[0u64] - a[0u64]) * u, top, a[2u64] + (b[2u64] - a[2u64]) * u]
+            }
+        }
+        .Descend => {
+            let top = a[1u64] + HOP_LIFT
+            if k <= c.first {
+                let u = part_ratio(k, c.first)
+                [a[0u64] + (b[0u64] - a[0u64]) * u, a[1u64] + HOP_LIFT * u, a[2u64] + (b[2u64] - a[2u64]) * u]
+            } else {
+                [b[0u64], top + (b[1u64] - top) * part_ratio(late, c.second), b[2u64]]
+            }
+        }
+        .Fall => {
+            if k <= c.first {
+                let u = part_ratio(k, c.first)
+                [a[0u64] + (b[0u64] - a[0u64]) * u, a[1u64], a[2u64] + (b[2u64] - a[2u64]) * u]
+            } else {
+                let s = late.to_f32() / SIM_HZ
+                [b[0u64], pe_math.f32_max(a[1u64] - 0.5f32 * c.gravity * s * s, b[1u64]), b[2u64]]
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn HopCourse.path(c: HopCourse) -> Vec<[f32; 3]> {
+    let n = c.ticks()
+    let out = Vec.new<[f32; 3]>()
+    match c.form {
+        .Arc { .. } => {
+            let pieces = if n < 2u32 { 2u32 } else if n > 8u32 { 8u32 } else { n }
+            for i in 0u32..=pieces { out.push(c.at(n * i / pieces)) }
+        }
+        .Rise => {
+            out.push(c.a)
+            out.push(c.at(c.first))
+            out.push(c.at(n))
+            out.push(c.b)
+        }
+        _ => {
+            out.push(c.a)
+            out.push(c.at(c.first))
+            out.push(c.b)
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn HopCourse.length(c: HopCourse) -> f32 {
+    let pts = c.path()
+    let sum = 0.0f32
+    for i in 1u64..pts.len() {
+        sum = sum + pe_math.Vec3.from_array(pts[i]).sub(pe_math.Vec3.from_array(pts[i - 1u64])).length()
+    }
+    sum
+}
+
+@deterministic
+pub fn hop_controller(p: Profile, displacement: [f32; 3]) -> CharacterMove {
+    CharacterMove {
+        displacement
+        step_height: 0.0f32
+        snap_distance: 0.0f32
+        max_slope_degrees: p.max_slope_degrees
+        carry: false
+    }
+}
+
+@deterministic
+pub fn hop_fall(p: Profile, k: u32) -> CharacterMove {
+    let drop = pe_math.f32_min(p.traversal.gravity * (k.to_f32() - 0.5f32) / (SIM_HZ * SIM_HZ), 0.5f32)
+    hop_controller(p, [0.0f32, -drop, 0.0f32])
+}
+
+@deterministic
+pub fn hop_cost_mm(t: Traversal, link: NavLink, c: HopCourse) -> u32 {
+    let extra = t.penalty(link.kind, c.a, c.b) + link.extra_cost
+    let d_straight = mm_dist(c.a, c.b)
+    let d_path = round_f32_ties_away(c.length() * 1000.0f32).to_u32()
+    let base = if d_straight > d_path { d_straight } else { d_path }
+    let base1 = if base < 1u32 { 1u32 } else { base }
+    base1 + round_f32_ties_away(extra * 1000.0f32).to_u32()
+}
+
+@deterministic
+pub fn BakeContext.check_course<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, c: HopCourse) -> Option<str> {
+    let ground = ctx.ground && p.terrain && !G.is_void(ctx.terrain)
+    let pts = c.path()
+    for i in 1u64..pts.len() {
+        let a = pts[i - 1u64]
+        let b = pts[i]
+        if ground {
+            let pieces = pe_math.f32_max(std.f32.ceil(horiz_dist(a, b) / 0.25f32), 1.0f32).to_u32()
+            for k in 1u32..pieces {
+                let q = point_lerp(a, b, k.to_f32() / pieces.to_f32())
+                if G.between(ctx.terrain, pe_math.Vec3.from_array(a), pe_math.Vec3.from_array(q), 0.01f32) {
+                    return .Some("terrainClearance")
+                }
+            }
+        }
+        if !ctx.empty && ctx.all.blocked(p, a, b, NO_PLACE) is .Some(_) {
+            return .Some("staticClearance")
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn BakeContext.inspect_hop<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, link: NavLink, a: [f32; 3], b: [f32; 3]) -> Result<u32, str> {
+    let fwd = match try HopCourse.new(p.traversal, link.kind, a, b) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e.message)
+    }
+    if ctx.check_course(p, fwd) is .Some(reason) { return .Err(reason) }
+    if link.bidirectional {
+        let back = match try HopCourse.new(p.traversal, link.kind, b, a) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e.message)
+        }
+        if ctx.check_course(p, back) is .Some(reason) { return .Err(reason) }
+    }
+    .Ok(hop_cost_mm(p.traversal, link, fwd))
+}
+
+@deterministic
+pub fn generated_hop_link(kind: LinkKind, from: u32, to: u32, a: [f32; 3], b: [f32; 3], width: f32) -> NavLink {
+    let tag = kind.tag()
+    NavLink {
+        id: "${tag}-${from}-${to}"
+        kind
+        from: a
+        to: b
+        body: .None
+        ride: .None
+        width
+        bidirectional: false
+        extra_cost: 0.0f32
+    }
+}

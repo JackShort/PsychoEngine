@@ -1,0 +1,390 @@
+/// Puts the changes of a script into the world.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Section 4: Full `ScriptChanges` Application + Coalesced `OP_SET` + Queries
+// ---------------------------------------------------------------------------
+
+priv fn parse_mass_props_full(text: str) -> Result<MassProperties, str> {
+    let .Ok(v) = json_parse(text) else { return .Err("massProperties: invalid JSON") }
+    let issues = Vec.new<Issue>()
+    let .Some(fields) = Fields.of(move v, "massProperties", mut issues) else { return .Err("massProperties: must be an object") }
+    let patch = read_mass(mut fields)
+    fields.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Ok(patch)
+}
+
+/// Early Venom games wrote vector actions using the field names on BodyAction.
+/// Normalize that spelling before the same checked decoder reads both forms.
+priv fn body_action_payload(move item: std.json.Value) -> std.json.Value {
+    if item.get_view("value") is .Some(_) { return move item }
+    let .Some(.Str { value: kind }) = item.get_view("type") else { return move item }
+    let alias = match kind {
+        "velocity" | "impulse" | "force" => "v"
+        "angularVelocity" | "angularImpulse" | "torque" => "w"
+        _ => return move item
+    }
+    match move item {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() { if keys[i] == alias { keys[i] = "value"; break } }
+            .Object { keys: move keys, values: move values }
+        }
+        other => move other
+    }
+}
+
+priv fn parse_actions_full(text: str) -> Result<Vec<BodyAction>, str> {
+    let .Ok(.List { items }) = json_parse(text) else { return .Err("actions: must be a JSON array") }
+    let out = Vec.with_capacity<BodyAction>(items.len())
+    let issues = Vec.new<Issue>()
+    for i in 0u64..items.len() {
+        let item = body_action_payload(std.mem.replace(mut items[i], std.json.Value.Null))
+        let .Some(action) = BodyAction.from_json(move item, "actions[${i}]", mut issues) else {
+            if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+            return .Err("actions[${i}]: invalid action")
+        }
+        out.push(move action)
+    }
+    .Ok(move out)
+}
+
+
+priv fn apply_set_row_into_change(r: pe.CommandRow, changes: ScriptChanges, mut ch: ActorChange) -> Result<(), str> {
+    let is_null = (r.flags & pe.ROW_NULL) != 0u32
+    let v3: [f32; 3] = [r.at[0u64], r.at[1u64], r.at[2u64]]
+    let f = r.field
+    if f == pe.FIELD_TRANSLATION { ch.translation = .Some(v3) }
+    else if f == pe.FIELD_ROTATION { ch.rotation = .Some(r.at) }
+    else if f == pe.FIELD_SCALE { ch.scale = .Some(v3) }
+    else if f == pe.FIELD_SNAP { ch.snap = r.at[0u64] != 0.0f32 }
+    else if f == pe.FIELD_FLIGHT { ch.flight_json = .Some(if is_null { "null" } else { changes.text(r.data) }) }
+    else if f == pe.FIELD_CLIP { ch.clip = .Some(if is_null { "" } else { changes.text(r.data) }) }
+    else if f == pe.FIELD_SECONDS { ch.seconds = .Some(r.at[0u64]) }
+    else if f == pe.FIELD_ANIMATION { ch.animation_json = .Some(if is_null { "null" } else { changes.text(r.data) }) }
+    else if f == pe.FIELD_VISIBLE { ch.visible = .Some(r.at[0u64] != 0.0f32) }
+    else if f == pe.FIELD_OPACITY { ch.opacity = .Some(r.at[0u64]) }
+    else if f == pe.FIELD_SORT_OFFSET { ch.sort_offset = .Some(r.at[0u64]) }
+    else if f == FIELD_BILLBOARD {
+        if r.flags & pe.ROW_EFFECT != 0u32 {
+            let b = Billboard { axis: .Some(v3) }
+            b.validate()?
+            ch.billboard = .Some(.Some(b))
+        } else if is_null { ch.billboard = .Some(.None) }
+        else { ch.billboard = .Some(.Some(Billboard.from_json(changes.text(r.data))?)) }
+    }
+    else if f == pe.FIELD_TINT { ch.tint = .Some(v3) }
+    else if f == pe.FIELD_EMISSION { ch.emission = .Some(r.at[0u64]) }
+    else if f == pe.FIELD_ROUGHNESS { ch.roughness = .Some(if is_null { .None } else { .Some(r.at[0u64]) }) }
+    else if f == pe.FIELD_METALLIC { ch.metallic = .Some(if is_null { .None } else { .Some(r.at[0u64]) }) }
+    else if f == pe.FIELD_WETNESS { ch.wetness = .Some(if is_null { .None } else { .Some(r.at[0u64]) }) }
+    else if f == pe.FIELD_WETNESS_DIRECT { ch.wetness_direct = .Some(if is_null { .None } else { .Some(r.at[0u64] != 0.0f32) }) }
+    else if f == pe.FIELD_LAYER_BLEND { ch.layer_blend = .Some(if is_null { .None } else { .Some(r.at[0u64]) }) }
+    else if f == pe.FIELD_LAYER_BLEND_OFFSET { ch.layer_blend_offset = .Some(if is_null { .None } else { .Some(r.at[0u64]) }) }
+    else if f == pe.FIELD_MATERIALS { ch.materials_json = .Some(changes.text(r.data)) }
+    else if f == pe.FIELD_LIGHT {
+        if r.flags & pe.ROW_EFFECT != 0u32 { ch.light_lumens = .Some(r.at[0u64]); ch.light_json = .None }
+        else { ch.light_json = .Some(changes.text(r.data)); ch.light_lumens = .None }
+    }
+    else if f == pe.FIELD_EMITTER {
+        if r.flags & pe.ROW_EFFECT != 0u32 { ch.emitter_rate = .Some(r.at[0u64]); ch.emitter_json = .None }
+        else { ch.emitter_json = .Some(changes.text(r.data)); ch.emitter_rate = .None }
+    }
+    else if f == pe.FIELD_ENABLED { ch.enabled = .Some(r.at[0u64] != 0.0f32) }
+    else if f == pe.FIELD_VELOCITY { ch.velocity = .Some(v3) }
+    else if f == pe.FIELD_ANGULAR_VELOCITY { ch.angular_velocity = .Some(v3) }
+    else if f == pe.FIELD_IMPULSE { ch.impulse = .Some(v3) }
+    else if f == pe.FIELD_FORCE { ch.force = .Some(v3) }
+    else if f == pe.FIELD_TORQUE { ch.torque = .Some(v3) }
+    else if f == pe.FIELD_ACTIONS {
+        let acts = parse_actions_full(changes.text(r.data))?
+        for ai in 0u64..acts.len() { ch.actions.push(acts[ai].clone()) }
+    }
+    else if f == pe.FIELD_NAVIGATE { ch.navigate_json = .Some(changes.text(r.data)) }
+    else if f == pe.FIELD_MASS { ch.mass = .Some(r.at[0u64]) }
+    else if f == pe.FIELD_INERTIA { ch.inertia = .Some(v3) }
+    else if f == pe.FIELD_INERTIA_ORIENTATION { ch.inertia_orientation = .Some(r.at) }
+    else if f == pe.FIELD_CENTER_OF_MASS { ch.center_of_mass = .Some(v3) }
+    else if f == pe.FIELD_MASS_PROPERTIES { ch.mass_properties = .Some(parse_mass_props_full(changes.text(r.data))?) }
+    else if f == pe.FIELD_SECTION_MASK { ch.section_mask = .Some(r.number) }
+    else if f == pe.FIELD_FRAME { ch.frame = .Some(if is_null { .None } else { .Some(changes.text(r.data)) }) }
+    .Ok(())
+}
+
+priv fn Arcade.command_actor(a: Arcade, row: u64, id: str) -> Option<u64> {
+    if a.poses.actor_count() == a.sdk.actor_count() && a.poses.actor_at_row(row, id) is .Some(i)
+        && a.sdk.actor(i).id == id { return .Some(i) }
+    a.actor_index(id)
+}
+
+/// Applies ALL validated `ScriptChanges` rows onto `Arcade` following `docs/scripts-in-the-world.md` Section 4:
+/// - `changes.log` (`entity.spawn`, `entity.destroy`, `message.sent`, `timer.cancelled`) emitted before `OP_EVENT`
+/// - `OP_SPAWN` resets actor pose/life (`poses.begin_life`) & body/visual state
+/// - Consecutive `OP_SET` rows for the same actor are coalesced into a single `ActorChange` + one `wish_actor` call
+/// - `OP_DESTROY` hides & disables actor
+/// - `OP_PUT` areas (`PUT_CAMERA` via `Lens.from_json`, `PUT_UI` with scaled 32 KiB limit, etc.)
+/// - `OP_JOINT` via `Physics.apply_joint_edit` (create, tune, break limits, or `null` removal)
+/// - `OP_EVENT`, `OP_SOUND` (via `arcade_enqueue_sound_order`), `OP_NPC` (via `plan.owner_actor`), `OP_SEQUENCE`, `OP_FINISH`.
+pub fn Arcade.apply_script_changes_full(
+    mut a: Arcade,
+    plan: ScriptPlan,
+    changes: ScriptChanges,
+    tick: u32,
+    mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), str> {
+    // 1. Emit script log entries (`entity.spawn`, `entity.destroy`, `message.sent`, `timer.cancelled`) first.
+    for li in 0u64..changes.log.len() {
+        let ev = changes.log[li]
+        events.push(SimEvent.new(ev.tick, ev.kind, ev.detail))
+    }
+
+    // 2. Carry out committed rows in exact order, coalescing adjacent `OP_SET` rows per actor.
+    let people = Vec.new<(str, str)>()
+    let nrows = changes.rows.len()
+    let ri: u64 = 0u64
+    while ri < nrows {
+        let r = changes.rows[ri]
+        if r.op == pe.OP_SPAWN {
+            let idx = r.target.index.to_u64()
+            if idx < plan.actors.len() {
+                let sa = plan.actors[idx]
+                if a.command_actor(idx, sa.id) is .Some(ai) {
+                    a.sdk.set_active(ai, true)
+                    let seen = a.sdk.edit_spot(ai)
+                    seen[0u64].visible = sa.visible
+                    let own = a.sdk.edit_actor(ai)
+                    own[0u64].generation = r.target.generation
+                    // #if pe-mesh-patches
+                    a.wishes.cancel_patch(ai)
+                    // #endif pe-mesh-patches
+                    a.poses.begin_life(ai, r.target.generation)
+                    let ch = ActorChange.none()
+                    ch.translation = .Some(sa.pose.translation)
+                    ch.rotation = .Some(sa.pose.rotation)
+                    ch.scale = .Some(sa.pose.scale)
+                    ch.visible = .Some(sa.visible)
+                    ch.snap = true
+                    if sa.body {
+                        ch.enabled = .Some(true)
+                        ch.velocity = .Some(sa.velocity)
+                        ch.angular_velocity = .Some(sa.angular_velocity)
+                    }
+                    a.wish_actor(ai, move ch)?
+                }
+            }
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_DESTROY {
+            let idx = r.target.index.to_u64()
+            if idx < plan.actors.len() {
+                let sa = plan.actors[idx]
+                if a.command_actor(idx, sa.id) is .Some(ai) {
+                    a.sdk.set_active(ai, false)
+                    let own = a.sdk.edit_spot(ai)
+                    own[0u64].visible = false
+                    let ch = ActorChange.none()
+                    ch.visible = .Some(false)
+                    // #if pe-mesh-patches
+                    a.wish_patch(ai, .None)?
+                    // #endif pe-mesh-patches
+                    ch.snap = true
+                    if sa.body { ch.enabled = .Some(false) }
+                    a.wish_actor(ai, move ch)?
+                }
+            }
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_SET {
+            let target_idx = r.target.index
+            let idx = target_idx.to_u64()
+            if idx >= plan.actors.len() {
+                ri += 1u64
+                continue
+            }
+            let id = plan.actors[idx].id
+            let .Some(ai) = a.command_actor(idx, id) else { return .Err("unknown actor ${id}") }
+            let ch = ActorChange.none()
+            let start = ri
+            let (named, painted) = (0u64, 0u64)
+            while ri < nrows && changes.rows[ri].op == pe.OP_SET && changes.rows[ri].target.index == target_idx {
+                // #if pe-mesh-patches
+                if changes.rows[ri].field == FIELD_PATCH {
+                    let payload = read_patch(changes.rows[ri], changes.data.view_of())?
+                    a.wish_patch(ai, move payload)?
+                    ri += 1u64
+                    continue
+                }
+                // #endif pe-mesh-patches
+                if changes.rows[ri].flags == pe.ROW_EXPRESSION { named += 1u64 }
+                else if changes.rows[ri].flags == pe.ROW_PARAM { painted += 1u64 }
+                else { apply_set_row_into_change(changes.rows[ri], changes, mut ch)? }
+                ri += 1u64
+            }
+            if named + painted != 0u64 {
+                let rows = changes.rows.view_of()[start..ri]
+                if named != 0u64 { ch.expression_rows = a.collect_expressions(ai, id, rows, changes.data.view_of(), ch.animation_json is .Some(_)) }
+                if painted != 0u64 { ch.param_rows = a.collect_params(id, rows, changes.data.view_of(), ch.materials_json is .Some(_)) }
+                if named + painted == rows.len() && ch.expression_rows.len() == 0u64 && ch.param_rows.len() == 0u64 { continue }
+            }
+            a.wish_actor(ai, move ch)?
+            continue
+        }
+        if r.op == pe.OP_PUT {
+            if r.field == pe.PUT_EFFECT_ORIGIN {
+                a.apply_effect_origin([r.at[0], r.at[1], r.at[2]], tick, mut events)
+                ri += 1u64
+                continue
+            }
+            if r.field == pe.PUT_PHYSICS_TIME_SCALE {
+                a.wishes.physics_time_scale = r.at[0]
+                ri += 1u64
+                continue
+            }
+            let text = changes.text(r.data)
+            let area = r.field
+            if area == pe.PUT_CAMERA {
+                let lens = Lens.from_json(text)?
+                a.wish_camera(lens)?
+            } else if area == pe.PUT_UI {
+                a.publish_hud(move text, plan.cap(32768u64))?
+            } else if area == pe.PUT_PROGRESS {
+                a.wish_progress(text)?
+            } else if area == pe.PUT_WEATHER {
+                a.runtime.script_weather(mut a.weather, text)?
+            } else if area == pe.PUT_LEVEL {
+                arcade_apply_level_json(mut a, text, tick)?
+            } else if area == pe.PUT_PARAMS {
+                a.script_param_changes(text,tick)?
+            } else if area == pe.PUT_TRIGGERS {
+                a.params.script_triggers(text,tick,mut events)?
+            } else if area == pe.PUT_RUMBLE {
+                a.runtime.queue_rumble(text)?
+            } else if area == pe.PUT_DECALS {
+                a.runtime.apply_decal_json(text, tick, a.poses)?
+            } else if area == pe.PUT_BENDS {
+                if json_parse(text) is .Ok(.List { items }) {
+                    a.runtime.bends.clear()
+                    for bi in 0u64..items.len() {
+                        let bv = items[bi]
+                        let bid = if bv.get_view("id") is .Some(x) { x.as_str() ?? "bend_${bi}" } else { "bend_${bi}" }
+                        let rad = if bv.get_view("radius") is .Some(x) { (x.as_f64() ?? 2.0).to_f32() } else { 2.0f32 }
+                        let strg = if bv.get_view("strength") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
+                        a.runtime.bends.push(RuntimeBend {
+                            id: move bid
+                            center: seq_json_f32_3(bv, "center", [0.0f32, 0.0f32, 0.0f32])
+                            radius: rad
+                            direction: seq_json_f32_3(bv, "direction", [1.0f32, 0.0f32, 0.0f32])
+                            strength: strg
+                        })
+                    }
+                }
+            } else if area == pe.PUT_MATERIAL_PARAMS { a.runtime.edit_named_materials(text)? }
+            else if area == pe.PUT_MATERIALS { a.runtime.edit_graph(true, text)? }
+            else if area == pe.PUT_PASSES { a.runtime.edit_graph(false, text)? }
+            else if area == pe.PUT_VIEWS { a.runtime.edit_views(text)? }
+            else if area == pe.PUT_RENDER_TARGETS { a.runtime.edit_targets(text)? }
+            else if area == pe.PUT_QUERIES { a.runtime.queries_json = move text }
+            else if area == pe.PUT_DISTANT { a.runtime.distant_json = move text }
+            else if area == pe.PUT_NPC { a.runtime.npc_world_json = move text }
+            else if area == pe.PUT_DEBUG { arcade_apply_debug_draw_json(mut a.runtime.debug_draw, text) }
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_EVENT {
+            a.effects.signals.push(ScriptSignal { kind: changes.text(r.key), detail_json: changes.text(r.data) })
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_SOUND {
+            arcade_enqueue_sound_order(mut a, changes.text(r.data))
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_SEQUENCE {
+            a.runtime.sequences.command(changes.text(r.data), tick)?
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_NPC {
+            people.push((changes.text(r.key), changes.text(r.data)))
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_JOINT {
+            let jid = changes.text(r.key)
+            let jt = changes.text(r.data)
+            let jv = std.json.Value.parse(jt) catch { std.json.Bad { .. } => return .Err("joint ${jid}: invalid JSON") }
+            if !a.runtime.frozen("physics") { a.physics.apply_joint_edit(jid, jv)? }
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_FINISH {
+            let ft = changes.text(r.data)
+            let winner: Option<u32> = .None
+            let reason = "finished"
+            if json_parse(ft) is .Ok(fv) {
+                if fv.get_view("win") is .Some(.Bool { value: true }) { winner = .Some(0u32) }
+                if fv.get_view("winner") is .Some(wv) { if wv.as_f64() is .Some(n) { winner = .Some(n.to_u32()) } }
+                if fv.get_view("reason") is .Some(rv) { if rv.as_str() is .Some(s) { reason = move s } }
+            }
+            finish_out = .Some(MatchEnd { winner, reason: move reason, tick, active: [1u64] })
+            ri += 1u64
+            continue
+        }
+        ri += 1u64
+    }
+    a.runtime.append_npc_effects(people.view_of())
+}
+
+/// Evaluates named physics, bone, and hitRegions queries submitted via `PUT_QUERIES` (`f.queries(...)`
+/// or standalone `.venom` `requests`) against the post-physics `Physics` + `AnimatedCatalog` world
+/// and stores canonical results in `a.hits_json` for next tick's `VALUE_HITS` / `input.results`.
+pub fn Arcade.evaluate_pending_queries(mut a: Arcade) -> Result<(), str> {
+    let raw = std.mem.replace(mut a.runtime.queries_json, "")
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+        a.hits_json = "{}"
+        return .Ok(())
+    }
+    let .Ok(.Object { keys, values }) = json_parse(trimmed) else {
+        a.hits_json = "{}"
+        return .Ok(())
+    }
+    let casts = SceneCasts {}
+    let deferred = std.json.object()
+    let has_deferred = false
+    let jb = JsonBuf.with_capacity(256u64)
+    jb.push_byte(123u8)
+    let first = true
+    for i in 0u64..keys.len() {
+        let qname = keys[i]
+        let qv = values[i]
+        let kind = if qv.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+        if kind == "bone" || kind == "hitRegions" {
+            if !first { jb.push_byte(44u8) }
+            first = false
+            jb.push_key(qname)
+            jb.push_raw(a.scene_rig(kind, qv)?)
+            continue
+        }
+        if kind == "spots" {
+            // Only the NPC plugin can answer these after physics. Keep the requests
+            // available to it even when this batch also submitted physics queries.
+            deferred.push(qname, qv.clone())
+            has_deferred = true
+            continue
+        }
+        let hits = casts.ask(a, scene_physics_question(qv)?)?
+        if !first { jb.push_byte(44u8) }
+        first = false
+        jb.push_key(qname)
+        jb.push_raw(hits_json(hits.view_of()))
+    }
+    jb.push_byte(125u8)
+    if has_deferred { a.runtime.queries_json = std.json.encode<std.json.Value>(deferred.finish()) }
+    a.hits_json = jb.into_str()
+    .Ok(())
+}

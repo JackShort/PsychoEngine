@@ -1,0 +1,448 @@
+/// Colours, lines and marks of the terrain map, profiles and lines of sight.
+namespace pe_terrain
+
+// ---------------------------------------------------------------------------
+// Perceptual Color Ramps & 2D Vector Rasterizers
+// ---------------------------------------------------------------------------
+
+priv fn ramp_multi(ts: [f32], cs: [[u8; 3]], t: f32) -> [u8; 3] {
+    let x = pe_math.f32_clamp(t, 0.0f32, 1.0f32)
+    for i in 0u64..(ts.len() - 1u64) {
+        let t0 = ts[i]; let t1 = ts[i + 1u64]
+        if x <= t1 {
+            let u = if std.f32.abs(t1 - t0) > 1.0e-6f32 {
+                pe_math.f32_clamp((x - t0) / (t1 - t0), 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            return lerp_rgb(cs[i], cs[i + 1u64], u)
+        }
+    }
+    cs[cs.len() - 1u64]
+}
+
+priv fn ramp_slope(slope_deg: f32) -> [u8; 3] {
+    let ts: [f32; 6] = [0.0f32, 0.25f32, 0.50f32, 0.583f32, 0.75f32, 1.0f32]
+    let cs: [[u8; 3]; 6] = [
+        [34u8, 136u8, 62u8], [132u8, 198u8, 58u8], [246u8, 206u8, 48u8],
+        [242u8, 108u8, 32u8], [224u8, 34u8, 34u8], [255u8, 28u8, 96u8],
+    ]
+    ramp_multi(ts, cs, pe_math.f32_clamp(slope_deg / 60.0f32, 0.0f32, 1.0f32))
+}
+
+priv fn ramp_flow(v: f32) -> [u8; 3] {
+    let ts: [f32; 5] = [0.0f32, 0.30f32, 0.60f32, 0.85f32, 1.0f32]
+    let cs: [[u8; 3]; 5] = [
+        [10u8, 18u8, 42u8], [18u8, 68u8, 158u8], [32u8, 158u8, 226u8],
+        [92u8, 232u8, 250u8], [244u8, 252u8, 255u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+priv fn ramp_wetness(v: f32) -> [u8; 3] {
+    let ts: [f32; 4] = [0.0f32, 0.40f32, 0.78f32, 1.0f32]
+    let cs: [[u8; 3]; 4] = [
+        [14u8, 22u8, 38u8], [22u8, 104u8, 134u8], [68u8, 214u8, 208u8], [232u8, 255u8, 250u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+priv fn ramp_wear(v: f32) -> [u8; 3] {
+    let ts: [f32; 4] = [0.0f32, 0.35f32, 0.75f32, 1.0f32]
+    let cs: [[u8; 3]; 4] = [
+        [20u8, 24u8, 34u8], [156u8, 54u8, 36u8], [246u8, 166u8, 44u8], [255u8, 248u8, 232u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+priv fn ramp_sediment(v: f32) -> [u8; 3] {
+    let ts: [f32; 4] = [0.0f32, 0.35f32, 0.75f32, 1.0f32]
+    let cs: [[u8; 3]; 4] = [
+        [20u8, 26u8, 36u8], [148u8, 114u8, 58u8], [242u8, 204u8, 96u8], [255u8, 250u8, 236u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+priv fn ramp_talus(v: f32) -> [u8; 3] {
+    let ts: [f32; 4] = [0.0f32, 0.38f32, 0.76f32, 1.0f32]
+    let cs: [[u8; 3]; 4] = [
+        [22u8, 24u8, 32u8], [186u8, 102u8, 42u8], [248u8, 188u8, 66u8], [255u8, 248u8, 236u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+priv fn ramp_sky_occlusion(v: f32) -> [u8; 3] {
+    let ts: [f32; 4] = [0.0f32, 0.45f32, 0.80f32, 1.0f32]
+    let cs: [[u8; 3]; 4] = [
+        [16u8, 14u8, 36u8], [54u8, 98u8, 156u8], [148u8, 206u8, 242u8], [242u8, 248u8, 255u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+@inline
+priv fn lin_to_srgb_u8(v: f32) -> u8 {
+    pe_math.f32_clamp(std.f32.round(std.f32.sqrt(pe_math.f32_clamp(v, 0.0f32, 1.0f32)) * 255.0f32), 0.0f32, 255.0f32).to_u8()
+}
+
+@inline
+priv fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let u = pe_math.f32_clamp(t, 0.0f32, 1.0f32)
+    [
+        std.f32.round(a[0u64].to_f32() + (b[0u64].to_f32() - a[0u64].to_f32()) * u).to_u8(),
+        std.f32.round(a[1u64].to_f32() + (b[1u64].to_f32() - a[1u64].to_f32()) * u).to_u8(),
+        std.f32.round(a[2u64].to_f32() + (b[2u64].to_f32() - a[2u64].to_f32()) * u).to_u8(),
+    ]
+}
+
+@inline
+priv fn blend_rgba(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+    let a = src[3u64].to_f32() / 255.0f32
+    let inv = 1.0f32 - a
+    [
+        pe_math.f32_clamp(std.f32.round(src[0u64].to_f32() * a + dst[0u64].to_f32() * inv), 0.0f32, 255.0f32).to_u8(),
+        pe_math.f32_clamp(std.f32.round(src[1u64].to_f32() * a + dst[1u64].to_f32() * inv), 0.0f32, 255.0f32).to_u8(),
+        pe_math.f32_clamp(std.f32.round(src[2u64].to_f32() * a + dst[2u64].to_f32() * inv), 0.0f32, 255.0f32).to_u8(),
+        255u8,
+    ]
+}
+
+@inline
+priv fn world_to_px(bounds: TerrainBounds, w: u64, h: u64, p: [f32; 2]) -> pe_math.Vec2 {
+    let u = (p[0u64] - bounds.min[0u64]) / pe_math.f32_max(bounds.width(), 1.0e-6f32)
+    let v = (p[1u64] - bounds.min[1u64]) / pe_math.f32_max(bounds.depth(), 1.0e-6f32)
+    pe_math.Vec2.new(u * w.to_f32() - 0.5f32, v * h.to_f32() - 0.5f32)
+}
+
+priv fn world_poly_to_px(bounds: TerrainBounds, w: u64, h: u64, pts: [[f32; 2]]) -> Vec<pe_math.Vec2> {
+    let out = Vec.with_capacity<pe_math.Vec2>(pts.len())
+    for i in 0u64..pts.len() { out.push(world_to_px(bounds, w, h, pts[i])) }
+    out
+}
+
+priv fn region_outline_px(bounds: TerrainBounds, w: u64, h: u64, shape: RegionShape) -> Vec<pe_math.Vec2> {
+    match shape {
+        .Circle { center, radius } => {
+            let rx_px = (radius / pe_math.f32_max(bounds.width(), 1.0e-6f32)) * w.to_f32()
+            let rz_px = (radius / pe_math.f32_max(bounds.depth(), 1.0e-6f32)) * h.to_f32()
+            let approx_circ = pe_math.TAU_F32 * pe_math.f32_max(rx_px, rz_px)
+            let segs = pe_math.f32_clamp(std.f32.ceil(approx_circ * 0.5f32), 24.0f32, 1024.0f32).to_u64()
+            let pts = Vec.with_capacity<pe_math.Vec2>(segs)
+            for i in 0u64..segs {
+                let ang = pe_math.TAU_F32 * i.to_f32() / segs.to_f32()
+                let (s, c) = std.f32.sin_cos(ang)
+                pts.push(world_to_px(bounds, w, h, [center[0u64] + radius * c, center[1u64] + radius * s]))
+            }
+            pts
+        }
+        .Rect { min, max } => {
+            let pts = Vec.with_capacity<pe_math.Vec2>(4u64)
+            pts.push(world_to_px(bounds, w, h, [min[0u64], min[1u64]]))
+            pts.push(world_to_px(bounds, w, h, [max[0u64], min[1u64]]))
+            pts.push(world_to_px(bounds, w, h, [max[0u64], max[1u64]]))
+            pts.push(world_to_px(bounds, w, h, [min[0u64], max[1u64]]))
+            pts
+        }
+        .Polygon { points } => world_poly_to_px(bounds, w, h, points.view_of())
+    }
+}
+
+priv fn draw_segment(
+    mut pixels: Vec<[u8; 4]>,
+    w: u64,
+    h: u64,
+    a: pe_math.Vec2,
+    b: pe_math.Vec2,
+    thickness: f32,
+    rgba: [u8; 4],
+) {
+    let half = pe_math.f32_max(thickness * 0.5f32, 0.5f32)
+    let pad = half + 1.0f32
+    let x0 = pe_math.f32_max(std.f32.floor(pe_math.f32_min(a.x, b.x) - pad), 0.0f32).to_i64()
+    let x1 = pe_math.f32_min(std.f32.ceil(pe_math.f32_max(a.x, b.x) + pad), (w - 1u64).to_f32()).to_i64()
+    let y0 = pe_math.f32_max(std.f32.floor(pe_math.f32_min(a.y, b.y) - pad), 0.0f32).to_i64()
+    let y1 = pe_math.f32_min(std.f32.ceil(pe_math.f32_max(a.y, b.y) + pad), (h - 1u64).to_f32()).to_i64()
+    if x0 > x1 || y0 > y1 { return }
+
+    let ab = b.sub(a)
+    let len_sq = ab.length_squared()
+    let base_a = rgba[3u64].to_f32()
+
+    let py = y0
+    while py <= y1 {
+        let row_off = py.to_u64() * w
+        let px = x0
+        while px <= x1 {
+            let p = pe_math.Vec2.new(px.to_f32(), py.to_f32())
+            let t = if len_sq > 1.0e-8f32 {
+                pe_math.f32_clamp(p.sub(a).dot(ab) / len_sq, 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            let d = p.sub(a.add(ab.scale(t))).length()
+            let cov = pe_math.f32_clamp(half + 0.5f32 - d, 0.0f32, 1.0f32)
+            if cov > 0.0f32 {
+                let a_u8 = pe_math.f32_clamp(std.f32.round(base_a * cov), 0.0f32, 255.0f32).to_u8()
+                let idx = row_off + px.to_u64()
+                pixels[idx] = blend_rgba(pixels[idx], [rgba[0u64], rgba[1u64], rgba[2u64], a_u8])
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn draw_polyline(mut pixels: Vec<[u8; 4]>, w: u64, h: u64, pts: [pe_math.Vec2], thickness: f32, rgba: [u8; 4]) {
+    if pts.len() < 2u64 { return }
+    for i in 0u64..(pts.len() - 1u64) {
+        draw_segment(mut pixels, w, h, pts[i], pts[i + 1u64], thickness, rgba)
+    }
+}
+
+priv fn draw_closed_polyline(mut pixels: Vec<[u8; 4]>, w: u64, h: u64, pts: [pe_math.Vec2], thickness: f32, rgba: [u8; 4]) {
+    if pts.len() < 2u64 { return }
+    for i in 0u64..pts.len() {
+        draw_segment(mut pixels, w, h, pts[i], pts[(i + 1u64) % pts.len()], thickness, rgba)
+    }
+}
+
+priv fn draw_dashed_polyline(
+    mut pixels: Vec<[u8; 4]>,
+    w: u64,
+    h: u64,
+    pts: [pe_math.Vec2],
+    thickness: f32,
+    dash_on: f32,
+    dash_off: f32,
+    rgba: [u8; 4],
+) {
+    if pts.len() < 2u64 { return }
+    let cycle = pe_math.f32_max(dash_on + dash_off, 1.0f32)
+    let dist_accum: f32 = 0.0f32
+    for i in 0u64..(pts.len() - 1u64) {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        let len = b.sub(a).length()
+        if len <= 1.0e-5f32 { continue }
+        let dir = b.sub(a).scale(1.0f32 / len)
+        let s: f32 = 0.0f32
+        while s < len {
+            let phase = std.f32.rem_euclid(dist_accum + s, cycle)
+            if phase < dash_on {
+                let step = pe_math.f32_min(dash_on - phase, len - s)
+                draw_segment(mut pixels, w, h, a.add(dir.scale(s)), a.add(dir.scale(s + step)), thickness, rgba)
+                s += step
+            } else {
+                let skip = pe_math.f32_min(cycle - phase, len - s)
+                s += pe_math.f32_max(skip, 1.0e-3f32)
+            }
+        }
+        dist_accum += len
+    }
+}
+
+priv fn draw_disc(mut pixels: Vec<[u8; 4]>, w: u64, h: u64, center: pe_math.Vec2, radius: f32, rgba: [u8; 4]) {
+    let pad = radius + 1.0f32
+    let x0 = pe_math.f32_max(std.f32.floor(center.x - pad), 0.0f32).to_i64()
+    let x1 = pe_math.f32_min(std.f32.ceil(center.x + pad), (w - 1u64).to_f32()).to_i64()
+    let y0 = pe_math.f32_max(std.f32.floor(center.y - pad), 0.0f32).to_i64()
+    let y1 = pe_math.f32_min(std.f32.ceil(center.y + pad), (h - 1u64).to_f32()).to_i64()
+    if x0 > x1 || y0 > y1 { return }
+    let base_a = rgba[3u64].to_f32()
+    let py = y0
+    while py <= y1 {
+        let row_off = py.to_u64() * w
+        let px = x0
+        while px <= x1 {
+            let d = pe_math.Vec2.new(px.to_f32(), py.to_f32()).sub(center).length()
+            let cov = pe_math.f32_clamp(radius + 0.5f32 - d, 0.0f32, 1.0f32)
+            if cov > 0.0f32 {
+                let a_u8 = pe_math.f32_clamp(std.f32.round(base_a * cov), 0.0f32, 255.0f32).to_u8()
+                let idx = row_off + px.to_u64()
+                pixels[idx] = blend_rgba(pixels[idx], [rgba[0u64], rgba[1u64], rgba[2u64], a_u8])
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn draw_ring(mut pixels: Vec<[u8; 4]>, w: u64, h: u64, center: pe_math.Vec2, radius: f32, thickness: f32, rgba: [u8; 4]) {
+    let half = pe_math.f32_max(thickness * 0.5f32, 0.5f32)
+    let pad = radius + half + 1.0f32
+    let x0 = pe_math.f32_max(std.f32.floor(center.x - pad), 0.0f32).to_i64()
+    let x1 = pe_math.f32_min(std.f32.ceil(center.x + pad), (w - 1u64).to_f32()).to_i64()
+    let y0 = pe_math.f32_max(std.f32.floor(center.y - pad), 0.0f32).to_i64()
+    let y1 = pe_math.f32_min(std.f32.ceil(center.y + pad), (h - 1u64).to_f32()).to_i64()
+    if x0 > x1 || y0 > y1 { return }
+    let base_a = rgba[3u64].to_f32()
+    let py = y0
+    while py <= y1 {
+        let row_off = py.to_u64() * w
+        let px = x0
+        while px <= x1 {
+            let d = std.f32.abs(pe_math.Vec2.new(px.to_f32(), py.to_f32()).sub(center).length() - radius)
+            let cov = pe_math.f32_clamp(half + 0.5f32 - d, 0.0f32, 1.0f32)
+            if cov > 0.0f32 {
+                let a_u8 = pe_math.f32_clamp(std.f32.round(base_a * cov), 0.0f32, 255.0f32).to_u8()
+                let idx = row_off + px.to_u64()
+                pixels[idx] = blend_rgba(pixels[idx], [rgba[0u64], rgba[1u64], rgba[2u64], a_u8])
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn draw_violation_marker(mut pixels: Vec<[u8; 4]>, w: u64, h: u64, center: pe_math.Vec2, radius: f32) {
+    let arm = radius * 1.45f32
+    let halo: [u8; 4] = [38u8, 6u8, 6u8, 225u8]
+    let red: [u8; 4] = [255u8, 38u8, 38u8, 255u8]
+    draw_ring(mut pixels, w, h, center, radius, 3.2f32, halo)
+    draw_segment(mut pixels, w, h, center.add(pe_math.Vec2.new(-arm, 0.0f32)), center.add(pe_math.Vec2.new(arm, 0.0f32)), 3.0f32, halo)
+    draw_segment(mut pixels, w, h, center.add(pe_math.Vec2.new(0.0f32, -arm)), center.add(pe_math.Vec2.new(0.0f32, arm)), 3.0f32, halo)
+    draw_ring(mut pixels, w, h, center, radius, 1.8f32, red)
+    draw_segment(mut pixels, w, h, center.add(pe_math.Vec2.new(-arm, 0.0f32)), center.add(pe_math.Vec2.new(arm, 0.0f32)), 1.6f32, red)
+    draw_segment(mut pixels, w, h, center.add(pe_math.Vec2.new(0.0f32, -arm)), center.add(pe_math.Vec2.new(0.0f32, arm)), 1.6f32, red)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Section Elevation & 3D Sightline Profiles
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn sample_profile(
+    spec: TerrainSpec,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    name: str,
+    from: [f32; 2],
+    to: [f32; 2],
+    eye_height: f32,
+    steps: u64,
+) -> ProfileReport {
+    let station_count = art.clamp_u64(steps, 4u64, 4096u64)
+    let eye = if std.f32.is_finite(eye_height) { pe_math.f32_max(eye_height, 0.0f32) } else { DEFAULT_EYE_HEIGHT_M }
+
+    let dx = to[0u64] - from[0u64]
+    let dz = to[1u64] - from[1u64]
+    let length_m = std.f32.sqrt(dx * dx + dz * dz)
+
+    let samples = Vec.with_capacity<[f32; 3]>(station_count)
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+
+    for i in 0u64..station_count {
+        let t = i.to_f32() / (station_count - 1u64).to_f32()
+        let wx = from[0u64] + dx * t
+        let wz = from[1u64] + dz * t
+        let wy = field.sample_height(wx, wz)
+        min_y = pe_math.f32_min(min_y, wy)
+        max_y = pe_math.f32_max(max_y, wy)
+        samples.push([wx, wy, wz])
+    }
+
+    if !std.f32.is_finite(min_y) { min_y = 0.0f32; max_y = 0.0f32 }
+
+    let max_grade: f32 = 0.0f32
+    let grade_sum: f32 = 0.0f32
+    let segs = station_count - 1u64
+    let ds = if segs > 0u64 { length_m / segs.to_f32() } else { 0.0f32 }
+    if ds > 1.0e-6f32 {
+        for i in 0u64..segs {
+            let grade = std.f32.abs(samples[i + 1u64][1u64] - samples[i][1u64]) / ds
+            if grade > max_grade { max_grade = grade }
+            grade_sum += grade
+        }
+    }
+    let mean_grade = if ds > 1.0e-6f32 && segs > 0u64 { grade_sum / segs.to_f32() } else { 0.0f32 }
+
+    let (sightline_clear, blocked_at) = if length_m <= 1.0e-6f32 {
+        (true, Option<[f32; 3]>.None)
+    } else {
+        let p0 = pe_math.Vec3.new(from[0u64], samples[0u64][1u64] + eye, from[1u64])
+        let p1 = pe_math.Vec3.new(to[0u64], samples[station_count - 1u64][1u64] + eye, to[1u64])
+        check_sightline(spec, field, compiled_vol, p0, p1, station_count)
+    }
+
+    ProfileReport {
+        name: name.clone()
+        from
+        to
+        length_m
+        min_y
+        max_y
+        max_grade
+        mean_grade
+        sightline_clear
+        blocked_at
+        samples: move samples
+    }
+}
+
+@deterministic
+priv fn eval_sightline_sdf(
+    spec: TerrainSpec,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    p: pe_math.Vec3,
+) -> f32 {
+    match compiled_vol {
+        .Some(vol) => vol.evaluate(spec, field, p).sdf
+        .None => p.y - field.sample_height(p.x, p.z)
+    }
+}
+
+@deterministic
+priv fn check_sightline(
+    spec: TerrainSpec,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    p0: pe_math.Vec3,
+    p1: pe_math.Vec3,
+    min_steps: u64,
+) -> (bool, Option<[f32; 3]>) {
+    let solid_eps: f32 = -1.0e-4f32
+    let ray_len = p1.sub(p0).length()
+    if ray_len <= 1.0e-6f32 { return (true, .None) }
+
+    let grid_step = pe_math.f32_max(pe_math.f32_min(field.step_x, field.step_z), 0.25f32)
+    let target_step = if compiled_vol is .Some(_) {
+        pe_math.f32_min(grid_step * 0.5f32, 0.4f32)
+    } else {
+        pe_math.f32_min(grid_step * 0.5f32, 0.5f32)
+    }
+    let march_steps = art.clamp_u64(
+        art.max_u64(std.f32.ceil(ray_len / target_step).to_u64(), min_steps),
+        8u64,
+        65_536u64,
+    )
+
+    let prev_t: f32 = 0.0f32
+    let s0 = eval_sightline_sdf(spec, field, compiled_vol, p0)
+    if s0 < solid_eps {
+        return (false, .Some([p0.x, p0.y, p0.z]))
+    }
+
+    for i in 1u64..(march_steps + 1u64) {
+        let t = i.to_f32() / march_steps.to_f32()
+        let p = p0.lerp(p1, t)
+        let s = eval_sightline_sdf(spec, field, compiled_vol, p)
+        if s < solid_eps {
+            let lo = prev_t
+            let hi = t
+            for _ in 0u32..8u32 {
+                let mid = 0.5f32 * (lo + hi)
+                let pm = p0.lerp(p1, mid)
+                if eval_sightline_sdf(spec, field, compiled_vol, pm) < solid_eps {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            let hit = p0.lerp(p1, hi)
+            return (false, .Some([hit.x, hit.y, hit.z]))
+        }
+        prev_t = t
+    }
+    (true, .None)
+}

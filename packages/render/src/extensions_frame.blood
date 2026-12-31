@@ -1,0 +1,546 @@
+/// Calls the extensions of a painter within a frame: shadows, light, reflections, skin, upscaler and bloom.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Internal Swap Seam Dispatch Helpers Called by `Painter.draw_deformed_ext`
+// ---------------------------------------------------------------------------
+
+/// Compact per-frame flags passed to internal extension dispatch helpers (`8 B`).
+@derive(Copy)
+struct ExtFrameContext {
+    fresh: bool
+    secondary: bool
+    ids: bool
+    grade_bloom: f32
+}
+
+priv fn quality_tier_ordinal(tier: QualityTier) -> u32 {
+    match tier {
+        .Mobile   => 0u32
+        .Compact  => 1u32
+        .Standard => 2u32
+        .High     => 3u32
+        .Ultra    => 4u32
+    }
+}
+
+/// Synchronizes `t.reads` bindings `64..68` and `t.module` forward external shadow specialization
+/// whenever an external `pe_plugin.ShadowProvider`'s `ShadowForwardBindings` changes (O(1) no-op
+/// when unchanged, zero shader recompiles on steady frames).
+fn Painter.sync_ext_shadow_forward_bindings(
+    mut t: Painter,
+    mut k: Keeper,
+    bindings: Option<pe_plugin.ShadowForwardBindings>,
+) fails { ShaderError, pe_gpu_abi.AbiError } {
+    let norm: Option<pe_plugin.ShadowForwardBindings> = match bindings {
+        .Some(b) if b.is_complete() => .Some(b)
+        _ => .None
+    }
+    if t.ext_shadow_bindings == norm { return }
+    // Strip any prior external shadow bindings (64..68) from `t.reads`.
+    let kept = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(t.reads.len())
+    for i in 0u64..t.reads.len() {
+        let b = t.reads[i].binding
+        if b < 64u32 || b > 68u32 { kept.push(t.reads[i]) }
+    }
+    t.reads = move kept
+    let enable = false
+    if norm is .Some(b) {
+        t.reads.push(pe_gpu_abi.BindGroupEntry { binding: 64u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b.params_buf, offset: 0u32, size: 0u32 })
+        t.reads.push(pe_gpu_abi.BindGroupEntry { binding: 65u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b.views_buf, offset: 0u32, size: 0u32 })
+        t.reads.push(pe_gpu_abi.BindGroupEntry { binding: 66u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b.page_table_buf, offset: 0u32, size: 0u32 })
+        t.reads.push(pe_gpu_abi.BindGroupEntry { binding: 67u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: b.depth_pool_view, offset: 0u32, size: 0u32 })
+        t.reads.push(pe_gpu_abi.BindGroupEntry { binding: 68u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: b.compare_sampler, offset: 0u32, size: 0u32 })
+        enable = true
+    }
+    t.ext_shadow_bound = enable
+    t.ext_shadow_bindings = norm
+    t.rebuild_forward_module(mut k)?
+}
+
+/// Queries `RenderExtensions.shadow_forward_bindings` before forward/deferred bind-group setup.
+/// Strictly O(1) zero-alloc no-op when `(active_ext_mask & EXT_SHADOW) == 0` and unbound.
+fn Painter.try_sync_ext_shadow_bindings<E: pe_plugin.RenderExtensions>(
+    mut t: Painter,
+    mut k: Keeper,
+    p: Picture,
+    ec: ExtFrameContext,
+    active_ext_mask: u32,
+    mut ext: E,
+) fails { ShaderError, pe_gpu_abi.AbiError } {
+    if (active_ext_mask & pe_plugin.EXT_SHADOW) == 0u32 {
+        if t.ext_shadow_bound {
+            t.sync_ext_shadow_forward_bindings(mut k, .None)?
+        }
+        return
+    }
+    let srv = t.build_scene_render_view(p, t.count.to_u64(), ec.fresh, ec.secondary, ec.ids, ec.grade_bloom)
+    let bindings = pe_plugin.RenderExtensions.shadow_forward_bindings(mut ext, srv, mut k.dev)?
+    t.sync_ext_shadow_forward_bindings(mut k, bindings)?
+}
+
+fn Painter.try_record_ext_shadows<E: pe_plugin.RenderExtensions>(
+    mut t: Painter,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    p: Picture,
+    ec: ExtFrameContext,
+    lamp_count: u32,
+    mut ext: E,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    let srv = t.build_scene_render_view(p, t.count.to_u64(), ec.fresh, ec.secondary, ec.ids, ec.grade_bloom)
+    let input = pe_plugin.ShadowPassInput {
+        frame_buf: t.frame.id
+        frame_bg: t.extras.plugin_group.id
+        depth_view: t.canvas.depth.id
+        sun_dir: [p.sky.sun.x, p.sky.sun.y, p.sky.sun.z]
+        sun_strength: p.sky.sun.w
+        lamp_count
+        drawn: t.drawn
+        frame_index: t.count.to_u64()
+        cut: ec.fresh
+    }
+    match pe_plugin.RenderExtensions.encode_shadows(mut ext, srv, input, mut e, mut k.dev)? {
+        .Handled => {
+            t.last_ext_shadow_used = true
+            t.extras.last_passes.push("ext shadows")
+            true
+        }
+        .FallbackCsm => false
+    }
+}
+
+priv fn Painter.build_lighting_pass_input(
+    t: view Painter,
+    srv: view pe_plugin.SceneRenderView,
+    lamp_count: u32,
+    cut: bool,
+    toggles: RenderToggles,
+) -> pe_plugin.LightingPassInput {
+    let normal_encoding = 0u8
+    let gbuf_albedo_view = 0u32
+    let gbuf_normal_view = 0u32
+    let gbuf_extra_view = 0u32
+    let vis_gbuf0_view = 0u32
+    let vis_gbuf1_view = 0u32
+    if t.extras.w10.vis_deferred_stage_a_ready {
+        if t.extras.w10.vis_binned is .Some(vb) {
+            if vb.deferred is .Some(df) {
+                gbuf_albedo_view = df.gbuf_albedo_view.id
+                gbuf_normal_view = df.gbuf_normal_view.id
+                gbuf_extra_view = df.gbuf_extra_view.id
+                normal_encoding = 3u8
+            }
+            if vb.deferred_vis_views() is .Some((v0, v1)) {
+                vis_gbuf0_view = v0.id
+                vis_gbuf1_view = v1.id
+            }
+        }
+    } else {
+        if t.signals.normals && !t.canvas.more.is_empty() {
+            gbuf_normal_view = t.canvas.more[0u64].id
+            normal_encoding = 2u8
+        }
+        gbuf_albedo_view = srv.gbuf_albedo_view
+        if t.visibility_drawn && !t.visibility.is_empty() {
+            vis_gbuf0_view = t.visibility[0u64].gbuf0.1.id
+            vis_gbuf1_view = t.visibility[0u64].gbuf1.1.id
+        }
+    }
+    pe_plugin.LightingPassInput {
+        frame_buf: t.frame.id
+        frame_bg: t.extras.plugin_group.id
+        color_view: t.canvas.color.id
+        depth_view: t.canvas.depth.id
+        motion_view: t.canvas.motion.id
+        indirect_gbuf_view: t.beside[0u64].id
+        gbuf_albedo_view
+        gbuf_normal_view
+        gbuf_extra_view
+        vis_gbuf0_view
+        vis_gbuf1_view
+        normal_encoding
+        drawn: t.drawn
+        lamp_count
+        cut
+        ddgi_enabled: toggles.ddgi
+        fog_enabled: toggles.fog
+        lamps_enabled: toggles.lamps
+        svgf_realtime: toggles.svgf_realtime
+    }
+}
+
+fn Painter.try_record_ext_accel<E: pe_plugin.RenderExtensions>(
+    mut t: Painter,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    p: Picture,
+    ec: ExtFrameContext,
+    toggles: RenderToggles,
+    active_ext_mask: u32,
+    mut ext: E,
+) fails { pe_gpu_abi.AbiError } {
+    if (active_ext_mask & pe_plugin.EXT_LIGHTING) == 0u32 {
+        t.extras.spine.record_skipped(.PreCompute, "hwrt_tlas", if toggles.hwrt_tlas { "no_provider" } else { "toggle_off" }, "toggle", "hwrt_tlas", toggles.hwrt_tlas)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let srv = t.build_scene_render_view(p, t.count.to_u64(), ec.fresh, ec.secondary, ec.ids, ec.grade_bloom)
+    // The destination bank is known at prepare time, but a producer may
+    // skip a job. Send completed banks at the same seam as the refit.
+    if !t.scene.is_empty() && !t.scene[0u64].living.is_empty() {
+        let l: view LivingModels = t.scene[0u64].living[0u64]
+        for i in l.replaced_skin_streams {
+            if l.completed_bank(i) is .Some(bank) {
+                pe_plugin.RenderExtensions.deformed_bank(mut ext, bank)
+            }
+        }
+    }
+    let ran = pe_plugin.RenderExtensions.encode_accel_update(mut ext, srv, mut e, mut k.dev)?
+    if ran {
+        t.last_ext_accel_used = true
+        t.extras.last_passes.push("hwrt tlas")
+        let delta = k.dev.leases.live_count().to_i64() - before_leases
+        let disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+        t.extras.spine.record_executed(.PreCompute, "hwrt_tlas", "toggle", "hwrt_tlas", true, delta, disp, 0u32)
+    } else {
+        t.extras.spine.record_skipped(.PreCompute, "hwrt_tlas", if toggles.hwrt_tlas { "provider_fallback" } else { "toggle_off" }, "toggle", "hwrt_tlas", toggles.hwrt_tlas)
+    }
+}
+
+fn Painter.try_record_ext_lighting<E: pe_plugin.RenderExtensions>(
+    mut t: Painter,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    p: Picture,
+    f: FrameBlock,
+    turn: u64,
+    ec: ExtFrameContext,
+    lamp_count: u32,
+    toggles: RenderToggles,
+    active_ext_mask: u32,
+    mut ext: E,
+) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if (active_ext_mask & pe_plugin.EXT_LIGHTING) == 0u32 {
+        t.extras.spine.record_skipped(.DirectLight, "megalights_restir_di", if !t.mega_lights_enabled { "toggle_off" } else if !toggles.lamps { "lamps_off" } else { "no_provider" }, "game.json", "mega_lights", t.mega_lights_enabled && toggles.lamps)
+        t.extras.spine.record_skipped(.IndirectGI, "restir_gi_pt", if toggles.restir_gi_pt { "no_provider" } else { "toggle_off" }, "toggle", "restir_gi_pt", toggles.restir_gi_pt)
+        t.extras.spine.record_skipped(.IndirectGI, "neural_radiance_cache", if toggles.neural_radiance_cache { "no_provider" } else { "toggle_off" }, "toggle", "neural_radiance_cache", toggles.neural_radiance_cache)
+        return false
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let srv = t.build_scene_render_view(p, t.count.to_u64(), ec.fresh, ec.secondary, ec.ids, ec.grade_bloom)
+    let input = t.build_lighting_pass_input(srv, lamp_count, ec.fresh, toggles)
+    let outcome = pe_plugin.RenderExtensions.encode_lighting(mut ext, srv, input, mut e, mut k.dev)?
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    match outcome {
+        .Handled { direct_view, indirect_view, spec_view } => {
+            t.last_ext_lighting_views = [direct_view, indirect_view, spec_view]
+            t.last_ext_lighting_used = true
+            t.extras.last_passes.push("ext lighting")
+            if direct_view != 0u32 || t.last_ext_replaces_direct_lamps {
+                t.extras.spine.record_executed(.DirectLight, "megalights_restir_di", "game.json", "mega_lights", true, delta, disp, 0u32)
+            } else {
+                t.extras.spine.record_skipped(.DirectLight, "megalights_restir_di", if !t.mega_lights_enabled { "toggle_off" } else if !toggles.lamps { "lamps_off" } else { "gated" }, "game.json", "mega_lights", t.mega_lights_enabled && toggles.lamps)
+            }
+            if indirect_view != 0u32 {
+                t.extras.spine.record_executed(.IndirectGI, "restir_gi_pt", "toggle", "restir_gi_pt", true, 0i64, disp, 0u32)
+                if toggles.neural_radiance_cache {
+                    t.extras.spine.record_executed(.IndirectGI, "neural_radiance_cache", "toggle", "neural_radiance_cache", true, 0i64, 1u32, 0u32)
+                } else {
+                    t.extras.spine.record_skipped(.IndirectGI, "neural_radiance_cache", "toggle_off", "toggle", "neural_radiance_cache", false)
+                }
+            } else {
+                t.extras.spine.record_skipped(.IndirectGI, "restir_gi_pt", if toggles.restir_gi_pt { "provider_skipped" } else { "toggle_off" }, "toggle", "restir_gi_pt", toggles.restir_gi_pt)
+                t.extras.spine.record_skipped(.IndirectGI, "neural_radiance_cache", if toggles.neural_radiance_cache { "restir_off" } else { "toggle_off" }, "toggle", "neural_radiance_cache", toggles.neural_radiance_cache)
+            }
+            true
+        }
+        .HandledCompose { textures } => {
+            t.last_ext_compose = textures
+            t.last_ext_lighting_views = [textures.direct_view, textures.indirect_view, textures.spec_view]
+            t.last_ext_lighting_used = true
+            t.extras.last_passes.push("ext lighting")
+            if textures.froxel_scatter_buf != 0u32 && toggles.fog {
+                t.record_ext_froxel_fog_integrate(mut k, mut e, p, f, turn, textures)?
+            }
+            if textures.direct_view != 0u32 || textures.replaces_direct_lamps {
+                t.extras.last_passes.push("megalights")
+                t.extras.spine.record_executed(.DirectLight, "megalights_restir_di", "game.json", "mega_lights", true, delta, disp, 0u32)
+            } else {
+                t.extras.spine.record_skipped(.DirectLight, "megalights_restir_di", if !t.mega_lights_enabled { "toggle_off" } else if !toggles.lamps { "lamps_off" } else { "gated" }, "game.json", "mega_lights", t.mega_lights_enabled && toggles.lamps)
+            }
+            if textures.indirect_view != 0u32 {
+                t.extras.last_passes.push("restir gi/pt")
+                t.extras.spine.record_executed(.IndirectGI, "restir_gi_pt", "toggle", "restir_gi_pt", true, 0i64, disp, 0u32)
+                if toggles.neural_radiance_cache {
+                    t.extras.last_passes.push("neural radiance cache")
+                    t.extras.spine.record_executed(.IndirectGI, "neural_radiance_cache", "toggle", "neural_radiance_cache", true, 0i64, 1u32, 0u32)
+                } else {
+                    t.extras.spine.record_skipped(.IndirectGI, "neural_radiance_cache", "toggle_off", "toggle", "neural_radiance_cache", false)
+                }
+            } else {
+                t.extras.spine.record_skipped(.IndirectGI, "restir_gi_pt", if toggles.restir_gi_pt { "provider_skipped" } else { "toggle_off" }, "toggle", "restir_gi_pt", toggles.restir_gi_pt)
+                t.extras.spine.record_skipped(.IndirectGI, "neural_radiance_cache", if toggles.neural_radiance_cache { "restir_off" } else { "toggle_off" }, "toggle", "neural_radiance_cache", toggles.neural_radiance_cache)
+            }
+            true
+        }
+        .FallbackCore => {
+            t.extras.spine.record_skipped(.DirectLight, "megalights_restir_di", if !t.mega_lights_enabled { "toggle_off" } else if !toggles.lamps { "lamps_off" } else { "provider_fallback" }, "game.json", "mega_lights", t.mega_lights_enabled && toggles.lamps)
+            t.extras.spine.record_skipped(.IndirectGI, "restir_gi_pt", if toggles.restir_gi_pt { "provider_fallback" } else { "toggle_off" }, "toggle", "restir_gi_pt", toggles.restir_gi_pt)
+            t.extras.spine.record_skipped(.IndirectGI, "neural_radiance_cache", if toggles.neural_radiance_cache { "provider_fallback" } else { "toggle_off" }, "toggle", "neural_radiance_cache", toggles.neural_radiance_cache)
+            false
+        }
+    }
+}
+
+fn Painter.try_record_ext_reflections_translucency<E: pe_plugin.RenderExtensions>(
+    mut t: Painter,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    p: Picture,
+    ec: ExtFrameContext,
+    lamp_count: u32,
+    toggles: RenderToggles,
+    active_ext_mask: u32,
+    mut ext: E,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    if (active_ext_mask & pe_plugin.EXT_LIGHTING) == 0u32 {
+        t.extras.spine.record_skipped(.Reflections, "rt_translucency_refl", if toggles.rt_translucency { "no_provider" } else { "toggle_off" }, "toggle", "rt_translucency", toggles.rt_translucency)
+        t.extras.spine.record_skipped(.Translucency, "rt_translucency", if toggles.rt_translucency { "no_provider" } else { "toggle_off" }, "toggle", "rt_translucency", toggles.rt_translucency)
+        return false
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let before_draws = e.stream.draw_calls
+    let srv = t.build_scene_render_view(p, t.count.to_u64(), ec.fresh, ec.secondary, ec.ids, ec.grade_bloom)
+    let input = t.build_lighting_pass_input(srv, lamp_count, ec.fresh, toggles)
+    let ran = pe_plugin.RenderExtensions.encode_reflections_translucency(mut ext, srv, input, mut e, mut k.dev)?
+    if ran {
+        t.last_ext_refl_trans_used = true
+        t.extras.last_passes.push("rt translucency")
+        let delta = k.dev.leases.live_count().to_i64() - before_leases
+        let disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+        let draws = std.u32.saturating_sub(e.stream.draw_calls, before_draws)
+        t.extras.spine.record_executed(.Reflections, "rt_translucency_refl", "toggle", "rt_translucency", true, delta, disp / 2u32, 0u32)
+        t.extras.spine.record_executed(.Translucency, "rt_translucency", "toggle", "rt_translucency", true, 0i64, disp - disp / 2u32, draws)
+        true
+    } else {
+        t.extras.spine.record_skipped(.Reflections, "rt_translucency_refl", if toggles.rt_translucency { "provider_fallback" } else { "toggle_off" }, "toggle", "rt_translucency", toggles.rt_translucency)
+        t.extras.spine.record_skipped(.Translucency, "rt_translucency", if toggles.rt_translucency { "provider_fallback" } else { "toggle_off" }, "toggle", "rt_translucency", toggles.rt_translucency)
+        false
+    }
+}
+
+fn Painter.try_record_ext_subsurface<E: pe_plugin.RenderExtensions>(
+    mut t: Painter,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    p: Picture,
+    ec: ExtFrameContext,
+    flesh_reach: f32,
+    spread_skin: bool,
+    mut ext: E,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    let srv = t.build_scene_render_view(p, t.count.to_u64(), ec.fresh, ec.secondary, ec.ids, ec.grade_bloom)
+    let scatter_view = match t.extras.skin.scatter_view {
+        .Some(sv) => sv.id
+        .None => 0u32
+    }
+    let is_deferred = false
+    let normal_view = 0u32
+    let normal_encoding = pe_plugin.SUBSURFACE_NORMALS_NONE
+    let gbuf_albedo_view = 0u32
+    let gbuf_extra_view = 0u32
+    let gbuf_ext_buf = 0u32
+    if t.extras.w10.vis_deferred_stage_a_ready {
+        if t.extras.w10.vis_binned is .Some(vb) {
+            if vb.deferred is .Some(df) {
+                is_deferred = true
+                normal_view = df.gbuf_normal_view.id
+                normal_encoding = pe_plugin.SUBSURFACE_NORMALS_OCT_RG
+                gbuf_albedo_view = df.gbuf_albedo_view.id
+                gbuf_extra_view = df.gbuf_extra_view.id
+                gbuf_ext_buf = df.gbuf_ext_buf.id
+            }
+        }
+    } else if t.signals.normals && !t.canvas.more.is_empty() {
+        normal_view = t.canvas.more[0u64].id
+        normal_encoding = pe_plugin.SUBSURFACE_NORMALS_WORLD_RGB
+    }
+    let near_m = pe_math.f32_max(p.lens.near, 1.0e-3f32)
+    let far_m = pe_math.f32_max(p.lens.far, near_m + 1.0f32)
+    let fov_y_rad = p.lens.projected_fov() * (std.f32.PI / 180.0f32)
+    let has_deferred_subsurface = t.scene_has_deferred_sss(p)
+    let input = pe_plugin.SubsurfacePassInput {
+        color_view: t.canvas.color.id
+        scatter_view
+        depth_view: t.canvas.depth.id
+        normal_view
+        gbuf_albedo_view
+        gbuf_extra_view
+        gbuf_ext_buf
+        frame_buf: t.frame.id
+        drawn: t.drawn
+        flesh_reach
+        fov_y_rad
+        near_m
+        far_m
+        normal_encoding
+        spread_skin
+        is_deferred
+        has_deferred_subsurface
+    }
+    match pe_plugin.RenderExtensions.encode_subsurface(mut ext, srv, input, mut e, mut k.dev)? {
+        .Handled => {
+            t.extras.last_passes.push("ext subsurface")
+            true
+        }
+        .FallbackCore => false
+    }
+}
+
+fn Painter.try_record_ext_upscaler<E: pe_plugin.RenderExtensions>(
+    mut t: Painter,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    p: Picture,
+    comp_img: pe_gpu_abi.Image,
+    turn: u64,
+    cut: bool,
+    ec: ExtFrameContext,
+    aside: pe_math.Vec2,
+    mut ext: E,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    let srv = t.build_scene_render_view(p, t.count.to_u64(), ec.fresh, ec.secondary, ec.ids, ec.grade_bloom)
+    let motion_tex = if !t.canvas.images.is_empty() { t.canvas.images[0u64].id } else { 0u32 }
+    let jitter_px_x = aside.x * 0.5f32 * t.drawn[0u64].to_f32()
+    let jitter_px_y = -aside.y * 0.5f32 * t.drawn[1u64].to_f32()
+    let input = pe_plugin.UpscalerInput {
+        drawn: t.drawn
+        shown: t.shown
+        color_view: t.canvas.composed.id
+        depth_view: t.canvas.depth.id
+        motion_view: t.canvas.motion.id
+        output_view: t.canvas.history[turn].id
+        color_tex: comp_img.id
+        depth_tex: t.canvas.depth_image.id
+        motion_tex
+        output_tex: t.canvas.history_images[turn].id
+        jitter: [jitter_px_x, jitter_px_y]
+        exposure: p.now.exposure
+        reset: ec.fresh
+        cut
+    }
+    match pe_plugin.RenderExtensions.encode_upscale(mut ext, srv, input, mut e, mut k.dev)? {
+        .Handled => true
+        .FallbackTsr => false
+    }
+}
+
+fn Painter.try_record_ext_bloom<E: pe_plugin.RenderExtensions>(
+    mut t: Painter,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    p: Picture,
+    src_hdr_view: pe_gpu_abi.ImageView,
+    ec: ExtFrameContext,
+    mut ext: E,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    let srv = t.build_scene_render_view(p, t.count.to_u64(), ec.fresh, ec.secondary, ec.ids, ec.grade_bloom)
+    let input = pe_plugin.BloomPassInput {
+        input_view: src_hdr_view.id
+        output_view: 0u32
+        frame_buf: t.frame.id
+        shown: t.shown
+        grade_bloom: ec.grade_bloom
+        exposure: p.now.exposure
+        hdr_format: HDR
+        frame_index: t.count.to_u64()
+    }
+    match pe_plugin.RenderExtensions.encode_bloom(mut ext, srv, input, mut e, mut k.dev)? {
+        .Handled { output_view } => {
+            t.extras.last_passes.push("ext bloom")
+            if output_view != 0u32 { output_view } else { src_hdr_view.id }
+        }
+        .FallbackPyramid => 0u32
+    }
+}
+
+/// Presents an external `BloomExtension` HDR `out_view` through `Finish.present` / `Finish.present_lut`
+/// without mutating `t.canvas.history_images` (protecting next frame's TAA history 100%).
+fn Painter.transfer_ext_bloom_present(
+    mut t: Painter,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    out_view: pe_gpu_abi.ImageView,
+    shown: pe_gpu_abi.ImageView,
+    port: Option<[u32; 4]>,
+    keep: bool,
+) fails { pe_gpu_abi.AbiError } {
+    if t.finish.hdr10_direct && shown.id == 0u32 { return }
+    let (near_v, far_v) = match t.finish.lens {
+        .Some(work) => (work.near, work.far)
+        .None => match t.finish.idle {
+            .Some(idle) => (idle.views[5u64], idle.views[6u64])
+            .None => (t.blank.flat, t.blank.flat)
+        }
+    }
+    let use_lut_pass = t.finish.use_lut && (t.finish.present_lut is .Some(_)) && (t.finish.lut_view is .Some(_))
+    let lut_id = match t.finish.lut_view { .Some(lv) => lv.id, .None => 0u32 }
+    let pipe_id = match (use_lut_pass, t.finish.present_lut) {
+        (true, .Some(lp)) => lp.id
+        _ => t.finish.present.id
+    }
+    let key: [u32; 5] = [pipe_id, out_view.id, near_v.id, far_v.id, lut_id]
+    if key != t.ext_present_key || (use_lut_pass && t.ext_present_lut_bg is .None) || (!use_lut_pass && t.ext_present_bg is .None) {
+        t.release_ext_present(mut k)
+        if use_lut_pass {
+            if t.finish.present_lut is .Some(lp) && t.finish.lut_view is .Some(lv) {
+                t.ext_present_lut_bg = .Some(seeing(mut k.dev, lp, [
+                    whole(0u32, t.frame), view(1u32, out_view), sampler(4u32, t.samplers.smooth),
+                    view(6u32, t.finish.bloom.half), view(10u32, t.finish.bloom.quarter),
+                    whole(15u32, t.under.exposure), view(16u32, lv), view(19u32, near_v), view(20u32, far_v),
+                ])?)
+            }
+        } else {
+            t.ext_present_bg = .Some(seeing(mut k.dev, t.finish.present, [
+                whole(0u32, t.frame), view(1u32, out_view), sampler(4u32, t.samplers.smooth),
+                view(6u32, t.finish.bloom.half), view(10u32, t.finish.bloom.quarter),
+                whole(15u32, t.under.exposure), view(19u32, near_v), view(20u32, far_v),
+            ])?)
+        }
+        t.ext_present_key = key
+    }
+    let (pipe, group_opt, pass_label) = match (use_lut_pass, t.finish.present_lut) {
+        (true, .Some(lp)) => (lp, t.ext_present_lut_bg, "present_lut_ext_bloom")
+        _ => (t.finish.present, t.ext_present_bg, "present_ext_bloom")
+    }
+    let .Some(group) = group_opt else { return }
+    if port is .Some(p) {
+        let (x, y, w, h) = (p[0u64], p[1u64], p[2u64], p[3u64])
+        let load = if keep { pe_gpu_abi.LOAD_KEEP } else { pe_gpu_abi.LOAD_CLEAR }
+        e.begin_wide_pass(pass_label, [pe_gpu_abi.PassColor { view: shown.id, load }], .None, pe_gpu_abi.PassExtra {})
+        e.set_viewport(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(), 0.0f32, 1.0f32)
+        if gpu.DeviceBox.new(x, y, x + w, y + h) is .Some(area) { e.set_scissor_rect(area) }
+        e.set_render_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+        e.draw(3u32, 1u32, 0u32, 0u32)
+        e.end_render_pass()
+    } else {
+        cover(mut e, pass_label, pipe, [group], shown)
+    }
+}
+
+/// Releases any lazy bind groups created by `transfer_ext_bloom_present` (O(1) no-op when dormant).
+fn Painter.release_ext_present(mut t: Painter, mut k: Keeper) {
+    if std.mem.replace(mut t.ext_present_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) {
+        k.let_go([g.lease])
+    }
+    if std.mem.replace(mut t.ext_present_lut_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) {
+        k.let_go([g.lease])
+    }
+    t.ext_present_key = [0u32; 5]
+}

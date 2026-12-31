@@ -1,0 +1,387 @@
+/// Checks of ids and numbers, saturating arithmetic, and the binary writer and reader.
+namespace pe_audio
+
+// ============================================================================
+// Identifiers, Floats & 128-bit Unsigned Arithmetic
+// ============================================================================
+
+@deterministic @inline
+pub fn canon_f32(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+@deterministic @inline
+pub fn canon_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+@deterministic @inline
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@deterministic @inline
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@deterministic @inline
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+/// Recipe/clip identifier rule (`1..=96` ASCII alphanumeric/`_`/`-`/`.`, not `.` or `..`).
+@deterministic
+pub fn valid_cook_id(id: str) -> bool {
+    let bytes: [u8] = id
+    let n = bytes.len()
+    if n == 0u64 || n > 96u64 { return false }
+    if id == "." || id == ".." { return false }
+    for i in 0u64..n {
+        let b = bytes[i]
+        if !(is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 45u8) { return false }
+    }
+    true
+}
+
+/// Strict identifier rule for rooms/stems/sections/portals/emitters (`1..=32`, alpha start,
+/// alphanumeric + `_`, not JS Object.prototype reserved names).
+@deterministic
+pub fn valid_ident_name(s: str) -> bool {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n == 0u64 || n > 32u64 { return false }
+    if !is_ascii_alpha(bytes[0u64]) { return false }
+    for i in 0u64..n {
+        let c = bytes[i]
+        if !(is_ascii_alnum(c) || c == 95u8) { return false }
+    }
+    if s == "constructor" || s == "prototype" || s == "toString" || s == "hasOwnProperty"
+        || s == "valueOf" || s == "toLocaleString" || s == "isPrototypeOf"
+        || s == "propertyIsEnumerable"
+    {
+        return false
+    }
+    true
+}
+
+@deterministic
+pub fn valid_entity_id(s: str) -> bool {
+    if !valid_cook_id(s) { return false }
+    let bytes: [u8] = s
+    if !is_ascii_alnum(bytes[0u64]) { return false }
+    if s == "constructor" || s == "prototype" || s == "toString" || s == "valueOf" || s == "hasOwnProperty" {
+        return false
+    }
+    true
+}
+
+@deterministic
+pub fn valid_point3(p: [f32; 3]) -> bool {
+    for i in 0u64..3u64 {
+        let v = p[i]
+        if !std.f32.is_finite(v) || std.f32.abs(v) > 100_000.0f32 { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn valid_point3_f64(p: [f64; 3]) -> bool {
+    for i in 0u64..3u64 {
+        let v = p[i]
+        if !std.f64.is_finite(v) || std.f64.abs(v) > 100_000.0 { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn valid_bus(bus: str) -> bool {
+    bus == "music" || bus == "ambient" || bus == "effects" || bus == "dialogue" || bus == "ui"
+}
+
+@deterministic
+pub fn is_sha256_hex(value: str) -> bool {
+    let b: [u8] = value
+    if b.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let c = b[i]
+        if !(is_ascii_digit(c) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+pub fn check_f32_range(v: f32, lo: f32, hi: f32, label: str) fails { AudioError } {
+    if !std.f32.is_finite(v) || v < lo || v > hi {
+        fail audio_err("${label} must be finite within [${pe_codec.fmt_f32_shortest(lo)}, ${pe_codec.fmt_f32_shortest(hi)}]")
+    }
+}
+
+/// Exact 128-bit unsigned multiplication `(hi, lo) = a * b`.
+@deterministic @overflow(wrap)
+pub fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let hi = std.u64.mul_hi(a, b)
+    let lo = a * b
+    (hi, lo)
+}
+
+/// Exact 128-bit unsigned division `((hi << 64) | lo) / d` (assumes `d > 0` and quotient fits in `u64`).
+/// Uses binary long division on the upper 64 bits + exact remainder shift.
+@deterministic @overflow(wrap)
+pub fn div_u128_by_u64(hi: u64, lo: u64, d: u64) -> u64 {
+    if hi == 0u64 { return lo / d }
+    // Restoring binary long division over 64 steps (after reducing hi mod d).
+    let rem: u64 = hi % d
+    let q: u64 = 0u64
+    for bit_idx in 0u64..64u64 {
+        let shift: u64 = 63u64 - bit_idx
+        let bit: u64 = (lo >> shift) & 1u64
+        let overflow_rem: bool = (rem >> 63u64) != 0u64
+        rem = (rem << 1u64) | bit
+        q = q << 1u64
+        if overflow_rem || rem >= d {
+            rem = rem - d
+            q = q | 1u64
+        }
+    }
+    q
+}
+
+/// Exact `floor((a * b) / d)` using 128-bit intermediate product (never overflows `u64`).
+@deterministic
+pub fn mul_div_u128(a: u64, b: u64, d: u64) -> u64 {
+    let (hi, lo) = mul_u64_wide(a, b)
+    div_u128_by_u64(hi, lo, d)
+}
+
+/// Saturating `u64` addition.
+@deterministic @inline
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > 0xffff_ffff_ffff_ffffu64 - b { 0xffff_ffff_ffff_ffffu64 } else { a + b }
+}
+
+/// Saturating `u64` subtraction.
+@deterministic @inline
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+/// Saturating `u32` addition.
+@deterministic @inline
+pub fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > 0xffff_ffffu32 - b { 0xffff_ffffu32 } else { a + b }
+}
+
+/// Saturating `u32` subtraction.
+@deterministic @inline
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0u32 }
+}
+
+/// Saturating `u64` multiplication.
+@deterministic
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    let (hi, lo) = mul_u64_wide(a, b)
+    if hi != 0u64 { 0xffff_ffff_ffff_ffffu64 } else { lo }
+}
+
+// ============================================================================
+// Binary Little-Endian / Big-Endian Reader & Writer (`PEAU` v1 & WAV/PNG)
+// ============================================================================
+
+pub struct BinWriter {
+    pub data: Vec<u8>
+}
+
+pub fn BinWriter.with_capacity(cap: u64) -> BinWriter {
+    BinWriter { data: Vec.with_capacity<u8>(cap) }
+}
+
+pub fn BinWriter.push_bytes(mut w: BinWriter, b: [u8]) {
+    for i in 0u64..b.len() { w.data.push(b[i]) }
+}
+
+pub fn BinWriter.push_u8(mut w: BinWriter, v: u8) { w.data.push(v) }
+pub fn BinWriter.push_bool(mut w: BinWriter, v: bool) { w.data.push(if v { 1u8 } else { 0u8 }) }
+
+pub fn BinWriter.push_u16_le(mut w: BinWriter, v: u16) {
+    w.data.push((v & 0xffu16).to_u8())
+    w.data.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+pub fn BinWriter.push_u32_le(mut w: BinWriter, v: u32) {
+    w.data.push((v & 0xffu32).to_u8())
+    w.data.push(((v >> 8u32) & 0xffu32).to_u8())
+    w.data.push(((v >> 16u32) & 0xffu32).to_u8())
+    w.data.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+pub fn BinWriter.push_u32_be(mut w: BinWriter, v: u32) {
+    w.data.push(((v >> 24u32) & 0xffu32).to_u8())
+    w.data.push(((v >> 16u32) & 0xffu32).to_u8())
+    w.data.push(((v >> 8u32) & 0xffu32).to_u8())
+    w.data.push((v & 0xffu32).to_u8())
+}
+
+pub fn BinWriter.push_u64_le(mut w: BinWriter, v: u64) {
+    w.data.push((v & 0xffu64).to_u8())
+    w.data.push(((v >> 8u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 16u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 24u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 32u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 40u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 48u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+pub fn BinWriter.push_f32_le(mut w: BinWriter, v: f32) {
+    let bits: u32 = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    w.push_u32_le(bits)
+}
+
+pub fn BinWriter.push_f64_le(mut w: BinWriter, v: f64) {
+    let bits: u64 = if v == 0.0 { 0u64 } else { std.f64.to_bits(v) }
+    w.push_u64_le(bits)
+}
+
+pub fn BinWriter.push_f32x3_le(mut w: BinWriter, a: [f32; 3]) {
+    w.push_f32_le(a[0u64]); w.push_f32_le(a[1u64]); w.push_f32_le(a[2u64])
+}
+
+pub fn BinWriter.push_str(mut w: BinWriter, s: str) {
+    let b: [u8] = s
+    w.push_u32_le(b.len().to_u32())
+    w.push_bytes(b)
+}
+
+pub fn BinWriter.push_opt_str(mut w: BinWriter, opt: Option<str>) {
+    match opt {
+        .Some(v) => { w.push_bool(true); w.push_str(v) }
+        .None => w.push_bool(false)
+    }
+}
+
+pub fn BinWriter.push_opt_u64(mut w: BinWriter, opt: Option<u64>) {
+    match opt {
+        .Some(v) => { w.push_bool(true); w.push_u64_le(v) }
+        .None => w.push_bool(false)
+    }
+}
+
+pub fn BinWriter.push_opt_f32(mut w: BinWriter, opt: Option<f32>) {
+    match opt {
+        .Some(v) => { w.push_bool(true); w.push_f32_le(v) }
+        .None => w.push_bool(false)
+    }
+}
+
+pub fn BinWriter.push_opt_f64(mut w: BinWriter, opt: Option<f64>) {
+    match opt {
+        .Some(v) => { w.push_bool(true); w.push_f64_le(v) }
+        .None => w.push_bool(false)
+    }
+}
+
+pub fn BinWriter.push_json_blob(mut w: BinWriter, v: std.json.Value) {
+    let norm = jnormalize_floats(v)
+    let text = jencode_ordered(norm)
+    let b: [u8] = text
+    w.push_u32_le(b.len().to_u32())
+    w.push_bytes(b)
+}
+
+@derive(Copy)
+pub struct BinReader {
+    pub pos: u64
+}
+
+pub fn BinReader.new() -> BinReader { BinReader { pos: 0u64 } }
+
+pub fn BinReader.take_slice(mut r: BinReader, data: [u8], n: u64) -> [u8] fails { AudioError } {
+    if n > data.len() || r.pos > data.len() - n {
+        fail audio_err("truncated audio snapshot")
+    }
+    let start = r.pos
+    r.pos = start + n
+    data[start..r.pos]
+}
+
+pub fn BinReader.u8(mut r: BinReader, data: [u8]) -> u8 fails { AudioError } {
+    let s = r.take_slice(data, 1u64)?
+    s[0u64]
+}
+
+pub fn BinReader.bool(mut r: BinReader, data: [u8]) -> bool fails { AudioError } {
+    let b = r.u8(data)?
+    if b == 0u8 { return false }
+    if b == 1u8 { return true }
+    fail audio_err("invalid bool byte in audio snapshot")
+}
+
+pub fn BinReader.u32_le(mut r: BinReader, data: [u8]) -> u32 fails { AudioError } {
+    let s = r.take_slice(data, 4u64)?
+    s[0u64].to_u32()
+        | (s[1u64].to_u32() << 8u32)
+        | (s[2u64].to_u32() << 16u32)
+        | (s[3u64].to_u32() << 24u32)
+}
+
+pub fn BinReader.u64_le(mut r: BinReader, data: [u8]) -> u64 fails { AudioError } {
+    let s = r.take_slice(data, 8u64)?
+    s[0u64].to_u64()
+        | (s[1u64].to_u64() << 8u64)
+        | (s[2u64].to_u64() << 16u64)
+        | (s[3u64].to_u64() << 24u64)
+        | (s[4u64].to_u64() << 32u64)
+        | (s[5u64].to_u64() << 40u64)
+        | (s[6u64].to_u64() << 48u64)
+        | (s[7u64].to_u64() << 56u64)
+}
+
+pub fn BinReader.f32_le(mut r: BinReader, data: [u8]) -> f32 fails { AudioError } {
+    let v = std.f32.from_bits(r.u32_le(data)?)
+    if !std.f32.is_finite(v) { fail audio_err("non-finite f32 in audio snapshot") }
+    canon_f32(v)
+}
+
+pub fn BinReader.f64_le(mut r: BinReader, data: [u8]) -> f64 fails { AudioError } {
+    let v = std.f64.from_bits(r.u64_le(data)?)
+    if !std.f64.is_finite(v) { fail audio_err("non-finite f64 in audio snapshot") }
+    canon_f64(v)
+}
+
+pub fn BinReader.f32x3_le(mut r: BinReader, data: [u8]) -> [f32; 3] fails { AudioError } {
+    [r.f32_le(data)?, r.f32_le(data)?, r.f32_le(data)?]
+}
+
+pub fn BinReader.string(mut r: BinReader, data: [u8], max_len: u64) -> str fails { AudioError } {
+    let len = r.u32_le(data)?.to_u64()
+    if len > max_len { fail audio_err("string exceeds limit in audio snapshot") }
+    let slice = r.take_slice(data, len)?
+    let copy = Vec.with_capacity<u8>(len)
+    for i in 0u64..len { copy.push(slice[i]) }
+    std.text.from_utf8(copy) catch {
+        _ => fail audio_err("invalid utf-8 in audio snapshot")
+    }
+}
+
+pub fn BinReader.opt_str(mut r: BinReader, data: [u8], max_len: u64) -> Option<str> fails { AudioError } {
+    if r.bool(data)? { .Some(r.string(data, max_len)?) } else { .None }
+}
+
+pub fn BinReader.opt_u64(mut r: BinReader, data: [u8]) -> Option<u64> fails { AudioError } {
+    if r.bool(data)? { .Some(r.u64_le(data)?) } else { .None }
+}
+
+pub fn BinReader.opt_f32(mut r: BinReader, data: [u8]) -> Option<f32> fails { AudioError } {
+    if r.bool(data)? { .Some(r.f32_le(data)?) } else { .None }
+}
+
+pub fn BinReader.opt_f64(mut r: BinReader, data: [u8]) -> Option<f64> fails { AudioError } {
+    if r.bool(data)? { .Some(r.f64_le(data)?) } else { .None }
+}
+
+pub fn BinReader.json_blob(mut r: BinReader, data: [u8], max_len: u64) -> std.json.Value fails { AudioError } {
+    let s = r.string(data, max_len)?
+    jparse_str(s)?
+}

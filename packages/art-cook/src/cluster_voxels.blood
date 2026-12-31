@@ -1,0 +1,482 @@
+/// Bakes dense foliage clusters into small voxel bricks.
+namespace art_cook
+
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn voxel_pack_unorm8(x: f32) -> u32 {
+    std.f32.round(pe_math.f32_clamp(x, 0.0f32, 1.0f32) * 255.0f32).to_u32() & 255u32
+}
+
+@deterministic
+
+priv fn voxel_ortho_basis(dir: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3, pe_math.Vec3) {
+    let w = dir.normalize()
+    let up = if std.f32.abs(w.y) < 0.9f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+    let u = up.cross(w).normalize()
+    let v = w.cross(u).normalize()
+    (u, v, w)
+}
+
+priv fn voxel_ortho_aabb_uv(
+    bmin: pe_math.Vec3, bmax: pe_math.Vec3, u: pe_math.Vec3, v: pe_math.Vec3,
+) -> (f32, f32, f32, f32) {
+    let u_lo = 1.0e30f32; let u_hi = -1.0e30f32
+    let v_lo = 1.0e30f32; let v_hi = -1.0e30f32
+    for c in 0u32..8u32 {
+        let px = if (c & 1u32) != 0u32 { bmax.x } else { bmin.x }
+        let py = if (c & 2u32) != 0u32 { bmax.y } else { bmin.y }
+        let pz = if (c & 4u32) != 0u32 { bmax.z } else { bmin.z }
+        let p = pe_math.Vec3.new(px, py, pz)
+        let pu = p.dot(u); let pv = p.dot(v)
+        if pu < u_lo { u_lo = pu }
+        if pu > u_hi { u_hi = pu }
+        if pv < v_lo { v_lo = pv }
+        if pv > v_hi { v_hi = pv }
+    }
+    let pad_u = pe_math.f32_max((u_hi - u_lo) * 0.01f32, 1.0e-4f32)
+    let pad_v = pe_math.f32_max((v_hi - v_lo) * 0.01f32, 1.0e-4f32)
+    (u_lo - pad_u, u_hi + pad_u, v_lo - pad_v, v_hi + pad_v)
+}
+
+@inline
+priv fn voxel_edge2d(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+/// Orthographic reference projected alpha-weighted surface area of a triangle cluster along `dir`.
+@deterministic
+pub fn measure_cluster_projected_coverage<V: ClusterVertex>(
+    vertices: [V],
+    indices: [u32],
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+    dir: pe_math.Vec3,
+    grid: u32,
+) -> f32 {
+    let g = if grid < 8u32 { 8u32 } else { grid }
+    let (u, v, _) = voxel_ortho_basis(dir)
+    let (u_lo, u_hi, v_lo, v_hi) = voxel_ortho_aabb_uv(pe_math.Vec3.from_array(bmin), pe_math.Vec3.from_array(bmax), u, v)
+    let span_u = pe_math.f32_max(u_hi - u_lo, 1.0e-5f32)
+    let span_v = pe_math.f32_max(v_hi - v_lo, 1.0e-5f32)
+    let inv_su = g.to_f32() / span_u
+    let inv_sv = g.to_f32() / span_v
+    let cells = g.to_u64() * g.to_u64()
+    let cov = Vec.filled<f32>(cells, 0.0f32)
+    let tris = indices.len() / 3u64
+    let g_max = (g - 1u32).to_i32()
+    for t in 0u64..tris {
+        let v0 = vertices[indices[t * 3u64].to_u64()]
+        let v1 = vertices[indices[t * 3u64 + 1u64].to_u64()]
+        let v2 = vertices[indices[t * 3u64 + 2u64].to_u64()]
+        let tri_a = pe_math.f32_clamp((ClusterVertex.cv_alpha(v0) + ClusterVertex.cv_alpha(v1) + ClusterVertex.cv_alpha(v2)) / 3.0f32, 0.0f32, 1.0f32)
+        if tri_a <= 1.0e-4f32 { continue }
+        let p0 = pe_math.Vec3.from_array(ClusterVertex.cv_place(v0))
+        let p1 = pe_math.Vec3.from_array(ClusterVertex.cv_place(v1))
+        let p2 = pe_math.Vec3.from_array(ClusterVertex.cv_place(v2))
+        let x0 = (p0.dot(u) - u_lo) * inv_su; let y0 = (p0.dot(v) - v_lo) * inv_sv
+        let x1 = (p1.dot(u) - u_lo) * inv_su; let y1 = (p1.dot(v) - v_lo) * inv_sv
+        let x2 = (p2.dot(u) - u_lo) * inv_su; let y2 = (p2.dot(v) - v_lo) * inv_sv
+        let area = voxel_edge2d(x0, y0, x1, y1, x2, y2)
+        if std.f32.abs(area) < 1.0e-7f32 { continue }
+        if area < 0.0f32 {
+            let tx = x1; x1 = x2; x2 = tx
+            let ty = y1; y1 = y2; y2 = ty
+        }
+        let lx = pe_math.f32_min(x0, pe_math.f32_min(x1, x2))
+        let hx = pe_math.f32_max(x0, pe_math.f32_max(x1, x2))
+        let ly = pe_math.f32_min(y0, pe_math.f32_min(y1, y2))
+        let hy = pe_math.f32_max(y0, pe_math.f32_max(y1, y2))
+        let min_x = std.num.max(0i32, std.f32.floor(lx).to_i32())
+        let max_x = std.num.min(g_max, std.f32.floor(hx).to_i32())
+        let min_y = std.num.max(0i32, std.f32.floor(ly).to_i32())
+        let max_y = std.num.min(g_max, std.f32.floor(hy).to_i32())
+        let py = min_y
+        while py <= max_y {
+            let cy = py.to_f32() + 0.5f32
+            let px = min_x
+            while px <= max_x {
+                let cx = px.to_f32() + 0.5f32
+                if voxel_edge2d(x1, y1, x2, y2, cx, cy) >= 0.0f32
+                    && voxel_edge2d(x2, y2, x0, y0, cx, cy) >= 0.0f32
+                    && voxel_edge2d(x0, y0, x1, y1, cx, cy) >= 0.0f32
+                {
+                    let idx = py.to_u64() * g.to_u64() + px.to_u64()
+                    if tri_a > cov[idx] { cov[idx] = tri_a }
+                }
+                px += 1i32
+            }
+            py += 1i32
+        }
+    }
+    let sum: f64 = 0.0
+    for i in 0u64..cells { sum += cov[i].to_f64() }
+    let px_area = (span_u.to_f64() * span_v.to_f64()) / cells.to_f64()
+    (sum * px_area).to_f32()
+}
+
+priv fn voxel_ray_hits_aabb(ro: pe_math.Vec3, rd: pe_math.Vec3, lo: pe_math.Vec3, hi: pe_math.Vec3) -> bool {
+    let tmin = -1.0e30f32
+    let tmax = 1.0e30f32
+    let axes_o = [ro.x, ro.y, ro.z]
+    let axes_d = [rd.x, rd.y, rd.z]
+    let axes_lo = [lo.x, lo.y, lo.z]
+    let axes_hi = [hi.x, hi.y, hi.z]
+    for k in 0u64..3u64 {
+        let d = axes_d[k]
+        if std.f32.abs(d) < 1.0e-7f32 {
+            if axes_o[k] < axes_lo[k] || axes_o[k] > axes_hi[k] { return false }
+        } else {
+            let inv = 1.0f32 / d
+            let t0 = (axes_lo[k] - axes_o[k]) * inv
+            let t1 = (axes_hi[k] - axes_o[k]) * inv
+            let a = if t0 < t1 { t0 } else { t1 }
+            let b = if t0 < t1 { t1 } else { t0 }
+            if a > tmin { tmin = a }
+            if b < tmax { tmax = b }
+            if tmin > tmax { return false }
+        }
+    }
+    true
+}
+
+/// Measures the raw (unscaled) 3D union silhouette projected area of a 4×4×4 voxel mask along `dir`.
+@deterministic
+priv fn measure_voxel_mask_raw_coverage(
+    occ_lo: u32,
+    occ_hi: u32,
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+    dir: pe_math.Vec3,
+    grid: u32,
+) -> f32 {
+    let g = if grid < 8u32 { 8u32 } else { grid }
+    let (u, v, w) = voxel_ortho_basis(dir)
+    let vmin = pe_math.Vec3.from_array(bmin)
+    let vmax = pe_math.Vec3.from_array(bmax)
+    let (u_lo, u_hi, v_lo, v_hi) = voxel_ortho_aabb_uv(vmin, vmax, u, v)
+    let span_u = pe_math.f32_max(u_hi - u_lo, 1.0e-5f32)
+    let span_v = pe_math.f32_max(v_hi - v_lo, 1.0e-5f32)
+    let inv_su = g.to_f32() / span_u
+    let inv_sv = g.to_f32() / span_v
+    let step_u = span_u / g.to_f32()
+    let step_v = span_v / g.to_f32()
+    let center = vmin.add(vmax).scale(0.5f32)
+    let base_w = w.scale(center.dot(w))
+    let cell = vmax.sub(vmin).scale(0.25f32)
+    let cells = g.to_u64() * g.to_u64()
+    let hit = Vec.filled<u8>(cells, 0u8)
+    let g_max = (g - 1u32).to_i32()
+    for bit in 0u32..64u32 {
+        let word = if bit < 32u32 { occ_lo } else { occ_hi }
+        if ((word >> (bit & 31u32)) & 1u32) == 0u32 { continue }
+        let ix = (bit & 3u32).to_f32()
+        let iy = ((bit >> 2u32) & 3u32).to_f32()
+        let iz = (bit >> 4u32).to_f32()
+        let cmin = pe_math.Vec3.new(vmin.x + ix * cell.x, vmin.y + iy * cell.y, vmin.z + iz * cell.z)
+        let cmax = cmin.add(cell)
+        let (cu0, cu1, cv0, cv1) = voxel_ortho_aabb_uv(cmin, cmax, u, v)
+        let min_x = std.num.max(0i32, std.f32.floor((cu0 - u_lo) * inv_su).to_i32())
+        let max_x = std.num.min(g_max, std.f32.floor((cu1 - u_lo) * inv_su).to_i32())
+        let min_y = std.num.max(0i32, std.f32.floor((cv0 - v_lo) * inv_sv).to_i32())
+        let max_y = std.num.min(g_max, std.f32.floor((cv1 - v_lo) * inv_sv).to_i32())
+        let py = min_y
+        while py <= max_y {
+            let pv = v_lo + (py.to_f32() + 0.5f32) * step_v
+            let px = min_x
+            while px <= max_x {
+                let idx = py.to_u64() * g.to_u64() + px.to_u64()
+                if hit[idx] == 0u8 {
+                    let pu = u_lo + (px.to_f32() + 0.5f32) * step_u
+                    let ro = base_w.add(u.scale(pu)).add(v.scale(pv))
+                    if voxel_ray_hits_aabb(ro, w, cmin, cmax) {
+                        hit[idx] = 1u8
+                    }
+                }
+                px += 1i32
+            }
+            py += 1i32
+        }
+    }
+    let count: u64 = 0u64
+    for i in 0u64..cells { if hit[i] != 0u8 { count += 1u64 } }
+    let px_area = (span_u.to_f64() * span_v.to_f64()) / cells.to_f64()
+    (count.to_f64() * px_area).to_f32()
+}
+
+/// Evaluates the area-preserving projected coverage of a baked `FoliageVoxelBrick` along `dir`.
+@deterministic
+pub fn measure_voxel_brick_projected_coverage(brick: art.FoliageVoxelBrick, dir: pe_math.Vec3, grid: u32) -> f32 {
+    let raw = measure_voxel_mask_raw_coverage(brick.occ_lo, brick.occ_hi, brick.min, brick.max, dir, grid)
+    raw * brick.directional_coverage(dir)
+}
+
+/// Classifies whether a cluster node qualifies as dense micro-foliage (`FOLIAGE_DENSE`) for
+/// micro-voxel baking (matches `ClusterDensity.measure` & `refinement.wgsl::FOLIAGE_DENSE`).
+@deterministic
+pub fn cluster_is_foliage_dense<V: ClusterVertex>(
+    vertices: [V],
+    indices: [u32],
+    node: art.ClusterNode,
+    cutout: bool,
+) -> bool {
+    let tris = indices.len() / 3u64
+    if tris < art.FOLIAGE_VOXEL_MIN_TRIS { return false }
+    if cutout { return true }
+    let edge_sum: f64 = 0.0
+    for t in 0u64..tris {
+        let p0 = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[indices[t * 3u64].to_u64()]))
+        let p1 = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[indices[t * 3u64 + 1u64].to_u64()]))
+        let p2 = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[indices[t * 3u64 + 2u64].to_u64()]))
+        edge_sum += (p1.sub(p0).length() + p2.sub(p1).length() + p0.sub(p2).length()).to_f64() / 3.0
+    }
+    let mean_edge = (edge_sum / tris.to_f64()).to_f32()
+    let diag = pe_math.Vec3.from_array(node.max).sub(pe_math.Vec3.from_array(node.min)).length()
+    diag > 1.0e-6f32 && mean_edge / diag < 0.12f32
+}
+
+/// Bakes a compact 4×4×4 area-preserving `FoliageVoxelBrick` (64-bit occupancy + normal cone +
+/// average albedo/alpha + view-calibrated directional coverage) for a dense foliage cluster.
+@deterministic
+pub fn bake_foliage_voxel_brick<V: ClusterVertex>(
+    vertices: [V],
+    indices: [u32],
+    node_index: u32,
+) -> Option<art.FoliageVoxelBrick> {
+    let tris = indices.len() / 3u64
+    if tris == 0u64 { return .None }
+    let lo = [1.0e30f32; 3]
+    let hi = [-1.0e30f32; 3]
+    for i in 0u64..indices.len() {
+        let p = ClusterVertex.cv_place(vertices[indices[i].to_u64()])
+        for k in 0u64..3u64 {
+            if p[k] < lo[k] { lo[k] = p[k] }
+            if p[k] > hi[k] { hi[k] = p[k] }
+        }
+    }
+    let ok_f = std.f32.is_finite(lo[0u64]) && std.f32.is_finite(lo[1u64]) && std.f32.is_finite(lo[2u64])
+        && std.f32.is_finite(hi[0u64]) && std.f32.is_finite(hi[1u64]) && std.f32.is_finite(hi[2u64])
+        && lo[0u64] <= hi[0u64] && lo[1u64] <= hi[1u64] && lo[2u64] <= hi[2u64]
+    if !ok_f { return .None }
+    let diag = pe_math.Vec3.from_array(hi).sub(pe_math.Vec3.from_array(lo)).length()
+    let min_axis = pe_math.f32_max(diag * 0.02f32, 1.0e-4f32)
+    for k in 0u64..3u64 {
+        let span = hi[k] - lo[k]
+        if span < min_axis {
+            let pad = 0.5f32 * (min_axis - span)
+            lo[k] -= pad
+            hi[k] += pad
+        }
+    }
+    let inv_cell = [
+        4.0f32 / (hi[0u64] - lo[0u64]),
+        4.0f32 / (hi[1u64] - lo[1u64]),
+        4.0f32 / (hi[2u64] - lo[2u64]),
+    ]
+    let cell_area = [0.0f64; 64]
+    let sum_rgb = [0.0f64; 3]
+    let sum_alpha_area: f64 = 0.0
+    let sum_raw_area: f64 = 0.0
+    let sum_n = [0.0f64; 3]
+    let tri_normals = Vec.with_capacity<pe_math.Vec3>(tris)
+
+    for t in 0u64..tris {
+        let v0 = vertices[indices[t * 3u64].to_u64()]
+        let v1 = vertices[indices[t * 3u64 + 1u64].to_u64()]
+        let v2 = vertices[indices[t * 3u64 + 2u64].to_u64()]
+        let p0 = pe_math.Vec3.from_array(ClusterVertex.cv_place(v0))
+        let p1 = pe_math.Vec3.from_array(ClusterVertex.cv_place(v1))
+        let p2 = pe_math.Vec3.from_array(ClusterVertex.cv_place(v2))
+        let cross_n = p1.sub(p0).cross(p2.sub(p0))
+        let area = 0.5f32 * cross_n.length()
+        if area <= 1.0e-10f32 { continue }
+        let tri_alpha = pe_math.f32_clamp((ClusterVertex.cv_alpha(v0) + ClusterVertex.cv_alpha(v1) + ClusterVertex.cv_alpha(v2)) / 3.0f32, 0.0f32, 1.0f32)
+        if tri_alpha <= 1.0e-4f32 { continue }
+
+        let eff_area = area.to_f64() * tri_alpha.to_f64()
+        sum_raw_area += area.to_f64()
+        sum_alpha_area += eff_area
+
+        // Accumulate linear-light albedo (paint channels are sRGB-like sqrt-encoded in [0, 1]).
+        let c0 = ClusterVertex.cv_paint(v0)
+        let c1 = ClusterVertex.cv_paint(v1)
+        let c2 = ClusterVertex.cv_paint(v2)
+        for k in 0u64..3u64 {
+            let lin = (c0[k] * c0[k] + c1[k] * c1[k] + c2[k] * c2[k]).to_f64() / 3.0
+            sum_rgb[k] += lin * eff_area
+        }
+
+        let a0 = ClusterVertex.cv_attributes(v0)
+        let a1 = ClusterVertex.cv_attributes(v1)
+        let a2 = ClusterVertex.cv_attributes(v2)
+        let vn_raw = pe_math.Vec3.new(a0[0u64] + a1[0u64] + a2[0u64], a0[1u64] + a1[1u64] + a2[1u64], a0[2u64] + a1[2u64] + a2[2u64])
+        let vn = if vn_raw.length() > 1.0e-5f32 { vn_raw.normalize() } else { cross_n.normalize() }
+        sum_n[0u64] += vn.x.to_f64() * eff_area
+        sum_n[1u64] += vn.y.to_f64() * eff_area
+        sum_n[2u64] += vn.z.to_f64() * eff_area
+        tri_normals.push(vn)
+
+        // Adaptive stratified equal-area barycentric sub-sampling into the 4×4×4 grid.
+        let e01 = pe_math.Vec3.new((p1.x - p0.x) * inv_cell[0u64], (p1.y - p0.y) * inv_cell[1u64], (p1.z - p0.z) * inv_cell[2u64]).length()
+        let e12 = pe_math.Vec3.new((p2.x - p1.x) * inv_cell[0u64], (p2.y - p1.y) * inv_cell[1u64], (p2.z - p1.z) * inv_cell[2u64]).length()
+        let e20 = pe_math.Vec3.new((p0.x - p2.x) * inv_cell[0u64], (p0.y - p2.y) * inv_cell[1u64], (p0.z - p2.z) * inv_cell[2u64]).length()
+        let max_e = pe_math.f32_max(e01, pe_math.f32_max(e12, e20))
+        let steps_u = std.num.max(2u32, std.num.min(8u32, std.f32.ceil(max_e * 2.0f32).to_u32()))
+        let inv_s = 1.0f32 / steps_u.to_f32()
+        let sub_area = eff_area / (steps_u.to_f64() * steps_u.to_f64())
+        for si in 0u32..steps_u {
+            for sj in 0u32..(steps_u - si) {
+                let u1 = (si.to_f32() + 0.33333334f32) * inv_s
+                let v1w = (sj.to_f32() + 0.33333334f32) * inv_s
+                let w1 = 1.0f32 - u1 - v1w
+                let q1 = p0.scale(w1).add(p1.scale(u1)).add(p2.scale(v1w))
+                let ix1 = std.num.min(3u32, std.num.max(0i32, std.f32.floor((q1.x - lo[0u64]) * inv_cell[0u64]).to_i32()).to_u32())
+                let iy1 = std.num.min(3u32, std.num.max(0i32, std.f32.floor((q1.y - lo[1u64]) * inv_cell[1u64]).to_i32()).to_u32())
+                let iz1 = std.num.min(3u32, std.num.max(0i32, std.f32.floor((q1.z - lo[2u64]) * inv_cell[2u64]).to_i32()).to_u32())
+                cell_area[(ix1 + iy1 * 4u32 + iz1 * 16u32).to_u64()] += sub_area
+                if si + sj + 1u32 < steps_u {
+                    let u2 = (si.to_f32() + 0.6666667f32) * inv_s
+                    let v2w = (sj.to_f32() + 0.6666667f32) * inv_s
+                    let w2 = 1.0f32 - u2 - v2w
+                    let q2 = p0.scale(w2).add(p1.scale(u2)).add(p2.scale(v2w))
+                    let ix2 = std.num.min(3u32, std.num.max(0i32, std.f32.floor((q2.x - lo[0u64]) * inv_cell[0u64]).to_i32()).to_u32())
+                    let iy2 = std.num.min(3u32, std.num.max(0i32, std.f32.floor((q2.y - lo[1u64]) * inv_cell[1u64]).to_i32()).to_u32())
+                    let iz2 = std.num.min(3u32, std.num.max(0i32, std.f32.floor((q2.z - lo[2u64]) * inv_cell[2u64]).to_i32()).to_u32())
+                    cell_area[(ix2 + iy2 * 4u32 + iz2 * 16u32).to_u64()] += sub_area
+                }
+            }
+        }
+    }
+    if sum_alpha_area <= 1.0e-12 { return .None }
+
+    // Area-preserving occupancy thresholding: trim grazing dust cells (< 8% of mean occupied cell area).
+    let nz_count: u64 = 0u64
+    let max_cell_area: f64 = 0.0
+    let max_cell_idx: u64 = 0u64
+    for c in 0u64..64u64 {
+        if cell_area[c] > 0.0 {
+            nz_count += 1u64
+            if cell_area[c] > max_cell_area {
+                max_cell_area = cell_area[c]
+                max_cell_idx = c
+            }
+        }
+    }
+    if nz_count == 0u64 { return .None }
+    let thresh = (sum_alpha_area / nz_count.to_f64()) * 0.08
+    let occ_lo: u32 = 0u32
+    let occ_hi: u32 = 0u32
+    for c in 0u64..64u64 {
+        if cell_area[c] >= thresh || c == max_cell_idx {
+            let cu = c.to_u32()
+            if cu < 32u32 { occ_lo = occ_lo | (1u32 << cu) }
+            else { occ_hi = occ_hi | (1u32 << (cu - 32u32)) }
+        }
+    }
+
+    // Mean normal & tight normal cone cosine.
+    let n_avg = pe_math.Vec3.new(sum_n[0u64].to_f32(), sum_n[1u64].to_f32(), sum_n[2u64].to_f32())
+    let mean_n = if n_avg.length() > 1.0e-5f32 { n_avg.normalize() } else { pe_math.Vec3.unit_y() }
+    let cone_cos = 1.0f32
+    for i in 0u64..tri_normals.len() {
+        let d = mean_n.dot(tri_normals[i])
+        if d < cone_cos { cone_cos = d }
+    }
+    cone_cos = pe_math.f32_clamp(cone_cos, -1.0f32, 1.0f32)
+    let normal_oct = art.voxel_oct_encode(mean_n)
+
+    // Average linear albedo (stored sqrt-encoded matching `vis_gbuf1.z`) + mean alpha.
+    let mr = std.f32.sqrt(pe_math.f32_clamp((sum_rgb[0u64] / sum_alpha_area).to_f32(), 0.0f32, 1.0f32))
+    let mg = std.f32.sqrt(pe_math.f32_clamp((sum_rgb[1u64] / sum_alpha_area).to_f32(), 0.0f32, 1.0f32))
+    let mb = std.f32.sqrt(pe_math.f32_clamp((sum_rgb[2u64] / sum_alpha_area).to_f32(), 0.0f32, 1.0f32))
+    let ma = pe_math.f32_clamp((sum_alpha_area / pe_math.f32_max(sum_raw_area.to_f32(), 1.0e-7f32).to_f64()).to_f32(), 0.0f32, 1.0f32)
+    let albedo_alpha = voxel_pack_unorm8(mr)
+        | (voxel_pack_unorm8(mg) << 8u32)
+        | (voxel_pack_unorm8(mb) << 16u32)
+        | (voxel_pack_unorm8(ma) << 24u32)
+
+    // Calibrate directional projected coverage across 3 cardinal axes + 4 unique octant diagonals
+    // (covering all 6 cardinal and all 8 octant viewing directions by antipodal symmetry).
+    let cal_grid = 32u32
+    let axes = [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()]
+    let r_axis = [1.0f32; 3]
+    for k in 0u64..3u64 {
+        let s_ref = measure_cluster_projected_coverage(vertices, indices, lo, hi, axes[k], cal_grid)
+        let s_vox = measure_voxel_mask_raw_coverage(occ_lo, occ_hi, lo, hi, axes[k], cal_grid)
+        r_axis[k] = if s_vox > 1.0e-6f32 { pe_math.f32_clamp(s_ref / s_vox, 0.02f32, 1.0f32) } else { 1.0f32 }
+    }
+    let diags = [
+        pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        pe_math.Vec3.new(-1.0f32, 1.0f32, 1.0f32),
+        pe_math.Vec3.new(1.0f32, -1.0f32, 1.0f32),
+        pe_math.Vec3.new(1.0f32, 1.0f32, -1.0f32),
+    ]
+    let diag_ref_sum = 0.0f32
+    let diag_vox_sum = 0.0f32
+    for k in 0u64..4u64 {
+        diag_ref_sum += measure_cluster_projected_coverage(vertices, indices, lo, hi, diags[k], cal_grid)
+        diag_vox_sum += measure_voxel_mask_raw_coverage(occ_lo, occ_hi, lo, hi, diags[k], cal_grid)
+    }
+    let r_diag = if diag_vox_sum > 1.0e-6f32 { pe_math.f32_clamp(diag_ref_sum / diag_vox_sum, 0.02f32, 1.0f32) } else { 1.0f32 }
+    let mean_axis_r = pe_math.f32_max((r_axis[0u64] + r_axis[1u64] + r_axis[2u64]) / 3.0f32, 1.0e-4f32)
+    let diag_gain = pe_math.f32_clamp(r_diag / mean_axis_r, 0.05f32, 2.0f32)
+
+    let peak_r = pe_math.f32_max(r_axis[0u64], pe_math.f32_max(r_axis[1u64], r_axis[2u64]))
+    let area_scale = pe_math.f32_max(peak_r, 1.0e-4f32)
+    let dir_area = voxel_pack_unorm8(r_axis[0u64] / area_scale)
+        | (voxel_pack_unorm8(r_axis[1u64] / area_scale) << 8u32)
+        | (voxel_pack_unorm8(r_axis[2u64] / area_scale) << 16u32)
+        | (voxel_pack_unorm8(diag_gain * 0.5f32) << 24u32)
+
+    .Some(art.FoliageVoxelBrick {
+        node_index
+        occ_lo
+        occ_hi
+        min: lo
+        max: hi
+        normal_oct
+        normal_cone_cos: cone_cos
+        albedo_alpha
+        dir_area
+        area_scale
+        source_tris: tris.to_u32()
+    })
+}
+
+@deterministic
+priv fn bake_nodes_foliage_voxels<V: ClusterVertex>(
+    vertices: [V],
+    indices: [Vec<u32>],
+    nodes: [art.ClusterNode],
+    is_foliage: bool,
+) -> Vec<art.FoliageVoxelBrick> {
+    let out = Vec.new<art.FoliageVoxelBrick>()
+    if !is_foliage { return move out }
+    for i in 0u64..nodes.len() {
+        let node = nodes[i]
+        // Bake bricks for leaf clusters (or dense clusters eligible for sub-pixel voxel fallback).
+        if node.children[1u64] != 0u32 { continue }
+        let ids = indices[i].view_of()
+        if !cluster_is_foliage_dense(vertices, ids, node, true) { continue }
+        if bake_foliage_voxel_brick(vertices, ids, i.to_u32()) is .Some(brick) {
+            out.push(brick)
+        }
+    }
+    move out
+}
+
+/// Bakes 4×4×4 micro-voxel bricks into `draft.group.foliage_voxels` when `is_foliage == true`.
+/// Non-foliage drafts (`is_foliage == false`) keep `foliage_voxels` empty (zero extra memory).
+@deterministic
+pub fn bake_draft_foliage_voxels<V: ClusterVertex>(
+    vertices: [V],
+    mut draft: ClusterDraft,
+    is_foliage: bool,
+) -> u64 {
+    if !is_foliage {
+        draft.group.foliage_voxels.clear()
+        return 0u64
+    }
+    draft.group.foliage_voxels = bake_nodes_foliage_voxels(vertices, draft.indices.view_of(), draft.group.nodes.view_of(), true)
+    draft.group.foliage_voxels.len()
+}

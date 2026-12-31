@@ -1,0 +1,394 @@
+/// Transforms and flat regions, with their canonical JSON.
+namespace pe_pcg
+
+pub const MAX_MESH_VERTICES: u64 = 65_536u64
+pub const MAX_MESH_TRIANGLES: u64 = 131_072u64
+pub const MAX_PREFAB_NODES: u64 = 4096u64
+pub const NO_SURFACE: u16 = 0xffffu16
+pub const GROUND_ID: str = "ground"
+
+// ============================================================================
+// Transform
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+}
+
+pub fn Transform.default() -> Transform {
+    Transform {
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+pub fn Transform.at(x: f32, y: f32, z: f32) -> Transform {
+    Transform {
+        translation: [canonical_f32(x), canonical_f32(y), canonical_f32(z)]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+pub fn Transform.to_json(t: Transform) -> std.json.Value {
+    let o = JObj.with_capacity(3u64)
+    o.push_unique("rotation", jvec4(t.rotation))
+    o.push_unique("scale", jvec3(t.scale))
+    o.push_unique("translation", jvec3(t.translation))
+    o.build()
+}
+
+pub fn push_f32_canonical(mut out: std.bytes.Bytes, v: f32) {
+    if v == 0.0f32 {
+        out.push_str("0.0")
+    } else if v == 1.0f32 {
+        out.push_str("1.0")
+    } else if v == -1.0f32 {
+        out.push_str("-1.0")
+    } else if !std.f32.is_finite(v) {
+        out.push_str("null")
+    } else {
+        out.push_str(pe_codec.fmt_f32_shortest(canonical_f32(v)))
+    }
+}
+
+pub fn push_vec2_canonical(mut out: std.bytes.Bytes, v: [f32; 2]) {
+    out.push_byte(91u8)
+    push_f32_canonical(mut out, v[0u64])
+    out.push_byte(44u8)
+    push_f32_canonical(mut out, v[1u64])
+    out.push_byte(93u8)
+}
+
+pub fn push_vec3_canonical(mut out: std.bytes.Bytes, v: [f32; 3]) {
+    out.push_byte(91u8)
+    if v[0u64] == v[1u64] && v[1u64] == v[2u64] && std.f32.is_finite(v[0u64]) && v[0u64] != 0.0f32 && v[0u64] != 1.0f32 && v[0u64] != -1.0f32 {
+        let s = pe_codec.fmt_f32_shortest(canonical_f32(v[0u64]))
+        out.push_str(s); out.push_byte(44u8); out.push_str(s); out.push_byte(44u8); out.push_str(s)
+    } else {
+        push_f32_canonical(mut out, v[0u64])
+        out.push_byte(44u8)
+        push_f32_canonical(mut out, v[1u64])
+        out.push_byte(44u8)
+        push_f32_canonical(mut out, v[2u64])
+    }
+    out.push_byte(93u8)
+}
+
+pub fn push_vec4_canonical(mut out: std.bytes.Bytes, v: [f32; 4]) {
+    out.push_byte(91u8)
+    push_f32_canonical(mut out, v[0u64])
+    out.push_byte(44u8)
+    push_f32_canonical(mut out, v[1u64])
+    out.push_byte(44u8)
+    push_f32_canonical(mut out, v[2u64])
+    out.push_byte(44u8)
+    push_f32_canonical(mut out, v[3u64])
+    out.push_byte(93u8)
+}
+
+pub fn push_jstr_canonical(mut out: std.bytes.Bytes, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opt)
+}
+
+pub fn push_str_list_canonical(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_jstr_canonical(mut out, xs[i])
+    }
+    out.push_byte(93u8)
+}
+
+pub fn push_transform_canonical(mut out: std.bytes.Bytes, t: Transform) {
+    out.push_byte(123u8)
+    let first = true
+    if t.rotation != UNIT_QUAT_F32 {
+        out.push_str("\"rotation\":")
+        push_vec4_canonical(mut out, t.rotation)
+        first = false
+    }
+    if t.scale != [1.0f32, 1.0f32, 1.0f32] {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"scale\":")
+        push_vec3_canonical(mut out, t.scale)
+        first = false
+    }
+    if t.translation != [0.0f32, 0.0f32, 0.0f32] {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"translation\":")
+        push_vec3_canonical(mut out, t.translation)
+    }
+    out.push_byte(125u8)
+}
+
+pub fn Transform.from_json(v: std.json.Value) -> Transform fails { PcgError } {
+    jcheck_fields(v, ["translation", "rotation", "scale"], "Transform")?
+    let t = Transform.default()
+    if jget(v, "translation") is .Some(tv) {
+        let .Some(a) = j_as_vec3_f32(tv) else { fail pcg_err("Invalid Transform.translation") }
+        t.translation = a
+    }
+    if jget(v, "rotation") is .Some(rv) {
+        let .Some(a) = j_as_vec4_f32(rv) else { fail pcg_err("Invalid Transform.rotation") }
+        t.rotation = a
+    }
+    if jget(v, "scale") is .Some(sv) {
+        let .Some(a) = j_as_vec3_f32(sv) else { fail pcg_err("Invalid Transform.scale") }
+        t.scale = a
+    }
+    t
+}
+
+@deterministic
+pub fn Transform.to_mat4(t: Transform) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(t.scale),
+        pe_math.Quat.from_array(t.rotation).normalize(),
+        pe_math.Vec3.from_array(t.translation),
+    )
+}
+
+// ============================================================================
+// 2D Planar Search Region (1:1 `crates/world/src/geometry.rs::Region`)
+// ============================================================================
+
+pub const REGION_EPS: f64 = 1.0e-10
+
+@derive(Eq)
+pub struct Region {
+    pub outer: Ring2
+    pub holes: Vec<Ring2>
+}
+
+pub fn Region.new(move outer: Ring2, move holes: Vec<Ring2>) -> Region {
+    Region { outer: move outer, holes: move holes }
+}
+
+pub fn Region.from_outer(move outer: Ring2) -> Region {
+    Region { outer: move outer, holes: Vec.new<Ring2>() }
+}
+
+pub fn Region.clone_region(r: Region) -> Region {
+    let hs = Vec.with_capacity<Ring2>(r.holes.len())
+    for i in 0u64..r.holes.len() {
+        hs.push(r.holes[i].clone_ring())
+    }
+    Region { outer: r.outer.clone_ring(), holes: move hs }
+}
+
+@deterministic
+priv fn region_crosses(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    for i in 0u64..2u64 {
+        if pe_math.f64_max(a[i], b[i]) < pe_math.f64_min(c[i], d[i]) - REGION_EPS
+            || pe_math.f64_max(c[i], d[i]) < pe_math.f64_min(a[i], b[i]) - REGION_EPS
+        {
+            return false
+        }
+    }
+    let t1 = pt2_turn(a, b, c)
+    let t2 = pt2_turn(a, b, d)
+    let t3 = pt2_turn(c, d, a)
+    let t4 = pt2_turn(c, d, b)
+    let s1 = pe_math.f64_max(t1, t2) >= -REGION_EPS && pe_math.f64_min(t1, t2) <= REGION_EPS
+    let s2 = pe_math.f64_max(t3, t4) >= -REGION_EPS && pe_math.f64_min(t3, t4) <= REGION_EPS
+    s1 && s2
+}
+
+@deterministic
+priv fn rings_meet(a: [[f64; 2]], b: [[f64; 2]]) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    for i in 0u64..na {
+        let p = a[i]
+        let q = a[(i + 1u64) % na]
+        for j in 0u64..nb {
+            let r = b[j]
+            let s = b[(j + 1u64) % nb]
+            if region_crosses(p, q, r, s) { return true }
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn validate_path_2d(r: [[f64; 2]]) fails { PcgError } {
+    if r.len() < 2u64 || r.len() > 4096u64 {
+        fail pcg_err("Expected 2–4096 finite XZ points within ±4096 m without duplicate neighbours")
+    }
+    for i in 0u64..r.len() {
+        let p = r[i]
+        if !std.f64.is_finite(p[0u64]) || std.f64.abs(p[0u64]) > 4096.0
+            || !std.f64.is_finite(p[1u64]) || std.f64.abs(p[1u64]) > 4096.0
+        {
+            fail pcg_err("Expected 2–4096 finite XZ points within ±4096 m without duplicate neighbours")
+        }
+        if i + 1u64 < r.len() {
+            let q = r[i + 1u64]
+            let dx = p[0u64] - q[0u64]
+            let dy = p[1u64] - q[1u64]
+            if dx * dx + dy * dy < 1.0e-12 {
+                fail pcg_err("Expected 2–4096 finite XZ points within ±4096 m without duplicate neighbours")
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn validate_ring(mut r: Vec<[f64; 2]>, hole: bool) fails { PcgError } {
+    if r.len() >= 2u64 {
+        let first = r[0u64]
+        let last = r[r.len() - 1u64]
+        if first[0u64] == last[0u64] && first[1u64] == last[1u64] {
+            r.truncate(r.len() - 1u64)
+        }
+    }
+    validate_path_2d(r.view_of())?
+    let n = r.len()
+    if n < 3u64 || std.f64.abs(ring2_signed_area(r.view_of())) < 1.0e-9 {
+        fail pcg_err("Collapsed polygon contour")
+    }
+    for i in 0u64..n {
+        let a = r[i]
+        let b = r[(i + 1u64) % n]
+        let c = r[(i + 2u64) % n]
+        let bax = a[0u64] - b[0u64]
+        let bay = a[1u64] - b[1u64]
+        let bcx = c[0u64] - b[0u64]
+        let bcy = c[1u64] - b[1u64]
+        if std.f64.abs(pt2_turn(a, b, c)) < REGION_EPS && (bax * bcx + bay * bcy) > 0.0 {
+            fail pcg_err("Backtracking polygon edge at $i")
+        }
+        let j = i + 2u64
+        while j < n {
+            if ((j + 1u64) % n) != i && region_crosses(a, b, r[j], r[(j + 1u64) % n]) {
+                fail pcg_err("Self-intersection between edges $i and $j")
+            }
+            j += 1u64
+        }
+    }
+    ring2_orient_pts(mut r, hole)
+}
+
+@deterministic
+pub fn Region.area(r: Region) -> f64 {
+    let a = std.f64.abs(ring2_signed_area(r.outer.pts.view_of()))
+    for i in 0u64..r.holes.len() {
+        a -= std.f64.abs(ring2_signed_area(r.holes[i].pts.view_of()))
+    }
+    a
+}
+
+@deterministic
+pub fn Region.contains(r: Region, p: [f64; 2]) -> bool {
+    if !ring2_contains(r.outer.pts.view_of(), p) { return false }
+    for i in 0u64..r.holes.len() {
+        if ring2_contains(r.holes[i].pts.view_of(), p) { return false }
+    }
+    true
+}
+
+pub fn Region.vertices(r: Region) -> u64 {
+    let total = r.outer.pts.len()
+    for i in 0u64..r.holes.len() {
+        total += r.holes[i].pts.len()
+    }
+    total
+}
+
+@deterministic
+pub fn Region.normalized(r: Region) -> Region fails { PcgError } {
+    if r.vertices() > 4096u64 || r.holes.len() > 256u64 {
+        fail pcg_err("Region exceeds 4096 points or 256 holes")
+    }
+    let out = r.clone_region()
+    validate_ring(mut out.outer.pts, false)?
+    for i in 0u64..out.holes.len() {
+        validate_ring(mut out.holes[i].pts, true)?
+    }
+    for i in 0u64..out.holes.len() {
+        let h = out.holes[i].pts.view_of()
+        if !ring2_contains(out.outer.pts.view_of(), h[0u64]) || rings_meet(out.outer.pts.view_of(), h) {
+            fail pcg_err("Hole $i touches or escapes its outer ring")
+        }
+        for j in 0u64..i {
+            let other = out.holes[j].pts.view_of()
+            if ring2_contains(other, h[0u64]) || ring2_contains(h, other[0u64]) || rings_meet(h, other) {
+                fail pcg_err("Hole $i overlaps another hole")
+            }
+        }
+    }
+    // Sort holes deterministically by first point
+    let nh = out.holes.len()
+    let i: u64 = 1u64
+    while i < nh {
+        let j = i
+        while j > 0u64 && pt2_cmp(out.holes[j - 1u64].pts[0u64], out.holes[j].pts[0u64]) is .Greater {
+            out.holes.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn ring2_to_json(r: Ring2) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(r.pts.len())
+    for i in 0u64..r.pts.len() { items.push(jpoint2(r.pts[i])) }
+    jlist(move items)
+}
+
+pub fn ring2_from_json(v: std.json.Value) -> Ring2 fails { PcgError } {
+    match v {
+        .List { items } => {
+            let pts = Vec.with_capacity<[f64; 2]>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(p) = j_as_point2(items[i]) else { fail pcg_err("Expected [x, z] point") }
+                pts.push(p)
+            }
+            Ring2 { pts: move pts }
+        }
+        _ => fail pcg_err("Expected ring array of [x, z] points")
+    }
+}
+
+pub fn Region.to_json(r: Region) -> std.json.Value {
+    let o = JObj.new()
+    o.put("outer", ring2_to_json(r.outer))
+    let hs = Vec.with_capacity<std.json.Value>(r.holes.len())
+    for i in 0u64..r.holes.len() { hs.push(ring2_to_json(r.holes[i])) }
+    o.put("holes", jlist(move hs))
+    o.build()
+}
+
+pub fn Region.from_json(v: std.json.Value) -> Region fails { PcgError } {
+    jcheck_fields(v, ["outer", "holes"], "Region")?
+    let .Some(ov) = jget(v, "outer") else { fail pcg_err("Region requires outer ring") }
+    let outer = ring2_from_json(ov)?
+    let holes = Vec.new<Ring2>()
+    if jget(v, "holes") is .Some(hv) {
+        match hv {
+            .List { items } => {
+                for i in 0u64..items.len() { holes.push(ring2_from_json(items[i])?) }
+            }
+            _ => fail pcg_err("Region.holes must be an array")
+        }
+    }
+    Region { outer: move outer, holes: move holes }
+}
+
+pub fn regions_from_json(v: std.json.Value) -> Vec<Region> fails { PcgError } {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<Region>(items.len())
+            for i in 0u64..items.len() { out.push(Region.from_json(items[i])?) }
+            out
+        }
+        _ => fail pcg_err("Expected array of Region objects")
+    }
+}

@@ -1,0 +1,686 @@
+/// Carries out the commands of a script: components, births, ends, timers and messages.
+namespace world
+
+// --- All commands
+
+/// What a commit works on.
+struct CommitInput {
+    rows: Vec<pe.CommandRow>
+    data: std.bytes.Bytes
+    owners: Vec<OwnerRows>
+    reload: bool
+}
+
+priv fn CommitInput.text(i: CommitInput, s: pe.Span) -> str { std.text.from_utf8_lossy(i.data.view_of()[s.from.to_u64()..s.to.to_u64()]) }
+priv fn CommitInput.bytes(i: CommitInput, s: pe.Span) -> [u8] { i.data.view_of()[s.from.to_u64()..s.to.to_u64()] }
+
+/// A command that was refused: its owner, and its number among the commands of the script's call.
+pub struct Refused {
+    pub owner: u32
+    pub call: u32
+    pub why: str
+}
+
+/// Check and carry out all commands. The store has all changes afterwards, or is of no use if it failed.
+fn ScriptCommit.apply<W: ScriptWorld>(mut c: ScriptCommit, plan: ScriptPlan, mut store: ScriptStore, input: CommitInput, tick: u32, mut world: W) -> Option<Refused> {
+    c.clear(tick)
+    for o in input.owners {
+        for i in o.rows.from.to_u64()..o.rows.to.to_u64() {
+            let r = input.rows[i]
+            if r.flags & pe.ROW_DIRECT == 0u32 { continue }
+            match try c.answer(plan, store, input, o.owner, r) {
+                .Ok(_) => {}
+                .Err(e) => { return .Some(Refused { owner: o.owner, call: 0u32, why: "${plan.owner_name(o.owner)}: ${e.why}" }) }
+            }
+        }
+    }
+    for o in input.owners {
+        if o.owner == OWNER_WORLD { store.version = plan.config.version } else {
+            let b = o.owner.to_u64() - 1u64
+            let row = store.instances[b]
+            row.version = plan.config.modules[plan.bindings[b].module.to_u64() - 1u64].version
+            if !input.reload {
+                row.started = true
+                row.active = row.enabled
+            }
+            store.instances[b] = row
+        }
+    }
+    for o in input.owners {
+        let number = 0u32
+        let i = o.rows.from.to_u64()
+        let end = o.rows.to.to_u64()
+        while i < end {
+            let r = input.rows[i]
+            if r.flags & pe.ROW_DIRECT != 0u32 {
+                i += 1u64
+                continue
+            }
+            if input.reload { return .Some(Refused { owner: o.owner, call: r.call, why: "${plan.owner_name(o.owner)}: reload migration must be pure" }) }
+            let to = i + 1u64
+            while to < end && input.rows[to].call == r.call && input.rows[to].flags & pe.ROW_DIRECT == 0u32 { to += 1u64 }
+            match try c.command(plan, mut store, input, o.owner, i, to, mut world) {
+                .Ok(_) => {}
+                .Err(e) => { return .Some(Refused { owner: o.owner, call: r.call, why: "${plan.owner_name(o.owner)} command ${number} \"${pe.op_name(r.op)}\": ${e.why}" }) }
+            }
+            number += 1u32
+            i = to
+        }
+    }
+    match try c.retire(plan, mut store) {
+        .Ok(_) => {}
+        .Err(e) => { return .Some(Refused { owner: OWNER_WORLD, call: 0u32, why: e.why.clone() }) }
+    }
+    if !input.reload { store.results = std.mem.take(mut c.results) }
+    .None
+}
+
+/// A part of the world script's own answer.
+priv fn ScriptCommit.answer(mut c: ScriptCommit, plan: ScriptPlan, store: ScriptStore, input: CommitInput, owner: u32, r: pe.CommandRow) fails { ScriptFault } {
+    if r.op == pe.OP_PUT {
+        if r.field >= pe.PUT_COUNT { fail script_fault("unknown output ${r.field}") }
+        if r.field == pe.PUT_EFFECT_ORIGIN {
+            if owner != OWNER_WORLD || input.reload || r.flags != pe.ROW_DIRECT || r.data.from != r.data.to {
+                fail script_fault("effectOrigin requires a numeric world step output")
+            }
+            plan.carries("effectOrigin")?
+            let at = [r.at[0], r.at[1], r.at[2]]
+            // Leave room to subtract two opposite offsets and add the result to local positions.
+            if !bounded3(at, std.f32.MAX / 4.0f32) { fail script_fault("effectOrigin requires three finite coordinates") }
+            c.effect_origin = .Some(at)
+            return
+        }
+        if r.field == pe.PUT_PHYSICS_TIME_SCALE {
+            if owner != OWNER_WORLD || input.reload || r.flags != pe.ROW_DIRECT || r.data.from != r.data.to {
+                fail script_fault("physicsTimeScale requires a numeric world step output")
+            }
+            plan.carries("physicsTimeScale")?
+            let rate = r.at[0]
+            if rate != 0.0f32 && !valid_physics_rate(rate) {
+                fail script_fault("physicsTimeScale must be zero or in 0.01..1")
+            }
+            c.physics_time_scale = .Some(rate)
+            return
+        }
+        let text = input.text(r.data)
+        if text != "null" { plan.carries(pe.put_name(r.field))? }
+        // Null is the same as no answer.
+        c.puts[r.field.to_u64()] = if text == "null" { "" } else { text }
+        return
+    }
+    let i = r.target.index.to_u64()
+    if r.op != pe.OP_SET || r.field >= WORLD_FIELD_COUNT || i >= store.live.len() || !store.live[i] || store.generations[i] != r.target.generation {
+        fail script_fault("an answer for an actor that is not in the world")
+    }
+    plan.carries_field(r)?
+    let row = c.checked(plan, r, input.data.view_of())?
+    c.set_direct(row)
+}
+
+priv fn ScriptCommit.command<W: ScriptWorld>(mut c: ScriptCommit, plan: ScriptPlan, mut store: ScriptStore, input: CommitInput, owner: u32, from: u64, to: u64, mut world: W) fails { ScriptFault } {
+    c.commands += 1u64
+    if c.commands > plan.cap(2048u64) { fail script_fault("too many SDK commands: ${c.commands} at tick ${c.tick}, limit ${plan.cap(2048u64)}") }
+    let r = input.rows[from]
+    let op = r.op
+    if op == pe.OP_CHANGE {
+        c.check_target(plan, store, owner, r.target)?
+        for i in from..to { c.change(plan, input, owner, input.rows[i])? }
+        return
+    }
+    if op == pe.OP_WRITE || op == pe.OP_ADD || op == pe.OP_REMOVE {
+        c.check_target(plan, store, owner, r.target)?
+        return c.component(plan, mut store, input, owner, r)?
+    }
+    if op == pe.OP_SPAWN { return c.spawn(plan, mut store, input, owner, from, to)? }
+    if op == pe.OP_DESTROY {
+        c.check_target(plan, store, owner, r.target)?
+        return c.destroy(plan, store, r.target.index)?
+    }
+    if op == pe.OP_ENABLE {
+        c.check_target(plan, store, owner, r.target)?
+        return c.enable(plan, mut store, input, r)?
+    }
+    if op == pe.OP_SCHEDULE { return c.schedule(plan, mut store, input, owner, r)? }
+    if op == pe.OP_CANCEL {
+        let key = stable_key(input.text(r.key))?
+        let removed = store.drop_timer(owner, key)
+        return c.say(plan, "timer.cancelled", "{\"owner\":${std.json.encode(plan.owner_name(owner))},\"key\":${std.json.encode(key)},\"removed\":${removed}}")?
+    }
+    if op == pe.OP_EMIT || op == pe.OP_SEND || op == pe.OP_SEND_UP || op == pe.OP_SEND_DOWN { return c.message(plan, mut store, input, owner, from, to)? }
+    if op == pe.OP_REQUEST { return c.request(plan, input, owner, r, mut world)? }
+    c.effect(plan, input, owner, r, world)?
+}
+
+priv fn stable_key(k: str) -> str fails { ScriptFault } {
+    if !valid_id(k) { fail script_fault("expected a stable key") }
+    k.clone()
+}
+
+/// The rest: what goes to the world as it is.
+priv fn ScriptCommit.effect<W: ScriptWorld>(mut c: ScriptCommit, plan: ScriptPlan, input: CommitInput, owner: u32, r: pe.CommandRow, world: W) fails { ScriptFault } {
+    let op = r.op
+    plan.carries(pe.op_name(op))?
+    if op == pe.OP_NPC { return c.person(plan, input, owner, r)? }
+    if op == pe.OP_JOINT {
+        plan.may_write(owner, "Body")?
+        let id = input.text(r.key)
+        if id.len() == 0u64 { fail script_fault("expected a joint id") }
+        if !c.joints.insert(move id) { fail script_fault("conflicting_write ${input.text(r.key)}.joint") }
+    } else if op == pe.OP_SEQUENCE {
+        let .Ok(order) = json_parse(input.text(r.data)) else { fail script_fault("sequence: no JSON") }
+        let why = world.sequence_fault(order)
+        if why.len() > 0u64 { fail script_fault(why) }
+        // The last order counts.
+        for i in 0u64..c.others.len() { if c.others[i].op == pe.OP_SEQUENCE { c.others[i].op = 0u32 } }
+    } else if op == pe.OP_FINISH {
+        if c.finished { fail script_fault("multiple finish intents") }
+        c.finished = true
+    } else if op != pe.OP_SOUND && op != pe.OP_EVENT { fail script_fault("unknown SDK effect ${pe.op_name(op)}") }
+    let row = r
+    row.owner = owner
+    row.key = c.keep(input.bytes(r.key))
+    row.data = c.keep(input.bytes(r.data))
+    c.others.push(row)
+}
+
+/// What a person does. The script cannot act as another one.
+priv fn ScriptCommit.person(mut c: ScriptCommit, plan: ScriptPlan, input: CommitInput, owner: u32, r: pe.CommandRow) fails { ScriptFault } {
+    plan.may_write(owner, "Npc")?
+    if owner == OWNER_WORLD { fail script_fault("Use the world's npc changes for unbound actions") }
+    let field = input.text(r.key)
+    let name = if field == "sounds" { "source" } else if field == "write" || field == "forget" || field == "share" || field == "decisions" || field == "claims" || field == "releases" { "agent" } else {
+        fail script_fault("Unsupported NPC effect ${field}")
+    }
+    let id = plan.actors[plan.owner_actor(owner).to_u64()].id.clone()
+    let .Ok(value) = json_parse(input.text(r.data)) else { fail script_fault("npc: no JSON") }
+    let other = if value.get_view(name) is .Some(x) { x.as_str() != .Some(id.clone()) } else { false }
+    let .Some(entries) = json_entries(move value) else { fail script_fault("${plan.owner_name(owner)} cannot submit an NPC effect for another actor") }
+    if other { fail script_fault("${plan.owner_name(owner)} cannot submit an NPC effect for another actor") }
+    let all: Vec<(str, std.json.Value)> = [e.clone() for e in entries if e.0 != name]
+    all.push((name.clone(), std.json.Value.Str { value: id }))
+    let row = r
+    row.owner = owner
+    row.key = c.keep(field)
+    row.data = c.keep(json_text(json_object(all)))
+    c.others.push(row)
+}
+
+/// The fields of an actor that a row sets: one, or all of an object.
+priv fn ScriptCommit.change(mut c: ScriptCommit, plan: ScriptPlan, input: CommitInput, owner: u32, r: pe.CommandRow) fails { ScriptFault } {
+    if r.field != pe.NONE {
+        let bit = component_of(r.field)
+        if bit == 0u32 { fail script_fault("unknown property ${world_field_name(r.field)}") }
+        if owner != OWNER_WORLD { plan.may_write(owner, component_name(bit))? }
+        plan.carries_field(r)?
+        let row = c.checked(plan, r, input.data.view_of())?
+        return c.set(plan, row)?
+    }
+    let .Ok(v) = json_parse(input.text(r.data)) else { fail script_fault("change expects an object") }
+    c.change_all(plan, owner, r.target, move v, 0u32)?
+}
+
+priv fn ScriptCommit.change_all(mut c: ScriptCommit, plan: ScriptPlan, owner: u32, target: pe.Id, move v: std.json.Value, required: u32) fails { ScriptFault } {
+    let .Some(entries) = json_entries(move v) else { fail script_fault("change expects an object") }
+    for e in entries {
+        let field = world_field_of(e.0) ?? pe.NONE
+        let bit = if field == pe.NONE { 0u32 } else { component_of(field) }
+        if bit == 0u32 { fail script_fault("unknown property ${e.0}") }
+        let component = component_name(bit)
+        if required != 0u32 && required != bit { fail script_fault("${component}.${e.0} cannot be set via ${component_name(required)}") }
+        plan.may_write(owner, component)?
+        plan.carries_field(set_row(target, field))?
+        let row = c.from_json(plan, target, field, e.1)?
+        c.set(plan, row)?
+    }
+}
+
+/// Write, add or remove a component.
+priv fn ScriptCommit.component(mut c: ScriptCommit, plan: ScriptPlan, mut store: ScriptStore, input: CommitInput, owner: u32, r: pe.CommandRow) fails { ScriptFault } {
+    let k = stable_key(input.text(r.key))?
+    plan.may_write(owner, k)?
+    let actor = r.target.index
+    let bit = pe.component_bit(k)
+    if bit != 0u32 {
+        if r.op != pe.OP_WRITE { fail script_fault("runtime add/remove is limited to declared data components") }
+        let .Ok(v) = json_parse(input.text(r.data)) else { fail script_fault("${k} patch must be an object") }
+        if k == "Light" || k == "Emitter" {
+            if !v.is_object() { fail script_fault("${k} patch must be an object") }
+            let row = c.from_json(plan, r.target, if k == "Light" { pe.FIELD_LIGHT } else { pe.FIELD_EMITTER }, v)?
+            return c.set(plan, row)?
+        }
+        return c.change_all(plan, owner, r.target, move v, bit)?
+    }
+    let place = for i in 0u64..plan.config.components.len() { if plan.config.components.key_at(i) is .Some(x) && x == k { break i.to_u32() } } else { pe.NONE }
+    if place == pe.NONE { fail script_fault("unknown component ${k}") }
+    c.reserve(plan, actor, place * 2u32, "data:${k}")?
+    let i = actor.to_u64()
+    let id = plan.actors[i].id.clone()
+    if r.op == pe.OP_WRITE { c.rewrote = true } else { c.changed = true }
+    let there = store.components[i].contains(k)
+    if (r.op == pe.OP_ADD) == there { fail script_fault("${id}.${k} cannot ${pe.op_name(r.op)} in its current state") }
+    if r.op == pe.OP_REMOVE {
+        let _ = store.components[i].remove(k)
+        return
+    }
+    let .Some(schema) = plan.config.components.get_view(k) else { return }
+    let .Ok(v) = json_parse(input.text(r.data)) else { fail script_fault("${id}.${k}: no JSON") }
+    let value = if there && schema.kind == "object" { patched(store.components[i].get_cloned(k) ?? "{}", move v)? } else { move v }
+    match schema.value("${id}.${k}", move value, plan.names) {
+        .Ok(x) => { let _ = store.components[i].insert(k, json_text(x)) }
+        .Err(e) => { fail script_fault(e) }
+    }
+}
+
+/// An object with some fields replaced.
+priv fn patched(old: str, move patch: std.json.Value) -> std.json.Value fails { ScriptFault } {
+    let .Some(new) = json_entries(move patch) else { fail script_fault("object patch required") }
+    let .Ok(v) = json_parse(old) else { fail script_fault("object patch required") }
+    let .Some(entries) = json_entries(move v) else { fail script_fault("object patch required") }
+    let all: Vec<(str, std.json.Value)> = [e.clone() for e in entries if !named(new, e.0)]
+    for e in new { all.push(e.clone()) }
+    json_object(all)
+}
+priv fn named(list: [(str, std.json.Value)], name: str) -> bool { for e in list { if e.0 == name { break true } } else { false } }
+
+// --- Coming and going
+
+priv fn ScriptCommit.spawn(mut c: ScriptCommit, plan: ScriptPlan, mut store: ScriptStore, input: CommitInput, owner: u32, from: u64, to: u64) fails { ScriptFault } {
+    let r = input.rows[from]
+    let pool = input.text(r.key)
+    if plan.spec(owner) is .Some(m) && !plan.config.modules[m].spawn.contains(pool) { fail script_fault("spawn of ${pool} is not declared") }
+    let i = r.target.index.to_u64()
+    if i >= plan.actors.len() { fail script_fault("unknown pool slot") }
+    let id = plan.actors[i].id.clone()
+    if plan.actors[i].pool != pool || store.live[i] || r.target.generation != store.generations[i] + 1u32 { fail script_fault("invalid or unavailable pool slot ${id}") }
+    store.settle(plan, r.target.index)
+    let patches: Vec<(u32, std.json.Value)> = []
+    if r.data.len() > 0u64 {
+        let .Ok(v) = json_parse(input.text(r.data)) else { fail script_fault("expected spawn overrides") }
+        let .Some(entries) = json_entries(move v) else { fail script_fault("expected spawn overrides") }
+        for e in entries {
+            if plan.config.components.get_view(e.0) is .Some(schema) {
+                if !store.components[i].contains(e.0) { fail script_fault("${pool}: ${e.0} is not a prefab component") }
+                match schema.value("${id}.${e.0}", e.1.clone(), plan.names) {
+                    .Ok(x) => { let _ = store.components[i].insert(e.0.clone(), json_text(x)) }
+                    .Err(why) => { fail script_fault(why) }
+                }
+                continue
+            }
+            let child = if plan.keys.get_view(id) is .Some(keys) { keys.to_owned().get_cloned(e.0) } else { Option<u32>.None }
+            let .Some(n) = child else { fail script_fault("missing component ${e.0}") }
+            patches.push((n, e.1.clone()))
+        }
+    }
+    c.touch(r.target.index)
+    c.maker[i] = owner
+    c.born.push(r.target.index)
+    store.generations[i] = r.target.generation
+    store.live[i] = true
+    let a = plan.actors[i]
+    if a.body { c.push_set(flag_row(r.target, pe.FIELD_ENABLED, true)) }
+    c.push_set(flag_row(r.target, pe.FIELD_SNAP, true))
+    for k in from + 1u64..to { c.birth_fields(plan, input, input.rows[k])? }
+    if a.body {
+        if a.dynamic { c.keep_motion(a, r.target) }
+        if !c.has_set(r.target.index, pe.FIELD_TRANSLATION) { c.push_set(vector_row(r.target, pe.FIELD_TRANSLATION, a.pose.translation)) }
+    }
+    let below = plan.below(r.target.index, pe.NONE)
+    let children = std.bytes.Bytes.new()
+    for (n, _) in below {
+        let j = n.to_u64()
+        let child = pe.Id { index: n, generation: store.generations[j] + 1u32 }
+        store.settle(plan, n)
+        c.touch(n)
+        c.maker[j] = owner
+        c.born.push(n)
+        store.generations[j] = child.generation
+        store.live[j] = true
+        let b = plan.actors[j]
+        if b.body { c.push_set(flag_row(child, pe.FIELD_ENABLED, true)) }
+        c.push_set(flag_row(child, pe.FIELD_SNAP, true))
+        for p in patches { if p.0 == n { c.patch_child(plan, mut store, child, p.1)? } }
+        if b.body && b.dynamic { c.keep_motion(b, child) }
+        if !c.has_set(n, pe.FIELD_VISIBLE) { c.push_set(flag_row(child, pe.FIELD_VISIBLE, b.visible)) }
+        if children.len() > 0u64 { children.push_str(",") }
+        children.push_str(handle_text(plan, child))
+    }
+    let more = if below.len() > 0u64 { ",\"children\":[${std.text.from_utf8_lossy(children.view_of())}]" } else { "" }
+    let detail = "{\"owner\":${std.json.encode(plan.owner_name(owner))},\"handle\":${handle_text(plan, r.target)},\"prefab\":${std.json.encode(pool)}${more}}"
+    c.say(plan, "entity.spawn", detail)?
+}
+
+/// A body that nobody pushes starts as the project says.
+priv fn ScriptCommit.keep_motion(mut c: ScriptCommit, a: ScriptActor, id: pe.Id) {
+    if !c.has_set(id.index, pe.FIELD_VELOCITY) { c.push_set(vector_row(id, pe.FIELD_VELOCITY, a.velocity)) }
+    if !c.has_set(id.index, pe.FIELD_ANGULAR_VELOCITY) { c.push_set(vector_row(id, pe.FIELD_ANGULAR_VELOCITY, a.angular_velocity)) }
+}
+
+/// The fields that a script gives an actor with its birth. Its body takes part, and it jumps to its place.
+priv fn ScriptCommit.birth_fields(mut c: ScriptCommit, plan: ScriptPlan, input: CommitInput, r: pe.CommandRow) fails { ScriptFault } {
+    if r.field == pe.NONE {
+        let .Ok(v) = json_parse(input.text(r.data)) else { fail script_fault("invalid spawn change") }
+        let .Some(entries) = json_entries(move v) else { fail script_fault("invalid spawn change") }
+        for e in entries { c.birth_field(plan, r.target, e.0, e.1)? }
+        return
+    }
+    if component_of(r.field) == 0u32 { fail script_fault("unknown property ${world_field_name(r.field)}") }
+    if r.field == pe.FIELD_SNAP || (r.field == pe.FIELD_ENABLED && c.has_set(r.target.index, r.field)) { return }
+    let row = c.checked(plan, r, input.data.view_of())?
+    c.set(plan, row)?
+}
+
+priv fn ScriptCommit.birth_field(mut c: ScriptCommit, plan: ScriptPlan, id: pe.Id, name: str, v: std.json.Value) fails { ScriptFault } {
+    let field = world_field_of(name) ?? pe.NONE
+    if field == pe.NONE || component_of(field) == 0u32 { fail script_fault("unknown property ${name}") }
+    if field == pe.FIELD_SNAP || (field == pe.FIELD_ENABLED && c.has_set(id.index, field)) { return }
+    let row = c.from_json(plan, id, field, v)?
+    // An object may name the place of an actor twice, as a field and inside of its component.
+    c.set_direct(row)
+}
+
+/// New values for an actor below the one that is spawned.
+priv fn ScriptCommit.patch_child(mut c: ScriptCommit, plan: ScriptPlan, mut store: ScriptStore, child: pe.Id, patch: std.json.Value) fails { ScriptFault } {
+    let id = plan.actors[child.index.to_u64()].id.clone()
+    let .Some(entries) = json_entries(patch.clone()) else { fail script_fault("node spawn override must be an object") }
+    for e in entries {
+        let k = e.0.clone()
+        if plan.config.components.get_view(k) is .Some(schema) {
+            let i = child.index.to_u64()
+            if !store.components[i].contains(k) { fail script_fault("${id}: ${k} is not a prefab component") }
+            match schema.value("${id}.${k}", e.1.clone(), plan.names) {
+                .Ok(x) => { let _ = store.components[i].insert(k, json_text(x)) }
+                .Err(why) => { fail script_fault(why) }
+            }
+            continue
+        }
+        if k == "at" { c.birth_field(plan, child, "translation", e.1)?; continue }
+        if k == "Light" { c.birth_field(plan, child, "light", e.1)?; continue }
+        if k == "Emitter" { c.birth_field(plan, child, "emitter", e.1)?; continue }
+        if k == "Transform" {
+            let .Some(inner) = json_entries(e.1.clone()) else { fail script_fault("Transform override must be an object") }
+            for t in inner {
+                if t.0 != "translation" && t.0 != "rotation" && t.0 != "scale" && t.0 != "at" { fail script_fault("${id}: unknown Transform override field ${t.0}") }
+                c.birth_field(plan, child, if t.0 == "at" { "translation" } else { t.0.clone() }, t.1)?
+            }
+            continue
+        }
+        if k == "Visual" || k == "Body" || k == "Animation" {
+            let .Some(inner) = json_entries(e.1.clone()) else { fail script_fault("${k} override must be an object") }
+            for t in inner { c.birth_field(plan, child, t.0, t.1)? }
+            continue
+        }
+        let field = world_field_of(k) ?? pe.NONE
+        if field == pe.NONE || component_of(field) == 0u32 || field == pe.FIELD_SNAP { fail script_fault("${id}: unknown spawn override component ${k}") }
+        c.birth_field(plan, child, k, e.1)?
+    }
+}
+
+priv fn ScriptCommit.destroy(mut c: ScriptCommit, plan: ScriptPlan, store: ScriptStore, actor: u32) fails { ScriptFault } {
+    let root = plan.root_of[actor.to_u64()]
+    if root != pe.NONE { fail script_fault("destroy pooled subtree via its root ${plan.actors[root.to_u64()].id}") }
+    c.mark_gone(actor)
+    if plan.config.uses_graph() { for (n, _) in plan.below(actor, pe.NONE) { if store.live[n.to_u64()] { c.mark_gone(n) } } }
+}
+priv fn ScriptCommit.mark_gone(mut c: ScriptCommit, actor: u32) {
+    if c.retired[actor.to_u64()] { return }
+    c.touch(actor)
+    c.retired[actor.to_u64()] = true
+    c.gone.push(actor)
+}
+
+priv fn ScriptCommit.enable(mut c: ScriptCommit, plan: ScriptPlan, mut store: ScriptStore, input: CommitInput, r: pe.CommandRow) fails { ScriptFault } {
+    let k = stable_key(input.text(r.key))?
+    let own = plan.own[r.target.index.to_u64()]
+    let b = for i in own.from..own.to { if plan.bindings[i.to_u64()].key == k { break i } } else { pe.NONE }
+    // The keys of bindings and components do not mix.
+    c.reserve(plan, r.target.index, if b == pe.NONE { 4294967293u32 } else { (b - own.from) * 2u32 + 1u32 }, "binding:${k}")?
+    if b == pe.NONE { fail script_fault("no such binding") }
+    store.instances[b.to_u64()].enabled = input.text(r.data) == "true"
+}
+
+/// Take out who has to go, in the order of their names.
+priv fn ScriptCommit.retire(mut c: ScriptCommit, plan: ScriptPlan, mut store: ScriptStore) fails { ScriptFault } {
+    if c.gone.len() == 0u64 { return }
+    let gone = std.mem.take(mut c.gone)
+    pe_codec.sort_u32_by(mut gone, |a: u32, b: u32| -> Ordering { pe_codec.cmp_str_bytes(plan.actors[a.to_u64()].id, plan.actors[b.to_u64()].id) })
+    for a in gone {
+        let i = a.to_u64()
+        let id = store.id_of(a)
+        store.retire(plan, a)
+        let own = plan.own[i]
+        if own.len() > 0u64 && c.results.len() > 0u64 {
+            let results = std.mem.take(mut c.results)
+            for k in move results { if k.owner <= own.from || k.owner > own.to { c.results.push(k.clone()) } }
+        }
+        // Whatever somebody set on it does not count.
+        c.last[i] = 0u32
+        c.taken[i] = 0u64
+        c.push_set(flag_row(id, pe.FIELD_VISIBLE, false))
+        c.push_set(flag_row(id, pe.FIELD_SNAP, true))
+        if plan.actors[i].body { c.push_set(flag_row(id, pe.FIELD_ENABLED, false)) }
+        c.say(plan, "entity.destroy", "{\"handle\":${handle_text(plan, id)}}")?
+    }
+    c.gone = move gone
+}
+
+// --- Timers and messages
+
+priv fn ScriptCommit.schedule(mut c: ScriptCommit, plan: ScriptPlan, mut store: ScriptStore, input: CommitInput, owner: u32, r: pe.CommandRow) fails { ScriptFault } {
+    let key = stable_key(input.text(r.key))?
+    let delay = std.num.max(r.number, 1u32)
+    if delay > MAX_TIMER || r.field > MAX_TIMER || r.data.len() > plan.cap(2048u64) { fail script_fault("timer outside allowed duration or data size") }
+    store.set_timer(KeptTimer { owner, key, due: c.tick + delay, interval: r.field, data: input.text(r.data) })
+    if store.timers.len() > plan.cap(1024u64) { fail script_fault("too many live timers") }
+}
+/// The longest delay of a timer in ticks, which is also the longest game.
+pub const MAX_TIMER: u32 = 2147483647u32
+
+priv fn ScriptCommit.message(mut c: ScriptCommit, plan: ScriptPlan, mut store: ScriptStore, input: CommitInput, owner: u32, from: u64, to: u64) fails { ScriptFault } {
+    let r = input.rows[from]
+    let tree = r.op == pe.OP_SEND_UP || r.op == pe.OP_SEND_DOWN
+    if tree && !plan.config.uses_graph() { fail script_fault(pe.NO_GRAPH) }
+    let name = stable_key(input.text(r.key))?
+    let .Some(schema) = plan.config.events.get_view(name) else { fail script_fault("unknown event ${name}") }
+    if plan.spec(owner) is .Some(m) && !plan.config.modules[m].publish.contains(name) { fail script_fault("publish ${name} not declared") }
+    let .Ok(given) = json_parse(input.text(r.data)) else { fail script_fault("${name}: no JSON") }
+    let data = match schema.value(name, move given, plan.names) {
+        .Ok(v) => json_text(v)
+        .Err(e) => { fail script_fault(e) }
+    }
+    let limit = plan.cap(4096u64)
+    if data.len() > limit { fail script_fault("message payload exceeds ${limit} bytes") }
+    let list: Vec<u32> = []
+    let scope = ""
+    if r.op == pe.OP_EMIT {
+        if plan.subscribers.get_view(name) is .Some(all) { for b in all { if store.hears(plan, b) { list.push(b + 1u32) } } }
+        list.push(OWNER_WORLD)
+    } else if !tree && r.target.is_none() { list.push(OWNER_WORLD) } else {
+        if r.target.index.to_u64() >= plan.actors.len() { fail script_fault("expected a typed entity reference") }
+        match store.resolve(plan, r.target) {
+            .Ok(_) => {}
+            .Err(e) => { fail script_fault(e) }
+        }
+        let maker = c.maker[r.target.index.to_u64()]
+        if maker != pe.NONE && maker != owner { fail script_fault("only the creating owner can address provisional ${plan.actors[r.target.index.to_u64()].id}") }
+        if tree {
+            scope = if r.op == pe.OP_SEND_DOWN { "down" } else { "up" }
+            let tags: Vec<str> = [input.text(input.rows[k].key) for k in from + 1u64..to]
+            store.listeners(plan, r, name, tags, mut list)?
+        } else {
+            let binding = if to > from + 1u64 { input.text(input.rows[from + 1u64].key) } else { "" }
+            let own = plan.own[r.target.index.to_u64()]
+            for b in own.from..own.to {
+                if (binding.len() == 0u64 || plan.bindings[b.to_u64()].key == binding) && store.hears(plan, b) && plan.listens(b, name) { list.push(b + 1u32) }
+            }
+            if list.len() == 0u64 { fail script_fault("missing_subscriber ${plan.actors[r.target.index.to_u64()].id} for ${name}") }
+        }
+    }
+    let sender = if owner == OWNER_WORLD { pe.Id.none() } else { store.id_of(plan.owner_actor(owner)) }
+    let source = std.json.encode(plan.owner_name(owner))
+    let more = if scope.len() == 0u64 { "" } else { ",\"scope\":\"${scope}\"" }
+    let most = plan.cap(512u64)
+    for target in list {
+        if store.queue.len() >= most { fail script_fault("message delivery budget exceeded") }
+        if store.serial == 4294967295u32 { fail script_fault("message counter exhausted") }
+        store.serial += 1u32
+        c.say(plan, "message.sent", "{\"to\":${std.json.encode(plan.owner_name(target))},\"from\":${source},\"name\":\"${name}\",\"sequence\":${store.serial}${more}}")?
+        store.queue.push(KeptMessage { tick: c.tick, sequence: store.serial, source: owner, sender, target, name: name.clone(), data: data.clone() })
+    }
+}
+
+priv fn ScriptPlan.listens(p: ScriptPlan, binding: u32, name: str) -> bool {
+    p.config.modules[p.bindings[binding.to_u64()].module.to_u64() - 1u64].subscribe.contains(name)
+}
+/// Whether a binding is in the world and switched on.
+priv fn ScriptStore.hears(s: ScriptStore, plan: ScriptPlan, binding: u32) -> bool {
+    s.live[plan.bindings[binding.to_u64()].actor.to_u64()] && s.instances[binding.to_u64()].enabled
+}
+
+/// Who gets a message to those above or below an actor.
+priv fn ScriptStore.listeners(s: ScriptStore, plan: ScriptPlan, r: pe.CommandRow, name: str, tags: Vec<str>, mut list: Vec<u32>) fails { ScriptFault } {
+    let deepest = pe.NONE
+    if r.flags & pe.ROW_NULL == 0u32 {
+        if r.number < 1u32 || r.number > 32u32 { fail script_fault("maxDepth must be 1..32") }
+        deepest = r.number
+    }
+    if tags.len() > 32u64 { fail script_fault("tags filter accepts up to 32 nonempty tag strings") }
+    for t in tags { if t.len() == 0u64 || t.len() > 96u64 { fail script_fault("tags filter accepts up to 32 nonempty tag strings") } }
+    let far: Vec<u32> = []
+    if r.op == pe.OP_SEND_DOWN { for (n, _) in plan.below(r.target.index, deepest) { far.push(n) } } else {
+        for n in plan.above(r.target.index) { if deepest == pe.NONE || far.len() < deepest.to_u64() { far.push(n) } }
+    }
+    for n in far {
+        if !s.live[n.to_u64()] { continue }
+        if tags.len() > 0u64 {
+            let own = plan.actors[n.to_u64()].tags
+            let fits = for t in tags { if own.contains(t) { break true } } else { false }
+            if !fits { continue }
+        }
+        let own = plan.own[n.to_u64()]
+        for b in own.from..own.to { if s.instances[b.to_u64()].enabled && plan.listens(b, name) { list.push(b + 1u32) } }
+    }
+}
+
+// --- Requests
+
+priv fn ScriptCommit.request<W: ScriptWorld>(mut c: ScriptCommit, plan: ScriptPlan, input: CommitInput, owner: u32, r: pe.CommandRow, mut world: W) fails { ScriptFault } {
+    c.queries += 1u64
+    let most = plan.cap(64u64)
+    if c.queries > most { fail script_fault("at most ${most} SDK queries per tick") }
+    let key = stable_key(input.text(r.key))?
+    let .Ok(query) = json_parse(input.text(r.data)) else { fail script_fault("a request needs a value with a type") }
+    let kind = if query.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    let answer = if kind == "transition" {
+        plan.may_write(owner, "Level")?
+        if c.puts[pe.PUT_LEVEL.to_u64()].len() > 0u64 { fail script_fault("conflicting level transition requests") }
+        let level = if query.get_view("value") is .Some(v) { if v.is_object() { v.encode() } else { "" } } else { "" }
+        if level.len() == 0u64 { fail script_fault("transition requires a level request in value") }
+        c.puts[pe.PUT_LEVEL.to_u64()] = move level
+        "{\"requested\":true}"
+    } else if kind == "nativePlugin" {
+        match read_plugin_call(query) {
+            .Ok(call) => {
+                if plan.spec(owner) is .Some(m) && !plan.config.modules[m].plugins.contains(call.plugin) { fail script_fault("undeclared plugin ${call.plugin}") }
+                done(world.plugin_command(call.plugin, call.method, call.args))?
+            }
+            .Err(e) => { fail script_fault(e) }
+        }
+    } else {
+        if kind == "path" || kind == "reachable" {
+            c.visits += 4096u64
+            if c.visits > plan.cap(16384u64) { fail script_fault("navigation budget exceeded") }
+        }
+        done(world.request(plan, query))?
+    }
+    for k in c.results { if k.owner == owner && k.key == key { fail script_fault("duplicate query ${plan.owner_name(owner)}/${key}") } }
+    c.results.push(KeptResult { owner, key, data: answer })
+}
+priv fn done(r: Result<str, str>) -> str fails { ScriptFault } {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(e) => { fail script_fault(e) }
+    }
+}
+
+/// `{"type":"nativePlugin","plugin":"…","method":"…","args":{…}}`
+struct PluginCall { plugin: str, method: str, args: str }
+fn read_plugin_call(v: std.json.Value) -> Result<PluginCall, str> {
+    let issues: Vec<Issue> = []
+    let out = PluginCall { plugin: "", method: "", args: "{}" }
+    if Fields.of(v.clone(), "nativePlugin", mut issues) is .Some(open) {
+        let f = move open
+        let _ = f.maybe("type")
+        out.plugin = f.text("plugin", "")
+        out.method = f.text("method", "")
+        if f.maybe("args") is .Some(a) { out.args = a.encode() }
+        f.end([], mut issues)
+    }
+    if issues.len() > 0u64 { return .Err("${issues[0].path}: ${issues[0].message}") }
+    .Ok(out)
+}
+
+// --- The result
+
+/// Whether the rows of the actors are out of date.
+fn ScriptCommit.reshaped(c: ScriptCommit) -> bool { c.changed || c.born.len() > 0u64 || c.gone.len() > 0u64 }
+/// Data writes, births and retirements all affect a worker checkpoint.
+/// A transform, material or other engine field lives in the world rows.
+fn ScriptCommit.wrote_actors(c: ScriptCommit) -> bool { c.rewrote || c.reshaped() }
+/// The actors that came into the world and stayed.
+fn ScriptCommit.births(c: ScriptCommit) -> Vec<u32> { [a for a in c.born if !c.retired[a.to_u64()]] }
+
+/// The rows for the world, after [[ScriptCommit.apply]].
+fn ScriptCommit.finish(mut c: ScriptCommit, plan: ScriptPlan) -> ScriptChanges {
+    let rows: Vec<pe.CommandRow> = Vec.with_capacity(c.sets.len() + c.others.len() + c.born.len() + c.gone.len() + 4u64)
+    // Actors are numbered in the order of their names, except those that a level brought in later.
+    let sorted = for i in 1u64..c.touched.len() { if c.touched[i - 1u64] > c.touched[i] { break false } } else { true }
+    if !sorted { pe_codec.sort_u32_asc(mut c.touched) }
+    for a in c.touched {
+        let i = a.to_u64()
+        if c.maker[i] != pe.NONE && !c.retired[i] {
+            let born = set_row(pe.Id { index: a, generation: 0u32 }, pe.NONE)
+            born.op = pe.OP_SPAWN
+            born.owner = c.maker[i]
+            if c.last[i] != 0u32 { born.target = c.sets[(c.last[i] - 1u32).to_u64()].target }
+            rows.push(born)
+        }
+        let first = rows.len()
+        let at = c.last[i]
+        while at != 0u32 {
+            let r = c.sets[(at - 1u32).to_u64()]
+            // Null changes nothing where the project has no value to go back to.
+            if r.flags & pe.ROW_NULL == 0u32 || has_null(r.field) { rows.push(r) }
+            at = c.before[(at - 1u32).to_u64()]
+        }
+        let n = rows.len()
+        for k in 0u64..(n - first) / 2u64 { rows.swap(first + k, n - 1u64 - k) }
+        if c.retired[i] {
+            let gone = set_row(if n > first { rows[first].target } else { pe.Id { index: a, generation: 0u32 } }, pe.NONE)
+            gone.op = pe.OP_DESTROY
+            rows.push(gone)
+        }
+    }
+    // Translate existing history before applying this tick's decals and sounds.
+    if c.effect_origin is .Some(origin) {
+        let row = set_row(pe.Id.none(), pe.PUT_EFFECT_ORIGIN)
+        row.op = pe.OP_PUT
+        row.at = [origin[0], origin[1], origin[2], 0.0f32]
+        rows.push(row)
+    }
+    for i in 0u64..c.puts.len() {
+        if c.puts[i].len() == 0u64 { continue }
+        let row = set_row(pe.Id.none(), i.to_u32())
+        row.op = pe.OP_PUT
+        row.flags = pe.ROW_JSON
+        row.data = c.keep(c.puts[i])
+        rows.push(row)
+    }
+    if c.physics_time_scale is .Some(rate) {
+        let row = set_row(pe.Id.none(), pe.PUT_PHYSICS_TIME_SCALE)
+        row.op = pe.OP_PUT
+        row.at[0] = rate
+        rows.push(row)
+    }
+    for r in c.others { if r.op != 0u32 { rows.push(r) } }
+    ScriptChanges { rows, data: std.mem.take(mut c.data), log: std.mem.take(mut c.log) }
+}

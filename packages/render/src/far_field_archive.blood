@@ -1,0 +1,682 @@
+/// Reads the pages, manifests, bundles and packs of far cells.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// JSON Parsing & Exact Member Slice Extraction (`stream_cells.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn far_j_f32(v: std.json.Value, key: str, def: f32) -> f32 {
+    match v.get_view(key) {
+        .Some(x) => (x.as_f64() ?? def.to_f64()).to_f32()
+        .None => def
+    }
+}
+
+priv fn far_j_i64(v: std.json.Value, key: str, def: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => n
+            .None => (x.as_f64() ?? def.to_f64()).to_i64()
+        }
+        .None => def
+    }
+}
+
+priv fn far_j_u64(v: std.json.Value, key: str, def: u64) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_u64() {
+            .Some(n) => n
+            .None => (x.as_f64() ?? def.to_f64()).to_u64()
+        }
+        .None => def
+    }
+}
+
+priv fn far_j_str(v: std.json.Value, key: str, def: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? def.clone()
+        .None => def.clone()
+    }
+}
+
+priv fn far_j_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str()
+        .None => .None
+    }
+}
+
+priv fn far_j_bool(v: std.json.Value, key: str, def: bool) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? def
+        .None => def
+    }
+}
+
+priv fn far_visuals(v: std.json.Value, key: str) -> Vec<FarVisualRef> {
+    let visuals = Vec.new<FarVisualRef>()
+    if v.get_view(key) is .Some(.List { items }) {
+        visuals.reserve(items.len())
+        for i in 0u64..items.len() {
+            let vi = items[i]
+            let materials = pe_codec.SortedMap.new<str>()
+            if vi.get_view("materials") is .Some(.Object { keys, values }) {
+                for k in 0u64..keys.len() {
+                    if values[k].as_str() is .Some(id) { let _ = materials.insert(keys[k].clone(), move id) }
+                }
+            }
+            let proxy = far_j_u64(vi, "proxy", std.u64.MAX)
+            visuals.push(FarVisualRef {
+                mesh: far_j_str(vi, "mesh", "")
+                material: far_j_opt_str(vi, "material")
+                materials: move materials
+                casts_shadow: far_j_bool(vi, "castsShadow", true)
+                shadow_only: far_j_bool(vi, "shadowOnly", false)
+                decals: far_j_bool(vi, "receivesDecals", true)
+                section_mask: far_j_u64(vi, "sectionMask", std.u32.MAX.to_u64()).to_u32()
+                clip: far_j_opt_str(vi, "clip")
+                stand: far_j_bool(vi, "stand", false)
+                proxy: if proxy == std.u64.MAX { .None } else { .Some(proxy) }
+                entity: far_j_str(vi, "entity", "")
+                actor: far_j_opt_str(vi, "actor")
+                kind: far_j_str(vi, "kind", "box")
+                asset: far_j_opt_str(vi, "asset")
+                translation: far_j_f32_3(vi, "translation", [0.0f32, 0.0f32, 0.0f32])
+                rotation: far_j_f32_4(vi, "rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+                bounds_half: far_j_f32_3(vi, "boundsHalf", [0.5f32, 0.5f32, 0.5f32])
+                color: far_j_str(vi, "color", "#9aa0a6")
+                roughness: far_j_f32(vi, "roughness", 0.72f32)
+                metallic: far_j_f32(vi, "metallic", 0.0f32)
+                emission: far_j_f32(vi, "emission", 0.0f32)
+                opacity: far_j_f32(vi, "opacity", 1.0f32)
+                static_placement: far_j_bool(vi, "staticPlacement", true)
+            })
+        }
+    }
+    visuals
+}
+
+priv fn far_j_cell(v: std.json.Value) -> Option<world.CellCoord> {
+    let .List { items } = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    let x = (items[0u64].as_f64() ?? return .None).to_i32()
+    let y = (items[1u64].as_f64() ?? return .None).to_i32()
+    let z = (items[2u64].as_f64() ?? return .None).to_i32()
+    .Some(world.CellCoord.new(x, y, z))
+}
+
+priv fn far_j_f32_3(v: std.json.Value, key: str, def: [f32; 3]) -> [f32; 3] {
+    let .Some(.List { items }) = v.get_view(key) else { return def }
+    if items.len() < 3u64 { return def }
+    [
+        (items[0u64].as_f64() ?? def[0u64].to_f64()).to_f32()
+        (items[1u64].as_f64() ?? def[1u64].to_f64()).to_f32()
+        (items[2u64].as_f64() ?? def[2u64].to_f64()).to_f32()
+    ]
+}
+
+priv fn far_j_f32_4(v: std.json.Value, key: str, def: [f32; 4]) -> [f32; 4] {
+    let .Some(.List { items }) = v.get_view(key) else { return def }
+    if items.len() < 4u64 { return def }
+    [
+        (items[0u64].as_f64() ?? def[0u64].to_f64()).to_f32()
+        (items[1u64].as_f64() ?? def[1u64].to_f64()).to_f32()
+        (items[2u64].as_f64() ?? def[2u64].to_f64()).to_f32()
+        (items[3u64].as_f64() ?? def[3u64].to_f64()).to_f32()
+    ]
+}
+
+priv fn far_skip_ws(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn far_read_json_str(bytes: [u8], start: u64) -> Option<(str, u64)> {
+    if start >= bytes.len() || bytes[start] != 34u8 { return .None }
+    let i = start + 1u64
+    while i < bytes.len() {
+        if bytes[i] == 92u8 {
+            i += 2u64
+            continue
+        }
+        if bytes[i] == 34u8 {
+            let raw = std.text.from_utf8_lossy(bytes[start..i + 1u64])
+            let parsed = std.json.Value.parse(raw) catch { _ => return .None }
+            let .Some(s) = parsed.as_str() else { return .None }
+            return .Some((move s, i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn far_skip_json_val(bytes: [u8], start: u64) -> Option<u64> {
+    let i = far_skip_ws(bytes, start)
+    if i >= bytes.len() { return .None }
+    let b = bytes[i]
+    if b == 123u8 || b == 91u8 {
+        let depth: u64 = 0u64
+        let in_str = false
+        while i < bytes.len() {
+            let ch = bytes[i]
+            if in_str {
+                if ch == 92u8 { i += 2u64; continue }
+                if ch == 34u8 { in_str = false }
+            } else if ch == 34u8 {
+                in_str = true
+            } else if ch == 123u8 || ch == 91u8 {
+                depth += 1u64
+            } else if ch == 125u8 || ch == 93u8 {
+                if depth == 0u64 { return .None }
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i + 1u64) }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    if b == 34u8 {
+        let .Some((_, end)) = far_read_json_str(bytes, i) else { return .None }
+        return .Some(end)
+    }
+    while i < bytes.len() && bytes[i] != 44u8 && bytes[i] != 125u8 && bytes[i] != 93u8
+        && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 10u8 && bytes[i] != 13u8
+    {
+        i += 1u64
+    }
+    .Some(i)
+}
+
+/// Extracts exact raw UTF-8 byte ranges for every direct member of a top-level object field
+/// (e.g. `"cells"`) so per-cell SHA-256 verification matches exporter bytes 1:1.
+priv fn far_extract_object_slices(bytes: [u8], target_key: str) -> Option<Vec<(str, u64, u64)>> {
+    let i = far_skip_ws(bytes, 0u64)
+    if i >= bytes.len() || bytes[i] != 123u8 { return .None }
+    i = far_skip_ws(bytes, i + 1u64)
+    while i < bytes.len() && bytes[i] != 125u8 {
+        let .Some((key, next)) = far_read_json_str(bytes, i) else { return .None }
+        i = far_skip_ws(bytes, next)
+        if i >= bytes.len() || bytes[i] != 58u8 { return .None }
+        i = far_skip_ws(bytes, i + 1u64)
+        if key == target_key {
+            if i >= bytes.len() || bytes[i] != 123u8 { return .None }
+            i = far_skip_ws(bytes, i + 1u64)
+            let out = Vec.new<(str, u64, u64)>()
+            while i < bytes.len() && bytes[i] != 125u8 {
+                let .Some((ckey, cnext)) = far_read_json_str(bytes, i) else { return .None }
+                i = far_skip_ws(bytes, cnext)
+                if i >= bytes.len() || bytes[i] != 58u8 { return .None }
+                let vs = far_skip_ws(bytes, i + 1u64)
+                let .Some(ve) = far_skip_json_val(bytes, vs) else { return .None }
+                out.push((move ckey, vs, ve))
+                i = far_skip_ws(bytes, ve)
+                if i < bytes.len() && bytes[i] == 44u8 { i = far_skip_ws(bytes, i + 1u64) } else { break }
+            }
+            return .Some(move out)
+        }
+        let .Some(ve) = far_skip_json_val(bytes, i) else { return .None }
+        i = far_skip_ws(bytes, ve)
+        if i < bytes.len() && bytes[i] == 44u8 { i = far_skip_ws(bytes, i + 1u64) } else { break }
+    }
+    .None
+}
+
+priv fn far_parse_manifest_file(v: std.json.Value) -> Option<FarManifestFileMeta> {
+    if !v.is_object() { return .None }
+    let path = far_j_opt_str(v, "path")?
+    let sha = far_j_opt_str(v, "sha256")?
+    let bytes = far_j_u64(v, "bytes", 0u64)
+    .Some(FarManifestFileMeta { path, bytes, sha256: sha })
+}
+
+priv fn far_manifest(v: std.json.Value) -> Result<FarPageManifest, str> {
+    let ver = far_j_u64(v, "version", 0u64).to_u32()
+    let mode = far_j_str(v, "mode", "")
+    let name = far_j_str(v, "name", "")
+    if ver != 1u32 || name.is_empty() || (mode != "inline" && mode != "paged") {
+        return .Err("invalid streamed page manifest header")
+    }
+    let .Some(pfv) = v.get_view("pageFile") else { return .Err("missing pageFile") }
+    let .Some(page_file) = far_parse_manifest_file(pfv) else { return .Err("invalid pageFile") }
+    let bundle: Option<FarManifestFileMeta> = match v.get_view("bundle") {
+        .Some(bv) if bv.is_object() => far_parse_manifest_file(bv)
+        _ => .None
+    }
+    if mode == "paged" && bundle is .None {
+        return .Err("paged stream manifest missing bundle metadata")
+    }
+    let pg: [i32; 2] = [0i32, 0i32]
+    if v.get_view("page") is .Some(.List { items }) && items.len() == 2u64 {
+        pg = [(items[0u64].as_f64() ?? 0.0).to_i32(), (items[1u64].as_f64() ?? 0.0).to_i32()]
+    }
+    let y = far_j_i64(v, "y", 0i64).to_i32()
+    let cells = pe_codec.SortedMap.new<FarManifestCellMeta>()
+    if v.get_view("cells") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let cv = values[i]
+            let c_coord = match cv.get_view("cell") { .Some(x) => far_j_cell(x) ?? world.CellCoord.zero(), .None => world.CellCoord.zero() }
+            let c_bytes = far_j_u64(cv, "bytes", 0u64)
+            let c_sha = far_j_str(cv, "sha256", "")
+            let _ = cells.insert(keys[i].clone(), FarManifestCellMeta { cell: c_coord, bytes: c_bytes, sha256: move c_sha })
+        }
+    }
+    .Ok(FarPageManifest {
+        version: ver, mode: move mode, page: pg, y, name: move name, page_file: move page_file
+        bundle: move bundle, cells: move cells
+    })
+}
+
+/// Validate only the outer header. Cell values remain exact UTF-8 ranges
+/// until a renderer requests them. A repeated header is ambiguous.
+priv fn far_bundle_header(bytes: [u8], m: FarPageManifest) -> bool {
+    let i = far_skip_ws(bytes, 0u64)
+    if i >= bytes.len() || bytes[i] != 123u8 { return false }
+    i = far_skip_ws(bytes, i + 1u64)
+    let seen = 0u32
+    while i < bytes.len() && bytes[i] != 125u8 {
+        let .Some((key, next)) = far_read_json_str(bytes, i) else { return false }
+        i = far_skip_ws(bytes, next)
+        if i >= bytes.len() || bytes[i] != 58u8 { return false }
+        let start = far_skip_ws(bytes, i + 1u64)
+        let .Some(end) = far_skip_json_val(bytes, start) else { return false }
+        if end <= start || end > bytes.len() { return false }
+        let bit = match key {
+            "version" => 1u32
+            "name" => 2u32
+            "page" => 4u32
+            "y" => 8u32
+            "cells" => 16u32
+            "partial" => 32u32
+            _ => 0u32
+        }
+        if (seen & bit) != 0u32 { return false }
+        seen |= bit
+        if bit == 16u32 {
+            if bytes[start] != 123u8 { return false }
+        } else if bit != 0u32 {
+            if end - start > 4096u64 { return false }
+            let v = std.json.Value.parse(std.text.from_utf8_lossy(bytes[start..end])) catch { _ => return false }
+            if bit == 1u32 && v.as_u64() != .Some(1u64) { return false }
+            if bit == 2u32 && (v.as_str() ?? "") != m.name { return false }
+            if bit == 4u32 {
+                let .List { items } = v else { return false }
+                if items.len() != 2u64 || items[0u64].as_i64() != .Some(m.page[0u64].to_i64())
+                    || items[1u64].as_i64() != .Some(m.page[1u64].to_i64()) { return false }
+            }
+            if bit == 8u32 && v.as_i64() != .Some(m.y.to_i64()) { return false }
+            if bit == 32u32 && v.as_bool() != .Some(false) { return false }
+        }
+        i = far_skip_ws(bytes, end)
+        if i >= bytes.len() || bytes[i] == 125u8 { break }
+        if bytes[i] != 44u8 { return false }
+        i = far_skip_ws(bytes, i + 1u64)
+        if i >= bytes.len() || bytes[i] == 125u8 { return false }
+    }
+    (seen & 31u32) == 31u32 && i < bytes.len() && bytes[i] == 125u8 && far_skip_ws(bytes, i + 1u64) == bytes.len()
+}
+
+/// Cell coordinates are signed. This is also used by the native disk reader.
+pub fn stream_cell_page(stem: str) -> Option<str> {
+    let b: [u8] = stem
+    if !stem.starts_with("c") { return .None }
+    let parts = std.text.from_utf8_lossy(b[1u64..b.len()]).split("_")
+    if parts.len() != 3u64 { return .None }
+    let coords = std.json.Value.parse("[${parts[0u64]},${parts[1u64]},${parts[2u64]}]") catch { _ => return .None }
+    let .List { items } = coords else { return .None }
+    if items.len() != 3u64 { return .None }
+    let c = world.CellCoord.new((items[0u64].as_f64() ?? 0.0).to_i32(), (items[1u64].as_f64() ?? 0.0).to_i32(), (items[2u64].as_f64() ?? 0.0).to_i32())
+    if far_cell_key(c) != stem { return .None }
+    let (p, y) = far_page_of(c)
+    .Some(far_page_name(p, y))
+}
+
+/// Verified page data retained independently of the renderer's current view.
+/// A level replacement drops the entire archive, even for reused file names.
+pub struct StreamArchive {
+    manifests: pe_codec.SortedMap<FarPageManifest> = pe_codec.SortedMap.new<FarPageManifest>()
+    bundles: pe_codec.SortedMap<FarBundle> = pe_codec.SortedMap.new<FarBundle>()
+}
+
+pub fn StreamArchive.accept(mut a: StreamArchive, path: str, text: str) -> bool {
+    let raw: [u8] = path
+    if !path.ends_with(".json") { return false }
+    if path.starts_with("stream/manifests/") && raw.len() > 22u64 {
+        return a.manifest(std.text.from_utf8_lossy(raw[17u64..raw.len()-5u64]), text)
+    }
+    if path.starts_with("stream/pages/") && raw.len() > 18u64 {
+        let bytes: [u8] = text
+        return a.page(std.text.from_utf8_lossy(raw[13u64..raw.len()-5u64]), bytes)
+    }
+    path.starts_with("stream/cells/")
+}
+
+pub fn StreamArchive.manifest(mut a: StreamArchive, name: str, text: str) -> bool {
+    let v = std.json.Value.parse(text) catch { _ => return false }
+    let .Ok(m) = far_manifest(v) else { return false }
+    if m.name != name || far_page_name(m.page, m.y) != name
+        || m.page_file.path != "stream/pages/${name}.json" || m.page_file.bytes == 0u64
+        || m.page_file.sha256.len() != 64u64 { return false }
+    if m.mode == "paged" {
+        let .Some(b) = m.bundle else { return false }
+        if b.path != "stream/bundles/${name}.json" || b.bytes == 0u64 || b.sha256.len() != 64u64 { return false }
+    }
+    a.discard(name)
+    let _ = a.manifests.insert(name.clone(), move m)
+    true
+}
+
+pub fn StreamArchive.page(a: StreamArchive, name: str, raw: [u8]) -> bool {
+    let .Some(m) = a.manifests.get_view(name) else { return true }
+    m.page_file.bytes == raw.len() && m.page_file.sha256 == pe_codec.sha256(raw)
+}
+
+pub fn StreamArchive.bundle(mut a: StreamArchive, name: str, move raw: Vec<u8>) -> bool {
+    let .Some(m) = a.manifests.get_view(name) else { return false }
+    let .Ok(bundle) = m.read_bundle(move raw, 0u64) else { return false }
+    let _ = a.bundles.insert(name.clone(), move bundle)
+    true
+}
+
+pub fn StreamArchive.discard(mut a: StreamArchive, name: str) { let _ = a.bundles.remove(name) }
+
+pub fn StreamArchive.valid(a: StreamArchive, name: str, key: str) -> bool {
+    let .Some(m) = a.manifests.get_view(name) else { return false }
+    let .Some(b) = a.bundles.get_view(name) else { return false }
+    b.member(m, key).is_ok()
+}
+
+pub fn StreamArchive.install(a: StreamArchive, mut field: FarField, name: str, key: str) -> bool {
+    let .Some(m) = a.manifests.get_view(name) else { return false }
+    let .Some(b) = a.bundles.get_view(name) else { return false }
+    if field.install_member(m, b, key) is .Err(_) { return false }
+    let _ = field.bundles.insert(name.clone(), true)
+    true
+}
+
+impl LampCellSource for FarField {
+    fn lamps(f: FarField, cell: world.CellCoord) -> Option<Vec<PlacedLamp>> {
+        let .Some(pk) = f.packs.get_view(far_cell_key(cell)) else { return .None }
+        let out = Vec.with_capacity<PlacedLamp>(pk.lamps.len())
+        for l in pk.lamps {
+            out.push(PlacedLamp {
+                id: l.id.clone(), root: l.root.clone(), rest: l.rest, controller: l.controller.clone()
+                relative: l.relative, still: l.still, spec: l.spec.clone()
+            })
+        }
+        .Some(move out)
+    }
+    fn cached(f: FarField, cell: world.CellCoord) -> bool { f.packs.contains(far_cell_key(cell)) }
+    fn home(f: FarField, id: str) -> Option<world.CellCoord> {
+        for i in 0u64..f.packs.len() {
+            if f.packs.val_at_view(i) is .Some(pk) {
+                for l in pk.lamps { if l.root == id || l.id == id { return .Some(pk.cell) } }
+            }
+        }
+        .None
+    }
+}
+
+/// Share cell ownership, live handovers and distant shadow tables with the renderer.
+/// A partially installed live set is sampled once its remaining signed content arrives.
+fn FarField.sync_lamps(f: FarField, mut lamps: SceneLamps, live: world.StreamLive, cfg: world.StreamConfig, at: LampMoment) -> bool {
+    for one in live.cells { if !f.cached(one.cell) { return false } }
+    let place = LampRegion { world: 1u64, key: "${live.changes}/${live.rebases}", size: f.cell_size }
+    let _ = lamps.sync(f, place, live, at.tick) catch { _ => return false }
+    if f.light_signature != f.signature {
+        let ring = Vec.new<world.CellCoord>()
+        for i in 0u64..f.packs.len() {
+            let .Some(pk) = f.packs.val_at_view(i) else { continue }
+            if pk.lamps.is_empty() { continue }
+            ring.push(pk.cell)
+            if lamps.cells.learn(f, pk.cell) {
+                let walls = Vec.new<LampWall>()
+                for v in pk.visuals {
+                    if !v.static_placement || v.opacity < 0.99f32 { continue }
+                    let place = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), far_safe_quat(v.rotation), pe_math.Vec3.from_array(v.translation))
+                    let half = pe_math.Vec3.from_array(v.bounds_half)
+                    if LampWall.new(place, half.scale(-1.0f32), half) is .Some(wall) { walls.push(wall) }
+                }
+                lamps.cells.enclose(pk.cell, walls.view_of())
+            }
+        }
+        lamps.cells.around(ring.view_of(), |cell: world.CellCoord| f.cached(cell))
+    }
+    let start = cfg.release_radius(f.cell_size).to_f32()
+    let _ = lamps.cells.reach(f.reach, start, at.whole, (at.tick.to_f64() + at.alpha.to_f64()) * 1000.0 / world.HZ.to_f64())
+    true
+}
+
+pub fn Painter.sync_far_lamps(mut t: Painter, live: world.StreamLive, cfg: world.StreamConfig, at: LampMoment) {
+    if t.extras.far_field.reach <= 0.0f32 { return }
+    let taken = std.mem.take(mut t.extras.lamps.sources)
+    if taken is .Some(lamps) {
+        if t.extras.far_field.sync_lamps(mut lamps, live, cfg, at) {
+            t.extras.far_field.light_signature = t.extras.far_field.signature
+        }
+        t.extras.lamps.sources = .Some(move lamps)
+    }
+}
+
+priv fn far_lamp_matrix(v: std.json.Value) -> pe_math.Mat4 {
+    let at = pe_math.Vec3.from_array(far_j_f32_3(v, "translation", [0.0f32; 3]))
+    let turn = far_safe_quat(far_j_f32_4(v, "rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    let scale = pe_math.Vec3.from_array(far_j_f32_3(v, "scale", [1.0f32; 3]))
+    pe_math.Mat4.from_scale_rotation_translation(scale, turn, at)
+}
+
+priv fn far_parse_pack(v: std.json.Value) -> Result<FarPack, str> {
+    let .Some(cv) = v.get_view("cell") else { return .Err("streamed cell pack missing cell") }
+    let .Some(cell) = far_j_cell(cv) else { return .Err("invalid streamed cell coordinate") }
+    let segments = far_j_i64(v, "segments", 0i64)
+    if segments < 1i64 || segments > 128i64 { return .Err("invalid streamed cell segments") }
+    let expected_h = ((segments + 1i64) * (segments + 1i64)).to_u64()
+    let heights = Vec.with_capacity<i16>(expected_h)
+    if v.get_view("heights") is .Some(.List { items }) {
+        for i in 0u64..items.len() { heights.push((items[i].as_f64() ?? 0.0).to_i32().to_i16()) }
+    }
+    if heights.len() != expected_h { return .Err("invalid streamed cell heights length") }
+    let proxies = Vec.new<f32>()
+    if v.get_view("proxies") is .Some(.List { items }) {
+        proxies.reserve(items.len())
+        for i in 0u64..items.len() { proxies.push((items[i].as_f64() ?? 0.0).to_f32()) }
+    }
+    if proxies.len() % 12u64 != 0u64 { return .Err("invalid streamed cell proxies length") }
+    let actors = Vec.new<str>()
+    if v.get_view("actors") is .Some(.List { items }) {
+        actors.reserve(items.len())
+        for i in 0u64..items.len() { actors.push(items[i].as_str() ?? "") }
+    }
+    let roots = pe_codec.SortedMap.new<[f32; 7]>()
+    if v.get_view("roots") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .List { items } && items.len() >= 7u64 {
+                let row: [f32; 7] = [0.0f32; 7]
+                for k in 0u64..7u64 { row[k] = (items[k].as_f64() ?? 0.0).to_f32() }
+                let _ = roots.insert(keys[i].clone(), row)
+            }
+        }
+    }
+    let visuals = far_visuals(v, "visuals")
+    let lamps = Vec.new<PlacedLamp>()
+    if v.get_view("lamps") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let id = far_j_str(item, "entity", "")
+            let root = far_j_str(item, "root", "")
+            let .Some(raw) = item.get_view("light") else { return .Err("missing light in streamed cell") }
+            let light = world.LightSpec.from_payload(raw)?
+            let controller = far_j_opt_str(item, "controller")
+            let rest = far_lamp_matrix(item)
+            let relative = if item.get_view("mount") is .Some(mount) {
+                undo(far_lamp_matrix(mount)).mul_mat4(rest)
+            } else { pe_math.Mat4.identity() }
+            let still = controller is .None
+            lamps.push(PlacedLamp {
+                id: move id, root: move root, rest, controller: move controller, relative, still, spec: LampSpec.of(light)
+            })
+        }
+    }
+    let hlod = Vec.new<FarHlodCluster>()
+    if v.get_view("hlod") is .Some(hv) && hv.is_object() {
+        if hv.get_view("clusters") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let ci = items[i]
+                hlod.push(FarHlodCluster {
+                    bounds_min: far_j_f32_3(ci, "boundsMin", [0.0f32, 0.0f32, 0.0f32])
+                    bounds_max: far_j_f32_3(ci, "boundsMax", [0.0f32, 0.0f32, 0.0f32])
+                    dominant_color: far_j_str(ci, "dominantColor", "#9aa0a6")
+                    roughness: pe_math.f32_clamp(far_j_f32(ci, "roughness", 0.80f32), 0.04f32, 1.0f32)
+                    metallic: pe_math.f32_clamp(far_j_f32(ci, "metallic", 0.0f32), 0.0f32, 1.0f32)
+                    hlod1_asset: far_j_opt_str(ci, "hlod1Asset")
+                    hlod1_triangles: far_j_u64(ci, "hlod1Triangles", 0u64).to_u32()
+                    impostor_asset: far_j_opt_str(ci, "impostorAsset")
+                    impostor_cards: far_j_u64(ci, "impostorCardCount", 0u64).to_u32()
+                    cooked_digest: far_j_opt_str(ci, "cookedDigest")
+                    octahedral_grid: std.num.clamp(far_j_u64(ci, "octahedralGridSize", 8u64).to_u32(), 1u32, 16u32)
+                    min_distance_m: far_j_f32(ci, "minDistanceM", 0.0f32)
+                    max_distance_m: far_j_f32(ci, "maxDistanceM", 0.0f32)
+                })
+            }
+        }
+    }
+    .Ok(FarPack {
+        cell, segments, heights: move heights, proxies: move proxies, actors: move actors
+        roots: move roots, visuals: move visuals, lamps: move lamps, hlod: move hlod
+    })
+}
+
+/// Parses, SHA-256 verifies, and installs a fetched streamed page, page manifest, cell bundle
+/// (full or partial), or inline cell package (`origin/main:crates/render/src/far_field.rs::install_data`).
+pub fn FarField.install_data(mut f: FarField, text: str) -> Result<(), str> {
+    let v = std.json.Value.parse(text) catch { e => return .Err("invalid streamed JSON: ${e}") }
+    let raw: [u8] = text
+
+    // 1. Per-page manifest (`stream/manifests/p*.json`).
+    if !(v.get_view("pageFile") is .None) && !(v.get_view("cells") is .None) {
+        let m = far_manifest(v)?
+        let name = m.name.clone()
+        let _ = f.manifests.insert(move name, move m)
+        return .Ok(())
+    }
+
+    // 2. Catalogue page (`stream/pages/p*.json`).
+    if !(v.get_view("page") is .None) && !(v.get_view("heights") is .None) {
+        let pg: [i32; 2] = match v.get_view("page") {
+            .Some(.List { items }) if items.len() == 2u64 => [(items[0u64].as_f64() ?? 0.0).to_i32(), (items[1u64].as_f64() ?? 0.0).to_i32()]
+            _ => return .Err("invalid streamed page coordinate")
+        }
+        let y = far_j_i64(v, "y", 0i64).to_i32()
+        let size = far_j_u64(v, "size", 64u64).to_u32()
+        let segments = far_j_i64(v, "segments", 16i64)
+        let stride = far_j_i64(v, "stride", 4i64)
+        let side = far_j_i64(v, "side", 0i64)
+        if side < 2i64 || stride < 1i64 { return .Err("invalid streamed page grid") }
+        let origin: [i64; 2] = match v.get_view("origin") {
+            .Some(.List { items }) if items.len() == 2u64 => [(items[0u64].as_f64() ?? 0.0).to_i64(), (items[1u64].as_f64() ?? 0.0).to_i64()]
+            _ => [pg[0u64].to_i64() * FAR_PAGE_CELLS.to_i64(), pg[1u64].to_i64() * FAR_PAGE_CELLS.to_i64()]
+        }
+        let need = (side * side).to_u64()
+        let heights = Vec.with_capacity<i16>(need)
+        if v.get_view("heights") is .Some(.List { items }) {
+            for i in 0u64..items.len() { heights.push((items[i].as_f64() ?? 0.0).to_i32().to_i16()) }
+        }
+        let colors = Vec.with_capacity<u32>(need)
+        if v.get_view("colors") is .Some(.List { items }) {
+            for i in 0u64..items.len() { colors.push((items[i].as_f64() ?? 0.0).to_u32()) }
+        }
+        if heights.len() != need || colors.len() != need { return .Err("invalid streamed page heights or colors") }
+        let cells = Vec.new<FarPageCell>()
+        if v.get_view("cells") is .Some(.List { items }) {
+            cells.reserve(items.len())
+            for i in 0u64..items.len() {
+                let ci = items[i]
+                let .Some(cv) = ci.get_view("cell") else { return .Err("invalid page cell") }
+                let .Some(coord) = far_j_cell(cv) else { return .Err("invalid page cell coord") }
+                let proxies = Vec.new<f32>()
+                if ci.get_view("proxies") is .Some(.List { items: ps }) {
+                    proxies.reserve(ps.len())
+                    for pi in 0u64..ps.len() { proxies.push((ps[pi].as_f64() ?? 0.0).to_f32()) }
+                }
+                if proxies.len() % 12u64 != 0u64 { return .Err("invalid page cell proxies") }
+                cells.push(FarPageCell { cell: coord, proxies: move proxies, stands: far_visuals(ci, "stands") })
+            }
+        }
+        let pname = far_page_name(pg, y)
+        if f.manifests.get_view(pname) is .Some(m) {
+            if m.page_file.bytes != raw.len() || m.page_file.sha256 != pe_codec.sha256(raw) {
+                return .Err("streamed page ${pname} failed digest verification")
+            }
+        }
+        let _ = f.pages.insert(move pname, FarPage {
+            page: pg, y, size, segments, stride, side, origin
+            heights: move heights, colors: move colors, cells: move cells
+        })
+        f.signature = 0u64
+        return .Ok(())
+    }
+
+    // 3. Per-page cell bundle (`stream/bundles/p*.json` full or partial envelope).
+    if !(v.get_view("page") is .None) && !(v.get_view("cells") is .None) {
+        let ver = far_j_u64(v, "version", 0u64).to_u32()
+        let name = far_j_str(v, "name", "")
+        let partial = far_j_bool(v, "partial", false)
+        if ver != 1u32 || name.is_empty() { return .Err("invalid streamed cell bundle header") }
+        if !partial {
+            if f.manifests.get_view(name) is .Some(m) {
+                if m.bundle is .Some(bm) {
+                    if bm.bytes != raw.len() || bm.sha256 != pe_codec.sha256(raw) {
+                        return .Err("streamed bundle ${name} failed digest verification")
+                    }
+                }
+            }
+        }
+        let .Some(slices) = far_extract_object_slices(raw, "cells") else {
+            return .Err("invalid streamed cell bundle cells map")
+        }
+        if slices.is_empty() { return .Err("empty streamed cell bundle") }
+        for si in 0u64..slices.len() {
+            let ckey = slices[si].0
+            let vs = slices[si].1
+            let ve = slices[si].2
+            let slice = raw[vs..ve]
+            if f.manifests.get_view(name) is .Some(m) {
+                if m.cells.get_view(ckey) is .Some(cm) {
+                    if cm.bytes != slice.len() || cm.sha256 != pe_codec.sha256(slice) {
+                        return .Err("streamed bundled cell ${ckey} failed digest verification")
+                    }
+                }
+            }
+            let ctxt = std.text.from_utf8_lossy(slice)
+            let cv = std.json.Value.parse(ctxt) catch { e => return .Err("invalid bundled cell ${ckey}: ${e}") }
+            let pack = far_parse_pack(cv)?
+            let pkey = far_cell_key(pack.cell)
+            let _ = f.packs.insert(move pkey, move pack)
+        }
+        if !partial { let _ = f.bundles.insert(move name, true) }
+        f.signature = 0u64
+        return .Ok(())
+    }
+
+    // 4. Individual cell package (`stream/cells/c*.json`).
+    if !(v.get_view("cell") is .None) && !(v.get_view("heights") is .None) {
+        let pack = far_parse_pack(v)?
+        let pkey = far_cell_key(pack.cell)
+        let (pg, py) = far_page_of(pack.cell)
+        let pname = far_page_name(pg, py)
+        if f.manifests.get_view(pname) is .Some(m) {
+            if m.cells.get_view(pkey) is .Some(cm) {
+                if cm.bytes != raw.len() || cm.sha256 != pe_codec.sha256(raw) {
+                    return .Err("streamed cell ${pkey} failed digest verification")
+                }
+            }
+        }
+        let _ = f.packs.insert(move pkey, move pack)
+        f.signature = 0u64
+        return .Ok(())
+    }
+
+    .Err("unrecognized streamed cell payload")
+}

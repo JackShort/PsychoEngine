@@ -1,0 +1,270 @@
+/// The tape of commands, snapshots and recordings of a run.
+namespace world
+
+pub const SNAP_INTERVAL: u32 = 120u32
+pub const SNAP_CAP: u64 = 24u64
+pub const SNAP_NEAR: u32 = 4u32
+pub const RETIRE_BIN_LIMIT: u64 = 4u64
+pub const OTHER_VERSION: str = "other_version"
+
+/// Bounded off-frame retirement queue for evicted replay snapshots (`crates/world/src/parallel.rs::retire`,
+/// ER-113 `b1a54a25b`). Pure Venom (`caps: []`, zero `std.Unsafe`, 0-import `wasm32`-clean):
+/// when closed or full (`limit` batches, default 4), `submit` drops the value on the caller;
+/// when open with capacity, the player can release retired snapshots outside the WebGPU frame.
+pub struct RetireBin<T> {
+    pub limit: u64
+    pub open: bool
+    items: Vec<T>
+}
+
+pub fn RetireBin.closed<T>() -> RetireBin<T> {
+    RetireBin { limit: RETIRE_BIN_LIMIT, open: false, items: Vec.new<T>() }
+}
+
+pub fn RetireBin.open_with<T>(limit: u64) -> RetireBin<T> {
+    RetireBin { limit, open: true, items: Vec.with_capacity<T>(limit) }
+}
+
+pub fn RetireBin.len<T>(b: RetireBin<T>) -> u64 { b.items.len() }
+
+pub fn RetireBin.is_empty<T>(b: RetireBin<T>) -> bool { b.items.is_empty() }
+
+/// Queues `value` for off-frame release if the bin is open and below `limit`.
+/// Returns `true` if queued, or `false` if dropped immediately on the caller (closed or full).
+pub fn RetireBin.submit<T>(mut b: RetireBin<T>, move value: T) -> bool {
+    if !b.open || b.items.len() >= b.limit {
+        return false
+    }
+    b.items.push(move value)
+    true
+}
+
+/// Releases one queued batch outside the frame. Returns `true` if a batch was released.
+pub fn RetireBin.release_one<T>(mut b: RetireBin<T>) -> bool {
+    let n = b.items.len()
+    if n == 0u64 { return false }
+    b.items.truncate(n - 1u64)
+    true
+}
+
+/// Releases all queued batches immediately.
+pub fn RetireBin.release_all<T>(mut b: RetireBin<T>) -> u64 {
+    let n = b.items.len()
+    b.items.clear()
+    n
+}
+
+/// Closes the bin and releases any queued values locally.
+pub fn RetireBin.close<T>(mut b: RetireBin<T>) {
+    b.open = false
+    b.items.clear()
+}
+
+@deterministic
+priv fn next_pow2_u32(n: u32) -> u32 {
+    if n <= 1u32 { return 1u32 }
+    let p: u32 = 1u32
+    while p < n && p < 0x8000_0000u32 {
+        p = p << 1u32
+    }
+    p
+}
+
+/// Progressive snapshot spacing matching `origin/main:crates/world/src/run.rs::snap_interval`.
+@deterministic
+pub fn snap_interval(tick: u32) -> u32 {
+    let span: u32 = SNAP_INTERVAL * SNAP_CAP.to_u32()
+    let ceil: u32 = if tick == 0u32 { 0u32 } else { (tick - 1u32) / span + 1u32 }
+    let mult = next_pow2_u32(ceil).to_u64()
+    let prod = SNAP_INTERVAL.to_u64() * mult
+    if prod > std.u32.MAX.to_u64() { std.u32.MAX } else { prod.to_u32() }
+}
+
+pub fn Command.clone_cmd(c: Command) -> Command {
+    Command {
+        action: c.action
+        seat: c.seat
+        input_json: c.input_json.clone()
+        id: c.id.clone()
+        tick: c.tick
+    }
+}
+
+/// A chronological tape. Equal ticks keep arrival order. A live run
+/// usually appends to the end. The key index names ticks, so inserting
+/// an earlier order never invalidates the positions of other requests.
+pub struct Tape {
+    // Ephemeral input lineage for prediction. Saves still contain only commands.
+    revision: u32 = 0u32
+    pub commands: Vec<Command>
+    keys: std.Map<str, u32> = std.Map.new<str, u32>()
+    // Allocate the streaming checksum only for runs with recorded input.
+    written: Vec<WrittenInputs> = []
+}
+
+pub fn Tape.new() -> Tape { Tape { commands: Vec.new<Command>() } }
+
+pub fn Tape.clone_tape(t: Tape) -> Tape {
+    Tape { commands: t.commands.clone(), keys: t.keys.clone(), revision: t.revision }
+}
+
+/// First command after tick, including the fast path for live controls.
+fn Tape.after(t: Tape, tick: u32) -> u64 {
+    let hi = t.commands.len()
+    if hi == 0u64 || t.commands[hi - 1u64].tick <= tick { return hi }
+    let lo = 0u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if t.commands[mid].tick <= tick { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+fn Tape.span(t: Tape, tick: u32) -> (u64, u64) {
+    let end = t.after(tick)
+    let start = end
+    // At most 128 commands are admitted on any one tick.
+    while start > 0u64 && t.commands[start - 1u64].tick == tick { start -= 1u64 }
+    (start, end)
+}
+
+pub fn Tape.push(mut t: Tape, move cmd: Command) {
+    let at = t.after(cmd.tick)
+    t.unwrite_after(at)
+    let _ = t.keys.insert(cmd.id.clone(), cmd.tick)
+    if at == t.commands.len() {
+        t.commands.push(move cmd)
+    } else {
+        t.commands.insert(at, move cmd) catch { _ => { assert false } }
+    }
+}
+
+pub fn Tape.cut(mut t: Tape, tick: u32) {
+    t.revision = t.revision.wrapping_add(1u32)
+    let n = t.after(tick)
+    t.unwrite_after(n)
+    for i in n..t.commands.len() { let _ = t.keys.remove(t.commands[i].id) }
+    t.commands.truncate(n)
+}
+
+fn Tape.read_row(t: Tape, tick: u32) -> (Vec<Command>, u64) {
+    let (start, end) = t.span(tick)
+    let out = Vec.with_capacity<Command>(end - start)
+    for i in start..end { out.push(t.commands[i].clone_cmd()) }
+    (move out, end)
+}
+
+pub fn Tape.at_tick(t: Tape, tick: u32) -> Vec<Command> {
+    let (commands, _) = t.read_row(tick)
+    move commands
+}
+
+pub fn Tape.count_at_tick(t: Tape, tick: u32) -> u64 {
+    let (start, end) = t.span(tick)
+    end - start
+}
+
+// Each tick admits at most 128 commands. Appends change the low byte.
+// Replacing a recorded future changes the revision even at equal row length.
+fn Tape.row_stamp(t: Tape, count: u64) -> u64 {
+    (t.revision.to_u64() << 8u64) | count
+}
+
+fn Tape.same_prefix(stamp: u64, revision: u32, before: u64, through: u64) -> bool {
+    stamp >> 8u64 == revision.to_u64() && through == before + (stamp & 255u64)
+}
+
+pub fn Tape.pending_stamp(t: Tape, tick: u32) -> u64 {
+    t.row_stamp(t.count_at_tick(tick))
+}
+
+/// Snapshot checkpoint used by `seek`, `save_snapshot`, and `restore_snapshot`.
+pub struct RunSnapshot<P> {
+    pub state: SimState
+    /// The plugins at that tick, as they were and not as bytes
+    pub plugins: P
+    /// The state of the rules at that tick
+    pub rules: str
+    pub event_count: u64
+    pub receipt_count: u64
+    pub applied_interventions: u64 = 0u64
+    pub digest: str
+}
+
+pub fn RunSnapshot.clone_snap<P: PluginSet + std.Storable>(sn: RunSnapshot<P>) -> RunSnapshot<P> {
+    RunSnapshot {
+        state: sn.state.clone()
+        plugins: PluginSet.duplicate(sn.plugins)
+        rules: sn.rules.clone()
+        event_count: sn.event_count
+        receipt_count: sn.receipt_count
+        applied_interventions: sn.applied_interventions
+        digest: sn.digest.clone()
+    }
+}
+
+/// Durable version-bound recording (`crates/world/src/run.rs::Recording`).
+pub struct Recording {
+    pub version: u32
+    pub simulation: str
+    pub seed: u32
+    pub seat: u32
+    pub inputs: Vec<Command>
+    pub ticks: u32
+    pub digest: str
+    pub integrity: str
+    pub epochs: Vec<RecordingEpoch> = Vec.new<RecordingEpoch>()
+    pub seen: str = ""
+}
+
+pub fn Recording.to_saved(r: Recording) -> SavedRecording {
+    let inputs = Vec.with_capacity<Command>(r.inputs.len())
+    for i in 0u64..r.inputs.len() { inputs.push(r.inputs[i].clone_cmd()) }
+    let epochs = Vec.with_capacity<RecordingEpoch>(r.epochs.len())
+    for i in 0u64..r.epochs.len() { epochs.push(r.epochs[i].clone()) }
+    SavedRecording {
+        epochs: move epochs
+        version: r.version
+        simulation: r.simulation.clone()
+        seed: r.seed
+        seat: r.seat
+        inputs: move inputs
+        ticks: r.ticks
+        digest: r.digest.clone()
+        seen: r.seen.clone()
+        integrity: r.integrity.clone()
+    }
+}
+
+pub fn SavedRecording.to_recording(r: SavedRecording) -> Recording {
+    let inputs = Vec.with_capacity<Command>(r.inputs.len())
+    for i in 0u64..r.inputs.len() { inputs.push(r.inputs[i].clone_cmd()) }
+    let epochs = Vec.with_capacity<RecordingEpoch>(r.epochs.len())
+    for i in 0u64..r.epochs.len() { epochs.push(r.epochs[i].clone()) }
+    Recording {
+        version: r.version
+        simulation: r.simulation.clone()
+        seed: r.seed
+        seat: r.seat
+        inputs: move inputs
+        ticks: r.ticks
+        digest: r.digest.clone()
+        integrity: r.integrity.clone()
+        epochs: move epochs
+        seen: r.seen.clone()
+    }
+}
+
+/// Seals `r.integrity` using `origin/main`'s exact `SavedRecording` byte-for-byte text/checksum format.
+pub fn Recording.seal(mut r: Recording) {
+    let saved = r.to_saved()
+    r.integrity = saved.checksum()
+}
+
+pub fn Recording.text(r: Recording) -> str {
+    r.to_saved().text()
+}
+
+pub fn Recording.is_intact(r: Recording) -> bool {
+    r.to_saved().is_intact()
+}

@@ -1,0 +1,299 @@
+/// Applying a configuration, its presets and the entities of a level to an `AtmosphereState`.
+namespace pe_atmosphere
+
+// ============================================================================
+// Declarative Config, Entity Component & Preset Ingestion
+// ============================================================================
+
+@deterministic
+pub fn AtmosphereState.apply_global_region(mut s: AtmosphereState, g: GlobalRegionConfig) {
+    let b = packet_at(s.p.view_of(), REGION, 0u64)
+    let mask = s.p[b][2u64].to_u32()
+    if g.density is .Some(v)    { s.p[b + 9u64][0u64] = v; mask = mask | RBIT_DENSITY }
+    if g.extinction is .Some(v) { s.p[b + 9u64][1u64] = v; mask = mask | RBIT_EXTINCTION }
+    if g.wind is .Some(v) {
+        s.p[b + 4u64][0u64] = v[0u64]; s.p[b + 4u64][1u64] = v[1u64]; s.p[b + 4u64][2u64] = v[2u64]
+        mask = mask | RBIT_WIND
+    }
+    if g.coverage is .Some(v)   { s.p[b + 8u64][3u64] = v; mask = mask | RBIT_COVERAGE }
+    if g.rain is .Some(v)       { s.p[b + 8u64][0u64] = v; mask = mask | RBIT_RAIN }
+    if g.snow is .Some(v)       { s.p[b + 8u64][1u64] = v; mask = mask | RBIT_SNOW }
+    if g.direct is .Some(v)     { s.p[b + 9u64][2u64] = v; mask = mask | RBIT_DIRECT }
+    if g.ambient is .Some(v)    { s.p[b + 9u64][3u64] = v; mask = mask | RBIT_AMBIENT }
+    if g.hail is .Some(v)       { s.p[b + 8u64][2u64] = v; mask = mask | RBIT_HAIL }
+    if g.gust is .Some(v) {
+        s.p[b + 5u64][0u64] = v[0u64]; s.p[b + 5u64][1u64] = v[1u64]; s.p[b + 5u64][2u64] = v[2u64]
+        mask = mask | RBIT_GUST
+    }
+    if g.turbulence is .Some(v) { s.p[b + 5u64][3u64] = v; mask = mask | RBIT_TURBULENCE }
+    if g.scale is .Some(v)      { s.p[b + 6u64][0u64] = v; mask = mask | RBIT_SCALE }
+    if g.period is .Some(v)     { s.p[b + 4u64][3u64] = v; mask = mask | RBIT_PERIOD }
+    s.p[b][2u64] = mask.to_f32()
+    if g.precip is .Some(p) { s.apply_precip_to_row(b, p) }
+}
+
+@deterministic
+priv fn AtmosphereState.apply_flow_to_row(mut s: AtmosphereState, b: u64, f: FlowConfig) {
+    let l = v3_length(f.axis)
+    let axis = if l >= 0.00001f32 { v3_scale(f.axis, 1.0f32 / l) } else { [0.0f32, 1.0f32, 0.0f32] }
+    s.p[b + 6u64][1u64] = f.radial
+    s.p[b + 6u64][2u64] = f.swirl
+    s.p[b + 6u64][3u64] = f.radius
+    s.p[b + 7u64] = row(axis, f.falloff)
+}
+
+@deterministic
+priv fn AtmosphereState.apply_precip_to_row(mut s: AtmosphereState, b: u64, p: PrecipConfig) {
+    s.p[b + 10u64] = row(p.size, p.impact)
+    s.p[b + 11u64] = row(p.speed, p.splash)
+    s.p[b + 12u64] = row(p.response, 1.0f32)
+}
+
+pub fn AtmosphereState.apply_region_config(mut s: AtmosphereState, cfg: RegionConfig) fails { AtmosphereError } {
+    if s.n[REGION].to_u64() >= CAP + 1u64 && s.find(REGION, cfg.id) is .None {
+        fail atmo_err("atmosphere supports at most 1000000 local regions")
+    }
+    let r = Vec.filled<[f32; 4]>(13u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let rs = r.items.slice_mut(0u64, 13u64)
+    init_row(REGION, mut rs, cfg.id)
+    r[0u64][1u64] = cfg.shape.to_f32()
+    r[0u64][3u64] = cfg.priority.to_f32()
+    r[1u64] = row(cfg.center, cfg.fade)
+    r[2u64] = row(cfg.radii, s.feature(cfg.id, 0u32).to_f32())
+    r[3u64] = cfg.rotation
+    let mask: u32 = 0u32
+    if cfg.density is .Some(v)    { r[9u64][0u64] = v; mask = mask | RBIT_DENSITY }
+    if cfg.extinction is .Some(v) { r[9u64][1u64] = v; mask = mask | RBIT_EXTINCTION }
+    if cfg.wind is .Some(v) {
+        r[4u64][0u64] = v[0u64]; r[4u64][1u64] = v[1u64]; r[4u64][2u64] = v[2u64]
+        mask = mask | RBIT_WIND
+    }
+    if cfg.coverage is .Some(v)   { r[8u64][3u64] = v; mask = mask | RBIT_COVERAGE }
+    if cfg.rain is .Some(v)       { r[8u64][0u64] = v; mask = mask | RBIT_RAIN }
+    if cfg.snow is .Some(v)       { r[8u64][1u64] = v; mask = mask | RBIT_SNOW }
+    if cfg.direct is .Some(v)     { r[9u64][2u64] = v; mask = mask | RBIT_DIRECT }
+    if cfg.ambient is .Some(v)    { r[9u64][3u64] = v; mask = mask | RBIT_AMBIENT }
+    if cfg.hail is .Some(v)       { r[8u64][2u64] = v; mask = mask | RBIT_HAIL }
+    if cfg.gust is .Some(v) {
+        r[5u64][0u64] = v[0u64]; r[5u64][1u64] = v[1u64]; r[5u64][2u64] = v[2u64]
+        mask = mask | RBIT_GUST
+    }
+    if cfg.turbulence is .Some(v) { r[5u64][3u64] = v; mask = mask | RBIT_TURBULENCE }
+    if cfg.scale is .Some(v)      { r[6u64][0u64] = v; mask = mask | RBIT_SCALE }
+    if cfg.period is .Some(v)     { r[4u64][3u64] = v; mask = mask | RBIT_PERIOD }
+    r[0u64][2u64] = mask.to_f32()
+    if s.find(REGION, cfg.id) is .Some(prev) { s.delete_row(REGION, prev) }
+    s.insert_row(REGION, r.view_of())
+    if s.find(REGION, cfg.id) is .Some(slot) {
+        let b = packet_at(s.p.view_of(), REGION, slot)
+        if cfg.flow is .Some(f) { s.apply_flow_to_row(b, f) }
+        if cfg.precip is .Some(p) { s.apply_precip_to_row(b, p) }
+    }
+    if cfg.attach is .Some(target) {
+        let _ = s.attach_direct(REGION, cfg.id, .Some(target.clone()), cfg.attach_offset, AttachFlags { orient: cfg.attach_orient, available: true })
+    }
+}
+
+pub fn AtmosphereState.apply_cloud_config(mut s: AtmosphereState, cfg: CloudConfig) fails { AtmosphereError } {
+    if s.n[CLOUD].to_u64() >= CAP && s.find(CLOUD, cfg.id) is .None {
+        fail atmo_err("atmosphere supports at most 1000000 cloud volumes")
+    }
+    let r = Vec.filled<[f32; 4]>(6u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let rs = r.items.slice_mut(0u64, 6u64)
+    init_row(CLOUD, mut rs, cfg.id)
+    r[0u64][1u64] = cfg.shape.to_f32()
+    r[0u64][2u64] = s.feature(cfg.id, cfg.seed).to_f32()
+    r[0u64][3u64] = cfg.layer.to_f32()
+    r[1u64] = row(cfg.center, cfg.coverage)
+    r[2u64] = row(cfg.extent, cfg.density)
+    r[3u64] = [cfg.anvil, cfg.erosion, cfg.softness, cfg.deformation]
+    r[4u64] = row(cfg.drift, cfg.shadow)
+    r[5u64] = [if cfg.procedural { 1.0f32 } else { 0.0f32 }, cfg.seed.to_f32(), 1.0f32, 0.0f32]
+    if s.find(CLOUD, cfg.id) is .Some(prev) { s.delete_row(CLOUD, prev) }
+    s.insert_row(CLOUD, r.view_of())
+    if s.rebuilds < 4_294_967_295u32 { s.rebuilds += 1u32 }
+    if cfg.attach is .Some(target) {
+        let _ = s.attach_direct(CLOUD, cfg.id, .Some(target.clone()), cfg.attach_offset, AttachFlags { orient: false, available: true })
+    }
+}
+
+pub fn AtmosphereState.apply_surface_config(mut s: AtmosphereState, cfg: SurfaceConfig) fails { AtmosphereError } {
+    if s.n[SURFACE].to_u64() >= CAP && s.find(SURFACE, cfg.id) is .None {
+        fail atmo_err("atmosphere supports at most 1000000 surface receivers")
+    }
+    let r = Vec.filled<[f32; 4]>(4u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let rs = r.items.slice_mut(0u64, 4u64)
+    init_row(SURFACE, mut rs, cfg.id)
+    r[0u64] = row(cfg.center, cfg.id.to_f32())
+    r[1u64] = row(cfg.radii, if cfg.shelter { 1.0f32 } else { 0.0f32 })
+    r[2u64] = cfg.rotation
+    r[3u64] = [cfg.wetness, cfg.standing, cfg.snow_cover, 0.0f32]
+    if s.find(SURFACE, cfg.id) is .Some(prev) { s.delete_row(SURFACE, prev) }
+    s.insert_row(SURFACE, r.view_of())
+    if cfg.attach is .Some(target) {
+        let _ = s.attach_direct(SURFACE, cfg.id, .Some(target.clone()), cfg.attach_offset, AttachFlags { orient: cfg.attach_orient, available: true })
+    }
+}
+
+pub fn AtmosphereState.apply_strike_config(mut s: AtmosphereState, cfg: StrikeConfig) fails { AtmosphereError } {
+    let ack = s.strike_raw(
+        cfg.id, cfg.start_tick, cfg.point, cfg.height, cfg.intensity, cfg.attack,
+        cfg.decay, cfg.seed, cfg.listener, cfg.speed, cfg.cue, cfg.light_lumens,
+        cfg.light_radius, 0u32,
+    )
+    if ack.is_err() {
+        fail atmo_err("invalid atmosphere strike")
+    }
+}
+
+priv fn compute_mask(obj: std.json.Value, defs: Vec<FieldDef>) -> u32 {
+    let mask: u32 = 0u32
+    for i in 0u64..defs.len() {
+        if jhas(obj, defs[i].name) {
+            mask = mask | (1u32 << i.to_u32())
+        }
+    }
+    mask
+}
+
+/// Load a built-in embedded preset (`"harbour"` or `"mountain"`) directly into state.
+pub fn AtmosphereState.apply_builtin_preset(mut s: AtmosphereState, name: str) fails { AtmosphereError } {
+    let raw = if name == "harbour" {
+        PRESET_HARBOUR
+    } else if name == "mountain" {
+        PRESET_MOUNTAIN
+    } else {
+        fail atmo_err("unknown atmosphere preset (expected harbour or mountain)")
+    }
+    let doc = parse_json_str(raw)?
+    let poses = PoseTable.new()
+    if jget(doc, "configure") is .Some(cfg) {
+        let ack = s.dispatch_command("configure", cfg, 0u32, poses)
+        if ack.is_err() { fail atmo_err("preset configure rejected") }
+    }
+    if jget(doc, "region") is .Some(reg) {
+        if arg_bool(reg, "active", true) {
+            let r = jclone(reg)
+            let mask = compute_mask(r, region_fields())
+            jset(mut r, "mask", ju32(mask))
+            let _ = s.dispatch_command("setRegion", r, 0u32, poses)
+            let rid = jget(reg, "id") ?? ju32(1u32)
+            if jget(doc, "precip") is .Some(precip) {
+                let p = jclone(precip)
+                jset(mut p, "id", jclone(rid))
+                let _ = s.dispatch_command("setPrecip", p, 0u32, poses)
+            }
+            if jget(doc, "flow") is .Some(fl) {
+                let f = jclone(fl)
+                jset(mut f, "id", jclone(rid))
+                let _ = s.dispatch_command("setFlow", f, 0u32, poses)
+            }
+        }
+    }
+    let cloud_keys: [str; 2] = ["cloud", "upper"]
+    for ci in 0u64..2u64 {
+        if jget(doc, cloud_keys[ci]) is .Some(cl) {
+            if arg_bool(cl, "active", true) {
+                let c = jclone(cl)
+                let mask = compute_mask(c, cloud_fields())
+                jset(mut c, "mask", ju32(mask))
+                let _ = s.dispatch_command("setCloud", c, 0u32, poses)
+            }
+        }
+    }
+    let surf_keys: [str; 3] = ["open", "shed", "covered"]
+    for si in 0u64..3u64 {
+        if jget(doc, surf_keys[si]) is .Some(sf) {
+            let sv = jclone(sf)
+            let mask = compute_mask(sv, surface_fields())
+            jset(mut sv, "mask", ju32(mask))
+            let _ = s.dispatch_command("setSurface", sv, 0u32, poses)
+        }
+    }
+}
+
+pub fn AtmosphereState.apply_config_and_entities(
+    mut s: AtmosphereState,
+    cfg: AtmosphereConfig,
+    project: AtmosphereProjectView,
+) fails { AtmosphereError } {
+    s.optics = cfg.optics
+    s.sky_clouds = cfg.sky_clouds
+    let ack = s.configure_raw(
+        cfg.seed, cfg.center, cfg.span, cfg.resolution, cfg.fade, cfg.lanes,
+        cfg.wind_axis, cfg.effects, cfg.flash_gain, cfg.layers,
+    )
+    if ack.is_err() { fail atmo_err("atmosphere.configure failed") }
+    s.active = cfg.active
+
+    if cfg.preset is .Some(pname) {
+        s.apply_builtin_preset(pname)?
+        s.active = cfg.active
+        s.p[3u64] = [cfg.effects.to_f32(), cfg.flash_gain, 0.0f32, cfg.layers.to_f32()]
+    }
+    if cfg.global is .Some(g) { s.apply_global_region(g) }
+    for i in 0u64..cfg.regions.len() { s.apply_region_config(cfg.regions[i])? }
+    for i in 0u64..cfg.clouds.len() { s.apply_cloud_config(cfg.clouds[i])? }
+    for i in 0u64..cfg.surfaces.len() { s.apply_surface_config(cfg.surfaces[i])? }
+    for i in 0u64..cfg.strikes.len() { s.apply_strike_config(cfg.strikes[i])? }
+
+    for i in 0u64..project.entities.len() {
+        let ent = project.entities[i]
+        let t0 = ent.translation
+        let t1 = ent.rotation
+        if ent.weather_region is .Some(comp) {
+            comp.validate()?
+            let center = v3_add(t0, if comp.orient { rotate_by(comp.offset, t1) } else { comp.offset })
+            let rcfg = RegionConfig {
+                id: comp.id, center, radii: comp.radii,
+                rotation: if comp.orient { t1 } else { ROT_IDENTITY },
+                shape: comp.shape, priority: comp.priority, fade: comp.fade,
+                density: comp.density, extinction: comp.extinction, wind: comp.wind,
+                coverage: comp.coverage, rain: comp.rain, snow: comp.snow, direct: comp.direct,
+                ambient: comp.ambient, hail: comp.hail, gust: comp.gust,
+                turbulence: comp.turbulence, scale: comp.scale, period: comp.period,
+                flow: comp.flow, precip: comp.precip,
+                attach: if comp.follow { .Some(ent.id.clone()) } else { .None },
+                attach_offset: comp.offset, attach_orient: comp.orient,
+            }
+            s.apply_region_config(rcfg)?
+        }
+        if ent.cloud_volume is .Some(comp) {
+            comp.validate()?
+            let ccfg = CloudConfig {
+                id: comp.id, center: v3_add(t0, comp.offset), extent: comp.extent,
+                shape: comp.shape, seed: comp.seed, coverage: comp.coverage,
+                density: comp.density, anvil: comp.anvil, erosion: comp.erosion,
+                softness: comp.softness, deformation: comp.deformation, drift: comp.drift,
+                shadow: comp.shadow, procedural: comp.procedural, layer: comp.layer,
+                attach: if comp.follow { .Some(ent.id.clone()) } else { .None },
+                attach_offset: comp.offset,
+            }
+            s.apply_cloud_config(ccfg)?
+        }
+        if ent.surface_receiver is .Some(comp) {
+            comp.validate()?
+            let center = v3_add(t0, if comp.orient { rotate_by(comp.offset, t1) } else { comp.offset })
+            let scfg = SurfaceConfig {
+                id: comp.id, center, radii: comp.radii,
+                rotation: if comp.orient { t1 } else { ROT_IDENTITY },
+                wetness: comp.wetness, standing: comp.standing, snow_cover: comp.snow_cover,
+                shelter: comp.shelter,
+                attach: if comp.follow { .Some(ent.id.clone()) } else { .None },
+                attach_offset: comp.offset, attach_orient: comp.orient,
+            }
+            s.apply_surface_config(scfg)?
+        }
+        if ent.lightning_anchor is .Some(comp) {
+            comp.validate()?
+            let ecfg = StrikeConfig {
+                id: comp.id, start_tick: comp.start_tick, point: v3_add(t0, comp.offset),
+                height: comp.height, intensity: comp.intensity, attack: comp.attack,
+                decay: comp.decay, seed: comp.seed, listener: [0.0f32, 0.0f32, 0.0f32],
+                speed: comp.speed, cue: comp.cue, light_lumens: comp.light_lumens,
+                light_radius: comp.light_radius,
+            }
+            s.apply_strike_config(ecfg)?
+        }
+    }
+}

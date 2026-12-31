@@ -1,0 +1,582 @@
+/// The shader, buffers and uploads that draw the live terrain.
+namespace pe_terrain
+
+// ============================================================================
+// WebGPU Compute Erosion & Terrain Mesh `RenderPlugin` (`pe-gpu-abi`)
+// ============================================================================
+
+// Real WGSL shaders are linked from `erosion_wgsl.blood` (`EROSION_SHADERS_WGSL` &
+// `TERRAIN_DRAW_SHADER_WGSL`) plus camera-projected `TERRAIN_LIVE_DRAW_WGSL` — zero stand-in shaders.
+
+/// Live camera-projected 4-layer height-blended triplanar PBR shader matching
+/// `TerrainDrawUniformGpu` (`@binding(0)`), `TerrainTriplanarParamsGpu` (`@binding(1)`),
+/// `TerrainCameraUniform` (`@binding(2)`: `clip` + `prev_clip`), per-chunk rebased anchors
+/// (`@binding(3)`), and 44-byte `VIZ3` `ModelVertex` attributes.
+pub const TERRAIN_LIVE_DRAW_WGSL: str = r#"struct TerrainDrawUniform {
+    chunk_origin: vec4f,
+    bounds_y: vec4f,
+    sun_dir_strength: vec4f,
+    camera_eye_time: vec4f,
+    origin_world: vec4f,
+    meta_flags: vec4u,
+}
+
+struct TerrainTriplanarParams {
+    slots: vec4u,
+    color0: vec4f,
+    color1: vec4f,
+    color2: vec4f,
+    color3: vec4f,
+    scales: vec4f,
+    roughness: vec4f,
+    metallic: vec4f,
+    contrast: vec4f,
+    has_tex: vec4f,
+}
+
+struct TerrainCameraUniform {
+    clip: mat4x4f,
+    prev_clip: mat4x4f,
+}
+
+@group(0) @binding(0) var<uniform> draw_u: TerrainDrawUniform;
+@group(0) @binding(1) var<uniform> params: TerrainTriplanarParams;
+@group(0) @binding(2) var<uniform> cam_u: TerrainCameraUniform;
+@group(0) @binding(3) var<storage, read> chunk_anchors: array<vec4f>;
+
+struct VsIn {
+    @location(0) pos: vec3f,
+    @location(1) normal_packed: u32,
+    @location(2) color_packed: u32,
+    @location(3) uv: vec2f,
+}
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4f,
+    @location(0) world_pos: vec3f,
+    @location(1) geo_normal: vec3f,
+    @location(2) splat_rgb: vec3f,
+    @location(3) uv: vec2f,
+}
+
+fn unpack_snorm8x4(p: u32) -> vec4f {
+    let sx = f32(i32(p << 24u) >> 24) / 127.0;
+    let sy = f32(i32((p >> 8u) << 24u) >> 24) / 127.0;
+    let sz = f32(i32((p >> 16u) << 24u) >> 24) / 127.0;
+    let sw = f32(i32(p) >> 24) / 127.0;
+    return clamp(vec4f(sx, sy, sz, sw), vec4f(-1.0), vec4f(1.0));
+}
+
+fn unpack_splat_gamma2(p: u32) -> vec3f {
+    let r = f32(p & 255u) / 255.0;
+    let g = f32((p >> 8u) & 255u) / 255.0;
+    let b = f32((p >> 16u) & 255u) / 255.0;
+    return vec3f(r * r, g * g, b * b);
+}
+
+fn terrain_hash3(p: vec3f) -> f32 {
+    var p3 = fract(p * 0.1031);
+    p3 += dot(p3, p3.zyx + 31.32);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn terrain_noise3(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n000 = terrain_hash3(i + vec3f(0.0, 0.0, 0.0));
+    let n100 = terrain_hash3(i + vec3f(1.0, 0.0, 0.0));
+    let n010 = terrain_hash3(i + vec3f(0.0, 1.0, 0.0));
+    let n110 = terrain_hash3(i + vec3f(1.0, 1.0, 0.0));
+    let n001 = terrain_hash3(i + vec3f(0.0, 0.0, 1.0));
+    let n101 = terrain_hash3(i + vec3f(1.0, 0.0, 1.0));
+    let n011 = terrain_hash3(i + vec3f(0.0, 1.0, 1.0));
+    let n111 = terrain_hash3(i + vec3f(1.0, 1.0, 1.0));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+fn terrain_fbm3(p: vec3f) -> f32 {
+    var q = p;
+    var amp = 0.5;
+    var sum = 0.0;
+    var norm = 0.0;
+    for (var i = 0u; i < 3u; i += 1u) {
+        sum += amp * terrain_noise3(q);
+        norm += amp;
+        q = q * 2.03 + vec3f(13.7, 29.3, 47.1);
+        amp *= 0.5;
+    }
+    return sum / max(norm, 1e-6);
+}
+
+@vertex
+fn vs_main(v: VsIn, @builtin(instance_index) chunk_id: u32) -> VsOut {
+    let anchor = chunk_anchors[chunk_id].xyz;
+    let local_p = v.pos + anchor;
+    let world_p = local_p + draw_u.origin_world.xyz;
+    let n4 = unpack_snorm8x4(v.normal_packed);
+    let n_len2 = dot(n4.xyz, n4.xyz);
+    let gn = select(vec3f(0.0, 1.0, 0.0), normalize(n4.xyz), n_len2 > 1e-8);
+    var out: VsOut;
+    if (draw_u.meta_flags.w & 2u) != 0u {
+        out.clip_pos = cam_u.clip * vec4f(local_p, 1.0);
+    } else {
+        let rel = local_p - draw_u.camera_eye_time.xyz;
+        let clip_z = clamp(1.0 / max(length(rel), 0.1), 0.0, 1.0);
+        out.clip_pos = vec4f(rel.x * 0.01, rel.y * 0.01, clip_z, 1.0);
+    }
+    out.world_pos = world_p;
+    out.geo_normal = gn;
+    out.splat_rgb = unpack_splat_gamma2(v.color_packed);
+    out.uv = v.uv;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4f {
+    let gn_len2 = dot(in.geo_normal, in.geo_normal);
+    let gn = select(vec3f(0.0, 1.0, 0.0), normalize(in.geo_normal), gn_len2 > 1e-12);
+
+    let raw_rgb = max(in.splat_rgb, vec3f(0.0));
+    let raw_w3 = max(0.0, 1.0 - (raw_rgb.x + raw_rgb.y + raw_rgb.z));
+    let raw_vc = vec4f(raw_rgb, raw_w3);
+    let raw_sum = raw_vc.x + raw_vc.y + raw_vc.z + raw_vc.w;
+    let raw_w = select(vec4f(1.0, 0.0, 0.0, 0.0), raw_vc / raw_sum, raw_sum > 1e-5);
+    let masked_w = vec4f(
+        select(0.0, raw_w.x, raw_w.x > 0.003),
+        select(0.0, raw_w.y, raw_w.y > 0.003),
+        select(0.0, raw_w.z, raw_w.z > 0.003),
+        select(0.0, raw_w.w, raw_w.w > 0.003),
+    );
+    let masked_sum = masked_w.x + masked_w.y + masked_w.z + masked_w.w;
+    let w_lin = select(vec4f(1.0, 0.0, 0.0, 0.0), masked_w / masked_sum, masked_sum > 1e-5);
+
+    let macro_h = terrain_fbm3(in.world_pos * 0.18);
+    let m0 = terrain_fbm3(in.world_pos * max(params.scales.x, 0.05) * 2.2 + vec3f(3.1, 7.3, 1.9));
+    let m1 = terrain_fbm3(in.world_pos * max(params.scales.y, 0.05) * 2.2 + vec3f(17.7, 5.1, 13.3));
+    let m2 = terrain_fbm3(in.world_pos * max(params.scales.z, 0.05) * 2.2 + vec3f(29.3, 19.7, 41.1));
+    let m3 = terrain_fbm3(in.world_pos * max(params.scales.w, 0.05) * 2.2 + vec3f(53.9, 11.3, 23.7));
+    let heights = vec4f(0.58 * m0 + 0.42 * macro_h, 0.58 * m1 + 0.42 * macro_h, 0.58 * m2 + 0.42 * macro_h, 0.58 * m3 + 0.42 * macro_h);
+
+    let b0 = clamp(params.color0.rgb * (0.80 + 0.40 * heights.x), vec3f(0.0), vec3f(1.0));
+    let b1 = clamp(params.color1.rgb * (0.80 + 0.40 * heights.y), vec3f(0.0), vec3f(1.0));
+    let b2 = clamp(params.color2.rgb * (0.80 + 0.40 * heights.z), vec3f(0.0), vec3f(1.0));
+    let b3 = clamp(params.color3.rgb * (0.80 + 0.40 * heights.w), vec3f(0.0), vec3f(1.0));
+
+    let c = clamp(params.contrast, vec4f(0.0), vec4f(1.0));
+    let avg_c = clamp(dot(w_lin, c), 0.0, 1.0);
+    let depth = mix(0.45, 0.05, avg_c);
+    let h_gain = smoothstep(vec4f(0.0), vec4f(0.15), w_lin) * (0.20 + 0.55 * c);
+    let scores = w_lin + heights * h_gain;
+    let s0 = select(-1.0, scores.x, w_lin.x > 0.003);
+    let s1 = select(-1.0, scores.y, w_lin.y > 0.003);
+    let s2 = select(-1.0, scores.z, w_lin.z > 0.003);
+    let s3 = select(-1.0, scores.w, w_lin.w > 0.003);
+    let max_s = max(max(s0, s1), max(s2, s3));
+    let cutoff = max_s - depth;
+    let hw = vec4f(
+        select(0.0, max(s0 - cutoff, 0.0), w_lin.x > 0.003),
+        select(0.0, max(s1 - cutoff, 0.0), w_lin.y > 0.003),
+        select(0.0, max(s2 - cutoff, 0.0), w_lin.z > 0.003),
+        select(0.0, max(s3 - cutoff, 0.0), w_lin.w > 0.003),
+    );
+    let hw_sum = hw.x + hw.y + hw.z + hw.w;
+    let bw = mix(w_lin, select(w_lin, hw / hw_sum, hw_sum > 1e-5), clamp(avg_c * 4.0, 0.0, 1.0));
+
+    let albedo = clamp(b0 * bw.x + b1 * bw.y + b2 * bw.z + b3 * bw.w, vec3f(0.0), vec3f(1.0));
+    let ao = clamp(dot(vec4f(0.82) + vec4f(0.18) * heights, bw), 0.2, 1.0);
+    let sun_dir = normalize(select(vec3f(0.3, 0.85, 0.4), draw_u.sun_dir_strength.xyz, dot(draw_u.sun_dir_strength.xyz, draw_u.sun_dir_strength.xyz) > 1e-6));
+    let ndotl = max(dot(gn, sun_dir), 0.0);
+    let lit = albedo * (0.25 * ao + 0.75 * ndotl * max(draw_u.sun_dir_strength.w, 0.25));
+    return vec4f(lit, 1.0);
+}"#
+
+priv fn bgl_entry(binding: u32, vis: u32, kind: u32, aux: u32) -> pe_gpu_abi.BindGroupLayoutEntry {
+    pe_gpu_abi.BindGroupLayoutEntry { binding, visibility: vis, kind, aux }
+}
+
+priv fn bg_buf_sized(binding: u32, buf: pe_gpu_abi.Buffer, size: u32) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_BUFFER, res_id: buf.id, offset: 0u32, size }
+}
+
+priv fn mk_buf(mut d: pe_gpu_abi.GpuDevice, label: str, size: u64, usage: u32) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    d.create_buffer(label, gpu.BufferDesc {
+        size: if size > 16u64 { size } else { 16u64 }
+        usage: gpu.BufferUsage.from_bits(usage)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn pack_mat4_le(mut out: Vec<u8>, m: pe_math.Mat4) {
+    let cols: [pe_math.Vec4; 4] = [m.x_axis, m.y_axis, m.z_axis, m.w_axis]
+    for i in 0u64..4u64 {
+        art.push_f32_le(mut out, cols[i].x)
+        art.push_f32_le(mut out, cols[i].y)
+        art.push_f32_le(mut out, cols[i].z)
+        art.push_f32_le(mut out, cols[i].w)
+    }
+}
+
+priv fn pack_camera_uniform_le(clip: pe_math.Mat4, prev_clip: pe_math.Mat4) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(128u64)
+    pack_mat4_le(mut out, clip)
+    pack_mat4_le(mut out, prev_clip)
+    out
+}
+
+/// Lazily allocated GPU compute erosion buffers & 6 pipelines matching `shaders.wgsl` bindings 0..=10.
+pub struct ErosionGpuResources {
+    pub cols: u32
+    pub rows: u32
+    pub cell_count: u64
+    pub uniform_buf: pe_gpu_abi.Buffer      // @binding(0) ErosionUniformsGpu (96B)
+    pub height_buf: pe_gpu_abi.Buffer       // @binding(1) array<f32>
+    pub water_buf: pe_gpu_abi.Buffer        // @binding(2) array<f32>
+    pub sediment_buf: pe_gpu_abi.Buffer     // @binding(3) array<f32>
+    pub sediment_next_buf: pe_gpu_abi.Buffer // @binding(4) array<f32>
+    pub flux_buf: pe_gpu_abi.Buffer         // @binding(5) array<vec4<f32>>
+    pub vel_buf: pe_gpu_abi.Buffer          // @binding(6) array<vec2<f32>>
+    pub bedrock_buf: pe_gpu_abi.Buffer      // @binding(7) array<f32> (read)
+    pub region_mask_buf: pe_gpu_abi.Buffer  // @binding(8) array<f32> (read)
+    pub accum_buf: pe_gpu_abi.Buffer        // @binding(9) array<vec4<f32>>
+    pub delta_h_buf: pe_gpu_abi.Buffer      // @binding(10) array<f32>
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub shader: pe_gpu_abi.ShaderModule
+    pub bind_group: pe_gpu_abi.BindGroup
+    pub pipe_rain_and_flux: pe_gpu_abi.ComputePipeline
+    pub pipe_water_and_velocity: pe_gpu_abi.ComputePipeline
+    pub pipe_erode_and_deposit: pe_gpu_abi.ComputePipeline
+    pub pipe_advect_and_evaporate: pe_gpu_abi.ComputePipeline
+    pub pipe_thermal_step: pe_gpu_abi.ComputePipeline
+    pub pipe_thermal_apply: pe_gpu_abi.ComputePipeline
+    pub pending_iterations: u32
+    pub current_flags: u32
+    pub readback_id: u32
+}
+
+/// Retires every GPU buffer, bind group, layout, shader module, and compute pipeline owned by `ErosionGpuResources`.
+pub fn ErosionGpuResources.retire_all(er: ErosionGpuResources, mut d: pe_gpu_abi.GpuDevice) {
+    for id in [
+        er.bind_group.lease,
+        er.pipe_rain_and_flux.lease,
+        er.pipe_water_and_velocity.lease,
+        er.pipe_erode_and_deposit.lease,
+        er.pipe_advect_and_evaporate.lease,
+        er.pipe_thermal_step.lease,
+        er.pipe_thermal_apply.lease,
+        er.shader.lease,
+        er.pipe_layout.lease,
+        er.bgl.lease,
+        er.uniform_buf.lease,
+        er.height_buf.lease,
+        er.water_buf.lease,
+        er.sediment_buf.lease,
+        er.sediment_next_buf.lease,
+        er.flux_buf.lease,
+        er.vel_buf.lease,
+        er.bedrock_buf.lease,
+        er.region_mask_buf.lease,
+        er.accum_buf.lease,
+        er.delta_h_buf.lease,
+    ] {
+        let _ = d.retire_resource(id)
+    }
+}
+
+pub struct ChunkGpuBuffers {
+    pub coord: PartitionCoord
+    pub anchor: [f32; 3]
+    pub vb: pe_gpu_abi.Buffer
+    pub ib: pe_gpu_abi.Buffer
+    pub vb_bytes: u32
+    pub ib_bytes: u32
+    pub vb_capacity: u32
+    pub ib_capacity: u32
+    pub index_count: u32
+    pub revision: u64
+}
+
+/// GPU instance state owned by `TerrainRenderPlugin` (lazily allocated; zero VRAM when dormant).
+pub struct TerrainRenderInst {
+    pub active: bool
+    pub erosion: Option<ErosionGpuResources>
+    pub draw_pipe: Option<pe_gpu_abi.RenderPipeline>
+    pub draw_pl: Option<pe_gpu_abi.PipelineLayout>
+    pub draw_shader: Option<pe_gpu_abi.ShaderModule>
+    pub draw_bgl: Option<pe_gpu_abi.BindGroupLayout>
+    pub draw_bg: Option<pe_gpu_abi.BindGroup>
+    pub draw_uniform_buf: Option<pe_gpu_abi.Buffer>
+    pub material_params_buf: Option<pe_gpu_abi.Buffer>
+    pub camera_uniform_buf: Option<pe_gpu_abi.Buffer>
+    pub chunk_anchors_buf: Option<pe_gpu_abi.Buffer>
+    pub chunk_anchors_cap: u32
+    pub heightfield_buf: Option<pe_gpu_abi.Buffer>
+    pub heightfield_cap: u32
+    pub heightfield_uploads: u32
+    pub chunk_bufs: Vec<ChunkGpuBuffers>
+    pub uploaded_digest: str
+    pub uploaded_patch_revision: u64
+    pub incremental_chunk_uploads: u32
+    pub last_synced_patches: u32
+    pub total_erosion_dispatches: u32
+    pub total_chunk_draws: u32
+}
+
+/// Retires every GPU buffer, pipeline, shader, layout, and bind group owned by `TerrainRenderInst` (0 leaks).
+pub fn TerrainRenderInst.retire_all(mut inst: TerrainRenderInst, mut d: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut inst.erosion, Option<ErosionGpuResources>.None) is .Some(er) {
+        er.retire_all(mut d)
+    }
+    if std.mem.replace(mut inst.draw_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+        let _ = d.retire_resource(bg.lease)
+    }
+    if std.mem.replace(mut inst.draw_pipe, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(pipe) {
+        let _ = d.retire_resource(pipe.lease)
+    }
+    if std.mem.replace(mut inst.draw_shader, Option<pe_gpu_abi.ShaderModule>.None) is .Some(sh) {
+        let _ = d.retire_resource(sh.lease)
+    }
+    if std.mem.replace(mut inst.draw_pl, Option<pe_gpu_abi.PipelineLayout>.None) is .Some(pl) {
+        let _ = d.retire_resource(pl.lease)
+    }
+    if std.mem.replace(mut inst.draw_bgl, Option<pe_gpu_abi.BindGroupLayout>.None) is .Some(bgl) {
+        let _ = d.retire_resource(bgl.lease)
+    }
+    if std.mem.replace(mut inst.draw_uniform_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    if std.mem.replace(mut inst.material_params_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    if std.mem.replace(mut inst.camera_uniform_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    if std.mem.replace(mut inst.chunk_anchors_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    if std.mem.replace(mut inst.heightfield_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    let old_chunks = std.mem.replace(mut inst.chunk_bufs, Vec.new<ChunkGpuBuffers>())
+    for ch in move old_chunks {
+        let _ = d.retire_resource(ch.vb.lease)
+        let _ = d.retire_resource(ch.ib.lease)
+    }
+    inst.chunk_anchors_cap = 0u32
+    inst.heightfield_cap = 0u32
+    inst.active = false
+    inst.uploaded_digest = ""
+    inst.uploaded_patch_revision = 0u64
+}
+
+priv fn allocate_erosion_gpu(
+    mut d: pe_gpu_abi.GpuDevice,
+    cols: u32,
+    rows: u32,
+) -> ErosionGpuResources fails { pe_plugin.PluginError } {
+    let cell_count = art.max_u64(cols.to_u64() * rows.to_u64(), 1u64)
+    let f32_bytes = cell_count * 4u64
+    let vec2_bytes = cell_count * std.GpuLayout.gpu_size<ErosionVelGpu>()
+    let vec4_bytes = cell_count * std.GpuLayout.gpu_size<ErosionFluxGpu>()
+    let u_size = std.GpuLayout.gpu_size<ErosionUniformsGpu>()
+
+    let rw_usage = gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC
+    let ro_usage = gpu.BUF_STORAGE | gpu.BUF_COPY_DST
+
+    let uniform_buf = mk_buf(mut d, "terrain.erosion.uniforms", u_size, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let height_buf = mk_buf(mut d, "terrain.erosion.height", f32_bytes, rw_usage)?
+    let water_buf = mk_buf(mut d, "terrain.erosion.water", f32_bytes, rw_usage)?
+    let sediment_buf = mk_buf(mut d, "terrain.erosion.sediment", f32_bytes, rw_usage)?
+    let sediment_next_buf = mk_buf(mut d, "terrain.erosion.sediment_next", f32_bytes, rw_usage)?
+    let flux_buf = mk_buf(mut d, "terrain.erosion.flux", vec4_bytes, rw_usage)?
+    let vel_buf = mk_buf(mut d, "terrain.erosion.vel", vec2_bytes, rw_usage)?
+    let bedrock_buf = mk_buf(mut d, "terrain.erosion.bedrock", f32_bytes, ro_usage)?
+    let region_mask_buf = mk_buf(mut d, "terrain.erosion.region_mask", f32_bytes, ro_usage)?
+    let accum_buf = mk_buf(mut d, "terrain.erosion.accum", vec4_bytes, rw_usage)?
+    let delta_h_buf = mk_buf(mut d, "terrain.erosion.delta_h", f32_bytes, rw_usage)?
+
+    let vis = pe_gpu_abi.STAGE_COMPUTE
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 11] = [
+        bgl_entry(0u32, vis, 1u32, 0u32),  // uniform ErosionUniforms
+        bgl_entry(1u32, vis, 2u32, 1u32),  // storage rw height
+        bgl_entry(2u32, vis, 2u32, 1u32),  // storage rw water
+        bgl_entry(3u32, vis, 2u32, 1u32),  // storage rw sediment
+        bgl_entry(4u32, vis, 2u32, 1u32),  // storage rw sediment_next
+        bgl_entry(5u32, vis, 2u32, 1u32),  // storage rw flux
+        bgl_entry(6u32, vis, 2u32, 1u32),  // storage rw vel
+        bgl_entry(7u32, vis, 2u32, 0u32),  // storage ro bedrock
+        bgl_entry(8u32, vis, 2u32, 0u32),  // storage ro region_mask
+        bgl_entry(9u32, vis, 2u32, 1u32),  // storage rw accum
+        bgl_entry(10u32, vis, 2u32, 1u32), // storage rw delta_h
+    ]
+    let bgl = d.create_bind_group_layout(bgl_entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let pipe_layout = d.create_pipeline_layout([bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let shader = d.create_shader_module("terrain.erosion.shaders", EROSION_SHADERS_WGSL) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 11] = [
+        bg_buf_sized(0u32, uniform_buf, u_size.to_u32()),
+        bg_buf_sized(1u32, height_buf, 0u32),
+        bg_buf_sized(2u32, water_buf, 0u32),
+        bg_buf_sized(3u32, sediment_buf, 0u32),
+        bg_buf_sized(4u32, sediment_next_buf, 0u32),
+        bg_buf_sized(5u32, flux_buf, 0u32),
+        bg_buf_sized(6u32, vel_buf, 0u32),
+        bg_buf_sized(7u32, bedrock_buf, 0u32),
+        bg_buf_sized(8u32, region_mask_buf, 0u32),
+        bg_buf_sized(9u32, accum_buf, 0u32),
+        bg_buf_sized(10u32, delta_h_buf, 0u32),
+    ]
+    let bind_group = d.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let p0 = d.create_compute_pipeline(pipe_layout.id, shader, "rain_and_flux", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let p1 = d.create_compute_pipeline(pipe_layout.id, shader, "water_and_velocity", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let p2 = d.create_compute_pipeline(pipe_layout.id, shader, "erode_and_deposit", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let p3 = d.create_compute_pipeline(pipe_layout.id, shader, "advect_and_evaporate", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let p4 = d.create_compute_pipeline(pipe_layout.id, shader, "thermal_step", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let p5 = d.create_compute_pipeline(pipe_layout.id, shader, "thermal_apply", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    ErosionGpuResources {
+        cols
+        rows
+        cell_count
+        uniform_buf
+        height_buf
+        water_buf
+        sediment_buf
+        sediment_next_buf
+        flux_buf
+        vel_buf
+        bedrock_buf
+        region_mask_buf
+        accum_buf
+        delta_h_buf
+        bgl
+        pipe_layout
+        shader
+        bind_group
+        pipe_rain_and_flux: p0
+        pipe_water_and_velocity: p1
+        pipe_erode_and_deposit: p2
+        pipe_advect_and_evaporate: p3
+        pipe_thermal_step: p4
+        pipe_thermal_apply: p5
+        pending_iterations: 0u32
+        current_flags: 0u32
+        readback_id: 0u32
+    }
+}
+
+priv fn pack_f32_slice_le(xs: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 4u64)
+    for i in 0u64..xs.len() { art.push_f32_le(mut out, xs[i]) }
+    out
+}
+
+priv fn pack_u32_slice_le(xs: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 4u64)
+    for i in 0u64..xs.len() { art.push_u32_le(mut out, xs[i]) }
+    out
+}
+
+priv fn pack_model_verts_le(vs: [art.ModelVertex]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(vs.len() * VIZ3_VERTEX_BYTES)
+    for i in 0u64..vs.len() { art.push_model_vertex_le(mut out, vs[i]) }
+    out
+}
+
+/// Build `TerrainTriplanarParamsGpu` (160B `std140`) from the spec's top 4 materials.
+pub fn build_triplanar_params_gpu(spec: TerrainSpec, slots: [u64; 4]) -> TerrainTriplanarParamsGpu {
+    let colors: [[f32; 4]; 4] = [[0.35f32, 0.45f32, 0.25f32, 1.0f32]; 4]
+    let scales: [f32; 4] = [0.25f32; 4]
+    let roughs: [f32; 4] = [0.88f32; 4]
+    let metals: [f32; 4] = [0.0f32; 4]
+    let contrasts: [f32; 4] = [0.55f32; 4]
+    let has_tex: [f32; 4] = [0.0f32; 4]
+
+    for i in 0u64..4u64 {
+        let idx = if slots[i] < spec.materials.len() { slots[i] } else { 0u64 }
+        if idx < spec.materials.len() {
+            let mat = spec.materials[idx]
+            let rgb: [f32; 3] = try { parse_hex_color(mat.color)? } catch { TerrainError { .. } => [0.35f32, 0.45f32, 0.25f32] }
+            colors[i] = [rgb[0u64], rgb[1u64], rgb[2u64], 1.0f32]
+            scales[i] = pe_math.f32_clamp(1.0f32 / pe_math.f32_clamp(mat.triplanar_meters, 0.1f32, 1000.0f32), 0.001f32, 16.0f32)
+            roughs[i] = pe_math.f32_clamp(mat.roughness, 0.0f32, 1.0f32)
+            metals[i] = pe_math.f32_clamp(mat.metallic, 0.0f32, 1.0f32)
+            contrasts[i] = pe_math.f32_clamp(mat.height_contrast, 0.0f32, 1.0f32)
+            has_tex[i] = if mat.surface is .Some(_) { 1.0f32 } else { 0.0f32 }
+        }
+    }
+
+    TerrainTriplanarParamsGpu {
+        slots: std.simd.u32x4.from_array([slots[0u64].to_u32(), slots[1u64].to_u32(), slots[2u64].to_u32(), slots[3u64].to_u32()])
+        color0: std.simd.f32x4.from_array(colors[0u64])
+        color1: std.simd.f32x4.from_array(colors[1u64])
+        color2: std.simd.f32x4.from_array(colors[2u64])
+        color3: std.simd.f32x4.from_array(colors[3u64])
+        scales: std.simd.f32x4.from_array(scales)
+        roughness: std.simd.f32x4.from_array(roughs)
+        metallic: std.simd.f32x4.from_array(metals)
+        contrast: std.simd.f32x4.from_array(contrasts)
+        has_tex: std.simd.f32x4.from_array(has_tex)
+    }
+}
+
+fn TerrainRenderInst.upload_heightfield_gpu(
+    mut inst: TerrainRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    heights: [f32],
+) fails { pe_plugin.PluginError } {
+    if heights.is_empty() { return }
+    let need_bytes = heights.len() * 4u64
+    let need_u32 = need_bytes.to_u32()
+    if inst.heightfield_buf is .None || need_u32 > inst.heightfield_cap {
+        if std.mem.replace(mut inst.heightfield_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(old_hf) {
+            let _ = device.retire_resource(old_hf.lease)
+        }
+        let cap = art.max_u64(need_bytes, 16u64)
+        let hb = mk_buf(mut device, "terrain.live.heightfield", cap, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+        inst.heightfield_buf = .Some(hb)
+        inst.heightfield_cap = cap.to_u32()
+    }
+    if inst.heightfield_buf is .Some(hb) {
+        let bytes = pack_f32_slice_le(heights)
+        device.queue_write_buffer(hb, 0u32, bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        inst.heightfield_uploads += 1u32
+    }
+}
+
+fn TerrainRenderInst.ensure_chunk_anchors_buf(
+    mut inst: TerrainRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    chunk_count: u64,
+) fails { pe_plugin.PluginError } {
+    let want_n = art.max_u64(chunk_count, 1u64).to_u32()
+    if inst.chunk_anchors_buf is .Some(_) && want_n <= inst.chunk_anchors_cap {
+        return
+    }
+    if std.mem.replace(mut inst.chunk_anchors_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(old_ab) {
+        let _ = device.retire_resource(old_ab.lease)
+    }
+    let cap_n = art.max_u64(want_n.to_u64(), 4u64)
+    let ab = mk_buf(mut device, "terrain.chunk.anchors", cap_n * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    inst.chunk_anchors_buf = .Some(ab)
+    inst.chunk_anchors_cap = cap_n.to_u32()
+    // Rebind draw bind group so `@binding(3)` points to the resized chunk anchors buffer.
+    if inst.draw_bgl is .Some(bgl) && inst.draw_uniform_buf is .Some(du) && inst.material_params_buf is .Some(mp) && inst.camera_uniform_buf is .Some(cu) {
+        if std.mem.replace(mut inst.draw_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
+            let _ = device.retire_resource(old_bg.lease)
+        }
+        let u_draw_size = std.GpuLayout.gpu_size<TerrainDrawUniformGpu>().to_u32()
+        let u_mat_size = std.GpuLayout.gpu_size<TerrainTriplanarParamsGpu>().to_u32()
+        let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+            bg_buf_sized(0u32, du, u_draw_size),
+            bg_buf_sized(1u32, mp, u_mat_size),
+            bg_buf_sized(2u32, cu, 128u32),
+            bg_buf_sized(3u32, ab, 0u32),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        inst.draw_bg = .Some(bg)
+    }
+}

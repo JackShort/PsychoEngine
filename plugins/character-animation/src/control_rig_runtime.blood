@@ -1,0 +1,493 @@
+/// Runs motion warps, pose warps and control rigs of all actors in one step.
+namespace pe_animation
+
+// ============================================================================
+// Unified CoW-Mounted Wave W14-1 Runtime (`W14AnimationRuntime`)
+// Strictly 0 bytes, 0 heap allocs & O(1) CPU when `AnimationState.w14 is .None`!
+// ============================================================================
+
+pub struct W14AnimationRuntime {
+    pub tick: u32
+    pub motion_warps: pe_codec.SortedMap<MotionWarpTrack>
+    pub pose_warps: pe_codec.SortedMap<PoseWarpActorState>
+    pub control_rigs: pe_codec.SortedMap<ActorControlRigState>
+}
+
+pub fn W14AnimationRuntime.new() -> W14AnimationRuntime {
+    W14AnimationRuntime {
+        tick: 0u32
+        motion_warps: pe_codec.SortedMap.new<MotionWarpTrack>()
+        pose_warps: pe_codec.SortedMap.new<PoseWarpActorState>()
+        control_rigs: pe_codec.SortedMap.new<ActorControlRigState>()
+    }
+}
+
+@deterministic
+pub fn W14AnimationRuntime.is_empty(rt: view W14AnimationRuntime) -> bool {
+    rt.motion_warps.is_empty() && rt.pose_warps.is_empty() && rt.control_rigs.is_empty()
+}
+
+/// Read-only CoW guard returning `true` iff at least one mounted W14 entry is enabled and runnable.
+@deterministic
+pub fn W14AnimationRuntime.has_enabled_work(rt: view W14AnimationRuntime) -> bool {
+    for i in 0u64..rt.motion_warps.len() {
+        if rt.motion_warps.val_at_view(i) is .Some(tr) {
+            if tr.enabled && (tr.curve.is_some() || tr.has_fixed_window_target()) {
+                return true
+            }
+        }
+    }
+    for i in 0u64..rt.pose_warps.len() {
+        if rt.pose_warps.val_at_view(i) is .Some(pw) && pw.enabled {
+            return true
+        }
+    }
+    for i in 0u64..rt.control_rigs.len() {
+        if rt.control_rigs.val_at_view(i) is .Some(cr) && cr.enabled {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic floating-origin `shift_frame(delta)` across all world-space W14 coordinates.
+@deterministic
+pub fn W14AnimationRuntime.shift_frame(mut rt: W14AnimationRuntime, delta: [f32; 3]) {
+    for i in 0u64..rt.motion_warps.len() {
+        rt.motion_warps.with_val_mut(i, |mut tr: MotionWarpTrack| {
+            tr.shift_frame(delta)
+        })
+    }
+}
+
+/// Extracts a live animated component-space `RigPose` for `aid` when the actor has an active
+/// `PostureComponent` in `postures` or a freshly published tick pose in `pose_cache`.
+/// Returns `.None` when no live animated pose exists so callers cleanly fall back to `base_pose`.
+@deterministic
+priv fn extract_live_rig_pose(
+    aid: str,
+    h: view RigHierarchy,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    extract_root: ActorPose,
+    tick: u32,
+    fallback_rot_source: view RigPose,
+) -> Option<RigPose> {
+    let n = h.parents.len()
+    if n == 0u64 { return .None }
+
+    // Priority 1: Live `PostureComponent` (directly in component space -> zero matrix conversion loss)
+    if postures.get_view(aid) is .Some(posture) {
+        if posture.achieved.len() >= n {
+            let gpos = Vec.with_capacity<[f32; 3]>(n)
+            let grot = Vec.with_capacity<[f32; 4]>(n)
+            for j in 0u64..n {
+                gpos.push(xyz(posture.achieved[j]))
+                let r = if j < posture.orientation.len() {
+                    qnorm(posture.orientation[j])
+                } else if j < fallback_rot_source.global_rot.len() {
+                    qnorm(fallback_rot_source.global_rot[j])
+                } else {
+                    IDENTITY
+                }
+                grot.push(r)
+            }
+            return .Some(RigPose.from_global_transforms(h.parents.view_of(), gpos.view_of(), grot.view_of()))
+        }
+        if posture.base.len() >= n {
+            let gpos = Vec.with_capacity<[f32; 3]>(n)
+            let grot = Vec.with_capacity<[f32; 4]>(n)
+            for j in 0u64..n {
+                gpos.push(xyz(posture.base[j]))
+                let r = if j < posture.basis.len() {
+                    qnorm(posture.basis[j])
+                } else if j < fallback_rot_source.global_rot.len() {
+                    qnorm(fallback_rot_source.global_rot[j])
+                } else {
+                    IDENTITY
+                }
+                grot.push(r)
+            }
+            return .Some(RigPose.from_global_transforms(h.parents.view_of(), gpos.view_of(), grot.view_of()))
+        }
+    }
+
+    // Priority 2: Upstream live animated `pose_cache` published on THIS `tick` (e.g. retargeter or clip evaluator)
+    if pose_cache.get_view(aid) is .Some(cache) {
+        if cache.tick == tick && cache.current.len() >= n {
+            let inv_root_q = qinv(extract_root.rotation.to_array())
+            let gpos = Vec.with_capacity<[f32; 3]>(n)
+            let grot = Vec.with_capacity<[f32; 4]>(n)
+            for j in 0u64..n {
+                let m = cache.current[j]
+                let wp: [f32; 3] = [m.w_axis.x, m.w_axis.y, m.w_axis.z]
+                let wr = quat_from_mat4(m)
+                gpos.push(extract_root.local_point(wp))
+                grot.push(qnorm(qmul(inv_root_q, wr)))
+            }
+            return .Some(RigPose.from_global_transforms(h.parents.view_of(), gpos.view_of(), grot.view_of()))
+        }
+    }
+
+    .None
+}
+
+/// Re-roots world-space joint matrices from `old_root` onto `new_root` (MotionWarp root writeback).
+@deterministic
+priv fn reroot_joint_matrices(
+    old_mats: [pe_math.Mat4],
+    old_root: ActorPose,
+    new_root: ActorPose,
+) -> Vec<pe_math.Mat4> {
+    let inv_old_q = qinv(old_root.rotation.to_array())
+    let out = Vec.with_capacity<pe_math.Mat4>(old_mats.len())
+    for j in 0u64..old_mats.len() {
+        let m = old_mats[j]
+        let wp: [f32; 3] = [m.w_axis.x, m.w_axis.y, m.w_axis.z]
+        let wr = quat_from_mat4(m)
+        let cp = old_root.local_point(wp)
+        let cr = qnorm(qmul(inv_old_q, wr))
+        out.push(new_root.joint_world_matrix(cp, cr))
+    }
+    out
+}
+
+/// Deterministic per-tick chained step for opted-in W14 actors ONLY (O(N_opted), never touches unopted actors!):
+/// 1. `MotionWarpTrack`: computes warped root delta & writes back root transform into `warped_roots` & `pose_cache`.
+/// 2. `PoseWarp`: extracts live animated pose (`postures` / fresh `pose_cache`, fallback `base_pose`),
+///    warps using `warped_root`, and publishes `pose_cache` if no downstream `ControlRig` overrides it.
+/// 3. `ControlRig` / PBIK: chains directly from `PoseWarp.solved_pose` (or live animated pose, fallback `base_pose`),
+///    evaluates graph + PBIK + SpringBone, and writes final world joint matrices at `warped_root` into `pose_cache`.
+@deterministic
+pub fn W14AnimationRuntime.step_chained_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut rt: W14AnimationRuntime,
+    tick: u32,
+    dt: f32,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    physics: P,
+    terrain: T,
+    poses: S,
+    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
+) {
+    rt.tick = tick
+
+    let pre_warp_roots = pe_codec.SortedMap.new<ActorPose>()
+    let warped_roots = pe_codec.SortedMap.new<ActorPose>()
+
+    // 1. Motion Warping tracks -> root-motion writeback into `warped_roots` & `pose_cache`
+    let nmw = rt.motion_warps.len()
+    for i in 0u64..nmw {
+        let .Some(aid_v) = rt.motion_warps.key_at(i) else { continue }
+        let aid = aid_v.to_owned()
+        let stepped = rt.motion_warps.with_val_mut(i, |mut tr: MotionWarpTrack| -> bool {
+            if tr.enabled && (tr.curve.is_some() || tr.has_fixed_window_target()) {
+                let _ = tr.step_curve_api<T, P, S>(tick, dt, physics, poses)
+                return true
+            }
+            false
+        })
+        if stepped {
+            if rt.motion_warps.val_at_view(i) is .Some(tr_v) {
+                let old_root = match actor_pose_api<T, P, S>(aid, physics, poses) {
+                    .Some(ap) => ap
+                    .None => ActorPose.from_arrays(tr_v.current_pos, tr_v.current_rot, [1.0f32, 1.0f32, 1.0f32])
+                }
+                let new_root = ActorPose.from_arrays(
+                    tr_v.current_pos,
+                    tr_v.current_rot,
+                    old_root.scale.to_array(),
+                )
+                let _ = pre_warp_roots.insert(aid.clone(), old_root)
+                let _ = warped_roots.insert(aid.clone(), new_root)
+
+                // If neither PoseWarp nor ControlRig will overwrite `pose_cache` for `aid`,
+                // apply root-motion writeback directly onto `pose_cache` now!
+                let downstream_writes_cache = (match rt.pose_warps.get_view(aid) {
+                    .Some(pw) => pw.enabled && pw.apply_to_pose_cache
+                    .None => false
+                }) || (match rt.control_rigs.get_view(aid) {
+                    .Some(cr) => cr.enabled && cr.apply_to_pose_cache
+                    .None => false
+                })
+                if !downstream_writes_cache {
+                    if pose_cache.index_of(aid) is .Some(cidx) {
+                        let rerooted = match pose_cache.val_at_view(cidx) {
+                            .Some(c) => if !c.current.is_empty() {
+                                reroot_joint_matrices(c.current.view_of(), old_root, new_root)
+                            } else {
+                                let single = Vec.with_capacity<pe_math.Mat4>(1u64)
+                                single.push(new_root.joint_world_matrix(ZERO_V3, IDENTITY))
+                                move single
+                            }
+                            .None => Vec.new<pe_math.Mat4>()
+                        }
+                        if !rerooted.is_empty() {
+                            pose_cache.with_val_mut_arg(cidx, move rerooted, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
+                                cache.publish(tick, move m)
+                            })
+                        }
+                    } else {
+                        let single = Vec.with_capacity<pe_math.Mat4>(1u64)
+                        single.push(new_root.joint_world_matrix(ZERO_V3, IDENTITY))
+                        let cache = ActorJointCache.default()
+                        cache.publish(tick, move single)
+                        let _ = pose_cache.insert(move aid, move cache)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pose Warping actors: `live animated pose -> PoseWarp` (fallback `base_pose`)
+    let npw = rt.pose_warps.len()
+    for i in 0u64..npw {
+        let .Some(aid_v) = rt.pose_warps.key_at(i) else { continue }
+        let aid = aid_v.to_owned()
+        let effective_root: ActorPose = match warped_roots.get_view(aid) {
+            .Some(wr) => ActorPose { translation: wr.translation, rotation: wr.rotation, scale: wr.scale }
+            .None => match actor_pose_api<T, P, S>(aid, physics, poses) {
+                .Some(ap) => ap
+                .None => ActorPose.identity()
+            }
+        }
+        let extract_root: ActorPose = match pre_warp_roots.get_view(aid) {
+            .Some(pr) => ActorPose { translation: pr.translation, rotation: pr.rotation, scale: pr.scale }
+            .None => effective_root
+        }
+        let write_cache = rt.pose_warps.with_val_mut(i, |mut pw: PoseWarpActorState| -> bool {
+            if !pw.enabled { return false }
+            let live_in = match extract_live_rig_pose(
+                aid, pw.hierarchy.view(), postures, pose_cache, extract_root, tick, pw.base_pose,
+            ) {
+                .Some(lp) => move lp
+                .None => pw.base_pose.clone_pose()
+            }
+            pw.step_with_pose_and_root_api<T, P, S>(
+                aid, tick, dt, move live_in, effective_root, physics, terrain, poses,
+            )
+            pw.apply_to_pose_cache
+        })
+        let cr_will_write = match rt.control_rigs.get_view(aid) {
+            .Some(cr) => cr.enabled && cr.apply_to_pose_cache
+            .None => false
+        }
+        if write_cache && !cr_will_write {
+            if rt.pose_warps.val_at_view(i) is .Some(pw_v) {
+                let mats = pw_v.solved_pose.to_world_matrices(effective_root)
+                if pose_cache.index_of(aid) is .Some(cidx) {
+                    pose_cache.with_val_mut_arg(cidx, move mats, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
+                        cache.publish(tick, move m)
+                    })
+                } else {
+                    let cache = ActorJointCache.default()
+                    cache.publish(tick, move mats)
+                    let _ = pose_cache.insert(move aid, move cache)
+                }
+            }
+        }
+    }
+
+    // 3. Control Rig / Multi-Effector Full-Body PBIK actors:
+    //    `PoseWarp.solved_pose -> ControlRig PBIK -> pose_cache` (or `live animated pose`, fallback `base_pose`)
+    let ncr = rt.control_rigs.len()
+    for i in 0u64..ncr {
+        let .Some(aid_v) = rt.control_rigs.key_at(i) else { continue }
+        let aid = aid_v.to_owned()
+        let effective_root: ActorPose = match warped_roots.get_view(aid) {
+            .Some(wr) => ActorPose { translation: wr.translation, rotation: wr.rotation, scale: wr.scale }
+            .None => match actor_pose_api<T, P, S>(aid, physics, poses) {
+                .Some(ap) => ap
+                .None => ActorPose.identity()
+            }
+        }
+        let extract_root: ActorPose = match pre_warp_roots.get_view(aid) {
+            .Some(pr) => ActorPose { translation: pr.translation, rotation: pr.rotation, scale: pr.scale }
+            .None => effective_root
+        }
+        // Priority 0: direct live handoff from `PoseWarp` solved on this tick!
+        let pw_chained: Option<RigPose> = match rt.pose_warps.get_view(aid) {
+            .Some(pw) => if pw.enabled && pw.last_tick == tick {
+                .Some(pw.solved_pose.clone_pose())
+            } else {
+                .None
+            }
+            .None => .None
+        }
+        let write_cache = rt.control_rigs.with_val_mut_arg(i, move pw_chained, |mut cr: ActorControlRigState, move pw_opt: Option<RigPose>| -> bool {
+            if !cr.enabled { return false }
+            let g: view ControlRigGraph = cr.graph.view()
+            let n_bones = g.hierarchy.parents.len()
+            let work = match move pw_opt {
+                .Some(pwp) => if pwp.global_pos.len() == n_bones {
+                    move pwp
+                } else {
+                    match extract_live_rig_pose(aid, g.hierarchy, postures, pose_cache, extract_root, tick, cr.state.base_pose) {
+                        .Some(lp) => move lp
+                        .None => cr.state.base_pose.clone_pose()
+                    }
+                }
+                .None => match extract_live_rig_pose(aid, g.hierarchy, postures, pose_cache, extract_root, tick, cr.state.base_pose) {
+                    .Some(lp) => move lp
+                    .None => cr.state.base_pose.clone_pose()
+                }
+            }
+            g.evaluate(mut cr.state, mut work, dt)
+            cr.state.solved_pose = move work
+            cr.state.last_tick = tick
+            cr.apply_to_pose_cache
+        })
+        if write_cache {
+            if rt.control_rigs.val_at_view(i) is .Some(cr_v) {
+                let mats = cr_v.state.solved_pose.to_world_matrices(effective_root)
+                if pose_cache.index_of(aid) is .Some(cidx) {
+                    pose_cache.with_val_mut_arg(cidx, move mats, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
+                        cache.publish(tick, move m)
+                    })
+                } else {
+                    let cache = ActorJointCache.default()
+                    cache.publish(tick, move mats)
+                    let _ = pose_cache.insert(move aid, move cache)
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic per-tick step for opted-in W14 actors without external `postures` map.
+@deterministic
+pub fn W14AnimationRuntime.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut rt: W14AnimationRuntime,
+    tick: u32,
+    dt: f32,
+    physics: P,
+    terrain: T,
+    poses: S,
+    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
+) {
+    let empty_postures = pe_codec.SortedMap.new<PostureComponent>()
+    rt.step_chained_api<T, P, S>(tick, dt, empty_postures, physics, terrain, poses, mut pose_cache)
+}
+
+/// Writes active `MotionWarpTrack` root transforms back onto `world.Poses` (`O(1)` & 0 allocs when dormant!).
+@deterministic
+pub fn w14_sync_motion_warp_world(
+    w14: Option<std.Cow<W14AnimationRuntime>>,
+    mut poses: world.Poses,
+) {
+    let .Some(wc) = w14 else { return }
+    let rt: view W14AnimationRuntime = wc.view()
+    let nmw = rt.motion_warps.len()
+    if nmw == 0u64 { return }
+    for i in 0u64..nmw {
+        let .Some(aid) = rt.motion_warps.key_at(i) else { continue }
+        let .Some(tr) = rt.motion_warps.val_at_view(i) else { continue }
+        if !tr.enabled || tr.last_tick == 0u32 { continue }
+        if !(tr.curve.is_some() || tr.has_fixed_window_target()) { continue }
+        if poses.ref_of(aid) is .Some(who) {
+            let _ = poses.place(who, tr.current_pos, tr.current_rot)
+        }
+    }
+}
+
+/// Writes active `MotionWarpTrack` root transforms back onto `SortedMap<AnimPresentation>` (`O(1)` when dormant!).
+@deterministic
+pub fn w14_sync_motion_warp_presentation(
+    w14: Option<std.Cow<W14AnimationRuntime>>,
+    mut poses: pe_codec.SortedMap<AnimPresentation>,
+) {
+    let .Some(wc) = w14 else { return }
+    let rt: view W14AnimationRuntime = wc.view()
+    let nmw = rt.motion_warps.len()
+    if nmw == 0u64 { return }
+    for i in 0u64..nmw {
+        let .Some(aid) = rt.motion_warps.key_at(i) else { continue }
+        let .Some(tr) = rt.motion_warps.val_at_view(i) else { continue }
+        if !tr.enabled || tr.last_tick == 0u32 { continue }
+        if !(tr.curve.is_some() || tr.has_fixed_window_target()) { continue }
+        let next_pos = tr.current_pos
+        let next_rot = tr.current_rot
+        if poses.index_of(aid) is .Some(pidx) {
+            poses.with_val_mut(pidx, |mut pres: AnimPresentation| {
+                pres.translation = next_pos
+                pres.rotation = next_rot
+            })
+        }
+    }
+}
+
+/// Canonical binary encoder for `W14AnimationRuntime` (`W14C` v1 payload).
+pub fn W14AnimationRuntime.encode_snapshot(rt: view W14AnimationRuntime) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.u32(W14_RUNTIME_MAGIC)
+    w.u32(W14_RUNTIME_VERSION)
+    w.u32(rt.tick)
+
+    w.u32(rt.motion_warps.len().to_u32())
+    for i in 0u64..rt.motion_warps.len() {
+        if rt.motion_warps.key_at(i) is .Some(k) && rt.motion_warps.val_at_view(i) is .Some(v) {
+            w.str(k); v.encode(mut w)
+        }
+    }
+
+    w.u32(rt.pose_warps.len().to_u32())
+    for i in 0u64..rt.pose_warps.len() {
+        if rt.pose_warps.key_at(i) is .Some(k) && rt.pose_warps.val_at_view(i) is .Some(v) {
+            w.str(k); v.encode(mut w)
+        }
+    }
+
+    w.u32(rt.control_rigs.len().to_u32())
+    for i in 0u64..rt.control_rigs.len() {
+        if rt.control_rigs.key_at(i) is .Some(k) && rt.control_rigs.val_at_view(i) is .Some(v) {
+            w.str(k)
+            v.graph.view().encode(mut w)
+            v.state.encode(mut w)
+            w.bool(v.enabled)
+            w.bool(v.apply_to_pose_cache)
+        }
+    }
+    w.into_vec()
+}
+
+pub fn W14AnimationRuntime.decode_snapshot(bytes: [u8]) -> W14AnimationRuntime fails { AnimError } {
+    let r = BinReader.new()
+    if r.u32(bytes)? != W14_RUNTIME_MAGIC { fail anim_err("invalid W14C snapshot magic") }
+    if r.u32(bytes)? != W14_RUNTIME_VERSION { fail anim_err("unsupported W14C snapshot version") }
+    let tick = r.u32(bytes)?
+    let rt = W14AnimationRuntime.new()
+    rt.tick = tick
+
+    let nmw = r.seq_len(bytes, 16u64)?
+    for _ in 0u64..nmw {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let v = MotionWarpTrack.decode(mut r, bytes)?
+        let _ = rt.motion_warps.insert(move k, move v)
+    }
+
+    let npw = r.seq_len(bytes, 16u64)?
+    for _ in 0u64..npw {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let v = PoseWarpActorState.decode(mut r, bytes)?
+        let _ = rt.pose_warps.insert(move k, move v)
+    }
+
+    let ncr = r.seq_len(bytes, 16u64)?
+    for _ in 0u64..ncr {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let g = ControlRigGraph.decode(mut r, bytes)?
+        let st = ControlRigRuntimeState.decode(mut r, bytes)?
+        let enabled = r.bool(bytes)?
+        let apply_to_pose_cache = r.bool(bytes)?
+        let _ = rt.control_rigs.insert(move k, ActorControlRigState {
+            graph: std.Cow.new(move g)
+            state: move st
+            enabled
+            apply_to_pose_cache
+        })
+    }
+
+    if r.remaining(bytes) != 0u64 {
+        fail anim_err("trailing bytes in W14C snapshot")
+    }
+    rt
+}

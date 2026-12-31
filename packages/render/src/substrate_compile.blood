@@ -1,0 +1,567 @@
+/// Checks a graph of material slabs and compiles it into words for the shader.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Deterministic Substrate DAG Compiler & Lobe Simplifier
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum SubstrateCompileError {
+    EmptyGraph
+    InvalidNodeIndex { node: u32, count: u32 }
+    CycleDetected { node: u32 }
+    MaxNodesExceeded { count: u32, limit: u32 }
+    MaxDepthExceeded { depth: u32, limit: u32 }
+    MaxSlabsExceeded { count: u32, limit: u32 }
+    InvalidParam { node: u32, reason: str }
+}
+
+pub struct CompiledSubstrateMaterial {
+    pub gpu: SubstrateMaterialGpu
+    pub bin: SubstrateBinClass
+    pub inst_count: u32
+    pub slab_count: u32
+    pub pruned_nodes: u32
+    pub max_depth: u32
+    pub feature_flags: u32
+    pub energy_clamped: bool
+}
+
+/// Pre-allocated GPU upload table for compiled Substrate materials.
+/// Steady-state `set(...)` and `bytes()` perform ZERO heap allocations.
+pub struct SubstrateMaterialTable {
+    pub materials: Vec<SubstrateMaterialGpu>
+    pub bins: Vec<SubstrateBinClass>
+    pub active_count: u32
+}
+
+pub fn SubstrateMaterialTable.with_capacity(capacity: u64) -> SubstrateMaterialTable {
+    let cap = if capacity == 0u64 { 1u64 } else { capacity }
+    let materials = Vec.with_capacity<SubstrateMaterialGpu>(cap)
+    let bins = Vec.with_capacity<SubstrateBinClass>(cap)
+    for _ in 0u64..cap {
+        materials.push(SubstrateMaterialGpu.zero())
+        bins.push(.SimpleOpaque)
+    }
+    SubstrateMaterialTable { materials: move materials, bins: move bins, active_count: 0u32 }
+}
+
+/// Writes a compiled material into `slot` in place (zero allocation when `slot < capacity`).
+pub fn SubstrateMaterialTable.set(mut tbl: SubstrateMaterialTable, slot: u32, compiled: CompiledSubstrateMaterial) -> bool {
+    let idx = slot.to_u64()
+    if idx >= tbl.materials.len() { return false }
+    tbl.materials[idx] = compiled.gpu
+    tbl.bins[idx] = compiled.bin
+    if slot + 1u32 > tbl.active_count { tbl.active_count = slot + 1u32 }
+    true
+}
+
+/// Zero-copy `@pod` byte view ready for `GpuDevice.queue_write_buffer` on steady-state frames.
+pub fn SubstrateMaterialTable.bytes(tbl: SubstrateMaterialTable) -> [u8] from tbl {
+    std.pod.vec_as_bytes<SubstrateMaterialGpu>(tbl.materials)
+}
+
+pub struct SubstrateCompiler {}
+
+priv fn sub_all_finite4(v: [f32; 4]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64])
+        && std.f32.is_finite(v[2u64]) && std.f32.is_finite(v[3u64])
+}
+
+priv fn sub_all_finite3(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+}
+
+priv fn sub_clamp01(x: f32) -> f32 { pe_math.f32_clamp(x, 0.0f32, 1.0f32) }
+
+priv fn sub_validate_node(node: view SubstrateNode, node_id: u32, count: u32) -> Result<(), SubstrateCompileError> {
+    match node {
+        .Leaf { params } => {
+            if !sub_all_finite4(params.a) || !sub_all_finite4(params.b) || !sub_all_finite4(params.c) {
+                return .Err(.InvalidParam { node: node_id, reason: "non-finite slab parameter" })
+            }
+        }
+        .VerticalLayer { top, bottom, thickness_m, mfp_rgb } => {
+            if top >= count { return .Err(.InvalidNodeIndex { node: top, count }) }
+            if bottom >= count { return .Err(.InvalidNodeIndex { node: bottom, count }) }
+            if !std.f32.is_finite(thickness_m) || !sub_all_finite3(mfp_rgb) {
+                return .Err(.InvalidParam { node: node_id, reason: "non-finite VerticalLayer parameter" })
+            }
+        }
+        .HorizontalMix { a, b, weight } => {
+            if a >= count { return .Err(.InvalidNodeIndex { node: a, count }) }
+            if b >= count { return .Err(.InvalidNodeIndex { node: b, count }) }
+            if !std.f32.is_finite(weight) {
+                return .Err(.InvalidParam { node: node_id, reason: "non-finite HorizontalMix weight" })
+            }
+        }
+        .Weight { child, factor_rgb } => {
+            if child >= count { return .Err(.InvalidNodeIndex { node: child, count }) }
+            if !sub_all_finite3(factor_rgb) {
+                return .Err(.InvalidParam { node: node_id, reason: "non-finite Weight factor" })
+            }
+        }
+        .Add { a, b } => {
+            if a >= count { return .Err(.InvalidNodeIndex { node: a, count }) }
+            if b >= count { return .Err(.InvalidNodeIndex { node: b, count }) }
+        }
+    }
+    .Ok(())
+}
+
+/// Validates acyclicity via 3-color DFS (`0=unvisited, 1=visiting, 2=visited`) and computes max DAG depth.
+priv fn sub_dfs_validate(
+    nodes: [SubstrateNode],
+    id: u32,
+    mut color: [u8],
+    mut depth_memo: [u32],
+) -> Result<u32, SubstrateCompileError> {
+    let idx = id.to_u64()
+    if color[idx] == 1u8 { return .Err(.CycleDetected { node: id }) }
+    if color[idx] == 2u8 { return .Ok(depth_memo[idx]) }
+    color[idx] = 1u8
+    let d: u32 = match nodes[idx] {
+        .Leaf { .. } => 1u32
+        .VerticalLayer { top, bottom, .. } => {
+            let dt = sub_dfs_validate(nodes, top, mut color, mut depth_memo)?
+            let db = sub_dfs_validate(nodes, bottom, mut color, mut depth_memo)?
+            1u32 + (if dt > db { dt } else { db })
+        }
+        .HorizontalMix { a, b, .. } => {
+            let da = sub_dfs_validate(nodes, a, mut color, mut depth_memo)?
+            let db = sub_dfs_validate(nodes, b, mut color, mut depth_memo)?
+            1u32 + (if da > db { da } else { db })
+        }
+        .Weight { child, .. } => {
+            let dc = sub_dfs_validate(nodes, child, mut color, mut depth_memo)?
+            1u32 + dc
+        }
+        .Add { a, b } => {
+            let da = sub_dfs_validate(nodes, a, mut color, mut depth_memo)?
+            let db = sub_dfs_validate(nodes, b, mut color, mut depth_memo)?
+            1u32 + (if da > db { da } else { db })
+        }
+    }
+    if d > SUBSTRATE_MAX_NODES {
+        return .Err(.MaxDepthExceeded { depth: d, limit: SUBSTRATE_MAX_NODES })
+    }
+    color[idx] = 2u8
+    depth_memo[idx] = d
+    .Ok(d)
+}
+
+/// Sanitizes a leaf BSDF slab and enforces strict physical energy conservation
+/// (`albedo + specular_f0 <= 1.0`, normalized transmittance, clamped roughness & IOR).
+priv fn sub_pack_sanitized_slab(params: SlabParams, mut energy_clamped: bool) -> (SubstrateSlabGpu, u32) {
+    let kind = params.kind
+    let a = params.a
+    let b = params.b
+    let c = params.c
+    let feat: u32 = 0u32
+    let oa: [f32; 4] = [0.0f32; 4]
+    let ob: [f32; 4] = [0.0f32; 4]
+    let oc: [f32; 4] = [0.0f32; 4]
+
+    match kind {
+        .Standard => {
+            feat = SUBSTRATE_FEAT_STANDARD
+            let rough = pe_math.f32_clamp(a[3u64], 0.04f32, 1.0f32)
+            let metallic = sub_clamp01(b[3u64])
+            let aniso = pe_math.f32_clamp(c[0u64], -0.99f32, 0.99f32)
+            let ms = sub_clamp01(c[1u64])
+            if std.f32.abs(aniso) > 1.0e-4f32 { feat = feat | SUBSTRATE_FEAT_ANISO }
+            let f0r = sub_clamp01(b[0u64]); let f0g = sub_clamp01(b[1u64]); let f0b = sub_clamp01(b[2u64])
+            let ar = sub_clamp01(a[0u64]); let ag = sub_clamp01(a[1u64]); let ab = sub_clamp01(a[2u64])
+            if a[0u64] < 0.0f32 || a[0u64] > 1.0f32 || a[1u64] < 0.0f32 || a[1u64] > 1.0f32 || a[2u64] < 0.0f32 || a[2u64] > 1.0f32 {
+                energy_clamped = true
+            }
+            // Enforce strict dielectric energy conservation: `albedo_diel + specular_f0 <= 1.0`.
+            let diel = 1.0f32 - metallic
+            let max_r = 1.0f32 - f0r
+            let max_g = 1.0f32 - f0g
+            let max_b = 1.0f32 - f0b
+            if diel > 1.0e-5f32 {
+                if ar * diel > max_r + 1.0e-6f32 { ar = max_r / diel; energy_clamped = true }
+                if ag * diel > max_g + 1.0e-6f32 { ag = max_g / diel; energy_clamped = true }
+                if ab * diel > max_b + 1.0e-6f32 { ab = max_b / diel; energy_clamped = true }
+                ar = sub_clamp01(ar); ag = sub_clamp01(ag); ab = sub_clamp01(ab)
+            }
+            oa = [ar, ag, ab, rough]
+            ob = [f0r, f0g, f0b, metallic]
+            oc = [aniso, ms, 1.0f32, 0.0f32]
+        }
+        .ClearCoat => {
+            feat = SUBSTRATE_FEAT_COAT
+            let ior = pe_math.f32_clamp(b[0u64], 1.0f32, 2.5f32)
+            let k = (ior - 1.0f32) / (ior + 1.0f32)
+            let f0c = k * k
+            let rough = pe_math.f32_clamp(a[3u64], 0.04f32, 1.0f32)
+            let w = sub_clamp01(b[2u64])
+            oa = [sub_clamp01(a[0u64]), sub_clamp01(a[1u64]), sub_clamp01(a[2u64]), rough]
+            ob = [ior, f0c, w, 0.0f32]
+            oc = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+        .Fuzz => {
+            feat = SUBSTRATE_FEAT_FUZZ
+            let rough = pe_math.f32_clamp(a[3u64], 0.04f32, 1.0f32)
+            let w = sub_clamp01(b[0u64])
+            oa = [sub_clamp01(a[0u64]), sub_clamp01(a[1u64]), sub_clamp01(a[2u64]), rough]
+            ob = [w, 0.0f32, 0.0f32, 0.0f32]
+            oc = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+        .Subsurface => {
+            feat = SUBSTRATE_FEAT_SSS
+            let rough = pe_math.f32_clamp(a[3u64], 0.04f32, 1.0f32)
+            let f0d = pe_math.f32_clamp(c[0u64], 0.0f32, 0.25f32)
+            let ar = pe_math.f32_min(sub_clamp01(a[0u64]), 1.0f32 - f0d)
+            let ag = pe_math.f32_min(sub_clamp01(a[1u64]), 1.0f32 - f0d)
+            let ab = pe_math.f32_min(sub_clamp01(a[2u64]), 1.0f32 - f0d)
+            if ar < a[0u64] - 1.0e-6f32 || ag < a[1u64] - 1.0e-6f32 || ab < a[2u64] - 1.0e-6f32 { energy_clamped = true }
+            let mr = pe_math.f32_max(b[0u64], 1.0e-4f32)
+            let mg = pe_math.f32_max(b[1u64], 1.0e-4f32)
+            let mb = pe_math.f32_max(b[2u64], 1.0e-4f32)
+            let g = pe_math.f32_clamp(b[3u64], -0.9f32, 0.9f32)
+            oa = [ar, ag, ab, rough]
+            ob = [mr, mg, mb, g]
+            oc = [f0d, 1.0f32, 0.0f32, 0.0f32]
+        }
+        .ThinFilm => {
+            feat = SUBSTRATE_FEAT_THIN_FILM
+            let rough = pe_math.f32_clamp(a[3u64], 0.04f32, 1.0f32)
+            let f0r = sub_clamp01(b[0u64]); let f0g = sub_clamp01(b[1u64]); let f0b = sub_clamp01(b[2u64])
+            let ior = pe_math.f32_clamp(b[3u64], 1.0f32, 2.5f32)
+            let thick = pe_math.f32_clamp(c[0u64], 0.0f32, 1200.0f32)
+            let fac = sub_clamp01(c[1u64])
+            let out_ior = pe_math.f32_clamp(c[2u64], 1.0f32, 2.0f32)
+            let met = sub_clamp01(c[3u64])
+            let ar = sub_clamp01(a[0u64]); let ag = sub_clamp01(a[1u64]); let ab = sub_clamp01(a[2u64])
+            let diel = 1.0f32 - met
+            if diel > 1.0e-5f32 {
+                if ar * diel > 1.0f32 - f0r + 1.0e-6f32 { ar = sub_clamp01((1.0f32 - f0r) / diel); energy_clamped = true }
+                if ag * diel > 1.0f32 - f0g + 1.0e-6f32 { ag = sub_clamp01((1.0f32 - f0g) / diel); energy_clamped = true }
+                if ab * diel > 1.0f32 - f0b + 1.0e-6f32 { ab = sub_clamp01((1.0f32 - f0b) / diel); energy_clamped = true }
+            }
+            oa = [ar, ag, ab, rough]
+            ob = [f0r, f0g, f0b, ior]
+            oc = [thick, fac, out_ior, met]
+        }
+        .Translucent => {
+            feat = SUBSTRATE_FEAT_TRANSLUCENT
+            let ior = pe_math.f32_clamp(b[3u64], 1.0f32, 2.5f32)
+            let k = (ior - 1.0f32) / (ior + 1.0f32)
+            let f0t = k * k
+            let max_t = 1.0f32 - f0t
+            let tr = pe_math.f32_clamp(a[0u64], 0.0f32, 1.0f32)
+            let tg = pe_math.f32_clamp(a[1u64], 0.0f32, 1.0f32)
+            let tb = pe_math.f32_clamp(a[2u64], 0.0f32, 1.0f32)
+            if tr > max_t + 1.0e-6f32 { tr = max_t; energy_clamped = true }
+            if tg > max_t + 1.0e-6f32 { tg = max_t; energy_clamped = true }
+            if tb > max_t + 1.0e-6f32 { tb = max_t; energy_clamped = true }
+            let rough = pe_math.f32_clamp(a[3u64], 0.04f32, 1.0f32)
+            let sr = pe_math.f32_max(b[0u64], 0.0f32)
+            let sg = pe_math.f32_max(b[1u64], 0.0f32)
+            let sb = pe_math.f32_max(b[2u64], 0.0f32)
+            let th = pe_math.f32_max(c[0u64], 0.0f32)
+            oa = [tr, tg, tb, rough]
+            ob = [sr, sg, sb, ior]
+            oc = [th, f0t, 0.0f32, 0.0f32]
+        }
+        .Hair => {
+            feat = SUBSTRATE_FEAT_HAIR
+            let rough = pe_math.f32_clamp(a[3u64], 0.06f32, 1.0f32)
+            let mel = sub_clamp01(b[0u64])
+            let red = sub_clamp01(b[1u64])
+            let az = pe_math.f32_clamp(b[2u64], 0.06f32, 1.0f32)
+            let cut = pe_math.f32_clamp(b[3u64], -0.35f32, 0.35f32)
+            oa = [sub_clamp01(a[0u64]), sub_clamp01(a[1u64]), sub_clamp01(a[2u64]), rough]
+            ob = [mel, red, az, cut]
+            oc = [1.55f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+        .Eye => {
+            feat = SUBSTRATE_FEAT_EYE
+            let cr = pe_math.f32_clamp(a[3u64], 0.02f32, 1.0f32)
+            let cior = pe_math.f32_clamp(b[3u64], 1.1f32, 2.0f32)
+            let irad = pe_math.f32_clamp(c[0u64], 0.05f32, 0.45f32)
+            let idep = sub_clamp01(c[1u64])
+            let limb = sub_clamp01(c[2u64])
+            oa = [sub_clamp01(a[0u64]), sub_clamp01(a[1u64]), sub_clamp01(a[2u64]), cr]
+            ob = [sub_clamp01(b[0u64]), sub_clamp01(b[1u64]), sub_clamp01(b[2u64]), cior]
+            oc = [irad, idep, limb, 0.0f32]
+        }
+        .Emissive => {
+            feat = SUBSTRATE_FEAT_EMISSIVE
+            let er = pe_math.f32_max(a[0u64], 0.0f32)
+            let eg = pe_math.f32_max(a[1u64], 0.0f32)
+            let eb = pe_math.f32_max(a[2u64], 0.0f32)
+            if a[0u64] < 0.0f32 || a[1u64] < 0.0f32 || a[2u64] < 0.0f32 { energy_clamped = true }
+            oa = [er, eg, eb, 1.0f32]
+            ob = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            oc = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+
+    let slab = SubstrateSlabGpu {
+        a: f32x4(oa[0u64], oa[1u64], oa[2u64], oa[3u64])
+        b: f32x4(ob[0u64], ob[1u64], ob[2u64], ob[3u64])
+        c: f32x4(oc[0u64], oc[1u64], oc[2u64], oc[3u64])
+        info: u32x4(kind.code(), feat, 0u32, 0u32)
+    }
+    (slab, feat)
+}
+
+/// Sentinel register for a pruned zero-contribution branch.
+priv const SUB_REG_UNCOMPILED: u32 = 0xffff_ffffu32
+priv const SUB_REG_ZERO: u32       = 0xffff_fffeu32
+
+priv struct CompileEmitState {
+    pub gpu: SubstrateMaterialGpu
+    pub inst_count: u32
+    pub slab_count: u32
+    pub feature_flags: u32
+    pub energy_clamped: bool
+    pub reg_map: Vec<u32>
+}
+
+priv fn sub_emit_inst(
+    mut st: CompileEmitState,
+    opcode: u32,
+    arg0: u32,
+    arg1: u32,
+    p: [f32; 4],
+) -> Result<u32, SubstrateCompileError> {
+    if st.inst_count >= SUBSTRATE_MAX_NODES {
+        return .Err(.MaxNodesExceeded { count: st.inst_count + 1u32, limit: SUBSTRATE_MAX_NODES })
+    }
+    let dst = st.inst_count
+    let idx = dst.to_u64()
+    st.gpu.inst_ops[idx] = u32x4(opcode, arg0, arg1, dst)
+    st.gpu.inst_params[idx] = f32x4(p[0u64], p[1u64], p[2u64], p[3u64])
+    st.inst_count = dst + 1u32
+    .Ok(dst)
+}
+
+/// Emits topological SSA post-order bytecode with dead-branch/zero-weight pruning and
+/// shared DAG node memoization (a shared node is compiled and evaluated exactly once).
+priv fn sub_compile_node(
+    nodes: [SubstrateNode],
+    id: u32,
+    mut st: CompileEmitState,
+) -> Result<u32, SubstrateCompileError> {
+    let idx = id.to_u64()
+    let cached = st.reg_map[idx]
+    if cached != SUB_REG_UNCOMPILED { return .Ok(cached) }
+
+    let out_reg: u32 = match nodes[idx] {
+        .Leaf { params } => {
+            if st.slab_count >= SUBSTRATE_MAX_SLABS {
+                return .Err(.MaxSlabsExceeded { count: st.slab_count + 1u32, limit: SUBSTRATE_MAX_SLABS })
+            }
+            let clamped = st.energy_clamped
+            let (slab, feat) = sub_pack_sanitized_slab(params, mut clamped)
+            st.energy_clamped = clamped
+            st.feature_flags = st.feature_flags | feat
+            let slab_idx = st.slab_count
+            st.gpu.slabs[slab_idx.to_u64()] = slab
+            st.slab_count = slab_idx + 1u32
+            sub_emit_inst(mut st, SUBSTRATE_OP_LEAF, slab_idx, 0u32, [0.0f32; 4])?
+        }
+        .HorizontalMix { a, b, weight } => {
+            let w = sub_clamp01(weight)
+            if w != weight { st.energy_clamped = true }
+            if w <= SUBSTRATE_PRUNE_EPS || a == b {
+                // Dead branch `b` pruned completely!
+                sub_compile_node(nodes, a, mut st)?
+            } else if w >= 1.0f32 - SUBSTRATE_PRUNE_EPS {
+                // Dead branch `a` pruned completely!
+                sub_compile_node(nodes, b, mut st)?
+            } else {
+                let ra = sub_compile_node(nodes, a, mut st)?
+                let rb = sub_compile_node(nodes, b, mut st)?
+                if ra == rb {
+                    ra
+                } else if ra == SUB_REG_ZERO && rb == SUB_REG_ZERO {
+                    SUB_REG_ZERO
+                } else if ra == SUB_REG_ZERO {
+                    st.feature_flags = st.feature_flags | SUBSTRATE_FEAT_WEIGHT
+                    sub_emit_inst(mut st, SUBSTRATE_OP_WEIGHT, rb, 0u32, [w, w, w, 0.0f32])?
+                } else if rb == SUB_REG_ZERO {
+                    let om = 1.0f32 - w
+                    st.feature_flags = st.feature_flags | SUBSTRATE_FEAT_WEIGHT
+                    sub_emit_inst(mut st, SUBSTRATE_OP_WEIGHT, ra, 0u32, [om, om, om, 0.0f32])?
+                } else {
+                    st.feature_flags = st.feature_flags | SUBSTRATE_FEAT_MIX
+                    sub_emit_inst(mut st, SUBSTRATE_OP_HORIZONTAL_MIX, ra, rb, [w, 0.0f32, 0.0f32, 0.0f32])?
+                }
+            }
+        }
+        .Weight { child, factor_rgb } => {
+            let fr = sub_clamp01(factor_rgb[0u64])
+            let fg = sub_clamp01(factor_rgb[1u64])
+            let fb = sub_clamp01(factor_rgb[2u64])
+            if fr != factor_rgb[0u64] || fg != factor_rgb[1u64] || fb != factor_rgb[2u64] {
+                st.energy_clamped = true
+            }
+            if fr <= SUBSTRATE_PRUNE_EPS && fg <= SUBSTRATE_PRUNE_EPS && fb <= SUBSTRATE_PRUNE_EPS {
+                // Entire weighted subtree pruned!
+                SUB_REG_ZERO
+            } else if fr >= 1.0f32 - SUBSTRATE_PRUNE_EPS && fg >= 1.0f32 - SUBSTRATE_PRUNE_EPS && fb >= 1.0f32 - SUBSTRATE_PRUNE_EPS {
+                // Identity weight collapsed!
+                sub_compile_node(nodes, child, mut st)?
+            } else {
+                let rc = sub_compile_node(nodes, child, mut st)?
+                if rc == SUB_REG_ZERO {
+                    SUB_REG_ZERO
+                } else {
+                    st.feature_flags = st.feature_flags | SUBSTRATE_FEAT_WEIGHT
+                    sub_emit_inst(mut st, SUBSTRATE_OP_WEIGHT, rc, 0u32, [fr, fg, fb, 0.0f32])?
+                }
+            }
+        }
+        .VerticalLayer { top, bottom, thickness_m, mfp_rgb } => {
+            let th = pe_math.f32_max(thickness_m, 0.0f32)
+            let mr = pe_math.f32_max(mfp_rgb[0u64], 1.0e-5f32)
+            let mg = pe_math.f32_max(mfp_rgb[1u64], 1.0e-5f32)
+            let mb = pe_math.f32_max(mfp_rgb[2u64], 1.0e-5f32)
+            let rt = sub_compile_node(nodes, top, mut st)?
+            let rb = sub_compile_node(nodes, bottom, mut st)?
+            if rt == SUB_REG_ZERO && th <= SUBSTRATE_PRUNE_EPS {
+                rb
+            } else if rb == SUB_REG_ZERO {
+                rt
+            } else if rt == SUB_REG_ZERO {
+                let z = sub_emit_inst(mut st, SUBSTRATE_OP_ZERO, 0u32, 0u32, [0.0f32; 4])?
+                st.feature_flags = st.feature_flags | SUBSTRATE_FEAT_VERTICAL_LAYER
+                sub_emit_inst(mut st, SUBSTRATE_OP_VERTICAL_LAYER, z, rb, [mr, mg, mb, th])?
+            } else {
+                st.feature_flags = st.feature_flags | SUBSTRATE_FEAT_VERTICAL_LAYER
+                sub_emit_inst(mut st, SUBSTRATE_OP_VERTICAL_LAYER, rt, rb, [mr, mg, mb, th])?
+            }
+        }
+        .Add { a, b } => {
+            let ra = sub_compile_node(nodes, a, mut st)?
+            let rb = sub_compile_node(nodes, b, mut st)?
+            if ra == SUB_REG_ZERO {
+                rb
+            } else if rb == SUB_REG_ZERO {
+                ra
+            } else {
+                st.feature_flags = st.feature_flags | SUBSTRATE_FEAT_ADD
+                sub_emit_inst(mut st, SUBSTRATE_OP_ADD, ra, rb, [0.0f32; 4])?
+            }
+        }
+    }
+    st.reg_map[idx] = out_reg
+    .Ok(out_reg)
+}
+
+/// Classifies a compiled Substrate material into its tightest specialized `SubstrateBinClass` (`0..7`).
+@deterministic
+pub fn classify_substrate_bin(feature_flags: u32, inst_count: u32, slab_count: u32) -> SubstrateBinClass {
+    let f_std  = (feature_flags & SUBSTRATE_FEAT_STANDARD) != 0u32
+    let f_ani  = (feature_flags & SUBSTRATE_FEAT_ANISO) != 0u32
+    let f_coat = (feature_flags & SUBSTRATE_FEAT_COAT) != 0u32
+    let f_fuzz = (feature_flags & SUBSTRATE_FEAT_FUZZ) != 0u32
+    let f_sss  = (feature_flags & SUBSTRATE_FEAT_SSS) != 0u32
+    let f_film = (feature_flags & SUBSTRATE_FEAT_THIN_FILM) != 0u32
+    let f_trn  = (feature_flags & SUBSTRATE_FEAT_TRANSLUCENT) != 0u32
+    let f_hair = (feature_flags & SUBSTRATE_FEAT_HAIR) != 0u32
+    let f_eye  = (feature_flags & SUBSTRATE_FEAT_EYE) != 0u32
+    let f_emit = (feature_flags & SUBSTRATE_FEAT_EMISSIVE) != 0u32
+
+    // Pure view-independent Emissive (with optional Weight/Mix/Add) -> EmissiveOnly fast path
+    let any_bsdf = f_std || f_coat || f_fuzz || f_sss || f_film || f_trn || f_hair || f_eye
+    let f_vlayer = (feature_flags & SUBSTRATE_FEAT_VERTICAL_LAYER) != 0u32
+    if f_emit && !any_bsdf && !f_vlayer { return .EmissiveOnly }
+
+    // Hair / Eye without incompatible families -> HairEye bin (if mixed with coat/SSS/translucent/thin-film -> MultiLayerComplex)
+    if f_hair || f_eye {
+        if f_coat || f_fuzz || f_sss || f_film || f_trn || f_emit {
+            return .MultiLayerComplex
+        }
+        return .HairEye
+    }
+
+    // Translucent or Emissive combined with BSDFs -> full MultiLayerComplex DAG bin
+    if f_trn || f_emit { return .MultiLayerComplex }
+
+    // Single isotropic Standard leaf -> SimpleOpaque fastest path
+    if f_std && !f_ani && !f_coat && !f_fuzz && !f_sss && !f_film && inst_count == 1u32 && slab_count == 1u32 {
+        return .SimpleOpaque
+    }
+
+    // Count specialized families active
+    let has_aniso_coat = f_ani || f_coat
+    let has_sss = f_sss
+    let has_film_fuzz = f_film || f_fuzz
+    let fam_count = (if has_aniso_coat { 1u32 } else { 0u32 })
+        + (if has_sss { 1u32 } else { 0u32 })
+        + (if has_film_fuzz { 1u32 } else { 0u32 })
+
+    if fam_count > 1u32 { return .MultiLayerComplex }
+    if has_aniso_coat { return .AnisoCoat }
+    if has_sss { return .Subsurface }
+    if has_film_fuzz { return .ThinFilmFuzz }
+
+    // Pure isotropic Standard combined via DAG ops (Mix/Weight/VerticalLayer/Add)
+    if inst_count <= 1u32 { .SimpleOpaque } else { .MultiLayerComplex }
+}
+
+/// Deterministically validates, simplifies/prunes, enforces energy conservation, classifies into
+/// `SubstrateBinClass`, and compiles an arbitrary Substrate slab DAG into `SubstrateMaterialGpu`.
+@deterministic
+pub fn SubstrateCompiler.compile(graph: SubstrateGraph) -> Result<CompiledSubstrateMaterial, SubstrateCompileError> {
+    let total_nodes = graph.nodes.len().to_u32()
+    if total_nodes == 0u32 { return .Err(.EmptyGraph) }
+    if graph.root >= total_nodes {
+        return .Err(.InvalidNodeIndex { node: graph.root, count: total_nodes })
+    }
+
+    // 1. Structural & finiteness validation on every authored node
+    for i in 0u32..total_nodes {
+        sub_validate_node(graph.nodes[i.to_u64()], i, total_nodes)?
+    }
+
+    // 2. 3-color DFS acyclicity & depth validation from `root`
+    let color = Vec.filled<u8>(total_nodes.to_u64(), 0u8)
+    let depth_memo = Vec.filled<u32>(total_nodes.to_u64(), 0u32)
+    let max_depth = sub_dfs_validate(
+        graph.nodes.view_of(),
+        graph.root,
+        mut color.items.slice_mut(0u64, total_nodes.to_u64()),
+        mut depth_memo.items.slice_mut(0u64, total_nodes.to_u64()),
+    )?
+
+    // 3. Post-order SSA bytecode compilation with dead-branch/zero-weight pruning & DAG sharing
+    let st = CompileEmitState {
+        gpu: SubstrateMaterialGpu.zero()
+        inst_count: 0u32
+        slab_count: 0u32
+        feature_flags: 0u32
+        energy_clamped: false
+        reg_map: Vec.filled<u32>(total_nodes.to_u64(), SUB_REG_UNCOMPILED)
+    }
+    let root_reg = sub_compile_node(graph.nodes.view_of(), graph.root, mut st)?
+    if root_reg == SUB_REG_ZERO {
+        root_reg = sub_emit_inst(mut st, SUBSTRATE_OP_ZERO, 0u32, 0u32, [0.0f32; 4])?
+    }
+
+    let bin = classify_substrate_bin(st.feature_flags, st.inst_count, st.slab_count)
+    let pruned = if total_nodes > st.inst_count { total_nodes - st.inst_count } else { 0u32 }
+    st.gpu.header = u32x4(
+        bin.index(),
+        st.inst_count,
+        st.slab_count,
+        (root_reg & 255u32) | (st.feature_flags << 8u32),
+    )
+
+    .Ok(CompiledSubstrateMaterial {
+        gpu: st.gpu
+        bin
+        inst_count: st.inst_count
+        slab_count: st.slab_count
+        pruned_nodes: pruned
+        max_depth
+        feature_flags: st.feature_flags
+        energy_clamped: st.energy_clamped
+    })
+}

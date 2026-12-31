@@ -1,0 +1,607 @@
+/// Early reflections by mirrored sources, the energy decay curve and the reverberation time.
+namespace pe_audio
+
+// ============================================================================
+// Probe Configuration, Early Reflection Taps, EDC & RT60 Output Types
+// ============================================================================
+
+/// Raytracer configuration (32 bytes, `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct AcousticProbeConfig {
+    pub ray_count: u32
+    pub max_bounces: u32
+    pub max_distance: f32
+    pub speed_of_sound: f32
+    pub listener_radius: f32
+    pub seed: u32
+    pub max_early_taps: u32
+    pub edc_bin_ms: f32
+}
+
+pub fn AcousticProbeConfig.default() -> AcousticProbeConfig {
+    AcousticProbeConfig {
+        ray_count: 512u32,
+        max_bounces: 6u32,
+        max_distance: 250.0f32,
+        speed_of_sound: ACOUSTIC_SPEED_OF_SOUND,
+        listener_radius: 0.75f32,
+        seed: 1337u32,
+        max_early_taps: 32u32,
+        edc_bin_ms: 10.0f32,
+    }
+}
+
+/// Multi-source batch request (56 bytes, `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct AcousticProbeRequest {
+    pub source: [f32; 3]
+    pub listener: [f32; 3]
+    pub config: AcousticProbeConfig
+}
+
+// `EarlyReflectionTap`, `Rt60Estimate`, and `RayAcousticsResult` live in `pe_plugin`
+// (`packages/pe-plugin/src/audio_types.blood`) so `packages/sound` and `plugins/audio`
+// share exact POD types without any core-to-plugin dependency.
+
+/// Discovered planar reflector candidate for hybrid Image-Source early reflections (40 bytes).
+@derive(Copy, Eq)
+priv struct PlaneCandidate {
+    point: [f32; 3]
+    normal: [f32; 3]
+    d: f32
+    mat_idx: u32
+    group_id: u32
+    hits: u32
+}
+
+/// Per-chunk worker accumulator (non-Copy) merged in exact chunk order `0..num_chunks`.
+priv struct RayChunkAcc {
+    bounce_e_low: [f64; 8]
+    bounce_e_mid: [f64; 8]
+    bounce_e_high: [f64; 8]
+    bounce_t_mid: [f64; 8]
+    bounce_hits: [u64; 8]
+    seg_dist_sum: f64
+    seg_count: u64
+    early_energy: f64
+    late_energy: f64
+    escaped_rays: u64
+    total_bounces: u64
+    eir_low: Vec<f32>
+    eir_mid: Vec<f32>
+    eir_high: Vec<f32>
+    planes: Vec<PlaneCandidate>
+    stochastic_taps: Vec<pe_plugin.EarlyReflectionTap>
+}
+
+fn RayChunkAcc.new() -> RayChunkAcc {
+    RayChunkAcc {
+        bounce_e_low: [0.0; 8],
+        bounce_e_mid: [0.0; 8],
+        bounce_e_high: [0.0; 8],
+        bounce_t_mid: [0.0; 8],
+        bounce_hits: [0u64; 8],
+        seg_dist_sum: 0.0,
+        seg_count: 0u64,
+        early_energy: 0.0,
+        late_energy: 0.0,
+        escaped_rays: 0u64,
+        total_bounces: 0u64,
+        eir_low: Vec.filled<f32>(ACOUSTIC_EDC_BINS, 0.0f32),
+        eir_mid: Vec.filled<f32>(ACOUSTIC_EDC_BINS, 0.0f32),
+        eir_high: Vec.filled<f32>(ACOUSTIC_EDC_BINS, 0.0f32),
+        planes: Vec.new<PlaneCandidate>(),
+        stochastic_taps: Vec.new<pe_plugin.EarlyReflectionTap>(),
+    }
+}
+
+priv fn insert_plane_candidate(mut planes: Vec<PlaneCandidate>, p: pe_math.Vec3, n: pe_math.Vec3, mat_idx: u32, group_id: u32) {
+    let d = n.dot(p)
+    for i in 0u64..planes.len() {
+        let c = planes[i]
+        let cn = pe_math.Vec3.from_array(c.normal)
+        if cn.dot(n) > 0.995f32 && std.f32.abs(c.d - d) < 0.08f32 && c.group_id == group_id {
+            c.hits += 1u32
+            planes[i] = c
+            return
+        }
+    }
+    if planes.len() < 32u64 {
+        planes.push(PlaneCandidate {
+            point: p.to_array(),
+            normal: n.to_array(),
+            d,
+            mat_idx,
+            group_id,
+            hits: 1u32,
+        })
+    }
+}
+
+/// Traces a deterministic range `[ray_start .. ray_end)` of multi-bounce rays from `listener`
+/// into `bvh`, accumulating 3-band bounce energy, EIR histogram, discovered bounce-1 planes,
+/// and NEE early reflection candidates.
+@deterministic
+priv fn trace_ray_chunk(
+    bvh: AcousticBvh,
+    source: pe_math.Vec3,
+    listener: pe_math.Vec3,
+    cfg: AcousticProbeConfig,
+    ray_start: u32,
+    ray_end: u32,
+) -> RayChunkAcc {
+    let acc = RayChunkAcc.new()
+    let max_b = if cfg.max_bounces < 1u32 {
+        1u64
+    } else if cfg.max_bounces > 8u32 {
+        8u64
+    } else {
+        cfg.max_bounces.to_u64()
+    }
+    let c_snd = pe_math.f32_max(cfg.speed_of_sound, 50.0f32)
+    let inv_c = 1.0f32 / c_snd
+    let bin_s = pe_math.f32_max(cfg.edc_bin_ms, 1.0f32) * 0.001f32
+    let inv_bin_s = 1.0f32 / bin_s
+    let nodes = bvh.nodes.view_of()
+    let tris = bvh.tris.view_of()
+    let mats = bvh.materials.view_of()
+    let n_mats = mats.len()
+
+    for r in ray_start..ray_end {
+        let dir0 = fibonacci_sphere_dir(r, cfg.ray_count, cfg.seed)
+        let origin = listener
+        let dir = dir0
+        let e_low = 1.0f32
+        let e_mid = 1.0f32
+        let e_high = 1.0f32
+        let total_dist = 0.0f32
+        let escaped = false
+
+        for b in 0u64..max_b {
+            let hit_opt = bvh_intersect_closest_raw(nodes, tris, origin, dir, cfg.max_distance)
+            let .Some(hit) = hit_opt else {
+                escaped = true
+                break
+            }
+            acc.total_bounces += 1u64
+            let seg_d = hit.t
+            total_dist += seg_d
+            let hit_p = origin.add(dir.scale(seg_d))
+            let n = pe_math.Vec3.from_array(hit.normal)
+            let mi = hit.mat_idx.to_u64()
+            let mat = if mi < n_mats { mats[mi] } else { AcousticMaterial.concrete() }
+
+            if b > 0u64 {
+                acc.seg_dist_sum += seg_d.to_f64()
+                acc.seg_count += 1u64
+            }
+
+            // Air + surface reflection energy attenuation (3-band)
+            let air_l = fast_exp_neg(AIR_ATTEN_NP_LOW * seg_d)
+            let air_m = fast_exp_neg(AIR_ATTEN_NP_MID * seg_d)
+            let air_h = fast_exp_neg(AIR_ATTEN_NP_HIGH * seg_d)
+            e_low = e_low * air_l * (1.0f32 - mat.absorb_low)
+            e_mid = e_mid * air_m * (1.0f32 - mat.absorb_mid)
+            e_high = e_high * air_h * (1.0f32 - mat.absorb_high)
+
+            let arrival_t = total_dist * inv_c
+            acc.bounce_e_low[b] += e_low.to_f64()
+            acc.bounce_e_mid[b] += e_mid.to_f64()
+            acc.bounce_e_high[b] += e_high.to_f64()
+            acc.bounce_t_mid[b] += arrival_t.to_f64() * e_mid.to_f64()
+            acc.bounce_hits[b] += 1u64
+
+            let bin_f = arrival_t * inv_bin_s
+            let bin_i = if bin_f < 0.0f32 { 0u64 } else { bin_f.to_u64() }
+            if bin_i < ACOUSTIC_EDC_BINS {
+                acc.eir_low[bin_i] += e_low
+                acc.eir_mid[bin_i] += e_mid
+                acc.eir_high[bin_i] += e_high
+            }
+            if arrival_t <= 0.080f32 {
+                acc.early_energy += e_mid.to_f64()
+            } else {
+                acc.late_energy += e_mid.to_f64()
+            }
+
+            if b == 0u64 {
+                insert_plane_candidate(mut acc.planes, hit_p, n, hit.mat_idx, hit.group_id)
+            }
+
+            let spec_dir = reflect_vec(dir, n)
+
+            // NEE specular early reflection capture for orders 2..3 (order 1 is exact Image-Source!)
+            if (b == 1u64 || b == 2u64) && acc.stochastic_taps.len() < 32u64 {
+                let to_src = source.sub(hit_p)
+                let d_sq = to_src.length_squared()
+                if d_sq > 0.0025f32 && d_sq < cfg.max_distance * cfg.max_distance {
+                    let inv_ds = 1.0f32 / std.f32.sqrt(d_sq)
+                    let u_src = to_src.scale(inv_ds)
+                    let cos_n = u_src.dot(n)
+                    let spec_align = u_src.dot(spec_dir)
+                    let spec_thresh = if b == 1u64 { 0.93f32 } else { 0.89f32 }
+                    if cos_n > 0.05f32 && spec_align > spec_thresh {
+                        let d_src = d_sq * inv_ds
+                        let shadow_origin = hit_p.add(n.scale(ACOUSTIC_RAY_BIAS))
+                        if !bvh_intersect_any_raw(nodes, tris, shadow_origin, u_src, d_src - ACOUSTIC_RAY_BIAS * 2.0f32) {
+                            let path_d = total_dist + d_src
+                            let delay_s = path_d * inv_c
+                            let inv_d = 1.0f32 / pe_math.f32_max(path_d, 1.0f32)
+                            let air2_l = fast_exp_neg(0.5f32 * AIR_ATTEN_NP_LOW * d_src)
+                            let air2_m = fast_exp_neg(0.5f32 * AIR_ATTEN_NP_MID * d_src)
+                            let air2_h = fast_exp_neg(0.5f32 * AIR_ATTEN_NP_HIGH * d_src)
+                            let lobe = pe_math.f32_clamp((spec_align - spec_thresh) / (1.0f32 - spec_thresh), 0.1f32, 1.0f32)
+                            let scale = inv_d * (0.35f32 + 0.65f32 * lobe)
+                            acc.stochastic_taps.push(pe_plugin.EarlyReflectionTap {
+                                delay_s,
+                                distance: path_d,
+                                dir: dir0.to_array(),
+                                gain_low: std.f32.sqrt(pe_math.f32_max(e_low, 0.0f32)) * air2_l * scale,
+                                gain_mid: std.f32.sqrt(pe_math.f32_max(e_mid, 0.0f32)) * air2_m * scale,
+                                gain_high: std.f32.sqrt(pe_math.f32_max(e_high, 0.0f32)) * air2_h * scale,
+                                order: (b + 1u64).to_u32(),
+                                group_id: hit.group_id,
+                            })
+                        }
+                    }
+                }
+            }
+
+            if e_low < 1.0e-6f32 && e_mid < 1.0e-6f32 && e_high < 1.0e-6f32 { break }
+
+            // Deterministic 2D R2 low-discrepancy sequence + Cranley-Patterson rotation
+            let sample_f = (r + 1u32 + b.to_u32() * 97u32).to_f32()
+            let h_seed = qmc_mix_ray_bounce(cfg.seed, r, b.to_u32())
+            let cp1 = qmc_u32_to_unit(h_seed)
+            let cp2 = qmc_u32_to_unit(qmc_hash_u32(h_seed ^ 0x165667b1u32))
+            let r1 = sample_f * 0.7548776662f32 + cp1
+            let u1w = r1 - std.f32.floor(r1)
+            let r2 = sample_f * 0.5698402910f32 + cp2
+            let u2w = r2 - std.f32.floor(r2)
+            let u_scat = qmc_u32_to_unit(qmc_hash_u32(h_seed ^ 0x5bd1e995u32))
+
+            let next_dir = if u_scat < mat.scattering {
+                sample_cosine_hemisphere(n, u1w, u2w)
+            } else {
+                let diff_d = sample_cosine_hemisphere(n, u1w, u2w)
+                let roughness = mat.scattering * 0.25f32
+                let blended = spec_dir.lerp(diff_d, roughness).normalize_or_zero()
+                if blended.dot(n) <= 0.01f32 { spec_dir } else { blended }
+            }
+
+            origin = hit_p.add(n.scale(ACOUSTIC_RAY_BIAS))
+            dir = next_dir
+        }
+
+        if escaped { acc.escaped_rays += 1u64 }
+    }
+    move acc
+}
+
+// ============================================================================
+// Exact Hybrid 1st- and 2nd-Order Image-Source Early Reflections
+// ============================================================================
+
+@inline
+priv fn mirror_point_plane(pt: pe_math.Vec3, p_plane: pe_math.Vec3, n: pe_math.Vec3) -> pe_math.Vec3 {
+    let dist = pt.sub(p_plane).dot(n)
+    pt.sub(n.scale(2.0f32 * dist))
+}
+
+@deterministic
+priv fn try_image_source_order1(
+    bvh: AcousticBvh,
+    source: pe_math.Vec3,
+    listener: pe_math.Vec3,
+    pl: PlaneCandidate,
+    c_snd: f32,
+) -> Option<pe_plugin.EarlyReflectionTap> {
+    let pp = pe_math.Vec3.from_array(pl.point)
+    let n = pe_math.Vec3.from_array(pl.normal)
+    let d_l = listener.sub(pp).dot(n)
+    let d_s = source.sub(pp).dot(n)
+    if d_l <= 0.02f32 || d_s <= 0.02f32 { return .None }
+
+    let img = mirror_point_plane(source, pp, n)
+    let to_img = img.sub(listener)
+    let total_d = to_img.length()
+    if total_d < 0.05f32 { return .None }
+    let u = to_img.scale(1.0f32 / total_d)
+    let denom = u.dot(n)
+    if denom >= -1.0e-5f32 { return .None }
+
+    let t1 = -d_l / denom
+    if t1 <= 0.02f32 || t1 >= total_d - 0.02f32 { return .None }
+    let q = listener.add(u.scale(t1))
+
+    let nodes = bvh.nodes.view_of()
+    let tris = bvh.tris.view_of()
+    let .Some(hit1) = bvh_intersect_closest_raw(nodes, tris, listener, u, t1 + 0.05f32) else { return .None }
+    if std.f32.abs(hit1.t - t1) > 0.04f32 { return .None }
+    if pe_math.Vec3.from_array(hit1.normal).dot(n) < 0.98f32 { return .None }
+
+    let leg2 = source.sub(q)
+    let d2 = leg2.length()
+    if d2 < 0.02f32 { return .None }
+    let u2 = leg2.scale(1.0f32 / d2)
+    if bvh_intersect_any_raw(nodes, tris, q.add(n.scale(ACOUSTIC_RAY_BIAS)), u2, d2 - ACOUSTIC_RAY_BIAS * 2.0f32) {
+        return .None
+    }
+
+    let mat = bvh.material_at(hit1.mat_idx)
+    let inv_d = 1.0f32 / pe_math.f32_max(total_d, 1.0f32)
+    let spec_w = 1.0f32 - 0.4f32 * mat.scattering
+    let gl = std.f32.sqrt(1.0f32 - mat.absorb_low) * fast_exp_neg(0.5f32 * AIR_ATTEN_NP_LOW * total_d) * inv_d * spec_w
+    let gm = std.f32.sqrt(1.0f32 - mat.absorb_mid) * fast_exp_neg(0.5f32 * AIR_ATTEN_NP_MID * total_d) * inv_d * spec_w
+    let gh = std.f32.sqrt(1.0f32 - mat.absorb_high) * fast_exp_neg(0.5f32 * AIR_ATTEN_NP_HIGH * total_d) * inv_d * spec_w
+
+    .Some(pe_plugin.EarlyReflectionTap {
+        delay_s: total_d / c_snd,
+        distance: total_d,
+        dir: u.to_array(),
+        gain_low: gl,
+        gain_mid: gm,
+        gain_high: gh,
+        order: 1u32,
+        group_id: hit1.group_id,
+    })
+}
+
+@deterministic
+priv fn try_image_source_order2(
+    bvh: AcousticBvh,
+    source: pe_math.Vec3,
+    listener: pe_math.Vec3,
+    pl_a: PlaneCandidate,
+    pl_b: PlaneCandidate,
+    c_snd: f32,
+) -> Option<pe_plugin.EarlyReflectionTap> {
+    let pa = pe_math.Vec3.from_array(pl_a.point)
+    let na = pe_math.Vec3.from_array(pl_a.normal)
+    let pb = pe_math.Vec3.from_array(pl_b.point)
+    let nb = pe_math.Vec3.from_array(pl_b.normal)
+    if listener.sub(pa).dot(na) <= 0.02f32 || source.sub(pb).dot(nb) <= 0.02f32 { return .None }
+
+    let img_b = mirror_point_plane(source, pb, nb)
+    let img_ab = mirror_point_plane(img_b, pa, na)
+    let to_img = img_ab.sub(listener)
+    let total_d = to_img.length()
+    if total_d < 0.1f32 { return .None }
+    let u1 = to_img.scale(1.0f32 / total_d)
+    let denom_a = u1.dot(na)
+    if denom_a >= -1.0e-5f32 { return .None }
+    let t1 = -listener.sub(pa).dot(na) / denom_a
+    if t1 <= 0.02f32 || t1 >= total_d - 0.04f32 { return .None }
+    let qa = listener.add(u1.scale(t1))
+
+    let nodes = bvh.nodes.view_of()
+    let tris = bvh.tris.view_of()
+    let .Some(hit_a) = bvh_intersect_closest_raw(nodes, tris, listener, u1, t1 + 0.05f32) else { return .None }
+    if std.f32.abs(hit_a.t - t1) > 0.04f32 || pe_math.Vec3.from_array(hit_a.normal).dot(na) < 0.98f32 { return .None }
+
+    let to_ib = img_b.sub(qa)
+    let rem_d = to_ib.length()
+    if rem_d < 0.05f32 { return .None }
+    let u2 = to_ib.scale(1.0f32 / rem_d)
+    let denom_b = u2.dot(nb)
+    if denom_b >= -1.0e-5f32 { return .None }
+    let t2 = -qa.sub(pb).dot(nb) / denom_b
+    if t2 <= 0.02f32 || t2 >= rem_d - 0.02f32 { return .None }
+    let qb = qa.add(u2.scale(t2))
+
+    let .Some(hit_b) = bvh_intersect_closest_raw(nodes, tris, qa.add(na.scale(ACOUSTIC_RAY_BIAS)), u2, t2 + 0.05f32) else { return .None }
+    if std.f32.abs(hit_b.t - t2) > 0.04f32 || pe_math.Vec3.from_array(hit_b.normal).dot(nb) < 0.98f32 { return .None }
+
+    let leg3 = source.sub(qb)
+    let d3 = leg3.length()
+    if d3 < 0.02f32 { return .None }
+    let u3 = leg3.scale(1.0f32 / d3)
+    if bvh_intersect_any_raw(nodes, tris, qb.add(nb.scale(ACOUSTIC_RAY_BIAS)), u3, d3 - ACOUSTIC_RAY_BIAS * 2.0f32) {
+        return .None
+    }
+
+    let ma = bvh.material_at(hit_a.mat_idx)
+    let mb = bvh.material_at(hit_b.mat_idx)
+    let inv_d = 1.0f32 / pe_math.f32_max(total_d, 1.0f32)
+    let spec_w = (1.0f32 - 0.4f32 * ma.scattering) * (1.0f32 - 0.4f32 * mb.scattering)
+    let gl = std.f32.sqrt((1.0f32 - ma.absorb_low) * (1.0f32 - mb.absorb_low)) * fast_exp_neg(0.5f32 * AIR_ATTEN_NP_LOW * total_d) * inv_d * spec_w
+    let gm = std.f32.sqrt((1.0f32 - ma.absorb_mid) * (1.0f32 - mb.absorb_mid)) * fast_exp_neg(0.5f32 * AIR_ATTEN_NP_MID * total_d) * inv_d * spec_w
+    let gh = std.f32.sqrt((1.0f32 - ma.absorb_high) * (1.0f32 - mb.absorb_high)) * fast_exp_neg(0.5f32 * AIR_ATTEN_NP_HIGH * total_d) * inv_d * spec_w
+
+    .Some(pe_plugin.EarlyReflectionTap {
+        delay_s: total_d / c_snd,
+        distance: total_d,
+        dir: u1.to_array(),
+        gain_low: gl,
+        gain_mid: gm,
+        gain_high: gh,
+        order: 2u32,
+        group_id: hit_a.group_id,
+    })
+}
+
+priv fn merge_early_tap(mut taps: Vec<pe_plugin.EarlyReflectionTap>, cand: pe_plugin.EarlyReflectionTap) {
+    let cd = pe_math.Vec3.from_array(cand.dir)
+    for i in 0u64..taps.len() {
+        let ex = taps[i]
+        let ed = pe_math.Vec3.from_array(ex.dir)
+        if std.f32.abs(ex.delay_s - cand.delay_s) < 0.0015f32 && ed.dot(cd) > 0.94f32 {
+            if cand.order < ex.order || (cand.order == ex.order && cand.gain_mid > ex.gain_mid) {
+                taps[i] = cand
+            }
+            return
+        }
+    }
+    taps.push(cand)
+}
+
+priv fn sort_early_taps(mut taps: Vec<pe_plugin.EarlyReflectionTap>) {
+    for i in 1u64..taps.len() {
+        let key = taps[i]
+        let j = i
+        while j > 0u64 {
+            let prev = taps[j - 1u64]
+            let before = key.delay_s < prev.delay_s
+                || (key.delay_s == prev.delay_s && (key.order < prev.order
+                    || (key.order == prev.order && key.group_id < prev.group_id)))
+            if before {
+                taps[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        taps[j] = key
+    }
+}
+
+priv fn sort_planes_by_hits_desc(mut planes: Vec<PlaneCandidate>) {
+    for i in 1u64..planes.len() {
+        let key = planes[i]
+        let j = i
+        while j > 0u64 {
+            let prev = planes[j - 1u64]
+            let higher = key.hits > prev.hits || (key.hits == prev.hits && key.group_id < prev.group_id)
+            if higher {
+                planes[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        planes[j] = key
+    }
+}
+
+// ============================================================================
+// Schroeder Backward-Integrated EDC & 3-Band Automatic RT60 Estimator
+// ============================================================================
+
+@deterministic
+priv fn estimate_decay_lambda(
+    bounce_e: [f64; 8],
+    bounce_t: [f64; 8],
+    bounce_hits: [u64; 8],
+    max_b: u64,
+    ray_count_f: f64,
+) -> f64 {
+    let xs: [f64; 8] = [0.0; 8]
+    let ys: [f64; 8] = [0.0; 8]
+    let n = 0u64
+    for b in 0u64..max_b {
+        if bounce_hits[b] == 0u64 { break }
+        let avg_e = bounce_e[b] / ray_count_f
+        if avg_e <= 1.0e-9 { break }
+        let t_b = bounce_t[b]
+        if n > 0u64 && t_b <= xs[n - 1u64] + 1.0e-5 { continue }
+        xs[n] = t_b
+        ys[n] = pe_math.libm_log(avg_e)
+        n += 1u64
+    }
+    if n >= 2u64 {
+        let mx = 0.0
+        let my = 0.0
+        for i in 0u64..n { mx += xs[i]; my += ys[i] }
+        mx /= n.to_f64()
+        my /= n.to_f64()
+        let num = 0.0
+        let den = 0.0
+        for i in 0u64..n {
+            let dx = xs[i] - mx
+            num += dx * (ys[i] - my)
+            den += dx * dx
+        }
+        if den > 1.0e-10 {
+            let lam = -(num / den)
+            if lam > 0.1 { return pe_math.f64_clamp(lam, 0.2, 280.0) }
+        }
+    }
+    if n == 1u64 && xs[0u64] > 1.0e-4 {
+        let lam1 = -ys[0u64] / xs[0u64]
+        return pe_math.f64_clamp(pe_math.f64_max(lam1, 60.0), 60.0, 280.0)
+    }
+    276.3
+}
+
+@deterministic
+priv fn schroeder_edc_and_rt60(
+    traced_eir: [f64],
+    traced_bin_s: f64,
+    horizon_s: f64,
+    horizon_e: f64,
+    lambda: f64,
+    edc_bin_s: f64,
+) -> (Vec<f32>, f32) {
+    let eir: [f64; 128] = [0.0; 128]
+    for j in 0u64..traced_eir.len() {
+        let t_mid = (j.to_f64() + 0.5) * traced_bin_s
+        if t_mid <= horizon_s && traced_eir[j] > 0.0 {
+            let dst = (t_mid / edc_bin_s).to_u64()
+            if dst < ACOUSTIC_EDC_BINS { eir[dst] += traced_eir[j] }
+        }
+    }
+    let lam = pe_math.f64_max(lambda, 0.2)
+    let e_h = pe_math.f64_max(horizon_e, 1.0e-12)
+    let tail_scale = e_h * lam * edc_bin_s
+    for i in 0u64..ACOUSTIC_EDC_BINS {
+        let t_mid = (i.to_f64() + 0.5) * edc_bin_s
+        if t_mid > horizon_s {
+            eir[i] += tail_scale * pe_math.libm_exp(-lam * (t_mid - horizon_s))
+        }
+    }
+    let t_end = ACOUSTIC_EDC_BINS.to_f64() * edc_bin_s
+    let rem = if t_end > horizon_s { e_h * pe_math.libm_exp(-lam * (t_end - horizon_s)) } else { e_h }
+
+    let edc_raw: [f64; 128] = [0.0; 128]
+    let acc = rem
+    let idx = ACOUSTIC_EDC_BINS
+    while idx > 0u64 {
+        idx -= 1u64
+        acc += eir[idx]
+        edc_raw[idx] = acc
+    }
+
+    let edc_out = Vec.filled<f32>(ACOUSTIC_EDC_BINS, 0.0f32)
+    let norm0 = edc_raw[0u64]
+    if norm0 <= 1.0e-18 { return (move edc_out, 0.05f32) }
+
+    let sx = 0.0; let sy = 0.0; let sxx = 0.0; let sxy = 0.0; let fit_n = 0u64
+    let inv_ln10 = 10.0 / 2.3025850929940459
+    for i in 0u64..ACOUSTIC_EDC_BINS {
+        let ratio = edc_raw[i] / norm0
+        edc_out[i] = ratio.to_f32()
+        if ratio > 1.0e-8 {
+            let db = inv_ln10 * pe_math.libm_log(ratio)
+            if db <= -5.0 && db >= -35.0 {
+                let t = i.to_f64() * edc_bin_s
+                sx += t; sy += db; sxx += t * t; sxy += t * db; fit_n += 1u64
+            }
+        }
+    }
+    if fit_n < 3u64 {
+        sx = 0.0; sy = 0.0; sxx = 0.0; sxy = 0.0; fit_n = 0u64
+        for i in 0u64..ACOUSTIC_EDC_BINS {
+            let ratio = edc_raw[i] / norm0
+            if ratio > 1.0e-8 {
+                let db = inv_ln10 * pe_math.libm_log(ratio)
+                if db <= -2.0 && db >= -22.0 {
+                    let t = i.to_f64() * edc_bin_s
+                    sx += t; sy += db; sxx += t * t; sxy += t * db; fit_n += 1u64
+                }
+            }
+        }
+    }
+    let rt60 = if fit_n >= 3u64 {
+        let nf = fit_n.to_f64()
+        let den = nf * sxx - sx * sx
+        if den > 1.0e-12 {
+            let slope_db = (nf * sxy - sx * sy) / den
+            if slope_db < -0.5 { -60.0 / slope_db } else { 13.815510557964274 / lam }
+        } else {
+            13.815510557964274 / lam
+        }
+    } else {
+        13.815510557964274 / lam
+    }
+    (move edc_out, pe_math.f64_clamp(rt60, 0.05, 15.0).to_f32())
+}

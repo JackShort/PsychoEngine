@@ -1,0 +1,579 @@
+/// The configuration of sources, fields, nozzles, watchers and colliders.
+namespace pe_fluids
+
+// ============================================================================
+// Sub-Configs: RadiatorConfig, DetailConfig, NozzleConfig, SourceConfig,
+//              ColliderConfig, FieldConfig, WatcherConfig, RegionConfig, FluidsConfig
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RadiatorConfig {
+    pub enabled: bool
+    pub ambient_k: f32
+    pub full_heat_k: f32
+    pub emissivity: f32
+    pub area_per_m3: f32
+    pub cutoff_lux: f32
+    pub max_radius: f32
+    pub scattering: f32
+    pub priority: u32
+}
+
+pub fn RadiatorConfig.default() -> RadiatorConfig {
+    RadiatorConfig {
+        enabled: false
+        ambient_k: 293.15f32
+        full_heat_k: 2100.0f32
+        emissivity: 0.75f32
+        area_per_m3: 0.01f32
+        cutoff_lux: 1.0f32
+        max_radius: 12.0f32
+        scattering: 0.35f32
+        priority: 5u32
+    }
+}
+
+pub fn RadiatorConfig.validate(r: RadiatorConfig) fails { FluidsError } {
+    if !in_range_f32(r.ambient_k, 150.0f32, 500.0f32)
+        || !in_range_f32(r.full_heat_k, 600.0f32, 3200.0f32)
+        || !in_range_f32(r.emissivity, 0.0f32, 1.0f32)
+        || !in_range_f32(r.area_per_m3, 0.0f32, 100.0f32)
+        || !in_range_f32(r.cutoff_lux, 0.01f32, 500.0f32)
+        || !in_range_f32(r.max_radius, 0.1f32, 100.0f32)
+        || !in_range_f32(r.scattering, 0.0f32, 4.0f32)
+        || r.priority > 65_535u32
+    {
+        fail fluid_err("fluids radiator parameter out of valid range")
+    }
+}
+
+pub fn RadiatorConfig.from_json(v: std.json.Value) -> RadiatorConfig fails { FluidsError } {
+    let out = RadiatorConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "enabled" { out.enabled = parse_bool_val(val, k)? }
+                else if k == "ambientK" { out.ambient_k = parse_f32_val(val, k)? }
+                else if k == "fullHeatK" { out.full_heat_k = parse_f32_val(val, k)? }
+                else if k == "emissivity" { out.emissivity = parse_f32_val(val, k)? }
+                else if k == "areaPerM3" { out.area_per_m3 = parse_f32_val(val, k)? }
+                else if k == "cutoffLux" { out.cutoff_lux = parse_f32_val(val, k)? }
+                else if k == "maxRadius" { out.max_radius = parse_f32_val(val, k)? }
+                else if k == "scattering" { out.scattering = parse_f32_val(val, k)? }
+                else if k == "priority" { out.priority = parse_u32_val(val, k)? }
+                else { fail fluid_err("unknown radiator property $k") }
+            }
+        }
+        _ => fail fluid_err("radiator expects a JSON object")
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct DetailConfig {
+    pub enabled: bool
+    pub share: u32
+    pub follow: f32
+    pub shadow: f32
+    pub turbulence: f32
+    pub fuel_ratio: f32
+    pub ignition: f32
+    pub burn_rate: f32
+    pub cooling_gain: f32
+    pub buoyancy_gain: f32
+    pub heat_release: f32
+    pub expansion: f32
+    pub soot: f32
+    pub flame_k: f32
+    pub cohesion: f32
+    pub yield_stress: f32
+    pub splash: f32
+    pub foam: f32
+    pub capacity: f32
+    pub bricks: Option<u32>
+    pub particles: Option<u32>
+}
+
+pub fn DetailConfig.default() -> DetailConfig {
+    DetailConfig {
+        enabled: true
+        share: 1u32
+        follow: 0.6f32
+        shadow: 1.0f32
+        turbulence: 0.0f32
+        fuel_ratio: 0.0f32
+        ignition: 0.15f32
+        burn_rate: 3.0f32
+        cooling_gain: 1.0f32
+        buoyancy_gain: 1.0f32
+        heat_release: 1.6f32
+        expansion: 0.8f32
+        soot: 0.6f32
+        flame_k: 1900.0f32
+        cohesion: 0.0f32
+        yield_stress: 0.0f32
+        splash: 0.95f32
+        foam: 0.6f32
+        capacity: 0.0f32
+        bricks: .None
+        particles: .None
+    }
+}
+
+pub fn DetailConfig.validate(d: DetailConfig) fails { FluidsError } {
+    if d.bricks is .Some(b) {
+        if b < MIN_DETAIL_BRICKS || b > MAX_DETAIL_BRICKS {
+            fail fluid_err("fluids detail.bricks out of valid range")
+        }
+    }
+    if d.particles is .Some(p) {
+        if p < MIN_DETAIL_PARTICLES || p > MAX_DETAIL_PARTICLES {
+            fail fluid_err("fluids detail.particles out of valid range")
+        }
+    }
+    if d.share < 1u32 || d.share > MAX_DETAIL_SLOTS.to_u32()
+        || !in_range_f32(d.follow, 0.0f32, 20.0f32)
+        || !in_range_f32(d.shadow, 0.0f32, 1.0f32)
+        || !in_range_f32(d.turbulence, 0.0f32, 40.0f32)
+        || !in_range_f32(d.fuel_ratio, 0.0f32, 20.0f32)
+        || !in_range_f32(d.ignition, 0.0f32, 1.0f32)
+        || !in_range_f32(d.burn_rate, 0.0f32, 60.0f32)
+        || !in_range_f32(d.cooling_gain, 0.0f32, 50.0f32)
+        || !in_range_f32(d.buoyancy_gain, 0.0f32, 10.0f32)
+        || !in_range_f32(d.heat_release, 0.0f32, 20.0f32)
+        || !in_range_f32(d.expansion, 0.0f32, 10.0f32)
+        || !in_range_f32(d.soot, 0.0f32, 10.0f32)
+        || !in_range_f32(d.flame_k, 800.0f32, 6000.0f32)
+        || !in_range_f32(d.cohesion, 0.0f32, 50.0f32)
+        || !in_range_f32(d.yield_stress, 0.0f32, 5000.0f32)
+        || !in_range_f32(d.splash, 0.0f32, 1.0f32)
+        || !in_range_f32(d.foam, 0.0f32, 4.0f32)
+        || !in_range_f32(d.capacity, 0.0f32, 1_000_000.0f32)
+    {
+        fail fluid_err("fluids detail parameter out of valid range")
+    }
+}
+
+pub fn DetailConfig.from_json(v: std.json.Value) -> DetailConfig fails { FluidsError } {
+    let out = DetailConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "enabled" { out.enabled = parse_bool_val(val, k)? }
+                else if k == "share" { out.share = parse_u32_val(val, k)? }
+                else if k == "follow" { out.follow = parse_f32_val(val, k)? }
+                else if k == "shadow" { out.shadow = parse_f32_val(val, k)? }
+                else if k == "turbulence" { out.turbulence = parse_f32_val(val, k)? }
+                else if k == "fuelRatio" { out.fuel_ratio = parse_f32_val(val, k)? }
+                else if k == "ignition" { out.ignition = parse_f32_val(val, k)? }
+                else if k == "burnRate" { out.burn_rate = parse_f32_val(val, k)? }
+                else if k == "coolingGain" { out.cooling_gain = parse_f32_val(val, k)? }
+                else if k == "buoyancyGain" { out.buoyancy_gain = parse_f32_val(val, k)? }
+                else if k == "heatRelease" { out.heat_release = parse_f32_val(val, k)? }
+                else if k == "expansion" { out.expansion = parse_f32_val(val, k)? }
+                else if k == "soot" { out.soot = parse_f32_val(val, k)? }
+                else if k == "flameK" { out.flame_k = parse_f32_val(val, k)? }
+                else if k == "cohesion" { out.cohesion = parse_f32_val(val, k)? }
+                else if k == "yieldStress" { out.yield_stress = parse_f32_val(val, k)? }
+                else if k == "splash" { out.splash = parse_f32_val(val, k)? }
+                else if k == "foam" { out.foam = parse_f32_val(val, k)? }
+                else if k == "capacity" { out.capacity = parse_f32_val(val, k)? }
+                else if k == "bricks" { out.bricks = .Some(parse_u32_val(val, k)?) }
+                else if k == "particles" { out.particles = .Some(parse_u32_val(val, k)?) }
+                else { fail fluid_err("unknown detail property $k") }
+            }
+        }
+        _ => fail fluid_err("detail expects a JSON object")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct NozzleConfig {
+    pub shape: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub target: Option<str>
+}
+
+pub fn NozzleConfig.default() -> NozzleConfig {
+    NozzleConfig {
+        shape: 2u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        target: .None
+    }
+}
+
+pub fn NozzleConfig.clone_val(n: NozzleConfig) -> NozzleConfig {
+    NozzleConfig {
+        shape: n.shape
+        center: n.center
+        half: n.half
+        rotation: n.rotation
+        velocity: n.velocity
+        target: match n.target { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+pub fn NozzleConfig.validate(n: NozzleConfig) fails { FluidsError } {
+    if n.shape < 1u32 || n.shape > 4u32
+        || !valid_point(n.center)
+        || !valid_extents(n.half)
+        || !check_unit_quat(n.rotation)
+        || !valid_velocity(n.velocity)
+    {
+        fail fluid_err("fluids nozzle parameter out of valid range")
+    }
+}
+
+pub fn NozzleConfig.from_json(v: std.json.Value) -> NozzleConfig fails { FluidsError } {
+    let out = NozzleConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "shape" { out.shape = parse_u32_val(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "half" { out.half = parse_vec3_val(val, k)? }
+                else if k == "rotation" { out.rotation = parse_quat_val(val, k)? }
+                else if k == "velocity" { out.velocity = parse_vec3_val(val, k)? }
+                else if k == "target" {
+                    let .Some(s) = val.as_str() else { fail fluid_err("nozzle.target expects string") }
+                    out.target = .Some(s.clone())
+                }
+                else { fail fluid_err("unknown nozzle property $k") }
+            }
+        }
+        _ => fail fluid_err("nozzle expects a JSON object")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SourceConfig {
+    pub id: IdSpec
+    pub shape: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub target: Option<str>
+    pub flow_m3s: f32
+    pub heat: f32
+    pub concentration: f32
+    pub start: u32
+    pub end: u32
+    pub ramp_ticks: u32
+    pub pulse_ticks: u32
+    pub duty: f32
+    pub seed: u32
+    pub supply: u32
+    pub nozzle: Option<NozzleConfig>
+}
+
+pub fn SourceConfig.default() -> SourceConfig {
+    SourceConfig {
+        id: IdSpec.Num { num: 1u32 }
+        shape: 1u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        target: .None
+        flow_m3s: 0.0f32
+        heat: 0.0f32
+        concentration: 1.0f32
+        start: 0u32
+        end: 0u32
+        ramp_ticks: 0u32
+        pulse_ticks: 0u32
+        duty: 1.0f32
+        seed: 0u32
+        supply: 0u32
+        nozzle: .None
+    }
+}
+
+pub fn SourceConfig.clone_val(s: SourceConfig) -> SourceConfig {
+    SourceConfig {
+        id: s.id.clone_val()
+        shape: s.shape
+        center: s.center
+        half: s.half
+        rotation: s.rotation
+        velocity: s.velocity
+        target: match s.target { .Some(t) => .Some(t.clone()), .None => .None }
+        flow_m3s: s.flow_m3s
+        heat: s.heat
+        concentration: s.concentration
+        start: s.start
+        end: s.end
+        ramp_ticks: s.ramp_ticks
+        pulse_ticks: s.pulse_ticks
+        duty: s.duty
+        seed: s.seed
+        supply: s.supply
+        nozzle: match s.nozzle { .Some(nz) => .Some(nz.clone_val()), .None => .None }
+    }
+}
+
+pub fn SourceConfig.from_json(v: std.json.Value) -> SourceConfig fails { FluidsError } {
+    let out = SourceConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "id" { out.id = IdSpec.from_json(val, k)? }
+                else if k == "shape" { out.shape = parse_u32_val(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "half" { out.half = parse_vec3_val(val, k)? }
+                else if k == "rotation" { out.rotation = parse_quat_val(val, k)? }
+                else if k == "velocity" { out.velocity = parse_vec3_val(val, k)? }
+                else if k == "target" {
+                    let .Some(s) = val.as_str() else { fail fluid_err("source.target expects string") }
+                    out.target = .Some(s.clone())
+                }
+                else if k == "flowM3s" { out.flow_m3s = parse_f32_val(val, k)? }
+                else if k == "heat" { out.heat = parse_f32_val(val, k)? }
+                else if k == "concentration" { out.concentration = parse_f32_val(val, k)? }
+                else if k == "start" { out.start = parse_u32_val(val, k)? }
+                else if k == "end" { out.end = parse_u32_val(val, k)? }
+                else if k == "rampTicks" { out.ramp_ticks = parse_u32_val(val, k)? }
+                else if k == "pulseTicks" { out.pulse_ticks = parse_u32_val(val, k)? }
+                else if k == "duty" { out.duty = parse_f32_val(val, k)? }
+                else if k == "seed" { out.seed = parse_u32_val(val, k)? }
+                else if k == "supply" { out.supply = parse_u32_val(val, k)? }
+                else if k == "nozzle" { out.nozzle = .Some(NozzleConfig.from_json(val)?) }
+                else { fail fluid_err("unknown source property $k") }
+            }
+        }
+        _ => fail fluid_err("source expects a JSON object")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ColliderConfig {
+    pub id: IdSpec
+    pub shape: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub target: Option<str>
+}
+
+pub fn ColliderConfig.default() -> ColliderConfig {
+    ColliderConfig {
+        id: IdSpec.Num { num: 1u32 }
+        shape: 1u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        target: .None
+    }
+}
+
+pub fn ColliderConfig.clone_val(c: ColliderConfig) -> ColliderConfig {
+    ColliderConfig {
+        id: c.id.clone_val()
+        shape: c.shape
+        center: c.center
+        half: c.half
+        rotation: c.rotation
+        velocity: c.velocity
+        target: match c.target { .Some(t) => .Some(t.clone()), .None => .None }
+    }
+}
+
+pub fn ColliderConfig.from_json(v: std.json.Value) -> ColliderConfig fails { FluidsError } {
+    let out = ColliderConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "id" { out.id = IdSpec.from_json(val, k)? }
+                else if k == "shape" { out.shape = parse_u32_val(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "half" { out.half = parse_vec3_val(val, k)? }
+                else if k == "rotation" { out.rotation = parse_quat_val(val, k)? }
+                else if k == "velocity" { out.velocity = parse_vec3_val(val, k)? }
+                else if k == "target" {
+                    let .Some(s) = val.as_str() else { fail fluid_err("collider.target expects string") }
+                    out.target = .Some(s.clone())
+                }
+                else { fail fluid_err("unknown collider property $k") }
+            }
+        }
+        _ => fail fluid_err("collider expects a JSON object")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct FieldConfig {
+    pub id: IdSpec
+    pub kind: u32
+    pub operation: u32
+    pub priority: u32
+    pub start: u32
+    pub end: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub axis: [f32; 3]
+    pub vector: [f32; 3]
+    pub strength: f32
+    pub falloff: f32
+}
+
+pub fn FieldConfig.default() -> FieldConfig {
+    FieldConfig {
+        id: IdSpec.Num { num: 1u32 }
+        kind: 1u32
+        operation: 1u32
+        priority: 0u32
+        start: 0u32
+        end: 0u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        axis: [0.0f32, 1.0f32, 0.0f32]
+        vector: ZERO
+        strength: 0.0f32
+        falloff: 1.0f32
+    }
+}
+
+pub fn FieldConfig.clone_val(f: FieldConfig) -> FieldConfig {
+    FieldConfig {
+        id: f.id.clone_val()
+        kind: f.kind
+        operation: f.operation
+        priority: f.priority
+        start: f.start
+        end: f.end
+        center: f.center
+        half: f.half
+        axis: f.axis
+        vector: f.vector
+        strength: f.strength
+        falloff: f.falloff
+    }
+}
+
+pub fn FieldConfig.from_json(v: std.json.Value) -> FieldConfig fails { FluidsError } {
+    let out = FieldConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "id" { out.id = IdSpec.from_json(val, k)? }
+                else if k == "kind" { out.kind = parse_u32_val(val, k)? }
+                else if k == "operation" { out.operation = parse_u32_val(val, k)? }
+                else if k == "priority" { out.priority = parse_u32_val(val, k)? }
+                else if k == "start" { out.start = parse_u32_val(val, k)? }
+                else if k == "end" { out.end = parse_u32_val(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "half" { out.half = parse_vec3_val(val, k)? }
+                else if k == "axis" { out.axis = parse_vec3_val(val, k)? }
+                else if k == "vector" { out.vector = parse_vec3_val(val, k)? }
+                else if k == "strength" { out.strength = parse_f32_val(val, k)? }
+                else if k == "falloff" { out.falloff = parse_f32_val(val, k)? }
+                else { fail fluid_err("unknown field property $k") }
+            }
+        }
+        _ => fail fluid_err("field expects a JSON object")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct WatcherConfig {
+    pub id: IdSpec
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub target: Option<str>
+    pub enter: f32
+    pub exit: f32
+}
+
+pub fn WatcherConfig.default() -> WatcherConfig {
+    WatcherConfig {
+        id: IdSpec.Num { num: 1u32 }
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        target: .None
+        enter: 0.6f32
+        exit: 0.4f32
+    }
+}
+
+pub fn WatcherConfig.clone_val(w: WatcherConfig) -> WatcherConfig {
+    WatcherConfig {
+        id: w.id.clone_val()
+        center: w.center
+        half: w.half
+        rotation: w.rotation
+        velocity: w.velocity
+        target: match w.target { .Some(t) => .Some(t.clone()), .None => .None }
+        enter: w.enter
+        exit: w.exit
+    }
+}
+
+pub fn WatcherConfig.from_json(v: std.json.Value) -> WatcherConfig fails { FluidsError } {
+    let out = WatcherConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "id" { out.id = IdSpec.from_json(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "half" { out.half = parse_vec3_val(val, k)? }
+                else if k == "rotation" { out.rotation = parse_quat_val(val, k)? }
+                else if k == "velocity" { out.velocity = parse_vec3_val(val, k)? }
+                else if k == "target" {
+                    let .Some(s) = val.as_str() else { fail fluid_err("watcher.target expects string") }
+                    out.target = .Some(s.clone())
+                }
+                else if k == "enter" { out.enter = parse_f32_val(val, k)? }
+                else if k == "exit" { out.exit = parse_f32_val(val, k)? }
+                else { fail fluid_err("unknown watcher property $k") }
+            }
+        }
+        _ => fail fluid_err("watcher expects a JSON object")
+    }
+    out
+}

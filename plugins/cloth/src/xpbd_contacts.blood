@@ -1,0 +1,517 @@
+/// Tethers, limits of travel, and cloth that meets itself or another cloth.
+namespace pe_cloth
+
+@deterministic @overflow(wrap)
+priv fn cpu_sh_hash_cell(cx: i32, cy: i32, cz: i32, mask: u64) -> u64 {
+    let h = (cx.to_u32() * 73_856_093u32)
+        ^ (cy.to_u32() * 19_349_663u32)
+        ^ (cz.to_u32() * 83_492_791u32)
+    h.to_u64() & mask
+}
+
+@deterministic
+priv fn cpu_sh_cell_coord(v: f32, inv_cell: f32) -> i32 {
+    pe_math.f32_clamp(std.f32.floor(v * inv_cell), -1.0e7f32, 1.0e7f32).to_i32()
+}
+
+@deterministic
+priv fn cpu_is_fan_neighbor(fans: [u32], node_i: u64, node_j: u32) -> bool {
+    let start = fans[node_i].to_u64()
+    let end = fans[node_i + 1u64].to_u64()
+    let at = start
+    while at < end {
+        if fans[at] == node_j || fans[at + 1u64] == node_j { return true }
+        at += 2u64
+    }
+    false
+}
+
+/// Fitted cloth can move a known distance from the skinned surface.
+/// Negative limits are loose. Pins interpolate in predict.
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn outside_travel(p: pe_math.Vec3, center: pe_math.Vec3, limit: f32) -> Option<pe_math.Vec3> {
+    if limit <= 0.0f32 { return .None }
+    let d = p.sub(center)
+    let length2 = d.length_squared()
+    if length2 <= limit*limit || length2 <= 1.0e-20f32 { return .None }
+    .Some(center.add(d.scale(limit/sqrt_f32(length2))))
+}
+
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn limit_pose_travel(limits: [f32], target: [pe_math.Vec3],
+    mut x: [f32], mut y: [f32], mut z: [f32]) {
+    for i in 0u64..limits.len() {
+        if outside_travel(pe_math.Vec3.new(x[i],y[i],z[i]),target[i],limits[i]) is .Some(q) {
+            x[i] = q.x
+            y[i] = q.y
+            z[i] = q.z
+        }
+    }
+}
+
+/// A collider proxy may be larger than the fitted body. Keep contact
+/// friction and bound the accepted speed by the post-friction speed so
+/// even a contradictory projection cannot add kinetic energy.
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn finish_pose_travel(limits: [f32], target: [pe_math.Vec3], last: bool, inv_dt: f32,
+    mut x: [f32], mut y: [f32], mut z: [f32], old_x: [f32], old_y: [f32], old_z: [f32],
+    mut vx: [f32], mut vy: [f32], mut vz: [f32]) {
+    for i in 0u64..limits.len() {
+        let p = target[i]
+        if last && limits[i] == 0.0f32 {
+            x[i] = p.x
+            y[i] = p.y
+            z[i] = p.z
+            continue
+        }
+        let current = pe_math.Vec3.new(x[i],y[i],z[i])
+        let .Some(q) = outside_travel(current,p,limits[i]) else { continue }
+        let prev = pe_math.Vec3.new(old_x[i],old_y[i],old_z[i])
+        let speed = pe_math.f32_min(40.0f32,vec_len(current.sub(prev))*inv_dt)
+        let v = vec_limit(q.sub(prev).scale(inv_dt),speed)
+        x[i] = q.x
+        y[i] = q.y
+        z[i] = q.z
+        vx[i] = v.x
+        vy[i] = v.y
+        vz[i] = v.z
+    }
+}
+
+/// Apply unilateral Long-Range Attachment (LRA) tether projection to SoA positions (mirror of `sim_xpbd.wgsl::solve_lra_node`).
+@deterministic
+priv fn apply_lra_tethers_soa(
+    tethers: [LraTether],
+    inv_m_v: [f32],
+    mut px_m: [f32],
+    mut py_m: [f32],
+    mut pz_m: [f32],
+    tether_scale: f32,
+    tether_stiffness: f32,
+) {
+    let scale = pe_math.f32_max(tether_scale, 0.01f32)
+    let stiff = pe_math.f32_clamp(tether_stiffness, 0.0f32, 1.0f32)
+    if stiff <= 0.0f32 { return }
+    let n = tethers.len()
+    for i in 0u64..n {
+        if inv_m_v[i] <= 0.0f32 { continue }
+        let t = tethers[i]
+        if t.anchor == CLOTH_TETHER_NONE || t.max_distance <= 0.0f32 { continue }
+        let a = t.anchor.to_u64()
+        let max_len = t.max_distance * scale
+        let dx = px_m[i] - px_m[a]
+        let dy = py_m[i] - py_m[a]
+        let dz = pz_m[i] - pz_m[a]
+        let d = sqrt_f32((dx * dx + dy * dy) + dz * dz)
+        if d > max_len && d > 1.0e-6f32 {
+            let pull = (d - max_len) * stiff / d
+            px_m[i] = px_m[i] - dx * pull
+            py_m[i] = py_m[i] - dy * pull
+            pz_m[i] = pz_m[i] - dz * pull
+        }
+    }
+}
+
+/// Deterministic 2-pass spatial-hash self-collision on SoA positions (CPU parity mirror of `sim_xpbd.wgsl`).
+@deterministic
+priv fn apply_self_collision_soa(
+    rest_v: [pe_math.Vec3],
+    fans: [u32],
+    inv_m_v: [f32],
+    mut px_m: [f32],
+    mut py_m: [f32],
+    mut pz_m: [f32],
+    mut ppx_m: [f32],
+    mut ppy_m: [f32],
+    mut ppz_m: [f32],
+    min_thick: f32,
+    stiffness: f32,
+    friction: f32,
+) {
+    let n = inv_m_v.len()
+    if n < 2u64 || min_thick <= 1.0e-6f32 { return }
+    let stiff = pe_math.f32_clamp(stiffness, 0.0f32, 1.0f32)
+    let cell_size = pe_math.f32_max(min_thick, 1.0e-4f32)
+    let inv_cell = 1.0f32 / cell_size
+    let buckets: u64 = 512u64
+    while buckets < n * 2u64 && buckets < 65_536u64 { buckets *= 2u64 }
+    let mask = buckets - 1u64
+
+    // Pass 1: exact CSR spatial-hash build (count -> prefix sum -> scatter)
+    let counts = Vec.filled<u32>(buckets, 0u32)
+    let node_bucket = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let cx = cpu_sh_cell_coord(px_m[i], inv_cell)
+        let cy = cpu_sh_cell_coord(py_m[i], inv_cell)
+        let cz = cpu_sh_cell_coord(pz_m[i], inv_cell)
+        let b = cpu_sh_hash_cell(cx, cy, cz, mask)
+        node_bucket.push(b)
+        counts[b] = counts[b] + 1u32
+    }
+    let starts = Vec.filled<u32>(buckets + 1u64, 0u32)
+    let total: u32 = 0u32
+    for b in 0u64..buckets {
+        starts[b] = total
+        total += counts[b]
+    }
+    starts[buckets] = total
+    let write_at = Vec.with_capacity<u32>(buckets)
+    for b in 0u64..buckets { write_at.push(starts[b]) }
+    let entries = Vec.filled<u32>(n, 0u32)
+    for i in 0u64..n {
+        let b = node_bucket[i]
+        let pos = write_at[b].to_u64()
+        entries[pos] = i.to_u32()
+        write_at[b] = write_at[b] + 1u32
+    }
+
+    // Pass 2: 3x3x3 cell query + symmetric Jacobi XPBD repulsion
+    let thick_sq = min_thick * min_thick
+    let rest_excl = min_thick * 1.5f32
+    let rest_excl_sq = rest_excl * rest_excl
+    let cor_x = Vec.filled<f32>(n, 0.0f32)
+    let cor_y = Vec.filled<f32>(n, 0.0f32)
+    let cor_z = Vec.filled<f32>(n, 0.0f32)
+
+    for i in 0u64..n {
+        let wi = inv_m_v[i]
+        if wi <= 0.0f32 { continue }
+        let pix = px_m[i]; let piy = py_m[i]; let piz = pz_m[i]
+        let ri = rest_v[i]
+        let bx = cpu_sh_cell_coord(pix, inv_cell)
+        let by = cpu_sh_cell_coord(piy, inv_cell)
+        let bz = cpu_sh_cell_coord(piz, inv_cell)
+        let sx = 0.0f32; let sy = 0.0f32; let sz = 0.0f32
+        let hits = 0.0f32
+        for dz in -1i32..=1i32 {
+            for dy in -1i32..=1i32 {
+                for dx in -1i32..=1i32 {
+                    let nx = bx + dx; let ny = by + dy; let nz = bz + dz
+                    let b = cpu_sh_hash_cell(nx, ny, nz, mask)
+                    let e0 = starts[b].to_u64()
+                    let e1 = starts[b + 1u64].to_u64()
+                    for k in e0..e1 {
+                        let ju = entries[k]
+                        let j = ju.to_u64()
+                        if j == i { continue }
+                        let pjx = px_m[j]; let pjy = py_m[j]; let pjz = pz_m[j]
+                        if cpu_sh_cell_coord(pjx, inv_cell) != nx
+                            || cpu_sh_cell_coord(pjy, inv_cell) != ny
+                            || cpu_sh_cell_coord(pjz, inv_cell) != nz
+                        {
+                            continue
+                        }
+                        let rx = pix - pjx; let ry = piy - pjy; let rz = piz - pjz
+                        let d2 = (rx * rx + ry * ry) + rz * rz
+                        if d2 >= thick_sq { continue }
+                        let rd = ri.sub(rest_v[j])
+                        if rd.length_squared() <= rest_excl_sq { continue }
+                        if cpu_is_fan_neighbor(fans, i, ju) { continue }
+                        let wj = inv_m_v[j]
+                        let w_sum = wi + wj
+                        if w_sum <= 1.0e-12f32 { continue }
+                        let d = sqrt_f32(d2)
+                        let dir = if d > 1.0e-6f32 {
+                            pe_math.Vec3.new(rx / d, ry / d, rz / d)
+                        } else {
+                            let rl = vec_len(rd)
+                            if rl > 1.0e-6f32 {
+                                rd.scale(1.0f32 / rl)
+                            } else if i < j {
+                                pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+                            } else {
+                                pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+                            }
+                        }
+                        let push = (min_thick - d) * (wi / w_sum) * stiff
+                        sx += dir.x * push
+                        sy += dir.y * push
+                        sz += dir.z * push
+                        hits += 1.0f32
+                    }
+                }
+            }
+        }
+        if hits > 0.0f32 {
+            let inv_h = 1.0f32 / hits
+            cor_x[i] = sx * inv_h
+            cor_y[i] = sy * inv_h
+            cor_z[i] = sz * inv_h
+        }
+    }
+    let fric_keep = 1.0f32 - pe_math.f32_clamp(friction, 0.0f32, 1.0f32) * 0.5f32
+    for i in 0u64..n {
+        if inv_m_v[i] > 0.0f32 {
+            let cx = cor_x[i]; let cy = cor_y[i]; let cz = cor_z[i]
+            let c2 = (cx * cx + cy * cy) + cz * cz
+            if c2 > 1.0e-14f32 {
+                let inv_cl = 1.0f32 / sqrt_f32(c2)
+                let ux = cx * inv_cl; let uy = cy * inv_cl; let uz = cz * inv_cl
+                let odx = px_m[i] - ppx_m[i]; let ody = py_m[i] - ppy_m[i]; let odz = pz_m[i] - ppz_m[i]
+                let ovn = (odx * ux + ody * uy) + odz * uz
+                let keep_vn = if ovn > 0.0f32 { ovn } else { 0.0f32 }
+                let ndx = (odx - ux * ovn) * fric_keep + ux * keep_vn
+                let ndy = (ody - uy * ovn) * fric_keep + uy * keep_vn
+                let ndz = (odz - uz * ovn) * fric_keep + uz * keep_vn
+                let npx = px_m[i] + cx; let npy = py_m[i] + cy; let npz = pz_m[i] + cz
+                px_m[i] = npx; py_m[i] = npy; pz_m[i] = npz
+                ppx_m[i] = npx - ndx; ppy_m[i] = npy - ndy; ppz_m[i] = npz - ndz
+            }
+        }
+    }
+}
+
+/// Crew-wide multi-layer garment ordering & cloth-to-cloth spatial-hash solver (CPU mirror of
+/// `sim_xpbd.wgsl::xpbd_hash_build` + `xpbd_self_collide` + `xpbd_self_collide_apply`).
+/// Resolves outer garments (`layer > inner.layer`) cleanly along inner garments' live surface
+/// normals without poke-through or z-fighting.
+@deterministic
+pub fn resolve_multi_layer_cloths(mut sims: [XpbdClothSim], dt: f32, passes: u32 = 2u32) {
+    let ng = sims.len()
+    if ng < 2u64 { return }
+    let min_thick = 0.0f32
+    let stiff = 0.75f32
+    let total_nodes = 0u64
+    let offsets = Vec.with_capacity<u64>(ng)
+    for g in 0u64..ng {
+        offsets.push(total_nodes)
+        total_nodes += sims[g].positions.len()
+        let t2 = pe_math.f32_max(sims[g].params.thickness * 2.0f32, 0.0f32)
+        if t2 > min_thick { min_thick = t2 }
+        if sims[g].params.self_collision_stiffness > 0.0f32 {
+            stiff = pe_math.f32_clamp(sims[g].params.self_collision_stiffness, 0.0f32, 1.0f32)
+        }
+    }
+    if total_nodes < 2u64 || min_thick <= 1.0e-6f32 { return }
+
+    let rest_normals = Vec.with_capacity<Vec<pe_math.Vec3>>(ng)
+    for g in 0u64..ng {
+        let n = sims[g].rest_positions.len()
+        let rn = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        for ti in 0u64..sims[g].triangles.len() {
+            if !sims[g].triangle_active[ti] { continue }
+            let tr = sims[g].triangles[ti]
+            let a = tr[0u64].to_u64(); let b = tr[1u64].to_u64(); let c = tr[2u64].to_u64()
+            let cr = sims[g].rest_positions[b].sub(sims[g].rest_positions[a])
+                .cross(sims[g].rest_positions[c].sub(sims[g].rest_positions[a]))
+            rn[a] = rn[a].add(cr); rn[b] = rn[b].add(cr); rn[c] = rn[c].add(cr)
+        }
+        for i in 0u64..n {
+            let l = vec_len(rn[i])
+            rn[i] = if l > 1.0e-8f32 { rn[i].scale(1.0f32 / l) } else { pe_math.Vec3.unit_z() }
+        }
+        rest_normals.push(move rn)
+    }
+
+    let cell_size = pe_math.f32_max(min_thick * 2.0f32, 1.0e-4f32)
+    let inv_cell = 1.0f32 / cell_size
+    let buckets: u64 = 512u64
+    while buckets < total_nodes * 2u64 && buckets < 65_536u64 { buckets *= 2u64 }
+    let mask = buckets - 1u64
+    let search_r = min_thick * 1.9f32
+    let search_sq = search_r * search_r
+    let thick_sq = min_thick * min_thick
+    let tang_lim_sq = (min_thick * 1.5f32) * (min_thick * 1.5f32)
+    let sweep_count = if passes < 1u32 { 1u32 } else { passes }
+
+    for _ in 0u32..sweep_count {
+        for g in 0u64..ng { sims[g].recompute_normals() }
+
+        let counts = Vec.filled<u32>(buckets, 0u32)
+        let flat_g = Vec.with_capacity<u32>(total_nodes)
+        let flat_l = Vec.with_capacity<u32>(total_nodes)
+        let node_b = Vec.with_capacity<u64>(total_nodes)
+        for g in 0u64..ng {
+            let nv = sims[g].positions.len()
+            for i in 0u64..nv {
+                let p = sims[g].positions[i]
+                let b = cpu_sh_hash_cell(
+                    cpu_sh_cell_coord(p.x, inv_cell),
+                    cpu_sh_cell_coord(p.y, inv_cell),
+                    cpu_sh_cell_coord(p.z, inv_cell),
+                    mask,
+                )
+                flat_g.push(g.to_u32())
+                flat_l.push(i.to_u32())
+                node_b.push(b)
+                counts[b] = counts[b] + 1u32
+            }
+        }
+        let starts = Vec.filled<u32>(buckets + 1u64, 0u32)
+        let cur: u32 = 0u32
+        for b in 0u64..buckets {
+            starts[b] = cur
+            cur += counts[b]
+        }
+        starts[buckets] = cur
+        let write_at = Vec.with_capacity<u32>(buckets)
+        for b in 0u64..buckets { write_at.push(starts[b]) }
+        let entries = Vec.filled<u32>(total_nodes, 0u32)
+        for idx in 0u64..total_nodes {
+            let b = node_b[idx]
+            let pos = write_at[b].to_u64()
+            entries[pos] = idx.to_u32()
+            write_at[b] = write_at[b] + 1u32
+        }
+
+        let deltas = Vec.filled<pe_math.Vec3>(total_nodes, pe_math.Vec3.zero())
+        for idx in 0u64..total_nodes {
+            let gi = flat_g[idx].to_u64()
+            let li = flat_l[idx].to_u64()
+            let wi = sims[gi].inv_masses[li]
+            if wi <= 0.0f32 { continue }
+            let layer_i = sims[gi].params.layer & 255u32
+            let pi = sims[gi].positions[li]
+            let ri = sims[gi].rest_positions[li]
+            let bx = cpu_sh_cell_coord(pi.x, inv_cell)
+            let by = cpu_sh_cell_coord(pi.y, inv_cell)
+            let bz = cpu_sh_cell_coord(pi.z, inv_cell)
+            let corr = pe_math.Vec3.zero()
+            let corr_w = 0.0f32
+            for dz in -1i32..=1i32 {
+                for dy in -1i32..=1i32 {
+                    for dx in -1i32..=1i32 {
+                        let nx = bx + dx; let ny = by + dy; let nz = bz + dz
+                        let b = cpu_sh_hash_cell(nx, ny, nz, mask)
+                        let e0 = starts[b].to_u64()
+                        let e1 = starts[b + 1u64].to_u64()
+                        for k in e0..e1 {
+                            let jdx = entries[k].to_u64()
+                            if jdx == idx { continue }
+                            let gj = flat_g[jdx].to_u64()
+                            if gj == gi { continue }
+                            let lj = flat_l[jdx].to_u64()
+                            let pj = sims[gj].positions[lj]
+                            if cpu_sh_cell_coord(pj.x, inv_cell) != nx
+                                || cpu_sh_cell_coord(pj.y, inv_cell) != ny
+                                || cpu_sh_cell_coord(pj.z, inv_cell) != nz
+                            {
+                                continue
+                            }
+                            let diff = pi.sub(pj)
+                            let d2 = diff.length_squared()
+                            if d2 >= search_sq { continue }
+                            let wj = sims[gj].inv_masses[lj]
+                            let w_sum = wi + wj
+                            if w_sum <= 1.0e-12f32 { continue }
+                            let layer_j = sims[gj].params.layer & 255u32
+                            let rj = sims[gj].rest_positions[lj]
+                            if layer_i == layer_j {
+                                if d2 >= thick_sq { continue }
+                                let d = sqrt_f32(d2)
+                                let dir = if d > 1.0e-6f32 {
+                                    diff.scale(1.0f32 / d)
+                                } else {
+                                    let rd = ri.sub(rj)
+                                    let rl = vec_len(rd)
+                                    if rl > 1.0e-6f32 { rd.scale(1.0f32 / rl) } else if idx < jdx { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) } else { pe_math.Vec3.unit_z() }
+                                }
+                                corr = corr.add(dir.scale((min_thick - d) * (wi / w_sum) * stiff))
+                                corr_w += 1.0f32
+                            } else if layer_i > layer_j {
+                                let n_inner = sims[gj].normals[lj]
+                                let n_inner_rest = rest_normals[gj][lj]
+                                let rdiff = ri.sub(rj)
+                                if rdiff.length_squared() > 1.0e-10f32 && rdiff.dot(n_inner_rest) < 0.0f32 {
+                                    n_inner = n_inner.neg()
+                                }
+                                let signed_d = diff.dot(n_inner)
+                                let tang = diff.sub(n_inner.scale(signed_d))
+                                if tang.length_squared() > tang_lim_sq { continue }
+                                let pair_gap = min_thick * pe_math.f32_min((layer_i - layer_j).to_f32(), 1.5f32)
+                                if signed_d < -pair_gap * 1.5f32 { continue }
+                                let pen = pair_gap - signed_d
+                                if pen > 0.0f32 {
+                                    let share = if wj > 0.0f32 { pe_math.f32_max(0.85f32, wi / w_sum) } else { 1.0f32 }
+                                    corr = corr.add(n_inner.scale(pen * share * stiff))
+                                    corr_w += 1.0f32
+                                }
+                            } else {
+                                let n_inner = sims[gi].normals[li]
+                                let n_inner_rest = rest_normals[gi][li]
+                                let rdiff_out = rj.sub(ri)
+                                if rdiff_out.length_squared() > 1.0e-10f32 && rdiff_out.dot(n_inner_rest) < 0.0f32 {
+                                    n_inner = n_inner.neg()
+                                }
+                                let diff_out = pj.sub(pi)
+                                let signed_d = diff_out.dot(n_inner)
+                                let tang = diff_out.sub(n_inner.scale(signed_d))
+                                if tang.length_squared() > tang_lim_sq { continue }
+                                let pair_gap = min_thick * pe_math.f32_min((layer_j - layer_i).to_f32(), 1.5f32)
+                                if signed_d < -pair_gap * 1.5f32 { continue }
+                                let pen = pair_gap - signed_d
+                                if pen > 0.0f32 {
+                                    let share = if wj > 0.0f32 { pe_math.f32_min(0.15f32, wi / w_sum) } else { 1.0f32 }
+                                    corr = corr.sub(n_inner.scale(pen * share * stiff))
+                                    corr_w += 1.0f32
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if corr_w > 0.0f32 {
+                let d = corr.scale(1.0f32 / corr_w)
+                if li < sims[gi].max_travel.len() &&
+                    outside_travel(pi.add(d),sims[gi].pin_targets[li],sims[gi].max_travel[li]) is .Some(q) {
+                    d = q.sub(pi)
+                }
+                deltas[idx] = d
+            }
+        }
+
+        for idx in 0u64..total_nodes {
+            let d = deltas[idx]
+            let d2 = d.length_squared()
+            if d2 <= 1.0e-14f32 { continue }
+            let gi = flat_g[idx].to_u64()
+            let li = flat_l[idx].to_u64()
+            if sims[gi].inv_masses[li] <= 0.0f32 { continue }
+            let u = d.scale(1.0f32 / sqrt_f32(d2))
+            sims[gi].positions[li] = sims[gi].positions[li].add(d)
+            if li < sims[gi].max_travel.len() {
+                sims[gi].prev_positions[li] = sims[gi].prev_positions[li].add(d)
+            }
+            if dt > 1.0e-5f32 {
+                let v = sims[gi].velocities[li]
+                let vn = v.dot(u)
+                let fric_keep = 1.0f32 - pe_math.f32_clamp(sims[gi].params.friction, 0.0f32, 1.0f32) * 0.5f32
+                let keep_vn = if vn > 0.0f32 { vn } else { 0.0f32 }
+                let v_new = v.sub(u.scale(vn)).scale(fric_keep).add(u.scale(keep_vn))
+                sims[gi].velocities[li] = vec_limit(v_new, 40.0f32)
+            }
+        }
+    }
+    for g in 0u64..ng { sims[g].recompute_normals() }
+}
+
+test "cloth contact broad phase keeps tangent, collapsed and rounded spine contacts" {
+    let a = pe_math.Vec3.new(-0.125f32,-0.25f32,0.25f32)
+    let b = pe_math.Vec3.new(0.5f32,0.375f32,-0.5f32)
+    let colliders = [
+        ClothCollider.Sphere { center: a, radius: 0.125f32 },
+        ClothCollider.Capsule { a, b, radius: 0.25f32 },
+        ClothCollider.Capsule { a: b, b: a, radius: 0.25f32 },
+        ClothCollider.Capsule { a, b: a, radius: -0.01f32 },
+        ClothCollider.Capsule { a: pe_math.Vec3.new(1073741824.0f32,0.0f32,0.0f32), b: pe_math.Vec3.unit_x(), radius: 0.01f32 }
+    ]
+    for c in colliders {
+        for margin in [-0.125f32,0.0f32,0.0625f32] {
+            let broad = ClothContact.of(c,margin)
+            for x in 0u64..21u64 {
+                for y in 0u64..21u64 {
+                    for z in 0u64..21u64 {
+                        let p = pe_math.Vec3.new(x.to_f32(),y.to_f32(),z.to_f32()).sub(pe_math.Vec3.splat(10.0f32)).scale(0.0625f32)
+                        if broad.outside(p) { assert c.push_out(p,margin) is .None }
+                    }
+                }
+            }
+        }
+    }
+    let tip = colliders[4u64]
+    assert tip.push_out(pe_math.Vec3.zero(),0.0f32) is .Some(_)
+    assert !ClothContact.of(tip,0.0f32).outside(pe_math.Vec3.zero())
+}

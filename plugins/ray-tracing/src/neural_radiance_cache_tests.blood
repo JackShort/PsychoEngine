@@ -1,0 +1,138 @@
+/// Tests of `neural_radiance_cache.blood`.
+namespace pe_ray_tracing
+
+// ---------------------------------------------------------------------------
+// Unit Tests: WGSL Lints, @pod/@gpu_layout Lockstep, CPU Oracle & Zero-Leak ABI
+// ---------------------------------------------------------------------------
+
+priv fn nrc_delims_balanced(text: str) -> bool {
+    let (p, b, s) = (0i32, 0i32, 0i32)
+    for i in 0u64..text.len {
+        let c = text.byte(i)
+        if c == 40u8 { p += 1i32 } else if c == 41u8 { p -= 1i32 }
+        else if c == 123u8 { b += 1i32 } else if c == 125u8 { b -= 1i32 }
+        else if c == 91u8 { s += 1i32 } else if c == 93u8 { s -= 1i32 }
+        if p < 0i32 || b < 0i32 || s < 0i32 { return false }
+    }
+    p == 0i32 && b == 0i32 && s == 0i32
+}
+
+test "W13-6 NRC: WGSL shaders pass all lints, storage budget <= 8, and @pod/@gpu_layout lockstep < 104 B" {
+    let infer_src = nrc_infer_shader_wgsl()
+    let train_src = nrc_train_shader_wgsl()
+
+    assert infer_src.contains("fn nrc_infer(")
+    assert infer_src.contains("var<workgroup> sh_mlp: array<f32, 2240>;")
+    assert train_src.contains("fn nrc_reset_meta(")
+    assert train_src.contains("fn nrc_train_backprop(")
+    assert train_src.contains("fn nrc_adam_step(")
+    assert train_src.contains("2654435761u")
+    assert train_src.contains("805459861u")
+
+    assert !infer_src.contains("#import")
+    assert !infer_src.contains("atomic<u64>")
+    assert nrc_delims_balanced(infer_src)
+    assert pe_render.count_marks(infer_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(infer_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(infer_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(infer_src).is_empty()
+
+    assert !train_src.contains("#import")
+    assert !train_src.contains("atomic<u64>")
+    assert nrc_delims_balanced(train_src)
+    assert pe_render.count_marks(train_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(train_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(train_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(train_src).is_empty()
+
+    let checks: [(str, u64, u64); 3] = [
+        ("NrcParams", std.GpuLayout.gpu_size<NrcParamsGpu>(), 96u64),
+        ("NrcQuery", std.GpuLayout.gpu_size<NrcQueryGpu>(), 64u64),
+        ("NrcTrainRecord", std.GpuLayout.gpu_size<NrcTrainRecordGpu>(), 80u64),
+    ]
+    for (name, gpu_sz, expected) in checks {
+        assert gpu_sz == expected
+        assert gpu_sz < 104u64
+        let .Some(layout) = pe_render.wgsl_struct_layout(infer_src, name) else { assert false; return }
+        assert layout.size == expected
+    }
+
+    assert std.Pod.pod_size<NrcParamsGpu>() == 96u64
+    assert std.Pod.pod_size<NrcQueryGpu>() == 64u64
+    assert std.Pod.pod_size<NrcTrainRecordGpu>() == 80u64
+    assert std.mem.size_of<NrcConfig>() < 104u64
+    assert std.mem.size_of<NrcStats>() < 104u64
+}
+
+test "W13-6 NRC: deterministic CPU forward oracle, spatial hash smoothness, and zero-leak pe-gpu-abi lifecycle" {
+    let cfg = NrcConfig.default()
+    let weights = nrc_build_initial_weights(cfg.seed)
+    assert weights.len() == NRC_TOTAL_PARAMS.to_u64()
+
+    let q0 = NrcQueryGpu.new(
+        pe_math.vec3(-1.2f32, 0.5f32, -2.0f32),
+        pe_math.vec3(0.0f32, 1.0f32, 0.0f32),
+        pe_math.vec3(0.0f32, 0.8f32, 0.6f32),
+        0.75f32,
+        pe_math.vec3(0.8f32, 0.2f32, 0.2f32),
+    )
+    let q_near = NrcQueryGpu.new(
+        pe_math.vec3(-1.199f32, 0.5f32, -2.0f32),
+        pe_math.vec3(0.0f32, 1.0f32, 0.0f32),
+        pe_math.vec3(0.0f32, 0.8f32, 0.6f32),
+        0.75f32,
+        pe_math.vec3(0.8f32, 0.2f32, 0.2f32),
+    )
+    let r0 = nrc_infer_cpu(weights.view_of(), cfg, q0)
+    let r1 = nrc_infer_cpu(weights.view_of(), cfg, q_near)
+    let r_inv = nrc_infer_cpu(weights.view_of(), cfg, NrcQueryGpu.invalid())
+    assert std.f32.is_finite(r0.x) && std.f32.is_finite(r0.y) && std.f32.is_finite(r0.z)
+    assert r0.x > 0.0f32 && r0.y > 0.0f32 && r0.z > 0.0f32
+    assert r0.sub(r1).length() < 0.1f32
+    assert r_inv.length() == 0.0f32
+
+    // Full pe-gpu-abi lifecycle: create -> upload -> train -> infer -> reset -> leave (0 leaks!)
+    let k = pe_render.Keeper.new(64u32, 32u32, 128u64 << 20u64)
+    let live_before = k.dev.leases.live_count()
+    let stage = NeuralRadianceCacheStage.create(mut k, cfg)?
+    let qbuf = k.buffer(.Rest, "nrc test queries", 64u64 * 64u64, gpu.BUF_STORAGE)?
+    let obuf = k.buffer(.Rest, "nrc test out", 64u64 * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    let recs = Vec.with_capacity<NrcTrainRecordGpu>(64u64)
+    for i in 0u32..64u32 {
+        recs.push(NrcTrainRecordGpu.new(
+            pe_math.vec3(-1.5f32 + i.to_f32() * 0.05f32, 0.2f32, -1.0f32),
+            pe_math.Vec3.unit_y(),
+            pe_math.Vec3.unit_y(),
+            0.8f32,
+            pe_math.vec3(0.8f32, 0.3f32, 0.2f32),
+            pe_math.vec3(1.2f32, 0.3f32, 0.2f32),
+        ))
+    }
+    let uploaded = stage.upload_train_records(mut k.dev, recs.view_of())?
+    assert uploaded == 64u32
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    stage.record_train_step(mut k.dev, mut enc, NrcTrainStepOpts { record_count: uploaded, use_gpu_counter: false })?
+    stage.record_infer_batch(mut k, mut enc, qbuf, obuf, 64u32)?
+    assert enc.stream.compute_dispatches == (cfg.train_steps_per_frame * 2u32 + 1u32)
+    let f = k.submit(enc)?
+    assert k.dev.complete_fence(f)
+
+    let st = stage.stats()
+    assert st.enabled && st.frame_index == 1u32 && st.adam_steps == cfg.train_steps_per_frame
+    assert st.last_train_records == 64u32 && st.last_infer_queries == 64u32
+    assert st.total_params == NRC_TOTAL_PARAMS
+
+    stage.trigger_quick_adapt(4u32)
+    stage.reset_weights(mut k.dev)?
+    assert stage.stats().adam_steps == 0u32
+
+    k.release_buffer(.Rest, qbuf)
+    k.release_buffer(.Rest, obuf)
+    stage.give_back(mut k)
+    let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_end)
+    assert k.dev.leases.live_count() == live_before
+    assert k.total() == 0u64
+}

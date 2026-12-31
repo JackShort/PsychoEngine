@@ -1,0 +1,462 @@
+/// The pools and targets of a painter, their new sizes, and reading pictures back.
+namespace pe_render
+
+/// Live memory-pool & virtual-texture telemetry snapshot from `Painter` (`pools_report` / `tiles.report`).
+@derive(Copy, Eq, Show)
+pub struct PainterPoolReport {
+    pub tiles_bytes: u64 = 0u64
+    pub arrays_bytes: u64 = 0u64
+    pub base_bytes: u64 = 0u64
+    pub texture_evictions: u64 = 0u64
+    pub texture_below: u64 = 0u64
+    pub geometry_used: u64 = 0u64
+    pub geometry_allocated: u64 = 0u64
+    pub geometry_evictions: u64 = 0u64
+    pub geometry_deferred: u64 = 0u64
+    pub geometry_resizes: u64 = 0u64
+    pub shadows_used: u64 = 0u64
+    pub shadows_live: u64 = 0u64
+    pub shadows_copies: u64 = 0u64
+    pub shadows_evictions: u64 = 0u64
+    pub other_used: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub vt: VirtualTileReport = VirtualTileReport {}
+}
+
+/// Reads live memory pool accounting and virtual texture telemetry from the painter & keeper.
+pub fn Painter.pool_report(t: Painter, k: Keeper) -> PainterPoolReport {
+    let tiles_bytes = t.wear.tiles_bytes()
+    let arrays_bytes = t.wear.finer_bytes()
+    let held = tiles_bytes + arrays_bytes
+    let geo_used = 0u64
+    let geo_alloc = 0u64
+    let geo_ev = 0u64
+    let geo_def = 0u64
+    let geo_res = 0u64
+    if !t.scene.is_empty() && !t.scene[0u64].pages.is_empty() {
+        let p: view PagePool = t.scene[0u64].pages[0u64].pages.pool
+        geo_used = p.used()
+        geo_alloc = p.bytes()
+        geo_ev = p.evictions
+        geo_def = p.deferred
+        geo_res = p.resizes
+    }
+    let shadows_used = k.bytes[2u64]
+    let total = k.total()
+    let other_used = std.u64.saturating_sub(total, held + geo_alloc + shadows_used)
+    let vt = t.wear.tiles.report()
+    vt.feedback = t.signals.feedback || !vt.enabled
+    PainterPoolReport {
+        tiles_bytes
+        arrays_bytes
+        base_bytes: t.wear.base_bytes
+        texture_evictions: t.wear.pool_evictions()
+        texture_below: t.wear.pool_below()
+        geometry_used: geo_used
+        geometry_allocated: geo_alloc
+        geometry_evictions: geo_ev
+        geometry_deferred: geo_def
+        geometry_resizes: geo_res
+        shadows_used
+        shadows_live: std.u64.saturating_sub(shadows_used, t.light.sun.static_bytes())
+        shadows_copies: t.light.sun.static_bytes()
+        shadows_evictions: t.light.sun.policy.evictions
+        other_used
+        total_bytes: total
+        vt
+    }
+}
+
+/// Resizes texture, virtual tile cache, and geometry pools to match `next` budgets (e.g. on
+/// OS graphics-memory pressure or recovery), rebinding any replaced GPU views immediately.
+pub fn Painter.resize_pools(
+    mut t: Painter,
+    mut k: Keeper,
+    layers: [art.MaterialLayer],
+    next: RenderBudgets,
+    card: Option<GpuCard>,
+) -> Result<bool, str> {
+    let hardware_card = k.limits.card
+    let next_limits = PoolLimits.of(next, card)
+    k.limits = PoolLimits { card: std.num.max(hardware_card, next_limits.card), ..next_limits }
+    if !t.scene.is_empty() && !t.scene[0u64].pages.is_empty() {
+        t.scene[0u64].pages[0u64].pages.pool.retarget(next.geometry_budget)
+    }
+    let changed = t.wear.resize(mut k, layers, TextureRoom.of(k.limits, next.tier)) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        e => return .Err("pool resize failed: ${e}")
+    }
+    if t.wear.take_rebind() {
+        t.wear_again(mut k) catch {
+            ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+            e => return .Err("pool rebind failed: ${e}")
+        }
+    }
+    .Ok(changed)
+}
+
+/// Selects the resolve anti-aliasing mode for subsequent frames without recreating steady scene state.
+pub fn Painter.set_anti_aliasing(mut t: Painter, smooth: AntiAliasing) {
+    if t.smooth != smooth {
+        t.smooth = smooth
+        t.settled = 0u32
+        for i in 0u64..t.seats.screens.len() { t.seats.screens[i].generation = 0u32 }
+    }
+}
+
+/// Recreate screen-sized targets and their bindings. Preserve both temporal
+/// resolves when adaptive resolution changes only the internal dimensions.
+/// Preserves `light` (`BouncedLight` DDGI probes, `TracedScene` BVH, `SunShadows`, `LampLight`, `Sky`),
+/// `lit`, `count`, `scenery`, `crowd`, `wear`, `scene`, `frame`, `finish.of.exposure`, `present_to_swapchain`,
+/// and `surface_white` intact while retiring all old screen-sized GPU targets via `Keeper`.
+pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2], shown_in: [u32; 2]) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let drawn = [std.num.max(drawn_in[0u64], 1u32), std.num.max(drawn_in[1u64], 1u32)]
+    let shown = [std.num.max(shown_in[0u64], 1u32), std.num.max(shown_in[1u64], 1u32)]
+    if t.drawn == drawn && t.shown == shown { return }
+    let drawn_changed = t.drawn != drawn
+    if drawn_changed {
+        t.release_visibility(mut k)
+        t.release_mega_fog(mut k)
+        t.release_w12_compose(mut k)
+    }
+    if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(old_rp_in) {
+        let old_rp = move old_rp_in
+        old_rp.give_back(mut k)
+    }
+    t.rdg_plan = .None
+    t.rdg_handles = .None
+    t.rdg_aliased_composed = false
+    t.rdg_aliased_scatter_idx = .None
+    t.rdg_aliased_glossy_hits = false
+    t.rdg_aliased_ssgi_trace = false
+    t.extras.w10.on_resize(mut k, drawn_changed)
+    t.release_ext_present(mut k)
+
+    t.release_hdr_region_readback(mut k)
+    if t.pixels is .Some(buf) {
+        k.release_buffer(.Rest, buf)
+        t.pixels = .None
+    }
+
+    let (width, height) = (drawn[0u64], drawn[1u64])
+    let keep = shown == t.shown && t.smooth.is_temporal() && t.settled > 0u32 &&
+        t.target_plan is .None && t.seats.screens.is_empty() &&
+        t.canvas.history[0].id != t.canvas.composed_own.id
+    let next_canvas = Canvas.new(mut k, t.signals, width, height, shown, true, !keep)?
+
+    if keep { next_canvas.take_resolves(mut t.canvas) }
+    let sv = signal_views(t.signals, next_canvas, t.blank)
+    let old_canvas = std.mem.replace(mut t.canvas, move next_canvas)
+    t.drawn = drawn
+    t.shown = shown
+    t.journal.order.clear()
+    t.rescaled = keep
+    if !keep {
+        t.settled = 0u32
+        t.last_shown_turn = 0u64
+    }
+    t.feedback_view = sv.feedback
+
+    t.air.resize(mut k, drawn, t.canvas.depth, t.samplers.smooth) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+    t.outlook = t.air.outlook()
+
+    t.contact.resize(mut k, width, height, [
+        whole(0u32, t.frame), view(2u32, t.canvas.motion), view(3u32, t.canvas.depth), view(8u32, t.light.sun.pair), sampler(34u32, t.samplers.nearer),
+    ]) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+
+    let near_seen = t.blank.flat
+    if std.mem.replace(mut t.near, Option<NearLight>.None) is .Some(near_in) {
+        let near = move near_in
+        near.resize(mut k, width, height, NearLightInputs {
+            frame: t.frame, color: t.canvas.color, motion: t.canvas.motion, depth: t.canvas.depth,
+            indirect: sv.indirect, history: t.canvas.history, between: t.samplers.smooth,
+        }) catch {
+            e => { t.near = .Some(move near); old_canvas.leave(mut k); fail e }
+        }
+        near_seen = near.seen
+        t.near = .Some(move near)
+    }
+
+    if std.mem.replace(mut t.glossy, Option<(GlossyPrograms, Glossy)>.None) is .Some((programs, old_glossy)) {
+        let kept = t.signals.kept() ?? Kept.Apart
+        let glossy_sep = if kept == .LightInSkin { sv.skin ?? t.blank.flat } else { sv.indirect }
+        let made = Glossy.new_with_cache(mut k, programs, width, height, GlossyInputs {
+            frame: t.frame, depth: t.canvas.depth, color: t.canvas.color, motion: t.canvas.motion,
+            notes: sv.glossy_notes, separated: glossy_sep, between: t.samplers.smooth,
+        }, t.outlook.seen_in(t.glossy_reads.view_of()).view_of(), t.light.bounced.radiance_cache_buffer(), t.light.bounced.radiance_cache_cells()) catch {
+            e => { t.glossy = .Some((programs, move old_glossy)); old_canvas.leave(mut k); fail e }
+        }
+        old_glossy.leave(mut k)
+        t.glossy = .Some((programs, move made))
+    }
+
+    t.extras.clear.release_targets(mut k)
+    t.extras.clear.ensure_scene(mut k)?
+    t.glass.release_targets(mut k)
+    t.veil = t.blank.flat
+
+    for i in 0u64..t.compose_reads.len() {
+        let b = t.compose_reads[i].binding
+        if b == 1u32 { t.compose_reads[i] = view(1u32, t.canvas.color) }
+        else if b == 2u32 { t.compose_reads[i] = view(2u32, t.canvas.motion) }
+        else if b == 3u32 { t.compose_reads[i] = view(3u32, t.canvas.depth) }
+        else if b == 7u32 { t.compose_reads[i] = view(7u32, t.contact.seen) }
+    }
+    let next_compose_groups = composing(mut k.dev, t.compose.0, t.compose_reads.view_of(), t.outlook) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+    let next_compose_more = drawing(mut k.dev, t.compose.0, 1u32, [view(0u32, sv.indirect), view(1u32, near_seen), view(2u32, t.veil)]) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+    k.let_go([t.compose.1[0u64].lease, t.compose.1[1u64].lease, t.compose.2.lease])
+    t.compose.1 = next_compose_groups
+    t.compose.2 = next_compose_more
+    t.beside = [sv.indirect, near_seen]
+
+    t.finish.resize(mut k, FinishInputs {
+        frame: t.frame, exposure: t.finish.of.exposure, motion: t.canvas.motion,
+        pictures: t.canvas.history, blank: t.blank.flat, between: t.samplers.smooth, size: shown,
+    }) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+    t.under = LayerReads {
+        frame: t.frame, history: t.canvas.history, motion: t.canvas.motion,
+        sampler: t.samplers.smooth, bloom: [t.finish.bloom.half, t.finish.bloom.quarter], exposure: t.under.exposure,
+    }
+
+    let is_upscaling = (drawn[0u64].to_f32() / shown[0u64].to_f32()) < 0.99f32
+    t.together.0 = t.temporal_variants[if is_upscaling { 1u64 } else { 0u64 }]
+
+    while !t.aloft.is_empty() {
+        if (try t.aloft.pop()) is .Ok(old) { old.leave(mut k) } else { break }
+    }
+    if !t.particles.is_empty() {
+        t.particles[0u64].resize(mut k, t.frame, t.light.bounced.card.rows, t.canvas.depth) catch {
+            e => { old_canvas.leave(mut k); fail e }
+        }
+    }
+    if !t.scene.is_empty() {
+        for i in 0u64..2u64 {
+            if t.scene[0u64].clear[i] is .Some(c) { t.scene[0u64].clear[i] = .Some(c.unbound(mut k, false)) }
+        }
+        if !t.scene[0u64].wear.is_empty() {
+            t.scene[0u64].wear[0u64].release_screen_targets(mut k)
+            t.scene[0u64].wear[0u64].look_through(t.veil, t.canvas.depth, t.samplers.smooth)
+        }
+    }
+
+    t.extras.skin.scatter_view = sv.skin
+    if t.extras.skin.pass is .Some((sl, old_bg)) {
+        k.let_go([old_bg.lease])
+        t.extras.skin.pass = match sv.skin {
+            .Some(skin_v) => {
+                let bg = sl.bind(mut k.dev, t.frame, skin_v, t.canvas.depth) catch {
+                    e => { old_canvas.leave(mut k); fail e }
+                }
+                .Some((sl, bg))
+            }
+            .None => .None
+        }
+    }
+
+    t.rebind_composed_consumers(mut k) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+
+    old_canvas.leave(mut k)
+    if t.rdg_enabled {
+        let _ = t.ensure_rdg_pool_no_submit(mut k)?
+    }
+    let _ = t.drain_internal_fences(mut k)
+    let resize_fence = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    t.internal_fences.push(resize_fence)
+}
+
+/// Returns the latest retained internal submission fence emitted by `resize_targets`,
+/// `encode_hdr_region_readback`, or `release_hdr_region_readback`, if any is pending.
+pub fn Painter.last_internal_fence(t: Painter) -> Option<gpu.Fence> {
+    if t.internal_fences.is_empty() { return .None }
+    .Some(t.internal_fences[t.internal_fences.len() - 1u64])
+}
+
+/// Completes and clears all retained internal fences on `k.dev`, returning how many were drained.
+pub fn Painter.drain_internal_fences(mut t: Painter, mut k: Keeper) -> u64 {
+    let drained = 0u64
+    for i in 0u64..t.internal_fences.len() {
+        if k.dev.complete_fence(t.internal_fences[i]) {
+            drained += 1u64
+        }
+    }
+    t.internal_fences.clear()
+    drained
+}
+
+/// Convenience wrapper over `Painter.resize_targets` returning its retained internal submission fence.
+pub fn Painter.resize_targets_fence(
+    mut t: Painter, mut k: Keeper, drawn_in: [u32; 2], shown_in: [u32; 2],
+) -> Option<gpu.Fence> fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    t.resize_targets(mut k, drawn_in, shown_in)?
+    t.last_internal_fence()
+}
+
+/// `Painter.resize_targets` with its failure in words.
+pub fn Painter.resize(mut t: Painter, mut k: Keeper, drawn: [u32; 2], shown: [u32; 2]) -> Result<(), str> {
+    t.close_views(mut k)
+    t.move_screen(mut k, drawn, shown)
+}
+
+fn Painter.move_screen(mut t: Painter, mut k: Keeper, drawn: [u32; 2], shown: [u32; 2]) -> Result<(), str> {
+    t.resize_targets(mut k, drawn, shown) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        e => return .Err("failed to resize screen targets: ${e}")
+    }
+    .Ok(())
+}
+
+/// The finished picture, for a pass that brings it into a window. It is always the same one.
+pub fn Painter.picture_view(t: Painter) -> pe_gpu_abi.ImageView {
+    match t.seats.output { .Some((_, shown)) => shown, .None => t.canvas.shown }
+}
+
+/// Routes `Finish`'s final `present` pass directly to swapchain view `0` in `format` (`0u32` = host
+/// configured swapchain format, e.g. `Bgra8Unorm` in SDR or `Rgba16Float` in extended-range HDR),
+/// preserving values above 1.0 without inflating `Keeper`'s tracked memory estimate.
+pub fn Painter.use_swapchain_present(mut t: Painter, mut k: Keeper, format: u32, surface_white: f32) -> Result<(), str> {
+    t.finish.retarget_present(mut k, format) catch {
+        e => return .Err("failed to retarget present pass: ${e}")
+    }
+    t.present_to_swapchain = true
+    t.surface_white = surface_white
+    t.sync_present_pso_cache()
+    .Ok(())
+}
+
+/// Encodes an exact GPU readback of `width x height` linear HDR RGB `f32` triplets from either:
+/// - `resolved == true`: `canvas.history[last_shown_turn]` (post-reconstruction HDR before display transform/UI, 1:1 `resolvedPixels`), or
+/// - `resolved == false`: `canvas.color` (pre-resolve linear HDR color target, 1:1 `linearPixels`).
+/// Uses temporary untracked device buffers so `Keeper` memory accounting and `Painter.count` stay untouched.
+pub fn Painter.encode_hdr_region_readback(
+    mut t: Painter,
+    mut k: Keeper,
+    resolved: bool,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<u32, str> {
+    t.encode_view_readback(mut k, 0u32, resolved, x, y, width, height)
+}
+
+pub fn Painter.encode_view_readback(
+    mut t: Painter, mut k: Keeper, index: u32, resolved: bool, x: u32, y: u32, width: u32, height: u32,
+) -> Result<u32, str> {
+    if index.to_u64() >= std.num.max(1u64, t.seats.screens.len()) { return .Err("no such view") }
+    if resolved && t.count == 0u32 {
+        return .Err("expected a presented game frame")
+    }
+    let (src_view, img_w, img_h) = if !t.seats.screens.is_empty() {
+        let s = t.seats.screens[index.to_u64()]
+        let dims = if resolved { s.size.shown } else { s.size.drawn }
+        (if resolved { s.history.1 } else { s.color.1 }, dims[0u64], dims[1u64])
+    } else if resolved {
+        let res_view = if t.last_ext_bloom_view_id != 0u32 && t.last_ext_bloom_size == t.shown {
+            pe_gpu_abi.ImageView { id: t.last_ext_bloom_view_id, lease: t.canvas.history[t.last_shown_turn].lease }
+        } else {
+            t.canvas.history[t.last_shown_turn]
+        }
+        (res_view, t.shown[0u64], t.shown[1u64])
+    } else {
+        (t.canvas.color, t.drawn[0u64], t.drawn[1u64])
+    }
+    if x >= img_w || y >= img_h || width == 0u32 || height == 0u32 || width > img_w - x || height > img_h - y {
+        return .Err("invalid capture region")
+    }
+    t.release_hdr_region_readback(mut k)
+    let byte_len_u64 = width.to_u64() * height.to_u64() * 12u64
+    if byte_len_u64 == 0u64 || byte_len_u64 > 268_435_456u64 {
+        return .Err("invalid capture region")
+    }
+    let byte_len = byte_len_u64.to_u32()
+    let res = try {
+        let pipe = match t.lookup_or_compile_hdr_readback_pso(mut k)? {
+            .Some(cached_p) => cached_p
+            .None => match t.hdr_reader_pipe {
+                .Some(p) => p
+                .None => {
+                    let sh = k.dev.create_shader_module("hdr region readback", WGSL_HDR_REGION_READBACK)?
+                    let made = k.dev.create_compute_pipeline(0u32, sh, "read_hdr_rgb", false)?
+                    k.let_go([sh.lease])
+                    t.hdr_reader_pipe = .Some(made)
+                    made
+                }
+            }
+        }
+        let params_buf = k.dev.create_buffer(
+            "hdr readback params",
+            gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST) },
+        )?
+        let pbytes = Vec.with_capacity<u8>(16u64)
+        push_word(mut pbytes, x)
+        push_word(mut pbytes, y)
+        push_word(mut pbytes, width)
+        push_word(mut pbytes, height)
+        k.dev.queue_write_buffer(params_buf, 0u32, pbytes.view_of())?
+        let dst_buf = k.dev.create_buffer(
+            "hdr readback rgb",
+            gpu.BufferDesc { size: byte_len_u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) },
+        )?
+        let staging_buf = k.dev.create_buffer(
+            "hdr readback staging",
+            gpu.BufferDesc { size: byte_len_u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ) },
+        )?
+        let bg = computing(mut k.dev, pipe, [view(0u32, src_view), whole(1u32, dst_buf), whole(2u32, params_buf)])?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        run_over(mut e, "hdr region readback", pipe, bg, (width + 7u32) / 8u32, (height + 7u32) / 8u32)
+        e.copy_buffer_to_buffer(dst_buf, 0u32, staging_buf, 0u32, byte_len)
+        e.read_later(HDR_REGION_READBACK_ID, staging_buf, 0u32, byte_len)
+        let readback_fence = k.submit(e)?
+        t.internal_fences.push(readback_fence)
+        t.hdr_read_leases.push(bg.lease)
+        t.hdr_read_leases.push(params_buf.lease)
+        t.hdr_read_leases.push(dst_buf.lease)
+        t.hdr_read_leases.push(staging_buf.lease)
+        Result<u32, str>.Ok(byte_len)
+    } catch {
+        e => Result<u32, str>.Err("failed to encode HDR region readback: ${e}")
+    }
+    res
+}
+
+/// Releases temporary GPU buffers and bind groups created by `encode_hdr_region_readback`,
+/// draining prior readback fences first so all temporary leases reclaim cleanly with zero leaks.
+pub fn Painter.release_hdr_region_readback(mut t: Painter, mut k: Keeper) {
+    if t.hdr_read_leases.is_empty() { return }
+    let _ = t.drain_internal_fences(mut k)
+    k.let_go(t.hdr_read_leases.view_of())
+    t.hdr_read_leases.clear()
+    let e = pe_gpu_abi.CommandEncoder.new()
+    if (try k.submit(e)) is .Ok(rel_fence) {
+        t.internal_fences.push(rel_fence)
+    }
+}
+
+/// Resets per-capture temporal, bounced-light, and shadow-cache state so a warm reused
+/// `Painter` renders a fresh deterministic capture matching a newly opened one.
+pub fn Painter.reset_capture(mut t: Painter) {
+    t.settled = 0u32
+    t.lit = 0u32
+    t.count = 0u32
+    t.last = FrameBlock.new(t.frame.size)
+    t.last_shown_turn = 0u64
+    t.hdr10_swapchain_frame = 0u32
+    t.prev_lens = .None
+    t.light.bounced.reset_capture()
+    t.invalidate_shadow_maps()
+}

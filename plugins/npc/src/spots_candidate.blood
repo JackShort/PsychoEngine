@@ -1,0 +1,755 @@
+/// One point tried against every criterion.
+namespace pe_npc
+
+priv struct CandidateEvalSlot {
+    cand_idx: u64
+    gen_index: u64
+    failed_reason: Option<str>
+    error_msg: Option<str>
+    total_score: f64
+    breakdown: Vec<CriterionScore>
+    mod_inputs_inline: [f64; 16]
+    mod_valid_inline: [bool; 16]
+    mod_inputs_extra: Vec<f64>
+    mod_valid_extra: Vec<bool>
+    local_expansions: u64
+    local_rays: u64
+    local_budget_hit: bool
+}
+
+fn CandidateEvalSlot.empty() -> CandidateEvalSlot {
+    CandidateEvalSlot {
+        cand_idx: 0u64, gen_index: 0u64, failed_reason: .None, error_msg: .None,
+        total_score: 0.0, breakdown: Vec.new<CriterionScore>(),
+        mod_inputs_inline: [0.0; 16], mod_valid_inline: [false; 16],
+        mod_inputs_extra: Vec.new<f64>(), mod_valid_extra: Vec.new<bool>(),
+        local_expansions: 0u64, local_rays: 0u64, local_budget_hit: false,
+    }
+}
+
+@inline
+priv fn slot_set_mod(mut inline_in: [f64; 16], mut inline_ok: [bool; 16], mut extra_in: Vec<f64>, mut extra_ok: Vec<bool>, ki: u64, val: f64) {
+    if ki < 16u64 {
+        inline_in[ki] = val
+        inline_ok[ki] = true
+    } else {
+        let ei = ki - 16u64
+        if ei < extra_in.len() {
+            extra_in[ei] = val
+            extra_ok[ei] = true
+        }
+    }
+}
+
+@inline
+priv fn slot_get_mod(sl: CandidateEvalSlot, ki: u64) -> (bool, f64) {
+    if ki < 16u64 {
+        (sl.mod_valid_inline[ki], sl.mod_inputs_inline[ki])
+    } else {
+        let ei = ki - 16u64
+        if ei < sl.mod_valid_extra.len() { (sl.mod_valid_extra[ei], sl.mod_inputs_extra[ei]) } else { (false, 0.0) }
+    }
+}
+
+@deterministic
+priv fn crit_needs_normalize(c: ResolvedCrit) -> bool {
+    match c {
+        .Density { modifier, .. } => modifier.normalize
+        .LineOfSightCone { modifier, .. } => modifier.normalize
+        .CoverQuality { modifier, .. } => modifier.normalize
+        .PathCostNormalized { modifier, .. } => modifier.normalize
+        .FlankAngle { modifier, .. } => modifier.normalize
+        _ => false
+    }
+}
+
+@deterministic
+priv fn crit_modifier_and_weight(c: ResolvedCrit) -> (ScoreModifier, f64) {
+    match c {
+        .Density { modifier, weight, .. } => (modifier, weight.to_f64())
+        .LineOfSightCone { modifier, weight, .. } => (modifier, weight.to_f64())
+        .CoverQuality { modifier, weight, .. } => (modifier, weight.to_f64())
+        .PathCostNormalized { modifier, weight, .. } => (modifier, weight.to_f64())
+        .FlankAngle { modifier, weight, .. } => (modifier, weight.to_f64())
+        _ => (ScoreModifier.default(), 1.0)
+    }
+}
+
+@deterministic
+priv fn eval_candidate_once(
+    ci: u64,
+    cand: RawCandidate,
+    all_cand_pos: [[f32; 3]],
+    prepared: [ResolvedCrit],
+    live: Option<ScoringWorld>,
+    scene: NpcScene,
+    shared_index: NpcQueryIndex,
+    probe_ids: pe_codec.SortedMap<u64>,
+    probes: [pe_walk.NavProbe<world.QueryIndex>],
+    actor_id: Option<str>,
+    origin_vec: pe_math.DVec3,
+    plane: Option<Plane>,
+    cfg_opt: Option<NpcConfig>,
+    moved: [f32; 3],
+    pathing_origin_key: Option<str>,
+    nav_budget_limit: u64,
+    ray_budget_limit: u64,
+    mut shared_nav_exp: u64,
+    mut shared_rays: u64,
+    mut shared_budget_hit: bool,
+    use_shared_counters: bool,
+) -> CandidateEvalSlot {
+    let cand_vec = vector_d3(cand.position)
+    let n_crit = prepared.len()
+    let total_score = 0.0
+    let breakdown = Vec.with_capacity<CriterionScore>(n_crit)
+    let mod_in_inline: [f64; 16] = [0.0; 16]
+    let mod_ok_inline: [bool; 16] = [false; 16]
+    let extra_n = if n_crit > 16u64 { n_crit - 16u64 } else { 0u64 }
+    let mod_in_extra = if extra_n > 0u64 { Vec.filled<f64>(extra_n, 0.0) } else { Vec.new<f64>() }
+    let mod_ok_extra = if extra_n > 0u64 { Vec.filled<bool>(extra_n, false) } else { Vec.new<bool>() }
+    let failed_reason: Option<str> = .None
+    let error_msg: Option<str> = .None
+    let nav_cache = pe_codec.SortedMap.new<Option<f32>>()
+    let local_exp: u64 = 0u64
+    let local_rays: u64 = 0u64
+    let local_hit = false
+
+    for ki in 0u64..n_crit {
+        match prepared[ki] {
+            .Reachable { name, start, probe_key, max_cost, filter, weight } => {
+                let cost: Option<f32> = match nav_cache.get_view(probe_key) {
+                    .Some(cached) => cached.to_owned()
+                    .None => {
+                        let used = if use_shared_counters { shared_nav_exp } else { local_exp }
+                        let rem = if nav_budget_limit > used { nav_budget_limit - used } else { 0u64 }
+                        let res = try spots_path_cost(
+                            live, scene, probe_ids, probes, probe_key, start, cand.position, rem,
+                        )
+                        match res {
+                            .Ok((c, exp, hit_lim)) => {
+                                if use_shared_counters {
+                                    shared_nav_exp += exp
+                                    if hit_lim { shared_budget_hit = true }
+                                } else {
+                                    local_exp += exp
+                                    if hit_lim { local_hit = true }
+                                }
+                                let _ = nav_cache.insert(probe_key.clone(), c)
+                                c
+                            }
+                            .Err(e) => { error_msg = .Some(e.message); break }
+                        }
+                    }
+                }
+                let passed = match cost {
+                    .Some(c) => match max_cost { .Some(m) => c <= m, .None => true }
+                    .None => false
+                }
+                let score = if passed { 1.0 } else { 0.0 }
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "reachable", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: match cost { .Some(c) => .Some(zero_f32(c)), .None => .None },
+                    blocker: .None, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .PathCost { name, start, probe_key, min, max, prefer, filter, weight } => {
+                let cost: Option<f32> = match nav_cache.get_view(probe_key) {
+                    .Some(cached) => cached.to_owned()
+                    .None => {
+                        let used = if use_shared_counters { shared_nav_exp } else { local_exp }
+                        let rem = if nav_budget_limit > used { nav_budget_limit - used } else { 0u64 }
+                        let res = try spots_path_cost(
+                            live, scene, probe_ids, probes, probe_key, start, cand.position, rem,
+                        )
+                        match res {
+                            .Ok((c, exp, hit_lim)) => {
+                                if use_shared_counters {
+                                    shared_nav_exp += exp
+                                    if hit_lim { shared_budget_hit = true }
+                                } else {
+                                    local_exp += exp
+                                    if hit_lim { local_hit = true }
+                                }
+                                let _ = nav_cache.insert(probe_key.clone(), c)
+                                c
+                            }
+                            .Err(e) => { error_msg = .Some(e.message); break }
+                        }
+                    }
+                }
+                let (passed, score): (bool, f64) = match cost {
+                    .None => (false, 0.0)
+                    .Some(c) => {
+                        let ok_lo = match min { .Some(lo) => c >= lo, .None => true }
+                        let ok_hi = match max { .Some(hi) => c <= hi, .None => true }
+                        (ok_lo && ok_hi, score_range(c.to_f64(), min, max, prefer, 0.0))
+                    }
+                }
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "pathCost", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: match cost { .Some(c) => .Some(zero_f32(c)), .None => .None },
+                    blocker: .None, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .CoverFrom { name, threats, any, offset, layer, mask, terrain, filter, weight } => {
+                let eye = pe_math.DVec3.new(cand_vec.x, cand_vec.y + offset.to_f64(), cand_vec.z)
+                let covered: u64 = 0u64
+                let first_blocker: Option<str> = .None
+                for ti in 0u64..threats.len() {
+                    if use_shared_counters {
+                        if shared_rays >= ray_budget_limit { shared_budget_hit = true; break }
+                        shared_rays += 1u64
+                    } else {
+                        if local_rays >= ray_budget_limit { local_hit = true; break }
+                        local_rays += 1u64
+                    }
+                    let (tpt, tid) = threats[ti]
+                    let hit = spots_blocker(
+                        live, shared_index, scene.terrain, eye, tpt,
+                        actor_id, tid, layer, mask, terrain,
+                    )
+                    if hit is .Some(b) {
+                        covered += 1u64
+                        if first_blocker is .None { first_blocker = .Some(b) }
+                    }
+                }
+                let total = if threats.len() > 0u64 { threats.len() } else { 1u64 }
+                let passed = if any { covered > 0u64 } else { covered == total }
+                let score = covered.to_f64() / total.to_f64()
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "coverFrom", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: .Some(zero_f32(score.to_f32())), blocker: move first_blocker, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .LineOfSight { name, target_pt, target_id, want, offset, layer, mask, terrain, filter, weight } => {
+                let eye = pe_math.DVec3.new(cand_vec.x, cand_vec.y + offset.to_f64(), cand_vec.z)
+                let over_lim = if use_shared_counters { shared_rays >= ray_budget_limit } else { local_rays >= ray_budget_limit }
+                let blocker: Option<str> = if over_lim {
+                    if use_shared_counters { shared_budget_hit = true } else { local_hit = true }
+                    .Some("rayBudget")
+                } else {
+                    if use_shared_counters { shared_rays += 1u64 } else { local_rays += 1u64 }
+                    spots_blocker(
+                        live, shared_index, scene.terrain, eye, target_pt,
+                        actor_id, target_id, layer, mask, terrain,
+                    )
+                }
+                let clear = blocker is .None
+                let passed = clear == want
+                let score = if passed { 1.0 } else { 0.0 }
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "lineOfSight", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: .Some(if clear { 1.0f32 } else { 0.0f32 }), blocker: move blocker, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .Exposure { name, min, max, prefer, offset, filter, weight } => {
+                let sample = pe_math.DVec3.new(cand_vec.x, cand_vec.y + offset.to_f64(), cand_vec.z)
+                let exp_res = if use_shared_counters {
+                    match live {
+                        .Some(w) => try point_exposure_world(
+                            cfg_opt, moved, scene, shared_index, actor_id, sample, mut shared_rays, ray_budget_limit,
+                            w.index, w.physics, w.terrain,
+                        )
+                        .None => try point_exposure(
+                            cfg_opt, moved, scene, shared_index, actor_id, sample, mut shared_rays, ray_budget_limit,
+                        )
+                    }
+                } else {
+                    match live {
+                        .Some(w) => try point_exposure_world(
+                            cfg_opt, moved, scene, shared_index, actor_id, sample, mut local_rays, ray_budget_limit,
+                            w.index, w.physics, w.terrain,
+                        )
+                        .None => try point_exposure(
+                            cfg_opt, moved, scene, shared_index, actor_id, sample, mut local_rays, ray_budget_limit,
+                        )
+                    }
+                }
+                let (exp, hit_lim) = match exp_res {
+                    .Ok(pair) => pair
+                    .Err(e) => { error_msg = .Some(e.message); break }
+                }
+                if hit_lim {
+                    if use_shared_counters { shared_budget_hit = true } else { local_hit = true }
+                }
+                let ok_lo = match min { .Some(lo) => exp >= lo, .None => true }
+                let ok_hi = match max { .Some(hi) => exp <= hi, .None => true }
+                let passed = ok_lo && ok_hi
+                let score = score_range(exp.to_f64(), min, max, prefer, 64.0)
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "exposure", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: .Some(exp), blocker: .None, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .Distance { name, target, min, max, prefer, planar, filter, weight } => {
+                let d = metric_distance(plane, cand_vec, target, planar)
+                let d32 = zero_f32(d.to_f32())
+                let ok_lo = match min { .Some(lo) => d32 >= lo, .None => true }
+                let ok_hi = match max { .Some(hi) => d32 <= hi, .None => true }
+                let passed = ok_lo && ok_hi
+                let score = score_range(d, min, max, prefer, 0.0)
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "distance", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: .Some(d32), blocker: .None, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .Facing { name, mode, min, max, prefer, planar, filter, weight } => {
+                let dot = match mode {
+                    .FlankOf { pos, forward } => {
+                        let oa = dvec3_try_normalize(flatten_facing(plane, planar, forward))
+                        let ob = dvec3_try_normalize(flatten_facing(plane, planar, cand_vec.sub(pos)))
+                        match oa {
+                            .Some(u) => match ob { .Some(v) => pe_math.f64_clamp(u.dot(v), -1.0, 1.0), .None => 0.0 }
+                            .None => 0.0
+                        }
+                    }
+                    .CandidateToward { target } => {
+                        let cand_fwd = match cand.facing { .Some(f) => vector_d3(f), .None => cand_vec.sub(origin_vec) }
+                        let oa = dvec3_try_normalize(flatten_facing(plane, planar, cand_fwd))
+                        let ob = dvec3_try_normalize(flatten_facing(plane, planar, target.sub(cand_vec)))
+                        match oa {
+                            .Some(u) => match ob { .Some(v) => pe_math.f64_clamp(u.dot(v), -1.0, 1.0), .None => 0.0 }
+                            .None => 0.0
+                        }
+                    }
+                    .Direction { dir } => {
+                        let oa = dvec3_try_normalize(flatten_facing(plane, planar, dir))
+                        let ob = dvec3_try_normalize(flatten_facing(plane, planar, cand_vec.sub(origin_vec)))
+                        match oa {
+                            .Some(u) => match ob { .Some(v) => pe_math.f64_clamp(u.dot(v), -1.0, 1.0), .None => 0.0 }
+                            .None => 0.0
+                        }
+                    }
+                }
+                let dot32 = zero_f32(dot.to_f32())
+                let ok_lo = match min { .Some(lo) => dot32 >= lo, .None => true }
+                let ok_hi = match max { .Some(hi) => dot32 <= hi, .None => true }
+                let passed = ok_lo && ok_hi
+                let score = match prefer {
+                    .Some(pref) => pe_math.f64_clamp(1.0 - std.f64.abs(dot - pref.to_f64()) * 0.5, 0.0, 1.0)
+                    .None => pe_math.f64_clamp((dot + 1.0) * 0.5, 0.0, 1.0)
+                }
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "facing", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: .Some(dot32), blocker: .None, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .Spacing { name, peers, min, max, prefer, planar, filter, weight } => {
+                let has_best = false
+                let best_d = 0.0
+                let best_name: str = ""
+                for pi in 0u64..peers.len() {
+                    let (pid, ppos) = peers[pi]
+                    if cand.id is .Some(cid) {
+                        if cid == pid || pid == "spot:${cid}" { continue }
+                    }
+                    let d = metric_distance(plane, cand_vec, ppos, planar)
+                    if !has_best || d < best_d || (d == best_d && (pe_codec.cmp_str_bytes(pid, best_name) is .Less)) {
+                        has_best = true
+                        best_d = d
+                        best_name = pid.clone()
+                    }
+                }
+                let (passed, score, raw, nearest): (bool, f64, Option<f32>, Option<str>) = if !has_best {
+                    (true, 1.0, Option<f32>.None, Option<str>.None)
+                } else {
+                    let d32 = zero_f32(best_d.to_f32())
+                    let ok_lo = match min { .Some(lo) => d32 >= lo, .None => true }
+                    let ok_hi = match max { .Some(hi) => d32 <= hi, .None => true }
+                    let s = if prefer is .Some(pref) {
+                        let p = pe_math.f64_max(pref.to_f64(), 0.001)
+                        if max is .Some(hi_f) {
+                            let lo = match min { .Some(v) => v.to_f64(), .None => 0.0 }
+                            let span = pe_math.f64_max(hi_f.to_f64() - lo, 0.001)
+                            pe_math.f64_clamp(1.0 - (std.f64.abs(best_d - p) / span), 0.0, 1.0)
+                        } else {
+                            pe_math.f64_clamp(best_d / p, 0.0, 1.0)
+                        }
+                    } else if min is .Some(lo_f) {
+                        pe_math.f64_clamp(best_d / pe_math.f64_max(lo_f.to_f64(), 0.001), 0.0, 1.0)
+                    } else {
+                        pe_math.f64_clamp(best_d / 10.0, 0.0, 1.0)
+                    }
+                    (ok_lo && ok_hi, s, .Some(d32), .Some(best_name))
+                }
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "spacing", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw, blocker: .None, nearest: move nearest,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .Density { name, peers, radius, max_neighbors, include_candidates, planar, min, max, modifier, filter, weight } => {
+                let r2 = radius.to_f64() * radius.to_f64()
+                let count: u64 = 0u64
+                for pi in 0u64..peers.len() {
+                    let (pid, ppos) = peers[pi]
+                    if cand.id is .Some(cid) {
+                        if cid == pid || pid == "spot:${cid}" { continue }
+                    }
+                    let d = metric_distance(plane, cand_vec, ppos, planar)
+                    if d * d <= r2 { count += 1u64 }
+                }
+                if include_candidates {
+                    for oi in 0u64..all_cand_pos.len() {
+                        if oi == ci { continue }
+                        let op = all_cand_pos[oi]
+                        let dx = cand_vec.x - op[0u64].to_f64()
+                        let dz = cand_vec.z - op[2u64].to_f64()
+                        let d2 = if planar { dx * dx + dz * dz } else {
+                            let dy = cand_vec.y - op[1u64].to_f64()
+                            dx * dx + dy * dy + dz * dz
+                        }
+                        if d2 <= r2 { count += 1u64 }
+                    }
+                }
+                let raw_val = count.to_f64()
+                let raw32 = zero_f32(raw_val.to_f32())
+                let ok_lo = match min { .Some(lo) => raw32 >= lo, .None => true }
+                let ok_hi = match max { .Some(hi) => raw32 <= hi, .None => true }
+                let passed = ok_lo && ok_hi
+                let eff_mod = modifier
+                if !eff_mod.normalize && (eff_mod.remap_min is .None) && (eff_mod.remap_max is .None) {
+                    eff_mod.remap_min = .Some(0.0f32)
+                    eff_mod.remap_max = .Some(max_neighbors)
+                }
+                let score = if modifier.normalize {
+                    slot_set_mod(mut mod_in_inline, mut mod_ok_inline, mut mod_in_extra, mut mod_ok_extra, ki, raw_val)
+                    0.0
+                } else {
+                    eff_mod.apply(raw_val, 0.0, max_neighbors.to_f64())
+                }
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "density", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: .Some(raw32), blocker: .None, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .LineOfSightCone { name, from_pt, from_id, cone_dir, cos_half, max_range, want, offset, layer, mask, terrain, modifier, filter, weight } => {
+                let eye = pe_math.DVec3.new(cand_vec.x, cand_vec.y + offset.to_f64(), cand_vec.z)
+                let disp = eye.sub(from_pt)
+                let dist = disp.length()
+                let in_cone = false
+                let cos_ang: f64 = -1.0
+                if dist <= max_range.to_f64() {
+                    if dist < 1.0e-5 {
+                        in_cone = true
+                        cos_ang = 1.0
+                    } else {
+                        cos_ang = pe_math.f64_clamp(cone_dir.dot(disp.scale(1.0 / dist)), -1.0, 1.0)
+                        if cos_ang >= cos_half { in_cone = true }
+                    }
+                }
+                let blocker: Option<str> = .None
+                let clear_cone = false
+                if in_cone {
+                    let over_lim = if use_shared_counters { shared_rays >= ray_budget_limit } else { local_rays >= ray_budget_limit }
+                    if over_lim {
+                        if use_shared_counters { shared_budget_hit = true } else { local_hit = true }
+                        blocker = .Some("rayBudget")
+                    } else {
+                        if use_shared_counters { shared_rays += 1u64 } else { local_rays += 1u64 }
+                        blocker = spots_blocker(
+                            live, shared_index, scene.terrain, from_pt, eye,
+                            from_id, actor_id, layer, mask, terrain,
+                        )
+                        clear_cone = blocker is .None
+                    }
+                }
+                let passed = clear_cone == want
+                let cone_strength = if clear_cone {
+                    let ang_norm = pe_math.f64_clamp((cos_ang - cos_half) / pe_math.f64_max(1.0 - cos_half, 1.0e-5), 0.0, 1.0)
+                    let range_norm = pe_math.f64_clamp(1.0 - 0.5 * dist / pe_math.f64_max(max_range.to_f64(), 0.001), 0.0, 1.0)
+                    pe_math.f64_clamp(0.15 + 0.85 * ang_norm * range_norm, 0.0, 1.0)
+                } else { 0.0 }
+                let raw_score = if want { cone_strength } else { 1.0 - cone_strength }
+                let score = if modifier.normalize {
+                    slot_set_mod(mut mod_in_inline, mut mod_ok_inline, mut mod_in_extra, mut mod_ok_extra, ki, raw_score)
+                    0.0
+                } else {
+                    modifier.apply(raw_score, 0.0, 1.0)
+                }
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "lineOfSightCone", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: .Some(zero_f32(cone_strength.to_f32())), blocker: move blocker, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .CoverQuality { name, threats, low_offset, high_offset, peek_offset, layer, mask, terrain, min_quality, modifier, filter, weight } => {
+                let low_eye = pe_math.DVec3.new(cand_vec.x, cand_vec.y + low_offset.to_f64(), cand_vec.z)
+                let high_eye = pe_math.DVec3.new(cand_vec.x, cand_vec.y + high_offset.to_f64(), cand_vec.z)
+                let sum_q: f64 = 0.0
+                let first_blocker: Option<str> = .None
+                for ti in 0u64..threats.len() {
+                    let (tpt, tid) = threats[ti]
+                    // 1. Crouch cover ray
+                    let low_hit: Option<str> = if (if use_shared_counters { shared_rays >= ray_budget_limit } else { local_rays >= ray_budget_limit }) {
+                        if use_shared_counters { shared_budget_hit = true } else { local_hit = true }
+                        .None
+                    } else {
+                        if use_shared_counters { shared_rays += 1u64 } else { local_rays += 1u64 }
+                        spots_blocker(live, shared_index, scene.terrain, low_eye, tpt, actor_id, tid, layer, mask, terrain)
+                    }
+                    // 2. Stand cover ray
+                    let high_hit: Option<str> = if (if use_shared_counters { shared_rays >= ray_budget_limit } else { local_rays >= ray_budget_limit }) {
+                        if use_shared_counters { shared_budget_hit = true } else { local_hit = true }
+                        .None
+                    } else {
+                        if use_shared_counters { shared_rays += 1u64 } else { local_rays += 1u64 }
+                        spots_blocker(live, shared_index, scene.terrain, high_eye, tpt, actor_id, tid, layer, mask, terrain)
+                    }
+                    let q: f64 = 0.0
+                    if low_hit is .Some(b) {
+                        q += 0.50
+                        if first_blocker is .None { first_blocker = .Some(b) }
+                    }
+                    if high_hit is .Some(b) {
+                        q += 0.35
+                        if first_blocker is .None { first_blocker = .Some(b) }
+                    }
+                    // 3. Tactical peek fire-line rays (left & right lateral lean when in cover)
+                    if peek_offset > 0.0f32 && q > 0.0 {
+                        let to_t = pe_math.DVec3.new(tpt.x - cand_vec.x, 0.0, tpt.z - cand_vec.z)
+                        if dvec3_try_normalize(to_t) is .Some(dir) {
+                            let perp = pe_math.DVec3.new(-dir.z, 0.0, dir.x).scale(peek_offset.to_f64())
+                            let peek_l = low_eye.add(perp)
+                            let peek_r = low_eye.sub(perp)
+                            let can_peek = false
+                            if !(if use_shared_counters { shared_rays >= ray_budget_limit } else { local_rays >= ray_budget_limit }) {
+                                if use_shared_counters { shared_rays += 1u64 } else { local_rays += 1u64 }
+                                if spots_blocker(live, shared_index, scene.terrain, peek_l, tpt, actor_id, tid, layer, mask, terrain) is .None {
+                                    can_peek = true
+                                }
+                            }
+                            if !can_peek && !(if use_shared_counters { shared_rays >= ray_budget_limit } else { local_rays >= ray_budget_limit }) {
+                                if use_shared_counters { shared_rays += 1u64 } else { local_rays += 1u64 }
+                                if spots_blocker(live, shared_index, scene.terrain, peek_r, tpt, actor_id, tid, layer, mask, terrain) is .None {
+                                    can_peek = true
+                                }
+                            }
+                            if can_peek { q += 0.15 }
+                        }
+                    }
+                    sum_q += q
+                }
+                let total_t = if threats.len() > 0u64 { threats.len().to_f64() } else { 1.0 }
+                let quality = pe_math.f64_clamp(sum_q / total_t, 0.0, 1.0)
+                let q32 = zero_f32(quality.to_f32())
+                let passed = match min_quality { .Some(mq) => q32 >= mq, .None => q32 > 0.0f32 }
+                let score = if modifier.normalize {
+                    slot_set_mod(mut mod_in_inline, mut mod_ok_inline, mut mod_in_extra, mut mod_ok_extra, ki, quality)
+                    0.0
+                } else {
+                    modifier.apply(quality, 0.0, 1.0)
+                }
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "coverQuality", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: .Some(q32), blocker: move first_blocker, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .PathCostNormalized { name, start, probe_key, max_cost, min, max, modifier, filter, weight } => {
+                // O(1) reuse of BFS flood cost when candidate came from PathingGrid at same origin!
+                let cost: Option<f32> = if cand.bfs_cost is .Some(bc) && opt_str_eq(pathing_origin_key, probe_key) {
+                    .Some(bc)
+                } else {
+                    match nav_cache.get_view(probe_key) {
+                        .Some(cached) => cached.to_owned()
+                        .None => {
+                            let used = if use_shared_counters { shared_nav_exp } else { local_exp }
+                            let rem = if nav_budget_limit > used { nav_budget_limit - used } else { 0u64 }
+                            let res = try spots_path_cost(
+                                live, scene, probe_ids, probes, probe_key, start, cand.position, rem,
+                            )
+                            match res {
+                                .Ok((c, exp, hit_lim)) => {
+                                    if use_shared_counters {
+                                        shared_nav_exp += exp
+                                        if hit_lim { shared_budget_hit = true }
+                                    } else {
+                                        local_exp += exp
+                                        if hit_lim { local_hit = true }
+                                    }
+                                    let _ = nav_cache.insert(probe_key.clone(), c)
+                                    c
+                                }
+                                .Err(e) => { error_msg = .Some(e.message); break }
+                            }
+                        }
+                    }
+                }
+                let (passed, score): (bool, f64) = match cost {
+                    .None => (false, 0.0)
+                    .Some(c) => {
+                        let ok_lo = match min { .Some(lo) => c >= lo, .None => true }
+                        let ok_hi = match max { .Some(hi) => c <= hi, .None => true }
+                        let ok_mc = match max_cost { .Some(mc) => c <= mc, .None => true }
+                        let ok = ok_lo && ok_hi && ok_mc
+                        if modifier.normalize {
+                            slot_set_mod(mut mod_in_inline, mut mod_ok_inline, mut mod_in_extra, mut mod_ok_extra, ki, c.to_f64())
+                            (ok, 0.0)
+                        } else {
+                            let eff_mod = modifier
+                            if (eff_mod.remap_min is .None) && (eff_mod.remap_max is .None) {
+                                eff_mod.remap_min = .Some(match min { .Some(lo) => lo, .None => 0.0f32 })
+                                eff_mod.remap_max = .Some(match max { .Some(hi) => hi, .None => match max_cost { .Some(mc) => mc, .None => 50.0f32 } })
+                            }
+                            (ok, eff_mod.apply(c.to_f64(), 0.0, 50.0))
+                        }
+                    }
+                }
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "pathCostNormalized", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: match cost { .Some(c) => .Some(zero_f32(c)), .None => .None },
+                    blocker: .None, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+            .FlankAngle { name, target_pos, target_fwd, ideal_angle_deg, tolerance_deg, min_angle_deg, max_angle_deg, planar, modifier, filter, weight } => {
+                let oa = dvec3_try_normalize(flatten_facing(plane, planar, target_fwd))
+                let ob = dvec3_try_normalize(flatten_facing(plane, planar, cand_vec.sub(target_pos)))
+                let dot = match oa {
+                    .Some(u) => match ob { .Some(v) => pe_math.f64_clamp(u.dot(v), -1.0, 1.0), .None => 1.0 }
+                    .None => 1.0
+                }
+                let sin_v = std.f64.sqrt(pe_math.f64_max(1.0 - dot * dot, 0.0))
+                let angle_deg = std.f64.atan2(sin_v, dot) * (180.0 / pe_math.PI_F64)
+                let ang32 = zero_f32(angle_deg.to_f32())
+                let ok_lo = match min_angle_deg { .Some(lo) => ang32 >= lo, .None => true }
+                let ok_hi = match max_angle_deg { .Some(hi) => ang32 <= hi, .None => true }
+                let passed = ok_lo && ok_hi
+                let delta = std.f64.abs(angle_deg - ideal_angle_deg.to_f64())
+                let flank_raw = pe_math.f64_clamp(1.0 - delta / pe_math.f64_max(tolerance_deg.to_f64(), 0.001), 0.0, 1.0)
+                let score = if modifier.normalize {
+                    slot_set_mod(mut mod_in_inline, mut mod_ok_inline, mut mod_in_extra, mut mod_ok_extra, ki, flank_raw)
+                    0.0
+                } else {
+                    modifier.apply(flank_raw, 0.0, 1.0)
+                }
+                let weighted = score * weight.to_f64()
+                total_score += weighted
+                breakdown.push(CriterionScore {
+                    name: name.clone(), kind: "flankAngle", passed,
+                    score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                    raw: .Some(ang32), blocker: .None, nearest: .None,
+                })
+                if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+            }
+        }
+    }
+
+    CandidateEvalSlot {
+        cand_idx: ci, gen_index: cand.gen_index, failed_reason: move failed_reason, error_msg: move error_msg,
+        total_score, breakdown: move breakdown,
+        mod_inputs_inline: mod_in_inline, mod_valid_inline: mod_ok_inline,
+        mod_inputs_extra: move mod_in_extra, mod_valid_extra: move mod_ok_extra,
+        local_expansions: local_exp, local_rays, local_budget_hit: local_hit,
+    }
+}
+
+@deterministic
+priv fn passing_better(a: ScoredCandidate, idx_a: u64, b: ScoredCandidate, idx_b: u64) -> bool {
+    let sc = total_cmp_f32(b.score, a.score)
+    match sc {
+        .Greater => true
+        .Less => false
+        .Equal => {
+            let id_ord = match a.id {
+                .Some(ax) => match b.id { .Some(by) => pe_codec.cmp_str_bytes(ax, by), .None => Ordering.Less }
+                .None => match b.id { .Some(_) => Ordering.Greater, .None => Ordering.Equal }
+            }
+            match id_ord {
+                .Greater => true
+                .Less => false
+                .Equal => {
+                    let mm_ord = cmp_mm(quantize_mm(a.position), quantize_mm(b.position))
+                    match mm_ord {
+                        .Greater => true
+                        .Less => false
+                        .Equal => idx_b < idx_a
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic O(N log N) bottom-up merge sort over candidate indices (matches insertion sort order identically!).
+@deterministic
+priv fn sort_passing_indices(passing: [ScoredCandidate], passing_idx: [u64]) -> Vec<u64> {
+    let n = passing.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    if n <= 1u64 { return order }
+    let aux = Vec.filled<u64>(n, 0u64)
+    let width: u64 = 1u64
+    while width < n {
+        let lo: u64 = 0u64
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + width * 2u64 < n { lo + width * 2u64 } else { n }
+            let i = lo
+            let j = mid
+            let k = lo
+            while i < mid && j < hi {
+                let ia = order[i]
+                let ib = order[j]
+                if passing_better(passing[ia], passing_idx[ia], passing[ib], passing_idx[ib]) {
+                    aux[k] = ib; j += 1u64
+                } else {
+                    aux[k] = ia; i += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { aux[k] = order[i]; i += 1u64; k += 1u64 }
+            while j < hi { aux[k] = order[j]; j += 1u64; k += 1u64 }
+            for t in lo..hi { order[t] = aux[t] }
+            lo += width * 2u64
+        }
+        width *= 2u64
+    }
+    order
+}

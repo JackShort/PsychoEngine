@@ -1,0 +1,402 @@
+/// Finds the cards, pigment and roots of a hair groom.
+namespace pe_importers
+
+// ============================================================================
+// 5. Hair Groom Card-to-Strand Generator (`crates/art/src/visual/groom.rs` + `strands.rs`)
+// ============================================================================
+
+pub struct GroomPigment {
+    pub edge: u32
+    pub rgba: Vec<u8>
+}
+
+pub fn GroomPigment.reduce(rgba: [u8], edge: u32, to_in: u32) -> Option<GroomPigment> {
+    let e64 = edge.to_u64()
+    if edge == 0u32 || rgba.len() != e64 * e64 * 4u64 { return .None }
+    let to = mo_min_u32(mo_max_u32(to_in, 1u32), edge)
+    let t64 = to.to_u64()
+    let out = Vec.filled<u8>(t64 * t64 * 4u64, 0u8)
+    for y in 0u64..t64 {
+        let y0 = y * e64 / t64
+        let y1 = if (y + 1u64) * e64 / t64 > y0 + 1u64 { (y + 1u64) * e64 / t64 } else { y0 + 1u64 }
+        for x in 0u64..t64 {
+            let x0 = x * e64 / t64
+            let x1 = if (x + 1u64) * e64 / t64 > x0 + 1u64 { (x + 1u64) * e64 / t64 } else { x0 + 1u64 }
+            let sum: [f32; 3] = [0.0f32; 3]
+            let cover: f32 = 0.0f32
+            for j in y0..y1 {
+                for i in x0..x1 {
+                    let o = (j * e64 + i) * 4u64
+                    let a = rgba[o + 3u64].to_f32() / 255.0f32
+                    cover += a
+                    sum[0u64] += rgba[o].to_f32() * a
+                    sum[1u64] += rgba[o + 1u64].to_f32() * a
+                    sum[2u64] += rgba[o + 2u64].to_f32() * a
+                }
+            }
+            let cnt = ((x1 - x0) * (y1 - y0)).to_f32()
+            let dst = (y * t64 + x) * 4u64
+            for k in 0u64..3u64 {
+                out[dst + k] = if cover > 0.0f32 { pe_math.f32_clamp(std.f32.round(sum[k] / cover), 0.0f32, 255.0f32).to_u8() } else { 0u8 }
+            }
+            out[dst + 3u64] = pe_math.f32_clamp(std.f32.round(cover / cnt * 255.0f32), 0.0f32, 255.0f32).to_u8()
+        }
+    }
+    .Some(GroomPigment { edge: to, rgba: move out })
+}
+
+fn GroomPigment.sample(p: GroomPigment, uv: pe_math.Vec2) -> ([f32; 3], f32) {
+    let n = p.edge.to_f32()
+    let ni = p.edge.to_i64()
+    let n64 = p.edge.to_u64()
+    let px = (uv.x - std.f32.floor(uv.x)) * n - 0.5f32
+    let py = (uv.y - std.f32.floor(uv.y)) * n - 0.5f32
+    let bx = std.f32.floor(px)
+    let by = std.f32.floor(py)
+    let fx = px - bx
+    let fy = py - by
+    let bxi = bx.to_i64()
+    let byi = by.to_i64()
+    let colour: [f32; 3] = [0.0f32; 3]
+    let cover: f32 = 0.0f32
+    let taps: [(i64, i64, f32); 4] = [
+        (0i64, 0i64, (1.0f32 - fx) * (1.0f32 - fy)),
+        (1i64, 0i64, fx * (1.0f32 - fy)),
+        (0i64, 1i64, (1.0f32 - fx) * fy),
+        (1i64, 1i64, fx * fy),
+    ]
+    for ti in 0u64..4u64 {
+        let (dx, dy, w) = taps[ti]
+        let sx = (((bxi + dx) % ni) + ni) % ni
+        let sy = (((byi + dy) % ni) + ni) % ni
+        let o = (sy.to_u64() * n64 + sx.to_u64()) * 4u64
+        let a = (p.rgba[o + 3u64].to_f32() / 255.0f32) * w
+        cover += a
+        colour[0u64] += (p.rgba[o].to_f32() / 255.0f32) * a
+        colour[1u64] += (p.rgba[o + 1u64].to_f32() / 255.0f32) * a
+        colour[2u64] += (p.rgba[o + 2u64].to_f32() / 255.0f32) * a
+    }
+    if cover > 0.0f32 {
+        colour[0u64] = colour[0u64] / cover
+        colour[1u64] = colour[1u64] / cover
+        colour[2u64] = colour[2u64] / cover
+    }
+    (colour, cover)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GroomAnchor {
+    pub corners: [u32; 3]
+    pub weights: [f32; 3]
+}
+
+pub struct GroomSummary {
+    pub strands: u64
+    pub cards: u64
+    pub bare: u64
+    pub vertices: u64
+    pub triangles: u64
+    pub length: f32
+    pub width: f32
+    pub pixels: f32
+}
+
+pub fn GroomSummary.zero() -> GroomSummary {
+    GroomSummary { strands: 0u64, cards: 0u64, bare: 0u64, vertices: 0u64, triangles: 0u64, length: 0.0f32, width: 0.0f32, pixels: 0.0f32 }
+}
+
+pub fn GroomSummary.add(mut s: GroomSummary, other: GroomSummary) {
+    s.strands += other.strands
+    s.cards += other.cards
+    s.bare += other.bare
+    s.vertices += other.vertices
+    s.triangles += other.triangles
+    s.length += other.length
+    if other.width > s.width { s.width = other.width }
+    if other.pixels > 0.0f32 {
+        if s.pixels == 0.0f32 || other.pixels < s.pixels { s.pixels = other.pixels }
+    }
+}
+
+pub fn GroomSummary.to_json(s: GroomSummary) -> std.json.Value {
+    let denom = if s.strands > 0u64 { s.strands.to_f64() } else { 1.0 }
+    let mean_len_mm = std.f64.round((s.length.to_f64() / denom) * 10000.0) / 10.0
+    let width_mm = std.f64.round(s.width.to_f64() * 1000000.0) / 1000.0
+    let o = std.json.object()
+    o.push("strands", j_u64(s.strands))
+    o.push("cards", j_u64(s.cards))
+    o.push("bare", j_u64(s.bare))
+    o.push("vertices", j_u64(s.vertices))
+    o.push("triangles", j_u64(s.triangles))
+    o.push("meanLengthMm", mo_f32_json(mean_len_mm.to_f32()))
+    o.push("widthMm", mo_f32_json(width_mm.to_f32()))
+    o.push("pixels", mo_f32_json(s.pixels))
+    o.finish()
+}
+
+pub struct GrownStrandsResult {
+    pub vertices: Vec<art.ModelVertex>
+    pub indices: Vec<u32>
+    pub anchors: Vec<GroomAnchor>
+    pub stub_vertex: art.ModelVertex
+    pub stub_anchor: GroomAnchor
+    pub material: art.Finish
+    pub summary: GroomSummary
+}
+
+priv fn groom_hash(x0: u32) -> u32 {
+    let x = x0 ^ (x0 >> 16u32)
+    x = x.wrapping_mul(0x7feb_352du32)
+    x = x ^ (x >> 15u32)
+    x = x.wrapping_mul(0x846c_a68bu32)
+    x ^ (x >> 16u32)
+}
+
+priv fn groom_chance(seed: u32, strand: u32, purpose: u32) -> f32 {
+    let h = groom_hash(groom_hash(seed ^ 0x9e37_79b9u32).wrapping_add(strand).wrapping_mul(747_796_405u32).wrapping_add(purpose))
+    (h >> 8u32).to_f32() / 16_777_216.0f32
+}
+
+priv fn groom_srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045f32 { c / 12.92f32 } else { std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+priv struct GroomIsland {
+    triangles: Vec<[u32; 3]>
+    lo: pe_math.Vec2
+    hi: pe_math.Vec2
+    cells: u32
+    grid: Vec<Vec<u32>>
+}
+
+priv fn GroomIsland.cell(isl: GroomIsland, uv: pe_math.Vec2) -> (u32, u32) {
+    let sx = pe_math.f32_max(isl.hi.x - isl.lo.x, 1e-12f32)
+    let sy = pe_math.f32_max(isl.hi.y - isl.lo.y, 1e-12f32)
+    let px = std.f32.floor(((uv.x - isl.lo.x) / sx) * isl.cells.to_f32())
+    let py = std.f32.floor(((uv.y - isl.lo.y) / sy) * isl.cells.to_f32())
+    let cx = mo_min_u32(pe_math.f32_max(px, 0.0f32).to_u32(), isl.cells - 1u32)
+    let cy = mo_min_u32(pe_math.f32_max(py, 0.0f32).to_u32(), isl.cells - 1u32)
+    (cx, cy)
+}
+
+fn GroomIsland.new(move tris: Vec<[u32; 3]>, vertices: [art.ModelVertex]) -> GroomIsland {
+    let lo_x = std.f32.MAX; let lo_y = std.f32.MAX
+    let hi_x = -std.f32.MAX; let hi_y = -std.f32.MAX
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        for k in 0u64..3u64 {
+            let uv = vertices[t[k].to_u64()].uv
+            if uv[0u64] < lo_x { lo_x = uv[0u64] }
+            if uv[1u64] < lo_y { lo_y = uv[1u64] }
+            if uv[0u64] > hi_x { hi_x = uv[0u64] }
+            if uv[1u64] > hi_y { hi_y = uv[1u64] }
+        }
+    }
+    let lo = pe_math.Vec2.new(lo_x, lo_y)
+    let hi = pe_math.Vec2.new(hi_x, hi_y)
+    let cells = mo_min_u32(mo_max_u32(std.f32.ceil(std.f32.sqrt(tris.len().to_f32())).to_u32(), 1u32), 256u32)
+    let gcount = (cells * cells).to_u64()
+    let grid = Vec.with_capacity<Vec<u32>>(gcount)
+    for _ in 0u64..gcount { grid.push(Vec.new<u32>()) }
+    let isl = GroomIsland { triangles: move tris, lo, hi, cells, grid: move grid }
+    for k in 0u64..isl.triangles.len() {
+        let t = isl.triangles[k]
+        let ax = std.f32.MAX; let ay = std.f32.MAX
+        let bx = -std.f32.MAX; let by = -std.f32.MAX
+        for c in 0u64..3u64 {
+            let uv = vertices[t[c].to_u64()].uv
+            if uv[0u64] < ax { ax = uv[0u64] }; if uv[1u64] < ay { ay = uv[1u64] }
+            if uv[0u64] > bx { bx = uv[0u64] }; if uv[1u64] > by { by = uv[1u64] }
+        }
+        let (x0, y0) = isl.cell(pe_math.Vec2.new(ax, ay))
+        let (x1, y1) = isl.cell(pe_math.Vec2.new(bx, by))
+        let y = y0
+        while y <= y1 {
+            let x = x0
+            while x <= x1 {
+                isl.grid[(y * cells + x).to_u64()].push(k.to_u32())
+                x += 1u32
+            }
+            y += 1u32
+        }
+    }
+    isl
+}
+
+fn GroomIsland.locate(isl: GroomIsland, at: pe_math.Vec2, vertices: [art.ModelVertex]) -> Option<GroomAnchor> {
+    if at.x < isl.lo.x || at.y < isl.lo.y || at.x > isl.hi.x || at.y > isl.hi.y { return .None }
+    let (cx, cy) = isl.cell(at)
+    let bucket = isl.grid[(cy * isl.cells + cx).to_u64()]
+    for bi in 0u64..bucket.len() {
+        let corners = isl.triangles[bucket[bi].to_u64()]
+        let a = pe_math.Vec2.from_array(vertices[corners[0u64].to_u64()].uv)
+        let b = pe_math.Vec2.from_array(vertices[corners[1u64].to_u64()].uv)
+        let c = pe_math.Vec2.from_array(vertices[corners[2u64].to_u64()].uv)
+        let e1 = b.sub(a)
+        let e2 = c.sub(a)
+        let whole = e1.x * e2.y - e1.y * e2.x
+        if std.f32.abs(whole) < 1e-14f32 { continue }
+        let d = at.sub(a)
+        let wb = (d.x * e2.y - d.y * e2.x) / whole
+        let wc = (e1.x * d.y - e1.y * d.x) / whole
+        let wa = 1.0f32 - wb - wc
+        if wa >= -1e-4f32 && wb >= -1e-4f32 && wc >= -1e-4f32 {
+            return .Some(GroomAnchor { corners, weights: [wa, wb, wc] })
+        }
+    }
+    .None
+}
+
+priv fn groom_place(anchor: GroomAnchor, vertices: [art.ModelVertex]) -> (pe_math.Vec3, pe_math.Vec3) {
+    let p = pe_math.Vec3.zero()
+    let n = pe_math.Vec3.zero()
+    for k in 0u64..3u64 {
+        let v = vertices[anchor.corners[k].to_u64()]
+        let w = anchor.weights[k]
+        p = p.add(pe_math.Vec3.from_array(v.pos).scale(w))
+        n = n.add(pe_math.Vec3.new(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32()).scale(w))
+    }
+    let nlen = n.length()
+    let nn = if nlen > 1e-6f32 { n.scale(1.0f32 / nlen) } else { pe_math.Vec3.unit_y() }
+    (p, nn)
+}
+
+priv fn groom_bind(anchor: GroomAnchor, vertices: [art.ModelVertex]) -> ([u16; 4], [u8; 4]) {
+    let sum_j = Vec.new<u16>()
+    let sum_w = Vec.new<f32>()
+    for ci in 0u64..3u64 {
+        let v = vertices[anchor.corners[ci].to_u64()]
+        let cw = pe_math.f32_max(anchor.weights[ci], 0.0f32)
+        for k in 0u64..4u64 {
+            let share = v.weights[k].to_f32() * cw
+            if share <= 0.0f32 { continue }
+            let found = false
+            for si in 0u64..sum_j.len() {
+                if sum_j[si] == v.joints[k] {
+                    sum_w[si] += share
+                    found = true
+                    break
+                }
+            }
+            if !found { sum_j.push(v.joints[k]); sum_w.push(share) }
+        }
+    }
+    // Sort descending by weight, ascending by joint index
+    for i in 1u64..sum_j.len() {
+        let j = i
+        while j > 0u64 {
+            let swap = sum_w[j] > sum_w[j - 1u64] || (sum_w[j] == sum_w[j - 1u64] && sum_j[j] < sum_j[j - 1u64])
+            if !swap { break }
+            let tj = sum_j[j]; sum_j[j] = sum_j[j - 1u64]; sum_j[j - 1u64] = tj
+            let tw = sum_w[j]; sum_w[j] = sum_w[j - 1u64]; sum_w[j - 1u64] = tw
+            j -= 1u64
+        }
+    }
+    let take = if sum_j.len() < 4u64 { sum_j.len() } else { 4u64 }
+    let total: f32 = 0.0f32
+    for i in 0u64..take { total += sum_w[i] }
+    if !(total > 0.0f32) {
+        let v0 = vertices[anchor.corners[0u64].to_u64()]
+        return (v0.joints, v0.weights)
+    }
+    let joints: [u16; 4] = [0u16; 4]
+    let weights: [u8; 4] = [0u8; 4]
+    let left: i32 = 255i32
+    for k in 0u64..take {
+        joints[k] = sum_j[k]
+        let w = std.f32.round((sum_w[k] / total) * 255.0f32).to_i32()
+        let cw = if w < left { if w > 0i32 { w } else { 0i32 } } else { left }
+        weights[k] = cw.to_u8()
+        left -= cw
+    }
+    weights[0u64] = (weights[0u64].to_i32() + left).to_u8()
+    (joints, weights)
+}
+
+priv fn groom_uf_root(mut parent: Vec<u32>, i0: u32) -> u32 {
+    let i = i0
+    while parent[i.to_u64()] != i {
+        let p = parent[i.to_u64()]
+        parent[i.to_u64()] = parent[p.to_u64()]
+        i = parent[i.to_u64()]
+    }
+    i
+}
+
+priv fn groom_extract_cards(vertices: [art.ModelVertex], indices: [u32]) -> (Vec<GroomIsland>, Vec<(f32, f32)>) {
+    let nv = vertices.len()
+    let parent = Vec.with_capacity<u32>(nv)
+    for i in 0u64..nv { parent.push(i.to_u32()) }
+    let tris = Vec.new<[u32; 3]>()
+    let nt = indices.len() / 3u64
+    for ti in 0u64..nt {
+        let a = indices[ti * 3u64]
+        let b = indices[ti * 3u64 + 1u64]
+        let c = indices[ti * 3u64 + 2u64]
+        if a.to_u64() < nv && b.to_u64() < nv && c.to_u64() < nv {
+            tris.push([a, b, c])
+            let ra = groom_uf_root(mut parent, a)
+            let rb = groom_uf_root(mut parent, b)
+            parent[rb.to_u64()] = ra
+            let rc = groom_uf_root(mut parent, c)
+            parent[rc.to_u64()] = ra
+        }
+    }
+    let root_to_group = pe_codec.SortedMap.new<u64>()
+    let groups = Vec.new<Vec<[u32; 3]>>()
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        let r = groom_uf_root(mut parent, t[0u64])
+        let rkey = "${r}"
+        match root_to_group.get_cloned(rkey) {
+            .Some(gi) => groups[gi].push(t)
+            .None => {
+                let gi = groups.len()
+                let g = Vec.new<[u32; 3]>()
+                g.push(t)
+                groups.push(move g)
+                let _ = root_to_group.insert(rkey, gi)
+            }
+        }
+    }
+    let islands = Vec.with_capacity<GroomIsland>(groups.len())
+    let widths = Vec.with_capacity<(f32, f32)>(groups.len())
+    for gi in 0u64..groups.len() {
+        let g = std.mem.replace(mut groups[gi], Vec.new<[u32; 3]>())
+        let isl = GroomIsland.new(move g, vertices)
+        let area: f32 = 0.0f32
+        for ti in 0u64..isl.triangles.len() {
+            let t = isl.triangles[ti]
+            let a = pe_math.Vec3.from_array(vertices[t[0u64].to_u64()].pos)
+            let b = pe_math.Vec3.from_array(vertices[t[1u64].to_u64()].pos)
+            let c = pe_math.Vec3.from_array(vertices[t[2u64].to_u64()].pos)
+            area += b.sub(a).cross(c.sub(a)).length() * 0.5f32
+        }
+        let span = isl.hi.sub(isl.lo)
+        let longest: f32 = 0.0f32
+        for line in 0u32..5u32 {
+            let u = isl.lo.x + span.x * (line.to_f32() + 0.5f32) / 5.0f32
+            let length: f32 = 0.0f32
+            let last: Option<pe_math.Vec3> = .None
+            for step in 0u32..17u32 {
+                let at = pe_math.Vec2.new(u, isl.lo.y + span.y * (step.to_f32() / 16.0f32))
+                let here: Option<pe_math.Vec3> = match isl.locate(at, vertices) {
+                    .Some(anc) => .Some(groom_place(anc, vertices).0)
+                    .None => .None
+                }
+                if last is .Some(la) && here is .Some(hb) {
+                    length += hb.sub(la).length()
+                }
+                last = here
+            }
+            if length > longest { longest = length }
+        }
+        if longest > 0.0f32 && std.f32.is_finite(area) {
+            widths.push((area / longest, longest))
+        } else {
+            widths.push((0.0f32, 0.0f32))
+        }
+        islands.push(move isl)
+    }
+    (move islands, move widths)
+}

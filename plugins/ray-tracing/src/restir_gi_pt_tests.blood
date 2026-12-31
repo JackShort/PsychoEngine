@@ -433,3 +433,113 @@ test "restir_gi_pt: pe-gpu-abi ReSTIR GI & ReSTIR PT compute pipelines encode 4 
     assert k.dev.leases.live_count() == live_before
     assert k.total() == 0u64
 }
+
+test "W13-6: RestirGiPtLiveBridge NRC hook WGSL lints, 0 allocs when disabled, and 0-leak teardown" {
+    let c_src = gipt_nrc_collect_shader_wgsl()
+    let qg_src = gipt_nrc_query_gi_shader_wgsl()
+    let qp_src = gipt_nrc_query_pt_shader_wgsl()
+    let inj_src = gipt_nrc_inject_shader_wgsl()
+
+    assert c_src.contains("fn gipt_nrc_collect_train(")
+    assert c_src.contains("sh_nb_mlp")
+    assert qg_src.contains("fn gipt_nrc_build_queries_gi(")
+    assert qp_src.contains("fn gipt_nrc_build_queries_pt(")
+    assert inj_src.contains("fn gipt_nrc_inject(")
+
+    assert pe_render.count_marks(c_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(c_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(c_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(c_src).is_empty()
+
+    assert pe_render.count_marks(qg_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(qg_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(qg_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(qg_src).is_empty()
+
+    assert pe_render.count_marks(qp_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(qp_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(qp_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(qp_src).is_empty()
+
+    assert pe_render.count_marks(inj_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(inj_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(inj_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(inj_src).is_empty()
+
+    assert std.GpuLayout.gpu_size<GiPtNrcBridgeParamsGpu>() == 64u64
+    let .Some(br_l) = pe_render.wgsl_struct_layout(c_src, "GiPtNrcBridgeParams") else { assert false; return }
+    assert br_l.size == 64u64
+    // W13B-4 audit: zero `max(tail_l, boot_l)` ratchet, zero dead `select(1.0, 1.0`, analytical lamps & sky-miss present!
+    assert !c_src.contains("max(tail_l, boot_l)")
+    assert !c_src.contains("nb_push_record(xv,")
+    assert c_src.contains("nb_sky_radiance(")
+    assert c_src.contains("nb_lights")
+    assert !qp_src.contains("select(1.0, 1.0,")
+    assert qp_src.contains("let max_b = clamp(nb_params.extra_cfg.x, 1u, 6u);")
+
+    // Verify 0 NRC allocs when disabled, full enable -> step -> give_back with 0 leaked GPU leases!
+    let (w, h) = (32u32, 16u32)
+    let scene = restir_gi_pt_build_cornell_scene(w, h, false)
+    let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+    let live0 = k.dev.leases.live_count()
+    let br = RestirGiPtLiveBridge.create(mut k, w, h)?
+    assert !br.nrc_enabled()
+    assert br.nrc_stats() is .None
+    let bytes_disabled = k.total()
+
+    let gi_pipes = RestirGiPipelines.new(mut k.dev)?
+    let gi_res = RestirGiGpuResources.new(
+        mut k, gi_pipes, w, h,
+        scene.bvh.tris.len().to_u32(), scene.bvh.nodes.len().to_u32(), scene.bvh.materials.len().to_u32(),
+    )?
+    gi_res.upload_scene(mut k.dev, scene.bvh)?
+
+    br.enable_nrc(mut k, NrcConfig.default())?
+    assert br.nrc_enabled()
+    assert k.total() > bytes_disabled
+    let p = gipt_make_params(
+        w, h, scene.bvh.tris.len().to_u32(), scene.bvh.nodes.len().to_u32(), scene.bvh.materials.len().to_u32(),
+        scene.eye, pe_math.Vec3.unit_y(), 0.0f32, RestirGiPtConfig { max_bounces: 1u32 }, 0u32, true, 1u32, 0u32,
+    )
+    gi_res.upload_frame(mut k.dev, p, scene.gbuf.view_of(), 0u32)?
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    gi_res.record_passes(gi_pipes, mut enc, 0u32)
+    br.encode_nrc_gi_step(mut k, mut enc, gi_res, 0u32)?
+    let f = k.submit(enc)?
+    assert k.dev.complete_fence(f)
+
+    let .Some(st) = br.nrc_stats() else { assert false; return }
+    assert st.enabled && st.frame_index == 1u32 && st.adam_steps == 2u32
+
+    gi_res.leave(mut k)
+    gi_pipes.leave(mut k)
+    br.give_back(mut k)
+    let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_end)
+    assert k.dev.leases.live_count() == live0
+    assert k.total() == 0u64
+}
+
+test "W12C-3: ReSTIR GI/PT HWRT TLAS, Deferred G-Buffer specular roughness & Motion-Reprojected A-Trous SVGF audit" {
+    assert !(place(WGSL_RESTIR_GI, "fn gi_trace_hwrt_tlas_closest(") is .None)
+    assert !(place(WGSL_RESTIR_PT, "fn pt_trace_hwrt_tlas_closest(") is .None)
+    assert pe_render.count_marks(WGSL_RESTIR_GI, "var<storage,") <= 8u64
+    assert pe_render.count_marks(WGSL_RESTIR_PT, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_RESTIR_GI).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_RESTIR_GI).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_RESTIR_GI).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_RESTIR_PT).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_RESTIR_PT).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_RESTIR_PT).is_empty()
+
+    assert !(place(WGSL_GIPT_LIVE_BRIDGE, "fn gipt_oct_decode(") is .None)
+    assert !(place(WGSL_GIPT_LIVE_BRIDGE, "n_mode == 3u") is .None)
+    assert !(place(WGSL_GIPT_LIVE_BRIDGE, "gipt_motion") is .None)
+    assert !(place(WGSL_GIPT_LIVE_BRIDGE, "fn gipt_svgf_temporal(") is .None)
+    assert !(place(WGSL_GIPT_LIVE_BRIDGE, "fn gipt_svgf_atrous(") is .None)
+    assert !(place(WGSL_GIPT_LIVE_BRIDGE, "fn gipt_svgf_atrous_final(") is .None)
+    assert !(place(WGSL_GIPT_LIVE_BRIDGE, "prev_uv = uv - mv;") is .None)
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_GIPT_LIVE_BRIDGE).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_GIPT_LIVE_BRIDGE).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_GIPT_LIVE_BRIDGE).is_empty()
+}

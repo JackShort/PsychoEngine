@@ -1,0 +1,603 @@
+/// Sky, shadow, lamp and upscaler settings of a painter, its reports, and giving it back.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// W9-B1 Live Realism Stages: Hillaire Sky, 16k^2 VSM, MegaLights ReSTIR DI,
+// Telemetry Getters, and Full `Painter.give_back`
+// ---------------------------------------------------------------------------
+
+/// Updates `t.air.own[0]` via Hillaire 2020 4-LUT multi-scattering when `t.sky_model == .Hillaire`
+/// and no authored sky overrides it, populating `sky_image` + 9-band SH with zero extra bindings.
+fn Painter.update_hillaire_sky(mut t: Painter, mut k: Keeper, mut f: FrameBlock, p: Picture, compact: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !(p.air.own is .None) { return }
+    if t.sky_model != .Hillaire {
+        if !t.air.own.is_empty() && t.air.own[0u64].use_hillaire {
+            while !t.air.own.is_empty() {
+                if (try t.air.own.pop()) is .Ok(old_sky) { old_sky.free(mut k) } else { break }
+            }
+        }
+        return
+    }
+    if t.air.own.is_empty() || !t.air.own[0u64].panorama {
+        let sky_pic = SkyPicture.new(mut k, true, compact)?
+        while !t.air.own.is_empty() {
+            if (try t.air.own.pop()) is .Ok(old_sky) { old_sky.free(mut k) } else { break }
+        }
+        t.air.own.push(move sky_pic)
+        t.hillaire_sky_force = true
+    }
+    let sun_dir = p.sky.sun.truncate()
+    let eye_alt_m = p.lens.eye.y - t.atmosphere_optics.sea_level_m
+    let _ = t.air.own[0u64].update_hillaire(mut k, t.atmosphere_optics, sun_dir, eye_alt_m, t.hillaire_sky_force)?
+    t.hillaire_sky_force = false
+    f.show_sky(t.air.own[0u64], OwnSky.hillaire_neutral(), p.air.ambient_gain)
+}
+
+/// Integrates an external `LightingExtension`'s volumetric froxel scattering buffer into
+/// `air.grid.seen` (`air.wgsl::integrate_medium_megalights`) so many-light scattering illuminates volumetric fog!
+fn Painter.record_ext_froxel_fog_integrate(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
+    p: Picture, f: FrameBlock, turn: u64,
+    ct: pe_plugin.ComposeLightingTextures,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if ct.froxel_scatter_buf == 0u32 { return }
+    if t.mega_fog_pipe is .None {
+        match t.lookup_or_compile_mega_fog_pso(mut k)? {
+            .Some(cached_p) => {
+                t.mega_fog_pipe = .Some(cached_p)
+                t.mega_fog_pipe_from_cache = true
+            }
+            .None => {
+                t.mega_fog_pipe = .Some(k.dev.create_compute_pipeline(0u32, t.screen, "integrate_medium_megalights", false)?)
+                t.mega_fog_pipe_from_cache = false
+            }
+        }
+    }
+    if t.mega_fog_dims_buf is .None {
+        t.mega_fog_dims_buf = .Some(k.buffer(.Rest, "megalights fog dims", 16u64, gpu.BUF_UNIFORM)?)
+    }
+    if t.mega_fog_params_buf is .None {
+        t.mega_fog_params_buf = .Some(k.buffer(.Rest, "megalights fog params", 16u64, gpu.BUF_UNIFORM)?)
+    }
+    let .Some(pipe) = t.mega_fog_pipe else { return }
+    let .Some(dims_buf) = t.mega_fog_dims_buf else { return }
+    let .Some(params_buf) = t.mega_fog_params_buf else { return }
+    if t.mega_fog_g0 is .None {
+        let g0 = k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, t.frame), view(30u32, t.air.grid.seen), view(32u32, t.air.grid.scatter[0u64]),
+        ])?
+        let g1 = k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, t.frame), view(30u32, t.air.grid.seen), view(32u32, t.air.grid.scatter[1u64]),
+        ])?
+        t.mega_fog_g0 = .Some([g0, g1])
+    }
+    if t.mega_fog_g1 is .None || t.mega_fog_bound_buf_id != ct.froxel_scatter_buf {
+        if std.mem.replace(mut t.mega_fog_g1, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_g1) {
+            k.let_go([old_g1.lease])
+        }
+        t.mega_fog_g1 = .Some(k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: ct.froxel_scatter_buf, offset: 0u32, size: 0u32 },
+            whole(2u32, dims_buf),
+            whole(3u32, params_buf),
+        ])?)
+        t.mega_fog_bound_buf_id = ct.froxel_scatter_buf
+    }
+    let has_base = if f.has_air() { 1u32 } else { 0u32 }
+    let d_bytes = Vec.with_capacity<u8>(16u64)
+    push_word(mut d_bytes, ct.froxel_dims[0u64])
+    push_word(mut d_bytes, ct.froxel_dims[1u64])
+    push_word(mut d_bytes, ct.froxel_dims[2u64])
+    push_word(mut d_bytes, has_base)
+    let fog_sigma = pe_math.f32_max(p.now.fog * 0.08f32, if f.has_air() { 0.015f32 } else { 0.0f32 })
+    let gain = if fog_sigma > 1.0e-5f32 { 2.5f32 } else { 0.0f32 }
+    let p_bytes = Vec.with_capacity<u8>(16u64)
+    push_word(mut p_bytes, std.f32.to_bits(ct.froxel_near_m))
+    push_word(mut p_bytes, std.f32.to_bits(ct.froxel_far_m))
+    push_word(mut p_bytes, std.f32.to_bits(fog_sigma))
+    push_word(mut p_bytes, std.f32.to_bits(gain))
+    k.dev.queue_write_buffer(dims_buf, 0u32, d_bytes.view_of())?
+    k.dev.queue_write_buffer(params_buf, 0u32, p_bytes.view_of())?
+    if t.mega_fog_g0 is .Some(g0s) && t.mega_fog_g1 is .Some(g1) && gain > 0.0f32 {
+        let gx = (t.air.grid.size[0u64] + 7u32) / 8u32
+        let gy = (t.air.grid.size[1u64] + 7u32) / 8u32
+        e.begin_wide_compute("megalights_froxel_integrate", .None)
+        e.set_compute_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g0s[turn], [])
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, g1, [])
+        e.dispatch_workgroups(gx, gy, 1u32)
+        e.end_compute_pass()
+        t.last_mega_fog_used = true
+    }
+}
+
+/// Lazily builds/updates `compose_lit_w12` pipeline & bind groups to composite external
+/// `LightingExtension` direct + indirect radiance textures & volumetric fog into `canvas.composed`.
+fn Painter.prepare_w12_compose(mut t: Painter, mut k: Keeper, ddgi_on: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.w12_compose_pipe is .None {
+        match t.lookup_or_compile_w12_compose_pso(mut k)? {
+            .Some(cached_p) => {
+                t.w12_compose_pipe = .Some(cached_p)
+                t.w12_compose_pipe_from_cache = true
+            }
+            .None => {
+                t.w12_compose_pipe = .Some(covering(mut k.dev, t.screen, "compose_lit_w12", HDR)?)
+                t.w12_compose_pipe_from_cache = false
+            }
+        }
+    }
+    if t.w12_compose_u is .None {
+        t.w12_compose_u = .Some(k.buffer(.Rest, "w12 compose params", 16u64, gpu.BUF_UNIFORM)?)
+    }
+    let .Some(pipe) = t.w12_compose_pipe else { return }
+    let .Some(ubuf) = t.w12_compose_u else { return }
+    if t.w12_compose_g0 is .None {
+        t.w12_compose_g0 = .Some(composing(mut k.dev, pipe, t.compose_reads.view_of(), t.outlook)?)
+    }
+    let direct_id = if t.last_ext_compose.direct_view != 0u32 { t.last_ext_compose.direct_view } else { t.blank.flat.id }
+    let indirect_id = if t.last_ext_compose.indirect_view != 0u32 { t.last_ext_compose.indirect_view } else { t.blank.flat.id }
+    let cur_ids: [u32; 5] = [t.beside[0u64].id, t.beside[1u64].id, t.veil.id, direct_id, indirect_id]
+    if t.w12_compose_g1 is .None || t.w12_compose_bound_ids != cur_ids {
+        if std.mem.replace(mut t.w12_compose_g1, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_g1) {
+            k.let_go([old_g1.lease])
+        }
+        t.w12_compose_g1 = .Some(drawing(mut k.dev, pipe, 1u32, [
+            view(0u32, t.beside[0u64]), view(1u32, t.beside[1u64]), view(2u32, t.veil),
+            pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: direct_id, offset: 0u32, size: 0u32 },
+            pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: indirect_id, offset: 0u32, size: 0u32 },
+            whole(5u32, ubuf),
+        ])?)
+        t.w12_compose_bound_ids = cur_ids
+    }
+    let ml_gain = if t.last_ext_compose.direct_view != 0u32 { 1.0f32 } else { 0.0f32 }
+    let gi_gain = if t.last_ext_compose.indirect_view != 0u32 { 1.0f32 } else { 0.0f32 }
+    let fog_force = if t.last_mega_fog_used { 1.0f32 } else { 0.0f32 }
+    let ddgi_sub = if t.last_ext_compose.indirect_view != 0u32 && ddgi_on { 0.5f32 } else { 0.0f32 }
+    let u_bytes = Vec.with_capacity<u8>(16u64)
+    push_word(mut u_bytes, std.f32.to_bits(ml_gain))
+    push_word(mut u_bytes, std.f32.to_bits(gi_gain))
+    push_word(mut u_bytes, std.f32.to_bits(fog_force))
+    push_word(mut u_bytes, std.f32.to_bits(ddgi_sub))
+    k.dev.queue_write_buffer(ubuf, 0u32, u_bytes.view_of())?
+}
+
+fn Painter.invalidate_w12_compose_g0(mut t: Painter, mut k: Keeper) {
+    if std.mem.replace(mut t.w12_compose_g0, Option<[pe_gpu_abi.BindGroup; 2]>.None) is .Some(gs) {
+        k.let_go([gs[0u64].lease, gs[1u64].lease])
+    }
+}
+
+fn Painter.release_w12_compose(mut t: Painter, mut k: Keeper) {
+    t.invalidate_w12_compose_g0(mut k)
+    if std.mem.replace(mut t.w12_compose_g1, Option<pe_gpu_abi.BindGroup>.None) is .Some(g1) {
+        k.let_go([g1.lease])
+    }
+    if std.mem.replace(mut t.w12_compose_pipe, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(p) {
+        if !t.w12_compose_pipe_from_cache { k.let_go([p.lease]) }
+    }
+    t.w12_compose_pipe_from_cache = false
+    if std.mem.replace(mut t.w12_compose_u, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        k.release_buffer(.Rest, b)
+    }
+    t.w12_compose_bound_ids = [0u32; 5]
+}
+
+fn Painter.release_mega_fog(mut t: Painter, mut k: Keeper) {
+    if std.mem.replace(mut t.mega_fog_g0, Option<[pe_gpu_abi.BindGroup; 2]>.None) is .Some(gs) {
+        k.let_go([gs[0u64].lease, gs[1u64].lease])
+    }
+    if std.mem.replace(mut t.mega_fog_g1, Option<pe_gpu_abi.BindGroup>.None) is .Some(g1) {
+        k.let_go([g1.lease])
+    }
+    if std.mem.replace(mut t.mega_fog_pipe, Option<pe_gpu_abi.ComputePipeline>.None) is .Some(p) {
+        if !t.mega_fog_pipe_from_cache { k.let_go([p.lease]) }
+    }
+    t.mega_fog_pipe_from_cache = false
+    if std.mem.replace(mut t.mega_fog_dims_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        k.release_buffer(.Rest, b)
+    }
+    if std.mem.replace(mut t.mega_fog_params_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        k.release_buffer(.Rest, b)
+    }
+    t.mega_fog_bound_buf_id = 0u32
+    t.last_mega_fog_used = false
+}
+
+/// Switches the atmospheric sky scattering model (`.Legacy` vs `.Hillaire`).
+/// Switching back to `.Legacy` releases any Hillaire-only `SkyPicture` allocation immediately.
+pub fn Painter.set_sky_model(mut t: Painter, mut k: Keeper, model: world.SkyModel) {
+    if t.sky_model == model { return }
+    t.sky_model = model
+    if model == .Hillaire {
+        t.hillaire_sky_force = true
+    } else if !t.air.own.is_empty() && t.air.own[0u64].use_hillaire {
+        while !t.air.own.is_empty() {
+            if (try t.air.own.pop()) is .Ok(old_sky) { old_sky.free(mut k) } else { break }
+        }
+    }
+}
+
+/// Updates `world.AtmosphereOptics` used by Hillaire 2020 multi-scattering sky bakes.
+pub fn Painter.set_atmosphere_optics(mut t: Painter, optics: world.AtmosphereOptics) {
+    if t.atmosphere_optics != optics {
+        t.atmosphere_optics = optics
+        t.hillaire_sky_force = true
+    }
+}
+
+/// Switches authored shadow mapping preference between `.Csm` (core baseline) and `.Vsm`
+/// (plugged via `pe_plugin.ShadowProvider`). Switching back to `.Csm` immediately strips external
+/// forward shadow bindings (`64..68`) and reverts the forward shader to core CSM.
+pub fn Painter.set_shadow_mode(mut t: Painter, mut k: Keeper, mode: world.ShadowMode) {
+    if t.shadow_mode == mode { return }
+    t.shadow_mode = mode
+    t.extras.toggles.vsm = mode == .Vsm
+    if mode != .Vsm {
+        if t.ext_shadow_bound {
+            let _: Option<()> = try t.sync_ext_shadow_forward_bindings(mut k, .None)
+        }
+        t.last_ext_shadow_used = false
+    }
+}
+
+/// Updates authored MegaLights preference (`plugins/ray-tracing` plugs in via `pe_plugin.LightingExtension`).
+/// Disabling immediately releases lazy compose/froxel-fog helper resources (0 retained bytes).
+pub fn Painter.set_mega_lights(mut t: Painter, mut k: Keeper, enabled: bool) {
+    if t.mega_lights_enabled == enabled { return }
+    t.mega_lights_enabled = enabled
+    t.extras.toggles.mega_lights = enabled
+    if !enabled {
+        t.release_mega_fog(mut k)
+        if !t.extras.toggles.restir_gi_pt { t.release_w12_compose(mut k) }
+        t.last_ext_replaces_direct_lamps = false
+    }
+}
+
+/// Updates the authored upscaler preference mode (`.Tsr` core baseline or vendor hint).
+/// External vendor upscalers plug into `Painter.draw_with_extensions` via `pe_plugin.UpscalerProvider`.
+pub fn Painter.set_upscaler(mut t: Painter, mut _k: Keeper, mode: world.UpscalerMode) {
+    if t.upscaler_mode == mode { return }
+    t.upscaler_mode = mode
+    t.settled = 0u32
+    if mode == .Tsr {
+        t.last_upscaler_used = false
+    }
+}
+
+/// Applies all opt-in realism settings AND `environment.renderToggles` from `world.Environment`
+/// onto a live `Painter`.
+pub fn Painter.apply_environment(mut t: Painter, mut k: Keeper, env: world.Environment) {
+    t.set_sky_model(mut k, env.sky_model)
+    if env.atmosphere is .Some(atm) && atm.optics is .Some(opt) {
+        t.set_atmosphere_optics(opt)
+    }
+    t.set_shadow_mode(mut k, env.shadow_mode)
+    t.set_mega_lights(mut k, env.mega_lights)
+    t.set_upscaler(mut k, env.upscaler)
+    if env.render_toggles is .Some(rt) {
+        let next_t = t.extras.toggles
+        if rt.vsm is .Some(v) { next_t.vsm = v }
+        if rt.mega_lights is .Some(v) { next_t.mega_lights = v }
+        if rt.hwrt_tlas is .Some(v) { next_t.hwrt_tlas = v }
+        if rt.vis_binned is .Some(v) { next_t.vis_binned = v }
+        if rt.hair_groom is .Some(v) { next_t.hair_groom = v }
+        if rt.rt_translucency is .Some(v) { next_t.rt_translucency = v }
+        if rt.restir_gi_pt is .Some(v) { next_t.restir_gi_pt = v }
+        if rt.hdr10_display is .Some(v) { next_t.hdr10_display = v }
+        if rt.cross_vendor_upscale is .Some(v) { next_t.cross_vendor_upscale = v }
+        if rt.rvt is .Some(v) { next_t.rvt = v }
+        if rt.weather_surface is .Some(v) { next_t.weather_surface = v }
+        if rt.sss_profiles is .Some(v) { next_t.sss_profiles = v }
+        if rt.fft_bloom is .Some(v) { next_t.fft_bloom = v }
+        if rt.eye_photoreal is .Some(v) { next_t.eye_photoreal = v }
+        if rt.neural_radiance_cache is .Some(v) { next_t.neural_radiance_cache = v }
+        if rt.nanite_tessellation is .Some(v) { next_t.nanite_tessellation = v }
+        t.set_render_toggles(mut k, next_t) catch { _ => {} }
+    }
+}
+
+/// Enables or disables the GI-1.0 shared world-space spatial-hash radiance cache (`RC_FLAG_ENABLED`)
+/// used by `update_probes` and `glossy_trace`. Useful for bit-exact deterministic A/B parity tests
+/// where concurrent intra-pass spatial-hash `atomicAdd` accumulation order would otherwise vary on frame 0.
+pub fn Painter.set_radiance_cache_enabled(mut t: Painter, mut k: Keeper, enabled: bool) fails { pe_gpu_abi.AbiError } {
+    let flags: u32 = if enabled { RC_DEFAULT_FLAGS } else { 0u32 }
+    let bytes = Vec.with_capacity<u8>(4u64)
+    push_word(mut bytes, flags)
+    // Byte offset 24 = word 6 = `RadianceCacheHeader.flags`
+    k.dev.queue_write_buffer(t.light.bounced.radiance_cache_buffer(), 24u32, bytes.view_of())?
+}
+
+/// Whether `Glossy` and diffuse GI (`BouncedLight`) share one unified GI-1.0 radiance cache buffer.
+pub fn Painter.shares_radiance_cache(t: Painter) -> bool {
+    match t.glossy {
+        .Some((_, g)) => g.shares_radiance_cache()
+        .None => false
+    }
+}
+
+/// GPU buffer IDs `(bounced_rc_id, glossy_rc_id)` verifying shared GI-1.0 radiance cache identity.
+pub fn Painter.radiance_cache_buffer_ids(t: Painter) -> (u32, u32) {
+    let b_id = t.light.bounced.radiance_cache_buffer().id
+    let g_id = match t.glossy { .Some((_, g)) => g.rc_buf.id, .None => 0u32 }
+    (b_id, g_id)
+}
+
+/// Whether the Hillaire 2020 4-LUT multi-scattering sky is currently active and resident in `sky_image`.
+pub fn Painter.uses_hillaire_sky(t: Painter) -> bool {
+    t.sky_model == .Hillaire && !t.air.own.is_empty() && t.air.own[0u64].use_hillaire && t.air.own[0u64].ready
+}
+
+/// Number of Hillaire 2020 sky bakes uploaded to `sky_image` so far (0 when legacy).
+pub fn Painter.hillaire_sky_updates(t: Painter) -> u32 {
+    if !t.air.own.is_empty() && t.air.own[0u64].use_hillaire { t.air.own[0u64].hillaire_updates } else { 0u32 }
+}
+
+/// Whether the 32^3 3D Color Grading LUT (`present_lut`) ran on the last draw.
+pub fn Painter.uses_color_lut(t: Painter) -> bool {
+    t.finish.uses_lut() && t.finish.has_lut_pipeline()
+}
+
+/// Whether optional GPU resources are currently allocated for 3D Color LUT.
+pub fn Painter.has_color_lut_resources(t: Painter) -> bool { t.finish.has_lut_pipeline() }
+
+/// Releases EVERY GPU resource, buffer, texture, view, pipeline, and optional realism
+/// stage owned by `Painter` with 0 leaked GPU leases on `k.dev.leases` (idempotent).
+pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
+    if t.given_back { return }
+    t.given_back = true
+
+    // 1. Optional core realism stages (W10-G2/G3/G6, W12 compose/fog, Video, PsoPrewarmCache, RdgAliasedPool)
+    if std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None) is .Some(pc_in) {
+        let pc = move pc_in
+        pc.give_back(mut k)
+    }
+    if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(rp_in) {
+        let rp = move rp_in
+        rp.give_back(mut k)
+    }
+    t.rdg_plan = .None
+    t.rdg_handles = .None
+    t.rdg_enabled = false
+    t.rdg_aliased_composed = false
+    t.rdg_aliased_scatter_idx = .None
+    t.rdg_aliased_glossy_hits = false
+    t.rdg_aliased_ssgi_trace = false
+    t.release_w12_compose(mut k)
+    t.release_mega_fog(mut k)
+    t.release_ext_present(mut k)
+    t.extras.give_back(mut k)
+    t.hdr10_swapchain_frame = 0u32
+    t.ext_shadow_bound = false
+    t.ext_shadow_bindings = .None
+    t.last_ext_shadow_used = false
+    t.last_ext_accel_used = false
+    t.last_ext_lighting_used = false
+    t.last_ext_refl_trans_used = false
+    t.last_ext_replaces_direct_lamps = false
+    t.last_ext_compose = pe_plugin.ComposeLightingTextures {}
+    t.last_mega_fog_used = false
+    t.last_upscaler_used = false
+
+    // 2. Finish 32^3 3D Color LUT & lens/bloom targets
+    if std.mem.replace(mut t.finish.lut_img, Option<pe_gpu_abi.Image>.None) is .Some(img) {
+        k.release(.Rest, img)
+    }
+    if std.mem.replace(mut t.finish.lut_view, Option<pe_gpu_abi.ImageView>.None) is .Some(v) {
+        k.let_go([v.lease])
+    }
+    if std.mem.replace(mut t.finish.present_lut, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(p) {
+        k.let_go([p.lease])
+    }
+    for i in 0u64..t.finish.lut_ends.len() { k.let_go([t.finish.lut_ends[i].lease]) }
+    t.finish.lut_ends.clear()
+    t.finish.use_lut = false
+    t.finish.lut_uploaded = false
+    if std.mem.replace(mut t.finish.lens, Option<LensWork>.None) is .Some(lw) { lw.leave(mut k) }
+    t.finish.idle = .None
+    for i in 0u64..4u64 { k.release(.Rest, t.finish.bloom.images[i]) }
+    k.release_buffer(.Rest, t.finish.of.exposure)
+
+    // 3. Hillaire / authored sky pictures and screen-sized air/canvas/glossy/readback state
+    while !t.air.own.is_empty() {
+        if (try t.air.own.pop()) is .Ok(sk) { sk.free(mut k) } else { break }
+    }
+    t.release_hdr_region_readback(mut k)
+    if std.mem.replace(mut t.hdr_reader_pipe, Option<pe_gpu_abi.ComputePipeline>.None) is .Some(p) {
+        k.let_go([p.lease])
+    }
+    if std.mem.replace(mut t.pixels, Option<pe_gpu_abi.Buffer>.None) is .Some(buf) {
+        k.release_buffer(.Rest, buf)
+    }
+    t.release_visibility(mut k)
+    t.close_views(mut k)
+    t.extras.display_override = PainterDisplayOverride {}
+    t.extras.clear.release_targets(mut k)
+    t.glass.release_targets(mut k)
+    if std.mem.replace(mut t.extras.screen.programs, Option<ScreenPrograms>.None) is .Some(sp_in) {
+        let sp = move sp_in
+        sp.give_back(mut k)
+    }
+    while !t.aloft.is_empty() {
+        if (try t.aloft.pop()) is .Ok(al) { al.leave(mut k) } else { break }
+    }
+    if std.mem.replace(mut t.glossy, Option<(GlossyPrograms, Glossy)>.None) is .Some((gp, g)) {
+        g.leave(mut k)
+        k.let_go([gp.trace.lease, gp.rc_resolve.lease, gp.share.lease, gp.settle.lease, gp.apply.lease])
+    }
+    t.casters.give_back(mut k)
+    k.let_go([t.surfaces.scenery_group.lease, t.surfaces.scenery.lease])
+    for i in 0u64..t.surfaces.models.len() { k.let_go([t.surfaces.models[i].2.lease, t.surfaces.models[i].1.lease]) }
+    t.surfaces.models.clear()
+    k.release_buffer(.Rest, t.frame)
+    k.release(.Rest, t.canvas.painted)
+    if t.canvas.shown.id != t.canvas.composed_own.id { k.release(.Rest, t.canvas.picture) }
+    for i in 0u64..t.canvas.images.len() { k.release(.Rest, t.canvas.images[i]) }
+
+    // 4. Complete any retained internal fences (`resize_targets` / readback) and retire every
+    // remaining Painter-owned GPU lease created since `Painter.over` so `k.dev.leases.live_count()`
+    // and `in_flight()` return cleanly to baseline with 0 leaks.
+    let _ = t.drain_internal_fences(mut k)
+    k.dev.retire_except(t.opening_resources)
+}
+
+/// Compact `localShadows` report section (`render.rs`, ER-128) with `waitingForDepth`.
+pub fn Painter.local_shadows_summary_json(t: Painter) -> str {
+    t.light.lamps.shadows.plan.local_shadows_summary_json()
+}
+
+/// Full local-shadow diagnostics report (`shadows.rs::Plan::report`, ER-128).
+pub fn Painter.local_shadows_report_json(t: Painter) -> str {
+    t.light.lamps.shadows.plan.report_json()
+}
+
+/// Resolved `ShadingQuality` applied during the last draw.
+pub fn Painter.last_quality(t: Painter) -> ShadingQuality {
+    t.extras.last_quality
+}
+
+/// Whether the last draw ran refractive scene copies for glass / translucent surfaces.
+pub fn Painter.refraction_drawn(t: Painter) -> bool {
+    t.extras.clear.last_refracted
+}
+
+/// Whether the last draw ran the screen-space subsurface skin diffusion pass.
+pub fn Painter.subsurface_drawn(t: Painter) -> bool {
+    t.extras.skin.last_active
+}
+
+/// Number of active local lights uploaded during the last draw (`lighting.lights`).
+pub fn Painter.active_lamp_count(t: Painter) -> u64 {
+    t.light.lamps.filled
+}
+
+/// Local light shadow-mode breakdown matching `origin/main` `localLightShadowModes`.
+pub fn Painter.local_light_shadow_modes_json(t: Painter) -> str {
+    let traced_active = t.extras.last_quality.has(SHADE_MESH_TRACING) && t.light.traced.mesh.tree > 0u32
+    t.light.lamps.shadows.plan.shadow_modes_report_json(traced_active)
+}
+
+/// The trace that the painter actually installed. A desktop preview can
+/// report this tree without casting the whole scene a second time.
+pub fn Painter.traced_scene(t: Painter) -> view TracedScene from { t } { t.light.traced }
+
+/// Exact `origin/main` `shading.meshTracing` report JSON backed by live `TracedScene` and `Glossy`.
+pub fn Painter.mesh_tracing_report_json(t: Painter, compact: bool) -> str {
+    let q = t.extras.last_quality
+    let requested = q.has(SHADE_MESH_TRACING)
+    let enabled = requested && t.light.traced.mesh.tree > 0u32
+    let glossy_bytes: u64 = match t.glossy {
+        .Some((_, g)) => g.bytes()
+        .None => 0u64
+    }
+    let without: Option<str> = if compact || t.signals.glossy { .None } else { .Some(TRACES_UNASKED) }
+    let scene_json = t.light.traced.mesh.summary(
+        t.light.traced.rows, t.light.traced.capacity, compact, without, t.light.traced.refits,
+    )
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("requested", requested)
+    w.field_bool("enabled", enabled)
+    w.field_u64("probeVisits", q.mesh_visits.to_u64())
+    w.field_f64("reflectionReachM", q.mesh[0u64].to_f64())
+    w.key("reflectionRoughness")
+    w.begin_array()
+    w.f64(q.mesh[1u64].to_f64())
+    w.f64(q.mesh[2u64].to_f64())
+    w.end_array()
+    w.field_f64("reflectionVisits", q.mesh[3u64].to_f64())
+    w.field_u64("lampVisits", q.mesh_lamp_visits.to_u64())
+    w.key("glossyPass")
+    w.begin_object()
+    w.field_bool("enabled", q.occlusion_range[3u64] > 0.0f32)
+    w.field_f64("fromRoughness", q.occlusion_range[3u64].to_f64())
+    w.field_str("resolution", "half")
+    w.field_bool("drawn", t.extras.last_glossy_drawn)
+    w.field_u64("targetBytes", glossy_bytes)
+    w.field_bool("rayQueries", false)
+    w.end_object()
+    jw_field_json(mut w, "scene", scene_json)
+    w.field_str("appliesTo", "irradiance probe rays, glossy reflections, and bright proxy-shadowed lamp rays against static opaque models and scenery; box proxies elsewhere")
+    w.end_object()
+    w.finish()
+}
+
+/// Admit backups after the local depth atlas has grown. Existing backups do
+/// not consume the headroom used to decide whether those same backups fit.
+fn Painter.shadow_budget(t: Painter, p: Picture, k: Keeper) -> ShadowBudget {
+    let side = std.num.max(t.light.sun.side, t.light.sun.images[1u64].width)
+    if p.gpu_budget_mib is .Some(total) {
+        let non_cache = std.u64.saturating_sub(k.total(), t.light.sun.static_bytes())
+        return ShadowBudget.new(p.shadow_cache_mib, .Some(total), p.tier.is_compact(), non_cache, side)
+    }
+    let live = t.light.sun.live_bytes() + t.light.lamps.shadows.depth_bytes()
+    let pool = if k.limits.tiles is .Some(_) { k.limits.own[2u64] } else { p.tier.shadow_pool() }
+    ShadowBudget.pooled(p.shadow_cache_mib, pool, live, side)
+}
+
+pub fn Painter.write_sun_refresh(t: Painter, mut w: std.json.Writer) {
+    let total = 0u64
+    for draws in t.light.sun.draws { total += draws.to_u64() }
+    t.light.sun.write_refresh_totals(mut w, t.extras.last_quality.cascades, ["near", "far", "distant0", "distant1", "detail"], total)
+}
+
+pub fn Painter.refraction_scene_bytes(t: Painter) -> u64 {
+    let .Some(c) = t.extras.clear.copy else { return 0u64 }
+    image_bytes(pe_gpu_abi.ImageDesc {
+        width: c.size[0u64], height: c.size[1u64], format: pe_gpu_abi.FMT_RGBA16FLOAT
+        mips: refraction_scene_mip_levels(c.size[0u64], c.size[1u64]), usage: gpu.TEX_SAMPLED
+    }) ?? 0u64
+}
+
+/// Exact `origin/main` `shading.sunShadows` report JSON backed by live `SunShadows`.
+pub fn Painter.sun_shadows_report_json(t: Painter) -> str {
+    t.light.sun.report_json(t.extras.last_quality.cascades, t.extras.last_sun_near)
+}
+
+/// Exact `origin/main` `shading.lightClusters` report JSON backed by live `LightClusters`.
+pub fn Painter.light_clusters_report_json(t: Painter) -> str {
+    let q = t.extras.last_quality
+    let lamps: view LampLight = t.light.lamps
+    let fallback = Vec.filled<bool>(lamps.active.len(), false)
+    for e in lamps.shadows.plan.entries {
+        if !e.valid && e.key.lamp.to_u64() < fallback.len() { fallback[e.key.lamp.to_u64()] = true }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    lamps.lists.write_report(mut w, q.has(SHADE_LIGHT_CLUSTERS), q.proxy_lamp_visits)
+    lamps.lists.write_shadow_telemetry(
+        mut w, lamps.shadows.plan.modes, lamps.active, q.has(SHADE_LOCAL_MAPS), fallback,
+        t.light.bounced.box_rows(), t.light.traced.rows, q.has(SHADE_MESH_TRACING) && t.light.traced.mesh.tree > 0u32,
+    )
+    w.end_object()
+    w.finish()
+}
+
+/// Exact `origin/main` `shading.decals` report JSON backed by live `GroundDecals`.
+pub fn Painter.decals_report_json(t: Painter) -> str {
+    t.air.decals.report_json(t.extras.last_quality.has(SHADE_DECALS))
+}
+
+
+/// Secondary cameras and following eyes need the analytic particles and the
+/// order for this eye. Stateful flights only advance once for the display.
+fn SceneParticles.draw_again(mut s: SceneParticles, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { pe_gpu_abi.AbiError } {
+    s.card.send(mut k, s.flights, s.air)?
+    s.card.move_on(mut e, s.programs, mut s.flights, false)
+    s.card.sort(mut e, s.programs)
+}
+
+priv fn count_pipeline_ops(d: pe_gpu_abi.GpuDevice) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let op = head & 0xffffu32
+        if op == pe_gpu_abi.OP_CREATE_RENDER_PIPELINE || op == pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE
+            || op == pe_gpu_abi.OP_WIDE_RENDER_PIPELINE || op == pe_gpu_abi.OP_WIDE_COMPUTE_PIPELINE {
+            n += 1u32
+        }
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        at += words
+    }
+    n
+}

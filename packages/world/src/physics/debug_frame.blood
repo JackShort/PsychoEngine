@@ -1,0 +1,394 @@
+/// What a debug view shows of the physics: bodies, contacts, joints and queries.
+namespace world
+
+// ============================================================================
+// Read-Only Physics Debug Frame Extraction (Zero Serialization in `world`)
+// ============================================================================
+
+/// Scene query type recorded for external visual debuggers (e.g. `plugins/physics-debugger`).
+@derive(Copy, Eq, Show)
+pub enum PhysicsQueryKind {
+    Ray
+    Sweep
+    Overlap
+}
+
+/// Plain trace of a single scene query (raycast, shape sweep, or overlap test) and its primary hit.
+@derive(Eq, Show)
+pub struct PhysicsQueryTrace {
+    pub kind: PhysicsQueryKind
+    pub origin: [f32; 3]
+    pub dir_or_end: [f32; 3]
+    pub distance: f32
+    pub hit: bool
+    pub hit_point: [f32; 3]
+    pub hit_normal: [f32; 3]
+    pub hit_fraction: f32
+    pub hit_body: Option<str>
+}
+
+pub fn PhysicsQueryTrace.clone_trace(q: PhysicsQueryTrace) -> PhysicsQueryTrace {
+    PhysicsQueryTrace {
+        kind: q.kind
+        origin: q.origin
+        dir_or_end: q.dir_or_end
+        distance: q.distance
+        hit: q.hit
+        hit_point: q.hit_point
+        hit_normal: q.hit_normal
+        hit_fraction: q.hit_fraction
+        hit_body: match q.hit_body { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+/// Helper building a `PhysicsQueryTrace` directly from a `PhysicsQuery` and its returned `Hit` slice.
+pub fn PhysicsQueryTrace.from_query_hits(query: PhysicsQuery, hits: [Hit]) -> PhysicsQueryTrace {
+    let (kind, origin, dir_or_end, distance) = match query {
+        .Ray { origin, direction, distance, .. } => {
+            let dir_u = match dvec3_try_normalize(vec3_d(direction)) {
+                .Some(u) => arr_f32(u)
+                .None => zero3(direction)
+            }
+            (PhysicsQueryKind.Ray, zero3(origin), dir_u, zero_f32(distance))
+        }
+        .Sweep { translation, displacement, .. } => {
+            let end_p = [
+                zero_f32(translation[0u64] + displacement[0u64]),
+                zero_f32(translation[1u64] + displacement[1u64]),
+                zero_f32(translation[2u64] + displacement[2u64]),
+            ]
+            let dist = vec3_d(displacement).length().to_f32()
+            (PhysicsQueryKind.Sweep, zero3(translation), end_p, zero_f32(dist))
+        }
+        .Overlap { translation, .. } => {
+            (PhysicsQueryKind.Overlap, zero3(translation), zero3(translation), 0.0f32)
+        }
+    }
+    if hits.is_empty() {
+        return PhysicsQueryTrace {
+            kind, origin, dir_or_end, distance
+            hit: false
+            hit_point: [0.0f32, 0.0f32, 0.0f32]
+            hit_normal: [0.0f32, 0.0f32, 0.0f32]
+            hit_fraction: 1.0f32
+            hit_body: .None
+        }
+    }
+    let h: view Hit = hits[0u64]
+    PhysicsQueryTrace {
+        kind, origin, dir_or_end, distance
+        hit: true
+        hit_point: zero3(h.point)
+        hit_normal: zero3(h.normal)
+        hit_fraction: zero_f32(h.fraction)
+        hit_body: .Some(h.id.clone())
+    }
+}
+
+/// Read-only snapshot of one rigid body's runtime telemetry at a captured tick.
+@derive(Eq, Show)
+pub struct PhysicsDebugBody {
+    pub id: str
+    pub index: u32
+    pub kind: BodyKind
+    pub enabled: bool
+    pub sleeping: bool
+    pub grounded: bool
+    pub layer: u32
+    pub mass: f32
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+}
+
+pub fn PhysicsDebugBody.clone_body(b: PhysicsDebugBody) -> PhysicsDebugBody {
+    PhysicsDebugBody {
+        id: b.id.clone()
+        index: b.index
+        kind: b.kind
+        enabled: b.enabled
+        sleeping: b.sleeping
+        grounded: b.grounded
+        layer: b.layer
+        mass: b.mass
+        translation: b.translation
+        rotation: b.rotation
+        velocity: b.velocity
+        angular_velocity: b.angular_velocity
+    }
+}
+
+/// Read-only snapshot of one contact point & impulse telemetry at a captured tick.
+@derive(Eq, Show)
+pub struct PhysicsDebugContact {
+    pub a: str
+    pub b: str
+    pub sensor: bool
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub penetration: f32
+    pub normal_impulse: f32
+    pub tangent_impulse: f32
+    pub closing_speed: f32
+}
+
+pub fn PhysicsDebugContact.clone_contact(c: PhysicsDebugContact) -> PhysicsDebugContact {
+    PhysicsDebugContact {
+        a: c.a.clone()
+        b: c.b.clone()
+        sensor: c.sensor
+        point: c.point
+        normal: c.normal
+        penetration: c.penetration
+        normal_impulse: c.normal_impulse
+        tangent_impulse: c.tangent_impulse
+        closing_speed: c.closing_speed
+    }
+}
+
+/// Read-only snapshot of one joint's configuration and solved constraint impulse telemetry.
+@derive(Eq, Show)
+pub struct PhysicsDebugJoint {
+    pub index: u32
+    pub id: Option<str>
+    pub a: str
+    pub b: str
+    pub kind_tag: u8
+    pub enabled: bool
+    pub broken: bool
+    pub anchor_a: [f32; 3]
+    pub anchor_b: [f32; 3]
+    pub linear_impulse: [f32; 3]
+    pub angular_impulse: [f32; 3]
+}
+
+pub fn PhysicsDebugJoint.clone_joint(j: PhysicsDebugJoint) -> PhysicsDebugJoint {
+    PhysicsDebugJoint {
+        index: j.index
+        id: match j.id { .Some(s) => .Some(s.clone()), .None => .None }
+        a: j.a.clone()
+        b: j.b.clone()
+        kind_tag: j.kind_tag
+        enabled: j.enabled
+        broken: j.broken
+        anchor_a: j.anchor_a
+        anchor_b: j.anchor_b
+        linear_impulse: j.linear_impulse
+        angular_impulse: j.angular_impulse
+    }
+}
+
+/// Plain read-only physics telemetry frame extracted on demand by external debugger plugins.
+/// Zero serialization code and zero runtime cost when unused.
+@derive(Eq, Show)
+pub struct PhysicsDebugFrame {
+    pub tick: u64
+    pub gravity: [f32; 3]
+    pub bodies: Vec<PhysicsDebugBody>
+    pub contacts: Vec<PhysicsDebugContact>
+    pub joints: Vec<PhysicsDebugJoint>
+    pub fields: Vec<PhysicsField>
+    pub queries: Vec<PhysicsQueryTrace>
+}
+
+pub fn PhysicsDebugFrame.clone_frame(fr: PhysicsDebugFrame) -> PhysicsDebugFrame {
+    let bodies = Vec.with_capacity<PhysicsDebugBody>(fr.bodies.len())
+    for i in 0u64..fr.bodies.len() { bodies.push(fr.bodies[i].clone_body()) }
+    let contacts = Vec.with_capacity<PhysicsDebugContact>(fr.contacts.len())
+    for i in 0u64..fr.contacts.len() { contacts.push(fr.contacts[i].clone_contact()) }
+    let joints = Vec.with_capacity<PhysicsDebugJoint>(fr.joints.len())
+    for i in 0u64..fr.joints.len() { joints.push(fr.joints[i].clone_joint()) }
+    let fields = Vec.with_capacity<PhysicsField>(fr.fields.len())
+    for i in 0u64..fr.fields.len() { fields.push(fr.fields[i].clone_field()) }
+    let queries = Vec.with_capacity<PhysicsQueryTrace>(fr.queries.len())
+    for i in 0u64..fr.queries.len() { queries.push(fr.queries[i].clone_trace()) }
+    PhysicsDebugFrame {
+        tick: fr.tick
+        gravity: fr.gravity
+        bodies: move bodies
+        contacts: move contacts
+        joints: move joints
+        fields: move fields
+        queries: move queries
+    }
+}
+
+priv fn debug_joint_kind_tag(k: JointKind) -> u8 {
+    match k {
+        .Ball => 0u8
+        .Distance { .. } => 1u8
+        .Rope { .. } => 2u8
+        .Hinge { .. } => 3u8
+        .Fixed { .. } => 4u8
+        .Slider { .. } => 5u8
+        .ConeTwist { .. } => 6u8
+    }
+}
+
+priv fn debug_find_manifold(manifolds: [std.Cow<CachedManifold>], a: str, b: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = manifolds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let m: view CachedManifold = manifolds[mid].view()
+        match cmp_pair_str(m.a, m.b, a, b) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+/// Extracts a plain read-only `PhysicsDebugFrame` snapshot from `w` at `tick`, including
+/// rigid bodies, contact manifolds, joint impulses, active physics fields, and caller-supplied
+/// scene query traces. Never mutates `w` and incurs zero cost when not called.
+pub fn Physics.capture_debug_frame(
+    w: Physics,
+    tick: u64,
+    queries: [PhysicsQueryTrace],
+) -> PhysicsDebugFrame {
+    // 1. Bodies (canonical sorted order)
+    let bodies = Vec.with_capacity<PhysicsDebugBody>(w.entries.len())
+    for i in 0u64..w.entries.len() {
+        let e: view BodyEntry = w.entries[i].view()
+        let b: view Body = e.body.view()
+        bodies.push(PhysicsDebugBody {
+            id: e.id.clone()
+            index: e.index
+            kind: b.kind
+            enabled: e.pose.enabled
+            sleeping: e.pose.sleeping
+            grounded: e.pose.grounded
+            layer: b.layer
+            mass: zero_f32(b.mass)
+            translation: zero3(e.pose.translation)
+            rotation: zero4(e.pose.rotation)
+            velocity: zero3(e.pose.velocity)
+            angular_velocity: zero3(e.pose.angular_velocity)
+        })
+    }
+
+    // 2. Active contacts enriched with multi-point warm-start manifolds
+    let contacts = Vec.with_capacity<PhysicsDebugContact>(w.events.len())
+    let mf_slice = w.contact_impulses.view_of()
+    for i in 0u64..w.events.len() {
+        let ev: view ContactEvent = w.events[i]
+        if ev.phase is .End { continue }
+        let emitted_manifold = false
+        if !ev.sensor {
+            if debug_find_manifold(mf_slice, ev.a, ev.b) is .Some(mi) {
+                let mf: view CachedManifold = w.contact_impulses[mi].view()
+                if mf.points.len() > 1u64 {
+                    if w.find_body_present(ev.a) is .Some(ai) {
+                        let ea: view BodyEntry = w.entries[ai].view()
+                        let orig_a = vec3_d(ea.pose.translation)
+                        let rot_a = quat_d(ea.pose.rotation)
+                        let max_pt_imp: f32 = 0.0f32
+                        for pi in 0u64..mf.points.len() {
+                            if mf.points[pi].normal_impulse > max_pt_imp {
+                                max_pt_imp = mf.points[pi].normal_impulse
+                            }
+                        }
+                        for pi in 0u64..mf.points.len() {
+                            let pt = mf.points[pi]
+                            let wp = arr_f32(pt.world_a(orig_a, rot_a))
+                            let n_imp = if pi == 0u64 && ev.impulse > max_pt_imp {
+                                zero_f32(ev.impulse)
+                            } else {
+                                zero_f32(pt.normal_impulse)
+                            }
+                            let t_imp = zero_f32(vec3_d(pt.tangent_impulse).length().to_f32())
+                            contacts.push(PhysicsDebugContact {
+                                a: ev.a.clone()
+                                b: ev.b.clone()
+                                sensor: false
+                                point: wp
+                                normal: zero3(mf.normal)
+                                penetration: zero_f32(ev.penetration)
+                                normal_impulse: n_imp
+                                tangent_impulse: t_imp
+                                closing_speed: zero_f32(ev.closing_speed)
+                            })
+                        }
+                        emitted_manifold = true
+                    }
+                }
+            }
+        }
+        if !emitted_manifold {
+            contacts.push(PhysicsDebugContact {
+                a: ev.a.clone()
+                b: ev.b.clone()
+                sensor: ev.sensor
+                point: zero3(ev.point)
+                normal: zero3(ev.normal)
+                penetration: zero_f32(ev.penetration)
+                normal_impulse: zero_f32(ev.impulse)
+                tangent_impulse: zero_f32(ev.tangent_impulse)
+                closing_speed: zero_f32(ev.closing_speed)
+            })
+        }
+    }
+
+    // 3. Joints & solved constraint impulses
+    let nj = w.config.joints.len()
+    let joints = Vec.with_capacity<PhysicsDebugJoint>(nj)
+    for ji in 0u64..nj {
+        let j: view Joint = w.config.joints[ji]
+        let is_broken = for bi in 0u64..w.broken_joints.len() {
+            if w.broken_joints[bi].index == ji { break true }
+        } else {
+            false
+        }
+        let (lin_imp, ang_imp) = if ji < w.joint_impulses.len() {
+            let arr = w.joint_impulses[ji]
+            (
+                zero3([arr[0u64], arr[1u64], arr[2u64]]),
+                zero3([arr[3u64], arr[4u64], arr[5u64]]),
+            )
+        } else {
+            ([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        }
+        joints.push(PhysicsDebugJoint {
+            index: ji.to_u32()
+            id: match j.id { .Some(s) => .Some(s.clone()), .None => .None }
+            a: j.a.clone()
+            b: j.b.clone()
+            kind_tag: debug_joint_kind_tag(j.kind)
+            enabled: j.enabled
+            broken: is_broken
+            anchor_a: zero3(j.anchor_a)
+            anchor_b: zero3(j.anchor_b)
+            linear_impulse: lin_imp
+            angular_impulse: ang_imp
+        })
+    }
+
+    // 4. Active / mounted physics fields
+    let fields = Vec.new<PhysicsField>()
+    if w.fields is .Some(fs) {
+        let fv: view PhysicsFieldStore = fs.view()
+        fields.reserve(fv.fields.len())
+        for i in 0u64..fv.fields.len() {
+            fields.push(fv.fields[i].clone_field())
+        }
+    }
+
+    // 5. Caller-supplied scene query traces
+    let q_out = Vec.with_capacity<PhysicsQueryTrace>(queries.len())
+    for i in 0u64..queries.len() {
+        q_out.push(queries[i].clone_trace())
+    }
+
+    PhysicsDebugFrame {
+        tick: tick
+        gravity: zero3(w.config.effective_gravity())
+        bodies: move bodies
+        contacts: move contacts
+        joints: move joints
+        fields: move fields
+        queries: move q_out
+    }
+}

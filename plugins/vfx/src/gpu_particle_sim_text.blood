@@ -1,0 +1,722 @@
+/// The shaders that simulate the particles on the card.
+namespace pe_vfx
+
+// ============================================================================
+// Inline WGSL Shaders (100% Portable WebGPU / Dawn / Tint / Metal Validated)
+// ============================================================================
+
+/// Indirect dispatch & draw argument preparation/finalization compute shader.
+/// Bound separately from `sim_bgl` so `indirect_buf` is never bound as read_write
+/// storage during `dispatch_indirect(indirect_buf, 52)` or `draw_indirect`.
+pub const WGSL_NIAGARA_INDIRECT: str = r#"struct NiagaraSimParams {
+    counts: vec4u,
+    emitter_cfg: vec4u,
+    ribbon_cfg: vec4u,
+    clock: vec4f,
+    emitter_origin: vec4f,
+    emitter_extents: vec4f,
+    init_vel_spread: vec4f,
+    gravity_drag: vec4f,
+    curl_params: vec4f,
+    vortex_pos_str: vec4f,
+    attractor_pos_str: vec4f,
+    collide_plane: vec4f,
+    color_start: vec4f,
+    color_end: vec4f,
+    size_stretch_spin: vec4f,
+    camera_eye_near: vec4f,
+}
+
+struct NiagaraCounters {
+    alive_count: atomic<u32>,
+    next_alive_count: atomic<u32>,
+    dead_count: atomic<u32>,
+    draw_instance_count: atomic<u32>,
+    spawn_budget: atomic<u32>,
+    total_spawned: atomic<u32>,
+    total_died: atomic<u32>,
+    collision_hits: atomic<u32>,
+    sprite_count: atomic<u32>,
+    ribbon_count: atomic<u32>,
+    mesh_count: atomic<u32>,
+    sim_input_count: atomic<u32>,
+    sort_count: atomic<u32>,
+    nan_fixes: atomic<u32>,
+    pad0: atomic<u32>,
+    pad1: atomic<u32>,
+}
+
+struct NiagaraIndirectArgs {
+    sprite_draw: vec4u,
+    ribbon_draw: vec4u,
+    mesh_draw_a: vec4u,
+    mesh_first_and_sim: vec4u,
+}
+
+@group(0) @binding(0) var<uniform> u: NiagaraSimParams;
+@group(0) @binding(1) var<storage, read_write> counters: NiagaraCounters;
+@group(0) @binding(2) var<storage, read_write> indirect: NiagaraIndirectArgs;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_prepare_spawn() {
+    let avail = atomicLoad(&counters.dead_count);
+    let req = u.counts.y;
+    let budget = min(req, avail);
+    atomicStore(&counters.spawn_budget, budget);
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_prepare_sim() {
+    let n = atomicLoad(&counters.alive_count);
+    let cap = u.counts.x;
+    let clamped = min(n, cap);
+    atomicStore(&counters.sim_input_count, clamped);
+    atomicStore(&counters.next_alive_count, 0u);
+    atomicStore(&counters.sprite_count, 0u);
+    atomicStore(&counters.ribbon_count, 0u);
+    atomicStore(&counters.mesh_count, 0u);
+    let groups = (clamped + 255u) / 256u;
+    indirect.mesh_first_and_sim = vec4u(0u, groups, 1u, 1u);
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_finalize() {
+    let next_n = min(atomicLoad(&counters.next_alive_count), u.counts.x);
+    let sp_n = atomicLoad(&counters.sprite_count);
+    let rb_n = atomicLoad(&counters.ribbon_count);
+    let ms_n = atomicLoad(&counters.mesh_count);
+    atomicStore(&counters.alive_count, next_n);
+    atomicStore(&counters.draw_instance_count, next_n);
+    atomicStore(&counters.sort_count, next_n);
+
+    let sp_inst = select(0u, next_n, sp_n > 0u);
+    let rb_inst = select(0u, next_n, rb_n > 0u);
+    let ms_inst = select(0u, next_n, ms_n > 0u);
+    let mesh_indices = max(u.emitter_cfg.z, 3u);
+
+    indirect.sprite_draw = vec4u(6u, sp_inst, 0u, 0u);
+    indirect.ribbon_draw = vec4u(6u, rb_inst, 0u, 0u);
+    indirect.mesh_draw_a = vec4u(mesh_indices, ms_inst, 0u, 0u);
+    indirect.mesh_first_and_sim.x = 0u;
+}
+"#
+
+/// Core persistent GPU free-list init, spawn, and 3D curl-noise + collision simulate/compact
+/// compute shader (`@workgroup_size(256, 1, 1)`).
+pub const WGSL_NIAGARA_SIM: str = r#"struct NiagaraSimParams {
+    counts: vec4u,
+    emitter_cfg: vec4u,
+    ribbon_cfg: vec4u,
+    clock: vec4f,
+    emitter_origin: vec4f,
+    emitter_extents: vec4f,
+    init_vel_spread: vec4f,
+    gravity_drag: vec4f,
+    curl_params: vec4f,
+    vortex_pos_str: vec4f,
+    attractor_pos_str: vec4f,
+    collide_plane: vec4f,
+    color_start: vec4f,
+    color_end: vec4f,
+    size_stretch_spin: vec4f,
+    camera_eye_near: vec4f,
+}
+
+struct NiagaraCamProj {
+    clip_c0: vec4f,
+    clip_c1: vec4f,
+    clip_c2: vec4f,
+    clip_c3: vec4f,
+    screen_dims: vec4f,
+    cam_fwd: vec4f,
+    cam_right: vec4f,
+    cam_up: vec4f,
+}
+
+struct NiagaraParticle {
+    pos_age: vec4f,
+    vel_life: vec4f,
+    color: vec4f,
+    size_rot_flags: vec4f,
+}
+
+struct NiagaraCounters {
+    alive_count: atomic<u32>,
+    next_alive_count: atomic<u32>,
+    dead_count: atomic<u32>,
+    draw_instance_count: atomic<u32>,
+    spawn_budget: atomic<u32>,
+    total_spawned: atomic<u32>,
+    total_died: atomic<u32>,
+    collision_hits: atomic<u32>,
+    sprite_count: atomic<u32>,
+    ribbon_count: atomic<u32>,
+    mesh_count: atomic<u32>,
+    sim_input_count: atomic<u32>,
+    sort_count: atomic<u32>,
+    nan_fixes: atomic<u32>,
+    pad0: atomic<u32>,
+    pad1: atomic<u32>,
+}
+
+@group(0) @binding(0) var<uniform> u: NiagaraSimParams;
+@group(0) @binding(1) var<storage, read_write> particles: array<NiagaraParticle>;
+@group(0) @binding(2) var<storage, read_write> dead_list: array<u32>;
+@group(0) @binding(3) var<storage, read_write> alive_in: array<u32>;
+@group(0) @binding(4) var<storage, read_write> alive_out: array<u32>;
+@group(0) @binding(5) var<storage, read_write> counters: NiagaraCounters;
+@group(0) @binding(6) var<storage, read_write> ribbon_ring: array<u32>;
+@group(0) @binding(7) var scene_depth: texture_depth_2d;
+@group(0) @binding(8) var<uniform> cam: NiagaraCamProj;
+
+const FLAG_CURL_NOISE: u32    = 1u;
+const FLAG_VORTEX: u32        = 2u;
+const FLAG_ATTRACTOR: u32     = 4u;
+const FLAG_PLANE_COLLIDE: u32 = 8u;
+const FLAG_DEPTH_COLLIDE: u32 = 16u;
+const FLAG_ADDITIVE: u32      = 128u;
+
+const SHAPE_POINT: u32        = 0u;
+const SHAPE_SPHERE: u32       = 1u;
+const SHAPE_CONE: u32         = 2u;
+const SHAPE_BOX: u32          = 3u;
+const SHAPE_MESH_SURFACE: u32 = 4u;
+
+const MODE_SPRITE: u32        = 0u;
+const MODE_RIBBON: u32        = 1u;
+const MODE_MESH: u32          = 2u;
+const MODE_MIXED: u32         = 3u;
+
+const TAU: f32                = 6.28318530718;
+const NORMAL_BIT_BASE: u32    = 0x20000000u; // bit 29 = 1, bit 30 = 0 -> guaranteed normal finite f32
+
+var<workgroup> wg_sp_cnt: atomic<u32>;
+var<workgroup> wg_sp_dead_top: u32;
+var<workgroup> wg_sp_alive_base: u32;
+
+var<workgroup> wg_alive_cnt: atomic<u32>;
+var<workgroup> wg_alive_base: u32;
+var<workgroup> wg_dead_cnt: atomic<u32>;
+var<workgroup> wg_dead_base: u32;
+var<workgroup> wg_sprite_cnt: atomic<u32>;
+var<workgroup> wg_ribbon_cnt: atomic<u32>;
+var<workgroup> wg_mesh_cnt: atomic<u32>;
+
+fn pcg_hash(v_in: u32) -> u32 {
+    let state = v_in * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+fn rand01(seed: ptr<function, u32>) -> f32 {
+    *seed = pcg_hash(*seed);
+    return f32(*seed >> 8u) * (1.0 / 16777216.0);
+}
+
+fn pack_flags_f32(mode: u32, additive: u32, alive: u32, group: u32, seq: u32, em_id: u32) -> f32 {
+    let bits = NORMAL_BIT_BASE
+        | (mode & 3u)
+        | ((additive & 1u) << 2u)
+        | ((alive & 1u) << 3u)
+        | ((group & 1023u) << 4u)
+        | ((seq & 1023u) << 14u)
+        | ((em_id & 31u) << 24u);
+    return bitcast<f32>(bits);
+}
+
+fn hash3_grad(ix: i32, iy: i32, iz: i32, ch: u32) -> vec3f {
+    var h = pcg_hash((u32(ix) * 374761393u) ^ (u32(iy) * 668265263u) ^ (u32(iz) * 2147483647u) ^ (ch * 0x9e3779b9u));
+    let gx = f32(h & 1023u) * (2.0 / 1023.0) - 1.0;
+    h = pcg_hash(h);
+    let gy = f32(h & 1023u) * (2.0 / 1023.0) - 1.0;
+    h = pcg_hash(h);
+    let gz = f32(h & 1023u) * (2.0 / 1023.0) - 1.0;
+    let g = vec3f(gx, gy, gz);
+    let l2 = dot(g, g);
+    return select(vec3f(0.57735, 0.57735, 0.57735), g * inverseSqrt(l2), l2 > 1.0e-5);
+}
+
+/// Analytic value + gradient of 3D quintic gradient noise (1/3 the cost of finite differences).
+fn noise3_grad(p: vec3f, ch: u32) -> vec3f {
+    let i = vec3i(floor(p));
+    let f = fract(p);
+    let uq = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+
+    let g000 = hash3_grad(i.x,     i.y,     i.z,     ch);
+    let g100 = hash3_grad(i.x + 1, i.y,     i.z,     ch);
+    let g010 = hash3_grad(i.x,     i.y + 1, i.z,     ch);
+    let g110 = hash3_grad(i.x + 1, i.y + 1, i.z,     ch);
+    let g001 = hash3_grad(i.x,     i.y,     i.z + 1, ch);
+    let g101 = hash3_grad(i.x + 1, i.y,     i.z + 1, ch);
+    let g011 = hash3_grad(i.x,     i.y + 1, i.z + 1, ch);
+    let g111 = hash3_grad(i.x + 1, i.y + 1, i.z + 1, ch);
+
+    let n000 = dot(g000, f - vec3f(0.0, 0.0, 0.0));
+    let n100 = dot(g100, f - vec3f(1.0, 0.0, 0.0));
+    let n010 = dot(g010, f - vec3f(0.0, 1.0, 0.0));
+    let n110 = dot(g110, f - vec3f(1.0, 1.0, 0.0));
+    let n001 = dot(g001, f - vec3f(0.0, 0.0, 1.0));
+    let n101 = dot(g101, f - vec3f(1.0, 0.0, 1.0));
+    let n011 = dot(g011, f - vec3f(0.0, 1.0, 1.0));
+    let n111 = dot(g111, f - vec3f(1.0, 1.0, 1.0));
+
+    let k0 = n000;
+    let k1 = n100 - n000;
+    let k2 = n010 - n000;
+    let k3 = n001 - n000;
+    let k4 = n000 - n100 - n010 + n110;
+    let k5 = n000 - n010 - n001 + n011;
+    let k6 = n000 - n100 - n001 + n101;
+    let k7 = -n000 + n100 + n010 - n110 + n001 - n101 - n011 + n111;
+
+    let gx = mix(mix(g000, g100, uq.x), mix(g010, g110, uq.x), uq.y);
+    let gz = mix(mix(g001, g101, uq.x), mix(g011, g111, uq.x), uq.y);
+    let g_interp = mix(gx, gz, uq.z);
+
+    let d_fade = du * vec3f(
+        k1 + k4 * uq.y + k6 * uq.z + k7 * uq.y * uq.z,
+        k2 + k5 * uq.z + k4 * uq.x + k7 * uq.z * uq.x,
+        k3 + k6 * uq.x + k5 * uq.y + k7 * uq.x * uq.y,
+    );
+    return g_interp + d_fade;
+}
+
+/// Divergence-free 3D curl-noise field: curl(Psi) = (dPsi_z/dy - dPsi_y/dz, ...).
+fn curl_noise_3d(p: vec3f) -> vec3f {
+    let gx = noise3_grad(p, 1u);
+    let gy = noise3_grad(p + vec3f(31.416, 17.321, 53.719), 2u);
+    let gz = noise3_grad(p + vec3f(73.123, 41.618, 19.271), 3u);
+    return vec3f(gz.y - gy.z, gx.z - gz.x, gy.x - gx.y);
+}
+
+fn is_finite_f32(v: f32) -> bool {
+    return (v == v) && (abs(v) < 1.0e7);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_init_dead_list(@builtin(global_invocation_id) gid3: vec3u) {
+    let gid = gid3.x;
+    let cap = u.counts.x;
+    if (gid < cap) {
+        dead_list[gid] = cap - 1u - gid;
+        particles[gid] = NiagaraParticle(
+            vec4f(0.0, 0.0, 0.0, 0.0),
+            vec4f(0.0, 0.0, 0.0, 0.0),
+            vec4f(0.0, 0.0, 0.0, 0.0),
+            vec4f(0.0, 0.0, 0.0, 0.0),
+        );
+    }
+    if (gid < 65536u) {
+        ribbon_ring[gid] = 0xffffffffu;
+    }
+    if (gid == 0u) {
+        atomicStore(&counters.alive_count, 0u);
+        atomicStore(&counters.next_alive_count, 0u);
+        atomicStore(&counters.dead_count, cap);
+        atomicStore(&counters.draw_instance_count, 0u);
+        atomicStore(&counters.spawn_budget, 0u);
+        atomicStore(&counters.total_spawned, 0u);
+        atomicStore(&counters.total_died, 0u);
+        atomicStore(&counters.collision_hits, 0u);
+        atomicStore(&counters.sprite_count, 0u);
+        atomicStore(&counters.ribbon_count, 0u);
+        atomicStore(&counters.mesh_count, 0u);
+        atomicStore(&counters.sim_input_count, 0u);
+        atomicStore(&counters.sort_count, 0u);
+        atomicStore(&counters.nan_fixes, 0u);
+        atomicStore(&counters.pad0, 0u);
+        atomicStore(&counters.pad1, 0u);
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_spawn(
+    @builtin(global_invocation_id) gid3: vec3u,
+    @builtin(local_invocation_id) lid3: vec3u,
+) {
+    let lid = lid3.x;
+    let gid = gid3.x;
+    if (lid == 0u) {
+        atomicStore(&wg_sp_cnt, 0u);
+    }
+    workgroupBarrier();
+
+    let cap = u.counts.x;
+    let budget = atomicLoad(&counters.spawn_budget);
+    let is_active = gid < budget;
+    var local_i: u32 = 0u;
+    if (is_active) {
+        local_i = atomicAdd(&wg_sp_cnt, 1u);
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let cnt = atomicLoad(&wg_sp_cnt);
+        if (cnt > 0u) {
+            wg_sp_dead_top = atomicSub(&counters.dead_count, cnt);
+            wg_sp_alive_base = atomicAdd(&counters.alive_count, cnt);
+            atomicAdd(&counters.total_spawned, cnt);
+        }
+    }
+    workgroupBarrier();
+
+    if (!is_active) {
+        return;
+    }
+    if (wg_sp_dead_top == 0u || local_i >= wg_sp_dead_top) {
+        return;
+    }
+    let dead_idx = wg_sp_dead_top - 1u - local_i;
+    if (dead_idx >= cap) {
+        return;
+    }
+    let slot = dead_list[dead_idx];
+    if (slot >= cap) {
+        return;
+    }
+
+    var seed = u.counts.z ^ (gid * 0x9e3779b9u) ^ (slot * 0x85ebca6bu) ^ 0x27d4eb2du;
+    let r0 = rand01(&seed);
+    let r1 = rand01(&seed);
+    let r2 = rand01(&seed);
+    let r3 = rand01(&seed);
+    let r4 = rand01(&seed);
+    let r5 = rand01(&seed);
+    let r6 = rand01(&seed);
+
+    let shape = u.emitter_cfg.x;
+    let origin = u.emitter_origin.xyz;
+    let radius = max(u.emitter_origin.w, 0.01);
+    let extents = u.emitter_extents.xyz;
+    let cone_ang = clamp(u.emitter_extents.w, 0.02, 1.55);
+
+    var pos = origin;
+    var dir_bias = vec3f(0.0, 1.0, 0.0);
+
+    if (shape == SHAPE_SPHERE) {
+        let z = r0 * 2.0 - 1.0;
+        let phi = r1 * TAU;
+        let sxy = sqrt(max(1.0 - z * z, 0.0));
+        let unit_dir = vec3f(sxy * cos(phi), z, sxy * sin(phi));
+        let rad = radius * pow(max(r2, 0.001), 0.3333333);
+        pos = origin + unit_dir * rad;
+        dir_bias = unit_dir;
+    } else if (shape == SHAPE_CONE) {
+        let phi = r0 * TAU;
+        let cos_a = mix(cos(cone_ang), 1.0, r1);
+        let sin_a = sqrt(max(1.0 - cos_a * cos_a, 0.0));
+        let cone_dir = vec3f(sin_a * cos(phi), cos_a, sin_a * sin(phi));
+        let base_r = sqrt(r2) * radius * 0.25;
+        pos = origin + vec3f(base_r * cos(phi), 0.0, base_r * sin(phi));
+        dir_bias = cone_dir;
+    } else if (shape == SHAPE_BOX) {
+        let bx = (r0 * 2.0 - 1.0) * extents.x;
+        let by = (r1 * 2.0 - 1.0) * extents.y;
+        let bz = (r2 * 2.0 - 1.0) * extents.z;
+        pos = origin + vec3f(bx, by, bz);
+        dir_bias = normalize(vec3f(bx, max(abs(by), 0.25), bz));
+    } else if (shape == SHAPE_MESH_SURFACE) {
+        // Parametric torus-mesh surface sampling (exact normal & surface position)
+        let u_ang = r0 * TAU;
+        let v_ang = r1 * TAU;
+        let major_r = radius;
+        let minor_r = max(radius * 0.38, 0.08);
+        let cn = vec3f(cos(u_ang) * cos(v_ang), sin(v_ang), sin(u_ang) * cos(v_ang));
+        let ring_c = vec3f(cos(u_ang) * major_r, 0.0, sin(u_ang) * major_r);
+        pos = origin + ring_c + cn * minor_r;
+        dir_bias = cn;
+    }
+
+    let sp = u.init_vel_spread.w;
+    let spread_v = vec3f(
+        (r3 * 2.0 - 1.0) * sp,
+        (r4 * 2.0 - 1.0) * sp,
+        (r5 * 2.0 - 1.0) * sp,
+    );
+    var vel = u.init_vel_spread.xyz + dir_bias * (sp * 0.5) + spread_v;
+
+    let life_min = max(u.clock.z, 0.02);
+    let life_max = max(u.clock.w, life_min);
+    let max_life = mix(life_min, life_max, r6);
+
+    let cfg_mode = u.emitter_cfg.y;
+    let mode = select(cfg_mode, gid % 3u, cfg_mode == MODE_MIXED);
+    let additive = select(0u, 1u, (u.counts.w & FLAG_ADDITIVE) != 0u);
+
+    var group: u32 = 0u;
+    var seq: u32 = 0u;
+    if (mode == MODE_RIBBON) {
+        let num_groups = clamp(u.emitter_cfg.w, 1u, 256u);
+        let stride = max(u.ribbon_cfg.y, 1u);
+        if (stride > 1u) {
+            group = (gid / stride) % num_groups;
+            seq = (u.ribbon_cfg.x + (gid % stride)) & 1023u;
+            let frac = f32(gid % stride) / f32(stride);
+            let g_ang = (f32(group) / f32(num_groups)) * TAU;
+            let swirl_ang = g_ang + frac * TAU * 1.5 + u.clock.x * 1.2;
+            let r_curve = radius * (0.45 + 0.65 * frac);
+            pos = origin + vec3f(
+                cos(swirl_ang) * r_curve,
+                (frac - 0.5) * max(extents.y * 2.0, 2.2),
+                sin(swirl_ang) * r_curve,
+            );
+            vel = vec3f(-sin(swirl_ang) * 1.4, 0.8 + frac * 0.8, cos(swirl_ang) * 1.4);
+        } else {
+            group = gid % num_groups;
+            seq = (u.ribbon_cfg.x + (gid / num_groups)) & 1023u;
+        }
+        let ring_idx = (group & 255u) * 256u + (seq & 255u);
+        ribbon_ring[ring_idx] = slot;
+    }
+
+    let size0 = max(u.size_stretch_spin.x, 0.002);
+    let rot0 = r5 * TAU;
+    let ang_vel = (r6 * 2.0 - 1.0) * u.size_stretch_spin.w;
+    let flags_f = pack_flags_f32(mode, additive, 1u, group, seq, u.ribbon_cfg.w);
+
+    particles[slot] = NiagaraParticle(
+        vec4f(pos, 0.0),
+        vec4f(vel, max_life),
+        u.color_start,
+        vec4f(size0, rot0, ang_vel, flags_f),
+    );
+
+    let dst_alive = wg_sp_alive_base + local_i;
+    if (dst_alive < cap) {
+        alive_in[dst_alive] = slot;
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_simulate(
+    @builtin(global_invocation_id) gid3: vec3u,
+    @builtin(local_invocation_id) lid3: vec3u,
+) {
+    let lid = lid3.x;
+    let gid = gid3.x;
+    if (lid == 0u) {
+        atomicStore(&wg_alive_cnt, 0u);
+        atomicStore(&wg_dead_cnt, 0u);
+        atomicStore(&wg_sprite_cnt, 0u);
+        atomicStore(&wg_ribbon_cnt, 0u);
+        atomicStore(&wg_mesh_cnt, 0u);
+    }
+    workgroupBarrier();
+
+    let cap = u.counts.x;
+    let sim_n = atomicLoad(&counters.sim_input_count);
+    let flags = u.counts.w;
+    let dt = clamp(u.clock.y, 0.0, 0.1);
+    let time_s = u.clock.x;
+
+    var survived = false;
+    var died = false;
+    var slot: u32 = 0u;
+    var local_alive_idx: u32 = 0u;
+    var local_dead_idx: u32 = 0u;
+
+    if (gid < sim_n) {
+        slot = alive_in[gid];
+        if (slot < cap) {
+            var p = particles[slot];
+            let p_bits = bitcast<u32>(p.size_rot_flags.w);
+            let p_mode = p_bits & 3u;
+            let p_group = (p_bits >> 4u) & 1023u;
+            let p_seq = (p_bits >> 14u) & 1023u;
+
+            let age = p.pos_age.w + dt;
+            let life = max(p.vel_life.w, 1.0e-4);
+
+            if (age >= life) {
+                p.pos_age.w = age;
+                p.size_rot_flags.w = 0.0;
+                particles[slot] = p;
+                if (p_mode == MODE_RIBBON) {
+                    let ring_idx = (p_group & 255u) * 256u + (p_seq & 255u);
+                    if (ribbon_ring[ring_idx] == slot) {
+                        ribbon_ring[ring_idx] = 0xffffffffu;
+                    }
+                }
+                died = true;
+                local_dead_idx = atomicAdd(&wg_dead_cnt, 1u);
+            } else {
+                var pos = p.pos_age.xyz;
+                var vel = p.vel_life.xyz;
+
+                // Forces: gravity + 3D analytic curl noise + point vortex + point attractor
+                var acc = u.gravity_drag.xyz;
+                if ((flags & FLAG_CURL_NOISE) != 0u && abs(u.curl_params.x) > 1.0e-5) {
+                    let np = pos * u.curl_params.y + vec3f(0.0, time_s * u.curl_params.z, 0.0);
+                    acc += curl_noise_3d(np) * u.curl_params.x;
+                }
+                if ((flags & FLAG_VORTEX) != 0u && abs(u.vortex_pos_str.w) > 1.0e-5) {
+                    let rel = pos - u.vortex_pos_str.xyz;
+                    let tang = cross(vec3f(0.0, 1.0, 0.0), rel);
+                    acc += tang * (u.vortex_pos_str.w / (dot(rel, rel) + 0.5));
+                }
+                if ((flags & FLAG_ATTRACTOR) != 0u && abs(u.attractor_pos_str.w) > 1.0e-5) {
+                    let to_a = u.attractor_pos_str.xyz - pos;
+                    acc += to_a * (u.attractor_pos_str.w / (dot(to_a, to_a) + 0.25));
+                }
+
+                let drag_factor = exp(-max(u.gravity_drag.w, 0.0) * dt);
+                vel = (vel + acc * dt) * drag_factor;
+                var next_pos = pos + vel * dt;
+
+                // Analytical ground plane collision bounce (restitution + tangential friction)
+                if ((flags & FLAG_PLANE_COLLIDE) != 0u) {
+                    let plane_y = u.collide_plane.x;
+                    if (next_pos.y < plane_y) {
+                        next_pos.y = plane_y;
+                        if (vel.y < 0.0) {
+                            let rest = clamp(u.collide_plane.y, 0.0, 1.0);
+                            let fric = clamp(1.0 - u.collide_plane.z, 0.0, 1.0);
+                            vel.y = -vel.y * rest;
+                            vel.x *= fric;
+                            vel.z *= fric;
+                            atomicAdd(&counters.collision_hits, 1u);
+                        }
+                    }
+                }
+
+                // Optional screen-space Reverse-Z scene depth-buffer collision bounce
+                if ((flags & FLAG_DEPTH_COLLIDE) != 0u) {
+                    let clip_mat = mat4x4<f32>(cam.clip_c0, cam.clip_c1, cam.clip_c2, cam.clip_c3);
+                    let cp = clip_mat * vec4f(next_pos, 1.0);
+                    if (cp.w > 0.001) {
+                        let ndc = cp.xyz / cp.w;
+                        let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                        if (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0 && ndc.z > 0.0) {
+                            let d_dims = textureDimensions(scene_depth);
+                            if (d_dims.x > 1u && d_dims.y > 1u) {
+                                let px = clamp(vec2i(uv * vec2f(d_dims)), vec2i(0), vec2i(d_dims) - vec2i(1));
+                                let sz = textureLoad(scene_depth, px, 0);
+                                if (sz > 1.0e-5) {
+                                    let p23 = max(u.camera_eye_near.w, 0.01);
+                                    let p22 = max(cam.cam_fwd.w, 0.0);
+                                    let part_lin = p23 / max(ndc.z + p22, 1.0e-6);
+                                    let surf_lin = p23 / max(sz + p22, 1.0e-6);
+                                    let thick = max(u.collide_plane.w, 0.15);
+                                    if (part_lin >= surf_lin && (part_lin - surf_lin) < thick) {
+                                        let px_r = min(px + vec2i(1, 0), vec2i(d_dims) - vec2i(1));
+                                        let px_d = min(px + vec2i(0, 1), vec2i(d_dims) - vec2i(1));
+                                        let sz_r = textureLoad(scene_depth, px_r, 0);
+                                        let sz_d = textureLoad(scene_depth, px_d, 0);
+                                        let cf = cam.cam_fwd.xyz;
+                                        let cr = cam.cam_right.xyz;
+                                        let cu = cam.cam_up.xyz;
+                                        var surf_n = -cf;
+                                        if (sz_r > 1.0e-5 && sz_d > 1.0e-5) {
+                                            let lin_r = p23 / max(sz_r + p22, 1.0e-6);
+                                            let lin_d = p23 / max(sz_d + p22, 1.0e-6);
+                                            if (abs(lin_r - surf_lin) < thick * 2.0 && abs(lin_d - surf_lin) < thick * 2.0) {
+                                                let raw_rx = vec3f(cam.clip_c0.x, cam.clip_c1.x, cam.clip_c2.x);
+                                                let raw_uy = vec3f(cam.clip_c0.y, cam.clip_c1.y, cam.clip_c2.y);
+                                                let p00 = max(length(raw_rx - cf * dot(raw_rx, cf)), 1.0e-4);
+                                                let p11 = max(length(raw_uy - cf * dot(raw_uy, cf)), 1.0e-4);
+                                                let inv_dims = vec2f(1.0) / max(vec2f(d_dims), vec2f(1.0));
+                                                let ray_c = cf + cr * (ndc.x / p00) + cu * (ndc.y / p11);
+                                                let ray_r = cf + cr * ((ndc.x + 2.0 * inv_dims.x) / p00) + cu * (ndc.y / p11);
+                                                let ray_d = cf + cr * (ndc.x / p00) + cu * ((ndc.y - 2.0 * inv_dims.y) / p11);
+                                                let t_r = ray_r * lin_r - ray_c * surf_lin;
+                                                let t_d = ray_d * lin_d - ray_c * surf_lin;
+                                                let raw_n = cross(t_d, t_r);
+                                                let n_l2 = dot(raw_n, raw_n);
+                                                if (n_l2 > 1.0e-12) {
+                                                    let cand = raw_n * inverseSqrt(n_l2);
+                                                    surf_n = select(cand, -cand, dot(cand, cf) > 0.0);
+                                                }
+                                            }
+                                        }
+                                        let vn = dot(vel, surf_n);
+                                        if (vn < 0.0) {
+                                            let rest = clamp(u.collide_plane.y, 0.0, 1.0);
+                                            let fric = clamp(1.0 - u.collide_plane.z, 0.0, 1.0);
+                                            let v_norm = surf_n * vn;
+                                            let v_tang = vel - v_norm;
+                                            vel = v_tang * fric - v_norm * rest;
+                                            next_pos = pos + surf_n * 0.02;
+                                            atomicAdd(&counters.collision_hits, 1u);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Finite / NaN guard
+                let ok_p = is_finite_f32(next_pos.x) && is_finite_f32(next_pos.y) && is_finite_f32(next_pos.z);
+                let ok_v = is_finite_f32(vel.x) && is_finite_f32(vel.y) && is_finite_f32(vel.z);
+                if (!ok_p || !ok_v) {
+                    next_pos = u.emitter_origin.xyz;
+                    vel = vec3f(0.0, 0.0, 0.0);
+                    atomicAdd(&counters.nan_fixes, 1u);
+                }
+
+                // Color gradient + size curve + spin over normalized lifetime
+                let t = clamp(age / life, 0.0, 1.0);
+                var col = mix(u.color_start, u.color_end, t);
+                let fade_in = smoothstep(0.0, 0.06, t);
+                let fade_out = 1.0 - smoothstep(0.84, 1.0, t);
+                col.w = col.w * fade_in * fade_out;
+                let sz = max(mix(u.size_stretch_spin.x, u.size_stretch_spin.y, t), 0.002);
+                let rot = p.size_rot_flags.y + p.size_rot_flags.z * dt;
+
+                particles[slot] = NiagaraParticle(
+                    vec4f(next_pos, age),
+                    vec4f(vel, life),
+                    col,
+                    vec4f(sz, rot, p.size_rot_flags.z, p.size_rot_flags.w),
+                );
+
+                survived = true;
+                local_alive_idx = atomicAdd(&wg_alive_cnt, 1u);
+                if (p_mode == MODE_SPRITE) {
+                    atomicAdd(&wg_sprite_cnt, 1u);
+                } else if (p_mode == MODE_RIBBON) {
+                    atomicAdd(&wg_ribbon_cnt, 1u);
+                } else {
+                    atomicAdd(&wg_mesh_cnt, 1u);
+                }
+            }
+        }
+    }
+
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let ac = atomicLoad(&wg_alive_cnt);
+        if (ac > 0u) {
+            wg_alive_base = atomicAdd(&counters.next_alive_count, ac);
+        }
+        let dc = atomicLoad(&wg_dead_cnt);
+        if (dc > 0u) {
+            wg_dead_base = atomicAdd(&counters.dead_count, dc);
+            atomicAdd(&counters.total_died, dc);
+        }
+        let sc = atomicLoad(&wg_sprite_cnt);
+        if (sc > 0u) { atomicAdd(&counters.sprite_count, sc); }
+        let rc = atomicLoad(&wg_ribbon_cnt);
+        if (rc > 0u) { atomicAdd(&counters.ribbon_count, rc); }
+        let mc = atomicLoad(&wg_mesh_cnt);
+        if (mc > 0u) { atomicAdd(&counters.mesh_count, mc); }
+    }
+
+    workgroupBarrier();
+
+    if (survived) {
+        let dst = wg_alive_base + local_alive_idx;
+        if (dst < cap) {
+            alive_out[dst] = slot;
+        }
+    }
+    if (died) {
+        let d_dst = wg_dead_base + local_dead_idx;
+        if (d_dst < cap) {
+            dead_list[d_dst] = slot;
+        }
+    }
+}
+"#

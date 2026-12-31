@@ -1,0 +1,523 @@
+/// The queue of render jobs, with checkpoints and resume.
+namespace pe_cinema
+
+// ============================================================================
+// Multi-Shot Job Queue (`MrgQueue`) with Frame-Accurate Resume & Checkpointing
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum MrgJobStatus {
+    Queued
+    WarmingUp
+    Rendering
+    Paused
+    Completed
+    Failed
+    Cancelled
+}
+
+@deterministic
+pub fn MrgJobStatus.name(s: MrgJobStatus) -> str {
+    match s {
+        .Queued => "queued"
+        .WarmingUp => "warming_up"
+        .Rendering => "rendering"
+        .Paused => "paused"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+    }
+}
+
+pub fn MrgJobStatus.from_str(s: str) -> MrgJobStatus fails { CinemaError } {
+    if s == "queued" { return .Queued }
+    if s == "warming_up" { return .WarmingUp }
+    if s == "rendering" { return .Rendering }
+    if s == "paused" { return .Paused }
+    if s == "completed" { return .Completed }
+    if s == "failed" { return .Failed }
+    if s == "cancelled" { return .Cancelled }
+    fail cin_err("unknown MRG job status: ${s}")
+}
+
+/// Frame-accurate resume checkpoint for an `MrgJob` (non-Copy).
+pub struct MrgCheckpoint {
+    pub job_id: str
+    pub warmup_done: bool
+    pub next_frame: u32
+    pub completed_frames: u32
+    pub completed_subframes: u64
+    pub accumulated_digest: str
+    pub last_pass_id: str
+    pub saved_at_step: u64
+}
+
+pub fn MrgCheckpoint.initial(job_id: str, start_frame: u32) -> MrgCheckpoint {
+    MrgCheckpoint {
+        job_id: job_id.clone()
+        warmup_done: false
+        next_frame: start_frame
+        completed_frames: 0u32
+        completed_subframes: 0u64
+        accumulated_digest: pe_codec.digest_str("mrg.ckpt.init.v1:${job_id}")
+        last_pass_id: ""
+        saved_at_step: 0u64
+    }
+}
+
+pub fn MrgCheckpoint.clone_ckpt(c: MrgCheckpoint) -> MrgCheckpoint {
+    MrgCheckpoint {
+        job_id: c.job_id.clone()
+        warmup_done: c.warmup_done
+        next_frame: c.next_frame
+        completed_frames: c.completed_frames
+        completed_subframes: c.completed_subframes
+        accumulated_digest: c.accumulated_digest.clone()
+        last_pass_id: c.last_pass_id.clone()
+        saved_at_step: c.saved_at_step
+    }
+}
+
+pub fn MrgCheckpoint.to_json(c: MrgCheckpoint) -> std.json.Value {
+    let o = JObj.new()
+    o.put("jobId", jstr(c.job_id))
+    o.put("warmupDone", jbool(c.warmup_done))
+    o.put("nextFrame", ju32(c.next_frame))
+    o.put("completedFrames", ju32(c.completed_frames))
+    o.put("completedSubframes", ju64(c.completed_subframes))
+    o.put("accumulatedDigest", jstr(c.accumulated_digest))
+    o.put("lastPassId", jstr(c.last_pass_id))
+    o.put("savedAtStep", ju64(c.saved_at_step))
+    o.build()
+}
+
+pub fn MrgCheckpoint.from_json(v: std.json.Value) -> MrgCheckpoint fails { CinemaError } {
+    MrgCheckpoint {
+        job_id: jread_req_str(v, "jobId", "mrg.checkpoint")?
+        warmup_done: jread_bool(v, "warmupDone", false, "mrg.checkpoint")?
+        next_frame: jread_u32(v, "nextFrame", 0u32, "mrg.checkpoint")?
+        completed_frames: jread_u32(v, "completedFrames", 0u32, "mrg.checkpoint")?
+        completed_subframes: jread_u64(v, "completedSubframes", 0u64, "mrg.checkpoint")?
+        accumulated_digest: jread_req_str(v, "accumulatedDigest", "mrg.checkpoint")?
+        last_pass_id: jread_str(v, "lastPassId", "", "mrg.checkpoint")?
+        saved_at_step: jread_u64(v, "savedAtStep", 0u64, "mrg.checkpoint")?
+    }
+}
+
+/// Result of executing one frame through a compiled `MovieRenderGraph` pass schedule.
+pub struct MrgFrameExecution {
+    pub job_id: str
+    pub frame: u32
+    pub timecode: str
+    pub subframes_evaluated: u64
+    pub passes_executed: Vec<str>
+    pub aovs_emitted: Vec<str>
+    pub burn_in_text: str
+    pub frame_digest: str
+    pub job_completed: bool
+}
+
+/// One render shot job inside an `MrgQueue` (non-Copy).
+pub struct MrgJob {
+    pub job_id: str
+    pub sequence_id: str
+    pub shot_id: str
+    pub start_frame: u32
+    pub end_frame: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub width: u32
+    pub height: u32
+    pub seed: u32
+    pub priority: i32
+    pub graph: MovieRenderGraph
+    pub status: MrgJobStatus
+    pub checkpoint: MrgCheckpoint
+    pub frame_digests: Vec<str>
+    pub error: Option<str>
+}
+
+pub fn MrgJob.new(
+    job_id: str,
+    sequence_id: str,
+    shot_id: str,
+    start_frame: u32,
+    end_frame: u32,
+    width: u32,
+    height: u32,
+    seed: u32,
+    move graph: MovieRenderGraph,
+) -> MrgJob fails { CinemaError } {
+    if job_id.is_empty() { fail cin_err("MRG job_id must not be empty") }
+    if end_frame <= start_frame { fail cin_err("MRG job '${job_id}' requires end_frame > start_frame") }
+    if width == 0u32 || height == 0u32 { fail cin_err("MRG job '${job_id}' requires positive resolution") }
+    let ckpt = MrgCheckpoint.initial(job_id, start_frame)
+    MrgJob {
+        job_id: job_id.clone()
+        sequence_id: sequence_id.clone()
+        shot_id: shot_id.clone()
+        start_frame
+        end_frame
+        fps_num: 24u32
+        fps_den: 1u32
+        width
+        height
+        seed
+        priority: 0i32
+        graph: move graph
+        status: .Queued
+        checkpoint: move ckpt
+        frame_digests: Vec.new<str>()
+        error: .None
+    }
+}
+
+pub fn MrgJob.total_frames(j: MrgJob) -> u32 {
+    if j.end_frame > j.start_frame { j.end_frame - j.start_frame } else { 0u32 }
+}
+
+pub fn MrgJob.progress(j: MrgJob) -> f64 {
+    let tot = j.total_frames()
+    if tot == 0u32 { return 1.0 }
+    pe_math.f64_clamp(j.checkpoint.completed_frames.to_f64() / tot.to_f64(), 0.0, 1.0)
+}
+
+pub fn MrgJob.to_json(j: MrgJob) -> std.json.Value {
+    let o = JObj.new()
+    o.put("jobId", jstr(j.job_id))
+    o.put("sequenceId", jstr(j.sequence_id))
+    o.put("shotId", jstr(j.shot_id))
+    o.put("startFrame", ju32(j.start_frame))
+    o.put("endFrame", ju32(j.end_frame))
+    o.put("fpsNum", ju32(j.fps_num))
+    o.put("fpsDen", ju32(j.fps_den))
+    o.put("width", ju32(j.width))
+    o.put("height", ju32(j.height))
+    o.put("seed", ju32(j.seed))
+    o.put("priority", ji32(j.priority))
+    o.put("graph", j.graph.to_json())
+    o.put("status", jstr(j.status.name()))
+    o.put("checkpoint", j.checkpoint.to_json())
+    o.put("frameDigests", jstr_list(j.frame_digests.view_of()))
+    o.put("error", match j.error { .Some(e) => jstr(e), .None => jnull() })
+    o.build()
+}
+
+pub fn MrgJob.from_json(v: std.json.Value) -> MrgJob fails { CinemaError } {
+    let job_id = jread_req_str(v, "jobId", "mrg.job")?
+    let sequence_id = jread_str(v, "sequenceId", "", "mrg.job")?
+    let shot_id = jread_req_str(v, "shotId", "mrg.job")?
+    let start_frame = jread_u32(v, "startFrame", 0u32, "mrg.job")?
+    let end_frame = jread_u32(v, "endFrame", 1u32, "mrg.job")?
+    let fps_num = jread_u32(v, "fpsNum", 24u32, "mrg.job")?
+    let fps_den = jread_u32(v, "fpsDen", 1u32, "mrg.job")?
+    let width = jread_u32(v, "width", 1920u32, "mrg.job")?
+    let height = jread_u32(v, "height", 1080u32, "mrg.job")?
+    let seed = jread_u32(v, "seed", 0u32, "mrg.job")?
+    let prio_f = jread_f64(v, "priority", 0.0, "mrg.job")?
+    let .Some(gv) = jget(v, "graph") else { fail cin_err("mrg.job: missing graph") }
+    let graph = MovieRenderGraph.from_json(gv)?
+    let status = MrgJobStatus.from_str(jread_str(v, "status", "queued", "mrg.job")?)?
+    let ckpt = match jget(v, "checkpoint") {
+        .Some(cv) => MrgCheckpoint.from_json(cv)?
+        .None => MrgCheckpoint.initial(job_id, start_frame)
+    }
+    let fdigs = match jread_str_vec(v, "frameDigests", "mrg.job")? {
+        .Some(xs) => move xs
+        .None => Vec.new<str>()
+    }
+    let err = jread_opt_str(v, "error", "mrg.job")?
+    MrgJob {
+        job_id
+        sequence_id
+        shot_id
+        start_frame
+        end_frame
+        fps_num
+        fps_den
+        width
+        height
+        seed
+        priority: prio_f.to_i32()
+        graph: move graph
+        status
+        checkpoint: move ckpt
+        frame_digests: move fdigs
+        error: move err
+    }
+}
+
+/// Multi-shot Movie Render Graph queue with priority scheduling, frame-accurate
+/// resume/checkpointing, and deterministic JSON persistence.
+pub struct MrgQueue {
+    pub jobs: Vec<MrgJob>
+    pub step_counter: u64
+}
+
+pub fn MrgQueue.new() -> MrgQueue {
+    MrgQueue { jobs: Vec.new<MrgJob>(), step_counter: 0u64 }
+}
+
+pub fn MrgQueue.enqueue(mut q: MrgQueue, move job: MrgJob) fails { CinemaError } {
+    for i in 0u64..q.jobs.len() {
+        if q.jobs[i].job_id == job.job_id {
+            fail cin_err("duplicate MRG job_id in queue: ${job.job_id}")
+        }
+    }
+    // Validate graph eagerly on enqueue so broken graphs never corrupt queue state.
+    let _ = job.graph.compile_schedule()?
+    q.jobs.push(move job)
+}
+
+pub fn MrgQueue.find_job_index(q: MrgQueue, job_id: str) -> Option<u64> {
+    for i in 0u64..q.jobs.len() {
+        if q.jobs[i].job_id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Picks the next runnable (`Queued` | `WarmingUp` | `Rendering`) job by highest `priority` (FIFO tie-break).
+pub fn MrgQueue.next_runnable_index(q: MrgQueue) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_prio: i32 = -2_147_483_647i32
+    for i in 0u64..q.jobs.len() {
+        let st = q.jobs[i].status
+        if st == .Queued || st == .WarmingUp || st == .Rendering {
+            if best is .None || q.jobs[i].priority > best_prio {
+                best = .Some(i)
+                best_prio = q.jobs[i].priority
+            }
+        }
+    }
+    best
+}
+
+pub fn MrgQueue.pause_job(mut q: MrgQueue, job_id: str) -> bool {
+    let .Some(i) = q.find_job_index(job_id) else { return false }
+    let st = q.jobs[i].status
+    if st == .Queued || st == .WarmingUp || st == .Rendering {
+        q.jobs[i].status = .Paused
+        return true
+    }
+    false
+}
+
+pub fn MrgQueue.resume_job(mut q: MrgQueue, job_id: str) -> bool {
+    let .Some(i) = q.find_job_index(job_id) else { return false }
+    if q.jobs[i].status == .Paused {
+        q.jobs[i].status = if q.jobs[i].checkpoint.completed_frames == 0u32 { .Queued } else { .Rendering }
+        return true
+    }
+    false
+}
+
+pub fn MrgQueue.cancel_job(mut q: MrgQueue, job_id: str) -> bool {
+    let .Some(i) = q.find_job_index(job_id) else { return false }
+    if q.jobs[i].status != .Completed {
+        q.jobs[i].status = .Cancelled
+        return true
+    }
+    false
+}
+
+/// Evaluates the next frame for job `job_id`, runs every enabled DAG pass in deterministic
+/// topological order, updates the frame-accurate `MrgCheckpoint`, and returns the frame summary.
+@deterministic
+pub fn MrgQueue.step_job_frame(mut q: MrgQueue, job_id: str) -> MrgFrameExecution fails { CinemaError } {
+    let .Some(idx) = q.find_job_index(job_id) else {
+        fail cin_err("unknown MRG job: ${job_id}")
+    }
+    let st = q.jobs[idx].status
+    if st == .Completed { fail cin_err("MRG job '${job_id}' is already completed") }
+    if st == .Paused { fail cin_err("MRG job '${job_id}' is paused; resume before stepping") }
+    if st == .Cancelled || st == .Failed { fail cin_err("MRG job '${job_id}' is not runnable (${st.name()})") }
+
+    let sched = q.jobs[idx].graph.compile_schedule()?
+    let frame = q.jobs[idx].checkpoint.next_frame
+    if frame >= q.jobs[idx].end_frame {
+        q.jobs[idx].status = .Completed
+        fail cin_err("MRG job '${job_id}' has no remaining frames")
+    }
+
+    q.jobs[idx].status = if !q.jobs[idx].checkpoint.warmup_done && sched.warmup_frames > 0u32 {
+        .WarmingUp
+    } else {
+        .Rendering
+    }
+
+    let subs = mrg_generate_frame_subframes(
+        frame,
+        sched.temporal_samples,
+        sched.spatial_samples,
+        sched.shutter_angle_deg,
+        sched.shutter_mode,
+        sched.shutter_profile,
+        q.jobs[idx].seed,
+    )
+    let tc = MrgTimecode.from_frame(frame, q.jobs[idx].fps_num, q.jobs[idx].fps_den)
+    let tc_str = tc.format()
+
+    let passes_executed = Vec.with_capacity<str>(sched.execution_order.len())
+    let aovs_emitted = Vec.with_capacity<str>(sched.active_aovs.len())
+    let burn_in_text = ""
+    let last_pass_id = ""
+
+    let fh = pe_codec.Blake3Hasher.new()
+    fh.update_str("mrg.frame.v1:")
+    fh.update_str(q.jobs[idx].job_id)
+    fh.update_str(q.jobs[idx].shot_id)
+    fh.update_u32_le(frame)
+    fh.update_u32_le(q.jobs[idx].width)
+    fh.update_u32_le(q.jobs[idx].height)
+    fh.update_str(sched.schedule_digest)
+
+    for pi in 0u64..sched.execution_order.len() {
+        let ni = sched.execution_order[pi]
+        let node = q.jobs[idx].graph.nodes[ni]
+        // Warmup runs once before the first rendered frame and is skipped on resumed frames.
+        if node.kind == .Warmup {
+            if !q.jobs[idx].checkpoint.warmup_done {
+                passes_executed.push(node.id.clone())
+                last_pass_id = node.id.clone()
+                fh.update_str("warmup:")
+                fh.update_u32_le(node.warmup_frames)
+                q.jobs[idx].checkpoint.warmup_done = true
+            }
+            continue
+        }
+        passes_executed.push(node.id.clone())
+        last_pass_id = node.id.clone()
+        fh.update_str(node.id)
+        fh.update_str(node.kind.name())
+        match node.kind {
+            .TemporalSubframe => {
+                fh.update_u32_le(node.temporal_samples)
+                fh.update_u64_le(std.f64.to_bits(node.shutter_angle_deg))
+            }
+            .SpatialSample => {
+                fh.update_u32_le(node.spatial_samples)
+                for si in 0u64..subs.len() {
+                    fh.update_u64_le(std.f64.to_bits(subs[si].subframe_time))
+                    fh.update_u64_le(std.f64.to_bits(subs[si].jitter_x))
+                    fh.update_u64_le(std.f64.to_bits(subs[si].jitter_y))
+                    fh.update_u64_le(std.f64.to_bits(subs[si].weight))
+                }
+            }
+            .AovExport => {
+                for ai in 0u64..node.aovs.len() {
+                    let ch = node.aovs[ai]
+                    let layer = ch.exr_layer()
+                    aovs_emitted.push(ch.name())
+                    fh.update_str(layer)
+                }
+            }
+            .ColorGrade => {
+                fh.update_u64_le(std.f64.to_bits(node.exposure_stops))
+                fh.update_u64_le(std.f64.to_bits(node.contrast))
+                fh.update_u64_le(std.f64.to_bits(node.saturation))
+                fh.update_str(node.lut_name)
+            }
+            .BurnInOverlay => {
+                burn_in_text = "${q.jobs[idx].shot_id} | ${tc_str} | F${pad_u32(frame, 6u64)} | ${q.jobs[idx].width}x${q.jobs[idx].height}"
+                fh.update_str(burn_in_text)
+            }
+            .VideoEncode => {
+                fh.update_str(node.codec)
+                fh.update_u32_le(node.bitrate_kbps)
+            }
+            _ => {}
+        }
+    }
+
+    let frame_digest = fh.finish_hex()
+
+    // Chain rolling BLAKE3 checkpoint digest (independent of pause/resume boundaries!).
+    let ch = pe_codec.Blake3Hasher.new()
+    ch.update_str(q.jobs[idx].checkpoint.accumulated_digest)
+    ch.update_u32_le(frame)
+    ch.update_str(frame_digest)
+    let next_acc = ch.finish_hex()
+
+    q.step_counter += 1u64
+    q.jobs[idx].frame_digests.push(frame_digest.clone())
+    q.jobs[idx].checkpoint.next_frame = frame + 1u32
+    q.jobs[idx].checkpoint.completed_frames += 1u32
+    q.jobs[idx].checkpoint.completed_subframes += subs.len()
+    q.jobs[idx].checkpoint.accumulated_digest = move next_acc
+    q.jobs[idx].checkpoint.last_pass_id = move last_pass_id
+    q.jobs[idx].checkpoint.saved_at_step = q.step_counter
+
+    let done = q.jobs[idx].checkpoint.next_frame >= q.jobs[idx].end_frame
+    q.jobs[idx].status = if done { .Completed } else { .Rendering }
+
+    MrgFrameExecution {
+        job_id: q.jobs[idx].job_id.clone()
+        frame
+        timecode: tc_str
+        subframes_evaluated: subs.len()
+        passes_executed: move passes_executed
+        aovs_emitted: move aovs_emitted
+        burn_in_text: move burn_in_text
+        frame_digest
+        job_completed: done
+    }
+}
+
+/// Runs up to `max_frames` frames on `job_id`, stopping cleanly if completed.
+@deterministic
+pub fn MrgQueue.run_job_frames(mut q: MrgQueue, job_id: str, max_frames: u32) -> u32 fails { CinemaError } {
+    let ran: u32 = 0u32
+    for _ in 0u32..max_frames {
+        let .Some(idx) = q.find_job_index(job_id) else {
+            fail cin_err("unknown MRG job: ${job_id}")
+        }
+        if q.jobs[idx].status == .Completed { break }
+        let res = q.step_job_frame(job_id)?
+        ran += 1u32
+        if res.job_completed { break }
+    }
+    ran
+}
+
+/// Runs up to `max_frames` frames across the entire queue in priority order.
+@deterministic
+pub fn MrgQueue.run_next_frames(mut q: MrgQueue, max_frames: u32) -> u32 fails { CinemaError } {
+    let ran: u32 = 0u32
+    for _ in 0u32..max_frames {
+        let .Some(idx) = q.next_runnable_index() else { break }
+        let jid = q.jobs[idx].job_id.clone()
+        let _ = q.step_job_frame(jid)?
+        ran += 1u32
+    }
+    ran
+}
+
+pub fn MrgQueue.to_json(q: MrgQueue) -> std.json.Value {
+    let o = JObj.new()
+    o.put("version", ju32(1u32))
+    o.put("stepCounter", ju64(q.step_counter))
+    let js = Vec.with_capacity<std.json.Value>(q.jobs.len())
+    for i in 0u64..q.jobs.len() { js.push(q.jobs[i].to_json()) }
+    o.put("jobs", jlist(move js))
+    o.build()
+}
+
+pub fn MrgQueue.encode_json(q: MrgQueue) -> str {
+    std.json.Value.encode(q.to_json())
+}
+
+pub fn MrgQueue.from_json(v: std.json.Value) -> MrgQueue fails { CinemaError } {
+    let q = MrgQueue.new()
+    q.step_counter = jread_u64(v, "stepCounter", 0u64, "mrg.queue")?
+    if jget(v, "jobs") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            q.jobs.push(MrgJob.from_json(items[i])?)
+        }
+    }
+    q
+}
+
+pub fn MrgQueue.decode_json(text: str) -> MrgQueue fails { CinemaError } {
+    let v = parse_json_str(text)?
+    MrgQueue.from_json(v)?
+}

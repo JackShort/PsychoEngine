@@ -1,0 +1,552 @@
+/// The first half of the tracing shader: the scene, rays and the radiance cache.
+namespace pe_ray_tracing
+
+priv const RT_TRANSLUCENCY_TRACE_BODY_WGSL_PART_0: str = r#"
+// Exact 48-byte `art.RayRow` / `OESceneNode` layout from `TraceMesh` & `trace_walk.wgsl`.
+struct RtSceneRow {
+    lo: vec4f,
+    hi: vec4f,
+    last: vec4f,
+}
+
+// Exact GI-1.0 `RadianceCacheBuf` layout from `radiance_cache.wgsl`.
+const RT_RC_WAYS: u32 = 16u;
+const RT_RC_MAX_LOD: u32 = 10u;
+const RT_RC_FIXED_SCALE: f32 = 1024.0;
+const RT_RC_MAX_RAD: f32 = 64.0;
+const RT_RC_MAX_SAMPLES: u32 = 32768u;
+
+struct RtRcCell {
+    key_lo: atomic<u32>,
+    key_hi: atomic<u32>,
+    accum_r: atomic<u32>,
+    accum_g: atomic<u32>,
+    accum_b: atomic<u32>,
+    accum_n: atomic<u32>,
+    rad_rg: u32,
+    rad_bh: u32,
+    last_frame: atomic<u32>,
+    cell_info: atomic<u32>,
+}
+
+struct RtRcBuf {
+    table_mask: u32,
+    min_cell_bits: u32,
+    lod_scale_bits: u32,
+    ema_alpha_bits: u32,
+    frame: u32,
+    evict_frames: u32,
+    flags: u32,
+    stat_active: atomic<u32>,
+    stat_evicted: atomic<u32>,
+    stat_hits: atomic<u32>,
+    stat_misses: atomic<u32>,
+    stat_inserts: atomic<u32>,
+    cells: array<RtRcCell>,
+}
+
+@group(0) @binding(0) var<storage, read> rt_params: RtTranslucencyParams;
+@group(0) @binding(1) var<uniform> rt_camera: RtTranslucencyCamera;
+@group(0) @binding(2) var<storage, read> rt_surfaces: array<RtTranslucencySurface>;
+@group(0) @binding(3) var<storage, read> rt_nodes: array<RtSceneRow>;
+@group(0) @binding(4) var<storage, read_write> rt_rc: RtRcBuf;
+@group(0) @binding(5) var<storage, read_write> rt_hits: array<RtTranslucencyHit>;
+@group(0) @binding(6) var<storage, read_write> rt_radiance: array<vec4f>;
+@group(0) @binding(7) var<storage, read> rt_hwrt_tlas: array<u32>;
+
+const RT_PARAM_USE_HWRT_TLAS: u32 = 256u;
+const RT_HWRT_TLAS_MAGIC: u32 = 0x53414c54u;
+const RT_HWRT_TBVH_MAGIC: u32 = 0x54425648u;
+
+const RT_RICH_SMOOTH_NORMALS: u32 = 1u;
+const RT_RICH_VERTEX_ALBEDO: u32 = 2u;
+const RT_RICH_MICRO_CARD: u32 = 4u;
+const RT_RICH_EMISSIVE_RGB: u32 = 8u;
+
+struct RtMeshHit {
+    t: f32,
+    n: vec3f,
+    albedo: vec3f,
+    emission: f32,
+    front: bool,
+    emissive_rgb: vec3f,
+}
+
+fn rt_oct_decode(e: vec2f) -> vec3f {
+    var v = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        let sx = select(-1.0, 1.0, v.x >= 0.0);
+        let sy = select(-1.0, 1.0, v.y >= 0.0);
+        v = vec3f((1.0 - abs(v.y)) * sx, (1.0 - abs(v.x)) * sy, v.z);
+    }
+    return rt_safe_norm(v, vec3f(0.0, 1.0, 0.0));
+}
+
+fn rt_unpack_rgb9e5(packed: u32) -> vec3f {
+    let exp_sh = i32(packed >> 27u);
+    let sc = exp2(f32(exp_sh - 24));
+    return vec3f(
+        f32(packed & 511u) * sc,
+        f32((packed >> 9u) & 511u) * sc,
+        f32((packed >> 18u) & 511u) * sc,
+    );
+}
+
+fn rt_unpack_rich_rgb_e(w: u32) -> vec4f {
+    let c = unpack4x8unorm(w);
+    return vec4f(c.xyz * c.xyz, c.w);
+}
+
+fn rt_apply_rich_hit(
+    h_in: RtMeshHit,
+    rich: RtSceneRow,
+    u: f32,
+    v: f32,
+    facing: bool,
+    m0: vec3f,
+    m1: vec3f,
+    m2: vec3f,
+    tint: vec3f,
+) -> RtMeshHit {
+    var h = h_in;
+    let rflags = bitcast<u32>(rich.lo.w) & 0xffffu;
+    let bw = max(0.0, 1.0 - u - v);
+    if ((rflags & RT_RICH_SMOOTH_NORMALS) != 0u) {
+        let n0 = rt_oct_decode(unpack2x16snorm(bitcast<u32>(rich.hi.x)));
+        let n1 = rt_oct_decode(unpack2x16snorm(bitcast<u32>(rich.hi.y)));
+        let n2 = rt_oct_decode(unpack2x16snorm(bitcast<u32>(rich.hi.z)));
+        let ln = n0 * bw + n1 * u + n2 * v;
+        if (dot(ln, ln) > 1e-12) {
+            let wn = m0 * ln.x + m1 * ln.y + m2 * ln.z;
+            let wn2 = dot(wn, wn);
+            if (wn2 > 1e-20) {
+                let sn = wn * inverseSqrt(wn2);
+                h.n = select(-sn, sn, facing);
+            }
+        }
+    }
+    var vert_ew = 1.0;
+    if ((rflags & RT_RICH_VERTEX_ALBEDO) != 0u) {
+        let c0 = rt_unpack_rich_rgb_e(bitcast<u32>(rich.lo.x));
+        let c1 = rt_unpack_rich_rgb_e(bitcast<u32>(rich.lo.y));
+        let c2 = rt_unpack_rich_rgb_e(bitcast<u32>(rich.lo.z));
+        let ci = c0 * bw + c1 * u + c2 * v;
+        h.albedo = ci.xyz * tint;
+        vert_ew = ci.w;
+    }
+    if ((rflags & RT_RICH_MICRO_CARD) != 0u) {
+        let q00 = rt_unpack_rich_rgb_e(bitcast<u32>(rich.last.x));
+        let q10 = rt_unpack_rich_rgb_e(bitcast<u32>(rich.last.y));
+        let q01 = rt_unpack_rich_rgb_e(bitcast<u32>(rich.last.z));
+        let q11 = rt_unpack_rich_rgb_e(bitcast<u32>(rich.last.w));
+        let sc = clamp(u, 0.0, 1.0);
+        let tc = clamp(v, 0.0, 1.0);
+        let card = mix(mix(q00, q10, sc), mix(q01, q11, sc), tc);
+        if ((rflags & RT_RICH_VERTEX_ALBEDO) != 0u) {
+            h.albedo = h.albedo * card.xyz;
+        } else {
+            h.albedo = card.xyz * tint;
+        }
+        vert_ew = vert_ew * card.w;
+    }
+    if ((rflags & RT_RICH_EMISSIVE_RGB) != 0u) {
+        h.emissive_rgb = rt_unpack_rgb9e5(bitcast<u32>(rich.hi.w)) * vert_ew;
+    }
+    return h;
+}
+
+fn rt_inv_ray(d: vec3f) -> vec3f {
+    return vec3f(1.0) / select(vec3f(1e-12), d, abs(d) > vec3f(1e-12));
+}
+
+fn rt_slab(r: RtSceneRow, o: vec3f, inv_d: vec3f) -> vec2f {
+    let a = (r.lo.xyz - o) * inv_d;
+    let b = (r.hi.xyz - o) * inv_d;
+    let lo_v = min(a, b);
+    let hi_v = max(a, b);
+    return vec2f(max(lo_v.x, max(lo_v.y, lo_v.z)), min(hi_v.x, min(hi_v.y, hi_v.z)));
+}
+
+fn rt_hwrt_aabb(bmin: vec3f, bmax: vec3f, o: vec3f, inv_d: vec3f, tmin: f32, tmax: f32) -> f32 {
+    let a = (bmin - o) * inv_d;
+    let b = (bmax - o) * inv_d;
+    let lo_v = min(a, b);
+    let hi_v = max(a, b);
+    let enter = max(tmin, max(lo_v.x, max(lo_v.y, lo_v.z)));
+    let exit_t = min(tmax, min(hi_v.x, min(hi_v.y, hi_v.z)));
+    return select(-1.0, enter, exit_t >= enter);
+}
+
+fn rt_hwrt_tlas_trace(o: vec3f, d: vec3f, tmin: f32, tmax: f32) -> RtMeshHit {
+    var h = RtMeshHit(tmax, vec3f(0.0, 1.0, 0.0), vec3f(0.62, 0.62, 0.62), 0.0, true, vec3f(0.0));
+    let n_words = arrayLength(&rt_hwrt_tlas);
+    if ((n_words < 32u) || (rt_hwrt_tlas[0u] != RT_HWRT_TLAS_MAGIC)) {
+        return h;
+    }
+    let used = rt_hwrt_tlas[3u];
+    if (used == 0u) {
+        return h;
+    }
+    let payload_off = 16u + (used * 16u);
+    if (((payload_off + 16u) > n_words) || (rt_hwrt_tlas[payload_off] != RT_HWRT_TBVH_MAGIC)) {
+        return h;
+    }
+    let wmin = vec3f(bitcast<f32>(rt_hwrt_tlas[8u]), bitcast<f32>(rt_hwrt_tlas[9u]), bitcast<f32>(rt_hwrt_tlas[10u]));
+    let wmax = vec3f(bitcast<f32>(rt_hwrt_tlas[12u]), bitcast<f32>(rt_hwrt_tlas[13u]), bitcast<f32>(rt_hwrt_tlas[14u]));
+    let inv_wd = rt_inv_ray(d);
+    if (rt_hwrt_aabb(wmin, wmax, o, inv_wd, tmin, h.t) < 0.0) {
+        return h;
+    }
+    let inst_accel_off = rt_hwrt_tlas[payload_off + 2u];
+    let max_inst = min(used, 256u);
+    for (var ii = 0u; ii < max_inst; ii = ii + 1u) {
+        let ib = inst_accel_off + (ii * 16u);
+        if ((ib + 16u) > n_words) {
+            break;
+        }
+        let n_off = rt_hwrt_tlas[ib + 12u];
+        let n_cnt = rt_hwrt_tlas[ib + 13u];
+        let t_off = rt_hwrt_tlas[ib + 14u];
+        let t_cnt = rt_hwrt_tlas[ib + 15u];
+        if ((n_cnt == 0u) || (t_cnt == 0u) || ((n_off + (n_cnt * 8u)) > n_words) || ((t_off + (t_cnt * 12u)) > n_words)) {
+            continue;
+        }
+        let r0 = vec4f(bitcast<f32>(rt_hwrt_tlas[ib + 0u]), bitcast<f32>(rt_hwrt_tlas[ib + 1u]), bitcast<f32>(rt_hwrt_tlas[ib + 2u]), bitcast<f32>(rt_hwrt_tlas[ib + 3u]));
+        let r1 = vec4f(bitcast<f32>(rt_hwrt_tlas[ib + 4u]), bitcast<f32>(rt_hwrt_tlas[ib + 5u]), bitcast<f32>(rt_hwrt_tlas[ib + 6u]), bitcast<f32>(rt_hwrt_tlas[ib + 7u]));
+        let r2 = vec4f(bitcast<f32>(rt_hwrt_tlas[ib + 8u]), bitcast<f32>(rt_hwrt_tlas[ib + 9u]), bitcast<f32>(rt_hwrt_tlas[ib + 10u]), bitcast<f32>(rt_hwrt_tlas[ib + 11u]));
+        let lo = vec3f(dot(r0, vec4f(o, 1.0)), dot(r1, vec4f(o, 1.0)), dot(r2, vec4f(o, 1.0)));
+        let ld = vec3f(dot(r0.xyz, d), dot(r1.xyz, d), dot(r2.xyz, d));
+        let linv = rt_inv_ray(ld);
+        var stk: array<u32, 32>;
+        var sp = 0u;
+        stk[0u] = 0u;
+        sp = 1u;
+        for (var step = 0u; step < 256u; step = step + 1u) {
+            if (sp == 0u) { break; }
+            sp = sp - 1u;
+            let ni = stk[sp];
+            if (ni >= n_cnt) { continue; }
+            let nb = n_off + (ni * 8u);
+            let bmin = vec3f(bitcast<f32>(rt_hwrt_tlas[nb + 0u]), bitcast<f32>(rt_hwrt_tlas[nb + 1u]), bitcast<f32>(rt_hwrt_tlas[nb + 2u]));
+            let bmax = vec3f(bitcast<f32>(rt_hwrt_tlas[nb + 4u]), bitcast<f32>(rt_hwrt_tlas[nb + 5u]), bitcast<f32>(rt_hwrt_tlas[nb + 6u]));
+            if (rt_hwrt_aabb(bmin, bmax, lo, linv, tmin, h.t) < 0.0) { continue; }
+            let left_first = rt_hwrt_tlas[nb + 3u];
+            let tri_cnt = rt_hwrt_tlas[nb + 7u];
+            if (tri_cnt > 0u) {
+                let end_t = min(left_first + tri_cnt, t_cnt);
+                for (var ti = left_first; ti < end_t; ti = ti + 1u) {
+                    let tb = t_off + (ti * 12u);
+                    let v0 = vec3f(bitcast<f32>(rt_hwrt_tlas[tb + 0u]), bitcast<f32>(rt_hwrt_tlas[tb + 1u]), bitcast<f32>(rt_hwrt_tlas[tb + 2u]));
+                    let e1 = vec3f(bitcast<f32>(rt_hwrt_tlas[tb + 4u]), bitcast<f32>(rt_hwrt_tlas[tb + 5u]), bitcast<f32>(rt_hwrt_tlas[tb + 6u]));
+                    let e2 = vec3f(bitcast<f32>(rt_hwrt_tlas[tb + 8u]), bitcast<f32>(rt_hwrt_tlas[tb + 9u]), bitcast<f32>(rt_hwrt_tlas[tb + 10u]));
+                    let pv = cross(ld, e2);
+                    let det = dot(e1, pv);
+                    if (abs(det) < 1e-14) { continue; }
+                    let inv_det = 1.0 / det;
+                    let tv = lo - v0;
+                    let u = dot(tv, pv) * inv_det;
+                    if ((u < 0.0) || (u > 1.0)) { continue; }
+                    let qv = cross(tv, e1);
+                    let v = dot(ld, qv) * inv_det;
+                    if ((v < 0.0) || ((u + v) > 1.0)) { continue; }
+                    let ht = dot(e2, qv) * inv_det;
+                    if ((ht <= tmin) || (ht >= h.t)) { continue; }
+                    let local_n = cross(e1, e2);
+                    let world_n = (r0.xyz * local_n.x) + (r1.xyz * local_n.y) + (r2.xyz * local_n.z);
+                    let unit_n = world_n * inverseSqrt(max(dot(world_n, world_n), 1e-30));
+                    h.t = ht;
+                    h.n = select(-unit_n, unit_n, det > 0.0);
+                    h.front = det > 0.0;
+                    h.albedo = vec3f(0.62, 0.62, 0.62);
+                    h.emission = 0.0;
+                    h.emissive_rgb = vec3f(0.0);
+                }
+            } else {
+                let lc = left_first;
+                let rc = left_first + 1u;
+                if ((rc < n_cnt) && (sp < 31u)) { stk[sp] = rc; sp = sp + 1u; }
+                if ((lc < n_cnt) && (sp < 31u)) { stk[sp] = lc; sp = sp + 1u; }
+            }
+        }
+    }
+    return h;
+}
+
+fn rt_mesh_trace(o: vec3f, d: vec3f, tmin: f32, tmax: f32) -> RtMeshHit {
+    var h = RtMeshHit(tmax, vec3f(0.0, 1.0, 0.0), vec3f(0.0), 0.0, true, vec3f(0.0));
+    let tree = rt_params.scene_bvh.y;
+    if (tree == 0u) {
+        if ((rt_params.dims_frame_bounces.w & RT_PARAM_USE_HWRT_TLAS) != 0u) {
+            return rt_hwrt_tlas_trace(o, d, tmin, tmax);
+        }
+        return h;
+    }
+    let total_rows = arrayLength(&rt_nodes);
+    let base = rt_params.scene_bvh.x;
+    let end_row = min(base + tree, total_rows);
+    let visit_lim = max(rt_params.scene_bvh.z, 32u);
+    let inv_d = rt_inv_ray(d);
+    var i = base;
+    var visits = 0u;
+    var best_rich = 0u;
+    var best_u = 0.0;
+    var best_v = 0.0;
+    var best_facing = true;
+    var best_m0 = vec3f(1.0, 0.0, 0.0);
+    var best_m1 = vec3f(0.0, 1.0, 0.0);
+    var best_m2 = vec3f(0.0, 0.0, 1.0);
+    var best_tint = vec3f(1.0);
+
+    loop {
+        if ((i >= end_row) || (visits >= visit_lim)) {
+            break;
+        }
+        visits = visits + 1u;
+        let node = rt_nodes[i];
+        let sl = rt_slab(node, o, inv_d);
+        if ((sl.x > h.t) || (sl.y < max(sl.x, tmin))) {
+            i = u32(node.lo.w);
+            continue;
+        }
+        if (node.hi.w == 0.0) {
+            i = i + 1u;
+            continue;
+        }
+        if ((i + 2u) >= total_rows) {
+            break;
+        }
+        let m = rt_nodes[i + 1u];
+        let info = rt_nodes[i + 2u];
+        let lo = vec3f(dot(m.lo, vec4f(o, 1.0)), dot(m.hi, vec4f(o, 1.0)), dot(m.last, vec4f(o, 1.0)));
+        let ld = vec3f(dot(m.lo.xyz, d), dot(m.hi.xyz, d), dot(m.last.xyz, d));
+        let linv = rt_inv_ray(ld);
+        var j = u32(info.hi.x);
+        let stop = min(u32(info.hi.y), total_rows);
+        loop {
+            if ((j >= stop) || (visits >= visit_lim)) {
+                break;
+            }
+            visits = visits + 1u;
+            let bn = rt_nodes[j];
+            let qs = rt_slab(bn, lo, linv);
+            if ((qs.x > h.t) || (qs.y < max(qs.x, tmin))) {
+                j = u32(bn.lo.w);
+                continue;
+            }
+            let cnt = u32(bn.hi.w);
+            if (cnt == 0u) {
+                j = j + 1u;
+                continue;
+            }
+            let leaf_rich = bitcast<u32>(bn.last.x);
+            for (var k = 1u; k <= cnt; k = k + 1u) {
+                if ((j + k) >= total_rows) {
+                    break;
+                }
+                let tr = rt_nodes[j + k];
+                let e1 = tr.hi.xyz;
+                let e2 = tr.last.xyz;
+                let pv = cross(ld, e2);
+                let det = dot(e1, pv);
+                if (abs(det) < 1e-14) {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let tv = lo - tr.lo.xyz;
+                let u = dot(tv, pv) * inv_det;
+                if ((u < 0.0) || (u > 1.0)) {
+                    continue;
+                }
+                let qv = cross(tv, e1);
+                let v = dot(ld, qv) * inv_det;
+                if ((v < 0.0) || ((u + v) > 1.0)) {
+                    continue;
+                }
+                let ht = dot(e2, qv) * inv_det;
+                if ((ht <= tmin) || (ht >= h.t)) {
+                    continue;
+                }
+                let front_face = (det > 0.0) || (tr.hi.w >= 1.0);
+                let local_n = cross(e1, e2);
+                let world_n = m.lo.xyz * local_n.x + m.hi.xyz * local_n.y + m.last.xyz * local_n.z;
+                let unit_n = world_n * inverseSqrt(max(dot(world_n, world_n), 1e-30));
+                h.t = ht;
+                h.n = select(-unit_n, unit_n, det > 0.0);
+                h.front = front_face;
+                h.albedo = vec3f(fract(tr.lo.w), fract(tr.hi.w), tr.last.w) * info.lo.xyz;
+                h.emission = floor(tr.lo.w) / 16.0 + info.lo.w;
+                h.emissive_rgb = vec3f(0.0);
+                best_rich = select(0u, leaf_rich + k - 1u, leaf_rich != 0u);
+                best_u = u;
+                best_v = v;
+                best_facing = det > 0.0;
+                best_m0 = m.lo.xyz;
+                best_m1 = m.hi.xyz;
+                best_m2 = m.last.xyz;
+                best_tint = info.lo.xyz;
+            }
+            j = u32(bn.lo.w);
+        }
+        i = u32(node.lo.w);
+    }
+    if ((best_rich != 0u) && (best_rich < total_rows)) {
+        h = rt_apply_rich_hit(h, rt_nodes[best_rich], best_u, best_v, best_facing, best_m0, best_m1, best_m2, best_tint);
+    }
+    if ((rt_params.dims_frame_bounces.w & RT_PARAM_USE_HWRT_TLAS) != 0u) {
+        let h_hw = rt_hwrt_tlas_trace(o, d, tmin, h.t);
+        if (h_hw.t < h.t) {
+            h = h_hw;
+        }
+    }
+    return h;
+}
+
+// GI-1.0 World-Space Spatial-Hash Radiance Cache Lookup & Accumulation (bit-exact with radiance_cache.wgsl)
+struct RtRcKey {
+    bucket_hash: u32,
+    key_lo: u32,
+    key_hi: u32,
+    normal_id: u32,
+    lod: u32,
+}
+
+struct RtRcQuery {
+    rgb: vec3f,
+    valid: bool,
+}
+
+fn rt_rc_mix32(v_in: u32) -> u32 {
+    var x = v_in;
+    x = x ^ (x >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return x;
+}
+
+fn rt_rc_quantize_normal(n_in: vec3f) -> u32 {
+    let l2 = dot(n_in, n_in);
+    if (l2 < 1e-12) {
+        return 49u;
+    }
+    let n = n_in * inverseSqrt(l2);
+    if (n.z < -0.96) {
+        return 49u;
+    }
+    let inv_l1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-12);
+    var p = n.xy * inv_l1;
+    if (n.z < 0.0) {
+        let sx = select(-1.0, 1.0, p.x >= 0.0);
+        let sy = select(-1.0, 1.0, p.y >= 0.0);
+        p = vec2f((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sy);
+    }
+    let q = clamp(vec2i(round(p * 3.0)) + vec2i(3, 3), vec2i(0, 0), vec2i(6, 6));
+    return u32((q.y * 7) + q.x);
+}
+
+fn rt_rc_make_key(p: vec3f, n: vec3f, cam: vec3f, min_cell: f32, lod_scale: f32) -> RtRcKey {
+    let dist_cam = length(p - cam);
+    let safe_min = max(min_cell, 1e-4);
+    let raw = max(safe_min, dist_cam * max(lod_scale, 0.0));
+    let lod = min(u32(max(0.0, ceil(log2(max(1.0, raw / safe_min))))), RT_RC_MAX_LOD);
+    let sz = safe_min * exp2(f32(lod));
+    let c = vec3i(floor(p / sz));
+    let nid = rt_rc_quantize_normal(n);
+    let ux = bitcast<u32>(c.x);
+    let uy = bitcast<u32>(c.y);
+    let uz = bitcast<u32>(c.z);
+    let nl = (nid & 63u) | ((lod & 15u) << 6u);
+    let s0 = rt_rc_mix32(ux ^ 0x9e3779b9u);
+    let s1 = rt_rc_mix32(uy ^ 0x85ebca6bu);
+    let s2 = rt_rc_mix32(uz ^ 0xc2b2ae35u);
+    let s3 = rt_rc_mix32(nl ^ 0x27d4eb2fu);
+    let b_hash = rt_rc_mix32(((s0 * 0x9e3779b1u) ^ (s1 * 0x85ebca77u)) ^ ((s2 * 0xc2b2ae3du) ^ s3));
+    let raw_lo = rt_rc_mix32(((ux * 0x27d4eb2du) ^ (uy * 0x165667b1u)) ^ ((uz * 0x9e3779b9u) ^ (s3 * 0x85ebca6bu)));
+    let key_lo = select(raw_lo, 0xa5a55a5au, raw_lo == 0u);
+    let raw_hi = rt_rc_mix32((((uz * 0x85ebca6bu) ^ (ux * 0xc2b2ae35u)) ^ ((uy * 0x27d4eb2fu) ^ (nl * 0x165667b1u))) ^ 0x517cc1b7u);
+    let key_hi = select(raw_hi, 0x5a5aa5a5u, raw_hi == 0u);
+    return RtRcKey(b_hash, key_lo, key_hi, nid, lod);
+}
+
+fn rt_rc_query(p: vec3f, n: vec3f, cam: vec3f) -> RtRcQuery {
+    if (((rt_params.dims_frame_bounces.w & RT_PARAM_USE_RC) == 0u) || ((rt_rc.flags & 1u) == 0u) || (rt_rc.table_mask == 0u)) {
+        return RtRcQuery(vec3f(0.0), false);
+    }
+    let key = rt_rc_make_key(p, n, cam, bitcast<f32>(rt_rc.min_cell_bits), bitcast<f32>(rt_rc.lod_scale_bits));
+    let bucket_base = (key.bucket_hash & rt_rc.table_mask) * RT_RC_WAYS;
+    let total_cells = arrayLength(&rt_rc.cells);
+    let frame_now = max(rt_rc.frame, rt_params.dims_frame_bounces.z + 1u);
+    for (var w = 0u; w < RT_RC_WAYS; w = w + 1u) {
+        let slot = bucket_base + w;
+        if (slot >= total_cells) {
+            break;
+        }
+        if (atomicLoad(&rt_rc.cells[slot].key_lo) == key.key_lo) {
+            if (atomicLoad(&rt_rc.cells[slot].key_hi) == key.key_hi) {
+                atomicMax(&rt_rc.cells[slot].last_frame, frame_now);
+                let rg = unpack2x16float(rt_rc.cells[slot].rad_rg);
+                let bh = unpack2x16float(rt_rc.cells[slot].rad_bh);
+                if (bh.y > 0.0) {
+                    return RtRcQuery(max(vec3f(rg.x, rg.y, bh.x), vec3f(0.0)), true);
+                }
+                let an = atomicLoad(&rt_rc.cells[slot].accum_n);
+                if (an > 0u) {
+                    let inv_an = 1.0 / (f32(an) * RT_RC_FIXED_SCALE);
+                    let fresh = vec3f(
+                        f32(atomicLoad(&rt_rc.cells[slot].accum_r)),
+                        f32(atomicLoad(&rt_rc.cells[slot].accum_g)),
+                        f32(atomicLoad(&rt_rc.cells[slot].accum_b)),
+                    ) * inv_an;
+                    return RtRcQuery(clamp(fresh, vec3f(0.0), vec3f(RT_RC_MAX_RAD)), true);
+                }
+            }
+        }
+    }
+    return RtRcQuery(vec3f(0.0), false);
+}
+
+fn rt_rc_accumulate(p: vec3f, n: vec3f, cam: vec3f, rad: vec3f) {
+    if (((rt_params.dims_frame_bounces.w & RT_PARAM_USE_RC) == 0u) || ((rt_rc.flags & 1u) == 0u) || (rt_rc.table_mask == 0u)) {
+        return;
+    }
+    let sr = select(0.0, clamp(rad.x, 0.0, RT_RC_MAX_RAD), (rad.x >= 0.0) && (rad.x <= 1e6));
+    let sg = select(0.0, clamp(rad.y, 0.0, RT_RC_MAX_RAD), (rad.y >= 0.0) && (rad.y <= 1e6));
+    let sb = select(0.0, clamp(rad.z, 0.0, RT_RC_MAX_RAD), (rad.z >= 0.0) && (rad.z <= 1e6));
+    let key = rt_rc_make_key(p, n, cam, bitcast<f32>(rt_rc.min_cell_bits), bitcast<f32>(rt_rc.lod_scale_bits));
+    let bucket_base = (key.bucket_hash & rt_rc.table_mask) * RT_RC_WAYS;
+    let total_cells = arrayLength(&rt_rc.cells);
+    let frame_now = max(rt_rc.frame, rt_params.dims_frame_bounces.z + 1u);
+    for (var w = 0u; w < RT_RC_WAYS; w = w + 1u) {
+        let slot = bucket_base + w;
+        if (slot >= total_cells) {
+            break;
+        }
+        let lo = atomicLoad(&rt_rc.cells[slot].key_lo);
+        if ((lo == key.key_lo) && (atomicLoad(&rt_rc.cells[slot].key_hi) == key.key_hi)) {
+            if (atomicLoad(&rt_rc.cells[slot].accum_n) < RT_RC_MAX_SAMPLES) {
+                atomicAdd(&rt_rc.cells[slot].accum_r, u32(round(sr * RT_RC_FIXED_SCALE)));
+                atomicAdd(&rt_rc.cells[slot].accum_g, u32(round(sg * RT_RC_FIXED_SCALE)));
+                atomicAdd(&rt_rc.cells[slot].accum_b, u32(round(sb * RT_RC_FIXED_SCALE)));
+                atomicAdd(&rt_rc.cells[slot].accum_n, 1u);
+            }
+            atomicMax(&rt_rc.cells[slot].last_frame, frame_now);
+            return;
+        }
+        if (lo == 0u) {
+            let claim = atomicCompareExchangeWeak(&rt_rc.cells[slot].key_lo, 0u, key.key_lo);
+            if (claim.exchanged) {
+                atomicStore(&rt_rc.cells[slot].key_hi, key.key_hi);
+                atomicStore(&rt_rc.cells[slot].cell_info, (key.lod & 15u) | ((key.normal_id & 63u) << 4u));
+                atomicAdd(&rt_rc.cells[slot].accum_r, u32(round(sr * RT_RC_FIXED_SCALE)));
+                atomicAdd(&rt_rc.cells[slot].accum_g, u32(round(sg * RT_RC_FIXED_SCALE)));
+                atomicAdd(&rt_rc.cells[slot].accum_b, u32(round(sb * RT_RC_FIXED_SCALE)));
+                atomicAdd(&rt_rc.cells[slot].accum_n, 1u);
+                atomicMax(&rt_rc.cells[slot].last_frame, frame_now);
+                return;
+            }
+        }
+    }
+}
+
+"#

@@ -1,0 +1,496 @@
+/// Fills in messages in the ICU format.
+namespace interface
+
+// ============================================================================
+// ICU MessageFormat Evaluator
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum MessageArg {
+    Text(str)
+    Int(i64)
+    Float(f64)
+}
+
+pub fn MessageArg.clone_arg(a: MessageArg) -> MessageArg {
+    match a {
+        .Text(s) => .Text(s.clone())
+        .Int(n) => .Int(n)
+        .Float(v) => .Float(v)
+    }
+}
+
+@deterministic
+pub fn MessageArg.format_str(a: MessageArg) -> str {
+    match a {
+        .Text(s) => s.clone()
+        .Int(n) => fmt_i64(n)
+        .Float(v) => pe_codec.fmt_f64_shortest(v)
+    }
+}
+
+pub struct MessageArgs {
+    pub map: pe_codec.SortedMap<MessageArg>
+}
+
+pub fn MessageArgs.new() -> MessageArgs {
+    MessageArgs { map: pe_codec.SortedMap.new<MessageArg>() }
+}
+
+@deterministic
+pub fn MessageArgs.set_str(mut m: MessageArgs, key: str, val: str) {
+    let _ = m.map.insert(key.clone(), .Text(val.clone()))
+}
+
+@deterministic
+pub fn MessageArgs.set_int(mut m: MessageArgs, key: str, val: i64) {
+    let _ = m.map.insert(key.clone(), .Int(val))
+}
+
+@deterministic
+pub fn MessageArgs.set_float(mut m: MessageArgs, key: str, val: f64) {
+    let _ = m.map.insert(key.clone(), .Float(val))
+}
+
+@deterministic
+pub fn MessageArgs.get_cloned(m: MessageArgs, key: str) -> Option<MessageArg> {
+    match m.map.get_view(key) {
+        .Some(v) => .Some(v.clone_arg())
+        .None => .None
+    }
+}
+
+priv const ICU_MAX_DEPTH: u32 = 32u32
+
+priv fn icu_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
+    let p = pos
+    while p < end && std.text.is_ascii_space(b[p]) { p += 1u64 }
+    p
+}
+
+/// Returns `true` iff the `{ ... }` placeholder starting at `brace_pos` is a `plural` or `selectordinal` block.
+priv fn icu_brace_starts_plural(b: [u8], brace_pos: u64, end: u64) -> bool {
+    let p = brace_pos + 1u64
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    while p < end {
+        let ch = b[p]
+        if ch == 123u8 || ch == 125u8 { break }
+        if ch == 44u8 {
+            if c1 is .None { c1 = .Some(p) }
+            else { c2 = .Some(p); break }
+        }
+        p += 1u64
+    }
+    let .Some(comma1) = c1 else { return false }
+    let kind_end = match c2 {
+        .Some(pos) => pos
+        .None => return false
+    }
+    let ks = icu_skip_ws(b, comma1 + 1u64, kind_end)
+    let ke = kind_end
+    while ke > ks && std.text.is_ascii_space(b[ke - 1u64]) { ke -= 1u64 }
+    let klen = ke - ks
+    (klen == 6u64 && bytes_starts_with_ascii(b, ks, ke, "plural"))
+        || (klen == 13u64 && bytes_starts_with_ascii(b, ks, ke, "selectordinal"))
+}
+
+/// Finds the matching `}` for an opening `{` at `open_pos`, respecting ICU single-quote escaping
+/// where `'#` only enters quote mode inside a `plural`/`selectordinal` context (matching `eval_icu_slice`).
+priv fn icu_find_matching_brace(b: [u8], open_pos: u64, end: u64, in_plural: bool) -> Option<u64> {
+    let depth: u64 = 0u64
+    let plural_mask: u64 = 0u64
+    let p = open_pos
+    let in_quote = false
+    while p < end {
+        let c = b[p]
+        if in_quote {
+            if c == 39u8 { // '\''
+                if p + 1u64 < end && b[p + 1u64] == 39u8 {
+                    p += 2u64
+                    continue
+                }
+                in_quote = false
+            }
+            p += 1u64
+            continue
+        }
+        if c == 39u8 {
+            if p + 1u64 < end && b[p + 1u64] == 39u8 {
+                p += 2u64
+                continue
+            }
+            let cur_in_plural = if depth == 0u64 {
+                in_plural
+            } else {
+                let bit = if depth <= 64u64 { depth - 1u64 } else { 63u64 }
+                ((plural_mask >> bit) & 1u64) != 0u64
+            }
+            if p + 1u64 < end && (b[p + 1u64] == 123u8 || b[p + 1u64] == 125u8 || (b[p + 1u64] == 35u8 && cur_in_plural)) {
+                in_quote = true
+                p += 1u64
+                continue
+            }
+            p += 1u64
+            continue
+        }
+        if c == 123u8 { // '{'
+            let parent_pl = if depth == 0u64 {
+                in_plural
+            } else {
+                let pbit = if depth <= 64u64 { depth - 1u64 } else { 63u64 }
+                ((plural_mask >> pbit) & 1u64) != 0u64
+            }
+            let child_pl = parent_pl || icu_brace_starts_plural(b, p, end)
+            if depth < 64u64 {
+                if child_pl {
+                    plural_mask = plural_mask | (1u64 << depth)
+                } else {
+                    plural_mask = plural_mask & ~(1u64 << depth)
+                }
+            }
+            depth += 1u64
+        } else if c == 125u8 { // '}'
+            if depth == 0u64 { return .None }
+            depth -= 1u64
+            if depth == 0u64 { return .Some(p) }
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv struct IcuBranch {
+    selector: str
+    body_start: u64
+    body_end: u64
+}
+
+priv fn bytes_starts_with_ascii(b: [u8], pos: u64, end: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if pos > end || end - pos < lb.len() { return false }
+    for i in 0u64..lb.len() {
+        if b[pos + i] != lb[i] { return false }
+    }
+    true
+}
+
+/// Parses `{arg, plural|selectordinal|select, [offset:N] sel{body} ...}` and evaluates selected branch.
+@deterministic
+priv fn eval_icu_placeholder(
+    pattern: str,
+    b: [u8],
+    inner_start: u64,
+    inner_end: u64,
+    locale: str,
+    args: MessageArgs,
+    pound_text: Option<str>,
+    depth: u32,
+    mut out: std.bytes.Bytes,
+) fails { UiError } {
+    if depth >= ICU_MAX_DEPTH {
+        fail UiError.LimitExceeded("ICU MessageFormat nesting depth exceeded")
+    }
+    // Split up to first two top-level commas: `name` [, `kind` [, `rest`]]
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    let p = inner_start
+    let brace_d: u64 = 0u64
+    while p < inner_end {
+        let ch = b[p]
+        if ch == 123u8 { brace_d += 1u64 }
+        else if ch == 125u8 && brace_d > 0u64 { brace_d -= 1u64 }
+        else if ch == 44u8 && brace_d == 0u64 {
+            if c1 is .None { c1 = .Some(p) }
+            else if c2 is .None { c2 = .Some(p); break }
+        }
+        p += 1u64
+    }
+
+    // Simple interpolation `{name}`
+    let .Some(comma1) = c1 else {
+        let name = str_trim(pattern[inner_start..inner_end].clone())
+        if name.len() == 0u64 {
+            fail UiError.Invalid("empty ICU placeholder")
+        }
+        match args.get_cloned(name) {
+            .Some(v) => out.push_str(v.format_str())
+            .None => {
+                out.push_byte(123u8)
+                out.push_str(name)
+                out.push_byte(125u8)
+            }
+        }
+        return
+    }
+
+    let arg_name = str_trim(pattern[inner_start..comma1].clone())
+    if arg_name.len() == 0u64 {
+        fail UiError.Invalid("missing argument name in ICU placeholder")
+    }
+    let kind_end = match c2 {
+        .Some(pos) => pos
+        .None => inner_end
+    }
+    let kind = str_trim(pattern[(comma1 + 1u64)..kind_end].clone())
+    let .Some(comma2) = c2 else {
+        // `{name, number}` or unknown simple formatter
+        match args.get_cloned(arg_name) {
+            .Some(v) => out.push_str(v.format_str())
+            .None => {}
+        }
+        return
+    }
+
+    if kind != "plural" && kind != "selectordinal" && kind != "select" {
+        // Simple fallback formatter
+        match args.get_cloned(arg_name) {
+            .Some(v) => out.push_str(v.format_str())
+            .None => {}
+        }
+        return
+    }
+
+    let cursor = icu_skip_ws(b, comma2 + 1u64, inner_end)
+    let offset: i64 = 0i64
+    if (kind == "plural" || kind == "selectordinal")
+        && bytes_starts_with_ascii(b, cursor, inner_end, "offset:")
+    {
+        cursor += 7u64
+        let num_start = cursor
+        while cursor < inner_end && !std.text.is_ascii_space(b[cursor]) && b[cursor] != 123u8 {
+            cursor += 1u64
+        }
+        let off_str = pattern[num_start..cursor].clone()
+        match parse_i64_strict(off_str) {
+            .Some(v) => { offset = v }
+            .None => fail UiError.Invalid("invalid ICU plural offset")
+        }
+        cursor = icu_skip_ws(b, cursor, inner_end)
+    }
+
+    let branch_in_plural = (pound_text is .Some(_)) || kind == "plural" || kind == "selectordinal"
+    let branches = Vec.new<IcuBranch>()
+    while cursor < inner_end {
+        cursor = icu_skip_ws(b, cursor, inner_end)
+        if cursor >= inner_end { break }
+        let sel_start = cursor
+        while cursor < inner_end && !std.text.is_ascii_space(b[cursor]) && b[cursor] != 123u8 {
+            cursor += 1u64
+        }
+        let selector = pattern[sel_start..cursor].clone()
+        if selector.len() == 0u64 {
+            fail UiError.Invalid("expected selector in ICU ${kind}")
+        }
+        cursor = icu_skip_ws(b, cursor, inner_end)
+        if cursor >= inner_end || b[cursor] != 123u8 {
+            fail UiError.Invalid("expected '{' after ICU selector '${selector}'")
+        }
+        let .Some(close_pos) = icu_find_matching_brace(b, cursor, inner_end, branch_in_plural) else {
+            fail UiError.Invalid("unclosed '{' in ICU selector '${selector}'")
+        }
+        branches.push(IcuBranch {
+            selector: move selector
+            body_start: cursor + 1u64
+            body_end: close_pos
+        })
+        cursor = close_pos + 1u64
+    }
+
+    if branches.is_empty() {
+        fail UiError.Invalid("ICU ${kind} has no branches")
+    }
+
+    if kind == "select" {
+        let key = match args.get_cloned(arg_name) {
+            .Some(v) => v.format_str()
+            .None => ""
+        }
+        let chosen: Option<u64> = .None
+        let fallback: Option<u64> = .None
+        for i in 0u64..branches.len() {
+            if branches[i].selector == key {
+                chosen = .Some(i)
+                break
+            }
+            if branches[i].selector == "other" {
+                fallback = .Some(i)
+            }
+        }
+        let idx = match chosen {
+            .Some(i) => i
+            .None => match fallback {
+                .Some(i) => i
+                .None => fail UiError.Invalid("ICU select missing 'other' branch")
+            }
+        }
+        eval_icu_slice(pattern, b, branches[idx].body_start, branches[idx].body_end, locale, args, pound_text, depth + 1u32, mut out)?
+        return
+    }
+
+    // `plural` or `selectordinal`
+    let raw_arg: MessageArg = match args.get_cloned(arg_name) {
+        .Some(v) => v
+        .None => MessageArg.Int(0i64)
+    }
+    let is_int = true
+    let raw_int: i64 = 0i64
+    let raw_f64: f64 = 0.0
+    match raw_arg {
+        .Int(n) => {
+            raw_int = n
+            raw_f64 = n.to_f64()
+        }
+        .Float(fv) => {
+            is_int = false
+            raw_f64 = fv
+            raw_int = fv.to_i64()
+        }
+        .Text(s) => {
+            match parse_i64_strict(s) {
+                .Some(n) => {
+                    raw_int = n
+                    raw_f64 = n.to_f64()
+                }
+                .None => {
+                    is_int = false
+                    match PluralOperands.from_str(s) {
+                        .Some(op) => { raw_f64 = op.n; raw_int = op.i.to_i64() }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Exact match (`=0`, `=1`, `=42`) checks the raw (pre-offset) value first!
+    let exact_key = if is_int {
+        "=${fmt_i64(raw_int)}"
+    } else {
+        "=${pe_codec.fmt_f64_shortest(raw_f64)}"
+    }
+    let eff_int = raw_int - offset
+    let eff_f64 = raw_f64 - offset.to_f64()
+    let eff_str = if is_int { fmt_i64(eff_int) } else { pe_codec.fmt_f64_shortest(eff_f64) }
+
+    let cat = if kind == "selectordinal" {
+        cldr_ordinal(locale, eff_int)
+    } else if is_int {
+        cldr_cardinal(locale, eff_int)
+    } else {
+        cldr_cardinal_f64(locale, eff_f64)
+    }
+    let cat_key = cat.as_str()
+
+    let exact_idx: Option<u64> = .None
+    let cat_idx: Option<u64> = .None
+    let other_idx: Option<u64> = .None
+    for i in 0u64..branches.len() {
+        let sel = branches[i].selector
+        if sel == exact_key { exact_idx = .Some(i) }
+        else if sel == cat_key { cat_idx = .Some(i) }
+        else if sel == "other" { other_idx = .Some(i) }
+    }
+    let picked = match exact_idx {
+        .Some(i) => i
+        .None => match cat_idx {
+            .Some(i) => i
+            .None => match other_idx {
+                .Some(i) => i
+                .None => fail UiError.Invalid("ICU ${kind} missing 'other' branch")
+            }
+        }
+    }
+
+    eval_icu_slice(
+        pattern,
+        b,
+        branches[picked].body_start,
+        branches[picked].body_end,
+        locale,
+        args,
+        .Some(eff_str),
+        depth + 1u32,
+        mut out,
+    )?
+}
+
+@deterministic
+priv fn eval_icu_slice(
+    pattern: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    locale: str,
+    args: MessageArgs,
+    pound_text: Option<str>,
+    depth: u32,
+    mut out: std.bytes.Bytes,
+) fails { UiError } {
+    let p = start
+    let in_quote = false
+    while p < end {
+        let c = b[p]
+        if in_quote {
+            if c == 39u8 {
+                if p + 1u64 < end && b[p + 1u64] == 39u8 {
+                    out.push_byte(39u8)
+                    p += 2u64
+                } else {
+                    in_quote = false
+                    p += 1u64
+                }
+            } else {
+                out.push_byte(c)
+                p += 1u64
+            }
+            continue
+        }
+        if c == 39u8 {
+            if p + 1u64 < end && b[p + 1u64] == 39u8 {
+                out.push_byte(39u8)
+                p += 2u64
+                continue
+            }
+            if p + 1u64 < end && (b[p + 1u64] == 123u8 || b[p + 1u64] == 125u8 || (b[p + 1u64] == 35u8 && pound_text is .Some(_))) {
+                in_quote = true
+                p += 1u64
+                continue
+            }
+            out.push_byte(39u8)
+            p += 1u64
+            continue
+        }
+        if c == 35u8 { // '#'
+            if pound_text is .Some(pt) {
+                out.push_str(pt)
+            } else {
+                out.push_byte(35u8)
+            }
+            p += 1u64
+            continue
+        }
+        if c == 123u8 { // '{'
+            let .Some(close_pos) = icu_find_matching_brace(b, p, end, pound_text is .Some(_)) else {
+                fail UiError.Invalid("unmatched '{' in ICU MessageFormat")
+            }
+            eval_icu_placeholder(pattern, b, p + 1u64, close_pos, locale, args, pound_text, depth, mut out)?
+            p = close_pos + 1u64
+            continue
+        }
+        if c == 125u8 { // '}'
+            fail UiError.Invalid("unmatched '}' in ICU MessageFormat")
+        }
+        out.push_byte(c)
+        p += 1u64
+    }
+}
+
+/// Evaluates an ICU MessageFormat pattern deterministically for `locale` and `args`.
+@deterministic
+pub fn format_icu(pattern: str, locale: str, args: MessageArgs) -> str fails { UiError } {
+    let b: [u8] = pattern
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    eval_icu_slice(pattern, b, 0u64, b.len(), locale, args, .None, 0u32, mut out)?
+    std.text.from_utf8_lossy(out.view_of())
+}

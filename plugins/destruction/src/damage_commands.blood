@@ -1,0 +1,534 @@
+/// The commands that move and damage a structure, and the index of its contacts.
+namespace pe_destruction
+
+// ============================================================================
+// Clearance & Structural Commands (`damage.rs`)
+// ============================================================================
+
+pub fn shifted_clearance<Bodies: AssemblyBodies>(
+    rt: CollectionRuntime,
+    g: Graph,
+    group: PartSet,
+    shift: [f32; 3],
+    physics: Bodies,
+) -> Result<(), u32> {
+    if !g.valid_set(group) || g.free { return .Err(RANGE) }
+    if rt.collection.support is .Some(parent) {
+        let ok = match owner_pose(physics, parent) {
+            .Some(p) => p.enabled
+            .None => false
+        }
+        if !ok { return .Err(MISSING) }
+    }
+    let owners = g.owners_from_names(rt.dispatch.now.view_of())
+    let (p0, q) = collection_transform(rt.collection, physics)
+    let p = p0.add(pe_math.Vec3.from_array(shift))
+    let q_arr = q.to_array()
+    let max_b = std.u64.saturating_add(AssemblyBodies.capacity(physics), 1u64)
+    let limit = if 4096u64 < max_b { 4096u64 } else { max_b }
+    let lim = if limit < 1u64 { 1u64 } else { limit }
+
+    let mems = group.members()
+    for mi in 0u64..mems.len() {
+        let i = mems[mi]
+        let half = if i < rt.collection.radius.len() { rt.collection.radius[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+        if half[0u64] < 0.001f32 || half[1u64] < 0.001f32 || half[2u64] < 0.001f32 {
+            return .Err(RANGE)
+        }
+        let local = if i < rt.collection.local.len() { rt.collection.local[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+        let shrunk = [
+            pe_math.f32_max(half[0u64] - 0.0005f32, 0.001f32),
+            pe_math.f32_max(half[1u64] - 0.0005f32, 0.001f32),
+            pe_math.f32_max(half[2u64] - 0.0005f32, 0.001f32),
+        ]
+        let tr = p.add(q.mul_vec3(pe_math.Vec3.from_array(local))).to_array()
+        let hits = AssemblyBodies.overlaps(physics, shrunk, tr, q_arr, rt.collection.layer, rt.collection.mask, lim)?
+        for hi in 0u64..hits.len() {
+            if hits[hi].penetration <= 0.0001f32 { continue }
+            let own = match g.slot_of(hits[hi].id) {
+                .Some(slot) => {
+                    if g.pool_row(slot) is .None {
+                        true
+                    } else {
+                        let pts = owners.parts_of(slot)
+                        let has_any = false
+                        for pi in 0u64..pts.len() {
+                            if group.has(pts[pi]) { has_any = true; break }
+                        }
+                        has_any
+                    }
+                }
+                .None => false
+            }
+            if !own { return .Err(BLOCKED) }
+        }
+        if hits.len() >= lim && AssemblyBodies.count(physics) > lim { return .Err(BLOCKED) }
+    }
+    .Ok(())
+}
+
+pub fn clearance<Bodies: AssemblyBodies>(rt: CollectionRuntime, g: Graph, group: PartSet, physics: Bodies) -> Result<(), u32> {
+    shifted_clearance(rt, g, group, [0.0f32, 0.0f32, 0.0f32], physics)
+}
+
+pub fn finish_restore<Bodies: AssemblyBodies>(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    group: PartSet,
+    tick: u32,
+    physics: Bodies,
+) -> Result<(), u32> {
+    if clearance(rt, g, group, physics) is .Err(c) { return .Err(c) }
+    for i in 0u64..g.b {
+        if !g.touches(i, group) { continue }
+        rt.links.at[i] = tick
+        rt.links.input[i] = 0.0f32
+        rt.links.weight[i] = 1.0f32
+        rt.links.cause[i] = 0u32
+        rt.links.retained[i] = 0.0f32
+        rt.links.threshold[i] = rt.links.original[i]
+    }
+    timeline_restore(mut rt, g, group, tick)
+    .Ok(())
+}
+
+@deterministic
+pub fn world_center_of_mass(translation: [f32; 3], rotation: [f32; 4], local_com: [f32; 3]) -> [f32; 3] {
+    let p = pe_math.Vec3.from_array(translation)
+    let q = quat_from_arr_safe(rotation)
+    p.add(q.mul_vec3(pe_math.Vec3.from_array(local_com))).to_array()
+}
+
+priv fn field_cmd<Bodies: AssemblyBodies>(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    args: std.json.Value,
+    request_id: u32,
+    tick: u32,
+    physics: Bodies,
+) -> Reply {
+    let pick = match select_bonds(rt, g, args, physics) {
+        .Ok(s) => move s
+        .Err(c) => return Reply.fail(c)
+    }
+    let amount = arg_f32(args, "amount")
+    let mode = arg_u32(args, "mode")
+    let cause = arg_u32(args, "cause")
+    let delay = arg_u32(args, "delay")
+    let dur_raw = arg_u32(args, "duration")
+    let duration = if dur_raw < 1u32 { 1u32 } else { dur_raw }
+    if amount < 0.0f32 || amount > 1.0e5f32 || mode > 4u32 || delay > 36_000u32 || duration > 36_000u32 {
+        return Reply.fail(RANGE)
+    }
+    if duration == 1u32 && delay == 0u32 {
+        return damage_pulse(mut rt, g, pick, amount, mode, cause, tick)
+    }
+    timeline_enqueue(mut rt, request_id, tick, pick, amount, mode, cause, delay, duration)
+}
+
+priv fn reconfigure_cmd<Bodies: AssemblyBodies>(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    tick: u32,
+    method: str,
+    args: std.json.Value,
+    physics: Bodies,
+) -> Reply {
+    let goal = rt.links.goal.clone()
+    let pins = rt.dispatch.goal_pins.clone()
+    let mask = PartSet.sized(g.n)
+    let cause: u32 = 0u32
+    let restore = false
+    let group = match arg_set(args, "group") {
+        .Ok(s) => move s
+        .Err(c) => return Reply.fail(c)
+    }
+    group.fit(g.n)
+
+    if method == "detach" {
+        let bond = arg_u32(args, "bond")
+        if group.is_empty() == (bond == 0u32) || !group.within(g.bits) {
+            return Reply.fail(RANGE)
+        }
+        cause = arg_u32(args, "cause")
+        if bond != 0u32 {
+            let .Some(i) = g.bond_index(bond) else { return Reply.fail(NO_MATCH) }
+            goal.mark(i, true)
+        } else {
+            pins.remove(group)
+            let mems = group.members()
+            for mi in 0u64..mems.len() {
+                let part = mems[mi]
+                let ls = g.links_start(part)
+                let le = g.links_end(part)
+                for li in ls..le {
+                    let lk = g.links[li]
+                    if !group.has(lk[1u64].to_u64()) {
+                        goal.mark(lk[0u64].to_u64(), true)
+                    }
+                }
+            }
+        }
+    } else if method == "anchor" {
+        if !g.valid_set(group) || g.free { return Reply.fail(RANGE) }
+        if arg_bool(args, "release") {
+            pins.remove(group)
+        } else {
+            if !group.within(rt.dispatch.supported) { return Reply.fail(CONFLICT) }
+            pins.add(group)
+        }
+    } else if method == "connect" {
+        let .Some(i) = g.bond_index(arg_u32(args, "bond")) else { return Reply.fail(NO_MATCH) }
+        let ok = match g.edge[i] {
+            .Some(ends) => rt.dispatch.supported.has(ends[0u64].to_u64()) && rt.dispatch.supported.has(ends[1u64].to_u64())
+            .None => false
+        }
+        if !ok { return Reply.fail(CONFLICT) }
+        goal.mark(i, false)
+    } else if method == "restore" {
+        mask = if group.is_empty() { g.bits.clone() } else { group.clone() }
+        if !g.valid_set(mask) || g.free { return Reply.fail(RANGE) }
+        if rt.dispatch.effective != 0u32
+            || !Flags.eq_flags(goal, rt.links.failed)
+            || !PartSet.eq_set(pins, rt.dispatch.pins)
+            || !rt.dispatch.impulse_part.is_empty()
+        {
+            return Reply.fail(BUSY)
+        }
+        let mems = mask.members()
+        for mi in 0u64..mems.len() {
+            let part = mems[mi]
+            let ls = g.links_start(part)
+            let le = g.links_end(part)
+            for li in ls..le {
+                let lk = g.links[li]
+                let other = lk[1u64].to_u64()
+                if !mask.has(other) && !rt.dispatch.supported.has(other) {
+                    return Reply.fail(CONFLICT)
+                }
+                goal.mark(lk[0u64].to_u64(), false)
+            }
+        }
+        pins.remove(mask)
+        let anchors = rt.collection.original.clone()
+        anchors.keep(mask)
+        pins.add(anchors)
+        if clearance(rt, g, mask, physics) is .Err(code) { return Reply.fail(code) }
+        restore = true
+    } else {
+        return Reply.fail(RANGE)
+    }
+
+    let bonds_ch = goal.changed(rt.links.goal)
+    let anchors_ch = pins.changed(rt.dispatch.goal_pins)
+    let count = if restore { mask.count() } else { bonds_ch.count() + anchors_ch.count() }
+    if count == 0u32 { return Reply.fail(NO_MATCH) }
+    let (now_f, _now_p) = rt.initial_state()
+    if g.preflight_transition(now_f, goal, pins, restore) is .Err(code) {
+        return Reply.fail(code)
+    }
+    if restore {
+        let solved = g.solve(goal, pins)
+        let ok = match solved {
+            .Ok(lay) => mask.within(lay.supported)
+            .Err(_) => false
+        }
+        if !ok { return Reply.fail(CONFLICT) }
+        rt.links.goal = move goal
+        rt.dispatch.goal_pins = move pins
+        rt.dispatch.restoring = move mask
+        return Reply.ok(count, tick + 1u32)
+    }
+    let bm = bonds_ch.members()
+    for bi in 0u64..bm.len() {
+        let i = bm[bi]
+        if i >= g.b { break }
+        rt.links.at[i] = tick
+        rt.links.input[i] = 0.0f32
+        rt.links.weight[i] = 1.0f32
+        rt.links.cause[i] = cause
+        if !goal.has(i) {
+            rt.links.retained[i] = 0.0f32
+            rt.links.threshold[i] = rt.links.original[i]
+        }
+    }
+    rt.links.goal = move goal
+    let am = anchors_ch.members()
+    for ai in 0u64..am.len() {
+        let i = am[ai]
+        if i >= g.n { break }
+        rt.dispatch.pin_cause[i] = cause
+    }
+    rt.dispatch.goal_pins = move pins
+    Reply.ok(count, tick + 1u32)
+}
+
+pub fn damage_command<Bodies: AssemblyBodies>(
+    mut rt: CollectionRuntime,
+    method: str,
+    args: std.json.Value,
+    request_id: u32,
+    tick: u32,
+    physics: Bodies,
+) -> Reply {
+    if !rt.dispatch.restoring.is_empty() { return Reply.fail(BUSY) }
+    if method == "cancel" {
+        return timeline_cancel(mut rt, arg_u32(args, "field"), tick)
+    }
+    if method == "impulse" {
+        let group = match arg_set(args, "group") {
+            .Ok(s) => move s
+            .Err(_) => return Reply.fail(RANGE)
+        }
+        let part = group.first() ?? MAX_PARTS
+        if group.count() != 1u32 || part >= rt.collection.count.to_u64() {
+            return Reply.fail(RANGE)
+        }
+        if !rt.dispatch.impulse_part.is_empty() { return Reply.fail(BUSY) }
+        let vec = arg_vec3(args, "vector")
+        if !finite_v3(vec) || std.f32.abs(vec[0u64]) > 1.0e6f32 || std.f32.abs(vec[1u64]) > 1.0e6f32 || std.f32.abs(vec[2u64]) > 1.0e6f32 {
+            return Reply.fail(RANGE)
+        }
+        let future = rt.dispatch.effective == tick
+        let is_sup = if future { rt.dispatch.next_supported.has(part) } else { rt.dispatch.supported.has(part) }
+        if is_sup { return Reply.fail(AUTHORITY) }
+        rt.dispatch.impulse_part.clear()
+        rt.dispatch.impulse_part.mark(part, true)
+        rt.dispatch.impulse_point = arg_vec3(args, "point")
+        rt.dispatch.impulse = vec
+        return Reply.ok(1u32, tick)
+    }
+    let g = rt.graph()
+    let rep = if method == "apply" {
+        field_cmd(mut rt, g.view(), args, request_id, tick, physics)
+    } else {
+        reconfigure_cmd(mut rt, g.view(), tick, method, args, physics)
+    }
+    rep
+}
+
+// ============================================================================
+// Contact Index & Impulse Reduction (`contact.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ContactRef {
+    pub event_idx: u64
+    pub side: u8 // 0 => other is b, 1 => other is a
+}
+
+pub struct ContactIndex {
+    priv slots: std.Map<str, u64>
+    priv rows: Vec<Vec<ContactRef>>
+}
+
+pub fn ContactIndex.new(events: [ContactEvent]) -> ContactIndex {
+    let slots = std.Map.with_capacity<str, u64>(events.len() * 2u64)
+    let rows = Vec.with_capacity<Vec<ContactRef>>(events.len() * 2u64)
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        match slots.lookup(ev.a) {
+            .Some(idx) => rows[idx].push(ContactRef { event_idx: i, side: 0u8 })
+            .None => {
+                let idx = rows.len()
+                let _ = slots.insert(ev.a.clone(), idx)
+                let list = Vec.with_capacity<ContactRef>(4u64)
+                list.push(ContactRef { event_idx: i, side: 0u8 })
+                rows.push(move list)
+            }
+        }
+        if ev.b != ev.a {
+            match slots.lookup(ev.b) {
+                .Some(idx) => rows[idx].push(ContactRef { event_idx: i, side: 1u8 })
+                .None => {
+                    let idx = rows.len()
+                    let _ = slots.insert(ev.b.clone(), idx)
+                    let list = Vec.with_capacity<ContactRef>(4u64)
+                    list.push(ContactRef { event_idx: i, side: 1u8 })
+                    rows.push(move list)
+                }
+            }
+        }
+    }
+    ContactIndex { slots: move slots, rows: move rows }
+}
+
+pub fn ContactIndex.get_view(c: ContactIndex, body: str) -> Option<view Vec<ContactRef>> {
+    let .Some(idx) = c.slots.lookup(body) else { return .None }
+    .Some(c.rows[idx])
+}
+
+@derive(Copy, Eq, Show)
+priv struct BondLoad {
+    pub centre: [f32; 3]
+    pub input: f32
+    pub dose: f32
+}
+
+pub struct ContactImpacts {
+    pub rate: f32
+    pub radius: f32
+    pub floor: f32
+    pub poses: Option<PartPoses>
+    priv loads: Vec<BondLoad>
+    pub count: u32
+}
+
+pub fn ContactImpacts.new(rt: CollectionRuntime, g: Graph, min_impact_floor: f32) -> ContactImpacts {
+    let rate = if g.b > 0u64 && rt.dispatch.restoring.is_empty() { rt.collection.impulse_scale } else { 0.0f32 }
+    let floor = pe_math.f32_max(rt.collection.impact_floor, min_impact_floor)
+    ContactImpacts {
+        rate
+        radius: rt.collection.impact_radius
+        floor
+        poses: .None
+        loads: Vec.new<BondLoad>()
+        count: 0u32
+    }
+}
+
+pub fn ContactImpacts.ensure_poses<Bodies: AssemblyBodies>(
+    mut imp: ContactImpacts,
+    rt: CollectionRuntime,
+    g: Graph,
+    owners: Owners,
+    physics: Bodies,
+) {
+    if imp.poses is .None {
+        imp.poses = .Some(PartPoses.read(rt.collection, rt.dispatch, g, owners, physics))
+    }
+}
+
+pub fn ContactImpacts.member<Bodies: AssemblyBodies>(
+    mut imp: ContactImpacts,
+    rt: CollectionRuntime,
+    g: Graph,
+    owners: Owners,
+    slot: u32,
+    point: [f32; 3],
+    physics: Bodies,
+) -> u64 {
+    let parts = owners.parts_of(slot)
+    if parts.is_empty() { return 0u64 }
+    let best = parts[0u64]
+    if parts.len() == 1u64 { return best }
+    imp.ensure_poses(rt, g, owners, physics)
+    let .Some(pose) = imp.poses else { return best }
+    let p = pose.rotation[best].conjugate().mul_vec3(pe_math.Vec3.from_array(point).sub(pose.origin[best]))
+    let nearest = 3.4028234e38f32
+    for pi in 0u64..parts.len() {
+        let i = parts[pi]
+        let centre = pe_math.Vec3.from_array(if i < rt.collection.local.len() { rt.collection.local[i] } else { [0.0f32, 0.0f32, 0.0f32] })
+        let half = pe_math.Vec3.from_array(if i < rt.collection.radius.len() { rt.collection.radius[i] } else { [0.0f32, 0.0f32, 0.0f32] })
+        let d = p.sub(centre).abs().sub(half).max(pe_math.Vec3.zero())
+        let dist = d.length_squared()
+        if dist < nearest {
+            best = i
+            nearest = dist
+        }
+    }
+    best
+}
+
+pub fn ContactImpacts.add<Bodies: AssemblyBodies>(
+    mut imp: ContactImpacts,
+    rt: CollectionRuntime,
+    g: Graph,
+    owners: Owners,
+    body_a: Option<u32>,
+    body_b: Option<u32>,
+    point: [f32; 3],
+    impulse: f32,
+    physics: Bodies,
+) {
+    if impulse <= imp.floor || imp.radius <= 0.0f32 || imp.rate <= 0.0f32 { return }
+    imp.ensure_poses(rt, g, owners, physics)
+    if imp.loads.is_empty() {
+        let .Some(pose) = imp.poses else { return }
+        let wc = batch_bond_world_centres(pose, g, rt.links.centre.view_of())
+        for k in 0u64..g.b {
+            imp.loads.push(BondLoad { centre: wc[k], input: 0.0f32, dose: 0.0f32 })
+        }
+    }
+    let scale = pe_math.f32_min((impulse - imp.floor) * imp.rate, 100_000.0f32)
+    let p = pe_math.Vec3.from_array(point)
+    let r2 = imp.radius * imp.radius
+    let any = false
+    let bodies: [Option<u32>; 2] = [body_a, body_b]
+    for bi in 0u64..2u64 {
+        let .Some(slot) = bodies[bi] else { continue }
+        let pts = owners.parts_of(slot)
+        for pi in 0u64..pts.len() {
+            let part = pts[pi]
+            let ls = g.links_start(part)
+            let le = g.links_end(part)
+            for li in ls..le {
+                let lk = g.links[li]
+                let k = lk[0u64].to_u64()
+                let other = lk[1u64].to_u64()
+                let other_slot = owners.slot[other]
+                let other_in_bodies = (body_a == .Some(other_slot)) || (body_b == .Some(other_slot))
+                if rt.links.goal.has(k) || (other < part && other_in_bodies) { continue }
+                let d2 = pe_math.Vec3.from_array(imp.loads[k].centre).sub(p).length_squared()
+                if d2 >= r2 { continue }
+                let weight = 1.0f32 - sqrt_f32_safe(d2) / imp.radius
+                if weight > 0.0f32 {
+                    imp.loads[k].input = imp.loads[k].input + scale
+                    imp.loads[k].dose = imp.loads[k].dose + scale * weight
+                    any = true
+                }
+            }
+        }
+    }
+    if any { imp.count += 1u32 }
+}
+
+pub fn ContactImpacts.finish(imp: ContactImpacts, mut rt: CollectionRuntime, g: Graph, tick: u32) {
+    let count: u32 = 0u32
+    if imp.count > 0u32 {
+        let selected = Selection.new(g.b)
+        let inputs = Vec.filled<f32>(g.b, 0.0f32)
+        for k in 0u64..imp.loads.len() {
+            let ld = imp.loads[k]
+            if ld.input > 0.0f32 {
+                selected.mark(k, ld.dose / ld.input)
+                inputs[k] = pe_math.f32_min(ld.input, 100_000.0f32)
+            }
+        }
+        let resp = damage_accumulate(mut rt, g, selected, 0.0f32, .Some(inputs.view_of()), 0u32, EV_HIT, tick)
+        if resp.code == 0u32 {
+            count = resp.count
+        } else if resp.code != NO_MATCH {
+            rt.dispatch.status = resp.code
+        }
+    }
+    rt.dispatch.impact_count = imp.count
+    rt.dispatch.loaded_bonds = count
+}
+
+/// Filter & rank up to `CONTACT_PAGE` contacts on one actor body.
+pub fn choose_contacts(events: [ContactEvent], refs: [ContactRef], ignores: [bool]) -> (u64, u32) {
+    let n = refs.len()
+    if n <= RANK_KEEP {
+        let mask: u64 = 0u64
+        for i in 0u64..n {
+            let ev = events[refs[i].event_idx]
+            if !ignores[i] && !ev.sensor && !(ev.phase is .End) {
+                mask = mask | (1u64 << i)
+            }
+        }
+        return (mask, 0u32)
+    }
+    let rows = Vec.with_capacity<ContactRankRow>(n)
+    for i in 0u64..n {
+        let ev = events[refs[i].event_idx]
+        if !ignores[i] && !ev.sensor && !(ev.phase is .End) {
+            rows.push(ContactRankRow {
+                index: i
+                begin: ev.phase is .Begin
+                impulse: ev.impulse
+            })
+        }
+    }
+    rank_strongest(rows.view_of())
+}

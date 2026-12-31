@@ -1,0 +1,393 @@
+/// The warps and control rigs of the animation state, and the loading of facial components.
+namespace pe_animation
+
+// ============================================================================
+// Live Mounted Wave W14-1 Runtime (Motion Warping, Pose Warping & Control Rig)
+// Strictly 0 bytes, 0 heap allocs & O(1) CPU when dormant (`s.w14 is .None`)!
+// ============================================================================
+
+fn AnimationState.ensure_w14_runtime(mut s: AnimationState) {
+    if s.w14 is .None {
+        s.w14 = .Some(std.Cow.new(W14AnimationRuntime.new()))
+    }
+}
+
+priv fn AnimationState.prune_empty_w14(mut s: AnimationState) {
+    let drop_w14 = match s.w14 {
+        .Some(wc) => wc.view().is_empty()
+        .None => false
+    }
+    if drop_w14 { s.w14 = .None }
+}
+
+/// Strictly O(1) dormancy check for Wave W14-1 Motion Warping / Pose Warping / Control Rig.
+@deterministic
+pub fn AnimationState.has_live_w14_runtime(s: AnimationState) -> bool {
+    match s.w14 {
+        .Some(wc) => !wc.view().is_empty()
+        .None => false
+    }
+}
+
+/// Steps all opted-in W14 actors deterministically. Strictly 0 allocs & O(1) when dormant!
+@deterministic
+pub fn AnimationState.step_w14_runtime_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut s: AnimationState,
+    tick: u32,
+    dt: f32,
+    physics: P,
+    terrain: T,
+    poses: S,
+) {
+    if s.w14 is .None { return }
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().has_enabled_work() {
+            let own = wc.edit()
+            own[0u64].step_chained_api<T, P, S>(tick, dt, s.postures, physics, terrain, poses, mut s.pose_cache)
+        }
+        s.w14 = .Some(move wc)
+    }
+}
+
+@deterministic
+pub fn AnimationState.shift_w14_runtime(mut s: AnimationState, delta: [f32; 3]) {
+    if s.w14 is .None { return }
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if !wc.view().motion_warps.is_empty() {
+            let own = wc.edit()
+            own[0u64].shift_frame(delta)
+        }
+        s.w14 = .Some(move wc)
+    }
+}
+
+/// Mounts or replaces a `MotionWarpTrack` on `actor`.
+pub fn AnimationState.attach_motion_warp(mut s: AnimationState, actor: str, move track: MotionWarpTrack) {
+    s.ensure_w14_runtime()
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        let own = wc.edit()
+        let _ = own[0u64].motion_warps.insert(actor.clone(), move track)
+        s.w14 = .Some(move wc)
+    }
+}
+
+/// Adds or updates a named sync point (`WarpTarget`) on `actor`'s `MotionWarpTrack`.
+pub fn AnimationState.set_motion_warp_target(mut s: AnimationState, actor: str, move target: WarpTarget) -> bool {
+    if s.w14 is .None { return false }
+    let ok = false
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().motion_warps.index_of(actor) is .Some(idx) {
+            let own = wc.edit()
+            own[0u64].motion_warps.with_val_mut_arg(idx, move target, |mut tr: MotionWarpTrack, move tg: WarpTarget| {
+                tr.add_or_update_target(move tg)
+            })
+            ok = true
+        }
+        s.w14 = .Some(move wc)
+    }
+    ok
+}
+
+/// Detaches `actor`'s `MotionWarpTrack` (pruning `s.w14` back to `.None` when empty).
+pub fn AnimationState.detach_motion_warp(mut s: AnimationState, actor: str) -> bool {
+    if s.w14 is .None { return false }
+    let removed = false
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().motion_warps.index_of(actor).is_some() {
+            let own = wc.edit()
+            removed = own[0u64].motion_warps.remove(actor).is_some()
+        }
+        s.w14 = .Some(move wc)
+    }
+    s.prune_empty_w14()
+    removed
+}
+
+/// Reads a view of `actor`'s last `MotionWarpOutput` (if attached).
+@deterministic
+pub fn AnimationState.actor_motion_warp_output(s: AnimationState, actor: str) -> Option<MotionWarpOutput> {
+    let .Some(wc) = s.w14 else { return .None }
+    let rt: view W14AnimationRuntime = wc.view()
+    let .Some(tr) = rt.motion_warps.get_view(actor) else { return .None }
+    .Some(tr.last_output.clone_out())
+}
+
+/// Mounts or replaces a `PoseWarpActorState` (Orientation + Stride + Slope Warping) on `actor`.
+pub fn AnimationState.attach_pose_warp(mut s: AnimationState, actor: str, move pw: PoseWarpActorState) {
+    s.ensure_w14_runtime()
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        let own = wc.edit()
+        let _ = own[0u64].pose_warps.insert(actor.clone(), move pw)
+        s.w14 = .Some(move wc)
+    }
+}
+
+/// Updates live locomotion parameters on `actor`'s `PoseWarpActorState`.
+@deterministic
+pub fn AnimationState.set_pose_warp_inputs(
+    mut s: AnimationState,
+    actor: str,
+    locomotion_angle_rad: f32,
+    actual_speed: f32,
+    authored_clip_speed: f32,
+    stride_dir: [f32; 3],
+) -> bool {
+    if s.w14 is .None { return false }
+    let ok = false
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().pose_warps.index_of(actor) is .Some(idx) {
+            let own = wc.edit()
+            own[0u64].pose_warps.with_val_mut(idx, |mut pw: PoseWarpActorState| {
+                pw.locomotion_angle_rad = locomotion_angle_rad
+                pw.actual_speed = actual_speed
+                pw.authored_clip_speed = authored_clip_speed
+                pw.stride_dir = stride_dir
+            })
+            ok = true
+        }
+        s.w14 = .Some(move wc)
+    }
+    ok
+}
+
+/// Detaches `actor`'s `PoseWarpActorState`.
+pub fn AnimationState.detach_pose_warp(mut s: AnimationState, actor: str) -> bool {
+    if s.w14 is .None { return false }
+    let removed = false
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().pose_warps.index_of(actor).is_some() {
+            let own = wc.edit()
+            removed = own[0u64].pose_warps.remove(actor).is_some()
+        }
+        s.w14 = .Some(move wc)
+    }
+    s.prune_empty_w14()
+    removed
+}
+
+/// Mounts or replaces a declarative `ControlRigGraph` on `actor`.
+pub fn AnimationState.attach_control_rig(
+    mut s: AnimationState,
+    actor: str,
+    move graph: ControlRigGraph,
+    apply_to_pose_cache: bool,
+) {
+    s.ensure_w14_runtime()
+    let st = ActorControlRigState.new(move graph, apply_to_pose_cache)
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        let own = wc.edit()
+        let _ = own[0u64].control_rigs.insert(actor.clone(), move st)
+        s.w14 = .Some(move wc)
+    }
+}
+
+/// Detaches `actor`'s `ControlRigGraph`.
+pub fn AnimationState.detach_control_rig(mut s: AnimationState, actor: str) -> bool {
+    if s.w14 is .None { return false }
+    let removed = false
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().control_rigs.index_of(actor).is_some() {
+            let own = wc.edit()
+            removed = own[0u64].control_rigs.remove(actor).is_some()
+        }
+        s.w14 = .Some(move wc)
+    }
+    s.prune_empty_w14()
+    removed
+}
+
+/// Reads a cloned copy of `actor`'s latest Control Rig solved `RigPose` (if attached).
+@deterministic
+pub fn AnimationState.actor_control_rig_pose(s: AnimationState, actor: str) -> Option<RigPose> {
+    let .Some(wc) = s.w14 else { return .None }
+    let rt: view W14AnimationRuntime = wc.view()
+    let .Some(cr) = rt.control_rigs.get_view(actor) else { return .None }
+    .Some(cr.state.solved_pose.clone_pose())
+}
+
+priv fn has_w14_runtime(s: AnimationState) -> bool {
+    match s.w14 {
+        .Some(wc) => !wc.view().is_empty()
+        .None => false
+    }
+}
+
+priv fn encode_w14_trailer(s: AnimationState, mut w: BinWriter) {
+    let .Some(wc) = s.w14 else { return }
+    let rt: view W14AnimationRuntime = wc.view()
+    if rt.is_empty() { return }
+    let payload = rt.encode_snapshot()
+    w.bytes(payload.view_of())
+    w.u32(payload.len().to_u32())
+    w.u32(W14_FOOTER_MAGIC)
+}
+
+// ============================================================================
+// Authoring Project Validation & Loading for `RigLogic` & `MlDeformer`
+// ============================================================================
+
+priv fn read_ue6_char_ext_anim(e: world.Entity) -> Option<std.json.Value> {
+    if e.custom_json.get_view("Extensions") is .Some(ext_raw) {
+        if (try std.json.Value.parse(ext_raw.to_owned())) is .Ok(ext) {
+            if ext.get_view("character-animation") is .Some(aobj) {
+                return .Some(aobj.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_ue6_char_comp(
+    e: world.Entity,
+    ext_anim: Option<std.json.Value>,
+    pascal: str,
+    camel: str,
+    allow_bare_custom_bool: bool,
+) -> Option<std.json.Value> fails { AnimError } {
+    let full_p = "character-animation.${pascal}"
+    if e.plugin_data.get_view(full_p) is .Some(raw) {
+        let parsed = std.json.Value.parse(raw.to_owned()) catch {
+            std.json.Bad { .. } => fail anim_err("invalid JSON for ${full_p}")
+        }
+        return .Some(move parsed)
+    }
+    let full_c = "character-animation.${camel}"
+    if e.plugin_data.get_view(full_c) is .Some(raw) {
+        let parsed = std.json.Value.parse(raw.to_owned()) catch {
+            std.json.Bad { .. } => fail anim_err("invalid JSON for ${full_c}")
+        }
+        return .Some(move parsed)
+    }
+    if e.plugin_data.get_view(camel) is .Some(raw) {
+        let parsed = std.json.Value.parse(raw.to_owned()) catch {
+            std.json.Bad { .. } => fail anim_err("invalid JSON for ${camel}")
+        }
+        if allow_bare_custom_bool || parsed is .Object { .. } {
+            return .Some(move parsed)
+        }
+    }
+    if e.custom_json.get_view(camel) is .Some(raw) {
+        let parsed = std.json.Value.parse(raw.to_owned()) catch {
+            std.json.Bad { .. } => fail anim_err("invalid JSON for ${camel}")
+        }
+        if allow_bare_custom_bool || parsed is .Object { .. } {
+            return .Some(move parsed)
+        }
+    }
+    if ext_anim is .Some(aobj) {
+        if aobj.get_view(pascal) is .Some(val) { return .Some(val.to_owned()) }
+        if aobj.get_view(camel) is .Some(val) { return .Some(val.to_owned()) }
+    }
+    .None
+}
+
+/// Validates authored `character-animation.RigLogic` and `character-animation.MlDeformer` components.
+pub fn validate_world_ue6_char_project(project: world.Project) -> Vec<world.Issue> {
+    let issues = Vec.new<world.Issue>()
+    for i in 0u64..project.scene.entities.len() {
+        let e: view world.Entity = project.scene.entities[i]
+        if e.plugin_data.is_empty() && e.custom_json.is_empty() { continue }
+        let ext_anim = read_ue6_char_ext_anim(e)
+        let eid = e.id
+        let rl_res = try {
+            if read_ue6_char_comp(e, ext_anim, "RigLogic", "rigLogic", true)? is .Some(v) {
+                let c = RigLogicComponent.from_json_value(v)?
+                let _ = c.build_asset()?
+            }
+        }
+        if rl_res is .Err(AnimError { message }) {
+            issues.push(world.Issue {
+                path: "scene.entities.${eid}.components.PluginData.${PLUGIN_ID}.RigLogic",
+                message,
+            })
+        }
+        let ml_res = try {
+            if read_ue6_char_comp(e, ext_anim, "MlDeformer", "mlDeformer", false)? is .Some(v) {
+                let c = MlDeformerComponent.from_json_value(v)?
+                let _ = c.build_asset()?
+            }
+        }
+        if ml_res is .Err(AnimError { message }) {
+            issues.push(world.Issue {
+                path: "scene.entities.${eid}.components.PluginData.${PLUGIN_ID}.MlDeformer",
+                message,
+            })
+        }
+    }
+    issues
+}
+
+/// Loads authored `character-animation.RigLogic` and `character-animation.MlDeformer` components
+/// into `s.ue6` during `Sim.start` (keeps `s.ue6 == .None` when none are authored!).
+pub fn AnimationState.load_world_ue6_char_components(mut s: AnimationState, project: world.Project) fails { AnimError } {
+    for i in 0u64..project.scene.entities.len() {
+        let e: view world.Entity = project.scene.entities[i]
+        if e.plugin_data.is_empty() && e.custom_json.is_empty() { continue }
+        let ext_anim = read_ue6_char_ext_anim(e)
+        let eid = e.id
+        if read_ue6_char_comp(e, ext_anim, "RigLogic", "rigLogic", true)? is .Some(v) {
+            let c = RigLogicComponent.from_json_value(v)?
+            let asset = c.build_asset()?
+            s.attach_rig_logic(
+                eid,
+                move asset,
+                RigLogicAttachOptions {
+                    head_joint_index: c.head_joint
+                    lod: c.lod
+                    sync_from_facs: c.sync_from_facs
+                    apply_to_bones: c.apply_to_bones
+                },
+                c.wrinkle_material_id,
+            )?
+            if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+                let uc = move uc_in
+                let own = uc.edit()
+                if own[0u64].rig_logic.index_of(eid) is .Some(ridx) {
+                    own[0u64].rig_logic.with_val_mut(ridx, |mut st: ActorRigLogicState| {
+                        st.enabled = c.enabled
+                        let av = st.asset.view()
+                        for ci in 0u64..c.controls.len() {
+                            if c.controls.key_at(ci) is .Some(ck) && c.controls.val_at_view(ci) is .Some(cv) {
+                                let _ = st.evaluator.set_control_by_name(av, ck, cv)
+                            }
+                        }
+                        if st.enabled {
+                            st.evaluator.evaluate(av, st.lod)
+                        }
+                    })
+                }
+                s.ue6 = .Some(move uc)
+            }
+        }
+        if read_ue6_char_comp(e, ext_anim, "MlDeformer", "mlDeformer", false)? is .Some(v) {
+            let c = MlDeformerComponent.from_json_value(v)?
+            let asset = c.build_asset()?
+            s.attach_ml_deformer(eid, move asset, c.strength, c.evaluate_cpu_deltas, c.piece)?
+            if !c.enabled {
+                if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+                    let uc = move uc_in
+                    let own = uc.edit()
+                    if own[0u64].ml_deformers.index_of(eid) is .Some(midx) {
+                        own[0u64].ml_deformers.with_val_mut(midx, |mut st: ActorMlDeformerState| {
+                            st.enabled = false
+                        })
+                    }
+                    s.ue6 = .Some(move uc)
+                }
+            }
+            if !c.bone_rotations.is_empty() {
+                s.set_ml_deformer_bone_rotations(eid, move c.bone_rotations)
+            }
+        }
+    }
+}

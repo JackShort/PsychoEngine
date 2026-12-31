@@ -1,0 +1,511 @@
+/// Helpers for numbers, bytes, strings and identifiers.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Deterministic Float & Integer Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline
+pub fn f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline
+pub fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    f32_min(f32_max(x, lo), hi)
+}
+
+@inline
+pub fn f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline
+pub fn f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline
+pub fn f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    f64_min(f64_max(x, lo), hi)
+}
+
+@inline
+pub fn f32_rem_euclid(a: f32, b: f32) -> f32 {
+    let r = a - std.f32.floor(a / b) * b
+    if r < 0.0f32 { r + std.f32.abs(b) } else if r >= std.f32.abs(b) { 0.0f32 } else { r }
+}
+
+@inline
+pub fn f32_copysign(mag: f32, sign: f32) -> f32 {
+    let mb = std.f32.to_bits(mag) & 0x7fff_ffffu32
+    let sb = std.f32.to_bits(sign) & 0x8000_0000u32
+    std.f32.from_bits(mb | sb)
+}
+
+@inline
+pub fn f32_is_sign_negative(x: f32) -> bool {
+    (std.f32.to_bits(x) & 0x8000_0000u32) != 0u32
+}
+
+@inline
+pub fn u32_min(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+@inline
+pub fn u32_max(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+@inline
+pub fn u64_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+pub fn u64_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@inline
+pub fn i32_min(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+@inline
+pub fn i32_max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+@inline
+pub fn i32_clamp(x: i32, lo: i32, hi: i32) -> i32 { i32_min(i32_max(x, lo), hi) }
+
+@inline
+pub fn i32_saturating_add(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > 2147483647i64 { 2147483647i32 }
+    else if s < -2147483648i64 { -2147483647i32 - 1i32 }
+    else { s.to_i32() }
+}
+
+/// Full Unicode whitespace predicate matching Rust `char::is_whitespace()`.
+pub fn is_unicode_whitespace(cp: u32) -> bool {
+    cp == 0x09u32 || cp == 0x0au32 || cp == 0x0bu32 || cp == 0x0cu32 || cp == 0x0du32
+        || cp == 0x20u32 || cp == 0x85u32 || cp == 0x00a0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32) || cp == 0x2028u32 || cp == 0x2029u32
+        || cp == 0x202fu32 || cp == 0x205fu32 || cp == 0x3000u32
+}
+
+/// Full Unicode uppercase expansion matching Rust `str::to_uppercase()` (including `"ß"` -> `"SS"`,
+/// ligatures `ﬁ`->`FI`, `ﬂ`->`FL`, `ﬀ`->`FF`, `ﬃ`->`FFI`, `ﬄ`->`FFL`, Greek/Armenian/Latin).
+pub fn unicode_to_upper(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let has_special = false
+    let p: u64 = 0u64
+    while p < n {
+        let dc = decode_utf8_at(b, p)
+        if dc.cp == 0x00dfu32 || (dc.cp >= 0xfb00u32 && dc.cp <= 0xfb06u32) || dc.cp == 0x0149u32 || dc.cp == 0x0130u32 {
+            has_special = true
+            break
+        }
+        p = dc.end
+    }
+    if !has_special { return std.text.upper(s) }
+    let out = std.bytes.Bytes.with_capacity(n + 8u64)
+    p = 0u64
+    while p < n {
+        let dc = decode_utf8_at(b, p)
+        if dc.cp == 0x00dfu32 { out.push_str("SS") }
+        else if dc.cp == 0xfb00u32 { out.push_str("FF") }
+        else if dc.cp == 0xfb01u32 { out.push_str("FI") }
+        else if dc.cp == 0xfb02u32 { out.push_str("FL") }
+        else if dc.cp == 0xfb03u32 { out.push_str("FFI") }
+        else if dc.cp == 0xfb04u32 { out.push_str("FFL") }
+        else if dc.cp == 0xfb05u32 || dc.cp == 0xfb06u32 { out.push_str("ST") }
+        else if dc.cp == 0x0149u32 { out.push_str("\u{02bc}N") }
+        else { out.push_str(std.text.upper(s[dc.start..dc.end].clone())) }
+        p = dc.end
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Full Unicode lowercase expansion matching Rust `str::to_lowercase()` (including `"İ"` -> `"i\u{0307}"`).
+pub fn unicode_to_lower(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let has_special = false
+    let p: u64 = 0u64
+    while p < n {
+        let dc = decode_utf8_at(b, p)
+        if dc.cp == 0x0130u32 { has_special = true; break }
+        p = dc.end
+    }
+    if !has_special { return std.text.lower(s) }
+    let out = std.bytes.Bytes.with_capacity(n + 4u64)
+    p = 0u64
+    while p < n {
+        let dc = decode_utf8_at(b, p)
+        if dc.cp == 0x0130u32 { out.push_str("i\u{0307}") }
+        else { out.push_str(std.text.lower(s[dc.start..dc.end].clone())) }
+        p = dc.end
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Splits `s` by Unicode whitespace (matching Rust `str::split_whitespace()`).
+pub fn str_split_unicode_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let b: [u8] = s
+    let n = b.len()
+    let p: u64 = 0u64
+    while p < n {
+        while p < n {
+            let dc = decode_utf8_at(b, p)
+            if !is_unicode_whitespace(dc.cp) { break }
+            p = dc.end
+        }
+        if p >= n { break }
+        let start = p
+        while p < n {
+            let dc = decode_utf8_at(b, p)
+            if is_unicode_whitespace(dc.cp) { break }
+            p = dc.end
+        }
+        out.push(s[start..p].clone())
+    }
+    out
+}
+
+@inline
+pub fn next_power_of_two_u32(v: u32) -> u32 {
+    if v <= 1u32 { return 1u32 }
+    let p: u32 = 1u32
+    while p < v && p < 0x8000_0000u32 {
+        p = p << 1u32
+    }
+    p
+}
+
+@inline
+pub fn next_multiple_of_u32(v: u32, m: u32) -> u32 {
+    if m <= 1u32 { return v }
+    let r = v % m
+    if r == 0u32 { v } else { v + (m - r) }
+}
+
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+pub fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+pub fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+pub fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+pub fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)
+}
+
+pub fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn read_u16_be(bytes: [u8], off: u64) -> u16 {
+    (bytes[off].to_u16() << 8u16) | bytes[off + 1u64].to_u16()
+}
+
+pub fn read_i16_be(bytes: [u8], off: u64) -> i16 {
+    read_u16_be(bytes, off).to_i16()
+}
+
+pub fn read_u32_be(bytes: [u8], off: u64) -> u32 {
+    (bytes[off].to_u32() << 24u32)
+        | (bytes[off + 1u64].to_u32() << 16u32)
+        | (bytes[off + 2u64].to_u32() << 8u32)
+        | bytes[off + 3u64].to_u32()
+}
+
+pub fn push_slice_u8(mut dst: Vec<u8>, src: [u8]) {
+    let n = src.len()
+    for i in 0u64..n {
+        dst.push(src[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String & Identifier Utilities
+// ---------------------------------------------------------------------------
+
+pub fn str_trim(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let lo: u64 = 0u64
+    while lo < n && std.text.is_ascii_space(b[lo]) { lo += 1u64 }
+    let hi: u64 = n
+    while hi > lo && std.text.is_ascii_space(b[hi - 1u64]) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+pub fn str_trim_end(s: str) -> str {
+    let b: [u8] = s
+    let hi = b.len()
+    while hi > 0u64 && std.text.is_ascii_space(b[hi - 1u64]) { hi -= 1u64 }
+    s[0u64..hi].clone()
+}
+
+pub fn str_starts_with(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if pb.len() > sb.len() { return false }
+    for i in 0u64..pb.len() {
+        if sb[i] != pb[i] { return false }
+    }
+    true
+}
+
+pub fn str_ends_with(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = suffix
+    if pb.len() > sb.len() { return false }
+    let off = sb.len() - pb.len()
+    for i in 0u64..pb.len() {
+        if sb[off + i] != pb[i] { return false }
+    }
+    true
+}
+
+pub fn str_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if str_starts_with(s, prefix) {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn str_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if str_ends_with(s, suffix) {
+        .Some(s[0u64..(s.len() - suffix.len())].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn str_contains(s: str, needle: str) -> bool {
+    std.text.find_sub_in(s, 0u64, s.len(), needle) is .Some(_)
+}
+
+pub fn str_find_from(s: str, from: u64, needle: str) -> Option<u64> {
+    if from > s.len() { return .None }
+    std.text.find_sub_in(s, from, s.len(), needle)
+}
+
+pub fn str_find_byte_from(s: str, from: u64, byte: u8) -> Option<u64> {
+    if from > s.len() { return .None }
+    let pos = std.text.find_byte_in(s, from, s.len(), byte)
+    if pos < s.len() { .Some(pos) } else { .None }
+}
+
+pub fn str_rfind_byte(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == byte { return .Some(i) }
+    }
+    .None
+}
+
+pub fn str_split_once_byte(s: str, byte: u8) -> Option<(str, str)> {
+    match str_find_byte_from(s, 0u64, byte) {
+        .Some(pos) => .Some((s[0u64..pos].clone(), s[(pos + 1u64)..s.len()].clone()))
+        .None => .None
+    }
+}
+
+pub fn str_split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    match str_find_from(s, 0u64, sep) {
+        .Some(pos) => .Some((s[0u64..pos].clone(), s[(pos + sep.len())..s.len()].clone()))
+        .None => .None
+    }
+}
+
+pub fn str_split_byte(s: str, byte: u8) -> Vec<str> {
+    let out = Vec.new<str>()
+    let b: [u8] = s
+    let n = b.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if b[i] == byte {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+pub fn str_split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && std.text.is_ascii_space(b[i]) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !std.text.is_ascii_space(b[i]) { i += 1u64 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+pub fn str_trim_quotes(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 34u8 || b[lo] == 39u8) { lo += 1u64 }
+    while hi > lo && (b[hi - 1u64] == 34u8 || b[hi - 1u64] == 39u8) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+pub fn str_replace(s: str, from: str, to: str) -> str {
+    if from.len() == 0u64 { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cur: u64 = 0u64
+    while cur < s.len() {
+        match str_find_from(s, cur, from) {
+            .Some(hit) => {
+                let sb: [u8] = s
+                out.push_bytes(sb[cur..hit])
+                out.push_str(to)
+                cur = hit + from.len()
+            }
+            .None => {
+                let sb: [u8] = s
+                out.push_bytes(sb[cur..s.len()])
+                break
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn str_has_control(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 32u8 || c == 127u8 { return true }
+        // C1 control U+0080..U+009F is 0xC2 0x80..0x9F in UTF-8
+        if c == 0xc2u8 && i + 1u64 < b.len() && b[i + 1u64] >= 0x80u8 && b[i + 1u64] <= 0x9fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a PsychoEngine gameplay/UI identifier (matching `world::valid_id`).
+pub fn valid_id(id: str) -> bool {
+    let b: [u8] = id
+    let n = b.len()
+    if n == 0u64 || n > 128u64 { return false }
+    for i in 0u64..n {
+        let c = b[i]
+        let ok = std.text.is_ascii_alnum(c) || c == 95u8 || c == 45u8 || c == 46u8 || c == 47u8 || c == 58u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn fmt_u64(v: u64) -> str {
+    let s: str = ""
+    s.push_u64(v)
+    s
+}
+
+pub fn fmt_i64(v: i64) -> str {
+    let s: str = ""
+    s.push_i64(v)
+    s
+}
+
+pub fn fmt_u8_hex2(v: u8) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let buf: [u8; 2] = [hex[(v >> 4u8).to_u64()], hex[(v & 0x0fu8).to_u64()]]
+    std.text.from_utf8_lossy(buf)
+}
+
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 20u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        if !std.text.is_ascii_digit(b[i]) { return .None }
+        let d = (b[i] - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+pub fn parse_i64_strict(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len() == 0u64 { return .None }
+    let neg = b[0u64] == 45u8
+    let start: u64 = if neg || b[0u64] == 43u8 { 1u64 } else { 0u64 }
+    if start >= b.len() { return .None }
+    match parse_u64_strict(s[start..b.len()].clone()) {
+        .Some(mag) => {
+            if neg {
+                if mag > 9223372036854775808u64 { .None }
+                else if mag == 9223372036854775808u64 { .Some(-9223372036854775807i64 - 1i64) }
+                else { .Some(-(mag.to_i64())) }
+            } else {
+                if mag > 9223372036854775807u64 { .None } else { .Some(mag.to_i64()) }
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn fields_eq(a: Fields, b: Fields) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ka = a.key_at(i)
+        let kb = b.key_at(i)
+        let va = a.val_at_view(i)
+        let vb = b.val_at_view(i)
+        match (ka, kb, va, vb) {
+            (.Some(k1), .Some(k2), .Some(v1), .Some(v2)) => {
+                if k1 != k2 || v1 != v2 { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+pub fn fields_get_or(m: Fields, key: str, fallback: str) -> str {
+    match m.get_cloned(key) {
+        .Some(v) => v
+        .None => fallback.clone()
+    }
+}

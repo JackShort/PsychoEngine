@@ -1,0 +1,569 @@
+/// The colours, curves, exposure and lens of a camera.
+namespace world
+
+// ---------------------------------------------------------------------------
+// HDR Display Grading Transforms (`crates/world/src/grading.rs`)
+// ---------------------------------------------------------------------------
+
+pub const GRADE_FILM_KNEE: f32 = 0.48f32
+pub const GRADE_NEUTRAL_KNEE: f32 = 0.72f32
+pub const GRADE_MAX_HEADROOM: f32 = 64.0f32
+
+@derive(Copy, Eq, Show)
+pub enum GradeCurve {
+    Film
+    Neutral
+    Linear
+    Aces2
+    Agx
+    AgxPunchy
+}
+
+@deterministic
+pub fn GradeCurve.name(c: GradeCurve) -> str {
+    match c {
+        .Film => "film"
+        .Neutral => "neutral"
+        .Linear => "linear"
+        .Aces2 => "aces2"
+        .Agx => "agx"
+        .AgxPunchy => "agxPunchy"
+    }
+}
+
+@deterministic
+pub fn GradeCurve.code(c: GradeCurve) -> f32 {
+    match c {
+        .Film => 0.0f32
+        .Neutral => 1.0f32
+        .Linear => 2.0f32
+        .Aces2 => 3.0f32
+        .Agx => 4.0f32
+        .AgxPunchy => 5.0f32
+    }
+}
+
+/// Optional physical lens optics & 3D LUT blend weight (all zero by default so existing
+/// scenes stay 100% bit-identical).
+@derive(Copy, Eq, Show)
+pub struct LensOptics {
+    pub chromatic_aberration: f32 = 0.0f32
+    pub lens_distortion: f32 = 0.0f32
+    pub bloom_streak: f32 = 0.0f32
+    pub lut_strength: f32 = 0.0f32
+}
+
+pub fn LensOptics.default() -> LensOptics { LensOptics {} }
+
+@deterministic
+pub fn LensOptics.is_active(o: LensOptics) -> bool {
+    o.chromatic_aberration > 0.0f32 || o.lens_distortion != 0.0f32 || o.bloom_streak > 0.0f32 || o.lut_strength > 0.0f32
+}
+
+@deterministic
+pub fn LensOptics.validate(o: LensOptics) -> Result<(), str> {
+    if !(o.chromatic_aberration >= 0.0f32 && o.chromatic_aberration <= 0.04f32)
+        || !(o.lens_distortion >= -0.4f32 && o.lens_distortion <= 0.4f32)
+        || !(o.bloom_streak >= 0.0f32 && o.bloom_streak <= 1.0f32)
+        || !(o.lut_strength >= 0.0f32 && o.lut_strength <= 1.0f32)
+    {
+        return .Err("lensOptics parameters out of range")
+    }
+    .Ok(())
+}
+
+/// Optional 32^3 3D color grading LUT look parameters (`build_graded_lut_32`).
+@derive(Copy, Eq, Show)
+pub struct ColorLutConfig {
+    pub contrast: f32 = 1.0f32
+    pub warmth: f32 = 0.0f32
+    pub teal_shadows: f32 = 0.0f32
+    pub saturation: f32 = 1.0f32
+}
+
+pub fn ColorLutConfig.default() -> ColorLutConfig { ColorLutConfig {} }
+
+@deterministic
+pub fn ColorLutConfig.is_identity(c: ColorLutConfig) -> bool {
+    c.contrast == 1.0f32 && c.warmth == 0.0f32 && c.teal_shadows == 0.0f32 && c.saturation == 1.0f32
+}
+
+@deterministic
+pub fn ColorLutConfig.validate(c: ColorLutConfig) -> Result<(), str> {
+    if !(c.contrast >= 0.0f32 && c.contrast <= 3.0f32)
+        || !(c.warmth >= -2.0f32 && c.warmth <= 2.0f32)
+        || !(c.teal_shadows >= -2.0f32 && c.teal_shadows <= 2.0f32)
+        || !(c.saturation >= 0.0f32 && c.saturation <= 3.0f32)
+    {
+        return .Err("colorLut parameters out of range")
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+pub struct AutoExposure {
+    pub key: f32
+    pub min_exposure: f32
+    pub max_exposure: f32
+    pub speed: f32
+}
+
+pub fn AutoExposure.default() -> AutoExposure {
+    AutoExposure { key: 0.18f32, min_exposure: 0.25f32, max_exposure: 4.0f32, speed: 2.2f32 }
+}
+
+@deterministic
+pub fn AutoExposure.validate(ae: AutoExposure) -> Result<(), str> {
+    if ae.key < 0.02f32 || ae.key > 1.0f32
+        || ae.min_exposure < 0.01f32 || ae.min_exposure > 16.0f32
+        || ae.max_exposure < 0.01f32 || ae.max_exposure > 64.0f32
+        || ae.min_exposure > ae.max_exposure
+        || ae.speed < 0.05f32 || ae.speed > 30.0f32
+    {
+        return .Err("autoExposure parameters out of range")
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+pub struct MotionBlurConfig {
+    pub shutter_angle: f32
+    pub max_radius_px: f32
+}
+
+pub fn MotionBlurConfig.default() -> MotionBlurConfig {
+    MotionBlurConfig { shutter_angle: 180.0f32, max_radius_px: 24.0f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Grade {
+    pub curve: GradeCurve
+    pub stops: f32
+    pub white_balance: [f32; 3]
+    pub contrast: f32
+    pub saturation: f32
+    pub lift: [f32; 3]
+    pub gain: [f32; 3]
+    pub gamma: f32
+    pub vignette: f32
+    pub bloom: f32
+    pub bloom_threshold: f32
+    pub sharpen: f32
+    pub grain: f32
+    pub auto_exposure: Option<AutoExposure>
+    pub motion_blur: Option<MotionBlurConfig>
+    pub lens_optics: Option<LensOptics> = .None
+    pub color_lut: Option<ColorLutConfig> = .None
+}
+
+/// Match the grading and physical-lens interpolation used by the display sampler.
+priv fn camera_mix(a: f32, b: f32, t: f32) -> f32 {
+    a * (1.0f32 - t) + b * t
+}
+
+priv fn camera_channels(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [camera_mix(a[0], b[0], t), camera_mix(a[1], b[1], t), camera_mix(a[2], b[2], t)]
+}
+
+pub fn Grade.blend(a: Grade, b: Grade, t: f32) -> Grade {
+    if a == b || t <= 0.0f32 { return a }
+    if a.curve != b.curve || t >= 1.0f32 { return b }
+    let exposure = if t < 0.5f32 { a.auto_exposure } else { b.auto_exposure }
+    if a.auto_exposure is .Some(left) && b.auto_exposure is .Some(right) {
+        exposure = .Some(AutoExposure {
+            key: camera_mix(left.key, right.key, t)
+            min_exposure: camera_mix(left.min_exposure, right.min_exposure, t)
+            max_exposure: camera_mix(left.max_exposure, right.max_exposure, t)
+            speed: camera_mix(left.speed, right.speed, t)
+        })
+    }
+    let blur = if t < 0.5f32 { a.motion_blur } else { b.motion_blur }
+    if a.motion_blur is .Some(left) && b.motion_blur is .Some(right) {
+        blur = .Some(MotionBlurConfig {
+            shutter_angle: camera_mix(left.shutter_angle, right.shutter_angle, t)
+            max_radius_px: camera_mix(left.max_radius_px, right.max_radius_px, t)
+        })
+    }
+    let lens_opt: Option<LensOptics> = if a.lens_optics is .Some(_) || b.lens_optics is .Some(_) {
+        let left = a.lens_optics ?? LensOptics.default()
+        let right = b.lens_optics ?? LensOptics.default()
+        .Some(LensOptics {
+            chromatic_aberration: camera_mix(left.chromatic_aberration, right.chromatic_aberration, t)
+            lens_distortion: camera_mix(left.lens_distortion, right.lens_distortion, t)
+            bloom_streak: camera_mix(left.bloom_streak, right.bloom_streak, t)
+            lut_strength: camera_mix(left.lut_strength, right.lut_strength, t)
+        })
+    } else { .None }
+    let lut_opt: Option<ColorLutConfig> = if a.color_lut is .Some(_) || b.color_lut is .Some(_) {
+        let left = a.color_lut ?? ColorLutConfig.default()
+        let right = b.color_lut ?? ColorLutConfig.default()
+        .Some(ColorLutConfig {
+            contrast: camera_mix(left.contrast, right.contrast, t)
+            warmth: camera_mix(left.warmth, right.warmth, t)
+            teal_shadows: camera_mix(left.teal_shadows, right.teal_shadows, t)
+            saturation: camera_mix(left.saturation, right.saturation, t)
+        })
+    } else { .None }
+    Grade {
+        curve: a.curve
+        stops: camera_mix(a.stops, b.stops, t)
+        white_balance: camera_channels(a.white_balance, b.white_balance, t)
+        contrast: camera_mix(a.contrast, b.contrast, t)
+        saturation: camera_mix(a.saturation, b.saturation, t)
+        lift: camera_channels(a.lift, b.lift, t)
+        gain: camera_channels(a.gain, b.gain, t)
+        gamma: camera_mix(a.gamma, b.gamma, t)
+        vignette: camera_mix(a.vignette, b.vignette, t)
+        bloom: camera_mix(a.bloom, b.bloom, t)
+        bloom_threshold: camera_mix(a.bloom_threshold, b.bloom_threshold, t)
+        sharpen: camera_mix(a.sharpen, b.sharpen, t)
+        grain: camera_mix(a.grain, b.grain, t)
+        auto_exposure: exposure
+        motion_blur: blur
+        lens_optics: lens_opt
+        color_lut: lut_opt
+    }
+}
+
+pub fn CameraOptics.blend(a: CameraOptics, b: CameraOptics, t: f32) -> CameraOptics {
+    CameraOptics {
+        focus_meters: a.focus_meters + (b.focus_meters - a.focus_meters) * t
+        aperture: a.aperture + (b.aperture - a.aperture) * t
+        sensor_height_mm: a.sensor_height_mm + (b.sensor_height_mm - a.sensor_height_mm) * t
+        max_radius_px: a.max_radius_px + (b.max_radius_px - a.max_radius_px) * t
+        shutter_angle: a.shutter_angle + (b.shutter_angle - a.shutter_angle) * t
+        blades: if t < 0.5f32 { a.blades } else { b.blades }
+    }
+}
+
+pub fn Grade.default() -> Grade {
+    Grade {
+        curve: .Film
+        stops: 0.0f32
+        white_balance: [1.0f32, 1.0f32, 1.0f32]
+        contrast: 1.0f32
+        saturation: 1.0f32
+        lift: [0.0f32, 0.0f32, 0.0f32]
+        gain: [1.0f32, 1.0f32, 1.0f32]
+        gamma: 1.0f32
+        vignette: 1.0f32
+        bloom: 0.129f32
+        bloom_threshold: 0.884f32
+        sharpen: 0.234f32
+        grain: 1.0f32
+        auto_exposure: .None
+        motion_blur: .None
+        lens_optics: .None
+        color_lut: .None
+    }
+}
+
+pub struct GradeTransform {
+    pub params: [pe_math.Vec4; 5]
+}
+
+@inline
+@deterministic
+pub fn grade_luma(rgb: pe_math.Vec3) -> f32 {
+    rgb.x * 0.2126f32 + rgb.y * 0.7152f32 + rgb.z * 0.0722f32
+}
+
+@inline
+@deterministic
+pub fn grade_srgb_extended(v0: f32) -> f32 {
+    let v = pe_math.f32_max(v0, 0.0f32)
+    if v <= 0.0031308f32 {
+        12.92f32 * v
+    } else {
+        1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+@inline
+@deterministic
+pub fn grade_srgb(v: f32) -> f32 {
+    grade_srgb_extended(pe_math.f32_clamp(v, 0.0f32, 1.0f32))
+}
+
+@inline
+@deterministic
+pub fn grade_film_highlight(raw: f32, headroom: f32) -> f32 {
+    let e = pe_math.f32_max(raw - GRADE_FILM_KNEE, 0.0f32)
+    let t = e / (e + 0.5f32 * headroom)
+    t * t
+}
+
+/// The brightness that the eye aims at, its limits, and how fast it gets there.
+pub fn Grade.adapts(g: Grade) -> pe_math.Vec4 {
+    match g.auto_exposure {
+        .Some(a) => pe_math.Vec4.new(a.key, a.min_exposure, a.max_exposure, a.speed)
+        .None => pe_math.Vec4.new(0.18f32, 1.0f32, 1.0f32, 0.0f32)
+    }
+}
+
+/// The share of a picture's time that the shutter is open, the longest streak in pixels and the
+/// blades of the lens. A grade goes before the lens.
+pub fn Grade.streaks(g: Grade, optics: Option<CameraOptics>) -> pe_math.Vec4 {
+    let (angle, reach, blades) = (0.0f32, 0.0f32, 0u32)
+    if optics is .Some(o) {
+        blades = o.blades
+        if o.shutter_angle > 0.0f32 { angle = o.shutter_angle; reach = 24.0f32 }
+    }
+    if g.motion_blur is .Some(m) { angle = m.shutter_angle; reach = m.max_radius_px }
+    pe_math.Vec4.new(angle / 360.0f32, reach, blades.to_f32(), 0.0f32)
+}
+
+@deterministic
+pub fn Grade.compile(g: Grade) -> GradeTransform {
+    let film = g.curve == .Film
+    let code: f32 = g.curve.code()
+    let mul = std.f32.pow(2.0f32, g.stops) * (if film { 0.87f32 } else { 1.0f32 })
+    let sat = g.saturation * (if film { 1.018f32 } else { 1.0f32 })
+    let ae_flag: f32 = if g.auto_exposure is .Some(_) { 1.0f32 } else { 0.0f32 }
+    // The film curve brings a tint of its own.
+    let tint: [f32; 3] = if film { [1.014f32, 1.006f32, 0.987f32] } else { [1.0f32, 1.0f32, 1.0f32] }
+    let haze: [f32; 3] = if film { [0.002f32, 0.004f32, 0.009f32] } else { [0.0f32, 0.0f32, 0.0f32] }
+    GradeTransform {
+        params: [
+            pe_math.Vec4.new(g.white_balance[0u64] * mul, g.white_balance[1u64] * mul, g.white_balance[2u64] * mul, code),
+            pe_math.Vec4.new(g.gain[0u64] * tint[0u64], g.gain[1u64] * tint[1u64], g.gain[2u64] * tint[2u64], sat),
+            pe_math.Vec4.new(g.lift[0u64] + haze[0u64], g.lift[1u64] + haze[1u64], g.lift[2u64] + haze[2u64], 1.0f32 / pe_math.f32_max(g.gamma, 1e-4f32)),
+            pe_math.Vec4.new(g.vignette, g.sharpen, g.bloom, g.bloom_threshold),
+            pe_math.Vec4.new(g.grain, g.contrast, ae_flag, 0.0f32),
+        ]
+    }
+}
+
+@deterministic
+pub fn GradeTransform.with_headroom(gt0: GradeTransform, headroom: f32) -> GradeTransform {
+    let p4 = gt0.params[4u64]
+    let hr = if headroom > 1.0f32 { pe_math.f32_min(headroom, GRADE_MAX_HEADROOM) } else { 0.0f32 }
+    GradeTransform {
+        params: [
+            gt0.params[0u64],
+            gt0.params[1u64],
+            gt0.params[2u64],
+            gt0.params[3u64],
+            pe_math.Vec4.new(p4.x, p4.y, p4.z, hr),
+        ]
+    }
+}
+
+priv fn grade_aces2_fwd(x: f32) -> f32 {
+    let p = std.f32.pow(pe_math.f32_max(x, 0.0f32), 0.42f32)
+    7.472f32 * p / (6.472f32 + p)
+}
+
+priv fn grade_aces2_inv(y: f32) -> f32 {
+    let yc = pe_math.f32_clamp(y, 0.0f32, 7.472f32 * 0.9999f32)
+    let p = 6.472f32 * yc / pe_math.f32_max(7.472f32 - yc, 1.0e-5f32)
+    std.f32.pow(p, 1.0f32 / 0.42f32)
+}
+
+priv fn grade_aces2(raw: pe_math.Vec3, peak: f32) -> pe_math.Vec3 {
+    let pk = pe_math.f32_max(peak, 1.0f32)
+    let r = pe_math.f32_max(raw.x, 0.0f32)
+    let g = pe_math.f32_max(raw.y, 0.0f32)
+    let b = pe_math.f32_max(raw.z, 0.0f32)
+    let la = grade_aces2_fwd(0.3103371f32 * r + 0.6174493f32 * g + 0.0722136f32 * b)
+    let ma = grade_aces2_fwd(0.1512899f32 * r + 0.7647279f32 * g + 0.0839823f32 * b)
+    let sa = grade_aces2_fwd(0.0257851f32 * r + 0.1362905f32 * g + 0.8379245f32 * b)
+    let ach = 0.6557377f32 * la + 0.3278689f32 * ma + 0.0163934f32 * sa
+    let opp_a = la - 1.0909091f32 * ma + 0.0909091f32 * sa
+    let opp_b = 0.1111111f32 * la + 0.1111111f32 * ma - 0.2222222f32 * sa
+    if ach <= 1.0e-6f32 { return pe_math.Vec3.zero() }
+    let y_scene = grade_aces2_inv(ach)
+    let t1 = 0.04f32
+    let m2 = 0.5f32 * (pk + std.f32.sqrt(pk * (pk + 4.0f32 * t1)))
+    let s2 = 0.18f32 * (std.f32.pow(m2 / 0.213646f32, 1.0f32 / 1.15f32) - 1.0f32)
+    let f_val = m2 * std.f32.pow(y_scene / pe_math.f32_max(y_scene + s2, 1.0e-6f32), 1.15f32)
+    let y_ts = (f_val * f_val) / (f_val + t1)
+    let a_ts = grade_aces2_fwd(y_ts)
+    let j_ratio = a_ts / pe_math.f32_max(ach, 1.0e-6f32)
+    let m_chroma = std.f32.sqrt(opp_a * opp_a + opp_b * opp_b)
+    let hi_t = pe_math.f32_clamp(y_ts / pk, 0.0f32, 1.0f32)
+    let hi_desat = 1.0f32 - 0.85f32 * std.f32.pow(hi_t, 2.4f32)
+    let m_comp = 1.0f32 / (1.0f32 + 0.12f32 * m_chroma * (1.0f32 + 2.0f32 * hi_t))
+    let ab_scale = j_ratio * hi_desat * m_comp
+    let oa = opp_a * ab_scale
+    let ob = opp_b * ab_scale
+    let l_out = grade_aces2_inv(pe_math.f32_max(a_ts + 0.3214540f32 * oa + 0.2052744f32 * ob, 0.0f32))
+    let m_out = grade_aces2_inv(pe_math.f32_max(a_ts - 0.6350677f32 * oa - 0.1860299f32 * ob, 0.0f32))
+    let s_out = grade_aces2_inv(pe_math.f32_max(a_ts - 0.1568068f32 * oa - 4.4903778f32 * ob, 0.0f32))
+    let or_raw = 5.3137690f32 * l_out - 4.2853236f32 * m_out - 0.0284454f32 * s_out
+    let og_raw = -1.0520842f32 * l_out + 2.1798976f32 * m_out - 0.1278134f32 * s_out
+    let ob_raw = 0.0076059f32 * l_out - 0.2226954f32 * m_out + 1.2150895f32 * s_out
+    let mn = pe_math.f32_min(or_raw, pe_math.f32_min(og_raw, ob_raw))
+    let mx = pe_math.f32_max(or_raw, pe_math.f32_max(og_raw, ob_raw))
+    let t_scale = 1.0f32
+    if mn < 0.0f32 && y_ts > 0.0f32 { t_scale = pe_math.f32_min(t_scale, y_ts / pe_math.f32_max(y_ts - mn, 1.0e-6f32)) }
+    if mx > pk && y_ts < pk { t_scale = pe_math.f32_min(t_scale, (pk - y_ts) / pe_math.f32_max(mx - y_ts, 1.0e-6f32)) }
+    pe_math.Vec3.new(
+        pe_math.f32_clamp(y_ts + (or_raw - y_ts) * t_scale, 0.0f32, pk),
+        pe_math.f32_clamp(y_ts + (og_raw - y_ts) * t_scale, 0.0f32, pk),
+        pe_math.f32_clamp(y_ts + (ob_raw - y_ts) * t_scale, 0.0f32, pk),
+    )
+}
+
+priv fn grade_agx(raw: pe_math.Vec3, punchy: bool) -> pe_math.Vec3 {
+    let r = pe_math.f32_max(raw.x, 0.0f32)
+    let g = pe_math.f32_max(raw.y, 0.0f32)
+    let b = pe_math.f32_max(raw.z, 0.0f32)
+    let ir = 0.84247906f32 * r + 0.07843360f32 * g + 0.07922375f32 * b
+    let ig = 0.04232824f32 * r + 0.87846864f32 * g + 0.07916613f32 * b
+    let ib = 0.04237565f32 * r + 0.07843360f32 * g + 0.87914297f32 * b
+    let c1 = |v: f32| -> f32 {
+        let x = pe_math.f32_clamp((std.f32.log2(pe_math.f32_max(v, 1.0e-10f32)) + 12.47393f32) * (1.0f32 / 16.5f32), 0.0f32, 1.0f32)
+        let x2 = x * x
+        let x4 = x2 * x2
+        pe_math.f32_clamp(15.5f32 * x4 * x2 - 40.14f32 * x4 * x + 31.96f32 * x4 - 6.868f32 * x2 * x + 0.4298f32 * x2 + 0.1191f32 * x - 0.00232f32, 0.0f32, 1.0f32)
+    }
+    let (cr, cg, cb) = (c1(ir), c1(ig), c1(ib))
+    if punchy {
+        let (pr, pg, pb) = (std.f32.pow(cr, 1.35f32), std.f32.pow(cg, 1.35f32), std.f32.pow(cb, 1.35f32))
+        let l = 0.2126f32 * pr + 0.7152f32 * pg + 0.0722f32 * pb
+        cr = pe_math.f32_max(0.0f32, l + 1.4f32 * (pr - l))
+        cg = pe_math.f32_max(0.0f32, l + 1.4f32 * (pg - l))
+        cb = pe_math.f32_max(0.0f32, l + 1.4f32 * (pb - l))
+    }
+    let or_ = pe_math.f32_clamp(1.19687901f32 * cr - 0.09802088f32 * cg - 0.09902974f32 * cb, 0.0f32, 1.0f32)
+    let og_ = pe_math.f32_clamp(-0.05289685f32 * cr + 1.15190313f32 * cg - 0.09896118f32 * cb, 0.0f32, 1.0f32)
+    let ob_ = pe_math.f32_clamp(-0.05297164f32 * cr - 0.09804345f32 * cg + 1.15107367f32 * cb, 0.0f32, 1.0f32)
+    pe_math.Vec3.new(std.f32.pow(or_, 2.2f32), std.f32.pow(og_, 2.2f32), std.f32.pow(ob_, 2.2f32))
+}
+
+/// Exact reference HDR display transform matching `crates/world/src/grading.rs::Transform::apply`.
+@deterministic
+pub fn GradeTransform.apply(gt: GradeTransform, hdr: pe_math.Vec3, exposure: f32, r2: f32) -> pe_math.Vec3 {
+    let balance = gt.params[0u64]
+    let gain = gt.params[1u64]
+    let lift = gt.params[2u64]
+    let opt = gt.params[3u64]
+    let fin = gt.params[4u64]
+
+    let vignette = 1.0f32 - opt.x * (0.654f32 * r2 * r2 + 0.11f32 * r2)
+    let ev = exposure * vignette
+    let raw = pe_math.Vec3.new(
+        pe_math.f32_max(hdr.x * ev * balance.x, 0.0f32),
+        pe_math.f32_max(hdr.y * ev * balance.y, 0.0f32),
+        pe_math.f32_max(hdr.z * ev * balance.z, 0.0f32),
+    )
+    let hdr_out = fin.w > 1.0f32
+    let peak_out = if hdr_out { fin.w } else { 1.0f32 }
+
+    let mapped = if balance.w == 0.0f32 {
+        let fx = (raw.x * (2.51f32 * raw.x + 0.03f32)) / (raw.x * (2.43f32 * raw.x + 0.59f32) + 0.14f32)
+        let fy = (raw.y * (2.51f32 * raw.y + 0.03f32)) / (raw.y * (2.43f32 * raw.y + 0.59f32) + 0.14f32)
+        let fz = (raw.z * (2.51f32 * raw.z + 0.03f32)) / (raw.z * (2.43f32 * raw.z + 0.59f32) + 0.14f32)
+        if hdr_out {
+            pe_math.Vec3.new(
+                pe_math.f32_min(fx, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.x, fin.w),
+                pe_math.f32_min(fy, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.y, fin.w),
+                pe_math.f32_min(fz, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.z, fin.w),
+            )
+        } else {
+            pe_math.Vec3.new(
+                pe_math.f32_clamp(fx, 0.0f32, 1.0f32),
+                pe_math.f32_clamp(fy, 0.0f32, 1.0f32),
+                pe_math.f32_clamp(fz, 0.0f32, 1.0f32),
+            )
+        }
+    } else if balance.w == 1.0f32 {
+        let peak = pe_math.f32_max(pe_math.f32_max(raw.x, raw.y), raw.z)
+        if peak > GRADE_NEUTRAL_KNEE {
+            let room = peak_out - GRADE_NEUTRAL_KNEE
+            let cap = peak_out - (room * room) / (peak - (2.0f32 * GRADE_NEUTRAL_KNEE - peak_out))
+            let over = peak - cap
+            let fade = over / (over + 3.0f32)
+            let s = cap / peak
+            pe_math.Vec3.new(
+                raw.x * s + (cap - raw.x * s) * fade,
+                raw.y * s + (cap - raw.y * s) * fade,
+                raw.z * s + (cap - raw.z * s) * fade,
+            )
+        } else {
+            raw
+        }
+    } else if balance.w == 3.0f32 {
+        grade_aces2(raw, peak_out)
+    } else if balance.w == 4.0f32 || balance.w == 5.0f32 {
+        let sdr = grade_agx(raw, balance.w == 5.0f32)
+        if hdr_out {
+            pe_math.Vec3.new(
+                sdr.x + (fin.w - 1.0f32) * grade_film_highlight(raw.x, fin.w),
+                sdr.y + (fin.w - 1.0f32) * grade_film_highlight(raw.y, fin.w),
+                sdr.z + (fin.w - 1.0f32) * grade_film_highlight(raw.z, fin.w),
+            )
+        } else {
+            sdr
+        }
+    } else {
+        raw
+    }
+
+    if fin.y != 1.0f32 {
+        mapped = pe_math.Vec3.new(
+            (mapped.x - 0.18f32) * fin.y + 0.18f32,
+            (mapped.y - 0.18f32) * fin.y + 0.18f32,
+            (mapped.z - 0.18f32) * fin.y + 0.18f32,
+        )
+    }
+    let y_luma = grade_luma(mapped)
+    let dx = pe_math.f32_max((y_luma + (mapped.x - y_luma) * gain.w) * gain.x + lift.x, 0.0f32)
+    let dy = pe_math.f32_max((y_luma + (mapped.y - y_luma) * gain.w) * gain.y + lift.y, 0.0f32)
+    let dz = pe_math.f32_max((y_luma + (mapped.z - y_luma) * gain.w) * gain.z + lift.z, 0.0f32)
+
+    if hdr_out {
+        let cx = pe_math.f32_min(dx, peak_out)
+        let cy = pe_math.f32_min(dy, peak_out)
+        let cz = pe_math.f32_min(dz, peak_out)
+        if lift.w != 1.0f32 {
+            pe_math.Vec3.new(
+                if cx > 1.0f32 { cx } else { std.f32.pow(cx, lift.w) },
+                if cy > 1.0f32 { cy } else { std.f32.pow(cy, lift.w) },
+                if cz > 1.0f32 { cz } else { std.f32.pow(cz, lift.w) },
+            )
+        } else {
+            pe_math.Vec3.new(cx, cy, cz)
+        }
+    } else if lift.w != 1.0f32 {
+        pe_math.Vec3.new(std.f32.pow(dx, lift.w), std.f32.pow(dy, lift.w), std.f32.pow(dz, lift.w))
+    } else {
+        pe_math.Vec3.new(dx, dy, dz)
+    }
+}
+
+/// Thin-lens camera depth-of-field parameters (`grading.rs::Optics`).
+@derive(Copy, Eq, Show)
+pub struct CameraOptics {
+    pub focus_meters: f32
+    pub aperture: f32
+    pub sensor_height_mm: f32
+    pub max_radius_px: f32
+    pub blades: u32
+    pub shutter_angle: f32
+}
+
+/// The focus in metres, the pixels of blur in a picture of `height_px`, their limit and the tangent
+/// of half the angle of view.
+@deterministic
+pub fn CameraOptics.compile(o: CameraOptics, vertical_degrees: f32, height_px: f32) -> Result<pe_math.Vec4, str> {
+    if o.focus_meters < 0.05f32 || o.focus_meters > 10000.0f32
+        || o.aperture < 0.5f32 || o.aperture > 128.0f32
+        || o.sensor_height_mm < 1.0f32 || o.sensor_height_mm > 100.0f32
+        || o.max_radius_px < 0.0f32 || o.max_radius_px > 24.0f32
+        || o.shutter_angle < 0.0f32 || o.shutter_angle > 360.0f32
+        || vertical_degrees < 5.0f32 || vertical_degrees > 155.0f32
+        || (o.blades != 0u32 && (o.blades < 3u32 || o.blades > 16u32))
+    {
+        return .Err("camera optics parameter out of range")
+    }
+    let tan_half = std.f32.tan(vertical_degrees * (pe_math.PI_F32 / 180.0f32) * 0.5f32)
+    let sensor = o.sensor_height_mm * 0.001f32
+    let focal_len = sensor / (2.0f32 * tan_half)
+    if o.focus_meters <= focal_len + 0.001f32 {
+        return .Err("focusMeters must exceed focal length by at least 1 mm")
+    }
+    let coc_scale = height_px * 0.5f32 * focal_len * focal_len / (o.aperture * (o.focus_meters - focal_len) * sensor)
+    .Ok(pe_math.Vec4.new(o.focus_meters, coc_scale, o.max_radius_px, tan_half))
+}

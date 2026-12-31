@@ -1,0 +1,564 @@
+/// The shaders that bake, sample and ask for pages.
+namespace pe_photoreal
+
+// ---------------------------------------------------------------------------
+// 5. Inline WGSL Constants (Zero `shader_files.blood` Conflict!)
+// ---------------------------------------------------------------------------
+
+/// Drop-in WGSL snippet exposing `RvtUniforms`, `RvtSample`, `rvt_sample_o1_grad`,
+/// `rvt_sample_o1_lod`, and `rvt_sample_blend` (seamless terrain-to-prop height/color blending)
+/// ready for live `Painter` hookup!
+priv const WGSL_RVT_SAMPLE_SNIPPET: str = r#"
+struct RvtUniforms {
+    world_bounds: vec4<f32>,
+    virtual_metrics: vec4<f32>,
+    phys_metrics: vec4<f32>,
+    counts_and_mips: vec4<u32>,
+};
+
+struct RvtSample {
+    albedo: vec3<f32>,
+    roughness: f32,
+    normal: vec3<f32>,
+    metallic: f32,
+    wetness: f32,
+    world_height: f32,
+    resident_mip: u32,
+    valid: bool,
+};
+
+const RVT_PTE_VALID_BIT: u32 = 0x01000000u;
+
+fn rvt_world_to_uv(u: RvtUniforms, world_xz: vec2<f32>) -> vec2<f32> {
+    return (world_xz - u.world_bounds.xy) * u.world_bounds.zw;
+}
+
+fn rvt_decode_normal_xy(enc: vec2<f32>) -> vec3<f32> {
+    let nxy = enc * 2.0 - vec2<f32>(1.0, 1.0);
+    let ny = sqrt(max(1.0 - dot(nxy, nxy), 0.0001));
+    return normalize(vec3<f32>(nxy.x, ny, nxy.y));
+}
+
+fn rvt_resolve_phys_uv(
+    u: RvtUniforms,
+    page_table: texture_2d<u32>,
+    v_uv: vec2<f32>,
+    desired_mip: u32,
+) -> vec4<f32> {
+    let max_mip = u.counts_and_mips.y - 1u;
+    let clamped_mip = min(desired_mip, max_mip);
+    let pt_res = u.counts_and_mips.x;
+    let side = max(pt_res >> clamped_mip, 1u);
+    let uv_c = clamp(v_uv, vec2<f32>(0.0), vec2<f32>(0.999999));
+    let page_coord = vec2<i32>(floor(uv_c * f32(side)));
+    let pte = textureLoad(page_table, clamp(page_coord, vec2<i32>(0), vec2<i32>(i32(side) - 1)), i32(clamped_mip)).x;
+    if ((pte & RVT_PTE_VALID_BIT) == 0u) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let phys_x = f32(pte & 0xffu);
+    let phys_y = f32((pte >> 8u) & 0xffu);
+    let res_mip = (pte >> 16u) & 0xffu;
+    let res_side = f32(max(pt_res >> res_mip, 1u));
+    let frac_uv = fract(uv_c * res_side);
+    let page_px = u.phys_metrics.z;
+    let border_px = u.phys_metrics.w;
+    let tile_px = page_px + 2.0 * border_px;
+    let phys_px = vec2<f32>(phys_x, phys_y) * tile_px + vec2<f32>(border_px) + frac_uv * page_px;
+    let phys_uv = phys_px / u.phys_metrics.xy;
+    return vec4<f32>(phys_uv.x, phys_uv.y, f32(res_mip), 1.0);
+}
+
+fn rvt_sample_o1_lod(
+    u: RvtUniforms,
+    page_table: texture_2d<u32>,
+    phys_albedo: texture_2d<f32>,
+    phys_normal: texture_2d<f32>,
+    phys_height: texture_2d<f32>,
+    phys_samp: sampler,
+    world_xz: vec2<f32>,
+    desired_mip: u32,
+) -> RvtSample {
+    let v_uv = rvt_world_to_uv(u, world_xz);
+    let resolved = rvt_resolve_phys_uv(u, page_table, v_uv, desired_mip);
+    if (resolved.w < 0.5) {
+        return RvtSample(vec3<f32>(0.0), 0.8, vec3<f32>(0.0, 1.0, 0.0), 0.0, 0.0, 0.0, 0u, false);
+    }
+    let ar = textureSampleLevel(phys_albedo, phys_samp, resolved.xy, 0.0);
+    let nm = textureSampleLevel(phys_normal, phys_samp, resolved.xy, 0.0);
+    let ht = textureSampleLevel(phys_height, phys_samp, resolved.xy, 0.0).x;
+    return RvtSample(
+        ar.xyz,
+        ar.w,
+        rvt_decode_normal_xy(nm.xy),
+        nm.z,
+        nm.w,
+        ht,
+        u32(resolved.z + 0.5),
+        true,
+    );
+}
+
+fn rvt_sample_o1_grad(
+    u: RvtUniforms,
+    page_table: texture_2d<u32>,
+    phys_albedo: texture_2d<f32>,
+    phys_normal: texture_2d<f32>,
+    phys_height: texture_2d<f32>,
+    phys_samp: sampler,
+    world_xz: vec2<f32>,
+    ddx_world_uv: vec2<f32>,
+    ddy_world_uv: vec2<f32>,
+) -> RvtSample {
+    let texel_grad_x = ddx_world_uv * u.virtual_metrics.z;
+    let texel_grad_y = ddy_world_uv * u.virtual_metrics.z;
+    let rho = max(length(texel_grad_x), length(texel_grad_y));
+    let desired_mip = u32(max(floor(log2(max(rho, 1.0))), 0.0));
+    let v_uv = rvt_world_to_uv(u, world_xz);
+    let resolved = rvt_resolve_phys_uv(u, page_table, v_uv, desired_mip);
+    if (resolved.w < 0.5) {
+        return RvtSample(vec3<f32>(0.0), 0.8, vec3<f32>(0.0, 1.0, 0.0), 0.0, 0.0, 0.0, 0u, false);
+    }
+    let res_mip = u32(resolved.z + 0.5);
+    let res_side = f32(max(u.counts_and_mips.x >> res_mip, 1u));
+    let uv_scale = (res_side * u.phys_metrics.z) / u.phys_metrics.xy;
+    // Clamp footprint to 4 px border padding so hardware aniso never crosses tile edges.
+    let max_grad = vec2<f32>(u.phys_metrics.w) / u.phys_metrics.xy;
+    let gx = clamp(ddx_world_uv * uv_scale, -max_grad, max_grad);
+    let gy = clamp(ddy_world_uv * uv_scale, -max_grad, max_grad);
+    let ar = textureSampleGrad(phys_albedo, phys_samp, resolved.xy, gx, gy);
+    let nm = textureSampleGrad(phys_normal, phys_samp, resolved.xy, gx, gy);
+    let ht = textureSampleGrad(phys_height, phys_samp, resolved.xy, gx, gy).x;
+    return RvtSample(
+        ar.xyz,
+        ar.w,
+        rvt_decode_normal_xy(nm.xy),
+        nm.z,
+        nm.w,
+        ht,
+        res_mip,
+        true,
+    );
+}
+
+// Seamless terrain-to-prop height & material blending ready for Painter hookup.
+// Returns `vec4f(blended_albedo.rgb, terrain_blend_weight)` where weight=1 near ground height.
+fn rvt_sample_blend(
+    rvt: RvtSample,
+    world_y: f32,
+    prop_albedo: vec3<f32>,
+    blend_height_range_m: f32,
+) -> vec4<f32> {
+    if (!rvt.valid || blend_height_range_m <= 0.0001) {
+        return vec4<f32>(prop_albedo, 0.0);
+    }
+    let delta_h = max(world_y - rvt.world_height, 0.0);
+    let t = 1.0 - smoothstep(0.0, blend_height_range_m, delta_h);
+    let blended = mix(prop_albedo, rvt.albedo, t);
+    return vec4<f32>(blended, t);
+}
+"#
+
+/// GPU Screen-Tile Feedback Demand Compute Shader (`cs_rvt_feedback`).
+/// Identifies missing or coarse-fallback virtual pages across the camera view and writes
+/// compact packed virtual page keys to `feedback_out` (`[0] = count`, `[1..N] = keys`).
+priv const WGSL_RVT_FEEDBACK: str = r#"
+struct RvtUniforms {
+    world_bounds: vec4<f32>,
+    virtual_metrics: vec4<f32>,
+    phys_metrics: vec4<f32>,
+    counts_and_mips: vec4<u32>,
+};
+
+struct RvtFeedbackCamera {
+    inv_view_proj: mat4x4<f32>,
+    cam_pos_lod: vec4<f32>,
+    grid_dims: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> rvt_u: RvtUniforms;
+@group(0) @binding(1) var<uniform> cam_u: RvtFeedbackCamera;
+@group(0) @binding(2) var rvt_page_table: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read_write> feedback_out: array<atomic<u32>>;
+
+const RVT_PTE_EXACT_BIT: u32 = 0x02000000u;
+const RVT_KEY_VALID_BIT: u32 = 0x10000000u;
+
+fn pack_vpage_key(vx: u32, vy: u32, mip: u32) -> u32 {
+    return RVT_KEY_VALID_BIT | (vx & 0x3ffu) | ((vy & 0x3ffu) << 10u) | ((mip & 0xffu) << 20u);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_rvt_feedback(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let fb_w = cam_u.grid_dims.x;
+    let fb_h = cam_u.grid_dims.y;
+    if (gid.x >= fb_w || gid.y >= fb_h) {
+        return;
+    }
+    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(f32(fb_w), f32(fb_h));
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let near_h = cam_u.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
+    let far_h = cam_u.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
+    let p_near = near_h.xyz / max(abs(near_h.w), 1e-6) * select(-1.0, 1.0, near_h.w >= 0.0);
+    let p_far = far_h.xyz / max(abs(far_h.w), 1e-6) * select(-1.0, 1.0, far_h.w >= 0.0);
+    let ray_o = cam_u.cam_pos_lod.xyz;
+    let ray_d = normalize(p_far - p_near);
+    // Intersect camera ray with ground reference plane y = 0 (or fallback beneath camera).
+    var hit_xz = ray_o.xz;
+    var hit_dist = max(abs(ray_o.y), 1.0);
+    if (ray_d.y < -0.005) {
+        let t = clamp(-ray_o.y / ray_d.y, 0.5, 4096.0);
+        hit_xz = ray_o.xz + ray_d.xz * t;
+        hit_dist = t;
+    }
+    let v_uv = (hit_xz - rvt_u.world_bounds.xy) * rvt_u.world_bounds.zw;
+    if (v_uv.x < 0.0 || v_uv.x >= 1.0 || v_uv.y < 0.0 || v_uv.y >= 1.0) {
+        return;
+    }
+    // Screen-footprint desired mip from distance and virtual texel density.
+    let world_texel_m = rvt_u.virtual_metrics.x / max(rvt_u.virtual_metrics.z, 1.0);
+    let screen_footprint_m = hit_dist / max(f32(fb_h) * 4.0, 1.0);
+    let raw_mip = log2(max(screen_footprint_m / max(world_texel_m, 1e-4), 1.0)) + cam_u.cam_pos_lod.w;
+    let max_mip = rvt_u.counts_and_mips.y - 1u;
+    let desired_mip = u32(clamp(floor(max(raw_mip, 0.0)), 0.0, f32(max_mip)));
+    let side = max(rvt_u.counts_and_mips.x >> desired_mip, 1u);
+    let vx = min(u32(floor(v_uv.x * f32(side))), side - 1u);
+    let vy = min(u32(floor(v_uv.y * f32(side))), side - 1u);
+    let pte = textureLoad(rvt_page_table, vec2<i32>(i32(vx), i32(vy)), i32(desired_mip)).x;
+    if ((pte & RVT_PTE_EXACT_BIT) == 0u) {
+        let slot = atomicAdd(&feedback_out[0], 1u);
+        if (slot < cam_u.grid_dims.z) {
+            atomicStore(&feedback_out[1u + slot], pack_vpage_key(vx, vy, desired_mip));
+        }
+    }
+}
+"#
+
+/// Single-Pass 3-MRT GPU RVT Page Baker (`vs_rvt_bake` / `fs_rvt_bake`).
+/// Bakes 50+ stacked terrain splat layers + hundreds of OBB Virtual Texture Decals directly into
+/// newly allocated `136 x 136` bordered physical page slots across all 3 atlases in one pass!
+priv const WGSL_RVT_BAKE: str = r#"
+struct RvtUniforms {
+    world_bounds: vec4<f32>,
+    virtual_metrics: vec4<f32>,
+    phys_metrics: vec4<f32>,
+    counts_and_mips: vec4<u32>,
+};
+
+struct RvtBakeJob {
+    phys_vpage: vec4<u32>,
+    mip_counts: vec4<u32>,
+    world_tile: vec4<f32>,
+    layer_mask: vec4<u32>,
+};
+
+struct RvtTerrainLayer {
+    albedo_rough: vec4<f32>,
+    norm_metal_wet_h: vec4<f32>,
+    height_slope_range: vec4<f32>,
+    noise_blend: vec4<f32>,
+};
+
+struct RvtDecalStamp {
+    center_half: vec4<f32>,
+    rot_fade_prio: vec4<f32>,
+    albedo_opacity: vec4<f32>,
+    pbr_height: vec4<f32>,
+    normal_blend: vec4<f32>,
+    stamp_meta: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> rvt_u: RvtUniforms;
+@group(0) @binding(1) var<storage, read> bake_jobs: array<RvtBakeJob>;
+@group(0) @binding(2) var<uniform> terrain_layers: array<RvtTerrainLayer, 64>;
+@group(0) @binding(3) var<storage, read> decals: array<RvtDecalStamp>;
+@group(0) @binding(4) var<storage, read> tile_decal_indices: array<u32>;
+
+struct BakeVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_xz: vec2<f32>,
+    @location(1) @interpolate(flat) job_idx: u32,
+};
+
+struct BakeFsOut {
+    @location(0) albedo_rough: vec4<f32>,
+    @location(1) normal_metal_wet: vec4<f32>,
+    @location(2) world_height: vec4<f32>,
+};
+
+@vertex
+fn vs_rvt_bake(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) inst: u32,
+) -> BakeVsOut {
+    let job = bake_jobs[inst];
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    let q = corners[vid];
+    let page_px = rvt_u.phys_metrics.z;
+    let border_px = rvt_u.phys_metrics.w;
+    let tile_px = page_px + 2.0 * border_px;
+    // Render into compact per-frame scratch tile strip slot `inst` (`[inst * tile_px, 0]`) with
+    // LOAD_CLEAR (zero DRAM load of the full 4K physical atlas on Apple Silicon TBDR!), then
+    // blit each baked 136x136 tile directly into `(phys_x, phys_y)` of the 3 physical atlases!
+    let strip_w = f32(max(job.mip_counts.y, 1u)) * tile_px;
+    let px0 = vec2<f32>(f32(inst) * tile_px, 0.0);
+    let px = px0 + q * tile_px;
+    let strip_uv = px / vec2<f32>(strip_w, tile_px);
+    let ndc = vec2<f32>(strip_uv.x * 2.0 - 1.0, 1.0 - strip_uv.y * 2.0);
+    // Extend world-space sample coordinates across the 4 px border padding so neighboring
+    // virtual pages match seamlessly under hardware bilinear/anisotropic filtering!
+    let border_uv = border_px / page_px;
+    let local_uv = q * (1.0 + 2.0 * border_uv) - vec2<f32>(border_uv);
+    let world_xz = job.world_tile.xy + local_uv * job.world_tile.zw;
+    return BakeVsOut(vec4<f32>(ndc, 0.0, 1.0), world_xz, inst);
+}
+
+fn rvt_hash21(p: vec2<f32>) -> f32 {
+    let ip = vec2<i32>(p);
+    var h = (bitcast<u32>(ip.x) * 374761393u) ^ (bitcast<u32>(ip.y) * 668265263u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return f32((h ^ (h >> 16u)) & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+fn rvt_vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = rvt_hash21(i);
+    let b = rvt_hash21(i + vec2<f32>(1.0, 0.0));
+    let c = rvt_hash21(i + vec2<f32>(0.0, 1.0));
+    let d = rvt_hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn rvt_vnoise_deriv(p: vec2<f32>) -> vec3<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let du = 6.0 * f * (1.0 - f);
+    let a = rvt_hash21(i);
+    let b = rvt_hash21(i + vec2<f32>(1.0, 0.0));
+    let c = rvt_hash21(i + vec2<f32>(0.0, 1.0));
+    let d = rvt_hash21(i + vec2<f32>(1.0, 1.0));
+    let k1 = b - a;
+    let k2 = c - a;
+    let k3 = a - b - c + d;
+    let val = a + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    let dvx = (k1 + k3 * u.y) * du.x;
+    let dvz = (k2 + k3 * u.x) * du.y;
+    return vec3<f32>(val, dvx, dvz);
+}
+
+fn rvt_terrain_height_grad_noise(p: vec2<f32>) -> vec4<f32> {
+    let sx = sin(p.x * 0.015);
+    let cx = cos(p.x * 0.015);
+    let sz = sin(p.y * 0.013);
+    let cz = cos(p.y * 0.013);
+    let h0 = sx * cz * 18.0;
+    let g0x = cx * cz * (18.0 * 0.015);
+    let g0z = -sx * sz * (18.0 * 0.013);
+
+    let n1 = rvt_vnoise_deriv(p * 0.035);
+    let n2 = rvt_vnoise_deriv(p * 0.14 + vec2<f32>(17.3, 9.1));
+    let n3 = rvt_vnoise_deriv(p * 0.55 + vec2<f32>(3.7, 29.4));
+
+    let h = h0 + (n1.x - 0.5) * 12.0 + (n2.x - 0.5) * 3.2 + (n3.x - 0.5) * 0.65;
+    let dhdx = g0x + n1.y * (12.0 * 0.035) + n2.y * (3.2 * 0.14) + n3.y * (0.65 * 0.55);
+    let dhdz = g0z + n1.z * (12.0 * 0.035) + n2.z * (3.2 * 0.14) + n3.z * (0.65 * 0.55);
+    // Pack reuseable multi-octave detail noise in `.w` to avoid redundant noise fetches in splat loop!
+    return vec4<f32>(h, dhdx, dhdz, n2.x * 0.65 + n3.x * 0.35);
+}
+
+@fragment
+fn fs_rvt_bake(in: BakeVsOut) -> BakeFsOut {
+    let job = bake_jobs[in.job_idx];
+    let p = in.world_xz;
+    let hg = rvt_terrain_height_grad_noise(p);
+    var height = hg.x;
+    var normal = normalize(vec3<f32>(-hg.y, 1.0, -hg.z));
+    let slope = clamp(1.0 - normal.y, 0.0, 1.0);
+
+    // 1. Evaluate 50+ stacked terrain splat layers via per-tile 64-bit active layer bitmask
+    //    (iterates ONLY overlapping elevation bands via `countTrailingZeros`, constant-cache broadcast!)
+    var albedo_acc = vec3<f32>(0.0);
+    var rough_acc = 0.0;
+    var metal_acc = 0.0;
+    var wet_acc = 0.0;
+    var h_off_acc = 0.0;
+    var n_pert_acc = vec2<f32>(0.0);
+    var w_sum = 0.0;
+
+    let n_shared = hg.w;
+    let micro = 0.90 + 0.20 * n_shared;
+    for (var word_i = 0u; word_i < 2u; word_i = word_i + 1u) {
+        var bits = select(job.layer_mask.x, job.layer_mask.y, word_i == 1u);
+        let base_li = word_i * 32u;
+        while (bits != 0u) {
+            let bit = countTrailingZeros(bits);
+            bits = bits & (bits - 1u);
+            let li = base_li + bit;
+            let lay = terrain_layers[li];
+            let hsr = lay.height_slope_range;
+            if (slope < hsr.z || slope > hsr.w || height < hsr.x || height > hsr.y) {
+                continue;
+            }
+            let h_mid = (hsr.x + hsr.y) * 0.5;
+            let inv_h_half = 2.0 / max(hsr.y - hsr.x, 1.0);
+            let ht = clamp(1.0 - abs(height - h_mid) * inv_h_half, 0.0, 1.0);
+            let s_mid = (hsr.z + hsr.w) * 0.5;
+            let inv_s_half = 2.0 / max(hsr.w - hsr.z, 0.1);
+            let st = clamp(1.0 - abs(slope - s_mid) * inv_s_half, 0.0, 1.0);
+            let nb = lay.noise_blend;
+            let hs = ht * ht * (3.0 - 2.0 * ht) * st * max(nb.z, 0.0);
+            if (hs <= 1e-4) {
+                continue;
+            }
+            let ar = lay.albedo_rough;
+            let nmwh = lay.norm_metal_wet_h;
+            let phase = fract(n_shared * (1.25 + nb.x * 3.0) + nb.w * 0.1731);
+            let n_val = 1.0 - abs(phase * 2.0 - 1.0);
+            let w = hs * (0.4 + 0.6 * n_val);
+            albedo_acc += ar.xyz * micro * w;
+            rough_acc += ar.w * w;
+            metal_acc += nmwh.y * w;
+            wet_acc += nmwh.z * w;
+            h_off_acc += nmwh.w * w;
+            n_pert_acc += vec2<f32>(n_val - 0.5, micro - 1.0) * nmwh.x * w;
+            w_sum += w;
+        }
+    }
+
+    var albedo = vec3<f32>(0.24, 0.30, 0.18);
+    var roughness = 0.78;
+    var metallic = 0.0;
+    var wetness = 0.0;
+    if (w_sum > 1e-4) {
+        let inv_w = 1.0 / w_sum;
+        albedo = albedo_acc * inv_w;
+        roughness = rough_acc * inv_w;
+        metallic = metal_acc * inv_w;
+        wetness = wet_acc * inv_w;
+        height += h_off_acc * inv_w;
+        normal = normalize(vec3<f32>(normal.x + n_pert_acc.x * inv_w, normal.y, normal.z + n_pert_acc.y * inv_w));
+    }
+
+    // 2. Composite tile-culled, priority-ordered Virtual Texture Decals (OBB rect / ellipse / road strip)
+    let dec_start = job.mip_counts.z;
+    let dec_count = job.mip_counts.w;
+    for (var k = 0u; k < dec_count; k = k + 1u) {
+        let di = tile_decal_indices[dec_start + k];
+        let dec = decals[di];
+        let rel = p - dec.center_half.xy;
+        let c = dec.rot_fade_prio.x;
+        let s = dec.rot_fade_prio.y;
+        let lx = rel.x * c + rel.y * s;
+        let lz = -rel.x * s + rel.y * c;
+        let uv_l = vec2<f32>(lx / dec.center_half.z, lz / dec.center_half.w);
+        if (abs(uv_l.x) > 1.0 || abs(uv_l.y) > 1.0) {
+            continue;
+        }
+        let fade = clamp(dec.rot_fade_prio.z, 0.01, 0.99);
+        var mask = 1.0;
+        let shape = dec.stamp_meta.x;
+        if (shape == 1u) {
+            let r = length(uv_l);
+            if (r >= 1.0) { continue; }
+            mask = 1.0 - smoothstep(1.0 - fade, 1.0, r);
+        } else if (shape == 2u) {
+            let edge_x = 1.0 - smoothstep(1.0 - fade, 1.0, abs(uv_l.x));
+            let edge_z = 1.0 - smoothstep(1.0 - fade * 0.25, 1.0, abs(uv_l.y));
+            mask = edge_x * edge_z;
+        } else {
+            let mx = 1.0 - smoothstep(1.0 - fade, 1.0, abs(uv_l.x));
+            let mz = 1.0 - smoothstep(1.0 - fade, 1.0, abs(uv_l.y));
+            mask = mx * mz;
+        }
+        let alpha = clamp(mask * dec.albedo_opacity.w, 0.0, 1.0);
+        if (alpha <= 1e-4) {
+            continue;
+        }
+        let flags = dec.stamp_meta.y;
+        if ((flags & 1u) != 0u) {
+            albedo = mix(albedo, dec.albedo_opacity.xyz, alpha);
+            roughness = mix(roughness, dec.pbr_height.x, alpha);
+            metallic = mix(metallic, dec.pbr_height.y, alpha);
+        }
+        if ((flags & 2u) != 0u && dec.normal_blend.z > 1e-4) {
+            let d_nx = dec.normal_blend.x * c - dec.normal_blend.y * s;
+            let d_nz = dec.normal_blend.x * s + dec.normal_blend.y * c;
+            let dn = normalize(vec3<f32>(d_nx, 1.0, d_nz));
+            normal = normalize(mix(normal, dn, alpha * clamp(dec.normal_blend.z, 0.0, 1.0)));
+        }
+        if ((flags & 4u) != 0u) {
+            height += dec.pbr_height.w * alpha;
+        }
+        if ((flags & 8u) != 0u) {
+            wetness = mix(wetness, dec.pbr_height.z, alpha);
+        }
+    }
+
+    let enc_n = clamp(normal.xz * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    return BakeFsOut(
+        vec4<f32>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(roughness, 0.04, 1.0)),
+        vec4<f32>(enc_n.x, enc_n.y, clamp(metallic, 0.0, 1.0), clamp(wetness, 0.0, 1.0)),
+        vec4<f32>(height, 0.0, 0.0, 1.0),
+    );
+}
+"#
+
+priv const WGSL_RVT_PROBE_TAIL: str = r#"
+struct RvtProbePoint {
+    world_pos_mip: vec4<f32>,
+    prop_blend: vec4<f32>,
+};
+
+struct RvtProbeResult {
+    albedo_rough: vec4<f32>,
+    normal_metal: vec4<f32>,
+    height_wet_blend: vec4<f32>,
+    blended_rgb_mip: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> rvt_u: RvtUniforms;
+@group(0) @binding(1) var rvt_page_table: texture_2d<u32>;
+@group(0) @binding(2) var rvt_phys_albedo: texture_2d<f32>;
+@group(0) @binding(3) var rvt_phys_normal: texture_2d<f32>;
+@group(0) @binding(4) var rvt_phys_height: texture_2d<f32>;
+@group(0) @binding(5) var rvt_sampler: sampler;
+@group(0) @binding(6) var<storage, read> probes_in: array<RvtProbePoint>;
+@group(0) @binding(7) var<storage, read_write> probes_out: array<RvtProbeResult>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_rvt_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = arrayLength(&probes_in);
+    if (idx >= total || idx >= arrayLength(&probes_out)) {
+        return;
+    }
+    let pt = probes_in[idx];
+    let mip = u32(max(pt.world_pos_mip.w, 0.0));
+    let s = rvt_sample_o1_lod(
+        rvt_u,
+        rvt_page_table,
+        rvt_phys_albedo,
+        rvt_phys_normal,
+        rvt_phys_height,
+        rvt_sampler,
+        pt.world_pos_mip.xz,
+        mip,
+    );
+    let blend = rvt_sample_blend(s, pt.world_pos_mip.y, pt.prop_blend.xyz, pt.prop_blend.w);
+    probes_out[idx] = RvtProbeResult(
+        vec4<f32>(s.albedo, s.roughness),
+        vec4<f32>(s.normal, s.metallic),
+        vec4<f32>(s.world_height, s.wetness, blend.w, select(0.0, 1.0, s.valid)),
+        vec4<f32>(blend.xyz, f32(s.resident_mip)),
+    );
+}
+"#

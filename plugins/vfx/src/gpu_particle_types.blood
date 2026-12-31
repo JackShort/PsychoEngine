@@ -1,0 +1,262 @@
+/// Constants and structures of the particles that live on the card.
+namespace pe_vfx
+
+pub const NIAGARA_WG_SIZE: u32                 = 256u32
+pub const NIAGARA_SORT_BLOCK: u32              = 512u32
+pub const NIAGARA_MAX_CAPACITY: u32            = 2_097_152u32 // 128 MiB / 64 B WebGPU guaranteed storage limit
+pub const NIAGARA_DEFAULT_CAPACITY: u32        = 65_536u32
+pub const NIAGARA_1M_CAPACITY: u32             = 1_048_576u32
+pub const NIAGARA_AUTO_CAPACITY_THRESHOLD: u32 = 4096u32
+pub const NIAGARA_MAX_RIBBON_GROUPS: u32       = 256u32
+pub const NIAGARA_RIBBON_RING_STRIDE: u32      = 256u32
+pub const NIAGARA_RIBBON_RING_WORDS: u64       = 65_536u64 // 256 groups * 256 ring slots
+pub const NIAGARA_SORT_STEP_STRIDE: u32        = 256u32    // WebGPU minUniformBufferOffsetAlignment
+pub const NIAGARA_MESH_VERTEX_COUNT: u32       = 24u32     // 8-face faceted crystal shard
+pub const NIAGARA_MESH_INDEX_COUNT: u32        = 24u32
+
+// Indirect buffer byte offsets inside `indirect_buf` (64 B)
+pub const NIAGARA_OFF_SPRITE_INDIRECT: u32     = 0u32
+pub const NIAGARA_OFF_RIBBON_INDIRECT: u32     = 16u32
+pub const NIAGARA_OFF_MESH_INDIRECT: u32       = 32u32
+pub const NIAGARA_OFF_SIM_DISPATCH: u32        = 52u32
+
+// Emitter shapes (`NiagaraSimParamsGpu.emitter_cfg.x`)
+pub const NIAGARA_SHAPE_POINT: u32             = 0u32
+pub const NIAGARA_SHAPE_SPHERE: u32            = 1u32
+pub const NIAGARA_SHAPE_CONE: u32              = 2u32
+pub const NIAGARA_SHAPE_BOX: u32               = 3u32
+pub const NIAGARA_SHAPE_MESH_SURFACE: u32      = 4u32
+
+// Render modes (`NiagaraSimParamsGpu.emitter_cfg.y`)
+pub const NIAGARA_MODE_SPRITE: u32             = 0u32
+pub const NIAGARA_MODE_RIBBON: u32             = 1u32
+pub const NIAGARA_MODE_MESH: u32               = 2u32
+pub const NIAGARA_MODE_MIXED: u32              = 3u32
+
+// Simulation & shading feature flags (`NiagaraSimParamsGpu.counts.w`)
+pub const NIAGARA_FLAG_CURL_NOISE: u32         = 1u32
+pub const NIAGARA_FLAG_VORTEX: u32             = 2u32
+pub const NIAGARA_FLAG_ATTRACTOR: u32          = 4u32
+pub const NIAGARA_FLAG_PLANE_COLLIDE: u32      = 8u32
+pub const NIAGARA_FLAG_DEPTH_COLLIDE: u32      = 16u32
+pub const NIAGARA_FLAG_VELOCITY_STRETCH: u32   = 32u32
+pub const NIAGARA_FLAG_DEPTH_SORT: u32         = 64u32
+pub const NIAGARA_FLAG_ADDITIVE: u32           = 128u32
+
+// ============================================================================
+// Compile-Time Verified GPU Structs (100% WGSL std140 / std430 Lockstep)
+// ============================================================================
+
+/// Persistent GPU particle state (`std430`, 64 B aligned).
+/// `size_rot_flags.w` packs `(mode, additive, alive, trail_group, trail_seq, emitter_id)`
+/// with IEEE-754 bit 29 = 1 and bit 30 = 0 so it is always a normal finite non-NaN f32.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct NiagaraParticleGpu {
+    pub pos_age: simd<f32, 4>        // (x, y, z, age_s)           @ 0
+    pub vel_life: simd<f32, 4>       // (vx, vy, vz, max_life_s)   @ 16
+    pub color: simd<f32, 4>          // (r, g, b, a)               @ 32
+    pub size_rot_flags: simd<f32, 4> // (size, rot, ang_vel, bits) @ 48
+}
+
+/// Persistent GPU atomic counters & telemetry (`std430`, 64 B = 16 x u32).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct NiagaraCountersGpu {
+    pub alive_count: u32          // @ 0
+    pub next_alive_count: u32     // @ 4
+    pub dead_count: u32           // @ 8
+    pub draw_instance_count: u32  // @ 12
+    pub spawn_budget: u32         // @ 16
+    pub total_spawned: u32        // @ 20
+    pub total_died: u32           // @ 24
+    pub collision_hits: u32       // @ 28
+    pub sprite_count: u32         // @ 32
+    pub ribbon_count: u32         // @ 36
+    pub mesh_count: u32           // @ 40
+    pub sim_input_count: u32      // @ 44
+    pub sort_count: u32           // @ 48
+    pub nan_fixes: u32            // @ 52
+    pub pad0: u32                 // @ 56
+    pub pad1: u32                 // @ 60
+}
+
+/// GPU-authored WebGPU indirect draw & compute dispatch records (`std430`, 64 B).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct NiagaraIndirectArgsGpu {
+    pub sprite_draw: simd<u32, 4>         // DrawIndirectArgs @ 0
+    pub ribbon_draw: simd<u32, 4>         // DrawIndirectArgs @ 16
+    pub mesh_draw_a: simd<u32, 4>         // DrawIndexedIndirectArgs[0..3] @ 32
+    pub mesh_first_and_sim: simd<u32, 4>  // (mesh_first_inst, sim_wg_x, sim_wg_y, sim_wg_z) @ 48
+}
+
+/// Per-frame GPU simulation & emitter parameters (`std140`, 256 B = 16 x vec4).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct NiagaraSimParamsGpu {
+    pub counts: simd<u32, 4>            // (capacity, spawn_req, frame_seed, flags)            @ 0
+    pub emitter_cfg: simd<u32, 4>       // (shape, render_mode, mesh_indices, ribbon_groups)   @ 16
+    pub ribbon_cfg: simd<u32, 4>        // (ribbon_seq_base, ribbon_stride, sort_padded_n, id) @ 32
+    pub clock: simd<f32, 4>             // (time_s, dt_s, life_min, life_max)                  @ 48
+    pub emitter_origin: simd<f32, 4>    // (origin.xyz, shape_radius)                          @ 64
+    pub emitter_extents: simd<f32, 4>   // (extents.xyz, cone_half_angle_rad)                  @ 80
+    pub init_vel_spread: simd<f32, 4>   // (vel.xyz, speed_spread)                             @ 96
+    pub gravity_drag: simd<f32, 4>      // (gravity.xyz, linear_drag)                          @ 112
+    pub curl_params: simd<f32, 4>       // (strength, frequency, scroll_speed, octaves)        @ 128
+    pub vortex_pos_str: simd<f32, 4>    // (vortex_center.xyz, vortex_strength)                @ 144
+    pub attractor_pos_str: simd<f32, 4> // (attractor_pos.xyz, attractor_strength)             @ 160
+    pub collide_plane: simd<f32, 4>     // (plane_y, restitution, friction, depth_thickness)   @ 176
+    pub color_start: simd<f32, 4>       // (r0, g0, b0, a0)                                    @ 192
+    pub color_end: simd<f32, 4>         // (r1, g1, b1, a1)                                    @ 208
+    pub size_stretch_spin: simd<f32, 4> // (size_start, size_end, vel_stretch, angular_vel)    @ 224
+    pub camera_eye_near: simd<f32, 4>   // (eye.xyz, near_plane)                               @ 240
+}
+
+/// Camera projection & basis uniform for screen-space depth collision (`std140`, 128 B).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct NiagaraCamProjGpu {
+    pub clip_c0: simd<f32, 4>     // @ 0
+    pub clip_c1: simd<f32, 4>     // @ 16
+    pub clip_c2: simd<f32, 4>     // @ 32
+    pub clip_c3: simd<f32, 4>     // @ 48
+    pub screen_dims: simd<f32, 4> // (w, h, 1/w, 1/h) @ 64
+    pub cam_fwd: simd<f32, 4>     // @ 80
+    pub cam_right: simd<f32, 4>   // @ 96
+    pub cam_up: simd<f32, 4>      // @ 112
+}
+
+/// Dynamic-offset uniform for GPU bitonic sort passes (`std140`, 16 B, 256 B aligned in table).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct NiagaraSortStepGpu {
+    pub params: simd<u32, 4> // (k, j, padded_n, reserved) @ 0
+}
+
+pub fn NiagaraSimParamsGpu.default_for(capacity: u32) -> NiagaraSimParamsGpu {
+    NiagaraSimParamsGpu {
+        counts: std.simd.u32x4.from_array([
+            capacity, 0u32, 1u32,
+            NIAGARA_FLAG_CURL_NOISE | NIAGARA_FLAG_PLANE_COLLIDE | NIAGARA_FLAG_VELOCITY_STRETCH,
+        ])
+        emitter_cfg: std.simd.u32x4.from_array([
+            NIAGARA_SHAPE_SPHERE, NIAGARA_MODE_SPRITE, NIAGARA_MESH_INDEX_COUNT, 16u32,
+        ])
+        ribbon_cfg: std.simd.u32x4.from_array([0u32, 1u32, 0u32, 0u32])
+        clock: std.simd.f32x4.from_array([0.0f32, VFX_DT, 1.0f32, 2.5f32])
+        emitter_origin: std.simd.f32x4.from_array([0.0f32, 2.5f32, 0.0f32, 1.5f32])
+        emitter_extents: std.simd.f32x4.from_array([1.5f32, 1.5f32, 1.5f32, 0.45f32])
+        init_vel_spread: std.simd.f32x4.from_array([0.0f32, 3.5f32, 0.0f32, 2.2f32])
+        gravity_drag: std.simd.f32x4.from_array([0.0f32, -9.81f32, 0.0f32, 0.18f32])
+        curl_params: std.simd.f32x4.from_array([3.2f32, 0.55f32, 0.75f32, 1.0f32])
+        vortex_pos_str: std.simd.f32x4.from_array([0.0f32, 2.0f32, 0.0f32, 0.0f32])
+        attractor_pos_str: std.simd.f32x4.from_array([0.0f32, 2.0f32, 0.0f32, 0.0f32])
+        collide_plane: std.simd.f32x4.from_array([0.0f32, 0.55f32, 0.15f32, 0.35f32])
+        color_start: std.simd.f32x4.from_array([1.8f32, 0.95f32, 0.35f32, 0.95f32])
+        color_end: std.simd.f32x4.from_array([0.9f32, 0.18f32, 0.05f32, 0.0f32])
+        size_stretch_spin: std.simd.f32x4.from_array([0.08f32, 0.02f32, 0.12f32, 3.0f32])
+        camera_eye_near: std.simd.f32x4.from_array([0.0f32, 2.0f32, 8.0f32, 0.08f32])
+    }
+}
+
+pub fn NiagaraCamProjGpu.from_clip_and_basis(
+    clip: pe_math.Mat4,
+    width: u32,
+    height: u32,
+    fwd: pe_math.Vec3,
+    right: pe_math.Vec3,
+    up: pe_math.Vec3,
+) -> NiagaraCamProjGpu {
+    let w = pe_math.f32_max(width.to_f32(), 1.0f32)
+    let h = pe_math.f32_max(height.to_f32(), 1.0f32)
+    NiagaraCamProjGpu {
+        clip_c0: std.simd.f32x4.from_array(clip.x_axis.to_array())
+        clip_c1: std.simd.f32x4.from_array(clip.y_axis.to_array())
+        clip_c2: std.simd.f32x4.from_array(clip.z_axis.to_array())
+        clip_c3: std.simd.f32x4.from_array(clip.w_axis.to_array())
+        screen_dims: std.simd.f32x4.from_array([w, h, 1.0f32 / w, 1.0f32 / h])
+        cam_fwd: std.simd.f32x4.from_array([fwd.x, fwd.y, fwd.z, 0.0f32])
+        cam_right: std.simd.f32x4.from_array([right.x, right.y, right.z, 0.0f32])
+        cam_up: std.simd.f32x4.from_array([up.x, up.y, up.z, 0.0f32])
+    }
+}
+
+pub fn NiagaraCamProjGpu.default_for(width: u32, height: u32) -> NiagaraCamProjGpu {
+    NiagaraCamProjGpu.from_clip_and_basis(
+        pe_math.Mat4.identity(),
+        width,
+        height,
+        pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+        pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    )
+}
+
+/// Derives true camera world basis `(fwd, right, up)` and Reverse-Z linear-depth parameters
+/// `(p22, p23)` directly from `clip = proj * view` (works for BOTH finite `perspective_reverse_rh`
+/// and infinite `perspective_infinite_reverse_rh`, arbitrary yaw/pitch/roll, and TAA jitter).
+@deterministic
+pub fn niagara_camera_from_clip(
+    clip: pe_math.Mat4,
+    width: u32,
+    height: u32,
+) -> (NiagaraCamProjGpu, f32) {
+    // Row 3 of `clip = proj * view` is `(fwd.x, fwd.y, fwd.z, -dot(fwd, eye))`
+    let raw_fwd = pe_math.Vec3.new(clip.x_axis.w, clip.y_axis.w, clip.z_axis.w)
+    let fwd_l2 = raw_fwd.length_squared()
+    if fwd_l2 <= 1.0e-8f32 || !raw_fwd.is_finite() {
+        return (NiagaraCamProjGpu.from_clip_and_basis(
+            clip, width, height,
+            pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+            pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        ), 0.08f32)
+    }
+    let fwd = raw_fwd.scale(1.0f32 / std.f32.sqrt(fwd_l2))
+
+    // Row 0 of `clip` is `p00 * right - p02 * fwd`; orthogonalizing against `fwd` strips TAA jitter/off-axis skew.
+    let raw_r = pe_math.Vec3.new(clip.x_axis.x, clip.y_axis.x, clip.z_axis.x)
+    let r_orth = raw_r.sub(fwd.scale(raw_r.dot(fwd)))
+    let r_l2 = r_orth.length_squared()
+    let right = if r_l2 > 1.0e-8f32 && r_orth.is_finite() {
+        r_orth.scale(1.0f32 / std.f32.sqrt(r_l2))
+    } else {
+        let fb_up = if std.f32.abs(fwd.y) < 0.99f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+        fwd.cross(fb_up).normalize()
+    }
+
+    // Row 1 of `clip` is `p11 * up - p12 * fwd`; orthogonalize against `fwd` and `right`.
+    let raw_u = pe_math.Vec3.new(clip.x_axis.y, clip.y_axis.y, clip.z_axis.y)
+    let u_orth = raw_u.sub(fwd.scale(raw_u.dot(fwd))).sub(right.scale(raw_u.dot(right)))
+    let u_l2 = u_orth.length_squared()
+    let up = if u_l2 > 1.0e-8f32 && u_orth.is_finite() {
+        u_orth.scale(1.0f32 / std.f32.sqrt(u_l2))
+    } else {
+        right.cross(fwd).normalize()
+    }
+
+    // Row 2 of Reverse-Z `clip` is `(-p22 * fwd, p22 * dot(fwd, eye) + p23)`
+    // so `ndc.z = -p22 + p23 / d` => linear camera distance `d = p23 / (ndc.z + p22)`.
+    let row2_xyz = pe_math.Vec3.new(clip.x_axis.z, clip.y_axis.z, clip.z_axis.z)
+    let p22_raw = -(row2_xyz.dot(fwd))
+    let p22 = if std.f32.is_finite(p22_raw) && p22_raw >= 0.0f32 { p22_raw } else { 0.0f32 }
+    let p23_raw = clip.w_axis.z + p22 * clip.w_axis.w
+    let p23 = if std.f32.is_finite(p23_raw) && p23_raw > 1.0e-4f32 { p23_raw } else { 0.08f32 }
+
+    let cam = NiagaraCamProjGpu.from_clip_and_basis(clip, width, height, fwd, right, up)
+    cam.cam_fwd = std.simd.f32x4.from_array([fwd.x, fwd.y, fwd.z, p22])
+    (cam, p23)
+}

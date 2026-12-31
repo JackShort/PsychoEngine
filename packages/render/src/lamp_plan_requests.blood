@@ -1,0 +1,593 @@
+/// Which lamps get a place in the shadow atlas, and how large it is.
+namespace pe_render
+
+/// Plan one frame.
+pub fn LampPlan.plan(mut p: LampPlan, lamps: [art.RadianceLight], camera: LampCamera, casters: [LampCaster], actors: [LampCaster], ask: LampFrame) {
+    p.reset_frame()
+    p.hold = ask.hold
+    p.maps_enabled = ask.maps
+    p.total_lamps = std.num.min(lamps.len(), CLUSTER_MAX_LAMPS)
+    for k in 0u64..p.total_lamps {
+        if lamps[k].color_watts[3u64] <= 0.0f32 {
+            p.inactive_lamps += 1u64
+            continue
+        }
+        p.active_lamps += 1u64
+        let mode: world.LightShadowMode = if ask.overrides || k >= p.ids.len() { .Proxy } else { p.ids[k].mode }
+        match mode {
+            .None => p.mode_counts[2u64] += 1u64
+            .Map if ask.maps && !ask.skip => p.mode_counts[1u64] += 1u64
+            _ => p.mode_counts[0u64] += 1u64
+        }
+    }
+    if ask.overrides || ask.skip {
+        p.clear()
+        return
+    }
+    p.look = LampLook { turn: p.detail.turn, drawn: p.generation, eye: camera.eye, forward: camera.forward, focal: camera.focal }
+    // The same face directory serves priority, atlas sizing and tile
+    // allocation. Parked faces still own tiles but get no priority bonus.
+    p.faces_at.clear()
+    let last = p.entries.len()
+    while last > 0u64 {
+        last -= 1u64
+        p.faces_at.keep(p.entries[last].key, last)
+    }
+    let active = p.active(lamps)
+    if ask.maps {
+        let requests = p.requests(active.view_of(), lamps, camera, casters, actors, ask.wind)
+        requests.sort_by { a, b => b.importance.cmp(a.importance) }
+        p.size_for_requests(requests.view_of())
+        p.requested = requests.len()
+        p.allocate(move requests)
+        p.schedule()
+        if ask.wind { p.waiting = 0u64 }
+    } else {
+        p.measure(active.view_of(), lamps, camera)
+        // No requests disturbed the order, newest faces first. Keep
+        // their depths so that switching maps back on can use them.
+        let all = std.mem.take(mut p.entries)
+        let _ = p.settle(mut all)
+        park_entries(mut all)
+        p.entries = move all
+    }
+    p.regrow = false
+    if ask.plugins { p.export_layers() }
+}
+
+/// Ask for a larger atlas as soon as the wishes outgrow this one, and
+/// a smaller one once the tiles requested faces hold have fitted in it
+/// for a while.
+priv fn LampPlan.size_for_requests(mut p: LampPlan, requests: [LampRequest]) {
+    let largest = p.budget.largest.to_u64()
+    let n = std.num.min(requests.len(), LAMP_VIEWS)
+    let (demand, kept) = (0u64, 0u64)
+    for i in 0u64..n {
+        let r = requests[i]
+        let want = r.want
+        demand += lamp_area(largest, want)
+        let level = want
+        if p.faces_at.get(r.key.lamp, r.key.face) is .Some(at) {
+            if p.entries[at].tile is .Some(t) { level = std.num.min(t.level + 1u32, want) }
+        }
+        kept += lamp_area(largest, level)
+    }
+    p.finish_size(demand, kept, n)
+}
+
+priv fn LampPlan.finish_size(mut p: LampPlan, demand: u64, kept: u64, count: u64) {
+    if p.faces == 0u64 { return }
+    p.demand = demand
+    p.wanted = p.budget.atlas(demand, count)
+    p.shrink = p.budget.atlas(std.num.max(demand, kept), count)
+    if p.fixed { return }
+    if p.wanted > p.edge {
+        p.resize = .Some(p.wanted)
+        p.small = 0u32
+    } else if p.shrink < p.edge {
+        p.small += 1u32
+        if p.small >= LAMP_SHRINK_FRAMES {
+            p.resize = .Some(p.shrink)
+            p.small = 0u32
+        }
+    } else {
+        p.resize = .None
+        p.small = 0u32
+    }
+}
+
+/// Take up the edge the last frame asked for. Every tile that fits
+/// moves to a place in the new atlas, requested faces first, and keeps
+/// its depth: the caller copies each move on the GPU. When the requested
+/// tiles outgrow a smaller atlas, those one level larger than their wish
+/// halve, the least important first. Faces that still do not fit lose
+/// their tile. None when the edge stays.
+pub fn LampPlan.apply_resize(mut p: LampPlan) -> Option<Vec<LampMove>> {
+    let asked = p.resize
+    p.resize = .None
+    let .Some(edge) = asked else { return .None }
+    if edge == p.edge { return .None }
+    let tiles = LampTiles.new(edge, std.num.min(p.budget.largest, edge), p.budget.levels())
+    let moves: Vec<LampMove> = []
+    let largest = std.num.min(p.budget.largest, edge).to_u64()
+    // The level that each entry gets, and `levels` for none.
+    let none = p.budget.levels()
+    let level: Vec<u32> = []
+    for i in 0u64..p.entries.len() {
+        level.push(match p.entries[i].tile { .Some(t) => t.level, .None => none })
+        // What waits to take over finds its place in the new one.
+        p.entries[i].next = .None
+    }
+    let requested = p.seen_now()
+    let total = 0u64
+    for i in 0u64..requested {
+        if level[i] != none { total += lamp_area(largest, level[i]) }
+    }
+    let whole = edge.to_u64() * edge.to_u64()
+    let i = requested
+    while i > 0u64 && total > whole {
+        i -= 1u64
+        if level[i] != none && level[i] < p.entries[i].want {
+            total -= lamp_area(largest, level[i]) - lamp_area(largest, level[i] + 1u32)
+            level[i] += 1u32
+        }
+    }
+    // Requested faces first, each group largest tiles first: placed in
+    // that order, square tiles of halving sizes pack a quadtree fully.
+    for parked in 0u32..2u32 {
+        for l in 0u32..none {
+            let (from, to) = if parked == 0u32 { (0u64, requested) } else { (requested, p.entries.len()) }
+            for i in from..to {
+                if level[i] != l { continue }
+                let .Some(old) = p.entries[i].tile else { continue }
+                let new: Option<LampTile> = if moves.len() < LAMP_VIEWS { tiles.take(l) } else { .None }
+                match new {
+                    .Some(tile) => {
+                        // Reuse keys name the tile's place: follow it.
+                        let turn = old.place() ^ tile.place()
+                        if p.entries[i].drawn is .Some(k) { p.entries[i].drawn = .Some(LampKey { group: k.group ^ turn, ..k }) }
+                        if p.entries[i].shown is .Some(k) { p.entries[i].shown = .Some(LampKey { group: k.group ^ turn, ..k }) }
+                        p.entries[i].tile = .Some(tile)
+                        moves.push(LampMove { from: old, to: tile })
+                    }
+                    .None => {
+                        p.entries[i].tile = .None
+                        p.entries[i].valid = false
+                        p.entries[i].forget()
+                    }
+                }
+            }
+        }
+    }
+    p.regrow = edge > p.edge
+    p.edge = edge
+    p.tiles = move tiles
+    p.resizes += 1u32
+    .Some(move moves)
+}
+
+@inline priv fn lamp_area(largest: u64, level: u32) -> u64 {
+    let s = largest >> level.to_u64()
+    s * s
+}
+
+/// How many entries at the front are of this frame's requests.
+fn LampPlan.seen_now(p: LampPlan) -> u64 {
+    let n = 0u64
+    while n < p.entries.len() && p.entries[n].seen == p.generation { n += 1u64 }
+    n
+}
+
+/// Whether this lamp draws shadow maps.
+priv fn LampPlan.is_mapped(p: LampPlan, k: u64, light: art.RadianceLight) -> bool {
+    p.ids[k].mode == .Map && light.color_watts[3u64] > 0.0f32
+}
+
+/// What the lamps that draw shadow maps reach.
+pub fn LampPlan.reaches(p: LampPlan, lamps: [art.RadianceLight], mut out: Nearby) {
+    out.clear()
+    for k in 0u64..std.num.min(std.num.min(p.ids.len(), lamps.len()), CLUSTER_MAX_LAMPS) {
+        if p.is_mapped(k, lamps[k]) {
+            let at = lamps[k].pos_radius
+            out.add(pe_math.vec3(at[0u64], at[1u64], at[2u64]), at[3u64])
+        }
+    }
+    out.sort()
+}
+
+priv fn LampPlan.active(mut p: LampPlan, lamps: [art.RadianceLight]) -> Vec<u64> {
+    let n = std.num.min(std.num.min(p.ids.len(), lamps.len()), CLUSTER_MAX_LAMPS)
+    let active = Vec.with_capacity<u64>(n)
+    for k in 0u64..n {
+        if p.ids[k].mode == .None {
+            p.modes[k] = 2u8
+        } else if p.is_mapped(k, lamps[k]) {
+            p.modes[k] = 1u8
+            active.push(k)
+        }
+    }
+    active
+}
+
+/// All possible faces fit in `LAMP_VIEWS`, so measuring the atlas needs neither
+/// priority sorting nor caster data, projections or draw scheduling.
+priv fn LampPlan.measure(mut p: LampPlan, active: [u64], lamps: [art.RadianceLight], camera: LampCamera) {
+    let culled = 0u64
+    let largest = p.budget.largest.to_u64()
+    let frustum = clip_planes(camera.clip)
+    let (count, demand, kept) = (0u64, 0u64, 0u64)
+    for k in active {
+        let fp = LampFootprint.of(lamps[k], frustum)
+        culled += fp.culled
+        if fp.visible == 0u32 { continue }
+        let want = LampFootprint.level(p.budget, camera.focal, fp.range, fp.origin.distance(camera.eye))
+        let mask = fp.visible
+        while mask != 0u32 {
+            let face = trailing_zeros_u32(mask)
+            mask &= mask - 1u32
+            if count < LAMP_VIEWS {
+                demand += lamp_area(largest, want)
+                let level = want
+                if p.faces_at.get(k.to_u32(), face) is .Some(at) {
+                    if p.entries[at].tile is .Some(t) { level = std.num.min(t.level + 1u32, want) }
+                }
+                kept += lamp_area(largest, level)
+                count += 1u64
+            }
+        }
+    }
+    p.finish_size(demand, kept, count)
+    p.culled += culled
+}
+
+priv fn LampPlan.requests(mut p: LampPlan, active: [u64], lamps: [art.RadianceLight], camera: LampCamera, casters: [LampCaster], actors: [LampCaster], wind: bool) -> Vec<LampRequest> {
+    if active.is_empty() { return [] }
+    p.nearby.clear()
+    for c in casters { p.nearby.add(c.center, c.half.length() + 0.001f32) }
+    p.nearby.sort()
+    let planes = clip_planes(camera.clip)
+    // With one worker do not stage requests per part in a second buffer.
+    // Either way they come in the same lamp and face order.
+    if pe_codec.PreparePool.configured_threads() == 1u64 || active.len() < LAMPS_PER_PART {
+        let part = LampPart { requests: Vec.with_capacity<LampRequest>(p.entries.len()), culled: 0u64, near: [] }
+        for k in active {
+            p.ask_lamp(k, lamps[k], camera, planes, casters, actors, wind, mut part)
+        }
+        p.culled += part.culled
+        return move part.requests
+    }
+    let count = (active.len() + LAMPS_PER_PART - 1u64) / LAMPS_PER_PART
+    let parts = std.mem.take(mut p.parts)
+    while parts.len() < count { parts.push(LampPart { requests: [], culled: 0u64, near: [] }) }
+    // No lamp needs anything of another, so they share the work.
+    let plan: view LampPlan = p
+    pe_codec.PreparePool.par_chunks_mut<LampPart>(mut parts.slice_mut(0u64, count), 1u64, |at: u64, mut part: [LampPart]| {
+        part[0u64].requests.clear()
+        part[0u64].culled = 0u64
+        for idx in at * LAMPS_PER_PART..std.num.min((at + 1u64) * LAMPS_PER_PART, active.len()) {
+            let k = active[idx]
+            plan.ask_lamp(k, lamps[k], camera, planes, casters, actors, wind, mut part[0u64])
+        }
+    })
+    let out = Vec.with_capacity<LampRequest>(p.entries.len())
+    for i in 0u64..count {
+        out.append_copy(parts[i].requests)
+        p.culled += parts[i].culled
+    }
+    p.parts = move parts
+    out
+}
+
+/// What one lamp asks for, per face, and how many of its faces the camera cannot see.
+priv fn LampPlan.ask_lamp(
+    p: LampPlan,
+    k: u64,
+    light: art.RadianceLight,
+    camera: LampCamera,
+    planes: [pe_math.Vec4; 6],
+    casters: [LampCaster],
+    actors: [LampCaster],
+    wind: bool,
+    mut out: LampPart,
+) {
+    let fp = LampFootprint.of(light, planes)
+    out.culled += fp.culled
+    if fp.visible == 0u32 { return }
+    let origin = fp.origin
+    let range = fp.range
+    let spot = fp.spot
+    let delta = origin.sub(camera.eye)
+    let distance = delta.length()
+    let power = std.f32.ln(1.0f32 + light.color_watts[3u64])
+    let coverage = pe_math.f32_min(range / (distance + range * 0.25f32), 2.0f32)
+    let importance = power * coverage * coverage * (1.2f32 + delta.normalize_or_zero().dot(camera.forward))
+    let want = LampFootprint.level(p.budget, camera.focal, range, distance)
+    // From inside its range a shadow can lie right before the eye.
+    let scale = camera.focal / pe_math.f32_max(distance, range)
+    let cone: Option<LampVolume> = if spot {
+        match fp.seen[0u64] {
+            .Some((axis, half)) => .Some(LampVolume.new(lamp_projection(origin, axis, half, range), origin, range, half))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let pad = pe_math.Vec3.splat(0.001f32)
+    let range2 = range * range
+    // Sums, as the casters come in no particular order.
+    let stamps: [u64; 6] = [0u64; 6]
+    let sways: [u64; 6] = [if wind { p.generation } else { 0u64 }; 6]
+    let cut: [bool; 6] = [false; 6]
+    p.nearby.touching(origin, range, mut out.near)
+    for n in 0u64..out.near.len() {
+        let c = casters[out.near[n].to_u64()]
+        let (at, size) = (c.center.sub(origin), c.half.add(pad))
+        if box_apart(at, size) > range2 { continue }
+        let mask: u32 = match cone {
+            .Some(v) => if v.touches(c.center, size) { 1u32 } else { 0u32 }
+            .None => cube_faces(at, size) & fp.visible
+        }
+        if mask == 0u32 { continue }
+        let (stamp, sway) = (spread_stamp(c.stamp), spread_stamp(c.sway))
+        while mask != 0u32 {
+            let face = trailing_zeros_u32(mask).to_u64()
+            mask &= mask - 1u32
+            stamps[face] = wrap_add(stamps[face], stamp)
+            sways[face] = wrap_add(sways[face], sway)
+            if c.cut { cut[face] = true }
+        }
+    }
+    let moving: [u64; 6] = [0u64; 6]
+    let steps: [f32; 6] = [0.0f32; 6]
+    for c in actors {
+        let (at, size) = (c.center.sub(origin), c.half.add(pad))
+        if box_apart(at, size) > range2 { continue }
+        let mask: u32 = match cone {
+            .Some(v) => if v.touches(c.center, size) { 1u32 } else { 0u32 }
+            .None => cube_faces(at, size) & fp.visible
+        }
+        while mask != 0u32 {
+            let face = trailing_zeros_u32(mask).to_u64()
+            mask &= mask - 1u32
+            moving[face] = chain_stamp(moving[face], c.stamp, c.sway)
+            steps[face] = pe_math.f32_max(steps[face], c.step)
+            if c.cut { cut[face] = true }
+        }
+    }
+    let ahead = camera.forward.scale(distance + range * 0.5f32).sub(delta).normalize_or_zero()
+    for face in 0u64..6u64 {
+        let .Some((axis, half)) = fp.seen[face] else { continue }
+        let key = LampKey {
+            lamp: k.to_u32(), face: face.to_u32()
+            clip: lamp_projection(origin, axis, half, range)
+            stand: LampStand { origin, axis, range, half }
+            group: stamps[face], sway: sways[face]
+        }
+        let stays = 1.0f32
+        if p.faces_at.get(key.lamp, key.face) is .Some(i) {
+            if p.entries[i].seen + 1u64 == p.generation {
+                stays = if p.entries[i].valid { 1.1f32 } else { 1.18f32 }
+            }
+        }
+        out.requests.push(LampRequest {
+            key, origin, axis, range, half
+            importance: importance * (1.3f32 + axis.dot(ahead)) * stays
+            scale, want
+            actors: moving[face], step: steps[face], cut: cut[face]
+        })
+    }
+}
+
+priv fn park_entries(mut old: Vec<LampEntry>) {
+    let keep = 0u64
+    for i in 0u64..old.len() {
+        if old[i].tile is .None { continue }
+        if i != keep { old.swap(i, keep) }
+        old[keep].valid = false
+        old[keep].state = .Proxy
+        old[keep].actors = 0u64
+        keep += 1u64
+    }
+    old.truncate(keep)
+}
+
+/// Carry state over to this frame's requests and find each a tile.
+priv fn LampPlan.allocate(mut p: LampPlan, move requests: Vec<LampRequest>) {
+    p.fit(mut requests)
+    let old = std.mem.take(mut p.entries)
+    let next = Vec.with_capacity<LampEntry>(requests.len() + old.len())
+    // Requests whose tile is too small and found no larger one free.
+    let grow: Vec<u64> = []
+    for r in requests {
+        let e: LampEntry = match p.faces_at.get(r.key.lamp, r.key.face) {
+            .Some(i) => {
+                p.faces_at.forget(r.key)
+                let last = old.len() - 1u64
+                if i != last {
+                    p.faces_at.keep(old[last].key, i)
+                    old.swap(i, last)
+                }
+                old.pop() catch { NotFound => p.new_entry(r) }
+            }
+            .None => p.new_entry(r)
+        }
+        if e.carried {
+            e.carried = false
+            if e.origin.distance(r.origin) < LAMP_CARRIED && e.axis == r.axis && e.range == r.range && e.half == r.half {
+                let before = e.key.clip
+                if e.drawn is .Some(k) { if k.clip == before { e.drawn = .Some(LampKey { clip: r.key.clip, stand: r.key.stand, ..k }) } }
+                if e.shown is .Some(k) { if k.clip == before { e.shown = .Some(LampKey { clip: r.key.clip, stand: r.key.stand, ..k }) } }
+            }
+        }
+        e.origin = r.origin
+        // Hysteresis: a tile within one level of the wish stays. A tile
+        // two levels too large shrinks. One two levels too small, which
+        // a full atlas handed out, grows into free space or that of
+        // parked faces, and one level too small grows too when the
+        // atlas just grew. The face shows its old tile until the depth of
+        // the new one is drawn.
+        e.at_once = false
+        if e.tile is .Some(t) {
+            if e.next is .Some(n) && n.level != r.want {
+                p.tiles.give(n)
+                e.next = .None
+            }
+            if e.next is .None && (t.level + 1u32 < r.want || t.level > r.want + 1u32 || (p.regrow && t.level > r.want)) {
+                e.next = p.tiles.take(r.want)
+                if e.next is .None && t.level > r.want + 1u32 { grow.push(next.len()) }
+            }
+        }
+        if e.tile is .None { e.forget() }
+        e.key = r.key
+        e.axis = r.axis
+        e.range = r.range
+        e.half = r.half
+        e.near = lamp_near_plane(r.range)
+        e.importance = r.importance
+        e.scale = r.scale
+        e.want = r.want
+        e.actors = r.actors
+        e.cut = r.cut
+        e.seen = p.generation
+        e.drift += r.step * r.scale
+        next.push(move e)
+    }
+    // Parked faces keep their depth, the least recently seen first out.
+    p.settle(mut old)
+    old.sort_by { a, b => b.seen.cmp(a.seen) }
+    let replaced = 0u64
+    for i in grow {
+        loop {
+            next[i].next = p.tiles.take(next[i].want)
+            if next[i].next is .Some(_) { break }
+            if !old.is_empty() {
+                p.drop_last(mut old)
+                continue
+            }
+            // Its own tile may stand where the larger one goes, as
+            // when a lone face wishes for the whole atlas. No more of them
+            // than this frame draws.
+            let .Some(small) = next[i].tile else { break }
+            if replaced >= p.budget.empty || !p.tiles.holds(small, next[i].want) { break }
+            p.tiles.give(small)
+            next[i].tile = p.tiles.take(next[i].want)
+            next[i].forget()
+            next[i].at_once = true
+            replaced += 1u64
+            break
+        }
+    }
+    for i in 0u64..next.len() {
+        if next[i].tile is .Some(_) { continue }
+        loop {
+            let level = next[i].want
+            while level < p.budget.levels() && next[i].tile is .None {
+                next[i].tile = p.tiles.take(level)
+                level += 1u32
+            }
+            if next[i].tile is .Some(_) { break }
+            // Free the space of a parked face, then that of tiles which wait to
+            // take over, and then of the least important request.
+            if !old.is_empty() {
+                p.drop_last(mut old)
+                continue
+            }
+            if p.settle(mut next) || p.shrink_one(mut next) { continue }
+            let j = next.len()
+            while j > i + 1u64 && next[j - 1u64].tile is .None { j -= 1u64 }
+            if j <= i + 1u64 { break }
+            if next[j - 1u64].tile is .Some(t) { p.tiles.give(t) }
+            next[j - 1u64].tile = .None
+            next[j - 1u64].at_once = false
+            next[j - 1u64].forget()
+            p.evicted += 1u64
+        }
+    }
+    park_entries(mut old)
+    for e in move old { next.push(move e) }
+    p.entries = move next
+}
+
+/// Leaves these faces with the tiles whose depth they show, and tells
+/// whether that has freed any.
+priv fn LampPlan.settle(mut p: LampPlan, mut faces: Vec<LampEntry>) -> bool {
+    let any = false
+    for i in 0u64..faces.len() {
+        let .Some(n) = faces[i].next else { continue }
+        p.tiles.give(n)
+        faces[i].next = .None
+        any = true
+    }
+    any
+}
+
+/// Halves the tile of the least important face that has one two levels too
+/// large, without waiting for its turn, and tells whether there was one.
+priv fn LampPlan.shrink_one(mut p: LampPlan, mut faces: Vec<LampEntry>) -> bool {
+    let i = faces.len()
+    while i > 0u64 {
+        i -= 1u64
+        let .Some(t) = faces[i].tile else { continue }
+        if t.level + 1u32 >= faces[i].want { continue }
+        p.tiles.give(t)
+        faces[i].tile = p.tiles.take(faces[i].want)
+        faces[i].forget()
+        return true
+    }
+    false
+}
+
+/// Take the last of the parked faces out and free its tile.
+priv fn LampPlan.drop_last(mut p: LampPlan, mut old: Vec<LampEntry>) {
+    let last = old.len() - 1u64
+    if old[last].tile is .Some(t) {
+        p.tiles.give(t)
+        p.evicted += 1u64
+    }
+    old.truncate(last)
+}
+
+priv fn LampPlan.new_entry(p: LampPlan, r: LampRequest) -> LampEntry {
+    LampEntry {
+        key: r.key, axis: r.axis, range: r.range, half: r.half
+        near: 0.0f32, importance: 0.0f32, scale: 0.0f32
+        want: r.want
+        tile: .None, next: .None, at_once: false
+        age: 0u32
+        valid: false
+        actors: 0u64
+        drawn: .None, shown: .None, shown_actors: 0u64
+        drift: 0.0f32
+        composed: 0u64, exact: 0u64, seen: 0u64
+        cut: false
+        look: p.look
+        state: .Proxy
+        origin: r.origin
+        carried: false
+    }
+}
+
+/// Under pressure, halve the largest wishes first, the least important
+/// of them first, until the wishes fill at most three quarters of the
+/// atlas, or all of it for a lone face, as `LampBudget.atlas` sizes it.
+priv fn LampPlan.fit(p: LampPlan, mut requests: Vec<LampRequest>) {
+    let largest = std.num.min(p.budget.largest, p.edge).to_u64()
+    let last = p.budget.levels() - 1u32
+    let n = std.num.min(requests.len(), LAMP_VIEWS)
+    let limit = ((p.edge.to_u64() * p.edge.to_u64()).to_f64() / lamp_fill(n)).to_u64()
+    let total = 0u64
+    for i in 0u64..n { total += lamp_area(largest, requests[i].want) }
+    while total > limit {
+        let level = last
+        for i in 0u64..n { level = std.num.min(level, requests[i].want) }
+        if level >= last { break }
+        let i = n
+        while i > 0u64 && total > limit {
+            i -= 1u64
+            if requests[i].want == level {
+                total -= lamp_area(largest, level) - lamp_area(largest, level + 1u32)
+                requests[i].want += 1u32
+            }
+        }
+    }
+}

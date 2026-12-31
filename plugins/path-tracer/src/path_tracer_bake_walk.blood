@@ -1,0 +1,434 @@
+/// The options, parts and rows of a bake.
+namespace pe_path_tracer
+
+// ---------------------------------------------------------------------------
+// 6. `walk.rs` & `bake.rs`: Bake Options, Parts, Batches, Extras & GPU Encoder
+// ---------------------------------------------------------------------------
+
+/// Options controlling light baking (`bake.rs::Options`).
+@derive(Eq, Show)
+pub struct BakeOptions {
+    pub samples: u32 = 256u32
+    pub bounces: u32 = 8u32
+    pub clamp: Option<f32> = .None
+    pub seed: u32 = 0u32
+    pub smooth: u32 = 4u32
+    pub shared: bool = false
+    pub probe_spacing: f32 = 0.5f32
+    pub reflection_edge: u32 = 64u32
+    pub only: Option<Vec<u32>> = .None
+    pub gone: Vec<[f32; 6]> = []
+}
+
+pub fn BakeOptions.default() -> BakeOptions { BakeOptions {} }
+
+pub fn BakeOptions.check(o: BakeOptions) -> Result<(), str> {
+    let bad_clamp = match o.clamp { .Some(c) => !(c > 0.0f32 && std.f32.is_finite(c)), .None => false }
+    if o.samples < 4u32 || o.samples > 65536u32 || o.bounces > 64u32 || o.smooth > 32u32 || bad_clamp {
+        return .Err("baked light takes 4 to 65536 samples, up to 64 bounces, up to 32 rounds of smoothing and a clamp above 0")
+    }
+    if o.probe_spacing != 0.0f32 && !(o.probe_spacing >= 0.1f32 && o.probe_spacing <= 64.0f32) {
+        return .Err("probeSpacing takes 0.1 to 64 metres, or 0 for no probes")
+    }
+    let pow2 = o.reflection_edge > 0u32 && (o.reflection_edge & (o.reflection_edge - 1u32)) == 0u32
+    if o.reflection_edge != 0u32 && !(pow2 && o.reflection_edge >= 16u32 && o.reflection_edge <= 512u32) {
+        return .Err("reflectionEdge takes 16, 32, 64, 128, 256 or 512 texels, or 0 for no reflections")
+    }
+    .Ok(())
+}
+
+/// Parses `BakeOptions` from JSON enforcing `camelCase` + `deny_unknown_fields`.
+pub fn BakeOptions.from_json(text: str) -> Result<BakeOptions, str> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("invalid bake options JSON") }
+    let .Object { keys, values } = v else { return .Err("bake options must be a JSON object") }
+    let out = BakeOptions.default()
+    let n = std.num.min(keys.len(), values.len())
+    for i in 0u64..n {
+        let k = keys[i]
+        let val = values[i]
+        if k == "samples" {
+            let .Some(f) = val.as_f64() else { return .Err("samples must be an integer") }
+            if f < 0.0 || f > 4294967295.0 { return .Err("samples out of range") }
+            out.samples = f.to_u32()
+        } else if k == "bounces" {
+            let .Some(f) = val.as_f64() else { return .Err("bounces must be an integer") }
+            if f < 0.0 || f > 4294967295.0 { return .Err("bounces out of range") }
+            out.bounces = f.to_u32()
+        } else if k == "clamp" {
+            match val {
+                .Null => { out.clamp = .None }
+                _ => {
+                    let .Some(f) = val.as_f64() else { return .Err("clamp must be a number") }
+                    out.clamp = .Some(f.to_f32())
+                }
+            }
+        } else if k == "seed" {
+            let .Some(f) = val.as_f64() else { return .Err("seed must be an integer") }
+            out.seed = f.to_u32()
+        } else if k == "smooth" {
+            let .Some(f) = val.as_f64() else { return .Err("smooth must be an integer") }
+            out.smooth = f.to_u32()
+        } else if k == "shared" {
+            let .Some(b) = val.as_bool() else { return .Err("shared must be a boolean") }
+            out.shared = b
+        } else if k == "probeSpacing" {
+            let .Some(f) = val.as_f64() else { return .Err("probeSpacing must be a number") }
+            out.probe_spacing = f.to_f32()
+        } else if k == "reflectionEdge" {
+            let .Some(f) = val.as_f64() else { return .Err("reflectionEdge must be an integer") }
+            out.reflection_edge = f.to_u32()
+        } else if k == "only" {
+            match val {
+                .Null => { out.only = .None }
+                .List { items } => {
+                    let list: Vec<u32> = []
+                    for j in 0u64..items.len() {
+                        let .Some(f) = items[j].as_f64() else { return .Err("only entries must be integers") }
+                        list.push(f.to_u32())
+                    }
+                    out.only = .Some(move list)
+                }
+                _ => return .Err("only must be an array of integers")
+            }
+        } else if k == "gone" {
+            let .List { items } = val else { return .Err("gone must be an array of boxes") }
+            for j in 0u64..items.len() {
+                let .List { items: nums } = items[j] else { return .Err("gone entry must be [f32; 6]") }
+                if nums.len() != 6u64 { return .Err("gone entry must have 6 floats") }
+                let b: [f32; 6] = [0.0f32; 6]
+                for c in 0u64..6u64 {
+                    let .Some(f) = nums[c].as_f64() else { return .Err("gone entry must be numbers") }
+                    b[c] = f.to_f32()
+                }
+                out.gone.push(b)
+            }
+        } else {
+            return .Err("unknown bake option: ${k}")
+        }
+    }
+    out.check()?
+    .Ok(move out)
+}
+
+/// Finished lightmap, air probes (place 0), or reflection volume cube (place >= 1) (`bake.rs::Finished`).
+pub struct BakeFinished {
+    pub place: u32
+    pub size: [u32; 2]
+    pub texels: Vec<u32>
+}
+
+pub fn BakeFinished.duplicate(f: BakeFinished) -> BakeFinished {
+    BakeFinished { place: f.place, size: f.size, texels: f.texels.clone() }
+}
+
+/// One bakeable atlas block (`bake.rs::Part`).
+pub struct BakePart {
+    pub place: u32
+    pub faces: Vec<BakeFace>
+    pub size: [u32; 2]
+    pub stays: Option<BakeStays> = .None
+}
+
+pub fn BakePart.area(p: BakePart) -> u64 {
+    p.size[0u64].to_u64() * p.size[1u64].to_u64()
+}
+
+pub fn bake_around(part: BakePart) -> BakeBox3 {
+    let lo = pe_math.Vec3.splat(PT_INF)
+    let hi = pe_math.Vec3.splat(PT_NEG_INF)
+    for fi in 0u64..part.faces.len() {
+        for k in 0u64..3u64 {
+            lo = lo.min(part.faces[fi].corners[k])
+            hi = hi.max(part.faces[fi].corners[k])
+        }
+    }
+    BakeBox3 { lo, hi }
+}
+
+/// Whether a texel lies inside a closed body (`bake.rs::inside`).
+@deterministic
+pub fn bake_inside(n: f32, samples: u32, bright: f32) -> bool {
+    n < 2.0f32 || n < samples.to_f32() * (if bright > 0.0f32 { 0.12f32 } else { 0.5f32 })
+}
+
+/// Packs a texel's 4 spots into the 28-float shader input row (`bake.rs::row`).
+@deterministic
+pub fn bake_texel_row(t: BakeTexel) -> [f32; 28] {
+    let row: [f32; 28] = [0.0f32; 28]
+    for k in 0u64..BAKE_SPOTS {
+        let s = t.spots[k]
+        row[k * 3u64] = std.f32.from_bits(s.id)
+        row[k * 3u64 + 1u64] = s.bary[0u64]
+        row[k * 3u64 + 2u64] = s.bary[1u64]
+    }
+    row
+}
+
+/// Links real `WGSL_PATH_BAKE` after the path tracer shader (`bake.rs::bake_source`).
+pub fn path_bake_source(trace: str) -> str {
+    pe_render.join_text([trace.clone(), WGSL_PATH_BAKE])
+}
+
+/// Rows walked in batches for `path_air` or `path_mirror` (`walk.rs::Walk`).
+pub struct BakeWalk {
+    pub rows: Vec<f32>
+    pub samples: u32
+    pub bounces: u32
+    pub done: Vec<f32>
+    pub batch: Option<(u32, u32)> = .None
+}
+
+pub fn BakeWalk.new(move rows: Vec<f32>, samples: u32, bounces: u32) -> BakeWalk {
+    let cap = rows.len()
+    BakeWalk { rows: move rows, samples, bounces, done: Vec.with_capacity<f32>(cap) }
+}
+
+pub fn BakeWalk.share(w: BakeWalk) -> f64 {
+    w.done.len().to_f64() / std.num.max(w.rows.len(), 1u64).to_f64()
+}
+
+/// Compute pipeline & bind groups for `path_air` or `path_mirror` (`walk.rs::Desk`).
+pub struct BakeDesk {
+    pub kernel: pe_gpu_abi.ComputePipeline
+    pub groups: [pe_gpu_abi.BindGroup; 2]
+    pub volumes: Option<pe_gpu_abi.BindGroup>
+    pub sums: pe_gpu_abi.Buffer
+    pub width: u64
+}
+
+/// Builds initial rows for `path_air` from probe positions.
+pub fn bake_air_rows(spots: [pe_math.Vec3]) -> Vec<f32> {
+    let out = Vec.filled<f32>(spots.len() * BAKE_AIR_WIDTH, 0.0f32)
+    for i in 0u64..spots.len() {
+        let base = i * BAKE_AIR_WIDTH
+        out[base] = spots[i].x
+        out[base + 1u64] = spots[i].y
+        out[base + 2u64] = spots[i].z
+    }
+    out
+}
+
+/// Builds 7-offset candidate probe positions for the first pass of `BakeAirRun`.
+pub fn bake_air_probe_candidates(air: art.LightAirGrid) -> Vec<pe_math.Vec3> {
+    let count = air.count()
+    let step = pe_math.Vec3.new(air.step[0u64], air.step[1u64], air.step[2u64]).scale(BAKE_AIR_ASIDE)
+    let sides: [pe_math.Vec3; 7] = [
+        pe_math.Vec3.zero(),
+        pe_math.Vec3.unit_y(), pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        pe_math.Vec3.unit_x(), pe_math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.unit_z(), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+    ]
+    let out = Vec.with_capacity<pe_math.Vec3>(count * 7u64)
+    for i in 0u64..count {
+        let p = air.place(i)
+        let base = pe_math.Vec3.new(p[0u64], p[1u64], p[2u64])
+        for s in 0u64..7u64 {
+            out.push(pe_math.Vec3.new(base.x + sides[s].x * step.x, base.y + sides[s].y * step.y, base.z + sides[s].z * step.z))
+        }
+    }
+    out
+}
+
+/// Builds shader rows for `path_mirror` (`mirror.rs::rows`).
+pub fn bake_mirror_rows(mirror: art.LightMirrorSpec, volume: u64, every: u32) -> Vec<f32> {
+    let c = mirror.captures[volume]
+    let side = mirror.side
+    let s2 = side * side
+    let log_side = bk_ilog2(side)
+    let total = (6u32 * s2) / every
+    let out = Vec.with_capacity<f32>(total.to_u64() * BAKE_MIRROR_WIDTH)
+    for k in 0u32..total {
+        let i = k * every + every / 2u32
+        let word = (i / s2) | ((i % side) << 3u32) | (((i / side) % side) << 13u32) | (log_side << 23u32)
+        out.push(c[0u64]); out.push(c[1u64]); out.push(c[2u64]); out.push(std.f32.from_bits(word))
+        out.push(0.0f32); out.push(0.0f32); out.push(0.0f32); out.push(0.0f32)
+    }
+    out
+}
+
+/// Extracts bakeable `BakePart` blocks from captured triangles (`bake.rs::parts`), sorted small-first.
+pub fn bake_collect_parts(
+    total_tris: u32,
+    leaf_order: [u32],
+    corners: [f32],
+    chunks: [PathChunkGpu],
+    chunk_places: [u32],
+    indices: [u32],
+    coord_of: |u32| -> u32,
+) -> Vec<BakePart> {
+    let leaf = Vec.filled<u32>(total_tris.to_u64(), std.u32.MAX)
+    for i in 0u64..leaf_order.len() {
+        let id = leaf_order[i].to_u64()
+        if id < leaf.len() { leaf[id] = i.to_u32() }
+    }
+    let found = std.Map.new<u32, Vec<BakeFace>>()
+    let place_keys: Vec<u32> = []
+    for ci in 0u64..chunks.len() {
+        let ch = chunks[ci]
+        let pl_idx = ch.placement.to_u64()
+        if pl_idx >= chunk_places.len() { continue }
+        let place = chunk_places[pl_idx]
+        if place == 0u32 || ch.page != 0u32 { continue }
+        for t in 0u32..ch.triangles {
+            let id = ch.out + t
+            if id.to_u64() >= leaf.len() || leaf[id.to_u64()] == std.u32.MAX { continue }
+            let u0 = coord_of(indices[(ch.first + t * 3u32).to_u64()])
+            let u1 = coord_of(indices[(ch.first + t * 3u32 + 1u32).to_u64()])
+            let u2 = coord_of(indices[(ch.first + t * 3u32 + 2u32).to_u64()])
+            if u0 == BAKE_LIGHT_NOWHERE || u1 == BAKE_LIGHT_NOWHERE || u2 == BAKE_LIGHT_NOWHERE { continue }
+            let dec = |c: u32| -> [f32; 2] {
+                [(c & 0xffffu32).to_f32() / art.LIGHT_STEPS.to_f32(), (c >> 16u32).to_f32() / art.LIGHT_STEPS.to_f32()]
+            }
+            let at = id.to_u64() * PT_POINT_WORDS
+            let face = BakeFace {
+                id: leaf[id.to_u64()]
+                uv: [dec(u0), dec(u1), dec(u2)]
+                corners: [
+                    pe_math.Vec3.new(corners[at], corners[at + 1u64], corners[at + 2u64]),
+                    pe_math.Vec3.new(corners[at + 3u64], corners[at + 4u64], corners[at + 5u64]),
+                    pe_math.Vec3.new(corners[at + 6u64], corners[at + 7u64], corners[at + 8u64]),
+                ]
+            }
+            let list = match found.get_view(place) {
+                .Some(prev) => {
+                    let c = Vec.with_capacity<BakeFace>(prev.len() + 1u64)
+                    for m in 0u64..prev.len() { c.push(prev[m]) }
+                    move c
+                }
+                .None => {
+                    place_keys.push(place)
+                    Vec.new<BakeFace>()
+                }
+            }
+            list.push(face)
+            let _ = found.insert(place, move list)
+        }
+    }
+    let parts: Vec<BakePart> = []
+    for ki in 0u64..place_keys.len() {
+        let place = place_keys[ki]
+        let .Some(flist) = found.get_view(place) else { continue }
+        let max_u = 0.0f32
+        let max_v = 0.0f32
+        let faces = Vec.with_capacity<BakeFace>(flist.len())
+        for fi in 0u64..flist.len() {
+            let f = flist[fi]
+            faces.push(f)
+            for k in 0u64..3u64 {
+                max_u = pe_math.f32_max(max_u, f.uv[k][0u64])
+                max_v = pe_math.f32_max(max_v, f.uv[k][1u64])
+            }
+        }
+        parts.push(BakePart { place, faces: move faces, size: [std.f32.ceil(max_u).to_u32(), std.f32.ceil(max_v).to_u32()] })
+    }
+    // Smallest area first, then lowest place (matching `bake.rs:579`).
+    for i in 1u64..parts.len() {
+        let j = i
+        while j > 0u64 {
+            let a = parts[j - 1u64].area()
+            let b = parts[j].area()
+            if a > b || (a == b && parts[j - 1u64].place > parts[j].place) {
+                parts.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    parts
+}
+
+/// Encodes one `path_bake` / `path_air` / `path_mirror` compute dispatch onto `pe-gpu-abi` (`bake.rs::bake_dispatch`).
+pub fn encode_bake_dispatch(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    kernel: pe_gpu_abi.ComputePipeline,
+    groups: [pe_gpu_abi.BindGroup; 2],
+    volumes: Option<pe_gpu_abi.BindGroup>,
+    count: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("light baker")
+    enc.set_compute_pipeline(kernel)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, groups[0u64], no_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, groups[1u64], no_dyn)
+    if volumes is .Some(vol) {
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 2u32, vol, no_dyn)
+    }
+    enc.dispatch_workgroups((count + BAKE_GROUP - 1u32) / BAKE_GROUP, 1u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Finishes one surface `BakeField` (calm, smooth, fill, close seams, pack `rgb9e5`, restore stayed tiles).
+@deterministic
+pub fn bake_finish_part(
+    part: BakePart,
+    cover: BakeCover,
+    mut field: BakeField,
+    smooth_rounds: u32,
+    shared: bool,
+) -> (BakeFinished, u64, f64) {
+    let dropped = if smooth_rounds > 0u32 { field.calm() } else { 0.0 }
+    field.smooth(smooth_rounds.to_u64())
+    let filled = field.fill()
+    field.close(cover.seams.view_of())
+    let area = part.area()
+    let layers: u64 = if shared { 2u64 } else { 4u64 }
+    let words = Vec.filled<u32>(area * layers, 0u32)
+    for i in 0u64..field.value.len() {
+        let (packed, n) = bake_field_pack(field.value[i], shared)
+        for k in 0u64..n { words[k * area + i] = packed[k] }
+    }
+    if part.stays is .Some(stays) {
+        stays.close(mut words.items.slice_mut(0u64, words.len()), part.size)
+    }
+    (BakeFinished { place: part.place, size: part.size, texels: move words }, filled, dropped)
+}
+
+/// Settles 7-offset air probe look-pass results into valid probe placements (`air.rs::Run::settle`).
+@deterministic
+pub fn bake_air_settle(
+    air: art.LightAirGrid,
+    asked_rows: [f32],
+    looked_rows: [f32],
+) -> (Vec<pe_math.Vec3>, Vec<bool>, u32, u32) {
+    let least = 0.1f32 * pe_math.f32_min(pe_math.f32_min(air.step[0u64], air.step[1u64]), air.step[2u64])
+    let count = air.count()
+    let spots = Vec.with_capacity<pe_math.Vec3>(count)
+    let valid_out = Vec.with_capacity<bool>(count)
+    let inside = 0u32
+    let moved = 0u32
+    for pi in 0u64..count {
+        let base = pi * 7u64 * BAKE_AIR_WIDTH
+        let looks: [(f32, f32); 7] = [(0.0f32, 0.0f32); 7]
+        for s in 0u64..7u64 {
+            let off = base + s * BAKE_AIR_WIDTH
+            looks[s] = bake_air_look(looked_rows[off..off + BAKE_AIR_WIDTH])
+        }
+        let pick: Option<u64> = .None
+        for s in 0u64..7u64 {
+            if looks[s].0 < 0.02f32 && looks[s].1 > least {
+                pick = .Some(s)
+                break
+            }
+        }
+        let chosen = match pick {
+            .Some(s) => s
+            .None => {
+                let best = 0u64
+                for s in 1u64..7u64 {
+                    let a = looks[s]
+                    let b = looks[best]
+                    if a.0 < b.0 || (a.0 == b.0 && a.1 > b.1) { best = s }
+                }
+                best
+            }
+        }
+        let is_valid = looks[chosen].0 < 0.25f32
+        if !is_valid { inside += 1u32 }
+        if is_valid && chosen > 0u64 { moved += 1u32 }
+        valid_out.push(is_valid)
+        let aoff = base + chosen * BAKE_AIR_WIDTH
+        spots.push(pe_math.Vec3.new(asked_rows[aoff], asked_rows[aoff + 1u64], asked_rows[aoff + 2u64]))
+    }
+    (move spots, move valid_out, inside, moved)
+}

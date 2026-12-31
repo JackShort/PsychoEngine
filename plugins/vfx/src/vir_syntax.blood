@@ -1,0 +1,528 @@
+/// Reads the text of a module into operations, and declares the built-in fields.
+namespace pe_vfx
+
+// ============================================================================
+// Lexer & Recursive-Descent Parser (`modules/syntax.rs`)
+// ============================================================================
+
+priv struct VirToken {
+    pub text: str
+    pub loc: VirLoc
+}
+
+priv fn vir_lex(source: str) -> Vec<VirToken> fails { VfxError } {
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let out = Vec.new<VirToken>()
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    let start: u64 = 0u64
+    while i < n {
+        let pos = i
+        let loc = VirLoc { line, col: i - start + 1u64, byte: i }
+        let c = bytes[i]
+        i += 1u64
+        if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+            if c == 10u8 { line += 1u64; start = i }
+            continue
+        }
+        if c == 47u8 && i < n && bytes[i] == 47u8 { // //
+            while i < n && bytes[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if c == 47u8 && i < n && bytes[i] == 42u8 { // /*
+            i += 1u64
+            while i + 1u64 < n && !(bytes[i] == 42u8 && bytes[i + 1u64] == 47u8) {
+                if bytes[i] == 10u8 { line += 1u64; start = i + 1u64 }
+                i += 1u64
+            }
+            if i + 1u64 >= n { fail loc.err("unterminated block comment") }
+            i += 2u64
+            continue
+        }
+        if is_ascii_alpha(c) || c == 95u8 {
+            while i < n && (is_ascii_alnum(bytes[i]) || bytes[i] == 95u8) { i += 1u64 }
+        } else if is_ascii_digit(c) || (c == 46u8 && i < n && is_ascii_digit(bytes[i])) {
+            while i < n && is_ascii_digit(bytes[i]) { i += 1u64 }
+            if c != 46u8 && i < n && bytes[i] == 46u8 {
+                i += 1u64
+                while i < n && is_ascii_digit(bytes[i]) { i += 1u64 }
+            }
+            if i < n && (bytes[i] == 101u8 || bytes[i] == 69u8) {
+                i += 1u64
+                if i < n && (bytes[i] == 43u8 || bytes[i] == 45u8) { i += 1u64 }
+                while i < n && is_ascii_digit(bytes[i]) { i += 1u64 }
+            }
+        } else if c == 123u8 || c == 125u8 || c == 40u8 || c == 41u8 || c == 46u8 || c == 44u8
+            || c == 59u8 || c == 58u8 || c == 63u8 || c == 43u8 || c == 45u8 || c == 42u8
+            || c == 47u8 || c == 60u8 || c == 62u8 || c == 61u8 || c == 33u8 || c == 38u8 || c == 124u8
+        {
+            if i < n {
+                let nxt = bytes[i]
+                let is_two = ((c == 61u8 || c == 33u8 || c == 60u8 || c == 62u8) && nxt == 61u8)
+                    || (c == 38u8 && nxt == 38u8) || (c == 124u8 && nxt == 124u8)
+                if is_two {
+                    i += 1u64
+                    if (c == 61u8 || c == 33u8) && i < n && bytes[i] == 61u8 { i += 1u64 }
+                }
+            }
+        } else {
+            fail loc.err("unsupported token in particle function")
+        }
+        if out.len() >= 1024u64 { fail loc.err("function exceeds 1024 tokens") }
+        out.push(VirToken { text: std.text.from_utf8_lossy(bytes[pos..i]), loc })
+    }
+    out.push(VirToken { text: "", loc: VirLoc { line, col: i - start + 1u64, byte: i } })
+    out
+}
+
+priv struct VirParser {
+    pub tokens: Vec<VirToken>
+    pub index: u64
+    pub locals: pe_codec.SortedMap<VirReg>
+    pub depth: u32
+}
+
+priv fn VirParser.cur(p: VirParser) -> VirToken {
+    let t = p.tokens[p.index]
+    VirToken { text: t.text.clone(), loc: t.loc }
+}
+
+priv fn VirParser.take(mut p: VirParser) -> VirToken {
+    let t = p.cur()
+    if !t.text.is_empty() { p.index += 1u64 }
+    t
+}
+
+priv fn VirParser.eat(mut p: VirParser, text: str) -> bool {
+    if p.tokens[p.index].text == text {
+        let _ = p.take()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn VirParser.expect(mut p: VirParser, text: str) fails { VfxError } {
+    let t = p.take()
+    if t.text != text {
+        fail t.loc.err("expected '${text}', received '${t.text}'")
+    }
+}
+
+priv fn VirParser.expect_name(mut p: VirParser) -> VirToken fails { VfxError } {
+    let t = p.take()
+    if vir_is_identifier(t.text) { return t }
+    fail t.loc.err("expected identifier, received '${t.text}'")
+}
+
+priv fn VirParser.lookup(p: VirParser, key: VirToken) -> VirReg fails { VfxError } {
+    if p.locals.get_cloned(key.text) is .Some(r) { return r }
+    fail key.loc.err("uninitialized local '${key.text}'. Declare constants before use, cycles are forbidden")
+}
+
+priv fn vir_bin_prec_op(text: str) -> (u8, u32) {
+    if text == "||" { return (1u8, VIR_OP_OR) }
+    if text == "&&" { return (2u8, VIR_OP_AND) }
+    if text == "===" || text == "==" { return (3u8, VIR_OP_EQ) }
+    if text == "!==" || text == "!=" { return (3u8, VIR_OP_NE) }
+    if text == "<" { return (4u8, VIR_OP_LESS) }
+    if text == ">" { return (4u8, VIR_OP_GREATER) }
+    if text == "<=" { return (4u8, VIR_OP_LE) }
+    if text == ">=" { return (4u8, VIR_OP_GE) }
+    if text == "+" { return (5u8, VIR_OP_ADD) }
+    if text == "-" { return (5u8, VIR_OP_SUB) }
+    if text == "*" { return (6u8, VIR_OP_MUL) }
+    if text == "/" { return (6u8, VIR_OP_DIV) }
+    (0u8, 0u32)
+}
+
+priv fn parse_expr(mut p: VirParser, mut b: VirBuilder, limit: u8) -> VirReg fails { VfxError } {
+    p.depth += 1u32
+    if p.depth > 24u32 { fail p.cur().loc.err("expression nesting exceeds 24") }
+    let left = parse_primary(mut p, mut b)?
+    loop {
+        let t = p.cur()
+        let (prec, code) = vir_bin_prec_op(t.text)
+        if prec <= limit { break }
+        let _ = p.take()
+        let right = parse_expr(mut p, mut b, prec)?
+        let args = Vec.with_capacity<VirReg>(2u64)
+        args.push(left)
+        args.push(right)
+        left = b.apply_op(t.loc, code, move args)?
+    }
+    if limit == 0u8 && p.tokens[p.index].text == "?" {
+        let loc = p.take().loc
+        let a = parse_expr(mut p, mut b, 0u8)?
+        p.expect(":")?
+        let c = parse_expr(mut p, mut b, 0u8)?
+        let args = Vec.with_capacity<VirReg>(3u64)
+        args.push(left)
+        args.push(a)
+        args.push(c)
+        left = b.apply_op(loc, VIR_OP_SELECT, move args)?
+    }
+    p.depth -= 1u32
+    left
+}
+
+priv fn parse_primary(mut p: VirParser, mut b: VirBuilder) -> VirReg fails { VfxError } {
+    let tok = p.take()
+    let l = tok.loc
+    let r: VirReg = if tok.text == "(" {
+        let inner = parse_expr(mut p, mut b, 0u8)?
+        p.expect(")")?
+        inner
+    } else if tok.text == "-" || tok.text == "!" {
+        let x = parse_expr(mut p, mut b, 7u8)?
+        let args = Vec.with_capacity<VirReg>(1u64)
+        args.push(x)
+        b.apply_op(l, if tok.text == "-" { VIR_OP_NEG } else { VIR_OP_NOT }, move args)?
+    } else if tok.text == "dt" {
+        let no_regs: [VirReg; 0] = []
+        let no_data: [u32; 0] = []
+        b.emit(l, VIR_OP_GET, 1u32, VIR_FIELD_DT, no_regs, no_data)?
+    } else if tok.text == "true" || tok.text == "false" {
+        b.literal(l, if tok.text == "true" { 1.0f32 } else { 0.0f32 }, VIR_BOOL)?
+    } else if tok.text == "p" || tok.text == "inputs" {
+        p.expect(".")?
+        let key = p.expect_name()?
+        if tok.text == "p" {
+            b.read_field(key.loc, key.text)?
+        } else {
+            b.read_input(key.loc, key.text, 0u32, VirReg { id: 0u8, ty: 0u32 })?
+        }
+    } else if vir_is_identifier(tok.text) && p.eat("(") {
+        parse_call(mut p, mut b, tok)?
+    } else if vir_is_identifier(tok.text) {
+        p.lookup(tok)?
+    } else {
+        let parsed = std.num.parse_f64(tok.text) catch {
+            std.Malformed => fail l.err("expected expression, received '${tok.text}'")
+        }
+        b.literal(l, parsed.to_f32(), 1u32)?
+    }
+    while p.eat(".") {
+        let suffix = p.expect_name()?
+        r = b.swizzle(suffix.loc, r, suffix.text)?
+    }
+    r
+}
+
+priv fn parse_call(mut p: VirParser, mut b: VirBuilder, tok: VirToken) -> VirReg fails { VfxError } {
+    let l = tok.loc
+    let sample_op: u32 = if tok.text == "sampleCurve" { VIR_OP_CURVE }
+        else if tok.text == "sampleGradient" { VIR_OP_GRADIENT }
+        else if tok.text == "sampleTexture" { VIR_OP_TEXTURE }
+        else if tok.text == "sampleField" { VIR_OP_FIELD }
+        else { 0u32 }
+    if sample_op != 0u32 {
+        p.expect("inputs")?
+        p.expect(".")?
+        let key = p.expect_name()?
+        p.expect(",")?
+        let at = parse_expr(mut p, mut b, 0u8)?
+        p.expect(")")?
+        return b.read_input(key.loc, key.text, sample_op, at)?
+    }
+    let args = Vec.new<VirReg>()
+    if !p.eat(")") {
+        loop {
+            if args.len() >= 4u64 { fail l.err("expected at most four arguments") }
+            args.push(parse_expr(mut p, mut b, 0u8)?)
+            if p.eat(")") { break }
+            p.expect(",")?
+            if p.eat(")") { break }
+        }
+    }
+    if tok.text == "vec2" { return b.pack(l, 2u32, args)? }
+    if tok.text == "vec3" { return b.pack(l, 3u32, args)? }
+    if tok.text == "vec4" || tok.text == "color" { return b.pack(l, 4u32, args)? }
+    if tok.text == "distance" {
+        let diff = b.apply_op(l, VIR_OP_SUB, args)?
+        let len_args = Vec.with_capacity<VirReg>(1u64)
+        len_args.push(diff)
+        return b.apply_op(l, VIR_OP_LENGTH, len_args)?
+    }
+    let op: u32 = if tok.text == "max" { VIR_OP_MAX }
+        else if tok.text == "min" { VIR_OP_MIN }
+        else if tok.text == "sqrt" { VIR_OP_SQRT }
+        else if tok.text == "abs" { VIR_OP_ABS }
+        else if tok.text == "saturate" { VIR_OP_SATURATE }
+        else if tok.text == "step" { VIR_OP_STEP }
+        else if tok.text == "smoothstep" { VIR_OP_SMOOTH }
+        else if tok.text == "mix" || tok.text == "lerp" { VIR_OP_MIX }
+        else if tok.text == "clamp" { VIR_OP_CLAMP }
+        else if tok.text == "sign" { VIR_OP_SIGN }
+        else if tok.text == "sin" { VIR_OP_SIN }
+        else if tok.text == "cos" { VIR_OP_COS }
+        else if tok.text == "ceil" { VIR_OP_CEIL }
+        else if tok.text == "floor" { VIR_OP_FLOOR }
+        else if tok.text == "fract" { VIR_OP_FRACT }
+        else if tok.text == "normalize" { VIR_OP_NORMALIZE }
+        else if tok.text == "length" { VIR_OP_LENGTH }
+        else if tok.text == "dot" { VIR_OP_DOT }
+        else if tok.text == "cross" { VIR_OP_CROSS }
+        else if tok.text == "select" { VIR_OP_SELECT }
+        else { fail l.err("unsupported call '${tok.text}'") }
+    b.apply_op(l, op, args)?
+}
+
+priv fn parse_function(source: str, mut b: VirBuilder) -> str fails { VfxError } {
+    let p = VirParser {
+        tokens: vir_lex(source)?
+        index: 0u64
+        locals: pe_codec.SortedMap.new<VirReg>()
+        depth: 0u32
+    }
+    let _ = p.eat("export")
+    p.expect("function")?
+    let name = p.expect_name()?
+    let sig = ["(", "p", ",", "inputs", ",", "dt", ")", "{"]
+    for i in 0u64..8u64 { p.expect(sig[i])? }
+    while p.eat("const") {
+        let local = p.expect_name()?
+        if local.text == "p" || local.text == "inputs" || local.text == "dt"
+            || local.text == name.text || p.locals.contains(local.text)
+        {
+            fail local.loc.err("duplicate or reserved binding ${local.text}")
+        }
+        p.expect("=")?
+        let r = parse_expr(mut p, mut b, 0u8)?
+        if !p.eat(";") && p.tokens[p.index].loc.line == p.tokens[p.index - 1u64].loc.line {
+            fail p.cur().loc.err("expected semicolon or line break")
+        }
+        let _ = p.locals.insert(local.text.clone(), r)
+    }
+    let t = p.take()
+    if t.text != "return" {
+        fail t.loc.err("unsupported statement '${t.text}', expected const or return")
+    }
+    if p.tokens[p.index].loc.line != t.loc.line {
+        fail t.loc.err("expected return object on same line")
+    }
+    p.expect("{")?
+    if !p.eat("}") {
+        loop {
+            let key = p.expect_name()?
+            let value = if p.eat(":") {
+                parse_expr(mut p, mut b, 0u8)?
+            } else {
+                p.lookup(key)?
+            }
+            b.write_field(key.loc, key.text, value)?
+            if p.eat("}") { break }
+            p.expect(",")?
+            if p.eat("}") { break }
+        }
+    }
+    let _ = p.eat(";")
+    p.expect("}")?
+    let _ = p.eat(";")
+    p.expect("")?
+    name.text
+}
+
+// ============================================================================
+// Built-in Field Declarations (`modules/inputs.rs`)
+// ============================================================================
+
+priv fn vir_add_builtin(mut map: pe_codec.SortedMap<VirFieldSpec>, name: str, index: u32, ty: u32, writable: bool, lo: f32, hi: f32) {
+    let n = vir_lanes(ty)
+    let bounds = Vec.with_capacity<u32>(n * 2u64)
+    for _ in 0u64..n { bounds.push(std.f32.to_bits(lo)) }
+    for _ in 0u64..n { bounds.push(std.f32.to_bits(hi)) }
+    if index == VIR_FIELD_TINT { bounds[7u64] = std.f32.to_bits(1.0f32) }
+    let _ = map.insert(name.clone(), VirFieldSpec { ty, index, writable, bounds: move bounds })
+}
+
+priv fn vir_builtin_fields() -> pe_codec.SortedMap<VirFieldSpec> {
+    let map = pe_codec.SortedMap.new<VirFieldSpec>()
+    vir_add_builtin(mut map, "age", VIR_FIELD_AGE, 1u32, false, 0.0f32, 1.0e6f32)
+    vir_add_builtin(mut map, "normalizedAge", VIR_FIELD_NORMALIZED, 1u32, false, 0.0f32, 1.0f32)
+    vir_add_builtin(mut map, "life", VIR_FIELD_LIFE, 1u32, true, 0.0001f32, 1.0e6f32)
+    vir_add_builtin(mut map, "id", VIR_FIELD_ORDINAL, 1u32, false, 0.0f32, 16777215.0f32)
+    vir_add_builtin(mut map, "position", VIR_FIELD_POSITION, 3u32, true, -1.0e7f32, 1.0e7f32)
+    vir_add_builtin(mut map, "velocity", VIR_FIELD_VELOCITY, 3u32, true, -1.0e6f32, 1.0e6f32)
+    vir_add_builtin(mut map, "previous", VIR_FIELD_PREVIOUS, 3u32, false, -1.0e7f32, 1.0e7f32)
+    vir_add_builtin(mut map, "size", VIR_FIELD_SIZE, 1u32, true, 0.0f32, 1.0e6f32)
+    vir_add_builtin(mut map, "rotation", VIR_FIELD_ROTATION, 1u32, true, -1.0e7f32, 1.0e7f32)
+    vir_add_builtin(mut map, "tint", VIR_FIELD_TINT, 4u32, true, 0.0f32, 65504.0f32)
+    map
+}
+
+priv fn vir_declarations(def: std.json.Value) -> VirBuilder fails { VfxError } {
+    let program = VirProgram.default()
+    program.words[0u64] = VIR_FORMAT
+    program.words[2u64] = VIR_HEADER.to_u32()
+    let inputs = pe_codec.SortedMap.new<VirInputSpec>()
+    let used_slots: u32 = 0u32
+    if jget(def, "inputs") is .Some(raw_inputs) {
+        match raw_inputs {
+            .Object { keys, values } => {
+                if keys.len() > 32u64 { fail vfx_err("inputs expects a map of at most 32 entries") }
+                for i in 0u64..keys.len() {
+                    let k = keys[i]
+                    if !vir_is_identifier(k) { fail vfx_err("inputs.${k}: invalid identifier") }
+                    let spec = vir_parse_input(values[i])?
+                    if spec.op == VIR_OP_PARAM {
+                        let bit = 1u32 << spec.arg
+                        if (used_slots & bit) != 0u32 {
+                            fail vfx_err("inputs.${k}: duplicate parameter slot ${spec.arg}")
+                        }
+                        used_slots = used_slots | bit
+                    }
+                    let _ = inputs.insert(k.clone(), move spec)
+                }
+            }
+            _ => fail vfx_err("inputs expects a map of at most 32 entries")
+        }
+    }
+
+    let schema = vir_builtin_fields()
+    let stage = check_text(def, "stage", "particleUpdate")?
+    let attrs_val = jget_or_null(def, "attributes")
+    if stage == "particleSpawn" || stage == "particleEvent" {
+        if jhas(attrs_val, "birthRandom") {
+            fail vfx_err("attributes.birthRandom is reserved for a read-only vec4 at spawn")
+        }
+        let _ = schema.insert("birthRandom", VirFieldSpec {
+            ty: 4u32, index: VIR_FIELD_BIRTH_RANDOM, writable: false, bounds: Vec.new<u32>()
+        })
+    }
+    if stage == "particleEvent" {
+        let ev_names = ["eventPosition", "eventNormal", "eventVelocity", "eventTint",
+            "eventKind", "eventIndex", "eventCount", "eventParent", "eventTick", "eventOrdinal"]
+        let ev_idx = [VIR_FIELD_EVENT_POSITION, VIR_FIELD_EVENT_NORMAL, VIR_FIELD_EVENT_VELOCITY, VIR_FIELD_EVENT_TINT,
+            VIR_FIELD_EVENT_KIND, VIR_FIELD_EVENT_INDEX, VIR_FIELD_EVENT_COUNT, VIR_FIELD_EVENT_PARENT, VIR_FIELD_EVENT_TICK, VIR_FIELD_EVENT_ORDINAL]
+        let ev_ty = [3u32, 3u32, 3u32, 4u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+        for i in 0u64..10u64 {
+            if jhas(attrs_val, ev_names[i]) {
+                fail vfx_err("attributes.${ev_names[i]}: reserved read-only event input")
+            }
+            let _ = schema.insert(ev_names[i].clone(), VirFieldSpec {
+                ty: ev_ty[i], index: ev_idx[i], writable: false, bounds: Vec.new<u32>()
+            })
+        }
+    }
+
+    let initial = [0.0f32; 4]
+    let occupied: u32 = 0u32
+    let required = pe_codec.SortedMap.new<bool>()
+    let has_writes = jhas(def, "writes")
+
+    if jget(def, "attributes") is .Some(raw_attrs) {
+        match raw_attrs {
+            .Object { keys, values } => {
+                if keys.len() > 14u64 { fail vfx_err("attributes expects a map of at most 14 entries") }
+                // Sort alphabetically, with explicit-slot entries before implicit-slot entries
+                let order = Vec.with_capacity<u64>(keys.len())
+                for i in 0u64..keys.len() { order.push(i) }
+                // Insertion sort by (has_slot desc, name asc)
+                let i: u64 = 1u64
+                while i < order.len() {
+                    let j = i
+                    while j > 0u64 {
+                        let ia = order[j - 1u64]
+                        let ib = order[j]
+                        let sa = if jhas(values[ia], "slot") { 0u8 } else { 1u8 }
+                        let sb = if jhas(values[ib], "slot") { 0u8 } else { 1u8 }
+                        let swap_it = if sa != sb { sa > sb } else { cmp_str_bytes(keys[ia], keys[ib]) is .Greater }
+                        if !swap_it { break }
+                        order.swap(j - 1u64, j)
+                        j -= 1u64
+                    }
+                    i += 1u64
+                }
+                for oi in 0u64..order.len() {
+                    let idx = order[oi]
+                    let k = keys[idx]
+                    let v = values[idx]
+                    if !vir_is_identifier(k) { fail vfx_err("attributes.${k}: invalid identifier") }
+                    check_fields(v, "type slot initial min max writable")?
+                    let ty = vir_literal_type(check_string(v, "type")?)?
+                    let n = vir_lanes(ty)
+                    let writable = if jhas(v, "writable") { check_flag(v, "writable")? } else { true }
+                    if schema.get_view(k) is .Some(base_view) {
+                        let base = base_view.duplicate()
+                        if ty != base.ty || (writable && !base.writable)
+                            || jhas(v, "slot") || jhas(v, "initial") || jhas(v, "min") || jhas(v, "max")
+                        {
+                            fail vfx_err("attributes.${k}: built-in ${k} keeps its engine declaration")
+                        }
+                        let _ = schema.insert(k.clone(), VirFieldSpec {
+                            ty: base.ty, index: base.index, writable, bounds: move base.bounds
+                        })
+                    } else {
+                        let .Some(init_v) = jget(v, "initial") else {
+                            fail vfx_err("attributes.${k}: uninitialized attribute, expected initial")
+                        }
+                        let init_vals = vir_vector(init_v, ty)?
+                        let low = vir_bound(jget(v, "min"), ty, if ty == VIR_BOOL { 0.0f32 } else { -1.0e12f32 })?
+                        let high = vir_bound(jget(v, "max"), ty, if ty == VIR_BOOL { 1.0f32 } else { 1.0e12f32 })?
+                        for l in 0u64..n {
+                            if low[l] > init_vals[l] || init_vals[l] > high[l] {
+                                fail vfx_err("attributes.${k}: initial value must be inside the declared min and max")
+                            }
+                        }
+                        let mask = (1u32 << n.to_u32()) - 1u32
+                        let start: u64 = if jhas(v, "slot") {
+                            let s = check_uint(v, "slot", 0u32, 0u32, (4u64 - n).to_u32())?
+                            s.to_u64()
+                        } else {
+                            let found: i64 = -1i64
+                            for s in 0u64..=(4u64 - n) {
+                                if (occupied & (mask << s.to_u32())) == 0u32 { found = s.to_i64(); break }
+                            }
+                            if found < 0i64 { fail vfx_err("attributes.${k}: attribute storage exceeds four scalar lanes") }
+                            found.to_u64()
+                        }
+                        if (occupied & (mask << start.to_u32())) != 0u32 {
+                            fail vfx_err("attributes.${k}: attribute slots overlap")
+                        }
+                        occupied = occupied | (mask << start.to_u32())
+                        for l in 0u64..n { initial[start + l] = init_vals[l] }
+                        let bounds = Vec.with_capacity<u32>(n * 2u64)
+                        for l in 0u64..n { bounds.push(std.f32.to_bits(low[l])) }
+                        for l in 0u64..n { bounds.push(std.f32.to_bits(high[l])) }
+                        let _ = schema.insert(k.clone(), VirFieldSpec {
+                            ty, index: VIR_FIELD_CUSTOM + start.to_u32(), writable, bounds: move bounds
+                        })
+                    }
+                    if !has_writes && jget(v, "writable") is .Some(wv) && wv.as_bool() is .Some(true) {
+                        let _ = required.insert(k.clone(), true)
+                    }
+                }
+            }
+            _ => fail vfx_err("attributes expects a map of at most 14 entries")
+        }
+    }
+
+    if jhas(def, "writes") {
+        let wlist = check_arr(def, "writes", 0u64, 12u64)?
+        for i in 0u64..wlist.len() {
+            let .Some(k) = wlist[i].as_str() else { fail vfx_err("write targets must be attribute names") }
+            let .Some(fv) = schema.get_view(k) else {
+                fail vfx_err("writes.${k}: undeclared, uninitialized or read-only attribute")
+            }
+            if !fv.writable { fail vfx_err("writes.${k}: undeclared, uninitialized or read-only attribute") }
+            if required.contains(k) { fail vfx_err("writes.${k}: duplicate declaration") }
+            let _ = required.insert(k.clone(), true)
+        }
+    }
+
+    VirBuilder {
+        program: move program
+        initial
+        fields: move schema
+        inputs: move inputs
+        required: move required
+        writes: pe_codec.SortedMap.new<str>()
+        reads: pe_codec.SortedMap.new<bool>()
+        used: pe_codec.SortedMap.new<bool>()
+        locations: Vec.new<std.json.Value>()
+        common: pe_codec.SortedMap.new<VirReg>()
+        cost: 0u64
+    }
+}

@@ -1,0 +1,333 @@
+/// Cells of a level: addresses, distances and names.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Constants (`crates/world/src/levels.rs`, `cells.rs`, `stream.rs`)
+// ---------------------------------------------------------------------------
+
+pub const LEVEL_MAX_SCENES: u64 = 4096u64
+pub const LEVEL_MAX_REFERENCES: u64 = 4096u64
+pub const LEVEL_MAX_TRANSFERS: u64 = 4096u64
+pub const LEVEL_MAX_LEAD: u32 = 600u32
+pub const LEVEL_LOCAL_LIMIT: f32 = 100_000.0f32
+pub const STREAM_MAX_NAMED: u64 = 4096u64
+pub const STREAM_MAX_CELLS: u64 = 1_048_576u64
+pub const STREAM_MAX_LIVE: u32 = 121u32
+pub const STREAM_DEPARTURE_HISTORY: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Integer-Addressed World Cells (`crates/world/src/levels/cells.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CellCoord {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@inline
+@deterministic
+pub fn CellCoord.new(x: i32, y: i32, z: i32) -> CellCoord {
+    CellCoord { x, y, z }
+}
+
+@inline
+@deterministic
+pub fn CellCoord.zero() -> CellCoord {
+    CellCoord { x: 0i32, y: 0i32, z: 0i32 }
+}
+
+@inline
+@deterministic
+pub fn CellCoord.to_array(c: CellCoord) -> [i32; 3] {
+    [c.x, c.y, c.z]
+}
+
+@inline
+@deterministic
+pub fn CellCoord.from_array(a: [i32; 3]) -> CellCoord {
+    CellCoord { x: a[0u64], y: a[1u64], z: a[2u64] }
+}
+
+@inline
+@deterministic
+pub fn cell_cmp(a: CellCoord, b: CellCoord) -> Ordering {
+    if a.x < b.x { return .Less }
+    if a.x > b.x { return .Greater }
+    if a.y < b.y { return .Less }
+    if a.y > b.y { return .Greater }
+    if a.z < b.z { return .Less }
+    if a.z > b.z { return .Greater }
+    .Equal
+}
+
+@inline
+@deterministic
+pub fn i32_abs_diff(a: i32, b: i32) -> u32 {
+    let d: i64 = a.to_i64() - b.to_i64()
+    if d < 0i64 { (-d).to_u32() } else { d.to_u32() }
+}
+
+/// Chebyshev cell distance matching `levels::cells::distance`.
+@inline
+@deterministic
+pub fn cell_distance(a: CellCoord, b: CellCoord) -> u32 {
+    let dx = i32_abs_diff(a.x, b.x)
+    let dy = i32_abs_diff(a.y, b.y)
+    let dz = i32_abs_diff(a.z, b.z)
+    let mxy = if dx > dy { dx } else { dy }
+    if mxy > dz { mxy } else { dz }
+}
+
+@inline
+@deterministic
+pub fn valid_cell_size(size: u32) -> Result<(), str> {
+    if size < 8u32 || size > 2048u32 {
+        return .Err("cells.size must be 8-2048 metres")
+    }
+    .Ok(())
+}
+
+priv fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let sum: i64 = a.to_i64() + b.to_i64()
+    if sum < -2147483648i64 || sum > 2147483647i64 {
+        .None
+    } else {
+        .Some(sum.to_i32())
+    }
+}
+
+/// Canonical cell address: integer cell coordinate + local offset in `[-size/2, size/2)`.
+/// Positions never pass through a global f32 coordinate.
+@derive(Copy, Eq, Show)
+pub struct CellAddress {
+    pub cell: CellCoord
+    pub local: [f32; 3]
+}
+
+@deterministic
+pub fn CellAddress.new(cell: CellCoord, local: [f32; 3], size: u32) -> Result<CellAddress, str> {
+    let _ = valid_cell_size(size)?
+    let s: f64 = size.to_f64()
+    let c_arr: [i32; 3] = cell.to_array()
+    let out_c: [i32; 3] = [0i32; 3]
+    let out_l: [f32; 3] = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let x: f64 = local[i].to_f64()
+        if !std.f64.is_finite(x) || std.f64.abs(x) > LEVEL_LOCAL_LIMIT.to_f64() {
+            return .Err("cell offset must be finite and within 100000 m")
+        }
+        let n_f: f64 = std.f64.floor((x + s * 0.5) / s)
+        let n: i32 = n_f.to_i32()
+        match checked_add_i32(c_arr[i], n) {
+            .Some(next_c) => out_c[i] = next_c
+            .None => return .Err("cell address overflow")
+        }
+        out_l[i] = (x - n.to_f64() * s).to_f32()
+    }
+    .Ok(CellAddress { cell: CellCoord.from_array(out_c), local: out_l })
+}
+
+/// Express this address relative to another cell origin using 64-bit integer subtraction
+/// before converting to metres (exact even near opposite `i32` extremes).
+@deterministic
+pub fn CellAddress.relative(addr: CellAddress, origin: CellCoord, size: u32) -> Result<[f32; 3], str> {
+    let _ = valid_cell_size(size)?
+    let ca = addr.cell.to_array()
+    let oa = origin.to_array()
+    let s: f64 = size.to_f64()
+    let out: [f32; 3] = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let d: i64 = ca[i].to_i64() - oa[i].to_i64()
+        let x: f64 = d.to_f64() * s + addr.local[i].to_f64()
+        if !std.f64.is_finite(x) || std.f64.abs(x) > LEVEL_LOCAL_LIMIT.to_f64() {
+            return .Err("rebased point exceeds the 100000 m local frame")
+        }
+        out[i] = x.to_f32()
+    }
+    .Ok(out)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CellPrefetch {
+    pub distance: f32
+    pub release: f32
+    pub linger_ticks: u32
+    pub max_bytes: u32
+}
+
+pub fn CellPrefetch.default() -> CellPrefetch {
+    CellPrefetch {
+        distance: 8.0f32
+        release: 14.0f32
+        linger_ticks: 24u32
+        max_bytes: 16u32 << 20u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CellRates {
+    pub neighbor_ticks: u32
+    pub distant_ticks: u32
+    pub neighbor_radius: u32
+}
+
+pub fn CellRates.default() -> CellRates {
+    CellRates {
+        neighbor_ticks: 15u32
+        distant_ticks: 120u32
+        neighbor_radius: 1u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackScope {
+    Always
+    Unloaded
+    Resident
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackCommand {
+    Pause
+    Resume
+    Restart
+}
+
+@derive(Eq, Show)
+pub struct ActivityTrack {
+    pub id: str
+    pub entity: str
+    pub owner_level: str
+    pub home: CellCoord = CellCoord.zero()
+    pub from: i32
+    pub to: i32
+    pub step: i32
+    pub every_ticks: u32
+    pub scope: TrackScope
+    pub paused: bool
+}
+
+// ---------------------------------------------------------------------------
+// Implicit Cell Naming & Distance Helpers (`crates/world/src/levels/stream.rs`)
+// ---------------------------------------------------------------------------
+
+/// Canonical implicit cell name: `c{x}_{y}_{z}`.
+pub fn stream_cell_name(c: CellCoord) -> str {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_byte(99u8) // 'c'
+    push_i32_dec(mut out, c.x)
+    out.push_byte(95u8) // '_'
+    push_i32_dec(mut out, c.y)
+    out.push_byte(95u8) // '_'
+    push_i32_dec(mut out, c.z)
+    out.into_str_lossy()
+}
+
+priv fn push_i32_dec(mut out: std.bytes.Bytes, v: i32) {
+    if v == 0i32 {
+        out.push_byte(48u8)
+        return
+    }
+    let n: i64 = v.to_i64()
+    if n < 0i64 {
+        out.push_byte(45u8)
+        n = -n
+    }
+    let digits: [u8; 16] = [0u8; 16]
+    let len: u64 = 0u64
+    while n > 0i64 {
+        digits[len] = (48i64 + (n % 10i64)).to_u8()
+        n = n / 10i64
+        len += 1u64
+    }
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn parse_canonical_i32(raw: [u8], start: u64, end: u64) -> Option<i32> {
+    if start >= end { return .None }
+    if end - start == 1u64 && raw[start] == 48u8 {
+        return .Some(0i32)
+    }
+    let neg = raw[start] == 45u8
+    let p = if neg { start + 1u64 } else { start }
+    if p >= end { return .None }
+    // No leading zeros, no `-0`, no `+1`.
+    if raw[p] < 49u8 || raw[p] > 57u8 { return .None }
+    let acc: i64 = 0i64
+    for i in p..end {
+        let ch = raw[i]
+        if ch < 48u8 || ch > 57u8 { return .None }
+        acc = acc * 10i64 + (ch - 48u8).to_i64()
+        if acc > 2147483648i64 { return .None }
+    }
+    let val = if neg { -acc } else { acc }
+    if val < -2147483648i64 || val > 2147483647i64 { return .None }
+    .Some(val.to_i32())
+}
+
+/// Exact inverse of `stream_cell_name` (`c{x}_{y}_{z}` without `+1`, `01`, or `-0`).
+pub fn stream_parse_cell(s: str) -> Option<CellCoord> {
+    let raw: [u8] = s
+    if raw.len() < 6u64 || raw[0u64] != 99u8 { return .None }
+    let u1: u64 = 0u64
+    let u2: u64 = 0u64
+    let found: u32 = 0u32
+    for i in 1u64..raw.len() {
+        if raw[i] == 95u8 {
+            if found == 0u32 { u1 = i; found = 1u32 }
+            else if found == 1u32 { u2 = i; found = 2u32 }
+            else { return .None }
+        }
+    }
+    if found != 2u32 { return .None }
+    let .Some(x) = parse_canonical_i32(raw, 1u64, u1) else { return .None }
+    let .Some(y) = parse_canonical_i32(raw, u1 + 1u64, u2) else { return .None }
+    let .Some(z) = parse_canonical_i32(raw, u2 + 1u64, raw.len()) else { return .None }
+    .Some(CellCoord { x, y, z })
+}
+
+/// Squared distance in metres from a focus address to the box of `cell`.
+@deterministic
+pub fn stream_gap2(focus: CellAddress, cell: CellCoord, size: u32) -> f64 {
+    let s: f64 = size.to_f64()
+    let half: f64 = s * 0.5
+    let fc = focus.cell.to_array()
+    let cc = cell.to_array()
+    let sum: f64 = 0.0
+    for i in 0u64..3u64 {
+        let o: f64 = (cc[i].to_i64() - fc[i].to_i64()).to_f64() * s - focus.local[i].to_f64()
+        let gap: f64 = std.f64.abs(o) - half
+        if gap > 0.0 {
+            sum += gap * gap
+        }
+    }
+    sum
+}
+
+/// Offset in metres of a cell centre in a frame centred on `origin`.
+@deterministic
+pub fn stream_offset(cell: CellCoord, origin: CellCoord, size: u32) -> [f64; 3] {
+    let s: f64 = size.to_f64()
+    [
+        (cell.x.to_i64() - origin.x.to_i64()).to_f64() * s,
+        (cell.y.to_i64() - origin.y.to_i64()).to_f64() * s,
+        (cell.z.to_i64() - origin.z.to_i64()).to_f64() * s,
+    ]
+}
+
+/// A cell-local point expressed in the floating frame of `origin`.
+@deterministic
+pub fn stream_place(cell: CellCoord, local: [f32; 3], origin: CellCoord, size: u32) -> [f32; 3] {
+    let o = stream_offset(cell, origin, size)
+    [
+        (o[0u64] + local[0u64].to_f64()).to_f32(),
+        (o[1u64] + local[1u64].to_f64()).to_f32(),
+        (o[2u64] + local[2u64].to_f64()).to_f32(),
+    ]
+}

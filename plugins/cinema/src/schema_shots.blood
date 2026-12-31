@@ -1,0 +1,617 @@
+/// Framing, bindings, lights and actor poses of a shot.
+namespace pe_cinema
+
+// ============================================================================
+// Framing Fit & Subject Bindings (`framing.rs`)
+// ============================================================================
+
+@derive(Eq)
+pub struct FramingFit {
+    pub subjects: [str; 2]
+    pub safe: [f64; 4]
+    pub offsets: [f64; 3]
+    pub lens_mm: Option<[f64; 2]>
+    pub locks: Vec<str>
+    pub damping_frames: u32
+}
+
+pub fn FramingFit.clone_fit(f: FramingFit) -> FramingFit {
+    let ls = Vec.with_capacity<str>(f.locks.len())
+    for i in 0u64..f.locks.len() { ls.push(f.locks[i].clone()) }
+    FramingFit {
+        subjects: [f.subjects[0u64].clone(), f.subjects[1u64].clone()]
+        safe: f.safe
+        offsets: f.offsets
+        lens_mm: f.lens_mm
+        locks: move ls
+        damping_frames: f.damping_frames
+    }
+}
+
+pub fn FramingFit.locked(f: FramingFit, key: str) -> bool {
+    for i in 0u64..f.locks.len() {
+        if f.locks[i] == key { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn FramingFit.limits(f: FramingFit) -> pe_math.DVec3 {
+    if f.locked("eye") || f.locked("target") { return pe_math.DVec3.zero() }
+    pe_math.DVec3 {
+        x: if f.locked("truck") { 0.0 } else { f.offsets[0u64] }
+        y: if f.locked("pedestal") { 0.0 } else { f.offsets[1u64] }
+        z: if f.locked("dolly") { 0.0 } else { f.offsets[2u64] }
+    }
+}
+
+pub fn FramingFit.check(f: FramingFit) fails { CinemaError } {
+    if f.subjects[0u64] == f.subjects[1u64] { fail cin_err("two distinct subjects required") }
+    if !valid_rect(f.safe) { fail cin_err("safe must be normalized [left,top,right,bottom]") }
+    for i in 0u64..3u64 {
+        let v = f.offsets[i]
+        if !std.f64.is_finite(v) || v < 0.0 || v > 1000.0 {
+            fail cin_err("offsets must be positive camera limits in metres")
+        }
+    }
+    if f.damping_frames > MAX_DAMPING_FRAMES {
+        fail cin_err("dampingFrames may average 0–24 preceding film poses")
+    }
+    for i in 0u64..f.locks.len() {
+        let k = f.locks[i]
+        let ok = k == "eye" || k == "target" || k == "orientation" || k == "lens"
+            || k == "focalMm" || k == "truck" || k == "pedestal" || k == "dolly"
+        if !ok { fail cin_err("unknown lock ${k}") }
+    }
+    if f.lens_mm is .Some(lr) {
+        let lo = lr[0u64]
+        let hi = lr[1u64]
+        if !std.f64.is_finite(lo) || !std.f64.is_finite(hi) || lo < 1.0 || hi > 1000.0 || lo > hi {
+            fail cin_err("invalid permitted lens range")
+        }
+    }
+}
+
+pub fn FramingFit.from_json(v: std.json.Value) -> FramingFit fails { CinemaError } {
+    check_unknown_fields(v, ["subjects", "safe", "offsets", "maxOffset", "lensMm", "locks", "dampingFrames"], "framing")?
+    let .Some(sv) = jread_str_vec(v, "subjects", "framing")? else { fail cin_err("framing missing subjects") }
+    if sv.len() != 2u64 { fail cin_err("framing.subjects must have exactly 2 subject IDs") }
+    let safe = jread_vec4_f64(v, "safe", default_safe(), "framing")?
+    let offsets: [f64; 3] = if jhas(v, "offsets") {
+        jread_vec3_f64(v, "offsets", [4.0, 3.0, 12.0], "framing")?
+    } else if jhas(v, "maxOffset") {
+        jread_vec3_f64(v, "maxOffset", [4.0, 3.0, 12.0], "framing")?
+    } else {
+        [4.0, 3.0, 12.0]
+    }
+    let lens_mm: Option<[f64; 2]> = if jhas(v, "lensMm") {
+        match jget(v, "lensMm") {
+            .None | .Some(.Null) => .None
+            _ => .Some(jread_vec2_f64(v, "lensMm", [20.0, 80.0], "framing")?)
+        }
+    } else { .None }
+    let locks = match jread_str_vec(v, "locks", "framing")? {
+        .Some(xs) => move xs
+        .None => Vec.new<str>()
+    }
+    let damping_frames = jread_u32(v, "dampingFrames", 0u32, "framing")?
+    FramingFit {
+        subjects: [sv[0u64].clone(), sv[1u64].clone()]
+        safe, offsets, lens_mm, locks: move locks, damping_frames
+    }
+}
+
+pub fn FramingFit.to_json(f: FramingFit) -> std.json.Value {
+    let o = JObj.new()
+    let subs = Vec.with_capacity<std.json.Value>(2u64)
+    subs.push(jstr(f.subjects[0u64]))
+    subs.push(jstr(f.subjects[1u64]))
+    o.put("subjects", jlist(move subs))
+    o.put("safe", jvec4_f64(f.safe))
+    o.put("offsets", jvec3_f64(f.offsets))
+    if f.lens_mm is .Some(lr) { o.put("lensMm", jvec2_f64(lr)) }
+    if !f.locks.is_empty() {
+        let ls = Vec.with_capacity<std.json.Value>(f.locks.len())
+        for i in 0u64..f.locks.len() { ls.push(jstr(f.locks[i])) }
+        o.put("locks", jlist(move ls))
+    }
+    o.put("dampingFrames", ju32(f.damping_frames))
+    o.build()
+}
+
+@derive(Eq, Show)
+pub struct RigAttachment {
+    pub part: str
+    pub node: Option<str>
+    pub role: Option<str>
+    pub socket: Option<str>
+}
+
+pub fn RigAttachment.clone_rig(r: RigAttachment) -> RigAttachment {
+    RigAttachment {
+        part: r.part.clone()
+        node: match r.node { .Some(s) => .Some(s.clone()), .None => .None }
+        role: match r.role { .Some(s) => .Some(s.clone()), .None => .None }
+        socket: match r.socket { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+pub fn RigAttachment.check(r: RigAttachment) fails { CinemaError } {
+    let count: u32 = 0u32
+    if r.node is .Some(s) {
+        count += 1u32
+        if s.is_empty() || s.len() > 256u64 { fail cin_err("rig requires non-empty node <= 256 bytes") }
+    }
+    if r.role is .Some(s) {
+        count += 1u32
+        if s.is_empty() || s.len() > 256u64 { fail cin_err("rig requires non-empty role <= 256 bytes") }
+    }
+    if r.socket is .Some(s) {
+        count += 1u32
+        if s.is_empty() || s.len() > 256u64 { fail cin_err("rig requires non-empty socket <= 256 bytes") }
+    }
+    if count != 1u32 { fail cin_err("rig requires exactly one node, role or socket") }
+    if r.part.len() > 320u64 { fail cin_err("oversized Visual part address") }
+}
+
+pub fn RigAttachment.from_json(v: std.json.Value) -> RigAttachment fails { CinemaError } {
+    check_unknown_fields(v, ["part", "node", "role", "socket"], "rig")?
+    RigAttachment {
+        part: jread_str(v, "part", "Visual", "rig")?
+        node: jread_opt_str(v, "node", "rig")?
+        role: jread_opt_str(v, "role", "rig")?
+        socket: jread_opt_str(v, "socket", "rig")?
+    }
+}
+
+pub fn RigAttachment.to_json(r: RigAttachment) -> std.json.Value {
+    let o = JObj.new()
+    o.put("part", jstr(r.part))
+    if r.node is .Some(s) { o.put("node", jstr(s)) }
+    if r.role is .Some(s) { o.put("role", jstr(s)) }
+    if r.socket is .Some(s) { o.put("socket", jstr(s)) }
+    o.build()
+}
+
+@derive(Eq)
+pub struct Binding {
+    pub rig: Option<RigAttachment>
+    pub entity: str
+    pub socket: Option<str>
+    pub offset: [f64; 3]
+    pub center: Option<[f64; 3]>
+    pub size: Option<[f64; 3]>
+    pub screen: Option<[f64; 2]>
+    pub part: Option<str>
+}
+
+pub fn Binding.for_entity(entity: str) -> Binding {
+    Binding {
+        rig: .None, entity: entity.clone(), socket: .None,
+        offset: [0.0, 0.0, 0.0], center: .None, size: .None, screen: .None, part: .None
+    }
+}
+
+pub fn Binding.clone_binding(b: Binding) -> Binding {
+    Binding {
+        rig: match b.rig { .Some(r) => .Some(r.clone_rig()), .None => .None }
+        entity: b.entity.clone()
+        socket: match b.socket { .Some(s) => .Some(s.clone()), .None => .None }
+        offset: b.offset
+        center: b.center
+        size: b.size
+        screen: b.screen
+        part: match b.part { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+pub fn Binding.check(b: Binding, name: str) fails { CinemaError } {
+    if !pe_plugin.valid_id(name) || !pe_plugin.valid_id(b.entity) {
+        fail cin_err("invalid binding ${name}")
+    }
+    if b.rig is .Some(rig) {
+        if b.socket is .Some(_) || b.part is .Some(_) {
+            fail cin_err("binding ${name} must choose rig or an estimated socket/part")
+        }
+        rig.check()?
+    }
+    if b.socket is .Some(s) {
+        if !known_socket(s) { fail cin_err("unknown anchor socket on ${name}") }
+    }
+    if b.part is .Some(p) {
+        if p != "full" { fail cin_err("invalid part on ${name}") }
+    }
+    for i in 0u64..3u64 {
+        if !std.f64.is_finite(b.offset[i]) || std.f64.abs(b.offset[i]) > 1000.0 {
+            fail cin_err("invalid binding offset on ${name}")
+        }
+    }
+    if b.center is .Some(c) {
+        for i in 0u64..3u64 {
+            if !std.f64.is_finite(c[i]) || std.f64.abs(c[i]) > 1000.0 {
+                fail cin_err("invalid binding center on ${name}")
+            }
+        }
+    }
+    if b.size is .Some(sz) {
+        for i in 0u64..3u64 {
+            if !std.f64.is_finite(sz[i]) || sz[i] < 0.001 || sz[i] > 2000.0 {
+                fail cin_err("invalid size on ${name}")
+            }
+        }
+    }
+    if b.screen is .Some(sc) {
+        for i in 0u64..2u64 {
+            if !std.f64.is_finite(sc[i]) || sc[i] < 0.0 || sc[i] > 1.0 {
+                fail cin_err("screen anchor on ${name} must use normalized coordinates")
+            }
+        }
+    }
+}
+
+pub fn Binding.from_json(v: std.json.Value) -> Binding fails { CinemaError } {
+    check_unknown_fields(v, ["rig", "entity", "socket", "offset", "center", "size", "screen", "part"], "binding")?
+    let entity = jread_req_str(v, "entity", "binding")?
+    let rig: Option<RigAttachment> = match jget(v, "rig") {
+        .None | .Some(.Null) => .None
+        .Some(rv) => .Some(RigAttachment.from_json(rv)?)
+    }
+    let center: Option<[f64; 3]> = if jhas(v, "center") {
+        match jget(v, "center") {
+            .None | .Some(.Null) => .None
+            _ => .Some(jread_vec3_f64(v, "center", [0.0, 0.0, 0.0], "binding")?)
+        }
+    } else { .None }
+    let size: Option<[f64; 3]> = if jhas(v, "size") {
+        match jget(v, "size") {
+            .None | .Some(.Null) => .None
+            _ => .Some(jread_vec3_f64(v, "size", [1.0, 1.0, 1.0], "binding")?)
+        }
+    } else { .None }
+    let screen: Option<[f64; 2]> = if jhas(v, "screen") {
+        match jget(v, "screen") {
+            .None | .Some(.Null) => .None
+            _ => .Some(jread_vec2_f64(v, "screen", [0.5, 0.5], "binding")?)
+        }
+    } else { .None }
+    Binding {
+        rig, entity,
+        socket: jread_opt_str(v, "socket", "binding")?
+        offset: jread_vec3_f64(v, "offset", [0.0, 0.0, 0.0], "binding")?
+        center, size, screen,
+        part: jread_opt_str(v, "part", "binding")?
+    }
+}
+
+pub fn Binding.to_json(b: Binding) -> std.json.Value {
+    let o = JObj.new()
+    if b.rig is .Some(r) { o.put("rig", r.to_json()) }
+    o.put("entity", jstr(b.entity))
+    if b.socket is .Some(s) { o.put("socket", jstr(s)) }
+    o.put("offset", jvec3_f64(b.offset))
+    if b.center is .Some(c) { o.put("center", jvec3_f64(c)) }
+    if b.size is .Some(sz) { o.put("size", jvec3_f64(sz)) }
+    if b.screen is .Some(sc) { o.put("screen", jvec2_f64(sc)) }
+    if b.part is .Some(p) { o.put("part", jstr(p)) }
+    o.build()
+}
+
+@derive(Eq, Show)
+pub struct SubjectShape {
+    pub entity: str
+    pub socket: str
+    pub source: str
+    pub center: pe_math.DVec3
+    pub half: pe_math.DVec3
+    pub anchor: pe_math.DVec3
+    pub tags: Vec<u32>
+    pub desired: [f64; 2]
+}
+
+@deterministic
+pub fn SubjectShape.points(s: SubjectShape, pose: Pose) -> [pe_math.DVec3; 8] {
+    let raw = Box3 { lo: s.center.sub(s.half), hi: s.center.add(s.half) }.points()
+    [
+        pose.transform(raw[0u64]), pose.transform(raw[1u64]),
+        pose.transform(raw[2u64]), pose.transform(raw[3u64]),
+        pose.transform(raw[4u64]), pose.transform(raw[5u64]),
+        pose.transform(raw[6u64]), pose.transform(raw[7u64]),
+    ]
+}
+
+// ============================================================================
+// Shot Lights (`lights.rs` & `world/src/sequence/lights.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SpotCone {
+    pub direction: [f32; 3]
+    pub inner: f32
+    pub outer: f32
+}
+
+@deterministic
+pub fn SpotCone.valid(s: SpotCone) -> bool {
+    let d = pe_math.Vec3.from_array(s.direction)
+    d.is_finite() && std.f32.abs(d.length() - 1.0f32) < 0.01f32
+        && std.f32.is_finite(s.inner) && std.f32.is_finite(s.outer)
+        && s.inner >= 0.0f32 && s.outer <= 89.0f32 && s.outer >= s.inner + 0.09999f32
+}
+
+pub fn SpotCone.to_json(s: SpotCone) -> std.json.Value {
+    let o = JObj.new()
+    o.put("direction", jvec3_f32(s.direction))
+    o.put("inner", jf32(s.inner))
+    o.put("outer", jf32(s.outer))
+    o.build()
+}
+
+@derive(Eq)
+pub enum LightCue {
+    Dim { id: str, source: str, dimmer: f64 }
+    Add {
+        id: str
+        position: [f64; 3]
+        camera_relative: bool
+        linear_rgb: [f64; 3]
+        lumens: f64
+        radius: f64
+        scattering: f64
+        spot: Option<SpotCone>
+        target: Option<[f64; 3]>
+    }
+}
+
+pub fn LightCue.id(c: LightCue) -> str {
+    match c {
+        .Dim { id, .. } => id.clone()
+        .Add { id, .. } => id.clone()
+    }
+}
+
+pub fn LightCue.clone_cue(c: LightCue) -> LightCue {
+    match c {
+        .Dim { id, source, dimmer } => LightCue.Dim { id: id.clone(), source: source.clone(), dimmer }
+        .Add { id, position, camera_relative, linear_rgb, lumens, radius, scattering, spot, target } =>
+            LightCue.Add { id: id.clone(), position, camera_relative, linear_rgb, lumens, radius, scattering, spot, target }
+    }
+}
+
+pub fn LightCue.to_json(c: LightCue) -> std.json.Value {
+    match c {
+        .Dim { id, source, dimmer } => {
+            let o = JObj.new()
+            o.put("mode", jstr("dim"))
+            o.put("id", jstr(id))
+            o.put("source", jstr(source))
+            o.put("dimmer", jf64(dimmer))
+            o.build()
+        }
+        .Add { id, position, linear_rgb, lumens, radius, scattering, spot, .. } => {
+            let o = JObj.new()
+            o.put("mode", jstr("add"))
+            o.put("id", jstr(id))
+            o.put("position", jvec3_f64(position))
+            o.put("linearRgb", jvec3_f64(linear_rgb))
+            o.put("lumens", jf64(lumens))
+            o.put("radius", jf64(radius))
+            o.put("scattering", jf64(scattering))
+            o.put("spot", match spot { .Some(sp) => sp.to_json(), .None => jnull() })
+            o.build()
+        }
+    }
+}
+
+pub struct LightFixture {
+    pub source: Option<str>
+    pub color: Option<str>
+    pub follow: Option<str>
+    pub look_at: Option<str>
+    pub camera_relative: bool
+    pub local: bool
+    pub tracks: pe_codec.SortedMap<Track>
+}
+
+pub fn LightFixture.clone_fixture(f: LightFixture) -> LightFixture {
+    let ts = pe_codec.SortedMap.with_capacity<Track>(f.tracks.len())
+    for i in 0u64..f.tracks.len() {
+        if f.tracks.key_at(i) is .Some(k) && f.tracks.val_at_view(i) is .Some(v) {
+            let _ = ts.insert(k.to_owned(), v.clone_track())
+        }
+    }
+    LightFixture {
+        source: match f.source { .Some(s) => .Some(s.clone()), .None => .None }
+        color: match f.color { .Some(s) => .Some(s.clone()), .None => .None }
+        follow: match f.follow { .Some(s) => .Some(s.clone()), .None => .None }
+        look_at: match f.look_at { .Some(s) => .Some(s.clone()), .None => .None }
+        camera_relative: f.camera_relative
+        local: f.local
+        tracks: move ts
+    }
+}
+
+pub fn LightFixture.is_spot(f: LightFixture) -> bool {
+    f.look_at is .Some(_) || f.tracks.contains("target")
+}
+
+pub fn LightFixture.from_json(v: std.json.Value) -> LightFixture fails { CinemaError } {
+    check_unknown_fields(v, ["source", "color", "follow", "lookAt", "cameraRelative", "local", "tracks"], "light")?
+    let tracks = pe_codec.SortedMap.new<Track>()
+    if jget(v, "tracks") is .Some(tj) {
+        match tj {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let _ = tracks.insert(keys[i].clone(), Track.from_json(values[i])?)
+                }
+            }
+            _ => fail cin_err("light.tracks must be an object")
+        }
+    }
+    LightFixture {
+        source: jread_opt_str(v, "source", "light")?
+        color: jread_opt_str(v, "color", "light")?
+        follow: jread_opt_str(v, "follow", "light")?
+        look_at: jread_opt_str(v, "lookAt", "light")?
+        camera_relative: jread_bool(v, "cameraRelative", false, "light")?
+        local: jread_bool(v, "local", false, "light")?
+        tracks: move tracks
+    }
+}
+
+pub fn LightFixture.to_json(f: LightFixture) -> std.json.Value {
+    let o = JObj.new()
+    if f.source is .Some(s) { o.put("source", jstr(s)) }
+    if f.color is .Some(s) { o.put("color", jstr(s)) }
+    if f.follow is .Some(s) { o.put("follow", jstr(s)) }
+    if f.look_at is .Some(s) { o.put("lookAt", jstr(s)) }
+    o.put("cameraRelative", jbool(f.camera_relative))
+    o.put("local", jbool(f.local))
+    let to = JObj.new()
+    for i in 0u64..f.tracks.len() {
+        if f.tracks.key_at(i) is .Some(tk) && f.tracks.val_at_view(i) is .Some(tv) {
+            to.put(tk.to_owned(), tv.to_json())
+        }
+    }
+    o.put("tracks", to.build())
+    o.build()
+}
+
+// ============================================================================
+// Actor Pose Controls (`acting/controls.rs`)
+// ============================================================================
+
+pub struct PoseLayer {
+    pub clip: str
+    pub mask: Option<str>
+    pub seconds: Option<Track>
+    pub weight: Option<Track>
+    pub looping: bool
+    pub additive: bool
+}
+
+pub fn PoseLayer.clone_pl(l: PoseLayer) -> PoseLayer {
+    PoseLayer {
+        clip: l.clip.clone()
+        mask: match l.mask { .Some(s) => .Some(s.clone()), .None => .None }
+        seconds: match l.seconds { .Some(t) => .Some(t.clone_track()), .None => .None }
+        weight: match l.weight { .Some(t) => .Some(t.clone_track()), .None => .None }
+        looping: l.looping, additive: l.additive
+    }
+}
+
+pub struct PoseJoint {
+    pub node: str
+    pub translation: Option<Track>
+    pub rotation: Option<Track>
+    pub scale: Option<Track>
+    pub weight: Option<Track>
+    pub additive: bool
+    pub after_ik: bool
+}
+
+pub fn PoseJoint.clone_pj(j: PoseJoint) -> PoseJoint {
+    PoseJoint {
+        node: j.node.clone()
+        translation: match j.translation { .Some(t) => .Some(t.clone_track()), .None => .None }
+        rotation: match j.rotation { .Some(t) => .Some(t.clone_track()), .None => .None }
+        scale: match j.scale { .Some(t) => .Some(t.clone_track()), .None => .None }
+        weight: match j.weight { .Some(t) => .Some(t.clone_track()), .None => .None }
+        additive: j.additive, after_ik: j.after_ik
+    }
+}
+
+pub struct PoseLook {
+    pub node: str
+    pub target: Track
+    pub axis: Option<[f32; 3]>
+    pub limit: Option<f32>
+    pub weight: Option<Track>
+}
+
+pub fn PoseLook.clone_plook(l: PoseLook) -> PoseLook {
+    PoseLook {
+        node: l.node.clone(), target: l.target.clone_track(), axis: l.axis, limit: l.limit,
+        weight: match l.weight { .Some(t) => .Some(t.clone_track()), .None => .None }
+    }
+}
+
+pub struct PoseIk {
+    pub root: str
+    pub joint: str
+    pub end: str
+    pub target: Track
+    pub pole: Option<Track>
+    pub weight: Option<Track>
+}
+
+pub fn PoseIk.clone_pik(k: PoseIk) -> PoseIk {
+    PoseIk {
+        root: k.root.clone(), joint: k.joint.clone(), end: k.end.clone(),
+        target: k.target.clone_track(),
+        pole: match k.pole { .Some(t) => .Some(t.clone_track()), .None => .None }
+        weight: match k.weight { .Some(t) => .Some(t.clone_track()), .None => .None }
+    }
+}
+
+pub struct PoseMorph {
+    pub node: str
+    pub target: str
+    pub weight: Track
+    pub mix: Option<Track>
+}
+
+pub fn PoseMorph.clone_pm(m: PoseMorph) -> PoseMorph {
+    PoseMorph {
+        node: m.node.clone(), target: m.target.clone(), weight: m.weight.clone_track(),
+        mix: match m.mix { .Some(t) => .Some(t.clone_track()), .None => .None }
+    }
+}
+
+pub struct PoseTrack {
+    pub part: str
+    pub inherit: bool
+    pub layers: Vec<PoseLayer>
+    pub joints: Vec<PoseJoint>
+    pub look: Vec<PoseLook>
+    pub ik: Vec<PoseIk>
+    pub morphs: Vec<PoseMorph>
+}
+
+pub fn PoseTrack.clone_pt(p: PoseTrack) -> PoseTrack {
+    let ls = Vec.with_capacity<PoseLayer>(p.layers.len())
+    for i in 0u64..p.layers.len() { ls.push(p.layers[i].clone_pl()) }
+    let js = Vec.with_capacity<PoseJoint>(p.joints.len())
+    for i in 0u64..p.joints.len() { js.push(p.joints[i].clone_pj()) }
+    let lks = Vec.with_capacity<PoseLook>(p.look.len())
+    for i in 0u64..p.look.len() { lks.push(p.look[i].clone_plook()) }
+    let iks = Vec.with_capacity<PoseIk>(p.ik.len())
+    for i in 0u64..p.ik.len() { iks.push(p.ik[i].clone_pik()) }
+    let ms = Vec.with_capacity<PoseMorph>(p.morphs.len())
+    for i in 0u64..p.morphs.len() { ms.push(p.morphs[i].clone_pm()) }
+    PoseTrack { part: p.part.clone(), inherit: p.inherit, layers: move ls, joints: move js, look: move lks, ik: move iks, morphs: move ms }
+}
+
+pub fn PoseTrack.has_animation(p: PoseTrack) -> bool {
+    !p.inherit || !p.layers.is_empty() || !p.look.is_empty() || !p.ik.is_empty() || !p.morphs.is_empty()
+}
+
+pub struct ActorOverride {
+    pub pose: Option<PoseTrack>
+    pub clip: Option<str>
+    pub tracks: pe_codec.SortedMap<Track>
+}
+
+pub fn ActorOverride.clone_actor(a: ActorOverride) -> ActorOverride {
+    let ts = pe_codec.SortedMap.with_capacity<Track>(a.tracks.len())
+    for i in 0u64..a.tracks.len() {
+        if a.tracks.key_at(i) is .Some(k) && a.tracks.val_at_view(i) is .Some(v) {
+            let _ = ts.insert(k.to_owned(), v.clone_track())
+        }
+    }
+    ActorOverride {
+        pose: match a.pose { .Some(p) => .Some(p.clone_pt()), .None => .None }
+        clip: match a.clip { .Some(c) => .Some(c.clone()), .None => .None }
+        tracks: move ts
+    }
+}

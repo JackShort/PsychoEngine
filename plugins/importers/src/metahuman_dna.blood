@@ -1,0 +1,193 @@
+/// Reads character `.dna` files and the names of their parts and detail levels.
+namespace pe_importers
+
+// ============================================================================
+// 6. MetaHuman `.dna` Binary Parser & Naming (`metahuman/{dna.rs, names.rs}`)
+// ============================================================================
+
+/// True when `bytes` starts with the binary MetaHuman DNA file signature (`b"DNA"`).
+pub fn is_dna_binary(bytes: [u8]) -> bool {
+    bytes.len() >= 3u64 && bytes[0u64] == 68u8 && bytes[1u64] == 78u8 && bytes[2u64] == 65u8
+}
+
+pub struct MetaHumanDnaSummary {
+    pub generation: u16
+    pub version: u16
+    pub name: str
+    pub translation_unit: u16
+    pub rotation_unit: u16
+    pub lod_count: u16
+    pub gui_controls: Vec<str>
+    pub raw_controls: Vec<str>
+    pub joints: Vec<str>
+    pub blend_shapes: Vec<str>
+    pub animated_maps: Vec<str>
+}
+
+priv fn dna_u16_be(b: [u8], mut at: u64) -> u16 fails { ImportError } {
+    if at + 2u64 > b.len() { fail .Truncated { reason: "unexpected end of MetaHuman DNA file" } }
+    let v = (b[at].to_u16() << 8u16) | b[at + 1u64].to_u16()
+    at += 2u64
+    v
+}
+
+priv fn dna_u32_be(b: [u8], mut at: u64) -> u32 fails { ImportError } {
+    if at + 4u64 > b.len() { fail .Truncated { reason: "unexpected end of MetaHuman DNA file" } }
+    let v = (b[at].to_u32() << 24u32) | (b[at + 1u64].to_u32() << 16u32)
+        | (b[at + 2u64].to_u32() << 8u32) | b[at + 3u64].to_u32()
+    at += 4u64
+    v
+}
+
+priv fn dna_str_be(b: [u8], mut at: u64) -> str fails { ImportError } {
+    let n = dna_u32_be(b, mut at)?.to_u64()
+    if n > 4096u64 { fail .LimitExceeded { reason: "DNA string exceeds 4096 bytes" } }
+    if n > b.len() - at { fail .Truncated { reason: "unexpected end of MetaHuman DNA file" } }
+    let s = std.text.from_utf8_lossy(b[at..at + n])
+    at += n
+    s
+}
+
+priv fn dna_vec_str_be(b: [u8], mut at: u64) -> Vec<str> fails { ImportError } {
+    let n = dna_u32_be(b, mut at)?.to_u64()
+    if n > 65536u64 { fail .LimitExceeded { reason: "DNA string list exceeds budget" } }
+    let out = Vec.with_capacity<str>(n)
+    for _i in 0u64..n { out.push(dna_str_be(b, mut at)?) }
+    out
+}
+
+/// Parses big-endian binary MetaHuman `.dna` v2.1 (`SectionLookupTable`) and v2.2..=2.8
+/// (`IndexTable`) descriptor and definition headers strictly within memory limits.
+pub fn parse_metahuman_dna(bytes: [u8]) -> MetaHumanDnaSummary fails { ImportError } {
+    if bytes.len() < 11u64 || !is_dna_binary(bytes) {
+        fail .InvalidFormat { reason: "truncated or invalid MetaHuman DNA header" }
+    }
+    let at: u64 = 3u64
+    let generation = dna_u16_be(bytes, mut at)?
+    let version = dna_u16_be(bytes, mut at)?
+    if generation != 2u16 || version < 1u16 || version > 8u16 {
+        fail .Unsupported { reason: "unsupported MetaHuman DNA version ${generation}.${version}" }
+    }
+    let desc_off: u64 = 0u64
+    let def_off: u64 = 0u64
+    let def_end: u64 = bytes.len()
+    if version == 1u16 {
+        // v2.1 SectionLookupTable: 11 u32 offsets (descriptor, definition, behavior, ...)
+        desc_off = dna_u32_be(bytes, mut at)?.to_u64()
+        def_off = dna_u32_be(bytes, mut at)?.to_u64()
+        let beh_off = dna_u32_be(bytes, mut at)?.to_u64()
+        if beh_off > def_off && beh_off <= bytes.len() { def_end = beh_off }
+    } else {
+        // v2.2+ tagged IndexTable: count(u32) then entries of (id: str, version: u32, offset: u32, size: u32)
+        let n_sec = dna_u32_be(bytes, mut at)?.to_u64()
+        if n_sec > 256u64 { fail .LimitExceeded { reason: "DNA section count exceeds 256" } }
+        for _s in 0u64..n_sec {
+            let sid = dna_str_be(bytes, mut at)?
+            let _sv = dna_u32_be(bytes, mut at)?
+            let soff = dna_u32_be(bytes, mut at)?.to_u64()
+            let ssz = dna_u32_be(bytes, mut at)?.to_u64()
+            if sid == "desc" || sid == "descriptor" { desc_off = soff }
+            else if sid == "defn" || sid == "definition" {
+                def_off = soff
+                if soff + ssz <= bytes.len() { def_end = soff + ssz }
+            }
+        }
+    }
+    if desc_off == 0u64 || desc_off >= bytes.len() {
+        fail .InvalidData { reason: "MetaHuman DNA missing descriptor section" }
+    }
+    let dat = desc_off
+    let name = dna_str_be(bytes, mut dat)?
+    let _archetype = dna_u16_be(bytes, mut dat)?
+    let _gender = dna_u16_be(bytes, mut dat)?
+    let _age = dna_u16_be(bytes, mut dat)?
+    let _meta_n = dna_u32_be(bytes, mut dat)?
+    for _m in 0u32.._meta_n { let _k = dna_str_be(bytes, mut dat)?; let _v = dna_str_be(bytes, mut dat)? }
+    let translation_unit = dna_u16_be(bytes, mut dat)?
+    let rotation_unit = dna_u16_be(bytes, mut dat)?
+    let _coord_x = dna_u16_be(bytes, mut dat)?; let _coord_y = dna_u16_be(bytes, mut dat)?; let _coord_z = dna_u16_be(bytes, mut dat)?
+    let lod_count = dna_u16_be(bytes, mut dat)?
+
+    let gui_controls = Vec.new<str>()
+    let raw_controls = Vec.new<str>()
+    let joints = Vec.new<str>()
+    let blend_shapes = Vec.new<str>()
+    let animated_maps = Vec.new<str>()
+    if def_off > 0u64 && def_off < def_end {
+        let df = def_off
+        // Skip LOD mappings (4 mappings in DNA v2 definition: gui, raw, joint, blendshape, animated_map)
+        // or read string tables when present directly in compact definitions
+        let try_strs = try dna_vec_str_be(bytes, mut df)
+        if try_strs is .Ok(gc) {
+            gui_controls = move gc
+            if df < def_end { raw_controls = dna_vec_str_be(bytes, mut df) catch { _ => Vec.new<str>() } }
+            if df < def_end { joints = dna_vec_str_be(bytes, mut df) catch { _ => Vec.new<str>() } }
+            if df < def_end { blend_shapes = dna_vec_str_be(bytes, mut df) catch { _ => Vec.new<str>() } }
+            if df < def_end { animated_maps = dna_vec_str_be(bytes, mut df) catch { _ => Vec.new<str>() } }
+        }
+    }
+
+    MetaHumanDnaSummary {
+        generation, version, name, translation_unit, rotation_unit, lod_count,
+        gui_controls: move gui_controls, raw_controls: move raw_controls,
+        joints: move joints, blend_shapes: move blend_shapes, animated_maps: move animated_maps,
+    }
+}
+
+/// Extracts the LOD index from MetaHuman naming (`head_lod3_mesh`, `SKM_Face_LOD2`, `Body_LOD_1`).
+pub fn metahuman_lod_from_name(name: str) -> Option<u64> {
+    let b: [u8] = name
+    let n = b.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let c0 = b[i] | 32u8; let c1 = b[i + 1u64] | 32u8; let c2 = b[i + 2u64] | 32u8
+        if c0 == 108u8 && c1 == 111u8 && c2 == 100u8 { // "lod"
+            let j = i + 3u64
+            while j < n && b[j] == 95u8 { j += 1u64 }
+            let val: u64 = 0u64
+            let digits: u64 = 0u64
+            while j < n && b[j] >= 48u8 && b[j] <= 57u8 {
+                val = val * 10u64 + (b[j] - 48u8).to_u64()
+                digits += 1u64
+                j += 1u64
+            }
+            if digits > 0u64 && val < 16u64 { return .Some(val) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Classifies a MetaHuman mesh/material name into its canonical part label.
+pub fn metahuman_part_from_name(name: str) -> str {
+    let b: [u8] = name
+    let low = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        low.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    let s = std.text.from_utf8_lossy(low.view_of())
+    let has_sub = |needle: str| -> bool {
+        let hb: [u8] = s; let nb: [u8] = needle
+        if nb.len() > hb.len() { return false }
+        for i in 0u64..(hb.len() - nb.len() + 1u64) {
+            let ok = true
+            for j in 0u64..nb.len() { if hb[i + j] != nb[j] { ok = false; break } }
+            if ok { return true }
+        }
+        false
+    }
+    if has_sub("eyelash") || has_sub("lash") { return "eyelashes" }
+    if has_sub("eyeshell") || has_sub("eyeocclusion") { return "eyeshell" }
+    if has_sub("eyeedge") || has_sub("lacrimal") || has_sub("tearline") { return "eyeEdge" }
+    if has_sub("saliva") { return "saliva" }
+    if has_sub("cartilage") { return "cartilage" }
+    if has_sub("teeth") || has_sub("tooth") || has_sub("tongue") || has_sub("gums") { return "teeth" }
+    if has_sub("cards") || has_sub("card") { return "hairCards" }
+    if has_sub("hair") || has_sub("groom") || has_sub("beard") || has_sub("eyebrow") { return "hairMesh" }
+    if has_sub("eye") || has_sub("iris") || has_sub("sclera") { return "eye" }
+    if has_sub("head") || has_sub("face") { return "head" }
+    if has_sub("body") || has_sub("torso") { return "body" }
+    if has_sub("shirt") || has_sub("pants") || has_sub("shoes") || has_sub("jacket") || has_sub("cloth") { return "clothing" }
+    "other"
+}

@@ -1,0 +1,704 @@
+/// Casts one moving body against another between two ticks.
+namespace world
+
+priv const MAX_ISLAND_IMPACTS: u64 = 32u64
+priv const MAX_ESCALATION_ROUNDS: u64 = 4u64
+priv const CCD_CAST_PARALLEL_THRESHOLD: u64 = 16u64
+priv const CCD_ISLAND_PARALLEL_THRESHOLD: u64 = 2u64
+
+@derive(Copy)
+priv struct BodyMotion {
+    p: pe_math.DVec3
+    q: pe_math.DQuat
+    travel: pe_math.DVec3
+    spin: pe_math.DVec3
+    center: pe_math.DVec3
+}
+
+@deterministic
+@inline(always)
+priv fn rigid_motion(r: Rigid, dt: f64) -> BodyMotion {
+    let still = !r.enabled || r.sleeping || (r.kind is .Static)
+    BodyMotion {
+        p: r.origin()
+        q: r.q
+        travel: if still { pe_math.DVec3.zero() } else { r.v.scale(dt) }
+        spin: if still { pe_math.DVec3.zero() } else { r.w.scale(dt) }
+        center: r.com
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn BodyMotion.at(m: BodyMotion, t: f64) -> (pe_math.DVec3, pe_math.DQuat) {
+    let q_t = if dvec3_is_zero(m.spin) {
+        m.q
+    } else {
+        dquat_from_scaled_axis(m.spin.scale(t)).mul_quat(m.q).normalize()
+    }
+    let p_t = m.p.add(m.travel.scale(t))
+    if !dvec3_is_zero(m.center) {
+        p_t = p_t.add(m.q.mul_vec3(m.center).sub(q_t.mul_vec3(m.center)))
+    }
+    (p_t, q_t)
+}
+
+@deterministic
+@inline(always)
+priv fn BodyMotion.pivot(m: BodyMotion) -> pe_math.DVec3 {
+    m.p.add(m.q.mul_vec3(m.center))
+}
+
+@deterministic
+priv fn piece_angular_radius(shape: Shape, built: Built, piece: u64) -> f64 {
+    match built {
+        .Hulls { set } => {
+            if set.hulls[piece].curve is .Some(f) {
+                f.radius()
+            } else {
+                let r2 = 0.0
+                for i in 0u64..set.hulls[piece].corners.points.len() {
+                    let d2 = set.hulls[piece].corners.points[i].length_squared()
+                    if d2 > r2 { r2 = d2 }
+                }
+                std.f64.sqrt(r2)
+            }
+        }
+        _ => shape_angular_radius(shape, built)
+    }
+}
+
+@deterministic
+priv fn piece_angular_travel(shape: Shape, built: Built, piece: u64, q: pe_math.DQuat, w: pe_math.DVec3) -> f64 {
+    if dvec3_is_zero(w) { return 0.0 }
+    match built {
+        .Hulls { set } => {
+            let axis = q.conjugate().mul_vec3(w)
+            if set.hulls[piece].curve is .Some(f) {
+                f.turning(axis)
+            } else {
+                let best = 0.0
+                for i in 0u64..set.hulls[piece].corners.points.len() {
+                    let s = axis.cross(set.hulls[piece].corners.points[i]).length_squared()
+                    if s > best { best = s }
+                }
+                std.f64.sqrt(best)
+            }
+        }
+        _ => shape_angular_travel(shape, built, q, w)
+    }
+}
+
+@deterministic
+priv fn motion_radius(shape: Shape, built: Built, piece: u64, m: BodyMotion) -> f64 {
+    piece_angular_radius(shape, built, piece) + m.center.length()
+}
+
+@deterministic
+priv fn motion_angular_bound(shape: Shape, built: Built, piece: u64, m: BodyMotion) -> f64 {
+    if dvec3_is_zero(m.spin) { return 0.0 }
+    let travel = piece_angular_travel(shape, built, piece, m.q, m.spin)
+    if dvec3_is_zero(m.center) {
+        travel
+    } else {
+        travel + m.spin.cross(m.q.mul_vec3(m.center)).length()
+    }
+}
+
+@deterministic
+priv fn motion_projected(shape: Shape, built: Built, piece: u64, m: BodyMotion, angular: f64, n: pe_math.DVec3) -> f64 {
+    if angular == 0.0 { return 0.0 }
+    pe_math.f64_min(angular, m.spin.cross(n).length() * motion_radius(shape, built, piece, m))
+}
+
+@deterministic
+priv fn motion_bounds_piece(shape: Shape, built: Built, piece: u64, m: BodyMotion) -> Bounds {
+    let b = piece_bounds(shape, built, piece, m.p, m.q)
+    let swept = b.union_b(b.translated(m.travel))
+    if dvec3_is_zero(m.spin) { return swept }
+    let rad = piece_angular_radius(shape, built, piece)
+    let out = swept.grow(pe_math.f64_min(piece_angular_travel(shape, built, piece, m.q, m.spin), 2.0 * rad))
+    if dvec3_is_zero(m.center) { out } else { out.grow(pe_math.f64_min(m.spin.length(), 2.0) * m.center.length()) }
+}
+
+@deterministic
+priv fn motion_start_bounds_piece(shape: Shape, built: Built, piece: u64, m: BodyMotion) -> Bounds {
+    let b = piece_bounds(shape, built, piece, m.p, m.q)
+    if dvec3_is_zero(m.spin) { return b }
+    let rad = piece_angular_radius(shape, built, piece)
+    let turned = b.grow(pe_math.f64_min(piece_angular_travel(shape, built, piece, m.q, m.spin), 2.0 * rad))
+    if dvec3_is_zero(m.center) { turned } else { turned.grow(pe_math.f64_min(m.spin.length(), 2.0) * m.center.length()) }
+}
+
+@deterministic
+priv fn motion_orbit(
+    sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
+    sb: Shape, bb: Built, pb_idx: u64, b: BodyMotion,
+    fraction: f64, tri: Option<[pe_math.DVec3; 3]>,
+) -> f64 {
+    let center = a.pivot().add(a.travel.scale(fraction))
+    let relative = a.travel.sub(b.travel).length()
+    if tri is .Some(pts) {
+        let speed = 0.0
+        for k in 0u64..3u64 {
+            let s = a.spin.cross(pts[k].sub(center)).length_squared()
+            if s > speed { speed = s }
+        }
+        return relative + std.f64.sqrt(speed)
+    }
+    let offset = b.pivot().add(b.travel.scale(fraction)).sub(center)
+    relative
+        + a.spin.cross(offset).length()
+        + a.spin.sub(b.spin).length() * motion_radius(sb, bb, pb_idx, b)
+}
+
+@deterministic
+priv fn motion_extent(shape: Shape, built: Built, piece: u64, m: BodyMotion, q: pe_math.DQuat, direction: pe_math.DVec3) -> f64 {
+    let local = q.conjugate().mul_vec3(direction)
+    let span: f64 = match built {
+        .Hulls { set } => {
+            if set.hulls[piece].curve is .Some(f) {
+                f.extent(local)
+            } else {
+                let best = F64_NEG_INF
+                for i in 0u64..set.hulls[piece].corners.points.len() {
+                    let d = set.hulls[piece].corners.points[i].dot(local)
+                    if d > best { best = d }
+                }
+                best
+            }
+        }
+        _ => match shape {
+            .Box { half_extents } => local.abs().dot(vec3_d(half_extents))
+            .Capsule { half_height, .. } => std.f64.abs(local.y) * half_height.to_f64()
+            _ => 0.0
+        }
+    }
+    span - m.center.dot(local)
+}
+
+@deterministic
+priv fn eval_bound(
+    shape: Shape, built: Built, piece: u64, m: BodyMotion,
+    rot: pe_math.DQuat, dir: pe_math.DVec3, tangent: pe_math.DVec3, accel: f64, initial: f64, step: f64,
+) -> f64 {
+    if accel == 0.0 { return 0.0 }
+    motion_extent(shape, built, piece, m, rot, dir.add(tangent.scale(step))) - initial + 0.5 * accel * step * step
+}
+
+@deterministic
+priv fn eval_rot_bound(
+    other_shape: Shape, other_built: Built, other_piece: u64, other: BodyMotion,
+    q: pe_math.DQuat, axis: pe_math.DVec3, tangent: pe_math.DVec3,
+    slope: f64, accel: f64, curvature: f64, initial: f64, step: f64,
+) -> f64 {
+    slope * step
+        + (motion_extent(other_shape, other_built, other_piece, other, q, axis.add(tangent.scale(step))) - initial)
+        + 0.5 * (accel + curvature * step) * step * step
+}
+
+@deterministic
+priv fn solid_advance(
+    sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
+    sb: Shape, bb: Built, pb_idx: u64, b: BodyMotion,
+    time: f64, c: Contact, dt_in: f64, spin_a: f64, spin_b: f64,
+) -> f64 {
+    let dt = dt_in
+    let (_, rot_a) = a.at(time)
+    let (_, rot_b) = b.at(time)
+    let dir_a = c.n.neg()
+    let tan_a = dir_a.cross(a.spin)
+    let acc_a = spin_a * tan_a.length()
+    let init_a = if acc_a > 0.0 { motion_extent(sa, ba, pa_idx, a, rot_a, dir_a) } else { 0.0 }
+
+    let dir_b = c.n
+    let tan_b = dir_b.cross(b.spin)
+    let acc_b = spin_b * tan_b.length()
+    let init_b = if acc_b > 0.0 { motion_extent(sb, bb, pb_idx, b, rot_b, dir_b) } else { 0.0 }
+
+    let has_anch_a = !dvec3_is_zero(a.spin) && !(sb is .Mesh { .. })
+    let has_anch_b = !dvec3_is_zero(b.spin) && !(sa is .Mesh { .. })
+
+    let mut_va_slope = 0.0; let mut_va_accel = 0.0; let mut_va_curv = 0.0; let mut_va_init = 0.0
+    let mut_va_tan = pe_math.DVec3.zero()
+    if has_anch_a {
+        let w = a.spin
+        let vel = b.travel.sub(a.travel)
+        let off = b.pivot().sub(a.pivot()).add(vel.scale(time))
+        let proj = w.cross(c.n).length()
+        mut_va_slope = c.n.dot(vel.sub(w.cross(off)))
+        mut_va_accel = proj * (w.cross(off).length() + 2.0 * vel.length() + w.length() * motion_radius(sb, bb, pb_idx, b) + 2.0 * spin_b) + b.spin.length() * spin_b
+        mut_va_curv = proj * w.cross(vel).length()
+        mut_va_tan = c.n.cross(b.spin.sub(w))
+        mut_va_init = motion_extent(sb, bb, pb_idx, b, rot_b, c.n)
+    }
+
+    let mut_vb_slope = 0.0; let mut_vb_accel = 0.0; let mut_vb_curv = 0.0; let mut_vb_init = 0.0
+    let mut_vb_tan = pe_math.DVec3.zero()
+    if has_anch_b {
+        let w = b.spin
+        let vel = a.travel.sub(b.travel)
+        let off = a.pivot().sub(b.pivot()).add(vel.scale(time))
+        let axis = c.n.neg()
+        let proj = w.cross(axis).length()
+        mut_vb_slope = axis.dot(vel.sub(w.cross(off)))
+        mut_vb_accel = proj * (w.cross(off).length() + 2.0 * vel.length() + w.length() * motion_radius(sa, ba, pa_idx, a) + 2.0 * spin_a) + a.spin.length() * spin_a
+        mut_vb_curv = proj * w.cross(vel).length()
+        mut_vb_tan = axis.cross(a.spin.sub(w))
+        mut_vb_init = motion_extent(sa, ba, pa_idx, a, rot_a, axis)
+    }
+
+    let linear = b.travel.sub(a.travel).dot(c.n)
+    let reserve = 1.0e-12 * (1.0 + motion_radius(sa, ba, pa_idx, a) + motion_radius(sb, bb, pb_idx, b))
+    for _ in 0u64..10u64 {
+        let next = pe_math.f64_min(dt * 2.0, 1.0 - time)
+        if next <= dt { break }
+        let cutoff = c.gap - reserve
+        let sum = linear * next
+            + eval_bound(sa, ba, pa_idx, a, rot_a, dir_a, tan_a, acc_a, init_a, next)
+            + eval_bound(sb, bb, pb_idx, b, rot_b, dir_b, tan_b, acc_b, init_b, next)
+        let stop_a = !has_anch_a || eval_rot_bound(sb, bb, pb_idx, b, rot_b, c.n, mut_va_tan, mut_va_slope, mut_va_accel, mut_va_curv, mut_va_init, next) >= cutoff
+        let stop_b = !has_anch_b || eval_rot_bound(sa, ba, pa_idx, a, rot_a, c.n.neg(), mut_vb_tan, mut_vb_slope, mut_vb_accel, mut_vb_curv, mut_vb_init, next) >= cutoff
+        if sum >= cutoff && stop_a && stop_b { break }
+        dt = next
+    }
+    dt
+}
+
+@deterministic
+priv fn piece_is_faceted(built: Built, piece: u64) -> bool {
+    match built {
+        .Hulls { set } => set.hulls[piece].curve is .None
+        _ => false
+    }
+}
+
+@deterministic
+priv fn shape_is_curved(shape: Shape) -> bool {
+    match shape { .Cylinder { .. } | .Cone { .. } => true, _ => false }
+}
+
+@deterministic
+priv fn cast_piece_curved(built: Built, piece: u64) -> bool {
+    match built {
+        .Hulls { set } => set.hulls[piece].curve is .Some(_)
+        _ => false
+    }
+}
+
+/// Certify a miss without changing any advancement sample on a hit.
+/// Hold the separating normal fixed until the current earliest impact.
+/// Each projected point is bounded by its endpoint chord plus
+/// |n x spin| * |spin| * radius * dt^2 * u(1-u)/2, for u in [0, 1].
+/// Taking the maximum over the points preserves this upper bound, even
+/// when a box corner or cylinder rim changes support during the turn.
+@deterministic
+priv fn swept_plane_clear(
+    sa: Shape, ba: Built, ia: u64, a: BodyMotion, qa: pe_math.DQuat,
+    sb: Shape, bb: Built, ib: u64, b: BodyMotion, qb: pe_math.DQuat,
+    t: f64, limit: f64, c: Contact,
+) -> bool {
+    if c.gap <= 2.0 * CAST_EPS { return false }
+    let span = limit - t
+    let close = c.n.dot(b.travel.sub(a.travel)) * span
+    let curvature = 0.0
+    if !dvec3_is_zero(a.spin) {
+        let (_, qa1) = a.at(limit)
+        let d = c.n.neg()
+        close += motion_extent(sa, ba, ia, a, qa1, d) - motion_extent(sa, ba, ia, a, qa, d)
+        curvature += a.spin.cross(d).length() * a.spin.length() * motion_radius(sa, ba, ia, a)
+    }
+    if !dvec3_is_zero(b.spin) {
+        let (_, qb1) = b.at(limit)
+        close += motion_extent(sb, bb, ib, b, qb1, c.n) - motion_extent(sb, bb, ib, b, qb, c.n)
+        curvature += b.spin.cross(c.n).length() * b.spin.length() * motion_radius(sb, bb, ib, b)
+    }
+    let bow = 0.5 * curvature * span * span
+    let peak = if close <= -bow {
+        0.0
+    } else if close >= bow {
+        close
+    } else {
+        let slope = close + bow
+        slope * slope / (4.0 * bow)
+    }
+    peak < c.gap - 2.0 * CAST_EPS
+}
+
+@deterministic
+priv fn cast_moving_convex(
+    sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
+    sb: Shape, bb: Built, pb_idx: u64, b: BodyMotion,
+    tri: Option<[pe_math.DVec3; 3]>,
+    solved: bool = false, limit: f64 = 1.0, protective: bool = false,
+) -> Option<CastHit> {
+    let relative = a.travel.sub(b.travel)
+    let spin_a = motion_angular_bound(sa, ba, pa_idx, a)
+    let spin_b = if tri is .Some(_) { 0.0 } else { motion_angular_bound(sb, bb, pb_idx, b) }
+    let fraction = 0.0
+    let allowance = 0.0
+    let rotating_solid = (spin_a > 0.0 || spin_b > 0.0)
+        && (piece_is_faceted(ba, pa_idx) || (tri is .None && piece_is_faceted(bb, pb_idx)))
+        && !shape_is_curved(sa) && !shape_is_curved(sb)
+    let iterations = if rotating_solid { 128u64 } else { 48u64 }
+    for iter in 0u64..iterations {
+        if fraction > limit { return .None }
+        let (pat, qat) = a.at(fraction)
+        let c = match tri {
+            .Some(verts) => piece_vs_tri_separation(sa, ba, pa_idx, pat, qat, verts)
+            .None => {
+                let (pbt, qbt) = b.at(fraction)
+                let candidate = if iter == 0u64 && (ba is .Hulls { .. } || bb is .Hulls { .. }) {
+                    // Any one support plane closes by at most this much.
+                    let reach = (relative.length() + spin_a + spin_b) * limit
+                    let .Some(start) = first_piece_separation(
+                        sa, ba, pa_idx, pat, qat, sb, bb, pb_idx, pbt, qbt, reach,
+                    ) else { return .None }
+                    start
+                } else {
+                    piece_separation(sa, ba, pa_idx, pat, qat, sb, bb, pb_idx, pbt, qbt)
+                }
+                // Restrict the extra test to rotating curved pieces.
+                // For grazing sweeps the normal may improve as we advance.
+                if (spin_a > 0.0 || spin_b > 0.0) && (iter == 0u64 || iter % 8u64 == 3u64)
+                    && (cast_piece_curved(ba, pa_idx) || cast_piece_curved(bb, pb_idx))
+                    && swept_plane_clear(sa, ba, pa_idx, a, qat, sb, bb, pb_idx, b, qbt, fraction, limit, candidate) {
+                    return .None
+                }
+                candidate
+            }
+        }
+        // After a grazing impact the free rotation of an asymmetric body
+        // can leave a small positive gap even though the constant-spin
+        // cast ended at contact. A recast of the same solved piece with
+        // sub-slop normal travel is still a continuous contact. Sweep to
+        // the solver's penetration tolerance in this case, so rotation
+        // into a deeper hit on the same piece still stops the island.
+        if iter == 0u64 {
+            if protective && c.gap <= CAST_EPS {
+                // A regular substep or a previous impact already handled
+                // time zero. That does not rule out a second, deeper hit on
+                // the SAME piece during the remaining drift. Sweep one
+                // contact skin beyond this depth. Static support, a slide
+                // and a withdrawal do not cross that threshold.
+                allowance = PHYS_MARGIN - pe_math.f64_min(0.0, c.gap)
+            } else if solved && c.gap > CAST_EPS && c.gap <= PHYS_SLOP {
+                allowance = PHYS_SLOP
+            }
+        } else if allowance > 0.0 && c.gap > PHYS_MARGIN {
+            // The bodies parted. Any return is a fresh impact.
+            allowance = 0.0
+        }
+        let remaining = c.gap + allowance
+        if remaining <= CAST_EPS {
+            if (tri is .Some(_)) && fraction > 0.0 && c.n.dot(relative) > 0.0 {
+                c.n = c.n.neg()
+            }
+            return .Some(CastHit { fraction, contact: c, feature: Feature.none() })
+        }
+        let approach = -c.n.dot(relative)
+            + motion_projected(sa, ba, pa_idx, a, spin_a, c.n)
+            + if tri is .Some(_) { 0.0 } else { motion_projected(sb, bb, pb_idx, b, spin_b, c.n) }
+        if spin_a > 0.0 {
+            approach = pe_math.f64_min(approach, motion_orbit(sa, ba, pa_idx, a, sb, bb, pb_idx, b, fraction, tri))
+        }
+        if spin_b > 0.0 && tri is .None {
+            approach = pe_math.f64_min(approach, motion_orbit(sb, bb, pb_idx, b, sa, ba, pa_idx, a, fraction, .None))
+        }
+        if approach < PHYS_EPS { return .None }
+        let step = remaining / approach
+        if rotating_solid && iter >= 2u64 && step < 1.0 - fraction {
+            // The support bound is relative to the active threshold too.
+            // Keep the true witness gap for the response and reporting.
+            let bound = c
+            bound.gap = remaining
+            step = solid_advance(sa, ba, pa_idx, a, sb, bb, pb_idx, b, fraction, bound, step, spin_a, spin_b)
+        }
+        let next = fraction + step
+        if next > 1.0 + PHYS_EPS { return .None }
+        fraction = pe_math.f64_min(next, 1.0)
+    }
+    .None
+}
+
+@deterministic
+priv fn ccd_better(hit: CastHit, best: Option<CastHit>) -> bool {
+    match best {
+        .None => true
+        .Some(old) => hit.fraction < old.fraction || (hit.fraction == old.fraction && hit.contact.gap < old.contact.gap)
+    }
+}
+
+@deterministic
+priv fn cast_carried_tri(
+    sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
+    b: BodyMotion, corners: [pe_math.DVec3; 3],
+) -> Option<CastHit> {
+    let relative = a.travel.sub(b.travel)
+    let spin_a = motion_angular_bound(sa, ba, pa_idx, a)
+    let radius = 0.0
+    for k in 0u64..3u64 {
+        let d = corners[k].sub(b.center).length()
+        if d > radius { radius = d }
+    }
+    let turn = b.spin.length() * radius
+    let fraction = 0.0
+    for _ in 0u64..128u64 {
+        let (pbt, qbt) = b.at(fraction)
+        let pts: [pe_math.DVec3; 3] = [
+            pbt.add(qbt.mul_vec3(corners[0u64])),
+            pbt.add(qbt.mul_vec3(corners[1u64])),
+            pbt.add(qbt.mul_vec3(corners[2u64])),
+        ]
+        let (pat, qat) = a.at(fraction)
+        let c = piece_vs_tri_separation(sa, ba, pa_idx, pat, qat, pts)
+        if c.gap <= CAST_EPS {
+            let pivot = b.pivot().add(b.travel.scale(fraction))
+            let carried = b.travel.add(b.spin.cross(c.p.sub(pivot)))
+            if fraction > 0.0 && c.n.dot(a.travel.sub(carried)) > 0.0 {
+                c.n = c.n.neg()
+            }
+            return .Some(CastHit { fraction, contact: c, feature: Feature.none() })
+        }
+        let approach = -c.n.dot(relative)
+            + motion_projected(sa, ba, pa_idx, a, spin_a, c.n)
+            + b.spin.cross(c.n).length() * radius
+        if spin_a > 0.0 {
+            let center = a.pivot().add(a.travel.scale(fraction))
+            let speed = 0.0
+            for k in 0u64..3u64 {
+                let s = a.spin.cross(pts[k].sub(center)).length_squared()
+                if s > speed { speed = s }
+            }
+            approach = pe_math.f64_min(approach, relative.length() + std.f64.sqrt(speed) + turn)
+        }
+        let b_orbit = b.pivot().add(b.travel.scale(fraction))
+        let off = a.pivot().add(a.travel.scale(fraction)).sub(b_orbit)
+        let b_orb_val = relative.length() + b.spin.cross(off).length() + b.spin.sub(a.spin).length() * motion_radius(sa, ba, pa_idx, a)
+        approach = pe_math.f64_min(approach, b_orb_val)
+        if approach < PHYS_EPS { return .None }
+        let next = fraction + c.gap / approach
+        if next > 1.0 + PHYS_EPS { return .None }
+        fraction = pe_math.f64_min(next, 1.0)
+    }
+    .None
+}
+
+@deterministic
+priv fn cast_moving_fixed_mesh(
+    sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
+    mesh_verts: [[f32; 3]], mesh_tris: [[u16; 3]], tree: MeshTree,
+    mb: BodyMotion, flip: bool,
+) -> Option<CastHit> {
+    let filter = motion_bounds_piece(sa, ba, pa_idx, a).grow(CAST_EPS)
+    let inv = mb.q.conjugate()
+    let origin = inv.mul_vec3(mb.p).neg()
+    let local = filter.transform(inv, origin).grow(CAST_EPS)
+    let start = motion_start_bounds_piece(sa, ba, pa_idx, a).transform(inv, origin)
+    let travel = inv.mul_vec3(a.travel)
+    let pad = 1.0e-6 + 1.0e-12 * (dvec3_max_elem(start.min.abs()) + dvec3_max_elem(start.max.abs()) + dvec3_max_elem(travel.abs()))
+    let half = start.max.sub(start.min).scale(0.5).add(pe_math.DVec3.splat(pad))
+    let center = start.min.add(start.max).scale(0.5)
+    let tri_buf: [u64; 64] = [0u64; 64]
+    let tri_extra = Vec.new<u64>()
+    let n_tris = tree.collect_overlapping_buf(local, mut tri_buf, mut tri_extra)
+    let best: Option<CastHit> = .None
+    for ti in 0u64..n_tris {
+        let index = if ti < 64u64 { tri_buf[ti] } else { tri_extra[ti - 64u64] }
+        let tv = mesh_tris[index]
+        let p0 = mb.p.add(mb.q.mul_vec3(vec3_d(mesh_verts[tv[0u64].to_u64()])))
+        let p1 = mb.p.add(mb.q.mul_vec3(vec3_d(mesh_verts[tv[1u64].to_u64()])))
+        let p2 = mb.p.add(mb.q.mul_vec3(vec3_d(mesh_verts[tv[2u64].to_u64()])))
+        let tb = Bounds.point(p0).with_pt(p1).with_pt(p2)
+        if !tb.intersects(filter) { continue }
+        let _ = (center, travel, half)
+        if cast_moving_convex(sa, ba, pa_idx, a, sa, .None, 0u64, mb, .Some([p0, p1, p2])) is .Some(h) {
+            let hit = h
+            if flip {
+                hit.contact = hit.contact.flipped()
+                hit.feature = Feature.none().with_triangle_a(index)
+            } else {
+                hit.feature = Feature.none().with_triangle(index)
+            }
+            if hit.fraction > 1.0e-10 && ccd_better(hit, best) { best = .Some(hit) }
+        }
+    }
+    best
+}
+
+@deterministic
+priv fn cast_moving_mesh(
+    sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
+    mesh_verts: [[f32; 3]], mesh_tris: [[u16; 3]], tree: MeshTree,
+    mb: BodyMotion, flip: bool,
+) -> Option<CastHit> {
+    if !dvec3_is_zero(mb.spin) {
+        let radius = tree.radius + mb.center.length()
+        let reach = mb.travel.length() + pe_math.f64_min(mb.spin.length() * radius, 2.0 * radius)
+        let filter = motion_bounds_piece(sa, ba, pa_idx, a).grow(reach + CAST_EPS)
+        let inv = mb.q.conjugate()
+        let local = filter.transform(inv, inv.mul_vec3(mb.p).neg()).grow(CAST_EPS)
+        let tri_buf: [u64; 64] = [0u64; 64]
+        let tri_extra = Vec.new<u64>()
+        let n_tris = tree.collect_overlapping_buf(local, mut tri_buf, mut tri_extra)
+        let best: Option<CastHit> = .None
+        for ti in 0u64..n_tris {
+            let index = if ti < 64u64 { tri_buf[ti] } else { tri_extra[ti - 64u64] }
+            let tv = mesh_tris[index]
+            let c0 = vec3_d(mesh_verts[tv[0u64].to_u64()])
+            let c1 = vec3_d(mesh_verts[tv[1u64].to_u64()])
+            let c2 = vec3_d(mesh_verts[tv[2u64].to_u64()])
+            let s0 = mb.p.add(mb.q.mul_vec3(c0))
+            let s1 = mb.p.add(mb.q.mul_vec3(c1))
+            let s2 = mb.p.add(mb.q.mul_vec3(c2))
+            if !Bounds.point(s0).with_pt(s1).with_pt(s2).intersects(filter) { continue }
+            if cast_carried_tri(sa, ba, pa_idx, a, mb, [c0, c1, c2]) is .Some(h) {
+                let hit = h
+                if flip {
+                    hit.contact = hit.contact.flipped()
+                    hit.feature = Feature.none().with_triangle_a(index)
+                } else {
+                    hit.feature = Feature.none().with_triangle(index)
+                }
+                if hit.fraction > 1.0e-10 && ccd_better(hit, best) { best = .Some(hit) }
+            }
+        }
+        return best
+    }
+    if dvec3_is_zero(mb.travel) {
+        return cast_moving_fixed_mesh(sa, ba, pa_idx, a, mesh_verts, mesh_tris, tree, mb, flip)
+    }
+    let carry = mb.travel
+    let rel_a = BodyMotion { p: a.p, q: a.q, travel: a.travel.sub(carry), spin: a.spin, center: a.center }
+    let still_b = BodyMotion { p: mb.p, q: mb.q, travel: pe_math.DVec3.zero(), spin: pe_math.DVec3.zero(), center: mb.center }
+    match cast_moving_fixed_mesh(sa, ba, pa_idx, rel_a, mesh_verts, mesh_tris, tree, still_b, flip) {
+        .Some(h) => {
+            let hit = h
+            hit.contact.p = hit.contact.p.add(carry.scale(hit.fraction))
+            .Some(hit)
+        }
+        .None => .None
+    }
+}
+
+@deterministic
+priv fn cast_moving_one(
+    sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
+    sb: Shape, bb: Built, pb_idx: u64, b: BodyMotion,
+    solved: bool, limit: f64, protective: bool,
+) -> Option<CastHit> {
+    if sa is .Mesh { vertices, triangles } {
+        if sb is .Mesh { .. } { return .None }
+        if ba is .Tree { tree } {
+            return cast_moving_mesh(sb, bb, pb_idx, b, vertices.view_of(), triangles.view_of(), tree, a, true)
+        }
+        return .None
+    }
+    if sb is .Mesh { vertices, triangles } {
+        if bb is .Tree { tree } {
+            return cast_moving_mesh(sa, ba, pa_idx, a, vertices.view_of(), triangles.view_of(), tree, b, false)
+        }
+        return .None
+    }
+    match cast_moving_convex(sa, ba, pa_idx, a, sb, bb, pb_idx, b, .None, solved, limit, protective) {
+        .Some(h) => if h.fraction > 1.0e-10 { .Some(h) } else { .None }
+        .None => .None
+    }
+}
+
+@deterministic
+priv fn cast_moving_in(
+    sa: Shape, ba: Built, a: BodyMotion,
+    sb: Shape, bb: Built, b: BodyMotion,
+    plane: Option<Plane>,
+    solved: Option<Feature>, limit: f64, protective: bool,
+) -> Option<CastHit> {
+    if plane is .Some(pl) {
+        return match planar_cast(sa, a.p, a.q, a.travel, a.spin, a.center, sb, b.p, b.q, b.travel, b.spin, b.center, pl) {
+            .Some(h) => if h.fraction > 1.0e-10 { .Some(h) } else { .None }
+            .None => .None
+        }
+    }
+    let parts_a = ba.has_parts()
+    let parts_b = bb.has_parts()
+    if !parts_a && !parts_b {
+        return cast_moving_one(sa, ba, 0u64, a, sb, bb, 0u64, b, solved is .Some(_), limit, protective)
+    }
+    let na = ba.pieces()
+    let nb = bb.pieces()
+    let b_boxes = Vec.with_capacity<Bounds>(nb)
+    for j in 0u64..nb { b_boxes.push(motion_bounds_piece(sb, bb, j, b)) }
+    let best: Option<CastHit> = .None
+    for i in 0u64..na {
+        let ab = motion_bounds_piece(sa, ba, i, a).grow(CAST_EPS)
+        for j in 0u64..nb {
+            if !ab.intersects(b_boxes[j]) { continue }
+            let same = solved is .Some(f) && (!parts_a || f.part_a == i.to_u32()) && (!parts_b || f.part == j.to_u32())
+            if cast_moving_one(sa, ba, i, a, sb, bb, j, b, same, limit, protective) is .Some(h) {
+                let hit = h
+                if parts_b { hit.feature.part = j.to_u32() }
+                if parts_a { hit.feature.part_a = i.to_u32() }
+                let (pat, qat) = a.at(hit.fraction)
+                let (pbt, qbt) = b.at(hit.fraction)
+                if ba.shows(i, pat, qat, hit.contact.flipped()) && bb.shows(j, pbt, qbt, hit.contact) {
+                    if ccd_better(hit, best) { best = .Some(hit) }
+                }
+            }
+        }
+    }
+    best
+}
+
+@deterministic
+priv fn surface_cast_moving(shape: Shape, built: Built, m: BodyMotion, t: Terrain) -> Option<CastHit> {
+    if t.form is .Void { return .None }
+    let top = t.max_height_bound()
+    if shape_swept_bounds(shape, built, m.p, m.q, m.travel, m.spin, m.center).min.y > top + CAST_EPS { return .None }
+    let flat = t.is_flat_plane()
+    let ang_bound = motion_angular_bound(shape, built, 0u64, m)
+    let initial = surface_closest(shape, built, m.p, m.q, t)
+    let threshold = CAST_EPS
+    if initial.gap <= threshold {
+        if flat && ang_bound == 0.0 { return .None }
+        threshold = pe_math.f64_min(initial.gap, 0.0) - 0.00006
+    }
+    if flat && ang_bound == 0.0 {
+        let dy = m.travel.y
+        if dy >= 0.0 || initial.gap + dy > CAST_EPS { return .None }
+        let fraction = pe_math.f64_min(initial.gap / -dy, 1.0)
+        if fraction <= 1.0e-10 { return .None }
+        let (pt, qt) = m.at(fraction)
+        return .Some(CastHit { fraction, contact: surface_closest(shape, built, pt, qt, t), feature: Feature.none() })
+    }
+    let horiz = std.f64.sqrt(m.travel.x * m.travel.x + m.travel.z * m.travel.z)
+    let steps_f = std.f64.ceil((horiz + ang_bound) / 0.10)
+    let steps: u64 = if steps_f < 1.0 { 1u64 } else if steps_f > 16384.0 { 16384u64 } else { steps_f.to_u64() }
+    let lo = 0.0
+    for i in 1u64..(steps + 1u64) {
+        let end = i.to_f64() / steps.to_f64()
+        let hi = end
+        let (pn, qn) = m.at(hi)
+        let contact = surface_closest(shape, built, pn, qn, t)
+        if contact.gap <= threshold {
+            for _ in 0u64..28u64 {
+                let mid = (hi + lo) * 0.5
+                let (pm, qm) = m.at(mid)
+                let cm = surface_closest(shape, built, pm, qm, t)
+                if cm.gap <= threshold {
+                    hi = mid
+                    contact = cm
+                } else {
+                    lo = mid
+                }
+            }
+            if hi > 1.0e-10 {
+                return .Some(CastHit { fraction: hi, contact, feature: Feature.none() })
+            }
+            threshold = pe_math.f64_min(contact.gap, 0.0) - 0.00006
+        } else if contact.gap > CAST_EPS {
+            threshold = CAST_EPS
+        }
+        lo = end
+    }
+    .None
+}

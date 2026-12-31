@@ -1,0 +1,455 @@
+/// `PhotorealSubsurfaceExt`: light below the skin.
+namespace pe_photoreal
+
+priv struct PhotorealSssHelper {
+    width: u32
+    height: u32
+    shader_mod: pe_gpu_abi.ShaderModule
+    prep_pipe: pe_gpu_abi.ComputePipeline
+    blit_replace_pipe: pe_gpu_abi.RenderPipeline
+    blit_add_pipe: pe_gpu_abi.RenderPipeline
+    prep_params_buf: pe_gpu_abi.Buffer
+    dummy_ext_buf: pe_gpu_abi.Buffer
+    dummy_flat_img: pe_gpu_abi.Image
+    dummy_flat_view: pe_gpu_abi.ImageView
+    dummy_uint_img: pe_gpu_abi.Image
+    dummy_uint_view: pe_gpu_abi.ImageView
+    depth_img: pe_gpu_abi.Image
+    depth_view: pe_gpu_abi.ImageView
+    normal_img: pe_gpu_abi.Image
+    normal_view: pe_gpu_abi.ImageView
+    mask_img: pe_gpu_abi.Image
+    mask_view: pe_gpu_abi.ImageView
+    prep_bg: Option<pe_gpu_abi.BindGroup> = .None
+    blit_replace_bg: Option<pe_gpu_abi.BindGroup> = .None
+    blit_add_bg: Option<pe_gpu_abi.BindGroup> = .None
+    bound_depth_id: u32 = 0u32
+    bound_scatter_id: u32 = 0u32
+    bound_normal_id: u32 = 0u32
+    bound_gbuf_extra_id: u32 = 0u32
+    bound_gbuf_albedo_id: u32 = 0u32
+    bound_gbuf_ext_id: u32 = 0u32
+    bound_blit_src_id: u32 = 0u32
+    bound_blit_orig_id: u32 = 0u32
+    bound_blit_mask_id: u32 = 0u32
+}
+
+priv fn PhotorealSssHelper.create(
+    mut d: pe_gpu_abi.GpuDevice,
+    width: u32,
+    height: u32,
+    hdr_format: u32,
+) -> PhotorealSssHelper fails { pe_gpu_abi.AbiError } {
+    let w = std.num.max(width, 1u32)
+    let h = std.num.max(height, 1u32)
+    let fmt = if hdr_format == pe_gpu_abi.FMT_NONE { pe_gpu_abi.FMT_RGBA16FLOAT } else { hdr_format }
+    let init_u = PhotorealSssPrepParamsGpu {
+        dims_flags: u32x4(w, h, 0u32, 1u32)
+        proj_near: f32x4(0.1f32, 150.0f32, 1.0e-4f32, 0.0f32)
+    }
+    let init_bytes = std.pod.to_bytes<PhotorealSssPrepParamsGpu>(init_u)
+    let prep_params_buf = d.create_buffer("photoreal_sss_prep_params", gpu.BufferDesc {
+        size: init_bytes.len(), usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    d.queue_write_buffer(prep_params_buf, 0u32, init_bytes.view_of())?
+    let zero16: [u8; 16] = [0u8; 16]
+    let dummy_ext_buf = d.create_buffer("photoreal_sss_dummy_ext", gpu.BufferDesc {
+        size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    d.queue_write_buffer(dummy_ext_buf, 0u32, zero16)?
+
+    let dummy_flat_img = d.create_image("photoreal_sss_dummy_flat", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    })?
+    let dummy_flat_view = d.create_image_view(dummy_flat_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let zero8: [u8; 8] = [0u8; 8]
+    d.write_image(dummy_flat_img, 0u32, [0u32, 0u32, 0u32], [1u32, 1u32, 1u32], 8u32, 1u32, zero8)?
+
+    let dummy_uint_img = d.create_image("photoreal_sss_dummy_uint", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA32UINT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    })?
+    let dummy_uint_view = d.create_image_view(dummy_uint_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    d.write_image(dummy_uint_img, 0u32, [0u32, 0u32, 0u32], [1u32, 1u32, 1u32], 16u32, 1u32, zero16)?
+
+    let rw_usage = gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    let depth_img = d.create_image("photoreal_sss_linear_depth", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_R32FLOAT, usage: rw_usage
+    })?
+    let depth_view = d.create_image_view(depth_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let normal_img = d.create_image("photoreal_sss_oct_normal", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: rw_usage
+    })?
+    let normal_view = d.create_image_view(normal_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let mask_img = d.create_image("photoreal_sss_profile_mask", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_R32UINT, usage: rw_usage
+    })?
+    let mask_view = d.create_image_view(mask_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let shader_mod = d.create_shader_module("photoreal_sss_helpers", WGSL_PHOTOREAL_SSS_HELPERS)?
+    let prep_pipe = d.create_wide_compute("photoreal_sss_prep", 0u32, shader_mod, "w13_sss_prep", [])?
+    let blit_replace_pipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "photoreal_sss_blit_replace"
+        vertex: shader_mod
+        vertex_entry: "vs_w13_sss_blit"
+        fragment: .Some(shader_mod)
+        fragment_entry: "fs_w13_sss_blit_replace"
+        targets: [pe_gpu_abi.Target { format: fmt, write: pe_gpu_abi.WRITE_COLOR }]
+    })?
+    let add_blend = pe_gpu_abi.Blend {
+        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE }
+        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE }
+    }
+    let blit_add_pipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "photoreal_sss_blit_delta"
+        vertex: shader_mod
+        vertex_entry: "vs_w13_sss_blit"
+        fragment: .Some(shader_mod)
+        fragment_entry: "fs_w13_sss_blit_delta"
+        targets: [pe_gpu_abi.Target { format: fmt, write: pe_gpu_abi.WRITE_COLOR, blend: .Some(add_blend) }]
+    })?
+    PhotorealSssHelper {
+        width: w, height: h, shader_mod, prep_pipe, blit_replace_pipe, blit_add_pipe
+        prep_params_buf, dummy_ext_buf, dummy_flat_img, dummy_flat_view, dummy_uint_img, dummy_uint_view
+        depth_img, depth_view, normal_img, normal_view, mask_img, mask_view
+    }
+}
+
+priv fn PhotorealSssHelper.retire(mut h: PhotorealSssHelper, mut d: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut h.prep_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { let _ = d.retire_resource(g.lease) }
+    if std.mem.replace(mut h.blit_replace_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { let _ = d.retire_resource(g.lease) }
+    if std.mem.replace(mut h.blit_add_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { let _ = d.retire_resource(g.lease) }
+    let leases: [gpu.ResourceId; 16] = [
+        h.prep_params_buf.lease,
+        h.dummy_ext_buf.lease,
+        h.dummy_flat_view.lease,
+        h.dummy_flat_img.lease,
+        h.dummy_uint_view.lease,
+        h.dummy_uint_img.lease,
+        h.depth_view.lease,
+        h.depth_img.lease,
+        h.normal_view.lease,
+        h.normal_img.lease,
+        h.mask_view.lease,
+        h.mask_img.lease,
+        h.prep_pipe.lease,
+        h.blit_replace_pipe.lease,
+        h.blit_add_pipe.lease,
+        h.shader_mod.lease,
+    ]
+    for lease in leases { let _ = d.retire_resource(lease) }
+}
+
+/// Opt-in Per-Material Christensen-Burley Separable SSS Profiles provider plugged behind the
+/// engine-owned `pe_plugin.SubsurfaceExtension` seam.
+///
+/// - Strictly O(1) dormant (`is_active() == false`, 0 GPU allocations) when disabled.
+/// - Zero-work skip (`0` GPU allocations & `0` dispatches) on opaque scenes with no SSS materials.
+/// - Returns `.Handled` when active with SSS pixels so core `skin_light` is cleanly bypassed.
+pub struct PhotorealSubsurfaceExt {
+    pub enabled: bool = false
+    pub config: SssStageConfig = SssStageConfig { depth_falloff_mm: 24.0f32, depth_discontinuity_mm: 80.0f32, normal_power: 2.0f32 }
+    pub catalog: Option<SssProfileCatalog> = .None
+    catalog_dirty: bool = false
+    pub default_profile: u32 = 1u32
+    pub force_foreground: bool = false
+    pub mask_override_view_id: u32 = 0u32
+    stage: Option<SssProfileStage> = .None
+    helper: Option<PhotorealSssHelper> = .None
+    pub last_used: bool = false
+}
+
+pub fn PhotorealSubsurfaceExt.dormant() -> PhotorealSubsurfaceExt {
+    PhotorealSubsurfaceExt {}
+}
+
+pub fn PhotorealSubsurfaceExt.from_toggles(toggles: pe_render.RenderToggles) -> PhotorealSubsurfaceExt {
+    PhotorealSubsurfaceExt { enabled: toggles.sss_profiles }
+}
+
+pub fn PhotorealSubsurfaceExt.sync_enabled(
+    mut p: PhotorealSubsurfaceExt,
+    mut dev: pe_gpu_abi.GpuDevice,
+    enabled: bool,
+) {
+    p.enabled = enabled
+    if !enabled {
+        pe_plugin.SubsurfaceExtension.retire(mut p, mut dev)
+    }
+}
+
+pub fn PhotorealSubsurfaceExt.set_config(mut p: PhotorealSubsurfaceExt, cfg: SssStageConfig) {
+    p.config = cfg
+}
+
+pub fn PhotorealSubsurfaceExt.set_catalog(mut p: PhotorealSubsurfaceExt, move catalog: SssProfileCatalog) {
+    p.catalog = .Some(move catalog)
+    p.catalog_dirty = true
+}
+
+pub fn PhotorealSubsurfaceExt.set_default_profile(
+    mut p: PhotorealSubsurfaceExt,
+    profile_id: u32,
+    force_foreground: bool = false,
+) {
+    p.default_profile = std.num.clamp(profile_id, 1u32, SSS_MAX_PROFILES)
+    p.force_foreground = force_foreground
+}
+
+pub fn PhotorealSubsurfaceExt.set_mask_override(
+    mut p: PhotorealSubsurfaceExt,
+    mask_view: Option<pe_gpu_abi.ImageView>,
+) {
+    p.mask_override_view_id = match mask_view {
+        .Some(v) => v.id
+        .None => 0u32
+    }
+}
+
+@inline
+pub fn PhotorealSubsurfaceExt.has_gpu(p: view PhotorealSubsurfaceExt) -> bool {
+    !(p.stage is .None) || !(p.helper is .None)
+}
+
+@inline
+pub fn PhotorealSubsurfaceExt.uses_sss_profiles(p: view PhotorealSubsurfaceExt) -> bool {
+    p.last_used
+}
+
+@inline
+pub fn PhotorealSubsurfaceExt.dispatches(p: view PhotorealSubsurfaceExt) -> u64 {
+    match p.stage {
+        .Some(st) => st.dispatches
+        .None => 0u64
+    }
+}
+
+pub fn PhotorealSubsurfaceExt.give_back(mut p: PhotorealSubsurfaceExt, mut k: pe_render.Keeper) {
+    pe_plugin.SubsurfaceExtension.retire(mut p, mut k.dev)
+}
+
+impl pe_plugin.SubsurfaceExtension for PhotorealSubsurfaceExt {
+    fn is_active(p: PhotorealSubsurfaceExt) -> bool {
+        p.enabled
+    }
+
+    fn encode_subsurface(
+        mut p: PhotorealSubsurfaceExt,
+        view: pe_plugin.SceneRenderView,
+        input: pe_plugin.SubsurfacePassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> pe_plugin.SubsurfaceOutcome fails { pe_gpu_abi.AbiError } {
+        p.last_used = false
+        if !p.enabled {
+            if p.has_gpu() { pe_plugin.SubsurfaceExtension.retire(mut p, mut dev) }
+            return .FallbackCore
+        }
+        let has_custom_mask = p.mask_override_view_id != 0u32
+        // Strictly 0 GPU allocations and 0 dispatches when the scene contains no SSS pixels!
+        if !input.spread_skin && !p.force_foreground && !has_custom_mask && !input.has_deferred_subsurface {
+            return .FallbackCore
+        }
+        if input.color_view == 0u32 || input.depth_view == 0u32 || input.drawn[0u64] == 0u32 || input.drawn[1u64] == 0u32 {
+            return .FallbackCore
+        }
+
+        let w = std.num.max(input.drawn[0u64], 1u32)
+        let h = std.num.max(input.drawn[1u64], 1u32)
+
+        if p.catalog is .None {
+            p.catalog = .Some(SssProfileCatalog.with_builtin_presets())
+        }
+        let recreate_stage = match p.stage {
+            .Some(st) => st.width != w || st.height != h
+            .None => true
+        }
+        if recreate_stage {
+            if std.mem.replace(mut p.stage, Option<SssProfileStage>.None) is .Some(old_st) {
+                let st_mv = move old_st
+                st_mv.retire(mut dev)
+            }
+            if p.catalog is .Some(cat) {
+                p.stage = .Some(SssProfileStage.create_on_device(mut dev, w, h, cat, p.config)?)
+                p.catalog_dirty = false
+            }
+        }
+        let recreate_helper = match p.helper {
+            .Some(hlp) => hlp.width != w || hlp.height != h
+            .None => true
+        }
+        if recreate_helper {
+            if std.mem.replace(mut p.helper, Option<PhotorealSssHelper>.None) is .Some(old_h) {
+                let h_mv = move old_h
+                h_mv.retire(mut dev)
+            }
+            p.helper = .Some(PhotorealSssHelper.create(mut dev, w, h, view.hdr_format)?)
+        }
+
+        let normal_flag = if input.normal_encoding == pe_plugin.SUBSURFACE_NORMALS_OCT_RG {
+            2u32
+        } else if input.normal_encoding == pe_plugin.SUBSURFACE_NORMALS_WORLD_RGB {
+            4u32
+        } else {
+            0u32
+        }
+        let has_scatter = input.scatter_view != 0u32 && (input.spread_skin || (input.is_deferred && input.has_deferred_subsurface))
+        let prep_flags: u32 = normal_flag
+            | (if has_scatter { 1u32 } else { 0u32 })
+            | (if p.force_foreground { 8u32 } else { 0u32 })
+            | (if input.is_deferred { 16u32 } else { 0u32 })
+        let diffuse_in_id = if has_scatter { input.scatter_view } else { input.color_view }
+
+        if std.mem.replace(mut p.helper, Option<PhotorealSssHelper>.None) is .Some(hlp_in) {
+            let hlp = move hlp_in
+            let scatter_id = if input.scatter_view != 0u32 { input.scatter_view } else { hlp.dummy_flat_view.id }
+            let normal_id = if input.normal_view != 0u32 { input.normal_view } else { hlp.dummy_flat_view.id }
+            let gbuf_extra_id = if input.is_deferred && input.gbuf_extra_view != 0u32 { input.gbuf_extra_view } else { hlp.dummy_uint_view.id }
+            let gbuf_albedo_id = if input.is_deferred && input.gbuf_albedo_view != 0u32 { input.gbuf_albedo_view } else { hlp.dummy_flat_view.id }
+            let gbuf_ext_id = if input.is_deferred && input.gbuf_ext_buf != 0u32 { input.gbuf_ext_buf } else { hlp.dummy_ext_buf.id }
+
+            let a_err: Option<pe_gpu_abi.AbiError> = .None
+            let prep_r: Result<(), pe_gpu_abi.AbiError> = try {
+                if hlp.prep_bg is .None
+                    || hlp.bound_depth_id != input.depth_view
+                    || hlp.bound_scatter_id != scatter_id
+                    || hlp.bound_normal_id != normal_id
+                    || hlp.bound_gbuf_extra_id != gbuf_extra_id
+                    || hlp.bound_gbuf_albedo_id != gbuf_albedo_id
+                    || hlp.bound_gbuf_ext_id != gbuf_ext_id
+                {
+                    if std.mem.replace(mut hlp.prep_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_g) {
+                        let _ = dev.retire_resource(old_g.lease)
+                    }
+                    hlp.prep_bg = .Some(dev.create_bind_group(hlp.prep_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                        pe_render.whole(0u32, hlp.prep_params_buf),
+                        photoreal_view_id_entry(1u32, input.depth_view),
+                        photoreal_view_id_entry(2u32, scatter_id),
+                        photoreal_view_id_entry(3u32, normal_id),
+                        pe_render.view(4u32, hlp.depth_view),
+                        pe_render.view(5u32, hlp.normal_view),
+                        pe_render.view(6u32, hlp.mask_view),
+                        photoreal_view_id_entry(7u32, gbuf_extra_id),
+                        photoreal_view_id_entry(8u32, gbuf_albedo_id),
+                        photoreal_buf_id_entry(9u32, gbuf_ext_id),
+                    ])?)
+                    hlp.bound_depth_id = input.depth_view
+                    hlp.bound_scatter_id = scatter_id
+                    hlp.bound_normal_id = normal_id
+                    hlp.bound_gbuf_extra_id = gbuf_extra_id
+                    hlp.bound_gbuf_albedo_id = gbuf_albedo_id
+                    hlp.bound_gbuf_ext_id = gbuf_ext_id
+                }
+                let near_m = pe_math.f32_max(input.near_m, 1.0e-3f32)
+                let far_m = pe_math.f32_max(input.far_m, near_m + 1.0f32)
+                let pu = PhotorealSssPrepParamsGpu {
+                    dims_flags: u32x4(w, h, prep_flags, p.default_profile)
+                    proj_near: f32x4(near_m, far_m, 1.0e-4f32, 0.0f32)
+                }
+                let p_bytes = std.pod.to_bytes<PhotorealSssPrepParamsGpu>(pu)
+                dev.queue_write_buffer(hlp.prep_params_buf, 0u32, p_bytes.view_of())?
+                if hlp.prep_bg is .Some(pbg) {
+                    enc.track_lease(hlp.depth_img.lease)
+                    enc.track_lease(hlp.normal_img.lease)
+                    enc.track_lease(hlp.mask_img.lease)
+                    enc.begin_wide_compute("photoreal_sss_prep", .None)
+                    enc.set_compute_pipeline(hlp.prep_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pbg, [])
+                    enc.dispatch_workgroups((w + 7u32) / 8u32, (h + 7u32) / 8u32, 1u32)
+                    enc.end_compute_pass()
+                }
+            }
+            if prep_r is .Err(err) { a_err = .Some(err) }
+
+            if a_err is .None {
+                if std.mem.replace(mut p.stage, Option<SssProfileStage>.None) is .Some(st_in) {
+                    let st = move st_in
+                    let sss_r: Result<(), pe_gpu_abi.AbiError> = try {
+                        if p.catalog_dirty {
+                            if p.catalog is .Some(cat) {
+                                st.upload_catalog_on_device(mut dev, cat)?
+                            }
+                            p.catalog_dirty = false
+                        }
+                        let cfg = p.config
+                        cfg.fov_y_rad = input.fov_y_rad
+                        cfg.near_m = pe_math.f32_max(input.near_m, 1.0e-3f32)
+                        cfg.depth_mode = SSS_DEPTH_LINEAR_METERS
+                        st.update_config_on_device(mut dev, cfg)?
+                        let mask_id = if p.mask_override_view_id != 0u32 { p.mask_override_view_id } else { hlp.mask_view.id }
+                        st.encode_passes_on_device(
+                            mut dev, mut enc,
+                            diffuse_in_id, hlp.depth_view.id, hlp.normal_view.id, mask_id, .None,
+                        )?
+                        if hlp.blit_replace_bg is .None
+                            || hlp.bound_blit_src_id != st.output_view.id
+                            || hlp.bound_blit_orig_id != diffuse_in_id
+                            || hlp.bound_blit_mask_id != mask_id
+                        {
+                            if std.mem.replace(mut hlp.blit_replace_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) {
+                                let _ = dev.retire_resource(g.lease)
+                            }
+                            if std.mem.replace(mut hlp.blit_add_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) {
+                                let _ = dev.retire_resource(g.lease)
+                            }
+                            hlp.blit_replace_bg = .Some(dev.create_bind_group(hlp.blit_replace_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                                pe_render.view(10u32, st.output_view),
+                                photoreal_view_id_entry(12u32, mask_id),
+                            ])?)
+                            hlp.blit_add_bg = .Some(dev.create_bind_group(hlp.blit_add_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                                pe_render.view(10u32, st.output_view),
+                                photoreal_view_id_entry(11u32, diffuse_in_id),
+                                photoreal_view_id_entry(12u32, mask_id),
+                            ])?)
+                            hlp.bound_blit_src_id = st.output_view.id
+                            hlp.bound_blit_orig_id = diffuse_in_id
+                            hlp.bound_blit_mask_id = mask_id
+                        }
+                        if has_scatter {
+                            if hlp.blit_add_bg is .Some(bg) {
+                                enc.begin_wide_pass(
+                                    "photoreal_sss_composite_delta",
+                                    [pe_gpu_abi.PassColor { view: input.color_view, load: pe_gpu_abi.LOAD_KEEP }],
+                                    .None,
+                                    pe_gpu_abi.PassExtra {},
+                                )
+                                enc.set_render_pipeline(hlp.blit_add_pipe)
+                                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
+                                enc.draw(3u32, 1u32, 0u32, 0u32)
+                                enc.end_render_pass()
+                            }
+                        } else if hlp.blit_replace_bg is .Some(bg) {
+                            enc.begin_wide_pass(
+                                "photoreal_sss_composite_replace",
+                                [pe_gpu_abi.PassColor { view: input.color_view, load: pe_gpu_abi.LOAD_KEEP }],
+                                .None,
+                                pe_gpu_abi.PassExtra {},
+                            )
+                            enc.set_render_pipeline(hlp.blit_replace_pipe)
+                            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
+                            enc.draw(3u32, 1u32, 0u32, 0u32)
+                            enc.end_render_pass()
+                        }
+                    }
+                    p.stage = .Some(move st)
+                    if sss_r is .Err(err) { a_err = .Some(err) }
+                }
+            }
+            p.helper = .Some(move hlp)
+            if a_err is .Some(err) { fail err }
+        }
+        p.last_used = true
+        .Handled
+    }
+
+    fn retire(mut p: PhotorealSubsurfaceExt, mut dev: pe_gpu_abi.GpuDevice) {
+        if std.mem.replace(mut p.stage, Option<SssProfileStage>.None) is .Some(st_in) {
+            let st = move st_in
+            st.retire(mut dev)
+        }
+        if std.mem.replace(mut p.helper, Option<PhotorealSssHelper>.None) is .Some(h_in) {
+            let h = move h_in
+            h.retire(mut dev)
+        }
+        p.last_used = false
+    }
+}

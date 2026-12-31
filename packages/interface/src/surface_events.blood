@@ -1,0 +1,645 @@
+/// The events that a surface takes, and the programs that make its pieces.
+namespace interface
+
+// Keep the committed roots in place while CSS and layout respond to
+// animations, hover, focus and projection changes. Only overlay composition
+// requires making a second tree of pieces.
+fn Surface.resolve_retained(
+    mut s: Surface,
+    view_in: Viewport,
+    view: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    s.resolved = .None
+    s.requested_view = view_in.clone_vp()
+    s.strings = s.locale_strings(view.locale)
+    s.view = view.clone_vp()
+    let composite = !s.overlays.is_empty() || s.shown_opening is .Some(_)
+    let effective = Vec.new<Piece>()
+    if composite {
+        for i in 0u64..s.roots.len() { effective.push(s.roots[i].clone_piece()) }
+        for i in 0u64..s.overlays.len() { effective.push(Piece.from_json(s.overlays[i])) }
+        if s.shown_opening is .Some(op) { effective.push(op.piece(view.locale)) }
+    }
+
+    s.tree.resolve(
+        mut s.package,
+        if composite { effective.view_of() } else { s.roots.view_of() },
+        s.router.input,
+        s.strings,
+        view.clone_vp(),
+        time,
+        matrix,
+        s.diegetic,
+    )?
+
+    let input = s.router.input.clone_in()
+    s.router.reconcile(s.tree)
+    if !same_resolve_input(input,s.router.input) {
+        input = s.router.input.clone_in()
+        s.state_version += 1u64
+        s.tree.resolve(
+            mut s.package,
+            if composite { effective.view_of() } else { s.roots.view_of() },
+            s.router.input,
+            s.strings,
+            view,
+            time,
+            matrix,
+            s.diegetic,
+        )?
+    }
+
+    let overlays=Vec.with_capacity<std.json.Value>(s.overlays.len())
+    for i in 0u64..s.overlays.len() { overlays.push(s.overlays[i].clone()) }
+    s.resolved = .Some(ResolveKey {
+        package_digest:s.package.digest.clone()
+        input: move input, opening:s.shown_opening, overlays: move overlays, matrix
+        diegetic:match s.diegetic { .Some(d)=>.Some(d.clone_d()), .None=>.None }
+    })
+    s.tree.time = time
+    s.last_ms = time
+    s.last_matrix = matrix
+}
+
+pub fn Surface.event(mut s: Surface, e: std.json.Value) -> bool fails { UiError } {
+    s.event_with_point(e, .None)?
+}
+
+pub fn Surface.event_with_point(mut s: Surface, e: std.json.Value, point: Option<RoutePoint>) -> bool fails { UiError } {
+    s.needs_view = true
+    s.state_version += 1u64
+    let ty = match j_get_str(e, "type") { .Some(t) => t, .None => "" }
+    if ty == "push" {
+        if s.overlays.len() >= MAX_OVERLAYS { fail UiError.LimitExceeded("too many test screens") }
+        let ov = j_get(e, "screen")
+        let is_dialog = match j_get_str(ov, "tag") { .Some(t) => t == "dialog", .None => false }
+        if !is_dialog { fail UiError.Invalid("push requires a dialog descriptor") }
+        s.overlays.push(ov)
+        return true
+    }
+    if ty == "pop" {
+        if s.overlays.len() == 0u64 { fail UiError.Invalid("no test screen") }
+        s.overlays.truncate(s.overlays.len() - 1u64)
+        return true
+    }
+    if ty == "reveal" {
+        return s.reveal(e)?
+    }
+    if ty == "key" || ty == "keydown" || ty == "gamepad" || ty == "tab" {
+        if s.traverse_window(e)? {
+            return true
+        }
+    }
+    let routed = s.router.route_point(s.tree, e, s.package.config.hot_keys, point)?
+    s.hear_panel()
+    for i in 0u64..s.router.outbox.len() {
+        if s.commands.len() < MAX_COMMANDS {
+            s.commands.push(s.router.outbox[i].clone())
+        }
+    }
+    s.router.outbox = Vec.new<std.json.Value>()
+
+    // Post-event out-of-sight focus re-layout (`lib.rs:472-476`): if focus just scrolled
+    // or moved to a node that was not yet visible, re-resolve immediately so the next key works!
+    if s.router.input.focus.len() > 0u64 && s.roots.len() > 0u64 {
+        let need_relayout = match s.tree.find_index(s.router.input.focus) {
+            .Some(fi) => !s.tree.nodes[fi].visible
+            .None => false
+        }
+        if need_relayout {
+            let roots_copy = Vec.with_capacity<Piece>(s.roots.len())
+            for i in 0u64..s.roots.len() { roots_copy.push(s.roots[i].clone_piece()) }
+            let rv = s.requested_view.clone_vp()
+            let lm = s.last_ms
+            let lmat = s.last_matrix
+            s.update_pieces(move roots_copy, rv, lm, lmat)?
+            s.needs_view = true
+        }
+    }
+    routed
+}
+
+/// Convenience wrapper for scene picking with terrain only (`pick.rs::Surface::event_in_world`).
+pub fn Surface.event_in_world<T: HeightfieldTerrain>(mut s: Surface, event: std.json.Value, terrain: T) -> bool fails { UiError } {
+    s.event_in_scene(event, terrain, NoPhysics {})?
+}
+
+/// Routes a desktop pointer or WebXR 3D laser-pointer event against the UI tree + scene terrain/physics.
+pub fn Surface.event_in_scene<T: HeightfieldTerrain, P: PhysicsRayCaster>(
+    mut s: Surface,
+    event: std.json.Value,
+    terrain: T,
+    physics: P,
+) -> bool fails { UiError } {
+    s.event_with_queries(event,
+        |p: pe_math.Vec3, d: pe_math.Vec3| -> Option<pe_math.Vec3> { pick_ground(terrain, p, d) },
+        |o: [f32; 3], d: [f32; 3], dist: f32, mask: u32, ignore: Option<str>| -> Option<PhysicsRayHit> {
+            physics.cast_ray(o, d, dist, mask, ignore)
+        },
+    )?
+}
+
+/// An active game can lend its terrain and body queries without copying a
+/// physics world or requiring the interface package to depend on the engine.
+pub fn Surface.event_with_queries(
+    mut s: Surface, event: std.json.Value,
+    ground: |pe_math.Vec3, pe_math.Vec3| -> Option<pe_math.Vec3>,
+    physics: |[f32; 3], [f32; 3], f32, u32, Option<str>| -> Option<PhysicsRayHit>,
+) -> bool fails { UiError } {
+    let e1 = j_remove(event, "world")
+    let e2 = j_remove(e1, "ray")
+    let e3 = j_remove(e2, "surface")
+    let e4 = j_remove(e3, "terrainBlocked")
+    let e = j_remove(e4, "blocker")
+
+    if j_has(event, "xrRay") {
+        let (start, dir) = match parse_xr_ray(j_get(event, "xrRay")) {
+            .Some(pair) => pair
+            .None => fail UiError.Invalid("xrRay requires finite origin and nonzero direction")
+        }
+        let ro = std.json.object()
+        ro.push("origin", j_arr3(start.to_array()))
+        ro.push("direction", j_arr3(dir.to_array()))
+        e = j_set(e, "ray", ro.finish())
+
+        let device = match j_get_str(e, "device") { .Some(d) => d, .None => "xr-controller" }
+        let hand = match j_get_str(e, "hand") { .Some(h) => h, .None => "" }
+        let outcome = pick_ray_with(s.tree, start, dir, ground, physics)
+        let route_pt: RoutePoint = match outcome {
+            .Hit(.Panel(hit)) => {
+                e = j_set(e, "world", j_arr3(hit.point.to_array()))
+                e = j_set(e, "surface", hit.detail())
+                s.router.input.ray_hit = .Some(RayHit {
+                    panel: hit.id.clone()
+                    local: hit.local.to_array()
+                    uv: hit.uv.to_array()
+                    point: hit.point.to_array()
+                    distance: hit.distance
+                    device
+                    hand
+                })
+                .Panel { panel_id: hit.id, local: hit.local }
+            }
+            .Hit(.WorldNode { root_id, distance, point, uv, local, .. }) => {
+                e = j_set(e, "world", j_arr3(point.to_array()))
+                s.router.input.ray_hit = .Some(RayHit {
+                    panel: root_id.clone()
+                    local: local.to_array()
+                    uv: uv.to_array()
+                    point: point.to_array()
+                    distance
+                    device
+                    hand
+                })
+                .WorldNode { root_id, local }
+            }
+            .Obstructed { surface, blocker } => {
+                s.router.input.ray_hit = .None
+                e = j_set(e, "terrainBlocked", j_bool(true))
+                e = j_set(e, "world", j_get(blocker, "point"))
+                let bo = std.json.object()
+                bo.push("surface", j_str(surface))
+                bo.push("hit", blocker)
+                e = j_set(e, "blocker", bo.finish())
+                .Miss
+            }
+            .Miss => {
+                s.router.input.ray_hit = .None
+                let miss_hit: Option<pe_math.Vec3> = match s.package.config.plane {
+                    .Some(pl) => pl.axis.hit(start, dir)
+                    .None => ground(start, dir)
+                }
+                if miss_hit is .Some(mh) {
+                    e = j_set(e, "world", j_arr3(mh.to_array()))
+                }
+                .Miss
+            }
+        }
+        return s.event_with_point(e, .Some(move route_pt))?
+    }
+
+    if j_get_f64(e, "x") is .Some(x) && j_get_f64(e, "y") is .Some(y) {
+        if s.last_matrix is .Some(matrix) {
+            if pick_unproject_ray(matrix, s.view.size, [x.to_f32(), y.to_f32()]) is .Some((start, dir)) {
+                let ro = std.json.object()
+                ro.push("origin", j_arr3(start.to_array()))
+                ro.push("direction", j_arr3(dir.to_array()))
+                e = j_set(e, "ray", ro.finish())
+
+                let hit: Option<pe_math.Vec3> = match s.package.config.plane {
+                    .Some(pl) => pl.axis.hit(start, dir)
+                    .None => ground(start, dir)
+                }
+                if hit is .Some(h) { e = j_set(e, "world", j_arr3(h.to_array())) }
+
+                if s.tree.panels.len() > 0u64 {
+                    let pt = pe_math.Vec2.new(x.to_f32(), y.to_f32()).scale(1.0f32 / s.view.scale)
+                    if s.tree.target_index(pt) is .Some(ti) {
+                        if s.tree.nodes[ti].panel_idx is .Some(pi) {
+                            if pi < s.tree.panels.len() {
+                                let panel = s.tree.panels[pi]
+                                if panel.pick(pt) is .Some((detail, loc)) {
+                                    let dist = start.distance(loc)
+                                    let obs: Option<std.json.Value> = if panel.depth is .Some(_) {
+                                        let ign: Option<str> = match panel.ignore { .Some(sv) => .Some(sv.clone()), .None => .None }
+                                        check_obstruction(start, dir, dist, hit, physics, panel.mask, ign)
+                                    } else { .None }
+                                    match obs {
+                                        .Some(blocker) => {
+                                            e = j_set(e, "terrainBlocked", j_bool(true))
+                                            e = j_set(e, "world", j_get(blocker, "point"))
+                                            let bo = std.json.object()
+                                            bo.push("surface", j_str(panel.id))
+                                            bo.push("hit", blocker)
+                                            e = j_set(e, "blocker", bo.finish())
+                                        }
+                                        .None => {
+                                            e = j_set(e, "world", j_arr3(loc.to_array()))
+                                            e = j_set(e, "surface", detail)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.event(e)?
+}
+
+pub fn Surface.take_commands(mut s: Surface) -> Vec<std.json.Value> {
+    let out = Vec.with_capacity<std.json.Value>(s.commands.len())
+    for i in 0u64..s.commands.len() { out.push(s.commands[i].clone()) }
+    s.commands = Vec.new<std.json.Value>()
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Venom Portable UI Runtime Context (`UiContext`, `UiProgram`)
+// Replaces `ui.psy` without Psychoscript: `t`, `local`, `emit`, `command`, `send`, `virtualize`!
+// ---------------------------------------------------------------------------
+
+pub struct UiContext {
+    pub game: std.json.Value
+    /// Optional lent live `game.state` snapshot shared into the lazy view without copying
+    /// into `ctx.game` (ER-122).
+    pub live_state: Option<std.json.Value>
+    pub state: std.json.Value
+    pub local: std.json.Value
+    pub viewport: Viewport
+    pub strings: Fields
+    pub scroll: pe_codec.SortedMap<f32>
+    pub windows: std.json.Value
+    pub commands: Vec<std.json.Value>
+    pub read_opening: bool
+    pub read_game_keys: std.Set<str>
+    pub read_state_keys: std.Set<str>
+    pub read_ui_keys: std.Set<str>
+    pub read_state_whole: bool
+    pub tracked_reads: bool
+}
+
+pub fn UiContext.t(ctx: UiContext, key: str, fallback: str) -> str {
+    match ctx.strings.get_cloned(key) {
+        .Some(v) => v
+        .None => if fallback.len() > 0u64 { fallback.clone() } else { key.clone() }
+    }
+}
+
+pub fn UiContext.emit(mut ctx: UiContext, name: str, value: f64) {
+    let o = std.json.object()
+    o.push("kind", j_str("input"))
+    o.push("name", j_str(name))
+    o.push("value", j_f64(value))
+    ctx.commands.push(o.finish())
+}
+
+pub fn UiContext.command(mut ctx: UiContext, name: str, data: std.json.Value) {
+    let o = std.json.object()
+    o.push("kind", j_str("platform"))
+    o.push("name", j_str(name))
+    o.push("data", data)
+    ctx.commands.push(o.finish())
+}
+
+pub fn UiContext.send(mut ctx: UiContext, event: std.json.Value) {
+    let o = std.json.object()
+    o.push("kind", j_str("event"))
+    o.push("event", event)
+    ctx.commands.push(o.finish())
+}
+
+pub fn UiContext.read_game_opening(mut ctx: UiContext) -> std.json.Value {
+    ctx.read_opening = true
+    let _ = ctx.read_game_keys.insert("opening")
+    j_get(ctx.game, "opening")
+}
+
+/// Marks a lazy dependency on a top-level field of `u.game` (ER-122). When `key == "state"`,
+/// reads from `ctx.live_state` if present (otherwise `ctx.game["state"]`) and marks whole state read.
+pub fn UiContext.read_game_field(mut ctx: UiContext, key: str) -> std.json.Value {
+    ctx.tracked_reads = true
+    let _ = ctx.read_game_keys.insert(key.clone())
+    if key == "opening" { ctx.read_opening = true }
+    if key == "state" {
+        ctx.read_state_whole = true
+        return match ctx.live_state {
+            .Some(lv) => lv.clone()
+            .None => j_get(ctx.game, "state")
+        }
+    }
+    j_get(ctx.game, key)
+}
+
+/// Marks a lazy dependency on a single field `key` of `u.game.state` without cloning unread
+/// state fields (parted state view matching `crates/world/src/rules/view.rs::Scope::part`, ER-122).
+pub fn UiContext.read_game_state_field(mut ctx: UiContext, key: str) -> Option<std.json.Value> {
+    ctx.tracked_reads = true
+    let _ = ctx.read_game_keys.insert("state")
+    let _ = ctx.read_state_keys.insert(key.clone())
+    if ctx.live_state is .Some(lv) {
+        return match lv.get_view(key) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+    }
+    match ctx.game.get_view("state") {
+        .Some(st) => match st.get_view(key) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Reads the entire `u.game.state` value (for whole-state operations such as `JSON.stringify`
+/// or `structuredClone`), recording `read_state_whole = true` (ER-122).
+pub fn UiContext.read_game_state_whole(mut ctx: UiContext) -> std.json.Value {
+    ctx.tracked_reads = true
+    let _ = ctx.read_game_keys.insert("state")
+    ctx.read_state_whole = true
+    match ctx.live_state {
+        .Some(lv) => lv.clone()
+        .None => j_get(ctx.game, "state")
+    }
+}
+
+/// Returns the keys of `u.game.state` in JS enumeration order (array indices first, then insertion order).
+pub fn UiContext.game_state_keys(mut ctx: UiContext) -> Vec<str> {
+    ctx.tracked_reads = true
+    let _ = ctx.read_game_keys.insert("state")
+    if ctx.live_state is .Some(lv) {
+        return json_js_key_order(lv)
+    }
+    match ctx.game.get_view("state") {
+        .Some(st) => json_js_key_order(st)
+        .None => Vec.new<str>()
+    }
+}
+
+/// Returns the keys of `u.game` in JS enumeration order (keeping `"state"` in its slot even when lent).
+pub fn UiContext.game_keys(ctx: UiContext) -> Vec<str> {
+    json_js_key_order(ctx.game)
+}
+
+/// Marks a lazy dependency on an interaction field of the UI record (`scroll`, `focus`, `hover`,
+/// `drag`, `over`, `pointer`, `events`).
+pub fn UiContext.read_ui_field(mut ctx: UiContext, key: str) {
+    ctx.tracked_reads = true
+    let _ = ctx.read_ui_keys.insert(key.clone())
+}
+
+pub trait UiProgram {
+    fn handle(mut p: Self, event: std.json.Value, mut ctx: UiContext) fails { UiError }
+    fn view(mut p: Self, mut ctx: UiContext) -> Vec<Piece> fails { UiError }
+}
+
+/// Respond to CSS and layout changes without invoking the script again.
+pub fn Surface.finish_cached_step(
+    mut s: Surface,
+    view_in: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    if !std.f32.is_finite(time) || time < 0.0f32 {
+        fail UiError.Invalid("UI clock requires a finite non-negative time")
+    }
+    let view = s.resolve_viewport(view_in)?
+    if s.resolved is .Some(key) && key.current(s,view,matrix) &&
+        (s.last_ms==time || !s.tree.has_active_motion(time) ||
+         (s.diegetic is .None && s.shown_opening is .None && s.overlays.is_empty() &&
+          s.tree.advance_leaf_motion(s.package,time))) {
+        s.router.reconcile(s.tree)
+        if same_resolve_input(key.input,s.router.input) {
+            s.requested_view = view_in.clone_vp()
+            s.view = view.clone_vp()
+            s.last_ms = time
+            s.last_matrix = matrix
+            s.tree.time = time
+            return
+        }
+        s.state_version += 1u64
+    }
+    s.resolve_retained(view_in,view,time,matrix)?
+}
+
+priv fn Surface.eval_and_commit_program<P: UiProgram>(
+    mut s: Surface,
+    mut program: P,
+    game: std.json.Value,
+    live_state: Option<std.json.Value>,
+    live_state_rev: u64,
+    view_in: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    if !std.f32.is_finite(time) || time < 0.0f32 {
+        fail UiError.Invalid("UI clock requires a finite non-negative time")
+    }
+    let resolved_view = s.resolve_viewport(view_in.clone_vp())?
+    let strings = s.locale_strings(resolved_view.locale)
+    let vm_input = VmInputKey.of(s.router.input)
+    let had_events = s.router.events.len() > 0u64
+    let read_opening_last = s.last_read_keys.contains("opening")
+    let opening_same = opening_untold(j_get(game, "opening"), read_opening_last) == s.shown_opening
+
+    let known = s.view_cache_valid
+        && Viewport.eq_vp(resolved_view, s.view)
+        && Viewport.eq_vp(resolved_view, s.tree.viewport)
+        && fields_eq(strings, s.strings)
+        && !s.last_ui_reads.contains("events")
+        && s.reads_input_like(vm_input)
+        && opening_same
+        && s.reads_game_like(game, live_state, live_state_rev)
+
+    if known && !had_events {
+        s.model = game.clone()
+        match live_state {
+            .Some(lv) => {
+                if live_state_rev == 0u64 || s.live_state_rev != live_state_rev || (s.live_state is .None) {
+                    s.live_state = .Some(lv.clone())
+                    s.live_state_rev = live_state_rev
+                }
+            }
+            .None => {
+                s.live_state = .None
+                s.live_state_rev = 0u64
+            }
+        }
+        s.needs_view = false
+        s.last_vm_input = .Some(move vm_input)
+        s.finish_cached_step(view_in, time, matrix)?
+        return
+    }
+
+    let scroll_copy = sorted_f32_map_clone(s.router.input.scroll)
+    let ctx = UiContext {
+        game: game.clone()
+        live_state: match live_state { .Some(lv) => .Some(lv.clone()), .None => .None }
+        state: s.state.clone()
+        local: s.local.clone()
+        viewport: resolved_view
+        strings: strings.clone_map()
+        scroll: move scroll_copy
+        windows: j_empty_obj()
+        commands: Vec.new<std.json.Value>()
+        read_opening: false
+        read_game_keys: Set.new<str>()
+        read_state_keys: Set.new<str>()
+        read_ui_keys: Set.new<str>()
+        read_state_whole: false
+        tracked_reads: false
+    }
+
+    let pending = Vec.with_capacity<std.json.Value>(s.router.events.len())
+    for i in 0u64..s.router.events.len() { pending.push(s.router.events[i].clone()) }
+    s.router.events.clear()
+
+    for i in 0u64..pending.len() {
+        program.handle(pending[i], mut ctx)?
+    }
+    for i in 0u64..ctx.commands.len() {
+        s.push_command(ctx.commands[i], pending.view_of())?
+    }
+
+    let roots = program.view(mut ctx)?
+    s.view_evals += 1u64
+    validate_windows(ctx.windows)?
+    let state_mutated = !json_same_order(ctx.state, s.state) || !json_same_order(ctx.local, s.local)
+    s.state = ctx.state
+    s.local = ctx.local
+    s.windows = ctx.windows
+
+    let untold = opening_untold(j_get(game, "opening"), ctx.read_opening)
+    s.opens(untold, time)
+
+    s.model = game.clone()
+    match live_state {
+        .Some(lv) => {
+            if live_state_rev == 0u64 || s.live_state_rev != live_state_rev || (s.live_state is .None) {
+                s.live_state = .Some(lv.clone())
+                s.live_state_rev = live_state_rev
+            }
+        }
+        .None => {
+            s.live_state = .None
+            s.live_state_rev = 0u64
+        }
+    }
+    s.needs_view = false
+    s.last_vm_input = .Some(move vm_input)
+    s.takes_state_whole = ctx.read_state_whole
+    if ctx.tracked_reads {
+        s.last_model_keys = j_object_keys(s.model)
+        s.last_read_keys = move ctx.read_game_keys
+        s.last_state_reads = move ctx.read_state_keys
+        s.last_ui_reads = move ctx.read_ui_keys
+        s.view_cache_valid = !state_mutated
+    } else {
+        s.view_cache_valid = false
+    }
+
+    s.update_pieces(move roots, view_in, time, matrix)?
+}
+
+/// Runs one full UI frame for a pure-Venom `UiProgram` with an owned `game` model
+/// (matching `Surface::update` in `crates/interface/src/lib.rs`, ER-122):
+/// 1. Fast-skips `program.view()` when all tracked read dependencies (preserving JS key order)
+///    are unchanged.
+/// 2. Drains pending router events into `program.handle(event, mut ctx)`.
+/// 3. Validates & queues commands (with opening slip-guard enforcement).
+/// 4. Builds piece tree via `program.view(mut ctx)`, checks `opening_untold`, validates windows,
+///    clears any lent `live_state`, and resolves layout/styles/hit-test/a11y!
+pub fn Surface.step_program<P: UiProgram>(
+    mut s: Surface,
+    mut program: P,
+    game: std.json.Value,
+    view_in: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    if !std.f32.is_finite(time) || time < 0.0f32 {
+        fail UiError.Invalid("UI clock requires a finite non-negative time")
+    }
+    let resolved_view = if s.view_cache_valid && Viewport.eq_vp(view_in, s.requested_view) {
+        s.view.clone_vp()
+    } else {
+        s.resolve_viewport(view_in.clone_vp())?
+    }
+    let vm_input = VmInputKey.of(s.router.input)
+    if s.can_skip_vm_model(game, resolved_view, vm_input) {
+        s.model = game.clone()
+        s.live_state = .None
+        s.live_state_rev = 0u64
+        s.finish_cached_step(view_in, time, matrix)?
+        return
+    }
+    s.eval_and_commit_program(mut program, game, .None, 0u64, view_in, time, matrix)?
+}
+
+/// Runs one full UI frame directly against a lent live simulation `state` without copying
+/// `game.state` into `s.model` (matching `Surface::update_with_world` in `crates/interface/src/lib.rs`, ER-122).
+/// `bound_model` should have `"state": null` (e.g. from `bind_world_model(..., lent: true)`) so
+/// `"state"` keeps its exact JS enumeration slot while its value is read from `live_state`.
+pub fn Surface.step_program_live<P: UiProgram>(
+    mut s: Surface,
+    mut program: P,
+    bound_model: std.json.Value,
+    live_state: Option<std.json.Value>,
+    live_state_rev: u64,
+    view_in: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    if !std.f32.is_finite(time) || time < 0.0f32 {
+        fail UiError.Invalid("UI clock requires a finite non-negative time")
+    }
+    let resolved_view = if s.view_cache_valid && Viewport.eq_vp(view_in, s.requested_view) {
+        s.view.clone_vp()
+    } else {
+        s.resolve_viewport(view_in.clone_vp())?
+    }
+    let vm_input = VmInputKey.of(s.router.input)
+    if s.can_skip_vm_live(bound_model, live_state, live_state_rev, resolved_view, vm_input) {
+        s.model = bound_model.clone()
+        match live_state {
+            .Some(lv) => {
+                if live_state_rev == 0u64 || s.live_state_rev != live_state_rev || (s.live_state is .None) {
+                    s.live_state = .Some(lv.clone())
+                    s.live_state_rev = live_state_rev
+                }
+            }
+            .None => {
+                s.live_state = .None
+                s.live_state_rev = 0u64
+            }
+        }
+        s.finish_cached_step(view_in, time, matrix)?
+        return
+    }
+    s.eval_and_commit_program(mut program, bound_model, live_state, live_state_rev, view_in, time, matrix)?
+}

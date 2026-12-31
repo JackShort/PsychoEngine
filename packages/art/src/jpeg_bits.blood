@@ -1,0 +1,376 @@
+/// Tables, the bit reader, Huffman codes and the inverse transform of the JPEG decoder.
+namespace art
+
+// ---------------------------------------------------------------------------
+// JPEG Constants
+// ---------------------------------------------------------------------------
+
+priv const JPEG_UNZIGZAG: [u64; 64] = [
+    0u64, 1u64, 8u64, 16u64, 9u64, 2u64, 3u64, 10u64,
+    17u64, 24u64, 32u64, 25u64, 18u64, 11u64, 4u64, 5u64,
+    12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64,
+    27u64, 20u64, 13u64, 6u64, 7u64, 14u64, 21u64, 28u64,
+    35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64,
+    29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+    58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64,
+    53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+]
+
+priv const IDCT_CONST_BITS: i32 = 12i32
+priv const IDCT_PASS1_SHIFT: i32 = 10i32
+priv const IDCT_PASS1_ROUND: i32 = 512i32
+priv const IDCT_OUTPUT_SHIFT: i32 = 17i32
+priv const IDCT_SCALE_BITS: i32 = 16_843_264i32 // 512 + 65536 + (128 << 17)
+
+priv struct HuffTable {
+    defined: bool
+    // Each nonzero entry holds a bit length followed by the symbol.
+    short: [u16; 256]
+    min_code: [i32; 17]
+    max_code: [i32; 17]
+    val_ptr: [u32; 17]
+    symbols: [u8; 256]
+    num_symbols: u32
+}
+
+fn HuffTable.empty() -> HuffTable {
+    HuffTable {
+        defined: false
+        short: [0u16; 256]
+        min_code: [0i32; 17]
+        max_code: [-1i32; 17]
+        val_ptr: [0u32; 17]
+        symbols: [0u8; 256]
+        num_symbols: 0u32
+    }
+}
+
+priv fn build_huff_table(counts_in: [u32; 17], syms: [u8; 256], total: u32) -> HuffTable fails { ArtError } {
+    let short = [0u16; 256]
+    let min_code: [i32; 17] = [0i32; 17]
+    let max_code: [i32; 17] = [-1i32; 17]
+    let val_ptr: [u32; 17] = [0u32; 17]
+    let code: i32 = 0i32
+    let idx: u32 = 0u32
+    for bits in 1u64..17u64 {
+        let cnt = counts_in[bits]
+        if cnt == 0u32 {
+            max_code[bits] = -1i32
+        } else {
+            if code + cnt.to_i32() > (1i32 << bits.to_i32()) {
+                fail .InvalidData("oversubscribed JPEG Huffman table")
+            }
+            if bits <= 8u64 {
+                let span = 1u64 << (8u64 - bits)
+                for i in 0u64..cnt.to_u64() {
+                    let start = (code.to_u64() + i) * span
+                    let entry = (bits.to_u16() << 8u16) | syms[idx.to_u64() + i].to_u16()
+                    for j in start..(start + span) { short[j] = entry }
+                }
+            }
+            val_ptr[bits] = idx
+            min_code[bits] = code
+            code += cnt.to_i32()
+            max_code[bits] = code - 1i32
+            idx += cnt
+        }
+        code = code << 1i32
+    }
+    HuffTable {
+        defined: true
+        short
+        min_code
+        max_code
+        val_ptr
+        symbols: syms
+        num_symbols: total
+    }
+}
+
+@derive(Copy)
+priv struct JpegComp {
+    id: u8
+    h_samp: u32
+    v_samp: u32
+    qt_id: u64
+    dc_id: u64
+    ac_id: u64
+    dc_pred: i32
+}
+
+fn JpegComp.empty() -> JpegComp {
+    JpegComp { id: 0u8, h_samp: 1u32, v_samp: 1u32, qt_id: 0u64, dc_id: 0u64, ac_id: 0u64, dc_pred: 0i32 }
+}
+
+@derive(Copy)
+priv struct JpegBitReader {
+    pos: u64
+    buf: u64
+    bits: u32
+    eof_hit: bool
+    marker_hit: bool
+}
+
+fn JpegBitReader.new(start: u64) -> JpegBitReader {
+    JpegBitReader { pos: start, buf: 0u64, bits: 0u32, eof_hit: false, marker_hit: false }
+}
+
+priv fn JpegBitReader.fill(mut r: JpegBitReader, data: [u8]) {
+    while r.bits <= 56u32 {
+        if r.pos >= data.len() {
+            r.eof_hit = true
+            r.buf = r.buf << 8u64
+            r.bits += 8u32
+            continue
+        }
+        let b = data[r.pos]
+        if b == 0xffu8 {
+            if r.pos + 1u64 < data.len() {
+                let next = data[r.pos + 1u64]
+                if next == 0x00u8 {
+                    r.pos += 2u64
+                    r.buf = (r.buf << 8u64) | 0xffu64
+                    r.bits += 8u32
+                    continue
+                }
+                if next == 0xffu8 {
+                    r.pos += 1u64
+                    continue
+                }
+                // Hit a marker (RST / EOI / SOS / DHT / etc.): do not consume it; pad with zero bits.
+                r.marker_hit = true
+                r.buf = r.buf << 8u64
+                r.bits += 8u32
+                continue
+            } else {
+                r.eof_hit = true
+                r.buf = r.buf << 8u64
+                r.bits += 8u32
+                continue
+            }
+        }
+        r.pos += 1u64
+        r.buf = (r.buf << 8u64) | b.to_u64()
+        r.bits += 8u32
+    }
+}
+
+@inline(always)
+fn JpegBitReader.get_bits(mut r: JpegBitReader, data: [u8], n: u32) -> i32 {
+    if n == 0u32 { return 0i32 }
+    if r.bits < n {
+        r.fill(data)
+    }
+    let shift = (r.bits - n).to_u64()
+    let mask = (1u64 << n.to_u64()) - 1u64
+    let v = ((r.buf >> shift) & mask).to_i32()
+    r.bits -= n
+    v
+}
+
+@inline(always)
+fn JpegBitReader.decode_huff(mut r: JpegBitReader, data: [u8], table: HuffTable) -> u8 fails { ArtError } {
+    if !table.defined {
+        fail .InvalidData("missing JPEG Huffman table")
+    }
+    if r.bits < 16u32 {
+        r.fill(data)
+    }
+    // Peek once. The first byte resolves short codes without consuming
+    // the remaining bits, including after a restart or a stuffed 0xff.
+    let prefix = (r.buf >> (r.bits - 16u32).to_u64()) & 65535u64
+    let entry = table.short[prefix >> 8u64]
+    if entry != 0u16 {
+        r.bits -= (entry >> 8u16).to_u32()
+        return (entry & 255u16).to_u8()
+    }
+    for len in 9u64..17u64 {
+        let code = (prefix >> (16u64 - len)).to_i32()
+        if code <= table.max_code[len] && code >= table.min_code[len] {
+            let idx = table.val_ptr[len] + (code - table.min_code[len]).to_u32()
+            if idx >= table.num_symbols { fail .InvalidData("JPEG Huffman index out of range") }
+            r.bits -= len.to_u32()
+            return table.symbols[idx.to_u64()]
+        }
+    }
+    fail .InvalidData("invalid JPEG Huffman code")
+}
+
+fn JpegBitReader.consume_restart(mut r: JpegBitReader, data: [u8], expected_rst: u8) -> () fails { ArtError } {
+    r.bits = 0u32
+    r.buf = 0u64
+    r.marker_hit = false
+    while r.pos + 1u64 < data.len() && data[r.pos] == 0xffu8 && data[r.pos + 1u64] == 0xffu8 {
+        r.pos += 1u64
+    }
+    if r.pos + 1u64 >= data.len() || data[r.pos] != 0xffu8 || data[r.pos + 1u64] != (0xd0u8 + expected_rst) {
+        fail .InvalidData("expected JPEG restart marker")
+    }
+    r.pos += 2u64
+}
+
+fn JpegBitReader.next_marker_pos(r: JpegBitReader, data: [u8]) -> u64 {
+    let p = r.pos
+    if r.marker_hit {
+        return p
+    }
+    while p + 1u64 < data.len() {
+        if data[p] == 0xffu8 {
+            let nxt = data[p + 1u64]
+            if nxt == 0x00u8 {
+                p += 2u64
+                continue
+            }
+            if nxt == 0xffu8 {
+                p += 1u64
+                continue
+            }
+            return p
+        }
+        p += 1u64
+    }
+    data.len()
+}
+
+@inline(always)
+priv fn jpeg_extend(v: i32, bits: u32) -> i32 {
+    if bits == 0u32 { return 0i32 }
+    let vt: i32 = 1i32 << (bits.to_i32() - 1i32)
+    if v < vt {
+        v + ((-1i32 << bits.to_i32()) + 1i32)
+    } else {
+        v
+    }
+}
+
+/// Exact integer IDCT of `zune-jpeg` 0.5.15 (`idct_int` / `idct_int_1x1`).
+@deterministic
+@overflow(wrap)
+priv fn jpeg_idct_int(mut coeff: [i32; 64], mut out: [i16], base: u64, stride: u64) {
+    let all_ac_zero = for k in 1u64..64u64 {
+        if coeff[k] != 0i32 { break false }
+    } else { true }
+    if all_ac_zero {
+        let dc = clamp_i32((coeff[0u64] + 4i32 + 1024i32) >> 3i32, 0i32, 255i32).to_i16()
+        for row in 0u64..8u64 {
+            let rbase = base + row * stride
+            for col in 0u64..8u64 {
+                out[rbase + col] = dc
+            }
+        }
+        return
+    }
+
+    // Vertical pass
+    for ptr in 0u64..8u64 {
+        let p2 = coeff[ptr + 16u64]
+        let p3 = coeff[ptr + 48u64]
+        let p1 = (p2 + p3) * 2217i32
+        let t2 = p1 + p3 * -7567i32
+        let t3 = p1 + p2 * 3135i32
+
+        let q2 = coeff[ptr]
+        let q3 = coeff[ptr + 32u64]
+        let t0 = (q2 + q3) << IDCT_CONST_BITS
+        let t1 = (q2 - q3) << IDCT_CONST_BITS
+
+        let x0 = (t0 + t3) + IDCT_PASS1_ROUND
+        let x3 = (t0 - t3) + IDCT_PASS1_ROUND
+        let x1 = (t1 + t2) + IDCT_PASS1_ROUND
+        let x2 = (t1 - t2) + IDCT_PASS1_ROUND
+
+        let o0 = coeff[ptr + 56u64]
+        let o1 = coeff[ptr + 40u64]
+        let o2 = coeff[ptr + 24u64]
+        let o3 = coeff[ptr + 8u64]
+
+        let r3 = o0 + o2
+        let r4 = o1 + o3
+        let r1 = o0 + o3
+        let r2 = o1 + o2
+        let r5 = (r3 + r4) * 4816i32
+
+        o0 = o0 * 1223i32
+        o1 = o1 * 8410i32
+        o2 = o2 * 12586i32
+        o3 = o3 * 6149i32
+
+        let s1 = r5 + r1 * -3685i32
+        let s2 = r5 + r2 * -10497i32
+        let s3 = r3 * -8034i32
+        let s4 = r4 * -1597i32
+
+        o3 = o3 + (s1 + s4)
+        o2 = o2 + (s2 + s3)
+        o1 = o1 + (s2 + s4)
+        o0 = o0 + (s1 + s3)
+
+        coeff[ptr] = (x0 + o3) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 8u64] = (x1 + o2) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 16u64] = (x2 + o1) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 24u64] = (x3 + o0) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 32u64] = (x3 - o0) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 40u64] = (x2 - o1) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 48u64] = (x1 - o2) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 56u64] = (x0 - o3) >> IDCT_PASS1_SHIFT
+    }
+
+    // Horizontal pass
+    let pos = base
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let p2 = coeff[i + 2u64]
+        let p3 = coeff[i + 6u64]
+        let p1 = (p2 + p3) * 2217i32
+        let t2 = p1 + p3 * -7567i32
+        let t3 = p1 + p2 * 3135i32
+
+        let q2 = coeff[i]
+        let q3 = coeff[i + 4u64]
+        let t0 = (q2 + q3) << IDCT_CONST_BITS
+        let t1 = (q2 - q3) << IDCT_CONST_BITS
+
+        let x0 = (t0 + t3) + IDCT_SCALE_BITS
+        let x3 = (t0 - t3) + IDCT_SCALE_BITS
+        let x1 = (t1 + t2) + IDCT_SCALE_BITS
+        let x2 = (t1 - t2) + IDCT_SCALE_BITS
+
+        let o0 = coeff[i + 7u64]
+        let o1 = coeff[i + 5u64]
+        let o2 = coeff[i + 3u64]
+        let o3 = coeff[i + 1u64]
+
+        let r3 = o0 + o2
+        let r4 = o1 + o3
+        let r1 = o0 + o3
+        let r2 = o1 + o2
+        let r5 = (r3 + r4) * 4816i32
+
+        o0 = o0 * 1223i32
+        o1 = o1 * 8410i32
+        o2 = o2 * 12586i32
+        o3 = o3 * 6149i32
+
+        let s1 = r5 + r1 * -3685i32
+        let s2 = r5 + r2 * -10497i32
+        let s3 = r3 * -8034i32
+        let s4 = r4 * -1597i32
+
+        o3 = o3 + (s1 + s4)
+        o2 = o2 + (s2 + s3)
+        o1 = o1 + (s2 + s4)
+        o0 = o0 + (s1 + s3)
+
+        out[pos] = clamp_i32((x0 + o3) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 1u64] = clamp_i32((x1 + o2) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 2u64] = clamp_i32((x2 + o1) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 3u64] = clamp_i32((x3 + o0) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 4u64] = clamp_i32((x3 - o0) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 5u64] = clamp_i32((x2 - o1) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 6u64] = clamp_i32((x1 - o2) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 7u64] = clamp_i32((x0 - o3) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+
+        i += 8u64
+        pos += stride
+    }
+}

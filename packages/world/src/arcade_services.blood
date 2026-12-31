@@ -1,0 +1,683 @@
+/// Soft bodies, entity tables, input contexts, movers and data tables of a game.
+namespace world
+
+// ============================================================================
+// Live SoftBody (`UE6-T3-D`) & ArchetypeEcs (`UE6-T3-C`) Runtime Helpers
+// ============================================================================
+
+fn Arcade.sync_softbody_poses(mut a: Arcade) {
+    let .Some(soft_ref) = a.physics.softbodies.clone() else { return }
+    let view = soft_ref.view()
+    for i in 0u64..view.entries.len() {
+        let entry = view.entries[i].view()
+        if a.physics.find_body(entry.id).0 { continue }
+        let c = arr_f32(entry.body.view().centroid())
+        let id = entry.id.clone()
+        if a.poses.ref_of(id) is .Some(who) { let _ = a.poses.move_to(who, c) }
+        if a.actor_index(id) is .Some(ai) { a.sdk.move_spot(ai, c) }
+    }
+}
+
+/// Number of live Neo-Hookean XPBD softbodies simulated by this world.
+pub fn Arcade.softbody_count(a: Arcade) -> u64 { a.physics.softbody_count() }
+
+/// Canonical sorted entity IDs of all live softbodies.
+pub fn Arcade.softbody_ids(a: Arcade) -> Vec<str> { a.physics.softbody_ids() }
+
+/// Zero-copy view of a live softbody by entity ID.
+pub fn Arcade.softbody_view(a: Arcade, id: str) -> Option<view SoftBody> { a.physics.softbody_view(id) }
+
+/// Current deformed world-space vertex positions of softbody `id` for rendering or queries.
+pub fn Arcade.softbody_vertices(a: Arcade, id: str) -> Option<Vec<[f32; 3]>> { a.physics.softbody_vertices(id) }
+
+/// Tetrahedral topology indices of softbody `id`.
+pub fn Arcade.softbody_tets(a: Arcade, id: str) -> Option<Vec<[u32; 4]>> { a.physics.softbody_tets(id) }
+
+/// World-space centroid of softbody `id`.
+pub fn Arcade.softbody_centroid(a: Arcade, id: str) -> Option<[f32; 3]> { a.physics.softbody_centroid(id) }
+
+/// Ratio of current signed tetrahedral volume to rest volume (`1.0` = zero volume drift).
+pub fn Arcade.softbody_volume_ratio(a: Arcade, id: str) -> Option<f64> { a.physics.softbody_volume_ratio(id) }
+
+/// Count of inverted tetrahedra (`det(F) <= 0`) in softbody `id`.
+pub fn Arcade.softbody_inverted_tets(a: Arcade, id: str) -> Option<u64> { a.physics.softbody_inverted_tets(id) }
+
+/// Inserts or replaces a live softbody on `a.physics`.
+pub fn Arcade.insert_softbody(
+    mut a: Arcade,
+    id: str,
+    move body: SoftBody,
+    substeps: u32 = 8u32,
+    iterations: u32 = 2u32,
+) -> Result<(), str> {
+    a.physics.insert_softbody(id, move body, substeps, iterations)
+}
+
+/// Removes a live softbody by entity ID.
+pub fn Arcade.remove_softbody(mut a: Arcade, id: str) -> bool { a.physics.remove_softbody(id) }
+
+/// Applies a uniform linear impulse distributed across all dynamic vertices of softbody `id`.
+pub fn Arcade.apply_softbody_impulse(mut a: Arcade, id: str, impulse: [f32; 3]) -> Result<(), str> {
+    a.physics.apply_softbody_impulse(id, impulse)
+}
+
+/// Applies a linear impulse directly to vertex `vertex` of softbody `id`.
+pub fn Arcade.apply_softbody_vertex_impulse(mut a: Arcade, id: str, vertex: u32, impulse: [f32; 3]) -> Result<(), str> {
+    a.physics.apply_softbody_vertex_impulse(id, vertex, impulse)
+}
+
+/// Activates the CoW-backed `ArchetypeWorld` with the standard component schema (`Position`,
+/// `Velocity`, `Accel`, `Health`, `Bounds`, `Static`) and default compiled 3-wave `SystemSchedule`,
+/// enabling automatic stepping inside `Arcade.step_post_scripts`.
+pub fn Arcade.enable_archetype_ecs(mut a: Arcade) -> Result<(), str> {
+    if a.archetype_ecs is .None {
+        a.archetype_ecs = .Some(std.Cow.new(ArchetypeWorld.new_standard()))
+    }
+    if a.archetype_schedule is .None {
+        a.archetype_schedule = .Some(std.Cow.new(SystemSchedule.default_standard()))
+    }
+    a.ecs_auto_step = true
+    .Ok(())
+}
+
+priv fn parse_custom_vec3(custom: pe_codec.SortedMap<str>, key: str) -> [f32; 3] {
+    let .Some(raw) = custom.get_view(key) else { return [0.0f32, 0.0f32, 0.0f32] }
+    let Ok(v) = json_parse(raw) else { return [0.0f32, 0.0f32, 0.0f32] }
+    if v is .List { items } && items.len() >= 3u64 {
+        let x = match items[0u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
+        let y = match items[1u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
+        let z = match items[2u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
+        return [x, y, z]
+    }
+    [0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn entity_is_ecs_dynamic_candidate(e: Entity) -> bool {
+    if e.camera is .Some(_) { return false }
+    if e.mover is .Some(_) || e.soft_body is .Some(_) { return false }
+    if e.has_water || e.has_clearing || e.has_decal || e.has_bend_volume || e.has_render_target { return false }
+    if e.body is .Some(b) {
+        if b.kind is .Static { return false }
+        return true
+    }
+    if e.driver is .Some(_) || e.visual is .Some(_) { return true }
+    false
+}
+
+/// Automatically seeds active dynamic/non-static scene entities into `ArchetypeWorld` with
+/// `ecs_entity_bindings` when `game.json` sets `"archetypeEcs": true`.
+fn Arcade.seed_archetype_ecs_from_project(
+    mut a: Arcade,
+    project: Project,
+    indices: [u64],
+    roster: ActorRoster,
+) -> Result<u64, str> {
+    let ids = Vec.new<str>()
+    let positions = Vec.new<EcsVec4>()
+    let velocities = Vec.new<EcsVec4>()
+    let accels = Vec.new<EcsVec4>()
+    for k in 0u64..indices.len() {
+        let idx = indices[k]
+        let e = project.scene.entities[idx]
+        if !roster.includes(e) { continue }
+        if !entity_is_ecs_dynamic_candidate(e) { continue }
+        if a.actor_index(e.id) is .Some(ai) && !a.sdk.actor(ai).active { continue }
+        let wp = authored_world_pose(project, a.terrain, idx)
+        if a.poses.get_view(e.id) is .Some(p) { wp = p.at } else { a.poses.set(e.id.clone(), ActorPose.new(wp)) }
+        let vel = parse_custom_vec3(e.custom_json, "ecsVelocity")
+        let acc = parse_custom_vec3(e.custom_json, "ecsAccel")
+        ids.push(e.id.clone())
+        positions.push(EcsVec4.new(wp.translation[0u64], wp.translation[1u64], wp.translation[2u64], 1.0f32))
+        velocities.push(EcsVec4.new(vel[0u64], vel[1u64], vel[2u64], 0.0f32))
+        accels.push(EcsVec4.new(acc[0u64], acc[1u64], acc[2u64], 0.0f32))
+    }
+    if ids.is_empty() { return .Ok(0u64) }
+    let spawned = a.ecs_spawn_movers(positions.view_of(), velocities.view_of(), accels.view_of())?
+    let bindings = Vec.with_capacity<(EcsEntity, str)>(spawned.len())
+    for i in 0u64..spawned.len() {
+        bindings.push((spawned[i], ids[i].clone()))
+    }
+    a.ecs_bind_entities(move bindings)
+    .Ok(spawned.len())
+}
+
+/// Seeds active non-static actors currently registered in `a.poses` into `ArchetypeWorld` with
+/// `ecs_entity_bindings` (useful when enabling `archetype_ecs` programmatically).
+pub fn Arcade.seed_archetype_ecs_from_poses(mut a: Arcade) -> Result<u64, str> {
+    if a.archetype_ecs is .None {
+        a.enable_archetype_ecs()?
+    }
+    let ids = Vec.new<str>()
+    let positions = Vec.new<EcsVec4>()
+    let velocities = Vec.new<EcsVec4>()
+    let accels = Vec.new<EcsVec4>()
+    for ai in 0u64..a.sdk.actor_count() {
+        let act = a.sdk.actor(ai)
+        if !act.active { continue }
+        let id = act.id.clone()
+        if a.movers is .Some(mm) && mm.contains(id) { continue }
+        if a.physics.softbody_view(id) is .Some(_) { continue }
+        let (has_b, bi) = a.physics.find_body(id)
+        if has_b && a.physics.entries[bi].view().body.view().kind is .Static { continue }
+        let .Some(pose) = a.poses.get_view(id) else { continue }
+        ids.push(move id)
+        positions.push(EcsVec4.new(pose.at.translation[0u64], pose.at.translation[1u64], pose.at.translation[2u64], 1.0f32))
+        velocities.push(EcsVec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+        accels.push(EcsVec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    }
+    if ids.is_empty() { return .Ok(0u64) }
+    let spawned = a.ecs_spawn_movers(positions.view_of(), velocities.view_of(), accels.view_of())?
+    let bindings = Vec.with_capacity<(EcsEntity, str)>(spawned.len())
+    for i in 0u64..spawned.len() {
+        bindings.push((spawned[i], ids[i].clone()))
+    }
+    a.ecs_bind_entities(move bindings)
+    .Ok(spawned.len())
+}
+
+/// For auto-seeded dynamic rigid bodies whose ECS velocity and acceleration are both zero,
+/// mirrors the rigid body's post-physics position into `ECS_COMP_POSITION` before `ecs_step_parallel`
+/// so ECS bounds stay accurate and ECS sync never fights gravity on un-accelerated rigid bodies.
+fn Arcade.ecs_mirror_unaccelerated_bodies(mut a: Arcade) {
+    let .Some(binds_cow) = a.ecs_entity_bindings else { return }
+    let bview = binds_cow.view()
+    if bview.is_empty() { return }
+    let .Some(ecs) = a.archetype_ecs.take() else { return }
+    let wv = ecs.view()
+    let updates = Vec.new<(EcsEntity, EcsVec4)>()
+    for i in 0u64..bview.len() {
+        let ent = bview[i].0
+        let id = bview[i].1
+        let (has_b, bi) = a.physics.find_body(id)
+        if !has_b { continue }
+        let body = a.physics.entries[bi].view()
+        if body.body.view().kind is .Static || !body.pose.enabled { continue }
+        let vel = wv.get_vec4(ent, ECS_COMP_VELOCITY) ?? EcsVec4.zero()
+        let acc = wv.get_vec4(ent, ECS_COMP_ACCEL) ?? EcsVec4.zero()
+        if vel.x == 0.0f32 && vel.y == 0.0f32 && vel.z == 0.0f32
+            && acc.x == 0.0f32 && acc.y == 0.0f32 && acc.z == 0.0f32
+        {
+            let t = body.pose.translation
+            updates.push((ent, EcsVec4.new(t[0u64], t[1u64], t[2u64], 1.0f32)))
+        }
+    }
+    if !updates.is_empty() {
+        let own = ecs.edit()
+        for ui in 0u64..updates.len() {
+            let _ = own[0u64].set_vec4(updates[ui].0, ECS_COMP_POSITION, updates[ui].1)
+        }
+    }
+    a.archetype_ecs = .Some(move ecs)
+}
+
+/// Activates the CoW-backed `ArchetypeWorld` using a caller-constructed world and schedule.
+pub fn Arcade.enable_archetype_ecs_with(
+    mut a: Arcade,
+    move world: ArchetypeWorld,
+    move schedule: SystemSchedule,
+) -> Result<(), str> {
+    if !schedule.compiled {
+        let _ = schedule.compile() catch {
+            e => return .Err(e.message)
+        }
+    }
+    a.archetype_ecs = .Some(std.Cow.new(move world))
+    a.archetype_schedule = .Some(std.Cow.new(move schedule))
+    a.ecs_auto_step = true
+    .Ok(())
+}
+
+/// Replaces the compiled `SystemSchedule` used by `ecs_step_parallel`.
+pub fn Arcade.set_archetype_schedule(mut a: Arcade, move schedule: SystemSchedule) -> Result<(), str> {
+    if !schedule.compiled {
+        let _ = schedule.compile() catch {
+            e => return .Err(e.message)
+        }
+    }
+    a.archetype_schedule = .Some(std.Cow.new(move schedule))
+    .Ok(())
+}
+
+/// Controls whether `Arcade.step_post_scripts` automatically advances `archetype_ecs` every tick.
+pub fn Arcade.set_archetype_auto_step(mut a: Arcade, enabled: bool) {
+    a.ecs_auto_step = enabled
+}
+
+/// Number of live entities in `archetype_ecs` (`0` when disabled).
+pub fn Arcade.ecs_count(a: Arcade) -> u64 {
+    match a.archetype_ecs {
+        .Some(w) => w.view().alive_count
+        .None => 0u64
+    }
+}
+
+/// O(1) CoW handle to the live `ArchetypeWorld` if enabled.
+pub fn Arcade.ecs_view(a: Arcade) -> Option<std.Cow<ArchetypeWorld>> {
+    a.archetype_ecs.clone()
+}
+
+/// Deterministic 64-bit digest prefix of `archetype_ecs` (`0` when disabled).
+pub fn Arcade.ecs_digest_u64(a: Arcade) -> u64 {
+    match a.archetype_ecs {
+        .Some(w) => digest_prefix_u64(w.view().digest_blake3_streaming())
+        .None => 0u64
+    }
+}
+
+/// Batch-spawns `count` entities matching `mask` in `archetype_ecs` (auto-enabling standard ECS if `.None`).
+pub fn Arcade.ecs_spawn_batch(mut a: Arcade, mask: ComponentMask, count: u64) -> Result<Vec<EcsEntity>, str> {
+    if a.archetype_ecs is .None {
+        a.enable_archetype_ecs()?
+    }
+    let .Some(ecs) = a.archetype_ecs.take() else { return .Err("archetype_ecs unavailable") }
+    let own = ecs.edit()
+    let spawned = own[0u64].spawn_batch(mask, count)
+    a.archetype_ecs = .Some(move ecs)
+    .Ok(move spawned)
+}
+
+/// Batch-spawns dynamic movers (`Position`, `Velocity`, `Accel`, `Health`, `Bounds`) directly into
+/// contiguous SoA slabs with initial `positions`, `velocities`, and `accels`.
+pub fn Arcade.ecs_spawn_movers(
+    mut a: Arcade,
+    positions: [EcsVec4],
+    velocities: [EcsVec4],
+    accels: [EcsVec4],
+) -> Result<Vec<EcsEntity>, str> {
+    let n = positions.len()
+    if velocities.len() != n || accels.len() != n {
+        return .Err("ecs_spawn_movers: positions, velocities, and accels must have identical lengths")
+    }
+    if a.archetype_ecs is .None {
+        a.enable_archetype_ecs()?
+    }
+    let .Some(ecs) = a.archetype_ecs.take() else { return .Err("archetype_ecs unavailable") }
+    let own = ecs.edit()
+    let mask = ecs_mask_dynamic()
+    let arch_idx = own[0u64].ensure_archetype(mask).to_u64()
+    let base_row = own[0u64].archetypes[arch_idx].len()
+    let spawned = own[0u64].spawn_batch(mask, n)
+    let c_pos = own[0u64].archetypes[arch_idx].col_index(ECS_COMP_POSITION)
+    let c_vel = own[0u64].archetypes[arch_idx].col_index(ECS_COMP_VELOCITY)
+    let c_acc = own[0u64].archetypes[arch_idx].col_index(ECS_COMP_ACCEL)
+    let c_hp = own[0u64].archetypes[arch_idx].col_index(ECS_COMP_HEALTH)
+    let c_bnd = own[0u64].archetypes[arch_idx].col_index(ECS_COMP_BOUNDS)
+    if c_pos is .Some(cp) && c_vel is .Some(cv) && c_acc is .Some(ca) && c_hp is .Some(ch) && c_bnd is .Some(cb) {
+        for i in 0u64..n {
+            let r = base_row + i
+            let p = positions[i]
+            own[0u64].archetypes[arch_idx].columns[cp].vec4s[r] = p
+            own[0u64].archetypes[arch_idx].columns[cv].vec4s[r] = velocities[i]
+            own[0u64].archetypes[arch_idx].columns[ca].vec4s[r] = accels[i]
+            own[0u64].archetypes[arch_idx].columns[ch].vec4s[r] = EcsVec4.new(100.0f32, 100.0f32, 0.0f32, 0.0f32)
+            own[0u64].archetypes[arch_idx].columns[cb].vec4s[r] = EcsVec4.new(p.x, p.y, p.z, 0.5f32)
+        }
+    }
+    a.archetype_ecs = .Some(move ecs)
+    .Ok(move spawned)
+}
+
+/// Runs a caller-provided mutation closure against `archetype_ecs` via CoW `.edit()`.
+pub fn Arcade.ecs_edit(mut a: Arcade, f: |mut ArchetypeWorld| -> ()) -> Result<(), str> {
+    if a.archetype_ecs is .None {
+        a.enable_archetype_ecs()?
+    }
+    let .Some(ecs) = a.archetype_ecs.take() else { return .Err("archetype_ecs unavailable") }
+    let own = ecs.edit()
+    f(mut own[0u64])
+    a.archetype_ecs = .Some(move ecs)
+    .Ok(())
+}
+
+/// Deterministically advances `archetype_ecs` by `dt` seconds using `SimPool` chunked parallel
+/// waves (`1T == 2T == 4T` bit-exact). No-op (`0 ns`, `0 allocs`) when `archetype_ecs` is `.None`.
+pub fn Arcade.ecs_step_parallel(mut a: Arcade, dt: f32) -> Result<(), str> {
+    if a.archetype_ecs is .None { return .Ok(()) }
+    if !std.f32.is_finite(dt) || dt < 0.0f32 {
+        return .Err("ecs_step_parallel: dt must be finite and >= 0")
+    }
+    if a.archetype_schedule is .None {
+        a.archetype_schedule = .Some(std.Cow.new(SystemSchedule.default_standard()))
+    }
+    let .Some(sched_ref) = a.archetype_schedule.clone() else { return .Ok(()) }
+    let .Some(ecs) = a.archetype_ecs.take() else { return .Ok(()) }
+    let own = ecs.edit()
+    let run_res: Result<(), str> = match (try sched_ref.view().run(mut own[0u64], dt)) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e.message)
+    }
+    a.archetype_ecs = .Some(move ecs)
+    run_res
+}
+
+/// Synchronizes `ECS_COMP_POSITION` from live `ArchetypeWorld` entities into `a.poses` and `a.sdk`
+/// for the supplied `(EcsEntity, actor_id)` pairs. Returns the number of synced actors.
+pub fn Arcade.ecs_sync_to_entities(mut a: Arcade, bindings: [(EcsEntity, str)]) -> Result<u64, str> {
+    let .Some(ecs_ref) = a.archetype_ecs.clone() else { return .Ok(0u64) }
+    let w = ecs_ref.view()
+    let synced = 0u64
+    for i in 0u64..bindings.len() {
+        let ent = bindings[i].0
+        let id = bindings[i].1
+        let .Some(pos) = w.get_vec4(ent, ECS_COMP_POSITION) else { continue }
+        let p = [pos.x, pos.y, pos.z]
+        let hit = false
+        if a.poses.ref_of(id) is .Some(who) {
+            hit = a.poses.move_to(who, p)
+        }
+        if a.actor_index(id) is .Some(ai) {
+            a.sdk.move_spot(ai, p)
+            hit = true
+        }
+        if hit { synced += 1u64 }
+    }
+    .Ok(synced)
+}
+
+/// Shifts the floating-origin frame of the entire world by `+offset` (`physics` including rigid
+/// bodies & softbodies, `archetype_ecs`, `poses`, `sdk`, `camera`, `navigation`, `decals`,
+/// `flights`, `bends`, and `sound_sources`).
+pub fn Arcade.shift_origin(mut a: Arcade, offset: [f32; 3]) -> Result<(), str> {
+    a.physics.shift_frame(offset)?
+    if a.archetype_ecs.take() is .Some(ecs) {
+        let own = ecs.edit()
+        own[0u64].shift_origin(offset)
+        a.archetype_ecs = .Some(move ecs)
+    }
+    a.shift_movers(offset)
+    if a.navigation.take() is .Some(agents) {
+        agents.shift(offset)
+        a.navigation = .Some(move agents)
+    }
+    a.runtime.shift_decals(offset)
+    a.shift_flights(offset)
+    let ox = offset[0u64]
+    let oy = offset[1u64]
+    let oz = offset[2u64]
+    a.camera.eye = [a.camera.eye[0u64] + ox, a.camera.eye[1u64] + oy, a.camera.eye[2u64] + oz]
+    a.camera.target = [a.camera.target[0u64] + ox, a.camera.target[1u64] + oy, a.camera.target[2u64] + oz]
+    if a.camera.probe_target is .Some(p) {
+        a.camera.probe_target = .Some([p[0u64] + ox, p[1u64] + oy, p[2u64] + oz])
+    }
+    a.previous_camera.eye = [a.previous_camera.eye[0u64] + ox, a.previous_camera.eye[1u64] + oy, a.previous_camera.eye[2u64] + oz]
+    a.previous_camera.target = [a.previous_camera.target[0u64] + ox, a.previous_camera.target[1u64] + oy, a.previous_camera.target[2u64] + oz]
+    if a.previous_camera.probe_target is .Some(p) {
+        a.previous_camera.probe_target = .Some([p[0u64] + ox, p[1u64] + oy, p[2u64] + oz])
+    }
+    a.camera.shift_subjects([-ox, -oy, -oz])
+    a.previous_camera.shift_subjects([-ox, -oy, -oz])
+    a.poses.shift_all(offset)
+    for ai in 0u64..a.sdk.actor_count() {
+        let t = a.sdk.spot(ai).translation
+        a.sdk.move_spot(ai, [t[0u64] + ox, t[1u64] + oy, t[2u64] + oz])
+    }
+    a.shift_sound_sources(offset, [ox.to_f64(), oy.to_f64(), oz.to_f64()])
+    a.shift_plant_bends(pe_math.vec3(ox, oy, oz))
+    for i in 0u64..a.runtime.bends.len() {
+        pe_plugin.shift_place(mut a.runtime.bends[i].center, offset)
+    }
+    .Ok(())
+}
+
+// ---- Public Enhanced Input (`W11-3`) APIs ----
+
+pub fn Arcade.push_input_context(mut a: Arcade, seat: u32, move ctx: InputMappingContext, priority: i32) {
+    let shared = std.Cow.new(move ctx)
+    let ei = match a.enhanced_input.take() {
+        .Some(c) => move c
+        .None => std.Cow.new(EnhancedInputSeats.new())
+    }
+    let own = ei.edit()
+    own[0u64].push_shared_context(seat, shared, priority)
+    a.enhanced_input = .Some(move ei)
+}
+
+pub fn Arcade.push_input_context_by_id(mut a: Arcade, seat: u32, context_id: str, priority: Option<i32> = .None) -> Result<(), str> {
+    let .Some(cat) = a.input_context_catalog else { return .Err("unknown input context: ${context_id}") }
+    let .Some(ctx_cow) = cat.view().get_cloned(context_id) else { return .Err("unknown input context: ${context_id}") }
+    let prio = priority ?? 0i32
+    let ei = match a.enhanced_input.take() {
+        .Some(c) => move c
+        .None => std.Cow.new(EnhancedInputSeats.new())
+    }
+    let own = ei.edit()
+    own[0u64].push_shared_context(seat, ctx_cow, prio)
+    a.enhanced_input = .Some(move ei)
+    .Ok(())
+}
+
+pub fn Arcade.pop_input_context(mut a: Arcade, seat: u32, context_id: str) -> bool {
+    let .Some(ei) = a.enhanced_input.take() else { return false }
+    let own = ei.edit()
+    let removed = false
+    let rows = own[0u64].rows.edit()
+    for i in 0u64..rows[0u64].len() {
+        if rows[0u64][i].seat == seat {
+            let st = rows[0u64][i].state.edit()
+            removed = st[0u64].remove_context(context_id)
+            break
+        }
+    }
+    a.enhanced_input = .Some(move ei)
+    removed
+}
+
+pub fn Arcade.action_sample(a: Arcade, seat: u32, action_name: str) -> ActionSample {
+    let .Some(ei) = a.enhanced_input else { return ActionSample.empty(.Digital) }
+    match ei.view().get(seat) {
+        .Some(st) => st.sample(action_name)
+        .None => ActionSample.empty(.Digital)
+    }
+}
+
+pub fn Arcade.action_value(a: Arcade, seat: u32, action_name: str) -> InputValue {
+    a.action_sample(seat, action_name).value
+}
+
+pub fn Arcade.action_triggered(a: Arcade, seat: u32, action_name: str) -> bool {
+    a.action_sample(seat, action_name).event == .Triggered
+}
+
+// ---- Public Mover 2.0 (`W11-4`) APIs ----
+
+pub fn Arcade.insert_mover(mut a: Arcade, id: str, move state: MoverState, sync_mode: RootMotionSyncMode = .PhysicsDriven) {
+    let m = match a.movers.take() {
+        .Some(existing) => move existing
+        .None => pe_codec.SortedMap.new<std.Cow<MoverState>>()
+    }
+    let _ = m.insert(id.clone(), std.Cow.new(move state))
+    a.movers = .Some(move m)
+    let sm = match a.mover_sync_modes.take() {
+        .Some(existing) => move existing
+        .None => std.Cow.new(pe_codec.SortedMap.new<RootMotionSyncMode>())
+    }
+    let own = sm.edit()
+    let _ = own[0u64].insert(id.clone(), sync_mode)
+    a.mover_sync_modes = .Some(move sm)
+}
+
+pub fn Arcade.set_mover_input(mut a: Arcade, id: str, input: MoverInput) {
+    let im = match a.mover_inputs.take() {
+        .Some(existing) => move existing
+        .None => pe_codec.SortedMap.new<MoverInput>()
+    }
+    let _ = im.insert(id.clone(), input)
+    a.mover_inputs = .Some(move im)
+}
+
+pub fn Arcade.set_mover_root_delta(mut a: Arcade, id: str, delta: RootMotionDelta) {
+    let rm = match a.mover_root_deltas.take() {
+        .Some(existing) => move existing
+        .None => pe_codec.SortedMap.new<RootMotionDelta>()
+    }
+    let _ = rm.insert(id.clone(), delta)
+    a.mover_root_deltas = .Some(move rm)
+}
+
+pub fn Arcade.mover_mode(a: Arcade, id: str) -> Option<MoverMode> {
+    let .Some(m) = a.movers else { return .None }
+    match m.get_view(id) {
+        .Some(st_cow) => .Some(st_cow.view().mode)
+        .None => .None
+    }
+}
+
+pub fn Arcade.mover_state(a: Arcade, id: str) -> Option<std.Cow<MoverState>> {
+    let .Some(m) = a.movers else { return .None }
+    m.get_cloned(id)
+}
+
+pub fn Arcade.mover_count(a: Arcade) -> u64 {
+    match a.movers {
+        .Some(m) => m.len()
+        .None => 0u64
+    }
+}
+
+/// Enables (`.Some(seat)`) or disables (`.None`) default player-control fallback for Mover `id`
+/// when no script overrides `mover_input` on a given tick.
+pub fn Arcade.set_mover_player_control(mut a: Arcade, id: str, seat: Option<u32>) {
+    match seat {
+        .Some(s) => {
+            let ps = match a.mover_player_seats.take() {
+                .Some(existing) => move existing
+                .None => std.Cow.new(pe_codec.SortedMap.new<u32>())
+            }
+            let own = ps.edit()
+            let _ = own[0u64].insert(id.clone(), s)
+            a.mover_player_seats = .Some(move ps)
+        }
+        .None => {
+            if a.mover_player_seats.take() is .Some(existing) {
+                let own = existing.edit()
+                let _ = own[0u64].remove(id)
+                if !own[0u64].is_empty() {
+                    a.mover_player_seats = .Some(move existing)
+                }
+            }
+        }
+    }
+}
+
+/// Returns the bound player control seat for Mover `id`, if player-control fallback is enabled.
+pub fn Arcade.mover_player_control(a: Arcade, id: str) -> Option<u32> {
+    let .Some(ps) = a.mover_player_seats else { return .None }
+    ps.view().get_cloned(id)
+}
+
+// ---- Public Hot-Reloaded DataTables & CurveTables (`W14-5`) APIs ----
+
+/// Returns a CoW handle to the named `DataTable`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn Arcade.data_table(a: Arcade, name: str) -> Option<std.Cow<DataTable>> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().data_table(name)
+}
+
+/// Returns a CoW handle to the named `CompositeDataTable`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn Arcade.composite_data_table(a: Arcade, name: str) -> Option<std.Cow<CompositeDataTable>> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().composite(name)
+}
+
+/// Returns a CoW handle to the named `CurveTable`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn Arcade.curve_table(a: Arcade, name: str) -> Option<std.Cow<CurveTable>> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().curve_table(name)
+}
+
+/// Evaluates `curve_name` in `table_name` at `x` with zero allocations (O(1) `.None` when dormant).
+@deterministic
+pub fn Arcade.curve_eval(a: Arcade, table_name: str, curve_name: str, x: f64) -> Option<f64> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().curve_eval(table_name, curve_name, x)
+}
+
+/// Evaluates the analytical derivative `dv/dx` of `curve_name` in `table_name` at `x`.
+@deterministic
+pub fn Arcade.curve_eval_derivative(a: Arcade, table_name: str, curve_name: str, x: f64) -> Option<f64> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().curve_eval_derivative(table_name, curve_name, x)
+}
+
+/// Returns the global monotonic registry revision (0 when dormant).
+@deterministic
+pub fn Arcade.data_tables_revision(a: Arcade) -> u64 {
+    match a.data_tables {
+        .Some(dt) => dt.view().revision
+        .None => 0u64
+    }
+}
+
+/// Mounts (or replaces) a `DataTable` on `Arcade` via CoW, lazily allocating the registry on first use.
+@deterministic
+pub fn Arcade.mount_data_table(mut a: Arcade, move name: str, move table: DataTable) -> u64 {
+    let reg = match a.data_tables.take() {
+        .Some(existing) => move existing
+        .None => std.Cow.new(DataTableRegistry.new())
+    }
+    let rev = {
+        let own = reg.edit()
+        own[0u64].mount_data_table(move name, move table)
+    }
+    a.data_tables = .Some(move reg)
+    rev
+}
+
+/// Mounts (or replaces) a `CompositeDataTable` on `Arcade` via CoW, lazily allocating the registry on first use.
+@deterministic
+pub fn Arcade.mount_composite_data_table(mut a: Arcade, move name: str, move composite: CompositeDataTable) -> u64 {
+    let reg = match a.data_tables.take() {
+        .Some(existing) => move existing
+        .None => std.Cow.new(DataTableRegistry.new())
+    }
+    let rev = {
+        let own = reg.edit()
+        own[0u64].mount_composite(move name, move composite)
+    }
+    a.data_tables = .Some(move reg)
+    rev
+}
+
+/// Mounts (or replaces) a `CurveTable` on `Arcade` via CoW, lazily allocating the registry on first use.
+@deterministic
+pub fn Arcade.mount_curve_table(mut a: Arcade, move name: str, move table: CurveTable) -> u64 {
+    let reg = match a.data_tables.take() {
+        .Some(existing) => move existing
+        .None => std.Cow.new(DataTableRegistry.new())
+    }
+    let rev = {
+        let own = reg.edit()
+        own[0u64].mount_curve_table(move name, move table)
+    }
+    a.data_tables = .Some(move reg)
+    rev
+}
+
+// ---- Public ArchetypeEcs Entity Auto-Sync Binding APIs ----
+
+pub fn Arcade.ecs_bind_entity(mut a: Arcade, entity: EcsEntity, actor_id: str) {
+    let binds = match a.ecs_entity_bindings.take() {
+        .Some(b) => move b
+        .None => std.Cow.new(Vec.new<(EcsEntity, str)>())
+    }
+    let own = binds.edit()
+    let updated = false
+    for i in 0u64..own[0u64].len() {
+        if own[0u64][i].1 == actor_id {
+            own[0u64][i] = (entity, actor_id.clone())
+            updated = true
+            break
+        }
+    }
+    if !updated {
+        own[0u64].push((entity, actor_id.clone()))
+    }
+    a.ecs_entity_bindings = .Some(move binds)
+}
+
+pub fn Arcade.ecs_bind_entities(mut a: Arcade, move bindings: Vec<(EcsEntity, str)>) {
+    a.ecs_entity_bindings = .Some(std.Cow.new(move bindings))
+}

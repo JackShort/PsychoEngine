@@ -1,0 +1,648 @@
+/// What a mover finds around it: headroom, ledges, walls to climb, ground and water.
+namespace world
+
+// ============================================================================
+// 3. Live `world.Physics` & `world.Terrain` World Probe Adapter
+// ============================================================================
+
+priv fn is_climbable_hit(hit: Hit, physics: Physics, climb_layer: u32) -> bool {
+    if hit.surface is .Some(surf) {
+        if surf == "climbable" || surf == "ladder" || surf.starts_with("climb") {
+            return true
+        }
+    }
+    if climb_layer != 0u32 && hit.id != GROUND_ID {
+        if physics.body(hit.id) is .Some(body) {
+            if (body.layer & climb_layer) != 0u32 { return true }
+        }
+    }
+    false
+}
+
+priv fn mover_query_hits(idx: QueryIndex, physics: Physics, terrain: Terrain, query: PhysicsQuery) -> Vec<Hit> {
+    match idx.query(physics, terrain, query) {
+        .Ok(v) => move v
+        .Err(_) => Vec.new<Hit>()
+    }
+}
+
+priv fn probe_headroom_clearance(
+    idx: QueryIndex,
+    physics: Physics,
+    terrain: Terrain,
+    xz: [f32; 2],
+    feet_y: f32,
+    cfg: MoverConfig,
+    ignore_body: Option<str>,
+) -> (f32, bool) {
+    let r = pe_math.f32_max(cfg.capsule_radius * 0.92f32, 0.05f32)
+    let start_offset = r + 0.08f32
+    let start_y = feet_y + start_offset
+    let need = cfg.standing_height() + cfg.headroom_margin
+    let check_top = need + 0.50f32
+    let sweep_dist = pe_math.f32_max(check_top - start_offset - r, 0.10f32)
+
+    let filter = QueryFilter.default()
+    filter.ignore = ignore_body.clone()
+    filter.terrain = false
+    filter.limit = 4u64
+    let hits = mover_query_hits(
+        idx,
+        physics,
+        terrain,
+        PhysicsQuery.Sweep {
+            shape: .Sphere { radius: r }
+            translation: [xz[0u64], start_y, xz[1u64]]
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            displacement: [0.0f32, sweep_dist, 0.0f32]
+            filter: move filter
+        },
+    )
+
+    let clearance = check_top
+    for i in 0u64..hits.len() {
+        let h = hits[i]
+        if h.sensor { continue }
+        let ceil_y = if h.distance <= 1.0e-5f32 && h.penetration > 0.0f32 {
+            start_y + r - h.penetration
+        } else {
+            start_y + h.distance + r
+        }
+        let c = pe_math.f32_max(ceil_y - feet_y, 0.0f32)
+        if c < clearance { clearance = c }
+        break
+    }
+    (mover_zero_f32(clearance), clearance < need)
+}
+
+priv fn probe_ledge_from_physics(
+    idx: QueryIndex,
+    physics: Physics,
+    terrain: Terrain,
+    pos: [f32; 3],
+    feet_y: f32,
+    fwd: pe_math.Vec3,
+    cfg: MoverConfig,
+    ignore_body: Option<str>,
+) -> MoverLedgeProbe {
+    let out = MoverLedgeProbe.none()
+    let probe_heights: [f32; 2] = [
+        feet_y + pe_math.f32_max(cfg.min_ledge_height * 0.75f32, 0.35f32),
+        feet_y + pe_math.f32_min(cfg.max_mantle_height * 0.65f32, 1.25f32),
+    ]
+    let wall_found = false
+    let wall_pt = pe_math.Vec3.zero()
+    let wall_n = pe_math.Vec3.zero()
+    let best_d = MOVER_FAR_DIST
+
+    for hi in 0u64..2u64 {
+        let filter = QueryFilter.default()
+        filter.ignore = ignore_body.clone()
+        filter.terrain = false
+        filter.limit = 4u64
+        let hits = mover_query_hits(
+            idx,
+            physics,
+            terrain,
+            PhysicsQuery.Ray {
+                origin: [pos[0u64], probe_heights[hi], pos[2u64]]
+                direction: fwd.to_array()
+                distance: cfg.ledge_reach
+                filter: move filter
+            },
+        )
+        for i in 0u64..hits.len() {
+            let h = hits[i]
+            if h.sensor || h.distance <= 0.01f32 { continue }
+            let n = mover_v3(h.normal)
+            if std.f32.abs(n.y) < 0.45f32 && n.dot(fwd) < -0.35f32 && h.distance < best_d {
+                wall_found = true
+                best_d = h.distance
+                wall_pt = mover_v3(h.point)
+                wall_n = mover_norm_xz(n, fwd.neg())
+                break
+            }
+        }
+    }
+    if !wall_found { return out }
+
+    let into = wall_n.neg()
+    let top_inset = 0.20f32
+    let top_probe_x = wall_pt.x + into.x * top_inset
+    let top_probe_z = wall_pt.z + into.z * top_inset
+    let top_cast_y = feet_y + cfg.max_mantle_height + 0.35f32
+    let top_cast_len = (cfg.max_mantle_height + 0.35f32) - pe_math.f32_max(cfg.min_ledge_height - 0.15f32, 0.05f32)
+
+    let top_filter = QueryFilter.default()
+    top_filter.ignore = ignore_body.clone()
+    top_filter.limit = 4u64
+    let top_hits = mover_query_hits(
+        idx,
+        physics,
+        terrain,
+        PhysicsQuery.Ray {
+            origin: [top_probe_x, top_cast_y, top_probe_z]
+            direction: [0.0f32, -1.0f32, 0.0f32]
+            distance: top_cast_len
+            filter: move top_filter
+        },
+    )
+
+    let top_found = false
+    let top_y = 0.0f32
+    let top_n = pe_math.Vec3.unit_y()
+    for i in 0u64..top_hits.len() {
+        let h = top_hits[i]
+        if h.sensor { continue }
+        // If ray started embedded inside a taller wall, distance is ~0 -> not a mantleable ledge!
+        if h.distance <= 0.02f32 { return out }
+        if h.normal[1u64] >= cfg.walkable_min_ny {
+            top_found = true
+            top_y = h.point[1u64]
+            top_n = mover_v3(h.normal)
+            break
+        }
+    }
+    if !top_found { return out }
+
+    let ledge_h = top_y - feet_y
+    if ledge_h < cfg.min_ledge_height || ledge_h > cfg.max_mantle_height {
+        return out
+    }
+
+    // Measure obstacle thickness with a backward horizontal ray just below the top lip.
+    let probe_span = cfg.max_vault_thickness + 0.18f32
+    let back_y = pe_math.f32_max(top_y - 0.15f32, feet_y + 0.25f32)
+    let far_x = wall_pt.x + into.x * probe_span
+    let far_z = wall_pt.z + into.z * probe_span
+    let back_filter = QueryFilter.default()
+    back_filter.ignore = ignore_body.clone()
+    back_filter.terrain = false
+    back_filter.limit = 4u64
+    let back_hits = mover_query_hits(
+        idx,
+        physics,
+        terrain,
+        PhysicsQuery.Ray {
+            origin: [far_x, back_y, far_z]
+            direction: wall_n.to_array()
+            distance: probe_span
+            filter: move back_filter
+        },
+    )
+
+    let obstacle_depth = MOVER_FAR_DIST
+    let vaultable = false
+    for i in 0u64..back_hits.len() {
+        let h = back_hits[i]
+        if h.sensor { continue }
+        if h.distance > 0.02f32 {
+            let measured = probe_span - h.distance
+            if measured > 0.02f32 && measured <= cfg.max_vault_thickness {
+                obstacle_depth = measured
+                vaultable = ledge_h <= cfg.max_vault_height
+            }
+        }
+        break
+    }
+
+    // Check headroom above ledge top (for vault, crouch clearance over lip; for mantle, standing or crouch clearance).
+    let mantle_inset = cfg.capsule_radius + 0.15f32
+    let top_x = if vaultable { wall_pt.x + into.x * (obstacle_depth * 0.5f32) } else { wall_pt.x + into.x * mantle_inset }
+    let top_z = if vaultable { wall_pt.z + into.z * (obstacle_depth * 0.5f32) } else { wall_pt.z + into.z * mantle_inset }
+    let (top_clr, _) = probe_headroom_clearance(idx, physics, terrain, [top_x, top_z], top_y, cfg, ignore_body)
+    let need_top_clr = if vaultable { cfg.crouch_height() } else { cfg.crouch_height() + 0.05f32 }
+    let top_headroom_ok = top_clr >= need_top_clr
+
+    let landing_point = [top_x, top_y, top_z]
+    let landing_clear = top_headroom_ok
+
+    if vaultable {
+        let land_dist = obstacle_depth + cfg.capsule_radius + cfg.vault_landing_margin
+        let land_x = wall_pt.x + into.x * land_dist
+        let land_z = wall_pt.z + into.z * land_dist
+        let land_cast_y = top_y + 0.35f32
+        let land_cast_len = pe_math.f32_max(ledge_h + 2.5f32, 3.0f32)
+        let lf = QueryFilter.default()
+        lf.ignore = ignore_body.clone()
+        lf.limit = 4u64
+        let land_hits = mover_query_hits(
+            idx,
+            physics,
+            terrain,
+            PhysicsQuery.Ray {
+                origin: [land_x, land_cast_y, land_z]
+                direction: [0.0f32, -1.0f32, 0.0f32]
+                distance: land_cast_len
+                filter: move lf
+            },
+        )
+
+        let land_y = feet_y
+        let found_land_floor = false
+        for i in 0u64..land_hits.len() {
+            let h = land_hits[i]
+            if h.sensor { continue }
+            if h.distance <= 0.02f32 {
+                // Far side is blocked by a solid wall at top height!
+                vaultable = false
+                landing_clear = false
+                break
+            }
+            if h.normal[1u64] >= cfg.walkable_min_ny {
+                land_y = h.point[1u64]
+                found_land_floor = true
+                break
+            }
+        }
+        if vaultable {
+            if !found_land_floor {
+                land_y = feet_y
+            }
+            let (land_clr, _) = probe_headroom_clearance(idx, physics, terrain, [land_x, land_z], land_y, cfg, ignore_body)
+            landing_clear = land_clr >= cfg.crouch_height() + 0.05f32
+            landing_point = mover_zero3([land_x, land_y, land_z])
+        }
+    }
+
+    MoverLedgeProbe {
+        detected: true
+        vaultable
+        landing_clear
+        top_headroom_ok
+        wall_point: mover_zero3(wall_pt.to_array())
+        wall_normal: mover_zero3(wall_n.to_array())
+        top_point: mover_zero3([top_x, top_y, top_z])
+        top_normal: mover_zero3(top_n.to_array())
+        landing_point: mover_zero3(landing_point)
+        ledge_height: mover_zero_f32(ledge_h)
+        obstacle_depth: mover_zero_f32(obstacle_depth)
+    }
+}
+
+priv fn probe_climb_from_physics(
+    idx: QueryIndex,
+    physics: Physics,
+    terrain: Terrain,
+    pos: [f32; 3],
+    feet_y: f32,
+    cast_dir: pe_math.Vec3,
+    cfg: MoverConfig,
+    ignore_body: Option<str>,
+) -> MoverClimbProbe {
+    let out = MoverClimbProbe.none()
+    let chest_y = pos[1u64]
+    let f1 = QueryFilter.default()
+    f1.ignore = ignore_body.clone()
+    f1.terrain = false
+    f1.limit = 8u64
+    let hits = mover_query_hits(
+        idx,
+        physics,
+        terrain,
+        PhysicsQuery.Ray {
+            origin: [pos[0u64], chest_y, pos[2u64]]
+            direction: cast_dir.to_array()
+            distance: cfg.climb_reach
+            filter: move f1
+        },
+    )
+
+    let found = false
+    let wall_pt = pe_math.Vec3.zero()
+    let wall_n = pe_math.Vec3.zero()
+    let wall_d = MOVER_FAR_DIST
+    let hit_id = ""
+
+    for i in 0u64..hits.len() {
+        let h = hits[i]
+        if h.sensor { continue }
+        if std.f32.abs(h.normal[1u64]) >= cfg.climb_max_abs_ny { continue }
+        if !is_climbable_hit(h, physics, cfg.climb_layer) { continue }
+        found = true
+        wall_pt = mover_v3(h.point)
+        wall_n = mover_norm3(mover_v3(h.normal), cast_dir.neg())
+        wall_d = h.distance
+        hit_id = h.id.clone()
+        break
+    }
+    if !found { return out }
+
+    // Grip bounds from the hit body when available
+    let grip_min_y = -MOVER_FAR_DIST
+    let grip_max_y = MOVER_FAR_DIST
+    if physics.pose(hit_id) is .Some(bp) && physics.body(hit_id) is .Some(bb) {
+        match bb.shape {
+            .Box { half_extents } => {
+                grip_min_y = bp.translation[1u64] - half_extents[1u64]
+                grip_max_y = bp.translation[1u64] + half_extents[1u64]
+            }
+            .Capsule { radius, half_height } => {
+                grip_min_y = bp.translation[1u64] - (half_height + radius)
+                grip_max_y = bp.translation[1u64] + (half_height + radius)
+            }
+            _ => {}
+        }
+    }
+
+    // Crest check: cast along `-wall_normal` near head height to detect roof / top-out edge.
+    let into = mover_norm_xz(wall_n.neg(), cast_dir)
+    let head_y = feet_y + cfg.standing_height() - 0.12f32
+    let f2 = QueryFilter.default()
+    f2.ignore = ignore_body.clone()
+    f2.terrain = false
+    f2.limit = 4u64
+    let head_hits = mover_query_hits(
+        idx,
+        physics,
+        terrain,
+        PhysicsQuery.Ray {
+            origin: [pos[0u64], head_y, pos[2u64]]
+            direction: into.to_array()
+            distance: cfg.climb_reach + 0.25f32
+            filter: move f2
+        },
+    )
+
+    let head_blocked = for i in 0u64..head_hits.len() {
+        let h = head_hits[i]
+        if h.sensor { continue }
+        if h.distance <= wall_d + 0.22f32 {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let at_top_crest = false
+    let crest_top_point = [0.0f32, 0.0f32, 0.0f32]
+    if !head_blocked {
+        let roof_x = wall_pt.x + into.x * (cfg.capsule_radius + 0.16f32)
+        let roof_z = wall_pt.z + into.z * (cfg.capsule_radius + 0.16f32)
+        let roof_cast_y = feet_y + cfg.standing_height() + 0.35f32
+        let f3 = QueryFilter.default()
+        f3.ignore = ignore_body.clone()
+        f3.limit = 4u64
+        let roof_hits = mover_query_hits(
+            idx,
+            physics,
+            terrain,
+            PhysicsQuery.Ray {
+                origin: [roof_x, roof_cast_y, roof_z]
+                direction: [0.0f32, -1.0f32, 0.0f32]
+                distance: 1.80f32
+                filter: move f3
+            },
+        )
+        for i in 0u64..roof_hits.len() {
+            let h = roof_hits[i]
+            if h.sensor || h.distance <= 0.02f32 { continue }
+            if h.normal[1u64] >= cfg.walkable_min_ny {
+                let ry = h.point[1u64]
+                if ry >= feet_y + 0.20f32 && ry <= feet_y + cfg.standing_height() + 0.25f32 {
+                    let (clr, _) = probe_headroom_clearance(idx, physics, terrain, [roof_x, roof_z], ry, cfg, ignore_body)
+                    if clr >= cfg.crouch_height() + 0.05f32 {
+                        at_top_crest = true
+                        crest_top_point = mover_zero3([roof_x, ry, roof_z])
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    MoverClimbProbe {
+        detected: true
+        at_top_crest
+        wall_point: mover_zero3(wall_pt.to_array())
+        wall_normal: mover_zero3(wall_n.to_array())
+        wall_distance: mover_zero_f32(wall_d)
+        crest_top_point
+        grip_min_y: mover_zero_f32(grip_min_y)
+        grip_max_y: mover_zero_f32(grip_max_y)
+    }
+}
+
+/// Full configurable live adapter querying real `world.Physics` and `world.Terrain`.
+pub fn MoverWorldProbe.from_physics_ex(
+    physics: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    water_current: [f32; 3],
+    pos: [f32; 3],
+    forward: [f32; 3],
+    desired_motion: [f32; 3],
+    active_half_height: f32,
+    climb_cast_dir: Option<[f32; 3]>,
+    ignore_body: Option<str>,
+    cfg: MoverConfig,
+) -> MoverWorldProbe {
+    let idx = physics.query_index()
+    let fwd = mover_norm_xz(mover_v3(forward), pe_math.Vec3.unit_z())
+    let est_feet_y = pos[1u64] - (active_half_height + cfg.capsule_radius)
+
+    // 1. Ground probe via foot-sphere sweep straight down
+    let foot_r = pe_math.f32_max(cfg.capsule_radius * 0.90f32, 0.05f32)
+    let lift = 0.16f32
+    let g_start_y = est_feet_y + foot_r + lift
+    let g_sweep = lift + cfg.ground_snap_distance + 0.35f32
+    let gf = QueryFilter.default()
+    gf.ignore = ignore_body.clone()
+    gf.limit = 4u64
+    let g_hits = mover_query_hits(
+        idx,
+        physics,
+        terrain,
+        PhysicsQuery.Sweep {
+            shape: .Sphere { radius: foot_r }
+            translation: [pos[0u64], g_start_y, pos[2u64]]
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            displacement: [0.0f32, -g_sweep, 0.0f32]
+            filter: move gf
+        },
+    )
+
+    let grounded = false
+    let walkable = false
+    let ground_y = -MOVER_FAR_DIST
+    let ground_distance = MOVER_FAR_DIST
+    let ground_normal = [0.0f32, 1.0f32, 0.0f32]
+    for i in 0u64..g_hits.len() {
+        let h = g_hits[i]
+        if h.sensor { continue }
+        let hit_y = g_start_y - h.distance - foot_r
+        let gap = est_feet_y - hit_y
+        ground_y = mover_zero_f32(hit_y)
+        ground_distance = mover_zero_f32(gap)
+        ground_normal = mover_zero3(h.normal)
+        grounded = gap <= cfg.ground_snap_distance && gap >= -0.25f32
+        walkable = h.normal[1u64] >= cfg.walkable_min_ny
+        break
+    }
+
+    let ref_feet_y = if grounded { ground_y } else { est_feet_y }
+
+    // 2. Overhead headroom clearance probe (sphere sweep up from feet)
+    let (headroom_clearance, headroom_blocked) = probe_headroom_clearance(
+        idx, physics, terrain, [pos[0u64], pos[2u64]], ref_feet_y, cfg, ignore_body,
+    )
+
+    // 3. Blocking wall probe along desired horizontal motion (for RootMotion wall-slide clamping)
+    let motion_v = mover_v3(desired_motion)
+    let motion_xz_len = pe_math.Vec2.new(motion_v.x, motion_v.z).length()
+    let wall_dir = if motion_xz_len > 1.0e-5f32 { mover_norm_xz(motion_v, fwd) } else { fwd }
+    let wall_sweep_dist = pe_math.f32_max(motion_xz_len + cfg.wall_skin + 0.08f32, cfg.wall_probe_distance)
+    let wf = QueryFilter.default()
+    wf.ignore = ignore_body.clone()
+    wf.limit = 6u64
+    let wall_hits = mover_query_hits(
+        idx,
+        physics,
+        terrain,
+        PhysicsQuery.Sweep {
+            shape: .Capsule { radius: cfg.capsule_radius, half_height: active_half_height }
+            translation: [pos[0u64], ref_feet_y + active_half_height + cfg.capsule_radius + 0.02f32, pos[2u64]]
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            displacement: wall_dir.scale(wall_sweep_dist).to_array()
+            filter: move wf
+        },
+    )
+
+    let wall_hit = false
+    let wall_normal = [0.0f32, 0.0f32, 0.0f32]
+    let wall_distance = MOVER_FAR_DIST
+    for i in 0u64..wall_hits.len() {
+        let h = wall_hits[i]
+        if h.sensor { continue }
+        let hn = mover_v3(h.normal)
+        if hn.y < cfg.walkable_min_ny && hn.dot(wall_dir) < -0.05f32 {
+            wall_hit = true
+            wall_normal = mover_zero3(mover_norm_xz(hn, wall_dir.neg()).to_array())
+            wall_distance = mover_zero_f32(h.distance)
+            break
+        }
+    }
+
+    let ground_probe = MoverGroundProbe {
+        grounded
+        walkable
+        headroom_blocked
+        wall_hit
+        ground_y
+        ground_distance
+        ground_normal
+        headroom_clearance
+        wall_normal
+        wall_distance
+    }
+
+    // 4. Ledge / Mantle / Vault probe
+    let ledge_probe = probe_ledge_from_physics(idx, physics, terrain, pos, ref_feet_y, fwd, cfg, ignore_body)
+
+    // 5. Water probe
+    let water_probe = MoverWaterProbe.dry()
+    if std.f32.is_finite(water_y) && water_y > -10000.0f32 {
+        let covers = if terrain.water == .River { terrain.water_at(pos[0u64], pos[2u64]) } else { true }
+        if covers {
+            let sub = pe_math.f32_max(water_y - ref_feet_y, 0.0f32)
+            water_probe = MoverWaterProbe {
+                in_water: sub > 0.0f32
+                surface_y: mover_zero_f32(water_y)
+                submersion_depth: mover_zero_f32(sub)
+                current_vel: mover_zero3(water_current)
+                density: 1.0f32
+                drag_scale: 1.0f32
+            }
+        }
+    }
+
+    // 6. Climbable surface probe
+    let cdir = match climb_cast_dir {
+        .Some(d) => mover_norm_xz(mover_v3(d), fwd)
+        .None => fwd
+    }
+    let climb_probe = probe_climb_from_physics(idx, physics, terrain, pos, ref_feet_y, cdir, cfg, ignore_body)
+
+    MoverWorldProbe {
+        ground: ground_probe
+        ledge: ledge_probe
+        water: water_probe
+        climb: climb_probe
+    }
+}
+
+/// Live adapter querying real `world.Physics` and `world.Terrain` at `(pos, forward)`.
+pub fn MoverWorldProbe.from_physics(
+    physics: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    pos: [f32; 3],
+    forward: [f32; 3],
+    cfg: MoverConfig,
+) -> MoverWorldProbe {
+    // Infer active capsule height cleanly if standing on ground in crouched posture
+    let active_hh = cfg.standing_half_height
+    let idx = physics.query_index()
+    let f = QueryFilter.default()
+    f.limit = 2u64
+    if idx.query(
+        physics,
+        terrain,
+        PhysicsQuery.Ray {
+            origin: pos
+            direction: [0.0f32, -1.0f32, 0.0f32]
+            distance: cfg.standing_half_height + cfg.capsule_radius + cfg.ground_snap_distance
+            filter: move f
+        },
+    ) is .Ok(hits) {
+        if !hits.is_empty() && !hits[0u64].sensor {
+            let inferred = hits[0u64].distance - cfg.capsule_radius
+            if inferred >= cfg.crouch_half_height - 0.05f32 && inferred <= cfg.standing_half_height + 0.05f32 {
+                active_hh = pe_math.f32_clamp(inferred, cfg.crouch_half_height, cfg.standing_half_height)
+            }
+        }
+    }
+    MoverWorldProbe.from_physics_ex(
+        physics,
+        terrain,
+        water_y,
+        [0.0f32, 0.0f32, 0.0f32],
+        pos,
+        forward,
+        forward,
+        active_hh,
+        .None,
+        .None,
+        cfg,
+    )
+}
+
+/// Convenience adapter binding exact `MoverState` posture, climb orientation, water current, and motion vector.
+pub fn MoverWorldProbe.from_physics_for_state(
+    physics: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    water_current: [f32; 3],
+    state: MoverState,
+    desired_motion: [f32; 3],
+    ignore_body: Option<str>,
+) -> MoverWorldProbe {
+    let climb_dir: Option<[f32; 3]> = if state.mode == .Climbing {
+        .Some([-state.climb_normal[0u64], 0.0f32, -state.climb_normal[2u64]])
+    } else {
+        .None
+    }
+    MoverWorldProbe.from_physics_ex(
+        physics,
+        terrain,
+        water_y,
+        water_current,
+        state.position,
+        state.forward(),
+        desired_motion,
+        state.capsule_half_height,
+        climb_dir,
+        ignore_body,
+        state.config.view(),
+    )
+}

@@ -1,0 +1,721 @@
+/// The second half of the solver shader: contacts, constraints, hair and poses.
+namespace pe_cloth
+
+priv const WGSL_CLOTH_SIM_XPBD_PART_1: str = r#"// Crew-wide 2-pass spatial-hash self-collision & multi-layer garment ordering kernels.
+// Pass 0: clear spatial-hash bucket heads.
+@compute @workgroup_size(64)
+fn xpbd_hash_clear(@builtin(global_invocation_id) gid: vec3u) {
+    params = params_now;
+    let b = gid.x;
+    if (b >= params.counts.z) {
+        return;
+    }
+    atomicStore(&sh_cells[b], 0u);
+}
+
+// Pass 1: insert active cloth vertices. The next dispatch consumes complete chains.
+@compute @workgroup_size(64)
+fn xpbd_hash_build(@builtin(global_invocation_id) gid: vec3u) {
+    params = params_now;
+    let i = gid.x;
+    if (i >= params.counts.x) {
+        return;
+    }
+    let min_thick = max(params.wind_drag.x, bitcast<f32>(params.strand_cfg.y) * 2.0);
+    let layer_gap = select(min_thick, params.wind_drag.z, params.wind_drag.z > 0.0);
+    let base_thick = max(min_thick, layer_gap);
+    if (base_thick <= 1e-6 || params.counts.z == 0u) {
+        return;
+    }
+    let n = nodes[i];
+    let tag = cloth_node_meta(n);
+    let g_id = cloth_node_garment(tag);
+    let gtable = params.counts.y;
+    if (gtable != 0xffffffffu) {
+        let gcount = fans[gtable];
+        if (g_id >= gcount) {
+            return;
+        }
+        let gbase = gtable + 1u + g_id * 4u;
+        let first_g = fans[gbase];
+        let count_g = fans[gbase + 1u];
+        let gflags = fans[gbase + 3u];
+        if (i < first_g || i >= first_g + count_g || (gflags & 1u) == 0u) {
+            return;
+        }
+    }
+    let cell_size = max(base_thick * 2.0, 1e-4);
+    let inv_cell = 1.0 / cell_size;
+    let mask = params.counts.z - 1u;
+    let cell = sh_cell_of(n.pos_inv_mass.xyz, inv_cell);
+    let b = sh_hash_cell(cell, mask);
+    sh_entries[i] = atomicExchange(&sh_cells[b], i + 1u);
+}
+
+// Pass 2: 3x3x3 cell query applying symmetric XPBD self-collision & multi-layer normal priority repulsion.
+@compute @workgroup_size(64)
+fn xpbd_self_collide(@builtin(global_invocation_id) gid: vec3u) {
+    params = params_now;
+    let i = gid.x;
+    if (i >= params.counts.x) {
+        return;
+    }
+    let flags = params.strand_cfg.w;
+    let do_self = (flags & CLOTH_FLAG_SELF_COLLISION) != 0u;
+    let do_layers = (flags & CLOTH_FLAG_MULTI_LAYER) != 0u;
+    let min_thick = max(params.wind_drag.x, bitcast<f32>(params.strand_cfg.y) * 2.0);
+    let layer_gap = select(min_thick, params.wind_drag.z, params.wind_drag.z > 0.0);
+    let base_thick = max(min_thick, layer_gap);
+    if ((!do_self && !do_layers) || base_thick <= 1e-6 || params.counts.z == 0u) {
+        sh_deltas[i] = vec4f(0.0);
+        return;
+    }
+    let n = nodes[i];
+    let wi = n.pos_inv_mass.w;
+    if (wi <= 0.0) {
+        sh_deltas[i] = vec4f(0.0);
+        return;
+    }
+    let meta_i = cloth_node_meta(n);
+    let gid_i = cloth_node_garment(meta_i);
+    let layer_i = cloth_node_layer(meta_i);
+    let gtable = params.counts.y;
+    var fan_i = 0xffffffffu;
+    var self_i = do_self;
+    var anchored = false;
+    var pattern = 0xffffffffu;
+    var pattern_first = 0u;
+    var pattern_count = 0u;
+    if (gtable != 0xffffffffu) {
+        let gcount = fans[gtable];
+        if (gid_i >= gcount) {
+            sh_deltas[i] = vec4f(0.0);
+            return;
+        }
+        let gbase = gtable + 1u + gid_i * 4u;
+        let first_g = fans[gbase];
+        let count_g = fans[gbase + 1u];
+        let fan_base = fans[gbase + 2u];
+        let gflags = fans[gbase + 3u];
+        if (i < first_g || i >= first_g + count_g || (gflags & 1u) == 0u) {
+            sh_deltas[i] = vec4f(0.0);
+            return;
+        }
+        if (fan_base != 0xffffffffu) {
+            fan_i = fan_base + (i - first_g);
+        }
+        self_i = do_self && ((gflags & CLOTH_FLAG_SELF_COLLISION) != 0u);
+        anchored = (gflags & CLOTH_FLAG_ANCHORED) != 0u;
+        if (self_i && anchored) {
+            pattern = fan_base;
+            pattern_first = first_g;
+            pattern_count = count_g;
+        }
+    }
+
+    let stiff = select(0.75, clamp(params.wind_drag.y, 0.0, 1.0), params.wind_drag.y > 0.0);
+    let cell_size = max(base_thick * 2.0, 1e-4);
+    let inv_cell = 1.0 / cell_size;
+    let mask = params.counts.z - 1u;
+    let rest_excl_sq = (min_thick * 1.5) * (min_thick * 1.5);
+    let thick_sq = min_thick * min_thick;
+    let search_r = base_thick * 1.9;
+    let search_sq = search_r * search_r;
+
+    let pi = n.pos_inv_mass.xyz;
+    let ri = n.pin_rest.xyz;
+    let base_cell = sh_cell_of(pi, inv_cell);
+    var norm_i_computed = false;
+    var norm_i = NodeNormals(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, 1.0), false);
+
+    var corr = vec3f(0.0);
+    var corr_w = 0.0;
+    var max_pen = 0.0;
+
+    for (var dz = -1; dz <= 1; dz++) {
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                let ncell = base_cell + vec3i(dx, dy, dz);
+                let b = sh_hash_cell(ncell, mask);
+                var link = atomicLoad(&sh_cells[b]);
+                while (link != 0u) {
+                    let j = link - 1u;
+                    link = sh_entries[j];
+                    if (j == i) {
+                        continue;
+                    }
+                    let m = nodes[j];
+                    let pj = m.pos_inv_mass.xyz;
+                    if (any(sh_cell_of(pj, inv_cell) != ncell)) {
+                        continue;
+                    }
+                    let diff = pi - pj;
+                    let d2 = dot(diff, diff);
+                    if (d2 >= search_sq) {
+                        continue;
+                    }
+                    let meta_j = cloth_node_meta(m);
+                    let gid_j = cloth_node_garment(meta_j);
+                    let layer_j = cloth_node_layer(meta_j);
+                    let wj = m.pos_inv_mass.w;
+                    let w_sum = wi + wj;
+                    if (w_sum <= 1e-12) {
+                        continue;
+                    }
+
+                    if (gid_i == gid_j) {
+                        if (!self_i || d2 >= thick_sq) {
+                            continue;
+                        }
+                        var rdiff = ri - m.pin_rest.xyz;
+                        if (pattern != 0xffffffffu) {
+                            rdiff = cloth_material_rest(pattern, pattern_count, i - pattern_first)
+                                - cloth_material_rest(pattern, pattern_count, j - pattern_first);
+                        }
+                        if (dot(rdiff, rdiff) <= rest_excl_sq) {
+                            continue;
+                        }
+                        if (fan_i != 0xffffffffu && is_fan_neighbor(fan_i, j)) {
+                            continue;
+                        }
+                        let d = sqrt(max(d2, 0.0));
+                        var dir: vec3f;
+                        if (d > 1e-6) {
+                            dir = diff / d;
+                        } else {
+                            let rl = length(rdiff);
+                            dir = select(
+                                select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -1.0), i < j),
+                                rdiff / rl,
+                                rl > 1e-6,
+                            );
+                        }
+                        let pen = min_thick - d;
+                        corr += dir * (pen * (wi / w_sum) * stiff);
+                        corr_w += 1.0;
+                        max_pen = max(max_pen, pen);
+                    } else if (do_layers) {
+                        if (layer_i == layer_j) {
+                            if (d2 >= thick_sq) {
+                                continue;
+                            }
+                            let d = sqrt(max(d2, 0.0));
+                            var dir: vec3f;
+                            if (d > 1e-6) {
+                                dir = diff / d;
+                            } else {
+                                let rdiff = ri - m.pin_rest.xyz;
+                                let rl = length(rdiff);
+                                dir = select(
+                                    select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -1.0), i < j),
+                                    rdiff / rl,
+                                    rl > 1e-6,
+                                );
+                            }
+                            let pen = min_thick - d;
+                            corr += dir * (pen * (wi / w_sum) * stiff);
+                            corr_w += 1.0;
+                            max_pen = max(max_pen, pen);
+                        } else if (layer_i > layer_j) {
+                            // Outer garment vertex `i` resolves cleanly along inner garment vertex `j`'s outward normal.
+                            var n_inner = vec3f(0.0, 0.0, 1.0);
+                            var n_inner_rest = vec3f(0.0, 0.0, 1.0);
+                            if (gtable != 0xffffffffu && gid_j < fans[gtable]) {
+                                let gbase_j = gtable + 1u + gid_j * 4u;
+                                let fan_base_j = fans[gbase_j + 2u];
+                                if (fan_base_j != 0xffffffffu) {
+                                    let nj = cloth_node_normals(j, fan_base_j + (j - fans[gbase_j]));
+                                    if (nj.valid) {
+                                        n_inner = nj.live;
+                                        n_inner_rest = nj.rest;
+                                    }
+                                }
+                            }
+                            let rdiff = ri - m.pin_rest.xyz;
+                            if (dot(rdiff, rdiff) > 1e-10 && dot(rdiff, n_inner_rest) < 0.0) {
+                                n_inner = -n_inner;
+                            }
+                            let signed_d = dot(diff, n_inner);
+                            let tang = diff - n_inner * signed_d;
+                            let pair_gap = base_thick * min(f32(layer_i - layer_j), 1.5);
+                            let tang_lim = base_thick * 1.5;
+                            if (dot(tang, tang) > tang_lim * tang_lim) {
+                                continue;
+                            }
+                            if (signed_d < -pair_gap * 1.5) {
+                                continue;
+                            }
+                            let pen = pair_gap - signed_d;
+                            if (pen > 0.0) {
+                                let outer_share = select(1.0, max(0.85, wi / w_sum), wj > 0.0);
+                                corr += n_inner * (pen * outer_share * stiff);
+                                corr_w += 1.0;
+                                max_pen = max(max_pen, pen);
+                            }
+                        } else {
+                            // Inner garment vertex `i` yields gently (<= 15%) inward to outer garment `j`.
+                            if (!norm_i_computed) {
+                                if (fan_i != 0xffffffffu) {
+                                    norm_i = cloth_node_normals(i, fan_i);
+                                }
+                                norm_i_computed = true;
+                            }
+                            var n_inner = norm_i.live;
+                            let rdiff_out = m.pin_rest.xyz - ri;
+                            if (dot(rdiff_out, rdiff_out) > 1e-10 && dot(rdiff_out, norm_i.rest) < 0.0) {
+                                n_inner = -n_inner;
+                            }
+                            let diff_out = pj - pi;
+                            let signed_d = dot(diff_out, n_inner);
+                            let tang = diff_out - n_inner * signed_d;
+                            let pair_gap = base_thick * min(f32(layer_j - layer_i), 1.5);
+                            let tang_lim = base_thick * 1.5;
+                            if (dot(tang, tang) > tang_lim * tang_lim) {
+                                continue;
+                            }
+                            if (signed_d < -pair_gap * 1.5) {
+                                continue;
+                            }
+                            let pen = pair_gap - signed_d;
+                            if (pen > 0.0) {
+                                let inner_share = select(1.0, min(0.15, wi / w_sum), wj > 0.0);
+                                corr -= n_inner * (pen * inner_share * stiff);
+                                corr_w += 1.0;
+                                max_pen = max(max_pen, pen);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var avg_corr = corr / max(1.0, corr_w);
+    if (anchored && n.prev_pos_t.w > 0.0) {
+        // The crew pass runs after the substeps. Apply only the feasible part of
+        // its Jacobi displacement, equally to current and previous positions.
+        let trial = pi + avg_corr;
+        let limited = cloth_limited_pose(trial, ri, n.prev_pos_t.w);
+        if (any(limited != trial)) {
+            avg_corr = limited - pi;
+        }
+    }
+    sh_deltas[i] = vec4f(avg_corr, max_pen);
+}
+
+// Pass 3: apply race-free Jacobi self-collision & layer-ordering deltas to `nodes`.
+@compute @workgroup_size(64)
+fn xpbd_self_collide_apply(@builtin(global_invocation_id) gid: vec3u) {
+    params = params_now;
+    let i = gid.x;
+    if (i >= params.counts.x) {
+        return;
+    }
+    let d = sh_deltas[i];
+    if (d.w <= 0.0 && dot(d.xyz, d.xyz) <= 0.0) {
+        return;
+    }
+    var n = nodes[i];
+    if (n.pos_inv_mass.w <= 0.0) {
+        return;
+    }
+    let d2 = dot(d.xyz, d.xyz);
+    if (d2 > 1e-14) {
+        let u = d.xyz * inverseSqrt(d2);
+        n.pos_inv_mass = vec4f(n.pos_inv_mass.xyz + d.xyz, n.pos_inv_mass.w);
+        n.prev_pos_t = vec4f(n.prev_pos_t.xyz + d.xyz, n.prev_pos_t.w);
+        let v = n.vel_contact.xyz;
+        let vn = dot(v, u);
+        let fric_keep = 1.0 - clamp(params.damping_fric.y, 0.0, 1.0) * 0.5;
+        let v_new = (v - u * vn) * fric_keep + u * max(vn, 0.0);
+        n.vel_contact = vec4f(clamp_vec_len(v_new, 40.0), max(n.vel_contact.w, d.w));
+    } else {
+        n.vel_contact.w = max(n.vel_contact.w, d.w);
+    }
+    nodes[i] = n;
+}
+
+fn solve_distance(idx: u32, fresh: bool) {
+    var c = dist_constraints[idx];
+    if ((c.flags & 1u) != 0u) {
+        return;
+    }
+    let dt = max(params.gravity_dt.w, 1e-5);
+    var na = nodes[c.a];
+    var nb = nodes[c.b];
+    let wa = na.pos_inv_mass.w;
+    let wb = nb.pos_inv_mass.w;
+    let w_sum = wa + wb;
+    if (w_sum <= 1e-12) {
+        return;
+    }
+    let delta = nb.pos_inv_mass.xyz - na.pos_inv_mass.xyz;
+    let d = length(delta);
+    if (d <= 1e-7) {
+        return;
+    }
+    let tear_ratio = params.damping_fric.z;
+    if (tear_ratio > 1.0 && d > c.rest_length * tear_ratio) {
+        c.flags = c.flags | 1u;
+        dist_constraints[idx] = c;
+        return;
+    }
+    let alpha = c.compliance / (dt * dt);
+    let err = d - c.rest_length;
+    let prev_lambda = select(c.lambda, 0.0, fresh);
+    let dlambda = (-err - alpha * prev_lambda) / (w_sum + alpha);
+    c.lambda = prev_lambda + dlambda;
+    let corr = (delta / d) * dlambda;
+    na.pos_inv_mass = vec4f(na.pos_inv_mass.xyz - corr * wa, wa);
+    nb.pos_inv_mass = vec4f(nb.pos_inv_mass.xyz + corr * wb, wb);
+    nodes[c.a] = na;
+    nodes[c.b] = nb;
+    dist_constraints[idx] = c;
+}
+
+fn solve_bend(idx: u32, fresh: bool) {
+    var bc = bend_constraints[idx];
+    if ((bc.flags & 1u) == 0u) {
+        return;
+    }
+    var n0 = nodes[bc.p0];
+    var n1 = nodes[bc.p1];
+    var n2 = nodes[bc.p2];
+    var n3 = nodes[bc.p3];
+    let w0 = n0.pos_inv_mass.w;
+    let w1 = n1.pos_inv_mass.w;
+    let w2 = n2.pos_inv_mass.w;
+    let w3 = n3.pos_inv_mass.w;
+    if (w0 + w1 + w2 + w3 <= 1e-12) {
+        return;
+    }
+    let e = n1.pos_inv_mass.xyz - n0.pos_inv_mass.xyz;
+    let a = n2.pos_inv_mass.xyz - n0.pos_inv_mass.xyz;
+    let b = n3.pos_inv_mass.xyz - n0.pos_inv_mass.xyz;
+    let m1 = cross(e, a);
+    let m2 = cross(b, e);
+    let l1 = length(m1);
+    let l2 = length(m2);
+    if (l1 < 1e-6 || l2 < 1e-6) {
+        return;
+    }
+    let u1 = m1 / l1;
+    let u2 = m2 / l2;
+    let len = length(e);
+    let axis = e / len;
+    // Signed angle and its falling gradient. Both stay exact for a flat pair,
+    // where the sine of the angle is 0.
+    let angle = atan2(dot(axis, cross(u1, u2)), dot(u1, u2));
+    let g1 = u1 / l1;
+    let g2 = u2 / l2;
+    let q2 = g1 * len;
+    let q3 = g2 * len;
+    let q1 = -(g1 * dot(a, axis) + g2 * dot(b, axis));
+    let q0 = -(q1 + q2 + q3);
+    let denom_grad = w0 * dot(q0, q0) + w1 * dot(q1, q1) + w2 * dot(q2, q2) + w3 * dot(q3, q3);
+    let dt = max(params.gravity_dt.w, 1e-5);
+    let alpha = bc.compliance / (dt * dt);
+    let denom = denom_grad + alpha;
+    if (denom <= 1e-12) {
+        return;
+    }
+    let c_val = angle - bc.rest_angle;
+    let prev_lambda = select(bc.lambda, 0.0, fresh);
+    let factor = (c_val + alpha * prev_lambda) / denom;
+    bc.lambda = prev_lambda - factor;
+    n0.pos_inv_mass = vec4f(n0.pos_inv_mass.xyz + q0 * (w0 * factor), w0);
+    n1.pos_inv_mass = vec4f(n1.pos_inv_mass.xyz + q1 * (w1 * factor), w1);
+    n2.pos_inv_mass = vec4f(n2.pos_inv_mass.xyz + q2 * (w2 * factor), w2);
+    n3.pos_inv_mass = vec4f(n3.pos_inv_mass.xyz + q3 * (w3 * factor), w3);
+    nodes[bc.p0] = n0;
+    nodes[bc.p1] = n1;
+    nodes[bc.p2] = n2;
+    nodes[bc.p3] = n3;
+    bend_constraints[idx] = bc;
+}
+
+// Follow-the-Leader + XPBD Verlet hair guide-strand solver: one thread per guide
+// strand processes root -> tip sequentially with exact root attachment lock,
+// rest-shape compliance, and immediate skull/neck/shoulder capsule push-out.
+@compute @workgroup_size(64)
+fn xpbd_solve_hair_chains(@builtin(global_invocation_id) gid: vec3u) {
+    params = params_now;
+    let sid = gid.x;
+    if (sid >= params.strand_cfg.x) {
+        return;
+    }
+    let desc = strands[sid];
+    if (desc.node_count < 2u) {
+        return;
+    }
+    let first = desc.first_node;
+    let thickness = bitcast<f32>(params.strand_cfg.y);
+    let ftl_damp = clamp(bitcast<f32>(params.strand_cfg.z), 0.0, 0.95);
+    let col_count = params.counts.w;
+
+    // Predict has locked the root to the head bone. The rest shape is as far along as the root.
+    let back = way_back();
+    let lag = nodes[first].vel_contact.xyz * back;
+
+    for (var sweep = 0u; sweep < 2u; sweep = sweep + 1u) {
+        for (var k = 1u; k < desc.node_count; k = k + 1u) {
+            let idx_a = first + k - 1u;
+            let idx_b = first + k;
+            var na = nodes[idx_a];
+            var nb = nodes[idx_b];
+            var pa = na.pos_inv_mass.xyz;
+            var pb = nb.pos_inv_mass.xyz;
+            let t_norm = clamp(nb.prev_pos_t.w, 0.0, 1.0);
+            let shape_w = clamp(desc.stiffness * (1.0 - t_norm) * (1.0 - t_norm), 0.0, 0.5);
+            if (shape_w > 1e-5) {
+                // The weight is for one of the setting's substeps, of which this one is a share.
+                let pull = 1.0 - pow(1.0 - shape_w, params.damping_fric.z);
+                pb = mix(pb, nb.pin_rest.xyz + lag, pull);
+            }
+            let rest_len = max(1e-4, nb.pin_rest.w);
+            let seg = pb - pa;
+            let len = length(seg);
+            if (len > 1e-6) {
+                let err = len - rest_len;
+                let dir = seg / len;
+                if (k == 1u || na.pos_inv_mass.w <= 0.0) {
+                    pb = pa + dir * rest_len;
+                } else {
+                    let pull_b = dir * (err * 0.88);
+                    let pull_a = dir * (err * 0.12);
+                    pb = pb - pull_b;
+                    pa = pa + pull_a;
+                    // Follow-the-Leader momentum damping suppresses tip whip.
+                    na.prev_pos_t = vec4f(na.prev_pos_t.xyz + pull_a * ftl_damp, na.prev_pos_t.w);
+                }
+            }
+            for (var c = 0u; c < col_count; c = c + 1u) {
+                let hit = push_out_collider(pb, colliders[c], back, thickness);
+                if (hit.hit) {
+                    pb = hit.pos;
+                    nb.vel_contact.w = max(nb.vel_contact.w, hit.depth);
+                }
+            }
+            na.pos_inv_mass = vec4f(pa, na.pos_inv_mass.w);
+            nb.pos_inv_mass = vec4f(pb, nb.pos_inv_mass.w);
+            nodes[idx_a] = na;
+            nodes[idx_b] = nb;
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn xpbd_collide_and_finalize(@builtin(global_invocation_id) gid: vec3u) {
+    params = params_now;
+    if (gid.x < params.counts.x) {
+        collide_and_finalize(gid.x, way_back(), 1.0 / f32(max(params.counts.z, 1u)), 0u);
+    }
+}
+
+fn collide_and_finalize(i: u32, back: f32, step: f32, first_collider: u32) {
+    var n = nodes[i];
+    if (n.pos_inv_mass.w <= 0.0) {
+        return; // Predict has placed it.
+    }
+    let dt = clamp(params.gravity_dt.w, 1e-5, 0.05);
+    let thickness = bitcast<f32>(params.strand_cfg.y);
+    let friction = clamp(params.damping_fric.y, 0.0, 1.0);
+    var pos = n.pos_inv_mass.xyz;
+    var prev_pos = n.prev_pos_t.xyz;
+    var contact_depth = n.vel_contact.w;
+
+    let start = prev_pos;
+    for (var c = 0u; c < params.counts.w; c = c + 1u) {
+        let at = first_collider + c;
+        let col = colliders[at];
+        var hit: ColliderPush;
+        var carried = vec3f(0.0);
+        if (col.a_back.w > 0.0) {
+            let met = meet_world(at, col, pos, start, back, step, thickness);
+            hit = met.push;
+            carried = met.carried;
+            c += u32(col.a_radius.w);
+        } else {
+            hit = push_out_collider(pos, col, back, thickness);
+        }
+        if (hit.hit) {
+            pos = hit.pos;
+            contact_depth = max(contact_depth, hit.depth);
+            let disp = pos - prev_pos;
+            let disp_n = hit.normal * dot(disp, hit.normal);
+            let along = carried - hit.normal * dot(carried, hit.normal);
+            let disp_t = disp - disp_n - along;
+            let t_len = length(disp_t);
+            let damp_t = select(
+                0.0,
+                max(0.0, 1.0 - min(1.0, friction * (0.5 + hit.depth / max(t_len, 1e-4)))),
+                t_len > 1e-6,
+            );
+            prev_pos = pos - (disp_n + along + disp_t * damp_t);
+        }
+    }
+    var speed_limit = 40.0;
+    if ((params.strand_cfg.w & CLOTH_FLAG_ANCHORED) != 0u && n.prev_pos_t.w > 0.0) {
+        // A broad body proxy can extend outside the fitted garment. Keep the
+        // authored travel bound without adding speed to the damped contact.
+        let limited = cloth_limited_pose(pos, n.pin_rest.xyz, n.prev_pos_t.w);
+        if (any(limited != pos)) {
+            speed_limit = min(speed_limit, length(pos - prev_pos) / dt);
+            pos = limited;
+        }
+    }
+    let vel = clamp_vec_len((pos - prev_pos) / dt, speed_limit);
+    n.pos_inv_mass = vec4f(pos, n.pos_inv_mass.w);
+    n.prev_pos_t = vec4f(prev_pos, n.prev_pos_t.w);
+    n.vel_contact = vec4f(vel, contact_depth);
+    nodes[i] = n;
+}
+
+// Live presentation wiring (@group(1)): pose sync and direct vertex-delta emission
+// into `Visuals::deltas` (`@binding(26)`), reusing `deformation.wgsl` with zero new
+// forward pass bindings.
+
+struct PoseSyncParams {
+    root_x: vec4f,
+    root_y: vec4f,
+    root_z: vec4f,
+    carry_x: vec4f,
+    carry_y: vec4f,
+    carry_z: vec4f,
+    // xyz = how far the origin of the world moved since the last frame
+    shift: vec4f,
+    // x = node_count, y = flags (bit 0 = reset_to_rest, bit 1 = anchored cloth), z = bitcast<u32>(carry), w = hair (0/1)
+    cfg: vec4u,
+}
+
+struct EmitParams {
+    // x = render_vertex_count, y = out_word_offset (u32 words in model_deltas), z = flags, w = strand_count
+    counts: vec4u,
+}
+
+// Packed auxiliary per-vertex emit descriptors at @group(1) @binding(4):
+// 4 vec4u per hair vertex -> [0] guides, [1] bitcast<vec4f>(t), [2] bitcast<vec4f>(weights), [3] (dst_slot, 0, 0, 0)
+// Sharing one read-only storage binding keeps total compute storage buffers at 5 + 3 = 8 (WebGPU minimum limit).
+
+// The pose of a garment, and where its nodes lie among those of its crew.
+struct CrewPose {
+    pose: PoseSyncParams,
+    place: vec4u, // x = first node
+}
+
+@group(1) @binding(0) var<storage, read> crew_poses: array<CrewPose>;
+// The controls of the whole crew, numbered like its nodes.
+@group(1) @binding(1) var<storage, read> rest_local: array<vec4f>;
+@group(1) @binding(2) var<uniform> emit_params: EmitParams;
+@group(1) @binding(3) var<storage, read_write> out_deltas: array<u32>;
+@group(1) @binding(4) var<storage, read> emit_aux: array<vec4u>;
+
+fn affine_mul_pt(rx: vec4f, ry: vec4f, rz: vec4f, p: vec3f) -> vec3f {
+    let v = vec4f(p, 1.0);
+    return vec3f(dot(rx, v), dot(ry, v), dot(rz, v));
+}
+
+fn write_delta_vec4(base: u32, v: vec4f) {
+    out_deltas[base] = bitcast<u32>(v.x);
+    out_deltas[base + 1u] = bitcast<u32>(v.y);
+    out_deltas[base + 2u] = bitcast<u32>(v.z);
+    out_deltas[base + 3u] = bitcast<u32>(v.w);
+}
+
+// Every garment of the crew that this frame moves has a row of workgroups. One dispatch for each
+// would wait for the one before, which takes longer than the work itself.
+@compute @workgroup_size(64)
+fn xpbd_sync_poses(@builtin(global_invocation_id) gid: vec3u) {
+    let pose_sync = crew_poses[gid.y].pose;
+    if (gid.x >= pose_sync.cfg.x) {
+        return;
+    }
+    let i = crew_poses[gid.y].place.x + gid.x;
+    var n = nodes[i];
+    let rest_w = affine_mul_pt(
+        pose_sync.root_x,
+        pose_sync.root_y,
+        pose_sync.root_z,
+        rest_local[i].xyz,
+    );
+    n.pin_rest = vec4f(rest_w, n.pin_rest.w);
+    if ((pose_sync.cfg.y & 2u) != 0u) {
+        // The batched cloth kernels retain prev_pos_t.w. Keep pin_rest.w for layer routing.
+        n.prev_pos_t.w = rest_local[i].w;
+    }
+    if ((pose_sync.cfg.y & 1u) != 0u) {
+        n.pos_inv_mass = vec4f(rest_w, n.pos_inv_mass.w);
+        n.prev_pos_t = vec4f(rest_w, n.prev_pos_t.w);
+        n.vel_contact = vec4f(0.0);
+    } else {
+        n.pos_inv_mass += vec4f(pose_sync.shift.xyz, 0.0);
+        n.prev_pos_t += vec4f(pose_sync.shift.xyz, 0.0);
+        if (pose_sync.cfg.w != 0u && n.pos_inv_mass.w <= 0.0) {
+            n.vel_contact = vec4f(n.pos_inv_mass.xyz - rest_w, 0.0);
+        }
+        let carry = clamp(bitcast<f32>(pose_sync.cfg.z), 0.0, 1.0);
+        if (carry > 1e-5 && n.pos_inv_mass.w > 0.0) {
+            let carried_p = affine_mul_pt(
+                pose_sync.carry_x,
+                pose_sync.carry_y,
+                pose_sync.carry_z,
+                n.pos_inv_mass.xyz,
+            );
+            let carried_prev = affine_mul_pt(
+                pose_sync.carry_x,
+                pose_sync.carry_y,
+                pose_sync.carry_z,
+                n.prev_pos_t.xyz,
+            );
+            n.pos_inv_mass = vec4f(mix(n.pos_inv_mass.xyz, carried_p, carry), n.pos_inv_mass.w);
+            n.prev_pos_t = vec4f(mix(n.prev_pos_t.xyz, carried_prev, carry), n.prev_pos_t.w);
+        }
+    }
+    nodes[i] = n;
+}
+
+fn sample_guide_disp(strand_idx: u32, t_param: f32) -> vec3f {
+    let s = strands[strand_idx];
+    if (s.node_count < 2u) {
+        return vec3f(0.0);
+    }
+    let segs = f32(s.node_count - 1u);
+    let scaled = clamp(t_param, 0.0, 1.0) * segs;
+    let lo = min(u32(floor(scaled)), s.node_count - 2u);
+    let frac = scaled - f32(lo);
+    let n0 = nodes[s.first_node + lo];
+    let n1 = nodes[s.first_node + lo + 1u];
+    let live_p = mix(n0.pos_inv_mass.xyz, n1.pos_inv_mass.xyz, frac);
+    let rest_p = mix(n0.pin_rest.xyz, n1.pin_rest.xyz, frac);
+    return live_p - rest_p;
+}
+
+@compute @workgroup_size(64)
+fn xpbd_emit_hair_deltas(@builtin(global_invocation_id) gid: vec3u) {
+    let i = gid.x;
+    if (i >= emit_params.counts.x) {
+        return;
+    }
+    let aux_base = i * 4u;
+    let guides = emit_aux[aux_base];
+    let t_param = bitcast<vec4f>(emit_aux[aux_base + 1u]);
+    let weights = bitcast<vec4f>(emit_aux[aux_base + 2u]);
+    let slot_info = emit_aux[aux_base + 3u];
+    let strand_count = emit_params.counts.w;
+    var disp = vec3f(0.0);
+    if (weights.x > 0.0 && guides.x < strand_count) {
+        disp = disp + (sample_guide_disp(guides.x, t_param.x) * weights.x);
+    }
+    if (weights.y > 0.0 && guides.y < strand_count) {
+        disp = disp + (sample_guide_disp(guides.y, t_param.y) * weights.y);
+    }
+    if (weights.z > 0.0 && guides.z < strand_count) {
+        disp = disp + (sample_guide_disp(guides.z, t_param.z) * weights.z);
+    }
+    if (weights.w > 0.0 && guides.w < strand_count) {
+        disp = disp + (sample_guide_disp(guides.w, t_param.w) * weights.w);
+    }
+    let dst = emit_params.counts.y + (slot_info.x * 8u);
+    write_delta_vec4(dst, vec4f(disp, 1.0));
+    write_delta_vec4(dst + 4u, vec4f(0.0));
+}
+"#

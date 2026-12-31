@@ -1,0 +1,558 @@
+/// The vertices that the cluster builder reads, and which triangles of a model can be seen from outside.
+namespace art_cook
+
+// ---------------------------------------------------------------------------
+// ClusterVertex Trait (Exact port of `refinement/builder.rs::Vertex`)
+// ---------------------------------------------------------------------------
+
+pub trait ClusterVertex {
+    fn cv_place(v: Self) -> [f32; 3]
+    fn cv_attributes(v: Self) -> [f32; 5]
+    fn cv_paint(v: Self) -> [f32; 3]
+    fn cv_alpha(v: Self) -> f32
+    fn cv_section(v: Self) -> u8
+    fn cv_creased(v: Self, other: Self) -> bool
+    fn cv_alike(v: Self, other: Self) -> bool
+    fn cv_influences(v: Self) -> [(u16, u8); 4]
+    fn cv_eq_exact(v: Self, other: Self) -> bool
+    fn cv_hash64(v: Self) -> u64
+}
+
+@deterministic
+pub fn cluster_vertex_part<V: ClusterVertex>(v: V) -> u32 {
+    let inf = ClusterVertex.cv_influences(v)
+    let count: u32 = 0u32
+    let joint: u32 = 0u32
+    for k in 0u64..4u64 {
+        if inf[k].1 > 0u8 {
+            count += 1u32
+            joint = inf[k].0.to_u32()
+        }
+    }
+    if count == 1u32 { joint + 1u32 } else { 0u32 }
+}
+
+@deterministic
+pub fn cluster_vertex_dominant<V: ClusterVertex>(v: V) -> Option<u16> {
+    let inf = ClusterVertex.cv_influences(v)
+    let found = false
+    let best_j: u16 = 0u16
+    let best_w: u8 = 0u8
+    for k in 0u64..4u64 {
+        let j = inf[k].0
+        let w = inf[k].1
+        if w == 0u8 { continue }
+        if !found || w > best_w || (w == best_w && j < best_j) {
+            found = true
+            best_j = j
+            best_w = w
+        }
+    }
+    if found { .Some(best_j) } else { .None }
+}
+
+@overflow(wrap)
+@inline
+priv fn fnv_mix_u32(h: u64, v: u32) -> u64 {
+    (h ^ v.to_u64()) * 0x100000001b3u64
+}
+
+impl ClusterVertex for art.ModelVertex {
+    fn cv_place(v: Self) -> [f32; 3] { v.pos }
+    fn cv_attributes(v: Self) -> [f32; 5] {
+        [
+            v.normal[0u64].to_f32() / 127.0f32,
+            v.normal[1u64].to_f32() / 127.0f32,
+            v.normal[2u64].to_f32() / 127.0f32,
+            v.uv[0u64],
+            v.uv[1u64],
+        ]
+    }
+    fn cv_paint(v: Self) -> [f32; 3] {
+        [v.color[0u64].to_f32() / 255.0f32, v.color[1u64].to_f32() / 255.0f32, v.color[2u64].to_f32() / 255.0f32]
+    }
+    fn cv_alpha(v: Self) -> f32 { v.color[3u64].to_f32() / 255.0f32 }
+    fn cv_section(_v: Self) -> u8 { 0u8 }
+    fn cv_creased(v: Self, other: Self) -> bool {
+        std.f32.abs(v.uv[0u64] - other.uv[0u64]) <= 1e-3f32
+            && std.f32.abs(v.uv[1u64] - other.uv[1u64]) <= 1e-3f32
+            && ClusterVertex.cv_alike(v, other)
+    }
+    fn cv_alike(v: Self, other: Self) -> bool {
+        v.joints == other.joints && v.weights == other.weights
+    }
+    fn cv_influences(v: Self) -> [(u16, u8); 4] {
+        [(v.joints[0u64], v.weights[0u64]), (v.joints[1u64], v.weights[1u64]), (v.joints[2u64], v.weights[2u64]), (v.joints[3u64], v.weights[3u64])]
+    }
+    fn cv_eq_exact(v: Self, o: Self) -> bool {
+        std.f32.to_bits(v.pos[0u64]) == std.f32.to_bits(o.pos[0u64])
+            && std.f32.to_bits(v.pos[1u64]) == std.f32.to_bits(o.pos[1u64])
+            && std.f32.to_bits(v.pos[2u64]) == std.f32.to_bits(o.pos[2u64])
+            && v.normal == o.normal
+            && v.color == o.color
+            && v.joints == o.joints
+            && std.f32.to_bits(v.uv[0u64]) == std.f32.to_bits(o.uv[0u64])
+            && std.f32.to_bits(v.uv[1u64]) == std.f32.to_bits(o.uv[1u64])
+            && v.weights == o.weights
+            && v.tangent == o.tangent
+    }
+    fn cv_hash64(v: Self) -> u64 {
+        let h: u64 = 0xcbf29ce484222325u64
+        h = fnv_mix_u32(h, std.f32.to_bits(v.pos[0u64]))
+        h = fnv_mix_u32(h, std.f32.to_bits(v.pos[1u64]))
+        h = fnv_mix_u32(h, std.f32.to_bits(v.pos[2u64]))
+        h = fnv_mix_u32(h, v.normal[0u64].to_u32() | (v.normal[1u64].to_u32() << 8u32) | (v.normal[2u64].to_u32() << 16u32) | (v.normal[3u64].to_u32() << 24u32))
+        h = fnv_mix_u32(h, v.color[0u64].to_u32() | (v.color[1u64].to_u32() << 8u32) | (v.color[2u64].to_u32() << 16u32) | (v.color[3u64].to_u32() << 24u32))
+        h = fnv_mix_u32(h, v.joints[0u64].to_u32() | (v.joints[1u64].to_u32() << 16u32))
+        h = fnv_mix_u32(h, v.joints[2u64].to_u32() | (v.joints[3u64].to_u32() << 16u32))
+        h = fnv_mix_u32(h, std.f32.to_bits(v.uv[0u64]))
+        h = fnv_mix_u32(h, std.f32.to_bits(v.uv[1u64]))
+        h = fnv_mix_u32(h, v.weights[0u64].to_u32() | (v.weights[1u64].to_u32() << 8u32) | (v.weights[2u64].to_u32() << 16u32) | (v.weights[3u64].to_u32() << 24u32))
+        h = fnv_mix_u32(h, v.tangent[0u64].to_u32() | (v.tangent[1u64].to_u32() << 8u32) | (v.tangent[2u64].to_u32() << 16u32) | (v.tangent[3u64].to_u32() << 24u32))
+        h
+    }
+}
+
+impl ClusterVertex for art.Vertex {
+    fn cv_place(v: Self) -> [f32; 3] { v.pos }
+    fn cv_attributes(v: Self) -> [f32; 5] {
+        [
+            v.normal[0u64].to_f32() / 127.0f32,
+            v.normal[1u64].to_f32() / 127.0f32,
+            v.normal[2u64].to_f32() / 127.0f32,
+            v.uv[0u64].to_f32() / 65535.0f32,
+            v.uv[1u64].to_f32() / 65535.0f32,
+        ]
+    }
+    fn cv_paint(v: Self) -> [f32; 3] {
+        [v.color[0u64].to_f32() / 255.0f32, v.color[1u64].to_f32() / 255.0f32, v.color[2u64].to_f32() / 255.0f32]
+    }
+    fn cv_alpha(v: Self) -> f32 { v.color[3u64].to_f32() / 255.0f32 }
+    fn cv_section(v: Self) -> u8 { v.finish[2u64] }
+    fn cv_creased(v: Self, other: Self) -> bool {
+        let du = if v.uv[0u64] >= other.uv[0u64] { v.uv[0u64] - other.uv[0u64] } else { other.uv[0u64] - v.uv[0u64] }
+        let dv = if v.uv[1u64] >= other.uv[1u64] { v.uv[1u64] - other.uv[1u64] } else { other.uv[1u64] - v.uv[1u64] }
+        du <= 32u16 && dv <= 32u16 && ClusterVertex.cv_alike(v, other)
+    }
+    fn cv_alike(v: Self, other: Self) -> bool {
+        v.finish == other.finish && v.tag == other.tag
+    }
+    fn cv_influences(_v: Self) -> [(u16, u8); 4] {
+        [(0u16, 0u8); 4]
+    }
+    fn cv_eq_exact(v: Self, o: Self) -> bool {
+        std.f32.to_bits(v.pos[0u64]) == std.f32.to_bits(o.pos[0u64])
+            && std.f32.to_bits(v.pos[1u64]) == std.f32.to_bits(o.pos[1u64])
+            && std.f32.to_bits(v.pos[2u64]) == std.f32.to_bits(o.pos[2u64])
+            && v.normal == o.normal
+            && v.color == o.color
+            && v.finish == o.finish
+            && v.uv == o.uv
+            && v.tag == o.tag
+    }
+    fn cv_hash64(v: Self) -> u64 {
+        let h: u64 = 0xcbf29ce484222325u64
+        h = fnv_mix_u32(h, std.f32.to_bits(v.pos[0u64]))
+        h = fnv_mix_u32(h, std.f32.to_bits(v.pos[1u64]))
+        h = fnv_mix_u32(h, std.f32.to_bits(v.pos[2u64]))
+        h = fnv_mix_u32(h, v.normal[0u64].to_u32() | (v.normal[1u64].to_u32() << 8u32) | (v.normal[2u64].to_u32() << 16u32) | (v.normal[3u64].to_u32() << 24u32))
+        h = fnv_mix_u32(h, v.color[0u64].to_u32() | (v.color[1u64].to_u32() << 8u32) | (v.color[2u64].to_u32() << 16u32) | (v.color[3u64].to_u32() << 24u32))
+        h = fnv_mix_u32(h, v.finish[0u64].to_u32() | (v.finish[1u64].to_u32() << 8u32) | (v.finish[2u64].to_u32() << 16u32) | (v.finish[3u64].to_u32() << 24u32))
+        h = fnv_mix_u32(h, v.uv[0u64].to_u32() | (v.uv[1u64].to_u32() << 16u32))
+        h = fnv_mix_u32(h, v.tag)
+        h
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outer Visibility Culling & Clump Arrangement (`crates/art/src/refinement/outer.rs`)
+// ---------------------------------------------------------------------------
+
+priv const OUTER_WIDE: f32 = 768.0f32
+
+@derive(Copy, Eq)
+priv struct OuterSeen {
+    won: [u32; 2]
+    covered: u32
+    near: [u32; 2]
+}
+
+priv fn OuterSeen.zero() -> OuterSeen {
+    OuterSeen { won: [0u32; 2], covered: 0u32, near: [0u32; 2] }
+}
+
+priv fn OuterSeen.sides(s: OuterSeen) -> [u32; 2] {
+    if s.covered < 16u32 {
+        [s.won[0u64] + s.near[0u64], s.won[1u64] + s.near[1u64]]
+    } else {
+        s.won
+    }
+}
+
+@deterministic
+priv fn outer_views() -> Vec<[pe_math.Vec3; 3]> {
+    let rings: [u32; 9] = [1u32, 8u32, 12u32, 16u32, 18u32, 16u32, 12u32, 8u32, 1u32]
+    let out = Vec.with_capacity<([pe_math.Vec3; 3])>(92u64)
+    for ring in 0u64..9u64 {
+        let turns = rings[ring]
+        let tilt = ring.to_f32() * pe_math.PI_F32 / 8.0f32
+        let (st, ct) = std.f32.sin_cos(tilt)
+        for k in 0u32..turns {
+            let turn = (k.to_f32() + 0.31f32 + ring.to_f32() * 0.17f32) * pe_math.TAU_F32 / turns.to_f32()
+            let (stn, ctn) = std.f32.sin_cos(turn)
+            let to = pe_math.Vec3.new(st * ctn, ct, st * stn)
+            let right = pe_math.Vec3.new(-stn, 0.0f32, ctn)
+            out.push([right, to.cross(right), to])
+        }
+    }
+    out
+}
+
+/// Resolves the effective intra-piece `SimPool` worker budget for a cluster build.
+/// `0` means "use all currently configured `SimPool` threads"; `>= 1` caps at `min(requested, avail)`.
+/// Automatically returns `1` on `wasm32`, the BIR VM, or inside an active `SimPool` dispatch.
+priv fn cluster_threads(requested: u64) -> u64 {
+    let avail = std.sync.SimPool.configured_threads()
+    if avail <= 1u64 { return 1u64 }
+    if requested == 0u64 { return avail }
+    art.min_u64(requested, avail)
+}
+
+priv struct OuterScratch {
+    flat: Vec<[pe_math.Vec3; 3]>
+    p_depth: Vec<f32>
+    p_owner: Vec<u32>
+    backs: Vec<u8>
+}
+
+priv fn OuterScratch.new(nfaces: u64) -> OuterScratch {
+    OuterScratch {
+        flat: Vec.with_capacity<([pe_math.Vec3; 3])>(nfaces)
+        p_depth: Vec.new<f32>()
+        p_owner: Vec.new<u32>()
+        backs: Vec.with_capacity<u8>(nfaces)
+    }
+}
+
+@deterministic
+priv fn outer_look_with(
+    faces: [[pe_math.Vec3; 3]],
+    basis: [pe_math.Vec3; 3],
+    step: f32,
+    mut seen: [OuterSeen],
+    mut sc: OuterScratch,
+) {
+    let right = basis[0u64]; let up = basis[1u64]; let to = basis[2u64]
+    let nfaces = faces.len()
+    sc.flat.clear()
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in 0u64..nfaces {
+        let f = faces[i]
+        let f0 = pe_math.Vec3.new(f[0u64].dot(right) / step, f[0u64].dot(up) / step, f[0u64].dot(to))
+        let f1 = pe_math.Vec3.new(f[1u64].dot(right) / step, f[1u64].dot(up) / step, f[1u64].dot(to))
+        let f2 = pe_math.Vec3.new(f[2u64].dot(right) / step, f[2u64].dot(up) / step, f[2u64].dot(to))
+        lo = lo.min(f0).min(f1).min(f2)
+        hi = hi.max(f0).max(f1).max(f2)
+        sc.flat.push([f0, f1, f2])
+    }
+    let w = (hi.x - lo.x).to_u64() + 2u64
+    let h = (hi.y - lo.y).to_u64() + 2u64
+    let pixels = w * h
+    if sc.p_depth.len() < pixels {
+        sc.p_depth = Vec.filled<f32>(pixels, -std.f32.MAX)
+        sc.p_owner = Vec.filled<u32>(pixels, std.u32.MAX)
+    } else {
+        for pi in 0u64..pixels {
+            sc.p_depth[pi] = -std.f32.MAX
+            sc.p_owner[pi] = std.u32.MAX
+        }
+    }
+    for n in 0u64..nfaces {
+        let f = sc.flat[n]
+        let a = pe_math.Vec3.new(f[0u64].x - lo.x, f[0u64].y - lo.y, f[0u64].z)
+        let b = pe_math.Vec3.new(f[1u64].x - lo.x, f[1u64].y - lo.y, f[1u64].z)
+        let c = pe_math.Vec3.new(f[2u64].x - lo.x, f[2u64].y - lo.y, f[2u64].z)
+        let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+        if std.f32.abs(area) < 1e-12f32 { continue }
+        let least = a.min(b).min(c)
+        let most = a.max(b).max(c)
+        let left = pe_math.f32_max(std.f32.ceil(least.x - 0.5f32), 0.0f32).to_u64()
+        let rlim = art.min_u64(pe_math.f32_max(most.x + 0.5f32, 0.0f32).to_u64(), w)
+        let top = pe_math.f32_max(std.f32.ceil(least.y - 0.5f32), 0.0f32).to_u64()
+        let blim = art.min_u64(pe_math.f32_max(most.y + 0.5f32, 0.0f32).to_u64(), h)
+        let n32 = n.to_u32()
+        let cov: u32 = 0u32
+        for y in top..blim {
+            let py = y.to_f32() + 0.5f32
+            let cy_py = c.y - py
+            let by_py = b.y - py
+            let ay_py = a.y - py
+            let row_off = y * w
+            for x in left..rlim {
+                let px = x.to_f32() + 0.5f32
+                let u = ((b.x - px) * cy_py - (c.x - px) * by_py) / area
+                if u < 0.0f32 { continue }
+                let v = ((c.x - px) * ay_py - (a.x - px) * cy_py) / area
+                if v < 0.0f32 || u + v > 1.0f32 { continue }
+                let depth = a.z * u + b.z * v + c.z * (1.0f32 - u - v)
+                cov += 1u32
+                let idx = row_off + x
+                if depth > sc.p_depth[idx] {
+                    sc.p_depth[idx] = depth
+                    sc.p_owner[idx] = n32
+                }
+            }
+        }
+        seen[n].covered += cov
+    }
+    sc.backs.clear()
+    for n in 0u64..nfaces {
+        let f = faces[n]
+        let is_back = f[1u64].sub(f[0u64]).cross(f[2u64].sub(f[0u64])).dot(to) <= 0.0f32
+        let bk: u8 = if is_back { 1u8 } else { 0u8 }
+        sc.backs.push(bk)
+        let fl = sc.flat[n]
+        let mid = fl[0u64].add(fl[1u64]).add(fl[2u64]).scale(1.0f32 / 3.0f32)
+        let mx = art.min_u64(pe_math.f32_max(mid.x - lo.x, 0.0f32).to_u64(), w - 1u64)
+        let my = art.min_u64(pe_math.f32_max(mid.y - lo.y, 0.0f32).to_u64(), h - 1u64)
+        let there = sc.p_depth[my * w + mx]
+        if mid.z + step >= there {
+            seen[n].near[bk.to_u64()] += 1u32
+        }
+    }
+    for pi in 0u64..pixels {
+        let owner = sc.p_owner[pi]
+        if owner != std.u32.MAX {
+            let ou = owner.to_u64()
+            seen[ou].won[sc.backs[ou].to_u64()] += 1u32
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct OuterLaid {
+    at: [u32; 3]
+    back_shows: bool
+    part: u32
+    face_dir: u32
+    mid: [f32; 3]
+    ordinal: u64
+}
+
+priv fn outer_laid_part_cmp(a: OuterLaid, b: OuterLaid) -> std.Ordering {
+    if a.part != b.part { return a.part.cmp(b.part) }
+    a.ordinal.cmp(b.ordinal)
+}
+
+priv fn outer_laid_key_cmp(a: OuterLaid, b: OuterLaid) -> std.Ordering {
+    if a.back_shows != b.back_shows { return if a.back_shows { .Greater } else { .Less } }
+    if a.part != b.part { return a.part.cmp(b.part) }
+    if a.face_dir != b.face_dir { return a.face_dir.cmp(b.face_dir) }
+    a.ordinal.cmp(b.ordinal)
+}
+
+@deterministic
+priv fn outer_split_clumps(mut faces: [OuterLaid]) {
+    let runs = art.div_ceil_u64(faces.len(), art.CLUSTER_CLUMP)
+    if runs < 2u64 { return }
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in 0u64..faces.len() {
+        let p = pe_math.Vec3.from_array(faces[i].mid)
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let sz = hi.sub(lo)
+    let axis: u64 = if sz.x >= pe_math.f32_max(sz.y, sz.z) { 0u64 } else if sz.y >= sz.z { 1u64 } else { 2u64 }
+    let count = (runs / 2u64) * art.CLUSTER_CLUMP
+    art.select_nth<OuterLaid>(mut faces, count, |a: OuterLaid, b: OuterLaid| -> bool {
+        let o = f32_total_cmp(a.mid[axis], b.mid[axis])
+        if o == .Equal { a.ordinal < b.ordinal } else { o == .Less }
+    })
+    let n_faces = faces.len()
+    outer_split_clumps(mut faces[0u64..count])
+    outer_split_clumps(mut faces[count..n_faces])
+}
+
+/// Exact 1:1 port of `crates/art/src/refinement/outer.rs::arrange`.
+/// Visibility-culls triangles hidden from all 92 viewing directions (when `hides == true`),
+/// partitions front-only closed faces before double-sided faces, groups into `CLUSTER_CLUMP = 128`
+/// spatially coherent directional runs, and vertex-cache optimizes each run.
+@deterministic
+pub fn cluster_outer_arrange<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    ids: [u32],
+    error: f32,
+    hides: bool,
+    threads: u64 = 0u64,
+) -> (Vec<u32>, u32) {
+    let ntris = ids.len() / 3u64
+    if ntris == 0u64 { return (Vec.new<u32>(), 0u32) }
+    let faces = Vec.with_capacity<OuterLaid>(ntris)
+    for ord in 0u64..ntris {
+        let a = ids[ord * 3u64]; let b = ids[ord * 3u64 + 1u64]; let c = ids[ord * 3u64 + 2u64]
+        let pa = cluster_vertex_part(vertices[a.to_u64()])
+        let pb = cluster_vertex_part(vertices[b.to_u64()])
+        let pc = cluster_vertex_part(vertices[c.to_u64()])
+        let part = if pa == pb && pa == pc { pa } else { 0u32 }
+        let va = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[a.to_u64()]))
+        let vb = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[b.to_u64()]))
+        let vc = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[c.to_u64()]))
+        let mid = va.add(vb).add(vc).scale(1.0f32 / 3.0f32)
+        faces.push(OuterLaid {
+            at: [a, b, c]
+            back_shows: true
+            part
+            face_dir: art.cluster_facing(va, vb, vc)
+            mid: [mid.x, mid.y, mid.z]
+            ordinal: ord
+        })
+    }
+    faces.sort_unstable_by({ a: OuterLaid, b: OuterLaid => outer_laid_part_cmp(a, b) })
+    if hides {
+        let views = outer_views()
+        let views_v = views.view_of()
+        let use_t = cluster_threads(threads)
+        let avail = std.sync.SimPool.configured_threads()
+        let kept = Vec.with_capacity<OuterLaid>(faces.len())
+        let pi: u64 = 0u64
+        while pi < faces.len() {
+            let pkey = faces[pi].part
+            let pend = pi + 1u64
+            while pend < faces.len() && faces[pend].part == pkey { pend += 1u64 }
+            let plen = pend - pi
+            let corners = Vec.with_capacity<([pe_math.Vec3; 3])>(plen)
+            let lo = pe_math.Vec3.splat(std.f32.MAX)
+            let hi = pe_math.Vec3.splat(-std.f32.MAX)
+            for k in pi..pend {
+                let at = faces[k].at
+                let c0 = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[at[0u64].to_u64()]))
+                let c1 = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[at[1u64].to_u64()]))
+                let c2 = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[at[2u64].to_u64()]))
+                lo = lo.min(c0).min(c1).min(c2)
+                hi = hi.max(c0).max(c1).max(c2)
+                corners.push([c0, c1, c2])
+            }
+            let size = hi.sub(lo).length()
+            let step = pe_math.f32_max(pe_math.f32_min(error * 0.5f32, size / 48.0f32), size / OUTER_WIDE)
+            if !(step > 0.0f32) {
+                for k in pi..pend { kept.push(faces[k]) }
+            } else {
+                let seen = Vec.filled<OuterSeen>(plen, OuterSeen.zero())
+                if use_t > 1u64 && plen >= 128u64 {
+                    let workers = art.min_u64(use_t, views_v.len())
+                    let corners_v = corners.view_of()
+                    let partials = Vec.with_capacity<Vec<OuterSeen>>(workers)
+                    for _ in 0u64..workers { partials.push(Vec.new<OuterSeen>()) }
+                    if workers < avail {
+                        std.sync.SimPool.with_threads<()>(workers, || {
+                            std.sync.SimPool.par_chunks_mut<Vec<OuterSeen>>(mut partials.items.slice_mut(0u64, workers), 1u64,
+                                |wi: u64, mut slot: [Vec<OuterSeen>]| {
+                                    let local_seen = Vec.filled<OuterSeen>(plen, OuterSeen.zero())
+                                    let sc = OuterScratch.new(plen)
+                                    let vi = wi
+                                    while vi < views_v.len() {
+                                        outer_look_with(corners_v, views_v[vi], step, mut local_seen.items.slice_mut(0u64, plen), mut sc)
+                                        vi += workers
+                                    }
+                                    slot[0u64] = move local_seen
+                                })
+                        })
+                    } else {
+                        std.sync.SimPool.par_chunks_mut<Vec<OuterSeen>>(mut partials.items.slice_mut(0u64, workers), 1u64,
+                            |wi: u64, mut slot: [Vec<OuterSeen>]| {
+                                let local_seen = Vec.filled<OuterSeen>(plen, OuterSeen.zero())
+                                let sc = OuterScratch.new(plen)
+                                let vi = wi
+                                while vi < views_v.len() {
+                                    outer_look_with(corners_v, views_v[vi], step, mut local_seen.items.slice_mut(0u64, plen), mut sc)
+                                    vi += workers
+                                }
+                                slot[0u64] = move local_seen
+                            })
+                    }
+                    for wi in 0u64..workers {
+                        let part_seen = partials[wi].view_of()
+                        for li in 0u64..plen {
+                            seen[li].covered += part_seen[li].covered
+                            seen[li].won[0u64] += part_seen[li].won[0u64]
+                            seen[li].won[1u64] += part_seen[li].won[1u64]
+                            seen[li].near[0u64] += part_seen[li].near[0u64]
+                            seen[li].near[1u64] += part_seen[li].near[1u64]
+                        }
+                    }
+                } else {
+                    let sc = OuterScratch.new(plen)
+                    for vi in 0u64..views_v.len() {
+                        outer_look_with(corners.view_of(), views_v[vi], step, mut seen.items.slice_mut(0u64, plen), mut sc)
+                    }
+                }
+                for li in 0u64..plen {
+                    let sd = seen[li].sides()
+                    let front = sd[0u64]; let back = sd[1u64]
+                    if front + back > 0u32 {
+                        let f = faces[pi + li]
+                        f.back_shows = back > 1u32 + (front + back) / 32u32
+                        kept.push(f)
+                    }
+                }
+            }
+            pi = pend
+        }
+        if !kept.is_empty() {
+            faces = move kept
+        }
+    }
+    faces.sort_unstable_by({ a: OuterLaid, b: OuterLaid => outer_laid_key_cmp(a, b) })
+    let closed_tris: u32 = 0u32
+    while closed_tris.to_u64() < faces.len() && !faces[closed_tris.to_u64()].back_shows {
+        closed_tris += 1u32
+    }
+    let closed = closed_tris * 3u32
+    let out = Vec.with_capacity<u32>(faces.len() * 3u64)
+    let gi: u64 = 0u64
+    while gi < faces.len() {
+        let g0 = faces[gi]
+        let gend = gi + 1u64
+        while gend < faces.len()
+            && faces[gend].back_shows == g0.back_shows
+            && faces[gend].part == g0.part
+            && faces[gend].face_dir == g0.face_dir
+        {
+            gend += 1u64
+        }
+        outer_split_clumps(mut faces.items.slice_mut(gi, gend))
+        let r0 = gi
+        while r0 < gend {
+            let r1 = art.min_u64(r0 + art.CLUSTER_CLUMP, gend)
+            let short_map = std.Map.new<u32, u32>()
+            let long_ids = Vec.new<u32>()
+            let local = Vec.with_capacity<u32>((r1 - r0) * 3u64)
+            for k in r0..r1 {
+                let at = faces[k].at
+                for c in 0u64..3u64 {
+                    let id = at[c]
+                    let loc = match short_map.get_cloned(id) {
+                        .Some(existing) => existing
+                        .None => {
+                            let ni = long_ids.len().to_u32()
+                            long_ids.push(id)
+                            short_map.insert(id, ni)
+                            ni
+                        }
+                    }
+                    local.push(loc)
+                }
+            }
+            let opt_loc = art.MeshoptSeam.optimize_vertex_cache(opt, local.view_of(), long_ids.len())
+            for k in 0u64..opt_loc.len() {
+                out.push(long_ids[opt_loc[k].to_u64()])
+            }
+            r0 = r1
+        }
+        gi = gend
+    }
+    (move out, closed)
+}

@@ -1,0 +1,480 @@
+/// Checks on the server that the moves and actions of a player are possible.
+namespace pe_network
+
+// ============================================================================
+// 4. Server-Authoritative Anti-Cheat Sanity Validator (`AntiCheatValidator`)
+// ============================================================================
+
+pub const ANTICHEAT_MAX_AUDIT_EVENTS: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+pub enum AntiCheatFlagKind {
+    SpeedHack
+    Teleport
+    FireRateAnomaly
+    CooldownViolation
+    EconomyOverflow
+    TimestampTamper
+}
+
+@derive(Copy, Eq, Show)
+pub enum AntiCheatSeverity {
+    Low
+    Medium
+    High
+    Critical
+}
+
+@derive(Eq, Show)
+pub struct AntiCheatFlag {
+    pub puid: str
+    pub kind: AntiCheatFlagKind
+    pub severity: AntiCheatSeverity
+    pub weight: f32
+    pub timestamp_ms: u64
+    pub measured: f64
+    pub limit: f64
+    pub detail: str
+}
+
+/// Anti-cheat tolerances & thresholds (move/borrow struct; non-Copy to stay <= 64 B copy budget).
+@derive(Eq, Show)
+pub struct AntiCheatConfig {
+    pub max_speed_mps: f64
+    pub max_vertical_speed_mps: f64
+    pub teleport_threshold_m: f64
+    pub speed_slack_ratio: f64
+    pub lag_comp_tolerance_ms: u64
+    pub min_fire_interval_ms: u64
+    pub fire_jitter_grace_ms: u64
+    pub max_resource_gain_per_event: i64
+    pub kick_trust_threshold: f32
+    pub trust_recovery_per_sec: f32
+}
+
+@deterministic
+pub fn AntiCheatConfig.default() -> AntiCheatConfig {
+    AntiCheatConfig {
+        max_speed_mps: 12.0
+        max_vertical_speed_mps: 25.0
+        teleport_threshold_m: 15.0
+        speed_slack_ratio: 1.15
+        lag_comp_tolerance_ms: 150u64
+        min_fire_interval_ms: 100u64
+        fire_jitter_grace_ms: 20u64
+        max_resource_gain_per_event: 100_000i64
+        kick_trust_threshold: 50.0f32
+        trust_recovery_per_sec: 0.5f32
+    }
+}
+
+@derive(Eq)
+pub struct PlayerAntiCheatState {
+    pub has_pos: bool
+    pub last_pos: [f64; 3]
+    pub last_move_ms: u64
+    pub horiz_slack_used_m: f64
+    pub vert_slack_used_m: f64
+    pub authorized_teleport_pos: Option<[f64; 3]>
+    pub last_action_ms: pe_codec.SortedMap<u64>
+    pub action_window_start_ms: pe_codec.SortedMap<u64>
+    pub action_window_count: pe_codec.SortedMap<u32>
+    pub cooldown_ready_ms: pe_codec.SortedMap<u64>
+    pub trust_score: f32
+    pub flag_count: u32
+}
+
+@deterministic
+fn PlayerAntiCheatState.new() -> PlayerAntiCheatState {
+    PlayerAntiCheatState {
+        has_pos: false
+        last_pos: [0.0, 0.0, 0.0]
+        last_move_ms: 0u64
+        horiz_slack_used_m: 0.0
+        vert_slack_used_m: 0.0
+        authorized_teleport_pos: .None
+        last_action_ms: pe_codec.SortedMap.new<u64>()
+        action_window_start_ms: pe_codec.SortedMap.new<u64>()
+        action_window_count: pe_codec.SortedMap.new<u32>()
+        cooldown_ready_ms: pe_codec.SortedMap.new<u64>()
+        trust_score: 100.0f32
+        flag_count: 0u32
+    }
+}
+
+/// Deterministic server-authoritative anomaly detector with lag compensation,
+/// weighted trust scoring, and structured audit trail.
+@derive(Eq)
+pub struct AntiCheatValidator {
+    pub config: AntiCheatConfig
+    pub players: pe_codec.SortedMap<PlayerAntiCheatState>
+    pub events: Vec<AntiCheatFlag>
+}
+
+@deterministic
+pub fn AntiCheatValidator.new(move config: AntiCheatConfig) -> AntiCheatValidator {
+    AntiCheatValidator {
+        config: move config
+        players: pe_codec.SortedMap.new<PlayerAntiCheatState>()
+        events: Vec.new<AntiCheatFlag>()
+    }
+}
+
+@deterministic
+priv fn AntiCheatValidator.ensure_player(mut ac: AntiCheatValidator, puid: str) -> u64 {
+    if !ac.players.contains(puid) {
+        let _ = ac.players.insert(puid.clone(), PlayerAntiCheatState.new())
+    }
+    match ac.players.index_of(puid) {
+        .Some(idx) => idx
+        .None => 0u64
+    }
+}
+
+@deterministic
+priv fn AntiCheatValidator.record_flag(
+    mut ac: AntiCheatValidator,
+    p_idx: u64,
+    puid: str,
+    kind: AntiCheatFlagKind,
+    severity: AntiCheatSeverity,
+    weight: f32,
+    now_ms: u64,
+    measured: f64,
+    limit: f64,
+    detail: str,
+) -> AntiCheatFlag {
+    ac.players.with_val_mut(p_idx, |mut ps: PlayerAntiCheatState| {
+        ps.trust_score = pe_math.f32_max(0.0f32, ps.trust_score - weight)
+        ps.flag_count += 1u32
+    })
+    let flag = AntiCheatFlag {
+        puid: puid.clone()
+        kind
+        severity
+        weight
+        timestamp_ms: now_ms
+        measured
+        limit
+        detail: detail.clone()
+    }
+    if ac.events.len() < ANTICHEAT_MAX_AUDIT_EVENTS {
+        ac.events.push(AntiCheatFlag {
+            puid: flag.puid.clone()
+            kind: flag.kind
+            severity: flag.severity
+            weight: flag.weight
+            timestamp_ms: flag.timestamp_ms
+            measured: flag.measured
+            limit: flag.limit
+            detail: flag.detail.clone()
+        })
+    }
+    flag
+}
+
+/// Authorizes an intentional server teleport/respawn for `puid` so the next movement sample
+/// to `dest_pos` incurs zero false positives.
+@deterministic
+pub fn AntiCheatValidator.authorize_teleport(mut ac: AntiCheatValidator, puid: str, dest_pos: [f64; 3], now_ms: u64) {
+    let idx = ac.ensure_player(puid)
+    ac.players.with_val_mut(idx, |mut ps: PlayerAntiCheatState| {
+        ps.has_pos = true
+        ps.last_pos = dest_pos
+        ps.last_move_ms = now_ms
+        ps.horiz_slack_used_m = 0.0
+        ps.vert_slack_used_m = 0.0
+        ps.authorized_teleport_pos = .Some(dest_pos)
+    })
+}
+
+/// Validates a player's reported world position against speed-hack and teleport bounds
+/// using a leaky-bucket lag-slack displacement budget (zero `dt == 0` slack, overflow-safe).
+@deterministic
+pub fn AntiCheatValidator.validate_kinematic(
+    mut ac: AntiCheatValidator,
+    puid: str,
+    pos: [f64; 3],
+    now_ms: u64,
+    rtt_ms: u32,
+) -> Option<AntiCheatFlag> {
+    let idx = ac.ensure_player(puid)
+    if !std.f64.is_finite(pos[0u64]) || !std.f64.is_finite(pos[1u64]) || !std.f64.is_finite(pos[2u64]) {
+        return .Some(ac.record_flag(
+            idx, puid, .Teleport, .Critical, 50.0f32, now_ms, 0.0, ac.config.teleport_threshold_m,
+            "non-finite player coordinates",
+        ))
+    }
+    let .Some(ps_v) = ac.players.val_at_view(idx) else { return .None }
+    if !ps_v.has_pos {
+        ac.players.with_val_mut(idx, |mut ps: PlayerAntiCheatState| {
+            ps.has_pos = true
+            ps.last_pos = pos
+            ps.last_move_ms = now_ms
+            ps.horiz_slack_used_m = 0.0
+            ps.vert_slack_used_m = 0.0
+        })
+        return .None
+    }
+    if now_ms < ps_v.last_move_ms {
+        return .Some(ac.record_flag(
+            idx, puid, .TimestampTamper, .High, 20.0f32, now_ms,
+            now_ms.to_f64(), ps_v.last_move_ms.to_f64(),
+            "non-monotonic movement timestamp",
+        ))
+    }
+
+    let dx = pos[0u64] - ps_v.last_pos[0u64]
+    let dy = pos[1u64] - ps_v.last_pos[1u64]
+    let dz = pos[2u64] - ps_v.last_pos[2u64]
+    let horiz_dist = std.f64.sqrt(dx * dx + dz * dz)
+    let vert_dist = std.f64.abs(dy)
+    let dist_3d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let dt_ms = now_ms - ps_v.last_move_ms
+
+    // Zero-dt packets NEVER receive lag bonus or flat 0.25 m slack and NEVER advance `last_pos` on violation.
+    if dt_ms == 0u64 {
+        if !std.f64.is_finite(dist_3d) || dist_3d > 1.0e-4 {
+            let is_huge = !std.f64.is_finite(dist_3d) || dist_3d > ac.config.teleport_threshold_m
+            let sev = if is_huge { AntiCheatSeverity.Critical } else { AntiCheatSeverity.High }
+            let weight = if is_huge { 40.0f32 } else { 25.0f32 }
+            return .Some(ac.record_flag(
+                idx, puid, .Teleport, sev, weight, now_ms,
+                dist_3d, 1.0e-4,
+                "unauthorized zero-dt instantaneous displacement",
+            ))
+        }
+        return .None
+    }
+
+    let dt_s = dt_ms.to_f64() / 1000.0
+    let lag_bonus_ms = u64_min(rtt_ms.to_u64() / 2u64, ac.config.lag_comp_tolerance_ms)
+    let eff_dt_ms = std.u64.saturating_add(dt_ms, lag_bonus_ms)
+    let eff_dt_s = eff_dt_ms.to_f64() / 1000.0
+
+    // Single-step ceilings (using saturating lag-compensated dt)
+    let step_max_horiz = ac.config.max_speed_mps * eff_dt_s * ac.config.speed_slack_ratio + 0.25
+    let step_max_vert = ac.config.max_vertical_speed_mps * eff_dt_s * ac.config.speed_slack_ratio + 0.50
+    let teleport_limit = pe_math.f64_max(
+        ac.config.teleport_threshold_m,
+        pe_math.f64_max(step_max_horiz, step_max_vert) * 2.5,
+    )
+
+    // Leaky-bucket lag-slack displacement budget: drains over real elapsed `dt_s`,
+    // capped at a single `max_speed * max_lag_sec + 0.25 m` burst so packet flooding at
+    // tiny `dt` can NEVER accumulate more than 1 burst of slack!
+    let max_lag_s = ac.config.lag_comp_tolerance_ms.to_f64() / 1000.0
+    let base_horiz = ac.config.max_speed_mps * dt_s * ac.config.speed_slack_ratio
+    let base_vert = ac.config.max_vertical_speed_mps * dt_s * ac.config.speed_slack_ratio
+    let horiz_slack_cap = ac.config.max_speed_mps * max_lag_s + 0.25
+    let vert_slack_cap = ac.config.max_vertical_speed_mps * max_lag_s + 0.50
+    let next_horiz_slack = pe_math.f64_max(0.0, ps_v.horiz_slack_used_m + (horiz_dist - base_horiz))
+    let next_vert_slack = pe_math.f64_max(0.0, ps_v.vert_slack_used_m + (vert_dist - base_vert))
+
+    // Reject snap-forwarding `last_pos` on any flagged violation!
+    if !std.f64.is_finite(dist_3d) || dist_3d > teleport_limit {
+        return .Some(ac.record_flag(
+            idx, puid, .Teleport, .Critical, 40.0f32, now_ms,
+            dist_3d, teleport_limit,
+            "unauthorized instantaneous teleport displacement",
+        ))
+    }
+    if !std.f64.is_finite(next_horiz_slack) || horiz_dist > step_max_horiz || next_horiz_slack > horiz_slack_cap {
+        let meas_speed = horiz_dist / dt_s
+        return .Some(ac.record_flag(
+            idx, puid, .SpeedHack, .High, 25.0f32, now_ms,
+            meas_speed, ac.config.max_speed_mps,
+            "horizontal movement displacement exceeded lag-compensated leaky-bucket speed bound",
+        ))
+    }
+    if !std.f64.is_finite(next_vert_slack) || vert_dist > step_max_vert || next_vert_slack > vert_slack_cap {
+        let meas_vspeed = vert_dist / dt_s
+        return .Some(ac.record_flag(
+            idx, puid, .SpeedHack, .Medium, 15.0f32, now_ms,
+            meas_vspeed, ac.config.max_vertical_speed_mps,
+            "vertical movement displacement exceeded leaky-bucket speed bound",
+        ))
+    }
+
+    // Clean movement: commit position, leaky-bucket state, and bounded trust recovery.
+    let rec_add = (pe_math.f64_min(dt_s, 1000.0) * ac.config.trust_recovery_per_sec.to_f64()).to_f32()
+    ac.players.with_val_mut(idx, |mut ps: PlayerAntiCheatState| {
+        ps.last_pos = pos
+        ps.last_move_ms = now_ms
+        ps.horiz_slack_used_m = next_horiz_slack
+        ps.vert_slack_used_m = next_vert_slack
+        ps.authorized_teleport_pos = .None
+        ps.trust_score = pe_math.f32_min(100.0f32, ps.trust_score + rec_add)
+    })
+    .None
+}
+
+/// Validates weapon fire-rate / action cadence with single-packet jitter grace AND
+/// sustained 1-second sliding-window burst enforcement.
+@deterministic
+pub fn AntiCheatValidator.validate_fire_rate(
+    mut ac: AntiCheatValidator,
+    puid: str,
+    action_id: str,
+    min_interval_ms: u64,
+    now_ms: u64,
+) -> Option<AntiCheatFlag> {
+    let idx = ac.ensure_player(puid)
+    let min_iv = if min_interval_ms > 0u64 { min_interval_ms } else { ac.config.min_fire_interval_ms }
+    let .Some(ps_v) = ac.players.val_at_view(idx) else { return .None }
+
+    if ps_v.last_action_ms.get_view(action_id) is .Some(prev_ms) {
+        if now_ms < prev_ms {
+            return .Some(ac.record_flag(
+                idx, puid, .TimestampTamper, .High, 20.0f32, now_ms,
+                now_ms.to_f64(), prev_ms.to_f64(),
+                "action timestamp regressed",
+            ))
+        }
+        let delta = now_ms - prev_ms
+        let hard_min = if min_iv > ac.config.fire_jitter_grace_ms {
+            min_iv - ac.config.fire_jitter_grace_ms
+        } else {
+            1u64
+        }
+        if delta < hard_min {
+            return .Some(ac.record_flag(
+                idx, puid, .FireRateAnomaly, .High, 20.0f32, now_ms,
+                delta.to_f64(), hard_min.to_f64(),
+                "action interval below jitter-compensated minimum",
+            ))
+        }
+    }
+
+    // 1-second sustained burst check: catches sustained rapid-fire sitting inside jitter grace.
+    let win_start = match ps_v.action_window_start_ms.get_view(action_id) {
+        .Some(ws) => ws
+        .None => now_ms
+    }
+    let prev_cnt = match ps_v.action_window_count.get_view(action_id) {
+        .Some(c) => c
+        .None => 0u32
+    }
+    let in_window = (now_ms >= win_start) && (now_ms - win_start < 1000u64)
+    let next_start = if in_window { win_start } else { now_ms }
+    let next_cnt = if in_window { prev_cnt + 1u32 } else { 1u32 }
+    // Allowable events in a 1000 ms window: floor(1000 / min_iv) + 1 (fencepost tolerance).
+    let max_per_sec = ((1000u64 / u64_max(min_iv, 1u64)) + 1u64).to_u32()
+
+    let aid_copy = action_id.clone()
+    ac.players.with_val_mut_arg(idx, move aid_copy, |mut ps: PlayerAntiCheatState, move aid: str| {
+        let _ = ps.last_action_ms.insert(aid.clone(), now_ms)
+        let _ = ps.action_window_start_ms.insert(aid.clone(), next_start)
+        let _ = ps.action_window_count.insert(move aid, next_cnt)
+    })
+
+    if next_cnt > max_per_sec {
+        return .Some(ac.record_flag(
+            idx, puid, .FireRateAnomaly, .High, 25.0f32, now_ms,
+            next_cnt.to_f64(), max_per_sec.to_f64(),
+            "sustained fire-rate exceeded 1-second burst ceiling",
+        ))
+    }
+    .None
+}
+
+/// Validates ability cooldown adherence (with small lag-compensation grace).
+@deterministic
+pub fn AntiCheatValidator.validate_cooldown(
+    mut ac: AntiCheatValidator,
+    puid: str,
+    ability_id: str,
+    cooldown_ms: u64,
+    now_ms: u64,
+) -> Option<AntiCheatFlag> {
+    let idx = ac.ensure_player(puid)
+    let .Some(ps_v) = ac.players.val_at_view(idx) else { return .None }
+    if ps_v.cooldown_ready_ms.get_view(ability_id) is .Some(ready_ms) {
+        let grace = u64_min(ac.config.fire_jitter_grace_ms, cooldown_ms / 4u64)
+        let eff_now = std.u64.saturating_add(now_ms, grace)
+        if eff_now < ready_ms {
+            let remaining = (ready_ms - now_ms).to_f64()
+            return .Some(ac.record_flag(
+                idx, puid, .CooldownViolation, .Medium, 15.0f32, now_ms,
+                remaining, 0.0,
+                "ability triggered before server cooldown expired",
+            ))
+        }
+    }
+    let ab_copy = ability_id.clone()
+    let next_ready = std.u64.saturating_add(now_ms, cooldown_ms)
+    ac.players.with_val_mut_arg(idx, move ab_copy, |mut ps: PlayerAntiCheatState, move ab: str| {
+        let _ = ps.cooldown_ready_ms.insert(move ab, next_ready)
+    })
+    .None
+}
+
+/// Validates economy/resource delta against negative injection, underflow, i64 overflow,
+/// and excessive single-event gain.
+@deterministic
+pub fn AntiCheatValidator.validate_economy_delta(
+    mut ac: AntiCheatValidator,
+    puid: str,
+    current_balance: i64,
+    delta: i64,
+    allow_spend: bool,
+    now_ms: u64,
+) -> Option<AntiCheatFlag> {
+    let idx = ac.ensure_player(puid)
+    let i64_max: i64 = 9223372036854775807i64
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    if current_balance < 0i64 {
+        return .Some(ac.record_flag(
+            idx, puid, .EconomyOverflow, .Critical, 40.0f32, now_ms,
+            current_balance.to_f64(), 0.0,
+            "negative current economy balance",
+        ))
+    }
+    if delta < 0i64 {
+        if !allow_spend {
+            return .Some(ac.record_flag(
+                idx, puid, .EconomyOverflow, .High, 30.0f32, now_ms,
+                delta.to_f64(), 0.0,
+                "negative delta attempted on gain-only economy event",
+            ))
+        }
+        // Safe underflow check (handles delta == i64_min without unary negation overflow)
+        let underflows = if delta == i64_min { true } else { current_balance < -delta }
+        if underflows {
+            return .Some(ac.record_flag(
+                idx, puid, .EconomyOverflow, .High, 30.0f32, now_ms,
+                delta.to_f64(), current_balance.to_f64(),
+                "economy spend exceeds available balance (underflow attempt)",
+            ))
+        }
+        return .None
+    }
+    if delta > ac.config.max_resource_gain_per_event {
+        return .Some(ac.record_flag(
+            idx, puid, .EconomyOverflow, .Critical, 45.0f32, now_ms,
+            delta.to_f64(), ac.config.max_resource_gain_per_event.to_f64(),
+            "resource gain exceeds single-event ceiling",
+        ))
+    }
+    if current_balance > i64_max - delta {
+        return .Some(ac.record_flag(
+            idx, puid, .EconomyOverflow, .Critical, 50.0f32, now_ms,
+            delta.to_f64(), (i64_max - current_balance).to_f64(),
+            "economy addition would overflow i64",
+        ))
+    }
+    .None
+}
+
+@deterministic
+pub fn AntiCheatValidator.trust_score(ac: AntiCheatValidator, puid: str) -> f32 {
+    match ac.players.get_view(puid) {
+        .Some(ps) => ps.trust_score
+        .None => 100.0f32
+    }
+}
+
+@deterministic
+pub fn AntiCheatValidator.is_flagged(ac: AntiCheatValidator, puid: str) -> bool {
+    ac.trust_score(puid) < ac.config.kick_trust_threshold
+}

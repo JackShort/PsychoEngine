@@ -1,0 +1,436 @@
+/// What of a shadow cascade is drawn anew in a frame, and why.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Dirty-State Static/Dynamic Split Cache (`cascades.rs::CascadeCache`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct StaticKey {
+    pub clip_bits: [u32; 16]
+    pub sun_bits: [u32; 3]
+    pub scene_gen: u64
+    pub hash: u64
+    pub count: u32
+}
+
+pub fn StaticKey.new(clip: pe_math.Mat4, sun: pe_math.Vec3, scene_gen: u64, hash: u64, count: u32) -> StaticKey {
+    let cols = clip.to_cols_array()
+    let cb: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 { cb[i] = std.f32.to_bits(cols[i]) }
+    StaticKey {
+        clip_bits: cb
+        sun_bits: [std.f32.to_bits(sun.x), std.f32.to_bits(sun.y), std.f32.to_bits(sun.z)]
+        scene_gen, hash, count
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DynamicKey {
+    pub hash: u64
+    pub count: u32
+}
+
+/// Work required for one sun cascade on this frame.
+@derive(Copy, Eq, Show)
+pub enum CascadeAction {
+    /// Stored depth matches the current frame bit for bit.
+    Skip
+    /// Clear live depth and draw still and moving casters in one pass.
+    Full
+    /// Draw still casters into the kept layer, copy it to live depth, and lay what moves over it.
+    BuildStaticAndCompose
+    /// Copy kept depth into live depth and lay what moves over it.
+    ComposeOverStatic
+    /// The same after some tiles of the kept layer were drawn anew. See `sun_tiles.blood`.
+    PatchStaticAndCompose
+}
+
+pub fn CascadeAction.draws_static(a: CascadeAction) -> bool {
+    match a {
+        .Full | .BuildStaticAndCompose | .PatchStaticAndCompose => true
+        .Skip | .ComposeOverStatic => false
+    }
+}
+
+pub fn CascadeAction.draws_dynamic(a: CascadeAction) -> bool {
+    a != .Skip
+}
+
+pub fn CascadeAction.name(a: CascadeAction) -> str {
+    match a {
+        .Skip => "skip"
+        .Full => "full"
+        .BuildStaticAndCompose => "buildStatic"
+        .ComposeOverStatic => "compose"
+        .PatchStaticAndCompose => "patchStatic"
+    }
+}
+
+/// Why a cascade was drawn or not. Unknown causes stay `Unknown` rather than guessing.
+@derive(Copy, Eq, Show)
+pub enum RefreshReason {
+    Unchanged
+    Disabled
+    SkipMaps
+    CadenceHold
+    ColdStart
+    CutOrReset
+    OfflineFull
+    SunMoved
+    CameraMoved
+    SceneOrPageChanged
+    StaticCastersChanged
+    DynamicCastersChanged
+    WindInvalidated
+    BudgetMiss
+    BudgetEvicted
+    CadencePolicy
+    /// The next wider cascade is already as fine as the picture: see `SunEye`.
+    FinerThanPicture
+    Unknown
+}
+
+pub fn RefreshReason.name(r: RefreshReason) -> str {
+    match r {
+        .Unchanged => "unchanged"
+        .Disabled => "disabled"
+        .SkipMaps => "skipMaps"
+        .CadenceHold => "cadenceHold"
+        .ColdStart => "coldStart"
+        .CutOrReset => "cutOrReset"
+        .OfflineFull => "offlineFull"
+        .SunMoved => "sunMoved"
+        .CameraMoved => "cameraMoved"
+        .SceneOrPageChanged => "sceneOrPageChanged"
+        .StaticCastersChanged => "staticCastersChanged"
+        .DynamicCastersChanged => "dynamicCastersChanged"
+        .WindInvalidated => "windInvalidated"
+        .BudgetMiss => "budgetMiss"
+        .BudgetEvicted => "budgetEvicted"
+        .CadencePolicy => "cadencePolicy"
+        .FinerThanPicture => "finerThanPicture"
+        .Unknown => "unknown"
+    }
+}
+
+/// What decides and explains how one cascade is drawn.
+@derive(Copy, Eq, Show)
+pub struct RefreshInput {
+    pub static_key: StaticKey
+    pub dynamic_key: DynamicKey
+    pub center_bits: [u32; 3]
+    pub width_bits: u32
+    pub wind_hash: u64 = 0u64
+    pub non_wind_hash: u64 = 0u64
+    pub force_full: bool = false
+    pub cut_or_reset: bool = false
+    pub offline: bool = false
+    pub allow_static_cache: bool = true
+    /// The light view stays for several turns, so static depth is worth keeping from its first
+    /// draw on.
+    pub held: bool = false
+    /// Fingerprint of the static casters without their detail levels.
+    pub places: u64 = 0u64
+    /// The same of those that are not among the models of the scene.
+    pub others: u64 = 0u64
+    /// Turns for which casters that only sway keep their depth.
+    pub sway_turns: u32 = 0u32
+    pub cadence_due: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CascadeDecision {
+    pub action: CascadeAction
+    pub reasons: Vec<RefreshReason>
+}
+
+/// What the live and the kept depth of one cascade show. It draws a changing view right into live
+/// depth, and keeps the still casters apart only once a view lasted for two frames, so that a
+/// camera on its way never fills a copy that the next frame can't use.
+@derive(Copy, Eq, Show)
+pub struct CascadeCache {
+    pub live_static: Option<StaticKey> = .None
+    pub live_dynamic: Option<DynamicKey> = .None
+    pub cached_static: Option<StaticKey> = .None
+    pub live_center_bits: Option<[u32; 3]> = .None
+    pub live_width_bits: Option<u32> = .None
+    pub live_wind_hash: u64 = 0u64
+    pub live_non_wind_hash: u64 = 0u64
+    pub live_places: u64 = 0u64
+    /// Fingerprint of the still casters that are not among the models of the scene.
+    pub others: u64 = 0u64
+    pub has_static_texture: bool = false
+    /// Turns since the live layer and its static casters were drawn.
+    pub since: u32 = 0u32
+    pub static_since: u32 = 0u32
+    pub invalidated_by_scene: bool = false
+}
+
+pub fn CascadeCache.new() -> CascadeCache { CascadeCache {} }
+
+pub fn CascadeCache.invalidate(mut c: CascadeCache) {
+    c.live_static = .None
+    c.live_dynamic = .None
+    c.cached_static = .None
+    c.live_center_bits = .None
+    c.live_width_bits = .None
+    c.live_wind_hash = 0u64
+    c.live_non_wind_hash = 0u64
+    c.invalidated_by_scene = true
+}
+
+/// Giving up an optional copy leaves the live depth intact.
+pub fn CascadeCache.release_static(mut c: CascadeCache) {
+    c.cached_static = .None
+    c.has_static_texture = false
+}
+
+/// Whether the live layer shows another scene, after a page arrival or the replacement of a level
+/// or material. A distant layer then draws without waiting for its turn.
+pub fn CascadeCache.scene_changed(c: CascadeCache, scene_gen: u64) -> bool {
+    match c.live_static {
+        .Some(live) => live.scene_gen != scene_gen
+        .None => true
+    }
+}
+
+pub fn CascadeCache.decide(
+    mut c: CascadeCache,
+    static_key: StaticKey,
+    dynamic_key: DynamicKey,
+    force_full: bool,
+    allow_static_cache: bool,
+    held: bool,
+) -> CascadeAction {
+    if force_full || c.live_static is .None {
+        c.live_static = .Some(static_key)
+        c.live_dynamic = .Some(dynamic_key)
+        if force_full || c.cached_static != .Some(static_key) {
+            c.cached_static = .None
+        }
+        return .Full
+    }
+    if c.live_static == .Some(static_key) && c.live_dynamic == .Some(dynamic_key) {
+        return .Skip
+    }
+    // What stands still matches the live layer, while what moves has changed.
+    if c.live_static == .Some(static_key) {
+        c.live_dynamic = .Some(dynamic_key)
+        if allow_static_cache && static_key.count > 0u32 {
+            if c.cached_static == .Some(static_key) && c.has_static_texture {
+                return .ComposeOverStatic
+            }
+            c.has_static_texture = true
+            c.cached_static = .Some(static_key)
+            return .BuildStaticAndCompose
+        }
+        return .Full
+    }
+    // It changed, but may have come back to what the kept depth shows.
+    if allow_static_cache && static_key.count > 0u32
+        && c.cached_static == .Some(static_key) && c.has_static_texture
+    {
+        c.live_static = .Some(static_key)
+        c.live_dynamic = .Some(dynamic_key)
+        return .ComposeOverStatic
+    }
+    if held && allow_static_cache && static_key.count > 0u32 && dynamic_key.count > 0u32 {
+        c.live_static = .Some(static_key)
+        c.live_dynamic = .Some(dynamic_key)
+        c.cached_static = .Some(static_key)
+        c.has_static_texture = true
+        return .BuildStaticAndCompose
+    }
+    c.live_static = .Some(static_key)
+    c.live_dynamic = .Some(dynamic_key)
+    c.cached_static = .None
+    .Full
+}
+
+/// Whether the kept depth is that of the still casters in the live layer.
+pub fn CascadeCache.keeps_still(c: CascadeCache) -> bool {
+    c.has_static_texture && c.cached_static is .Some(_) && c.cached_static == c.live_static
+}
+
+/// Between two turns of a layer that `keeps_still`: draw what moves where it is now. In the depth
+/// of its last turn it would stand in its own shadow as soon as it had moved by more than the
+/// lookup's bias.
+pub fn CascadeCache.follow(mut c: CascadeCache, moving: DynamicKey, wind_hash: u64, non_wind_hash: u64) -> CascadeDecision {
+    let same = c.live_dynamic == .Some(moving)
+    c.live_dynamic = .Some(moving)
+    if same { return CascadeDecision { action: .Skip, reasons: [RefreshReason.Unchanged] } }
+    c.live_wind_hash = wind_hash
+    c.live_non_wind_hash = non_wind_hash
+    CascadeDecision { action: .ComposeOverStatic, reasons: [RefreshReason.DynamicCastersChanged] }
+}
+
+/// Whether the kept depth is of this view of the same scene, with the same casters besides those
+/// that the tiles tell apart.
+pub fn CascadeCache.keeps(c: CascadeCache, now: StaticKey, others: u64) -> bool {
+    let .Some(live) = c.live_static else { return false }
+    let same = now
+    same.hash = live.hash
+    same.count = live.count
+    c.keeps_still() && c.others == others && same == live
+}
+
+/// The view of the kept depth, if `now` differs from it in that and in the casters that the tiles
+/// tell apart, but in nothing else.
+pub fn CascadeCache.moved(c: CascadeCache, now: StaticKey, others: u64) -> Option<pe_math.Mat4> {
+    let .Some(live) = c.live_static else { return .None }
+    if live.clip_bits == now.clip_bits { return .None }
+    let there = now
+    there.clip_bits = live.clip_bits
+    if !c.keeps(there, others) { return .None }
+    let clip: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16u64 { clip[i] = std.f32.from_bits(live.clip_bits[i]) }
+    .Some(pe_math.Mat4.from_cols_array(clip))
+}
+
+/// A turn of a layer that `keeps` what it shows, or has `moved`. `patched` says whether some tiles
+/// of the kept depth are drawn anew, after which that shows all of `still`.
+pub fn CascadeCache.renew(mut c: CascadeCache, still: StaticKey, patched: bool, places: u64, moving: DynamicKey, wind_hash: u64, non_wind_hash: u64) -> CascadeDecision {
+    let (moved, changed) = match c.live_static {
+        .Some(live) => (live.clip_bits != still.clip_bits, live.hash != still.hash || live.count != still.count)
+        .None => (false, false)
+    }
+    c.live_static = .Some(still)
+    c.cached_static = .Some(still)
+    c.live_places = places
+    let decision = c.follow(moving, wind_hash, non_wind_hash)
+    if patched {
+        let reasons: Vec<RefreshReason> = [if moved { RefreshReason.CameraMoved } else if changed { RefreshReason.StaticCastersChanged } else { RefreshReason.CadencePolicy }]
+        if decision.action != .Skip { for r in decision.reasons { reasons.push(r) } }
+        return CascadeDecision { action: .PatchStaticAndCompose, reasons }
+    }
+    decision
+}
+
+/// Decide what to do with the cascade and name every reason for it. If it is drawn although nothing
+/// that is known changed, the reason is `Unknown`.
+pub fn CascadeCache.decide_explained(mut c: CascadeCache, asked: RefreshInput) -> CascadeDecision {
+    let input = asked
+    c.since = if c.since == std.u32.MAX { c.since } else { c.since + 1u32 }
+    c.static_since = if c.static_since == std.u32.MAX { c.static_since } else { c.static_since + 1u32 }
+    if !input.force_full && c.live_static is .Some(live) {
+        if c.live_dynamic is .Some(moving) {
+            let refined = input.static_key
+            refined.hash = live.hash
+            if refined == live && c.live_places == input.places && c.static_since < CASCADE_DETAIL_TURNS {
+                input.static_key = live
+            }
+            if input.static_key == live
+                && moving.hash != input.dynamic_key.hash
+                && moving.count == input.dynamic_key.count
+                && c.live_non_wind_hash == input.non_wind_hash
+                && c.since < input.sway_turns
+            {
+                return CascadeDecision { action: .Skip, reasons: [RefreshReason.CadenceHold] }
+            }
+        }
+    }
+    let was = c.clone()
+    let action = c.decide(input.static_key, input.dynamic_key, input.force_full, input.allow_static_cache, input.held)
+    c.live_center_bits = .Some(input.center_bits)
+    c.live_width_bits = .Some(input.width_bits)
+    c.live_wind_hash = input.wind_hash
+    c.live_non_wind_hash = input.non_wind_hash
+    if action != .Skip { c.since = 0u32 }
+    if action.draws_static() {
+        c.static_since = 0u32
+        c.live_places = input.places
+        c.others = input.others
+    }
+    c.invalidated_by_scene = false
+    if action == .Skip { return CascadeDecision { action, reasons: [RefreshReason.Unchanged] } }
+
+    let reasons: Vec<RefreshReason> = []
+    match was.live_static {
+        .None => {
+            reasons.push(if was.invalidated_by_scene { RefreshReason.SceneOrPageChanged } else { RefreshReason.ColdStart })
+            if input.offline { reasons.push(.OfflineFull) } else if input.cut_or_reset { reasons.push(.CutOrReset) }
+        }
+        .Some(ps) => {
+            let sun_changed = ps.sun_bits != input.static_key.sun_bits
+            let clip_changed = ps.clip_bits != input.static_key.clip_bits
+            if sun_changed { reasons.push(.SunMoved) }
+            if clip_changed && (!sun_changed || was.live_center_bits != .Some(input.center_bits) || was.live_width_bits != .Some(input.width_bits)) {
+                reasons.push(.CameraMoved)
+            }
+            if ps.scene_gen != input.static_key.scene_gen { reasons.push(.SceneOrPageChanged) }
+            if ps.hash != input.static_key.hash || ps.count != input.static_key.count { reasons.push(.StaticCastersChanged) }
+            if was.live_dynamic != .Some(input.dynamic_key) {
+                let wind_changed = was.live_wind_hash != input.wind_hash
+                if wind_changed { reasons.push(.WindInvalidated) }
+                if was.live_non_wind_hash != input.non_wind_hash || !wind_changed { reasons.push(.DynamicCastersChanged) }
+            }
+            if reasons.is_empty() {
+                reasons.push(if input.offline { RefreshReason.OfflineFull }
+                    else if input.cut_or_reset { RefreshReason.CutOrReset }
+                    else if input.cadence_due { RefreshReason.CadencePolicy }
+                    else { RefreshReason.Unknown })
+            }
+        }
+    }
+    CascadeDecision { action, reasons }
+}
+
+/// Computes the 5-cascade sun clip set (`sun_near`, `sun_far`, `sun_wide[0..3]`) plus
+/// texel pitch, depth span, and PCSS soft penumbra parameters (`soft`).
+@derive(Copy)
+pub struct SunCascadeSet {
+    pub sun_near: pe_math.Mat4
+    pub sun_far: pe_math.Mat4
+    pub sun_wide: [pe_math.Mat4; 3]
+    pub cascade_pitch: simd<f32, 4>
+    pub cascade_depth: simd<f32, 4>
+    pub soft: simd<f32, 4>
+    pub cascade_mid: simd<f32, 4>
+    pub frustums: [OrthoFrustum; 5]
+}
+
+@deterministic
+pub fn build_sun_cascade_set(
+    eye: pe_math.Vec3,
+    focus: pe_math.Vec3,
+    sun_dir: pe_math.Vec3,
+    near_width: f32,
+    side: u32,
+    distant_side: u32,
+    penumbra_per_m: f32,
+) -> SunCascadeSet {
+    let sun = sun_dir.normalize()
+    let m_near = cascade_matrix(focus, sun, near_width, side, NEAR_DEFAULT_REACH)
+    let m_far = cascade_matrix(focus, sun, FAR_DEFAULT_WIDTH, side, NEAR_DEFAULT_REACH)
+    let r0 = cascade_reach(DISTANT_WIDTHS[0u64])
+    let r1 = cascade_reach(DISTANT_WIDTHS[1u64])
+    let m_d0 = cascade_matrix(focus, sun, DISTANT_WIDTHS[0u64], distant_side, r0)
+    let m_d1 = cascade_matrix(focus, sun, DISTANT_WIDTHS[1u64], distant_side, r1)
+    let det_c = cascade_detail_center(eye, focus)
+    let m_det = cascade_matrix(det_c, sun, DETAIL_WIDTH, distant_side, NEAR_DEFAULT_REACH)
+
+    let sf = pe_math.f32_max(side.to_f32(), 1.0f32)
+    let df = pe_math.f32_max(distant_side.to_f32(), 1.0f32)
+    let pitch = f32x4(near_width / sf, FAR_DEFAULT_WIDTH / sf, DISTANT_WIDTHS[0u64] / df, DISTANT_WIDTHS[1u64] / df)
+    let depth = f32x4(2.0f32 * NEAR_DEFAULT_REACH + 11.0f32, 2.0f32 * NEAR_DEFAULT_REACH + 11.0f32, 2.0f32 * r0 + 11.0f32, 2.0f32 * r1 + 11.0f32)
+    let soft = f32x4(penumbra_per_m, 0.35f32, 0.85f32, DETAIL_WIDTH / df)
+    let mid = f32x4(0.5f32, 0.5f32, 0.5f32, 0.5f32)
+
+    SunCascadeSet {
+        sun_near: m_near
+        sun_far: m_far
+        sun_wide: [m_d0, m_d1, m_det]
+        cascade_pitch: pitch
+        cascade_depth: depth
+        soft
+        cascade_mid: mid
+        frustums: [
+            OrthoFrustum.from_clip(m_near),
+            OrthoFrustum.from_clip(m_far),
+            OrthoFrustum.from_clip(m_d0),
+            OrthoFrustum.from_clip(m_d1),
+            OrthoFrustum.from_clip(m_det),
+        ]
+    }
+}

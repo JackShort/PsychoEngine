@@ -1,0 +1,439 @@
+/// The triggers of input actions, tick by tick.
+namespace world
+
+// ============================================================================
+// 3. Deterministic Fixed-Tick Triggers (`TriggerEvent`, `InputTrigger`)
+// ============================================================================
+
+/// UE5 Enhanced Input trigger lifecycle events.
+@derive(Copy, Eq, Show)
+pub enum TriggerEvent {
+    None
+    Started
+    Ongoing
+    Triggered
+    Completed
+    Canceled
+}
+
+/// Strictly fixed-tick deterministic input trigger types (integer tick counts only, zero wall-clock floats).
+@derive(Eq, Show)
+pub enum InputTrigger {
+    /// Fires `Triggered` on the rising edge (unactuated -> actuated).
+    Pressed
+    /// Emits `Started` -> `Ongoing` while held, and fires `Triggered` on falling edge (release).
+    Released
+    /// Fires `Triggered` every tick while actuated, and `Completed` on release.
+    Down
+    /// `Started` -> `Ongoing` (progress `0..1`) -> `Triggered` at `hold_ticks`; `Canceled` if released early.
+    Hold { hold_ticks: u32, one_shot: bool }
+    /// `Started` -> `Ongoing` while held; fires `Triggered` on release iff held `>= hold_ticks`, else `Canceled`.
+    HoldAndRelease { hold_ticks: u32 }
+    /// `Started` -> `Ongoing` while held `<= max_ticks`; fires `Triggered` on release iff held `<= max_ticks`, `Canceled` if held longer.
+    Tap { max_ticks: u32 }
+    /// Fires `Triggered` on completion of a second valid tap (`<= max_tap_ticks`) separated by at most `max_gap_ticks`; deterministic timeout `Canceled`.
+    DoubleTap { max_tap_ticks: u32, max_gap_ticks: u32 }
+    /// Auto-repeats `Triggered` every `interval_ticks` while held (optional `trigger_on_start`, optional `max_pulses` where 0 = unlimited).
+    Pulse { interval_ticks: u32, trigger_on_start: bool, max_pulses: u32 }
+    /// Chord gate: ONLY triggers while `required_action` is actively triggered/held.
+    Chord { required_action: str }
+}
+
+pub fn InputTrigger.clone_trigger(t: InputTrigger) -> InputTrigger {
+    match t {
+        .Pressed => .Pressed
+        .Released => .Released
+        .Down => .Down
+        .Hold { hold_ticks, one_shot } => .Hold { hold_ticks, one_shot }
+        .HoldAndRelease { hold_ticks } => .HoldAndRelease { hold_ticks }
+        .Tap { max_ticks } => .Tap { max_ticks }
+        .DoubleTap { max_tap_ticks, max_gap_ticks } => .DoubleTap { max_tap_ticks, max_gap_ticks }
+        .Pulse { interval_ticks, trigger_on_start, max_pulses } => .Pulse { interval_ticks, trigger_on_start, max_pulses }
+        .Chord { required_action } => .Chord { required_action: required_action.clone() }
+    }
+}
+
+/// Compact fixed-tick trigger state (`<= 28 B`, `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct TriggerRuntime {
+    pub was_actuated: bool
+    pub active: bool
+    pub fired_once: bool
+    /// DoubleTap stage: 0 = Idle, 1 = FirstDown, 2 = WaitingGap, 3 = SecondDown.
+    pub tap_stage: u8
+    pub held_ticks: u32
+    pub elapsed_ticks: u32
+    pub gap_ticks: u32
+    pub pulse_count: u32
+    pub last_event: TriggerEvent
+}
+
+@deterministic
+pub fn TriggerRuntime.new() -> TriggerRuntime {
+    TriggerRuntime {
+        was_actuated: false
+        active: false
+        fired_once: false
+        tap_stage: 0u8
+        held_ticks: 0u32
+        elapsed_ticks: 0u32
+        gap_ticks: 0u32
+        pulse_count: 0u32
+        last_event: .None
+    }
+}
+
+@deterministic
+fn TriggerRuntime.is_mid_sequence(rt: TriggerRuntime) -> bool {
+    rt.active || rt.tap_stage != 0u8 || rt.last_event == .Started || rt.last_event == .Ongoing
+}
+
+/// Evaluates one fixed tick of a single explicit trigger (`Pressed`..`Pulse`).
+/// Returns `(next_runtime, event, progress_0_to_1)`.
+@deterministic
+priv fn step_single_trigger(
+    trigger: InputTrigger,
+    rt: TriggerRuntime,
+    actuated: bool,
+) -> (TriggerRuntime, TriggerEvent, f32) {
+    let next = rt
+    let event: TriggerEvent = .None
+    let progress = 0.0f32
+
+    match trigger {
+        .Pressed => {
+            if actuated {
+                next.held_ticks = if rt.was_actuated { rt.held_ticks + 1u32 } else { 1u32 }
+                if !rt.was_actuated {
+                    event = .Triggered
+                    progress = 1.0f32
+                }
+                next.active = false
+            } else {
+                next.held_ticks = 0u32
+                next.active = false
+            }
+        }
+        .Released => {
+            if actuated {
+                if !rt.was_actuated {
+                    next.held_ticks = 1u32
+                    next.active = true
+                    event = .Started
+                } else {
+                    next.held_ticks = rt.held_ticks + 1u32
+                    next.active = true
+                    event = .Ongoing
+                }
+            } else {
+                if rt.was_actuated && rt.active {
+                    event = .Triggered
+                    progress = 1.0f32
+                }
+                next.held_ticks = 0u32
+                next.active = false
+            }
+        }
+        .Down => {
+            if actuated {
+                next.held_ticks = if rt.was_actuated { rt.held_ticks + 1u32 } else { 1u32 }
+                next.active = true
+                event = .Triggered
+                progress = 1.0f32
+            } else {
+                if rt.was_actuated && rt.active {
+                    event = .Completed
+                }
+                next.held_ticks = 0u32
+                next.active = false
+            }
+        }
+        .Hold { hold_ticks, one_shot } => {
+            let target = if hold_ticks == 0u32 { 1u32 } else { hold_ticks }
+            if actuated {
+                let held = if rt.was_actuated { rt.held_ticks + 1u32 } else { 1u32 }
+                next.held_ticks = held
+                if one_shot && rt.fired_once {
+                    next.active = false
+                    progress = 1.0f32
+                    event = if rt.last_event == .Triggered { .Completed } else { .None }
+                } else if held >= target {
+                    next.fired_once = true
+                    next.active = !one_shot
+                    progress = 1.0f32
+                    event = .Triggered
+                } else {
+                    next.active = true
+                    progress = clean_f32(held.to_f32() / target.to_f32())
+                    event = if !rt.was_actuated { .Started } else { .Ongoing }
+                }
+            } else {
+                if rt.was_actuated {
+                    if rt.fired_once {
+                        event = if rt.last_event == .Triggered { .Completed } else { .None }
+                    } else if rt.active {
+                        event = .Canceled
+                    }
+                }
+                next.held_ticks = 0u32
+                next.active = false
+                next.fired_once = false
+                progress = 0.0f32
+            }
+        }
+        .HoldAndRelease { hold_ticks } => {
+            let target = if hold_ticks == 0u32 { 1u32 } else { hold_ticks }
+            if actuated {
+                let held = if rt.was_actuated { rt.held_ticks + 1u32 } else { 1u32 }
+                next.held_ticks = held
+                next.active = true
+                if held >= target {
+                    next.fired_once = true
+                    progress = 1.0f32
+                } else {
+                    progress = clean_f32(held.to_f32() / target.to_f32())
+                }
+                event = if !rt.was_actuated { .Started } else { .Ongoing }
+            } else {
+                if rt.was_actuated && rt.active {
+                    if rt.held_ticks >= target {
+                        event = .Triggered
+                        progress = 1.0f32
+                    } else {
+                        event = .Canceled
+                        progress = 0.0f32
+                    }
+                }
+                next.held_ticks = 0u32
+                next.active = false
+                next.fired_once = false
+            }
+        }
+        .Tap { max_ticks } => {
+            let limit = if max_ticks == 0u32 { 1u32 } else { max_ticks }
+            if actuated {
+                if !rt.was_actuated {
+                    next.held_ticks = 1u32
+                    next.active = true
+                    next.fired_once = false
+                    progress = clean_f32(1.0f32 / limit.to_f32())
+                    event = .Started
+                } else if rt.fired_once {
+                    // Already canceled due to holding past `max_ticks`; wait for release.
+                    next.held_ticks = rt.held_ticks + 1u32
+                    next.active = false
+                    event = .None
+                } else {
+                    let held = rt.held_ticks + 1u32
+                    next.held_ticks = held
+                    if held > limit {
+                        next.active = false
+                        next.fired_once = true
+                        progress = 0.0f32
+                        event = .Canceled
+                    } else {
+                        next.active = true
+                        progress = clean_f32(held.to_f32() / limit.to_f32())
+                        event = .Ongoing
+                    }
+                }
+            } else {
+                if rt.was_actuated && rt.active && !rt.fired_once && rt.held_ticks <= limit {
+                    event = .Triggered
+                    progress = 1.0f32
+                }
+                next.held_ticks = 0u32
+                next.active = false
+                next.fired_once = false
+            }
+        }
+        .DoubleTap { max_tap_ticks, max_gap_ticks } => {
+            let tap_lim = if max_tap_ticks == 0u32 { 1u32 } else { max_tap_ticks }
+            let gap_lim = if max_gap_ticks == 0u32 { 1u32 } else { max_gap_ticks }
+            if rt.tap_stage == 0u8 {
+                if actuated {
+                    if rt.fired_once {
+                        // Still held after an earlier over-hold cancel; wait for release.
+                        next.held_ticks = rt.held_ticks + 1u32
+                        event = .None
+                    } else {
+                        next.tap_stage = 1u8
+                        next.held_ticks = 1u32
+                        next.gap_ticks = 0u32
+                        next.active = true
+                        progress = 0.25f32
+                        event = .Started
+                    }
+                } else {
+                    next.fired_once = false
+                    next.held_ticks = 0u32
+                    next.gap_ticks = 0u32
+                    next.active = false
+                    event = .None
+                }
+            } else if rt.tap_stage == 1u8 {
+                if actuated {
+                    let held = rt.held_ticks + 1u32
+                    next.held_ticks = held
+                    if held > tap_lim {
+                        next.tap_stage = 0u8
+                        next.active = false
+                        next.fired_once = true
+                        progress = 0.0f32
+                        event = .Canceled
+                    } else {
+                        progress = 0.25f32
+                        event = .Ongoing
+                    }
+                } else {
+                    // First tap released within `tap_lim`; enter deterministic gap window.
+                    next.tap_stage = 2u8
+                    next.held_ticks = 0u32
+                    next.gap_ticks = 1u32
+                    next.active = true
+                    progress = 0.5f32
+                    event = .Ongoing
+                }
+            } else if rt.tap_stage == 2u8 {
+                if actuated {
+                    // Second press arrived within `gap_lim`.
+                    next.tap_stage = 3u8
+                    next.held_ticks = 1u32
+                    next.gap_ticks = 0u32
+                    next.active = true
+                    progress = 0.75f32
+                    event = .Ongoing
+                } else {
+                    let gap = rt.gap_ticks + 1u32
+                    if gap > gap_lim {
+                        next.tap_stage = 0u8
+                        next.gap_ticks = 0u32
+                        next.active = false
+                        progress = 0.0f32
+                        event = .Canceled
+                    } else {
+                        next.gap_ticks = gap
+                        next.active = true
+                        progress = 0.5f32
+                        event = .Ongoing
+                    }
+                }
+            } else {
+                // Stage 3: SecondDown
+                if actuated {
+                    let held = rt.held_ticks + 1u32
+                    next.held_ticks = held
+                    if held > tap_lim {
+                        next.tap_stage = 0u8
+                        next.active = false
+                        next.fired_once = true
+                        progress = 0.0f32
+                        event = .Canceled
+                    } else {
+                        progress = 0.75f32
+                        event = .Ongoing
+                    }
+                } else {
+                    // Second valid tap completed!
+                    next.tap_stage = 0u8
+                    next.held_ticks = 0u32
+                    next.gap_ticks = 0u32
+                    next.active = false
+                    next.fired_once = false
+                    progress = 1.0f32
+                    event = .Triggered
+                }
+            }
+        }
+        .Pulse { interval_ticks, trigger_on_start, max_pulses } => {
+            let interval = if interval_ticks == 0u32 { 1u32 } else { interval_ticks }
+            if actuated {
+                let held = if rt.was_actuated { rt.held_ticks + 1u32 } else { 1u32 }
+                next.held_ticks = held
+                let limit_hit = max_pulses > 0u32 && rt.pulse_count >= max_pulses
+                if limit_hit {
+                    next.active = false
+                    progress = 1.0f32
+                    event = if rt.last_event == .Triggered { .Completed } else { .None }
+                } else if !rt.was_actuated {
+                    next.active = true
+                    if trigger_on_start {
+                        next.pulse_count = 1u32
+                        next.elapsed_ticks = 0u32
+                        progress = 1.0f32
+                        event = .Triggered
+                    } else {
+                        next.pulse_count = 0u32
+                        next.elapsed_ticks = 1u32
+                        if next.elapsed_ticks >= interval {
+                            next.pulse_count = 1u32
+                            next.elapsed_ticks = 0u32
+                            progress = 1.0f32
+                            event = .Triggered
+                        } else {
+                            progress = clean_f32(next.elapsed_ticks.to_f32() / interval.to_f32())
+                            event = .Started
+                        }
+                    }
+                } else {
+                    let el = rt.elapsed_ticks + 1u32
+                    if el >= interval {
+                        next.pulse_count = rt.pulse_count + 1u32
+                        next.elapsed_ticks = 0u32
+                        next.active = true
+                        progress = 1.0f32
+                        event = .Triggered
+                    } else {
+                        next.elapsed_ticks = el
+                        next.active = true
+                        progress = clean_f32(el.to_f32() / interval.to_f32())
+                        event = .Ongoing
+                    }
+                }
+            } else {
+                if rt.was_actuated {
+                    if rt.pulse_count > 0u32 {
+                        event = if rt.active || rt.last_event == .Triggered { .Completed } else { .None }
+                    } else if rt.active {
+                        event = .Canceled
+                    }
+                }
+                next.held_ticks = 0u32
+                next.elapsed_ticks = 0u32
+                next.pulse_count = 0u32
+                next.active = false
+                next.fired_once = false
+                progress = 0.0f32
+            }
+        }
+        .Chord { .. } => {
+            // Chord gating is handled at the action/mapping level; as a standalone trigger it behaves as Down.
+            if actuated {
+                next.held_ticks = if rt.was_actuated { rt.held_ticks + 1u32 } else { 1u32 }
+                next.active = true
+                event = .Triggered
+                progress = 1.0f32
+            } else {
+                if rt.was_actuated && rt.active { event = .Completed }
+                next.held_ticks = 0u32
+                next.active = false
+            }
+        }
+    }
+
+    next.was_actuated = actuated
+    next.last_event = event
+    (next, event, progress)
+}
+
+@deterministic
+priv fn trigger_event_rank(e: TriggerEvent) -> u8 {
+    match e {
+        .None => 0u8
+        .Canceled => 1u8
+        .Completed => 2u8
+        .Started => 3u8
+        .Ongoing => 4u8
+        .Triggered => 5u8
+    }
+}

@@ -1,0 +1,327 @@
+/// Compares two models and plans or applies a replacement.
+namespace pe_importers
+
+// ============================================================================
+// 6. `models.compatibility` & `models.replace`: Full Rust `replace.rs` Parity
+// ============================================================================
+
+priv fn mo_j_f32(x: f32) -> std.json.Value {
+    let clean = if std.f32.is_finite(x) { if x == 0.0f32 { 0.0f32 } else { x } } else { 0.0f32 }
+    std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(clean) } }
+}
+
+priv fn mo_json_f32_arr3(v: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(mo_j_f32(v[0u64]))
+    items.push(mo_j_f32(v[1u64]))
+    items.push(mo_j_f32(v[2u64]))
+    j_list(move items)
+}
+
+priv fn mo_json_str_list(items_in: [str]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(items_in.len())
+    for i in 0u64..items_in.len() { items.push(j_str(items_in[i])) }
+    j_list(move items)
+}
+
+priv fn mo_obj_remove_key(v: std.json.Value, drop_key: str) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] != drop_key {
+                o.push(keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+    o.finish()
+}
+
+/// Validates replacement `mode` and evaluates Rust `replace.rs::Review` checks
+/// (rig/morph/clip compatibility, piece count, rest-pose bind bounds, collider fit).
+pub fn plan_model_compat_review(
+    target_id: str,
+    target: art.ModelFile,
+    donor_id: str,
+    donor: art.ModelFile,
+    mode: str,
+    colliders: [str],
+    keep_collider: bool,
+) -> (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) fails { pe_plugin.PluginError } {
+    if mode != "all" && mode != "mesh" && mode != "materials" && mode != "textures" && mode != "animations" {
+        fail pe_plugin.refused("invalid_request", "choose all, mesh, materials, textures or animations", "{}")
+    }
+    let issues = Vec.new<std.json.Value>()
+    let warnings = Vec.new<std.json.Value>()
+    let models_arr = Vec.new<std.json.Value>()
+    let paint = mode == "materials" || mode == "textures"
+    let add_issue = |code: str, msg: str| {
+        let io = std.json.object()
+        io.push("id", j_str(target_id))
+        io.push("code", j_str(code))
+        io.push("message", j_str(msg))
+        issues.push(io.finish())
+    }
+
+    if !paint {
+        // 1. Morph targets compatibility
+        for i in 0u64..target.model.rig.morphs.len() {
+            let tr = target.model.rig.morphs[i]
+            let nname = if tr.node < target.model.rig.nodes.len() { target.model.rig.nodes[tr.node].name } else { "#${tr.node}" }
+            match donor.model.rig.node(nname) {
+                .None => add_issue("incompatible_rig", "replacement ${donor_id} is missing morphed node ${nname}")
+                .Some(dn) => {
+                    match mo_find_morph_row(donor.model.rig, dn) {
+                        .None => add_issue("incompatible_rig", "replacement ${donor_id} has no morph targets on node ${nname} (expected ${tr.targets.len()})")
+                        .Some(dri) => {
+                            let dr = donor.model.rig.morphs[dri]
+                            for ti in 0u64..tr.targets.len() {
+                                let tname = tr.targets[ti].name
+                                if mo_resolve_target(dr, tname) is .None {
+                                    add_issue("incompatible_rig", "replacement ${donor_id} is missing morph target ${tname} on node ${nname}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Skeletal skins / joints when target is skinned
+        for si in 0u64..target.model.rig.skins.len() {
+            let sk = target.model.rig.skins[si]
+            for ji in 0u64..sk.joints.len() {
+                let jn = target.model.rig.nodes[sk.joints[ji]].name
+                if donor.model.rig.node(jn) is .None {
+                    add_issue("incompatible_rig", "replacement ${donor_id} is missing required joint ${jn}")
+                }
+            }
+        }
+
+        // 3. Required clips when `mode != "mesh"` (matching Rust `review.rig(..., mode != "mesh")`)
+        if mode != "mesh" {
+            for ci in 0u64..target.model.rig.clips.len() {
+                let cname = target.model.rig.clips[ci].name
+                if donor.model.rig.clip(cname) is .None {
+                    add_issue("incompatible_clips", "replacement ${donor_id} is missing animation clip ${cname}")
+                }
+            }
+        }
+    }
+
+    // 4. Piece count parity for partial non-animation replacement
+    if mode != "all" && mode != "animations" && target.model.pieces.len() != donor.model.pieces.len() {
+        add_issue(
+            "piece_count",
+            "Partial model replacement matches pieces by index. Use equal piece counts, all mode or a single surface",
+        )
+    }
+
+    // 5. Rest-pose bounds & collider-fit review for `all` and `mesh` modes (Rust `replace.rs::Review::bounds`)
+    if mode == "all" || mode == "mesh" {
+        let old_ev = eval_model_pose(target, .None, 0.0f32, false, .None, "fine")?
+        let new_ev = eval_model_pose(donor, .None, 0.0f32, false, .None, "fine")?
+        let a = old_ev.bounds_min
+        let b = old_ev.bounds_max
+        let c = new_ev.bounds_min
+        let d = new_ev.bounds_max
+        let movement: [f32; 3] = [0.0f32; 3]
+        let tolerance: [f32; 3] = [0.0f32; 3]
+        let refit = false
+        for ax in 0u64..3u64 {
+            let sz = std.f32.abs(b[ax] - a[ax])
+            let m0 = std.f32.abs(a[ax] - c[ax])
+            let m1 = std.f32.abs(b[ax] - d[ax])
+            let mv = if m0 > m1 { m0 } else { m1 }
+            let t0 = sz * 0.02f32
+            let tol = if t0 > 0.001f32 { t0 } else { 0.001f32 }
+            movement[ax] = mv
+            tolerance[ax] = tol
+            if mv > tol { refit = true }
+        }
+        if refit && !colliders.is_empty() {
+            let cw = std.json.object()
+            cw.push("id", j_str(target_id))
+            cw.push("code", j_str("collider_fit"))
+            cw.push("colliders", mo_json_str_list(colliders))
+            cw.push("maxExtentChange", mo_json_f32_arr3(movement))
+            cw.push("message", j_str("Visual bind bounds changed. Review the existing collision shapes. Refit them in a separate build or set keepCollider to retain the current shapes."))
+            if keep_collider { warnings.push(cw.finish()) } else { issues.push(cw.finish()) }
+        }
+        let donor_morphs = mo_rig_morph_count(donor.model.rig)
+        let donor_joints = mo_rig_joint_count(donor.model.rig)
+        let donor_coarse = donor.stream.indices.len() / 3u64
+        let donor_fine = finest_triangles(donor)
+        let donor_tris = if donor_fine > donor_coarse { donor_fine } else { donor_coarse }
+        let donor_deltas = donor.stream.deltas.len() + donor.detail.deltas.len()
+
+        let mo = std.json.object()
+        mo.push("id", j_str(target_id))
+        mo.push("min", mo_json_f32_arr3(a))
+        mo.push("max", mo_json_f32_arr3(b))
+        mo.push("nextMin", mo_json_f32_arr3(c))
+        mo.push("nextMax", mo_json_f32_arr3(d))
+        mo.push("maxExtentChange", mo_json_f32_arr3(movement))
+        mo.push("fitTolerance", mo_json_f32_arr3(tolerance))
+        mo.push("colliders", mo_json_str_list(colliders))
+        mo.push("nodes", j_u64(donor.model.rig.nodes.len()))
+        mo.push("joints", j_u64(donor_joints))
+        mo.push("clips", j_u64(donor.model.rig.clips.len()))
+        mo.push("morphTargets", j_u64(donor_morphs))
+        mo.push("morphDeltas", j_u64(donor_deltas))
+        mo.push("pieces", j_u64(donor.model.pieces.len()))
+        mo.push("coarseTriangles", j_u64(donor_coarse))
+        mo.push("triangles", j_u64(donor_tris))
+        models_arr.push(mo.finish())
+    }
+
+    (move issues, move warnings, move models_arr)
+}
+
+/// Applies partial model replacement (`materials`, `textures`, `mesh`, `animations`)
+/// producing merged VMD1 bytes, digest, verified `art.ModelFile`, and updated settings JSON
+/// matching Rust `origin/main:plugins/importers/src/model/prep/replace.rs:322-436`.
+pub fn apply_model_partial_replace(
+    mode: str,
+    move target_mf: art.ModelFile,
+    target_settings: std.json.Value,
+    move donor_mf: art.ModelFile,
+    donor_settings: std.json.Value,
+    donor_id: str,
+) -> (Vec<u8>, str, art.ModelFile, std.json.Value) fails { pe_plugin.PluginError } {
+    let target_report = match target_settings.get_view("report") {
+        .Some(rv) if rv.is_object() => rv.to_owned()
+        _ => std.json.object().finish()
+    }
+    let donor_report = match donor_settings.get_view("report") {
+        .Some(rv) if rv.is_object() => rv.to_owned()
+        _ => std.json.object().finish()
+    }
+    let motion = match target_settings.get_view("motion") {
+        .Some(mv) => mv.to_owned()
+        .None => std.json.Value.Null
+    }
+    let out_mf = if mode == "animations" {
+        target_mf.model.rig.clips = move donor_mf.model.rig.clips
+        target_mf.stream.keys = move donor_mf.stream.keys
+        target_mf.stream.packed = move donor_mf.stream.packed
+        if donor_report.get_view("clips") is .Some(cv) {
+            target_report = imp_json_obj_set(target_report, "clips", cv.to_owned())
+        }
+        if donor_report.get_view("locomotion") is .Some(lv) {
+            target_report = imp_json_obj_set(target_report, "locomotion", lv.to_owned())
+        } else {
+            target_report = mo_obj_remove_key(target_report, "locomotion")
+        }
+        motion = match donor_settings.get_view("motion") {
+            .Some(mv) => mv.to_owned()
+            .None => std.json.Value.Null
+        }
+        move target_mf
+    } else if mode == "mesh" {
+        let np = donor_mf.model.pieces.len()
+        for pi in 0u64..np {
+            if pi < target_mf.model.pieces.len() {
+                donor_mf.model.pieces[pi].material = mo_clone_finish(target_mf.model.pieces[pi].material)
+            }
+        }
+        donor_mf.model.rig.clips = move target_mf.model.rig.clips
+        donor_mf.stream.keys = move target_mf.stream.keys
+        donor_mf.stream.packed = move target_mf.stream.packed
+        donor_mf.maps = move target_mf.maps
+        let copy_fields: [str; 9] = [
+            "inputTriangles", "triangles", "coarseTriangles", "vertices",
+            "min", "max", "size", "parts", "inputParts",
+        ]
+        for fi in 0u64..9u64 {
+            let fk = copy_fields[fi]
+            if donor_report.get_view(fk) is .Some(fv) {
+                target_report = imp_json_obj_set(target_report, fk, fv.to_owned())
+            }
+        }
+        if !donor_mf.model.rig.morphs.is_empty() {
+            let dcnt = donor_mf.stream.deltas.len() + donor_mf.detail.deltas.len()
+            target_report = imp_json_obj_set(target_report, "morphDeltas", j_u64(dcnt))
+            target_report = imp_json_obj_set(target_report, "morphBytes", j_u64(dcnt * 12u64))
+        }
+        move donor_mf
+    } else {
+        // "materials" | "textures"
+        let np = target_mf.model.pieces.len()
+        for pi in 0u64..np {
+            if pi < donor_mf.model.pieces.len() {
+                if mode == "materials" {
+                    target_mf.model.pieces[pi].material = mo_clone_finish(donor_mf.model.pieces[pi].material)
+                } else {
+                    let sm = donor_mf.model.pieces[pi].material
+                    target_mf.model.pieces[pi].material.texture = sm.texture
+                    target_mf.model.pieces[pi].material.emissive_map = sm.emissive_map
+                    target_mf.model.pieces[pi].material.relief_map = sm.relief_map
+                    target_mf.model.pieces[pi].material.height = sm.height
+                    target_mf.model.pieces[pi].material.layer_map = sm.layer_map
+                    target_mf.model.pieces[pi].material.layer_edge = sm.layer_edge
+                    target_mf.model.pieces[pi].material.stretched_map = sm.stretched_map
+                    target_mf.model.pieces[pi].material.compressed_map = sm.compressed_map
+                    target_mf.model.pieces[pi].material.emissive_average = sm.emissive_average
+                    target_mf.model.pieces[pi].material.average = sm.average
+                }
+            }
+        }
+        target_mf.maps = move donor_mf.maps
+        if donor_report.get_view("materials") is .Some(mv) {
+            target_report = imp_json_obj_set(target_report, "materials", mv.to_owned())
+        }
+        if mode == "materials" {
+            if donor_report.get_view("materialRefs") is .Some(mrv) {
+                target_report = imp_json_obj_set(target_report, "materialRefs", mrv.to_owned())
+            } else {
+                target_report = mo_obj_remove_key(target_report, "materialRefs")
+            }
+        }
+        move target_mf
+    }
+
+    let bytes = out_mf.write()
+    let verified = art.ModelFile.read(bytes.view_of()) catch {
+        e => fail pe_plugin.refused("invalid_data", "combined model failed validation: ${e}", "{}")
+    }
+    let digest = pe_codec.digest(bytes.view_of())
+    target_report = imp_json_obj_set(target_report, "textureLayers", j_u64(verified.maps.len()))
+    target_report = mo_obj_remove_key(target_report, "preparation")
+    target_report = mo_obj_remove_key(target_report, "motion")
+
+    let repl_obj = std.json.object()
+    repl_obj.push("source", j_str(donor_id))
+    repl_obj.push("mode", j_str(mode))
+    let meta = std.json.object()
+    meta.push("importer", j_u64(2u64))
+    meta.push("report", target_report)
+    meta.push("replacement", repl_obj.finish())
+    if motion.is_object() {
+        meta.push("motion", motion)
+    }
+    (move bytes, digest, move verified, meta.finish())
+}
+
+/// Compares `target` against `donor` (`replacement`) across rig joints, clips, and morph targets.
+pub fn check_model_compatibility(
+    revision: str,
+    target_id: str,
+    target: art.ModelFile,
+    donor_id: str,
+    donor: art.ModelFile,
+    mode: str,
+) -> str {
+    let eff_mode = if mode == "full" || mode.is_empty() { "all" } else { mode }
+    let empty_cols = Vec.new<str>()
+    let (issues, warnings, models_arr) = plan_model_compat_review(
+        target_id, target, donor_id, donor, eff_mode, empty_cols.view_of(), false,
+    ) catch { _ => (Vec.new<std.json.Value>(), Vec.new<std.json.Value>(), Vec.new<std.json.Value>()) }
+    let compatible = issues.is_empty()
+    let o = std.json.object()
+    o.push("revision", j_str(revision))
+    o.push("compatible", j_bool(compatible))
+    o.push("issues", j_list(move issues))
+    o.push("warnings", j_list(move warnings))
+    o.push("models", j_list(move models_arr))
+    encode_json_val(o.finish())
+}

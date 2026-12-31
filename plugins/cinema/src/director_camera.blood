@@ -1,0 +1,390 @@
+/// Fits and resolves the camera and lights of a moment, and describes them.
+namespace pe_cinema
+
+@deterministic
+priv fn Director.build_framing_problem(d: Director, shot: Shot, c: CameraSample, frame: f64, fit: FramingFit) -> (FramingProblem, CameraView) fails { CinemaError } {
+    let view = c.to_view()
+    let pts: [pe_math.DVec3; 16] = [
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+    ]
+    for i in 0u64..2u64 {
+        let key = fit.subjects[i]
+        let (shape, pose) = d.take.subject(key, c.raw, shot, frame)?
+        if dvec3_min_element(shape.half) <= 0.0 {
+            fail cin_err("binding ${key} has no bounds, specify size")
+        }
+        let wp = shape.points(pose)
+        for j in 0u64..8u64 {
+            pts[i * 8u64 + j] = view.local(wp[j])
+        }
+    }
+    let prob = FramingProblem {
+        points: pts
+        scale: view.scale
+        center: view.center
+        near: view.planes.near
+        far: view.planes.far
+        limit: fit.limits()
+        safe: fit.safe
+    }
+    (prob, view)
+}
+
+@deterministic
+priv fn Director.fit_camera(mut d: Director, shot: Shot, frame: f64, mut c: CameraSample, fit: FramingFit) fails { CinemaError } {
+    let (problem, v) = d.build_framing_problem(shot, c, frame, fit)?
+    let preferred = pe_math.DVec3.zero()
+    let sum: f64 = 1.0
+    for k in 1u32..=fit.damping_frames {
+        let t: f64 = if shot.stabilization is .Some(_) {
+            d.stabilize_neighbor(shot, c.tick, frame, -k.to_f64())
+        } else {
+            let cand = frame - k.to_f64()
+            if cand < shot.range[0u64].to_f64() || !d.same_level(shot, c.tick, cand) { break }
+            cand
+        }
+        let base = d.authored(shot, t)?
+        let (p2, _) = d.build_framing_problem(shot, base, t, fit)?
+        let prior = p2.adjust(fit, base.focal, pe_math.DVec3.zero())
+        let weight = 1.0 - k.to_f64() / (fit.damping_frames + 1u32).to_f64()
+        preferred = preferred.add(prior.delta.scale(weight))
+        sum = sum + weight
+    }
+    let initial = problem.adjust(fit, c.focal, pe_math.DVec3.zero())
+    let result = if sum > 1.0 {
+        problem.adjust(fit, c.focal, preferred.add(initial.delta).scale(1.0 / sum))
+    } else {
+        initial
+    }
+    let a = result.delta
+    let change = v.right.scale(a.x).sub(v.up.scale(a.y)).sub(v.forward.scale(a.z))
+    let lens_allowed = match fit.lens_mm {
+        .Some(mm) => result.focal >= mm[0u64] && result.focal <= mm[1u64]
+        .None => true
+    }
+    let fobj = JObj.new()
+    let fsubs: [str; 2] = [fit.subjects[0u64].clone(), fit.subjects[1u64].clone()]
+    fobj.put("subjects", jstr_list(fsubs))
+    fobj.put("safe", jvec4_f64(fit.safe))
+    fobj.put("feasible", jbool(result.feasible && lens_allowed))
+    fobj.put("permittedMeters", jvec3_f64(problem.limit.to_array()))
+    fobj.put("offsetMeters", jvec3_f64([a.x, -a.y, a.z]))
+    fobj.put("worldDeltaMeters", jvec3_f64(change.to_array()))
+    fobj.put("authoredFocalMm", jf64(c.focal))
+    fobj.put("focalMm", jf64(result.focal))
+    fobj.put("lensAllowed", jbool(lens_allowed))
+    fobj.put("locks", jstr_list(fit.locks.view_of()))
+    fobj.put("dampingFrames", ju32(fit.damping_frames))
+    fobj.put("orientation", jstr("parallel"))
+    c.framing_json = jencode_canonical(fobj.build())
+    c.eye = c.eye.add(change)
+    c.target = c.target.add(change)
+    let new_fov = 2.0 * f64_to_degrees(std.f64.atan(std.f64.tan(f64_to_radians(c.fov) * 0.5) * c.focal / result.focal))
+    if !std.f64.is_finite(new_fov) || new_fov < 4.9999 || new_fov > 155.0001 {
+        fail cin_err("fit lens exceeds projection range")
+    }
+    c.fov = new_fov
+    c.focal = result.focal
+}
+
+@deterministic
+priv fn Director.fit_camera_ro(d: Director, cache: StabilizeCache, shot: Shot, frame: f64, mut c: CameraSample, fit: FramingFit) fails { CinemaError } {
+    let (problem, v) = d.build_framing_problem(shot, c, frame, fit)?
+    let preferred = pe_math.DVec3.zero()
+    let sum: f64 = 1.0
+    for k in 1u32..=fit.damping_frames {
+        let t: f64 = if shot.stabilization is .Some(_) {
+            d.stabilize_neighbor(shot, c.tick, frame, -k.to_f64())
+        } else {
+            let cand = frame - k.to_f64()
+            if cand < shot.range[0u64].to_f64() || !d.same_level(shot, c.tick, cand) { break }
+            cand
+        }
+        let base = d.authored_ro(cache, shot, t)?
+        let (p2, _) = d.build_framing_problem(shot, base, t, fit)?
+        let prior = p2.adjust(fit, base.focal, pe_math.DVec3.zero())
+        let weight = 1.0 - k.to_f64() / (fit.damping_frames + 1u32).to_f64()
+        preferred = preferred.add(prior.delta.scale(weight))
+        sum = sum + weight
+    }
+    let initial = problem.adjust(fit, c.focal, pe_math.DVec3.zero())
+    let result = if sum > 1.0 {
+        problem.adjust(fit, c.focal, preferred.add(initial.delta).scale(1.0 / sum))
+    } else {
+        initial
+    }
+    let a = result.delta
+    let change = v.right.scale(a.x).sub(v.up.scale(a.y)).sub(v.forward.scale(a.z))
+    let lens_allowed = match fit.lens_mm {
+        .Some(mm) => result.focal >= mm[0u64] && result.focal <= mm[1u64]
+        .None => true
+    }
+    let fobj = JObj.new()
+    let fsubs: [str; 2] = [fit.subjects[0u64].clone(), fit.subjects[1u64].clone()]
+    fobj.put("subjects", jstr_list(fsubs))
+    fobj.put("safe", jvec4_f64(fit.safe))
+    fobj.put("feasible", jbool(result.feasible && lens_allowed))
+    fobj.put("permittedMeters", jvec3_f64(problem.limit.to_array()))
+    fobj.put("offsetMeters", jvec3_f64([a.x, -a.y, a.z]))
+    fobj.put("worldDeltaMeters", jvec3_f64(change.to_array()))
+    fobj.put("authoredFocalMm", jf64(c.focal))
+    fobj.put("focalMm", jf64(result.focal))
+    fobj.put("lensAllowed", jbool(lens_allowed))
+    fobj.put("locks", jstr_list(fit.locks.view_of()))
+    fobj.put("dampingFrames", ju32(fit.damping_frames))
+    fobj.put("orientation", jstr("parallel"))
+    c.framing_json = jencode_canonical(fobj.build())
+    c.eye = c.eye.add(change)
+    c.target = c.target.add(change)
+    let new_fov = 2.0 * f64_to_degrees(std.f64.atan(std.f64.tan(f64_to_radians(c.fov) * 0.5) * c.focal / result.focal))
+    if !std.f64.is_finite(new_fov) || new_fov < 4.9999 || new_fov > 155.0001 {
+        fail cin_err("fit lens exceeds projection range")
+    }
+    c.fov = new_fov
+    c.focal = result.focal
+}
+
+@deterministic
+priv fn Director.sample_lights(d: Director, shot: Shot, frame: f64, mut c: CameraSample) fails { CinemaError } {
+    for i in 0u64..shot.lights.len() {
+        if shot.lights.key_at(i) is .Some(lid) && shot.lights.val_at_view(i) is .Some(lamp) {
+            if lamp.source is .Some(src) {
+                let dimmer = bounded_f64("dimmer", match lamp.tracks.get_view("dimmer") { .Some(t) => t.value(frame).x, .None => 1.0 }, 0.0, 1.0)?
+                c.film_lights.push(LightCue.Dim { id: lid.to_owned(), source: src.clone(), dimmer })
+                continue
+            }
+            let offset = match lamp.tracks.get_view("position") { .Some(t) => t.value(frame).truncate(), .None => pe_math.DVec3.zero() }
+            let position = if lamp.follow is .Some(fid) {
+                let anc = d.take.anchor(fid, c.raw, shot, frame)?
+                anc.at.add(if lamp.local { anc.q.mul_vec3(offset) } else { offset })
+            } else if lamp.camera_relative {
+                let forward = c.target.sub(c.eye).normalize()
+                let (right, up) = c.axes()
+                c.eye.add(right.scale(offset.x)).add(up.scale(offset.y)).add(forward.scale(offset.z))
+            } else {
+                offset.add(d.moved(shot, c.tick))
+            }
+            if !position.is_finite() { fail cin_err("invalid position") }
+            let base_col = hex_color_to_linear_rgb(match lamp.color { .Some(s) => s.clone(), .None => "#ffffff" }).as_dvec3()
+            let rgb = match lamp.tracks.get_view("linearRgb") { .Some(t) => t.value(frame).truncate(), .None => base_col }
+            if !rgb.is_finite() || dvec3_min_element(rgb) < 0.0 || dvec3_max_element(rgb) > 1.0 {
+                fail cin_err("linearRgb must be in 0–1")
+            }
+            let spot: Option<SpotCone> = if lamp.is_spot() {
+                let target = match lamp.tracks.get_view("target") { .Some(t) => t.value(frame).truncate(), .None => pe_math.DVec3.zero() }
+                if lamp.look_at is .Some(la) {
+                    target = target.add(d.take.anchor(la, c.raw, shot, frame)?.at)
+                } else {
+                    target = target.add(d.moved(shot, c.tick))
+                }
+                if !target.is_finite() || dvec3_distance(target, position) < 0.001 {
+                    fail cin_err("a spotlight target must be finite and at least 1 mm from its origin")
+                }
+                let inner = bounded_f64("inner", match lamp.tracks.get_view("inner") { .Some(t) => t.value(frame).x, .None => 15.0 }, 0.0, 88.9)?
+                let outer = bounded_f64("outer", match lamp.tracks.get_view("outer") { .Some(t) => t.value(frame).x, .None => 30.0 }, 0.1, 89.0)?
+                let sp = SpotCone {
+                    direction: target.sub(position).normalize().as_vec3().to_array()
+                    inner: inner.to_f32()
+                    outer: outer.to_f32()
+                }
+                if !sp.valid() { fail cin_err("spot requires 0 <= inner < outer <= 89 degrees and at least 0.1 degree of falloff") }
+                .Some(sp)
+            } else { .None }
+            let lumens = bounded_f64("lumens", match lamp.tracks.get_view("lumens") { .Some(t) => t.value(frame).x, .None => 0.0 }, 0.0, F64_MAX_VAL)?
+            let radius = bounded_f64("radius", match lamp.tracks.get_view("radius") { .Some(t) => t.value(frame).x, .None => 8.0 }, 0.001, F64_MAX_VAL)?
+            let scattering = bounded_f64("scattering", match lamp.tracks.get_view("scattering") { .Some(t) => t.value(frame).x, .None => 0.0 }, 0.0, F64_MAX_VAL)?
+            c.film_lights.push(LightCue.Add {
+                id: lid.to_owned()
+                position: position.to_array()
+                camera_relative: false
+                linear_rgb: rgb.to_array()
+                lumens
+                radius
+                scattering
+                spot
+                target: .None
+            })
+        }
+    }
+}
+
+@deterministic
+priv fn Director.resolve_authored(mut d: Director, shot: Shot, frame: f64, move cam_in: CameraSample) -> CameraSample fails { CinemaError } {
+    let camera = move cam_in
+    let old_distance = if camera.focus > 0.0 { camera.focus } else { dvec3_distance(camera.eye, camera.target) }
+    if shot.framing is .Some(fit) {
+        d.fit_camera(shot, frame, mut camera, fit)?
+    }
+    let dir = camera.target.sub(camera.eye).normalize()
+    let min_focus = camera.planes.minimum_focus()
+    let has_rig_puller = match shot.rig {
+        .Some(rg) => match rg.focus_puller {
+            .Some(fp) => fp.enabled
+            .None => false
+        }
+        .None => false
+    }
+    camera.focus = if has_rig_puller && !shot.tracks.contains("focusMeters") && shot.focus_from is .None {
+        bounded_f64("focusMeters", old_distance, min_focus, F64_MAX_VAL)?
+    } else if shot.focus_on is .Some(fid) {
+        let at = d.take.anchor(fid, camera.raw, shot, frame)?.at
+            .add(shot.vector("focusOffset", frame, pe_math.DVec3.zero()))
+        let focus = bounded_f64("tracked focus", at.sub(camera.eye).dot(dir), min_focus, F64_MAX_VAL)?
+        if shot.focus_from is .Some(from_id) {
+            let u = bounded_f64("focusMix", shot.number("focusMix", frame, 1.0), 0.0, 1.0)?
+            if u < 1.0 {
+                let start = d.take.anchor(from_id, camera.raw, shot, frame)?.at
+                let near = bounded_f64("rack start", start.sub(camera.eye).dot(dir), min_focus, F64_MAX_VAL)?
+                1.0 / ((1.0 - u) / near + u / focus)
+            } else {
+                focus
+            }
+        } else {
+            focus
+        }
+    } else {
+        bounded_f64("focusMeters", shot.number("focusMeters", frame, old_distance), min_focus, F64_MAX_VAL)?
+    }
+    d.sample_lights(shot, frame, mut camera)?
+    camera
+}
+
+@deterministic
+priv fn Director.resolve_authored_ro(d: Director, cache: StabilizeCache, shot: Shot, frame: f64, move cam_in: CameraSample) -> CameraSample fails { CinemaError } {
+    let camera = move cam_in
+    let old_distance = if camera.focus > 0.0 { camera.focus } else { dvec3_distance(camera.eye, camera.target) }
+    if shot.framing is .Some(fit) {
+        d.fit_camera_ro(cache, shot, frame, mut camera, fit)?
+    }
+    let dir = camera.target.sub(camera.eye).normalize()
+    let min_focus = camera.planes.minimum_focus()
+    let has_rig_puller = match shot.rig {
+        .Some(rg) => match rg.focus_puller {
+            .Some(fp) => fp.enabled
+            .None => false
+        }
+        .None => false
+    }
+    camera.focus = if has_rig_puller && !shot.tracks.contains("focusMeters") && shot.focus_from is .None {
+        bounded_f64("focusMeters", old_distance, min_focus, F64_MAX_VAL)?
+    } else if shot.focus_on is .Some(fid) {
+        let at = d.take.anchor(fid, camera.raw, shot, frame)?.at
+            .add(shot.vector("focusOffset", frame, pe_math.DVec3.zero()))
+        let focus = bounded_f64("tracked focus", at.sub(camera.eye).dot(dir), min_focus, F64_MAX_VAL)?
+        if shot.focus_from is .Some(from_id) {
+            let u = bounded_f64("focusMix", shot.number("focusMix", frame, 1.0), 0.0, 1.0)?
+            if u < 1.0 {
+                let start = d.take.anchor(from_id, camera.raw, shot, frame)?.at
+                let near = bounded_f64("rack start", start.sub(camera.eye).dot(dir), min_focus, F64_MAX_VAL)?
+                1.0 / ((1.0 - u) / near + u / focus)
+            } else {
+                focus
+            }
+        } else {
+            focus
+        }
+    } else {
+        bounded_f64("focusMeters", shot.number("focusMeters", frame, old_distance), min_focus, F64_MAX_VAL)?
+    }
+    d.sample_lights(shot, frame, mut camera)?
+    camera
+}
+
+/// Resolve the live simulation row at an exact (possibly fractional) sequence
+/// frame. Film rendering uses neighbouring rows and a shutter centre instead.
+@deterministic
+pub fn Director.realtime(mut d: Director, shot: Shot, frame: f64) -> CameraSample fails { CinemaError } {
+    let base = d.authored_at(shot, frame, 0.0, true)?
+    if shot.stabilization is .Some(ctl) {
+        let forward = base.target.sub(base.eye).normalize()
+        if (try ctl.seed(forward)) is .Ok(axis) {
+            // The presentation lens applies bank separately from its up vector.
+            base.steady = .Some(SteadyAxes.bank(ctl.mode, forward, axis, 0.0))
+        }
+    }
+    if shot.framing is .Some(fit) { d.fit_camera(shot, frame, mut base, fit)? }
+    base.focus = pe_math.f64_max(0.0, shot.number("focusMeters", frame, 0.0))
+    d.sample_lights(shot, frame, mut base)?
+    move base
+}
+
+@deterministic
+pub fn Director.camera(mut d: Director, shot: Shot, frame: f64) -> CameraSample fails { CinemaError } {
+    let base = d.authored(shot, frame)?
+    d.resolve_authored(shot, frame, move base)?
+}
+
+@deterministic
+fn Director.camera_ro(d: Director, cache: StabilizeCache, shot: Shot, frame: f64) -> CameraSample fails { CinemaError } {
+    let base = d.authored_ro(cache, shot, frame)?
+    d.resolve_authored_ro(cache, shot, frame, move base)?
+}
+
+@deterministic
+pub fn Director.shutter_camera(mut d: Director, shot: Shot, frame: u32, sample: f64) -> CameraSample fails { CinemaError } {
+    let center = frame.to_f64()
+    let tick = std.f64.ceil(shot.time(d.seq, center + 0.5)).to_u32()
+    d.camera(shot, d.within_level(shot, tick, center, sample))?
+}
+
+@deterministic
+pub fn Director.history_camera(mut d: Director, shot: Shot, frame: f64, tick: u32) -> CameraSample fails { CinemaError } {
+    let c = d.authored_at(shot, frame, tick.to_f64())?
+    if shot.stabilization is .Some(ctl) {
+        c.steady = .Some(d.stabilize_sample(shot, ctl, frame, c)?)
+    }
+    d.resolve_authored(shot, frame, move c)?
+}
+
+pub fn Director.check(mut d: Director) fails { CinemaError } {
+    for si in 0u64..d.seq.shots.len() {
+        let s = d.seq.shots[si]
+        for f in s.range[0u64]..s.range[1u64] {
+            let _ = d.camera(s, f.to_f64())?
+        }
+    }
+}
+
+pub fn Director.describe_view(d: Director, s: Shot, weight: f64, frame: u32, cam: CameraSample) -> std.json.Value {
+    let info = cam.info_json()
+    if s.tracks.get_view("speed") is .Some(rt) {
+        jset(mut info, "playbackRate", jf64(rt.value(frame.to_f64() + 0.5).x))
+        jset(mut info, "takeInterval", jvec2_f64([s.time(d.seq, frame.to_f64()), s.time(d.seq, frame.to_f64() + 1.0)]))
+    }
+    let vo = JObj.new()
+    vo.put("shot", jstr(s.id))
+    vo.put("weight", jf64(weight))
+    vo.put("camera", move info)
+    vo.put("follow", match s.follow { .Some(v) => jstr(v), .None => jnull() })
+    vo.put("lookAt", match s.look_at { .Some(v) => jstr(v), .None => jnull() })
+    vo.put("focusOn", match s.focus_on { .Some(v) => jstr(v), .None => jnull() })
+    vo.put("focusFrom", match s.focus_from { .Some(v) => jstr(v), .None => jnull() })
+    vo.put("focusMix", jf64(s.number("focusMix", frame.to_f64(), 1.0)))
+    vo.put("dampingFrames", ju32(s.damping_frames))
+    let is_cut = (s.range[0u64] == frame && s.dissolve == 0u32) || d.level_cut(s, cam.tick, frame)
+    vo.put("cut", jbool(is_cut))
+    let st_hash = if cam.tick.to_u64() < d.take.hashes.len() { d.take.hashes[cam.tick.to_u64()].clone() } else { "" }
+    vo.put("state", jstr(st_hash))
+    vo.build()
+}
+
+pub fn Director.describe(mut d: Director, frame: u32) -> std.json.Value fails { CinemaError } {
+    if frame >= d.seq.end() { fail cin_err("frame outside sequence") }
+    let vs = d.seq.views(frame)
+    let views = Vec.with_capacity<std.json.Value>(vs.len())
+    for i in 0u64..vs.len() {
+        let s = d.seq.shots[vs[i].shot_index]
+        let cam = d.camera(s, frame.to_f64())?
+        views.push(d.describe_view(s, vs[i].weight, frame, cam))
+    }
+    let out = JObj.new()
+    out.put("frame", ju32(frame))
+    out.put("views", jlist(move views))
+    out.put("fps", ju32_pair(d.seq.fps[0u64], d.seq.fps[1u64]))
+    out.put("samples", ju64_pair(d.seq.sample(frame), d.seq.sample(frame + 1u32)))
+    out.put("take", jstr(d.take.integrity))
+    out.build()
+}

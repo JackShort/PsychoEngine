@@ -1,0 +1,619 @@
+/// Finishes a step of only the bodies that are awake.
+namespace world
+
+@inline(never)
+priv fn finish_step_subset(
+    mut w: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    water_tick: Option<u32>,
+    is_partial: bool,
+    mover_results: [Movement],
+    wheel_plan: WheelPlan,
+    move stage: SubsetStage,
+) -> Result<bool, str> {
+    let SubsetStage {
+        n_entries, list, active_joints, end, rules, bodies, local_mover, links,
+        impulses_push, impulses_twist, peak_push, peak_twist, finds, ..
+    } = move stage
+    let n_links = links.len()
+    let TickFinds { patches, seen, next_manifolds } = move finds
+    let nb_all = bodies.len()
+    let gravity = rules.gravity
+    let h = rules.h
+    let ev_post = w.entries.view_of()
+
+    // 11. Quiet islands (sleeping)
+    let held_sleep = Vec.with_capacity<bool>(nb_all)
+    if !links.is_empty() {
+        let par = Vec.with_capacity<u64>(nb_all)
+        let anc = Vec.with_capacity<bool>(nb_all)
+        for i in 0u64..nb_all {
+            par.push(i)
+            anc.push(bodies[i].enabled && (bodies[i].has_support || !bodies[i].is_dynamic()))
+        }
+        for li in 0u64..n_links {
+            let lk = links[li]
+            if !bodies[lk.a].enabled || !bodies[lk.b].enabled { continue }
+            let ra = uf_root(mut par.slice_mut(0u64, nb_all), lk.a)
+            let rb = uf_root(mut par.slice_mut(0u64, nb_all), lk.b)
+            let mn = if ra < rb { ra } else { rb }
+            let mx = if ra < rb { rb } else { ra }
+            par[mx] = mn
+            anc[mn] = anc[ra] || anc[rb]
+        }
+        for i in 0u64..nb_all { held_sleep.push(anc[uf_root(mut par.slice_mut(0u64, nb_all), i)]) }
+    }
+    let quiet = Vec.with_capacity<u16>(nb_all)
+    for i in 0u64..nb_all {
+        let is_h = !held_sleep.is_empty() && held_sleep[i]
+        quiet.push(bodies[i].quiet_ticks_in(ev_post, bodies.view_of(), gravity, is_h))
+    }
+    while true {
+        let ch = false
+        for li in 0u64..n_links {
+            let lk = links[li]
+            if !bodies[lk.a].is_dynamic() || !bodies[lk.b].is_dynamic() || !bodies[lk.a].enabled || !bodies[lk.b].enabled { continue }
+            let m = if quiet[lk.a] < quiet[lk.b] { quiet[lk.a] } else { quiet[lk.b] }
+            if quiet[lk.a] != m { quiet[lk.a] = m; ch = true }
+            if quiet[lk.b] != m { quiet[lk.b] = m; ch = true }
+        }
+        for si in 0u64..seen.len() {
+            let obs: view ObsRec = seen[si]
+            let i = obs.pair.a; let j = obs.pair.b
+            if obs.sensor || !bodies[i].is_dynamic() || !bodies[j].is_dynamic() || !bodies[i].enabled || !bodies[j].enabled { continue }
+            let framed = bodies[i].frame is .Some(_) || bodies[j].frame is .Some(_)
+            let j_holds_i = framed || obs.contact.n.dot(bodies[i].up) > 0.05 || bodies[j].mass_inv < 0.5 * bodies[i].mass_inv
+            let i_holds_j = framed || obs.contact.n.neg().dot(bodies[j].up) > 0.05 || bodies[i].mass_inv < 0.5 * bodies[j].mass_inv
+            if j_holds_i && quiet[i] > quiet[j] { quiet[i] = quiet[j]; ch = true }
+            if i_holds_j && quiet[j] > quiet[i] { quiet[j] = quiet[i]; ch = true }
+        }
+        if !ch { break }
+    }
+
+    // 12. Joint impulses & break events (only active joints on partial ticks)
+    let active_joint_impulses = Vec.with_capacity<[f32; 6]>(n_links)
+    let broken = Vec.new<JointBreakEvent>()
+    let inv_h = 1.0 / h
+    for li in 0u64..n_links {
+        let ji = links[li].joint_idx
+        let p3 = arr_f32(impulses_push[li])
+        let t3 = arr_f32(impulses_twist[li])
+        let stored: [f32; 6] = [p3[0u64], p3[1u64], p3[2u64], t3[0u64], t3[1u64], t3[2u64]]
+        active_joint_impulses.push(stored)
+        let j = w.config.joints[ji]
+        if j.break_force is .None && j.break_torque is .None { continue }
+        let end_force = vec3_d(p3).length() * inv_h
+        let end_torque = vec3_d(t3).length() * inv_h
+        let force_v = pe_math.f64_max(end_force, peak_push[li] * inv_h)
+        let torque_v = pe_math.f64_max(end_torque, peak_twist[li] * inv_h)
+        let over_f = match j.break_force { .Some(lim) => force_v > lim.to_f64(), .None => false }
+        let over_t = match j.break_torque { .Some(lim) => torque_v > lim.to_f64(), .None => false }
+        if over_f || over_t {
+            broken.push(JointBreakEvent {
+                id: match j.id { .Some(s) => .Some(s.clone()), .None => .None }
+                index: ji, a: j.a.clone(), b: j.b.clone()
+                force: snap_f64(force_v, 1048576.0)
+                torque: snap_f64(torque_v, 1048576.0)
+            })
+        }
+    }
+
+    // 13. Validate all staged poses transactionally BEFORE preparing outputs / publishing
+    for i in 0u64..end {
+        if bodies[i].enabled && !(bodies[i].kind is .Static) {
+            let pv = bodies[i].v
+            let pw = bodies[i].w
+            check_body_state(ev_post[bodies[i].entry_idx.to_u64()].view().id, bodies[i].origin(), bodies[i].q, mut pv, mut pw)?
+            bodies[i].v = pv
+            bodies[i].w = pw
+        }
+    }
+
+    // Stage outputs before mutating `w.entries` so `entry_stays` can compare old vs new
+    let out_poses = Vec.with_capacity<Option<Pose>>(end)
+    let out_lifts = Vec.with_capacity<Option<f32>>(end)
+    let out_frame_motions = Vec.with_capacity<Option<([f32; 3], [f32; 3])>>(end)
+    let new_sleeping = Vec.with_capacity<bool>(end)
+    let new_has_frame = Vec.with_capacity<bool>(end)
+    let busy: u64 = 0u64
+    for i in 0u64..end {
+        let gi = list[i].to_u64()
+        let r: view Rigid = bodies[i]
+        let entry = w.entries[gi].view()
+        new_has_frame.push(entry.pose.frame is .Some(_))
+        if r.enabled && !(r.kind is .Static) {
+            let qi = quiet[i]
+            let sleeping = qi >= SLEEP_TICKS
+            new_sleeping.push(sleeping)
+            let moves_b = if r.is_dynamic() {
+                !sleeping
+            } else {
+                !dvec3_is_zero(r.v) || !dvec3_is_zero(r.w)
+            }
+            if moves_b { busy += 1u64 }
+            let support: Option<str> = if r.has_support {
+                let se = bodies[r.support_idx].entry_idx
+                if se == NONE_U32 {
+                    .Some(GROUND_ID)
+                } else {
+                    let sup = ev_post[se.to_u64()].view()
+                    .Some(sup.id.clone())
+                }
+            } else {
+                .None
+            }
+            let frame_opt: Option<str> = match entry.pose.frame { .Some(s) => .Some(s.clone()), .None => .None }
+            let pv = r.v
+            let pw = r.w
+            hold_vec(mut pv, MAX_SPEED)
+            hold_vec(mut pw, MAX_SPIN)
+            let new_t = vector_snap(r.origin())
+            if r.plane is .Some(pl) {
+                new_t[pl.depth()] = entry.pose.translation[pl.depth()]
+            }
+            let new_r = rotation_snap(r.q)
+            let m_slot = local_mover[i]
+            let w_contacts = Vec.new<WheelContact>()
+            if wheel_plan.contacts_for(list[i]) is .Some(wi) {
+                let src = wheel_plan.contacts[wi]
+                for k in 0u64..src.len() { w_contacts.push(src[k].clone_wheel_contact()) }
+            }
+            let pose = Pose {
+                translation: new_t
+                rotation: new_r
+                velocity: if sleeping { [0.0f32, 0.0f32, 0.0f32] } else { vector_snap(pv) }
+                angular_velocity: if sleeping { [0.0f32, 0.0f32, 0.0f32] } else { vector_snap(pw) }
+                enabled: true
+                sleeping: sleeping
+                grounded: r.has_support
+                support: move support
+                frame: move frame_opt
+                movement: if m_slot != NONE_U32 { .Some(mover_results[m_slot.to_u64()].clone_movement()) } else { .None }
+                wheels: move w_contacts
+            }
+            if !pose.grounded {
+                for wi in 0u64..pose.wheels.len() {
+                    if pose.wheels[wi].hit is .Some(wh) {
+                        if wh.normal[1u64] >= 0.55f32 {
+                            pose.grounded = true
+                            pose.support = .Some(wh.id.clone())
+                            break
+                        }
+                    }
+                }
+            }
+            if m_slot != NONE_U32 {
+                let m: view Movement = mover_results[m_slot.to_u64()]
+                pose.translation = m.translation
+                if m.rotation is .Some(mr) { pose.rotation = mr }
+                pose.grounded = m.grounded
+                pose.support = match m.support { .Some(s) => .Some(s.clone()), .None => .None }
+                pose.velocity = [0.0f32, 0.0f32, 0.0f32]
+                pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
+            }
+            if w.entries[gi].view().target is .Some((dest, orient)) {
+                pose.translation = dest
+                pose.rotation = orient
+                pose.velocity = [0.0f32, 0.0f32, 0.0f32]
+                pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
+            }
+            out_poses.push(.Some(move pose))
+            out_lifts.push(if sleeping { r.lift } else { .None })
+            out_frame_motions.push(match r.frame {
+                .Some(fi) => {
+                    // Also in the tick in which it falls asleep, as in `main`
+                    if r.enabled && r.is_dynamic() && !r.sleeping {
+                        let f: view Rigid = bodies[fi]
+                        let v_f = f.v.add(f.w.cross(r.p.sub(f.p)))
+                        .Some((vector_snap(v_f), vector_snap(f.w)))
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            })
+        } else {
+            new_sleeping.push(w.entries[gi].view().pose.sleeping)
+            out_poses.push(.None)
+            out_lifts.push(w.entries[gi].view().lift)
+            out_frame_motions.push(.None)
+        }
+    }
+
+    let idle = end - busy
+    let terrain_ok = terrain.brushes.is_empty() && (terrain.field is .None)
+    let want_find = !w.callbacks_consumed && terrain_ok && w.sleep_watch.due(idle, busy, n_entries)
+    let track_notes = want_find || is_partial
+    let changed = Vec.new<bool>()
+    if want_find {
+        for _ in 0u64..nb_all { changed.push(false) }
+    }
+    let lost = false
+
+    // 14. Build canonical sorted contact events (Begin / Stay / End)
+    let ev_events = w.entries.view_of()
+    let ground_slot: u64 = 0u64
+    while ground_slot < end && pe_codec.cmp_str_bytes(ev_events[bodies[ground_slot].entry_idx.to_u64()].view().id, GROUND_ID) is .Less {
+        ground_slot += 1u64
+    }
+    let ground_rank = 2u64 * ground_slot
+    let order = Vec.with_capacity<u64>(seen.len())
+    for k in 0u64..seen.len() { order.push(k) }
+    let n_ord = order.len()
+    if n_ord > 1u64 {
+        let seen_v = seen.view_of()
+        pe_codec.sort_u64_by(mut order, |x: u64, y: u64| -> Ordering {
+            let px = seen_v[x].pair
+            let py = seen_v[y].pair
+            if px.a < py.a {
+                Ordering.Less
+            } else if px.a > py.a {
+                Ordering.Greater
+            } else {
+                let rx = if px.b == end { ground_rank } else { 2u64 * px.b + 1u64 }
+                let ry = if py.b == end { ground_rank } else { 2u64 * py.b + 1u64 }
+                if rx < ry { Ordering.Less } else if rx > ry { Ordering.Greater } else { Ordering.Equal }
+            }
+        })
+    }
+
+    let prev_active_idx = Vec.new<u64>()
+    if is_partial {
+        for k in 0u64..w.sleep_groups.view().active_events.len() {
+            let ei = w.sleep_groups.view().active_events[k].to_u64()
+            if !(w.events[ei].phase is .End) { prev_active_idx.push(ei) }
+        }
+    } else {
+        for i in 0u64..w.events.len() {
+            if !(w.events[i].phase is .End) { prev_active_idx.push(i) }
+        }
+    }
+
+    let p_cur: u64 = 0u64
+    let new_events = Vec.with_capacity<ContactEvent>(order.len() + prev_active_idx.len())
+    let new_event_owners = Vec.new<u32>()
+    for oi in 0u64..n_ord {
+        let obs: view ObsRec = seen[order[oi]]
+        let a_entry: view BodyEntry = ev_events[bodies[obs.pair.a].entry_idx.to_u64()].view()
+        let a_id: view str = a_entry.id
+        let b_is_ground = bodies[obs.pair.b].entry_idx == NONE_U32
+        let b_entry: view BodyEntry = if b_is_ground { a_entry } else { ev_events[bodies[obs.pair.b].entry_idx.to_u64()].view() }
+        let b_id: view str = if b_is_ground { GROUND_ID } else { b_entry.id }
+        while p_cur < prev_active_idx.len() {
+            let pe = w.events[prev_active_idx[p_cur]]
+            if !(cmp_pair_str(pe.a, pe.b, a_id, b_id) is .Less) { break }
+            if track_notes {
+                let ia = find_rigid_by_id(ev_events, bodies.view_of(), end, pe.a)
+                let ib = find_rigid_by_id(ev_events, bodies.view_of(), end, pe.b)
+                if want_find { changed[ia] = true; changed[ib] = true }
+                let ow = if ia < end && !(bodies[ia].kind is .Static) {
+                    list[ia]
+                } else if ib < end && !(bodies[ib].kind is .Static) {
+                    list[ib]
+                } else {
+                    lost = true
+                    NONE_U32
+                }
+                new_event_owners.push(ow)
+            }
+            new_events.push(ContactEvent {
+                a: pe.a.clone(), b: pe.b.clone(), phase: .End, sensor: pe.sensor,
+                point: pe.point, normal: pe.normal,
+                penetration: 0.0f32, impulse: 0.0f32, tangent_impulse: 0.0f32,
+                closing_speed: 0.0f32, tangent_speed: 0.0f32,
+                part_a: pe.part_a, part_b: pe.part_b,
+                surface_a: match pe.surface_a { .Some(s) => .Some(s.clone()), .None => .None },
+                surface_b: match pe.surface_b { .Some(s) => .Some(s.clone()), .None => .None },
+            })
+            p_cur += 1u64
+        }
+        let is_stay = false
+        let matched_ei: u64 = 0u64
+        if p_cur < prev_active_idx.len() {
+            let pe = w.events[prev_active_idx[p_cur]]
+            if pe.a == a_id && pe.b == b_id {
+                is_stay = true
+                matched_ei = prev_active_idx[p_cur]
+                p_cur += 1u64
+            }
+        }
+        let part_a: Option<u16> = if obs.feature.part_a == 0xffffffffu32 { .None } else { .Some(obs.feature.part_a.to_u16()) }
+        let part_b: Option<u16> = if obs.feature.part == 0xffffffffu32 { .None } else { .Some(obs.feature.part.to_u16()) }
+        let tri_a: Option<u32> = if obs.feature.triangle_a == 0xffffffffu32 { .None } else { .Some(obs.feature.triangle_a) }
+        let tri_b: Option<u32> = if obs.feature.triangle == 0xffffffffu32 { .None } else { .Some(obs.feature.triangle) }
+        let sa: Option<str> = ev_events[bodies[obs.pair.a].entry_idx.to_u64()].view().body.view().resolve_surface(tri_a, part_a)
+        let sb: Option<str> = if obs.pair.b == end {
+            resolve_terrain_surface(terrain, w.config.terrain_surface, obs.contact.p, obs.contact.n)
+        } else {
+            ev_events[bodies[obs.pair.b].entry_idx.to_u64()].view().body.view().resolve_surface(tri_b, part_b)
+        }
+        let ev = ContactEvent {
+            a: a_id.to_owned(), b: b_id.to_owned()
+            phase: if is_stay { .Stay } else { .Begin }
+            sensor: obs.sensor
+            point: vector_snap(obs.contact.p)
+            normal: vector_snap(obs.contact.n)
+            penetration: snap_f64(pe_math.f64_max(-obs.contact.gap, 0.0), 1048576.0)
+            impulse: snap_f64(obs.impulse, 1048576.0)
+            tangent_impulse: snap_f64(obs.tangent_impulse, 1048576.0)
+            closing_speed: snap_f64(obs.closing_speed, 1048576.0)
+            tangent_speed: snap_f64(obs.tangent_speed, 1048576.0)
+            part_a, part_b,
+            surface_a: move sa, surface_b: move sb,
+        }
+        if track_notes {
+            if want_find {
+                let same_ev = is_stay && event_stays(w.events[matched_ei], ev)
+                if !same_ev {
+                    changed[obs.pair.a] = true
+                    changed[obs.pair.b] = true
+                }
+            }
+            let ow = if obs.pair.a < end && !(bodies[obs.pair.a].kind is .Static) {
+                list[obs.pair.a]
+            } else if obs.pair.b < end && !(bodies[obs.pair.b].kind is .Static) {
+                list[obs.pair.b]
+            } else {
+                lost = true
+                NONE_U32
+            }
+            new_event_owners.push(ow)
+        }
+        new_events.push(move ev)
+    }
+    while p_cur < prev_active_idx.len() {
+        let pe = w.events[prev_active_idx[p_cur]]
+        if track_notes {
+            let ia = find_rigid_by_id(ev_events, bodies.view_of(), end, pe.a)
+            let ib = find_rigid_by_id(ev_events, bodies.view_of(), end, pe.b)
+            if want_find { changed[ia] = true; changed[ib] = true }
+            let ow = if ia < end && !(bodies[ia].kind is .Static) {
+                list[ia]
+            } else if ib < end && !(bodies[ib].kind is .Static) {
+                list[ib]
+            } else {
+                lost = true
+                NONE_U32
+            }
+            new_event_owners.push(ow)
+        }
+        new_events.push(ContactEvent {
+            a: pe.a.clone(), b: pe.b.clone(), phase: .End, sensor: pe.sensor,
+            point: pe.point, normal: pe.normal,
+            penetration: 0.0f32, impulse: 0.0f32, tangent_impulse: 0.0f32,
+            closing_speed: 0.0f32, tangent_speed: 0.0f32,
+            part_a: pe.part_a, part_b: pe.part_b,
+            surface_a: match pe.surface_a { .Some(s) => .Some(s.clone()), .None => .None },
+            surface_b: match pe.surface_b { .Some(s) => .Some(s.clone()), .None => .None },
+        })
+        p_cur += 1u64
+    }
+
+    // 15. Compare the start values of the next tick with the previous ones
+    let new_mf_owners = Vec.new<u32>()
+    if track_notes {
+        let prev_mf_len = if is_partial { w.sleep_groups.view().active_manifolds.len() } else { w.contact_impulses.len() }
+        let pm_cur: u64 = 0u64
+        for ni in 0u64..next_manifolds.len() {
+            let m: view CachedManifold = next_manifolds[ni].view()
+            while pm_cur < prev_mf_len {
+                let old_idx = if is_partial { w.sleep_groups.view().active_manifolds[pm_cur].to_u64() } else { pm_cur }
+                let old: view CachedManifold = w.contact_impulses[old_idx].view()
+                if !(cmp_pair_str(old.a, old.b, m.a, m.b) is .Less) { break }
+                if want_find {
+                    changed[find_rigid_by_id(ev_events, bodies.view_of(), end, old.a)] = true
+                    changed[find_rigid_by_id(ev_events, bodies.view_of(), end, old.b)] = true
+                }
+                pm_cur += 1u64
+            }
+            let ia = find_rigid_by_id(ev_events, bodies.view_of(), end, m.a)
+            let ib = find_rigid_by_id(ev_events, bodies.view_of(), end, m.b)
+            let matched = false
+            let stays = false
+            if pm_cur < prev_mf_len {
+                let old_idx = if is_partial { w.sleep_groups.view().active_manifolds[pm_cur].to_u64() } else { pm_cur }
+                let old: view CachedManifold = w.contact_impulses[old_idx].view()
+                if old.a == m.a && old.b == m.b {
+                    matched = true
+                    if want_find { stays = manifold_stays(old, m) }
+                    pm_cur += 1u64
+                }
+            }
+            if want_find && (!matched || !stays) {
+                changed[ia] = true
+                changed[ib] = true
+            }
+            let ow = if ia < end && !(bodies[ia].kind is .Static) {
+                list[ia]
+            } else if ib < end && !(bodies[ib].kind is .Static) {
+                list[ib]
+            } else {
+                lost = true
+                NONE_U32
+            }
+            new_mf_owners.push(ow)
+        }
+        while pm_cur < prev_mf_len {
+            let old_idx = if is_partial { w.sleep_groups.view().active_manifolds[pm_cur].to_u64() } else { pm_cur }
+            let old: view CachedManifold = w.contact_impulses[old_idx].view()
+            if want_find {
+                changed[find_rigid_by_id(ev_events, bodies.view_of(), end, old.a)] = true
+                changed[find_rigid_by_id(ev_events, bodies.view_of(), end, old.b)] = true
+            }
+            pm_cur += 1u64
+        }
+    }
+
+    // 16. Discover resting sleep groups when `SleepWatch` fires
+    let found_groups: Option<SleepGroups> = if want_find && !lost {
+        for i in 0u64..end {
+            let gi = list[i].to_u64()
+            if out_poses[i] is .Some(np) {
+                if !entry_stays(w.entries[gi].view(), np, quiet[i], out_lifts[i]) {
+                    changed[i] = true
+                }
+            } else {
+                let e = w.entries[gi].view()
+                let zero_f = [0.0f32, 0.0f32, 0.0f32]
+                let same_static = std.f32.to_bits(e.force[0u64]) == std.f32.to_bits(zero_f[0u64])
+                    && std.f32.to_bits(e.force[1u64]) == std.f32.to_bits(zero_f[1u64])
+                    && std.f32.to_bits(e.force[2u64]) == std.f32.to_bits(zero_f[2u64])
+                    && std.f32.to_bits(e.torque[0u64]) == std.f32.to_bits(zero_f[0u64])
+                    && std.f32.to_bits(e.torque[1u64]) == std.f32.to_bits(zero_f[1u64])
+                    && std.f32.to_bits(e.torque[2u64]) == std.f32.to_bits(zero_f[2u64])
+                    && (e.target is .None)
+                    && (e.controller is .None)
+                    && e.wheels.is_empty()
+                    && (e.frame_motion is .None)
+                    && (e.pose.movement is .None)
+                    && e.pose.wheels.is_empty()
+                if !same_static {
+                    changed[i] = true
+                }
+            }
+        }
+        for li in 0u64..n_links {
+            let lk = links[li]
+            let ji = lk.joint_idx
+            let same_j = if ji < w.joint_impulses.len() {
+                same_f32_6(w.joint_impulses[ji], active_joint_impulses[li])
+            } else {
+                false
+            }
+            if !same_j {
+                changed[lk.a] = true
+                changed[lk.b] = true
+            }
+        }
+        let rest_bounds = Vec.with_capacity<Bounds>(end)
+        let ev_rest = w.entries.view_of()
+        for i in 0u64..end {
+            let r: view Rigid = bodies[i]
+            let pad = if r.kind is .Static { PHYS_MARGIN } else { rules.spec }
+            rest_bounds.push(rigid_bounds(ev_rest, r).grow(pad))
+        }
+        let sw = w.sleep_watch
+        let res = find_sleep_groups(
+            n_entries, list.view_of(), active_joints.view_of(),
+            bodies.view_of(), new_sleeping.view_of(), new_has_frame.view_of(),
+            changed.view_of(), rest_bounds.view_of(), seen.view_of(),
+            links.view_of(), patches.view_of(),
+            is_partial, w.sleep_groups.view(), idle, mut sw, w.config, terrain, water_y, (water_tick is .Some(_)),
+        )
+        w.sleep_watch = sw
+        move res
+    } else {
+        .None
+    }
+
+    // 17. Publish outputs back to `w.entries`, `w.events`, `w.contact_impulses`, `w.joint_impulses`
+    let resting_changed = false
+    for i in 0u64..end {
+        let gi = list[i].to_u64()
+        let taken_pose = std.mem.replace(mut out_poses[i], .None)
+        if move taken_pose is .Some(np) {
+            if bodies[i].kind is .Dynamic {
+                let was_sleeping = w.entries[gi].view().pose.sleeping
+                let now_sleeping = np.sleeping
+                if was_sleeping != now_sleeping {
+                    resting_changed = true
+                } else if now_sleeping {
+                    let old_t = w.entries[gi].view().pose.translation
+                    let old_r = w.entries[gi].view().pose.rotation
+                    let new_t = np.translation
+                    let new_r = np.rotation
+                    if old_t[0u64] != new_t[0u64] || old_t[1u64] != new_t[1u64] || old_t[2u64] != new_t[2u64]
+                        || old_r[0u64] != new_r[0u64] || old_r[1u64] != new_r[1u64]
+                        || old_r[2u64] != new_r[2u64] || old_r[3u64] != new_r[3u64]
+                    {
+                        resting_changed = true
+                    }
+                }
+            }
+            let own = w.entries[gi].edit()
+            own[0u64].prev_pose = .Some((own[0u64].pose.translation, own[0u64].pose.rotation))
+            own[0u64].pose = move np
+            own[0u64].quiet = quiet[i]
+            own[0u64].lift = out_lifts[i]
+            own[0u64].frame_motion = out_frame_motions[i]
+        }
+        // Most bodies in the solve are walls that nobody pushes. They stay shared.
+        if w.entries[gi].view().has_requests() {
+            w.drop_entry_requests(gi)
+        }
+    }
+
+    if w.config.joints.is_empty() {
+        w.joint_impulses.clear()
+    } else if is_partial {
+        while w.joint_impulses.len() < w.config.joints.len() {
+            w.joint_impulses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        }
+        for li in 0u64..n_links {
+            w.joint_impulses[links[li].joint_idx] = active_joint_impulses[li]
+        }
+    } else {
+        let new_joint_impulses = Vec.with_capacity<[f32; 6]>(w.config.joints.len())
+        for _ in 0u64..w.config.joints.len() {
+            new_joint_impulses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        }
+        for li in 0u64..n_links {
+            new_joint_impulses[links[li].joint_idx] = active_joint_impulses[li]
+        }
+        w.joint_impulses = move new_joint_impulses
+    }
+
+    if is_partial {
+        let groups = w.sleep_groups.edit()
+        groups[0u64].age += 1u32
+        merge_partial_events(mut groups[0u64], mut w.events, move new_events, new_event_owners.view_of())
+        merge_partial_manifolds(mut groups[0u64], mut w.contact_impulses, move next_manifolds, new_mf_owners.view_of())
+        match found_groups {
+            .Some(fg) => {
+                let next_g = move fg
+                {
+                    let sg = w.sleep_groups.view()
+                    next_g.event_owners = sg.event_owners.clone()
+                    next_g.manifold_owners = sg.manifold_owners.clone()
+                }
+                next_g.stale = true
+                next_g.refresh()
+                w.sleep_groups = std.Cow.new(move next_g)
+                w.has_sleep_groups = true
+            }
+            .None => {}
+        }
+    } else {
+        w.events = move new_events
+        w.contact_impulses = move next_manifolds
+        match found_groups {
+            .Some(fg) => {
+                let next_g = move fg
+                next_g.event_owners = move new_event_owners
+                next_g.manifold_owners = move new_mf_owners
+                next_g.stale = true
+                next_g.refresh()
+                w.sleep_groups = std.Cow.new(move next_g)
+                w.has_sleep_groups = true
+            }
+            .None => {}
+        }
+    }
+
+    w.broken_joints = move broken
+    if !w.broken_joints.is_empty() {
+        for i in 0u64..w.broken_joints.len() {
+            let brk = w.broken_joints[i]
+            w.config.joints[brk.index].enabled = false
+            if brk.index < w.joint_impulses.len() {
+                w.joint_impulses[brk.index] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            }
+            w.wake_joint(brk.index)
+        }
+    }
+    if resting_changed { w.resting_bvh_valid = false }
+    w.callbacks_consumed = false
+    w.water_tick = water_tick
+    .Ok(true)
+}

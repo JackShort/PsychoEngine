@@ -1,0 +1,601 @@
+/// Acoustic materials, triangles and boxes, and the tree that holds them.
+namespace pe_audio
+
+pub const ACOUSTIC_SPEED_OF_SOUND: f32 = 343.0f32
+pub const ACOUSTIC_MAX_EARLY_TAPS: u64 = 32u64
+pub const ACOUSTIC_EDC_BINS: u64 = 128u64
+pub const ACOUSTIC_RAY_CHUNK: u64 = 128u64
+priv const ACOUSTIC_EPS: f32 = 1.0e-4f32
+priv const ACOUSTIC_RAY_BIAS: f32 = 2.0e-3f32
+
+// ISO 9613-1 air energy absorption coefficients (Neper/meter at 20 C, 50% RH)
+// for 250 Hz (low), 1 kHz (mid), and 4 kHz (high).
+priv const AIR_ATTEN_NP_LOW: f32 = 0.00028f32
+priv const AIR_ATTEN_NP_MID: f32 = 0.00105f32
+priv const AIR_ATTEN_NP_HIGH: f32 = 0.00530f32
+
+// ============================================================================
+// Frequency-Dependent Acoustic Materials (3-Band Absorption + Scattering)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AcousticMaterialKind {
+    Concrete
+    Wood
+    Carpet
+    Glass
+    Foliage
+    Water
+    Metal
+    Fabric
+    Custom
+}
+
+/// Physical 3-band surface acoustic properties (24 bytes, `< 104 B`).
+/// - `absorb_low`:  energy absorption at 250 Hz in `[0, 1]`
+/// - `absorb_mid`:  energy absorption at 1 kHz in `[0, 1]`
+/// - `absorb_high`: energy absorption at 4 kHz in `[0, 1]`
+/// - `scattering`:  diffuse scattering ratio in `[0, 1]` (0 = mirror specular, 1 = Lambertian)
+/// - `transmission`: direct-path energy transmission through thin barriers in `[0, 1]`
+@derive(Copy, Eq, Show)
+pub struct AcousticMaterial {
+    pub kind: AcousticMaterialKind
+    pub absorb_low: f32
+    pub absorb_mid: f32
+    pub absorb_high: f32
+    pub scattering: f32
+    pub transmission: f32
+}
+
+@deterministic
+pub fn AcousticMaterial.preset(kind: AcousticMaterialKind) -> AcousticMaterial {
+    match kind {
+        .Concrete => AcousticMaterial {
+            kind: .Concrete,
+            absorb_low: 0.045f32, absorb_mid: 0.065f32, absorb_high: 0.090f32,
+            scattering: 0.15f32, transmission: 0.005f32,
+        }
+        .Wood => AcousticMaterial {
+            kind: .Wood,
+            absorb_low: 0.14f32, absorb_mid: 0.10f32, absorb_high: 0.08f32,
+            scattering: 0.25f32, transmission: 0.02f32,
+        }
+        .Carpet => AcousticMaterial {
+            kind: .Carpet,
+            absorb_low: 0.22f32, absorb_mid: 0.58f32, absorb_high: 0.72f32,
+            scattering: 0.72f32, transmission: 0.01f32,
+        }
+        .Glass => AcousticMaterial {
+            kind: .Glass,
+            absorb_low: 0.18f32, absorb_mid: 0.06f32, absorb_high: 0.04f32,
+            scattering: 0.05f32, transmission: 0.08f32,
+        }
+        .Foliage => AcousticMaterial {
+            kind: .Foliage,
+            absorb_low: 0.22f32, absorb_mid: 0.45f32, absorb_high: 0.70f32,
+            scattering: 0.85f32, transmission: 0.35f32,
+        }
+        .Water => AcousticMaterial {
+            kind: .Water,
+            absorb_low: 0.01f32, absorb_mid: 0.01f32, absorb_high: 0.02f32,
+            scattering: 0.08f32, transmission: 0.005f32,
+        }
+        .Metal => AcousticMaterial {
+            kind: .Metal,
+            absorb_low: 0.04f32, absorb_mid: 0.03f32, absorb_high: 0.02f32,
+            scattering: 0.10f32, transmission: 0.01f32,
+        }
+        .Fabric => AcousticMaterial {
+            kind: .Fabric,
+            absorb_low: 0.24f32, absorb_mid: 0.56f32, absorb_high: 0.75f32,
+            scattering: 0.80f32, transmission: 0.05f32,
+        }
+        .Custom => AcousticMaterial {
+            kind: .Custom,
+            absorb_low: 0.15f32, absorb_mid: 0.20f32, absorb_high: 0.25f32,
+            scattering: 0.35f32, transmission: 0.02f32,
+        }
+    }
+}
+
+@deterministic
+pub fn AcousticMaterial.custom(
+    absorb_low: f32,
+    absorb_mid: f32,
+    absorb_high: f32,
+    scattering: f32,
+    transmission: f32,
+) -> AcousticMaterial {
+    AcousticMaterial {
+        kind: .Custom,
+        absorb_low: pe_math.f32_clamp(absorb_low, 0.0f32, 0.999f32),
+        absorb_mid: pe_math.f32_clamp(absorb_mid, 0.0f32, 0.999f32),
+        absorb_high: pe_math.f32_clamp(absorb_high, 0.0f32, 0.999f32),
+        scattering: pe_math.f32_clamp(scattering, 0.0f32, 1.0f32),
+        transmission: pe_math.f32_clamp(transmission, 0.0f32, 1.0f32),
+    }
+}
+
+@inline pub fn AcousticMaterial.concrete() -> AcousticMaterial { AcousticMaterial.preset(.Concrete) }
+@inline pub fn AcousticMaterial.wood() -> AcousticMaterial { AcousticMaterial.preset(.Wood) }
+@inline pub fn AcousticMaterial.carpet() -> AcousticMaterial { AcousticMaterial.preset(.Carpet) }
+@inline pub fn AcousticMaterial.glass() -> AcousticMaterial { AcousticMaterial.preset(.Glass) }
+@inline pub fn AcousticMaterial.foliage() -> AcousticMaterial { AcousticMaterial.preset(.Foliage) }
+@inline pub fn AcousticMaterial.water() -> AcousticMaterial { AcousticMaterial.preset(.Water) }
+@inline pub fn AcousticMaterial.metal() -> AcousticMaterial { AcousticMaterial.preset(.Metal) }
+@inline pub fn AcousticMaterial.fabric() -> AcousticMaterial { AcousticMaterial.preset(.Fabric) }
+
+// ============================================================================
+// Scene Primitives & Dynamic Acoustic BVH
+// ============================================================================
+
+/// Compact triangle primitive stored in the flat BVH (56 bytes, `< 104 B`).
+@derive(Copy, Eq)
+pub struct AcousticBvhTri {
+    pub v0: [f32; 3]
+    pub e1: [f32; 3]
+    pub e2: [f32; 3]
+    pub normal: [f32; 3]
+    pub mat_idx: u32
+    pub group_id: u32
+}
+
+/// Oriented Bounding Box acoustic collider (48 bytes, `< 104 B`).
+@derive(Copy, Eq)
+pub struct AcousticObb {
+    pub center: [f32; 3]
+    pub half_extents: [f32; 3]
+    pub rotation: [f32; 4]
+    pub mat_idx: u32
+    pub group_id: u32
+}
+
+/// Compact flat BVH2 node (32 bytes, cache-line friendly).
+@derive(Copy, Eq)
+pub struct AcousticBvhNode {
+    pub min_b: [f32; 3]
+    pub max_b: [f32; 3]
+    pub left_or_first: u32
+    pub count: u32
+}
+
+/// Single ray intersection result (28 bytes, `< 104 B`).
+@derive(Copy, Eq)
+pub struct AcousticRayBounceHit {
+    pub t: f32
+    pub tri_idx: u32
+    pub normal: [f32; 3]
+    pub mat_idx: u32
+    pub group_id: u32
+}
+
+/// Stored input triangle inside `AcousticScene` (44 bytes, `< 104 B`).
+@derive(Copy, Eq)
+priv struct SceneTriRecord {
+    v0: [f32; 3]
+    v1: [f32; 3]
+    v2: [f32; 3]
+    mat_idx: u32
+    group_id: u32
+    enabled: bool
+}
+
+/// Dynamic acoustic geometry scene supporting arbitrary triangle meshes, OBBs,
+/// architectural rooms, and real-time wall-breach / group enable toggles.
+pub struct AcousticScene {
+    pub materials: Vec<AcousticMaterial>
+    tris: Vec<SceneTriRecord>
+    pub next_group_id: u32
+}
+
+pub fn AcousticScene.new() -> AcousticScene {
+    let mats = Vec.with_capacity<AcousticMaterial>(8u64)
+    mats.push(AcousticMaterial.concrete())
+    mats.push(AcousticMaterial.wood())
+    mats.push(AcousticMaterial.carpet())
+    mats.push(AcousticMaterial.glass())
+    mats.push(AcousticMaterial.foliage())
+    mats.push(AcousticMaterial.water())
+    mats.push(AcousticMaterial.metal())
+    mats.push(AcousticMaterial.fabric())
+    AcousticScene {
+        materials: move mats,
+        tris: Vec.new<SceneTriRecord>(),
+        next_group_id: 1u32,
+    }
+}
+
+pub fn AcousticScene.add_material(mut sc: AcousticScene, mat: AcousticMaterial) -> u32 {
+    let idx = sc.materials.len().to_u32()
+    sc.materials.push(mat)
+    idx
+}
+
+pub fn AcousticScene.material_index(mut sc: AcousticScene, kind: AcousticMaterialKind) -> u32 {
+    match kind {
+        .Concrete => 0u32
+        .Wood => 1u32
+        .Carpet => 2u32
+        .Glass => 3u32
+        .Foliage => 4u32
+        .Water => 5u32
+        .Metal => 6u32
+        .Fabric => 7u32
+        .Custom => sc.add_material(AcousticMaterial.preset(.Custom))
+    }
+}
+
+pub fn AcousticScene.alloc_group(mut sc: AcousticScene) -> u32 {
+    let g = sc.next_group_id
+    sc.next_group_id += 1u32
+    g
+}
+
+pub fn AcousticScene.add_triangle(
+    mut sc: AcousticScene,
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    mat_idx: u32,
+    group_id: u32,
+) {
+    sc.tris.push(SceneTriRecord { v0, v1, v2, mat_idx, group_id, enabled: true })
+}
+
+pub fn AcousticScene.add_quad(
+    mut sc: AcousticScene,
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    v3: [f32; 3],
+    mat_idx: u32,
+    group_id: u32,
+) {
+    sc.add_triangle(v0, v1, v2, mat_idx, group_id)
+    sc.add_triangle(v0, v2, v3, mat_idx, group_id)
+}
+
+/// Adds an oriented bounding box (OBB) as 12 exact oriented triangles in the acoustic scene.
+pub fn AcousticScene.add_obb(mut sc: AcousticScene, obb: AcousticObb) {
+    let c = pe_math.Vec3.from_array(obb.center)
+    let h = pe_math.Vec3.from_array(obb.half_extents)
+    let q = pe_math.Quat.from_array(obb.rotation).normalize_or_identity()
+    let corners: [[f32; 3]; 8] = [[0.0f32; 3]; 8]
+    for i in 0u64..8u64 {
+        let sx = if (i & 1u64) != 0u64 { h.x } else { -h.x }
+        let sy = if (i & 2u64) != 0u64 { h.y } else { -h.y }
+        let sz = if (i & 4u64) != 0u64 { h.z } else { -h.z }
+        corners[i] = c.add(q.mul_vec3(pe_math.Vec3.new(sx, sy, sz))).to_array()
+    }
+    sc.add_quad(corners[0u64], corners[2u64], corners[3u64], corners[1u64], obb.mat_idx, obb.group_id)
+    sc.add_quad(corners[4u64], corners[5u64], corners[7u64], corners[6u64], obb.mat_idx, obb.group_id)
+    sc.add_quad(corners[0u64], corners[4u64], corners[6u64], corners[2u64], obb.mat_idx, obb.group_id)
+    sc.add_quad(corners[1u64], corners[3u64], corners[7u64], corners[5u64], obb.mat_idx, obb.group_id)
+    sc.add_quad(corners[0u64], corners[1u64], corners[5u64], corners[4u64], obb.mat_idx, obb.group_id)
+    sc.add_quad(corners[2u64], corners[6u64], corners[7u64], corners[3u64], obb.mat_idx, obb.group_id)
+}
+
+pub fn AcousticScene.add_box(
+    mut sc: AcousticScene,
+    center: [f32; 3],
+    half_extents: [f32; 3],
+    mat_idx: u32,
+    group_id: u32,
+) {
+    sc.add_obb(AcousticObb {
+        center,
+        half_extents,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        mat_idx,
+        group_id,
+    })
+}
+
+/// Builds an enclosed rectangular room `[min_b .. max_b]` with independent surface groups
+/// for each of the 6 walls so any individual wall can be breached or rematerialized live.
+/// Returns `[floor_gid, ceiling_gid, wall_neg_x, wall_pos_x, wall_neg_z, wall_pos_z]`.
+pub fn AcousticScene.add_room_box(
+    mut sc: AcousticScene,
+    min_b: [f32; 3],
+    max_b: [f32; 3],
+    floor_mat: u32,
+    ceiling_mat: u32,
+    wall_mats: [u32; 4],
+) -> [u32; 6] {
+    let x0 = min_b[0u64]; let y0 = min_b[1u64]; let z0 = min_b[2u64]
+    let x1 = max_b[0u64]; let y1 = max_b[1u64]; let z1 = max_b[2u64]
+    let g_floor = sc.alloc_group()
+    let g_ceil = sc.alloc_group()
+    let g_nx = sc.alloc_group()
+    let g_px = sc.alloc_group()
+    let g_nz = sc.alloc_group()
+    let g_pz = sc.alloc_group()
+    sc.add_quad([x0, y0, z0], [x0, y0, z1], [x1, y0, z1], [x1, y0, z0], floor_mat, g_floor)
+    sc.add_quad([x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1], ceiling_mat, g_ceil)
+    sc.add_quad([x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1], wall_mats[0u64], g_nx)
+    sc.add_quad([x1, y0, z0], [x1, y0, z1], [x1, y1, z1], [x1, y1, z0], wall_mats[1u64], g_px)
+    sc.add_quad([x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], wall_mats[2u64], g_nz)
+    sc.add_quad([x0, y0, z1], [x0, y1, z1], [x1, y1, z1], [x1, y0, z1], wall_mats[3u64], g_pz)
+    [g_floor, g_ceil, g_nx, g_px, g_nz, g_pz]
+}
+
+/// Enable or disable all geometry belonging to `group_id` (e.g., breach a wall or open a door).
+pub fn AcousticScene.set_group_enabled(mut sc: AcousticScene, group_id: u32, enabled: bool) -> u64 {
+    let changed = 0u64
+    for i in 0u64..sc.tris.len() {
+        let t = sc.tris[i]
+        if t.group_id == group_id && t.enabled != enabled {
+            t.enabled = enabled
+            sc.tris[i] = t
+            changed += 1u64
+        }
+    }
+    changed
+}
+
+/// Change the material of all geometry belonging to `group_id`.
+pub fn AcousticScene.set_group_material(mut sc: AcousticScene, group_id: u32, mat_idx: u32) -> u64 {
+    let changed = 0u64
+    for i in 0u64..sc.tris.len() {
+        let t = sc.tris[i]
+        if t.group_id == group_id {
+            t.mat_idx = mat_idx
+            sc.tris[i] = t
+            changed += 1u64
+        }
+    }
+    changed
+}
+
+/// Import box/sphere colliders from an existing `AudioScene` into an `AcousticScene`.
+pub fn AcousticScene.from_audio_scene(src: AudioScene, default_mat: AcousticMaterialKind) -> AcousticScene {
+    let sc = AcousticScene.new()
+    let mat_idx = sc.material_index(default_mat)
+    for i in 0u64..src.colliders.len() {
+        let c = src.colliders[i]
+        if c.sensor { continue }
+        match c.shape {
+            .Box { half_extents } => {
+                let g = sc.alloc_group()
+                sc.add_box(c.center, half_extents, mat_idx, g)
+            }
+            .Sphere { radius } => {
+                let g = sc.alloc_group()
+                let cx = c.center[0u64]; let cy = c.center[1u64]; let cz = c.center[2u64]
+                let px = [cx + radius, cy, cz]; let nx = [cx - radius, cy, cz]
+                let py = [cx, cy + radius, cz]; let ny = [cx, cy - radius, cz]
+                let pz = [cx, cy, cz + radius]; let nz = [cx, cy, cz - radius]
+                sc.add_triangle(py, pz, px, mat_idx, g)
+                sc.add_triangle(py, px, nz, mat_idx, g)
+                sc.add_triangle(py, nz, nx, mat_idx, g)
+                sc.add_triangle(py, nx, pz, mat_idx, g)
+                sc.add_triangle(ny, px, pz, mat_idx, g)
+                sc.add_triangle(ny, nz, px, mat_idx, g)
+                sc.add_triangle(ny, nx, nz, mat_idx, g)
+                sc.add_triangle(ny, pz, nx, mat_idx, g)
+            }
+        }
+    }
+    move sc
+}
+
+pub fn AcousticScene.active_triangle_count(sc: AcousticScene) -> u64 {
+    let n = 0u64
+    for i in 0u64..sc.tris.len() {
+        if sc.tris[i].enabled { n += 1u64 }
+    }
+    n
+}
+
+/// Flat iterative BVH acceleration structure for fast multi-bounce acoustic raytracing.
+pub struct AcousticBvh {
+    pub nodes: Vec<AcousticBvhNode>
+    pub tris: Vec<AcousticBvhTri>
+    pub materials: Vec<AcousticMaterial>
+}
+
+pub fn AcousticBvh.empty() -> AcousticBvh {
+    AcousticBvh {
+        nodes: Vec.new<AcousticBvhNode>(),
+        tris: Vec.new<AcousticBvhTri>(),
+        materials: Vec.new<AcousticMaterial>(),
+    }
+}
+
+@inline
+pub fn AcousticBvh.material_at(bvh: AcousticBvh, mat_idx: u32) -> AcousticMaterial {
+    let i = mat_idx.to_u64()
+    if i < bvh.materials.len() { bvh.materials[i] } else { AcousticMaterial.concrete() }
+}
+
+@inline
+priv fn tri_bounds(t: AcousticBvhTri) -> ([f32; 3], [f32; 3]) {
+    let v0 = t.v0
+    let v1: [f32; 3] = [v0[0u64] + t.e1[0u64], v0[1u64] + t.e1[1u64], v0[2u64] + t.e1[2u64]]
+    let v2: [f32; 3] = [v0[0u64] + t.e2[0u64], v0[1u64] + t.e2[1u64], v0[2u64] + t.e2[2u64]]
+    (
+        [
+            pe_math.f32_min(v0[0u64], pe_math.f32_min(v1[0u64], v2[0u64])),
+            pe_math.f32_min(v0[1u64], pe_math.f32_min(v1[1u64], v2[1u64])),
+            pe_math.f32_min(v0[2u64], pe_math.f32_min(v1[2u64], v2[2u64])),
+        ],
+        [
+            pe_math.f32_max(v0[0u64], pe_math.f32_max(v1[0u64], v2[0u64])),
+            pe_math.f32_max(v0[1u64], pe_math.f32_max(v1[1u64], v2[1u64])),
+            pe_math.f32_max(v0[2u64], pe_math.f32_max(v1[2u64], v2[2u64])),
+        ],
+    )
+}
+
+@inline
+priv fn tri_centroid(t: AcousticBvhTri) -> [f32; 3] {
+    let k = 1.0f32 / 3.0f32
+    [
+        t.v0[0u64] + (t.e1[0u64] + t.e2[0u64]) * k,
+        t.v0[1u64] + (t.e1[1u64] + t.e2[1u64]) * k,
+        t.v0[2u64] + (t.e1[2u64] + t.e2[2u64]) * k,
+    ]
+}
+
+priv fn compute_range_bounds(tris: [AcousticBvhTri], start: u64, count: u64) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
+    let bmin: [f32; 3] = [1.0e30f32; 3]
+    let bmax: [f32; 3] = [-1.0e30f32; 3]
+    let cmin: [f32; 3] = [1.0e30f32; 3]
+    let cmax: [f32; 3] = [-1.0e30f32; 3]
+    for i in start..(start + count) {
+        let (tmn, tmx) = tri_bounds(tris[i])
+        let c = tri_centroid(tris[i])
+        for a in 0u64..3u64 {
+            if tmn[a] < bmin[a] { bmin[a] = tmn[a] }
+            if tmx[a] > bmax[a] { bmax[a] = tmx[a] }
+            if c[a] < cmin[a] { cmin[a] = c[a] }
+            if c[a] > cmax[a] { cmax[a] = c[a] }
+        }
+    }
+    for a in 0u64..3u64 {
+        bmin[a] -= 1.0e-4f32
+        bmax[a] += 1.0e-4f32
+    }
+    (bmin, bmax, cmin, cmax)
+}
+
+@deterministic
+priv fn build_bvh_recursive(mut nodes: Vec<AcousticBvhNode>, mut tris: Vec<AcousticBvhTri>, node_idx: u64, depth: u32) {
+    let nd = nodes[node_idx]
+    let start = nd.left_or_first.to_u64()
+    let count = nd.count.to_u64()
+    let (bmin, bmax, cmin, cmax) = compute_range_bounds(tris.view_of(), start, count)
+    nd.min_b = bmin
+    nd.max_b = bmax
+    nodes[node_idx] = nd
+
+    if count <= 4u64 || depth >= 28u32 { return }
+
+    let ex = cmax[0u64] - cmin[0u64]
+    let ey = cmax[1u64] - cmin[1u64]
+    let ez = cmax[2u64] - cmin[2u64]
+    let axis = 0u64
+    let ext = ex
+    if ey > ext { axis = 1u64; ext = ey }
+    if ez > ext { axis = 2u64; ext = ez }
+
+    let split_idx = start + count / 2u64
+    if ext > 1.0e-5f32 {
+        let bins_n: u64 = 8u64
+        let bin_cnt: [u64; 8] = [0u64; 8]
+        let bin_min: [[f32; 3]; 8] = [[1.0e30f32; 3]; 8]
+        let bin_max: [[f32; 3]; 8] = [[-1.0e30f32; 3]; 8]
+        let inv_ext = bins_n.to_f32() / ext
+        for i in start..(start + count) {
+            let c = tri_centroid(tris[i])
+            let b_raw = ((c[axis] - cmin[axis]) * inv_ext).to_i32()
+            let b = if b_raw < 0i32 { 0u64 } else if b_raw >= 8i32 { 7u64 } else { b_raw.to_u64() }
+            bin_cnt[b] += 1u64
+            let (tmn, tmx) = tri_bounds(tris[i])
+            for a in 0u64..3u64 {
+                if tmn[a] < bin_min[b][a] { bin_min[b][a] = tmn[a] }
+                if tmx[a] > bin_max[b][a] { bin_max[b][a] = tmx[a] }
+            }
+        }
+        let best_cost = 1.0e30f32
+        let best_split_pos = cmin[axis] + 0.5f32 * ext
+        let found_sah = false
+        for s in 1u64..bins_n {
+            let lc = 0u64
+            let rc = 0u64
+            let lmn: [f32; 3] = [1.0e30f32; 3]
+            let lmx: [f32; 3] = [-1.0e30f32; 3]
+            let rmn: [f32; 3] = [1.0e30f32; 3]
+            let rmx: [f32; 3] = [-1.0e30f32; 3]
+            for b in 0u64..s {
+                if bin_cnt[b] == 0u64 { continue }
+                lc += bin_cnt[b]
+                for a in 0u64..3u64 {
+                    if bin_min[b][a] < lmn[a] { lmn[a] = bin_min[b][a] }
+                    if bin_max[b][a] > lmx[a] { lmx[a] = bin_max[b][a] }
+                }
+            }
+            for b in s..bins_n {
+                if bin_cnt[b] == 0u64 { continue }
+                rc += bin_cnt[b]
+                for a in 0u64..3u64 {
+                    if bin_min[b][a] < rmn[a] { rmn[a] = bin_min[b][a] }
+                    if bin_max[b][a] > rmx[a] { rmx[a] = bin_max[b][a] }
+                }
+            }
+            if lc == 0u64 || rc == 0u64 { continue }
+            let ld0 = lmx[0u64] - lmn[0u64]; let ld1 = lmx[1u64] - lmn[1u64]; let ld2 = lmx[2u64] - lmn[2u64]
+            let rd0 = rmx[0u64] - rmn[0u64]; let rd1 = rmx[1u64] - rmn[1u64]; let rd2 = rmx[2u64] - rmn[2u64]
+            let cost = (ld0 * ld1 + ld1 * ld2 + ld2 * ld0) * lc.to_f32() + (rd0 * rd1 + rd1 * rd2 + rd2 * rd0) * rc.to_f32()
+            if cost < best_cost {
+                best_cost = cost
+                best_split_pos = cmin[axis] + (s.to_f32() / bins_n.to_f32()) * ext
+                found_sah = true
+            }
+        }
+        if found_sah {
+            let i = start
+            let j = start + count
+            while i < j {
+                if tri_centroid(tris[i])[axis] < best_split_pos {
+                    i += 1u64
+                } else {
+                    j -= 1u64
+                    let tmp = tris[i]
+                    tris[i] = tris[j]
+                    tris[j] = tmp
+                }
+            }
+            if i > start && i < start + count { split_idx = i }
+        }
+    }
+
+    let left_count = split_idx - start
+    let right_count = count - left_count
+    if left_count == 0u64 || right_count == 0u64 { return }
+
+    let left_child = nodes.len().to_u32()
+    nodes.push(AcousticBvhNode { min_b: [0.0f32; 3], max_b: [0.0f32; 3], left_or_first: start.to_u32(), count: left_count.to_u32() })
+    nodes.push(AcousticBvhNode { min_b: [0.0f32; 3], max_b: [0.0f32; 3], left_or_first: split_idx.to_u32(), count: right_count.to_u32() })
+    let cur = nodes[node_idx]
+    cur.left_or_first = left_child
+    cur.count = 0u32
+    nodes[node_idx] = cur
+
+    build_bvh_recursive(mut nodes, mut tris, left_child.to_u64(), depth + 1u32)
+    build_bvh_recursive(mut nodes, mut tris, left_child.to_u64() + 1u64, depth + 1u32)
+}
+
+/// Builds a flat SAH BVH from all currently enabled triangles in `sc`.
+@deterministic
+pub fn AcousticScene.build_bvh(sc: AcousticScene) -> AcousticBvh {
+    let mats = Vec.with_capacity<AcousticMaterial>(sc.materials.len())
+    for i in 0u64..sc.materials.len() { mats.push(sc.materials[i]) }
+    let tris = Vec.with_capacity<AcousticBvhTri>(sc.tris.len())
+    for i in 0u64..sc.tris.len() {
+        let rec = sc.tris[i]
+        if !rec.enabled { continue }
+        let v0 = pe_math.Vec3.from_array(rec.v0)
+        let e1 = pe_math.Vec3.from_array(rec.v1).sub(v0)
+        let e2 = pe_math.Vec3.from_array(rec.v2).sub(v0)
+        let n = e1.cross(e2).normalize_or_zero()
+        if n.length_squared() < 1.0e-10f32 { continue }
+        tris.push(AcousticBvhTri {
+            v0: rec.v0,
+            e1: e1.to_array(),
+            e2: e2.to_array(),
+            normal: n.to_array(),
+            mat_idx: rec.mat_idx,
+            group_id: rec.group_id,
+        })
+    }
+    let nodes = Vec.with_capacity<AcousticBvhNode>(tris.len() * 2u64 + 1u64)
+    if !tris.is_empty() {
+        nodes.push(AcousticBvhNode {
+            min_b: [0.0f32; 3], max_b: [0.0f32; 3],
+            left_or_first: 0u32, count: tris.len().to_u32(),
+        })
+        build_bvh_recursive(mut nodes, mut tris, 0u64, 0u32)
+    }
+    AcousticBvh { nodes: move nodes, tris: move tris, materials: move mats }
+}

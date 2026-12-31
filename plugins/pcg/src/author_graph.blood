@@ -1,0 +1,767 @@
+/// Runs a content graph into a scene, and sends each edit to its operation.
+namespace pe_pcg
+
+// ============================================================================
+// Composable PCG Graph Authoring (`pcg.rs`)
+// ============================================================================
+
+priv fn pcg_node_entity_id(root_id: str, path: str) -> str fails { PcgError } {
+    if path.is_empty() { return root_id.clone() }
+    let cand = "$root_id--${path.replace("/", "--")}"
+    let out = if cand.len() <= 96u64 && pe_plugin.valid_id(cand) {
+        move cand
+    } else {
+        let keep = min_u64(root_id.len(), 72u64)
+        let fp = pe_codec.digest_str("$root_id|$path")
+        "${root_id[0u64..keep]}--n_${fp[0u64..18u64]}"
+    }
+    check_pcg_id(out)?
+}
+
+priv fn apply_pcg_override(mut ent: Entity, patch: std.json.Value) fails { PcgError } {
+    let .Object { keys, values } = patch else { fail pcg_err("PCG override must be an object") }
+    let comp_o = JObj.new()
+    let has_comp = false
+    let n = min_u64(keys.len(), values.len())
+    for i in 0u64..n {
+        let k = keys[i]
+        let v = values[i]
+        if k == "name" {
+            let .Str { value } = v else { fail pcg_err("override name must be a string") }
+            ent.name = value.clone()
+        } else if k == "tags" {
+            ent.tags = j_as_str_vec(v) ?? Vec.new<str>()
+        } else if k == "components" {
+            let .Object { keys: ck, values: cv } = v else { fail pcg_err("override components must be an object") }
+            let cn = min_u64(ck.len(), cv.len())
+            for j in 0u64..cn { comp_o.put(ck[j], jclone(cv[j])); has_comp = true }
+        } else {
+            comp_o.put(k, jclone(v))
+            has_comp = true
+        }
+    }
+    if has_comp {
+        apply_component_override(mut ent.components, comp_o.build())?
+    }
+}
+
+priv fn detach_orphaned_children(mut p: PcgProject, before_world: pe_codec.SortedMap<pe_math.Mat4>) {
+    let any_parent = false
+    for i in 0u64..p.entities.len() {
+        if p.entities[i].parent is .Some(_) { any_parent = true; break }
+    }
+    if !any_parent { return }
+    let live = std.Set.with_capacity<str>(p.entities.len())
+    for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone()) }
+    for i in 0u64..p.entities.len() {
+        let orphan_p = match p.entities[i].parent {
+            .Some(pid) => !live.contains(pid)
+            .None => false
+        }
+        if orphan_p {
+            if before_world.get_cloned(p.entities[i].id) is .Some(m) {
+                let tr = m.transform_point3(pe_math.Vec3.zero())
+                let gy = p.terrain.height(tr.x, tr.z)
+                p.entities[i].components.transform.translation = [tr.x, tr.y - gy, tr.z]
+            }
+            p.entities[i].parent = .None
+            let _ = p.raw_entity_cache.remove(p.entities[i].id)
+        }
+    }
+}
+
+priv fn encode_prefab_node_original_canonical(node: ExpandedPrefabNode) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"components\":")
+    push_components_canonical(mut out, node.components)
+    out.push_str(",\"name\":")
+    push_jstr_canonical(mut out, node.name)
+    if node.parent is .Some(pp) {
+        out.push_str(",\"parent\":")
+        push_jstr_canonical(mut out, pp)
+    }
+    if !node.tags.is_empty() {
+        out.push_str(",\"tags\":")
+        push_str_list_canonical(mut out, node.tags.view_of())
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv struct CachedPrefab {
+    pub nodes: Vec<ExpandedPrefabNode>
+    pub root_orig_raw: Option<str>
+    pub orig_keys: Vec<str>
+    pub orig_raws: Vec<str>
+}
+
+pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.pcg requires id") }
+    let name = check_pcg_id(raw_id)?
+    if name.len() > 64u64 { fail pcg_err("PCG recipe IDs may use 64 characters") }
+    let k = recipe_key(name)
+    let old_val: std.json.Value = match p.recipes.get_view(k) { .Some(v) => jclone(v), .None => jnull() }
+    if !(old_val is .Null) {
+        if jget_str(old_val, "kind") != .Some("pcg") || jget_u64(old_val, "version") != .Some(1u64) {
+            fail pcg_err("Geometry ID already used by a different recipe")
+        }
+    }
+    let spec: std.json.Value = match jget(args, "recipe") {
+        .Some(rv) => if rv is .Null { jget(old_val, "spec") ?? jnull() } else { move rv }
+        .None => jget(old_val, "spec") ?? jnull()
+    }
+    if spec is .Null { fail pcg_err("Provide a PCG graph recipe") }
+    let graph = PcgGraph.from_json(spec)?
+
+    // Optional UE6-T2-C modes (args override recipe; 100% no-op when omitted/disabled).
+    let higen_opt: Option<PcgHiGenOptions> = match jget(args, "higen") {
+        .Some(hv) => {
+            let ho = PcgHiGenOptions.from_json(hv)?
+            if ho.enabled { .Some(move ho) } else { .None }
+        }
+        .None => graph.higen.take()
+    }
+    let hlod_opt: Option<PcgHlodOptions> = match jget(args, "hlod") {
+        .Some(hv) => {
+            let ho = PcgHlodOptions.from_json(hv)?
+            if ho.enabled { .Some(move ho) } else { .None }
+        }
+        .None => graph.hlod.take()
+    }
+    let gpu_opt: Option<PcgGpuPlanOptions> = match jget(args, "gpuPlan") {
+        .Some(gv) => {
+            let go = PcgGpuPlanOptions.from_json(gv)?
+            if go.enabled { .Some(move go) } else { .None }
+        }
+        .None => graph.gpu_plan.take()
+    }
+
+    let prior = originals_map(old_val)
+    let need_space = graph.needs_space()
+    let eval = if graph.nodes.is_empty() && (!(higen_opt is .None) || !(gpu_opt is .None)) {
+        PcgResult {
+            spawns: Vec.new<PcgSpawn>()
+            stats: pe_codec.SortedMap.new<PcgNodeStats>()
+            bounds: [-32.0f32, -32.0f32, 32.0f32, 32.0f32]
+            sink_count: 0u64
+        }
+    } else if prior.is_empty() {
+        let space_opt: Option<AuthoredSpace> = if need_space { .Some(AuthoredSpace.new(p)?) } else { .None }
+        graph.evaluate(p, space_opt)?
+    } else {
+        let clean = p.clone_project()
+        let kept = Vec.with_capacity<Entity>(clean.entities.len())
+        for i in 0u64..clean.entities.len() {
+            if !prior.contains(clean.entities[i].id) { kept.push(clean.entities[i].clone_entity()) }
+        }
+        clean.entities = move kept
+        let space_opt: Option<AuthoredSpace> = if need_space { .Some(AuthoredSpace.new(clean)?) } else { .None }
+        graph.evaluate(clean, space_opt)?
+    }
+
+    let wt = p.terrain.to_world_eval()
+    let has_ground = p.terrain.form != .Void
+    let multi_sink = eval.sink_count > 1u64
+    let outputs = Vec.with_capacity<Entity>(eval.spawns.len())
+    let new_bind_keys = Vec.with_capacity<str>(eval.spawns.len())
+    let new_bind_vals = Vec.with_capacity<InstanceRecord>(eval.spawns.len())
+    let spawned_roots: u64 = 0u64
+
+    // Cache expanded prefab trees + pre-encoded canonical original JSON once per prefab name!
+    let exp_cache = pe_codec.SortedMap.new<CachedPrefab>()
+
+    for si in 0u64..eval.spawns.len() {
+        let sp = eval.spawns[si]
+        let raw_root = if multi_sink { "$name--${sp.node_id}--${sp.slot}" } else { "$name--${sp.slot}" }
+        let root_id = if raw_root.len() <= 80u64 && pe_plugin.valid_id(raw_root) {
+            move raw_root
+        } else {
+            let keep = min_u64(name.len(), 54u64)
+            let fp = pe_codec.digest_str("$name|${sp.node_id}|${sp.slot}")
+            "${name[0u64..keep]}--p_${fp[0u64..18u64]}"
+        }
+        if !exp_cache.contains(sp.prefab) {
+            let ex = p.expand_prefab(sp.prefab)?
+            let rraw: Option<str> = .None
+            let om = pe_codec.SortedMap.with_capacity<str>(ex.len())
+            for ei in 0u64..ex.len() {
+                if ex[ei].path.is_empty() {
+                    let rb = std.bytes.Bytes.with_capacity(256u64)
+                    push_components_canonical(mut rb, ex[ei].components)
+                    rraw = .Some(std.text.from_utf8_lossy(rb.view_of()))
+                }
+                let _ = om.insert(ex[ei].path.clone(), encode_prefab_node_original_canonical(ex[ei]))
+            }
+            let (oks, ovs) = om.into_parts()
+            let _ = exp_cache.insert(sp.prefab.clone(), CachedPrefab {
+                nodes: move ex, root_orig_raw: move rraw, orig_keys: move oks, orig_raws: move ovs,
+            })
+        }
+        let .Some(cached) = exp_cache.get_view(sp.prefab) else {
+            fail pcg_err("Unknown prefab ${sp.prefab}")
+        }
+        let expanded = cached.nodes
+        if expanded.len() > 1u64 && sp.transform.scale != [1.0f32, 1.0f32, 1.0f32] {
+            fail pcg_err("PCG spawnPrefab ${sp.node_id}: nested prefab ${sp.prefab} with children requires unit scale [1,1,1]")
+        }
+        let norm_ovs = pe_codec.SortedMap.new<std.json.Value>()
+        if !sp.overrides.is_empty() {
+            let valid_paths = pe_codec.SortedMap.new<bool>()
+            for ei in 0u64..expanded.len() { let _ = valid_paths.insert(expanded[ei].path.clone(), true) }
+            for oi in 0u64..sp.overrides.len() {
+                let .Some(ovk) = sp.overrides.key_at(oi) else { continue }
+                let target = if ovk.is_empty() || (ovk == "root" && !valid_paths.contains("root")) { "" } else { ovk.to_owned() }
+                if !valid_paths.contains(target) {
+                    fail pcg_err("PCG spawnPrefab ${sp.node_id}: unknown prefab node $target in ${sp.prefab}")
+                }
+                if sp.overrides.val_at_view(oi) is .Some(ov) {
+                    let _ = norm_ovs.insert(move target, jclone(ov))
+                }
+            }
+        }
+        let stored_ovs = pe_codec.SortedMap.new<std.json.Value>()
+        let single_root = expanded.len() == 1u64 && expanded[0u64].path.is_empty()
+        let node_ids = if single_root {
+            let nks = Vec.with_capacity<str>(1u64); nks.push("")
+            let nvs = Vec.with_capacity<str>(1u64); nvs.push(root_id.clone())
+            pe_codec.SortedMap.from_sorted(move nks, move nvs)
+        } else {
+            pe_codec.SortedMap.with_capacity<str>(expanded.len())
+        }
+        for ni in 0u64..expanded.len() {
+            let node = expanded[ni]
+            let eid = if single_root { root_id.clone() } else { pcg_node_entity_id(root_id, node.path)? }
+            let par: Option<str> = if node.path.is_empty() { .None } else {
+                let pp = node.parent ?? ""
+                let .Some(peid) = node_ids.get_cloned(pp) else { fail pcg_err("missing parent node in PCG prefab expansion") }
+                .Some(move peid)
+            }
+            let comps = node.components.clone_components()
+            let tags = Vec.with_capacity<str>(node.tags.len() + sp.tags.len() + 1u64)
+            for ti in 0u64..node.tags.len() { tags.push(node.tags[ti].clone()) }
+            if node.path.is_empty() {
+                let tr = sp.transform
+                let pos = tr.translation
+                if has_ground { pos[1u64] = pos[1u64] - wt.height(pos[0u64], pos[2u64]) }
+                let q = pe_math.Quat.from_array(tr.rotation).normalize()
+                    .mul_quat(pe_math.Quat.from_array(comps.transform.rotation).normalize())
+                    .normalize()
+                comps.transform = Transform {
+                    translation: pos, rotation: q.to_array(),
+                    scale: [
+                        tr.scale[0u64] * comps.transform.scale[0u64],
+                        tr.scale[1u64] * comps.transform.scale[1u64],
+                        tr.scale[2u64] * comps.transform.scale[2u64],
+                    ],
+                }
+                if comps.prop is .Some(_) {
+                    comps.prop = .Some(Prop { variant: sp.variation % 100u32 })
+                }
+                for ti in 0u64..sp.tags.len() {
+                    let has = false
+                    for k2 in 0u64..tags.len() { if tags[k2] == sp.tags[ti] { has = true; break } }
+                    if !has { tags.push(sp.tags[ti].clone()) }
+                }
+                let has_name = false
+                for k2 in 0u64..tags.len() { if tags[k2] == name { has_name = true; break } }
+                if !has_name { tags.push(name.clone()) }
+            }
+            if !single_root {
+                let _ = node_ids.insert(node.path.clone(), eid.clone())
+            }
+            let ent = Entity { id: move eid, name: node.name.clone(), parent: move par, tags: move tags, components: move comps }
+            if !norm_ovs.is_empty() {
+                if norm_ovs.get_view(node.path) is .Some(ov) {
+                    apply_pcg_override(mut ent, ov)?
+                    let _ = stored_ovs.insert(node.path.clone(), jclone(ov))
+                }
+            }
+            outputs.push(move ent)
+        }
+        let or_ks = Vec.with_capacity<str>(cached.orig_keys.len())
+        let or_vs = Vec.with_capacity<str>(cached.orig_raws.len())
+        for oi in 0u64..cached.orig_keys.len() {
+            or_ks.push(cached.orig_keys[oi].clone())
+            or_vs.push(cached.orig_raws[oi].clone())
+        }
+        let root_raw_c: Option<str> = match cached.root_orig_raw { .Some(s) => .Some(s.clone()), .None => .None }
+        new_bind_keys.push(move root_id)
+        new_bind_vals.push(InstanceRecord {
+            prefab: sp.prefab.clone(),
+            node_ids: move node_ids,
+            overrides: move stored_ovs,
+            original_raw: move root_raw_c,
+            originals_raw: pe_codec.SortedMap.from_sorted(move or_ks, move or_vs),
+        })
+        spawned_roots += 1u64
+    }
+
+    let stats_o = JObj.with_capacity(eval.stats.len())
+    for i in 0u64..eval.stats.len() {
+        if eval.stats.key_at(i) is .Some(sk) && eval.stats.val_at_view(i) is .Some(ns) {
+            stats_o.push_unique(sk.to_owned(), ns.to_json())
+        }
+    }
+    let info_o = JObj.new()
+    info_o.put("entities", ju64(outputs.len()))
+    info_o.put("instances", ju64(spawned_roots))
+    info_o.put("nodes", stats_o.build())
+
+    let higen_cells = Vec.new<HlodCellInput>()
+    let higen_assets = Vec.new<HlodMeshAsset>()
+    let higen_mats = Vec.new<HlodMaterialSpec>()
+    if higen_opt is .Some(hopts) {
+        let (hrep, hcells, hassets, hmats) = pcg_run_higen_report(graph.seed, p, hopts, eval.bounds)?
+        info_o.put("higen", move hrep)
+        higen_cells = move hcells
+        higen_assets = move hassets
+        higen_mats = move hmats
+    }
+    if gpu_opt is .Some(gopts) {
+        let grep = pcg_run_gpu_plan_report(graph, p, gopts, eval.bounds)?
+        info_o.put("gpuPlan", move grep)
+    }
+    let cooked_hlod_doc: Option<std.json.Value> = .None
+    if hlod_opt is .Some(lopts) {
+        let cell_sz = lopts.cell_size
+        let lrep = pcg_run_hlod_report(
+            p, eval.spawns.view_of(), higen_cells.view_of(),
+            higen_assets.view_of(), higen_mats.view_of(), lopts,
+        )?
+        let (enriched_lrep, hlod_doc) = pcg_build_cooked_hlod_bundle(name, lrep, cell_sz)
+        info_o.put("hlod", move enriched_lrep)
+        cooked_hlod_doc = .Some(move hlod_doc)
+    }
+
+    let before_world = pe_codec.SortedMap.new<pe_math.Mat4>()
+    for i in 0u64..p.entities.len() {
+        if p.entities[i].parent is .Some(_) {
+            let _ = before_world.insert(p.entities[i].id.clone(), p.entity_matrix(p.entities[i]))
+        }
+    }
+    let report = instances_sync(mut p, args, SyncBatch {
+        kind: "pcg", spec: move spec, info: info_o.build(), bounds: eval.bounds, outputs: move outputs,
+    })?
+    if cooked_hlod_doc is .Some(doc) {
+        let _ = p.recipes.insert(hlod_recipe_key(name), move doc)
+    } else {
+        let _ = p.recipes.remove(hlod_recipe_key(name))
+    }
+    detach_orphaned_children(mut p, before_world)
+
+    // O(M log M) instance binding update & live-entity prune (avoids rebuilding node_ids when all live)
+    let (old_ik, old_iv) = p.instances.into_parts()
+    let merged_keys = Vec.with_capacity<str>(old_ik.len() + new_bind_keys.len())
+    let merged_vals = Vec.with_capacity<InstanceRecord>(old_ik.len() + new_bind_keys.len())
+    if old_ik.is_empty() && prior.is_empty() {
+        merged_keys = move new_bind_keys
+        merged_vals = move new_bind_vals
+    } else {
+        let live = std.Set.with_capacity<str>(p.entities.len())
+        for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone()) }
+        let old_slots = Vec.with_capacity<Option<InstanceRecord>>(old_iv.len())
+        for v in move old_iv { old_slots.push(.Some(move v)) }
+        let existing_live = std.Set.with_capacity<str>(old_ik.len())
+        for i in 0u64..old_ik.len() {
+            let k_old = old_ik[i]
+            if live.contains(k_old) {
+                if old_slots[i].take() is .Some(v_old) {
+                    let _ = existing_live.insert(k_old.clone())
+                    merged_keys.push(k_old.clone())
+                    merged_vals.push(move v_old)
+                }
+            }
+        }
+        let new_slots = Vec.with_capacity<Option<InstanceRecord>>(new_bind_vals.len())
+        for v in move new_bind_vals { new_slots.push(.Some(move v)) }
+        for i in 0u64..new_bind_keys.len() {
+            let rid = new_bind_keys[i]
+            if live.contains(rid) && !existing_live.contains(rid) {
+                if new_slots[i].take() is .Some(b) {
+                    let _ = existing_live.insert(rid.clone())
+                    let all_nodes_live = true
+                    for ni in 0u64..b.node_ids.len() {
+                        if b.node_ids.val_at_view(ni) is .Some(nv) {
+                            if !live.contains(nv.to_owned()) { all_nodes_live = false; break }
+                        }
+                    }
+                    if !all_nodes_live {
+                        let (nks_old, nvs_old) = b.node_ids.into_parts()
+                        let nks = Vec.with_capacity<str>(nks_old.len())
+                        let nvs = Vec.with_capacity<str>(nvs_old.len())
+                        for ni in 0u64..nks_old.len() {
+                            if live.contains(nvs_old[ni]) {
+                                nks.push(nks_old[ni].clone())
+                                nvs.push(nvs_old[ni].clone())
+                            }
+                        }
+                        b.node_ids = pe_codec.SortedMap.from_sorted(move nks, move nvs)
+                    }
+                    merged_keys.push(rid.clone())
+                    merged_vals.push(move b)
+                }
+            }
+        }
+    }
+    let mn = merged_keys.len()
+    let order = Vec.with_capacity<u64>(mn)
+    for i in 0u64..mn { order.push(i) }
+    sort_key_indices(mut order, merged_keys.view_of())
+    let slot_opt = Vec.with_capacity<Option<InstanceRecord>>(mn)
+    for v in move merged_vals { slot_opt.push(.Some(move v)) }
+    let final_k = Vec.with_capacity<str>(mn)
+    let final_v = Vec.with_capacity<InstanceRecord>(mn)
+    for i in 0u64..mn {
+        let idx = order[i]
+        if slot_opt[idx].take() is .Some(rec) {
+            final_k.push(merged_keys[idx].clone())
+            final_v.push(move rec)
+        }
+    }
+    p.instances = pe_codec.SortedMap.from_sorted(move final_k, move final_v)
+    report
+}
+
+pub fn pcg_remove(mut p: PcgProject, name: str) -> std.json.Value fails { PcgError } {
+    let before_world = pe_codec.SortedMap.new<pe_math.Mat4>()
+    for i in 0u64..p.entities.len() {
+        if p.entities[i].parent is .Some(_) {
+            let _ = before_world.insert(p.entities[i].id.clone(), p.entity_matrix(p.entities[i]))
+        }
+    }
+    let report = instances_remove(mut p, name)?
+    let _ = p.recipes.remove(hlod_recipe_key(name))
+    detach_orphaned_children(mut p, before_world)
+    let live = std.Set.with_capacity<str>(p.entities.len())
+    for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone()) }
+    let (old_ik, old_iv) = p.instances.into_parts()
+    let old_slots = Vec.with_capacity<Option<InstanceRecord>>(old_iv.len())
+    for v in move old_iv { old_slots.push(.Some(move v)) }
+    let kept_k = Vec.with_capacity<str>(old_ik.len())
+    let kept_v = Vec.with_capacity<InstanceRecord>(old_ik.len())
+    for i in 0u64..old_ik.len() {
+        let ik = old_ik[i]
+        if live.contains(ik) {
+            if old_slots[i].take() is .Some(iv) {
+                kept_k.push(ik.clone())
+                kept_v.push(move iv)
+            }
+        }
+    }
+    p.instances = pe_codec.SortedMap.from_sorted(move kept_k, move kept_v)
+    report
+}
+
+// ============================================================================
+// Top-Level Dispatch (`inspect_at`, `edit_op`, `fit_op`, `example_apply`)
+// ============================================================================
+
+priv fn evaluate_single_item(p: PcgProject, op: str, item: std.json.Value, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let t = p.terrain
+    if op == "geometry.random" {
+        let req = RandomRequest.from_json(item)?
+        return req.draw()?.to_json()
+    }
+    if op == "geometry.curve" {
+        jcheck_fields(item, ["curve", "sampling"], "CurveInput")?
+        let .Some(cv) = jget(item, "curve") else { fail pcg_err("geometry.curve requires curve") }
+        let curve = Curve.from_json(cv)?
+        let samp = match jget(item, "sampling") {
+            .Some(sv) => if sv is .Null { Sampling.default() } else { Sampling.from_json(sv)? }
+            .None => Sampling.default()
+        }
+        let arc = curve.prepare(t)?
+        let samples = arc.samples(samp)?
+        let sl = Vec.with_capacity<std.json.Value>(samples.len())
+        for i in 0u64..samples.len() { sl.push(samples[i].to_json()) }
+        let o = JObj.new()
+        o.put("length", jf64(arc.length()))
+        o.put("intervals", ju64(arc.intervals()))
+        o.put("samples", jlist(move sl))
+        return o.build()
+    }
+    if op == "geometry.sweep" {
+        let sw = Sweep.from_json(item)?
+        let prod = MeshProduct.from_sweep(sw, t)?
+        return mesh_report(prod, args)?
+    }
+    if op == "geometry.polygon" {
+        let poly = Polygon.from_json(item)?
+        let res = poly.build(t)?
+        let holes: u64 = 0u64
+        let regs_j = Vec.with_capacity<std.json.Value>(res.regions.len())
+        for i in 0u64..res.regions.len() {
+            holes += res.regions[i].holes.len()
+            regs_j.push(res.regions[i].to_json())
+        }
+        let paths_j = Vec.with_capacity<std.json.Value>(res.paths.len())
+        for i in 0u64..res.paths.len() {
+            let rpts = res.paths[i].pts.view_of()
+            let pl = Vec.with_capacity<std.json.Value>(rpts.len())
+            for j in 0u64..rpts.len() {
+                let pt = Vec.with_capacity<std.json.Value>(2u64)
+                pt.push(jf64(rpts[j][0u64]))
+                pt.push(jf64(rpts[j][1u64]))
+                pl.push(jlist(move pt))
+            }
+            paths_j.push(jlist(move pl))
+        }
+        let o = JObj.new()
+        o.put("area", jf64(res.area()))
+        o.put("regions", jlist(move regs_j))
+        o.put("paths", jlist(move paths_j))
+        o.put("collapsed", jbool(res.collapsed))
+        o.put("holes", ju64(holes))
+        if res.mesh is .Some(m) {
+            let mr = mesh_report(MeshProduct.single(move m), args)?
+            if jget(mr, "levels") is .Some(lv) { o.put("levels", move lv) }
+        }
+        return o.build()
+    }
+    if op == "geometry.convex" || op == "geometry.compound" {
+        jcheck_fields(item, ["shape", "mass", "centerOfMass"], "MassInput")?
+        let .Some(sv) = jget(item, "shape") else { fail pcg_err("$op requires shape") }
+        let shape = Shape.from_json(sv)?
+        let mass = jget_f32(item, "mass") ?? 1.0f32
+        let pivot = match jget(item, "centerOfMass") {
+            .Some(cv) => j_as_vec3_f32(cv) ?? [0.0f32, 0.0f32, 0.0f32]
+            .None => [0.0f32, 0.0f32, 0.0f32]
+        }
+        if op == "geometry.compound" {
+            return shape.compound_properties(mass, pivot)?.to_json()
+        }
+        return shape.convex_properties(mass, pivot)?.to_json()
+    }
+    if op == "geometry.ragdoll" {
+        return assemble_ragdoll_json(item)?
+    }
+    if op == "geometry.mesh" {
+        let raw_hlod = match jget(item, "hlod") {
+            .Some(v) => v
+            .None => jget(args, "hlod") ?? jnull()
+        }
+        let hlod_opts = PcgHlodOptions.from_json(raw_hlod)?
+        let clean_item = if jhas(item, "hlod") { jremove(jclone(item), "hlod") } else { item }
+        let rec = GeometryRecipe.from_json(clean_item)?
+        let prod = rec.build(t)?
+        let rep = mesh_report(prod, args)?
+        if hlod_opts.enabled && !prod.levels.is_empty() {
+            let hrep = pcg_mesh_hlod_report(prod.levels[0u64], hlod_opts, raw_hlod)?
+            rep = jset(rep, "hlod", move hrep)
+        }
+        return rep
+    }
+    fail pcg_err("Unknown geometry query $op")
+}
+
+/// Bulk paginated read entrypoint (`lib.rs::inspect_at`).
+pub fn inspect_at(p: PcgProject, revision: str, op: str, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    if op == "geometry.layers" { return layers_inspect(p, revision, args)? }
+    if op == "geometry.inspect" {
+        let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.inspect requires id") }
+        let name = check_pcg_id(raw_id)?
+        if p.recipes.get_view(recipe_key(name)) is .Some(rec) {
+            let kind = jget_str(rec, "kind") ?? ""
+            if kind == "interior" { return interior_inspect(p, revision, name, args)? }
+            if kind == "instances" || kind == "collision" || kind == "pcg" {
+                return instances_inspect(p, revision, name, args)?
+            }
+        }
+        return recipes_inspect(p, revision, args)?
+    }
+    let .Some(.List { items }) = jget(args, "items") else { fail pcg_err("Expected geometry items") }
+    if items.len() == 0u64 || items.len() > 128u64 { fail pcg_err("Expected 1–128 requests") }
+
+    let bind_cache: Option<str> = .None
+    let start: u64 = 0u64
+    if jget_str(args, "cursor") is .Some(cursor) {
+        let bind_o = JObj.with_capacity(6u64)
+        bind_o.push_unique("buffers", jbool(jget_flag(args, "buffers")))
+        bind_o.push_unique("items", jget(args, "items") ?? jlist(Vec.new<std.json.Value>()))
+        bind_o.push_unique("level", jget(args, "level") ?? jnull())
+        bind_o.push_unique("op", jstr(op))
+        bind_o.push_unique("revision", jstr(revision))
+        bind_o.push_unique("slice", jget(args, "slice") ?? jnull())
+        let bind = jfingerprint(bind_o.build())
+        let cb: [u8] = cursor
+        let colon: i64 = -1i64
+        let k = cb.len()
+        while k > 0u64 {
+            k -= 1u64
+            if cb[k] == 58u8 { colon = k.to_i64(); break }
+        }
+        if colon < 0i64 { fail pcg_err("Invalid geometry cursor") }
+        let key_part = cursor[0u64..colon.to_u64()]
+        let off_part = cursor[(colon.to_u64() + 1u64)..cursor.len()]
+        if key_part != bind { fail pcg_err("Geometry inputs or revision changed. Restart the query") }
+        let off = std.num.parse_i64(off_part) catch {
+            std.Malformed { .. } => fail pcg_err("Invalid geometry cursor offset")
+            std.Overflow { .. } => fail pcg_err("Invalid geometry cursor offset")
+        }
+        if off < 0i64 || off.to_u64() >= items.len() { fail pcg_err("Invalid geometry cursor offset") }
+        start = off.to_u64()
+        bind_cache = .Some(move bind)
+    }
+    let limit = jget_u64(args, "limit") ?? 64u64
+    if limit < 1u64 || limit > 128u64 { fail pcg_err("Limit is 1–128 requests") }
+
+    let need_space = op == "geometry.query" || op == "geometry.sample" || op == "geometry.scatter"
+    let space_opt: Option<AuthoredSpace> = if need_space { .Some(AuthoredSpace.new(p)?) } else { .None }
+    let rows = Vec.new<std.json.Value>()
+    let bytes: u64 = 0u64
+    let end_limit = min_u64(items.len(), start + limit)
+    for idx in start..end_limit {
+        let item = items[idx]
+        let row = if space_opt is .Some(space) {
+            if op == "geometry.sample" {
+                space.sample_json(item)?
+            } else if op == "geometry.scatter" {
+                instances_preview(p, space, item, args)?
+            } else {
+                let qtype = jget_str(item, "type") ?? ""
+                if qtype == "nearest" || qtype == "region" {
+                    space.query_json(item)?
+                } else {
+                    let pq = PhysicsQuery.from_json(item)?
+                    let hits = space.physics.query(p.terrain, pq)?
+                    let hl = Vec.with_capacity<std.json.Value>(hits.len())
+                    for hi in 0u64..hits.len() { hl.push(hits[hi].to_json()) }
+                    let ho = JObj.new()
+                    ho.put("hits", jlist(move hl))
+                    ho.build()
+                }
+            }
+        } else if op == "geometry.collision" {
+            collision_preview(p, item, args)?
+        } else {
+            evaluate_single_item(p, op, item, args)?
+        }
+        let sz = jencode_canonical(row).len()
+        if bytes + sz > 960u64 * 1024u64 {
+            if rows.is_empty() {
+                fail pcg_err("Result for items[$idx] exceeds 960 KiB. Reduce sample count or request a mesh slice")
+            }
+            break
+        }
+        rows.push(move row)
+        bytes += sz
+    }
+    let end = start + rows.len()
+    let o = JObj.with_capacity(6u64)
+    if end < items.len() {
+        let bind = match bind_cache {
+            .Some(b) => b
+            .None => {
+                let bind_o = JObj.with_capacity(6u64)
+                bind_o.push_unique("buffers", jbool(jget_flag(args, "buffers")))
+                bind_o.push_unique("items", jget(args, "items") ?? jlist(Vec.new<std.json.Value>()))
+                bind_o.push_unique("level", jget(args, "level") ?? jnull())
+                bind_o.push_unique("op", jstr(op))
+                bind_o.push_unique("revision", jstr(revision))
+                bind_o.push_unique("slice", jget(args, "slice") ?? jnull())
+                jfingerprint(bind_o.build())
+            }
+        }
+        o.push_unique("cursor", jstr("$bind:$end"))
+    } else {
+        o.push_unique("cursor", jnull())
+    }
+    o.push_unique("offset", ju64(start))
+    o.push_unique("revision", jstr(revision))
+    o.push_unique("rows", jlist(move rows))
+    o.push_unique("total", ju64(items.len()))
+    o.push_unique("truncated", jbool(end < items.len()))
+    o.build()
+}
+
+pub fn fit_op(mut p: PcgProject, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    collision_generate(mut p, args)?
+}
+
+pub fn edit_op(mut p: PcgProject, op: str, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    if op == "geometry.layer" { return layers_edit(mut p, args)? }
+    if op == "geometry.generate" { return recipes_generate(mut p, args)? }
+    if op == "geometry.instance" { return instances_generate(mut p, args)? }
+    if op == "geometry.pcg" { return pcg_generate(mut p, args)? }
+    if op == "geometry.interior" { return interior_generate(mut p, args)? }
+    if op == "geometry.fit" { return collision_generate(mut p, args)? }
+    if op == "geometry.remove" {
+        let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.remove requires id") }
+        let name = check_pcg_id(raw_id)?
+        let kind = match p.recipes.get_view(recipe_key(name)) {
+            .Some(v) => jget_str(v, "kind") ?? "geometry"
+            .None => "geometry"
+        }
+        if kind == "interior" { return interior_remove(mut p, name)? }
+        if kind == "pcg" { return pcg_remove(mut p, name)? }
+        if kind == "instances" || kind == "collision" { return instances_remove(mut p, name)? }
+        return recipes_remove(mut p, name)?
+    }
+    fail pcg_err("Unknown geometry edit $op")
+}
+
+/// Populates executable example inputs for all 21 `geometry.*` commands (`examples.rs::apply`).
+pub fn example_apply(name: str, ex: std.json.Value) -> std.json.Value {
+    let curve_j = "{\"kind\":\"catmullRom\",\"points\":[[-4,0.2,1],[0,0.2,0],[4,0.2,1]],\"widths\":[1,1.25,1]}"
+    let sweep_j = "{\"curve\":$curve_j,\"profile\":[[-1,0],[0,0.03],[1,0]],\"segments\":32,\"lods\":[16,8]}"
+    let state_j = "{\"seed\":18,\"stream\":\"grove\"}"
+    let scatter_j = "{\"state\":$state_j,\"count\":24,\"bounds\":[-10,-10,10,10],\"spacing\":1.5}"
+    let visual_j = "{\"kind\":\"box\",\"size\":[1,2,3],\"translation\":[0,1,0]}"
+    let fit_j = "{\"visual\":$visual_j,\"settings\":{\"kind\":\"hull\"}}"
+
+    let patch_str: Option<str> = if name == "geometry.curve" {
+        .Some("{\"items\":[{\"curve\":$curve_j,\"sampling\":{\"fractions\":[0,0.5,1]}}]}")
+    } else if name == "geometry.sweep" {
+        .Some("{\"items\":[$sweep_j]}")
+    } else if name == "geometry.polygon" {
+        .Some("{\"items\":[{\"op\":\"triangulate\",\"regions\":[{\"outer\":[[-5,-5],[5,-5],[5,5],[-5,5]],\"holes\":[[[-1,-1],[-1,1],[1,1],[1,-1]]]}]}]}")
+    } else if name == "geometry.random" {
+        .Some("{\"items\":[{\"state\":$state_j,\"count\":10,\"distribution\":{\"type\":\"uniform\"}}]}")
+    } else if name == "geometry.sample" {
+        .Some("{\"items\":[{\"points\":[[0,0],[5,5]],\"radius\":0.4,\"overhead\":4}]}")
+    } else if name == "geometry.query" {
+        .Some("{\"items\":[{\"type\":\"nearest\",\"origin\":[0,0,0],\"filter\":{\"limit\":8}}]}")
+    } else if name == "geometry.mesh" {
+        .Some("{\"items\":[{\"mesh\":{\"positions\":[[0,0,0],[0,0,1],[1,0,0]],\"indices\":[0,1,2]}}]}")
+    } else if name == "geometry.scatter" {
+        .Some("{\"items\":[$scatter_j]}")
+    } else if name == "geometry.compound" {
+        .Some("{\"items\":[{\"shape\":{\"type\":\"compound\",\"parts\":[{\"type\":\"convex\",\"vertices\":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],\"triangles\":[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]},{\"type\":\"convex\",\"vertices\":[[0,0,0],[0,1,0],[1,0,0],[0,0,-1]],\"triangles\":[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]}]},\"mass\":2}]}")
+    } else if name == "geometry.convex" {
+        .Some("{\"items\":[{\"shape\":{\"type\":\"convex\",\"vertices\":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],\"triangles\":[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]},\"mass\":2}]}")
+    } else if name == "geometry.ragdoll" {
+        .Some("{\"items\":[{\"bones\":[{\"name\":\"Hips\",\"translation\":[0,1,0]},{\"name\":\"Spine\",\"parent\":0,\"translation\":[0,1.15,0]},{\"name\":\"Head\",\"parent\":1,\"translation\":[0,1.55,0]},{\"name\":\"LeftUpLeg\",\"parent\":0,\"translation\":[0.09,0.93,0]},{\"name\":\"LeftLeg\",\"parent\":3,\"translation\":[0.09,0.5,0]},{\"name\":\"LeftFoot\",\"parent\":4,\"translation\":[0.09,0.08,0]}],\"options\":{\"prefix\":\"hero\",\"mass\":70}}]}")
+    } else if name == "geometry.collision" {
+        .Some("{\"items\":[$fit_j]}")
+    } else if name == "geometry.generate" {
+        .Some("{\"id\":\"trail\",\"recipe\":{\"sweep\":$sweep_j,\"collision\":true,\"collisionLod\":1}}")
+    } else if name == "geometry.instance" {
+        .Some("{\"id\":\"grove\",\"recipe\":{\"scatter\":$scatter_j,\"visual\":$visual_j}}")
+    } else if name == "geometry.interior" {
+        .Some("{\"id\":\"cottage\",\"prefab\":\"cottage\",\"blueprint\":{\"storeyHeight\":3.0,\"floors\":[{\"rooms\":[{\"id\":\"hall\",\"bounds\":[-3,-3,3,3]}],\"walls\":[{\"id\":\"north\",\"from\":[-3,-3],\"to\":[3,-3],\"openings\":[{\"kind\":\"door\",\"at\":3.0,\"width\":1.2,\"height\":2.2}]},{\"id\":\"south\",\"from\":[-3,3],\"to\":[3,3],\"openings\":[{\"kind\":\"window\",\"at\":3.0,\"width\":1.4,\"height\":1.1,\"sillHeight\":0.9}]},{\"id\":\"west\",\"from\":[-3,-3],\"to\":[-3,3]},{\"id\":\"east\",\"from\":[3,-3],\"to\":[3,3]}]},{\"rooms\":[{\"id\":\"loft\",\"bounds\":[-3,-3,3,3]}]}],\"stairs\":[{\"id\":\"main\",\"fromFloor\":0,\"toFloor\":1,\"from\":[1.5,-2.0],\"to\":[1.5,2.5],\"width\":1.4}],\"fixtures\":[{\"id\":\"hall_lamp\",\"floor\":0,\"at\":[0,2.5,0],\"kind\":\"light\",\"color\":\"#ffddaa\",\"lumens\":240,\"radius\":8}]}}")
+    } else if name == "geometry.pcg" {
+        .Some("{\"id\":\"village\",\"recipe\":{\"seed\":77,\"nodes\":[{\"id\":\"pts\",\"type\":\"sample\",\"bounds\":[-18,-18,18,18],\"count\":4,\"spacing\":10.0},{\"id\":\"flat\",\"type\":\"filter\",\"input\":\"pts\",\"maxSlopeDegrees\":25.0,\"maxWaterDepth\":0.0},{\"id\":\"orient\",\"type\":\"transform\",\"input\":\"flat\",\"yawDegrees\":[0,360]},{\"id\":\"houses\",\"type\":\"spawnPrefab\",\"input\":\"orient\",\"prefab\":\"cottage\",\"maxInstances\":3}]}}")
+    } else if name == "geometry.fit" {
+        .Some("{\"id\":\"solid\",\"recipe\":$fit_j}")
+    } else if name == "geometry.layer" {
+        .Some("{\"id\":\"hill\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":3,\"add\":1}}}")
+    } else {
+        .None
+    }
+
+    let base = jclone(ex)
+    if jget(base, "id") is .Some(_) {
+        base = jset(base, "id", jstr("trail"))
+    }
+    if patch_str is .Some(ps) {
+        if (try parse_json_str(ps)) is .Ok(pv) {
+            if pv is .Object { keys, values } {
+                let n = min_u64(keys.len(), values.len())
+                for i in 0u64..n {
+                    base = jset(base, keys[i], jclone(values[i]))
+                }
+            }
+        }
+    }
+    base
+}

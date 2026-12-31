@@ -1,0 +1,695 @@
+/// The binary form of an archive.
+namespace pe_physics_debugger
+
+// ============================================================================
+// Binary `CVD1` Serializer & Deserializer
+// ============================================================================
+
+priv struct StringInterner {
+    pub list: Vec<str>
+    pub index: pe_codec.SortedMap<u32>
+}
+
+priv fn StringInterner.new() -> StringInterner {
+    StringInterner {
+        list: Vec.new<str>()
+        index: pe_codec.SortedMap.new<u32>()
+    }
+}
+
+priv fn StringInterner.intern(mut t: StringInterner, s: str) -> u32 {
+    if t.index.get_cloned(s) is .Some(id) { return id }
+    let id = t.list.len().to_u32()
+    t.list.push(s.clone())
+    let _ = t.index.insert(s.clone(), id)
+    id
+}
+
+priv fn StringInterner.intern_opt(mut t: StringInterner, s: Option<str>) -> u32 {
+    match s {
+        .Some(v) => t.intern(v)
+        .None => CVD_NO_STRING
+    }
+}
+
+priv fn cvd_push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn cvd_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn cvd_push_u64(mut out: Vec<u8>, v: u64) {
+    cvd_push_u32(mut out, (v & 0xffffffffu64).to_u32())
+    cvd_push_u32(mut out, ((v >> 32u64) & 0xffffffffu64).to_u32())
+}
+
+priv fn cvd_push_f32(mut out: Vec<u8>, v: f32) {
+    cvd_push_u32(mut out, std.f32.to_bits(v))
+}
+
+priv fn cvd_push_f32_3(mut out: Vec<u8>, a: [f32; 3]) {
+    cvd_push_f32(mut out, a[0u64])
+    cvd_push_f32(mut out, a[1u64])
+    cvd_push_f32(mut out, a[2u64])
+}
+
+priv fn cvd_push_f32_4(mut out: Vec<u8>, a: [f32; 4]) {
+    cvd_push_f32(mut out, a[0u64])
+    cvd_push_f32(mut out, a[1u64])
+    cvd_push_f32(mut out, a[2u64])
+    cvd_push_f32(mut out, a[3u64])
+}
+
+priv fn cvd_push_field(mut out: Vec<u8>, f: world.PhysicsField) {
+    cvd_push_u32(mut out, f.id)
+    out.push(if f.enabled { 1u8 } else { 0u8 })
+    match f.lifetime_ticks {
+        .None => out.push(0u8)
+        .Some(rem) => {
+            out.push(1u8)
+            cvd_push_u32(mut out, rem)
+        }
+    }
+    cvd_push_u32(mut out, f.layer_mask)
+    match f.shape {
+        .Sphere { center, radius } => {
+            out.push(0u8)
+            cvd_push_f32_3(mut out, center)
+            cvd_push_f32(mut out, radius)
+        }
+        .OrientedBox { center, half_extents, rotation } => {
+            out.push(1u8)
+            cvd_push_f32_3(mut out, center)
+            cvd_push_f32_3(mut out, half_extents)
+            cvd_push_f32_4(mut out, rotation)
+        }
+        .Cylinder { center, axis, radius, half_height } => {
+            out.push(2u8)
+            cvd_push_f32_3(mut out, center)
+            cvd_push_f32_3(mut out, axis)
+            cvd_push_f32(mut out, radius)
+            cvd_push_f32(mut out, half_height)
+        }
+        .Cone { apex, axis, length, cos_half_angle } => {
+            out.push(3u8)
+            cvd_push_f32_3(mut out, apex)
+            cvd_push_f32_3(mut out, axis)
+            cvd_push_f32(mut out, length)
+            cvd_push_f32(mut out, cos_half_angle)
+        }
+        .HalfSpace { point, normal } => {
+            out.push(4u8)
+            cvd_push_f32_3(mut out, point)
+            cvd_push_f32_3(mut out, normal)
+        }
+        .Global => out.push(5u8)
+    }
+    match f.falloff {
+        .Constant => out.push(0u8)
+        .Linear => out.push(1u8)
+        .Quadratic => out.push(2u8)
+        .InverseSquare { min_dist } => {
+            out.push(3u8)
+            cvd_push_f32(mut out, min_dist)
+        }
+    }
+    match f.op {
+        .RadialForce { magnitude } => { out.push(0u8); cvd_push_f32(mut out, magnitude) }
+        .RadialImpulse { magnitude } => { out.push(1u8); cvd_push_f32(mut out, magnitude) }
+        .DirectionalForce { force } => { out.push(2u8); cvd_push_f32_3(mut out, force) }
+        .DirectionalImpulse { impulse } => { out.push(3u8); cvd_push_f32_3(mut out, impulse) }
+        .Vortex { axis, tangential_accel, centripetal_accel } => {
+            out.push(4u8)
+            cvd_push_f32_3(mut out, axis)
+            cvd_push_f32(mut out, tangential_accel)
+            cvd_push_f32(mut out, centripetal_accel)
+        }
+        .Strain { amount } => { out.push(5u8); cvd_push_f32(mut out, amount) }
+        .Sleep => out.push(6u8)
+        .Wake => out.push(7u8)
+        .Anchor => out.push(8u8)
+        .Disable => out.push(9u8)
+        .Enable => out.push(10u8)
+        .LinearDrag { coefficient } => { out.push(11u8); cvd_push_f32(mut out, coefficient) }
+        .GravityOverride { gravity } => { out.push(12u8); cvd_push_f32_3(mut out, gravity) }
+    }
+}
+
+/// Encodes a `CvdArchive` into canonical `CVD1` binary bytes.
+pub fn encode_archive(a: CvdArchive) -> Vec<u8> {
+    // 1. Pre-intern all strings across frames into a deduplicated string table
+    let interner = StringInterner.new()
+    for fi in 0u64..a.frames.len() {
+        let sf: view CvdStoredFrame = a.frames[fi]
+        for bi in 0u64..sf.keyframe_bodies.len() { let _ = interner.intern(sf.keyframe_bodies[bi].id) }
+        for di in 0u64..sf.body_deltas.len() { let _ = interner.intern(sf.body_deltas[di].id) }
+        for ci in 0u64..sf.contacts.len() {
+            let _ = interner.intern(sf.contacts[ci].a)
+            let _ = interner.intern(sf.contacts[ci].b)
+        }
+        for ji in 0u64..sf.joints.len() {
+            let _ = interner.intern_opt(sf.joints[ji].id)
+            let _ = interner.intern(sf.joints[ji].a)
+            let _ = interner.intern(sf.joints[ji].b)
+        }
+        for qi in 0u64..sf.queries.len() {
+            let _ = interner.intern_opt(sf.queries[qi].hit_body)
+        }
+    }
+
+    let out = Vec.with_capacity<u8>(64u64 + a.frames.len() * 128u64)
+    // Header
+    for i in 0u64..4u64 { out.push(CVD_MAGIC[i]) }
+    cvd_push_u32(mut out, a.version)
+    cvd_push_u32(mut out, a.keyframe_interval)
+    cvd_push_u32(mut out, a.frames.len().to_u32())
+
+    // String table
+    cvd_push_u32(mut out, interner.list.len().to_u32())
+    for si in 0u64..interner.list.len() {
+        let bs: [u8] = interner.list[si]
+        cvd_push_u32(mut out, bs.len().to_u32())
+        out.push_bytes(bs)
+    }
+
+    // Frames
+    for fi in 0u64..a.frames.len() {
+        let sf: view CvdStoredFrame = a.frames[fi]
+        let flags: u8 = 0u8
+        if sf.is_keyframe { flags = flags | FRAME_FLAG_KEYFRAME }
+        if sf.gravity_override is .Some(_) { flags = flags | FRAME_FLAG_GRAVITY }
+        if sf.fields_override is .Some(_) { flags = flags | FRAME_FLAG_FIELDS }
+        if !sf.contacts.is_empty() { flags = flags | FRAME_FLAG_CONTACTS }
+        if !sf.joints.is_empty() { flags = flags | FRAME_FLAG_JOINTS }
+        if !sf.queries.is_empty() { flags = flags | FRAME_FLAG_QUERIES }
+        out.push(flags)
+        cvd_push_u64(mut out, sf.tick)
+
+        if sf.gravity_override is .Some(g) {
+            cvd_push_f32_3(mut out, g)
+        }
+
+        if sf.is_keyframe {
+            cvd_push_u32(mut out, sf.keyframe_bodies.len().to_u32())
+            for bi in 0u64..sf.keyframe_bodies.len() {
+                let b: view world.PhysicsDebugBody = sf.keyframe_bodies[bi]
+                cvd_push_u32(mut out, interner.intern(b.id))
+                cvd_push_u32(mut out, b.index)
+                out.push(pack_body_flags(b.kind, b.enabled, b.sleeping, b.grounded))
+                cvd_push_u32(mut out, b.layer)
+                cvd_push_f32(mut out, b.mass)
+                cvd_push_f32_3(mut out, b.translation)
+                cvd_push_f32_4(mut out, b.rotation)
+                cvd_push_f32_3(mut out, b.velocity)
+                cvd_push_f32_3(mut out, b.angular_velocity)
+            }
+        } else {
+            cvd_push_u32(mut out, sf.body_deltas.len().to_u32())
+            for di in 0u64..sf.body_deltas.len() {
+                let d: view CvdBodyDelta = sf.body_deltas[di]
+                cvd_push_u32(mut out, interner.intern(d.id))
+                cvd_push_u16(mut out, d.mask)
+                if (d.mask & BODY_DELTA_REMOVED) != 0u16 {
+                    // No payload bytes
+                } else if (d.mask & BODY_DELTA_ADDED) != 0u16 {
+                    cvd_push_u32(mut out, d.index)
+                    out.push(pack_body_flags(d.kind, d.enabled, d.sleeping, d.grounded))
+                    cvd_push_u32(mut out, d.layer)
+                    cvd_push_f32(mut out, d.mass)
+                    cvd_push_f32_3(mut out, d.translation)
+                    cvd_push_f32_4(mut out, d.rotation)
+                    cvd_push_f32_3(mut out, d.velocity)
+                    cvd_push_f32_3(mut out, d.angular_velocity)
+                } else {
+                    if (d.mask & BODY_DELTA_INDEX) != 0u16 { cvd_push_u32(mut out, d.index) }
+                    if (d.mask & BODY_DELTA_FLAGS) != 0u16 {
+                        out.push(pack_body_flags(d.kind, d.enabled, d.sleeping, d.grounded))
+                    }
+                    if (d.mask & BODY_DELTA_LAYER) != 0u16 { cvd_push_u32(mut out, d.layer) }
+                    if (d.mask & BODY_DELTA_MASS) != 0u16 { cvd_push_f32(mut out, d.mass) }
+                    if (d.mask & BODY_DELTA_TRANSLATION) != 0u16 { cvd_push_f32_3(mut out, d.translation) }
+                    if (d.mask & BODY_DELTA_ROTATION) != 0u16 { cvd_push_f32_4(mut out, d.rotation) }
+                    if (d.mask & BODY_DELTA_VELOCITY) != 0u16 { cvd_push_f32_3(mut out, d.velocity) }
+                    if (d.mask & BODY_DELTA_ANGULAR_VELOCITY) != 0u16 { cvd_push_f32_3(mut out, d.angular_velocity) }
+                }
+            }
+        }
+
+        if !sf.contacts.is_empty() {
+            cvd_push_u32(mut out, sf.contacts.len().to_u32())
+            for ci in 0u64..sf.contacts.len() {
+                let c: view world.PhysicsDebugContact = sf.contacts[ci]
+                cvd_push_u32(mut out, interner.intern(c.a))
+                cvd_push_u32(mut out, interner.intern(c.b))
+                out.push(if c.sensor { 1u8 } else { 0u8 })
+                cvd_push_f32_3(mut out, c.point)
+                cvd_push_f32_3(mut out, c.normal)
+                cvd_push_f32(mut out, c.penetration)
+                cvd_push_f32(mut out, c.normal_impulse)
+                cvd_push_f32(mut out, c.tangent_impulse)
+                cvd_push_f32(mut out, c.closing_speed)
+            }
+        }
+
+        if !sf.joints.is_empty() {
+            cvd_push_u32(mut out, sf.joints.len().to_u32())
+            for ji in 0u64..sf.joints.len() {
+                let j: view world.PhysicsDebugJoint = sf.joints[ji]
+                cvd_push_u32(mut out, j.index)
+                cvd_push_u32(mut out, interner.intern_opt(j.id))
+                cvd_push_u32(mut out, interner.intern(j.a))
+                cvd_push_u32(mut out, interner.intern(j.b))
+                out.push(j.kind_tag)
+                out.push((if j.enabled { 1u8 } else { 0u8 }) | (if j.broken { 2u8 } else { 0u8 }))
+                cvd_push_f32_3(mut out, j.anchor_a)
+                cvd_push_f32_3(mut out, j.anchor_b)
+                cvd_push_f32_3(mut out, j.linear_impulse)
+                cvd_push_f32_3(mut out, j.angular_impulse)
+            }
+        }
+
+        if sf.fields_override is .Some(fs) {
+            cvd_push_u32(mut out, fs.len().to_u32())
+            for i in 0u64..fs.len() {
+                cvd_push_field(mut out, fs[i])
+            }
+        }
+
+        if !sf.queries.is_empty() {
+            cvd_push_u32(mut out, sf.queries.len().to_u32())
+            for qi in 0u64..sf.queries.len() {
+                let q: view world.PhysicsQueryTrace = sf.queries[qi]
+                let qk: u8 = match q.kind { .Ray => 0u8, .Sweep => 1u8, .Overlap => 2u8 }
+                out.push(qk)
+                out.push(if q.hit { 1u8 } else { 0u8 })
+                cvd_push_f32_3(mut out, q.origin)
+                cvd_push_f32_3(mut out, q.dir_or_end)
+                cvd_push_f32(mut out, q.distance)
+                cvd_push_f32_3(mut out, q.hit_point)
+                cvd_push_f32_3(mut out, q.hit_normal)
+                cvd_push_f32(mut out, q.hit_fraction)
+                cvd_push_u32(mut out, interner.intern_opt(q.hit_body))
+            }
+        }
+
+        cvd_push_u64(mut out, sf.digest)
+    }
+
+    out
+}
+
+/// Encodes a slice of `PhysicsDebugFrame`s into a lossless delta-compressed `CVD1` binary stream.
+pub fn encode_stream(frames: [world.PhysicsDebugFrame], keyframe_interval: u32 = 30u32) -> Vec<u8> {
+    let arch = build_archive(frames, keyframe_interval)
+    encode_archive(arch)
+}
+
+priv fn cvd_take(mut pos: u64, len: u64, n: u64) -> Result<u64, str> {
+    if n > len || pos > len - n { return .Err("truncated CVD1 binary stream") }
+    let start = pos
+    pos = pos + n
+    .Ok(start)
+}
+
+priv fn cvd_read_u8(b: [u8], mut pos: u64) -> Result<u8, str> {
+    let o = cvd_take(mut pos, b.len(), 1u64)?
+    .Ok(b[o])
+}
+
+priv fn cvd_read_u16(b: [u8], mut pos: u64) -> Result<u16, str> {
+    let o = cvd_take(mut pos, b.len(), 2u64)?
+    .Ok(b[o].to_u16() | (b[o + 1u64].to_u16() << 8u16))
+}
+
+priv fn cvd_read_u32(b: [u8], mut pos: u64) -> Result<u32, str> {
+    let o = cvd_take(mut pos, b.len(), 4u64)?
+    .Ok(b[o].to_u32() | (b[o + 1u64].to_u32() << 8u32) | (b[o + 2u64].to_u32() << 16u32) | (b[o + 3u64].to_u32() << 24u32))
+}
+
+priv fn cvd_read_u64(b: [u8], mut pos: u64) -> Result<u64, str> {
+    let lo = cvd_read_u32(b, mut pos)?.to_u64()
+    let hi = cvd_read_u32(b, mut pos)?.to_u64()
+    .Ok(lo | (hi << 32u64))
+}
+
+priv fn cvd_read_f32(b: [u8], mut pos: u64) -> Result<f32, str> {
+    let bits = cvd_read_u32(b, mut pos)?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) { return .Err("non-finite f32 in CVD1 stream") }
+    .Ok(v)
+}
+
+priv fn cvd_read_f32_3(b: [u8], mut pos: u64) -> Result<[f32; 3], str> {
+    let x = cvd_read_f32(b, mut pos)?
+    let y = cvd_read_f32(b, mut pos)?
+    let z = cvd_read_f32(b, mut pos)?
+    .Ok([x, y, z])
+}
+
+priv fn cvd_read_f32_4(b: [u8], mut pos: u64) -> Result<[f32; 4], str> {
+    let x = cvd_read_f32(b, mut pos)?
+    let y = cvd_read_f32(b, mut pos)?
+    let z = cvd_read_f32(b, mut pos)?
+    let w = cvd_read_f32(b, mut pos)?
+    .Ok([x, y, z, w])
+}
+
+priv fn cvd_lookup_str(strings: [str], idx: u32) -> Result<str, str> {
+    let i = idx.to_u64()
+    if i >= strings.len() { return .Err("CVD1 string table index ${idx} out of bounds") }
+    .Ok(strings[i].clone())
+}
+
+priv fn cvd_lookup_opt_str(strings: [str], idx: u32) -> Result<Option<str>, str> {
+    if idx == CVD_NO_STRING { return .Ok(.None) }
+    .Ok(.Some(cvd_lookup_str(strings, idx)?))
+}
+
+priv fn cvd_read_field(b: [u8], mut pos: u64) -> Result<world.PhysicsField, str> {
+    let id = cvd_read_u32(b, mut pos)?
+    let enabled = cvd_read_u8(b, mut pos)? != 0u8
+    let has_life = cvd_read_u8(b, mut pos)? != 0u8
+    let lifetime_ticks: Option<u32> = if has_life { .Some(cvd_read_u32(b, mut pos)?) } else { .None }
+    let layer_mask = cvd_read_u32(b, mut pos)?
+    let stag = cvd_read_u8(b, mut pos)?
+    let shape: world.FieldShape = match stag {
+        0u8 => {
+            let c = cvd_read_f32_3(b, mut pos)?
+            let r = cvd_read_f32(b, mut pos)?
+            .Sphere { center: c, radius: r }
+        }
+        1u8 => {
+            let c = cvd_read_f32_3(b, mut pos)?
+            let h = cvd_read_f32_3(b, mut pos)?
+            let rot = cvd_read_f32_4(b, mut pos)?
+            .OrientedBox { center: c, half_extents: h, rotation: rot }
+        }
+        2u8 => {
+            let c = cvd_read_f32_3(b, mut pos)?
+            let ax = cvd_read_f32_3(b, mut pos)?
+            let r = cvd_read_f32(b, mut pos)?
+            let hh = cvd_read_f32(b, mut pos)?
+            .Cylinder { center: c, axis: ax, radius: r, half_height: hh }
+        }
+        3u8 => {
+            let ap = cvd_read_f32_3(b, mut pos)?
+            let ax = cvd_read_f32_3(b, mut pos)?
+            let ln = cvd_read_f32(b, mut pos)?
+            let cha = cvd_read_f32(b, mut pos)?
+            .Cone { apex: ap, axis: ax, length: ln, cos_half_angle: cha }
+        }
+        4u8 => {
+            let pt = cvd_read_f32_3(b, mut pos)?
+            let n = cvd_read_f32_3(b, mut pos)?
+            .HalfSpace { point: pt, normal: n }
+        }
+        5u8 => .Global
+        _ => return .Err("unknown FieldShape tag ${stag} in CVD1 stream")
+    }
+    let ftag = cvd_read_u8(b, mut pos)?
+    let falloff: world.FieldFalloff = match ftag {
+        0u8 => .Constant
+        1u8 => .Linear
+        2u8 => .Quadratic
+        3u8 => .InverseSquare { min_dist: cvd_read_f32(b, mut pos)? }
+        _ => return .Err("unknown FieldFalloff tag ${ftag} in CVD1 stream")
+    }
+    let otag = cvd_read_u8(b, mut pos)?
+    let op: world.FieldOp = match otag {
+        0u8 => .RadialForce { magnitude: cvd_read_f32(b, mut pos)? }
+        1u8 => .RadialImpulse { magnitude: cvd_read_f32(b, mut pos)? }
+        2u8 => .DirectionalForce { force: cvd_read_f32_3(b, mut pos)? }
+        3u8 => .DirectionalImpulse { impulse: cvd_read_f32_3(b, mut pos)? }
+        4u8 => {
+            let ax = cvd_read_f32_3(b, mut pos)?
+            let ta = cvd_read_f32(b, mut pos)?
+            let ca = cvd_read_f32(b, mut pos)?
+            .Vortex { axis: ax, tangential_accel: ta, centripetal_accel: ca }
+        }
+        5u8 => .Strain { amount: cvd_read_f32(b, mut pos)? }
+        6u8 => .Sleep
+        7u8 => .Wake
+        8u8 => .Anchor
+        9u8 => .Disable
+        10u8 => .Enable
+        11u8 => .LinearDrag { coefficient: cvd_read_f32(b, mut pos)? }
+        12u8 => .GravityOverride { gravity: cvd_read_f32_3(b, mut pos)? }
+        _ => return .Err("unknown FieldOp tag ${otag} in CVD1 stream")
+    }
+    .Ok(world.PhysicsField { id, enabled, lifetime_ticks, layer_mask, shape, falloff, op })
+}
+
+/// Decodes a `CVD1` binary stream into a verified `CvdArchive` (preserving keyframes + sparse deltas).
+pub fn decode_archive(data: [u8]) -> Result<CvdArchive, str> {
+    let pos: u64 = 0u64
+    let ms = cvd_take(mut pos, data.len(), 4u64)?
+    if data[ms] != CVD_MAGIC[0u64]
+        || data[ms + 1u64] != CVD_MAGIC[1u64]
+        || data[ms + 2u64] != CVD_MAGIC[2u64]
+        || data[ms + 3u64] != CVD_MAGIC[3u64]
+    {
+        return .Err("invalid CVD1 stream magic")
+    }
+    let version = cvd_read_u32(data, mut pos)?
+    if version != CVD_VERSION {
+        return .Err("unsupported CVD1 version ${version}")
+    }
+    let keyframe_interval = cvd_read_u32(data, mut pos)?
+    if keyframe_interval == 0u32 {
+        return .Err("invalid CVD1 keyframe_interval 0")
+    }
+    let frame_count = cvd_read_u32(data, mut pos)?.to_u64()
+
+    let str_count = cvd_read_u32(data, mut pos)?.to_u64()
+    let strings = Vec.with_capacity<str>(str_count)
+    for _ in 0u64..str_count {
+        let slen = cvd_read_u32(data, mut pos)?.to_u64()
+        let o = cvd_take(mut pos, data.len(), slen)?
+        strings.push(std.text.from_utf8_lossy(data[o..o + slen]))
+    }
+    let str_view = strings.view_of()
+
+    let frames = Vec.with_capacity<CvdStoredFrame>(frame_count)
+    let cur_kf: u32 = 0u32
+    let running: Option<world.PhysicsDebugFrame> = .None
+
+    for fi in 0u64..frame_count {
+        let flags = cvd_read_u8(data, mut pos)?
+        let is_kf = (flags & FRAME_FLAG_KEYFRAME) != 0u8
+        if fi == 0u64 && !is_kf {
+            return .Err("CVD1 stream must begin with a keyframe")
+        }
+        if is_kf { cur_kf = fi.to_u32() }
+        let tick = cvd_read_u64(data, mut pos)?
+
+        let gravity_override: Option<[f32; 3]> = if (flags & FRAME_FLAG_GRAVITY) != 0u8 {
+            .Some(cvd_read_f32_3(data, mut pos)?)
+        } else {
+            .None
+        }
+
+        let keyframe_bodies = Vec.new<world.PhysicsDebugBody>()
+        let body_deltas = Vec.new<CvdBodyDelta>()
+        if is_kf {
+            let nb = cvd_read_u32(data, mut pos)?.to_u64()
+            keyframe_bodies.reserve(nb)
+            for _ in 0u64..nb {
+                let id = cvd_lookup_str(str_view, cvd_read_u32(data, mut pos)?)?
+                let index = cvd_read_u32(data, mut pos)?
+                let (kind, enabled, sleeping, grounded) = unpack_body_flags(cvd_read_u8(data, mut pos)?)?
+                let layer = cvd_read_u32(data, mut pos)?
+                let mass = cvd_read_f32(data, mut pos)?
+                let translation = cvd_read_f32_3(data, mut pos)?
+                let rotation = cvd_read_f32_4(data, mut pos)?
+                let velocity = cvd_read_f32_3(data, mut pos)?
+                let angular_velocity = cvd_read_f32_3(data, mut pos)?
+                keyframe_bodies.push(world.PhysicsDebugBody {
+                    id: move id, index, kind, enabled, sleeping, grounded, layer, mass,
+                    translation, rotation, velocity, angular_velocity,
+                })
+            }
+        } else {
+            let nd = cvd_read_u32(data, mut pos)?.to_u64()
+            body_deltas.reserve(nd)
+            for _ in 0u64..nd {
+                let id = cvd_lookup_str(str_view, cvd_read_u32(data, mut pos)?)?
+                let mask = cvd_read_u16(data, mut pos)?
+                let index = 0u32
+                let kind: world.BodyKind = .Static
+                let enabled = false
+                let sleeping = false
+                let grounded = false
+                let layer = 0u32
+                let mass = 0.0f32
+                let translation = [0.0f32, 0.0f32, 0.0f32]
+                let rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                let velocity = [0.0f32, 0.0f32, 0.0f32]
+                let angular_velocity = [0.0f32, 0.0f32, 0.0f32]
+
+                if (mask & BODY_DELTA_REMOVED) != 0u16 {
+                    // No payload bytes
+                } else if (mask & BODY_DELTA_ADDED) != 0u16 {
+                    index = cvd_read_u32(data, mut pos)?
+                    let (k, en, sl, gr) = unpack_body_flags(cvd_read_u8(data, mut pos)?)?
+                    kind = k; enabled = en; sleeping = sl; grounded = gr
+                    layer = cvd_read_u32(data, mut pos)?
+                    mass = cvd_read_f32(data, mut pos)?
+                    translation = cvd_read_f32_3(data, mut pos)?
+                    rotation = cvd_read_f32_4(data, mut pos)?
+                    velocity = cvd_read_f32_3(data, mut pos)?
+                    angular_velocity = cvd_read_f32_3(data, mut pos)?
+                } else {
+                    if (mask & BODY_DELTA_INDEX) != 0u16 { index = cvd_read_u32(data, mut pos)? }
+                    if (mask & BODY_DELTA_FLAGS) != 0u16 {
+                        let (k, en, sl, gr) = unpack_body_flags(cvd_read_u8(data, mut pos)?)?
+                        kind = k; enabled = en; sleeping = sl; grounded = gr
+                    }
+                    if (mask & BODY_DELTA_LAYER) != 0u16 { layer = cvd_read_u32(data, mut pos)? }
+                    if (mask & BODY_DELTA_MASS) != 0u16 { mass = cvd_read_f32(data, mut pos)? }
+                    if (mask & BODY_DELTA_TRANSLATION) != 0u16 { translation = cvd_read_f32_3(data, mut pos)? }
+                    if (mask & BODY_DELTA_ROTATION) != 0u16 { rotation = cvd_read_f32_4(data, mut pos)? }
+                    if (mask & BODY_DELTA_VELOCITY) != 0u16 { velocity = cvd_read_f32_3(data, mut pos)? }
+                    if (mask & BODY_DELTA_ANGULAR_VELOCITY) != 0u16 { angular_velocity = cvd_read_f32_3(data, mut pos)? }
+                }
+                body_deltas.push(CvdBodyDelta {
+                    id: move id, mask, index, kind, enabled, sleeping, grounded, layer, mass,
+                    translation, rotation, velocity, angular_velocity,
+                })
+            }
+        }
+
+        let contacts = Vec.new<world.PhysicsDebugContact>()
+        if (flags & FRAME_FLAG_CONTACTS) != 0u8 {
+            let nc = cvd_read_u32(data, mut pos)?.to_u64()
+            contacts.reserve(nc)
+            for _ in 0u64..nc {
+                let a = cvd_lookup_str(str_view, cvd_read_u32(data, mut pos)?)?
+                let b = cvd_lookup_str(str_view, cvd_read_u32(data, mut pos)?)?
+                let sensor = cvd_read_u8(data, mut pos)? != 0u8
+                let point = cvd_read_f32_3(data, mut pos)?
+                let normal = cvd_read_f32_3(data, mut pos)?
+                let penetration = cvd_read_f32(data, mut pos)?
+                let normal_impulse = cvd_read_f32(data, mut pos)?
+                let tangent_impulse = cvd_read_f32(data, mut pos)?
+                let closing_speed = cvd_read_f32(data, mut pos)?
+                contacts.push(world.PhysicsDebugContact {
+                    a: move a, b: move b, sensor, point, normal, penetration,
+                    normal_impulse, tangent_impulse, closing_speed,
+                })
+            }
+        }
+
+        let joints = Vec.new<world.PhysicsDebugJoint>()
+        if (flags & FRAME_FLAG_JOINTS) != 0u8 {
+            let nj = cvd_read_u32(data, mut pos)?.to_u64()
+            joints.reserve(nj)
+            for _ in 0u64..nj {
+                let index = cvd_read_u32(data, mut pos)?
+                let id = cvd_lookup_opt_str(str_view, cvd_read_u32(data, mut pos)?)?
+                let a = cvd_lookup_str(str_view, cvd_read_u32(data, mut pos)?)?
+                let b = cvd_lookup_str(str_view, cvd_read_u32(data, mut pos)?)?
+                let kind_tag = cvd_read_u8(data, mut pos)?
+                let jflags = cvd_read_u8(data, mut pos)?
+                let enabled = (jflags & 1u8) != 0u8
+                let broken = (jflags & 2u8) != 0u8
+                let anchor_a = cvd_read_f32_3(data, mut pos)?
+                let anchor_b = cvd_read_f32_3(data, mut pos)?
+                let linear_impulse = cvd_read_f32_3(data, mut pos)?
+                let angular_impulse = cvd_read_f32_3(data, mut pos)?
+                joints.push(world.PhysicsDebugJoint {
+                    index, id: move id, a: move a, b: move b, kind_tag, enabled, broken,
+                    anchor_a, anchor_b, linear_impulse, angular_impulse,
+                })
+            }
+        }
+
+        let fields_override: Option<Vec<world.PhysicsField>> = if (flags & FRAME_FLAG_FIELDS) != 0u8 {
+            let nf = cvd_read_u32(data, mut pos)?.to_u64()
+            let fs = Vec.with_capacity<world.PhysicsField>(nf)
+            for _ in 0u64..nf {
+                fs.push(cvd_read_field(data, mut pos)?)
+            }
+            .Some(move fs)
+        } else {
+            .None
+        }
+
+        let queries = Vec.new<world.PhysicsQueryTrace>()
+        if (flags & FRAME_FLAG_QUERIES) != 0u8 {
+            let nq = cvd_read_u32(data, mut pos)?.to_u64()
+            queries.reserve(nq)
+            for _ in 0u64..nq {
+                let qk_raw = cvd_read_u8(data, mut pos)?
+                let kind: world.PhysicsQueryKind = match qk_raw {
+                    0u8 => .Ray
+                    1u8 => .Sweep
+                    2u8 => .Overlap
+                    _ => return .Err("unknown PhysicsQueryKind ${qk_raw} in CVD1 stream")
+                }
+                let hit = cvd_read_u8(data, mut pos)? != 0u8
+                let origin = cvd_read_f32_3(data, mut pos)?
+                let dir_or_end = cvd_read_f32_3(data, mut pos)?
+                let distance = cvd_read_f32(data, mut pos)?
+                let hit_point = cvd_read_f32_3(data, mut pos)?
+                let hit_normal = cvd_read_f32_3(data, mut pos)?
+                let hit_fraction = cvd_read_f32(data, mut pos)?
+                let hit_body = cvd_lookup_opt_str(str_view, cvd_read_u32(data, mut pos)?)?
+                queries.push(world.PhysicsQueryTrace {
+                    kind, origin, dir_or_end, distance, hit, hit_point, hit_normal, hit_fraction,
+                    hit_body: move hit_body,
+                })
+            }
+        }
+
+        let digest = cvd_read_u64(data, mut pos)?
+        let sf = CvdStoredFrame {
+            is_keyframe: is_kf
+            keyframe_index: cur_kf
+            tick: tick
+            gravity_override: gravity_override
+            keyframe_bodies: move keyframe_bodies
+            body_deltas: move body_deltas
+            contacts: move contacts
+            joints: move joints
+            fields_override: move fields_override
+            queries: move queries
+            digest: digest
+        }
+
+        // Verify per-frame FNV-1a integrity digest immediately during decode
+        let reconstructed = reconstruct_step(running, sf)?
+        running = .Some(move reconstructed)
+        frames.push(move sf)
+    }
+
+    if pos != data.len() {
+        return .Err("trailing bytes in CVD1 stream (${data.len() - pos} unread bytes)")
+    }
+
+    .Ok(CvdArchive {
+        version: version
+        keyframe_interval: keyframe_interval
+        frames: move frames
+        encoded_byte_len: data.len()
+    })
+}
+
+/// Decodes a `CVD1` binary stream into the complete sequence of lossless `PhysicsDebugFrame`s,
+/// verifying every per-frame FNV-1a integrity digest.
+pub fn decode_stream(data: [u8]) -> Result<Vec<world.PhysicsDebugFrame>, str> {
+    let arch = decode_archive(data)?
+    let out = Vec.with_capacity<world.PhysicsDebugFrame>(arch.frames.len())
+    let running: Option<world.PhysicsDebugFrame> = .None
+    for i in 0u64..arch.frames.len() {
+        let fr = reconstruct_step(running, arch.frames[i])?
+        out.push(fr.clone_frame())
+        running = .Some(move fr)
+    }
+    .Ok(move out)
+}

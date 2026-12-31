@@ -1,0 +1,693 @@
+/// Reads the terrain of a scene and writes its entities back into it.
+namespace pe_terrain
+
+// ============================================================================
+// Real `AuthorCtx` Project Record Bridge (`game.json`, `scenes/*.scene.json`,
+// `documents/terrain.mesh.*.json`, `assets/*.asset.json`, `materials/*.json`,
+// `material-instances/*.json`, and stored `VMD1` blobs via `ctx.keep`).
+// ============================================================================
+
+priv fn jset_obj_key(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    let replaced = false
+    if obj is .Object { keys, values } {
+        let n = art.min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            if keys[i] == key {
+                ks.push(key.clone())
+                vs.push(val.clone())
+                replaced = true
+            } else {
+                ks.push(keys[i].clone())
+                vs.push(values[i].clone())
+            }
+        }
+    }
+    if !replaced {
+        ks.push(key.clone())
+        vs.push(move val)
+    }
+    jobj(move ks, move vs)
+}
+
+priv fn jremove_obj_key(obj: std.json.Value, key: str) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    if obj is .Object { keys, values } {
+        let n = art.min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            if keys[i] != key {
+                ks.push(keys[i].clone())
+                vs.push(values[i].clone())
+            }
+        }
+    }
+    jobj(move ks, move vs)
+}
+
+priv fn parse_world_terrain_from_game(game_val: std.json.Value) -> world.Terrain {
+    let .Some(tv) = jget(game_val, "terrain") else { return world.Terrain.default() }
+    if !tv.is_object() { return world.Terrain.default() }
+    match world.Terrain.from_text(jencode(tv)) {
+        .Ok(t) => move t
+        .Err(_) => world.Terrain.default()
+    }
+}
+
+priv fn game_water_y(game_val: std.json.Value) -> f32 {
+    if jget(game_val, "environment") is .Some(ev) {
+        if jget(ev, "waterY") is .Some(wv) {
+            if wv.as_f64() is .Some(f) { return f.to_f32() }
+        }
+    }
+    -0.6f32
+}
+
+priv fn game_scene_name(game_val: std.json.Value) -> str {
+    match jget(game_val, "scene") {
+        .Some(.Str { value }) => if value.len() > 0u64 { value.clone() } else { "main" }
+        _ => "main"
+    }
+}
+
+priv fn game_terrain_ids(game_val: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Some(pc) = jget(game_val, "pluginConfigs") else { return out }
+    let .Some(tc) = jget(pc, PLUGIN_ID) else { return out }
+    let .Some(.List { items }) = jget(tc, "terrains") else { return out }
+    for i in 0u64..items.len() {
+        if items[i] is .Str { value } {
+            let dup = for j in 0u64..out.len() { if out[j] == value { break true } } else { false }
+            if !dup { out.push(value.clone()) }
+        }
+    }
+    out
+}
+
+priv fn sort_str_vec(mut xs: Vec<str>) {
+    for i in 1u64..xs.len() {
+        let j = i
+        while j > 0u64 && pe_codec.cmp_str_bytes(xs[j - 1u64], xs[j]) is .Greater {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+priv fn update_game_terrain_plugin_config(game_val: std.json.Value, ids: [str]) -> std.json.Value {
+    let pc = jget(game_val, "pluginConfigs") ?? jobj(Vec.new<str>(), Vec.new<std.json.Value>())
+    let next_pc = if ids.is_empty() {
+        jremove_obj_key(pc, PLUGIN_ID)
+    } else {
+        let sorted = Vec.with_capacity<str>(ids.len())
+        for i in 0u64..ids.len() { sorted.push(ids[i].clone()) }
+        sort_str_vec(mut sorted)
+        let arr = Vec.with_capacity<std.json.Value>(sorted.len())
+        for i in 0u64..sorted.len() { arr.push(jstr(sorted[i])) }
+        let tks = Vec.new<str>(); let tvs = Vec.new<std.json.Value>()
+        jpush_kv(mut tks, mut tvs, "enabled", jbool(true))
+        jpush_kv(mut tks, mut tvs, "terrains", jlist(move arr))
+        jset_obj_key(pc, PLUGIN_ID, jobj(move tks, move tvs))
+    }
+    jset_obj_key(game_val, "pluginConfigs", move next_pc)
+}
+
+priv fn collect_entity_material_refs(scene_val: std.json.Value, entity_ids: [str], terrain_id: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let prefix = terrain_material_prefix(terrain_id)
+    let .Some(.List { items }) = jget(scene_val, "entities") else { return out }
+    for i in 0u64..items.len() {
+        let e = items[i]
+        let .Some(.Str { value: eid }) = jget(e, "id") else { continue }
+        let is_mine = for j in 0u64..entity_ids.len() { if entity_ids[j] == eid { break true } } else { false }
+        if !is_mine { continue }
+        if jget(e, "components") is .Some(cs) {
+            if jget(cs, "Visual") is .Some(vis) {
+                if jget(vis, "material") is .Some(.Str { value: mat }) {
+                    if mat.starts_with(prefix) {
+                        let dup = for k in 0u64..out.len() { if out[k] == mat { break true } } else { false }
+                        if !dup { out.push(mat.clone()) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn replace_terrain_entities_in_scene(
+    scene_val: std.json.Value,
+    drop_ids: [str],
+    new_entities: [std.json.Value],
+) -> std.json.Value {
+    let out_ents = Vec.new<std.json.Value>()
+    if jget(scene_val, "entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let e = items[i]
+            let drop = match jget(e, "id") {
+                .Some(.Str { value: eid }) => for j in 0u64..drop_ids.len() {
+                    if drop_ids[j] == eid { break true }
+                } else { false }
+                _ => false
+            }
+            if !drop { out_ents.push(e.clone()) }
+        }
+    }
+    for i in 0u64..new_entities.len() {
+        out_ents.push(new_entities[i].clone())
+    }
+    jset_obj_key(scene_val, "entities", jlist(move out_ents))
+}
+
+/// Streams the updated scene JSON directly to bytes without building or cloning
+/// intermediate `std.json.Value` AST trees for terrain partition collision meshes.
+/// Parallelizes per-partition JSON formatting across `SimPool` when multiple partitions exist.
+priv fn encode_scene_with_terrain_entities(
+    scene_val: std.json.Value,
+    drop_ids: [str],
+    new_entities: [TerrainEntityRecord],
+    include_collision: bool,
+) -> str {
+    let n_new = new_entities.len()
+    let ent_bufs = Vec.with_capacity<std.bytes.Bytes>(n_new)
+    for _ in 0u64..n_new { ent_bufs.push(std.bytes.Bytes.new()) }
+
+    if n_new > 1u64 {
+        std.sync.SimPool.par_chunks_mut<std.bytes.Bytes>(
+            mut ent_bufs.items.slice_mut(0u64, n_new),
+            1u64,
+            |idx, mut dst| {
+                let e = new_entities[idx]
+                let est: u64 = if include_collision {
+                    512u64 + e.collision_vertices.len() * 36u64 + e.collision_triangles.len() * 20u64 + e.collision_triangle_surfaces.len() * 3u64
+                } else { 512u64 }
+                let b = std.bytes.Bytes.with_capacity(est)
+                e.write_scene_entity_json(include_collision, mut b)
+                dst[0u64] = move b
+            },
+        )
+    } else if n_new == 1u64 {
+        let e = new_entities[0u64]
+        let est: u64 = if include_collision {
+            512u64 + e.collision_vertices.len() * 36u64 + e.collision_triangles.len() * 20u64 + e.collision_triangle_surfaces.len() * 3u64
+        } else { 512u64 }
+        let b = std.bytes.Bytes.with_capacity(est)
+        e.write_scene_entity_json(include_collision, mut b)
+        ent_bufs[0u64] = move b
+    }
+
+    let kept_strs = Vec.new<str>()
+    let kept_bytes: u64 = 0u64
+    if scene_val is .Object { keys, values } {
+        let n = art.min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            if keys[i] == "entities" {
+                if values[i] is .List { items } {
+                    for ei in 0u64..items.len() {
+                        let e = items[ei]
+                        let drop = match jget(e, "id") {
+                            .Some(.Str { value: eid }) => str_in_slice(drop_ids, eid)
+                            _ => false
+                        }
+                        if !drop {
+                            let s = jencode(e)
+                            kept_bytes += s.len() + 1u64
+                            kept_strs.push(move s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let new_bytes: u64 = 0u64
+    for i in 0u64..n_new { new_bytes += ent_bufs[i].len() + 1u64 }
+    let out = std.bytes.Bytes.with_capacity(kept_bytes + new_bytes + 512u64)
+    let str_opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+
+    out.push_byte(123u8)
+    let wrote_field: bool = false
+    let wrote_entities: bool = false
+    if scene_val is .Object { keys, values } {
+        let n = art.min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            if wrote_field { out.push_byte(44u8) }
+            wrote_field = true
+            std.json.push_str_with(mut out, keys[i], str_opt)
+            out.push_byte(58u8)
+            if keys[i] == "entities" {
+                wrote_entities = true
+                out.push_byte(91u8)
+                let first_e: bool = true
+                for ki in 0u64..kept_strs.len() {
+                    if !first_e { out.push_byte(44u8) }
+                    first_e = false
+                    out.push_str(kept_strs[ki])
+                }
+                for ni in 0u64..n_new {
+                    if !first_e { out.push_byte(44u8) }
+                    first_e = false
+                    out.push_bytes(ent_bufs[ni].view_of())
+                }
+                out.push_byte(93u8)
+            } else {
+                out.push_str(jencode(values[i]))
+            }
+        }
+    }
+    if !wrote_entities {
+        if wrote_field { out.push_byte(44u8) }
+        out.push_str("\"entities\":[")
+        let first_e: bool = true
+        for ki in 0u64..kept_strs.len() {
+            if !first_e { out.push_byte(44u8) }
+            first_e = false
+            out.push_str(kept_strs[ki])
+        }
+        for ni in 0u64..n_new {
+            if !first_e { out.push_byte(44u8) }
+            first_e = false
+            out.push_bytes(ent_bufs[ni].view_of())
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn str_in_slice(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == needle { return true } }
+    false
+}
+
+impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId { raw: "terrain" }
+    }
+
+    fn register_commands(_p: Self, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = terrain_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone()
+                domain: d.domain.clone()
+                grant: d.grant
+                effect: d.effect
+                signature: d.signature.clone()
+                result: d.result.clone()
+                summary: d.summary.clone()
+            })?
+        }
+    }
+
+    fn register_schemas(_p: Self, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        register_terrain_schemas(mut reg)?
+    }
+
+    fn execute_command(
+        _p: Self,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed JSON args" }
+        }
+
+        // -------------------------------------------------------------------
+        // 1. `terrain.plan`: read-only partition plan + prefix-digest diff
+        // -------------------------------------------------------------------
+        if cmd == "terrain.plan" {
+            ctx.require_grant(.Read, cmd)?
+            let has_inline = (jget(args, "spec") is .Some(_)) || (jget(args, "value") is .Some(_))
+            let spec_id = if has_inline {
+                let sp = parse_spec_arg(args) catch {
+                    TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                sp.id.clone()
+            } else {
+                jreq_str(args, "id", "terrain.plan") catch {
+                    TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+            }
+            let doc_path = "documents/${doc_key(spec_id)}.json"
+            let doc_opt = ctx.record(doc_path)?
+            let author = TerrainAuthorPlugin.new()
+            if doc_opt is .Some(raw) {
+                let dv = std.json.Value.parse(raw) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in ${doc_path}" }
+                }
+                let _ = author.project.documents.insert(doc_key(spec_id), move dv)
+            } else if ctx.plugin_configs.get_view(doc_key(spec_id)) is .Some(raw_cfg) {
+                if (try std.json.Value.parse(raw_cfg)) is .Ok(dv) {
+                    let _ = author.project.documents.insert(doc_key(spec_id), move dv)
+                }
+            }
+            return author.execute(ctx, cmd, args_json)?
+        }
+
+        // -------------------------------------------------------------------
+        // 2. `terrain.build`: evaluate, cook VMD1 + materials + Scene entities,
+        //    and persist ALL real project records via `AuthorCtx`
+        // -------------------------------------------------------------------
+        if cmd == "terrain.build" {
+            ctx.require_grant(.Stage, cmd)?
+            let spec = parse_spec_arg(args) catch {
+                TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+
+            // Ask for ALL project records upfront before heavy evaluation/cooking!
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = std.json.Value.parse(game_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+            }
+            let scene_name = game_scene_name(game_val)
+            let scene_path = "scenes/${scene_name}.scene.json"
+            let .Some(scene_txt) = ctx.record(scene_path)? else {
+                fail pe_plugin.refused("missing_record", "${scene_path} not found in project", "{}")
+            }
+            let scene_val = std.json.Value.parse(scene_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in ${scene_path}" }
+            }
+
+            let doc_path = "documents/${doc_key(spec.id)}.json"
+            let prev_doc_opt = ctx.record(doc_path)?
+
+            // Check which referenced PBR surface assets exist in `assets/<sid>.asset.json`
+            // and fetch their stored `.surface` payloads to compute exact linear mean albedo
+            // matching Rust `cook.rs::mean_colors`.
+            let avail_surfaces = Vec.new<str>()
+            let surface_digests = Vec.new<(str, str)>()
+            for mi in 0u64..spec.materials.len() {
+                if spec.materials[mi].surface is .Some(sid) {
+                    if sid.len() > 0u64 && !str_in_slice(avail_surfaces.view_of(), sid) {
+                        if ctx.record("assets/${sid}.asset.json")? is .Some(atxt) {
+                            if (try std.json.Value.parse(atxt)) is .Ok(av) {
+                                if jget(av, "format") is .Some(.Str { value: "surface" }) {
+                                    avail_surfaces.push(sid.clone())
+                                    if jget(av, "digest") is .Some(.Str { value: dig }) && dig.len() > 0u64 {
+                                        surface_digests.push((sid.clone(), dig.clone()))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let surf_means = pe_codec.SortedMap.new<[f32; 3]>()
+            for si in 0u64..surface_digests.len() {
+                let (sid, dig) = surface_digests[si]
+                if ctx.stored(dig, "surface")? is .Some(raw_bytes) {
+                    let mean_opt: Option<[f32; 3]> = try {
+                        let spans = art.parse_material_stream(raw_bytes.view_of())?
+                        if spans.is_empty() {
+                            Option<[f32; 3]>.None
+                        } else {
+                            let tile = art.decode_material_tile(raw_bytes.view_of(), spans[0u64])?
+                            Option<[f32; 3]>.Some(surface_color_average(tile.color.view_of(), true))
+                        }
+                    } catch {
+                        _ => Option<[f32; 3]>.None
+                    }
+                    if mean_opt is .Some(mean_rgb) {
+                        let _ = surf_means.insert(sid.clone(), mean_rgb)
+                    }
+                }
+            }
+
+            // All asks answered — run real evaluation + VMD1 cooking
+            let author = TerrainAuthorPlugin.new()
+            author.project.legacy_terrain = parse_world_terrain_from_game(game_val)
+            author.project.surface_assets = move avail_surfaces
+            author.project.surface_mean_colors = move surf_means
+
+            let prev_entities = Vec.new<str>()
+            let prev_assets = Vec.new<str>()
+            let prev_mat_insts = Vec.new<str>()
+            if prev_doc_opt is .Some(raw) {
+                let pv = std.json.Value.parse(raw) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in ${doc_path}" }
+                }
+                if (try StoredTerrain.from_json(pv)) is .Ok(prev_st) {
+                    for i in 0u64..prev_st.partition_entities.len() { prev_entities.push(prev_st.partition_entities[i].clone()) }
+                    for i in 0u64..prev_st.partition_assets.len() { prev_assets.push(prev_st.partition_assets[i].clone()) }
+                    for i in 0u64..prev_st.material_instances.len() { prev_mat_insts.push(prev_st.material_instances[i].clone()) }
+                }
+                let _ = author.project.documents.insert(doc_key(spec.id), move pv)
+            }
+            // Also discover any legacy material instances referenced by old scene entities
+            let scene_old_mats = collect_entity_material_refs(scene_val, prev_entities.view_of(), spec.id)
+            for i in 0u64..scene_old_mats.len() {
+                if !str_in_slice(prev_mat_insts.view_of(), scene_old_mats[i]) {
+                    prev_mat_insts.push(scene_old_mats[i].clone())
+                }
+            }
+
+            // `TerrainAuthorDesc` is stateless per invocation; pass `.None` cache so
+            // `evaluate_stack` skips disposable per-stage deep clones & redundant derivatives.
+            let c_opt: Option<ErosionStageCache> = .None
+            let receipt = try {
+                cook_terrain(true, mut author.project, spec.clone_spec(), mut c_opt)?
+            } catch {
+                TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+
+            // 1. Store every VMD1 binary blob (`ctx.keep`) and write `assets/<id>.asset.json`
+            let new_assets = Vec.with_capacity<str>(receipt.partitions.len())
+            for i in 0u64..receipt.partitions.len() {
+                let aid = receipt.partitions[i].asset_id
+                new_assets.push(aid.clone())
+                if author.project.assets.remove(aid) is .Some(rec) {
+                    let asset_json = jencode(rec.to_asset_json())
+                    let _ = ctx.keep("model", move rec.blob)
+                    ctx.write("assets/${aid}.asset.json", asset_json)
+                }
+            }
+            for i in 0u64..prev_assets.len() {
+                if !str_in_slice(new_assets.view_of(), prev_assets[i]) {
+                    ctx.remove("assets/${prev_assets[i]}.asset.json")
+                }
+            }
+
+            // 2. Write real full-WGSL triplanar master material & deduplicated instances
+            ctx.write("materials/${TERRAIN_MASTER_ID}.json", jencode(master_material_asset().to_project_json()))
+            for i in 0u64..receipt.material_instances.len() {
+                let mid = receipt.material_instances[i]
+                if author.project.material_instances.get_view(mid) is .Some(inst) {
+                    ctx.write("material-instances/${mid}.json", jencode(inst.to_project_json()))
+                }
+            }
+            for i in 0u64..prev_mat_insts.len() {
+                if !str_in_slice(receipt.material_instances.view_of(), prev_mat_insts[i]) {
+                    ctx.remove("material-instances/${prev_mat_insts[i]}.json")
+                }
+            }
+
+            // 3. Update `scenes/<scene>.scene.json` with cooked partition entities (preserving all others)
+            let drop_eids = Vec.with_capacity<str>(prev_entities.len() + author.project.entities.len())
+            for i in 0u64..prev_entities.len() { drop_eids.push(prev_entities[i].clone()) }
+            for i in 0u64..author.project.entities.len() {
+                drop_eids.push(author.project.entities[i].id.clone())
+            }
+            let next_scene_str = encode_scene_with_terrain_entities(
+                scene_val,
+                drop_eids.view_of(),
+                author.project.entities.view_of(),
+                spec.collision,
+            )
+            ctx.write(scene_path, next_scene_str)
+
+            // 4. Write `documents/terrain.mesh.<id>.json`
+            if author.project.documents.get_view(doc_key(spec.id)) is .Some(doc_v) {
+                let doc_str = jencode(doc_v)
+                ctx.write(doc_path, doc_str)
+                let _ = ctx.plugin_configs.insert(doc_key(spec.id), move doc_str)
+            }
+
+            // 5. Update `game.json` (`pluginConfigs.terrain`)
+            let all_ids = game_terrain_ids(game_val)
+            if !str_in_slice(all_ids.view_of(), spec.id) { all_ids.push(spec.id.clone()) }
+            let next_game = update_game_terrain_plugin_config(game_val, all_ids.view_of())
+            ctx.write("game.json", jencode(next_game))
+
+            return jencode(receipt_json(receipt))
+        }
+
+        // -------------------------------------------------------------------
+        // 3. `terrain.remove`: delete terrain doc, partition entities/assets,
+        //    material instances, shared master if unused, and update `game.json`
+        // -------------------------------------------------------------------
+        if cmd == "terrain.remove" {
+            ctx.require_grant(.Stage, cmd)?
+            let id = jreq_str(args, "id", "terrain.remove") catch {
+                TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = std.json.Value.parse(game_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+            }
+            let scene_name = game_scene_name(game_val)
+            let scene_path = "scenes/${scene_name}.scene.json"
+            let .Some(scene_txt) = ctx.record(scene_path)? else {
+                fail pe_plugin.refused("missing_record", "${scene_path} not found in project", "{}")
+            }
+            let scene_val = std.json.Value.parse(scene_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in ${scene_path}" }
+            }
+            let doc_path = "documents/${doc_key(id)}.json"
+            let .Some(doc_txt) = ctx.record(doc_path)? else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown mesh terrain ${id}" }
+            }
+            let doc_val = std.json.Value.parse(doc_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in ${doc_path}" }
+            }
+            let stored = StoredTerrain.from_json(doc_val) catch {
+                TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+
+            // Collect all material instances belonging to this terrain
+            let rm_mats = Vec.new<str>()
+            for i in 0u64..stored.material_instances.len() { rm_mats.push(stored.material_instances[i].clone()) }
+            let scene_mats = collect_entity_material_refs(scene_val, stored.partition_entities.view_of(), id)
+            for i in 0u64..scene_mats.len() {
+                if !str_in_slice(rm_mats.view_of(), scene_mats[i]) { rm_mats.push(scene_mats[i].clone()) }
+            }
+
+            // Remove document, partition assets, and material instances
+            ctx.remove(doc_path)
+            let _ = ctx.plugin_configs.remove(doc_key(id))
+            for i in 0u64..stored.partition_assets.len() {
+                ctx.remove("assets/${stored.partition_assets[i]}.asset.json")
+            }
+            for i in 0u64..rm_mats.len() {
+                ctx.remove("material-instances/${rm_mats[i]}.json")
+            }
+
+            // Update scene entities
+            let empty_new = Vec.new<std.json.Value>()
+            let next_scene = replace_terrain_entities_in_scene(scene_val, stored.partition_entities.view_of(), empty_new.view_of())
+            ctx.write(scene_path, jencode(next_scene))
+
+            // Update game.json and remove shared master material if no other terrain remains
+            let old_ids = game_terrain_ids(game_val)
+            let rem_ids = Vec.new<str>()
+            for i in 0u64..old_ids.len() {
+                if old_ids[i] != id { rem_ids.push(old_ids[i].clone()) }
+            }
+            if rem_ids.is_empty() {
+                ctx.remove("materials/${TERRAIN_MASTER_ID}.json")
+            }
+            let next_game = update_game_terrain_plugin_config(game_val, rem_ids.view_of())
+            ctx.write("game.json", jencode(next_game))
+
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "id", jstr(id))
+            jpush_kv(mut ks, mut vs, "removed", jbool(true))
+            return jencode(jobj(move ks, move vs))
+        }
+
+        // -------------------------------------------------------------------
+        // 4. `terrain.inspect`: inspect single terrain or list all from project
+        // -------------------------------------------------------------------
+        if cmd == "terrain.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            let author = TerrainAuthorPlugin.new()
+            if jget(args, "id") is .Some(.Str { value: id }) {
+                let doc_path = "documents/${doc_key(id)}.json"
+                if ctx.record(doc_path)? is .Some(raw) {
+                    let dv = std.json.Value.parse(raw) catch {
+                        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in ${doc_path}" }
+                    }
+                    let _ = author.project.documents.insert(doc_key(id), move dv)
+                }
+            } else {
+                if ctx.record("game.json")? is .Some(gtxt) {
+                    if (try std.json.Value.parse(gtxt)) is .Ok(gv) {
+                        let ids = game_terrain_ids(gv)
+                        for i in 0u64..ids.len() {
+                            let tid = ids[i]
+                            let dp = "documents/${doc_key(tid)}.json"
+                            if ctx.record(dp)? is .Some(raw) {
+                                if (try std.json.Value.parse(raw)) is .Ok(dv) {
+                                    let _ = author.project.documents.insert(doc_key(tid), move dv)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let out_json = author.execute(ctx, cmd, args_json)?
+            if author.last_topo_png is .Some(png_bytes) {
+                let _ = ctx.keep("png", move png_bytes)
+            }
+            return out_json
+        }
+
+        // -------------------------------------------------------------------
+        // 5. `terrain.sample3d`: sample authored 3D mesh terrain OR `world.Terrain`
+        // -------------------------------------------------------------------
+        if cmd == "terrain.sample3d" {
+            ctx.require_grant(.Read, cmd)?
+            let id = jreq_str(args, "id", "terrain.sample3d") catch {
+                TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let pts = jreq_vec2_list(args, "points", "terrain.sample3d") catch {
+                TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            if pts.is_empty() || pts.len() > MAX_SAMPLE3D_POINTS {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "terrain.sample3d accepts 1..=4096 [x, z] points" }
+            }
+            let doc_path = "documents/${doc_key(id)}.json"
+            let doc_opt = ctx.record(doc_path)?
+            if doc_opt is .Some(raw) {
+                let dv = std.json.Value.parse(raw) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in ${doc_path}" }
+                }
+                let stored = StoredTerrain.from_json(dv) catch {
+                    TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                // Stateless invocation: pass `.None` cache to avoid disposable stage clones & double JSON parse.
+                let none_cache: Option<ErosionStageCache> = .None
+                return run_sample3d_json(stored, pts.view_of(), ctx.revision, id, mut none_cache)?
+            }
+            // Support sampling project `world.Terrain` when `id` is `"ground"` or `"world"`
+            if id == "ground" || id == "world" {
+                let .Some(gtxt) = ctx.record("game.json")? else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "unknown mesh terrain ${id}" }
+                }
+                let gv = std.json.Value.parse(gtxt) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+                }
+                let wt = parse_world_terrain_from_game(gv)
+                let wy = game_water_y(gv)
+                let samples = Vec.with_capacity<std.json.Value>(pts.len())
+                for pi in 0u64..pts.len() {
+                    let x = pts[pi][0u64]; let z = pts[pi][1u64]
+                    if sample_world_terrain_surface(wt, wy, x, z) is .Some(s) {
+                        samples.push(s.to_json())
+                    } else {
+                        let rks = Vec.new<str>(); let rvs = Vec.new<std.json.Value>()
+                        jpush_kv(mut rks, mut rvs, "point", jvec3([x, 0.0f32, z]))
+                        jpush_kv(mut rks, mut rvs, "walkable", jbool(false))
+                        jpush_kv(mut rks, mut rvs, "void", jbool(true))
+                        samples.push(jobj(move rks, move rvs))
+                    }
+                }
+                let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+                jpush_kv(mut ks, mut vs, "revision", jstr(ctx.revision))
+                jpush_kv(mut ks, mut vs, "id", jstr(id))
+                jpush_kv(mut ks, mut vs, "samples", jlist(move samples))
+                return jencode(jobj(move ks, move vs))
+            }
+            fail pe_plugin.PluginError.ValidationFailed { reason: "unknown mesh terrain ${id}" }
+        }
+
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }
+    }
+}

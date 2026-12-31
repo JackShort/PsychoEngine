@@ -1,0 +1,316 @@
+/// Runs the behaviours of actors: birth, end, ticks, triggers, messages and timers.
+namespace world
+
+priv fn arcade_make_behavior_ctx(a: Arcade, tick: u32, seat: u32, seed: u32, ai: u64, bi: u64, budget: StepBudget) -> HookCtx {
+    let act = a.sdk.actor(ai)
+    let me = ActorRef { world_id: a.sdk.world_id.clone(), id: act.id.clone(), generation: act.generation }
+    let view = arcade_make_view(a, tick, seat, seed)
+    HookCtx.new(move view, act.id, act.bindings[bi].name, move me, budget)
+}
+
+priv fn arcade_run_behavior_spawn<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u32, seed: u32, ai: u64, bi: u64,
+    mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let (mod_name, st, pr) = {
+        let act = a.sdk.actor(ai)
+        (act.bindings[bi].module.clone(), act.bindings[bi].state_json.clone(), act.bindings[bi].params_json.clone())
+    }
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    let hook_start = a.metrics.now_ns()
+    module.on_behavior_spawn(mod_name, mut ctx, mut st, pr)?
+    if a.metrics.enabled {
+        let label = {
+            let act = a.sdk.actor(ai)
+            "${act.id}/${act.bindings[bi].name}"
+        }
+        a.record_hook(mod_name,tick,"spawn",1u64,label,hook_start,budget,ctx.budget)
+    }
+    budget = ctx.budget
+    let own = a.sdk.edit_actor(ai)
+    own[0u64].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_run_behavior_destroy<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u32, seed: u32, ai: u64, bi: u64,
+    mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let (mod_name, st, pr) = {
+        let act = a.sdk.actor(ai)
+        (act.bindings[bi].module.clone(), act.bindings[bi].state_json.clone(), act.bindings[bi].params_json.clone())
+    }
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    let hook_start = a.metrics.now_ns()
+    module.on_behavior_destroy(mod_name, mut ctx, mut st, pr)?
+    if a.metrics.enabled {
+        let label = {
+            let act = a.sdk.actor(ai)
+            "${act.id}/${act.bindings[bi].name}"
+        }
+        a.record_hook(mod_name,tick,"destroy",1u64,label,hook_start,budget,ctx.budget)
+    }
+    budget = ctx.budget
+    let own = a.sdk.edit_actor(ai)
+    own[0u64].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_run_behavior_tick<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u32, seed: u32, ai: u64, bi: u64,
+    mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let (mod_name, st, pr) = {
+        let act = a.sdk.actor(ai)
+        (act.bindings[bi].module.clone(), act.bindings[bi].state_json.clone(), act.bindings[bi].params_json.clone())
+    }
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    let hook_start = a.metrics.now_ns()
+    module.on_behavior_tick(mod_name, mut ctx, mut st, pr)?
+    if a.metrics.enabled {
+        let label = {
+            let act = a.sdk.actor(ai)
+            "${act.id}/${act.bindings[bi].name}"
+        }
+        a.record_hook(mod_name,tick,"tick",1u64,label,hook_start,budget,ctx.budget)
+    }
+    budget = ctx.budget
+    let state_changed = {
+        let act = a.sdk.actor(ai)
+        act.bindings[bi].state_json != st
+    }
+    if state_changed {
+        let own = a.sdk.edit_actor(ai)
+        own[0u64].bindings[bi].state_json = st
+    }
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_run_behavior_trigger<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u32, seed: u32, ai: u64, bi: u64,
+    hit: TriggerHit, mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let (mod_name, st, pr) = {
+        let act = a.sdk.actor(ai)
+        (act.bindings[bi].module.clone(), act.bindings[bi].state_json.clone(), act.bindings[bi].params_json.clone())
+    }
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    let hook_start = a.metrics.now_ns()
+    module.on_behavior_trigger(mod_name, mut ctx, mut st, pr, hit)?
+    if a.metrics.enabled {
+        let label = {
+            let act = a.sdk.actor(ai)
+            "${act.id}/${act.bindings[bi].name}"
+        }
+        a.record_hook(mod_name,tick,"trigger",1u64,label,hook_start,budget,ctx.budget)
+    }
+    budget = ctx.budget
+    let own = a.sdk.edit_actor(ai)
+    own[0u64].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_run_behavior_message<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u32, seed: u32, ai: u64, bi: u64,
+    msg: MessageEvent, mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let (mod_name, st, pr) = {
+        let act = a.sdk.actor(ai)
+        (act.bindings[bi].module.clone(), act.bindings[bi].state_json.clone(), act.bindings[bi].params_json.clone())
+    }
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    let hook_start = a.metrics.now_ns()
+    module.on_behavior_message(mod_name, mut ctx, mut st, pr, msg)?
+    if a.metrics.enabled {
+        let label = {
+            let act = a.sdk.actor(ai)
+            "${act.id}/${act.bindings[bi].name}"
+        }
+        a.record_hook(mod_name,tick,"message",1u64,label,hook_start,budget,ctx.budget)
+    }
+    budget = ctx.budget
+    let own = a.sdk.edit_actor(ai)
+    own[0u64].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_run_behavior_timer<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u32, seed: u32, ai: u64, bi: u64,
+    timer: TimerEvent, mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let (mod_name, st, pr) = {
+        let act = a.sdk.actor(ai)
+        (act.bindings[bi].module.clone(), act.bindings[bi].state_json.clone(), act.bindings[bi].params_json.clone())
+    }
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    let hook_start = a.metrics.now_ns()
+    module.on_behavior_timer(mod_name, mut ctx, mut st, pr, timer)?
+    if a.metrics.enabled {
+        let label = {
+            let act = a.sdk.actor(ai)
+            "${act.id}/${act.bindings[bi].name}"
+        }
+        a.record_hook(mod_name,tick,"timer",1u64,label,hook_start,budget,ctx.budget)
+    }
+    budget = ctx.budget
+    let own = a.sdk.edit_actor(ai)
+    own[0u64].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+@inline(never)
+priv fn take_inbox_batch(mut a: Arcade) -> Vec<SdkMessage> {
+    let batch = Vec.with_capacity<SdkMessage>(a.sdk.inbox.len())
+    for i in 0u64..a.sdk.inbox.len() { batch.push(a.sdk.inbox[i].clone_msg()) }
+    a.sdk.inbox.clear()
+    move batch
+}
+
+@inline(never)
+priv fn make_world_hook_ctx(a: Arcade, tick: u32, seat: u32, seed: u32, id: str, budget: StepBudget) -> HookCtx {
+    let view = arcade_make_view(a, tick, seat, seed)
+    let me = ActorRef { world_id: a.sdk.world_id.clone(), id: id.clone(), generation: 0u32 }
+    HookCtx.new(move view, "", "", move me, budget)
+}
+
+@inline(never)
+priv fn drain_due_timers(mut a: Arcade, tick: u32) -> Vec<SdkTimer> {
+    let due = Vec.new<SdkTimer>()
+    let kept = Vec.with_capacity<SdkTimer>(a.sdk.timers.len())
+    for i in 0u64..a.sdk.timers.len() {
+        let t = a.sdk.timers[i]
+        if t.due_tick <= tick {
+            due.push(t.clone_timer())
+            if t.interval > 0u32 {
+                let nt = t.clone_timer()
+                nt.due_tick = tick + t.interval
+                kept.push(move nt)
+            }
+        } else {
+            kept.push(t.clone_timer())
+        }
+    }
+    a.sdk.timers = move kept
+    move due
+}
+
+@inline(never)
+priv fn collect_sensor_contacts(a: Arcade) -> Vec<ContactEvent> {
+    let phys_ev_n = a.physics.callback_count()
+    let ce_list = Vec.with_capacity<ContactEvent>(phys_ev_n)
+    for i in 0u64..phys_ev_n {
+        if a.physics.events[i].sensor {
+            ce_list.push(a.physics.events[i].clone_event())
+        }
+    }
+    move ce_list
+}
+
+@inline(never)
+priv fn collect_batch_rows(a: Arcade, mod_name: str) -> (Vec<u64>, Vec<u64>, Vec<BehaviorRow>) {
+    let row_actors = Vec.new<u64>()
+    let row_binds = Vec.new<u64>()
+    let rows = Vec.new<BehaviorRow>()
+    for ai in 0u64..a.sdk.actor_count() {
+        let act = a.sdk.actor(ai)
+        if !act.active { continue }
+        for bi in 0u64..act.bindings.len() {
+            if act.bindings[bi].module == mod_name {
+                row_actors.push(ai)
+                row_binds.push(bi)
+                rows.push(BehaviorRow {
+                    owner_actor: act.id.clone()
+                    owner_binding: act.bindings[bi].name.clone()
+                    me: ActorRef { world_id: a.sdk.world_id.clone(), id: act.id.clone(), generation: act.generation }
+                    state_json: act.bindings[bi].state_json.clone()
+                    params_json: act.bindings[bi].params_json.clone()
+                })
+            }
+        }
+    }
+    (move row_actors, move row_binds, move rows)
+}
+
+@inline(never)
+priv fn commit_batch_rows(mut a: Arcade, row_actors: [u64], row_binds: [u64], rows: [BehaviorRow]) {
+    for ri in 0u64..rows.len() {
+        let own = a.sdk.edit_actor(row_actors[ri])
+        own[0u64].bindings[row_binds[ri]].state_json = rows[ri].state_json.clone()
+    }
+}
+
+priv fn arcade_drain_inbox<M: GameplayModule>(
+    mut a: Arcade,
+    mut module: M,
+    tick: u32,
+    seat: u32,
+    seed: u32,
+    mut budget: StepBudget,
+    mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let guard: u64 = 0u64
+    while !a.sdk.inbox.is_empty() && guard < 16u64 {
+        guard += 1u64
+        let batch = take_inbox_batch(mut a)
+        for mi in 0u64..batch.len() {
+            let msg = batch[mi]
+            let ev = MessageEvent {
+                sender: ActorRef { world_id: a.sdk.world_id.clone(), id: msg.from_actor.clone(), generation: msg.from_gen }
+                name: msg.name.clone()
+                data_json: msg.data_json.clone()
+            }
+            if msg.to_actor.len() == 0u64 {
+                let ctx = make_world_hook_ctx(a, tick, seat, seed, "world", budget)
+                let hook_start = a.metrics.now_ns()
+                module.on_world_message(mut ctx, ev)?
+                if a.metrics.enabled { a.record_hook("world",tick,"message",1u64,"world",hook_start,budget,ctx.budget) }
+                budget = ctx.budget
+                arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)?
+            } else if a.actor_index(msg.to_actor) is .Some(ai) {
+                let (active, nb) = {
+                    let act = a.sdk.actor(ai)
+                    (act.active, act.bindings.len())
+                }
+                if active {
+                    for bi in 0u64..nb {
+                        let matches = msg.to_binding.len() == 0u64 || {
+                            let act = a.sdk.actor(ai)
+                            act.bindings[bi].name == msg.to_binding
+                        }
+                        if matches {
+                            let ev_c = MessageEvent {
+                                sender: ev.sender.clone_ref()
+                                name: ev.name.clone()
+                                data_json: ev.data_json.clone()
+                            }
+                            arcade_run_behavior_message(
+                                mut a, mut module, tick, seat, seed, ai, bi, ev_c, mut budget, mut events, mut finish_out,
+                            )?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Every contact that began or ended in this tick.
+priv fn arcade_tell_contacts(a: Arcade, tick: u32, mut events: Vec<SimEvent>) {
+    for i in 0u64..a.physics.events.len() {
+        let c = a.physics.events[i]
+        let kind = match c.phase {
+            .Begin => if c.sensor { "trigger.begin" } else { "contact.begin" }
+            .End => if c.sensor { "trigger.end" } else { "contact.end" }
+            .Stay => continue
+        }
+        let jb = JsonBuf.with_capacity(64u64)
+        jb.push_byte(91u8)
+        jb.push_str(c.a)
+        jb.push_byte(44u8)
+        jb.push_str(c.b)
+        jb.push_byte(93u8)
+        events.push(SimEvent.new(tick, kind, jb.into_str()))
+    }
+}

@@ -1,0 +1,584 @@
+/// The shaders that encode an HDR10 picture.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Matching WebGPU 1.0 WGSL Shaders (Render + Compute + PQ Precision Probe)
+// ---------------------------------------------------------------------------
+
+priv const HDR10_DISPLAY_COMMON_WGSL: str = """
+struct Hdr10DisplayParams {
+    dims_and_modes: vec4u,
+    luminance: vec4f,
+    grading: vec4f,
+    metadata: vec4f,
+}
+
+const PQ_M1: f32 = 0.1593017578125;
+const PQ_M2: f32 = 78.84375;
+const PQ_C1: f32 = 0.8359375;
+const PQ_C2: f32 = 18.8515625;
+const PQ_C3: f32 = 18.6875;
+const PQ_INV_M1: f32 = 6.277394636015326;
+const PQ_INV_M2: f32 = 0.012683313515655966;
+const HLG_A: f32 = 0.17883277;
+const HLG_B: f32 = 0.28466892;
+const HLG_C: f32 = 0.55991073;
+
+fn hdr_rec709_to_rec2020(c: vec3f) -> vec3f {
+    return vec3f(
+        0.62740390 * c.x + 0.32928304 * c.y + 0.04331307 * c.z,
+        0.06909729 * c.x + 0.91954040 * c.y + 0.01136232 * c.z,
+        0.01639144 * c.x + 0.08801331 * c.y + 0.89559525 * c.z
+    );
+}
+
+fn hdr_rec2020_to_rec709(c: vec3f) -> vec3f {
+    return vec3f(
+        1.66049100 * c.x - 0.58764114 * c.y - 0.07284986 * c.z,
+        -0.12455047 * c.x + 1.13289990 * c.y - 0.00834942 * c.z,
+        -0.01815076 * c.x - 0.10057890 * c.y + 1.11872966 * c.z
+    );
+}
+
+fn hdr_display_p3_to_rec2020(c: vec3f) -> vec3f {
+    return vec3f(
+        0.75383303 * c.x + 0.19859737 * c.y + 0.04756960 * c.z,
+        0.04574385 * c.x + 0.94177722 * c.y + 0.01247893 * c.z,
+        -0.00121034 * c.x + 0.01760172 * c.y + 0.98360862 * c.z
+    );
+}
+
+fn hdr_rec2020_to_display_p3(c: vec3f) -> vec3f {
+    return vec3f(
+        1.34357825 * c.x - 0.28217967 * c.y - 0.06139858 * c.z,
+        -0.06529745 * c.x + 1.07578792 * c.y - 0.01049046 * c.z,
+        0.00282179 * c.x - 0.01959849 * c.y + 1.01677671 * c.z
+    );
+}
+
+fn hdr_acescg_to_rec2020(c: vec3f) -> vec3f {
+    return vec3f(
+        1.02582475 * c.x - 0.02005319 * c.y - 0.00577156 * c.z,
+        -0.00223437 * c.x + 1.00458650 * c.y - 0.00235213 * c.z,
+        -0.00501335 * c.x - 0.02529007 * c.y + 1.03030342 * c.z
+    );
+}
+
+fn hdr_to_rec2020(c: vec3f, space: u32) -> vec3f {
+    if space == 0u { return hdr_rec709_to_rec2020(c); }
+    if space == 1u { return hdr_display_p3_to_rec2020(c); }
+    if space == 3u { return hdr_acescg_to_rec2020(c); }
+    return c;
+}
+
+fn hdr_luma_rec2020(c: vec3f) -> f32 {
+    return 0.26270021 * c.x + 0.67799807 * c.y + 0.05930172 * c.z;
+}
+
+fn pq_st2084_oetf_1(linear_nits: f32) -> f32 {
+    let y = clamp(linear_nits * 0.0001, 0.0, 1.0);
+    if y <= 0.0 { return 0.0; }
+    let ym1 = pow(y, PQ_M1);
+    return clamp(pow((PQ_C1 + PQ_C2 * ym1) / (1.0 + PQ_C3 * ym1), PQ_M2), 0.0, 1.0);
+}
+
+fn pq_st2084_eotf_1(pq: f32) -> f32 {
+    let p = clamp(pq, 0.0, 1.0);
+    if p <= 0.0 { return 0.0; }
+    let pm2 = pow(p, PQ_INV_M2);
+    let num = max(pm2 - PQ_C1, 0.0);
+    let den = max(PQ_C2 - PQ_C3 * pm2, 1e-7);
+    return clamp(pow(num / den, PQ_INV_M1) * 10000.0, 0.0, 10000.0);
+}
+
+fn pq_st2084_oetf_vec3(nits: vec3f) -> vec3f {
+    return vec3f(pq_st2084_oetf_1(nits.x), pq_st2084_oetf_1(nits.y), pq_st2084_oetf_1(nits.z));
+}
+
+fn hlg_oetf_1(scene_01: f32) -> f32 {
+    let e = clamp(scene_01, 0.0, 1.0);
+    if e <= (1.0 / 12.0) { return sqrt(3.0 * e); }
+    return clamp(HLG_A * log(12.0 * e - HLG_B) + HLG_C, 0.0, 1.0);
+}
+
+fn hlg_encode_nits_vec3(nits: vec3f, peak_nits: f32, system_gamma: f32) -> vec3f {
+    let pk = max(peak_nits, 1.0);
+    let d = clamp(nits / pk, vec3f(0.0), vec3f(1.0));
+    let yd = hdr_luma_rec2020(d);
+    let g = clamp(system_gamma, 0.8, 2.4);
+    let ootf_inv = select(0.0, pow(yd, (1.0 - g) / g), yd > 1e-7);
+    let s = d * ootf_inv;
+    return vec3f(hlg_oetf_1(s.x), hlg_oetf_1(s.y), hlg_oetf_1(s.z));
+}
+
+fn hdr_srgb_eotf_1(v: f32) -> f32 {
+    let c = clamp(v, 0.0, 1.0);
+    if c <= 0.04045 { return c / 12.92; }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn hdr_srgb_oetf_1(v: f32) -> f32 {
+    let c = clamp(v, 0.0, 1.0);
+    if c <= 0.0031308 { return c * 12.92; }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn hdr_srgb_eotf_vec3(c: vec3f) -> vec3f {
+    return vec3f(hdr_srgb_eotf_1(c.x), hdr_srgb_eotf_1(c.y), hdr_srgb_eotf_1(c.z));
+}
+
+fn hdr_srgb_oetf_vec3(c: vec3f) -> vec3f {
+    return vec3f(hdr_srgb_oetf_1(c.x), hdr_srgb_oetf_1(c.y), hdr_srgb_oetf_1(c.z));
+}
+
+fn rgc_compress_1(dist: f32, lim: f32, thr: f32) -> f32 {
+    if dist <= thr { return dist; }
+    let s = (lim - thr) / pow(pow((1.0 - thr) / (lim - thr), -1.2) - 1.0, 1.0 / 1.2);
+    let nd = (dist - thr) / max(s, 1e-5);
+    return thr + s * nd / pow(1.0 + pow(nd, 1.2), 1.0 / 1.2);
+}
+
+fn hdr_gamut_compress_rec2020(rgb: vec3f, strength: f32) -> vec3f {
+    let w = clamp(strength, 0.0, 1.0);
+    if w <= 0.0 { return max(rgb, vec3f(0.0)); }
+    let ach = max(rgb.x, max(rgb.y, rgb.z));
+    if ach <= 1e-6 { return vec3f(0.0); }
+    let d = (vec3f(ach) - rgb) / ach;
+    let c = vec3f(
+        rgc_compress_1(d.x, 1.147, 0.815),
+        rgc_compress_1(d.y, 1.264, 0.803),
+        rgc_compress_1(d.z, 1.312, 0.880)
+    );
+    return max(vec3f(ach) - mix(d, c, w) * ach, vec3f(0.0));
+}
+
+fn aces2_cam_fwd_1(x: f32) -> f32 {
+    let p = pow(max(x, 0.0), 0.42);
+    return 7.472 * p / (6.472 + p);
+}
+
+fn aces2_cam_inv_1(y: f32) -> f32 {
+    let yc = clamp(y, 0.0, 7.472 * 0.9999);
+    let p = 6.472 * yc / max(7.472 - yc, 1e-5);
+    return pow(p, 1.0 / 0.42);
+}
+
+fn hdr_tonemap_aces2_rec2020(rgb: vec3f, headroom: f32) -> vec3f {
+    let pk = max(headroom, 1.0);
+    let v = max(rgb, vec3f(0.0));
+    let la = aces2_cam_fwd_1(0.43709763 * v.x + 0.50987824 * v.y + 0.05302414 * v.z);
+    let ma = aces2_cam_fwd_1(0.15444396 * v.x + 0.76900914 * v.y + 0.07654701 * v.z);
+    let sa = aces2_cam_fwd_1(0.01063191 * v.x + 0.05497358 * v.y + 0.93439460 * v.z);
+    let ach = 0.6557377 * la + 0.3278689 * ma + 0.0163934 * sa;
+    let opp_a = la - 1.0909091 * ma + 0.0909091 * sa;
+    let opp_b = 0.1111111 * la + 0.1111111 * ma - 0.2222222 * sa;
+    if ach <= 1e-6 { return vec3f(0.0); }
+    let y_scene = aces2_cam_inv_1(ach);
+    let t1 = 0.04;
+    let m2 = 0.5 * (pk + sqrt(pk * (pk + 4.0 * t1)));
+    let s2 = 0.18 * (pow(m2 / 0.213646, 1.0 / 1.15) - 1.0);
+    let f_val = m2 * pow(y_scene / max(y_scene + s2, 1e-6), 1.15);
+    let y_ts = (f_val * f_val) / (f_val + t1);
+    let a_ts = aces2_cam_fwd_1(y_ts);
+    let j_ratio = a_ts / max(ach, 1e-6);
+    let m_chroma = sqrt(opp_a * opp_a + opp_b * opp_b);
+    let hi_t = clamp(y_ts / pk, 0.0, 1.0);
+    let hi_desat = 1.0 - 0.85 * pow(hi_t, 2.4);
+    let m_comp = 1.0 / (1.0 + 0.12 * m_chroma * (1.0 + 2.0 * hi_t));
+    let ab_scale = j_ratio * hi_desat * m_comp;
+    let oa = opp_a * ab_scale;
+    let ob = opp_b * ab_scale;
+    let l_out = aces2_cam_inv_1(max(a_ts + 0.3214540 * oa + 0.2052744 * ob, 0.0));
+    let m_out = aces2_cam_inv_1(max(a_ts - 0.6350677 * oa - 0.1860299 * ob, 0.0));
+    let s_out = aces2_cam_inv_1(max(a_ts - 0.1568068 * oa - 4.4903778 * ob, 0.0));
+    let raw = vec3f(
+        2.98777495 * l_out - 1.98047045 * m_out - 0.00730431 * s_out,
+        -0.60018065 * l_out + 1.70586937 * m_out - 0.10568890 * s_out,
+        0.00131456 * l_out - 0.07782746 * m_out + 1.07651281 * s_out
+    );
+    let mn = min(raw.x, min(raw.y, raw.z));
+    let mx = max(raw.x, max(raw.y, raw.z));
+    var t_scale = 1.0;
+    if mn < 0.0 && y_ts > 0.0 { t_scale = min(t_scale, y_ts / max(y_ts - mn, 1e-6)); }
+    if mx > pk && y_ts < pk { t_scale = min(t_scale, (pk - y_ts) / max(mx - y_ts, 1e-6)); }
+    return clamp(vec3f(y_ts) + (raw - vec3f(y_ts)) * t_scale, vec3f(0.0), vec3f(pk));
+}
+
+fn agx_contrast_1(x: f32) -> f32 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return clamp(15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232, 0.0, 1.0);
+}
+
+fn agx_hdr_channel(v: f32, pk: f32) -> f32 {
+    let ln = clamp((log2(max(v, 1e-10)) + 12.47393) / 16.5, 0.0, 1.0);
+    let sdr = pow(agx_contrast_1(ln), 2.2);
+    if pk <= 1.0 { return sdr; }
+    let e = max(v - 0.48, 0.0);
+    let t = e / (e + 0.65 * pk);
+    return min(sdr + (pk - 1.0) * t * t, pk);
+}
+
+fn hdr_tonemap_agx_rec2020(rgb: vec3f, headroom: f32) -> vec3f {
+    let pk = max(headroom, 1.0);
+    let v = max(rgb, vec3f(0.0));
+    let ins = vec3f(
+        0.85662715 * v.x + 0.09512124 * v.y + 0.04825161 * v.z,
+        0.04327100 * v.x + 0.89650700 * v.y + 0.06022200 * v.z,
+        0.03200000 * v.x + 0.08800000 * v.y + 0.88000000 * v.z
+    );
+    let c = vec3f(agx_hdr_channel(ins.x, pk), agx_hdr_channel(ins.y, pk), agx_hdr_channel(ins.z, pk));
+    let l_in = hdr_luma_rec2020(c);
+    let raw = vec3f(
+        1.17549302 * c.x - 0.11919621 * c.y - 0.05629681 * c.z,
+        -0.05422951 * c.x + 1.12848272 * c.y - 0.07425321 * c.z,
+        -0.03732225 * c.x - 0.10851386 * c.y + 1.14583611 * c.z
+    );
+    let hi_t = clamp(l_in / pk, 0.0, 1.0);
+    let desat = 1.0 - 0.65 * pow(hi_t, 2.2);
+    let d = vec3f(l_in) + (raw - vec3f(l_in)) * desat;
+    let mn = min(d.x, min(d.y, d.z));
+    let mx = max(d.x, max(d.y, d.z));
+    var sc = 1.0;
+    if mn < 0.0 && l_in > 0.0 { sc = min(sc, l_in / max(l_in - mn, 1e-6)); }
+    if mx > pk && l_in < pk { sc = min(sc, (pk - l_in) / max(mx - l_in, 1e-6)); }
+    return clamp(vec3f(l_in) + (d - vec3f(l_in)) * sc, vec3f(0.0), vec3f(pk));
+}
+
+fn hdr_tonemap_khronos_neutral_rec2020(rgb: vec3f, headroom: f32) -> vec3f {
+    let pk = max(headroom, 1.0);
+    var v = max(rgb, vec3f(0.0));
+    if pk <= 1.05 {
+        let x = min(v.x, min(v.y, v.z));
+        let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+        v = max(v - vec3f(offset), vec3f(0.0));
+    }
+    let start_comp = 0.8 * pk - 0.04;
+    let mx = max(v.x, max(v.y, v.z));
+    if mx < start_comp { return v; }
+    let d = max(pk - start_comp, 1e-5);
+    let new_peak = pk - (d * d) / (mx + d - start_comp);
+    v = v * (new_peak / max(mx, 1e-6));
+    let g_mix = 1.0 - 1.0 / (0.15 * (mx - new_peak) + 1.0);
+    return clamp(mix(v, vec3f(new_peak), g_mix), vec3f(0.0), vec3f(pk));
+}
+
+fn hdr_display_encode_pixel(scene_rgb: vec3f, ui_rgba: vec4f, p: Hdr10DisplayParams) -> vec4f {
+    let packed_modes = p.dims_and_modes.z;
+    let input_space = packed_modes & 255u;
+    let tonemap_mode = (packed_modes >> 8u) & 255u;
+    let output_enc = (packed_modes >> 16u) & 255u;
+    let flags = p.dims_and_modes.w;
+
+    let peak_nits = max(p.luminance.x, 100.0);
+    let paper_white = clamp(p.luminance.y, 80.0, 400.0);
+    let min_nits = clamp(p.luminance.z, 0.0001, 0.05);
+    let ui_paper_white = clamp(p.luminance.w, 80.0, 400.0);
+    let headroom = max(peak_nits / max(paper_white, 1.0), 1.0);
+
+    let safe_scene = clamp(scene_rgb * p.grading.x, vec3f(-65504.0), vec3f(65504.0));
+    let rec2020_in = hdr_to_rec2020(safe_scene, input_space);
+    let compressed = hdr_gamut_compress_rec2020(rec2020_in, p.grading.z);
+
+    var mapped = clamp(compressed, vec3f(0.0), vec3f(headroom));
+    if tonemap_mode == 0u {
+        mapped = hdr_tonemap_aces2_rec2020(compressed, headroom);
+    } else if tonemap_mode == 1u {
+        mapped = hdr_tonemap_agx_rec2020(compressed, headroom);
+    } else if tonemap_mode == 2u {
+        mapped = hdr_tonemap_khronos_neutral_rec2020(compressed, headroom);
+    }
+
+    let sat = p.grading.y;
+    if sat != 1.0 {
+        let l = hdr_luma_rec2020(mapped);
+        mapped = clamp(vec3f(l) + (mapped - vec3f(l)) * sat, vec3f(0.0), vec3f(headroom));
+    }
+
+    var display_nits = vec3f(
+        select(clamp(max(mapped.x * paper_white, min_nits), 0.0, peak_nits), 0.0, mapped.x <= 1e-7),
+        select(clamp(max(mapped.y * paper_white, min_nits), 0.0, peak_nits), 0.0, mapped.y <= 1e-7),
+        select(clamp(max(mapped.z * paper_white, min_nits), 0.0, peak_nits), 0.0, mapped.z <= 1e-7)
+    );
+
+    if (flags & 1u) != 0u {
+        let a = clamp(ui_rgba.a, 0.0, 1.0);
+        if a > 0.0 {
+            let ui_raw = clamp(ui_rgba.rgb, vec3f(0.0), vec3f(1.0));
+            let is_srgb = (flags & 2u) != 0u;
+            let is_pre = (flags & 4u) != 0u;
+            var ui_lin709 = ui_raw;
+            if is_srgb {
+                if is_pre && a > 1e-5 {
+                    ui_lin709 = hdr_srgb_eotf_vec3(ui_raw / a) * a;
+                } else {
+                    ui_lin709 = hdr_srgb_eotf_vec3(ui_raw);
+                }
+            }
+            let ui_nits = hdr_rec709_to_rec2020(ui_lin709) * ui_paper_white;
+            if is_pre {
+                display_nits = display_nits * (1.0 - a) + ui_nits;
+            } else {
+                display_nits = mix(display_nits, ui_nits, a);
+            }
+        }
+    }
+
+    var out_rgb = vec3f(0.0);
+    if output_enc == 0u {
+        out_rgb = pq_st2084_oetf_vec3(display_nits);
+    } else if output_enc == 1u {
+        out_rgb = hdr_rec2020_to_rec709(display_nits) * (1.0 / 80.0);
+    } else if output_enc == 2u {
+        out_rgb = hdr_rec2020_to_display_p3(display_nits) / max(paper_white, 1.0);
+    } else if output_enc == 3u {
+        out_rgb = hlg_encode_nits_vec3(display_nits, peak_nits, p.grading.w);
+    } else {
+        out_rgb = hdr_srgb_oetf_vec3(hdr_rec2020_to_rec709(display_nits / max(paper_white, 1.0)));
+    }
+    return vec4f(out_rgb, 1.0);
+}
+"""
+
+/// Fullscreen render WGSL shader encoding linear `RGBA16Float` scene HDR + optional developed
+/// bloom/DoF/`lensOptics`/vignette/auto-exposure + optional SDR UI overlay + optional 32^3 3D
+/// grading LUT into `RGB10A2Unorm` (HDR10 PQ / HLG Rec.2020), `RGBA16Float` (scRGB / EDR), or
+/// `BGRA8Unorm` (SDR).
+pub fn hdr10_display_render_wgsl() -> str {
+    let s = HDR10_DISPLAY_COMMON_WGSL.clone()
+    s.push("""
+struct Hdr10PostParams {
+    optics: vec4f,
+    bloom_vig: vec4f,
+    dof_params: vec4f,
+    grade: vec4f,
+}
+
+struct Hdr10ExposureRead {
+    bins: array<u32, 64>,
+    state: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> params: Hdr10DisplayParams;
+@group(0) @binding(1) var scene_hdr: texture_2d<f32>;
+@group(0) @binding(2) var ui_sdr: texture_2d<f32>;
+@group(0) @binding(3) var lin_sampler: sampler;
+@group(0) @binding(4) var lut_3d: texture_3d<f32>;
+@group(0) @binding(5) var bloom_half: texture_2d<f32>;
+@group(0) @binding(6) var bloom_quarter: texture_2d<f32>;
+@group(0) @binding(7) var dof_near_tex: texture_2d<f32>;
+@group(0) @binding(8) var dof_far_tex: texture_2d<f32>;
+@group(0) @binding(9) var<uniform> post: Hdr10PostParams;
+@group(0) @binding(10) var<storage, read> exposure_read: Hdr10ExposureRead;
+
+struct HdrQuadOut {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex
+fn vs_hdr10_fullscreen(@builtin(vertex_index) vid: u32) -> HdrQuadOut {
+    var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    let xy = p[vid];
+    var o: HdrQuadOut;
+    o.pos = vec4f(xy, 0.0, 1.0);
+    o.uv = vec2f(xy.x * 0.5 + 0.5, 0.5 - xy.y * 0.5);
+    return o;
+}
+
+@fragment
+fn fs_hdr10_present(q: HdrQuadOut) -> @location(0) vec4f {
+    let flags = params.dims_and_modes.w;
+    let has_post = (flags & 16u) != 0u;
+    var uv = q.uv;
+    var scene_rgb = vec3f(0.0);
+    if has_post {
+        let aspect = f32(max(params.dims_and_modes.x, 1u)) / f32(max(params.dims_and_modes.y, 1u));
+        let k1 = post.optics.y;
+        if k1 != 0.0 {
+            let d = uv - vec2f(0.5);
+            let da = d * vec2f(min(1.0, aspect), min(1.0, 1.0 / max(aspect, 1e-4)));
+            let r2_d = dot(da, da);
+            let scale = 1.0 + k1 * r2_d + (0.25 * k1 * k1) * r2_d * r2_d;
+            uv = vec2f(0.5) + d * scale;
+            if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
+                var ui_oob = vec4f(0.0);
+                if (flags & 1u) != 0u {
+                    ui_oob = textureSampleLevel(ui_sdr, lin_sampler, q.uv, 0.0);
+                }
+                return hdr_display_encode_pixel(vec3f(0.0), ui_oob, params);
+            }
+        }
+        let pixel = textureSampleLevel(scene_hdr, lin_sampler, uv, 0.0);
+        let img_dim = textureDimensions(scene_hdr, 0);
+        let raw_w = textureLoad(scene_hdr, clamp(vec2i(uv * vec2f(img_dim)), vec2i(0), vec2i(img_dim) - vec2i(1)), 0).w;
+        scene_rgb = pixel.rgb;
+        let ca = post.optics.x;
+        if ca > 0.0 {
+            let px_half = 0.5 / max(vec2f(img_dim), vec2f(1.0));
+            let dc = uv - vec2f(0.5);
+            let shift = dc * (ca * (0.35 + 1.3 * dot(dc, dc)));
+            let uv_r = clamp(uv + shift, px_half, vec2f(1.0) - px_half);
+            let uv_b = clamp(uv - shift, px_half, vec2f(1.0) - px_half);
+            scene_rgb = vec3f(
+                textureSampleLevel(scene_hdr, lin_sampler, uv_r, 0.0).r,
+                scene_rgb.g,
+                textureSampleLevel(scene_hdr, lin_sampler, uv_b, 0.0).b
+            );
+        }
+        if raw_w >= 0.0 {
+            if (flags & 64u) != 0u && post.dof_params.x > 0.0 {
+                let sensor = (uv * 2.0 - 1.0) * post.dof_params.w * vec2f(aspect, 1.0);
+                let axial_d = max(0.001, pixel.w * inverseSqrt(1.0 + dot(sensor, sensor)));
+                let coc = clamp((1.0 - post.dof_params.x / axial_d) * post.dof_params.y, -post.dof_params.z, post.dof_params.z);
+                let far_dof = textureSampleLevel(dof_far_tex, lin_sampler, uv, 0.0);
+                let near_dof = textureSampleLevel(dof_near_tex, lin_sampler, uv, 0.0);
+                scene_rgb = mix(scene_rgb, far_dof.rgb, smoothstep(0.35, 1.8, coc) * far_dof.a);
+                scene_rgb = mix(scene_rgb, near_dof.rgb, near_dof.a);
+            } else if post.bloom_vig.z > 0.0 {
+                let fdist = max(0.1, post.bloom_vig.w);
+                let blur = post.bloom_vig.z * smoothstep(0.36, 1.82, abs(pixel.w - fdist) / fdist);
+                if blur > 0.004 {
+                    let px = 1.0 / max(vec2f(f32(params.dims_and_modes.x), f32(params.dims_and_modes.y)), vec2f(1.0));
+                    var total = vec3f(0.0);
+                    for (var i: i32 = 0; i < 10; i = i + 1) {
+                        let angle = f32(i) * 2.399963;
+                        let d_off = px * vec2f(cos(angle), sin(angle)) * (1.73 + f32(i) * 0.64);
+                        total = total + textureSampleLevel(scene_hdr, lin_sampler, clamp(uv + d_off * blur, vec2f(0.0), vec2f(1.0)), 0.0).rgb;
+                    }
+                    scene_rgb = mix(scene_rgb, total * 0.1, min(0.921, blur));
+                }
+            }
+        }
+        let bloom_w = post.bloom_vig.x;
+        if bloom_w > 0.0 {
+            let m0 = clamp(textureSampleLevel(bloom_half, lin_sampler, uv, 0.0).rgb, vec3f(0.0), vec3f(64.0));
+            let up1 = clamp(textureSampleLevel(bloom_quarter, lin_sampler, uv, 0.0).rgb, vec3f(0.0), vec3f(64.0));
+            var bl = m0 * 0.5 + up1 * 0.5;
+            let streak_w = post.optics.z;
+            if streak_w > 0.0 {
+                let bx = 1.0 / max(f32(textureDimensions(bloom_half, 0).x), 1.0);
+                let s1 = clamp(textureSampleLevel(bloom_half, lin_sampler, vec2f(clamp(uv.x - 2.0 * bx, 0.0, 1.0), uv.y), 0.0).rgb, vec3f(0.0), vec3f(64.0))
+                       + clamp(textureSampleLevel(bloom_half, lin_sampler, vec2f(clamp(uv.x + 2.0 * bx, 0.0, 1.0), uv.y), 0.0).rgb, vec3f(0.0), vec3f(64.0));
+                let s2 = clamp(textureSampleLevel(bloom_quarter, lin_sampler, vec2f(clamp(uv.x - 5.0 * bx, 0.0, 1.0), uv.y), 0.0).rgb, vec3f(0.0), vec3f(64.0))
+                       + clamp(textureSampleLevel(bloom_quarter, lin_sampler, vec2f(clamp(uv.x + 5.0 * bx, 0.0, 1.0), uv.y), 0.0).rgb, vec3f(0.0), vec3f(64.0));
+                let anamorphic = (s1 * 0.30 + s2 * 0.20) * vec3f(0.88, 0.96, 1.12);
+                bl = mix(bl, bl * 0.65 + anamorphic, streak_w);
+            }
+            scene_rgb = scene_rgb + bloom_w * bl;
+        }
+        let r2 = dot(uv - vec2f(0.5), uv - vec2f(0.5));
+        let vig = max(0.0, 1.0 - post.bloom_vig.y * (0.654 * r2 * r2 + 0.11 * r2));
+        let auto_g = select(1.0, clamp(exposure_read.state.x, 0.01, 64.0), (flags & 32u) != 0u);
+        let frame_exp = select(1.0, post.grade.w, post.grade.w > 0.0);
+        let bal = select(vec3f(1.0), post.grade.xyz, any(post.grade.xyz > vec3f(0.0)));
+        scene_rgb = max(vec3f(0.0), scene_rgb * (auto_g * frame_exp * vig) * bal);
+    } else {
+        scene_rgb = textureSampleLevel(scene_hdr, lin_sampler, uv, 0.0).rgb;
+    }
+    if (flags & 8u) != 0u {
+        let lut_w = select(1.0, clamp(post.optics.w, 0.0, 1.0), has_post && post.optics.w > 0.0);
+        let clamped_hdr = max(scene_rgb, vec3f(0.0));
+        let reinhard = clamped_hdr / (vec3f(1.0) + clamped_hdr);
+        let uvw = hdr_srgb_oetf_vec3(reinhard);
+        let graded_srgb = textureSampleLevel(lut_3d, lin_sampler, uvw, 0.0).rgb;
+        let graded_reinhard = hdr_srgb_eotf_vec3(graded_srgb);
+        let ratio = graded_reinhard / max(reinhard, vec3f(1e-4));
+        let graded_hdr = clamped_hdr * clamp(ratio, vec3f(0.25), vec3f(4.0));
+        scene_rgb = mix(clamped_hdr, graded_hdr, lut_w);
+    }
+    var ui_rgba = vec4f(0.0);
+    if (flags & 1u) != 0u {
+        ui_rgba = textureSampleLevel(ui_sdr, lin_sampler, q.uv, 0.0);
+    }
+    return hdr_display_encode_pixel(scene_rgb, ui_rgba, params);
+}
+""")
+    s
+}
+
+/// Compute WGSL shader encoding linear `RGBA16Float` scene HDR + optional SDR UI overlay
+/// into a `texture_storage_2d<rgba16float, write>` target (scRGB / EDR / FP16 PQ or HLG).
+pub fn hdr10_display_compute_wgsl() -> str {
+    let s = HDR10_DISPLAY_COMMON_WGSL.clone()
+    s.push("""
+@group(0) @binding(0) var<uniform> params: Hdr10DisplayParams;
+@group(0) @binding(1) var scene_hdr: texture_2d<f32>;
+@group(0) @binding(2) var ui_sdr: texture_2d<f32>;
+@group(0) @binding(3) var dst_hdr: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_hdr10_encode(@builtin(global_invocation_id) gid: vec3u) {
+    let w = params.dims_and_modes.x;
+    let h = params.dims_and_modes.y;
+    if gid.x >= w || gid.y >= h { return; }
+    let coord = vec2i(gid.xy);
+    let scene_rgb = textureLoad(scene_hdr, coord, 0).rgb;
+    var ui_rgba = vec4f(0.0);
+    if (params.dims_and_modes.w & 1u) != 0u {
+        let ui_dim = textureDimensions(ui_sdr, 0);
+        let ui_coord = clamp(coord, vec2i(0), vec2i(ui_dim) - vec2i(1));
+        ui_rgba = textureLoad(ui_sdr, ui_coord, 0);
+    }
+    let encoded = hdr_display_encode_pixel(scene_rgb, ui_rgba, params);
+    textureStore(dst_hdr, coord, encoded);
+}
+""")
+    s
+}
+
+/// Compute WGSL diagnostic & packed-HDR10 kernel: writes both exact `vec4f` encoded channels and
+/// packed `RGB10A2Unorm` 32-bit words (`r10 | g10<<10 | b10<<20 | a2<<30`) to storage buffers.
+pub fn hdr10_display_pack_compute_wgsl() -> str {
+    let s = HDR10_DISPLAY_COMMON_WGSL.clone()
+    s.push("""
+@group(0) @binding(0) var<uniform> params: Hdr10DisplayParams;
+@group(0) @binding(1) var scene_hdr: texture_2d<f32>;
+@group(0) @binding(2) var ui_sdr: texture_2d<f32>;
+@group(0) @binding(3) var<storage, read_write> out_rgba: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> out_rgb10a2: array<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_hdr10_encode_buffer(@builtin(global_invocation_id) gid: vec3u) {
+    let w = params.dims_and_modes.x;
+    let h = params.dims_and_modes.y;
+    if gid.x >= w || gid.y >= h { return; }
+    let coord = vec2i(gid.xy);
+    let scene_rgb = textureLoad(scene_hdr, coord, 0).rgb;
+    var ui_rgba = vec4f(0.0);
+    if (params.dims_and_modes.w & 1u) != 0u {
+        let ui_dim = textureDimensions(ui_sdr, 0);
+        let ui_coord = clamp(coord, vec2i(0), vec2i(ui_dim) - vec2i(1));
+        ui_rgba = textureLoad(ui_sdr, ui_coord, 0);
+    }
+    let enc = hdr_display_encode_pixel(scene_rgb, ui_rgba, params);
+    let idx = gid.y * w + gid.x;
+    out_rgba[idx] = enc;
+    let r = u32(round(clamp(enc.r, 0.0, 1.0) * 1023.0)) & 1023u;
+    let g = u32(round(clamp(enc.g, 0.0, 1.0) * 1023.0)) & 1023u;
+    let b = u32(round(clamp(enc.b, 0.0, 1.0) * 1023.0)) & 1023u;
+    let a = u32(round(clamp(enc.a, 0.0, 1.0) * 3.0)) & 3u;
+    out_rgb10a2[idx] = r | (g << 10u) | (b << 20u) | (a << 30u);
+}
+""")
+    s
+}
+
+/// Dedicated GPU compute probe evaluating exact ST.2084 PQ OETF -> EOTF round-trip accuracy.
+pub fn hdr10_pq_roundtrip_probe_wgsl() -> str {
+    let s = HDR10_DISPLAY_COMMON_WGSL.clone()
+    s.push("""
+@group(0) @binding(0) var<storage, read> in_nits: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out_pq_and_nits: array<vec2f>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_pq_roundtrip(@builtin(global_invocation_id) gid: vec3u) {
+    if gid.x >= arrayLength(&in_nits) { return; }
+    let nits = in_nits[gid.x];
+    let pq = pq_st2084_oetf_1(nits);
+    let rt_nits = pq_st2084_eotf_1(pq);
+    out_pq_and_nits[gid.x] = vec2f(pq, rt_nits);
+}
+""")
+    s
+}

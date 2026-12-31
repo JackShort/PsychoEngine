@@ -1,0 +1,406 @@
+/// The shape of each step of a recipe, and the plan that runs them.
+namespace pe_audio
+
+pub struct RecipePlan {
+    pub order: Vec<u64>
+    pub frames: pe_codec.SortedMap<u64>
+    pub uses: pe_codec.SortedMap<u64>
+    pub output: str
+    pub compare: Option<str>
+    pub work: u64
+    pub peak_frames: u64
+}
+
+@derive(Copy)
+priv struct OpShape {
+    frames: u64
+    other: u64
+    scratch: u64
+    work: u64
+}
+
+priv fn check_budget(n: u64) -> u64 fails { AudioError } {
+    if n == 0u64 || n > MAX_FRAMES {
+        fail audio_err("clip frame budget exceeded or empty edit")
+    }
+    n
+}
+
+priv fn check_area(start: u64, end: u64, n: u64) fails { AudioError } {
+    if !(start < end && end <= n) { fail audio_err("invalid half-open source range") }
+}
+
+priv fn check_input_count(n: u64) fails { AudioError } {
+    if n == 0u64 || n > MAX_OP_INPUTS { fail audio_err("each operation needs 1 to 256 inputs") }
+}
+
+priv fn lookup_u64(m: pe_codec.SortedMap<u64>, key: str) -> u64 {
+    match m.get_view(key) { .Some(v) => v, .None => 0u64 }
+}
+
+priv fn Op.shape(op: Op, lens: pe_codec.SortedMap<u64>) -> OpShape fails { AudioError } {
+    if op is .Synth { frames, seed: _, voices } {
+        let _ = check_budget(frames)?
+        let active = synth_validate(frames, voices.view_of())?
+        return OpShape {
+            frames,
+            other: 0u64,
+            scratch: 4097u64,
+            work: sat_add_u64(sat_mul_u64(active, 8u64), frames),
+        }
+    }
+    let ids = op.inputs()
+    check_input_count(ids.len())?
+    let n = lookup_u64(lens, ids[0u64])
+    let other: u64 = 0u64
+    let scratch: u64 = 0u64
+    let weight: u64 = 1u64
+    let more: u64 = 0u64
+    let frames: u64 = match op {
+        .Synth { .. } => 0u64
+        .Trim { start, end, .. } => {
+            check_area(start, end, n)?
+            end - start
+        }
+        .Split { at, .. } => {
+            if !(at > 0u64 && at < n) { fail audio_err("invalid split point") }
+            other = n - at
+            at
+        }
+        .Splice { start, end, insert, .. } => {
+            if !(start <= end && end <= n && (start < end || insert is .Some(_))) {
+                fail audio_err("invalid splice range")
+            }
+            let ins_len = match insert { .Some(id) => lookup_u64(lens, id), .None => 0u64 }
+            sat_add_u64(n - (end - start), ins_len)
+        }
+        .Concat { inputs } => {
+            let acc: u64 = 0u64
+            for i in 0u64..inputs.len() { acc = sat_add_u64(acc, lookup_u64(lens, inputs[i])) }
+            acc
+        }
+        .Crossfade { right, frames: cf, .. } => {
+            let r = lookup_u64(lens, right)
+            let min_nr = if n < r { n } else { r }
+            if cf < 2u64 || cf > min_nr { fail audio_err("crossfade outside source lengths") }
+            n + r - cf
+        }
+        .Fade { fade_in, fade_out, .. } => {
+            if fade_in > n || fade_out > n || fade_in == 1u64 || fade_out == 1u64 || fade_in + fade_out == 0u64 {
+                fail audio_err("each fade must be 0 or 2..length frames and at least one is required")
+            }
+            n
+        }
+        .Reverse { .. } => n
+        .RepairClicks { regions, .. } => {
+            more = clicks_validate(regions.view_of(), n)?
+            scratch = 1024u64
+            n
+        }
+        .Gain { db, .. } => {
+            check_f32_range(db, -120.0f32, 48.0f32, "db")?
+            n
+        }
+        .Normalize { target_dbfs, .. } => {
+            check_f32_range(target_dbfs, -96.0f32, 0.0f32, "targetDbfs")?
+            n
+        }
+        .Pitch { semitones, .. } => {
+            check_f32_range(semitones, -24.0f32, 24.0f32, "semitones")?
+            if n < 256u64 && semitones != 0.0f32 { fail audio_err("pitch requires at least 256 frames") }
+            weight = 28u64
+            scratch = n
+            n
+        }
+        .Stretch { factor, .. } => {
+            if !std.f64.is_finite(factor) || factor < 0.25 || factor > 4.0 {
+                fail audio_err("factor must be within 0.25..4")
+            }
+            if n < 256u64 && factor != 1.0 { fail audio_err("stretch requires at least 256 frames") }
+            let out_f = check_budget(std.f64.round(n.to_f64() * factor).to_u64())?
+            weight = 15u64
+            scratch = if n > out_f { n } else { out_f }
+            out_f
+        }
+        .Filter { hz, q, .. } => {
+            check_f32_range(hz, 10.0f32, 23_400.0f32, "hz")?
+            check_f32_range(q, 0.1f32, 24.0f32, "q")?
+            weight = 3u64
+            n
+        }
+        .Eq { hz, q, db, .. } => {
+            check_f32_range(hz, 10.0f32, 23_400.0f32, "hz")?
+            check_f32_range(q, 0.1f32, 24.0f32, "q")?
+            check_f32_range(db, -36.0f32, 36.0f32, "db")?
+            weight = 3u64
+            n
+        }
+        .Compress { threshold_db, ratio, attack_ms, release_ms, knee_db, makeup_db, .. } => {
+            check_f32_range(threshold_db, -96.0f32, 0.0f32, "thresholdDb")?
+            check_f32_range(ratio, 1.0f32, 100.0f32, "ratio")?
+            check_f32_range(attack_ms, 0.0f32, 2000.0f32, "attackMs")?
+            check_f32_range(release_ms, 0.1f32, 10_000.0f32, "releaseMs")?
+            check_f32_range(knee_db, 0.0f32, 48.0f32, "kneeDb")?
+            check_f32_range(makeup_db, -36.0f32, 36.0f32, "makeupDb")?
+            weight = 6u64
+            n
+        }
+        .Distort { drive_db, mix, .. } => {
+            check_f32_range(drive_db, -12.0f32, 60.0f32, "driveDb")?
+            check_f32_range(mix, 0.0f32, 1.0f32, "mix")?
+            weight = 4u64
+            n
+        }
+        .Delay { delay_ms, feedback, mix, tail_frames, .. } => {
+            check_f32_range(delay_ms, 0.1f32, 5000.0f32, "delayMs")?
+            check_f32_range(feedback, -0.98f32, 0.98f32, "feedback")?
+            check_f32_range(mix, 0.0f32, 1.0f32, "mix")?
+            if tail_frames > MAX_FRAMES { fail audio_err("delay tail too long") }
+            weight = 3u64
+            scratch = (delay_ms * 48.0f32).to_u64() + 3u64
+            sat_add_u64(n, tail_frames)
+        }
+        .Reverb { decay_seconds, damping, predelay_ms, mix, tail_frames, .. } => {
+            check_f32_range(decay_seconds, 0.1f32, 20.0f32, "decaySeconds")?
+            check_f32_range(damping, 0.0f32, 0.98f32, "damping")?
+            check_f32_range(predelay_ms, 0.0f32, 500.0f32, "predelayMs")?
+            check_f32_range(mix, 0.0f32, 1.0f32, "mix")?
+            if tail_frames > MAX_FRAMES { fail audio_err("reverb tail too long") }
+            weight = 12u64
+            scratch = RATE
+            sat_add_u64(n, tail_frames)
+        }
+        .Layer { layers, frames: req_frames } => {
+            let min_len: u64 = 0u64
+            for i in 0u64..layers.len() {
+                let l = layers[i]
+                check_f32_range(l.gain_db, -120.0f32, 48.0f32, "gainDb")?
+                check_f32_range(l.pan, -1.0f32, 1.0f32, "pan")?
+                if l.at > MAX_FRAMES { fail audio_err("layer offset too large") }
+                let len_i = lookup_u64(lens, l.input)
+                let end_i = sat_add_u64(l.at, len_i)
+                if end_i > min_len { min_len = end_i }
+                more = sat_add_u64(more, len_i)
+            }
+            let out_f = match req_frames { .Some(u) => u, .None => min_len }
+            if out_f < min_len { fail audio_err("layer exceeds requested frame count") }
+            out_f
+        }
+        .Markers { markers, loops, .. } => {
+            let tmp = Marks {
+                markers: {
+                    let ms = Vec.with_capacity<Marker>(markers.len())
+                    for i in 0u64..markers.len() { ms.push(markers[i].clone_m()) }
+                    move ms
+                },
+                loops: {
+                    let ls = Vec.with_capacity<SampleLoop>(loops.len())
+                    for i in 0u64..loops.len() { ls.push(loops[i]) }
+                    move ls
+                },
+            }
+            tmp.validate(n)?
+            n
+        }
+        .Loop { start, end, crossfade, .. } => {
+            let e = match end { .Some(u) => u, .None => n }
+            check_area(start, e, n)?
+            if crossfade < 2u64 || crossfade > (e - start) / 2u64 {
+                fail audio_err("loop needs 2..half the range crossfade frames")
+            }
+            e - start - crossfade
+        }
+    }
+    let _ = check_budget(frames)?
+    let work = sat_mul_u64(weight, sat_add_u64(sat_add_u64(frames, other), more))
+    OpShape { frames, other, scratch, work }
+}
+
+priv fn bump_use(mut uses: pe_codec.SortedMap<u64>, key: str) {
+    let cur = lookup_u64(uses, key)
+    let _ = uses.insert(key.clone(), cur + 1u64)
+}
+
+pub fn RecipeArgs.plan(
+    mut a: RecipeArgs,
+    inputs: pe_codec.SortedMap<WavInput>,
+    first: str,
+    last: str,
+    is_edit: bool,
+) -> RecipePlan fails { AudioError } {
+    if a.version != 1u64 { fail audio_err("unsupported recipe version") }
+    if a.layout != "stereo" || a.sample_rate != RATE {
+        fail audio_err("version 1 edit clock is stereo 48000 Hz")
+    }
+    if a.steps.len() > MAX_STEPS { fail audio_err("recipe operation budget exceeded") }
+    if a.sources.len() != inputs.len() { fail audio_err("missing recipe source file") }
+    if !is_edit && !a.steps.is_empty() { fail audio_err("analyze accepts source files only") }
+    if !is_edit && a.revision.is_empty() { a.revision = "analysis" }
+    if !valid_cook_id(a.revision) { fail audio_err("missing or invalid revision") }
+    if a.parent is .Some(p) {
+        if !valid_cook_id(p) || p == a.revision { fail audio_err("parent must name a different revision") }
+    }
+    if a.parent_hash is .Some(ph) {
+        if a.parent is .None || !is_sha256_hex(ph) {
+            fail audio_err("parentHash requires parent and a lowercase SHA-256")
+        }
+    }
+    let output: str = match a.output {
+        .Some(o) => o.clone()
+        .None => {
+            let def = if !a.steps.is_empty() { a.steps[a.steps.len() - 1u64].id.clone() } else { last.clone() }
+            a.output = .Some(def.clone())
+            def
+        }
+    }
+    if a.name.is_empty() { a.name = output.clone() }
+    if !valid_cook_id(a.name) { fail audio_err("invalid bake name") }
+    if !inputs.is_empty() && a.compare is .None && (inputs.len() > 1u64 || (is_edit && output != first)) {
+        let cid = if output == first { last.clone() } else { first.clone() }
+        a.compare = .Some(move cid)
+    }
+
+    let ids = pe_codec.SortedMap.new<bool>()
+    let frames = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..inputs.len() {
+        if inputs.key_at(i) is .Some(k) && inputs.val_at_view(i) is .Some(r) {
+            let _ = ids.insert(k.to_owned(), true)
+            let _ = frames.insert(k.to_owned(), r.frames)
+        }
+    }
+    for i in 0u64..a.steps.len() {
+        let s = a.steps[i]
+        if !(s.op is .Synth { .. }) {
+            check_input_count(s.op.inputs().len())?
+        }
+        if !valid_cook_id(s.id) || ids.contains(s.id) {
+            fail audio_err("invalid or duplicate edit ID")
+        }
+        let _ = ids.insert(s.id.clone(), true)
+        if s.op.second() is .Some(sec) {
+            if !valid_cook_id(sec) || ids.contains(sec) {
+                fail audio_err("invalid or duplicate edit ID")
+            }
+            let _ = ids.insert(move sec, true)
+        }
+    }
+    // Check all referenced clips exist
+    for i in 0u64..a.steps.len() {
+        let ins = a.steps[i].op.inputs()
+        for j in 0u64..ins.len() {
+            if !ids.contains(ins[j]) { fail audio_err("missing clip: ${ins[j]}") }
+        }
+    }
+    if !ids.contains(output) { fail audio_err("missing clip: ${output}") }
+    if a.compare is .Some(c) && !ids.contains(c) { fail audio_err("missing clip: ${c}") }
+
+    // Topological sort + shape checking
+    let sorted_idx = Vec.with_capacity<u64>(a.steps.len())
+    let sorted_shapes = Vec.with_capacity<OpShape>(a.steps.len())
+    while sorted_idx.len() < a.steps.len() {
+        let prior = sorted_idx.len()
+        for i in 0u64..a.steps.len() {
+            let s = a.steps[i]
+            if frames.contains(s.id) { continue }
+            let ins = s.op.inputs()
+            let ready: bool = for j in 0u64..ins.len() {
+                if !frames.contains(ins[j]) { break false }
+            } else { true }
+            if !ready { continue }
+            let shape = s.op.shape(frames) catch {
+                AudioError { message } => fail audio_err("${s.id}: ${message}")
+            }
+            let _ = frames.insert(s.id.clone(), shape.frames)
+            if s.op.second() is .Some(sec) {
+                let _ = frames.insert(move sec, shape.other)
+            }
+            sorted_idx.push(i)
+            sorted_shapes.push(shape)
+        }
+        if sorted_idx.len() == prior { fail audio_err("cyclic edit graph") }
+    }
+
+    // Dead-branch pruning & live/work budget accounting
+    let uses = pe_codec.SortedMap.new<u64>()
+    bump_use(mut uses, output)
+    if a.compare is .Some(c) { bump_use(mut uses, c) }
+
+    let active = Vec.filled<bool>(a.steps.len(), false)
+    let rev = sorted_idx.len()
+    while rev > 0u64 {
+        let si = rev - 1u64
+        let idx = sorted_idx[si]
+        let s = a.steps[idx]
+        let needed = uses.contains(s.id) || (match s.op.second() { .Some(o) => uses.contains(o), .None => false })
+        if needed {
+            active[idx] = true
+            let ins = s.op.inputs()
+            for j in 0u64..ins.len() { bump_use(mut uses, ins[j]) }
+        }
+        rev -= 1u64
+    }
+
+    let order = Vec.new<u64>()
+    let left = pe_codec.SortedMap.with_capacity<u64>(uses.len())
+    for i in 0u64..uses.len() {
+        if uses.key_at(i) is .Some(k) && uses.val_at_view(i) is .Some(u) {
+            let _ = left.insert(k.to_owned(), u)
+        }
+    }
+
+    let work: u64 = 0u64
+    let live: u64 = 0u64
+    let peak_frames: u64 = 0u64
+    for i in 0u64..inputs.len() {
+        if inputs.key_at(i) is .Some(k) && inputs.val_at_view(i) is .Some(r) {
+            if uses.contains(k) {
+                let resamp = r.frames != r.native_frames
+                live += r.frames
+                let cand = live + (if resamp { r.native_frames } else { 0u64 })
+                if cand > peak_frames { peak_frames = cand }
+                work += r.native_frames + (if resamp { 12u64 * r.frames } else { 0u64 })
+            }
+        }
+    }
+    for si in 0u64..sorted_idx.len() {
+        let idx = sorted_idx[si]
+        if !active[idx] { continue }
+        let shape = sorted_shapes[si]
+        order.push(idx)
+        let s = a.steps[idx]
+        work += shape.work
+        let cand = live + shape.frames + shape.other + shape.scratch
+        if cand > peak_frames { peak_frames = cand }
+        if left.contains(s.id) { live += lookup_u64(frames, s.id) }
+        if s.op.second() is .Some(sec) && left.contains(sec) {
+            live += lookup_u64(frames, sec)
+        }
+        let ins = s.op.inputs()
+        for j in 0u64..ins.len() {
+            let key = ins[j]
+            let rem = sat_sub_u64(lookup_u64(left, key), 1u64)
+            let _ = left.insert(key.clone(), rem)
+            if rem == 0u64 {
+                live = sat_sub_u64(live, lookup_u64(frames, key))
+            }
+        }
+    }
+    if peak_frames > MAX_LIVE { fail audio_err("peak working frame budget exceeded") }
+    if a.scan_clicks {
+        work += 6u64 * lookup_u64(frames, output)
+        if a.compare is .Some(before) && before != output {
+            work += 6u64 * lookup_u64(frames, before)
+        }
+    }
+    if work > MAX_WORK { fail audio_err("recipe work budget exceeded") }
+
+    RecipePlan {
+        order: move order,
+        frames: move frames,
+        uses: move uses,
+        output: move output,
+        compare: match a.compare { .Some(c) => .Some(c.clone()), .None => .None },
+        work,
+        peak_frames,
+    }
+}

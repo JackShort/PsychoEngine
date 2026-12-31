@@ -1,0 +1,532 @@
+/// `HairGroomGpuStage`: a groom on the graphics card.
+namespace pe_hair
+
+/// Uploads a `HairGroomAsset` directly onto `pe_gpu_abi.GpuDevice` and creates all 6 compute
+/// pipelines + the camera-facing strand ribbon render pipeline + bind groups (zero `Keeper` needed).
+pub fn HairGroomGpuStage.create_on_device(
+    mut d: pe_gpu_abi.GpuDevice,
+    asset: view HairGroomAsset,
+    dsm_res: u32 = HAIR_DSM_DEFAULT_RES,
+    frame_layout: Option<pe_gpu_abi.BindGroupLayout> = .None,
+) -> HairGroomGpuStage fails { pe_gpu_abi.AbiError } {
+    let pipes = HairGroomPipelines.create_with_frame_layout(mut d, frame_layout)?
+    let dsm_side = std.num.clamp(dsm_res, 32u32, 2048u32)
+
+    let sim_u = HairSimParamsGpu.default_for(
+        asset.guide_count,
+        asset.cvs_per_strand,
+        asset.strand_count,
+        asset.colliders.len().to_u32(),
+    )
+    let (light_vp, depth_range_m, texel_world_m) = hair_dsm_ortho_light_matrix(
+        asset.bounds_min,
+        asset.bounds_max,
+        pe_math.Vec3.new(0.30f32, 0.72f32, 0.62f32),
+        dsm_side,
+    )
+    let dsm_u = HairDsmParamsGpu {
+        light_view_proj: pe_render.Mat4Gpu.from_mat4(light_vp)
+        dsm_dims: std.simd.u32x4.from_array([dsm_side, dsm_side, asset.strand_count, asset.total_cvs])
+        dsm_optics: std.simd.f32x4.from_array([depth_range_m, 0.07f32, 0.42f32, texel_world_m])
+    }
+    let mat_u = HairMaterialParamsGpu.from_preset(
+        .Blonde,
+        pe_math.Vec3.new(0.30f32, 0.72f32, 0.62f32),
+        pe_math.Vec3.new(0.0f32, 1.65f32, 1.25f32),
+    )
+
+    let sim_bytes = std.pod.to_bytes<HairSimParamsGpu>(sim_u)
+    let dsm_bytes = std.pod.to_bytes<HairDsmParamsGpu>(dsm_u)
+    let mat_bytes = std.pod.to_bytes<HairMaterialParamsGpu>(mat_u)
+    let guides_bytes = asset.guides_bytes()
+    let cols_bytes = asset.colliders_bytes()
+    let strands_bytes = asset.strands_bytes()
+    let rest_bytes = asset.rest_cvs_bytes()
+
+    let live_size = std.num.max(asset.total_cvs.to_u64() * std.GpuLayout.gpu_size<HairControlPointGpu>(), 32u64)
+    let dsm_texels = dsm_side.to_u64() * dsm_side.to_u64()
+    let dsm_front_size = dsm_texels * 4u64
+    let dsm_layers_size = dsm_texels * HAIR_DSM_LAYERS.to_u64() * 4u64
+    let shaded_size = std.num.max(asset.total_cvs.to_u64() * std.GpuLayout.gpu_size<HairShadedSampleGpu>(), 32u64)
+
+    let sim_params_buf = hair_create_filled_buf(mut d, "hair sim params", gpu.BUF_UNIFORM, sim_bytes.view_of())?
+    let dsm_params_buf = hair_create_filled_buf(mut d, "hair dsm params", gpu.BUF_UNIFORM, dsm_bytes.view_of())?
+    let mat_params_buf = hair_create_filled_buf(mut d, "hair mat params", gpu.BUF_UNIFORM, mat_bytes.view_of())?
+    let guides_buf = hair_create_filled_buf(mut d, "hair guides", gpu.BUF_STORAGE | gpu.BUF_COPY_SRC, guides_bytes.view_of())?
+    let colliders_buf = hair_create_filled_buf(mut d, "hair colliders", gpu.BUF_STORAGE | gpu.BUF_COPY_DST, cols_bytes.view_of())?
+    let strands_buf = hair_create_filled_buf(mut d, "hair strands", gpu.BUF_STORAGE, strands_bytes.view_of())?
+    let rest_cvs_buf = hair_create_filled_buf(mut d, "hair rest cvs", gpu.BUF_STORAGE, rest_bytes.view_of())?
+    let live_cvs_buf = hair_create_filled_buf(mut d, "hair live cvs", gpu.BUF_STORAGE | gpu.BUF_COPY_SRC, rest_bytes.view_of())?
+    let prev_cvs_buf = hair_create_filled_buf(mut d, "hair prev cvs", gpu.BUF_STORAGE | gpu.BUF_COPY_DST, rest_bytes.view_of())?
+    let dsm_front_buf = d.create_buffer("hair dsm front", gpu.BufferDesc {
+        size: dsm_front_size, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    })?
+    let dsm_layers_buf = d.create_buffer("hair dsm layers", gpu.BufferDesc {
+        size: dsm_layers_size, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    })?
+    let shaded_out_buf = d.create_buffer("hair shaded out", gpu.BufferDesc {
+        size: shaded_size, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    })?
+
+    let xpbd_bg = d.create_bind_group(pipes.guide_xpbd.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, sim_params_buf),
+        pe_render.whole(3u32, guides_buf),
+        pe_render.whole(4u32, colliders_buf),
+    ])?
+    let interp_bg = d.create_bind_group(pipes.strand_interp.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, sim_params_buf),
+        pe_render.whole(3u32, guides_buf),
+        pe_render.whole(4u32, colliders_buf),
+        pe_render.whole(5u32, strands_buf),
+        pe_render.whole(6u32, rest_cvs_buf),
+        pe_render.whole(7u32, live_cvs_buf),
+    ])?
+    let dsm_clear_bg = d.create_bind_group(pipes.dsm_clear.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(1u32, dsm_params_buf),
+        pe_render.whole(8u32, dsm_front_buf),
+        pe_render.whole(9u32, dsm_layers_buf),
+    ])?
+    let dsm_front_bg = d.create_bind_group(pipes.dsm_front_depth.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(1u32, dsm_params_buf),
+        pe_render.whole(5u32, strands_buf),
+        pe_render.whole(7u32, live_cvs_buf),
+        pe_render.whole(8u32, dsm_front_buf),
+    ])?
+    let dsm_raster_bg = d.create_bind_group(pipes.dsm_raster.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(1u32, dsm_params_buf),
+        pe_render.whole(5u32, strands_buf),
+        pe_render.whole(7u32, live_cvs_buf),
+        pe_render.whole(8u32, dsm_front_buf),
+        pe_render.whole(9u32, dsm_layers_buf),
+    ])?
+    let dsm_resolve_bg = d.create_bind_group(pipes.dsm_resolve.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(1u32, dsm_params_buf),
+        pe_render.whole(2u32, mat_params_buf),
+        pe_render.whole(7u32, live_cvs_buf),
+        pe_render.whole(8u32, dsm_front_buf),
+        pe_render.whole(9u32, dsm_layers_buf),
+        pe_render.whole(10u32, shaded_out_buf),
+    ])?
+    let strand_draw_bg = d.create_bind_group(pipes.strand_data_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 1u32, [
+        pe_render.whole(0u32, sim_params_buf),
+        pe_render.whole(1u32, strands_buf),
+        pe_render.whole(2u32, live_cvs_buf),
+        pe_render.whole(3u32, prev_cvs_buf),
+        pe_render.whole(4u32, shaded_out_buf),
+    ])?
+
+    let rest_head_center = asset.bounds_min.add(asset.bounds_max).scale(0.5f32)
+    let total_gpu_bytes = sim_params_buf.size + dsm_params_buf.size + mat_params_buf.size
+        + guides_buf.size + colliders_buf.size + strands_buf.size + rest_cvs_buf.size
+        + live_size * 2u64 + dsm_front_size + dsm_layers_size + shaded_size
+
+    HairGroomGpuStage {
+        pipes
+        guide_count: asset.guide_count
+        strand_count: asset.strand_count
+        cvs_per_strand: asset.cvs_per_strand
+        total_cvs: asset.total_cvs
+        total_segments: asset.total_segments
+        collider_count: asset.colliders.len().to_u32()
+        dsm_width: dsm_side
+        dsm_height: dsm_side
+        rest_head_center
+        rest_bounds_min: asset.bounds_min
+        rest_bounds_max: asset.bounds_max
+        bounds_min: asset.bounds_min
+        bounds_max: asset.bounds_max
+        sim_params_buf, dsm_params_buf, mat_params_buf
+        guides_buf, colliders_buf, strands_buf, rest_cvs_buf, live_cvs_buf, prev_cvs_buf
+        dsm_front_buf, dsm_layers_buf, shaded_out_buf
+        xpbd_bg, interp_bg, dsm_clear_bg, dsm_front_bg, dsm_raster_bg, dsm_resolve_bg, strand_draw_bg
+        total_gpu_bytes
+        sim_dispatches: 0u64
+        dsm_dispatches: 0u64
+        resolve_dispatches: 0u64
+        strand_draws: 0u64
+        released: false
+    }
+}
+
+/// Uploads a `HairGroomAsset` onto the GPU via `Keeper` and creates all 6 compute pipelines +
+/// the camera-facing strand ribbon render pipeline + bind groups.
+pub fn HairGroomGpuStage.create(
+    mut k: pe_render.Keeper,
+    asset: view HairGroomAsset,
+    dsm_res: u32 = HAIR_DSM_DEFAULT_RES,
+) -> HairGroomGpuStage fails { pe_gpu_abi.AbiError } {
+    HairGroomGpuStage.create_with_frame_layout(mut k, asset, dsm_res, .None)?
+}
+
+pub fn HairGroomGpuStage.create_with_frame_layout(
+    mut k: pe_render.Keeper,
+    asset: view HairGroomAsset,
+    dsm_res: u32,
+    frame_layout: Option<pe_gpu_abi.BindGroupLayout>,
+) -> HairGroomGpuStage fails { pe_gpu_abi.AbiError } {
+    HairGroomGpuStage.create_on_device(mut k.dev, asset, dsm_res, frame_layout)?
+}
+
+/// Device-direct character groom update (head transform, anatomical colliders, wind & sim params).
+pub fn HairGroomGpuStage.update_character_groom_on_device(
+    mut s: HairGroomGpuStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    head_transform: pe_math.Mat4,
+    scalp_radius_m: f32,
+    wind_world: pe_math.Vec3,
+    dt_sec: f32,
+    sim_time_sec: f32,
+) fails { pe_gpu_abi.AbiError } {
+    let head_pos = head_transform.w_axis.truncate()
+    let root_off = head_pos.sub(s.rest_head_center)
+    s.bounds_min = s.rest_bounds_min.add(root_off)
+    s.bounds_max = s.rest_bounds_max.add(root_off)
+
+    let local_caps = hair_default_head_colliders(pe_math.Vec3.zero(), scalp_radius_m)
+    let upload_n = std.num.min(local_caps.len(), s.collider_count.to_u64())
+    if upload_n > 0u64 {
+        let world_caps = Vec.with_capacity<HairColliderCapsuleGpu>(upload_n)
+        for i in 0u64..upload_n {
+            let ca = local_caps[i].a_radius.to_array()
+            let cb = local_caps[i].b_radius.to_array()
+            let pa = head_transform.mul_vec4(pe_math.vec4(ca[0u64], ca[1u64], ca[2u64], 1.0f32)).truncate()
+            let pb = head_transform.mul_vec4(pe_math.vec4(cb[0u64], cb[1u64], cb[2u64], 1.0f32)).truncate()
+            world_caps.push(HairColliderCapsuleGpu.new(pa, ca[3u64], pb, cb[3u64]))
+        }
+        let cbytes = std.pod.slice_to_bytes<HairColliderCapsuleGpu>(world_caps.view_of())
+        d.queue_write_buffer(s.colliders_buf, 0u32, cbytes.view_of())?
+    }
+
+    let sim = HairSimParamsGpu.default_for(s.guide_count, s.cvs_per_strand, s.strand_count, s.collider_count)
+    sim.sim_dt = std.simd.f32x4.from_array([pe_math.f32_clamp(dt_sec, 1.0e-4f32, 0.05f32), 0.04f32, 1.0e-5f32, 0.35f32])
+    sim.gravity_time = std.simd.f32x4.from_array([0.0f32, -9.81f32, 0.0f32, sim_time_sec])
+    sim.wind_turb = std.simd.f32x4.from_array([wind_world.x, wind_world.y, wind_world.z, 1.8f32])
+    sim.root_drag = std.simd.f32x4.from_array([root_off.x, root_off.y, root_off.z, 0.02f32])
+    s.update_sim_params_on_device(mut d, sim)?
+}
+
+/// Updates hair groom root attachment, head/neck/shoulder collision capsules, world bounds,
+/// and wind/time simulation parameters directly from a live character's head transform.
+pub fn HairGroomGpuStage.update_character_groom(
+    mut s: HairGroomGpuStage,
+    mut k: pe_render.Keeper,
+    head_transform: pe_math.Mat4,
+    scalp_radius_m: f32,
+    wind_world: pe_math.Vec3,
+    dt_sec: f32,
+    sim_time_sec: f32,
+) fails { pe_gpu_abi.AbiError } {
+    s.update_character_groom_on_device(mut k.dev, head_transform, scalp_radius_m, wind_world, dt_sec, sim_time_sec)?
+}
+
+/// Device-direct helper extracting `actor_world * skeleton_joints[head_joint_idx]`.
+pub fn HairGroomGpuStage.update_from_skeleton_on_device(
+    mut s: HairGroomGpuStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    skeleton_joints: [pe_math.Mat4],
+    head_joint_idx: u64,
+    actor_world: pe_math.Mat4,
+    scalp_radius_m: f32,
+    wind_world: pe_math.Vec3,
+    dt_sec: f32,
+    sim_time_sec: f32,
+) fails { pe_gpu_abi.AbiError } {
+    let head_world = if head_joint_idx < skeleton_joints.len() {
+        actor_world.mul_mat4(skeleton_joints[head_joint_idx])
+    } else {
+        actor_world
+    }
+    s.update_character_groom_on_device(mut d, head_world, scalp_radius_m, wind_world, dt_sec, sim_time_sec)?
+}
+
+/// Convenience helper: extracts `actor_world * skeleton_joints[head_joint_idx]` and updates the
+/// character's live hair groom attachment, colliders, and simulation parameters.
+pub fn HairGroomGpuStage.update_from_skeleton(
+    mut s: HairGroomGpuStage,
+    mut k: pe_render.Keeper,
+    skeleton_joints: [pe_math.Mat4],
+    head_joint_idx: u64,
+    actor_world: pe_math.Mat4,
+    scalp_radius_m: f32,
+    wind_world: pe_math.Vec3,
+    dt_sec: f32,
+    sim_time_sec: f32,
+) fails { pe_gpu_abi.AbiError } {
+    s.update_from_skeleton_on_device(
+        mut k.dev, skeleton_joints, head_joint_idx, actor_world, scalp_radius_m, wind_world, dt_sec, sim_time_sec,
+    )?
+}
+
+pub fn HairGroomGpuStage.update_sim_params_on_device(
+    s: view HairGroomGpuStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    params: HairSimParamsGpu,
+) fails { pe_gpu_abi.AbiError } {
+    let bytes = std.pod.to_bytes<HairSimParamsGpu>(params)
+    d.queue_write_buffer(s.sim_params_buf, 0u32, bytes.view_of())?
+}
+
+pub fn HairGroomGpuStage.update_sim_params(
+    s: view HairGroomGpuStage,
+    mut k: pe_render.Keeper,
+    params: HairSimParamsGpu,
+) fails { pe_gpu_abi.AbiError } {
+    s.update_sim_params_on_device(mut k.dev, params)?
+}
+
+pub fn HairGroomGpuStage.update_dsm_params_on_device(
+    s: view HairGroomGpuStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    params: HairDsmParamsGpu,
+) fails { pe_gpu_abi.AbiError } {
+    let bytes = std.pod.to_bytes<HairDsmParamsGpu>(params)
+    d.queue_write_buffer(s.dsm_params_buf, 0u32, bytes.view_of())?
+}
+
+pub fn HairGroomGpuStage.update_dsm_params(
+    s: view HairGroomGpuStage,
+    mut k: pe_render.Keeper,
+    params: HairDsmParamsGpu,
+) fails { pe_gpu_abi.AbiError } {
+    s.update_dsm_params_on_device(mut k.dev, params)?
+}
+
+pub fn HairGroomGpuStage.update_material_params_on_device(
+    s: view HairGroomGpuStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    params: HairMaterialParamsGpu,
+) fails { pe_gpu_abi.AbiError } {
+    let bytes = std.pod.to_bytes<HairMaterialParamsGpu>(params)
+    d.queue_write_buffer(s.mat_params_buf, 0u32, bytes.view_of())?
+}
+
+pub fn HairGroomGpuStage.update_material_params(
+    s: view HairGroomGpuStage,
+    mut k: pe_render.Keeper,
+    params: HairMaterialParamsGpu,
+) fails { pe_gpu_abi.AbiError } {
+    s.update_material_params_on_device(mut k.dev, params)?
+}
+
+priv fn hair_pass_clock(query_set_id: Option<u32>, begin: u32, end: u32) -> Option<pe_gpu_abi.PassClock> {
+    match query_set_id {
+        .Some(qid) => .Some(pe_gpu_abi.PassClock { queries: qid, begin, end })
+        .None => .None
+    }
+}
+
+/// Encodes Pass 1 (`hair_guide_xpbd`) + Pass 2 (`hair_strand_interp`) across all 100k+ strands,
+/// optionally attaching hardware GPU timestamp queries (`0..1`, `2..3`).
+pub fn HairGroomGpuStage.encode_sim_passes_timed(
+    mut s: HairGroomGpuStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    query_set_id: Option<u32>,
+) {
+    if s.guide_count == 0u32 || s.strand_count == 0u32 { return }
+    // Snapshot prior-frame live CVs into `prev_cvs_buf` for exact per-vertex motion vectors in `encode_strand_draw`.
+    enc.copy_buffer_to_buffer(s.live_cvs_buf, 0u32, s.prev_cvs_buf, 0u32, s.live_cvs_buf.size.to_u32())
+    enc.begin_wide_compute("hair_guide_xpbd", hair_pass_clock(query_set_id, 0u32, 1u32))
+    enc.set_compute_pipeline(s.pipes.guide_xpbd)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.xpbd_bg, [])
+    enc.dispatch_workgroups((s.guide_count + 63u32) / 64u32, 1u32, 1u32)
+    enc.end_compute_pass()
+
+    enc.begin_wide_compute("hair_strand_interp", hair_pass_clock(query_set_id, 2u32, 3u32))
+    enc.set_compute_pipeline(s.pipes.strand_interp)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.interp_bg, [])
+    enc.dispatch_workgroups((s.strand_count + 63u32) / 64u32, 1u32, 1u32)
+    enc.end_compute_pass()
+
+    s.sim_dispatches += 1u64
+}
+
+/// Encodes Pass 1 (`hair_guide_xpbd`) + Pass 2 (`hair_strand_interp`) across all 100k+ strands.
+pub fn HairGroomGpuStage.encode_sim_passes(
+    mut s: HairGroomGpuStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    s.encode_sim_passes_timed(mut enc, .None)
+}
+
+/// Encodes Pass 3 (`hair_dsm_clear` -> `hair_dsm_front_depth` -> `hair_dsm_raster`) building the
+/// 4-layer DSM, optionally attaching hardware GPU timestamp queries (`4..5`, `6..7`, `8..9`).
+pub fn HairGroomGpuStage.encode_dsm_passes_timed(
+    mut s: HairGroomGpuStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    query_set_id: Option<u32>,
+) {
+    if s.strand_count == 0u32 { return }
+    enc.begin_wide_compute("hair_dsm_clear", hair_pass_clock(query_set_id, 4u32, 5u32))
+    enc.set_compute_pipeline(s.pipes.dsm_clear)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.dsm_clear_bg, [])
+    enc.dispatch_workgroups((s.dsm_width + 7u32) / 8u32, (s.dsm_height + 7u32) / 8u32, 1u32)
+    enc.end_compute_pass()
+
+    enc.begin_wide_compute("hair_dsm_front_depth", hair_pass_clock(query_set_id, 6u32, 7u32))
+    enc.set_compute_pipeline(s.pipes.dsm_front_depth)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.dsm_front_bg, [])
+    enc.dispatch_workgroups((s.strand_count + 63u32) / 64u32, 1u32, 1u32)
+    enc.end_compute_pass()
+
+    enc.begin_wide_compute("hair_dsm_raster", hair_pass_clock(query_set_id, 8u32, 9u32))
+    enc.set_compute_pipeline(s.pipes.dsm_raster)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.dsm_raster_bg, [])
+    enc.dispatch_workgroups((s.strand_count + 63u32) / 64u32, 1u32, 1u32)
+    enc.end_compute_pass()
+
+    s.dsm_dispatches += 1u64
+}
+
+/// Encodes Pass 3 (`hair_dsm_clear` -> `hair_dsm_front_depth` -> `hair_dsm_raster`) building the 4-layer DSM.
+pub fn HairGroomGpuStage.encode_dsm_passes(
+    mut s: HairGroomGpuStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    s.encode_dsm_passes_timed(mut enc, .None)
+}
+
+/// Encodes Pass 4 (`hair_dsm_resolve_marschner`) evaluating continuous DSM + Marschner + Zinke Dual-Scattering
+/// across all `total_cvs` vertices, optionally attaching hardware GPU timestamp queries (`10..11`).
+pub fn HairGroomGpuStage.encode_resolve_pass_timed(
+    mut s: HairGroomGpuStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    query_set_id: Option<u32>,
+) {
+    if s.total_cvs == 0u32 { return }
+    let groups = (s.total_cvs + 63u32) / 64u32
+    let gx = std.num.min(groups, 65535u32)
+    let gy = (groups + gx - 1u32) / gx
+    enc.begin_wide_compute("hair_dsm_resolve_marschner", hair_pass_clock(query_set_id, 10u32, 11u32))
+    enc.set_compute_pipeline(s.pipes.dsm_resolve)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.dsm_resolve_bg, [])
+    enc.dispatch_workgroups(gx, gy, 1u32)
+    enc.end_compute_pass()
+
+    s.resolve_dispatches += 1u64
+}
+
+/// Encodes Pass 4 (`hair_dsm_resolve_marschner`) evaluating continuous DSM + Marschner + Zinke Dual-Scattering
+/// across all `total_cvs` vertices (using 2D dispatch tiling for > 4M CVs safety).
+pub fn HairGroomGpuStage.encode_resolve_pass(
+    mut s: HairGroomGpuStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    s.encode_resolve_pass_timed(mut enc, .None)
+}
+
+/// Encodes the complete 4-stage hair groom pipeline with optional 12-slot hardware timestamp queries (`0..11`).
+pub fn HairGroomGpuStage.encode_full_frame_timed(
+    mut s: HairGroomGpuStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    query_set_id: Option<u32>,
+) {
+    s.encode_sim_passes_timed(mut enc, query_set_id)
+    s.encode_dsm_passes_timed(mut enc, query_set_id)
+    s.encode_resolve_pass_timed(mut enc, query_set_id)
+}
+
+/// Encodes the complete 4-stage hair groom pipeline (XPBD -> 100k Interp -> 4-Layer DSM -> Marschner+Zinke).
+pub fn HairGroomGpuStage.encode_full_frame(
+    mut s: HairGroomGpuStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    s.encode_full_frame_timed(mut enc, .None)
+}
+
+pub fn HairGroomGpuStage.stats(s: view HairGroomGpuStage) -> HairGroomGpuStats {
+    HairGroomGpuStats {
+        guide_count: s.guide_count
+        strand_count: s.strand_count
+        cvs_per_strand: s.cvs_per_strand
+        total_cvs: s.total_cvs
+        total_segments: s.total_segments
+        dsm_width: s.dsm_width
+        dsm_height: s.dsm_height
+        collider_count: s.collider_count
+        total_gpu_bytes: s.total_gpu_bytes
+        sim_dispatches: s.sim_dispatches
+        dsm_dispatches: s.dsm_dispatches
+        resolve_dispatches: s.resolve_dispatches
+    }
+}
+
+/// Encodes the camera-facing hair strand ribbon/quad render pass by raw view IDs.
+pub fn HairGroomGpuStage.encode_strand_draw_ids(
+    mut s: HairGroomGpuStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    frame_bg: pe_gpu_abi.BindGroup,
+    color_view_id: u32,
+    motion_view_id: u32,
+    depth_view_id: u32,
+) {
+    if s.total_segments == 0u32 { return }
+    let no_dyn: [u32; 0] = []
+    enc.begin_wide_pass(
+        "hair_groom_strand_draw",
+        [
+            pe_gpu_abi.PassColor { view: color_view_id, load: pe_gpu_abi.LOAD_KEEP },
+            pe_gpu_abi.PassColor { view: motion_view_id, load: pe_gpu_abi.LOAD_KEEP },
+        ],
+        .Some(pe_gpu_abi.PassDepth {
+            view: depth_view_id
+            load: pe_gpu_abi.LOAD_KEEP
+            store: pe_gpu_abi.STORE_KEEP
+        }),
+        pe_gpu_abi.PassExtra {},
+    )
+    enc.set_render_pipeline(s.pipes.strand_draw)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, frame_bg, no_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, s.strand_draw_bg, no_dyn)
+    enc.draw(6u32, s.total_segments, 0u32, 0u32)
+    enc.end_render_pass()
+    s.strand_draws += 1u64
+}
+
+/// Encodes the camera-facing hair strand ribbon/quad render pass reading `live_cvs_buf`,
+/// `prev_cvs_buf`, and `shaded_out_buf` with Reverse-Z depth test (`GreaterEqual`) + depth write
+/// + per-vertex motion vectors onto `(color_view, motion_view, depth_view)`.
+pub fn HairGroomGpuStage.encode_strand_draw(
+    mut s: HairGroomGpuStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    frame_bg: pe_gpu_abi.BindGroup,
+    color_view: pe_gpu_abi.ImageView,
+    motion_view: pe_gpu_abi.ImageView,
+    depth_view: pe_gpu_abi.ImageView,
+) {
+    s.encode_strand_draw_ids(mut enc, frame_bg, color_view.id, motion_view.id, depth_view.id)
+}
+
+/// Idempotently releases EVERY GPU buffer, bind group, pipeline, and shader module on `GpuDevice`
+/// with 0 leaked GPU leases.
+pub fn HairGroomGpuStage.retire(mut s: HairGroomGpuStage, mut d: pe_gpu_abi.GpuDevice) {
+    if s.released { return }
+    s.released = true
+    let leases: [gpu.ResourceId; 19] = [
+        s.sim_params_buf.lease,
+        s.dsm_params_buf.lease,
+        s.mat_params_buf.lease,
+        s.guides_buf.lease,
+        s.colliders_buf.lease,
+        s.strands_buf.lease,
+        s.rest_cvs_buf.lease,
+        s.live_cvs_buf.lease,
+        s.prev_cvs_buf.lease,
+        s.dsm_front_buf.lease,
+        s.dsm_layers_buf.lease,
+        s.shaded_out_buf.lease,
+        s.xpbd_bg.lease,
+        s.interp_bg.lease,
+        s.dsm_clear_bg.lease,
+        s.dsm_front_bg.lease,
+        s.dsm_raster_bg.lease,
+        s.dsm_resolve_bg.lease,
+        s.strand_draw_bg.lease,
+    ]
+    for lease in leases { let _ = d.retire_resource(lease) }
+    s.pipes.retire(mut d)
+}
+
+/// Releases EVERY GPU buffer, bind group, pipeline, and shader module with 0 leaked GPU leases.
+pub fn HairGroomGpuStage.give_back(mut s: HairGroomGpuStage, mut k: pe_render.Keeper) {
+    s.retire(mut k.dev)
+}

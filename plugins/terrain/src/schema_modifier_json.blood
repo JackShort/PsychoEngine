@@ -1,0 +1,650 @@
+/// Reads and writes the modifiers of a terrain as JSON.
+namespace pe_terrain
+
+@derive(Eq)
+pub enum TerrainModifier {
+    Landform { m: LandformModifier }
+    Erosion { m: ErosionModifier }
+    Pad { m: PadModifier }
+    Road { m: RoadModifier }
+    River { m: RiverModifier }
+    Lake { m: LakeModifier }
+    Cave { m: CaveModifier }
+    Arch { m: ArchModifier }
+    Overhang { m: OverhangModifier }
+    Boolean { m: BooleanModifier }
+    Noise3d { m: Noise3dModifier }
+    Remesh { m: RemeshModifier }
+    Weights { m: WeightsModifier }
+    Paint { m: PaintModifier }
+}
+
+pub fn TerrainModifier.is_volumetric_3d(tm: TerrainModifier) -> bool {
+    match tm {
+        .Cave { .. } | .Arch { .. } | .Overhang { .. } | .Boolean { .. } | .Noise3d { .. } => true
+        _ => false
+    }
+}
+
+pub fn TerrainModifier.kind_name(tm: TerrainModifier) -> str {
+    match tm {
+        .Landform { .. } => "landform"
+        .Erosion { .. } => "erosion"
+        .Pad { .. } => "pad"
+        .Road { .. } => "road"
+        .River { .. } => "river"
+        .Lake { .. } => "lake"
+        .Cave { .. } => "cave"
+        .Arch { .. } => "arch"
+        .Overhang { .. } => "overhang"
+        .Boolean { .. } => "boolean"
+        .Noise3d { .. } => "noise3d"
+        .Remesh { .. } => "remesh"
+        .Weights { .. } => "weights"
+        .Paint { .. } => "paint"
+    }
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+priv fn clone_vec2_list(xs: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn clone_vec3_list(xs: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn clone_f32_list(xs: Vec<f32>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+pub fn TerrainModifier.clone_mod(tm: TerrainModifier) -> TerrainModifier {
+    match tm {
+        .Landform { m } => .Landform {
+            m: LandformModifier {
+                id: clone_opt_str(m.id), primitive: m.primitive, blend: m.blend,
+                seed_offset: m.seed_offset, amplitude: m.amplitude, wavelength: m.wavelength,
+                octaves: m.octaves, lacunarity: m.lacunarity, gain: m.gain, offset_y: m.offset_y,
+                terrace_steps: m.terrace_steps, region_id: clone_opt_str(m.region_id),
+                heightmap: match m.heightmap { .Some(hm) => .Some(hm.clone_hm()), .None => .None },
+            }
+        }
+        .Erosion { m } => .Erosion {
+            m: ErosionModifier {
+                id: clone_opt_str(m.id), iterations: m.iterations,
+                hydraulic: m.hydraulic, thermal: m.thermal, region_id: clone_opt_str(m.region_id),
+            }
+        }
+        .Pad { m } => .Pad {
+            m: PadModifier {
+                id: m.id.clone(), region_id: clone_opt_str(m.region_id),
+                shape: match m.shape { .Some(s) => .Some(s.clone_shape()), .None => .None },
+                elevation: m.elevation, skirt_width: m.skirt_width,
+                skirt_slope_deg: m.skirt_slope_deg, material: clone_opt_str(m.material),
+            }
+        }
+        .Road { m } => .Road {
+            m: RoadModifier {
+                id: m.id.clone(), from: m.from.clone_anchor(), to: m.to.clone_anchor(),
+                waypoints: clone_vec2_list(m.waypoints), width: m.width, max_grade: m.max_grade,
+                bank_slope_deg: m.bank_slope_deg, auto_switchback: m.auto_switchback,
+                material: clone_opt_str(m.material), clearance_margin: m.clearance_margin,
+            }
+        }
+        .River { m } => .River {
+            m: RiverModifier {
+                id: m.id.clone(), source: m.source.clone_source(), width: m.width, depth: m.depth,
+                bank_slope_deg: m.bank_slope_deg, monotonic: m.monotonic,
+                bed_material: clone_opt_str(m.bed_material), bank_material: clone_opt_str(m.bank_material),
+            }
+        }
+        .Lake { m } => .Lake {
+            m: LakeModifier {
+                id: m.id.clone(), region_id: clone_opt_str(m.region_id),
+                shape: match m.shape { .Some(s) => .Some(s.clone_shape()), .None => .None },
+                water_y: m.water_y, depth: m.depth, shore_slope_deg: m.shore_slope_deg,
+                bed_material: clone_opt_str(m.bed_material),
+            }
+        }
+        .Cave { m } => .Cave {
+            m: CaveModifier {
+                id: m.id.clone(), points: clone_vec3_list(m.points), radius: m.radius,
+                radii: clone_f32_list(m.radii), floor_flatness: m.floor_flatness,
+                roughness_amplitude: m.roughness_amplitude, roughness_wavelength: m.roughness_wavelength,
+                wall_material: clone_opt_str(m.wall_material), floor_material: clone_opt_str(m.floor_material),
+            }
+        }
+        .Arch { m } => .Arch {
+            m: ArchModifier {
+                id: m.id.clone(), start: m.start, end: m.end, rise: m.rise,
+                thickness: m.thickness, width: m.width, roughness_amplitude: m.roughness_amplitude,
+                material: clone_opt_str(m.material),
+            }
+        }
+        .Overhang { m } => .Overhang {
+            m: OverhangModifier {
+                id: m.id.clone(), points: clone_vec2_list(m.points), base_y: m.base_y, crest_y: m.crest_y,
+                depth: m.depth, lip_thickness: m.lip_thickness, direction: m.direction,
+                roughness_amplitude: m.roughness_amplitude, material: clone_opt_str(m.material),
+            }
+        }
+        .Boolean { m } => .Boolean {
+            m: BooleanModifier {
+                id: m.id.clone(), op: m.op, smooth_k: m.smooth_k, shape: m.shape,
+                center: m.center, rotation_deg: m.rotation_deg, size: m.size,
+                material: clone_opt_str(m.material),
+            }
+        }
+        .Noise3d { m } => .Noise3d {
+            m: Noise3dModifier {
+                id: clone_opt_str(m.id), amplitude: m.amplitude, wavelength: m.wavelength,
+                octaves: m.octaves, min_slope_deg: m.min_slope_deg, seed_offset: m.seed_offset,
+                region_id: clone_opt_str(m.region_id),
+            }
+        }
+        .Remesh { m } => .Remesh {
+            m: RemeshModifier {
+                id: clone_opt_str(m.id), min_edge: m.min_edge, max_edge: m.max_edge,
+                curvature_weight: m.curvature_weight, gameplay_boost: m.gameplay_boost,
+                region_id: clone_opt_str(m.region_id),
+            }
+        }
+        .Weights { m } => {
+            let rs = Vec.with_capacity<WeightRule>(m.rules.len())
+            for i in 0u64..m.rules.len() { rs.push(m.rules[i].clone_rule()) }
+            .Weights { m: WeightsModifier { id: clone_opt_str(m.id), rules: move rs } }
+        }
+        .Paint { m } => .Paint {
+            m: PaintModifier {
+                id: clone_opt_str(m.id), material: m.material.clone(),
+                points: clone_vec2_list(m.points), radius: m.radius, core: m.core,
+                weight: m.weight, mode: m.mode,
+            }
+        }
+    }
+}
+
+pub fn TerrainModifier.to_json(tm: TerrainModifier) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "kind", jstr(tm.kind_name()))
+    match tm {
+        .Landform { m } => {
+            if m.id is .Some(s) { jpush_kv(mut ks, mut vs, "id", jstr(s)) }
+            jpush_kv(mut ks, mut vs, "primitive", jstr(m.primitive.name()))
+            jpush_kv(mut ks, mut vs, "blend", jstr(m.blend.name()))
+            jpush_kv(mut ks, mut vs, "seedOffset", ju32(m.seed_offset))
+            jpush_kv(mut ks, mut vs, "amplitude", jf32(m.amplitude))
+            jpush_kv(mut ks, mut vs, "wavelength", jf32(m.wavelength))
+            jpush_kv(mut ks, mut vs, "octaves", ju32(m.octaves.to_u32()))
+            jpush_kv(mut ks, mut vs, "lacunarity", jf32(m.lacunarity))
+            jpush_kv(mut ks, mut vs, "gain", jf32(m.gain))
+            jpush_kv(mut ks, mut vs, "offsetY", jf32(m.offset_y))
+            jpush_kv(mut ks, mut vs, "terraceSteps", ju32(m.terrace_steps.to_u32()))
+            if m.region_id is .Some(s) { jpush_kv(mut ks, mut vs, "region", jstr(s)) }
+            if m.heightmap is .Some(hm) { jpush_kv(mut ks, mut vs, "heightmap", hm.to_json()) }
+        }
+        .Erosion { m } => {
+            if m.id is .Some(s) { jpush_kv(mut ks, mut vs, "id", jstr(s)) }
+            jpush_kv(mut ks, mut vs, "iterations", ju32(m.iterations))
+            jpush_kv(mut ks, mut vs, "hydraulic", m.hydraulic.to_json())
+            jpush_kv(mut ks, mut vs, "thermal", m.thermal.to_json())
+            if m.region_id is .Some(s) { jpush_kv(mut ks, mut vs, "region", jstr(s)) }
+        }
+        .Pad { m } => {
+            jpush_kv(mut ks, mut vs, "id", jstr(m.id))
+            if m.region_id is .Some(s) { jpush_kv(mut ks, mut vs, "region", jstr(s)) }
+            if m.shape is .Some(sh) { jpush_kv(mut ks, mut vs, "shape", sh.to_json()) }
+            if m.elevation is .Some(e) { jpush_kv(mut ks, mut vs, "elevation", jf32(e)) }
+            jpush_kv(mut ks, mut vs, "skirtWidth", jf32(m.skirt_width))
+            jpush_kv(mut ks, mut vs, "skirtSlopeDeg", jf32(m.skirt_slope_deg))
+            if m.material is .Some(s) { jpush_kv(mut ks, mut vs, "material", jstr(s)) }
+        }
+        .Road { m } => {
+            jpush_kv(mut ks, mut vs, "id", jstr(m.id))
+            jpush_kv(mut ks, mut vs, "from", m.from.to_json())
+            jpush_kv(mut ks, mut vs, "to", m.to.to_json())
+            if !m.waypoints.is_empty() {
+                let wps = Vec.with_capacity<std.json.Value>(m.waypoints.len())
+                for i in 0u64..m.waypoints.len() { wps.push(jvec2(m.waypoints[i])) }
+                jpush_kv(mut ks, mut vs, "waypoints", jlist(move wps))
+            }
+            jpush_kv(mut ks, mut vs, "width", jf32(m.width))
+            jpush_kv(mut ks, mut vs, "maxGrade", jf32(m.max_grade))
+            jpush_kv(mut ks, mut vs, "bankSlopeDeg", jf32(m.bank_slope_deg))
+            jpush_kv(mut ks, mut vs, "autoSwitchback", jbool(m.auto_switchback))
+            if m.material is .Some(s) { jpush_kv(mut ks, mut vs, "material", jstr(s)) }
+            jpush_kv(mut ks, mut vs, "clearanceMargin", jf32(m.clearance_margin))
+        }
+        .River { m } => {
+            jpush_kv(mut ks, mut vs, "id", jstr(m.id))
+            let sk = Vec.new<str>()
+            let sv = Vec.new<std.json.Value>()
+            match m.source {
+                .AutoFlow { min_accumulation, count } => {
+                    jpush_kv(mut sk, mut sv, "mode", jstr("autoFlow"))
+                    jpush_kv(mut sk, mut sv, "minAccumulation", jf32(min_accumulation))
+                    jpush_kv(mut sk, mut sv, "count", ju32(count.to_u32()))
+                }
+                .Spline { points } => {
+                    jpush_kv(mut sk, mut sv, "mode", jstr("spline"))
+                    let pts = Vec.with_capacity<std.json.Value>(points.len())
+                    for i in 0u64..points.len() { pts.push(jvec2(points[i])) }
+                    jpush_kv(mut sk, mut sv, "points", jlist(move pts))
+                }
+            }
+            jpush_kv(mut ks, mut vs, "source", jobj(move sk, move sv))
+            jpush_kv(mut ks, mut vs, "width", jf32(m.width))
+            jpush_kv(mut ks, mut vs, "depth", jf32(m.depth))
+            jpush_kv(mut ks, mut vs, "bankSlopeDeg", jf32(m.bank_slope_deg))
+            jpush_kv(mut ks, mut vs, "monotonic", jbool(m.monotonic))
+            if m.bed_material is .Some(s) { jpush_kv(mut ks, mut vs, "bedMaterial", jstr(s)) }
+            if m.bank_material is .Some(s) { jpush_kv(mut ks, mut vs, "bankMaterial", jstr(s)) }
+        }
+        .Lake { m } => {
+            jpush_kv(mut ks, mut vs, "id", jstr(m.id))
+            if m.region_id is .Some(s) { jpush_kv(mut ks, mut vs, "region", jstr(s)) }
+            if m.shape is .Some(sh) { jpush_kv(mut ks, mut vs, "shape", sh.to_json()) }
+            jpush_kv(mut ks, mut vs, "waterY", jf32(m.water_y))
+            jpush_kv(mut ks, mut vs, "depth", jf32(m.depth))
+            jpush_kv(mut ks, mut vs, "shoreSlopeDeg", jf32(m.shore_slope_deg))
+            if m.bed_material is .Some(s) { jpush_kv(mut ks, mut vs, "bedMaterial", jstr(s)) }
+        }
+        .Cave { m } => {
+            jpush_kv(mut ks, mut vs, "id", jstr(m.id))
+            let pts = Vec.with_capacity<std.json.Value>(m.points.len())
+            for i in 0u64..m.points.len() { pts.push(jvec3(m.points[i])) }
+            jpush_kv(mut ks, mut vs, "points", jlist(move pts))
+            jpush_kv(mut ks, mut vs, "radius", jf32(m.radius))
+            if !m.radii.is_empty() {
+                let rs = Vec.with_capacity<std.json.Value>(m.radii.len())
+                for i in 0u64..m.radii.len() { rs.push(jf32(m.radii[i])) }
+                jpush_kv(mut ks, mut vs, "radii", jlist(move rs))
+            }
+            jpush_kv(mut ks, mut vs, "floorFlatness", jf32(m.floor_flatness))
+            jpush_kv(mut ks, mut vs, "roughnessAmplitude", jf32(m.roughness_amplitude))
+            jpush_kv(mut ks, mut vs, "roughnessWavelength", jf32(m.roughness_wavelength))
+            if m.wall_material is .Some(s) { jpush_kv(mut ks, mut vs, "wallMaterial", jstr(s)) }
+            if m.floor_material is .Some(s) { jpush_kv(mut ks, mut vs, "floorMaterial", jstr(s)) }
+        }
+        .Arch { m } => {
+            jpush_kv(mut ks, mut vs, "id", jstr(m.id))
+            jpush_kv(mut ks, mut vs, "start", jvec3(m.start))
+            jpush_kv(mut ks, mut vs, "end", jvec3(m.end))
+            jpush_kv(mut ks, mut vs, "rise", jf32(m.rise))
+            jpush_kv(mut ks, mut vs, "thickness", jf32(m.thickness))
+            jpush_kv(mut ks, mut vs, "width", jf32(m.width))
+            jpush_kv(mut ks, mut vs, "roughnessAmplitude", jf32(m.roughness_amplitude))
+            if m.material is .Some(s) { jpush_kv(mut ks, mut vs, "material", jstr(s)) }
+        }
+        .Overhang { m } => {
+            jpush_kv(mut ks, mut vs, "id", jstr(m.id))
+            let pts = Vec.with_capacity<std.json.Value>(m.points.len())
+            for i in 0u64..m.points.len() { pts.push(jvec2(m.points[i])) }
+            jpush_kv(mut ks, mut vs, "points", jlist(move pts))
+            jpush_kv(mut ks, mut vs, "baseY", jf32(m.base_y))
+            jpush_kv(mut ks, mut vs, "crestY", jf32(m.crest_y))
+            jpush_kv(mut ks, mut vs, "depth", jf32(m.depth))
+            jpush_kv(mut ks, mut vs, "lipThickness", jf32(m.lip_thickness))
+            jpush_kv(mut ks, mut vs, "direction", jvec2(m.direction))
+            jpush_kv(mut ks, mut vs, "roughnessAmplitude", jf32(m.roughness_amplitude))
+            if m.material is .Some(s) { jpush_kv(mut ks, mut vs, "material", jstr(s)) }
+        }
+        .Boolean { m } => {
+            jpush_kv(mut ks, mut vs, "id", jstr(m.id))
+            jpush_kv(mut ks, mut vs, "op", jstr(m.op.name()))
+            jpush_kv(mut ks, mut vs, "smoothK", jf32(m.smooth_k))
+            jpush_kv(mut ks, mut vs, "shape", jstr(m.shape.name()))
+            jpush_kv(mut ks, mut vs, "center", jvec3(m.center))
+            jpush_kv(mut ks, mut vs, "rotationDeg", jvec3(m.rotation_deg))
+            jpush_kv(mut ks, mut vs, "size", jvec3(m.size))
+            if m.material is .Some(s) { jpush_kv(mut ks, mut vs, "material", jstr(s)) }
+        }
+        .Noise3d { m } => {
+            if m.id is .Some(s) { jpush_kv(mut ks, mut vs, "id", jstr(s)) }
+            jpush_kv(mut ks, mut vs, "amplitude", jf32(m.amplitude))
+            jpush_kv(mut ks, mut vs, "wavelength", jf32(m.wavelength))
+            jpush_kv(mut ks, mut vs, "octaves", ju32(m.octaves.to_u32()))
+            jpush_kv(mut ks, mut vs, "minSlopeDeg", jf32(m.min_slope_deg))
+            jpush_kv(mut ks, mut vs, "seedOffset", ju32(m.seed_offset))
+            if m.region_id is .Some(s) { jpush_kv(mut ks, mut vs, "region", jstr(s)) }
+        }
+        .Remesh { m } => {
+            if m.id is .Some(s) { jpush_kv(mut ks, mut vs, "id", jstr(s)) }
+            jpush_kv(mut ks, mut vs, "minEdge", jf32(m.min_edge))
+            jpush_kv(mut ks, mut vs, "maxEdge", jf32(m.max_edge))
+            jpush_kv(mut ks, mut vs, "curvatureWeight", jf32(m.curvature_weight))
+            jpush_kv(mut ks, mut vs, "gameplayBoost", jbool(m.gameplay_boost))
+            if m.region_id is .Some(s) { jpush_kv(mut ks, mut vs, "region", jstr(s)) }
+        }
+        .Weights { m } => {
+            if m.id is .Some(s) { jpush_kv(mut ks, mut vs, "id", jstr(s)) }
+            let rs = Vec.with_capacity<std.json.Value>(m.rules.len())
+            for i in 0u64..m.rules.len() {
+                let r = m.rules[i]
+                let rk = Vec.new<str>()
+                let rv = Vec.new<std.json.Value>()
+                jpush_kv(mut rk, mut rv, "material", jstr(r.material))
+                jpush_kv(mut rk, mut rv, "strength", jf32(r.strength))
+                jpush_kv(mut rk, mut rv, "sharpness", jf32(r.sharpness))
+                if r.min_elevation is .Some(x) { jpush_kv(mut rk, mut rv, "minElevation", jf32(x)) }
+                if r.max_elevation is .Some(x) { jpush_kv(mut rk, mut rv, "maxElevation", jf32(x)) }
+                if r.min_slope_deg is .Some(x) { jpush_kv(mut rk, mut rv, "minSlopeDeg", jf32(x)) }
+                if r.max_slope_deg is .Some(x) { jpush_kv(mut rk, mut rv, "maxSlopeDeg", jf32(x)) }
+                if r.min_curvature is .Some(x) { jpush_kv(mut rk, mut rv, "minCurvature", jf32(x)) }
+                if r.max_curvature is .Some(x) { jpush_kv(mut rk, mut rv, "maxCurvature", jf32(x)) }
+                if r.min_flow is .Some(x) { jpush_kv(mut rk, mut rv, "minFlow", jf32(x)) }
+                if r.min_wear is .Some(x) { jpush_kv(mut rk, mut rv, "minWear", jf32(x)) }
+                if r.min_sediment is .Some(x) { jpush_kv(mut rk, mut rv, "minSediment", jf32(x)) }
+                if r.min_talus is .Some(x) { jpush_kv(mut rk, mut rv, "minTalus", jf32(x)) }
+                if r.min_wetness is .Some(x) { jpush_kv(mut rk, mut rv, "minWetness", jf32(x)) }
+                jpush_kv(mut rk, mut rv, "caveInterior", jbool(r.cave_interior))
+                jpush_kv(mut rk, mut rv, "ceiling", jbool(r.ceiling))
+                if r.region_id is .Some(s) { jpush_kv(mut rk, mut rv, "region", jstr(s)) }
+                rs.push(jobj(move rk, move rv))
+            }
+            jpush_kv(mut ks, mut vs, "rules", jlist(move rs))
+        }
+        .Paint { m } => {
+            if m.id is .Some(s) { jpush_kv(mut ks, mut vs, "id", jstr(s)) }
+            jpush_kv(mut ks, mut vs, "material", jstr(m.material))
+            let pts = Vec.with_capacity<std.json.Value>(m.points.len())
+            for i in 0u64..m.points.len() { pts.push(jvec2(m.points[i])) }
+            jpush_kv(mut ks, mut vs, "points", jlist(move pts))
+            jpush_kv(mut ks, mut vs, "radius", jf32(m.radius))
+            jpush_kv(mut ks, mut vs, "core", jf32(m.core))
+            jpush_kv(mut ks, mut vs, "weight", jf32(m.weight))
+            jpush_kv(mut ks, mut vs, "mode", jstr(m.mode.name()))
+        }
+    }
+    jobj(move ks, move vs)
+}
+
+pub fn TerrainModifier.from_json(v: std.json.Value) -> TerrainModifier fails { TerrainError } {
+    let kind = jreq_str(v, "kind", "modifier")?
+    if kind == "landform" {
+        jcheck_allowed_keys(v, ["kind", "id", "primitive", "blend", "seedOffset", "amplitude", "wavelength", "octaves", "lacunarity", "gain", "offsetY", "terraceSteps", "region", "heightmap"], "landform")?
+        let prim = LandformPrimitive.from_name(jdef_str(v, "primitive", "fbm", "landform")?)?
+        let blend = BlendMode.from_name(jdef_str(v, "blend", "add", "landform")?)?
+        let hm = match jget(v, "heightmap") {
+            .Some(hv) => match hv {
+                .Null => Option<InlineHeightmap>.None
+                _ => Option<InlineHeightmap>.Some(InlineHeightmap.from_json(hv)?)
+            }
+            .None => Option<InlineHeightmap>.None
+        }
+        return .Landform {
+            m: LandformModifier {
+                id: jopt_str(v, "id", "landform")?
+                primitive: prim
+                blend
+                seed_offset: jdef_u32(v, "seedOffset", 0u32, "landform")?
+                amplitude: jdef_f32(v, "amplitude", 24.0f32, "landform")?
+                wavelength: jdef_f32(v, "wavelength", 120.0f32, "landform")?
+                octaves: jdef_u8(v, "octaves", 5u8, "landform")?
+                lacunarity: jdef_f32(v, "lacunarity", 2.0f32, "landform")?
+                gain: jdef_f32(v, "gain", 0.5f32, "landform")?
+                offset_y: jdef_f32(v, "offsetY", 0.0f32, "landform")?
+                terrace_steps: jdef_u8(v, "terraceSteps", 0u8, "landform")?
+                region_id: jopt_str(v, "region", "landform")?
+                heightmap: move hm
+            }
+        }
+    }
+    if kind == "erosion" {
+        jcheck_allowed_keys(v, ["kind", "id", "iterations", "hydraulic", "thermal", "region"], "erosion")?
+        let hyd = match jget(v, "hydraulic") {
+            .Some(hv) => match hv { .Null => HydraulicParams.default(), _ => HydraulicParams.from_json(hv)? }
+            .None => HydraulicParams.default()
+        }
+        let thm = match jget(v, "thermal") {
+            .Some(tv) => match tv { .Null => ThermalParams.default(), _ => ThermalParams.from_json(tv)? }
+            .None => ThermalParams.default()
+        }
+        return .Erosion {
+            m: ErosionModifier {
+                id: jopt_str(v, "id", "erosion")?
+                iterations: jdef_u32(v, "iterations", 64u32, "erosion")?
+                hydraulic: hyd
+                thermal: thm
+                region_id: jopt_str(v, "region", "erosion")?
+            }
+        }
+    }
+    if kind == "pad" {
+        jcheck_allowed_keys(v, ["kind", "id", "region", "shape", "elevation", "skirtWidth", "skirtSlopeDeg", "material"], "pad")?
+        let sh = match jget(v, "shape") {
+            .Some(sv) => match sv { .Null => Option<RegionShape>.None, _ => Option<RegionShape>.Some(RegionShape.from_json(sv)?) }
+            .None => Option<RegionShape>.None
+        }
+        return .Pad {
+            m: PadModifier {
+                id: jreq_str(v, "id", "pad")?
+                region_id: jopt_str(v, "region", "pad")?
+                shape: move sh
+                elevation: jopt_f32(v, "elevation", "pad")?
+                skirt_width: jdef_f32(v, "skirtWidth", 8.0f32, "pad")?
+                skirt_slope_deg: jdef_f32(v, "skirtSlopeDeg", 35.0f32, "pad")?
+                material: jopt_str(v, "material", "pad")?
+            }
+        }
+    }
+    if kind == "road" {
+        jcheck_allowed_keys(v, ["kind", "id", "from", "to", "waypoints", "width", "maxGrade", "bankSlopeDeg", "autoSwitchback", "material", "clearanceMargin"], "road")?
+        let .Some(fv) = jget(v, "from") else { fail terrain_err("road: missing required field \"from\"") }
+        let .Some(tv) = jget(v, "to") else { fail terrain_err("road: missing required field \"to\"") }
+        return .Road {
+            m: RoadModifier {
+                id: jreq_str(v, "id", "road")?
+                from: SpatialAnchor.from_json(fv, "road.from")?
+                to: SpatialAnchor.from_json(tv, "road.to")?
+                waypoints: jdef_vec2_list(v, "waypoints", "road")?
+                width: jdef_f32(v, "width", 4.5f32, "road")?
+                max_grade: jdef_f32(v, "maxGrade", 0.09f32, "road")?
+                bank_slope_deg: jdef_f32(v, "bankSlopeDeg", 35.0f32, "road")?
+                auto_switchback: jdef_bool(v, "autoSwitchback", true, "road")?
+                material: jopt_str(v, "material", "road")?
+                clearance_margin: jdef_f32(v, "clearanceMargin", 1.5f32, "road")?
+            }
+        }
+    }
+    if kind == "river" {
+        jcheck_allowed_keys(v, ["kind", "id", "source", "width", "depth", "bankSlopeDeg", "monotonic", "bedMaterial", "bankMaterial"], "river")?
+        let .Some(sv) = jget(v, "source") else { fail terrain_err("river: missing required field \"source\"") }
+        let mode = jreq_str(sv, "mode", "river.source")?
+        let src = if mode == "autoFlow" {
+            jcheck_allowed_keys(sv, ["mode", "minAccumulation", "min_accumulation", "count"], "river.source.autoFlow")?
+            let min_acc = if jget(sv, "min_accumulation") is .Some(_) {
+                jdef_f32(sv, "min_accumulation", 0.35f32, "river.source")?
+            } else {
+                jdef_f32(sv, "minAccumulation", 0.35f32, "river.source")?
+            }
+            RiverSource.AutoFlow {
+                min_accumulation: min_acc
+                count: jdef_u8(sv, "count", 1u8, "river.source")?
+            }
+        } else if mode == "spline" {
+            jcheck_allowed_keys(sv, ["mode", "points"], "river.source.spline")?
+            RiverSource.Spline { points: jreq_vec2_list(sv, "points", "river.source")? }
+        } else {
+            fail terrain_err("unknown river source mode \"$mode\"")
+        }
+        return .River {
+            m: RiverModifier {
+                id: jreq_str(v, "id", "river")?
+                source: move src
+                width: jdef_f32(v, "width", 6.0f32, "river")?
+                depth: jdef_f32(v, "depth", 2.5f32, "river")?
+                bank_slope_deg: jdef_f32(v, "bankSlopeDeg", 35.0f32, "river")?
+                monotonic: jdef_bool(v, "monotonic", true, "river")?
+                bed_material: jopt_str(v, "bedMaterial", "river")?
+                bank_material: jopt_str(v, "bankMaterial", "river")?
+            }
+        }
+    }
+    if kind == "lake" {
+        jcheck_allowed_keys(v, ["kind", "id", "region", "shape", "waterY", "depth", "shoreSlopeDeg", "bedMaterial"], "lake")?
+        let sh = match jget(v, "shape") {
+            .Some(sv) => match sv { .Null => Option<RegionShape>.None, _ => Option<RegionShape>.Some(RegionShape.from_json(sv)?) }
+            .None => Option<RegionShape>.None
+        }
+        return .Lake {
+            m: LakeModifier {
+                id: jreq_str(v, "id", "lake")?
+                region_id: jopt_str(v, "region", "lake")?
+                shape: move sh
+                water_y: jreq_f32(v, "waterY", "lake")?
+                depth: jdef_f32(v, "depth", 4.0f32, "lake")?
+                shore_slope_deg: jdef_f32(v, "shoreSlopeDeg", 35.0f32, "lake")?
+                bed_material: jopt_str(v, "bedMaterial", "lake")?
+            }
+        }
+    }
+    if kind == "cave" {
+        jcheck_allowed_keys(v, ["kind", "id", "points", "radius", "radii", "floorFlatness", "roughnessAmplitude", "roughnessWavelength", "wallMaterial", "floorMaterial"], "cave")?
+        return .Cave {
+            m: CaveModifier {
+                id: jreq_str(v, "id", "cave")?
+                points: jreq_vec3_list(v, "points", "cave")?
+                radius: jdef_f32(v, "radius", 3.5f32, "cave")?
+                radii: jdef_f32_list(v, "radii", "cave")?
+                floor_flatness: jdef_f32(v, "floorFlatness", 0.75f32, "cave")?
+                roughness_amplitude: jdef_f32(v, "roughnessAmplitude", 0.45f32, "cave")?
+                roughness_wavelength: jdef_f32(v, "roughnessWavelength", 4.0f32, "cave")?
+                wall_material: jopt_str(v, "wallMaterial", "cave")?
+                floor_material: jopt_str(v, "floorMaterial", "cave")?
+            }
+        }
+    }
+    if kind == "arch" {
+        jcheck_allowed_keys(v, ["kind", "id", "start", "end", "rise", "thickness", "width", "roughnessAmplitude", "material"], "arch")?
+        return .Arch {
+            m: ArchModifier {
+                id: jreq_str(v, "id", "arch")?
+                start: jreq_vec3(v, "start", "arch")?
+                end: jreq_vec3(v, "end", "arch")?
+                rise: jdef_f32(v, "rise", 10.0f32, "arch")?
+                thickness: jdef_f32(v, "thickness", 3.0f32, "arch")?
+                width: jdef_f32(v, "width", 5.0f32, "arch")?
+                roughness_amplitude: jdef_f32(v, "roughnessAmplitude", 0.45f32, "arch")?
+                material: jopt_str(v, "material", "arch")?
+            }
+        }
+    }
+    if kind == "overhang" {
+        jcheck_allowed_keys(v, ["kind", "id", "points", "baseY", "crestY", "depth", "lipThickness", "direction", "roughnessAmplitude", "material"], "overhang")?
+        return .Overhang {
+            m: OverhangModifier {
+                id: jreq_str(v, "id", "overhang")?
+                points: jreq_vec2_list(v, "points", "overhang")?
+                base_y: jreq_f32(v, "baseY", "overhang")?
+                crest_y: jreq_f32(v, "crestY", "overhang")?
+                depth: jreq_f32(v, "depth", "overhang")?
+                lip_thickness: jdef_f32(v, "lipThickness", 2.5f32, "overhang")?
+                direction: jreq_vec2(v, "direction", "overhang")?
+                roughness_amplitude: jdef_f32(v, "roughnessAmplitude", 0.45f32, "overhang")?
+                material: jopt_str(v, "material", "overhang")?
+            }
+        }
+    }
+    if kind == "boolean" {
+        jcheck_allowed_keys(v, ["kind", "id", "op", "smoothK", "shape", "center", "rotationDeg", "size", "material"], "boolean")?
+        return .Boolean {
+            m: BooleanModifier {
+                id: jreq_str(v, "id", "boolean")?
+                op: BooleanOp.from_name(jdef_str(v, "op", "subtract", "boolean")?)?
+                smooth_k: jdef_f32(v, "smoothK", 1.5f32, "boolean")?
+                shape: BooleanShape.from_name(jdef_str(v, "shape", "sphere", "boolean")?)?
+                center: jreq_vec3(v, "center", "boolean")?
+                rotation_deg: jdef_vec3(v, "rotationDeg", [0.0f32, 0.0f32, 0.0f32], "boolean")?
+                size: jreq_vec3(v, "size", "boolean")?
+                material: jopt_str(v, "material", "boolean")?
+            }
+        }
+    }
+    if kind == "noise3d" {
+        jcheck_allowed_keys(v, ["kind", "id", "amplitude", "wavelength", "octaves", "minSlopeDeg", "seedOffset", "region"], "noise3d")?
+        return .Noise3d {
+            m: Noise3dModifier {
+                id: jopt_str(v, "id", "noise3d")?
+                amplitude: jdef_f32(v, "amplitude", 0.45f32, "noise3d")?
+                wavelength: jdef_f32(v, "wavelength", 4.0f32, "noise3d")?
+                octaves: jdef_u8(v, "octaves", 3u8, "noise3d")?
+                min_slope_deg: jdef_f32(v, "minSlopeDeg", 0.0f32, "noise3d")?
+                seed_offset: jdef_u32(v, "seedOffset", 0u32, "noise3d")?
+                region_id: jopt_str(v, "region", "noise3d")?
+            }
+        }
+    }
+    if kind == "remesh" {
+        jcheck_allowed_keys(v, ["kind", "id", "minEdge", "maxEdge", "curvatureWeight", "gameplayBoost", "region"], "remesh")?
+        return .Remesh {
+            m: RemeshModifier {
+                id: jopt_str(v, "id", "remesh")?
+                min_edge: jreq_f32(v, "minEdge", "remesh")?
+                max_edge: jreq_f32(v, "maxEdge", "remesh")?
+                curvature_weight: jdef_f32(v, "curvatureWeight", 0.5f32, "remesh")?
+                gameplay_boost: jdef_bool(v, "gameplayBoost", true, "remesh")?
+                region_id: jopt_str(v, "region", "remesh")?
+            }
+        }
+    }
+    if kind == "weights" {
+        jcheck_allowed_keys(v, ["kind", "id", "rules"], "weights")?
+        let .Some(rv) = jget(v, "rules") else { fail terrain_err("weights: missing required field \"rules\"") }
+        let rules = Vec.new<WeightRule>()
+        match rv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let it = items[i]
+                    jcheck_allowed_keys(it, ["material", "strength", "sharpness", "minElevation", "maxElevation", "minSlopeDeg", "maxSlopeDeg", "minCurvature", "maxCurvature", "minFlow", "minWear", "minSediment", "minTalus", "minWetness", "caveInterior", "ceiling", "region"], "weightRule")?
+                    rules.push(WeightRule {
+                        material: jreq_str(it, "material", "weightRule")?
+                        strength: jdef_f32(it, "strength", 1.0f32, "weightRule")?
+                        sharpness: jdef_f32(it, "sharpness", 0.5f32, "weightRule")?
+                        min_elevation: jopt_f32(it, "minElevation", "weightRule")?
+                        max_elevation: jopt_f32(it, "maxElevation", "weightRule")?
+                        min_slope_deg: jopt_f32(it, "minSlopeDeg", "weightRule")?
+                        max_slope_deg: jopt_f32(it, "maxSlopeDeg", "weightRule")?
+                        min_curvature: jopt_f32(it, "minCurvature", "weightRule")?
+                        max_curvature: jopt_f32(it, "maxCurvature", "weightRule")?
+                        min_flow: jopt_f32(it, "minFlow", "weightRule")?
+                        min_wear: jopt_f32(it, "minWear", "weightRule")?
+                        min_sediment: jopt_f32(it, "minSediment", "weightRule")?
+                        min_talus: jopt_f32(it, "minTalus", "weightRule")?
+                        min_wetness: jopt_f32(it, "minWetness", "weightRule")?
+                        cave_interior: jdef_bool(it, "caveInterior", false, "weightRule")?
+                        ceiling: jdef_bool(it, "ceiling", false, "weightRule")?
+                        region_id: jopt_str(it, "region", "weightRule")?
+                    })
+                }
+            }
+            _ => fail terrain_err("weights.rules: expected array")
+        }
+        return .Weights { m: WeightsModifier { id: jopt_str(v, "id", "weights")?, rules: move rules } }
+    }
+    if kind == "paint" {
+        jcheck_allowed_keys(v, ["kind", "id", "material", "points", "radius", "core", "weight", "mode"], "paint")?
+        return .Paint {
+            m: PaintModifier {
+                id: jopt_str(v, "id", "paint")?
+                material: jreq_str(v, "material", "paint")?
+                points: jreq_vec2_list(v, "points", "paint")?
+                radius: jreq_f32(v, "radius", "paint")?
+                core: jdef_f32(v, "core", 0.5f32, "paint")?
+                weight: jdef_f32(v, "weight", 1.0f32, "paint")?
+                mode: PaintMode.from_name(jdef_str(v, "mode", "set", "paint")?)?
+            }
+        }
+    }
+    fail terrain_err("unknown modifier kind \"$kind\"")
+}

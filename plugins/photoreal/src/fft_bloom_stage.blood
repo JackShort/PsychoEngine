@@ -1,0 +1,710 @@
+/// `FftBloomStage`: the bloom on the graphics card.
+namespace pe_photoreal
+
+// ---------------------------------------------------------------------------
+// 4. Live GPU 2D Radix-2 Stockham FFT Convolution Bloom Stage (`FftBloomStage`)
+// ---------------------------------------------------------------------------
+
+/// Live GPU 2D Radix-2 Stockham FFT Convolution Bloom stage (`N = 64..512`, e.g. `256` or `512`).
+/// Pre-bakes the Fraunhofer N-blade polygonal Aperture PSF Kernel on GPU once when aperture parameters
+/// change, then executes the 5-pass FFT bloom pipeline with optional hardware Metal timestamp queries
+/// and clean zero-leak `give_back` teardown.
+pub struct FftBloomStage {
+    pub grid: FftGridSize
+    pub grid_n: u32
+    pub dst_width: u32
+    pub dst_height: u32
+    pub aperture: FftApertureDesc
+    pub psf_dirty: bool
+    pub params_buf: pe_gpu_abi.Buffer
+    pub fft_buf_a: pe_gpu_abi.Buffer
+    pub fft_buf_b: pe_gpu_abi.Buffer
+    pub psf_freq_buf: pe_gpu_abi.Buffer
+    pub psf_spatial_buf: pe_gpu_abi.Buffer
+    pub psf_row_sums_buf: pe_gpu_abi.Buffer
+    pub psf_chan_sums_buf: pe_gpu_abi.Buffer
+    pub output_img: pe_gpu_abi.Image
+    pub output_view: pe_gpu_abi.ImageView
+    shader_mod: pe_gpu_abi.ShaderModule
+    // Pipelines (all compiled from `WGSL_FFT_BLOOM`)
+    pub bake_pupil_pipe: pe_gpu_abi.ComputePipeline
+    pub vert_fwd_raw_pipe: pe_gpu_abi.ComputePipeline
+    pub psf_row_sum_pipe: pe_gpu_abi.ComputePipeline
+    pub psf_total_sum_pipe: pe_gpu_abi.ComputePipeline
+    pub psf_norm_pipe: pe_gpu_abi.ComputePipeline
+    pub vert_fwd_to_psf_pipe: pe_gpu_abi.ComputePipeline
+    pub bright_pad_pipe: pe_gpu_abi.ComputePipeline
+    pub horiz_fwd_pipe: pe_gpu_abi.ComputePipeline
+    pub vert_fwd_mul_pipe: pe_gpu_abi.ComputePipeline
+    pub vert_inv_pipe: pe_gpu_abi.ComputePipeline
+    pub horiz_inv_pipe: pe_gpu_abi.ComputePipeline
+    pub composite_pipe: pe_gpu_abi.ComputePipeline
+    // Static bind groups (independent of input HDR view)
+    bake_pupil_bg: pe_gpu_abi.BindGroup
+    vert_fwd_raw_bg: pe_gpu_abi.BindGroup
+    psf_row_sum_bg: pe_gpu_abi.BindGroup
+    psf_total_sum_bg: pe_gpu_abi.BindGroup
+    psf_norm_bg: pe_gpu_abi.BindGroup
+    vert_fwd_to_psf_bg: pe_gpu_abi.BindGroup
+    horiz_fwd_bg: pe_gpu_abi.BindGroup
+    vert_fwd_mul_bg: pe_gpu_abi.BindGroup
+    vert_inv_bg: pe_gpu_abi.BindGroup
+    horiz_inv_bg: pe_gpu_abi.BindGroup
+    // Cached scene-bound bind groups (rebuilt only when `scene_hdr_view` changes)
+    bright_pad_bg: Option<pe_gpu_abi.BindGroup> = .None
+    composite_bg: Option<pe_gpu_abi.BindGroup> = .None
+    bound_scene_id: u32 = 0u32
+    pub psf_bakes: u64 = 0u64
+    pub bloom_dispatches: u64 = 0u64
+    released: bool = false
+}
+
+priv fn fft_pass_clock(query_set_id: Option<u32>, begin: u32, end: u32) -> Option<pe_gpu_abi.PassClock> {
+    match query_set_id {
+        .Some(qid) => .Some(pe_gpu_abi.PassClock { queries: qid, begin, end })
+        .None => .None
+    }
+}
+
+/// Allocates all complex RGB FFT plane buffers, PSF OTF cache, output HDR target, and all compute
+/// pipelines for `FftBloomStage` at power-of-2 working grid `grid` (`Grid256` or `Grid512`).
+pub fn FftBloomStage.create(
+    mut k: pe_render.Keeper,
+    grid: FftGridSize,
+    dst_width: u32,
+    dst_height: u32,
+    aperture: FftApertureDesc,
+) -> FftBloomStage fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let n = grid.side()
+    let dw = std.num.max(dst_width, 1u32)
+    let dh = std.num.max(dst_height, 1u32)
+    let plane_bytes = 3u64 * n.to_u64() * n.to_u64() * 8u64 // 3 channels * N * N * sizeof(vec2f)
+    let row_sums_bytes = 3u64 * n.to_u64() * 4u64
+    let chan_sums_bytes = 16u64
+
+    let init_u = FftBloomParamsGpu.from_desc(grid, dw, dh, dw, dh, aperture)
+    let init_bytes = std.pod.to_bytes<FftBloomParamsGpu>(init_u)
+    let params_buf = k.filled(.Rest, "fft_bloom_params", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, init_bytes.view_of())?
+    let fft_buf_a = k.buffer(.Rest, "fft_bloom_buf_a", plane_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let fft_buf_b = k.buffer(.Rest, "fft_bloom_buf_b", plane_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let psf_freq_buf = k.buffer(.Rest, "fft_bloom_psf_freq", plane_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let psf_spatial_buf = k.buffer(.Rest, "fft_bloom_psf_spatial", plane_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let psf_row_sums_buf = k.buffer(.Rest, "fft_bloom_psf_row_sums", row_sums_bytes, gpu.BUF_STORAGE)?
+    let psf_chan_sums_buf = k.buffer(.Rest, "fft_bloom_psf_chan_sums", chan_sums_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    let (output_img, output_view) = k.seen(
+        .Rest,
+        "fft_bloom_output_hdr",
+        pe_gpu_abi.ImageDesc {
+            width: dw
+            height: dh
+            format: pe_gpu_abi.FMT_RGBA16FLOAT
+            usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE | gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+        },
+        pe_gpu_abi.VIEW_2D,
+    )?
+
+    let shader_mod = k.dev.create_shader_module("fft_bloom_stockham", WGSL_FFT_BLOOM)?
+    let bake_pupil_pipe = k.dev.create_wide_compute("fft_bake_pupil", 0u32, shader_mod, "fft_bake_pupil", [])?
+    let vert_fwd_raw_pipe = k.dev.create_wide_compute("fft_vert_fwd_raw", 0u32, shader_mod, "fft_vert_fwd_raw", [])?
+    let psf_row_sum_pipe = k.dev.create_wide_compute("fft_psf_intensity_row_sum", 0u32, shader_mod, "fft_psf_intensity_row_sum", [])?
+    let psf_total_sum_pipe = k.dev.create_wide_compute("fft_psf_total_sum", 0u32, shader_mod, "fft_psf_total_sum", [])?
+    let psf_norm_pipe = k.dev.create_wide_compute("fft_psf_normalize", 0u32, shader_mod, "fft_psf_normalize", [])?
+    let vert_fwd_to_psf_pipe = k.dev.create_wide_compute("fft_vert_fwd_to_psf", 0u32, shader_mod, "fft_vert_fwd_to_psf", [])?
+    let bright_pad_pipe = k.dev.create_wide_compute("fft_bright_pass_pad", 0u32, shader_mod, "fft_bright_pass_pad", [])?
+    let horiz_fwd_pipe = k.dev.create_wide_compute("fft_horiz_fwd", 0u32, shader_mod, "fft_horiz_fwd", [])?
+    let vert_fwd_mul_pipe = k.dev.create_wide_compute("fft_vert_fwd_mul", 0u32, shader_mod, "fft_vert_fwd_mul", [])?
+    let vert_inv_pipe = k.dev.create_wide_compute("fft_vert_inv", 0u32, shader_mod, "fft_vert_inv", [])?
+    let horiz_inv_pipe = k.dev.create_wide_compute("fft_horiz_inv", 0u32, shader_mod, "fft_horiz_inv", [])?
+    let composite_pipe = k.dev.create_wide_compute("fft_composite_hdr", 0u32, shader_mod, "fft_composite_hdr", [])?
+
+    // Build exact per-pipeline auto bind groups matching each entry point's referenced bindings
+    let bake_pupil_bg = k.dev.create_bind_group(bake_pupil_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+    ])?
+    let vert_fwd_raw_bg = k.dev.create_bind_group(vert_fwd_raw_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(2u32, fft_buf_b),
+    ])?
+    let psf_row_sum_bg = k.dev.create_bind_group(psf_row_sum_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(4u32, psf_spatial_buf),
+        pe_render.whole(5u32, psf_row_sums_buf),
+    ])?
+    let psf_total_sum_bg = k.dev.create_bind_group(psf_total_sum_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(5u32, psf_row_sums_buf),
+        pe_render.whole(6u32, psf_chan_sums_buf),
+    ])?
+    let psf_norm_bg = k.dev.create_bind_group(psf_norm_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(4u32, psf_spatial_buf),
+        pe_render.whole(6u32, psf_chan_sums_buf),
+    ])?
+    let vert_fwd_to_psf_bg = k.dev.create_bind_group(vert_fwd_to_psf_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(2u32, fft_buf_b),
+        pe_render.whole(3u32, psf_freq_buf),
+    ])?
+    let horiz_fwd_bg = k.dev.create_bind_group(horiz_fwd_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(2u32, fft_buf_b),
+    ])?
+    let vert_fwd_mul_bg = k.dev.create_bind_group(vert_fwd_mul_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(2u32, fft_buf_b),
+        pe_render.whole(3u32, psf_freq_buf),
+    ])?
+    let vert_inv_bg = k.dev.create_bind_group(vert_inv_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(2u32, fft_buf_b),
+    ])?
+    let horiz_inv_bg = k.dev.create_bind_group(horiz_inv_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(2u32, fft_buf_b),
+    ])?
+
+    FftBloomStage {
+        grid
+        grid_n: n
+        dst_width: dw
+        dst_height: dh
+        aperture
+        psf_dirty: true
+        params_buf
+        fft_buf_a, fft_buf_b, psf_freq_buf, psf_spatial_buf, psf_row_sums_buf, psf_chan_sums_buf
+        output_img, output_view
+        shader_mod
+        bake_pupil_pipe, vert_fwd_raw_pipe, psf_row_sum_pipe, psf_total_sum_pipe, psf_norm_pipe, vert_fwd_to_psf_pipe
+        bright_pad_pipe, horiz_fwd_pipe, vert_fwd_mul_pipe, vert_inv_pipe, horiz_inv_pipe, composite_pipe
+        bake_pupil_bg, vert_fwd_raw_bg, psf_row_sum_bg, psf_total_sum_bg, psf_norm_bg, vert_fwd_to_psf_bg
+        horiz_fwd_bg, vert_fwd_mul_bg, vert_inv_bg, horiz_inv_bg
+    }
+}
+
+/// Allocates all complex RGB FFT plane buffers, PSF OTF cache, output HDR target, and all compute
+/// pipelines directly on `pe_gpu_abi.GpuDevice` (`pe_plugin.BloomExtension` seam; 0 Keeper coupling).
+pub fn FftBloomStage.create_on_device(
+    mut d: pe_gpu_abi.GpuDevice,
+    grid: FftGridSize,
+    dst_width: u32,
+    dst_height: u32,
+    aperture: FftApertureDesc,
+) -> FftBloomStage fails { pe_gpu_abi.AbiError } {
+    let n = grid.side()
+    let dw = std.num.max(dst_width, 1u32)
+    let dh = std.num.max(dst_height, 1u32)
+    let plane_bytes = 3u64 * n.to_u64() * n.to_u64() * 8u64
+    let row_sums_bytes = 3u64 * n.to_u64() * 4u64
+    let chan_sums_bytes = 16u64
+
+    let init_u = FftBloomParamsGpu.from_desc(grid, dw, dh, dw, dh, aperture)
+    let init_bytes = std.pod.to_bytes<FftBloomParamsGpu>(init_u)
+    let params_buf = d.create_buffer("fft_bloom_params", gpu.BufferDesc {
+        size: init_bytes.len()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    d.queue_write_buffer(params_buf, 0u32, init_bytes.view_of())?
+    let fft_buf_a = d.create_buffer("fft_bloom_buf_a", gpu.BufferDesc {
+        size: plane_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    })?
+    let fft_buf_b = d.create_buffer("fft_bloom_buf_b", gpu.BufferDesc {
+        size: plane_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    })?
+    let psf_freq_buf = d.create_buffer("fft_bloom_psf_freq", gpu.BufferDesc {
+        size: plane_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    })?
+    let psf_spatial_buf = d.create_buffer("fft_bloom_psf_spatial", gpu.BufferDesc {
+        size: plane_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    })?
+    let psf_row_sums_buf = d.create_buffer("fft_bloom_psf_row_sums", gpu.BufferDesc {
+        size: row_sums_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE)
+    })?
+    let psf_chan_sums_buf = d.create_buffer("fft_bloom_psf_chan_sums", gpu.BufferDesc {
+        size: chan_sums_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    })?
+    let output_img = d.create_image("fft_bloom_output_hdr", pe_gpu_abi.ImageDesc {
+        width: dw
+        height: dh
+        format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE | gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    })?
+    let output_view = d.create_image_view(output_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let shader_mod = d.create_shader_module("fft_bloom_stockham", WGSL_FFT_BLOOM)?
+    let bake_pupil_pipe = d.create_wide_compute("fft_bake_pupil", 0u32, shader_mod, "fft_bake_pupil", [])?
+    let vert_fwd_raw_pipe = d.create_wide_compute("fft_vert_fwd_raw", 0u32, shader_mod, "fft_vert_fwd_raw", [])?
+    let psf_row_sum_pipe = d.create_wide_compute("fft_psf_intensity_row_sum", 0u32, shader_mod, "fft_psf_intensity_row_sum", [])?
+    let psf_total_sum_pipe = d.create_wide_compute("fft_psf_total_sum", 0u32, shader_mod, "fft_psf_total_sum", [])?
+    let psf_norm_pipe = d.create_wide_compute("fft_psf_normalize", 0u32, shader_mod, "fft_psf_normalize", [])?
+    let vert_fwd_to_psf_pipe = d.create_wide_compute("fft_vert_fwd_to_psf", 0u32, shader_mod, "fft_vert_fwd_to_psf", [])?
+    let bright_pad_pipe = d.create_wide_compute("fft_bright_pass_pad", 0u32, shader_mod, "fft_bright_pass_pad", [])?
+    let horiz_fwd_pipe = d.create_wide_compute("fft_horiz_fwd", 0u32, shader_mod, "fft_horiz_fwd", [])?
+    let vert_fwd_mul_pipe = d.create_wide_compute("fft_vert_fwd_mul", 0u32, shader_mod, "fft_vert_fwd_mul", [])?
+    let vert_inv_pipe = d.create_wide_compute("fft_vert_inv", 0u32, shader_mod, "fft_vert_inv", [])?
+    let horiz_inv_pipe = d.create_wide_compute("fft_horiz_inv", 0u32, shader_mod, "fft_horiz_inv", [])?
+    let composite_pipe = d.create_wide_compute("fft_composite_hdr", 0u32, shader_mod, "fft_composite_hdr", [])?
+
+    let bake_pupil_bg = d.create_bind_group(bake_pupil_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+    ])?
+    let vert_fwd_raw_bg = d.create_bind_group(vert_fwd_raw_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(2u32, fft_buf_b),
+    ])?
+    let psf_row_sum_bg = d.create_bind_group(psf_row_sum_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(4u32, psf_spatial_buf),
+        pe_render.whole(5u32, psf_row_sums_buf),
+    ])?
+    let psf_total_sum_bg = d.create_bind_group(psf_total_sum_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(5u32, psf_row_sums_buf),
+        pe_render.whole(6u32, psf_chan_sums_buf),
+    ])?
+    let psf_norm_bg = d.create_bind_group(psf_norm_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(4u32, psf_spatial_buf),
+        pe_render.whole(6u32, psf_chan_sums_buf),
+    ])?
+    let vert_fwd_to_psf_bg = d.create_bind_group(vert_fwd_to_psf_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(2u32, fft_buf_b),
+        pe_render.whole(3u32, psf_freq_buf),
+    ])?
+    let horiz_fwd_bg = d.create_bind_group(horiz_fwd_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(2u32, fft_buf_b),
+    ])?
+    let vert_fwd_mul_bg = d.create_bind_group(vert_fwd_mul_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(2u32, fft_buf_b),
+        pe_render.whole(3u32, psf_freq_buf),
+    ])?
+    let vert_inv_bg = d.create_bind_group(vert_inv_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(2u32, fft_buf_b),
+    ])?
+    let horiz_inv_bg = d.create_bind_group(horiz_inv_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_render.whole(0u32, params_buf),
+        pe_render.whole(1u32, fft_buf_a),
+        pe_render.whole(2u32, fft_buf_b),
+    ])?
+
+    FftBloomStage {
+        grid
+        grid_n: n
+        dst_width: dw
+        dst_height: dh
+        aperture
+        psf_dirty: true
+        params_buf
+        fft_buf_a, fft_buf_b, psf_freq_buf, psf_spatial_buf, psf_row_sums_buf, psf_chan_sums_buf
+        output_img, output_view
+        shader_mod
+        bake_pupil_pipe, vert_fwd_raw_pipe, psf_row_sum_pipe, psf_total_sum_pipe, psf_norm_pipe, vert_fwd_to_psf_pipe
+        bright_pad_pipe, horiz_fwd_pipe, vert_fwd_mul_pipe, vert_inv_pipe, horiz_inv_pipe, composite_pipe
+        bake_pupil_bg, vert_fwd_raw_bg, psf_row_sum_bg, psf_total_sum_bg, psf_norm_bg, vert_fwd_to_psf_bg
+        horiz_fwd_bg, vert_fwd_mul_bg, vert_inv_bg, horiz_inv_bg
+    }
+}
+
+/// Updates aperture & bloom parameters directly on `pe_gpu_abi.GpuDevice`.
+pub fn FftBloomStage.update_aperture_on_device(
+    mut s: FftBloomStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    src_w: u32,
+    src_h: u32,
+    aperture: FftApertureDesc,
+) fails { pe_gpu_abi.AbiError } {
+    let psf_changed = s.aperture.blade_count != aperture.blade_count
+        || s.aperture.aperture_radius != aperture.aperture_radius
+        || s.aperture.blade_curvature != aperture.blade_curvature
+        || s.aperture.rotation_rad != aperture.rotation_rad
+        || s.aperture.chromatic_dispersion != aperture.chromatic_dispersion
+        || s.aperture.dust_scratch_strength != aperture.dust_scratch_strength
+        || s.aperture.glare_weight != aperture.glare_weight
+        || s.aperture.glare_radius != aperture.glare_radius
+    if psf_changed {
+        s.psf_dirty = true
+    }
+    s.aperture = aperture
+    let u = FftBloomParamsGpu.from_desc(s.grid, src_w, src_h, s.dst_width, s.dst_height, aperture)
+    let bytes = std.pod.to_bytes<FftBloomParamsGpu>(u)
+    d.queue_write_buffer(s.params_buf, 0u32, bytes.view_of())?
+}
+
+/// Updates aperture & bloom parameters; automatically marks the Aperture PSF dirty for GPU re-bake
+/// only when optical aperture shape/dispersion/dust/glare fields actually change.
+pub fn FftBloomStage.update_aperture(
+    mut s: FftBloomStage,
+    mut k: pe_render.Keeper,
+    src_w: u32,
+    src_h: u32,
+    aperture: FftApertureDesc,
+) fails { pe_gpu_abi.AbiError } {
+    s.update_aperture_on_device(mut k.dev, src_w, src_h, aperture)?
+}
+
+/// Encodes the GPU Fraunhofer Wave-Optics Aperture PSF bake (`psf_spatial_buf` + `psf_freq_buf`).
+/// Runs once on startup and only when aperture parameters change!
+pub fn FftBloomStage.encode_bake_psf(
+    mut s: FftBloomStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    let n = s.grid_n
+    let g8 = (n + 7u32) / 8u32
+
+    // 1. Synthesize complex polygonal N-blade pupil (RGB chromatic scaling + dust/scratches)
+    enc.begin_wide_compute("fft_bake_pupil", .None)
+    enc.set_compute_pipeline(s.bake_pupil_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.bake_pupil_bg, [])
+    enc.dispatch_workgroups(g8, g8, 3u32)
+    enc.end_compute_pass()
+
+    // 2. 2D Forward Stockham FFT of pupil (`fft_buf_a -> fft_buf_b -> fft_buf_a`)
+    enc.begin_wide_compute("fft_pupil_horiz", .None)
+    enc.set_compute_pipeline(s.horiz_fwd_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.horiz_fwd_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+
+    enc.begin_wide_compute("fft_pupil_vert", .None)
+    enc.set_compute_pipeline(s.vert_fwd_raw_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.vert_fwd_raw_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+
+    // 3. Fraunhofer intensity |U|^2 + Mie glare + exact per-channel unit-energy normalization
+    enc.begin_wide_compute("fft_psf_intensity", .None)
+    enc.set_compute_pipeline(s.psf_row_sum_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.psf_row_sum_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+
+    enc.begin_wide_compute("fft_psf_total_sum", .None)
+    enc.set_compute_pipeline(s.psf_total_sum_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.psf_total_sum_bg, [])
+    enc.dispatch_workgroups(1u32, 1u32, 3u32)
+    enc.end_compute_pass()
+
+    enc.begin_wide_compute("fft_psf_normalize", .None)
+    enc.set_compute_pipeline(s.psf_norm_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.psf_norm_bg, [])
+    enc.dispatch_workgroups(g8, g8, 3u32)
+    enc.end_compute_pass()
+
+    // 4. 2D Forward Stockham FFT of normalized spatial PSF -> cached `psf_freq_buf` OTF!
+    enc.begin_wide_compute("fft_psf_otf_horiz", .None)
+    enc.set_compute_pipeline(s.horiz_fwd_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.horiz_fwd_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+
+    enc.begin_wide_compute("fft_psf_otf_vert", .None)
+    enc.set_compute_pipeline(s.vert_fwd_to_psf_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.vert_fwd_to_psf_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+
+    s.psf_dirty = false
+    s.psf_bakes += 1u64
+}
+
+/// Encodes a pure Forward 2D Stockham FFT (`fft_buf_a -> fft_buf_b -> fft_buf_a`) without PSF
+/// multiply, enabling direct GPU Parseval's Theorem energy verification (`sum |F|^2 / N^2 == sum |f|^2`).
+pub fn FftBloomStage.encode_forward_2d_raw(
+    s: view FftBloomStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    let n = s.grid_n
+    enc.begin_wide_compute("fft_raw_horiz_fwd", .None)
+    enc.set_compute_pipeline(s.horiz_fwd_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.horiz_fwd_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+
+    enc.begin_wide_compute("fft_raw_vert_fwd", .None)
+    enc.set_compute_pipeline(s.vert_fwd_raw_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.vert_fwd_raw_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+}
+
+/// Encodes the complete 5-pass real-time GPU 2D Stockham FFT Convolution Bloom pipeline directly
+/// on `pe_gpu_abi.GpuDevice` against `scene_hdr_view_id`.
+pub fn FftBloomStage.encode_bloom_on_device(
+    mut s: FftBloomStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    scene_hdr_view_id: u32,
+    query_set_id: Option<u32> = .None,
+) fails { pe_gpu_abi.AbiError } {
+    if s.released { return }
+    if s.psf_dirty {
+        s.encode_bake_psf(mut enc)
+    }
+
+    if s.bright_pad_bg is .None || s.bound_scene_id != scene_hdr_view_id {
+        if std.mem.replace(mut s.bright_pad_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_b) {
+            let _ = d.retire_resource(old_b.lease)
+        }
+        if std.mem.replace(mut s.composite_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_c) {
+            let _ = d.retire_resource(old_c.lease)
+        }
+        let scene_entry = pe_gpu_abi.BindGroupEntry {
+            binding: 7u32
+            res_kind: pe_gpu_abi.RES_TEXTURE_VIEW
+            res_id: scene_hdr_view_id
+            offset: 0u32
+            size: 0u32
+        }
+        let bbg = d.create_bind_group(s.bright_pad_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_render.whole(0u32, s.params_buf),
+            pe_render.whole(1u32, s.fft_buf_a),
+            scene_entry,
+        ])?
+        let cbg = d.create_bind_group(s.composite_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_render.whole(0u32, s.params_buf),
+            pe_render.whole(1u32, s.fft_buf_a),
+            scene_entry,
+            pe_render.view(8u32, s.output_view),
+        ])?
+        s.bright_pad_bg = .Some(bbg)
+        s.composite_bg = .Some(cbg)
+        s.bound_scene_id = scene_hdr_view_id
+    }
+
+    enc.track_lease(s.output_img.lease)
+    enc.track_lease(s.output_view.lease)
+
+    let n = s.grid_n
+    let g8 = (n + 7u32) / 8u32
+    let dw8 = (s.dst_width + 7u32) / 8u32
+    let dh8 = (s.dst_height + 7u32) / 8u32
+
+    // Pass 1: Bright-pass threshold + zero-padded downsample into complex RGB planes
+    if s.bright_pad_bg is .Some(bbg) {
+        enc.begin_wide_compute("fft_pass1_bright_pad", fft_pass_clock(query_set_id, 0u32, 1u32))
+        enc.set_compute_pipeline(s.bright_pad_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bbg, [])
+        enc.dispatch_workgroups(g8, g8, 1u32)
+        enc.end_compute_pass()
+    }
+
+    // Pass 2: Forward horizontal 1D Stockham FFT (shared memory)
+    enc.begin_wide_compute("fft_pass2_horiz_fwd", fft_pass_clock(query_set_id, 2u32, 3u32))
+    enc.set_compute_pipeline(s.horiz_fwd_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.horiz_fwd_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+
+    // Pass 3: Forward vertical 1D Stockham FFT + Frequency-domain complex multiply with Aperture PSF
+    enc.begin_wide_compute("fft_pass3_vert_fwd_mul", fft_pass_clock(query_set_id, 4u32, 5u32))
+    enc.set_compute_pipeline(s.vert_fwd_mul_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.vert_fwd_mul_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+
+    // Pass 4: Inverse vertical 1D Stockham FFT (scale 1/N)
+    enc.begin_wide_compute("fft_pass4_vert_inv", fft_pass_clock(query_set_id, 6u32, 7u32))
+    enc.set_compute_pipeline(s.vert_inv_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.vert_inv_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+
+    // Pass 5a: Inverse horizontal 1D Stockham FFT (scale 1/N -> fft_buf_a)
+    enc.begin_wide_compute("fft_pass5a_horiz_inv", fft_pass_clock(query_set_id, 8u32, 9u32))
+    enc.set_compute_pipeline(s.horiz_inv_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.horiz_inv_bg, [])
+    enc.dispatch_workgroups(1u32, n, 3u32)
+    enc.end_compute_pass()
+
+    // Pass 5b: Energy-conserving bilinear additive composite onto HDR color target
+    if s.composite_bg is .Some(cbg) {
+        enc.begin_wide_compute("fft_pass5b_composite", fft_pass_clock(query_set_id, 10u32, 11u32))
+        enc.set_compute_pipeline(s.composite_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, cbg, [])
+        enc.dispatch_workgroups(dw8, dh8, 1u32)
+        enc.end_compute_pass()
+    }
+
+    s.bloom_dispatches += 1u64
+}
+
+/// Encodes the complete 5-pass real-time GPU 2D Stockham FFT Convolution Bloom pipeline onto
+/// `scene_hdr_view`, writing the exact convolved RGB complex planes into `fft_buf_a` AND the
+/// energy-conserving additive HDR composite into `s.output_img`!
+/// Optionally attaches 12-slot hardware timestamp queries (`0..1` Pass 1, `2..3` Pass 2,
+/// `4..5` Pass 3, `6..7` Pass 4, `8..9` Pass 5a IFFT-H, `10..11` Pass 5b Composite).
+pub fn FftBloomStage.encode_bloom_timed(
+    mut s: FftBloomStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    scene_hdr_view: pe_gpu_abi.ImageView,
+    query_set_id: Option<u32>,
+) fails { pe_gpu_abi.AbiError } {
+    s.encode_bloom_on_device(mut k.dev, mut enc, scene_hdr_view.id, query_set_id)?
+}
+
+pub fn FftBloomStage.encode_bloom(
+    mut s: FftBloomStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    scene_hdr_view: pe_gpu_abi.ImageView,
+) fails { pe_gpu_abi.AbiError } {
+    s.encode_bloom_on_device(mut k.dev, mut enc, scene_hdr_view.id, .None)?
+}
+
+/// Releases ALL GPU buffers, textures, views, bind groups, pipelines, and shader module (0 leaked leases, idempotent!).
+pub fn FftBloomStage.give_back(mut s: FftBloomStage, mut k: pe_render.Keeper) {
+    if s.released { return }
+    s.released = true
+    if std.mem.replace(mut s.bright_pad_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(b) {
+        k.let_go([b.lease])
+    }
+    if std.mem.replace(mut s.composite_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(c) {
+        k.let_go([c.lease])
+    }
+    k.release_buffer(.Rest, s.params_buf)
+    k.release_buffer(.Rest, s.fft_buf_a)
+    k.release_buffer(.Rest, s.fft_buf_b)
+    k.release_buffer(.Rest, s.psf_freq_buf)
+    k.release_buffer(.Rest, s.psf_spatial_buf)
+    k.release_buffer(.Rest, s.psf_row_sums_buf)
+    k.release_buffer(.Rest, s.psf_chan_sums_buf)
+    k.release(.Rest, s.output_img)
+    k.let_go([
+        s.output_view.lease,
+        s.bake_pupil_bg.lease,
+        s.vert_fwd_raw_bg.lease,
+        s.psf_row_sum_bg.lease,
+        s.psf_total_sum_bg.lease,
+        s.psf_norm_bg.lease,
+        s.vert_fwd_to_psf_bg.lease,
+        s.horiz_fwd_bg.lease,
+        s.vert_fwd_mul_bg.lease,
+        s.vert_inv_bg.lease,
+        s.horiz_inv_bg.lease,
+        s.bake_pupil_pipe.lease,
+        s.vert_fwd_raw_pipe.lease,
+        s.psf_row_sum_pipe.lease,
+        s.psf_total_sum_pipe.lease,
+        s.psf_norm_pipe.lease,
+        s.vert_fwd_to_psf_pipe.lease,
+        s.bright_pad_pipe.lease,
+        s.horiz_fwd_pipe.lease,
+        s.vert_fwd_mul_pipe.lease,
+        s.vert_inv_pipe.lease,
+        s.horiz_inv_pipe.lease,
+        s.composite_pipe.lease,
+        s.shader_mod.lease,
+    ])
+}
+
+/// Retires ALL GPU resources directly on `pe_gpu_abi.GpuDevice` (0 leaked leases, idempotent!).
+pub fn FftBloomStage.retire(mut s: FftBloomStage, mut d: pe_gpu_abi.GpuDevice) {
+    if s.released { return }
+    s.released = true
+    if std.mem.replace(mut s.bright_pad_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    if std.mem.replace(mut s.composite_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(c) {
+        let _ = d.retire_resource(c.lease)
+    }
+    let leases: [gpu.ResourceId; 32] = [
+        s.params_buf.lease,
+        s.fft_buf_a.lease,
+        s.fft_buf_b.lease,
+        s.psf_freq_buf.lease,
+        s.psf_spatial_buf.lease,
+        s.psf_row_sums_buf.lease,
+        s.psf_chan_sums_buf.lease,
+        s.output_view.lease,
+        s.output_img.lease,
+        s.bake_pupil_bg.lease,
+        s.vert_fwd_raw_bg.lease,
+        s.psf_row_sum_bg.lease,
+        s.psf_total_sum_bg.lease,
+        s.psf_norm_bg.lease,
+        s.vert_fwd_to_psf_bg.lease,
+        s.horiz_fwd_bg.lease,
+        s.vert_fwd_mul_bg.lease,
+        s.vert_inv_bg.lease,
+        s.horiz_inv_bg.lease,
+        s.bake_pupil_pipe.lease,
+        s.vert_fwd_raw_pipe.lease,
+        s.psf_row_sum_pipe.lease,
+        s.psf_total_sum_pipe.lease,
+        s.psf_norm_pipe.lease,
+        s.vert_fwd_to_psf_pipe.lease,
+        s.bright_pad_pipe.lease,
+        s.horiz_fwd_pipe.lease,
+        s.vert_fwd_mul_pipe.lease,
+        s.vert_inv_pipe.lease,
+        s.horiz_inv_pipe.lease,
+        s.composite_pipe.lease,
+        s.shader_mod.lease,
+    ]
+    for lease in leases { let _ = d.retire_resource(lease) }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pure Deterministic Unit Tests (Stockham Radix-2 Exactness & Parseval)
+// ---------------------------------------------------------------------------
+
+test "Stockham Radix-2 1D FFT exactness, Parseval energy & N=256/512 roundtrip" {
+    for n_u32 in [64u32, 256u32, 512u32] {
+        let n = n_u32.to_u64()
+        let re = Vec.filled<f64>(n, 0.0f64)
+        let im = Vec.filled<f64>(n, 0.0f64)
+        let time_energy = 0.0f64
+        for i in 0u64..n {
+            let t = i.to_f64() / n.to_f64()
+            let v = std.f64.sin(2.0f64 * FFT_PI * 3.0f64 * t) + 0.5f64 * std.f64.cos(2.0f64 * FFT_PI * 11.0f64 * t)
+            re[i] = v
+            time_energy += v * v
+        }
+        let (f_re, f_im) = cpu_stockham_fft_1d(re.view_of(), im.view_of(), false)
+        // Parseval's Theorem: sum |F[k]|^2 / N == sum |x[n]|^2
+        let freq_energy = 0.0f64
+        for k in 0u64..n {
+            freq_energy += f_re[k] * f_re[k] + f_im[k] * f_im[k]
+        }
+        let parseval_err = std.f64.abs((freq_energy / n.to_f64()) - time_energy)
+        assert parseval_err < 1.0e-9f64
+
+        // Exact inverse FFT roundtrip
+        let (r_re, r_im) = cpu_stockham_fft_1d(f_re.view_of(), f_im.view_of(), true)
+        let max_err = 0.0f64
+        for i in 0u64..n {
+            let er = std.f64.abs(r_re[i] - re[i])
+            let ei = std.f64.abs(r_im[i])
+            if er > max_err { max_err = er }
+            if ei > max_err { max_err = ei }
+        }
+        assert max_err < 1.0e-11f64
+    }
+    assert std.GpuLayout.gpu_size<FftBloomParamsGpu>() == 80u64
+}

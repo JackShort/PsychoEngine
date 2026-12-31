@@ -1,0 +1,408 @@
+/// Hides what a seat cannot see, and indexes the entities for the projection.
+namespace pe_network
+
+// ============================================================================
+// 2b. Physics LOS Occlusion Raycast Culling (`relevancy.rs:224-264, 511-520`)
+// ============================================================================
+
+@deterministic
+priv fn ray_aabb_local(o: pe_math.Vec3, d: pe_math.Vec3, hx: f32, hy: f32, hz: f32, max_d: f32) -> Option<f32> {
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = max_d
+    let oa: [f32; 3] = [o.x, o.y, o.z]
+    let da: [f32; 3] = [d.x, d.y, d.z]
+    let ha: [f32; 3] = [hx, hy, hz]
+    for i in 0u64..3u64 {
+        let di = da[i]
+        let oi = oa[i]
+        let hi = ha[i]
+        if std.f32.abs(di) < 1.0e-7f32 {
+            if oi < -hi || oi > hi { return .None }
+        } else {
+            let inv = 1.0f32 / di
+            let t1 = (-hi - oi) * inv
+            let t2 = (hi - oi) * inv
+            let lo = pe_math.f32_min(t1, t2)
+            let up = pe_math.f32_max(t1, t2)
+            tmin = pe_math.f32_max(tmin, lo)
+            tmax = pe_math.f32_min(tmax, up)
+            if tmin > tmax { return .None }
+        }
+    }
+    .Some(tmin)
+}
+
+@deterministic
+priv fn ray_sphere_local(o: pe_math.Vec3, d: pe_math.Vec3, r: f32, max_d: f32) -> Option<f32> {
+    let c = o.dot(o) - r * r
+    if c <= 0.0f32 { return .Some(0.0f32) }
+    let b = o.dot(d)
+    if b > 0.0f32 { return .None }
+    let disc = b * b - c
+    if disc < 0.0f32 { return .None }
+    let t = -b - std.f32.sqrt(disc)
+    if t >= 0.0f32 && t <= max_d { .Some(t) } else { .None }
+}
+
+@deterministic
+priv fn ray_cylinder_side_local(o: pe_math.Vec3, d: pe_math.Vec3, r: f32, hh: f32, max_d: f32) -> Option<f32> {
+    let a = d.x * d.x + d.z * d.z
+    let c = o.x * o.x + o.z * o.z - r * r
+    if c <= 0.0f32 && std.f32.abs(o.y) <= hh { return .Some(0.0f32) }
+    if a < 1.0e-12f32 { return .None }
+    let b = o.x * d.x + o.z * d.z
+    let disc = b * b - a * c
+    if disc < 0.0f32 { return .None }
+    let t = (-b - std.f32.sqrt(disc)) / a
+    if t >= 0.0f32 && t <= max_d {
+        let y = o.y + d.y * t
+        if std.f32.abs(y) <= hh { return .Some(t) }
+    }
+    .None
+}
+
+@deterministic
+priv fn ray_occlusion_shape(o: pe_math.Vec3, d: pe_math.Vec3, shape: OcclusionShape, max_d: f32) -> Option<f32> {
+    match shape {
+        .Box { hx, hy, hz } => ray_aabb_local(o, d, hx, hy, hz, max_d)
+        .Sphere { radius } => ray_sphere_local(o, d, radius, max_d)
+        .Capsule { radius, half_height } => {
+            let best: f32 = max_d + 1.0f32
+            if ray_cylinder_side_local(o, d, radius, half_height, max_d) is .Some(t) { best = pe_math.f32_min(best, t) }
+            let o_top = pe_math.Vec3 { x: o.x, y: o.y - half_height, z: o.z }
+            if ray_sphere_local(o_top, d, radius, max_d) is .Some(t) { best = pe_math.f32_min(best, t) }
+            let o_bot = pe_math.Vec3 { x: o.x, y: o.y + half_height, z: o.z }
+            if ray_sphere_local(o_bot, d, radius, max_d) is .Some(t) { best = pe_math.f32_min(best, t) }
+            if best <= max_d { .Some(best) } else { .None }
+        }
+        .Cylinder { radius, half_height } => {
+            let best: f32 = max_d + 1.0f32
+            if ray_cylinder_side_local(o, d, radius, half_height, max_d) is .Some(t) { best = pe_math.f32_min(best, t) }
+            if std.f32.abs(d.y) > 1.0e-7f32 {
+                let caps: [f32; 2] = [-half_height, half_height]
+                for ci in 0u64..2u64 {
+                    let t = (caps[ci] - o.y) / d.y
+                    if t >= 0.0f32 && t <= max_d {
+                        let px = o.x + d.x * t
+                        let pz = o.z + d.z * t
+                        if px * px + pz * pz <= radius * radius {
+                            best = pe_math.f32_min(best, t)
+                        }
+                    }
+                }
+            }
+            if best <= max_d { .Some(best) } else { .None }
+        }
+    }
+}
+
+/// Exact port of Rust `plugins/network/src/relevancy.rs::is_occluded` (`lines 224-264`).
+/// Returns `true` when any solid physics collider or terrain blocks the eye-to-target
+/// line of sight at least 0.25 m before reaching `target_id`.
+@deterministic
+pub fn is_occluded(
+    rules: NetworkRules,
+    slab: TickSlab,
+    observer: [f32; 3],
+    target: [f32; 3],
+    eye_height: f32,
+    observer_id: Option<str>,
+    target_id: str,
+) -> bool {
+    if rules.occluders.is_empty() { return false }
+    let o = pe_math.Vec3 { x: observer[0u64], y: observer[1u64] + eye_height, z: observer[2u64] }
+    let t = pe_math.Vec3 { x: target[0u64], y: target[1u64] + eye_height, z: target[2u64] }
+    let diff = t.sub(o)
+    let dist = diff.length()
+    if dist < 0.3f32 { return false }
+    let dir = diff.scale(1.0f32 / dist)
+
+    // Terrain plane check (when terrain is present and not Void).
+    if rules.terrain_elevation is .Some(elev) {
+        if std.f32.abs(dir.y) > 1.0e-7f32 {
+            let th = (elev - o.y) / dir.y
+            if th >= 0.0f32 && th + 0.25f32 < dist { return true }
+        }
+    }
+
+    for i in 0u64..rules.occluders.len() {
+        let ob = rules.occluders[i]
+        if !ob.enabled || ob.id == target_id { continue }
+        if observer_id is .Some(oid) && ob.id == oid { continue }
+        let pos = ob.default_pos
+        let rot = ob.default_rot
+        if slab.table.get_id(ob.id) is .Some(nid) {
+            if slab.get_view(nid) is .Some(qent) {
+                pos = qent.world_pos()
+                rot = unpack_quat_smallest_three(qent.rot)
+            }
+        }
+        let inv_q = pe_math.Quat.from_array(rot).normalize_or_identity().conjugate()
+        let lo = inv_q.mul_vec3(o.sub(pe_math.Vec3.from_array(pos)))
+        let ld = inv_q.mul_vec3(dir)
+        if ray_occlusion_shape(lo, ld, ob.shape, dist) is .Some(hit_d) {
+            if hit_d + 0.25f32 < dist {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub struct ProjectedPacket {
+    pub binary: BinaryDeltaFrame
+    pub wire_bytes: Vec<u8>
+    pub projected_digest: str
+    pub json_body: str
+    pub selected_ids: Vec<str>
+    pub deferred_ids: Vec<str>
+    pub removed_ids: Vec<str>
+}
+
+priv fn hierarchy_depth_of(slab: TickSlab, net_id: u32) -> u64 {
+    let depth: u64 = 0u64
+    let cur = net_id
+    let limit = slab.current.len()
+    while depth <= limit {
+        let .Some(ent) = slab.get_view(cur) else { break }
+        if ent.parent_net_id == 0u32 { break }
+        cur = ent.parent_net_id
+        depth += 1u64
+    }
+    depth
+}
+
+priv fn filter_components(
+    rules: NetworkRules,
+    ent: QuantizedEntity,
+    owner: Option<u32>,
+    target_team: Option<str>,
+    viewer: ViewerContext,
+) -> ComponentMap {
+    let out = ComponentMap.new()
+    for i in 0u64..ent.components.entries.len() {
+        if ent.components.entries.key_at(i) is .Some(k) && ent.components.entries.val_at_view(i) is .Some(v) {
+            let vis = rules.effective_component_visibility(ent.id, k)
+            if can_see(vis, owner, target_team, viewer.seat, viewer.team) {
+                out.insert(k.to_owned(), v.to_owned())
+            }
+        }
+    }
+    out
+}
+
+priv struct ProjCandidate {
+    pub net_id: u32
+    pub delta: BinaryEntityDelta
+    pub components: ComponentMap
+    pub quantized_score: u64
+}
+
+fn push_f32_3_json(mut out: Vec<u8>, v: [f32; 3]) {
+    let s = "[${pe_codec.fmt_f32_shortest(v[0u64])},${pe_codec.fmt_f32_shortest(v[1u64])},${pe_codec.fmt_f32_shortest(v[2u64])}]"
+    let b: [u8] = s; push_bytes(mut out, b)
+}
+
+fn push_f32_4_json(mut out: Vec<u8>, v: [f32; 4]) {
+    let s = "[${pe_codec.fmt_f32_shortest(v[0u64])},${pe_codec.fmt_f32_shortest(v[1u64])},${pe_codec.fmt_f32_shortest(v[2u64])},${pe_codec.fmt_f32_shortest(v[3u64])}]"
+    let b: [u8] = s; push_bytes(mut out, b)
+}
+
+fn seat_slot_json(cfg: RoomConfig, seat_opt: Option<u32>) -> str {
+    let out = Vec.new<u8>()
+    match seat_opt {
+        .Some(seat) => {
+            if seat.to_u64() < cfg.seats.len() {
+                let s = cfg.seats[seat.to_u64()]
+                push_bytes(mut out, b"{\"axes\":[")
+                for i in 0u64..s.axes.len() { if i > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.axes[i]) }
+                push_bytes(mut out, b"],\"entities\":[")
+                for i in 0u64..s.entities.len() { if i > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.entities[i]) }
+                push_bytes(mut out, b"],\"ui\":")
+                if s.ui { push_bytes(mut out, b"true") } else { push_bytes(mut out, b"false") }
+                if s.team is .Some(t) { push_bytes(mut out, b",\"team\":"); append_json_escaped_str(mut out, t) }
+                out.push(125u8)
+                return std.text.from_utf8_lossy(out.view_of())
+            }
+        }
+        .None => {}
+    }
+    "{\"axes\":[],\"entities\":[],\"ui\":false}"
+}
+
+/// Precomputed per-tick O(1) lookup index mapping `net_id -> (owner_seat, visibility, team)`
+/// built ONCE per tick before fanning out across `N` seats (eliminates O(seats^2 * entities) scans!).
+pub struct ProjectionIndex {
+    /// Indexed directly by `net_id` (`0..=max_net_id`); `world.PLAYER_NONE_U16` when unowned.
+    pub owner_by_net_id: Vec<u16>
+    pub vis_by_net_id: Vec<Visibility>
+    /// Interned team table (`team_idx -> team_name`); `team_idx_by_net_id[nid] == 0` means no team.
+    pub team_names: Vec<str>
+    pub team_idx_by_net_id: Vec<u16>
+    /// Pre-resolved owned `net_id`s per seat (`seat_idx -> Vec<u32>`), built in O(total owned entities).
+    pub seat_owned_net_ids: Vec<Vec<u32>>
+}
+
+priv fn intern_team_idx(mut teams: Vec<str>, name: str) -> u16 {
+    for i in 0u64..teams.len() {
+        if teams[i] == name { return (i + 1u64).to_u16() }
+    }
+    teams.push(name.clone())
+    teams.len().to_u16()
+}
+
+/// Builds a shared `ProjectionIndex` once per tick in `O(entities + total_seat_entities)`.
+pub fn ProjectionIndex.build(cfg: RoomConfig, rules: NetworkRules, slab: TickSlab) -> ProjectionIndex {
+    let max_nid: u64 = slab.table.len() + 1u64
+    for i in 0u64..slab.current.len() {
+        let nid = slab.current[i].net_id.to_u64()
+        if nid + 1u64 > max_nid { max_nid = nid + 1u64 }
+    }
+    let owners = Vec.filled<u16>(max_nid, world.PLAYER_NONE_U16)
+    let vis = Vec.filled<Visibility>(max_nid, .All)
+    let team_idx = Vec.filled<u16>(max_nid, 0u16)
+    let team_names = Vec.new<str>()
+    let seat_owned = Vec.with_capacity<Vec<u32>>(cfg.seats.len())
+
+    // 1. O(total owned entities): populate `owners` and `seat_owned_net_ids` directly via EntityTable!
+    for si in 0u64..cfg.seats.len() {
+        let seat = cfg.seats[si]
+        let owned_list = Vec.with_capacity<u32>(seat.entities.len())
+        let seat_team_id: u16 = match seat.team {
+            .Some(t) => intern_team_idx(mut team_names, t)
+            .None => 0u16
+        }
+        for ei in 0u64..seat.entities.len() {
+            if slab.table.get_id(seat.entities[ei]) is .Some(nid) {
+                let idx = nid.to_u64()
+                if idx < max_nid {
+                    owners[idx] = si.to_u16()
+                    if seat_team_id != 0u16 {
+                        team_idx[idx] = seat_team_id
+                    }
+                    owned_list.push(nid)
+                }
+            }
+        }
+        seat_owned.push(move owned_list)
+    }
+
+    // 2. O(entities): populate declarative visibility & explicit entity team overrides.
+    for i in 0u64..slab.current.len() {
+        let ent = slab.current[i]
+        let idx = ent.net_id.to_u64()
+        if idx >= max_nid { continue }
+        vis[idx] = rules.effective_entity_visibility(ent.id)
+        if rules.entity_teams.get_view(ent.id) is .Some(t) {
+            team_idx[idx] = intern_team_idx(mut team_names, t.to_owned())
+        }
+    }
+
+    ProjectionIndex {
+        owner_by_net_id: move owners
+        vis_by_net_id: move vis
+        team_names: move team_names
+        team_idx_by_net_id: move team_idx
+        seat_owned_net_ids: move seat_owned
+    }
+}
+
+@inline
+fn ProjectionIndex.owner_of(idx: ProjectionIndex, net_id: u32) -> Option<u32> {
+    let i = net_id.to_u64()
+    if i >= idx.owner_by_net_id.len() { return .None }
+    let s = idx.owner_by_net_id[i]
+    if s == world.PLAYER_NONE_U16 { .None } else { .Some(s.to_u32()) }
+}
+
+@inline
+priv fn ProjectionIndex.vis_of(idx: ProjectionIndex, net_id: u32) -> Visibility {
+    let i = net_id.to_u64()
+    if i >= idx.vis_by_net_id.len() { return .All }
+    idx.vis_by_net_id[i]
+}
+
+fn ProjectionIndex.team_of(idx: ProjectionIndex, net_id: u32) -> Option<str> {
+    let i = net_id.to_u64()
+    if i >= idx.team_idx_by_net_id.len() { return .None }
+    let tid = idx.team_idx_by_net_id[i]
+    if tid == 0u16 { return .None }
+    let ti = (tid - 1u16).to_u64()
+    if ti >= idx.team_names.len() { return .None }
+    .Some(idx.team_names[ti].clone())
+}
+
+@inline
+fn ProjectionIndex.can_see_net_id(
+    idx: ProjectionIndex,
+    net_id: u32,
+    viewer_seat: Option<u32>,
+    viewer_team_id: u16,
+) -> bool {
+    let vis = idx.vis_of(net_id)
+    match vis {
+        .All => true
+        .ServerOnly => false
+        .Owner => {
+            if idx.owner_of(net_id) is .Some(o) && viewer_seat is .Some(v) { o == v } else { false }
+        }
+        .Team => {
+            if idx.owner_of(net_id) is .Some(o) && viewer_seat is .Some(v) && o == v { return true }
+            let i = net_id.to_u64()
+            let tid = if i < idx.team_idx_by_net_id.len() { idx.team_idx_by_net_id[i] } else { 0u16 }
+            tid != 0u16 && viewer_team_id != 0u16 && tid == viewer_team_id
+        }
+    }
+}
+
+fn ProjectionIndex.lookup_team_id(idx: ProjectionIndex, team_opt: Option<str>) -> u16 {
+    let .Some(t) = team_opt else { return 0u16 }
+    for i in 0u64..idx.team_names.len() {
+        if idx.team_names[i] == t { return (i + 1u64).to_u16() }
+    }
+    0u16
+}
+
+/// Projects one tick from shared `TickSlab` + `SpatialGrid` for one viewer, updating
+/// `seat_state` under `cfg.relevancy.byte_budget` with parent-before-child integrity.
+pub fn project_for_seat(
+    cfg: RoomConfig,
+    rules: NetworkRules,
+    slab: TickSlab,
+    grid: SpatialGrid,
+    viewer: ViewerContext,
+    mut seat_state: SeatProjectionState,
+    from_tick: u32,
+    is_baseline: bool,
+    rewound: bool,
+    move visible_events: Vec<BinaryEvent>,
+) -> ProjectedPacket {
+    let pidx = ProjectionIndex.build(cfg, rules, slab)
+    project_for_seat_indexed_with_state(
+        cfg, rules, slab, grid, pidx, viewer, mut seat_state,
+        from_tick, is_baseline, rewound, move visible_events, "{}", .None,
+    )
+}
+
+/// Full server-projected replication packet builder including filtered `play.state`
+/// redaction, Rust-parity JSON body (`relevancy.rs:766-918`), and `0xB1` binary delta frame.
+pub fn project_for_seat_with_state(
+    cfg: RoomConfig,
+    rules: NetworkRules,
+    slab: TickSlab,
+    grid: SpatialGrid,
+    viewer: ViewerContext,
+    mut seat_state: SeatProjectionState,
+    from_tick: u32,
+    is_baseline: bool,
+    rewound: bool,
+    move visible_events: Vec<BinaryEvent>,
+    play_state_json: str,
+    clock_json: Option<str>,
+) -> ProjectedPacket {
+    let pidx = ProjectionIndex.build(cfg, rules, slab)
+    project_for_seat_indexed_with_state(
+        cfg, rules, slab, grid, pidx, viewer, mut seat_state,
+        from_tick, is_baseline, rewound, move visible_events, play_state_json, clock_json,
+    )
+}

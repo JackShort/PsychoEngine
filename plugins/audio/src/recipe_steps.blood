@@ -1,0 +1,532 @@
+/// The steps and arguments of a recipe, read from JSON and written back.
+namespace pe_audio
+
+pub enum Op {
+    Synth { frames: u64, seed: u32, voices: Vec<SynthVoice> }
+    Trim { input: str, start: u64, end: u64 }
+    Split { input: str, at: u64, right: str }
+    Splice { input: str, start: u64, end: u64, insert: Option<str> }
+    Concat { inputs: Vec<str> }
+    Crossfade { left: str, right: str, frames: u64, curve: Curve }
+    Fade { input: str, fade_in: u64, fade_out: u64, curve: Curve }
+    Reverse { input: str }
+    RepairClicks { input: str, regions: Vec<ClickRegion> }
+    Gain { input: str, db: f32 }
+    Normalize { input: str, target_dbfs: f32 }
+    Pitch { input: str, semitones: f32 }
+    Stretch { input: str, factor: f64 }
+    Filter { input: str, kind: pe_plugin.FilterKind, hz: f32, q: f32 }
+    Eq { input: str, kind: pe_plugin.EqKind, hz: f32, q: f32, db: f32 }
+    Compress { input: str, threshold_db: f32, ratio: f32, attack_ms: f32, release_ms: f32, knee_db: f32, makeup_db: f32 }
+    Distort { input: str, drive_db: f32, mix: f32 }
+    Delay { input: str, delay_ms: f32, feedback: f32, mix: f32, tail_frames: u64, ping_pong: bool }
+    Reverb { input: str, decay_seconds: f32, damping: f32, predelay_ms: f32, mix: f32, tail_frames: u64 }
+    Layer { layers: Vec<LayerSpec>, frames: Option<u64> }
+    Markers { input: str, markers: Vec<Marker>, loops: Vec<SampleLoop>, replace: bool }
+    Loop { input: str, crossfade: u64, start: u64, end: Option<u64>, curve: Curve }
+}
+
+pub fn Op.inputs(op: Op) -> Vec<str> {
+    let out = Vec.new<str>()
+    match op {
+        .Synth { .. } => {}
+        .Concat { inputs } => { for i in 0u64..inputs.len() { out.push(inputs[i].clone()) } }
+        .Layer { layers, .. } => { for i in 0u64..layers.len() { out.push(layers[i].input.clone()) } }
+        .Crossfade { left, right, .. } => { out.push(left.clone()); out.push(right.clone()) }
+        .Splice { input, insert, .. } => {
+            out.push(input.clone())
+            if insert is .Some(ins) { out.push(ins.clone()) }
+        }
+        .Trim { input, .. }
+        | .Split { input, .. }
+        | .Fade { input, .. }
+        | .Reverse { input }
+        | .RepairClicks { input, .. }
+        | .Gain { input, .. }
+        | .Normalize { input, .. }
+        | .Pitch { input, .. }
+        | .Stretch { input, .. }
+        | .Filter { input, .. }
+        | .Eq { input, .. }
+        | .Compress { input, .. }
+        | .Distort { input, .. }
+        | .Delay { input, .. }
+        | .Reverb { input, .. }
+        | .Markers { input, .. }
+        | .Loop { input, .. } => { out.push(input.clone()) }
+    }
+    out
+}
+
+pub fn Op.second(op: Op) -> Option<str> {
+    match op {
+        .Split { right, .. } => .Some(right.clone())
+        _ => .None
+    }
+}
+
+pub struct Step {
+    pub id: str
+    pub op: Op
+}
+
+pub fn Step.parse(v: std.json.Value) -> Step fails { AudioError } {
+    let id = jreq_str(v, "id", "step")?
+    let op_name = jreq_str(v, "op", "step.${id}")?
+    let op: Op = if op_name == "synth" {
+        jdeny_unknown(v, ["id", "op", "frames", "seed", "voices"], "step.${id}")?
+        let frames = jreq_u64(v, "frames", "step.${id}")?
+        let seed_u64 = jopt_u64_field(v, "seed", 0u64, "step.${id}")?
+        if seed_u64 > 0xffff_ffffu64 { fail audio_err("step.${id}.seed out of u32 range") }
+        let .Some(vv) = jget(v, "voices") else { fail audio_err("step.${id} requires voices") }
+        let voices = Vec.new<SynthVoice>()
+        match vv {
+            .List { items } => {
+                for i in 0u64..items.len() { voices.push(SynthVoice.parse(items[i])?) }
+            }
+            _ => fail audio_err("step.${id}.voices must be an array")
+        }
+        Op.Synth { frames, seed: seed_u64.to_u32(), voices: move voices }
+    } else if op_name == "trim" {
+        jdeny_unknown(v, ["id", "op", "input", "start", "end"], "step.${id}")?
+        Op.Trim {
+            input: jreq_str(v, "input", "step.${id}")?,
+            start: jreq_u64(v, "start", "step.${id}")?,
+            end: jreq_u64(v, "end", "step.${id}")?,
+        }
+    } else if op_name == "split" {
+        jdeny_unknown(v, ["id", "op", "input", "at", "right"], "step.${id}")?
+        Op.Split {
+            input: jreq_str(v, "input", "step.${id}")?,
+            at: jreq_u64(v, "at", "step.${id}")?,
+            right: jreq_str(v, "right", "step.${id}")?,
+        }
+    } else if op_name == "splice" {
+        jdeny_unknown(v, ["id", "op", "input", "start", "end", "insert"], "step.${id}")?
+        let insert: Option<str> = match jget(v, "insert") {
+            .Some(iv) => if iv.is_null() { .None } else {
+                let .Some(s) = jas_str(iv) else { fail audio_err("step.${id}.insert must be string") }
+                .Some(move s)
+            }
+            .None => .None
+        }
+        Op.Splice {
+            input: jreq_str(v, "input", "step.${id}")?,
+            start: jreq_u64(v, "start", "step.${id}")?,
+            end: jreq_u64(v, "end", "step.${id}")?,
+            insert: move insert,
+        }
+    } else if op_name == "concat" {
+        jdeny_unknown(v, ["id", "op", "inputs"], "step.${id}")?
+        let .Some(iv) = jget(v, "inputs") else { fail audio_err("step.${id} requires inputs") }
+        let inputs = Vec.new<str>()
+        match iv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let .Some(s) = jas_str(items[i]) else { fail audio_err("step.${id}.inputs[${i}] must be string") }
+                    inputs.push(move s)
+                }
+            }
+            _ => fail audio_err("step.${id}.inputs must be an array")
+        }
+        Op.Concat { inputs: move inputs }
+    } else if op_name == "crossfade" {
+        jdeny_unknown(v, ["id", "op", "left", "right", "frames", "curve"], "step.${id}")?
+        let curve = Curve.parse(jopt_str_field(v, "curve", "smooth", "step.${id}")?)?
+        Op.Crossfade {
+            left: jreq_str(v, "left", "step.${id}")?,
+            right: jreq_str(v, "right", "step.${id}")?,
+            frames: jreq_u64(v, "frames", "step.${id}")?,
+            curve,
+        }
+    } else if op_name == "fade" {
+        jdeny_unknown(v, ["id", "op", "input", "fadeIn", "fadeOut", "curve"], "step.${id}")?
+        let curve = Curve.parse(jopt_str_field(v, "curve", "smooth", "step.${id}")?)?
+        Op.Fade {
+            input: jreq_str(v, "input", "step.${id}")?,
+            fade_in: jopt_u64_field(v, "fadeIn", 0u64, "step.${id}")?,
+            fade_out: jopt_u64_field(v, "fadeOut", 0u64, "step.${id}")?,
+            curve,
+        }
+    } else if op_name == "reverse" {
+        jdeny_unknown(v, ["id", "op", "input"], "step.${id}")?
+        Op.Reverse { input: jreq_str(v, "input", "step.${id}")? }
+    } else if op_name == "repairClicks" {
+        jdeny_unknown(v, ["id", "op", "input", "regions"], "step.${id}")?
+        let .Some(rv) = jget(v, "regions") else { fail audio_err("step.${id} requires regions") }
+        let regions = Vec.new<ClickRegion>()
+        match rv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    jdeny_unknown(items[i], ["start", "end", "channel"], "step.${id}.regions[${i}]")?
+                    let start = jreq_u64(items[i], "start", "step.${id}.regions[${i}]")?
+                    let end = jreq_u64(items[i], "end", "step.${id}.regions[${i}]")?
+                    let ch = ClickChannel.parse(jreq_str(items[i], "channel", "step.${id}.regions[${i}]")?)?
+                    regions.push(ClickRegion { start, end, channel: ch })
+                }
+            }
+            _ => fail audio_err("step.${id}.regions must be an array")
+        }
+        Op.RepairClicks { input: jreq_str(v, "input", "step.${id}")?, regions: move regions }
+    } else if op_name == "gain" {
+        jdeny_unknown(v, ["id", "op", "input", "db"], "step.${id}")?
+        Op.Gain { input: jreq_str(v, "input", "step.${id}")?, db: jreq_f32(v, "db", "step.${id}")? }
+    } else if op_name == "normalize" {
+        jdeny_unknown(v, ["id", "op", "input", "targetDbfs"], "step.${id}")?
+        Op.Normalize {
+            input: jreq_str(v, "input", "step.${id}")?,
+            target_dbfs: jopt_f32_field(v, "targetDbfs", -1.0f32, "step.${id}")?,
+        }
+    } else if op_name == "pitch" {
+        jdeny_unknown(v, ["id", "op", "input", "semitones"], "step.${id}")?
+        Op.Pitch {
+            input: jreq_str(v, "input", "step.${id}")?,
+            semitones: jreq_f32(v, "semitones", "step.${id}")?,
+        }
+    } else if op_name == "stretch" {
+        jdeny_unknown(v, ["id", "op", "input", "factor"], "step.${id}")?
+        Op.Stretch {
+            input: jreq_str(v, "input", "step.${id}")?,
+            factor: jreq_f64(v, "factor", "step.${id}")?,
+        }
+    } else if op_name == "filter" {
+        jdeny_unknown(v, ["id", "op", "input", "kind", "hz", "q"], "step.${id}")?
+        Op.Filter {
+            input: jreq_str(v, "input", "step.${id}")?,
+            kind: parse_filter_kind(jreq_str(v, "kind", "step.${id}")?)?,
+            hz: jreq_f32(v, "hz", "step.${id}")?,
+            q: jopt_f32_field(v, "q", FRAC_1_SQRT_2_F32, "step.${id}")?,
+        }
+    } else if op_name == "eq" {
+        jdeny_unknown(v, ["id", "op", "input", "kind", "hz", "q", "db"], "step.${id}")?
+        Op.Eq {
+            input: jreq_str(v, "input", "step.${id}")?,
+            kind: parse_eq_kind(jopt_str_field(v, "kind", "peak", "step.${id}")?)?,
+            hz: jreq_f32(v, "hz", "step.${id}")?,
+            q: jopt_f32_field(v, "q", FRAC_1_SQRT_2_F32, "step.${id}")?,
+            db: jreq_f32(v, "db", "step.${id}")?,
+        }
+    } else if op_name == "compress" {
+        jdeny_unknown(
+            v,
+            ["id", "op", "input", "thresholdDb", "ratio", "attackMs", "releaseMs", "kneeDb", "makeupDb"],
+            "step.${id}",
+        )?
+        Op.Compress {
+            input: jreq_str(v, "input", "step.${id}")?,
+            threshold_db: jreq_f32(v, "thresholdDb", "step.${id}")?,
+            ratio: jreq_f32(v, "ratio", "step.${id}")?,
+            attack_ms: jopt_f32_field(v, "attackMs", 8.0f32, "step.${id}")?,
+            release_ms: jopt_f32_field(v, "releaseMs", 120.0f32, "step.${id}")?,
+            knee_db: jopt_f32_field(v, "kneeDb", 6.0f32, "step.${id}")?,
+            makeup_db: jopt_f32_field(v, "makeupDb", 0.0f32, "step.${id}")?,
+        }
+    } else if op_name == "distort" {
+        jdeny_unknown(v, ["id", "op", "input", "driveDb", "mix"], "step.${id}")?
+        Op.Distort {
+            input: jreq_str(v, "input", "step.${id}")?,
+            drive_db: jreq_f32(v, "driveDb", "step.${id}")?,
+            mix: jopt_f32_field(v, "mix", 1.0f32, "step.${id}")?,
+        }
+    } else if op_name == "delay" {
+        jdeny_unknown(v, ["id", "op", "input", "delayMs", "feedback", "mix", "tailFrames", "pingPong"], "step.${id}")?
+        Op.Delay {
+            input: jreq_str(v, "input", "step.${id}")?,
+            delay_ms: jreq_f32(v, "delayMs", "step.${id}")?,
+            feedback: jopt_f32_field(v, "feedback", 0.0f32, "step.${id}")?,
+            mix: jopt_f32_field(v, "mix", 0.3f32, "step.${id}")?,
+            tail_frames: jopt_u64_field(v, "tailFrames", 0u64, "step.${id}")?,
+            ping_pong: jopt_bool_field(v, "pingPong", false, "step.${id}")?,
+        }
+    } else if op_name == "reverb" {
+        jdeny_unknown(v, ["id", "op", "input", "decaySeconds", "damping", "predelayMs", "mix", "tailFrames"], "step.${id}")?
+        Op.Reverb {
+            input: jreq_str(v, "input", "step.${id}")?,
+            decay_seconds: jreq_f32(v, "decaySeconds", "step.${id}")?,
+            damping: jopt_f32_field(v, "damping", 0.4f32, "step.${id}")?,
+            predelay_ms: jopt_f32_field(v, "predelayMs", 0.0f32, "step.${id}")?,
+            mix: jopt_f32_field(v, "mix", 0.3f32, "step.${id}")?,
+            tail_frames: jopt_u64_field(v, "tailFrames", 0u64, "step.${id}")?,
+        }
+    } else if op_name == "layer" {
+        jdeny_unknown(v, ["id", "op", "layers", "frames"], "step.${id}")?
+        let .Some(lv) = jget(v, "layers") else { fail audio_err("step.${id} requires layers") }
+        let layers = Vec.new<LayerSpec>()
+        match lv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    jdeny_unknown(items[i], ["input", "at", "gainDb", "pan"], "step.${id}.layers[${i}]")?
+                    layers.push(LayerSpec {
+                        input: jreq_str(items[i], "input", "step.${id}.layers[${i}]")?,
+                        at: jopt_u64_field(items[i], "at", 0u64, "step.${id}.layers[${i}]")?,
+                        gain_db: jopt_f32_field(items[i], "gainDb", 0.0f32, "step.${id}.layers[${i}]")?,
+                        pan: jopt_f32_field(items[i], "pan", 0.0f32, "step.${id}.layers[${i}]")?,
+                    })
+                }
+            }
+            _ => fail audio_err("step.${id}.layers must be an array")
+        }
+        let frames: Option<u64> = match jget(v, "frames") {
+            .Some(fv) => if fv.is_null() { .None } else {
+                let .Some(u) = jas_u64(fv) else { fail audio_err("step.${id}.frames must be integer") }
+                .Some(u)
+            }
+            .None => .None
+        }
+        Op.Layer { layers: move layers, frames }
+    } else if op_name == "markers" {
+        jdeny_unknown(v, ["id", "op", "input", "markers", "loops", "replace"], "step.${id}")?
+        let markers = match jget(v, "markers") {
+            .Some(mv) => if mv.is_null() { Vec.new<Marker>() } else { parse_markers_list(mv, "step.${id}.markers")? }
+            .None => Vec.new<Marker>()
+        }
+        let loops = match jget(v, "loops") {
+            .Some(lv) => if lv.is_null() { Vec.new<SampleLoop>() } else { parse_loops_list(lv, "step.${id}.loops")? }
+            .None => Vec.new<SampleLoop>()
+        }
+        Op.Markers {
+            input: jreq_str(v, "input", "step.${id}")?,
+            markers: move markers,
+            loops: move loops,
+            replace: jopt_bool_field(v, "replace", false, "step.${id}")?,
+        }
+    } else if op_name == "loop" {
+        jdeny_unknown(v, ["id", "op", "input", "crossfade", "start", "end", "curve"], "step.${id}")?
+        let end: Option<u64> = match jget(v, "end") {
+            .Some(ev) => if ev.is_null() { .None } else {
+                let .Some(u) = jas_u64(ev) else { fail audio_err("step.${id}.end must be integer") }
+                .Some(u)
+            }
+            .None => .None
+        }
+        Op.Loop {
+            input: jreq_str(v, "input", "step.${id}")?,
+            crossfade: jreq_u64(v, "crossfade", "step.${id}")?,
+            start: jopt_u64_field(v, "start", 0u64, "step.${id}")?,
+            end,
+            curve: Curve.parse(jopt_str_field(v, "curve", "smooth", "step.${id}")?)?,
+        }
+    } else {
+        fail audio_err("unknown audio edit op `${op_name}`")
+    }
+    Step { id, op: move op }
+}
+
+pub fn Step.to_json(s: Step) -> std.json.Value {
+    let o = JObj.new()
+    o.put("id", jstr(s.id))
+    match s.op {
+        .Synth { frames, seed, voices } => {
+            o.put("op", jstr("synth")); o.put("frames", ju64(frames)); o.put("seed", ju32(seed))
+            let vs = Vec.with_capacity<std.json.Value>(voices.len())
+            for i in 0u64..voices.len() { vs.push(voices[i].to_json()) }
+            o.put("voices", jlist(move vs))
+        }
+        .Trim { input, start, end } => {
+            o.put("op", jstr("trim")); o.put("input", jstr(input)); o.put("start", ju64(start)); o.put("end", ju64(end))
+        }
+        .Split { input, at, right } => {
+            o.put("op", jstr("split")); o.put("input", jstr(input)); o.put("at", ju64(at)); o.put("right", jstr(right))
+        }
+        .Splice { input, start, end, insert } => {
+            o.put("op", jstr("splice")); o.put("input", jstr(input)); o.put("start", ju64(start)); o.put("end", ju64(end))
+            o.put("insert", jopt_str(match insert { .Some(v) => .Some(v.clone()), .None => .None }))
+        }
+        .Concat { inputs } => {
+            o.put("op", jstr("concat")); o.put("inputs", jstrs(inputs.view_of()))
+        }
+        .Crossfade { left, right, frames, curve } => {
+            o.put("op", jstr("crossfade")); o.put("left", jstr(left)); o.put("right", jstr(right))
+            o.put("frames", ju64(frames)); o.put("curve", jstr(curve.as_str()))
+        }
+        .Fade { input, fade_in, fade_out, curve } => {
+            o.put("op", jstr("fade")); o.put("input", jstr(input))
+            o.put("fadeIn", ju64(fade_in)); o.put("fadeOut", ju64(fade_out)); o.put("curve", jstr(curve.as_str()))
+        }
+        .Reverse { input } => { o.put("op", jstr("reverse")); o.put("input", jstr(input)) }
+        .RepairClicks { input, regions } => {
+            o.put("op", jstr("repairClicks")); o.put("input", jstr(input))
+            let rs = Vec.with_capacity<std.json.Value>(regions.len())
+            for i in 0u64..regions.len() { rs.push(regions[i].to_json()) }
+            o.put("regions", jlist(move rs))
+        }
+        .Gain { input, db } => { o.put("op", jstr("gain")); o.put("input", jstr(input)); o.put("db", jrust_f32(db)) }
+        .Normalize { input, target_dbfs } => {
+            o.put("op", jstr("normalize")); o.put("input", jstr(input)); o.put("targetDbfs", jrust_f32(target_dbfs))
+        }
+        .Pitch { input, semitones } => {
+            o.put("op", jstr("pitch")); o.put("input", jstr(input)); o.put("semitones", jrust_f32(semitones))
+        }
+        .Stretch { input, factor } => {
+            o.put("op", jstr("stretch")); o.put("input", jstr(input)); o.put("factor", jrust_f64(factor))
+        }
+        .Filter { input, kind, hz, q } => {
+            o.put("op", jstr("filter")); o.put("input", jstr(input)); o.put("kind", jstr(kind.as_str()))
+            o.put("hz", jrust_f32(hz)); o.put("q", jrust_f32(q))
+        }
+        .Eq { input, kind, hz, q, db } => {
+            o.put("op", jstr("eq")); o.put("input", jstr(input)); o.put("kind", jstr(kind.as_str()))
+            o.put("hz", jrust_f32(hz)); o.put("q", jrust_f32(q)); o.put("db", jrust_f32(db))
+        }
+        .Compress { input, threshold_db, ratio, attack_ms, release_ms, knee_db, makeup_db } => {
+            o.put("op", jstr("compress")); o.put("input", jstr(input))
+            o.put("thresholdDb", jrust_f32(threshold_db)); o.put("ratio", jrust_f32(ratio))
+            o.put("attackMs", jrust_f32(attack_ms)); o.put("releaseMs", jrust_f32(release_ms))
+            o.put("kneeDb", jrust_f32(knee_db)); o.put("makeupDb", jrust_f32(makeup_db))
+        }
+        .Distort { input, drive_db, mix } => {
+            o.put("op", jstr("distort")); o.put("input", jstr(input)); o.put("driveDb", jrust_f32(drive_db)); o.put("mix", jrust_f32(mix))
+        }
+        .Delay { input, delay_ms, feedback, mix, tail_frames, ping_pong } => {
+            o.put("op", jstr("delay")); o.put("input", jstr(input)); o.put("delayMs", jrust_f32(delay_ms))
+            o.put("feedback", jrust_f32(feedback)); o.put("mix", jrust_f32(mix))
+            o.put("tailFrames", ju64(tail_frames)); o.put("pingPong", jbool(ping_pong))
+        }
+        .Reverb { input, decay_seconds, damping, predelay_ms, mix, tail_frames } => {
+            o.put("op", jstr("reverb")); o.put("input", jstr(input)); o.put("decaySeconds", jrust_f32(decay_seconds))
+            o.put("damping", jrust_f32(damping)); o.put("predelayMs", jrust_f32(predelay_ms))
+            o.put("mix", jrust_f32(mix)); o.put("tailFrames", ju64(tail_frames))
+        }
+        .Layer { layers, frames } => {
+            o.put("op", jstr("layer"))
+            let ls = Vec.with_capacity<std.json.Value>(layers.len())
+            for i in 0u64..layers.len() {
+                let lo = JObj.new()
+                lo.put("input", jstr(layers[i].input)); lo.put("at", ju64(layers[i].at))
+                lo.put("gainDb", jrust_f32(layers[i].gain_db)); lo.put("pan", jrust_f32(layers[i].pan))
+                ls.push(lo.build())
+            }
+            o.put("layers", jlist(move ls))
+            o.put("frames", match frames { .Some(u) => ju64(u), .None => jnull() })
+        }
+        .Markers { input, markers, loops, replace } => {
+            o.put("op", jstr("markers")); o.put("input", jstr(input))
+            o.put("markers", markers_to_json(markers.view_of()))
+            o.put("loops", loops_to_json(loops.view_of()))
+            o.put("replace", jbool(replace))
+        }
+        .Loop { input, crossfade, start, end, curve } => {
+            o.put("op", jstr("loop")); o.put("input", jstr(input)); o.put("crossfade", ju64(crossfade))
+            o.put("start", ju64(start)); o.put("end", match end { .Some(u) => ju64(u), .None => jnull() })
+            o.put("curve", jstr(curve.as_str()))
+        }
+    }
+    o.build()
+}
+
+pub struct RecipeArgs {
+    pub version: u64
+    pub name: str
+    pub revision: str
+    pub parent: Option<str>
+    pub parent_hash: Option<str>
+    pub sample_rate: u64
+    pub layout: str
+    pub sources: pe_codec.SortedMap<SourceMeta>
+    pub steps: Vec<Step>
+    pub output: Option<str>
+    pub compare: Option<str>
+    pub images: bool
+    pub reference_audio: bool
+    pub scan_clicks: bool
+}
+
+pub fn RecipeArgs.parse(v: std.json.Value) -> RecipeArgs fails { AudioError } {
+    jdeny_unknown(
+        v,
+        [
+            "version", "name", "revision", "parent", "parentHash", "sampleRate", "layout",
+            "sources", "steps", "output", "compare", "images", "referenceAudio", "scanClicks",
+        ],
+        "recipe",
+    )?
+    let version = jopt_u64_field(v, "version", 1u64, "recipe")?
+    let name = jopt_str_field(v, "name", "", "recipe")?
+    let revision = jopt_str_field(v, "revision", "", "recipe")?
+    let parent: Option<str> = match jget(v, "parent") {
+        .Some(pv) => if pv.is_null() { .None } else {
+            let .Some(s) = jas_str(pv) else { fail audio_err("recipe.parent must be string") }
+            .Some(move s)
+        }
+        .None => .None
+    }
+    let parent_hash: Option<str> = match jget(v, "parentHash") {
+        .Some(pv) => if pv.is_null() { .None } else {
+            let .Some(s) = jas_str(pv) else { fail audio_err("recipe.parentHash must be string") }
+            .Some(move s)
+        }
+        .None => .None
+    }
+    let sample_rate = jopt_u64_field(v, "sampleRate", RATE, "recipe")?
+    let layout = jopt_str_field(v, "layout", "stereo", "recipe")?
+    let sources = pe_codec.SortedMap.new<SourceMeta>()
+    if jget(v, "sources") is .Some(sv) && !sv.is_null() {
+        match sv {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let meta = SourceMeta.parse(values[i])?
+                    let _ = sources.insert(keys[i].clone(), move meta)
+                }
+            }
+            _ => fail audio_err("recipe.sources must be an object")
+        }
+    }
+    let steps = Vec.new<Step>()
+    if jget(v, "steps") is .Some(stv) && !stv.is_null() {
+        match stv {
+            .List { items } => {
+                for i in 0u64..items.len() { steps.push(Step.parse(items[i])?) }
+            }
+            _ => fail audio_err("recipe.steps must be an array")
+        }
+    }
+    let output: Option<str> = match jget(v, "output") {
+        .Some(ov) => if ov.is_null() { .None } else {
+            let .Some(s) = jas_str(ov) else { fail audio_err("recipe.output must be string") }
+            .Some(move s)
+        }
+        .None => .None
+    }
+    let compare: Option<str> = match jget(v, "compare") {
+        .Some(cv) => if cv.is_null() { .None } else {
+            let .Some(s) = jas_str(cv) else { fail audio_err("recipe.compare must be string") }
+            .Some(move s)
+        }
+        .None => .None
+    }
+    let images = jopt_bool_field(v, "images", true, "recipe")?
+    let reference_audio = jopt_bool_field(v, "referenceAudio", true, "recipe")?
+    let scan_clicks = jopt_bool_field(v, "scanClicks", false, "recipe")?
+    RecipeArgs {
+        version, name, revision, parent, parent_hash, sample_rate, layout,
+        sources: move sources, steps: move steps, output, compare, images, reference_audio, scan_clicks,
+    }
+}
+
+pub fn RecipeArgs.to_json(a: RecipeArgs) -> std.json.Value {
+    let o = JObj.new()
+    o.put("version", ju64(a.version))
+    o.put("name", jstr(a.name))
+    o.put("revision", jstr(a.revision))
+    if a.parent is .Some(p) { o.put("parent", jstr(p)) }
+    if a.parent_hash is .Some(ph) { o.put("parentHash", jstr(ph)) }
+    o.put("sampleRate", ju64(a.sample_rate))
+    o.put("layout", jstr(a.layout))
+    let srcs = JObj.new()
+    for i in 0u64..a.sources.len() {
+        if a.sources.key_at(i) is .Some(k) && a.sources.val_at_view(i) is .Some(m) {
+            srcs.put(k.to_owned(), m.to_json())
+        }
+    }
+    o.put("sources", srcs.build())
+    let st = Vec.with_capacity<std.json.Value>(a.steps.len())
+    for i in 0u64..a.steps.len() { st.push(a.steps[i].to_json()) }
+    o.put("steps", jlist(move st))
+    o.put("output", jopt_str(match a.output { .Some(v) => .Some(v.clone()), .None => .None }))
+    if a.compare is .Some(c) { o.put("compare", jstr(c)) }
+    o.put("images", jbool(a.images))
+    o.put("referenceAudio", jbool(a.reference_audio))
+    if a.scan_clicks { o.put("scanClicks", jbool(true)) }
+    o.build()
+}

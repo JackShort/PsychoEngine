@@ -1,0 +1,556 @@
+/// The prepared passes of the stage, its answers and its end.
+namespace pe_photoreal
+
+priv fn rvt_read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+/// Parses raw bytes read back from `feedback_out_buf`, deduplicates demanded virtual page keys,
+/// and feeds them directly into `update_demand`.
+pub fn RvtStage.ingest_gpu_feedback(
+    mut s: RvtStage,
+    feedback_bytes: [u8],
+    frame_num: u64,
+) -> RvtDemandResult {
+    if s.released || feedback_bytes.len() < 4u64 { return RvtDemandResult {} }
+    let raw_count = rvt_read_u32_le(feedback_bytes, 0u64)
+    let max_entries = ((feedback_bytes.len() - 4u64) / 4u64).to_u32()
+    let n = std.num.min(raw_count, max_entries)
+    let seen = std.Map.new<u32, bool>()
+    let reqs = Vec.with_capacity<RvtPageRequest>(std.num.min(n.to_u64(), 256u64))
+    for i in 0u32..n {
+        let key = rvt_read_u32_le(feedback_bytes, 4u64 + i.to_u64() * 4u64)
+        if !rvt_key_is_valid(key) { continue }
+        if seen.lookup(key) is .Some(_) { continue }
+        seen.insert(key, true)
+        let (vx, vy, mip) = rvt_unpack_vpage_key(key)
+        reqs.push(RvtPageRequest { vpage_x: vx, vpage_y: vy, mip })
+    }
+    s.update_demand(reqs.view_of(), frame_num)
+}
+
+priv fn RvtStage.upload_dirty_page_table_mips_on_device(mut s: RvtStage, mut d: pe_gpu_abi.GpuDevice) fails { pe_gpu_abi.AbiError } {
+    for m in 0u32..s.pool.mip_count {
+        let r = s.pool.dirty_rects[m.to_u64()]
+        if !r.dirty { continue }
+        let w = r.max_x - r.min_x + 1u32
+        let h = r.max_y - r.min_y + 1u32
+        let side = s.pool.mip_sides[m.to_u64()]
+        let base = s.pool.mip_offsets[m.to_u64()]
+        let bytes = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+        for dy in 0u32..h {
+            let y = r.min_y + dy
+            for dx in 0u32..w {
+                let x = r.min_x + dx
+                let word = s.pool.pte_words[(base + y * side + x).to_u64()]
+                bytes.push((word & 0xffu32).to_u8())
+                bytes.push(((word >> 8u32) & 0xffu32).to_u8())
+                bytes.push(((word >> 16u32) & 0xffu32).to_u8())
+                bytes.push(((word >> 24u32) & 0xffu32).to_u8())
+            }
+        }
+        d.write_image(
+            s.page_table_img,
+            m,
+            [r.min_x, r.min_y, 0u32],
+            [w, h, 1u32],
+            w * 4u32,
+            h,
+            bytes.view_of(),
+        )?
+        s.pool.dirty_rects[m.to_u64()].dirty = false
+    }
+}
+
+/// Prepares dirty page-table uploads and tile-bake GPU buffers on `GpuDevice` so
+/// `encode_prepared_bake` can record pure GPU commands inside `pe_plugin.RenderPlugin.encode`.
+pub fn RvtStage.prepare_bake_on_device(
+    mut s: RvtStage,
+    mut d: pe_gpu_abi.GpuDevice,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    s.pending_bake_jobs.clear()
+    if s.released { return 0u32 }
+    s.upload_dirty_page_table_mips_on_device(mut d)?
+    let jobs = s.pool.take_bake_jobs()
+    let count = jobs.len().to_u32()
+    if count == 0u32 { return 0u32 }
+
+    let tile_indices = Vec.with_capacity<u32>(std.num.min(count.to_u64() * 8u64, s.tile_decal_cap.to_u64()))
+    let border_ratio = RVT_PAGE_BORDER.to_f32() / RVT_PAGE_SIZE.to_f32()
+    for ji in 0u64..jobs.len() {
+        let wt = jobs[ji].world_tile.to_array()
+        let tx = wt[0u64]; let tz = wt[1u64]; let tw = wt[2u64]; let th = wt[3u64]
+        let bx = tw * border_ratio
+        let bz = th * border_ratio
+        let mc = jobs[ji].mip_counts.to_array()
+        let mip = mc[0u64]
+        let min_decal_span = if mip >= 2u32 { pe_math.f32_min(tw, th) / RVT_PAGE_SIZE.to_f32() * 0.25f32 } else { 0.0f32 }
+        let start = tile_indices.len().to_u32()
+        let added = 0u32
+        for di in 0u64..s.decals_cpu.len() {
+            if added >= RVT_MAX_TILE_DECALS || tile_indices.len().to_u32() >= s.tile_decal_cap { break }
+            let (dx0, dz0, dx1, dz1) = s.decals_cpu[di].world_aabb()
+            if pe_math.f32_max(dx1 - dx0, dz1 - dz0) < min_decal_span { continue }
+            if dx1 >= tx - bx && dx0 <= tx + tw + bx && dz1 >= tz - bz && dz0 <= tz + th + bz {
+                tile_indices.push(di.to_u32())
+                added += 1u32
+            }
+        }
+        jobs[ji].mip_counts = u32x4(mip, s.cfg.max_bakes_per_frame, start, added)
+
+        let mask_lo = 0u32
+        let mask_hi = 0u32
+        let n_lay = std.num.min(s.layers_cpu.len().to_u32(), RVT_MAX_TERRAIN_LAYERS)
+        if tw > 96.0f32 || th > 96.0f32 {
+            for li in 0u32..n_lay {
+                if li < 32u32 { mask_lo |= 1u32 << li } else { mask_hi |= 1u32 << (li - 32u32) }
+            }
+        } else {
+            let h_min = 1.0e6f32
+            let h_max = -1.0e6f32
+            for gy in 0u32..3u32 {
+                let wz = tz - bz + (th + 2.0f32 * bz) * (gy.to_f32() * 0.5f32)
+                let cz = std.f32.cos(wz * 0.013f32)
+                for gx in 0u32..3u32 {
+                    let wx = tx - bx + (tw + 2.0f32 * bx) * (gx.to_f32() * 0.5f32)
+                    let h0 = std.f32.sin(wx * 0.015f32) * cz * 18.0f32
+                    if h0 < h_min { h_min = h0 }
+                    if h0 > h_max { h_max = h0 }
+                }
+            }
+            let lo_bound = h_min - 8.5f32
+            let hi_bound = h_max + 8.5f32
+            for li in 0u32..n_lay {
+                let hsr = s.layers_cpu[li.to_u64()].height_slope_range.to_array()
+                if hsr[1u64] >= lo_bound && hsr[0u64] <= hi_bound {
+                    if li < 32u32 { mask_lo |= 1u32 << li } else { mask_hi |= 1u32 << (li - 32u32) }
+                }
+            }
+        }
+        jobs[ji].layer_mask = u32x4(mask_lo, mask_hi, 0u32, 0u32)
+    }
+    if !tile_indices.is_empty() {
+        let idx_bytes = Vec.with_capacity<u8>(tile_indices.len() * 4u64)
+        for ti in 0u64..tile_indices.len() {
+            let w = tile_indices[ti]
+            idx_bytes.push((w & 0xffu32).to_u8())
+            idx_bytes.push(((w >> 8u32) & 0xffu32).to_u8())
+            idx_bytes.push(((w >> 16u32) & 0xffu32).to_u8())
+            idx_bytes.push(((w >> 24u32) & 0xffu32).to_u8())
+        }
+        d.queue_write_buffer(s.tile_decal_indices_buf, 0u32, idx_bytes.view_of())?
+    }
+    let job_bytes = std.pod.slice_to_bytes<RvtBakeJobGpu>(jobs.view_of())
+    d.queue_write_buffer(s.bake_jobs_buf, 0u32, job_bytes.view_of())?
+    s.pending_bake_jobs = move jobs
+    count
+}
+
+/// Encodes the 3-MRT GPU bake pass and physical-atlas tile copies prepared by `prepare_bake_on_device`.
+pub fn RvtStage.encode_prepared_bake(
+    mut s: RvtStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    query_set_id: Option<u32> = .None,
+) -> u32 {
+    if s.released || s.pending_bake_jobs.is_empty() { return 0u32 }
+    let count = s.pending_bake_jobs.len().to_u32()
+
+    enc.track_lease(s.scratch_albedo_img.lease)
+    enc.track_lease(s.scratch_albedo_view.lease)
+    enc.track_lease(s.scratch_normal_img.lease)
+    enc.track_lease(s.scratch_normal_view.lease)
+    enc.track_lease(s.scratch_height_img.lease)
+    enc.track_lease(s.scratch_height_view.lease)
+    enc.begin_wide_pass(
+        "rvt_bake_pages_3mrt",
+        [
+            pe_gpu_abi.PassColor { view: s.scratch_albedo_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+            pe_gpu_abi.PassColor { view: s.scratch_normal_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+            pe_gpu_abi.PassColor { view: s.scratch_height_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+        ],
+        .None,
+        pe_gpu_abi.PassExtra { clock: rvt_pass_clock(query_set_id, 0u32, 1u32) },
+    )
+    enc.set_render_pipeline(s.bake_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, s.bake_bg, [])
+    enc.draw(6u32, count, 0u32, 0u32)
+    enc.end_render_pass()
+
+    enc.track_lease(s.phys_albedo_img.lease)
+    enc.track_lease(s.phys_normal_img.lease)
+    enc.track_lease(s.phys_height_img.lease)
+    let tile_sz: [u32; 3] = [RVT_PHYS_TILE_SIZE, RVT_PHYS_TILE_SIZE, 1u32]
+    for ji in 0u64..s.pending_bake_jobs.len() {
+        let pv = s.pending_bake_jobs[ji].phys_vpage.to_array()
+        let src_o: [u32; 3] = [ji.to_u32() * RVT_PHYS_TILE_SIZE, 0u32, 0u32]
+        let dst_o: [u32; 3] = [pv[0u64] * RVT_PHYS_TILE_SIZE, pv[1u64] * RVT_PHYS_TILE_SIZE, 0u32]
+        enc.copy_image(
+            .Image { image: s.scratch_albedo_img.id, mip: 0u32, origin: src_o },
+            .Image { image: s.phys_albedo_img.id, mip: 0u32, origin: dst_o },
+            tile_sz,
+        )
+        enc.copy_image(
+            .Image { image: s.scratch_normal_img.id, mip: 0u32, origin: src_o },
+            .Image { image: s.phys_normal_img.id, mip: 0u32, origin: dst_o },
+            tile_sz,
+        )
+        enc.copy_image(
+            .Image { image: s.scratch_height_img.id, mip: 0u32, origin: src_o },
+            .Image { image: s.phys_height_img.id, mip: 0u32, origin: dst_o },
+            tile_sz,
+        )
+    }
+    s.pending_bake_jobs.clear()
+    s.bake_passes += 1u64
+    count
+}
+
+/// Uploads dirty page-table subrects and encodes the 3-MRT GPU bake pass directly on `GpuDevice`.
+pub fn RvtStage.bake_dirty_pages_on_device(
+    mut s: RvtStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    query_set_id: Option<u32> = .None,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    if s.prepare_bake_on_device(mut d)? == 0u32 { return 0u32 }
+    s.encode_prepared_bake(mut enc, query_set_id)
+}
+
+/// Prepares feedback and live-composite uniforms, pipelines, and bind groups on `GpuDevice` so
+/// `encode_prepared_feedback_and_composite` records pure GPU commands inside `RenderPlugin.encode`.
+pub fn RvtStage.prepare_feedback_and_composite_on_device(
+    mut s: RvtStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    cam: RvtFeedbackCameraGpu,
+    comp_u: RvtCompositeUniformsGpu,
+    depth_view_id: u32,
+) fails { pe_gpu_abi.AbiError } {
+    if s.released { return }
+    let cam_bytes = std.pod.to_bytes<RvtFeedbackCameraGpu>(cam)
+    d.queue_write_buffer(s.feedback_cam_buf, 0u32, cam_bytes.view_of())?
+    if depth_view_id != 0u32 {
+        if s.feedback_depth_pipe is .None {
+            let dm = d.create_shader_module("rvt_feedback_depth_wgsl", WGSL_RVT_FEEDBACK_DEPTH)?
+            let dp = d.create_compute_pipeline(0u32, dm, "cs_rvt_feedback_depth", false)?
+            s.feedback_depth_mod = .Some(dm)
+            s.feedback_depth_pipe = .Some(dp)
+        }
+        if s.feedback_depth_pipe is .Some(dp) {
+            if s.feedback_depth_bg is .None || s.feedback_depth_view_id != depth_view_id {
+                if std.mem.replace(mut s.feedback_depth_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
+                    let _ = d.retire_resource(old_bg.lease)
+                }
+                s.feedback_depth_bg = .Some(d.create_bind_group(dp.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                    pe_render.whole(0u32, s.uniforms_buf),
+                    pe_render.whole(1u32, s.feedback_cam_buf),
+                    pe_render.view(2u32, s.page_table_view),
+                    pe_render.whole(3u32, s.feedback_out_buf),
+                    pe_gpu_abi.BindGroupEntry {
+                        binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: depth_view_id, offset: 0u32, size: 0u32
+                    },
+                ])?)
+                s.feedback_depth_view_id = depth_view_id
+            }
+        }
+    }
+    if s.composite_pipe is .None {
+        let ubytes = std.pod.to_bytes<RvtCompositeUniformsGpu>(comp_u)
+        let ubuf = d.create_buffer("rvt_live_composite_u", gpu.BufferDesc {
+            size: ubytes.len(), usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        })?
+        d.queue_write_buffer(ubuf, 0u32, ubytes.view_of())?
+        let cmod = d.create_shader_module("rvt_live_composite_wgsl", rvt_composite_wgsl())?
+        let blend = pe_gpu_abi.Blend {
+            color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_SRC_ALPHA }
+            alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE }
+        }
+        let cpipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "rvt_live_composite"
+            vertex: cmod
+            vertex_entry: "vs_rvt_composite"
+            fragment: .Some(cmod)
+            fragment_entry: "fs_rvt_composite"
+            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, blend: .Some(blend) }]
+        })?
+        s.composite_u_buf = .Some(ubuf)
+        s.composite_mod = .Some(cmod)
+        s.composite_pipe = .Some(cpipe)
+    }
+    if s.composite_u_buf is .Some(ubuf) {
+        let ubytes = std.pod.to_bytes<RvtCompositeUniformsGpu>(comp_u)
+        d.queue_write_buffer(ubuf, 0u32, ubytes.view_of())?
+    }
+    if depth_view_id != 0u32 {
+        if s.composite_pipe is .Some(cpipe) && s.composite_u_buf is .Some(ubuf) {
+            if s.composite_bg is .None || s.composite_depth_view_id != depth_view_id {
+                if std.mem.replace(mut s.composite_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
+                    let _ = d.retire_resource(old_bg.lease)
+                }
+                s.composite_bg = .Some(d.create_bind_group(cpipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                    pe_render.whole(0u32, s.uniforms_buf),
+                    pe_render.whole(1u32, ubuf),
+                    pe_render.view(2u32, s.page_table_view),
+                    pe_render.view(3u32, s.phys_albedo_view),
+                    pe_render.view(4u32, s.phys_normal_view),
+                    pe_render.view(5u32, s.phys_height_view),
+                    pe_render.sampler(6u32, s.linear_sampler),
+                    pe_gpu_abi.BindGroupEntry {
+                        binding: 7u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: depth_view_id, offset: 0u32, size: 0u32
+                    },
+                ])?)
+                s.composite_depth_view_id = depth_view_id
+            }
+        }
+    }
+}
+
+/// Encodes prepared GPU depth-feedback demand and live world-surface composite passes with zero `GpuDevice` calls.
+pub fn RvtStage.encode_prepared_feedback_and_composite(
+    mut s: RvtStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view_id: u32,
+    query_set_id: Option<u32> = .None,
+) {
+    if s.released { return }
+    enc.clear_buffer(s.feedback_out_buf, 0u32, 4u32)
+    enc.track_lease(s.page_table_img.lease)
+    enc.track_lease(s.page_table_view.lease)
+    if s.feedback_depth_pipe is .Some(dp) && s.feedback_depth_bg is .Some(bg) {
+        enc.begin_wide_compute("rvt_feedback_demand_depth", rvt_pass_clock(query_set_id, 2u32, 3u32))
+        enc.set_compute_pipeline(dp)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+        enc.dispatch_workgroups((s.cfg.feedback_width + 7u32) / 8u32, (s.cfg.feedback_height + 7u32) / 8u32, 1u32)
+        enc.end_compute_pass()
+    } else {
+        enc.begin_wide_compute("rvt_feedback_demand", rvt_pass_clock(query_set_id, 2u32, 3u32))
+        enc.set_compute_pipeline(s.feedback_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.feedback_bg, [])
+        enc.dispatch_workgroups((s.cfg.feedback_width + 7u32) / 8u32, (s.cfg.feedback_height + 7u32) / 8u32, 1u32)
+        enc.end_compute_pass()
+    }
+    s.feedback_dispatches += 1u64
+    if color_view_id != 0u32 {
+        if s.composite_pipe is .Some(cpipe) && s.composite_bg is .Some(cbg) {
+            enc.track_lease(s.phys_albedo_img.lease)
+            enc.track_lease(s.phys_normal_img.lease)
+            enc.track_lease(s.phys_height_img.lease)
+            enc.begin_wide_pass(
+                "rvt_live_composite",
+                [pe_gpu_abi.PassColor { view: color_view_id, load: pe_gpu_abi.LOAD_KEEP }],
+                .None,
+                pe_gpu_abi.PassExtra {},
+            )
+            enc.set_render_pipeline(cpipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, cbg, [])
+            enc.draw(3u32, 1u32, 0u32, 0u32)
+            enc.end_render_pass()
+            s.composite_draws += 1u64
+        }
+    }
+}
+
+/// Uploads any dirty `R32UINT` page-table subrects and encodes the single-pass 3-MRT GPU bake pass
+/// for all queued dirty physical pages (returns the number of pages baked this frame).
+pub fn RvtStage.bake_dirty_pages(
+    mut s: RvtStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    query_set_id: Option<u32> = .None,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    s.bake_dirty_pages_on_device(mut k.dev, mut enc, query_set_id)?
+}
+
+/// Runs the real GPU `cs_rvt_probe` compute shader executing `rvt_sample_o1_lod` +
+/// `rvt_sample_blend` against the live physical atlases and page table for up to 256 world probes.
+pub fn RvtStage.encode_lookup_probe(
+    mut s: RvtStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    probes: [RvtProbePointGpu],
+    out_buf: pe_gpu_abi.Buffer,
+) fails { pe_gpu_abi.AbiError } {
+    if s.released || probes.is_empty() { return }
+    let n = std.num.min(probes.len(), s.probe_in_cap.to_u64())
+    let p_bytes = std.pod.slice_to_bytes<RvtProbePointGpu>(probes[0u64..n])
+    k.dev.queue_write_buffer(s.probe_in_buf, 0u32, p_bytes.view_of())?
+    if s.probe_bg is .None || s.probe_out_buf_id != out_buf.id {
+        if std.mem.replace(mut s.probe_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
+            k.let_go([old_bg.lease])
+        }
+        s.probe_bg = .Some(k.dev.create_bind_group(s.probe_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_render.whole(0u32, s.uniforms_buf),
+            pe_render.view(1u32, s.page_table_view),
+            pe_render.view(2u32, s.phys_albedo_view),
+            pe_render.view(3u32, s.phys_normal_view),
+            pe_render.view(4u32, s.phys_height_view),
+            pe_render.sampler(5u32, s.linear_sampler),
+            pe_render.whole(6u32, s.probe_in_buf),
+            pe_render.whole(7u32, out_buf),
+        ])?)
+        s.probe_out_buf_id = out_buf.id
+    }
+    if s.probe_bg is .Some(bg) {
+        enc.track_lease(s.page_table_img.lease)
+        enc.track_lease(s.phys_albedo_img.lease)
+        enc.track_lease(s.phys_normal_img.lease)
+        enc.track_lease(s.phys_height_img.lease)
+        enc.track_lease(out_buf.lease)
+        enc.begin_wide_compute("rvt_lookup_probe", .None)
+        enc.set_compute_pipeline(s.probe_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+        enc.dispatch_workgroups((n.to_u32() + 63u32) / 64u32, 1u32, 1u32)
+        enc.end_compute_pass()
+    }
+}
+
+/// Returns the drop-in WGSL snippet (`RvtUniforms`, `RvtSample`, `rvt_sample_o1_grad`,
+/// `rvt_sample_o1_lod`, `rvt_sample_blend`) ready for direct `Painter` shader hookup!
+pub fn RvtStage.sample_wgsl() -> str {
+    WGSL_RVT_SAMPLE_SNIPPET.clone()
+}
+
+/// Returns the 6 bind-group entries (`uniforms`, `page_table`, `phys_albedo`, `phys_normal`,
+/// `phys_height`, `linear_sampler`) starting at `base_binding` for direct `Painter` mounting.
+pub fn RvtStage.painter_entries(s: view RvtStage, base_binding: u32) -> [pe_gpu_abi.BindGroupEntry; 6] {
+    [
+        pe_render.whole(base_binding + 0u32, s.uniforms_buf),
+        pe_render.view(base_binding + 1u32, s.page_table_view),
+        pe_render.view(base_binding + 2u32, s.phys_albedo_view),
+        pe_render.view(base_binding + 3u32, s.phys_normal_view),
+        pe_render.view(base_binding + 4u32, s.phys_height_view),
+        pe_render.sampler(base_binding + 5u32, s.linear_sampler),
+    ]
+}
+
+/// Compact runtime telemetry snapshot for `RvtStage`.
+pub fn RvtStage.stats(s: view RvtStage) -> RvtStats {
+    RvtStats {
+        virtual_res: s.cfg.virtual_res
+        page_table_res: s.pool.page_table_res
+        mip_count: s.pool.mip_count
+        phys_capacity: s.pool.capacity
+        resident_count: s.pool.resident_count
+        peak_resident_count: s.pool.peak_resident_count
+        terrain_layer_count: s.terrain_layer_count
+        decal_count: s.decal_count
+        total_hits: s.pool.total_hits
+        total_misses: s.pool.total_misses
+        total_evictions: s.pool.total_evictions
+        total_bakes: s.pool.total_bakes
+        total_gpu_bytes: s.total_gpu_bytes
+    }
+}
+
+/// Releases EVERY GPU buffer, texture, view, sampler, shader module, pipeline, and bind group
+/// with 0 leaked GPU leases (idempotent).
+pub fn RvtStage.give_back(mut s: RvtStage, mut k: pe_render.Keeper) {
+    if s.released { return }
+    s.released = true
+    k.release_buffer(.Rest, s.uniforms_buf)
+    k.release_buffer(.Rest, s.bake_jobs_buf)
+    k.release_buffer(.Rest, s.terrain_layers_buf)
+    k.release_buffer(.Rest, s.decals_buf)
+    k.release_buffer(.Rest, s.tile_decal_indices_buf)
+    k.release_buffer(.Rest, s.feedback_cam_buf)
+    k.release_buffer(.Rest, s.feedback_out_buf)
+    k.release_buffer(.Rest, s.probe_in_buf)
+    k.release(.Textures, s.page_table_img)
+    k.release(.Textures, s.phys_albedo_img)
+    k.release(.Textures, s.phys_normal_img)
+    k.release(.Textures, s.phys_height_img)
+    k.release(.Rest, s.scratch_albedo_img)
+    k.release(.Rest, s.scratch_normal_img)
+    k.release(.Rest, s.scratch_height_img)
+    let leases = Vec.new<gpu.ResourceId>()
+    leases.push(s.page_table_view.lease)
+    leases.push(s.phys_albedo_view.lease)
+    leases.push(s.phys_normal_view.lease)
+    leases.push(s.phys_height_view.lease)
+    leases.push(s.scratch_albedo_view.lease)
+    leases.push(s.scratch_normal_view.lease)
+    leases.push(s.scratch_height_view.lease)
+    leases.push(s.linear_sampler.lease)
+    leases.push(s.feedback_mod.lease)
+    leases.push(s.bake_mod.lease)
+    leases.push(s.probe_mod.lease)
+    leases.push(s.feedback_pipe.lease)
+    leases.push(s.bake_pipe.lease)
+    leases.push(s.probe_pipe.lease)
+    leases.push(s.feedback_bg.lease)
+    leases.push(s.bake_bg.lease)
+    if std.mem.replace(mut s.probe_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+        leases.push(bg.lease)
+    }
+    if std.mem.replace(mut s.feedback_depth_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+        leases.push(bg.lease)
+    }
+    if std.mem.replace(mut s.feedback_depth_pipe, Option<pe_gpu_abi.ComputePipeline>.None) is .Some(p) {
+        leases.push(p.lease)
+    }
+    if std.mem.replace(mut s.feedback_depth_mod, Option<pe_gpu_abi.ShaderModule>.None) is .Some(m) {
+        leases.push(m.lease)
+    }
+    if std.mem.replace(mut s.composite_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+        leases.push(bg.lease)
+    }
+    if std.mem.replace(mut s.composite_pipe, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(p) {
+        leases.push(p.lease)
+    }
+    if std.mem.replace(mut s.composite_mod, Option<pe_gpu_abi.ShaderModule>.None) is .Some(m) {
+        leases.push(m.lease)
+    }
+    if std.mem.replace(mut s.composite_u_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        k.release_buffer(.Rest, b)
+    }
+    k.let_go(leases.view_of())
+}
+
+/// Retires EVERY GPU resource directly on `pe_gpu_abi.GpuDevice` (0 leaked leases, idempotent!).
+pub fn RvtStage.retire(mut s: RvtStage, mut d: pe_gpu_abi.GpuDevice) {
+    if s.released { return }
+    s.released = true
+    let leases = Vec.new<gpu.ResourceId>()
+    leases.push(s.uniforms_buf.lease)
+    leases.push(s.bake_jobs_buf.lease)
+    leases.push(s.terrain_layers_buf.lease)
+    leases.push(s.decals_buf.lease)
+    leases.push(s.tile_decal_indices_buf.lease)
+    leases.push(s.feedback_cam_buf.lease)
+    leases.push(s.feedback_out_buf.lease)
+    leases.push(s.probe_in_buf.lease)
+    leases.push(s.page_table_view.lease)
+    leases.push(s.page_table_img.lease)
+    leases.push(s.phys_albedo_view.lease)
+    leases.push(s.phys_albedo_img.lease)
+    leases.push(s.phys_normal_view.lease)
+    leases.push(s.phys_normal_img.lease)
+    leases.push(s.phys_height_view.lease)
+    leases.push(s.phys_height_img.lease)
+    leases.push(s.scratch_albedo_view.lease)
+    leases.push(s.scratch_albedo_img.lease)
+    leases.push(s.scratch_normal_view.lease)
+    leases.push(s.scratch_normal_img.lease)
+    leases.push(s.scratch_height_view.lease)
+    leases.push(s.scratch_height_img.lease)
+    leases.push(s.linear_sampler.lease)
+    leases.push(s.feedback_mod.lease)
+    leases.push(s.bake_mod.lease)
+    leases.push(s.probe_mod.lease)
+    leases.push(s.feedback_pipe.lease)
+    leases.push(s.bake_pipe.lease)
+    leases.push(s.probe_pipe.lease)
+    leases.push(s.feedback_bg.lease)
+    leases.push(s.bake_bg.lease)
+    if std.mem.replace(mut s.probe_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) { leases.push(bg.lease) }
+    if std.mem.replace(mut s.feedback_depth_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) { leases.push(bg.lease) }
+    if std.mem.replace(mut s.feedback_depth_pipe, Option<pe_gpu_abi.ComputePipeline>.None) is .Some(p) { leases.push(p.lease) }
+    if std.mem.replace(mut s.feedback_depth_mod, Option<pe_gpu_abi.ShaderModule>.None) is .Some(m) { leases.push(m.lease) }
+    if std.mem.replace(mut s.composite_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) { leases.push(bg.lease) }
+    if std.mem.replace(mut s.composite_pipe, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(p) { leases.push(p.lease) }
+    if std.mem.replace(mut s.composite_mod, Option<pe_gpu_abi.ShaderModule>.None) is .Some(m) { leases.push(m.lease) }
+    if std.mem.replace(mut s.composite_u_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) { leases.push(b.lease) }
+    for lease in leases { let _ = d.retire_resource(lease) }
+}

@@ -1,0 +1,564 @@
+/// Baking a film: the light of its flames, the ground below it and the exported files.
+namespace pe_fluid_studio
+
+// ============================================================================
+// Pure-Venom `FilmLightController` (Replaces `author/film-light.psy` 1:1)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct FilmLightKey {
+    pub at: f32
+    pub lumens: f64
+    pub color: str
+}
+
+/// Deterministic Venom controller driving a one-shot explosion/fire light curve
+/// (1:1 replacement for `plugins/fluid-studio/src/author/film-light.psy`, zero Psychoscript).
+pub struct FilmLightController {
+    pub keys: Vec<FilmLightKey>
+    pub from_tick: i64
+    pub was_on: bool
+    pub current_lumens: f64
+    pub current_color: str
+}
+
+pub fn FilmLightController.new(move keys: Vec<FilmLightKey>) -> FilmLightController {
+    FilmLightController {
+        keys: move keys
+        from_tick: -1i64
+        was_on: false
+        current_lumens: 0.0
+        current_color: "#000000"
+    }
+}
+
+@deterministic
+pub fn FilmLightController.on_tick(mut c: FilmLightController, tick: i64, emitter_active: bool) -> (f64, str) {
+    if emitter_active && !c.was_on {
+        c.from_tick = tick
+    }
+    c.was_on = emitter_active
+    if c.from_tick < 0i64 || c.keys.len() == 0u64 {
+        return (c.current_lumens, c.current_color.clone())
+    }
+    let seconds = (tick - c.from_tick).to_f32() / 60.0f32
+    let next_idx: Option<u64> = .None
+    for i in 0u64..c.keys.len() {
+        if c.keys[i].at > seconds {
+            next_idx = .Some(i)
+            break
+        }
+    }
+    let last = c.keys.len() - 1u64
+    let a_idx: u64 = match next_idx {
+        .Some(ni) => if ni > 0u64 { ni - 1u64 } else { 0u64 }
+        .None => {
+            c.from_tick = -1i64
+            last
+        }
+    }
+    let b_idx: u64 = match next_idx {
+        .Some(ni) => ni
+        .None => a_idx
+    }
+    let ka = c.keys[a_idx]
+    let kb = c.keys[b_idx]
+    let part: f64 = if kb.at > ka.at {
+        pe_math.f32_max(0.0f32, (seconds - ka.at) / (kb.at - ka.at)).to_f64()
+    } else {
+        1.0
+    }
+    c.current_lumens = ka.lumens + (kb.lumens - ka.lumens) * part
+    c.current_color = if part < 0.5 { ka.color.clone() } else { kb.color.clone() }
+    (c.current_lumens, c.current_color.clone())
+}
+
+// ============================================================================
+// Film Baking, Lamp Placement, Emitter Builder, and Export (`author/bake.rs`)
+// ============================================================================
+
+/// Per-moment measured fire irradiance on concentric ground rings around the fire (`f2c7c1923`, `author/bake.rs::Ground`).
+@derive(std.Json)
+pub struct GroundMeasure {
+    pub rings: [f32; 4]
+    pub floor: f32
+    /// Each moment holds `[ring0, ring1, ring2, ring3, sides]` RGBA values from `Channel.Ground`.
+    pub moments: Vec<Vec<[f32; 4]>>
+}
+
+@deterministic
+priv fn rgba4_lum(c: [f32; 4]) -> f32 {
+    0.2126f32 * c[0u64] + 0.7152f32 * c[1u64] + 0.0722f32 * c[2u64]
+}
+
+@deterministic
+priv fn hypot_f32(a: f32, b: f32) -> f32 {
+    std.f32.sqrt(a * a + b * b)
+}
+
+/// Optimal height above the film's place so lamp falloff matches the fire's ground falloff (`f2c7c1923`, `Ground::height`).
+@deterministic
+pub fn GroundMeasure.height(g: GroundMeasure, at: f32, middle: f32) -> f32 {
+    let valid_far = Vec.with_capacity<f32>(4u64)
+    let valid_light = Vec.with_capacity<f32>(4u64)
+    for i in 0u64..4u64 {
+        let sum: f32 = 0.0f32
+        for mi in 0u64..g.moments.len() {
+            if i < g.moments[mi].len() && g.moments[mi][i][3u64] > 0.0f32 {
+                sum += rgba4_lum(g.moments[mi][i])
+            }
+        }
+        if sum > 0.0f32 {
+            valid_far.push(g.rings[i])
+            valid_light.push(sum)
+        }
+    }
+    if valid_far.len() < 4u64 {
+        return middle
+    }
+    let best_up = middle
+    let best_off: f32 = 1.0e30f32
+    let found = false
+    for n in 0u32..=100u32 {
+        let up = middle * 0.5f32 * std.f32.pow(8.0f32, n.to_f32() / 100.0f32)
+        let high = at + up - g.floor
+        if high <= 0.0f32 { continue }
+        let asks: [f32; 4] = [0.0f32; 4]
+        let sum_a: f32 = 0.0f32
+        for k in 0u64..4u64 {
+            let h = hypot_f32(high, valid_far[k])
+            let a = std.f32.ln(valid_light[k] * (h * h * h) / high)
+            asks[k] = a
+            sum_a += a
+        }
+        let mean = sum_a * 0.25f32
+        let off: f32 = 0.0f32
+        for k in 0u64..4u64 {
+            let d = asks[k] - mean
+            off += d * d
+        }
+        if !found || off < best_off {
+            best_off = off
+            best_up = up
+            found = true
+        }
+    }
+    best_up
+}
+
+/// Fraction of visible fire light needed by a lamp at world height `up` to match ground light (`f2c7c1923`, `Ground::share`).
+@deterministic
+pub fn GroundMeasure.share(g: GroundMeasure, moment: u64, up: f32) -> f32 {
+    if moment >= g.moments.len() || g.moments[moment].len() < 2u64 {
+        return 1.0f32
+    }
+    let row = g.moments[moment]
+    let sent_l = rgba4_lum(row[row.len() - 1u64])
+    if sent_l <= 0.0f32 {
+        return 1.0f32
+    }
+    let ring_n = row.len() - 1u64
+    let n_use = if ring_n < 4u64 { ring_n } else { 4u64 }
+    let high = pe_math.f32_max(up - g.floor, 0.02f32)
+    let seen = for i in 0u64..n_use {
+        if row[i][3u64] > 0.0f32 { break true }
+    } else { false }
+    let sum: f32 = 0.0f32
+    let cnt: u64 = 0u64
+    for i in 0u64..n_use {
+        if !seen || row[i][3u64] > 0.0f32 {
+            let h = hypot_f32(high, g.rings[i])
+            let geom = high / (h * h * h)
+            sum += rgba4_lum(row[i]) / geom / sent_l
+            cnt += 1u64
+        }
+    }
+    if cnt == 0u64 { 1.0f32 } else { sum / cnt.to_f32() }
+}
+
+/// Computes fire-lamp reach radius in metres where irradiance drops to 1/600 of white (`f2c7c1923`).
+@deterministic
+pub fn lamp_reach_m(lumens: f64) -> f64 {
+    let r = std.f64.sqrt(lumens * 0.0159 * 600.0)
+    if r < 2.0 { 2.0 } else if r > 200.0 { 200.0 } else { r }
+}
+
+/// Cache-key parameters for kept baked films beside a simulation run (`55cee7f27`, `author/bake.rs::key`).
+@derive(Copy, Eq, Show)
+pub struct BakeCacheWish {
+    pub azimuth: f32
+    pub elevation: f32
+    pub hide: bool
+    pub right: bool
+}
+
+/// Deterministic 16-hex-char cache key for a baked film (`55cee7f27`):
+/// depends on `KEPT`, `plan`, camera orientation/hiding, `doc.look` (ignoring `stage` & `exposure`),
+/// and `doc.detail`, so changing appearance redraws the film while `stage`/`exposure` reuse cache!
+@deterministic
+pub fn film_cache_key(doc: Doc, plan: Plan, wish: BakeCacheWish) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u32_le(FILM_CACHE_KEPT_VERSION)
+    h.update_u64_le(plan.frames.len())
+    for i in 0u64..plan.frames.len() { h.update_u32_le(plan.frames[i]) }
+    h.update_f32_le(plan.seconds)
+    h.update_f32_le(plan.ease)
+    h.update_u32_le(if plan.looped { 1u32 } else { 0u32 })
+    for k in 0u64..3u64 { h.update_f32_le(plan.lens.at[k]) }
+    h.update_f32_le(plan.lens.radius)
+    h.update_f32_le(plan.lens.aspect)
+    h.update_f32_le(plan.lens.foot)
+    h.update_f32_le(plan.lens.zoom[0u64])
+    h.update_f32_le(plan.lens.zoom[1u64])
+    h.update_f32_le(wish.azimuth)
+    h.update_f32_le(wish.elevation)
+    h.update_u32_le(if wish.hide { 1u32 } else { 0u32 })
+    h.update_u32_le(if wish.hide && wish.right { 1u32 } else { 0u32 })
+    // Normalized look: `stage` is cleared and `exposure` pinned to 1.0 (`55cee7f27`).
+    for k in 0u64..3u64 { h.update_f32_le(doc.look.smoke[k]) }
+    h.update_f32_le(doc.look.density)
+    h.update_f32_le(doc.look.glow)
+    h.update_f32_le(doc.look.warmer)
+    h.update_f32_le(1.0f32)
+    match doc.detail {
+        .Some(det) => {
+            h.update_u32_le(1u32)
+            h.update_f32_le(det.size)
+            h.update_f32_le(det.depth)
+            h.update_f32_le(det.rough)
+            h.update_f32_le(det.crisp)
+            h.update_f32_le(det.licks)
+            h.update_f32_le(det.cracks)
+        }
+        .None => h.update_u32_le(0u32)
+    }
+    let hex = h.finish_hex()
+    hex[0u64..16u64].clone()
+}
+
+/// Returns effective wait timeout in ms: `0` when `background: true`, else `waitMs` or `DEFAULT_WAIT_MS` (`3f4e49c25`).
+pub fn effective_wait_ms(args: std.json.Value) -> u64 {
+    if args.get_view("background") is .Some(.Bool { value: true }) {
+        return 0u64
+    }
+    match args.get_view("waitMs") {
+        .Some(v) => v.as_u64() ?? DEFAULT_WAIT_MS
+        .None => DEFAULT_WAIT_MS
+    }
+}
+
+/// Computes pagination bind key excluding transport/wait fields (`limit`, `waitMs`, `background`, `requestKey`, `3f4e49c25`).
+pub fn inspect_page_bind_key(digest: str, args: std.json.Value) -> str {
+    let o = std.json.object()
+    if args is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "limit" || k == "waitMs" || k == "background" || k == "requestKey" || k == "cursor" {
+                continue
+            }
+            o.push(k, values[i].clone())
+        }
+    }
+    let canon = pe_codec.canonicalize_json(o.finish().encode()) catch { std.json.Bad { .. } => "{}" }
+    let fp = pe_codec.digest(std.bytes.of_str(canon))
+    "${digest}/${fp}"
+}
+
+/// Lifts a fire lamp clear of underlying solid colliders while staying under roofs (`author/bake.rs::above`).
+@deterministic
+pub fn lamp_height_above(doc: Doc, at: [f32; 3], high: f32) -> f32 {
+    let lamp = pe_math.Vec3.from_array(at).add(pe_math.Vec3.new(0.0f32, high, 0.0f32))
+    let lift: f32 = 0.0f32
+    for i in 0u64..doc.colliders.len() {
+        let body = doc.colliders[i].body
+        let (ax, bx) = body.along(pe_math.Vec3.unit_x())
+        let (az, bz) = body.along(pe_math.Vec3.unit_z())
+        let (_ay, top) = body.along(pe_math.Vec3.unit_y())
+        if top <= lamp.y && lamp.x >= ax && lamp.x <= bx && lamp.z >= az && lamp.z <= bz {
+            let side = pe_math.f32_min((bx - ax) * 0.5f32, (bz - az) * 0.5f32)
+            lift = pe_math.f32_max(lift, top + side - lamp.y)
+        }
+    }
+    high + pe_math.f32_min(lift, high)
+}
+
+/// Simplifies a per-frame luminance curve into linear keyframes within 2% of peak (`author/bake.rs::keys`).
+@deterministic
+pub fn simplify_light_keys(course: [FilmLightKey], peak: f64, seconds: f32) -> Vec<FilmLightKey> {
+    let ends: u64 = 0u64
+    for i in 0u64..course.len() {
+        if course[i].lumens > peak * 0.005 { ends = i + 1u64 }
+    }
+    let all = Vec.with_capacity<FilmLightKey>(ends + 1u64)
+    for i in 0u64..ends {
+        all.push(FilmLightKey { at: course[i].at, lumens: course[i].lumens, color: course[i].color.clone() })
+    }
+    if ends < course.len() {
+        all.push(FilmLightKey { at: course[ends].at, lumens: 0.0, color: course[ends].color.clone() })
+    } else {
+        all.push(FilmLightKey { at: seconds, lumens: 0.0, color: "#000000" })
+    }
+    let out = Vec.new<FilmLightKey>()
+    out.push(FilmLightKey { at: all[0u64].at, lumens: all[0u64].lumens, color: all[0u64].color.clone() })
+    let from: u64 = 0u64
+    let to: u64 = 2u64
+    while to < all.len() {
+        let a = all[from]
+        let b = all[to]
+        let misses = false
+        let j = from + 1u64
+        while j < to {
+            let frac = (all[j].at - a.at) / pe_math.f32_max(b.at - a.at, 1.0e-6f32)
+            let interp = a.lumens + (b.lumens - a.lumens) * frac.to_f64()
+            if std.f64.abs(interp - all[j].lumens) > peak * 0.02 {
+                misses = true
+                break
+            }
+            j += 1u64
+        }
+        if misses {
+            from = to - 1u64
+            out.push(FilmLightKey { at: all[from].at, lumens: all[from].lumens, color: all[from].color.clone() })
+        }
+        to += 1u64
+    }
+    let last = all.len() - 1u64
+    out.push(FilmLightKey { at: all[last].at, lumens: all[last].lumens, color: all[last].color.clone() })
+    out
+}
+
+pub struct BakedFilm {
+    pub edge: u32
+    pub fire: Fire
+    pub sheet: FilmSheet
+    pub motion_rgba: Option<Vec<u8>>
+    pub material_packet: Vec<u8>
+    pub graphics_bytes: u64
+    pub motion_reach: Option<f32>
+    pub errors: [f32; 2]
+    pub lamp_up: f32
+    pub light_keys: Vec<FilmLightKey>
+    pub emitter_json: std.json.Value
+    pub report_json: std.json.Value
+}
+
+/// Bakes rendered planes into a complete particle sheet + `art` BC7/RGBA8 material packet + Emitter JSON.
+pub fn bake_film_from_planes(
+    doc: Doc,
+    film: Film,
+    planes: [Plane],
+    asset_id: str,
+    azimuth: f32,
+    elevation: f32,
+    format: art.BlockFormat,
+) -> BakedFilm fails { Fault } {
+    for i in 0u64..planes.len() {
+        if !planes[i].sound() {
+            fail Fault.new("bad_plane", "A drawn picture holds a non-finite number.")
+        }
+    }
+    let fire = Fire.fit_glow(planes, doc.look.glow)
+    let count = planes.len()
+    let sizes = Vec.with_capacity<[f32; 2]>(count)
+    let shares = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        sizes.push(film.lens.size(i, count))
+        shares.push(film.lens.share(i, count))
+    }
+    let (lights, shine_high) = film_shine(planes, film.lens.foot, sizes.view_of())
+    let lamp_up = lamp_height_above(doc, film.lens.at, shine_high)
+
+    let sheet = FilmSheet.new(planes, film.columns, fire)
+    let errors: [f32; 2] = if count > 2u64 {
+        blend_errors(sheet, [film.columns, film.rows], fire, doc.look.smoke, film.lens.foot, planes, film.frames.view_of(), film.looped, shares.view_of())
+    } else {
+        [0.0f32, 0.0f32]
+    }
+
+    let motion_reach: Option<f32> = .None
+    let motion_rgba: Option<Vec<u8>> = .None
+    if errors[0u64] > MOTION_SHOWS && errors[1u64] < 0.8f32 * errors[0u64] {
+        let pairs = Vec.with_capacity<[u64; 2]>(count)
+        for i in 0u64..count {
+            let next: u64 = if i + 1u64 < count { i + 1u64 } else if film.looped { 0u64 } else { i }
+            pairs.push([i, next])
+        }
+        let fields = motion_between(planes, pairs.view_of(), film.lens.foot, shares.view_of())
+        let far = motion_farthest(fields.view_of())
+        let mt = motion_texels(fields.view_of(), film.columns, [sheet.edge / film.columns, sheet.edge / film.rows], sheet.edge, far)
+        motion_reach = .Some(far)
+        motion_rgba = .Some(move mt)
+    }
+
+    let mcopy: Option<Vec<u8>> = match motion_rgba {
+        .Some(mv) => {
+            let cp = Vec.with_capacity<u8>(mv.len())
+            for i in 0u64..mv.len() { cp.push(mv[i]) }
+            .Some(move cp)
+        }
+        .None => .None
+    }
+    let (packet, gfx_bytes) = encode_film_material_packet(sheet, mcopy, 0u32, format)
+
+    // Build light keyframes if fire emits light
+    let course = Vec.with_capacity<FilmLightKey>(lights.len())
+    let peak: f64 = 0.0
+    for i in 0u64..lights.len() {
+        let l = lights[i]
+        let most = pe_math.f32_max(pe_math.f32_max(l[0u64], l[1u64]), l[2u64])
+        let lumens = most.to_f64() / 0.0159
+        if lumens > peak { peak = lumens }
+        let d = pe_math.f32_max(most, 1.0e-9f32)
+        let col = rgb_hex(film_color([l[0u64] / d, l[1u64] / d, l[2u64] / d]))
+        course.push(FilmLightKey { at: film.time(i), lumens, color: move col })
+    }
+    let light_keys = if peak > 0.0 && !film.looped {
+        simplify_light_keys(course.view_of(), peak, film.seconds)
+    } else {
+        Vec.new<FilmLightKey>()
+    }
+
+    // Emitter JSON matching `author/bake.rs::emitter`
+    let lens = film.lens
+    let sh = std.json.object()
+    sh.push("surface", .Str { value: asset_id.clone() })
+    sh.push("columns", std.json.Value.from_u64(film.columns.to_u64()))
+    sh.push("rows", std.json.Value.from_u64(film.rows.to_u64()))
+    sh.push("gas", .Bool { value: true })
+    sh.push("seconds", std.json.Value.from_f64(round_sig3(film.seconds.to_f64())))
+    sh.push("foot", std.json.Value.from_f64(round_sig3(lens.foot.to_f64())))
+    sh.push("soft", std.json.Value.from_f64(round_sig3(pe_math.f32_clamp(lens.radius * 0.1f32, 0.01f32, 100.0f32).to_f64())))
+    if motion_reach is .Some(mr) { sh.push("motion", std.json.Value.from_f64(round_sig3(mr.to_f64()))) }
+    if fire.strength > 0.0f32 {
+        sh.push("fire", std.json.Value.from_f64(round_sig3(fire.strength.to_f64())))
+        sh.push("fireColor", .Str { value: rgb_hex(fire.color) })
+        sh.push("fireMap", .Bool { value: true })
+    } else {
+        sh.push("fire", std.json.Value.from_u64(0u64))
+    }
+    let life: f32 = if film.looped {
+        sh.push("loop", .Bool { value: true })
+        sh.push("randomStart", .Bool { value: true })
+        pe_math.f32_max(std.f32.floor(BAKE_LONG_SECONDS / film.seconds), 1.0f32) * film.seconds
+    } else {
+        let denom = if count > 1u64 { (count - 1u64).to_f32() } else { 1.0f32 }
+        pe_math.f32_min(film.seconds, film.time(count - 1u64) * count.to_f32() / denom) * 1.15f32
+    }
+    let sim_o = std.json.object()
+    sim_o.push("space", .Str { value: "world" })
+    sim_o.push("capacity", std.json.Value.from_u64(2u64))
+    sim_o.push("burst", std.json.Value.from_u64(1u64))
+    sim_o.push("lifetime", std.json.Value.from_f64(round_sig3(life.to_f64())))
+    sim_o.push("aspect", std.json.Value.from_f64(round_sig3(lens.aspect.to_f64())))
+    sim_o.push("sheet", sh.finish())
+    let em = std.json.object()
+    em.push("kind", .Str { value: "smoke" })
+    em.push("color", .Str { value: rgb_hex(film_color(doc.look.smoke)) })
+    em.push("simulation", sim_o.finish())
+    let emitter_json = em.finish()
+
+    let tall = 2.0f32 * lens.radius * lens.aspect
+    let pix_h = (sheet.edge / film.rows).to_f32()
+    let sharp_from = (tall / pix_h).to_f64() * 1080.0 / (2.0 * std.f64.tan(30.0 * pe_math.PI_F64 / 180.0))
+
+    let rep = std.json.object()
+    rep.push("asset", .Str { value: asset_id.clone() })
+    rep.push("edge", std.json.Value.from_u64(sheet.edge.to_u64()))
+    rep.push("columns", std.json.Value.from_u64(film.columns.to_u64()))
+    rep.push("rows", std.json.Value.from_u64(film.rows.to_u64()))
+    rep.push("bytes", std.json.Value.from_u64(packet.len()))
+    rep.push("graphicsBytes", std.json.Value.from_u64(gfx_bytes))
+    rep.push("sharpFrom", std.json.Value.from_f64(round_sig3(sharp_from)))
+    rep.push("azimuth", std.json.Value.from_f64(azimuth.to_f64()))
+    rep.push("elevation", std.json.Value.from_f64(elevation.to_f64()))
+    rep.push("emitter", emitter_json)
+
+    BakedFilm {
+        edge: sheet.edge
+        fire
+        sheet: move sheet
+        motion_rgba: move motion_rgba
+        material_packet: move packet
+        graphics_bytes: gfx_bytes
+        motion_reach
+        errors
+        lamp_up
+        light_keys: move light_keys
+        emitter_json: move emitter_json
+        report_json: rep.finish()
+    }
+}
+
+pub struct ExportedFile {
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+/// Exports a baked film into deterministic pure-Blood PNG + JSON files under `dist/`.
+pub fn export_film_files(baked: BakedFilm, path: str, sun_right: bool) -> Vec<ExportedFile> fails { Fault } {
+    if !path.starts_with("dist/") || !path.ends_with(".png") {
+        fail Fault.new("bad_path", "`path` names a picture beneath dist.").with_fix("path: \"dist/film.png\"")
+    }
+    let stem = path[0u64..(path.len() - 4u64)].clone()
+    let edge = baked.edge
+    let n = edge.to_u64() * edge.to_u64()
+    let rgba = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0u64..(n * 4u64) { rgba.push(baked.sheet.rgba[i]) }
+    let split = baked.fire.strength > 0.0f32
+    let flames = Vec.new<[f32; 3]>()
+    if split {
+        for i in 0u64..n {
+            flames.push(baked.fire.shown(baked.sheet.heat[i], baked.sheet.bright[i]))
+        }
+        let green = baked.fire.heats(flames.view_of())
+        for i in 0u64..n { rgba[4u64 * i + 1u64] = green[i] }
+    } else {
+        for i in 0u64..n { rgba[4u64 * i + 1u64] = baked.sheet.heat[i] }
+    }
+
+    let files = Vec.new<ExportedFile>()
+    files.push(ExportedFile {
+        path: path.clone()
+        bytes: encode_png_rgba(StudioImage.from_rgba(edge, edge, move rgba))
+    })
+
+    let meta = std.json.object()
+    meta.push("sunSide", .Str { value: if sun_right { "right" } else { "left" } })
+    meta.push("edge", std.json.Value.from_u64(edge.to_u64()))
+    meta.push("emitter", baked.emitter_json)
+
+    if baked.motion_rgba is .Some(mrgba) && baked.motion_reach is .Some(reach) {
+        let mcp = Vec.with_capacity<u8>(mrgba.len())
+        for i in 0u64..mrgba.len() { mcp.push(mrgba[i]) }
+        files.push(ExportedFile {
+            path: "${stem}-motion.png"
+            bytes: encode_png_rgba(StudioImage.from_rgba(edge, edge, move mcp))
+        })
+        meta.push("motionReach", std.json.Value.from_f64(round_sig3(reach.to_f64())))
+    }
+    if split {
+        let most: f32 = 1.0e-6f32
+        for i in 0u64..flames.len() {
+            most = pe_math.f32_max(most, pe_math.f32_max(pe_math.f32_max(flames[i][0u64], flames[i][1u64]), flames[i][2u64]))
+        }
+        let fire_rgba = Vec.with_capacity<u8>(n * 4u64)
+        for i in 0u64..flames.len() {
+            let c = film_color([flames[i][0u64] / most, flames[i][1u64] / most, flames[i][2u64] / most])
+            fire_rgba.push(c[0u64]); fire_rgba.push(c[1u64]); fire_rgba.push(c[2u64]); fire_rgba.push(255u8)
+        }
+        files.push(ExportedFile {
+            path: "${stem}-fire.png"
+            bytes: encode_png_rgba(StudioImage.from_rgba(edge, edge, move fire_rgba))
+        })
+        meta.push("fireFull", std.json.Value.from_f64(round_sig3(most.to_f64())))
+    }
+    let meta_str = match try pe_codec.canonicalize_json(meta.finish().encode()) {
+        .Ok(s) => s
+        .Err(_) => fail Fault.new("bad_json", "Failed to canonicalize film metadata JSON.")
+    }
+    let meta_bytes = Vec.with_capacity<u8>(meta_str.len())
+    let mb: [u8] = meta_str
+    for i in 0u64..mb.len() { meta_bytes.push(mb[i]) }
+    files.push(ExportedFile { path: "${stem}.json", bytes: move meta_bytes })
+    files
+}

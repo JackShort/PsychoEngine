@@ -1,0 +1,491 @@
+/// The step of the debris on the processor, which the shader repeats.
+namespace pe_destruction
+
+@deterministic
+priv fn debris_resolve_contact_cpu(
+    mut st: DebrisChunkWork,
+    n: [f32; 3],
+    penetration: f32,
+    arm: [f32; 3],
+    surf_rest: f32,
+    surf_fric: f32,
+) {
+    if penetration <= 0.0f32 { return }
+    st.pos = debris_v3_add(st.pos, debris_v3_scale(n, penetration))
+    st.had_contact = true
+    if n[1u64] > 0.5f32 { st.grounded = true }
+
+    let vc = debris_v3_add(st.vel, debris_v3_cross(st.ang_vel, arm))
+    let vn = debris_v3_dot(vc, n)
+    if vn < 0.0f32 {
+        let e_raw = 0.5f32 * (st.restitution + surf_rest)
+        let e = if (-vn) < 0.35f32 { 0.0f32 } else { e_raw }
+        let rn = debris_v3_cross(arm, n)
+        let rn_loc = debris_quat_rotate_inv_arr(st.quat, rn)
+        let ang_n = debris_v3_dot(debris_v3_mul(rn_loc, st.inv_inertia), rn_loc)
+        let k_n = st.inv_mass + ang_n
+        let jn = (-(1.0f32 + e) * vn) / pe_math.f32_max(k_n, 1.0e-6f32)
+
+        st.vel = debris_v3_add(st.vel, debris_v3_scale(n, jn * st.inv_mass))
+        st.ang_vel = debris_v3_add(
+            st.ang_vel,
+            debris_v3_scale(debris_quat_rotate_arr(st.quat, debris_v3_mul(rn_loc, st.inv_inertia)), jn),
+        )
+
+        let vc2 = debris_v3_add(st.vel, debris_v3_cross(st.ang_vel, arm))
+        let vt = debris_v3_sub(vc2, debris_v3_scale(n, debris_v3_dot(vc2, n)))
+        let vt_sq = debris_v3_dot(vt, vt)
+        if vt_sq > 1.0e-10f32 {
+            let vt_len = std.f32.sqrt(vt_sq)
+            let t_dir = debris_v3_scale(vt, 1.0f32 / vt_len)
+            let rt = debris_v3_cross(arm, t_dir)
+            let rt_loc = debris_quat_rotate_inv_arr(st.quat, rt)
+            let k_t = st.inv_mass + debris_v3_dot(debris_v3_mul(rt_loc, st.inv_inertia), rt_loc)
+            let mu = 0.5f32 * (st.friction + surf_fric)
+            let jt = pe_math.f32_min(vt_len / pe_math.f32_max(k_t, 1.0e-6f32), mu * jn)
+            st.vel = debris_v3_sub(st.vel, debris_v3_scale(t_dir, jt * st.inv_mass))
+            st.ang_vel = debris_v3_sub(
+                st.ang_vel,
+                debris_v3_scale(debris_quat_rotate_arr(st.quat, debris_v3_mul(rt_loc, st.inv_inertia)), jt),
+            )
+        }
+        // Surface rolling resistance matching `debris_sim_32k.wgsl`.
+        let mu_roll = 0.5f32 * (st.friction + surf_fric)
+        let roll_damp = pe_math.f32_clamp(1.0f32 - (0.12f32 * mu_roll), 0.75f32, 1.0f32)
+        st.ang_vel = debris_v3_scale(st.ang_vel, roll_damp)
+    }
+}
+
+@deterministic
+priv fn debris_collider_wakes_cpu(pos: [f32; 3], bound_r: f32, c: GpuDebrisCollider) -> bool {
+    let kf = c.kind_flags.to_array()
+    if (kf[1u64] & GPU_COLLIDER_ENABLED) == 0u32 || (kf[1u64] & GPU_COLLIDER_WAKER) == 0u32 {
+        return false
+    }
+    let kind = kf[0u64]
+    let cf = c.center_fric.to_array()
+    let er = c.extents_rest.to_array()
+    let center = [cf[0u64], cf[1u64], cf[2u64]]
+    let ext = [er[0u64], er[1u64], er[2u64]]
+    if kind == GPU_COLLIDER_OBB {
+        let reach = bound_r + debris_v3_len(ext) + 0.05f32
+        let d = debris_v3_sub(pos, center)
+        return debris_v3_dot(d, d) <= reach * reach
+    }
+    if kind == GPU_COLLIDER_SPHERE {
+        let reach = bound_r + er[0u64] + 0.05f32
+        let d = debris_v3_sub(pos, center)
+        return debris_v3_dot(d, d) <= reach * reach
+    }
+    if kind == GPU_COLLIDER_CAPSULE {
+        let reach = bound_r + er[0u64] + er[1u64] + 0.05f32
+        let d = debris_v3_sub(pos, center)
+        return debris_v3_dot(d, d) <= reach * reach
+    }
+    if kind == GPU_COLLIDER_PLANE {
+        let pn = debris_v3_norm_arr(ext, [0.0f32, 1.0f32, 0.0f32])
+        return debris_v3_dot(debris_v3_sub(pos, center), pn) <= bound_r + 0.05f32
+    }
+    false
+}
+
+@inline
+@deterministic
+priv fn debris_make_instance_cpu(
+    idx: u32, pos: [f32; 3], quat: [f32; 4], half_ext: [f32; 3],
+    material_id: u32, style_id: u32, flags: u32,
+) -> GpuDebrisInstance {
+    let ax = debris_quat_rotate_arr(quat, [half_ext[0u64], 0.0f32, 0.0f32])
+    let ay = debris_quat_rotate_arr(quat, [0.0f32, half_ext[1u64], 0.0f32])
+    let az = debris_quat_rotate_arr(quat, [0.0f32, 0.0f32, half_ext[2u64]])
+    GpuDebrisInstance {
+        row0: std.simd.f32x4.from_array([ax[0u64], ay[0u64], az[0u64], pos[0u64]])
+        row1: std.simd.f32x4.from_array([ax[1u64], ay[1u64], az[1u64], pos[1u64]])
+        row2: std.simd.f32x4.from_array([ax[2u64], ay[2u64], az[2u64], pos[2u64]])
+        info: std.simd.u32x4.from_array([idx, material_id, style_id, flags])
+    }
+}
+
+priv const STEP_BIT_ALIVE: u8     = 1u8
+priv const STEP_BIT_SLEEPING: u8  = 2u8
+priv const STEP_BIT_COLLIDING: u8 = 4u8
+priv const STEP_BIT_VISIBLE: u8   = 8u8
+
+@deterministic
+priv fn step_single_chunk_cpu(
+    params: GpuDebrisParams,
+    c_in: GpuDebrisChunk,
+    colliders: [GpuDebrisCollider],
+    heightfield: [f32],
+) -> (GpuDebrisChunk, u8) {
+    let counts = params.counts.to_array()
+    let step_cfg = params.step_cfg.to_array()
+    let sleep_cfg = params.sleep_cfg.to_array()
+    let floor_plane = params.floor_plane.to_array()
+    let hf_bounds = params.hf_bounds.to_array()
+    let cull_cam = params.cull_camera.to_array()
+
+    let c = c_in
+    let pl = c.pos_life.to_array()
+    let st_u = c.state.to_array()
+    let flags = st_u[2u64]
+    if (flags & GPU_DEBRIS_FLAG_ALIVE) == 0u32 || pl[3u64] <= 0.0f32 {
+        return (c, 0u8)
+    }
+
+    let dt = step_cfg[0u64]
+    let next_life = pl[3u64] - dt
+    if next_life <= 0.0f32 {
+        c.pos_life = std.simd.f32x4.from_array([pl[0u64], pl[1u64], pl[2u64], 0.0f32])
+        c.state = std.simd.u32x4.from_array([st_u[0u64], st_u[1u64], 0u32, st_u[3u64]])
+        return (c, 0u8)
+    }
+
+    let he_r = c.half_ext_rest.to_array()
+    let half_ext = [he_r[0u64], he_r[1u64], he_r[2u64]]
+    let bound_r = debris_v3_len(half_ext)
+    let n_col_u32 = if counts[1u64] < GPU_DEBRIS_MAX_COLLIDERS { counts[1u64] } else { GPU_DEBRIS_MAX_COLLIDERS }
+    let n_col = if n_col_u32.to_u64() < colliders.len() { n_col_u32.to_u64() } else { colliders.len() }
+
+    let pos0 = [pl[0u64], pl[1u64], pl[2u64]]
+    let quat0 = c.quat.to_array()
+    let floor_n = debris_v3_norm_arr([floor_plane[0u64], floor_plane[1u64], floor_plane[2u64]], [0.0f32, 1.0f32, 0.0f32])
+
+    // Deterministic sleep fast-path with dynamic-collider & floor-drop wake checks.
+    if (flags & GPU_DEBRIS_FLAG_SLEEPING) != 0u32 {
+        let should_wake = false
+        let floor_sup = debris_obb_support_cpu(quat0, half_ext, floor_n)
+        let floor_gap = (debris_v3_dot(pos0, floor_n) - floor_plane[3u64]) - floor_sup.proj
+        let hf_chk = debris_sample_heightfield_cpu(counts, hf_bounds, heightfield, pos0[0u64], pos0[2u64])
+        let min_ground_gap = floor_gap
+        if hf_chk.valid {
+            let hf_sup = debris_obb_support_cpu(quat0, half_ext, hf_chk.normal)
+            let hf_gap = ((pos0[1u64] - hf_chk.height) * hf_chk.normal[1u64]) - hf_sup.proj
+            min_ground_gap = pe_math.f32_min(min_ground_gap, hf_gap)
+        }
+        if min_ground_gap > 0.06f32 {
+            let supported = false
+            for ci in 0u64..n_col {
+                let col = colliders[ci]
+                let kf = col.kind_flags.to_array()
+                if (kf[1u64] & GPU_COLLIDER_ENABLED) == 0u32 { continue }
+                let er = col.extents_rest.to_array()
+                let cf = col.center_fric.to_array()
+                let reach = bound_r + debris_v3_len([er[0u64], er[1u64], er[2u64]]) + 0.08f32
+                let dd = debris_v3_sub(pos0, [cf[0u64], cf[1u64], cf[2u64]])
+                if kf[0u64] == GPU_COLLIDER_PLANE || debris_v3_dot(dd, dd) <= reach * reach {
+                    supported = true
+                    break
+                }
+            }
+            if !supported { should_wake = true }
+        }
+        if !should_wake {
+            for ci in 0u64..n_col {
+                if debris_collider_wakes_cpu(pos0, bound_r, colliders[ci]) {
+                    should_wake = true
+                    break
+                }
+            }
+        }
+        if !should_wake {
+            let next_flags = flags & (0xffff_ffffu32 ^ GPU_DEBRIS_FLAG_HAD_CONTACT)
+            c.pos_life = std.simd.f32x4.from_array([pos0[0u64], pos0[1u64], pos0[2u64], next_life])
+            c.state = std.simd.u32x4.from_array([st_u[0u64], st_u[1u64], next_flags, st_u[3u64]])
+            let vis = if cull_cam[3u64] > 0.0f32 {
+                let dd = debris_v3_sub(pos0, [cull_cam[0u64], cull_cam[1u64], cull_cam[2u64]])
+                debris_v3_dot(dd, dd) <= cull_cam[3u64]
+            } else { true }
+            let bits = STEP_BIT_ALIVE | STEP_BIT_SLEEPING | (if vis { STEP_BIT_VISIBLE } else { 0u8 })
+            return (c, bits)
+        }
+        flags = flags & (0xffff_ffffu32 ^ GPU_DEBRIS_FLAG_SLEEPING)
+        st_u[1u64] = 0u32
+    }
+
+    // Semi-implicit Euler rigid integration.
+    let vm = c.vel_invmass.to_array()
+    let af = c.ang_vel_fric.to_array()
+    let inv_mass = vm[3u64]
+    let hx2 = half_ext[0u64] * half_ext[0u64]
+    let hy2 = half_ext[1u64] * half_ext[1u64]
+    let hz2 = half_ext[2u64] * half_ext[2u64]
+    let inv_inertia = [
+        (3.0f32 * inv_mass) / pe_math.f32_max(hy2 + hz2, 1.0e-4f32),
+        (3.0f32 * inv_mass) / pe_math.f32_max(hx2 + hz2, 1.0e-4f32),
+        (3.0f32 * inv_mass) / pe_math.f32_max(hx2 + hy2, 1.0e-4f32),
+    ]
+
+    let vel = [vm[0u64], vm[1u64] + step_cfg[1u64] * dt, vm[2u64]]
+    vel = debris_v3_scale(vel, step_cfg[2u64])
+    let ang_vel = debris_v3_scale([af[0u64], af[1u64], af[2u64]], step_cfg[3u64])
+    let pos = debris_v3_add(pos0, debris_v3_scale(vel, dt))
+    let dq = debris_quat_mul_arr([ang_vel[0u64], ang_vel[1u64], ang_vel[2u64], 0.0f32], quat0)
+    let half_dt = 0.5f32 * dt
+    let quat = debris_quat_norm_arr([
+        quat0[0u64] + dq[0u64] * half_dt,
+        quat0[1u64] + dq[1u64] * half_dt,
+        quat0[2u64] + dq[2u64] * half_dt,
+        quat0[3u64] + dq[3u64] * half_dt,
+    ])
+
+    let st = DebrisChunkWork {
+        pos, vel, quat, ang_vel, half_ext, inv_mass, inv_inertia,
+        restitution: he_r[3u64], friction: af[3u64], had_contact: false, grounded: false,
+    }
+
+    // 1. Analytical global floor / ramp plane collision.
+    let floor_sup = debris_obb_support_cpu(st.quat, st.half_ext, floor_n)
+    let floor_dist = debris_v3_dot(st.pos, floor_n) - floor_plane[3u64]
+    let floor_pen = floor_sup.proj - floor_dist
+    if floor_pen > 0.0f32 {
+        debris_resolve_contact_cpu(mut st, floor_n, floor_pen, floor_sup.arm, 0.25f32, sleep_cfg[3u64])
+    }
+
+    // 2. World heightfield bilinear terrain collision.
+    let hf = debris_sample_heightfield_cpu(counts, hf_bounds, heightfield, st.pos[0u64], st.pos[2u64])
+    if hf.valid {
+        let hf_sup = debris_obb_support_cpu(st.quat, st.half_ext, hf.normal)
+        let hf_dist = (st.pos[1u64] - hf.height) * hf.normal[1u64]
+        let hf_pen = hf_sup.proj - hf_dist
+        if hf_pen > 0.0f32 {
+            debris_resolve_contact_cpu(mut st, hf.normal, hf_pen, hf_sup.arm, 0.25f32, sleep_cfg[3u64])
+        }
+    }
+
+    // 3. Analytical scene obstacle colliders (up to 256: OBB, Sphere, Capsule, Plane).
+    for ci in 0u64..n_col {
+        let col = colliders[ci]
+        let kf = col.kind_flags.to_array()
+        if (kf[1u64] & GPU_COLLIDER_ENABLED) == 0u32 { continue }
+        let kind = kf[0u64]
+        let cf = col.center_fric.to_array()
+        let cq = col.quat.to_array()
+        let er = col.extents_rest.to_array()
+        let c_center = [cf[0u64], cf[1u64], cf[2u64]]
+        let c_fric = cf[3u64]
+        let c_ext = [er[0u64], er[1u64], er[2u64]]
+        let c_rest = er[3u64]
+
+        if kind == GPU_COLLIDER_OBB {
+            let broad_r = bound_r + debris_v3_len(c_ext)
+            let diff = debris_v3_sub(st.pos, c_center)
+            if debris_v3_dot(diff, diff) > broad_r * broad_r { continue }
+            let local_p = debris_quat_rotate_inv_arr(cq, diff)
+            let clamped = [
+                pe_math.f32_clamp(local_p[0u64], -c_ext[0u64], c_ext[0u64]),
+                pe_math.f32_clamp(local_p[1u64], -c_ext[1u64], c_ext[1u64]),
+                pe_math.f32_clamp(local_p[2u64], -c_ext[2u64], c_ext[2u64]),
+            ]
+            let delta = debris_v3_sub(local_p, clamped)
+            let d_sq = debris_v3_dot(delta, delta)
+            if d_sq > 1.0e-10f32 {
+                let dist = std.f32.sqrt(d_sq)
+                let local_n = debris_v3_scale(delta, 1.0f32 / dist)
+                let world_n = debris_quat_rotate_arr(cq, local_n)
+                let sup = debris_obb_support_cpu(st.quat, st.half_ext, world_n)
+                let pen = sup.proj - dist
+                if pen > 0.0f32 {
+                    debris_resolve_contact_cpu(mut st, world_n, pen, sup.arm, c_rest, c_fric)
+                }
+            } else {
+                let px_d = c_ext[0u64] - std.f32.abs(local_p[0u64])
+                let py_d = c_ext[1u64] - std.f32.abs(local_p[1u64])
+                let pz_d = c_ext[2u64] - std.f32.abs(local_p[2u64])
+                let local_n = [0.0f32, 1.0f32, 0.0f32]
+                let face_d = py_d
+                if px_d <= py_d && px_d <= pz_d {
+                    face_d = px_d
+                    local_n = [if local_p[0u64] >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32]
+                } else if py_d <= pz_d {
+                    face_d = py_d
+                    local_n = [0.0f32, if local_p[1u64] >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32]
+                } else {
+                    face_d = pz_d
+                    local_n = [0.0f32, 0.0f32, if local_p[2u64] >= 0.0f32 { 1.0f32 } else { -1.0f32 }]
+                }
+                let world_n = debris_quat_rotate_arr(cq, local_n)
+                let sup = debris_obb_support_cpu(st.quat, st.half_ext, world_n)
+                let pen = face_d + sup.proj
+                debris_resolve_contact_cpu(mut st, world_n, pen, sup.arm, c_rest, c_fric)
+            }
+        } else if kind == GPU_COLLIDER_SPHERE {
+            let sr = c_ext[0u64]
+            let diff = debris_v3_sub(st.pos, c_center)
+            let broad_r = bound_r + sr
+            let d_sq = debris_v3_dot(diff, diff)
+            if d_sq > broad_r * broad_r { continue }
+            let dist = std.f32.sqrt(pe_math.f32_max(d_sq, 1.0e-10f32))
+            let world_n = if dist > 1.0e-5f32 { debris_v3_scale(diff, 1.0f32 / dist) } else { [0.0f32, 1.0f32, 0.0f32] }
+            let sup = debris_obb_support_cpu(st.quat, st.half_ext, world_n)
+            let pen = (sr + sup.proj) - dist
+            if pen > 0.0f32 {
+                debris_resolve_contact_cpu(mut st, world_n, pen, sup.arm, c_rest, c_fric)
+            }
+        } else if kind == GPU_COLLIDER_CAPSULE {
+            let cr = c_ext[0u64]
+            let ch = c_ext[1u64]
+            let diff = debris_v3_sub(st.pos, c_center)
+            let broad_r = (bound_r + cr) + ch
+            if debris_v3_dot(diff, diff) > broad_r * broad_r { continue }
+            let axis = debris_quat_rotate_arr(cq, [0.0f32, 1.0f32, 0.0f32])
+            let proj_t = pe_math.f32_clamp(debris_v3_dot(diff, axis), -ch, ch)
+            let seg_pt = debris_v3_add(c_center, debris_v3_scale(axis, proj_t))
+            let delta = debris_v3_sub(st.pos, seg_pt)
+            let d_sq = debris_v3_dot(delta, delta)
+            let seg_r = bound_r + cr
+            if d_sq > seg_r * seg_r { continue }
+            let dist = std.f32.sqrt(pe_math.f32_max(d_sq, 1.0e-10f32))
+            let world_n = if dist > 1.0e-5f32 { debris_v3_scale(delta, 1.0f32 / dist) } else { [0.0f32, 1.0f32, 0.0f32] }
+            let sup = debris_obb_support_cpu(st.quat, st.half_ext, world_n)
+            let pen = (cr + sup.proj) - dist
+            if pen > 0.0f32 {
+                debris_resolve_contact_cpu(mut st, world_n, pen, sup.arm, c_rest, c_fric)
+            }
+        } else if kind == GPU_COLLIDER_PLANE {
+            let world_n = debris_v3_norm_arr(c_ext, [0.0f32, 1.0f32, 0.0f32])
+            let sup = debris_obb_support_cpu(st.quat, st.half_ext, world_n)
+            let dist = debris_v3_dot(debris_v3_sub(st.pos, c_center), world_n)
+            let pen = sup.proj - dist
+            if pen > 0.0f32 {
+                debris_resolve_contact_cpu(mut st, world_n, pen, sup.arm, c_rest, c_fric)
+            }
+        }
+    }
+
+    // Deterministic velocity-threshold sleeping.
+    let lin_sq = debris_v3_dot(st.vel, st.vel)
+    let ang_sq = debris_v3_dot(st.ang_vel, st.ang_vel)
+    let sleep_frames = st_u[1u64]
+    let next_flags = GPU_DEBRIS_FLAG_ALIVE
+    let step_bits = STEP_BIT_ALIVE
+    if st.grounded { next_flags = next_flags | GPU_DEBRIS_FLAG_GROUNDED }
+    if st.had_contact {
+        next_flags = next_flags | GPU_DEBRIS_FLAG_HAD_CONTACT
+        step_bits = step_bits | STEP_BIT_COLLIDING
+    }
+    if st.grounded && lin_sq <= sleep_cfg[0u64] && ang_sq <= sleep_cfg[1u64] {
+        sleep_frames += 1u32
+        if sleep_frames.to_f32() >= sleep_cfg[2u64] {
+            next_flags = next_flags | GPU_DEBRIS_FLAG_SLEEPING
+            st.vel = [0.0f32, 0.0f32, 0.0f32]
+            st.ang_vel = [0.0f32, 0.0f32, 0.0f32]
+            step_bits = step_bits | STEP_BIT_SLEEPING
+        }
+    } else {
+        sleep_frames = 0u32
+    }
+
+    c.pos_life = std.simd.f32x4.from_array([st.pos[0u64], st.pos[1u64], st.pos[2u64], next_life])
+    c.vel_invmass = std.simd.f32x4.from_array([st.vel[0u64], st.vel[1u64], st.vel[2u64], inv_mass])
+    c.quat = std.simd.f32x4.from_array(st.quat)
+    c.ang_vel_fric = std.simd.f32x4.from_array([st.ang_vel[0u64], st.ang_vel[1u64], st.ang_vel[2u64], st.friction])
+    c.state = std.simd.u32x4.from_array([st_u[0u64], sleep_frames, next_flags, st_u[3u64]])
+
+    let vis = if cull_cam[3u64] > 0.0f32 {
+        let dd = debris_v3_sub(st.pos, [cull_cam[0u64], cull_cam[1u64], cull_cam[2u64]])
+        debris_v3_dot(dd, dd) <= cull_cam[3u64]
+    } else { true }
+    if vis { step_bits = step_bits | STEP_BIT_VISIBLE }
+
+    (c, step_bits)
+}
+
+/// Bit-exact CPU reference oracle for `plugins/destruction/shaders/debris_sim_32k.wgsl`.
+/// Uses `SimPool.par_chunks_mut` when `n >= 256` and `threads > 1`, maintaining 100%
+/// `1T == 2T == 4T == 8T` bit-exactness and ascending chunk-index compacted instance order.
+@deterministic
+pub fn step_gpu_debris_cpu(
+    params: GpuDebrisParams,
+    mut chunks: [GpuDebrisChunk],
+    colliders: [GpuDebrisCollider],
+    heightfield: [f32],
+    mut instances_out: Vec<GpuDebrisInstance>,
+    index_count: u32,
+) -> GpuDebrisIndirectArgs {
+    instances_out.clear()
+    let active_u32 = params.counts.to_array()[0u64]
+    let n_req = active_u32.to_u64()
+    let n = if n_req < chunks.len() { n_req } else { chunks.len() }
+    if n == 0u64 {
+        return GpuDebrisIndirectArgs.template(index_count)
+    }
+
+    let step_bits = Vec.filled<u8>(n, 0u8)
+    let bits_m = step_bits.items.slice_mut(0u64, n)
+    let threads = std.sync.SimPool.configured_threads()
+    if n >= 256u64 && threads > 1u64 {
+        let chunk_sz: u64 = 256u64
+        let n_blocks = 1u64 + (n - 1u64) / chunk_sz
+        let src = Vec.with_capacity<GpuDebrisChunk>(n)
+        for i in 0u64..n { src.push(chunks[i]) }
+        let src_s = src.view_of()
+        let jobs = Vec.with_capacity<GpuDebrisBlockResult>(n_blocks)
+        for _ in 0u64..n_blocks { jobs.push(GpuDebrisBlockResult { chunks: Vec.new<GpuDebrisChunk>(), bits: Vec.new<u8>() }) }
+        let jobs_m = jobs.items.slice_mut(0u64, n_blocks)
+        std.sync.SimPool.par_chunks_mut<GpuDebrisBlockResult>(mut jobs_m, 1u64, |bi: u64, mut slot: [GpuDebrisBlockResult]| {
+            let lo = bi * chunk_sz
+            let hi = if lo + chunk_sz < n { lo + chunk_sz } else { n }
+            let len = hi - lo
+            let local_c = Vec.with_capacity<GpuDebrisChunk>(len)
+            let local_b = Vec.with_capacity<u8>(len)
+            for i in lo..hi {
+                let (nc, nb) = step_single_chunk_cpu(params, src_s[i], colliders, heightfield)
+                local_c.push(nc)
+                local_b.push(nb)
+            }
+            slot[0u64] = GpuDebrisBlockResult { chunks: move local_c, bits: move local_b }
+        })
+        let cursor = 0u64
+        for bi in 0u64..n_blocks {
+            let blk = jobs[bi]
+            for k in 0u64..blk.chunks.len() {
+                chunks[cursor] = blk.chunks[k]
+                bits_m[cursor] = blk.bits[k]
+                cursor += 1u64
+            }
+        }
+    } else {
+        for i in 0u64..n {
+            let (nc, nb) = step_single_chunk_cpu(params, chunks[i], colliders, heightfield)
+            chunks[i] = nc
+            bits_m[i] = nb
+        }
+    }
+
+    let alive_count: u32 = 0u32
+    let sleeping_count: u32 = 0u32
+    let colliding_count: u32 = 0u32
+    for i in 0u64..n {
+        let b = bits_m[i]
+        if (b & STEP_BIT_ALIVE) == 0u8 { continue }
+        alive_count += 1u32
+        if (b & STEP_BIT_SLEEPING) != 0u8 { sleeping_count += 1u32 }
+        if (b & STEP_BIT_COLLIDING) != 0u8 { colliding_count += 1u32 }
+        if (b & STEP_BIT_VISIBLE) != 0u8 {
+            let c = chunks[i]
+            let pl = c.pos_life.to_array()
+            let he = c.half_ext_rest.to_array()
+            let st_u = c.state.to_array()
+            instances_out.push(debris_make_instance_cpu(
+                i.to_u32(),
+                [pl[0u64], pl[1u64], pl[2u64]],
+                c.quat.to_array(),
+                [he[0u64], he[1u64], he[2u64]],
+                st_u[0u64],
+                st_u[3u64],
+                st_u[2u64],
+            ))
+        }
+    }
+
+    GpuDebrisIndirectArgs {
+        draw0: std.simd.u32x4.from_array([index_count, instances_out.len().to_u32(), 0u32, 0u32])
+        draw1_stats: std.simd.u32x4.from_array([0u32, sleeping_count, alive_count, colliding_count])
+    }
+}
+
+priv struct GpuDebrisBlockResult {
+    chunks: Vec<GpuDebrisChunk>
+    bits: Vec<u8>
+}

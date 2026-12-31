@@ -1,0 +1,455 @@
+/// The values of a running recipe and its statements.
+namespace pe_fluid_studio
+
+// ============================================================================
+// 3. Evaluator Runtime Values & `std.fuel`-Metered Execution
+// ============================================================================
+
+priv enum RVal {
+    Undefined
+    Null
+    Bool { val: bool }
+    Num { val: f64 }
+    Str { val: str }
+    Arr { items: Vec<RVal> }
+    Obj { map: pe_codec.SortedMap<RVal> }
+    Shape { opts: pe_codec.SortedMap<RVal> }
+    Rng { idx: u64 }
+    Builtin { name: str }
+    MathNs
+    ConsoleNs
+    Arrow { expr_id: u64 }
+}
+
+fn RVal.clone_val(v: RVal) -> RVal {
+    match v {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Bool { val } => .Bool { val }
+        .Num { val } => .Num { val }
+        .Str { val } => .Str { val: val.clone() }
+        .Arr { items } => {
+            let out = Vec.with_capacity<RVal>(items.len())
+            for i in 0u64..items.len() { out.push(items[i].clone_val()) }
+            .Arr { items: move out }
+        }
+        .Obj { map } => {
+            let out = pe_codec.SortedMap.new<RVal>()
+            for i in 0u64..map.len() {
+                if map.val_at_view(i) is .Some(mv) {
+                    let _ = out.insert((map.key_at(i) ?? "").to_owned(), mv.clone_val())
+                }
+            }
+            .Obj { map: move out }
+        }
+        .Shape { opts } => {
+            let out = pe_codec.SortedMap.new<RVal>()
+            for i in 0u64..opts.len() {
+                if opts.val_at_view(i) is .Some(mv) {
+                    let _ = out.insert((opts.key_at(i) ?? "").to_owned(), mv.clone_val())
+                }
+            }
+            .Shape { opts: move out }
+        }
+        .Rng { idx } => .Rng { idx }
+        .Builtin { name } => .Builtin { name: name.clone() }
+        .MathNs => .MathNs
+        .ConsoleNs => .ConsoleNs
+        .Arrow { expr_id } => .Arrow { expr_id }
+    }
+}
+
+fn RVal.truthy(v: RVal) -> bool {
+    match v {
+        .Undefined | .Null => false
+        .Bool { val } => val
+        .Num { val } => val != 0.0 && !std.f64.is_nan(val)
+        .Str { val } => val.len() > 0u64
+        _ => true
+    }
+}
+
+fn RVal.as_num(v: RVal) -> f64 {
+    match v {
+        .Num { val } => val
+        .Bool { val } => if val { 1.0 } else { 0.0 }
+        .Null => 0.0
+        _ => 0.0 / 0.0
+    }
+}
+
+fn RVal.to_text(v: RVal) -> str {
+    match v {
+        .Undefined => "undefined"
+        .Null => "null"
+        .Bool { val } => if val { "true" } else { "false" }
+        .Num { val } => {
+            if std.f64.is_finite(val) && val == std.f64.floor(val) && std.f64.abs(val) < 1.0e12 {
+                "${val.to_i64()}"
+            } else {
+                "${val}"
+            }
+        }
+        .Str { val } => val.clone()
+        _ => "[object]"
+    }
+}
+
+priv fn rval_to_json(v: RVal, line: u32, name: str) -> std.json.Value fails { Fault } {
+    match v {
+        .Undefined => fail Fault.new("undefined_value", "${name} is undefined. Check the spelling of the name you passed.").at_line(line)
+        .Null => .Null
+        .Bool { val } => .Bool { value: val }
+        .Num { val } => {
+            if !std.f64.is_finite(val) || std.f64.abs(val) >= 1.0e30 {
+                fail Fault.new("not_a_number", "${name} is ${val}, the result of arithmetic on something that is not a number.").at_line(line)
+            }
+            std.json.Value.from_f64(val)
+        }
+        .Str { val } => .Str { value: val.clone() }
+        .Arr { items } => {
+            let buf = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                buf.push(rval_to_json(items[i], line, "${name}[${i}]")?)
+            }
+            .List { items: move buf }
+        }
+        .Obj { map } => {
+            let o = std.json.object()
+            for i in 0u64..map.len() {
+                let k = (map.key_at(i) ?? "").to_owned()
+                if map.val_at_view(i) is .Some(mv) {
+                    o.push(k, rval_to_json(mv, line, "${name}.${k}")?)
+                }
+            }
+            o.finish()
+        }
+        .Shape { opts } => {
+            let o = std.json.object()
+            for i in 0u64..opts.len() {
+                let k = (opts.key_at(i) ?? "").to_owned()
+                if opts.val_at_view(i) is .Some(mv) {
+                    o.push(k, rval_to_json(mv, line, "${name}.${k}")?)
+                }
+            }
+            o.finish()
+        }
+        .Builtin { .. } | .Rng { .. } | .Arrow { .. } => {
+            fail Fault.new("wrong_type", "${name} is a function that was not called.").at_line(line)
+        }
+        _ => fail Fault.new("wrong_type", "${name} cannot be used as a value.").at_line(line)
+    }
+}
+
+priv fn json_to_rval(v: std.json.Value) -> RVal {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { val: value }
+        .Number { .. } => .Num { val: v.as_f64() ?? 0.0 }
+        .Str { value } => .Str { val: value.clone() }
+        .List { items } => {
+            let out = Vec.with_capacity<RVal>(items.len())
+            for i in 0u64..items.len() { out.push(json_to_rval(items[i])) }
+            .Arr { items: move out }
+        }
+        .Object { keys, values } => {
+            let m = pe_codec.SortedMap.new<RVal>()
+            for i in 0u64..keys.len() {
+                let _ = m.insert(keys[i].clone(), json_to_rval(values[i]))
+            }
+            .Obj { map: move m }
+        }
+    }
+}
+
+priv struct SaidCall {
+    fn_name: str
+    line: u32
+    all: std.json.Value
+}
+
+priv enum FlowCtrl {
+    None
+    Return { val: RVal }
+    Break
+    Continue
+}
+
+priv struct Evaluator {
+    exprs: Vec<RExpr>
+    stmts: Vec<RStmt>
+    scopes: Vec<pe_codec.SortedMap<RVal>>
+    rngs: Vec<u32>
+    given: pe_codec.SortedMap<std.json.Value>
+    declared: pe_codec.SortedMap<std.json.Value>
+    asked_params: bool
+    said: Vec<SaidCall>
+    logs: Vec<str>
+    steps: u64
+    max_steps: u64
+    mem: std.fuel.MemoryBudget
+    max_calls: u64
+}
+
+fn Evaluator.reserve(mut ev: Evaluator, bytes: u64, line: u32) fails { Fault } {
+    if ev.mem.try_reserve(bytes).is_err() {
+        fail Fault.new("memory_limit", "The recipe exceeded its deterministic memory budget.").with_fix("Reduce sources or keyframe path length.").at_line(line)
+    }
+}
+
+fn Evaluator.step(mut ev: Evaluator, line: u32) fails { Fault } {
+    std.fuel.charge(1u64)
+    ev.steps += 1u64
+    if ev.steps > ev.max_steps {
+        fail Fault.new("too_slow", "The recipe ran on without an end.").with_fix("Look for a loop that never stops.").at_line(line)
+    }
+}
+
+fn Evaluator.push_scope(mut ev: Evaluator) {
+    ev.scopes.push(pe_codec.SortedMap.new<RVal>())
+}
+
+fn Evaluator.pop_scope(mut ev: Evaluator) {
+    let _ = try ev.scopes.pop()
+}
+
+fn Evaluator.define(mut ev: Evaluator, name: str, move val: RVal) {
+    let top = ev.scopes.len() - 1u64
+    let _ = ev.scopes[top].insert(name.clone(), move val)
+}
+
+fn Evaluator.lookup(ev: Evaluator, name: str) -> Option<RVal> {
+    let i = ev.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ev.scopes[i].get_view(name) is .Some(v) {
+            return .Some(v.clone_val())
+        }
+    }
+    .None
+}
+
+fn Evaluator.assign_var(mut ev: Evaluator, name: str, move val: RVal) {
+    let i = ev.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ev.scopes[i].contains(name) {
+            let _ = ev.scopes[i].insert(name.clone(), move val)
+            return
+        }
+    }
+    let top = ev.scopes.len() - 1u64
+    let _ = ev.scopes[top].insert(name.clone(), move val)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn mulberry32_init(seed: f64) -> u32 {
+    let s = std.f64.floor(seed).to_i64().to_u32()
+    s * 2654435761u32
+}
+
+@overflow(wrap)
+@deterministic
+priv fn mulberry32_next(state: u32) -> (u32, f64) {
+    let s = state + 0x6d2b_79f5u32
+    let t = (s ^ (s >> 15u32)) * (1u32 | s)
+    t = (t + ((t ^ (t >> 7u32)) * (61u32 | t))) ^ t
+    let out = t ^ (t >> 14u32)
+    (s, out.to_f64() / 4294967296.0)
+}
+
+fn Evaluator.eval_stmt(mut ev: Evaluator, sid: u64) -> FlowCtrl fails { Fault } {
+    let line = ev.stmts[sid].line
+    ev.step(line)?
+    match ev.stmts[sid].kind {
+        .Expr { expr } => { let _ = ev.eval_expr(expr)?; .None }
+        .Var { name, init } => {
+            let nm = name.clone()
+            let v: RVal = match init { .Some(ei) => ev.eval_expr(ei)?, .None => RVal.Undefined }
+            ev.define(nm, move v)
+            .None
+        }
+        .VarDestruct { names, init } => {
+            let ns = Vec.with_capacity<str>(names.len())
+            for i in 0u64..names.len() { ns.push(names[i].clone()) }
+            let val = ev.eval_expr(init)?
+            match val {
+                .Arr { items } => {
+                    for i in 0u64..ns.len() {
+                        let v: RVal = if i < items.len() { items[i].clone_val() } else { RVal.Undefined }
+                        ev.define(ns[i], move v)
+                    }
+                }
+                _ => fail Fault.new("recipe_failed", "Cannot destructure non-array value").at_line(line)
+            }
+            .None
+        }
+        .Block { stmts, scoped } => {
+            let list = Vec.with_capacity<u64>(stmts.len())
+            for i in 0u64..stmts.len() { list.push(stmts[i]) }
+            if scoped { ev.push_scope() }
+            let ctrl: FlowCtrl = .None
+            for i in 0u64..list.len() {
+                ctrl = ev.eval_stmt(list[i])?
+                if !(ctrl is .None) { break }
+            }
+            if scoped { ev.pop_scope() }
+            ctrl
+        }
+        .If { cond, then_s, else_s } => {
+            let c = ev.eval_expr(cond)?
+            if c.truthy() {
+                ev.eval_stmt(then_s)?
+            } else if else_s is .Some(es) {
+                ev.eval_stmt(es)?
+            } else {
+                .None
+            }
+        }
+        .While { cond, body } => {
+            loop {
+                ev.step(line)?
+                if !ev.eval_expr(cond)?.truthy() { break }
+                match ev.eval_stmt(body)? {
+                    .Break => break
+                    .Continue => {}
+                    .Return { val } => return .Return { val: move val }
+                    .None => {}
+                }
+            }
+            .None
+        }
+        .For { init, cond, step, body } => {
+            ev.push_scope()
+            if init is .Some(si) { let _ = ev.eval_stmt(si)? }
+            loop {
+                ev.step(line)?
+                if cond is .Some(ce) {
+                    if !ev.eval_expr(ce)?.truthy() { break }
+                }
+                match ev.eval_stmt(body)? {
+                    .Break => break
+                    .Continue => {}
+                    .Return { val } => { ev.pop_scope(); return .Return { val: move val } }
+                    .None => {}
+                }
+                if step is .Some(se) { let _ = ev.eval_expr(se)? }
+            }
+            ev.pop_scope()
+            .None
+        }
+        .ForOf { name, iter, body } => {
+            let nm = name.clone()
+            let arr = ev.eval_expr(iter)?
+            match arr {
+                .Arr { items } => {
+                    for i in 0u64..items.len() {
+                        ev.step(line)?
+                        ev.push_scope()
+                        ev.define(nm, items[i].clone_val())
+                        let c = ev.eval_stmt(body)?
+                        ev.pop_scope()
+                        match c {
+                            .Break => break
+                            .Continue => {}
+                            .Return { val } => return .Return { val: move val }
+                            .None => {}
+                        }
+                    }
+                }
+                _ => fail Fault.new("recipe_failed", "for..of requires an array").at_line(line)
+            }
+            .None
+        }
+        .Return { val } => {
+            let rv: RVal = match val { .Some(ei) => ev.eval_expr(ei)?, .None => RVal.Undefined }
+            .Return { val: move rv }
+        }
+        .Break => .Break
+        .Continue => .Continue
+    }
+}
+
+fn Evaluator.eval_template(mut ev: Evaluator, raw: str, line: u32) -> RVal fails { Fault } {
+    let b: [u8] = raw
+    let n = b.len()
+    let i: u64 = 0u64
+    let out = ""
+    while i < n {
+        if b[i] == 36u8 && i + 1u64 < n && b[i + 1u64] == 123u8 {
+            i += 2u64
+            let start = i
+            let depth: u32 = 1u32
+            while i < n && depth > 0u32 {
+                if b[i] == 123u8 { depth += 1u32 }
+                else if b[i] == 125u8 { depth -= 1u32 }
+                if depth > 0u32 { i += 1u64 }
+            }
+            let sub_src = std.text.from_utf8_lossy(b[start..i])
+            if i < n { i += 1u64 }
+            let sub_toks = lex_source(sub_src)?
+            let sp = Parser { toks: move sub_toks, pos: 0u64, exprs: Vec.new<RExpr>(), stmts: Vec.new<RStmt>() }
+            let sub_e = sp.parse_expr()?
+            // Append sub-expressions into evaluator arena temporarily
+            let base = ev.exprs.len()
+            for k in 0u64..sp.exprs.len() {
+                ev.exprs.push(RExpr { kind: shift_expr_ids(sp.exprs[k].kind, base), line })
+            }
+            let v = ev.eval_expr(base + sub_e)?
+            out.push(v.to_text())
+        } else if b[i] == 92u8 && i + 1u64 < n {
+            i += 1u64
+            if b[i] == 110u8 { out.push("\n") }
+            else if b[i] == 116u8 { out.push("\t") }
+            else { out.push(std.text.from_utf8_lossy(b[i..(i + 1u64)])) }
+            i += 1u64
+        } else {
+            let start = i
+            while i < n && b[i] != 92u8 && !(b[i] == 36u8 && i + 1u64 < n && b[i + 1u64] == 123u8) { i += 1u64 }
+            out.push(std.text.from_utf8_lossy(b[start..i]))
+        }
+    }
+    .Str { val: out }
+}
+
+priv fn shift_expr_ids(k: RExprKind, off: u64) -> RExprKind {
+    match k {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Bool { val } => .Bool { val }
+        .Num { val } => .Num { val }
+        .Str { val } => .Str { val: val.clone() }
+        .Tpl { raw } => .Tpl { raw: raw.clone() }
+        .Ident { name } => .Ident { name: name.clone() }
+        .Arr { items } => {
+            let out = Vec.with_capacity<RArrItem>(items.len())
+            for i in 0u64..items.len() { out.push(RArrItem { spread: items[i].spread, expr: items[i].expr + off }) }
+            .Arr { items: move out }
+        }
+        .Obj { props } => {
+            let out = Vec.with_capacity<RObjProp>(props.len())
+            for i in 0u64..props.len() { out.push(RObjProp { spread: props[i].spread, key: props[i].key.clone(), val: props[i].val + off }) }
+            .Obj { props: move out }
+        }
+        .Unary { op, arg } => .Unary { op, arg: arg + off }
+        .Binary { op, left, right } => .Binary { op, left: left + off, right: right + off }
+        .Ternary { cond, then_e, else_e } => .Ternary { cond: cond + off, then_e: then_e + off, else_e: else_e + off }
+        .Member { obj, prop } => .Member { obj: obj + off, prop: prop.clone() }
+        .Index { obj, idx } => .Index { obj: obj + off, idx: idx + off }
+        .Call { callee, args } => {
+            let out = Vec.with_capacity<u64>(args.len())
+            for i in 0u64..args.len() { out.push(args[i] + off) }
+            .Call { callee: callee + off, args: move out }
+        }
+        .Assign { op, target, val } => .Assign { op, target: target + off, val: val + off }
+        .Update { op, prefix, target } => .Update { op, prefix, target: target + off }
+        .Arrow { params, body_expr, body_stmts } => {
+            let ps = Vec.with_capacity<str>(params.len())
+            for i in 0u64..params.len() { ps.push(params[i].clone()) }
+            let bs = Vec.with_capacity<u64>(body_stmts.len())
+            for i in 0u64..body_stmts.len() { bs.push(body_stmts[i]) }
+            .Arrow { params: move ps, body_expr: match body_expr { .Some(e) => .Some(e + off), .None => .None }, body_stmts: move bs }
+        }
+    }
+}

@@ -1,0 +1,497 @@
+/// The script queries and commands of the animation plugin.
+namespace pe_animation
+
+// ============================================================================
+// Psychoscript Query & Command Dispatchers (32 Legacy + UE6-T3-E Runtime Methods)
+// ============================================================================
+
+pub fn anim_is_query_method(method: str) -> bool {
+    method == "articulate" || method == "inspect" || method == "constraint" || method == "joint"
+        || method == "match" || method == "clocks" || method == "gazeState" || method == "phase"
+        || method == "physicalState" || method == "face" || method == "sampleBone"
+        || method == "presentation" || method == "members" || method == "readComponent"
+        || method == "poseSearch" || method == "poseSearchState"
+        || method == "evaluateChooser" || method == "retarget"
+        || method == "facsState" || method == "skinning" || method == "skinVertices"
+        || method == "facialState" || method == "mlDeformerState"
+}
+
+pub fn anim_is_command_method(method: str) -> bool {
+    method == "steer" || method == "speak" || method == "reset"
+        || method == "reach" || method == "release" || method == "grip"
+        || method == "intent" || method == "enter" || method == "interrupt" || method == "retime"
+        || method == "physical" || method == "recover"
+        || method == "line" || method == "transport" || method == "gaze"
+        || method == "expression" || method == "direct" || method == "writeComponent"
+        || method == "poseSearchConfig" || method == "registerPoseDb"
+        || method == "registerChooser" || method == "bindChooser"
+        || method == "registerRetargeter" || method == "bindRetarget"
+        || method == "facs" || method == "skinningMode"
+        || method == "attachRigLogic" || method == "setFacialControls" || method == "attachMlDeformer"
+}
+
+pub fn AnimationState.script_query_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    s: AnimationState,
+    method: str,
+    args_json: str,
+    tick: u32,
+    physics: P,
+    poses: S,
+) -> str fails { AnimError } {
+    let args = std.json.Value.parse(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+        std.json.Bad { .. } => fail anim_err("invalid JSON arguments for ${method}")
+    }
+    if method == "articulate" {
+        let seconds = match json_get_some(args, "seconds") { .Some(v) => json_parse_f32(v, "seconds")?, .None => 0.0f32 }
+        let sp = match json_get(args, "speech") { .Some(v) => json_parse_v4_8(v, "speech")?, .None => [ZERO_V4; 8] }
+        if !std.f32.is_finite(seconds) { fail anim_err("character-animation.articulate.seconds must be finite") }
+        let (mouth, active, valid) = speech_articulate(seconds, sp)
+        return "{\"mouth\":${json_fmt_v4(mouth)},\"active\":${active},\"valid\":${if valid { "true" } else { "false" }}}"
+    }
+    if method == "inspect" {
+        let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if s.legacy_tracks.get_view(actor) is .Some(track) {
+            return track.to_inspect_json(true)
+        }
+        return PerformerTrack.default().to_inspect_json(false)
+    }
+    if method == "constraint" { return s.body_room.query_constraint(args) }
+    if method == "joint" { return body_query_joint(args, s.rigs, s.postures) }
+    if method == "match" {
+        return matcher_query_match_ex(
+            args, tick, s.config.pose_search_mode, s.libraries, s.contact_indices, s.motion_pages,
+            s.kd_trees, s.kd_configs, s.movers, s.motion_details, s.adaptations, s.postures, s.rigs,
+        )
+    }
+    if method == "clocks" { return matcher_query_clocks(args, s.movers, s.followers) }
+    if method == "gazeState" { return s.attention_roster.inspect(args, s.attentions, s.attention_members) }
+    if method == "phase" { return ensemble_query_phase(args, s.ensembles) }
+    if method == "physicalState" { return physical_query_state(args, s.puppets) }
+    if method == "face" { return dialogue_query_face(args, s.dialogues) }
+    if method == "sampleBone" { return query_sample_bone_api<T, P, S>(args, s.pose_cache, physics, poses) }
+    if method == "presentation" { return query_presentation(args, s.postures, s.pose_inputs, s.movers, s.dialogues) }
+    if method == "members" {
+        let .Some(.Str { value: comp }) = json_get(args, "component") else {
+            fail anim_err("members requires component")
+        }
+        let ids = s.component_members(comp)?
+        let b = std.bytes.Bytes.with_capacity(ids.len() * 12u64 + 2u64)
+        b.push_byte(91u8)
+        for i in 0u64..ids.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_str(json_esc(ids[i]))
+        }
+        b.push_byte(93u8)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    if method == "readComponent" {
+        let .Some(.Str { value: entity }) = json_get(args, "entity") else { fail anim_err("readComponent requires entity") }
+        let .Some(.Str { value: comp }) = json_get(args, "component") else { fail anim_err("readComponent requires component") }
+        let short_c = if comp.starts_with("character-animation.") {
+            let cb: [u8] = comp
+            std.text.from_utf8_lossy(cb[20u64..cb.len()])
+        } else {
+            comp.clone()
+        }
+        if short_c == "RigLogic" || short_c == "rigLogic" {
+            if s.ue6 is .Some(uc) && uc.view().rig_logic.index_of(entity).is_some() {
+                let q_args = std.json.Value.parse("{\"actor\":${json_esc(entity)}}") catch {
+                    std.json.Bad { .. } => std.json.Value.Null
+                }
+                return ue6_query_facial_state(s, q_args)?
+            }
+            return "null"
+        }
+        if short_c == "MlDeformer" || short_c == "mlDeformer" {
+            if s.ue6 is .Some(uc) && uc.view().ml_deformers.index_of(entity).is_some() {
+                let q_args = std.json.Value.parse("{\"actor\":${json_esc(entity)}}") catch {
+                    std.json.Bad { .. } => std.json.Value.Null
+                }
+                return ue6_query_ml_deformer_state(s, q_args)?
+            }
+            return "null"
+        }
+        if short_c == "MotionWarp" || short_c == "motionWarp" {
+            if s.w14 is .Some(wc) {
+                let rt: view W14AnimationRuntime = wc.view()
+                if rt.motion_warps.get_view(entity) is .Some(tr) {
+                    return tr.to_json_str()
+                }
+            }
+            return "null"
+        }
+        if short_c == "PoseWarp" || short_c == "poseWarp" {
+            if s.w14 is .Some(wc) {
+                let rt: view W14AnimationRuntime = wc.view()
+                if rt.pose_warps.get_view(entity) is .Some(pw) {
+                    return pw.to_json_str()
+                }
+            }
+            return "null"
+        }
+        if short_c == "ControlRig" || short_c == "controlRig" {
+            if s.w14 is .Some(wc) {
+                let rt: view W14AnimationRuntime = wc.view()
+                if rt.control_rigs.get_view(entity) is .Some(cr) {
+                    return cr.to_json_str()
+                }
+            }
+            return "null"
+        }
+        return match s.read_component_json(entity, comp)? {
+            .Some(j) => move j
+            .None => "null"
+        }
+    }
+    if method == "poseSearch" || method == "poseSearchState" {
+        return kdtree_query(method, args, s.config.pose_search_mode, s.kd_trees, s.kd_configs, s.kd_last_results)?
+    }
+    if method == "evaluateChooser" {
+        return chooser_query(args, s.choosers, s.chooser_states)?
+    }
+    if method == "retarget" {
+        return retarget_query(args, s.retargeters, s.retarget_bindings, s.retarget_outputs)?
+    }
+    if method == "facsState" {
+        return facs_query(args, s.facs_rigs)?
+    }
+    if method == "skinning" {
+        return dq_query_skinning(args, s.config.skinning_mode, s.skinning_configs, s.pose_cache, s.dq_palettes)?
+    }
+    if method == "skinVertices" {
+        return dq_query_skin_vertices(args, s.config.skinning_mode, s.skinning_configs, s.pose_cache, s.dq_palettes)?
+    }
+    if method == "facialState" {
+        return ue6_query_facial_state(s, args)?
+    }
+    if method == "mlDeformerState" {
+        return ue6_query_ml_deformer_state(s, args)?
+    }
+    fail anim_err("unknown animation query ${PLUGIN_ID}.${method}")
+}
+
+pub fn AnimationState.script_query(
+    s: AnimationState,
+    method: str,
+    args_json: str,
+    tick: u32,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> str fails { AnimError } {
+    s.script_query_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        method, args_json, tick, physics, poses,
+    )?
+}
+
+pub fn AnimationState.script_command_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut s: AnimationState,
+    method: str,
+    args_json: str,
+    ctx_tick: u32,
+    physics: P,
+    poses: S,
+) -> str fails { AnimError } {
+    let args = std.json.Value.parse(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+        std.json.Bad { .. } => fail anim_err("invalid JSON arguments for ${method}")
+    }
+    let tick = if s.tick > ctx_tick { s.tick } else { ctx_tick }
+    if method == "steer" {
+        let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let .Some(pidx) = s.performers.index_of(actor) else { return "{\"accepted\":false}" }
+        if !opt_str_is_nonempty(s.performers.val(pidx).bank) {
+            return "{\"accepted\":false}"
+        }
+        let vel = match json_get(args, "velocity") { .Some(v) => json_parse_v2(v, "steer.velocity")?, .None => ZERO_V2 }
+        if std.f32.abs(vel[0u64]) > 48.0f32 || std.f32.abs(vel[1u64]) > 48.0f32 {
+            fail anim_err("character-animation.steer.velocity out of [-48, 48]")
+        }
+        let fac = match json_get(args, "facing") { .Some(v) => json_parse_v2(v, "steer.facing")?, .None => [0.0f32, 1.0f32] }
+        if std.f32.abs(fac[0u64]) > 1.0f32 || std.f32.abs(fac[1u64]) > 1.0f32 {
+            fail anim_err("character-animation.steer.facing out of [-1, 1]")
+        }
+        let style = match json_get_some(args, "style") { .Some(v) => json_parse_f32(v, "steer.style")?, .None => 0.0f32 }
+        if style < 0.0f32 || style > 1.0f32 {
+            fail anim_err("character-animation.steer.style must be in [0, 1]")
+        }
+        let hold = match json_get_some(args, "holdFeet") { .Some(v) => json_parse_u32(v, "steer.holdFeet")?, .None => 0u32 }
+        if hold > 3u32 {
+            fail anim_err("character-animation.steer.holdFeet must be in 0..=3")
+        }
+        s.performers.with_val_mut(pidx, |mut perf: PerformerComponent| {
+            perf.velocity = vel; perf.facing = fac; perf.style = style; perf.hold_feet = hold
+        })
+        return "{\"accepted\":true}"
+    }
+    if method == "speak" {
+        let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let .Some(pidx) = s.performers.index_of(actor) else { return "{\"accepted\":false}" }
+        if !opt_str_is_nonempty(s.performers.val(pidx).bank) {
+            return "{\"accepted\":false}"
+        }
+        let track = match json_get(args, "speech") { .Some(v) => json_parse_v4_8(v, "speak.speech")?, .None => [ZERO_V4; 8] }
+        let rate = match json_get_some(args, "speechRate") { .Some(v) => json_parse_f32(v, "speak.speechRate")?, .None => 1.0f32 }
+        if !std.f32.is_finite(rate) || rate < 0.1f32 || rate > 4.0f32 {
+            fail anim_err("character-animation.speak.speechRate must be in [0.1, 4]")
+        }
+        let (_, _, valid) = speech_articulate(0.0f32, track)
+        if valid {
+            s.performers.with_val_mut(pidx, |mut perf: PerformerComponent| {
+                perf.speech = track; perf.speech_rate = rate; perf.speech_tick = tick
+            })
+        }
+        return "{\"accepted\":${if valid { "true" } else { "false" }}}"
+    }
+    if method == "reset" {
+        let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let exists = false
+        if s.performers.get_view(actor) is .Some(p) && opt_str_is_nonempty(p.bank) {
+            let _ = s.legacy_tracks.remove(actor)
+            exists = true
+        }
+        if s.body_room.reset(actor, s.postures) { exists = true }
+        if s.movers.index_of(actor) is .Some(midx) {
+            let m_ok = s.movers.with_val_mut(midx, |mut m: MoverComponent| -> bool {
+                if opt_str_is_nonempty(m.library) {
+                    m.state = [ZERO_V4; 6]
+                    true
+                } else { false }
+            })
+            if m_ok { exists = true }
+        }
+        if s.dialogues.index_of(actor) is .Some(didx) {
+            let d_ok = s.dialogues.with_val_mut(didx, |mut d: DialogueComponent| -> bool {
+                if d.requested != 0u32 {
+                    d.source = 0.0f32; d.start = tick; d.overrides = [ZERO_V4; 4]; d.source_tick = 0u32
+                    true
+                } else { false }
+            })
+            if d_ok { exists = true }
+        }
+        if s.facs_rigs.remove(actor).is_some() { exists = true }
+        if s.kd_inertializers.remove(actor).is_some() { exists = true }
+        if s.ue6 is .Some(_) {
+            if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+                let uc = move uc_in
+                if uc.view().rig_logic.index_of(actor) is .Some(ridx) {
+                    let own = uc.edit()
+                    own[0u64].rig_logic.with_val_mut(ridx, |mut st: ActorRigLogicState| {
+                        let av = st.asset.view()
+                        st.evaluator.reset_controls(av)
+                        st.evaluator.evaluate(av, st.lod)
+                    })
+                    exists = true
+                }
+                s.ue6 = .Some(move uc)
+            }
+        }
+        return "{\"accepted\":${if exists { "true" } else { "false" }}}"
+    }
+    if method == "reach" || method == "release" || method == "grip" {
+        return s.body_room.handle_command_api<T, P, S>(method, args, tick, s.rigs, s.postures, physics, poses)?
+    }
+    if method == "intent" {
+        return matcher_handle_intent(args, mut s.movers)?
+    }
+    if method == "enter" || method == "interrupt" || method == "retime" {
+        return ensemble_handle_command_api<T, P, S>(method, args, tick, mut s.ensembles, s.roles, physics, poses)?
+    }
+    if method == "physical" || method == "recover" {
+        return physical_handle_command_api<T, P, S>(method, args, tick, mut s.puppets, mut s.drives, physics, poses)?
+    }
+    if method == "line" || method == "transport" || method == "gaze" || method == "expression" || method == "direct" {
+        return dialogue_handle_command(method, args, tick, s.utterances, mut s.dialogues)?
+    }
+    if method == "writeComponent" {
+        let .Some(.Str { value: entity }) = json_get(args, "entity") else { fail anim_err("writeComponent requires entity") }
+        let .Some(.Str { value: comp }) = json_get(args, "component") else { fail anim_err("writeComponent requires component") }
+        let .Some(patch) = json_get(args, "patch") else { fail anim_err("writeComponent requires patch") }
+        let short_c = if comp.starts_with("character-animation.") {
+            let cb: [u8] = comp
+            std.text.from_utf8_lossy(cb[20u64..cb.len()])
+        } else {
+            comp.clone()
+        }
+        if short_c == "RigLogic" || short_c == "rigLogic" {
+            let c = RigLogicComponent.from_json_value(patch)?
+            let asset = c.build_asset()?
+            s.attach_rig_logic(
+                entity,
+                move asset,
+                RigLogicAttachOptions {
+                    head_joint_index: c.head_joint
+                    lod: c.lod
+                    sync_from_facs: c.sync_from_facs
+                    apply_to_bones: c.apply_to_bones
+                },
+                c.wrinkle_material_id,
+            )?
+            if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+                let uc = move uc_in
+                let own = uc.edit()
+                if own[0u64].rig_logic.index_of(entity) is .Some(ridx) {
+                    own[0u64].rig_logic.with_val_mut(ridx, |mut st: ActorRigLogicState| {
+                        st.enabled = c.enabled
+                        let av = st.asset.view()
+                        for ci in 0u64..c.controls.len() {
+                            if c.controls.key_at(ci) is .Some(ck) && c.controls.val_at_view(ci) is .Some(cv) {
+                                let _ = st.evaluator.set_control_by_name(av, ck, cv)
+                            }
+                        }
+                        if st.enabled { st.evaluator.evaluate(av, st.lod) }
+                    })
+                }
+                s.ue6 = .Some(move uc)
+            }
+            return "{\"accepted\":true}"
+        }
+        if short_c == "MlDeformer" || short_c == "mlDeformer" {
+            let c = MlDeformerComponent.from_json_value(patch)?
+            let asset = c.build_asset()?
+            s.attach_ml_deformer(entity, move asset, c.strength, c.evaluate_cpu_deltas, c.piece)?
+            if !c.enabled {
+                if std.mem.replace(mut s.ue6, Option<std.Cow<Ue6CharacterRuntime>>.None) is .Some(uc_in) {
+                    let uc = move uc_in
+                    let own = uc.edit()
+                    if own[0u64].ml_deformers.index_of(entity) is .Some(midx) {
+                        own[0u64].ml_deformers.with_val_mut(midx, |mut st: ActorMlDeformerState| { st.enabled = false })
+                    }
+                    s.ue6 = .Some(move uc)
+                }
+            }
+            if !c.bone_rotations.is_empty() {
+                s.set_ml_deformer_bone_rotations(entity, move c.bone_rotations)
+            }
+            return "{\"accepted\":true}"
+        }
+        if short_c == "MotionWarp" || short_c == "motionWarp" {
+            if json_get_some(patch, "detach") is .Some(dv) && json_parse_bool(dv, "MotionWarp.detach")? {
+                let _ = s.detach_motion_warp(entity)
+                return "{\"accepted\":true}"
+            }
+            let existing: Option<MotionWarpTrack> = match s.w14 {
+                .Some(wc) => match wc.view().motion_warps.get_view(entity) {
+                    .Some(tr) => .Some(tr.clone_track())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let tr = match move existing {
+                .Some(t) => move t
+                .None => {
+                    let ap = match actor_pose_api<T, P, S>(entity, physics, poses) {
+                        .Some(p) => p
+                        .None => ActorPose.identity()
+                    }
+                    MotionWarpTrack.new(ap.translation.to_array(), ap.rotation.to_array(), 1.0f32)
+                }
+            }
+            tr.apply_json_patch(patch)?
+            s.attach_motion_warp(entity, move tr)
+            return "{\"accepted\":true}"
+        }
+        if short_c == "PoseWarp" || short_c == "poseWarp" {
+            if json_get_some(patch, "detach") is .Some(dv) && json_parse_bool(dv, "PoseWarp.detach")? {
+                let _ = s.detach_pose_warp(entity)
+                return "{\"accepted\":true}"
+            }
+            let existing: Option<PoseWarpActorState> = match s.w14 {
+                .Some(wc) => match wc.view().pose_warps.get_view(entity) {
+                    .Some(pw) => .Some(pw.clone_actor())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let pw = match move existing {
+                .Some(p) => move p
+                .None => {
+                    let p = PoseWarpActorState.humanoid_22()
+                    p.apply_to_pose_cache = true
+                    move p
+                }
+            }
+            pw.apply_json_patch(patch)?
+            s.attach_pose_warp(entity, move pw)
+            return "{\"accepted\":true}"
+        }
+        if short_c == "ControlRig" || short_c == "controlRig" {
+            if json_get_some(patch, "detach") is .Some(dv) && json_parse_bool(dv, "ControlRig.detach")? {
+                let _ = s.detach_control_rig(entity)
+                return "{\"accepted\":true}"
+            }
+            let existing: Option<ActorControlRigState> = match s.w14 {
+                .Some(wc) => match wc.view().control_rigs.get_view(entity) {
+                    .Some(cr) => .Some(cr.clone_actor())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let cr = match move existing {
+                .Some(c) => move c
+                .None => ActorControlRigState.new(ControlRigGraph.new("control_rig", RigHierarchy.humanoid_22()), true)
+            }
+            cr.apply_json_patch(patch)?
+            s.ensure_w14_runtime()
+            if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+                let wc = move wc_in
+                let own = wc.edit()
+                let _ = own[0u64].control_rigs.insert(entity.clone(), move cr)
+                s.w14 = .Some(move wc)
+            }
+            return "{\"accepted\":true}"
+        }
+        s.patch_component_json(entity, comp, patch)?
+        return "{\"accepted\":true}"
+    }
+    if method == "poseSearchConfig" || method == "registerPoseDb" {
+        let (next_mode, resp) = kdtree_handle_command(
+            method, args, s.config.pose_search_mode, mut s.kd_trees, mut s.kd_configs,
+        )?
+        s.config.pose_search_mode = next_mode
+        if method == "poseSearchConfig" {
+            sync_library_kd_trees(s.config.pose_search_mode, s.libraries, s.motion_pages, mut s.kd_trees)
+            sync_bank_kd_trees(s.config.pose_search_mode, s.motion_banks, mut s.kd_trees)
+        }
+        return move resp
+    }
+    if method == "registerChooser" || method == "bindChooser" {
+        return chooser_handle_command(method, args, tick, mut s.choosers, mut s.chooser_states)?
+    }
+    if method == "registerRetargeter" || method == "bindRetarget" {
+        return retarget_handle_command(method, args, mut s.retargeters, mut s.retarget_bindings)?
+    }
+    if method == "facs" {
+        let (next_g, resp) = facs_handle_command(args, s.config.facs, mut s.facs_configs, mut s.facs_rigs)?
+        s.config.facs = next_g
+        return move resp
+    }
+    if method == "skinningMode" {
+        let (next_m, resp) = dq_handle_command(
+            args, tick, s.config.skinning_mode, mut s.skinning_configs, s.pose_cache, mut s.dq_palettes,
+        )?
+        s.config.skinning_mode = next_m
+        return move resp
+    }
+    if method == "attachRigLogic" {
+        return s.ue6_cmd_attach_rig_logic(args)?
+    }
+    if method == "setFacialControls" {
+        return s.ue6_cmd_set_facial_controls(args)?
+    }
+    if method == "attachMlDeformer" {
+        return s.ue6_cmd_attach_ml_deformer(args)?
+    }
+    fail anim_err("unknown animation command ${PLUGIN_ID}.${method}")
+}
+
+pub fn AnimationState.script_command(
+    mut s: AnimationState,
+    method: str,
+    args_json: str,
+    ctx_tick: u32,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> str fails { AnimError } {
+    s.script_command_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        method, args_json, ctx_tick, physics, poses,
+    )?
+}

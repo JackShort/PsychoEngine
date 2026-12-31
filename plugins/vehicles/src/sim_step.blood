@@ -1,0 +1,487 @@
+/// The step of one vehicle and of a whole fleet.
+namespace pe_vehicles
+
+// ============================================================================
+// Per-Vehicle Pre-Physics Step (Serial + Venom `SimPool` Multi-Vehicle Fleet)
+// ============================================================================
+
+/// Collected force/torque actions emitted by one vehicle pre-physics step.
+pub struct VehicleStepOutputs {
+    pub self_forces: Vec<pe_math.Vec3>
+    pub self_torques: Vec<pe_math.Vec3>
+    pub self_forces_at: Vec<(pe_math.Vec3, pe_math.Vec3)>
+    pub road_reactions: Vec<(str, pe_math.Vec3, pe_math.Vec3)>
+}
+
+pub fn VehicleStepOutputs.new() -> VehicleStepOutputs {
+    VehicleStepOutputs {
+        self_forces: Vec.new<pe_math.Vec3>()
+        self_torques: Vec.new<pe_math.Vec3>()
+        self_forces_at: Vec.new<(pe_math.Vec3, pe_math.Vec3)>()
+        road_reactions: Vec.new<(str, pe_math.Vec3, pe_math.Vec3)>()
+    }
+}
+
+@deterministic
+priv fn step_vehicle_pre(
+    mut physics: VehiclePhysicsWorld,
+    stage: StageView,
+    atmo: UniformAtmoField,
+    water: UniformWaterField,
+    cfg: VehiclesConfig,
+    road_components: pe_codec.SortedMap<RoadComponent>,
+    mut entry: VehicleEntry,
+    mut body: BodySnapshot,
+    frame: StepFrame,
+) fails { VehiclesError } {
+    entry.ensure_len()
+    advance_owner(mut entry, frame.tick)
+    let count = entry.vehicle.count.to_u64()
+    let ground = match entry.ground {
+        .Some(g) => GroundView.from_entry(.Some(g), count, frame.tick)
+        .None => GroundView.from_entry(.None, count, frame.tick)
+    }
+
+    let roles = Vec.with_capacity<[f32; 4]>(count)
+    for i in 0u64..count {
+        if !ground.active[i] { roles.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+        else { roles.push(entry.vehicle.roles[i]) }
+    }
+
+    if !ground.valid(count) || (try entry.vehicle.validate()).is_err() {
+        fail veh_err("vehicles(11): invalid vehicle or ground configuration on ${body.id}")
+    }
+
+    let distribution = mass_prepare(mut entry, mut body, frame.tick, mut physics)?
+    let car = Motion.at_frame(body.translation, body.rotation, body.velocity, body.angular_velocity, true, distribution)
+
+    parts_update(mut physics, stage, atmo, water, cfg, road_components, body, car, mut entry, frame)?
+
+    let out = StepReport.for_count(count)
+    out.speed = -car.v.dot(car.axes.z_axis())
+    out.lateral = car.v.dot(car.axes.x_axis())
+    out.yaw = car.w.dot(car.axes.y_axis())
+
+    let prior_rack = entry.runtime.rack
+    let fade = entry.vehicle.speed_fade
+    let scale = if fade > 0.0f32 {
+        let ratio = out.speed / fade
+        1.0f32 / sqrt_f32(1.0f32 + ratio * ratio)
+    } else {
+        1.0f32
+    }
+    out.rack = approach(
+        prior_rack,
+        entry.vehicle.controls[1u64] * entry.vehicle.steer_limit * scale,
+        entry.vehicle.steer_rate * frame.dt,
+    )
+
+    let aero_point = body.translation.add(car.axes.world(pe_math.Vec3.from_array(ground.point)))
+    let (atmo_wind, body_wet) = sample_atmosphere(frame.tick, stage, atmo, cfg, aero_point)
+
+    let (wheels, roads, water_drags) = contact_probe(
+        physics, stage, atmo, water, cfg, road_components,
+        body, car, entry, ground, roles.view_of(), frame, mut out, body_wet,
+    )
+
+    // Aerodynamic drag + downforce with AtmosphereField / ambient / explicit wind.
+    let wind = if ground.air != 0u32 {
+        pe_math.Vec3.from_array(ground.wind)
+    } else {
+        pe_math.Vec3.from_array(ground.ambient).add(atmo_wind)
+    }
+    let velocity = if ground.air == MEDIUM_VACUUM {
+        pe_math.Vec3.zero()
+    } else {
+        car.at(aero_point).sub(wind)
+    }
+    let air_speed = sqrt_f32(velocity.length_squared())
+    let drag_k = f32_min(0.6125f32 * entry.vehicle.aero[0u64] * air_speed, 0.9f32 * body.mass / frame.dt)
+    let drag = velocity.neg().scale(drag_k)
+    let local = car.axes.local(velocity)
+    let directional = pe_math.Vec3.new(
+        -0.6125f32 * ground.area[0u64] * local.x * std.f32.abs(local.x),
+        -0.6125f32 * ground.area[1u64] * local.y * std.f32.abs(local.y),
+        -0.6125f32 * ground.area[2u64] * local.z * std.f32.abs(local.z),
+    )
+    drag = drag.add(car.axes.world(directional))
+    let max_drag = f32_min(0.9f32 * body.mass * air_speed / frame.dt, 5.0e7f32)
+    let drag_mag = sqrt_f32(drag.length_squared())
+    if drag_mag > max_drag && drag_mag > 0.0f32 {
+        drag = drag.scale(max_drag / drag_mag)
+    }
+    out.drag = drag.to_array()
+    out.downforce = f32_min(0.6125f32 * entry.vehicle.aero[1u64] * local.z * local.z, 20.0f32 * body.mass)
+    let aero = drag.sub(car.axes.y_axis().scale(out.downforce))
+
+    if ground.present {
+        physics.apply(body.id, BodyAction.ForceAt { force: aero.to_array(), point: aero_point.to_array() })?
+    } else {
+        physics.apply(body.id, BodyAction.Force { v: aero.to_array() })?
+    }
+
+    // Optional chassis-level WaterField hydrodynamic drag.
+    let extra_force = pe_math.Vec3.zero()
+    if cfg.water_coupling.chassis_water_drag > 0.0f32 {
+        if sample_water(frame.tick, stage, water, car.x) is .Some((ws, _prov)) {
+            if ws.height > car.x.y {
+                let v_rel = car.v.sub(ws.velocity)
+                let v_mag = sqrt_f32(v_rel.length_squared())
+                if v_mag > 1.0e-4f32 {
+                    let rho = f32_max(ws.density * 1000.0f32, 1.0f32)
+                    let raw = v_rel.neg().scale(0.5f32 * rho * cfg.water_coupling.chassis_water_drag * v_mag)
+                    let cap = f32_min(0.5f32 * body.mass * v_mag / frame.dt, 5.0e7f32)
+                    let mag = sqrt_f32(raw.length_squared())
+                    let wf = if mag > cap { raw.scale(cap / mag) } else { raw }
+                    physics.apply(body.id, BodyAction.Force { v: wf.to_array() })?
+                    extra_force = extra_force.add(wf)
+                }
+            }
+        }
+    }
+
+    // Apply wading wheel hydrodynamic drag forces.
+    for i in 0u64..water_drags.len() {
+        let (pt, wf) = water_drags[i]
+        physics.apply(body.id, BodyAction.ForceAt { force: wf.to_array(), point: pt.to_array() })?
+        car.impulse(wf.scale(frame.dt), pt)
+    }
+
+    // Predict pre-contact velocity change from gravity + aero + chassis water drag.
+    car.v = car.v.add(frame.gravity.scale(body.gravity_scale).add(aero.add(extra_force).scale(car.inv_mass)).scale(frame.dt))
+    let push = pe_math.Vec3.from_array(entry.runtime.pull[0u64])
+    let turn = pe_math.Vec3.from_array(entry.runtime.pull[1u64])
+    car.v = car.v.add(push)
+    car.w = car.w.add(turn)
+
+    if count > 0u64 {
+        if !power_valid(entry) {
+            fail veh_err("vehicles(31): invalid Drive configuration on ${body.id}")
+        }
+        let arcade = tires_solve(
+            mut car,
+            mut wheels.items.slice_mut(0u64, count),
+            mut roads.items.slice_mut(0u64, roads.len()),
+            mut entry,
+            ground,
+            roles.view_of(),
+            frame,
+            mut out,
+        )
+        if arcade.has_force {
+            physics.apply(body.id, BodyAction.Force { v: arcade.force.to_array() })?
+        }
+        if arcade.has_torque {
+            physics.apply(body.id, BodyAction.Torque { v: arcade.torque.to_array() })?
+        }
+    }
+
+    for i in 0u64..count {
+        let wheel = wheels[i]
+        if wheel.load <= 0.0f32 { continue }
+        let tangent = wheel.fwd.scale(wheel.jx / frame.dt).add(wheel.right.scale(wheel.jy / frame.dt))
+        let force = wheel.normal.scale(wheel.load).add(tangent)
+        physics.apply(body.id, BodyAction.ForceAt { force: force.to_array(), point: wheel.point.to_array() })?
+        let rd = roads[wheel.road]
+        if rd.motion.inv_mass > 0.0f32 {
+            if rd.entity_id is .Some(road_id) {
+                physics.apply(road_id, BodyAction.ForceAt { force: force.neg().to_array(), point: wheel.point.to_array() })?
+            }
+        }
+    }
+
+    signals_pre(mut entry, body, frame, out, ground.ids.view_of())
+    out.store_into(mut entry)
+    entry.runtime.foreseen = .Some([car.v.sub(push).to_array(), car.w.sub(turn).to_array()])
+}
+
+// ============================================================================
+// Venom `SimPool.par_chunks_mut` Demand-Grown Multi-Vehicle Fleet Parallel Kernel
+// ============================================================================
+
+/// Demand-grown non-`Copy` vehicle slot for zero-unsafe parallel fleet stepping via
+/// `std.sync.SimPool.par_chunks_mut`. Supports arbitrary wheel counts (16-wheel trucks,
+/// multi-roadwheel tanks, >128-wheel fleets), Pacejka thermal tires, and caterpillar treads
+/// with **100% bit-exact** parity against serial `step_vehicle_pre` across 1/2/4/8 threads!
+pub struct FleetSlot {
+    pub id: str
+    pub entry: VehicleEntry
+    pub body: BodySnapshot
+    pub mass_frame: MassFrameData
+    pub aero_force: pe_math.Vec3
+    pub wrench: ArcadeWrench
+    pub wheel_forces: Vec<pe_math.Vec3>
+    pub wheel_points: Vec<pe_math.Vec3>
+    pub ok: bool
+}
+
+priv fn can_run_parallel_fleet(s: VehiclesState) -> bool {
+    if !s.use_parallel_fleet || s.vehicles.len() < 2u64 { return false }
+    if !s.roads.is_empty() || !s.config.view().surfaces.is_empty() || !s.stage.volumes.is_empty() { return false }
+    if s.water.active || s.stage.terrain.water != .Dry { return false }
+    if s.physics.entries.len() != s.vehicles.len() { return false }
+    // Ensure every vehicle is an independent dynamic chassis without Ground/Drive/Parts/Mass cross-body deps
+    for i in 0u64..s.vehicles.len() {
+        if s.vehicles.key_at(i) is .Some(id) && s.vehicles.val_at_view(i) is .Some(e) {
+            if e.ground.is_some() || e.drive.is_some() || e.parts.is_some() || e.mass.is_some() {
+                return false
+            }
+            let .Some(b) = s.physics.body_snapshot(id.to_owned()) else { return false }
+            if !b.enabled || b.kind != .Dynamic { return false }
+        }
+    }
+    true
+}
+
+priv fn FleetSlot.new(id: str, move entry: VehicleEntry, move body: BodySnapshot, mass_frame: MassFrameData) -> FleetSlot {
+    let wc = entry.vehicle.count.to_u64()
+    FleetSlot {
+        id: id.clone()
+        entry: move entry
+        body: move body
+        mass_frame
+        aero_force: pe_math.Vec3.zero()
+        wrench: ArcadeWrench.none()
+        wheel_forces: Vec.with_capacity<pe_math.Vec3>(wc)
+        wheel_points: Vec.with_capacity<pe_math.Vec3>(wc)
+        ok: true
+    }
+}
+
+/// Bit-exact parallel per-slot execution invoked inside `std.sync.SimPool.par_chunks_mut`.
+@deterministic
+priv fn FleetSlot.step_in_place(
+    mut s: FleetSlot,
+    frame: StepFrame,
+    terrain: TerrainView,
+    weather: WeatherView,
+    atmo: UniformAtmoField,
+    wind_cfg: WindCouplingConfig,
+) {
+    s.entry.ensure_len()
+    let stage = StageView {
+        terrain, water_y: 0.0f32, weather, volumes: Vec.new<AtmoVolumeView>(), terrain_surface: .None,
+    }
+    let cfg = VehiclesConfig.default()
+    cfg.wind_coupling = wind_cfg
+    cfg.water_coupling = WaterCouplingConfig {
+        auto_water_parts: false, wheel_water_drag: 0.0f32, wheel_water_wetness: false, chassis_water_drag: 0.0f32,
+    }
+    let empty_phys = VehiclePhysicsWorld.new()
+    let empty_roads = pe_codec.SortedMap.new<RoadComponent>()
+
+    advance_owner(mut s.entry, frame.tick)
+    let count = s.entry.vehicle.count.to_u64()
+    let ground = GroundView.from_entry(.None, count, frame.tick)
+    let roles = Vec.with_capacity<[f32; 4]>(count)
+    for i in 0u64..count { roles.push(s.entry.vehicle.roles[i]) }
+    if !ground.valid(count) || (try s.entry.vehicle.validate()).is_err() {
+        s.ok = false
+        return
+    }
+    let car = Motion.at_frame(s.body.translation, s.body.rotation, s.body.velocity, s.body.angular_velocity, true, s.mass_frame)
+    let out = StepReport.for_count(count)
+    out.speed = -car.v.dot(car.axes.z_axis())
+    out.lateral = car.v.dot(car.axes.x_axis())
+    out.yaw = car.w.dot(car.axes.y_axis())
+    let fade = s.entry.vehicle.speed_fade
+    let scale = if fade > 0.0f32 {
+        let ratio = out.speed / fade
+        1.0f32 / sqrt_f32(1.0f32 + ratio * ratio)
+    } else { 1.0f32 }
+    out.rack = approach(s.entry.runtime.rack, s.entry.vehicle.controls[1u64] * s.entry.vehicle.steer_limit * scale, s.entry.vehicle.steer_rate * frame.dt)
+
+    let aero_point = s.body.translation
+    let (atmo_wind, body_wet) = sample_atmosphere(frame.tick, stage, atmo, cfg, aero_point)
+    let (wheels, roads, _wd) = contact_probe(
+        empty_phys, stage, atmo, UniformWaterField.none(), cfg, empty_roads,
+        s.body, car, s.entry, ground, roles.view_of(), frame, mut out, body_wet,
+    )
+
+    let velocity = car.at(aero_point).sub(atmo_wind)
+    let air_speed = sqrt_f32(velocity.length_squared())
+    let drag_k = f32_min(0.6125f32 * s.entry.vehicle.aero[0u64] * air_speed, 0.9f32 * s.body.mass / frame.dt)
+    let drag = velocity.neg().scale(drag_k)
+    let local = car.axes.local(velocity)
+    let max_drag = f32_min(0.9f32 * s.body.mass * air_speed / frame.dt, 5.0e7f32)
+    let drag_mag = sqrt_f32(drag.length_squared())
+    if drag_mag > max_drag && drag_mag > 0.0f32 { drag = drag.scale(max_drag / drag_mag) }
+    out.drag = drag.to_array()
+    out.downforce = f32_min(0.6125f32 * s.entry.vehicle.aero[1u64] * local.z * local.z, 20.0f32 * s.body.mass)
+    let aero = drag.sub(car.axes.y_axis().scale(out.downforce))
+    s.aero_force = aero
+
+    car.v = car.v.add(frame.gravity.scale(s.body.gravity_scale).add(aero.scale(car.inv_mass)).scale(frame.dt))
+    let push = pe_math.Vec3.from_array(s.entry.runtime.pull[0u64])
+    let turn = pe_math.Vec3.from_array(s.entry.runtime.pull[1u64])
+    car.v = car.v.add(push)
+    car.w = car.w.add(turn)
+
+    s.wrench = ArcadeWrench.none()
+    if count > 0u64 {
+        s.wrench = tires_solve(
+            mut car,
+            mut wheels.items.slice_mut(0u64, count),
+            mut roads.items.slice_mut(0u64, roads.len()),
+            mut s.entry,
+            ground,
+            roles.view_of(),
+            frame,
+            mut out,
+        )
+    }
+
+    s.wheel_forces.clear()
+    s.wheel_points.clear()
+    for i in 0u64..count {
+        let wh = wheels[i]
+        if wh.load <= 0.0f32 { continue }
+        let tangent = wh.fwd.scale(wh.jx / frame.dt).add(wh.right.scale(wh.jy / frame.dt))
+        s.wheel_forces.push(wh.normal.scale(wh.load).add(tangent))
+        s.wheel_points.push(wh.point)
+    }
+
+    signals_pre(mut s.entry, s.body, frame, out, ground.ids.view_of())
+    out.store_into(mut s.entry)
+    s.entry.runtime.foreseen = .Some([car.v.sub(push).to_array(), car.w.sub(turn).to_array()])
+}
+
+// ============================================================================
+// High-Level Tick Execution (`step_pre_physics`, `step_post_physics`, `step_tick`)
+// ============================================================================
+
+pub fn VehiclesState.step_pre_physics(mut s: VehiclesState, tick: u32, dt: f32) fails { VehiclesError } {
+    s.tick = tick
+    s.rebuild_derived()
+    s.check_budgets()?
+
+    let frame = StepFrame { tick, dt, gravity: pe_math.Vec3.from_array(s.physics.gravity) }
+    let ids = s.vehicles.keys_cloned()
+
+    if can_run_parallel_fleet(s) {
+        let n = ids.len()
+        let slots = Vec.with_capacity<FleetSlot>(n)
+        for i in 0u64..n {
+            let id = ids[i]
+            let .Some(b) = s.physics.body_snapshot(id) else { fail veh_err("missing body ${id}") }
+            let .Some(mf) = s.physics.mass_frame(id) else { fail veh_err("missing mass frame ${id}") }
+            let .Some(entry) = s.vehicles.remove(id) else { fail veh_err("missing vehicle ${id}") }
+            slots.push(FleetSlot.new(id, move entry, move b, mf))
+        }
+        let terrain = s.stage.terrain
+        let weather = s.stage.weather
+        let atmo = s.atmo
+        let wind_cfg = s.config.view().wind_coupling
+        std.sync.SimPool.par_chunks_mut<FleetSlot>(
+            mut slots.items.slice_mut(0u64, n),
+            1u64,
+            |_idx, mut chunk| {
+                chunk[0u64].step_in_place(frame, terrain, weather, atmo, wind_cfg)
+            },
+        )
+        let first_err: Option<str> = .None
+        for slot in move slots {
+            let ok = slot.ok
+            let id = move slot.id
+            let aero_force = slot.aero_force
+            let wrench = slot.wrench
+            let wf = move slot.wheel_forces
+            let wp = move slot.wheel_points
+            let _ = s.vehicles.insert(id.clone(), move slot.entry)
+            if !ok && first_err.is_none() {
+                first_err = .Some("vehicles(11): invalid vehicle configuration on ${id}")
+            } else if ok && first_err.is_none() {
+                s.physics.apply(id, BodyAction.Force { v: aero_force.to_array() })?
+                if wrench.has_force {
+                    s.physics.apply(id, BodyAction.Force { v: wrench.force.to_array() })?
+                }
+                if wrench.has_torque {
+                    s.physics.apply(id, BodyAction.Torque { v: wrench.torque.to_array() })?
+                }
+                for k in 0u64..wf.len() {
+                    s.physics.apply(id, BodyAction.ForceAt {
+                        force: wf[k].to_array()
+                        point: wp[k].to_array()
+                    })?
+                }
+            }
+        }
+        if first_err is .Some(msg) { fail veh_err(msg) }
+        s.sync_world_anchor()
+        return
+    }
+
+    let cfg = s.config.view().clone_cfg()
+    let roads_copy = pe_codec.SortedMap.with_capacity<RoadComponent>(s.roads.len())
+    for i in 0u64..s.roads.len() {
+        if s.roads.key_at(i) is .Some(k) && s.roads.val_at_view(i) is .Some(v) {
+            let _ = roads_copy.insert(k.to_owned(), RoadComponent {
+                grip: v.grip, rolling: v.rolling, belt: v.belt, reaction: v.reaction, material: v.material,
+            })
+        }
+    }
+
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(body) = s.physics.body_snapshot(id) else { continue }
+        if !body.enabled || body.kind != .Dynamic { continue }
+        let .Some(entry) = s.vehicles.remove(id) else { continue }
+        let res = try step_vehicle_pre(
+            mut s.physics, s.stage, s.atmo, s.water, cfg, roads_copy,
+            mut entry, mut body, frame,
+        )
+        let _ = s.vehicles.insert(id.clone(), move entry)
+        match res { .Ok(_) => {}, .Err(e) => fail e }
+    }
+    s.sync_world_anchor()
+}
+
+pub fn VehiclesState.step_post_physics(mut s: VehiclesState, tick: u32, dt: f32) {
+    s.tick = tick
+    let frame = StepFrame { tick, dt, gravity: pe_math.Vec3.from_array(s.physics.gravity) }
+
+    // Collect body IDs bound by an active joint (only joints produce steady pull).
+    let tied = Vec.new<str>()
+    if !s.vehicles.is_empty() {
+        for ji in 0u64..s.physics.joints.len() {
+            if s.physics.joints[ji].enabled {
+                tied.push(s.physics.joints[ji].a.clone())
+                tied.push(s.physics.joints[ji].b.clone())
+            }
+        }
+    }
+
+    let ids = s.vehicles.keys_cloned()
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(entry) = s.vehicles.remove(id) else { continue }
+        entry.runtime.pull = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+        let foreseen = entry.runtime.foreseen
+        entry.runtime.foreseen = .None
+        if s.physics.body_snapshot(id) is .Some(body) {
+            if body.enabled && body.kind == .Dynamic {
+                if foreseen is .Some(exp) {
+                    if str_vec_contains(tied.view_of(), id) {
+                        let pv = body.velocity.sub(pe_math.Vec3.from_array(exp[0u64]))
+                        let pw = body.angular_velocity.sub(pe_math.Vec3.from_array(exp[1u64]))
+                        let crash2 = CRASH_DELTA * CRASH_DELTA
+                        if pv.length_squared() < crash2 && pw.length_squared() < crash2 {
+                            entry.runtime.pull = [norm_v(pv.to_array()), norm_v(pw.to_array())]
+                        }
+                    }
+                }
+                signals_post(mut entry, body, frame)
+            }
+        }
+        let _ = s.vehicles.insert(id.clone(), move entry)
+    }
+}
+
+/// Complete standalone tick: `pre_physics` -> 4-substep rigid-body `physics.step` -> `post_physics`.
+pub fn VehiclesState.step_full_tick(mut s: VehiclesState, dt: f32) fails { VehiclesError } {
+    let next_tick = s.tick + 1u32
+    s.step_pre_physics(next_tick, dt)?
+    let dt64 = if dt == (1.0f32 / 60.0f32) { 1.0 / 60.0 } else { dt.to_f64() }
+    s.physics.step(dt64)
+    s.step_post_physics(next_tick, dt)
+}

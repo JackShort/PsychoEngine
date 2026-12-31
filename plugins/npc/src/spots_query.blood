@@ -1,0 +1,581 @@
+/// `Criterion` and `SpotsQuery`, and what a query reports.
+namespace pe_npc
+
+@derive(Eq)
+pub enum Criterion {
+    Reachable { name: Option<str>, from: Option<TargetRef>, max_cost: Option<f32>, filter: bool, weight: f32 }
+    PathCost { name: Option<str>, from: Option<TargetRef>, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, filter: bool, weight: f32 }
+    CoverFrom {
+        name: Option<str>, from: Option<TargetRef>, from_list: Vec<TargetRef>, any: bool,
+        offset: Option<f32>, target_offset: Option<f32>, layer: u32, mask: u32, terrain: bool,
+        filter: bool, weight: f32
+    }
+    LineOfSight {
+        name: Option<str>, to: TargetRef, want: bool,
+        offset: Option<f32>, target_offset: Option<f32>, layer: u32, mask: u32, terrain: bool,
+        filter: bool, weight: f32
+    }
+    Exposure { name: Option<str>, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, offset: Option<f32>, filter: bool, weight: f32 }
+    Distance { name: Option<str>, to: Option<TargetRef>, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, planar: bool, filter: bool, weight: f32 }
+    Facing {
+        name: Option<str>, of: Option<Reference>, to: Option<TargetRef>, direction: Option<[f32; 3]>,
+        min: Option<f32>, max: Option<f32>, prefer: Option<f32>, planar: bool, filter: bool, weight: f32
+    }
+    Spacing {
+        name: Option<str>, team: Option<str>, tag: Option<str>, include_claimed_spots: bool,
+        min: Option<f32>, max: Option<f32>, prefer: Option<f32>, planar: bool, filter: bool, weight: f32
+    }
+    Density {
+        name: Option<str>, radius: f32, max_neighbors: f32, team: Option<str>, tag: Option<str>,
+        include_candidates: bool, include_claimed_spots: bool, planar: bool,
+        min: Option<f32>, max: Option<f32>, modifier: ScoreModifier, filter: bool, weight: f32
+    }
+    LineOfSightCone {
+        name: Option<str>, from: TargetRef, direction: Option<[f32; 3]>, half_angle_deg: f32,
+        max_range: f32, want: bool, offset: Option<f32>, target_offset: Option<f32>,
+        layer: u32, mask: u32, terrain: bool, modifier: ScoreModifier, filter: bool, weight: f32
+    }
+    CoverQuality {
+        name: Option<str>, from: Option<TargetRef>, from_list: Vec<TargetRef>,
+        low_offset: f32, high_offset: f32, peek_offset: f32, target_offset: Option<f32>,
+        layer: u32, mask: u32, terrain: bool, min_quality: Option<f32>,
+        modifier: ScoreModifier, filter: bool, weight: f32
+    }
+    PathCostNormalized {
+        name: Option<str>, from: Option<TargetRef>, max_cost: Option<f32>,
+        min: Option<f32>, max: Option<f32>, modifier: ScoreModifier, filter: bool, weight: f32
+    }
+    FlankAngle {
+        name: Option<str>, of: Reference, ideal_angle_deg: f32, tolerance_deg: f32,
+        min_angle_deg: Option<f32>, max_angle_deg: Option<f32>, planar: bool,
+        modifier: ScoreModifier, filter: bool, weight: f32
+    }
+}
+
+pub fn Criterion.from_json(v: std.json.Value) -> Criterion fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("spots criterion expects object") }
+    let kind_opt: Option<str> = .None
+    for i in 0u64..keys.len() {
+        if keys[i] == "kind" { kind_opt = .Some(json_as_str(values[i], "criterion.kind")?) }
+    }
+    let .Some(kind) = kind_opt else { fail npc_err("spots criterion missing kind") }
+    if kind == "reachable" {
+        let name: Option<str> = .None
+        let from: Option<TargetRef> = .None
+        let max_cost: Option<f32> = .None
+        let filter = true
+        let weight = 0.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "from" { match val { .Null => { from = .None }, _ => { from = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "maxCost" { match val { .Null => { max_cost = .None }, _ => { max_cost = .Some(json_as_f32(val, k)?) } } }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown reachable field '${k}'") }
+        }
+        return Criterion.Reachable { name: move name, from: move from, max_cost, filter, weight }
+    }
+    if kind == "pathCost" {
+        let name: Option<str> = .None; let from: Option<TargetRef> = .None
+        let min: Option<f32> = .None; let max: Option<f32> = .None; let prefer: Option<f32> = .None
+        let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "from" { match val { .Null => { from = .None }, _ => { from = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "prefer" { match val { .Null => { prefer = .None }, _ => { prefer = .Some(json_as_f32(val, k)?) } } }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown pathCost field '${k}'") }
+        }
+        return Criterion.PathCost { name: move name, from: move from, min, max, prefer, filter, weight }
+    }
+    if kind == "coverFrom" {
+        let name: Option<str> = .None; let from: Option<TargetRef> = .None; let from_list = Vec.new<TargetRef>()
+        let any = false; let offset: Option<f32> = .None; let target_offset: Option<f32> = .None
+        let layer = 0xffff_ffffu32; let mask = 0xffff_ffffu32; let terrain = true; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "from" { match val { .Null => { from = .None }, _ => { from = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "fromList" {
+                let .List { items } = val else { fail npc_err("coverFrom.fromList expects array") }
+                for j in 0u64..items.len() { from_list.push(TargetRef.from_json(items[j])?) }
+            }
+            else if k == "any" { any = json_as_bool(val, k)? }
+            else if k == "offset" { match val { .Null => { offset = .None }, _ => { offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "targetOffset" { match val { .Null => { target_offset = .None }, _ => { target_offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "layer" { layer = json_as_u32(val, k)? }
+            else if k == "mask" { mask = json_as_u32(val, k)? }
+            else if k == "terrain" { terrain = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown coverFrom field '${k}'") }
+        }
+        return Criterion.CoverFrom { name: move name, from: move from, from_list: move from_list, any, offset, target_offset, layer, mask, terrain, filter, weight }
+    }
+    if kind == "lineOfSight" {
+        let name: Option<str> = .None; let to_opt: Option<TargetRef> = .None; let want = true
+        let offset: Option<f32> = .None; let target_offset: Option<f32> = .None
+        let layer = 0xffff_ffffu32; let mask = 0xffff_ffffu32; let terrain = true; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "to" { to_opt = .Some(TargetRef.from_json(val)?) }
+            else if k == "want" { want = json_as_bool(val, k)? }
+            else if k == "offset" { match val { .Null => { offset = .None }, _ => { offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "targetOffset" { match val { .Null => { target_offset = .None }, _ => { target_offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "layer" { layer = json_as_u32(val, k)? }
+            else if k == "mask" { mask = json_as_u32(val, k)? }
+            else if k == "terrain" { terrain = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown lineOfSight field '${k}'") }
+        }
+        let .Some(to) = to_opt else { fail npc_err("lineOfSight missing to") }
+        return Criterion.LineOfSight { name: move name, to: move to, want, offset, target_offset, layer, mask, terrain, filter, weight }
+    }
+    if kind == "exposure" {
+        let name: Option<str> = .None; let min: Option<f32> = .None; let max: Option<f32> = .None
+        let prefer: Option<f32> = .None; let offset: Option<f32> = .None; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "prefer" { match val { .Null => { prefer = .None }, _ => { prefer = .Some(json_as_f32(val, k)?) } } }
+            else if k == "offset" { match val { .Null => { offset = .None }, _ => { offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown exposure field '${k}'") }
+        }
+        return Criterion.Exposure { name: move name, min, max, prefer, offset, filter, weight }
+    }
+    if kind == "distance" {
+        let name: Option<str> = .None; let to: Option<TargetRef> = .None; let min: Option<f32> = .None
+        let max: Option<f32> = .None; let prefer: Option<f32> = .None; let planar = false; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "to" { match val { .Null => { to = .None }, _ => { to = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "prefer" { match val { .Null => { prefer = .None }, _ => { prefer = .Some(json_as_f32(val, k)?) } } }
+            else if k == "planar" { planar = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown distance field '${k}'") }
+        }
+        return Criterion.Distance { name: move name, to: move to, min, max, prefer, planar, filter, weight }
+    }
+    if kind == "facing" || kind == "dot" {
+        let name: Option<str> = .None; let of: Option<Reference> = .None; let to: Option<TargetRef> = .None
+        let direction: Option<[f32; 3]> = .None; let min: Option<f32> = .None; let max: Option<f32> = .None
+        let prefer: Option<f32> = .None; let planar = true; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "of" { match val { .Null => { of = .None }, _ => { of = .Some(Reference.from_json(val)?) } } }
+            else if k == "to" { match val { .Null => { to = .None }, _ => { to = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "direction" { match val { .Null => { direction = .None }, _ => { direction = .Some(json_as_vec3(val, k)?) } } }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "prefer" { match val { .Null => { prefer = .None }, _ => { prefer = .Some(json_as_f32(val, k)?) } } }
+            else if k == "planar" { planar = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown facing field '${k}'") }
+        }
+        return Criterion.Facing { name: move name, of: move of, to: move to, direction, min, max, prefer, planar, filter, weight }
+    }
+    if kind == "spacing" {
+        let name: Option<str> = .None; let team: Option<str> = .None; let tag: Option<str> = .None
+        let include_claimed_spots = false; let min: Option<f32> = .None; let max: Option<f32> = .None
+        let prefer: Option<f32> = .None; let planar = true; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "team" { match val { .Null => { team = .None }, _ => { team = .Some(json_as_str(val, k)?) } } }
+            else if k == "tag" { match val { .Null => { tag = .None }, _ => { tag = .Some(json_as_str(val, k)?) } } }
+            else if k == "includeClaimedSpots" { include_claimed_spots = json_as_bool(val, k)? }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "prefer" { match val { .Null => { prefer = .None }, _ => { prefer = .Some(json_as_f32(val, k)?) } } }
+            else if k == "planar" { planar = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown spacing field '${k}'") }
+        }
+        return Criterion.Spacing { name: move name, team: move team, tag: move tag, include_claimed_spots, min, max, prefer, planar, filter, weight }
+    }
+    if kind == "density" {
+        let name: Option<str> = .None; let radius = 4.0f32; let max_neighbors = 8.0f32
+        let team: Option<str> = .None; let tag: Option<str> = .None
+        let include_candidates = false; let include_claimed_spots = false; let planar = true
+        let min: Option<f32> = .None; let max: Option<f32> = .None
+        let modifier = ScoreModifier.default(); let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "radius" { radius = json_as_f32(val, k)? }
+            else if k == "maxNeighbors" { max_neighbors = json_as_f32(val, k)? }
+            else if k == "team" { match val { .Null => { team = .None }, _ => { team = .Some(json_as_str(val, k)?) } } }
+            else if k == "tag" { match val { .Null => { tag = .None }, _ => { tag = .Some(json_as_str(val, k)?) } } }
+            else if k == "includeCandidates" { include_candidates = json_as_bool(val, k)? }
+            else if k == "includeClaimedSpots" { include_claimed_spots = json_as_bool(val, k)? }
+            else if k == "planar" { planar = json_as_bool(val, k)? }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else if parse_score_modifier_field(mut modifier, k, val)? {}
+            else { fail npc_err("unknown density field '${k}'") }
+        }
+        return Criterion.Density {
+            name: move name, radius, max_neighbors, team: move team, tag: move tag,
+            include_candidates, include_claimed_spots, planar, min, max, modifier, filter, weight,
+        }
+    }
+    if kind == "lineOfSightCone" {
+        let name: Option<str> = .None; let from_opt: Option<TargetRef> = .None
+        let direction: Option<[f32; 3]> = .None; let half_angle_deg = 45.0f32; let max_range = 25.0f32
+        let want = true; let offset: Option<f32> = .None; let target_offset: Option<f32> = .None
+        let layer = 0xffff_ffffu32; let mask = 0xffff_ffffu32; let terrain = true
+        let modifier = ScoreModifier.default(); let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "from" || k == "to" { from_opt = .Some(TargetRef.from_json(val)?) }
+            else if k == "direction" { match val { .Null => { direction = .None }, _ => { direction = .Some(json_as_vec3(val, k)?) } } }
+            else if k == "halfAngleDeg" { half_angle_deg = json_as_f32(val, k)? }
+            else if k == "maxRange" { max_range = json_as_f32(val, k)? }
+            else if k == "want" { want = json_as_bool(val, k)? }
+            else if k == "offset" { match val { .Null => { offset = .None }, _ => { offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "targetOffset" { match val { .Null => { target_offset = .None }, _ => { target_offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "layer" { layer = json_as_u32(val, k)? }
+            else if k == "mask" { mask = json_as_u32(val, k)? }
+            else if k == "terrain" { terrain = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else if parse_score_modifier_field(mut modifier, k, val)? {}
+            else { fail npc_err("unknown lineOfSightCone field '${k}'") }
+        }
+        let .Some(from) = from_opt else { fail npc_err("lineOfSightCone missing from") }
+        return Criterion.LineOfSightCone {
+            name: move name, from: move from, direction, half_angle_deg, max_range, want,
+            offset, target_offset, layer, mask, terrain, modifier, filter, weight,
+        }
+    }
+    if kind == "coverQuality" {
+        let name: Option<str> = .None; let from: Option<TargetRef> = .None; let from_list = Vec.new<TargetRef>()
+        let low_offset = 0.9f32; let high_offset = 1.7f32; let peek_offset = 0.6f32
+        let target_offset: Option<f32> = .None
+        let layer = 0xffff_ffffu32; let mask = 0xffff_ffffu32; let terrain = true
+        let min_quality: Option<f32> = .None
+        let modifier = ScoreModifier.default(); let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "from" { match val { .Null => { from = .None }, _ => { from = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "fromList" {
+                let .List { items } = val else { fail npc_err("coverQuality.fromList expects array") }
+                for j in 0u64..items.len() { from_list.push(TargetRef.from_json(items[j])?) }
+            }
+            else if k == "lowOffset" { low_offset = json_as_f32(val, k)? }
+            else if k == "highOffset" { high_offset = json_as_f32(val, k)? }
+            else if k == "peekOffset" { peek_offset = json_as_f32(val, k)? }
+            else if k == "targetOffset" { match val { .Null => { target_offset = .None }, _ => { target_offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "layer" { layer = json_as_u32(val, k)? }
+            else if k == "mask" { mask = json_as_u32(val, k)? }
+            else if k == "terrain" { terrain = json_as_bool(val, k)? }
+            else if k == "minQuality" { match val { .Null => { min_quality = .None }, _ => { min_quality = .Some(json_as_f32(val, k)?) } } }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else if parse_score_modifier_field(mut modifier, k, val)? {}
+            else { fail npc_err("unknown coverQuality field '${k}'") }
+        }
+        return Criterion.CoverQuality {
+            name: move name, from: move from, from_list: move from_list,
+            low_offset, high_offset, peek_offset, target_offset, layer, mask, terrain,
+            min_quality, modifier, filter, weight,
+        }
+    }
+    if kind == "pathCostNormalized" {
+        let name: Option<str> = .None; let from: Option<TargetRef> = .None
+        let max_cost: Option<f32> = .None; let min: Option<f32> = .None; let max: Option<f32> = .None
+        let modifier = ScoreModifier {
+            clamp_min: .None, clamp_max: .None, remap_min: .None, remap_max: .None,
+            normalize: true, invert: false, curve: .InvLinear,
+        }
+        let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "from" { match val { .Null => { from = .None }, _ => { from = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "maxCost" { match val { .Null => { max_cost = .None }, _ => { max_cost = .Some(json_as_f32(val, k)?) } } }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else if parse_score_modifier_field(mut modifier, k, val)? {}
+            else { fail npc_err("unknown pathCostNormalized field '${k}'") }
+        }
+        return Criterion.PathCostNormalized { name: move name, from: move from, max_cost, min, max, modifier, filter, weight }
+    }
+    if kind == "flankAngle" {
+        let name: Option<str> = .None; let of_opt: Option<Reference> = .None
+        let ideal_angle_deg = 90.0f32; let tolerance_deg = 90.0f32
+        let min_angle_deg: Option<f32> = .None; let max_angle_deg: Option<f32> = .None
+        let planar = true; let modifier = ScoreModifier.default(); let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "of" || k == "target" { of_opt = .Some(Reference.from_json(val)?) }
+            else if k == "idealAngleDeg" { ideal_angle_deg = json_as_f32(val, k)? }
+            else if k == "toleranceDeg" { tolerance_deg = json_as_f32(val, k)? }
+            else if k == "minAngleDeg" { match val { .Null => { min_angle_deg = .None }, _ => { min_angle_deg = .Some(json_as_f32(val, k)?) } } }
+            else if k == "maxAngleDeg" { match val { .Null => { max_angle_deg = .None }, _ => { max_angle_deg = .Some(json_as_f32(val, k)?) } } }
+            else if k == "planar" { planar = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else if parse_score_modifier_field(mut modifier, k, val)? {}
+            else { fail npc_err("unknown flankAngle field '${k}'") }
+        }
+        let .Some(of) = of_opt else { fail npc_err("flankAngle missing of") }
+        return Criterion.FlankAngle {
+            name: move name, of: move of, ideal_angle_deg, tolerance_deg,
+            min_angle_deg, max_angle_deg, planar, modifier, filter, weight,
+        }
+    }
+    fail npc_err("unknown spots criterion kind '${kind}'")
+}
+
+pub struct SpotsQuery {
+    pub kind: Option<str>
+    pub actor: Option<Reference>
+    pub origin: Option<[f32; 3]>
+    pub from: Generator
+    pub criteria: Vec<Criterion>
+    pub limit: u64
+    pub max_candidates: u64
+    pub nav_profile: str
+    pub nav_budget: u64
+    pub eye_height: f32
+    pub include_rejected: bool
+}
+
+pub fn SpotsQuery.from_json(v: std.json.Value) -> SpotsQuery fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("spots query expects object") }
+    let kind: Option<str> = .None
+    let actor: Option<Reference> = .None
+    let origin: Option<[f32; 3]> = .None
+    let from_opt: Option<Generator> = .None
+    let criteria = Vec.new<Criterion>()
+    let limit = 8u64
+    let max_candidates = 32u64
+    let nav_profile: str = "walk"
+    let nav_budget = 1024u64
+    let eye_height = 1.2f32
+    let include_rejected = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "type" { match val { .Null => { kind = .None }, _ => { kind = .Some(json_as_str(val, k)?) } } }
+        else if k == "actor" { match val { .Null => { actor = .None }, _ => { actor = .Some(Reference.from_json(val)?) } } }
+        else if k == "origin" { match val { .Null => { origin = .None }, _ => { origin = .Some(json_as_vec3(val, k)?) } } }
+        else if k == "from" { from_opt = .Some(Generator.from_json(val)?) }
+        else if k == "criteria" {
+            let .List { items } = val else { fail npc_err("spots.criteria expects array") }
+            for j in 0u64..items.len() { criteria.push(Criterion.from_json(items[j])?) }
+        }
+        else if k == "limit" { limit = json_as_u64(val, k)? }
+        else if k == "maxCandidates" { max_candidates = json_as_u64(val, k)? }
+        else if k == "navProfile" { nav_profile = json_as_str(val, k)? }
+        else if k == "navBudget" { nav_budget = json_as_u64(val, k)? }
+        else if k == "eyeHeight" { eye_height = json_as_f32(val, k)? }
+        else if k == "includeRejected" { include_rejected = json_as_bool(val, k)? }
+        else { fail npc_err("unknown spots query field '${k}'") }
+    }
+    let .Some(from) = from_opt else { fail npc_err("spots query missing from") }
+    SpotsQuery {
+        kind: move kind, actor: move actor, origin, from: move from, criteria: move criteria,
+        limit, max_candidates, nav_profile, nav_budget, eye_height, include_rejected,
+    }
+}
+
+pub fn SpotsQuery.from_json_str(text: str) -> SpotsQuery fails { NpcError } {
+    SpotsQuery.from_json(parse_json_str(text)?)?
+}
+
+/// Returns the canonical generator kind name for an EQS 2.0 `SpotsQuery`.
+@deterministic
+pub fn Generator.kind_name(g: Generator) -> str {
+    match g {
+        .NavRing { .. } => "navRing"
+        .NavGrid { .. } => "navGrid"
+        .Spots { .. } => "spots"
+        .Actors { .. } => "actors"
+        .Donut { .. } => "donut"
+        .Cone { .. } => "cone"
+        .PathingGrid { .. } => "pathingGrid"
+    }
+}
+
+/// Returns the canonical criterion kind name for an EQS 2.0 `Criterion`.
+@deterministic
+pub fn Criterion.kind_name(c: Criterion) -> str {
+    match c {
+        .Reachable { .. } => "reachable"
+        .PathCost { .. } => "pathCost"
+        .CoverFrom { .. } => "coverFrom"
+        .LineOfSight { .. } => "lineOfSight"
+        .Exposure { .. } => "exposure"
+        .Distance { .. } => "distance"
+        .Facing { .. } => "facing"
+        .Spacing { .. } => "spacing"
+        .Density { .. } => "density"
+        .LineOfSightCone { .. } => "lineOfSightCone"
+        .CoverQuality { .. } => "coverQuality"
+        .FlankAngle { .. } => "flankAngle"
+        .PathCostNormalized { .. } => "pathCostNormalized"
+    }
+}
+
+/// Canonical inspection summary JSON for a validated EQS 2.0 `SpotsQuery` template.
+pub fn SpotsQuery.describe_json(q: SpotsQuery, id: str, raw_json: str) -> str {
+    let ckinds = Vec.with_capacity<str>(q.criteria.len())
+    for i in 0u64..q.criteria.len() { ckinds.push(q.criteria[i].kind_name()) }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"criteriaCount\":"); out.push_u64(q.criteria.len())
+    out.push_str(",\"criteriaKinds\":"); push_json_str_vec(mut out, ckinds.view_of())
+    out.push_str(",\"digest\":"); push_json_str(mut out, pe_codec.digest_str(raw_json))
+    out.push_str(",\"eyeHeight\":"); push_json_f32(mut out, q.eye_height)
+    out.push_str(",\"generator\":"); push_json_str(mut out, q.from.kind_name())
+    out.push_str(",\"id\":"); push_json_str(mut out, id)
+    out.push_str(",\"includeRejected\":"); out.push_str(if q.include_rejected { "true" } else { "false" })
+    out.push_str(",\"limit\":"); out.push_u64(q.limit)
+    out.push_str(",\"maxCandidates\":"); out.push_u64(q.max_candidates)
+    out.push_str(",\"navBudget\":"); out.push_u64(q.nav_budget)
+    out.push_str(",\"navProfile\":"); push_json_str(mut out, q.nav_profile)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Merges a JSON object of runtime overrides onto a named EQS 2.0 `SpotsQuery` template
+/// (when `"template": "<id>"` is provided) and validates the resulting `SpotsQuery`.
+pub fn resolve_spots_query_with_templates(
+    v: std.json.Value,
+    templates_json: pe_codec.SortedMap<str>,
+) -> SpotsQuery fails { NpcError } {
+    if json_get_field(v, "template") is .Some(.Str { value: tname }) {
+        let .Some(raw_tpl) = templates_json.get_view(tname) else {
+            fail npc_err("unknown EQS template '${tname}' in play.npc.eqsTemplates")
+        }
+        let tpl_val = parse_json_str(raw_tpl.to_owned())?
+        let .Object { keys: tk, values: tv } = tpl_val else {
+            fail npc_err("EQS template '${tname}' must be a JSON object")
+        }
+        let .Object { keys: ok, values: ov } = v else {
+            fail npc_err("spots query expects object")
+        }
+        let mk = Vec.with_capacity<str>(tk.len() + ok.len())
+        let mv = Vec.with_capacity<std.json.Value>(tk.len() + ok.len())
+        for i in 0u64..tk.len() {
+            let k = tk[i]
+            let overridden = false
+            for j in 0u64..ok.len() {
+                if ok[j] == k { overridden = true; break }
+            }
+            if !overridden {
+                mk.push(k.clone())
+                mv.push(tv[i].clone())
+            }
+        }
+        for j in 0u64..ok.len() {
+            let k = ok[j]
+            if k == "template" { continue }
+            mk.push(k.clone())
+            mv.push(ov[j].clone())
+        }
+        let merged = std.json.Value.Object { keys: move mk.items, values: move mv.items }
+        let q = SpotsQuery.from_json(merged)?
+        q.validate()?
+        return q
+    }
+    let q = SpotsQuery.from_json(v)?
+    q.validate()?
+    q
+}
+
+@derive(Eq, Show)
+pub struct CriterionScore {
+    pub name: str
+    pub kind: str
+    pub passed: bool
+    pub score: f32
+    pub weighted: f32
+    pub raw: Option<f32>
+    pub blocker: Option<str>
+    pub nearest: Option<str>
+}
+
+pub fn CriterionScore.clone_cs(c: CriterionScore) -> CriterionScore {
+    CriterionScore {
+        name: c.name.clone(), kind: c.kind.clone(), passed: c.passed,
+        score: c.score, weighted: c.weighted, raw: c.raw,
+        blocker: match c.blocker { .Some(s) => .Some(s.clone()), .None => .None },
+        nearest: match c.nearest { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+@derive(Eq)
+pub struct ScoredCandidate {
+    pub rank: u64
+    pub id: Option<str>
+    pub owner: Option<str>
+    pub position: [f32; 3]
+    pub facing: Option<[f32; 3]>
+    pub tags: Vec<str>
+    pub claimed: Option<u32>
+    pub capacity: Option<u32>
+    pub available: Option<u32>
+    pub score: f32
+    pub breakdown: Vec<CriterionScore>
+}
+
+@derive(Eq, Show)
+pub struct RejectedCandidate {
+    pub id: Option<str>
+    pub position: [f32; 3]
+    pub reason: str
+    pub breakdown: Vec<CriterionScore>
+}
+
+@derive(Eq)
+pub struct SpotsReport {
+    pub kind: str
+    pub origin: [f32; 3]
+    pub evaluated: u64
+    pub passed: u64
+    pub returned: u64
+    pub expansions: u64
+    pub rays: u64
+    pub budget_exhausted: bool
+    pub candidates: Vec<ScoredCandidate>
+    pub rejected: Vec<RejectedCandidate>
+}

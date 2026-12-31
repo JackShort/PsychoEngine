@@ -1,0 +1,450 @@
+/// The expressions, calls and built-in functions of a running recipe.
+namespace pe_fluid_studio
+
+fn Evaluator.eval_expr(mut ev: Evaluator, eid: u64) -> RVal fails { Fault } {
+    let line = ev.exprs[eid].line
+    ev.step(line)?
+    match ev.exprs[eid].kind {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Bool { val } => .Bool { val }
+        .Num { val } => .Num { val }
+        .Str { val } => .Str { val: val.clone() }
+        .Tpl { raw } => {
+            let r = raw.clone()
+            ev.eval_template(r, line)?
+        }
+        .Ident { name } => {
+            let nm = name.clone()
+            match ev.lookup(nm) {
+                .Some(v) => v
+                .None => fail Fault.new("recipe_failed", "`${nm}` is not defined").with_fix("guide \"fluid api\" lists every function.").at_line(line)
+            }
+        }
+        .Arr { items } => {
+            let specs = Vec.with_capacity<(bool, u64)>(items.len())
+            for i in 0u64..items.len() { specs.push((items[i].spread, items[i].expr)) }
+            let out = Vec.new<RVal>()
+            for i in 0u64..specs.len() {
+                let v = ev.eval_expr(specs[i].1)?
+                if specs[i].0 {
+                    match v {
+                        .Arr { items: sub } => {
+                            for j in 0u64..sub.len() { out.push(sub[j].clone_val()) }
+                        }
+                        _ => fail Fault.new("recipe_failed", "Spread requires an array").at_line(line)
+                    }
+                } else {
+                    out.push(move v)
+                }
+            }
+            .Arr { items: move out }
+        }
+        .Obj { props } => {
+            let specs = Vec.with_capacity<(bool, str, u64)>(props.len())
+            for i in 0u64..props.len() { specs.push((props[i].spread, props[i].key.clone(), props[i].val)) }
+            let m = pe_codec.SortedMap.new<RVal>()
+            for i in 0u64..specs.len() {
+                let v = ev.eval_expr(specs[i].2)?
+                if specs[i].0 {
+                    match v {
+                        .Obj { map: sm } => {
+                            for j in 0u64..sm.len() {
+                                if sm.val_at_view(j) is .Some(sv) {
+                                    let _ = m.insert((sm.key_at(j) ?? "").to_owned(), sv.clone_val())
+                                }
+                            }
+                        }
+                        _ => fail Fault.new("recipe_failed", "Object spread requires an object").at_line(line)
+                    }
+                } else {
+                    let _ = m.insert(specs[i].1.clone(), move v)
+                }
+            }
+            .Obj { map: move m }
+        }
+        .Unary { op, arg } => {
+            let v = ev.eval_expr(arg)?
+            if op == OP_NEG { .Num { val: -(v.as_num()) } }
+            else if op == OP_POS { .Num { val: v.as_num() } }
+            else { .Bool { val: !v.truthy() } }
+        }
+        .Binary { op, left, right } => {
+            if op == OP_AND {
+                let lv = ev.eval_expr(left)?
+                if !lv.truthy() { return lv }
+                return ev.eval_expr(right)?
+            }
+            if op == OP_OR {
+                let lv = ev.eval_expr(left)?
+                if lv.truthy() { return lv }
+                return ev.eval_expr(right)?
+            }
+            let lv = ev.eval_expr(left)?
+            let rv = ev.eval_expr(right)?
+            if op == OP_ADD {
+                if (lv is .Str { .. }) || (rv is .Str { .. }) {
+                    let s = lv.to_text(); s.push(rv.to_text()); return .Str { val: s }
+                }
+                return .Num { val: lv.as_num() + rv.as_num() }
+            }
+            if op == OP_SUB { return .Num { val: lv.as_num() - rv.as_num() } }
+            if op == OP_MUL { return .Num { val: lv.as_num() * rv.as_num() } }
+            if op == OP_DIV { return .Num { val: lv.as_num() / rv.as_num() } }
+            if op == OP_MOD { return .Num { val: lv.as_num() % rv.as_num() } }
+            if op == OP_EQ { return .Bool { val: rval_eq(lv, rv) } }
+            if op == OP_NEQ { return .Bool { val: !rval_eq(lv, rv) } }
+            if op == OP_LT { return .Bool { val: lv.as_num() < rv.as_num() } }
+            if op == OP_LTE { return .Bool { val: lv.as_num() <= rv.as_num() } }
+            if op == OP_GT { return .Bool { val: lv.as_num() > rv.as_num() } }
+            .Bool { val: lv.as_num() >= rv.as_num() }
+        }
+        .Ternary { cond, then_e, else_e } => {
+            if ev.eval_expr(cond)?.truthy() { ev.eval_expr(then_e)? } else { ev.eval_expr(else_e)? }
+        }
+        .Member { obj, prop } => {
+            let pr = prop.clone()
+            let ov = ev.eval_expr(obj)?
+            match ov {
+                .Obj { map } => match map.get_view(pr) {
+                    .Some(v) => v.clone_val()
+                    .None => .Undefined
+                }
+                .Arr { items } => if pr == "length" { .Num { val: items.len().to_f64() } } else { .Undefined }
+                .MathNs => if pr == "PI" { .Num { val: pe_math.PI_F64 } } else { .Undefined }
+                _ => .Undefined
+            }
+        }
+        .Index { obj, idx } => {
+            let ov = ev.eval_expr(obj)?
+            let iv = ev.eval_expr(idx)?
+            match ov {
+                .Arr { items } => {
+                    let k = iv.as_num().to_i64()
+                    if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
+                }
+                .Obj { map } => match map.get_view(iv.to_text()) {
+                    .Some(v) => v.clone_val()
+                    .None => .Undefined
+                }
+                _ => .Undefined
+            }
+        }
+        .Assign { op, target, val } => {
+            let rv = ev.eval_expr(val)?
+            if ev.exprs[target].kind is .Ident { name } {
+                let nm = name.clone()
+                let next_v: RVal = if op == OP_ASSIGN {
+                    move rv
+                } else {
+                    let cur = ev.lookup(nm) ?? RVal.Undefined
+                    let a = cur.as_num(); let b = rv.as_num()
+                    if op == OP_ADD_ASSIGN { RVal.Num { val: a + b } }
+                    else if op == OP_SUB_ASSIGN { RVal.Num { val: a - b } }
+                    else if op == OP_MUL_ASSIGN { RVal.Num { val: a * b } }
+                    else { RVal.Num { val: a / b } }
+                }
+                let ret = next_v.clone_val()
+                ev.assign_var(nm, move next_v)
+                return ret
+            }
+            fail Fault.new("recipe_failed", "Invalid assignment target").at_line(line)
+        }
+        .Update { op, prefix, target } => {
+            if ev.exprs[target].kind is .Ident { name } {
+                let nm = name.clone()
+                let cur = (ev.lookup(nm) ?? .Num { val: 0.0 }).as_num()
+                let nxt = if op == OP_INC { cur + 1.0 } else { cur - 1.0 }
+                ev.assign_var(nm, .Num { val: nxt })
+                return .Num { val: if prefix { nxt } else { cur } }
+            }
+            fail Fault.new("recipe_failed", "Invalid update target").at_line(line)
+        }
+        .Arrow { .. } => .Arrow { expr_id: eid }
+        .Call { callee, args } => {
+            let arg_ids = Vec.with_capacity<u64>(args.len())
+            for i in 0u64..args.len() { arg_ids.push(args[i]) }
+            // Method call `obj.method(args)`
+            if ev.exprs[callee].kind is .Member { obj, prop } {
+                let pr = prop.clone()
+                let obj_id = obj
+                let ov = ev.eval_expr(obj_id)?
+                let eval_args = Vec.with_capacity<RVal>(arg_ids.len())
+                for i in 0u64..arg_ids.len() { eval_args.push(ev.eval_expr(arg_ids[i])?) }
+                return ev.call_method(obj_id, move ov, pr, move eval_args, line)?
+            }
+            let fn_val = ev.eval_expr(callee)?
+            let eval_args = Vec.with_capacity<RVal>(arg_ids.len())
+            for i in 0u64..arg_ids.len() { eval_args.push(ev.eval_expr(arg_ids[i])?) }
+            ev.call_value(move fn_val, move eval_args, line)?
+        }
+    }
+}
+
+priv fn rval_eq(a: RVal, b: RVal) -> bool {
+    match (a, b) {
+        (.Undefined, .Undefined) => true
+        (.Null, .Null) => true
+        (.Bool { val: x }, .Bool { val: y }) => x == y
+        (.Num { val: x }, .Num { val: y }) => x == y
+        (.Str { val: x }, .Str { val: y }) => x == y
+        _ => false
+    }
+}
+
+priv fn Evaluator.call_method(mut ev: Evaluator, obj_id: u64, move ov: RVal, prop: str, move args: Vec<RVal>, line: u32) -> RVal fails { Fault } {
+    match move ov {
+        .Shape { opts } => {
+            let next = opts
+            if prop == "at" || prop == "turn" {
+                if args.len() == 1u64 {
+                    let _ = next.insert(prop.clone(), args[0u64].clone_val())
+                } else {
+                    let _ = next.insert(prop.clone(), .Arr { items: move args })
+                }
+                return .Shape { opts: move next }
+            }
+            if prop == "path" {
+                let kv: RVal = if args.len() > 0u64 { args[0u64].clone_val() } else { RVal.Undefined }
+                let _ = next.insert("path", move kv)
+                return .Shape { opts: move next }
+            }
+            fail Fault.new("recipe_failed", "Shape has no method `${prop}`").at_line(line)
+        }
+        .MathNs => {
+            let a0 = if args.len() > 0u64 { args[0u64].as_num() } else { 0.0 }
+            let a1 = if args.len() > 1u64 { args[1u64].as_num() } else { 0.0 }
+            if prop == "sin" { return .Num { val: std.f64.sin(a0) } }
+            if prop == "cos" { return .Num { val: std.f64.cos(a0) } }
+            if prop == "tan" { return .Num { val: std.f64.tan(a0) } }
+            if prop == "abs" { return .Num { val: std.f64.abs(a0) } }
+            if prop == "sqrt" { return .Num { val: std.f64.sqrt(a0) } }
+            if prop == "pow" { return .Num { val: std.f64.pow(a0, a1) } }
+            if prop == "exp" { return .Num { val: std.f64.exp(a0) } }
+            if prop == "log" { return .Num { val: std.f64.ln(a0) } }
+            if prop == "floor" { return .Num { val: std.f64.floor(a0) } }
+            if prop == "ceil" { return .Num { val: std.f64.ceil(a0) } }
+            if prop == "round" { return .Num { val: std.f64.round(a0) } }
+            if prop == "atan2" { return .Num { val: std.f64.atan2(a0, a1) } }
+            if prop == "hypot" { return .Num { val: std.f64.sqrt(a0 * a0 + a1 * a1) } }
+            if prop == "min" {
+                let best = a0
+                for i in 1u64..args.len() { let v = args[i].as_num(); if v < best { best = v } }
+                return .Num { val: best }
+            }
+            if prop == "max" {
+                let best = a0
+                for i in 1u64..args.len() { let v = args[i].as_num(); if v > best { best = v } }
+                return .Num { val: best }
+            }
+            if prop == "random" {
+                fail Fault.new("recipe_failed", "Recipes have no unseeded randomness. Use random(seed), which returns a function").at_line(line)
+            }
+            fail Fault.new("recipe_failed", "Math.${prop} is not supported").at_line(line)
+        }
+        .ConsoleNs => {
+            if prop == "log" {
+                let s = ""
+                for i in 0u64..args.len() {
+                    if i > 0u64 { s.push(" ") }
+                    s.push(args[i].to_text())
+                }
+                ev.reserve(s.len(), line)?
+                ev.logs.push(move s)
+                return .Undefined
+            }
+            .Undefined
+        }
+        .Arr { items } => {
+            if prop == "push" {
+                let out = items
+                for i in 0u64..args.len() { out.push(args[i].clone_val()) }
+                let new_len = out.len().to_f64()
+                if ev.exprs[obj_id].kind is .Ident { name } {
+                    let nm = name.clone()
+                    ev.assign_var(nm, .Arr { items: move out })
+                }
+                return .Num { val: new_len }
+            }
+            fail Fault.new("recipe_failed", "Array has no method `${prop}`").at_line(line)
+        }
+        _ => fail Fault.new("recipe_failed", "Cannot call method `${prop}`").at_line(line)
+    }
+}
+
+priv fn Evaluator.call_value(mut ev: Evaluator, move fv: RVal, move args: Vec<RVal>, line: u32) -> RVal fails { Fault } {
+    match move fv {
+        .Rng { idx } => {
+            let (ns, v) = mulberry32_next(ev.rngs[idx])
+            ev.rngs[idx] = ns
+            .Num { val: v }
+        }
+        .Arrow { expr_id } => {
+            let ps = Vec.new<str>()
+            let be_opt: Option<u64> = .None
+            let bs = Vec.new<u64>()
+            if ev.exprs[expr_id].kind is .Arrow { params, body_expr, body_stmts } {
+                for i in 0u64..params.len() { ps.push(params[i].clone()) }
+                be_opt = body_expr
+                for i in 0u64..body_stmts.len() { bs.push(body_stmts[i]) }
+            }
+            ev.push_scope()
+            for i in 0u64..ps.len() {
+                let v: RVal = if i < args.len() { args[i].clone_val() } else { RVal.Undefined }
+                ev.define(ps[i], move v)
+            }
+            let res: RVal = match be_opt {
+                .Some(be) => ev.eval_expr(be)?
+                .None => {
+                    let ret: RVal = .Undefined
+                    for i in 0u64..bs.len() {
+                        match ev.eval_stmt(bs[i])? {
+                            .Return { val } => { ret = move val; break }
+                            _ => {}
+                        }
+                    }
+                    ret
+                }
+            }
+            ev.pop_scope()
+            res
+        }
+        .Builtin { name } => ev.call_builtin(name, move args, line)?
+        _ => fail Fault.new("recipe_failed", "Value is not callable").at_line(line)
+    }
+}
+
+priv fn rval_type_name(v: RVal) -> str {
+    match v {
+        .Num { .. } => "number"
+        .Str { .. } => "string"
+        .Bool { .. } => "boolean"
+        .Obj { .. } | .Arr { .. } | .Null => "object"
+        _ => "undefined"
+    }
+}
+
+priv fn Evaluator.call_builtin(mut ev: Evaluator, name: str, move args: Vec<RVal>, line: u32) -> RVal fails { Fault } {
+    if name == "params" {
+        if ev.asked_params {
+            fail Fault.new("params_twice", "params() may be called once.").with_fix("Put every value into one call.").at_line(line)
+        }
+        ev.asked_params = true
+        if args.len() == 0u64 {
+            fail Fault.new("wrong_type", "params() takes an object with a value for each name.").with_fix("params({ height: 1.2 })").at_line(line)
+        }
+        let .Obj { map: own } = args[0u64] else {
+            fail Fault.new("wrong_type", "params() takes an object with a value for each name.").with_fix("params({ height: 1.2 })").at_line(line)
+        }
+        let out = pe_codec.SortedMap.new<RVal>()
+        for i in 0u64..own.len() {
+            let k = (own.key_at(i) ?? "").to_owned()
+            let .Some(ov) = own.val_at_view(i) else { continue }
+            let clean_j = rval_to_json(ov, line, "params().${k}")?
+            let _ = ev.declared.insert(k.clone(), move clean_j)
+            match ev.given.get_view(k) {
+                .Some(gv) => {
+                    let grv = json_to_rval(gv)
+                    let t_own = rval_type_name(ov)
+                    let t_giv = rval_type_name(grv)
+                    if t_giv != t_own {
+                        fail Fault.new("bad_param", "The parameter ${k} is ${gv.encode()}, and the recipe has ${ov.to_text()}.")
+                            .with_fix("Pass a ${t_own}.").at_line(line)
+                    }
+                    let _ = out.insert(k, move grv)
+                }
+                .None => { let _ = out.insert(k, ov.clone_val()) }
+            }
+        }
+        return .Obj { map: move out }
+    }
+    if name == "random" {
+        let seed = if args.len() > 0u64 { args[0u64].as_num() } else { 1.0 }
+        let idx = ev.rngs.len()
+        ev.rngs.push(mulberry32_init(seed))
+        return .Rng { idx }
+    }
+    // Shapes
+    if name == "sphere" || name == "box" || name == "capsule" || name == "ring" || name == "cone" {
+        let pnames: Vec<str> = if name == "sphere" {
+            let v = Vec.new<str>(); v.push("radius"); v
+        } else if name == "box" {
+            let v = Vec.new<str>(); v.push("x"); v.push("y"); v.push("z"); v
+        } else if name == "capsule" {
+            let v = Vec.new<str>(); v.push("radius"); v.push("height"); v
+        } else if name == "ring" {
+            let v = Vec.new<str>(); v.push("radius"); v.push("thick"); v
+        } else {
+            let v = Vec.new<str>(); v.push("radius"); v.push("top"); v.push("height"); v
+        }
+        if args.len() > pnames.len() {
+            fail Fault.new("extra_argument", "${name}() takes ${pnames.len()} values, but got ${args.len()} values.").at_line(line)
+        }
+        let m = pe_codec.SortedMap.new<RVal>()
+        let _ = m.insert("kind", .Str { val: name.clone() })
+        let _ = m.insert("line", .Num { val: line.to_f64() })
+        for i in 0u64..args.len() {
+            let _ = m.insert(pnames[i].clone(), args[i].clone_val())
+        }
+        return .Shape { opts: move m }
+    }
+    if name == "model" {
+        if args.len() > 2u64 {
+            fail Fault.new("wrong_type", "model() takes the id of a model and then options in { }.").with_fix("model(\"log\", { scale: 1 })").at_line(line)
+        }
+        let m = pe_codec.SortedMap.new<RVal>()
+        if args.len() == 2u64 {
+            match args[1u64] {
+                .Obj { map: opts } => {
+                    for i in 0u64..opts.len() {
+                        if opts.val_at_view(i) is .Some(ov) {
+                            let _ = m.insert((opts.key_at(i) ?? "").to_owned(), ov.clone_val())
+                        }
+                    }
+                }
+                _ => fail Fault.new("wrong_type", "model() takes the id of a model and then options in { }.").with_fix("model(\"log\", { scale: 1 })").at_line(line)
+            }
+        }
+        let _ = m.insert("kind", .Str { val: "model" })
+        let _ = m.insert("line", .Num { val: line.to_f64() })
+        let id_v: RVal = if args.len() > 0u64 { args[0u64].clone_val() } else { RVal.Undefined }
+        let _ = m.insert("id", move id_v)
+        return .Shape { opts: move m }
+    }
+
+    // `say(fn, names)` commands
+    let pnames = Vec.new<str>()
+    if name == "source" || name == "burst" || name == "collider" {
+        pnames.push("name"); pnames.push("shape")
+    } else if name == "ground" {
+        pnames.push("y")
+    } else if name == "wind" {
+        pnames.push("velocity")
+    }
+    let has_opts = args.len() > 0u64 && (args[args.len() - 1u64] is .Obj { .. })
+    let pos_count = if has_opts { args.len() - 1u64 } else { args.len() }
+    if pos_count > pnames.len() {
+        fail Fault.new("extra_argument", "${name}() got ${args.len()} values.").at_line(line)
+    }
+    let obj = std.json.object()
+    for i in 0u64..pos_count {
+        obj.push(pnames[i], rval_to_json(args[i], line, "${name}() ${pnames[i]}")?)
+    }
+    if has_opts {
+        if args[args.len() - 1u64] is .Obj { map: opts } {
+            for i in 0u64..opts.len() {
+                let k = (opts.key_at(i) ?? "").to_owned()
+                if opts.val_at_view(i) is .Some(ov) {
+                    obj.push(k, rval_to_json(ov, line, "${name}() ${k}")?)
+                }
+            }
+        }
+    }
+    if ev.said.len() >= ev.max_calls {
+        fail Fault.new("too_slow", "The recipe exceeded its call limit.").with_fix("Reduce procedural source count.").at_line(line)
+    }
+    let all = obj.finish()
+    ev.reserve(name.len() + all.encode().len(), line)?
+    ev.said.push(SaidCall { fn_name: name.clone(), line, all: move all })
+    .Undefined
+}

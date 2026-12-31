@@ -1,0 +1,422 @@
+/// Inspects the sound of a film and compares two soundtracks.
+namespace pe_cinema
+
+// ============================================================================
+// Audio Inspection (`plugins/cinema/src/audio.rs::inspect`)
+// ============================================================================
+
+priv fn truncate_chars(s: str, max_len: u64) -> (str, bool) {
+    let bs: [u8] = s
+    if bs.len() <= max_len { return (s.clone(), false) }
+    // Walk UTF-8 boundary cleanly
+    let cut = max_len
+    while cut > 0u64 && (bs[cut] & 0xc0u8) == 0x80u8 { cut -= 1u64 }
+    (s[0u64..cut].clone(), true)
+}
+
+/// Exact port of `plugins/cinema/src/audio.rs::inspect` over verified receipt, ledger & WAV bytes.
+pub fn inspect_film_audio(
+    plan_id: str,
+    build_id: str,
+    take_integrity: str,
+    seq: Sequence,
+    cfg: PlanSettings,
+    receipt: std.json.Value,
+    ledger: std.json.Value,
+    pcm: [u8],
+    a: std.json.Value,
+) -> std.json.Value fails { CinemaError } {
+    if !cfg.has("wav") { fail cin_err("this plan has no PCM master") }
+    let stem = jread_str(a, "stem", "master", "film.audio")?
+    let stem_ok = stem == "master" || for si in 0u64..cfg.stems.len() {
+        if cfg.stems[si] == stem { break true }
+    } else { false }
+    if !stem_ok { fail cin_err("unknown stem ${stem}") }
+    let view = jread_str(a, "view", "frames", "film.audio")?
+    if view != "frames" && view != "cues" { fail cin_err("select frames or cues") }
+    let filter: Option<str> = match jread_opt_str(a, "cue", "film.audio")? {
+        .Some(c) => {
+            if !pe_plugin.valid_id(c) { fail cin_err("invalid cue filter ${c}") }
+            .Some(c)
+        }
+        .None => .None
+    }
+    let selected = requested_frames_for_plan(seq, cfg, a)?
+    let unique = Vec.with_capacity<u32>(selected.len())
+    for i in 0u64..selected.len() { unique.push(selected[i]) }
+    sort_and_dedup_u32(mut unique)
+    let offset = jread_u64(a, "offset", 0u64, "film.audio")?
+    let limit = jread_u64(a, "limit", 16u64, "film.audio")?
+    if limit > 64u64 { fail cin_err("page size above 64") }
+
+    let start = seq.sample(cfg.range[0u64])
+    let end = seq.sample(cfg.range[1u64])
+    let total_samples = end - start
+    let waves = if stem == "master" { "mix.wav" } else { "stems/${stem}.wav" }
+    validate_wav(pcm, total_samples)?
+
+    let l_orig = jread_u64(ledger, "origin", total_samples + 1u64, "mix.json")?
+    let l_samp = jread_u64(ledger, "samples", 0u64, "mix.json")?
+    let l_mix = match jget(ledger, "mix") { .Some(v) => move v, .None => jnull() }
+    let r_rep = match jget(receipt, "report") { .Some(v) => move v, .None => jnull() }
+    if l_orig != start || l_samp != total_samples || !jequal(l_mix, r_rep) {
+        fail cin_err("audio ledger disagrees with the receipt")
+    }
+    let stem_report = match jget(r_rep, stem) { .Some(v) => move v, .None => jnull() }
+    let events = match jget(ledger, "events") {
+        .Some(.List { items }) => move items
+        _ => fail cin_err("missing audio ledger")
+    }
+    if events.len() > 16384u64
+        || jread_u64(stem_report, "samples", 0u64, "report")? != total_samples
+        || jread_u32(stem_report, "channels", 0u32, "report")? != 2u32
+        || jread_u32(stem_report, "rate", 0u32, "report")? != 48000u32 {
+        fail cin_err("invalid mix metadata")
+    }
+
+    let prior: u64 = 0u64
+    let preroll: u64 = 0u64
+    let seen_ids = pe_codec.SortedMap.new<u8>()
+    let cue_counts = pe_codec.SortedMap.new<u32>()
+    let matched_cues_frame = Vec.new<u32>()
+    let matched_cues_sample = Vec.new<u64>()
+    let matched_cues_ev = Vec.new<std.json.Value>()
+    for ei in 0u64..events.len() {
+        let ev = events[ei]
+        let samp = jread_u64(ev, "sample", end + 1u64, "event")?
+        let eid = jread_str(ev, "id", "", "event")?
+        let dedup_k = "${eid}@${samp}"
+        if samp < prior || samp >= end || eid.is_empty() || seen_ids.contains(dedup_k) {
+            fail cin_err("invalid cue sequence")
+        }
+        let _ = seen_ids.insert(dedup_k, 1u8)
+        prior = samp
+        if samp < start {
+            preroll += 1u64
+            continue
+        }
+        if filter is .Some(fk) {
+            let ev_cue = jread_str(ev, "cue", "", "event")?
+            if ev_cue != fk { continue }
+        }
+        // Partition point in cfg.frames where seq.sample(f + 1) > samp
+        let f_idx: u64 = 0u64
+        while f_idx < cfg.frames.len() && seq.sample(cfg.frames[f_idx] + 1u32) <= samp {
+            f_idx += 1u64
+        }
+        if f_idx >= cfg.frames.len() { fail cin_err("invalid sample index") }
+        let f = cfg.frames[f_idx]
+        if !sorted_u32_contains_audio(unique.view_of(), f) { continue }
+        let fk = "${f}"
+        let prev_c = match cue_counts.remove(fk) { .Some(v) => v, .None => 0u32 }
+        let _ = cue_counts.insert(fk, prev_c + 1u32)
+        matched_cues_frame.push(f)
+        matched_cues_sample.push(samp)
+        matched_cues_ev.push(jclone(ev))
+    }
+
+    let n = if view == "frames" { selected.len() } else { matched_cues_ev.len() }
+    if offset > n { fail cin_err("offset outside selection") }
+    let last = if offset + limit < n { offset + limit } else { n }
+
+    let whole = PcmMeter.new()
+    let frame_rows = pe_codec.SortedMap.new<std.json.Value>()
+    for ui in 0u64..unique.len() {
+        let f = unique[ui]
+        let lo = seq.sample(f)
+        let hi = seq.sample(f + 1u32)
+        let b0 = 44u64 + 4u64 * (lo - start)
+        let b1 = 44u64 + 4u64 * (hi - start)
+        let meter = PcmMeter.new()
+        meter.read(pcm[b0..b1], lo)
+        whole.add(meter)
+        let fo = JObj.new()
+        fo.put("frame", ju32(f))
+        fo.put("timecode", jstr(timecode(f, seq.fps)))
+        fo.put("startSample", ju64(lo))
+        fo.put("endSample", ju64(hi))
+        fo.put("fileSample", ju64(lo - start))
+        let cc = match cue_counts.get_view("${f}") { .Some(v) => v, .None => 0u32 }
+        fo.put("cues", ju32(cc))
+        fo.put("pcm", meter.report())
+        let _ = frame_rows.insert("${f}", fo.build())
+    }
+
+    let rows = Vec.with_capacity<std.json.Value>(last - offset)
+    if view == "frames" {
+        for i in offset..last {
+            let f = selected[i]
+            if frame_rows.get_view("${f}") is .Some(rv) {
+                rows.push(jclone(rv))
+            }
+        }
+    } else {
+        for i in offset..last {
+            let f = matched_cues_frame[i]
+            let samp = matched_cues_sample[i]
+            let ev = matched_cues_ev[i]
+            let ro = JObj.new()
+            ro.put("frame", ju32(f))
+            ro.put("timecode", jstr(timecode(f, seq.fps)))
+            ro.put("id", match jget(ev, "id") { .Some(v) => move v, .None => jnull() })
+            ro.put("cue", match jget(ev, "cue") { .Some(v) => move v, .None => jnull() })
+            ro.put("sourceTick", match jget(ev, "tick") { .Some(v) => move v, .None => jnull() })
+            ro.put("actor", match jget(ev, "actor") { .Some(v) => move v, .None => jnull() })
+            ro.put("bus", match jget(ev, "bus") { .Some(v) => move v, .None => jnull() })
+            ro.put("sample", ju64(samp))
+            ro.put("fileSample", ju64(samp - start))
+            ro.put("inFrame", ju64(samp - seq.sample(f)))
+            match jget(ev, "caption") {
+                .Some(.Str { value: cap }) => {
+                    let (tr, truncated) = truncate_chars(cap, 240u64)
+                    ro.put("caption", jstr(tr))
+                    ro.put("captionTruncated", jbool(truncated))
+                }
+                _ => {
+                    ro.put("caption", jnull())
+                    ro.put("captionTruncated", jbool(false))
+                }
+            }
+            if jget(ev, "cursor") is .Some(cv) {
+                if cv.is_object() {
+                    ro.put("cursor", move cv)
+                    let copy_ks: [str; 4] = ["untilSample", "takeTick", "sourceRateFactor", "shot"]
+                    for ki in 0u64..4u64 {
+                        if jget(ev, copy_ks[ki]) is .Some(v) { ro.put(copy_ks[ki], move v) }
+                    }
+                    let rk: u64 = match jget(ev, "rates") {
+                        .Some(.List { items }) => items.len() + 1u64
+                        _ => 1u64
+                    }
+                    ro.put("rateKeys", ju64(rk))
+                }
+            }
+            rows.push(ro.build())
+        }
+    }
+
+    let r_files = match jget(receipt, "files") { .Some(v) => move v, .None => jobj_empty() }
+    let w_sha = match jget(r_files, waves) {
+        .Some(wf) => match jget(wf, "sha256") { .Some(s) => move s, .None => jnull() }
+        .None => jnull()
+    }
+    let sel_o = JObj.new()
+    sel_o.put("frames", ju64(unique.len()))
+    sel_o.put("pcm", whole.report())
+    sel_o.put("cues", ju64(matched_cues_ev.len()))
+    sel_o.put("cue", match filter { .Some(f) => jstr(f), .None => jnull() })
+
+    let out = JObj.new()
+    out.put("plan", jstr(plan_id))
+    out.put("build", jstr(build_id))
+    out.put("take", jstr(take_integrity))
+    out.put("stem", jstr(stem))
+    out.put("view", jstr(view))
+    out.put("path", jstr(".engine/films/${plan_id}/${waves}"))
+    out.put("sha256", move w_sha)
+    out.put("ledger", match jget(r_files, "mix.json") { .Some(v) => move v, .None => jnull() })
+    out.put("listenerHash", match jget(ledger, "listenerHash") { .Some(v) => move v, .None => jnull() })
+    out.put("rate", ju32(48000u32))
+    let chs: [str; 2] = ["L", "R"]
+    out.put("channels", jstr_list(chs))
+    out.put("origin", ju64(start))
+    out.put("samples", ju64(total_samples))
+    out.put("clipped", match jget(stem_report, "clipped") { .Some(v) => move v, .None => ju64(0u64) })
+    out.put("maxDriftSamples", match jget(stem_report, "maxDriftSamples") { .Some(v) => move v, .None => jf64(0.0) })
+    out.put("preRollCues", ju64(preroll))
+    out.put("selection", sel_o.build())
+    out.put("rows", jlist(move rows))
+    out.put("offset", ju64(offset))
+    out.put("total", ju64(n))
+    out.put("next", if limit > 0u64 && last < n { ju64(last) } else { jnull() })
+    out.build()
+}
+
+@deterministic
+priv fn sorted_u32_contains_audio(xs: [u32], needle: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < needle { lo = mid + 1u64 }
+        else if xs[mid] > needle { hi = mid }
+        else { return true }
+    }
+    false
+}
+
+/// Select frames inside an existing plan (matching `plan.rs::requested`).
+pub fn requested_frames_for_plan(seq: Sequence, cfg: PlanSettings, a: std.json.Value) -> Vec<u32> fails { CinemaError } {
+    if !jhas(a, "shot") && !jhas(a, "range") && !jhas(a, "frames") && !jhas(a, "frame") && !jhas(a, "stride") {
+        let out = Vec.with_capacity<u32>(cfg.frames.len())
+        for i in 0u64..cfg.frames.len() { out.push(cfg.frames[i]) }
+        return out
+    }
+    let (_, chosen) = select_frames(seq, a, true)?
+    for i in 0u64..chosen.len() {
+        if !sorted_u32_contains_audio(cfg.frames.view_of(), chosen[i]) {
+            fail cin_err("requested frame ${chosen[i]} is not part of this plan")
+        }
+    }
+    chosen
+}
+
+// ============================================================================
+// Decoded Soundtrack Cross-Correlation Waveform Match (`clip/audio_match.rs`)
+// ============================================================================
+
+@deterministic
+priv fn stereo_energy(samples: [[i16; 2]]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0u64..samples.len() {
+        let l = samples[i][0u64].to_f64()
+        let r = samples[i][1u64].to_f64()
+        sum = sum + l * l + r * r
+    }
+    sum
+}
+
+@deterministic
+priv fn decode_pcm16_slice(bytes: [u8], frame_start: u64, frame_count: u64) -> Vec<[i16; 2]> {
+    let out = Vec.with_capacity<[i16; 2]>(frame_count)
+    for i in 0u64..frame_count {
+        let off = (frame_start + i) * 4u64
+        let l = (bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)).to_i16()
+        let r = (bytes[off + 2u64].to_u16() | (bytes[off + 3u64].to_u16() << 8u16)).to_i16()
+        out.push([l, r])
+    }
+    out
+}
+
+/// Exact port of `crates/engine/src/clip/audio_match.rs::best_window`.
+/// Returns `(signed_lag_samples, best_correlation, zero_lag_correlation, relative_power)`.
+@deterministic
+pub fn best_audio_window(source: [[i16; 2]], candidate: [[i16; 2]], origin: u64) -> (i32, f64, f64, f64) {
+    let x = stereo_energy(source)
+    let prefix = Vec.with_capacity<f64>(candidate.len() + 1u64)
+    prefix.push(0.0)
+    let acc: f64 = 0.0
+    for i in 0u64..candidate.len() {
+        let l = candidate[i][0u64].to_f64()
+        let r = candidate[i][1u64].to_f64()
+        acc = acc + l * l + r * r
+        prefix.push(acc)
+    }
+    let slen = source.len()
+    let score_at = |k: u64| -> (f64, f64) {
+        let y = prefix[k + slen] - prefix[k]
+        if x <= 0.0 || y <= 0.0 { return (0.0, 0.0) }
+        let dot: i64 = 0i64
+        for j in 0u64..slen {
+            dot = dot + source[j][0u64].to_i64() * candidate[k + j][0u64].to_i64()
+                + source[j][1u64].to_i64() * candidate[k + j][1u64].to_i64()
+        }
+        (pe_math.f64_clamp(dot.to_f64() / std.f64.sqrt(x * y), -1.0, 1.0), y / x)
+    }
+    let (zero, zero_level) = score_at(origin)
+    let best_shift: i32 = 0i32
+    let best_corr = zero
+    let best_pow = zero_level
+    if zero < 0.999999 && candidate.len() >= slen {
+        let max_k = candidate.len() - slen
+        for k in 0u64..=max_k {
+            let shift = k.to_i32() - origin.to_i32()
+            let (coeff, pwr) = score_at(k)
+            let abs_s = if shift < 0i32 { -shift } else { shift }
+            let abs_b = if best_shift < 0i32 { -best_shift } else { best_shift }
+            if coeff > best_corr + 1e-5 || (std.f64.abs(coeff - best_corr) <= 1e-5 && abs_s < abs_b) {
+                best_shift = shift
+                best_corr = coeff
+                best_pow = pwr
+            }
+        }
+    }
+    (best_shift, best_corr, zero, best_pow)
+}
+
+/// Exact port of `crates/engine/src/clip/audio_match.rs::compare`.
+/// Compares the master 48 kHz stereo WAV bytes against decoded raw s16le stereo PCM bytes.
+pub fn compare_pcm16_waveforms(
+    wav_bytes: [u8],
+    raw_pcm: [u8],
+    expected: u64,
+    decoded: u64,
+    frame_samples: u32,
+) -> std.json.Value fails { CinemaError } {
+    if wav_bytes.len() != 44u64 + 4u64 * expected || raw_pcm.len() != 4u64 * decoded {
+        fail cin_err("audio comparison needs stereo PCM16")
+    }
+    let length = if expected < decoded { expected } else { decoded }
+    if length == 0u64 { fail cin_err("cannot compare an empty track") }
+    let src_pcm = wav_bytes[44u64..wav_bytes.len()]
+    let count_raw = (length + 47999u64) / 48000u64
+    let count = if count_raw < 12u64 { count_raw } else { 12u64 }
+    let rad_raw = frame_samples.to_u64() * 2u64
+    let radius = if rad_raw < 512u64 { 512u64 } else if rad_raw > 4096u64 { 4096u64 } else { rad_raw }
+    let rows = Vec.new<std.json.Value>()
+    let peak: u32 = 0u32
+    let weakest: f64 = 1.0
+    let quiet: u64 = 0u64
+    for n in 0u64..count {
+        let i = n * length / count
+        let end = (n + 1u64) * length / count
+        let chosen_idx = i
+        let chosen_strength: f64 = 0.0
+        let chosen = Vec.new<[i16; 2]>()
+        while i < end {
+            let take_n = if AUDIO_MATCH_BLOCK < (end - i) { AUDIO_MATCH_BLOCK } else { end - i }
+            let samples = decode_pcm16_slice(src_pcm, i, take_n)
+            let strength = stereo_energy(samples.view_of())
+            if chosen.is_empty() || strength > chosen_strength {
+                chosen_idx = i
+                chosen_strength = strength
+                chosen = move samples
+            }
+            i += take_n
+        }
+        let rms = std.f64.sqrt(chosen_strength / (2u64 * chosen.len()).to_f64())
+        let offset = if chosen_idx > radius { chosen_idx - radius } else { 0u64 }
+        let bound_raw = chosen_idx + chosen.len() + radius
+        let bound = if bound_raw < decoded { bound_raw } else { decoded }
+        let excerpt = decode_pcm16_slice(raw_pcm, offset, bound - offset)
+        if rms < 8.0 {
+            quiet += 1u64
+            let first = chosen_idx - offset
+            let dec_rms = std.f64.sqrt(stereo_energy(excerpt.view_of()[first..(first + chosen.len())]) / (2u64 * chosen.len()).to_f64())
+            if dec_rms >= 500.0 { fail cin_err("unexpected signal in silent delivery") }
+            continue
+        }
+        let (lag, corr, zero, rel) = best_audio_window(chosen.view_of(), excerpt.view_of(), chosen_idx - offset)
+        if !(rel > 1e-6 || rms < 64.0) {
+            fail cin_err("decoded soundtrack is silent at sample ${chosen_idx}")
+        }
+        let abs_lag = (if lag < 0i32 { -lag } else { lag }).to_u32()
+        if !(abs_lag <= frame_samples || corr < 0.8 || (corr - zero) < 0.05) {
+            fail cin_err("decoded waveform delayed by ${lag} samples at ${chosen_idx}, exceeding a video frame")
+        }
+        if corr < weakest { weakest = corr }
+        if abs_lag > peak { peak = abs_lag }
+        let ro = JObj.new()
+        ro.put("sample", ju64(chosen_idx))
+        ro.put("length", ju64(chosen.len()))
+        ro.put("offsetSamples", ji32(lag))
+        ro.put("correlation", jf64(corr))
+        ro.put("atZero", jf64(zero))
+        ro.put("relativePower", jf64(rel))
+        ro.put("referenceDbFs", jf64(20.0 * std.f64.log10(rms / 32768.0)))
+        rows.push(ro.build())
+    }
+    let status: str = if rows.is_empty() { "quiet" } else if weakest < 0.8 { "lowConfidence" } else { "compared" }
+    let has_rows = !rows.is_empty()
+    let out = JObj.new()
+    out.put("status", jstr(status))
+    out.put("method", jstr("normalized stereo cross-correlation on energetic PCM windows"))
+    out.put("toleranceSamples", ju32(frame_samples))
+    out.put("searchRadiusSamples", ju64(radius))
+    out.put("sampleRate", ju32(48000u32))
+    out.put("quietIntervals", ju64(quiet))
+    out.put("peakOffsetSamples", if has_rows { ju32(peak) } else { jnull() })
+    out.put("minimumCorrelation", if has_rows { jf64(weakest) } else { jnull() })
+    out.put("anchors", jlist(move rows))
+    out.build()
+}

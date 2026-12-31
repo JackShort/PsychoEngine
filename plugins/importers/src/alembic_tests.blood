@@ -1,0 +1,357 @@
+/// Tests of the Alembic reader and writer.
+namespace pe_importers
+
+// ============================================================================
+// Verification Tests (`W13-8` Real Binary Ogawa `.abc` Reader & Writer)
+// ============================================================================
+
+test "W13-8: Alembic Ogawa binary .abc round-trip for ICurves and IPolyMesh" {
+    let arch = AlembicArchive.new()
+
+    // 1. Add an ICurves hair groom (3 curved strands with variable CV counts 4, 5, 6 + per-CV widths + UVs)
+    let curves = AlembicCurves.new("HeroHair", "/HeroHair")
+    curves.curve_type = .Cubic
+    curves.basis = .CatmullRom
+    curves.n_vertices = [4u32, 5u32, 6u32]
+    for ci in 0u32..3u32 {
+        let nv = curves.n_vertices[ci.to_u64()]
+        let ang = ci.to_f32() * 0.9f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        for k in 0u32..nv {
+            let s = k.to_f32() / pe_math.f32_max((nv - 1u32).to_f32(), 1.0f32)
+            let x = ca * (0.10f32 + 0.04f32 * s)
+            let y = 1.72f32 - 0.30f32 * s * s
+            let z = sa * (0.10f32 + 0.04f32 * s)
+            curves.points.push([x, y, z])
+            curves.widths.push(0.00009f32 * (1.0f32 - 0.65f32 * s))
+            curves.uvs.push([ci.to_f32() / 3.0f32, s])
+        }
+    }
+    curves.bounds_min = [-0.15f32, 1.40f32, -0.15f32]
+    curves.bounds_max = [0.15f32, 1.75f32, 0.15f32]
+    arch.curves.push(move curves)
+
+    // 2. Add an IPolyMesh scalp cap quad
+    let mesh = AlembicPolyMesh.new("ScalpMesh", "/ScalpMesh")
+    mesh.positions = [
+        [-0.1f32, 1.7f32, -0.1f32],
+        [ 0.1f32, 1.7f32, -0.1f32],
+        [ 0.1f32, 1.7f32,  0.1f32],
+        [-0.1f32, 1.7f32,  0.1f32],
+    ]
+    mesh.face_counts = [4i32]
+    mesh.face_indices = [0i32, 1i32, 2i32, 3i32]
+    mesh.uvs = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]]
+    mesh.bounds_min = [-0.1f32, 1.7f32, -0.1f32]
+    mesh.bounds_max = [ 0.1f32, 1.7f32,  0.1f32]
+    arch.meshes.push(move mesh)
+
+    let abc_bytes = write_alembic_ogawa(arch)
+    assert is_alembic_ogawa(abc_bytes.view_of())
+    assert abc_bytes[5u64] == 0xffu8 // frozen flag
+    assert abc_bytes[6u64] == 0u8 && abc_bytes[7u64] == 1u8 // Ogawa v1
+
+    let parsed = parse_alembic_ogawa(abc_bytes.view_of(), ImportLimits.default())?
+    assert parsed.ogawa_version == 1u16 && parsed.frozen
+    assert parsed.curves.len() == 1u64
+    assert parsed.meshes.len() == 1u64
+
+    let pc = parsed.curves[0u64]
+    assert pc.name == "HeroHair" && pc.path == "/HeroHair"
+    assert pc.curve_type == .Cubic && pc.basis == .CatmullRom && !pc.periodic
+    assert pc.n_vertices.len() == 3u64 && pc.n_vertices[0u64] == 4u32 && pc.n_vertices[1u64] == 5u32 && pc.n_vertices[2u64] == 6u32
+    assert pc.points.len() == 15u64
+    assert pc.widths.len() == 15u64
+    assert pc.uvs.len() == 15u64
+    assert std.f32.abs(pc.bounds_max[1u64] - 1.75f32) < 1.0e-5f32
+
+    let pm = parsed.meshes[0u64]
+    assert pm.name == "ScalpMesh" && pm.positions.len() == 4u64 && pm.face_indices.len() == 4u64
+    let sc = parsed.to_imported_scene("scalp.abc", ImportLimits.default())?
+    assert sc.meshes.len() == 1u64 && sc.meshes[0u64].indices.len() == 6u64 // quad triangulated into 2 tris
+
+    // Verify invalid magic & truncated Ogawa streams fail cleanly without panicking
+    let bad_hdr: [u8; 16] = [0u8; 16]
+    assert !is_alembic_ogawa(bad_hdr)
+    assert (try parse_alembic_ogawa(bad_hdr, ImportLimits.default())).is_err()
+    assert (try parse_alembic_ogawa(abc_bytes.view_of()[0u64..12u64], ImportLimits.default())).is_err()
+}
+
+priv fn test_ogawa_push_obj_hdr(mut out: Vec<u8>, name: str, meta: str) {
+    let nb: [u8] = name
+    push_u32_le(mut out, nb.len().to_u32())
+    push_bytes(mut out, nb)
+    out.push(0xffu8)
+    let mb: [u8] = meta
+    push_u32_le(mut out, mb.len().to_u32())
+    push_bytes(mut out, mb)
+}
+
+priv fn test_ogawa_write_indexed_geom_param(
+    mut w: OgawaWriter,
+    vals_raw: [u8],
+    vals_dim0: u64,
+    vals_pod: u8,
+    vals_extent: u8,
+    indices: [u32],
+) -> u64 {
+    let kids = Vec.new<u64>()
+    let hdr = Vec.new<u8>()
+    kids.push(ogawa_write_array_prop(mut w, vals_raw, vals_dim0))
+    ogawa_push_prop_header(mut hdr, ".vals", ABC_PROP_ARRAY, vals_pod, vals_extent, "")
+    let ib = Vec.with_capacity<u8>(indices.len() * 4u64)
+    for i in 0u64..indices.len() { push_u32_le(mut ib, indices[i]) }
+    kids.push(ogawa_write_array_prop(mut w, ib.view_of(), indices.len()))
+    ogawa_push_prop_header(mut hdr, ".indices", ABC_PROP_ARRAY, ABC_POD_UINT32, 1u8, "")
+    kids.push(w.write_data(hdr.view_of()))
+    w.write_group(kids.view_of())
+}
+
+priv fn test_build_crafted_dims_abc(dims: [u64]) -> Vec<u8> {
+    let w = OgawaWriter.new()
+    // Build a single ICurves with valid 4-point payload (16-byte key + 48 bytes), but crafted `dims`
+    let s0 = Vec.with_capacity<u8>(16u64 + 48u64)
+    for k in 0u64..16u64 { s0.push((0xa0u64 + k).to_u8()) }
+    for _ in 0u64..12u64 { push_f32_le(mut s0, 0.25f32) }
+    let d0 = w.write_data(s0.view_of())
+    let db = Vec.with_capacity<u8>(dims.len() * 8u64)
+    for i in 0u64..dims.len() { push_u64_le(mut db, dims[i]) }
+    let d1 = w.write_data(db.view_of())
+    let p_prop = w.write_group([d0, d1])
+
+    let g_hdr = Vec.new<u8>()
+    ogawa_push_prop_header(mut g_hdr, "P", ABC_PROP_ARRAY, ABC_POD_FLOAT32, 3u8, "interpretation=point")
+    let geom_grp = w.write_group([p_prop, w.write_data(g_hdr.view_of())])
+
+    let p_hdr = Vec.new<u8>()
+    ogawa_push_prop_header(mut p_hdr, ".geom", ABC_PROP_COMPOUND, 0u8, 0u8, "schema=AbcGeom_Curve_v2")
+    let prop_grp = w.write_group([geom_grp, w.write_data(p_hdr.view_of())])
+    let c_obj = w.write_group([prop_grp])
+
+    let top_hdr = Vec.new<u8>()
+    test_ogawa_push_obj_hdr(mut top_hdr, "EvilCurves", "schema=AbcGeom_Curve_v2")
+    ogawa_push_obj_hashes_trailer(mut top_hdr)
+    let top_obj = w.write_group([0u64, c_obj, w.write_data(top_hdr.view_of())])
+
+    let av_b = Vec.with_capacity<u8>(4u64); push_u32_le(mut av_b, 0u32)
+    let fv_b = Vec.with_capacity<u8>(4u64); push_u32_le(mut fv_b, 10800u32)
+    let root_grp = w.write_group([w.write_data(av_b.view_of()), w.write_data(fv_b.view_of()), top_obj])
+    w.finish(root_grp)
+}
+
+test "W13-8: real DCC AbcCoreOgawa 32-byte Murmur3 trailer, IXform hierarchy, indexed GeomParams, and dims overflow safety" {
+    // 1. Build a real DCC-layout .abc:
+    //    / (32-byte Murmur3 trailer)
+    //      └─ RigRoot (IXform: Translate(10, 2, -5) * RotateZ(90deg) * Scale(2, 2, 2), inherits=true, 32-byte trailer)
+    //          └─ HeadXform (IXform: 4x4 Matrix translate(0, 1, 0), inherits=true, 32-byte trailer)
+    //              ├─ DccHair (ICurves with indexed `width` + indexed `uv` GeomParams)
+    //              └─ DccScalp (IPolyMesh with indexed `uv` + indexed `N` GeomParams)
+    let w = OgawaWriter.new()
+
+    // --- DccHair ICurves ---
+    let hc_kids = Vec.new<u64>()
+    let hc_hdr = Vec.new<u8>()
+    // 1 strand of 2 CVs: local (1, 0, 0) -> (1, 0.5, 0)
+    let hp = Vec.new<u8>()
+    push_f32_le(mut hp, 1.0f32); push_f32_le(mut hp, 0.0f32); push_f32_le(mut hp, 0.0f32)
+    push_f32_le(mut hp, 1.0f32); push_f32_le(mut hp, 0.5f32); push_f32_le(mut hp, 0.0f32)
+    hc_kids.push(ogawa_write_array_prop(mut w, hp.view_of(), 2u64))
+    ogawa_push_prop_header(mut hc_hdr, "P", ABC_PROP_ARRAY, ABC_POD_FLOAT32, 3u8, "interpretation=point")
+
+    let hnv = Vec.new<u8>()
+    push_u32_le(mut hnv, 2u32)
+    hc_kids.push(ogawa_write_array_prop(mut w, hnv.view_of(), 1u64))
+    ogawa_push_prop_header(mut hc_hdr, "nVertices", ABC_PROP_ARRAY, ABC_POD_INT32, 1u8, "")
+
+    // Indexed width GeomParam: palette [0.00010, 0.00004], indices [1, 0] -> expanded [0.00004, 0.00010] (scaled x2 -> [0.00008, 0.00020])
+    let hw_vals = Vec.new<u8>()
+    push_f32_le(mut hw_vals, 0.00010f32); push_f32_le(mut hw_vals, 0.00004f32)
+    hc_kids.push(test_ogawa_write_indexed_geom_param(mut w, hw_vals.view_of(), 2u64, ABC_POD_FLOAT32, 1u8, [1u32, 0u32]))
+    ogawa_push_prop_header(mut hc_hdr, "width", ABC_PROP_COMPOUND, 0u8, 0u8, "isGeomParam=true")
+
+    // Indexed uv GeomParam: palette [(0.25, 0.75), (0.5, 0.1)], indices [1, 0] -> expanded [(0.5, 0.1), (0.25, 0.75)]
+    let huv_vals = Vec.new<u8>()
+    push_f32_le(mut huv_vals, 0.25f32); push_f32_le(mut huv_vals, 0.75f32)
+    push_f32_le(mut huv_vals, 0.50f32); push_f32_le(mut huv_vals, 0.10f32)
+    hc_kids.push(test_ogawa_write_indexed_geom_param(mut w, huv_vals.view_of(), 2u64, ABC_POD_FLOAT32, 2u8, [1u32, 0u32]))
+    ogawa_push_prop_header(mut hc_hdr, "uv", ABC_PROP_COMPOUND, 0u8, 0u8, "isGeomParam=true")
+
+    hc_kids.push(w.write_data(hc_hdr.view_of()))
+    let hc_geom = w.write_group(hc_kids.view_of())
+    let hc_ph = Vec.new<u8>()
+    ogawa_push_prop_header(mut hc_ph, ".geom", ABC_PROP_COMPOUND, 0u8, 0u8, "schema=AbcGeom_Curve_v2")
+    let hc_prop = w.write_group([hc_geom, w.write_data(hc_ph.view_of())])
+    let hc_hashes: [u8; 32] = [0x5au8; 32]
+    let hair_obj = w.write_group([hc_prop, w.write_data(hc_hashes)])
+
+    // --- DccScalp IPolyMesh ---
+    let pm_kids = Vec.new<u64>()
+    let pm_hdr = Vec.new<u8>()
+    let mp = Vec.new<u8>()
+    push_f32_le(mut mp, 0.0f32); push_f32_le(mut mp, 0.0f32); push_f32_le(mut mp, 0.0f32)
+    push_f32_le(mut mp, 1.0f32); push_f32_le(mut mp, 0.0f32); push_f32_le(mut mp, 0.0f32)
+    push_f32_le(mut mp, 0.0f32); push_f32_le(mut mp, 0.0f32); push_f32_le(mut mp, 1.0f32)
+    pm_kids.push(ogawa_write_array_prop(mut w, mp.view_of(), 3u64))
+    ogawa_push_prop_header(mut pm_hdr, "P", ABC_PROP_ARRAY, ABC_POD_FLOAT32, 3u8, "interpretation=point")
+
+    let mfc = Vec.new<u8>(); push_u32_le(mut mfc, 3u32)
+    pm_kids.push(ogawa_write_array_prop(mut w, mfc.view_of(), 1u64))
+    ogawa_push_prop_header(mut pm_hdr, ".faceCounts", ABC_PROP_ARRAY, ABC_POD_INT32, 1u8, "")
+
+    let mfi = Vec.new<u8>(); push_u32_le(mut mfi, 0u32); push_u32_le(mut mfi, 1u32); push_u32_le(mut mfi, 2u32)
+    pm_kids.push(ogawa_write_array_prop(mut w, mfi.view_of(), 3u64))
+    ogawa_push_prop_header(mut pm_hdr, ".faceIndices", ABC_PROP_ARRAY, ABC_POD_INT32, 1u8, "")
+
+    // Indexed normals: palette [(1, 0, 0), (0, 1, 0)], indices [0, 0, 1] -> RotateZ(+90) maps (1,0,0)->(0,1,0) and (0,1,0)->(-1,0,0)
+    let mn_vals = Vec.new<u8>()
+    push_f32_le(mut mn_vals, 1.0f32); push_f32_le(mut mn_vals, 0.0f32); push_f32_le(mut mn_vals, 0.0f32)
+    push_f32_le(mut mn_vals, 0.0f32); push_f32_le(mut mn_vals, 1.0f32); push_f32_le(mut mn_vals, 0.0f32)
+    pm_kids.push(test_ogawa_write_indexed_geom_param(mut w, mn_vals.view_of(), 2u64, ABC_POD_FLOAT32, 3u8, [0u32, 0u32, 1u32]))
+    ogawa_push_prop_header(mut pm_hdr, "N", ABC_PROP_COMPOUND, 0u8, 0u8, "isGeomParam=true")
+
+    let muv_vals = Vec.new<u8>()
+    push_f32_le(mut muv_vals, 0.1f32); push_f32_le(mut muv_vals, 0.2f32)
+    push_f32_le(mut muv_vals, 0.8f32); push_f32_le(mut muv_vals, 0.9f32)
+    pm_kids.push(test_ogawa_write_indexed_geom_param(mut w, muv_vals.view_of(), 2u64, ABC_POD_FLOAT32, 2u8, [1u32, 0u32, 1u32]))
+    ogawa_push_prop_header(mut pm_hdr, "uv", ABC_PROP_COMPOUND, 0u8, 0u8, "isGeomParam=true")
+
+    pm_kids.push(w.write_data(pm_hdr.view_of()))
+    let pm_geom = w.write_group(pm_kids.view_of())
+    let pm_ph = Vec.new<u8>()
+    ogawa_push_prop_header(mut pm_ph, ".geom", ABC_PROP_COMPOUND, 0u8, 0u8, "schema=AbcGeom_PolyMesh_v1")
+    let pm_prop = w.write_group([pm_geom, w.write_data(pm_ph.view_of())])
+    let mesh_obj = w.write_group([pm_prop, w.write_data(hc_hashes)])
+
+    // --- HeadXform (IXform with 4x4 matrix translating by (0, 1, 0)) ---
+    let hx_kids = Vec.new<u64>()
+    let hx_hdr = Vec.new<u8>()
+    let inh_true: [u8; 1] = [1u8]
+    hx_kids.push(ogawa_write_scalar_prop(mut w, inh_true))
+    ogawa_push_prop_header(mut hx_hdr, ".inherits", ABC_PROP_SCALAR, ABC_POD_BOOL, 1u8, "")
+    let hx_ops: [u8; 1] = [ABC_XFORM_MATRIX << 4u8]
+    hx_kids.push(ogawa_write_scalar_prop(mut w, hx_ops))
+    ogawa_push_prop_header(mut hx_hdr, ".ops", ABC_PROP_SCALAR, ABC_POD_UINT8, 1u8, "")
+    let hx_vals = Vec.new<u8>()
+    let m_ident_ty: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 1.0, 0.0, 1.0,
+    ]
+    for k in 0u64..16u64 { push_f64_le(mut hx_vals, m_ident_ty[k]) }
+    hx_kids.push(ogawa_write_scalar_prop(mut w, hx_vals.view_of()))
+    ogawa_push_prop_header(mut hx_hdr, ".vals", ABC_PROP_SCALAR, ABC_POD_FLOAT64, 16u8, "")
+    hx_kids.push(w.write_data(hx_hdr.view_of()))
+    let hx_xform = w.write_group(hx_kids.view_of())
+    let hx_ph = Vec.new<u8>()
+    ogawa_push_prop_header(mut hx_ph, ".xform", ABC_PROP_COMPOUND, 0u8, 0u8, "schema=AbcGeom_Xform_v3")
+    let hx_prop = w.write_group([hx_xform, w.write_data(hx_ph.view_of())])
+    let hx_obj_hdrs = Vec.new<u8>()
+    test_ogawa_push_obj_hdr(mut hx_obj_hdrs, "DccHair", "schema=AbcGeom_Curve_v2")
+    test_ogawa_push_obj_hdr(mut hx_obj_hdrs, "DccScalp", "schema=AbcGeom_PolyMesh_v1")
+    ogawa_push_obj_hashes_trailer(mut hx_obj_hdrs)
+    let head_obj = w.write_group([hx_prop, hair_obj, mesh_obj, w.write_data(hx_obj_hdrs.view_of())])
+
+    // --- RigRoot (IXform: Translate(10, 2, -5) * RotateZ(90deg) * Scale(2, 2, 2)) ---
+    let rx_kids = Vec.new<u64>()
+    let rx_hdr = Vec.new<u8>()
+    rx_kids.push(ogawa_write_scalar_prop(mut w, inh_true))
+    ogawa_push_prop_header(mut rx_hdr, ".inherits", ABC_PROP_SCALAR, ABC_POD_BOOL, 1u8, "")
+    let rx_ops: [u8; 3] = [ABC_XFORM_TRANSLATE << 4u8, ABC_XFORM_ROTATE_Z << 4u8, ABC_XFORM_SCALE << 4u8]
+    rx_kids.push(ogawa_write_scalar_prop(mut w, rx_ops))
+    ogawa_push_prop_header(mut rx_hdr, ".ops", ABC_PROP_SCALAR, ABC_POD_UINT8, 3u8, "")
+    let rx_vals = Vec.new<u8>()
+    push_f64_le(mut rx_vals, 10.0); push_f64_le(mut rx_vals, 2.0); push_f64_le(mut rx_vals, -5.0)
+    push_f64_le(mut rx_vals, 90.0)
+    push_f64_le(mut rx_vals, 2.0); push_f64_le(mut rx_vals, 2.0); push_f64_le(mut rx_vals, 2.0)
+    rx_kids.push(ogawa_write_scalar_prop(mut w, rx_vals.view_of()))
+    ogawa_push_prop_header(mut rx_hdr, ".vals", ABC_PROP_SCALAR, ABC_POD_FLOAT64, 7u8, "")
+    rx_kids.push(w.write_data(rx_hdr.view_of()))
+    let rx_xform = w.write_group(rx_kids.view_of())
+    let rx_ph = Vec.new<u8>()
+    ogawa_push_prop_header(mut rx_ph, ".xform", ABC_PROP_COMPOUND, 0u8, 0u8, "schema=AbcGeom_Xform_v3")
+    let rx_prop = w.write_group([rx_xform, w.write_data(rx_ph.view_of())])
+    let rx_obj_hdrs = Vec.new<u8>()
+    test_ogawa_push_obj_hdr(mut rx_obj_hdrs, "HeadXform", "schema=AbcGeom_Xform_v3")
+    ogawa_push_obj_hashes_trailer(mut rx_obj_hdrs)
+    let rig_obj = w.write_group([rx_prop, head_obj, w.write_data(rx_obj_hdrs.view_of())])
+
+    let top_hdrs = Vec.new<u8>()
+    test_ogawa_push_obj_hdr(mut top_hdrs, "RigRoot", "schema=AbcGeom_Xform_v3")
+    ogawa_push_obj_hashes_trailer(mut top_hdrs)
+    let top_obj = w.write_group([0u64, rig_obj, w.write_data(top_hdrs.view_of())])
+
+    let av_b = Vec.with_capacity<u8>(4u64); push_u32_le(mut av_b, 0u32)
+    let fv_b = Vec.with_capacity<u8>(4u64); push_u32_le(mut fv_b, 10800u32)
+    let root_grp = w.write_group([w.write_data(av_b.view_of()), w.write_data(fv_b.view_of()), top_obj])
+    let dcc_abc = w.finish(root_grp)
+
+    let parsed = parse_alembic_ogawa(dcc_abc.view_of(), ImportLimits.default())?
+    assert parsed.curves.len() == 1u64
+    assert parsed.meshes.len() == 1u64
+
+    // Verify accumulated IXform:
+    // HeadXform translates (1, 0, 0) -> (1, 1, 0).
+    // RigRoot scales x2 -> (2, 2, 0), rotates Z +90deg -> (-2, 2, 0), translates +(10, 2, -5) -> (8, 4, -5)!
+    let pc = parsed.curves[0u64]
+    assert pc.path == "/RigRoot/HeadXform/DccHair"
+    assert pc.points.len() == 2u64
+    assert std.f32.abs(pc.points[0u64][0u64] - 8.0f32) < 1.0e-4f32
+    assert std.f32.abs(pc.points[0u64][1u64] - 4.0f32) < 1.0e-4f32
+    assert std.f32.abs(pc.points[0u64][2u64] - (-5.0f32)) < 1.0e-4f32
+    // Point 1: (1, 0.5, 0) -> Head (1, 1.5, 0) -> Scale (2, 3, 0) -> RotZ90 (-3, 2, 0) -> Trans (7, 4, -5)!
+    assert std.f32.abs(pc.points[1u64][0u64] - 7.0f32) < 1.0e-4f32
+    assert std.f32.abs(pc.points[1u64][1u64] - 4.0f32) < 1.0e-4f32
+    assert std.f32.abs(pc.points[1u64][2u64] - (-5.0f32)) < 1.0e-4f32
+    // Verify indexed width & uv dereferencing (widths also scaled x2 by RigRoot uniform scale):
+    assert pc.widths.len() == 2u64
+    assert std.f32.abs(pc.widths[0u64] - 0.00008f32) < 1.0e-7f32
+    assert std.f32.abs(pc.widths[1u64] - 0.00020f32) < 1.0e-7f32
+    assert pc.uvs.len() == 2u64
+    assert std.f32.abs(pc.uvs[0u64][0u64] - 0.50f32) < 1.0e-5f32 && std.f32.abs(pc.uvs[0u64][1u64] - 0.10f32) < 1.0e-5f32
+    assert std.f32.abs(pc.uvs[1u64][0u64] - 0.25f32) < 1.0e-5f32 && std.f32.abs(pc.uvs[1u64][1u64] - 0.75f32) < 1.0e-5f32
+
+    // Verify PolyMesh accumulated IXform + indexed normals + indexed UVs:
+    let pm = parsed.meshes[0u64]
+    assert pm.path == "/RigRoot/HeadXform/DccScalp"
+    // Vertex 0: (0,0,0) -> Head(0,1,0) -> Scale(0,2,0) -> RotZ90(-2,0,0) -> Trans(8,2,-5)
+    assert std.f32.abs(pm.positions[0u64][0u64] - 8.0f32) < 1.0e-4f32
+    assert std.f32.abs(pm.positions[0u64][1u64] - 2.0f32) < 1.0e-4f32
+    assert std.f32.abs(pm.positions[0u64][2u64] - (-5.0f32)) < 1.0e-4f32
+    assert pm.normals.len() == 3u64
+    // Normal 0 (indexed 0 = (1,0,0)) rotated Z+90 -> (0, 1, 0)
+    assert std.f32.abs(pm.normals[0u64][0u64]) < 1.0e-4f32 && std.f32.abs(pm.normals[0u64][1u64] - 1.0f32) < 1.0e-4f32
+    // Normal 2 (indexed 1 = (0,1,0)) rotated Z+90 -> (-1, 0, 0)
+    assert std.f32.abs(pm.normals[2u64][0u64] - (-1.0f32)) < 1.0e-4f32 && std.f32.abs(pm.normals[2u64][1u64]) < 1.0e-4f32
+    assert pm.uvs.len() == 3u64
+    assert std.f32.abs(pm.uvs[0u64][0u64] - 0.8f32) < 1.0e-5f32 && std.f32.abs(pm.uvs[1u64][0u64] - 0.1f32) < 1.0e-5f32
+
+    // 2. Verify minimal trailer-less .abc (0 bytes after child headers) ALSO parses cleanly!
+    let wm = OgawaWriter.new()
+    let min_top_hdr = Vec.new<u8>()
+    test_ogawa_push_obj_hdr(mut min_top_hdr, "LeafMesh", "schema=AbcGeom_PolyMesh_v1")
+    // Intentionally NO 32-byte trailer!
+    let min_p = Vec.new<u8>()
+    push_f32_le(mut min_p, 0.0f32); push_f32_le(mut min_p, 0.0f32); push_f32_le(mut min_p, 0.0f32)
+    let min_gh = Vec.new<u8>()
+    ogawa_push_prop_header(mut min_gh, "P", ABC_PROP_ARRAY, ABC_POD_FLOAT32, 3u8, "")
+    let min_geom = wm.write_group([ogawa_write_array_prop(mut wm, min_p.view_of(), 1u64), wm.write_data(min_gh.view_of())])
+    let min_ph = Vec.new<u8>()
+    ogawa_push_prop_header(mut min_ph, ".geom", ABC_PROP_COMPOUND, 0u8, 0u8, "schema=AbcGeom_PolyMesh_v1")
+    let min_obj = wm.write_group([wm.write_group([min_geom, wm.write_data(min_ph.view_of())])])
+    let min_top = wm.write_group([0u64, min_obj, wm.write_data(min_top_hdr.view_of())])
+    let min_root = wm.write_group([wm.write_data(av_b.view_of()), wm.write_data(fv_b.view_of()), min_top])
+    let min_abc = wm.finish(min_root)
+    let min_parsed = parse_alembic_ogawa(min_abc.view_of(), ImportLimits.default())?
+    assert min_parsed.meshes.len() == 1u64 && min_parsed.meshes[0u64].positions.len() == 1u64
+
+    // 3. Crafted overflowing/out-of-bounds `dims` MUST return clean .Err (0 panics, 0 wraps)!
+    let evil_mul_dims = test_build_crafted_dims_abc([0x1_0000_0001u64, 0x1_0000_0000u64])
+    assert (try parse_alembic_ogawa(evil_mul_dims.view_of(), ImportLimits.default())) is .Err(.LimitExceeded { .. })
+
+    let evil_elem_mul = test_build_crafted_dims_abc([0x2000_0000_0000_0001u64])
+    assert (try parse_alembic_ogawa(evil_elem_mul.view_of(), ImportLimits.default())) is .Err(.LimitExceeded { .. })
+
+    let evil_oob_dims = test_build_crafted_dims_abc([999_999u64])
+    assert (try parse_alembic_ogawa(evil_oob_dims.view_of(), ImportLimits.default())) is .Err(.Truncated { .. })
+}

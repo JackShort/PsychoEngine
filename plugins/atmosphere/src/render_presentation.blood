@@ -1,0 +1,728 @@
+/// `AtmospherePresentation`: what a running player keeps on the graphics card for sky, storm and wet ground.
+namespace pe_atmosphere
+
+// ============================================================================
+// Live `AtmospherePresentation` (Hillaire 2020 4-LUT GPU Sky & 32^3 Aerial)
+// Mirrors `OceanPresentation` / `FluidsPresentation` for DesktopEffects & WebEffects.
+// Zero GPU allocation when idle; binds REAL `ctx.color_view` (`canvas.composed`) and
+// REAL `ctx.depth_view` (`canvas.depth`) with zero 1x1 dummy depth hacks.
+// ============================================================================
+
+/// Whether `AtmosphereState` has live sky/atmosphere optics to present.
+pub fn AtmosphereState.has_picture(s: AtmosphereState) -> bool {
+    (s.initialized && s.active) || (s.optics is .Some(_))
+}
+
+/// Whether `AtmosphereState` has active local storm clouds, precipitation, weather regions,
+/// surface receivers, or lightning events (strictly `false` for Hillaire-only optics scenes).
+pub fn AtmosphereState.has_storm(s: AtmosphereState) -> bool {
+    s.initialized && s.active && (
+        s.n[REGION] > 0u32 || s.n[CLOUD] > 0u32 || s.n[SURFACE] > 0u32 || s.n[EVENT] > 0u32
+        || s.baseline_weather.rain > 0.0f32
+        || s.baseline_weather.snow > 0.0f32
+        || s.baseline_weather.lightning > 0.0f32
+    )
+}
+
+priv struct AtmosphereGpuLive {
+    device_gen: u64
+    hillaire: HillaireSkyGpu
+    dome_tex: pe_gpu_abi.Texture
+    dome_view: pe_gpu_abi.TextureView
+    scene_copy: Option<(pe_gpu_abi.Texture, pe_gpu_abi.TextureView)>
+    scene_extent: [u32; 2]
+}
+
+priv fn AtmosphereGpuLive.create(mut d: pe_gpu_abi.GpuDevice, programs: HillairePrograms) -> AtmosphereGpuLive fails { pe_plugin.PluginError } {
+    let hillaire = HillaireSkyGpu.create_with(mut d, programs)?
+    let (dome_tex, dome_view) = mk_storage_tex(mut d, DOME_EXTENT[0u64], DOME_EXTENT[1u64], .Rgba16Float)?
+    hillaire.bind_output_ids(mut d, dome_view.id, 0u32, 0u32, .None)?
+    AtmosphereGpuLive {
+        device_gen: d.device_gen
+        hillaire: move hillaire
+        dome_tex, dome_view
+        scene_copy: .None
+        scene_extent: [0u32, 0u32]
+    }
+}
+
+priv fn AtmosphereGpuLive.ensure_scene_copy(
+    mut g: AtmosphereGpuLive,
+    mut d: pe_gpu_abi.GpuDevice,
+    width: u32,
+    height: u32,
+) -> pe_gpu_abi.TextureView fails { pe_plugin.PluginError } {
+    let cw = if width > 1u32 { width } else { 1u32 }
+    let ch = if height > 1u32 { height } else { 1u32 }
+    if g.scene_copy is .Some((tex, view)) {
+        if g.scene_extent[0u64] == cw && g.scene_extent[1u64] == ch && d.leases.is_live(view.lease) {
+            return view
+        }
+        let _ = d.retire_resource(view.lease)
+        let _ = d.retire_resource(tex.lease)
+        g.scene_copy = .None
+    }
+    let (ntex, nview) = mk_scene_copy(mut d, cw, ch)?
+    g.scene_copy = .Some((ntex, nview))
+    g.scene_extent = [cw, ch]
+    nview
+}
+
+priv fn AtmosphereGpuLive.retire_all(mut g: AtmosphereGpuLive, mut d: pe_gpu_abi.GpuDevice) {
+    g.hillaire.retire_all(mut d)
+    if std.mem.replace(mut g.scene_copy, Option<(pe_gpu_abi.Texture, pe_gpu_abi.TextureView)>.None) is .Some((tex, view)) {
+        let _ = d.retire_resource(view.lease)
+        let _ = d.retire_resource(tex.lease)
+    }
+    let _ = d.retire_resource(g.dome_view.lease)
+    let _ = d.retire_resource(g.dome_tex.lease)
+    g.scene_extent = [0u32, 0u32]
+}
+
+/// Live Hillaire 2020 4-LUT + 32^3 Aerial Perspective, Storm (`storm_passes.blood`), and
+/// Interactive Weather Surface (`weather_surface.blood`) GPU presentation mounted in
+/// `DesktopEffects` and `WebEffects` across `.PreCompute`, `.SkyAndAtmosphere`, and `.Translucent`.
+/// Strictly O(1) dormant: allocates 0 GPU resources and compiles 0 shaders until each subsystem is enabled;
+/// only the programs of a sky can come before (`prepare_next_program`).
+pub struct AtmospherePresentation {
+    live: Vec<AtmosphereGpuLive> = []
+    /// The programs for a sky that has not shown yet. The live one takes them over.
+    programs: Option<HillairePrograms> = .None
+    pub active: bool = false
+    pub apply_sky: bool = true
+    pub apply_aerial: bool = true
+    sky_active: bool = false
+    stepped: bool = false
+    fault: Option<str> = .None
+    pub last_frustum: HillaireFrustum = HillaireFrustum.default()
+    pub last_bound_depth_id: u32 = 0u32
+    pub last_bound_color_id: u32 = 0u32
+    pub passes_encoded: u64 = 0u64
+
+    // Storm clouds, rain/snow/hail/whirls/lightning (`storm_passes.blood`), strictly O(1) dormant
+    storm_device_gen: u64 = 0u64
+    storm_programs: Option<StormPrograms> = .None
+    storm: Option<Storm> = .None
+    pub storm_active: bool = false
+    storm_stepped: bool = false
+
+    // Interactive Weather Surface (`weather_surface.blood`), strictly O(1) dormant
+    weather_device_gen: u64 = 0u64
+    weather_surface: Option<WeatherSurfaceStage> = .None
+    pub weather_config: WeatherSurfaceConfig = WeatherSurfaceConfig {}
+    weather_pending_impulses: Vec<WeatherImpulseGpu> = []
+    weather_pending_footprints: Vec<FootprintStampGpu> = []
+    weather_prev_time: Option<f32> = .None
+    weather_actor_pos: Vec<(u32, f32, f32)> = []
+    weather_step_params: WeatherStepParams = WeatherStepParams {}
+    weather_comp_u: Option<WeatherCompositeParamsGpu> = .None
+    pub weather_active: bool = false
+    weather_stepped: bool = false
+    last_weather_used: bool = false
+}
+
+/// Resets per-frame active/stepped latches without retiring warm GPU resources.
+pub fn AtmospherePresentation.clear_frame_flags(mut p: AtmospherePresentation) {
+    p.active = false
+    p.sky_active = false
+    p.stepped = false
+    p.storm_active = false
+    p.storm_stepped = false
+    p.weather_active = false
+    p.weather_stepped = false
+    p.last_weather_used = false
+    p.fault = .None
+}
+
+priv fn AtmospherePresentation.ensure_live(
+    mut p: AtmospherePresentation,
+    mut d: pe_gpu_abi.GpuDevice,
+) -> bool fails { pe_plugin.PluginError } {
+    if !p.live.is_empty() {
+        let g: view AtmosphereGpuLive = p.live[0u64]
+        if g.device_gen == d.device_gen && d.leases.is_live(g.hillaire.aerial_resolve_pipe.lease) {
+            return false
+        }
+        let prior = std.mem.replace(mut p.live, Vec.new<AtmosphereGpuLive>())
+        for item in move prior {
+            let old_g = move item
+            old_g.retire_all(mut d)
+        }
+    }
+    let programs = match p.programs.take() {
+        .Some(held) if held.device_gen == d.device_gen && d.leases.is_live(held.aerial_resolve_pipe.lease) => held
+        _ => HillairePrograms.new(mut d)?
+    }
+    let created = AtmosphereGpuLive.create(mut d, programs)?
+    p.live.push(move created)
+    true
+}
+
+/// Has the programs made for a sky that may come later. Whether they were missing.
+pub fn AtmospherePresentation.prepare_next_program(mut p: AtmospherePresentation, mut k: pe_render.Keeper) -> Result<bool, str> {
+    if !p.live.is_empty() || p.programs is .Some(_) { return .Ok(false) }
+    p.programs = .Some(HillairePrograms.new(mut k.dev) catch {
+        why => return .Err("prepare the programs of the atmosphere: ${why}")
+    })
+    .Ok(true)
+}
+
+/// Precompiles the 10 `StormPrograms` shaders & pipelines during scene open without
+/// allocating runtime storm buffers until a storm is active (ER-238).
+pub fn AtmospherePresentation.precompile_storm(
+    mut p: AtmospherePresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+) -> Result<(), str> {
+    if p.storm_programs is .Some(_) && p.storm_device_gen != k.dev.device_gen {
+        p.release_storm(mut k)
+    }
+    if p.storm_programs is .None {
+        let progs = StormPrograms.new(mut k.dev, painter.plugin_frame_layout()) catch {
+            pe_render.ShaderError.Mark { mark, found } => return .Err("precompile storm shader mark ${mark} (${found})")
+            why => return .Err("precompile storm: ${why}")
+        }
+        p.storm_programs = .Some(move progs)
+        p.storm_device_gen = k.dev.device_gen
+    }
+    .Ok(())
+}
+
+/// Uploads storm rows & travel arrays for the next `Painter.draw_with_stages` across
+/// `.PreCompute`, `.SkyAndAtmosphere`, and `.Translucent`, lazily creating storm GPU buffers.
+pub fn AtmospherePresentation.prepare_storm(
+    mut p: AtmospherePresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    rows: [[f32; 4]],
+    travel: [[f32; 4]],
+    counts: StormCounts,
+    reset: bool,
+) -> Result<(), str> {
+    p.precompile_storm(mut k, painter)?
+    if p.storm is .None {
+        let made = Storm.new(mut k, 8192u32) catch {
+            pe_render.KeepError.Full { label, wanted, left } => return .Err("create storm ${label}: need ${wanted}, left ${left}")
+            pe_render.KeepError.Format { label, format } => return .Err("create storm ${label}: unknown format ${format}")
+            why => return .Err("create storm: ${why}")
+        }
+        p.storm = .Some(move made)
+    }
+    let .Some(progs) = p.storm_programs else { return .Ok(()) }
+    if std.mem.replace(mut p.storm, Option<Storm>.None) is .Some(st_in) {
+        let st = move st_in
+        let drawn = painter.drawn_size()
+        let seen = StormView { width: drawn[0u64], height: drawn[1u64], depth: painter.depth_view() }
+        let err_msg: Option<str> = .None
+        st.prepare(mut k, progs, seen, rows, travel, counts, reset) catch {
+            pe_render.KeepError.Full { label, wanted, left } => { err_msg = .Some("prepare storm ${label}: need ${wanted}, left ${left}") }
+            pe_render.KeepError.Format { label, format } => { err_msg = .Some("prepare storm ${label}: unknown format ${format}") }
+            why => { err_msg = .Some("prepare storm: ${why}") }
+        }
+        p.storm = .Some(move st)
+        if err_msg is .Some(msg) { return .Err(msg) }
+    }
+    p.storm_active = true
+    p.storm_stepped = false
+    p.active = true
+    .Ok(())
+}
+
+/// Marks storm passes dormant for subsequent frames while keeping warm pipelines allocated.
+pub fn AtmospherePresentation.clear_storm(mut p: AtmospherePresentation) {
+    p.storm_active = false
+    p.storm_stepped = false
+    p.active = p.sky_active || p.weather_active
+}
+
+/// Releases all `Storm` and `StormPrograms` GPU resources via `Keeper` (0 leaked leases).
+pub fn AtmospherePresentation.release_storm(mut p: AtmospherePresentation, mut k: pe_render.Keeper) {
+    if std.mem.replace(mut p.storm, Option<Storm>.None) is .Some(st_in) {
+        let st = move st_in
+        st.give_back(mut k)
+    }
+    if std.mem.replace(mut p.storm_programs, Option<StormPrograms>.None) is .Some(sp_in) {
+        let sp = move sp_in
+        sp.give_back(mut k)
+    }
+    p.storm_active = false
+    p.storm_stepped = false
+    p.active = p.sky_active || p.weather_active
+}
+
+pub fn AtmospherePresentation.has_storm_programs(p: AtmospherePresentation) -> bool { !(p.storm_programs is .None) }
+pub fn AtmospherePresentation.has_storm(p: AtmospherePresentation) -> bool { !(p.storm is .None) }
+pub fn AtmospherePresentation.uses_storm(p: AtmospherePresentation) -> bool { p.storm_active }
+
+/// Configures the toroidal interactive weather clipmap and releases any prior allocation.
+pub fn AtmospherePresentation.set_weather_surface_config(
+    mut p: AtmospherePresentation,
+    mut k: pe_render.Keeper,
+    cfg: WeatherSurfaceConfig,
+) {
+    p.weather_config = cfg.clamped()
+    p.release_weather_surface(mut k)
+}
+
+/// Queues a dynamic splash impulse before the next `.PreCompute` step (never dropped before first draw).
+pub fn AtmospherePresentation.push_weather_impulse(mut p: AtmospherePresentation, impulse: WeatherImpulseGpu) {
+    p.weather_pending_impulses.push(impulse)
+}
+
+/// Queues a persistent boot/tire footprint stamp before the next `.PreCompute` step.
+pub fn AtmospherePresentation.push_weather_footprint(mut p: AtmospherePresentation, fp: FootprintStampGpu) {
+    p.weather_pending_footprints.push(fp)
+}
+
+/// Releases all `WeatherSurfaceStage` GPU resources via `Keeper` (0 leaked leases).
+pub fn AtmospherePresentation.release_weather_surface(mut p: AtmospherePresentation, mut k: pe_render.Keeper) {
+    if std.mem.replace(mut p.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(ws_in) {
+        let ws = move ws_in
+        ws.give_back(mut k)
+    }
+    p.weather_prev_time = .None
+    p.weather_actor_pos.clear()
+    p.weather_comp_u = .None
+    p.weather_active = false
+    p.weather_stepped = false
+    p.last_weather_used = false
+    p.active = p.sky_active || p.storm_active
+}
+
+/// Synchronizes live `RenderToggles` (releasing `WeatherSurfaceStage` immediately when toggled off).
+pub fn AtmospherePresentation.sync_render_toggles(
+    mut p: AtmospherePresentation,
+    mut k: pe_render.Keeper,
+    toggles: pe_render.RenderToggles,
+) {
+    if !toggles.weather_surface { p.release_weather_surface(mut k) }
+}
+
+pub fn AtmospherePresentation.has_weather_surface(p: AtmospherePresentation) -> bool { !(p.weather_surface is .None) }
+pub fn AtmospherePresentation.uses_weather_surface(p: AtmospherePresentation) -> bool { p.last_weather_used }
+pub fn AtmospherePresentation.weather_surface_stats(p: AtmospherePresentation) -> Option<WeatherSurfaceStats> {
+    match p.weather_surface { .Some(st) => .Some(st.stats()), .None => .None }
+}
+
+/// Prepares the clipmap-centered `WeatherSurfaceStage` from `Painter`'s `SceneRenderView` and
+/// `RenderToggles`. Strictly O(1) dormant (0 GPU allocations, 0 heap allocs) when
+/// `!painter.render_toggles().weather_surface`.
+pub fn AtmospherePresentation.prepare_weather_surface(
+    mut p: AtmospherePresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    picture: pe_render.Picture,
+    fresh: bool = false,
+) -> Result<(), str> {
+    if !painter.render_toggles().weather_surface {
+        if p.weather_surface is .Some(_) {
+            p.release_weather_surface(mut k)
+        } else {
+            p.weather_active = false
+            p.weather_stepped = false
+            p.last_weather_used = false
+            p.active = p.sky_active || p.storm_active
+        }
+        return .Ok(())
+    }
+    if p.weather_surface is .Some(_) && p.weather_device_gen != k.dev.device_gen {
+        p.release_weather_surface(mut k)
+    }
+    let srv = painter.scene_render_view(picture, fresh)
+    let rain = pe_math.f32_clamp(srv.rain, 0.0f32, 1.0f32)
+    if p.weather_surface is .None {
+        let made = WeatherSurfaceStage.create(mut k, p.weather_config) catch {
+            pe_render.KeepError.Full { label, wanted, left } => return .Err("create weather surface ${label}: need ${wanted}, left ${left}")
+            pe_render.KeepError.Format { label, format } => return .Err("create weather surface ${label}: unknown format ${format}")
+            why => return .Err("create weather surface: ${why}")
+        }
+        if rain > 0.05f32 {
+            made.wetness_level = pe_math.f32_clamp(rain * 0.45f32, 0.0f32, 0.85f32)
+            made.puddle_fill = pe_math.f32_clamp(rain * 0.42f32, 0.0f32, 0.85f32)
+        }
+        p.weather_surface = .Some(move made)
+        p.weather_device_gen = k.dev.device_gen
+    }
+    let dt_sec = match p.weather_prev_time {
+        .Some(prev_t) => {
+            let d = srv.seconds - prev_t
+            if d > 1.0e-4f32 && d <= 0.1f32 { d } else { WEATHER_DEFAULT_DT_SEC }
+        }
+        .None => WEATHER_DEFAULT_DT_SEC
+    }
+    p.weather_prev_time = .Some(srv.seconds)
+
+    let auto_fps = Vec.new<FootprintStampGpu>()
+    let auto_imps = Vec.new<WeatherImpulseGpu>()
+    let next_pos = Vec.new<(u32, f32, f32)>()
+    let record_actor = |tag: u32, ax: f32, az: f32| {
+        next_pos.push((tag, ax, az))
+        for pi in 0u64..p.weather_actor_pos.len() {
+            let (ptag, px, pz) = p.weather_actor_pos[pi]
+            if ptag == tag {
+                let dx = ax - px
+                let dz = az - pz
+                let dist2 = dx * dx + dz * dz
+                if dist2 >= 0.0025f32 && dist2 <= 64.0f32 && auto_fps.len() < 16u64 {
+                    let inv_d = 1.0f32 / std.f32.sqrt(dist2)
+                    let hx = ax - dx * inv_d * 0.12f32
+                    let hz = az - dz * inv_d * 0.12f32
+                    let tx = ax + dx * inv_d * 0.12f32
+                    let tz = az + dz * inv_d * 0.12f32
+                    let mat_k = if rain > 0.2f32 { WEATHER_FOOTPRINT_MUD } else { WEATHER_FOOTPRINT_SNOW }
+                    auto_fps.push(FootprintStampGpu.boot(hx, hz, tx, tz, 0.14f32, 0.08f32, 0.02f32, 0.08f32, mat_k))
+                    if rain > 0.05f32 && auto_imps.len() < 16u64 {
+                        auto_imps.push(WeatherImpulseGpu.splash(ax, az, 0.25f32, 0.65f32))
+                    }
+                }
+                break
+            }
+        }
+    }
+    let placed: view Vec<pe_render.Placed> = picture.models.placed
+    let pl_lim = std.num.min(placed.len(), 64u64)
+    for i in 0u64..pl_lim {
+        let one = placed[i]
+        record_actor(one.tag, one.place.w_axis.x, one.place.w_axis.z)
+    }
+    let scene_actors = Vec.new<(u32, f32, f32)>()
+    painter.collect_visible_actor_xz(mut scene_actors, 64u64)
+    for si in 0u64..scene_actors.len() {
+        let (tag, ax, az) = scene_actors[si]
+        record_actor(tag, ax, az)
+    }
+    p.weather_actor_pos = move next_pos
+
+    let cur_lens = pe_render.Lens {
+        width: std.num.max(srv.drawn[0u64], 1u32)
+        height: std.num.max(srv.drawn[1u64], 1u32)
+        ..picture.lens
+    }
+    let sight = cur_lens.sight()
+    let amb_luma = pe_math.f32_max(
+        0.2126f32 * picture.sky.ambient.x + 0.7152f32 * picture.sky.ambient.y + 0.0722f32 * picture.sky.ambient.z,
+        0.04f32,
+    ) * pe_math.f32_max(picture.sky.ambient_gain, 0.1f32)
+    let sky_scale = pe_math.f32_clamp(0.45f32 + picture.sky.sun.w * 0.25f32, 0.35f32, 2.2f32)
+    let comp_u = WeatherCompositeParamsGpu.make(
+        sight.inverse, cur_lens.eye, sky_scale, picture.sky.sun.truncate(), picture.sky.sun.w, amb_luma,
+    )
+
+    let stage_frame_idx = 0u32
+    if std.mem.replace(mut p.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(st_in) {
+        let st = move st_in
+        stage_frame_idx = st.frame_index
+        if !p.weather_pending_footprints.is_empty() {
+            st.push_footprints(p.weather_pending_footprints.view_of())
+            p.weather_pending_footprints.clear()
+        }
+        if !p.weather_pending_impulses.is_empty() {
+            st.push_impulses(p.weather_pending_impulses.view_of())
+            p.weather_pending_impulses.clear()
+        }
+        if !auto_fps.is_empty() { st.push_footprints(auto_fps.view_of()) }
+        if !auto_imps.is_empty() { st.push_impulses(auto_imps.view_of()) }
+        let err_msg: Option<str> = .None
+        st.ensure_live_composite(mut k, comp_u) catch {
+            pe_render.KeepError.Full { label, wanted, left } => { err_msg = .Some("weather surface composite ${label}: need ${wanted}, left ${left}") }
+            pe_render.KeepError.Format { label, format } => { err_msg = .Some("weather surface composite ${label}: unknown format ${format}") }
+            why => { err_msg = .Some("weather surface composite setup: ${why}") }
+        }
+        p.weather_surface = .Some(move st)
+        if err_msg is .Some(msg) { return .Err(msg) }
+    }
+    p.weather_step_params = WeatherStepParams {
+        focus_x: srv.eye[0u64]
+        focus_z: srv.eye[2u64]
+        dt_sec
+        rain_intensity: rain
+        reset: fresh && stage_frame_idx == 0u32
+    }
+    p.weather_comp_u = .Some(move comp_u)
+    p.weather_active = true
+    p.weather_stepped = false
+    p.active = true
+    .Ok(())
+}
+
+/// Prepares Hillaire 2020 4-LUT uniforms (and local `Storm` passes when `sim.has_storm()`)
+/// from live `AtmosphereState` and camera `Picture`.
+pub fn AtmospherePresentation.prepare(
+    mut p: AtmospherePresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    picture: pe_render.Picture,
+    sim: AtmosphereState,
+    alpha: f32,
+    restart: bool = false,
+) -> Result<(), str> {
+    let _ = alpha
+    p.sky_active = false
+    p.stepped = false
+    p.storm_active = false
+    p.storm_stepped = false
+    p.fault = .None
+    if !sim.has_picture() {
+        p.active = p.weather_active
+        return .Ok(())
+    }
+    p.prepare_sky(mut k, painter, picture, sim.optics, sim.baseline_weather, restart)?
+    if sim.has_storm() {
+        let sp = sim.sprite_partition()
+        let counts = StormCounts {
+            clouds: sim.n[CLOUD]
+            grounds: sim.n[SURFACE]
+            sprites: sp[3u64]
+            tick: sim.tick
+        }
+        p.prepare_storm(mut k, painter, sim.p.view_of(), sim.travel.view_of(), counts, restart)?
+    }
+    .Ok(())
+}
+
+/// Prepares Hillaire 2020 4-LUT uniforms directly from `Picture` + optional `AtmosphereOptics`
+/// (usable both from `AtmosphereState` and directly in scene/GPU tests).
+pub fn AtmospherePresentation.prepare_sky(
+    mut p: AtmospherePresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    picture: pe_render.Picture,
+    optics: Option<world.AtmosphereOptics> = .None,
+    weather: world.Weather = world.Weather.default(),
+    restart: bool = false,
+) -> Result<(), str> {
+    p.sky_active = false
+    p.stepped = false
+    p.fault = .None
+    let fresh = p.ensure_live(mut k.dev) catch {
+        why => return .Err("create atmosphere: ${why}")
+    }
+    let frame = painter.frame_view(picture, fresh || restart)
+    let frustum = HillaireFrustum.from_frame_view(frame)
+    let opt = optics ?? world.AtmosphereOptics.default()
+    let atmo = PlanetAtmosphere.from_optics(opt)
+
+    // Match live scene sun direction & physical HDR illuminance scale.
+    let sun_dir = if frame.sun_dir.length_squared() > 1.0e-5f32 {
+        frame.sun_dir.normalize()
+    } else {
+        SkySource.evaluate(opt, weather, frame.eye.y, frame.time_seconds, 0.0f32).sun
+    }
+    let sun_gain = if frame.sun_strength > 1.0e-4f32 {
+        pe_math.f32_clamp(frame.sun_strength, 0.25f32, 32.0f32)
+    } else {
+        1.0f32
+    }
+    atmo.solar_illuminance = [
+        atmo.solar_illuminance[0u64] * sun_gain,
+        atmo.solar_illuminance[1u64] * sun_gain,
+        atmo.solar_illuminance[2u64] * sun_gain,
+    ]
+    let alt_m = pe_math.f32_max(frame.eye.y - opt.sea_level_m, 1.0f32)
+
+    p.live[0u64].hillaire.prepare(mut k.dev, atmo, sun_dir, alt_m, frustum, fresh || restart) catch {
+        why => return .Err("prepare atmosphere luts: ${why}")
+    }
+    p.live[0u64].hillaire.prepare_resolve(mut k.dev, frame, p.apply_sky, p.apply_aerial) catch {
+        why => return .Err("prepare atmosphere resolve: ${why}")
+    }
+    p.last_frustum = frustum
+    p.sky_active = true
+    p.active = true
+    .Ok(())
+}
+
+/// Encodes active atmosphere subsystems across `.PreCompute`, `.SkyAndAtmosphere`, and `.Translucent`:
+///   - `.PreCompute`: Hillaire 4-LUTs + dome bridge, Storm clouds/shape/light/sky/census, WeatherSurface 3-pass sim.
+///   - `.SkyAndAtmosphere`: WeatherSurface live puddle/wetness/ripple composite, Hillaire sky + 32^3 aerial, Storm resolve.
+///   - `.Translucent`: Storm motion + rain/snow/whirl/lightning sprites.
+pub fn AtmospherePresentation.encode(
+    mut p: AtmospherePresentation,
+    stage: pe_plugin.RenderStage,
+    ctx: pe_render.PainterStageCtx,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    mut d: pe_gpu_abi.GpuDevice,
+) {
+    if !p.active || p.fault is .Some(_) || ctx.path_shown { return }
+    if stage == .PreCompute {
+        if p.sky_active && !p.stepped && !p.live.is_empty() {
+            p.stepped = true
+            let n_lut = p.live[0u64].hillaire.encode_pre_compute(mut enc)
+            let n_dome = p.live[0u64].hillaire.encode_dome_bridge(mut enc)
+            p.passes_encoded += n_lut + n_dome
+        }
+        if p.storm_active && !p.storm_stepped {
+            p.storm_stepped = true
+            if p.storm_programs is .Some(sp) {
+                if std.mem.replace(mut p.storm, Option<Storm>.None) is .Some(st_in) {
+                    let st = move st_in
+                    st.record_clouds(mut enc, sp, ctx.frame_group)
+                    p.storm = .Some(move st)
+                    p.passes_encoded += 4u64
+                }
+            }
+        }
+        if p.weather_active && !p.weather_stepped {
+            p.weather_stepped = true
+            if std.mem.replace(mut p.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(ws_in) {
+                let ws = move ws_in
+                ws.step_and_compose_on_device(mut d, mut enc, p.weather_step_params, .None) catch {
+                    why => { p.fault = .Some("weather surface step: ${why}") }
+                }
+                p.weather_surface = .Some(move ws)
+                if p.fault is .None {
+                    p.last_weather_used = true
+                    p.passes_encoded += 3u64
+                }
+            }
+        }
+        return
+    }
+    if stage == .SkyAndAtmosphere {
+        if p.weather_active && p.last_weather_used && ctx.color_view.id != 0u32 && ctx.depth_view.id != 0u32 {
+            if p.weather_comp_u is .Some(comp_u) {
+                if std.mem.replace(mut p.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(ws_in) {
+                    let ws = move ws_in
+                    ws.encode_live_composite_on_device(mut d, mut enc, comp_u, ctx.depth_view, ctx.color_view) catch {
+                        why => { p.fault = .Some("weather surface composite: ${why}") }
+                    }
+                    p.weather_surface = .Some(move ws)
+                    if p.fault is .None { p.passes_encoded += 1u64 }
+                }
+            }
+            if p.fault is .Some(_) { return }
+        }
+        if p.sky_active && !p.live.is_empty() && ctx.color_view.id != 0u32 && ctx.depth_view.id != 0u32 && ctx.width > 0u32 && ctx.height > 0u32 {
+            let scene_view = p.live[0u64].ensure_scene_copy(mut d, ctx.width, ctx.height) catch {
+                why => { p.fault = .Some("resize atmosphere scene copy: ${why}"); return }
+            }
+            if p.live[0u64].scene_copy is .Some((scene_tex, _)) {
+                if ctx.color_image.id != 0u32 {
+                    let cw = if ctx.width < p.live[0u64].scene_extent[0u64] { ctx.width } else { p.live[0u64].scene_extent[0u64] }
+                    let ch = if ctx.height < p.live[0u64].scene_extent[1u64] { ctx.height } else { p.live[0u64].scene_extent[1u64] }
+                    if cw > 0u32 && ch > 0u32 {
+                        enc.copy_image(
+                            .Image { image: ctx.color_image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                            .Image { image: scene_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                            [cw, ch, 1u32],
+                        )
+                    }
+                }
+            }
+            let dome_id = p.live[0u64].dome_view.id
+            p.live[0u64].hillaire.bind_output_ids(
+                mut d,
+                dome_id,
+                scene_view.id,
+                ctx.depth_view.id,
+                .Some(ctx.depth_view.lease),
+            ) catch {
+                why => { p.fault = .Some("bind atmosphere outputs: ${why}"); return }
+            }
+            p.last_bound_depth_id = ctx.depth_view.id
+            p.last_bound_color_id = ctx.color_view.id
+            p.passes_encoded += p.live[0u64].hillaire.encode_sky_and_aerial(mut enc, ctx.color_view.id)
+        }
+        if p.storm_active && ctx.color_image.id != 0u32 && ctx.color_view.id != 0u32 {
+            if p.storm_programs is .Some(sp) {
+                if p.storm is .Some(st) {
+                    st.record_sky(mut enc, sp, ctx.frame_group, (ctx.color_image, ctx.color_view))
+                    p.passes_encoded += 3u64
+                }
+            }
+        }
+        return
+    }
+    if stage == .Translucent {
+        if p.storm_active && ctx.color_image.id != 0u32 && ctx.color_view.id != 0u32 && ctx.motion_view.id != 0u32 {
+            if p.storm_programs is .Some(sp) {
+                if p.storm is .Some(st) {
+                    st.record_drops(mut enc, sp, ctx.frame_group, (ctx.color_image, ctx.color_view), ctx.motion_view)
+                    p.passes_encoded += 2u64
+                }
+            }
+        }
+    }
+}
+
+pub fn AtmospherePresentation.check(p: AtmospherePresentation) -> Result<(), str> {
+    if p.fault is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+/// Retires every GPU texture, buffer, pipeline, shader module, and bind group held by
+/// `AtmospherePresentation` (Hillaire, Storm, and WeatherSurface) with 0 leaked GPU leases.
+pub fn AtmospherePresentation.retire_all(mut p: AtmospherePresentation, mut d: pe_gpu_abi.GpuDevice) {
+    let prior = std.mem.replace(mut p.live, Vec.new<AtmosphereGpuLive>())
+    for item in move prior {
+        let g = move item
+        g.retire_all(mut d)
+    }
+    if p.programs.take() is .Some(held) { held.retire(mut d) }
+    if std.mem.replace(mut p.storm, Option<Storm>.None) is .Some(st_in) {
+        let st = move st_in
+        st.retire_all(mut d)
+    }
+    if std.mem.replace(mut p.storm_programs, Option<StormPrograms>.None) is .Some(sp_in) {
+        let sp = move sp_in
+        sp.retire_all(mut d)
+    }
+    if std.mem.replace(mut p.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(ws_in) {
+        let ws = move ws_in
+        ws.retire_all(mut d)
+    }
+    p.weather_prev_time = .None
+    p.weather_actor_pos.clear()
+    p.weather_comp_u = .None
+    p.active = false
+    p.sky_active = false
+    p.stepped = false
+    p.storm_active = false
+    p.storm_stepped = false
+    p.weather_active = false
+    p.weather_stepped = false
+    p.last_weather_used = false
+    p.last_bound_depth_id = 0u32
+    p.last_bound_color_id = 0u32
+}
+
+/// Retires every GPU resource held by `AtmospherePresentation` via `Keeper` (updating `Keeper`
+/// pool bytes as well as device leases -> 0 leaked leases and accurate VRAM accounting).
+pub fn AtmospherePresentation.retire_with_keeper(mut p: AtmospherePresentation, mut k: pe_render.Keeper) {
+    let prior = std.mem.replace(mut p.live, Vec.new<AtmosphereGpuLive>())
+    for item in move prior {
+        let g = move item
+        g.retire_all(mut k.dev)
+    }
+    p.release_storm(mut k)
+    p.release_weather_surface(mut k)
+    p.active = false
+    p.sky_active = false
+    p.stepped = false
+    p.last_bound_depth_id = 0u32
+    p.last_bound_color_id = 0u32
+}
+
+pub fn AtmospherePresentation.has_gpu(p: AtmospherePresentation) -> bool {
+    !p.live.is_empty() || !(p.storm_programs is .None) || !(p.storm is .None) || !(p.weather_surface is .None)
+}
+
+pub fn AtmospherePresentation.report_json(p: AtmospherePresentation) -> std.json.Value {
+    let m = JObj.new()
+    m.put("active", jbool(p.active))
+    m.put("allocated", jbool(p.has_gpu()))
+    m.put("passesEncoded", ju64(p.passes_encoded))
+    m.put("boundDepthId", ju32(p.last_bound_depth_id))
+    m.put("boundColorId", ju32(p.last_bound_color_id))
+    m.put("stormActive", jbool(p.storm_active))
+    m.put("weatherSurfaceActive", jbool(p.last_weather_used))
+    if !p.live.is_empty() {
+        let g: view AtmosphereGpuLive = p.live[0u64]
+        m.put("mediumUpdates", ju32(g.hillaire.medium_updates))
+        m.put("viewUpdates", ju32(g.hillaire.view_updates))
+        m.put("domeUpdates", ju32(g.hillaire.dome_updates))
+        m.put("resolvePasses", ju32(g.hillaire.resolve_passes))
+        m.put("extent", ju32x2(g.scene_extent))
+    }
+    m.build()
+}

@@ -1,0 +1,509 @@
+/// The passes over the bricks: gathering, bending, softening and the depth to the sun.
+namespace pe_fluid_studio
+
+/// Runs `even.wgsl`: 27-neighbor Gaussian smoothing on `gas` with Half roundtrip.
+@deterministic
+priv fn run_paint_even(table: [u32], size: [i32; 3], list: [[i32; 3]], gas: [[f32; 4]]) -> Vec<[f32; 4]> {
+    let bricks = list.len()
+    let out = Vec.filled<[f32; 4]>(bricks * 512u64, [0.0f32; 4])
+    if bricks >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut out.slice_mut(0u64, bricks * 512u64), 512u64, |b: u64, mut dst: [[f32; 4]]| {
+            paint_even_brick(table, size, list, gas, b, mut dst)
+        })
+    } else {
+        for b in 0u64..bricks { paint_even_brick(table, size, list, gas, b, mut out.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+    }
+    out
+}
+
+@deterministic
+priv fn paint_soften_brick(table: [u32], size: [i32; 3], list: [[i32; 3]], src_v: [f32], b: u64, mut dst: [f32]) {
+    let at = list[b]
+    for cz in 0i32..4i32 {
+        for cy in 0i32..4i32 {
+            for cx in 0i32..4i32 {
+                let sum: f32 = 0.0f32
+                for oz in -1i32..=1i32 {
+                    for oy in -1i32..=1i32 {
+                        for ox in -1i32..=1i32 {
+                            let qx = at[0u64] * 4i32 + cx + ox
+                            let qy = at[1u64] * 4i32 + cy + oy
+                            let qz = at[2u64] * 4i32 + cz + oz
+                            let nb = paint_brick_at(table, size, qx >> 2i32, qy >> 2i32, qz >> 2i32)
+                            if nb != 0u32 {
+                                let d2 = (ox * ox + oy * oy + oz * oz).to_u32()
+                                sum += src_v[(nb - 1u32).to_u64() * 64u64 + paint_block(qx & 3i32, qy & 3i32, qz & 3i32)] / (8u32 << d2).to_f32()
+                            }
+                        }
+                    }
+                }
+                dst[paint_block(cx, cy, cz)] = sum
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn paint_bend_brick(
+    table: [u32],
+    size: [i32; 3],
+    list: [[i32; 3]],
+    gas: [[f32; 4]],
+    drift: [[[pe_math.Half; 4]; 2]],
+    full_v: [f32],
+    cell: f32,
+    turns_z: f32,
+    b: u64,
+    mut dst: [[[f32; 4]; 3]],
+) {
+    let at = list[b]
+    for cz in 0i32..4i32 {
+        for cy in 0i32..4i32 {
+            for cx in 0i32..4i32 {
+                let full_at = |qx_l: i32, qy_l: i32, qz_l: i32| -> f32 {
+                    let qx = at[0u64] * 4i32 + qx_l
+                    let qy = at[1u64] * 4i32 + qy_l
+                    let qz = at[2u64] * 4i32 + qz_l
+                    let nb = paint_brick_at(table, size, qx >> 2i32, qy >> 2i32, qz >> 2i32)
+                    if nb == 0u32 { return 0.0f32 }
+                    full_v[(nb - 1u32).to_u64() * 64u64 + paint_block(qx & 3i32, qy & 3i32, qz & 3i32)]
+                }
+                let ox = full_at(cx - 1i32, cy, cz) - full_at(cx + 1i32, cy, cz)
+                let oy = full_at(cx, cy - 1i32, cz) - full_at(cx, cy + 1i32, cz)
+                let oz = full_at(cx, cy, cz - 1i32) - full_at(cx, cy, cz + 1i32)
+                let top: f32 = 0.0f32
+                let base_x = at[0u64] * 8i32 + 2i32 * cx - 2i32
+                let base_y = at[1u64] * 8i32 + 2i32 * cy - 2i32
+                let base_z = at[2u64] * 8i32 + 2i32 * cz - 2i32
+                for dz in 0i32..6i32 {
+                    for dy in 0i32..6i32 {
+                        for dx in 0i32..6i32 {
+                            let qx = base_x + dx; let qy = base_y + dy; let qz = base_z + dz
+                            let nb = paint_brick_at(table, size, qx >> 3i32, qy >> 3i32, qz >> 3i32)
+                            if nb != 0u32 {
+                                let g = gas[(nb - 1u32).to_u64() * 512u64 + paint_inside(qx & 7i32, qy & 7i32, qz & 7i32)]
+                                let th = g[0u64] + g[3u64]
+                                if th > top { top = th }
+                            }
+                        }
+                    }
+                }
+                let inv = 1.0f32 / (std.f32.sqrt(ox * ox + oy * oy + oz * oz) + turns_z)
+                let blk = paint_block(cx, cy, cz)
+                let idx = b * 64u64 + blk
+                let d0 = drift[idx][0u64]
+                let d1 = drift[idx][1u64]
+                let m0: [f32; 3] = [d0[0u64].to_f32(), d0[1u64].to_f32(), d0[2u64].to_f32()]
+                let m1: [f32; 3] = [d1[0u64].to_f32(), d1[1u64].to_f32(), d1[2u64].to_f32()]
+                let t0: f32 = 0.0f32
+                let t1: f32 = 0.0f32
+                for which in 0u64..2u64 {
+                    let here = if which == 0u64 { m0 } else { m1 }
+                    let mat: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+                    for a in 0u64..3u64 {
+                        let ex = if a == 0u64 { 1i32 } else { 0i32 }
+                        let ey = if a == 1u64 { 1i32 } else { 0i32 }
+                        let ez = if a == 2u64 { 1i32 } else { 0i32 }
+                        let e0 = here; let e1 = here
+                        let far: f32 = 0.0f32
+                        for k in 0u32..2u32 {
+                            let sgn = if k == 1u32 { 1i32 } else { -1i32 }
+                            let qx = cx + sgn * ex; let qy = cy + sgn * ey; let qz = cz + sgn * ez
+                            let sx = at[0u64] * 4i32 + qx; let sy = at[1u64] * 4i32 + qy; let sz = at[2u64] * 4i32 + qz
+                            let nb = paint_brick_at(table, size, sx >> 2i32, sy >> 2i32, sz >> 2i32)
+                            if nb == 0u32 || full_at(qx, qy, qz) < 0.2f32 { continue }
+                            let od = drift[(nb - 1u32).to_u64() * 64u64 + paint_block(sx & 3i32, sy & 3i32, sz & 3i32)][which]
+                            let mk: [f32; 3] = [od[0u64].to_f32(), od[1u64].to_f32(), od[2u64].to_f32()]
+                            if k == 0u32 { e0 = mk } else { e1 = mk }
+                            far += 2.0f32
+                        }
+                        let denom = pe_math.f32_max(far, 2.0f32) * cell
+                        for r in 0u64..3u64 {
+                            let one = if r == a { 1.0f32 } else { 0.0f32 }
+                            let diff = if far > 0.0f32 { (e1[r] - e0[r]) / denom } else { 0.0f32 }
+                            mat[a][r] = one - diff
+                        }
+                    }
+                    let dm00 = mat[0u64][0u64] * mat[0u64][0u64] + mat[0u64][1u64] * mat[0u64][1u64] + mat[0u64][2u64] * mat[0u64][2u64] - 1.0f32
+                    let dm11 = mat[1u64][0u64] * mat[1u64][0u64] + mat[1u64][1u64] * mat[1u64][1u64] + mat[1u64][2u64] * mat[1u64][2u64] - 1.0f32
+                    let dm22 = mat[2u64][0u64] * mat[2u64][0u64] + mat[2u64][1u64] * mat[2u64][1u64] + mat[2u64][2u64] * mat[2u64][2u64] - 1.0f32
+                    let dm01 = mat[0u64][0u64] * mat[1u64][0u64] + mat[0u64][1u64] * mat[1u64][1u64] + mat[0u64][2u64] * mat[1u64][2u64]
+                    let dm02 = mat[0u64][0u64] * mat[2u64][0u64] + mat[0u64][1u64] * mat[2u64][1u64] + mat[0u64][2u64] * mat[2u64][2u64]
+                    let dm12 = mat[1u64][0u64] * mat[2u64][0u64] + mat[1u64][1u64] * mat[2u64][1u64] + mat[1u64][2u64] * mat[2u64][2u64]
+                    let tv = std.f32.sqrt(dm00 * dm00 + dm11 * dm11 + dm22 * dm22) + 1.414f32 * std.f32.sqrt(dm01 * dm01 + dm02 * dm02 + dm12 * dm12)
+                    if which == 0u64 { t0 = tv } else { t1 = tv }
+                }
+                dst[blk] = [
+                    [m0[0u64], m0[1u64], m0[2u64], t0],
+                    [m1[0u64], m1[1u64], m1[2u64], t1],
+                    [ox * inv, oy * inv, oz * inv, top],
+                ]
+            }
+        }
+    }
+}
+
+/// Runs `skin.wgsl` (`fill` -> `soft(deep)` rounds of `soften` -> `bend`).
+@deterministic
+priv fn run_paint_bend(
+    table: [u32],
+    size: [i32; 3],
+    list: [[i32; 3]],
+    gas: [[f32; 4]],
+    drift: [[[pe_math.Half; 4]; 2]],
+    density: f32,
+    cell: f32,
+    deep: f32,
+    turns_z: f32,
+) -> Vec<[[f32; 4]; 3]> {
+    let bricks = list.len()
+    let blocks = bricks * 64u64
+    let full0 = Vec.filled<f32>(blocks, 0.0f32)
+    let full1 = Vec.filled<f32>(blocks, 0.0f32)
+
+    for b in 0u64..bricks {
+        for cz in 0i32..4i32 {
+            for cy in 0i32..4i32 {
+                for cx in 0i32..4i32 {
+                    let sum: f32 = 0.0f32
+                    for k in 0i32..8i32 {
+                        let g = gas[b * 512u64 + paint_inside(2i32 * cx + (k & 1i32), 2i32 * cy + ((k >> 1i32) & 1i32), 2i32 * cz + (k >> 2i32))]
+                        sum += density * (g[0u64] + g[3u64])
+                    }
+                    full0[b * 64u64 + paint_block(cx, cy, cz)] = 1.0f32 - std.f32.exp(-sum * cell)
+                }
+            }
+        }
+    }
+
+    let rounds = soft_rounds(deep)
+    for _ in 0u64..rounds {
+        let src_v = full0.view_of()
+        if bricks >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+            std.sync.SimPool.par_chunks_mut<f32>(mut full1.slice_mut(0u64, blocks), 64u64, |b: u64, mut dst: [f32]| {
+                paint_soften_brick(table, size, list, src_v, b, mut dst)
+            })
+        } else {
+            for b in 0u64..bricks { paint_soften_brick(table, size, list, src_v, b, mut full1.slice_mut(b * 64u64, (b + 1u64) * 64u64)) }
+        }
+        for i in 0u64..blocks { full0[i] = full1[i] }
+    }
+
+    let bent = Vec.filled<[[f32; 4]; 3]>(blocks, [[0.0f32; 4]; 3])
+    let full_v = full0.view_of()
+    if bricks >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[[f32; 4]; 3]>(mut bent.slice_mut(0u64, blocks), 64u64, |b: u64, mut dst: [[[f32; 4]; 3]]| {
+            paint_bend_brick(table, size, list, gas, drift, full_v, cell, turns_z, b, mut dst)
+        })
+    } else {
+        for b in 0u64..bricks { paint_bend_brick(table, size, list, gas, drift, full_v, cell, turns_z, b, mut bent.slice_mut(b * 64u64, (b + 1u64) * 64u64)) }
+    }
+    bent
+}
+
+/// Runs `sharp.wgsl`: crispens each cell for `sun_depth` and `gather`.
+@deterministic
+priv fn run_paint_sharp(bricks: u64, gas: [[f32; 4]], bent: [[[f32; 4]; 3]], crisp_val: f32) -> Vec<[f32; 4]> {
+    let out = Vec.filled<[f32; 4]>(bricks * 512u64, [0.0f32; 4])
+    for b in 0u64..bricks {
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                for cx in 0i32..8i32 {
+                    let i = b * 512u64 + paint_inside(cx, cy, cz)
+                    let bi = b * 64u64 + paint_block(cx >> 1i32, cy >> 1i32, cz >> 1i32)
+                    let g = paint_crisp(gas[i], bent[bi][2u64][3u64], crisp_val)
+                    out[i] = [
+                        pe_math.Half.from_f32(g[0u64]).to_f32(),
+                        pe_math.Half.from_f32(g[1u64]).to_f32(),
+                        pe_math.Half.from_f32(g[2u64]).to_f32(),
+                        pe_math.Half.from_f32(g[3u64]).to_f32(),
+                    ]
+                }
+            }
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn paint_sun_depth_brick(
+    table: [u32],
+    size: [i32; 3],
+    list: [[i32; 3]],
+    lit: [[f32; 4]],
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    density: f32,
+    cell: f32,
+    b: u64,
+    mut dst: [f32],
+) {
+    let lp = list[b]
+    let bx = lp[0u64] * 8i32; let by = lp[1u64] * 8i32; let bz = lp[2u64] * 8i32
+    for cz in 0i32..8i32 {
+        for cy in 0i32..8i32 {
+            for cx in 0i32..8i32 {
+                let ox = (bx + cx).to_f32() + 0.5f32
+                let oy = (by + cy).to_f32() + 0.5f32
+                let oz = (bz + cz).to_f32() + 0.5f32
+                let (_, end) = paint_through(size, ox, oy, oz, dx, dy, dz)
+                let t: f32 = 0.25f32
+                let sum: f32 = 0.0f32
+                let step: f32 = 1.0f32
+                for n in 0u32..600u32 {
+                    if t >= end { break }
+                    let px = ox + dx * t; let py = oy + dy * t; let pz = oz + dz * t
+                    let left = paint_brick_end(px, py, pz, dx, dy, dz)
+                    if paint_brick_at(table, size, std.f32.floor(px / 8.0f32).to_i32(), std.f32.floor(py / 8.0f32).to_i32(), std.f32.floor(pz / 8.0f32).to_i32()) == 0u32 {
+                        t += left
+                        continue
+                    }
+                    let part = pe_math.f32_min(step, left)
+                    let qx = px + dx * 0.5f32 * part
+                    let qy = py + dy * 0.5f32 * part
+                    let qz = pz + dz * 0.5f32 * part
+                    let g = if n < 8u32 { paint_gas_at(table, size, lit, qx, qy, qz) } else { paint_gas_near(table, size, lit, qx, qy, qz) }
+                    sum += density * (g[0u64] + g[3u64]) * part * cell
+                    t += part
+                    step = pe_math.f32_min(step * 1.02f32, 3.0f32)
+                    if sum > 30.0f32 { break }
+                }
+                dst[paint_inside(cx, cy, cz)] = sum
+            }
+        }
+    }
+}
+
+/// Runs `light.wgsl::sun_depth`: optical depth from each cell to the sun.
+@deterministic
+priv fn run_paint_sun_depth(
+    table: [u32],
+    size: [i32; 3],
+    list: [[i32; 3]],
+    lit: [[f32; 4]],
+    sun: [f32; 4],
+    density: f32,
+    cell: f32,
+) -> Vec<f32> {
+    let bricks = list.len()
+    let shade = Vec.filled<f32>(bricks * 512u64, 0.0f32)
+    let dx = sun[0u64]; let dy = sun[1u64]; let dz = sun[2u64]
+    if bricks >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<f32>(mut shade.slice_mut(0u64, bricks * 512u64), 512u64, |b: u64, mut dst: [f32]| {
+            paint_sun_depth_brick(table, size, list, lit, dx, dy, dz, density, cell, b, mut dst)
+        })
+    } else {
+        for b in 0u64..bricks { paint_sun_depth_brick(table, size, list, lit, dx, dy, dz, density, cell, b, mut shade.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+    }
+    shade
+}
+
+@deterministic
+priv fn paint_gather_brick(
+    table: [u32],
+    size: [i32; 3],
+    list: [[i32; 3]],
+    lit: [[f32; 4]],
+    cell_direct: [[f32; 4]],
+    src_v: [[f32; 3]],
+    zenith: [f32; 3],
+    horizon: [f32; 3],
+    smoke: [f32; 4],
+    ground_r: f32,
+    ground_g: f32,
+    ground_b: f32,
+    soft: f32,
+    cell: f32,
+    round: u32,
+    b: u64,
+    mut dst: [[f32; 3]],
+) {
+    let density = smoke[3u64]
+    let lp = list[b]
+    let sx_k = smoke[0u64] * density * soft
+    let sy_k = smoke[1u64] * density * soft
+    let sz_k = smoke[2u64] * density * soft
+    for cz in 0i32..4i32 {
+        for cy in 0i32..4i32 {
+            for cx in 0i32..4i32 {
+                let ox = (lp[0u64] * 8i32 + cx * 2i32).to_f32() + 1.0f32
+                let oy = (lp[1u64] * 8i32 + cy * 2i32).to_f32() + 1.0f32
+                let oz = (lp[2u64] * 8i32 + cz * 2i32).to_f32() + 1.0f32
+                let hx = (lp[0u64] * 4i32 + cx + 4096i32).to_u32() + round * 7919u32
+                let hy = (lp[1u64] * 4i32 + cy + 4096i32).to_u32() + round * 104729u32
+                let hz = (lp[2u64] * 4i32 + cz + 4096i32).to_u32() + round * 1299709u32
+                let turn = pcg3d_hash(hx, hy, hz)
+                let sr: f32 = 0.0f32; let sg: f32 = 0.0f32; let sb: f32 = 0.0f32
+                for k in 0u32..40u32 {
+                    let y = 1.0f32 - 2.0f32 * (k.to_f32() + turn[1u64]) / 40.0f32
+                    let r = std.f32.sqrt(pe_math.f32_max(1.0f32 - y * y, 0.0f32))
+                    let a = 6.2831853f32 * paint_fract(k.to_f32() * 0.618034f32 + turn[0u64])
+                    let (sa, ca) = std.f32.sin_cos(a)
+                    let dx = r * ca; let dy = y; let dz = r * sa
+                    let (_, end) = paint_through(size, ox, oy, oz, dx, dy, dz)
+                    let left: f32 = 1.0f32
+                    let t: f32 = 0.4f32
+                    let step: f32 = 1.0f32
+                    for _ in 0u32..120u32 {
+                        if t >= end || left <= 0.01f32 { break }
+                        let px = ox + dx * t; let py = oy + dy * t; let pz = oz + dz * t
+                        let far = paint_brick_end(px, py, pz, dx, dy, dz)
+                        let at = paint_brick_at(table, size, std.f32.floor(px / 8.0f32).to_i32(), std.f32.floor(py / 8.0f32).to_i32(), std.f32.floor(pz / 8.0f32).to_i32())
+                        if at == 0u32 { t += far; continue }
+                        let part = pe_math.f32_min(step, far)
+                        let jt = turn[2u64] * (part - 0.01f32)
+                        let qx = std.f32.floor(px + dx * jt).to_i32()
+                        let qy = std.f32.floor(py + dy * jt).to_i32()
+                        let qz = std.f32.floor(pz + dz * jt).to_i32()
+                        let idx = (at - 1u32).to_u64() * 512u64 + paint_inside(qx & 7i32, qy & 7i32, qz & 7i32)
+                        let cd = cell_direct[idx]
+                        let thick = cd[3u64]
+                        if thick > 0.0f32 {
+                            let ux = (qx & 7i32) >> 1i32; let uy = (qy & 7i32) >> 1i32; let uz = (qz & 7i32) >> 1i32
+                            let prev = src_v[(at - 1u32).to_u64() * 64u64 + paint_block(ux, uy, uz)]
+                            let g0 = lit[idx][0u64]
+                            let clear = std.f32.exp(-thick * part * cell)
+                            let w = left * (1.0f32 - clear) / thick
+                            sr += w * (cd[0u64] + sx_k * g0 * prev[0u64])
+                            sg += w * (cd[1u64] + sy_k * g0 * prev[1u64])
+                            sb += w * (cd[2u64] + sz_k * g0 * prev[2u64])
+                            left *= clear
+                        }
+                        t += part
+                        step = pe_math.f32_min(step * 1.12f32, 8.0f32)
+                    }
+                    if dy < 0.0f32 {
+                        sr += left * ground_r; sg += left * ground_g; sb += left * ground_b
+                    } else {
+                        let sk = paint_sky(zenith, horizon, dy)
+                        sr += left * sk[0u64]; sg += left * sk[1u64]; sb += left * sk[2u64]
+                    }
+                }
+                dst[paint_block(cx, cy, cz)] = [sr / 40.0f32, sg / 40.0f32, sb / 40.0f32]
+            }
+        }
+    }
+}
+
+/// Runs 9 rounds of `light.wgsl::gather` (40 Fibonacci sphere directions per 2³ block).
+@deterministic
+priv fn run_paint_gather(
+    table: [u32],
+    size: [i32; 3],
+    list: [[i32; 3]],
+    lit: [[f32; 4]],
+    shade: [f32],
+    bodies: [[f32; 4]],
+    sun: [f32; 4],
+    sunlight: [f32; 3],
+    zenith: [f32; 3],
+    horizon: [f32; 3],
+    smoke: [f32; 4],
+    fire: [f32; 4],
+    sky: [f32; 4],
+    back_w: f32,
+    cell: f32,
+) -> Vec<[f32; 3]> {
+    let bricks = list.len()
+    let blocks = bricks * 64u64
+    let cells = bricks * 512u64
+    let soft = 1.0f32 - back_w
+    let density = smoke[3u64]
+    let has_sun = sunlight[0u64] != 0.0f32 || sunlight[1u64] != 0.0f32 || sunlight[2u64] != 0.0f32
+    let has_fire = fire[0u64] != 0.0f32
+    // Precompute per-voxel direct sun scatter + flame emission + `thick` once before the 9 rounds
+    // (saves ~99% of `exp(-soft * shade)` and `paint_glow` blackbody lookups across 9×40×120 steps).
+    let cell_direct = Vec.filled<[f32; 4]>(cells, [0.0f32; 4])
+    for idx in 0u64..cells {
+        let g = lit[idx]
+        let thick = soft * density * (g[0u64] + g[3u64])
+        if thick > 0.0f32 {
+            let dr: f32 = 0.0f32; let dg: f32 = 0.0f32; let db: f32 = 0.0f32
+            if has_sun {
+                let sun_f = std.f32.exp(-soft * shade[idx]) / 12.566f32
+                let sc = density * g[0u64] * soft
+                dr = smoke[0u64] * sc * sunlight[0u64] * sun_f
+                dg = smoke[1u64] * sc * sunlight[1u64] * sun_f
+                db = smoke[2u64] * sc * sunlight[2u64] * sun_f
+            }
+            if has_fire {
+                let gl = paint_glow(bodies, smoke, fire, g)
+                dr += gl[0u64]; dg += gl[1u64]; db += gl[2u64]
+            }
+            cell_direct[idx] = [dr, dg, db, thick]
+        }
+    }
+    let cd_v = cell_direct.view_of()
+    let buf_a = Vec.filled<[f32; 3]>(blocks, [0.0f32; 3])
+    let buf_b = Vec.filled<[f32; 3]>(blocks, [0.0f32; 3])
+    let ground_r = sky[3u64] * (sunlight[0u64] * sun[1u64] / 3.14159f32 + horizon[0u64]) * sky[0u64]
+    let ground_g = sky[3u64] * (sunlight[1u64] * sun[1u64] / 3.14159f32 + horizon[1u64]) * sky[1u64]
+    let ground_b = sky[3u64] * (sunlight[2u64] * sun[1u64] / 3.14159f32 + horizon[2u64]) * sky[2u64]
+
+    for round in 0u32..PAINT_ROUNDS {
+        if (round % 2u32) == 0u32 {
+            let src_v = buf_a.view_of()
+            if bricks >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+                std.sync.SimPool.par_chunks_mut<[f32; 3]>(mut buf_b.slice_mut(0u64, blocks), 64u64, |b: u64, mut dst: [[f32; 3]]| {
+                    paint_gather_brick(table, size, list, lit, cd_v, src_v, zenith, horizon, smoke, ground_r, ground_g, ground_b, soft, cell, round, b, mut dst)
+                })
+            } else {
+                for b in 0u64..bricks {
+                    paint_gather_brick(table, size, list, lit, cd_v, src_v, zenith, horizon, smoke, ground_r, ground_g, ground_b, soft, cell, round, b, mut buf_b.slice_mut(b * 64u64, (b + 1u64) * 64u64))
+                }
+            }
+        } else {
+            let src_v = buf_b.view_of()
+            if bricks >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+                std.sync.SimPool.par_chunks_mut<[f32; 3]>(mut buf_a.slice_mut(0u64, blocks), 64u64, |b: u64, mut dst: [[f32; 3]]| {
+                    paint_gather_brick(table, size, list, lit, cd_v, src_v, zenith, horizon, smoke, ground_r, ground_g, ground_b, soft, cell, round, b, mut dst)
+                })
+            } else {
+                for b in 0u64..bricks {
+                    paint_gather_brick(table, size, list, lit, cd_v, src_v, zenith, horizon, smoke, ground_r, ground_g, ground_b, soft, cell, round, b, mut buf_a.slice_mut(b * 64u64, (b + 1u64) * 64u64))
+                }
+            }
+        }
+    }
+    buf_b
+}
+
+/// Lazily computes the shared 128³ Worley bump tile when `doc.detail` needs it.
+@deterministic
+pub fn Painter.ensure_bumps(mut p: Painter, doc: Doc) {
+    if p.bumps is .None {
+        if doc.detail is .Some(d) {
+            if (d.depth > 0.0f32 || d.crisp > 0.0f32) && d.size > 0.0f32 {
+                p.bumps = .Some(worley_bumps())
+            }
+        }
+    }
+}
+
+/// Shared lamp-independent volume + detail preparation (`even`, `bend`, `sharp`, colliders)
+/// so multiple `PaintLamps` passes on the same frame (`.Beside` + `.Fire`, or `.Stage` + `.Fire`)
+/// compute the expensive 3D detail skin and collider fields only once (100% bit-exact).
+pub struct PaintVolumePrep {
+    pub table: Vec<u32>
+    pub list: Vec<[i32; 3]>
+    pub size: [i32; 3]
+    pub low: [f32; 3]
+    pub cell: f32
+    pub round: f32
+    pub every: f32
+    pub has_detail: bool
+    pub detail_v: [f32; 4]
+    pub flames_v: [f32; 4]
+    pub turns_v: [f32; 4]
+    pub gas_f: Vec<[f32; 4]>
+    pub motion_f: Vec<[f32; 4]>
+    pub bent: Vec<[[f32; 4]; 3]>
+    pub lit_gas: Vec<[f32; 4]>
+    pub use_lit: bool
+    pub things: Vec<SimThing>
+    pub num_colliders: u64
+    pub model_fields: Vec<MeshField>
+    pub tops: [f32; 10]
+    pub heat: f32
+}

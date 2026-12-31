@@ -1,0 +1,413 @@
+/// The values of input actions, and the modifiers that change them.
+namespace world
+
+/// Canonical fixed-tick rate for Enhanced Input timing helpers (60 Hz).
+pub const ENHANCED_INPUT_TICK_HZ: u32 = 60u32
+/// Canonical fixed timestep (`1 / 60` s) when authoring tick counts from seconds.
+pub const ENHANCED_INPUT_FIXED_DT: f32 = 1.0f32 / 60.0f32
+/// Default actuation threshold matching standard analog-to-digital trigger engagement.
+pub const ENHANCED_INPUT_DEFAULT_ACTUATION: f32 = 0.5f32
+/// Minimum non-zero magnitude threshold used when actuation threshold is <= 0.
+pub const ENHANCED_INPUT_EPSILON: f32 = 1.0e-6f32
+
+// ============================================================================
+// 1. Typed Action Values (`InputValueKind`, `InputValue`)
+// ============================================================================
+
+/// Value dimensionality of an Enhanced Input action.
+@derive(Copy, Eq, Show)
+pub enum InputValueKind {
+    Digital
+    Axis1D
+    Axis2D
+    Axis3D
+}
+
+/// Typed value produced by an Enhanced Input action after combining bindings and modifiers.
+@derive(Copy, Eq, Show)
+pub enum InputValue {
+    Digital(bool)
+    Axis1D(f32)
+    Axis2D(pe_math.Vec2)
+    Axis3D(pe_math.Vec3)
+}
+
+/// Strips NaN, +/-Inf, and `-0.0f32` to deterministic canonical `0.0f32`.
+@deterministic
+@inline
+priv fn clean_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || x == 0.0f32 { 0.0f32 } else { x }
+}
+
+@deterministic
+@inline
+priv fn clean_vec3(v: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(clean_f32(v.x), clean_f32(v.y), clean_f32(v.z))
+}
+
+@deterministic
+@inline
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    let c = clean_f32(x)
+    if c < lo { lo } else if c > hi { hi } else { c }
+}
+
+/// Converts a duration in seconds to a deterministic integer tick count at 60 Hz (minimum 1 if > 0).
+@deterministic
+pub fn enhanced_seconds_to_ticks(seconds: f32) -> u32 {
+    if !std.f32.is_finite(seconds) || seconds <= 0.0f32 { return 0u32 }
+    let ticks = std.f64.round(seconds.to_f64() * ENHANCED_INPUT_TICK_HZ.to_f64()).to_i64()
+    if ticks <= 1i64 { 1u32 } else if ticks > 1_000_000i64 { 1_000_000u32 } else { ticks.to_u32() }
+}
+
+@deterministic
+pub fn InputValue.zero(kind: InputValueKind) -> InputValue {
+    match kind {
+        .Digital => .Digital(false)
+        .Axis1D => .Axis1D(0.0f32)
+        .Axis2D => .Axis2D(pe_math.Vec2.zero())
+        .Axis3D => .Axis3D(pe_math.Vec3.zero())
+    }
+}
+
+@deterministic
+pub fn InputValue.kind(v: InputValue) -> InputValueKind {
+    match v {
+        .Digital(_) => .Digital
+        .Axis1D(_) => .Axis1D
+        .Axis2D(_) => .Axis2D
+        .Axis3D(_) => .Axis3D
+    }
+}
+
+@deterministic
+pub fn InputValue.as_vec3(v: InputValue) -> pe_math.Vec3 {
+    match v {
+        .Digital(b) => pe_math.Vec3.new(if b { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32)
+        .Axis1D(x) => pe_math.Vec3.new(clean_f32(x), 0.0f32, 0.0f32)
+        .Axis2D(xy) => pe_math.Vec3.new(clean_f32(xy.x), clean_f32(xy.y), 0.0f32)
+        .Axis3D(xyz) => clean_vec3(xyz)
+    }
+}
+
+@deterministic
+pub fn InputValue.magnitude_sq(v: InputValue) -> f32 {
+    match v {
+        .Digital(b) => if b { 1.0f32 } else { 0.0f32 }
+        .Axis1D(x) => {
+            let cx = clean_f32(x)
+            cx * cx
+        }
+        .Axis2D(xy) => {
+            let cx = clean_f32(xy.x)
+            let cy = clean_f32(xy.y)
+            cx * cx + cy * cy
+        }
+        .Axis3D(xyz) => {
+            let cx = clean_f32(xyz.x)
+            let cy = clean_f32(xyz.y)
+            let cz = clean_f32(xyz.z)
+            cx * cx + cy * cy + cz * cz
+        }
+    }
+}
+
+@deterministic
+pub fn InputValue.magnitude(v: InputValue) -> f32 {
+    match v {
+        .Digital(b) => if b { 1.0f32 } else { 0.0f32 }
+        .Axis1D(x) => std.f32.abs(clean_f32(x))
+        .Axis2D(xy) => {
+            let cx = clean_f32(xy.x)
+            let cy = clean_f32(xy.y)
+            clean_f32(std.f32.sqrt(cx * cx + cy * cy))
+        }
+        .Axis3D(xyz) => {
+            let cx = clean_f32(xyz.x)
+            let cy = clean_f32(xyz.y)
+            let cz = clean_f32(xyz.z)
+            clean_f32(std.f32.sqrt(cx * cx + cy * cy + cz * cz))
+        }
+    }
+}
+
+@deterministic
+priv fn is_mag_actuated(mag: f32, threshold: f32) -> bool {
+    let t = clean_f32(threshold)
+    if t <= 0.0f32 { mag > ENHANCED_INPUT_EPSILON } else { mag >= t }
+}
+
+/// Deterministic actuation check against an explicit `threshold`.
+@deterministic
+pub fn InputValue.is_actuated(v: InputValue, threshold: f32) -> bool {
+    is_mag_actuated(v.magnitude(), threshold)
+}
+
+@deterministic
+pub fn InputValue.is_non_zero(v: InputValue) -> bool {
+    v.magnitude() > ENHANCED_INPUT_EPSILON
+}
+
+@deterministic
+pub fn InputValue.as_bool(v: InputValue) -> bool {
+    match v {
+        .Digital(b) => b
+        _ => v.is_actuated(ENHANCED_INPUT_DEFAULT_ACTUATION)
+    }
+}
+
+@deterministic
+pub fn InputValue.as_axis1d(v: InputValue) -> f32 {
+    match v {
+        .Digital(b) => if b { 1.0f32 } else { 0.0f32 }
+        .Axis1D(x) => clean_f32(x)
+        .Axis2D(xy) => clean_f32(xy.x)
+        .Axis3D(xyz) => clean_f32(xyz.x)
+    }
+}
+
+@deterministic
+pub fn InputValue.as_axis2d(v: InputValue) -> pe_math.Vec2 {
+    match v {
+        .Digital(b) => pe_math.Vec2.new(if b { 1.0f32 } else { 0.0f32 }, 0.0f32)
+        .Axis1D(x) => pe_math.Vec2.new(clean_f32(x), 0.0f32)
+        .Axis2D(xy) => pe_math.Vec2.new(clean_f32(xy.x), clean_f32(xy.y))
+        .Axis3D(xyz) => pe_math.Vec2.new(clean_f32(xyz.x), clean_f32(xyz.y))
+    }
+}
+
+@deterministic
+pub fn InputValue.as_axis3d(v: InputValue) -> pe_math.Vec3 {
+    v.as_vec3()
+}
+
+@deterministic
+pub fn InputValue.from_vec3(kind: InputValueKind, v: pe_math.Vec3, actuation_threshold: f32) -> InputValue {
+    let cv = clean_vec3(v)
+    match kind {
+        .Digital => {
+            let mag = clean_f32(std.f32.sqrt(cv.x * cv.x + cv.y * cv.y + cv.z * cv.z))
+            .Digital(is_mag_actuated(mag, actuation_threshold))
+        }
+        .Axis1D => .Axis1D(cv.x)
+        .Axis2D => .Axis2D(pe_math.Vec2.new(cv.x, cv.y))
+        .Axis3D => .Axis3D(cv)
+    }
+}
+
+@deterministic
+pub fn InputValue.canonical(v: InputValue) -> InputValue {
+    match v {
+        .Digital(b) => .Digital(b)
+        .Axis1D(x) => .Axis1D(clean_f32(x))
+        .Axis2D(xy) => .Axis2D(pe_math.Vec2.new(clean_f32(xy.x), clean_f32(xy.y)))
+        .Axis3D(xyz) => .Axis3D(clean_vec3(xyz))
+    }
+}
+
+// ============================================================================
+// 2. Composable Input Modifiers (`SwizzleOrder`, `InputModifier`)
+// ============================================================================
+
+/// Axis permutation order for `InputModifier.Swizzle`.
+/// For example, `YXZ` maps a 1D input on X `(1, 0, 0)` cleanly onto Y `(0, 1, 0)` (W/S keys).
+@derive(Copy, Eq, Show)
+pub enum SwizzleOrder {
+    XYZ
+    XZY
+    YXZ
+    YZX
+    ZXY
+    ZYX
+}
+
+/// Composable deterministic value modifier applied per-mapping or per-action.
+@derive(Copy, Eq, Show)
+pub enum InputModifier {
+    /// Axial (`radial = false`) or radial (`radial = true`) scaled deadzone:
+    /// exact 0 at/below `lower`, smooth linear remap onto `[0, 1]` up to `upper`.
+    DeadZone { lower: f32, upper: f32, radial: bool }
+    /// Per-axis sign inversion.
+    Negate { x: bool, y: bool, z: bool }
+    /// Axis permutation (e.g. `YXZ` maps W/S onto Y and A/D onto X).
+    Swizzle { order: SwizzleOrder }
+    /// Per-axis multiplicative scale `[sx, sy, sz]`.
+    Scale { factor: [f32; 3] }
+    /// Uniform scalar gain applied to all axes.
+    Scalar { gain: f32 }
+    /// Deterministic gamma/aim response curve `sign(x) * |x|^exponent` via `pe_math.libm_pow_f32`.
+    ResponseCurve { exponent: f32 }
+    /// Clamps active axes to `[min, max]`.
+    Clamp { min: f32, max: f32 }
+    /// Deterministic per-action exponential smoothing: `prev + alpha * (cur - prev)`.
+    Smooth { alpha: f32 }
+}
+
+@deterministic
+priv fn deadzone_axis(x: f32, lo: f32, hi: f32) -> f32 {
+    let cx = clean_f32(x)
+    let ax = std.f32.abs(cx)
+    if ax <= lo { return 0.0f32 }
+    let sign = if cx < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    if hi <= lo || ax >= hi { return sign }
+    clean_f32(sign * ((ax - lo) / (hi - lo)))
+}
+
+@deterministic
+priv fn curve_axis(x: f32, exponent: f32) -> f32 {
+    let cx = clean_f32(x)
+    let ax = std.f32.abs(cx)
+    if ax <= 0.0f32 { return 0.0f32 }
+    let exp = if !std.f32.is_finite(exponent) || exponent <= 0.0f32 { 1.0f32 } else { exponent }
+    let curved = clean_f32(pe_math.libm_pow_f32(ax, exp))
+    if cx < 0.0f32 { clean_f32(-curved) } else { curved }
+}
+
+@deterministic
+priv fn swizzle_vec3(v: pe_math.Vec3, order: SwizzleOrder) -> pe_math.Vec3 {
+    match order {
+        .XYZ => v
+        .XZY => pe_math.Vec3.new(v.x, v.z, v.y)
+        .YXZ => pe_math.Vec3.new(v.y, v.x, v.z)
+        .YZX => pe_math.Vec3.new(v.y, v.z, v.x)
+        .ZXY => pe_math.Vec3.new(v.z, v.x, v.y)
+        .ZYX => pe_math.Vec3.new(v.z, v.y, v.x)
+    }
+}
+
+/// Applies a single `InputModifier` to `(v, kind)` using deterministic `smooth_state`.
+/// Returns `(next_vec3, next_kind, next_smooth_state, smooth_updated)`.
+@deterministic
+priv fn apply_modifier_vec3(
+    modifier: InputModifier,
+    v: pe_math.Vec3,
+    kind: InputValueKind,
+    smooth_prev: pe_math.Vec3,
+) -> (pe_math.Vec3, InputValueKind, pe_math.Vec3, bool) {
+    let cv = clean_vec3(v)
+    match modifier {
+        .DeadZone { lower, upper, radial } => {
+            let lo = clamp_f32(lower, 0.0f32, 1.0f32)
+            let hi = clamp_f32(upper, lo, 1.0f32)
+            if !radial {
+                let out = pe_math.Vec3.new(
+                    deadzone_axis(cv.x, lo, hi),
+                    deadzone_axis(cv.y, lo, hi),
+                    deadzone_axis(cv.z, lo, hi),
+                )
+                return (out, kind, smooth_prev, false)
+            }
+            let mag = clean_f32(std.f32.sqrt(cv.x * cv.x + cv.y * cv.y + cv.z * cv.z))
+            if mag <= lo || mag <= ENHANCED_INPUT_EPSILON {
+                return (pe_math.Vec3.zero(), kind, smooth_prev, false)
+            }
+            let scaled = if hi <= lo || mag >= hi { 1.0f32 } else { (mag - lo) / (hi - lo) }
+            let ratio = scaled / mag
+            let out = clean_vec3(pe_math.Vec3.new(cv.x * ratio, cv.y * ratio, cv.z * ratio))
+            (out, kind, smooth_prev, false)
+        }
+        .Negate { x, y, z } => {
+            let out = pe_math.Vec3.new(
+                if x { clean_f32(-cv.x) } else { cv.x },
+                if y { clean_f32(-cv.y) } else { cv.y },
+                if z { clean_f32(-cv.z) } else { cv.z },
+            )
+            (out, kind, smooth_prev, false)
+        }
+        .Swizzle { order } => {
+            let out = clean_vec3(swizzle_vec3(cv, order))
+            let next_kind: InputValueKind = match order {
+                .XYZ => kind
+                .YXZ => match kind { .Axis3D => InputValueKind.Axis3D, _ => InputValueKind.Axis2D }
+                _ => InputValueKind.Axis3D
+            }
+            (out, next_kind, smooth_prev, false)
+        }
+        .Scale { factor } => {
+            let out = pe_math.Vec3.new(
+                clean_f32(cv.x * clean_f32(factor[0u64])),
+                clean_f32(cv.y * clean_f32(factor[1u64])),
+                clean_f32(cv.z * clean_f32(factor[2u64])),
+            )
+            (out, kind, smooth_prev, false)
+        }
+        .Scalar { gain } => {
+            let g = clean_f32(gain)
+            let out = pe_math.Vec3.new(clean_f32(cv.x * g), clean_f32(cv.y * g), clean_f32(cv.z * g))
+            (out, kind, smooth_prev, false)
+        }
+        .ResponseCurve { exponent } => {
+            let out = pe_math.Vec3.new(
+                curve_axis(cv.x, exponent),
+                curve_axis(cv.y, exponent),
+                curve_axis(cv.z, exponent),
+            )
+            (out, kind, smooth_prev, false)
+        }
+        .Clamp { min, max } => {
+            let lo = clean_f32(min)
+            let hi = clean_f32(max)
+            let rlo = if lo <= hi { lo } else { hi }
+            let rhi = if lo <= hi { hi } else { lo }
+            let out = match kind {
+                .Digital | .Axis1D => pe_math.Vec3.new(clamp_f32(cv.x, rlo, rhi), cv.y, cv.z)
+                .Axis2D => pe_math.Vec3.new(clamp_f32(cv.x, rlo, rhi), clamp_f32(cv.y, rlo, rhi), cv.z)
+                .Axis3D => pe_math.Vec3.new(clamp_f32(cv.x, rlo, rhi), clamp_f32(cv.y, rlo, rhi), clamp_f32(cv.z, rlo, rhi))
+            }
+            (out, kind, smooth_prev, false)
+        }
+        .Smooth { alpha } => {
+            let a = clamp_f32(alpha, 0.0f32, 1.0f32)
+            let prev = clean_vec3(smooth_prev)
+            let next = pe_math.Vec3.new(
+                clean_f32(prev.x + a * (cv.x - prev.x)),
+                clean_f32(prev.y + a * (cv.y - prev.y)),
+                clean_f32(prev.z + a * (cv.z - prev.z)),
+            )
+            (next, kind, next, true)
+        }
+    }
+}
+
+/// Applies a single stateless `InputModifier` to an `InputValue` (useful for unit inspection and tools).
+/// For `Smooth`, pass explicit `smooth_prev` via `InputModifier.apply_with_smooth`.
+@deterministic
+pub fn InputModifier.apply(m: InputModifier, value: InputValue) -> InputValue {
+    let (out, _smooth) = m.apply_with_smooth(value, pe_math.Vec3.zero())
+    out
+}
+
+/// Applies a single `InputModifier` to an `InputValue`, returning `(next_value, next_smooth_state)`.
+@deterministic
+pub fn InputModifier.apply_with_smooth(
+    m: InputModifier,
+    value: InputValue,
+    smooth_prev: pe_math.Vec3,
+) -> (InputValue, pe_math.Vec3) {
+    let (out_v, out_kind, next_smooth, _) = apply_modifier_vec3(m, value.as_vec3(), value.kind(), smooth_prev)
+    (InputValue.from_vec3(out_kind, out_v, ENHANCED_INPUT_DEFAULT_ACTUATION), next_smooth)
+}
+
+/// Applies a slice of modifiers sequentially to `(v, kind)` with per-chain smoothing state.
+@deterministic
+priv fn apply_modifier_chain(
+    mods: [InputModifier],
+    v: pe_math.Vec3,
+    kind: InputValueKind,
+    smooth_prev: pe_math.Vec3,
+) -> (pe_math.Vec3, InputValueKind, pe_math.Vec3, bool) {
+    let cur = clean_vec3(v)
+    let cur_kind = kind
+    let cur_smooth = clean_vec3(smooth_prev)
+    let used_smooth = false
+    for i in 0u64..mods.len() {
+        let (nv, nk, ns, smoothed) = apply_modifier_vec3(mods[i], cur, cur_kind, cur_smooth)
+        cur = nv
+        cur_kind = nk
+        if smoothed {
+            cur_smooth = ns
+            used_smooth = true
+        }
+    }
+    (cur, cur_kind, cur_smooth, used_smooth)
+}

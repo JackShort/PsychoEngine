@@ -1,0 +1,641 @@
+/// The cooker commands of the atmosphere and their preview samples.
+namespace pe_atmosphere
+
+priv const REGION_BITS_STR: str = "density extinction wind coverage rain snow direct ambient hail gust turbulence scale period center radii shape rotation priority fade"
+priv const CLOUD_BITS_STR: str = "center extent shape seed coverage density anvil erosion softness deformation drift shadow procedural layer"
+priv const SURFACE_BITS_STR: str = "center radii rotation wetness standing snowCover shelter"
+
+priv fn compile_requests(now: std.json.Value, old: std.json.Value, listener: std.json.Value, layers: u64) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if old.is_null() {
+        let cfg = jget(now, "configure") ?? jobj_empty()
+        jset(mut cfg, "layers", ju64(layers))
+        push_compiled_cmd(mut out, "configure", move cfg)
+    }
+    let reg = jget(now, "region") ?? jnull()
+    let prior = jget(old, "region") ?? jnull()
+    emit_edit_cmds(mut out, "Region", REGION_BITS_STR, reg, prior)
+    let reg_active = (jget(reg, "active") ?? jbool(false)).as_bool() ?? false
+    let prior_active = (jget(prior, "active") ?? jbool(false)).as_bool() ?? false
+    let reg_id = jget(reg, "id") ?? jnull()
+    let prior_id = jget(prior, "id") ?? jnull()
+    let prof_pairs: [(str, str); 2] = [("setPrecip", "precip"), ("setFlow", "flow")]
+    for pi in 0u64..2u64 {
+        let cmd_name = prof_pairs[pi].0
+        let sec_key = prof_pairs[pi].1
+        if reg_active && jhas(now, sec_key) {
+            let now_s = jget(now, sec_key) ?? jnull()
+            let old_s = jget(old, sec_key) ?? jnull()
+            if !prior_active || !jequal(prior_id, reg_id) || !jequal(now_s, old_s) {
+                let patch = jclone(now_s)
+                jset(mut patch, "id", jclone(reg_id))
+                push_compiled_cmd(mut out, cmd_name, move patch)
+            }
+        }
+    }
+    emit_edit_cmds(mut out, "Cloud", CLOUD_BITS_STR, jget(now, "cloud") ?? jnull(), jget(old, "cloud") ?? jnull())
+    if layers == 2u64 {
+        emit_edit_cmds(mut out, "Cloud", CLOUD_BITS_STR, jget(now, "upper") ?? jnull(), jget(old, "upper") ?? jnull())
+    }
+    if old.is_null() {
+        let skeys: [str; 3] = ["open", "shed", "covered"]
+        for si in 0u64..3u64 {
+            emit_edit_cmds(mut out, "Surface", SURFACE_BITS_STR, jget(now, skeys[si]) ?? jnull(), jnull())
+        }
+    }
+    if jget(now, "strikes") is .Some(sv) {
+        if sv is .List { items } {
+            let audio = jget(now, "audio") ?? jobj_empty()
+            for i in 0u64..items.len() {
+                let payload = jclone(items[i])
+                let _ = jremove(mut payload, "issue")
+                jset(mut payload, "listener", jclone(listener))
+                jset(mut payload, "speed", jget(audio, "speed") ?? jf32(343.0f32))
+                jset(mut payload, "cue", jget(audio, "code") ?? ju32(0u32))
+                push_compiled_cmd(mut out, "strike", move payload)
+            }
+        }
+    }
+    out
+}
+
+/// 48 kHz sample-accurate thunder delay forecast matching `plugins/atmosphere/src/author.rs::cue_timing`.
+priv fn cue_timing(event: std.json.Value, audio: std.json.Value, listener: std.json.Value) -> std.json.Value fails { AtmosphereError } {
+    let point = check_xyz(jget(event, "point") ?? jnull(), "strike.point", -100_000.0, 100_000.0)?
+    let ear = check_xyz(listener, "listener", -100_000.0, 100_000.0)?
+    let d0 = point[0u64] - ear[0u64]
+    let d1 = point[1u64] - ear[1u64]
+    let d2 = point[2u64] - ear[2u64]
+    let distance = std.f64.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+    let g0 = point[0u64].to_f32() - ear[0u64].to_f32()
+    let g1 = point[1u64].to_f32() - ear[1u64].to_f32()
+    let g2 = point[2u64].to_f32() - ear[2u64].to_f32()
+    let distance32 = std.f32.sqrt(g0 * g0 + g1 * g1 + g2 * g2)
+    let speed = (jget(audio, "speed") ?? jf64(343.0)).as_f64() ?? 343.0
+    let issue = j_as_u64_exact(jget(event, "issue") ?? ju64(0u64)) ?? 0u64
+    let st_raw = j_as_u64_exact(jget(event, "startTick") ?? ju64(0u64)) ?? 0u64
+    let start = if st_raw > issue { st_raw } else { issue }
+    let scheduled = start + std.f32.floor(distance32 * 60.0f32 / speed.to_f32() + 0.5f32).to_u64()
+    ccheck(scheduled <= LAST_TICK, "listener", "guest thunder tick is outside the supported range")?
+    let delay = std.f64.round(48_000.0 * distance / speed).to_u64()
+    let timing_str = (jget(audio, "timing") ?? jstr("tick")).as_str() ?? "tick"
+    let precise = timing_str == "sample"
+    let due = if precise { start + delay / 800u64 } else { scheduled }
+    let offset = if precise { delay % 800u64 } else { 0u64 }
+    ccheck(due <= LAST_TICK, "audio", "sample delay is outside the supported range")?
+    let range_m = (jget(audio, "range") ?? jf64(1400.0)).as_f64() ?? 1400.0
+    let m = JObj.new()
+    m.put("id", jget(event, "id") ?? ju64(0u64))
+    m.put("issue", ju64(issue))
+    m.put("startTick", ju64(start))
+    m.put("cue", jget(audio, "cue") ?? jstr("thunder"))
+    m.put("timing", jstr(timing_str))
+    m.put("distanceM", jf64(distance))
+    m.put("speed", jf64(speed))
+    m.put("guestThunderTick", ju64(scheduled))
+    m.put("dueTick", ju64(due))
+    m.put("offsetSamples", ju64(offset))
+    m.put("lateIfConfirmedNextTick", jbool(due <= start))
+    m.put("inRange", jbool(distance <= range_m))
+    m.build()
+}
+
+priv fn deck_to_plugin_config(d: std.json.Value, layers: u64) -> std.json.Value {
+    let cfg = jget(d, "configure") ?? jobj_empty()
+    jset(mut cfg, "layers", ju64(layers))
+    jset(mut cfg, "active", jbool(true))
+    let reg = jget(d, "region") ?? jnull()
+    if ((jget(reg, "active") ?? jbool(false)).as_bool() ?? false) {
+        let r = jclone(reg)
+        let _ = jremove(mut r, "active")
+        if jget(d, "precip") is .Some(p) {
+            let pp = jclone(p)
+            let _ = jremove(mut pp, "id")
+            jset(mut r, "precip", move pp)
+        }
+        if jget(d, "flow") is .Some(fl) {
+            let ff = jclone(fl)
+            let _ = jremove(mut ff, "id")
+            jset(mut r, "flow", move ff)
+        }
+        let regs = Vec.new<std.json.Value>()
+        regs.push(move r)
+        jset(mut cfg, "regions", jlist(move regs))
+    }
+    let clouds = Vec.new<std.json.Value>()
+    let c_pairs: [(str, bool); 2] = [("cloud", false), ("upper", true)]
+    for ci in 0u64..2u64 {
+        if c_pairs[ci].1 && layers < 2u64 { continue }
+        let ck = c_pairs[ci].0
+        if jget(d, ck) is .Some(cl) {
+            if (jget(cl, "active") ?? jbool(true)).as_bool() ?? true {
+                let cc = jclone(cl)
+                let _ = jremove(mut cc, "active")
+                clouds.push(move cc)
+            }
+        }
+    }
+    if !clouds.is_empty() { jset(mut cfg, "clouds", jlist(move clouds)) }
+    let surfs = Vec.new<std.json.Value>()
+    let skeys: [str; 3] = ["open", "shed", "covered"]
+    for si in 0u64..3u64 {
+        if jget(d, skeys[si]) is .Some(sv) { surfs.push(move sv) }
+    }
+    jset(mut cfg, "surfaces", jlist(move surfs))
+    cfg
+}
+
+priv fn merge_json_val(target: std.json.Value, patch: std.json.Value, depth: u64) -> std.json.Value fails { AtmosphereError } {
+    ccheck(depth <= 8u64, "patch", "excessive nesting")?
+    match (target, patch) {
+        (.Object { .. }, .Object { keys, values }) => {
+            let out = jclone(target)
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys[i]
+                ccheck(k != "__proto__" && k != "constructor" && k != "prototype", "patch", "invalid property name")?
+                let cur = jget(out, k) ?? jnull()
+                let merged = merge_json_val(cur, values[i], depth + 1u64)?
+                jset(mut out, k, move merged)
+            }
+            out
+        }
+        _ => jclone(patch)
+    }
+}
+
+priv fn modify_deck(mut data: std.json.Value, args: std.json.Value, editing: bool) fails { AtmosphereError } {
+    if jget(args, "patch") is .Some(patch) {
+        match patch {
+            .Object { keys, .. } => ccheck(keys.len() > 0u64, "patch", "empty patch")?
+            _ => fail cfail("patch", "expected an object")
+        }
+        let managed: [str; 3] = ["schema", "version", "discrete"]
+        for i in 0u64..3u64 {
+            ccheck(!jhas(patch, managed[i]), managed[i], "managed by the weather source format")?
+        }
+        data = merge_json_val(data, patch, 0u64)?
+    }
+    let appends: [(str, str); 2] = [("appendTrack", "tracks"), ("appendStrike", "strikes")]
+    for ai in 0u64..2u64 {
+        let k = appends[ai].0
+        let sec = appends[ai].1
+        if jget(args, k) is .Some(item) {
+            ccheck(item.is_object(), k, "expected an object")?
+            let cur_arr = jget(data, sec) ?? jnull()
+            match cur_arr {
+                .List { items } => {
+                    let next = Vec.with_capacity<std.json.Value>(items.len() + 1u64)
+                    for j in 0u64..items.len() { next.push(jclone(items[j])) }
+                    next.push(jclone(item))
+                    if sec == "tracks" {
+                        // Stable insertion sort by `start`
+                        let idx: u64 = 1u64
+                        while idx < next.len() {
+                            let j = idx
+                            while j > 0u64 {
+                                let a = j_as_u64_exact(jget(next[j - 1u64], "start") ?? ju64(0u64)) ?? 0u64
+                                let b = j_as_u64_exact(jget(next[j], "start") ?? ju64(0u64)) ?? 0u64
+                                if a > b { next.swap(j - 1u64, j); j -= 1u64 } else { break }
+                            }
+                            idx += 1u64
+                        }
+                    }
+                    jset(mut data, sec, jlist(move next))
+                }
+                _ => fail cfail(sec, "expected array")
+            }
+        }
+    }
+    if editing {
+        let has_mut = jhas(args, "patch") || jhas(args, "appendTrack") || jhas(args, "appendStrike")
+        ccheck(has_mut, "args", "supply patch, appendTrack or appendStrike")?
+        let ver = check_integer(jget(data, "version") ?? jnull(), "version", 1u64, LAST_TICK - 1u64)?
+        jset(mut data, "version", ju64(ver + 1u64))
+    }
+}
+
+/// Pure-Blood entry point for all 7 atmosphere weather-deck cooker commands (`describe`,
+/// `create`, `edit`, `validate`, `frames`, `compile`, `timeline`).
+pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { AtmosphereError } {
+    let allowed = if method == "describe" { "section" }
+        else if method == "create" { "preset patch" }
+        else if method == "edit" { "source preset patch appendTrack appendStrike" }
+        else if method == "validate" { "source preset" }
+        else if method == "frames" { "source preset ticks" }
+        else if method == "compile" { "source preset start count listener layers" }
+        else if method == "timeline" { "source preset listener" }
+        else { fail cfail("method", "unrecognized tool") }
+    check_allowed_fields(args, "args", allowed)?
+
+    if method == "describe" {
+        let r = JObj.new()
+        r.put("schema", ju32(1u32))
+        let presets = Vec.new<std.json.Value>()
+        presets.push(jstr("harbour")); presets.push(jstr("mountain"))
+        r.put("presets", jlist(move presets))
+        let ap = JObj.new()
+        ap.put("thunder", thunder_audio_preset())
+        r.put("audioPresets", ap.build())
+        let lim = JObj.new()
+        lim.put("sourceBytes", ju64(DOC_LIMIT))
+        lim.put("tracks", ju64(CAP))
+        lim.put("strikes", ju64(CAP))
+        lim.put("lastTick", ju64(LAST_TICK))
+        lim.put("cells", ju32(MAX_GRID_CELLS))
+        lim.put("maxGridAxis", ju32(MAX_GRID_AXIS))
+        r.put("limits", lim.build())
+        r.put("runtimeBinding", jbool(true))
+        if jget(args, "section") is .Some(sec_v) {
+            let sec = sec_v.as_str() ?? ""
+            let _ = section_method(sec)?
+            let fm = JObj.new()
+            if sec == "region" {
+                let defs = region_fields()
+                for i in 0u64..defs.len() {
+                    let fd = JObj.new()
+                    fd.put("min", jf32(defs[i].lo)); fd.put("max", jf32(defs[i].hi))
+                    fm.put(defs[i].name, fd.build())
+                }
+            }
+            r.put("fields", fm.build())
+        }
+        return r.build()
+    }
+
+    let data: std.json.Value = if method == "create" {
+        preset_deck((jget(args, "preset") ?? jnull()).as_str() ?? "")?
+    } else if jget(args, "source") is .Some(src) {
+        ccheck(src.is_object(), "source", "expected an object")?
+        src
+    } else if jget(args, "preset") is .Some(pv) {
+        preset_deck(pv.as_str() ?? "")?
+    } else {
+        fail cfail("source", "supply a source JSON object or preset name")
+    }
+
+    if method == "edit" || method == "create" {
+        modify_deck(mut data, args, method == "edit")?
+    }
+    let grid = validate_source_deck(data)?
+    let canon_str = jencode_canonical(data)
+    let raw_bytes: [u8] = canon_str
+    ccheck(raw_bytes.len() <= DOC_LIMIT, "source", "exceeds source document limit")?
+    let sha = pe_codec.sha256(raw_bytes)
+    let tracks_len = (jget(data, "tracks") ?? jnull()).len()
+    let strikes_len = (jget(data, "strikes") ?? jnull()).len()
+    let rep = JObj.new()
+    rep.put("name", jget(data, "name") ?? jstr(""))
+    rep.put("version", jget(data, "version") ?? ju32(1u32))
+    rep.put("gridCells", ju64(grid))
+    rep.put("requestedFieldBytes", ju64(48u64 + 32u64 * grid))
+    rep.put("tracks", ju64(tracks_len))
+    rep.put("strikes", ju64(strikes_len))
+    rep.put("sourceBytes", ju64(raw_bytes.len()))
+    rep.put("canonicalSha256", jstr(sha))
+    let report = rep.build()
+
+    if method == "validate" { return report }
+    if method == "create" || method == "edit" {
+        let out = JObj.new()
+        out.put("report", move report)
+        out.put("source", move data)
+        return out.build()
+    }
+    if method == "frames" {
+        let director = Director.new(data)
+        let ticks_v = jget(args, "ticks") ?? jnull()
+        let rows = Vec.new<std.json.Value>()
+        match ticks_v {
+            .List { items } => {
+                ccheck(items.len() >= 1u64 && items.len() <= CAP, "ticks", "expected 1..1000000 ticks")?
+                for i in 0u64..items.len() {
+                    let t = check_integer(items[i], "tick", 0u64, LAST_TICK)?
+                    let row_m = JObj.new()
+                    row_m.put("tick", ju64(t))
+                    row_m.put("frame", director.frame(t)?)
+                    rows.push(row_m.build())
+                }
+            }
+            _ => fail cfail("ticks", "expected array of ticks")
+        }
+        jset(mut report, "samples", ju64(rows.len()))
+        let fm = JObj.new()
+        fm.put("rows", jlist(move rows))
+        let out = JObj.new()
+        out.put("report", move report)
+        out.put("frames", fm.build())
+        return out.build()
+    }
+    if method == "timeline" {
+        let director = Director.new(data)
+        let listener = jget(args, "listener") ?? (jget(data, "point") ?? jvec3([0.0f32, 0.0f32, 0.0f32]))
+        let _ = check_xyz(listener, "listener", -100_000.0, 100_000.0)?
+        let events = Vec.new<std.json.Value>()
+        if jget(data, "strikes") is .Some(sv) {
+            if sv is .List { items } {
+                for i in 0u64..items.len() {
+                    let iss = j_as_u64_exact(jget(items[i], "issue") ?? ju64(0u64)) ?? 0u64
+                    let fr = director.frame(iss)?
+                    let audio = jget(fr, "audio") ?? jobj_empty()
+                    events.push(cue_timing(items[i], audio, listener)?)
+                }
+            }
+        }
+        // Sort events by startTick
+        let idx: u64 = 1u64
+        while idx < events.len() {
+            let j = idx
+            while j > 0u64 {
+                let a = j_as_u64_exact(jget(events[j - 1u64], "startTick") ?? ju64(0u64)) ?? 0u64
+                let b = j_as_u64_exact(jget(events[j], "startTick") ?? ju64(0u64)) ?? 0u64
+                if a > b { events.swap(j - 1u64, j); j -= 1u64 } else { break }
+            }
+            idx += 1u64
+        }
+        jset(mut report, "advisory", jbool(true))
+        let tl = JObj.new()
+        tl.put("events", jlist(move events))
+        tl.put("listener", move listener)
+        tl.put("audioHz", ju32(48_000u32))
+        tl.put("tickHz", ju32(60u32))
+        let out = JObj.new()
+        out.put("report", move report)
+        out.put("timeline", tl.build())
+        return out.build()
+    }
+    if method == "compile" {
+        let director = Director.new(data)
+        let listener = jget(args, "listener") ?? (jget(data, "point") ?? jvec3([0.0f32, 0.0f32, 0.0f32]))
+        let _ = check_xyz(listener, "listener", -100_000.0, 100_000.0)?
+        let start = check_integer(jget(args, "start") ?? ju64(1u64), "start", 1u64, LAST_TICK)?
+        let max_cnt = LAST_TICK + 1u64 - start
+        let capped = if CAP < max_cnt { CAP } else { max_cnt }
+        let count = check_integer(jget(args, "count") ?? ju64(1u64), "count", 1u64, capped)?
+        let def_layers = jget(jget(data, "configure") ?? jobj_empty(), "layers") ?? ju64(1u64)
+        let layers = check_integer(jget(args, "layers") ?? def_layers, "layers", 1u64, 2u64)?
+        let old = if start == 1u64 { jnull() } else { director.frame(start - 1u64)? }
+        let rows = Vec.new<std.json.Value>()
+        let total: u64 = 0u64
+        for off in 0u64..count {
+            let t = start + off
+            let now = director.frame(t)?
+            if jget(now, "strikes") is .Some(sv) {
+                if sv is .List { items } {
+                    let audio = jget(now, "audio") ?? jobj_empty()
+                    for si in 0u64..items.len() { let _ = cue_timing(items[si], audio, listener)? }
+                }
+            }
+            let cmds = compile_requests(now, old, listener, layers)
+            total += cmds.len()
+            let rm = JObj.new()
+            rm.put("tick", ju64(t))
+            rm.put("commands", jlist(move cmds))
+            rows.push(rm.build())
+            old = move now
+        }
+        jset(mut report, "requests", ju64(total))
+        jset(mut report, "requiresPriorTick", jbool(start > 1u64))
+        jset(mut report, "feedbackIncluded", jbool(false))
+        let cm = JObj.new()
+        cm.put("start", ju64(start))
+        cm.put("count", ju64(count))
+        cm.put("listener", move listener)
+        cm.put("layers", ju64(layers))
+        cm.put("rows", jlist(move rows))
+        let pcfg = deck_to_plugin_config(data, layers)
+        let out = JObj.new()
+        out.put("report", move report)
+        out.put("commands", cm.build())
+        out.put("pluginConfig", move pcfg)
+        return out.build()
+    }
+    fail cfail("method", "unrecognized tool")
+}
+
+// ============================================================================
+// `pe_plugin.AuthorPlugin` Implementation (12 Commands + 4 Schemas + Grants)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AtmosphereAuthorPlugin {}
+
+priv fn sample_point_json(state: AtmosphereState, pt: [f32; 3], seconds: f32) -> std.json.Value {
+    let s = pe_plugin.AtmosphereField.sample(state, pe_math.Vec3.from_array(pt), seconds)
+    let r = state.evaluate_at(pt, seconds, false)
+    let m = JObj.new()
+    m.put("point", jvec3(pt))
+    m.put("wind", jvec3(s.wind.to_array()))
+    m.put("mean", jvec3(r.mean))
+    m.put("gust", jvec3(r.gust))
+    m.put("flow", jvec3(r.flow))
+    m.put("rain", jf32(s.rain))
+    m.put("snow", jf32(s.snow))
+    m.put("hail", jf32(r.hail))
+    m.put("clouds", jf32(s.clouds))
+    m.put("fog", jf32(s.fog))
+    m.put("density", jf32(r.density))
+    m.put("extinction", jf32(r.extinction))
+    m.put("direct", jf32(r.direct))
+    m.put("ambient", jf32(r.ambient))
+    m.put("cloudDensity", jf32(s.cloud_density))
+    m.put("shadow", jf32(r.shadow))
+    m.put("wetness", jf32(s.wetness))
+    m.put("standing", jf32(r.standing))
+    m.put("snowCover", jf32(s.snow_cover))
+    m.put("sheltered", jbool(r.sheltered != 0u32))
+    m.put("sun", jvec3(s.sun.to_array()))
+    m.put("sunStrength", jf32(s.sun_strength))
+    m.build()
+}
+
+impl pe_plugin.AuthorPlugin for AtmosphereAuthorPlugin {
+    fn id(_p: AtmosphereAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn register_commands(_p: AtmosphereAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        // 7 Cooker commands (Read effect, no grant required for pure authoring transforms)
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.describe", domain: "atmosphere", grant: .None, effect: .Read,
+            signature: "section?", result: "schema presets:array limits:object",
+            summary: "List weather decks, track semantics, units, thunder audio preset, and public field bounds.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.create", domain: "atmosphere", grant: .None, effect: .Read,
+            signature: "preset patch?:object", result: "report:object source:object",
+            summary: "Create editable weather deck from harbour or mountain preset with optional JSON patch.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.edit", domain: "atmosphere", grant: .None, effect: .Read,
+            signature: "source:object patch?:object appendTrack?:object appendStrike?:object",
+            result: "report:object source:object",
+            summary: "Edit an atmosphere weather deck with patch, appendTrack, or appendStrike and advance version.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.validate", domain: "atmosphere", grant: .None, effect: .Read,
+            signature: "source:object",
+            result: "name version gridCells requestedFieldBytes tracks strikes sourceBytes canonicalSha256",
+            summary: "Validate an atmosphere weather deck against wire ranges, grid limits, and track constraints.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.frames", domain: "atmosphere", grant: .None, effect: .Read,
+            signature: "source:object ticks:array", result: "report:object frames:object",
+            summary: "Sample authored weather deck values at explicit ticks with track interruption and switchTick semantics.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.compile", domain: "atmosphere", grant: .None, effect: .Read,
+            signature: "source:object start?:integer count?:integer listener?:array layers?:integer",
+            result: "report:object commands:object pluginConfig:object",
+            summary: "Compile ticks of ordered atmosphere Psychoscript requests and a ready game.pluginConfigs.atmosphere config.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.timeline", domain: "atmosphere", grant: .None, effect: .Read,
+            signature: "source:object listener?:array", result: "report:object timeline:object",
+            summary: "Forecast lightning onset, guest thunder tick, 48 kHz sample offsets, and range to a fixed listener.",
+        })?
+        // 5 Project commands with explicit Grants
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.configure", domain: "atmosphere", grant: .Some(.Stage), effect: .Edit,
+            signature: "base level? value:object", result: "revision details:object",
+            summary: "Set game.pluginConfigs.atmosphere with local regions, clouds, surfaces, strikes, preset, or optics/skyClouds.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.clear", domain: "atmosphere", grant: .Some(.Stage), effect: .Edit,
+            signature: "base level?", result: "revision details:object",
+            summary: "Clear game.pluginConfigs.atmosphere so the scene uses core baseline weather with zero atmosphere plugin cost.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.inspect", domain: "atmosphere", grant: .Some(.Read), effect: .Read,
+            signature: "revision? level?", result: "revision configured:boolean active:boolean limits:object",
+            summary: "Inspect authored game.pluginConfigs.atmosphere, entity atmosphere components, and engine limits.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.sample", domain: "atmosphere", grant: .Some(.Read), effect: .Read,
+            signature: "revision? tick?:integer points:array", result: "revision tick:integer samples:array",
+            summary: "Sample world XYZ points against the authored atmosphere configuration at a fixed tick.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "atmosphere.query", domain: "atmosphere", grant: .Some(.Execute), effect: .Read,
+            signature: "run points:array", result: "tick:integer samples:array lights:array status:object",
+            summary: "Sample world XYZ points and active lightning lights against a live run's atmosphere state.",
+        })?
+    }
+
+    fn register_schemas(_p: AtmosphereAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let pid = pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_WEATHER_REGION
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Local weather volume (wind, gusts, swirl, precipitation, fog, lighting) attached to an entity."
+            schema_json: std.Component.component_schema_json<WeatherRegionMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_CLOUD_VOLUME
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Seeded volumetric storm cloud bank with erosion, anvil crown, shadows, and optional actor following."
+            schema_json: std.Component.component_schema_json<CloudVolumeMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_SURFACE_RECEIVER
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Oriented box defining surface rain wetness, puddles, snow cover, or precipitation shelter."
+            schema_json: std.Component.component_schema_json<SurfaceReceiverMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_LIGHTNING_ANCHOR
+            plugin: pid
+            summary: "Scheduled lightning strike anchor emitting branched bolt visuals, thunder timing, and dynamic point light."
+            schema_json: std.Component.component_schema_json<LightningAnchorMeta>()
+        })?
+    }
+
+    fn execute_command(
+        _p: AtmosphereAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
+        }
+        // Dispatch the 7 cooker commands
+        let cooker_names: [str; 7] = [
+            "atmosphere.describe", "atmosphere.create", "atmosphere.edit",
+            "atmosphere.validate", "atmosphere.frames", "atmosphere.compile", "atmosphere.timeline",
+        ]
+        for i in 0u64..7u64 {
+            if cmd == cooker_names[i] {
+                let short_m = cmd[11u64..cmd.len()]
+                let res = cook_handle(short_m, args) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+                }
+                return jencode_canonical(res)
+            }
+        }
+        if cmd == "atmosphere.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = std.json.Value.parse(game_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+            }
+            let scene_name = atmo_scene_name_for_level(game_val, args)?
+            let scene_opt = load_scene_record_opt(mut ctx, scene_name)?
+            let (next_game, details) = apply_atmosphere_game_edit(game_val, scene_opt, cmd, args, ctx.revision)?
+            if jget(next_game, "pluginConfigs") is .Some(pc) && jget(pc, PLUGIN_ID) is .Some(ac) {
+                let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), jencode_canonical(ac))
+            }
+            ctx.write("game.json", jencode_canonical(next_game))
+            return jencode_canonical(details)
+        }
+        if cmd == "atmosphere.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = std.json.Value.parse(game_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+            }
+            let _ = atmo_scene_name_for_level(game_val, args)?
+            let (next_game, details) = apply_atmosphere_game_edit(game_val, .None, cmd, args, ctx.revision)?
+            let _ = ctx.plugin_configs.remove(PLUGIN_ID)
+            ctx.write("game.json", jencode_canonical(next_game))
+            return jencode_canonical(details)
+        }
+        if cmd == "atmosphere.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = std.json.Value.parse(game_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+            }
+            let scene_name = atmo_scene_name_for_level(game_val, args)?
+            let scene_opt = load_scene_record_opt(mut ctx, scene_name)?
+            let out = inspect_atmosphere_records(ctx.revision, game_val, scene_opt)?
+            return jencode_canonical(out)
+        }
+        if cmd == "atmosphere.sample" || cmd == "atmosphere.query" {
+            if cmd == "atmosphere.sample" { ctx.require_grant(.Read, cmd)? }
+            else {
+                ctx.require_grant(.Execute, cmd)?
+                if jget(args, "run") is .Some(rv) && !(rv.is_null()) {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "atmosphere.query with run requires live run dispatch" }
+                }
+            }
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = std.json.Value.parse(game_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+            }
+            let scene_name = atmo_scene_name_for_level(game_val, args)?
+            let scene_opt = load_scene_record_opt(mut ctx, scene_name)?
+            let out = sample_atmosphere_records(ctx.revision, game_val, scene_opt, args, cmd == "atmosphere.query")?
+            return jencode_canonical(out)
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }
+    }
+}

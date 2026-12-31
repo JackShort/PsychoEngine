@@ -1,0 +1,578 @@
+/// Prepares the far cells of one frame.
+namespace pe_render
+
+/// Rebuilds the streamed terrain mesh (when pages/packs/origin change) and uploads instanced
+/// live-cell visuals, moving actors, and far stand-ins (`origin/main:far_field.rs::prepare_cells`).
+pub fn FarField.prepare_cells(
+    mut f: FarField,
+    mut k: Keeper,
+    grid: world.CellGrid,
+    cfg: world.StreamConfig,
+    origin: world.CellCoord,
+    live_cells: [world.CellCoord],
+    eye: pe_math.Vec3,
+    poses: world.Poses,
+    alpha: f32,
+    seen_layer: Option<i32> = .None,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    let scenes = Vec.new<SceneModels>()
+    f.prepare_stream(mut k, grid, cfg, origin, live_cells, eye, poses, alpha, mut scenes, seen_layer)?
+}
+
+fn FarField.prepare_stream(
+    mut f: FarField,
+    mut k: Keeper,
+    grid: world.CellGrid,
+    cfg: world.StreamConfig,
+    origin: world.CellCoord,
+    live_cells: [world.CellCoord],
+    eye: pe_math.Vec3,
+    poses: world.Poses,
+    alpha: f32,
+    mut scenes: Vec<SceneModels>,
+    seen_layer: Option<i32> = .None,
+    textures: Option<view TextureStore> = .None,
+    samples: Option<view Samplers> = .None,
+    pixels: f32 = 1.0f32,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if f.gpu is .None {
+        f.gpu = .Some(FarFieldGpu.create(mut k)?)
+    }
+    let size = grid.size
+    let sf = size.to_f32()
+    let far_cells = cfg.far.cells.to_i32()
+    let load = cfg.load_radius(size).to_f32()
+    let release = cfg.release_radius(size).to_f32()
+    let far = far_cells.to_f32() * sf
+    let layer = seen_layer ?? origin.y
+    let reach_cells = far_cells + 16i32
+    f.origin = origin
+    f.cell_size = size
+    f.reach = ((cfg.far.cells + 16u32) * size).to_f32()
+
+    let focus = match world.CellAddress.new(origin, eye.to_array(), size) {
+        .Ok(a) => a.cell
+        .Err(_) => origin
+    }
+    let cell_offset = |c: world.CellCoord| -> pe_math.Vec3 {
+        pe_math.Vec3.new(
+            ((c.x.to_i64() - origin.x.to_i64()) * size.to_i64()).to_f32(),
+            ((c.y.to_i64() - origin.y.to_i64()) * size.to_i64()).to_f32(),
+            ((c.z.to_i64() - origin.z.to_i64()) * size.to_i64()).to_f32(),
+        )
+    }
+
+    // Compute terrain geometry signature over origin, live cells, resident pages in reach, packs, and focus.
+    let sig: u64 = 0x517cc1b727220a95u64
+    sig = far_hash_mix(sig, origin.x.to_i64().to_u64())
+    sig = far_hash_mix(sig, origin.y.to_i64().to_u64())
+    sig = far_hash_mix(sig, origin.z.to_i64().to_u64())
+    sig = far_hash_mix(sig, focus.x.to_i64().to_u64())
+    sig = far_hash_mix(sig, focus.z.to_i64().to_u64())
+    sig = far_hash_mix(sig, layer.to_i64().to_u64())
+    sig = far_hash_mix(sig, live_cells.len())
+    let live_map = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..live_cells.len() {
+        let c = live_cells[i]
+        sig = far_hash_mix(sig, c.y.to_i64().to_u64())
+        sig = far_hash_mix(sig, (c.x.to_i64().to_u64() << 20u64) ^ c.z.to_i64().to_u64())
+        let _ = live_map.insert(far_cell_key(c), true)
+    }
+    let fpx = far_div_euclid_i32(focus.x, FAR_PAGE_CELLS)
+    let fpz = far_div_euclid_i32(focus.z, FAR_PAGE_CELLS)
+    let page_reach = reach_cells / FAR_PAGE_CELLS + 1i32
+    for i in 0u64..f.pages.len() {
+        if f.pages.val_at_view(i) is .Some(p) {
+            if far_chebyshev(p.page, [fpx, fpz]) <= page_reach {
+                sig = far_hash_mix(sig, (p.page[0u64].to_i64().to_u64() << 16u64) ^ p.page[1u64].to_i64().to_u64() ^ (p.y.to_i64().to_u64() << 32u64))
+            }
+        }
+    }
+    for i in 0u64..f.packs.len() {
+        if f.packs.val_at_view(i) is .Some(pk) {
+            sig = far_hash_mix(sig, (pk.cell.x.to_i64().to_u64() << 24u64) ^ pk.cell.z.to_i64().to_u64())
+        }
+    }
+
+    if !scenes.is_empty() && !scenes[0u64].pages.is_empty() && !scenes[0u64].living.is_empty() && !scenes[0u64].books.is_empty() {
+        let models = sig
+        for m in scenes[0u64].lists.models {
+            models = far_hash_mix(models, (m.base ?? std.u32.MAX).to_u64())
+        }
+        let repaint = if !f.stands.is_empty() && textures is .Some(store) {
+            f.stands[0u64].stale(store, pixels)
+        } else { false }
+        if repaint || f.signature != sig || f.draws.signature != models {
+            let slots = streamed_slots(scenes[0u64])
+            let served = f.draws.signature == models && f.signature == sig
+            let last = std.mem.replace(mut f.draws.distant, pe_codec.SortedMap.new<bool>())
+            let cast = f.draws.begin(mut scenes[0u64].lists, models, false)
+            cast.slabs = std.mem.replace(mut scenes[0u64].living[0u64].slabs, SlabRows.new())
+            let needed = Vec.new<u32>()
+            for c in live_cells {
+                let key = far_cell_key(c)
+                let .Some(pk) = f.packs.get_view(key) else { continue }
+                if f.draws.append_cell(mut cast, scenes[0u64], slots, pk.visuals, cell_offset(c), .Some(pk), mut needed) {
+                    let _ = f.draws.live.insert(key.clone(), true)
+                }
+            }
+            let plan = StandPlan {}
+            let order = Vec.new<(i32, u64, u64)>()
+            for pi in 0u64..f.pages.len() {
+                let .Some(page) = f.pages.val_at_view(pi) else { continue }
+                for ci in 0u64..page.cells.len() {
+                    let pc = page.cells[ci]
+                    if pc.stands.is_empty() { continue }
+                    let c = pc.cell
+                    let d = far_chebyshev([c.x, c.z], [focus.x, focus.z])
+                    if d > far_cells || live_map.contains(far_cell_key(c)) || far_shown(grid, cfg, c.x, c.z, layer) != .Some(c.y) { continue }
+                    order.push((d, pi, ci))
+                }
+            }
+            order.sort_by { a, b => a.0.cmp(b.0) }
+            for row in order {
+                let .Some(page) = f.pages.val_at_view(row.1) else { continue }
+                let pc = page.cells[row.2]
+                if f.draws.append_cell(mut cast, scenes[0u64], slots, pc.stands, cell_offset(pc.cell), .None, mut needed) {
+                    let _ = f.draws.distant.insert(far_cell_key(pc.cell), true)
+                } else if cfg.far.standins > 0u32 {
+                    plan.collect(mut cast, scenes[0u64], slots, pc.stands, far_cell_key(pc.cell), cell_offset(pc.cell), sf)
+                }
+            }
+            if (!plan.rows.is_empty() || !f.stands.is_empty()) && textures is .Some(store) && samples is .Some(samplers) {
+                if f.stands.is_empty() { f.stands.push(StandField {}) }
+                f.stands[0u64].make(mut k, mut plan, scenes[0u64].geometry, store, samplers, pixels, release, mut f.draws.distant)?
+            }
+            // A newly resident mesh or atlas replaces the proxy in the same
+            // frame, including when the camera and terrain have not moved.
+            if !served || last.len() != f.draws.distant.len() { f.signature = 0u64 }
+            else {
+                for key in last.keys_view() {
+                    if !f.draws.distant.contains(key) { f.signature = 0u64; break }
+                }
+            }
+            scenes[0u64].living[0u64].slabs = move cast.slabs
+            scenes[0u64].lists.set_actors(move cast.actors)
+            if !needed.is_empty() { scenes[0u64].pages[0u64].pages.wants.want_now(needed.view_of()) }
+        }
+        f.draws.update(mut scenes[0u64].lists, poses, alpha)
+    }
+
+    // 1. Rebuild terrain vertex & index buffers when signature changed.
+    if sig != f.signature {
+        f.signature = sig
+        let vb = Vec.new<u8>()
+        let ib = Vec.new<u32>()
+
+        // Far catalogue pages (excluding cells covered by full-detail live packs).
+        for pi in 0u64..f.pages.len() {
+            let .Some(p) = f.pages.val_at_view(pi) else { continue }
+            if p.size != size || far_chebyshev(p.page, [fpx, fpz]) > page_reach { continue }
+            let edge: Option<i32> = .None
+            for other in 0u64..f.pages.len() {
+                if f.pages.val_at_view(other) is .Some(q) && q.page == p.page {
+                    edge = world.choose_ground_layer(edge, q.y, layer)
+                }
+            }
+            let shows = [false; 256]
+            let shown = false
+            for slot in 0u64..256u64 {
+                let x = p.page[0] * FAR_PAGE_CELLS + (slot % 16u64).to_i32()
+                let z = p.page[1] * FAR_PAGE_CELLS + (slot / 16u64).to_i32()
+                let selected = far_shown(grid, cfg, x, z, layer)
+                shows[slot] = (if selected is .Some(_) { selected } else { edge }) == .Some(p.y)
+                shown = shown || shows[slot]
+            }
+            if !shown { continue }
+            let dist_pages = far_chebyshev(p.page, [fpx, fpz])
+            let lod: i64 = if dist_pages <= 1i32 { 1i64 } else { 2i64 }
+            let step_count = (p.side - 1i64) / lod
+            if step_count < 1i64 { continue }
+            let w = (step_count + 1i64).to_u64()
+            let n = p.segments
+            let spacing = size.to_f64() / n.to_f64()
+            let y_shift = ((origin.y.to_i64() - p.y.to_i64()) * size.to_i64()).to_f32()
+
+            let positions = Vec.with_capacity<pe_math.Vec3>(w * w)
+            let colors = Vec.with_capacity<[u8; 4]>(w * w)
+            for j in 0u64..w {
+                let sj = std.num.min(j.to_i64() * lod, p.side - 1i64)
+                let gz = p.origin[1u64] * n - n / 2i64 + sj * p.stride
+                let z = ((gz - origin.z.to_i64() * n).to_f64() * spacing).to_f32()
+                for i in 0u64..w {
+                    let si = std.num.min(i.to_i64() * lod, p.side - 1i64)
+                    let gx = p.origin[0u64] * n - n / 2i64 + si * p.stride
+                    let x = ((gx - origin.x.to_i64() * n).to_f64() * spacing).to_f32()
+                    let k_idx = (sj * p.side + si).to_u64()
+                    let h = p.heights[k_idx].to_f32() * 0.01f32 - y_shift
+                    positions.push(pe_math.Vec3.new(x, h, z))
+                    colors.push(far_srgb_rgba(p.colors[k_idx], 255u8))
+                }
+            }
+            let qside = w - 1u64
+            let kept = Vec.with_capacity<bool>(qside * qside)
+            for j in 0u64..qside {
+                let sj = std.num.min(j.to_i64() * lod, p.side - 1i64)
+                let gz = p.origin[1u64] * n - n / 2i64 + sj * p.stride
+                let cz = far_div_euclid_i64(gz + n / 2i64 + p.stride * lod / 2i64, n).to_i32()
+                for i in 0u64..qside {
+                    let si = std.num.min(i.to_i64() * lod, p.side - 1i64)
+                    let gx = p.origin[0u64] * n - n / 2i64 + si * p.stride
+                    let cx = far_div_euclid_i64(gx + n / 2i64 + p.stride * lod / 2i64, n).to_i32()
+                    let c = world.CellCoord.new(cx, p.y, cz)
+                    let ck = far_cell_key(c)
+                    let is_whole = live_map.contains(ck) && f.packs.contains(ck)
+                    let in_reach = far_chebyshev([cx, cz], [focus.x, focus.z]) <= reach_cells
+                    let slot = ((cz.to_u32() & 15u32) * 16u32 + (cx.to_u32() & 15u32)).to_u64()
+                    kept.push(!is_whole && in_reach && shows[slot])
+                }
+            }
+            far_build_grid(mut vb, mut ib, w, positions.view_of(), colors.view_of(), kept.view_of())
+        }
+
+        // Full-detail live cell packs.
+        for ci in 0u64..live_cells.len() {
+            let c = live_cells[ci]
+            let ck = far_cell_key(c)
+            let .Some(pack) = f.packs.get_view(ck) else { continue }
+            let n = pack.segments.to_u64()
+            let w = n + 1u64
+            let off = cell_offset(c)
+            let step = sf / n.to_f32()
+            let (cpg, cy) = far_page_of(c)
+            let pname = far_page_name(cpg, cy)
+            let page_opt = f.pages.get_view(pname)
+
+            let positions = Vec.with_capacity<pe_math.Vec3>(w * w)
+            let colors = Vec.with_capacity<[u8; 4]>(w * w)
+            for j in 0u64..w {
+                for i in 0u64..w {
+                    let h = pack.heights[j * w + i].to_f32() * 0.01f32
+                    positions.push(off.add(pe_math.Vec3.new(-sf * 0.5f32 + i.to_f32() * step, h, -sf * 0.5f32 + j.to_f32() * step)))
+                    let col: [u8; 4] = match page_opt {
+                        .Some(p) => {
+                            let gx = c.x.to_i64() * p.segments - p.segments / 2i64 + i.to_i64()
+                            let gz = c.z.to_i64() * p.segments - p.segments / 2i64 + j.to_i64()
+                            let li = (gx - (p.origin[0u64] * p.segments - p.segments / 2i64)) / p.stride
+                            let lj = (gz - (p.origin[1u64] * p.segments - p.segments / 2i64)) / p.stride
+                            let cli = if li < 0i64 { 0i64 } else if li >= p.side { p.side - 1i64 } else { li }
+                            let clj = if lj < 0i64 { 0i64 } else if lj >= p.side { p.side - 1i64 } else { lj }
+                            far_srgb_rgba(p.colors[(clj * p.side + cli).to_u64()], 255u8)
+                        }
+                        .None => [106u8, 127u8, 74u8, 255u8]
+                    }
+                    colors.push(col)
+                }
+            }
+            let kept = Vec.filled<bool>(n * n, true)
+            far_build_grid(mut vb, mut ib, w, positions.view_of(), colors.view_of(), kept.view_of())
+        }
+
+        f.ground_verts = vb.len() / FAR_TERRAIN_BYTES
+        f.ground_tris = ib.len() / 3u64
+        f.ground_bytes = vb.len() + ib.len() * 4u64
+        if std.mem.take(mut f.gpu) is .Some(g_in) {
+            let g = move g_in
+            if g.terrain_vb is .Some(old) { k.release_buffer(.Geometry, old) }
+            if g.terrain_ib is .Some(old) { k.release_buffer(.Geometry, old) }
+            if !ib.is_empty() {
+                g.terrain_vb = .Some(far_upload_buffer(mut k, "far ground vb", vb.view_of(), gpu.BUF_VERTEX)?)
+                g.terrain_ib = .Some(far_upload_u32s(mut k, "far ground ib", ib.view_of(), gpu.BUF_INDEX)?)
+                g.terrain_ic = ib.len().to_u32()
+            } else {
+                g.terrain_vb = .None
+                g.terrain_ib = .None
+                g.terrain_ic = 0u32
+            }
+            f.gpu = .Some(move g)
+        }
+    }
+
+    // 2. Assemble instanced batches: live static visuals, moving actors, cooked HLOD meshes/impostors, and far stand-ins.
+    if f.evicted_hlod_dirty {
+        let _ = f.prune_unused_hlod_assets(mut k)
+    }
+    if !f.hlod_meshes.is_empty() {
+        f.sync_hlod_meshes_gpu(mut k)?
+    }
+    let batched = Vec.new<(u64, FarInstanceRow)>()
+    let hlod_mesh_batched = Vec.new<(str, FarInstanceRow)>()
+    let hlod_imp_batched = Vec.new<(str, FarHlodImpRow)>()
+    let static_visual_count: u32 = 0u32
+    f.clusters = 0u64
+    f.cooked_hlod_clusters = 0u64
+    f.cooked_hlod_mesh_draws = 0u64
+    f.cooked_hlod_impostor_draws = 0u64
+    f.hlod_proxy_box_fallbacks = 0u64
+    f.model_visuals = f.draws.models
+
+    for ci in 0u64..live_cells.len() {
+        let c = live_cells[ci]
+        let ck = far_cell_key(c)
+        let .Some(pack) = f.packs.get_view(ck) else { continue }
+        if f.draws.live.contains(ck) { continue }
+        let off = cell_offset(c)
+        let (detail, hlod, standin) = far_crossfade(off.distance(eye), sf, load, release, far, !pack.hlod.is_empty())
+        let (cl_cnt, ck_cnt, m_cnt, i_cnt, bx_cnt, _) = far_clusters(
+            f, pack, off, hlod, standin, detail > 0.001f32 && detail < 1.0f32,
+            mut batched, mut hlod_mesh_batched, mut hlod_imp_batched,
+        )
+        f.clusters += cl_cnt
+        f.cooked_hlod_clusters += ck_cnt
+        f.cooked_hlod_mesh_draws += m_cnt
+        f.cooked_hlod_impostor_draws += i_cnt
+        f.hlod_proxy_box_fallbacks += bx_cnt
+        if detail <= 0.001f32 { continue }
+        if !pack.visuals.is_empty() {
+            for vi in 0u64..pack.visuals.len() {
+                let v = pack.visuals[vi]
+                if !v.static_placement { continue }
+                if v.asset is .Some(_) || v.kind == "model" { f.model_visuals += 1u64 }
+                if far_visual_row(v, off, detail) is .Some(item) {
+                    batched.push(item)
+                    static_visual_count += 1u32
+                }
+            }
+        } else {
+            let n_prox = pack.proxies.len() / 12u64
+            for pi in 0u64..n_prox {
+                let is_static = pi >= pack.actors.len() || pack.actors[pi].is_empty()
+                if !is_static { continue }
+                if far_legacy_proxy_row(pack.proxies.view_of(), pi * 12u64, off, detail) is .Some(item) {
+                    batched.push(item)
+                    static_visual_count += 1u32
+                }
+            }
+        }
+    }
+
+    let order = Vec.new<(f32, u64)>()
+    for i in 0u64..live_cells.len() { order.push((cell_offset(live_cells[i]).distance(eye), i)) }
+    order.sort_by { a, b => { if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } } }
+    let first_tuft = batched.len()
+    let veg_budget = 262144u64
+    for i in 0u64..order.len() {
+        let c = live_cells[order[i].1]
+        let .Some(pack) = f.packs.get_view(far_cell_key(c)) else { continue }
+        let (p, cy) = far_page_of(c)
+        let page = f.pages.get_view(far_page_name(p, cy))
+        let left = veg_budget - (batched.len() - first_tuft)
+        pack.vegetation(page, sf, cell_offset(c), eye, left, mut batched)
+    }
+    f.vegetation = batched.len() - first_tuft
+
+    let fading = pe_codec.SortedMap.new<f32>()
+    for pi in 0u64..f.packs.len() {
+        let .Some(pack) = f.packs.val_at_view(pi) else { continue }
+        if pack.hlod.is_empty() { continue }
+        let c = pack.cell
+        let key = far_cell_key(c)
+        if f.draws.distant.contains(key) || live_map.contains(key) || far_shown(grid, cfg, c.x, c.z, layer) != .Some(c.y) { continue }
+        let off = cell_offset(c)
+        let dist = pe_math.f32_max(release, off.distance(eye))
+        let (_, hlod, standin) = far_crossfade(dist, sf, load, release, far, true)
+        if hlod > 0.001f32 || standin > 0.001f32 {
+            let (cl_cnt, ck_cnt, m_cnt, i_cnt, bx_cnt, covered_standin) = far_clusters(
+                f, pack, off, hlod, standin, standin > 0.001f32,
+                mut batched, mut hlod_mesh_batched, mut hlod_imp_batched,
+            )
+            f.clusters += cl_cnt
+            f.cooked_hlod_clusters += ck_cnt
+            f.cooked_hlod_mesh_draws += m_cnt
+            f.cooked_hlod_impostor_draws += i_cnt
+            f.hlod_proxy_box_fallbacks += bx_cnt
+            if hlod > 0.001f32 || covered_standin {
+                let _ = fading.insert(move key, if covered_standin { 0.0f32 } else { standin })
+            }
+        }
+    }
+
+    // Moving actors follow their interpolated poses.
+    for pki in 0u64..f.packs.len() {
+        let .Some(pack) = f.packs.val_at_view(pki) else { continue }
+        if f.draws.live.contains(far_cell_key(pack.cell)) { continue }
+        for vi in 0u64..pack.visuals.len() {
+            let v = pack.visuals[vi]
+            if v.static_placement { continue }
+            let .Some(aid) = v.actor else { continue }
+            let .Some(now_p) = poses.get_view(aid) else { continue }
+            if !now_p.look.visible { continue }
+            let .Some(root) = pack.roots.get_view(aid) else { continue }
+            if v.asset is .Some(_) || v.kind == "model" { f.model_visuals += 1u64 }
+            let (t, r) = match poses.before_of(aid) {
+                .Some(bef) => (
+                    pe_math.Vec3.from_array(bef.at.translation).lerp(pe_math.Vec3.from_array(now_p.at.translation), alpha),
+                    far_safe_quat(bef.at.rotation).slerp(far_safe_quat(now_p.at.rotation), alpha),
+                )
+                .None => (
+                    pe_math.Vec3.from_array(now_p.at.translation),
+                    far_safe_quat(now_p.at.rotation),
+                )
+            }
+            if far_moving_visual_row(v, root, t, r) is .Some(item) {
+                batched.push(item)
+            }
+        }
+    }
+
+    // Far catalogue page stand-ins (outside live set, nearest-first, capped at `far.standins`).
+    let far_rows = Vec.new<(i32, u64, FarInstanceRow)>()
+    for pi in 0u64..f.pages.len() {
+        let .Some(p) = f.pages.val_at_view(pi) else { continue }
+        for ci in 0u64..p.cells.len() {
+            let pc = p.cells[ci]
+            let d = far_chebyshev([pc.cell.x, pc.cell.z], [focus.x, focus.z])
+            if d > far_cells { continue }
+            if far_shown(grid, cfg, pc.cell.x, pc.cell.z, layer) != .Some(pc.cell.y) { continue }
+            let key = far_cell_key(pc.cell)
+            if live_map.contains(key) { continue }
+            let fade = fading.get_cloned(key) ?? 1.0f32
+            if fade <= 0.001f32 { continue }
+            let off = cell_offset(pc.cell)
+            let n_prox = pc.proxies.len() / 12u64
+            let has_models = f.draws.distant.contains(key)
+            for ri in 0u64..n_prox {
+                if has_models {
+                    let taken = for v in pc.stands { if v.proxy == .Some(ri) { break true } } else { false }
+                    if taken { continue }
+                }
+                if far_legacy_proxy_row(pc.proxies.view_of(), ri * 12u64, off, fade) is .Some((sh, inst)) {
+                    far_rows.push((d, sh, inst))
+                }
+            }
+        }
+    }
+    far_rows.sort_by(|a: (i32, u64, FarInstanceRow), b: (i32, u64, FarInstanceRow)| a.0.cmp(b.0))
+    let standin_limit = cfg.far.standins.to_u64()
+    if far_rows.len() > standin_limit { far_rows.truncate(standin_limit) }
+    let standins = far_rows.len().to_u32()
+    for i in 0u64..far_rows.len() {
+        batched.push((far_rows[i].1, far_rows[i].2))
+    }
+
+    // Group into contiguous draw ranges per builtin shape.
+    batched.sort_by(|a: (u64, FarInstanceRow), b: (u64, FarInstanceRow)| a.0.cmp(b.0))
+    f.builtin_ranges = [(0u32, 0u32); 7]
+    let raw_inst = Vec.with_capacity<u8>(batched.len() * FAR_INSTANCE_BYTES)
+    f.instance_flags.clear()
+    f.casters.clear()
+    let idx: u64 = 0u64
+    while idx < batched.len() {
+        let start = idx.to_u32()
+        let key = batched[idx].0
+        while idx < batched.len() && batched[idx].0 == key {
+            let r = batched[idx].1
+            let flags = FAR_CAPTURE_FLAG_SHADE
+            if std.f32.abs(r.material[3u64]) < 0.999f32 { flags |= FAR_CAPTURE_FLAG_ALPHA_TEST }
+            if r.centre_mode[3u64] > 1.5f32 { flags |= FAR_CAPTURE_FLAG_LEAF }
+            f.instance_flags.push(flags)
+            if key < FAR_SHAPE_GRASS {
+                let center = pe_math.Vec3.new(r.centre_mode[0], r.centre_mode[1], r.centre_mode[2])
+                let half = pe_math.Vec3.new(r.half_color[0], r.half_color[1], r.half_color[2])
+                let fingerprint = far_hash_mix(key, std.f32.to_bits(r.material[3]).to_u64())
+                for j in 0u64..4u64 {
+                    fingerprint = far_hash_mix(fingerprint, std.f32.to_bits(r.rot[j]).to_u64())
+                    if j < 3u64 {
+                        let word = (std.f32.to_bits(r.centre_mode[j]).to_u64() << 32u64) | std.f32.to_bits(r.half_color[j]).to_u64()
+                        fingerprint = far_hash_mix(fingerprint, word)
+                    }
+                }
+                f.casters.push(CellCaster { center, radius: half.length(), shape: key, key: fingerprint })
+            }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_inst, r.centre_mode[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_inst, r.rot[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_inst, r.half_color[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_inst, r.material[j]) }
+            idx += 1u64
+        }
+        if key < FAR_BUILTIN_SHAPES {
+            f.builtin_ranges[key] = (start, idx.to_u32() - start)
+        }
+    }
+    f.counts = [
+        batched.len().to_u32() + f.draws.count + hlod_mesh_batched.len().to_u32() + hlod_imp_batched.len().to_u32(),
+        standins,
+        static_visual_count + f.draws.count,
+    ]
+
+    // Group cooked HLOD mesh instances by `asset_key` and pack instance buffer.
+    f.hlod_mesh_ranges.clear()
+    hlod_mesh_batched.sort_by(|a: (str, FarInstanceRow), b: (str, FarInstanceRow)| pe_codec.cmp_str_bytes(a.0, b.0))
+    let raw_hlod_mesh = Vec.with_capacity<u8>(hlod_mesh_batched.len() * FAR_INSTANCE_BYTES)
+    let mi_idx: u64 = 0u64
+    while mi_idx < hlod_mesh_batched.len() {
+        let start = mi_idx.to_u32()
+        let key = hlod_mesh_batched[mi_idx].0.clone()
+        while mi_idx < hlod_mesh_batched.len() && hlod_mesh_batched[mi_idx].0 == key {
+            let r = hlod_mesh_batched[mi_idx].1
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_mesh, r.centre_mode[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_mesh, r.rot[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_mesh, r.half_color[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_mesh, r.material[j]) }
+            mi_idx += 1u64
+        }
+        f.hlod_mesh_ranges.push(FarHlodDrawRange { asset_key: move key, first: start, count: mi_idx.to_u32() - start })
+    }
+
+    // Group cooked HLOD octahedral impostor instances by `asset_key` and pack instance buffer.
+    f.hlod_imp_ranges.clear()
+    hlod_imp_batched.sort_by(|a: (str, FarHlodImpRow), b: (str, FarHlodImpRow)| pe_codec.cmp_str_bytes(a.0, b.0))
+    let raw_hlod_imp = Vec.with_capacity<u8>(hlod_imp_batched.len() * FAR_HLOD_IMP_INST_BYTES)
+    let ii_idx: u64 = 0u64
+    while ii_idx < hlod_imp_batched.len() {
+        let start = ii_idx.to_u32()
+        let key = hlod_imp_batched[ii_idx].0.clone()
+        while ii_idx < hlod_imp_batched.len() && hlod_imp_batched[ii_idx].0 == key {
+            let r = hlod_imp_batched[ii_idx].1
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_imp, r.center_grid[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_imp, r.half_fade[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_imp, r.color_rough[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_imp, r.meta[j]) }
+            ii_idx += 1u64
+        }
+        f.hlod_imp_ranges.push(FarHlodDrawRange { asset_key: move key, first: start, count: ii_idx.to_u32() - start })
+    }
+
+    if !raw_inst.is_empty() || !raw_hlod_mesh.is_empty() || !raw_hlod_imp.is_empty() {
+        if std.mem.take(mut f.gpu) is .Some(g_in) {
+            let g = move g_in
+            if !raw_inst.is_empty() {
+                let need_rows = batched.len()
+                if g.instances_vb is .None || g.instances_cap < need_rows {
+                    if g.instances_vb is .Some(old) { k.release_buffer(.Geometry, old) }
+                    let cap = std.num.max(256u64, need_rows)
+                    g.instances_vb = .Some(k.buffer(.Geometry, "far proxies", cap * FAR_INSTANCE_BYTES, gpu.BUF_VERTEX | gpu.BUF_COPY_DST | gpu.BUF_STORAGE)?)
+                    g.instances_cap = cap
+                }
+                if g.instances_vb is .Some(vb) {
+                    g.instances_mirror.send(mut k.dev, vb, raw_inst.view_of())?
+                }
+            }
+            if !raw_hlod_mesh.is_empty() {
+                let need_m = hlod_mesh_batched.len()
+                if g.hlod_mesh_instances_vb is .None || g.hlod_mesh_instances_cap < need_m {
+                    if g.hlod_mesh_instances_vb is .Some(old) { k.release_buffer(.Geometry, old) }
+                    let cap = std.num.max(64u64, need_m)
+                    g.hlod_mesh_instances_vb = .Some(k.buffer(.Geometry, "far hlod mesh insts", cap * FAR_INSTANCE_BYTES, gpu.BUF_VERTEX | gpu.BUF_COPY_DST)?)
+                    g.hlod_mesh_instances_cap = cap
+                }
+                if g.hlod_mesh_instances_vb is .Some(vb) {
+                    g.hlod_mesh_instances_mirror.send(mut k.dev, vb, raw_hlod_mesh.view_of())?
+                }
+            }
+            if !raw_hlod_imp.is_empty() {
+                let need_i = hlod_imp_batched.len()
+                if g.hlod_imp_instances_vb is .None || g.hlod_imp_instances_cap < need_i {
+                    if g.hlod_imp_instances_vb is .Some(old) { k.release_buffer(.Geometry, old) }
+                    let cap = std.num.max(64u64, need_i)
+                    g.hlod_imp_instances_vb = .Some(k.buffer(.Geometry, "far hlod imp insts", cap * FAR_HLOD_IMP_INST_BYTES, gpu.BUF_VERTEX | gpu.BUF_COPY_DST)?)
+                    g.hlod_imp_instances_cap = cap
+                }
+                if g.hlod_imp_instances_vb is .Some(vb) {
+                    g.hlod_imp_instances_mirror.send(mut k.dev, vb, raw_hlod_imp.view_of())?
+                }
+            }
+            f.gpu = .Some(move g)
+        }
+    }
+}

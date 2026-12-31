@@ -1,0 +1,645 @@
+/// Reads the superblock and the header messages of an HDF5 file.
+namespace pe_audio
+
+// ============================================================================
+// Pure-Venom HDF5 / NetCDF-4 SOFA `.sofa` Binary Parser, Inspector & Encoder
+// ============================================================================
+
+/// Summary of an inspected HDF5 `.sofa` dataset.
+@derive(Eq, Show)
+pub struct SofaHdf5DatasetInfo {
+    pub name: str
+    pub dims: Vec<u64>
+    pub datatype_class: u8
+    pub elem_bytes: u32
+    pub layout_name: str
+    pub filter_ids: Vec<u16>
+}
+
+/// Top-level inspection metadata returned by `inspect_sofa_hdf5`.
+pub struct SofaHdf5Info {
+    pub superblock_version: u8
+    pub size_of_offsets: u8
+    pub size_of_lengths: u8
+    pub convention: str
+    pub sofa_version: str
+    pub title: str
+    pub datasets: Vec<SofaHdf5DatasetInfo>
+}
+
+@deterministic @inline
+priv fn h5_is_sig(data: [u8], off: u64) -> bool {
+    if off + 8u64 > data.len() { return false }
+    data[off] == 0x89u8
+        && data[off + 1u64] == 0x48u8
+        && data[off + 2u64] == 0x44u8
+        && data[off + 3u64] == 0x46u8
+        && data[off + 4u64] == 0x0du8
+        && data[off + 5u64] == 0x0au8
+        && data[off + 6u64] == 0x1au8
+        && data[off + 7u64] == 0x0au8
+}
+
+@deterministic
+priv fn h5_find_superblock(data: [u8]) -> Option<u64> {
+    if h5_is_sig(data, 0u64) { return .Some(0u64) }
+    let off: u64 = 512u64
+    while off + 8u64 <= data.len() {
+        if h5_is_sig(data, off) { return .Some(off) }
+        off = off << 1u64
+    }
+    .None
+}
+
+@deterministic @inline
+priv fn h5_u16_le(data: [u8], pos: u64) -> u16 fails { SofaError } {
+    if pos + 2u64 > data.len() { fail sofa_err(.TruncatedData, "truncated HDF5 u16") }
+    data[pos].to_u16() | (data[pos + 1u64].to_u16() << 8u16)
+}
+
+@deterministic @inline
+priv fn h5_u32_le(data: [u8], pos: u64) -> u32 fails { SofaError } {
+    if pos + 4u64 > data.len() { fail sofa_err(.TruncatedData, "truncated HDF5 u32") }
+    data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+        | (data[pos + 3u64].to_u32() << 24u32)
+}
+
+@deterministic @inline
+priv fn h5_u32_be(data: [u8], pos: u64) -> u32 fails { SofaError } {
+    if pos + 4u64 > data.len() { fail sofa_err(.TruncatedData, "truncated HDF5 u32 BE") }
+    (data[pos].to_u32() << 24u32)
+        | (data[pos + 1u64].to_u32() << 16u32)
+        | (data[pos + 2u64].to_u32() << 8u32)
+        | data[pos + 3u64].to_u32()
+}
+
+@deterministic @inline
+priv fn h5_u64_le(data: [u8], pos: u64) -> u64 fails { SofaError } {
+    if pos + 8u64 > data.len() { fail sofa_err(.TruncatedData, "truncated HDF5 u64") }
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+        | (data[pos + 4u64].to_u64() << 32u64)
+        | (data[pos + 5u64].to_u64() << 40u64)
+        | (data[pos + 6u64].to_u64() << 48u64)
+        | (data[pos + 7u64].to_u64() << 56u64)
+}
+
+@deterministic @inline
+priv fn h5_u64_be(data: [u8], pos: u64) -> u64 fails { SofaError } {
+    if pos + 8u64 > data.len() { fail sofa_err(.TruncatedData, "truncated HDF5 u64 BE") }
+    (data[pos].to_u64() << 56u64)
+        | (data[pos + 1u64].to_u64() << 48u64)
+        | (data[pos + 2u64].to_u64() << 40u64)
+        | (data[pos + 3u64].to_u64() << 32u64)
+        | (data[pos + 4u64].to_u64() << 24u64)
+        | (data[pos + 5u64].to_u64() << 16u64)
+        | (data[pos + 6u64].to_u64() << 8u64)
+        | data[pos + 7u64].to_u64()
+}
+
+@deterministic
+priv fn h5_read_uint(data: [u8], pos: u64, width: u64) -> u64 fails { SofaError } {
+    if width == 0u64 || width > 8u64 || pos + width > data.len() {
+        fail sofa_err(.TruncatedData, "truncated HDF5 integer of width ${width}")
+    }
+    let val: u64 = 0u64
+    for i in 0u64..width {
+        val = val | (data[pos + i].to_u64() << (i * 8u64))
+    }
+    val
+}
+
+@deterministic @inline
+priv fn h5_is_undef(addr: u64, off_sz: u64) -> bool {
+    if off_sz == 8u64 { addr == 0xffff_ffff_ffff_ffffu64 }
+    else if off_sz == 4u64 { addr == 0xffff_ffffu64 }
+    else if off_sz == 2u64 { addr == 0xffffu64 }
+    else { addr == 0xffu64 }
+}
+
+@deterministic
+priv fn h5_bytes_to_str_trim(slice: [u8]) -> str {
+    let end = slice.len()
+    while end > 0u64 && (slice[end - 1u64] == 0u8 || slice[end - 1u64] == 32u8) {
+        end -= 1u64
+    }
+    let copy = Vec.with_capacity<u8>(end)
+    for i in 0u64..end {
+        if slice[i] == 0u8 { break }
+        copy.push(slice[i])
+    }
+    std.text.from_utf8_lossy(copy.view_of())
+}
+
+@deterministic
+priv fn h5_read_cstr(data: [u8], pos: u64, max_len: u64) -> str fails { SofaError } {
+    if pos >= data.len() { fail sofa_err(.TruncatedData, "HDF5 c-string offset out of bounds") }
+    let lim = if data.len() - pos < max_len { data.len() - pos } else { max_len }
+    let copy = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..lim {
+        let b = data[pos + i]
+        if b == 0u8 { break }
+        copy.push(b)
+    }
+    std.text.from_utf8_lossy(copy.view_of())
+}
+
+/// HDF5 standard Jenkins lookup3 checksum (`H5_checksum_lookup3`) for v2 superblocks & OHDRs.
+@deterministic @overflow(wrap)
+priv fn h5_rot32(x: u32, k: u32) -> u32 {
+    (x << k) | (x >> (32u32 - k))
+}
+
+@deterministic @overflow(wrap)
+priv fn h5_lookup3_checksum(data: [u8]) -> u32 {
+    let len = data.len()
+    let a: u32 = 0xdead_beefu32 + len.to_u32()
+    let b: u32 = a
+    let c: u32 = a
+    let i: u64 = 0u64
+    while len - i > 12u64 {
+        a = a + (data[i].to_u32() | (data[i + 1u64].to_u32() << 8u32) | (data[i + 2u64].to_u32() << 16u32) | (data[i + 3u64].to_u32() << 24u32))
+        b = b + (data[i + 4u64].to_u32() | (data[i + 5u64].to_u32() << 8u32) | (data[i + 6u64].to_u32() << 16u32) | (data[i + 7u64].to_u32() << 24u32))
+        c = c + (data[i + 8u64].to_u32() | (data[i + 9u64].to_u32() << 8u32) | (data[i + 10u64].to_u32() << 16u32) | (data[i + 11u64].to_u32() << 24u32))
+        a = a - c; a = a ^ h5_rot32(c, 4u32); c = c + b
+        b = b - a; b = b ^ h5_rot32(a, 6u32); a = a + c
+        c = c - b; c = c ^ h5_rot32(b, 8u32); b = b + a
+        a = a - c; a = a ^ h5_rot32(c, 16u32); c = c + b
+        b = b - a; b = b ^ h5_rot32(a, 19u32); a = a + c
+        c = c - b; c = c ^ h5_rot32(b, 4u32); b = b + a
+        i += 12u64
+    }
+    let rem = len - i
+    if rem > 0u64 {
+        if rem >= 12u64 { c = c + (data[i + 11u64].to_u32() << 24u32) }
+        if rem >= 11u64 { c = c + (data[i + 10u64].to_u32() << 16u32) }
+        if rem >= 10u64 { c = c + (data[i + 9u64].to_u32() << 8u32) }
+        if rem >= 9u64 { c = c + data[i + 8u64].to_u32() }
+        if rem >= 8u64 { b = b + (data[i + 7u64].to_u32() << 24u32) }
+        if rem >= 7u64 { b = b + (data[i + 6u64].to_u32() << 16u32) }
+        if rem >= 6u64 { b = b + (data[i + 5u64].to_u32() << 8u32) }
+        if rem >= 5u64 { b = b + data[i + 4u64].to_u32() }
+        if rem >= 4u64 { a = a + (data[i + 3u64].to_u32() << 24u32) }
+        if rem >= 3u64 { a = a + (data[i + 2u64].to_u32() << 16u32) }
+        if rem >= 2u64 { a = a + (data[i + 1u64].to_u32() << 8u32) }
+        a = a + data[i].to_u32()
+        c = c ^ b; c = c - h5_rot32(b, 14u32)
+        a = a ^ c; a = a - h5_rot32(c, 11u32)
+        b = b ^ a; b = b - h5_rot32(a, 25u32)
+        c = c ^ b; c = c - h5_rot32(b, 16u32)
+        a = a ^ c; a = a - h5_rot32(c, 4u32)
+        b = b ^ a; b = b - h5_rot32(a, 14u32)
+        c = c ^ b; c = c - h5_rot32(b, 24u32)
+    }
+    c
+}
+
+@derive(Copy, Eq, Show)
+priv struct H5Superblock {
+    pub version: u8
+    pub off_sz: u64
+    pub len_sz: u64
+    pub base_addr: u64
+    pub root_obj_addr: u64
+    pub root_btree_addr: u64
+    pub root_heap_addr: u64
+    pub has_root_symtab: bool
+}
+
+@deterministic
+priv fn h5_parse_superblock(data: [u8]) -> H5Superblock fails { SofaError } {
+    let .Some(sb_off) = h5_find_superblock(data) else {
+        fail sofa_err(.InvalidFormat, "missing HDF5 signature (\\x89HDF\\r\\n\\x1a\\n)")
+    }
+    if sb_off + 16u64 > data.len() {
+        fail sofa_err(.TruncatedData, "truncated HDF5 superblock")
+    }
+    let ver = data[sb_off + 8u64]
+    if ver == 0u8 || ver == 1u8 {
+        let off_sz = data[sb_off + 13u64].to_u64()
+        let len_sz = data[sb_off + 14u64].to_u64()
+        if !((off_sz == 4u64 || off_sz == 8u64) && (len_sz == 4u64 || len_sz == 8u64)) {
+            fail sofa_err(.UnsupportedVersion, "unsupported HDF5 offset/length sizes (${off_sz}/${len_sz})")
+        }
+        let pos = sb_off + (if ver == 0u8 { 24u64 } else { 28u64 })
+        let base_addr = h5_read_uint(data, pos, off_sz)?; pos += off_sz
+        let _free_addr = h5_read_uint(data, pos, off_sz)?; pos += off_sz
+        let _eof_addr = h5_read_uint(data, pos, off_sz)?; pos += off_sz
+        let _drv_addr = h5_read_uint(data, pos, off_sz)?; pos += off_sz
+        // Root group symbol table entry
+        let _link_name_off = h5_read_uint(data, pos, off_sz)?; pos += off_sz
+        let root_obj_addr = h5_read_uint(data, pos, off_sz)?; pos += off_sz
+        let cache_type = h5_u32_le(data, pos)?; pos += 8u64 // cache_type + reserved
+        let has_sym = cache_type == 1u32
+        let btree_addr: u64 = 0u64
+        let heap_addr: u64 = 0u64
+        if has_sym {
+            btree_addr = h5_read_uint(data, pos, off_sz)?
+            heap_addr = h5_read_uint(data, pos + off_sz, off_sz)?
+        }
+        return H5Superblock {
+            version: ver, off_sz, len_sz, base_addr, root_obj_addr,
+            root_btree_addr: btree_addr, root_heap_addr: heap_addr, has_root_symtab: has_sym,
+        }
+    }
+    if ver == 2u8 || ver == 3u8 {
+        let off_sz = data[sb_off + 9u64].to_u64()
+        let len_sz = data[sb_off + 10u64].to_u64()
+        if !((off_sz == 4u64 || off_sz == 8u64) && (len_sz == 4u64 || len_sz == 8u64)) {
+            fail sofa_err(.UnsupportedVersion, "unsupported HDF5 v${ver} offset/length sizes (${off_sz}/${len_sz})")
+        }
+        let pos = sb_off + 12u64
+        let base_addr = h5_read_uint(data, pos, off_sz)?; pos += off_sz
+        let _ext_addr = h5_read_uint(data, pos, off_sz)?; pos += off_sz
+        let _eof_addr = h5_read_uint(data, pos, off_sz)?; pos += off_sz
+        let root_obj_addr = h5_read_uint(data, pos, off_sz)?
+        return H5Superblock {
+            version: ver, off_sz, len_sz, base_addr, root_obj_addr,
+            root_btree_addr: 0u64, root_heap_addr: 0u64, has_root_symtab: false,
+        }
+    }
+    fail sofa_err(.UnsupportedVersion, "unsupported HDF5 superblock version ${ver}")
+}
+
+priv struct H5Link {
+    pub name: str
+    pub obj_addr: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct H5Datatype {
+    pub class_id: u8   // 0=fixed, 1=float, 3=string
+    pub size: u32
+    pub big_endian: bool
+    pub signed_int: bool
+}
+
+priv struct H5Filter {
+    pub id: u16
+    pub name: str
+}
+
+priv struct H5Attr {
+    pub name: str
+    pub str_val: str
+}
+
+priv struct H5Layout {
+    pub layout_class: u8 // 0=compact, 1=contiguous, 2=chunked
+    pub version: u8
+    pub data_addr: u64
+    pub data_size: u64
+    pub compact_offset: u64
+    pub chunk_dims: Vec<u64>
+    pub chunk_index_type: u8 // v4: 1=single, 2=implicit, 3=fixed_array, 4=ext_array, 5=btree2
+}
+
+priv struct H5ObjHeader {
+    pub links: Vec<H5Link>
+    pub symtab_btree: Option<u64>
+    pub symtab_heap: Option<u64>
+    pub fractal_heap: Option<u64>
+    pub attr_fheap: Option<u64>
+    pub attr_btree_name: Option<u64>
+    pub dims: Vec<u64>
+    pub has_dataspace: bool
+    pub datatype: Option<H5Datatype>
+    pub layout: Option<H5Layout>
+    pub filters: Vec<H5Filter>
+    pub attrs: Vec<H5Attr>
+}
+
+@deterministic
+fn H5ObjHeader.empty() -> H5ObjHeader {
+    H5ObjHeader {
+        links: Vec.new<H5Link>(),
+        symtab_btree: .None,
+        symtab_heap: .None,
+        fractal_heap: .None,
+        attr_fheap: .None,
+        attr_btree_name: .None,
+        dims: Vec.new<u64>(),
+        has_dataspace: false,
+        datatype: .None,
+        layout: .None,
+        filters: Vec.new<H5Filter>(),
+        attrs: Vec.new<H5Attr>(),
+    }
+}
+
+@deterministic
+priv fn h5_parse_datatype_at(data: [u8], pos: u64, end: u64) -> H5Datatype fails { SofaError } {
+    if pos + 8u64 > end { fail sofa_err(.TruncatedData, "truncated HDF5 datatype message") }
+    let b0 = data[pos]
+    let class_id = b0 & 0x0fu8
+    let bf0 = data[pos + 1u64]
+    let size = h5_u32_le(data, pos + 4u64)?
+    let big_endian = (bf0 & 0x01u8) != 0u8
+    let signed_int = (bf0 & 0x08u8) != 0u8
+    H5Datatype { class_id, size, big_endian, signed_int }
+}
+
+@deterministic
+priv fn h5_parse_dataspace_at(data: [u8], sb: H5Superblock, pos: u64, end: u64) -> Vec<u64> fails { SofaError } {
+    if pos + 2u64 > end { fail sofa_err(.TruncatedData, "truncated HDF5 dataspace") }
+    let ver = data[pos]
+    let rank = data[pos + 1u64].to_u64()
+    if rank > 8u64 { fail sofa_err(.InvalidShape, "HDF5 dataspace rank ${rank} exceeds limit") }
+    let cur = if ver == 1u8 { pos + 8u64 } else { pos + 4u64 }
+    let dims = Vec.with_capacity<u64>(rank)
+    for _ in 0u64..rank {
+        if cur + sb.len_sz > end { fail sofa_err(.TruncatedData, "truncated HDF5 dataspace dim") }
+        dims.push(h5_read_uint(data, cur, sb.len_sz)?)
+        cur += sb.len_sz
+    }
+    dims
+}
+
+@deterministic
+priv fn h5_parse_link_msg(data: [u8], sb: H5Superblock, pos: u64, end: u64) -> Option<H5Link> fails { SofaError } {
+    if pos + 2u64 > end { return .None }
+    let ver = data[pos]
+    if ver != 1u8 { return .None }
+    let flags = data[pos + 1u64]
+    let cur = pos + 2u64
+    let link_type: u8 = 0u8
+    if (flags & 0x08u8) != 0u8 {
+        if cur >= end { return .None }
+        link_type = data[cur]
+        cur += 1u64
+    }
+    if (flags & 0x04u8) != 0u8 { cur += 8u64 } // creation order
+    if (flags & 0x10u8) != 0u8 { cur += 1u64 } // link name charset
+    let name_len_width: u64 = 1u64 << (flags & 0x03u8).to_u64()
+    if cur + name_len_width > end { return .None }
+    let name_len = h5_read_uint(data, cur, name_len_width)?
+    cur += name_len_width
+    if cur + name_len > end { return .None }
+    let name = h5_bytes_to_str_trim(data[cur..(cur + name_len)])
+    cur += name_len
+    if link_type != 0u8 { return .None } // skip soft/external links
+    if cur + sb.off_sz > end { return .None }
+    let obj_addr = h5_read_uint(data, cur, sb.off_sz)?
+    if h5_is_undef(obj_addr, sb.off_sz) { return .None }
+    .Some(H5Link { name: move name, obj_addr })
+}
+
+@deterministic
+priv fn h5_parse_filter_pipeline(data: [u8], pos: u64, end: u64, mut out: Vec<H5Filter>) fails { SofaError } {
+    if pos + 2u64 > end { return }
+    let ver = data[pos]
+    let n_filters = data[pos + 1u64].to_u64()
+    let cur = if ver == 1u8 { pos + 8u64 } else { pos + 2u64 }
+    for _ in 0u64..n_filters {
+        if cur + 4u64 > end { break }
+        let fid = h5_u16_le(data, cur)?; cur += 2u64
+        let name_len: u64 = if ver == 1u8 || fid >= 256u16 {
+            let nl = h5_u16_le(data, cur)?.to_u64()
+            cur += 2u64
+            nl
+        } else {
+            0u64
+        }
+        if cur + 4u64 > end { break }
+        let _flags = h5_u16_le(data, cur)?; cur += 2u64
+        let n_cd = h5_u16_le(data, cur)?.to_u64(); cur += 2u64
+        let fname = ""
+        if name_len > 0u64 && cur + name_len <= end {
+            fname = h5_bytes_to_str_trim(data[cur..(cur + name_len)])
+            cur += name_len
+            if ver == 1u8 {
+                let pad = (8u64 - (name_len & 7u64)) & 7u64
+                cur += pad
+            }
+        }
+        let cd_bytes = n_cd * 4u64
+        cur += cd_bytes
+        if ver == 1u8 && (n_cd & 1u64) == 1u64 { cur += 4u64 }
+        out.push(H5Filter { id: fid, name: move fname })
+    }
+}
+
+@deterministic
+priv fn h5_parse_layout_msg(data: [u8], sb: H5Superblock, pos: u64, end: u64) -> H5Layout fails { SofaError } {
+    if pos + 2u64 > end { fail sofa_err(.TruncatedData, "truncated HDF5 data layout message") }
+    let ver = data[pos]
+    let cls = data[pos + 1u64]
+    let cur = pos + 2u64
+
+    if ver == 3u8 || ver == 4u8 {
+        if cls == 0u8 {
+            // Compact storage: u16 size followed by raw inline bytes
+            if cur + 2u64 > end { fail sofa_err(.TruncatedData, "truncated HDF5 compact layout") }
+            let sz = h5_u16_le(data, cur)?.to_u64()
+            cur += 2u64
+            if cur + sz > end { fail sofa_err(.TruncatedData, "truncated HDF5 compact payload") }
+            return H5Layout {
+                layout_class: 0u8, version: ver, data_addr: 0u64, data_size: sz,
+                compact_offset: cur, chunk_dims: Vec.new<u64>(), chunk_index_type: 0u8,
+            }
+        }
+        if cls == 1u8 {
+            // Contiguous storage: addr + size
+            let addr = h5_read_uint(data, cur, sb.off_sz)?; cur += sb.off_sz
+            let sz = h5_read_uint(data, cur, sb.len_sz)?
+            return H5Layout {
+                layout_class: 1u8, version: ver, data_addr: addr, data_size: sz,
+                compact_offset: 0u64, chunk_dims: Vec.new<u64>(), chunk_index_type: 0u8,
+            }
+        }
+        if cls == 2u8 {
+            // Chunked storage
+            if ver == 3u8 {
+                if cur >= end { fail sofa_err(.TruncatedData, "truncated HDF5 v3 chunked layout") }
+                let ndims = data[cur].to_u64(); cur += 1u64 // rank + 1 (last is elem_size)
+                let btree_addr = h5_read_uint(data, cur, sb.off_sz)?; cur += sb.off_sz
+                let cdims = Vec.with_capacity<u64>(ndims)
+                for _ in 0u64..ndims {
+                    cdims.push(h5_u32_le(data, cur)?.to_u64())
+                    cur += 4u64
+                }
+                return H5Layout {
+                    layout_class: 2u8, version: 3u8, data_addr: btree_addr, data_size: 0u64,
+                    compact_offset: 0u64, chunk_dims: move cdims, chunk_index_type: 0u8,
+                }
+            }
+            // Version 4 chunked storage
+            if cur + 3u64 > end { fail sofa_err(.TruncatedData, "truncated HDF5 v4 chunked layout") }
+            let flags = data[cur]; cur += 1u64
+            let rank = data[cur].to_u64(); cur += 1u64
+            let dim_enc_len = data[cur].to_u64(); cur += 1u64
+            let cdims = Vec.with_capacity<u64>(rank)
+            for _ in 0u64..rank {
+                cdims.push(h5_read_uint(data, cur, dim_enc_len)?)
+                cur += dim_enc_len
+            }
+            if cur >= end { fail sofa_err(.TruncatedData, "truncated HDF5 v4 chunk index type") }
+            let idx_type = data[cur]; cur += 1u64
+            let addr: u64 = 0u64
+            let extra_sz: u64 = 0u64
+            if idx_type == 1u8 {
+                // Single chunk
+                if (flags & 0x02u8) != 0u8 {
+                    extra_sz = h5_read_uint(data, cur, sb.len_sz)?; cur += sb.len_sz
+                    cur += 4u64 // filter mask
+                }
+                addr = h5_read_uint(data, cur, sb.off_sz)?
+            } else if idx_type == 2u8 {
+                // Implicit
+                addr = h5_read_uint(data, cur, sb.off_sz)?
+            } else if idx_type == 3u8 {
+                // Fixed Array: 1B page_bits, then FAHD address
+                cur += 1u64
+                addr = h5_read_uint(data, cur, sb.off_sz)?
+            } else {
+                // Extensible array / v2 B-Tree -> record index type so caller reports clean error
+                addr = 0u64
+            }
+            return H5Layout {
+                layout_class: 2u8, version: 4u8, data_addr: addr, data_size: extra_sz,
+                compact_offset: 0u64, chunk_dims: move cdims, chunk_index_type: idx_type,
+            }
+        }
+    }
+    fail sofa_err(.UnsupportedLayout, "unsupported HDF5 layout version=${ver} class=${cls}")
+}
+
+/// Reads a variable-length string object from an HDF5 Global Heap collection (`"GCOL"`).
+@deterministic
+priv fn h5_read_gcol_string(data: [u8], sb: H5Superblock, gcol_addr: u64, obj_idx: u32, max_len: u64) -> Option<str> fails { SofaError } {
+    if h5_is_undef(gcol_addr, sb.off_sz) || obj_idx == 0u32 { return .None }
+    let pos = sb.base_addr + gcol_addr
+    if pos + 8u64 + sb.len_sz > data.len() { return .None }
+    if !(data[pos] == 0x47u8 && data[pos + 1u64] == 0x43u8 && data[pos + 2u64] == 0x4fu8 && data[pos + 3u64] == 0x4cu8) {
+        return .None
+    }
+    let col_sz = h5_read_uint(data, pos + 8u64, sb.len_sz)?
+    let col_end = if pos + col_sz <= data.len() { pos + col_sz } else { data.len() }
+    let cur = pos + 8u64 + sb.len_sz
+    while cur + 8u64 + sb.len_sz <= col_end {
+        let idx = h5_u16_le(data, cur)?
+        if idx == 0u16 { break }
+        let obj_sz = h5_read_uint(data, cur + 8u64, sb.len_sz)?
+        let body = cur + 8u64 + sb.len_sz
+        if body + obj_sz > col_end { break }
+        if idx.to_u32() == obj_idx {
+            let lim = if obj_sz < max_len { obj_sz } else { max_len }
+            return .Some(h5_bytes_to_str_trim(data[body..(body + lim)]))
+        }
+        let padded = (obj_sz + 7u64) & 0xffff_ffff_ffff_fff8u64
+        cur = body + padded
+    }
+    .None
+}
+
+@deterministic
+priv fn h5_parse_attr_msg(data: [u8], sb: H5Superblock, pos: u64, end: u64) -> Option<H5Attr> fails { SofaError } {
+    if pos + 8u64 > end { return .None }
+    let ver = data[pos]
+    let cur = pos + 2u64
+    let name_sz = h5_u16_le(data, cur)?.to_u64(); cur += 2u64
+    let dt_sz = h5_u16_le(data, cur)?.to_u64(); cur += 2u64
+    let ds_sz = h5_u16_le(data, cur)?.to_u64(); cur += 2u64
+    if ver == 3u8 { cur += 1u64 } // charset encoding byte
+    if cur + name_sz > end { return .None }
+    let name = h5_bytes_to_str_trim(data[cur..(cur + name_sz)])
+    cur += name_sz
+    if ver == 1u8 { cur += (8u64 - (name_sz & 7u64)) & 7u64 }
+    if cur + dt_sz > end { return .None }
+    let dt = h5_parse_datatype_at(data, cur, cur + dt_sz)?
+    let dt_is_vlen_str = dt.class_id == 9u8 && (data[cur + 1u64] & 0x0fu8) == 1u8
+    cur += dt_sz
+    if ver == 1u8 { cur += (8u64 - (dt_sz & 7u64)) & 7u64 }
+    if cur + ds_sz > end { return .None }
+    cur += ds_sz
+    if ver == 1u8 { cur += (8u64 - (ds_sz & 7u64)) & 7u64 }
+    if dt.class_id == 3u8 && dt.size > 0u32 && cur + dt.size.to_u64() <= end {
+        let sval = h5_bytes_to_str_trim(data[cur..(cur + dt.size.to_u64())])
+        return .Some(H5Attr { name: move name, str_val: move sval })
+    }
+    if dt_is_vlen_str && cur + 4u64 + sb.off_sz + 4u64 <= end {
+        let seq_len = h5_u32_le(data, cur)?.to_u64()
+        let gcol_addr = h5_read_uint(data, cur + 4u64, sb.off_sz)?
+        let obj_idx = h5_u32_le(data, cur + 4u64 + sb.off_sz)?
+        if h5_read_gcol_string(data, sb, gcol_addr, obj_idx, if seq_len > 0u64 { seq_len } else { 512u64 })? is .Some(sval) {
+            return .Some(H5Attr { name: move name, str_val: move sval })
+        }
+    }
+    .None
+}
+
+@deterministic
+priv fn h5_dispatch_message(
+    data: [u8],
+    sb: H5Superblock,
+    msg_type: u16,
+    m_start: u64,
+    m_end: u64,
+    mut out: H5ObjHeader,
+    mut cont_addrs: Vec<[u64; 2]>,
+) fails { SofaError } {
+    if msg_type == 0x0001u16 {
+        out.dims = h5_parse_dataspace_at(data, sb, m_start, m_end)?
+        out.has_dataspace = true
+    } else if msg_type == 0x0002u16 {
+        // Link Info message
+        if m_start + 2u64 <= m_end {
+            let flags = data[m_start + 1u64]
+            let cur = m_start + 2u64
+            if (flags & 0x01u8) != 0u8 { cur += 8u64 }
+            if cur + sb.off_sz <= m_end {
+                let fh = h5_read_uint(data, cur, sb.off_sz)?
+                if !h5_is_undef(fh, sb.off_sz) { out.fractal_heap = .Some(fh) }
+            }
+        }
+    } else if msg_type == 0x0003u16 {
+        out.datatype = .Some(h5_parse_datatype_at(data, m_start, m_end)?)
+    } else if msg_type == 0x0006u16 {
+        if h5_parse_link_msg(data, sb, m_start, m_end)? is .Some(lk) {
+            out.links.push(move lk)
+        }
+    } else if msg_type == 0x0008u16 {
+        out.layout = .Some(h5_parse_layout_msg(data, sb, m_start, m_end)?)
+    } else if msg_type == 0x000bu16 {
+        h5_parse_filter_pipeline(data, m_start, m_end, mut out.filters)?
+    } else if msg_type == 0x000cu16 {
+        if h5_parse_attr_msg(data, sb, m_start, m_end)? is .Some(at) {
+            out.attrs.push(move at)
+        }
+    } else if msg_type == 0x0010u16 {
+        // Object Header Continuation
+        if m_start + sb.off_sz + sb.len_sz <= m_end {
+            let c_off = h5_read_uint(data, m_start, sb.off_sz)?
+            let c_len = h5_read_uint(data, m_start + sb.off_sz, sb.len_sz)?
+            if !h5_is_undef(c_off, sb.off_sz) && c_len > 0u64 {
+                cont_addrs.push([c_off, c_len])
+            }
+        }
+    } else if msg_type == 0x0011u16 {
+        // Symbol Table message (v1 groups)
+        if m_start + 2u64 * sb.off_sz <= m_end {
+            out.symtab_btree = .Some(h5_read_uint(data, m_start, sb.off_sz)?)
+            out.symtab_heap = .Some(h5_read_uint(data, m_start + sb.off_sz, sb.off_sz)?)
+        }
+    } else if msg_type == 0x0015u16 {
+        // Attribute Info message (dense attribute storage: Fractal Heap + v2 B-Tree)
+        if m_start + 2u64 <= m_end {
+            let flags = data[m_start + 1u64]
+            let cur = m_start + 2u64
+            if (flags & 0x01u8) != 0u8 { cur += 2u64 } // max creation index (u16)
+            if cur + sb.off_sz <= m_end {
+                let fh = h5_read_uint(data, cur, sb.off_sz)?
+                if !h5_is_undef(fh, sb.off_sz) { out.attr_fheap = .Some(fh) }
+                cur += sb.off_sz
+            }
+            if cur + sb.off_sz <= m_end {
+                let bt = h5_read_uint(data, cur, sb.off_sz)?
+                if !h5_is_undef(bt, sb.off_sz) { out.attr_btree_name = .Some(bt) }
+            }
+        }
+    }
+}

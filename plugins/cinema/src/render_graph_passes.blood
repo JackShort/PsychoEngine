@@ -1,0 +1,382 @@
+/// Channels, pass kinds, shutters and subframe samples of the render graph.
+namespace pe_cinema
+
+// ============================================================================
+// AOV Channels, Pass Kinds & Shutter Profiles
+// ============================================================================
+
+/// Multi-layer AOV (Arbitrary Output Variable) export channel.
+@derive(Copy, Eq, Show)
+pub enum MrgAovChannel {
+    Beauty
+    Depth
+    Normal
+    Motion
+    Albedo
+    CryptoMatteObjectId
+}
+
+@deterministic
+pub fn MrgAovChannel.name(c: MrgAovChannel) -> str {
+    match c {
+        .Beauty => "beauty"
+        .Depth => "depth"
+        .Normal => "normal"
+        .Motion => "motion"
+        .Albedo => "albedo"
+        .CryptoMatteObjectId => "cryptomatte_object_id"
+    }
+}
+
+pub fn MrgAovChannel.from_str(s: str) -> MrgAovChannel fails { CinemaError } {
+    if s == "beauty" || s == "Beauty" { return .Beauty }
+    if s == "depth" || s == "Depth" { return .Depth }
+    if s == "normal" || s == "Normal" || s == "normals" { return .Normal }
+    if s == "motion" || s == "Motion" { return .Motion }
+    if s == "albedo" || s == "Albedo" { return .Albedo }
+    if s == "cryptomatte_object_id" || s == "CryptoMatteObjectId" || s == "cryptomatte"
+        || s == "objectId" || s == "objectIds" || s == "ids" {
+        return .CryptoMatteObjectId
+    }
+    fail cin_err("unknown MRG AOV channel: ${s}")
+}
+
+@deterministic
+pub fn MrgAovChannel.cinema_pass_name(c: MrgAovChannel) -> str {
+    match c {
+        .Beauty => "beauty"
+        .Depth => "depth"
+        .Normal => "normal"
+        .Motion => "motion"
+        .Albedo => "albedo"
+        .CryptoMatteObjectId => "objectId"
+    }
+}
+
+@deterministic
+pub fn MrgAovChannel.exr_layer(c: MrgAovChannel) -> str {
+    match c {
+        .Beauty => "RGBA"
+        .Depth => "depth.Z"
+        .Normal => "normal.XYZ"
+        .Motion => "velocity.XY"
+        .Albedo => "albedo.RGB"
+        .CryptoMatteObjectId => "CryptoObject00.RGBA"
+    }
+}
+
+@deterministic
+pub fn MrgAovChannel.channel_count(c: MrgAovChannel) -> u32 {
+    match c {
+        .Beauty => 4u32
+        .Depth => 1u32
+        .Normal => 3u32
+        .Motion => 2u32
+        .Albedo => 3u32
+        .CryptoMatteObjectId => 4u32
+    }
+}
+
+@deterministic
+pub fn MrgAovChannel.bit_mask(c: MrgAovChannel) -> u32 {
+    match c {
+        .Beauty => 1u32
+        .Depth => 2u32
+        .Normal => 4u32
+        .Motion => 8u32
+        .Albedo => 16u32
+        .CryptoMatteObjectId => 32u32
+    }
+}
+
+pub fn mrg_all_aovs() -> Vec<MrgAovChannel> {
+    let out = Vec.with_capacity<MrgAovChannel>(6u64)
+    out.push(.Beauty)
+    out.push(.Depth)
+    out.push(.Normal)
+    out.push(.Motion)
+    out.push(.Albedo)
+    out.push(.CryptoMatteObjectId)
+    out
+}
+
+/// Declarative Movie Render Graph pass node kind.
+@derive(Copy, Eq, Show)
+pub enum MrgPassKind {
+    Warmup
+    SpatialSample
+    TemporalSubframe
+    AovExport
+    ColorGrade
+    BurnInOverlay
+    VideoEncode
+}
+
+@deterministic
+pub fn MrgPassKind.name(k: MrgPassKind) -> str {
+    match k {
+        .Warmup => "Warmup"
+        .SpatialSample => "SpatialSample"
+        .TemporalSubframe => "TemporalSubframe"
+        .AovExport => "AovExport"
+        .ColorGrade => "ColorGrade"
+        .BurnInOverlay => "BurnInOverlay"
+        .VideoEncode => "VideoEncode"
+    }
+}
+
+pub fn MrgPassKind.from_str(s: str) -> MrgPassKind fails { CinemaError } {
+    if s == "Warmup" || s == "warmup" { return .Warmup }
+    if s == "SpatialSample" || s == "spatial_sample" { return .SpatialSample }
+    if s == "TemporalSubframe" || s == "temporal_subframe" { return .TemporalSubframe }
+    if s == "AovExport" || s == "aov_export" { return .AovExport }
+    if s == "ColorGrade" || s == "color_grade" { return .ColorGrade }
+    if s == "BurnInOverlay" || s == "burn_in_overlay" { return .BurnInOverlay }
+    if s == "VideoEncode" || s == "video_encode" { return .VideoEncode }
+    fail cin_err("unknown MRG pass kind: ${s}")
+}
+
+/// Canonical deterministic tie-breaker priority for independent topological DAG branches.
+@deterministic
+pub fn MrgPassKind.stage_priority(k: MrgPassKind) -> u32 {
+    match k {
+        .Warmup => 0u32
+        .TemporalSubframe => 1u32
+        .SpatialSample => 2u32
+        .AovExport => 3u32
+        .ColorGrade => 4u32
+        .BurnInOverlay => 5u32
+        .VideoEncode => 6u32
+    }
+}
+
+/// Shutter interval alignment relative to the nominal frame timestamp.
+@derive(Copy, Eq, Show)
+pub enum MrgShutterMode {
+    Centered
+    FrameOpen
+    FrameClose
+}
+
+@deterministic
+pub fn MrgShutterMode.name(m: MrgShutterMode) -> str {
+    match m {
+        .Centered => "centered"
+        .FrameOpen => "frame_open"
+        .FrameClose => "frame_close"
+    }
+}
+
+pub fn MrgShutterMode.from_str(s: str) -> MrgShutterMode fails { CinemaError } {
+    if s == "centered" { return .Centered }
+    if s == "frame_open" { return .FrameOpen }
+    if s == "frame_close" { return .FrameClose }
+    fail cin_err("unknown MRG shutter mode: ${s}")
+}
+
+/// Physical shutter exposure accumulation weighting kernel.
+@derive(Copy, Eq, Show)
+pub enum MrgShutterProfile {
+    Box
+    Trapezoid
+    Gaussian
+}
+
+@deterministic
+pub fn MrgShutterProfile.name(p: MrgShutterProfile) -> str {
+    match p {
+        .Box => "box"
+        .Trapezoid => "trapezoid"
+        .Gaussian => "gaussian"
+    }
+}
+
+pub fn MrgShutterProfile.from_str(s: str) -> MrgShutterProfile fails { CinemaError } {
+    if s == "box" { return .Box }
+    if s == "trapezoid" { return .Trapezoid }
+    if s == "gaussian" { return .Gaussian }
+    fail cin_err("unknown MRG shutter profile: ${s}")
+}
+
+// ============================================================================
+// Subframe Jitter (`Halton(2,3)`) & Shutter-Angle Motion-Blur Accumulation
+// ============================================================================
+
+/// Deterministic SMPTE timecode `(HH:MM:SS:FF)` for burn-in overlays and EDLs (24 B).
+@derive(Copy, Eq, Show)
+pub struct MrgTimecode {
+    pub hours: u32
+    pub minutes: u32
+    pub seconds: u32
+    pub frames: u32
+    pub fps_int: u32
+    pub drop_frame: bool
+}
+
+@deterministic
+pub fn MrgTimecode.from_frame(frame: u32, fps_num: u32, fps_den: u32) -> MrgTimecode {
+    let fps = if fps_den == 0u32 { 24u32 } else { (fps_num + fps_den / 2u32) / fps_den }
+    let rate = if fps == 0u32 { 24u32 } else { fps }
+    let f = frame % rate
+    let total_sec = frame / rate
+    let s = total_sec % 60u32
+    let total_min = total_sec / 60u32
+    let m = total_min % 60u32
+    let h = total_min / 60u32
+    MrgTimecode {
+        hours: h
+        minutes: m
+        seconds: s
+        frames: f
+        fps_int: rate
+        drop_frame: fps_den == 1001u32
+    }
+}
+
+pub fn MrgTimecode.format(tc: MrgTimecode) -> str {
+    let sep = if tc.drop_frame { ";" } else { ":" }
+    "${pad_u32(tc.hours, 2u64)}:${pad_u32(tc.minutes, 2u64)}:${pad_u32(tc.seconds, 2u64)}${sep}${pad_u32(tc.frames, 2u64)}"
+}
+
+/// One deterministic spatial+temporal anti-aliasing subframe evaluation record (64 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct MrgSubframeSample {
+    pub frame: u32
+    pub temporal_index: u32
+    pub spatial_index: u32
+    pub sample_index: u32
+    /// Exact fractional frame time within the physical shutter interval.
+    pub subframe_time: f64
+    /// Sub-pixel X camera projection jitter in `[-0.5, 0.5)` from `Halton(2)`.
+    pub jitter_x: f64
+    /// Sub-pixel Y camera projection jitter in `[-0.5, 0.5)` from `Halton(3)`.
+    pub jitter_y: f64
+    /// Normalized motion-blur accumulation weight (`sum == 1.0` across a frame's subframes).
+    pub weight: f64
+    /// Thin-lens pupil U sample in `[0, 1)` from `Halton(5)`.
+    pub pupil_u: f64
+    /// Thin-lens pupil V sample in `[0, 1)` from `Halton(7)`.
+    pub pupil_v: f64
+}
+
+/// Exact Van der Corput radical inverse in base `b` (`index` 1-based for Halton sequences).
+@deterministic
+pub fn halton_base(index_in: u32, base: u32) -> f64 {
+    if base < 2u32 { return 0.0 }
+    let i = index_in
+    let inv_base = 1.0 / base.to_f64()
+    let factor = inv_base
+    let result = 0.0
+    while i > 0u32 {
+        result += (i % base).to_f64() * factor
+        i = i / base
+        factor = factor * inv_base
+    }
+    result
+}
+
+/// Deterministic `Halton(2, 3)` sub-pixel jitter in `[-0.5, 0.5)` with optional Cranley-Patterson seed shift.
+/// When `seed == 0u32`, returns the exact unshifted `Halton(2, 3)` point at 1-based `index + 1`.
+@deterministic
+pub fn mrg_halton_jitter_2_3(sample_index: u32, seed: u32) -> [f64; 2] {
+    let idx = sample_index + 1u32
+    if seed == 0u32 {
+        return [halton_base(idx, 2u32) - 0.5, halton_base(idx, 3u32) - 0.5]
+    }
+    let jx = radical_inverse(idx, 2u32, seed) - 0.5
+    let jy = radical_inverse(idx, 3u32, seed) - 0.5
+    [jx, jy]
+}
+
+/// Unnormalized physical shutter weight for normalized exposure phase `u in [0, 1]`.
+@deterministic
+pub fn mrg_shutter_kernel_weight(u: f64, profile: MrgShutterProfile) -> f64 {
+    let t = pe_math.f64_clamp(u, 0.0, 1.0)
+    match profile {
+        .Box => 1.0
+        .Trapezoid => {
+            // Physical rotary mirror shutter: 15% open ramp, 70% full open, 15% close ramp.
+            let ramp = 0.15
+            if t < ramp {
+                0.2 + 0.8 * (t / ramp)
+            } else if t > (1.0 - ramp) {
+                0.2 + 0.8 * ((1.0 - t) / ramp)
+            } else {
+                1.0
+            }
+        }
+        .Gaussian => {
+            // Centered smooth temporal anti-aliasing Gaussian kernel (sigma = 0.30).
+            let d = (t - 0.5) / 0.30
+            std.f64.exp(-0.5 * d * d)
+        }
+    }
+}
+
+/// Generates all deterministic temporal × spatial subframe samples for one frame with
+/// exact `Halton(2,3)` sub-pixel jitter, `Halton(5,7)` lens pupil samples, and
+/// shutter-angle motion-blur accumulation weights summing to `1.0`.
+@deterministic
+pub fn mrg_generate_frame_subframes(
+    frame: u32,
+    temporal_samples_in: u32,
+    spatial_samples_in: u32,
+    shutter_angle_deg: f64,
+    shutter_mode: MrgShutterMode,
+    profile: MrgShutterProfile,
+    seed: u32,
+) -> Vec<MrgSubframeSample> {
+    let t_count = if temporal_samples_in == 0u32 { 1u32 } else { temporal_samples_in }
+    let s_count = if spatial_samples_in == 0u32 { 1u32 } else { spatial_samples_in }
+    let total = t_count.to_u64() * s_count.to_u64()
+    let shutter_clamped = pe_math.f64_clamp(shutter_angle_deg, 0.0, 360.0)
+    let shutter_frac = shutter_clamped / 360.0
+    let frame_f = frame.to_f64()
+
+    let t_start = match shutter_mode {
+        .Centered => frame_f - shutter_frac * 0.5
+        .FrameOpen => frame_f
+        .FrameClose => frame_f - shutter_frac
+    }
+
+    // First compute temporal phase and raw shutter weights across `t_count` slices.
+    let raw_weights = Vec.with_capacity<f64>(t_count.to_u64())
+    let t_times = Vec.with_capacity<f64>(t_count.to_u64())
+    let weight_sum = 0.0
+    for ti in 0u32..t_count {
+        let phase = (ti.to_f64() + 0.5) / t_count.to_f64()
+        let w = mrg_shutter_kernel_weight(phase, profile)
+        raw_weights.push(w)
+        t_times.push(t_start + phase * shutter_frac)
+        weight_sum += w
+    }
+    let inv_total_w = if weight_sum > 0.0 { 1.0 / (weight_sum * s_count.to_f64()) } else { 1.0 / total.to_f64() }
+
+    let out = Vec.with_capacity<MrgSubframeSample>(total)
+    let sample_idx: u32 = 0u32
+    let frame_seed = if seed == 0u32 { 0u32 } else { pe_math.mix(seed ^ pe_math.mix(frame + 1u32)) }
+    for ti in 0u32..t_count {
+        let sub_t = t_times[ti.to_u64()]
+        let w_norm = raw_weights[ti.to_u64()] * inv_total_w
+        for si in 0u32..s_count {
+            let jxy = mrg_halton_jitter_2_3(sample_idx, frame_seed)
+            let h_idx = sample_idx + 1u32
+            let pu = if frame_seed == 0u32 { halton_base(h_idx, 5u32) } else { radical_inverse(h_idx, 5u32, frame_seed) }
+            let pv = if frame_seed == 0u32 { halton_base(h_idx, 7u32) } else { radical_inverse(h_idx, 7u32, frame_seed) }
+            out.push(MrgSubframeSample {
+                frame
+                temporal_index: ti
+                spatial_index: si
+                sample_index: sample_idx
+                subframe_time: sub_t
+                jitter_x: jxy[0u64]
+                jitter_y: jxy[1u64]
+                weight: w_norm
+                pupil_u: pu
+                pupil_v: pv
+            })
+            sample_idx += 1u32
+        }
+    }
+    out
+}

@@ -1,0 +1,603 @@
+/// The pipelines and buffers for indirect light and whole paths.
+namespace pe_ray_tracing
+
+// ---------------------------------------------------------------------------
+// `pe-gpu-abi` Compute Pipelines & Ping-Pong GPU Resource Lifecycle
+// ---------------------------------------------------------------------------
+
+/// Compiled compute pipelines for all 4 entry points in `WGSL_RESTIR_GI`.
+pub struct RestirGiPipelines {
+    pub module: pe_gpu_abi.ShaderModule
+    pub initial: pe_gpu_abi.ComputePipeline
+    pub temporal: pe_gpu_abi.ComputePipeline
+    pub spatial: pe_gpu_abi.ComputePipeline
+    pub reference: pe_gpu_abi.ComputePipeline
+}
+
+pub fn RestirGiPipelines.new(mut d: pe_gpu_abi.GpuDevice) -> RestirGiPipelines fails { pe_gpu_abi.AbiError } {
+    let module = d.create_shader_module("restir_gi", WGSL_RESTIR_GI)?
+    RestirGiPipelines {
+        module
+        initial: d.create_compute_pipeline(0u32, module, "restir_gi_initial", false)?
+        temporal: d.create_compute_pipeline(0u32, module, "restir_gi_temporal", false)?
+        spatial: d.create_compute_pipeline(0u32, module, "restir_gi_spatial", false)?
+        reference: d.create_compute_pipeline(0u32, module, "restir_gi_reference", false)?
+    }
+}
+
+pub fn RestirGiPipelines.leave(p: RestirGiPipelines, mut k: pe_render.Keeper) {
+    k.let_go([p.module.lease, p.initial.lease, p.temporal.lease, p.spatial.lease, p.reference.lease])
+}
+
+/// GPU storage/uniform buffers and ping-pong bind groups for ReSTIR GI (<= 6 storage buffers per pass!).
+pub struct RestirGiGpuResources {
+    pub width: u32
+    pub height: u32
+    pub max_tris: u32
+    pub max_nodes: u32
+    pub max_mats: u32
+    pub params_buf: pe_gpu_abi.Buffer
+    pub tris_buf: pe_gpu_abi.Buffer
+    pub bvh_buf: pe_gpu_abi.Buffer
+    pub mats_buf: pe_gpu_abi.Buffer
+    pub gbuf_a: pe_gpu_abi.Buffer
+    pub gbuf_b: pe_gpu_abi.Buffer
+    pub res_a: pe_gpu_abi.Buffer
+    pub res_b: pe_gpu_abi.Buffer
+    pub res_spatial: pe_gpu_abi.Buffer
+    pub radiance_buf: pe_gpu_abi.Buffer
+    pub hwrt_tlas_id: u32
+    pub use_hwrt_tlas: bool
+    pub init_bg_0: pe_gpu_abi.BindGroup
+    pub init_bg_1: pe_gpu_abi.BindGroup
+    pub temp_bg_0: pe_gpu_abi.BindGroup
+    pub temp_bg_1: pe_gpu_abi.BindGroup
+    pub spat_bg_0: pe_gpu_abi.BindGroup
+    pub spat_bg_1: pe_gpu_abi.BindGroup
+    pub ref_bg_0: pe_gpu_abi.BindGroup
+    pub ref_bg_1: pe_gpu_abi.BindGroup
+}
+
+pub fn RestirGiGpuResources.new(
+    mut k: pe_render.Keeper,
+    pipes: view RestirGiPipelines,
+    width: u32,
+    height: u32,
+    max_tris: u32,
+    max_nodes: u32,
+    max_mats: u32,
+) -> RestirGiGpuResources fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max<u32>(width, 1u32)
+    let h = std.num.max<u32>(height, 1u32)
+    let px = (w * h).to_u64()
+    let t_cap = std.num.max<u32>(max_tris, 1u32)
+    let n_cap = std.num.max<u32>(max_nodes, 1u32)
+    let m_cap = std.num.max<u32>(max_mats, 1u32)
+
+    let params_buf = k.buffer(.Rest, "restir_gi params", std.GpuLayout.gpu_size<GiPtParamsGpu>(), gpu.BUF_UNIFORM)?
+    let tris_buf = k.buffer(.Rest, "restir_gi tris", t_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtTriangleGpu>(), gpu.BUF_STORAGE)?
+    let bvh_buf = k.buffer(.Rest, "restir_gi bvh", n_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtBvhNodeGpu>(), gpu.BUF_STORAGE)?
+    let mats_buf = k.buffer(.Rest, "restir_gi mats", m_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtMaterialGpu>(), gpu.BUF_STORAGE)?
+    let gbuf_a = k.buffer(.Rest, "restir_gi gbuf a", px * std.GpuLayout.gpu_size<GiPtSurfaceGpu>(), gpu.BUF_STORAGE)?
+    let gbuf_b = k.buffer(.Rest, "restir_gi gbuf b", px * std.GpuLayout.gpu_size<GiPtSurfaceGpu>(), gpu.BUF_STORAGE)?
+    let res_a = k.buffer(.Rest, "restir_gi res a", px * std.GpuLayout.gpu_size<GiReservoirGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let res_b = k.buffer(.Rest, "restir_gi res b", px * std.GpuLayout.gpu_size<GiReservoirGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let res_spatial = k.buffer(.Rest, "restir_gi res spatial", px * std.GpuLayout.gpu_size<GiReservoirGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let radiance_buf = k.buffer(.Rest, "restir_gi radiance", px * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    // Pass 1 (`restir_gi_initial`): 6 storage buffers
+    let init_bg_0 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_a), whole(7u32, res_a), whole(8u32, radiance_buf),
+    ])?
+    let init_bg_1 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_b), whole(7u32, res_b), whole(8u32, radiance_buf),
+    ])?
+
+    // Pass 2 (`restir_gi_temporal`): 4 storage buffers
+    let temp_bg_0 = k.dev.create_bind_group(pipes.temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(4u32, gbuf_a), whole(5u32, gbuf_b), whole(6u32, res_b), whole(7u32, res_a),
+    ])?
+    let temp_bg_1 = k.dev.create_bind_group(pipes.temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(4u32, gbuf_b), whole(5u32, gbuf_a), whole(6u32, res_a), whole(7u32, res_b),
+    ])?
+
+    // Pass 3 (`restir_gi_spatial`): 6 storage buffers
+    let spat_bg_0 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf),
+        whole(4u32, gbuf_a), whole(6u32, res_a), whole(7u32, res_spatial), whole(8u32, radiance_buf),
+    ])?
+    let spat_bg_1 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf),
+        whole(4u32, gbuf_b), whole(6u32, res_b), whole(7u32, res_spatial), whole(8u32, radiance_buf),
+    ])?
+
+    // Reference GT (`restir_gi_reference`): 5 storage buffers
+    let ref_bg_0 = k.dev.create_bind_group(pipes.reference.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_a), whole(8u32, radiance_buf),
+    ])?
+    let ref_bg_1 = k.dev.create_bind_group(pipes.reference.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_b), whole(8u32, radiance_buf),
+    ])?
+
+    RestirGiGpuResources {
+        width: w, height: h, max_tris: t_cap, max_nodes: n_cap, max_mats: m_cap
+        params_buf, tris_buf, bvh_buf, mats_buf, gbuf_a, gbuf_b, res_a, res_b, res_spatial, radiance_buf
+        hwrt_tlas_id: 0u32, use_hwrt_tlas: false
+        init_bg_0, init_bg_1, temp_bg_0, temp_bg_1, spat_bg_0, spat_bg_1, ref_bg_0, ref_bg_1
+    }
+}
+
+/// Binds a live `HwrtTlasManager.tlas` (`RES_TLAS`) at `@binding(2)` as the live hardware RT backend
+/// for ReSTIR GI rays (falling back to software BVH2 `res.bvh_buf` when `.None`).
+pub fn RestirGiGpuResources.bind_hwrt_tlas(
+    mut res: RestirGiGpuResources,
+    mut k: pe_render.Keeper,
+    pipes: view RestirGiPipelines,
+    tlas: Option<pe_gpu_abi.Tlas>,
+) fails { pe_gpu_abi.AbiError } {
+    let want_id = match tlas {
+        .Some(tl) => tl.id
+        .None => 0u32
+    }
+    if res.hwrt_tlas_id == want_id && res.use_hwrt_tlas == (want_id != 0u32) {
+        return
+    }
+    let bvh_entry = if want_id != 0u32 {
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_TLAS, res_id: want_id, offset: 0u32, size: 0u32 }
+    } else {
+        whole(2u32, res.bvh_buf)
+    }
+    let old = [
+        res.init_bg_0.lease, res.init_bg_1.lease,
+        res.spat_bg_0.lease, res.spat_bg_1.lease,
+        res.ref_bg_0.lease, res.ref_bg_1.lease,
+    ]
+    res.init_bg_0 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_a), whole(7u32, res.res_a), whole(8u32, res.radiance_buf),
+    ])?
+    res.init_bg_1 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_b), whole(7u32, res.res_b), whole(8u32, res.radiance_buf),
+    ])?
+    res.spat_bg_0 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry,
+        whole(4u32, res.gbuf_a), whole(6u32, res.res_a), whole(7u32, res.res_spatial), whole(8u32, res.radiance_buf),
+    ])?
+    res.spat_bg_1 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry,
+        whole(4u32, res.gbuf_b), whole(6u32, res.res_b), whole(7u32, res.res_spatial), whole(8u32, res.radiance_buf),
+    ])?
+    res.ref_bg_0 = k.dev.create_bind_group(pipes.reference.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_a), whole(8u32, res.radiance_buf),
+    ])?
+    res.ref_bg_1 = k.dev.create_bind_group(pipes.reference.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_b), whole(8u32, res.radiance_buf),
+    ])?
+    k.let_go(old)
+    res.hwrt_tlas_id = want_id
+    res.use_hwrt_tlas = want_id != 0u32
+}
+
+pub fn RestirGiGpuResources.upload_scene(
+    res: view RestirGiGpuResources,
+    mut d: pe_gpu_abi.GpuDevice,
+    bvh: view pe_render.GiPtBvh,
+) fails { pe_gpu_abi.AbiError } {
+    if !bvh.tris.is_empty() {
+        let tb = std.pod.slice_to_bytes<pe_render.GiPtTriangleGpu>(bvh.tris.view_of())
+        d.queue_write_buffer(res.tris_buf, 0u32, tb.view_of())?
+    }
+    if !bvh.nodes.is_empty() {
+        let nb = std.pod.slice_to_bytes<pe_render.GiPtBvhNodeGpu>(bvh.nodes.view_of())
+        d.queue_write_buffer(res.bvh_buf, 0u32, nb.view_of())?
+    }
+    if !bvh.materials.is_empty() {
+        let mb = std.pod.slice_to_bytes<pe_render.GiPtMaterialGpu>(bvh.materials.view_of())
+        d.queue_write_buffer(res.mats_buf, 0u32, mb.view_of())?
+    }
+}
+
+pub fn RestirGiGpuResources.upload_frame(
+    res: view RestirGiGpuResources,
+    mut d: pe_gpu_abi.GpuDevice,
+    params: GiPtParamsGpu,
+    gbuf: [GiPtSurfaceGpu],
+    slot: u32,
+) fails { pe_gpu_abi.AbiError } {
+    let pb = std.pod.to_bytes<GiPtParamsGpu>(params)
+    d.queue_write_buffer(res.params_buf, 0u32, pb.view_of())?
+    if !gbuf.is_empty() {
+        let gb = std.pod.slice_to_bytes<GiPtSurfaceGpu>(gbuf)
+        let dst = if (slot & 1u32) == 0u32 { res.gbuf_a } else { res.gbuf_b }
+        d.queue_write_buffer(dst, 0u32, gb.view_of())?
+    }
+}
+
+/// Encodes raw 1-SPP MC Pass 1 only (outputs raw 1-SPP MC indirect radiance to `radiance_buf`).
+pub fn RestirGiGpuResources.record_raw_mc(
+    res: view RestirGiGpuResources,
+    pipes: view RestirGiPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    slot: u32,
+) {
+    let gx = (res.width + 7u32) / 8u32
+    let gy = (res.height + 7u32) / 8u32
+    let s0 = (slot & 1u32) == 0u32
+    e.begin_wide_compute("restir_gi_initial", .None)
+    e.set_compute_pipeline(pipes.initial)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.init_bg_0 } else { res.init_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+}
+
+/// Encodes all 3 ReSTIR GI passes: Pass 1 (`initial`) -> Pass 2 (`temporal`) -> Pass 3 (`spatial`).
+pub fn RestirGiGpuResources.record_passes(
+    res: view RestirGiGpuResources,
+    pipes: view RestirGiPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    slot: u32,
+) {
+    let gx = (res.width + 7u32) / 8u32
+    let gy = (res.height + 7u32) / 8u32
+    let s0 = (slot & 1u32) == 0u32
+
+    e.begin_wide_compute("restir_gi_initial", .None)
+    e.set_compute_pipeline(pipes.initial)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.init_bg_0 } else { res.init_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+
+    e.begin_wide_compute("restir_gi_temporal", .None)
+    e.set_compute_pipeline(pipes.temporal)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.temp_bg_0 } else { res.temp_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+
+    e.begin_wide_compute("restir_gi_spatial", .None)
+    e.set_compute_pipeline(pipes.spatial)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.spat_bg_0 } else { res.spat_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+}
+
+/// Encodes multi-SPP ground-truth reference compute pass (`restir_gi_reference`).
+pub fn RestirGiGpuResources.record_reference(
+    res: view RestirGiGpuResources,
+    pipes: view RestirGiPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    slot: u32,
+) {
+    let gx = (res.width + 7u32) / 8u32
+    let gy = (res.height + 7u32) / 8u32
+    let s0 = (slot & 1u32) == 0u32
+    e.begin_wide_compute("restir_gi_reference", .None)
+    e.set_compute_pipeline(pipes.reference)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.ref_bg_0 } else { res.ref_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+}
+
+/// Releases EVERY GPU buffer and bind group cleanly with 0 leaked leases.
+pub fn RestirGiGpuResources.leave(res: RestirGiGpuResources, mut k: pe_render.Keeper) {
+    k.release_buffer(.Rest, res.params_buf)
+    k.release_buffer(.Rest, res.tris_buf)
+    k.release_buffer(.Rest, res.bvh_buf)
+    k.release_buffer(.Rest, res.mats_buf)
+    k.release_buffer(.Rest, res.gbuf_a)
+    k.release_buffer(.Rest, res.gbuf_b)
+    k.release_buffer(.Rest, res.res_a)
+    k.release_buffer(.Rest, res.res_b)
+    k.release_buffer(.Rest, res.res_spatial)
+    k.release_buffer(.Rest, res.radiance_buf)
+    k.let_go([
+        res.init_bg_0.lease, res.init_bg_1.lease,
+        res.temp_bg_0.lease, res.temp_bg_1.lease,
+        res.spat_bg_0.lease, res.spat_bg_1.lease,
+        res.ref_bg_0.lease, res.ref_bg_1.lease,
+    ])
+}
+
+
+// ---------------------------------------------------------------------------
+// ReSTIR PT Pipelines & GPU Resources (`pe-gpu-abi`, <= 7 storage buffers/pass)
+// ---------------------------------------------------------------------------
+
+/// Compiled compute pipelines for all 4 entry points in `WGSL_RESTIR_PT`.
+pub struct RestirPtPipelines {
+    pub module: pe_gpu_abi.ShaderModule
+    pub initial: pe_gpu_abi.ComputePipeline
+    pub temporal: pe_gpu_abi.ComputePipeline
+    pub spatial: pe_gpu_abi.ComputePipeline
+    pub reference: pe_gpu_abi.ComputePipeline
+}
+
+pub fn RestirPtPipelines.new(mut d: pe_gpu_abi.GpuDevice) -> RestirPtPipelines fails { pe_gpu_abi.AbiError } {
+    let module = d.create_shader_module("restir_pt", WGSL_RESTIR_PT)?
+    RestirPtPipelines {
+        module
+        initial: d.create_compute_pipeline(0u32, module, "restir_pt_initial", false)?
+        temporal: d.create_compute_pipeline(0u32, module, "restir_pt_temporal", false)?
+        spatial: d.create_compute_pipeline(0u32, module, "restir_pt_spatial", false)?
+        reference: d.create_compute_pipeline(0u32, module, "restir_pt_reference", false)?
+    }
+}
+
+pub fn RestirPtPipelines.leave(p: RestirPtPipelines, mut k: pe_render.Keeper) {
+    k.let_go([p.module.lease, p.initial.lease, p.temporal.lease, p.spatial.lease, p.reference.lease])
+}
+
+/// GPU storage/uniform buffers and ping-pong bind groups for ReSTIR PT (<= 7 storage buffers per pass!).
+pub struct RestirPtGpuResources {
+    pub width: u32
+    pub height: u32
+    pub max_tris: u32
+    pub max_nodes: u32
+    pub max_mats: u32
+    pub params_buf: pe_gpu_abi.Buffer
+    pub tris_buf: pe_gpu_abi.Buffer
+    pub bvh_buf: pe_gpu_abi.Buffer
+    pub mats_buf: pe_gpu_abi.Buffer
+    pub gbuf_a: pe_gpu_abi.Buffer
+    pub gbuf_b: pe_gpu_abi.Buffer
+    pub res_a: pe_gpu_abi.Buffer
+    pub res_b: pe_gpu_abi.Buffer
+    pub res_spatial: pe_gpu_abi.Buffer
+    pub radiance_buf: pe_gpu_abi.Buffer
+    pub hwrt_tlas_id: u32
+    pub use_hwrt_tlas: bool
+    pub init_bg_0: pe_gpu_abi.BindGroup
+    pub init_bg_1: pe_gpu_abi.BindGroup
+    pub temp_bg_0: pe_gpu_abi.BindGroup
+    pub temp_bg_1: pe_gpu_abi.BindGroup
+    pub spat_bg_0: pe_gpu_abi.BindGroup
+    pub spat_bg_1: pe_gpu_abi.BindGroup
+    pub ref_bg_0: pe_gpu_abi.BindGroup
+    pub ref_bg_1: pe_gpu_abi.BindGroup
+}
+
+pub fn RestirPtGpuResources.new(
+    mut k: pe_render.Keeper,
+    pipes: view RestirPtPipelines,
+    width: u32,
+    height: u32,
+    max_tris: u32,
+    max_nodes: u32,
+    max_mats: u32,
+) -> RestirPtGpuResources fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max<u32>(width, 1u32)
+    let h = std.num.max<u32>(height, 1u32)
+    let px = (w * h).to_u64()
+    let t_cap = std.num.max<u32>(max_tris, 1u32)
+    let n_cap = std.num.max<u32>(max_nodes, 1u32)
+    let m_cap = std.num.max<u32>(max_mats, 1u32)
+
+    let params_buf = k.buffer(.Rest, "restir_pt params", std.GpuLayout.gpu_size<GiPtParamsGpu>(), gpu.BUF_UNIFORM)?
+    let tris_buf = k.buffer(.Rest, "restir_pt tris", t_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtTriangleGpu>(), gpu.BUF_STORAGE)?
+    let bvh_buf = k.buffer(.Rest, "restir_pt bvh", n_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtBvhNodeGpu>(), gpu.BUF_STORAGE)?
+    let mats_buf = k.buffer(.Rest, "restir_pt mats", m_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtMaterialGpu>(), gpu.BUF_STORAGE)?
+    let gbuf_a = k.buffer(.Rest, "restir_pt gbuf a", px * std.GpuLayout.gpu_size<GiPtSurfaceGpu>(), gpu.BUF_STORAGE)?
+    let gbuf_b = k.buffer(.Rest, "restir_pt gbuf b", px * std.GpuLayout.gpu_size<GiPtSurfaceGpu>(), gpu.BUF_STORAGE)?
+    let res_a = k.buffer(.Rest, "restir_pt res a", px * std.GpuLayout.gpu_size<PtReservoirGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let res_b = k.buffer(.Rest, "restir_pt res b", px * std.GpuLayout.gpu_size<PtReservoirGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let res_spatial = k.buffer(.Rest, "restir_pt res spatial", px * std.GpuLayout.gpu_size<PtReservoirGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let radiance_buf = k.buffer(.Rest, "restir_pt radiance", px * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    // Pass 1 (`restir_pt_initial`): 6 storage buffers
+    let init_bg_0 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_a), whole(7u32, res_a), whole(8u32, radiance_buf),
+    ])?
+    let init_bg_1 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_b), whole(7u32, res_b), whole(8u32, radiance_buf),
+    ])?
+
+    // Pass 2 (`restir_pt_temporal`): 7 storage buffers (<= 8 WebGPU limit!)
+    let temp_bg_0 = k.dev.create_bind_group(pipes.temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_a), whole(5u32, gbuf_b), whole(6u32, res_b), whole(7u32, res_a),
+    ])?
+    let temp_bg_1 = k.dev.create_bind_group(pipes.temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_b), whole(5u32, gbuf_a), whole(6u32, res_a), whole(7u32, res_b),
+    ])?
+
+    // Pass 3 (`restir_pt_spatial`): 7 storage buffers (<= 8 WebGPU limit!)
+    let spat_bg_0 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_a), whole(6u32, res_a), whole(7u32, res_spatial), whole(8u32, radiance_buf),
+    ])?
+    let spat_bg_1 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_b), whole(6u32, res_b), whole(7u32, res_spatial), whole(8u32, radiance_buf),
+    ])?
+
+    // Reference GT (`restir_pt_reference`): 5 storage buffers
+    let ref_bg_0 = k.dev.create_bind_group(pipes.reference.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_a), whole(8u32, radiance_buf),
+    ])?
+    let ref_bg_1 = k.dev.create_bind_group(pipes.reference.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, tris_buf), whole(2u32, bvh_buf), whole(3u32, mats_buf),
+        whole(4u32, gbuf_b), whole(8u32, radiance_buf),
+    ])?
+
+    RestirPtGpuResources {
+        width: w, height: h, max_tris: t_cap, max_nodes: n_cap, max_mats: m_cap
+        params_buf, tris_buf, bvh_buf, mats_buf, gbuf_a, gbuf_b, res_a, res_b, res_spatial, radiance_buf
+        hwrt_tlas_id: 0u32, use_hwrt_tlas: false
+        init_bg_0, init_bg_1, temp_bg_0, temp_bg_1, spat_bg_0, spat_bg_1, ref_bg_0, ref_bg_1
+    }
+}
+
+/// Binds a live `HwrtTlasManager.tlas` (`RES_TLAS`) at `@binding(2)` as the live hardware RT backend
+/// for ReSTIR PT path tracing & reconnection rays (falling back to software BVH2 when `.None`).
+pub fn RestirPtGpuResources.bind_hwrt_tlas(
+    mut res: RestirPtGpuResources,
+    mut k: pe_render.Keeper,
+    pipes: view RestirPtPipelines,
+    tlas: Option<pe_gpu_abi.Tlas>,
+) fails { pe_gpu_abi.AbiError } {
+    let want_id = match tlas {
+        .Some(tl) => tl.id
+        .None => 0u32
+    }
+    if res.hwrt_tlas_id == want_id && res.use_hwrt_tlas == (want_id != 0u32) {
+        return
+    }
+    let bvh_entry = if want_id != 0u32 {
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_TLAS, res_id: want_id, offset: 0u32, size: 0u32 }
+    } else {
+        whole(2u32, res.bvh_buf)
+    }
+    let old = [
+        res.init_bg_0.lease, res.init_bg_1.lease,
+        res.temp_bg_0.lease, res.temp_bg_1.lease,
+        res.spat_bg_0.lease, res.spat_bg_1.lease,
+        res.ref_bg_0.lease, res.ref_bg_1.lease,
+    ]
+    res.init_bg_0 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_a), whole(7u32, res.res_a), whole(8u32, res.radiance_buf),
+    ])?
+    res.init_bg_1 = k.dev.create_bind_group(pipes.initial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_b), whole(7u32, res.res_b), whole(8u32, res.radiance_buf),
+    ])?
+    res.temp_bg_0 = k.dev.create_bind_group(pipes.temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_a), whole(5u32, res.gbuf_b), whole(6u32, res.res_b), whole(7u32, res.res_a),
+    ])?
+    res.temp_bg_1 = k.dev.create_bind_group(pipes.temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_b), whole(5u32, res.gbuf_a), whole(6u32, res.res_a), whole(7u32, res.res_b),
+    ])?
+    res.spat_bg_0 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_a), whole(6u32, res.res_a), whole(7u32, res.res_spatial), whole(8u32, res.radiance_buf),
+    ])?
+    res.spat_bg_1 = k.dev.create_bind_group(pipes.spatial.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_b), whole(6u32, res.res_b), whole(7u32, res.res_spatial), whole(8u32, res.radiance_buf),
+    ])?
+    res.ref_bg_0 = k.dev.create_bind_group(pipes.reference.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_a), whole(8u32, res.radiance_buf),
+    ])?
+    res.ref_bg_1 = k.dev.create_bind_group(pipes.reference.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, res.params_buf), whole(1u32, res.tris_buf), bvh_entry, whole(3u32, res.mats_buf),
+        whole(4u32, res.gbuf_b), whole(8u32, res.radiance_buf),
+    ])?
+    k.let_go(old)
+    res.hwrt_tlas_id = want_id
+    res.use_hwrt_tlas = want_id != 0u32
+}
+
+pub fn RestirPtGpuResources.upload_scene(
+    res: view RestirPtGpuResources,
+    mut d: pe_gpu_abi.GpuDevice,
+    bvh: view pe_render.GiPtBvh,
+) fails { pe_gpu_abi.AbiError } {
+    if !bvh.tris.is_empty() {
+        let tb = std.pod.slice_to_bytes<pe_render.GiPtTriangleGpu>(bvh.tris.view_of())
+        d.queue_write_buffer(res.tris_buf, 0u32, tb.view_of())?
+    }
+    if !bvh.nodes.is_empty() {
+        let nb = std.pod.slice_to_bytes<pe_render.GiPtBvhNodeGpu>(bvh.nodes.view_of())
+        d.queue_write_buffer(res.bvh_buf, 0u32, nb.view_of())?
+    }
+    if !bvh.materials.is_empty() {
+        let mb = std.pod.slice_to_bytes<pe_render.GiPtMaterialGpu>(bvh.materials.view_of())
+        d.queue_write_buffer(res.mats_buf, 0u32, mb.view_of())?
+    }
+}
+
+pub fn RestirPtGpuResources.upload_frame(
+    res: view RestirPtGpuResources,
+    mut d: pe_gpu_abi.GpuDevice,
+    params: GiPtParamsGpu,
+    gbuf: [GiPtSurfaceGpu],
+    slot: u32,
+) fails { pe_gpu_abi.AbiError } {
+    let pb = std.pod.to_bytes<GiPtParamsGpu>(params)
+    d.queue_write_buffer(res.params_buf, 0u32, pb.view_of())?
+    if !gbuf.is_empty() {
+        let gb = std.pod.slice_to_bytes<GiPtSurfaceGpu>(gbuf)
+        let dst = if (slot & 1u32) == 0u32 { res.gbuf_a } else { res.gbuf_b }
+        d.queue_write_buffer(dst, 0u32, gb.view_of())?
+    }
+}
+
+/// Encodes all 3 ReSTIR PT passes: Pass 1 (`initial`) -> Pass 2 (`temporal`) -> Pass 3 (`spatial`).
+pub fn RestirPtGpuResources.record_passes(
+    res: view RestirPtGpuResources,
+    pipes: view RestirPtPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    slot: u32,
+) {
+    let gx = (res.width + 7u32) / 8u32
+    let gy = (res.height + 7u32) / 8u32
+    let s0 = (slot & 1u32) == 0u32
+
+    e.begin_wide_compute("restir_pt_initial", .None)
+    e.set_compute_pipeline(pipes.initial)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.init_bg_0 } else { res.init_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+
+    e.begin_wide_compute("restir_pt_temporal", .None)
+    e.set_compute_pipeline(pipes.temporal)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.temp_bg_0 } else { res.temp_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+
+    e.begin_wide_compute("restir_pt_spatial", .None)
+    e.set_compute_pipeline(pipes.spatial)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.spat_bg_0 } else { res.spat_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+}
+
+/// Encodes multi-SPP ground-truth reference compute pass (`restir_pt_reference`).
+pub fn RestirPtGpuResources.record_reference(
+    res: view RestirPtGpuResources,
+    pipes: view RestirPtPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    slot: u32,
+) {
+    let gx = (res.width + 7u32) / 8u32
+    let gy = (res.height + 7u32) / 8u32
+    let s0 = (slot & 1u32) == 0u32
+    e.begin_wide_compute("restir_pt_reference", .None)
+    e.set_compute_pipeline(pipes.reference)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, if s0 { res.ref_bg_0 } else { res.ref_bg_1 }, [])
+    e.dispatch_workgroups(gx, gy, 1u32)
+    e.end_compute_pass()
+}
+
+/// Releases EVERY GPU buffer and bind group cleanly with 0 leaked leases.
+pub fn RestirPtGpuResources.leave(res: RestirPtGpuResources, mut k: pe_render.Keeper) {
+    k.release_buffer(.Rest, res.params_buf)
+    k.release_buffer(.Rest, res.tris_buf)
+    k.release_buffer(.Rest, res.bvh_buf)
+    k.release_buffer(.Rest, res.mats_buf)
+    k.release_buffer(.Rest, res.gbuf_a)
+    k.release_buffer(.Rest, res.gbuf_b)
+    k.release_buffer(.Rest, res.res_a)
+    k.release_buffer(.Rest, res.res_b)
+    k.release_buffer(.Rest, res.res_spatial)
+    k.release_buffer(.Rest, res.radiance_buf)
+    k.let_go([
+        res.init_bg_0.lease, res.init_bg_1.lease,
+        res.temp_bg_0.lease, res.temp_bg_1.lease,
+        res.spat_bg_0.lease, res.spat_bg_1.lease,
+        res.ref_bg_0.lease, res.ref_bg_1.lease,
+    ])
+}

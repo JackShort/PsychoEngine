@@ -1,0 +1,552 @@
+/// One step of soft bodies, alone or with the bodies of a world.
+namespace world
+
+/// Steps the softbody (and any coupled standalone `SoftRigidBody` tethers) by `dt` seconds.
+@deterministic
+pub fn SoftBody.step_coupled(
+    mut sb: SoftBody,
+    mut rigids: [SoftRigidBody],
+    dt: f64,
+    cfg: SoftStepConfig,
+    colliders: [SoftCollider],
+) {
+    sb.step_coupled_world(mut rigids, dt, cfg, colliders, .None)
+}
+
+/// Steps the softbody with optional general `world.Terrain` heightfield collision in addition
+/// to analytic `SoftCollider`s and two-way rigid-body tethers.
+@deterministic
+pub fn SoftBody.step_coupled_world(
+    mut sb: SoftBody,
+    mut rigids: [SoftRigidBody],
+    dt: f64,
+    cfg: SoftStepConfig,
+    colliders: [SoftCollider],
+    terrain_opt: Option<Terrain>,
+) {
+    if dt <= 0.0 { return }
+    let substeps = if cfg.substeps < 1u32 { 1u32 } else { cfg.substeps }
+    let iters = if cfg.iterations < 1u32 { 1u32 } else { cfg.iterations }
+    let h = dt / substeps.to_f64()
+    let inv_h = 1.0 / h
+
+    let (mu, lam) = sb.material.lame_params()
+    let gamma_rest = 1.0 + mu / lam
+    let inv_mu_h2 = 1.0 / (mu * h * h)
+    let inv_lam_h2 = 1.0 / (lam * h * h)
+    let ray_k = sb.material.damping_stiffness * inv_h
+    let mass_damp = 1.0 / (1.0 + sb.material.damping_mass * h)
+
+    let nv = sb.pos.len()
+    let nt = sb.colored_tets.len()
+    let nr = rigids.len()
+
+    for _sub in 0u32..substeps {
+        // 1. Predict vertex positions under gravity
+        for i in 0u64..nv {
+            let p = sb.pos[i]
+            sb.prev_pos[i] = p
+            let w = sb.inv_mass[i]
+            if w > 0.0 {
+                let v = sb.vel[i].add(cfg.gravity.scale(h))
+                sb.pre_vel[i] = v
+                sb.pos[i] = p.add(v.scale(h))
+            } else {
+                sb.pre_vel[i] = pe_math.DVec3.zero()
+            }
+        }
+
+        // 2. Predict coupled rigid body poses
+        for ri in 0u64..nr {
+            rigids[ri].prev_pos = rigids[ri].pos
+            rigids[ri].prev_quat = rigids[ri].quat
+            if rigids[ri].inv_mass > 0.0 {
+                let v = rigids[ri].vel.add(cfg.gravity.scale(rigids[ri].gravity_scale * h))
+                rigids[ri].vel = v
+                rigids[ri].pos = rigids[ri].pos.add(v.scale(h))
+                let dq = dquat_from_scaled_axis(rigids[ri].omega.scale(h))
+                rigids[ri].quat = dq.mul_quat(rigids[ri].quat).normalize()
+                rigids[ri].inv_inertia_world = inv_inertia_world(rigids[ri].quat, rigids[ri].moments, .None)
+            }
+        }
+
+        // 3. Reset XPBD Lagrange multipliers for this substep
+        for k in 0u64..nt {
+            sb.colored_tets[k].lambda_d = 0.0
+            sb.colored_tets[k].lambda_h = 0.0
+        }
+        for ti in 0u64..sb.tethers.len() {
+            sb.tethers[ti].lambda = pe_math.DVec3.zero()
+        }
+
+        // 4. Solve XPBD constraints (Neo-Hookean tets, pins, two-way rigid tethers, colliders)
+        for _it in 0u32..iters {
+            solve_colored_tets(mut sb, inv_mu_h2, inv_lam_h2, gamma_rest, ray_k)
+
+            // Fixed / kinematic vertex pins
+            for pi in 0u64..sb.pins.len() {
+                let pin = sb.pins[pi]
+                let vi = pin.vertex.to_u64()
+                if vi >= nv { continue }
+                if pin.compliance == 0.0 {
+                    sb.pos[vi] = pin.target
+                } else {
+                    let w = sb.inv_mass[vi]
+                    if w > 0.0 {
+                        let a_pin = pin.compliance / (h * h)
+                        let diff = sb.pos[vi].sub(pin.target)
+                        let scale = w / (w + a_pin)
+                        sb.pos[vi] = sb.pos[vi].sub(diff.scale(scale))
+                    }
+                }
+            }
+
+            // Two-way rigid-body tethers
+            for ti in 0u64..sb.tethers.len() {
+                let ridx = sb.tethers[ti].rigid_index.to_u64()
+                if ridx < nr {
+                    solve_tether_rigid(
+                        mut sb.pos.slice_mut(0u64, nv),
+                        sb.inv_mass.view_of(),
+                        mut rigids[ridx],
+                        mut sb.tethers[ti],
+                        h,
+                    )
+                }
+            }
+
+            // Static plane / sphere / AABB collisions with Coulomb friction
+            resolve_vertex_colliders(
+                mut sb.pos.slice_mut(0u64, nv),
+                sb.prev_pos.view_of(),
+                sb.inv_mass.view_of(),
+                colliders,
+                sb.material.friction,
+                mut sb.contact_hit.slice_mut(0u64, nv),
+                mut sb.contact_normal.slice_mut(0u64, nv),
+            )
+            if terrain_opt is .Some(terr) {
+                resolve_vertex_terrain(
+                    mut sb.pos.slice_mut(0u64, nv),
+                    sb.prev_pos.view_of(),
+                    sb.inv_mass.view_of(),
+                    terr,
+                    sb.material.friction,
+                    mut sb.contact_hit.slice_mut(0u64, nv),
+                    mut sb.contact_normal.slice_mut(0u64, nv),
+                )
+            }
+        }
+
+        // 5. Derive vertex velocities, apply optional contact restitution & Rayleigh mass damping
+        for i in 0u64..nv {
+            if sb.inv_mass[i] > 0.0 {
+                let v = sb.pos[i].sub(sb.prev_pos[i]).scale(inv_h)
+                if sb.contact_hit[i] && cfg.restitution > 0.0 {
+                    let n = sb.contact_normal[i]
+                    let vn_old = sb.pre_vel[i].dot(n)
+                    if vn_old < -0.15 {
+                        let vn_new = v.dot(n)
+                        let target_vn = -cfg.restitution * vn_old
+                        if vn_new < target_vn {
+                            v = v.add(n.scale(target_vn - vn_new))
+                        }
+                    }
+                }
+                v = v.scale(mass_damp)
+                if cfg.sleep_speed > 0.0 && v.length_squared() < cfg.sleep_speed * cfg.sleep_speed {
+                    v = pe_math.DVec3.zero()
+                }
+                sb.vel[i] = v
+            } else {
+                sb.vel[i] = pe_math.DVec3.zero()
+            }
+        }
+
+        // 6. Derive coupled rigid body velocities from XPBD pose corrections
+        for ri in 0u64..nr {
+            if rigids[ri].inv_mass > 0.0 {
+                rigids[ri].vel = rigids[ri].pos.sub(rigids[ri].prev_pos).scale(inv_h)
+                rigids[ri].omega = rotation_delta(rigids[ri].prev_quat, rigids[ri].quat).scale(inv_h)
+            }
+        }
+    }
+}
+
+/// Steps a standalone softbody (without rigid tethers) by `dt` seconds.
+@deterministic
+pub fn SoftBody.step(
+    mut sb: SoftBody,
+    dt: f64,
+    cfg: SoftStepConfig,
+    colliders: [SoftCollider],
+) {
+    let empty_rigids = Vec.new<SoftRigidBody>()
+    sb.step_coupled_world(mut empty_rigids.slice_mut(0u64, 0u64), dt, cfg, colliders, .None)
+}
+
+/// Steps the softbody with two-way impulse feedback against live `world.Physics` rigid bodies!
+/// Each tethered `world.Physics` body drives the softbody and receives the exact equal-and-opposite
+/// linear and angular reaction impulse via `BodyAction.Impulse` / `BodyAction.AngularImpulse`.
+@deterministic
+pub fn SoftBody.step_with_physics(
+    mut sb: SoftBody,
+    mut physics: Physics,
+    dt: f64,
+    cfg: SoftStepConfig,
+    colliders: [SoftCollider],
+) -> Result<(), str> {
+    sb.step_with_physics_world(mut physics, dt, cfg, colliders, .None)
+}
+
+/// Steps the softbody with two-way rigid-body tether feedback AND optional `world.Terrain` ground.
+@deterministic
+pub fn SoftBody.step_with_physics_world(
+    mut sb: SoftBody,
+    mut physics: Physics,
+    dt: f64,
+    cfg: SoftStepConfig,
+    colliders: [SoftCollider],
+    terrain_opt: Option<Terrain>,
+) -> Result<(), str> {
+    let nteth = sb.tethers.len()
+    if nteth == 0u64 {
+        let empty_rigids = Vec.new<SoftRigidBody>()
+        sb.step_coupled_world(mut empty_rigids.slice_mut(0u64, 0u64), dt, cfg, colliders, terrain_opt)
+        return .Ok(())
+    }
+
+    // Collect unique tethered rigid body IDs from `world.Physics` in canonical tether order
+    let body_ids = Vec.new<str>()
+    let rigids = Vec.new<SoftRigidBody>()
+    let init_vels = Vec.new<pe_math.DVec3>()
+    let init_omegas = Vec.new<pe_math.DVec3>()
+    let masses = Vec.new<f64>()
+    let world_inertias = Vec.new<pe_math.DMat3>()
+
+    for ti in 0u64..nteth {
+        let bid = sb.tethers[ti].body_id
+        let found_idx: i64 = for k in 0u64..body_ids.len() {
+            if body_ids[k] == bid { break k.to_i64() }
+        } else { -1i64 }
+        if found_idx >= 0i64 {
+            sb.tethers[ti].rigid_index = found_idx.to_u32()
+            continue
+        }
+        let .Some(bref) = physics.body_ref(bid) else {
+            sb.tethers[ti].rigid_index = 0xffff_ffffu32
+            continue
+        }
+        let .Some(entry) = physics.body_at(bref) else {
+            sb.tethers[ti].rigid_index = 0xffff_ffffu32
+            continue
+        }
+        let ridx = body_ids.len()
+        sb.tethers[ti].rigid_index = ridx.to_u32()
+        body_ids.push(bid.clone())
+
+        let is_dyn = entry.body.view().kind == .Dynamic && entry.pose.enabled && entry.body.view().mass > 0.0f32
+        let m_f64 = if is_dyn { entry.body.view().mass.to_f64() } else { 0.0 }
+        let inv_m = if is_dyn { 1.0 / m_f64 } else { 0.0 }
+        let q = quat_d(entry.pose.rotation)
+        let com_world = vec3_d(entry.pose.translation).add(q.mul_vec3(vec3_d(entry.body.view().center_of_mass)))
+        let v0 = vec3_d(entry.pose.velocity)
+        let w0 = vec3_d(entry.pose.angular_velocity)
+        let inv_i = if is_dyn && !entry.body.view().lock_rotation {
+            inv_inertia_world(q, entry.moments, entry.principal)
+        } else {
+            pe_math.DMat3.zero()
+        }
+        let pq = match entry.principal {
+            .Some(oq) => q.mul_quat(quat_d(oq))
+            .None => q
+        }
+        let rmat = pe_math.DMat3.from_quat(pq)
+        let i_world = if is_dyn && !entry.body.view().lock_rotation {
+            rmat.mul_mat3(pe_math.DMat3.from_diagonal(entry.moments)).mul_mat3(rmat.transpose())
+        } else {
+            pe_math.DMat3.zero()
+        }
+
+        rigids.push(SoftRigidBody {
+            pos: com_world, prev_pos: com_world
+            quat: q, prev_quat: q
+            vel: v0, omega: w0
+            inv_mass: inv_m
+            moments: if is_dyn && !entry.body.view().lock_rotation { entry.moments } else { pe_math.DVec3.zero() }
+            inv_inertia_world: inv_i
+            gravity_scale: 0.0 // Physics world already applies gravity to its bodies
+        })
+        init_vels.push(v0)
+        init_omegas.push(w0)
+        masses.push(m_f64)
+        world_inertias.push(i_world)
+    }
+
+    let nr = rigids.len()
+    sb.step_coupled_world(mut rigids.slice_mut(0u64, nr), dt, cfg, colliders, terrain_opt)
+
+    // Deliver exact reaction linear & angular impulses back into `world.Physics`
+    for ri in 0u64..nr {
+        if rigids[ri].inv_mass <= 0.0 { continue }
+        let dv = rigids[ri].vel.sub(init_vels[ri])
+        let dw = rigids[ri].omega.sub(init_omegas[ri])
+        let lin_imp = dv.scale(masses[ri])
+        if lin_imp.length_squared() > 1.0e-20 {
+            physics.apply(body_ids[ri], .Impulse { v: arr_f32(lin_imp) })?
+        }
+        if !dmat3_is_zero(world_inertias[ri]) {
+            let ang_imp = world_inertias[ri].mul_vec3(dw)
+            if ang_imp.length_squared() > 1.0e-20 {
+                physics.apply(body_ids[ri], .AngularImpulse { w: arr_f32(ang_imp) })?
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Live `world.Physics` SoftBody Integration & Stepping
+// ============================================================================
+
+/// Number of active softbodies in `w` (`0` when `w.softbodies` is `.None`).
+pub fn Physics.softbody_count(w: Physics) -> u64 {
+    match w.softbodies {
+        .Some(sbw) => sbw.view().entries.len()
+        .None => 0u64
+    }
+}
+
+/// Canonical sorted list of live softbody entity IDs.
+pub fn Physics.softbody_ids(w: Physics) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Some(sbw) = w.softbodies else { return out }
+    let world = sbw.view()
+    for i in 0u64..world.entries.len() {
+        let entry = world.entries[i].view()
+        out.push(entry.id.clone())
+    }
+    out
+}
+
+/// Zero-copy borrowed view of softbody `id`, or `.None` if absent.
+pub fn Physics.softbody_view(w: Physics, id: str) -> Option<view SoftBody> {
+    let .Some(sbw) = w.softbodies else { return .None }
+    let world: view SoftBodyWorld = sbw.view()
+    let (found, idx) = world.find(id)
+    if !found { return .None }
+    let entry: view SoftBodyEntry = world.entries[idx].view()
+    .Some(entry.body.view())
+}
+
+/// Returns current world-space vertex positions (`[f32; 3]`) of softbody `id` for renderers/games.
+pub fn Physics.softbody_vertices(w: Physics, id: str) -> Option<Vec<[f32; 3]>> {
+    let .Some(body) = w.softbody_view(id) else { return .None }
+    let nv = body.pos.len()
+    let out = Vec.with_capacity<[f32; 3]>(nv)
+    for i in 0u64..nv {
+        out.push(arr_f32(body.pos[i]))
+    }
+    .Some(move out)
+}
+
+/// Returns tetrahedral topology (`[u32; 4]` vertex indices) of softbody `id`.
+pub fn Physics.softbody_tets(w: Physics, id: str) -> Option<Vec<[u32; 4]>> {
+    let .Some(body) = w.softbody_view(id) else { return .None }
+    .Some(body.tets_orig.clone())
+}
+
+/// Returns the live mass-weighted centroid (`[f32; 3]`) of softbody `id`.
+pub fn Physics.softbody_centroid(w: Physics, id: str) -> Option<[f32; 3]> {
+    let .Some(body) = w.softbody_view(id) else { return .None }
+    .Some(arr_f32(body.centroid()))
+}
+
+/// Returns the live volume conservation ratio (`total_volume / rest_volume`) of softbody `id`.
+pub fn Physics.softbody_volume_ratio(w: Physics, id: str) -> Option<f64> {
+    let .Some(body) = w.softbody_view(id) else { return .None }
+    .Some(body.volume_ratio())
+}
+
+/// Returns the count of currently degenerate or inverted tetrahedra on softbody `id`.
+pub fn Physics.softbody_inverted_tets(w: Physics, id: str) -> Option<u64> {
+    let .Some(body) = w.softbody_view(id) else { return .None }
+    .Some(body.inverted_tet_count())
+}
+
+/// Inserts a live `SoftBodyEntry` into `w.softbodies` (allocating the CoW container lazily).
+pub fn Physics.insert_softbody_entry(mut w: Physics, move entry: SoftBodyEntry) -> Result<(), str> {
+    if w.softbodies is .None {
+        let fresh = SoftBodyWorld.empty()
+        fresh.insert(move entry)?
+        w.softbodies = .Some(std.Cow.new(move fresh))
+        return .Ok(())
+    }
+    let .Some(sbw) = w.softbodies.take() else { return .Ok(()) }
+    let own = sbw.edit()
+    let res = own[0u64].insert(move entry)
+    w.softbodies = .Some(move sbw)
+    res
+}
+
+/// Convenience helper to insert a `SoftBody` under `id` with configurable substeps/iterations.
+pub fn Physics.insert_softbody(
+    mut w: Physics,
+    id: str,
+    move body: SoftBody,
+    substeps: u32 = 8u32,
+    iterations: u32 = 2u32,
+) -> Result<(), str> {
+    w.insert_softbody_entry(SoftBodyEntry {
+        id: id.clone()
+        body: std.Cow.new(move body)
+        substeps: if substeps < 1u32 { 1u32 } else { substeps }
+        iterations: if iterations < 1u32 { 1u32 } else { iterations }
+        restitution: 0.0
+        sleep_speed: 0.0
+    })
+}
+
+/// Removes softbody `id`, resetting `w.softbodies` back to `.None` when the last softbody leaves.
+pub fn Physics.remove_softbody(mut w: Physics, id: str) -> bool {
+    let .Some(sbw) = w.softbodies.take() else { return false }
+    if !sbw.view().find(id).0 {
+        w.softbodies = .Some(move sbw)
+        return false
+    }
+    let own = sbw.edit()
+    let removed = own[0u64].remove(id)
+    if !own[0u64].is_empty() {
+        w.softbodies = .Some(move sbw)
+    }
+    removed
+}
+
+/// Applies a uniform linear impulse (N*s) to softbody `id` via copy-on-write edit of ONLY that entry.
+pub fn Physics.apply_softbody_impulse(mut w: Physics, id: str, impulse: [f32; 3]) -> Result<(), str> {
+    if !bounded3(impulse, MAX_FORCE) { return .Err("Invalid softbody impulse") }
+    let .Some(sbw) = w.softbodies.take() else { return .Err("Unknown softbody ${id}") }
+    let (found, idx) = sbw.view().find(id)
+    if !found {
+        w.softbodies = .Some(move sbw)
+        return .Err("Unknown softbody ${id}")
+    }
+    let own_world = sbw.edit()
+    let own_entry = own_world[0u64].entries[idx].edit()
+    let own_body = own_entry[0u64].body.edit()
+    own_body[0u64].apply_impulse(vec3_d(impulse))
+    w.softbodies = .Some(move sbw)
+    .Ok(())
+}
+
+/// Applies a linear impulse (N*s) to a single vertex of softbody `id`.
+pub fn Physics.apply_softbody_vertex_impulse(mut w: Physics, id: str, vertex: u32, impulse: [f32; 3]) -> Result<(), str> {
+    if !bounded3(impulse, MAX_FORCE) { return .Err("Invalid softbody impulse") }
+    let .Some(sbw) = w.softbodies.take() else { return .Err("Unknown softbody ${id}") }
+    let (found, idx) = sbw.view().find(id)
+    if !found {
+        w.softbodies = .Some(move sbw)
+        return .Err("Unknown softbody ${id}")
+    }
+    let own_world = sbw.edit()
+    let own_entry = own_world[0u64].entries[idx].edit()
+    let own_body = own_entry[0u64].body.edit()
+    own_body[0u64].apply_vertex_impulse(vertex, vec3_d(impulse))
+    w.softbodies = .Some(move sbw)
+    .Ok(())
+}
+
+/// Checks whether `body_id` is a tether target on `body`.
+priv fn softbody_tethers_body(body: SoftBody, body_id: str) -> bool {
+    for ti in 0u64..body.tethers.len() {
+        if body.tethers[ti].body_id == body_id { return true }
+    }
+    false
+}
+
+/// Checks whether quaternion `q` is identity (or 180-deg sign flip) so static box is axis-aligned.
+@inline @deterministic
+priv fn quat_is_axis_aligned(q: [f32; 4]) -> bool {
+    std.f32.abs(q[0u64]) < 1.0e-5f32
+        && std.f32.abs(q[1u64]) < 1.0e-5f32
+        && std.f32.abs(q[2u64]) < 1.0e-5f32
+}
+
+/// Steps all live softbodies deterministically with terrain/static collisions and two-way
+/// rigid-body tether coupling against `w` (called from `Physics.step` ONLY when `w.softbodies`
+/// is `.Some(_)`).
+@deterministic
+fn Physics.step_softbodies(mut w: Physics, terrain: Terrain) -> Result<(), str> {
+    let .Some(sbw) = w.softbodies.take() else { return .Ok(()) }
+    if sbw.view().entries.is_empty() {
+        w.softbodies = .Some(move sbw)
+        return .Ok(())
+    }
+
+    let dt = w.step_rate.to_f64() / HZ.to_f64()
+    let grav = vec3_d(w.config.effective_gravity())
+    let flat_plane = terrain.is_flat_plane()
+    let terrain_opt: Option<Terrain> = if !flat_plane && terrain.form != .Void {
+        .Some(terrain.clone())
+    } else {
+        .None
+    }
+
+    let own_world = sbw.edit()
+    let n = own_world[0u64].entries.len()
+    let err_out: Option<str> = .None
+
+    for i in 0u64..n {
+        // Collect analytic static colliders (terrain plane + non-tethered static spheres & axis-aligned boxes)
+        let colliders = Vec.new<SoftCollider>()
+        if flat_plane {
+            colliders.push(SoftCollider.Plane {
+                normal: pe_math.DVec3.unit_y()
+                offset: terrain.elevation.to_f64()
+            })
+        }
+        let cur_body_view: view SoftBody = own_world[0u64].entries[i].view().body.view()
+        for bi in 0u64..w.entries.len() {
+            let be = w.entries[bi].view()
+            let rb = be.body.view()
+            if !(rb.kind is .Static) || rb.sensor || !be.pose.enabled { continue }
+            if softbody_tethers_body(cur_body_view, be.id) { continue }
+            match rb.shape {
+                .Sphere { radius } => {
+                    colliders.push(SoftCollider.Sphere {
+                        center: vec3_d(be.pose.translation)
+                        radius: radius.to_f64()
+                    })
+                }
+                .Box { half_extents } => {
+                    if quat_is_axis_aligned(be.pose.rotation) {
+                        let c = vec3_d(be.pose.translation)
+                        let h = vec3_d(half_extents)
+                        colliders.push(SoftCollider.Aabb { min: c.sub(h), max: c.add(h) })
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let own_entry = own_world[0u64].entries[i].edit()
+        let cfg = SoftStepConfig {
+            gravity: grav
+            substeps: own_entry[0u64].substeps
+            iterations: own_entry[0u64].iterations
+            restitution: own_entry[0u64].restitution
+            sleep_speed: own_entry[0u64].sleep_speed
+        }
+        let own_body = own_entry[0u64].body.edit()
+        if own_body[0u64].step_with_physics_world(mut w, dt, cfg, colliders.view_of(), terrain_opt) is .Err(why) {
+            err_out = .Some(move why)
+            break
+        }
+    }
+
+    w.softbodies = .Some(move sbw)
+    match move err_out {
+        .Some(why) => .Err(move why)
+        .None => .Ok(())
+    }
+}

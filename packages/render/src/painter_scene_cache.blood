@@ -1,0 +1,376 @@
+/// The scene that rays see, gathered from actors and scenery.
+namespace pe_render
+
+// #if pe-mesh-patches
+/// The optional unified scene uses one box for a skinned piece. Use its
+/// posed surface bounds here too. Never introduce a box for a retired marker.
+@derive(Copy)
+priv struct PatchProxy {
+    bounds: PieceBounds
+    color: pe_math.Vec3
+    roughness: f32
+    glow: pe_math.Vec3
+    casts: bool
+    gi: bool
+}
+
+priv fn SceneModels.patch_proxy(sm: view SceneModels, host: view PatchHost, i: u64) -> Option<PatchProxy> {
+    if host.sections[i].draws.is_empty() { return .None }
+    let live: view LivingModels = sm.living[0u64]
+    let actor: view SceneActor = sm.lists.groups[host.group].actors[host.actor]
+    let part: view ActorPart = actor.parts[0u64]
+    if !part.gi && !part.casts { return .None }
+    let stand = actor.stand(live.states.rows)
+    if stand.absent || !part.stands(stand.state) { return .None }
+    let sections = if stand.driven { stand.state.sections } else { part.sections }
+    if i < 32u64 && sections & (1u32 << i.to_u32()) == 0u32 { return .None }
+    let row: view PosedPiece = live.posed.pieces[host.first + i]
+    if row.joints == 0u32 { return .None }
+    let paint: view PiecePaint = part.paints[part.wears(i, host.sections.len())]
+    if paint.fades(stand.state.opacity) <= 0.0f32 || paint.cutoff > 1.0f32 { return .None }
+    let b = row.bounds
+    if paint.displaces > 0.0f32 { b = b.grown(paint.displaces) }
+    if paint.swells > 0.0f32 { b = b.grown(paint.swells) }
+    if row.drift is .Some(d) { b = d.around(b) }
+    let color = paint.tinted(stand.state.tint)
+    .Some(PatchProxy {
+        bounds: b, color, roughness: pe_math.f32_clamp(paint.roughness, 0.04f32, 1.0f32)
+        glow: paint.shines(color, stand.state), casts: part.casts, gi: part.gi
+    })
+}
+
+@budget(max_heap_allocs: 0)
+fn SceneModels.patch_proxy_digest(sm: view SceneModels, initial: u64) -> u64 {
+    let h = initial
+    for host in sm.living[0u64].patch_hosts {
+        h = w12_hash_u64(h, host.actor_index())
+        for i in 0u64..host.sections.len() {
+            let .Some(p) = sm.patch_proxy(host, i) else { continue }
+            h = w12_hash_u64(h, i)
+            h = w12_hash_u64(h, host.sections[i].epoch)
+            h = w12_hash_u64(h, if p.casts { 1u64 } else { 0u64 })
+            h = w12_hash_u64(h, if p.gi { 1u64 } else { 0u64 })
+            h = w12_hash_f32(h, p.roughness)
+            for v in [p.bounds.lo, p.bounds.hi, p.color, p.glow] {
+                h = w12_hash_f32(w12_hash_f32(w12_hash_f32(h, v.x), v.y), v.z)
+            }
+        }
+    }
+    h
+}
+
+priv fn SceneModels.push_patch_proxies(
+    sm: view SceneModels, mut tris: Vec<GiPtTriangleGpu>, mut mats: Vec<GiPtMaterialGpu>,
+    mut vsm_verts: Vec<[f32; 3]>
+) -> u64 {
+    // Preserve registration order for the BVH. Find the start of the
+    // actor-order chain in this same walk, even if every piece is hidden.
+    let hosts: view Vec<PatchHost> = sm.living[0u64].patch_hosts
+    let head = 0u64
+    for j in 0u64..hosts.len() {
+        let host: view PatchHost = hosts[j]
+        if host.actor_index() < hosts[head].actor_index() { head = j }
+        for i in 0u64..host.sections.len() {
+            let .Some(p) = sm.patch_proxy(host, i) else { continue }
+            if !p.gi {
+                // The same winding is required in both consumers. Keep only
+                // caster vertices for a surface excluded from indirect light.
+                let mark = tris.len()
+                w12_push_oriented_box(mut tris, mut vsm_verts, p.bounds.lo, p.bounds.hi,
+                    pe_math.Mat4.identity(), 0u32, true)
+                tris.truncate(mark)
+                continue
+            }
+            let id = mats.len().to_u32()
+            mats.push(GiPtMaterialGpu.new(p.color, p.roughness, p.glow, 0.0f32))
+            w12_push_oriented_box(mut tris, mut vsm_verts, p.bounds.lo, p.bounds.hi,
+                pe_math.Mat4.identity(), id, p.casts)
+        }
+    }
+    head
+}
+// #endif pe-mesh-patches
+
+/// One contiguous run of ordinary actors. Both paths use the same extraction
+/// and neither needs a host lookup in the actor, part or piece loop.
+priv fn SceneModels.push_actor_span(
+    sm: view SceneModels, actors: [SceneActor], start: u64, end: u64, extracted_traced_visuals: bool,
+    mut tris: Vec<GiPtTriangleGpu>, mut mats: Vec<GiPtMaterialGpu>, mut vsm_verts: Vec<[f32; 3]>,
+) {
+    let dmodels: view Vec<DrawModel> = sm.lists.models
+    for ai in start..end {
+        let a: view SceneActor = actors[ai]
+        if !a.visible { continue }
+        let parent = a.last_parent
+        for pi in 0u64..a.parts.len() {
+            let part: view ActorPart = a.parts[pi]
+            if !part.shown { continue }
+            let midx = part.model.to_u64()
+            if midx >= dmodels.len() { continue }
+            let dm: view DrawModel = dmodels[midx]
+            let is_skinned_model = dm.rigged && !dm.fixed_nodes
+            // When `t.light.traced.mesh` already supplied static/rigid glTF triangles,
+            // still extract skinned characters (which `TracedScene` excludes!).
+            if extracted_traced_visuals && !is_skinned_model { continue }
+            let xf = parent.mul_mat4(part.local)
+            for k in 0u64..dm.pieces.len() {
+                let piece: view ModelPiece = dm.pieces[k]
+                if extracted_traced_visuals && !piece.skinned { continue }
+                let lo = piece.rest.lo
+                let hi = piece.rest.hi
+                if lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z { continue }
+                let alb = pe_math.vec3(0.65f32, 0.65f32, 0.65f32)
+                let rough = 0.55f32
+                let glow = pe_math.Vec3.zero()
+                if k < part.paints.len() {
+                    let pt: view PiecePaint = part.paints[k]
+                    alb = pe_math.vec3(pt.tint.x * pt.color.x, pt.tint.y * pt.color.y, pt.tint.z * pt.color.z)
+                    rough = pe_math.f32_clamp(pt.roughness, 0.04f32, 1.0f32)
+                    if pt.power > 0.01f32 { glow = pt.glow.scale(pt.power) }
+                }
+                let mat_id = mats.len().to_u32()
+                mats.push(GiPtMaterialGpu.new(alb, rough, glow, 0.0f32))
+                w12_push_oriented_box(mut tris, mut vsm_verts, lo, hi, xf, mat_id, part.casts)
+            }
+        }
+    }
+}
+
+priv fn SceneModels.push_actor_proxies(
+    sm: view SceneModels, extracted_traced_visuals: bool,
+    mut tris: Vec<GiPtTriangleGpu>, mut mats: Vec<GiPtMaterialGpu>, mut vsm_verts: Vec<[f32; 3]>,
+) {
+    // #if pe-mesh-patches
+    if !sm.living.is_empty() && !sm.living[0u64].patch_hosts.is_empty() {
+        let hosts: view Vec<PatchHost> = sm.living[0u64].patch_hosts
+        let cursor = sm.push_patch_proxies(mut tris, mut mats, mut vsm_verts)
+        for gi in 0u64..sm.lists.groups.len() {
+            let actors: [SceneActor] = sm.lists.groups[gi].actors
+            let start = 0u64
+            while cursor < hosts.len() && hosts[cursor].group == gi {
+                let at = hosts[cursor].actor
+                if start < at {
+                    sm.push_actor_span(actors, start, at, extracted_traced_visuals,
+                        mut tris, mut mats, mut vsm_verts)
+                }
+                start = at + 1u64
+                cursor = hosts[cursor].next_host
+            }
+            if start < actors.len() {
+                sm.push_actor_span(actors, start, actors.len(), extracted_traced_visuals,
+                    mut tris, mut mats, mut vsm_verts)
+            }
+        }
+        return
+    }
+    // #endif pe-mesh-patches
+    for gi in 0u64..sm.lists.groups.len() {
+        let actors: [SceneActor] = sm.lists.groups[gi].actors
+        sm.push_actor_span(actors, 0u64, actors.len(), extracted_traced_visuals,
+            mut tris, mut mats, mut vsm_verts)
+    }
+}
+
+priv fn SceneModels.push_fallback_boxes(
+    sm: view SceneModels, start: u64, end: u64, box_mat: u32, mut tris: Vec<GiPtTriangleGpu>,
+    mut vsm_verts: Vec<[f32; 3]>
+) {
+    for bi in start..end {
+        let pb = sm.lists.boxes[bi]
+        w12_push_oriented_box(mut tris, mut vsm_verts, pb.lo, pb.hi, pe_math.Mat4.identity(), box_mat, true)
+    }
+}
+
+/// Unified Real-Scene Triangle BVH + Shadow-Caster Vertices Cache: extracts real world-space triangles,
+/// PBR materials (including emissive radiance), and caster triangles from `p.scenery` + `p.models`
+/// + `t.light.traced.mesh` (`ScenePages` + `LiveModels` glTF meshes) + `t.scene[0]` (`InstanceLists` +
+/// `LivingModels` live moving & skinned actors, plus box proxies only when mesh-free) into one cached
+/// `GiPtBvh` shared by external `pe_plugin.ShadowProvider`s, `pe_plugin.LightingExtension`s, and offline path tracing.
+fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
+    let digest = w12_scene_geometry_digest(t, p)
+    if t.extras.w10.scene_bvh is .Some(_) && t.extras.w10.scene_bvh_digest == digest {
+        return
+    }
+    let tris = Vec.new<GiPtTriangleGpu>()
+    let mats = Vec.new<GiPtMaterialGpu>()
+    let vsm_verts = Vec.new<[f32; 3]>()
+
+    // 1. Real scenery triangles (`p.scenery.mesh`)
+    let s_verts: view Vec<art.Vertex> = p.scenery.mesh.verts
+    let s_idx: view Vec<u32> = p.scenery.mesh.indices
+    let has_scenery_tris = !s_verts.is_empty() && s_idx.len() >= 3u64
+    if has_scenery_tris {
+        let s_mat = mats.len().to_u32()
+        let v0c = s_verts[0u64].color
+        let s_alb = pe_math.vec3(
+            pe_math.f32_max(v0c[0u64].to_f32() / 255.0f32, 0.08f32),
+            pe_math.f32_max(v0c[1u64].to_f32() / 255.0f32, 0.08f32),
+            pe_math.f32_max(v0c[2u64].to_f32() / 255.0f32, 0.08f32),
+        )
+        mats.push(GiPtMaterialGpu.new(s_alb, 0.72f32, pe_math.Vec3.zero(), 0.0f32))
+        let xf = p.scenery.mesh.xf
+        let tri_n = s_idx.len() / 3u64
+        for ti in 0u64..tri_n {
+            let i0 = s_idx[ti * 3u64].to_u64()
+            let i1 = s_idx[ti * 3u64 + 1u64].to_u64()
+            let i2 = s_idx[ti * 3u64 + 2u64].to_u64()
+            if i0 >= s_verts.len() || i1 >= s_verts.len() || i2 >= s_verts.len() { continue }
+            let p0 = xf.transform_point3(pe_math.Vec3.from_array(s_verts[i0].pos))
+            let p1 = xf.transform_point3(pe_math.Vec3.from_array(s_verts[i1].pos))
+            let p2 = xf.transform_point3(pe_math.Vec3.from_array(s_verts[i2].pos))
+            tris.push(GiPtTriangleGpu.new(p0, p1, p2, s_mat, true))
+            vsm_verts.push([p0.x, p0.y, p0.z])
+            vsm_verts.push([p1.x, p1.y, p1.z])
+            vsm_verts.push([p2.x, p2.y, p2.z])
+        }
+    }
+
+    // 2. Real placed model triangles (`p.models.meshes` + `p.models.placed`)
+    let meshes: view Vec<art.PrimitiveMesh> = p.models.meshes
+    let placed: view Vec<Placed> = p.models.placed
+    for pi in 0u64..placed.len() {
+        let one = placed[pi]
+        let midx = one.mesh.to_u64()
+        if midx >= meshes.len() { continue }
+        let mesh: view art.PrimitiveMesh = meshes[midx]
+        let mverts: view Vec<art.ModelVertex> = mesh.vertices
+        let midxs: view Vec<u32> = mesh.indices
+        let part = one.part ?? [0u32, midxs.len().to_u32()]
+        let start = part[0u64].to_u64()
+        let count = part[1u64].to_u64()
+        if count < 3u64 || start + count > midxs.len() { continue }
+        let mat_id = mats.len().to_u32()
+        mats.push(GiPtMaterialGpu.new(one.look.color, one.look.roughness, one.look.glow, one.look.metallic))
+        let tri_n = count / 3u64
+        for ti in 0u64..tri_n {
+            let base = start + ti * 3u64
+            let i0 = midxs[base].to_u64()
+            let i1 = midxs[base + 1u64].to_u64()
+            let i2 = midxs[base + 2u64].to_u64()
+            if i0 >= mverts.len() || i1 >= mverts.len() || i2 >= mverts.len() { continue }
+            let w0 = one.place.transform_point3(pe_math.Vec3.from_array(mverts[i0].pos))
+            let w1 = one.place.transform_point3(pe_math.Vec3.from_array(mverts[i1].pos))
+            let w2 = one.place.transform_point3(pe_math.Vec3.from_array(mverts[i2].pos))
+            tris.push(GiPtTriangleGpu.new(w0, w1, w2, mat_id, true))
+            if one.casts {
+                vsm_verts.push([w0.x, w0.y, w0.z])
+                vsm_verts.push([w1.x, w1.y, w1.z])
+                vsm_verts.push([w2.x, w2.y, w2.z])
+            }
+        }
+    }
+
+    // 3. Real authored glTF / `ScenePages` / `LiveModels` triangles from `t.light.traced.mesh`
+    //    (Skipped when `p.models.placed` is already populated and `t.scene[0]` has no `ScenePages`/`LivingModels`,
+    //    e.g. `let_models_move(pic.models)` mirroring `p.models.placed`, to avoid duplicating models.)
+    let has_extra_scene = placed.is_empty()
+        || (!t.scene.is_empty() && (!t.scene[0u64].pages.is_empty() || !t.scene[0u64].living.is_empty()))
+    let extracted_traced_visuals = false
+    let tm: view TraceMesh = t.light.traced.mesh
+    if has_extra_scene && !tm.placed.is_empty() && !tm.model_rows.is_empty() {
+        let start_inst = if has_scenery_tris && tm.visual_offset > 0u64 && tm.visual_offset <= tm.placed.len() {
+            tm.visual_offset
+        } else {
+            0u64
+        }
+        let base_cap = tm.tree_capacity.to_u64()
+        let tri_budget = 131072u64
+        for ii in start_inst..tm.placed.len() {
+            if tris.len() >= tri_budget { break }
+            let inst = tm.placed[ii]
+            if !inst.active { continue }
+            let midx = inst.model.to_u64()
+            if midx >= tm.shapes.len() { continue }
+            let shape = tm.shapes[midx]
+            if shape.first.to_u64() < base_cap || shape.end.to_u64() < shape.first.to_u64() { continue }
+            let at = shape.first.to_u64() - base_cap
+            let stop = std.num.min(shape.end.to_u64() - base_cap, tm.model_rows.len())
+            if at >= stop { continue }
+            let inst_mat_id = mats.len().to_u32()
+            let inst_em = if inst.emission > 0.01f32 { inst.tint.scale(inst.emission) } else { pe_math.Vec3.zero() }
+            mats.push(GiPtMaterialGpu.new(inst.tint, 0.55f32, inst_em, 0.0f32))
+            let cur = at
+            while cur < stop && tris.len() < tri_budget {
+                let count = tm.model_rows[cur].hi[3u64].to_u64()
+                for k in (cur + 1u64)..std.num.min(cur + 1u64 + count, stop) {
+                    if tris.len() >= tri_budget { break }
+                    let r = tm.model_rows[k]
+                    let v0 = pe_math.vec3(r.lo[0u64], r.lo[1u64], r.lo[2u64])
+                    let e1 = pe_math.vec3(r.hi[0u64], r.hi[1u64], r.hi[2u64])
+                    let e2 = pe_math.vec3(r.last[0u64], r.last[1u64], r.last[2u64])
+                    let w0 = inst.world.transform_point3(v0)
+                    let w1 = inst.world.transform_point3(v0.add(e1))
+                    let w2 = inst.world.transform_point3(v0.add(e2))
+                    let tri_em_scalar = std.f32.floor(r.lo[3u64]) / 16.0f32 + inst.emission
+                    let tri_alb = pe_math.vec3(
+                        (r.lo[3u64] - std.f32.floor(r.lo[3u64])) * inst.tint.x,
+                        (r.hi[3u64] - std.f32.floor(r.hi[3u64])) * inst.tint.y,
+                        pe_math.f32_clamp(r.last[3u64], 0.0f32, 1.0f32) * inst.tint.z,
+                    )
+                    let use_mat = inst_mat_id
+                    if tri_em_scalar > 0.01f32 {
+                        let em_rgb = tri_alb.scale(tri_em_scalar)
+                        use_mat = mats.len().to_u32()
+                        mats.push(GiPtMaterialGpu.new(tri_alb, 0.55f32, em_rgb, 0.0f32))
+                    }
+                    tris.push(GiPtTriangleGpu.new(w0, w1, w2, use_mat, true))
+                    vsm_verts.push([w0.x, w0.y, w0.z])
+                    vsm_verts.push([w1.x, w1.y, w1.z])
+                    vsm_verts.push([w2.x, w2.y, w2.z])
+                    extracted_traced_visuals = true
+                }
+                cur += 1u64 + count
+            }
+        }
+    }
+
+    // 4. Extract live `t.scene[0]` (`ScenePages` + `InstanceLists` + `LivingModels`)
+    if has_extra_scene && !t.scene.is_empty() {
+        let sm: view SceneModels = t.scene[0u64]
+        sm.push_actor_proxies(extracted_traced_visuals, mut tris, mut mats, mut vsm_verts)
+        // Also extract live skinned/moving rows when the groups emitted no triangles.
+        if !extracted_traced_visuals && tris.is_empty() && !sm.lists.boxes.is_empty() {
+            let bn = std.num.min(sm.lists.boxes.len(), 1024u64)
+            let box_mat = mats.len().to_u32()
+            mats.push(GiPtMaterialGpu.new(pe_math.vec3(0.62f32, 0.62f32, 0.62f32), 0.55f32, pe_math.Vec3.zero(), 0.0f32))
+            let start = 0u64
+            // #if pe-mesh-patches
+            // Solid draws and boxes share row order. Do not reintroduce a
+            // GI-excluded patch (or duplicate its caster) via this fallback.
+            if !sm.living.is_empty() && !sm.living[0u64].patch_hosts.is_empty() {
+                let pages: view ModelPages = sm.pages[0u64].pages
+                for draw in sm.lists.solid.draws {
+                    let at = draw.from.to_u64()
+                    if at >= bn { break }
+                    let word = draw.first.to_u64()
+                    if word < pages.catalogue_end[1u64] || word >= pages.buffers.fixed[1u64] { continue }
+                    if start < at {
+                        sm.push_fallback_boxes(start, at, box_mat, mut tris, mut vsm_verts)
+                    }
+                    start = std.num.min(draw.to.to_u64(), bn)
+                }
+            }
+            // #endif pe-mesh-patches
+            sm.push_fallback_boxes(start, bn, box_mat, mut tris, mut vsm_verts)
+        }
+    }
+
+    // 5. Fallback box-proxy triangles ONLY when scenery, models, `TracedScene`, and `t.scene[0]` all supplied 0 triangles.
+    if tris.is_empty() && !p.still.is_empty() {
+        for bi in 0u64..p.still.len() {
+            let b = p.still[bi]
+            let lo = pe_math.vec3(b.min[0u64], b.min[1u64], b.min[2u64])
+            let hi = pe_math.vec3(b.max[0u64], b.max[1u64], b.max[2u64])
+            let mat_id = mats.len().to_u32()
+            mats.push(GiPtMaterialGpu.new(pe_math.vec3(b.albedo[0u64], b.albedo[1u64], b.albedo[2u64]), 0.65f32, pe_math.Vec3.zero(), 0.0f32))
+            w12_push_oriented_box(mut tris, mut vsm_verts, lo, hi, pe_math.Mat4.identity(), mat_id, true)
+        }
+    }
+    if mats.is_empty() {
+        mats.push(GiPtMaterialGpu.new(pe_math.vec3(0.6f32, 0.6f32, 0.6f32), 0.7f32, pe_math.Vec3.zero(), 0.0f32))
+    }
+    let bvh = GiPtBvh.build(tris.view_of(), mats.view_of())
+    t.extras.w10.scene_bvh = .Some(move bvh)
+    t.extras.w10.scene_bvh_digest = digest
+    t.extras.w10.vsm_caster_verts = move vsm_verts
+}

@@ -1,0 +1,469 @@
+/// How the resolve shader of the G-buffer decodes the model under a pixel.
+namespace pe_render
+
+/// Decodes the model under a pixel, with its coat, film, sheen and anisotropy.
+priv const VIS_GBUF_DECODE_WGSL: str = r#"struct DfDecodedModel {
+    p: vec3f,
+    V: vec3f,
+    n: vec3f,
+    gn: vec3f,
+    base: vec3f,
+    rough: f32,
+    spec_rough: f32,
+    metal: f32,
+    ao: f32,
+    wetness: f32,
+    emission: vec3f,
+    flags: u32,
+    slab: vec4u,
+    refs_z: u32,
+    layer: DfCoating,
+    uv: vec2f,
+    dx: vec3f,
+    dy: vec3f,
+    ds: vec2f,
+    dt: vec2f,
+    bend_x: vec3f,
+    bend_y: vec3f,
+    geom_var: f32,
+    spec_var: f32,
+    tangent: vec4f,
+    pom_shadow: f32,
+    aniso_axis: vec4f,
+    detail_iris: f32,
+    detail_cornea: f32,
+    primary_slot: u32,
+    vcol_a: f32,
+    veil: f32,
+    dye_w: f32,
+    inst_tag: u32,
+}
+
+fn df_decode_model_pixel(px: u32, py: u32, mslot: u32, enable_eye: bool) -> DfDecodedModel {
+    let w_u = max(cfg.dims.x, 1u);
+    let h_u = max(cfg.dims.y, 1u);
+    let coord = vec2<i32>(i32(px), i32(py));
+    let g0 = textureLoad(vis_gbuf0, coord, 0);
+    let g1 = textureLoad(vis_gbuf1, coord, 0);
+    let z = bitcast<f32>(g0.x);
+    let inst = g0.y & 0x7fffffu;
+    let span = exp2((f32((g0.y >> 23u) & 255u) - 128.0) / 12.0);
+    let uv0 = vec2f(bitcast<f32>(g0.z), bitcast<f32>(g0.w));
+    let gn0 = vis_oct_decode(unpack2x16snorm(g1.x));
+    let vcol = unpack4x8unorm(g1.z);
+    let has_tan = (g0.y & 0x80000000u) != 0u;
+    let tangent = select(vec4f(0.0), unpack4x8snorm(g1.w), has_tan);
+
+    let dim_f = vec2f(f32(w_u), f32(h_u));
+    let scr_uv = (vec2f(f32(px), f32(py)) + vec2f(0.5)) / dim_f;
+    let axial = camera_axial(z);
+    let pos_w = 1.0 / max(axial, 1e-5);
+    let ray = camera_ray(scr_uv);
+    let dir = ray * axial;
+    let p = f.eye.xyz + dir;
+    let dist = length(dir);
+    let V = -dir / max(0.001, dist);
+
+    // Same-instance 2x2 hardware-quad partner queries (`px ^ 1`, `py ^ 1`) for exact
+    // `dpdx`/`dpdy`-matching geometric normal derivatives `(bend_x, bend_y)` and fallback
+    // `(ds, dt)` UV gradients — strictly guarded against sharp cube edges (`dot(gn_n, gn0) > 0.7`)
+    // and UV chart seams (`|uv_n - uv0| <= 2.5 * span`) so discontinuities never spike `spec_var`!
+    let max_duv2 = sq(span * 2.5 + 1e-4);
+    var has_gn_x = false;
+    var has_uv_x = false;
+    let qx = min(px ^ 1u, w_u - 1u);
+    var sx = select(1.0, -1.0, (px & 1u) != 0u);
+    var uv_xn = uv0;
+    var gn_xn = gn0;
+    if (qx != px) {
+        let g0q = textureLoad(vis_gbuf0, vec2<i32>(i32(qx), i32(py)), 0);
+        if ((g0q.x != 0u) && ((g0q.y & 0x7fffffu) == inst)) {
+            let gn_q = vis_oct_decode(unpack2x16snorm(textureLoad(vis_gbuf1, vec2<i32>(i32(qx), i32(py)), 0).x));
+            if (dot(gn_q, gn0) > 0.7) {
+                has_gn_x = true;
+                gn_xn = gn_q;
+                let uv_q = vec2f(bitcast<f32>(g0q.z), bitcast<f32>(g0q.w));
+                let du_q = uv_q - uv0;
+                if (dot(du_q, du_q) <= max_duv2) {
+                    has_uv_x = true;
+                    uv_xn = uv_q;
+                }
+            }
+        }
+    }
+    if (!has_gn_x) {
+        let ox = select(px + 1u, px - 1u, qx > px);
+        if ((ox < w_u) && (ox != px)) {
+            let g0o = textureLoad(vis_gbuf0, vec2<i32>(i32(ox), i32(py)), 0);
+            if ((g0o.x != 0u) && ((g0o.y & 0x7fffffu) == inst)) {
+                let gn_o = vis_oct_decode(unpack2x16snorm(textureLoad(vis_gbuf1, vec2<i32>(i32(ox), i32(py)), 0).x));
+                if (dot(gn_o, gn0) > 0.7) {
+                    has_gn_x = true;
+                    sx = -sx;
+                    gn_xn = gn_o;
+                    let uv_o = vec2f(bitcast<f32>(g0o.z), bitcast<f32>(g0o.w));
+                    let du_o = uv_o - uv0;
+                    if (dot(du_o, du_o) <= max_duv2) {
+                        has_uv_x = true;
+                        uv_xn = uv_o;
+                    }
+                }
+            }
+        }
+    }
+    var has_gn_y = false;
+    var has_uv_y = false;
+    let qy = min(py ^ 1u, h_u - 1u);
+    var sy = select(1.0, -1.0, (py & 1u) != 0u);
+    var uv_yn = uv0;
+    var gn_yn = gn0;
+    if (qy != py) {
+        let g0q = textureLoad(vis_gbuf0, vec2<i32>(i32(px), i32(qy)), 0);
+        if ((g0q.x != 0u) && ((g0q.y & 0x7fffffu) == inst)) {
+            let gn_q = vis_oct_decode(unpack2x16snorm(textureLoad(vis_gbuf1, vec2<i32>(i32(px), i32(qy)), 0).x));
+            if (dot(gn_q, gn0) > 0.7) {
+                has_gn_y = true;
+                gn_yn = gn_q;
+                let uv_q = vec2f(bitcast<f32>(g0q.z), bitcast<f32>(g0q.w));
+                let dv_q = uv_q - uv0;
+                if (dot(dv_q, dv_q) <= max_duv2) {
+                    has_uv_y = true;
+                    uv_yn = uv_q;
+                }
+            }
+        }
+    }
+    if (!has_gn_y) {
+        let oy = select(py + 1u, py - 1u, qy > py);
+        if ((oy < h_u) && (oy != py)) {
+            let g0o = textureLoad(vis_gbuf0, vec2<i32>(i32(px), i32(oy)), 0);
+            if ((g0o.x != 0u) && ((g0o.y & 0x7fffffu) == inst)) {
+                let gn_o = vis_oct_decode(unpack2x16snorm(textureLoad(vis_gbuf1, vec2<i32>(i32(px), i32(oy)), 0).x));
+                if (dot(gn_o, gn0) > 0.7) {
+                    has_gn_y = true;
+                    sy = -sy;
+                    gn_yn = gn_o;
+                    let uv_o = vec2f(bitcast<f32>(g0o.z), bitcast<f32>(g0o.w));
+                    let dv_o = uv_o - uv0;
+                    if (dot(dv_o, dv_o) <= max_duv2) {
+                        has_uv_y = true;
+                        uv_yn = uv_o;
+                    }
+                }
+            }
+        }
+    }
+
+    var ds = select(vec2f(span, 0.0), (uv_xn - uv0) * sx, has_uv_x);
+    var dt = select(vec2f(0.0, span), (uv_yn - uv0) * sy, has_uv_y);
+    if (!has_tan && (g1.w != 0u)) {
+        // Exact hardware `dpdx(v.uv)` / `dpdy(v.uv)` packed by `deferred_vis_models_fs`!
+        let grad4 = unpack4x8snorm(g1.w);
+        ds = grad4.xy * span;
+        dt = grad4.zw * span;
+    }
+    let bend_x = select(vec3f(0.0), (gn_xn - gn0) * sx, has_gn_x);
+    let bend_y = select(vec3f(0.0), (gn_yn - gn0) * sy, has_gn_y);
+    let geom_var = 0.25 * (dot(bend_x, bend_x) + dot(bend_y, bend_y));
+
+    let inv_res = vec2f(1.0) / dim_f;
+    let rx = camera_ray(scr_uv + vec2f(inv_res.x, 0.0));
+    let ry = camera_ray(scr_uv + vec2f(0.0, inv_res.y));
+    let dc = dot(ray, gn0);
+    let drx = dot(rx, gn0);
+    let dry = dot(ry, gn0);
+    let dx = select((rx - ray) * axial, rx * (axial * dc / drx) - ray * axial, (abs(drx) > 1e-4) && (abs(dc) > 1e-4));
+    let dy = select((ry - ray) * axial, ry * (axial * dc / dry) - ray * axial, (abs(dry) > 1e-4) && (abs(dc) > 1e-4));
+
+    let instance = df_model_instances[min(inst, arrayLength(&df_model_instances) - 1u)];
+    let slab = df_slab_for_res(instance.refs.w);
+    let vertex_blend_r = ((slab.z & DF_SLAB_FLAG) != 0u) && ((slab.z & 7u) == 4u);
+    let v_rgb = select(rgb(vcol.rgb), vec3f(1.0), vertex_blend_r);
+    var base = instance.tint.rgb * v_rgb;
+
+    let mat_flags = instance.refs.y >> 20u;
+    let rough_ov = (mat_flags & 256u) != 0u;
+    let metal_ov = (mat_flags & 512u) != 0u;
+    let wet_direct = (mat_flags & 1024u) != 0u;
+    let blend_weight_mode = (mat_flags & 2048u) != 0u;
+    let blend_byte = mat_flags & 255u;
+    let rough_base = 1.0 - f32(u32(round((1.0 - sat(instance.response.x)) * 255.0))) / 255.0;
+    let live_glow_bit = instance.response.y > 1.5;
+    let metal_base = sat(instance.response.y - select(0.0, 2.0, live_glow_bit));
+    var rough = rough_base;
+    var metal = metal_base;
+    let wetness_scale = 1.0 - f32(instance.refs.x >> 24u) / 255.0;
+    var wetness = select(f.storm.z * wetness_scale, wetness_scale, wet_direct);
+    let layer = df_coating(instance.refs.z);
+    var gn = gn0;
+    var n = gn0;
+    var ao = 1.0;
+    var veil = 1.0;
+    var canopy = layer.family == 6u;
+    var organic = canopy;
+
+    let primary_slot = (instance.refs.z & 255u) | (((instance.custom_mat.z >> 16u) & 15u) << 8u);
+    let glow_slot = (instance.refs.w & 255u) | (((instance.custom_mat.z >> 20u) & 15u) << 8u);
+    let inst_tag = instance.refs.x & 0x00ffffffu;
+    let allow_light = inst_tag != 1001u;
+
+    // Optional hardware bindless texture modulation from compiled Substrate slab 0
+    let bl_slot = materials[mslot].slabs[0u].info.z;
+    if (bl_slot != 0xffffffffu) {
+        base *= df_sample_bindless(bl_slot, uv0);
+    }
+
+    // Surface detail: POM + self-shadowing, occlusion map, anisotropy map, dual-layer blend, Eye cornea!
+    let detail = df_surface_detail(
+        primary_slot, layer, uv0, gn, V, dx, dy, ds, dt, bend_x, bend_y,
+        pos_w, blend_byte, blend_weight_mode, p, vcol.r, slab.z, tangent, enable_eye,
+    );
+    ao *= detail.occlusion;
+    let uv = detail.uv;
+    var nrm_var = 0.0;
+
+    if ((primary_slot < DF_MATERIAL_COUNT) && (df_surfaces.layer[primary_slot].x > 0.0)) {
+        let config = df_surfaces.layer[primary_slot];
+        let lod = max(config.y, log2(max(0.001, span * config.w)) - 0.36);
+        let tex = textureSampleLevel(df_materials_rgb, df_tile_sampler, uv, i32(primary_slot), lod);
+        let nrm = textureSampleLevel(df_materials_orm, df_tile_sampler, uv, i32(primary_slot), lod);
+        veil = tex.a;
+        base *= rgb(tex.rgb);
+        rough = select(rough * nrm.z, rough_base, rough_ov);
+        metal = select(metal * nrm.w, metal_base, metal_ov);
+        var bump = max(vec2f(-1.0), (nrm.xy * 255.0 - 128.0) / 127.0);
+        if (detail.blend > 0.0) {
+            let over = df_baked_res(detail.layer, uv, span);
+            base = mix(base, over.base, detail.blend);
+            bump = mix(bump, over.detail, detail.blend);
+            rough = mix(rough, over.roughness, detail.blend);
+            metal = mix(metal, over.metal, detail.blend);
+        }
+        // Normal-map screen-space variance matching hardware 2x2 quad `dpdx(n)` / `dpdy(n)`
+        if (dot(bump, bump) > 1e-4) {
+            let uv_qx = select(uv + ds * sx, uv + (uv_xn - uv0), has_uv_x);
+            let uv_qy = select(uv + dt * sy, uv + (uv_yn - uv0), has_uv_y);
+            let nx_t = max(vec2f(-1.0), (textureSampleLevel(df_materials_orm, df_tile_sampler, uv_qx, i32(primary_slot), lod).xy * 255.0 - 128.0) / 127.0) - bump;
+            let ny_t = max(vec2f(-1.0), (textureSampleLevel(df_materials_orm, df_tile_sampler, uv_qy, i32(primary_slot), lod).xy * 255.0 - 128.0) / 127.0) - bump;
+            nrm_var = 0.25 * (dot(nx_t, nx_t) + dot(ny_t, ny_t));
+        }
+        n = df_cotangent_model(gn, bump, dx, dy, ds, dt, tangent);
+        if ((u32(config.z) & 2u) != 0u) {
+            organic = true;
+            canopy = true;
+            n = normalize(mix(gn, n, 0.58) + vec3f(0.0, 0.0001, 0.0));
+            n = select(n, -n, dot(n, V) < 0.0);
+            metal = 0.0;
+            rough = max(0.51, rough);
+        }
+    }
+
+    if (detail.cornea > 0.0) {
+        base *= 1.0 - 0.55 * detail.limbus;
+        n = normalize(mix(n, detail.forward, 0.8 * detail.iris));
+    }
+
+    if (organic) {
+        let lod_o = clamp(log2(max(0.0001, dist * 31.0 / f.lens.x)), 0.0, 7.0);
+        let fleck = df_detail_tex(p.xz * 0.32 + p.y * 0.087 - fract(f.origin.xz * 0.32 + f.origin.y * 0.087), lod_o + 0.9);
+        base *= 0.72 + 0.36 * fleck.b + 0.22 * fleck.a;
+    }
+
+    if (f.storm.w > 0.0001) {
+        let grain = anchored_noise(p.xz * 4.2 + p.y * 0.92, f.origin.xz * 4.2 + f.origin.y * 0.92);
+        let cling = smoothstep(0.039, 0.78, n.y + (grain - 0.5) * 0.43);
+        let coverage = smoothstep(0.0, 0.73, cling * 1.18 + f.storm.w - 1.03) * smoothstep(0.0, 0.21, f.storm.w);
+        base = mix(base, vec3f(0.66, 0.75, 0.81) * (0.89 + 0.19 * grain), coverage);
+        n = normalize(mix(n, vec3f(0.0, 1.0, 0.0), coverage * 0.41));
+        rough = mix(rough, 0.84, coverage);
+        metal *= 1.0 - coverage;
+        wetness *= 1.0 - coverage;
+    }
+
+    if ((layer.family == 2u) || (layer.family == 4u) || (layer.family == 5u) || (layer.family == 6u)) {
+        n = select(n, -n, dot(n, V) < 0.0);
+        gn = select(gn, -gn, dot(gn, V) < 0.0);
+    }
+    if (layer.family == 6u) {
+        metal *= 1.0 - layer.weight;
+        rough = max(rough, 0.51 * layer.weight);
+    }
+
+    // Projected decals (with `repaint` ratio for UV2 lightmapped surfaces)
+    var repaint = vec3f(1.0);
+    var painted_glow = vec3f(0.0);
+    if (allow_light && (layer.family != 2u) && (f.decal.w != 0u) && ((instance.custom_mat.z & DF_NO_DECALS) == 0u)) {
+        let paint = df_decals_model(p, gn, n, base, rough, dx, dy, inst_tag);
+        repaint = paint.base / max(base, vec3f(0.02));
+        base = paint.base;
+        rough = paint.rough;
+        metal = metal * (1.0 - paint.cover) + paint.metal;
+        n = paint.normal;
+        painted_glow = paint.glow;
+    }
+
+    base *= 1.0 - 0.19 * wetness;
+    rough = mix(rough, max(0.118, rough * 0.384), wetness);
+
+    // UV2 Lightmap (bit 128 on `glow_slot`) vs Additive Emission split!
+    let lightmapped = (glow_slot < DF_MATERIAL_COUNT) && (df_surfaces.layer[glow_slot].x > 0.0)
+        && ((u32(df_surfaces.layer[glow_slot].z) & 128u) != 0u);
+    var emission = vec3f(0.0);
+    var glow_base = painted_glow;
+    if (lightmapped) {
+        let gcfg = df_surfaces.layer[glow_slot];
+        let glod = max(gcfg.y, log2(max(0.001, span * gcfg.w)) - 0.36);
+        let gtex = textureSampleLevel(df_materials_rgb, df_tile_sampler, uv, i32(glow_slot), glod);
+        emission = instance.glow.rgb * rgb(gtex.rgb) * repaint;
+    } else {
+        var own_glow = instance.glow.rgb;
+        if ((glow_slot < DF_MATERIAL_COUNT) && (df_surfaces.layer[glow_slot].x > 0.0)) {
+            let gcfg = df_surfaces.layer[glow_slot];
+            let glod = max(gcfg.y, log2(max(0.001, span * gcfg.w)) - 0.36);
+            let gtex = textureSampleLevel(df_materials_rgb, df_tile_sampler, uv, i32(glow_slot), glod);
+            own_glow *= rgb(gtex.rgb);
+        }
+        glow_base = own_glow + painted_glow;
+        emission = glow_base;
+    }
+
+    let spec_var = geom_var + nrm_var;
+    let spec_rough = df_lobe_rough(clamp(rough, 0.04, 1.0), 2.0 * spec_var, 0.0);
+
+    var flags = DF_GBUF_VALID | DF_GBUF_MODEL_SLOT;
+    if (allow_light) { flags |= DF_GBUF_ALLOW_LIGHT; }
+    if (organic) { flags |= DF_GBUF_GROUND_SPEC | DF_GBUF_ORGANIC; }
+    if (canopy) { flags |= DF_GBUF_CANOPY; }
+    if ((instance.custom_mat.z & 128u) != 0u) { flags |= DF_GBUF_NO_FOG; }
+    if (lightmapped) { flags |= DF_GBUF_LIGHTMAPPED; }
+    if ((layer.family == 0u) && (layer.weight > 0.0)) { flags |= DF_GBUF_CONDUCTS; }
+    if (instance.response.w < 0.0) { flags |= DF_GBUF_NO_SHADOW_CAST; }
+    let live_glow = (live_glow_bit && (luma(glow_base) > 0.25)) || (luma(painted_glow) > 0.25);
+    if (organic || live_glow) { flags |= DF_GBUF_REACTIVE; }
+
+    return DfDecodedModel(
+        p, V, n, gn, base, clamp(rough, 0.04, 1.0), spec_rough, sat(metal), sat(ao), sat(wetness),
+        emission, flags, slab, instance.refs.z, layer, uv,
+        dx, dy, ds, dt, bend_x, bend_y, geom_var, spec_var, tangent,
+        detail.shadow, detail.axis, detail.iris, detail.cornea,
+        primary_slot, vcol.a, veil, instance.glow.w, inst_tag,
+    );
+}
+
+struct DfCoatInfo {
+    has_coat: bool,
+    coat_w: f32,
+    coat_r_u8: u32,
+    coat_ior_u8: u32,
+    coat_n_scale_u8: u32,
+    coat_tint_w: u32, // bits 0..14 = rgb5, bit 15 = has_tint
+}
+
+fn df_extract_coat(d: DfDecodedModel, mslot: u32) -> DfCoatInfo {
+    if (d.detail_cornea > 0.0) {
+        let cr = df_lobe_rough(0.02, 2.0 * d.geom_var, 0.0);
+        return DfCoatInfo(
+            true, sat(d.detail_cornea),
+            u32(round(sat(cr) * 255.0)),
+            df_f0_to_ior_u8(d.layer.reflectance),
+            0u, // coat_n = gn
+            0u,
+        );
+    }
+    if ((d.slab.x & 255u) > 0u) {
+        let cw = f32(d.slab.x & 255u) * (1.0 / 255.0);
+        let cr_base = f32((d.slab.x >> 8u) & 255u) * (1.0 / 255.0);
+        let cior_u8 = (d.slab.x >> 16u) & 255u;
+        let n_scale_u8 = (d.slab.x >> 24u) & 255u;
+        let n_scale = f32(n_scale_u8) * (1.0 / 255.0);
+        let coat_var = mix(d.geom_var, d.spec_var, n_scale);
+        let cr = df_lobe_rough(cr_base, 2.0 * coat_var, 0.0);
+        let ct_rgb5 = (d.slab.y >> 16u) & 0x7fffu;
+        return DfCoatInfo(true, cw, u32(round(sat(cr) * 255.0)), cior_u8, n_scale_u8, ct_rgb5 | 0x8000u);
+    }
+    if (d.layer.family == 1u) {
+        let cr = df_lobe_rough(d.layer.rough, 2.0 * d.spec_var, 0.0);
+        return DfCoatInfo(
+            true, d.layer.weight,
+            u32(round(sat(cr) * 255.0)),
+            df_f0_to_ior_u8(d.layer.reflectance),
+            255u, // coat_n = n
+            0u,
+        );
+    }
+    let scnt = min(materials[mslot].header.z, 8u);
+    for (var s = 0u; s < scnt; s++) {
+        let sl = materials[mslot].slabs[s];
+        if (sl.info.x == 1u) {
+            let cw = sat(sl.b.z);
+            let cr = df_lobe_rough(sat(sl.a.w), 2.0 * d.spec_var, 0.0);
+            let cior_u8 = u32(round(sat((sl.b.x - 1.0) / 1.5) * 255.0));
+            let ct_rgb5 = df_pack_rgb5(sl.a.xyz);
+            return DfCoatInfo(true, cw, u32(round(sat(cr) * 255.0)), cior_u8, 255u, ct_rgb5 | 0x8000u);
+        }
+    }
+    return DfCoatInfo(false, 0.0, 0u, 85u, 255u, 0u);
+}
+
+// Returns (has_irid_u, packed_24bit: irid_f_u8 | (irid_ior_u8 << 8) | (irid_thick_u8 << 16))
+fn df_extract_irid(d: DfDecodedModel, mslot: u32) -> vec2u {
+    if (((d.slab.y & DF_SLAB_IRID_FLAG) != 0u) && ((d.slab.z & DF_SLAB_FLAG) == 0u)) {
+        let f_u = d.slab.z & 255u;
+        let ior_u = (d.slab.z >> 8u) & 255u;
+        let th_u = u32(round((f32((d.slab.z >> 16u) & 4095u) / 4095.0) * 255.0));
+        if (f_u > 0u) { return vec2u(1u, (f_u & 255u) | ((ior_u & 255u) << 8u) | ((th_u & 255u) << 16u)); }
+    }
+    let scnt = min(materials[mslot].header.z, 8u);
+    for (var s = 0u; s < scnt; s++) {
+        let sl = materials[mslot].slabs[s];
+        if (sl.info.x == 4u) {
+            let f_u = u32(round(sat(sl.c.y) * 255.0));
+            let ior_u = u32(round(sat((sl.b.w - 1.0) / 1.5) * 255.0));
+            let th_u = u32(round(sat(sl.c.x / 1200.0) * 255.0));
+            if (f_u > 0u) { return vec2u(1u, (f_u & 255u) | ((ior_u & 255u) << 8u) | ((th_u & 255u) << 16u)); }
+        }
+    }
+    return vec2u(0u);
+}
+
+// Returns (has_sheen_u, packed_32bit: rgb5 | has_col<<15 | sheen_w_u8<<16 | sheen_r_u8<<24)
+fn df_extract_sheen(d: DfDecodedModel, mslot: u32) -> vec2u {
+    let sw_u8 = d.slab.y & 255u;
+    if (sw_u8 > 0u) {
+        let sr_u8 = (d.slab.y >> 8u) & 255u;
+        let sc_rgb5 = (d.slab.w >> 17u) & 0x7fffu;
+        return vec2u(1u, sc_rgb5 | 0x8000u | (sw_u8 << 16u) | (sr_u8 << 24u));
+    }
+    let scnt = min(materials[mslot].header.z, 8u);
+    for (var s = 0u; s < scnt; s++) {
+        let sl = materials[mslot].slabs[s];
+        if (sl.info.x == 3u) {
+            let fw_u8 = u32(round(sat(sl.b.z) * 255.0));
+            if (fw_u8 > 0u) {
+                let fr_u8 = u32(round(sat(sl.a.w) * 255.0));
+                let fc_rgb5 = df_pack_rgb5(sl.a.xyz);
+                return vec2u(1u, fc_rgb5 | 0x8000u | (fw_u8 << 16u) | (fr_u8 << 24u));
+            }
+        }
+    }
+    return vec2u(0u);
+}
+
+fn df_extract_aniso(d: DfDecodedModel, mslot: u32) -> vec4f {
+    if (d.aniso_axis.w > 0.004) { return d.aniso_axis; }
+    let scnt = min(materials[mslot].header.z, 8u);
+    for (var s = 0u; s < scnt; s++) {
+        let sl = materials[mslot].slabs[s];
+        if ((sl.info.x == 0u) && (sl.b.y > 0.004)) {
+            var t_dir = d.tangent.xyz - d.gn * dot(d.gn, d.tangent.xyz);
+            if (dot(t_dir, t_dir) <= 1e-12) {
+                let fallback = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(d.gn.x) > 0.9);
+                t_dir = fallback - d.gn * dot(d.gn, fallback);
+            }
+            return vec4f(normalize(t_dir), sat(sl.b.y));
+        }
+    }
+    return vec4f(0.0);
+}
+
+"#

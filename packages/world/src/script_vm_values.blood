@@ -1,0 +1,740 @@
+/// The program, values and variables of a script.
+namespace world
+
+priv const VM_NO_SLOT: u32 = 0xffff_ffffu32
+
+priv const VM_CALL_SIN64: u8 = 1u8
+priv const VM_CALL_COS64: u8 = 2u8
+priv const VM_CALL_ABS64: u8 = 3u8
+priv const VM_CALL_SIN32: u8 = 4u8
+priv const VM_CALL_COS32: u8 = 5u8
+priv const VM_CALL_ABS32: u8 = 6u8
+priv const VM_CALL_UTF8: u8 = 7u8
+priv const VM_CALL_CURSOR: u8 = 8u8
+
+priv const VM_MEM_STRUCT: u8 = 0u8
+priv const VM_MEM_X: u8 = 1u8
+priv const VM_MEM_Y: u8 = 2u8
+priv const VM_MEM_Z: u8 = 3u8
+priv const VM_MEM_TO_F32: u8 = 4u8
+priv const VM_MEM_TO_F64: u8 = 5u8
+priv const VM_MEM_TO_INT: u8 = 6u8
+priv const VM_MEM_IS_EMPTY: u8 = 7u8
+priv const VM_MEM_INTO_STR: u8 = 8u8
+priv const VM_MEM_RAW: u8 = 9u8
+priv const VM_MEM_AS_F64: u8 = 10u8
+priv const VM_MEM_AS_F32: u8 = 11u8
+priv const VM_MEM_AS_I64: u8 = 12u8
+priv const VM_MEM_AS_U64: u8 = 13u8
+priv const VM_MEM_AS_STR: u8 = 14u8
+priv const VM_MEM_AS_BOOL: u8 = 15u8
+priv const VM_MEM_FIELD: u8 = 16u8
+priv const VM_MEM_INDEX: u8 = 17u8
+priv const VM_MEM_BOOL_OR: u8 = 18u8
+priv const VM_MEM_INT_OR: u8 = 19u8
+priv const VM_MEM_F32_OR: u8 = 20u8
+priv const VM_MEM_F64_OR: u8 = 21u8
+priv const VM_MEM_STR_OR: u8 = 22u8
+priv const VM_MEM_NOOP: u8 = 23u8
+
+@derive(Copy)
+priv struct VmSpan {
+    start: u32 = 0u32
+    len: u32 = 0u32
+}
+
+priv enum VmStrPart {
+    Lit { text: str }
+    Expr { expr: u32 }
+}
+
+@derive(Copy)
+priv struct VmIfBranch {
+    cond: u32
+    body: VmSpan
+}
+
+@derive(Copy)
+priv struct VmExprBranch {
+    cond: u32
+    val: u32
+}
+
+priv struct VmFieldInit {
+    name: str
+    expr: u32
+}
+
+priv enum VmStmt {
+    ForRange { var_slot: u32, lo: u32, hi: u32, inclusive: bool, body: VmSpan }
+    WhileNextElem { iter_slot: u32, elem_slot: u32, body: VmSpan }
+    WhileCond { cond: u32, body: VmSpan }
+    IfChain { branches: VmSpan, else_body: VmSpan }
+    Return { kind: u8, expr: u32 }
+    Let { slot: u32, expr: u32 }
+    PushStr { slot: u32, expr: u32 }
+    PushByte { slot: u32, expr: u32 }
+    AssignVar { slot: u32, op_kind: u8, expr: u32 }
+    AssignField { obj_slot: u32, field: str, op_kind: u8, expr: u32 }
+}
+
+priv enum VmExpr {
+    IntLit { v: i64 }
+    Float32Lit { v: f32 }
+    Float64Lit { v: f64 }
+    BoolLit { v: bool }
+    StrLit { v: str }
+    StrTemplate { parts: VmSpan }
+    Vec3Zero
+    Vec3New { x: u32, y: u32, z: u32 }
+    BytesNew
+    Var { slot: u32 }
+    Catch { inner: u32, fallback: u32 }
+    InlineIf { branches: VmSpan, else_expr: u32 }
+    BinOr { l: u32, r: u32 }
+    BinAnd { l: u32, r: u32 }
+    Cmp { kind: u8, l: u32, r: u32 }
+    Arith { op: u8, l: u32, r: u32 }
+    Not { inner: u32 }
+    Neg { inner: u32 }
+    Call1 { fn_kind: u8, arg: u32 }
+    CursorState
+    CursorInput
+    Clamp { is_f64: bool, v: u32, lo: u32, hi: u32 }
+    StructLit { fields: VmSpan }
+    Member { recv: u32, kind: u8, field: str, args: VmSpan }
+}
+
+/// Pre-parsed, slot-indexed bytecode/AST for one standalone `.venom` callback body.
+priv struct VmProgram {
+    slot_count: u64
+    extra_slot: u32
+    needs_full_view: bool
+    root: VmSpan
+    stmts: Vec<VmStmt>
+    stmt_lists: Vec<u32>
+    exprs: Vec<VmExpr>
+    arg_ids: Vec<u32>
+    str_parts: Vec<VmStrPart>
+    if_branches: Vec<VmIfBranch>
+    expr_branches: Vec<VmExprBranch>
+    field_inits: Vec<VmFieldInit>
+}
+
+priv fn VmStmt.clone_stmt(st: VmStmt) -> VmStmt {
+    match st {
+        .ForRange { var_slot, lo, hi, inclusive, body } => .ForRange { var_slot, lo, hi, inclusive, body }
+        .WhileNextElem { iter_slot, elem_slot, body } => .WhileNextElem { iter_slot, elem_slot, body }
+        .WhileCond { cond, body } => .WhileCond { cond, body }
+        .IfChain { branches, else_body } => .IfChain { branches, else_body }
+        .Return { kind, expr } => .Return { kind, expr }
+        .Let { slot, expr } => .Let { slot, expr }
+        .PushStr { slot, expr } => .PushStr { slot, expr }
+        .PushByte { slot, expr } => .PushByte { slot, expr }
+        .AssignVar { slot, op_kind, expr } => .AssignVar { slot, op_kind, expr }
+        .AssignField { obj_slot, field, op_kind, expr } => .AssignField { obj_slot, field: field.clone(), op_kind, expr }
+    }
+}
+
+priv fn VmExpr.clone_expr(ex: VmExpr) -> VmExpr {
+    match ex {
+        .IntLit { v } => .IntLit { v }
+        .Float32Lit { v } => .Float32Lit { v }
+        .Float64Lit { v } => .Float64Lit { v }
+        .BoolLit { v } => .BoolLit { v }
+        .StrLit { v } => .StrLit { v: v.clone() }
+        .StrTemplate { parts } => .StrTemplate { parts }
+        .Vec3Zero => .Vec3Zero
+        .Vec3New { x, y, z } => .Vec3New { x, y, z }
+        .BytesNew => .BytesNew
+        .Var { slot } => .Var { slot }
+        .Catch { inner, fallback } => .Catch { inner, fallback }
+        .InlineIf { branches, else_expr } => .InlineIf { branches, else_expr }
+        .BinOr { l, r } => .BinOr { l, r }
+        .BinAnd { l, r } => .BinAnd { l, r }
+        .Cmp { kind, l, r } => .Cmp { kind, l, r }
+        .Arith { op, l, r } => .Arith { op, l, r }
+        .Not { inner } => .Not { inner }
+        .Neg { inner } => .Neg { inner }
+        .Call1 { fn_kind, arg } => .Call1 { fn_kind, arg }
+        .CursorState => .CursorState
+        .CursorInput => .CursorInput
+        .Clamp { is_f64, v, lo, hi } => .Clamp { is_f64, v, lo, hi }
+        .StructLit { fields } => .StructLit { fields }
+        .Member { recv, kind, field, args } => .Member { recv, kind, field: field.clone(), args }
+    }
+}
+
+priv fn VmProgram.clone_prog(p: VmProgram) -> VmProgram {
+    let stmts = Vec.with_capacity<VmStmt>(p.stmts.len())
+    for i in 0u64..p.stmts.len() { stmts.push(p.stmts[i].clone_stmt()) }
+    let exprs = Vec.with_capacity<VmExpr>(p.exprs.len())
+    for i in 0u64..p.exprs.len() { exprs.push(p.exprs[i].clone_expr()) }
+    let str_parts = Vec.with_capacity<VmStrPart>(p.str_parts.len())
+    for i in 0u64..p.str_parts.len() {
+        match p.str_parts[i] {
+            .Lit { text } => str_parts.push(.Lit { text: text.clone() })
+            .Expr { expr } => str_parts.push(.Expr { expr })
+        }
+    }
+    let field_inits = Vec.with_capacity<VmFieldInit>(p.field_inits.len())
+    for i in 0u64..p.field_inits.len() {
+        field_inits.push(VmFieldInit { name: p.field_inits[i].name.clone(), expr: p.field_inits[i].expr })
+    }
+    VmProgram {
+        slot_count: p.slot_count
+        extra_slot: p.extra_slot
+        needs_full_view: p.needs_full_view
+        root: p.root
+        stmts: move stmts
+        stmt_lists: p.stmt_lists.clone()
+        exprs: move exprs
+        arg_ids: p.arg_ids.clone()
+        str_parts: move str_parts
+        if_branches: p.if_branches.clone()
+        expr_branches: p.expr_branches.clone()
+        field_inits: move field_inits
+    }
+}
+
+priv fn vm_clone_program_map(m: pe_codec.SortedMap<VmProgram>) -> pe_codec.SortedMap<VmProgram> {
+    let out = pe_codec.SortedMap.new<VmProgram>()
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_prog())
+        }
+    }
+    out
+}
+
+priv fn vm_compile_callbacks(callbacks: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<VmProgram> {
+    let out = pe_codec.SortedMap.new<VmProgram>()
+    for i in 0u64..callbacks.len() {
+        if callbacks.key_at(i) is .Some(k) && callbacks.val_at_view(i) is .Some(body) {
+            let _ = out.insert(k.to_owned(), vm_compile_body(body.to_owned(), ""))
+        }
+    }
+    out
+}
+
+priv enum VmVal {
+    Int { v: i64 }
+    Float32 { v: f32 }
+    Float64 { v: f64 }
+    Bool { v: bool }
+    Str { v: str }
+    StateStr
+    InputStr
+    Vec3 { x: f32, y: f32, z: f32 }
+    Bytes { buf: JsonBuf }
+    StateCursor
+    InputCursor
+    Cursor { val: std.json.Value, is_input: bool, iter_idx: u64 }
+    Struct { fields: pe_codec.SortedMap<VmVal> }
+    Fail
+}
+
+priv fn vm_clone_struct_fields(m: pe_codec.SortedMap<VmVal>) -> pe_codec.SortedMap<VmVal> {
+    let out = pe_codec.SortedMap.new<VmVal>()
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_val())
+        }
+    }
+    out
+}
+
+fn VmVal.clone_val(val: VmVal) -> VmVal {
+    match val {
+        .Int { v } => .Int { v }
+        .Float32 { v } => .Float32 { v }
+        .Float64 { v } => .Float64 { v }
+        .Bool { v } => .Bool { v }
+        .Str { v } => .Str { v: v.clone() }
+        .StateStr => .StateStr
+        .InputStr => .InputStr
+        .Vec3 { x, y, z } => .Vec3 { x, y, z }
+        .Bytes { buf } => {
+            let copy = JsonBuf.with_capacity(buf.bytes.len())
+            copy.bytes.push_bytes(buf.bytes.view_of())
+            .Bytes { buf: move copy }
+        }
+        .StateCursor => .StateCursor
+        .InputCursor => .InputCursor
+        .Cursor { val: jv, is_input, iter_idx } => .Cursor { val: jv.clone(), is_input, iter_idx }
+        .Struct { fields } => .Struct { fields: vm_clone_struct_fields(fields) }
+        .Fail => .Fail
+    }
+}
+
+fn VmVal.as_f32(val: VmVal) -> f32 {
+    match val {
+        .Int { v } => v.to_f32()
+        .Float32 { v } => v
+        .Float64 { v } => v.to_f32()
+        .Bool { v } => if v { 1.0f32 } else { 0.0f32 }
+        .Str { v } => (std.num.parse_f64(v) catch { _ => 0.0f64 }).to_f32()
+        _ => 0.0f32
+    }
+}
+
+fn VmVal.as_f64(val: VmVal) -> f64 {
+    match val {
+        .Int { v } => v.to_f64()
+        .Float32 { v } => v.to_f64()
+        .Float64 { v } => v
+        .Bool { v } => if v { 1.0f64 } else { 0.0f64 }
+        .Str { v } => std.num.parse_f64(v) catch { _ => 0.0f64 }
+        _ => 0.0f64
+    }
+}
+
+fn VmVal.as_i64(val: VmVal) -> i64 {
+    match val {
+        .Int { v } => v
+        .Float32 { v } => v.to_i64()
+        .Float64 { v } => v.to_i64()
+        .Bool { v } => if v { 1i64 } else { 0i64 }
+        .Str { v } => std.num.parse_i64(v) catch { _ => 0i64 }
+        _ => 0i64
+    }
+}
+
+fn VmVal.as_bool(val: VmVal) -> bool {
+    match val {
+        .Bool { v } => v
+        .Int { v } => v != 0i64
+        .Float32 { v } => v != 0.0f32
+        .Float64 { v } => v != 0.0f64
+        .Str { v } => !v.is_empty() && v != "false" && v != "0"
+        .StateStr => true
+        .InputStr => true
+        _ => false
+    }
+}
+
+priv fn vm_fmt_f32(v: f32) -> str {
+    let jb = JsonBuf.with_capacity(32u64)
+    jb.push_f32(v)
+    jb.into_str()
+}
+
+priv fn vm_fmt_f64(v: f64) -> str {
+    let jb = JsonBuf.with_capacity(32u64)
+    jb.push_f64(v)
+    jb.into_str()
+}
+
+priv fn vm_val_to_str(val: VmVal, mut env: VmEnv, ctx: HookCtx) -> str {
+    match val {
+        .Int { v } => "${v}"
+        .Float32 { v } => vm_fmt_f32(v)
+        .Float64 { v } => vm_fmt_f64(v)
+        .Bool { v } => if v { "true" } else { "false" }
+        .Str { v } => v.clone()
+        .StateStr => env.state_json.clone()
+        .InputStr => {
+            let _ = env.ensure_input_json(ctx)
+            match env.input_json { .Some(s) => s.clone(), .None => "{}" }
+        }
+        .Bytes { buf } => std.text.from_utf8_lossy(buf.bytes.view_of())
+        .Vec3 { x, y, z } => "[${vm_fmt_f32(x)},${vm_fmt_f32(y)},${vm_fmt_f32(z)}]"
+        _ => ""
+    }
+}
+
+priv fn vm_push_val_into(mut dst: JsonBuf, val: VmVal, mut env: VmEnv, ctx: HookCtx) {
+    match val {
+        .Int { v } => dst.push_i64(v)
+        .Float32 { v } => dst.push_f32(v)
+        .Float64 { v } => dst.push_f64(v)
+        .Bool { v } => dst.push_bool(v)
+        .Str { v } => dst.push_raw(v)
+        .StateStr => dst.push_raw(env.state_json)
+        .InputStr => dst.push_raw(env.ensure_input_json(ctx))
+        .Bytes { buf } => dst.bytes.push_bytes(buf.bytes.view_of())
+        .Vec3 { x, y, z } => {
+            dst.push_byte(91u8)
+            dst.push_f32(x)
+            dst.push_byte(44u8)
+            dst.push_f32(y)
+            dst.push_byte(44u8)
+            dst.push_f32(z)
+            dst.push_byte(93u8)
+        }
+        _ => {}
+    }
+}
+
+priv struct VmEnv {
+    slots: Vec<VmVal>
+    state_json: str
+    state_val: std.json.Value
+    input_json: Option<str>
+    input_val: Option<std.json.Value>
+    hook: str
+    extra: str
+    params: str
+    allowed: Option<Vec<str>>
+}
+
+fn VmEnv.new(
+    slot_count: u64,
+    state_json: str,
+    move state_val: std.json.Value,
+    hook: str,
+    extra: str,
+    params: str,
+    move allowed: Option<Vec<str>>,
+) -> VmEnv {
+    let n = if slot_count < 2u64 { 2u64 } else { slot_count }
+    let slots = Vec.with_capacity<VmVal>(n)
+    slots.push(.StateStr)
+    slots.push(.InputStr)
+    for _ in 2u64..n { slots.push(.Int { v: 0i64 }) }
+    VmEnv {
+        slots: move slots
+        state_json: state_json.clone()
+        state_val: move state_val
+        input_json: .None
+        input_val: .None
+        hook: hook.clone()
+        extra: extra.clone()
+        params: params.clone()
+        allowed: move allowed
+    }
+}
+
+fn VmEnv.for_migrate(
+    slot_count: u64,
+    state_json: str,
+    from_slot: u32,
+    from_version: i64,
+) -> VmEnv {
+    let state_val = std.json.Value.parse(state_json) catch { _ => vm_empty_obj() }
+    let n = if slot_count < 2u64 { 2u64 } else { slot_count }
+    let slots = Vec.with_capacity<VmVal>(n)
+    slots.push(.StateStr)
+    slots.push(.Str { v: "{}" })
+    for _ in 2u64..n { slots.push(.Int { v: 0i64 }) }
+    if from_slot != VM_NO_SLOT && from_slot.to_u64() < n {
+        slots[from_slot.to_u64()] = .Int { v: from_version }
+    }
+    VmEnv {
+        slots: move slots
+        state_json: state_json.clone()
+        state_val: move state_val
+        input_json: .Some("{}")
+        input_val: .Some(vm_empty_obj())
+        hook: ""
+        extra: ""
+        params: "{}"
+        allowed: .None
+    }
+}
+
+fn VmEnv.ensure_input_json(mut env: VmEnv, ctx: HookCtx) -> view str {
+    if env.input_json is .None {
+        env.input_json = .Some(vm_hook_input(ctx, env.hook, env.extra, env.params, env.allowed))
+    }
+    let .Some(s) = env.input_json else { return "{}" }
+    s
+}
+
+fn VmEnv.ensure_input_val(mut env: VmEnv, ctx: HookCtx) -> view std.json.Value {
+    if env.input_val is .None {
+        let text = env.ensure_input_json(ctx)
+        let parsed = std.json.Value.parse(text) catch { _ => vm_empty_obj() }
+        env.input_val = .Some(move parsed)
+    }
+    let .Some(v) = env.input_val else { return env.state_val }
+    v
+}
+
+priv fn vm_is_reserved_input_key(k: str) -> bool {
+    k == "tick" || k == "seed" || k == "seat" || k == "dt" || k == "move_x" || k == "move_y"
+        || k == "pressed" || k == "released" || k == "pools" || k == "hook" || k == "me" || k == "generation"
+        || k == "binding" || k == "settings" || k == "phase" || k == "otherId" || k == "batchIndex" || k == "batchCount"
+        || k == "key" || k == "name" || k == "sender" || k == "data"
+        || k == "record" || k == "contacts" || k == "bellContact" || k == "bounceContact"
+        || k == "input" || k == "uiEvents" || k == "params" || k == "triggers" || k == "actors"
+        || k == "results" || k == "npc" || k == "level" || k == "levels" || k == "camera"
+        || k == "weather" || k == "soundCursors" || k == "sequence" || k == "xr"
+}
+
+priv fn vm_build_input_json(view: WorldView) -> str {
+    vm_build_input_json_for(view, .None)
+}
+
+priv fn vm_build_input_json_for(view: WorldView, allowed: Option<Vec<str>>) -> str {
+    let jb = JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"tick\":")
+    jb.push_u32(view.tick)
+    jb.push_raw(",\"seed\":")
+    jb.push_u32(view.seed)
+    jb.push_raw(",\"seat\":")
+    jb.push_u32(shown_seat(view.seat))
+    jb.push_raw(",\"dt\":")
+    jb.push_f64(view.dt)
+    jb.push_raw(",\"move_x\":")
+    jb.push_f32(view.controls.move_x)
+    jb.push_raw(",\"move_y\":")
+    jb.push_f32(view.controls.move_y)
+    jb.push_raw(",\"record\":")
+    jb.push_bool(view.controls.record)
+    view.controls.append_seats(mut jb, true)
+    let rows = view.controls.rows(view.seat)
+    for i in 0u64..rows.len() {
+        let name = rows[i].name
+        if name == "move_x" || name == "move_y" || name == "record" || vm_is_reserved_input_key(name) { continue }
+        jb.push_byte(44u8)
+        jb.push_key(name)
+        let held = (rows[i].flags & pe.CONTROL_HELD) != 0u32
+        if held && std.f32.abs(rows[i].value - 1.0f32) < 0.001f32 {
+            jb.push_bool(true)
+        } else if !held && rows[i].value == 0.0f32 {
+            jb.push_bool(false)
+        } else {
+            jb.push_f32(rows[i].value)
+        }
+    }
+    for key in ["pressed", "released"] {
+        jb.push_byte(44u8)
+        jb.push_key(key)
+        jb.push_byte(123u8)
+        let mask = if key == "pressed" { pe.CONTROL_PRESSED } else { pe.CONTROL_RELEASED }
+        for i in 0u64..rows.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_key(rows[i].name)
+            jb.push_bool((rows[i].flags & mask) != 0u32)
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw(",\"pools\":{")
+    let available = Vec.new<str>()
+    for slot in view.free_pools {
+        if available.contains(slot.pool) { continue }
+        if !available.is_empty() { jb.push_byte(44u8) }
+        available.push(slot.pool.clone())
+        jb.push_key(slot.pool)
+        jb.push_raw(vm_ref_json(slot.slot))
+    }
+    jb.push_byte(125u8)
+    // Structured `input` object with axes, actions, pressed/released/held, and subtick timings
+    jb.push_raw(",\"input\":{\"moveX\":")
+    jb.push_f32(view.controls.move_x)
+    jb.push_raw(",\"moveY\":")
+    jb.push_f32(view.controls.move_y)
+    jb.push_raw(",\"record\":")
+    jb.push_bool(view.controls.record)
+    jb.push_raw(",\"axes\":{")
+    for i in 0u64..rows.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(rows[i].name)
+        jb.push_f32(rows[i].value)
+    }
+    jb.push_raw("},\"actions\":{")
+    for i in 0u64..rows.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(rows[i].name)
+        jb.push_bool((rows[i].flags & pe.CONTROL_HELD) != 0u32)
+    }
+    jb.push_raw("},\"pressed\":[")
+    let first_p = true
+    for i in 0u64..rows.len() {
+        if (rows[i].flags & pe.CONTROL_PRESSED) != 0u32 {
+            if !first_p { jb.push_byte(44u8) }
+            jb.push_str(rows[i].name)
+            first_p = false
+        }
+    }
+    jb.push_raw("],\"released\":[")
+    let first_r = true
+    for i in 0u64..rows.len() {
+        if (rows[i].flags & pe.CONTROL_RELEASED) != 0u32 {
+            if !first_r { jb.push_byte(44u8) }
+            jb.push_str(rows[i].name)
+            first_r = false
+        }
+    }
+    jb.push_raw("],\"subtick\":{")
+    let first_t = true
+    for i in 0u64..rows.len() {
+        if (rows[i].flags & pe.CONTROL_TIMED) != 0u32 {
+            if !first_t { jb.push_byte(44u8) }
+            jb.push_key(rows[i].name)
+            jb.push_f32(rows[i].subtick)
+            first_t = false
+        }
+    }
+    jb.push_raw("}}")
+
+    // `uiEvents` array
+    jb.push_raw(",\"uiEvents\":[")
+    for i in 0u64..view.controls.ui_events.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(view.controls.ui_events[i])
+    }
+    jb.push_byte(93u8)
+
+    // Use the committed typed values, including writes from this frame's sequence.
+    jb.push_raw(",\"params\":")
+    if view.params_json.is_empty() { jb.push_raw("{}") } else { jb.push_raw(view.params_json) }
+    if !view.triggers_json.is_empty() {
+        jb.push_raw(",\"triggers\":")
+        jb.push_raw(view.triggers_json)
+    }
+
+    // `actors` object indexed by actor ID
+    let has_nav = !view.actor_nav_json.is_empty()
+    let nav_map = if has_nav {
+        match json_parse(view.actor_nav_json) { .Ok(v) => v, .Err(_) => vm_empty_obj() }
+    } else {
+        vm_empty_obj()
+    }
+    jb.push_raw(",\"actors\":{")
+    for i in 0u64..view.actors.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let a = view.actors[i]
+        jb.push_key(a.id)
+        jb.push_raw("{\"id\":")
+        jb.push_str(a.id)
+        jb.push_raw(",\"translation\":")
+        jb.push_f32_3(a.translation)
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(a.rotation)
+        jb.push_raw(",\"scale\":")
+        jb.push_f32_3(a.scale)
+        jb.push_raw(",\"visible\":")
+        jb.push_bool(a.visible)
+        jb.push_raw(",\"generation\":")
+        jb.push_u32(a.generation)
+        jb.push_raw(",\"active\":")
+        jb.push_bool(a.active)
+        if !a.components.is_empty() {
+            jb.push_raw(",\"components\":{")
+            let first = true
+            for ci in 0u64..a.components.len() {
+                if a.components.key_at(ci) is .Some(k) && a.components.val_at_view(ci) is .Some(v) {
+                    if allowed is .Some(read) && !read.contains(k.to_owned()) { continue }
+                    if !first { jb.push_byte(44u8) }
+                    first = false
+                    jb.push_key(k.to_owned())
+                    jb.push_raw(v.to_owned())
+                }
+            }
+            jb.push_byte(125u8)
+        }
+        if a.clip is .Some(cname) {
+            jb.push_raw(",\"clip\":")
+            jb.push_str(cname)
+            jb.push_raw(",\"seconds\":")
+            jb.push_f32(a.seconds)
+        }
+        if !a.animation_json.is_empty() {
+            jb.push_raw(",\"animation\":")
+            jb.push_raw(a.animation_json)
+        }
+        if has_nav {
+            if nav_map.get_view(a.id) is .Some(nv) {
+                jb.push_raw(",\"navigation\":")
+                jb.push_raw(std.json.encode<std.json.Value>(nv))
+            }
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+
+    // `contacts` array + bell/bounce shortcuts
+    let bell_contact = false
+    let bounce_contact = false
+    jb.push_raw(",\"contacts\":[")
+    for i in 0u64..view.contacts.len() {
+        let c = view.contacts[i]
+        if i > 0u64 { jb.push_byte(44u8) }
+        let phase = match c.phase {
+            .Begin => "begin"
+            .Stay => "stay"
+            .End => "end"
+        }
+        jb.push_raw("{\"a\":")
+        jb.push_str(c.a)
+        jb.push_raw(",\"b\":")
+        jb.push_str(c.b)
+        jb.push_raw(",\"phase\":")
+        jb.push_str(phase)
+        jb.push_raw(",\"sensor\":")
+        jb.push_bool(c.sensor)
+        jb.push_raw(",\"point\":")
+        jb.push_f32_3(c.point)
+        jb.push_raw(",\"normal\":")
+        jb.push_f32_3(c.normal)
+        jb.push_raw(",\"penetration\":")
+        jb.push_f32(c.penetration)
+        jb.push_raw(",\"impulse\":")
+        jb.push_f32(c.impulse)
+        jb.push_raw(",\"closingSpeed\":")
+        jb.push_f32(c.closing_speed)
+        jb.push_byte(125u8)
+        if (c.phase is .Begin) && (c.a == "ball" || c.b == "ball") {
+            if c.a == "bell" || c.b == "bell" {
+                bell_contact = true
+            } else {
+                bounce_contact = true
+            }
+        }
+    }
+    jb.push_raw("],\"bellContact\":")
+    jb.push_bool(bell_contact)
+    jb.push_raw(",\"bounceContact\":")
+    jb.push_bool(bounce_contact)
+
+    // `results`, `npc`, `level` / `levels`, `camera`, `weather`, `soundCursors`, `sequence`, `xr`
+    jb.push_raw(",\"results\":")
+    jb.push_raw(if view.results_json.is_empty() { "{}" } else { view.results_json })
+    jb.push_raw(",\"npc\":")
+    jb.push_raw(if view.npc_json.is_empty() { "{}" } else { view.npc_json })
+    let lvl_raw = if view.level_json.is_empty() { "null" } else { view.level_json }
+    jb.push_raw(",\"level\":")
+    jb.push_raw(lvl_raw)
+    jb.push_raw(",\"levels\":")
+    jb.push_raw(lvl_raw)
+    if view.camera is .Some(cam) {
+        jb.push_raw(",\"camera\":")
+        push_lens_json(mut jb, cam)
+    }
+    jb.push_raw(",\"weather\":")
+    view.weather.append_json(mut jb)
+    if !view.sound_cursors_json.is_empty() {
+        jb.push_raw(",\"soundCursors\":")
+        jb.push_raw(view.sound_cursors_json)
+    }
+    if !view.sequence_json.is_empty() {
+        jb.push_raw(",\"sequenceState\":")
+        jb.push_raw(view.sequence_json)
+        // The original Venom frame exposed the same state as sequence.
+        jb.push_raw(",\"sequence\":")
+        jb.push_raw(view.sequence_json)
+    }
+    if !view.sequence_events_json.is_empty() {
+        jb.push_raw(",\"sequenceEvents\":")
+        jb.push_raw(view.sequence_events_json)
+    }
+    if view.controls.xr_json is .Some(xr) {
+        jb.push_raw(",\"xr\":")
+        jb.push_raw(xr)
+    }
+
+    // Backwards-compatible top-level input_params (skipping reserved built-in keys)
+    for i in 0u64..view.controls.input_params.len() {
+        if view.controls.input_params.key_at(i) is .Some(k) && view.controls.input_params.val_at_view(i) is .Some(raw) {
+            let ks = k.to_owned()
+            if vm_is_reserved_input_key(ks) { continue }
+            jb.push_byte(44u8)
+            jb.push_key(ks)
+            jb.push_raw(raw.to_owned())
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}

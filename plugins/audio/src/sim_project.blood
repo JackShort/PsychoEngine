@@ -1,0 +1,228 @@
+/// The entities and settings of an audio project, and their checks.
+namespace pe_audio
+
+pub const SNAPSHOT_VERSION: u32 = 1u32
+
+/// Tracked active cue/instance with monotonic ER-78 start identity.
+@derive(Eq)
+pub struct ActiveCueState {
+    pub cue: str
+    pub bus: str
+    pub start_id: u64
+    pub started_sample: u64
+    pub at: Option<[f32; 3]>
+    pub gain: f32
+    pub pitch: f32
+    pub playing: bool
+    pub restarts: u32
+}
+
+pub fn ActiveCueState.clone_c(c: ActiveCueState) -> ActiveCueState {
+    ActiveCueState {
+        cue: c.cue.clone(), bus: c.bus.clone(), start_id: c.start_id,
+        started_sample: c.started_sample, at: c.at, gain: c.gain, pitch: c.pitch,
+        playing: c.playing, restarts: c.restarts,
+    }
+}
+
+/// Lightweight pure-Blood scene entity descriptor (carries `plugin_data["audio.*"]`).
+pub struct AudioEntity {
+    pub id: str
+    pub translation: [f32; 3]
+    pub plugin_data: pe_codec.SortedMap<std.json.Value>
+}
+
+pub fn AudioEntity.new(id: str, translation: [f32; 3]) -> AudioEntity {
+    AudioEntity {
+        id: id.clone(), translation, plugin_data: pe_codec.SortedMap.new<std.json.Value>(),
+    }
+}
+
+pub fn AudioEntity.read_component(e: AudioEntity, short_name: str) -> Option<std.json.Value> {
+    let key = "audio.${short_name}"
+    match e.plugin_data.get_view(key) {
+        .Some(v) => .Some(jclone(v))
+        .None => .None
+    }
+}
+
+pub fn AudioEntity.has_audio_component(e: AudioEntity) -> bool {
+    e.plugin_data.contains("audio.Emitter")
+        || e.plugin_data.contains("audio.Zone")
+        || e.plugin_data.contains("audio.Portal")
+        || e.plugin_data.contains("audio.Barrier")
+        || e.plugin_data.contains("audio.Listener")
+}
+
+/// Pure-Blood project descriptor for audio activation, init, validation, and authoring.
+pub struct AudioProject {
+    pub seed: u32
+    pub plugin_configs: pe_codec.SortedMap<std.json.Value>
+    pub play_audio: Option<std.json.Value>
+    pub web_constrained: bool
+    pub entities: Vec<AudioEntity>
+    pub terrain_flat: bool
+    pub terrain_elevation: f32
+}
+
+pub fn AudioProject.blank() -> AudioProject {
+    AudioProject {
+        seed: 0u32,
+        plugin_configs: pe_codec.SortedMap.new<std.json.Value>(),
+        play_audio: .None,
+        web_constrained: false,
+        entities: Vec.new<AudioEntity>(),
+        terrain_flat: false,
+        terrain_elevation: 0.0f32,
+    }
+}
+
+pub fn AudioProject.position_on_ground(p: AudioProject, e: AudioEntity) -> [f32; 3] {
+    if p.terrain_flat && e.translation[1u64] < p.terrain_elevation {
+        [e.translation[0u64], p.terrain_elevation, e.translation[2u64]]
+    } else {
+        e.translation
+    }
+}
+
+/// Zero-cost dormancy check matching `sim.rs::AudioPlugin::is_active`.
+pub fn audio_is_active(proj: AudioProject) -> bool {
+    let configured: bool = match proj.plugin_configs.get_view("audio") {
+        .None => false
+        .Some(v) => {
+            if jas_bool(v) is .Some(b) { b }
+            else if jget(v, "enabled") is .Some(ev) && jas_bool(ev) is .Some(b) { b }
+            else { true }
+        }
+    }
+    if configured { return true }
+    for i in 0u64..proj.entities.len() {
+        if proj.entities[i].has_audio_component() { return true }
+    }
+    false
+}
+
+/// Plugin-use check matching `sim.rs::AudioPlugin::is_used` (true when active OR `play.audio` links plugin DSP nodes).
+pub fn audio_is_used(proj: AudioProject) -> bool {
+    if audio_is_active(proj) { return true }
+    if proj.play_audio is .Some(pa) {
+        return play_audio_uses_plugin(pa)
+    }
+    false
+}
+
+/// Full project validation matching `schema.rs::AudioPluginConfig::validate_project_issues`.
+pub fn validate_audio_project_issues(proj: AudioProject) -> Vec<AudioIssue> {
+    let issues = Vec.new<AudioIssue>()
+    if proj.plugin_configs.get_view("audio") is .Some(raw) {
+        let is_false = match jas_bool(raw) { .Some(b) => !b, .None => false }
+        if !is_false {
+            let parsed = try AudioPluginConfig.from_value(jclone(raw))
+            match parsed {
+                .Ok(cfg) => {
+                    let vres = try cfg.validate()
+                    if vres is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.config", path: "game.pluginConfigs.audio", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.config", path: "game.pluginConfigs.audio", message })
+                }
+            }
+        }
+    }
+
+    if proj.play_audio is .Some(pa) && pa.is_object() {
+        let bres = try check_play_audio_budget(pa, proj.web_constrained)
+        if bres is .Err(AudioError { message }) {
+            issues.push(AudioIssue { rule: "audio.play_size", path: "game.play.audio", message })
+        }
+    }
+
+    let emitters: u64 = 0u64
+    let zones: u64 = 0u64
+    let portals: u64 = 0u64
+    let barriers: u64 = 0u64
+    let listeners: u64 = 0u64
+
+    for i in 0u64..proj.entities.len() {
+        let ent = proj.entities[i]
+        if ent.read_component("Emitter") is .Some(val) {
+            emitters += 1u64
+            let p = try EmitterComponent.parse(val)
+            match p {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.emitter", path: "scene.entities.${ent.id}.components.PluginData.audio.Emitter", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.emitter", path: "scene.entities.${ent.id}.components.PluginData.audio.Emitter", message: "invalid audio.Emitter: ${message}" })
+                }
+            }
+        }
+        if ent.read_component("Zone") is .Some(val) {
+            zones += 1u64
+            let p = try ZoneComponent.parse(val)
+            match p {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.zone", path: "scene.entities.${ent.id}.components.PluginData.audio.Zone", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.zone", path: "scene.entities.${ent.id}.components.PluginData.audio.Zone", message: "invalid audio.Zone: ${message}" })
+                }
+            }
+        }
+        if ent.read_component("Portal") is .Some(val) {
+            portals += 1u64
+            let p = try PortalComponent.parse(val)
+            match p {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.portal", path: "scene.entities.${ent.id}.components.PluginData.audio.Portal", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.portal", path: "scene.entities.${ent.id}.components.PluginData.audio.Portal", message: "invalid audio.Portal: ${message}" })
+                }
+            }
+        }
+        if ent.read_component("Barrier") is .Some(val) {
+            barriers += 1u64
+            let p = try BarrierComponent.parse(val)
+            match p {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.barrier", path: "scene.entities.${ent.id}.components.PluginData.audio.Barrier", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.barrier", path: "scene.entities.${ent.id}.components.PluginData.audio.Barrier", message: "invalid audio.Barrier: ${message}" })
+                }
+            }
+        }
+        if ent.read_component("Listener") is .Some(val) {
+            listeners += 1u64
+            let p = try ListenerComponent.parse(val)
+            match p {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.listener", path: "scene.entities.${ent.id}.components.PluginData.audio.Listener", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.listener", path: "scene.entities.${ent.id}.components.PluginData.audio.Listener", message: "invalid audio.Listener: ${message}" })
+                }
+            }
+        }
+    }
+
+    if emitters > MAX_EMITTERS { issues.push(AudioIssue { rule: "audio.capacity", path: "scene.entities", message: "audio supports at most ${MAX_EMITTERS} Emitter entities (found ${emitters})" }) }
+    if zones > MAX_ZONES { issues.push(AudioIssue { rule: "audio.capacity", path: "scene.entities", message: "audio supports at most ${MAX_ZONES} Zone entities (found ${zones})" }) }
+    if portals > MAX_PORTALS { issues.push(AudioIssue { rule: "audio.capacity", path: "scene.entities", message: "audio supports at most ${MAX_PORTALS} Portal entities (found ${portals})" }) }
+    if barriers > MAX_BARRIERS { issues.push(AudioIssue { rule: "audio.capacity", path: "scene.entities", message: "audio supports at most ${MAX_BARRIERS} Barrier entities (found ${barriers})" }) }
+    if listeners > MAX_LISTENERS { issues.push(AudioIssue { rule: "audio.capacity", path: "scene.entities", message: "audio supports at most ${MAX_LISTENERS} Listener entities (found ${listeners})" }) }
+    issues
+}

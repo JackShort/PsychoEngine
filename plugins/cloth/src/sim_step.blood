@@ -1,0 +1,429 @@
+/// The tick of all cloth, and `ClothSimPlugin`.
+namespace pe_cloth
+
+// ============================================================================
+// Full Deterministic Tick Execution (Panels via SimPool + Sheets + Wardrobe)
+// ============================================================================
+
+pub fn ClothState.step_animation(mut s: ClothState, tick: u32) {
+    if !s.pose_provider.active { return }
+    for i in 0u64..s.entity_records.len() {
+        if s.entity_records.key_at(i) is .Some(id) && s.entity_records.val_at_view(i) is .Some(rec) {
+            let rest = rec.rest.view()
+            if rest.anchors is .Some(anchors) {
+                for k in 0u64..anchors.count.to_u64() {
+                    if k < anchors.spaces.len() && anchors.spaces[k] >= 2u32 {
+                        let target = if k < anchors.targets.len() {
+                            match anchors.targets[k] { .Some(t) => t.clone(), .None => id.to_owned() }
+                        } else { id.to_owned() }
+                        let node = if k < anchors.nodes.len() { anchors.nodes[k] } else { 0u32 }
+                        let _ = try s.bone_history.sample_joint(s.pose_provider, target, node, tick)
+                    }
+                }
+            }
+            if rest.garment is .Some(g) {
+                if g.joint[0u64] != 0u32 || g.joint[1u64] != 0u32 || g.joint[2u64] != 0u32 {
+                    let _ = try s.bone_history.sample_joint(s.pose_provider, id.to_owned(), g.joint[2u64], tick)
+                }
+            }
+        }
+    }
+}
+
+/// Step all cloth panels (with optional `SimPool.par_chunks_mut`), indexed sheets, and wardrobe garments.
+pub fn ClothState.step_post_physics(mut s: ClothState, tick: u32, dt: f32) fails { ClothError } {
+    let atmo = s.atmo
+    let stage_terrain = s.stage.terrain
+    let stage_world_terrain = std.mem.replace(mut s.stage.world_terrain, .None)
+    let has_ground = match stage_world_terrain {
+        .Some(t) => !(t.form is .Void)
+        .None => stage_terrain.has_ground()
+    }
+    let phys_query = s.physics.clone_world()
+    let flags = ClothStepFlags { has_spatial_atmo: false, has_ground }
+    let res = try s.step_post_physics_with(
+        tick, dt, flags,
+        |pt: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+            if atmo.active { .Some(pe_plugin.AtmosphereField.sample(atmo, pt, secs)) } else { .None }
+        },
+        |from: pe_math.Vec3, to: pe_math.Vec3| -> GroundSample {
+            if stage_world_terrain is .Some(t) {
+                world_terrain_sample_ground(t, from, to)
+            } else {
+                GroundSample.sample(stage_terrain, from, to)
+            }
+        },
+        |ign: str, layer: u32, mask: u32, center: pe_math.Vec3, disp: pe_math.Vec3, radius: f32, sweep: bool| -> Option<SceneHit> {
+            phys_query.query_sphere(ign, layer, mask, center, disp, radius, sweep)
+        },
+    )
+    s.stage.world_terrain = move stage_world_terrain
+    if res is .Err(e) { fail e }
+}
+
+/// Zero-clone post-physics step accepting borrowed world callbacks for spatial atmosphere,
+/// terrain ground/ceiling contact, and rigid-body scene queries.
+pub fn ClothState.step_post_physics_with(
+    mut s: ClothState,
+    tick: u32,
+    dt: f32,
+    flags: ClothStepFlags,
+    air_fn: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+    ground_fn: |pe_math.Vec3, pe_math.Vec3| -> GroundSample,
+    sphere_fn: |str, u32, u32, pe_math.Vec3, pe_math.Vec3, f32, bool| -> Option<SceneHit>,
+) fails { ClothError } {
+    s.tick = tick
+    let seconds = tick.to_f32() / WORLD_HZ.to_f32()
+    let gravity = pe_math.Vec3.from_array(s.physics.gravity)
+
+    // Snapshot latest poses into unified PoseMap (physics > live_poses > entity_poses + frame).
+    let poses = PoseMap.new()
+    for i in 0u64..s.entity_poses.len() {
+        if s.entity_poses.key_at(i) is .Some(id) && s.entity_poses.val_at_view(i) is .Some(ep) {
+            poses.insert(id.to_owned(), EntityPose {
+                translation: ep.translation.add(s.frame)
+                rotation: ep.rotation
+            })
+        }
+    }
+    for i in 0u64..s.live_poses.entries.len() {
+        if s.live_poses.entries.key_at(i) is .Some(id) && s.live_poses.entries.val_at_view(i) is .Some(ep) {
+            poses.insert(id.to_owned(), EntityPose { translation: ep.translation, rotation: ep.rotation })
+        }
+    }
+    for i in 0u64..s.physics.poses.len() {
+        if s.physics.poses.key_at(i) is .Some(id) && s.physics.poses.val_at_view(i) is .Some(rp) {
+            poses.insert(id.to_owned(), EntityPose {
+                translation: pe_math.Vec3.from_array(rp.translation)
+                rotation: rp.rotation
+            })
+        }
+    }
+
+    let config = s.config.view().placed(s.frame)
+    let extra_colliders = Vec.with_capacity<Obstacle>(config.colliders.len())
+    for i in 0u64..config.colliders.len() {
+        extra_colliders.push(Obstacle.from_config(config.colliders[i], poses))
+    }
+
+    // 1. Update cosmetic wardrobe / garments (per-garment spatial air sampling).
+    let garments = wardrobe_update_with(
+        mut s.garment_history,
+        s.entity_records,
+        config,
+        tick,
+        seconds,
+        s.stage,
+        air_fn,
+        s.pose_provider,
+        poses,
+        mut s.bone_history,
+    )?
+    s.garment_packets.set(move garments)
+
+    // 2. Partition indexed sheets vs procedural panels.
+    let sheet_ids = Vec.new<str>()
+    for i in 0u64..s.entity_records.len() {
+        if s.entity_records.key_at(i) is .Some(id) && s.entity_records.val_at_view(i) is .Some(rec) {
+            if rec.has_indexed_surface() { sheet_ids.push(id.to_owned()) }
+        }
+    }
+    let panel_ids = s.panels.keys_cloned()
+
+    // 3. Step all indexed triangle-mesh sheets.
+    let idx_res = try indexed_step_all_with(
+        mut s.sheets,
+        mut s.entity_records,
+        sheet_ids.view_of(),
+        panel_ids.len(),
+        tick,
+        dt,
+        seconds,
+        gravity,
+        config,
+        s.frame,
+        s.stage,
+        air_fn,
+        flags.has_ground,
+        ground_fn,
+        sphere_fn,
+        s.pose_provider,
+        poses,
+        mut s.bone_history,
+        mut s.physics,
+        extra_colliders.view_of(),
+    )
+    match move idx_res {
+        .Ok(v) => s.indexed.set(move v)
+        .Err(e) => fail e
+    }
+
+    // 4. Step all procedural 7×8 split-leaf panels (with Venom `SimPool.par_chunks_mut` when >= 2 panels!).
+    let np = panel_ids.len()
+    let packets = Vec.with_capacity<PanelPacketBox>(np)
+    if s.use_parallel_panels && np > 1u64 {
+        let jobs = Vec.with_capacity<ParallelPanelJob>(np)
+        let active_ids = Vec.with_capacity<str>(np)
+        for i in 0u64..np {
+            let id = panel_ids[i]
+            let pose = EntityPose { translation: pe_math.Vec3.zero(), rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+            let fab_comp = FabricComponent.default()
+            let has_panel_cfg = false
+            if s.entity_records.get_view(id) is .Some(rec) {
+                let .Some(ep) = poses.get(id) else {
+                    fail cloth_err("cloth panel entity ${id} has no pose")
+                }
+                pose = ep
+                if rec.fabric is .Some(fc) { fab_comp = fc.clone_comp() }
+                has_panel_cfg = true
+            } else {
+                for pi in 0u64..config.panels.len() {
+                    if config.panels[pi].id == id {
+                        let pcfg = config.panels[pi]
+                        pose = match pcfg.follow {
+                            .Some(f) => poses.get(f) ?? EntityPose {
+                                translation: pe_math.Vec3.from_array(pcfg.position)
+                                rotation: pcfg.rotation
+                            }
+                            .None => EntityPose {
+                                translation: pe_math.Vec3.from_array(pcfg.position)
+                                rotation: pcfg.rotation
+                            }
+                        }
+                        fab_comp = pcfg.fabric.clone_comp()
+                        has_panel_cfg = true
+                        break
+                    }
+                }
+            }
+            if !has_panel_cfg { continue }
+            let cfg = PanelFabric.from_component(fab_comp)
+            cfg.apply_global_config(s.config.view())
+            let .Some(p) = s.panels.remove(id) else { continue }
+            p.flow.deliver(mut cfg, p.m, tick)
+            let env = PanelEnvironment.load_stage_with(
+                cfg, p.owner, p.x, s.physics, flags.has_ground, ground_fn, extra_colliders.view_of(),
+            )
+            // Exact parity with sequential `solve_panel_frame` & Rust (`!b.sensor && po.enabled`).
+            let can_transfer = match (s.physics.body(id), s.physics.pose(id)) {
+                (.Some(b), .Some(po)) => b.kind == .Dynamic && b.enabled && !b.sensor && po.enabled
+                _ => false
+            }
+            jobs.push(ParallelPanelJob {
+                panel: move p
+                fabric: move cfg
+                pose
+                obstacles: move env
+                can_transfer
+                packet: PanelPacketBox.zero()
+                reaction: PanelReactionOutput.none()
+            })
+            active_ids.push(id.clone())
+        }
+        solve_panels_parallel_with(
+            mut jobs,
+            tick,
+            dt,
+            gravity,
+            seconds,
+            s.config.view().substeps,
+            s.config.view().iterations,
+            s.config.view().wind_coupling,
+            s.stage,
+            s.atmo,
+            flags.has_spatial_atmo,
+            air_fn,
+        )
+        // Commit deterministic outputs & reaction impulses in canonical sorted panel order!
+        for i in 0u64..jobs.len() {
+            let id = active_ids[i]
+            let p_out = jobs[i].panel.clone_panel()
+            let m_copy = p_out.m
+            let broken = p_out.broken
+            let react = jobs[i].reaction
+            let pkt = jobs[i].packet
+            let _ = s.panels.insert(id.clone(), move p_out)
+            if react.transfer_active {
+                s.physics.apply(id, BodyAction.Impulse { v: react.impulse })
+                s.physics.apply(id, BodyAction.AngularImpulse { v: react.angular_impulse })
+            }
+            if s.entity_records.remove(id) is .Some(rec) {
+                if rec.fabric is .Some(fab_v) {
+                    let fab = fab_v.clone_comp()
+                    fab.air = m_copy.air.to_array()
+                    fab.reaction = m_copy.reaction.to_array()
+                    fab.strain = m_copy.strain
+                    fab.contacts = m_copy.contacts
+                    fab.torn = broken
+                    fab.opening = m_copy.opening
+                    rec.fabric = .Some(move fab)
+                }
+                let _ = s.entity_records.insert(id.clone(), move rec)
+            }
+            packets.push(pkt)
+        }
+    } else {
+        for i in 0u64..np {
+            let id = panel_ids[i]
+            let pose = EntityPose { translation: pe_math.Vec3.zero(), rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+            let fab_comp = FabricComponent.default()
+            let has_panel_cfg = false
+            if s.entity_records.get_view(id) is .Some(rec) {
+                let .Some(ep) = poses.get(id) else {
+                    fail cloth_err("cloth panel entity ${id} has no pose")
+                }
+                pose = ep
+                if rec.fabric is .Some(fc) { fab_comp = fc.clone_comp() }
+                has_panel_cfg = true
+            } else {
+                for pi in 0u64..config.panels.len() {
+                    if config.panels[pi].id == id {
+                        let pcfg = config.panels[pi]
+                        pose = match pcfg.follow {
+                            .Some(f) => poses.get(f) ?? EntityPose {
+                                translation: pe_math.Vec3.from_array(pcfg.position)
+                                rotation: pcfg.rotation
+                            }
+                            .None => EntityPose {
+                                translation: pe_math.Vec3.from_array(pcfg.position)
+                                rotation: pcfg.rotation
+                            }
+                        }
+                        fab_comp = pcfg.fabric.clone_comp()
+                        has_panel_cfg = true
+                        break
+                    }
+                }
+            }
+            if !has_panel_cfg { continue }
+            let cfg = PanelFabric.from_component(fab_comp)
+            cfg.apply_global_config(s.config.view())
+            let .Some(p) = s.panels.remove(id) else { continue }
+            p.flow.deliver(mut cfg, p.m, tick)
+            let pkt = PanelPacketBox.zero()
+            solve_panel_frame_with(
+                mut p, cfg, pose, tick, dt, gravity, seconds,
+                s.config.view().substeps, s.config.view().iterations, s.config.view().wind_coupling,
+                s.stage, air_fn, flags.has_ground, ground_fn,
+                extra_colliders.view_of(), mut s.physics, mut pkt,
+            )
+            let m_copy = p.m
+            let broken = p.broken
+            let _ = s.panels.insert(id.clone(), move p)
+            packets.push(pkt)
+            if s.entity_records.remove(id) is .Some(rec) {
+                if rec.fabric is .Some(fab_v) {
+                    let fab = fab_v.clone_comp()
+                    fab.air = m_copy.air.to_array()
+                    fab.reaction = m_copy.reaction.to_array()
+                    fab.strain = m_copy.strain
+                    fab.contacts = m_copy.contacts
+                    fab.torn = broken
+                    fab.opening = m_copy.opening
+                    rec.fabric = .Some(move fab)
+                }
+                let _ = s.entity_records.insert(id.clone(), move rec)
+            }
+        }
+    }
+    s.panel_packets.set(move packets)
+    s.sync_world_anchor()
+}
+
+// ============================================================================
+// `pe_plugin.SimPlugin<ClothState>` Implementation
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ClothSimPlugin {}
+
+impl pe_plugin.SimPlugin<ClothState> for ClothSimPlugin {
+    fn id(_p: ClothSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn dependencies(_p: ClothSimPlugin) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn optional_dependencies(_p: ClothSimPlugin) -> Vec<str> {
+        ["atmosphere", "character-animation"]
+    }
+
+    fn init(_p: ClothSimPlugin, seed: u32, config_json: str) -> ClothState fails { pe_plugin.PluginError } {
+        let trimmed = config_json.trim()
+        let cfg = if trimmed.is_empty() || trimmed == "null" {
+            ClothConfig.default()
+        } else {
+            let v = std.json.Value.parse(trimmed) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid cloth config JSON" }
+            }
+            ClothConfig.from_json(v) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            }
+        }
+        ClothState.from_project(ClothProjectView.default(), move cfg, seed) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+        }
+    }
+
+    fn pre_physics(_p: ClothSimPlugin, mut state: ClothState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.tick = ctx.tick
+    }
+
+    fn animation(_p: ClothSimPlugin, mut state: ClothState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.step_animation(ctx.tick)
+    }
+
+    fn post_physics(_p: ClothSimPlugin, mut state: ClothState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.step_post_physics(ctx.tick, ctx.dt) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+        }
+    }
+
+    fn shift_frame(_p: ClothSimPlugin, mut state: ClothState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift(delta)
+    }
+
+    fn carry(_p: ClothSimPlugin, prev: ClothState, mut next: ClothState, info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        let carry_all = false
+        for i in 0u64..info.carried_entities.len() {
+            if info.carried_entities[i] == "cloth" || info.carried_entities[i] == "*" {
+                carry_all = true
+                break
+            }
+        }
+        for i in 0u64..prev.panels.len() {
+            if prev.panels.key_at(i) is .Some(id) && prev.panels.val_at_view(i) is .Some(p) {
+                let wanted = carry_all
+                if !wanted {
+                    for ci in 0u64..info.carried_entities.len() {
+                        if info.carried_entities[ci] == id { wanted = true; break }
+                    }
+                }
+                if wanted && (next.panels.len() < next.config.view().max_panels || next.panels.contains(id)) {
+                    let _ = next.panels.insert(id.to_owned(), p.clone_panel())
+                }
+            }
+        }
+        for i in 0u64..prev.sheets.len() {
+            if prev.sheets.key_at(i) is .Some(id) && prev.sheets.val_at_view(i) is .Some(sh) {
+                let wanted = carry_all
+                if !wanted {
+                    for ci in 0u64..info.carried_entities.len() {
+                        if info.carried_entities[ci] == id { wanted = true; break }
+                    }
+                }
+                if wanted && (next.sheets.len() < next.config.view().max_sheets || next.sheets.contains(id)) {
+                    let copy = sh.clone_sheet()
+                    copy.rebase = copy.rebase.add(prev.frame.sub(next.frame))
+                    let _ = next.sheets.insert(id.to_owned(), move copy)
+                }
+            }
+        }
+        next.garment_history.clear()
+        next.bone_history.clear()
+        next.rebuild_derived()
+        next.sync_world_anchor()
+    }
+}

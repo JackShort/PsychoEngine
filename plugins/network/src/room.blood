@@ -1,0 +1,449 @@
+/// The room that decides: seats, inputs, ticks and the projection of the game.
+namespace pe_network
+
+// ============================================================================
+// 5. Authoritative Multiplayer Room (`room.rs`)
+// ============================================================================
+
+/// Half the size of an actor in a room's history, before its own scale: a standing person.
+priv const ROOM_ACTOR_M: [f32; 3] = [0.5f32, 0.9f32, 0.5f32]
+
+pub struct Room {
+    pub config: RoomConfig
+    pub rules: NetworkRules
+    pub server: Authority
+    pub peers: Vec<PeerReplica>
+    pub wire_clock: u32
+    pub trace: Trace
+    pub slab: TickSlab
+    pub grid: SpatialGrid
+    pub hit_rewind: LagRewindHistory = LagRewindHistory.default_60hz()
+    pub hotpatches: HotPatchRuntime
+    pub interventions: u32
+    pub closed: bool
+}
+
+pub fn Room.new(move config: RoomConfig, move rules: NetworkRules, move world: SimWorld) -> Room {
+    let lag = config.lag_ticks
+    let cell_sz = config.relevancy.cell_size
+    for i in 0u64..world.entities.len() {
+        if rules.parents.get_view(world.entities[i].id) is .Some(p) {
+            world.entities[i].parent_id = .Some(p.to_owned())
+        }
+    }
+    let slab = TickSlab.new()
+    let sources = world.to_slab_sources()
+    slab.capture(world.tick, sources.view_of())
+    let grid = SpatialGrid.build(slab, cell_sz)
+    let rw_cap = u64_max(lag.to_u64() + 2u64, DEFAULT_REWIND_CAPACITY)
+    let hit_rewind = LagRewindHistory.new(rw_cap, SIM_HZ, u32_max(lag, DEFAULT_REWIND_WINDOW_TICKS))
+    hit_rewind.record_from_slab(slab, ROOM_ACTOR_M, REWIND_SHAPE_CAPSULE)
+    Room {
+        config: move config
+        rules: move rules
+        server: Authority.new(move world, lag)
+        peers: Vec.new<PeerReplica>()
+        wire_clock: 0u32
+        trace: Trace.new()
+        slab: move slab
+        grid: move grid
+        hit_rewind: move hit_rewind
+        hotpatches: HotPatchRuntime.new()
+        interventions: 0u32
+        closed: false
+    }
+}
+
+/// Projected-mode ownership view (`room.rs::ownership_for_viewer`): redacts entity IDs
+/// that the viewer is not allowed to see (`serverOnly`, another seat's `owner`, opposing `team`).
+pub fn Room.ownership_for_viewer_json(
+    r: Room,
+    viewer_seat: Option<u32>,
+    viewer_team: Option<str>,
+) -> str {
+    r.describe_seats(viewer_seat, viewer_team, true)
+}
+
+/// The authority includes reservations and entity ownership. Only a
+/// projected viewer must have private entity names removed from this list.
+fn Room.ownership_json(r: Room) -> str {
+    r.describe_seats(.None, .None, false)
+}
+
+priv fn Room.describe_seats(
+    r: Room,
+    viewer_seat: Option<u32>,
+    viewer_team: Option<str>,
+    redact: bool,
+) -> str {
+    let out = Vec.new<u8>()
+    out.push(91u8)
+    let cur_tick = r.tick()
+    let seat_n = r.config.seats.len()
+    let seat_peer = Vec.filled<Option<u64>>(seat_n, .None)
+    for pi in 0u64..r.peers.len() {
+        let p = r.peers[pi]
+        if p.seat.to_u64() >= seat_n || seat_peer[p.seat.to_u64()] is .Some(_) { continue }
+        let alive = match p.disconnected_until { .None => true, .Some(u) => u > cur_tick }
+        if alive { seat_peer[p.seat.to_u64()] = .Some(pi) }
+    }
+    for i in 0u64..seat_n {
+        if i > 0u64 { out.push(44u8) }
+        let s = r.config.seats[i]
+        let cli_j: str = "null"
+        let res_j: str = "null"
+        if seat_peer[i] is .Some(pi) {
+            let p = r.peers[pi]
+            cli_j = json_str_lit(p.id)
+            res_j = match p.disconnected_until { .Some(u) => "${u}", .None => "null" }
+        }
+        let head = "{\"seat\":${i},\"client\":${cli_j},\"reservedUntil\":${res_j},\"axes\":["
+        let hb: [u8] = head; push_bytes(mut out, hb)
+        for ai in 0u64..s.axes.len() {
+            if ai > 0u64 { out.push(44u8) }
+            append_json_escaped_str(mut out, s.axes[ai])
+        }
+        push_bytes(mut out, b"],\"entities\":[")
+        let emitted: u64 = 0u64
+        for ei in 0u64..s.entities.len() {
+            let eid = s.entities[ei]
+            let allowed = if redact && r.config.mode == .Projected {
+                let vis = r.rules.effective_entity_visibility(eid)
+                let owner_team: Option<str> = match s.team { .Some(t) => .Some(t.clone()), .None => .None }
+                let ent_team = r.rules.entity_team(eid, owner_team)
+                can_see(vis, .Some(i.to_u32()), ent_team, viewer_seat, viewer_team)
+            } else {
+                true
+            }
+            if allowed {
+                if emitted > 0u64 { out.push(44u8) }
+                append_json_escaped_str(mut out, eid)
+                emitted += 1u64
+            }
+        }
+        push_bytes(mut out, b"],\"ui\":")
+        if s.ui { push_bytes(mut out, b"true") } else { push_bytes(mut out, b"false") }
+        if s.team is .Some(tm) {
+            push_bytes(mut out, b",\"team\":")
+            append_json_escaped_str(mut out, tm)
+        }
+        out.push(125u8)
+    }
+    out.push(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn Room.tick(r: Room) -> u32 { r.server.world.tick }
+
+pub fn Room.find_peer(r: Room, client: str) -> Option<u64> {
+    for i in 0u64..r.peers.len() {
+        if r.peers[i].id == client { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Room.active_replica_count(r: Room) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..r.peers.len() {
+        if r.peers[i].disconnected_until is .None && r.peers[i].has_replicas { n += 1u64 }
+    }
+    n
+}
+
+pub fn Room.seat_occupied(r: Room, seat: u32) -> bool {
+    let t = r.tick()
+    for i in 0u64..r.peers.len() {
+        let p = r.peers[i]
+        if p.seat == seat {
+            match p.disconnected_until {
+                .None => return true
+                .Some(until) => if until > t { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn Room.join(
+    mut r: Room,
+    client: str,
+    seat: u32,
+    impairment: Impairment,
+    move interest: Interest,
+) -> u32 fails { NetworkError } {
+    if r.closed { fail net_err("network is closed") }
+    if !valid_id(client) || client == "server" { fail net_err("invalid client ID") }
+    if r.find_peer(client) is .Some(_) { fail net_err("client already exists, use reconnect") }
+    if r.peers.len() >= r.config.client_history() { fail net_err("network peer history is full") }
+    if seat.to_u64() >= r.config.seats.len() { fail net_err("unknown seat") }
+    if r.seat_occupied(seat) { fail net_fault("seat_occupied", "Choose an available seat") }
+    impairment.validate()?
+    interest.validate()?
+    if interest.entity is .Some(id) && r.server.world.pose_of(id) is .None { fail net_err("unknown interest anchor ${id}") }
+    let with_rep = r.config.has_diagnostic_replica(seat, r.active_replica_count())
+    let peer = PeerReplica.attach(client, seat, 1u32, move interest, impairment, r.config, r.server, with_rep)
+    r.peers.push(move peer)
+    r.trace.note(r.tick(), "join", client, "seat=${seat}")
+    1u32
+}
+
+pub fn Room.disconnect(mut r: Room, client: str) -> u32 fails { NetworkError } {
+    let .Some(idx) = r.find_peer(client) else { fail net_err("unknown network client") }
+    if r.peers[idx].disconnected_until is .Some(_) { fail net_err("client already disconnected") }
+    let grace_until = r.tick() + r.config.grace_ticks
+    r.peers[idx].disconnected_until = .Some(grace_until)
+    r.server.disconnect_client(client, r.peers[idx].seat)
+    r.trace.note(r.tick(), "disconnect", client, "graceUntil=${grace_until}")
+    grace_until
+}
+
+pub fn Room.reconnect(mut r: Room, client: str, impairment: Impairment) -> u32 fails { NetworkError } {
+    let .Some(idx) = r.find_peer(client) else { fail net_err("unknown disconnected client") }
+    let .Some(until) = r.peers[idx].disconnected_until else { fail net_err("seat is active") }
+    if until <= r.tick() { fail net_err("reconnect grace period elapsed") }
+    impairment.validate()?
+    let seat = r.peers[idx].seat
+    let next_gen = r.peers[idx].generation + 1u32
+    let prev_next = r.peers[idx].next_seq
+    let prev_interest = r.peers[idx].interest.duplicate()
+    let with_rep = r.config.has_diagnostic_replica(seat, r.active_replica_count())
+    let fresh = PeerReplica.attach(client, seat, next_gen, move prev_interest, impairment, r.config, r.server, with_rep)
+    fresh.next_seq = prev_next
+    fresh.ack = prev_next - 1u32
+    fresh.last_processed = prev_next - 1u32
+    let _ = r.server.processed.insert(client.clone(), fresh.ack)
+    r.peers[idx] = move fresh
+    r.trace.note(r.tick(), "reconnect", client, "gen=${next_gen}")
+    next_gen
+}
+
+pub fn Room.submit_input(
+    mut r: Room,
+    client: str,
+    requested_tick: u32,
+    extra_delay: u32,
+    move axes: pe_codec.SortedMap<i16>,
+    move condition: Option<RangeCheck>,
+    raw_input: str = "",
+) -> u32 fails { NetworkError } {
+    if r.closed { fail net_err("network is closed") }
+    let .Some(idx) = r.find_peer(client) else { fail net_err("unknown network client") }
+    r.peers[idx].submit_input(r.config, r.server.world, r.wire_clock, extra_delay, requested_tick, move axes, move condition, raw_input)?
+}
+
+pub fn Room.inject_fault(mut r: Room, client: str, tick: u32, entity: str, axis: u64, amount: f32) fails { NetworkError } {
+    let .Some(idx) = r.find_peer(client) else { fail net_err("unknown network client") }
+    if !r.peers[idx].has_replicas { fail net_err("fault injection requires diagnostic replicas") }
+    if r.interventions >= 128u32 { fail net_err("diagnostic intervention limit reached") }
+    if tick <= r.tick() || axis > 2u64 { fail net_err("invalid fault target") }
+    r.interventions += 1u32
+    r.peers[idx].pending_faults.push(DiagnosticFault { tick, entity: entity.clone(), axis, amount })
+}
+
+/// Steps the authoritative simulation & all connected peers for `ticks`, optionally
+/// draining reliable in-flight packets on the virtual wire clock (`settle`).
+pub fn Room.advance(mut r: Room, ticks: u32, settle: bool) -> u32 fails { NetworkError } {
+    let local = LocalMotion {}
+    r.advance_game(ticks, settle, mut local)?
+}
+
+pub fn Room.advance_game<G: RoomGame>(mut r: Room, ticks: u32, settle: bool, mut game: G) -> u32 fails { NetworkError } {
+    if r.closed { fail net_err("network is closed") }
+    if ticks > 3600u32 { fail net_err("advance at most 3600 ticks per request") }
+    let start = r.tick()
+    for _ in 0u32..ticks {
+        if r.server.world.ended || r.tick() >= r.server.world.limit { break }
+        r.wire_clock += 1u32
+        let next_tick = r.tick() + 1u32
+        r.trace.tick = next_tick
+
+        for i in 0u64..r.peers.len() {
+            if r.peers[i].disconnected_until is .None {
+                r.peers[i].deliver_upstream(r.config, r.wire_clock, mut r.server)?
+                r.peers[i].predict_game(r.config, next_tick, false, mut game)?
+            }
+        }
+        if game.voting() {
+            let present = Vec.with_capacity<u32>(r.peers.len())
+            for i in 0u64..r.peers.len() {
+                if r.peers[i].disconnected_until is .None { present.push(r.peers[i].seat) }
+            }
+            game.voters(r.config, present.view_of())
+        }
+        let _ = r.hotpatches.apply_due(mut r.server.world, next_tick)
+        let _ = r.server.advance_game(r.config, mut r.trace, mut game)?
+
+        // Quantize dirty entities ONCE per tick into the shared tick slab + compact hit-rewind ring.
+        let srcs = r.server.world.to_slab_sources()
+        r.slab.capture(r.tick(), srcs.view_of())
+        r.hit_rewind.record_from_slab(r.slab, ROOM_ACTOR_M, REWIND_SHAPE_CAPSULE)
+        if r.config.mode == .Projected {
+            r.grid = SpatialGrid.build(r.slab, r.config.relevancy.cell_size)
+        }
+
+        for i in 0u64..r.peers.len() {
+            if r.peers[i].disconnected_until is .None {
+                if (next_tick % r.config.snapshot_ticks) == 0u32 {
+                    r.peers[i].send_delta(r.config, r.server, r.wire_clock)?
+                }
+                r.peers[i].receive_game_deltas(mut game, r.config, r.server, r.wire_clock, mut r.trace)?
+            }
+        }
+    }
+
+    if settle {
+        for _ in 0u32..600u32 {
+            let outstanding: bool = false
+            for i in 0u64..r.peers.len() {
+                if r.peers[i].disconnected_until is .None {
+                    r.peers[i].deliver_upstream(r.config, r.wire_clock, mut r.server)?
+                    r.peers[i].send_delta(r.config, r.server, r.wire_clock)?
+                    r.peers[i].receive_game_deltas(mut game, r.config, r.server, r.wire_clock, mut r.trace)?
+                    if NetTransport.pending_count(r.peers[i].link.upstream) > 0u64
+                        || NetTransport.pending_count(r.peers[i].link.downstream) > 0u64
+                        || r.peers[i].sent_tick != r.tick()
+                    {
+                        outstanding = true
+                    }
+                }
+            }
+            if !outstanding { break }
+            r.wire_clock += 1u32
+        }
+    }
+    r.tick() - start
+}
+
+/// True when at least one active peer exists and all active peers match the authoritative digest.
+pub fn Room.is_converged(r: Room) -> bool {
+    let auth_dig = r.server.world.digest()
+    let auth_tick = r.tick()
+    let any_active: bool = false
+    for i in 0u64..r.peers.len() {
+        let p = r.peers[i]
+        if p.disconnected_until is .None {
+            any_active = true
+            if p.confirmed_tick != auth_tick
+                || p.confirmed_digest_str() != auth_dig
+                || p.predicted_digest_str() != auth_dig
+            {
+                return false
+            }
+        }
+    }
+    any_active
+}
+
+/// Rebase authoritative world, all peer replicas, and tick slab by floating-origin `delta`.
+pub fn Room.shift_frame(mut r: Room, delta: pe_math.Vec3) {
+    r.server.world.shift_frame(delta)
+    for i in 0u64..r.peers.len() {
+        r.peers[i].confirmed.shift_frame(delta)
+        r.peers[i].predicted.shift_frame(delta)
+        r.peers[i].confirmed_digest = r.peers[i].confirmed.digest()
+    }
+    r.slab.shift_frame(delta)
+    r.hit_rewind.shift_frame(delta)
+    for i in 0u64..r.server.rewind_ring.len() { r.server.rewind_ring[i].shift_frame(delta) }
+    r.grid = SpatialGrid.build(r.slab, r.config.relevancy.cell_size)
+}
+
+/// Atomically publish an opening or replayed game snapshot before any peer
+/// consumes its baseline, including lag compensation at the opening tick.
+pub fn Room.refresh_game_projection(mut r: Room) {
+    let w = r.server.world
+    let srcs = w.to_slab_sources()
+    r.slab = TickSlab.new()
+    r.slab.capture(w.tick, srcs.view_of())
+    // The new slab numbers the actors anew, so the poses from before belong to nobody
+    r.hit_rewind.clear()
+    r.hit_rewind.record_from_slab(r.slab, ROOM_ACTOR_M, REWIND_SHAPE_CAPSULE)
+    r.grid = SpatialGrid.build(r.slab, r.config.relevancy.cell_size)
+    if !r.server.rewind_ring.is_empty() {
+        r.server.rewind_ring[r.server.rewind_ring.len() - 1u64] = w.duplicate()
+    }
+    for i in 0u64..r.peers.len() {
+        if r.peers[i].confirmed_tick == w.tick {
+            r.peers[i].confirmed = w.duplicate()
+            r.peers[i].confirmed_digest = w.digest()
+        }
+        if r.peers[i].predicted.tick == w.tick { r.peers[i].predicted = w.duplicate() }
+    }
+}
+
+fn Interest.permits(i: Interest, seat: SeatConfig, e: SimEntity, origin: Option<[f32; 3]>) -> bool {
+    if !e.visible { return false }
+    if seat.owns_entity(e.id) { return true }
+    if !i.ids.is_empty() {
+        let wanted = for j in 0u64..i.ids.len() { if i.ids[j] == e.id { break true } } else { false }
+        if !wanted { return false }
+    }
+    if i.radius is .Some(r) {
+        let .Some(center) = origin else { return false }
+        if vec3_distance(center, e.translation) > r { return false }
+    }
+    true
+}
+
+fn Interest.origin(i: Interest, w: SimWorld) -> Option<[f32; 3]> {
+    if i.entity is .Some(id) && w.pose_of(id) is .Some(v) { return .Some(v.at) }
+    i.center
+}
+
+/// An immutable packet carries the pose delta for its *send* tick. A delayed
+/// non-simulating client must not sample the authority's later positions.
+priv fn pose_update(mut out: Vec<u8>, p: PeerReplica, cfg: RoomConfig, w: SimWorld) -> pe_codec.SortedMap<ActorPose> {
+    let next = pe_codec.SortedMap.new<ActorPose>()
+    let changed = pe_codec.SortedMap.new<ActorPose>()
+    let origin = p.interest.origin(w)
+    let velocities = pe_codec.SortedMap.new<[f32;3]>()
+    for i in 0u64..w.entities.len() {
+        let e = w.entities[i]
+        if !p.interest.permits(cfg.seats[p.seat.to_u64()], e, origin) { continue }
+        let pose = ActorPose { at: e.translation, rotation: e.rotation }
+        let _ = next.insert(e.id.clone(), pose)
+        if p.sent_poses.get_cloned(e.id) != .Some(pose) {
+            let _ = changed.insert(e.id.clone(), pose)
+            let _ = velocities.insert(e.id.clone(), e.velocity)
+        }
+    }
+    put_agent_poses(mut out, changed)
+    for i in 0u64..velocities.len() {
+        if velocities.val_at_view(i) is .Some(v) {
+            for axis in 0u64..3u64 { push_f32_le(mut out, v[axis]) }
+        }
+    }
+    let removed = Vec.new<str>()
+    for i in 0u64..p.sent_poses.len() {
+        if p.sent_poses.key_at(i) is .Some(id) && !next.contains(id) { removed.push(id.to_owned()) }
+    }
+    write_uvarint(mut out, removed.len())
+    for i in 0u64..removed.len() { write_len_bytes(mut out, removed[i]) }
+    move next
+}
+
+fn PeerReplica.receive_poses(mut p: PeerReplica, raw: [u8]) fails { NetworkError } {
+    let at = 0u64
+    let changed = read_agent_poses(raw, mut at)?
+    p.prev_poses = pe_codec.SortedMap.new<ActorPose>()
+    for i in 0u64..p.cur_poses.len() {
+        if p.cur_poses.key_at(i) is .Some(id) && p.cur_poses.val_at_view(i) is .Some(row) {
+            let _ = p.prev_poses.insert(id.to_owned(), row.to_owned())
+        }
+    }
+    for i in 0u64..changed.len() {
+        if changed.key_at(i) is .Some(id) && changed.val_at_view(i) is .Some(row) {
+            let v: [f32;3] = [0.0f32, 0.0f32, 0.0f32]
+            for axis in 0u64..3u64 { v[axis] = read_f32_le(raw, mut at)? }
+            let _ = p.cur_poses.insert(id.to_owned(), row.to_owned())
+            let _ = p.cur_velocities.insert(id.to_owned(), v)
+        }
+    }
+    let removed = progress_count(raw, mut at)?
+    for _ in 0u64..removed {
+        let id = read_len_str(raw, mut at, 256u64)?
+        let _ = p.cur_poses.remove(id)
+        let _ = p.cur_velocities.remove(id)
+    }
+    if at != raw.len() { fail net_err("trailing actor pose patch") }
+}

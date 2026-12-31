@@ -1,0 +1,337 @@
+/// The ground and the project as fluids see them.
+namespace pe_fluids
+
+// ============================================================================
+// TerrainView & FluidsProjectView (bridged directly to live `world.Terrain`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct TerrainBrush {
+    pub center: [f32; 2]
+    pub radius: f32
+    pub core: f32
+    pub add: f32
+    pub level: Option<f32>
+}
+
+pub struct TerrainView {
+    pub has_ground_flag: bool
+    pub elevation: f32
+    pub brushes: Vec<TerrainBrush>
+    pub world_terrain: Option<world.Terrain>
+}
+
+pub fn TerrainView.void_dry() -> TerrainView {
+    TerrainView { has_ground_flag: false, elevation: 0.0f32, brushes: Vec.new<TerrainBrush>(), world_terrain: .None }
+}
+
+pub fn TerrainView.flat(elevation: f32) -> TerrainView {
+    TerrainView { has_ground_flag: true, elevation, brushes: Vec.new<TerrainBrush>(), world_terrain: .None }
+}
+
+/// Wraps a real `world.Terrain` (Flat, Hills, Island, Valley, Void, Brushes, HeightField).
+/// Fast-paths `.Void` and flat planes without cloning `world.Terrain`.
+pub fn TerrainView.of_world(t: world.Terrain) -> TerrainView {
+    if t.form is .Void { return TerrainView.void_dry() }
+    if t.is_flat_plane() { return TerrainView.flat(t.elevation) }
+    TerrainView {
+        has_ground_flag: true
+        elevation: t.elevation
+        brushes: Vec.new<TerrainBrush>()
+        world_terrain: .Some(t.clone_terrain())
+    }
+}
+
+pub fn TerrainView.clone_val(t: TerrainView) -> TerrainView {
+    let bs = Vec.with_capacity<TerrainBrush>(t.brushes.len())
+    for i in 0u64..t.brushes.len() { bs.push(t.brushes[i]) }
+    TerrainView {
+        has_ground_flag: t.has_ground_flag
+        elevation: t.elevation
+        brushes: move bs
+        world_terrain: match t.world_terrain { .Some(wt) => .Some(wt.clone_terrain()), .None => .None }
+    }
+}
+
+@deterministic @inline
+pub fn TerrainView.has_ground(t: TerrainView) -> bool {
+    match t.world_terrain {
+        .Some(wt) => !(wt.form is .Void)
+        .None => t.has_ground_flag
+    }
+}
+
+@deterministic @inline
+priv fn smoothstep_f32(a: f32, b: f32, x: f32) -> f32 {
+    let denom = b - a
+    let u = if denom <= 1.0e-6f32 {
+        if x >= b { 1.0f32 } else { 0.0f32 }
+    } else {
+        sat((x - a) / denom)
+    }
+    u * u * (3.0f32 - 2.0f32 * u)
+}
+
+@deterministic
+pub fn TerrainView.height(t: TerrainView, x: f32, z: f32) -> f32 {
+    if t.world_terrain is .Some(wt) {
+        return wt.height(x, z)
+    }
+    let y = t.elevation
+    for i in 0u64..t.brushes.len() {
+        let b = t.brushes[i]
+        let dx = x - b.center[0u64]
+        let dz = z - b.center[1u64]
+        let d2 = dx * dx + dz * dz
+        if d2 >= b.radius * b.radius { continue }
+        let k = 1.0f32 - smoothstep_f32(b.core * b.radius, b.radius, sqrt_f32(d2))
+        let base = match b.level { .Some(lv) => lv, .None => y }
+        y = y + (base + b.add - y) * k
+    }
+    clamp_f32(y, -10_000.0f32, 10_000.0f32)
+}
+
+@deterministic @inline
+pub fn TerrainView.hole(t: TerrainView, x: f32, z: f32) -> bool {
+    match t.world_terrain {
+        .Some(wt) => wt.hole(x, z)
+        .None => false
+    }
+}
+
+@deterministic @inline
+pub fn TerrainView.under(_t: TerrainView, _p: [f32; 3], _sink: f32) -> bool { false }
+
+@deterministic
+pub fn TerrainView.position_on_ground(t: TerrainView, pos: [f32; 3]) -> [f32; 3] {
+    if !t.has_ground() { return pos }
+    [pos[0u64], pos[1u64] + t.height(pos[0u64], pos[2u64]), pos[2u64]]
+}
+
+pub struct FluidEntityView {
+    pub id: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub body_shape_kind: u32 // 0=none, 1=box, 2=sphere
+    pub body_dims: [f32; 3]
+    pub domain: Option<FluidDomainComponent>
+    pub emitter: Option<FluidEmitterComponent>
+    pub collider: Option<FluidColliderComponent>
+    pub field: Option<FluidFieldComponent>
+    pub watcher: Option<FluidWatcherComponent>
+}
+
+pub fn FluidEntityView.new(id: str) -> FluidEntityView {
+    FluidEntityView {
+        id: id.clone()
+        translation: ZERO
+        rotation: IDENTITY_Q
+        body_shape_kind: 0u32
+        body_dims: ZERO
+        domain: .None
+        emitter: .None
+        collider: .None
+        field: .None
+        watcher: .None
+    }
+}
+
+pub struct FluidsProjectView {
+    pub plugin_config_raw: Option<str>
+    pub terrain: TerrainView
+    pub entities: Vec<FluidEntityView>
+}
+
+pub fn FluidsProjectView.default() -> FluidsProjectView {
+    FluidsProjectView {
+        plugin_config_raw: .None
+        terrain: TerrainView.void_dry()
+        entities: Vec.new<FluidEntityView>()
+    }
+}
+
+pub fn FluidsProjectView.has_entity(p: FluidsProjectView, id: str) -> bool {
+    for i in 0u64..p.entities.len() {
+        if p.entities[i].id == id { return true }
+    }
+    false
+}
+
+/// Returns `true` if `project` configures `fluids` or attaches any `fluids.*` entity component.
+pub fn project_uses_fluids(project: FluidsProjectView) -> bool {
+    if project.plugin_config_raw is .Some(raw) {
+        let parsed = std.json.Value.parse(raw) catch { std.json.Bad { .. } => jnull() }
+        match parsed {
+            .Bool { value } => { if value { return true } }
+            .Object { .. } => {
+                if jget(parsed, "enabled") is .Some(ev) {
+                    if ev.as_bool() == .Some(false) {
+                        // explicitly disabled
+                    } else {
+                        return true
+                    }
+                } else {
+                    return true
+                }
+            }
+            .Null => return true
+            _ => return true
+        }
+    }
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        if e.domain is .Some(_) || e.emitter is .Some(_) || e.collider is .Some(_)
+            || e.field is .Some(_) || e.watcher is .Some(_)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Collect structured validation issues for project validation (`SimPlugin` / `AuthorPlugin`).
+pub fn validate_project_issues(project: FluidsProjectView) -> Vec<ValidationIssue> {
+    let issues = Vec.new<ValidationIssue>()
+    let cfg_regions: u64 = 0u64
+    if project.plugin_config_raw is .Some(raw) {
+        let parsed = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => {
+                issues.push(ValidationIssue {
+                    rule: "fluids.config"
+                    path: "game.pluginConfigs.fluids"
+                    message: "invalid JSON in fluids plugin config"
+                })
+                return issues
+            }
+        }
+        let is_false = parsed.as_bool() == .Some(false)
+        if !is_false {
+            match try FluidsConfig.from_json(parsed) {
+                .Ok(cfg) => {
+                    cfg_regions = cfg.regions.len()
+                    if (try cfg.validate()) is .Err(e) {
+                        issues.push(ValidationIssue {
+                            rule: "fluids.config"
+                            path: "game.pluginConfigs.fluids"
+                            message: e.message.clone()
+                        })
+                    }
+                    for ri in 0u64..cfg.regions.len() {
+                        let r = cfg.regions[ri]
+                        for si in 0u64..r.emitters.len() {
+                            if r.emitters[si].target is .Some(t) {
+                                if !project.has_entity(t) {
+                                    issues.push(ValidationIssue {
+                                        rule: "fluids.target"
+                                        path: "game.pluginConfigs.fluids.regions[$ri].emitters[$si].target"
+                                        message: "unknown target entity $t"
+                                    })
+                                }
+                            }
+                        }
+                        for si in 0u64..r.drains.len() {
+                            if r.drains[si].target is .Some(t) {
+                                if !project.has_entity(t) {
+                                    issues.push(ValidationIssue {
+                                        rule: "fluids.target"
+                                        path: "game.pluginConfigs.fluids.regions[$ri].drains[$si].target"
+                                        message: "unknown target entity $t"
+                                    })
+                                }
+                            }
+                        }
+                        for ci in 0u64..r.colliders.len() {
+                            if r.colliders[ci].target is .Some(t) {
+                                if !project.has_entity(t) {
+                                    issues.push(ValidationIssue {
+                                        rule: "fluids.target"
+                                        path: "game.pluginConfigs.fluids.regions[$ri].colliders[$ci].target"
+                                        message: "unknown target entity $t"
+                                    })
+                                }
+                            }
+                        }
+                        for wi in 0u64..r.watchers.len() {
+                            if r.watchers[wi].target is .Some(t) {
+                                if !project.has_entity(t) {
+                                    issues.push(ValidationIssue {
+                                        rule: "fluids.target"
+                                        path: "game.pluginConfigs.fluids.regions[$ri].watchers[$wi].target"
+                                        message: "unknown target entity $t"
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(e) => {
+                    issues.push(ValidationIssue {
+                        rule: "fluids.config"
+                        path: "game.pluginConfigs.fluids"
+                        message: e.message.clone()
+                    })
+                }
+            }
+        }
+    }
+
+    let domain_entities: u64 = 0u64
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        let eid = e.id
+        if e.domain is .Some(c) {
+            domain_entities += 1u64
+            if (try c.validate()) is .Err(err) {
+                issues.push(ValidationIssue {
+                    rule: "fluids.domain"
+                    path: "scene.entities.$eid.components.PluginData.fluids.Domain"
+                    message: err.message.clone()
+                })
+            }
+        }
+        if e.emitter is .Some(c) {
+            if (try c.validate()) is .Err(err) {
+                issues.push(ValidationIssue {
+                    rule: "fluids.emitter"
+                    path: "scene.entities.$eid.components.PluginData.fluids.Emitter"
+                    message: err.message.clone()
+                })
+            }
+        }
+        if e.collider is .Some(c) {
+            if (try c.validate()) is .Err(err) {
+                issues.push(ValidationIssue {
+                    rule: "fluids.collider"
+                    path: "scene.entities.$eid.components.PluginData.fluids.Collider"
+                    message: err.message.clone()
+                })
+            }
+        }
+        if e.field is .Some(c) {
+            if (try c.validate()) is .Err(err) {
+                issues.push(ValidationIssue {
+                    rule: "fluids.field"
+                    path: "scene.entities.$eid.components.PluginData.fluids.Field"
+                    message: err.message.clone()
+                })
+            }
+        }
+        if e.watcher is .Some(c) {
+            if (try c.validate()) is .Err(err) {
+                issues.push(ValidationIssue {
+                    rule: "fluids.watcher"
+                    path: "scene.entities.$eid.components.PluginData.fluids.Watcher"
+                    message: err.message.clone()
+                })
+            }
+        }
+    }
+    if cfg_regions + domain_entities > MAX_REGIONS {
+        issues.push(ValidationIssue {
+            rule: "fluids.capacity"
+            path: "scene.entities"
+            message: "fluids exceeds MAX_REGIONS combined config + entity regions"
+        })
+    }
+    issues
+}

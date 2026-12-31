@@ -1,0 +1,416 @@
+/// One frame of a cut: poses, views, passes, answers and draws.
+namespace pe_render
+
+/// Hands the placements of this frame over. `pixels` is the limit of the error, or negative for
+/// what the quality says. Programs may draw small triangles only where `programs_draw`.
+pub fn Cuts.prepare(mut c: Cuts, mut k: Keeper, jobs: CutJobs, pixels: f32, programs_draw: bool, error_scale: f32) fails { pe_gpu_abi.AbiError } {
+    c.frame += 1u64
+    c.pixels = pixels
+    c.adapt(pixels)
+    let scale = std.f32.to_bits(pe_math.f32_min(c.scale() * pe_math.f32_max(error_scale, 1.0f32), 64.0f32))
+    c.committed.clear()
+    c.committed.append_copy(c.offsets)
+    c.committed_extent.clear()
+    c.committed_extent.append_copy(c.extent)
+    // A picture that draws whole levels needs them unpacked, so it has to say so.
+    let clumps = if c.clumps is .Some(own) { own.room > 0u64 && own.habit } else { false }
+    let rows = c.elements.len()
+    assert rows == jobs.rows.len()
+    let limit = std.f32.to_bits(pixels)
+    let cap = c.cap.to_u32()
+    let upload = std.mem.take(mut c.upload)
+    upload.clear()
+    upload.reserve(rows)
+    for i in 0u64..rows {
+        let job = jobs.rows[i]
+        c.elements[i].instance = job.instance
+        c.elements[i].style = job.style
+        let nodes = c.elements[i].nodes
+        let flags = (if job.instance.is_some() { 1u32 } else { 0u32 })
+            | (if c.prototype || job.wind { 2u32 } else { 0u32 })
+            | (if programs_draw && job.vis_eligible && !c.prototype { 4u32 } else { 0u32 })
+            | (if job.foliage { 8u32 } else { 0u32 })
+            | (if clumps && job.style.noted() { 64u32 } else { 0u32 })
+            | ((job.instance ?? 0u32) & 0x00ff_ffffu32) << 8u32
+        upload.push(CutPlacement {
+            row: matrix_rows(job.matrix)
+            control: [cap, flags, std.f32.to_bits(cut_stretch(job.matrix)), limit]
+            span: [nodes[0u64], nodes[1u64], c.elements[i].capacity, scale]
+        })
+    }
+    if rows > 0u64 { c.placements_mirror.send(mut k.dev, c.placements, std.pod.vec_as_bytes<CutPlacement>(upload))? }
+    c.upload = move upload
+    if c.foliage_voxels is .Some(vbuf_cur) {
+        if !c.foliage_groups.is_empty() && vbuf_cur.size >= 16u64 {
+            let vbuf = vbuf_cur
+            let bricks_gpu = Vec.new<FoliageVoxelBrickGpu>()
+            if programs_draw {
+                for i in 0u64..rows {
+                    let job = jobs.rows[i]
+                    let .Some(inst) = job.instance else { continue }
+                    if job.index >= c.foliage_groups.len() { continue }
+                    let grp_bricks: view Vec<art.FoliageVoxelBrick> = c.foliage_groups[job.index]
+                    let flags = if job.foliage || c.prototype { VIS_FOLIAGE_DENSE_BIT } else { 0u32 }
+                    for b in 0u64..grp_bricks.len() {
+                        bricks_gpu.push(FoliageVoxelBrickGpu.from_art(grp_bricks[b], inst, i.to_u32(), flags))
+                    }
+                }
+            }
+            let brick_bytes = std.Pod.pod_size<FoliageVoxelBrickGpu>()
+            let need_bytes = 16u64 + std.num.max(bricks_gpu.len(), 1u64) * brick_bytes
+            if need_bytes > vbuf.size {
+                let grow_bytes = std.num.max(need_bytes, vbuf.size * 2u64)
+                let grown_opt: Option<pe_gpu_abi.Buffer> = try k.buffer(.Geometry, "nanite2 foliage voxels", grow_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+                if grown_opt is .Some(grown) {
+                    k.release_buffer(.Geometry, vbuf)
+                    vbuf = grown
+                    c.foliage_voxels = .Some(grown)
+                    c.foliage_mirror = SentMirror.new(1024u64)
+                    c.bytes = c.weigh() + grown.size
+                } else {
+                    let cap_bricks = (vbuf.size - 16u64) / brick_bytes
+                    bricks_gpu.truncate(cap_bricks)
+                }
+            }
+            let raw = std.mem.take(mut c.foliage_upload)
+            raw.clear()
+            let cnt = bricks_gpu.len().to_u32()
+            // Exact `FoliageVoxelQueue` header matching `vis_raster.wgsl`: `(dispatch_x, dispatch_y, dispatch_z, count)`.
+            push_word(mut raw, std.num.min(cnt, VIS_RASTER_WORKGROUPS))
+            push_word(mut raw, if cnt > 0u32 { 1u32 } else { 0u32 })
+            push_word(mut raw, if cnt > 0u32 { 1u32 } else { 0u32 })
+            push_word(mut raw, cnt)
+            if cnt > 0u32 {
+                let body = std.pod.vec_as_bytes<FoliageVoxelBrickGpu>(bricks_gpu)
+                for bi in 0u64..body.len() { raw.push(body[bi]) }
+            }
+            c.foliage_mirror.send(mut k.dev, vbuf, raw.view_of())?
+            c.foliage_voxel_count = cnt
+            c.foliage_upload = move raw
+        }
+    }
+    c.kept.follow(mut k.dev, c.addresses, c.offsets, c.reading.needed, c.reading.frame)?
+    let places = c.places()
+    let walk = std.mem.replace(mut c.walk, CutWalk {})
+    walk.plan(rows, places, |row: u64| -> CutPart {
+        CutPart { nodes: c.elements[row].nodes, live: c.elements[row].instance.is_some(), posed: c.elements[row].posed() }
+    })
+    walk.write(mut k.dev, c.status, places)?
+    c.walk = move walk
+    if c.skins.is_some() { c.pose(mut k, jobs)? }
+}
+
+/// Skinned placements move the bounds of their nodes on the card where it has their joints, and
+/// here where it does not.
+fn Cuts.pose(mut c: Cuts, mut k: Keeper, jobs: CutJobs) fails { pe_gpu_abi.AbiError } {
+    let rows = c.elements.len()
+    if std.mem.take(mut c.skins) is .Some(own) {
+        let skins = move own
+        skins.upload.clear()
+        for i in 0u64..rows {
+            let joints = if c.elements[i].skinned { jobs.rows[i].joint_base } else { 0u32 }
+            skins.upload.push(CutSkinRow { joints, first: c.elements[i].nodes[0u64], roots: c.elements[i].roots, nodes: c.elements[i].nodes[1u64] })
+        }
+        if rows > 0u64 { skins.meta_mirror.send(mut k.dev, skins.skin_meta, std.pod.vec_as_bytes<CutSkinRow>(skins.upload))? }
+        c.skins = .Some(move skins)
+    }
+    let posed = std.mem.take(mut c.some_records)
+    for i in 0u64..rows {
+        if !c.elements[i].skinned || c.elements[i].instance.is_none() || jobs.rows[i].joint_base != 0u32 { continue }
+        let .Some(at) = c.rest_of.get_cloned(group_key(c.elements[i].slot.to_u64(), c.elements[i].piece.to_u64())) else { continue }
+        let .Some(around) = pose_cut(c.rests[at].records, c.rests[at].bones, c.elements[i].roots, jobs.rows[i].joints, mut posed) else { continue }
+        let first = c.elements[i].nodes[0u64]
+        for j in 0u64..posed.len() {
+            if posed[j].tree[0u64] != CUT_NOTHING { posed[j].tree[0u64] += first }
+            posed[j].tree[1u64] = i.to_u32()
+        }
+        k.dev.queue_write_buffer(c.nodes, first * 64u32, std.pod.vec_as_bytes<CutRecord>(posed))?
+        let floor = c.floor_rows[i]
+        floor.lower = with_fourth(around.min, floor.lower[3u64])
+        floor.upper = with_fourth(around.max, floor.upper[3u64])
+        std.pod.with_bytes<CutFloor, ()>(floor, |bytes| { let _ = (try k.dev.queue_write_buffer(c.floors, i.to_u32() * 176u32, bytes)).is_ok() })
+    }
+    c.some_records = move posed
+}
+
+/// Indices in front of every output, where levels stand unpacked.
+@inline
+pub fn Cuts.front(c: Cuts) -> u64 { c.kept.room }
+
+/// Nodes that the table has room for.
+@inline
+pub fn Cuts.places(c: Cuts) -> u64 { c.nodes.size / 64u64 }
+
+/// Unpacks the levels that found a place, before the first cut of a frame.
+pub fn Cuts.unpack(mut c: Cuts, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, indices: pe_gpu_abi.Buffer) fails { KeepError, pe_gpu_abi.AbiError } {
+    let outputs: Vec<pe_gpu_abi.Buffer> = [c.compacted]
+    if c.again is .Some(a) { outputs.push(a.indices) }
+    if c.casters is .Some(own) { outputs.push(own.compacted) }
+    c.kept.unpack_into(mut k, mut e, indices, outputs)?
+}
+
+/// Empties the counters before a run. The second run of a frame leaves what the first asked of the
+/// shared output, since the depth pass draws all of that.
+pub fn Cuts.clear(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, again: bool) {
+    let asked = (CUT_ASKED * 4u64).to_u32()
+    if again {
+        e.clear_buffer(c.feedback, 0u32, asked)
+        e.clear_buffer(c.feedback, asked + 8u32, 0u32)
+    } else {
+        e.clear_buffer(c.feedback, 0u32, 0u32)
+        c.sieve.clear(mut e, c.status, c.places())
+    }
+    e.clear_buffer(c.sw_queue, 0u32, 16u32)
+}
+
+/// Binds the tables for a view. Groups last until the depth of the view or a table is replaced.
+fn Cuts.bind_view(mut c: Cuts, mut k: Keeper, s: CutSources, z: CutDepth, at: u64) -> CutBound fails { pe_gpu_abi.AbiError } {
+    while c.views.len() <= at { c.views.push(CutViewGroups {}) }
+    if c.views[at].bound is .Some(b) { if c.views[at].depth == .Some(z.depth.lease) { return b } }
+    let leases = std.mem.take(mut c.views[at].leases)
+    k.let_go(leases)
+    leases.clear()
+    let p = c.programs
+    let front = c.kept.room * 4u64
+    let first = CutPair { indices: c.compacted, draws: c.commands }
+    let again = c.again ?? first
+    let rank = [
+        whole(0u32, s.uniform), whole(1u32, c.nodes), whole(2u32, c.placements), whole(3u32, c.addresses)
+        whole(4u32, c.status), whole(9u32, c.feedback), whole(11u32, c.floors), whole(12u32, c.grants)
+    ]
+    let allocate = [
+        whole(2u32, c.placements), behind(7u32, first.indices, front), whole(8u32, first.draws), whole(9u32, c.feedback)
+        whole(11u32, c.floors), whole(12u32, c.grants), whole(18u32, c.sieve.copies)
+    ]
+    let allocate_again = [
+        whole(2u32, c.placements), behind(7u32, again.indices, front), whole(8u32, again.draws), whole(9u32, c.feedback)
+        whole(11u32, c.floors), whole(12u32, c.grants), whole(18u32, c.sieve.copies)
+    ]
+    let compact = [
+        whole(1u32, c.nodes), whole(3u32, c.addresses), whole(4u32, c.status), whole(6u32, s.indices)
+        behind(7u32, first.indices, front), whole(9u32, c.feedback), whole(12u32, c.grants), whole(13u32, c.sw_queue)
+    ]
+    let compact_again = [
+        whole(1u32, c.nodes), whole(3u32, c.addresses), whole(4u32, c.status), whole(6u32, s.indices)
+        behind(7u32, again.indices, front), whole(9u32, c.feedback), whole(12u32, c.grants), whole(13u32, c.sw_queue)
+    ]
+    let skinned: Option<CutPoses> = .None
+    let skin_rows: Option<pe_gpu_abi.Buffer> = .None
+    if c.skins is .Some(own) {
+        if s.joints is .Some(joints) {
+            skinned = .Some(own.bind(mut k.dev, mut leases, joints, c.nodes, c.status, c.floors)?)
+            skin_rows = .Some(own.skin_meta)
+        }
+    }
+    let clumps: Option<ClumpGroups> = .None
+    if c.clumps is .Some(own) {
+        if own.room > 0u64 {
+            clumps = .Some(own.bind(mut k.dev, mut leases, ClumpNeighbours {
+                uniform: s.uniform, placements: c.placements, pages: c.addresses, floors: c.floors, grants: c.grants, draws: c.commands, feedback: c.feedback
+                source: s.indices, out: c.compacted, front: c.kept.room, depth: z.depth, wide: z.wide, joints: s.joints, skins: skin_rows
+            })?)
+        }
+    }
+    let bound = CutBound {
+        foresee: bind_cut(mut k.dev, mut leases, p.foresee, [whole(0u32, s.uniform), whole(2u32, c.placements), whole(3u32, c.addresses), whole(11u32, c.floors), whole(12u32, c.grants)])?
+        sift: bind_cut(mut k.dev, mut leases, p.sift, c.sieve.list(s.uniform, c.nodes, c.blocks, c.placements, c.status, c.grants, c.floors))?
+        classify: bind_cut(mut k.dev, mut leases, p.classify, [whole(0u32, s.uniform), whole(1u32, c.nodes), whole(2u32, c.placements), whole(3u32, c.addresses), whole(4u32, c.status), whole(12u32, c.grants)])?
+        judge: bind_cut(mut k.dev, mut leases, p.judge, [whole(1u32, c.nodes), whole(4u32, c.status)])?
+        rank: [bind_cut(mut k.dev, mut leases, p.rank, rank)?, bind_cut(mut k.dev, mut leases, p.rank_again, rank)?]
+        allocate: [bind_cut(mut k.dev, mut leases, p.allocate, allocate)?, bind_cut(mut k.dev, mut leases, p.allocate_again, allocate_again)?]
+        levels: [
+            bind_cut(mut k.dev, mut leases, p.levels, [whole(6u32, s.indices), behind(7u32, first.indices, front), whole(12u32, c.grants)])?
+            bind_cut(mut k.dev, mut leases, p.levels, [whole(6u32, s.indices), behind(7u32, again.indices, front), whole(12u32, c.grants)])?
+        ]
+        compact: [bind_cut(mut k.dev, mut leases, p.compact, compact)?, bind_cut(mut k.dev, mut leases, p.compact, compact_again)?]
+        reject: bind_cut(mut k.dev, mut leases, p.reject, [
+            whole(0u32, s.uniform), whole(1u32, c.nodes), whole(2u32, c.placements), whole(4u32, c.status), view(5u32, z.depth), view(10u32, z.wide)
+        ])?
+        clumps, skinned
+    }
+    c.views[at] = CutViewGroups { bound: .Some(bound), depth: .Some(z.depth.lease), leases: move leases }
+    bound
+}
+
+/// Makes the cut, in a pass for programs that the caller began. `again` marks the second run of a
+/// frame. It leaves out what the depth of the first run hides, and draws the rest exactly as the
+/// first did. `at` names the view, so that several with a depth of their own do not bind anew in
+/// every frame.
+pub fn Cuts.encode(mut c: Cuts, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, s: CutSources, z: CutDepth, again: bool, at: u64) fails { pe_gpu_abi.AbiError } {
+    let b = c.bind_view(mut k, s, z, at)?
+    let p = c.programs
+    let rows = c.elements.len()
+    let walk = c.sieve.groups
+    let direct = c.walk.direct()
+    let live = if c.clumps is .Some(own) { own.live } else { false }
+    if again {
+        if live {
+            if c.clumps is .Some(own) { if b.clumps is .Some(groups) { own.catch_up(mut e, groups, rows) } }
+            c.end_clumps()
+        }
+        run_program(mut e, p.reject, b.reject)
+    } else {
+        if c.skins is .Some(own) { if b.skinned is .Some(poses) { own.pose_roots(mut e, poses, c.walk.posed(), rows) } }
+        let foresee_groups = c.foresight()
+        if foresee_groups > 0u32 {
+            run_program(mut e, p.foresee, b.foresee)
+            e.dispatch_workgroups(foresee_groups, 1u32, 1u32)
+        }
+        // The second run goes through the same blocks.
+        let groups = c.walk.groups()
+        if groups[0u64] > 0u32 && groups[1u64] > 0u32 {
+            run_program(mut e, p.sift, b.sift)
+            e.dispatch_workgroups(groups[0u64], groups[1u64], 1u32)
+        }
+        if c.skins is .Some(own) { if b.skinned is .Some(poses) { own.pose_rest(mut e, poses, c.native, walk, direct) } }
+        run_program(mut e, p.classify, b.classify)
+    }
+    dispatch_walk(mut e, c.native, walk, direct)
+    run_program(mut e, p.judge, b.judge)
+    dispatch_walk(mut e, c.native, walk, direct)
+    let run = if again { 1u64 } else { 0u64 }
+    c.apart = again
+    if rows > 0u64 {
+        run_program(mut e, if again { p.rank_again } else { p.rank }, b.rank[run])
+        e.dispatch_workgroups(rows.to_u32(), 1u32, 1u32)
+    }
+    if live && !again { if c.clumps is .Some(own) { if b.clumps is .Some(groups) { own.sort_out(mut e, groups) } } }
+    run_program(mut e, if again { p.allocate_again } else { p.allocate }, b.allocate[run])
+    e.dispatch_workgroups(1u32, 1u32, 1u32)
+    if live && !again { if c.clumps is .Some(own) { if b.clumps is .Some(groups) { own.lay_out(mut e, groups, rows) } } }
+    run_program(mut e, p.levels, b.levels[run])
+    dispatch_copies(mut e, c.native, c.sieve.copies, c.output)
+    run_program(mut e, p.compact, b.compact[run])
+    dispatch_walk(mut e, c.native, walk, direct)
+}
+
+fn Cuts.end_clumps(mut c: Cuts) {
+    let .Some(clumps) = std.mem.take(mut c.clumps) else { return }
+    clumps.live = false
+    c.clumps = .Some(move clumps)
+}
+
+/// Workgroups that look at the placements before the walk.
+@inline
+fn Cuts.foresight(c: Cuts) -> u32 {
+    if c.slow { 0u32 } else { ((c.elements.len() + art.CLUSTER_BLOCK - 1u64) / art.CLUSTER_BLOCK).to_u32() }
+}
+
+/// Asks for the counters of this frame, by one of the three numbers from `request` on, and says by
+/// which. Nothing where three answers are still on their way: a picture never waits for one.
+/// Answers go to `Cuts.hear`.
+pub fn Cuts.schedule(mut c: Cuts, mut e: pe_gpu_abi.CommandEncoder, request: u32) -> Option<u32> {
+    for slot in 0u64..CUT_RING {
+        if c.reading.busy[slot] { continue }
+        c.reading.busy[slot] = true
+        c.reading.asked[slot] = c.frame
+        c.reading.asked_casters[slot] = .None
+        let size = c.feedback.size.to_u32()
+        e.copy_buffer_to_buffer(c.feedback, 0u32, c.ring[slot], 0u32, size)
+        if c.casters is .Some(own) {
+            c.reading.asked_casters[slot] = .Some(own.made)
+            e.copy_buffer_to_buffer(own.feedback, 0u32, c.ring[slot], size, own.feedback.size.to_u32())
+        }
+        e.read_later(request + slot.to_u32(), c.ring[slot], 0u32, 2u32 * size)
+        return .Some(request + slot.to_u32())
+    }
+    c.reading.skipped += 1u64
+    .None
+}
+
+/// Bytes of an answer.
+@inline
+pub fn Cuts.answer_bytes(c: Cuts) -> u64 { 2u64 * c.feedback.size }
+
+/// Takes the answer to the question `slot`, 0 to 2, or nothing where the card failed to give one.
+/// A late answer cannot take the place of a newer one.
+pub fn Cuts.hear(mut c: Cuts, slot: u64, answer: [u8]) {
+    if !c.reading.busy[slot] { return }
+    c.reading.busy[slot] = false
+    if answer.len() < c.answer_bytes() {
+        c.reading.errors += 1u64
+        return
+    }
+    // The levels lie behind the pages.
+    let pages = c.offsets.len()
+    c.reading.take_in(slot, answer, pages, pages + c.kept.len())
+}
+
+/// Draws every placement of this frame, or only those of one style. The row of an instance has
+/// `stride` bytes in `instances`.
+pub fn Cuts.draw(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: Option<CutStyle>) {
+    c.draw_with(mut e, instances, stride, style, c.latest())
+}
+
+/// Encodes `count` contiguous `DrawIndexedIndirect` entries starting at `offset_bytes` using
+/// native `OP_MULTI_DRAW_INDIRECT` when supported by the GPU device (or batched `count > 1`),
+/// falling back cleanly to individual `draw_indexed_indirect` calls otherwise.
+pub fn encode_cut_indirect_indexed(
+    mut e: pe_gpu_abi.CommandEncoder,
+    draws: pe_gpu_abi.Buffer,
+    offset_bytes: u32,
+    count: u32,
+    has_mdi: bool,
+) {
+    if count == 0u32 { return }
+    if has_mdi || count > 1u32 {
+        e.multi_draw_indexed_indirect(draws, offset_bytes, count)
+    } else {
+        e.draw_indexed_indirect(draws, offset_bytes)
+    }
+}
+
+/// Replay the instance selection with another topology, for example with
+/// the edge indices computed for the wireframe inspector.
+/// Contiguous draws sharing the same instance binding are coalesced into one `OP_MULTI_DRAW_INDIRECT`
+/// batch; single draws also emit `OP_MULTI_DRAW_INDIRECT` when the GPU device supports native MDI.
+fn Cuts.draw_with(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: Option<CutStyle>, pair: (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)) {
+    let (indices, draws) = pair
+    e.set_index_buffer(indices, .U32, 0u32, 0u32)
+    let slot = if c.prototype { 1u32 } else { 0u32 }
+    let i = 0u64
+    let n = c.elements.len()
+    while i < n {
+        let .Some(instance) = c.elements[i].instance else { i += 1u64; continue }
+        if style is .Some(only) { if only != c.elements[i].style { i += 1u64; continue } }
+        let start = i
+        i += 1u64
+        while i < n {
+            if c.elements[i].instance != .Some(instance) { break }
+            if style is .Some(only) { if only != c.elements[i].style { break } }
+            i += 1u64
+        }
+        e.set_vertex_buffer(slot, instances, stride * instance, stride)
+        encode_cut_indirect_indexed(mut e, draws, (start * CUT_COMMAND).to_u32(), (i - start).to_u32(), c.has_mdi)
+    }
+}
+
+/// The styles of the placements of this frame, each once.
+fn Cuts.styles(c: Cuts) -> Vec<CutStyle> {
+    let out: Vec<CutStyle> = []
+    for i in 0u64..c.elements.len() {
+        if c.elements[i].instance is .Some(_) && !out.contains(c.elements[i].style) { out.push(c.elements[i].style) }
+    }
+    out
+}
+
+/// Draws the clumps of one style that the second run found in sight after all.
+pub fn Cuts.draw_late(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: CutStyle) {
+    e.set_index_buffer(c.compacted, .U32, 0u32, 0u32)
+    // They stand behind the draws of the first run.
+    let after = c.commands.size / 2u64
+    let i = 0u64
+    let n = c.elements.len()
+    while i < n {
+        let .Some(instance) = c.elements[i].instance else { i += 1u64; continue }
+        if c.elements[i].style != style || c.elements[i].apex.is_empty() { i += 1u64; continue }
+        let start = i
+        i += 1u64
+        while i < n {
+            if c.elements[i].instance != .Some(instance) || c.elements[i].style != style || c.elements[i].apex.is_empty() { break }
+            i += 1u64
+        }
+        e.set_vertex_buffer(0u32, instances, stride * instance, stride)
+        encode_cut_indirect_indexed(mut e, c.commands, (after + start * CUT_COMMAND).to_u32(), (i - start).to_u32(), c.has_mdi)
+    }
+}

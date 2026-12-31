@@ -1,0 +1,92 @@
+/// Tests of sources that live on the card.
+namespace pe_vfx
+
+test "w13b5_gpu_sim_source_1m_zero_cpu_alloc_and_small_capacity_activation" {
+    // 1. Direct `emitter_json_from_source` propagates `gpuSim` truthfully
+    let src_on = VfxSourceComponent.default()
+    src_on.capacity = 256u32
+    src_on.gpu_sim = true
+    let em_on = emitter_json_from_source("test_src", src_on)
+    assert jget_or_null(em_on, "gpuSim").as_bool().unwrap_or(false)
+
+    let src_off = VfxSourceComponent.default()
+    src_off.capacity = 256u32
+    src_off.gpu_sim = false
+    let em_off = emitter_json_from_source("test_src", src_off)
+    assert !jget_or_null(em_off, "gpuSim").as_bool().unwrap_or(true)
+
+    // 2. Small-capacity (< 4096) `vfx.Source` with `gpuSim: true` activates GPU Niagara; `gpuSim: false` stays CPU!
+    let proj_small = VfxProjectView.default()
+    let e_small = VfxEntityView.new("small_gpu")
+    let _ = e_small.plugin_data.insert(COMP_VFX_SOURCE.clone(), parse_json_str(r#"{"rate":60,"capacity":256,"burst":64,"gpuSim":true}"#)?)
+    proj_small.entities.push(move e_small)
+    let b_small = compile_project_vfx(proj_small)?
+    assert b_small.gpu_sim_mask == 1u32
+    let st_small = VfxState.from_bundle(move b_small, 11u32, ["small_gpu"])
+    assert st_small.has_niagara_emitters()
+    let req_small = vfx_state_requests_niagara(st_small)
+    assert req_small is .Some(_)
+    if req_small is .Some(r) {
+        assert r.capacity == 256u32
+        assert (r.flags & NIAGARA_FLAG_DEPTH_COLLIDE) != 0u32
+    }
+
+    let proj_cpu = VfxProjectView.default()
+    let e_cpu = VfxEntityView.new("small_cpu")
+    let _ = e_cpu.plugin_data.insert(COMP_VFX_SOURCE.clone(), parse_json_str(r#"{"rate":60,"capacity":256,"burst":16,"gpuSim":false}"#)?)
+    proj_cpu.entities.push(move e_cpu)
+    let b_cpu = compile_project_vfx(proj_cpu)?
+    assert b_cpu.gpu_sim_mask == 0u32
+    let st_cpu = VfxState.from_bundle(move b_cpu, 12u32, ["small_cpu"])
+    assert !st_cpu.has_niagara_emitters()
+    assert vfx_state_requests_niagara(st_cpu) is .None
+
+    // 3. 1,000,000-capacity `"gpuSim": true` `vfx.Source` allocates < 1 MiB on CPU (NOT 160 MiB + 80 MiB/tick!)
+    let proj_1m = VfxProjectView.default()
+    let e_1m = VfxEntityView.new("mega_sparks")
+    let _ = e_1m.plugin_data.insert(
+        COMP_VFX_SOURCE.clone(),
+        parse_json_str(r#"{"rate":100000,"capacity":1000000,"burst":500000,"velocity":[0,4,0],"acceleration":[0,-9.81,0],"gpuSim":true}"#)?,
+    )
+    proj_1m.entities.push(move e_1m)
+    let b_1m = compile_project_vfx(proj_1m)?
+    assert b_1m.gpu_sim_mask == 1u32
+    assert b_1m.compiled.plan.emitters[0u64].capacity == 1_000_000u32
+
+    let bytes_before = std.perf.heap_bytes()
+    let st_1m = VfxState.from_bundle(move b_1m, 77u32, ["mega_sparks"])
+    st_1m.register_entity("mega_sparks", EntityTransform {
+        translation: [1.0f32, 2.0f32, 3.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    })
+    let env = VfxWorldEnv.from_state(st_1m, 1u32)
+    for tick in 1u32..11u32 {
+        env.tick = tick
+        st_1m.step_tick_env(tick, mut env)?
+    }
+    let bytes_used = std.perf.heap_bytes() - bytes_before
+    assert st_1m.runtime.particles.len() == 1u64
+    assert st_1m.packed_rows.view().len() == 0u64
+    assert st_1m.packed_extras.view().len() == 0u64
+    assert bytes_used < 1_048_576u64 // strictly < 1 MiB across creation + 10 ticks!
+    let req_1m = vfx_state_requests_niagara(st_1m)
+    assert req_1m is .Some(_)
+    if req_1m is .Some(r) { assert r.capacity == 1_000_000u32 }
+
+    // 4. Multi-emitter scene with 2 simultaneous Niagara emitters -> BOTH emitted!
+    let proj_multi = VfxProjectView.default()
+    let e_a = VfxEntityView.new("sparks_a")
+    let _ = e_a.plugin_data.insert(COMP_VFX_SOURCE.clone(), parse_json_str(r#"{"rate":500,"capacity":1024,"color":[1,0.5,0.1,1],"gpuSim":true}"#)?)
+    let e_b = VfxEntityView.new("embers_b")
+    let _ = e_b.plugin_data.insert(COMP_VFX_SOURCE.clone(), parse_json_str(r#"{"rate":800,"capacity":2048,"color":[0.2,0.7,1.0,1],"gpuSim":true}"#)?)
+    proj_multi.entities.push(move e_a)
+    proj_multi.entities.push(move e_b)
+    let b_multi = compile_project_vfx(proj_multi)?
+    assert b_multi.gpu_sim_mask == 3u32
+    let st_multi = VfxState.from_bundle(move b_multi, 99u32, ["sparks_a", "embers_b"])
+    let reqs_multi = vfx_state_niagara_requests(st_multi)
+    assert reqs_multi.len() == 2u64
+    assert reqs_multi[0u64].emitter_idx == 0u64 && reqs_multi[0u64].capacity == 1024u32
+    assert reqs_multi[1u64].emitter_idx == 1u64 && reqs_multi[1u64].capacity == 2048u32
+}

@@ -1,0 +1,544 @@
+/// Preparing the scene, the lights and the stages for a frame.
+namespace pe_ray_tracing
+
+// --- Per-Frame Synchronization & Zero-Copy Scene Upload From `Painter` + `Picture` ---
+
+priv fn RayTracingLightingExt.build_hwrt_scene(
+    mut p: RayTracingLightingExt,
+    mut k: pe_render.Keeper,
+    painter: view pe_render.Painter,
+    picture: pe_render.Picture,
+    digest: u64,
+) fails { pe_gpu_abi.AbiError } {
+    if p.hwrt_override_locked && !(p.hwrt_tlas is .None) { return }
+    let rebuild = (p.hwrt_tlas is .None) || p.hwrt_scene_digest != digest
+    if !rebuild { return }
+    let dummy_enc = pe_gpu_abi.CommandEncoder.new()
+    p.release_hwrt_with_keeper(mut k, mut dummy_enc)
+
+    let meshes: view Vec<art.PrimitiveMesh> = picture.models.meshes
+    let placed: view Vec<pe_render.Placed> = picture.models.placed
+    let tm: view pe_render.TraceMesh = painter.traced_scene().mesh
+    let max_inst = std.num.max((placed.len() + tm.placed.len() + 32u64).to_u32(), 256u32)
+    let mgr = HwrtTlasManager.create(mut k, max_inst) catch {
+        pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+        pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+        err => fail err
+    }
+
+    // 1. Static scenery mesh
+    let s_verts: view Vec<art.Vertex> = picture.scenery.mesh.verts
+    let s_idx: view Vec<u32> = picture.scenery.mesh.indices
+    let has_scenery = !s_verts.is_empty() && s_idx.len() >= 3u64
+    if has_scenery {
+        let pos = Vec.with_capacity<[f32; 3]>(s_verts.len())
+        for vi in 0u64..s_verts.len() { pos.push(s_verts[vi].pos) }
+        let sm_idx = mgr.add_static_mesh(mut k, "scene_scenery", pos.view_of(), s_idx.view_of(), true) catch {
+            pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+            pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+            err => fail err
+        }
+        let _ = mgr.add_static_instance(HwrtStaticInstance {
+            mesh_idx: sm_idx, custom_id: 0u32, mask: HWRT_MASK_STATIC, world: picture.scenery.mesh.xf,
+        })
+    }
+
+    // 2. Placed static + skinned models
+    let mesh_to_blas = Vec.filled<Option<u32>>(meshes.len(), .None)
+    for pi in 0u64..placed.len() {
+        let one = placed[pi]
+        let midx = one.mesh.to_u64()
+        if midx >= meshes.len() { continue }
+        let mesh: view art.PrimitiveMesh = meshes[midx]
+        let mverts: view Vec<art.ModelVertex> = mesh.vertices
+        let midxs: view Vec<u32> = mesh.indices
+        if mverts.is_empty() || midxs.len() < 3u64 { continue }
+        if one.joints > 0u32 && !picture.models.joints.is_empty() {
+            let rest = Vec.with_capacity<HwrtRestVertexGpu>(mverts.len())
+            for vi in 0u64..mverts.len() {
+                let mv = mverts[vi]
+                let nx = mv.normal[0u64].to_f32() / 127.0f32
+                let ny = mv.normal[1u64].to_f32() / 127.0f32
+                let nz = mv.normal[2u64].to_f32() / 127.0f32
+                rest.push(HwrtRestVertexGpu {
+                    pos_u: f32x4(mv.pos[0u64], mv.pos[1u64], mv.pos[2u64], mv.uv[0u64])
+                    nrm_v: f32x4(nx, ny, nz, mv.uv[1u64])
+                    joints: u32x4(mv.joints[0u64].to_u32(), mv.joints[1u64].to_u32(), mv.joints[2u64].to_u32(), mv.joints[3u64].to_u32())
+                    weights: f32x4(mv.weights[0u64].to_f32() / 255.0f32, mv.weights[1u64].to_f32() / 255.0f32, mv.weights[2u64].to_f32() / 255.0f32, mv.weights[3u64].to_f32() / 255.0f32)
+                })
+            }
+            let j_base = (one.joints - 1u32).to_u64()
+            let j_cnt = if j_base < picture.models.joints.len() { std.num.min(picture.models.joints.len() - j_base, 128u64).to_u32() } else { 1u32 }
+            let ch_idx = mgr.add_skinned_character(mut k, HwrtSkinnedDesc {
+                label: "skinned_${pi}", custom_id: one.tag, mask: HWRT_MASK_SKINNED, joint_count: std.num.max(j_cnt, 1u32), world: one.place,
+            }, rest.view_of(), midxs.view_of()) catch {
+                pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                err => fail err
+            }
+            if j_base < picture.models.joints.len() {
+                let end_j = std.num.min(j_base + j_cnt.to_u64(), picture.models.joints.len())
+                let slice_j = [picture.models.joints[ji] for ji in j_base..end_j]
+                mgr.skinned_characters[ch_idx.to_u64()].upload_pose_mats(mut k.dev, slice_j.view_of())?
+            }
+        } else {
+            let blas_id = match mesh_to_blas[midx] {
+                .Some(id) => id
+                .None => {
+                    let pos = Vec.with_capacity<[f32; 3]>(mverts.len())
+                    for vi in 0u64..mverts.len() { pos.push(mverts[vi].pos) }
+                    let created = mgr.add_static_mesh(mut k, "scene_model_${midx}", pos.view_of(), midxs.view_of(), !one.look.clear()) catch {
+                        pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                        pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                        err => fail err
+                    }
+                    mesh_to_blas[midx] = .Some(created)
+                    created
+                }
+            }
+            let _ = mgr.add_static_instance(HwrtStaticInstance {
+                mesh_idx: blas_id, custom_id: (pi + 1u64).to_u32(), mask: HWRT_MASK_STATIC, world: one.place,
+            })
+        }
+    }
+
+    // 3. Authored glTF / ScenePages / LiveModels BLASes from `TracedScene`
+    if (!painter.scene.is_empty() || placed.is_empty()) && !tm.placed.is_empty() && !tm.model_rows.is_empty() {
+        let start_inst = if has_scenery && tm.visual_offset > 0u64 && tm.visual_offset <= tm.placed.len() {
+            tm.visual_offset
+        } else {
+            0u64
+        }
+        let base_cap = tm.tree_capacity.to_u64()
+        let shape_to_blas = Vec.filled<Option<u32>>(tm.shapes.len(), .None)
+        for ii in start_inst..tm.placed.len() {
+            let inst = tm.placed[ii]
+            if !inst.active { continue }
+            let sidx = inst.model.to_u64()
+            if sidx >= tm.shapes.len() { continue }
+            let blas_id = match shape_to_blas[sidx] {
+                .Some(id) => id
+                .None => {
+                    let shape = tm.shapes[sidx]
+                    if shape.first.to_u64() < base_cap || shape.end.to_u64() <= shape.first.to_u64() { continue }
+                    let at = shape.first.to_u64() - base_cap
+                    let stop = std.num.min(shape.end.to_u64() - base_cap, tm.model_rows.len())
+                    let pos = Vec.new<[f32; 3]>()
+                    let idxs = Vec.new<u32>()
+                    let cur = at
+                    while cur < stop && pos.len() < 196608u64 {
+                        let count = tm.model_rows[cur].hi[3u64].to_u64()
+                        for rk in (cur + 1u64)..std.num.min(cur + 1u64 + count, stop) {
+                            let r = tm.model_rows[rk]
+                            let v0 = [r.lo[0u64], r.lo[1u64], r.lo[2u64]]
+                            let v1 = [r.lo[0u64] + r.hi[0u64], r.lo[1u64] + r.hi[1u64], r.lo[2u64] + r.hi[2u64]]
+                            let v2 = [r.lo[0u64] + r.last[0u64], r.lo[1u64] + r.last[1u64], r.lo[2u64] + r.last[2u64]]
+                            let b = pos.len().to_u32()
+                            pos.push(v0); pos.push(v1); pos.push(v2)
+                            idxs.push(b); idxs.push(b + 1u32); idxs.push(b + 2u32)
+                        }
+                        cur += 1u64 + count
+                    }
+                    if idxs.len() < 3u64 { continue }
+                    let created = mgr.add_static_mesh(mut k, "scene_pages_shape_${sidx}", pos.view_of(), idxs.view_of(), true) catch {
+                        pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                        pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                        err => fail err
+                    }
+                    shape_to_blas[sidx] = .Some(created)
+                    created
+                }
+            }
+            let _ = mgr.add_static_instance(HwrtStaticInstance {
+                mesh_idx: blas_id, custom_id: inst.tag, mask: HWRT_MASK_STATIC, world: inst.world,
+            })
+        }
+    }
+
+    // 4. Fallback to unified `scene_bvh.tris` or ground plane so TLAS always has valid geometry
+    if mgr.static_instances.is_empty() && mgr.skinned_characters.is_empty() {
+        if painter.extras.w10.scene_bvh is .Some(bvh) && !bvh.tris.is_empty() {
+            let tri_lim = std.num.min(bvh.tris.len(), 32768u64)
+            let pos = Vec.with_capacity<[f32; 3]>(tri_lim * 3u64)
+            let idxs = Vec.with_capacity<u32>(tri_lim * 3u64)
+            for ti in 0u64..tri_lim {
+                let tr = bvh.tris[ti]
+                let v0 = tr.v0_mat.to_array()
+                let e1 = tr.e1_area.to_array()
+                let e2 = tr.e2_pad.to_array()
+                let b = pos.len().to_u32()
+                pos.push([v0[0u64], v0[1u64], v0[2u64]])
+                pos.push([v0[0u64] + e1[0u64], v0[1u64] + e1[1u64], v0[2u64] + e1[2u64]])
+                pos.push([v0[0u64] + e2[0u64], v0[1u64] + e2[1u64], v0[2u64] + e2[2u64]])
+                idxs.push(b); idxs.push(b + 1u32); idxs.push(b + 2u32)
+            }
+            let mesh_idx = mgr.add_static_mesh(mut k, "scene_bvh_hwrt", pos.view_of(), idxs.view_of(), true) catch {
+                pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                err => fail err
+            }
+            let _ = mgr.add_static_instance(HwrtStaticInstance {
+                mesh_idx, custom_id: 0u32, mask: HWRT_MASK_STATIC, world: pe_math.Mat4.identity(),
+            })
+        } else {
+            let ground_verts: [[f32; 3]; 4] = [
+                [-40.0f32, 0.0f32, -40.0f32], [40.0f32, 0.0f32, -40.0f32],
+                [ 40.0f32, 0.0f32,  40.0f32], [-40.0f32, 0.0f32,  40.0f32],
+            ]
+            let ground_idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+            let mesh_idx = mgr.add_static_mesh(mut k, "scene_hwrt_fallback", ground_verts, ground_idx, true) catch {
+                pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                err => fail err
+            }
+            let _ = mgr.add_static_instance(HwrtStaticInstance {
+                mesh_idx, custom_id: 0u32, mask: HWRT_MASK_STATIC, world: pe_math.Mat4.identity(),
+            })
+        }
+    }
+    p.hwrt_tlas = .Some(move mgr)
+    p.hwrt_scene_digest = digest
+}
+
+fn RayTracingLightingExt.ensure_mega_lights_with_keeper(
+    mut p: RayTracingLightingExt,
+    mut k: pe_render.Keeper,
+    w: u32,
+    h: u32,
+) fails { pe_gpu_abi.AbiError } {
+    let recreate = match p.mega_lights {
+        .Some(ml) => ml.gpu.width != w || ml.gpu.height != h
+        .None => true
+    }
+    if !recreate { return }
+    p.release_mega_lights_with_keeper(mut k)
+    let made = match p.subgroups_override {
+        .Some(sg) => MegaLightsLiveStage.create_with_subgroups(
+            mut k, w, h, sg, RestirDiConfig.default(), 1024u32, 256u32, [32u32, 18u32, 16u32],
+        ) catch {
+            pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+            pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+            pe_render.ShaderError.Mark { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+            err => fail err
+        }
+        .None => MegaLightsLiveStage.create(mut k, w, h) catch {
+            pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+            pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+            pe_render.ShaderError.Mark { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+            err => fail err
+        }
+    }
+    p.mega_lights = .Some(move made)
+}
+
+fn RayTracingLightingExt.ensure_rt_translucency_with_keeper(
+    mut p: RayTracingLightingExt,
+    mut k: pe_render.Keeper,
+    rw: u32,
+    rh: u32,
+    bvh_rows_hint: u64,
+) fails { pe_gpu_abi.AbiError } {
+    let recreate = match p.rt_translucency {
+        .Some(st) => st.width != rw || st.height != rh
+        .None => true
+    }
+    if !recreate { return }
+    p.release_rt_translucency_with_keeper(mut k)
+    let cfg = RtTranslucencyConfig.default_for(rw, rh)
+    let bvh_cap = std.num.max(bvh_rows_hint, 64u64)
+    let stage = RtTranslucencyStage.new(mut k, cfg, bvh_cap, p.staged_shared_rc) catch {
+        pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+        pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+        err => fail err
+    }
+    if !p.rt_surfaces.is_empty() {
+        stage.upload_surfaces(mut k.dev, p.rt_surfaces.view_of())?
+    }
+    p.rt_translucency = .Some(move stage)
+}
+
+/// Synchronizes all RT toggles and uploads dirty-gated scene geometry (`GiPtBvh`, `TracedScene`,
+/// lamps, `SKIN_REPLACED` deformed BLAS views, and `RadianceCache`) directly from `Painter` + `Picture`.
+/// Strictly O(1) dormant (`0` GPU allocations, `0` heap allocations) when all RT toggles are OFF.
+pub fn RayTracingLightingExt.prepare_from_painter(
+    mut p: RayTracingLightingExt,
+    mut dev: pe_gpu_abi.GpuDevice,
+    mut painter: pe_render.Painter,
+    picture: pe_render.Picture,
+) fails { pe_gpu_abi.AbiError } {
+    let t = painter.render_toggles()
+    let want_hwrt = t.hwrt_tlas
+    let want_ml = painter.mega_lights_mode()
+    let want_restir = t.restir_gi_pt
+    let want_nrc = t.restir_gi_pt && t.neural_radiance_cache
+    let want_rt = t.rt_translucency
+    let want_any = want_hwrt || want_ml || want_restir || want_rt
+
+    if !want_any {
+        if p.has_any_gpu() || p.is_any_enabled() {
+            pe_plugin.LightingExtension.retire(mut p, mut dev)
+        }
+        p.hwrt_tlas_enabled = false
+        p.mega_lights_enabled = false
+        p.restir_gi_pt_enabled = false
+        p.nrc_enabled = false
+        p.rt_translucency_enabled = false
+        return
+    }
+
+    // Release any individual sub-stage that was dynamically turned OFF
+    if !want_hwrt && !(p.hwrt_tlas is .None) { p.release_hwrt_on_dev(mut dev) }
+    if !want_ml && !(p.mega_lights is .None) { p.release_mega_lights_on_dev(mut dev) }
+    if !want_restir && (!(p.restir_gi_res is .None) || !(p.restir_pt_res is .None) || !(p.restir_bridge is .None)) {
+        p.release_restir_on_dev(mut dev)
+    }
+    if !want_rt && !(p.rt_translucency is .None) { p.release_rt_translucency_on_dev(mut dev) }
+
+    p.hwrt_tlas_enabled = want_hwrt
+    p.mega_lights_enabled = want_ml
+    p.restir_gi_pt_enabled = want_restir
+    p.nrc_enabled = want_nrc
+    p.rt_translucency_enabled = want_rt
+    p.lamps_enabled = t.lamps
+    p.fog_enabled = t.fog
+    p.svgf_realtime = t.svgf_realtime
+
+    let drawn = painter.drawn_size()
+    let w = std.num.max(drawn[0u64], 1u32)
+    let h = std.num.max(drawn[1u64], 1u32)
+    p.staged_lens = .Some(pe_render.Lens { width: w, height: h, ..picture.lens })
+    p.staged_prev_lens = painter.prev_lens_opt()
+    p.staged_sun_dir = .Some(picture.sky.sun.truncate())
+    p.staged_sun_strength = picture.sky.sun.w
+    p.staged_water_y = picture.now.weather.w
+    p.staged_blank_view_id = painter.blank_flat_view_id()
+    p.staged_frame_count = painter.frame_count()
+    p.staged_shared_rc = .Some(painter.radiance_cache_buffer())
+
+    // Ensure shared real-scene triangle BVH is up to date when HWRT, MegaLights, or ReSTIR GI/PT needs it
+    let scene_digest = 0u64
+    if want_hwrt || want_ml || want_restir {
+        painter.prepare_scene_bvh_cache(picture)
+        scene_digest = painter.scene_bvh_digest()
+        if painter.extras.w10.scene_bvh is .Some(bvh) {
+            p.staged_bvh_counts = [
+                bvh.tris.len().to_u32(),
+                bvh.nodes.len().to_u32(),
+                bvh.materials.len().to_u32(),
+            ]
+            if scene_digest != p.staged_emissive_digest {
+                let (em_lights, em_cdf, em_content_dig) = rt_extract_emissive_from_bvh(bvh)
+                p.staged_emissive_lights = move em_lights
+                p.emissive_cdf = move em_cdf
+                let (b_lo, b_hi) = rt_scene_bvh_bounds(bvh)
+                p.staged_bvh_min = b_lo
+                p.staged_bvh_max = b_hi
+                p.staged_emissive_digest = scene_digest
+                p.staged_emissive_content_digest = em_content_dig
+            }
+        }
+    }
+
+    // Collect live per-frame dynamic inputs (O(1) empty when unused)
+    if want_hwrt {
+        p.staged_deformed_views.clear()
+        p.staged_motion_buf_id = painter.living_motion_buffer_id()
+        p.staged_joint_mats = painter.collect_living_joint_mats()
+    }
+    if want_ml && t.lamps {
+        p.staged_lamps = painter.collect_lamp_rows(picture)
+        p.staged_particle_lights = painter.collect_particle_lights()
+        let has_bvh_tris = match painter.extras.w10.scene_bvh {
+            .Some(bvh) => !bvh.tris.is_empty()
+            .None => false
+        }
+        p.staged_occluders.clear()
+        if !has_bvh_tris {
+            let (still_c, moving_c) = painter.collect_lamp_casters()
+            let occ = restir_occluders_from_lamp_casters(still_c.view_of(), moving_c.view_of())
+            let push_proxies = |src: [art.BoxProxy], mut dst: Vec<RestirOccluder>| {
+                for i in 0u64..src.len() {
+                    if dst.len() >= 256u64 { break }
+                    let b = src[i]
+                    let lo = pe_math.vec3(b.min[0u64], b.min[1u64], b.min[2u64])
+                    let hi = pe_math.vec3(b.max[0u64], b.max[1u64], b.max[2u64])
+                    if hi.x > lo.x + 1.0e-4f32 && hi.y > lo.y + 1.0e-4f32 && hi.z > lo.z + 1.0e-4f32 {
+                        dst.push(RestirOccluder.aabb(lo, hi))
+                    }
+                }
+            }
+            push_proxies(picture.still.view_of(), mut occ)
+            push_proxies(painter.light_proxy_boxes(), mut occ)
+            push_proxies(picture.extra_boxes.view_of(), mut occ)
+            p.staged_occluders = move occ
+        }
+    }
+
+    // Perform dirty-gated zero-copy GPU uploads directly from `painter.extras.w10.scene_bvh` & `painter.traced_scene()`!
+    let sk = p.take_or_make_keeper()
+    sk.swap_device(mut dev)
+    defer { sk.flush_and_restore_device(mut dev); p.scratch_keeper = .Some(move sk) }
+
+    // 1. HWRT static/skinned BLAS build (skipped on steady frames or when locked override is active)
+    if want_hwrt {
+        p.build_hwrt_scene(mut sk, painter, picture, scene_digest)?
+    }
+
+    // 2. MegaLights dirty-gated scene BVH upload (0 copies of GiPtBvh!)
+    if want_ml && t.lamps {
+        p.ensure_mega_lights_with_keeper(mut sk, w, h)?
+        if painter.extras.w10.scene_bvh is .Some(bvh) && !bvh.tris.is_empty() {
+            if std.mem.replace(mut p.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(st_in) {
+                let st = move st_in
+                let up_err: Option<pe_gpu_abi.AbiError> = .None
+                if !p.mega_bvh_uploaded || p.mega_bvh_digest != scene_digest || !st.gpu.use_scene_bvh {
+                    st.update_scene_bvh(mut sk, bvh) catch {
+                        pe_render.KeepError.Full { .. } => { up_err = .Some(pe_gpu_abi.AbiError.LeaseCapacity) }
+                        pe_render.KeepError.Format { .. } => { up_err = .Some(pe_gpu_abi.AbiError.InvalidLayout) }
+                        err => { up_err = .Some(err) }
+                    }
+                    if up_err is .None {
+                        p.mega_bvh_digest = scene_digest
+                        p.mega_bvh_uploaded = true
+                        p.mega_bvh_uploads += 1u32
+                    }
+                }
+                p.mega_lights = .Some(move st)
+                if up_err is .Some(err) { fail err }
+            }
+        }
+    }
+
+    // 3. ReSTIR GI/PT dirty-gated scene BVH upload (0 copies of GiPtBvh!)
+    if want_restir {
+        let n_tris = std.num.max(p.staged_bvh_counts[0u64], 1u32)
+        let n_nodes = std.num.max(p.staged_bvh_counts[1u64], 1u32)
+        let n_mats = std.num.max(p.staged_bvh_counts[2u64], 1u32)
+        if p.restir_use_pt {
+            if p.restir_pt_pipes is .None {
+                p.restir_pt_pipes = .Some(RestirPtPipelines.new(mut sk.dev)?)
+            }
+            let need_res = match p.restir_pt_res {
+                .Some(r) => r.width != w || r.height != h || r.max_tris < n_tris || r.max_nodes < n_nodes || r.max_mats < n_mats
+                .None => true
+            }
+            if need_res {
+                if std.mem.replace(mut p.restir_pt_res, Option<RestirPtGpuResources>.None) is .Some(old_r) {
+                    old_r.leave(mut sk)
+                }
+                if p.restir_pt_pipes is .Some(pipes) {
+                    let made = RestirPtGpuResources.new(mut sk, pipes, w, h, n_tris, n_nodes, n_mats) catch {
+                        pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                        pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                        err => fail err
+                    }
+                    p.restir_pt_res = .Some(move made)
+                    p.restir_bvh_digest = 0u64
+                }
+            }
+            if p.restir_bvh_digest != scene_digest {
+                if std.mem.replace(mut p.restir_pt_res, Option<RestirPtGpuResources>.None) is .Some(res_in) {
+                    let res = move res_in
+                    let pt_err: Option<pe_gpu_abi.AbiError> = .None
+                    if painter.extras.w10.scene_bvh is .Some(bvh) {
+                        let ur = try res.upload_scene(mut sk.dev, bvh)
+                        if ur is .Err(err) { pt_err = .Some(err) }
+                    }
+                    p.restir_pt_res = .Some(move res)
+                    if pt_err is .Some(err) { fail err }
+                    p.restir_bvh_digest = scene_digest
+                }
+            }
+        } else {
+            if p.restir_gi_pipes is .None {
+                p.restir_gi_pipes = .Some(RestirGiPipelines.new(mut sk.dev)?)
+            }
+            let need_res = match p.restir_gi_res {
+                .Some(r) => r.width != w || r.height != h || r.max_tris < n_tris || r.max_nodes < n_nodes || r.max_mats < n_mats
+                .None => true
+            }
+            if need_res {
+                if std.mem.replace(mut p.restir_gi_res, Option<RestirGiGpuResources>.None) is .Some(old_r) {
+                    old_r.leave(mut sk)
+                }
+                if p.restir_gi_pipes is .Some(pipes) {
+                    let made = RestirGiGpuResources.new(mut sk, pipes, w, h, n_tris, n_nodes, n_mats) catch {
+                        pe_render.KeepError.Full { .. } => fail pe_gpu_abi.AbiError.LeaseCapacity
+                        pe_render.KeepError.Format { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+                        err => fail err
+                    }
+                    p.restir_gi_res = .Some(move made)
+                    p.restir_bvh_digest = 0u64
+                }
+            }
+            if p.restir_bvh_digest != scene_digest {
+                if std.mem.replace(mut p.restir_gi_res, Option<RestirGiGpuResources>.None) is .Some(res_in) {
+                    let res = move res_in
+                    let gi_err: Option<pe_gpu_abi.AbiError> = .None
+                    if painter.extras.w10.scene_bvh is .Some(bvh) {
+                        let ur = try res.upload_scene(mut sk.dev, bvh)
+                        if ur is .Err(err) { gi_err = .Some(err) }
+                    }
+                    p.restir_gi_res = .Some(move res)
+                    if gi_err is .Some(err) { fail err }
+                    p.restir_bvh_digest = scene_digest
+                }
+            }
+        }
+    }
+
+    // 4. RT Translucency dirty-gated TracedScene BVH upload (0 copies of TracedScene!)
+    if want_rt {
+        let traced: view pe_render.TracedScene = painter.traced_scene()
+        p.ensure_rt_translucency_with_keeper(mut sk, w, h, traced.mesh.rows.len())?
+        let traced_digest = painter.traced_scene_digest()
+        let has_traced = !traced.mesh.rows.is_empty()
+            || (traced.mesh.tree > 0u32 && !traced.mesh.model_rows.is_empty())
+        if has_traced && traced_digest != p.rt_scene_digest {
+            if std.mem.replace(mut p.rt_translucency, Option<RtTranslucencyStage>.None) is .Some(st_in) {
+                let st = move st_in
+                let up_err: Option<pe_gpu_abi.AbiError> = .None
+                st.upload_traced_scene(mut sk, traced) catch {
+                    pe_render.KeepError.Full { .. } => { up_err = .Some(pe_gpu_abi.AbiError.LeaseCapacity) }
+                    pe_render.KeepError.Format { .. } => { up_err = .Some(pe_gpu_abi.AbiError.InvalidLayout) }
+                    err => { up_err = .Some(err) }
+                }
+                p.rt_translucency = .Some(move st)
+                if up_err is .Some(err) { fail err }
+                p.rt_scene_uploaded_rows = traced.mesh.rows.len()
+                p.rt_scene_digest = traced_digest
+            }
+        }
+    }
+}
+
+fn RayTracingLightingExt.resolved_lens(p: view RayTracingLightingExt, srv: view pe_plugin.SceneRenderView, w: u32, h: u32) -> pe_render.Lens {
+    match p.staged_lens {
+        .Some(l) => pe_render.Lens { width: w, height: h, ..l }
+        .None => pe_render.Lens {
+            eye: pe_math.Vec3.from_array(srv.eye)
+            target: pe_math.Vec3.from_array(srv.target)
+            fov: if srv.fov_deg > 1.0f32 { srv.fov_deg } else { 60.0f32 }
+            near: pe_math.f32_max(srv.near_m, 1.0e-3f32)
+            far: pe_math.f32_max(srv.far_m, pe_math.f32_max(srv.near_m, 1.0e-3f32) + 1.0f32)
+            width: w
+            height: h
+            seconds: srv.seconds
+        }
+    }
+}
+
+fn RayTracingLightingExt.collect_extra_lights(p: view RayTracingLightingExt, include_emissive_tris: bool) -> Vec<RestirLight> {
+    let base_cap = p.area_lights.len() + (if include_emissive_tris { p.staged_emissive_lights.len() } else { 0u64 }) + p.staged_particle_lights.len()
+    let out = Vec.with_capacity<RestirLight>(base_cap)
+    for ai in 0u64..p.area_lights.len() { out.push(p.area_lights[ai]) }
+    if include_emissive_tris {
+        for ei in 0u64..p.staged_emissive_lights.len() { out.push(p.staged_emissive_lights[ei]) }
+    }
+    for pi in 0u64..p.staged_particle_lights.len() {
+        if out.len() >= 1024u64 { break }
+        let (pos_a, range_m, rad_a) = p.staged_particle_lights[pi]
+        out.push(RestirLight.point(pe_math.Vec3.from_array(pos_a), range_m, pe_math.Vec3.from_array(rad_a), false))
+    }
+    move out
+}

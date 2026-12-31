@@ -1,0 +1,419 @@
+/// Draws the far field, casts its shadows, and shows its meshes to captures.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Painter Integration: Uniform Packing & Forward-Pass Recording
+// ---------------------------------------------------------------------------
+
+/// Domain-agnostic capture flags recorded on far-field stand-in instances for offline capture plugins.
+pub const FAR_CAPTURE_FLAG_SHADE: u32      = 1u32
+pub const FAR_CAPTURE_FLAG_ALPHA_TEST: u32 = 2u32
+pub const FAR_CAPTURE_FLAG_LEAF: u32       = 4u32
+
+/// Read-only view of resident far-field GPU buffers for opt-in offline capture plugins.
+pub struct FarFieldCaptureMesh {
+    pub vertices: pe_gpu_abi.Buffer
+    pub indices: pe_gpu_abi.Buffer
+    pub index_count: u32
+    pub copies: Option<pe_gpu_abi.Buffer>
+    pub first_instance: u32
+    pub instance_count: u32
+    pub phase: [f32; 2]
+}
+
+pub fn FarField.capture_meshes(f: FarField) -> Vec<FarFieldCaptureMesh> {
+    let parts = Vec.new<FarFieldCaptureMesh>()
+    let .Some(g) = f.gpu else { return parts }
+    let world_phase = far_world_phase(f.origin, f.cell_size)
+    let phase = [world_phase[0u64], world_phase[2u64]]
+    if g.terrain_vb is .Some(vb) && g.terrain_ib is .Some(ib) && g.terrain_ic >= 3u32 {
+        parts.push(FarFieldCaptureMesh {
+            vertices: vb, indices: ib, index_count: g.terrain_ic, copies: .None
+            first_instance: 0u32, instance_count: 1u32, phase
+        })
+    }
+    if g.instances_vb is .Some(rows) {
+        for k in 0u64..FAR_BUILTIN_SHAPES {
+            let (first, count) = f.builtin_ranges[k]
+            if count == 0u32 { continue }
+            parts.push(FarFieldCaptureMesh {
+                vertices: g.shapes_vb[k], indices: g.shapes_ib[k], index_count: g.shapes_ic[k], copies: .Some(rows)
+                first_instance: first, instance_count: count, phase
+            })
+        }
+    }
+    parts
+}
+
+pub fn FarField.capture_instance_flags(f: FarField) -> [u32] from { f } {
+    f.instance_flags.view_of()
+}
+
+priv fn far_world_phase(origin: world.CellCoord, cell_size: u32) -> [f32; 3] {
+    let per: i64 = 1024i64
+    let wx = origin.x.to_i64() * cell_size.to_i64()
+    let wy = origin.y.to_i64() * cell_size.to_i64()
+    let wz = origin.z.to_i64() * cell_size.to_i64()
+    let rem = |v: i64| -> f32 {
+        let r = v % per
+        (if r < 0i64 { r + per } else { r }).to_f32()
+    }
+    [rem(wx), rem(wy), rem(wz)]
+}
+
+/// Precompiles `FarFieldGpu`, `FarFieldPipelines`, `StandBaker`, `StandLayouts`, and
+/// `StandPipelines` upfront during streamed-world open so neither the first far-field frame,
+/// nor a lamp visibility transition, nor the first distant stand-in cell compiles mid-flight (ER-238).
+fn Painter.ensure_far_field_programs(mut t: Painter, mut k: Keeper, lit: bool) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    if t.extras.far_field.gpu is .None {
+        t.extras.far_field.gpu = .Some(FarFieldGpu.create(mut k)?)
+    }
+    let formats = t.signals.formats()
+    let fsig = far_format_sig(formats)
+    let need_pipes = match t.extras.far_field.pipes {
+        .Some(p) => p.format_sig != fsig || (lit && !p.lit)
+        .None => true
+    }
+    if need_pipes {
+        t.extras.far_field.pipes = .Some(FarFieldPipelines.create(mut k, t.extras.plugin_layout, formats, lit)?)
+    }
+    if t.extras.far_field.stands.is_empty() {
+        t.extras.far_field.stands.push(StandField.precompiled(mut k)?)
+    } else {
+        t.extras.far_field.stands[0u64].precompile_baker(mut k)?
+    }
+    let .Some(pipes) = t.extras.far_field.pipes else { return }
+    let shadows: Option<pe_gpu_abi.Buffer> = match t.extras.far_field.gpu {
+        .Some(g) => .Some(g.shadow_views)
+        .None => .None
+    }
+    if shadows is .Some(shadow_views) {
+        t.extras.far_field.stands[0u64].ensure_programs(mut k, t.extras.plugin_layout, pipes.own_layout, formats, pipes.lit, shadow_views)?
+    }
+}
+
+/// Ensures `FarFieldPipelines`, `@group(1)` bind group, and the 752-byte `U` uniform buffer are
+/// up to date for the current `FrameBlock` (`origin/main:crates/render/src/far_field.rs::draw`).
+fn Painter.prepare_far_field_frame(mut t: Painter, mut k: Keeper, f: FrameBlock) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    if t.extras.far_field.reach <= 0.0f32 { return }
+    if t.extras.far_field.gpu is .None {
+        t.extras.far_field.gpu = .Some(FarFieldGpu.create(mut k)?)
+    }
+    let formats = t.signals.formats()
+    let fsig = far_format_sig(formats)
+    let lit = frame_word_at(f, OFF_FRAME_COUNTS + 8u64) > 0u32
+    let need_pipes = match t.extras.far_field.pipes {
+        .Some(p) => p.format_sig != fsig || (lit && !p.lit)
+        .None => true
+    }
+    if need_pipes {
+        t.extras.far_field.pipes = .Some(FarFieldPipelines.create(mut k, t.extras.plugin_layout, formats, lit)?)
+    }
+
+    // Pack the 752-byte `U` struct matching `WGSL_FAR_FIELD` byte-for-byte.
+    let u = Vec.filled<u8>(FAR_UNIFORM_BYTES, 0u8)
+    let fb = f.bytes.view_of()
+    far_copy_bytes(mut u, 0u64, fb, OFF_FRAME_CLIP, 64u64)         // clip
+    far_copy_bytes(mut u, 64u64, fb, OFF_FRAME_PREVIOUS, 64u64)    // previous
+    far_copy_bytes(mut u, 128u64, fb, OFF_FRAME_EYE, 16u64)        // eye
+    far_copy_bytes(mut u, 144u64, fb, OFF_FRAME_SUN, 16u64)        // sun
+    far_copy_bytes(mut u, 160u64, fb, OFF_FRAME_DIRECT, 16u64)     // direct
+    far_copy_bytes(mut u, 176u64, fb, OFF_FRAME_AERIAL, 16u64)     // aerial
+    let scr = f.row_at(OFF_FRAME_SCREEN)
+    let planes = f.row_at(OFF_FRAME_CLIP_PLANES)
+    far_put_vec4(mut u, 192u64, pe_math.Vec4.new(scr.x, scr.y, t.extras.far_field.reach, planes.y))
+    far_put_u32_le(mut u, 208u64, t.extras.far_field.origin.x.to_u32())
+    far_put_u32_le(mut u, 212u64, t.extras.far_field.origin.y.to_u32())
+    far_put_u32_le(mut u, 216u64, t.extras.far_field.origin.z.to_u32())
+    far_put_u32_le(mut u, 220u64, t.extras.far_field.cell_size)
+    let phase = far_world_phase(t.extras.far_field.origin, t.extras.far_field.cell_size)
+    let eye = f.row_at(OFF_FRAME_EYE)
+    far_put_vec4(mut u, 224u64, pe_math.Vec4.new(phase[0u64], phase[1u64], phase[2u64], eye.w))
+    // The vertex and fragment stages already see the complete press history
+    // in group 0. Avoid copying or truncating it in this second uniform.
+    // sun_clip[0..5] at offset 240 (near, far, wide[0..3])
+    far_copy_bytes(mut u, 240u64, fb, OFF_FRAME_SUN_NEAR, 64u64)
+    far_copy_bytes(mut u, 304u64, fb, OFF_FRAME_SUN_FAR, 64u64)
+    far_copy_bytes(mut u, 368u64, fb, OFF_FRAME_SUN_WIDE, 192u64)
+    far_copy_bytes(mut u, 560u64, fb, OFF_FRAME_CASCADE_PITCH, 16u64)
+    far_copy_bytes(mut u, 576u64, fb, OFF_FRAME_CASCADE_DEPTH, 16u64)
+    far_copy_bytes(mut u, 592u64, fb, OFF_FRAME_CASCADE_MID, 16u64)
+    let casc0 = frame_word_at(f, OFF_FRAME_CASCADE).to_f32()
+    let casc3 = frame_word_at(f, OFF_FRAME_CASCADE + 12u64).to_f32()
+    let soft_w = f.row_at(OFF_FRAME_SOFT).w
+    far_put_vec4(mut u, 608u64, pe_math.Vec4.new(casc0, casc3, soft_w, 0.0f32))
+    let fsky = f.row_at(OFF_FRAME_SKY)
+    let cloudy = fsky.x < 0.5f32 && (frame_word_at(f, OFF_FRAME_CLOUD_CTRL + 12u64) & 2u32) != 0u32
+    far_put_vec4(mut u, 624u64, pe_math.Vec4.new(if cloudy { 2.0f32 } else { 0.0f32 }, fsky.y * std.f32.PI * 2.0f32, fsky.z, fsky.x))
+    far_copy_bytes(mut u, 640u64, fb, OFF_FRAME_ZENITH, 16u64)
+    let orig = f.row_at(OFF_FRAME_ORIGIN)
+    let wind = f.row_at(OFF_FRAME_WEATHER).x
+    let gust = if std.f32.abs(wind) <= 3.0f32 { wind } else {
+        let soft = 3.0f32 + 0.25f32 * (std.f32.abs(wind) - 3.0f32)
+        if wind < 0.0f32 { -soft } else { soft }
+    }
+    far_put_vec4(mut u, 656u64, pe_math.Vec4.new(orig.x, orig.y, orig.z, gust))
+    let view_r = f.row_at(OFF_FRAME_VIEW)
+    far_put_vec4(mut u, 672u64, pe_math.Vec4.new(eye.w, view_r.w, 0.0f32, 0.0f32))
+    // The terrain and distant props receive the same wide light grid as the near scene.
+    far_copy_bytes(mut u, 688u64, fb, OFF_FRAME_GRIDS + 32u64, 16u64)
+    far_copy_bytes(mut u, 704u64, fb, OFF_FRAME_GRID_REACH + 32u64, 12u64)
+    far_copy_bytes(mut u, 716u64, fb, OFF_FRAME_GRID_PARAMS + 8u64, 4u64)
+    far_copy_bytes(mut u, 720u64, fb, OFF_FRAME_DIMS2, 12u64)
+    far_put_u32_le(mut u, 732u64, frame_word_at(f, OFF_FRAME_DIMS + 12u64) + frame_word_at(f, OFF_FRAME_DIMS + 28u64))
+    for i in 0u64..3u64 {
+        far_put_u32_le(mut u, 736u64 + i * 4u64, frame_word_at(f, OFF_FRAME_GRID_SHIFT + 32u64 + i * 4u64) & 0xffffu32)
+    }
+    let samples = frame_word_at(f, OFF_FRAME_DIMS2 + 12u64) > 0u32 && frame_word_at(f, OFF_FRAME_SETTINGS + 12u64) != 3u32
+    far_put_u32_le(mut u, 748u64, if samples { 1u32 } else { 0u32 })
+    t.extras.far_field.single_pass = f.row_at(OFF_FRAME_CAMERA_DIR).w > 0.5f32
+
+    // The far field samples the sky seen in reflections, including coupled clouds.
+    let background = t.outlook.sky
+    let want_ids: [u32; 4] = [t.light.sun.pair.id, t.light.sun.wide.id, background.id, t.light.bounced.card.probes.id]
+    let .Some(pipes) = t.extras.far_field.pipes else { return }
+    let has_cooked_hlod = !t.extras.far_field.hlod_meshes.is_empty()
+        || !t.extras.far_field.hlod_impostors.is_empty()
+        || !t.extras.far_field.hlod_mesh_ranges.is_empty()
+        || !t.extras.far_field.hlod_imp_ranges.is_empty()
+    if has_cooked_hlod {
+        let need_hlod_pipes = match t.extras.far_field.hlod_pipes {
+            .Some(hp) => hp.format_sig != fsig || (lit && !hp.lit)
+            .None => true
+        }
+        if need_hlod_pipes {
+            if std.mem.replace(mut t.extras.far_field.hlod_pipes, Option<FarHlodPipelines>.None) is .Some(old_hp) {
+                k.let_go([
+                    old_hp.mesh_near.lease, old_hp.mesh_horizon.lease, old_hp.imp_near.lease, old_hp.imp_horizon.lease,
+                    old_hp.imp_pipe_layout.lease, old_hp.imp_layout.lease, old_hp.imp_sampler.lease,
+                ])
+            }
+            let new_hp = FarHlodPipelines.create(mut k, t.extras.plugin_layout, pipes.own_layout, pipes.pipe_layout, formats, lit)?
+            t.extras.far_field.hlod_pipes = .Some(move new_hp)
+        }
+        if !t.extras.far_field.hlod_meshes.is_empty() {
+            t.extras.far_field.sync_hlod_meshes_gpu(mut k)?
+        }
+        if !t.extras.far_field.hlod_impostors.is_empty() {
+            if t.extras.far_field.hlod_pipes is .Some(hp) {
+                let imp_layout = hp.imp_layout
+                let imp_sampler = hp.imp_sampler
+                t.extras.far_field.sync_hlod_impostors_gpu(mut k, imp_layout, imp_sampler)?
+            }
+        }
+    }
+    if std.mem.take(mut t.extras.far_field.gpu) is .Some(g_in) {
+        let g = move g_in
+        if !t.extras.far_field.stands.is_empty() {
+            t.extras.far_field.stands[0u64].link(mut k, t.extras.plugin_layout, pipes.own_layout, formats, pipes.lit, g.shadow_views)?
+        }
+        g.uniform_mirror.send(mut k.dev, g.uniform, u.view_of())?
+        if g.shadow_pipe != pipes.cast.id {
+            for group in g.shadow_groups { k.let_go([group.lease]) }
+            g.shadow_groups.clear()
+            for c in 0u64..SUN_CASCADES {
+                let entry = pe_gpu_abi.BindGroupEntry {
+                    binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.shadow_views.id
+                    offset: (c * 256u64).to_u32(), size: 64u32
+                }
+                g.shadow_groups.push(k.dev.create_bind_group(pipes.cast.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [entry])?)
+            }
+            g.shadow_pipe = pipes.cast.id
+        }
+        while g.shadow_mat_mirrors.len() < SUN_CASCADES { g.shadow_mat_mirrors.push(SentMirror.new(64u64)) }
+        while g.shadow_light_mirrors.len() < SUN_CASCADES { g.shadow_light_mirrors.push(SentMirror.new(16u64)) }
+        for c in 0u64..SUN_CASCADES {
+            let cards = !t.extras.far_field.stands.is_empty() && t.extras.far_field.stands[0u64].furthest[c] != 0u32
+            if t.extras.far_field.cast_masks[c] == 0u32 && !cards { continue }
+            if cards {
+                let light = t.extras.far_field.stands[0u64].sunlight[c]
+                let row = Vec.with_capacity<u8>(16u64)
+                for x in light.truncate().extend(light.w / std.num.max(1.0f32, t.light.sun.side.to_f32())).to_array() { far_push_f32_le(mut row, x) }
+                g.shadow_light_mirrors[c].send_at(mut k.dev, g.shadow_views, c * 256u64 + 64u64, row.view_of())?
+            }
+            let at = 240u64 + c * 64u64
+            g.shadow_mat_mirrors[c].send_at(mut k.dev, g.shadow_views, c * 256u64, u[at..at + 64u64])?
+        }
+        let stale = g.bind_group is .None
+            || g.bound_ids[0u64] != want_ids[0u64]
+            || g.bound_ids[1u64] != want_ids[1u64]
+            || g.bound_ids[2u64] != want_ids[2u64]
+            || g.bound_ids[3u64] != want_ids[3u64]
+        if stale {
+            if g.bind_group is .Some(old) { k.let_go([old.lease]) }
+            g.bind_group = .Some(k.dev.create_bind_group(
+                pipes.own_layout.id,
+                pe_gpu_abi.BG_LAYOUT_EXPLICIT,
+                1u32,
+                [
+                    whole(0u32, g.uniform)
+                    view(1u32, t.light.sun.pair)
+                    view(2u32, t.light.sun.wide)
+                    sampler(3u32, t.samplers.nearer)
+                    view(4u32, background)
+                    sampler(5u32, t.samplers.tile)
+                    whole(6u32, t.light.bounced.card.probes)
+                ],
+            )?)
+            g.bound_ids = want_ids
+        }
+        t.extras.far_field.gpu = .Some(move g)
+    }
+}
+
+/// Only instances whose extent can reach a cascade participate in its cache key, with the `holes` of the
+/// textures that they may wear.
+fn FarField.sun_casters(mut f: FarField, views: SunViews, mut state: SunState, holes: u32) {
+    f.cast_masks = [0u32; 5]
+    if f.reach <= 0.0f32 { return }
+    if !f.stands.is_empty() { f.stands[0u64].casters(views, mut state) }
+    if f.casters.is_empty() { return }
+    for c in 0u64..SUN_CASCADES {
+        let frustum = views.frustums[c]
+        if !frustum.active { continue }
+        let count = 0u32
+        let key = holes.to_u64()
+        for k in 0u64..f.casters.len() {
+            let v = f.casters[k]
+            let radius = pe_math.Vec3.splat(v.radius)
+            if !frustum.reaches_aabb(v.center.sub(radius), v.center.add(radius)) { continue }
+            key = far_hash_mix(key, v.key)
+            count += 1u32
+            f.cast_masks[c] |= 1u32 << v.shape.to_u32()
+        }
+        if count > 0u32 {
+            state.static_counts[c] += count
+            state.static_hashes[c] = far_hash_mix(state.static_hashes[c], key)
+            state.static_places[c] = far_hash_mix(state.static_places[c], key)
+            state.others[c] = far_hash_mix(state.others[c], key)
+        }
+    }
+}
+
+fn FarField.cast_sun(f: FarField, mut e: pe_gpu_abi.CommandEncoder, c: u64, which: SunDraw) {
+    if which == .Moving { return }
+    if !f.stands.is_empty() { f.stands[0u64].cast(mut e, c) }
+    if f.cast_masks[c] == 0u32 { return }
+    let .Some(g) = f.gpu else { return }
+    let .Some(p) = f.pipes else { return }
+    let .Some(rows) = g.instances_vb else { return }
+    if c >= g.shadow_groups.len() { return }
+    e.set_render_pipeline(p.cast)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g.shadow_groups[c], [])
+    e.set_vertex_buffer(1u32, rows, 0u32, 0u32)
+    for i in 0u64..FAR_SHAPE_GRASS {
+        if (f.cast_masks[c] & (1u32 << i.to_u32())) == 0u32 { continue }
+        let (first, count) = f.builtin_ranges[i]
+        if count == 0u32 { continue }
+        e.set_vertex_buffer(0u32, g.shapes_vb[i], 0u32, 0u32)
+        e.set_index_buffer(g.shapes_ib[i], .U32, 0u32, 0u32)
+        e.draw_indexed(g.shapes_ic[i], count, 0u32, 0i32, first)
+    }
+}
+
+/// Records the far + near ground and proxy stand-in draws inside the active forward render pass.
+fn Painter.draw_far_field(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
+    let ff: view FarField = t.extras.far_field
+    if ff.reach <= 0.0f32 { return }
+    let .Some(pipes) = ff.pipes else { return }
+    let .Some(g) = ff.gpu else { return }
+    let .Some(bg) = g.bind_group else { return }
+    let passes: u64 = if ff.single_pass { 1u64 } else { 2u64 }
+
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.extras.plugin_group, [])
+    for pass_idx in 0u64..passes {
+        let ground_pipe = if pass_idx == 0u64 { pipes.near } else { pipes.horizon }
+        let proxy_pipe = if pass_idx == 0u64 { pipes.proxy } else { pipes.proxy_horizon }
+
+        if g.terrain_vb is .Some(tvb) && g.terrain_ib is .Some(tib) && g.terrain_ic > 0u32 {
+            e.set_render_pipeline(ground_pipe)
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, bg, [])
+            e.set_vertex_buffer(0u32, tvb, 0u32, 0u32)
+            e.set_index_buffer(tib, .U32, 0u32, 0u32)
+            e.draw_indexed(g.terrain_ic, 1u32, 0u32, 0i32, 0u32)
+        }
+        if g.instances_vb is .Some(ivb) {
+            let any_proxy = for k in 0u64..FAR_BUILTIN_SHAPES {
+                if pass_idx > 0u64 && k == FAR_SHAPE_GRASS { continue }
+                if ff.builtin_ranges[k].1 > 0u32 { break true }
+            } else { false }
+            if any_proxy {
+                e.set_render_pipeline(proxy_pipe)
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, bg, [])
+                e.set_vertex_buffer(1u32, ivb, 0u32, 0u32)
+                for k in 0u64..FAR_BUILTIN_SHAPES {
+                    if pass_idx > 0u64 && k == FAR_SHAPE_GRASS { continue }
+                    let (start, count) = ff.builtin_ranges[k]
+                    if count > 0u32 {
+                        e.set_vertex_buffer(0u32, g.shapes_vb[k], 0u32, 0u32)
+                        e.set_index_buffer(g.shapes_ib[k], .U32, 0u32, 0u32)
+                        e.draw_indexed(g.shapes_ic[k], count, 0u32, 0i32, start)
+                    }
+                }
+            }
+        }
+        if !ff.hlod_mesh_ranges.is_empty() {
+            if ff.hlod_pipes is .Some(hp) && g.hlod_mesh_instances_vb is .Some(mivb) {
+                e.set_render_pipeline(if pass_idx == 0u64 { hp.mesh_near } else { hp.mesh_horizon })
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, bg, [])
+                e.set_vertex_buffer(1u32, mivb, 0u32, 0u32)
+                for ri in 0u64..ff.hlod_mesh_ranges.len() {
+                    let range: view FarHlodDrawRange = ff.hlod_mesh_ranges[ri]
+                    if range.count == 0u32 { continue }
+                    if ff.hlod_meshes_gpu.get_view(range.asset_key) is .Some(mg) && mg.index_count >= 3u32 {
+                        e.set_vertex_buffer(0u32, mg.vb, 0u32, 0u32)
+                        e.set_index_buffer(mg.ib, .U32, 0u32, 0u32)
+                        e.draw_indexed(mg.index_count, range.count, 0u32, 0i32, range.first)
+                    }
+                }
+            }
+        }
+        if !ff.hlod_imp_ranges.is_empty() {
+            if ff.hlod_pipes is .Some(hp) && g.hlod_imp_instances_vb is .Some(iivb) {
+                e.set_render_pipeline(if pass_idx == 0u64 { hp.imp_near } else { hp.imp_horizon })
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, bg, [])
+                e.set_vertex_buffer(0u32, iivb, 0u32, 0u32)
+                for ri in 0u64..ff.hlod_imp_ranges.len() {
+                    let range: view FarHlodDrawRange = ff.hlod_imp_ranges[ri]
+                    if range.count == 0u32 { continue }
+                    if ff.hlod_impostors_gpu.get_view(range.asset_key) is .Some(ig) {
+                        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 2u32, ig.bind_group, [])
+                        e.draw(4u32, range.count, 0u32, range.first)
+                    }
+                }
+            }
+        }
+        if !ff.stands.is_empty() { ff.stands[0u64].draw(mut e, bg, pass_idx > 0u64) }
+    }
+}
+
+/// Computes streamed cell/page wants JSON from `eyes` for `CellFeed` / `finishCellFrame`.
+pub fn Painter.far_field_wants(
+    mut t: Painter,
+    grid: world.CellGrid,
+    cfg: world.StreamConfig,
+    origin: world.CellCoord,
+    live_cells: [world.CellCoord],
+    eyes: [[f32; 3]],
+    layers: [i32] = [],
+) -> str {
+    t.extras.far_field.cell_wants_from(grid, cfg, origin, live_cells, eyes, layers)
+}
+
+/// Prepares streamed ground meshes & stand-in instances for the upcoming frame.
+pub fn Painter.far_field_prepare(
+    mut t: Painter,
+    mut k: Keeper,
+    grid: world.CellGrid,
+    cfg: world.StreamConfig,
+    origin: world.CellCoord,
+    live_cells: [world.CellCoord],
+    eye: pe_math.Vec3,
+    poses: world.Poses,
+    alpha: f32,
+    layer: Option<i32> = .None,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    let y = pe_math.Vec3.new(t.last.row_at(OFF_FRAME_CLIP).y, t.last.row_at(OFF_FRAME_CLIP + 16u64).y, t.last.row_at(OFF_FRAME_CLIP + 32u64).y)
+    let pixels = 0.5f32 * t.drawn[1u64].to_f32() * (if y.length_squared() > 0.0f32 { y.length() } else { 1.7320508f32 })
+    t.extras.far_field.prepare_stream(mut k, grid, cfg, origin, live_cells, eye, poses, alpha, mut t.scene, layer, .Some(t.wear), .Some(t.samplers), pixels)?
+}

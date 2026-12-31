@@ -1,0 +1,470 @@
+/// Joins the emitters with their poses and trails, and settles what each one looks like.
+namespace pe_vfx
+
+// ============================================================================
+// Ordered Emitter Joins & Sparse Lookups (`da1f51ffa`, `79f255ab2`)
+// ============================================================================
+
+/// Actor and trail reads follow the maps' byte-sorted key order. Drawing, slot
+/// assignment and reports still follow the two site lists in scene order.
+pub fn read_order(sites: [EmissionSite], stateful: [StatefulEmissionSite]) -> Vec<u64> {
+    let total = sites.len() + stateful.len()
+    let order = Vec.with_capacity<u64>(total)
+    for i in 0u64..total { order.push(i) }
+    let s_len = sites.len()
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let ka = if a < s_len { sites[a].id } else { stateful[a - s_len].site.id }
+        let kb = if b < s_len { sites[b].id } else { stateful[b - s_len].site.id }
+        let ord = pe_codec.cmp_str_bytes(ka, kb)
+        if !(ord is .Equal) { ord } else { a.cmp(b) }
+    })
+    order
+}
+
+/// Which world-space trail store supplied the emitter's trail (`79f255ab2`):
+/// prefers `EmitterBook` (live world trails) and falls back to `emitter_trails` map.
+@derive(Copy, Eq, Show)
+pub enum TrailSource {
+    None
+    Book { index: u64 }
+    Map { index: u64 }
+}
+
+/// Per-site inputs gathered in a single ordered join or sparse lookup pass
+/// (`plugins/vfx/src/particles/emission.rs::Inputs`).
+@derive(Copy, Eq, Show)
+pub struct EmissionInputRow {
+    pub current_place: Option<u64>
+    pub previous_place: Option<u64>
+    pub disabled: bool
+    pub trail: TrailSource
+    pub life: u32
+}
+
+pub fn EmissionInputRow.default() -> EmissionInputRow {
+    EmissionInputRow {
+        current_place: .None
+        previous_place: .None
+        disabled: false
+        trail: .None
+        life: 0u32
+    }
+}
+
+/// Monotonic cursor over `world.Poses` sorted keys (`world::shared::Along`).
+priv fn seek_pose_cursor(poses: world.Poses, mut pos: u64, key: str) -> Option<u64> {
+    let n = poses.len()
+    let steps: u64 = 0u64
+    while steps < 12u64 && pos < n {
+        let .Some(k) = poses.key_at(pos) else { return .None }
+        let ord = pe_codec.cmp_str_bytes(k, key)
+        if ord is .Equal {
+            let found = pos
+            pos += 1u64
+            return .Some(found)
+        }
+        if ord is .Greater { return .None }
+        pos += 1u64
+        steps += 1u64
+    }
+    if pos >= n { return .None }
+    let lo = pos
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(mk) = poses.key_at(mid) else { return .None }
+        if pe_codec.cmp_str_bytes(mk, key) is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    pos = lo
+    if lo < n {
+        if poses.key_at(lo) is .Some(lk) && lk == key {
+            pos = lo + 1u64
+            return .Some(lo)
+        }
+    }
+    .None
+}
+
+/// Monotonic cursor over `pe_codec.SortedMap<world.EmitterTrail>` sorted keys (`world::shared::Along`).
+priv fn seek_trail_cursor(trails: pe_codec.SortedMap<world.EmitterTrail>, mut pos: u64, key: str) -> Option<u64> {
+    let n = trails.len()
+    let steps: u64 = 0u64
+    while steps < 12u64 && pos < n {
+        let .Some(k) = trails.key_at(pos) else { return .None }
+        let ord = pe_codec.cmp_str_bytes(k, key)
+        if ord is .Equal {
+            let found = pos
+            pos += 1u64
+            return .Some(found)
+        }
+        if ord is .Greater { return .None }
+        pos += 1u64
+        steps += 1u64
+    }
+    if pos >= n { return .None }
+    let lo = pos
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(mk) = trails.key_at(mid) else { return .None }
+        if pe_codec.cmp_str_bytes(mk, key) is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    pos = lo
+    if lo < n {
+        if trails.key_at(lo) is .Some(lk) && lk == key {
+            pos = lo + 1u64
+            return .Some(lo)
+        }
+    }
+    .None
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::inputs` (`da1f51ffa` + `79f255ab2`).
+///
+/// Chooses a monotonic sorted walk when `order.len() * 8 >= map.len()` and sparse lookups
+/// otherwise, reuses `book.trail(...)` before falling back to `emitter_trails`, and skips
+/// reading previous poses for world-space trailed emitters unless the kernel reads the
+/// emitter origin (reset, clear, life change, or local attractor).
+pub fn collect_emitter_inputs(
+    state: world.SimState,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+    alpha: f32,
+    sites: [EmissionSite],
+    stateful: [StatefulEmissionSite],
+    order: [u64],
+    reset: bool,
+    previous_shares_poses: bool,
+    step_recorded: bool = false,
+) -> Vec<EmissionInputRow> {
+    let rows = Vec.with_capacity<EmissionInputRow>(order.len())
+    collect_emitter_inputs_into(
+        state, book, emitter_trails, alpha, sites, stateful, order,
+        reset, previous_shares_poses, mut rows, step_recorded,
+    )
+    rows
+}
+
+/// Buffer-reusing variant of `collect_emitter_inputs` that avoids allocating a fresh
+/// `Vec<EmissionInputRow>` every frame.
+pub fn collect_emitter_inputs_into(
+    state: world.SimState,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+    alpha: f32,
+    sites: [EmissionSite],
+    stateful: [StatefulEmissionSite],
+    order: [u64],
+    reset: bool,
+    previous_shares_poses: bool,
+    mut rows: Vec<EmissionInputRow>,
+    step_recorded: bool = false,
+) {
+    rows.clear()
+    if order.is_empty() { return }
+    rows.reserve(order.len())
+    for _ in 0u64..order.len() { rows.push(EmissionInputRow.default()) }
+    let poses = state.play.poses
+    let physics = state.play.physics
+    let pose_cursor: u64 = 0u64
+    let trail_cursor: u64 = 0u64
+    let body_cursor: u64 = 0u64
+    let phys_len = physics.entries.len()
+    // Avoid walking the whole scene for a handful of emitters.
+    let order_x8 = if order.len() > std.u64.MAX / 8u64 { std.u64.MAX } else { order.len() * 8u64 }
+    let walk_poses = order_x8 >= poses.len()
+    let walk_bodies = order_x8 >= phys_len
+    let current_only = alpha >= 1.0f32 || previous_shares_poses
+    let book_cursor = 0u64
+
+    for oi in 0u64..order.len() {
+        let i = order[oi]
+        let is_stateful = i >= sites.len()
+        let id = if is_stateful { stateful[i - sites.len()].site.id } else { sites[i].id }
+        let book_idx = book.find_next(id, mut book_cursor)
+        if is_stateful {
+            rows[i].life = match book_idx { .Some(bi) => book.life(bi), .None => 0u32 }
+        }
+        let sim_opt: Option<view world.EmitterConfig> = if is_stateful {
+            match stateful[i - sites.len()].site.source.simulation { .Some(c) => .Some(c), .None => .None }
+        } else {
+            match sites[i].source.simulation { .Some(c) => .Some(c), .None => .None }
+        }
+        let .Some(c) = sim_opt else { continue }
+        if c.space == .World {
+            let found_book = false
+            if book_idx is .Some(bi) {
+                if book.trail(bi) is .Some(_) {
+                    rows[i].trail = .Book { index: bi }
+                    found_book = true
+                }
+            }
+            if !found_book {
+                if seek_trail_cursor(emitter_trails, mut trail_cursor, id) is .Some(ti) {
+                    rows[i].trail = .Map { index: ti }
+                }
+            }
+        }
+        rows[i].current_place = if walk_poses {
+            seek_pose_cursor(poses, mut pose_cursor, id)
+        } else {
+            match poses.ref_of(id) {
+                .Some(who) => poses.place_of(who)
+                .None => .None
+            }
+        }
+        let .Some(cur_place) = rows[i].current_place else { continue }
+        // World trails supply each birth's position, colour and scale. Still read
+        // the actor's visibility and settings every frame. The stateful kernel
+        // reads the interpolated origin only to clear slots or move a local attractor.
+        let on_trail = !(rows[i].trail is .None) && !reset
+        let needs_origin = if is_stateful {
+            let s = stateful[i - sites.len()]
+            let local_attr = match c.attractor { .Some(a) => a.local, .None => false }
+            (!step_recorded && s.births.clear) || s.births.life != rows[i].life || local_attr
+        } else {
+            false
+        }
+        if !current_only && (!on_trail || needs_origin) {
+            rows[i].previous_place = .Some(cur_place)
+        }
+        rows[i].disabled = if walk_bodies {
+            while body_cursor < phys_len {
+                let be = physics.entries[body_cursor].view()
+                if !(pe_codec.cmp_str_bytes(be.id, id) is .Less) { break }
+                body_cursor += 1u64
+            }
+            if body_cursor < phys_len {
+                let be = physics.entries[body_cursor].view()
+                be.id == id && !be.pose.enabled
+            } else {
+                false
+            }
+        } else {
+            match physics.pose(id) {
+                .Some(p) => !p.enabled
+                .None => false
+            }
+        }
+    }
+}
+
+/// Resolves the `EmitterTrail` pointed to by `row.trail`.
+pub fn resolve_input_trail(
+    row: EmissionInputRow,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+) -> Option<world.EmitterTrail> {
+    match row.trail {
+        .None => .None
+        .Book { index } => match book.trail(index) { .Some(t) => .Some(t.to_owned()), .None => .None }
+        .Map { index } => match emitter_trails.val_at_view(index) { .Some(t) => .Some(t.to_owned()), .None => .None }
+    }
+}
+
+/// `a * (1 - t) + b * t`, matching `world::lens::resting3` / `Presentation::sample`.
+@inline
+priv fn emission_blend3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    if a == b { return b }
+    let s = 1.0f32 - t
+    [a[0u64] * s + b[0u64] * t, a[1u64] * s + b[1u64] * t, a[2u64] * s + b[2u64] * t]
+}
+
+/// Applies actor emitter overrides (`rate`, `color`, `scale`) directly from a borrowed
+/// `ActorLook`, avoiding both its copy and redundant color string allocation.
+priv fn EmissionSite.apply_pose_settings(mut site: EmissionSite, p: world.ActorLook) -> world.BirthScale {
+    if p.emitter is .Some(eb) {
+        let e = eb.view()
+        site.source.rate = e.rate
+        if site.source.color != e.color {
+            site.source.color = e.color.clone()
+        }
+        return world.BirthScale { size: e.size, speed: e.speed }
+    }
+    world.BirthScale {}
+}
+
+/// Applies actor emitter overrides (`rate`, `color`, `scale`) from the current tick pose
+/// (`plugins/vfx/src/particles/emission.rs::Site::settings`, `d92fbb4fe`).
+pub fn EmissionSite.settings(mut site: EmissionSite, pose: Option<world.ActorPose>) -> world.BirthScale {
+    match pose {
+        .Some(p) => site.apply_pose_settings(p.look)
+        .None => world.BirthScale {}
+    }
+}
+
+priv fn EmissionSite.apply_dormant(
+    mut site: EmissionSite,
+    trail: world.EmitterTrail,
+    p: world.ActorLook,
+    disabled: bool,
+    enabled: bool,
+    now: f64,
+) -> bool {
+    if !trail.samples.is_empty() && trail.samples.at(0u64).births != trail.total_births {
+        return false
+    }
+    let .Some(c) = site.source.simulation else { return false }
+    let w = trail.window(now, c)
+    let _ = site.apply_pose_settings(p)
+    site.enabled = enabled && !disabled && p.visible
+    site.window = w
+    site.trail_samples = trail.samples.len()
+    true
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::Site::dormant` (`555c6bda4`).
+/// An empty world-space span contributes no draw block. Keep the same reporting
+/// and actor overrides as `appearance()`, without converting colours or
+/// interpolating poses that the GPU will never read.
+pub fn EmissionSite.dormant(
+    mut site: EmissionSite,
+    state: world.SimState,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+    row: EmissionInputRow,
+    enabled: bool,
+    now: f64,
+) -> bool {
+    if !(row.previous_place is .None) { return false }
+    let .Some(cp) = row.current_place else { return false }
+    let .Some(p) = state.play.poses.val_at_view(cp) else { return false }
+    if !(p.look.staged is .None) { return false }
+    match row.trail {
+        .None => false
+        .Book { index } => match book.trail(index) {
+            .Some(trail) => site.apply_dormant(trail, p.look, row.disabled, enabled, now)
+            .None => false
+        }
+        .Map { index } => match emitter_trails.val_at_view(index) {
+            .Some(trail) => site.apply_dormant(trail, p.look, row.disabled, enabled, now)
+            .None => false
+        }
+    }
+}
+
+/// Checks `dormant()` BEFORE calling `appearance()`, mirroring the analytic emitter
+/// loop in `plugins/vfx/src/particles/emission.rs::Simulation::update` (`555c6bda4`).
+/// Returns `.None` when the empty world-space span was handled without appearance/draw
+/// work, or `.Some((pos, color, opacity, scale))` when full appearance evaluation ran.
+pub fn EmissionSite.active_appearance(
+    mut site: EmissionSite,
+    state: world.SimState,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+    alpha: f32,
+    enabled: bool,
+    now: f64,
+    row: EmissionInputRow,
+) -> Option<(pe_math.Vec3, pe_math.Vec3, f32, world.BirthScale)> {
+    if site.dormant(state, book, emitter_trails, row, enabled, now) {
+        return .None
+    }
+    .Some(site.appearance(state, alpha, enabled, row))
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::Site::appearance` (`da1f51ffa`, `d92fbb4fe`).
+/// Computes `(position, linear_color, opacity, birth_scale)` and updates `site.enabled`
+/// plus any direct actor emitter override (`rate`, `color`), without cloning `ActorPose`.
+pub fn EmissionSite.appearance(
+    mut site: EmissionSite,
+    state: world.SimState,
+    alpha: f32,
+    enabled: bool,
+    row: EmissionInputRow,
+) -> (pe_math.Vec3, pe_math.Vec3, f32, world.BirthScale) {
+    if row.current_place is .Some(cp) {
+        if state.play.poses.val_at_view(cp) is .Some(p) {
+            let prev_view = match row.previous_place {
+                .Some(pp) => match state.play.poses.before_at(pp) {
+                    .Some(prev) => prev
+                    .None => p
+                }
+                .None => p
+            }
+            // Direct emitters only read these animated fields. The emitter settings
+            // themselves always come from the current tick, even when hidden.
+            // Let blending handle zero scalars too, to preserve the sign of zero.
+            let resting = prev_view.at.translation == p.at.translation
+                && prev_view.look.tint == p.look.tint
+                && prev_view.look.emission == p.look.emission
+                && prev_view.look.opacity == p.look.opacity
+                && p.look.emission > 0.0f32
+                && p.look.opacity > 0.0f32
+                && std.f32.is_finite(alpha)
+            let (trans, tint, em, op) = if alpha >= 1.0f32 || prev_view.look.visible != p.look.visible || resting {
+                (p.at.translation, p.look.tint, p.look.emission, p.look.opacity)
+            } else {
+                let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+                if t >= 1.0f32 {
+                    (p.at.translation, p.look.tint, p.look.emission, p.look.opacity)
+                } else {
+                    (
+                        emission_blend3(prev_view.at.translation, p.at.translation, t),
+                        emission_blend3(prev_view.look.tint, p.look.tint, t),
+                        prev_view.look.emission + (p.look.emission - prev_view.look.emission) * t,
+                        prev_view.look.opacity + (p.look.opacity - prev_view.look.opacity) * t,
+                    )
+                }
+            }
+            let scale = site.apply_pose_settings(p.look)
+            let base_color = pe_math.Vec3.from_array(world.emitter_color(site.source.color))
+            let base_opacity = match site.source.simulation { .Some(c) => c.opacity, .None => 1.0f32 }
+            // Hiding stops the drawing only. The emitter carries on out of sight.
+            site.enabled = enabled && !row.disabled && p.look.visible
+            let pos = pe_math.Vec3.from_array(trans)
+            let tint_em = pe_math.Vec3.from_array(tint).scale(em)
+            let color = pe_math.vec3(base_color.x * tint_em.x, base_color.y * tint_em.y, base_color.z * tint_em.z)
+            return (pos, color, base_opacity * op, scale)
+        }
+    }
+    let color = pe_math.Vec3.from_array(world.emitter_color(site.source.color))
+    let opacity = match site.source.simulation { .Some(c) => c.opacity, .None => 1.0f32 }
+    let pos = site.position
+    site.enabled = enabled && !row.disabled
+    if !site.mount.direct {
+        if state.presentation(site.mount.root, alpha) is .Some(ep) {
+            // Hiding stops the drawing only. The emitter carries on out of sight.
+            site.enabled = site.enabled && ep.look.visible
+            pos = site.mount.model(ep).w_axis.truncate()
+            let tint_em = pe_math.Vec3.from_array(ep.look.tint).scale(ep.look.emission)
+            color = pe_math.vec3(color.x * tint_em.x, color.y * tint_em.y, color.z * tint_em.z)
+            opacity = opacity * ep.look.opacity
+        }
+    }
+    (pos, color, opacity, world.BirthScale {})
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::StatefulSite::appearance` (`d92fbb4fe`).
+/// A world trail supplies its own colours, opacity and scale. When it needs no interpolation
+/// and has no staged pose, read only visibility, origin and settings (still keeping settings
+/// current while hidden, in case the trail ends).
+pub fn StatefulEmissionSite.appearance(
+    mut s: StatefulEmissionSite,
+    state: world.SimState,
+    alpha: f32,
+    enabled: bool,
+    row: EmissionInputRow,
+) -> (pe_math.Vec3, pe_math.Vec3, f32, world.BirthScale) {
+    if !(row.trail is .None) && (row.previous_place is .None) {
+        if row.current_place is .Some(cp) {
+            if state.play.poses.val_at_view(cp) is .Some(p) && (p.look.staged is .None) {
+                let scale = s.site.apply_pose_settings(p.look)
+                s.site.enabled = enabled && !row.disabled && p.look.visible
+                return (pe_math.Vec3.from_array(p.at.translation), pe_math.Vec3.zero(), 0.0f32, scale)
+            }
+        }
+    }
+    s.site.appearance(state, alpha, enabled, row)
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::StatefulSite::reported_window` (`d92fbb4fe`).
+/// Stateful particles have their own actual birth counters; only diagnostics need the
+/// hypothetical steady-rate admission schedule `period`.
+pub fn StatefulEmissionSite.reported_window(s: StatefulEmissionSite, at: Option<f32>) -> world.BirthWindow {
+    let .Some(now) = at else { return s.site.window }
+    let .Some(c) = s.site.source.simulation else { return s.site.window }
+    let counts = s.site.window
+    let period = c.window(s.site.source.rate, now.to_f64()).period
+    world.BirthWindow { period, ..counts }
+}

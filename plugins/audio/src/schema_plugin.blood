@@ -1,0 +1,668 @@
+/// Settings of the whole audio plugin, and its components.
+namespace pe_audio
+
+pub struct SynthPresetConfig {
+    pub node: str
+    pub controls: pe_codec.SortedMap<f32>
+    pub bus: str
+}
+
+pub fn SynthPresetConfig.clone_p(p: SynthPresetConfig) -> SynthPresetConfig {
+    let ctrls = pe_codec.SortedMap.with_capacity<f32>(p.controls.len())
+    for i in 0u64..p.controls.len() {
+        if p.controls.key_at(i) is .Some(k) && p.controls.val_at_view(i) is .Some(v) { let _ = ctrls.insert(k.to_owned(), v) }
+    }
+    SynthPresetConfig { node: p.node.clone(), controls: move ctrls, bus: p.bus.clone() }
+}
+
+pub fn SynthPresetConfig.validate(p: SynthPresetConfig, id: str, lib: std.json.Value) fails { AudioError } {
+    let .Some(nodes) = jget(lib, "nodes") else { fail audio_err("invalid DSP library") }
+    let .Some(node_def) = jget(nodes, p.node) else {
+        fail audio_err("audio.presets.${id}.node: unknown DSP library node ${p.node}")
+    }
+    if !valid_bus(p.bus) { fail audio_err("audio.presets.${id}.bus: unknown bus ${p.bus}") }
+    let ctrls_def = jget(node_def, "controls")
+    for i in 0u64..p.controls.len() {
+        if p.controls.key_at(i) is .Some(ctrl) && p.controls.val_at_view(i) is .Some(val) {
+            let .Some(cobj) = ctrls_def else { fail audio_err("audio.presets.${id}.controls.${ctrl}: unknown control") }
+            let .Some(spec) = jget(cobj, ctrl) else {
+                fail audio_err("audio.presets.${id}.controls.${ctrl}: unknown control for node ${p.node}")
+            }
+            let lo = match jget(spec, "min") { .Some(v) => match jas_f32(v) { .Some(x) => x, .None => 0.0f32 }, .None => 0.0f32 }
+            let hi = match jget(spec, "max") { .Some(v) => match jas_f32(v) { .Some(x) => x, .None => 1.0f32 }, .None => 1.0f32 }
+            check_f32_range(val, lo, hi, "audio.presets.${id}.controls.${ctrl}")?
+        }
+    }
+}
+
+pub fn SynthPresetConfig.parse(v: std.json.Value) -> SynthPresetConfig fails { AudioError } {
+    jdeny_unknown(v, ["node", "controls", "bus"], "audio.preset")?
+    let ctrls = pe_codec.SortedMap.new<f32>()
+    if jget(v, "controls") is .Some(cv) && !cv.is_null() {
+        match cv {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let .Some(x) = jas_f32(values[i]) else { fail audio_err("preset control must be number") }
+                    let _ = ctrls.insert(keys[i].clone(), x)
+                }
+            }
+            _ => fail audio_err("preset.controls must be object")
+        }
+    }
+    SynthPresetConfig {
+        node: jreq_str(v, "node", "audio.preset")?,
+        controls: move ctrls,
+        bus: jopt_str_field(v, "bus", "effects", "audio.preset")?,
+    }
+}
+
+pub fn SynthPresetConfig.to_json(p: SynthPresetConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("node", jstr(p.node))
+    let cs = JObj.new()
+    for i in 0u64..p.controls.len() {
+        if p.controls.key_at(i) is .Some(k) && p.controls.val_at_view(i) is .Some(v) { cs.put(k.to_owned(), jrust_f32(v)) }
+    }
+    o.put("controls", cs.build())
+    o.put("bus", jstr(p.bus))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct EnvironmentCouplingConfig {
+    pub enabled: bool
+    pub underwater_cutoff_hz: f32
+    pub underwater_gain: f32
+    pub water_search_radius: f32
+    pub wind_reference_mps: f32
+}
+
+pub fn EnvironmentCouplingConfig.default() -> EnvironmentCouplingConfig {
+    EnvironmentCouplingConfig {
+        enabled: true, underwater_cutoff_hz: 420.0f32, underwater_gain: 0.55f32,
+        water_search_radius: 24.0f32, wind_reference_mps: 20.0f32,
+    }
+}
+
+pub fn EnvironmentCouplingConfig.validate(e: EnvironmentCouplingConfig) fails { AudioError } {
+    check_f32_range(e.underwater_cutoff_hz, 80.0f32, 20_000.0f32, "audio.environment.underwaterCutoffHz")?
+    check_f32_range(e.underwater_gain, 0.0f32, 2.0f32, "audio.environment.underwaterGain")?
+    check_f32_range(e.water_search_radius, 0.5f32, 200.0f32, "audio.environment.waterSearchRadius")?
+    check_f32_range(e.wind_reference_mps, 1.0f32, 100.0f32, "audio.environment.windReferenceMps")?
+}
+
+pub fn EnvironmentCouplingConfig.parse(v: std.json.Value) -> EnvironmentCouplingConfig fails { AudioError } {
+    jdeny_unknown(v, ["enabled", "underwaterCutoffHz", "underwaterGain", "waterSearchRadius", "windReferenceMps"], "audio.environment")?
+    EnvironmentCouplingConfig {
+        enabled: jopt_bool_field(v, "enabled", true, "audio.environment")?,
+        underwater_cutoff_hz: jopt_f32_field(v, "underwaterCutoffHz", 420.0f32, "audio.environment")?,
+        underwater_gain: jopt_f32_field(v, "underwaterGain", 0.55f32, "audio.environment")?,
+        water_search_radius: jopt_f32_field(v, "waterSearchRadius", 24.0f32, "audio.environment")?,
+        wind_reference_mps: jopt_f32_field(v, "windReferenceMps", 20.0f32, "audio.environment")?,
+    }
+}
+
+pub fn EnvironmentCouplingConfig.to_json(e: EnvironmentCouplingConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("enabled", jbool(e.enabled))
+    o.put("underwaterCutoffHz", jrust_f32(e.underwater_cutoff_hz))
+    o.put("underwaterGain", jrust_f32(e.underwater_gain))
+    o.put("waterSearchRadius", jrust_f32(e.water_search_radius))
+    o.put("windReferenceMps", jrust_f32(e.wind_reference_mps))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct RayAcousticsConfig {
+    pub enabled: bool
+    pub rays: u32
+    pub bounces: u32
+    pub update_interval_ticks: u32
+}
+
+pub fn RayAcousticsConfig.default() -> RayAcousticsConfig {
+    RayAcousticsConfig {
+        enabled: false,
+        rays: 256u32,
+        bounces: 4u32,
+        update_interval_ticks: 6u32,
+    }
+}
+
+pub fn RayAcousticsConfig.validate(r: RayAcousticsConfig) fails { AudioError } {
+    if r.rays < 16u32 || r.rays > 4096u32 {
+        fail audio_err("audio.rayAcoustics.rays must be within 16..=4096")
+    }
+    if r.bounces < 1u32 || r.bounces > 8u32 {
+        fail audio_err("audio.rayAcoustics.bounces must be within 1..=8")
+    }
+    if r.update_interval_ticks < 1u32 || r.update_interval_ticks > 600u32 {
+        fail audio_err("audio.rayAcoustics.updateIntervalTicks must be within 1..=600")
+    }
+}
+
+pub fn RayAcousticsConfig.parse(v: std.json.Value) -> RayAcousticsConfig fails { AudioError } {
+    jdeny_unknown(v, ["enabled", "rays", "bounces", "updateIntervalTicks"], "audio.rayAcoustics")?
+    let d = RayAcousticsConfig.default()
+    let out = RayAcousticsConfig {
+        enabled: jopt_bool_field(v, "enabled", d.enabled, "audio.rayAcoustics")?,
+        rays: jopt_u32_field(v, "rays", d.rays, "audio.rayAcoustics")?,
+        bounces: jopt_u32_field(v, "bounces", d.bounces, "audio.rayAcoustics")?,
+        update_interval_ticks: jopt_u32_field(v, "updateIntervalTicks", d.update_interval_ticks, "audio.rayAcoustics")?,
+    }
+    out.validate()?
+    out
+}
+
+pub fn RayAcousticsConfig.to_json(r: RayAcousticsConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("enabled", jbool(r.enabled))
+    o.put("rays", ju32(r.rays))
+    o.put("bounces", ju32(r.bounces))
+    o.put("updateIntervalTicks", ju32(r.update_interval_ticks))
+    o.build()
+}
+
+pub struct AudioPluginConfig {
+    pub enabled: bool
+    pub revision: Option<str>
+    pub mix: MixRules
+    pub music: Option<MusicConfig>
+    pub acoustics: Option<AcousticsConfig>
+    pub ray_acoustics: Option<RayAcousticsConfig> = .None
+    pub zones: Vec<AcousticZoneConfig>
+    pub soundscapes: Vec<SoundscapeConfig>
+    pub graphs: pe_codec.SortedMap<std.json.Value>
+    pub parameters: pe_codec.SortedMap<std.json.Value>
+    pub cues: pe_codec.SortedMap<std.json.Value>
+    pub presets: pe_codec.SortedMap<SynthPresetConfig>
+    pub environment: EnvironmentCouplingConfig
+}
+
+pub fn AudioPluginConfig.default() -> AudioPluginConfig {
+    AudioPluginConfig {
+        enabled: true, revision: .None, mix: MixRules.default(),
+        music: .None, acoustics: .None, ray_acoustics: .None,
+        zones: Vec.new<AcousticZoneConfig>(), soundscapes: Vec.new<SoundscapeConfig>(),
+        graphs: pe_codec.SortedMap.new<std.json.Value>(),
+        parameters: pe_codec.SortedMap.new<std.json.Value>(),
+        cues: pe_codec.SortedMap.new<std.json.Value>(),
+        presets: pe_codec.SortedMap.new<SynthPresetConfig>(),
+        environment: EnvironmentCouplingConfig.default(),
+    }
+}
+
+pub fn AudioPluginConfig.clone_cfg(c: AudioPluginConfig) -> AudioPluginConfig {
+    let zones = Vec.with_capacity<AcousticZoneConfig>(c.zones.len())
+    for i in 0u64..c.zones.len() { zones.push(c.zones[i].clone_z()) }
+    let scs = Vec.with_capacity<SoundscapeConfig>(c.soundscapes.len())
+    for i in 0u64..c.soundscapes.len() { scs.push(c.soundscapes[i].clone_sc()) }
+    let graphs = pe_codec.SortedMap.with_capacity<std.json.Value>(c.graphs.len())
+    for i in 0u64..c.graphs.len() {
+        if c.graphs.key_at(i) is .Some(k) && c.graphs.val_at_view(i) is .Some(v) { let _ = graphs.insert(k.to_owned(), jclone(v)) }
+    }
+    let params = pe_codec.SortedMap.with_capacity<std.json.Value>(c.parameters.len())
+    for i in 0u64..c.parameters.len() {
+        if c.parameters.key_at(i) is .Some(k) && c.parameters.val_at_view(i) is .Some(v) { let _ = params.insert(k.to_owned(), jclone(v)) }
+    }
+    let cues = pe_codec.SortedMap.with_capacity<std.json.Value>(c.cues.len())
+    for i in 0u64..c.cues.len() {
+        if c.cues.key_at(i) is .Some(k) && c.cues.val_at_view(i) is .Some(v) { let _ = cues.insert(k.to_owned(), jclone(v)) }
+    }
+    let presets = pe_codec.SortedMap.with_capacity<SynthPresetConfig>(c.presets.len())
+    for i in 0u64..c.presets.len() {
+        if c.presets.key_at(i) is .Some(k) && c.presets.val_at_view(i) is .Some(v) { let _ = presets.insert(k.to_owned(), v.clone_p()) }
+    }
+    AudioPluginConfig {
+        enabled: c.enabled,
+        revision: match c.revision { .Some(r) => .Some(r.clone()), .None => .None },
+        mix: c.mix,
+        music: match c.music { .Some(m) => .Some(m.clone_m()), .None => .None },
+        acoustics: match c.acoustics { .Some(a) => .Some(a.clone_a()), .None => .None },
+        ray_acoustics: c.ray_acoustics,
+        zones: move zones, soundscapes: move scs, graphs: move graphs,
+        parameters: move params, cues: move cues, presets: move presets,
+        environment: c.environment,
+    }
+}
+
+pub fn AudioPluginConfig.from_value(v: std.json.Value) -> AudioPluginConfig fails { AudioError } {
+    if v.is_null() { return AudioPluginConfig.default() }
+    if jas_bool(v) is .Some(b) {
+        if b { return AudioPluginConfig.default() }
+        fail audio_err("audio plugin is explicitly disabled")
+    }
+    jdeny_unknown(
+        v,
+        ["enabled", "revision", "mix", "music", "acoustics", "rayAcoustics", "zones", "soundscapes", "graphs", "parameters", "cues", "presets", "environment"],
+        "audio plugin config",
+    )?
+    let out = AudioPluginConfig.default()
+    out.enabled = jopt_bool_field(v, "enabled", true, "audio")?
+    if jget(v, "revision") is .Some(rv) && !rv.is_null() {
+        let .Some(s) = jas_str(rv) else { fail audio_err("audio.revision must be string") }
+        out.revision = .Some(move s)
+    }
+    if jget(v, "mix") is .Some(mv) && !mv.is_null() { out.mix = MixRules.parse(mv)? }
+    if jget(v, "music") is .Some(mv) && !mv.is_null() { out.music = .Some(MusicConfig.parse(mv)?) }
+    if jget(v, "acoustics") is .Some(av) && !av.is_null() { out.acoustics = .Some(AcousticsConfig.parse(av)?) }
+    if jget(v, "rayAcoustics") is .Some(rav) && !rav.is_null() { out.ray_acoustics = .Some(RayAcousticsConfig.parse(rav)?) }
+    if jget(v, "zones") is .Some(zv) && !zv.is_null() {
+        match zv {
+            .List { items } => { for i in 0u64..items.len() { out.zones.push(AcousticZoneConfig.parse(items[i])?) } }
+            _ => fail audio_err("audio.zones must be array")
+        }
+    }
+    if jget(v, "soundscapes") is .Some(sv) && !sv.is_null() {
+        match sv {
+            .List { items } => { for i in 0u64..items.len() { out.soundscapes.push(SoundscapeConfig.parse(items[i])?) } }
+            _ => fail audio_err("audio.soundscapes must be array")
+        }
+    }
+    if jget(v, "graphs") is .Some(gv) && !gv.is_null() {
+        match gv {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n { let _ = out.graphs.insert(keys[i].clone(), jclone(values[i])) }
+            }
+            _ => fail audio_err("audio.graphs must be object")
+        }
+    }
+    if jget(v, "parameters") is .Some(pv) && !pv.is_null() {
+        match pv {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n { let _ = out.parameters.insert(keys[i].clone(), jclone(values[i])) }
+            }
+            _ => fail audio_err("audio.parameters must be object")
+        }
+    }
+    if jget(v, "cues") is .Some(cv) && !cv.is_null() {
+        match cv {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n { let _ = out.cues.insert(keys[i].clone(), jclone(values[i])) }
+            }
+            _ => fail audio_err("audio.cues must be object")
+        }
+    }
+    if jget(v, "presets") is .Some(pv) && !pv.is_null() {
+        match pv {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n { let _ = out.presets.insert(keys[i].clone(), SynthPresetConfig.parse(values[i])?) }
+            }
+            _ => fail audio_err("audio.presets must be object")
+        }
+    }
+    if jget(v, "environment") is .Some(ev) && !ev.is_null() { out.environment = EnvironmentCouplingConfig.parse(ev)? }
+    out
+}
+
+pub fn AudioPluginConfig.to_json(c: AudioPluginConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("enabled", jbool(c.enabled))
+    if c.revision is .Some(r) { o.put("revision", jstr(r)) }
+    o.put("mix", c.mix.to_json())
+    if c.music is .Some(m) { o.put("music", m.to_json()) }
+    if c.acoustics is .Some(a) { o.put("acoustics", a.to_json()) }
+    if c.ray_acoustics is .Some(ra) { o.put("rayAcoustics", ra.to_json()) }
+    if !c.zones.is_empty() {
+        let zs = Vec.with_capacity<std.json.Value>(c.zones.len())
+        for i in 0u64..c.zones.len() { zs.push(c.zones[i].to_json()) }
+        o.put("zones", jlist(move zs))
+    }
+    if !c.soundscapes.is_empty() {
+        let scs = Vec.with_capacity<std.json.Value>(c.soundscapes.len())
+        for i in 0u64..c.soundscapes.len() { scs.push(c.soundscapes[i].to_json()) }
+        o.put("soundscapes", jlist(move scs))
+    }
+    if !c.graphs.is_empty() {
+        let go = JObj.new()
+        for i in 0u64..c.graphs.len() {
+            if c.graphs.key_at(i) is .Some(k) && c.graphs.val_at_view(i) is .Some(v) { go.put(k.to_owned(), jclone(v)) }
+        }
+        o.put("graphs", go.build())
+    }
+    if !c.parameters.is_empty() {
+        let po = JObj.new()
+        for i in 0u64..c.parameters.len() {
+            if c.parameters.key_at(i) is .Some(k) && c.parameters.val_at_view(i) is .Some(v) { po.put(k.to_owned(), jclone(v)) }
+        }
+        o.put("parameters", po.build())
+    }
+    if !c.cues.is_empty() {
+        let co = JObj.new()
+        for i in 0u64..c.cues.len() {
+            if c.cues.key_at(i) is .Some(k) && c.cues.val_at_view(i) is .Some(v) { co.put(k.to_owned(), jclone(v)) }
+        }
+        o.put("cues", co.build())
+    }
+    if !c.presets.is_empty() {
+        let pro = JObj.new()
+        for i in 0u64..c.presets.len() {
+            if c.presets.key_at(i) is .Some(k) && c.presets.val_at_view(i) is .Some(v) { pro.put(k.to_owned(), v.to_json()) }
+        }
+        o.put("presets", pro.build())
+    }
+    o.put("environment", c.environment.to_json())
+    o.build()
+}
+
+/// Checks whether a `play.audio` JSON object references plugin `"audio"` DSP nodes (`is_used`).
+pub fn play_audio_uses_plugin(play_audio: std.json.Value) -> bool {
+    let .Some(gv) = jget(play_audio, "graphs") else { return false }
+    if gv is .Object { keys: _, values: gvals } {
+        for gi in 0u64..gvals.len() {
+            if jget(gvals[gi], "nodes") is .Some(nv) && nv is .List { items } {
+                for ni in 0u64..items.len() {
+                    if jget(items[ni], "type") is .Some(tv) && jas_str(tv) is .Some(ts) && ts == "plugin" {
+                        if jget(items[ni], "plugin") is .Some(pv) && jas_str(pv) is .Some(ps) && ps == "audio" {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// ER-85 `play.audio` size budget check (32 KiB plain / 128 KiB with `graphs` when constrained).
+pub fn check_play_audio_budget(play_audio: std.json.Value, constrained: bool) fails { AudioError } {
+    if !constrained || !play_audio.is_object() { return }
+    let bytes = jencode_canonical_bytes(play_audio).len()
+    let has_graphs = jhas(play_audio, "graphs")
+    let limit: u64 = if has_graphs { 128u64 * 1024u64 } else { 32u64 * 1024u64 }
+    if bytes > limit {
+        let kib = limit / 1024u64
+        fail audio_err("play.audio exceeds ${kib} KiB budget (${bytes} bytes)")
+    }
+}
+
+pub fn AudioPluginConfig.validate(c: AudioPluginConfig) fails { AudioError } {
+    if c.revision is .Some(rev) && !valid_cook_id(rev) {
+        fail audio_err("audio.revision must be 1..=96 valid identifier characters")
+    }
+    c.mix.validate()?
+    if c.music is .Some(m) { m.validate()? }
+    if c.acoustics is .Some(a) { a.validate()? }
+    if c.ray_acoustics is .Some(ra) { ra.validate()? }
+    if c.zones.len() > MAX_ZONES { fail audio_err("audio.zones supports at most ${MAX_ZONES} entries") }
+    let zone_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.zones.len() {
+        let z = c.zones[i]
+        z.validate()?
+        if zone_ids.contains(z.id) { fail audio_err("duplicate audio zone id ${z.id}") }
+        let _ = zone_ids.insert(z.id.clone(), true)
+    }
+    if c.soundscapes.len() > MAX_SOUNDSCAPES { fail audio_err("audio.soundscapes supports at most ${MAX_SOUNDSCAPES} entries") }
+    let sc_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.soundscapes.len() {
+        let s = c.soundscapes[i]
+        s.validate()?
+        if sc_ids.contains(s.id) { fail audio_err("duplicate audio soundscape id ${s.id}") }
+        let _ = sc_ids.insert(s.id.clone(), true)
+    }
+    if c.presets.len() > MAX_PRESETS { fail audio_err("audio.presets supports at most ${MAX_PRESETS} entries") }
+    let lib = dsp_library()
+    for i in 0u64..c.presets.len() {
+        if c.presets.key_at(i) is .Some(id) && c.presets.val_at_view(i) is .Some(preset) {
+            if !pe_plugin.valid_id(id) { fail audio_err("audio.presets.${id}: invalid preset id") }
+            preset.validate(id, lib)?
+        }
+    }
+    c.environment.validate()?
+    if !c.graphs.is_empty() || !c.parameters.is_empty() || !c.cues.is_empty() {
+        let audio_obj = JObj.new()
+        if !c.graphs.is_empty() {
+            let go = JObj.new()
+            for i in 0u64..c.graphs.len() {
+                if c.graphs.key_at(i) is .Some(k) && c.graphs.val_at_view(i) is .Some(v) { go.put(k.to_owned(), jclone(v)) }
+            }
+            audio_obj.put("graphs", go.build())
+        }
+        if !c.parameters.is_empty() {
+            let po = JObj.new()
+            for i in 0u64..c.parameters.len() {
+                if c.parameters.key_at(i) is .Some(k) && c.parameters.val_at_view(i) is .Some(v) { po.put(k.to_owned(), jclone(v)) }
+            }
+            audio_obj.put("parameters", po.build())
+        }
+        if !c.cues.is_empty() {
+            let co = JObj.new()
+            for i in 0u64..c.cues.len() {
+                if c.cues.key_at(i) is .Some(k) && c.cues.val_at_view(i) is .Some(v) { co.put(k.to_owned(), jclone(v)) }
+            }
+            audio_obj.put("cues", co.build())
+        }
+        let _ = dsp_link_and_validate(audio_obj.build(), lib)?
+    }
+}
+
+// ============================================================================
+// Entity Component Structs (audio.Emitter, Zone, Portal, Barrier, Listener)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct EmitterComponent {
+    pub cue: str
+    pub room: Option<str>
+    pub enabled: bool
+    pub pulse: bool
+    pub pulse_frames: u32
+    pub tail_ms: f32
+    pub gain: f32
+    pub radius: f32
+    pub range: f32
+    pub reference: f32
+    pub doppler: bool
+    pub doppler_max_ratio: f32
+    pub doppler_smooth_ms: f32
+    pub bus: str
+    pub ignore_self: bool
+}
+
+pub fn EmitterComponent.default() -> EmitterComponent {
+    EmitterComponent {
+        cue: "", room: .None, enabled: true, pulse: false, pulse_frames: 0u32,
+        tail_ms: 1200.0f32, gain: 1.0f32, radius: 0.32f32, range: 90.0f32, reference: 1.0f32,
+        doppler: false, doppler_max_ratio: 1.5f32, doppler_smooth_ms: 24.0f32,
+        bus: "effects", ignore_self: true,
+    }
+}
+
+pub fn EmitterComponent.parse(v: std.json.Value) -> EmitterComponent fails { AudioError } {
+    jdeny_unknown(
+        v,
+        [
+            "cue", "room", "enabled", "pulse", "pulseFrames", "tailMs", "gain", "radius",
+            "range", "reference", "doppler", "dopplerMaxRatio", "dopplerSmoothMs", "bus", "ignoreSelf",
+        ],
+        "audio.Emitter",
+    )?
+    let d = EmitterComponent.default()
+    let room: Option<str> = match jget(v, "room") {
+        .Some(rv) => if rv.is_null() { .None } else { let .Some(x) = jas_str(rv) else { fail audio_err("audio.Emitter.room must be string") }; .Some(move x) }
+        .None => .None
+    }
+    EmitterComponent {
+        cue: jopt_str_field(v, "cue", d.cue, "audio.Emitter")?,
+        room: move room,
+        enabled: jopt_bool_field(v, "enabled", d.enabled, "audio.Emitter")?,
+        pulse: jopt_bool_field(v, "pulse", d.pulse, "audio.Emitter")?,
+        pulse_frames: jopt_u32_field(v, "pulseFrames", d.pulse_frames, "audio.Emitter")?,
+        tail_ms: jopt_f32_field(v, "tailMs", d.tail_ms, "audio.Emitter")?,
+        gain: jopt_f32_field(v, "gain", d.gain, "audio.Emitter")?,
+        radius: jopt_f32_field(v, "radius", d.radius, "audio.Emitter")?,
+        range: jopt_f32_field(v, "range", d.range, "audio.Emitter")?,
+        reference: jopt_f32_field(v, "reference", d.reference, "audio.Emitter")?,
+        doppler: jopt_bool_field(v, "doppler", d.doppler, "audio.Emitter")?,
+        doppler_max_ratio: jopt_f32_field(v, "dopplerMaxRatio", d.doppler_max_ratio, "audio.Emitter")?,
+        doppler_smooth_ms: jopt_f32_field(v, "dopplerSmoothMs", d.doppler_smooth_ms, "audio.Emitter")?,
+        bus: jopt_str_field(v, "bus", d.bus, "audio.Emitter")?,
+        ignore_self: jopt_bool_field(v, "ignoreSelf", d.ignore_self, "audio.Emitter")?,
+    }
+}
+
+pub fn EmitterComponent.validate(e: EmitterComponent) fails { AudioError } {
+    if !pe_plugin.valid_id(e.cue) { fail audio_err("audio.Emitter.cue must be a valid identifier") }
+    if e.room is .Some(r) && !valid_ident_name(r) { fail audio_err("audio.Emitter.room must be a valid room identifier") }
+    if e.pulse_frames.to_u64() > MAX_FRAMES { fail audio_err("audio.Emitter.pulseFrames must be <= ${MAX_FRAMES}") }
+    check_f32_range(e.tail_ms, 0.0f32, 10_000.0f32, "audio.Emitter.tailMs")?
+    check_f32_range(e.gain, 0.0f32, 2.0f32, "audio.Emitter.gain")?
+    check_f32_range(e.radius, 0.0f32, 50.0f32, "audio.Emitter.radius")?
+    check_f32_range(e.range, 0.1f32, 10_000.0f32, "audio.Emitter.range")?
+    check_f32_range(e.reference, 0.05f32, e.range, "audio.Emitter.reference")?
+    if e.pulse && e.doppler { fail audio_err("audio.Emitter: doppler requires a sustained emitter (pulse=false)") }
+    check_f32_range(e.doppler_max_ratio, 1.01f32, 2.0f32, "audio.Emitter.dopplerMaxRatio")?
+    check_f32_range(e.doppler_smooth_ms, 0.0f32, 1000.0f32, "audio.Emitter.dopplerSmoothMs")?
+    if !valid_bus(e.bus) { fail audio_err("audio.Emitter.bus: unknown bus ${e.bus}") }
+}
+
+@derive(Eq, Show)
+pub struct ZoneComponent {
+    pub room_id: Option<str>
+    pub half_extents: [f32; 3]
+    pub fade: f32
+    pub send: f32
+    pub size: f32
+    pub damping: f32
+    pub ir: Option<str>
+    pub soundscape: Option<str>
+    pub priority: i32
+}
+
+pub fn ZoneComponent.default() -> ZoneComponent {
+    ZoneComponent {
+        room_id: .None, half_extents: [4.0f32, 3.0f32, 4.0f32], fade: 1.0f32,
+        send: 0.35f32, size: 0.5f32, damping: 0.45f32, ir: .None, soundscape: .None, priority: 0i32,
+    }
+}
+
+pub fn ZoneComponent.parse(v: std.json.Value) -> ZoneComponent fails { AudioError } {
+    jdeny_unknown(
+        v,
+        ["roomId", "halfExtents", "fade", "send", "size", "damping", "ir", "soundscape", "priority"],
+        "audio.Zone",
+    )?
+    let d = ZoneComponent.default()
+    let room_id: Option<str> = match jget(v, "roomId") {
+        .Some(rv) => if rv.is_null() { .None } else { let .Some(x) = jas_str(rv) else { fail audio_err("audio.Zone.roomId must be string") }; .Some(move x) }
+        .None => .None
+    }
+    let half_extents = match jget(v, "halfExtents") {
+        .Some(hv) => if hv.is_null() { d.half_extents } else { jparse_vec3(hv, "audio.Zone.halfExtents")? }
+        .None => d.half_extents
+    }
+    let ir: Option<str> = match jget(v, "ir") {
+        .Some(iv) => if iv.is_null() { .None } else { let .Some(x) = jas_str(iv) else { fail audio_err("audio.Zone.ir must be string") }; .Some(move x) }
+        .None => .None
+    }
+    let soundscape: Option<str> = match jget(v, "soundscape") {
+        .Some(sv) => if sv.is_null() { .None } else { let .Some(x) = jas_str(sv) else { fail audio_err("audio.Zone.soundscape must be string") }; .Some(move x) }
+        .None => .None
+    }
+    let priority: i32 = match jget(v, "priority") {
+        .Some(pv) => if pv.is_null() { 0i32 } else { let .Some(x) = jas_i64(pv) else { fail audio_err("audio.Zone.priority must be integer") }; x.to_i32() }
+        .None => 0i32
+    }
+    ZoneComponent {
+        room_id: move room_id, half_extents,
+        fade: jopt_f32_field(v, "fade", d.fade, "audio.Zone")?,
+        send: jopt_f32_field(v, "send", d.send, "audio.Zone")?,
+        size: jopt_f32_field(v, "size", d.size, "audio.Zone")?,
+        damping: jopt_f32_field(v, "damping", d.damping, "audio.Zone")?,
+        ir: move ir, soundscape: move soundscape, priority,
+    }
+}
+
+pub fn ZoneComponent.validate(z: ZoneComponent) fails { AudioError } {
+    if z.room_id is .Some(id) && !valid_ident_name(id) { fail audio_err("audio.Zone.roomId must be a valid identifier") }
+    for k in 0u64..3u64 { check_f32_range(z.half_extents[k], 0.1f32, 10_000.0f32, "audio.Zone.halfExtents")? }
+    check_f32_range(z.fade, 0.0f32, 1000.0f32, "audio.Zone.fade")?
+    check_f32_range(z.send, 0.0f32, 1.0f32, "audio.Zone.send")?
+    check_f32_range(z.size, 0.0f32, 1.0f32, "audio.Zone.size")?
+    check_f32_range(z.damping, 0.0f32, 1.0f32, "audio.Zone.damping")?
+    if z.ir is .Some(ir) && !is_ir_preset(ir) { fail audio_err("audio.Zone.ir: unknown preset ${ir}") }
+    if z.soundscape is .Some(sc) && !pe_plugin.valid_id(sc) { fail audio_err("audio.Zone.soundscape must be a valid identifier") }
+    if z.priority < -100i32 || z.priority > 100i32 { fail audio_err("audio.Zone.priority must be within -100..=100") }
+}
+
+@derive(Eq, Show)
+pub struct PortalComponent {
+    pub from: str
+    pub to: str
+    pub open: bool
+    pub loss_db: f32
+    pub cutoff_hz: f32
+}
+
+pub fn PortalComponent.parse(v: std.json.Value) -> PortalComponent fails { AudioError } {
+    jdeny_unknown(v, ["from", "to", "open", "lossDb", "cutoffHz"], "audio.Portal")?
+    PortalComponent {
+        from: jopt_str_field(v, "from", "", "audio.Portal")?,
+        to: jopt_str_field(v, "to", "", "audio.Portal")?,
+        open: jopt_bool_field(v, "open", true, "audio.Portal")?,
+        loss_db: jopt_f32_field(v, "lossDb", 2.0f32, "audio.Portal")?,
+        cutoff_hz: jopt_f32_field(v, "cutoffHz", 14_000.0f32, "audio.Portal")?,
+    }
+}
+
+pub fn PortalComponent.validate(p: PortalComponent) fails { AudioError } {
+    if !valid_ident_name(p.from) || !valid_ident_name(p.to) || p.from == p.to {
+        fail audio_err("audio.Portal requires distinct valid from/to room identifiers")
+    }
+    check_f32_range(p.loss_db, 0.0f32, 96.0f32, "audio.Portal.lossDb")?
+    check_f32_range(p.cutoff_hz, 80.0f32, 20_000.0f32, "audio.Portal.cutoffHz")?
+}
+
+@derive(Copy, Eq, Show)
+pub struct BarrierComponent {
+    pub loss_db: f32
+    pub cutoff_hz: f32
+}
+
+pub fn BarrierComponent.parse(v: std.json.Value) -> BarrierComponent fails { AudioError } {
+    jdeny_unknown(v, ["lossDb", "cutoffHz"], "audio.Barrier")?
+    BarrierComponent {
+        loss_db: jopt_f32_field(v, "lossDb", 18.0f32, "audio.Barrier")?,
+        cutoff_hz: jopt_f32_field(v, "cutoffHz", 1250.0f32, "audio.Barrier")?,
+    }
+}
+
+pub fn BarrierComponent.validate(b: BarrierComponent) fails { AudioError } {
+    check_f32_range(b.loss_db, 0.0f32, 96.0f32, "audio.Barrier.lossDb")?
+    check_f32_range(b.cutoff_hz, 80.0f32, 20_000.0f32, "audio.Barrier.cutoffHz")?
+}
+
+@derive(Eq, Show)
+pub struct ListenerComponent {
+    pub room: Option<str>
+    pub offset: [f32; 3]
+    pub ignore_self: bool
+    pub active: bool
+}
+
+pub fn ListenerComponent.parse(v: std.json.Value) -> ListenerComponent fails { AudioError } {
+    jdeny_unknown(v, ["room", "offset", "ignoreSelf", "active"], "audio.Listener")?
+    let room: Option<str> = match jget(v, "room") {
+        .Some(rv) => if rv.is_null() { .None } else { let .Some(x) = jas_str(rv) else { fail audio_err("audio.Listener.room must be string") }; .Some(move x) }
+        .None => .None
+    }
+    let offset = match jget(v, "offset") {
+        .Some(ov) => if ov.is_null() { [0.0f32, 1.6f32, 0.0f32] } else { jparse_vec3(ov, "audio.Listener.offset")? }
+        .None => [0.0f32, 1.6f32, 0.0f32]
+    }
+    ListenerComponent {
+        room: move room, offset,
+        ignore_self: jopt_bool_field(v, "ignoreSelf", true, "audio.Listener")?,
+        active: jopt_bool_field(v, "active", true, "audio.Listener")?,
+    }
+}
+
+pub fn ListenerComponent.validate(l: ListenerComponent) fails { AudioError } {
+    if l.room is .Some(r) && !valid_ident_name(r) { fail audio_err("audio.Listener.room must be a valid room identifier") }
+    for k in 0u64..3u64 { check_f32_range(l.offset[k], -100.0f32, 100.0f32, "audio.Listener.offset")? }
+}

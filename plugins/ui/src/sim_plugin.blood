@@ -1,0 +1,695 @@
+/// The saved form of a `UiPluginState`, `UiSimPlugin`, and replaying a session.
+namespace pe_ui
+
+priv fn read_common_ui_trailer(mut r: SnapReader, bytes: [u8]) -> CommonUiRuntime fails { pe_plugin.PluginError } {
+    // 1. InputDeviceTracker
+    let active = device_kind_from_u8(r.take_u8(bytes)?)?
+    let pending = r.take_opt_device_kind(bytes)?
+    let pending_ticks = r.take_u32(bytes)?
+    let pending_last_tick = r.take_u32(bytes)?
+    let last_switch_tick = r.take_u32(bytes)?
+    let deadzone = r.take_f32(bytes)?
+    let debounce_ticks = r.take_u32(bytes)?
+    let switch_count = r.take_u64(bytes)?
+    let ignored_jitter_count = r.take_u64(bytes)?
+    let locked = r.take_opt_device_kind(bytes)?
+    let tracker = InputDeviceTracker {
+        active, pending, pending_ticks, pending_last_tick, last_switch_tick,
+        deadzone, debounce_ticks, switch_count, ignored_jitter_count, locked,
+    }
+
+    // 2. ActionPromptRegistry
+    let action_count = r.take_u32(bytes)?.to_u64()
+    if action_count > MAX_COMMON_UI_ACTIONS {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui action count exceeds limit" }
+    }
+    let actions = Vec.with_capacity<ActionPromptDef>(action_count)
+    for _ in 0u64..action_count {
+        let action_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let label = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let g_count = r.take_u32(bytes)?.to_u64()
+        if g_count > 32u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui glyph count exceeds limit" }
+        }
+        let glyphs = Vec.with_capacity<DeviceGlyph>(g_count)
+        for _ in 0u64..g_count {
+            let device = device_kind_from_u8(r.take_u8(bytes)?)?
+            let glyph = r.take_str(bytes, MAX_SCREEN_LEN)?
+            let icon_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+            let m_count = r.take_u32(bytes)?.to_u64()
+            if m_count > 16u64 {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui modifier count exceeds limit" }
+            }
+            let modifiers = Vec.with_capacity<str>(m_count)
+            for _ in 0u64..m_count {
+                modifiers.push(r.take_str(bytes, MAX_SCREEN_LEN)?)
+            }
+            let hold_duration_ms = r.take_u32(bytes)?
+            glyphs.push(DeviceGlyph {
+                device, glyph: move glyph, icon_id: move icon_id,
+                modifiers: move modifiers, hold_duration_ms,
+            })
+        }
+        actions.push(ActionPromptDef {
+            action_id: move action_id, label: move label, glyphs: move glyphs,
+        })
+    }
+    let hold_count = r.take_u32(bytes)?.to_u64()
+    if hold_count > MAX_COMMON_UI_ACTIONS {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui hold_states count exceeds limit" }
+    }
+    let hold_states = Vec.with_capacity<ActionHoldState>(hold_count)
+    for _ in 0u64..hold_count {
+        let action_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let progress = r.take_f32(bytes)?
+        hold_states.push(ActionHoldState { action_id: move action_id, progress })
+    }
+    let prompts = ActionPromptRegistry { actions: move actions, hold_states: move hold_states }
+
+    // 3. ActivatableLayerStack
+    let w_count = r.take_u32(bytes)?.to_u64()
+    if w_count > MAX_COMMON_UI_WIDGETS {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui widget count exceeds limit" }
+    }
+    let widgets = Vec.with_capacity<ActivatableWidget>(w_count)
+    for _ in 0u64..w_count {
+        let widget_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let layer = layer_kind_from_u8(r.take_u8(bytes)?)?
+        let routing = routing_mode_from_u8(r.take_u8(bytes)?)?
+        let desired_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let current_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let saved_prev_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let handles_back = r.take_bool(bytes)?
+        let close_on_back = r.take_bool(bytes)?
+        let back_action = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let order_seq = r.take_u64(bytes)?
+        widgets.push(ActivatableWidget {
+            widget_id: move widget_id, layer, routing,
+            desired_focus_id: move desired_focus_id,
+            current_focus_id: move current_focus_id,
+            saved_prev_focus_id: move saved_prev_focus_id,
+            handles_back, close_on_back, back_action: move back_action, order_seq,
+        })
+    }
+    let active_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+    let base_routing = routing_mode_from_u8(r.take_u8(bytes)?)?
+    let next_seq = r.take_u64(bytes)?
+    let layers = ActivatableLayerStack {
+        widgets: move widgets, active_focus_id: move active_focus_id,
+        base_routing, next_seq,
+    }
+    let tick = r.take_u32(bytes)?
+    CommonUiRuntime { tracker, prompts: move prompts, layers: move layers, tick }
+}
+
+priv fn write_opt_str_le(mut out: Vec<u8>, s: Option<str>) {
+    match s {
+        .Some(v) => {
+            out.push(1u8)
+            write_str_le(mut out, v)
+        }
+        .None => out.push(0u8)
+    }
+}
+
+priv fn SnapReader.take_opt_str(mut r: SnapReader, data: [u8], max_len: u64) -> Option<str> fails { pe_plugin.PluginError } {
+    if r.take_bool(data)? {
+        .Some(r.take_str(data, max_len)?)
+    } else {
+        .None
+    }
+}
+
+priv fn write_localization_trailer(
+    mut out: Vec<u8>,
+    active_locale: str,
+    localization: Option<std.Cow<interface.LocalizationCatalog>>,
+) {
+    for i in 0u64..4u64 { out.push(SNAPSHOT_LOCALIZATION_MAGIC[i]) }
+    write_str_le(mut out, active_locale)
+    match localization {
+        .None => out.push(0u8)
+        .Some(cow_cat) => {
+            out.push(1u8)
+            let cat: view interface.LocalizationCatalog = cow_cat.view()
+            write_str_le(mut out, cat.default_locale)
+            write_str_le(mut out, cat.active_locale)
+            write_u32_le(mut out, cat.tables.len().to_u32())
+            for ti in 0u64..cat.tables.len() {
+                if cat.tables.val_at_view(ti) is .Some(tbl) {
+                    write_str_le(mut out, tbl.locale)
+                    write_opt_str_le(mut out, tbl.header)
+                    write_u32_le(mut out, tbl.entries.len().to_u32())
+                    for ei in 0u64..tbl.entries.len() {
+                        if tbl.entries.val_at_view(ei) is .Some(ent) {
+                            write_opt_str_le(mut out, ent.context)
+                            write_str_le(mut out, ent.id)
+                            write_opt_str_le(mut out, ent.plural_id)
+                            write_str_le(mut out, ent.translation)
+                            write_u32_le(mut out, ent.plurals.len().to_u32())
+                            for pi in 0u64..ent.plurals.len() {
+                                write_str_le(mut out, ent.plurals[pi])
+                            }
+                            write_opt_str_le(mut out, ent.note)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn read_localization_trailer(
+    mut r: SnapReader,
+    bytes: [u8],
+) -> (str, Option<std.Cow<interface.LocalizationCatalog>>) fails { pe_plugin.PluginError } {
+    let active_locale = r.take_str(bytes, MAX_DIGEST_LEN)?
+    let has_cat = r.take_bool(bytes)?
+    if !has_cat {
+        return (move active_locale, .None)
+    }
+    let default_locale = r.take_str(bytes, MAX_DIGEST_LEN)?
+    let cat_active = r.take_str(bytes, MAX_DIGEST_LEN)?
+    let cat = interface.LocalizationCatalog.new(default_locale)
+    cat.set_active_locale(cat_active)
+    let t_count = r.take_u32(bytes)?.to_u64()
+    if t_count > MAX_LOCALE_TABLES {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "localization table count exceeds limit" }
+    }
+    for _ in 0u64..t_count {
+        let locale = r.take_str(bytes, MAX_DIGEST_LEN)?
+        let header = r.take_opt_str(bytes, MAX_LOCALE_TEXT_LEN)?
+        let tbl = interface.LocaleTable.new(locale)
+        tbl.header = move header
+        let e_count = r.take_u32(bytes)?.to_u64()
+        if e_count > MAX_LOCALE_ENTRIES {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "localization entry count exceeds limit" }
+        }
+        for _ in 0u64..e_count {
+            let context = r.take_opt_str(bytes, MAX_SCREEN_LEN)?
+            let id = r.take_str(bytes, MAX_LOCALE_TEXT_LEN)?
+            let plural_id = r.take_opt_str(bytes, MAX_LOCALE_TEXT_LEN)?
+            let translation = r.take_str(bytes, MAX_LOCALE_TEXT_LEN)?
+            let p_count = r.take_u32(bytes)?.to_u64()
+            if p_count > 16u64 {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "localization plural count exceeds limit" }
+            }
+            let plurals = Vec.with_capacity<str>(p_count)
+            for _ in 0u64..p_count {
+                plurals.push(r.take_str(bytes, MAX_LOCALE_TEXT_LEN)?)
+            }
+            let note = r.take_opt_str(bytes, MAX_LOCALE_TEXT_LEN)?
+            tbl.insert(interface.LocalizationEntry {
+                context: move context
+                id: move id
+                plural_id: move plural_id
+                translation: move translation
+                plurals: move plurals
+                note: move note
+            })
+        }
+        cat.insert_table(move tbl)
+    }
+    (move active_locale, .Some(std.Cow.new(move cat)))
+}
+
+priv fn match_magic4(bytes: [u8], pos: u64, magic: [u8; 4]) -> bool {
+    bytes.len() >= pos + 4u64
+        && bytes[pos] == magic[0u64]
+        && bytes[pos + 1u64] == magic[1u64]
+        && bytes[pos + 2u64] == magic[2u64]
+        && bytes[pos + 3u64] == magic[3u64]
+}
+
+impl pe_plugin.PluginState for UiPluginState {
+    fn snapshot(s: Self) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(128u64)
+        for i in 0u64..4u64 { out.push(SNAPSHOT_MAGIC[i]) }
+        write_u32_le(mut out, SNAPSHOT_VERSION)
+        write_u32_le(mut out, s.tick)
+        write_u32_le(mut out, s.seed)
+        write_u64_le(mut out, s.revision)
+        out.push(if s.has_ui { 1u8 } else { 0u8 })
+        write_str_le(mut out, s.active_screen)
+        write_str_le(mut out, s.source_digest)
+        write_u64_le(mut out, s.update_count)
+        // Opt-in CU01 & LC01 trailers omitted completely when dormant (`.None` / `""`)
+        // so baseline `PEUI` v1 snapshots remain 100% byte-identical!
+        if s.common_ui is .Some(cow_rt) {
+            write_common_ui_trailer(mut out, cow_rt.view())
+        }
+        if s.localization is .Some(_) || s.active_locale.len() > 0u64 {
+            write_localization_trailer(mut out, s.active_locale, s.localization)
+        }
+        out
+    }
+
+    fn restore(mut s: Self, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let r = SnapReader { pos: 0u64 }
+        if !match_magic4(bytes, 0u64, SNAPSHOT_MAGIC) {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid ui snapshot magic" }
+        }
+        r.pos = 4u64
+        let version = r.take_u32(bytes)?
+        if version != SNAPSHOT_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported ui snapshot version" }
+        }
+        let tick = r.take_u32(bytes)?
+        let seed = r.take_u32(bytes)?
+        let revision = r.take_u64(bytes)?
+        let has_ui = r.take_bool(bytes)?
+        let active_screen = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let source_digest = r.take_str(bytes, MAX_DIGEST_LEN)?
+        let update_count = r.take_u64(bytes)?
+
+        let common_ui: Option<std.Cow<CommonUiRuntime>> = .None
+        let active_locale = ""
+        let localization: Option<std.Cow<interface.LocalizationCatalog>> = .None
+        let saw_cu = false
+        let saw_lc = false
+
+        while r.pos < bytes.len() {
+            if !saw_cu && match_magic4(bytes, r.pos, SNAPSHOT_COMMON_UI_MAGIC) {
+                r.pos += 4u64
+                let rt = read_common_ui_trailer(mut r, bytes)?
+                common_ui = .Some(std.Cow.new(move rt))
+                saw_cu = true
+            } else if !saw_lc && match_magic4(bytes, r.pos, SNAPSHOT_LOCALIZATION_MAGIC) {
+                r.pos += 4u64
+                let (loc_str, loc_cat) = read_localization_trailer(mut r, bytes)?
+                active_locale = move loc_str
+                localization = move loc_cat
+                saw_lc = true
+            } else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected trailing bytes in ui snapshot" }
+            }
+        }
+        if r.pos != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected trailing bytes in ui snapshot" }
+        }
+        // Atomic commit only after full validation succeeds (resets absent opt-ins cleanly to `.None` / `""`).
+        s.tick = tick
+        s.seed = seed
+        s.revision = revision
+        s.has_ui = has_ui
+        s.active_screen = move active_screen
+        s.source_digest = move source_digest
+        s.update_count = update_count
+        s.common_ui = move common_ui
+        s.active_locale = move active_locale
+        s.localization = move localization
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `UiSimPlugin`: Tier 1 `pe_plugin.SimPlugin<UiPluginState>`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct UiSimPlugin {}
+
+impl pe_plugin.SimPlugin<UiPluginState> for UiSimPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(UI_PLUGIN_ID)
+    }
+
+    fn init(_p: Self, seed: u32, config_json: str) -> UiPluginState fails { pe_plugin.PluginError } {
+        let proj = UiProjectView.default()
+        let cfg = std.json.Value.parse(config_json) catch { std.json.Bad { .. } => .Null }
+        let has_src = match cfg.get_view("uiSource") {
+            .Some(v) => !v.is_null()
+            .None => match cfg.get_view("hasUi") {
+                .Some(b) => b.as_bool() ?? false
+                .None => false
+            }
+        }
+        if has_src {
+            proj.ui_source_json = match cfg.get_view("uiSource") {
+                .Some(v) => .Some(v.encode())
+                .None => .Some("{\"version\":1}")
+            }
+        }
+        UiPluginState.from_init(proj, config_json, seed)?
+    }
+
+    fn post_physics(_p: Self, mut state: UiPluginState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        ui_sim_post_physics(mut state, ctx)
+    }
+
+    fn carry(_p: Self, prev: UiPluginState, mut next: UiPluginState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        next.active_screen = prev.active_screen.clone()
+        next.revision = prev.revision
+        next.common_ui = match prev.common_ui {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
+        next.active_locale = prev.active_locale.clone()
+        next.localization = match prev.localization {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
+    }
+}
+
+@deterministic
+pub fn ui_sim_post_physics(mut state: UiPluginState, ctx: pe_plugin.SimTickCtx) {
+    state.tick = ctx.tick
+    if state.update_count < std.u64.MAX {
+        state.update_count += 1u64
+    }
+    // Strictly O(1) dormant check: zero allocations and zero CoW copies when unused or idle.
+    if std.mem.replace(mut state.common_ui, Option<std.Cow<CommonUiRuntime>>.None) is .Some(cow_rt) {
+        let own = move cow_rt
+        let rv: view CommonUiRuntime = own.view()
+        if rv.needs_tick_step(ctx.tick) {
+            let ed = own.edit()
+            ed[0u64].step_tick(ctx.tick)
+        }
+        state.common_ui = .Some(move own)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Portable UI Replay Session (`UiReplaySession`)
+// Wires `interface.{Package, Tree, Router, Atlas, Viewport}` for `ui.test` & Wasm32!
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct UiCommand {
+    pub name: str
+    pub data_json: str
+}
+
+pub fn UiCommand.clone_cmd(c: UiCommand) -> UiCommand {
+    UiCommand { name: c.name.clone(), data_json: c.data_json.clone() }
+}
+
+pub fn UiCommand.to_json(c: UiCommand) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", interface.j_str(c.name))
+    let data = std.json.Value.parse(c.data_json) catch { std.json.Bad { .. } => .Null }
+    o.push("data", data)
+    o.finish()
+}
+
+pub struct UiTimelineEntry {
+    pub index: u64
+    pub time_ms: f32
+    pub source: str
+    pub event_type: str
+    pub digest: str
+    pub focus: str
+    pub consumed: bool
+    pub commands: Vec<UiCommand>
+}
+
+pub fn UiTimelineEntry.to_json(e: UiTimelineEntry) -> std.json.Value {
+    let o = std.json.object()
+    o.push("index", interface.j_u64(e.index))
+    o.push("timeMs", interface.j_f32(e.time_ms))
+    o.push("source", interface.j_str(e.source))
+    o.push("type", interface.j_str(e.event_type))
+    o.push("digest", interface.j_str(e.digest))
+    o.push("focus", if e.focus.len() == 0u64 { .Null } else { interface.j_str(e.focus) })
+    o.push("consumed", interface.j_bool(e.consumed))
+    let cs = Vec.with_capacity<std.json.Value>(e.commands.len())
+    for i in 0u64..e.commands.len() { cs.push(e.commands[i].to_json()) }
+    o.push("commands", interface.j_list(cs))
+    o.finish()
+}
+
+/// Deterministic portable UI runtime session connecting `UiPluginState` with
+/// `interface`'s CSS cascade, Flexbox/Grid layout (`Tree`), input routing (`Router`),
+/// and GPU quad + glyph atlas generation (`Atlas`).
+pub struct UiReplaySession {
+    pub sim: UiPluginState
+    pub pkg: std.Cow<interface.Package>
+    pub tree: std.Cow<interface.Tree>
+    pub router: interface.Router
+    pub atlas: std.Cow<interface.Atlas>
+    pub viewport: interface.Viewport
+    pub roots: std.Cow<Vec<interface.Piece>>
+    pub commands: Vec<UiCommand>
+    pub timeline: Vec<UiTimelineEntry>
+    pub time_ms: f32
+    pub projection: Option<[f32; 16]>
+    pub tree_stamp: u64 = 0u64
+    pub has_animated_css: bool = false
+}
+
+priv fn sheet_has_animated_css(sheet: interface.Sheet) -> bool {
+    if !sheet.frames.is_empty() { return true }
+    for i in 0u64..sheet.rules.len() {
+        let props = sheet.rules[i].props
+        if props.contains("transition") || props.contains("animation") || props.contains("animation-name") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn UiReplaySession.new(
+    move sim: UiPluginState,
+    move pkg: interface.Package,
+    move roots: Vec<interface.Piece>,
+    view: interface.Viewport,
+) -> UiReplaySession fails { pe_plugin.PluginError } {
+    let animated = sheet_has_animated_css(pkg.sheet.view())
+    let atlas = interface.Atlas.from_package(pkg) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+    }
+    UiReplaySession {
+        sim: move sim
+        pkg: std.Cow.new(move pkg)
+        tree: std.Cow.new(interface.Tree.empty())
+        router: interface.Router.default()
+        atlas: std.Cow.new(move atlas)
+        viewport: view.clone_vp()
+        roots: std.Cow.new(move roots)
+        commands: Vec.new<UiCommand>()
+        timeline: Vec.new<UiTimelineEntry>()
+        time_ms: 0.0f32
+        projection: .None
+        has_animated_css: animated
+    }
+}
+
+/// Resolves layout, updates the draw list & glyph atlas, and returns the canonical BLAKE3 draw digest.
+@deterministic
+pub fn UiReplaySession.update(mut s: UiReplaySession, time_ms: f32) -> str fails { pe_plugin.PluginError } {
+    s.time_ms = time_ms
+    let strings = interface.Fields.new()
+    let tree = s.tree.edit()
+    let pkg = s.pkg.edit()
+    tree[0u64].resolve(
+        mut pkg[0u64],
+        s.roots.view().view_of(),
+        s.router.input,
+        strings,
+        s.viewport,
+        time_ms,
+        s.projection,
+        .None,
+    ) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+    }
+    s.router.reconcile(s.tree.view())
+    let atlas = s.atlas.edit()
+    atlas[0u64].prepare_tree(s.pkg.view(), s.tree.view(), .None, .All) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+    }
+    s.tree_stamp += 1u64
+    s.draw_digest()
+}
+
+/// Routes one deterministic UI event (pointer/key/focus/activate/text/gamepad/scroll/wait/viewport)
+/// and drains emitted router events into `UiCommand` actions.
+@deterministic
+pub fn UiReplaySession.dispatch_event(mut s: UiReplaySession, event: std.json.Value, index: u64) -> bool fails { pe_plugin.PluginError } {
+    let ev_type = match event.get_view("type") {
+        .Some(v) => match v { .Str { value } => value.clone(), _ => "" }
+        .None => ""
+    }
+    let at_ms = match event.get_view("atMs") {
+        .Some(v) => (v.as_f64() ?? (s.time_ms.to_f64() + 1000.0 / 60.0)).to_f32()
+        .None => s.time_ms + 1000.0f32 / 60.0f32
+    }
+    if at_ms < s.time_ms || at_ms >= 1.0e8f32 {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "input times must be ordered" }
+    }
+    let source = if ev_type == "focus" || ev_type == "activate" || ev_type == "push"
+        || ev_type == "pop" || ev_type == "model" || ev_type == "viewport" || ev_type == "reveal"
+    {
+        "direct experiment"
+    } else {
+        "recorded device"
+    }
+
+    let consumed = false
+    if ev_type == "wait" {
+        consumed = false
+    } else if ev_type == "viewport" {
+        let vp_src = match event.get_view("viewport") {
+            .Some(vpv) => vpv.to_owned()
+            .None => event.clone()
+        }
+        if vp_src.get_view("size") is .Some(.List { items }) && items.len() >= 2u64 {
+            if items[0u64].as_f64() is .Some(w) { s.viewport.size[0u64] = w.to_f32() }
+            if items[1u64].as_f64() is .Some(h) { s.viewport.size[1u64] = h.to_f32() }
+        }
+        if vp_src.get_view("width") is .Some(wv) {
+            if wv.as_f64() is .Some(w) { s.viewport.size[0u64] = w.to_f32() }
+        }
+        if vp_src.get_view("height") is .Some(hv) {
+            if hv.as_f64() is .Some(h) { s.viewport.size[1u64] = h.to_f32() }
+        }
+        if vp_src.get_view("scale") is .Some(sv) {
+            if sv.as_f64() is .Some(sc) { s.viewport.scale = sc.to_f32() }
+        }
+        if vp_src.get_view("safeArea") is .Some(.List { items }) && items.len() >= 4u64 {
+            for k in 0u64..4u64 {
+                if items[k].as_f64() is .Some(v) { s.viewport.safe_area[k] = v.to_f32() }
+            }
+        } else if vp_src.get_view("safe") is .Some(.List { items }) && items.len() >= 4u64 {
+            for k in 0u64..4u64 {
+                if items[k].as_f64() is .Some(v) { s.viewport.safe_area[k] = v.to_f32() }
+            }
+        }
+        consumed = false
+    } else if ev_type == "model" {
+        if event.get_view("model") is .Some(mv) {
+            if mv.get_view("screen") is .Some(sv) {
+                if sv is .Str { value } {
+                    let screen_owned: str = value.clone()
+                    s.sim.set_active_screen(screen_owned)?
+                }
+            }
+        }
+        consumed = false
+    } else {
+        let hot = s.pkg.view().config.hot_keys.clone_map()
+        consumed = s.router.route(s.tree.view(), event, hot) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+        }
+        // Strictly O(1) dormant: routes live events into CommonUI only when mounted!
+        if s.sim.common_ui is .Some(_) {
+            let cu_res = s.sim.feed_input_json(event, s.sim.tick)
+            if cu_res.consumed_by_ui { consumed = true }
+        }
+    }
+
+    // Drain router outbox/events into deterministic UiCommands (e.g. onPress action -> command)
+    let emitted = Vec.new<UiCommand>()
+    for i in 0u64..s.router.events.len() {
+        let ev = s.router.events[i]
+        let act = match ev.get_view("action") {
+            .Some(v) => match v { .Str { value } => value.clone(), _ => "" }
+            .None => ""
+        }
+        if act.len() > 0u64 {
+            let cmd = UiCommand { name: act.clone(), data_json: ev.encode() }
+            emitted.push(cmd.clone_cmd())
+            s.commands.push(move cmd)
+            if act == "start" || act == "play" {
+                s.sim.set_active_screen("playing")?
+            } else if act == "pause" {
+                s.sim.set_active_screen("paused")?
+            } else if act == "menu" {
+                s.sim.set_active_screen("menu")?
+            }
+        }
+    }
+    s.router.events.clear()
+    s.router.outbox.clear()
+
+    let dig = s.update(at_ms)?
+    s.sim.bump_revision()
+    let focus_now = s.router.input.focus.clone()
+    s.timeline.push(UiTimelineEntry {
+        index
+        time_ms: at_ms
+        source: source.clone()
+        event_type: ev_type
+        digest: dig
+        focus: focus_now
+        consumed
+        commands: move emitted
+    })
+    consumed
+}
+
+/// Canonical BLAKE3 digest over GPU draw quads + tail panels (`interface.digest_ui_draws`).
+@deterministic
+pub fn UiReplaySession.draw_digest(s: UiReplaySession) -> str {
+    let atlas: view interface.Atlas = s.atlas.view()
+    interface.digest_ui_draws(atlas.quads.view_of(), atlas.panels.view_of())
+}
+
+/// Combined canonical BLAKE3 digest of both `UiPluginState` (`PEUI` v1) and GPU draw list.
+@deterministic
+pub fn UiReplaySession.combined_digest(s: UiReplaySession) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    let snap = pe_plugin.PluginState.snapshot(s.sim)
+    h.update(snap.view_of())
+    let atlas: view interface.Atlas = s.atlas.view()
+    let draw_bytes = interface.pack_ui_draws_bytes(atlas.quads.view_of(), atlas.panels.view_of())
+    h.update(draw_bytes.view_of())
+    h.update_u64_le(s.timeline.len())
+    h.update_u64_le(s.commands.len())
+    if s.router.input.focus.len() > 0u64 {
+        h.update_str(s.router.input.focus)
+    }
+    h.finish_hex()
+}
+
+/// Builds a canonical portable menu/HUD `Piece` tree + CSS `Package` for deterministic replay & testing.
+pub fn build_sample_menu_session(width: f32, height: f32, seed: u32) -> UiReplaySession fails { pe_plugin.PluginError } {
+    let css = "screen { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; width: 100%; height: 100%; background: #12161c; } button { background: #e5cd97; padding: 16px; border-radius: 6px; color: #12161c; width: 220px; height: 52px; } button:focus { border: 2px solid #ffffff; background: #f2dfb0; } #hud { display: flex; flex-direction: row; gap: 8px; padding: 8px; background: #1e2633; border-radius: 4px; }"
+    let sheet = interface.Sheet.parse(css) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+    }
+    let pkg = interface.Package.empty()
+    pkg.sheet = std.Cow.new(move sheet)
+    pkg.refresh_digest()
+
+    let p_begin = std.json.object()
+    p_begin.push("id", interface.j_str("begin"))
+    p_begin.push("onPress", interface.j_str("start"))
+    let btn_begin = interface.Piece.element("button", p_begin.finish(), "Play", Vec.new<interface.Piece>())
+
+    let p_opts = std.json.object()
+    p_opts.push("id", interface.j_str("options"))
+    p_opts.push("onPress", interface.j_str("menu"))
+    let btn_opts = interface.Piece.element("button", p_opts.finish(), "Options", Vec.new<interface.Piece>())
+
+    let p_hud = std.json.object()
+    p_hud.push("id", interface.j_str("hud"))
+    let hud_box = interface.Piece.element("panel", p_hud.finish(), "", Vec.new<interface.Piece>())
+
+    let kids = Vec.with_capacity<interface.Piece>(3u64)
+    kids.push(move hud_box)
+    kids.push(move btn_begin)
+    kids.push(move btn_opts)
+
+    let p_scr = std.json.object()
+    p_scr.push("id", interface.j_str("menu"))
+    let root = interface.Piece.element("screen", p_scr.finish(), "", move kids)
+
+    let roots = Vec.with_capacity<interface.Piece>(1u64)
+    roots.push(move root)
+
+    let sim = UiPluginState {
+        tick: 0u32
+        seed
+        revision: 1u64
+        has_ui: true
+        active_screen: "menu"
+        source_digest: pkg.digest.clone()
+        update_count: 0u64
+    }
+    let vp = interface.Viewport.default()
+    vp.size = [width, height]
+    let sess = UiReplaySession.new(move sim, move pkg, move roots, vp)?
+    let _ = sess.update(0.0f32)?
+    sess
+}

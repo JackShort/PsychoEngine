@@ -1,0 +1,597 @@
+/// The atlas: cached glyphs and images, and the quads that show them.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Atlas Draw List Builder (`Atlas`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct DrawSource {
+    subrect: [f32; 4]
+    kind: f32
+    page: f32
+}
+
+fn DrawSource.none() -> DrawSource {
+    DrawSource { subrect: [0.0f32; 4], kind: 0.0f32, page: 0.0f32 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct CachedGlyphKey {
+    font: u64
+    index: u16
+    height_q: u16
+    blur_q: u16
+}
+
+@derive(Copy, Eq, Show)
+priv struct CachedGlyph {
+    key: CachedGlyphKey
+    subrect: Box2
+    offset: [f32; 2]
+    spot: GlyphSpot
+    used: u64
+}
+
+priv fn glyph_texels(g: CachedGlyph) -> u32 {
+    (g.subrect.width.to_u32() + 2u32) * (g.subrect.height.to_u32() + 2u32)
+}
+
+priv struct AtlasCacheKey {
+    digest: str
+    revision: u32
+    tree_version: u64
+    filter: DrawFilter
+    pixel_ratio_bits: u32
+    has_ray: bool
+    ray_panel: str
+    ray_local: [u32; 2]
+}
+
+fn AtlasCacheKey.from_surface(s: Surface, filter: DrawFilter) -> AtlasCacheKey {
+    let (has_ray, ray_panel, ray_local) = if filter == .ScreenOnly {
+        (false, "", [0u32, 0u32])
+    } else {
+        match s.router.input.ray_hit {
+            .Some(rh) => (true, rh.panel.clone(), [std.f32.to_bits(rh.local[0u64]), std.f32.to_bits(rh.local[1u64])])
+            .None => (false, "", [0u32, 0u32])
+        }
+    }
+    AtlasCacheKey {
+        digest: s.package.digest.clone()
+        revision: s.revision
+        tree_version: s.tree.version
+        filter
+        pixel_ratio_bits: std.f32.to_bits(s.tree.viewport.pixel_ratio * s.tree.viewport.scale)
+        has_ray
+        ray_panel
+        ray_local
+    }
+}
+
+priv fn AtlasCacheKey.eq_ak(a: AtlasCacheKey, b: AtlasCacheKey) -> bool {
+    a.digest == b.digest && a.revision == b.revision && a.tree_version == b.tree_version
+        && a.filter == b.filter && a.pixel_ratio_bits == b.pixel_ratio_bits
+        && a.has_ray == b.has_ray && a.ray_panel == b.ray_panel
+        && a.ray_local[0u64] == b.ray_local[0u64] && a.ray_local[1u64] == b.ray_local[1u64]
+}
+
+pub struct Atlas {
+    pub quads: Vec<UiDraw>
+    // A cached HUD may span many samples of the same world. The sprite list
+    // for the previous presentation must be replaced when only poses change.
+    priv plane_quads: u64 = 0u64
+    /// Layout points of the draw list. The output image can be much denser on
+    /// a high-DPI display, or smaller when capturing a scaled preview.
+    pub logical_size: Option<[f32; 2]> = .None
+    pub panels: Vec<UiDraw>
+    pub patches: Vec<Patch>
+    pub color_patches: Vec<ColorPatch>
+    pub generation: u32
+    pub draw_version: u64
+    pub dropped: u64
+    pub refused: Option<[u32; 2]>
+    priv glyphs: Vec<CachedGlyph>
+    priv pages: GlyphPages
+    priv color_glyphs: Vec<CachedGlyph>
+    priv color_pages: GlyphPages
+    priv draw_seq: u64
+    priv begun: bool
+    priv cramped: Option<u64>
+    priv images: pe_codec.SortedMap<Box2>
+    pub size: [u32; 2]
+    priv source_digest: str
+    priv pixel_ratio: f32
+    pub occupied: u32
+    pub inked: u32
+    pub text_count: u64
+    priv last_key: Option<AtlasCacheKey>
+    priv sent: bool = false
+}
+
+pub fn Atlas.empty() -> Atlas {
+    Atlas {
+        quads: Vec.new<UiDraw>()
+        panels: Vec.new<UiDraw>()
+        patches: Vec.new<Patch>()
+        color_patches: Vec.new<ColorPatch>()
+        generation: 0u32
+        draw_version: 0u64
+        dropped: 0u64
+        refused: .None
+        glyphs: Vec.new<CachedGlyph>()
+        pages: GlyphPages.empty()
+        color_glyphs: Vec.new<CachedGlyph>()
+        color_pages: GlyphPages.empty()
+        draw_seq: 0u64
+        begun: false
+        cramped: .None
+        images: pe_codec.SortedMap.new<Box2>()
+        size: [1u32, 1u32]
+        source_digest: ""
+        pixel_ratio: 1.0f32
+        occupied: 0u32
+        inked: 0u32
+        text_count: 0u64
+        last_key: .None
+    }
+}
+
+pub fn Atlas.from_package(pkg: Package) -> Atlas fails { UiError } {
+    let atlas = Atlas.empty()
+    atlas.reset(pkg)?
+    atlas
+}
+
+pub fn Atlas.page_count(a: Atlas) -> u64 { a.pages.len() }
+
+pub fn Atlas.glyph_count(a: Atlas) -> u64 { a.glyphs.len() }
+
+pub fn Atlas.color_page_count(a: Atlas) -> u64 { a.color_pages.len() }
+
+pub fn Atlas.color_glyph_count(a: Atlas) -> u64 { a.color_glyphs.len() }
+
+pub fn Atlas.atlas_size(a: Atlas) -> [u32; 2] { a.size }
+
+pub fn Atlas.unfit(a: Atlas) -> Option<([u32; 2], [u32; 2])> {
+    match a.refused {
+        .Some(g) => .Some((g, a.pages.largest()))
+        .None => .None
+    }
+}
+
+pub fn Atlas.current(a: Atlas, s: Surface, filter: DrawFilter) -> bool {
+    match a.last_key {
+        .Some(k) => k.eq_ak(AtlasCacheKey.from_surface(s, filter))
+        .None => false
+    }
+}
+
+pub fn Atlas.forget_glyphs(mut a: Atlas) {
+    // Preserve FIFO order of surviving image patches
+    let img_patches = Vec.new<Patch>()
+    let lo: u64 = 0u64
+    let hi: u64 = if a.patches.len() > 0u64 { a.patches.len() - 1u64 } else { 0u64 }
+    while lo < hi { a.patches.swap(lo, hi); lo += 1u64; hi -= 1u64 }
+    while a.patches.len() > 0u64 {
+        let p = a.patches.pop() catch { NotFound => break }
+        if p.page is .None { img_patches.push(move p) }
+    }
+    a.patches = move img_patches
+    a.color_patches.clear()
+    a.glyphs.clear()
+    a.pages.clear()
+    a.color_glyphs.clear()
+    a.color_pages.clear()
+    a.inked = 0u32
+    a.last_key = .None
+}
+
+/// A successful upload empties both queues. Cached glyph positions still
+/// refer to the device textures that received those pixels.
+pub fn Atlas.finish_upload(mut a: Atlas) {
+    a.sent = true
+    a.patches.clear()
+    a.color_patches.clear()
+}
+
+/// A new pipeline has empty textures. Repack assets and invalidate the draw
+/// list if its patches have already been consumed by another pipeline.
+pub fn Atlas.new_target(mut a: Atlas, pkg: Package) fails { UiError } {
+    if a.sent { a.reset(pkg)? }
+}
+
+pub fn Atlas.reset(mut a: Atlas, pkg: Package) fails { UiError } {
+    a.sent = false
+    a.generation += 1u32
+    a.source_digest = pkg.digest.clone()
+    a.occupied = 0u32
+    a.size = pkg.atlas_size
+    a.images.clear()
+    a.patches.clear()
+    a.forget_glyphs()
+    a.cramped = .None
+    let images: view Vec<ImageAsset> = pkg.images.view()
+    if images.len() == 0u64 { return }
+
+    // Sort image indices by height descending
+    let order = Vec.with_capacity<u64>(images.len())
+    for i in 0u64..images.len() { order.push(i) }
+    let i: u64 = 1u64
+    while i < order.len() {
+        let j = i
+        while j > 0u64 && images[order[j - 1u64]].size[1u64] < images[order[j]].size[1u64] {
+            order.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let sizes = Vec.with_capacity<[u32; 2]>(order.len())
+    for k in 0u64..order.len() {
+        let sz = images[order[k]].size
+        sizes.push([sz[0u64] + 2u32, sz[1u64] + 2u32])
+    }
+    let (spots, _) = match arrange_atlas_boxes(sizes.view_of(), a.size[0u64]) {
+        .Some(res) => res
+        .None => fail UiError.LimitExceeded("UI atlas cannot pack images")
+    }
+    for k in 0u64..order.len() {
+        let img: view ImageAsset = images[order[k]]
+        let origin = spots[k]
+        let w = img.size[0u64]
+        let h = img.size[1u64]
+        a.occupied += (w + 2u32) * (h + 2u32)
+        let pix = frame_pixels(img.pixels.view_of(), img.size, 4u64)
+        a.patches.push(Patch { page: .None, origin, size: [w + 2u32, h + 2u32], pixels: move pix })
+        let _ = a.images.insert(img.name.clone(), inside_box(origin, img.size))
+    }
+}
+
+pub fn Atlas.begin_frame(mut a: Atlas) {
+    a.next_draw()
+}
+
+fn Atlas.next_draw(mut a: Atlas) {
+    a.draw_seq += 1u64
+    a.begun = false
+    if a.pages.len() <= GLYPH_KEPT_PAGES || (a.draw_seq % GLYPH_PATIENCE) != 0u64 { return }
+    let last = a.pages.len() - 1u64
+    let recent_texels: u32 = 0u32
+    for i in 0u64..a.glyphs.len() {
+        let g = a.glyphs[i]
+        if g.subrect.width > 0.0f32 && g.used + GLYPH_PATIENCE >= a.draw_seq {
+            recent_texels += glyph_texels(g)
+        }
+    }
+    let cap_texels = last.to_u32() * (GLYPH_PAGE * GLYPH_PAGE / 4u32 * 3u32)
+    if recent_texels < cap_texels {
+        let kept = Vec.with_capacity<CachedGlyph>(a.glyphs.len())
+        for i in 0u64..a.glyphs.len() {
+            let g = a.glyphs[i]
+            if g.subrect.width > 0.0f32 && g.spot.page == last {
+                a.inked -= glyph_texels(g)
+            } else {
+                kept.push(g)
+            }
+        }
+        a.glyphs = move kept
+        a.pages.pop()
+        // Preserve FIFO order of surviving patches
+        let lo: u64 = 0u64
+        let hi: u64 = if a.patches.len() > 0u64 { a.patches.len() - 1u64 } else { 0u64 }
+        while lo < hi { a.patches.swap(lo, hi); lo += 1u64; hi -= 1u64 }
+        let kept_p = Vec.new<Patch>()
+        while a.patches.len() > 0u64 {
+            let p = a.patches.pop() catch { NotFound => break }
+            let is_last = match p.page { .Some(pg) => pg == last, .None => false }
+            if !is_last { kept_p.push(move p) }
+        }
+        a.patches = move kept_p
+    }
+}
+
+priv fn Atlas.make_room(mut a: Atlas) -> bool {
+    let page_cnt = a.pages.len()
+    if page_cnt >= GLYPH_KEPT_PAGES {
+        // Evict stale zero-width cache entries first so empty glyphs never accumulate
+        let zi: u64 = 0u64
+        while zi < a.glyphs.len() {
+            if a.glyphs[zi].subrect.width == 0.0f32 && a.glyphs[zi].used < a.draw_seq {
+                let last_z = a.glyphs.len() - 1u64
+                a.glyphs.swap(zi, last_z)
+                a.glyphs.truncate(last_z)
+            } else {
+                zi += 1u64
+            }
+        }
+        // Evict oldest unused inked glyph from an earlier draw
+        let oldest_idx: Option<u64> = .None
+        let oldest_used = a.draw_seq
+        for i in 0u64..a.glyphs.len() {
+            let g = a.glyphs[i]
+            if g.used < a.draw_seq && g.subrect.width > 0.0f32 {
+                if page_cnt < GLYPH_MAX_PAGES && g.used + GLYPH_PATIENCE >= a.draw_seq { continue }
+                if g.used < oldest_used {
+                    oldest_used = g.used
+                    oldest_idx = .Some(i)
+                }
+            }
+        }
+        if oldest_idx is .Some(ei) {
+            let g = a.glyphs[ei]
+            let last = a.glyphs.len() - 1u64
+            a.glyphs.swap(ei, last)
+            a.glyphs.truncate(last)
+            a.inked -= glyph_texels(g)
+            a.pages.give(g.spot, g.subrect.width.to_u32() + 2u32)
+            return true
+        }
+    }
+    if page_cnt < GLYPH_MAX_PAGES {
+        a.pages.add()
+        return true
+    }
+    false
+}
+
+fn Atlas.fetch_bitmap_color_glyph(mut a: Atlas, pkg: Package, key: CachedGlyphKey) -> Option<CachedGlyph> {
+    for i in 0u64..a.color_glyphs.len() {
+        if a.color_glyphs[i].key == key {
+            a.color_glyphs[i].used = a.draw_seq
+            return .Some(a.color_glyphs[i])
+        }
+    }
+    let faces: view Vec<Font> = pkg.fonts.faces.view()
+    if key.font >= faces.len() { return .None }
+    let height = key.height_q.to_f32() * 0.25f32
+    let bm = match faces[key.font].raster.rasterize_bitmap_color(key.index, height) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let m = bm.metrics
+    if m.width == 0u64 || m.height == 0u64 || m.width > MAX_GLYPH_EDGE || m.height > MAX_GLYPH_EDGE { return .None }
+    let size: [u32; 2] = [m.width.to_u32(), m.height.to_u32()]
+    let w = size[0u64] + 2u32
+    let h = size[1u64] + 2u32
+    let spot = loop {
+        match a.color_pages.place(w, h) {
+            .Some(sp) => break sp
+            .None => {
+                if w > GLYPH_PAGE || h > GLYPH_PAGE || a.color_pages.len() >= GLYPH_MAX_PAGES {
+                    return .None
+                }
+                a.color_pages.add()
+            }
+        }
+    }
+    let framed = frame_pixels(bm.rgba.view_of(), size, 4u64)
+    a.color_patches.push(ColorPatch { page: spot.page, origin: spot.origin, size: [w, h], pixels: move framed })
+    let g = CachedGlyph {
+        key
+        subrect: inside_box(spot.origin, size)
+        offset: [m.xmin.to_f32(), -(m.height.to_f32() + m.ymin.to_f32())]
+        spot
+        used: a.draw_seq
+    }
+    a.color_glyphs.push(g)
+    .Some(g)
+}
+
+fn Atlas.fetch_glyph(mut a: Atlas, pkg: Package, key: CachedGlyphKey) -> Option<CachedGlyph> {
+    for i in 0u64..a.glyphs.len() {
+        if a.glyphs[i].key == key {
+            a.glyphs[i].used = a.draw_seq
+            return .Some(a.glyphs[i])
+        }
+    }
+    let faces: view Vec<Font> = pkg.fonts.faces.view()
+    if key.font >= faces.len() { return .None }
+    let face: view Raster = faces[key.font].raster
+    if key.index >= face.glyph_count() { return .None }
+    let height = key.height_q.to_f32() * 0.25f32
+    let m = face.metrics_indexed(key.index, height)
+    if m.width > MAX_GLYPH_EDGE || m.height > MAX_GLYPH_EDGE { return .None }
+    let sigma = key.blur_q.to_f32() * 0.25f32
+    let faint = (m.width * m.height).to_f32() * 510.0f32 < pe_math.TAU_F32 * sigma * sigma
+    if m.width == 0u64 || m.height == 0u64 || faint {
+        let g = CachedGlyph { key, subrect: Box2.zero(), offset: [0.0f32, 0.0f32], spot: GlyphSpot.zero(), used: a.draw_seq }
+        a.glyphs.push(g)
+        return .Some(g)
+    }
+    let pad = if key.blur_q > 0u16 { blur_margin(sigma) } else { 0u64 }
+    let size: [u32; 2] = [(m.width + 2u64 * pad).to_u32(), (m.height + 2u64 * pad).to_u32()]
+    let w = size[0u64] + 2u32
+    let h = size[1u64] + 2u32
+    let spot = loop {
+        match a.pages.place(w, h) {
+            .Some(sp) => break sp
+            .None => {
+                if w > GLYPH_PAGE || h > GLYPH_PAGE || !a.make_room() {
+                    let bigger = match a.refused {
+                        .Some(prev) => w * h > prev[0u64] * prev[1u64]
+                        .None => true
+                    }
+                    if bigger { a.refused = .Some([w, h]) }
+                    return .None
+                }
+            }
+        }
+    }
+    let (_, alpha) = face.rasterize_indexed(key.index, height)
+    let final_alpha = if key.blur_q > 0u16 {
+        soften_glyph_alpha(alpha.view_of(), m.width, m.height, sigma)
+    } else {
+        alpha
+    }
+    let framed = frame_pixels(final_alpha.view_of(), size, 1u64)
+    a.patches.push(Patch { page: .Some(spot.page), origin: spot.origin, size: [w, h], pixels: move framed })
+    a.inked += w * h
+    let g = CachedGlyph {
+        key
+        subrect: inside_box(spot.origin, size)
+        offset: [m.xmin.to_f32() - pad.to_f32(), -(m.height.to_f32() + m.ymin.to_f32()) - pad.to_f32()]
+        spot
+        used: a.draw_seq
+    }
+    a.glyphs.push(g)
+    .Some(g)
+}
+
+fn Atlas.image_source(a: Atlas, b: Box2) -> DrawSource {
+    let w = a.size[0u64].to_f32()
+    let h = a.size[1u64].to_f32()
+    DrawSource { subrect: [b.x / w, b.y / h, b.width / w, b.height / h], kind: DRAW_KIND_IMAGE, page: 0.0f32 }
+}
+
+fn Atlas.push_raw(
+    mut a: Atlas,
+    b: Box2,
+    matrix: Affine2,
+    depth: f32,
+    clip: Box2,
+    src: DrawSource,
+    color: [f32; 4],
+    edge: [f32; 4],
+    radius: f32,
+    width: f32,
+) {
+    if a.quads.len() + a.panels.len() >= MAX_QUADS {
+        a.dropped += 1u64
+        return
+    }
+    if b.width <= 0.0f32 || b.height <= 0.0f32 { return }
+    let x = matrix.x_axis
+    let y = matrix.y_axis
+    let t = matrix.translation
+    a.quads.push(UiDraw {
+        rect: ui_f32x4_arr(b.coords())
+        x: ui_f32x4(x.x, y.x, t.x, depth)
+        y: ui_f32x4(x.y, y.y, t.y, a.pixel_ratio)
+        clip: ui_f32x4_arr(clip.coords())
+        sprite: ui_f32x4_arr(src.subrect)
+        fill: ui_f32x4_arr(color)
+        edge: ui_f32x4_arr(edge)
+        shape: ui_f32x4(radius, width, src.kind, src.page)
+    })
+}
+
+fn Atlas.push_node_quad(
+    mut a: Atlas,
+    n: Node,
+    matrix: Affine2,
+    node_clip: Box2,
+    node_depth: Option<f32>,
+    panels: [Panel],
+    diegetic_bands: [[f32; 2]],
+    b: Box2,
+    src: DrawSource,
+    color_in: [f32; 4],
+    edge_in: [f32; 4],
+    radius: f32,
+    width: f32,
+) {
+    if b.width <= 0.0f32 || b.height <= 0.0f32 { return }
+    let color = color_in
+    let edge = edge_in
+    color[3u64] = color[3u64] * n.alpha
+    edge[3u64] = edge[3u64] * n.alpha
+    if n.panel_idx is .Some(p_idx) {
+        if n.panel_diegetic && diegetic_bands.len() >= 2u64 {
+            let transformed = b.transformed(matrix)
+            let x_min = transformed.x
+            let x_max = transformed.x + transformed.width
+            for strip_idx in 0u64..diegetic_bands.len() {
+                let s0 = diegetic_bands[strip_idx][0u64]
+                let s1 = diegetic_bands[strip_idx][1u64]
+                if x_max <= s0 || x_min >= s1 { continue }
+                if strip_idx < panels.len() && (panels[strip_idx].hidden is .Some(_)) { continue }
+                let strip_clip = n.panel_clip.intersect(Box2 { x: s0, y: -1.0e5f32, width: s1 - s0, height: 2.0e5f32 })
+                if strip_clip.area() <= 0.0f32 { continue }
+                let depth = -((MAX_QUADS + 1u64 - strip_idx).to_f32())
+                a.push_raw(b, matrix, depth, strip_clip, src, color, edge, radius, width)
+            }
+            return
+        }
+        let depth = -((MAX_QUADS + 1u64 - p_idx).to_f32())
+        a.push_raw(b, matrix, depth, n.panel_clip, src, color, edge, radius, width)
+    } else {
+        let d = match node_depth { .Some(v) => v, .None => -1.0f32 }
+        a.push_raw(b, matrix, d, node_clip, src, color, edge, radius, width)
+    }
+}
+
+fn Atlas.push_letter(
+    mut a: Atlas,
+    n: Node,
+    matrix: Affine2,
+    node_clip: Box2,
+    node_depth: Option<f32>,
+    panels: [Panel],
+    diegetic_bands: [[f32; 2]],
+    b_in: Box2,
+    source_in: Box2,
+    page: u64,
+    color: [f32; 4],
+    exact_in: bool,
+) {
+    let b = b_in
+    let source = source_in
+    let exact = exact_in
+    if n.field is .Some(_) {
+        let clip = b.intersect(n.content)
+        if clip.area() == 0.0f32 { return }
+        if clip != b {
+            exact = false
+            let ratio = pe_math.Vec2.new(source.width / b.width, source.height / b.height)
+            let lo = source.lo().add(clip.lo().sub(b.lo()).mul(ratio))
+            let hi = source.lo().add(clip.hi().sub(b.lo()).mul(ratio))
+            source = Box2.from_min(lo, hi)
+            b = clip
+        }
+    }
+    let inv_page = 1.0f32 / GLYPH_PAGE.to_f32()
+    let subrect: [f32; 4] = [source.x * inv_page, source.y * inv_page, source.width * inv_page, source.height * inv_page]
+    let kind = if exact { DRAW_KIND_EXACT_GLYPH } else { DRAW_KIND_GLYPH }
+    a.push_node_quad(
+        n, matrix, node_clip, node_depth, panels, diegetic_bands,
+        b, DrawSource { subrect, kind, page: -(page.to_f32()) }, color, [0.0f32; 4], 0.0f32, 0.0f32,
+    )
+}
+
+fn Atlas.push_sprite(
+    mut a: Atlas,
+    n: Node,
+    matrix: Affine2,
+    node_clip: Box2,
+    node_depth: Option<f32>,
+    panels: [Panel],
+    diegetic_bands: [[f32; 2]],
+    key: str,
+) {
+    let source = match a.images.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => { a.dropped += 1u64; return }
+    }
+    let b = n.content
+    let tint: [f32; 4] = if n.flag("tint") { n.paint.color } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+    match j_get_f64(n.props, "slice") {
+        .Some(raw_sl) => {
+            let slice = f32_min(f32_max(raw_sl.to_f32(), 0.0f32), f32_min(source.width, source.height) * 0.5f32)
+            let px = f32_min(slice, f32_min(b.width, b.height) * 0.5f32)
+            let xs: [f32; 4] = [b.x, b.x + px, b.x + b.width - px, b.x + b.width]
+            let ys: [f32; 4] = [b.y, b.y + px, b.y + b.height - px, b.y + b.height]
+            let us: [f32; 4] = [source.x, source.x + slice, source.x + source.width - slice, source.x + source.width]
+            let vs: [f32; 4] = [source.y, source.y + slice, source.y + source.height - slice, source.y + source.height]
+            for j in 0u64..3u64 {
+                for i in 0u64..3u64 {
+                    let dst_r = Box2 { x: xs[i], y: ys[j], width: xs[i + 1u64] - xs[i], height: ys[j + 1u64] - ys[j] }
+                    let src_r = Box2 { x: us[i], y: vs[j], width: us[i + 1u64] - us[i], height: vs[j + 1u64] - vs[j] }
+                    a.push_node_quad(n, matrix, node_clip, node_depth, panels, diegetic_bands, dst_r, a.image_source(src_r), tint, [0.0f32; 4], 0.0f32, 0.0f32)
+                }
+            }
+        }
+        .None => {
+            a.push_node_quad(n, matrix, node_clip, node_depth, panels, diegetic_bands, b, a.image_source(source), tint, [0.0f32; 4], n.paint.radius, 0.0f32)
+        }
+    }
+}

@@ -1,0 +1,587 @@
+/// The script queries and commands of the audio plugin.
+namespace pe_audio
+
+// ============================================================================
+// All 18 Psychoscript Methods (9 Queries + 9 Commands)
+// ============================================================================
+
+pub fn audio_script_method_names() -> Vec<str> {
+    let out = Vec.with_capacity<str>(18u64)
+    // 9 commands
+    out.push("step"); out.push("configure"); out.push("setListener"); out.push("setPortal")
+    out.push("setSection"); out.push("setEmitter"); out.push("trigger"); out.push("stop"); out.push("setParameter")
+    // 9 queries
+    out.push("status"); out.push("sampleAt"); out.push("boundary"); out.push("emitter")
+    out.push("zone"); out.push("environment"); out.push("probe"); out.push("commands"); out.push("dspLibrary")
+    out
+}
+
+priv fn parse_opt_quantize_beats(args: std.json.Value, label: str) -> Option<u32> fails { AudioError } {
+    match jget(args, "quantizeBeats") {
+        .Some(v) => if v.is_null() { .None } else {
+            match jas_u64(v) {
+                .Some(u) => {
+                    if u > 0xffff_ffffu64 { fail audio_err("${label}.quantizeBeats out of u32 range") }
+                    .Some(u.to_u32())
+                }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn AudioState.script_query_non_probe(s: AudioState, method: str, args: std.json.Value, tick: u32) -> Option<std.json.Value> fails { AudioError } {
+    if method == "status" { return .Some(s.status_json()) }
+    if method == "sampleAt" {
+        let .Some(music) = s.config.view().music else { fail audio_err("audio.sampleAt requires configured music score") }
+        let beat = jreq_u64(args, "beat", "audio.sampleAt")?
+        let def_anchor = match s.score { .Some(sc) => sc.anchor, .None => 0u64 }
+        let anchor = jopt_u64_field(args, "anchor", def_anchor, "audio.sampleAt")?
+        let sample = score_sample_at(music.milli_bpm(), beat, anchor)?
+        let o = JObj.new()
+        o.put("beat", ju64(beat)); o.put("anchor", ju64(anchor)); o.put("sample", ju64(sample))
+        return .Some(o.build())
+    }
+    if method == "boundary" {
+        let .Some(music) = s.config.view().music else { fail audio_err("audio.boundary requires configured music score") }
+        let now = jopt_u64_field(args, "now", tick.to_u64() * TICK_SAMPLES, "audio.boundary")?
+        let def_anchor = match s.score { .Some(sc) => sc.anchor, .None => 0u64 }
+        let anchor = jopt_u64_field(args, "anchor", def_anchor, "audio.boundary")?
+        let q = jopt_u32_field(args, "quantizeBeats", music.quantize_beats, "audio.boundary")?
+        let (beat, sample) = score_boundary(music.milli_bpm(), now, anchor, q)?
+        let o = JObj.new()
+        o.put("beat", ju64(beat)); o.put("sample", ju64(sample))
+        return .Some(o.build())
+    }
+    if method == "emitter" {
+        let id = jreq_str(args, "id", "audio.emitter")?
+        let .Some(em) = s.emitters.get_view(id) else { fail audio_err("unknown audio emitter ${id}") }
+        return .Some(em.to_json())
+    }
+    if method == "zone" {
+        let .Some(pv) = jget(args, "point") else { fail audio_err("audio.zone requires point: [x, y, z]") }
+        let pt = jparse_vec3(pv, "audio.zone.point")?
+        if !valid_point3(pt) { fail audio_err("audio.zone.point must be finite within +-100000 m") }
+        let eval = evaluate_zones(s.zones.view().view_of(), pt)
+        let room = detect_room_at(s.rooms, s.zones.view().view_of(), pt)
+        let o = JObj.new()
+        o.put("room", jopt_str(room))
+        o.put("activeZone", jopt_str(match eval.active_zone { .Some(v) => .Some(v.clone()), .None => .None }))
+        o.put("activeSoundscape", jopt_str(match eval.active_soundscape { .Some(v) => .Some(v.clone()), .None => .None }))
+        o.put("peakSend", jf32(eval.peak_send))
+        o.put("lowpassHz", jopt_f32(eval.lowpass_hz))
+        let ss = JObj.new()
+        for i in 0u64..eval.sends.len() {
+            if eval.sends.key_at(i) is .Some(k) && eval.sends.val_at_view(i) is .Some(v) { ss.put(k.to_owned(), jf32(v)) }
+        }
+        o.put("sends", ss.build())
+        return .Some(o.build())
+    }
+    if method == "environment" { return .Some(s.environment.to_json()) }
+    if method == "commands" {
+        let cs = Vec.with_capacity<std.json.Value>(s.last_commands.len())
+        for i in 0u64..s.last_commands.len() { cs.push(s.last_commands[i].to_json()) }
+        let o = JObj.new()
+        o.put("tick", ju32(s.tick)); o.put("commands", jlist(move cs))
+        return .Some(o.build())
+    }
+    if method == "dspLibrary" { return .Some(dsp_library()) }
+    .None
+}
+
+priv struct ProbeQueryArgs {
+    pt: [f32; 3]
+    listener: ListenerState
+    room: str
+    radius: f32
+    range: f32
+    reference: f32
+}
+
+priv fn AudioState.parse_probe_query(s: AudioState, args: std.json.Value) -> ProbeQueryArgs fails { AudioError } {
+    let .Some(pv) = jget(args, "point") else { fail audio_err("audio.probe requires point: [x, y, z]") }
+    let pt = jparse_vec3(pv, "audio.probe.point")?
+    if !valid_point3(pt) { fail audio_err("audio.probe.point must be finite within +-100000 m") }
+    let listener = s.listener.clone_l()
+    if jget(args, "from") is .Some(fv) && !fv.is_null() {
+        let f = jparse_vec3(fv, "audio.probe.from")?
+        if !valid_point3(f) { fail audio_err("audio.probe.from out of bounds") }
+        listener.at = f
+    }
+    if jget(args, "fromRoom") is .Some(fr) && jas_str(fr) is .Some(frs) { listener.room = move frs }
+    let room: str = match jget(args, "room") {
+        .Some(rv) => match jas_str(rv) {
+            .Some(rs) => move rs
+            .None => match detect_room_at(s.rooms, s.zones.view().view_of(), pt) { .Some(d) => move d, .None => listener.room.clone() }
+        }
+        .None => match detect_room_at(s.rooms, s.zones.view().view_of(), pt) { .Some(d) => move d, .None => listener.room.clone() }
+    }
+    let radius = jopt_f32_field(args, "radius", 0.32f32, "audio.probe")?
+    let range = jopt_f32_field(args, "range", 90.0f32, "audio.probe")?
+    let reference = jopt_f32_field(args, "reference", 1.0f32, "audio.probe")?
+    if !std.f32.is_finite(radius) || radius < 0.0f32 || radius > 50.0f32
+        || !std.f32.is_finite(range) || range < 0.1f32 || range > 10_000.0f32
+        || !std.f32.is_finite(reference) || reference < 0.05f32 || reference > range
+    {
+        fail audio_err("audio.probe invalid radius, range, or reference")
+    }
+    ProbeQueryArgs { pt, listener: move listener, room: move room, radius, range, reference }
+}
+
+pub fn AudioState.script_query(s: AudioState, method: str, args: std.json.Value, tick: u32, scene: AudioScene) -> std.json.Value fails { AudioError } {
+    if s.script_query_non_probe(method, args, tick)? is .Some(v) { return move v }
+    if method == "probe" {
+        let pq = s.parse_probe_query(args)?
+        let facts = probe_emitter(
+            s.acoustics_settings(), s.barriers, s.portals, s.portal_open, s.routes,
+            s.compiled_rooms, s.ir_presets.view().len(), scene, pq.pt, pq.room, .None, pq.radius, pq.range, pq.reference, 1.0f32, pq.listener,
+        )
+        let out = facts.to_json()
+        if s.config.view().ray_acoustics is .Some(rc) && rc.enabled {
+            let ac = s.acoustics_settings()
+            let tracer = AcousticRayTracer.from_audio_scene(rc, scene, s.barriers, pq.listener.at, ac.mask, ac.terrain)
+            let res = tracer.probe(pq.pt, pq.listener.at, s.world_seed, ac.speed_mps)
+            let st = RayAcousticsProbeState.from_result(tick, 1u64, tracer.geom_hash, tracer.active_triangles, "@probe", pq.pt, pq.listener.at, move res)
+            jset(mut out, "rayAcoustics", st.to_json())
+        }
+        return move out
+    }
+    fail audio_err("unknown audio query audio.${method}")
+}
+
+/// Zero-copy borrowed-world `script_query` (touches physics/terrain lazily ONLY for `audio.probe`).
+pub fn AudioState.script_query_world(
+    s: AudioState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+) -> std.json.Value fails { AudioError } {
+    if s.script_query_non_probe(method, args, tick)? is .Some(v) { return move v }
+    if method == "probe" {
+        let pq = s.parse_probe_query(args)?
+        let probe_idx: Option<world.QueryIndex> = .None
+        let facts = probe_emitter_world(
+            s.acoustics_settings(), s.barriers, s.portals, s.portal_open, s.routes,
+            s.compiled_rooms, s.ir_presets.view().len(), terrain, physics, mut probe_idx,
+            pq.pt, pq.room, .None, pq.radius, pq.range, pq.reference, 1.0f32, pq.listener,
+        )
+        let out = facts.to_json()
+        if s.config.view().ray_acoustics is .Some(rc) && rc.enabled {
+            let ac = s.acoustics_settings()
+            let tracer = AcousticRayTracer.from_world_physics(rc, terrain, physics, s.barriers, pq.listener.at, ac.mask, ac.terrain)
+            let res = tracer.probe(pq.pt, pq.listener.at, s.world_seed, ac.speed_mps)
+            let st = RayAcousticsProbeState.from_result(tick, 1u64, tracer.geom_hash, tracer.active_triangles, "@probe", pq.pt, pq.listener.at, move res)
+            jset(mut out, "rayAcoustics", st.to_json())
+        }
+        return move out
+    }
+    fail audio_err("unknown audio query audio.${method}")
+}
+
+priv fn accepted_json() -> std.json.Value {
+    let o = JObj.new(); o.put("accepted", jbool(true)); o.build()
+}
+
+priv struct PreparedStepCmd {
+    score_req: ScoreStepRequest
+    emitter_reqs: pe_codec.SortedMap<EmitterStepRequest>
+    changed: bool
+}
+
+priv fn AudioState.prepare_step_command(mut s: AudioState, args: std.json.Value) -> PreparedStepCmd fails { AudioError } {
+    let score_req = ScoreStepRequest {
+        music: match jget(args, "music") { .Some(v) => jas_bool(v), .None => .None },
+        section: match jget(args, "section") { .Some(v) => jas_str(v), .None => .None },
+        quantize_beats: parse_opt_quantize_beats(args, "audio.step")?,
+    }
+    let changed: bool = false
+    if jget(args, "listener") is .Some(l) && l.is_object() {
+        if jget(l, "room") is .Some(rv) && jas_str(rv) is .Some(room) {
+            if !s.rooms.is_empty() && !s.rooms.contains(room) { fail audio_err("listener needs a declared room, got ${room}") }
+            if s.listener.room != room { changed = true; s.listener.room = move room }
+            s.listener_auto_room = false
+        }
+        if jget(l, "at") is .Some(av) && !av.is_null() {
+            let at = jparse_vec3(av, "audio.step.listener.at")?
+            if !valid_point3(at) { fail audio_err("audio.step.listener.at out of bounds") }
+            s.listener.at = at
+        }
+        if jget(l, "right") is .Some(rv) && !rv.is_null() {
+            let r = jparse_vec3(rv, "audio.step.listener.right")?
+            let v = pe_math.Vec3.from_array(r)
+            if !v.is_finite() || v.length() <= 1.0e-6f32 { fail audio_err("audio.step.listener.right requires non-zero vector") }
+            s.listener.right = v.normalize().to_array()
+        }
+        if jget(l, "body") is .Some(bv) && jas_str(bv) is .Some(b) { s.listener.body = .Some(move b) }
+        if jget(l, "cut") is .Some(cv) && jas_bool(cv) is .Some(c) { s.listener.cut = c }
+    }
+    if jget(args, "portals") is .Some(pv) && pv is .Object { keys: pks, values: pvs } {
+        let pn = if pks.len() < pvs.len() { pks.len() } else { pvs.len() }
+        for i in 0u64..pn {
+            let pid = pks[i]
+            let .Some(open) = jas_bool(pvs[i]) else { fail audio_err("invalid portal update for ${pid}") }
+            if !s.portals.contains(pid) { fail audio_err("unknown portal ${pid}") }
+            let was = match s.portal_open.get_view(pid) { .Some(v) => v, .None => !open }
+            if was != open {
+                changed = true
+                let _ = s.portal_open.insert(pid.clone(), open)
+                if s.portals.index_of(pid) is .Some(pidx) {
+                    s.portals.with_val_mut(pidx, |mut p: PortalConfig| { p.open = open })
+                }
+            }
+        }
+    }
+    let emitter_reqs = pe_codec.SortedMap.new<EmitterStepRequest>()
+    if jget(args, "sources") is .Some(sv) && sv is .Object { keys: sks, values: svs } {
+        let sn = if sks.len() < svs.len() { sks.len() } else { svs.len() }
+        for i in 0u64..sn {
+            let sid = sks[i]
+            if !s.emitters.contains(sid) { fail audio_err("unknown source ${sid}") }
+            let obj = svs[i]
+            if !obj.is_object() { fail audio_err("source ${sid} update must be an object") }
+            let at: Option<[f32; 3]> = match jget(obj, "at") {
+                .Some(av) => if av.is_null() { .None } else {
+                    let p = jparse_vec3(av, "source ${sid}.at")?
+                    if !valid_point3(p) { fail audio_err("source ${sid}.at out of bounds") }
+                    .Some(p)
+                }
+                .None => .None
+            }
+            let off_opt: Option<u32> = match jget(obj, "offsetSamples") {
+                .Some(v) => match jas_u64(v) {
+                    .Some(u) => .Some(if u > 0xffff_ffffu64 { 0xffff_ffffu32 } else { u.to_u32() })
+                    .None => .None
+                }
+                .None => .None
+            }
+            let _ = emitter_reqs.insert(sid.clone(), EmitterStepRequest {
+                at,
+                room: match jget(obj, "room") { .Some(v) => jas_str(v), .None => .None },
+                enabled: match jget(obj, "enabled") { .Some(v) => jas_bool(v), .None => .None },
+                trigger: match jget(obj, "trigger") { .Some(v) => jas_bool(v), .None => .None },
+                offset_samples: off_opt,
+                cut: match jget(obj, "cut") { .Some(v) => jas_bool(v), .None => .None },
+            })
+        }
+    }
+    PreparedStepCmd { score_req: move score_req, emitter_reqs: move emitter_reqs, changed }
+}
+
+priv fn AudioState.script_command_no_scene(mut s: AudioState, method: str, args: std.json.Value, tick: u32) -> Option<std.json.Value> fails { AudioError } {
+    if method == "configure" {
+        let mix = s.config.view().mix
+        mix.master = jopt_f32_field(args, "master", mix.master, "audio.configure")?
+        mix.music = jopt_f32_field(args, "music", mix.music, "audio.configure")?
+        mix.ambient = jopt_f32_field(args, "ambient", mix.ambient, "audio.configure")?
+        mix.effects = jopt_f32_field(args, "effects", mix.effects, "audio.configure")?
+        mix.dialogue = jopt_f32_field(args, "dialogue", mix.dialogue, "audio.configure")?
+        mix.ui = jopt_f32_field(args, "ui", mix.ui, "audio.configure")?
+        mix.duck = jopt_f32_field(args, "duck", mix.duck, "audio.configure")?
+        mix.validate()?
+        let own = s.config.edit()
+        own[0u64].mix = mix
+        if jget(args, "speedMps") is .Some(sv) && jas_f32(sv) is .Some(spd) {
+            check_f32_range(spd, 50.0f32, 3000.0f32, "audio.configure.speedMps")?
+            let own = s.config.edit()
+            let ac = match std.mem.take(mut own[0u64].acoustics) {
+                .Some(a) => move a
+                .None => AcousticsConfig.default()
+            }
+            ac.speed_mps = spd
+            own[0u64].acoustics = .Some(move ac)
+        }
+        if jget(args, "environmentEnabled") is .Some(ev) && jas_bool(ev) is .Some(en) {
+            let own = s.config.edit()
+            own[0u64].environment.enabled = en
+        }
+        if jget(args, "rayAcoustics") is .Some(rav) && !rav.is_null() {
+            let rc = RayAcousticsConfig.parse(rav)?
+            let own = s.config.edit()
+            own[0u64].ray_acoustics = .Some(rc)
+            if !rc.enabled { s.ray_acoustics = .None }
+        }
+        return .Some(accepted_json())
+    }
+    if method == "setListener" {
+        let .Some(atv) = jget(args, "at") else { fail audio_err("audio.setListener requires at: [x, y, z]") }
+        let at = jparse_vec3(atv, "audio.setListener.at")?
+        if !valid_point3(at) { fail audio_err("audio.setListener.at out of bounds") }
+        s.listener.at = at
+        if jget(args, "right") is .Some(rv) && !rv.is_null() {
+            let r = jparse_vec3(rv, "audio.setListener.right")?
+            let v = pe_math.Vec3.from_array(r)
+            if !v.is_finite() || v.length() <= 1.0e-6f32 { fail audio_err("audio.setListener.right requires non-zero direction") }
+            s.listener.right = v.normalize().to_array()
+        }
+        if jget(args, "room") is .Some(rv) && jas_str(rv) is .Some(room) {
+            if !s.rooms.is_empty() && !s.rooms.contains(room) { fail audio_err("unknown listener room ${room}") }
+            s.listener.room = move room
+            s.listener_auto_room = false
+        }
+        if jget(args, "body") is .Some(bv) && jas_str(bv) is .Some(b) { s.listener.body = .Some(move b) }
+        if jget(args, "cut") is .Some(cv) && jas_bool(cv) is .Some(c) { s.listener.cut = c }
+        return .Some(accepted_json())
+    }
+    if method == "setPortal" {
+        let id = jreq_str(args, "id", "audio.setPortal")?
+        let .Some(ov) = jget(args, "open") else { fail audio_err("audio.setPortal requires boolean open") }
+        let .Some(open) = jas_bool(ov) else { fail audio_err("audio.setPortal requires boolean open") }
+        if !s.portals.contains(id) { fail audio_err("unknown audio portal ${id}") }
+        let was_open = match s.portal_open.get_view(id) { .Some(v) => v, .None => !open }
+        if was_open != open {
+            let _ = s.portal_open.insert(id.clone(), open)
+            if s.portals.index_of(id) is .Some(pidx) {
+                s.portals.with_val_mut(pidx, |mut p: PortalConfig| { p.open = open })
+            }
+        }
+        return .Some(accepted_json())
+    }
+    if method == "setSection" {
+        let (bus, snap) = {
+            let cfg = s.config.view()
+            let .Some(mc) = cfg.music else { fail audio_err("audio.setSection requires configured music score") }
+            let req = ScoreStepRequest {
+                music: match jget(args, "music") { .Some(v) => jas_bool(v), .None => .None },
+                section: match jget(args, "section") { .Some(v) => jas_str(v), .None => .None },
+                quantize_beats: parse_opt_quantize_beats(args, "audio.setSection")?,
+            }
+            let bus = CommandBus.new(cfg.mix.command_budget, s.next_start_id)
+            let now = tick.to_u64() * TICK_SAMPLES
+            let sc = match std.mem.take(mut s.score) { .Some(cur) => move cur, .None => ScoreRuntime.from_config(mc) }
+            let step_res = try sc.step(mc, req, now, mut bus)
+            let snap = sc.to_json()
+            s.score = .Some(move sc)
+            if step_res is .Err(e) { fail e }
+            (move bus, move snap)
+        }
+        s.commit_bus(move bus)
+        return .Some(move snap)
+    }
+    if method == "setEmitter" {
+        let id = jreq_str(args, "id", "audio.setEmitter")?
+        let .Some(eidx) = s.emitters.index_of(id) else { fail audio_err("unknown audio emitter ${id}") }
+        let new_at: Option<[f32; 3]> = match jget(args, "at") {
+            .Some(av) => if av.is_null() { .None } else {
+                let at = jparse_vec3(av, "audio.setEmitter.at")?
+                if !valid_point3(at) { fail audio_err("audio.setEmitter.at out of bounds") }
+                .Some(at)
+            }
+            .None => .None
+        }
+        let new_room: Option<str> = match jget(args, "room") {
+            .Some(rv) => match jas_str(rv) {
+                .Some(rm) => {
+                    if !s.rooms.is_empty() && !s.rooms.contains(rm) { fail audio_err("unknown emitter room ${rm}") }
+                    .Some(move rm)
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        let new_en: Option<bool> = match jget(args, "enabled") { .Some(ev) => jas_bool(ev), .None => .None }
+        if new_en is .Some(_) {
+            let is_pulse = match s.emitters.val_at_view(eidx) { .Some(em) => em.pulse is .Some(_), .None => false }
+            if is_pulse { fail audio_err("pulse emitters use trigger instead of enabled") }
+        }
+        let new_gain: Option<f32> = match jget(args, "gain") {
+            .Some(gv) => match jas_f32(gv) {
+                .Some(g) => {
+                    if !std.f32.is_finite(g) || g < 0.0f32 || g > 2.0f32 {
+                        fail audio_err("audio.setEmitter.gain must be within 0..=2")
+                    }
+                    .Some(g)
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        let do_cut = match jget(args, "cut") { .Some(cv) => match jas_bool(cv) { .Some(c) => c, .None => false }, .None => false }
+        s.emitters.with_val_mut_arg(eidx, move new_room, |mut em: EmitterRuntime, move rm_opt: Option<str>| {
+            if new_at is .Some(at) { em.at = at }
+            if rm_opt is .Some(rm) { em.room = move rm; em.next_probe = 0u32 }
+            if new_en is .Some(en) { em.initial_enabled = en }
+            if new_gain is .Some(g) { em.gain = g; em.next_probe = 0u32 }
+            if do_cut { em.next_probe = 0u32 }
+        })
+        return .Some(accepted_json())
+    }
+    if method == "stop" {
+        let id = jreq_str(args, "id", "audio.stop")?
+        let offset = jopt_u64_field(args, "offsetSamples", 0u64, "audio.stop")?
+        if offset >= TICK_SAMPLES { fail audio_err("audio.stop.offsetSamples outside 0..=799") }
+        let bus = CommandBus.new(s.config.view().mix.command_budget, s.next_start_id)
+        bus.emit_stop(id, offset.to_u32())
+        if s.active_cues.index_of(id) is .Some(cidx) {
+            s.active_cues.with_val_mut(cidx, |mut c: ActiveCueState| { c.playing = false })
+        }
+        if s.emitters.index_of(id) is .Some(eidx) {
+            s.emitters.with_val_mut(eidx, |mut em: EmitterRuntime| {
+                em.enabled = false; em.playing = false; em.active_start_id = .None
+            })
+        }
+        s.commit_bus(move bus)
+        return .Some(accepted_json())
+    }
+    if method == "setParameter" {
+        let id = jreq_str(args, "id", "audio.setParameter")?
+        if !pe_plugin.valid_id(id) { fail audio_err("invalid parameter id ${id}") }
+        let value = jreq_f32(args, "value", "audio.setParameter")?
+        if !std.f32.is_finite(value) { fail audio_err("audio.setParameter value must be finite") }
+        let offset = jopt_u64_field(args, "offsetSamples", 0u64, "audio.setParameter")?
+        if offset >= TICK_SAMPLES { fail audio_err("audio.setParameter.offsetSamples outside 0..=799") }
+        let bus = CommandBus.new(s.config.view().mix.command_budget, s.next_start_id)
+        bus.emit_param(id, value, offset.to_u32())
+        let _ = s.parameters.insert(id.clone(), value)
+        s.commit_bus(move bus)
+        return .Some(accepted_json())
+    }
+    .None
+}
+
+priv fn AudioState.trigger_non_pulse_cue(
+    mut s: AudioState,
+    id: str,
+    offset: u32,
+    args: std.json.Value,
+    tick: u32,
+    mut bus: CommandBus,
+) -> std.json.Value fails { AudioError } {
+    if !pe_plugin.valid_id(id) { fail audio_err("invalid cue id ${id}") }
+    let instance = jopt_str_field(args, "instance", id, "audio.trigger")?
+    let bus_name = jopt_str_field(args, "bus", "effects", "audio.trigger")?
+    if !valid_bus(bus_name) { fail audio_err("audio.trigger unknown bus ${bus_name}") }
+    let at: Option<[f32; 3]> = match jget(args, "at") {
+        .Some(v) => if v.is_null() { .None } else {
+            let p = jparse_vec3(v, "audio.trigger.at")?
+            if !valid_point3(p) { fail audio_err("audio.trigger.at out of bounds") }
+            .Some(p)
+        }
+        .None => .None
+    }
+    let gain = jopt_f32_field(args, "gain", 1.0f32, "audio.trigger")?
+    let pitch = jopt_f32_field(args, "pitch", 1.0f32, "audio.trigger")?
+    if !std.f32.is_finite(gain) || gain < 0.0f32 || gain > 4.0f32
+        || !std.f32.is_finite(pitch) || pitch < 0.0625f32 || pitch > 4.0f32
+    {
+        fail audio_err("audio.trigger gain [0..4] or pitch [0.0625..4] out of range")
+    }
+    let start_id = bus.emit_sound(id, instance, bus_name, 2u8, offset, at, .Some(gain), .Some(pitch))
+    let started_sample = tick.to_u64() * TICK_SAMPLES + offset.to_u64()
+    let restarts = match s.active_cues.get_view(instance) {
+        .Some(prev) => sat_add_u32(prev.restarts, 1u32)
+        .None => 0u32
+    }
+    let _ = s.active_cues.insert(instance.clone(), ActiveCueState {
+        cue: id.clone(), bus: move bus_name, start_id, started_sample, at, gain, pitch, playing: true, restarts,
+    })
+    let o = JObj.new(); o.put("accepted", jbool(true)); o.put("startId", ju64(start_id))
+    o.build()
+}
+
+pub fn AudioState.script_command(
+    mut s: AudioState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    scene: AudioScene,
+    atmo_sample: Option<pe_plugin.AtmosphereSample>,
+    water_sample: Option<pe_plugin.WaterSurfaceSample>,
+    bank_dist: Option<f32>,
+    waterfall_sample: Option<pe_plugin.WaterSurfaceSample>,
+) -> std.json.Value fails { AudioError } {
+    s.tick = tick
+    if s.script_command_no_scene(method, args, tick)? is .Some(v) { return move v }
+    if method == "trigger" {
+        let id = jreq_str(args, "id", "audio.trigger")?
+        let offset_u64 = jopt_u64_field(args, "offsetSamples", 0u64, "audio.trigger")?
+        if offset_u64 >= TICK_SAMPLES { fail audio_err("audio.trigger.offsetSamples outside 0..=799") }
+        let offset = offset_u64.to_u32()
+        let bus = CommandBus.new(s.config.view().mix.command_budget, s.next_start_id)
+
+        let is_pulse = match s.emitters.get_view(id) { .Some(e) => e.pulse is .Some(_), .None => false }
+        if is_pulse {
+            let reqs = pe_codec.SortedMap.new<EmitterStepRequest>()
+            let _ = reqs.insert(id.clone(), EmitterStepRequest {
+                at: .None, room: .None, enabled: .None, trigger: .Some(true), offset_samples: .Some(offset), cut: .None,
+            })
+            s.execute_step(tick, scene, ScoreStepRequest.empty(), reqs, false, mut bus)?
+            let sid = match s.emitters.get_view(id) {
+                .Some(e) => match e.active_start_id { .Some(u) => u, .None => sat_sub_u64(bus.next_start_id, 1u64) }
+                .None => sat_sub_u64(bus.next_start_id, 1u64)
+            }
+            s.commit_bus(move bus)
+            let o = JObj.new(); o.put("accepted", jbool(true)); o.put("startId", ju64(sid))
+            return o.build()
+        }
+        let res = s.trigger_non_pulse_cue(id, offset, args, tick, mut bus)?
+        s.commit_bus(move bus)
+        return res
+    }
+    if method == "step" {
+        let prep = s.prepare_step_command(args)?
+        let bus = CommandBus.new(s.config.view().mix.command_budget, s.next_start_id)
+        s.execute_step(tick, scene, prep.score_req, prep.emitter_reqs, prep.changed, mut bus)?
+        s.update_zones_and_env_weather(scene.weather, atmo_sample, water_sample, bank_dist, waterfall_sample, mut bus)
+        s.stepped_this_tick = true
+        s.commit_bus(move bus)
+        return s.status_json()
+    }
+    fail audio_err("unknown audio command audio.${method}")
+}
+
+/// Zero-copy borrowed-world `script_command` (zero `AudioScene.from_world` cloning!).
+pub fn AudioState.script_command_world(
+    mut s: AudioState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    weather: AudioStageWeather,
+    atmo_sample: Option<pe_plugin.AtmosphereSample>,
+    water_sample: Option<pe_plugin.WaterSurfaceSample>,
+    bank_dist: Option<f32>,
+    waterfall_sample: Option<pe_plugin.WaterSurfaceSample>,
+) -> std.json.Value fails { AudioError } {
+    s.tick = tick
+    if s.script_command_no_scene(method, args, tick)? is .Some(v) { return move v }
+    if method == "trigger" {
+        let id = jreq_str(args, "id", "audio.trigger")?
+        let offset_u64 = jopt_u64_field(args, "offsetSamples", 0u64, "audio.trigger")?
+        if offset_u64 >= TICK_SAMPLES { fail audio_err("audio.trigger.offsetSamples outside 0..=799") }
+        let offset = offset_u64.to_u32()
+        let bus = CommandBus.new(s.config.view().mix.command_budget, s.next_start_id)
+
+        let is_pulse = match s.emitters.get_view(id) { .Some(e) => e.pulse is .Some(_), .None => false }
+        if is_pulse {
+            let reqs = pe_codec.SortedMap.new<EmitterStepRequest>()
+            let _ = reqs.insert(id.clone(), EmitterStepRequest {
+                at: .None, room: .None, enabled: .None, trigger: .Some(true), offset_samples: .Some(offset), cut: .None,
+            })
+            s.execute_step_world(tick, terrain, physics, ScoreStepRequest.empty(), reqs, false, mut bus)?
+            let sid = match s.emitters.get_view(id) {
+                .Some(e) => match e.active_start_id { .Some(u) => u, .None => sat_sub_u64(bus.next_start_id, 1u64) }
+                .None => sat_sub_u64(bus.next_start_id, 1u64)
+            }
+            s.commit_bus(move bus)
+            let o = JObj.new(); o.put("accepted", jbool(true)); o.put("startId", ju64(sid))
+            return o.build()
+        }
+        let res = s.trigger_non_pulse_cue(id, offset, args, tick, mut bus)?
+        s.commit_bus(move bus)
+        return res
+    }
+    if method == "step" {
+        let prep = s.prepare_step_command(args)?
+        let bus = CommandBus.new(s.config.view().mix.command_budget, s.next_start_id)
+        s.execute_step_world(tick, terrain, physics, prep.score_req, prep.emitter_reqs, prep.changed, mut bus)?
+        s.update_zones_and_env_weather(weather, atmo_sample, water_sample, bank_dist, waterfall_sample, mut bus)
+        s.stepped_this_tick = true
+        s.commit_bus(move bus)
+        return s.status_json()
+    }
+    fail audio_err("unknown audio command audio.${method}")
+}

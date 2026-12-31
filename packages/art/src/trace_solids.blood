@@ -1,0 +1,299 @@
+/// Which triangles are closed solids for rays, and the thinning of dense ones.
+namespace art
+
+// Which triangles are solid
+
+@derive(Copy, Eq, Hash)
+priv struct GridPoint { x: i32, y: i32, z: i32 }
+
+@inline priv fn grid_point(p: pe_math.Vec3, lo: pe_math.Vec3, cell: f32) -> GridPoint {
+    let q = p.sub(lo)
+    GridPoint { x: std.f32.round(q.x / cell).to_i32(), y: std.f32.round(q.y / cell).to_i32(), z: std.f32.round(q.z / cell).to_i32() }
+}
+
+/// The points of triangles as numbers, equal for those closer than a millionth of the extent.
+priv struct WeldedPoints {
+    /// Three for each triangle
+    of: Vec<u32>
+    /// The height of each point on the grid
+    heights: Vec<i32>
+    bounds: RayBox
+    cell: f32
+}
+
+priv fn weld_points(triangles: [[pe_math.Vec3; 3]]) -> WeldedPoints {
+    let bounds = RayBox.empty()
+    for t in triangles { bounds = bounds.union(RayBox.of(t)) }
+    let cell = pe_math.f32_max(bounds.hi.sub(bounds.lo).max_element() * 1e-6f32, 1e-9f32)
+    let known: std.Map<GridPoint, u32> = std.Map.with_capacity<GridPoint, u32>(triangles.len())
+    let of = Vec.with_capacity<u32>(3u64 * triangles.len())
+    let heights: Vec<i32> = []
+    for t in triangles {
+        for p in t {
+            let key = grid_point(p, bounds.lo, cell)
+            let at = known.ensure(key, heights.len().to_u32())
+            let n = known.values_view()[at]
+            if n.to_u64() == heights.len() { heights.push(key.y) }
+            of.push(n)
+        }
+    }
+    WeldedPoints { of, heights, bounds, cell }
+}
+
+/// An edge as one number, the same from both sides, and the side it is crossed from.
+@inline priv fn edge_between(a: u32, b: u32) -> (u64, u64) {
+    if a < b { (a.to_u64() << 32u64 | b.to_u64(), 0u64) } else { (b.to_u64() << 32u64 | a.to_u64(), 1u64) }
+}
+
+/// Whether triangles bound a solid: every edge joins exactly two of them that cross it in opposite
+/// directions.
+pub fn ray_closed(triangles: [[pe_math.Vec3; 3]]) -> bool {
+    if triangles.len() < 4u64 { return false }
+    let w = weld_points(triangles)
+    let edges: std.Map<u64, [u32; 2]> = std.Map.with_capacity<u64, [u32; 2]>(3u64 * triangles.len() / 2u64)
+    for i in 0u64..triangles.len() {
+        let k = [w.of[3u64 * i], w.of[3u64 * i + 1u64], w.of[3u64 * i + 2u64]]
+        if k[0u64] == k[1u64] || k[1u64] == k[2u64] || k[2u64] == k[0u64] { continue }
+        for c in 0u64..3u64 {
+            let (edge, way) = edge_between(k[c], k[(c + 1u64) % 3u64])
+            let at = edges.ensure(edge, [0u32; 2])
+            let uses = edges.values_view_mut()
+            uses[at][way] += 1u32
+        }
+    }
+    let uses = edges.values_view()
+    for u in uses { if u != [1u32, 1u32] { return false } }
+    uses.len() > 0u64
+}
+
+priv const NO_TRIANGLE: u32 = 0xffff_ffffu32
+
+/// The triangles that cross an edge either way, and whether there are more than one.
+@derive(Copy)
+priv struct EdgeUse { ways: [u32; 2], torn: bool }
+
+/// What triangles joined by edges have in common.
+@derive(Copy)
+priv struct SheetPart {
+    count: u32
+    foot: f32
+    rim: [f32; 2]
+    free: bool
+    torn: bool
+    volume: f32
+    area: f32
+    vector: pe_math.Vec3
+    out: f32
+}
+
+priv fn root_of(mut up: Vec<u32>, from: u32) -> u32 {
+    let i = from
+    while up[i.to_u64()] != i {
+        let over = up[up[i.to_u64()].to_u64()]
+        up[i.to_u64()] = over
+        i = over
+    }
+    i
+}
+
+/// Which triangles bound a solid, so that their backs face its inside. Those joined by edges are
+/// judged together. They bound a solid if every edge joins two of them that cross it in opposite
+/// directions. Walls often have no underside, as the floor closes it. Such a mesh counts too if its
+/// free edges all lie at its foot, the opening is small for its surface and it is thinner than a
+/// metre on average. The rest are sheets: a canopy, a basin or a house without thickness holds air.
+/// `normals` face out.
+pub fn ray_solids(triangles: [[pe_math.Vec3; 3]], normals: [pe_math.Vec3]) -> Vec<bool> {
+    let n = triangles.len()
+    let w = weld_points(triangles)
+    let edges: std.Map<u64, EdgeUse> = std.Map.with_capacity<u64, EdgeUse>(3u64 * n / 2u64)
+    let up: Vec<u32> = [i.to_u32() for i in 0u64..n]
+    for i in 0u64..n {
+        let k = [w.of[3u64 * i], w.of[3u64 * i + 1u64], w.of[3u64 * i + 2u64]]
+        if k[0u64] == k[1u64] || k[1u64] == k[2u64] || k[2u64] == k[0u64] { continue }
+        for c in 0u64..3u64 {
+            let (edge, way) = edge_between(k[c], k[(c + 1u64) % 3u64])
+            let at = edges.ensure(edge, EdgeUse { ways: [NO_TRIANGLE; 2], torn: false })
+            let e = edges.values_view()[at]
+            let other = if e.ways[0u64] != NO_TRIANGLE { e.ways[0u64] } else { e.ways[1u64] }
+            if other != NO_TRIANGLE {
+                let p = root_of(mut up, other)
+                let q = root_of(mut up, i.to_u32())
+                up[std.num.max(p, q).to_u64()] = std.num.min(p, q)
+            }
+            if e.ways[way] == NO_TRIANGLE { e.ways[way] = i.to_u32() } else { e.torn = true }
+            let uses = edges.values_view_mut()
+            uses[at] = e
+        }
+    }
+    let parts = Vec.filled<SheetPart>(n, SheetPart {
+        count: 0u32, foot: std.f32.MAX, rim: [std.f32.MAX, std.f32.MIN], free: false, torn: false
+        volume: 0.0f32, area: 0.0f32, vector: pe_math.Vec3.zero(), out: 0.0f32
+    })
+    let (keys, uses) = (edges.keys_view(), edges.values_view())
+    for at in 0u64..uses.len() {
+        let e = uses[at]
+        let p = root_of(mut up, std.num.min(e.ways[0u64], e.ways[1u64])).to_u64()
+        if e.torn { parts[p].torn = true }
+        if e.ways[0u64] != NO_TRIANGLE && e.ways[1u64] != NO_TRIANGLE { continue }
+        parts[p].free = true
+        for point in [keys[at] >> 32u64, keys[at] & 0xffff_ffffu64] {
+            let y = w.bounds.lo.y + w.heights[point].to_f32() * w.cell
+            parts[p].rim = [pe_math.f32_min(parts[p].rim[0u64], y), pe_math.f32_max(parts[p].rim[1u64], y)]
+        }
+    }
+    let of: Vec<u32> = []
+    of.reserve(n)
+    for i in 0u64..n {
+        let p = root_of(mut up, i.to_u32())
+        of.push(p)
+        let t = triangles[i]
+        let foot = pe_math.f32_min(parts[p.to_u64()].foot, t[0u64].y)
+        parts[p.to_u64()].count += 1u32
+        parts[p.to_u64()].foot = pe_math.f32_min(pe_math.f32_min(foot, t[1u64].y), t[2u64].y)
+    }
+    let middle = w.bounds.center()
+    for i in 0u64..n {
+        let part = parts[of[i].to_u64()]
+        // Seen from a point of the opening, the opening adds no volume.
+        let from = pe_math.vec3(middle.x, part.foot, middle.z)
+        let (a, b, c) = (triangles[i][0u64].sub(from), triangles[i][1u64].sub(from), triangles[i][2u64].sub(from))
+        let face = b.sub(a).cross(c.sub(a)).scale(0.5f32)
+        part.volume += a.dot(b.cross(c)) / 6.0f32
+        part.area += face.length()
+        part.vector = part.vector.add(face)
+        part.out += std.f32.signum(face.dot(normals[i])) * face.length()
+        parts[of[i].to_u64()] = part
+    }
+    let out = Vec.with_capacity<bool>(n)
+    for i in 0u64..n { out.push(parts[of[i].to_u64()].solid(w.cell)) }
+    out
+}
+
+priv fn SheetPart.solid(p: SheetPart, cell: f32) -> bool {
+    if p.torn || p.count < 4u32 { return false }
+    if !p.free { return true }
+    let thick = 2.0f32 * p.volume * std.f32.signum(p.out) / pe_math.f32_max(p.area, 1e-12f32)
+    p.rim[1u64] - p.foot <= 1e3f32 * cell && p.vector.length() <= 0.25f32 * p.area && thick > 1e-3f32 && thick < 1.0f32
+}
+
+// Thinning out
+
+/// Fewer triangles that stand for many, and for each the number of the one it comes from.
+pub struct ThinnedRays {
+    pub triangles: Vec<RayTriangle>
+    pub from: Vec<u32>
+}
+
+/// The whole order of floats as numbers, in which even those that are no number have a place.
+@inline(always) pub fn total_order(x: f32) -> u32 {
+    let b = std.f32.to_bits(x)
+    if b & 0x8000_0000u32 != 0u32 { b ^ 0xffff_ffffu32 } else { b | 0x8000_0000u32 }
+}
+
+priv fn area_of(t: RayTriangle) -> f32 { t.points[1u64].sub(t.points[0u64]).cross(t.points[2u64].sub(t.points[0u64])).length() * 0.5f32 }
+
+/// The numbers of the `target` largest triangles, in order. Each comes with its area.
+priv fn largest_of(mut found: Vec<u64>, target: u64) -> Vec<u32> {
+    found.sort_u64()
+    found.truncate(target)
+    let out: Vec<u32> = [(found[i] & 0xffff_ffffu64).to_u32() for i in 0u64..found.len()]
+    out.sort_unstable()
+    out
+}
+
+/// Sorts large areas first, and equal ones by their number.
+@inline priv fn by_area(area: f32, index: u64) -> u64 { (total_order(area) ^ 0xffff_ffffu32).to_u64() << 32u64 | index }
+
+/// The cell of a point in a grid of up to 128 cells along each side, a byte for each axis.
+@inline priv fn thin_cell(p: pe_math.Vec3, lo: pe_math.Vec3, inv: f32, res: f32) -> u32 {
+    let q = p.sub(lo).scale(inv)
+    let x = pe_math.f32_min(pe_math.f32_max(std.f32.floor(q.x), 0.0f32), res).to_u32()
+    let y = pe_math.f32_min(pe_math.f32_max(std.f32.floor(q.y), 0.0f32), res).to_u32()
+    let z = pe_math.f32_min(pe_math.f32_max(std.f32.floor(q.z), 0.0f32), res).to_u32()
+    x << 16u32 | y << 8u32 | z
+}
+
+@inline priv fn thin_cells(t: RayTriangle, lo: pe_math.Vec3, inv: f32, res: f32) -> [u32; 3] {
+    [thin_cell(t.points[0u64], lo, inv, res), thin_cell(t.points[1u64], lo, inv, res), thin_cell(t.points[2u64], lo, inv, res)]
+}
+
+@derive(Copy)
+priv struct CellPoints { sum: pe_math.Vec3, count: u32 }
+
+/// The three cells that a triangle lies between, whatever its first point is.
+@derive(Copy, Eq, Hash)
+priv struct CellTriple { low: u32, middle: u32, high: u32 }
+
+@derive(Copy)
+priv struct KeptTriangle { index: u32, area: f32 }
+
+/// At most `target` triangles that stand for all of them, the same ones in every run. Points of one
+/// cell of a grid become one, and of the triangles between the same cells the largest stays. The
+/// grid gets coarser until they fit.
+pub fn thin_rays(triangles: [RayTriangle], target: u64) -> ThinnedRays {
+    let n = triangles.len()
+    if n == 0u64 || target == 0u64 { return ThinnedRays { triangles: [], from: [] } }
+    if n <= target {
+        let all = Vec.with_capacity<RayTriangle>(n)
+        for i in 0u64..n { all.push(triangles[i]) }
+        return ThinnedRays { triangles: all, from: [i.to_u32() for i in 0u64..n] }
+    }
+    let bounds = RayBox.empty()
+    for i in 0u64..n { bounds = bounds.union(triangles[i].bounds()) }
+    let most = bounds.hi.sub(bounds.lo).max(pe_math.Vec3.splat(1e-6f32)).max_element()
+    if bounds.valid() && bounds.lo.is_finite() && bounds.hi.is_finite() && std.f32.is_finite(most) && most > 0.0f32 {
+        for res in [128.0f32, 64.0f32, 32.0f32, 16.0f32, 8.0f32] {
+            if thinned_by(triangles, target, bounds.lo, 1.0f32 / pe_math.f32_max(most / res, 1e-6f32), res) is .Some(found) { return found }
+        }
+    }
+    let ranked = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { ranked.push(by_area(area_of(triangles[i]), i)) }
+    let from = largest_of(mut ranked, target)
+    let out = Vec.with_capacity<RayTriangle>(from.len())
+    for i in from { out.push(triangles[i.to_u64()]) }
+    ThinnedRays { triangles: out, from }
+}
+
+/// With a grid of `res` cells along the longest side. None if it leaves too many or none at all.
+priv fn thinned_by(triangles: [RayTriangle], target: u64, lo: pe_math.Vec3, inv: f32, res: f32) -> Option<ThinnedRays> {
+    let cells: std.Map<u32, CellPoints> = std.Map.new<u32, CellPoints>()
+    let seen: std.Map<CellTriple, KeptTriangle> = std.Map.new<CellTriple, KeptTriangle>()
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        if !(t.points[0u64].is_finite() && t.points[1u64].is_finite() && t.points[2u64].is_finite()) { continue }
+        let q = thin_cells(t, lo, inv, res)
+        for k in 0u64..3u64 {
+            let at = cells.ensure(q[k], CellPoints { sum: pe_math.Vec3.zero(), count: 0u32 })
+            let c = cells.values_view()[at]
+            let sums = cells.values_view_mut()
+            sums[at] = CellPoints { sum: c.sum.add(t.points[k]), count: c.count + 1u32 }
+        }
+        if q[0u64] == q[1u64] || q[1u64] == q[2u64] || q[2u64] == q[0u64] { continue }
+        let low = std.num.min(std.num.min(q[0u64], q[1u64]), q[2u64])
+        let high = std.num.max(std.num.max(q[0u64], q[1u64]), q[2u64])
+        let key = CellTriple { low, middle: q[0u64] ^ q[1u64] ^ q[2u64] ^ low ^ high, high }
+        let found = KeptTriangle { index: i.to_u32(), area: area_of(t) }
+        let at = seen.ensure(key, found)
+        let kept = seen.values_view_mut()
+        if found.area > kept[at].area { kept[at] = found }
+    }
+    if seen.is_empty() || seen.len() > target && res > 8.0f32 { return .None }
+    let ranked = Vec.with_capacity<u64>(seen.len())
+    for k in seen.values_view() { ranked.push(by_area(k.area, k.index.to_u64())) }
+    let kept = largest_of(mut ranked, target)
+    let out = ThinnedRays { triangles: Vec.with_capacity<RayTriangle>(kept.len()), from: Vec.with_capacity<u32>(kept.len()) }
+    for index in kept {
+        let t = triangles[index.to_u64()]
+        let q = thin_cells(t, lo, inv, res)
+        let moved = t
+        for k in 0u64..3u64 {
+            let c = cells.values_view()[cells.index_of_opt(q[k]) ?? 0u64]
+            moved.points[k] = c.sum.div(pe_math.Vec3.splat(std.num.max(c.count, 1u32).to_f32()))
+        }
+        let normal = moved.points[1u64].sub(moved.points[0u64]).cross(moved.points[2u64].sub(moved.points[0u64]))
+        if !normal.is_finite() || normal.length_squared() <= 1e-12f32 { continue }
+        out.triangles.push(moved.facing(t.points[1u64].sub(t.points[0u64]).cross(t.points[2u64].sub(t.points[0u64]))))
+        out.from.push(index)
+    }
+    if out.triangles.is_empty() { .None } else { .Some(out) }
+}

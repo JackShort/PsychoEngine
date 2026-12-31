@@ -1,0 +1,654 @@
+/// Evaluates all input actions of one tick.
+namespace world
+
+// ----------------------------------------------------------------------------
+// Internal evaluation helpers
+// ----------------------------------------------------------------------------
+
+priv struct EffectiveAction {
+    action: InputAction
+    context_id: str
+}
+
+priv struct MappingAccum {
+    raw_sum: pe_math.Vec3
+    mod_sum: pe_math.Vec3
+    owner_ctx: str
+    extra_triggers: Vec<InputTrigger>
+    chord_blocked: bool
+    had_chord_pass: bool
+    had_unblocked_mapping: bool
+    had_unconsumed_source: bool
+    had_consumed_source: bool
+}
+
+priv fn MappingAccum.new(owner_ctx: str) -> MappingAccum {
+    MappingAccum {
+        raw_sum: pe_math.Vec3.zero()
+        mod_sum: pe_math.Vec3.zero()
+        owner_ctx: owner_ctx.clone()
+        extra_triggers: Vec.new<InputTrigger>()
+        chord_blocked: false
+        had_chord_pass: false
+        had_unblocked_mapping: false
+        had_unconsumed_source: false
+        had_consumed_source: false
+    }
+}
+
+priv fn mapping_any_source_unconsumed(m: InputMapping, consumed: pe_codec.SortedMap<bool>) -> bool {
+    if !consumed.contains(m.source) { return true }
+    if m.source_y is .Some(sy) && !consumed.contains(sy) { return true }
+    if m.source_z is .Some(sz) && !consumed.contains(sz) { return true }
+    false
+}
+
+priv fn collect_effective_actions(s: EnhancedInputState) -> pe_codec.SortedMap<EffectiveAction> {
+    let out = pe_codec.SortedMap.new<EffectiveAction>()
+    // 1. Standalone actions registered on state (lowest precedence)
+    for i in 0u64..s.actions.len() {
+        if s.actions.key_at(i) is .Some(name) && s.actions.val_at_view(i) is .Some(act) {
+            let _ = out.insert(
+                name.to_owned(),
+                EffectiveAction { action: act.clone_action(), context_id: "" },
+            )
+        }
+    }
+    // 2. Context-defined actions in reverse priority order so highest priority wins cleanly.
+    let entries: view Vec<ActiveMappingContext> = s.stack.contexts.view()
+    let n = entries.len()
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let ctx: view InputMappingContext = entries[idx].context.view()
+        let cid = ctx.id.clone()
+        for a in 0u64..ctx.actions.len() {
+            let act = ctx.actions[a].clone_action()
+            let key = act.name.clone()
+            let _ = out.insert(move key, EffectiveAction { action: move act, context_id: cid.clone() })
+        }
+    }
+    // 3. Auto-register implicit Digital actions referenced by mappings without explicit declarations.
+    for ci in 0u64..n {
+        let ctx: view InputMappingContext = entries[ci].context.view()
+        let cid = ctx.id.clone()
+        for mi in 0u64..ctx.mappings.len() {
+            let aname = ctx.mappings[mi].action.clone()
+            if !out.contains(aname) {
+                let _ = out.insert(
+                    aname.clone(),
+                    EffectiveAction { action: InputAction.digital(aname), context_id: cid.clone() },
+                )
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_mapping_chords(
+    mapping: InputMapping,
+    action: InputAction,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..action.triggers.len() {
+        if action.triggers[i] is .Chord { required_action } {
+            out.push(required_action.clone())
+        }
+    }
+    for i in 0u64..mapping.triggers.len() {
+        if mapping.triggers[i] is .Chord { required_action } {
+            out.push(required_action.clone())
+        }
+    }
+    out
+}
+
+priv fn collect_all_chord_targets(
+    s: EnhancedInputState,
+    effective: pe_codec.SortedMap<EffectiveAction>,
+) -> pe_codec.SortedMap<bool> {
+    let targets = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..effective.len() {
+        if effective.val_at_view(i) is .Some(eff) {
+            for ti in 0u64..eff.action.triggers.len() {
+                if eff.action.triggers[ti] is .Chord { required_action } {
+                    let _ = targets.insert(required_action.clone(), true)
+                }
+            }
+        }
+    }
+    let entries: view Vec<ActiveMappingContext> = s.stack.contexts.view()
+    for ci in 0u64..entries.len() {
+        let ctx: view InputMappingContext = entries[ci].context.view()
+        for mi in 0u64..ctx.mappings.len() {
+            let m: view InputMapping = ctx.mappings[mi]
+            for ti in 0u64..m.triggers.len() {
+                if m.triggers[ti] is .Chord { required_action } {
+                    let _ = targets.insert(required_action.clone(), true)
+                }
+            }
+        }
+    }
+    targets
+}
+
+priv fn mapping_initial_kind(m: InputMapping) -> InputValueKind {
+    if m.source_z is .Some(_) { return .Axis3D }
+    if m.source_y is .Some(_) { return .Axis2D }
+    .Axis1D
+}
+
+priv fn mapping_read_raw(
+    m: InputMapping,
+    frame: EnhancedInputFrame,
+    consumed: pe_codec.SortedMap<bool>,
+) -> pe_math.Vec3 {
+    let x = if consumed.contains(m.source) { 0.0f32 } else { frame.get(m.source) }
+    let y = match m.source_y {
+        .Some(sy) => if consumed.contains(sy) { 0.0f32 } else { frame.get(sy) }
+        .None => 0.0f32
+    }
+    let z = match m.source_z {
+        .Some(sz) => if consumed.contains(sz) { 0.0f32 } else { frame.get(sz) }
+        .None => 0.0f32
+    }
+    clean_vec3(pe_math.Vec3.new(x, y, z))
+}
+
+priv fn mark_mapping_sources(m: InputMapping, mut target: pe_codec.SortedMap<bool>) {
+    let _ = target.insert(m.source.clone(), true)
+    if m.source_y is .Some(sy) { let _ = target.insert(sy.clone(), true) }
+    if m.source_z is .Some(sz) { let _ = target.insert(sz.clone(), true) }
+}
+
+priv fn combine_triggers(action_trigs: [InputTrigger], extra_trigs: [InputTrigger]) -> Vec<InputTrigger> {
+    let out = Vec.with_capacity<InputTrigger>(action_trigs.len() + extra_trigs.len())
+    for i in 0u64..action_trigs.len() { out.push(action_trigs[i].clone_trigger()) }
+    for i in 0u64..extra_trigs.len() { out.push(extra_trigs[i].clone_trigger()) }
+    out
+}
+
+/// Evaluates an action's trigger pipeline given its current runtime state, modified value,
+/// and whether its chord requirements are satisfied.
+priv fn evaluate_action_triggers(
+    action: InputAction,
+    extra_triggers: [InputTrigger],
+    rt: ActionRuntime,
+    raw_val: InputValue,
+    mod_val: InputValue,
+    chord_satisfied: bool,
+    owner_ctx: str,
+    next_smooth: pe_math.Vec3,
+) -> (ActionRuntime, ActionSample) {
+    let all_trigs = combine_triggers(action.triggers.view_of(), extra_triggers)
+    let explicit = Vec.new<InputTrigger>()
+    let has_chord = false
+    for i in 0u64..all_trigs.len() {
+        if all_trigs[i] is .Chord { .. } {
+            has_chord = true
+        } else {
+            explicit.push(all_trigs[i].clone_trigger())
+        }
+    }
+    if explicit.is_empty() {
+        // Default implicit trigger is `Down` (matching UE5 Enhanced Input).
+        explicit.push(InputTrigger.Down)
+    }
+
+    let n = explicit.len()
+    let prev_rts = Vec.with_capacity<TriggerRuntime>(n)
+    for i in 0u64..n {
+        if i < rt.triggers.len() { prev_rts.push(rt.triggers[i]) } else { prev_rts.push(TriggerRuntime.new()) }
+    }
+
+    // If chord requirement is NOT satisfied, cancel any live sequence cleanly and emit zero value.
+    if has_chord && !chord_satisfied {
+        let was_in_progress = false
+        let was_triggered_active = false
+        for i in 0u64..n {
+            if prev_rts[i].tap_stage != 0u8 || prev_rts[i].last_event == .Started || prev_rts[i].last_event == .Ongoing {
+                was_in_progress = true
+            } else if prev_rts[i].active && prev_rts[i].last_event == .Triggered {
+                was_triggered_active = true
+            }
+        }
+        let reset_rts = Vec.with_capacity<TriggerRuntime>(n)
+        for _ in 0u64..n { reset_rts.push(TriggerRuntime.new()) }
+        let cancel_ev: TriggerEvent = if was_in_progress {
+            .Canceled
+        } else if was_triggered_active {
+            .Completed
+        } else {
+            .None
+        }
+        let z = InputValue.zero(action.value_kind)
+        let sample = ActionSample {
+            value: z
+            raw_value: z
+            event: cancel_ev
+            progress: 0.0f32
+            held_ticks: 0u32
+            pulse_count: 0u32
+            actuated: false
+        }
+        let next_rt = ActionRuntime {
+            kind: action.value_kind
+            context_id: owner_ctx.clone()
+            triggers: move reset_rts
+            smooth_value: pe_math.Vec3.zero()
+            last_sample: sample
+        }
+        return (move next_rt, sample)
+    }
+
+    let actuated = mod_val.is_actuated(action.actuation_threshold)
+    let next_rts = Vec.with_capacity<TriggerRuntime>(n)
+    let best_event: TriggerEvent = .None
+    let best_progress = 0.0f32
+    let best_held = 0u32
+    let best_pulses = 0u32
+
+    for i in 0u64..n {
+        let (nrt, ev, prog) = step_single_trigger(explicit[i], prev_rts[i], actuated)
+        if i == 0u64 || trigger_event_rank(ev) > trigger_event_rank(best_event) {
+            best_event = ev
+            best_progress = prog
+            best_held = nrt.held_ticks
+            best_pulses = nrt.pulse_count
+        } else if trigger_event_rank(ev) == trigger_event_rank(best_event) && prog > best_progress {
+            best_progress = prog
+            best_held = nrt.held_ticks
+            best_pulses = nrt.pulse_count
+        }
+        next_rts.push(nrt)
+    }
+
+    let sample = ActionSample {
+        value: mod_val.canonical()
+        raw_value: raw_val.canonical()
+        event: best_event
+        progress: clean_f32(best_progress)
+        held_ticks: best_held
+        pulse_count: best_pulses
+        actuated
+    }
+    let next_rt = ActionRuntime {
+        kind: action.value_kind
+        context_id: owner_ctx.clone()
+        triggers: move next_rts
+        smooth_value: clean_vec3(next_smooth)
+        last_sample: sample
+    }
+    (move next_rt, sample)
+}
+
+/// Non-mutating Pass-1 simulation to determine which chord-target actions are active this tick
+/// while still obeying context priority and `block_lower_contexts` / `consume_input`.
+priv fn preview_chord_targets(
+    s: EnhancedInputState,
+    frame: EnhancedInputFrame,
+    effective: pe_codec.SortedMap<EffectiveAction>,
+    chord_targets: pe_codec.SortedMap<bool>,
+) -> pe_codec.SortedMap<bool> {
+    let active_map = pe_codec.SortedMap.new<bool>()
+    if chord_targets.is_empty() { return active_map }
+
+    let accums = pe_codec.SortedMap.new<MappingAccum>()
+    let consumed = pe_codec.SortedMap.new<bool>()
+    let blocked_below = false
+    let entries: view Vec<ActiveMappingContext> = s.stack.contexts.view()
+
+    for ci in 0u64..entries.len() {
+        if blocked_below { break }
+        let ctx: view InputMappingContext = entries[ci].context.view()
+        let ctx_consumed = pe_codec.SortedMap.new<bool>()
+        for mi in 0u64..ctx.mappings.len() {
+            let m: view InputMapping = ctx.mappings[mi]
+            let .Some(eff) = effective.get_view(m.action) else { continue }
+            let chords = collect_mapping_chords(m, eff.action)
+            if !chords.is_empty() { continue }
+
+            let effective_consume = ctx.consume_input && m.consume_input && eff.action.consume_input
+            if chord_targets.contains(m.action) {
+                let raw_v = mapping_read_raw(m, frame, consumed)
+                let map_key = "${ctx.id}#${mi}"
+                let prev_ms = s.mapping_smooth.get_cloned(map_key) ?? pe_math.Vec3.zero()
+                let (mod_v, _nk, _ns, _sm) = apply_modifier_chain(
+                    m.modifiers.view_of(), raw_v, mapping_initial_kind(m), prev_ms,
+                )
+                if accums.index_of(m.action) is .Some(ai) {
+                    let vals = accums.edit_vals()
+                    vals[ai].raw_sum = clean_vec3(vals[ai].raw_sum.add(raw_v))
+                    vals[ai].mod_sum = clean_vec3(vals[ai].mod_sum.add(mod_v))
+                } else {
+                    let acc = MappingAccum.new(ctx.id)
+                    acc.raw_sum = raw_v
+                    acc.mod_sum = mod_v
+                    let _ = accums.insert(m.action.clone(), move acc)
+                }
+            }
+            if effective_consume {
+                mark_mapping_sources(m, mut ctx_consumed)
+            }
+        }
+        for ki in 0u64..ctx_consumed.len() {
+            if ctx_consumed.key_at(ki) is .Some(src) {
+                let _ = consumed.insert(src.to_owned(), true)
+            }
+        }
+        if ctx.block_lower_contexts { blocked_below = true }
+    }
+
+    for i in 0u64..chord_targets.len() {
+        let .Some(tname) = chord_targets.key_at(i) else { continue }
+        let name = tname.to_owned()
+        let .Some(eff) = effective.get_view(name) else { continue }
+        let prev_rt = match s.runtime.get_cloned(name) {
+            .Some(existing) => move existing
+            .None => ActionRuntime.new(eff.action.value_kind, eff.context_id, 1u64)
+        }
+        let raw_sum = pe_math.Vec3.zero()
+        let mod_sum = pe_math.Vec3.zero()
+        let owner = eff.context_id.clone()
+        if accums.get_view(name) is .Some(acc) {
+            raw_sum = acc.raw_sum
+            mod_sum = acc.mod_sum
+            owner = acc.owner_ctx.clone()
+        }
+        let (final_v, _fk, next_smooth, _used_sm) = apply_modifier_chain(
+            eff.action.modifiers.view_of(), mod_sum, eff.action.value_kind, prev_rt.smooth_value,
+        )
+        let raw_val = InputValue.from_vec3(eff.action.value_kind, raw_sum, eff.action.actuation_threshold)
+        let mod_val = InputValue.from_vec3(eff.action.value_kind, final_v, eff.action.actuation_threshold)
+        let (_nrt, sample) = evaluate_action_triggers(
+            eff.action, [], prev_rt, raw_val, mod_val, true, owner, next_smooth,
+        )
+        if sample.is_chord_active() {
+            let _ = active_map.insert(move name, true)
+        }
+    }
+    active_map
+}
+
+/// Advances the Enhanced Input state by one deterministic fixed tick from `frame`.
+///
+/// Obeys priority ordering `(priority DESC, context_id ASC)`, `consume_input`, `block_lower_contexts`,
+/// chord gating & consumption, per-mapping & per-action modifier pipelines, all 9 trigger types,
+/// and clean `TriggerEvent.Canceled` emission when a context is pushed/removed mid-sequence.
+/// Leaves `stack` and `actions` completely shared in `std.Cow` (0 copies of immutable contexts!).
+pub fn EnhancedInputState.step(mut s: EnhancedInputState, frame: EnhancedInputFrame) {
+    s.tick = if frame.tick > 0u32 { frame.tick } else { s.tick + 1u32 }
+
+    let effective = collect_effective_actions(s)
+    let chord_targets = collect_all_chord_targets(s, effective)
+    let chord_active = preview_chord_targets(s, frame, effective, chord_targets)
+
+    let accums = pe_codec.SortedMap.new<MappingAccum>()
+    let consumed = pe_codec.SortedMap.new<bool>()
+    let blocked_below = false
+    let entries: view Vec<ActiveMappingContext> = s.stack.contexts.view()
+
+    for ci in 0u64..entries.len() {
+        if blocked_below { break }
+        let ctx: view InputMappingContext = entries[ci].context.view()
+        let ctx_consumed_for_lower = pe_codec.SortedMap.new<bool>()
+
+        // Sub-pass A: Chorded mappings first so active chords can consume their source cleanly
+        // (suppressing lower-priority AND same-context non-chorded bindings on the same key!).
+        for mi in 0u64..ctx.mappings.len() {
+            let m: view InputMapping = ctx.mappings[mi]
+            let .Some(eff) = effective.get_view(m.action) else { continue }
+            let chords = collect_mapping_chords(m, eff.action)
+            if chords.is_empty() { continue }
+
+            let all_ok = for k in 0u64..chords.len() {
+                if !chord_active.contains(chords[k]) { break false }
+            } else { true }
+            if !all_ok {
+                if accums.index_of(m.action) is .Some(ai) {
+                    let vals = accums.edit_vals()
+                    vals[ai].chord_blocked = true
+                    for ti in 0u64..m.triggers.len() {
+                        vals[ai].extra_triggers.push(m.triggers[ti].clone_trigger())
+                    }
+                } else {
+                    let acc = MappingAccum.new(ctx.id)
+                    acc.chord_blocked = true
+                    for ti in 0u64..m.triggers.len() {
+                        acc.extra_triggers.push(m.triggers[ti].clone_trigger())
+                    }
+                    let _ = accums.insert(m.action.clone(), move acc)
+                }
+                continue
+            }
+
+            let raw_v = mapping_read_raw(m, frame, consumed)
+            let any_open = mapping_any_source_unconsumed(m, consumed)
+            let map_key = "${ctx.id}#${mi}"
+            let prev_ms = s.mapping_smooth.get_cloned(map_key) ?? pe_math.Vec3.zero()
+            let (mod_v, _nk, next_ms, used_ms) = apply_modifier_chain(
+                m.modifiers.view_of(), raw_v, mapping_initial_kind(m), prev_ms,
+            )
+            if used_ms {
+                let _ = s.mapping_smooth.insert(move map_key, next_ms)
+            }
+            if accums.index_of(m.action) is .Some(ai) {
+                let vals = accums.edit_vals()
+                vals[ai].raw_sum = clean_vec3(vals[ai].raw_sum.add(raw_v))
+                vals[ai].mod_sum = clean_vec3(vals[ai].mod_sum.add(mod_v))
+                vals[ai].had_chord_pass = true
+                vals[ai].had_unblocked_mapping = true
+                if any_open { vals[ai].had_unconsumed_source = true } else { vals[ai].had_consumed_source = true }
+                for ti in 0u64..m.triggers.len() {
+                    vals[ai].extra_triggers.push(m.triggers[ti].clone_trigger())
+                }
+            } else {
+                let acc = MappingAccum.new(ctx.id)
+                acc.raw_sum = raw_v
+                acc.mod_sum = mod_v
+                acc.had_chord_pass = true
+                acc.had_unblocked_mapping = true
+                if any_open { acc.had_unconsumed_source = true } else { acc.had_consumed_source = true }
+                for ti in 0u64..m.triggers.len() {
+                    acc.extra_triggers.push(m.triggers[ti].clone_trigger())
+                }
+                let _ = accums.insert(m.action.clone(), move acc)
+            }
+
+            let effective_consume = ctx.consume_input && m.consume_input && eff.action.consume_input
+            if effective_consume {
+                // Active chord consumes immediately for same-context non-chorded bindings AND lower contexts.
+                mark_mapping_sources(m, mut consumed)
+                mark_mapping_sources(m, mut ctx_consumed_for_lower)
+            }
+        }
+
+        // Sub-pass B: Non-chorded mappings in this context.
+        for mi in 0u64..ctx.mappings.len() {
+            let m: view InputMapping = ctx.mappings[mi]
+            let .Some(eff) = effective.get_view(m.action) else { continue }
+            let chords = collect_mapping_chords(m, eff.action)
+            if !chords.is_empty() { continue }
+
+            let raw_v = mapping_read_raw(m, frame, consumed)
+            let any_open = mapping_any_source_unconsumed(m, consumed)
+            let map_key = "${ctx.id}#${mi}"
+            let prev_ms = s.mapping_smooth.get_cloned(map_key) ?? pe_math.Vec3.zero()
+            let (mod_v, _nk, next_ms, used_ms) = apply_modifier_chain(
+                m.modifiers.view_of(), raw_v, mapping_initial_kind(m), prev_ms,
+            )
+            if used_ms {
+                let _ = s.mapping_smooth.insert(move map_key, next_ms)
+            }
+            if accums.index_of(m.action) is .Some(ai) {
+                let vals = accums.edit_vals()
+                vals[ai].raw_sum = clean_vec3(vals[ai].raw_sum.add(raw_v))
+                vals[ai].mod_sum = clean_vec3(vals[ai].mod_sum.add(mod_v))
+                vals[ai].had_unblocked_mapping = true
+                if any_open { vals[ai].had_unconsumed_source = true } else { vals[ai].had_consumed_source = true }
+                for ti in 0u64..m.triggers.len() {
+                    vals[ai].extra_triggers.push(m.triggers[ti].clone_trigger())
+                }
+            } else {
+                let acc = MappingAccum.new(ctx.id)
+                acc.raw_sum = raw_v
+                acc.mod_sum = mod_v
+                acc.had_unblocked_mapping = true
+                if any_open { acc.had_unconsumed_source = true } else { acc.had_consumed_source = true }
+                for ti in 0u64..m.triggers.len() {
+                    acc.extra_triggers.push(m.triggers[ti].clone_trigger())
+                }
+                let _ = accums.insert(m.action.clone(), move acc)
+            }
+
+            let effective_consume = ctx.consume_input && m.consume_input && eff.action.consume_input
+            if effective_consume {
+                mark_mapping_sources(m, mut ctx_consumed_for_lower)
+            }
+        }
+
+        for ki in 0u64..ctx_consumed_for_lower.len() {
+            if ctx_consumed_for_lower.key_at(ki) is .Some(src) {
+                let _ = consumed.insert(src.to_owned(), true)
+            }
+        }
+        if ctx.block_lower_contexts { blocked_below = true }
+    }
+
+    // Finalize all effective actions in strict sorted order, plus cancel any orphaned runtime actions
+    // whose context was removed mid-hold/mid-sequence!
+    let next_runtime_keys = Vec.with_capacity<str>(effective.len())
+    let next_runtime_vals = Vec.with_capacity<ActionRuntime>(effective.len())
+    let next_sample_keys = Vec.with_capacity<str>(effective.len())
+    let next_sample_vals = Vec.with_capacity<ActionSample>(effective.len())
+    let next_events = Vec.new<ActionEvent>()
+
+    // Build sorted union of `effective` keys and previously active `s.runtime` keys.
+    let all_names = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..effective.len() {
+        if effective.key_at(i) is .Some(k) { let _ = all_names.insert(k.to_owned(), true) }
+    }
+    for i in 0u64..s.runtime.len() {
+        if s.runtime.key_at(i) is .Some(k) { let _ = all_names.insert(k.to_owned(), true) }
+    }
+
+    for i in 0u64..all_names.len() {
+        let .Some(name_v) = all_names.key_at(i) else { continue }
+        let name = name_v.to_owned()
+
+        if effective.get_view(name) is .Some(eff) {
+            let prev_rt = match s.runtime.get_cloned(name) {
+                .Some(existing) => move existing
+                .None => ActionRuntime.new(eff.action.value_kind, eff.context_id, 1u64)
+            }
+            let raw_sum = pe_math.Vec3.zero()
+            let mod_sum = pe_math.Vec3.zero()
+            let owner = eff.context_id.clone()
+            let extra_trigs = Vec.new<InputTrigger>()
+            let chord_satisfied = true
+            let interrupted = false
+
+            if accums.get_view(name) is .Some(acc) {
+                raw_sum = acc.raw_sum
+                mod_sum = acc.mod_sum
+                owner = acc.owner_ctx.clone()
+                for ti in 0u64..acc.extra_triggers.len() {
+                    extra_trigs.push(acc.extra_triggers[ti].clone_trigger())
+                }
+                if acc.chord_blocked && !acc.had_chord_pass && !acc.had_unblocked_mapping {
+                    chord_satisfied = false
+                } else if acc.had_consumed_source && !acc.had_unconsumed_source {
+                    interrupted = true
+                }
+            } else {
+                // Action exists in a context that was blocked by a higher `block_lower_contexts` context
+                // (or has no mappings at all). Cancel cleanly if it had an active sequence.
+                if blocked_below {
+                    interrupted = true
+                }
+                for ti in 0u64..eff.action.triggers.len() {
+                    if eff.action.triggers[ti] is .Chord { required_action } {
+                        if !chord_active.contains(required_action) {
+                            chord_satisfied = false
+                            break
+                        }
+                    }
+                }
+            }
+
+            let (next_rt, sample) = if interrupted {
+                let cancel_ev: TriggerEvent = if prev_rt.has_live_sequence() { .Canceled } else { .None }
+                let z = InputValue.zero(eff.action.value_kind)
+                let cs = ActionSample {
+                    value: z
+                    raw_value: z
+                    event: cancel_ev
+                    progress: 0.0f32
+                    held_ticks: 0u32
+                    pulse_count: 0u32
+                    actuated: false
+                }
+                let nrt = ActionRuntime.new(eff.action.value_kind, owner, prev_rt.triggers.len())
+                nrt.last_sample = cs
+                (move nrt, cs)
+            } else {
+                let (final_v, _fk, next_smooth, used_smooth) = apply_modifier_chain(
+                    eff.action.modifiers.view_of(), mod_sum, eff.action.value_kind, prev_rt.smooth_value,
+                )
+                let smooth_to_keep = if used_smooth { next_smooth } else { pe_math.Vec3.zero() }
+                let raw_val = InputValue.from_vec3(eff.action.value_kind, raw_sum, eff.action.actuation_threshold)
+                let mod_val = InputValue.from_vec3(eff.action.value_kind, final_v, eff.action.actuation_threshold)
+
+                evaluate_action_triggers(
+                    eff.action, extra_trigs.view_of(), prev_rt, raw_val, mod_val, chord_satisfied, owner, smooth_to_keep,
+                )
+            }
+
+            if sample.event != .None {
+                next_events.push(ActionEvent {
+                    action: name.clone()
+                    context_id: owner
+                    seat: s.seat
+                    tick: s.tick
+                    sample
+                })
+            }
+            next_runtime_keys.push(name.clone())
+            next_runtime_vals.push(move next_rt)
+            next_sample_keys.push(move name)
+            next_sample_vals.push(sample)
+        } else if s.runtime.get_cloned(name) is .Some(orphan) {
+            // Context owning this action was removed! Emit clean Canceled if it was mid-sequence.
+            if orphan.has_live_sequence() {
+                let z = InputValue.zero(orphan.kind)
+                let cancel_sample = ActionSample {
+                    value: z
+                    raw_value: z
+                    event: .Canceled
+                    progress: 0.0f32
+                    held_ticks: 0u32
+                    pulse_count: 0u32
+                    actuated: false
+                }
+                next_events.push(ActionEvent {
+                    action: name.clone()
+                    context_id: orphan.context_id.clone()
+                    seat: s.seat
+                    tick: s.tick
+                    sample: cancel_sample
+                })
+                next_sample_keys.push(move name)
+                next_sample_vals.push(cancel_sample)
+            }
+        }
+    }
+
+    s.runtime = pe_codec.SortedMap.from_sorted(move next_runtime_keys, move next_runtime_vals)
+    s.samples = pe_codec.SortedMap.from_sorted(move next_sample_keys, move next_sample_vals)
+    if s.events.is_unique() {
+        let evs = s.events.edit()
+        evs[0u64] = move next_events
+    } else {
+        s.events = std.Cow.new(move next_events)
+    }
+}

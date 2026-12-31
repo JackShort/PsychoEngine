@@ -1,0 +1,568 @@
+/// Taking a scene for the path tracer from what the graphics card draws.
+namespace pe_path_tracer
+
+// ---------------------------------------------------------------------------
+// `@group(0)` Scene Bind-Group Helper (`PT_SCENE_BINDINGS` 1:1)
+// ---------------------------------------------------------------------------
+
+priv fn gpu_pt_in_list(list: [u32], b: u32) -> bool {
+    for i in 0u64..list.len() { if list[i] == b { return true } }
+    false
+}
+
+/// Builds `@group(0)` entries for `path_trace` / `path_bake` / `path_air` / `path_mirror`,
+/// substituting our dedicated `frame_buf` at binding 0 and keeping every required `Painter` resource.
+/// `include_params` adds the rows of the project's own materials, which the shader then reads.
+pub fn gpu_pt_scene_entries(
+    t: pe_render.Painter,
+    frame_buf: pe_gpu_abi.Buffer,
+    include_params: bool,
+) -> Result<Vec<pe_gpu_abi.BindGroupEntry>, str> {
+    let out = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(20u64)
+    out.push(pe_render.whole(0u32, frame_buf))
+    let reads = t.scene_reads()
+    for i in 0u64..reads.len() {
+        let e = reads[i]
+        if e.binding == 0u32 { continue }
+        let keep = gpu_pt_in_list(PT_SCENE_BINDINGS, e.binding)
+            || (t.wear.has_finer() && (e.binding == 35u32 || e.binding == 36u32))
+        if keep { out.push(e) }
+    }
+    if include_params { out.push(pe_render.whole(16u32, t.own_rows()?)) }
+    .Ok(move out)
+}
+
+/// Builds the path tracer's dedicated `FrameBlock` uniform copy from `Painter.last`:
+/// clears `rtt[0]`, enables `SHADE_AREA_LIGHTS | SHADE_VERTEX_TANGENTS | SHADE_LIGHT_PROFILES | SHADE_LOCAL_MAPS`,
+/// and writes `ScreenGraph` entity tags & custom material parameters when present.
+pub fn gpu_pt_make_frame_block(
+    t: pe_render.Painter,
+    entity_ids: [str],
+    graph: Option<world.ScreenGraph>,
+) -> pe_render.FrameBlock {
+    let f = pe_render.FrameBlock { bytes: t.last.bytes.clone() }
+    f.word(pe_render.OFF_FRAME_RTT, 0u32)
+    let cur_sh = pe_render.frame_word_at(f, pe_render.OFF_FRAME_SHADING)
+    let wanted_sh = cur_sh | pe_render.SHADE_AREA_LIGHTS | pe_render.SHADE_VERTEX_TANGENTS | pe_render.SHADE_LIGHT_PROFILES | pe_render.SHADE_LOCAL_MAPS
+    f.word(pe_render.OFF_FRAME_SHADING, wanted_sh)
+    // Terrain-only graphs have no entity IDs but still carry material
+    // parameters. Use the same animated endpoints as the live renderer.
+    if graph is .Some(g) {
+        pe_render.write_graph_targets(mut f.bytes, g, entity_ids, t.extras.screen.moves)
+    }
+    f
+}
+
+// ---------------------------------------------------------------------------
+// Real GPU Capture (`capture_models` + `capture_props`) & SAH BVH Assembly
+// ---------------------------------------------------------------------------
+
+pub struct GpuPathCaptureState {
+    pub field_tris: u32
+    pub total_tris: u32
+    pub flat_words: u32
+    pub row_count: u32
+    pub points_bytes: u64
+    pub mesh_buf: pe_gpu_abi.Buffer
+    pub points_buf: pe_gpu_abi.Buffer
+    pub staging_buf: pe_gpu_abi.Buffer
+    pub frame_buf: pe_gpu_abi.Buffer
+    pub chunk_flags: Vec<u32>
+    pub glass_groups: Vec<(bool, Vec<u32>)>
+    pub body_groups: Vec<(bool, Vec<u32>)>
+    pub scenery_ranges: Vec<(u32, u32)>
+    /// Which triangles the pieces of the models became
+    pub stands: Vec<PathStand>
+}
+
+/// The triangles of a piece of a model in the scene of the rays, in the order of its mesh.
+@derive(Copy)
+pub struct PathStand {
+    /// Of the object, with its part and the piece of that, as `Placed` has them
+    pub tag: u32
+    pub seat: [u32; 2]
+    pub first: u32
+    pub count: u32
+}
+
+pub struct GpuPathScene {
+    pub nodes_buf: pe_gpu_abi.Buffer
+    pub tris_buf: pe_gpu_abi.Buffer
+    pub mesh_buf: pe_gpu_abi.Buffer
+    pub frame_buf: pe_gpu_abi.Buffer
+    pub total_tris: u32
+    pub flat_words: u32
+    pub node_count: u32
+    pub solid_glass: u64
+    pub closed_bodies: u64
+    pub pane_faces: u64
+    pub broken_tris: u64
+    pub leaf_of: Vec<u32>
+    pub scene_entries: Vec<pe_gpu_abi.BindGroupEntry>
+}
+
+priv fn pt_alloc_buf(mut k: pe_render.Keeper, kind: pe_render.Pool, tag: str, size: u64, usage: u32) -> Result<pe_gpu_abi.Buffer, str> {
+    let sz = std.num.max(size, 16u64)
+    let b = k.buffer(kind, tag, sz, usage) catch {
+        pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes, ${left} left")
+        pe_render.KeepError.Format { label, format } => return .Err("${label} has unsupported format ${format}")
+        e => return .Err("${tag}: ${e}")
+    }
+    .Ok(b)
+}
+
+priv fn pt_fill_buf(mut k: pe_render.Keeper, kind: pe_render.Pool, tag: str, usage: u32, bytes: [u8]) -> Result<pe_gpu_abi.Buffer, str> {
+    let b = k.filled(kind, tag, usage, bytes) catch {
+        pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes, ${left} left")
+        pe_render.KeepError.Format { label, format } => return .Err("${label} has unsupported format ${format}")
+        e => return .Err("${tag}: ${e}")
+    }
+    .Ok(b)
+}
+
+priv fn pt_is_leafy_scenery(kind: u32) -> bool {
+    kind == 2u32 || kind == 3u32 || kind == 11u32 || kind == 22u32 || kind == 23u32 || (kind >= 29u32 && kind < 64u32)
+}
+
+priv struct FarPathPart {
+    vertices: pe_gpu_abi.Buffer
+    indices: Option<pe_gpu_abi.Buffer>
+    copies: Option<pe_gpu_abi.Buffer>
+    phase: [f32; 2]
+    list: PathChunkList
+}
+
+priv fn pt_far_field_parts(f: pe_render.FarField, mut next: u32) -> Vec<FarPathPart> {
+    let meshes = f.capture_meshes()
+    let inst_flags = f.capture_instance_flags()
+    let parts = Vec.with_capacity<FarPathPart>(meshes.len())
+    for i in 0u64..meshes.len() {
+        let m = meshes[i]
+        let list = PathChunkList.new()
+        if m.copies is .None {
+            list.add(0u32, m.index_count, 0u32, PT_FLAG_SHADE, mut next)
+        } else {
+            for j in m.first_instance..(m.first_instance + m.instance_count) {
+                let raw = inst_flags[j.to_u64()]
+                let fl = PT_FLAG_SHADE
+                if (raw & pe_render.FAR_CAPTURE_FLAG_ALPHA_TEST) != 0u32 { fl |= PT_FLAG_TEST }
+                if (raw & pe_render.FAR_CAPTURE_FLAG_LEAF) != 0u32 { fl |= PT_FLAG_LEAF }
+                list.add(0u32, m.index_count, j, fl, mut next)
+            }
+        }
+        parts.push(FarPathPart {
+            vertices: m.vertices, indices: .Some(m.indices), copies: m.copies, phase: m.phase, list: move list
+        })
+    }
+    parts
+}
+
+priv fn pt_capture_scenery(
+    t: pe_render.Painter,
+    p: pe_render.Picture,
+    mut props: Vec<PathPropGpu>,
+    mut list: PathChunkList,
+    mut next: u32,
+) {
+    let eye = PathEye { at: p.lens.eye, px: p.lens.sight().pixels, near: p.lens.near, coarser: 1.0f32, limit: p.cluster_error }
+    if !t.has_scenery_props() {
+        path_scene_scenery(p.scenery.clusters.view_of(), [], .None, [], eye, mut props, mut list, mut next)
+        return
+    }
+    let snaps = t.scenery_prop_groups()
+    let protos = Vec.with_capacity<PathPrototype>(snaps.len())
+    for gi in 0u64..snaps.len() {
+        let sg: view pe_render.SceneryPropGroupSnapshot = snaps[gi]
+        let insts = Vec.with_capacity<PathPrototypeInstance>(sg.instances.len())
+        for ii in 0u64..sg.instances.len() {
+            let s: view pe_render.SceneryPropInstanceSnapshot = sg.instances[ii]
+            insts.push(PathPrototypeInstance { matrix: s.matrix, color: s.color, tag: s.tag, shadow: s.shadow })
+        }
+        protos.push(PathPrototype { id: sg.id, instances: move insts })
+    }
+    path_scene_scenery(p.scenery.clusters.view_of(), protos.view_of(), t.scenery_prop_cuts(), t.scenery_prop_hierarchy(), eye, mut props, mut list, mut next)
+}
+
+/// Encodes REAL GPU `capture_models` (and `capture_props` for non-void scenery) on `Painter`,
+/// writing world-space corners into `points_buf` and copying to `staging_buf` for `GPU_PT_CAPTURE_READBACK`.
+/// A plugin-owned buffer after checking its atomic triangle counter.
+@derive(Copy)
+pub struct GivenSurface {
+    pub corners: pe_gpu_abi.Buffer
+    pub count: u32
+}
+
+pub fn gpu_pt_encode_capture(
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
+    kernels: GpuPathTraceKernels,
+    picture: pe_render.Picture,
+    proj: world.Project,
+    graph: Option<world.ScreenGraph>,
+    bake: bool,
+    surfaces: [GivenSurface] = [],
+) -> Result<GpuPathCaptureState, str> {
+    gpu_pt_encode_scene_capture(t, mut k, kernels.capture_models, kernels.movers.view_of(), kernels.capture_props, .Some(kernels.capture_field), picture, proj, graph, bake, kernels.capture_given, surfaces)
+}
+
+/// The capture of a picture whose light is baked: all but what moves.
+pub fn gpu_pt_encode_bake_capture(t: pe_render.Painter, mut k: pe_render.Keeper, kernels: GpuPathBakeKernels, picture: pe_render.Picture, proj: world.Project, graph: Option<world.ScreenGraph>) -> Result<GpuPathCaptureState, str> {
+    let c = kernels.capture
+    gpu_pt_encode_scene_capture(t, mut k, c.models, c.movers.view_of(), c.props, .Some(c.field), picture, proj, graph, true)
+}
+
+pub fn gpu_pt_encode_capture_with_pipelines(
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
+    capture_models: pe_gpu_abi.ComputePipeline,
+    movers: [PathMover],
+    capture_props: pe_gpu_abi.ComputePipeline,
+    picture: pe_render.Picture,
+    proj: world.Project,
+    graph: Option<world.ScreenGraph>,
+    bake: bool,
+) -> Result<GpuPathCaptureState, str> {
+    gpu_pt_encode_scene_capture(t, mut k, capture_models, movers, capture_props, .None, picture, proj, graph, bake)
+}
+
+priv fn gpu_pt_encode_scene_capture(
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
+    capture_models: pe_gpu_abi.ComputePipeline,
+    movers: [PathMover],
+    capture_props: pe_gpu_abi.ComputePipeline,
+    capture_field: Option<[pe_gpu_abi.ComputePipeline; 2]>,
+    picture: pe_render.Picture,
+    proj: world.Project,
+    graph: Option<world.ScreenGraph>,
+    bake: bool,
+    capture_given: Option<pe_gpu_abi.ComputePipeline> = .None,
+    surfaces: [GivenSurface] = [],
+) -> Result<GpuPathCaptureState, str> {
+    let ids = gpu_pt_entity_ids(proj)
+    let frame_block = gpu_pt_make_frame_block(t, ids.view_of(), graph)
+    let frame_buf = pt_fill_buf(mut k, .Rest, "path tracer frame", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, frame_block.bytes.view_of())?
+
+    // Build per-placement instances buffer (192B each) and capture chunks in `picture.models.placed` order!
+    let n_placed = picture.models.placed.len()
+    let instances_bytes = Vec.with_capacity<u8>(std.num.max(n_placed, 1u64) * pe_render.OBJECT_BYTES)
+    // Each mover has a list of its own, and the last one is for all other models.
+    let model_lists = [PathChunkList.new() for _ in 0u64..movers.len() + 1u64]
+    let glass_groups = Vec.new<(bool, Vec<u32>)>()
+    let body_groups = Vec.new<(bool, Vec<u32>)>()
+    let stands = Vec.with_capacity<PathStand>(n_placed)
+    let next_tri = 0u32
+    let row_count = 0u32
+
+    let crowd_stands = t.crowd_stands()
+    let crowd_glazed = t.crowd_glazed()
+    let crowd_glass = t.crowd_glass()
+    for i in 0u64..n_placed {
+        let one = picture.models.placed[i]
+        let stand = crowd_stands[i]
+        let first_idx = stand[0u64]
+        let idx_count = stand[1u64]
+        let slab_row = stand[2u64]
+        if idx_count < 3u32 { continue }
+        if bake && gpu_pt_entity_moves(proj, one.tag) { continue }
+
+        let family = (one.look.shading >> 8u32) & 7u32
+        let weight_steps = (one.look.shading >> 11u32) & 127u32
+        let is_glass = family == 2u32 && weight_steps > 0u32
+        let m = one.place
+        let turned = m.x_axis.truncate().dot(m.y_axis.truncate().cross(m.z_axis.truncate()))
+        let mirrored = turned < 0.0f32
+        let casts = if is_glass { gpu_pt_visual_casts_shadow(proj, one.tag) } else { one.casts }
+
+        let glass_depth = if is_glass {
+            let gz = crowd_glazed[i]
+            if gz > 0u32 && (gz - 1u32).to_u64() < crowd_glass.len() {
+                let sc = pe_math.Vec3.new(m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length())
+                match crowd_glass[(gz - 1u32).to_u64()].depth {
+                    .Some(d) => pe_math.f32_clamp(d.at(sc), 0.005f32, 0.75f32)
+                    .None => gpu_pt_glass_depth(one, picture.models.meshes.view_of())
+                }
+            } else {
+                gpu_pt_glass_depth(one, picture.models.meshes.view_of())
+            }
+        } else {
+            0.0f32
+        }
+
+        gpu_pt_push_model_instance(mut instances_bytes, one, slab_row, is_glass, glass_depth, casts)
+
+        let (own, traits) = (one.look.custom[0u64], one.look.custom[2u64])
+        let flags = path_model_flags(turned, casts, one.look.blend, one.look.opacity, one.look.cutoff, traits, family, weight_steps.to_f32())
+        if one.look.holes { flags |= PT_FLAG_TEST }
+        let which = movers.len()
+        if traits & pe_render.PROGRAM_MOVES != 0u32 {
+            let .Some(mover) = path_mover_of(movers, own) else { return .Err("the path tracer has no capture for material number ${own}, which moves vertices") }
+            which = mover
+        }
+
+        let start_tri = next_tri
+        model_lists[which].add(first_idx, idx_count, row_count, flags, mut next_tri)
+        let tri_n = next_tri - start_tri
+        stands.push(PathStand { tag: one.tag, seat: one.seat, first: start_tri, count: tri_n })
+        if is_glass && tri_n > 0u32 {
+            let g_tris = Vec.with_capacity<u32>(tri_n.to_u64())
+            for ti in start_tri..next_tri { g_tris.push(ti) }
+            glass_groups.push((mirrored, move g_tris))
+        } else if bake && (flags & (PT_FLAG_GLASS | PT_FLAG_TEST | PT_FLAG_LEAF)) == 0u32 && tri_n > 0u32 {
+            let b_tris = Vec.with_capacity<u32>(tri_n.to_u64())
+            for ti in start_tri..next_tri { b_tris.push(ti) }
+            body_groups.push((mirrored, move b_tris))
+        }
+        row_count += 1u32
+    }
+
+    let fixed_list = PathChunkList.new()
+    let scenery_ranges = Vec.new<(u32, u32)>()
+    let props = Vec.new<PathPropGpu>()
+    let start_terrain = next_tri
+    pt_capture_scenery(t, picture, mut props, mut fixed_list, mut next_tri)
+    if next_tri > start_terrain { scenery_ranges.push((start_terrain, next_tri)) }
+
+    let before_field = next_tri
+    let field = if capture_field is .Some(_) {
+        pt_far_field_parts(t.extras.far_field, mut next_tri)
+    } else { Vec.new<FarPathPart>() }
+    let field_tris = next_tri - before_field
+    for surface in surfaces {
+        if surface.count == 0u32 { continue }
+        if capture_given is .None || capture_field is .None { return .Err("missing plugin surface capture pipeline") }
+        let list = PathChunkList.new()
+        list.add(0u32, surface.count * 3u32, 0u32, PT_FLAG_SHADE | PT_FLAG_GLASS | PT_FLAG_SOLID, mut next_tri)
+        field.push(FarPathPart {
+            vertices: surface.corners, indices: .None, copies: .None,
+            phase: [0.0f32, 0.0f32], list: move list
+        })
+    }
+    let total_tris = next_tri
+    let flat_words = total_tris * PT_TRIANGLE_WORDS.to_u32()
+    let listed_models = flat_words + row_count * PT_ROW_WORDS.to_u32()
+    let listed_fixed = listed_models
+    for i in 0u64..model_lists.len() { listed_fixed += model_lists[i].chunks.len().to_u32() * PT_CHUNK_WORDS.to_u32() }
+    let fixed_chunk_words = fixed_list.chunks.len().to_u32() * PT_CHUNK_WORDS.to_u32()
+    let listed_field = listed_fixed + fixed_chunk_words
+    let total_mesh_words = listed_field
+    for i in 0u64..field.len() {
+        total_mesh_words += field[i].list.chunks.len().to_u32() * PT_CHUNK_WORDS.to_u32()
+    }
+    total_mesh_words = std.num.max(total_mesh_words, 4u32)
+
+    let points_bytes = std.num.max(total_tris.to_u64() * PT_POINT_WORDS * 4u64, 16u64)
+    let points_buf = pt_alloc_buf(mut k, .Rest, "path tracer corners", points_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let staging_buf = pt_alloc_buf(mut k, .Rest, "path tracer corners readback", points_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
+    let mesh_buf = pt_alloc_buf(mut k, .Geometry, "path tracer mesh", total_mesh_words.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+
+    // Expand per-triangle initial flags from chunk lists
+    let chunk_flags = Vec.filled<u32>(total_tris.to_u64(), 0u32)
+    for li in 0u64..model_lists.len() {
+        for ci in 0u64..model_lists[li].chunks.len() {
+            let ch = model_lists[li].chunks[ci]
+            for ti in ch.out..(ch.out + ch.triangles) { chunk_flags[ti.to_u64()] = model_lists[li].flags[ci] }
+        }
+    }
+    for ci in 0u64..fixed_list.chunks.len() {
+        let ch = fixed_list.chunks[ci]
+        let fl = fixed_list.flags[ci]
+        for ti in ch.out..(ch.out + ch.triangles) { chunk_flags[ti.to_u64()] = fl }
+    }
+
+    let e = pe_gpu_abi.CommandEncoder.new()
+
+    if row_count > 0u32 {
+        let inst_buf = pt_fill_buf(mut k, .Geometry, "path tracer instances", gpu.BUF_STORAGE, instances_bytes.view_of())?
+        let listed = listed_models
+        for li in 0u64..model_lists.len() {
+            let chunks = model_lists[li].chunks.len().to_u32()
+            if chunks == 0u32 { continue }
+            let pipeline = capture_models
+            let scene = [
+                pe_render.whole(0u32, frame_buf), pe_render.whole(14u32, t.crowd_joints()), pe_render.whole(15u32, inst_buf), pe_render.whole(26u32, t.crowd_deltas()), pe_render.whole(60u32, t.crowd_vertices()),
+            ].to_vec()
+            if li < movers.len() {
+                pipeline = movers[li].capture
+                if movers[li].params { scene.push(pe_render.whole(16u32, t.own_rows()?)) }
+            }
+            k.dev.queue_write_buffer(mesh_buf, listed * 4u32, std.pod.vec_as_bytes<PathChunkGpu>(model_lists[li].chunks)) catch { err => return .Err("model chunks upload: ${err}") }
+            let cap_u = PathCaptureUniformGpu {
+                chunks, rows: flat_words, phase_x: 0.0f32, phase_y: 0.0f32
+                own: 0u32, list: listed, pad0: 0u32, pad1: 0u32
+            }
+            let cap_buf = pt_fill_buf(mut k, .Rest, "path capture models uniform", gpu.BUF_UNIFORM, std.pod.to_bytes<PathCaptureUniformGpu>(cap_u).view_of())?
+            let g0 = k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, scene.view_of()) catch { err => return .Err("capture_models g0: ${err}") }
+            let g1 = k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
+                pe_render.whole(1u32, t.crowd_indices()), pe_render.whole(3u32, points_buf), pe_render.whole(4u32, mesh_buf), pe_render.whole(6u32, cap_buf),
+            ]) catch { err => return .Err("capture_models g1: ${err}") }
+            encode_path_capture(mut e, pipeline, g0, g1, chunks)
+            listed += chunks * PT_CHUNK_WORDS.to_u32()
+        }
+    }
+
+    if !fixed_list.chunks.is_empty() {
+        let sv_buf = t.scenery_vertices()
+        let si_buf = t.scenery_indices()
+        let prop_buf = pt_fill_buf(mut k, .Geometry, "path scenery props", gpu.BUF_STORAGE, std.pod.vec_as_bytes<PathPropGpu>(props))?
+        let chunk_bytes = std.pod.vec_as_bytes<PathChunkGpu>(fixed_list.chunks)
+        k.dev.queue_write_buffer(mesh_buf, listed_fixed * 4u32, chunk_bytes) catch { err => return .Err("scenery chunks upload: ${err}") }
+        let cap_u = PathCaptureUniformGpu {
+            chunks: fixed_list.chunks.len().to_u32()
+            rows: flat_words
+            phase_x: 0.0f32, phase_y: 0.0f32
+            own: 0u32, list: listed_fixed, pad0: 0u32, pad1: 0u32
+        }
+        let cap_buf = pt_fill_buf(mut k, .Rest, "path capture props uniform", gpu.BUF_UNIFORM, std.pod.to_bytes<PathCaptureUniformGpu>(cap_u).view_of())?
+        let g0 = k.dev.create_bind_group(capture_props.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_render.whole(0u32, frame_buf),
+        ]) catch { err => return .Err("capture_props g0: ${err}") }
+        let g1 = k.dev.create_bind_group(capture_props.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
+            pe_render.whole(0u32, sv_buf), pe_render.whole(1u32, si_buf), pe_render.whole(3u32, points_buf), pe_render.whole(4u32, mesh_buf), pe_render.whole(5u32, prop_buf), pe_render.whole(6u32, cap_buf),
+        ]) catch { err => return .Err("capture_props g1: ${err}") }
+        encode_path_capture(mut e, capture_props, g0, g1, fixed_list.chunks.len().to_u32())
+    }
+
+    if capture_field is .Some(pipes) {
+        let offset = listed_field
+        for i in 0u64..field.len() {
+            let part = field[i]
+            let chunks = part.list.chunks.len().to_u32()
+            if chunks == 0u32 { continue }
+            for ci in 0u64..part.list.chunks.len() {
+                let ch = part.list.chunks[ci]
+                for ti in ch.out..(ch.out + ch.triangles) { chunk_flags[ti.to_u64()] = part.list.flags[ci] }
+            }
+            let raw = std.pod.vec_as_bytes<PathChunkGpu>(part.list.chunks)
+            k.dev.queue_write_buffer(mesh_buf, offset * 4u32, raw) catch { err => return .Err("ground chunk upload: ${err}") }
+            let cap_u = PathCaptureUniformGpu {
+                chunks, rows: flat_words, phase_x: part.phase[0u64], phase_y: part.phase[1u64]
+                own: 0u32, list: offset, pad0: 0u32, pad1: 0u32
+            }
+            let cap_buf = pt_fill_buf(mut k, .Rest, "path capture field uniform", gpu.BUF_UNIFORM, std.pod.to_bytes<PathCaptureUniformGpu>(cap_u).view_of())?
+            let scene = Vec.new<pe_gpu_abi.BindGroupEntry>()
+            let own = Vec.new<pe_gpu_abi.BindGroupEntry>()
+            own.push(pe_render.whole(0u32, part.vertices))
+            if part.indices is .Some(indices) { own.push(pe_render.whole(1u32, indices)) }
+            own.push(pe_render.whole(3u32, points_buf))
+            own.push(pe_render.whole(4u32, mesh_buf))
+            own.push(pe_render.whole(6u32, cap_buf))
+            let pipeline = pipes[0u64]
+            if part.indices is .None && capture_given is .Some(pipe) { pipeline = pipe }
+            if part.copies is .Some(rows) {
+                pipeline = pipes[1u64]
+                scene.push(pe_render.whole(0u32, frame_buf))
+                own.push(pe_render.whole(7u32, rows))
+            }
+            let g0 = k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, scene.view_of()) catch { err => return .Err("capture_field g0: ${err}") }
+            let g1 = k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, own.view_of()) catch { err => return .Err("capture_field g1: ${err}") }
+            encode_path_capture(mut e, pipeline, g0, g1, chunks)
+            offset += chunks * PT_CHUNK_WORDS.to_u32()
+        }
+    }
+    e.copy_buffer_to_buffer(points_buf, 0u32, staging_buf, 0u32, points_bytes.to_u32())
+    e.request_readback(GPU_PT_CAPTURE_READBACK, staging_buf, 0u32, points_bytes.to_u32())
+    let _ = k.submit(e) catch { err => return .Err("capture submit: ${err}") }
+
+    .Ok(GpuPathCaptureState {
+        field_tris, total_tris, flat_words, row_count, points_bytes
+        mesh_buf, points_buf, staging_buf, frame_buf
+        chunk_flags: move chunk_flags
+        glass_groups: move glass_groups
+        body_groups: move body_groups
+        scenery_ranges: move scenery_ranges
+        stands: move stands
+    })
+}
+
+/// Finishes GPU capture: reads back GPU-captured triangle corners, detects solid glass volumes,
+/// paired glass panes (`shell.glb` / thin boxes), closed bodies, builds the 16-bin SAH BVH, and
+/// uploads `pt_nodes` and `pt_tris` to GPU!
+pub fn gpu_pt_finish_capture(
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
+    cap: GpuPathCaptureState,
+    points_raw: [u8],
+    include_params: bool,
+    bake: bool,
+) -> Result<GpuPathScene, str> {
+    let corners = gpu_pt_bytes_to_f32(points_raw)
+    let flags = cap.chunk_flags.clone()
+
+    // Refine scenery per-triangle flags from captured `props` word (`orig_path_tracer.rs:838-849`)
+    for ri in 0u64..cap.scenery_ranges.len() {
+        let (st, en) = cap.scenery_ranges[ri]
+        for ti in st..en {
+            let word_idx = ti.to_u64() * PT_POINT_WORDS + 9u64
+            if word_idx < corners.len() {
+                let kind = (std.f32.to_bits(corners[word_idx]) >> 16u32) & 255u32
+                if !(kind >= 29u32 && kind < 64u32) {
+                    flags[ti.to_u64()] &= ~PT_FLAG_TEST
+                }
+                if pt_is_leafy_scenery(kind) {
+                    flags[ti.to_u64()] |= PT_FLAG_LEAF
+                }
+            }
+        }
+    }
+
+    // Watertight solid-glass detection + thin-pane pairing (`shell.glb`, glass boxes!)
+    let glass_lists_only = Vec.with_capacity<Vec<u32>>(cap.glass_groups.len())
+    let glass_lists_mirrored = Vec.with_capacity<(Vec<u32>, bool)>(cap.glass_groups.len())
+    for gi in 0u64..cap.glass_groups.len() {
+        let (mir, lst) = cap.glass_groups[gi]
+        glass_lists_only.push(lst.clone())
+        glass_lists_mirrored.push((lst.clone(), mir))
+    }
+    let solids = if !glass_lists_only.is_empty() {
+        path_scene_mark_solids(corners.view_of(), mut flags.items.slice_mut(0u64, flags.len()), glass_lists_only.view_of())
+    } else {
+        0u64
+    }
+    let (panes, pane_faces) = if !glass_lists_mirrored.is_empty() {
+        path_scene_mark_panes(corners.view_of(), mut flags.items.slice_mut(0u64, flags.len()), glass_lists_mirrored.view_of())
+    } else {
+        (Vec.filled<f32>(cap.total_tris.to_u64(), 0.0f32), 0u64)
+    }
+
+    let bodies = if bake && !cap.body_groups.is_empty() {
+        let b_lists = Vec.with_capacity<(Vec<u32>, bool)>(cap.body_groups.len())
+        for bi in 0u64..cap.body_groups.len() {
+            let (mir, lst) = cap.body_groups[bi]
+            b_lists.push((lst.clone(), mir))
+        }
+        path_scene_mark_bodies(corners.view_of(), mut flags.items.slice_mut(0u64, flags.len()), b_lists.view_of())
+    } else {
+        0u64
+    }
+
+    let broken = path_scene_broken(corners.view_of())
+    let (nodes, tris) = if cap.total_tris > 0u32 {
+        path_scene_build(corners.view_of(), flags.view_of(), panes.view_of())
+    } else {
+        let empty_n = Vec.with_capacity<PathNodeGpu>(1u64)
+        empty_n.push(pt_node_zero())
+        let empty_t = Vec.with_capacity<PathTriangleGpu>(1u64)
+        empty_t.push(pt_tri_zero())
+        (move empty_n, move empty_t)
+    }
+
+    let leaf_of = Vec.filled<u32>(cap.total_tris.to_u64(), 0u32)
+    for li in 0u64..tris.len() {
+        let oid = pt_tri_id(tris[li]).to_u64()
+        if oid < leaf_of.len() { leaf_of[oid] = li.to_u32() }
+    }
+
+    let node_count = nodes.len().to_u32()
+    let nodes_buf = pt_fill_buf(mut k, .Geometry, "path tracer hierarchy", gpu.BUF_STORAGE, std.pod.vec_as_bytes<PathNodeGpu>(nodes))?
+    let tris_buf = pt_fill_buf(mut k, .Geometry, "path tracer leaves", gpu.BUF_STORAGE, std.pod.vec_as_bytes<PathTriangleGpu>(tris))?
+    let scene_entries = gpu_pt_scene_entries(t, cap.frame_buf, include_params)?
+
+    .Ok(GpuPathScene {
+        nodes_buf, tris_buf, mesh_buf: cap.mesh_buf, frame_buf: cap.frame_buf
+        total_tris: cap.total_tris, flat_words: cap.flat_words, node_count
+        solid_glass: solids, closed_bodies: bodies, pane_faces, broken_tris: broken
+        leaf_of: move leaf_of
+        scene_entries: move scene_entries
+    })
+}

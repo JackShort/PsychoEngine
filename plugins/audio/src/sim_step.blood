@@ -1,0 +1,524 @@
+/// Steps emitters, ray acoustics and the mix for one tick.
+namespace pe_audio
+
+priv struct EmitterStepPack {
+    bus: CommandBus
+    req: EmitterStepRequest
+}
+
+priv struct EmitterStepWorldPack {
+    bus: CommandBus
+    probe_idx: Option<world.QueryIndex>
+    req: EmitterStepRequest
+}
+
+priv fn AudioState.ray_acoustics_due(s: AudioState, tick: u32, rc: RayAcousticsConfig, forced: bool) -> bool {
+    if forced { return true }
+    match s.ray_acoustics {
+        .None => true
+        .Some(prev) => {
+            let last = prev.view().last_probe_tick
+            if tick < last { true } else { (tick - last) >= rc.update_interval_ticks }
+        }
+    }
+}
+
+priv fn AudioState.ray_acoustics_probe_source(s: AudioState) -> (str, [f32; 3]) {
+    let lx = s.listener.at[0u64]
+    let ly = s.listener.at[1u64]
+    let lz = s.listener.at[2u64]
+    let best_id = "@listener"
+    let best_at = s.listener.at
+    let best_d2 = 1.0e30f32
+    let found_active = false
+    for i in 0u64..s.emitters.len() {
+        if s.emitters.key_at(i) is .Some(id) && s.emitters.val_at_view(i) is .Some(em) {
+            let dx = em.at[0u64] - lx
+            let dy = em.at[1u64] - ly
+            let dz = em.at[2u64] - lz
+            let d2 = dx * dx + dy * dy + dz * dz
+            let active = em.enabled || em.playing || em.initial_enabled
+            if (!found_active && active) || (active == found_active && d2 < best_d2) {
+                found_active = active
+                best_d2 = d2
+                best_id = id.to_owned()
+                best_at = em.at
+            }
+        }
+    }
+    (move best_id, best_at)
+}
+
+@deterministic
+priv fn AudioState.apply_ray_acoustics_result(
+    mut s: AudioState,
+    tick: u32,
+    geom_hash: u64,
+    active_triangles: u64,
+    source_id: str,
+    source_at: [f32; 3],
+    move res: pe_plugin.RayAcousticsResult,
+    mut bus: CommandBus,
+) {
+    let next_count = match s.ray_acoustics {
+        .Some(prev) => sat_add_u64(prev.view().probe_count, 1u64)
+        .None => 1u64
+    }
+    let st = RayAcousticsProbeState.from_result(
+        tick, next_count, geom_hash, active_triangles,
+        source_id, source_at, s.listener.at, move res,
+    )
+    let rt = st.rt60
+    let dry_gain = pe_math.f32_clamp(1.0f32 - 0.5f32 * rt.wet_gain, 0.25f32, 1.0f32)
+    let tap_count = st.early_taps.len().to_f32()
+    let emit_ray_param = |mut st_p: pe_codec.SortedMap<f32>, mut cb: CommandBus, k: str, val: f32| {
+        let changed = match st_p.get_view(k) {
+            .Some(prev) => std.f32.abs(prev - val) > 1.0e-5f32
+            .None => true
+        }
+        if changed {
+            let _ = st_p.insert(k.clone(), val)
+            cb.emit_param(k, val, 0u32)
+        }
+    }
+    let params = pe_codec.SortedMap.new<f32>()
+    std.mem.swap(mut params, mut s.parameters)
+    emit_ray_param(mut params, mut bus, "ray_rt60_low", rt.low)
+    emit_ray_param(mut params, mut bus, "ray_rt60_mid", rt.mid)
+    emit_ray_param(mut params, mut bus, "ray_rt60_high", rt.high)
+    emit_ray_param(mut params, mut bus, "ray_wet_gain", rt.wet_gain)
+    emit_ray_param(mut params, mut bus, "ray_dry_gain", dry_gain)
+    emit_ray_param(mut params, mut bus, "ray_early_to_late", rt.early_to_late_ratio)
+    emit_ray_param(mut params, mut bus, "ray_escape_fraction", rt.escape_fraction)
+    emit_ray_param(mut params, mut bus, "ray_early_taps", tap_count)
+    std.mem.swap(mut params, mut s.parameters)
+    s.ray_acoustics = .Some(std.Cow.new(move st))
+}
+
+@deterministic
+priv fn AudioState.step_ray_acoustics_scene(
+    mut s: AudioState,
+    tick: u32,
+    scene: AudioScene,
+    forced: bool,
+    mut bus: CommandBus,
+) {
+    let .Some(rc) = s.config.view().ray_acoustics else { return }
+    if !rc.enabled { return }
+    if !s.ray_acoustics_due(tick, rc, forced) { return }
+    let ac = s.acoustics_settings()
+    let (src_id, src_at) = s.ray_acoustics_probe_source()
+    let tracer = AcousticRayTracer.from_audio_scene(rc, scene, s.barriers, s.listener.at, ac.mask, ac.terrain)
+    let res = tracer.probe(src_at, s.listener.at, s.world_seed, ac.speed_mps)
+    s.tick_queries = sat_add_u32(s.tick_queries, res.rays_traced)
+    s.total_queries = sat_add_u64(s.total_queries, res.rays_traced.to_u64())
+    s.apply_ray_acoustics_result(tick, tracer.geom_hash, tracer.active_triangles, src_id, src_at, move res, mut bus)
+}
+
+@deterministic
+priv fn AudioState.step_ray_acoustics_world(
+    mut s: AudioState,
+    tick: u32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    forced: bool,
+    mut bus: CommandBus,
+) {
+    let .Some(rc) = s.config.view().ray_acoustics else { return }
+    if !rc.enabled { return }
+    if !s.ray_acoustics_due(tick, rc, forced) { return }
+    let ac = s.acoustics_settings()
+    let (src_id, src_at) = s.ray_acoustics_probe_source()
+    let tracer = AcousticRayTracer.from_world_physics(rc, terrain, physics, s.barriers, s.listener.at, ac.mask, ac.terrain)
+    let res = tracer.probe(src_at, s.listener.at, s.world_seed, ac.speed_mps)
+    s.tick_queries = sat_add_u32(s.tick_queries, res.rays_traced)
+    s.total_queries = sat_add_u64(s.total_queries, res.rays_traced.to_u64())
+    s.apply_ray_acoustics_result(tick, tracer.geom_hash, tracer.active_triangles, src_id, src_at, move res, mut bus)
+}
+
+@deterministic
+pub fn AudioState.execute_step(
+    mut s: AudioState,
+    tick: u32,
+    scene: AudioScene,
+    score_req: ScoreStepRequest,
+    emitter_reqs: pe_codec.SortedMap<EmitterStepRequest>,
+    room_or_portal_changed: bool,
+    mut bus: CommandBus,
+) fails { AudioError } {
+    let now = tick.to_u64() * TICK_SAMPLES
+    {
+        let cfg = s.config.view()
+        if cfg.music is .Some(mc) {
+            let sc = match std.mem.take(mut s.score) {
+                .Some(cur) => move cur
+                .None => ScoreRuntime.from_config(mc)
+            }
+            let step_res = try sc.step(mc, score_req, now, mut bus)
+            s.score = .Some(move sc)
+            if step_res is .Err(e) { fail e }
+        }
+    }
+    if !s.emitters.is_empty() {
+        let ac = s.acoustics_settings()
+        let listener = s.listener.clone_l()
+        let has_algo = s.has_algo
+        let ir_cnt = s.ir_presets.view().len()
+        let emitters = pe_codec.SortedMap.new<EmitterRuntime>()
+        std.mem.swap(mut emitters, mut s.emitters)
+        let b = CommandBus.new(0u32, 0u64)
+        std.mem.swap(mut b, mut bus)
+        let first_err: Option<AudioError> = .None
+        for i in 0u64..emitters.len() {
+            let req = match emitters.key_at(i) {
+                .Some(id) => match emitter_reqs.get_view(id) {
+                    .Some(r) => EmitterStepRequest {
+                        at: r.at,
+                        room: match r.room { .Some(v) => .Some(v.clone()), .None => .None },
+                        enabled: r.enabled, trigger: r.trigger, offset_samples: r.offset_samples, cut: r.cut,
+                    }
+                    .None => EmitterStepRequest.empty()
+                }
+                .None => EmitterStepRequest.empty()
+            }
+            let pack = EmitterStepPack { bus: move b, req: move req }
+            let (out_bus, q_res) = emitters.with_val_mut_arg(
+                i, move pack,
+                |mut em: EmitterRuntime, move pk: EmitterStepPack| -> (CommandBus, Result<u32, AudioError>) {
+                    let cb = move pk.bus
+                    let r = try step_emitter(
+                        ac, s.barriers, s.portals, s.portal_open, s.routes, s.compiled_rooms, ir_cnt, scene,
+                        tick, now, mut em, pk.req, listener, EmitterStepFlags { changed: room_or_portal_changed, has_algo }, mut cb,
+                    )
+                    (move cb, move r)
+                },
+            )
+            b = move out_bus
+            match move q_res {
+                .Ok(q) => {
+                    s.tick_queries = sat_add_u32(s.tick_queries, q)
+                    s.total_queries = sat_add_u64(s.total_queries, q.to_u64())
+                }
+                .Err(e) => { first_err = .Some(move e); break }
+            }
+        }
+        if first_err is .None {
+            apply_doppler_commands(mut emitters, mut b)
+        }
+        std.mem.swap(mut b, mut bus)
+        std.mem.swap(mut emitters, mut s.emitters)
+        if first_err is .Some(e) { fail e }
+    }
+    s.step_ray_acoustics_scene(tick, scene, room_or_portal_changed, mut bus)
+}
+
+/// Zero-clone borrowed-world `execute_step` casting rays directly against `world.Terrain` + `world.Physics`
+/// with lazy `QueryIndex` construction and in-place O(E) emitter stepping.
+@deterministic
+pub fn AudioState.execute_step_world(
+    mut s: AudioState,
+    tick: u32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    score_req: ScoreStepRequest,
+    emitter_reqs: pe_codec.SortedMap<EmitterStepRequest>,
+    room_or_portal_changed: bool,
+    mut bus: CommandBus,
+) fails { AudioError } {
+    let now = tick.to_u64() * TICK_SAMPLES
+    {
+        let cfg = s.config.view()
+        if cfg.music is .Some(mc) {
+            let sc = match std.mem.take(mut s.score) {
+                .Some(cur) => move cur
+                .None => ScoreRuntime.from_config(mc)
+            }
+            let step_res = try sc.step(mc, score_req, now, mut bus)
+            s.score = .Some(move sc)
+            if step_res is .Err(e) { fail e }
+        }
+    }
+    if !s.emitters.is_empty() {
+        let ac = s.acoustics_settings()
+        let listener = s.listener.clone_l()
+        let has_algo = s.has_algo
+        let ir_cnt = s.ir_presets.view().len()
+        let emitters = pe_codec.SortedMap.new<EmitterRuntime>()
+        std.mem.swap(mut emitters, mut s.emitters)
+        let b = CommandBus.new(0u32, 0u64)
+        std.mem.swap(mut b, mut bus)
+        let probe_idx: Option<world.QueryIndex> = .None
+        let first_err: Option<AudioError> = .None
+        for i in 0u64..emitters.len() {
+            let req = match emitters.key_at(i) {
+                .Some(id) => match emitter_reqs.get_view(id) {
+                    .Some(r) => EmitterStepRequest {
+                        at: r.at,
+                        room: match r.room { .Some(v) => .Some(v.clone()), .None => .None },
+                        enabled: r.enabled, trigger: r.trigger, offset_samples: r.offset_samples, cut: r.cut,
+                    }
+                    .None => EmitterStepRequest.empty()
+                }
+                .None => EmitterStepRequest.empty()
+            }
+            let pack = EmitterStepWorldPack { bus: move b, probe_idx: move probe_idx, req: move req }
+            let (out_bus, out_idx, q_res) = emitters.with_val_mut_arg(
+                i, move pack,
+                |mut em: EmitterRuntime, move pk: EmitterStepWorldPack| -> (CommandBus, Option<world.QueryIndex>, Result<u32, AudioError>) {
+                    let cb = move pk.bus
+                    let pidx = move pk.probe_idx
+                    let r = try step_emitter_world(
+                        ac, s.barriers, s.portals, s.portal_open, s.routes, s.compiled_rooms, ir_cnt,
+                        terrain, physics, mut pidx,
+                        tick, now, mut em, pk.req, listener, EmitterStepFlags { changed: room_or_portal_changed, has_algo }, mut cb,
+                    )
+                    (move cb, move pidx, move r)
+                },
+            )
+            b = move out_bus
+            probe_idx = move out_idx
+            match move q_res {
+                .Ok(q) => {
+                    s.tick_queries = sat_add_u32(s.tick_queries, q)
+                    s.total_queries = sat_add_u64(s.total_queries, q.to_u64())
+                }
+                .Err(e) => { first_err = .Some(move e); break }
+            }
+        }
+        if first_err is .None {
+            apply_doppler_commands(mut emitters, mut b)
+        }
+        std.mem.swap(mut b, mut bus)
+        std.mem.swap(mut emitters, mut s.emitters)
+        if first_err is .Some(e) { fail e }
+    }
+    s.step_ray_acoustics_world(tick, terrain, physics, room_or_portal_changed, mut bus)
+}
+
+pub fn AudioState.commit_bus(mut s: AudioState, move bus: CommandBus) {
+    s.next_start_id = bus.next_start_id
+    s.total_commands = sat_add_u64(s.total_commands, bus.count().to_u64())
+    if bus.commands.is_empty() { return }
+    if s.last_commands.is_empty() {
+        s.last_commands = move bus.commands
+        return
+    }
+    let start = s.last_commands.len()
+    let added = bus.commands.len()
+    while !bus.commands.is_empty() {
+        let cmd = bus.commands.pop() catch { NotFound => break }
+        s.last_commands.push(move cmd)
+    }
+    let lo = start
+    let hi = start + added
+    while lo + 1u64 < hi {
+        s.last_commands.swap(lo, hi - 1u64)
+        lo += 1u64
+        hi -= 1u64
+    }
+}
+
+pub fn AudioState.pre_physics_tick(mut s: AudioState, tick: u32) {
+    s.tick = tick
+    s.tick_queries = 0u32
+    s.last_commands.clear()
+    s.modulated_cmd_count = 0u64
+    s.stepped_this_tick = false
+}
+
+/// Strictly O(1) check whether `AudioState` has any active `AudioPcmTap` consumer
+/// (`synesthesia` or `modulation` with active sidechain followers).
+@deterministic @inline
+pub fn AudioState.has_active_pcm_tap(s: AudioState) -> bool {
+    if s.synesthesia is .Some(_) { return true }
+    if s.modulation is .Some(mc) {
+        return mc.view().has_active_followers()
+    }
+    false
+}
+
+/// Live `pe_plugin.AudioPcmTap.on_mixed_stereo` router: feeds active `synesthesia` and/or
+/// `modulation` sidechain followers with 0 steady-state allocations (O(1) no-op when dormant).
+@deterministic
+pub fn AudioState.on_mixed_stereo_tap(mut s: AudioState, left: [f32], right: [f32], _sample_rate_hz: u32) {
+    if s.synesthesia is .Some(_) {
+        let _ = s.feed_synesthesia_stereo(left, right)
+    }
+    if s.modulation is .Some(_) {
+        let _ = s.feed_modulation_stereo(left, right)
+    }
+}
+
+/// Applies resolved `AudioState.modulation` bus multipliers/dB gains cleanly to newly emitted
+/// outgoing `AudioCommand.Sound` commands. Strictly O(1) zero-work when `modulation is .None`!
+@deterministic
+priv fn AudioState.apply_modulation_to_commands(mut s: AudioState) {
+    if s.modulation is .None { return }
+    let total = s.last_commands.len()
+    if s.modulated_cmd_count >= total { return }
+    let start = s.modulated_cmd_count
+    if s.modulation is .Some(mc) {
+        let mm = mc.view()
+        if mm.bus_count() > 0u64 {
+            for i in start..total {
+                let mult: f32 = match s.last_commands[i] {
+                    .Sound { bus, .. } => mm.bus_gain_multiplier(bus)
+                    _ => 1.0f32
+                }
+                if std.f32.abs(mult - 1.0f32) > 1.0e-6f32 {
+                    let cmd = s.last_commands[i].clone_cmd()
+                    if cmd is .Sound { cue, instance, bus, priority, offset_samples, start_id, at, gain, pitch } {
+                        let base_g = match gain { .Some(g) => g, .None => 1.0f32 }
+                        let scaled_g = canon_f32(pe_math.f32_clamp(base_g * mult, 0.0f32, 4.0f32))
+                        s.last_commands[i] = AudioCommand.Sound {
+                            cue: move cue, instance: move instance, bus: move bus,
+                            priority, offset_samples, start_id, at,
+                            gain: .Some(scaled_g), pitch,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.modulated_cmd_count = total
+}
+
+/// Steps opt-in W15 Audio Modulation & Soundscape subsystems ONLY when mounted and active (O(1) dormant).
+@deterministic
+priv fn AudioState.step_w15_subsystems(mut s: AudioState, dt_s: f32, mut bus: CommandBus) {
+    if s.modulation is .Some(mc) && !mc.view().is_dormant() {
+        if std.mem.replace(mut s.modulation, Option<std.Cow<ModulationMatrix>>.None) is .Some(m_in) {
+            let cow = move m_in
+            let own = cow.edit()
+            own[0u64].evaluate(dt_s)
+            s.modulation = .Some(move cow)
+        }
+    }
+    if s.soundscape is .Some(sc) && !sc.view().is_dormant() {
+        if std.mem.replace(mut s.soundscape, Option<std.Cow<SoundscapeRuntime>>.None) is .Some(s_in) {
+            let cow = move s_in
+            let ev_cnt = {
+                let own = cow.edit()
+                own[0u64].tick(dt_s, s.listener.at)
+            }
+            let emit_cmds = cow.view().emit_audio_commands
+            if emit_cmds {
+                if ev_cnt > 0u64 {
+                    let v = cow.view()
+                    for ei in 0u64..ev_cnt {
+                        let ev = v.last_events[ei]
+                        let inst = "ss_${ev.voice_id}"
+                        match ev.kind {
+                            .Spawned => {
+                                let _ = bus.emit_sound(
+                                    ev.sound_id,
+                                    inst,
+                                    ev.bus,
+                                    1u8,
+                                    0u32,
+                                    .Some(ev.position),
+                                    .Some(ev.gain),
+                                    .Some(ev.pitch),
+                                )
+                            }
+                            .Expired => {
+                                bus.emit_param("${inst}_gain", 0.0f32, 0u32)
+                                bus.emit_stop(inst, 0u32)
+                            }
+                        }
+                    }
+                }
+                let own = cow.edit()
+                let v_len = own[0u64].active_voices.len()
+                for vi in 0u64..v_len {
+                    let cur_g = own[0u64].active_voices[vi].current_gain
+                    let prev_g = own[0u64].active_voices[vi].last_emitted_gain
+                    if std.f32.abs(cur_g - prev_g) > 1.0e-5f32 {
+                        let vid = own[0u64].active_voices[vi].voice_id
+                        bus.emit_param("ss_${vid}_gain", cur_g, 0u32)
+                        own[0u64].active_voices[vi].last_emitted_gain = cur_g
+                    }
+                }
+            }
+            s.soundscape = .Some(move cow)
+        }
+    }
+}
+
+/// Zero-copy borrowed-world `post_physics` tick (assumes caller already ran `refresh_entity_poses_world`
+/// once before sampling sibling atmosphere/water env, eliminating double pose refresh!).
+pub fn AudioState.post_physics_world(
+    mut s: AudioState,
+    tick: u32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    weather: AudioStageWeather,
+    atmo_sample: Option<pe_plugin.AtmosphereSample>,
+    water_sample: Option<pe_plugin.WaterSurfaceSample>,
+    bank_dist: Option<f32>,
+    waterfall_sample: Option<pe_plugin.WaterSurfaceSample>,
+) fails { AudioError } {
+    s.tick = tick
+    let bus = CommandBus.new(s.config.view().mix.command_budget, s.next_start_id)
+    s.update_zones_and_env_weather(weather, atmo_sample, water_sample, bank_dist, waterfall_sample, mut bus)
+    if !s.stepped_this_tick {
+        s.execute_step_world(tick, terrain, physics, ScoreStepRequest.empty(), pe_codec.SortedMap.new<EmitterStepRequest>(), false, mut bus)?
+    }
+    s.step_w15_subsystems(1.0f32 / WORLD_HZ, mut bus)
+    s.commit_bus(move bus)
+    s.apply_modulation_to_commands()
+    s.listener.cut = false
+}
+
+pub fn AudioState.post_physics_tick(
+    mut s: AudioState,
+    tick: u32,
+    scene: AudioScene,
+    atmo_sample: Option<pe_plugin.AtmosphereSample>,
+    water_sample: Option<pe_plugin.WaterSurfaceSample>,
+    bank_dist: Option<f32>,
+    waterfall_sample: Option<pe_plugin.WaterSurfaceSample>,
+) fails { AudioError } {
+    s.tick = tick
+    s.refresh_entity_poses(scene)
+    let bus = CommandBus.new(s.config.view().mix.command_budget, s.next_start_id)
+    s.update_zones_and_env_weather(scene.weather, atmo_sample, water_sample, bank_dist, waterfall_sample, mut bus)
+    if !s.stepped_this_tick {
+        s.execute_step(tick, scene, ScoreStepRequest.empty(), pe_codec.SortedMap.new<EmitterStepRequest>(), false, mut bus)?
+    }
+    s.step_w15_subsystems(1.0f32 / WORLD_HZ, mut bus)
+    s.commit_bus(move bus)
+    s.apply_modulation_to_commands()
+    s.listener.cut = false
+}
+
+pub fn AudioState.status_json(s: AudioState) -> std.json.Value {
+    let po = JObj.new()
+    for i in 0u64..s.portal_open.len() {
+        if s.portal_open.key_at(i) is .Some(k) && s.portal_open.val_at_view(i) is .Some(v) {
+            po.put(k.to_owned(), jbool(v))
+        }
+    }
+    let o = JObj.new()
+    o.put("tick", ju32(s.tick))
+    o.put("sampleClock", ju64(s.tick.to_u64() * TICK_SAMPLES))
+    o.put("revision", jopt_str(match s.config.view().revision { .Some(r) => .Some(r.clone()), .None => .None }))
+    o.put("mix", s.config.view().mix.to_json())
+    o.put("listener", s.listener.to_json())
+    o.put("score", match s.score { .Some(sc) => sc.to_json(), .None => jnull() })
+    o.put("room", jstr(s.listener.room))
+    o.put("rooms", ju64(s.rooms.len()))
+    o.put("portals", po.build())
+    o.put("emitters", ju64(s.emitters.len()))
+    o.put("zones", s.last_zone_eval.to_json())
+    o.put("environment", s.environment.to_json())
+    o.put("activeCues", ju64(s.active_cues.len()))
+    o.put("queries", ju32(s.tick_queries))
+    o.put("totalQueries", ju64(s.total_queries))
+    o.put("commands", ju64(s.last_commands.len()))
+    o.put("totalCommands", ju64(s.total_commands))
+    if s.ray_acoustics is .Some(ra) {
+        o.put("rayAcoustics", ra.view().to_json())
+    }
+    o.build()
+}

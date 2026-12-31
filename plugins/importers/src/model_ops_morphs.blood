@@ -1,0 +1,392 @@
+/// Morph spans, piece bounds, node order and the report of a cooked model.
+namespace pe_importers
+
+// ============================================================================
+// 3. Real `ImportedScene` -> `art.ModelFile` (`VMD1`) Cooker
+// ============================================================================
+
+priv fn mo_build_morph_span_and_deltas(
+    v_start: u32,
+    v_count: u64,
+    targets: [MorphTargetData],
+    vert_map: Option<[u64]>,
+    mut dst_deltas: Vec<art.MorphDelta>,
+) -> art.MorphSpan {
+    let first = dst_deltas.len().to_u32()
+    let n_t = targets.len()
+    let scales = Vec.with_capacity<f32>(n_t)
+    for ti in 0u64..n_t {
+        let t = targets[ti]
+        let max_d: f32 = 0.0f32
+        for vi in 0u64..v_count {
+            let src_i = match vert_map { .Some(vm) => vm[vi], .None => vi }
+            if src_i < t.deltas.len() {
+                let p = t.deltas[src_i].position
+                let ax = std.f32.abs(p[0u64]); let ay = std.f32.abs(p[1u64]); let az = std.f32.abs(p[2u64])
+                if ax > max_d { max_d = ax }
+                if ay > max_d { max_d = ay }
+                if az > max_d { max_d = az }
+            }
+        }
+        let scale = if max_d < 1.0e-20f32 { 1.0f32 } else { max_d }
+        scales.push(scale)
+        for vi in 0u64..v_count {
+            let src_i = match vert_map { .Some(vm) => vm[vi], .None => vi }
+            if src_i < t.deltas.len() {
+                let d = t.deltas[src_i]
+                dst_deltas.push(art.MorphDelta.pack(
+                    pe_math.Vec3.from_array(d.position),
+                    pe_math.Vec3.from_array(d.normal),
+                    scale,
+                ))
+            } else {
+                dst_deltas.push(art.MorphDelta { position: [0i16; 3], normal: [0i16; 3] })
+            }
+        }
+    }
+    art.MorphSpan {
+        vertex: v_start
+        vertices: v_count.to_u32()
+        first
+        scales: move scales
+        blocks: []
+        ends: Vec.new<u32>()
+    }
+}
+
+@overflow(wrap)
+priv fn mo_piece_bounds(verts: [art.ModelVertex], indices: [u32]) -> ([f32; 3], [f32; 3]) {
+    if indices.is_empty() || verts.is_empty() { return ([0.0f32; 3], [0.0f32; 3]) }
+    let p0 = verts[indices[0u64].to_u64()].pos
+    let lx = p0[0u64]; let ly = p0[1u64]; let lz = p0[2u64]
+    let hx = lx; let hy = ly; let hz = lz
+    let n = indices.len()
+    for i in 1u64..n {
+        let p = verts[indices[i].to_u64()].pos
+        let x = p[0u64]; let y = p[1u64]; let z = p[2u64]
+        if x < lx { lx = x }
+        if x > hx { hx = x }
+        if y < ly { ly = y }
+        if y > hy { hy = y }
+        if z < lz { lz = z }
+        if z > hz { hz = z }
+    }
+    ([lx, ly, lz], [hx, hy, hz])
+}
+
+@overflow(wrap)
+priv fn mo_extend_piece_bounds(
+    mut lo: [f32; 3],
+    mut hi: [f32; 3],
+    verts: [art.ModelVertex],
+    indices: [u32],
+) {
+    if indices.is_empty() || verts.is_empty() { return }
+    let lx = lo[0u64]; let ly = lo[1u64]; let lz = lo[2u64]
+    let hx = hi[0u64]; let hy = hi[1u64]; let hz = hi[2u64]
+    let n = indices.len()
+    for i in 0u64..n {
+        let p = verts[indices[i].to_u64()].pos
+        let x = p[0u64]; let y = p[1u64]; let z = p[2u64]
+        if x < lx { lx = x }
+        if x > hx { hx = x }
+        if y < ly { ly = y }
+        if y > hy { hy = y }
+        if z < lz { lz = z }
+        if z > hz { hz = z }
+    }
+    lo = [lx, ly, lz]
+    hi = [hx, hy, hz]
+}
+
+@inline
+priv fn mo_extend_bounds_point(mut lo: [f32; 3], mut hi: [f32; 3], p: [f32; 3]) {
+    let lx = lo[0u64]; let ly = lo[1u64]; let lz = lo[2u64]
+    let hx = hi[0u64]; let hy = hi[1u64]; let hz = hi[2u64]
+    if p[0u64] < lx { lx = p[0u64] }
+    if p[0u64] > hx { hx = p[0u64] }
+    if p[1u64] < ly { ly = p[1u64] }
+    if p[1u64] > hy { hy = p[1u64] }
+    if p[2u64] < lz { lz = p[2u64] }
+    if p[2u64] > hz { hz = p[2u64] }
+    lo = [lx, ly, lz]
+    hi = [hx, hy, hz]
+}
+
+priv fn mo_union_piece_bounds(
+    a_verts: [art.ModelVertex],
+    a_indices: [u32],
+    b_verts: [art.ModelVertex],
+    b_indices: [u32],
+) -> ([f32; 3], [f32; 3]) {
+    if a_indices.is_empty() || a_verts.is_empty() {
+        return mo_piece_bounds(b_verts, b_indices)
+    }
+    let (lo, hi) = mo_piece_bounds(a_verts, a_indices)
+    mo_extend_piece_bounds(mut lo, mut hi, b_verts, b_indices)
+    (lo, hi)
+}
+
+/// Topologically sorts `scene.nodes` so every parent strictly precedes its children (`parent < i`),
+/// satisfying `world.Rig.fault`. Returns `(old_to_new, new_to_old)`.
+priv fn mo_topo_sort_nodes(nodes: [SceneNode]) -> (Vec<u64>, Vec<u64>) {
+    let n = nodes.len()
+    let old_to_new = Vec.filled<u64>(n, 0u64)
+    let new_to_old = Vec.with_capacity<u64>(n)
+    let visited = Vec.filled<bool>(n, false)
+
+    // Iterative DFS/Kahn topological sort
+    let progress = true
+    while new_to_old.len() < n && progress {
+        progress = false
+        for i in 0u64..n {
+            if visited[i] { continue }
+            let ready = match nodes[i].parent {
+                .Some(p) => p.to_u64() >= n || visited[p.to_u64()]
+                .None => true
+            }
+            if ready {
+                visited[i] = true
+                old_to_new[i] = new_to_old.len()
+                new_to_old.push(i)
+                progress = true
+            }
+        }
+    }
+    // Fallback for any cyclic nodes (break cycle cleanly)
+    for i in 0u64..n {
+        if !visited[i] {
+            visited[i] = true
+            old_to_new[i] = new_to_old.len()
+            new_to_old.push(i)
+        }
+    }
+    (move old_to_new, move new_to_old)
+}
+
+/// Intermediate steps share the detail stream with the finest mesh. A
+/// report describes the visible surface, so count the fine ranges only.
+fn finest_triangles(mf: art.ModelFile) -> u64 {
+    let coarse = mf.stream.indices.len() / 3u64
+    let .Some(detail) = mf.model.detail else { return coarse }
+    let total = 0u64
+    for range in detail.ranges { total += range[1u64].to_u64() / 3u64 }
+    if total > coarse { total } else { coarse }
+}
+
+/// Builds the canonical `origin/main` JSON report for a cooked `art.ModelFile`.
+pub fn build_model_report_json(
+    mf: art.ModelFile,
+    input_triangles: u64,
+    _digest: str,
+    warnings: [str],
+) -> std.json.Value {
+    let fine_tris = finest_triangles(mf)
+    let coarse_tris: u64 = mf.stream.indices.len() / 3u64
+    let joints: u64 = 0u64
+    for i in 0u64..mf.model.rig.skins.len() { joints += mf.model.rig.skins[i].joints.len() }
+    let morph_targets: u64 = 0u64
+    for i in 0u64..mf.model.rig.morphs.len() { morph_targets += mf.model.rig.morphs[i].targets.len() }
+    let morph_deltas = mf.stream.deltas.len() + mf.detail.deltas.len()
+    let morph_bytes = morph_deltas * 12u64
+
+    // Compute overall rest bounds across pieces
+    let lo = [0.0f32; 3]
+    let hi = [0.0f32; 3]
+    if !mf.model.pieces.is_empty() {
+        lo = mf.model.pieces[0u64].min
+        hi = mf.model.pieces[0u64].max
+        for i in 1u64..mf.model.pieces.len() {
+            for c in 0u64..3u64 {
+                if mf.model.pieces[i].min[c] < lo[c] { lo[c] = mf.model.pieces[i].min[c] }
+                if mf.model.pieces[i].max[c] > hi[c] { hi[c] = mf.model.pieces[i].max[c] }
+            }
+        }
+    }
+    let sz = [hi[0u64] - lo[0u64], hi[1u64] - lo[1u64], hi[2u64] - lo[2u64]]
+
+    let clip_rows = Vec.with_capacity<std.json.Value>(mf.model.rig.clips.len())
+    for i in 0u64..mf.model.rig.clips.len() {
+        let cl = mf.model.rig.clips[i]
+        let co = std.json.object()
+        co.push("name", j_str(cl.name))
+        co.push("seconds", report_f32(cl.length))
+        co.push("channels", j_u64(cl.channels.len()))
+        clip_rows.push(co.finish())
+    }
+    let warn_rows = Vec.with_capacity<std.json.Value>(warnings.len())
+    for i in 0u64..warnings.len() { warn_rows.push(j_str(warnings[i])) }
+
+    // The digest and the mesh/rig identities belong to models.mesh.
+    // Rehashing the streams here would also put a stale digest into a
+    // report inherited by a later measured-LOD preparation.
+    let o = std.json.object()
+    o.push("textureLayers", j_u64(mf.maps.len()))
+    o.push("inputTriangles", j_u64(input_triangles))
+    o.push("triangles", j_u64(fine_tris))
+    o.push("coarseTriangles", j_u64(coarse_tris))
+    o.push("vertices", j_u64(if mf.detail.vertices.len() > mf.stream.vertices.len() { mf.detail.vertices.len() } else { mf.stream.vertices.len() }))
+    o.push("parts", j_u64(mf.model.pieces.len()))
+    o.push("nodes", j_u64(mf.model.rig.nodes.len()))
+    o.push("skins", j_u64(mf.model.rig.skins.len()))
+    o.push("joints", j_u64(joints))
+    if morph_targets > 0u64 {
+        o.push("morphTargets", j_u64(morph_targets))
+        o.push("morphDeltas", j_u64(morph_deltas))
+        o.push("morphBytes", j_u64(morph_bytes))
+    }
+    o.push("clips", j_list(move clip_rows))
+    o.push("min", mo_vec3_json(lo))
+    o.push("max", mo_vec3_json(hi))
+    o.push("size", mo_vec3_json(sz))
+    o.push("warnings", j_list(move warn_rows))
+    let (detail_v, virtual_v) = mo_maps_detail_report(mf.maps.view_of())
+    if detail_v is .Some(dv) { o.push("textureDetail", dv) }
+    if virtual_v is .Some(vv) { o.push("virtualTexture", vv) }
+    o.finish()
+}
+
+fn import_clip_report(
+    move incoming: std.json.Value, rig: world.Rig, motion: pe_codec.SortedMap<MotionClip>,
+    final_lo: pe_math.Vec3, final_hi: pe_math.Vec3,
+) -> std.json.Value {
+    let report = move incoming
+    // Update report bounds with final fitted coordinates & enrich `report.clips` with markers + rootSamples
+    report = imp_json_obj_set(report, "min", report_vector(final_lo.to_array()))
+    report = imp_json_obj_set(report, "max", report_vector(final_hi.to_array()))
+    report = imp_json_obj_set(report, "size", report_vector(final_hi.sub(final_lo).to_array()))
+
+    let enriched_clips = Vec.with_capacity<std.json.Value>(rig.clips.len())
+    for ci in 0u64..rig.clips.len() {
+        let cl = rig.clips[ci]
+        let co = std.json.object()
+        co.push("name", j_str(cl.name))
+        co.push("seconds", report_f32(cl.length))
+        co.push("channels", j_u64(cl.channels.len()))
+        let mk_vals = Vec.new<std.json.Value>()
+        let r_cnt: u64 = 0u64
+        if motion.get_view(cl.name) is .Some(mc) {
+            for mi in 0u64..mc.markers.len() {
+                let mko = std.json.object()
+                mko.push("name", j_str(mc.markers[mi].name))
+                mko.push("time", report_f32(mc.markers[mi].time))
+                mk_vals.push(mko.finish())
+            }
+            r_cnt = mc.root.len()
+        }
+        co.push("markers", j_list(move mk_vals))
+        co.push("rootSamples", j_u64(r_cnt))
+        enriched_clips.push(co.finish())
+    }
+    report = imp_json_obj_set(report, "clips", j_list(move enriched_clips))
+
+    move report
+}
+
+priv fn mo_clone_finish(f: art.Finish) -> art.Finish {
+    art.Finish {
+        color: f.color
+        roughness: f.roughness
+        metallic: f.metallic
+        shading: f.shading
+        glow: f.glow
+        texture: f.texture
+        emissive_map: f.emissive_map
+        relief_map: f.relief_map
+        height: f.height
+        layer_map: f.layer_map
+        layer_edge: f.layer_edge
+        stretched_map: f.stretched_map
+        compressed_map: f.compressed_map
+        emissive_average: f.emissive_average
+        cutoff: f.cutoff
+        blend: f.blend
+        repeat: f.repeat
+        average: f.average
+        wind: f.wind
+        wetness: f.wetness
+        load_early: f.load_early
+        material_ref: match f.material_ref { .Some(r) => .Some(r.clone()), .None => .None }
+        vertex_layers: f.vertex_layers
+    }
+}
+
+priv fn mo_build_anchored_morph_span(
+    v_start: u32,
+    anchors: [GroomAnchor],
+    targets: [MorphTargetData],
+    mut dst_deltas: Vec<art.MorphDelta>,
+) -> art.MorphSpan {
+    let first = dst_deltas.len().to_u32()
+    let v_count = anchors.len()
+    let scales = Vec.with_capacity<f32>(targets.len())
+    for ti in 0u64..targets.len() {
+        let mt = targets[ti]
+        let max_mag: f32 = 0.0f32
+        let interp_pos = Vec.with_capacity<pe_math.Vec3>(v_count)
+        let interp_nrm = Vec.with_capacity<pe_math.Vec3>(v_count)
+        for vi in 0u64..v_count {
+            let anc = anchors[vi]
+            let dp = pe_math.Vec3.zero()
+            let dn = pe_math.Vec3.zero()
+            for ci in 0u64..3u64 {
+                let idx = anc.corners[ci].to_u64()
+                if idx < mt.deltas.len() {
+                    let w = anc.weights[ci]
+                    let d = mt.deltas[idx]
+                    dp = dp.add(pe_math.Vec3.from_array(d.position).scale(w))
+                    dn = dn.add(pe_math.Vec3.from_array(d.normal).scale(w))
+                }
+            }
+            let ap = pe_math.f32_max(pe_math.f32_max(std.f32.abs(dp.x), std.f32.abs(dp.y)), std.f32.abs(dp.z))
+            if ap > max_mag { max_mag = ap }
+            interp_pos.push(dp)
+            interp_nrm.push(dn)
+        }
+        let scale = if max_mag < 1.0e-20f32 { 1.0f32 } else { max_mag }
+        scales.push(scale)
+        for vi in 0u64..v_count {
+            dst_deltas.push(art.MorphDelta.pack(interp_pos[vi], interp_nrm[vi], scale))
+        }
+    }
+    art.MorphSpan {
+        vertex: v_start
+        vertices: v_count.to_u32()
+        first
+        scales: move scales
+        blocks: []
+        ends: Vec.new<u32>()
+    }
+}
+
+priv fn mo_attach_report_extras(
+    move report: std.json.Value,
+    relief_reports: [(str, std.json.Value)],
+    groom_summary: Option<GroomSummary>,
+) -> std.json.Value {
+    if relief_reports.is_empty() && groom_summary is .None {
+        return report
+    }
+    match move report {
+        .Object { keys, values } => {
+            let ks = Vec<str> { items: keys }
+            let vs = Vec<std.json.Value> { items: values }
+            if !relief_reports.is_empty() {
+                let rm = std.json.object()
+                for i in 0u64..relief_reports.len() {
+                    rm.push(relief_reports[i].0.clone(), relief_reports[i].1.clone())
+                }
+                let ro = std.json.object()
+                ro.push("materials", rm.finish())
+                ks.push("relief")
+                vs.push(ro.finish())
+            }
+            if groom_summary is .Some(gs) {
+                ks.push("groom")
+                vs.push(gs.to_json())
+            }
+            std.json.Value.Object { keys: ks.items, values: vs.items }
+        }
+        other => other
+    }
+}

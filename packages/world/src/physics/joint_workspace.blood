@@ -1,0 +1,495 @@
+/// Solves loops of joints by gradients, and holds the workspace of all joint solvers.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Conjugate-Gradient Loop Solver (`joint_gradient.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct GradAxis {
+    pub pair: LocalPair
+    pub n: pe_math.DVec3
+    pub ra: pe_math.DVec3
+    pub rb: pe_math.DVec3
+}
+
+pub struct JointGradient {
+    pub axes: Vec<GradAxis>
+    pub bound_idx: Vec<u32>
+    pub bound_min: Vec<f64>
+    pub bound_max: Vec<f64>
+    pub soft: Vec<f64>
+    pub joint_at: Vec<u32>
+    pub joint_cnt: Vec<u32>
+    pub shared: Vec<f64>
+    pub impulses: Vec<f64>
+    pub rest: Vec<f64>
+    pub guess_imp: Vec<f64>
+    pub guess_taken: Vec<f64>
+    pub step_imp: Vec<f64>
+    pub step_taken: Vec<f64>
+    pub ready: bool
+    pub known: bool
+    pub speeds_v: Vec<pe_math.DVec3>
+    pub speeds_w: Vec<pe_math.DVec3>
+    pub step_v: Vec<pe_math.DVec3>
+    pub step_w: Vec<pe_math.DVec3>
+    pub last: f64
+}
+
+@deterministic
+pub fn JointGradient.new() -> JointGradient {
+    JointGradient {
+        axes: Vec.new<GradAxis>()
+        bound_idx: Vec.new<u32>(), bound_min: Vec.new<f64>(), bound_max: Vec.new<f64>()
+        soft: Vec.new<f64>()
+        joint_at: Vec.new<u32>(), joint_cnt: Vec.new<u32>(), shared: Vec.new<f64>()
+        impulses: Vec.new<f64>(), rest: Vec.new<f64>()
+        guess_imp: Vec.new<f64>(), guess_taken: Vec.new<f64>()
+        step_imp: Vec.new<f64>(), step_taken: Vec.new<f64>()
+        ready: false, known: false
+        speeds_v: Vec.new<pe_math.DVec3>(), speeds_w: Vec.new<pe_math.DVec3>()
+        step_v: Vec.new<pe_math.DVec3>(), step_w: Vec.new<pe_math.DVec3>()
+        last: 0.0
+    }
+}
+
+@deterministic
+pub fn JointGradient.restart(mut g: JointGradient) {
+    g.ready = false
+    g.known = false
+    g.last = 0.0
+}
+
+@deterministic
+pub fn JointGradient.interrupt(mut g: JointGradient) {
+    g.known = false
+    g.last = 0.0
+}
+
+@deterministic
+priv fn grad_dot4(a: [f64], b: [f64]) -> f64 {
+    let n = a.len()
+    let rem = n % 4u64
+    let sums: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let main_end = n - rem
+    for k in 0u64..rem {
+        sums[k] = a[main_end + k] * b[main_end + k]
+    }
+    let i: u64 = 0u64
+    while i < main_end {
+        sums[0u64] += a[i] * b[i]
+        sums[1u64] += a[i + 1u64] * b[i + 1u64]
+        sums[2u64] += a[i + 2u64] * b[i + 2u64]
+        sums[3u64] += a[i + 3u64] * b[i + 3u64]
+        i += 4u64
+    }
+    (sums[0u64] + sums[1u64]) + (sums[2u64] + sums[3u64])
+}
+
+@deterministic
+priv fn grad_share(joint_at: [u32], joint_cnt: [u32], shared: [f64], impulses: [f64], mut rows: [f64], sign: f64) {
+    let off: u64 = 0u64
+    for j in 0u64..joint_at.len() {
+        let at = joint_at[j].to_u64()
+        let cnt = joint_cnt[j].to_u64()
+        for r in 0u64..cnt {
+            let give: f64 = 0.0
+            for c in 0u64..cnt {
+                give += shared[off + c] * impulses[at + c]
+            }
+            rows[at + r] += sign * give
+            off += cnt
+        }
+    }
+}
+
+@deterministic
+pub fn JointGradient.before(mut g: JointGradient, rows: [JointRow], bodies: [SolverBody], inv_h: f64, bias: bool) {
+    if g.known { return }
+    let was_ready = g.ready
+    g.ready = true
+    g.known = true
+    let nb = bodies.len()
+    while g.speeds_v.len() < nb { g.speeds_v.push(pe_math.DVec3.zero()); g.speeds_w.push(pe_math.DVec3.zero()) }
+    while g.step_v.len() < nb { g.step_v.push(pe_math.DVec3.zero()); g.step_w.push(pe_math.DVec3.zero()) }
+    let sp_v = g.speeds_v.slice_mut(0u64, nb)
+    let sp_w = g.speeds_w.slice_mut(0u64, nb)
+    for i in 0u64..nb {
+        sp_v[i] = bodies[i].v
+        sp_w[i] = bodies[i].w
+    }
+    let nr = rows.len()
+    if !was_ready {
+        g.axes.clear(); g.bound_idx.clear(); g.bound_min.clear(); g.bound_max.clear()
+        g.soft.clear(); g.joint_at.clear(); g.joint_cnt.clear(); g.shared.clear()
+        let cur: u64 = 0u64
+        while cur < nr {
+            let ji = rows[cur].joint_index
+            let end = cur + 1u64
+            while end < nr && rows[end].joint_index == ji { end += 1u64 }
+            let cnt = end - cur
+            let pair = rows[cur].pair
+            let soft_m = own_joint_softness(pair, rows[cur..end], bodies)
+            if cnt > 1u64 {
+                g.joint_at.push(g.axes.len().to_u32())
+                g.joint_cnt.push(cnt.to_u32())
+            }
+            for r in 0u64..cnt {
+                let ru = cur + r
+                g.soft.push(soft_m[r][r])
+                if cnt > 1u64 {
+                    for c in 0u64..cnt {
+                        g.shared.push(if c == r { 0.0 } else { soft_m[r][c] })
+                    }
+                }
+                if !(rows[ru].kind is .Rigid) {
+                    g.bound_idx.push(g.axes.len().to_u32())
+                    g.bound_min.push(rows[ru].min_j)
+                    g.bound_max.push(rows[ru].max_j)
+                }
+                g.axes.push(GradAxis { pair, n: rows[ru].axis.n, ra: rows[ru].axis.ra, rb: rows[ru].axis.rb })
+            }
+            cur = end
+        }
+    }
+    while g.impulses.len() < nr { g.impulses.push(0.0); g.rest.push(0.0) }
+    while g.guess_imp.len() < nr { g.guess_imp.push(0.0); g.guess_taken.push(0.0) }
+    while g.step_imp.len() < nr { g.step_imp.push(0.0); g.step_taken.push(0.0) }
+    let axes_s = g.axes.view_of()
+    let soft_s = g.soft.view_of()
+    let imp_m = g.impulses.slice_mut(0u64, nr)
+    let rest_m = g.rest.slice_mut(0u64, nr)
+    for i in 0u64..nr {
+        let ax = axes_s[i]
+        let imp = rows[i].impulse
+        let tgt = if bias { rows[i].target(inv_h) - soft_s[i] * imp } else { 0.0 }
+        let ai = ax.pair.a.to_u64()
+        let bi = ax.pair.b.to_u64()
+        let spd = ax.n.dot(bodies[ai].v.sub(bodies[bi].v)) + ax.ra.dot(bodies[ai].w) - ax.rb.dot(bodies[bi].w)
+        rest_m[i] = tgt - spd
+        imp_m[i] = imp
+    }
+    if bias && !g.joint_at.is_empty() {
+        grad_share(g.joint_at.view_of(), g.joint_cnt.view_of(), g.shared.view_of(), g.impulses.view_of()[0u64..nr], mut g.rest.slice_mut(0u64, nr), -1.0)
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn grad_reach_slices(
+    b_idx: [u32],
+    b_min: [f64],
+    b_max: [f64],
+    g_imp: [f64],
+    s_imp: [f64],
+    imp: [f64],
+    mix_v: f64,
+) -> f64 {
+    let len: f64 = F64_INF
+    let nb = b_idx.len()
+    if mix_v > 0.0 {
+        for i in 0u64..nb {
+            let k = b_idx[i].to_u64()
+            let step = g_imp[k] + mix_v * s_imp[k]
+            let bound = if step < 0.0 { b_min[i] } else { b_max[i] }
+            let until = (bound - imp[k]) / step
+            if until < len { len = until }
+        }
+    } else {
+        for i in 0u64..nb {
+            let k = b_idx[i].to_u64()
+            let step = g_imp[k]
+            let bound = if step < 0.0 { b_min[i] } else { b_max[i] }
+            let until = (bound - imp[k]) / step
+            if until < len { len = until }
+        }
+    }
+    len
+}
+
+@deterministic
+pub fn JointGradient.after(mut g: JointGradient, mut rows: [JointRow], mut bodies: [SolverBody]) -> f64 {
+    let nr = rows.len()
+    let nb = bodies.len()
+    while g.guess_imp.len() < nr { g.guess_imp.push(0.0); g.guess_taken.push(0.0) }
+    while g.step_imp.len() < nr { g.step_imp.push(0.0); g.step_taken.push(0.0) }
+    {
+        let axes_s = g.axes.view_of()
+        let soft_s = g.soft.view_of()
+        let imp_s = g.impulses.view_of()
+        let sp_v = g.speeds_v.view_of()
+        let sp_w = g.speeds_w.view_of()
+        let gi_m = g.guess_imp.slice_mut(0u64, nr)
+        let gt_m = g.guess_taken.slice_mut(0u64, nr)
+        for i in 0u64..nr {
+            let di = rows[i].impulse - imp_s[i]
+            gi_m[i] = di
+            let ax = axes_s[i]
+            let ai = ax.pair.a.to_u64()
+            let bi = ax.pair.b.to_u64()
+            let dva = bodies[ai].v.sub(sp_v[ai])
+            let dwa = bodies[ai].w.sub(sp_w[ai])
+            let dvb = bodies[bi].v.sub(sp_v[bi])
+            let dwb = bodies[bi].w.sub(sp_w[bi])
+            let ch_spd = ax.n.dot(dva.sub(dvb)) + ax.ra.dot(dwa) - ax.rb.dot(dwb)
+            gt_m[i] = ch_spd + soft_s[i] * di
+        }
+    }
+    if !g.joint_at.is_empty() {
+        grad_share(g.joint_at.view_of(), g.joint_cnt.view_of(), g.shared.view_of(), g.guess_imp.view_of()[0u64..nr], mut g.guess_taken.slice_mut(0u64, nr), 1.0)
+    }
+    let rest_s = g.rest.view_of()[0u64..nr]
+    let gi_s = g.guess_imp.view_of()[0u64..nr]
+    let gt_s = g.guess_taken.view_of()[0u64..nr]
+    let st_s = g.step_taken.view_of()[0u64..nr]
+    let si_s = g.step_imp.view_of()[0u64..nr]
+    let imp_s = g.impulses.view_of()[0u64..nr]
+    let b_idx_s = g.bound_idx.view_of()
+    let b_min_s = g.bound_min.view_of()
+    let b_max_s = g.bound_max.view_of()
+    let slope = grad_dot4(rest_s, gi_s)
+    let stiff = grad_dot4(gt_s, gi_s)
+    let mix_v: f64 = 0.0
+    let best = slope / stiff
+    let length: f64 = 0.0
+    if g.last > 0.0 {
+        let mixed = grad_dot4(st_s, gi_s)
+        mix_v = -mixed / g.last
+        best = slope / (stiff + mix_v * mixed)
+        if mix_v > 0.0 && slope > 0.0 && best > 0.0 && std.f64.is_finite(best) {
+            length = pe_math.f64_min(best, grad_reach_slices(b_idx_s, b_min_s, b_max_s, gi_s, si_s, imp_s, mix_v))
+        }
+    }
+    if !(mix_v > 0.0 && slope > 0.0 && best > 0.0 && std.f64.is_finite(best) && length == best) {
+        mix_v = 0.0
+        best = slope / stiff
+        length = pe_math.f64_max(pe_math.f64_min(best, grad_reach_slices(b_idx_s, b_min_s, b_max_s, gi_s, si_s, imp_s, 0.0)), 0.0)
+    }
+    let is_useful = slope > 0.0 && best > 0.0 && std.f64.is_finite(best)
+    if is_useful {
+        let gi_s2 = g.guess_imp.view_of()
+        let gt_s2 = g.guess_taken.view_of()
+        let si_m = g.step_imp.slice_mut(0u64, nr)
+        let st_m = g.step_taken.slice_mut(0u64, nr)
+        let imp_m = g.impulses.slice_mut(0u64, nr)
+        let rest_m = g.rest.slice_mut(0u64, nr)
+        if mix_v > 0.0 {
+            for i in 0u64..nr {
+                let nsi = gi_s2[i] + mix_v * si_m[i]
+                let nst = gt_s2[i] + mix_v * st_m[i]
+                si_m[i] = nsi
+                st_m[i] = nst
+                imp_m[i] += length * nsi
+                rest_m[i] -= length * nst
+            }
+        } else {
+            for i in 0u64..nr {
+                let nsi = gi_s2[i]
+                let nst = gt_s2[i]
+                si_m[i] = nsi
+                st_m[i] = nst
+                imp_m[i] += length * nsi
+                rest_m[i] -= length * nst
+            }
+        }
+        let nb_idx = b_idx_s.len()
+        for i in 0u64..nb_idx {
+            let k = b_idx_s[i].to_u64()
+            imp_m[k] = pe_math.f64_clamp(imp_m[k], b_min_s[i], b_max_s[i])
+        }
+        for i in 0u64..nr {
+            rows[i].impulse = imp_m[i]
+        }
+    }
+    let change: f64 = 0.0
+    let sp_v_m = g.speeds_v.slice_mut(0u64, nb)
+    let sp_w_m = g.speeds_w.slice_mut(0u64, nb)
+    let st_v_m = g.step_v.slice_mut(0u64, nb)
+    let st_w_m = g.step_w.slice_mut(0u64, nb)
+    if is_useful {
+        if mix_v > 0.0 {
+            for i in 0u64..nb {
+                let gv = bodies[i].v.sub(sp_v_m[i])
+                let gw = bodies[i].w.sub(sp_w_m[i])
+                let ch = vel_change_size(gv, gw)
+                if ch > change { change = ch }
+                let nv = gv.add(st_v_m[i].scale(mix_v))
+                let nw = gw.add(st_w_m[i].scale(mix_v))
+                st_v_m[i] = nv
+                st_w_m[i] = nw
+                let sv = sp_v_m[i].add(nv.scale(length))
+                let sw = sp_w_m[i].add(nw.scale(length))
+                sp_v_m[i] = sv
+                sp_w_m[i] = sw
+                bodies[i].v = sv
+                bodies[i].w = sw
+            }
+        } else {
+            for i in 0u64..nb {
+                let gv = bodies[i].v.sub(sp_v_m[i])
+                let gw = bodies[i].w.sub(sp_w_m[i])
+                let ch = vel_change_size(gv, gw)
+                if ch > change { change = ch }
+                st_v_m[i] = gv
+                st_w_m[i] = gw
+                let sv = sp_v_m[i].add(gv.scale(length))
+                let sw = sp_w_m[i].add(gw.scale(length))
+                sp_v_m[i] = sv
+                sp_w_m[i] = sw
+                bodies[i].v = sv
+                bodies[i].w = sw
+            }
+        }
+        g.last = if length < best { 0.0 } else { slope / best }
+    } else {
+        for i in 0u64..nb {
+            let gv = bodies[i].v.sub(sp_v_m[i])
+            let gw = bodies[i].w.sub(sp_w_m[i])
+            let ch = vel_change_size(gv, gw)
+            if ch > change { change = ch }
+        }
+        g.interrupt()
+    }
+    change
+}
+
+// ---------------------------------------------------------------------------
+// JointWorkspace Orchestrator (`joint_solver.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct JointWorkspace {
+    pub rows: Vec<JointRow>
+    pub tree: JointTree
+    pub stubborn: bool
+    pub tangled_known: bool
+    pub tangled_val: bool
+    pub gradient: JointGradient
+    pub guided: bool
+}
+
+@deterministic
+pub fn JointWorkspace.new() -> JointWorkspace {
+    JointWorkspace {
+        rows: Vec.new<JointRow>()
+        tree: JointTree.new()
+        stubborn: false
+        tangled_known: false
+        tangled_val: false
+        gradient: JointGradient.new()
+        guided: false
+    }
+}
+
+@deterministic
+pub fn JointWorkspace.clear(mut ws: JointWorkspace) {
+    ws.rows.clear()
+    ws.stubborn = false
+    ws.tangled_known = false
+}
+
+@deterministic
+pub fn JointWorkspace.begin(mut ws: JointWorkspace, bodies: [SolverBody]) {
+    ws.rows.clear()
+    ws.tree.restart(bodies)
+    ws.gradient.restart()
+}
+
+@deterministic
+pub fn JointWorkspace.is_tangled(mut ws: JointWorkspace, bodies: [SolverBody]) -> bool {
+    if !ws.tangled_known {
+        let pairs = Vec.new<LocalPair>()
+        let cur: u64 = 0u64
+        let nr = ws.rows.len()
+        while cur < nr {
+            let ji = ws.rows[cur].joint_index
+            pairs.push(ws.rows[cur].pair)
+            cur += 1u64
+            while cur < nr && ws.rows[cur].joint_index == ji { cur += 1u64 }
+        }
+        ws.tangled_val = count_joint_loops(pairs.view_of(), bodies) * JOINTS_PER_LOOP > pairs.len()
+        ws.tangled_known = true
+    }
+    ws.tangled_val
+}
+
+@deterministic
+pub fn JointWorkspace.solve_trees(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, bias: bool, pass: u64, alone: bool) -> bool {
+    if pass + 1u64 >= PASSES_BEFORE_TREES { ws.stubborn = true }
+    if !ws.stubborn { return false }
+    if ws.is_tangled(bodies) { return false }
+    let nr = ws.rows.len()
+    ws.tree.solve(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, bias) && alone
+}
+
+@deterministic
+pub fn JointWorkspace.solve_there(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, joints_only: bool) {
+    ws.guided = joints_only && ws.is_tangled(bodies)
+    if ws.guided {
+        ws.gradient.before(ws.rows.view_of(), bodies, inv_h, true)
+    } else {
+        ws.gradient.interrupt()
+    }
+    let nr = ws.rows.len()
+    let _ = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, true, true, false)
+}
+
+@deterministic
+pub fn JointWorkspace.solve_back(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, pass: u64, passes: JointPasses, alone: bool) -> f64 {
+    let nr = ws.rows.len()
+    if ws.guided {
+        let _ = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, true, false, false)
+        return ws.gradient.after(mut ws.rows.slice_mut(0u64, nr), mut bodies)
+    }
+    let ch = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, true, false, true)
+    if !passes.is_settled(ch) && ws.solve_trees(mut bodies, inv_h, true, pass, alone) {
+        return 0.0
+    }
+    ch
+}
+
+@deterministic
+pub fn JointWorkspace.settle(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, first: u64, passes: JointPasses) -> bool {
+    let nr = ws.rows.len()
+    if passes.bias <= 1u64 { return false }
+    for pass in first..(passes.bias - 1u64) {
+        if ws.is_tangled(bodies) {
+            ws.solve_there(mut bodies, inv_h, true)
+            if passes.is_settled(ws.solve_back(mut bodies, inv_h, pass, passes, true)) { return true }
+        } else {
+            let c1 = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, true, true, true)
+            if passes.is_settled(c1) { return true }
+            let c2 = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, true, false, true)
+            if passes.is_settled(c2) { return true }
+            if ws.solve_trees(mut bodies, inv_h, true, pass, true) { return true }
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn JointWorkspace.relax(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, passes: JointPasses, alone: bool) {
+    ws.gradient.interrupt()
+    let guided = ws.is_tangled(bodies)
+    let nr = ws.rows.len()
+    for i in 0u64..nr {
+        let pair = ws.rows[i].pair
+        ws.rows[i].refresh_hinge(bodies[pair.a.to_u64()], bodies[pair.b.to_u64()])
+    }
+    for pass in 0u64..passes.relax {
+        let done = if guided {
+            ws.gradient.before(ws.rows.view_of(), bodies, inv_h, false)
+            let _ = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, false, false, false)
+            let _ = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, false, true, false)
+            passes.is_settled(ws.gradient.after(mut ws.rows.slice_mut(0u64, nr), mut bodies))
+        } else {
+            let c1 = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, false, false, true)
+            if passes.is_settled(c1) { true }
+            else {
+                let c2 = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, false, true, true)
+                passes.is_settled(c2) || ws.solve_trees(mut bodies, inv_h, false, pass, alone)
+            }
+        }
+        if done { break }
+    }
+}

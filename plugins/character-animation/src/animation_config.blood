@@ -1,0 +1,196 @@
+/// The settings of the animation plugin, with their checks and JSON.
+namespace pe_animation
+
+// ============================================================================
+// AnimationConfig (`game.pluginConfigs["character-animation"]`)
+// ============================================================================
+
+pub struct AnimationConfig {
+    pub enabled: bool
+    pub publish_poses: bool
+    pub write_presentation: bool
+    pub max_actors: u32
+    pub sample_rate_hz: u32
+    pub profiles: pe_codec.SortedMap<str>
+    pub pose_search_mode: PoseSearchMode
+    pub skinning_mode: SkinningMode
+    pub facs: FacsGlobalConfig
+    pub rig_logic: RigLogicGlobalConfig
+    pub ml_deformer: MlDeformerGlobalConfig
+}
+
+pub fn AnimationConfig.default() -> AnimationConfig {
+    AnimationConfig {
+        enabled: true
+        publish_poses: true
+        write_presentation: false
+        max_actors: 0u32
+        sample_rate_hz: HZ
+        profiles: pe_codec.SortedMap.new<str>()
+        pose_search_mode: .Auto
+        skinning_mode: .Lbs
+        facs: FacsGlobalConfig.default()
+        rig_logic: RigLogicGlobalConfig.default()
+        ml_deformer: MlDeformerGlobalConfig.default()
+    }
+}
+
+pub fn AnimationConfig.clone_cfg(c: AnimationConfig) -> AnimationConfig {
+    AnimationConfig {
+        enabled: c.enabled
+        publish_poses: c.publish_poses
+        write_presentation: c.write_presentation
+        max_actors: c.max_actors
+        sample_rate_hz: c.sample_rate_hz
+        profiles: c.profiles.clone()
+        pose_search_mode: c.pose_search_mode
+        skinning_mode: c.skinning_mode
+        facs: c.facs
+        rig_logic: c.rig_logic
+        ml_deformer: c.ml_deformer
+    }
+}
+
+@deterministic
+pub fn AnimationConfig.validate(c: AnimationConfig) fails { AnimError } {
+    if c.sample_rate_hz < 10u32 || c.sample_rate_hz > 240u32 {
+        fail anim_err("character-animation.sampleRateHz must be within [10, 240]")
+    }
+    if c.max_actors > SAFE_MAX_U32 {
+        fail anim_err("character-animation.maxActors must be within [0, ${SAFE_MAX_U32}]")
+    }
+    for i in 0u64..c.profiles.len() {
+        if c.profiles.key_at(i) is .Some(k) {
+            if !pe_plugin.valid_id(k) {
+                fail anim_err("character-animation.profiles.${k}: invalid profile ID")
+            }
+        }
+    }
+    c.facs.validate()?
+    c.rig_logic.validate()?
+    c.ml_deformer.validate()?
+}
+
+pub fn AnimationConfig.from_json_value(v: std.json.Value) -> AnimationConfig fails { AnimError } {
+    match v {
+        .Null => return AnimationConfig.default()
+        .Bool { value } => {
+            let cfg = AnimationConfig.default()
+            cfg.enabled = value
+            return cfg
+        }
+        .Object { keys, values } => {
+            let cfg = AnimationConfig.default()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                if k == "enabled" { cfg.enabled = json_parse_bool(val, "enabled")? }
+                else if k == "publishPoses" { cfg.publish_poses = json_parse_bool(val, "publishPoses")? }
+                else if k == "writePresentation" { cfg.write_presentation = json_parse_bool(val, "writePresentation")? }
+                else if k == "maxActors" { cfg.max_actors = json_parse_u32(val, "maxActors")? }
+                else if k == "sampleRateHz" { cfg.sample_rate_hz = json_parse_u32(val, "sampleRateHz")? }
+                else if k == "poseSearchMode" {
+                    cfg.pose_search_mode = PoseSearchMode.from_str(json_parse_str(val, "poseSearchMode")?)?
+                }
+                else if k == "skinningMode" {
+                    cfg.skinning_mode = SkinningMode.from_str(json_parse_str(val, "skinningMode")?)?
+                }
+                else if k == "facs" {
+                    cfg.facs = FacsGlobalConfig.from_json_value(val)?
+                }
+                else if k == "rigLogic" {
+                    cfg.rig_logic = RigLogicGlobalConfig.from_json_value(val)?
+                }
+                else if k == "mlDeformer" {
+                    cfg.ml_deformer = MlDeformerGlobalConfig.from_json_value(val)?
+                }
+                else if k == "profiles" {
+                    let .Object { keys: pk, values: pv } = val else {
+                        fail anim_err("character-animation.profiles must be an object")
+                    }
+                    for j in 0u64..pk.len() {
+                        let raw = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(pv[j])) catch {
+                            std.json.Bad { .. } => "null"
+                        }
+                        let _ = cfg.profiles.insert(pk[j].clone(), raw)
+                    }
+                } else {
+                    fail anim_err("invalid character-animation plugin config: unknown field '${k}'")
+                }
+            }
+            cfg.validate()?
+            cfg
+        }
+        _ => fail anim_err("invalid character-animation plugin config: expected object, bool, or null")
+    }
+}
+
+pub fn AnimationConfig.from_json_str(s: str) -> AnimationConfig fails { AnimError } {
+    if s.trim().is_empty() { return AnimationConfig.default() }
+    let parsed = std.json.Value.parse(s) catch {
+        std.json.Bad { .. } => fail anim_err("invalid JSON for character-animation config")
+    }
+    AnimationConfig.from_json_value(parsed)?
+}
+
+/// Canonical JSON matching Rust `serde_json::to_vec` field order for `PEAN` v1 snapshots.
+/// Optional UE6 fields (`poseSearchMode`, `skinningMode`, `facs`, `rigLogic`, `mlDeformer`) are omitted
+/// when at legacy defaults so existing Rust `PEAN` v1 snapshots and digests match byte-for-byte!
+pub fn AnimationConfig.to_json_str(c: AnimationConfig) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"enabled\":")
+    b.push_str(if c.enabled { "true" } else { "false" })
+    b.push_str(",\"publishPoses\":")
+    b.push_str(if c.publish_poses { "true" } else { "false" })
+    b.push_str(",\"writePresentation\":")
+    b.push_str(if c.write_presentation { "true" } else { "false" })
+    b.push_str(",\"maxActors\":")
+    b.push_u64(c.max_actors.to_u64())
+    b.push_str(",\"sampleRateHz\":")
+    b.push_u64(c.sample_rate_hz.to_u64())
+    if !c.profiles.is_empty() {
+        b.push_str(",\"profiles\":{")
+        for i in 0u64..c.profiles.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            if c.profiles.key_at(i) is .Some(k) && c.profiles.val_at_view(i) is .Some(v) {
+                b.push_str(json_esc(k))
+                b.push_byte(58u8)
+                b.push_str(v)
+            }
+        }
+        b.push_byte(125u8)
+    }
+    if !(c.pose_search_mode is .Auto) {
+        b.push_str(",\"poseSearchMode\":")
+        b.push_str(json_esc(c.pose_search_mode.as_str()))
+    }
+    if !(c.skinning_mode is .Lbs) {
+        b.push_str(",\"skinningMode\":")
+        b.push_str(json_esc(c.skinning_mode.as_str()))
+    }
+    if !c.facs.is_default() {
+        if c.facs.enabled && c.facs.blink_merge && c.facs.lip_sync_merge && c.facs.smoothing == 1.0f32 {
+            b.push_str(",\"facs\":true")
+        } else {
+            b.push_str(",\"facs\":{\"enabled\":")
+            b.push_str(if c.facs.enabled { "true" } else { "false" })
+            b.push_str(",\"smoothing\":")
+            b.push_str(json_fmt_f32(c.facs.smoothing))
+            b.push_str(",\"blinkMerge\":")
+            b.push_str(if c.facs.blink_merge { "true" } else { "false" })
+            b.push_str(",\"lipSyncMerge\":")
+            b.push_str(if c.facs.lip_sync_merge { "true" } else { "false" })
+            b.push_byte(125u8)
+        }
+    }
+    if !c.rig_logic.is_default() {
+        b.push_str(",\"rigLogic\":")
+        b.push_str(c.rig_logic.to_json_str())
+    }
+    if !c.ml_deformer.is_default() {
+        b.push_str(",\"mlDeformer\":")
+        b.push_str(c.ml_deformer.to_json_str())
+    }
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}

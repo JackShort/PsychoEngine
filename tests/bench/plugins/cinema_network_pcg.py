@@ -1840,15 +1840,15 @@ CURATED_ROOT_CAUSES: Dict[str, str] = {
         "Venom Mesh.digest hashes packed binary LE buffers (plugins/pcg/src/mesh.blood:363-385) vs Rust JSON "
         "world::fingerprint(mesh) (plugins/pcg/src/recipes.rs:48). "
         "PERF: Venom scatter is ~3-4x slower due to O(C^2) SortedMap swap-shift + string cell_key remove/insert per "
-        "point (plugins/pcg/src/scatter.blood:342,621,667-672 & packages/pe-codec/src/sorted_map.blood:117-153)."
+        "point (plugins/pcg/src/scatter_place.blood & packages/pe-codec/src/sorted_map.blood:117-153)."
     ),
     "pcg_graph_interior_poly_cli": (
-        "PARITY: (1) Venom geometry.pcg spawned entities omit `prefab` field (plugins/pcg/src/author_ops.blood:2496). "
+        "PARITY: (1) Venom geometry.pcg spawned entities omit `prefab` field (plugins/pcg/src/author_graph.blood). "
         "(2) Venom geometry.polygon round-join offset diverges by ~0.094 m^2 due to min-2 arc discretization + "
         "Minkowski stroke union (plugins/pcg/src/poly_bool.blood:856,873-934) vs Rust i_overlay::LineJoin::Round(0.15) "
         "(plugins/pcg/src/gen/polygon.rs:250). "
-        "PERF: O(C^2) SortedMap in pcg_graph.blood:596-600 + O(M^2) bindings in author_ops.blood:2429-2543 + O(S^2) "
-        "poly_bool.blood:194-207,564-611."
+        "PERF: O(C^2) SortedMap in pcg_graph.blood:596-600 + O(M^2) bindings in author_graph.blood + O(S^2) "
+        "poly_segments.blood and poly_bool.blood."
     ),
 }
 

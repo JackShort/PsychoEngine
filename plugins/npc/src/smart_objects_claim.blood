@@ -1,0 +1,652 @@
+/// Finding, claiming and releasing slots, and `SmartObjectWorld`.
+namespace pe_npc
+
+// ============================================================================
+// Core Spatial Lookup & Atomic Claim / Preempt / Release / Expire Operations
+// ============================================================================
+
+@deterministic
+priv fn build_world_approach(obj: SmartObjectDef, sl: SmartSlotDef) -> ApproachPose {
+    let op = vector_d3(obj.position)
+    let or = dquat_from_f32_norm(obj.rotation)
+    let pos = position_f3(op.add(or.mul_vec3(vector_d3(sl.approach.position))))
+    let lf = match dvec3_try_normalize(vector_d3(sl.approach.facing)) {
+        .Some(n) => n, .None => pe_math.DVec3.new(0.0, 0.0, -1.0)
+    }
+    let facing = position_f3(match dvec3_try_normalize(or.mul_vec3(lf)) {
+        .Some(n) => n, .None => pe_math.DVec3.new(0.0, 0.0, -1.0)
+    })
+    ApproachPose { position: pos, facing, tolerance: sl.approach.tolerance }
+}
+
+@deterministic
+priv fn slot_matches_tags(obj_tags: [str], slot_tags: [str], want_tags: [str]) -> bool {
+    for i in 0u64..want_tags.len() {
+        let wt = want_tags[i]
+        if !vec_contains_str(slot_tags, wt) && !vec_contains_str(obj_tags, wt) {
+            return false
+        }
+    }
+    true
+}
+
+/// Spatial grid lookup returning up to `limit` best matching slots sorted deterministically by:
+/// `score desc -> preempt_tier desc -> distance asc -> object_id asc -> slot_id asc`.
+@deterministic
+pub fn smart_find_slots(
+    catalog: SmartObjectCatalog,
+    state: SmartObjectState,
+    query: SmartSlotQuery,
+    tick: u32,
+    limit: u64,
+) -> Vec<SmartSlotMatch> {
+    let out = Vec.new<SmartSlotMatch>()
+    if catalog.grid.entries.is_empty() || limit == 0u64 { return out }
+
+    let cs = catalog.grid.cell_size
+    let ox = query.origin[0u64]; let oy = query.origin[1u64]; let oz = query.origin[2u64]
+    let max_d = query.max_distance.to_f64()
+    let max_d2 = max_d * max_d
+    let cx0 = smart_cell_coord(ox - query.max_distance, cs)
+    let cx1 = smart_cell_coord(ox + query.max_distance, cs)
+    let cz0 = smart_cell_coord(oz - query.max_distance, cs)
+    let cz1 = smart_cell_coord(oz + query.max_distance, cs)
+    if cx0 < catalog.grid.min_cx { cx0 = catalog.grid.min_cx }
+    if cx1 > catalog.grid.max_cx { cx1 = catalog.grid.max_cx }
+    if cz0 < catalog.grid.min_cz { cz0 = catalog.grid.min_cz }
+    if cz1 > catalog.grid.max_cz { cz1 = catalog.grid.max_cz }
+    if cx0 > cx1 || cz0 > cz1 { return out }
+
+    let entries = catalog.grid.entries.view_of()
+    let n_entries = entries.len()
+
+    // Collect compact candidate refs `(score, dist, obj_idx, slot_idx, avail, req_preempt, evict_idx)` before materializing payloads!
+    let cand_obj = Vec.new<u32>()
+    let cand_slot = Vec.new<u32>()
+    let cand_score = Vec.new<f64>()
+    let cand_dist = Vec.new<f64>()
+    let cand_avail = Vec.new<u32>()
+    let cand_preempt = Vec.new<bool>()
+    let cand_evict = Vec.new<Option<str>>()
+
+    let cx = cx0
+    while cx <= cx1 {
+        // Binary search start of `(cx, cz0)` once per column!
+        let pos = grid_lower_bound(entries, cx, cz0)
+        while pos < n_entries {
+            let e = entries[pos]
+            if e.cx != cx || e.cz > cz1 { break }
+            pos += 1u64
+
+            let oi = e.obj_idx.to_u64()
+            let si = e.slot_idx.to_u64()
+            let flat = catalog.slot_offsets[oi].to_u64() + si
+            let wp = catalog.slot_world_pos[flat]
+            let dx = wp[0u64].to_f64() - ox.to_f64()
+            let dy = wp[1u64].to_f64() - oy.to_f64()
+            let dz = wp[2u64].to_f64() - oz.to_f64()
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 > max_d2 { continue }
+
+            let obj = catalog.objects[oi]
+            if !obj.enabled { continue }
+            let sl = obj.slots[si]
+            if !sl.enabled { continue }
+            if query.priority < sl.min_priority { continue }
+            if query.role is .Some(want_role) {
+                if sl.role != want_role { continue }
+            }
+            if !team_allowed(sl.allowed_teams.view_of(), query.team) { continue }
+            if !slot_matches_tags(obj.tags.view_of(), sl.tags.view_of(), query.tags.view_of()) { continue }
+
+            // Check cooldown & capacity/preemption (zero per-slot string allocation!)
+            let skey = catalog.slot_keys[flat]
+            let already_mine = false
+            let active_count: u32 = 0u32
+            let weakest_evict: Option<SmartLease> = .None
+            if !state.leases.is_empty() {
+                if state.leases.get_view(skey) is .Some(holders) {
+                    for hi in 0u64..holders.len() {
+                        let h = holders[hi]
+                        if h.expires_at <= tick { continue }
+                        active_count += 1u32
+                        if h.agent_id == query.agent_id {
+                            already_mine = true
+                        } else if sl.allow_preempt && query.allow_preempt && lease_can_preempt(h, query.priority, query.preempt_tier) {
+                            weakest_evict = match weakest_evict {
+                                .None => .Some(h.clone_lease())
+                                .Some(prev) => if lease_weaker(h, prev) { .Some(h.clone_lease()) } else { .Some(prev) }
+                            }
+                        }
+                    }
+                }
+            }
+            if !already_mine && !state.cooldown_until.is_empty() {
+                if state.cooldown_until.get_view(skey) is .Some(cd_until) {
+                    if cd_until > tick { continue }
+                }
+            }
+            let avail = if sl.capacity > active_count { sl.capacity - active_count } else { 0u32 }
+            let requires_preempt = false
+            let evict_id: Option<str> = .None
+            if avail == 0u32 && !already_mine {
+                if weakest_evict is .Some(ev) {
+                    requires_preempt = true
+                    evict_id = .Some(ev.agent_id)
+                } else {
+                    continue
+                }
+            }
+
+            let dist = std.f64.sqrt(d2)
+            let dist_score = pe_math.f64_clamp(1.0 - dist / pe_math.f64_max(max_d, 0.001), 0.0, 1.0)
+            let tier_bonus = sl.preempt_tier.to_f64() * 0.05
+            let mine_bonus = if already_mine { 0.25 } else { 0.0 }
+            let preempt_penalty = if requires_preempt { -0.20 } else { 0.0 }
+            let score = zero_f32((dist_score + tier_bonus + mine_bonus + preempt_penalty).to_f32()).to_f64()
+
+            cand_obj.push(e.obj_idx)
+            cand_slot.push(e.slot_idx)
+            cand_score.push(score)
+            cand_dist.push(dist)
+            cand_avail.push(avail)
+            cand_preempt.push(requires_preempt)
+            cand_evict.push(move evict_id)
+        }
+        cx += 1i32
+    }
+
+    let nc = cand_obj.len()
+    if nc == 0u64 { return out }
+    let order = Vec.with_capacity<u64>(nc)
+    for i in 0u64..nc { order.push(i) }
+
+    // Partial selection / full sort for deterministic ordering
+    let take_n = if limit < nc { limit } else { nc }
+    for k in 0u64..take_n {
+        let best_pos = k
+        for m in (k + 1u64)..nc {
+            let ia = order[best_pos]
+            let ib = order[m]
+            let sc = total_cmp_f64(cand_score[ib], cand_score[ia])
+            let better = match sc {
+                .Greater => true
+                .Less => false
+                .Equal => {
+                    let ta = catalog.objects[cand_obj[ia].to_u64()].slots[cand_slot[ia].to_u64()].preempt_tier
+                    let tb = catalog.objects[cand_obj[ib].to_u64()].slots[cand_slot[ib].to_u64()].preempt_tier
+                    if tb != ta { tb > ta }
+                    else {
+                        let dc = total_cmp_f64(cand_dist[ib], cand_dist[ia])
+                        match dc {
+                            .Less => true
+                            .Greater => false
+                            .Equal => {
+                                let oa = catalog.objects[cand_obj[ia].to_u64()].id
+                                let ob = catalog.objects[cand_obj[ib].to_u64()].id
+                                let oc = pe_codec.cmp_str_bytes(ob, oa)
+                                match oc {
+                                    .Less => true
+                                    .Greater => false
+                                    .Equal => {
+                                        let sa = catalog.objects[cand_obj[ia].to_u64()].slots[cand_slot[ia].to_u64()].id
+                                        let sb = catalog.objects[cand_obj[ib].to_u64()].slots[cand_slot[ib].to_u64()].id
+                                        pe_codec.cmp_str_bytes(sb, sa) is .Less
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if better { best_pos = m }
+        }
+        if best_pos != k { order.swap(k, best_pos) }
+    }
+
+    for k in 0u64..take_n {
+        let idx = order[k]
+        let oi = cand_obj[idx].to_u64()
+        let si = cand_slot[idx].to_u64()
+        let obj = catalog.objects[oi]
+        let sl = obj.slots[si]
+        let flat = catalog.slot_offsets[oi].to_u64() + si
+        let merged_tags = clone_str_vec(sl.tags.view_of())
+        for ti in 0u64..obj.tags.len() {
+            if !vec_contains_str(merged_tags.view_of(), obj.tags[ti]) { merged_tags.push(obj.tags[ti].clone()) }
+        }
+        pe_codec.sort_strings(mut merged_tags)
+        out.push(SmartSlotMatch {
+            object_id: obj.id.clone()
+            slot_id: sl.id.clone()
+            role: sl.role.clone()
+            tags: move merged_tags
+            world_position: catalog.slot_world_pos[flat]
+            world_facing: catalog.slot_world_facing[flat]
+            approach: build_world_approach(obj, sl)
+            anim: sl.anim.to_world(obj.position, obj.rotation)
+            entry_trajectory: sl.entry_trajectory.to_world(obj.position, obj.rotation)
+            exit_trajectory: sl.exit_trajectory.to_world(obj.position, obj.rotation)
+            distance: zero_f32(cand_dist[idx].to_f32())
+            score: zero_f32(cand_score[idx].to_f32())
+            available: cand_avail[idx]
+            capacity: sl.capacity
+            preempt_tier: sl.preempt_tier
+            requires_preempt: cand_preempt[idx]
+            evict_candidate: match cand_evict[idx] { .Some(s) => .Some(s.clone()), .None => .None }
+        })
+    }
+    out
+}
+
+@deterministic
+pub fn smart_find_best_slot(
+    catalog: SmartObjectCatalog,
+    state: SmartObjectState,
+    query: SmartSlotQuery,
+    tick: u32,
+) -> Option<SmartSlotMatch> {
+    let matches = smart_find_slots(catalog, state, query, tick, 1u64)
+    if matches.is_empty() { return .None }
+    for m in move matches { return .Some(move m) }
+    .None
+}
+
+/// Atomic deterministic slot claim (non-preempting). Renews cleanly if agent already holds slot.
+@deterministic
+pub fn smart_claim_slot(
+    catalog: SmartObjectCatalog,
+    mut state: SmartObjectState,
+    agent_id: str,
+    object_id: str,
+    slot_id: str,
+    priority: i32,
+    preempt_tier: u8,
+    team: Option<str>,
+    tick: u32,
+    lease_ticks_opt: Option<u32>,
+) -> SmartClaimResult {
+    smart_claim_inner(catalog, mut state, agent_id, object_id, slot_id, priority, preempt_tier, team, tick, lease_ticks_opt, false)
+}
+
+/// Atomic deterministic slot preemption (evicts weakest strictly-lower holder if full; mutates nothing on failure).
+@deterministic
+pub fn smart_preempt_slot(
+    catalog: SmartObjectCatalog,
+    mut state: SmartObjectState,
+    agent_id: str,
+    object_id: str,
+    slot_id: str,
+    priority: i32,
+    preempt_tier: u8,
+    team: Option<str>,
+    tick: u32,
+    lease_ticks_opt: Option<u32>,
+) -> SmartClaimResult {
+    smart_claim_inner(catalog, mut state, agent_id, object_id, slot_id, priority, preempt_tier, team, tick, lease_ticks_opt, true)
+}
+
+@deterministic
+priv fn smart_claim_inner(
+    catalog: SmartObjectCatalog,
+    mut state: SmartObjectState,
+    agent_id: str,
+    object_id: str,
+    slot_id: str,
+    priority: i32,
+    preempt_tier: u8,
+    team: Option<str>,
+    tick: u32,
+    lease_ticks_opt: Option<u32>,
+    allow_preempt: bool,
+) -> SmartClaimResult {
+    let .Some((oi, si)) = catalog.find_slot_indices(object_id, slot_id) else {
+        return SmartClaimResult.denied("unknown_slot")
+    }
+    let obj = catalog.objects[oi.to_u64()]
+    if !obj.enabled { return SmartClaimResult.denied("object_disabled") }
+    let sl = obj.slots[si.to_u64()]
+    if !sl.enabled { return SmartClaimResult.denied("slot_disabled") }
+    if priority < sl.min_priority { return SmartClaimResult.denied("priority_too_low") }
+    if !team_allowed(sl.allowed_teams.view_of(), team) { return SmartClaimResult.denied("team_forbidden") }
+
+    let lease_dur = match lease_ticks_opt {
+        .Some(d) => if d < 1u32 { 1u32 } else if d > MAX_TICKS { MAX_TICKS } else { d }
+        .None => if sl.default_lease_ticks > 0u32 { sl.default_lease_ticks } else { DEFAULT_SMART_LEASE_TICKS }
+    }
+    let expires_at = tick + lease_dur
+    let skey = smart_slot_key(object_id, slot_id)
+
+    // Build active holder list (auto-pruning expired entries on this slot)
+    let holders = Vec.new<SmartLease>()
+    let mine_idx: Option<u64> = .None
+    if state.leases.get_view(skey) is .Some(existing) {
+        for i in 0u64..existing.len() {
+            let h = existing[i]
+            if h.expires_at <= tick { continue }
+            if h.agent_id == agent_id { mine_idx = .Some(holders.len()) }
+            holders.push(h.clone_lease())
+        }
+    }
+
+    // Renewal fast path (bypasses cooldown!)
+    if mine_idx is .Some(mi) {
+        let updated = SmartLease {
+            agent_id: agent_id.clone()
+            team: match team { .Some(t) => .Some(t.clone()), .None => .None }
+            object_id: object_id.clone(), slot_id: slot_id.clone(),
+            priority, preempt_tier, claimed_at: holders[mi].claimed_at, expires_at,
+        }
+        holders[mi] = updated.clone_lease()
+        sort_leases_canonical(mut holders)
+        let _ = state.leases.insert(skey, move holders)
+        state.serial += 1u32
+        return SmartClaimResult {
+            granted: true, renewed: true, preempted: false, evicted: .None, reason: "renewed",
+            lease: .Some(move updated),
+            anim: .Some(sl.anim.to_world(obj.position, obj.rotation)),
+            entry_trajectory: .Some(sl.entry_trajectory.to_world(obj.position, obj.rotation)),
+            approach: .Some(build_world_approach(obj, sl)),
+        }
+    }
+
+    // Cooldown check
+    if state.cooldown_until.get_view(skey) is .Some(cd_until) {
+        if cd_until > tick { return SmartClaimResult.denied("cooldown") }
+    }
+
+    let preempted = false
+    let evicted: Option<str> = .None
+    if holders.len().to_u32() >= sl.capacity {
+        if !allow_preempt || !sl.allow_preempt {
+            return SmartClaimResult.denied("occupied")
+        }
+        // Find weakest preemptable holder
+        let victim_idx: Option<u64> = .None
+        for i in 0u64..holders.len() {
+            if !lease_can_preempt(holders[i], priority, preempt_tier) { continue }
+            victim_idx = match victim_idx {
+                .None => .Some(i)
+                .Some(prev) => if lease_weaker(holders[i], holders[prev]) { .Some(i) } else { .Some(prev) }
+            }
+        }
+        let .Some(vi) = victim_idx else {
+            return SmartClaimResult.denied("preempt_denied")
+        }
+        evicted = .Some(holders[vi].agent_id.clone())
+        let last = holders.len() - 1u64
+        if vi != last { holders.swap(vi, last) }
+        let _ = try holders.pop()
+        preempted = true
+    }
+
+    let lease = SmartLease {
+        agent_id: agent_id.clone()
+        team: match team { .Some(t) => .Some(t.clone()), .None => .None }
+        object_id: object_id.clone(), slot_id: slot_id.clone(),
+        priority, preempt_tier, claimed_at: tick, expires_at,
+    }
+    holders.push(lease.clone_lease())
+    sort_leases_canonical(mut holders)
+    let _ = state.leases.insert(skey, move holders)
+    state.serial += 1u32
+    SmartClaimResult {
+        granted: true, renewed: false, preempted, evicted: move evicted,
+        reason: if preempted { "preempted" } else { "claimed" },
+        lease: .Some(move lease),
+        anim: .Some(sl.anim.to_world(obj.position, obj.rotation)),
+        entry_trajectory: .Some(sl.entry_trajectory.to_world(obj.position, obj.rotation)),
+        approach: .Some(build_world_approach(obj, sl)),
+    }
+}
+
+/// Atomic deterministic release of one or all leases held by `agent_id`.
+/// Applies slot cooldowns and returns world-space exit Hermite trajectories!
+@deterministic
+pub fn smart_release_slot(
+    catalog: SmartObjectCatalog,
+    mut state: SmartObjectState,
+    agent_id: str,
+    object_id_opt: Option<str>,
+    slot_id_opt: Option<str>,
+    tick: u32,
+) -> SmartReleaseResult {
+    let released: u32 = 0u32
+    let exits = Vec.new<HermiteTrajectory>()
+    let rel_keys = Vec.new<str>()
+
+    let (lkeys, lvals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut state.leases, pe_codec.SortedMap.new<Vec<SmartLease>>()))
+    let keep_k = Vec.with_capacity<str>(lkeys.len())
+    let keep_v = Vec.with_capacity<Vec<SmartLease>>(lvals.len())
+    let ki: u64 = 0u64
+    for holders in move lvals {
+        let skey = lkeys[ki]
+        ki += 1u64
+        let kept = Vec.with_capacity<SmartLease>(holders.len())
+        let released_here = false
+        let rel_obj: str = ""
+        let rel_slot: str = ""
+        for h in move holders {
+            let match_obj = match object_id_opt { .Some(oid) => h.object_id == oid, .None => true }
+            let match_slot = match slot_id_opt { .Some(sid) => h.slot_id == sid, .None => true }
+            if h.agent_id == agent_id && match_obj && match_slot {
+                released_here = true
+                rel_obj = h.object_id.clone()
+                rel_slot = h.slot_id.clone()
+                released += 1u32
+            } else {
+                kept.push(move h)
+            }
+        }
+        if released_here {
+            rel_keys.push(skey.clone())
+            if catalog.find_slot_indices(rel_obj, rel_slot) is .Some((oi, si)) {
+                let obj = catalog.objects[oi.to_u64()]
+                let sl = obj.slots[si.to_u64()]
+                exits.push(sl.exit_trajectory.to_world(obj.position, obj.rotation))
+                if sl.cooldown_ticks > 0u32 {
+                    let _ = state.cooldown_until.insert(skey.clone(), tick + sl.cooldown_ticks)
+                }
+            }
+        }
+        if !kept.is_empty() {
+            keep_k.push(skey.clone())
+            keep_v.push(move kept)
+        }
+    }
+    state.leases = pe_codec.SortedMap.from_sorted<Vec<SmartLease>>(move keep_k, move keep_v)
+    if released > 0u32 { state.serial += 1u32 }
+    SmartReleaseResult { released, exit_trajectories: move exits, released_keys: move rel_keys }
+}
+
+/// Read-only CoW guard checking whether any lease or cooldown expires at `tick`.
+/// Prevents calling `state.smart_state.edit()` on ticks where nothing changes (`docs/shared-state.md`).
+@deterministic
+pub fn smart_has_expiring(s: SmartObjectState, tick: u32) -> bool {
+    for i in 0u64..s.leases.len() {
+        if s.leases.val_at_view(i) is .Some(holders) {
+            for j in 0u64..holders.len() {
+                if holders[j].expires_at <= tick { return true }
+            }
+        }
+    }
+    for i in 0u64..s.cooldown_until.len() {
+        if s.cooldown_until.val_at_view(i) is .Some(until) {
+            if until <= tick { return true }
+        }
+    }
+    false
+}
+
+/// Deterministic sweep expiring all leases with `expires_at <= tick` and pruning elapsed cooldowns.
+@deterministic
+pub fn smart_expire_leases(
+    catalog: SmartObjectCatalog,
+    mut state: SmartObjectState,
+    tick: u32,
+) -> Vec<SmartExpiredLease> {
+    let expired = Vec.new<SmartExpiredLease>()
+    if !state.leases.is_empty() {
+        let (lkeys, lvals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut state.leases, pe_codec.SortedMap.new<Vec<SmartLease>>()))
+        let keep_k = Vec.with_capacity<str>(lkeys.len())
+        let keep_v = Vec.with_capacity<Vec<SmartLease>>(lvals.len())
+        let ki: u64 = 0u64
+        for holders in move lvals {
+            let skey = lkeys[ki]
+            ki += 1u64
+            let kept = Vec.with_capacity<SmartLease>(holders.len())
+            let any_exp = false
+            let exp_obj: str = ""
+            let exp_slot: str = ""
+            for h in move holders {
+                if h.expires_at <= tick {
+                    any_exp = true
+                    exp_obj = h.object_id.clone()
+                    exp_slot = h.slot_id.clone()
+                    expired.push(SmartExpiredLease {
+                        agent_id: h.agent_id, object_id: h.object_id, slot_id: h.slot_id, expired_at: tick,
+                    })
+                } else {
+                    kept.push(move h)
+                }
+            }
+            if any_exp {
+                if catalog.find_slot_indices(exp_obj, exp_slot) is .Some((oi, si)) {
+                    let cd = catalog.objects[oi.to_u64()].slots[si.to_u64()].cooldown_ticks
+                    if cd > 0u32 { let _ = state.cooldown_until.insert(skey.clone(), tick + cd) }
+                }
+            }
+            if !kept.is_empty() {
+                keep_k.push(skey.clone())
+                keep_v.push(move kept)
+            }
+        }
+        state.leases = pe_codec.SortedMap.from_sorted<Vec<SmartLease>>(move keep_k, move keep_v)
+    }
+    if !state.cooldown_until.is_empty() {
+        let (ck, cv) = pe_codec.SortedMap.into_parts(std.mem.replace(mut state.cooldown_until, pe_codec.SortedMap.new<u32>()))
+        let keep_ck = Vec.with_capacity<str>(ck.len())
+        let keep_cv = Vec.with_capacity<u32>(cv.len())
+        for i in 0u64..ck.len() {
+            if cv[i] > tick { keep_ck.push(ck[i].clone()); keep_cv.push(cv[i]) }
+        }
+        state.cooldown_until = pe_codec.SortedMap.from_sorted<u32>(move keep_ck, move keep_cv)
+    }
+    if !expired.is_empty() { state.serial += 1u32 }
+    expired
+}
+
+// ============================================================================
+// Unified `SmartObjectWorld` Convenience Facade & Canonical Digest
+// ============================================================================
+
+pub struct SmartObjectWorld {
+    pub catalog: SmartObjectCatalog
+    pub state: SmartObjectState
+}
+
+pub fn SmartObjectWorld.new(cell_size: f32 = DEFAULT_SMART_GRID_CELL) -> SmartObjectWorld {
+    SmartObjectWorld {
+        catalog: SmartObjectCatalog.empty(cell_size)
+        state: SmartObjectState.empty()
+    }
+}
+
+pub fn SmartObjectWorld.register(mut w: SmartObjectWorld, move obj: SmartObjectDef) fails { NpcError } {
+    w.catalog.register(move obj)?
+}
+
+pub fn SmartObjectWorld.register_deferred(mut w: SmartObjectWorld, move obj: SmartObjectDef) fails { NpcError } {
+    w.catalog.register_deferred(move obj)?
+}
+
+pub fn SmartObjectWorld.rebuild_grid(mut w: SmartObjectWorld) {
+    w.catalog.rebuild_grid()
+}
+
+@deterministic
+pub fn SmartObjectWorld.find_best_slot(w: SmartObjectWorld, query: SmartSlotQuery, tick: u32) -> Option<SmartSlotMatch> {
+    smart_find_best_slot(w.catalog, w.state, query, tick)
+}
+
+@deterministic
+pub fn SmartObjectWorld.find_slots(w: SmartObjectWorld, query: SmartSlotQuery, tick: u32, limit: u64) -> Vec<SmartSlotMatch> {
+    smart_find_slots(w.catalog, w.state, query, tick, limit)
+}
+
+@deterministic
+pub fn SmartObjectWorld.claim(
+    mut w: SmartObjectWorld, agent_id: str, object_id: str, slot_id: str,
+    priority: i32, preempt_tier: u8, team: Option<str>, tick: u32, lease_ticks: Option<u32>,
+) -> SmartClaimResult {
+    smart_claim_slot(w.catalog, mut w.state, agent_id, object_id, slot_id, priority, preempt_tier, team, tick, lease_ticks)
+}
+
+@deterministic
+pub fn SmartObjectWorld.preempt(
+    mut w: SmartObjectWorld, agent_id: str, object_id: str, slot_id: str,
+    priority: i32, preempt_tier: u8, team: Option<str>, tick: u32, lease_ticks: Option<u32>,
+) -> SmartClaimResult {
+    smart_preempt_slot(w.catalog, mut w.state, agent_id, object_id, slot_id, priority, preempt_tier, team, tick, lease_ticks)
+}
+
+@deterministic
+pub fn SmartObjectWorld.release(
+    mut w: SmartObjectWorld, agent_id: str, object_id: Option<str>, slot_id: Option<str>, tick: u32,
+) -> SmartReleaseResult {
+    smart_release_slot(w.catalog, mut w.state, agent_id, object_id, slot_id, tick)
+}
+
+@deterministic
+pub fn SmartObjectWorld.expire(mut w: SmartObjectWorld, tick: u32) -> Vec<SmartExpiredLease> {
+    smart_expire_leases(w.catalog, mut w.state, tick)
+}
+
+@deterministic
+pub fn SmartObjectWorld.shift(mut w: SmartObjectWorld, delta: [f32; 3]) {
+    w.catalog.shift(delta)
+}
+
+@deterministic
+pub fn SmartObjectState.digest(s: SmartObjectState) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u32_le(s.serial)
+    h.update_u64_le(s.leases.len())
+    for i in 0u64..s.leases.len() {
+        if s.leases.key_at(i) is .Some(k) && s.leases.val_at_view(i) is .Some(list) {
+            h.update_str(k.to_owned())
+            h.update_u64_le(list.len())
+            for j in 0u64..list.len() {
+                let l = list[j]
+                h.update_str(l.agent_id)
+                h.update_u32_le(l.priority.to_u32())
+                h.update_u32_le(l.preempt_tier.to_u32())
+                h.update_u32_le(l.claimed_at)
+                h.update_u32_le(l.expires_at)
+            }
+        }
+    }
+    h.update_u64_le(s.cooldown_until.len())
+    for i in 0u64..s.cooldown_until.len() {
+        if s.cooldown_until.key_at(i) is .Some(k) && s.cooldown_until.val_at_view(i) is .Some(u) {
+            h.update_str(k.to_owned())
+            h.update_u32_le(u)
+        }
+    }
+    h.finish_hex()
+}
+
+pub fn smart_catalog_summary_json(catalog: SmartObjectCatalog, state: SmartObjectState) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"activeLeases\":")
+    let total_leases: u64 = 0u64
+    for i in 0u64..state.leases.len() {
+        if state.leases.val_at_view(i) is .Some(l) { total_leases += l.len() }
+    }
+    out.push_u64(total_leases)
+    out.push_str(",\"objects\":"); out.push_u64(catalog.objects.len())
+    out.push_str(",\"serial\":"); out.push_u64(state.serial.to_u64())
+    out.push_str(",\"slots\":"); out.push_u64(catalog.total_slots())
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}

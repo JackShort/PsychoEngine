@@ -1,0 +1,296 @@
+/// Orders the passes of a render graph and plans the frames of a shot.
+namespace pe_cinema
+
+// ============================================================================
+// Deterministic Topological Schedule Compilation
+// ============================================================================
+
+/// Compiled deterministic topological schedule for a `MovieRenderGraph`.
+pub struct MrgSchedule {
+    pub graph_name: str
+    /// Node indices in deterministic topological execution order.
+    pub execution_order: Vec<u64>
+    /// Pass IDs corresponding 1:1 with `execution_order`.
+    pub pass_ids: Vec<str>
+    /// Longest-path DAG wave depth per scheduled pass (0 = entry wave).
+    pub wave_depths: Vec<u32>
+    pub max_wave_depth: u32
+    /// Effective sampling / warmup parameters aggregated across enabled passes.
+    pub warmup_frames: u32
+    pub temporal_samples: u32
+    pub spatial_samples: u32
+    pub shutter_angle_deg: f64
+    pub shutter_mode: MrgShutterMode
+    pub shutter_profile: MrgShutterProfile
+    /// Deduplicated ordered list of active AOV export channels.
+    pub active_aovs: Vec<MrgAovChannel>
+    /// Canonical BLAKE3 digest of the graph + compiled topological schedule.
+    pub schedule_digest: str
+}
+
+/// Lexicographic string `<` comparison for deterministic tie-breaking.
+@deterministic
+priv fn str_lex_lt(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0u64..n {
+        if ab[i] != bb[i] { return ab[i] < bb[i] }
+    }
+    ab.len() < bb.len()
+}
+
+/// Compiles a `MovieRenderGraph` into a deterministic topological evaluation schedule.
+/// Rejects cycles, unknown edge endpoints, and invalid parameters.
+/// Uses Kahn's algorithm with deterministic `(stage_priority, id)` priority ordering and
+/// zero `remove(0)` front removals.
+@deterministic
+pub fn MovieRenderGraph.compile_schedule(g: MovieRenderGraph) -> MrgSchedule fails { CinemaError } {
+    let n = g.nodes.len()
+    if n == 0u64 { fail cin_err("MRG graph '${g.name}' contains no pass nodes") }
+
+    // Validate edges and build adjacency + in-degree over enabled nodes.
+    let in_deg = Vec.filled<u32>(n, 0u32)
+    let adj = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0u64..n { adj.push(Vec.new<u64>()) }
+
+    for ei in 0u64..g.edges.len() {
+        let e = g.edges[ei]
+        let .Some(u) = g.find_node_index(e.from_id) else {
+            fail cin_err("MRG edge references unknown source node '${e.from_id}'")
+        }
+        let .Some(v) = g.find_node_index(e.to_id) else {
+            fail cin_err("MRG edge references unknown target node '${e.to_id}'")
+        }
+        if !g.nodes[u].enabled || !g.nodes[v].enabled { continue }
+        // Deduplicate parallel edges so in-degree matches unique dependencies.
+        let dup = false
+        for k in 0u64..adj[u].len() {
+            if adj[u][k] == v { dup = true; break }
+        }
+        if !dup {
+            adj[u].push(v)
+            in_deg[v] = in_deg[v] + 1u32
+        }
+    }
+
+    let enabled_count: u64 = 0u64
+    let ready = Vec.with_capacity<u64>(n)
+    let depth_of = Vec.filled<u32>(n, 0u32)
+    for i in 0u64..n {
+        if g.nodes[i].enabled {
+            enabled_count += 1u64
+            if in_deg[i] == 0u32 { ready.push(i) }
+        }
+    }
+
+    let order = Vec.with_capacity<u64>(enabled_count)
+    let pass_ids = Vec.with_capacity<str>(enabled_count)
+    let wave_depths = Vec.with_capacity<u32>(enabled_count)
+    let max_depth: u32 = 0u32
+
+    while !ready.is_empty() {
+        // Select minimum by `(stage_priority, node.id)` and swap-pop from back (O(1), zero remove(0)!).
+        let best_pos: u64 = 0u64
+        let best_idx = ready[0u64]
+        for r in 1u64..ready.len() {
+            let cand = ready[r]
+            let p_cand = g.nodes[cand].kind.stage_priority()
+            let p_best = g.nodes[best_idx].kind.stage_priority()
+            if p_cand < p_best || (p_cand == p_best && str_lex_lt(g.nodes[cand].id, g.nodes[best_idx].id)) {
+                best_pos = r
+                best_idx = cand
+            }
+        }
+        let last_pos = ready.len() - 1u64
+        ready[best_pos] = ready[last_pos]
+        let _ = ready.pop() catch { std.NotFound { .. } => 0u64 }
+
+        order.push(best_idx)
+        pass_ids.push(g.nodes[best_idx].id.clone())
+        let du = depth_of[best_idx]
+        wave_depths.push(du)
+        if du > max_depth { max_depth = du }
+
+        for k in 0u64..adj[best_idx].len() {
+            let nxt = adj[best_idx][k]
+            if du + 1u32 > depth_of[nxt] { depth_of[nxt] = du + 1u32 }
+            in_deg[nxt] = in_deg[nxt] - 1u32
+            if in_deg[nxt] == 0u32 { ready.push(nxt) }
+        }
+    }
+
+    if order.len() != enabled_count {
+        fail cin_err("MRG graph '${g.name}' contains a dependency cycle (${order.len()}/${enabled_count} scheduled)")
+    }
+
+    // Aggregate effective pass settings in topological order.
+    let warmup_frames: u32 = 0u32
+    let temporal_samples: u32 = 1u32
+    let spatial_samples: u32 = 1u32
+    let shutter_angle_deg: f64 = 180.0
+    let shutter_mode = MrgShutterMode.Centered
+    let shutter_profile = MrgShutterProfile.Trapezoid
+    let aov_mask: u32 = 0u32
+    let active_aovs = Vec.with_capacity<MrgAovChannel>(6u64)
+
+    for oi in 0u64..order.len() {
+        let idx = order[oi]
+        let node = g.nodes[idx]
+        match node.kind {
+            .Warmup => {
+                if node.warmup_frames > warmup_frames { warmup_frames = node.warmup_frames }
+            }
+            .TemporalSubframe => {
+                if node.temporal_samples > 0u32 { temporal_samples = node.temporal_samples }
+                if std.f64.is_finite(node.shutter_angle_deg) && node.shutter_angle_deg >= 0.0 && node.shutter_angle_deg <= 360.0 {
+                    shutter_angle_deg = node.shutter_angle_deg
+                } else {
+                    fail cin_err("MRG node '${node.id}' shutter angle out of [0, 360]")
+                }
+                shutter_mode = node.shutter_mode
+                shutter_profile = node.shutter_profile
+            }
+            .SpatialSample => {
+                if node.spatial_samples > 0u32 { spatial_samples = node.spatial_samples }
+            }
+            .AovExport => {
+                for ai in 0u64..node.aovs.len() {
+                    let ch = node.aovs[ai]
+                    let bit = ch.bit_mask()
+                    if (aov_mask & bit) == 0u32 {
+                        aov_mask = aov_mask | bit
+                        active_aovs.push(ch)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Deterministic BLAKE3 digest over ordered passes, wave depths, AOVs, and sampling parameters.
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("mrg.schedule.v1:")
+    h.update_str(g.name)
+    h.update_u64_le(order.len())
+    for i in 0u64..order.len() {
+        let node = g.nodes[order[i]]
+        h.update_str(node.id)
+        h.update_str(node.kind.name())
+        h.update_u32_le(wave_depths[i])
+    }
+    h.update_u32_le(warmup_frames)
+    h.update_u32_le(temporal_samples)
+    h.update_u32_le(spatial_samples)
+    h.update_u64_le(std.f64.to_bits(shutter_angle_deg))
+    h.update_u32_le(aov_mask)
+    let schedule_digest = h.finish_hex()
+
+    MrgSchedule {
+        graph_name: g.name.clone()
+        execution_order: move order
+        pass_ids: move pass_ids
+        wave_depths: move wave_depths
+        max_wave_depth: max_depth
+        warmup_frames
+        temporal_samples
+        spatial_samples
+        shutter_angle_deg
+        shutter_mode
+        shutter_profile
+        active_aovs: move active_aovs
+        schedule_digest
+    }
+}
+
+// ============================================================================
+// Multi-Frame Render Plan (`plan_shot`)
+// ============================================================================
+
+/// Planned execution for a single output frame (non-Copy).
+pub struct MrgFramePlan {
+    pub frame: u32
+    pub timecode: MrgTimecode
+    pub subframes: Vec<MrgSubframeSample>
+    pub frame_seed: u32
+}
+
+/// Complete deterministic multi-frame render plan generated by `MovieRenderGraph.plan_shot`.
+pub struct MrgRenderPlan {
+    pub shot_id: str
+    pub start_frame: u32
+    pub end_frame: u32
+    pub warmup_frames: u32
+    pub total_subframes: u64
+    pub schedule: MrgSchedule
+    pub frames: Vec<MrgFramePlan>
+    pub plan_digest: str
+}
+
+/// Plans all warmup frames, topological passes, and `Halton(2,3)` subframe jitter samples
+/// for `[start_frame, end_frame)` deterministically.
+@deterministic
+pub fn MovieRenderGraph.plan_shot(
+    g: MovieRenderGraph,
+    shot_id: str,
+    start_frame: u32,
+    end_frame: u32,
+    fps_num: u32,
+    fps_den: u32,
+    seed: u32,
+) -> MrgRenderPlan fails { CinemaError } {
+    if end_frame <= start_frame {
+        fail cin_err("MRG shot '${shot_id}' requires end_frame > start_frame")
+    }
+    let sched = g.compile_schedule()?
+    let n_frames = (end_frame - start_frame).to_u64()
+    let frames = Vec.with_capacity<MrgFramePlan>(n_frames)
+    let total_subframes: u64 = 0u64
+
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("mrg.plan.v1:")
+    h.update_str(shot_id)
+    h.update_str(sched.schedule_digest)
+    h.update_u32_le(start_frame)
+    h.update_u32_le(end_frame)
+    h.update_u32_le(seed)
+
+    for fi in start_frame..end_frame {
+        let fseed = if seed == 0u32 { 0u32 } else { pe_math.mix(seed ^ pe_math.mix(fi + 1u32)) }
+        let subs = mrg_generate_frame_subframes(
+            fi,
+            sched.temporal_samples,
+            sched.spatial_samples,
+            sched.shutter_angle_deg,
+            sched.shutter_mode,
+            sched.shutter_profile,
+            seed,
+        )
+        total_subframes += subs.len()
+        h.update_u32_le(fi)
+        h.update_u64_le(subs.len())
+        if !subs.is_empty() {
+            h.update_u64_le(std.f64.to_bits(subs[0u64].subframe_time))
+            h.update_u64_le(std.f64.to_bits(subs[0u64].jitter_x))
+            h.update_u64_le(std.f64.to_bits(subs[subs.len() - 1u64].weight))
+        }
+        frames.push(MrgFramePlan {
+            frame: fi
+            timecode: MrgTimecode.from_frame(fi, fps_num, fps_den)
+            subframes: move subs
+            frame_seed: fseed
+        })
+    }
+
+    let warmup = sched.warmup_frames
+    MrgRenderPlan {
+        shot_id: shot_id.clone()
+        start_frame
+        end_frame
+        warmup_frames: warmup
+        total_subframes
+        schedule: move sched
+        frames: move frames
+        plan_digest: h.finish_hex()
+    }
+}

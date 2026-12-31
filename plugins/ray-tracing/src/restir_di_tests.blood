@@ -680,3 +680,195 @@ test "restir_di: pe-gpu-abi portable and subgroup pipelines encode all 5 compute
         assert k.dev.leases.live_count() == live_before
     }
 }
+
+test "W12C-3: MegaLights HWRT TLAS, Deferred G-Buffer normals/roughness & Motion-Reprojected A-Trous SVGF audit" {
+    let di_src = restir_di_shader_wgsl(false)?
+    assert !(place(di_src, "fn restir_trace_hwrt_tlas_any_hit(") is .None)
+    assert !(place(di_src, "RESTIR_PFLAG_USE_HWRT_TLAS") is .None)
+    assert pe_render.find_wgsl_hidden_builtins(di_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(di_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(di_src).is_empty()
+
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "fn mega_oct_decode(") is .None)
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "n_mode == 3u") is .None)
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "mega_motion") is .None)
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+
+    assert !(place(WGSL_MEGALIGHTS_RADIANCE_COPY, "fn mega_svgf_temporal(") is .None)
+    assert !(place(WGSL_MEGALIGHTS_RADIANCE_COPY, "fn mega_svgf_atrous(") is .None)
+    assert !(place(WGSL_MEGALIGHTS_RADIANCE_COPY, "fn mega_svgf_atrous_final(") is .None)
+    assert !(place(WGSL_MEGALIGHTS_RADIANCE_COPY, "prev_uv = uv - mv;") is .None)
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
+}
+
+test "W13-5: EmissiveMeshCdf O(1) Alias/CDF + Full Surface Coverage (Hair/Foliage/Translucent) & Disk/Capsule audit" {
+    // 1. WGSL symbols & linters (both portable and subgroups)
+    let di_port = restir_di_shader_wgsl(false)?
+    let di_sg = restir_di_shader_wgsl(true)?
+    assert pe_render.count_marks(di_port, "var<storage,") == 8u64
+    for src in [di_port, di_sg] {
+        assert !(place(src, "fn restir_sample_emitter_surface(") is .None)
+        assert !(place(src, "fn restir_sample_emissive_alias(") is .None)
+        assert !(place(src, "fn restir_sample_emissive_cdf(") is .None)
+        assert !(place(src, "fn restir_eval_hair_bsdf(") is .None)
+        assert !(place(src, "fn restir_eval_foliage_bsdf(") is .None)
+        assert !(place(src, "fn restir_eval_translucent_bsdf(") is .None)
+        assert !(place(src, "RESTIR_LIGHT_DISK") is .None)
+        assert pe_render.find_wgsl_hidden_builtins(src).is_empty()
+        assert pe_render.find_wgsl_unclear_operators(src).is_empty()
+        assert pe_render.find_wgsl_lost_stores(src).is_empty()
+    }
+    assert std.GpuLayout.gpu_size<EmissiveTriangleGpu>() == 64u64
+
+    // 2. EmissiveMeshCdf power-weighted O(1) Alias Table + O(log N) CDF accuracy
+    let cdf = EmissiveMeshCdf.new()
+    // Bright red neon quad (power ~ 10x) + dim blue quad (power ~ 1x)
+    cdf.push_quad(
+        pe_math.vec3(-1.0f32, 3.0f32, -1.0f32), pe_math.vec3(1.0f32, 3.0f32, -1.0f32),
+        pe_math.vec3(1.0f32, 3.0f32, 1.0f32), pe_math.vec3(-1.0f32, 3.0f32, 1.0f32),
+        pe_math.vec3(50.0f32, 10.0f32, 4.0f32), 25.0f32, AREA_FLAG_TWO_SIDED | AREA_FLAG_CASTS_SHADOW,
+    )
+    cdf.push_quad(
+        pe_math.vec3(3.0f32, 3.0f32, -0.5f32), pe_math.vec3(4.0f32, 3.0f32, -0.5f32),
+        pe_math.vec3(4.0f32, 3.0f32, 0.5f32), pe_math.vec3(3.0f32, 3.0f32, 0.5f32),
+        pe_math.vec3(2.0f32, 8.0f32, 20.0f32), 25.0f32, AREA_FLAG_TWO_SIDED | AREA_FLAG_CASTS_SHADOW,
+    )
+    cdf.build()
+    assert cdf.triangles.len() == 4u64
+    assert cdf.alias_table.len() == 4u64
+    assert cdf.cdf.len() == 4u64
+    assert std.f32.abs(cdf.cdf[3u64] - 1.0f32) < 1.0e-5f32
+    assert cdf.total_power > 0.0f32
+
+    // Verify empirical Alias Table & Binary-Search CDF frequencies match exact triangle power weights
+    let hits_alias: [u32; 4] = [0u32; 4]
+    let hits_cdf: [u32; 4] = [0u32; 4]
+    let rng = 0xcafe_babeu32
+    let draws = 20000u32
+    for _ in 0u32..draws {
+        let u1 = restir_next_f32(mut rng)
+        let u2 = restir_next_f32(mut rng)
+        let (ia, pmf_a) = cdf.sample_alias(u1, u2)
+        let (ic, pmf_c) = cdf.sample_cdf(u1)
+        assert ia < 4u32 && pmf_a > 0.0f32
+        assert ic < 4u32 && pmf_c > 0.0f32
+        hits_alias[ia.to_u64()] += 1u32
+        hits_cdf[ic.to_u64()] += 1u32
+    }
+    for ti in 0u64..4u64 {
+        let expected = cdf.triangles[ti].power_weight() / cdf.total_power
+        let fa = hits_alias[ti].to_f32() / draws.to_f32()
+        let fc = hits_cdf[ti].to_f32() / draws.to_f32()
+        assert std.f32.abs(fa - expected) < 0.02f32
+        assert std.f32.abs(fc - expected) < 0.02f32
+    }
+    let tail = cdf.pack_gpu_tail_nodes(0u32, 0u32, 0.0f32)
+    assert tail.len() == 3u64 // 1 header + 1 alias node + 1 cdf node
+    assert restir_u4(tail[0u64].children_meta)[0u64] == RESTIR_EMISSIVE_CDF_MAGIC
+
+    // 3. Full Surface Coverage BSDF contrast under BACKLIGHTING (L behind -N!)
+    let n_front = pe_math.vec3(0.0f32, 0.0f32, 1.0f32)
+    let v_front = pe_math.vec3(0.0f32, 0.1f32, 1.0f32).normalize()
+    let l_back = pe_math.vec3(0.0f32, 0.15f32, -1.0f32).normalize()
+
+    let s_op = MegaLightSurface.opaque(pe_math.Vec3.zero(), 4.0f32, n_front, 0.5f32, pe_math.vec3(0.7f32, 0.7f32, 0.7f32), 0.0f32, 0.5f32, 0.5f32, 1u32).to_restir_surface()
+    let s_hr = MegaLightSurface.hair(pe_math.Vec3.zero(), 4.0f32, pe_math.Vec3.unit_y(), 0.25f32, pe_math.vec3(0.55f32, 0.25f32, 0.08f32), 0.85f32, 0.5f32, 0.5f32, 2u32).to_restir_surface()
+    let s_fg = MegaLightSurface.foliage(pe_math.Vec3.zero(), 4.0f32, n_front, 0.5f32, pe_math.vec3(0.15f32, 0.40f32, 0.10f32), 0.90f32, pe_math.vec3(0.55f32, 0.95f32, 0.18f32), 0.25f32, 0.5f32, 0.5f32, 3u32).to_restir_surface()
+    let s_tr = MegaLightSurface.translucent(pe_math.Vec3.zero(), 4.0f32, n_front, 0.2f32, pe_math.vec3(0.8f32, 0.9f32, 1.0f32), 0.70f32, 1.0f32, 0.0f32, 0.5f32, 0.5f32, 4u32).to_restir_surface()
+
+    let b_op = restir_eval_surface_bsdf_cpu(s_op, n_front, v_front, l_back)
+    let b_hr = restir_eval_surface_bsdf_cpu(s_hr, pe_math.Vec3.unit_y(), v_front, l_back)
+    let b_fg = restir_eval_surface_bsdf_cpu(s_fg, n_front, v_front, l_back)
+    let b_tr_fwd = restir_eval_surface_bsdf_cpu(s_tr, n_front, v_front, l_back)
+    let b_tr_bck = restir_eval_surface_bsdf_cpu(s_tr, n_front, v_front, l_back.scale(-1.0f32))
+
+    assert restir_luma(b_op) == 0.0f32
+    assert restir_luma(b_hr) > 0.05f32 && b_hr.x > b_hr.z // warm copper/brown TT transmission!
+    assert restir_luma(b_fg) > 0.05f32 && b_fg.y > b_fg.x && b_fg.y > b_fg.z // backlit green leaf glow!
+    assert restir_luma(b_tr_fwd) > restir_luma(b_tr_bck) * 5.0f32 // forward-scattering g=+0.7 HG peak!
+    // Cross-class similarity must strictly reject mixing Hair / Foliage / Translucent / Opaque!
+    assert !restir_geo_similar_cpu(s_op, s_fg, 0.5f32, 0.5f32)
+    assert !restir_geo_similar_cpu(s_hr, s_tr, 0.5f32, 0.5f32)
+}
+
+test "W13B-4: EmissiveMeshCdf cap_l=4096 overflow clamp (reg_n=4090, em_n=32 -> 6 tris, all lid < 4096) & live surface-class packers" {
+    // 1. Live G-buffer packer WGSL audit: real surface-class tagging in BOTH deferred & indirect packers!
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "fn mega_classify_surface(") is .None)
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "RESTIR_SURFACE_HAIR") is .None)
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "RESTIR_SURFACE_FOLIAGE_TWOSIDED") is .None)
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "RESTIR_SURFACE_TRANSLUCENT") is .None)
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "bitcast<f32>(cls.meta_u32)") is .None)
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+
+    // 2. EmissiveMeshCdf overflow clamp: reg_n = 4090, em_n = 32, cap_l = 4096 -> clamps cleanly to 6 tris!
+    let cap_l = 4096u32
+    let reg_n = 4090u32
+    let em_n = 32u32
+    let reg_lights = Vec.with_capacity<RestirLight>(reg_n.to_u64())
+    for i in 0u32..reg_n {
+        let fx = (i & 63u32).to_f32() * 0.5f32 - 16.0f32
+        let fz = ((i >> 6u32) & 63u32).to_f32() * 0.5f32 - 16.0f32
+        reg_lights.push(RestirLight.point(pe_math.vec3(fx, 3.0f32, fz), 12.0f32, pe_math.vec3(1.0f32, 0.9f32, 0.8f32), false))
+    }
+    let em_cdf = EmissiveMeshCdf.new()
+    for ti in 0u32..em_n {
+        let x0 = ti.to_f32() * 0.5f32
+        let power_boost = (ti + 1u32).to_f32() * 2.0f32
+        em_cdf.push_triangle(
+            pe_math.vec3(x0, 2.5f32, 0.0f32),
+            pe_math.vec3(x0 + 0.4f32, 2.5f32, 0.0f32),
+            pe_math.vec3(x0 + 0.2f32, 2.5f32, 0.4f32),
+            pe_math.vec3(power_boost, power_boost * 0.5f32, 1.0f32),
+            20.0f32,
+            AREA_FLAG_TWO_SIDED | AREA_FLAG_CASTS_SHADOW,
+        )
+    }
+    em_cdf.build()
+    assert em_cdf.triangles.len() == 32u64
+
+    // Direct clamped CDF verification: 6 triangles kept, every Alias + CDF sample lid < 4096!
+    let rem = (cap_l - reg_n).to_u64()
+    assert rem == 6u64
+    let sub = em_cdf.clamped(rem)
+    assert sub.triangles.len() == 6u64
+    assert sub.alias_table.len() == 6u64
+    assert sub.cdf.len() == 6u64
+    assert std.f32.abs(sub.cdf[5u64] - 1.0f32) < 1.0e-5f32
+    let tail = sub.pack_gpu_tail_nodes(2048u32, reg_n, 100.0f32)
+    assert !tail.is_empty()
+    let hdr_meta = restir_u4(tail[0u64].children_meta)
+    assert hdr_meta[0u64] == RESTIR_EMISSIVE_CDF_MAGIC
+    assert hdr_meta[1u64] == 6u32
+    assert hdr_meta[2u64] == reg_n
+    let rng = 0x1337_beefu32
+    for _ in 0u32..4096u32 {
+        let u1 = restir_next_f32(mut rng)
+        let u2 = restir_next_f32(mut rng)
+        let (ia, pmf_a) = sub.sample_alias(u1, u2)
+        let (ic, pmf_c) = sub.sample_cdf(u1)
+        assert ia < 6u32 && (reg_n + ia) < cap_l && pmf_a > 0.0f32
+        assert ic < 6u32 && (reg_n + ic) < cap_l && pmf_c > 0.0f32
+    }
+
+    // Live MegaLightsLiveStage.update_lights_and_emissive_cdf verification with cap_l = 4096 & 0 leaks!
+    let k = pe_render.Keeper.new(32u32, 16u32, 256u64 << 20u64)
+    let live0 = k.dev.leases.live_count()
+    let stage = MegaLightsLiveStage.create_with_subgroups(mut k, 32u32, 16u32, false, RestirDiConfig.default(), cap_l, 64u32, [8u32, 8u32, 8u32])?
+    stage.update_lights_and_emissive_cdf(mut k, reg_lights.view_of(), em_cdf, 1u32)?
+    assert stage.emissive_cdf_active
+    assert stage.emissive_total_lights == 4096u32
+    assert stage.stats().light_count == 4090u32
+    assert stage.stats().extra_light_count == 6u32
+    assert stage.stats().total_light_count == 4096u32
+    stage.give_back(mut k)
+    let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_done)
+    assert k.dev.leases.live_count() == live0
+    assert k.total() == 0u64
+}

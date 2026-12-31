@@ -1,0 +1,641 @@
+/// Samples gait, contacts and velocity of imported clips, and answers the motion queries.
+namespace pe_importers
+
+priv fn loco_classify_clip(name: str) -> LocoGait {
+    let s = ascii_lower(name)
+    if s.contains("start") || s.contains("begin") { return .Start }
+    if s.contains("stop") || s.contains("brake") { return .Stop }
+    if s.contains("turn") || s.contains("pivot") { return .Turn }
+    if s.contains("walk") || s.contains("run") || s.contains("sprint") || s.contains("trot")
+        || s.contains("gallop") || s.contains("strafe") || s.contains("jog") || s.contains("cycle")
+    {
+        return .Cycle
+    }
+    if s.contains("idle") || s.contains("stand") || s.contains("rest") { return .Idle }
+    .Action
+}
+
+priv fn loco_infer_velocity(points: [Vec<pe_math.Vec3>], dt: f32, feet: u64) -> pe_math.Vec2 {
+    let hx = Vec.new<f32>()
+    let hy = Vec.new<f32>()
+    for foot in 1u64..(feet + 1u64) {
+        let low = std.f32.MAX
+        for i in 0u64..points.len() {
+            if points[i][foot].y < low { low = points[i][foot].y }
+        }
+        for i in 0u64..(points.len() - 1u64) {
+            let y0 = points[i][foot].y
+            let y1 = points[i + 1u64][foot].y
+            if pe_math.f32_max(y0, y1) < low + 0.043f32 {
+                let d = points[i][foot].sub(points[i + 1u64][foot])
+                hx.push(d.x / dt)
+                hy.push(d.z / dt)
+            }
+        }
+    }
+    if hx.is_empty() { return pe_math.Vec2.zero() }
+    for a in 0u64..hx.len() {
+        for b in (a + 1u64)..hx.len() {
+            if hx[b] < hx[a] { hx.swap(a, b) }
+            if hy[b] < hy[a] { hy.swap(a, b) }
+        }
+    }
+    let mid = hx.len() / 2u64
+    pe_math.Vec2.new(hx[mid], hy[mid])
+}
+
+priv struct LocoStride {
+    path: Vec<pe_math.Vec3>
+    source: str
+}
+
+fn LocoStride.build(
+    c: LocoClipProfile,
+    kind: LocoGait,
+    length: f32,
+    root: [[f32; 3]],
+    points: [Vec<pe_math.Vec3>],
+    feet: u64,
+) -> LocoStride fails { pe_plugin.PluginError } {
+    let n = points.len() - 1u64
+    let dt = length / n.to_f32()
+    if c.path is .Some(keys) {
+        let ok = (c.velocity is .None)
+            && (c.yaw is .None)
+            && keys.len() >= 2u64 && keys.len() <= 4097u64
+            && keys[0u64] == [0.0f32; 4]
+            && std.f32.abs(keys[keys.len() - 1u64][0u64] - length) < 0.001f32
+        if ok {
+            for ki in 0u64..(keys.len() - 1u64) {
+                if !(keys[ki][0u64] < keys[ki + 1u64][0u64]) { ok = false; break }
+            }
+        }
+        if !ok {
+            fail pe_plugin.refused(
+                "invalid_request",
+                "path must span the clip with increasing [time,x,z,yaw] keys from zero, without velocity/yaw overrides",
+                "{}",
+            )
+        }
+        let path = Vec.with_capacity<pe_math.Vec3>(n + 1u64)
+        for i in 0u64..(n + 1u64) {
+            let time = i.to_f32() * dt
+            let j: u64 = 0u64
+            while j < keys.len() && keys[j][0u64] <= time { j += 1u64 }
+            if j < 1u64 { j = 1u64 }
+            if j > keys.len() - 1u64 { j = keys.len() - 1u64 }
+            let r0 = pe_math.Vec3.new(keys[j - 1u64][1u64], keys[j - 1u64][2u64], keys[j - 1u64][3u64])
+            let r1 = pe_math.Vec3.new(keys[j][1u64], keys[j][2u64], keys[j][3u64])
+            let alpha = pe_math.f32_clamp((time - keys[j - 1u64][0u64]) / (keys[j][0u64] - keys[j - 1u64][0u64]), 0.0f32, 1.0f32)
+            path.push(r0.lerp(r1, alpha))
+        }
+        return LocoStride { path: move path, source: "path" }
+    }
+    let from_root = root.len() > 1u64 && (c.velocity is .None)
+    let vel = pe_math.Vec2.zero()
+    let src = "stationary"
+    if from_root {
+        src = "root"
+    } else if c.velocity is .Some(v) {
+        vel = pe_math.Vec2.new(v[0u64], v[1u64])
+        src = "velocity"
+    } else if kind == .Start || kind == .Stop || kind == .Cycle {
+        vel = loco_infer_velocity(points, dt, feet)
+        src = "inferred"
+    }
+    let yaw_val = c.yaw ?? 0.0f32
+    let path = Vec.with_capacity<pe_math.Vec3>(n + 1u64)
+    for i in 0u64..(n + 1u64) {
+        let u = i.to_f32() / n.to_f32()
+        let p2: pe_math.Vec2 = if from_root {
+            let ridx = u * (root.len() - 1u64).to_f32()
+            let j = ridx.to_u64()
+            if j > root.len() - 2u64 { j = root.len() - 2u64 }
+            let rv = pe_math.Vec3.from_array(root[j]).lerp(pe_math.Vec3.from_array(root[j + 1u64]), ridx - j.to_f32())
+            pe_math.Vec2.new(rv.x, rv.z)
+        } else {
+            let elapsed = match kind {
+                .Start => 0.5f32 * u * u
+                .Stop => u - 0.5f32 * u * u
+                _ => u
+            }
+            vel.scale(elapsed * length)
+        }
+        path.push(pe_math.Vec3.new(p2.x, p2.y, yaw_val * u))
+    }
+    LocoStride { path: move path, source: src }
+}
+
+priv fn LocoStride.transformed(st: LocoStride, i: u64, p: pe_math.Vec3) -> pe_math.Vec2 {
+    let path = st.path[i]
+    let (s, c) = std.f32.sin_cos(path.z)
+    pe_math.Vec2.new(path.x + c * p.x + s * p.z, path.y + c * p.z - s * p.x)
+}
+
+priv fn loco_compute_contacts(
+    settings: LocoProfile,
+    config: LocoClipProfile,
+    rig: GaitRig,
+    stride: LocoStride,
+    points: [Vec<pe_math.Vec3>],
+    length: f32,
+) -> Vec<u8> fails { pe_plugin.PluginError } {
+    let n = points.len() - 1u64
+    let dt = length / n.to_f32()
+    let mask = Vec.filled<u8>(n + 1u64, 0u8)
+    let ckeys = config.contacts.keys_view()
+    for ci in 0u64..ckeys.len() {
+        let found = false
+        for fi in 0u64..rig.feet.len() {
+            if rig.feet[fi].node == ckeys[ci] { found = true; break }
+        }
+        if !found {
+            fail pe_plugin.refused("invalid_request", "contacts must use declared ankle node names", "{}")
+        }
+    }
+    let end_p = stride.path[n]
+    let speed = loco_hypot(end_p.x, end_p.y) / length
+    for j in 0u64..rig.feet.len() {
+        let foot = rig.feet[j]
+        let bit = (1u32 << j.to_u32()).to_u8()
+        if config.contacts.get_view(foot.node) is .Some(spans) {
+            if spans.len() > 4096u64 {
+                fail pe_plugin.refused("invalid_request", "foot contacts must be intervals in clip seconds", "{}")
+            }
+            for si in 0u64..spans.len() {
+                let a = spans[si][0u64]; let b = spans[si][1u64]
+                if !(a >= 0.0f32 && a <= b && b <= length + 1.0e-4f32) {
+                    fail pe_plugin.refused("invalid_request", "foot contacts must be intervals in clip seconds", "{}")
+                }
+            }
+            for i in 0u64..(n + 1u64) {
+                let t = i.to_f32() * dt
+                for si in 0u64..spans.len() {
+                    if spans[si][0u64] <= t + 1.0e-5f32 && t <= spans[si][1u64] + 1.0e-5f32 {
+                        mask[i] = mask[i] | bit
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        let floor_y = std.f32.MAX
+        for i in 0u64..(n + 1u64) {
+            if points[i][j + 1u64].y < floor_y { floor_y = points[i][j + 1u64].y }
+        }
+        let raw = Vec.with_capacity<bool>(n + 1u64)
+        let limit = settings.contact_speed + speed * 0.19f32
+        for i in 0u64..(n + 1u64) {
+            let a = if i > 0u64 { i - 1u64 } else { 0u64 }
+            let b = if i < n { i + 1u64 } else { n }
+            let pa = stride.transformed(a, points[a][j + 1u64])
+            let pb = stride.transformed(b, points[b][j + 1u64])
+            let v = pb.sub(pa).length() / ((b - a).to_f32() * dt)
+            raw.push((points[i][j + 1u64].y - floor_y) <= settings.contact_height && v <= limit)
+        }
+        for i in 0u64..(n + 1u64) {
+            let stance = if i == 0u64 || i == n {
+                raw[i]
+            } else {
+                let cnt: u8 = (if raw[i - 1u64] { 1u8 } else { 0u8 })
+                    + (if raw[i] { 1u8 } else { 0u8 })
+                    + (if raw[i + 1u64] { 1u8 } else { 0u8 })
+                cnt >= 2u8
+            }
+            if stance { mask[i] = mask[i] | bit }
+        }
+    }
+    mask
+}
+
+priv fn loco_compute_follow_joint(config: LocoClipProfile, rig: GaitRig) -> Vec<f32> fails { pe_plugin.PluginError } {
+    let fkeys = config.follow_joint.keys_view()
+    let all_zero = true
+    for i in 0u64..fkeys.len() {
+        let v = config.follow_joint.val(i)
+        let found = false
+        for fi in 0u64..rig.feet.len() {
+            if rig.feet[fi].node == fkeys[i] { found = true; break }
+        }
+        if !found || !loco_unit(v) {
+            fail pe_plugin.refused("invalid_request", "followJoint maps declared ankle or wrist node names to 0..1", "{}")
+        }
+        if v != 0.0f32 { all_zero = false }
+    }
+    if all_zero { return Vec.new<f32>() }
+    let out = Vec.with_capacity<f32>(rig.feet.len())
+    for fi in 0u64..rig.feet.len() {
+        let share = match config.follow_joint.get_cloned(rig.feet[fi].node) {
+            .Some(v) => v
+            .None => 0.0f32
+        }
+        out.push(share)
+    }
+    out
+}
+
+/// Samples locomotion features into `tracks` and returns the canonical `report.locomotion` JSON summary.
+/// 1:1 port of `origin/main:plugins/importers/src/model/locomotion.rs::Source::index_motion`.
+pub fn index_motion_tracks(
+    mf: art.ModelFile,
+    settings: std.json.Value,
+    correction: pe_math.Mat4,
+    low: pe_math.Vec3,
+    mut tracks: pe_codec.SortedMap<MotionClip>,
+    inherited_val: std.json.Value,
+) -> Option<std.json.Value> fails { pe_plugin.PluginError } {
+    let inherited = if inherited_val.is_object() {
+        loco_parse_motion_map(inherited_val)?
+    } else {
+        pe_codec.SortedMap.new<MotionClip>()
+    }
+    let warnings = Vec.new<str>()
+    let origins = pe_codec.SortedMap.new<str>()
+
+    let requested: Option<LocoProfile> = match settings.get_view("locomotion") {
+        .None => .None
+        .Some(v) => {
+            if v is .Null { .None }
+            else if v.as_bool() == .Some(false) { return .None }
+            else if v.as_bool() == .Some(true) { .Some(LocoProfile.default()) }
+            else { .Some(LocoProfile.parse(v.to_owned())?) }
+        }
+    }
+
+    let rtracks = world.RigTracks { exact: mf.stream.keys.clone(), packed: mf.stream.packed.clone() }
+    if move requested is .Some(profile) {
+        if profile.fps < 1u32 || profile.fps > 60u32
+            || !std.f32.is_finite(profile.contact_height) || profile.contact_height < 0.001f32 || profile.contact_height > 1.0f32
+            || !std.f32.is_finite(profile.contact_speed) || profile.contact_speed < 0.01f32 || profile.contact_speed > 20.0f32
+        {
+            fail pe_plugin.refused(
+                "invalid_request",
+                "locomotion needs fps 1..60, contactHeight 0.001..1 m and contactSpeed 0.01..20 m/s",
+                "{}",
+            )
+        }
+        let landmarks = LocoLandmarks.resolve(mf.model.rig, rtracks, correction, low, mut profile)?
+        let clips_cfg = match profile.clips.take() {
+            .Some(m) => move m
+            .None => {
+                let m = pe_codec.SortedMap.new<LocoClipProfile>()
+                let tks = tracks.keys_view()
+                for ti in 0u64..tks.len() {
+                    let _ = m.insert(tks[ti].clone(), LocoClipProfile.default())
+                }
+                move m
+            }
+        }
+        if clips_cfg.is_empty() {
+            fail pe_plugin.refused("invalid_request", "locomotion.clips must name imported animations", "{}")
+        }
+        let ckeys = clips_cfg.keys_view()
+        for ci in 0u64..ckeys.len() {
+            if !tracks.contains(ckeys[ci]) {
+                fail pe_plugin.refused("invalid_request", "locomotion.clips must name imported animations", "{}")
+            }
+        }
+        let total: u64 = 0u64
+        for ci in 0u64..mf.model.rig.clips.len() {
+            let c = mf.model.rig.clips[ci]
+            let .Some(spec) = clips_cfg.remove(c.name) else { continue }
+            let kind = spec.kind ?? loco_classify_clip(c.name)
+            let looping = spec.looping ?? kind.loops()
+            if !(kind.loops() || !looping || kind == .Action) {
+                fail pe_plugin.refused("invalid_request", "starts, stops and turns must be finite", "{}")
+            }
+            if !std.f32.is_finite(c.length) || c.length < 0.01f32 || c.length > 1800.0f32 {
+                fail pe_plugin.refused("invalid_request", "locomotion clip length out of range", "{}")
+            }
+            let nf = std.f32.ceil(c.length * profile.fps.to_f32())
+            let n: u64 = if nf < 1.0f32 { 1u64 } else { nf.to_u64() }
+            total += n + 1u64
+            if total > LOCO_MAX_MOTION_SAMPLES || total * mf.model.rig.nodes.len() > 8_000_000u64 {
+                fail pe_plugin.refused("invalid_request", "locomotion sample budget exceeded. Choose fewer clips or lower fps", "{}")
+            }
+            let points = landmarks.sample(mf.model.rig, rtracks, correction, ci, n)?
+            let .Some(record) = tracks.remove(c.name) else { continue }
+            let root_src = Vec.new<[f32; 3]>()
+            if !record.root.is_empty() {
+                for ri in 0u64..record.root.len() { root_src.push(record.root[ri]) }
+            } else if inherited.get_view(c.name) is .Some(old) && old.seconds == record.seconds {
+                for ri in 0u64..old.root.len() { root_src.push(old.root[ri]) }
+            }
+            let stride = LocoStride.build(spec, kind, c.length, root_src.view_of(), points.view_of(), landmarks.rig.feet.len())?
+            let mask = loco_compute_contacts(profile, spec, landmarks.rig, stride, points.view_of(), c.length)?
+            let end_p = stride.path[n]
+            if kind == .Cycle && loco_hypot(end_p.x, end_p.y) / c.length < 0.08f32 {
+                warnings.push("${c.name} has no measured stride. Supply velocity or path")
+            }
+            for fi in 0u64..landmarks.rig.feet.len() {
+                let bit = (1u32 << fi.to_u32()).to_u8()
+                let any_c = false
+                for mi in 0u64..mask.len() { if (mask[mi] & bit) != 0u8 { any_c = true; break } }
+                if !any_c {
+                    warnings.push("${c.name} has no ${landmarks.rig.feet[fi].node} contact interval")
+                }
+            }
+            let samples = Vec.with_capacity<GaitSample>(n + 1u64)
+            for j in 0u64..(n + 1u64) {
+                let path = stride.path[j]
+                let mx = pe_math.f32_max(std.f32.abs(path.x), pe_math.f32_max(std.f32.abs(path.y), std.f32.abs(path.z)))
+                if !path.is_finite() || mx > 100_000.0f32 {
+                    fail pe_plugin.refused("invalid_request", "locomotion trajectory out of range", "{}")
+                }
+                let qpose = Vec.with_capacity<[i16; 3]>(points[j].len())
+                for pi in 0u64..points[j].len() {
+                    let pt = points[j][pi]
+                    qpose.push([
+                        std.f32.round(pt.x * 1000.0f32).to_i32().to_i16(),
+                        std.f32.round(pt.y * 1000.0f32).to_i32().to_i16(),
+                        std.f32.round(pt.z * 1000.0f32).to_i32().to_i16(),
+                    ])
+                }
+                samples.push(GaitSample {
+                    path: [
+                        std.f32.round(path.x * 1000.0f32).to_i32(),
+                        std.f32.round(path.y * 1000.0f32).to_i32(),
+                        std.f32.round(path.z * 1000.0f32).to_i32(),
+                    ]
+                    pose: move qpose
+                    contacts: mask[j]
+                })
+            }
+            let fj = loco_compute_follow_joint(spec, landmarks.rig)?
+            record.locomotion = .Some(GaitTrack {
+                kind
+                looping
+                rig: landmarks.rig.clone_rig()
+                follow_joint: move fj
+                samples: move samples
+            })
+            let _ = tracks.insert(c.name.clone(), move record)
+            let _ = origins.insert(c.name.clone(), stride.source)
+        }
+    } else {
+        let any_inh = false
+        for i in 0u64..inherited.len() {
+            let inh = inherited.val(i)
+            if inh.locomotion is .Some(_) { any_inh = true; break }
+        }
+        if any_inh {
+            let tkeys = tracks.keys_cloned()
+            for ti in 0u64..tkeys.len() {
+                let name = tkeys[ti]
+                if inherited.get_view(name) is .Some(old) {
+                    if tracks.remove(name) is .Some(cur) {
+                        if old.seconds == cur.seconds && old.locomotion is .Some(ot) {
+                            cur.locomotion = .Some(ot.clone_track())
+                            let _ = origins.insert(name.clone(), "inherited")
+                        }
+                        let _ = tracks.insert(name.clone(), move cur)
+                    }
+                }
+            }
+        }
+    }
+
+    let any_loco = false
+    for i in 0u64..tracks.len() {
+        let tr = tracks.val(i)
+        if tr.locomotion is .Some(_) { any_loco = true; break }
+    }
+    if !any_loco { return .None }
+
+    let index = MotionIndex.new(tracks)?
+    let stats_v = index.statistics()
+    let rows = Vec.new<std.json.Value>()
+    let rig_val: Option<std.json.Value> = .None
+    let total_bytes: u64 = 0u64
+
+    let tkeys = tracks.keys_view()
+    for ti in 0u64..tkeys.len() {
+        let name = tkeys[ti]
+        let c = tracks.val(ti)
+        let .Some(t) = c.locomotion else { continue }
+        let n = t.samples.len() - 1u64
+        let fracs = Vec.with_capacity<std.json.Value>(t.rig.feet.len())
+        for fi in 0u64..t.rig.feet.len() {
+            let bit = (1u32 << fi.to_u32()).to_u8()
+            let cnt: u64 = 0u64
+            for si in 0u64..n {
+                if (t.samples[si].contacts & bit) != 0u8 { cnt += 1u64 }
+            }
+            fracs.push(mo_f32_json(cnt.to_f32() / n.to_f32()))
+        }
+        let end_p = t.samples[n].path
+        let px = end_p[0u64].to_f32() * 0.001f32
+        let pz = end_p[1u64].to_f32() * 0.001f32
+        let pyaw = end_p[2u64].to_f32() * 0.001f32
+        let dist = loco_hypot(px, pz)
+        let orig = origins.get_cloned(name) ?? "inherited"
+        let ro = std.json.object()
+        ro.push("clip", j_str(name))
+        ro.push("kind", j_str(t.kind.to_str()))
+        ro.push("looping", j_bool(t.looping))
+        ro.push("pathSource", j_str(orig))
+        ro.push("samples", j_u64(n + 1u64))
+        ro.push("displacement", mo_vec3_json([px, pz, pyaw]))
+        ro.push("speed", mo_f32_json(dist / c.seconds))
+        ro.push("contactFraction", j_list(move fracs))
+        rows.push(ro.finish())
+        if rig_val is .None {
+            let rj = MoJson.with_capacity(256u64)
+            loco_write_rig_json(mut rj, t.rig)
+            rig_val = .Some(std.json.Value.parse(rj.into_str()) catch { _ => std.json.object().finish() })
+        }
+        total_bytes += loco_gait_track_to_json_str(t).len()
+    }
+
+    let warn_vals = Vec.with_capacity<std.json.Value>(warnings.len())
+    for i in 0u64..warnings.len() { warn_vals.push(j_str(warnings[i])) }
+    let summary = stats_v
+    if rig_val is .Some(rv) { summary = imp_json_obj_set(summary, "rig", rv) }
+    summary = imp_json_obj_set(summary, "trackBytes", j_u64(total_bytes))
+    summary = imp_json_obj_set(summary, "tracks", j_list(move rows))
+    summary = imp_json_obj_set(summary, "warnings", j_list(move warn_vals))
+    .Some(summary)
+}
+
+// ============================================================================
+// 9. `models.match` & `models.inspect table="motion"` (`origin/main:prep/search.rs`)
+// ============================================================================
+
+/// Exact 1:1 port of `origin/main:plugins/importers/src/model/prep/search.rs::search`.
+pub fn query_models_match_json(
+    asset_id: str,
+    revision: str,
+    digest: str,
+    settings: std.json.Value,
+    args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    let motion = loco_tracks_from_settings(settings)?
+    let index = MotionIndex.new(motion)?
+    let q_val = match args.get_view("query") {
+        .Some(qv) => qv.to_owned()
+        .None => std.json.object().finish()
+    }
+    let req = LocoRequest.parse_json(q_val)?
+    if req.mode == .Manual {
+        fail pe_plugin.refused("invalid_request", "use models.pose for manual placement", "{}")
+    }
+    let clip_opt = mo_json_opt_str(args, "clip")?
+    if clip_opt is .Some(cname) {
+        let ok = match motion.get_view(cname) {
+            .Some(mc) => mc.locomotion is .Some(_)
+            .None => false
+        }
+        if !ok {
+            fail pe_plugin.refused("invalid_request", "current clip is not indexed", "{}")
+        }
+    }
+    let seconds = mo_json_f32(args, "seconds", 0.0f32)
+    let rate = mo_json_f32(args, "rate", 1.0f32)
+    let n_i = mo_json_opt_i64(args, "iterations")? ?? 1i64
+    if n_i < 1i64 || n_i > 256i64 {
+        fail pe_plugin.refused("invalid_request", "use 1..256 timing iterations", "{}")
+    }
+    let n = n_i.to_u64()
+
+    let track_bytes: u64 = 0u64
+    for i in 0u64..motion.len() {
+        let mc = motion.val(i)
+        if mc.locomotion is .Some(t) {
+            track_bytes += loco_gait_track_to_json_str(t).len()
+        }
+    }
+    let db_val = imp_json_obj_set(index.statistics(), "trackBytes", j_u64(track_bytes))
+
+    // Evaluate graph mode
+    let req_g = req.clone_req()
+    req_g.mode = .Graph
+    let chosen_g = index.select(req_g, clip_opt.clone(), seconds, rate)?
+    let sink_g: u64 = 0u64
+    for _ in 0u64..n {
+        let r = index.select(req_g, clip_opt.clone(), seconds, rate)?
+        sink_g += r.frame + r.candidates
+    }
+
+    // Evaluate match mode
+    let req_m = req.clone_req()
+    req_m.mode = .Match
+    let chosen_m = index.select(req_m, clip_opt.clone(), seconds, rate)?
+    let sink_m: u64 = 0u64
+    for _ in 0u64..n {
+        let r = index.select(req_m, clip_opt.clone(), seconds, rate)?
+        sink_m += r.frame + r.candidates
+    }
+    let _ = sink_g + sink_m
+
+    let j = MoJson.with_capacity(1024u64)
+    j.raw("{\"revision\":"); j.str_val(revision)
+    j.raw(",\"digest\":"); j.str_val(digest)
+    j.raw(",\"asset\":"); j.str_val(asset_id)
+    j.raw(",\"database\":"); j.raw(encode_json_val(db_val))
+    j.raw(",\"iterations\":"); j.u64_val(n)
+    j.raw(",\"timeUnit\":\"microseconds per query\"")
+    j.raw(",\"timingScope\":\"native search and boundary metrics, warm index, no I/O or pose solving\"")
+    j.raw(",\"graph\":"); loco_write_selection_json(mut j, chosen_g, .Some(0.0f64))
+    j.raw(",\"match\":"); loco_write_selection_json(mut j, chosen_m, .Some(0.0f64))
+    j.byte(125u8)
+    j.into_str()
+}
+
+/// Paginated rows for `models.inspect table="motion"` (`origin/main:prep/search.rs::page`).
+/// Returns `(rows_json, total, row_count)`.
+pub fn query_motion_table_rows(
+    settings: std.json.Value,
+    clip_opt: Option<str>,
+    start: u64,
+    limit: u64,
+) -> (str, u64, u64) fails { pe_plugin.PluginError } {
+    let motion = loco_tracks_from_settings(settings)?
+    let _ = MotionIndex.new(motion)?
+
+    let lu_clip = Vec.new<u64>()
+    let lu_frame = Vec.new<u64>()
+    let mkeys = motion.keys_view()
+    for ci in 0u64..mkeys.len() {
+        if clip_opt is .Some(cs) && cs != mkeys[ci] { continue }
+        let mc = motion.val(ci)
+        let .Some(t) = mc.locomotion else { continue }
+        for k in 0u64..t.samples.len() {
+            lu_clip.push(ci)
+            lu_frame.push(k)
+        }
+    }
+    if lu_clip.is_empty() {
+        fail pe_plugin.refused("invalid_request", "no sampled frames for this clip", "{}")
+    }
+    let total = lu_clip.len()
+    if start > total {
+        fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}")
+    }
+    let stop = if start + limit < total { start + limit } else { total }
+    let page = MoRowPage.new(0u64)
+    for i in start..stop {
+        let ci = lu_clip[i]
+        let k = lu_frame[i]
+        let name = mkeys[ci]
+        let mc = motion.val(ci)
+        let .Some(t) = mc.locomotion else { continue }
+        let row = t.samples[k]
+        let sec = mc.seconds * k.to_f32() / (t.samples.len() - 1u64).to_f32()
+        // Build sorted points map: pelvis, feet nodes, features
+        let pt_map = pe_codec.SortedMap.new<[f32; 3]>()
+        let idx_p: u64 = 0u64
+        if idx_p < row.pose.len() {
+            let p = row.pose[idx_p]
+            let _ = pt_map.insert(t.rig.pelvis.clone(), [p[0u64].to_f32() * 0.001f32, p[1u64].to_f32() * 0.001f32, p[2u64].to_f32() * 0.001f32])
+            idx_p += 1u64
+        }
+        for fi in 0u64..t.rig.feet.len() {
+            if idx_p < row.pose.len() {
+                let p = row.pose[idx_p]
+                let _ = pt_map.insert(t.rig.feet[fi].node.clone(), [p[0u64].to_f32() * 0.001f32, p[1u64].to_f32() * 0.001f32, p[2u64].to_f32() * 0.001f32])
+                idx_p += 1u64
+            }
+        }
+        for fi in 0u64..t.rig.features.len() {
+            if idx_p < row.pose.len() {
+                let p = row.pose[idx_p]
+                let _ = pt_map.insert(t.rig.features[fi].clone(), [p[0u64].to_f32() * 0.001f32, p[1u64].to_f32() * 0.001f32, p[2u64].to_f32() * 0.001f32])
+                idx_p += 1u64
+            }
+        }
+        let rj = MoJson.with_capacity(256u64)
+        rj.raw("{\"clip\":"); rj.str_val(name)
+        rj.raw(",\"frame\":"); rj.u64_val(k)
+        rj.raw(",\"kind\":"); rj.str_val(t.kind.to_str())
+        rj.raw(",\"looping\":"); rj.bool_val(t.looping)
+        rj.raw(",\"seconds\":"); rj.f32_val(sec)
+        rj.raw(",\"path\":"); rj.f32_slice([
+            row.path[0u64].to_f32() * 0.001f32,
+            row.path[1u64].to_f32() * 0.001f32,
+            row.path[2u64].to_f32() * 0.001f32,
+        ])
+        rj.raw(",\"points\":{")
+        let pkeys = pt_map.keys_view()
+        for pi in 0u64..pkeys.len() {
+            if pi > 0u64 { rj.byte(44u8) }
+            rj.str_val(pkeys[pi])
+            rj.byte(58u8)
+            let pt3 = pt_map.val(pi)
+            let arr: [f32; 3] = [pt3[0u64], pt3[1u64], pt3[2u64]]
+            rj.f32_slice(arr)
+        }
+        rj.raw("},\"contacts\":[")
+        let first_c = true
+        for fi in 0u64..t.rig.feet.len() {
+            if (row.contacts.to_u32() & (1u32 << fi.to_u32())) != 0u32 {
+                if !first_c { rj.byte(44u8) }
+                first_c = false
+                rj.str_val(t.rig.feet[fi].node)
+            }
+        }
+        rj.raw("]}")
+        if !page.push_pose(rj.into_str()) { break }
+    }
+    let cnt = page.count
+    (page.finish(), total, cnt)
+}

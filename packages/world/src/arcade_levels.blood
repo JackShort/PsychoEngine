@@ -1,0 +1,387 @@
+/// Switches levels, and streams the cells around the players.
+namespace world
+
+/// Active level summary for `Run.seen()` (`null` or `[id, entered]`).
+@cold
+pub fn Arcade.seen_level_json(a: Arcade) -> str {
+    match a.runtime.levels {
+        .Some(lv) => lv.seen_json()
+        .None => "null"
+    }
+}
+
+/// Switches a multi-level `Arcade` to `target_level`, carrying over specified actors'
+/// poses, physics velocities, and custom components (`carry` + level camera!).
+pub fn Arcade.switch_level(
+    mut a: Arcade,
+    project: Project,
+    target_level: str,
+    carry_ids: [str],
+    tick: u32,
+) -> Result<(), str> {
+    let .Some(play) = project.game.play else { return .Err("project has no game.play") }
+    let .Some(plan) = play.levels else { return .Err("project has no game.play.levels") }
+    let next_grid_opt: Option<CellGrid> = .None
+    let next_stream_opt: Option<StreamLive> = .None
+    let indices: Vec<u64> = if plan.streamed {
+        let g_opt: Option<CellGrid> = match a.runtime.levels {
+            .Some(lv0) => match lv0.grid {
+                .Some(kept) => .Some(kept.clone())
+                .None => plan.build_cell_grid()?
+            }
+            .None => plan.build_cell_grid()?
+        }
+        let .Some(grid) = g_opt else { return .Err("streamed level plan missing cell grid") }
+        let cell = match grid.find_origin(target_level) {
+            .Some(c) => c
+            .None => match stream_parse_cell(target_level) {
+                .Some(c) => c
+                .None => return .Err("unknown streamed level ${target_level}")
+            }
+        }
+        if grid.stream is .Some(sc) {
+            if sc.extent is .Some(ext) {
+                if !ext.contains(cell) { return .Err("streamed target cell ${target_level} outside extent") }
+            }
+        }
+        let st = StreamLive.open(project, plan, grid, cell)?
+        let res = Vec.with_capacity<CellCoord>(st.cells.len())
+        for ci in 0u64..st.cells.len() { res.push(st.cells[ci].cell) }
+        let idxs = stream_resident_indices(st.layout.view_of(), res.view_of())
+        next_grid_opt = .Some(move grid)
+        next_stream_opt = .Some(move st)
+        move idxs
+    } else {
+        project.level_entities(plan, target_level)?
+    }
+
+    let camera_transfer: Option<Lens> = if a.runtime.levels is .Some(old) { old.carried_camera(a.camera, target_level)? } else { .None }
+    // Capture carried actors' live poses & body velocities before rebuilding level
+    let carried_poses = pe_codec.SortedMap.new<ActorPose>()
+    let carried_vel = pe_codec.SortedMap.new<([f32; 3], [f32; 3])>()
+    for i in 0u64..carry_ids.len() {
+        let cid = carry_ids[i]
+        let stop = false
+        if a.poses.get_view(cid) is .Some(p) {
+            let pose = p.clone_pose()
+            if a.runtime.levels is .Some(old) {
+                let placement = old.pending_places.get_view(cid)
+                if placement is .Some(place) && place.translation is .Some(t) { pose.at.translation = t }
+                else if old.pending_rebase { pose.at.translation = old.rebase_point(target_level, pose.at.translation)? }
+                if old.pending_rebase { old.rebase_staged(target_level, mut pose.look)? }
+                if placement is .Some(place) {
+                    if place.rotation is .Some(q) { pose.at.rotation = q }
+                    stop = place.stop
+                }
+            }
+            let _ = carried_poses.insert(cid.clone(), move pose)
+        }
+        if a.physics.pose(cid) is .Some(bp) {
+            let zero = [0.0f32, 0.0f32, 0.0f32]
+            let _ = carried_vel.insert(cid.clone(), if stop { (zero, zero) } else { (bp.velocity, bp.angular_velocity) })
+        }
+    }
+
+    if !plan.streamed { next_grid_opt = plan.build_cell_grid()? }
+    let terrain = project.level_ground(plan, target_level, next_grid_opt, next_stream_opt)?
+    let budgets = project.budgets()
+    let phys = Physics.with_body_limit(play.physics.clone_config(), budgets.world.bodies)?
+    phys.limit_pairs(budgets.world.pairs)
+    let sdk = SdkStore.new(target_level)
+    let placement = project.shared_placement(target_level)?
+    let setup = ActorSetup.read(project, mut sdk)
+    let spots = pe_codec.SortedMap.new<str>()
+    let policies = pe_codec.SortedMap.new<str>()
+    let slots = setup.roster.count(project, indices.view_of())
+    if !setup.roster.legacy_view { check_script_slots(slots, budgets.simulation.sdk_slots)? }
+    let names = Vec.with_capacity<str>(slots)
+    let poses = Vec.with_capacity<Option<ActorPose>>(slots)
+    let locals = pe_codec.SortedMap.new<Transform>()
+
+    for k in 0u64..indices.len() {
+        let idx = indices[k]
+        let e = project.scene.entities[idx]
+        if !setup.roster.includes(e) { continue }
+        let wp = stream_member_pose(project, terrain, next_stream_opt, next_grid_opt, idx, .None, placement.offset(idx))?
+        if carried_poses.get_view(e.id) is .Some(cp) { wp = cp.at }
+        let (pose, actor) = setup.instantiate(e, wp)
+        let spot = ActorSpot.of(wp, actor.active)
+        if carried_poses.get_view(e.id) is .Some(cp) {
+            poses.push(.Some(cp.clone_pose()))
+            if a.sdk.find_actor(e.id) is .Some(held) {
+                actor = a.sdk.actor(held).to_owned()
+                spot = ActorSpot { translation: wp.translation, rotation: wp.rotation, ..a.sdk.spot(held) }
+            }
+        } else { poses.push(move pose) }
+        names.push(e.id.clone())
+        if setup.roster.live_links() && e.parent is .Some(_) { let _ = locals.insert(e.id.clone(), e.transform) }
+        if e.plugin_data.get_view("npc.Spot") is .Some(sv) { let _ = spots.insert(e.id.clone(), sv.to_owned()) }
+        if e.plugin_data.get_view("npc.Policy") is .Some(pv) { let _ = policies.insert(e.id.clone(), pv.to_owned()) }
+        let enabled = actor.active
+        sdk.register_actor(move actor, spot)
+        if e.body is .Some(b) {
+            phys.insert(e.id, b, wp.translation, wp.rotation)?
+            if !enabled { phys.apply(e.id, .Enabled { enabled: false })? }
+            if carried_vel.get_view(e.id) is .Some(vv) {
+                if !(b.kind is .Static) {
+                    let _ = phys.apply(e.id, .Velocity { v: vv.0 })
+                    let _ = phys.apply(e.id, .AngularVelocity { w: vv.1 })
+                }
+            }
+        }
+    }
+    project.install_cell_solids(mut phys, terrain, target_level)?
+    phys.check_links()?
+    for k in 0u64..indices.len() {
+        let idx = indices[k]
+        let e = project.scene.entities[idx]
+        if !setup.roster.includes(e) { continue }
+        let .Some(spec) = e.soft_body else { continue }
+        let wp = stream_member_pose(project, terrain, next_stream_opt, next_grid_opt, idx, .None, placement.offset(idx))?
+        if carried_poses.get_view(e.id) is .Some(cp) { wp = cp.at }
+        let entry = spec.instantiate(e.id, wp, phys)?
+        phys.insert_softbody_entry(move entry)?
+    }
+
+    if !plan.streamed && !carry_ids.is_empty() && next_grid_opt is .Some(grid) && a.runtime.levels is .Some(old) {
+        phys.transfer_cell_contacts(a.physics, grid, old.active_level, target_level, carry_ids, old.pending_places)?
+    }
+
+    if plan.scene_environment(target_level)? is .Some(env) {
+        a.enter_environment(env)
+    } else if a.runtime.levels is .Some(prev) && plan.scene_environment(prev.active_level)? is .Some(_) {
+        a.enter_environment(project.game.environment)
+    }
+    a.physics = move phys
+    a.terrain = move terrain
+    a.sdk_on = setup.enabled
+    a.runtime.spots = move spots
+    a.runtime.policies = move policies
+    a.sdk = move sdk
+    a.telemetry.limits = budgets.simulation
+    if !setup.roster.legacy_view { a.telemetry.record_slots(slots) }
+    let old_poses = std.mem.replace(mut a.poses, Poses.of(move names, move poses))
+    a.runtime.flights = a.runtime.flights.renumbered(old_poses, a.poses)
+    for i in 0u64..carry_ids.len() { a.poses.carry_clock(old_poses, carry_ids[i]) }
+    a.poses.jumped()
+    a.open_plant_bends(project, indices)?
+    a.open_emitters(project, indices, tick)
+    a.locals = move locals
+    a.locals_revision += 1u64
+    a.set_links(setup.roster.links(project, indices.view_of()))
+    check_hit_regions(project)?
+    a.animated_catalog = AnimatedCatalog.from_project(project)
+    a.timelines = Timelines.from_project_entities(project, indices.view_of())
+
+    // Opening camera of target level (stands at `indices[0]` for discrete levels, or first camera for streamed)
+    for ci in 0u64..indices.len() {
+        let cam_e = project.scene.entities[indices[ci]]
+        if cam_e.camera is .Some(cam) {
+            let lens = Lens.opening(project.position(cam_e), cam.target, cam.fov)
+            lens.translate_opening(placement.offset(indices[ci]))
+            lens.reference_aspect = cam.reference_aspect
+            lens.near_meters = cam.near_meters
+            lens.far_meters = cam.far_meters
+            lens.cut = true
+            a.camera = lens
+            a.previous_camera = lens
+            break
+        }
+    }
+    if camera_transfer is .Some(carried) {
+        a.camera = carried
+        a.previous_camera = carried
+    }
+    let transitions = match a.runtime.levels { .Some(lv) => lv.transitions + 1u32, .None => 1u32 }
+    if a.runtime.levels is .Some(lv0) {
+        let lv = lv0.clone()
+        lv.active_level = target_level.clone()
+        lv.entered_tick = tick
+        lv.transitions = transitions
+        lv.loader.active_level = target_level.clone()
+        lv.loader.phase = .Activated
+        lv.loader.pending = .None
+        lv.pending_carry.clear()
+        lv.pending_camera = false
+        lv.pending_rebase = false
+        lv.pending_places = pe_codec.SortedMap.new<CellPlacement>()
+        if plan.streamed {
+            lv.grid = move next_grid_opt
+            lv.stream = move next_stream_opt
+            lv.frame_shift = [0.0f64, 0.0f64, 0.0f64]
+        }
+        if lv.grid is .Some(g) { lv.cells.transfer(g, target_level, tick)? }
+        lv.cells.continuous_camera = camera_transfer is .Some(lens) && !lens.cut
+        lv.enter_references(a.poses, carry_ids, tick)?
+        a.runtime.levels = .Some(move lv)
+    } else {
+        a.runtime.levels = .Some(LevelRuntime {
+            active_level: target_level.clone(), entered_tick: tick, loader: LevelLoaderMachine.new(target_level)
+            pending_carry: Vec.new<str>(), grid: move next_grid_opt, stream: move next_stream_opt
+            frame_shift: [0.0f64, 0.0f64, 0.0f64], transitions
+        })
+    }
+    a.center_cells()?
+    a.open_stamps(project, tick)?
+    a.save_level_generations(tick, carry_ids)?
+    .Ok(())
+}
+
+/// Steps a streamed cell world (`tests/e2e/levels_stream.py`): updates resident cells around focus
+/// actors, spawns newly entered cells, unloads departed cells, and performs atomic floating-origin
+/// rebase shifting ALL poses, physics bodies, and the camera when focus crosses `recenter` cells!
+pub fn Arcade.step_stream_levels(mut a: Arcade, project: Project, tick: u32) -> Result<Option<StreamStepDelta>, str> {
+    let events: Vec<SimEvent> = []
+    a.stream_and_record(project, tick, mut events)
+}
+
+/// Hosts with an outer rollback transaction have already finished their
+/// pose and emitter tick when they commit a stream change.
+pub fn Arcade.stream_and_record(mut a: Arcade, project: Project, tick: u32, mut events: Vec<SimEvent>) -> Result<Option<StreamStepDelta>, str> {
+    let delta = a.stream_tick(project, tick, mut events)?
+    a.complete_stream(project, delta)
+    .Ok(move delta)
+}
+
+/// Called before publishing any staged gameplay or plugin state.
+fn Arcade.stream_project<P: PluginSet>(
+    mut a: Arcade, project: Option<Project>, mut plugins: P, tick: u32, mut events: Vec<SimEvent>,
+) -> Result<Option<StreamStepDelta>, str> {
+    let .Some(proj) = project else { return .Ok(.None) }
+    let delta = a.stream_tick(proj, tick, mut events)?
+    // #if pe-vegetation
+    if a.plant_pending { a.seed_plant_contacts(plugins)? }
+    // #endif pe-vegetation
+    if delta is .Some(change) && change.rebased_shift is .Some(d) {
+        PluginSet.shift_frame(mut plugins, [-d.x.to_f32(), -d.y.to_f32(), -d.z.to_f32()])?
+    }
+    .Ok(move delta)
+}
+
+pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events: Vec<SimEvent>) -> Result<Option<StreamStepDelta>, str> {
+    let .Some(lv0) = a.runtime.levels else { return .Ok(.None) }
+    let lv = lv0.clone()
+    let .Some(grid) = lv.grid else { return .Ok(.None) }
+    let .Some(sc) = grid.stream else { return .Ok(.None) }
+    let .Some(st) = move lv.stream.take() else { return .Ok(.None) }
+    // Idempotent per tick: avoids double-admitting `loadsPerTick` if a caller also invokes
+    // `step_stream_levels` after `Run.step` already stepped the streaming window on `tick`.
+    if tick > 0u32 {
+        for ci in 0u64..st.cells.len() {
+            if st.cells[ci].since == tick { return .Ok(.None) }
+        }
+        if !st.released.is_empty() && st.released[st.released.len() - 1u64].tick == tick {
+            return .Ok(.None)
+        }
+    }
+
+    // Primary focus controls the floating origin. Additional actors extend
+    // the live window without steering the frame.
+    let foci = Vec.new<CellAddress>()
+    let primary = if grid.focus is .Some(id) {
+        let .Some(p) = a.poses.get_view(id) else { return .Err("stream focus actor missing") }
+        p.at.translation
+    } else { a.camera.eye }
+    foci.push(CellAddress.new(st.origin, primary, grid.size)?)
+    for i in 0u64..sc.focus.len() {
+        if a.poses.get_view(sc.focus[i]) is .Some(p) {
+            foci.push(CellAddress.new(st.origin, p.at.translation, grid.size)?)
+        }
+    }
+    let old_origin = st.origin
+    let old_changes = st.changes
+    let old_span = st.ground_span()
+    let delta = st.step_focus(grid, sc, foci.view_of(), tick)
+    let stamped: Option<Project> = if st.needs_stamps(a, delta, grid.size, old_origin) {
+        .Some(st.stamp_scope(project, grid, delta.removed.view_of())?)
+    } else { .None }
+    let departed = match stamped {
+        .Some(scope) => a.release_stream_members(scope, grid, sc, old_origin, mut st, delta, tick, mut events)?
+        .None => a.release_stream_members(project, grid, sc, old_origin, mut st, delta, tick, mut events)?
+    }
+    if (delta.rebased_shift is .Some(_) || old_span != st.ground_span())
+        && project.game.play is .Some(play) && play.levels is .Some(plan) {
+        a.terrain = project.window_ground(plan, grid, st.origin, st.ground_span(), lv.active_level)?
+    }
+    // Apply floating-origin rebase shift to all poses, physics bodies, and camera!
+    if delta.rebased_shift is .Some(shift) {
+        let dx = shift.x.to_f32()
+        let dy = shift.y.to_f32()
+        let dz = shift.z.to_f32()
+        if a.navigation.take() is .Some(agents) {
+            agents.shift([-dx, -dy, -dz])
+            a.navigation = .Some(move agents)
+        }
+        a.runtime.shift_decals([-dx, -dy, -dz])
+        a.shift_flights([-dx, -dy, -dz])
+        lv.frame_shift = [lv.frame_shift[0u64] + shift.x, lv.frame_shift[1u64] + shift.y, lv.frame_shift[2u64] + shift.z]
+        // Shift camera
+        a.camera.eye = [a.camera.eye[0u64] - dx, a.camera.eye[1u64] - dy, a.camera.eye[2u64] - dz]
+        a.camera.target = [a.camera.target[0u64] - dx, a.camera.target[1u64] - dy, a.camera.target[2u64] - dz]
+        if a.camera.probe_target is .Some(p) {
+            a.camera.probe_target = .Some([p[0u64] - dx, p[1u64] - dy, p[2u64] - dz])
+        }
+        if a.previous_camera.probe_target is .Some(p) {
+            a.previous_camera.probe_target = .Some([p[0u64] - dx, p[1u64] - dy, p[2u64] - dz])
+        }
+        a.previous_camera.eye = [a.previous_camera.eye[0u64] - dx, a.previous_camera.eye[1u64] - dy, a.previous_camera.eye[2u64] - dz]
+        a.previous_camera.target = [a.previous_camera.target[0u64] - dx, a.previous_camera.target[1u64] - dy, a.previous_camera.target[2u64] - dz]
+        a.camera.shift_subjects([dx, dy, dz])
+        a.previous_camera.shift_subjects([dx, dy, dz])
+        let own_cuts = a.runtime.cuts_between(tick, tick)
+        a.runtime.shift_cameras([dx, dy, dz], tick)
+        // Shift all poses & SDK actors
+        let np = a.poses.len()
+        for pi in 0u64..np {
+            let at: Presentation = a.poses.shown_at(pi).at
+            at.translation = [at.translation[0u64] - dx, at.translation[1u64] - dy, at.translation[2u64] - dz]
+            a.poses.put_at(pi, at)
+        }
+        for ai in 0u64..a.sdk.actor_count() {
+            let t = a.sdk.spot(ai).translation
+            let own = a.sdk.edit_spot(ai)
+            own[0u64].translation = [t[0u64] - dx, t[1u64] - dy, t[2u64] - dz]
+        }
+        a.shift_sound_sources([-dx, -dy, -dz], [-shift.x, -shift.y, -shift.z])
+        a.shift_plant_bends(pe_math.vec3(-dx, -dy, -dz))
+        for i in 0u64..a.runtime.bends.len() {
+            pe_plugin.shift_place(mut a.runtime.bends[i].center, [-dx, -dy, -dz])
+        }
+        a.camera.cut = true
+        let detail = JsonBuf.with_capacity(96u64)
+        detail.push_raw(r#"{"from":"#)
+        detail.cell(old_origin)
+        detail.push_raw(r#","to":"#)
+        detail.cell(st.origin)
+        detail.push_raw(r#","shift":"#)
+        detail.push_f32_3([-dx, -dy, -dz])
+        if !own_cuts.is_empty() {
+            detail.push_raw(r#","cuts":"#)
+            detail.push_raw(own_cuts)
+        }
+        detail.push_byte(125u8)
+        events.push(SimEvent.new(tick, "level.rebased", detail.into_str()))
+        a.physics.shift_frame([-dx, -dy, -dz])?
+        if a.archetype_ecs.take() is .Some(ecs) {
+            let own = ecs.edit()
+            own[0u64].shift_origin([-dx, -dy, -dz])
+            a.archetype_ecs = .Some(move ecs)
+        }
+        a.shift_movers([-dx, -dy, -dz])
+    }
+
+    if departed || !delta.added.is_empty() || !delta.removed.is_empty() {
+        match stamped {
+            .Some(scope) => a.load_stream_members(scope, grid, mut st, delta, tick, mut events)?
+            .None => a.load_stream_members(project, grid, mut st, delta, tick, mut events)?
+        }
+    }
+    if st.layout.len() > project.scene.entities.len() { st.layout.truncate(project.scene.entities.len()) }
+    if departed && old_changes == st.changes { st.changes += 1u32 }
+    if st.changes != old_changes { st.changed(tick, delta) }
+    if departed || !delta.added.is_empty() || !delta.removed.is_empty() { lv.stream_generations(a.sdk) }
+    lv.cells.origin = st.origin
+    lv.stream = .Some(move st)
+    a.runtime.levels = .Some(move lv)
+    .Ok(.Some(move delta))
+}

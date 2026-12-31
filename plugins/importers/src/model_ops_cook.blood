@@ -1,0 +1,474 @@
+/// Cooks an imported scene into a model file.
+namespace pe_importers
+
+/// Cooks an `ImportedScene` into a fully validated, roundtrip-verified `art.ModelFile` (`VMD1`).
+pub fn cook_scene_to_model_file(
+    move scene: ImportedScene,
+    settings_json: str,
+) -> CookedModelOutput fails { ImportError } {
+    cook_scene_to_model_file_with<SeqExec>(SeqExec {}, move scene, settings_json)?
+}
+
+fn cook_scene_to_model_file_with<E: ImpExec + Copy>(
+    exec: E,
+    move scene: ImportedScene,
+    settings_json: str,
+) -> CookedModelOutput fails { ImportError } {
+    let settings = if settings_json.is_empty() {
+        std.json.object().finish()
+    } else {
+        std.json.Value.parse(settings_json) catch { _ => std.json.object().finish() }
+    }
+    let preparing = import_preparation(settings)
+    if settings.get_view("surface") is .Some(_) {
+        fail .InvalidData { reason: "select a project surface through models.prepare" }
+    }
+    if settings.get_view("rig") is .Some(rig) && rig.get_view("weightCopies") is .Some(_)
+        && (settings.get_view("topology") is .Some(_) || settings.get_view("uv") is .Some(_)) {
+        fail .InvalidData { reason: "rig.weightCopies requires authored mesh topology and UVs. Omit settings.topology and settings.uv" }
+    }
+    let keep_morphs = mo_json_bool(settings, "morphs", true)
+    let levels = ImportLevels.read(settings)?
+    let _ = spatial_chunks_enabled(settings)?
+    let _ = art_cook.ClusterSettings.resolve(settings) catch { e => fail .InvalidData { reason: "$e" } }
+    let weld_verts = mo_json_bool(settings, "weldVertices", true)
+    let gen_tangents = mo_json_bool(settings, "generateTangents", true)
+
+    let input_triangles = scene.total_triangles()
+    if scene.meshes.is_empty() {
+        fail .InvalidData { reason: "cannot cook empty scene with zero meshes" }
+    }
+
+    // 1. Build topologically sorted `world.Rig`
+    let (old_to_new, new_to_old) = mo_topo_sort_nodes(scene.nodes.view_of())
+    let rig = world.Rig.none()
+    for ni in 0u64..new_to_old.len() {
+        let oi = new_to_old[ni]
+        let sn = scene.nodes[oi]
+        let parent: Option<u64> = match sn.parent {
+            .Some(op) => {
+                let np = old_to_new[op.to_u64()]
+                if np < ni { .Some(np) } else { .None }
+            }
+            .None => .None
+        }
+        let q = pe_math.Quat.from_array(sn.local.rotation).normalize_or_identity()
+        let rest = world.BoneTrs {
+            translation: sn.local.translation
+            rotation: q.to_array()
+            scale: sn.local.scale
+        }
+        let mat_opt: Option<pe_math.Mat4> = match sn.matrix {
+            .Some(m) => .Some(pe_math.Mat4.from_cols_array(m))
+            .None => .None
+        }
+        rig.nodes.push(world.RigNode {
+            name: if sn.name.is_empty() { "node_${ni}" } else { "${sn.name}" }
+            parent
+            rest
+            matrix: mat_opt
+        })
+    }
+
+    // Skins
+    for si in 0u64..scene.skins.len() {
+        let sk = scene.skins[si]
+        let joints = Vec.with_capacity<u64>(sk.joints.len())
+        let invs = Vec.with_capacity<pe_math.Mat4>(sk.joints.len())
+        for ji in 0u64..sk.joints.len() {
+            let old_j = sk.joints[ji].to_u64()
+            let new_j = if old_j < old_to_new.len() { old_to_new[old_j] } else { 0u64 }
+            joints.push(new_j)
+            let ibm = if ji < sk.inverse_bind_matrices.len() {
+                pe_math.Mat4.from_cols_array(sk.inverse_bind_matrices[ji])
+            } else {
+                pe_math.Mat4.identity()
+            }
+            invs.push(ibm)
+        }
+        if !joints.is_empty() {
+            rig.skins.push(world.RigSkin { joints: move joints, inverse: move invs })
+        }
+    }
+
+    // Collect morph rows per node (strictly sorted by new node index!)
+    let node_morph_mesh = Vec.filled<i64>(rig.nodes.len(), -1i64)
+    if keep_morphs {
+        for mi in 0u64..scene.meshes.len() {
+            let m = scene.meshes[mi]
+            if m.morph_targets.is_empty() { continue }
+            let new_node: u64 = match m.node_index {
+                .Some(on) => if on.to_u64() < old_to_new.len() { old_to_new[on.to_u64()] } else { 0u64 }
+                .None => {
+                    // Ensure a node exists for morphs
+                    if rig.nodes.is_empty() {
+                        rig.nodes.push(world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+                    }
+                    0u64
+                }
+            }
+            if new_node < node_morph_mesh.len() && node_morph_mesh[new_node] < 0i64 {
+                node_morph_mesh[new_node] = mi.to_i64()
+            }
+        }
+        for ni in 0u64..node_morph_mesh.len() {
+            let mi_i = node_morph_mesh[ni]
+            if mi_i < 0i64 { continue }
+            let m = scene.meshes[mi_i.to_u64()]
+            let sn_w = if ni < new_to_old.len() { scene.nodes[new_to_old[ni]].morph_weights.view_of() } else { Vec.new<f32>().view_of() }
+            let targets = Vec.with_capacity<world.MorphTarget>(m.morph_targets.len())
+            for ti in 0u64..m.morph_targets.len() {
+                let mt = m.morph_targets[ti]
+                let w = if ti < sn_w.len() { sn_w[ti] } else { mt.rest_weight }
+                let clamped_w = pe_math.f32_clamp(w, -world.VISUAL_MORPH_LIMIT, world.VISUAL_MORPH_LIMIT)
+                let tname = if mt.name.is_empty() { "target_${ti}" } else { "${mt.name}" }
+                targets.push(world.MorphTarget { name: tname, weight: clamped_w, wrinkle: [0.0f32; 4] })
+            }
+            rig.morphs.push(world.MorphRow { node: ni, targets: move targets })
+        }
+    }
+
+    // 2. Build clip keys into `base_stream.keys` & `rig.clips`
+    let base_stream = art.VisualStream.new()
+    for ci in 0u64..scene.animations.len() {
+        let clip = scene.animations[ci]
+        let out_chans = Vec.new<world.RigChannel>()
+        let max_len = clip.duration
+        for chi in 0u64..clip.channels.len() {
+            let ch = clip.channels[chi]
+            if ch.key_count == 0u32 { continue }
+            let new_node = if ch.node.to_u64() < old_to_new.len() { old_to_new[ch.node.to_u64()] } else { continue }
+            let rpath: world.RigPath = match ch.path {
+                .Translation => .Translation
+                .Rotation => .Rotation
+                .Scale => .Scale
+                .Weights { first_target } => {
+                    if !keep_morphs { continue }
+                    // Ensure node has this morph target
+                    let has_t = false
+                    for mri in 0u64..rig.morphs.len() {
+                        if rig.morphs[mri].node == new_node && first_target.to_u64() < rig.morphs[mri].targets.len() {
+                            has_t = true; break
+                        }
+                    }
+                    if !has_t { continue }
+                    .Weights { first: first_target.to_u32() }
+                }
+            }
+            // Skip TRS channel on nodes with fixed matrix
+            if !(rpath is .Weights { .. }) && rig.nodes[new_node].matrix is .Some(_) { continue }
+            let rcurve: world.RigCurve = match ch.curve {
+                .Step => .Step
+                .Linear => .Linear
+                .CubicSpline => .Cubic
+            }
+            let stride: u64 = if rcurve == .Cubic { 3u64 } else { 1u64 }
+            let first_k = base_stream.keys.len()
+            let added: u64 = 0u64
+            let last_t: f32 = -1.0f32
+            let src_first = ch.first_key.to_u64()
+            let kc = ch.key_count.to_u64()
+            for ki in 0u64..kc {
+                let idx = src_first + ki * stride
+                if idx + stride > clip.keys.len() { break }
+                let t = clip.keys[idx + stride / 2u64].time
+                if t < 0.0f32 { t = 0.0f32 }
+                if t <= last_t { continue }
+                last_t = t
+                if t > max_len { max_len = t }
+                for s in 0u64..stride {
+                    let kv = clip.keys[idx + s].value
+                    if rpath == .Rotation && s == stride / 2u64 {
+                        kv = pe_math.Quat.from_array(kv).normalize_or_identity().to_array()
+                    }
+                    if rpath is .Weights { .. } {
+                        for lane in 0u64..4u64 {
+                            kv[lane] = pe_math.f32_clamp(kv[lane], -world.VISUAL_MORPH_LIMIT, world.VISUAL_MORPH_LIMIT)
+                        }
+                    }
+                    base_stream.keys.push(world.RigKey { time: t, value: kv })
+                }
+                added += 1u64
+            }
+            if added > 0u64 {
+                out_chans.push(world.RigChannel {
+                    node: new_node
+                    path: rpath
+                    curve: rcurve
+                    first: first_k
+                    count: added
+                })
+            }
+        }
+        if !out_chans.is_empty() {
+            let cname = if clip.name.is_empty() { "clip_${ci}" } else { "${clip.name}" }
+            rig.clips.push(world.RigClip { name: cname, length: max_len, channels: move out_chans })
+        }
+    }
+
+    // 3. Cook materials (once per unique scene material) into `ModelMapPool` + shading/relief/groom
+    let img_cache = ModelImageCache.new(scene.images.len())
+    let map_pool = ModelMapPool.new()
+    let cooked_mats = Vec.with_capacity<Option<CookedMaterialEntry>>(scene.materials.len())
+    for _ in 0u64..scene.materials.len() { cooked_mats.push(.None) }
+    let relief_reports = Vec.new<(str, std.json.Value)>()
+    let default_cooked: Option<CookedMaterialEntry> = .None
+
+    for mi in 0u64..scene.meshes.len() {
+        let m = scene.meshes[mi]
+        if m.positions.is_empty() || m.indices.len() < 3u64 { continue }
+        if m.material_index is .Some(mti) && mti.to_u64() < scene.materials.len() {
+            let idx = mti.to_u64()
+            if cooked_mats[idx] is .None {
+                let entry = cook_scene_pbr_material(
+                    scene.materials[idx], scene.images.view_of(), mut img_cache, mut map_pool, settings, .Some(scene),
+                )?
+                if entry.relief_report is .Some((rn, rv)) {
+                    relief_reports.push((rn.clone(), rv.clone()))
+                }
+                cooked_mats[idx] = .Some(move entry)
+            }
+        } else if default_cooked is .None {
+            let entry = cook_pbr_material(
+                PbrMaterial.default_named("material"), scene.images.view_of(), mut img_cache, mut map_pool, settings,
+            )?
+            default_cooked = .Some(move entry)
+        }
+    }
+
+    // 3b. Prepare piece geometry & grow hair strands where `groom` is configured
+    if !levels.between.is_empty() && !rig.morphs.is_empty() {
+        fail .InvalidData { reason: "levels needs a model without blend shapes and baked UVs" }
+    }
+    let source = SourceGeometry { rows: [] }
+    let draft = art.Model.none()
+    let merge_static = !preparing && mo_json_bool(settings, "mergeStatic", true)
+        && rig.clips.is_empty() && rig.morphs.is_empty() && rig.skins.is_empty()
+    let transforms = if merge_static { rig.at_rest() } else { Vec.new<pe_math.Mat4>() }
+    let source_nodes = rig.nodes.len()
+    let cook = LevelCook.new(merge_static, input_triangles)
+    // Fit the complete source before reduction moves or drops extrema.
+    // Respect source stage scale & up-axis (e.g. OpenUSD default `metersPerUnit = 0.01`, `upAxis = Z`).
+    let stage_basis = pe_math.Mat4.from_scale(pe_math.Vec3.splat(scene.meters_per_unit))
+        .mul_mat4(up_axis_rotation(scene.up_axis))
+    let has_stage_basis = stage_basis != pe_math.Mat4.identity()
+    let basis = if merge_static {
+        mo_fit_basis(settings, stage_basis) catch {
+            pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
+            _ => fail .InvalidData { reason: "invalid model transform" }
+        }
+    } else { stage_basis }
+    let source_lo = pe_math.Vec3.splat(std.f32.MAX)
+    let source_hi = pe_math.Vec3.splat(-std.f32.MAX)
+    let any_groom = false
+    let groom_total = GroomSummary.zero()
+
+    let active_mesh_count = 0u64
+    let any_groom_setting = false
+    for mi in 0u64..scene.meshes.len() {
+        let m = scene.meshes[mi]
+        if m.positions.is_empty() || m.indices.len() < 3u64 { continue }
+        active_mesh_count += 1u64
+        if m.material_index is .Some(mti) && mti.to_u64() < cooked_mats.len() {
+            if cooked_mats[mti.to_u64()] is .Some(cm) && cm.groom is .Some(_) { any_groom_setting = true }
+        } else if default_cooked is .Some(cm) && cm.groom is .Some(_) {
+            any_groom_setting = true
+        }
+    }
+
+    if !preparing && !any_groom_setting && active_mesh_count >= 2u64 && input_triangles >= 512u64 {
+        let jobs = Vec.with_capacity<PieceCookJob>(active_mesh_count)
+        for mi in 0u64..scene.meshes.len() {
+            let m = scene.meshes[mi]
+            if m.positions.is_empty() || m.indices.len() < 3u64 { continue }
+            let has_morphs = keep_morphs && !m.morph_targets.is_empty()
+            let fin = art.Finish {}
+            if m.material_index is .Some(mti) && mti.to_u64() < cooked_mats.len() {
+                if cooked_mats[mti.to_u64()] is .Some(cm) { fin = mo_clone_finish(cm.finish) }
+            } else if default_cooked is .Some(cm) {
+                fin = mo_clone_finish(cm.finish)
+            }
+            let bake_xform: Option<pe_math.Mat4> = .None
+            if merge_static && m.node_index is .Some(original) && original.to_u64() < old_to_new.len() {
+                let mapped = old_to_new[original.to_u64()]
+                if mapped < transforms.len() { bake_xform = .Some(transforms[mapped]) }
+            }
+            let node_opt: Option<u64> = match m.node_index {
+                .Some(on) => if on.to_u64() < old_to_new.len() { .Some(old_to_new[on.to_u64()]) } else { .None }
+                .None => .None
+            }
+            let skin_opt: Option<u64> = match m.skin_index {
+                .Some(sk) => if sk.to_u64() < rig.skins.len() { .Some(sk.to_u64()) } else { .None }
+                .None => .None
+            }
+            if merge_static { node_opt = .None }
+            let name = m.material_name.clone()
+            let targets = if has_morphs {
+                std.mem.replace(mut scene.meshes[mi].morph_targets, Vec.new<MorphTargetData>())
+            } else { Vec.new<MorphTargetData>() }
+            let is_hair = fin.shading is .Some(sh) && sh.family == .Hair
+            jobs.push(PieceCookJob {
+                mesh_index: .Some(mi)
+                raw_targets: move targets
+                node_opt
+                skin_opt
+                material: move fin
+                material_name: move name
+                bake_xform
+                do_tangents: gen_tangents
+                do_weld: merge_static && !has_morphs && weld_verts
+                do_hair_flow: is_hair
+                compute_bounds: merge_static
+            })
+        }
+        let n_jobs = jobs.len()
+        let meshes_v = scene.meshes.view_of()
+        ImpExec.piece_jobs(exec, mut jobs.items.slice_mut(0u64, n_jobs), false, input_triangles, levels, basis, meshes_v)
+        for job in move jobs {
+            if move job.err is .Some(e) { fail e }
+            if merge_static {
+                source_lo = source_lo.min(job.piece_lo)
+                source_hi = source_hi.max(job.piece_hi)
+            }
+            cook.welded += job.welded_count
+            let .Some(pp) = move job.prepared else {
+                fail .InvalidData { reason: "missing cooked model piece" }
+            }
+            push_prepared_piece(mut cook, move pp)
+        }
+    } else {
+        for mi in 0u64..scene.meshes.len() {
+            let m = scene.meshes[mi]
+            if m.positions.is_empty() || m.indices.len() < 3u64 { continue }
+            let fine_verts = m.to_model_vertices()
+            let fine_idx = m.indices.clone()
+            let has_morphs = keep_morphs && !m.morph_targets.is_empty()
+
+            let fin = art.Finish {}
+            let piece_groom: Option<GroomSetting> = .None
+            let mat_idx_opt: Option<u64> = .None
+            if m.material_index is .Some(mti) && mti.to_u64() < cooked_mats.len() {
+                let idx = mti.to_u64()
+                mat_idx_opt = .Some(idx)
+                if cooked_mats[idx] is .Some(cm) {
+                    fin = mo_clone_finish(cm.finish)
+                    piece_groom = cm.groom
+                }
+            } else if default_cooked is .Some(cm) {
+                fin = mo_clone_finish(cm.finish)
+                piece_groom = cm.groom
+            }
+
+            let has_groom_setting = piece_groom is .Some(_)
+            if gen_tangents && !preparing { let _ = art.tangent_generate(mut fine_verts, fine_idx.view_of()) }
+            if merge_static && m.node_index is .Some(original) && original.to_u64() < old_to_new.len() {
+                let mapped = old_to_new[original.to_u64()]
+                if mapped < transforms.len() { bake_piece_transform(mut fine_verts, mut fine_idx, transforms[mapped])? }
+            }
+            if merge_static {
+                let (lo, hi) = fitted_bounds(fine_verts.view_of(), fine_idx.view_of(), basis)
+                source_lo = source_lo.min(lo)
+                source_hi = source_hi.max(hi)
+            }
+            let did_weld = merge_static && !has_morphs && !has_groom_setting && weld_verts
+            if did_weld {
+                cook.welded += weld_model_vertices(mut fine_verts, mut fine_idx)
+            }
+            let is_hair = fin.shading is .Some(sh) && sh.family == .Hair
+            if is_hair {
+                let _ = art_cook.flow_from_uv(mut fine_verts, fine_idx.view_of())
+            }
+
+            let grown_opt: Option<GrownStrandsResult> = match piece_groom {
+                .Some(gset) => {
+                    let pig_v: Option<view GroomPigment> = match mat_idx_opt {
+                        .Some(idx) => match cooked_mats[idx] {
+                            .Some(cm) => match cm.pigment { .Some(p) => .Some(p), .None => .None }
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    mo_groom_grow_piece(fine_verts.view_of(), fine_idx.view_of(), fin, gset, 1.0f32, pig_v)
+                }
+                .None => .None
+            }
+            if grown_opt is .Some(gr) {
+                any_groom = true
+                groom_total.add(gr.summary)
+            }
+
+            let node_opt: Option<u64> = match m.node_index {
+                .Some(on) => if on.to_u64() < old_to_new.len() { .Some(old_to_new[on.to_u64()]) } else { .None }
+                .None => .None
+            }
+            let skin_opt: Option<u64> = match m.skin_index {
+                .Some(sk) => if sk.to_u64() < rig.skins.len() { .Some(sk.to_u64()) } else { .None }
+                .None => .None
+            }
+            if merge_static { node_opt = .None }
+            let name = m.material_name.clone()
+            let targets = if has_morphs {
+                std.mem.replace(mut scene.meshes[mi].morph_targets, Vec.new<MorphTargetData>())
+            } else { Vec.new<MorphTargetData>() }
+            let hair: Option<art.Tress> = if grown_opt is .Some(_) { .Some(.Cards) } else { .None }
+            if preparing {
+                let raw = RawPrimitive { vertices: move fine_verts, indices: move fine_idx, targets: move targets }
+                source.add_original(mut draft, mut base_stream, move raw, move fin, move name, node_opt, skin_opt, hair, move grown_opt)?
+                continue
+            }
+            push_level_piece_with<E>(exec, mut cook, levels, move fine_verts, move fine_idx, move targets, node_opt, skin_opt,
+                move fin, move name, move grown_opt, hair, .None, .None, did_weld && !is_hair)?
+        }
+    }
+    let pixels = if any_groom { groom_total.pixels } else { 0.0f32 }
+    if preparing {
+        draft.rig = move rig
+        draft.strand_pixels = pixels
+        if has_stage_basis { draft.correction = .Some(stage_basis) }
+        let raw = art.ModelFile { model: move draft, stream: move base_stream, detail: art.VisualStream.new(), maps: move map_pool.maps }
+        let groom: Option<GroomSummary> = if any_groom { .Some(move groom_total) } else { .None }
+        return finish_prepared_import_with<E>(exec, move source, move raw, settings, scene, relief_reports.view_of(), groom)?
+    }
+    let fitted = if merge_static {
+        mo_resolve_fit(settings, basis, source_lo, source_hi) catch {
+            pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
+            _ => fail .InvalidData { reason: "invalid model transform" }
+        }
+    } else { (basis, source_lo, source_hi) }
+    let (mf, welded, coarse_error, spatial) = finish_levels_with<E>(exec, move cook, levels, move base_stream,
+        move rig, move map_pool.maps, pixels, settings, .Some(fitted.0))?
+    let (correction, lo, hi) = if merge_static { fitted } else {
+        if has_stage_basis { mf.model.correction = .Some(stage_basis) }
+        mo_compute_fits(mf, settings) catch {
+            pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
+            _ => fail .InvalidData { reason: "invalid model transform" }
+        }
+    }
+    mf.model.correction = .Some(correction)
+    let (motion, locomotion) = import_timing(mut mf, settings, correction, lo)?
+    let vmd1 = mf.write()
+    // Strict self-check: ensure `art.ModelFile.read` accepts our VMD1 with 0 faults!
+    let verified = art.ModelFile.read(vmd1.view_of()) catch {
+        e => fail .ValidationFailed { reason: "cooked VMD1 failed ModelFile.read verification: ${e}" }
+    }
+    // Expose the addressable in-memory model to callers after validating the
+    // same bytes that an independent application will receive.
+    let (mesh_id, _) = compute_model_mesh_ids(verified)
+    verified.model.source = scene.source_file.clone()
+    verified.model.mesh_id = move mesh_id
+    verified.model.vertex_count = verified.stream.vertices.len().to_u32()
+    verified.model.detail_vertex_count = verified.detail.vertices.len().to_u32()
+    let digest = pe_codec.digest(vmd1.view_of())
+    level_warnings(mut scene.warnings, verified, levels)
+    let summary = build_model_report_json(verified, input_triangles, digest, scene.warnings.view_of())
+    let base_report = enrich_import_report(move summary, scene, verified.model, levels,
+        welded, coarse_error, source_nodes, motion, locomotion, lo, hi)
+    let groom_opt_rep: Option<GroomSummary> = if any_groom { .Some(groom_total) } else { .None }
+    let report = mo_attach_report_extras(spatial.attach(move base_report), relief_reports.view_of(), groom_opt_rep)
+    CookedModelOutput {
+        vmd1_bytes: move vmd1
+        digest
+        report_json: std.json.encode(ordered_model_report(report))
+        model_file: move verified
+    }
+}

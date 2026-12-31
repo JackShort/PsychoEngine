@@ -1,0 +1,506 @@
+/// The way of the power, and the mass of the assembled body.
+namespace pe_vehicles
+
+// --- Powertrain DAG routing ---
+
+priv struct CookDistribution {
+    pub driven: Vec<str>
+    pub shares: pe_codec.SortedMap<f64>
+    pub motor: std.json.Value
+    pub drive: std.json.Value
+}
+
+priv fn ck_compatible(from: str, to: str) -> bool {
+    if from == "engine" { return to == "clutch" || to == "gearbox" || to == "differential" || to == "wheel" }
+    if from == "motor" { return to == "gearbox" || to == "differential" || to == "wheel" }
+    if from == "clutch" { return to == "gearbox" }
+    if from == "gearbox" || from == "differential" { return to == "differential" || to == "wheel" }
+    false
+}
+
+priv fn ck_walk_power(parts: std.json.Value, source: str, mut dist: CookDistribution) fails { VehiclesError } {
+    let seen = Vec.new<str>()
+    let sk = Vec.new<str>()
+    let ss = Vec.new<f64>()
+    sk.push(source.clone())
+    ss.push(1.0)
+    let pcount = jlen(parts)
+    while !sk.is_empty() {
+        let last = sk.len() - 1u64
+        let key = sk[last].clone()
+        let share = ss[last]
+        sk.truncate(last)
+        ss.truncate(last)
+        let item = jget(parts, key) ?? jobj_empty()
+        let path = "parts/${key}"
+        if str_vec_contains(seen.view_of(), key) {
+            fail veh_err("${path} has duplicate inputs or a cycle in the power graph")
+        }
+        seen.push(key.clone())
+        if ck_kind(item) == "wheel" {
+            let _ = dist.shares.insert(key.clone(), share)
+            dist.driven.push(key.clone())
+            continue
+        }
+        let outputs_val = jget(item, "outputs") ?? jnull()
+        let out_items = match outputs_val {
+            .List { items } => {
+                if items.len() == 0u64 || items.len() > pcount {
+                    fail veh_err("${path}/outputs needs a list of distinct destinations")
+                }
+                let v = Vec.with_capacity<std.json.Value>(items.len())
+                for i in 0u64..items.len() { v.push(jclone(items[i])) }
+                move v
+            }
+            _ => fail veh_err("${path}/outputs needs a list of distinct destinations")
+        }
+        let factors = Vec.new<f64>()
+        if jget(item, "weights") is .Some(wv) {
+            match wv {
+                .List { items } => {
+                    if items.len() > 0u64 && items.len() != out_items.len() {
+                        fail veh_err("${path}/weights needs one weight per output")
+                    }
+                    for i in 0u64..items.len() {
+                        factors.push(ck_number(items[i], "${path}/weights/${i}", 1.0e-300, 1.0e300)?)
+                    }
+                }
+                _ => fail veh_err("${path}/weights needs an array")
+            }
+        }
+        if factors.is_empty() {
+            for _i in 0u64..out_items.len() { factors.push(1.0) }
+        }
+        let total = 0.0
+        for i in 0u64..factors.len() { total = total + factors[i] }
+        if !std.f64.is_finite(total) || total <= 0.0 {
+            fail veh_err("${path}/weights exceeds the numeric range")
+        }
+        let on = out_items.len()
+        for rev in 0u64..on {
+            let i = on - 1u64 - rev
+            let edge_path = "${path}/outputs/${i}"
+            let next = ck_name(out_items[i], edge_path)?
+            let .Some(target) = jget(parts, next) else {
+                fail veh_err("${edge_path} references missing part ${next}")
+            }
+            if !ck_compatible(ck_kind(item), ck_kind(target)) {
+                fail veh_err("${edge_path} cannot connect ${ck_kind(item)} to ${ck_kind(target)}")
+            }
+            sk.push(next.clone())
+            ss.push(share * factors[i] / total)
+        }
+    }
+    let pkeys = jkeys(parts)
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        let p = jget(parts, k) ?? jobj_empty()
+        if ck_powers(ck_kind(p)) && !str_vec_contains(seen.view_of(), k) {
+            fail veh_err("parts/${k} is disconnected from the power source")
+        }
+    }
+}
+
+priv fn ck_compile_gearing(mut d: std.json.Value, g: std.json.Value, path: str) fails { VehiclesError } {
+    let ratios = match jget(g, "ratios") ?? jnull() {
+        .List { items } => {
+            if items.len() == 0u64 || items.len() > MAX_GEARS {
+                fail veh_err("${path}/ratios requires at least one gear")
+            }
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                let _ = ck_number(items[i], "${path}/ratios/${i}", 0.01, 100.0)?
+                out.push(jclone(items[i]))
+            }
+            move out
+        }
+        _ => fail veh_err("${path}/ratios requires at least one gear")
+    }
+    let _ = ck_within(g, path, "finalDrive", 0.01, 100.0)?
+    let _ = ck_within(g, path, "reverse", 0.01, 100.0)?
+    let gear = ck_within(g, path, "gear", -1.0, ratios.len().to_f64())?
+    if gear != std.f64.trunc(gear) { fail veh_err("${path}/gear needs an integer") }
+    let _ = ck_integer(jget(g, "shiftTicks") ?? jnull(), "${path}/shiftTicks", 0u32, 300u32)?
+    let _ = ck_integer(jget(g, "lockout") ?? jnull(), "${path}/lockout", 0u32, 600u32)?
+    if j_as_bool(jget(g, "automatic") ?? jnull()).is_none() || ck_num_at(g, "upRPM") <= ck_num_at(g, "downRPM") {
+        fail veh_err("${path} needs an automatic flag and upRPM above downRPM")
+    }
+    let rlen = ratios.len()
+    jset(mut d, "gearCount", ju64(rlen))
+    let pad = if rlen > 8u64 { rlen } else { 8u64 }
+    while ratios.len() < pad { ratios.push(ju32(1u32)) }
+    jset(mut d, "ratios", jlist(move ratios))
+    let copy_keys: [str; 8] = ["automatic", "gear", "reverse", "finalDrive", "upRPM", "downRPM", "shiftTicks", "lockout"]
+    for i in 0u64..8u64 {
+        let k = copy_keys[i]
+        jset(mut d, k, jget(g, k) ?? jnull())
+    }
+    jset(mut d, "pendingGear", jget(g, "gear") ?? ju32(1u32))
+}
+
+priv fn ck_route_power(recipe: std.json.Value, parts: std.json.Value) -> CookDistribution fails { VehiclesError } {
+    let result = CookDistribution {
+        driven: Vec.new<str>()
+        shares: pe_codec.SortedMap.new<f64>()
+        motor: jnull()
+        drive: jnull()
+    }
+    let pkeys = jkeys(parts)
+    let sources = Vec.new<str>()
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        let p = jget(parts, k) ?? jobj_empty()
+        let kd = ck_kind(p)
+        if kd == "engine" || kd == "motor" { sources.push(k.clone()) }
+    }
+    if sources.is_empty() {
+        for i in 0u64..pkeys.len() {
+            let k = pkeys[i]
+            let p = jget(parts, k) ?? jobj_empty()
+            if ck_powers(ck_kind(p)) { fail veh_err("parts/${k} has no power source") }
+        }
+        return result
+    }
+    if sources.len() > 1u64 { fail veh_err("parts allows only one source per common shaft") }
+    let source = sources[0u64]
+    let engine = jget(parts, source) ?? jobj_empty()
+    ck_walk_power(parts, source, mut result)?
+
+    let gb_count = 0u64
+    let cl_count = 0u64
+    let gb_key = ""
+    let cl_key = ""
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        let kd = ck_kind(jget(parts, k) ?? jobj_empty())
+        if kd == "gearbox" { gb_count += 1u64; gb_key = k.clone() }
+        if kd == "clutch" { cl_count += 1u64; cl_key = k.clone() }
+    }
+    if gb_count > 1u64 { fail veh_err("parts allows one gearbox per common shaft") }
+    if cl_count > 1u64 { fail veh_err("parts allows one clutch per common shaft") }
+
+    let electric = ck_kind(engine) == "motor"
+    let arcade = (j_as_str(jget(recipe, "handling") ?? jnull()) ?? "") == "arcade"
+    let d = if arcade { jget(recipe, "arcade") ?? jobj_empty() } else { jobj_empty() }
+    jset(mut d, "model", ju32(if arcade { 3u32 } else if electric { 2u32 } else { 1u32 }))
+    if gb_count == 1u64 {
+        let g = jget(parts, gb_key) ?? jobj_empty()
+        ck_compile_gearing(mut d, g, "parts/${gb_key}")?
+    } else if electric {
+        jset(mut d, "gearCount", ju32(1u32))
+        jset(mut d, "gear", ju32(1u32))
+        jset(mut d, "pendingGear", ju32(1u32))
+        let ones = Vec.with_capacity<std.json.Value>(8u64)
+        for _i in 0u64..8u64 { ones.push(ju32(1u32)) }
+        jset(mut d, "ratios", jlist(move ones))
+        jset(mut d, "finalDrive", jget(engine, "reduction") ?? jf64(9.4))
+        jset(mut d, "automatic", jbool(false))
+        jset(mut d, "reverse", ju32(1u32))
+    }
+    if cl_count == 1u64 {
+        let cl = jget(parts, cl_key) ?? jobj_empty()
+        jset(mut d, "clutch", jget(cl, "engagement") ?? jf64(1.0))
+        jset(mut d, "capacity", jget(cl, "capacity") ?? jf64(510.0))
+    }
+    if electric {
+        let m = ck_shown(engine, ["powerKW", "rpmLimit", "efficiency", "reduction"])
+        jset(mut m, "motorTorque", jget(engine, "maxTorque") ?? jf64(360.0))
+        result.motor = move m
+    } else {
+        let sp = "parts/${source}"
+        let _ = ck_within(engine, sp, "inertia", 0.01, 500.0)?
+        match jget(engine, "curve") ?? jnull() {
+            .List { items } => {
+                if items.len() < 2u64 || items.len() > MAX_GEARS {
+                    fail veh_err("${sp}/curve needs at least two RPM and torque pairs")
+                }
+                let prev = -1.0
+                for i in 0u64..items.len() {
+                    let pair = ck_vec2(items[i], "${sp}/curve/${i}", 0.0, 50_000.0)?
+                    if pair[0u64] <= prev { fail veh_err("${sp}/curve/${i} needs strictly increasing RPM") }
+                    prev = pair[0u64]
+                }
+            }
+            _ => fail veh_err("${sp}/curve needs at least two RPM and torque pairs")
+        }
+        if ck_num_at(engine, "redline") <= ck_num_at(engine, "idleRPM") {
+            fail veh_err("${sp}/redline must exceed idleRPM")
+        }
+        let ekeys: [str; 5] = ["curve", "idleRPM", "redline", "engineBrake", "inertia"]
+        for i in 0u64..5u64 {
+            let ek = ekeys[i]
+            jset(mut d, ek, jget(engine, ek) ?? jnull())
+        }
+    }
+    let has_diff = false
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        let v = jget(parts, k) ?? jobj_empty()
+        if ck_kind(v) != "differential" { continue }
+        let m_str = j_as_str(jget(v, "mode") ?? jnull()) ?? ""
+        let mode: u32 = if m_str == "open" { 0u32 }
+            else if m_str == "locked" { 1u32 }
+            else if m_str == "limitedSlip" { 2u32 }
+            else { fail veh_err("parts/${k}/mode must be open, locked or limitedSlip") }
+        if has_diff {
+            let prev_m = j_as_u32(jget(d, "differential") ?? jnull()) ?? 99u32
+            if prev_m != mode || ck_num_at(d, "bias") != ck_num_at(v, "bias") {
+                fail veh_err("parts/${k} must match differential bias and mode across axles")
+            }
+        }
+        has_diff = true
+        jset(mut d, "differential", ju32(mode))
+        jset(mut d, "bias", jget(v, "bias") ?? jf64(2.7))
+    }
+    if gb_count > 0u64 || !electric || has_diff || arcade {
+        result.drive = move d
+    }
+    result
+}
+
+// --- Rigid-body composite mass & principal inertia assembly ---
+
+@derive(Copy, Eq, Show)
+priv struct CookSolid {
+    pub kg: f64
+    pub at: [f64; 3]
+    pub diag: [f64; 3]
+    pub cross: [f64; 3]
+}
+
+@deterministic
+priv fn box_inertia64(m: f64, half: [f64; 3]) -> [f64; 3] {
+    let x2 = half[0u64] * half[0u64]
+    let y2 = half[1u64] * half[1u64]
+    let z2 = half[2u64] * half[2u64]
+    [m * (y2 + z2) / 3.0, m * (z2 + x2) / 3.0, m * (x2 + y2) / 3.0]
+}
+
+@deterministic
+priv fn CookSolid.new(kg: f64, p: CookPose, moments: [f64; 3]) -> CookSolid {
+    let ax0 = rotate64(p.q, [1.0, 0.0, 0.0])
+    let ax1 = rotate64(p.q, [0.0, 1.0, 0.0])
+    let ax2 = rotate64(p.q, [0.0, 0.0, 1.0])
+    let axes: [[f64; 3]; 3] = [ax0, ax1, ax2]
+    let diag: [f64; 3] = [0.0, 0.0, 0.0]
+    let cross: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..3u64 {
+        let j = (i + 1u64) % 3u64
+        let k = (i + 2u64) % 3u64
+        let d_sum = 0.0
+        let c_sum = 0.0
+        for m in 0u64..3u64 {
+            d_sum = d_sum + moments[m] * axes[m][i] * axes[m][i]
+            c_sum = c_sum + moments[m] * axes[m][j] * axes[m][k]
+        }
+        diag[i] = d_sum
+        cross[i] = c_sum
+    }
+    CookSolid { kg, at: p.at, diag, cross }
+}
+
+@deterministic
+priv fn CookSolid.aggregate(items: [CookSolid]) -> CookSolid {
+    let kg = 0.0
+    for i in 0u64..items.len() { kg = kg + items[i].kg }
+    let at: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..items.len() {
+        for c in 0u64..3u64 { at[c] = at[c] + items[i].kg * items[i].at[c] }
+    }
+    for c in 0u64..3u64 { at[c] = at[c] / kg }
+    let diag: [f64; 3] = [0.0, 0.0, 0.0]
+    let cross: [f64; 3] = [0.0, 0.0, 0.0]
+    for idx in 0u64..items.len() {
+        let b = items[idx]
+        for i in 0u64..3u64 {
+            let j = (i + 1u64) % 3u64
+            let k = (i + 2u64) % 3u64
+            let x = b.at[j] - at[j]
+            let y = b.at[k] - at[k]
+            diag[i] = diag[i] + b.diag[i] + b.kg * (x * x + y * y)
+            cross[i] = cross[i] + b.cross[i] - b.kg * x * y
+        }
+    }
+    CookSolid { kg, at, diag, cross }
+}
+
+priv struct CookRigid {
+    pub body: std.json.Value
+    pub free: Vec<std.json.Value>
+    pub center: [f64; 3]
+    pub inertia: [f64; 3]
+    pub principal: [f64; 3]
+    pub orientation: [f64; 4]
+    pub offdiag: [f64; 3]
+    pub mass: f64
+}
+
+priv fn ck_assemble_rigid(
+    recipe: std.json.Value,
+    parts: std.json.Value,
+    poses: pe_codec.SortedMap<CookPose>,
+    capacity: std.json.Value,
+    module_count: u64,
+    mut bindings: std.json.Value,
+    mut ext: std.json.Value,
+) -> CookRigid fails { VehiclesError } {
+    let base = ck_num_at(recipe, "mass")
+    let half = ck_vec3(jget(recipe, "halfExtents") ?? jnull(), "halfExtents", 0.001, 500.0)?
+    let origin = ck_vec3(jget(recipe, "centerOfMass") ?? jnull(), "centerOfMass", -1000.0, 1000.0)?
+    let inv_val = jget(recipe, "inertia") ?? jnull()
+    let principal_in = if j_is_null(inv_val) { box_inertia64(base, half) } else { ck_vec3(inv_val, "inertia", 1.0e-12, 1.0e13)? }
+    let io_val = jget(recipe, "inertiaOrientation") ?? jnull()
+    let init_q = if j_is_null(io_val) { IDENTITY64 } else { ck_unit4(io_val, "inertiaOrientation")? }
+
+    let fixed = Vec.new<CookSolid>()
+    fixed.push(CookSolid.new(base, CookPose { at: origin, q: init_q }, principal_in))
+    let moving = Vec.new<CookSolid>()
+    let free = Vec.new<std.json.Value>()
+    let .Some(release_limit) = j_as_u64(jget(capacity, "releaseBodies") ?? jnull()) else {
+        fail veh_err("Missing release capacity")
+    }
+    let body_name = ck_text(jget(recipe, "body") ?? jnull(), "body")?
+    let targets = Vec.new<str>()
+    targets.push(body_name.clone())
+
+    let slots = Vec.new<std.json.Value>()
+    let ids = Vec.new<std.json.Value>()
+    let solids = Vec.new<std.json.Value>()
+    let moments = Vec.new<std.json.Value>()
+    let products = Vec.new<std.json.Value>()
+
+    let pkeys = jkeys(parts)
+    for pi in 0u64..pkeys.len() {
+        let key = pkeys[pi]
+        let p = jget(parts, key) ?? jobj_empty()
+        let .Some(pose_v) = poses.get_view(key) else { fail veh_err("missing pose for ${key}") }
+        let pose = CookPose { at: pose_v.at, q: pose_v.q }
+        let mass = ck_num_at(p, "mass")
+        let path = "parts/${key}"
+        let rel_val = jget(p, "release") ?? jnull()
+        if !j_is_null(rel_val) && (mass < 0.001 || !jhas(bindings, key)) {
+            fail veh_err("${path}/release needs a wheel or module with nonzero mass")
+        }
+        if mass == 0.0 { continue }
+        let _ = ck_within(p, path, "mass", 0.001, 1.0e6)?
+        let dim = ck_vec3(jget(p, "solid") ?? jnull(), "${path}/solid", 0.001, 500.0)?
+        let local = box_inertia64(mass, dim)
+        let item = CookSolid.new(mass, pose, local)
+        let .Some(link_cur) = jget(bindings, key) else {
+            fixed.push(item)
+            continue
+        }
+        if moving.len() >= release_limit {
+            fail veh_err("${path} exceeds the ${release_limit} removable body limit")
+        }
+        let target = if j_is_null(rel_val) {
+            let h = cook_hash_utf16("${body_name}-${key}")
+            "free-${u32_to_lower_hex(h)}"
+        } else {
+            ck_name(rel_val, "${path}/release")?
+        }
+        if str_vec_contains(targets.view_of(), target) {
+            fail veh_err("${path}/release duplicates body ${target}")
+        }
+        targets.push(target.clone())
+        for ki in 0u64..pkeys.len() {
+            let kid = jget(parts, pkeys[ki]) ?? jobj_empty()
+            if (j_as_str(jget(kid, "parent") ?? jnull()) ?? "") == key {
+                fail veh_err("${path} cannot have children when removable. Bind them to a permanent mount")
+            }
+        }
+        let rel_obj = JObj.new()
+        rel_obj.put("target", jstr(target))
+        rel_obj.put("at", jvec3_f64(pose.at))
+        rel_obj.put("rotation", jvec4_f64(pose.q))
+        rel_obj.put("visual", jget(jget(p, "visual") ?? jobj_empty(), "id") ?? jnull())
+        jset(mut link_cur, "release", rel_obj.build())
+        let wheel_slot_offset = if module_count > DEFAULT_SLOTS { module_count } else { DEFAULT_SLOTS }
+        let is_w = j_as_bool(jget(link_cur, "wheel") ?? jnull()) == .Some(true)
+        let offset = if is_w { wheel_slot_offset } else { 0u64 }
+        let .Some(idx_u) = j_as_u64(jget(link_cur, "index") ?? jnull()) else { fail veh_err("Missing slot index") }
+        jset(mut bindings, key, move link_cur)
+
+        slots.push(ju64(idx_u + offset))
+        ids.push(jstr(target))
+        solids.push(jvec4_f64([mass, pose.at[0u64], pose.at[1u64], pose.at[2u64]]))
+        moments.push(jvec3_f64(item.diag))
+        products.push(jvec3_f64(item.cross))
+        moving.push(item)
+
+        let shape_o = JObj.new()
+        shape_o.put("type", jstr("box"))
+        shape_o.put("halfExtents", jget(p, "solid") ?? jvec3_f64(dim))
+        let child = JObj.new()
+        child.put("kind", jstr("dynamic"))
+        child.put("enabled", jbool(false))
+        child.put("mass", jf64(mass))
+        child.put("gravityScale", jget(recipe, "gravityScale") ?? jf64(1.0))
+        child.put("canSleep", jbool(false))
+        child.put("shape", shape_o.build())
+        child.put("inertia", jvec3_f64(local))
+        child.put("ccd", jbool(true))
+        let f_ent = JObj.new()
+        f_ent.put("id", jstr(target))
+        f_ent.put("at", jvec3_f64(pose.at))
+        f_ent.put("rotation", jvec4_f64(pose.q))
+        f_ent.put("body", child.build())
+        f_ent.put("name", jstr(key))
+        free.push(f_ent.build())
+    }
+
+    if !moving.is_empty() {
+        let nom = CookSolid.aggregate(fixed.view_of())
+        let pad_len = if moving.len() > DEFAULT_SLOTS { moving.len() } else { DEFAULT_SLOTS }
+        let wheel_slot_offset = if module_count > DEFAULT_SLOTS { module_count } else { DEFAULT_SLOTS }
+        while slots.len() < pad_len { slots.push(ju32(0u32)) }
+        while ids.len() < pad_len { ids.push(jnull()) }
+        while solids.len() < pad_len { solids.push(jvec4_f64([0.0, 0.0, 0.0, 0.0])) }
+        while moments.len() < pad_len { moments.push(jvec3_f64(ZERO64)) }
+        while products.len() < pad_len { products.push(jvec3_f64(ZERO64)) }
+        let mo = JObj.new()
+        mo.put("count", ju64(moving.len()))
+        mo.put("base", jvec4_f64([nom.kg, nom.at[0u64], nom.at[1u64], nom.at[2u64]]))
+        mo.put("inertia", jvec3_f64(nom.diag))
+        mo.put("wheelSlotOffset", ju64(wheel_slot_offset))
+        mo.put("slots", jlist(move slots))
+        mo.put("free", jlist(move ids))
+        mo.put("solids", jlist(move solids))
+        mo.put("moments", jlist(move moments))
+        mo.put("fixedProducts", jvec3_f64(nom.cross))
+        mo.put("products", jlist(move products))
+        jset(mut ext, "Mass", mo.build())
+    }
+    for i in 0u64..moving.len() { fixed.push(moving[i]) }
+    let props = CookSolid.aggregate(fixed.view_of())
+    if props.kg < 0.001 || props.kg > 1.0e6 { fail veh_err("aggregate/mass must be 0.001 to 1000000 kg") }
+
+    let sh_o = JObj.new()
+    sh_o.put("type", jstr("box"))
+    sh_o.put("halfExtents", jvec3_f64(half))
+    let body = JObj.new()
+    body.put("kind", jstr("dynamic"))
+    body.put("shape", sh_o.build())
+    body.put("mass", jf64(props.kg))
+    body.put("canSleep", jbool(false))
+    body.put("gravityScale", jget(recipe, "gravityScale") ?? jf64(1.0))
+    body.put("ccd", jbool(true))
+
+    let .Some((moments_p, orientation)) = principal_axes(props.diag, props.cross) else {
+        fail veh_err("aggregate/inertia requires a positive definite mass tensor")
+    }
+    let body_v = body.build()
+    let origin_nonzero = origin[0u64] != 0.0 || origin[1u64] != 0.0 || origin[2u64] != 0.0
+    if props.kg != base || !j_is_null(inv_val) || origin_nonzero {
+        jset(mut body_v, "centerOfMass", jvec3_f64(props.at))
+        jset(mut body_v, "inertia", jvec3_f64(moments_p))
+        let is_id = orientation[0u64] == 0.0 && orientation[1u64] == 0.0 && orientation[2u64] == 0.0 && orientation[3u64] == 1.0
+        if !is_id {
+            jset(mut body_v, "inertiaOrientation", jvec4_f64(orientation))
+        }
+    }
+    CookRigid {
+        body: move body_v, free: move free, center: props.at, inertia: props.diag,
+        principal: moments_p, orientation, offdiag: props.cross, mass: props.kg,
+    }
+}

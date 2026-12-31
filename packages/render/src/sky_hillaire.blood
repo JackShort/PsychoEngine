@@ -1,0 +1,541 @@
+/// Computes a sky with light that scatters many times.
+namespace pe_render
+
+// ============================================================================
+// Hillaire 2020 Multi-Scattering Sky -> `sky_image` (Zero Extra Bindings!)
+// ============================================================================
+//
+// Evaluates Hillaire (EGSR 2020) 3-LUT sky radiance (Transmittance 256x64,
+// Infinite-Order Multi-Scattering 32x32, Horizon-Concentrated Sky-View 192x108)
+// directly from `world.AtmosphereOptics` + `sun_dir` + `altitude_m` (0 m .. 80 km+
+// orbit!) and bakes the HDR log2-encoded equirectangular mip chain + 128x64 GGX
+// split-sum BRDF LUT alpha + 9-band SH diffuse directly into `SkyPicture.image`
+// (`@group(0) @binding(22) sky_image`). Uses ZERO extra texture bindings in
+// `main.wgsl`, giving every surface IBL reflection, sky dome, and cloud physically
+// accurate multi-scattering immediately without touching the 16/16 texture wall.
+
+priv const SP_HIL_PI: f32 = 3.14159265358979323846f32
+priv const SP_HIL_HALF_PI: f32 = 1.57079632679489661923f32
+priv const SP_HIL_TAU: f32 = 6.28318530717958647692f32
+priv const SP_HIL_INV_PI: f32 = 0.31830988618379067154f32
+priv const SP_HIL_INV_4PI: f32 = 0.07957747154594766788f32
+priv const SP_HIL_GOLDEN: f32 = 2.39996322972865332223f32
+
+priv const SP_HIL_TRANS_W: u64 = 256u64
+priv const SP_HIL_TRANS_H: u64 = 64u64
+priv const SP_HIL_MS_W: u64 = 32u64
+priv const SP_HIL_MS_H: u64 = 32u64
+priv const SP_HIL_SV_W: u64 = 192u64
+priv const SP_HIL_SV_H: u64 = 108u64
+
+/// Non-Copy physical atmosphere medium derived from `world.AtmosphereOptics` (km / km^-1 units).
+priv struct SkyHillaireMedium {
+    rb: f32
+    rt: f32
+    h_r: f32
+    h_m: f32
+    rayleigh_scat: pe_math.Vec3
+    mie_scat: pe_math.Vec3
+    mie_ext: pe_math.Vec3
+    mie_g: f32
+    oz_alt: f32
+    oz_w: f32
+    oz_abs: pe_math.Vec3
+    ground_albedo: pe_math.Vec3
+    solar: pe_math.Vec3
+    sun_ang_rad: f32
+}
+
+@deterministic
+priv fn sp_hil_from_optics(o: world.AtmosphereOptics) -> SkyHillaireMedium {
+    let rb = pe_math.f32_max(o.planet_radius_m * 0.001f32, 100.0f32)
+    let top_h = pe_math.f32_max(o.top_m * 0.001f32, 20.0f32)
+    let h_r = pe_math.f32_max(o.molecular_height_m * 0.001f32, 0.5f32)
+    let h_m = pe_math.f32_max(o.aerosol_height_m * 0.001f32, 0.1f32)
+    let mie_ext_s = pe_math.f32_max(o.aerosol_depth / h_m, 0.0f32)
+    let mie_albedo = pe_math.f32_clamp(o.aerosol_albedo, 0.0f32, 0.99f32)
+    let mie_scat_s = mie_ext_s * mie_albedo
+    let oz_scale = pe_math.f32_clamp(o.ozone, 0.0f32, 4.0f32)
+    SkyHillaireMedium {
+        rb, rt: rb + top_h, h_r, h_m
+        rayleigh_scat: pe_math.vec3(5.802e-3f32, 13.558e-3f32, 33.1e-3f32)
+        mie_scat: pe_math.Vec3.splat(mie_scat_s)
+        mie_ext: pe_math.Vec3.splat(mie_ext_s)
+        mie_g: pe_math.f32_clamp(o.aerosol_g, -0.8f32, 0.95f32)
+        oz_alt: 25.0f32, oz_w: 15.0f32
+        oz_abs: pe_math.vec3(0.650e-3f32 * oz_scale, 1.881e-3f32 * oz_scale, 0.085e-3f32 * oz_scale)
+        ground_albedo: pe_math.Vec3.from_array(o.ground_albedo)
+        solar: pe_math.Vec3.from_array(o.solar_rgb)
+        sun_ang_rad: 0.004675f32
+    }
+}
+
+@deterministic @inline
+priv fn sp_hil_safe_sqrt(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(x) }
+}
+
+@deterministic @inline
+priv fn sp_hil_hash_f32(h: u64, v: f32) -> u64 {
+    let bits = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    (h ^ bits.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+}
+
+@deterministic
+priv fn sp_hil_medium_key(o: world.AtmosphereOptics) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    h = sp_hil_hash_f32(h, o.planet_radius_m)
+    h = sp_hil_hash_f32(h, o.top_m)
+    h = sp_hil_hash_f32(h, o.molecular_height_m)
+    h = sp_hil_hash_f32(h, o.aerosol_height_m)
+    h = sp_hil_hash_f32(h, o.aerosol_depth)
+    h = sp_hil_hash_f32(h, o.aerosol_albedo)
+    h = sp_hil_hash_f32(h, o.aerosol_g)
+    h = sp_hil_hash_f32(h, o.ozone)
+    for i in 0u64..3u64 { h = sp_hil_hash_f32(h, o.ground_albedo[i]) }
+    for i in 0u64..3u64 { h = sp_hil_hash_f32(h, o.solar_rgb[i]) }
+    h
+}
+
+@deterministic
+priv fn sp_hil_view_key(medium_key: u64, sun_dir: pe_math.Vec3, alt_m: f32) -> u64 {
+    let h = medium_key
+    let sx = std.f32.round(sun_dir.x * 10000.0f32)
+    let sy = std.f32.round(sun_dir.y * 10000.0f32)
+    let sz = std.f32.round(sun_dir.z * 10000.0f32)
+    let aq = std.f32.round(alt_m)
+    h = sp_hil_hash_f32(h, sx)
+    h = sp_hil_hash_f32(h, sy)
+    h = sp_hil_hash_f32(h, sz)
+    sp_hil_hash_f32(h, aq)
+}
+
+@deterministic @inline
+priv fn sp_hil_ray_top(r: f32, mu: f32, rt: f32) -> f32 {
+    let disc = r * r * (mu * mu - 1.0f32) + rt * rt
+    pe_math.f32_max(-r * mu + sp_hil_safe_sqrt(disc), 0.0f32)
+}
+
+@deterministic @inline
+priv fn sp_hil_ray_ground(r: f32, mu: f32, rb: f32) -> f32 {
+    let disc = r * r * (mu * mu - 1.0f32) + rb * rb
+    if disc < 0.0f32 { return -1.0f32 }
+    let t = -r * mu - std.f32.sqrt(disc)
+    if t >= 0.0f32 { t } else { -1.0f32 }
+}
+
+@deterministic @inline
+priv fn sp_hil_ray_top_vec(origin: pe_math.Vec3, dir: pe_math.Vec3, rt: f32) -> f32 {
+    let b = origin.dot(dir)
+    let c = origin.dot(origin) - rt * rt
+    let disc = b * b - c
+    if disc < 0.0f32 { return 0.0f32 }
+    pe_math.f32_max(-b + std.f32.sqrt(disc), 0.0f32)
+}
+
+@deterministic @inline
+priv fn sp_hil_ray_ground_vec(origin: pe_math.Vec3, dir: pe_math.Vec3, rb: f32) -> f32 {
+    let b = origin.dot(dir)
+    let c = origin.dot(origin) - rb * rb
+    let disc = b * b - c
+    if disc < 0.0f32 { return -1.0f32 }
+    let t = -b - std.f32.sqrt(disc)
+    if t >= 0.0f32 { t } else { -1.0f32 }
+}
+
+@deterministic @inline
+priv fn sp_hil_rayleigh_phase(cos_theta: f32) -> f32 {
+    3.0f32 * (1.0f32 + cos_theta * cos_theta) / (16.0f32 * SP_HIL_PI)
+}
+
+@deterministic @inline
+priv fn sp_hil_hg_phase(cos_theta: f32, g_in: f32) -> f32 {
+    let g = pe_math.f32_clamp(g_in, -0.95f32, 0.95f32)
+    let g2 = g * g
+    let denom = pe_math.f32_max(1.0f32 + g2 - 2.0f32 * g * cos_theta, 1.0e-4f32)
+    (1.0f32 - g2) / (4.0f32 * SP_HIL_PI * denom * std.f32.sqrt(denom))
+}
+
+@deterministic @inline
+priv fn sp_hil_step_integral(s: pe_math.Vec3, ext: pe_math.Vec3, tr: pe_math.Vec3, dt: f32) -> pe_math.Vec3 {
+    let rx = if ext.x > 1.0e-6f32 { s.x * (1.0f32 - tr.x) / ext.x } else { s.x * dt }
+    let ry = if ext.y > 1.0e-6f32 { s.y * (1.0f32 - tr.y) / ext.y } else { s.y * dt }
+    let rz = if ext.z > 1.0e-6f32 { s.z * (1.0f32 - tr.z) / ext.z } else { s.z * dt }
+    pe_math.vec3(rx, ry, rz)
+}
+
+@deterministic @inline
+priv fn sp_hil_medium_at(m: SkyHillaireMedium, h_km: f32) -> (pe_math.Vec3, pe_math.Vec3, pe_math.Vec3, pe_math.Vec3) {
+    let h = pe_math.f32_max(h_km, 0.0f32)
+    let r_d = pe_math.libm_exp_f32(-h / m.h_r)
+    let m_d = pe_math.libm_exp_f32(-h / m.h_m)
+    let o_d = pe_math.f32_max(1.0f32 - std.f32.abs(h - m.oz_alt) / m.oz_w, 0.0f32)
+    let r_s = m.rayleigh_scat.scale(r_d)
+    let m_s = m.mie_scat.scale(m_d)
+    let scat = r_s.add(m_s)
+    let ext = r_s.add(m.mie_ext.scale(m_d)).add(m.oz_abs.scale(o_d))
+    (r_s, m_s, scat, ext)
+}
+
+@deterministic @inline
+priv fn sp_hil_sun_basis(sun_dir: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
+    let h_len = sp_hil_safe_sqrt(sun_dir.x * sun_dir.x + sun_dir.z * sun_dir.z)
+    let sx = if h_len > 1.0e-5f32 {
+        pe_math.vec3(sun_dir.x / h_len, 0.0f32, sun_dir.z / h_len)
+    } else {
+        pe_math.Vec3.unit_x()
+    }
+    let sz = pe_math.Vec3.unit_y().cross(sx)
+    (sx, sz)
+}
+
+@deterministic
+priv fn sp_hil_build_transmittance(m: SkyHillaireMedium) -> Vec<pe_math.Vec3> {
+    let texels = Vec.filled<pe_math.Vec3>(SP_HIL_TRANS_W * SP_HIL_TRANS_H, pe_math.Vec3.one())
+    let total = texels.len()
+    let h_max = sp_hil_safe_sqrt(m.rt * m.rt - m.rb * m.rb)
+    std.sync.SimPool.par_chunks_mut<pe_math.Vec3>(
+        mut texels.items.slice_mut(0u64, total),
+        SP_HIL_TRANS_W,
+        |row_idx, mut row| {
+            let v = (row_idx.to_f32() + 0.5f32) / SP_HIL_TRANS_H.to_f32()
+            let x_r = pe_math.f32_clamp((v - 0.5f32 / SP_HIL_TRANS_H.to_f32()) * (SP_HIL_TRANS_H.to_f32() / (SP_HIL_TRANS_H - 1u64).to_f32()), 0.0f32, 1.0f32)
+            let rho = h_max * x_r
+            let r = sp_hil_safe_sqrt(rho * rho + m.rb * m.rb)
+            let d_min = m.rt - r
+            let d_max = rho + h_max
+            for x in 0u64..SP_HIL_TRANS_W {
+                let u = (x.to_f32() + 0.5f32) / SP_HIL_TRANS_W.to_f32()
+                let x_mu = pe_math.f32_clamp((u - 0.5f32 / SP_HIL_TRANS_W.to_f32()) * (SP_HIL_TRANS_W.to_f32() / (SP_HIL_TRANS_W - 1u64).to_f32()), 0.0f32, 1.0f32)
+                let d = d_min + x_mu * (d_max - d_min)
+                let mu = if d <= 1.0e-5f32 { 1.0f32 } else { pe_math.f32_clamp((h_max * h_max - rho * rho - d * d) / (2.0f32 * r * d), -1.0f32, 1.0f32) }
+                let t_end = sp_hil_ray_top(r, mu, m.rt)
+                let dt = t_end / 40.0f32
+                let tau = pe_math.Vec3.zero()
+                for s in 0u32..40u32 {
+                    let t = (s.to_f32() + 0.5f32) * dt
+                    let pr = sp_hil_safe_sqrt(r * r + t * t + 2.0f32 * r * t * mu)
+                    let (_, _, _, ext) = sp_hil_medium_at(m, pe_math.f32_max(pr - m.rb, 0.0f32))
+                    tau = tau.add(ext.scale(dt))
+                }
+                row[x] = world.sky_exp(tau.neg())
+            }
+        },
+    )
+    texels
+}
+
+@deterministic
+priv fn sp_hil_sample_trans(trans: [pe_math.Vec3], m: SkyHillaireMedium, r_in: f32, mu_in: f32) -> pe_math.Vec3 {
+    let r = pe_math.f32_clamp(r_in, m.rb, m.rt)
+    let mu = pe_math.f32_clamp(mu_in, -1.0f32, 1.0f32)
+    let h_max = sp_hil_safe_sqrt(m.rt * m.rt - m.rb * m.rb)
+    let rho = sp_hil_safe_sqrt(r * r - m.rb * m.rb)
+    let d = sp_hil_ray_top(r, mu, m.rt)
+    let d_min = m.rt - r
+    let d_max = rho + h_max
+    let x_mu = pe_math.f32_clamp((d - d_min) / pe_math.f32_max(d_max - d_min, 1.0e-5f32), 0.0f32, 1.0f32)
+    let x_r = pe_math.f32_clamp(rho / pe_math.f32_max(h_max, 1.0e-5f32), 0.0f32, 1.0f32)
+    let fx = x_mu * (SP_HIL_TRANS_W - 1u64).to_f32()
+    let fy = x_r * (SP_HIL_TRANS_H - 1u64).to_f32()
+    let x0 = fx.to_u64()
+    let y0 = fy.to_u64()
+    let x1 = if x0 + 1u64 < SP_HIL_TRANS_W { x0 + 1u64 } else { SP_HIL_TRANS_W - 1u64 }
+    let y1 = if y0 + 1u64 < SP_HIL_TRANS_H { y0 + 1u64 } else { SP_HIL_TRANS_H - 1u64 }
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let r0 = trans[y0 * SP_HIL_TRANS_W + x0].lerp(trans[y0 * SP_HIL_TRANS_W + x1], tx)
+    let r1 = trans[y1 * SP_HIL_TRANS_W + x0].lerp(trans[y1 * SP_HIL_TRANS_W + x1], tx)
+    r0.lerp(r1, ty)
+}
+
+@deterministic
+priv fn sp_hil_build_multiscatter(m: SkyHillaireMedium, trans: [pe_math.Vec3]) -> Vec<pe_math.Vec3> {
+    let texels = Vec.filled<pe_math.Vec3>(SP_HIL_MS_W * SP_HIL_MS_H, pe_math.Vec3.zero())
+    let total = texels.len()
+    let n_dirs: u32 = 64u32
+    let inv_dirs = 1.0f32 / n_dirs.to_f32()
+    let omega_w = (4.0f32 * SP_HIL_PI) * inv_dirs
+    let span = m.rt - m.rb
+    std.sync.SimPool.par_chunks_mut<pe_math.Vec3>(
+        mut texels.items.slice_mut(0u64, total),
+        SP_HIL_MS_W,
+        |row_idx, mut row| {
+            let v = (row_idx.to_f32() + 0.5f32) / SP_HIL_MS_H.to_f32()
+            let r = m.rb + pe_math.f32_clamp(v, 0.0f32, 1.0f32) * span
+            let origin = pe_math.vec3(0.0f32, r, 0.0f32)
+            for x in 0u64..SP_HIL_MS_W {
+                let u = (x.to_f32() + 0.5f32) / SP_HIL_MS_W.to_f32()
+                let mu_s = pe_math.f32_clamp(u * 2.0f32 - 1.0f32, -1.0f32, 1.0f32)
+                let sun_dir = pe_math.vec3(sp_hil_safe_sqrt(1.0f32 - mu_s * mu_s), mu_s, 0.0f32)
+                let l_2nd = pe_math.Vec3.zero()
+                let f_ms = pe_math.Vec3.zero()
+                for d_i in 0u32..n_dirs {
+                    let y = 1.0f32 - 2.0f32 * (d_i.to_f32() + 0.5f32) * inv_dirs
+                    let rh = sp_hil_safe_sqrt(1.0f32 - y * y)
+                    let (sn, cs) = pe_math.libm_sin_cos_f32(d_i.to_f32() * SP_HIL_GOLDEN)
+                    let dir = pe_math.vec3(cs * rh, y, sn * rh)
+                    let t_top = sp_hil_ray_top(r, dir.y, m.rt)
+                    let t_gnd = sp_hil_ray_ground(r, dir.y, m.rb)
+                    let hits_g = t_gnd >= 0.0f32 && t_gnd < t_top
+                    let t_max = if hits_g { t_gnd } else { t_top }
+                    let dt = t_max / 20.0f32
+                    let throughput = pe_math.Vec3.one()
+                    let l_ray = pe_math.Vec3.zero()
+                    let f_ray = pe_math.Vec3.zero()
+                    for st in 0u32..20u32 {
+                        let t = (st.to_f32() + 0.5f32) * dt
+                        let p = origin.add(dir.scale(t))
+                        let pr = p.length()
+                        let (_, _, scat, ext) = sp_hil_medium_at(m, pe_math.f32_max(pr - m.rb, 0.0f32))
+                        let tr = world.sky_exp(ext.scale(-dt))
+                        let up = p.scale(1.0f32 / pe_math.f32_max(pr, 1.0e-5f32))
+                        let ms_sun = up.dot(sun_dir)
+                        let sun_vis = if sp_hil_ray_ground_vec(p, sun_dir, m.rb) >= 0.0f32 { 0.0f32 } else { 1.0f32 }
+                        let t_sun = sp_hil_sample_trans(trans, m, pr, ms_sun)
+                        let s_in = scat.mul(t_sun).scale(SP_HIL_INV_4PI * sun_vis)
+                        l_ray = l_ray.add(throughput.mul(sp_hil_step_integral(s_in, ext, tr, dt)))
+                        f_ray = f_ray.add(throughput.mul(sp_hil_step_integral(scat, ext, tr, dt)))
+                        throughput = throughput.mul(tr)
+                    }
+                    if hits_g {
+                        let pg = origin.add(dir.scale(t_max))
+                        let ng = world.sky_normalize_or(pg, pe_math.Vec3.unit_y())
+                        let ndl = pe_math.f32_max(ng.dot(sun_dir), 0.0f32)
+                        let t_sun_g = sp_hil_sample_trans(trans, m, m.rb, ndl)
+                        l_ray = l_ray.add(throughput.mul(t_sun_g).mul(m.ground_albedo).scale(ndl * SP_HIL_INV_PI))
+                    }
+                    l_2nd = l_2nd.add(l_ray.scale(omega_w * SP_HIL_INV_4PI))
+                    f_ms = f_ms.add(f_ray.scale(omega_w * SP_HIL_INV_4PI))
+                }
+                let fx = pe_math.f32_clamp(f_ms.x, 0.0f32, 0.95f32)
+                let fy = pe_math.f32_clamp(f_ms.y, 0.0f32, 0.95f32)
+                let fz = pe_math.f32_clamp(f_ms.z, 0.0f32, 0.95f32)
+                row[x] = pe_math.vec3(l_2nd.x / (1.0f32 - fx), l_2nd.y / (1.0f32 - fy), l_2nd.z / (1.0f32 - fz))
+            }
+        },
+    )
+    texels
+}
+
+@deterministic
+priv fn sp_hil_sample_ms(ms: [pe_math.Vec3], m: SkyHillaireMedium, r_in: f32, mu_s_in: f32) -> pe_math.Vec3 {
+    let u = pe_math.f32_clamp(mu_s_in * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    let v = pe_math.f32_clamp((r_in - m.rb) / pe_math.f32_max(m.rt - m.rb, 1.0e-4f32), 0.0f32, 1.0f32)
+    let fx = pe_math.f32_clamp(u * SP_HIL_MS_W.to_f32() - 0.5f32, 0.0f32, (SP_HIL_MS_W - 1u64).to_f32())
+    let fy = pe_math.f32_clamp(v * SP_HIL_MS_H.to_f32() - 0.5f32, 0.0f32, (SP_HIL_MS_H - 1u64).to_f32())
+    let x0 = fx.to_u64()
+    let y0 = fy.to_u64()
+    let x1 = if x0 + 1u64 < SP_HIL_MS_W { x0 + 1u64 } else { SP_HIL_MS_W - 1u64 }
+    let y1 = if y0 + 1u64 < SP_HIL_MS_H { y0 + 1u64 } else { SP_HIL_MS_H - 1u64 }
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let r0 = ms[y0 * SP_HIL_MS_W + x0].lerp(ms[y0 * SP_HIL_MS_W + x1], tx)
+    let r1 = ms[y1 * SP_HIL_MS_W + x0].lerp(ms[y1 * SP_HIL_MS_W + x1], tx)
+    r0.lerp(r1, ty)
+}
+
+@deterministic
+priv fn sp_hil_build_sky_view(
+    m: SkyHillaireMedium,
+    trans: [pe_math.Vec3],
+    ms: [pe_math.Vec3],
+    sun_dir: pe_math.Vec3,
+    alt_km: f32,
+) -> Vec<pe_math.Vec4> {
+    let r = m.rb + alt_km
+    let origin = pe_math.vec3(0.0f32, r, 0.0f32)
+    let (sun_x, sun_z) = sp_hil_sun_basis(sun_dir)
+    let dip = pe_math.libm_acos_f32(pe_math.f32_clamp(m.rb / pe_math.f32_max(r, m.rb), 0.0f32, 1.0f32))
+    let texels = Vec.filled<pe_math.Vec4>(SP_HIL_SV_W * SP_HIL_SV_H, pe_math.Vec4.zero())
+    let total = texels.len()
+    std.sync.SimPool.par_chunks_mut<pe_math.Vec4>(
+        mut texels.items.slice_mut(0u64, total),
+        SP_HIL_SV_W,
+        |row_idx, mut row| {
+            let v = (row_idx.to_f32() + 0.5f32) / SP_HIL_SV_H.to_f32()
+            let lat = if v < 0.5f32 {
+                let c = 1.0f32 - 2.0f32 * v
+                -dip - c * c * (SP_HIL_HALF_PI - dip)
+            } else {
+                let c = 2.0f32 * v - 1.0f32
+                -dip + c * c * (SP_HIL_HALF_PI + dip)
+            }
+            let (sin_l, cos_l) = pe_math.libm_sin_cos_f32(lat)
+            for x in 0u64..SP_HIL_SV_W {
+                let u = (x.to_f32() + 0.5f32) / SP_HIL_SV_W.to_f32()
+                let (sin_p, cos_p) = pe_math.libm_sin_cos_f32(u * SP_HIL_TAU)
+                let dir = world.sky_normalize_or(
+                    sun_x.scale(cos_l * cos_p).add(pe_math.vec3(0.0f32, sin_l, 0.0f32)).add(sun_z.scale(cos_l * sin_p)),
+                    pe_math.Vec3.unit_y(),
+                )
+                let t_top = sp_hil_ray_top_vec(origin, dir, m.rt)
+                let t_gnd = sp_hil_ray_ground_vec(origin, dir, m.rb)
+                let hits_g = t_gnd >= 0.0f32 && t_gnd < t_top
+                let t_max = if hits_g { t_gnd } else { t_top }
+                let cos_th = pe_math.f32_clamp(dir.dot(sun_dir), -1.0f32, 1.0f32)
+                let p_r = sp_hil_rayleigh_phase(cos_th)
+                let p_m = sp_hil_hg_phase(cos_th, m.mie_g)
+                let throughput = pe_math.Vec3.one()
+                let inscatter = pe_math.Vec3.zero()
+                let t_prev = 0.0f32
+                for st in 0u32..32u32 {
+                    let u1 = (st + 1u32).to_f32() * (1.0f32 / 32.0f32)
+                    let t_next = t_max * (u1 + (u1 * u1 - u1) * 0.35f32)
+                    let dt = pe_math.f32_max(t_next - t_prev, 1.0e-5f32)
+                    let t_mid = 0.5f32 * (t_prev + t_next)
+                    t_prev = t_next
+                    let p = origin.add(dir.scale(t_mid))
+                    let pr = p.length()
+                    let (r_s, m_s, scat, ext) = sp_hil_medium_at(m, pe_math.f32_max(pr - m.rb, 0.0f32))
+                    let tr = world.sky_exp(ext.scale(-dt))
+                    let up = p.scale(1.0f32 / pe_math.f32_max(pr, 1.0e-5f32))
+                    let mu_s = up.dot(sun_dir)
+                    let sun_vis = if sp_hil_ray_ground_vec(p, sun_dir, m.rb) >= 0.0f32 { 0.0f32 } else { 1.0f32 }
+                    let t_sun = sp_hil_sample_trans(trans, m, pr, mu_s)
+                    let psi_ms = sp_hil_sample_ms(ms, m, pr, mu_s)
+                    let s1 = r_s.scale(p_r).add(m_s.scale(p_m)).mul(t_sun).scale(sun_vis)
+                    let s_ms = scat.mul(psi_ms)
+                    inscatter = inscatter.add(throughput.mul(sp_hil_step_integral(s1.add(s_ms), ext, tr, dt)))
+                    throughput = throughput.mul(tr)
+                }
+                if hits_g {
+                    let pg = origin.add(dir.scale(t_max))
+                    let ng = world.sky_normalize_or(pg, pe_math.Vec3.unit_y())
+                    let ndl = pe_math.f32_max(ng.dot(sun_dir), 0.0f32)
+                    let t_sun_g = sp_hil_sample_trans(trans, m, m.rb, ndl)
+                    let psi_g = sp_hil_sample_ms(ms, m, m.rb, ndl)
+                    let g_bounce = t_sun_g.scale(ndl).add(psi_g).mul(m.ground_albedo).scale(SP_HIL_INV_PI)
+                    inscatter = inscatter.add(throughput.mul(g_bounce))
+                }
+                let rad = inscatter.mul(m.solar).max(pe_math.Vec3.zero()).min(pe_math.Vec3.splat(64.0f32))
+                let mean_t = pe_math.f32_clamp(world.sky_luma(throughput), 0.0f32, 1.0f32)
+                row[x] = rad.extend(mean_t)
+            }
+        },
+    )
+    texels
+}
+
+@deterministic
+priv fn sp_hil_sample_sv(
+    sv: [pe_math.Vec4],
+    m: SkyHillaireMedium,
+    sun_dir: pe_math.Vec3,
+    alt_km: f32,
+    dir_in: pe_math.Vec3,
+) -> pe_math.Vec4 {
+    let dir = world.sky_normalize_or(dir_in, pe_math.Vec3.unit_y())
+    let (sun_x, sun_z) = sp_hil_sun_basis(sun_dir)
+    let lat = SP_HIL_HALF_PI - pe_math.libm_acos_f32(pe_math.f32_clamp(dir.y, -1.0f32, 1.0f32))
+    let phi = pe_math.libm_atan2_f32(dir.dot(sun_z), dir.dot(sun_x))
+    let r = m.rb + alt_km
+    let dip = pe_math.libm_acos_f32(pe_math.f32_clamp(m.rb / pe_math.f32_max(r, m.rb), 0.0f32, 1.0f32))
+    let p_wrap = phi % SP_HIL_TAU
+    let u = (if p_wrap < 0.0f32 { p_wrap + SP_HIL_TAU } else { p_wrap }) / SP_HIL_TAU
+    let v = if lat >= -dip {
+        let denom = pe_math.f32_max(SP_HIL_HALF_PI + dip, 1.0e-4f32)
+        0.5f32 + 0.5f32 * sp_hil_safe_sqrt(pe_math.f32_clamp((lat + dip) / denom, 0.0f32, 1.0f32))
+    } else {
+        let denom = pe_math.f32_max(SP_HIL_HALF_PI - dip, 1.0e-4f32)
+        0.5f32 - 0.5f32 * sp_hil_safe_sqrt(pe_math.f32_clamp((-dip - lat) / denom, 0.0f32, 1.0f32))
+    }
+    let fx_pos = u * SP_HIL_SV_W.to_f32() - 0.5f32
+    let fy_pos = pe_math.f32_clamp(v * SP_HIL_SV_H.to_f32() - 0.5f32, 0.0f32, (SP_HIL_SV_H - 1u64).to_f32())
+    let x0_i = std.f32.floor(fx_pos).to_i64()
+    let x0 = ((x0_i % SP_HIL_SV_W.to_i64() + SP_HIL_SV_W.to_i64()) % SP_HIL_SV_W.to_i64()).to_u64()
+    let x1 = (x0 + 1u64) % SP_HIL_SV_W
+    let y0 = fy_pos.to_u64()
+    let y1 = if y0 + 1u64 < SP_HIL_SV_H { y0 + 1u64 } else { SP_HIL_SV_H - 1u64 }
+    let tx = pe_math.f32_clamp(fx_pos - std.f32.floor(fx_pos), 0.0f32, 1.0f32)
+    let ty = pe_math.f32_clamp(fy_pos - y0.to_f32(), 0.0f32, 1.0f32)
+    let r0 = sv[y0 * SP_HIL_SV_W + x0].lerp(sv[y0 * SP_HIL_SV_W + x1], tx)
+    let r1 = sv[y1 * SP_HIL_SV_W + x0].lerp(sv[y1 * SP_HIL_SV_W + x1], tx)
+    r0.lerp(r1, ty)
+}
+
+/// Encodes linear HDR sky radiance (`[0, ~63.998]`) into an `RGBA8UNORM` byte matching the
+/// exact inverse of `global.wgsl:580` (`(exp2(color * 15.0) - 1.0) / 512.0`).
+@deterministic @inline
+pub fn hillaire_encode_hdr_u8(radiance: f32) -> u8 {
+    let clamped = pe_math.f32_clamp(radiance, 0.0f32, 63.998f32)
+    let encoded = pe_math.f32_clamp(std.f32.log2(clamped * 512.0f32 + 1.0f32) / 15.0f32, 0.0f32, 1.0f32)
+    std.f32.round(encoded * 255.0f32).to_u8()
+}
+
+/// Decodes an `RGBA8UNORM` byte using the exact formula from `global.wgsl:580`.
+@deterministic @inline
+pub fn hillaire_decode_hdr_u8(byte: u8) -> f32 {
+    let c = byte.to_f32() / 255.0f32
+    (std.f32.exp2(c * 15.0f32) - 1.0f32) * (1.0f32 / 512.0f32)
+}
+
+/// Builds the 128x64 split-sum GGX BRDF LUT alpha channel matching `global.wgsl::environment_brdf`
+/// and `global.wgsl::lobe_albedo` (`left 64x64 = a`, `right 64x64 = b`).
+@deterministic
+priv fn sp_hil_build_brdf_alpha() -> Vec<u8> {
+    let out = Vec.filled<u8>(128u64 * 64u64, 0u8)
+    for row in 0u64..64u64 {
+        let y = pe_math.f32_clamp(row.to_f32() / 63.0f32, 0.03f32, 1.0f32)
+        let k0x = -0.1138431f32 + y * (1.689592f32 + y * (3.716014f32 + y * (-9.214408f32 + y * 4.874023f32)))
+        let k0y =  0.2054407f32 + y * (-2.7721f32 + y * (-4.060428f32 + y * (5.16019f32 + y * -1.5951f32)))
+        let k1x =  7.215432f32 + y * (-42.13005f32 + y * (73.12699f32 + y * (-48.00529f32 + y * 7.214236f32)))
+        let k1y = -9.396203f32 + y * (58.37255f32 + y * (-157.5198f32 + y * (167.2343f32 + y * -66.04195f32)))
+        let k2x = -21.55344f32 + y * (238.7062f32 + y * (-643.7868f32 + y * (667.3913f32 + y * -234.5174f32)))
+        let k2y =  20.56777f32 + y * (-217.9992f32 + y * (611.1631f32 + y * (-680.8568f32 + y * 279.0395f32)))
+        let k3x =  34.481f32 + y * (-528.1975f32 + y * (1634.019f32 + y * (-1872.083f32 + y * 722.7097f32)))
+        let k3y = -50.35018f32 + y * (353.5384f32 + y * (-722.7357f32 + y * (609.9373f32 + y * -212.7848f32)))
+        let k4x = -27.93251f32 + y * (508.2303f32 + y * (-1672.301f32 + y * (1999.433f32 + y * -800.6428f32)))
+        let k4y =  35.33278f32 + y * (-302.7799f32 + y * (438.2005f32 + y * (-110.3802f32 + y * -40.03159f32)))
+        let k5x =  8.925376f32 + y * (-178.866f32 + y * (608.5026f32 + y * (-744.4217f32 + y * 303.8376f32)))
+        let k5y = -3.123343f32 + y * (111.9088f32 + y * (-167.5598f32 + y * (13.10166f32 + y * 39.33918f32)))
+        for col in 0u64..64u64 {
+            let x = pe_math.f32_clamp(col.to_f32() / 63.0f32, 0.02f32, 1.0f32)
+            let px = k0x + x * (k1x + x * (k2x + x * (k3x + x * (k4x + x * k5x))))
+            let py = k0y + x * (k1y + x * (k2y + x * (k3y + x * (k4y + x * k5y))))
+            let a = pe_math.f32_clamp(px, 0.0f32, 1.0f32)
+            let b = pe_math.f32_clamp(pe_math.libm_exp_f32(py) - 0.001f32, 0.0f32, 1.0f32)
+            out[row * 128u64 + col] = std.f32.round(a * 255.0f32).to_u8()
+            out[row * 128u64 + col + 64u64] = std.f32.round(b * 255.0f32).to_u8()
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn sp_hil_project_sh9(
+    sv: [pe_math.Vec4],
+    m: SkyHillaireMedium,
+    sun_dir: pe_math.Vec3,
+    alt_km: f32,
+) -> ([pe_math.Vec4; 9], pe_math.Vec3) {
+    let sums: [pe_math.DVec3; 9] = [pe_math.DVec3.zero(); 9]
+    let upper = pe_math.DVec3.zero()
+    let upper_w = 0.0f64
+    let n: u64 = 128u64
+    for i in 0u64..n {
+        let y = 1.0f32 - 2.0f32 * (i.to_f32() + 0.5f32) / n.to_f32()
+        let rh = sp_hil_safe_sqrt(1.0f32 - y * y)
+        let (sn, cs) = pe_math.libm_sin_cos_f32(i.to_f32() * SP_HIL_GOLDEN)
+        let dir = pe_math.vec3(cs * rh, y, sn * rh)
+        let rad = sp_hil_sample_sv(sv, m, sun_dir, alt_km, dir).truncate().max(pe_math.Vec3.zero()).as_dvec3()
+        let b: [f32; 9] = [
+            1.0f32, dir.x, dir.y, dir.z,
+            dir.x * dir.y, dir.y * dir.z, dir.z * dir.x,
+            3.0f32 * dir.y * dir.y - 1.0f32, dir.x * dir.x - dir.z * dir.z,
+        ]
+        for k in 0u64..9u64 { sums[k] = sums[k].add(rad.scale(b[k].to_f64())) }
+        if y > 0.0f32 {
+            let w = y.to_f64()
+            upper = upper.add(rad.scale(w))
+            upper_w += w
+        }
+    }
+    let norms: [f64; 9] = [1.0, 2.0, 2.0, 2.0, 3.75, 3.75, 3.75, 0.3125, 0.9375]
+    let out: [pe_math.Vec4; 9] = [pe_math.Vec4.zero(); 9]
+    for k in 0u64..9u64 {
+        out[k] = sums[k].scale(norms[k] / n.to_f64()).as_vec3().extend(0.0f32)
+    }
+    let amb = if upper_w > 1.0e-6 { upper.scale(1.0 / upper_w).as_vec3() } else { pe_math.Vec3.zero() }
+    (out, amb)
+}

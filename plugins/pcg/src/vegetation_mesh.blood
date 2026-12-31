@@ -1,0 +1,779 @@
+/// Turns a plant skeleton into meshes with leaf cards and levels of detail.
+namespace pe_pcg
+
+// ============================================================================
+// Watertight Generalized-Cylinder Mesh + Foliage Leaf Cards + Multi-LOD
+// ============================================================================
+
+/// Rendered procedural vegetation mesh with vertex-color wind-weight channels:
+/// `wind_weights[v] = [trunk_stiffness, branch_phase, leaf_flutter, canopy_ao]` (all in `[0, 1]`).
+pub struct VegetationMesh {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub wind_weights: Vec<[f32; 4]>
+    pub branch_indices: Vec<u32>
+    pub leaf_indices: Vec<u32>
+    pub lod_level: u8
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+}
+
+@inline
+pub fn VegetationMesh.branch_triangles(m: VegetationMesh) -> u64 {
+    m.branch_indices.len() / 3u64
+}
+
+@inline
+pub fn VegetationMesh.leaf_triangles(m: VegetationMesh) -> u64 {
+    m.leaf_indices.len() / 3u64
+}
+
+@inline
+pub fn VegetationMesh.total_triangles(m: VegetationMesh) -> u64 {
+    (m.branch_indices.len() + m.leaf_indices.len()) / 3u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BranchWatertightReport {
+    pub welded_vertices: u64
+    pub branch_triangles: u64
+    pub boundary_edges: u64
+    pub non_manifold_edges: u64
+    pub signed_volume: f64
+    pub is_watertight: bool
+}
+
+/// Verify branch tube watertightness after welding UV seam vertices by quantized position.
+@deterministic
+pub fn VegetationMesh.check_branch_watertight(m: VegetationMesh) -> BranchWatertightReport {
+    let n_tris = m.branch_indices.len() / 3u64
+    if n_tris == 0u64 {
+        return BranchWatertightReport {
+            welded_vertices: 0u64, branch_triangles: 0u64, boundary_edges: 0u64,
+            non_manifold_edges: 0u64, signed_volume: 0.0, is_watertight: false,
+        }
+    }
+    // O(V) hash-indexed quantization at 1e-4m to weld UV seam rings cleanly
+    let nv = m.positions.len()
+    let welded_pos = Vec.with_capacity<[f64; 3]>(nv)
+    let v_remap = Vec.filled<u32>(nv, 0u32)
+    let hcap: u64 = 16u64
+    while hcap < nv * 2u64 + 8u64 { hcap = hcap * 2u64 }
+    let hmask = hcap - 1u64
+    let h_keys = Vec.filled<u64>(hcap, 0xffff_ffff_ffff_ffffu64)
+    let h_head = Vec.filled<u32>(hcap, VEG_NO_PARENT)
+    let next_in_bucket = Vec.with_capacity<u32>(nv)
+
+    for vi in 0u64..nv {
+        let p = m.positions[vi]
+        let px = p[0u64].to_f64()
+        let py = p[1u64].to_f64()
+        let pz = p[2u64].to_f64()
+        let qx = std.f64.floor(px * 10_000.0 + 0.5).to_i64()
+        let qy = std.f64.floor(py * 10_000.0 + 0.5).to_i64()
+        let qz = std.f64.floor(pz * 10_000.0 + 0.5).to_i64()
+        let raw_key = ((qx.to_u64() & 0x1fffffu64) << 42u64)
+            | ((qy.to_u64() & 0x1fffffu64) << 21u64)
+            | (qz.to_u64() & 0x1fffffu64)
+        let key = if raw_key == 0xffff_ffff_ffff_ffffu64 { 0x1234_5678_9abc_def0u64 } else { raw_key }
+
+        let slot = veg_hash_u64(key) & hmask
+        let found_wid = VEG_NO_PARENT
+        while true {
+            let k = h_keys[slot]
+            if k == 0xffff_ffff_ffff_ffffu64 { break }
+            if k == key {
+                let cur = h_head[slot]
+                while cur != VEG_NO_PARENT {
+                    let wp = welded_pos[cur.to_u64()]
+                    let dx = px - wp[0u64]
+                    let dy = py - wp[1u64]
+                    let dz = pz - wp[2u64]
+                    if dx * dx + dy * dy + dz * dz < 1.0e-6 {
+                        found_wid = cur
+                        break
+                    }
+                    cur = next_in_bucket[cur.to_u64()]
+                }
+                break
+            }
+            slot = (slot + 1u64) & hmask
+        }
+
+        if found_wid != VEG_NO_PARENT {
+            v_remap[vi] = found_wid
+        } else {
+            let wid = welded_pos.len().to_u32()
+            welded_pos.push([px, py, pz])
+            if h_keys[slot] == 0xffff_ffff_ffff_ffffu64 {
+                h_keys[slot] = key
+                next_in_bucket.push(VEG_NO_PARENT)
+                h_head[slot] = wid
+            } else {
+                next_in_bucket.push(h_head[slot])
+                h_head[slot] = wid
+            }
+            v_remap[vi] = wid
+        }
+    }
+
+    // Open-addressing edge count tables: undirected (manifoldness/boundary) & directed (consistent winding)
+    let cap: u64 = 16u64
+    while cap < n_tris * 6u64 { cap = cap * 2u64 }
+    let e_keys = Vec.filled<u64>(cap, 0xffff_ffff_ffff_ffffu64)
+    let e_cnts = Vec.filled<u32>(cap, 0u32)
+    let d_keys = Vec.filled<u64>(cap, 0xffff_ffff_ffff_ffffu64)
+    let d_cnts = Vec.filled<u32>(cap, 0u32)
+    let mask = cap - 1u64
+    let signed_vol = 0.0
+
+    for t in 0u64..n_tris {
+        let a = v_remap[m.branch_indices[t * 3u64].to_u64()]
+        let b = v_remap[m.branch_indices[t * 3u64 + 1u64].to_u64()]
+        let c = v_remap[m.branch_indices[t * 3u64 + 2u64].to_u64()]
+        if a == b || b == c || c == a { continue }
+        let pa = pe_math.DVec3.from_array(welded_pos[a.to_u64()])
+        let pb = pe_math.DVec3.from_array(welded_pos[b.to_u64()])
+        let pc = pe_math.DVec3.from_array(welded_pos[c.to_u64()])
+        signed_vol += pa.dot(pb.cross(pc)) / 6.0
+
+        let pairs: [[u32; 2]; 3] = [[a, b], [b, c], [c, a]]
+        for pi in 0u64..3u64 {
+            let u = pairs[pi][0u64]
+            let v = pairs[pi][1u64]
+            let lo = if u < v { u } else { v }
+            let hi = if u < v { v } else { u }
+            let ek = (lo.to_u64() << 32u64) | hi.to_u64()
+            let slot = veg_hash_u64(ek) & mask
+            while true {
+                if e_keys[slot] == 0xffff_ffff_ffff_ffffu64 {
+                    e_keys[slot] = ek
+                    e_cnts[slot] = 1u32
+                    break
+                }
+                if e_keys[slot] == ek {
+                    e_cnts[slot] = e_cnts[slot] + 1u32
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+            let dk = (u.to_u64() << 32u64) | v.to_u64()
+            let dslot = veg_hash_u64(dk) & mask
+            while true {
+                if d_keys[dslot] == 0xffff_ffff_ffff_ffffu64 {
+                    d_keys[dslot] = dk
+                    d_cnts[dslot] = 1u32
+                    break
+                }
+                if d_keys[dslot] == dk {
+                    d_cnts[dslot] = d_cnts[dslot] + 1u32
+                    break
+                }
+                dslot = (dslot + 1u64) & mask
+            }
+        }
+    }
+
+    let boundary: u64 = 0u64
+    let non_manifold: u64 = 0u64
+    for s in 0u64..cap {
+        if e_keys[s] != 0xffff_ffff_ffff_ffffu64 {
+            if e_cnts[s] == 1u32 { boundary += 1u64 }
+            else if e_cnts[s] > 2u32 { non_manifold += 1u64 }
+        }
+        if d_keys[s] != 0xffff_ffff_ffff_ffffu64 && d_cnts[s] > 1u32 {
+            non_manifold += 1u64
+        }
+    }
+    BranchWatertightReport {
+        welded_vertices: welded_pos.len()
+        branch_triangles: n_tris
+        boundary_edges: boundary
+        non_manifold_edges: non_manifold
+        signed_volume: signed_vol
+        is_watertight: n_tris > 0u64 && boundary == 0u64 && non_manifold == 0u64 && signed_vol > 0.0
+    }
+}
+
+/// Decompose a skeleton into continuous branch chains up to `max_order_keep`.
+@deterministic
+priv fn extract_branch_chains(skel: VegetationSkeleton, max_order_keep: u8) -> Vec<Vec<u32>> {
+    let nn = skel.nodes.len()
+    let children = Vec.with_capacity<Vec<u32>>(nn)
+    for _ in 0u64..nn { children.push(Vec.new<u32>()) }
+    for i in 0u64..nn {
+        let n = skel.nodes[i]
+        if n.order > max_order_keep { continue }
+        if n.parent != VEG_NO_PARENT && skel.nodes[n.parent.to_u64()].order <= max_order_keep {
+            children[n.parent.to_u64()].push(n.id)
+        }
+    }
+
+    let visited = Vec.filled<bool>(nn, false)
+    let chains = Vec.new<Vec<u32>>()
+    for start in 0u64..nn {
+        if visited[start] || skel.nodes[start].order > max_order_keep { continue }
+        let chain = Vec.new<u32>()
+        // Include parent anchor so lateral branches seat cleanly inside their parent tube
+        let par = skel.nodes[start].parent
+        if par != VEG_NO_PARENT && skel.nodes[par.to_u64()].order <= max_order_keep {
+            chain.push(par)
+        }
+        let curr = start.to_u32()
+        while true {
+            visited[curr.to_u64()] = true
+            chain.push(curr)
+            // Continue along the thickest same-order (or thickest overall) unvisited child
+            let best_next = VEG_NO_PARENT
+            let best_score = -1.0f32
+            let ch = children[curr.to_u64()]
+            for ci in 0u64..ch.len() {
+                let cid = ch[ci]
+                if visited[cid.to_u64()] { continue }
+                let same_ord = if skel.nodes[cid.to_u64()].order == skel.nodes[curr.to_u64()].order { 10.0f32 } else { 0.0f32 }
+                let sc = same_ord + skel.nodes[cid.to_u64()].radius
+                if sc > best_score {
+                    best_score = sc
+                    best_next = cid
+                }
+            }
+            if best_next == VEG_NO_PARENT { break }
+            curr = best_next
+        }
+        if chain.len() >= 2u64 { chains.push(move chain) }
+    }
+    chains
+}
+
+@deterministic
+priv fn emit_watertight_branch_chain(
+    skel: VegetationSkeleton,
+    chain: [u32],
+    radial_segments: u32,
+    skip_stride: u32,
+    mut positions: Vec<[f32; 3]>,
+    mut normals: Vec<[f32; 3]>,
+    mut uvs: Vec<[f32; 2]>,
+    mut wind_weights: Vec<[f32; 4]>,
+    mut branch_indices: Vec<u32>,
+) {
+    let m_raw = chain.len()
+    if m_raw < 2u64 { return }
+
+    // Decimate intermediate stations for coarser LODs while preserving start and tip
+    let stations = Vec.with_capacity<u32>(m_raw)
+    stations.push(chain[0u64])
+    let stride = if skip_stride < 1u32 { 1u32 } else { skip_stride }.to_u64()
+    let idx: u64 = stride
+    while idx + 1u64 < m_raw {
+        stations.push(chain[idx])
+        idx += stride
+    }
+    stations.push(chain[m_raw - 1u64])
+
+    let m = stations.len()
+    let segs = if radial_segments < 3u32 { 3u32 } else { radial_segments }
+    let ring_verts = segs + 1u32 // S+1 vertices for continuous UV u in [0, 1]
+
+    // Compute smooth per-station tangents & parallel-transported Bishop frames
+    let tangents = Vec.with_capacity<pe_math.DVec3>(m)
+    for i in 0u64..m {
+        let p_prev = vector(skel.nodes[stations[if i > 0u64 { i - 1u64 } else { 0u64 }].to_u64()].pos)
+        let p_next = vector(skel.nodes[stations[if i + 1u64 < m { i + 1u64 } else { m - 1u64 }].to_u64()].pos)
+        let t = p_next.sub(p_prev).normalize_or_zero()
+        if t.length_squared() < 1.0e-12 {
+            tangents.push(vector(skel.nodes[stations[i].to_u64()].dir).normalize_or_zero())
+        } else {
+            tangents.push(t)
+        }
+    }
+
+    let (_, cur_right, cur_fwd) = veg_orthonormal_basis(tangents[0u64])
+    let base_ring_start = positions.len().to_u32()
+    let max_rad = pe_math.f64_max(skel.nodes[stations[0u64].to_u64()].radius.to_f64(), 0.02)
+    let uv_v_scale = 1.0 / (pe_math.TAU_F64 * max_rad)
+
+    for i in 0u64..m {
+        if i > 0u64 {
+            let (nr, nf) = veg_transport_frame(tangents[i - 1u64], cur_right, tangents[i])
+            cur_right = nr
+            cur_fwd = nf
+        }
+        let node = skel.nodes[stations[i].to_u64()]
+        // For lateral branch base anchored at parent center, use child's base radius cleanly
+        let r = if i == 0u64 && stations.len() >= 2u64 && skel.nodes[stations[1u64].to_u64()].order > node.order {
+            pe_math.f64_min(node.radius.to_f64() * 0.88, skel.nodes[stations[1u64].to_u64()].radius.to_f64() * 1.15)
+        } else if i + 1u64 == m {
+            pe_math.f64_max(node.radius.to_f64() * 0.45, 0.005)
+        } else {
+            pe_math.f64_max(node.radius.to_f64(), 0.006)
+        }
+        let center = vector(node.pos)
+        let v_coord = (node.distance_from_root.to_f64() * uv_v_scale).to_f32()
+        let ww: [f32; 4] = [
+            pe_math.f32_clamp(node.wind_stiffness, 0.0f32, 1.0f32),
+            pe_math.f32_clamp(node.branch_phase, 0.0f32, 1.0f32),
+            0.0f32,
+            1.0f32,
+        ]
+
+        for s in 0u32..ring_verts {
+            let u_frac = s.to_f64() / segs.to_f64()
+            let ang = if s == segs { 0.0 } else { u_frac * pe_math.TAU_F64 }
+            let (sa, ca) = pe_math.libm_sin_cos(ang)
+            let nrm = cur_right.scale(ca).add(cur_fwd.scale(sa)).normalize()
+            let pos = center.add(nrm.scale(r))
+            positions.push(xyz(pos))
+            normals.push(xyz(nrm))
+            uvs.push([u_frac.to_f32(), v_coord])
+            wind_weights.push(ww)
+        }
+    }
+
+    // Connect rings with outward-facing CCW triangles
+    // Note: right x fwd = -tangent (since fwd = right x tangent), so increasing angle s goes
+    // clockwise when viewed from +tangent -> (r0+s, r1+s, r0+s+1) faces strictly OUTWARD!
+    for i in 0u64..(m - 1u64) {
+        let r0 = base_ring_start + (i.to_u32() * ring_verts)
+        let r1 = r0 + ring_verts
+        for s in 0u32..segs {
+            let a0 = r0 + s
+            let a1 = r0 + s + 1u32
+            let b0 = r1 + s
+            let b1 = r1 + s + 1u32
+            branch_indices.push(a0); branch_indices.push(b0); branch_indices.push(a1)
+            branch_indices.push(a1); branch_indices.push(b0); branch_indices.push(b1)
+        }
+    }
+
+    // Watertight base cap fan (at station 0, facing -tangents[0])
+    let n0 = skel.nodes[stations[0u64].to_u64()]
+    let base_cap_center = positions.len().to_u32()
+    positions.push(n0.pos)
+    normals.push(xyz(tangents[0u64].neg()))
+    uvs.push([0.5f32, 0.0f32])
+    wind_weights.push([pe_math.f32_clamp(n0.wind_stiffness, 0.0f32, 1.0f32), pe_math.f32_clamp(n0.branch_phase, 0.0f32, 1.0f32), 0.0f32, 1.0f32])
+    for s in 0u32..segs {
+        branch_indices.push(base_cap_center)
+        branch_indices.push(base_ring_start + s)
+        branch_indices.push(base_ring_start + s + 1u32)
+    }
+
+    // Watertight tapered tip cap fan (extending slightly past last station along +tangents[m-1])
+    let n_last = skel.nodes[stations[m - 1u64].to_u64()]
+    let tip_ext = pe_math.f64_max(n_last.radius.to_f64() * 1.1, 0.015)
+    let tip_pos = vector(n_last.pos).add(tangents[m - 1u64].scale(tip_ext))
+    let tip_cap_center = positions.len().to_u32()
+    positions.push(xyz(tip_pos))
+    normals.push(xyz(tangents[m - 1u64]))
+    uvs.push([0.5f32, 1.0f32])
+    wind_weights.push([pe_math.f32_clamp(n_last.wind_stiffness, 0.0f32, 1.0f32), pe_math.f32_clamp(n_last.branch_phase, 0.0f32, 1.0f32), 0.0f32, 1.0f32])
+    let top_ring_start = base_ring_start + ((m - 1u64).to_u32() * ring_verts)
+    for s in 0u32..segs {
+        branch_indices.push(tip_cap_center)
+        branch_indices.push(top_ring_start + s + 1u32)
+        branch_indices.push(top_ring_start + s)
+    }
+}
+
+@deterministic
+priv fn emit_leaf_cards(
+    skel: VegetationSkeleton,
+    leaf_params: LeafCardParams,
+    density_scale: f32,
+    size_scale: f32,
+    mut positions: Vec<[f32; 3]>,
+    mut normals: Vec<[f32; 3]>,
+    mut uvs: Vec<[f32; 2]>,
+    mut wind_weights: Vec<[f32; 4]>,
+    mut leaf_indices: Vec<u32>,
+) {
+    let cards_per_node = std.f32.round(pe_math.f32_max(0.0f32, leaf_params.cluster_density * density_scale)).to_u32()
+    if cards_per_node == 0u32 { return }
+    let eff_min_order = if skel.max_order_reached < leaf_params.min_branch_order {
+        skel.max_order_reached
+    } else {
+        leaf_params.min_branch_order
+    }
+    let hw = (leaf_params.card_width_m * size_scale * (0.65f32 + 0.35f32 * skel.age) * 0.5f32).to_f64()
+    let ch = (leaf_params.card_height_m * size_scale * (0.65f32 + 0.35f32 * skel.age)).to_f64()
+    let flutter_tip = pe_math.f32_clamp(leaf_params.flutter_amplitude, 0.0f32, 1.0f32)
+    let droop = pe_math.f64_clamp(leaf_params.droop_bias.to_f64(), 0.0, 1.0)
+    let phy_rad = GOLDEN_ANGLE_DEG.to_f64() * (pe_math.PI_F64 / 180.0)
+
+    for ni in 0u64..skel.nodes.len() {
+        let node = skel.nodes[ni]
+        if node.order < eff_min_order && !node.is_terminal { continue }
+        if node.id == 0u32 { continue }
+        let base_pos = vector(node.pos)
+        let (t_ax, r_ax, f_ax) = veg_orthonormal_basis(vector(node.dir))
+        let stiff = pe_math.f32_clamp(node.wind_stiffness, 0.0f32, 1.0f32)
+        let phase = pe_math.f32_clamp(node.branch_phase, 0.0f32, 1.0f32)
+
+        for ci in 0u32..cards_per_node {
+            let az = ci.to_f64() * phy_rad + veg_rand_unit(skel.seed, node.id.to_u64(), ci.to_u64() + 1200u64) * 0.6
+            let (sa, ca) = pe_math.libm_sin_cos(az)
+            let radial = r_ax.scale(ca).add(f_ax.scale(sa)).normalize_or_zero()
+            let fwd_raw = t_ax.scale(0.55).add(radial.scale(0.85)).add(pe_math.DVec3.new(0.0, 0.25 - 0.65 * droop, 0.0))
+            let card_fwd = fwd_raw.normalize_or_zero()
+            let card_side = card_fwd.cross(pe_math.DVec3.unit_y()).normalize_or_zero()
+            let side_safe = if card_side.length_squared() < 1.0e-12 { radial } else { card_side }
+            let card_nrm = side_safe.cross(card_fwd).normalize_or_zero()
+            let nrm_safe = if card_nrm.length_squared() < 1.0e-12 { pe_math.DVec3.unit_y() } else { card_nrm }
+
+            let stem = base_pos.add(radial.scale(node.radius.to_f64() * 0.8))
+            let p0 = stem.sub(side_safe.scale(hw))
+            let p1 = stem.add(side_safe.scale(hw))
+            let p2 = stem.add(card_fwd.scale(ch)).add(side_safe.scale(hw * 0.85))
+            let p3 = stem.add(card_fwd.scale(ch)).sub(side_safe.scale(hw * 0.85))
+
+            let base_v = positions.len().to_u32()
+            let n_arr = xyz(nrm_safe)
+            let w_base: [f32; 4] = [stiff, phase, 0.0f32, 0.8f32]
+            let w_tip: [f32; 4] = [stiff, phase, flutter_tip, 1.0f32]
+
+            positions.push(xyz(p0)); normals.push(n_arr); uvs.push([0.0f32, 0.0f32]); wind_weights.push(w_base)
+            positions.push(xyz(p1)); normals.push(n_arr); uvs.push([1.0f32, 0.0f32]); wind_weights.push(w_base)
+            positions.push(xyz(p2)); normals.push(n_arr); uvs.push([1.0f32, 1.0f32]); wind_weights.push(w_tip)
+            positions.push(xyz(p3)); normals.push(n_arr); uvs.push([0.0f32, 1.0f32]); wind_weights.push(w_tip)
+
+            leaf_indices.push(base_v); leaf_indices.push(base_v + 1u32); leaf_indices.push(base_v + 2u32)
+            leaf_indices.push(base_v); leaf_indices.push(base_v + 2u32); leaf_indices.push(base_v + 3u32)
+        }
+    }
+}
+
+@deterministic
+priv fn finalize_veg_bounds(positions: [[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    if positions.is_empty() {
+        return ([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    }
+    let lo = positions[0u64]
+    let hi = positions[0u64]
+    for i in 1u64..positions.len() {
+        let p = positions[i]
+        for ax in 0u64..3u64 {
+            lo[ax] = pe_math.f32_min(lo[ax], p[ax])
+            hi[ax] = pe_math.f32_max(hi[ax], p[ax])
+        }
+    }
+    (lo, hi)
+}
+
+/// Build a full-detail (`LOD0`) watertight generalized-cylinder + oriented leaf-card mesh
+/// from a `VegetationSkeleton`.
+@deterministic
+pub fn build_vegetation_mesh(
+    skel: VegetationSkeleton,
+    radial_segments: u32,
+    leaf_params: LeafCardParams,
+) -> VegetationMesh fails { PcgError } {
+    if skel.nodes.len() < 2u64 {
+        fail pcg_err("VegetationSkeleton requires at least 2 nodes to build geometry")
+    }
+    let segs = if radial_segments < 3u32 { 3u32 } else if radial_segments > 32u32 { 32u32 } else { radial_segments }
+    let positions = Vec.new<[f32; 3]>()
+    let normals = Vec.new<[f32; 3]>()
+    let uvs = Vec.new<[f32; 2]>()
+    let wind_weights = Vec.new<[f32; 4]>()
+    let branch_indices = Vec.new<u32>()
+    let leaf_indices = Vec.new<u32>()
+
+    let chains = extract_branch_chains(skel, skel.max_order_reached)
+    for ci in 0u64..chains.len() {
+        emit_watertight_branch_chain(
+            skel, chains[ci].view_of(), segs, 1u32,
+            mut positions, mut normals, mut uvs, mut wind_weights, mut branch_indices,
+        )
+    }
+    emit_leaf_cards(
+        skel, leaf_params, 1.0f32, 1.0f32,
+        mut positions, mut normals, mut uvs, mut wind_weights, mut leaf_indices,
+    )
+    let (bounds_min, bounds_max) = finalize_veg_bounds(positions.view_of())
+    VegetationMesh {
+        positions: move positions
+        normals: move normals
+        uvs: move uvs
+        wind_weights: move wind_weights
+        branch_indices: move branch_indices
+        leaf_indices: move leaf_indices
+        lod_level: 0u8
+        bounds_min
+        bounds_max
+    }
+}
+
+/// Automatic 3-tier botanical LOD set (`LOD0` full -> `LOD1` coarser tubes & merged cards ->
+/// `LOD2` billboard/card proxy).
+pub struct VegetationLodSet {
+    pub lod0: VegetationMesh
+    pub lod1: VegetationMesh
+    pub lod2: VegetationMesh
+}
+
+/// Build automatic 3-tier LODs (`LOD0 > LOD1 > LOD2`) from a `VegetationSkeleton`.
+@deterministic
+pub fn build_vegetation_lods(
+    skel: VegetationSkeleton,
+    base_radial_segments: u32,
+    leaf_params: LeafCardParams,
+) -> VegetationLodSet fails { PcgError } {
+    let seg0 = if base_radial_segments < 6u32 { 6u32 } else { base_radial_segments }
+    let lod0 = build_vegetation_mesh(skel, seg0, leaf_params)?
+
+    // LOD1: coarser radial segments, skipped intermediate stations, pruned finest twigs, fewer/larger cards
+    let seg1 = if seg0 / 2u32 < 4u32 { 4u32 } else { seg0 / 2u32 }
+    let max_ord1: u8 = if skel.max_order_reached >= 2u8 { skel.max_order_reached - 1u8 } else { skel.max_order_reached }
+    let p1 = Vec.new<[f32; 3]>()
+    let n1 = Vec.new<[f32; 3]>()
+    let u1 = Vec.new<[f32; 2]>()
+    let w1 = Vec.new<[f32; 4]>()
+    let bi1 = Vec.new<u32>()
+    let li1 = Vec.new<u32>()
+    let chains1 = extract_branch_chains(skel, max_ord1)
+    for ci in 0u64..chains1.len() {
+        emit_watertight_branch_chain(
+            skel, chains1[ci].view_of(), seg1, 2u32,
+            mut p1, mut n1, mut u1, mut w1, mut bi1,
+        )
+    }
+    let lod1_leaf = leaf_params
+    lod1_leaf.min_branch_order = if max_ord1 < lod1_leaf.min_branch_order { max_ord1 } else { lod1_leaf.min_branch_order }
+    emit_leaf_cards(skel, lod1_leaf, 0.45f32, 1.45f32, mut p1, mut n1, mut u1, mut w1, mut li1)
+    let (b1_min, b1_max) = finalize_veg_bounds(p1.view_of())
+    let lod1 = VegetationMesh {
+        positions: move p1, normals: move n1, uvs: move u1, wind_weights: move w1,
+        branch_indices: move bi1, leaf_indices: move li1, lod_level: 1u8,
+        bounds_min: b1_min, bounds_max: b1_max,
+    }
+
+    // LOD2: compact billboard / crossed-card canopy proxy + minimal 4-sided watertight trunk prism
+    let p2 = Vec.new<[f32; 3]>()
+    let n2 = Vec.new<[f32; 3]>()
+    let u2 = Vec.new<[f32; 2]>()
+    let w2 = Vec.new<[f32; 4]>()
+    let bi2 = Vec.new<u32>()
+    let li2 = Vec.new<u32>()
+
+    let lo = lod0.bounds_min
+    let hi = lod0.bounds_max
+    let cx = (lo[0u64] + hi[0u64]) * 0.5f32
+    let cz = (lo[2u64] + hi[2u64]) * 0.5f32
+    let total_h = pe_math.f32_max(hi[1u64] - lo[1u64], 0.5f32)
+    let half_w = pe_math.f32_max(pe_math.f32_max(hi[0u64] - lo[0u64], hi[2u64] - lo[2u64]) * 0.5f32, 0.35f32)
+
+    // Minimal 4-sided watertight trunk prism (base to 65% height)
+    let r_base = pe_math.f32_max(skel.nodes[0u64].radius, 0.04f32)
+    let r_top = r_base * 0.45f32
+    let trunk_top_y = lo[1u64] + total_h * 0.65f32
+    let trunk_base_v = p2.len().to_u32()
+    for ring in 0u32..2u32 {
+        let ry = if ring == 0u32 { lo[1u64] } else { trunk_top_y }
+        let rr = if ring == 0u32 { r_base } else { r_top }
+        let st = if ring == 0u32 { 1.0f32 } else { 0.45f32 }
+        for s in 0u32..5u32 {
+            let ang = if s == 4u32 { 0.0 } else { (s.to_f64() / 4.0) * pe_math.TAU_F64 }
+            let (sa, ca) = pe_math.libm_sin_cos(ang)
+            let nx = ca.to_f32()
+            let nz = sa.to_f32()
+            p2.push([cx + nx * rr, ry, cz + nz * rr])
+            n2.push([nx, 0.0f32, nz])
+            u2.push([s.to_f32() * 0.25f32, ring.to_f32()])
+            w2.push([st, 0.0f32, 0.0f32, 1.0f32])
+        }
+    }
+    // Ring vertices `(cos ang, y, sin ang)` advance CW when viewed from `+Y`,
+    // so outward CCW faces wind `(a0, b0, a1)` / `(a1, b0, b1)` on sides,
+    // `(bot_c, a0, a1)` on bottom cap (`-Y`), and `(top_c, b1, b0)` on top cap (`+Y`).
+    for s in 0u32..4u32 {
+        let a0 = trunk_base_v + s
+        let a1 = trunk_base_v + s + 1u32
+        let b0 = trunk_base_v + 5u32 + s
+        let b1 = trunk_base_v + 5u32 + s + 1u32
+        bi2.push(a0); bi2.push(b0); bi2.push(a1)
+        bi2.push(a1); bi2.push(b0); bi2.push(b1)
+    }
+    let bot_c = p2.len().to_u32()
+    p2.push([cx, lo[1u64], cz]); n2.push([0.0f32, -1.0f32, 0.0f32]); u2.push([0.5f32, 0.0f32]); w2.push([1.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let top_c = p2.len().to_u32()
+    p2.push([cx, trunk_top_y, cz]); n2.push([0.0f32, 1.0f32, 0.0f32]); u2.push([0.5f32, 1.0f32]); w2.push([0.45f32, 0.0f32, 0.0f32, 1.0f32])
+    for s in 0u32..4u32 {
+        bi2.push(bot_c); bi2.push(trunk_base_v + s); bi2.push(trunk_base_v + s + 1u32)
+        bi2.push(top_c); bi2.push(trunk_base_v + 5u32 + s + 1u32); bi2.push(trunk_base_v + 5u32 + s)
+    }
+
+    // 3 crossed billboard canopy cards (6 triangles) spanning the crown silhouette
+    let canopy_y0 = lo[1u64] + total_h * 0.22f32
+    let canopy_y1 = hi[1u64]
+    let flutter = pe_math.f32_clamp(leaf_params.flutter_amplitude, 0.0f32, 1.0f32)
+    for plane in 0u32..3u32 {
+        let ang = (plane.to_f64() / 3.0) * pe_math.PI_F64
+        let (sa, ca) = pe_math.libm_sin_cos(ang)
+        let dx = (ca * half_w.to_f64()).to_f32()
+        let dz = (sa * half_w.to_f64()).to_f32()
+        let nx = (-sa).to_f32()
+        let nz = ca.to_f32()
+        let b = p2.len().to_u32()
+        p2.push([cx - dx, canopy_y0, cz - dz]); n2.push([nx, 0.0f32, nz]); u2.push([0.0f32, 0.0f32]); w2.push([0.45f32, 0.25f32, flutter * 0.4f32, 0.85f32])
+        p2.push([cx + dx, canopy_y0, cz + dz]); n2.push([nx, 0.0f32, nz]); u2.push([1.0f32, 0.0f32]); w2.push([0.45f32, 0.25f32, flutter * 0.4f32, 0.85f32])
+        p2.push([cx + dx, canopy_y1, cz + dz]); n2.push([nx, 0.0f32, nz]); u2.push([1.0f32, 1.0f32]); w2.push([0.15f32, 0.5f32, flutter, 1.0f32])
+        p2.push([cx - dx, canopy_y1, cz - dz]); n2.push([nx, 0.0f32, nz]); u2.push([0.0f32, 1.0f32]); w2.push([0.15f32, 0.5f32, flutter, 1.0f32])
+        li2.push(b); li2.push(b + 1u32); li2.push(b + 2u32)
+        li2.push(b); li2.push(b + 2u32); li2.push(b + 3u32)
+    }
+
+    let (b2_min, b2_max) = finalize_veg_bounds(p2.view_of())
+    let lod2 = VegetationMesh {
+        positions: move p2, normals: move n2, uvs: move u2, wind_weights: move w2,
+        branch_indices: move bi2, leaf_indices: move li2, lod_level: 2u8,
+        bounds_min: b2_min, bounds_max: b2_max,
+    }
+
+    VegetationLodSet { lod0: move lod0, lod1: move lod1, lod2: move lod2 }
+}
+
+// ============================================================================
+// Declarative Authoring JSON Bridge (`geometry.mesh` & `geometry.generate`)
+// ============================================================================
+
+/// Parses declarative JSON `vegetation` species parameters (starting from `"oak"` or `"pine"` preset).
+pub fn BotanicalSpeciesParams.from_json(v: std.json.Value) -> BotanicalSpeciesParams fails { PcgError } {
+    if !v.is_object() { fail pcg_err("vegetation spec must be a JSON object") }
+    let seed = match jget_u64(v, "seed") { .Some(u) => u.to_u32(), .None => 42u32 }
+    let preset = jget_str(v, "preset") ?? (jget_str(v, "species") ?? "oak")
+    let p = if preset == "pine" || preset == "conifer" || preset == "pinus_conifer" || preset == "spruce" {
+        BotanicalSpeciesParams.pine(seed)
+    } else {
+        BotanicalSpeciesParams.oak(seed)
+    }
+    if jget_str(v, "speciesId") is .Some(sid) && !sid.is_empty() { p.species_id = move sid }
+    if jget_f32(v, "trunkHeight") is .Some(x) { p.trunk_height_m = x }
+    if jget_f32(v, "trunkRadius") is .Some(x) { p.trunk_radius_m = x }
+    if jget_f32(v, "trunkTaper") is .Some(x) { p.trunk_taper = x }
+    if jget_f32(v, "apicalDominance") is .Some(x) { p.apical_dominance = x }
+    if jget_f32(v, "internodeLength") is .Some(x) { p.internode_length_m = x }
+    if jget_f32(v, "phyllotaxisAngleDeg") is .Some(x) { p.phyllotaxis_angle_deg = x }
+    if jget_f32(v, "branchAngleDeg") is .Some(x) { p.branch_angle_deg = x }
+    if jget_u64(v, "maxOrder") is .Some(u) { p.max_order = if u > 5u64 { 5u8 } else { u.to_u8() } }
+    if jget_f32(v, "phototropism") is .Some(x) { p.phototropism = x }
+    if jget_f32(v, "gravitropism") is .Some(x) { p.gravitropism = x }
+    if jget(v, "windLean") is .Some(wv) {
+        if j_as_vec3_f32(wv) is .Some(wl) { p.wind_lean = wl }
+    }
+    if jget_f32(v, "selfShadingClearance") is .Some(x) { p.self_shading_clearance_m = x }
+    if jget_f32(v, "crownEnvelopeRadius") is .Some(x) { p.crown_envelope_radius_m = x }
+    if jget_f32(v, "crownBaseRatio") is .Some(x) { p.crown_base_ratio = x }
+    if jget_u64(v, "attractionPointCount") is .Some(u) { p.attraction_point_count = u.to_u32() }
+    if jget_f32(v, "attractionInfluence") is .Some(x) { p.attraction_influence_m = x }
+    if jget_f32(v, "attractionKill") is .Some(x) { p.attraction_kill_m = x }
+    if jget_f32(v, "gnarlStrength") is .Some(x) { p.gnarl_strength = x }
+    p.validate()?
+    p
+}
+
+/// Parses optional declarative `leaves` leaf-card parameters.
+pub fn LeafCardParams.from_json(v: std.json.Value) -> LeafCardParams {
+    let lp = LeafCardParams.default()
+    if !v.is_object() { return lp }
+    if jget_f32(v, "clusterDensity") is .Some(x) { lp.cluster_density = x }
+    if jget_f32(v, "cardWidth") is .Some(x) { lp.card_width_m = x }
+    if jget_f32(v, "cardHeight") is .Some(x) { lp.card_height_m = x }
+    if jget_f32(v, "droopBias") is .Some(x) { lp.droop_bias = x }
+    if jget_f32(v, "flutterAmplitude") is .Some(x) { lp.flutter_amplitude = x }
+    if jget_u64(v, "minBranchOrder") is .Some(u) { lp.min_branch_order = if u > 5u64 { 5u8 } else { u.to_u8() } }
+    lp
+}
+
+/// Serializes one `VegetationMesh` LOD into canonical authoring JSON with watertight diagnostics.
+pub fn vegetation_mesh_to_json(m: VegetationMesh, include_buffers: bool) -> std.json.Value {
+    let wt = m.check_branch_watertight()
+    let wto = JObj.new()
+    wto.put("isWatertight", jbool(wt.is_watertight))
+    wto.put("branchTriangles", ju64(wt.branch_triangles))
+    wto.put("boundaryEdges", ju64(wt.boundary_edges))
+    wto.put("nonManifoldEdges", ju64(wt.non_manifold_edges))
+    wto.put("signedVolume", jf64(wt.signed_volume))
+
+    let o = JObj.new()
+    o.put("lodLevel", ju32(m.lod_level.to_u32()))
+    o.put("vertexCount", ju64(m.positions.len()))
+    o.put("branchTriangles", ju64(m.branch_triangles()))
+    o.put("leafTriangles", ju64(m.leaf_triangles()))
+    o.put("totalTriangles", ju64(m.total_triangles()))
+    o.put("boundsMin", jvec3(m.bounds_min))
+    o.put("boundsMax", jvec3(m.bounds_max))
+    o.put("watertight", wto.build())
+
+    if include_buffers {
+        let pos_l = Vec.with_capacity<std.json.Value>(m.positions.len())
+        for i in 0u64..m.positions.len() { pos_l.push(jvec3(m.positions[i])) }
+        let nrm_l = Vec.with_capacity<std.json.Value>(m.normals.len())
+        for i in 0u64..m.normals.len() { nrm_l.push(jvec3(m.normals[i])) }
+        let uv_l = Vec.with_capacity<std.json.Value>(m.uvs.len())
+        for i in 0u64..m.uvs.len() { uv_l.push(jvec2(m.uvs[i])) }
+        let ww_l = Vec.with_capacity<std.json.Value>(m.wind_weights.len())
+        for i in 0u64..m.wind_weights.len() { ww_l.push(jvec4(m.wind_weights[i])) }
+        o.put("positions", jlist(move pos_l))
+        o.put("normals", jlist(move nrm_l))
+        o.put("uvs", jlist(move uv_l))
+        o.put("windWeights", jlist(move ww_l))
+        o.put("branchIndices", ju32_list(m.branch_indices.view_of()))
+        o.put("leafIndices", ju32_list(m.leaf_indices.view_of()))
+    }
+    o.build()
+}
+
+/// Evaluates a declarative JSON `vegetation` growth request, producing skeleton stats and
+/// 3-tier LOD procedural tree meshes (`LOD0 > LOD1 > LOD2`) with watertight branch checks.
+pub fn evaluate_vegetation_json(spec: std.json.Value, include_buffers: bool) -> std.json.Value fails { PcgError } {
+    let params = BotanicalSpeciesParams.from_json(spec)?
+    let age = jget_f32(spec, "age") ?? 0.85f32
+    let radial_segments = match jget_u64(spec, "radialSegments") { .Some(u) => u.to_u32(), .None => 8u32 }
+    let leaf_params = match jget(spec, "leaves") {
+        .Some(lv) => LeafCardParams.from_json(lv)
+        .None => LeafCardParams.default()
+    }
+    let build_all_lods = jget_bool(spec, "lods") ?? true
+
+    let skel = grow_vegetation_skeleton(params, age)?
+    let sk_o = JObj.new()
+    sk_o.put("nodeCount", ju64(skel.nodes.len()))
+    sk_o.put("maxOrderReached", ju32(skel.max_order_reached.to_u32()))
+    sk_o.put("prunedBuds", ju32(skel.pruned_buds))
+    sk_o.put("attractorsConsumed", ju32(skel.attractors_consumed))
+
+    let lod_rows = Vec.new<std.json.Value>()
+    let lod_tris = Vec.new<std.json.Value>()
+    let all_watertight = true
+    if build_all_lods {
+        let lods = build_vegetation_lods(skel, radial_segments, leaf_params)?
+        let w0 = lods.lod0.check_branch_watertight().is_watertight
+        let w1 = lods.lod1.check_branch_watertight().is_watertight
+        let w2 = lods.lod2.check_branch_watertight().is_watertight
+        all_watertight = w0 && w1 && w2
+        lod_tris.push(ju64(lods.lod0.total_triangles()))
+        lod_tris.push(ju64(lods.lod1.total_triangles()))
+        lod_tris.push(ju64(lods.lod2.total_triangles()))
+        lod_rows.push(vegetation_mesh_to_json(lods.lod0, include_buffers))
+        lod_rows.push(vegetation_mesh_to_json(lods.lod1, include_buffers))
+        lod_rows.push(vegetation_mesh_to_json(lods.lod2, include_buffers))
+    } else {
+        let m0 = build_vegetation_mesh(skel, radial_segments, leaf_params)?
+        all_watertight = m0.check_branch_watertight().is_watertight
+        lod_tris.push(ju64(m0.total_triangles()))
+        lod_rows.push(vegetation_mesh_to_json(m0, include_buffers))
+    }
+
+    let o = JObj.new()
+    o.put("mode", jstr("vegetation"))
+    o.put("speciesId", jstr(skel.species_id))
+    o.put("seed", ju32(skel.seed))
+    o.put("age", jf32(skel.age))
+    o.put("branchWatertight", jbool(all_watertight))
+    o.put("lodTriangles", jlist(move lod_tris))
+    o.put("skeleton", sk_o.build())
+    o.put("lods", jlist(move lod_rows))
+    o.build()
+}

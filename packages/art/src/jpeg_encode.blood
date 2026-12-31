@@ -1,0 +1,649 @@
+/// The baseline JPEG encoder.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Baseline JPEG Encoder (4:4:4 YCbCr / Luma, exact port of `image` 0.25)
+// ---------------------------------------------------------------------------
+
+priv const STD_DC_LUMA_BITS: [u8; 16] = [0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+priv const STD_DC_LUMA_VALS: [u8; 12] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8]
+priv const STD_AC_LUMA_BITS: [u8; 16] = [0u8, 2u8, 1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8, 5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8]
+priv const STD_AC_LUMA_VALS: [u8; 162] = [
+    0x01u8, 0x02u8, 0x03u8, 0x00u8, 0x04u8, 0x11u8, 0x05u8, 0x12u8, 0x21u8, 0x31u8, 0x41u8, 0x06u8, 0x13u8, 0x51u8, 0x61u8, 0x07u8,
+    0x22u8, 0x71u8, 0x14u8, 0x32u8, 0x81u8, 0x91u8, 0xa1u8, 0x08u8, 0x23u8, 0x42u8, 0xb1u8, 0xc1u8, 0x15u8, 0x52u8, 0xd1u8, 0xf0u8,
+    0x24u8, 0x33u8, 0x62u8, 0x72u8, 0x82u8, 0x09u8, 0x0au8, 0x16u8, 0x17u8, 0x18u8, 0x19u8, 0x1au8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+    0x29u8, 0x2au8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x3au8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8, 0x49u8,
+    0x4au8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8, 0x59u8, 0x5au8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0x69u8,
+    0x6au8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8, 0x79u8, 0x7au8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8, 0x88u8, 0x89u8,
+    0x8au8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8, 0x99u8, 0x9au8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8, 0xa6u8, 0xa7u8,
+    0xa8u8, 0xa9u8, 0xaau8, 0xb2u8, 0xb3u8, 0xb4u8, 0xb5u8, 0xb6u8, 0xb7u8, 0xb8u8, 0xb9u8, 0xbau8, 0xc2u8, 0xc3u8, 0xc4u8, 0xc5u8,
+    0xc6u8, 0xc7u8, 0xc8u8, 0xc9u8, 0xcau8, 0xd2u8, 0xd3u8, 0xd4u8, 0xd5u8, 0xd6u8, 0xd7u8, 0xd8u8, 0xd9u8, 0xdau8, 0xe1u8, 0xe2u8,
+    0xe3u8, 0xe4u8, 0xe5u8, 0xe6u8, 0xe7u8, 0xe8u8, 0xe9u8, 0xeau8, 0xf1u8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8,
+    0xf9u8, 0xfau8,
+]
+
+priv const STD_Q_LUMA: [u8; 64] = [
+    16u8, 11u8, 10u8, 16u8, 24u8, 40u8, 51u8, 61u8,
+    12u8, 12u8, 14u8, 19u8, 26u8, 58u8, 60u8, 55u8,
+    14u8, 13u8, 16u8, 24u8, 40u8, 57u8, 69u8, 56u8,
+    14u8, 17u8, 22u8, 29u8, 51u8, 87u8, 80u8, 62u8,
+    18u8, 22u8, 37u8, 56u8, 68u8, 109u8, 103u8, 77u8,
+    24u8, 35u8, 55u8, 64u8, 81u8, 104u8, 113u8, 92u8,
+    49u8, 64u8, 78u8, 87u8, 103u8, 121u8, 120u8, 101u8,
+    72u8, 92u8, 95u8, 98u8, 112u8, 100u8, 103u8, 99u8,
+]
+
+priv const STD_Q_CHROMA: [u8; 64] = [
+    17u8, 18u8, 24u8, 47u8, 99u8, 99u8, 99u8, 99u8,
+    18u8, 21u8, 26u8, 66u8, 99u8, 99u8, 99u8, 99u8,
+    24u8, 26u8, 56u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+    47u8, 66u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+    99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+    99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+    99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+    99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+]
+
+priv const STD_DC_CHROMA_BITS: [u8; 16] = [
+    0x00u8, 0x03u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+priv const STD_AC_CHROMA_BITS: [u8; 16] = [
+    0x00u8, 0x02u8, 0x01u8, 0x02u8, 0x04u8, 0x04u8, 0x03u8, 0x04u8, 0x07u8, 0x05u8, 0x04u8, 0x04u8, 0x00u8, 0x01u8, 0x02u8, 0x77u8,
+]
+priv const STD_AC_CHROMA_VALS: [u8; 162] = [
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x11u8, 0x04u8, 0x05u8, 0x21u8, 0x31u8, 0x06u8, 0x12u8, 0x41u8, 0x51u8, 0x07u8, 0x61u8, 0x71u8,
+    0x13u8, 0x22u8, 0x32u8, 0x81u8, 0x08u8, 0x14u8, 0x42u8, 0x91u8, 0xa1u8, 0xb1u8, 0xc1u8, 0x09u8, 0x23u8, 0x33u8, 0x52u8, 0xf0u8,
+    0x15u8, 0x62u8, 0x72u8, 0xd1u8, 0x0au8, 0x16u8, 0x24u8, 0x34u8, 0xe1u8, 0x25u8, 0xf1u8, 0x17u8, 0x18u8, 0x19u8, 0x1au8, 0x26u8,
+    0x27u8, 0x28u8, 0x29u8, 0x2au8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x3au8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+    0x49u8, 0x4au8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8, 0x59u8, 0x5au8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8,
+    0x69u8, 0x6au8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8, 0x79u8, 0x7au8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8,
+    0x88u8, 0x89u8, 0x8au8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8, 0x99u8, 0x9au8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8,
+    0xa6u8, 0xa7u8, 0xa8u8, 0xa9u8, 0xaau8, 0xb2u8, 0xb3u8, 0xb4u8, 0xb5u8, 0xb6u8, 0xb7u8, 0xb8u8, 0xb9u8, 0xbau8, 0xc2u8, 0xc3u8,
+    0xc4u8, 0xc5u8, 0xc6u8, 0xc7u8, 0xc8u8, 0xc9u8, 0xcau8, 0xd2u8, 0xd3u8, 0xd4u8, 0xd5u8, 0xd6u8, 0xd7u8, 0xd8u8, 0xd9u8, 0xdau8,
+    0xe2u8, 0xe3u8, 0xe4u8, 0xe5u8, 0xe6u8, 0xe7u8, 0xe8u8, 0xe9u8, 0xeau8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8,
+    0xf9u8, 0xfau8,
+]
+
+priv struct JpegBitWriter {
+    buf: u64
+    bits: u32
+    pos: u64
+    chunk: [u8; 4096]
+}
+
+priv fn JpegBitWriter.new() -> JpegBitWriter {
+    JpegBitWriter { buf: 0u64, bits: 0u32, pos: 0u64, chunk: [0u8; 4096] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn JpegBitWriter.flush_chunk(mut w: JpegBitWriter, mut out: Vec<u8>) {
+    if w.pos > 0u64 {
+        push_slice(mut out, w.chunk[0u64..w.pos])
+        w.pos = 0u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn JpegBitWriter.put_bits_u64(mut w: JpegBitWriter, mut out: Vec<u8>, val: u64, len: u32) {
+    if len == 0u32 { return }
+    let shift = len.to_u64()
+    w.buf = (w.buf << shift) | val
+    w.bits += len
+    if w.bits >= 32u32 {
+        if w.pos > 4080u64 { w.flush_chunk(mut out) }
+        let rem = w.bits - 32u32
+        let word = ((w.buf >> rem.to_u64()) & 0xffff_ffffu64).to_u32()
+        let z = word ^ 0xffff_ffffu32
+        if ((z - 0x0101_0101u32) & (~z) & 0x8080_8080u32) == 0u32 {
+            let p = w.pos
+            w.chunk[p] = ((word >> 24u32) & 0xffu32).to_u8()
+            w.chunk[p + 1u64] = ((word >> 16u32) & 0xffu32).to_u8()
+            w.chunk[p + 2u64] = ((word >> 8u32) & 0xffu32).to_u8()
+            w.chunk[p + 3u64] = (word & 0xffu32).to_u8()
+            w.pos = p + 4u64
+            w.bits = rem
+        } else {
+            while w.bits >= 8u32 {
+                w.bits -= 8u32
+                let b = ((w.buf >> w.bits.to_u64()) & 0xffu64).to_u8()
+                w.chunk[w.pos] = b
+                w.pos += 1u64
+                if b == 0xffu8 {
+                    w.chunk[w.pos] = 0x00u8
+                    w.pos += 1u64
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn JpegBitWriter.flush(mut w: JpegBitWriter, mut out: Vec<u8>) {
+    if w.pos > 4080u64 { w.flush_chunk(mut out) }
+    while w.bits >= 8u32 {
+        w.bits -= 8u32
+        let b = ((w.buf >> w.bits.to_u64()) & 0xffu64).to_u8()
+        w.chunk[w.pos] = b
+        w.pos += 1u64
+        if b == 0xffu8 {
+            w.chunk[w.pos] = 0x00u8
+            w.pos += 1u64
+        }
+    }
+    if w.bits > 0u32 {
+        let pad = 8u32 - w.bits
+        let pad_val = (1u64 << pad.to_u64()) - 1u64
+        w.buf = (w.buf << pad.to_u64()) | pad_val
+        let b = (w.buf & 0xffu64).to_u8()
+        w.chunk[w.pos] = b
+        w.pos += 1u64
+        if b == 0xffu8 {
+            w.chunk[w.pos] = 0x00u8
+            w.pos += 1u64
+        }
+        w.bits = 0u32
+    }
+    w.flush_chunk(mut out)
+}
+
+priv fn build_enc_huff(bits: [u8; 16], vals: [u8]) -> ([u32; 256], [u32; 256]) {
+    let codes: [u32; 256] = [0u32; 256]
+    let lens: [u32; 256] = [0u32; 256]
+    let code: u32 = 0u32
+    let vi: u64 = 0u64
+    for b in 0u64..16u64 {
+        let cnt = bits[b].to_u64()
+        for _ in 0u64..cnt {
+            let sym = vals[vi].to_u64()
+            codes[sym] = code
+            lens[sym] = (b + 1u64).to_u32()
+            code += 1u32
+            vi += 1u64
+        }
+        code = code << 1u32
+    }
+    (codes, lens)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn jpeg_bit_size(v_in: i32) -> (u32, u32) {
+    let abs_v: u32 = if v_in < 0i32 { (-v_in).to_u32() } else { v_in.to_u32() }
+    if abs_v == 0u32 { return (0u32, 0u32) }
+    let n = 32u32 - std.u32.leading_zeros(abs_v)
+    let bits: u32 = if v_in < 0i32 { (v_in + ((1i32 << n.to_i32()) - 1i32)).to_u32() } else { abs_v }
+    (n, bits)
+}
+
+/// Exact integer quantization matching `std.f32.round((dct / 8).to_f32() / step.to_f32()).to_i32()`
+/// for all `|dct / 8| <= 2048` and `1 <= step <= 255` with zero float ops and zero division.
+@inline(always)
+@overflow(wrap)
+priv fn jpeg_quantize_coeff(dct_val: i32, half: u32, recip: u32) -> i32 {
+    let q = dct_val / 8i32
+    if q < 0i32 {
+        -(((((-q).to_u32() + half) * recip) >> 20u32).to_i32())
+    } else {
+        ((((q.to_u32() + half) * recip) >> 20u32).to_i32())
+    }
+}
+
+/// The transform of eight by eight samples in whole numbers, eight times as large as it is.
+/// Exact `jfdctint` of the Independent JPEG Group, as `image` 0.25 has it.
+@deterministic
+@inline(always)
+@overflow(wrap)
+priv fn fdct_8x8(samples: [u8; 64]) -> [i32; 64] {
+    let c: [i32; 64] = [0i32; 64]
+    for y in 0u64..8u64 {
+        let base = y * 8u64
+        let p0 = samples[base].to_i32()
+        let p1 = samples[base + 1u64].to_i32()
+        let p2 = samples[base + 2u64].to_i32()
+        let p3 = samples[base + 3u64].to_i32()
+        let p4 = samples[base + 4u64].to_i32()
+        let p5 = samples[base + 5u64].to_i32()
+        let p6 = samples[base + 6u64].to_i32()
+        let p7 = samples[base + 7u64].to_i32()
+        let s0 = p0 + p7; let s1 = p1 + p6; let s2 = p2 + p5; let s3 = p3 + p4
+        let r0 = p0 - p7; let r1 = p1 - p6; let r2 = p2 - p5; let r3 = p3 - p4
+        let t10 = s0 + s3; let t12 = s0 - s3; let t11 = s1 + s2; let t13 = s1 - s2
+        c[base] = (t10 + t11 - 1024i32) * 4i32
+        c[base + 4u64] = (t10 - t11) * 4i32
+        let z = (t12 + t13) * 4433i32 + 1024i32
+        c[base + 2u64] = (z + t12 * 6270i32) >> 11i32
+        c[base + 6u64] = (z - t13 * 15137i32) >> 11i32
+        let o12 = r0 + r2; let o13 = r1 + r3
+        // Half a unit, so that the last shift rounds.
+        let y1 = (o12 + o13) * 9633i32 + 1024i32
+        let e12 = o12 * -3196i32 + y1
+        let e13 = o13 * -16069i32 + y1
+        let y2 = (r0 + r3) * -7373i32
+        let y3 = (r1 + r2) * -20995i32
+        c[base + 1u64] = (r0 * 12299i32 + y2 + e12) >> 11i32
+        c[base + 3u64] = (r1 * 25172i32 + y3 + e13) >> 11i32
+        c[base + 5u64] = (r2 * 16819i32 + y3 + e12) >> 11i32
+        c[base + 7u64] = (r3 * 2446i32 + y2 + e13) >> 11i32
+    }
+    for x in 0u64..8u64 {
+        let v0 = c[x]; let v1 = c[x + 8u64]; let v2 = c[x + 16u64]; let v3 = c[x + 24u64]
+        let v4 = c[x + 32u64]; let v5 = c[x + 40u64]; let v6 = c[x + 48u64]; let v7 = c[x + 56u64]
+        let s0 = v0 + v7; let s1 = v1 + v6; let s2 = v2 + v5; let s3 = v3 + v4
+        let r0 = v0 - v7; let r1 = v1 - v6; let r2 = v2 - v5; let r3 = v3 - v4
+        let t10 = s0 + s3 + 2i32; let t12 = s0 - s3; let t11 = s1 + s2; let t13 = s1 - s2
+        c[x] = (t10 + t11) >> 2i32
+        c[x + 32u64] = (t10 - t11) >> 2i32
+        let z = (t12 + t13) * 4433i32 + 16384i32
+        c[x + 16u64] = (z + t12 * 6270i32) >> 15i32
+        c[x + 48u64] = (z - t13 * 15137i32) >> 15i32
+        let o12 = r0 + r2; let o13 = r1 + r3
+        // Half a unit, so that the last shift rounds.
+        let y1 = (o12 + o13) * 9633i32 + 1024i32
+        let e12 = o12 * -3196i32 + y1
+        let e13 = o13 * -16069i32 + y1
+        let y2 = (r0 + r3) * -7373i32
+        let y3 = (r1 + r2) * -20995i32
+        c[x + 8u64] = (r0 * 12299i32 + y2 + e12) >> 15i32
+        c[x + 24u64] = (r1 * 25172i32 + y3 + e13) >> 15i32
+        c[x + 40u64] = (r2 * 16819i32 + y3 + e12) >> 15i32
+        c[x + 56u64] = (r3 * 2446i32 + y2 + e13) >> 15i32
+    }
+    c
+}
+
+/// How one component of a picture is written.
+priv struct JpegChannel {
+    /// Steps, in the order of the block
+    steps: [u8; 64]
+    /// Zigzag-ordered `(step >> 1)` and `ceil(2^20 / step)` for division-free exact quantization
+    zz_half: [u32; 64]
+    zz_recip: [u32; 64]
+    dc_codes: [u32; 256]
+    dc_lens: [u32; 256]
+    ac_codes: [u32; 256]
+    ac_lens: [u32; 256]
+}
+
+priv fn jpeg_steps(base: [u8; 64], quality: u32) -> [u8; 64] {
+    let q = min_u32(max_u32(quality, 1u32), 100u32)
+    let scale: u32 = if q < 50u32 { 5000u32 / q } else { 200u32 - q * 2u32 }
+    let steps: [u8; 64] = [0u8; 64]
+    for k in 0u64..64u64 { steps[k] = min_u32(max_u32((base[k].to_u32() * scale + 50u32) / 100u32, 1u32), 255u32).to_u8() }
+    steps
+}
+
+@overflow(wrap)
+priv fn jpeg_channel_new(
+    base_q: [u8; 64], quality: u32,
+    dc_bits: [u8; 16], dc_vals: [u8],
+    ac_bits: [u8; 16], ac_vals: [u8],
+) -> JpegChannel {
+    let steps = jpeg_steps(base_q, quality)
+    let zz_half: [u32; 64] = [0u32; 64]
+    let zz_recip: [u32; 64] = [0u32; 64]
+    for k in 0u64..64u64 {
+        let s = steps[JPEG_UNZIGZAG[k]].to_u32()
+        zz_half[k] = s >> 1u32
+        zz_recip[k] = ((1u32 << 20u32) + s - 1u32) / s
+    }
+    let (dc_codes, dc_lens) = build_enc_huff(dc_bits, dc_vals)
+    let (ac_codes, ac_lens) = build_enc_huff(ac_bits, ac_vals)
+    JpegChannel { steps, zz_half, zz_recip, dc_codes, dc_lens, ac_codes, ac_lens }
+}
+
+/// Writes a block directly, and returns its DC coefficient for differential coding.
+@overflow(wrap)
+priv fn JpegChannel.write(p: view JpegChannel, samples: [u8; 64], before: i32, mut bw: JpegBitWriter, mut out: Vec<u8>) -> i32 {
+    let dct = fdct_8x8(samples)
+    let dc = jpeg_quantize_coeff(dct[0u64], p.zz_half[0u64], p.zz_recip[0u64])
+    let (dc_size, dc_bits) = jpeg_bit_size(dc - before)
+    let dc_code = p.dc_codes[dc_size.to_u64()].to_u64()
+    let dc_len = p.dc_lens[dc_size.to_u64()]
+    bw.put_bits_u64(mut out, (dc_code << dc_size.to_u64()) | dc_bits.to_u64(), dc_len + dc_size)
+
+    let last: u64 = 0u64
+    let run: u32 = 0u32
+    let zrl_code = p.ac_codes[0xf0u64].to_u64()
+    let zrl_len = p.ac_lens[0xf0u64]
+    for k in 1u64..64u64 {
+        let q = jpeg_quantize_coeff(dct[JPEG_UNZIGZAG[k]], p.zz_half[k], p.zz_recip[k])
+        if q == 0i32 { run += 1u32; continue }
+        while run > 15u32 {
+            bw.put_bits_u64(mut out, zrl_code, zrl_len)
+            run -= 16u32
+        }
+        let (size, bits) = jpeg_bit_size(q)
+        let sym = ((run << 4u32) | size).to_u64()
+        let code = p.ac_codes[sym].to_u64()
+        let len = p.ac_lens[sym]
+        bw.put_bits_u64(mut out, (code << size.to_u64()) | bits.to_u64(), len + size)
+        run = 0u32
+        last = k
+    }
+    if last < 63u64 {
+        bw.put_bits_u64(mut out, p.ac_codes[0u64].to_u64(), p.ac_lens[0u64])
+    }
+    dc
+}
+
+/// Pre-encodes one block's AC stream into `(combined_bits << 8) | total_len` words terminated by `0u64`,
+/// returning its quantized DC coefficient. Used by `SimPool` MCU-row workers.
+@overflow(wrap)
+priv fn JpegChannel.pack_block_ac(p: view JpegChannel, samples: [u8; 64], mut ac_words: Vec<u64>) -> i32 {
+    let dct = fdct_8x8(samples)
+    let dc = jpeg_quantize_coeff(dct[0u64], p.zz_half[0u64], p.zz_recip[0u64])
+    let last: u64 = 0u64
+    let run: u32 = 0u32
+    let zrl_word = (p.ac_codes[0xf0u64].to_u64() << 8u64) | p.ac_lens[0xf0u64].to_u64()
+    for k in 1u64..64u64 {
+        let q = jpeg_quantize_coeff(dct[JPEG_UNZIGZAG[k]], p.zz_half[k], p.zz_recip[k])
+        if q == 0i32 { run += 1u32; continue }
+        while run > 15u32 {
+            ac_words.push(zrl_word)
+            run -= 16u32
+        }
+        let (size, bits) = jpeg_bit_size(q)
+        let sym = ((run << 4u32) | size).to_u64()
+        let combined = (p.ac_codes[sym].to_u64() << size.to_u64()) | bits.to_u64()
+        let total_len = (p.ac_lens[sym] + size).to_u64()
+        ac_words.push((combined << 8u64) | total_len)
+        run = 0u32
+        last = k
+    }
+    if last < 63u64 {
+        ac_words.push((p.ac_codes[0u64].to_u64() << 8u64) | p.ac_lens[0u64].to_u64())
+    }
+    ac_words.push(0u64)
+    dc
+}
+
+priv struct JpegStripEncoded {
+    dcs: Vec<i32>
+    ac_words: Vec<u64>
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn jpeg_extract_mcu_color_interior(
+    pixels: [u8], w: u64, my: u64, mx: u64,
+    mut y_blk: [u8; 64], mut cb_blk: [u8; 64], mut cr_blk: [u8; 64],
+) {
+    let row_stride = w * 3u64
+    let base_row = (my * 8u64) * row_stride + (mx * 8u64) * 3u64
+    for py in 0u64..8u64 {
+        let off = base_row + py * row_stride
+        let idx = py * 8u64
+        for px in 0u64..8u64 {
+            let r = pixels[off].to_i32()
+            let g = pixels[off + 1u64].to_i32()
+            let b = pixels[off + 2u64].to_i32()
+            y_blk[idx + px] = ((19595i32 * r + 38469i32 * g + 7471i32 * b + 32767i32) >> 16i32).to_u8()
+            cb_blk[idx + px] = ((32768i32 * b - 11059i32 * r - 21709i32 * g + 8421375i32) >> 16i32).to_u8()
+            cr_blk[idx + px] = ((32768i32 * r - 27439i32 * g - 5329i32 * b + 8421375i32) >> 16i32).to_u8()
+            off += 3u64
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn jpeg_extract_mcu_clamped(
+    pixels: [u8], w: u64, h: u64, ch: u64, color: bool, my: u64, mx: u64,
+    mut y_blk: [u8; 64], mut cb_blk: [u8; 64], mut cr_blk: [u8; 64],
+) {
+    for py in 0u64..8u64 {
+        let sy = min_u64(my * 8u64 + py, h - 1u64)
+        let row_base = sy * w
+        let idx_row = py * 8u64
+        for px in 0u64..8u64 {
+            let sx = min_u64(mx * 8u64 + px, w - 1u64)
+            let off = (row_base + sx) * ch
+            let idx = idx_row + px
+            if !color {
+                y_blk[idx] = pixels[off]
+            } else {
+                let r = pixels[off].to_i32()
+                let g = pixels[off + 1u64].to_i32()
+                let b = pixels[off + 2u64].to_i32()
+                y_blk[idx] = ((19595i32 * r + 38469i32 * g + 7471i32 * b + 32767i32) >> 16i32).to_u8()
+                cb_blk[idx] = ((32768i32 * b - 11059i32 * r - 21709i32 * g + 8421375i32) >> 16i32).to_u8()
+                cr_blk[idx] = ((32768i32 * r - 27439i32 * g - 5329i32 * b + 8421375i32) >> 16i32).to_u8()
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn jpeg_encode_strip(
+    pixels: [u8], w: u64, h: u64, ch: u64, color: bool,
+    mcu_w: u64, my_start: u64, my_end: u64,
+    luma: view JpegChannel, chroma: view JpegChannel,
+) -> JpegStripEncoded {
+    let n_mcu = (my_end - my_start) * mcu_w
+    let n_blks = if color { n_mcu * 3u64 } else { n_mcu }
+    let dcs = Vec.with_capacity<i32>(n_blks)
+    let ac_words = Vec.with_capacity<u64>(n_blks * 8u64)
+    let y_blk: [u8; 64] = [0u8; 64]
+    let cb_blk: [u8; 64] = [0u8; 64]
+    let cr_blk: [u8; 64] = [0u8; 64]
+    for my in my_start..my_end {
+        let full_y = my * 8u64 + 8u64 <= h
+        for mx in 0u64..mcu_w {
+            if color && full_y && mx * 8u64 + 8u64 <= w {
+                jpeg_extract_mcu_color_interior(pixels, w, my, mx, mut y_blk, mut cb_blk, mut cr_blk)
+            } else if !color && full_y && mx * 8u64 + 8u64 <= w {
+                let base_row = (my * 8u64) * w + mx * 8u64
+                for py in 0u64..8u64 {
+                    let off = base_row + py * w
+                    let idx = py * 8u64
+                    for px in 0u64..8u64 { y_blk[idx + px] = pixels[off + px] }
+                }
+            } else {
+                jpeg_extract_mcu_clamped(pixels, w, h, ch, color, my, mx, mut y_blk, mut cb_blk, mut cr_blk)
+            }
+            dcs.push(luma.pack_block_ac(y_blk, mut ac_words))
+            if color {
+                dcs.push(chroma.pack_block_ac(cb_blk, mut ac_words))
+                dcs.push(chroma.pack_block_ac(cr_blk, mut ac_words))
+            }
+        }
+    }
+    JpegStripEncoded { dcs: move dcs, ac_words: move ac_words }
+}
+
+priv fn push_huffman(mut out: Vec<u8>, id: u8, bits: [u8; 16], values: [u8]) {
+    out.push(0xffu8); out.push(0xc4u8); push_u16_be(mut out, (19u64 + values.len()).to_u16()); out.push(id)
+    for i in 0u64..16u64 { out.push(bits[i]) }
+    for i in 0u64..values.len() { out.push(values[i]) }
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn jpeg_write_headers(
+    mut out: Vec<u8>, width: u32, height: u32, channels: u8, color: bool,
+    luma: view JpegChannel, chroma: view JpegChannel,
+) {
+    for b in [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0u8, 16u8, 0x4au8, 0x46u8, 0x49u8, 0x46u8, 0u8, 1u8, 2u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8] { out.push(b) }
+    out.push(0xffu8); out.push(0xc0u8)
+    push_u16_be(mut out, (8u32 + 3u32 * channels.to_u32()).to_u16())
+    out.push(8u8)
+    push_u16_be(mut out, height.to_u16())
+    push_u16_be(mut out, width.to_u16())
+    out.push(channels)
+    for c in 0u8..channels { out.push(c + 1u8); out.push(0x11u8); out.push(if c == 0u8 { 0u8 } else { 1u8 }) }
+    for i in 0u8..(if color { 2u8 } else { 1u8 }) {
+        out.push(0xffu8); out.push(0xdbu8); push_u16_be(mut out, 67u16); out.push(i)
+        for k in 0u64..64u64 { out.push(if i == 0u8 { luma.steps[JPEG_UNZIGZAG[k]] } else { chroma.steps[JPEG_UNZIGZAG[k]] }) }
+    }
+    push_huffman(mut out, 0x00u8, STD_DC_LUMA_BITS, STD_DC_LUMA_VALS)
+    push_huffman(mut out, 0x10u8, STD_AC_LUMA_BITS, STD_AC_LUMA_VALS)
+    if color {
+        push_huffman(mut out, 0x01u8, STD_DC_CHROMA_BITS, STD_DC_LUMA_VALS)
+        push_huffman(mut out, 0x11u8, STD_AC_CHROMA_BITS, STD_AC_CHROMA_VALS)
+    }
+    out.push(0xffu8); out.push(0xdau8)
+    push_u16_be(mut out, (6u32 + 2u32 * channels.to_u32()).to_u16())
+    out.push(channels)
+    for c in 0u8..channels { out.push(c + 1u8); out.push(if c == 0u8 { 0u8 } else { 0x11u8 }) }
+    out.push(0u8); out.push(63u8); out.push(0u8)
+}
+
+/// Serial variant of `jpeg_encode_baseline` (for `pub layer` call paths that disallow `SimPool`).
+@overflow(wrap)
+pub fn jpeg_encode_baseline_serial(pixels: [u8], width: u32, height: u32, channels: u8, quality: u32) -> Vec<u8> fails { ArtError } {
+    if width == 0u32 || height == 0u32 || width > 65535u32 || height > 65535u32 || (channels != 1u8 && channels != 3u8) {
+        fail .InvalidDimensions("jpeg_encode_baseline expects 1 or 3 channels")
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let ch = channels.to_u64()
+    if pixels.len() != w * h * ch {
+        fail .InvalidDimensions("jpeg_encode_baseline pixel buffer mismatch")
+    }
+    let color = channels == 3u8
+    let luma = jpeg_channel_new(STD_Q_LUMA, quality, STD_DC_LUMA_BITS, STD_DC_LUMA_VALS, STD_AC_LUMA_BITS, STD_AC_LUMA_VALS)
+    let chroma = jpeg_channel_new(STD_Q_CHROMA, quality, STD_DC_CHROMA_BITS, STD_DC_LUMA_VALS, STD_AC_CHROMA_BITS, STD_AC_CHROMA_VALS)
+
+    let out = Vec.with_capacity<u8>(w * h / 2u64 + 1024u64)
+    jpeg_write_headers(mut out, width, height, channels, color, luma, chroma)
+
+    let bw = JpegBitWriter.new()
+    let before0: i32 = 0i32
+    let before1: i32 = 0i32
+    let before2: i32 = 0i32
+    let y_blk: [u8; 64] = [0u8; 64]
+    let cb_blk: [u8; 64] = [0u8; 64]
+    let cr_blk: [u8; 64] = [0u8; 64]
+    let mcu_h = div_ceil_u64(h, 8u64)
+    let mcu_w = div_ceil_u64(w, 8u64)
+    for my in 0u64..mcu_h {
+        let full_y = my * 8u64 + 8u64 <= h
+        for mx in 0u64..mcu_w {
+            if color && full_y && mx * 8u64 + 8u64 <= w {
+                jpeg_extract_mcu_color_interior(pixels, w, my, mx, mut y_blk, mut cb_blk, mut cr_blk)
+            } else if !color && full_y && mx * 8u64 + 8u64 <= w {
+                let base_row = (my * 8u64) * w + mx * 8u64
+                for py in 0u64..8u64 {
+                    let off = base_row + py * w
+                    let idx = py * 8u64
+                    for px in 0u64..8u64 { y_blk[idx + px] = pixels[off + px] }
+                }
+            } else {
+                jpeg_extract_mcu_clamped(pixels, w, h, ch, color, my, mx, mut y_blk, mut cb_blk, mut cr_blk)
+            }
+            before0 = luma.write(y_blk, before0, mut bw, mut out)
+            if color {
+                before1 = chroma.write(cb_blk, before1, mut bw, mut out)
+                before2 = chroma.write(cr_blk, before2, mut bw, mut out)
+            }
+        }
+    }
+    bw.flush(mut out)
+    out.push(0xffu8); out.push(0xd9u8)
+    out
+}
+
+/// Baseline JPEG encoder without fewer colours than pixels, for RGB (`channels = 3`) or luma
+/// (`channels = 1`). Writes the same bytes as `JpegEncoder` of `image` 0.25, which `main` uses.
+@overflow(wrap)
+pub fn jpeg_encode_baseline(pixels: [u8], width: u32, height: u32, channels: u8, quality: u32) -> Vec<u8> fails { ArtError } {
+    if width == 0u32 || height == 0u32 || width > 65535u32 || height > 65535u32 || (channels != 1u8 && channels != 3u8) {
+        fail .InvalidDimensions("jpeg_encode_baseline expects 1 or 3 channels")
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let ch = channels.to_u64()
+    if pixels.len() != w * h * ch {
+        fail .InvalidDimensions("jpeg_encode_baseline pixel buffer mismatch")
+    }
+    let threads = std.sync.SimPool.configured_threads()
+    let mcu_h = div_ceil_u64(h, 8u64)
+    if threads <= 1u64 || w * h < 65536u64 || mcu_h < 4u64 {
+        return jpeg_encode_baseline_serial(pixels, width, height, channels, quality)?
+    }
+    let color = channels == 3u8
+    let luma = jpeg_channel_new(STD_Q_LUMA, quality, STD_DC_LUMA_BITS, STD_DC_LUMA_VALS, STD_AC_LUMA_BITS, STD_AC_LUMA_VALS)
+    let chroma = jpeg_channel_new(STD_Q_CHROMA, quality, STD_DC_CHROMA_BITS, STD_DC_LUMA_VALS, STD_AC_CHROMA_BITS, STD_AC_CHROMA_VALS)
+
+    let mcu_w = div_ceil_u64(w, 8u64)
+    let rows_per_strip = max_u64(1u64, div_ceil_u64(mcu_h, threads * 2u64))
+    let n_strips = div_ceil_u64(mcu_h, rows_per_strip)
+    let strips = Vec.with_capacity<JpegStripEncoded>(n_strips)
+    for _ in 0u64..n_strips {
+        strips.push(JpegStripEncoded { dcs: [], ac_words: [] })
+    }
+    let sl = strips.items.slice_mut(0u64, n_strips)
+    std.sync.SimPool.par_chunks_mut<JpegStripEncoded>(mut sl, 1u64, |si: u64, mut slot: [JpegStripEncoded]| {
+        let my_start = si * rows_per_strip
+        let my_end = min_u64(my_start + rows_per_strip, mcu_h)
+        slot[0u64] = jpeg_encode_strip(pixels, w, h, ch, color, mcu_w, my_start, my_end, luma, chroma)
+    })
+
+    let out = Vec.with_capacity<u8>(w * h / 2u64 + 1024u64)
+    jpeg_write_headers(mut out, width, height, channels, color, luma, chroma)
+    let bw = JpegBitWriter.new()
+    let before0: i32 = 0i32
+    let before1: i32 = 0i32
+    let before2: i32 = 0i32
+    for si in 0u64..n_strips {
+        let dcs = strips[si].dcs.view_of()
+        let acs = strips[si].ac_words.view_of()
+        let ac_pos = 0u64
+        if color {
+            let di = 0u64
+            let n_dcs = dcs.len()
+            while di < n_dcs {
+                // Y
+                let dc0 = dcs[di]
+                let (s0, b0) = jpeg_bit_size(dc0 - before0)
+                before0 = dc0
+                bw.put_bits_u64(mut out, (luma.dc_codes[s0.to_u64()].to_u64() << s0.to_u64()) | b0.to_u64(), luma.dc_lens[s0.to_u64()] + s0)
+                while acs[ac_pos] != 0u64 {
+                    let aw = acs[ac_pos]; ac_pos += 1u64
+                    bw.put_bits_u64(mut out, aw >> 8u64, (aw & 255u64).to_u32())
+                }
+                ac_pos += 1u64
+                // Cb
+                let dc1 = dcs[di + 1u64]
+                let (s1, b1) = jpeg_bit_size(dc1 - before1)
+                before1 = dc1
+                bw.put_bits_u64(mut out, (chroma.dc_codes[s1.to_u64()].to_u64() << s1.to_u64()) | b1.to_u64(), chroma.dc_lens[s1.to_u64()] + s1)
+                while acs[ac_pos] != 0u64 {
+                    let aw = acs[ac_pos]; ac_pos += 1u64
+                    bw.put_bits_u64(mut out, aw >> 8u64, (aw & 255u64).to_u32())
+                }
+                ac_pos += 1u64
+                // Cr
+                let dc2 = dcs[di + 2u64]
+                let (s2, b2) = jpeg_bit_size(dc2 - before2)
+                before2 = dc2
+                bw.put_bits_u64(mut out, (chroma.dc_codes[s2.to_u64()].to_u64() << s2.to_u64()) | b2.to_u64(), chroma.dc_lens[s2.to_u64()] + s2)
+                while acs[ac_pos] != 0u64 {
+                    let aw = acs[ac_pos]; ac_pos += 1u64
+                    bw.put_bits_u64(mut out, aw >> 8u64, (aw & 255u64).to_u32())
+                }
+                ac_pos += 1u64
+                di += 3u64
+            }
+        } else {
+            for di in 0u64..dcs.len() {
+                let dc0 = dcs[di]
+                let (s0, b0) = jpeg_bit_size(dc0 - before0)
+                before0 = dc0
+                bw.put_bits_u64(mut out, (luma.dc_codes[s0.to_u64()].to_u64() << s0.to_u64()) | b0.to_u64(), luma.dc_lens[s0.to_u64()] + s0)
+                while acs[ac_pos] != 0u64 {
+                    let aw = acs[ac_pos]; ac_pos += 1u64
+                    bw.put_bits_u64(mut out, aw >> 8u64, (aw & 255u64).to_u32())
+                }
+                ac_pos += 1u64
+            }
+        }
+    }
+    bw.flush(mut out)
+    out.push(0xffu8); out.push(0xd9u8)
+    out
+}

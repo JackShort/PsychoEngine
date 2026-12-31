@@ -1,0 +1,388 @@
+/// Which joints carry which load, in one table and across connected ones.
+namespace pe_destruction
+
+// ============================================================================
+// Dijkstra Shortest-Load-Path + Lever-Arm Solver (`wreck::support`)
+// ============================================================================
+
+pub struct Carried {
+    pub held: Vec<bool>
+    pub force: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+priv struct HeapItem {
+    pub bits: u32
+    pub idx: u64
+}
+
+@inline
+priv fn heap_less(a: HeapItem, b: HeapItem) -> bool {
+    a.bits < b.bits || (a.bits == b.bits && a.idx < b.idx)
+}
+
+priv fn min_heap_push(mut h: Vec<HeapItem>, item: HeapItem) {
+    h.push(item)
+    let i = h.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if heap_less(h[i], h[p]) {
+            let tmp = h[i]
+            h[i] = h[p]
+            h[p] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn min_heap_pop(mut h: Vec<HeapItem>) -> Option<HeapItem> {
+    if h.len() == 0u64 { return .None }
+    let top = h[0u64]
+    let last = h.pop() catch { std.NotFound { .. } => return .None }
+    if h.len() > 0u64 {
+        h[0u64] = last
+        let n = h.len()
+        let i: u64 = 0u64
+        loop {
+            let l = 2u64 * i + 1u64
+            let r = l + 1u64
+            let smallest = i
+            if l < n && heap_less(h[l], h[smallest]) { smallest = l }
+            if r < n && heap_less(h[r], h[smallest]) { smallest = r }
+            if smallest == i { break }
+            let tmp = h[i]
+            h[i] = h[smallest]
+            h[smallest] = tmp
+            i = smallest
+        }
+    }
+    .Some(top)
+}
+
+/// Deterministic merge sort descending by `cost[idx]` (total_cmp), tie-broken ascending by `idx`.
+fn sort_order_desc(mut order: Vec<u64>, cost: [f32]) {
+    let n = order.len()
+    if n <= 1u64 { return }
+    let buf = Vec.with_capacity<u64>(n)
+    for _ in 0u64..n { buf.push(0u64) }
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + 2u64 * width < n { left + 2u64 * width } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                let ca = f32_total_order_key(cost[order[i]])
+                let cb = f32_total_order_key(cost[order[j]])
+                let take_i = ca > cb || (ca == cb && order[i] < order[j])
+                if take_i {
+                    buf[k] = order[i]
+                    i += 1u64
+                } else {
+                    buf[k] = order[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { buf[k] = order[i]; i += 1u64; k += 1u64 }
+            while j < right { buf[k] = order[j]; j += 1u64; k += 1u64 }
+            for idx in left..right { order[idx] = buf[idx] }
+            left += 2u64 * width
+        }
+        width *= 2u64
+    }
+}
+
+/// Single-entity load solver with explicit `anchored` boolean slice (`wreck::support::carry_anchored`).
+@deterministic
+pub fn carry_anchored_masks(t: WreckTable, stands: [bool], joined: [bool], anchored: [bool]) -> Carried {
+    let count = t.parts.len()
+    let inf = 1.0f32 / 0.0f32
+    let cost = Vec.with_capacity<f32>(count)
+    for _ in 0u64..count { cost.push(inf) }
+    let heap = Vec.with_capacity<HeapItem>(count)
+    for i in 0u64..count {
+        if stands[i] && anchored[i] {
+            cost[i] = 0.0f32
+            min_heap_push(mut heap, HeapItem { bits: 0u32, idx: i })
+        }
+    }
+    while min_heap_pop(mut heap) is .Some(item) {
+        let at = item.idx
+        if std.f32.from_bits(item.bits) > cost[at] { continue }
+        let adj = t.touch[at]
+        for k in 0u64..adj.len() {
+            let ji = adj[k].to_u64()
+            let join = t.joins[ji]
+            let to = join.other(at)
+            if cost[to] <= cost[at] || !joined[ji] || !stands[to] { continue }
+            let dir: u64 = if at == join.b { 1u64 } else { 0u64 }
+            let step = join.route.step[dir]
+            let next = cost[at] + step + 0.01f32
+            if next < cost[to] {
+                cost[to] = next
+                min_heap_push(mut heap, HeapItem { bits: std.f32.to_bits(next), idx: to })
+            }
+        }
+    }
+    let order = Vec.new<u64>()
+    let held = Vec.with_capacity<bool>(count)
+    for i in 0u64..count {
+        let fin = std.f32.is_finite(cost[i])
+        held.push(fin)
+        if fin && cost[i] != 0.0f32 {
+            order.push(i)
+        }
+    }
+    sort_order_desc(mut order, cost.view_of())
+    let weight = Vec.with_capacity<f32>(count)
+    for i in 0u64..count { weight.push(t.mass[i]) }
+    let force = Vec.with_capacity<f32>(t.joins.len())
+    for _ in 0u64..t.joins.len() { force.push(0.0f32) }
+    let wj = Vec.new<u64>()
+    let wto = Vec.new<u64>()
+    let wpart = Vec.new<f32>()
+    let wlev = Vec.new<f32>()
+    for oi in 0u64..order.len() {
+        let at = order[oi]
+        let adj = t.touch[at]
+        wj.clear()
+        wto.clear()
+        wpart.clear()
+        wlev.clear()
+        let all: f32 = 0.0f32
+        for k in 0u64..adj.len() {
+            let ji = adj[k].to_u64()
+            let join = t.joins[ji]
+            let to = join.other(at)
+            // A lower finite cost already implies the neighbour stands.
+            if cost[to] < cost[at] && joined[ji] {
+                let dir: u64 = if at == join.b { 1u64 } else { 0u64 }
+                let part_w = join.route.part[dir]
+                all += part_w
+                wj.push(ji)
+                wto.push(to)
+                wpart.push(part_w)
+                wlev.push(join.route.lever)
+            }
+        }
+        for wi in 0u64..wj.len() {
+            let on = weight[at] * wpart[wi] / all
+            weight[wto[wi]] = weight[wto[wi]] + on
+            force[wj[wi]] = on * wlev[wi]
+        }
+    }
+    Carried { held: move held, force: move force }
+}
+
+/// Default `carry` using `part.foot` as ground anchors.
+@deterministic
+pub fn carry_masks(t: WreckTable, stands: [bool], joined: [bool]) -> Carried {
+    let anchored = Vec.with_capacity<bool>(t.parts.len())
+    for i in 0u64..t.parts.len() { anchored.push(t.parts[i].foot) }
+    carry_anchored_masks(t, stands, joined, anchored.view_of())
+}
+
+@inline
+@deterministic
+pub fn cluster_multiplier(t: WreckTable, join: u64, cluster_strength: f32) -> f32 {
+    let j = t.joins[join]
+    let depth: u8 = if t.levels > j.level { t.levels - j.level } else { 0u8 }
+    let tier: f32 = 1.0f32
+    if t.levels > 0u8 && depth > 0u8 {
+        for _ in 0u8..depth { tier *= cluster_strength }
+    }
+    pe_math.f32_max(tier * j.strength, 0.05f32)
+}
+
+@inline
+@deterministic
+pub fn join_strength(t: WreckTable, join: u64, reserve: f32, whole: f32, cluster_strength: f32) -> f32 {
+    let j = t.joins[join]
+    let res = 0.5f32 * (t.part_resistance(j.a) + t.part_resistance(j.b))
+    let floor = j.area * WRECK_LEAST_LOAD * res * pe_math.f32_max(reserve / 2.5f32, 1.0f32)
+    let base = pe_math.f32_max(t.load[join] * reserve, floor)
+    base * whole * cluster_multiplier(t, join, cluster_strength)
+}
+
+// ============================================================================
+// Multi-entity Cluster Union structural solver (`carry_union`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct UnionNode {
+    pub center: [f32; 3]
+    pub mass: f32
+    pub anchored: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct UnionEdge {
+    pub a: u64
+    pub b: u64
+    pub area: f32
+}
+
+@deterministic
+pub fn carry_union(nodes: [UnionNode], edges: [UnionEdge]) -> Carried {
+    let count = nodes.len()
+    let adj = Vec.with_capacity<Vec<u64>>(count)
+    for _ in 0u64..count { adj.push(Vec.new<u64>()) }
+    for ei in 0u64..edges.len() {
+        adj[edges[ei].a].push(ei)
+        adj[edges[ei].b].push(ei)
+    }
+    let inf = 1.0f32 / 0.0f32
+    let cost = Vec.with_capacity<f32>(count)
+    for _ in 0u64..count { cost.push(inf) }
+    let heap = Vec.new<HeapItem>()
+    for i in 0u64..count {
+        if nodes[i].anchored {
+            cost[i] = 0.0f32
+            min_heap_push(mut heap, HeapItem { bits: 0u32, idx: i })
+        }
+    }
+    while min_heap_pop(mut heap) is .Some(item) {
+        let at = item.idx
+        if std.f32.from_bits(item.bits) > cost[at] { continue }
+        for k in 0u64..adj[at].len() {
+            let ei = adj[at][k]
+            let e = edges[ei]
+            let to = e.a + e.b - at
+            let wx = nodes[to].center[0u64] - nodes[at].center[0u64]
+            let wy = nodes[to].center[1u64] - nodes[at].center[1u64]
+            let wz = nodes[to].center[2u64] - nodes[at].center[2u64]
+            let side = std.f32.sqrt(wx * wx + wz * wz)
+            let step = if wy >= 0.0f32 { wy + 2.5f32 * side } else { 3.0f32 * side - 5.0f32 * wy }
+            let next = cost[at] + step + 0.01f32
+            if next < cost[to] {
+                cost[to] = next
+                min_heap_push(mut heap, HeapItem { bits: std.f32.to_bits(next), idx: to })
+            }
+        }
+    }
+    let order = Vec.new<u64>()
+    let weight = Vec.with_capacity<f32>(count)
+    let held = Vec.with_capacity<bool>(count)
+    for i in 0u64..count {
+        let fin = std.f32.is_finite(cost[i])
+        held.push(fin)
+        if fin {
+            order.push(i)
+            weight.push(nodes[i].mass)
+        } else {
+            weight.push(0.0f32)
+        }
+    }
+    sort_order_desc(mut order, cost.view_of())
+    let force = Vec.with_capacity<f32>(edges.len())
+    for _ in 0u64..edges.len() { force.push(0.0f32) }
+    for oi in 0u64..order.len() {
+        let at = order[oi]
+        if cost[at] == 0.0f32 { continue }
+        let wei = Vec.new<u64>()
+        let wto = Vec.new<u64>()
+        let wpart = Vec.new<f32>()
+        let wlev = Vec.new<f32>()
+        let all: f32 = 0.0f32
+        for k in 0u64..adj[at].len() {
+            let ei = adj[at][k]
+            let e = edges[ei]
+            let to = e.a + e.b - at
+            if cost[to] >= cost[at] { continue }
+            let wx = nodes[to].center[0u64] - nodes[at].center[0u64]
+            let wy = nodes[to].center[1u64] - nodes[at].center[1u64]
+            let wz = nodes[to].center[2u64] - nodes[at].center[2u64]
+            let side = std.f32.sqrt(wx * wx + wz * wz)
+            let long_len = pe_math.f32_max(std.f32.sqrt(side * side + wy * wy), 1.0e-3f32)
+            let down = pe_math.f32_max(-wy / long_len, 0.0f32)
+            let part_w = e.area * (0.15f32 + down)
+            let lever = 1.0f32 + 1.5f32 * side / long_len
+            wei.push(ei)
+            wto.push(to)
+            wpart.push(part_w)
+            wlev.push(lever)
+            all += part_w
+        }
+        for wi in 0u64..wei.len() {
+            let on = weight[at] * wpart[wi] / all
+            weight[wto[wi]] = weight[wto[wi]] + on
+            force[wei[wi]] = on * wlev[wi]
+        }
+    }
+    Carried { held: move held, force: move force }
+}
+
+/// Parallel batch join-overstress evaluation across all joins of a `WreckTable` using `SimPool`.
+/// Produces bit-exact identical boolean overload flags regardless of worker thread count (1T == 4T).
+@deterministic
+pub fn batch_evaluate_join_overload(
+    t: WreckTable,
+    force: [f32],
+    whole: [f32],
+    reserve: f32,
+    cluster_strength: f32,
+) -> Vec<u8> {
+    let n = t.joins.len()
+    let out = Vec.filled<u8>(n, 0u8)
+    if n == 0u64 { return out }
+    let joins = t.joins.view_of()
+    let loads = t.load.view_of()
+    let parts = t.parts.view_of()
+    let mats = t.materials.view_of()
+    let def_res = t.matter.resistance
+    let levels = t.levels
+    let chunk: u64 = 32u64
+    if n >= 64u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let sl = out.items.slice_mut(0u64, n)
+        std.sync.SimPool.par_chunks_mut<u8>(mut sl, chunk, |chunk_idx, mut dst| {
+            let start = chunk_idx * chunk
+            for k in 0u64..dst.len() {
+                let ji = start + k
+                let j = joins[ji]
+                let wh = pe_math.f32_min(whole[j.a], whole[j.b])
+                let ma = parts[j.a].material.to_u64()
+                let mb = parts[j.b].material.to_u64()
+                let ra = if ma < mats.len() { mats[ma].resistance } else { def_res }
+                let rb = if mb < mats.len() { mats[mb].resistance } else { def_res }
+                let res = 0.5f32 * (ra + rb)
+                let floor = j.area * WRECK_LEAST_LOAD * res * pe_math.f32_max(reserve / 2.5f32, 1.0f32)
+                let base = pe_math.f32_max(loads[ji] * reserve, floor)
+                let depth: u8 = if levels > j.level { levels - j.level } else { 0u8 }
+                let tier: f32 = 1.0f32
+                if levels > 0u8 && depth > 0u8 {
+                    for _ in 0u8..depth { tier *= cluster_strength }
+                }
+                let mult = pe_math.f32_max(tier * j.strength, 0.05f32)
+                let cap = base * wh * mult
+                dst[k] = if force[ji] > cap { 1u8 } else { 0u8 }
+            }
+        })
+    } else {
+        for ji in 0u64..n {
+            let j = joins[ji]
+            let wh = pe_math.f32_min(whole[j.a], whole[j.b])
+            let ma = parts[j.a].material.to_u64()
+            let mb = parts[j.b].material.to_u64()
+            let ra = if ma < mats.len() { mats[ma].resistance } else { def_res }
+            let rb = if mb < mats.len() { mats[mb].resistance } else { def_res }
+            let res = 0.5f32 * (ra + rb)
+            let floor = j.area * WRECK_LEAST_LOAD * res * pe_math.f32_max(reserve / 2.5f32, 1.0f32)
+            let base = pe_math.f32_max(loads[ji] * reserve, floor)
+            let depth: u8 = if levels > j.level { levels - j.level } else { 0u8 }
+            let tier: f32 = 1.0f32
+            if levels > 0u8 && depth > 0u8 {
+                for _ in 0u8..depth { tier *= cluster_strength }
+            }
+            let mult = pe_math.f32_max(tier * j.strength, 0.05f32)
+            let cap = base * wh * mult
+            out[ji] = if force[ji] > cap { 1u8 } else { 0u8 }
+        }
+    }
+    out
+}

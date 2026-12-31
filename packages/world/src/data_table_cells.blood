@@ -1,0 +1,452 @@
+/// Errors, column types, cells and the schema of a data table.
+namespace world
+
+// ============================================================================
+// 1. Deterministic Numeric & Hashing Helpers
+// ============================================================================
+
+const DT_FNV_OFFSET: u64 = 14695981039346656037u64
+const DT_FNV_PRIME: u64 = 1099511628211u64
+
+@deterministic @inline
+priv fn dt_clean_f64(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x == 0.0f64 { 0.0f64 } else { x }
+}
+
+@deterministic @inline
+priv fn dt_hash_u64(acc: u64, v: u64) -> u64 {
+    (acc ^ v).wrapping_mul(DT_FNV_PRIME)
+}
+
+@deterministic @inline
+priv fn dt_hash_i64(acc: u64, v: i64) -> u64 {
+    dt_hash_u64(acc, v.to_u64())
+}
+
+@deterministic @inline
+priv fn dt_hash_f64(acc: u64, v: f64) -> u64 {
+    dt_hash_u64(acc, std.f64.to_bits(dt_clean_f64(v)))
+}
+
+@deterministic
+priv fn dt_hash_str(acc: u64, s: str) -> u64 {
+    let bytes: [u8] = s
+    let h = dt_hash_u64(acc, bytes.len())
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(DT_FNV_PRIME)
+    }
+    h
+}
+
+// ============================================================================
+// 2. Structured Diagnostics (`TableError`)
+// ============================================================================
+
+/// Line-numbered, column- and row-attributed validation/parsing error for DataTables & CurveTables.
+@derive(Eq, Show)
+pub struct TableError {
+    pub line: u64
+    pub column: str
+    pub row_id: str
+    pub message: str
+}
+
+@deterministic
+pub fn TableError.new(line: u64, column: str, row_id: str, message: str) -> TableError {
+    TableError {
+        line
+        column: column.clone()
+        row_id: row_id.clone()
+        message: message.clone()
+    }
+}
+
+@deterministic
+pub fn TableError.at_line(line: u64, message: str) -> TableError {
+    TableError {
+        line
+        column: ""
+        row_id: ""
+        message: message.clone()
+    }
+}
+
+@deterministic
+pub fn TableError.simple(message: str) -> TableError {
+    TableError {
+        line: 0u64
+        column: ""
+        row_id: ""
+        message: message.clone()
+    }
+}
+
+@deterministic
+pub fn TableError.describe(e: TableError) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + e.message.len())
+    if e.line > 0u64 {
+        out.push_str("line ")
+        out.push_u64(e.line)
+    }
+    if !e.row_id.is_empty() {
+        if out.len() > 0u64 { out.push_str(", ") }
+        out.push_str("row '")
+        out.push_str(e.row_id)
+        out.push_byte(39u8)
+    }
+    if !e.column.is_empty() {
+        if out.len() > 0u64 { out.push_str(", ") }
+        out.push_str("column '")
+        out.push_str(e.column)
+        out.push_byte(39u8)
+    }
+    if out.len() > 0u64 { out.push_str(": ") }
+    out.push_str(e.message)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// 3. Schema & Typed Cells (`ColumnType`, `CellValue`, `TableColumn`, `TableSchema`)
+// ============================================================================
+
+/// Strongly typed column kinds supported by `DataTable`.
+@derive(Copy, Eq, Show)
+pub enum ColumnType {
+    Bool
+    Int
+    Float
+    Text
+    Tag
+    Vec3
+    AssetRef
+}
+
+@deterministic
+pub fn ColumnType.tag(t: ColumnType) -> u64 {
+    match t {
+        .Bool => 1u64
+        .Int => 2u64
+        .Float => 3u64
+        .Text => 4u64
+        .Tag => 5u64
+        .Vec3 => 6u64
+        .AssetRef => 7u64
+    }
+}
+
+@deterministic
+pub fn ColumnType.as_str(t: ColumnType) -> str {
+    match t {
+        .Bool => "bool"
+        .Int => "int"
+        .Float => "float"
+        .Text => "text"
+        .Tag => "tag"
+        .Vec3 => "vec3"
+        .AssetRef => "asset_ref"
+    }
+}
+
+@deterministic
+pub fn ColumnType.parse(raw: str) -> Option<ColumnType> {
+    let lower = std.text.ascii_lower_str(raw.trim().clone())
+    if lower == "bool" || lower == "boolean" {
+        .Some(.Bool)
+    } else if lower == "int" || lower == "i64" || lower == "integer" {
+        .Some(.Int)
+    } else if lower == "float" || lower == "f64" || lower == "number" {
+        .Some(.Float)
+    } else if lower == "text" || lower == "str" || lower == "string" {
+        .Some(.Text)
+    } else if lower == "tag" {
+        .Some(.Tag)
+    } else if lower == "vec3" {
+        .Some(.Vec3)
+    } else if lower == "asset_ref" || lower == "assetref" || lower == "asset" {
+        .Some(.AssetRef)
+    } else {
+        .None
+    }
+}
+
+@deterministic
+pub fn ColumnType.default_value(t: ColumnType) -> CellValue {
+    match t {
+        .Bool => .Bool(false)
+        .Int => .Int(0i64)
+        .Float => .Float(0.0f64)
+        .Text => .Text("")
+        .Tag => .Tag("")
+        .Vec3 => .Vec3([0.0f64, 0.0f64, 0.0f64])
+        .AssetRef => .AssetRef("")
+    }
+}
+
+/// Strongly typed cell value matching `ColumnType`.
+@derive(Eq, Show)
+pub enum CellValue {
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Tag(str)
+    Vec3([f64; 3])
+    AssetRef(str)
+}
+
+@deterministic
+pub fn CellValue.kind(v: CellValue) -> ColumnType {
+    match v {
+        .Bool(_) => .Bool
+        .Int(_) => .Int
+        .Float(_) => .Float
+        .Text(_) => .Text
+        .Tag(_) => .Tag
+        .Vec3(_) => .Vec3
+        .AssetRef(_) => .AssetRef
+    }
+}
+
+@deterministic
+pub fn CellValue.matches_type(v: CellValue, kind: ColumnType) -> bool {
+    v.kind() == kind
+}
+
+@deterministic
+pub fn CellValue.as_bool(v: CellValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+@deterministic
+pub fn CellValue.as_i64(v: CellValue) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+@deterministic
+pub fn CellValue.as_f64(v: CellValue) -> Option<f64> {
+    match v {
+        .Float(x) => .Some(x)
+        _ => .None
+    }
+}
+
+@deterministic
+pub fn CellValue.as_str(v: CellValue) -> Option<str> {
+    match v {
+        .Text(s) => .Some(s.clone())
+        .Tag(s) => .Some(s.clone())
+        .AssetRef(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+@deterministic
+pub fn CellValue.as_vec3(v: CellValue) -> Option<[f64; 3]> {
+    match v {
+        .Vec3(a) => .Some(a)
+        _ => .None
+    }
+}
+
+@deterministic
+fn CellValue.canonicalize(move v: CellValue) -> CellValue {
+    match v {
+        .Float(x) => .Float(dt_clean_f64(x))
+        .Vec3(a) => .Vec3([dt_clean_f64(a[0u64]), dt_clean_f64(a[1u64]), dt_clean_f64(a[2u64])])
+        other => move other
+    }
+}
+
+@deterministic
+fn CellValue.hash_into(v: CellValue, acc: u64) -> u64 {
+    let h = dt_hash_u64(acc, v.kind().tag())
+    match v {
+        .Bool(b) => dt_hash_u64(h, if b { 1u64 } else { 0u64 })
+        .Int(n) => dt_hash_i64(h, n)
+        .Float(x) => dt_hash_f64(h, x)
+        .Text(s) => dt_hash_str(h, s)
+        .Tag(s) => dt_hash_str(h, s)
+        .Vec3(a) => {
+            let h1 = dt_hash_f64(h, a[0u64])
+            let h2 = dt_hash_f64(h1, a[1u64])
+            dt_hash_f64(h2, a[2u64])
+        }
+        .AssetRef(s) => dt_hash_str(h, s)
+    }
+}
+
+/// Validates that floating-point cell payloads are finite (rejects NaN / Inf).
+@deterministic
+priv fn validate_cell_value(v: CellValue, expected: ColumnType, line: u64, column: str, row_id: str) -> Result<(), TableError> {
+    if v.kind() != expected {
+        return .Err(TableError.new(
+            line,
+            column,
+            row_id,
+            "type mismatch: expected ${expected.as_str()}, got ${v.kind().as_str()}",
+        ))
+    }
+    match v {
+        .Float(x) => {
+            if !std.f64.is_finite(x) {
+                return .Err(TableError.new(line, column, row_id, "float value must be finite"))
+            }
+        }
+        .Vec3(a) => {
+            if !std.f64.is_finite(a[0u64]) || !std.f64.is_finite(a[1u64]) || !std.f64.is_finite(a[2u64]) {
+                return .Err(TableError.new(line, column, row_id, "vec3 components must be finite"))
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+/// Column declaration in a `TableSchema`.
+@derive(Eq, Show)
+pub struct TableColumn {
+    pub name: str
+    pub kind: ColumnType
+    pub default_value: CellValue
+}
+
+@deterministic
+pub fn TableColumn.new(name: str, kind: ColumnType) -> TableColumn {
+    TableColumn {
+        name: name.clone()
+        kind
+        default_value: kind.default_value()
+    }
+}
+
+@deterministic
+pub fn TableColumn.with_default(name: str, kind: ColumnType, move default_value: CellValue) -> Result<TableColumn, TableError> {
+    validate_cell_value(default_value, kind, 0u64, name, "")?
+    let clean = (move default_value).canonicalize()
+    .Ok(TableColumn {
+        name: name.clone()
+        kind
+        default_value: move clean
+    })
+}
+
+/// Immutable/validated schema defining ordered typed columns for a `DataTable`.
+@derive(Eq)
+pub struct TableSchema {
+    pub name: str
+    pub columns: Vec<TableColumn>
+    priv col_index: pe_codec.SortedMap<u64>
+}
+
+@deterministic
+pub fn TableSchema.new(name: str) -> TableSchema {
+    TableSchema {
+        name: name.clone()
+        columns: Vec.new<TableColumn>()
+        col_index: pe_codec.SortedMap.new<u64>()
+    }
+}
+
+@deterministic
+pub fn TableSchema.from_columns(name: str, move columns: Vec<TableColumn>) -> Result<TableSchema, TableError> {
+    let schema = TableSchema.new(name)
+    for i in 0u64..columns.len() {
+        let col = columns[i].clone()
+        schema.add_column_with_default(col.name, col.kind, move col.default_value)?
+    }
+    .Ok(move schema)
+}
+
+@deterministic
+pub fn TableSchema.add_column(mut s: TableSchema, name: str, kind: ColumnType) -> Result<(), TableError> {
+    s.add_column_with_default(name, kind, kind.default_value())
+}
+
+@deterministic
+pub fn TableSchema.add_column_with_default(
+    mut s: TableSchema,
+    name: str,
+    kind: ColumnType,
+    move default_value: CellValue,
+) -> Result<(), TableError> {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return .Err(TableError.simple("column name cannot be empty"))
+    }
+    if s.col_index.contains(trimmed) {
+        return .Err(TableError.new(0u64, trimmed, "", "duplicate column '${trimmed}' in schema '${s.name}'"))
+    }
+    validate_cell_value(default_value, kind, 0u64, trimmed, "")?
+    let idx = s.columns.len()
+    let col_name = trimmed.clone()
+    let clean = (move default_value).canonicalize()
+    s.columns.push(TableColumn { name: col_name.clone(), kind, default_value: move clean })
+    let _ = s.col_index.insert(move col_name, idx)
+    .Ok(())
+}
+
+@deterministic @inline
+pub fn TableSchema.column_count(s: TableSchema) -> u64 {
+    s.columns.len()
+}
+
+@deterministic @inline
+pub fn TableSchema.column_index(s: TableSchema, name: str) -> Option<u64> {
+    s.col_index.get_cloned(name)
+}
+
+@deterministic
+pub fn TableSchema.column_kind(s: TableSchema, name: str) -> Option<ColumnType> {
+    match s.col_index.get_cloned(name) {
+        .Some(idx) => .Some(s.columns[idx].kind)
+        .None => .None
+    }
+}
+
+@deterministic
+pub fn TableSchema.default_row(s: TableSchema) -> Vec<CellValue> {
+    let out = Vec.with_capacity<CellValue>(s.columns.len())
+    for i in 0u64..s.columns.len() {
+        out.push(s.columns[i].default_value.clone())
+    }
+    move out
+}
+
+@deterministic
+pub fn TableSchema.validate_row(s: TableSchema, row_id: str, cells: [CellValue]) -> Result<(), TableError> {
+    if row_id.trim().is_empty() {
+        return .Err(TableError.new(0u64, "", row_id, "row_id cannot be empty"))
+    }
+    if cells.len() != s.columns.len() {
+        return .Err(TableError.new(
+            0u64,
+            "",
+            row_id,
+            "row '${row_id}' has ${cells.len()} cells, expected ${s.columns.len()}",
+        ))
+    }
+    for i in 0u64..s.columns.len() {
+        let col = s.columns[i]
+        validate_cell_value(cells[i], col.kind, 0u64, col.name, row_id)?
+    }
+    .Ok(())
+}
+
+@deterministic
+pub fn TableSchema.digest_u64(s: TableSchema) -> u64 {
+    let h = dt_hash_str(DT_FNV_OFFSET, s.name)
+    h = dt_hash_u64(h, s.columns.len())
+    for i in 0u64..s.columns.len() {
+        let col = s.columns[i]
+        h = dt_hash_str(h, col.name)
+        h = dt_hash_u64(h, col.kind.tag())
+        h = col.default_value.hash_into(h)
+    }
+    h
+}

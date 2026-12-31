@@ -1,0 +1,590 @@
+/// Retargets the clips of one rig to another.
+namespace pe_importers
+
+// ============================================================================
+// 5b. Full 1:1 Retargeting (`origin/main:plugins/importers/src/model/prep/retarget.rs`)
+// ============================================================================
+
+priv fn mo_mat4_rotation(m: pe_math.Mat4) -> pe_math.Quat fails { pe_plugin.PluginError } {
+    let det = loco_mat4_determinant(m)
+    let sign: f32 = if det < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let right = m.x_axis.truncate().scale(sign)
+    let .Some(x) = loco_vec3_try_normalize(right) else {
+        fail pe_plugin.refused("invalid_request", "singular bone basis", "{}")
+    }
+    let .Some(z) = loco_vec3_try_normalize(x.cross(m.y_axis.truncate())) else {
+        fail pe_plugin.refused("invalid_request", "singular bone basis", "{}")
+    }
+    let y = z.cross(x)
+    pe_math.Quat.from_rotation_axes(x, y, z).normalize()
+}
+
+priv fn mo_joint_node_mask(rig: world.Rig) -> Vec<bool> {
+    if rig.skins.is_empty() {
+        return Vec.filled<bool>(rig.nodes.len(), true)
+    }
+    let mask = Vec.filled<bool>(rig.nodes.len(), false)
+    for si in 0u64..rig.skins.len() {
+        let sk = rig.skins[si]
+        for ji in 0u64..sk.joints.len() {
+            if sk.joints[ji] < mask.len() { mask[sk.joints[ji]] = true }
+        }
+    }
+    mask
+}
+
+priv struct RetargetMorphLink {
+    to: u64
+    from: u64
+    indices: Vec<Option<u64>>
+}
+
+/// Exact 1:1 port of `origin/main:plugins/importers/src/model/prep/retarget.rs::transfer`.
+priv fn mo_retarget_clips(
+    mut dst: art.ModelFile,
+    donor: art.ModelFile,
+    donor_settings: std.json.Value,
+    retarget_cfg: std.json.Value,
+    mut inherited: std.json.Value,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let .Object { keys: cfg_keys, values: cfg_vals } = retarget_cfg else {
+        fail pe_plugin.refused("invalid_request", "retarget must be an object", "{}")
+    }
+    let source_name = ""
+    let prefix = ""
+    let explicit_map = pe_codec.SortedMap.new<Option<str>>()
+    let want_clips_opt: Option<Vec<str>> = .None
+    let fps: u64 = 30u64
+    let root_opt: Option<str> = .None
+    let translation = true
+    let scale_opt: Option<f32> = .None
+    let strict = false
+
+    for i in 0u64..cfg_keys.len() {
+        let k = cfg_keys[i]; let v = cfg_vals[i]
+        if k == "source" {
+            let .Some(s) = v.as_str() else { fail pe_plugin.refused("invalid_request", "retarget.source must be a string", "{}") }
+            source_name = "${s}"
+        } else if k == "prefix" {
+            let .Some(s) = v.as_str() else { fail pe_plugin.refused("invalid_request", "retarget.prefix must be a string", "{}") }
+            prefix = "${s}"
+        } else if k == "map" {
+            let .Object { keys: mks, values: mvs } = v else { fail pe_plugin.refused("invalid_request", "retarget.map must be an object", "{}") }
+            for mi in 0u64..mks.len() {
+                if mvs[mi] is .Null {
+                    let _ = explicit_map.insert(mks[mi].clone(), .None)
+                } else if mvs[mi].as_str() is .Some(ts) {
+                    let _ = explicit_map.insert(mks[mi].clone(), .Some("${ts}"))
+                } else {
+                    fail pe_plugin.refused("invalid_request", "retarget.map values must be string or null", "{}")
+                }
+            }
+        } else if k == "clips" {
+            if !(v is .Null) {
+                let .List { items } = v else { fail pe_plugin.refused("invalid_request", "retarget.clips must be an array", "{}") }
+                let cl = Vec.with_capacity<str>(items.len())
+                for ci in 0u64..items.len() {
+                    let .Some(s) = items[ci].as_str() else { fail pe_plugin.refused("invalid_request", "retarget.clips must be strings", "{}") }
+                    cl.push("${s}")
+                }
+                want_clips_opt = .Some(move cl)
+            }
+        } else if k == "fps" {
+            let f_opt: Option<u64> = if v.as_u64() is .Some(u) { .Some(u) }
+                else if v.as_i64() is .Some(iv) && iv >= 0i64 { .Some(iv.to_u64()) }
+                else { .None }
+            let .Some(fv) = f_opt else { fail pe_plugin.refused("invalid_request", "retarget.fps must be an integer", "{}") }
+            fps = fv
+        } else if k == "root" {
+            if !(v is .Null) {
+                let .Some(s) = v.as_str() else { fail pe_plugin.refused("invalid_request", "retarget.root must be a string", "{}") }
+                root_opt = .Some("${s}")
+            }
+        } else if k == "translation" {
+            let .Some(b) = v.as_bool() else { fail pe_plugin.refused("invalid_request", "retarget.translation must be a boolean", "{}") }
+            translation = b
+        } else if k == "scale" {
+            if !(v is .Null) {
+                let sv: Option<f32> = if v.as_f64() is .Some(f) { .Some(f.to_f32()) }
+                    else if v.as_i64() is .Some(iv) { .Some(iv.to_f32()) }
+                    else { .None }
+                let .Some(sf) = sv else { fail pe_plugin.refused("invalid_request", "retarget.scale must be a number", "{}") }
+                scale_opt = .Some(sf)
+            }
+        } else if k == "strict" {
+            let .Some(b) = v.as_bool() else { fail pe_plugin.refused("invalid_request", "retarget.strict must be a boolean", "{}") }
+            strict = b
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown retarget option '${k}'", "{}")
+        }
+    }
+
+    if source_name.is_empty() || fps < 1u64 || fps > 120u64 {
+        fail pe_plugin.refused("invalid_request", "choose a source asset and fps 1..120", "{}")
+    }
+    let src_rig = donor.model.rig
+    let dst_rig = dst.model.rig
+    if src_rig.clips.is_empty() {
+        fail pe_plugin.refused("invalid_request", "no animation clips in the retarget source", "{}")
+    }
+    if want_clips_opt is .Some(names) {
+        if names.is_empty() {
+            fail pe_plugin.refused("invalid_request", "retarget.clips needs names from the source", "{}")
+        }
+        for i in 0u64..names.len() {
+            if src_rig.clip(names[i]) is .None {
+                fail pe_plugin.refused("invalid_request", "retarget.clips needs names from the source", "{}")
+            }
+        }
+    }
+
+    // 1. Bone mapping (`dst_node -> src_node`, stored as Option<u64> array indexed by dst_node)
+    let dst_to_src = Vec.filled<Option<u64>>(dst_rig.nodes.len(), .None)
+    let src_explicit = Vec.filled<bool>(src_rig.nodes.len(), false)
+    let linked_count: u64 = 0u64
+
+    let mkeys = explicit_map.keys_view()
+    for mi in 0u64..mkeys.len() {
+        let s_name = mkeys[mi]
+        let .Some(si) = src_rig.node(s_name) else {
+            fail pe_plugin.refused("invalid_request", "unknown or ambiguous source bone ${s_name}", "{}")
+        }
+        if src_explicit[si] {
+            fail pe_plugin.refused("invalid_request", "duplicate source joint", "{}")
+        }
+        src_explicit[si] = true
+        let .Some(d_name) = explicit_map.val(mi) else { continue }
+        let .Some(dj) = dst_rig.node(d_name) else {
+            fail pe_plugin.refused("invalid_request", "unknown or ambiguous target bone ${d_name}", "{}")
+        }
+        if dst_rig.nodes[dj].matrix is .Some(_) || dst_to_src[dj] is .Some(_) {
+            fail pe_plugin.refused("invalid_request", "invalid or duplicate TRS target ${d_name}", "{}")
+        }
+        dst_to_src[dj] = .Some(si)
+        linked_count += 1u64
+    }
+
+    let allowed_dst = mo_joint_node_mask(dst_rig)
+    let allowed_src = mo_joint_node_mask(src_rig)
+    let canon_targets = pe_codec.SortedMap.new<Vec<u64>>()
+    for n in 0u64..dst_rig.nodes.len() {
+        if allowed_dst[n] && dst_rig.nodes[n].matrix is .None {
+            let ck = canonical_bone_name(dst_rig.nodes[n].name)
+            let list = match canon_targets.get_cloned(ck) {
+                .Some(v) => move v
+                .None => Vec.new<u64>()
+            }
+            list.push(n)
+            let _ = canon_targets.insert(move ck, move list)
+        }
+    }
+
+    let unmatched = Vec.new<str>()
+    for n in 0u64..src_rig.nodes.len() {
+        if !allowed_src[n] || src_explicit[n] { continue }
+        let label = src_rig.nodes[n].name
+        let target: Option<u64> = match dst_rig.node(label) {
+            .Some(k) if allowed_dst[k] && dst_rig.nodes[k].matrix is .None => .Some(k)
+            _ => if !label.is_empty() {
+                match canon_targets.get_view(canonical_bone_name(label)) {
+                    .Some(ids) if ids.len() == 1u64 => .Some(ids[0u64])
+                    _ => .None
+                }
+            } else { .None }
+        }
+        if target is .Some(to) && dst_to_src[to] is .None {
+            dst_to_src[to] = .Some(n)
+            linked_count += 1u64
+        } else {
+            unmatched.push(label.clone())
+        }
+    }
+    if linked_count == 0u64 || (strict && !unmatched.is_empty()) {
+        fail pe_plugin.refused(
+            "incompatible_rig",
+            "No complete bone mapping for retargeting. Supply retarget.map from source to target names",
+            "{}",
+        )
+    }
+
+    // Root selection
+    let root_dst: Option<u64> = if !translation {
+        .None
+    } else if root_opt is .Some(rname) {
+        let .Some(snode) = src_rig.node(rname) else {
+            fail pe_plugin.refused("invalid_request", "retarget.root must name a source bone", "{}")
+        }
+        let found: Option<u64> = .None
+        for j in 0u64..dst_to_src.len() {
+            if dst_to_src[j] == .Some(snode) { found = .Some(j); break }
+        }
+        if found is .None {
+            fail pe_plugin.refused("invalid_request", "retarget.root must map to the target skeleton", "{}")
+        }
+        found
+    } else {
+        let found: Option<u64> = .None
+        for j in 0u64..dst_to_src.len() {
+            if dst_to_src[j] is .Some(si) && canonical_bone_name(src_rig.nodes[si].name) == "pelvis" {
+                found = .Some(j); break
+            }
+        }
+        if found is .None {
+            for j in 0u64..dst_to_src.len() {
+                if dst_to_src[j] is .Some(_) { found = .Some(j); break }
+            }
+        }
+        found
+    }
+
+    // 2. Morph shape mapping (`origin/main:shape_map`)
+    let shape_links = Vec.new<RetargetMorphLink>()
+    let used_morph_dst = Vec.filled<bool>(dst_rig.nodes.len(), false)
+    let skipped_morphs: u64 = 0u64
+    for sri in 0u64..src_rig.morphs.len() {
+        let smr = src_rig.morphs[sri]
+        let from_node = smr.node
+        let sname = src_rig.nodes[from_node].name
+        let to_opt: Option<u64> = .None
+        let has_expl = false
+        for mi in 0u64..mkeys.len() {
+            if src_rig.node(mkeys[mi]) == .Some(from_node) {
+                has_expl = true
+                to_opt = match explicit_map.val(mi) {
+                    .Some(tname) => dst_rig.node(tname)
+                    .None => .None
+                }
+                break
+            }
+        }
+        if has_expl && to_opt is .None { continue }
+        if !has_expl {
+            if !sname.is_empty() && src_rig.node(sname) == .Some(from_node) {
+                to_opt = dst_rig.node(sname)
+            }
+        }
+        let dst_row_opt: Option<u64> = match to_opt {
+            .Some(tn) => mo_find_morph_row(dst_rig, tn)
+            .None => .None
+        }
+        let .Some(dri) = dst_row_opt else {
+            skipped_morphs += smr.targets.len()
+            continue
+        }
+        let to_node = dst_rig.morphs[dri].node
+        let dtargets = dst_rig.morphs[dri].targets
+        let indices = Vec.with_capacity<Option<u64>>(dtargets.len())
+        let matched: u64 = 0u64
+        for ti in 0u64..dtargets.len() {
+            let tname = dtargets[ti].name
+            let pos: Option<u64> = .None
+            for si in 0u64..smr.targets.len() {
+                if smr.targets[si].name == tname { pos = .Some(si); break }
+            }
+            if pos is .Some(_) { matched += 1u64 }
+            indices.push(pos)
+        }
+        skipped_morphs += smr.targets.len() - matched
+        if matched == 0u64 { continue }
+        if used_morph_dst[to_node] {
+            fail pe_plugin.refused("invalid_request", "multiple source shape tracks map to one target mesh", "{}")
+        }
+        used_morph_dst[to_node] = true
+        shape_links.push(RetargetMorphLink { to: dri, from: sri, indices: move indices })
+    }
+    if strict && skipped_morphs > 0u64 {
+        fail pe_plugin.refused("invalid_request", "${skipped_morphs} blend shapes have no matching target", "{}")
+    }
+
+    // 3. Rest-pose transforms & height-based root scale ratio
+    let xf = mo_correction(donor.model)
+    let dst_xf = mo_correction(dst.model)
+    let src_tracks = world.RigTracks { exact: donor.stream.keys.clone(), packed: donor.stream.packed.clone() }
+    let dst_tracks = world.RigTracks { exact: dst.stream.keys.clone(), packed: dst.stream.packed.clone() }
+    let src_bind = src_rig.pose(src_tracks, .None, 0.0f32, false)
+    let dst_bind = dst_rig.pose(dst_tracks, .None, 0.0f32, false)
+
+    let (src_lo, src_hi) = mo_rest_bounds_under(donor, xf)?
+    let (dst_lo, dst_hi) = mo_rest_bounds_under(dst, dst_xf)?
+    let src_span = src_hi.sub(src_lo)
+    let dst_span = dst_hi.sub(dst_lo)
+    let src_max = pe_math.f32_max(src_span.x, pe_math.f32_max(src_span.y, src_span.z))
+    let dst_max = pe_math.f32_max(dst_span.x, pe_math.f32_max(dst_span.y, dst_span.z))
+    let ratio = scale_opt ?? (dst_max / pe_math.f32_max(src_max, 1.0e-6f32))
+    if !std.f32.is_finite(ratio) || ratio < 0.0001f32 || ratio > 10000.0f32 {
+        fail pe_plugin.refused("invalid_request", "retarget scale out of range", "{}")
+    }
+
+    let corr_q = Vec.filled<pe_math.Quat>(dst_rig.nodes.len(), pe_math.Quat.identity())
+    let corr_from = Vec.filled<pe_math.Vec3>(dst_rig.nodes.len(), pe_math.Vec3.zero())
+    let corr_to = Vec.filled<pe_math.Vec3>(dst_rig.nodes.len(), pe_math.Vec3.zero())
+    let pairs_json = Vec.new<std.json.Value>()
+    for j in 0u64..dst_to_src.len() {
+        let .Some(i) = dst_to_src[j] else { continue }
+        let src_rest = xf.mul_mat4(src_bind.nodes[i])
+        let dst_rest = dst_xf.mul_mat4(dst_bind.nodes[j])
+        corr_q[j] = mo_mat4_rotation(src_rest)?.conjugate().mul_quat(mo_mat4_rotation(dst_rest)?)
+        corr_from[j] = src_rest.w_axis.truncate()
+        corr_to[j] = dst_rest.w_axis.truncate()
+        let po = std.json.object()
+        po.push("source", j_str(src_rig.nodes[i].name))
+        po.push("target", j_str(dst_rig.nodes[j].name))
+        po.push("from", j_u64(i))
+        po.push("to", j_u64(j))
+        pairs_json.push(po.finish())
+    }
+
+    // 4. Sample and transfer each selected clip
+    let clips_report = Vec.new<std.json.Value>()
+    for dci in 0u64..src_rig.clips.len() {
+        let c = src_rig.clips[dci]
+        if want_clips_opt is .Some(names) {
+            let match_c = false
+            for wi in 0u64..names.len() { if names[wi] == c.name { match_c = true; break } }
+            if !match_c { continue }
+        }
+        let new_name = "${prefix}${c.name}"
+        if dst.model.rig.clip(new_name) is .Some(_) {
+            fail pe_plugin.refused("invalid_request", "retarget clip name ${new_name} already exists. Set retarget.prefix", "{}")
+        }
+        let steps = std.f32.ceil(c.length * fps.to_f32()).to_u64()
+        let denom: f32 = if steps > 0u64 { steps.to_f32() } else { 1.0f32 }
+        if steps > 65536u64 {
+            fail pe_plugin.refused("invalid_request", "retarget sampling budget exceeded. Select fewer clips or a lower fps", "{}")
+        }
+
+        // Collect active morph links for this clip
+        let active_shapes = Vec.new<u64>()
+        let shape_vals = Vec.new<Vec<f32>>()
+        for sli in 0u64..shape_links.len() {
+            let from_node = src_rig.morphs[shape_links[sli].from].node
+            let has_w = false
+            for chi in 0u64..c.channels.len() {
+                if c.channels[chi].node == from_node && (c.channels[chi].path is .Weights { .. }) {
+                    has_w = true; break
+                }
+            }
+            if has_w {
+                active_shapes.push(sli)
+                shape_vals.push(Vec.new<f32>())
+            }
+        }
+
+        // Allocate per-linked-dst-node rotation key lists
+        let linked_dsts = Vec.new<u64>()
+        let rot_keys = Vec.new<Vec<world.RigKey>>()
+        let dst_n_nodes = dst.model.rig.nodes.len()
+        let dst_to_rot_slot = Vec.filled<Option<u64>>(dst_n_nodes, .None)
+        for j in 0u64..dst_to_src.len() {
+            if dst_to_src[j] is .Some(_) {
+                dst_to_rot_slot[j] = .Some(linked_dsts.len())
+                linked_dsts.push(j)
+                rot_keys.push(Vec.with_capacity<world.RigKey>(steps + 1u64))
+            }
+        }
+        let trans_keys = Vec.with_capacity<world.RigKey>(steps + 1u64)
+        let shape_times = Vec.with_capacity<f32>(steps + 1u64)
+        let out_mats = Vec.with_capacity<pe_math.Mat4>(dst_n_nodes)
+
+        for step in 0u64..(steps + 1u64) {
+            let time = (step.to_f32() / denom) * c.length
+            let sample = src_rig.pose(src_tracks, .Some(dci), time, false)
+            if !active_shapes.is_empty() { shape_times.push(time) }
+            for ai in 0u64..active_shapes.len() {
+                let sl = shape_links[active_shapes[ai]]
+                let to_targets = dst.model.rig.morphs[sl.to].targets
+                for ti in 0u64..sl.indices.len() {
+                    let w = match sl.indices[ti] {
+                        .Some(si) => sample.weights[sl.from][si]
+                        .None => to_targets[ti].weight
+                    }
+                    shape_vals[ai].push(w)
+                }
+            }
+
+            out_mats.clear()
+            for j in 0u64..dst_n_nodes {
+                let node = dst.model.rig.nodes[j]
+                let parent = match node.parent {
+                    .Some(p) => out_mats[p]
+                    .None => dst_xf
+                }
+                let local = node.rest
+                if dst_to_src[j] is .Some(si) {
+                    let current = xf.mul_mat4(sample.nodes[si])
+                    let q = mo_mat4_rotation(parent)?.conjugate().mul_quat(mo_mat4_rotation(current)?).mul_quat(corr_q[j]).normalize()
+                    let .Some(slot) = dst_to_rot_slot[j] else { continue }
+                    if !rot_keys[slot].is_empty() {
+                        let last_q = pe_math.Quat.from_array(rot_keys[slot][rot_keys[slot].len() - 1u64].value)
+                        if last_q.dot(q) < 0.0f32 {
+                            q = pe_math.Quat.from_xyzw(-q.x, -q.y, -q.z, -q.w)
+                        }
+                    }
+                    local.rotation = q.to_array()
+                    rot_keys[slot].push(world.RigKey { time, value: local.rotation })
+                    if root_dst == .Some(j) {
+                        let delta = current.w_axis.truncate().sub(corr_from[j])
+                        let tr = loco_mat4_inverse(parent).transform_point3(corr_to[j].add(delta.scale(ratio)))
+                        if !tr.is_finite() {
+                            fail pe_plugin.refused("invalid_request", "invalid retargeted root", "{}")
+                        }
+                        local.translation = tr.to_array()
+                        trans_keys.push(world.RigKey { time, value: [tr.x, tr.y, tr.z, 0.0f32] })
+                    }
+                }
+                let lm = match node.matrix {
+                    .Some(m) => m
+                    .None => mo_bone_trs_matrix(local)
+                }
+                out_mats.push(parent.mul_mat4(lm))
+            }
+        }
+
+        let out_chans = Vec.new<world.RigChannel>()
+        let emit_keys = |node: u64, path: world.RigPath, keys: Vec<world.RigKey>| {
+            if keys.is_empty() { return }
+            let all_same = true
+            let first_v = keys[0u64].value
+            for k in 1u64..keys.len() {
+                if keys[k].value[0u64] != first_v[0u64] || keys[k].value[1u64] != first_v[1u64]
+                    || keys[k].value[2u64] != first_v[2u64] || keys[k].value[3u64] != first_v[3u64]
+                {
+                    all_same = false; break
+                }
+            }
+            let cnt = if all_same { 1u64 } else { keys.len() }
+            let fk = dst.stream.keys.len()
+            for k in 0u64..cnt { dst.stream.keys.push(keys[k]) }
+            out_chans.push(world.RigChannel { node, path, curve: .Linear, first: fk, count: cnt })
+        }
+        for slot in 0u64..linked_dsts.len() {
+            emit_keys(linked_dsts[slot], .Rotation, rot_keys[slot].clone())
+        }
+        if root_dst is .Some(rn) {
+            emit_keys(rn, .Translation, trans_keys.clone())
+        }
+        for ai in 0u64..active_shapes.len() {
+            let sl = shape_links[active_shapes[ai]]
+            let to_node = dst.model.rig.morphs[sl.to].node
+            let n_t = sl.indices.len()
+            let groups = (n_t + 3u64) / 4u64
+            for g in 0u64..groups {
+                let base_t = g * 4u64
+                let fk = dst.stream.keys.len()
+                for ki in 0u64..shape_times.len() {
+                    let v4 = [0.0f32; 4]
+                    for lane in 0u64..4u64 {
+                        if base_t + lane < n_t {
+                            v4[lane] = pe_math.f32_clamp(shape_vals[ai][ki * n_t + base_t + lane], -world.VISUAL_MORPH_LIMIT, world.VISUAL_MORPH_LIMIT)
+                        }
+                    }
+                    dst.stream.keys.push(world.RigKey { time: shape_times[ki], value: v4 })
+                }
+                out_chans.push(world.RigChannel {
+                    node: to_node
+                    path: .Weights { first: base_t.to_u32() }
+                    curve: .Linear
+                    first: fk
+                    count: shape_times.len()
+                })
+            }
+        }
+
+        // Copy donor motion timing into `inherited[new_name]` with locomotion cleared & root scaled!
+        if donor_settings.get_view("motion") is .Some(dmv) {
+            if dmv.get_view(c.name) is .Some(tv) && !tv.is_null() {
+                let track = loco_parse_motion_clip(tv.to_owned())?
+                track.locomotion = .None
+                if translation {
+                    for ri in 0u64..track.root.len() {
+                        track.root[ri] = [
+                            track.root[ri][0u64] * ratio,
+                            track.root[ri][1u64] * ratio,
+                            track.root[ri][2u64] * ratio,
+                        ]
+                    }
+                } else {
+                    track.root.clear()
+                }
+                let tval = std.json.Value.parse(loco_motion_clip_to_json_str(track)) catch { _ => std.json.object().finish() }
+                if !inherited.is_object() { inherited = std.json.object().finish() }
+                inherited = imp_json_obj_set(inherited, new_name.clone(), tval)
+            }
+        }
+
+        let cr = std.json.object()
+        cr.push("source", j_str(c.name))
+        cr.push("name", j_str(new_name))
+        cr.push("seconds", mo_f32_json(c.length))
+        cr.push("channels", j_u64(out_chans.len()))
+        clips_report.push(cr.finish())
+        dst.model.rig.clips.push(world.RigClip { name: new_name, length: c.length, channels: move out_chans })
+    }
+
+    let unm_vals = Vec.with_capacity<std.json.Value>(unmatched.len())
+    for i in 0u64..unmatched.len() { unm_vals.push(j_str(unmatched[i])) }
+    let rep = std.json.object()
+    rep.push("source", j_str(source_name))
+    rep.push("mapping", j_list(move pairs_json))
+    rep.push("unmatched", j_list(move unm_vals))
+    rep.push("clips", j_list(move clips_report))
+    rep.push("fps", j_u64(fps))
+    match root_dst {
+        .Some(rn) => rep.push("translationRoot", j_u64(rn))
+        .None => rep.push("translationRoot", std.json.Value.Null)
+    }
+    rep.push("scale", mo_f32_json(ratio))
+    rep.push("morphNodes", j_u64(shape_links.len()))
+    rep.push("unmatchedMorphs", j_u64(skipped_morphs))
+    rep.finish()
+}
+
+/// Merges inherited `markers` and `root` tracks onto matching-duration clips (`origin/main:keep_timing`).
+priv fn mo_merge_inherited_timing(
+    mut motion: pe_codec.SortedMap<MotionClip>,
+    inherited: std.json.Value,
+    recipe: std.json.Value,
+) {
+    if !inherited.is_object() { return }
+    let mkeys = motion.keys_cloned()
+    for i in 0u64..mkeys.len() {
+        let name = mkeys[i]
+        let .Some(orig) = inherited.get_view(name) else { continue }
+        if !orig.is_object() { continue }
+        let .Some(clip_cur) = motion.get_cloned(name) else { continue }
+        let orig_sec = mo_json_f32(orig, "seconds", -1.0f32)
+        if std.f32.abs(orig_sec - clip_cur.seconds) > 1.0e-6f32 { continue }
+        let changed = false
+        let has_recipe_markers = match recipe.get_view("markers") {
+            .Some(rm) => rm.get_view(name) is .Some(_)
+            .None => false
+        }
+        if !has_recipe_markers {
+            if orig.get_view("markers") is .Some(.List { items }) && items.len() > 0u64 {
+                let ms = Vec.with_capacity<ClipMarker>(items.len())
+                let ok = true
+                for k in 0u64..items.len() {
+                    if (try loco_parse_marker(items[k])) is .Ok(mk) {
+                        ms.push(move mk)
+                    } else { ok = false; break }
+                }
+                if ok { clip_cur.markers = move ms; changed = true }
+            }
+        }
+        if clip_cur.root.is_empty() {
+            if orig.get_view("root") is .Some(.List { items }) && items.len() > 0u64 {
+                let rs = Vec.with_capacity<[f32; 3]>(items.len())
+                let ok = true
+                for k in 0u64..items.len() {
+                    if (try loco_req_f32_3(items[k], "root")) is .Ok(p) {
+                        rs.push(p)
+                    } else { ok = false; break }
+                }
+                if ok { clip_cur.root = move rs; changed = true }
+            }
+        }
+        if changed {
+            let _ = motion.insert(name.clone(), move clip_cur)
+        }
+    }
+}

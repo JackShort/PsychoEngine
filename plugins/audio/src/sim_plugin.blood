@@ -1,0 +1,194 @@
+/// The simulation and render plugins of audio.
+namespace pe_audio
+
+// ============================================================================
+// `pe_plugin.SimPlugin<AudioState>` & Zero-GPU `pe_plugin.RenderPlugin`
+// ============================================================================
+
+/// Level-transition state carry matching Rust `sim.rs:1539-1573`:
+/// - Always preserves monotonic `next_start_id` and explicitly carried emitter entities.
+/// - Only carries `score` and `parameters` when `extensions` contains `"audio"`.
+pub fn AudioState.carry_with_extensions(
+    prev: AudioState,
+    mut next: AudioState,
+    carried_entities: [str],
+    extensions: [str],
+) {
+    if prev.next_start_id > next.next_start_id { next.next_start_id = prev.next_start_id }
+    let carry_audio_ext = for i in 0u64..extensions.len() {
+        if extensions[i] == AUDIO_PLUGIN_ID { break true }
+    } else { false }
+    if carry_audio_ext {
+        {
+            let prev_cfg = prev.config.view()
+            let next_cfg = next.config.view()
+            if prev_cfg.music is .Some(om) && next_cfg.music is .Some(nm) && MusicConfig.eq_music(om, nm) {
+                next.score = match prev.score { .Some(sc) => .Some(sc.clone_s()), .None => .None }
+            }
+        }
+        let params = pe_codec.SortedMap.with_capacity<f32>(prev.parameters.len())
+        for i in 0u64..prev.parameters.len() {
+            if prev.parameters.key_at(i) is .Some(k) && prev.parameters.val_at_view(i) is .Some(v) {
+                let _ = params.insert(k.to_owned(), v)
+            }
+        }
+        next.parameters = move params
+    }
+    for i in 0u64..carried_entities.len() {
+        let id = carried_entities[i]
+        if prev.emitters.get_view(id) is .Some(em) {
+            if next.emitters.len() < MAX_EMITTERS || next.emitters.contains(id) {
+                let cloned = em.clone_rt()
+                cloned.queue.clear()
+                cloned.facts = .None
+                cloned.doppler = .None
+                let _ = next.emitters.insert(id.clone(), move cloned)
+            }
+        }
+    }
+    if next.synesthesia is .None && prev.synesthesia is .Some(sc) {
+        next.synesthesia = .Some(sc.clone())
+    }
+    if next.sofa_hrtf is .None && prev.sofa_hrtf is .Some(hc) {
+        next.sofa_hrtf = .Some(hc.clone())
+    }
+    if next.modulation is .None && prev.modulation is .Some(mc) {
+        next.modulation = .Some(mc.clone())
+    }
+    if next.soundscape is .None && prev.soundscape is .Some(ssc) {
+        next.soundscape = .Some(ssc.clone())
+    }
+    if next.metasounds is .None && prev.metasounds is .Some(msc) {
+        next.metasounds = .Some(msc.clone())
+    }
+    next.last_commands.clear()
+    next.modulated_cmd_count = 0u64
+    next.tick_queries = 0u32
+    next.rebuild_derived()
+    next.sync_anchor()
+}
+
+@deterministic
+priv fn AudioState.is_sim_dormant(s: AudioState) -> bool {
+    let cfg = s.config.view()
+    s.emitters.is_empty()
+        && s.zones.view().is_empty()
+        && s.rooms.is_empty()
+        && s.score is .None
+        && cfg.music is .None
+        && cfg.soundscapes.is_empty()
+        && cfg.ray_acoustics is .None
+        && s.environment.soundscape_gains.is_empty()
+        && s.last_zone_eval.sends.is_empty()
+        && s.last_zone_eval.active_zone is .None
+        && s.last_zone_eval.active_soundscape is .None
+        && s.last_zone_eval.lowpass_hz is .None
+        && s.last_zone_eval.peak_send == 0.0f32
+        && !s.environment.submerged
+        && s.environment.wind_speed == 0.0f32
+        && s.environment.wind_norm == 0.0f32
+        && s.environment.rain == 0.0f32
+        && s.environment.snow == 0.0f32
+        && s.environment.wetness == 0.0f32
+        && s.environment.fog == 0.0f32
+        && s.environment.submersion_depth == 0.0f32
+        && s.environment.water_proximity == 0.0f32
+        && s.environment.water_speed == 0.0f32
+        && s.environment.water_foam == 0.0f32
+        && s.environment.waterfall_proximity == 0.0f32
+        && s.environment.underwater_cutoff_hz == 20_000.0f32
+        && s.environment.underwater_gain == 1.0f32
+        && match s.modulation {
+            .None => true
+            .Some(mc) => mc.view().is_dormant() && s.modulated_cmd_count >= s.last_commands.len()
+        }
+        && match s.soundscape { .None => true, .Some(sc) => sc.view().is_dormant() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioSimPlugin {}
+
+impl pe_plugin.SimPlugin<AudioState> for AudioSimPlugin {
+    fn id(_p: AudioSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(AUDIO_PLUGIN_ID)
+    }
+
+    fn dependencies(_p: AudioSimPlugin) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn optional_dependencies(_p: AudioSimPlugin) -> Vec<str> {
+        let deps = Vec.with_capacity<str>(2u64)
+        deps.push("atmosphere")
+        deps.push("ocean")
+        deps
+    }
+
+    fn init(_p: AudioSimPlugin, seed: u32, config_json: str) -> AudioState fails { pe_plugin.PluginError } {
+        let val = if config_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            jparse_str(config_json) catch {
+                AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        let cfg = AudioPluginConfig.from_value(val) catch {
+            AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        AudioState.from_project(AudioProject.blank(), move cfg, seed) catch {
+            AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn pre_physics(_p: AudioSimPlugin, mut state: AudioState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.pre_physics_tick(ctx.tick)
+    }
+
+    fn post_physics(_p: AudioSimPlugin, mut state: AudioState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        if state.is_sim_dormant() {
+            state.tick = ctx.tick
+            state.listener.cut = false
+            return
+        }
+        state.post_physics_tick(ctx.tick, AudioScene.empty(), .None, .None, .None, .None) catch {
+            AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn carry(_p: AudioSimPlugin, prev: AudioState, mut next: AudioState, info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        AudioState.carry_with_extensions(prev, mut next, info.carried_entities.view_of(), [])
+    }
+
+    fn shift_frame(_p: AudioSimPlugin, mut state: AudioState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift(delta.to_array())
+    }
+}
+
+/// Zero-GPU-allocation `RenderPluginInstance` for `pe-audio` (`render.rs`).
+@derive(Copy, Eq, Show)
+pub struct AudioRenderInstance {}
+
+pub fn AudioRenderInstance.report_json(_r: AudioRenderInstance) -> std.json.Value {
+    let o = JObj.new(); o.put("gpuBytes", ju32(0u32)); o.put("passes", ju32(0u32)); o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioRenderPlugin {}
+
+impl pe_plugin.RenderPlugin<AudioState, AudioRenderInstance> for AudioRenderPlugin {
+    fn id(_p: AudioRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(AUDIO_PLUGIN_ID)
+    }
+
+    fn stages(_p: AudioRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        Vec.new<pe_plugin.RenderStage>()
+    }
+
+    fn create(_p: AudioRenderPlugin, mut _device: pe_gpu_abi.GpuDevice) -> AudioRenderInstance fails { pe_plugin.PluginError } {
+        AudioRenderInstance {}
+    }
+
+    fn prepare(_p: AudioRenderPlugin, mut _inst: AudioRenderInstance, mut _device: pe_gpu_abi.GpuDevice, _sim: AudioState, _frame: pe_plugin.FrameView) fails { pe_plugin.PluginError } {}
+
+    fn encode(_p: AudioRenderPlugin, mut _inst: AudioRenderInstance, _stage: pe_plugin.RenderStage, mut _enc: pe_gpu_abi.CommandEncoder, _ctx: pe_plugin.RenderPassCtx) fails { pe_plugin.PluginError } {}
+}

@@ -1,0 +1,382 @@
+/// Tickets of a found way: handoffs between levels, the straightened path and its check.
+namespace pe_walk
+
+// ============================================================================
+// Cross-Level Handoffs (`cross.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Handoff {
+    pub level: str
+    pub exit: [f32; 3]
+    pub remaining: Option<f32>
+}
+
+pub fn Handoff.clone_handoff(h: Handoff) -> Handoff {
+    Handoff { level: h.level.clone(), exit: h.exit, remaining: h.remaining }
+}
+
+@derive(Eq)
+pub struct LeavePlan {
+    pub level: str
+    pub exit: Option<[f32; 3]>
+    pub toward: [f32; 3]
+    pub sides: [Option<str>; 4]
+    pub half: Option<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct LeavingState {
+    pub toward: [f32; 3]
+    pub open: [bool; 4]
+    pub half: Option<f32>
+    pub best_cost: u32
+    pub best_cell: u32
+    pub has_best: bool
+}
+
+@deterministic
+priv fn grid_beside(grid: LevelGrid, origin: [i32; 3], axis: u64, step: i32) -> Option<str> {
+    let next = origin
+    let v = origin[axis].to_i64() + step.to_i64()
+    if v < -2147483648i64 || v > 2147483647i64 { return .None }
+    next[axis] = v.to_i32()
+    for i in 0u64..grid.origins.len() {
+        if grid.origins.key_at(i) is .Some(k) && grid.origins.val_at_view(i) is .Some(cell) {
+            if cell == next { return .Some(k.to_owned()) }
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn LevelFrame.leave_plan(frame: LevelFrame, level: Option<str>, exit: Option<[f32; 3]>, to: [f32; 3]) -> Option<LeavePlan> fails { NavError } {
+    let .Some(target_lvl) = level else {
+        if exit is .Some(_) { fail nav_err("a navigation exit needs toLevel, the level it leads to") }
+        return .None
+    }
+    let .Some(active) = frame.level else { fail nav_err("navigate toLevel needs play.levels") }
+    if target_lvl == active { return .None }
+    if !pe_plugin.valid_id(target_lvl) { fail nav_err("navigate expects a level ID in toLevel") }
+    if exit is .Some(ex) {
+        if !finite_point(ex) { fail nav_err("navigate expects a finite exit point") }
+    }
+    let out = LeavePlan {
+        level: target_lvl.clone()
+        exit
+        toward: match exit { .Some(ex) => ex, .None => to }
+        sides: [.None, .None, .None, .None]
+        half: .None
+    }
+    let .Some(grid) = frame.grid else {
+        if exit is .None { fail nav_err("without a cell grid a goal in another level needs an exit") }
+        return .Some(move out)
+    }
+    let .Some(target_c) = grid.origins.get_view(target_lvl) else { fail nav_err("unknown navigation level ${target_lvl}") }
+    let .Some(origin_c) = grid.origins.get_view(active) else { fail nav_err("the loaded level has no cell") }
+    let sz = grid.size.to_f64()
+    let vx = (target_c[0u64].to_i64() - origin_c[0u64].to_i64()).to_f64() * sz + to[0u64].to_f64()
+    let vy = (target_c[1u64].to_i64() - origin_c[1u64].to_i64()).to_f64() * sz + to[1u64].to_f64()
+    let vz = (target_c[2u64].to_i64() - origin_c[2u64].to_i64()).to_f64() * sz + to[2u64].to_f64()
+    let far = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+    let scale = if far > 100000.0 { 100000.0 / far } else { 1.0 }
+    if exit is .None {
+        out.toward = [(vx * scale).to_f32(), (vy * scale).to_f32(), (vz * scale).to_f32()]
+    }
+    out.half = .Some(grid.size.to_f32() * 0.5f32)
+    let side_axes: [u64; 4] = [0u64, 2u64, 0u64, 2u64]
+    let side_steps: [i32; 4] = [-1i32, -1i32, 1i32, 1i32]
+    for slot in 0u64..4u64 {
+        let ax = side_axes[slot]
+        let st = side_steps[slot]
+        let ahead = target_c[ax].to_i64() - origin_c[ax].to_i64()
+        let sgn: i64 = if ahead > 0i64 { 1i64 } else if ahead < 0i64 { -1i64 } else { 0i64 }
+        if sgn == st.to_i64() {
+            out.sides[slot] = grid_beside(grid, origin_c, ax, st)
+        }
+    }
+    .Some(move out)
+}
+
+@deterministic
+pub fn layer_margins(l: NavLayer, at: [f32; 3]) -> [f32; 4] {
+    [
+        at[0u64] - l.grid.bounds[0u64],
+        at[2u64] - l.grid.bounds[1u64],
+        l.grid.bounds[2u64] - at[0u64],
+        l.grid.bounds[3u64] - at[2u64],
+    ]
+}
+
+@deterministic
+pub fn layer_fringe(l: NavLayer, side: u64, half: Option<f32>) -> f32 {
+    let last = l.profile.radius + l.profile.padding + l.grid.spacing[side % 2u64] + 0.001f32
+    let b = l.grid.bounds
+    let extents: [f32; 4] = [-b[0u64], -b[1u64], b[2u64], b[3u64]]
+    match half {
+        .Some(h) => pe_math.f32_max(last, extents[side] - h)
+        .None => last
+    }
+}
+
+@deterministic
+pub fn layer_is_frontier(l: NavLayer, cell: u32, open: [bool; 4], half: Option<f32>) -> bool {
+    let gaps = layer_margins(l, l.at(cell))
+    for side in 0u64..4u64 {
+        if open[side] && gaps[side] < layer_fringe(l, side, half) { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn LeavingState.offer(mut ls: LeavingState, l: NavLayer, cell: u32, cost: u32) -> bool {
+    if !layer_is_frontier(l, cell, ls.open, ls.half) { return false }
+    let beyond = mm_dist(l.at(cell), ls.toward)
+    let scaled = if beyond > 0xffffffffu32 / CROSS_BEYOND_WEIGHT { 0xffffffffu32 } else { beyond * CROSS_BEYOND_WEIGHT }
+    let total = if cost > 0xffffffffu32 - scaled { 0xffffffffu32 } else { cost + scaled }
+    if !ls.has_best || total < ls.best_cost || (total == ls.best_cost && cell < ls.best_cell) {
+        ls.has_best = true
+        ls.best_cost = total
+        ls.best_cell = cell
+    }
+    true
+}
+
+@deterministic
+pub fn LeavePlan.handoff(lp: LeavePlan, l: NavLayer, at: [f32; 3]) -> Option<Handoff> {
+    let any_side = (lp.sides[0u64] is .Some(_)) || (lp.sides[1u64] is .Some(_)) || (lp.sides[2u64] is .Some(_)) || (lp.sides[3u64] is .Some(_))
+    let rem: Option<f32> = if lp.exit is .None || any_side {
+        .Some(pe_math.Vec3.from_array(lp.toward).sub(pe_math.Vec3.from_array(at)).length())
+    } else {
+        .None
+    }
+    if lp.exit is .Some(_) {
+        return .Some(Handoff { level: lp.level.clone(), exit: at, remaining: rem })
+    }
+    let gaps = layer_margins(l, at)
+    let best_d = 0.0f32
+    let best_side: u64 = 0u64
+    let found = false
+    for side in 0u64..4u64 {
+        if lp.sides[side] is .Some(_) && gaps[side] < layer_fringe(l, side, lp.half) {
+            if !found || gaps[side] < best_d {
+                found = true
+                best_d = gaps[side]
+                best_side = side
+            }
+        }
+    }
+    if !found { return .None }
+    let .Some(lvl) = lp.sides[best_side] else { return .None }
+    .Some(Handoff { level: lvl.clone(), exit: at, remaining: rem })
+}
+
+// ============================================================================
+// Ticket Path, Funnel String-Pulling, Polygons & Verification (`search.rs`)
+// ============================================================================
+
+/// Collinear-simplified corridor waypoints matching `search.rs::TicketExt::path`.
+@deterministic
+pub fn Ticket.path(t: Ticket, layer: NavLayer) -> Vec<[f32; 3]> {
+    let out = Vec.new<[f32; 3]>()
+    let n = t.cells.len()
+    for i in 0u64..n {
+        let loc = layer.at(t.cells[i])
+        if i > 0u64 && i + 1u64 < n
+            && t.link_at_index(i - 1u64) is .None
+            && t.link_at_index(i) is .None
+        {
+            let prev = pe_math.Vec3.from_array(layer.at(t.cells[i - 1u64]))
+            let cur = pe_math.Vec3.from_array(loc)
+            let next = pe_math.Vec3.from_array(layer.at(t.cells[i + 1u64]))
+            let diff = cur.sub(prev).sub(next.sub(cur))
+            if diff.length_squared() < 0.00001f32 { continue }
+        }
+        out.push(loc)
+    }
+    if !out.is_empty() && horiz_dist(out[out.len() - 1u64], t.to) > 0.002f32 {
+        out.push(t.to)
+    }
+    out
+}
+
+/// 2D signed triangle area in XZ plane for Simple Stupid Funnel Algorithm.
+@deterministic
+@inline
+priv fn tri_area2_xz(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    let ax = b[0u64] - a[0u64]
+    let az = b[2u64] - a[2u64]
+    let bx = c[0u64] - a[0u64]
+    let bz = c[2u64] - a[2u64]
+    bx * az - ax * bz
+}
+
+@deterministic
+priv fn eq_xz(a: [f32; 3], b: [f32; 3]) -> bool {
+    let dx = a[0u64] - b[0u64]
+    let dz = a[2u64] - b[2u64]
+    dx * dx + dz * dz < 1.0e-8f32
+}
+
+/// Simple Stupid Funnel string-pulling over the corridor's portal apertures!
+/// Produces a taut, corner-hugging path strictly inside the walkable corridor while
+/// preserving exact link landing points.
+@deterministic
+pub fn Ticket.funnel_path(t: Ticket, layer: NavLayer, start_pt: [f32; 3]) -> Vec<[f32; 3]> {
+    let n = t.cells.len()
+    if n == 0u64 { return Vec.new<[f32; 3]>() }
+    if !layer.profile.medium.is_walk() || !t.links.is_empty() || n <= 2u64 {
+        return t.path(layer)
+    }
+    let sx = layer.grid.spacing[0u64] * 0.5f32
+    let sz = layer.grid.spacing[1u64] * 0.5f32
+    // Build ordered portal left/right endpoints along the cell corridor
+    let p_left = Vec.with_capacity<([f32; 3])>(n + 1u64)
+    let p_right = Vec.with_capacity<([f32; 3])>(n + 1u64)
+    p_left.push(start_pt)
+    p_right.push(start_pt)
+    for i in 1u64..n {
+        let a_id = t.cells[i - 1u64]
+        let b_id = t.cells[i]
+        let pa = layer.at(a_id)
+        let pb = layer.at(b_id)
+        let mid = point_lerp(pa, pb, 0.5f32)
+        let dx = pb[0u64] - pa[0u64]
+        let dz = pb[2u64] - pa[2u64]
+        // Perpendicular half-aperture oriented left/right of travel direction (dx, dz)
+        let dir = pe_math.Vec2.new(dx, dz).normalize_or_zero()
+        let half_w = pe_math.f32_min(sx, sz) * 0.75f32
+        // Left of (dx, dz) in XZ (y-up right-handed) is (dz, -dx); right is (-dz, dx)
+        let lpt: [f32; 3] = [mid[0u64] + dir.y * half_w, mid[1u64], mid[2u64] - dir.x * half_w]
+        let rpt: [f32; 3] = [mid[0u64] - dir.y * half_w, mid[1u64], mid[2u64] + dir.x * half_w]
+        p_left.push(lpt)
+        p_right.push(rpt)
+    }
+    p_left.push(t.to)
+    p_right.push(t.to)
+
+    let out = Vec.new<[f32; 3]>()
+    out.push(start_pt)
+    let apex = start_pt
+    let left = start_pt
+    let right = start_pt
+    let apex_idx: u64 = 0u64
+    let left_idx: u64 = 0u64
+    let right_idx: u64 = 0u64
+    let total = p_left.len()
+    let i: u64 = 1u64
+    while i < total {
+        let nl = p_left[i]
+        let nr = p_right[i]
+        // Update right vertex
+        if tri_area2_xz(apex, right, nr) <= 0.0f32 {
+            if eq_xz(apex, right) || tri_area2_xz(apex, left, nr) > 0.0f32 {
+                right = nr
+                right_idx = i
+            } else {
+                out.push(left)
+                apex = left
+                apex_idx = left_idx
+                left = apex
+                right = apex
+                left_idx = apex_idx
+                right_idx = apex_idx
+                i = apex_idx + 1u64
+                continue
+            }
+        }
+        // Update left vertex
+        if tri_area2_xz(apex, left, nl) >= 0.0f32 {
+            if eq_xz(apex, left) || tri_area2_xz(apex, right, nl) < 0.0f32 {
+                left = nl
+                left_idx = i
+            } else {
+                out.push(right)
+                apex = right
+                apex_idx = right_idx
+                left = apex
+                right = apex
+                left_idx = apex_idx
+                right_idx = apex_idx
+                i = apex_idx + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if out.is_empty() || !eq_xz(out[out.len() - 1u64], t.to) {
+        out.push(t.to)
+    }
+    out
+}
+
+/// Deduplicated polygon IDs crossed by `t` (`search.rs::TicketExt::polygons`).
+@deterministic
+pub fn Ticket.polygons(t: Ticket, layer: NavLayer) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let polys = if layer.unmerged() { layer.compute_merge().polys } else { Vec.new<u32>() }
+    for i in 0u64..t.cells.len() {
+        let cell = t.cells[i].to_u64()
+        let pid = if polys.is_empty() { layer.spans.at(cell).poly } else { polys[cell] }
+        if out.is_empty() || out[out.len() - 1u64] != pid {
+            out.push(pid)
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn Ticket.verify<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    t: Ticket,
+    v: LiveView<G, X, B>,
+    mesh: NavMesh,
+    layer: NavLayer,
+    start: u64,
+) -> Option<(u64, Block)> fails { NavError } {
+    if t.mesh_revision != mesh.revision {
+        return .Some((0u64, Block.new("meshChanged", .None, .None)))
+    }
+    let n = t.cells.len()
+    if n == 0u64 || n > MAX_ROUTE || start >= n || !finite_point(t.to) {
+        fail nav_err("invalid navigation ticket bounds or destination")
+    }
+    for i in 0u64..n {
+        if t.cells[i].to_u64() >= layer.len() {
+            fail nav_err("invalid navigation ticket cell id")
+        }
+    }
+    for i in 0u64..t.links.len() {
+        if t.links[i].index >= n - 1u64 {
+            fail nav_err("invalid navigation ticket link index")
+        }
+    }
+    let last_cell = t.cells[n - 1u64]
+    if !(layer.pick(t.to) is .Some(pc) && pc == last_cell) {
+        fail nav_err("invalid navigation ticket destination cell")
+    }
+    let first = layer.at(t.cells[start])
+    if v.blocked(layer, first, first, .None) is .Some(hit) {
+        return .Some((start, hit))
+    }
+    for i in start..(n - 1u64) {
+        let c0 = t.cells[i]
+        let c1 = t.cells[i + 1u64]
+        let lid = t.link_at_index(i)
+        let found_edge: Option<NavEdge> = .None
+        let edges = layer.edges(c0)
+        for ei in 0u64..edges.len() {
+            let e = edges[ei]
+            if e.to == c1 && e.link == lid { found_edge = .Some(e); break }
+        }
+        let .Some(edge) = found_edge else {
+            fail nav_err("invalid navigation edge at corridor index ${i}")
+        }
+        if v.check_edge(mesh, layer, c0, edge)? is .Some(hit) {
+            return .Some((i, hit))
+        }
+    }
+    if v.blocked(layer, layer.at(last_cell), t.to, .None) is .Some(hit) {
+        return .Some((n - 1u64, hit))
+    }
+    .None
+}

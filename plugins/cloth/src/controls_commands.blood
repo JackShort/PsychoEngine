@@ -1,0 +1,408 @@
+/// The script commands of cloth and the list of all its methods.
+namespace pe_cloth
+
+pub fn handle_cloth_query(
+    state: ClothState,
+    method: str,
+    args: std.json.Value,
+) -> std.json.Value fails { ClothError } {
+    let target = ctrl_arg_str(args, "target") ?? ""
+    let has_sheet_rec = match state.entity_records.get_view(target) {
+        .Some(r) => r.has_indexed_surface()
+        .None => false
+    }
+    let is_sheet = state.sheets.contains(target) || has_sheet_rec
+    if is_sheet || is_indexed_only_method(method) {
+        let qr: Option<QualityRangeComponent> = match state.entity_records.get_view(target) {
+            .Some(r) => match r.quality_range {
+                .Some(q) => .Some(q.clone_comp())
+                .None => .None
+            }
+            .None => .None
+        }
+        match state.sheets.get_view(target) {
+            .Some(sh) => return query_sheet(sh.clone_sheet(), qr, method, args)?
+            .None => return query_sheet(Sheet.new(""), qr, method, args)?
+        }
+    }
+    match state.panels.get_view(target) {
+        .Some(p) => return query_panel(p.clone_panel(), method, args)?
+        .None => return query_panel(Panel.new(target), method, args)?
+    }
+}
+
+pub fn handle_cloth_command(
+    mut state: ClothState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+) -> std.json.Value fails { ClothError } {
+    let target = ctrl_arg_str(args, "target") ?? ""
+    let has_sheet_rec = match state.entity_records.get_view(target) {
+        .Some(r) => r.has_indexed_surface()
+        .None => false
+    }
+    let is_sheet = state.sheets.contains(target) || has_sheet_rec
+    if is_sheet || is_indexed_only_method(method) {
+        return handle_sheet_command(mut state, target, method, args, tick)?
+    }
+    handle_panel_command(mut state, target, method, args)?
+}
+
+priv fn handle_panel_command(
+    mut state: ClothState,
+    target: str,
+    method: str,
+    args: std.json.Value,
+) -> std.json.Value fails { ClothError } {
+    let .Some(p) = state.panels.remove(target) else {
+        let o = JObj.new()
+        o.put("accepted", jbool(false))
+        return o.build()
+    }
+    let accepted = false
+    if method == "airflow" {
+        p.flow.set(
+            ctrl_arg_bool(args, "enabled"),
+            ctrl_arg_vec3(args, "mean"),
+            ctrl_arg_vec3(args, "gust"),
+            ctrl_arg_u32(args, "sourceTick"),
+            ctrl_arg_u32(args, "responseTicks"),
+        )
+        accepted = true
+    } else if method == "cut" {
+        let first = ctrl_arg_u32(args, "first")
+        let last = ctrl_arg_u32(args, "last")
+        let seam = ctrl_arg_u32(args, "seam")
+        if first <= last && last < PAT_ROWS.to_u32() && seam == 0u32 {
+            for row in first..=last {
+                p.broken = p.broken | (1u32 << row)
+            }
+            accepted = true
+        }
+    } else if method == "reset" {
+        p.tick = 0u32
+        if !ctrl_arg_bool(args, "preserve") {
+            p.broken = 0u32
+        }
+        p.m = Metrics.default()
+        accepted = true
+    } else if method == "pluck" {
+        let point = ctrl_arg_vec3(args, "point")
+        let delta = ctrl_arg_vec3(args, "delta")
+        let r = ctrl_arg_f32(args, "radius")
+        if p.tick != 0u32 && r > 0.0f32 {
+            let r2 = r * r
+            for i in 0u64..PAT_N {
+                let a = 1.0f32 - p.x[i].sub(point).length_squared() / r2
+                if a > 0.0f32 && !pattern_fixed(p.pins, i) {
+                    p.v[i] = vec_limit(p.v[i].add(delta.scale(a * a)), 32.0f32)
+                    accepted = true
+                }
+            }
+        }
+    } else {
+        let _ = state.panels.insert(target.clone(), move p)
+        fail cloth_err("unknown cloth command method: ${method}")
+    }
+    let _ = state.panels.insert(target.clone(), move p)
+    let o = JObj.new()
+    o.put("accepted", jbool(accepted))
+    o.build()
+}
+
+priv fn handle_sheet_command(
+    mut state: ClothState,
+    target: str,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+) -> std.json.Value fails { ClothError } {
+    let changed: u32 = 0u32
+    let has_rec = match state.entity_records.get_view(target) {
+        .Some(r) => r.has_indexed_surface()
+        .None => false
+    }
+    if has_rec {
+        let .Some(rec) = state.entity_records.remove(target) else {
+            fail cloth_err("missing entity record")
+        }
+        let d = rec.load_data(false) catch {
+            e => {
+                let _ = state.entity_records.insert(target.clone(), move rec)
+                fail e
+            }
+        }
+        let qr_clone: Option<QualityRangeComponent> = match rec.quality_range {
+            .Some(q) => .Some(q.clone_comp())
+            .None => .None
+        }
+        let sheet = match state.sheets.remove(target) {
+            .Some(sh) => move sh
+            .None => Sheet.new(target)
+        }
+        let init_res = try sheet.init(d, qr_clone)
+        match init_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = state.sheets.insert(target.clone(), move sheet)
+                let _ = state.entity_records.insert(target.clone(), move rec)
+                fail e
+            }
+        }
+
+        if method == "setDistance" {
+            if !sheet.authority && d.level != 0u32 {
+                let dist = ctrl_arg_f32(args, "distance")
+                if std.f32.is_finite(dist) {
+                    if rec.quality_range is .Some(qr_v) {
+                        let qr = qr_v.clone_comp()
+                        qr.distance = dist
+                        rec.quality_range = .Some(move qr)
+                        changed = 1u32
+                    }
+                }
+            }
+        } else if method == "activate" {
+            let active = ctrl_arg_bool(args, "active")
+            if rec.set_active(active) { changed = 1u32 }
+        } else if method == "airflow" {
+            sheet.flow.set(
+                ctrl_arg_bool(args, "enabled"),
+                ctrl_arg_vec3(args, "mean"),
+                ctrl_arg_vec3(args, "gust"),
+                ctrl_arg_u32(args, "sourceTick"),
+                ctrl_arg_u32(args, "responseTicks"),
+            )
+            changed = 1u32
+        } else if method == "cut" {
+            let seam = ctrl_arg_u32(args, "seam")
+            let first = ctrl_arg_u32(args, "first")
+            let last = ctrl_arg_u32(args, "last")
+            if first <= last && seam != 0u32 {
+                let matches = Vec.new<u32>()
+                for k in 0u64..sheet.seams.to_u64() {
+                    let s = sheet.weld[k]
+                    if s.id == seam && s.segment >= first && s.segment <= last {
+                        let dup = false
+                        for mi in 0u64..matches.len() {
+                            if matches[mi] == s.segment { dup = true; break }
+                        }
+                        if !dup { matches.push(s.segment) }
+                    }
+                }
+                if matches.len() == (last.to_u64() - first.to_u64() + 1u64) {
+                    for k in 0u64..sheet.seams.to_u64() {
+                        let s = sheet.weld[k]
+                        if s.id == seam && s.segment >= first && s.segment <= last {
+                            sheet.tear(k, tick, 1u32)
+                        }
+                    }
+                    changed = 1u32
+                }
+            }
+        } else if method == "reset" {
+            if !ctrl_arg_bool(args, "preserve") {
+                sheet.broken = 0u32
+                sheet.events = 0u32
+                sheet.history.clear()
+                for k in 0u64..sheet.weld.len() {
+                    sheet.weld[k].at = 0u32
+                    sheet.weld[k].cause = 0u32
+                    sheet.weld[k].tension = 0.0f32
+                    sheet.weld[k].over = 0u32
+                    sheet.weld[k].gap = 0.0f32
+                }
+            }
+            sheet.restart = true
+            for k in 0u64..sheet.bind.len() {
+                sheet.bind[k].queued = false
+            }
+            changed = 1u32
+        } else if method == "pluck" {
+            let r = ctrl_arg_f32(args, "radius")
+            if sheet.tick != 0u32 && sheet.active && r > 0.0f32 {
+                let point = ctrl_arg_vec3(args, "point").sub(sheet.origin)
+                let dv = ctrl_arg_vec3(args, "delta")
+                let r2 = r * r
+                for i in 0u64..sheet.n.to_u64() {
+                    let s = 1.0f32 - sheet.x[i].sub(point).length_squared() / r2
+                    if s > 0.0f32 && sheet.pinned[i] == 0u32 {
+                        sheet.v[i] = vec_limit(sheet.v[i].add(dv.scale(s * s)), 48.0f32)
+                        changed += 1u32
+                    }
+                }
+            }
+        } else if method == "setMaterial" {
+            let reg_id = ctrl_arg_u32(args, "region")
+            let property = ctrl_arg_u32(args, "property")
+            let value = ctrl_arg_f32(args, "value")
+            let bounds_ok = if property == 1u32 {
+                value >= 0.01f32 && value <= 20.0f32
+            } else if property == 2u32 {
+                value >= 0.0001f32 && value <= 0.25f32
+            } else if property == 3u32 {
+                value >= 0.0f32 && value <= 1.0f32
+            } else if property == 4u32 {
+                value >= 0.0f32 && value <= 50.0f32
+            } else if property >= 5u32 && property <= 8u32 {
+                value >= 0.0f32 && value <= 25.0f32
+            } else if property == 9u32 {
+                value >= 0.0f32 && value <= 360.0f32
+            } else {
+                false
+            }
+            if bounds_ok && material_target(d, reg_id, property) {
+                let updated = false
+                for ei in 0u64..sheet.edits.len() {
+                    if sheet.edits[ei].property == property && sheet.edits[ei].region_id == reg_id {
+                        sheet.edits[ei].value = value
+                        updated = true
+                        break
+                    }
+                }
+                if !updated {
+                    sheet.edits.push(Edit { region_id: reg_id, property, value })
+                }
+                changed = 1u32
+            }
+        } else if method == "attach" || method == "release" || method == "setConstraint" || method == "submit" {
+            // Put rec back first so `surface_authorized` can read `state.entity_records`!
+            let _ = state.entity_records.insert(target.clone(), move rec)
+            let id = ctrl_arg_u32(args, "attachment")
+            let found_idx: i64 = -1i64
+            for k in 0u64..sheet.mounts.to_u64() {
+                if sheet.bind[k].id == id { found_idx = k.to_i64(); break }
+            }
+            if found_idx >= 0i64 {
+                let a_idx = found_idx.to_u64()
+                if method == "attach" {
+                    let body = match ctrl_arg_str(args, "entity") {
+                        .Some(s) => if s.is_empty() { target.clone() } else { s }
+                        .None => target.clone()
+                    }
+                    let space = ctrl_arg_u32(args, "space")
+                    let k_opt: i64 = -1i64
+                    for k in 0u64..sheet.mounts.to_u64() {
+                        if d.anchors.ids[k] == id { k_opt = k.to_i64(); break }
+                    }
+                    let valid = k_opt >= 0i64
+                    if valid && space >= 2u32 {
+                        let k = k_opt.to_u64()
+                        valid = (try probe_joint(state.pose_provider, body, d.anchors.nodes[k])).is_ok()
+                    }
+                    let has_pose = state.physics.pose(body).is_some()
+                        || state.live_poses.contains(body)
+                        || state.entity_poses.contains(body)
+                    let auto = sheet.bind[a_idx].automatic
+                    let auth_ok = !auto || surface_authorized(target, body, state.entity_records, state.physics)
+                    if valid && has_pose && auth_ok {
+                        for i in 0u64..sheet.n.to_u64() {
+                            let slot = d.anchors.slots[i].to_u64()
+                            if slot != 0u64 && d.anchors.ids[slot - 1u64] == id {
+                                sheet.target[i] = sheet.x[i]
+                            }
+                        }
+                        sheet.bind[a_idx].attached = true
+                        sheet.bind[a_idx].relocated = true
+                        sheet.bind[a_idx].mode = ctrl_arg_u32(args, "mode")
+                        sheet.bind[a_idx].space = space
+                        let pt = ctrl_arg_vec3(args, "point")
+                        sheet.bind[a_idx].point = if space == 1u32 { pt.sub(state.frame) } else { pt }
+                        sheet.bind[a_idx].body = body
+                        changed = 1u32
+                    }
+                } else if method == "release" {
+                    sheet.bind[a_idx].attached = false
+                    sheet.bind[a_idx].queued = false
+                    changed = 1u32
+                } else if method == "setConstraint" {
+                    sheet.bind[a_idx].strength = ctrl_arg_f32(args, "strength")
+                    sheet.bind[a_idx].distance = ctrl_arg_f32(args, "distance")
+                    sheet.bind[a_idx].compliance = ctrl_arg_f32(args, "compliance")
+                    changed = 1u32
+                } else if method == "submit" {
+                    let a = sheet.bind[a_idx].clone_att()
+                    let ok = sheet.authority
+                        && !a.automatic
+                        && !a.queued
+                        && !a.submitted
+                        && a.attached
+                        && sheet.tick != 0u32
+                        && ctrl_arg_u32(args, "tick") == sheet.tick
+                        && surface_authorized(target, a.body, state.entity_records, state.physics)
+                    if ok {
+                        sheet.bind[a_idx].queued = true
+                        sheet.bind[a_idx].scale = ctrl_arg_f32(args, "scale")
+                        changed = 1u32
+                    }
+                }
+            }
+            let _ = state.sheets.insert(target.clone(), move sheet)
+            let o = JObj.new()
+            o.put("accepted", jbool(changed > 0u32))
+            o.put("changed", ju32(changed))
+            o.put("recook", jbool(false))
+            return o.build()
+        } else {
+            let _ = state.sheets.insert(target.clone(), move sheet)
+            let _ = state.entity_records.insert(target.clone(), move rec)
+            fail cloth_err("unknown cloth command method: ${method}")
+        }
+
+        let _ = state.sheets.insert(target.clone(), move sheet)
+        let _ = state.entity_records.insert(target.clone(), move rec)
+    }
+
+    if is_indexed_only_method(method) && method != "setDistance" {
+        let o = JObj.new()
+        o.put("accepted", jbool(changed > 0u32))
+        o.put("changed", ju32(changed))
+        o.put("recook", jbool(false))
+        return o.build()
+    }
+    let o = JObj.new()
+    o.put("accepted", jbool(changed > 0u32))
+    o.build()
+}
+
+/// Metadata descriptor for one Psychoscript method on `pe-cloth`.
+@derive(Eq, Show)
+pub struct ClothScriptMethodDesc {
+    pub name: str
+    pub is_command: bool
+    pub summary: str
+}
+
+/// Complete Psychoscript schema descriptor (16 components + 22 methods: 11 queries + 11 commands).
+pub struct ClothScriptSchema {
+    pub components: Vec<str>
+    pub methods: Vec<ClothScriptMethodDesc>
+}
+
+pub fn build_cloth_script_schema() -> ClothScriptSchema {
+    let components: Vec<str> = [
+        COMP_FABRIC,
+        COMP_REACTION_BODY,
+        COMP_SURFACE,
+        COMP_TEXTILE,
+        COMP_ANCHORS,
+        COMP_STITCHES,
+        COMP_RENDER,
+        COMP_SCATTER,
+        COMP_PLAYBACK,
+        COMP_GARMENT,
+        COMP_WARDROBE,
+        COMP_GARMENT_SET,
+        COMP_SUPPORT_START,
+        COMP_QUALITY_RANGE,
+        COMP_EDGE_CURVES,
+        COMP_EMBLEM,
+    ]
+    let catalog = cloth_world_methods()
+    let methods = [
+        ClothScriptMethodDesc { name: m.name.clone(), is_command: m.command, summary: m.about.clone() }
+        for m in catalog
+    ]
+    ClothScriptSchema { components, methods }
+}

@@ -1,0 +1,442 @@
+/// Mounts pieces as nodes: roles, measures, tabs and styles.
+namespace interface
+
+// Layout sees Paragraph.size, never the glyph ids. When both old and new
+// measurements are width-independent and equal, every measure callback has
+// exactly the same answer. Still commit fresh glyphs, accessible names and
+// measured inputs for subsequent full layouts.
+fn Tree.refresh_content(
+    mut t: Tree, mut pkg: Package, labels: [(u64,str)], panels: [(u64,std.json.Value)], input: Interaction, now: f32,
+) -> bool {
+    if (labels.is_empty() && panels.is_empty()) || t.dirty || t.has_spatial() || t.prior_package!=pkg.digest { return false }
+    let fades = Vec.with_capacity<PanelFade>(panels.len())
+    if !panels.is_empty() {
+        for i in 0u64..t.nodes.len() {
+            let n = t.nodes[i]
+            if n.action() || n.follows || n.flag("modal") || n.tag=="dialog" || n.field is .Some(_) { return false }
+        }
+        for j in 0u64..panels.len() {
+            let (i,props) = panels[j]
+            let .Some(fade) = t.panel_fade(pkg,i,props,input,now) else { return false }
+            fades.push(move fade)
+        }
+    }
+    let pending = Vec.with_capacity<(u64,Paragraph)>(labels.len())
+    for j in 0u64..labels.len() {
+        let (i,text) = labels[j]
+        let n = t.nodes[i]
+        if n.tag!="text" || n.action() || !n.rich.is_empty() || n.style.contains("text-transform") ||
+            !fixed_label_measure(n.text,n.paint.text) || !fixed_label_measure(text,n.paint.text) { return false }
+        let .Some(before) = n.paragraph else { return false }
+        let .Text(old,style) = t.prior_measures[n.layout_handle] else { return false }
+        if old!=n.text || !style.eq_ts(n.paint.text) { return false }
+        let para = pkg.fonts.paragraph(text,n.paint.text,n.content.width)
+        if para.size[0u64]!=before.size[0u64] || para.size[1u64]!=before.size[1u64] { return false }
+        pending.push((j,move para))
+    }
+    if now!=t.time && t.has_active_motion(now) {
+        if !t.advance_leaf_motion(pkg,now) { return false }
+    } else {
+        t.time = now
+        t.version += 1u64
+    }
+    while !pending.is_empty() {
+        let (j,para) = pending.pop() catch { _ => return false }
+        let (i,text) = labels[j]
+        let h = t.nodes[i].layout_handle
+        t.prior_measures[h] = .Text(text.clone(),t.nodes[i].paint.text.clone_ts())
+        t.nodes[i].text = text.clone()
+        t.nodes[i].paragraph = .Some(move para)
+    }
+    while !fades.is_empty() {
+        let fade = fades.pop() catch { _ => return false }
+        let i = fade.index
+        let _ = t.motions.insert(move t.nodes[i].id.clone(),move fade.motion)
+        t.nodes[i].style = move fade.style
+        t.nodes[i].props = move fade.props
+        t.nodes[i].paint.alpha = fade.opacity
+    }
+    if !panels.is_empty() {
+        for i in 0u64..t.nodes.len() { t.inherit_opacity(i,true) }
+    }
+    t.updated = labels.len()
+    true
+}
+
+priv fn default_role_for_tag(tag: str) -> str {
+    if tag == "button" { "button" }
+    else if tag == "screen" { "region" }
+    else if tag == "text" { "text" }
+    else if tag == "heading" { "heading" }
+    else if tag == "input" || tag == "textarea" { "textbox" }
+    else if tag == "image" { "img" }
+    else if tag == "list" { "list" }
+    else if tag == "item" { "listitem" }
+    else if tag == "dialog" { "dialog" }
+    else if tag == "meter" { "meter" }
+    else if tag == "label" { "label" }
+    else if tag == "status" { "status" }
+    else if tag == "slider" { "slider" }
+    else if tag == "checkbox" { "checkbox" }
+    else if tag == "switch" { "switch" }
+    else if tag == "radio" { "radio" }
+    else if tag == "select" { "combobox" }
+    else if tag == "option" { "option" }
+    else if tag == "listbox" { "listbox" }
+    else if tag == "value" { "text" }
+    else if tag == "tabs" { "tablist" }
+    else if tag == "tab" { "tab" }
+    else if tag == "tabpanel" { "tabpanel" }
+    else { "group" }
+}
+
+priv fn is_focusable_role(role: str) -> bool {
+    role == "button" || role == "textbox" || role == "combobox" || role == "slider"
+        || role == "link" || role == "option" || role == "checkbox" || role == "tab"
+        || role == "radio" || role == "switch" || role == "menuitem"
+}
+
+priv fn derive_tab_props(tree: Tree, tag: str, props: std.json.Value, mut tablists: Vec<[u64; 2]>) -> std.json.Value {
+    if tag != "tab" && tag != "tabpanel" { return props.clone() }
+    if tag == "tab" {
+        if tablists.len() == 0u64 { return props.clone() }
+        let out = if props.is_object() { props.clone() } else { j_empty_obj() }
+        let top_i = tablists.len() - 1u64
+        let owner_idx = tablists[top_i][0u64]
+        let idx = tablists[top_i][1u64]
+        tablists[top_i][1u64] = idx + 1u64
+        let owner_id = tree.nodes[owner_idx].id
+        match tree.nodes[owner_idx].tabs {
+            .Some(list) => {
+                if idx >= list.entries.len() { return props.clone() }
+                let entry = list.entries[idx]
+                let selected = match list.selected { .Some(si) => si == idx, .None => false }
+                let is_first_default = (list.selected is .None) && idx == 0u64
+                out = j_set(out, "value", entry.value)
+                out = j_set(out, "tabOf", j_str(owner_id))
+                out = j_set(out, "tabPosition", j_u64(idx))
+                out = j_set(out, "tabCount", j_u64(list.entries.len()))
+                out = j_set(out, "selected", j_bool(selected))
+                if !selected && !is_first_default {
+                    out = j_set(out, "tabIndex", j_i64(-1i64))
+                }
+                out
+            }
+            .None => props.clone()
+        }
+    } else {
+        let tabs_id = match j_get_str(props, "tabs") { .Some(s) => s, .None => return props.clone() }
+        let owner_idx = match tree.find_index(tabs_id) { .Some(i) => i, .None => return props.clone() }
+        let out = if props.is_object() { props.clone() } else { j_empty_obj() }
+        let owner_id = tree.nodes[owner_idx].id
+        match tree.nodes[owner_idx].tabs {
+            .Some(list) => {
+                let target_v = j_get(props, "value")
+                let found_idx: Option<u64> = .None
+                for i in 0u64..list.entries.len() {
+                    if j_canonical_eq(list.entries[i].value, target_v) { found_idx = .Some(i); break }
+                }
+                match found_idx {
+                    .Some(idx) => {
+                        let is_sel = match list.selected { .Some(si) => si == idx, .None => false }
+                        out = j_set(out, "panelOf", j_str(owner_id))
+                        out = j_set(out, "panelTab", j_u64(idx))
+                        out = j_set(out, "panelLabel", j_str(list.entries[idx].label))
+                        out = j_set(out, "panelHidden", j_bool(!is_sel))
+                        out
+                    }
+                    .None => props.clone()
+                }
+            }
+            .None => props.clone()
+        }
+    }
+}
+
+priv fn style_target(tag: str, id: str, props: std.json.Value, disabled: bool, input: Interaction) -> Target {
+    Target {
+        tag: tag.clone()
+        id: id.clone()
+        class_name: match j_get_str(props, "class") { .Some(s) => s, .None => "" }
+        focus: input.focus == id || j_get_flag(props, "active")
+        hover: input.hover == id
+        active: input.active == id || input.has_contact_target(id)
+        disabled
+        selected: j_get_flag(props, "selected")
+        dragging: input.carry == id || input.has_dragging_target(id)
+        dragover: input.over == id
+    }
+}
+
+priv fn mount_piece_rec(
+    mut tree: Tree,
+    mut layout: LayoutTree,
+    mut specs: Vec<MeasureSpec>,
+    pkg: Package,
+    img_dims: [InlineImageDim],
+    input: Interaction,
+    strings: Fields,
+    time: f32,
+    piece: Piece,
+    parent: Option<u64>,
+    index: u64,
+    mut ancestors: Vec<CascadeEntry>,
+    mut tablists: Vec<[u64; 2]>,
+) -> u64 fails { UiError } {
+    if tree.nodes.len() >= MAX_NODES || ancestors.len() > MAX_TREE_DEPTH {
+        fail UiError.LimitExceeded("interface tree exceeds ${fmt_u64(MAX_NODES)} nodes or ${fmt_u64(MAX_TREE_DEPTH)} levels")
+    }
+    let tag = match piece.tag {
+        .Some(t) => t
+        .None => fail UiError.Invalid("view should return JSX elements")
+    }
+    let props = derive_tab_props(tree, tag, piece.props, mut tablists)
+    let path = match piece.source { .Some(s) => s.clone(), .None => "injected" }
+    let key = match j_get_str(props, "key") {
+        .Some(s) => s
+        .None => match j_get_i64(props, "key") {
+            .Some(n) => fmt_i64(n)
+            .None => "${tag}${fmt_u64(index)}"
+        }
+    }
+    let id = match j_get_str(props, "id") {
+        .Some(s) => s
+        .None => {
+            let pfx = match parent { .Some(pi) => tree.nodes[pi].id.clone(), .None => "root" }
+            "${pfx}/${key}"
+        }
+    }
+    let ix = tree.nodes.len()
+    if id.len() == 0u64 || id.len() > MAX_ID_LEN || str_has_control(id) || tree.lookup.contains(id) {
+        fail UiError.Invalid("${path} invalid or duplicate node id ${id}")
+    }
+    let _ = tree.lookup.insert(move id.clone(), ix)
+
+    let parent_disabled = match parent { .Some(pi) => tree.nodes[pi].disabled, .None => false }
+    let disabled = j_get_flag(props, "disabled") || j_get_flag(props, "aria-disabled")
+        || (match j_get_str(props, "aria-disabled") { .Some(s) => s == "true", .None => false })
+        || parent_disabled
+    let parent_sem_hidden = match parent { .Some(pi) => tree.nodes[pi].semantic_hidden, .None => false }
+    let semantic_hidden = j_get_flag(props, "aria-hidden")
+        || (match j_get_str(props, "aria-hidden") { .Some(s) => s == "true", .None => false })
+        || parent_sem_hidden
+
+    let target = style_target(tag,id,props,disabled,input)
+
+    let plain_sheet = Sheet.empty()
+    let use_plain = opening_owns(id)
+    let inl = parse_inline_style(props)?
+    let base_style = if use_plain {
+        plain_sheet.resolve(target, ancestors.view_of(), inl, tree.viewport)?
+    } else {
+        pkg.sheet.view().resolve(target, ancestors.view_of(), inl, tree.viewport)?
+    }
+    apply_tag_defaults(tag, mut base_style)
+
+    let motion = match tree.motions.remove(id) {
+        .Some(m) => m
+        .None => Motion.new(time)
+    }
+    let style = if use_plain {
+        motion.sample(plain_sheet, base_style, time, tree.viewport.reduced_motion)?
+    } else {
+        motion.sample(pkg.sheet.view(), base_style, time, tree.viewport.reduced_motion)?
+    }
+    let _ = tree.motions.insert(move id.clone(), move motion)
+
+    let (box_style, paint) = compute_style(style, tree.viewport, tag)?
+    let hidden_panel = j_get_flag(props, "panelHidden")
+    let has_world = j_has(props, "world")
+    let has_surface = j_has(props, "surface")
+    if hidden_panel {
+        box_style.display = .None
+        paint.visible = false
+    }
+    if has_world || has_surface {
+        if has_surface && (has_world || (pkg.config.plane is .Some(_))) {
+            fail UiError.Invalid("use a surface in a spatial view without a billboard anchor")
+        }
+        box_style.position = .Absolute
+        box_style.align_self = .Start
+        box_style.justify_self = .Start
+    } else if parent is .None {
+        let overlay = tag != "screen" && box_style.position == .Absolute
+        box_style.position = .Absolute
+        if !overlay && !style.contains("width") { box_style.width = .Pct(1.0f32) }
+        if !overlay && !style.contains("height") { box_style.height = .Pct(1.0f32) }
+    }
+
+    let text = piece.text.clone()
+    if j_get_str(props, "stringKey") is .Some(sk) {
+        text = match strings.get_cloned(sk) {
+            .Some(v) => v
+            .None => if text.len() == 0u64 { sk } else { text }
+        }
+    }
+    let transform = style.get_cloned("text-transform")
+    let edit_value: Option<str> = .None
+    let field: Option<Field> = .None
+    if tag == "input" || tag == "textarea" {
+        let multiline = tag == "textarea"
+        let raw_val = match j_get_str(props, "value") {
+            .Some(v) => v
+            .None => match input.text.get_cloned(id) { .Some(v) => v, .None => "" }
+        }
+        let val = clean_edit_text(raw_val, multiline)
+        if val.len() > EDITING_MAX_BYTES {
+            fail UiError.LimitExceeded("${path} ${id} text input exceeds 4 MiB")
+        }
+        let sel_opt: Option<Selection> = match input.selections.get_view(id) {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+        let ph = match j_get_str(props, "placeholder") { .Some(s) => s, .None => "" }
+        let (display, editor) = Field.build(val, sel_opt, input.focus == id, input.composing, ph, transform, multiline)
+        text = display
+        edit_value = .Some(val)
+        field = .Some(move editor)
+    } else if transform is .Some(tf) {
+        if tf == "uppercase" { text = unicode_to_upper(text) }
+        else if tf == "lowercase" { text = unicode_to_lower(text) }
+    }
+
+    let cascade_entry = CascadeEntry.from_style(target, style)
+    let rich = Vec.new<Run>()
+    if field is .None {
+        match piece.runs {
+            .List { items } => {
+                let list_vec = Vec.with_capacity<std.json.Value>(items.len())
+                for k in 0u64..items.len() { list_vec.push(items.get(k).clone()) }
+                let own_style = RunStyle { text: paint.text.clone_ts(), color: paint.color, icon: .None, tint: false }
+                ancestors.push(cascade_entry.clone_entry())
+                let flattened = flatten_inline_runs(pkg.sheet.view(), img_dims, strings, tree.viewport, list_vec.view_of(), id, style, own_style, ancestors.view_of())?
+                if ancestors.len() > 0u64 { ancestors.truncate(ancestors.len() - 1u64) }
+                text = flattened.plain
+                rich = move flattened.runs
+            }
+            _ => {}
+        }
+    }
+    if (field is .None) && text.len() > MAX_TEXT_BYTES {
+        fail UiError.LimitExceeded("${path} ${id} text exceeds ${fmt_u64(MAX_TEXT_BYTES)} bytes")
+    }
+
+    let measure_spec: MeasureSpec = if j_get_str(props, "src") is .Some(src) {
+        match pkg.find_image_size(src) {
+            .Some(sz) => .Image(sz)
+            .None => fail UiError.NotFound("${path} unknown image ${src}")
+        }
+    } else if rich.len() > 0u64 {
+        let rc = Vec.with_capacity<Run>(rich.len())
+        for k in 0u64..rich.len() { rc.push(rich[k].clone_r()) }
+        .Rich(move rc, paint.text.clone_ts())
+    } else if text.len() > 0u64 || (field is .Some(_)) {
+        .Text(text.clone(), paint.text.clone_ts())
+    } else {
+        .None
+    }
+
+    let tab_raw = match j_get_i64(props, "tabIndex") { .Some(v) => v, .None => 0i64 }
+    let tab = i32_clamp(tab_raw.to_i32(), -1i32, 65535i32)
+    let role = match j_get_str(props, "role") { .Some(r) => r, .None => default_role_for_tag(tag) }
+    widget_check(role, props)?
+    let focusable = !semantic_hidden && match j_get_bool(props, "focusable") {
+        .Some(b) => b
+        .None => is_focusable_role(role) || j_has(props, "tabIndex")
+    }
+    let scope = if (parent is .None) || j_get_flag(props, "modal") || tag == "dialog" {
+        tree.stack.push(ix)
+        if j_get_flag(props, "modal") || tag == "dialog" { tree.modal = .Some(ix) }
+        ix
+    } else {
+        match parent { .Some(pi) => tree.nodes[pi].scope, .None => ix }
+    }
+    let parent_layer = match parent { .Some(pi) => tree.nodes[pi].layer, .None => 0i32 }
+    let layer = i32_saturating_add(paint.layer, parent_layer)
+
+    let select_opt: Option<Select> = .None
+    let replaced_kids: Option<Vec<Piece>> = .None
+    if tag == "select" {
+        let (ctrl, kids) = Select.read(id, piece, input.popup, input.highlight, strings)?
+        select_opt = .Some(move ctrl)
+        replaced_kids = .Some(move kids)
+    }
+    let tabs_opt: Option<TabList> = .None
+    let pushed_tabs = false
+    if tag == "tabs" {
+        tablists.push([ix, 0u64])
+        pushed_tabs = true
+        tabs_opt = .Some(TabList.read(piece, strings)?)
+    }
+
+    let handle = layout.add_node(move box_style)
+    while specs.len() < handle { specs.push(.None) }
+    specs.push(move measure_spec)
+
+    let init_scroll = match input.scroll.get_view(id) { .Some(s) => s, .None => 0.0f32 }
+    tree.nodes.push(Node {
+        id: id.clone()
+        tag: tag.clone()
+        role
+        text
+        edit_value
+        field
+        select: select_opt
+        tabs: tabs_opt
+        semantic_hidden
+        props
+        parent
+        path
+        style
+        paint
+        focusable
+        disabled
+        scope
+        visible: false
+        alpha: 1.0f32
+        picking: false
+        layer
+        tab
+        content: Box2.zero()
+        bounds: Box2.zero()
+        clip: Box2.zero()
+        local: Box2.zero()
+        matrix: Affine2.identity()
+        panel_idx: .None
+        panel_id: .None
+        panel_diegetic: false
+        panel_clip: Box2.zero()
+        world_anchor: .None
+        world_root: false
+        layout_pos: pe_math.Vec2.zero()
+        depth: .None
+        scroll: init_scroll
+        scroll_limit: 0.0f32
+        follows: false
+        paragraph: .None
+        rich
+        layout_handle: handle
+    })
+    ancestors.push(move cascade_entry)
+    let child_handles = Vec.new<u64>()
+    match replaced_kids {
+        .Some(rkids) => {
+            for ci in 0u64..rkids.len() {
+                if rkids[ci].nothing { continue }
+                let ch = mount_piece_rec(mut tree, mut layout, mut specs, pkg, img_dims, input, strings, time, rkids[ci], .Some(ix), ci, mut ancestors, mut tablists)?
+                child_handles.push(ch)
+            }
+        }
+        .None => {
+            for ci in 0u64..piece.children.len() {
+                if piece.children[ci].nothing { continue }
+                let ch = mount_piece_rec(mut tree, mut layout, mut specs, pkg, img_dims, input, strings, time, piece.children[ci], .Some(ix), ci, mut ancestors, mut tablists)?
+                child_handles.push(ch)
+            }
+        }
+    }
+    if ancestors.len() > 0u64 { ancestors.truncate(ancestors.len() - 1u64) }
+    if pushed_tabs && tablists.len() > 0u64 { tablists.truncate(tablists.len() - 1u64) }
+    layout.set_children(handle, move child_handles)
+    handle
+}

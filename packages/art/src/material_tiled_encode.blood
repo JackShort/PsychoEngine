@@ -1,0 +1,541 @@
+/// Cooks a material into tiles: resizes the source, encodes its pages and writes the stream.
+namespace art
+
+/// Validates a `textureEdge` authoring cap (`512`, `1024`, `2048`, `4096`, or `8192`).
+/// Exact port of `crates/engine/src/surfaces.rs::texture_edge`.
+@deterministic
+pub fn vt_check_texture_edge(edge: u32) -> Result<u32, ArtError> {
+    if edge == 512u32 || edge == 1024u32 || edge == 2048u32 || edge == 4096u32 || edge == 8192u32 {
+        return .Ok(edge)
+    }
+    .Err(.InvalidDimensions("textureEdge must be 512, 1024, 2048, 4096 or 8192"))
+}
+
+/// Decides whether a surface routes through virtual tiles (`MVP1`) and at what source edge.
+/// Exact port of `crates/engine/src/surfaces.rs::virtual_edge`:
+/// - `4096` and `8192` always stream virtually (including alpha-blended surfaces).
+/// - `force_virtual` (`virtual: true`) also routes `1024` and `2048` through virtual tiles.
+@deterministic
+pub fn vt_route_edge(cap: u32, source_limit: u32, force_virtual: bool, _flags: u32) -> Option<u32> {
+    if !(cap >= 4096u32 || force_virtual) { return .None }
+    let lim = min_u32(source_limit, cap)
+    let i: u64 = 4u64
+    while i > 0u64 {
+        i -= 1u64
+        if VIRTUAL_EDGES[i] <= lim { return .Some(VIRTUAL_EDGES[i]) }
+    }
+    .None
+}
+
+/// Decides whether a non-virtual surface emits a finer whole-pyramid detail `MAT1` tier (`1024` or `2048`).
+/// Matches `crates/engine/src/surfaces.rs::Maps::encode_with`.
+@deterministic
+pub fn vt_detail_edge(cap: u32, source_limit: u32, force_virtual: bool, flags: u32) -> Option<u32> {
+    if cap <= 512u32 { return .None }
+    if !(vt_route_edge(cap, source_limit, force_virtual, flags) is .None) { return .None }
+    let lim = min_u32(min_u32(source_limit, cap), 2048u32)
+    let i: u64 = 2u64
+    while i > 0u64 {
+        i -= 1u64
+        if DETAIL_EDGES[i] <= lim { return .Some(DETAIL_EDGES[i]) }
+    }
+    .None
+}
+
+/// Separable triangle-filter RGBA8 image resizer matching `image::imageops::resize(..., Triangle)`.
+@deterministic
+pub fn vt_resize_rgba_triangle(src: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    if dw == 0u64 || dh == 0u64 || sw == 0u64 || sh == 0u64 { return Vec.new<u8>() }
+    if sw == dw && sh == dh {
+        let copy = Vec.with_capacity<u8>(src.len())
+        push_slice(mut copy, src)
+        return copy
+    }
+    // Horizontal pass: sw x sh -> dw x sh (in f32 to avoid intermediate quantization drift).
+    // Precompute per-dx spans & weights once, then loop y outer (cache-friendly + SimPool parallel, 0-ULP bit-exact).
+    let tmp = Vec.filled<f32>(dw * sh * 4u64, 0.0f32)
+    let ratio_x = sw.to_f32() / dw.to_f32()
+    let scale_x = pe_math.f32_max(ratio_x, 1.0f32)
+    let support_x = scale_x
+    let x_left = Vec.with_capacity<i32>(dw)
+    let x_right = Vec.with_capacity<i32>(dw)
+    let x_center = Vec.with_capacity<f32>(dw)
+    let x_inv_w = Vec.with_capacity<f32>(dw)
+    for dx in 0u64..dw {
+        let center = (dx.to_f32() + 0.5f32) * ratio_x - 0.5f32
+        let left_i = max_i32(std.f32.floor(center - support_x).to_i32(), 0i32)
+        let right_i = min_i32(std.f32.ceil(center + support_x).to_i32(), (sw - 1u64).to_i32())
+        let wsum: f32 = 0.0f32
+        let x0 = left_i
+        while x0 <= right_i {
+            let d = std.f32.abs((x0.to_f32() - center) / scale_x)
+            if d < 1.0f32 { wsum += 1.0f32 - d }
+            x0 += 1i32
+        }
+        x_left.push(left_i)
+        x_right.push(right_i)
+        x_center.push(center)
+        x_inv_w.push(if wsum > 0.0f32 { 1.0f32 / wsum } else { 1.0f32 })
+    }
+    let xl_v = x_left.view_of()
+    let xr_v = x_right.view_of()
+    let xc_v = x_center.view_of()
+    let xiw_v = x_inv_w.view_of()
+    let h_row_len = dw * 4u64
+    let run_h_row = |y: u64, mut row_out: [f32]| {
+        let src_row = y * sw
+        for dx in 0u64..dw {
+            let left_i = xl_v[dx]
+            let right_i = xr_v[dx]
+            let center = xc_v[dx]
+            let inv_w = xiw_v[dx]
+            let acc: [f32; 4] = [0.0f32; 4]
+            let xi = left_i
+            while xi <= right_i {
+                let d = std.f32.abs((xi.to_f32() - center) / scale_x)
+                if d < 1.0f32 {
+                    let wt = (1.0f32 - d) * inv_w
+                    let off = (src_row + xi.to_u64()) * 4u64
+                    acc[0u64] += src[off].to_f32() * wt
+                    acc[1u64] += src[off + 1u64].to_f32() * wt
+                    acc[2u64] += src[off + 2u64].to_f32() * wt
+                    acc[3u64] += src[off + 3u64].to_f32() * wt
+                }
+                xi += 1i32
+            }
+            let dst_off = dx * 4u64
+            row_out[dst_off] = acc[0u64]
+            row_out[dst_off + 1u64] = acc[1u64]
+            row_out[dst_off + 2u64] = acc[2u64]
+            row_out[dst_off + 3u64] = acc[3u64]
+        }
+    }
+    for y in 0u64..sh {
+        run_h_row(y, mut tmp.items.slice_mut(y * h_row_len, (y + 1u64) * h_row_len))
+    }
+    // Vertical pass: dw x sh -> dw x dh
+    let out = Vec.filled<u8>(dw * dh * 4u64, 0u8)
+    let ratio_y = sh.to_f32() / dh.to_f32()
+    let scale_y = pe_math.f32_max(ratio_y, 1.0f32)
+    let support_y = scale_y
+    let tmp_v = tmp.view_of()
+    let v_row_len = dw * 4u64
+    let run_v_row = |dy: u64, mut row_out: [u8]| {
+        let center = (dy.to_f32() + 0.5f32) * ratio_y - 0.5f32
+        let top_i = max_i32(std.f32.floor(center - support_y).to_i32(), 0i32)
+        let bot_i = min_i32(std.f32.ceil(center + support_y).to_i32(), (sh - 1u64).to_i32())
+        let wsum: f32 = 0.0f32
+        let y0 = top_i
+        while y0 <= bot_i {
+            let d = std.f32.abs((y0.to_f32() - center) / scale_y)
+            if d < 1.0f32 { wsum += 1.0f32 - d }
+            y0 += 1i32
+        }
+        let inv_w = if wsum > 0.0f32 { 1.0f32 / wsum } else { 1.0f32 }
+        for dx in 0u64..dw {
+            let acc: [f32; 4] = [0.0f32; 4]
+            let yi = top_i
+            while yi <= bot_i {
+                let d = std.f32.abs((yi.to_f32() - center) / scale_y)
+                if d < 1.0f32 {
+                    let wt = (1.0f32 - d) * inv_w
+                    let off = (yi.to_u64() * dw + dx) * 4u64
+                    acc[0u64] += tmp_v[off] * wt
+                    acc[1u64] += tmp_v[off + 1u64] * wt
+                    acc[2u64] += tmp_v[off + 2u64] * wt
+                    acc[3u64] += tmp_v[off + 3u64] * wt
+                }
+                yi += 1i32
+            }
+            let out_off = dx * 4u64
+            row_out[out_off] = pe_math.f32_clamp(std.f32.round(acc[0u64]), 0.0f32, 255.0f32).to_u8()
+            row_out[out_off + 1u64] = pe_math.f32_clamp(std.f32.round(acc[1u64]), 0.0f32, 255.0f32).to_u8()
+            row_out[out_off + 2u64] = pe_math.f32_clamp(std.f32.round(acc[2u64]), 0.0f32, 255.0f32).to_u8()
+            row_out[out_off + 3u64] = pe_math.f32_clamp(std.f32.round(acc[3u64]), 0.0f32, 255.0f32).to_u8()
+        }
+    }
+    for dy in 0u64..dh {
+        run_v_row(dy, mut out.items.slice_mut(dy * v_row_len, (dy + 1u64) * v_row_len))
+    }
+    out
+}
+
+// Check the reader's contract before computing a pixel count or encoding
+// any JPEG. Large textures use the page stream above their base pyramid.
+priv fn mat1_source_pixels(slot: u32, edge: u32, flags: u32, color: u64, response: u64) -> u64 fails { ArtError } {
+    if !valid_material_layout(slot, edge, flags) {
+        if edge == 4096u32 || edge == 8192u32 {
+            fail .InvalidDimensions("4K and 8K materials require virtual pages. Use vt_encode_surface_stream")
+        }
+        if slot.to_u64() >= MAX_LAYERS { fail .LimitExceeded("material slot out of range") }
+        if !valid_material_flags(flags) { fail .InvalidData("invalid material flags") }
+        fail .InvalidDimensions("unsupported MAT1 material edge")
+    }
+    let pixels = edge.to_u64() * edge.to_u64()
+    if color != 4u64 * pixels || response != 4u64 * pixels {
+        fail .InvalidDimensions("MAT1 source buffer length mismatch")
+    }
+    pixels
+}
+
+/// Encodes one square RGBA8 `(color, response)` pair into a portable `MAT1` packet
+/// (JPEG color q=89, JPEG response q=88, raw deflate alpha+metal level 5), matching `surfaces.rs::encode`.
+/// Serial variant for `pub layer` call paths that disallow `SimPool`.
+@overflow(wrap)
+pub fn encode_mat1_from_rgba(
+    slot: u32,
+    edge: u32,
+    flags: u32,
+    color_rgba: [u8],
+    response_rgba: [u8],
+) -> Vec<u8> fails { ArtError } {
+    let n = mat1_source_pixels(slot, edge, flags, color_rgba.len(), response_rgba.len())?
+    let rgb = Vec.filled<u8>(3u64 * n, 0u8)
+    let resp = Vec.filled<u8>(3u64 * n, 0u8)
+    let extra = Vec.filled<u8>(2u64 * n, 0u8)
+    let rgb_m = rgb.items.slice_mut(0u64, 3u64 * n)
+    let resp_m = resp.items.slice_mut(0u64, 3u64 * n)
+    let extra_m = extra.items.slice_mut(0u64, 2u64 * n)
+    let o = 0u64
+    let r = 0u64
+    let e = 0u64
+    for _ in 0u64..n {
+        rgb_m[r] = color_rgba[o]; rgb_m[r + 1u64] = color_rgba[o + 1u64]; rgb_m[r + 2u64] = color_rgba[o + 2u64]
+        resp_m[r] = response_rgba[o]; resp_m[r + 1u64] = response_rgba[o + 1u64]; resp_m[r + 2u64] = response_rgba[o + 2u64]
+        extra_m[e] = color_rgba[o + 3u64]; extra_m[e + 1u64] = response_rgba[o + 3u64]
+        o += 4u64
+        r += 3u64
+        e += 2u64
+    }
+    let base_jpg = jpeg_encode_baseline_serial(rgb.view_of(), edge, edge, 3u8, VT_COLOR_QUALITY)?
+    let resp_jpg = jpeg_encode_baseline_serial(resp.view_of(), edge, edge, 3u8, VT_RESPONSE_QUALITY)?
+    let extra_def = pe_codec.asset_deflate(extra.view_of(), 5u8)
+    write_mat1_packet(slot, edge, flags, base_jpg.view_of(), resp_jpg.view_of(), extra_def.view_of())
+}
+
+/// Bit-exact `SimPool`-parallel variant of `encode_mat1_from_rgba` for non-layer callers (e.g. `fluid-studio`).
+@overflow(wrap)
+pub fn encode_mat1_from_rgba_parallel(
+    slot: u32,
+    edge: u32,
+    flags: u32,
+    color_rgba: [u8],
+    response_rgba: [u8],
+) -> Vec<u8> fails { ArtError } {
+    let n = mat1_source_pixels(slot, edge, flags, color_rgba.len(), response_rgba.len())?
+    let rgb = Vec.filled<u8>(3u64 * n, 0u8)
+    let resp = Vec.filled<u8>(3u64 * n, 0u8)
+    let extra = Vec.filled<u8>(2u64 * n, 0u8)
+    let rgb_m = rgb.items.slice_mut(0u64, 3u64 * n)
+    let resp_m = resp.items.slice_mut(0u64, 3u64 * n)
+    let extra_m = extra.items.slice_mut(0u64, 2u64 * n)
+    let o = 0u64
+    let r = 0u64
+    let e = 0u64
+    for _ in 0u64..n {
+        rgb_m[r] = color_rgba[o]; rgb_m[r + 1u64] = color_rgba[o + 1u64]; rgb_m[r + 2u64] = color_rgba[o + 2u64]
+        resp_m[r] = response_rgba[o]; resp_m[r + 1u64] = response_rgba[o + 1u64]; resp_m[r + 2u64] = response_rgba[o + 2u64]
+        extra_m[e] = color_rgba[o + 3u64]; extra_m[e + 1u64] = response_rgba[o + 3u64]
+        o += 4u64
+        r += 3u64
+        e += 2u64
+    }
+    let base_jpg = jpeg_encode_baseline(rgb.view_of(), edge, edge, 3u8, VT_COLOR_QUALITY)?
+    let resp_jpg = jpeg_encode_baseline(resp.view_of(), edge, edge, 3u8, VT_RESPONSE_QUALITY)?
+    let extra_def = pe_codec.asset_deflate(extra.view_of(), 5u8)
+    write_mat1_packet(slot, edge, flags, base_jpg.view_of(), resp_jpg.view_of(), extra_def.view_of())
+}
+
+/// Encodes one `MVP1` virtual page `(level, gx, gy)` from square RGBA8 level buffers.
+/// Supports both standard 3-plane pairs (`VT_PLANES`) and 4-plane relief pages (`VT_RELIEF_PLANES`
+/// with height stored in color alpha as a q=90 greyscale JPEG).
+pub fn vt_encode_one_page(
+    edge: u32,
+    level: u32,
+    gx: u32,
+    gy: u32,
+    flags: u32,
+    relief: bool,
+    color_rgba: [u8],
+    response_rgba: [u8],
+) -> Vec<u8> fails { ArtError } {
+    vt_check_edge(edge)?
+    let n = edge >> level
+    let side = vt_side(edge, level)
+    let planes_per: u32 = if relief { VT_RELIEF_PLANES } else { VT_PLANES }
+    let slot_pixels = (VT_SLOT * VT_SLOT).to_u64()
+    let tile_planes = Vec.with_capacity<Vec<u8>>((side * side * planes_per).to_u64())
+    for ly in 0u32..side {
+        let ty = gy * side + ly
+        for lx in 0u32..side {
+            let tx = gx * side + lx
+            let a = vt_window(color_rgba, n, tx, ty)
+            let b = vt_window(response_rgba, n, tx, ty)
+            let c3 = Vec.with_capacity<u8>(slot_pixels * 3u64)
+            let r3 = Vec.with_capacity<u8>(slot_pixels * 3u64)
+            let e2 = Vec.with_capacity<u8>(slot_pixels * 2u64)
+            let height = Vec.with_capacity<u8>(if relief { slot_pixels } else { 0u64 })
+            for i in 0u64..slot_pixels {
+                let o = i * 4u64
+                c3.push(a[o]); c3.push(a[o + 1u64]); c3.push(a[o + 2u64])
+                r3.push(b[o]); r3.push(b[o + 1u64]); r3.push(b[o + 2u64])
+                if relief {
+                    height.push(a[o + 3u64])
+                    e2.push(255u8)
+                    e2.push(b[o + 3u64])
+                } else {
+                    e2.push(a[o + 3u64])
+                    e2.push(b[o + 3u64])
+                }
+            }
+            tile_planes.push(jpeg_encode_baseline_serial(c3.view_of(), VT_SLOT, VT_SLOT, 3u8, VT_COLOR_QUALITY)?)
+            tile_planes.push(jpeg_encode_baseline_serial(r3.view_of(), VT_SLOT, VT_SLOT, 3u8, VT_RESPONSE_QUALITY)?)
+            tile_planes.push(pe_codec.asset_deflate(e2.view_of(), 5u8))
+            if relief {
+                tile_planes.push(jpeg_encode_baseline_serial(height.view_of(), VT_SLOT, VT_SLOT, 1u8, VT_RELIEF_QUALITY)?)
+            }
+        }
+    }
+    write_virtual_page(edge, level, gx, gy, flags, planes_per, tile_planes.view_of())
+}
+
+/// Encodes all `MVP1` virtual pages for one mip `level` of a virtual material (`surfaces.rs::cut_level`).
+/// Uses deterministic `SimPool` parallelism when `span * span >= 4` and multiple threads are configured,
+/// emitting byte-identical output regardless of thread count (`1T == 2T == 4T`).
+pub fn vt_encode_level_pages(
+    edge: u32,
+    level: u32,
+    flags: u32,
+    relief: bool,
+    color_rgba: [u8],
+    response_rgba: [u8],
+) -> Vec<u8> fails { ArtError } {
+    vt_check_edge(edge)?
+    let side = vt_side(edge, level)
+    let span = vt_tiles(edge, level) / side
+    let out = Vec.new<u8>()
+    for pi in 0u32..(span * span) {
+        let gx = pi % span
+        let gy = pi / span
+        let pg = vt_encode_one_page(edge, level, gx, gy, flags, relief, color_rgba, response_rgba)?
+        push_slice(mut out, pg.view_of())
+    }
+    out
+}
+
+/// Parallel `SimPool` variant of `vt_encode_level_pages` for non-layer callers.
+pub fn vt_encode_level_pages_parallel(
+    edge: u32,
+    level: u32,
+    flags: u32,
+    relief: bool,
+    color_rgba: [u8],
+    response_rgba: [u8],
+) -> Vec<u8> fails { ArtError } {
+    vt_check_edge(edge)?
+    let side = vt_side(edge, level)
+    let span = vt_tiles(edge, level) / side
+    let page_count = (span * span).to_u64()
+    if page_count >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let slots = Vec.with_capacity<Result<Vec<u8>, ArtError>>(page_count)
+        for _ in 0u64..page_count { slots.push(.Ok(Vec.new<u8>())) }
+        let sl = slots.slice_mut(0u64, page_count)
+        std.sync.SimPool.par_chunks_mut<Result<Vec<u8>, ArtError>>(mut sl, 1u64, |pi: u64, mut chunk: [Result<Vec<u8>, ArtError>]| {
+            let p32 = pi.to_u32()
+            let gx = p32 % span
+            let gy = p32 / span
+            let res: Result<Vec<u8>, ArtError> = try {
+                .Ok(vt_encode_one_page(edge, level, gx, gy, flags, relief, color_rgba, response_rgba)?)
+            } catch {
+                err => .Err(err)
+            }
+            chunk[0u64] = move res
+        })
+        let out = Vec.new<u8>()
+        for i in 0u64..page_count {
+            match slots[i] {
+                .Ok(b) => push_slice(mut out, b.view_of())
+                .Err(e) => fail .InvalidData("${e}")
+            }
+        }
+        return out
+    }
+    vt_encode_level_pages(edge, level, flags, relief, color_rgba, response_rgba)?
+}
+
+/// Encodes all virtual `MVP1` levels (`edge`, `edge/2`, ..., `1024`) above the 512 resident base.
+/// Exact port of `crates/engine/src/surfaces.rs::Maps::encode_virtual`:
+/// - For `MAT_FLAG_ALPHA` (non-relief), pads transparent edges and builds every virtual level from a
+///   single coverage-preserving mip chain (`tile_build_levels`) so silhouettes remain consistent.
+/// - For opaque and relief maps, resamples each level directly from the source.
+pub fn vt_encode_virtual_pages(
+    edge: u32,
+    flags: u32,
+    relief: bool,
+    src_w: u32,
+    src_h: u32,
+    color_rgba: [u8],
+    response_rgba: [u8],
+) -> Vec<u8> fails { ArtError } {
+    vt_check_edge(edge)?
+    if !valid_material_flags(flags) { fail .InvalidData("invalid material flags") }
+    if (flags & MAT_FLAG_ALPHA) != 0u32 && !relief {
+        let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, edge, edge)
+        let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, edge, edge)
+        pad_tile(mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len()), edge.to_u64())
+        let chain = TileMipChain.new(MaterialTile { slot: 0u32, edge, flags, color: move col, response: move resp })
+        let out = Vec.new<u8>()
+        while true {
+            let lv_edge = chain.side.to_u32()
+            if lv_edge <= VT_BASE { break }
+            let lvl_idx = ilog2_u32(edge / lv_edge)
+            let pages = vt_encode_level_pages(edge, lvl_idx, flags, false, chain.current_color(), chain.current_response())?
+            push_slice(mut out, pages.view_of())
+            if !chain.advance() { break }
+        }
+        return out
+    }
+    let out = Vec.new<u8>()
+    let lvls = vt_levels(edge)
+    for level in 0u32..lvls {
+        let n = edge >> level
+        let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, n, n)
+        let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, n, n)
+        let pages = vt_encode_level_pages(edge, level, flags, relief, col.view_of(), resp.view_of())?
+        push_slice(mut out, pages.view_of())
+    }
+    out
+}
+
+/// Configuration for encoding a complete portable material stream (`MAT1` base tiers + optional
+/// detail tier or virtual `MVP1` tile pages), matching `crates/engine/src/surfaces.rs::Maps::encode_with`.
+@derive(Copy, Eq, Show)
+pub struct SurfaceEncodeSpec {
+    pub slot: u32
+    pub flags: u32
+    pub texture_edge: u32
+    pub force_virtual: bool
+    pub relief: bool
+}
+
+/// Encodes a complete portable material stream (`MAT1` tiles at `[64, 256, 512]` plus optional
+/// finer detail `MAT1` or `MVP1` virtual pages), matching `crates/engine/src/surfaces.rs::Maps::encode_with`.
+pub fn vt_encode_surface_stream(
+    spec: SurfaceEncodeSpec,
+    src_w: u32,
+    src_h: u32,
+    color_rgba: [u8],
+    response_rgba: [u8],
+) -> Vec<u8> fails { ArtError } {
+    if spec.slot.to_u64() >= MAX_LAYERS { fail .LimitExceeded("material slot out of range") }
+    if !valid_material_flags(spec.flags) { fail .InvalidData("invalid material flags") }
+    let cap = match vt_check_texture_edge(spec.texture_edge) {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    let out = Vec.new<u8>()
+    // 1. Base MAT1 pyramid [64, 256, 512]
+    if (spec.flags & MAT_FLAG_ALPHA) != 0u32 {
+        let top = EDGES[2u64]
+        let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, top, top)
+        let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, top, top)
+        pad_tile(mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len()), top.to_u64())
+        let mips = tile_build_levels(MaterialTile { slot: spec.slot, edge: top, flags: spec.flags, color: move col, response: move resp })
+        // Emit ascending order: 64, 256, 512
+        for ei in 0u64..3u64 {
+            let want = EDGES[ei]
+            for mi in 0u64..mips.len() {
+                if mips[mi].edge == want {
+                    let pkt = encode_mat1_from_rgba(spec.slot, want, spec.flags, mips[mi].color.view_of(), mips[mi].response.view_of())?
+                    push_slice(mut out, pkt.view_of())
+                    break
+                }
+            }
+        }
+    } else {
+        for ei in 0u64..3u64 {
+            let n = EDGES[ei]
+            let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, n, n)
+            let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, n, n)
+            let pkt = encode_mat1_from_rgba(spec.slot, n, spec.flags, col.view_of(), resp.view_of())?
+            push_slice(mut out, pkt.view_of())
+        }
+    }
+    // 2. Finer tier: either MVP1 virtual pages or a single detail MAT1 packet (1024 / 2048)
+    let limit = min_u32(max_u32(src_w, src_h), cap)
+    if vt_route_edge(cap, limit, spec.force_virtual, spec.flags) is .Some(v_edge) {
+        let vpages = vt_encode_virtual_pages(v_edge, spec.flags, spec.relief, src_w, src_h, color_rgba, response_rgba)?
+        push_slice(mut out, vpages.view_of())
+    } else if vt_detail_edge(cap, limit, spec.force_virtual, spec.flags) is .Some(d_edge) {
+        let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, d_edge, d_edge)
+        let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, d_edge, d_edge)
+        if (spec.flags & MAT_FLAG_ALPHA) != 0u32 {
+            pad_tile(mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len()), d_edge.to_u64())
+        }
+        let pkt = encode_mat1_from_rgba(spec.slot, d_edge, spec.flags, col.view_of(), resp.view_of())?
+        push_slice(mut out, pkt.view_of())
+    }
+    out
+}
+
+/// Bit-exact `SimPool`-parallel variant of `vt_encode_surface_stream` for non-layer callers (e.g. `fluid-studio`).
+pub fn vt_encode_surface_stream_parallel(
+    spec: SurfaceEncodeSpec,
+    src_w: u32,
+    src_h: u32,
+    color_rgba: [u8],
+    response_rgba: [u8],
+) -> Vec<u8> fails { ArtError } {
+    if spec.slot.to_u64() >= MAX_LAYERS { fail .LimitExceeded("material slot out of range") }
+    if !valid_material_flags(spec.flags) { fail .InvalidData("invalid material flags") }
+    let cap = match vt_check_texture_edge(spec.texture_edge) {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    let out = Vec.new<u8>()
+    // 1. Base MAT1 pyramid [64, 256, 512]
+    if (spec.flags & MAT_FLAG_ALPHA) != 0u32 {
+        let top = EDGES[2u64]
+        let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, top, top)
+        let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, top, top)
+        pad_tile(mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len()), top.to_u64())
+        let mips = tile_build_levels(MaterialTile { slot: spec.slot, edge: top, flags: spec.flags, color: move col, response: move resp })
+        for ei in 0u64..3u64 {
+            let want = EDGES[ei]
+            for mi in 0u64..mips.len() {
+                if mips[mi].edge == want {
+                    let pkt = encode_mat1_from_rgba_parallel(spec.slot, want, spec.flags, mips[mi].color.view_of(), mips[mi].response.view_of())?
+                    push_slice(mut out, pkt.view_of())
+                    break
+                }
+            }
+        }
+    } else {
+        for ei in 0u64..3u64 {
+            let n = EDGES[ei]
+            let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, n, n)
+            let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, n, n)
+            let pkt = encode_mat1_from_rgba_parallel(spec.slot, n, spec.flags, col.view_of(), resp.view_of())?
+            push_slice(mut out, pkt.view_of())
+        }
+    }
+    // 2. Finer tier: either MVP1 virtual pages or a single detail MAT1 packet (1024 / 2048)
+    let limit = min_u32(max_u32(src_w, src_h), cap)
+    if vt_route_edge(cap, limit, spec.force_virtual, spec.flags) is .Some(v_edge) {
+        let vpages = vt_encode_virtual_pages(v_edge, spec.flags, spec.relief, src_w, src_h, color_rgba, response_rgba)?
+        push_slice(mut out, vpages.view_of())
+    } else if vt_detail_edge(cap, limit, spec.force_virtual, spec.flags) is .Some(d_edge) {
+        let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, d_edge, d_edge)
+        let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, d_edge, d_edge)
+        if (spec.flags & MAT_FLAG_ALPHA) != 0u32 {
+            pad_tile(mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len()), d_edge.to_u64())
+        }
+        let pkt = encode_mat1_from_rgba_parallel(spec.slot, d_edge, spec.flags, col.view_of(), resp.view_of())?
+        push_slice(mut out, pkt.view_of())
+    }
+    out
+}

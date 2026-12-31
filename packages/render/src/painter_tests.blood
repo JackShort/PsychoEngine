@@ -1,0 +1,627 @@
+/// Tests of `painter.blood`.
+namespace pe_render
+
+priv fn er238_test_conditions(rain: f32) -> Conditions {
+    Conditions {
+        exposure: 1.0f32
+        display: [pe_math.Vec4.zero(); 5]
+        weather: pe_math.vec4(0.0f32, 0.0f32, rain, -10.0f32)
+        fog: 0.0f32
+        land: pe_math.Vec4.zero()
+        trail: pe_math.Vec4.zero()
+        lake: pe_math.Vec4.zero()
+    }
+}
+
+test "er238: Painter.over precompiles skin, refractive blur, both temporal variants, LayerPrograms, and clouds" {
+    let env = world.Environment.default()
+    env.clouds = 0.0f32
+    env.rain = 0.5f32
+    env.atmosphere = .Some(world.Atmosphere { clouds: .Some(world.Clouds.default()) })
+    let air = PictureAir.of(env)
+    assert air.prewarm_clouds && air.prewarm_storm
+    let p = Picture {
+        lens: Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: er238_test_conditions(0.5f32)
+        scenery: art.Geometry.new(), models: Models.none(), absent: FWD_ABSENT_ALL, air: move air
+    }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions { skin: true })?
+    // 1. SkinLight precompiled whenever signals.scatter is enabled.
+    assert t.signals.scatter && t.extras.skin.pass is .Some(_)
+    // 2. Refractive blur pipelines [scene_first, scene_level] & sampler precompiled.
+    assert t.extras.clear.blur is .Some(_) && t.extras.clear.filter is .Some(_)
+    // 3. LayerPrograms precompiled upfront.
+    assert t.layers.len() == 1u64
+    // 4. CloudPrograms precompiled from authored atmosphere.clouds even when initial coverage is 0.
+    assert t.air.cloud_programs is .Some(_)
+    // 5. Both temporal scale variants precompiled and swapping scale on resize compiles zero pipelines.
+    assert t.temporal_variants[0u64].id != t.temporal_variants[1u64].id
+    assert t.together.0.id == t.temporal_variants[0u64].id
+    k.sent(1u64)
+    k.finished(1u64)
+    let before = count_pipeline_ops(k.dev)
+    t.resize_targets(mut k, [32u32, 16u32], [64u32, 32u32])?
+    assert t.together.0.id == t.temporal_variants[1u64].id
+    assert count_pipeline_ops(k.dev) == before
+    k.sent(2u64)
+    k.finished(2u64)
+    t.resize_targets(mut k, [64u32, 32u32], [64u32, 32u32])?
+    assert t.together.0.id == t.temporal_variants[0u64].id
+    assert count_pipeline_ops(k.dev) == before
+
+    // 6. When signals.scatter is false and clouds are disabled, neither SkinLight nor CloudPrograms compile.
+    let quiet = world.Environment.default()
+    quiet.clouds = 0.0f32
+    quiet.rain = 0.0f32
+    quiet.atmosphere = .Some(world.Atmosphere { clouds: .Some(world.Clouds { enabled: .Some(false) }) })
+    let pq = Picture {
+        lens: p.lens, sky: SkyLight { table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), ..p.sky }
+        now: er238_test_conditions(0.0f32), scenery: art.Geometry.new(), models: Models.none(), absent: FWD_ABSENT_ALL, air: PictureAir.of(quiet)
+    }
+    let k2 = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t2 = Painter.new(mut k2, pq, PainterOptions { skin: false })?
+    assert !t2.signals.scatter && t2.extras.skin.pass is .None
+    assert t2.air.cloud_programs is .None
+    assert t2.layers.len() == 1u64 && t2.extras.clear.blur is .Some(_)
+}
+
+test "er238: ThinSurfaces builds eagerly on wear_scene_materials for deferred masters and attach_lamps widens absent upfront" {
+    let box = Placed { mesh: 0u32, place: pe_math.Mat4.identity(), tag: 1u32, look: Look {} }
+    let mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let p = Picture {
+        lens: Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: er238_test_conditions(0.0f32), scenery: art.Geometry.new(), models: Models { meshes: [move mesh], placed: [box] }, absent: FWD_ABSENT_ALL
+    }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.let_models_move(mut k, p.models)?
+    let lib = world.MaterialLibrary {}
+    let m = world.MasterMaterial { surface: .Some("return oe_surface(p);") }
+    let _ = lib.masters.insert("stone", move m)
+    t.take_materials(mut k, lib, "", MaterialSetup {})?
+    assert !t.scene[0u64].wear.is_empty() && !t.scene[0u64].wear[0u64].thin.is_empty()
+    // Attaching streamed lamps precompiles FarFieldPipelines, StandBaker, StandPipelines + widens absent bits before frame 0.
+    t.attach_lamps(mut k, SceneLamps.new([], ProfileSet.none(), true), [], .Standard, true)?
+    assert (t.surfaces.absent & (FWD_ABSENT_LAMPS | FWD_ABSENT_LAMP_SHAPES | FWD_ABSENT_LOCAL_DEPTH)) == 0u32
+    assert t.extras.far_field.gpu is .Some(_)
+    assert t.extras.far_field.pipes is .Some(fp) && fp.lit
+    assert !t.extras.far_field.stands.is_empty() && t.extras.far_field.stands[0u64].baker is .Some(_)
+    assert t.extras.far_field.stands[0u64].programs is .Some(_)
+    // Turning far-field reach on and transitioning from 0 -> 4 visible lamps compiles zero mid-flight pipelines.
+    t.extras.far_field.reach = 500.0f32
+    let before = count_pipeline_ops(k.dev)
+    let f0 = FrameBlock.new()
+    t.prepare_far_field_frame(mut k, f0)?
+    assert count_pipeline_ops(k.dev) == before
+    let f1 = FrameBlock.new()
+    f1.words(OFF_FRAME_COUNTS, [0u32, 0u32, 4u32, 1u32])
+    t.prepare_far_field_frame(mut k, f1)?
+    assert count_pipeline_ops(k.dev) == before
+}
+
+test "Painter.reset_capture resets frame, temporal, and bounced-light settle state" {
+    let box = Placed { mesh: 0u32, place: pe_math.Mat4.identity(), tag: 1u32, look: Look {} }
+    let mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let p = Picture {
+        lens: Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: er238_test_conditions(0.0f32), scenery: art.Geometry.new(), models: Models { meshes: [move mesh], placed: [box] }, absent: FWD_ABSENT_ALL
+    }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.settled = 7u32
+    t.lit = 12u32
+    t.count = 19u32
+    t.last_shown_turn = 5u64
+    t.reset_capture()
+    assert t.settled == 0u32
+    assert t.lit == 0u32
+    assert t.count == 0u32
+    assert t.last_shown_turn == 0u64
+    assert t.light.bounced.lamps.is_empty()
+}
+
+priv fn count_swapchain_view0_passes(d: pe_gpu_abi.GpuDevice) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    let cmds = d.stream.cmds.view_of()
+    while at < cmds.len() {
+        let head = cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == pe_gpu_abi.OP_WIDE_RENDER_PASS && at + 4u64 < cmds.len() {
+            let color_count = cmds[at + 3u64].to_u64()
+            for ci in 0u64..color_count {
+                let idx = at + 4u64 + ci * 8u64
+                if idx < cmds.len() && cmds[idx] == 0u32 { n += 1u32 }
+            }
+        } else if op == pe_gpu_abi.OP_BEGIN_RENDER_PASS && at + 1u64 < cmds.len() {
+            if cmds[at + 1u64] == 0u32 { n += 1u32 }
+        }
+        at += words
+    }
+    n
+}
+
+priv fn count_pass_labels_starting_with(d: pe_gpu_abi.GpuDevice, prefix: str) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    let cmds = d.stream.cmds.view_of()
+    let pay = d.stream.payload.view_of()
+    while at < cmds.len() {
+        let head = cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == pe_gpu_abi.OP_WIDE_RENDER_PASS && at + 2u64 < cmds.len() {
+            let off = cmds[at + 1u64].to_u64()
+            let sz = cmds[at + 2u64].to_u64()
+            if off + sz <= pay.len() {
+                let label = std.text.from_utf8_lossy(pay[off..off + sz])
+                if label.starts_with(prefix) { n += 1u32 }
+            }
+        }
+        at += words
+    }
+    n
+}
+
+priv fn w12c1_test_picture(w: u32, h: u32, with_mapped_lamp: bool) -> Picture fails { art.ArtError } {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [2.0f32, 2.0f32, 2.0f32]))?
+    let models = Models.none()
+    models.meshes.push(move box_mesh)
+    models.placed.push(Placed {
+        mesh: 0u32, tag: 42u32
+        look: Look { color: pe_math.vec3(0.7f32, 0.5f32, 0.4f32), roughness: 0.35f32 }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 1.0f32, -3.0f32))
+    })
+    let lamps: Vec<Lamp> = if with_mapped_lamp {
+        [
+            Lamp {
+                id: "w12c1_lamp_0"
+                light: art.RadianceLight {
+                    pos_radius: [0.0f32, 4.0f32, -2.0f32, 18.0f32]
+                    color_watts: [1.0f32, 0.9f32, 0.75f32, 350.0f32]
+                    direction: [0.0f32, -1.0f32, 0.0f32, 0.0f32]
+                    cone: [-1.0f32, -1.0f32, 0.2f32, 0.0f32]
+                }
+                shadow: .Map
+            },
+        ]
+    } else {
+        []
+    }
+    let g = world.Grade.default()
+    g.bloom = 0.25f32
+    let cond = Conditions {
+        exposure: 1.0f32, graded: true, display: g.compile().params
+        weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32), fog: 0.0f32
+        land: pe_math.Vec4.zero(), trail: pe_math.Vec4.zero(), lake: pe_math.Vec4.zero()
+    }
+    Picture {
+        lens: Lens {
+            eye: pe_math.vec3(0.0f32, 2.5f32, 6.0f32)
+            target: pe_math.vec3(0.0f32, 1.0f32, -3.0f32)
+            near: 0.1f32, far: 200.0f32, width: w, height: h
+        }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.3f32, 0.85f32, 0.4f32, 3.0f32)
+            direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.vec3(0.25f32, 0.3f32, 0.35f32)
+            diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: move cond
+        scenery: art.Geometry.new(), models: move models, lamps: move lamps, absent: FWD_ABSENT_ALL
+    }
+}
+
+test "W12C-1: environment.renderToggles plumbs all 16 W10+W13 fields through from_environment, PainterOptions.with_environment, and apply_environment" {
+    let def_env = world.Environment.default()
+    assert RenderToggles.from_environment(def_env) == RenderToggles.default()
+    assert !RenderToggles.default().has_any_w13_stage()
+    assert RenderToggles.all_w13_enabled().has_any_w13_stage()
+
+    let env = world.Environment.default()
+    env.render_toggles = .Some(world.RenderToggles {
+        vsm: .Some(true)
+        mega_lights: .Some(true)
+        hwrt_tlas: .Some(true)
+        vis_binned: .Some(true)
+        hair_groom: .Some(true)
+        rt_translucency: .Some(true)
+        restir_gi_pt: .Some(true)
+        hdr10_display: .Some(true)
+        cross_vendor_upscale: .Some(true)
+        rvt: .Some(true)
+        weather_surface: .Some(true)
+        sss_profiles: .Some(true)
+        fft_bloom: .Some(true)
+        eye_photoreal: .Some(true)
+        neural_radiance_cache: .Some(true)
+        nanite_tessellation: .Some(true)
+    })
+    let from_e = RenderToggles.from_environment(env)
+    assert from_e.vsm && from_e.mega_lights && from_e.hwrt_tlas && from_e.vis_binned
+    assert from_e.hair_groom && from_e.rt_translucency && from_e.restir_gi_pt
+    assert from_e.hdr10_display && from_e.cross_vendor_upscale
+    assert from_e.rvt && from_e.weather_surface && from_e.sss_profiles && from_e.fft_bloom
+    assert from_e.eye_photoreal && from_e.neural_radiance_cache && from_e.nanite_tessellation
+    let tj = from_e.to_json()
+    assert tj.contains("\"rvt\":true") && tj.contains("\"weatherSurface\":true")
+    assert tj.contains("\"sssProfiles\":true") && tj.contains("\"fftBloom\":true")
+    assert tj.contains("\"eyePhotoreal\":true") && tj.contains("\"neuralRadianceCache\":true")
+    assert tj.contains("\"naniteTessellation\":true")
+
+    let opts = PainterOptions.with_environment(PainterOptions {}, env)
+    assert opts.shadow_mode == .Vsm && opts.mega_lights
+    assert opts.toggles.vsm && opts.toggles.mega_lights && opts.toggles.hwrt_tlas && opts.toggles.vis_binned
+    assert opts.toggles.hair_groom && opts.toggles.rt_translucency && opts.toggles.restir_gi_pt
+    assert opts.toggles.hdr10_display && opts.toggles.cross_vendor_upscale
+    assert opts.toggles.rvt && opts.toggles.weather_surface && opts.toggles.sss_profiles && opts.toggles.fft_bloom
+    assert opts.toggles.eye_photoreal && opts.toggles.neural_radiance_cache && opts.toggles.nanite_tessellation
+
+    // Live `Painter.apply_environment` plumbs all 7 W13 toggles too (0 allocs before draw, 0 leaks on teardown).
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p = w12c1_test_picture(64u32, 32u32, false)?
+    let t = Painter.new(mut k, p, PainterOptions { smooth: .Off })?
+    assert !t.has_w13_resources()
+    t.apply_environment(mut k, env)
+    let live_t = t.render_toggles()
+    assert live_t.rvt && live_t.weather_surface && live_t.sss_profiles && live_t.fft_bloom
+    assert live_t.eye_photoreal && live_t.neural_radiance_cache && live_t.nanite_tessellation
+    t.leave(mut k)
+    let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+
+    // Explicit `false` overrides legacy shadow_mode / mega_lights cleanly too.
+    let env_off = world.Environment.default()
+    env_off.shadow_mode = .Vsm
+    env_off.mega_lights = true
+    env_off.render_toggles = .Some(world.RenderToggles { vsm: .Some(false), mega_lights: .Some(false) })
+    let opts_off = PainterOptions.with_environment(PainterOptions {}, env_off)
+    assert opts_off.shadow_mode == .Csm && !opts_off.mega_lights
+    assert !opts_off.toggles.vsm && !opts_off.toggles.mega_lights
+}
+
+test "W12C-1: resize_targets and HDR readback retain and drain internal fences with zero leaked flights or VRAM" {
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p = w12c1_test_picture(64u32, 32u32, false)?
+    let t = Painter.new(mut k, p, PainterOptions { smooth: .Off })?
+
+    let f0 = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+    assert k.dev.complete_fence(f0)
+    assert k.dev.leases.in_flight() == 0u64
+
+    // 10 consecutive resizes + HDR readbacks draining ONLY frame_fence via complete_fence (W12B-SOAK Bug #3!)
+    for step in 0u32..10u32 {
+        let w = if (step & 1u32) == 0u32 { 80u32 } else { 64u32 }
+        let h = if (step & 1u32) == 0u32 { 40u32 } else { 32u32 }
+        p.lens.width = w
+        p.lens.height = h
+        t.resize_targets(mut k, [w, h], [w, h])?
+        assert t.last_internal_fence() is .Some(_)
+        let fr = t.next_with_stages(mut k, p, Onset { cut: true, jitter: false }, { _s, _c, mut _e, mut _d => })
+        let .Ok(frame_fence) = fr else { assert false; return }
+        assert k.dev.complete_fence(frame_fence)
+        assert k.dev.leases.in_flight() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+
+        let rb = t.encode_hdr_region_readback(mut k, true, 0u32, 0u32, 8u32, 8u32)
+        assert rb is .Ok(_)
+        assert t.last_internal_fence() is .Some(_)
+        t.release_hdr_region_readback(mut k)
+    }
+
+    t.leave(mut k)
+    let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_done)
+    assert k.dev.leases.in_flight() == 0u64
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+@derive(Copy)
+priv struct W12MockDirectLightExt {
+    active: bool
+    replaces_lamps: bool
+    direct_view_id: u32 = 0u32
+    calls: u32 = 0u32
+}
+
+impl pe_plugin.LightingExtension for W12MockDirectLightExt {
+    fn is_active(p: W12MockDirectLightExt) -> bool { p.active }
+    fn replaces_direct_lamps(p: W12MockDirectLightExt) -> bool { p.active && p.replaces_lamps }
+    fn encode_lighting(
+        mut p: W12MockDirectLightExt,
+        _view: pe_plugin.SceneRenderView,
+        _input: pe_plugin.LightingPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> pe_plugin.LightingOutcome fails { pe_gpu_abi.AbiError } {
+        p.calls += 1u32
+        if p.direct_view_id != 0u32 {
+            .HandledCompose {
+                textures: pe_plugin.ComposeLightingTextures {
+                    direct_view: p.direct_view_id
+                    replaces_direct_lamps: p.replaces_lamps
+                }
+            }
+        } else {
+            .Handled { direct_view: 0u32, indirect_view: 0u32, spec_view: 0u32 }
+        }
+    }
+    fn retire(mut p: W12MockDirectLightExt, mut _dev: pe_gpu_abi.GpuDevice) { p.active = false }
+}
+
+test "W12C-1: Active LightingExtension replacing direct lamps skips local lamp shadow-atlas draws cleanly" {
+    // 1. Default core lighting (NoLightingExtension): mapped local lamp casts into local shadow atlas.
+    let k0 = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p0 = w12c1_test_picture(64u32, 32u32, true)?
+    let t0 = Painter.new(mut k0, p0, PainterOptions { smooth: .Off })?
+    k0.dev.begin_frame()
+    let f0 = t0.draw(mut k0, p0, Onset { cut: true, jitter: false })?
+    let local_draws_off = count_pass_labels_starting_with(k0.dev, "local shadow")
+    assert k0.dev.complete_fence(f0)
+    t0.leave(mut k0)
+    let f0d = k0.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k0.dev.complete_fence(f0d) && k0.dev.leases.live_count() == 0u64
+
+    // 2. Active LightingExtension with `replaces_direct_lamps == true`: local lamp shadow-atlas draws are skipped!
+    let k1 = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p1 = w12c1_test_picture(64u32, 32u32, true)?
+    let tog = RenderToggles { mega_lights: true }
+    let t1 = Painter.new(mut k1, p1, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+    let ext = pe_plugin.render_extensions_lighting(W12MockDirectLightExt { active: true, replaces_lamps: true, direct_view_id: t1.blank.flat.id })
+    for fi in 0u32..4u32 {
+        k1.dev.begin_frame()
+        let f = t1.draw_with_extensions(mut k1, p1, Onset { cut: fi == 0u32, jitter: false }, mut ext)?
+        assert count_pass_labels_starting_with(k1.dev, "local shadow") == 0u32
+        assert k1.dev.complete_fence(f)
+    }
+    assert local_draws_off > 0u32
+    assert ext.lighting.calls == 4u32
+    t1.leave(mut k1)
+    let f1d = k1.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k1.dev.complete_fence(f1d) && k1.dev.leases.live_count() == 0u64
+}
+
+test "W12C-1: HDR10 single-present on swapchain view 0 + Bloom/DoF/lensOptics + live PsoPrewarmCache & RdgAliasedPool" {
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p = w12c1_test_picture(64u32, 32u32, false)?
+    p.now.lens_optics = LensOpticsParams {
+        chromatic_aberration: 0.015f32, lens_distortion: -0.12f32, bloom_streak: 0.4f32, lut_strength: 0.85f32,
+    }
+    p.now.color_lut = .Some(world.ColorLutConfig { contrast: 1.15f32, warmth: 0.2f32, teal_shadows: 0.2f32, saturation: 1.1f32 })
+    let tog = RenderToggles { hdr10_display: true }
+    let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, toggles: tog })?
+
+    // Untouched PSO cache & RDG pool allocate 0 resources!
+    assert !t.has_pso_cache() && !t.has_rdg_pool()
+    assert t.rdg_aliasing_stats() is .None
+
+    // Pre-warm live Painter PSO cache + round-trip manifest + enable live RDG aliased pool!
+    let pso_st = t.prewarm_psos(mut k)?
+    assert t.has_pso_cache() && pso_st.prewarm_compiled >= 4u64
+    let manifest_json = t.save_pso_manifest()
+    assert manifest_json.contains(PSO_MANIFEST_SCHEMA)
+    assert t.load_pso_manifest(manifest_json)? >= 4u64
+
+    let vram_before_rdg = k.total()
+    assert t.enable_rdg_aliasing(mut k, true)?
+    assert t.has_rdg_pool()
+    let vram_after_rdg = k.total()
+    let .Some(rdg_m) = t.rdg_aliasing_stats() else { assert false; return }
+    assert rdg_m.hazard_count == 0u32 && rdg_m.aliased_tex_bytes < rdg_m.unaliased_tex_bytes && rdg_m.savings_pct >= 40.0f64
+    assert vram_after_rdg < vram_before_rdg
+    assert vram_before_rdg - vram_after_rdg == rdg_m.saved_bytes()
+    assert t.rdg_live_aliased_count() == 4u32
+    let rdg_1440p = build_w12_spine_rdg(2560u32, 1440u32, tog).0.compile()
+    assert rdg_1440p.metrics.hazard_count == 0u32 && rdg_1440p.metrics.savings_pct >= 50.0f64
+    if t.rdg_handles_opt() is .Some(h) {
+        assert t.rdg_transient_view(h.hdr_scene_color) is .Some(cv) && cv.id == t.canvas.composed.id
+        assert t.rdg_transient_view(h.post_tonemapped) is .Some(sv) && sv.id == t.canvas.composed.id
+        assert t.rdg_transient_view(h.gbuf_albedo_rough) is .Some(_)
+    } else {
+        assert false
+    }
+
+    // Configure swapchain present (RGB10A2Unorm) and verify ONLY 1 pass writes swapchain view 0!
+    assert t.use_swapchain_present(mut k, pe_gpu_abi.FMT_RGB10A2UNORM, 0.0f32) is .Ok(())
+    k.dev.begin_frame()
+    let f1 = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+    assert count_swapchain_view0_passes(k.dev) == 1u32
+    assert count_pass_labels_starting_with(k.dev, "hdr10_display_present") == 1u32
+    assert count_pass_labels_starting_with(k.dev, "present") == 0u32
+
+    // Verify Bloom + lensOptics + LUT populated into Finish.hdr10_post_inputs()!
+    let post = t.finish.hdr10_post_inputs()
+    let op = std.simd.f32x4.to_array(post.params.optics)
+    let bv = std.simd.f32x4.to_array(post.params.bloom_vig)
+    assert op[0u64] > 0.01f32 && op[1u64] < -0.05f32 && op[2u64] > 0.3f32 && op[3u64] > 0.8f32
+    assert bv[0u64] > 0.2f32
+    assert t.finish.lut_view_opt() is .Some(_)
+
+    // Calling external encode_hdr10_to_swapchain(ui = .None, view = 0) on the same frame must NOT double-present!
+    let ext_stage = Hdr10DisplayStage.create(mut k, Hdr10DisplayConfig.hdr10_1000_nit(), pe_gpu_abi.FMT_RGB10A2UNORM)?
+    let ext_enc = pe_gpu_abi.CommandEncoder.new()
+    t.encode_hdr10_to_swapchain(mut k, mut ext_enc, mut ext_stage, .None, 0u32)?
+    assert ext_enc.stream.draw_calls == 0u32
+    assert k.dev.complete_fence(f1)
+
+    // Now test hdr10_direct = true with toggles.hdr10_display = false: Painter skips view 0, external encodes ONCE!
+    let tog_off = RenderToggles.default()
+    t.set_render_toggles(mut k, tog_off)?
+    t.set_hdr10_direct_swapchain(true)
+    k.dev.begin_frame()
+    let f2 = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+    assert count_swapchain_view0_passes(k.dev) == 0u32
+    let ext_enc2 = pe_gpu_abi.CommandEncoder.new()
+    t.encode_hdr10_to_swapchain(mut k, mut ext_enc2, mut ext_stage, .None, 0u32)?
+    assert ext_enc2.stream.draw_calls == 1u32
+    let f2_ext = k.submit(ext_enc2)?
+    assert k.dev.complete_fence(f2) && k.dev.complete_fence(f2_ext)
+
+    // Exercise live PsoPrewarmCache cache-hit inside Painter.encode_hdr_region_readback!
+    assert t.encode_hdr_region_readback(mut k, true, 0u32, 0u32, 4u32, 4u32) is .Ok(_)
+    assert t.pso_cache_stats().cache_hits >= 1u64
+    t.release_hdr_region_readback(mut k)
+
+    // Full teardown -> 0 leaks across Painter, PsoPrewarmCache, RdgAliasedPool, and Hdr10DisplayStage!
+    ext_stage.give_back(mut k)
+    t.give_back(mut k)
+    let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_done)
+    assert k.dev.leases.in_flight() == 0u64
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+test "W12D-5: LightingExtension replacing direct lamps skips mapped lamp shadows on dry opaque scenes and preserves them for water, transparent/glass, and storm" {
+    let tog = RenderToggles { mega_lights: true }
+
+    // 1. Pure-opaque dry scene (`weather.w = -10.0`, `lake.w = 0.0`, no transparents): skipped!
+    {
+        let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+        let p = w12c1_test_picture(64u32, 32u32, true)?
+        let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        let ext = pe_plugin.render_extensions_lighting(W12MockDirectLightExt { active: true, replaces_lamps: true, direct_view_id: t.blank.flat.id })
+        assert should_skip_mapped_lamp_shadows(t, p)
+        k.dev.begin_frame()
+        let f = t.draw_with_extensions(mut k, p, Onset { cut: true, jitter: false }, mut ext)?
+        assert count_pass_labels_starting_with(k.dev, "local shadow") == 0u32
+        assert k.dev.complete_fence(f)
+        t.leave(mut k)
+        let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+    }
+
+    // 2. Water active (`weather.w = 0.5 > -5.0`): preserved!
+    {
+        let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+        let p = w12c1_test_picture(64u32, 32u32, true)?
+        p.now.weather = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 0.5f32)
+        p.now.lake = pe_math.vec4(0.1f32, 0.25f32, 0.3f32, 1.0f32)
+        let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        let ext = pe_plugin.render_extensions_lighting(W12MockDirectLightExt { active: true, replaces_lamps: true, direct_view_id: t.blank.flat.id })
+        assert !should_skip_mapped_lamp_shadows(t, p)
+        k.dev.begin_frame()
+        let f = t.draw_with_extensions(mut k, p, Onset { cut: true, jitter: false }, mut ext)?
+        assert count_pass_labels_starting_with(k.dev, "local shadow") > 0u32
+        assert k.dev.complete_fence(f)
+        t.leave(mut k)
+        let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+    }
+
+    // 3. Glass / transparent surface present (`Look.clear() == true`): preserved!
+    {
+        let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+        let p = w12c1_test_picture(64u32, 32u32, true)?
+        p.models.placed.push(Placed {
+            mesh: 0u32, tag: 99u32
+            look: Look {
+                color: pe_math.vec3(0.85f32, 0.95f32, 1.0f32)
+                opacity: 0.45f32
+                roughness: 0.05f32
+                blend: true
+                transmission: 0.85f32
+                shading: world.Shading { family: .Glass, weight: 1.0f32, roughness: 0.05f32, ior: 1.52f32 }.packed() << 8u32
+                glass: true
+            }
+            place: pe_math.Mat4.from_translation(pe_math.vec3(1.0f32, 1.0f32, -1.5f32))
+        })
+        let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        let ext = pe_plugin.render_extensions_lighting(W12MockDirectLightExt { active: true, replaces_lamps: true, direct_view_id: t.blank.flat.id })
+        assert !should_skip_mapped_lamp_shadows(t, p)
+        k.dev.begin_frame()
+        let f = t.draw_with_extensions(mut k, p, Onset { cut: true, jitter: false }, mut ext)?
+        assert count_pass_labels_starting_with(k.dev, "local shadow") > 0u32
+        assert k.dev.complete_fence(f)
+        t.leave(mut k)
+        let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+    }
+
+    // 4. External volumetric/translucent plugin active (`plugin_needs_mapped_lamp_shadows == true`): preserved!
+    {
+        let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+        let p = w12c1_test_picture(64u32, 32u32, true)?
+        let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        t.set_plugin_needs_mapped_lamp_shadows(true)
+        assert !should_skip_mapped_lamp_shadows(t, p)
+        t.leave(mut k)
+        let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+    }
+}
+
+test "W12D-5: Live PsoPrewarmCache hits on Painter.draw_deformed and RdgAliasedPool lowers live Keeper VRAM + roundtrips disable" {
+    let k = Keeper.new(128u32, 64u32, 1u64 << 30u64)
+    let p = w12c1_test_picture(128u32, 64u32, true)?
+    let tog = RenderToggles { mega_lights: true, fog: true }
+    let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+    let ext = pe_plugin.render_extensions_lighting(W12MockDirectLightExt { active: true, replaces_lamps: true, direct_view_id: t.blank.flat.id })
+
+    // 1. Prewarm PSOs upfront, then verify normal `t.draw_with_extensions` records genuine live hits (`compose_lit_w12`, `spatial_resolve`, `present`)
+    //    AND compiles ZERO new pipelines for `compose_lit_w12` mid-frame!
+    let st0 = t.prewarm_psos(mut k)?
+    assert st0.prewarm_compiled >= 4u64 && st0.cache_hits == 0u64
+    let f1 = t.draw_with_extensions(mut k, p, Onset { cut: true, jitter: false }, mut ext)?
+    let st1 = t.pso_cache_stats()
+    assert st1.cache_hits >= 3u64 && st1.cache_misses == 0u64
+    assert t.w12_compose_pipe_from_cache
+    assert k.dev.complete_fence(f1)
+
+    // 2. Enable live RDG aliasing -> Keeper VRAM strictly drops by exact aliased savings (`10 * W * H`),
+    //    live `Canvas.composed` & `scatter` share one physical view, `Glossy.hits` & `NearLight.first` share one physical view!
+    let vram_unaliased = k.total()
+    assert t.enable_rdg_aliasing(mut k, true)?
+    let vram_aliased = k.total()
+    let .Some(rdg_m) = t.rdg_aliasing_stats() else { assert false; return }
+    assert rdg_m.hazard_count == 0u32 && rdg_m.savings_pct >= 45.0f64
+    assert vram_aliased < vram_unaliased
+    assert vram_unaliased - vram_aliased == rdg_m.saved_bytes()
+    assert t.rdg_live_aliased_count() == 4u32
+
+    // Draw with live RDG aliasing enabled + resize + disable + redraw + zero-leak teardown!
+    let f2 = t.draw_with_extensions(mut k, p, Onset { cut: false, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f2)
+    assert t.pso_cache_stats().cache_hits > st1.cache_hits
+
+    p.lens.width = 96u32
+    p.lens.height = 48u32
+    t.resize_targets(mut k, [96u32, 48u32], [96u32, 48u32])?
+    assert t.has_rdg_pool() && t.rdg_live_aliased_count() == 4u32
+    let f3 = t.draw_with_extensions(mut k, p, Onset { cut: true, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f3)
+
+    // Disabling RDG aliasing cleanly restores dedicated targets and frees pool without dangling handles!
+    assert !t.enable_rdg_aliasing(mut k, false)?
+    assert !t.has_rdg_pool() && t.rdg_live_aliased_count() == 0u32
+    let f4 = t.draw_with_extensions(mut k, p, Onset { cut: false, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f4)
+
+    t.give_back(mut k)
+    let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fd)
+    assert k.dev.leases.in_flight() == 0u64
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}

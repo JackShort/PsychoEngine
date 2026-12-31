@@ -1,0 +1,569 @@
+/// Material weights, simplification and collision of a volume mesh.
+namespace pe_terrain
+
+// ---------------------------------------------------------------------------
+// 3D Material Weight Evaluation (Caves, Ceilings, Overhangs, Elevation, Slope)
+// ---------------------------------------------------------------------------
+
+priv fn spec_has_ceiling_weight_rule(spec: TerrainSpec) -> bool {
+    for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Weights { m } {
+            for ri in 0u64..m.rules.len() {
+                if m.rules[ri].ceiling { return true }
+            }
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn evaluate_vertex_weights_3d(
+    spec: TerrainSpec,
+    field: TerrainField,
+    p: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    iso: IsoSample,
+    is_3d_vertex: bool,
+    mut out: [f32],
+) {
+    let mat_count = art.min_u64(spec.materials.len(), out.len())
+    if mat_count == 0u64 { return }
+
+    let has_volumetric_signal = is_3d_vertex
+        || iso.cave_interior > 1.0e-4f32
+        || iso.overhang_mask > 1.0e-4f32
+        || normal.y < -0.1f32
+        || (iso.material_override is .Some(_))
+
+    if !has_volumetric_signal && !spec_has_ceiling_weight_rule(spec) {
+        field.sample_weights(p.x, p.z, mut out)
+        return
+    }
+
+    let slope_deg = std.f32.acos(pe_math.f32_clamp(normal.y, -1.0f32, 1.0f32)) * (180.0f32 / pe_math.PI_F32)
+    let has_weights_modifier = for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Weights { .. } { break true }
+    } else { false }
+
+    for m in 0u64..mat_count { out[m] = 0.0f32 }
+    if !has_weights_modifier {
+        let applied_rock: bool = false
+        if spec.material_index("rock") is .Some(rock_idx) {
+            if rock_idx != 0u64 && rock_idx < mat_count {
+                let rock_w = smoothstep_signed_f32(34.0f32, 42.0f32, slope_deg)
+                out[0u64] = 1.0f32 - rock_w
+                out[rock_idx] = rock_w
+                applied_rock = true
+            }
+        }
+        if !applied_rock { out[0u64] = 1.0f32 }
+    } else {
+        out[0u64] = 1.0f32
+    }
+
+    let masks = field.sample_masks(p.x, p.z)
+    let curv = field.sample_curvature(p.x, p.z)
+    let elev_span = pe_math.f32_clamp(field.bounds.height() * 0.06f32, 1.0f32, 12.0f32)
+
+    for mi in 0u64..spec.modifiers.len() {
+        match spec.modifiers[mi] {
+            .Weights { m } => {
+                for ri in 0u64..m.rules.len() {
+                    let rule = m.rules[ri]
+                    let .Some(mat_idx) = spec.material_index(rule.material) else { continue }
+                    if mat_idx >= mat_count { continue }
+                    let region_idx: Option<u64> = match rule.region_id {
+                        .Some(rid) => spec.region_index(rid)
+                        .None => .None
+                    }
+                    let soft = pe_math.f32_max(1.0f32 - pe_math.f32_clamp(rule.sharpness, 0.0f32, 1.0f32), 0.02f32)
+                    let factor = eval_weight_rule_3d(
+                        spec,
+                        rule,
+                        region_idx,
+                        p,
+                        normal,
+                        slope_deg,
+                        iso,
+                        masks,
+                        curv,
+                        soft,
+                        elev_span,
+                    )
+                    let alpha = pe_math.f32_clamp(factor * rule.strength, 0.0f32, 1.0f32)
+                    if alpha <= 0.0f32 { continue }
+                    let keep = 1.0f32 - alpha
+                    for k in 0u64..mat_count { out[k] *= keep }
+                    out[mat_idx] += alpha
+                }
+            }
+            .Paint { m } => {
+                apply_paint_3d(spec, m, p.x, p.z, mat_count, mut out)
+            }
+            _ => {}
+        }
+    }
+
+    if iso.material_override is .Some((mat_idx, strength)) {
+        let alpha = pe_math.f32_clamp(strength, 0.0f32, 1.0f32)
+        if mat_idx < mat_count && alpha > 0.0f32 {
+            let keep = 1.0f32 - alpha
+            for k in 0u64..mat_count { out[k] *= keep }
+            out[mat_idx] += alpha
+        }
+    }
+
+    let sum: f32 = 0.0f32
+    for k in 0u64..mat_count {
+        if !std.f32.is_finite(out[k]) || out[k] < 0.0f32 { out[k] = 0.0f32 }
+        sum += out[k]
+    }
+    if sum > 1.0e-6f32 {
+        let inv = 1.0f32 / sum
+        for k in 0u64..mat_count { out[k] *= inv }
+    } else {
+        for k in 0u64..mat_count { out[k] = 0.0f32 }
+        out[0u64] = 1.0f32
+    }
+}
+
+@deterministic
+priv fn apply_paint_3d(spec: TerrainSpec, pt: PaintModifier, wx: f32, wz: f32, mat_count: u64, mut out: [f32]) {
+    let .Some(mat_idx) = spec.material_index(pt.material) else { return }
+    if mat_idx >= mat_count || pt.points.is_empty() || pt.radius <= 0.0f32 || pt.weight <= 0.0f32 {
+        return
+    }
+    let dist = distance_to_polyline_xz([wx, wz], pt.points.view_of())
+    if dist >= pt.radius { return }
+    let inner = pt.radius * pe_math.f32_clamp(pt.core, 0.0f32, 1.0f32)
+    let brush = if dist <= inner {
+        1.0f32
+    } else {
+        1.0f32 - smoothstep_signed_f32(inner, pt.radius, dist)
+    }
+    let alpha = pe_math.f32_clamp(brush * pt.weight, 0.0f32, 1.0f32)
+    if alpha <= 0.0f32 { return }
+    match pt.mode {
+        .Set => {
+            let keep = 1.0f32 - alpha
+            for k in 0u64..mat_count { out[k] *= keep }
+            out[mat_idx] += alpha
+        }
+        .Add => {
+            out[mat_idx] += alpha
+        }
+        .Erase => {
+            out[mat_idx] *= 1.0f32 - alpha
+        }
+    }
+}
+
+@deterministic
+priv fn distance_to_polyline_xz(p: [f32; 2], points: [[f32; 2]]) -> f32 {
+    if points.is_empty() { return std.f32.INFINITY }
+    if points.len() == 1u64 {
+        return std.f32.hypot(p[0u64] - points[0u64][0u64], p[1u64] - points[0u64][1u64])
+    }
+    let min_sq: f32 = std.f32.INFINITY
+    for i in 0u64..(points.len() - 1u64) {
+        let a = points[i]
+        let b = points[i + 1u64]
+        let ex = b[0u64] - a[0u64]
+        let ez = b[1u64] - a[1u64]
+        let wx = p[0u64] - a[0u64]
+        let wz = p[1u64] - a[1u64]
+        let len_sq = ex * ex + ez * ez
+        let t = if len_sq > 1.0e-12f32 {
+            pe_math.f32_clamp((wx * ex + wz * ez) / len_sq, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        let dx = wx - ex * t
+        let dz = wz - ez * t
+        min_sq = pe_math.f32_min(min_sq, dx * dx + dz * dz)
+    }
+    std.f32.sqrt(min_sq)
+}
+
+@deterministic
+@inline
+priv fn mask_gate_3d(val: f32, thresh: f32, soft: f32) -> f32 {
+    if thresh <= 0.0f32 { return 1.0f32 }
+    let w = pe_math.f32_max(pe_math.f32_min(0.2f32 * soft, thresh), 1.0e-4f32)
+    smoothstep_signed_f32(thresh - w, thresh + w, val)
+}
+
+@deterministic
+priv fn eval_weight_rule_3d(
+    spec: TerrainSpec,
+    rule: WeightRule,
+    region_idx: Option<u64>,
+    p: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    slope_deg: f32,
+    iso: IsoSample,
+    masks: SurfaceMasks,
+    curv: f32,
+    soft: f32,
+    elev_span: f32,
+) -> f32 {
+    let factor: f32 = 1.0f32
+
+    if region_idx is .Some(r_i) {
+        factor *= region_mask(spec.regions[r_i], p.x, p.z)
+        if factor <= 0.0f32 { return 0.0f32 }
+    }
+
+    if rule.min_elevation is .Some(min_e) {
+        let w = pe_math.f32_max(elev_span * soft, 1.0e-4f32)
+        factor *= smoothstep_signed_f32(min_e - w, min_e + w, p.y)
+    }
+    if rule.max_elevation is .Some(max_e) {
+        let w = pe_math.f32_max(elev_span * soft, 1.0e-4f32)
+        factor *= 1.0f32 - smoothstep_signed_f32(max_e - w, max_e + w, p.y)
+    }
+
+    if rule.min_slope_deg is .Some(min_s) {
+        let w = pe_math.f32_max(12.0f32 * soft, 1.0e-3f32)
+        factor *= smoothstep_signed_f32(pe_math.f32_max(min_s - w, 0.0f32), pe_math.f32_min(min_s + w, 180.0f32), slope_deg)
+    }
+    if rule.max_slope_deg is .Some(max_s) {
+        let w = pe_math.f32_max(12.0f32 * soft, 1.0e-3f32)
+        factor *= 1.0f32 - smoothstep_signed_f32(pe_math.f32_max(max_s - w, 0.0f32), pe_math.f32_min(max_s + w, 180.0f32), slope_deg)
+    }
+
+    if rule.min_curvature is .Some(min_c) {
+        let w = pe_math.f32_max(0.25f32 * soft, 1.0e-4f32)
+        factor *= smoothstep_signed_f32(min_c - w, min_c + w, curv)
+    }
+    if rule.max_curvature is .Some(max_c) {
+        let w = pe_math.f32_max(0.25f32 * soft, 1.0e-4f32)
+        factor *= 1.0f32 - smoothstep_signed_f32(max_c - w, max_c + w, curv)
+    }
+
+    if rule.min_flow is .Some(min_flow) { factor *= mask_gate_3d(masks.flow, min_flow, soft) }
+    if rule.min_wear is .Some(min_wear) { factor *= mask_gate_3d(masks.wear, min_wear, soft) }
+    if rule.min_sediment is .Some(min_sed) { factor *= mask_gate_3d(masks.sediment, min_sed, soft) }
+    if rule.min_talus is .Some(min_talus) { factor *= mask_gate_3d(masks.talus, min_talus, soft) }
+    if rule.min_wetness is .Some(min_wet) { factor *= mask_gate_3d(masks.wetness, min_wet, soft) }
+
+    if rule.cave_interior {
+        let cave_val = pe_math.f32_clamp(iso.cave_interior, 0.0f32, 1.0f32)
+        let occ_val = smoothstep_signed_f32(0.5f32, 0.85f32, 1.0f32 - masks.sky_occlusion)
+        let combined = pe_math.f32_max(smoothstep_signed_f32(0.15f32, 0.65f32, cave_val), occ_val)
+        factor *= combined
+    }
+
+    if rule.ceiling {
+        let ceiling_w = pe_math.f32_max(
+            smoothstep_signed_f32(-0.1f32, -0.35f32, normal.y),
+            pe_math.f32_clamp(iso.overhang_mask, 0.0f32, 1.0f32) * smoothstep_signed_f32(0.0f32, -0.25f32, normal.y),
+        )
+        factor *= ceiling_w
+    }
+
+    pe_math.f32_clamp(factor, 0.0f32, 1.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Visual Simplification & 3D Collision Mesh Construction
+// ---------------------------------------------------------------------------
+
+priv fn simplify_volumetric_visual<M: art.MeshoptSeam>(
+    meshopt_seam: M,
+    raw_indices: [u32],
+    raw_pos_flat: [f32],
+    attrs: [f32],
+    locks: [u8],
+    vert_count: u64,
+    locked_border_count: u64,
+    span_x: f32,
+    span_z: f32,
+    min_edge: f32,
+    max_edge: f32,
+    eff_voxel: f32,
+    curvature_weight: f32,
+) -> Vec<u32> {
+    if max_edge <= min_edge * 1.05f32 {
+        let out = Vec.with_capacity<u32>(raw_indices.len())
+        for i in 0u64..raw_indices.len() { out.push(raw_indices[i]) }
+        return out
+    }
+
+    let cw = pe_math.f32_clamp(curvature_weight, 0.0f32, 1.0f32)
+    let ratio = pe_math.f32_clamp(max_edge / min_edge, 1.0f32, 64.0f32)
+    let error_scale = 1.25f32 - 0.65f32 * cw
+    let target_error = pe_math.f32_clamp(0.04f32 * eff_voxel * std.f32.sqrt(ratio) * error_scale, 0.015f32, 0.45f32)
+
+    let coarse_x = pe_math.f32_max(std.f32.ceil(span_x / max_edge), 1.0f32).to_u64()
+    let coarse_z = pe_math.f32_max(std.f32.ceil(span_z / max_edge), 1.0f32).to_u64()
+    let min_tris = art.max_u64(art.max_u64(locked_border_count, coarse_x * coarse_z * 2u64), 16u64)
+    let target_indices = art.min_u64(min_tris * 3u64, raw_indices.len())
+
+    let normal_w = 0.25f32 + 0.40f32 * cw
+    let attr_weights: [f32; 7] = [normal_w, normal_w, normal_w, 0.25f32, 0.25f32, 0.25f32, 0.25f32]
+
+    let (simplified, _) = meshopt_seam.simplify_with_attributes(
+        raw_indices,
+        raw_pos_flat,
+        attrs,
+        attr_weights,
+        locks,
+        art.MeshoptSimplifySpec {
+            target_index_count: target_indices.to_u32()
+            target_error
+            options: art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE
+            vertex_stride: 12u32
+            vertex_count: vert_count.to_u32()
+            attribute_count: 7u32
+        },
+    )
+
+    if simplified.is_empty() || (simplified.len() % 3u64) != 0u64 {
+        let out = Vec.with_capacity<u32>(raw_indices.len())
+        for i in 0u64..raw_indices.len() { out.push(raw_indices[i]) }
+        out
+    } else {
+        simplified
+    }
+}
+
+priv fn build_volumetric_collision_mesh<M: art.MeshoptSeam, S: VolumeSampler>(
+    meshopt_seam: M,
+    spec: TerrainSpec,
+    field: TerrainField,
+    use_compiled: bool,
+    compiled: CompiledVolumeModifiers,
+    sampler: S,
+    anchor: [f32; 3],
+    normal_eps: f32,
+    active_margin: f32,
+    raw_local_pos: [[f32; 3]],
+    raw_pos_flat: [f32],
+    vertex_normals: [pe_math.Vec3],
+    raw_indices: [u32],
+    visual_indices: [u32],
+    locks: [u8],
+) -> (Vec<[f32; 3]>, Vec<[u16; 3]>, Vec<str>, Vec<u16>) fails { TerrainError } {
+    let target_indices = art.min_u64(MAX_COLLISION_TRIANGLES_PER_PARTITION * 3u64, raw_indices.len())
+    let empty_f: [f32; 0] = []
+    let vcount = raw_local_pos.len().to_u32()
+
+    let col_indices = Vec.new<u32>()
+    if visual_indices.len() <= target_indices && !visual_indices.is_empty() {
+        for i in 0u64..visual_indices.len() { col_indices.push(visual_indices[i]) }
+    } else if raw_indices.len() <= target_indices {
+        for i in 0u64..raw_indices.len() { col_indices.push(raw_indices[i]) }
+    } else {
+        if !visual_indices.is_empty() && visual_indices.len() < raw_indices.len() {
+            for i in 0u64..visual_indices.len() { col_indices.push(visual_indices[i]) }
+        } else {
+            for i in 0u64..raw_indices.len() { col_indices.push(raw_indices[i]) }
+        }
+        let errs: [f32; 5] = [0.15f32, 0.35f32, 0.75f32, 1.5f32, 3.0f32]
+        for ei in 0u64..5u64 {
+            let (cand, _) = meshopt_seam.simplify_with_attributes(
+                raw_indices,
+                raw_pos_flat,
+                empty_f,
+                empty_f,
+                locks,
+                art.MeshoptSimplifySpec {
+                    target_index_count: target_indices.to_u32()
+                    target_error: errs[ei]
+                    options: art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE
+                    vertex_stride: 12u32
+                    vertex_count: vcount
+                    attribute_count: 0u32
+                },
+            )
+            if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+                col_indices = move cand
+                if col_indices.len() <= target_indices { break }
+            }
+        }
+        if col_indices.len() > target_indices {
+            let (cand, _) = meshopt_seam.simplify_with_attributes(
+                raw_indices,
+                raw_pos_flat,
+                empty_f,
+                empty_f,
+                locks,
+                art.MeshoptSimplifySpec {
+                    target_index_count: target_indices.to_u32()
+                    target_error: 1.0f32
+                    options: art.MESHOPT_OPT_LOCK_BORDER
+                    vertex_stride: 12u32
+                    vertex_count: vcount
+                    attribute_count: 0u32
+                },
+            )
+            if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+                col_indices = move cand
+            }
+        }
+        if col_indices.len() > target_indices {
+            let no_locks = Vec.filled<u8>(raw_local_pos.len(), 0u8)
+            let (cand, _) = meshopt_seam.simplify_with_attributes(
+                col_indices.view_of(),
+                raw_pos_flat,
+                empty_f,
+                empty_f,
+                no_locks.view_of(),
+                art.MeshoptSimplifySpec {
+                    target_index_count: target_indices.to_u32()
+                    target_error: 1.0f32
+                    options: 0u32
+                    vertex_stride: 12u32
+                    vertex_count: vcount
+                    attribute_count: 0u32
+                },
+            )
+            if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+                col_indices = move cand
+            }
+        }
+    }
+
+    let col_len = col_indices.len()
+    fix_collinear_triangles_3d(raw_local_pos, mut col_indices.items.slice_mut(0u64, col_len))
+    col_indices = meshopt_seam.optimize_vertex_cache(col_indices.view_of(), raw_local_pos.len())
+
+    let raw_pn = Vec.with_capacity<PosNorm>(raw_local_pos.len())
+    for i in 0u64..raw_local_pos.len() {
+        raw_pn.push(PosNorm { pos: raw_local_pos[i], normal: vertex_normals[i] })
+    }
+    let compacted_pn = optimize_vertex_fetch_pos_norm(mut col_indices, raw_pn.view_of())
+    if compacted_pn.len() > MAX_MESH_VERTICES {
+        let safe_target = art.min_u64((MAX_MESH_VERTICES / 2u64) * 3u64, col_indices.len())
+        let no_locks = Vec.filled<u8>(raw_local_pos.len(), 0u8)
+        let (cand, _) = meshopt_seam.simplify_with_attributes(
+            raw_indices,
+            raw_pos_flat,
+            empty_f,
+            empty_f,
+            no_locks.view_of(),
+            art.MeshoptSimplifySpec {
+                target_index_count: safe_target.to_u32()
+                target_error: 1.0f32
+                options: 0u32
+                vertex_stride: 12u32
+                vertex_count: vcount
+                attribute_count: 0u32
+            },
+        )
+        if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+            col_indices = meshopt_seam.optimize_vertex_cache(cand.view_of(), raw_local_pos.len())
+            compacted_pn = optimize_vertex_fetch_pos_norm(mut col_indices, raw_pn.view_of())
+        }
+    }
+
+    let nt = col_indices.len() / 3u64
+    let valid_tris = Vec.with_capacity<[u32; 3]>(nt)
+    for t in 0u64..nt {
+        let i0 = col_indices[t * 3u64]
+        let i1 = col_indices[t * 3u64 + 1u64]
+        let i2 = col_indices[t * 3u64 + 2u64]
+        if i0 == i1 || i1 == i2 || i0 == i2 { continue }
+        let a = pe_math.Vec3.from_array(compacted_pn[i0.to_u64()].pos)
+        let b = pe_math.Vec3.from_array(compacted_pn[i1.to_u64()].pos)
+        let c = pe_math.Vec3.from_array(compacted_pn[i2.to_u64()].pos)
+        let cross = b.sub(a).cross(c.sub(a))
+        if cross.length_squared() < 1.0e-12f32 { continue }
+        let avg_n = compacted_pn[i0.to_u64()].normal
+            .add(compacted_pn[i1.to_u64()].normal)
+            .add(compacted_pn[i2.to_u64()].normal)
+        if avg_n.length_squared() > 1.0e-6f32 && cross.dot(avg_n) < 0.0f32 {
+            valid_tris.push([i0, i2, i1])
+        } else {
+            valid_tris.push([i0, i1, i2])
+        }
+    }
+
+    let remap = Vec.filled<u32>(compacted_pn.len(), std.u32.MAX)
+    let vertices = Vec.new<[f32; 3]>()
+    let triangles = Vec.with_capacity<[u16; 3]>(valid_tris.len())
+    for ti in 0u64..valid_tris.len() {
+        let tri = valid_tris[ti]
+        let out_tri: [u16; 3] = [0u16, 0u16, 0u16]
+        for k in 0u64..3u64 {
+            let old_idx = tri[k].to_u64()
+            let slot = remap[old_idx]
+            if slot == std.u32.MAX {
+                let next = vertices.len()
+                if next >= MAX_MESH_VERTICES {
+                    fail terrain_err("volumetric collision partition vertex count exceeds u16 limit")
+                }
+                remap[old_idx] = next.to_u32()
+                vertices.push(compacted_pn[old_idx].pos)
+                out_tri[k] = next.to_u16()
+            } else {
+                out_tri[k] = slot.to_u16()
+            }
+        }
+        triangles.push(out_tri)
+    }
+
+    if vertices.len() < 3u64 || triangles.is_empty() {
+        fail terrain_err("volumetric collision partition produced empty geometry")
+    }
+    if triangles.len() > MAX_COLLISION_TRIANGLES_PER_PARTITION {
+        fail terrain_err("volumetric collision partition exceeded triangle ceiling")
+    }
+
+    let surfaces = Vec.new<str>()
+    let triangle_surfaces = Vec.with_capacity<u16>(triangles.len())
+    let scratch_weights = Vec.filled<f32>(spec.materials.len(), 0.0f32)
+    let anchor_vec = pe_math.Vec3.from_array(anchor)
+
+    for ti in 0u64..triangles.len() {
+        let tri = triangles[ti]
+        let v0 = pe_math.Vec3.from_array(vertices[tri[0u64].to_u64()])
+        let v1 = pe_math.Vec3.from_array(vertices[tri[1u64].to_u64()])
+        let v2 = pe_math.Vec3.from_array(vertices[tri[2u64].to_u64()])
+        let centroid = v0.add(v1).add(v2).scale(1.0f32 / 3.0f32).add(anchor_vec)
+        let face_n = vec3_normalize_or(v1.sub(v0).cross(v2.sub(v0)), pe_math.Vec3.unit_y())
+        let sample_n = vec3_normalize_or(vol_eval_normal(use_compiled, compiled, sampler, spec, field, centroid, normal_eps), face_n)
+        let iso = vol_eval_sample(use_compiled, compiled, sampler, spec, field, centroid)
+        let is_3d = vol_eval_active(use_compiled, compiled, sampler, centroid, active_margin)
+
+        let sw_len = scratch_weights.len()
+        evaluate_vertex_weights_3d(
+            spec,
+            field,
+            centroid,
+            sample_n,
+            iso,
+            is_3d,
+            mut scratch_weights.items.slice_mut(0u64, sw_len),
+        )
+
+        let dom_idx: u64 = 0u64
+        let dom_w: f32 = -1.0f32
+        for m in 0u64..scratch_weights.len() {
+            if scratch_weights[m] > dom_w {
+                dom_w = scratch_weights[m]
+                dom_idx = m
+            }
+        }
+        let surface_name = material_surface_name(spec.materials[dom_idx])
+        let found: Option<u16> = .None
+        for si in 0u64..surfaces.len() {
+            if surfaces[si] == surface_name {
+                found = .Some(si.to_u16())
+                break
+            }
+        }
+        let palette_idx = match found {
+            .Some(pos) => pos
+            .None => {
+                let pos = surfaces.len().to_u16()
+                surfaces.push(move surface_name)
+                pos
+            }
+        }
+        triangle_surfaces.push(palette_idx)
+    }
+
+    (move vertices, move triangles, move surfaces, move triangle_surfaces)
+}

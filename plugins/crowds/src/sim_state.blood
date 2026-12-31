@@ -1,0 +1,574 @@
+/// Building and shifting a `CrowdsState`, its members and events.
+namespace pe_crowds
+
+/// Complete deterministic runtime state for `pe-crowds`.
+pub struct CrowdsState {
+    // --- Authoritative state (serialized in canonical PECR v1 snapshot) ---
+    pub tick: u32
+    pub world_seed: u32
+    pub config: std.Cow<CrowdsConfig>
+    /// `config` as it stands in a saved state
+    pub config_text: std.Cow<str>
+    pub max_members: u64
+    pub max_groups: u64
+    pub max_points: u64
+    pub sequence: u32
+    pub token: u32
+    pub ids: std.Cow<Vec<u32>>
+    pub reports: Vec<ContactReport>
+    pub members: Vec<Member>
+    /// The entity of each row of `members`. The copies of a state share them.
+    pub names: std.Cow<Vec<str>>
+    pub groups: Vec<Group>
+    pub offsets: Vec<Offset>
+    pub points: Vec<InteractionPoint>
+    pub obstacles: std.Cow<Vec<ObstacleReg>>
+    pub planner: Planner
+    pub district: District
+    pub events: Vec<CrowdEvent>
+
+    // --- Compiler-checked `@world_coord` floating-origin coordinate anchor ---
+    pub anchor: CrowdsWorldAnchor
+
+    // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
+    pub grid: SpatialGrid
+    pub gpu_figures: std.Cow<Vec<[f32; 4]>>
+    pub gpu_district: std.Cow<Vec<[f32; 4]>>
+    pub gpu_draw_rows: std.Cow<Vec<u32>>
+    pub gpu_generation: u64
+
+    /// Whether any member walks by itself or only watches. Neither changes while a game runs.
+    pub has_kinematic: bool = false
+    pub has_observer: bool = false
+    pub snapshot_min_groups: u64 = 1u64
+}
+
+pub fn CrowdsState.ensure_group(mut s: CrowdsState, gi: u64) {
+    if gi <= s.max_groups {
+        while s.groups.len() <= gi { s.groups.push(Group.init()) }
+    }
+}
+
+pub fn CrowdsState.ensure_point(mut s: CrowdsState, pt: u64) {
+    if pt <= s.max_points {
+        while s.points.len() <= pt { s.points.push(InteractionPoint.default()) }
+    }
+}
+
+pub fn CrowdsState.from_project(
+    project: CrowdProjectView,
+    move config_in: CrowdsConfig,
+    seed: u32,
+) -> CrowdsState fails { CrowdsError } {
+    let config = move config_in
+    config.auto_grow_for_project(project)
+    config.validate()?
+
+    let max_members = config.budgets.max_members.to_u64()
+    let max_groups = config.budgets.max_groups.to_u64()
+    let max_points = config.budgets.max_points.to_u64()
+    let max_nodes = config.budgets.max_nodes.to_u64()
+    let max_edges = config.budgets.max_edges.to_u64()
+    let max_fields = config.budgets.max_fields.to_u64()
+    let max_logical = config.budgets.max_logical.to_u64()
+    let max_ambient = config.budgets.max_ambient.to_u64()
+    let max_streams = config.budgets.max_streams.to_u64()
+    let max_obstacles = config.budgets.max_obstacles.to_u64()
+
+    let members = Vec.with_capacity<Member>(1u64)
+    members.push(Member.default())
+    let names = Vec.with_capacity<str>(1u64)
+    names.push("")
+    let max_group_used: u64 = 0u64
+    for i in 0u64..config.groups.len() {
+        max_group_used = u64_max(max_group_used, config.groups[i].group.to_u64())
+    }
+    let obstacles = Vec.new<ObstacleReg>()
+    let member_count: u64 = 0u64
+
+    for ei in 0u64..project.entities.len() {
+        let entity = project.entities[ei]
+        if entity.member_raw is .Some(raw) {
+            member_count += 1u64
+            if member_count > max_members {
+                fail crowds_err("crowds supports at most ${max_members} Member entities")
+            }
+            let comp = parse_member_component(raw)?
+            comp.validate_for_budgets(max_members, max_groups)?
+            let id = comp.id.to_u64()
+            while members.len() <= id { members.push(Member.default()); names.push("") }
+            if members[id].actor_key != 0u32 {
+                fail crowds_err("duplicate crowds.Member id ${id}")
+            }
+            max_group_used = u64_max(max_group_used, comp.group.to_u64())
+            let pos = project.position_on_ground(entity)
+            let rot = entity.rotation
+            let actor_key = fnv1a_key(entity.id)
+            let fwd = forward(rot)
+
+            if comp.owner == 2u32 {
+                let m = Member.default()
+                names[id] = entity.id.clone()
+                m.actor_key = actor_key
+                m.body_kind = 0u32
+                m.owner = 2u32
+                m.partner = comp.partner
+                m.monitor = u32_max(comp.monitor, 1u32)
+                m.generation = comp.generation
+                m.group = comp.group
+                m.slot = comp.slot
+                m.role = comp.role
+                m.tags = comp.tags
+                m.priority = comp.priority
+                m.radius = comp.footprint[0u64]
+                m.half = comp.footprint[1u64]
+                m.pos = pos
+                m.old = pos
+                m.facing = fwd
+                m.enabled = 1u32
+                m.pose_out = [fwd[0u64], fwd[1u64], fwd[2u64], 0.0f32]
+                members[id] = move m
+            } else {
+                let .Some(body) = entity.body else {
+                    fail crowds_err("entity ${entity.id} crowds.Member requires a Body")
+                }
+                let body_kind: u32 = match body.kind {
+                    .Kinematic => 2u32
+                    .Dynamic => 3u32
+                    .Static => fail crowds_err("entity ${entity.id} crowds.Member Body must be dynamic or kinematic")
+                }
+                let radius: f32 = 0.0f32
+                let half: f32 = 0.0f32
+                match body.shape {
+                    .Sphere { radius: r } => { radius = r; half = r }
+                    .Capsule { radius: r, half_height: hh } => { radius = r; half = r + hh }
+                    _ => fail crowds_err("entity ${entity.id} crowds.Member Body shape must be sphere or capsule")
+                }
+                let m = Member.default()
+                names[id] = entity.id.clone()
+                m.actor_key = actor_key
+                m.body_kind = body_kind
+                m.owner = comp.owner
+                m.partner = comp.partner
+                m.monitor = u32_max(comp.monitor, 1u32)
+                m.generation = comp.generation
+                m.group = comp.group
+                m.slot = comp.slot
+                m.role = comp.role
+                m.tags = comp.tags
+                m.priority = comp.priority
+                m.radius = radius
+                m.half = half
+                m.pos = pos
+                m.old = pos
+                m.facing = fwd
+                m.enabled = if body.enabled { 1u32 } else { 0u32 }
+                m.pose_out = [fwd[0u64], fwd[1u64], fwd[2u64], 0.0f32]
+                members[id] = move m
+            }
+        }
+        if entity.obstacle_raw is .Some(raw) {
+            if obstacles.len() >= max_obstacles {
+                fail crowds_err("crowds supports at most ${max_obstacles} Obstacle entities")
+            }
+            let comp = parse_obstacle_component(raw)?
+            comp.validate()?
+            obstacles.push(ObstacleReg {
+                entity_id: entity.id.clone()
+                actor_key: fnv1a_key(entity.id)
+                margin: comp.margin
+                weight: comp.weight
+            })
+        }
+    }
+
+    // Reserve explicitly authored slots before assigning implicit slots.
+    let occ_groups = Vec.new<u32>()
+    let occ_slots = Vec.new<u32>()
+    for i in 1u64..members.len() {
+        let m = members[i]
+        if m.actor_key == 0u32 || m.slot == 0u32 || m.group == 0u32 { continue }
+        for k in 0u64..occ_groups.len() {
+            if occ_groups[k] == m.group && occ_slots[k] == m.slot {
+                fail crowds_err("duplicate crowds.Member slot ${m.slot} in group ${m.group}")
+            }
+        }
+        occ_groups.push(m.group)
+        occ_slots.push(m.slot)
+    }
+
+    let cur_groups = Vec.new<u32>()
+    let cur_next = Vec.new<u32>()
+    let ids = Vec.with_capacity<u32>(member_count)
+    for id in 1u64..members.len() {
+        if members[id].actor_key == 0u32 { continue }
+        let partner = members[id].partner.to_u64()
+        if partner != 0u64 && (partner >= members.len() || members[partner].partner != id.to_u32()) {
+            fail crowds_err("crowds.Member ${id} partner ${partner} must be reciprocal")
+        }
+        ids.push(id.to_u32())
+        let g = members[id].group
+        if g != 0u32 && members[id].slot == 0u32 {
+            let found_c: Option<u64> = .None
+            for ci in 0u64..cur_groups.len() {
+                if cur_groups[ci] == g { found_c = .Some(ci); break }
+            }
+            let cidx = match found_c {
+                .Some(i) => i
+                .None => {
+                    cur_groups.push(g)
+                    cur_next.push(1u32)
+                    cur_groups.len() - 1u64
+                }
+            }
+            let c = cur_next[cidx]
+            while c.to_u64() <= max_members {
+                let taken: bool = false
+                for k in 0u64..occ_groups.len() {
+                    if occ_groups[k] == g && occ_slots[k] == c { taken = true; break }
+                }
+                if !taken { break }
+                c += 1u32
+            }
+            if c.to_u64() > max_members { fail crowds_err("crowd group ${g} out of slots") }
+            members[id].slot = c
+            occ_groups.push(g)
+            occ_slots.push(c)
+            cur_next[cidx] = c + 1u32
+        }
+    }
+
+    let initial_groups = u64_min(u64_max(max_group_used, u64_min(DEFAULT_MAX_GROUPS, max_groups)), max_groups)
+    let snapshot_min_groups = initial_groups + 1u64
+    let groups = Vec.filled<Group>(u64_min(max_group_used, max_groups) + 1u64, Group.init())
+    for i in 0u64..config.groups.len() {
+        let gc = config.groups[i]
+        let gi = gc.group.to_u64()
+        groups[gi].profile = gc.profile
+        groups[gi].volume = if gc.volume { 1u32 } else { 0u32 }
+        groups[gi].seed = if gc.seed == 0u32 { seed } else { gc.seed }
+        groups[gi].limits = gc.limits
+        groups[gi].bounds = gc.bounds
+        groups[gi].weights = gc.weights
+        groups[gi].radii = gc.radii
+        groups[gi].current = gc.current
+        groups[gi].stride = gc.stride
+        groups[gi].style = gc.style
+        groups[gi].tint = gc.tint
+        groups[gi].scale = gc.scale
+    }
+
+    let district = District.with_capacities(
+        max_logical, max_ambient, max_streams, u32_sat_add(max_members.to_u32(), 1u32),
+    )
+    for i in 0u64..config.streams.len() {
+        let sc = config.streams[i]
+        let res = district.add_stream(
+            sc.stream.to_u64(), sc.count, sc.columns, sc.origin, sc.direction, sc.spacing,
+            sc.distance, sc.speed, sc.acceleration, sc.radius, sc.stride, sc.seed,
+            sc.tint, sc.film_ids, 0u32,
+        )
+        if res is .Err { code, detail } {
+            fail crowds_err("invalid crowds.streams entry ${sc.stream}: code ${code}, detail ${detail}")
+        }
+    }
+    if config.audience is .Some(aud) {
+        let res = district.set_audience(
+            aud.count, aud.columns, aud.origin, aud.step, aud.tint, aud.seated, aud.film_ids,
+        )
+        if res is .Err { code, detail } {
+            fail crowds_err("invalid crowds.audience: code ${code}, detail ${detail}")
+        }
+    }
+
+    let has_kinematic: bool = false
+    let has_observer: bool = false
+    for i in 1u64..members.len() {
+        if members[i].body_kind == 2u32 { has_kinematic = true }
+        if members[i].owner == 2u32 { has_observer = true }
+    }
+    let planner = Planner.with_capacities(max_nodes, max_edges, max_fields, config.flow_field.expansions_per_tick)
+    let member_table_len = members.len()
+    let grid_cap = if member_table_len > 1u64 { member_table_len - 1u64 } else { 1u64 }
+    let gpu_figures = Vec.with_capacity<[f32; 4]>(1u64)
+    gpu_figures.push([0.0f32; 4])
+
+    let st = CrowdsState {
+        tick: 0u32
+        world_seed: seed
+        config_text: std.Cow.new(config.to_serde_json_str())
+        config: std.Cow.new(move config)
+        max_members
+        max_groups
+        max_points
+        sequence: 0u32
+        token: 0u32
+        ids: std.Cow.new(move ids)
+        reports: if has_kinematic { Vec.filled<ContactReport>(member_table_len, ContactReport.default()) } else { Vec.new<ContactReport>() }
+        members: move members
+        names: std.Cow.new(move names)
+        groups: move groups
+        offsets: Vec.new<Offset>()
+        points: Vec.new<InteractionPoint>()
+        obstacles: std.Cow.new(move obstacles)
+        planner: move planner
+        district: move district
+        events: Vec.new<CrowdEvent>()
+        anchor: CrowdsWorldAnchor.zero()
+        grid: SpatialGrid.with_capacity(grid_cap)
+        gpu_figures: std.Cow.new(move gpu_figures)
+        gpu_district: std.Cow.new(Vec.new<[f32; 4]>())
+        gpu_draw_rows: std.Cow.new(Vec.new<u32>())
+        gpu_generation: 0u64
+        has_kinematic
+        has_observer
+        snapshot_min_groups
+    }
+    st.recensus()
+    formation_schedule(mut st)
+    steer_rebuild_derived(mut st)
+    st
+}
+
+@deterministic
+@overflow(wrap)
+priv fn next_seq(s: u32) -> u32 {
+    let n = s + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+@deterministic
+pub fn CrowdsState.emit_event(mut s: CrowdsState, id: u64, kind: u32, source: u32, value: u32) {
+    s.sequence = next_seq(s.sequence)
+    let gen = if id < s.members.len() { s.members[id].generation } else { 0u32 }
+    let ring_len = u64_max(s.events.len(), EVENT_RING_SIZE)
+    let slot = ((s.sequence - 1u32).to_u64()) % ring_len
+    while s.events.len() <= slot { s.events.push(CrowdEvent.default()) }
+    s.events[slot] = CrowdEvent {
+        sequence: s.sequence
+        tick: s.tick
+        id: id.to_u32()
+        generation: gen
+        kind
+        source
+        value
+    }
+}
+
+@deterministic
+pub fn CrowdsState.set_member_status(mut s: CrowdsState, id: u64, st: u32) {
+    if s.members[id].status != st {
+        s.members[id].status = st
+        s.members[id].since = s.tick
+        let grp = s.members[id].group
+        if st == STATUS_ARRIVED
+            || st == STATUS_UNREACHABLE
+            || st == STATUS_OVERSIZE
+            || st == STATUS_STUCK
+            || st == STATUS_REVERSAL
+        {
+            s.emit_event(id, 1u32, grp, st)
+        }
+    }
+}
+
+@deterministic
+pub fn CrowdsState.recensus(mut s: CrowdsState) {
+    for gi in 0u64..s.groups.len() {
+        s.groups[gi].count = 0u32
+        s.groups[gi].largest = 0.0f32
+    }
+    for idx in 0u64..s.ids.view().len() {
+        let m = s.members[s.ids.view()[idx].to_u64()]
+        if m.enabled == 0u32 || m.group == 0u32 { continue }
+        let gi = m.group.to_u64()
+        s.groups[gi].count = s.groups[gi].count + 1u32
+        if s.groups[gi].gate.id == 0u32 || 2.0f32 * (m.radius + s.groups[gi].gate.clearance) <= s.groups[gi].gate.width {
+            s.groups[gi].largest = pe_math.f32_max(s.groups[gi].largest, m.radius)
+        }
+    }
+    for gi in 1u64..s.groups.len() {
+        if s.groups[gi].gate.id == 0u32 { continue }
+        let diameter = 2.0f32 * (s.groups[gi].largest + s.groups[gi].gate.clearance)
+        s.groups[gi].gate.columns = if s.groups[gi].gate.width < diameter {
+            0u32
+        } else {
+            let cols = 1u32 + ((s.groups[gi].gate.width - diameter) / pe_math.f32_max(diameter, 0.001f32)).to_u32()
+            u32_min(cols, u32_max(s.groups[gi].columns, 1u32))
+        }
+    }
+}
+
+@deterministic
+pub fn CrowdsState.check_member_active(s: CrowdsState, id: u64, generation: u32) -> Ack {
+    if id == 0u64 || id >= s.members.len() { return ack_err(1u32, id.to_u32()) }
+    let m = s.members[id]
+    if m.actor_key == 0u32 || m.enabled == 0u32 || m.owner == 2u32 {
+        return ack_err(1u32, id.to_u32())
+    }
+    if m.generation != generation { return ack_err(2u32, m.generation) }
+    ack_ok(0u32)
+}
+
+@deterministic
+pub fn CrowdsState.rebuild_gpu_district(mut s: CrowdsState) {
+    let packets = s.gpu_district.edit()
+    let rows = s.gpu_draw_rows.edit()
+    s.district.build_gpu_packets(mut packets[0u64], mut rows[0u64])
+}
+
+@inline
+priv fn v3_to_wp(v: [f32; 3]) -> std.WorldPos {
+    std.WorldPos.new(v[0u64].to_f64(), v[1u64].to_f64(), v[2u64].to_f64())
+}
+
+@inline
+priv fn wp_to_v3(wp: std.WorldPos) -> [f32; 3] {
+    [wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()]
+}
+
+/// Synchronizes all world-space positions into the compiler-checked `@world_coord` `CrowdsWorldAnchor`.
+priv fn CrowdsState.sync_anchor(mut s: CrowdsState) {
+    s.anchor.member_places.clear()
+    for i in 0u64..s.members.len() {
+        if s.members[i].actor_key != 0u32 {
+            s.anchor.member_places.push(v3_to_wp(s.members[i].pos))
+            s.anchor.member_places.push(v3_to_wp(s.members[i].old))
+            s.anchor.member_places.push(v3_to_wp(s.members[i].target))
+            s.anchor.member_places.push(v3_to_wp(s.members[i].goal))
+        }
+    }
+    s.anchor.group_places.clear()
+    for gi in 1u64..s.groups.len() {
+        s.anchor.group_places.push(v3_to_wp(s.groups[gi].goal))
+        s.anchor.group_places.push(v3_to_wp(s.groups[gi].interest))
+        s.anchor.group_places.push(v3_to_wp(s.groups[gi].gate.center))
+    }
+    s.anchor.point_places.clear()
+    for pi in 0u64..s.points.len() {
+        if s.points[pi].capacity != 0u32 {
+            s.anchor.point_places.push(v3_to_wp(s.points[pi].pos))
+            if s.points[pi].owner_entity is .None {
+                s.anchor.point_places.push(v3_to_wp(s.points[pi].origin))
+            }
+        }
+    }
+    s.anchor.node_places.clear()
+    for ni in 0u64..s.planner.nodes.len() {
+        if s.planner.nodes[ni].valid != 0u32 {
+            s.anchor.node_places.push(v3_to_wp(s.planner.nodes[ni].pos))
+        }
+    }
+    s.anchor.district_places.clear()
+    if s.district.ambient != 0u32 {
+        let h1 = s.district.header[1u64]
+        s.anchor.district_places.push(v3_to_wp([h1[0u64], h1[1u64], h1[2u64]]))
+    }
+    for li in 0u64..s.district.lanes.len() {
+        if s.district.lanes[li].n != 0u32 {
+            s.anchor.district_places.push(v3_to_wp(s.district.lanes[li].origin))
+        }
+    }
+    for zi in 0u64..s.district.zones.len() {
+        let z = s.district.zones[zi]
+        if z.pair[0u64] != 0u32 || z.pair[1u64] != 0u32 {
+            s.anchor.district_places.push(v3_to_wp(z.center))
+        }
+    }
+    s.anchor.figure_places.clear()
+    let fi: u64 = 1u64
+    while fi < s.gpu_figures.view().len() {
+        let f = s.gpu_figures.view()[fi]
+        s.anchor.figure_places.push(v3_to_wp([f[0u64], f[1u64], f[2u64]]))
+        fi += 4u64
+    }
+}
+
+/// Compiler-checked floating-origin shift (`@world_coord` `std.WorldCoord.shift_frame`),
+/// moving every world-space position in members, groups, interaction points, flow nodes,
+/// pedestrian districts, and packed GPU figures by `delta` metres. Groups that nobody has used yet have no
+/// place, so there and back again leaves the state as it was.
+pub fn CrowdsState.shift(mut s: CrowdsState, delta: [f32; 3]) {
+    if delta == [0.0f32, 0.0f32, 0.0f32] { return }
+    s.sync_anchor()
+    // `std.WorldPos.shift` subtracts delta, so pass `-delta` to add `delta`.
+    let neg_delta = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
+    std.WorldCoord.shift_frame(mut s.anchor, neg_delta)
+
+    let mi: u64 = 0u64
+    for i in 0u64..s.members.len() {
+        if s.members[i].actor_key != 0u32 {
+            s.members[i].pos = wp_to_v3(s.anchor.member_places[mi])
+            s.members[i].old = wp_to_v3(s.anchor.member_places[mi + 1u64])
+            s.members[i].target = wp_to_v3(s.anchor.member_places[mi + 2u64])
+            s.members[i].goal = wp_to_v3(s.anchor.member_places[mi + 3u64])
+            mi += 4u64
+        }
+    }
+    let gi_off: u64 = 0u64
+    for gi in 1u64..s.groups.len() {
+        s.groups[gi].goal = wp_to_v3(s.anchor.group_places[gi_off])
+        s.groups[gi].interest = wp_to_v3(s.anchor.group_places[gi_off + 1u64])
+        s.groups[gi].gate.center = wp_to_v3(s.anchor.group_places[gi_off + 2u64])
+        s.groups[gi].bounds = [s.groups[gi].bounds[0u64] + delta[1u64], s.groups[gi].bounds[1u64] + delta[1u64]]
+        gi_off += 3u64
+    }
+    let pi_off: u64 = 0u64
+    for pi in 0u64..s.points.len() {
+        if s.points[pi].capacity != 0u32 {
+            s.points[pi].pos = wp_to_v3(s.anchor.point_places[pi_off])
+            pi_off += 1u64
+            if s.points[pi].owner_entity is .None {
+                s.points[pi].origin = wp_to_v3(s.anchor.point_places[pi_off])
+                pi_off += 1u64
+            }
+        }
+    }
+    let ni_off: u64 = 0u64
+    for ni in 0u64..s.planner.nodes.len() {
+        if s.planner.nodes[ni].valid != 0u32 {
+            s.planner.nodes[ni].pos = wp_to_v3(s.anchor.node_places[ni_off])
+            ni_off += 1u64
+        }
+    }
+    let di_off: u64 = 0u64
+    if s.district.ambient != 0u32 {
+        let p = wp_to_v3(s.anchor.district_places[di_off])
+        s.district.header[1u64] = [p[0u64], p[1u64], p[2u64], s.district.header[1u64][3u64]]
+        di_off += 1u64
+    }
+    for li in 0u64..s.district.lanes.len() {
+        if s.district.lanes[li].n != 0u32 {
+            s.district.lanes[li].origin = wp_to_v3(s.anchor.district_places[di_off])
+            di_off += 1u64
+        }
+    }
+    for zi in 0u64..s.district.zones.len() {
+        let z = s.district.zones[zi]
+        if z.pair[0u64] != 0u32 || z.pair[1u64] != 0u32 {
+            s.district.zones[zi].center = wp_to_v3(s.anchor.district_places[di_off])
+            di_off += 1u64
+        }
+    }
+    let fi: u64 = 1u64
+    let fp_idx: u64 = 0u64
+    let figures = s.gpu_figures.edit()
+    while fi < figures[0u64].len() && fp_idx < s.anchor.figure_places.len() {
+        let p = wp_to_v3(s.anchor.figure_places[fp_idx])
+        figures[0u64][fi] = [p[0u64], p[1u64], p[2u64], figures[0u64][fi][3u64]]
+        fi += 4u64
+        fp_idx += 1u64
+    }
+    s.rebuild_gpu_district()
+    s.gpu_generation = s.gpu_generation + 1u64
+}
+
+@inline
+pub fn CrowdsState.figure_count(s: CrowdsState) -> u32 {
+    if s.gpu_figures.view().is_empty() { 0u32 } else { s.gpu_figures.view()[0u64][0u64].to_u32() }
+}
+
+@inline
+pub fn CrowdsState.district_total(s: CrowdsState) -> u32 {
+    s.district.n + s.district.ambient
+}

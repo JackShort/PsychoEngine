@@ -1,0 +1,583 @@
+/// Input contexts, movers and the requests of scripts within a tick.
+namespace world
+
+// ============================================================================
+// Live W11-1 Cutscene Video, W11-3 Enhanced Input, W11-4 Mover 2.0 & ECS Auto-Sync
+// ============================================================================
+
+@deterministic @inline
+priv fn arcade_quat_yaw(q: [f32; 4]) -> f32 {
+    let x = q[0u64]
+    let y = q[1u64]
+    let z = q[2u64]
+    let w = q[3u64]
+    let fx = 2.0f32 * (w * y + x * z)
+    let fz = 1.0f32 - 2.0f32 * (x * x + y * y)
+    let yaw = std.f32.atan2(fx, fz)
+    if !std.f32.is_finite(yaw) || yaw == 0.0f32 { 0.0f32 } else { yaw }
+}
+
+@deterministic @inline
+priv fn arcade_yaw_quat(yaw: f32) -> [f32; 4] {
+    let (s, c) = std.f32.sin_cos(yaw * 0.5f32)
+    [0.0f32, if s == 0.0f32 { 0.0f32 } else { s }, 0.0f32, if c == 0.0f32 { 0.0f32 } else { c }]
+}
+
+@deterministic @inline
+priv fn arcade_trigger_event_code(e: TriggerEvent) -> u32 {
+    match e {
+        .None => 0u32
+        .Started => 1u32
+        .Ongoing => 2u32
+        .Triggered => 3u32
+        .Completed => 4u32
+        .Canceled => 5u32
+    }
+}
+
+priv fn arcade_json_f32(v: std.json.Value, key: str, fallback: f32) -> f32 {
+    match v.get_view(key) {
+        .Some(fv) => match fv.as_f64() {
+            .Some(n) if std.f64.is_finite(n) => n.to_f32()
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn arcade_json_f32_3(v: std.json.Value, key: str, fallback: [f32; 3]) -> [f32; 3] {
+    let .Some(.List { items }) = v.get_view(key) else { return fallback }
+    if items.len() < 3u64 { return fallback }
+    let x = match items[0u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[0u64] }
+    let y = match items[1u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[1u64] }
+    let z = match items[2u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[2u64] }
+    [x, y, z]
+}
+
+priv fn arcade_json_f32_2(v: std.json.Value, key: str, fallback: [f32; 2]) -> [f32; 2] {
+    let .Some(.List { items }) = v.get_view(key) else { return fallback }
+    if items.len() < 2u64 { return fallback }
+    let x = match items[0u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[0u64] }
+    let y = match items[1u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[1u64] }
+    [x, y]
+}
+
+priv fn arcade_json_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(.Bool { value }) => value
+        _ => fallback
+    }
+}
+
+priv fn arcade_json_u32(v: std.json.Value, key: str, fallback: u32) -> u32 {
+    match v.get_view(key) {
+        .Some(uv) => match uv.as_u64() {
+            .Some(n) if n <= std.u32.MAX.to_u64() => n.to_u32()
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn arcade_json_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn arcade_parse_sync_mode(v: std.json.Value, fallback: RootMotionSyncMode) -> RootMotionSyncMode {
+    match v.get_view("syncMode") {
+        .Some(.Str { value }) => {
+            if value == "full" || value == "fullRootMotion" { .FullRootMotion }
+            else if value == "blended" || value == "blendedRootMotion" { .BlendedRootMotion { weight: 0.5f32 } }
+            else { .PhysicsDriven }
+        }
+        .Some(.Bool { value }) => if value { .FullRootMotion } else { .PhysicsDriven }
+        .Some(n) => match n.as_f64() {
+            .Some(w) if std.f64.is_finite(w) => {
+                let f = pe_math.f32_clamp(w.to_f32(), 0.0f32, 1.0f32)
+                if f <= 0.0f32 { .PhysicsDriven } else if f >= 1.0f32 { .FullRootMotion } else { .BlendedRootMotion { weight: f } }
+            }
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+/// Steps multi-seat Enhanced Input (`W11-3`) from `a.controls` (or zeroed frames when a blocking
+/// sequence is holding gameplay input). Zero allocations when `.None`.
+fn Arcade.step_enhanced_input_pre(mut a: Arcade, tick: u32, input_held: bool) {
+    let .Some(ei) = a.enhanced_input.take() else { return }
+    let own = ei.edit()
+    if input_held {
+        let total = own[0u64].len()
+        for i in 0u64..total {
+            let seat = own[0u64].seat_at(i)
+            own[0u64].step_seat(EnhancedInputFrame.new(tick, seat))
+        }
+    } else {
+        a.controls.step_enhanced_seats(mut own[0u64], tick)
+    }
+    a.enhanced_input = .Some(move ei)
+}
+
+/// Removes temporary `"__pe.*"` bridge entries from `a.runtime.sound_rt.parameters`.
+/// Zero allocations when no `"__pe.*"` entries are present.
+fn Arcade.clear_frame_runtime_bridge(mut a: Arcade) {
+    let params = a.runtime.sound_rt.parameters
+    let has_bridge = false
+    for i in 0u64..params.len() {
+        if params.key_at(i) is .Some(k) && k.starts_with("__pe.") {
+            has_bridge = true
+            break
+        }
+    }
+    if !has_bridge { return }
+    let kept = pe_codec.SortedMap.new<f32>()
+    for i in 0u64..params.len() {
+        let .Some(k) = params.key_at(i) else { continue }
+        if k.starts_with("__pe.") { continue }
+        let .Some(v) = params.val_at_view(i) else { continue }
+        let _ = kept.insert(k.to_owned(), v)
+    }
+    a.runtime.sound_rt.parameters = move kept
+}
+
+/// Publishes read-only Enhanced Input, Mover 2.0, and ArchetypeEcs telemetry
+/// into `pe.VALUE_SOUND_PARAMETERS` under reserved `"__pe.*"` keys for the script step, then
+/// cleared at the top of `step_post_scripts`. Complete no-op (0 allocs) on legacy scenes.
+fn Arcade.publish_frame_runtime_bridge(mut a: Arcade) {
+    if a.enhanced_input is .None && a.movers is .None && a.archetype_ecs is .None {
+        return
+    }
+    a.clear_frame_runtime_bridge()
+    if a.enhanced_input is .Some(ei_cow) {
+        let seats = ei_cow.view()
+        let n_seats = seats.len()
+        for si in 0u64..n_seats {
+            let seat = seats.seat_at(si)
+            let .Some(st) = seats.get(seat) else { continue }
+            for ai in 0u64..st.samples.len() {
+                let .Some(aname) = st.samples.key_at(ai) else { continue }
+                let .Some(sm) = st.samples.val_at_view(ai) else { continue }
+                let v3 = sm.value.as_vec3()
+                let _ = a.runtime.sound_rt.parameters.insert("__pe.ei.${seat}.${aname}.x", v3.x)
+                let _ = a.runtime.sound_rt.parameters.insert("__pe.ei.${seat}.${aname}.y", v3.y)
+                let _ = a.runtime.sound_rt.parameters.insert("__pe.ei.${seat}.${aname}.z", v3.z)
+                let _ = a.runtime.sound_rt.parameters.insert("__pe.ei.${seat}.${aname}.ev", arcade_trigger_event_code(sm.event).to_f32())
+                let _ = a.runtime.sound_rt.parameters.insert("__pe.ei.${seat}.${aname}.p", sm.progress)
+            }
+        }
+    }
+    if a.movers is .Some(mv_map) {
+        for i in 0u64..mv_map.len() {
+            let .Some(id) = mv_map.key_at(i) else { continue }
+            let .Some(st_cow) = mv_map.val_at_view(i) else { continue }
+            let _ = a.runtime.sound_rt.parameters.insert("__pe.mv.${id}.mode", st_cow.view().mode.tag().to_f32())
+        }
+    }
+    if a.archetype_ecs is .Some(ecs_cow) {
+        let _ = a.runtime.sound_rt.parameters.insert("__pe.ecs.cnt", ecs_cow.view().alive_count.to_f32())
+    }
+}
+
+/// Intercepts reserved `"__pe.*"` runtime directives emitted by `pe.Frame` scripts (via `OP_EVENT`)
+/// before audio/events/physics run, leaving ordinary gameplay events untouched.
+fn Arcade.consume_script_runtime_directives(mut a: Arcade) -> Result<(), str> {
+    let has_dir = false
+    for i in 0u64..a.effects.signals.len() {
+        if a.effects.signals[i].kind.starts_with("__pe.") {
+            has_dir = true
+            break
+        }
+    }
+    if !has_dir { return .Ok(()) }
+
+    let incoming = std.mem.replace(mut a.effects.signals, Vec.new<ScriptSignal>())
+    for i in 0u64..incoming.len() {
+        let kind = incoming[i].kind.clone()
+        let detail = incoming[i].detail_json.clone()
+        if !kind.starts_with("__pe.") {
+            a.effects.signals.push(ScriptSignal { kind: move kind, detail_json: move detail })
+            continue
+        }
+        let parsed = match json_parse(detail) {
+            .Ok(v) => move v
+            .Err(why) => return .Err("${kind}: invalid JSON payload (${why})")
+        }
+        if kind.starts_with("__pe.physics_field.") {
+            let _ = a.consume_physics_field_directive(kind, parsed)?
+        } else if kind == "__pe.input.push" {
+            let .Some(ctx_id) = arcade_json_str(parsed, "context") else { return .Err("__pe.input.push: missing context") }
+            let seat = arcade_json_u32(parsed, "seat", 0u32)
+            let prio: Option<i32> = match parsed.get_view("priority") {
+                .Some(pv) => match pv.as_i64() { .Some(n) => .Some(n.to_i32()), .None => .None }
+                .None => .None
+            }
+            a.push_input_context_by_id(seat, ctx_id, prio)?
+        } else if kind == "__pe.input.pop" {
+            let .Some(ctx_id) = arcade_json_str(parsed, "context") else { return .Err("__pe.input.pop: missing context") }
+            let seat = arcade_json_u32(parsed, "seat", 0u32)
+            let _ = a.pop_input_context(seat, ctx_id)
+        } else if kind == "__pe.mover.input" {
+            let .Some(id) = arcade_json_str(parsed, "id") else { return .Err("__pe.mover.input: missing id") }
+            let default_sync: RootMotionSyncMode = match a.mover_sync_modes {
+                .Some(sm) => sm.view().get_cloned(id) ?? RootMotionSyncMode.PhysicsDriven
+                .None => RootMotionSyncMode.PhysicsDriven
+            }
+            let inp = MoverInput {
+                move_dir: arcade_json_f32_3(parsed, "move", [0.0f32, 0.0f32, 0.0f32])
+                stick_xy: arcade_json_f32_2(parsed, "stick", [0.0f32, 0.0f32])
+                look_yaw: arcade_json_f32(parsed, "yaw", 0.0f32)
+                look_pitch: arcade_json_f32(parsed, "pitch", 0.0f32)
+                jump_pressed: arcade_json_bool(parsed, "jumpPressed", false)
+                jump_held: arcade_json_bool(parsed, "jumpHeld", false)
+                crouch_held: arcade_json_bool(parsed, "crouch", false)
+                sprint_held: arcade_json_bool(parsed, "sprint", false)
+                climb_grab: arcade_json_bool(parsed, "climbGrab", false)
+                climb_drop: arcade_json_bool(parsed, "climbDrop", false)
+                sync_mode: arcade_parse_sync_mode(parsed, default_sync)
+            }
+            a.set_mover_input(id, inp)
+            if parsed.get_view("rootDelta") is .Some(.List { items }) && items.len() >= 3u64 {
+                let rx = match items[0u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
+                let ry = match items[1u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
+                let rz = match items[2u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
+                let dyaw = if items.len() >= 4u64 {
+                    match items[3u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
+                } else { 0.0f32 }
+                a.set_mover_root_delta(id, RootMotionDelta.new([rx, ry, rz], dyaw))
+            }
+        } else if kind == "__pe.softbody.impulse" {
+            let .Some(id) = arcade_json_str(parsed, "id") else { return .Err("__pe.softbody.impulse: missing id") }
+            let imp = arcade_json_f32_3(parsed, "impulse", [0.0f32, 0.0f32, 0.0f32])
+            a.apply_softbody_impulse(id, imp)?
+        } else if kind == "__pe.softbody.vertex_impulse" {
+            let .Some(id) = arcade_json_str(parsed, "id") else { return .Err("__pe.softbody.vertex_impulse: missing id") }
+            let vtx = arcade_json_u32(parsed, "vertex", 0u32)
+            let imp = arcade_json_f32_3(parsed, "impulse", [0.0f32, 0.0f32, 0.0f32])
+            a.apply_softbody_vertex_impulse(id, vtx, imp)?
+        } else if kind == "__pe.ecs.spawn" {
+            let count = arcade_json_u32(parsed, "count", 1u32).to_u64()
+            if count > 0u64 {
+                let p = arcade_json_f32_3(parsed, "position", [0.0f32, 0.0f32, 0.0f32])
+                let v = arcade_json_f32_3(parsed, "velocity", [0.0f32, 0.0f32, 0.0f32])
+                let ac = arcade_json_f32_3(parsed, "accel", [0.0f32, 0.0f32, 0.0f32])
+                let updated_existing = false
+                if count == 1u64 {
+                    if arcade_json_str(parsed, "bind") is .Some(actor_id) && !actor_id.is_empty() {
+                        if a.ecs_entity_bindings is .Some(bcow) {
+                            let existing_ent: Option<EcsEntity> = .None
+                            let bv = bcow.view()
+                            for bi in 0u64..bv.len() {
+                                if bv[bi].1 == actor_id { existing_ent = .Some(bv[bi].0); break }
+                            }
+                            if existing_ent is .Some(ent) {
+                                if a.archetype_ecs.take() is .Some(ecs) {
+                                    let own = ecs.edit()
+                                    if own[0u64].is_alive(ent) {
+                                        let _ = own[0u64].set_vec4(ent, ECS_COMP_POSITION, EcsVec4.new(p[0u64], p[1u64], p[2u64], 1.0f32))
+                                        let _ = own[0u64].set_vec4(ent, ECS_COMP_VELOCITY, EcsVec4.new(v[0u64], v[1u64], v[2u64], 0.0f32))
+                                        let _ = own[0u64].set_vec4(ent, ECS_COMP_ACCEL, EcsVec4.new(ac[0u64], ac[1u64], ac[2u64], 0.0f32))
+                                        let _ = own[0u64].set_vec4(ent, ECS_COMP_BOUNDS, EcsVec4.new(p[0u64], p[1u64], p[2u64], 0.5f32))
+                                        updated_existing = true
+                                    }
+                                    a.archetype_ecs = .Some(move ecs)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !updated_existing {
+                    let pos_list = Vec.with_capacity<EcsVec4>(count)
+                    let vel_list = Vec.with_capacity<EcsVec4>(count)
+                    let acc_list = Vec.with_capacity<EcsVec4>(count)
+                    for _ in 0u64..count {
+                        pos_list.push(EcsVec4.new(p[0u64], p[1u64], p[2u64], 1.0f32))
+                        vel_list.push(EcsVec4.new(v[0u64], v[1u64], v[2u64], 0.0f32))
+                        acc_list.push(EcsVec4.new(ac[0u64], ac[1u64], ac[2u64], 0.0f32))
+                    }
+                    let spawned = a.ecs_spawn_movers(pos_list.view_of(), vel_list.view_of(), acc_list.view_of())?
+                    if count == 1u64 && !spawned.is_empty() {
+                        if arcade_json_str(parsed, "bind") is .Some(actor_id) && !actor_id.is_empty() {
+                            a.ecs_bind_entity(spawned[0u64], actor_id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn parse_player_seat_str(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    if s == "true" { return .Some(0u32) }
+    if s == "false" || s.is_empty() { return .None }
+    if (try std.num.parse_u32(s)).ok() is .Some(seat) && seat < 16u32 {
+        return .Some(seat)
+    }
+    .None
+}
+
+priv fn mover_entity_player_seat(e: Entity) -> Option<u32> {
+    if e.custom_json.get_view("playerControl") is .Some(raw) {
+        return parse_player_seat_str(raw)
+    }
+    if e.plugin_data.get_view("mover.playerControl") is .Some(raw) {
+        return parse_player_seat_str(raw)
+    }
+    for i in 0u64..e.tags.len() {
+        let t = e.tags[i]
+        if t == "player" || t == "playerControl" || t == "player_control" || t == "mover.player" {
+            return .Some(0u32)
+        }
+        if t.starts_with("seat:") && t.len() > 5u64 {
+            let b: [u8] = t
+            let tail = std.text.from_utf8_lossy(b[5u64..b.len()])
+            if (try std.num.parse_u32(tail)).ok() is .Some(seat) && seat < 16u32 {
+                return .Some(seat)
+            }
+        }
+        if t.starts_with("player") && t.len() > 6u64 {
+            let b: [u8] = t
+            let tail = std.text.from_utf8_lossy(b[6u64..b.len()])
+            if (try std.num.parse_u32(tail)).ok() is .Some(pnum) && pnum >= 1u32 && pnum <= 16u32 {
+                return .Some(pnum - 1u32)
+            }
+        }
+    }
+    .None
+}
+
+priv fn arcade_set_graph_param(mut list: Vec<NamedWeight>, name: str, value: f32) {
+    for i in 0u64..list.len() {
+        if list[i].name == name {
+            list[i].value = value
+            return
+        }
+    }
+    list.push(NamedWeight { name: name.clone(), value })
+    sort_named_weights(mut list)
+}
+
+priv fn Arcade.default_player_mover_input(
+    a: Arcade,
+    seat: u32,
+    cur_yaw: f32,
+    sync_mode: RootMotionSyncMode,
+) -> MoverInput {
+    let inp = MoverInput.default()
+    inp.sync_mode = sync_mode
+    inp.look_yaw = cur_yaw
+    if a.runtime.sequences.skip_isolation.held_input {
+        return inp
+    }
+    let mx: f32 = 0.0f32
+    let my: f32 = 0.0f32
+    let jump_pressed = false
+    let jump_held = false
+    let crouch_held = false
+    let sprint_held = false
+    let climb_grab = false
+    let climb_drop = false
+
+    // 1. Prefer Enhanced Input actions when active on `seat`.
+    if a.enhanced_input is .Some(ei_cow) {
+        if ei_cow.view().get(seat) is .Some(st) {
+            let mv = st.value("move").as_axis2d()
+            if std.f32.abs(mv.x) > 1.0e-5f32 || std.f32.abs(mv.y) > 1.0e-5f32 {
+                mx = mv.x
+                my = mv.y
+            }
+            let js = st.sample("jump")
+            if js.event == .Triggered { jump_pressed = true }
+            if js.actuated { jump_held = true }
+            if st.sample("crouch").actuated { crouch_held = true }
+            if st.sample("sprint").actuated { sprint_held = true }
+            if st.sample("climb").actuated || st.sample("climbGrab").actuated { climb_grab = true }
+            if st.sample("climbDrop").actuated { climb_drop = true }
+        }
+    }
+
+    // 2. Fallback to standard `ControlsState` axes/buttons for `seat`.
+    if std.f32.abs(mx) <= 1.0e-5f32 && std.f32.abs(my) <= 1.0e-5f32 {
+        mx = a.controls.seat_axis(seat, "moveX")
+        my = a.controls.seat_axis(seat, "moveY")
+    }
+    if seat == 0u32 && a.controls.seat_axes.is_empty() {
+        if a.controls.pressed("jump") { jump_pressed = true }
+        if a.controls.is_held("jump") { jump_held = true }
+        if a.controls.is_held("crouch") { crouch_held = true }
+        if a.controls.is_held("sprint") { sprint_held = true }
+        if a.controls.is_held("climb") || a.controls.is_held("climbGrab") { climb_grab = true }
+        if a.controls.is_held("climbDrop") { climb_drop = true }
+    } else {
+        let jv = a.controls.seat_axis(seat, "jump") > 0.5f32
+        if jv {
+            jump_held = true
+            let was_down = match a.controls.previous_seats.get(seat) {
+                .Some(prev) => (prev.get_cloned("jump") ?? 0i64) > 500i64
+                .None => false
+            }
+            if !was_down { jump_pressed = true }
+        }
+        if a.controls.seat_axis(seat, "crouch") > 0.5f32 { crouch_held = true }
+        if a.controls.seat_axis(seat, "sprint") > 0.5f32 { sprint_held = true }
+        if a.controls.seat_axis(seat, "climb") > 0.5f32 || a.controls.seat_axis(seat, "climbGrab") > 0.5f32 { climb_grab = true }
+        if a.controls.seat_axis(seat, "climbDrop") > 0.5f32 { climb_drop = true }
+    }
+
+    inp.move_dir = [mx, 0.0f32, my]
+    inp.stick_xy = [mx, my]
+    if mx * mx + my * my > 1.0e-6f32 {
+        inp.look_yaw = std.f32.atan2(mx, my)
+    }
+    inp.jump_pressed = jump_pressed
+    inp.jump_held = jump_held
+    inp.crouch_held = crouch_held
+    inp.sprint_held = sprint_held
+    inp.climb_grab = climb_grab
+    inp.climb_drop = climb_drop
+    inp
+}
+
+/// Steps all active Mover 2.0 character controllers (`W11-4`), updates non-body poses & SDK
+/// positions, and synchronizes `Locomotion.sync_from_mover` + anim graph parameters BEFORE
+/// animation state machines & pose search evaluate on the same tick.
+fn Arcade.step_movers(mut a: Arcade, dt: f32, tick: u32) -> Result<(), str> {
+    let .Some(movers_map) = a.movers.take() else { return .Ok(()) }
+    let n = movers_map.len()
+    let ids = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        ids.push((movers_map.key_at(i) ?? "").to_owned())
+    }
+    let vals = movers_map.edit_vals()
+    for i in 0u64..n {
+        let id = ids[i].clone()
+        if a.runtime.frozen_actor(id) { continue }
+        if a.actor_index(id) is .Some(ai) && !a.sdk.actor(ai).active { continue }
+        let default_sync: RootMotionSyncMode = match a.mover_sync_modes {
+            .Some(sm) => sm.view().get_cloned(id) ?? .PhysicsDriven
+            .None => .PhysicsDriven
+        }
+        let custom_inp: Option<MoverInput> = match a.mover_inputs {
+            .Some(im) => im.get_cloned(id)
+            .None => .None
+        }
+        let inp: MoverInput = match custom_inp {
+            .Some(custom) => custom
+            .None => {
+                let player_seat: Option<u32> = match a.mover_player_seats {
+                    .Some(ps) => ps.view().get_cloned(id)
+                    .None => .None
+                }
+                match player_seat {
+                    .Some(seat) => a.default_player_mover_input(seat, vals[i].view().yaw, default_sync)
+                    .None => {
+                        let d = MoverInput.default()
+                        d.sync_mode = default_sync
+                        d
+                    }
+                }
+            }
+        }
+        let rdelta: RootMotionDelta = match a.mover_root_deltas {
+            .Some(rm) => rm.get_cloned(id) ?? RootMotionDelta.none()
+            .None => RootMotionDelta.none()
+        }
+        let (has_body, _) = a.physics.find_body(id)
+        let body_opt: Option<str> = if has_body { .Some(id.clone()) } else { .None }
+        let own = vals[i].edit()
+        let out = own[0u64].step_in_physics(
+            mut a.physics,
+            a.terrain,
+            body_opt,
+            a.water_y,
+            [0.0f32, 0.0f32, 0.0f32],
+            inp,
+            rdelta,
+            dt,
+        )?
+        own[0u64].tick = tick
+        if !has_body {
+            let yaw_q = arcade_yaw_quat(out.facing_yaw)
+            if a.poses.ref_of(id) is .Some(who) {
+                let _ = a.poses.place(who, out.feet_position, yaw_q)
+            }
+        }
+        // Sync `Locomotion.sync_from_mover` (for motion-matched actors) and animation graph
+        // parameters (`speed`, `grounded`, `crouch`, `mode`) for anim-graph actors on the SAME tick!
+        let has_loco_model = a.timelines.require_locomotion(id) is .Ok(_)
+        let has_existing_loco = match a.poses.get_view(id) {
+            .Some(p) => match p.look.animation {
+                .Some(ac) => {
+                    let av: view Animation = ac.view()
+                    av.locomotion is .Some(_)
+                }
+                .None => false
+            }
+            .None => false
+        }
+        let has_anim_graph = a.runtime.anim_graphs.contains(id)
+        if has_loco_model || has_existing_loco || has_anim_graph {
+            let hspeed = std.f32.sqrt(
+                out.desired_linear_vel[0u64] * out.desired_linear_vel[0u64]
+                + out.desired_linear_vel[2u64] * out.desired_linear_vel[2u64],
+            )
+            let grounded_f = if out.grounded { 1.0f32 } else { 0.0f32 }
+            let crouch_f = if out.mode == .Crouching { 1.0f32 } else { 0.0f32 }
+            let mode_f = out.mode.tag().to_f32()
+            if a.poses.ref_of(id) is .Some(who) {
+                let _ = a.poses.edit(who, |mut look: ActorLook| -> () {
+                    let anim = match look.animation.take() {
+                        .Some(ac) => move ac
+                        .None => std.Cow.new(Animation {})
+                    }
+                    let aown = anim.edit()
+                    if has_loco_model || has_existing_loco {
+                        let loco = match aown[0u64].locomotion.take() {
+                            .Some(l) => move l
+                            .None => Locomotion.default()
+                        }
+                        loco.sync_from_mover(out)
+                        aown[0u64].locomotion = .Some(move loco)
+                    }
+                    if has_anim_graph {
+                        arcade_set_graph_param(mut aown[0u64].graph_params, "speed", hspeed)
+                        arcade_set_graph_param(mut aown[0u64].graph_params, "grounded", grounded_f)
+                        arcade_set_graph_param(mut aown[0u64].graph_params, "crouch", crouch_f)
+                        arcade_set_graph_param(mut aown[0u64].graph_params, "mode", mode_f)
+                    }
+                    look.animation = .Some(move anim)
+                })
+            }
+        }
+    }
+    a.movers = .Some(move movers_map)
+    a.mover_inputs = .None
+    a.mover_root_deltas = .None
+    .Ok(())
+}
+
+/// Shifts all Mover 2.0 character controller coordinates during floating-origin rebase.
+fn Arcade.shift_movers(mut a: Arcade, offset: [f32; 3]) {
+    let .Some(movers_map) = a.movers.take() else { return }
+    let ox = offset[0u64]
+    let oy = offset[1u64]
+    let oz = offset[2u64]
+    let vals = movers_map.edit_vals()
+    for i in 0u64..vals.len() {
+        let own = vals[i].edit()
+        own[0u64].position = [own[0u64].position[0u64] + ox, own[0u64].position[1u64] + oy, own[0u64].position[2u64] + oz]
+        own[0u64].traj_start = [own[0u64].traj_start[0u64] + ox, own[0u64].traj_start[1u64] + oy, own[0u64].traj_start[2u64] + oz]
+        own[0u64].traj_apex = [own[0u64].traj_apex[0u64] + ox, own[0u64].traj_apex[1u64] + oy, own[0u64].traj_apex[2u64] + oz]
+        own[0u64].traj_end = [own[0u64].traj_end[0u64] + ox, own[0u64].traj_end[1u64] + oy, own[0u64].traj_end[2u64] + oz]
+        own[0u64].climb_point = [own[0u64].climb_point[0u64] + ox, own[0u64].climb_point[1u64] + oy, own[0u64].climb_point[2u64] + oz]
+        if own[0u64].water_surface_y > MOVER_NO_WATER * 0.5f32 {
+            own[0u64].water_surface_y += oy
+        }
+    }
+    a.movers = .Some(move movers_map)
+}

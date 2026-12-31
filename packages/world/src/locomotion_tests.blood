@@ -1,0 +1,252 @@
+/// Tests of `locomotion.blood`.
+namespace world
+
+test "toe_plant_is_optional_bounded_and_keeps_legacy_requests_stable" {
+    let default_req = LocomotionRequest.default()
+    assert default_req.toe_plant == 1.0f32
+    assert default_req.validate() is .Ok(_)
+    let jb = JsonBuf.with_capacity(256u64)
+    push_locomotion_request_json(mut jb, default_req)
+    let text = jb.into_str()
+    assert !text.contains("toePlant")
+    assert !text.contains("velocity")
+    assert !text.contains("transitionMode")
+
+    let parsed = LocomotionRequest.from_json_value(std.json.Value.parse("{\"toePlant\":0.4}")?)
+    assert parsed is .Ok(q) && q.toe_plant == 0.4f32 && q.validate() is .Ok(_)
+    let jb2 = JsonBuf.with_capacity(256u64)
+    if parsed is .Ok(q2) { push_locomotion_request_json(mut jb2, q2) }
+    assert jb2.into_str().contains("\"toePlant\":0.4")
+
+    let bad = LocomotionRequest.default()
+    bad.toe_plant = 1.5f32
+    assert bad.validate() is .Err(_)
+    bad.toe_plant = -0.1f32
+    assert bad.validate() is .Err(_)
+}
+
+test "match_selects_pose_phase_and_graph_restarts_the_clip" {
+    let db = test_motion_db()
+    let .Ok(idx) = MotionIndex.new(db) else { assert false; return }
+
+    let q_match = LocomotionRequest.default()
+    q_match.mode = .Match
+    q_match.velocity = .Some([0.0f32, 0.0f32, 4.2f32])
+    let .Ok(m_sel) = idx.select(q_match, .Some("walk"), 0.5f32, 1.0f32) else { assert false; return }
+    assert m_sel.clip == "run" && m_sel.jump && m_sel.candidates > 1u64
+
+    let q_graph = LocomotionRequest.default()
+    q_graph.mode = .Graph
+    q_graph.velocity = .Some([0.0f32, 0.0f32, 4.2f32])
+    let .Ok(g_sel) = idx.select(q_graph, .Some("walk"), 0.5f32, 1.0f32) else { assert false; return }
+    assert g_sel.clip == "run" && g_sel.frame == 0u64 && g_sel.seconds == 0.0f32 && g_sel.jump
+}
+
+test "future_path_breaks_an_identical_pose_and_stride_tie" {
+    let rig = test_sample_rig()
+    let left_turn = GaitTrack {
+        kind: .Cycle, looping: true, rig: rig.clone_rig(), follow_joint: []
+        samples: [
+            GaitSample { path: [0i32, 0i32, 0i32], pose: [[0i16, 950i16, 0i16], [-120i16, 0i16, 0i16], [120i16, 0i16, 0i16], [0i16, 1650i16, 0i16]], contacts: 3u8 },
+            GaitSample { path: [180i32, 750i32, 200i32], pose: [[0i16, 950i16, 0i16], [-120i16, 0i16, 0i16], [120i16, 0i16, 0i16], [0i16, 1650i16, 0i16]], contacts: 3u8 },
+            GaitSample { path: [0i32, 1500i32, 0i32], pose: [[0i16, 950i16, 0i16], [-120i16, 0i16, 0i16], [120i16, 0i16, 0i16], [0i16, 1650i16, 0i16]], contacts: 3u8 },
+        ]
+    }
+    let right_turn = GaitTrack {
+        kind: .Cycle, looping: true, rig: rig.clone_rig(), follow_joint: []
+        samples: [
+            GaitSample { path: [0i32, 0i32, 0i32], pose: [[0i16, 950i16, 0i16], [-120i16, 0i16, 0i16], [120i16, 0i16, 0i16], [0i16, 1650i16, 0i16]], contacts: 3u8 },
+            GaitSample { path: [-180i32, 750i32, -200i32], pose: [[0i16, 950i16, 0i16], [-120i16, 0i16, 0i16], [120i16, 0i16, 0i16], [0i16, 1650i16, 0i16]], contacts: 3u8 },
+            GaitSample { path: [0i32, 1500i32, 0i32], pose: [[0i16, 950i16, 0i16], [-120i16, 0i16, 0i16], [120i16, 0i16, 0i16], [0i16, 1650i16, 0i16]], contacts: 3u8 },
+        ]
+    }
+    let db = pe_codec.SortedMap.new<MotionClip>()
+    let _ = db.insert("a_left", MotionClip { seconds: 1.0f32, markers: [], root: [], locomotion: .Some(move left_turn) })
+    let _ = db.insert("b_right", MotionClip { seconds: 1.0f32, markers: [], root: [], locomotion: .Some(move right_turn) })
+    let .Ok(idx) = MotionIndex.new(db) else { assert false; return }
+
+    let q = LocomotionRequest.default()
+    q.velocity = .Some([0.0f32, 0.0f32, 1.5f32])
+    q.path = .Some([[-0.08f32, 0.3f32], [-0.15f32, 0.6f32], [-0.14f32, 1.05f32]])
+    let .Ok(sel) = idx.select(q, .None, 0.0f32, 1.0f32) else { assert false; return }
+    assert sel.clip == "b_right"
+}
+
+/// Pure-Venom test harness mirroring `tests/plugins/model_locomotion.py` (`scene()` + `native()`):
+/// moving, rotating, and tilted kinematic `"deck"` + unbodied `"runner"` stepping through
+/// ticks 12, 66, 89, 107, 118, 141, 171, 204 with velocity omission, support inference,
+/// clip transitions (`idle` -> `walk` -> `run` -> `idle`), `"deck"` foot contacts, and
+/// bit-exact snapshot/restore replay!
+priv struct DeckRunnerModule {
+    z: f64
+    walk_speed: f64
+    run_speed: f64
+}
+
+impl GameplayModule for DeckRunnerModule {
+    fn abi_tag(_m: DeckRunnerModule) -> ScriptAbiTag {
+        ScriptAbiTag.new("deck_runner.test", "1", SCRIPT_FLAG_DETERMINISTIC)
+    }
+    fn module_id(_m: DeckRunnerModule) -> str { "deck_runner.test" }
+    fn clone_module(m: DeckRunnerModule) -> DeckRunnerModule {
+        DeckRunnerModule { z: m.z, walk_speed: m.walk_speed, run_speed: m.run_speed }
+    }
+    fn snapshot_state_json(m: DeckRunnerModule) -> str {
+        "{\"z\":${m.z},\"walkSpeed\":${m.walk_speed},\"runSpeed\":${m.run_speed}}"
+    }
+    fn restore_state_json(mut m: DeckRunnerModule, json: str) -> Result<(), ScriptError> {
+        if (try std.json.Value.parse(json)) is .Ok(v) {
+            if v.get_view("z") is .Some(zv) { if zv.as_f64() is .Some(n) { m.z = n } }
+            if v.get_view("walkSpeed") is .Some(wv) { if wv.as_f64() is .Some(n) { m.walk_speed = n } }
+            if v.get_view("runSpeed") is .Some(rv) { if rv.as_f64() is .Some(n) { m.run_speed = n } }
+        }
+        .Ok(())
+    }
+    fn step(mut m: DeckRunnerModule, mut ctx: HookCtx) -> Result<(), ScriptError> {
+        let t = ctx.view.tick.to_i64()
+        let speed = 0.0f64
+        if t > 24i64 && t <= 92i64 { speed = m.walk_speed }
+        if t > 92i64 && t <= 143i64 { speed = m.run_speed }
+        if t > 143i64 && t <= 181i64 { speed = m.walk_speed }
+        let z2 = m.z + speed / 60.0f64
+        m.z = z2
+        let tf = t.to_f64()
+        let angle = tf * 0.003f64
+        let c = std.f64.cos(angle)
+        let d = std.f64.sin(angle)
+        let x = tf * 0.008f64
+        let a = std.f64.sin(angle * 0.5f64)
+        let b = std.f64.cos(angle * 0.5f64)
+        let p = std.f64.sin(0.05f64)
+        let q = std.f64.cos(0.05f64)
+        let y = 1.15f64 + 0.16f64 / std.f64.cos(0.1f64) - z2 * std.f64.sin(0.1f64) / std.f64.cos(0.1f64)
+        let rx = x + z2 * d
+        let rz = z2 * c
+        let bp = b * p
+        let aq = a * q
+        let nap = -a * p
+        let bq = b * q
+        let has_vel = t == 1i64 || (t > 24i64 && t <= 181i64 && (t < 55i64 || t > 76i64))
+        let loco_json = if has_vel {
+            let vx = speed * d
+            let vz = speed * c
+            "{\"locomotion\":{\"facing\":[${d},${c}],\"interval\":5,\"fade\":0.14,\"maxPin\":0.36,\"velocity\":[${vx},0,${vz}]}}"
+        } else {
+            "{\"locomotion\":{\"facing\":[${d},${c}],\"interval\":5,\"fade\":0.14,\"maxPin\":0.36}}"
+        }
+        let r_ch = ActorChange.none()
+        r_ch.translation = .Some([rx.to_f32(), y.to_f32(), rz.to_f32()])
+        r_ch.rotation = .Some([0.0f32, a.to_f32(), 0.0f32, b.to_f32()])
+        r_ch.animation_json = .Some(move loco_json)
+        ctx.wish_actor("runner", move r_ch)
+
+        let d_ch = ActorChange.none()
+        d_ch.translation = .Some([x.to_f32(), 1.15f32, 0.0f32])
+        d_ch.rotation = .Some([bp.to_f32(), aq.to_f32(), nap.to_f32(), bq.to_f32()])
+        ctx.wish_actor("deck", move d_ch)
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: DeckRunnerModule, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: DeckRunnerModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: DeckRunnerModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: DeckRunnerModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: DeckRunnerModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str, _hit: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: DeckRunnerModule, _module_name: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: DeckRunnerModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: DeckRunnerModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: DeckRunnerModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+test "moving_tilted_deck_locomotion_infers_velocity_matches_clips_and_restores_deterministically" {
+    let db = test_motion_db()
+    let settings_json = test_motion_settings_json(db)
+
+    let sc = SceneData.new("main")
+    let runner = Entity.new("runner", "Runner")
+    runner.transform.translation = [0.0f32, 1.63f32, -3.1f32]
+    runner.driver = .Some(Driver {})
+    let rv = VisualSpec.default()
+    rv.kind = "model"
+    rv.asset = .Some("walker")
+    rv.clip = .Some("idle")
+    runner.visual = .Some(move rv)
+    sc.entities.push(move runner)
+
+    let deck = Entity.new("deck", "Deck")
+    deck.transform.translation = [0.0f32, 1.15f32, 0.0f32]
+    let db_body = Body.default()
+    db_body.kind = .Kinematic
+    db_body.terrain = false
+    db_body.shape = .Box { half_extents: [2.1f32, 0.16f32, 8.0f32] }
+    deck.body = .Some(move db_body)
+    sc.entities.push(move deck)
+
+    let g = Game.default("loco", "Loco")
+    g.tick_limit = 500u32
+    g.terrain = .Some(Terrain.flat(0.0f32))
+    let proj = Project.new(move g, move sc)
+    let _ = proj.assets.insert("walker", Asset {
+        digest: "0000000000000000000000000000000000000000000000000000000000000000"
+        format: "model", source: "assets/walker.glb", license: "CC0", author: "Test"
+        distribute: false, bytes: 1024u64, settings: move settings_json, surface: .None
+    })
+
+    let mod0 = DeckRunnerModule { z: -3.1f64, walk_speed: 1.5f64, run_speed: 4.2f64 }
+    let .Ok(run) = Run.from_project(proj, "", move mod0) else { assert false; return }
+
+    let ticks: [u32; 8] = [12u32, 66u32, 89u32, 107u32, 118u32, 141u32, 171u32, 204u32]
+    let cur_t: u32 = 0u32
+    let dig_107 = ""
+    let dig_204 = ""
+    let clip_66 = ""
+    let clip_118 = ""
+    let clip_204 = ""
+    let saved_opt: Option<Run<DeckRunnerModule, NoPlugins>> = .None
+
+    for ti in 0u64..ticks.len() {
+        let target = ticks[ti]
+        assert run.step_n(target - cur_t) is .Ok(_)
+        cur_t = target
+        let .Some(shown_json) = run.state.play.shown_json("runner") else { assert false; return }
+        let row = std.json.Value.parse(shown_json)?
+        let .Some(anim_v) = row.get_view("animation") else { assert false; return }
+        let .Some(gait_v) = anim_v.get_view("locomotion") else { assert false; return }
+        let .Some(req_v) = gait_v.get_view("request") else { assert false; return }
+        if target == 12u32 || target == 66u32 || target == 204u32 {
+            assert req_v.get_view("velocity") is .None
+            let .Some(.List { items: vel }) = gait_v.get_view("velocity") else { assert false; return }
+            let vx = vel[0u64].as_f64() ?? 99.0
+            let vz = vel[2u64].as_f64() ?? 99.0
+            let spd = std.f64.sqrt(vx * vx + vz * vz)
+            let expected = if target == 66u32 { 1.5 } else { 0.0 }
+            assert std.f64.abs(spd - expected) < 0.001
+        }
+        if gait_v.get_view("feet") is .Some(.List { items: feet }) {
+            assert feet.len() > 0u64
+            for fi in 0u64..feet.len() {
+                assert feet[fi].get_view("support") is .Some(.Str { value: s }) && s == "deck"
+            }
+        } else {
+            assert false
+        }
+        let clip_s = match row.get_view("clip") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if target == 66u32 { clip_66 = clip_s.clone() }
+        if target == 118u32 { clip_118 = clip_s.clone() }
+        if target == 204u32 { clip_204 = clip_s.clone(); dig_204 = run.digest() }
+        if target == 107u32 {
+            dig_107 = run.digest()
+            let .Ok(forked) = run.fork(target) else { assert false; return }
+            std.test.assert_eq("fork tick", forked.state.tick, 107u32)
+            saved_opt = .Some(move forked)
+        }
+    }
+    std.test.assert_eq("clip at 66", clip_66, "walk")
+    std.test.assert_eq("clip at 118", clip_118, "run")
+    std.test.assert_eq("clip at 204", clip_204, "idle")
+
+    // Restore snapshot at tick 107 and replay 97 ticks -> exact same digest at 204!
+    let .Some(restored) = move saved_opt else { assert false; return }
+    std.test.assert_eq("digest at 107", restored.digest(), dig_107)
+    assert restored.step_n(97u32) is .Ok(_)
+    std.test.assert_eq("replayed digest at 204", restored.digest(), dig_204)
+}

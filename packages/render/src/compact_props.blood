@@ -1,0 +1,417 @@
+/// Props that stand still, kept as short records and drawn straight from them.
+namespace pe_render
+
+// Keep one index per actor. A stationary prop may only become eligible
+// after its model has loaded or a hidden placement becomes visible.
+priv const PROP_EXCLUDED: u64 = 0xffff_ffff_ffff_ffffu64
+priv const PROP_WAITING: u64 = std.u64.MAX - 1u64
+
+fn CompactProps.new() -> CompactProps { CompactProps { slots: [], rows: [] } }
+
+fn CompactProps.clear(mut p: CompactProps) {
+    p.slots.clear()
+    p.rows.clear()
+}
+
+fn CompactProps.fit(mut p: CompactProps, actors: [SceneActor], models: [DrawModel]) {
+    if p.slots.len() == actors.len() { return }
+    p.clear()
+    let count = 0u64
+    for i in 0u64..actors.len() {
+        let a: view SceneActor = actors[i]
+        let eligible = a.state is .None && !a.roams && a.posed is .None && a.parts.len() == 1u64
+            && a.parts[0u64].broken is .None && !a.parts[0u64].held
+            && a.parts[0u64].model.to_u64() < models.len()
+            && models[a.parts[0u64].model.to_u64()].pieces.len() == 1u64
+            && !models[a.parts[0u64].model.to_u64()].rigged
+            && models[a.parts[0u64].model.to_u64()].strand_pixels == 0.0f32
+        if eligible {
+            p.slots.push(PROP_WAITING)
+            count += 1u64
+        } else {
+            p.slots.push(PROP_EXCLUDED)
+        }
+    }
+    p.rows.reserve(count)
+}
+
+@inline
+fn CompactProps.slot_of(p: CompactProps, index: u64) -> Option<u64> {
+    if index >= p.slots.len() { return .None }
+    let s = p.slots[index]
+    if s < p.rows.len() { .Some(s) } else { .None }
+}
+
+fn CompactProps.invalidate(mut p: CompactProps, index: u64) {
+    if p.slot_of(index) is .Some(s) { p.rows[s].valid = false }
+}
+
+fn CompactProps.try_store(mut p: CompactProps, index: u64, a: view SceneActor, models: [DrawModel]) {
+    if a.wanders() || a.roams || a.look is .None || !a.visible || a.parts.len() != 1u64 || !(a.posed is .None) {
+        return
+    }
+    let part: view ActorPart = a.parts[0u64]
+    if !part.kept || part.sways || !part.shown || !(part.broken is .None) || part.held || part.pieces.len() != 1u64 {
+        return
+    }
+    let model: view DrawModel = models[part.model.to_u64()]
+    if model.pieces.len() != 1u64 || model.rigged || model.strand_pixels > 0.0f32 { return }
+    let .Some(base) = model.base else { return }
+    if !part.pieces[0u64].ready || !part.pieces[0u64].shows { return }
+    let made: view MadePiece = part.made[0u64]
+    if made.haze || made.bulges || made.custom_masked || made.wind { return }
+    let bounds = part.bounds
+    let center = bounds.center()
+    let half = bounds.half()
+    let own_tag = (a.tag.to_u64() << 32u64).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    let sun_mixed = spread_word(std.num.max(made.stamp ^ own_tag, 1u64))
+    let sun_place = spread_word(made.place ^ own_tag)
+    let prop = CompactProp {
+        slot: part.model.to_u64()
+        bounds
+        center
+        half
+        radius: bounds.radius()
+        base
+        fine_loaded: part.made_for.page
+        fine_step: part.made_for.step
+        has_fine: !(part.made_for.page is .None)
+        start: made.start
+        count: made.count
+        program: made.program
+        light: made.light
+        shadow_master: made.shadow_master
+        master: made.row.custom[0u64]
+        custom_flags: made.row.custom[2u64]
+        opacity: made.row.tint[3u64]
+        family: made.family
+        masked: made.masked
+        deferred: made.deferred
+        clear: made.clear
+        shadow_masked: caster_coverage(made, model.checked_alpha)
+        shade_full: made.shade >= 1.0f32
+        skinned: model.pieces[0u64].skinned
+        texture: made.texture
+        emissive: made.emissive
+        relief: made.relief
+        second: made.second
+        has_asks: !(made.texture is .None && made.emissive is .None && made.relief is .None && made.second is .None)
+        sun_mixed
+        sun_place
+        holes: hole_slot(made)
+        stamp: made.stamp
+        own: own_tag
+        drawn: part.drawn
+        refracts: part.refracts
+        step: part.step
+        casts: part.casts
+        shadow_only: part.shadow_only
+        shade: made.shade > 0.0f32
+        moved: part.moved
+        sort: part.sort_offset
+        solid: false
+        row_slot: part.slot_base
+        slot_synced: false
+        slot_lit: false
+    }
+    let s = p.slots[index]
+    if s == PROP_WAITING {
+        p.slots[index] = p.rows.len()
+        p.rows.push(prop)
+    } else if s < p.rows.len() {
+        p.rows[s] = prop
+    }
+}
+
+fn CompactProps.get(p: CompactProps, index: u64) -> Option<CompactProp> {
+    match p.slot_of(index) {
+        .Some(s) => if p.rows[s].valid { .Some(p.rows[s]) } else { .None }
+        .None => .None
+    }
+}
+
+/// Compact facts about a stationary, single-piece fixed prop (`visual_lists.rs::Prop`, ER-113).
+/// Keeps ONLY hot per-frame frustum/draw/shadow metadata (~192 B instead of embedding the 192 B
+/// `ObjectRow` from `MadePiece`), slashing steady-frame memory bandwidth by >2x; `a.parts[0].made[0]`
+/// supplies the cold `ObjectRow` on the single initial slot-sync frame.
+@derive(Copy)
+struct CompactProp {
+    valid: bool = true
+    slot: u64
+    bounds: PieceBounds
+    center: pe_math.Vec3
+    half: pe_math.Vec3
+    radius: f32
+    base: u32
+    fine_loaded: Option<u32>
+    fine_step: u8
+    has_fine: bool
+    start: u32
+    count: u32
+    program: u32
+    light: u32
+    shadow_master: u32
+    master: u32
+    custom_flags: u32
+    opacity: f32
+    family: u64
+    masked: bool
+    deferred: bool
+    clear: bool
+    shadow_masked: bool
+    shade_full: bool
+    skinned: bool
+    texture: Option<u32>
+    emissive: Option<u32>
+    relief: Option<u32>
+    second: Option<u32>
+    has_asks: bool
+    sun_mixed: u64
+    sun_place: u64
+    /// Its `hole_slot`, and what `sun_mixed` is made of, for one that has any
+    holes: u32
+    stamp: u64
+    own: u64
+    drawn: bool
+    refracts: bool
+    step: u8
+    casts: bool
+    shadow_only: bool
+    shade: bool
+    moved: u32
+    sort: f32
+    solid: bool
+    row_slot: u32
+    slot_synced: bool = false
+    slot_lit: bool = false
+}
+
+priv fn CompactProp.now(p: view CompactProp, f: ListFrame, visible: bool, px: f32, shadow: bool) -> PartNow {
+    let view: view ListView = f.sight.views[0u64]
+    PartNow {
+        eye: view.eye, view_px: view.px, compact: view.compact, at: 0u64, visible, px, diameter: p.radius * 2.0f32, sun: if p.casts { 0x1fu32 } else { 0u32 }, shadow
+        sections: std.u32.MAX, rigged: false, dynamic: false, moved: p.moved, broken: false, rests: true
+    }
+}
+
+/// Authored conventional shadow geometry at the light's sampling density.
+/// The camera's choice is an upper bound. Use the part's diameter, never an
+/// individual wheel or hand: all sections of the model change together.
+fn sun_range(
+    model: DrawModel, piece: u64, camera_step: u8, pixels: f32,
+    base: Option<u32>, loaded: Option<u32>, camera_count: u32,
+) -> Option<(u32, u32, bool)> {
+    let .Some(detail) = model.detail else { return .None }
+    if !std.f32.is_finite(pixels) || pixels <= 0.0f32 { return .None }
+    let coarse = pixels < detail.threshold
+    let (start, count) = if coarse {
+        let .Some(b) = base else { return .None }
+        let p: view ModelPiece = model.pieces[piece]
+        (b + p.first, p.count)
+    } else {
+        let step = model.step(pixels, 255u8)
+        if step <= camera_step { return .None }
+        let .Some(l) = loaded else { return .None }
+        let r = model.range(step, piece)
+        (l + r[0u64], r[1u64])
+    }
+    // Never remove a caster because a section lacks a simpler mesh.
+    if count > 0u32 && count < camera_count { .Some((start, count, coarse)) } else { .None }
+}
+
+@inline
+priv fn compact_threshold(compact: bool, bias: f32) -> f32 {
+    if compact { 1.23f32 * bias } else { 1.0f32 }
+}
+
+priv fn model_threshold(view: view ListView, bias: f32) -> f32 {
+    compact_threshold(view.compact, bias)
+}
+
+/// Texels of a distant sun map that count as one pixel when a caster picks its detail. Levels are
+/// measured on a sharp screen, where a place may be off by one pixel. A lookup in these maps never
+/// shows so sharp an edge: its narrowest filter reaches 1.15 texels to both sides.
+const CASTER_TEXELS_PER_PIXEL: f32 = 2.0f32
+
+/// By how much the size of a caster in texels is divided before its detail is chosen. Never finer than
+/// the view's own bias.
+fn caster_threshold(compact: bool, bias: f32) -> f32 {
+    pe_math.f32_max(compact_threshold(compact, bias), CASTER_TEXELS_PER_PIXEL)
+}
+
+/// Keeps the full submission's matrices and casting state off the camera-only fast path (`8bf227edd`).
+priv fn CompactProp.submit(mut p: CompactProp, mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, model: DrawModel, now: view PartNow, hits: PieceHits, away: f32) {
+    let b = p.bounds
+    let matrix = a.parts[0u64].pieces[0u64].previous
+    let who = PieceOwner { group, part: 0u32, tag: a.tag, driven: false, sort_offset: p.sort }
+    let sent = PieceSent { hits, place: matrix, old: matrix, bounds: b, reach: b }
+    if hits.visible { l.stats.visible += 1u32 }
+    // A settled solid can use the same prepared row for both camera and
+    // sun. Keep cascade selection, caster stamps and shadow LOD in one path.
+    if p.solid && !hits.near && !hits.haze && hits.sun != 0u32 && p.shade_full &&
+        !f.audit && !model.pieces[0u64].skinned {
+        let object = p.row_slot
+        let need_write = !p.slot_synced || (p.light != 0u32 && p.slot_lit != f.lit)
+        if hits.visible {
+            if need_write {
+                let row = a.parts[0u64].made[0u64].row
+                l.ordinary_compact_slot(f, p, object, sorted_at(away, p.sort), row)
+                let idx = l.objects.len() - 1u64
+                l.objects[idx].previous = l.objects[idx].current
+                p.slot_synced = true
+                p.slot_lit = f.lit
+            } else {
+                l.ordinary_compact_synced(f, p, object, sorted_at(away, p.sort))
+            }
+        } else {
+            if need_write {
+                let idx = l.objects.len()
+                l.objects.push(a.parts[0u64].made[0u64].row)
+                l.object_slots.push(object)
+                l.objects[idx].previous = l.objects[idx].current
+                if f.lit && p.light != 0u32 { l.objects[idx].custom[3u64] = p.light }
+                p.slot_synced = true
+                p.slot_lit = f.lit
+            }
+            l.stats.culled += 1u32
+        }
+        if !f.attribute_sun && !a.parts[0u64].high && (hits.sun & f.full_maps) == hits.sun {
+            l.cast_settled(f, p, hits.sun, object, away)
+        } else {
+            let info = a.parts[0u64].emit_info(0u64)
+            let made = a.parts[0u64].made[0u64]
+            l.cast_piece(f, who, now, mut a.parts[0u64].pieces[0u64], mut a.parts[0u64].moved, info, model, 0u64, made, sent, object, away, false, false, false, .None)
+        }
+        return
+    }
+    let glow_settled_before = a.parts[0u64].pieces[0u64].glow.ttl == 0u8
+    let made = a.parts[0u64].made[0u64]
+    l.piece(f, who, now, mut a.parts[0u64], model, 0u64, made, sent)
+    // Once the glow settles, drawing only to the camera has no pose, material or history to update.
+    let has_job = a.parts[0u64].jobs.len() > 0u64 && !(a.parts[0u64].jobs[0u64] is .None)
+    p.solid = a.parts[0u64].pieces[0u64].glow.ttl == 0u8 && !made.clear && !made.strand
+        && made.family != 2u64 && made.family != 3u64 && !has_job
+    if p.solid && glow_settled_before {
+        p.slot_synced = true
+        p.slot_lit = f.lit
+    }
+}
+
+fn CompactProp.draw(mut p: CompactProp, mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, boxes: view BoxTest, eye: pe_math.Vec3, view_px: f32, view_compact: bool, models: [DrawModel]) -> bool {
+    if !a.visible || a.look is .None || a.wanders() || a.roams || a.parts.len() != 1u64 || !a.parts[0u64].shown {
+        return false
+    }
+    let model: view DrawModel = models[p.slot]
+    if model.base != .Some(p.base) { return false }
+    let (shown, visible) = boxes.test_pair(p.center, p.half)
+    let squared = p.center.distance_squared(eye)
+    // Skip sqrt + division when no detail LOD exists and distance guarantees `px < 48` (exact `bends_view == false`).
+    let max_bend_d = p.radius * (0.3f32 + view_px * (1.0f32 / 23.0f32)) + 0.1f32
+    let need_px = !(model.detail is .None) || squared <= max_bend_d * max_bend_d
+    let px = if need_px {
+        2.0f32 * p.radius * view_px / pe_math.f32_max(std.f32.sqrt(squared) - 0.3f32 * p.radius, 0.05f32)
+    } else {
+        0.0f32
+    }
+    let clear = (f.reset || !p.drawn) && f.filming
+    let (high, step) = if clear { (false, 0u8) } else { (p.has_fine, p.step) }
+    let (req, fin): (Option<u32>, Option<u32>) = (.None, .None)
+    if model.detail is .Some(detail) {
+        let compact = compact_threshold(view_compact, f.model_bias)
+        let limit = detail.threshold * compact
+        let near = visible && px >= limit * 0.65f32
+        if near && model.loaded is .None { req = .Some(detail.page) }
+        if model.leaves && (near || high) { fin = .Some(detail.page) }
+        let wanted = px >= limit * (if high { 0.82f32 } else { 1.0f32 })
+        step = model.step(px / compact, if high { step } else { 255u8 })
+        high = model.loaded is .Some(_) && !model.fitting && wanted
+    }
+    let want_page: Option<u32> = if high { model.loaded } else { .None }
+    let want_step: u8 = if high { step } else { 0u8 }
+    if want_page != p.fine_loaded || want_step != p.fine_step { return false }
+    if req is .Some(page) { l.requests.push(page) }
+    if fin is .Some(page) { l.finer.push(page) }
+    let glass = f.filming || (need_px && bends_view(px, p.refracts))
+    if p.drawn != visible || p.step != step || p.refracts != glass {
+        p.drawn = visible
+        p.step = step
+        p.refracts = glass
+        a.parts[0u64].drawn = visible
+        a.parts[0u64].step = step
+        a.parts[0u64].refracts = glass
+    }
+    let camera = shown && !p.shadow_only
+    let shadow = p.casts && (f.sun is .None || f.keyed)
+    let hits = if !p.shade || !p.casts {
+        PieceHits {}
+    } else if p.moved == 0u32 && !shadow {
+        if f.still_maps == 0u8 { PieceHits {} } else { PieceHits { sun: f.stationary_mask_ch(p.center, p.half) } }
+    } else {
+        if !need_px {
+            px = 2.0f32 * p.radius * view_px / pe_math.f32_max(std.f32.sqrt(squared) - 0.3f32 * p.radius, 0.05f32)
+            need_px = true
+        }
+        let now_cast = p.now(f, visible, px, shadow)
+        now_cast.casts(f, p.bounds, p.bounds, true, false)
+    }
+    if !hits.near && hits.sun == 0u32 {
+        if !camera {
+            l.stats.culled += 1u32
+            l.fixed_hits += 1u64
+            return true
+        }
+        if p.solid {
+            let need_write = !p.slot_synced || (p.light != 0u32 && p.slot_lit != f.lit)
+            if need_write {
+                l.ordinary_compact_slot(f, p, p.row_slot, sorted_at(squared, p.sort), a.parts[0u64].made[0u64].row)
+                p.slot_synced = true
+                p.slot_lit = f.lit
+            } else {
+                l.ordinary_compact_synced(f, p, p.row_slot, sorted_at(squared, p.sort))
+            }
+            l.stats.visible += 1u32
+            l.fixed_hits += 1u64
+            return true
+        }
+    }
+    if !hits.near && !hits.haze && hits.sun != 0u32 && p.solid && p.shade_full
+        && !f.audit && !p.skinned && !f.attribute_sun && !p.has_fine
+        && (hits.sun & f.full_maps) == hits.sun {
+        let object = p.row_slot
+        let need_write = !p.slot_synced || (p.light != 0u32 && p.slot_lit != f.lit)
+        if camera {
+            l.stats.visible += 1u32
+            if need_write {
+                l.ordinary_compact_slot(f, p, object, sorted_at(squared, p.sort), a.parts[0u64].made[0u64].row)
+                let idx = l.objects.len() - 1u64
+                l.objects[idx].previous = l.objects[idx].current
+                p.slot_synced = true
+                p.slot_lit = f.lit
+            } else {
+                l.ordinary_compact_synced(f, p, object, sorted_at(squared, p.sort))
+            }
+        } else {
+            if need_write {
+                let idx = l.objects.len()
+                l.objects.push(a.parts[0u64].made[0u64].row)
+                l.object_slots.push(object)
+                l.objects[idx].previous = l.objects[idx].current
+                if f.lit && p.light != 0u32 { l.objects[idx].custom[3u64] = p.light }
+                p.slot_synced = true
+                p.slot_lit = f.lit
+            }
+            l.stats.culled += 1u32
+        }
+        l.cast_settled(f, p, hits.sun, object, squared)
+        l.fixed_hits += 1u64
+        return true
+    }
+    if !need_px {
+        px = 2.0f32 * p.radius * view_px / pe_math.f32_max(std.f32.sqrt(squared) - 0.3f32 * p.radius, 0.05f32)
+    }
+    hits.visible = camera
+    let now = p.now(f, visible, px, shadow)
+    p.submit(mut l, group, mut a, f, model, now, hits, squared)
+    l.fixed_hits += 1u64
+    true
+}

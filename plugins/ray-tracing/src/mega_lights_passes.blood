@@ -1,0 +1,365 @@
+/// The passes of `MegaLightsLiveStage` in a frame.
+namespace pe_ray_tracing
+
+priv fn mega_camera_uniform(camera: pe_render.Lens, sight: pe_render.Sight) -> RestirCameraGpu {
+    let dir = camera.target.sub(camera.eye).normalize()
+    let (side, _) = pe_render.lens_axes(dir, camera.roll, camera.up)
+    let f_dir = if camera.orientation is .Some(q) { q.normalize().mul_vec3(pe_math.vec3(0.0f32, 0.0f32, -1.0f32)) } else { dir }
+    let r_dir = if camera.orientation is .Some(q) { q.normalize().mul_vec3(pe_math.vec3(1.0f32, 0.0f32, 0.0f32)) } else { side }
+    let angle = pe_math.f32_clamp(camera.fov, 5.0f32, 155.0f32) * (std.f32.PI / 180.0f32)
+    let tan_half_y = pe_math.camera_tan(angle * 0.5f32)
+    let aspect = std.num.max(camera.width, 1u32).to_f32() / std.num.max(camera.height, 1u32).to_f32()
+    restir_make_camera(sight.inverse, f_dir, r_dir, tan_half_y, aspect)
+}
+
+/// Encodes the full GPU MegaLights ReSTIR DI/GRIS pipeline for the current frame:
+///   1. `mega_pack_gbuf` (`depth_view` + `normal_view` + `albedo_view` -> `gbuf_a`/`gbuf_b` with `prev_uv`)
+///   2. `restir_di_initial` (O(log N) 2-level Light BVH QMC candidates + 1 jittered soft area shadow ray)
+///   3. `restir_di_temporal` (Pairwise/Talbot MIS + `M_max <= 20` clamp + shift Jacobian)
+///   4. `restir_di_spatial` (unbiased Defensive Pairwise MIS + 1-ray post-selection visibility -> `radiance_buf`)
+///   5. `mega_radiance_to_tex` (`radiance_buf` -> `Rgba16Float` `resolved_radiance_view`)
+///   6. Optional `restir_di_volumetric` (3D froxel volumetric ReSTIR into `froxel_reservoirs_buf` + `froxel_scatter_buf`)
+pub fn MegaLightsLiveStage.encode_passes(
+    mut s: MegaLightsLiveStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    normal_view: pe_gpu_abi.ImageView,
+    albedo_view: pe_gpu_abi.ImageView,
+    camera: pe_render.Lens,
+    prev_camera: pe_render.Lens,
+    temporal_reset: bool = false,
+    run_volumetric: bool = true,
+) fails { pe_gpu_abi.AbiError } {
+    let (mask_view, mask_flag) = s.active_class_mask_view(s.normal_mode == 3u32)
+    s.sync_gbuf_views(mut k, depth_view, normal_view, albedo_view, mask_view)?
+
+    let sight = camera.sight()
+    let prev_sight = prev_camera.sight()
+    let do_reset = temporal_reset || !s.has_prev_frame
+    let froxels: [u32; 3] = [s.gpu.froxel_x, s.gpu.froxel_y, s.gpu.froxel_z]
+    let params = restir_make_params(
+        s.gpu.width, s.gpu.height, s.bvh, s.occluder_count, froxels,
+        camera.eye, s.config, s.frame_index, do_reset, true,
+    )
+    if s.gpu.use_hwrt_tlas {
+        let fd = restir_u4(params.froxel_dims)
+        params.froxel_dims = u32x4(fd[0u64], fd[1u64], fd[2u64], fd[3u64] | RESTIR_PFLAG_USE_HWRT_TLAS)
+    } else if s.gpu.use_scene_bvh {
+        let fd = restir_u4(params.froxel_dims)
+        params.froxel_dims = u32x4(fd[0u64], fd[1u64], fd[2u64], fd[3u64] | RESTIR_PFLAG_USE_SCENE_BVH)
+    }
+    s.patch_emissive_params(mut params)
+    let cam_u = mega_camera_uniform(camera, sight)
+    let pack_flags = s.pack_gbuf_flags(s.use_albedo, mask_flag)
+    let ginfo = MegaGbufInfoGpu {
+        inv_clip: pe_render.Mat4Gpu.from_mat4(sight.inverse)
+        dims_flags: std.simd.u32x4.from_array([
+            s.gpu.width, s.gpu.height, s.normal_mode, pack_flags,
+        ])
+        eye_near: std.simd.f32x4.from_array([camera.eye.x, camera.eye.y, camera.eye.z, camera.near])
+    }
+    let pclip = MegaPrevClipGpu { prev_clip: pe_render.Mat4Gpu.from_mat4(prev_sight.clip) }
+
+    let p_bytes = std.pod.to_bytes<RestirParamsGpu>(params)
+    let c_bytes = std.pod.to_bytes<RestirCameraGpu>(cam_u)
+    let g_bytes = std.pod.to_bytes<MegaGbufInfoGpu>(ginfo)
+    let pc_bytes = std.pod.to_bytes<MegaPrevClipGpu>(pclip)
+    k.dev.queue_write_buffer(s.gpu.params_buf, 0u32, p_bytes.view_of())?
+    k.dev.queue_write_buffer(s.gpu.camera_buf, 0u32, c_bytes.view_of())?
+    k.dev.queue_write_buffer(s.gbuf_info_buf, 0u32, g_bytes.view_of())?
+    k.dev.queue_write_buffer(s.prev_clip_buf, 0u32, pc_bytes.view_of())?
+
+    let gx = (s.gpu.width + 7u32) / 8u32
+    let gy = (s.gpu.height + 7u32) / 8u32
+    let s0 = (s.slot & 1u32) == 0u32
+
+    // 1. Pack live depth/normal/albedo textures into current ping-pong `RestirSurface` buffer.
+    let pack_bg = if s0 { s.pack_bg_0 } else { s.pack_bg_1 }
+    if pack_bg is .Some(bg) {
+        enc.begin_wide_compute("megalights_pack_gbuf", .None)
+        enc.set_compute_pipeline(s.pack_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+
+    // 2..4. Initial -> Temporal -> Unbiased Spatial ReSTIR DI (writes `radiance_buf`).
+    s.gpu.record_surface_passes(s.pipes, mut enc, s.slot, false)
+
+    // 5. Copy `radiance_buf` -> `resolved_radiance_tex` (`Rgba16Float`), with optional motion-reprojected À-Trous SVGF.
+    s.encode_resolve_svgf(mut k, mut enc, depth_view, do_reset)?
+
+    // 6. Optional 3D froxel volumetric ReSTIR pass.
+    if run_volumetric {
+        s.gpu.record_volumetric_pass(s.pipes, mut enc, s.slot)
+    }
+
+    s.last_written_slot = s.slot
+    s.slot = (s.slot + 1u32) & 1u32
+    s.has_prev_frame = true
+    s.last_stats.frame_index = s.frame_index
+    s.last_stats.volumetric_ran = run_volumetric
+}
+
+/// W12-WIRE-1 / W12C-3 primary `Painter` entry point: prefers active Deferred G-Buffer
+/// (`VisDeferredState`: true smooth oct-normals + true roughness + true albedo/metallic) when bound,
+/// else unpacks `indirect_gbuf` (`FMT_RGBA16UINT`) + `sceneNormal` + `canvas.motion`, and runs full
+/// MegaLights ReSTIR DI (with live HWRT TLAS / real scene BVH shadow rays + volumetric froxel ReSTIR
+/// + optional Motion-Reprojected À-Trous SVGF).
+pub fn MegaLightsLiveStage.encode_passes_indirect(
+    mut s: MegaLightsLiveStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    normal_view: pe_gpu_abi.ImageView,
+    indirect_gbuf_view: pe_gpu_abi.ImageView,
+    camera: pe_render.Lens,
+    prev_camera: pe_render.Lens,
+    temporal_reset: bool = false,
+    run_volumetric: bool = true,
+) fails { pe_gpu_abi.AbiError } {
+    let use_deferred_gbuf = (s.deferred_normal_view is .Some(_)) && (s.deferred_albedo_view is .Some(_))
+    let (mask_view, mask_flag) = s.active_class_mask_view(use_deferred_gbuf)
+    if use_deferred_gbuf {
+        let dn = s.deferred_normal_view ?? normal_view
+        let da = s.deferred_albedo_view ?? normal_view
+        s.sync_gbuf_views(mut k, depth_view, dn, da, mask_view)?
+    } else {
+        s.sync_indirect_gbuf_views(mut k, depth_view, normal_view, indirect_gbuf_view, mask_view)?
+    }
+
+    let sight = camera.sight()
+    let prev_sight = prev_camera.sight()
+    let do_reset = temporal_reset || !s.has_prev_frame
+    let froxels: [u32; 3] = [s.gpu.froxel_x, s.gpu.froxel_y, s.gpu.froxel_z]
+    let params = restir_make_params(
+        s.gpu.width, s.gpu.height, s.bvh, s.occluder_count, froxels,
+        camera.eye, s.config, s.frame_index, do_reset, true,
+    )
+    if s.gpu.use_hwrt_tlas {
+        let fd = restir_u4(params.froxel_dims)
+        params.froxel_dims = u32x4(fd[0u64], fd[1u64], fd[2u64], fd[3u64] | RESTIR_PFLAG_USE_HWRT_TLAS)
+    } else if s.gpu.use_scene_bvh {
+        let fd = restir_u4(params.froxel_dims)
+        params.froxel_dims = u32x4(fd[0u64], fd[1u64], fd[2u64], fd[3u64] | RESTIR_PFLAG_USE_SCENE_BVH)
+    }
+    s.patch_emissive_params(mut params)
+    let cam_u = mega_camera_uniform(camera, sight)
+    let eff_normal_mode = if use_deferred_gbuf { 3u32 } else { s.normal_mode }
+    let pack_flags = s.pack_gbuf_flags(s.use_albedo || use_deferred_gbuf, mask_flag)
+    let ginfo = MegaGbufInfoGpu {
+        inv_clip: pe_render.Mat4Gpu.from_mat4(sight.inverse)
+        dims_flags: std.simd.u32x4.from_array([
+            s.gpu.width, s.gpu.height, eff_normal_mode, pack_flags,
+        ])
+        eye_near: std.simd.f32x4.from_array([camera.eye.x, camera.eye.y, camera.eye.z, camera.near])
+    }
+    let pclip = MegaPrevClipGpu { prev_clip: pe_render.Mat4Gpu.from_mat4(prev_sight.clip) }
+
+    let p_bytes = std.pod.to_bytes<RestirParamsGpu>(params)
+    let c_bytes = std.pod.to_bytes<RestirCameraGpu>(cam_u)
+    let g_bytes = std.pod.to_bytes<MegaGbufInfoGpu>(ginfo)
+    let pc_bytes = std.pod.to_bytes<MegaPrevClipGpu>(pclip)
+    k.dev.queue_write_buffer(s.gpu.params_buf, 0u32, p_bytes.view_of())?
+    k.dev.queue_write_buffer(s.gpu.camera_buf, 0u32, c_bytes.view_of())?
+    k.dev.queue_write_buffer(s.gbuf_info_buf, 0u32, g_bytes.view_of())?
+    k.dev.queue_write_buffer(s.prev_clip_buf, 0u32, pc_bytes.view_of())?
+
+    let gx = (s.gpu.width + 7u32) / 8u32
+    let gy = (s.gpu.height + 7u32) / 8u32
+    let s0 = (s.slot & 1u32) == 0u32
+
+    if use_deferred_gbuf {
+        let pack_bg = if s0 { s.pack_bg_0 } else { s.pack_bg_1 }
+        if pack_bg is .Some(bg) {
+            enc.begin_wide_compute("megalights_pack_gbuf_deferred", .None)
+            enc.set_compute_pipeline(s.pack_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+            enc.dispatch_workgroups(gx, gy, 1u32)
+            enc.end_compute_pass()
+        }
+    } else {
+        let pack_bg = if s0 { s.pack_ind_bg_0 } else { s.pack_ind_bg_1 }
+        if pack_bg is .Some(bg) {
+            enc.begin_wide_compute("megalights_pack_gbuf_indirect", .None)
+            enc.set_compute_pipeline(s.pack_indirect_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+            enc.dispatch_workgroups(gx, gy, 1u32)
+            enc.end_compute_pass()
+        }
+    }
+
+    s.gpu.record_surface_passes(s.pipes, mut enc, s.slot, false)
+    s.encode_resolve_svgf(mut k, mut enc, depth_view, do_reset)?
+
+    if run_volumetric {
+        s.gpu.record_volumetric_pass(s.pipes, mut enc, s.slot)
+    }
+
+    s.last_written_slot = s.slot
+    s.slot = (s.slot + 1u32) & 1u32
+    s.has_prev_frame = true
+    s.last_stats.frame_index = s.frame_index
+    s.last_stats.volumetric_ran = run_volumetric
+}
+
+/// Evaluates MegaLights ReSTIR DI for post-hair / post-translucent overlays (Marschner Hair strands,
+/// two-sided backlit foliage, and Henyey-Greenstein translucent surfaces) using an explicit per-pixel
+/// `surface_class_mask_view` (or `default_class` hint when `surface_class_mask_view` is omitted).
+pub fn MegaLightsLiveStage.encode_post_hair_translucent_pass(
+    mut s: MegaLightsLiveStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    normal_view: pe_gpu_abi.ImageView,
+    albedo_view: pe_gpu_abi.ImageView,
+    surface_class_mask_view: Option<pe_gpu_abi.ImageView>,
+    camera: pe_render.Lens,
+    prev_camera: pe_render.Lens,
+    default_class: u32 = RESTIR_SURFACE_HAIR,
+    temporal_reset: bool = false,
+) fails { pe_gpu_abi.AbiError } {
+    let prev_mask = s.surface_class_view
+    let prev_hint = s.surface_class_hint
+    let prev_force = s.force_surface_class
+    match surface_class_mask_view {
+        .Some(mv) => {
+            s.surface_class_view = .Some(mv)
+            s.surface_class_hint = default_class & 3u32
+            s.force_surface_class = false
+        }
+        .None => {
+            s.surface_class_view = .None
+            s.surface_class_hint = default_class & 3u32
+            s.force_surface_class = (default_class & 3u32) != RESTIR_SURFACE_OPAQUE
+        }
+    }
+    let res = try s.encode_passes(
+        mut k, mut enc, depth_view, normal_view, albedo_view,
+        camera, prev_camera, temporal_reset, false,
+    )
+    s.surface_class_view = prev_mask
+    s.surface_class_hint = prev_hint
+    s.force_surface_class = prev_force
+    if res is .Err(err) { fail err }
+}
+
+/// Alternate entry point accepting a pre-packed `[RestirSurface]` CPU G-buffer slice directly.
+pub fn MegaLightsLiveStage.encode_passes_with_gbuf(
+    mut s: MegaLightsLiveStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    gbuf: [RestirSurface],
+    camera: pe_render.Lens,
+    temporal_reset: bool = false,
+    run_volumetric: bool = true,
+) fails { pe_gpu_abi.AbiError } {
+    let sight = camera.sight()
+    let do_reset = temporal_reset || !s.has_prev_frame
+    let froxels: [u32; 3] = [s.gpu.froxel_x, s.gpu.froxel_y, s.gpu.froxel_z]
+    let params = restir_make_params(
+        s.gpu.width, s.gpu.height, s.bvh, s.occluder_count, froxels,
+        camera.eye, s.config, s.frame_index, do_reset, true,
+    )
+    if s.gpu.use_hwrt_tlas {
+        let fd = restir_u4(params.froxel_dims)
+        params.froxel_dims = u32x4(fd[0u64], fd[1u64], fd[2u64], fd[3u64] | RESTIR_PFLAG_USE_HWRT_TLAS)
+    } else if s.gpu.use_scene_bvh {
+        let fd = restir_u4(params.froxel_dims)
+        params.froxel_dims = u32x4(fd[0u64], fd[1u64], fd[2u64], fd[3u64] | RESTIR_PFLAG_USE_SCENE_BVH)
+    }
+    s.patch_emissive_params(mut params)
+    let cam_u = mega_camera_uniform(camera, sight)
+    let p_bytes = std.pod.to_bytes<RestirParamsGpu>(params)
+    let c_bytes = std.pod.to_bytes<RestirCameraGpu>(cam_u)
+    k.dev.queue_write_buffer(s.gpu.params_buf, 0u32, p_bytes.view_of())?
+    k.dev.queue_write_buffer(s.gpu.camera_buf, 0u32, c_bytes.view_of())?
+    if !gbuf.is_empty() {
+        let target_g = if (s.slot & 1u32) == 0u32 { s.gpu.gbuf_a } else { s.gpu.gbuf_b }
+        let gb_bytes = std.pod.slice_to_bytes<RestirSurface>(gbuf)
+        k.dev.queue_write_buffer(target_g, 0u32, gb_bytes.view_of())?
+    }
+
+    s.gpu.record_surface_passes(s.pipes, mut enc, s.slot, false)
+    s.encode_resolve_svgf(mut k, mut enc, s.dummy_depth_view, do_reset)?
+    if run_volumetric {
+        s.gpu.record_volumetric_pass(s.pipes, mut enc, s.slot)
+    }
+    s.last_written_slot = s.slot
+    s.slot = (s.slot + 1u32) & 1u32
+    s.has_prev_frame = true
+    s.last_stats.frame_index = s.frame_index
+    s.last_stats.volumetric_ran = run_volumetric
+}
+
+/// Sampled `Rgba16Float` texture view containing the resolved spatiotemporal ReSTIR DI radiance.
+pub fn MegaLightsLiveStage.resolved_radiance_view(s: view MegaLightsLiveStage) -> pe_gpu_abi.ImageView {
+    s.resolved_radiance_view
+}
+
+/// Backing `Rgba16Float` texture image for copy/readback or inspection.
+pub fn MegaLightsLiveStage.resolved_radiance_image(s: view MegaLightsLiveStage) -> pe_gpu_abi.Image {
+    s.resolved_radiance_tex
+}
+
+/// Active GPU storage buffer holding the latest 3D froxel volumetric ReSTIR reservoirs.
+pub fn MegaLightsLiveStage.froxel_reservoirs_buf(s: view MegaLightsLiveStage) -> pe_gpu_abi.Buffer {
+    if (s.last_written_slot & 1u32) == 0u32 { s.gpu.vol_res_a } else { s.gpu.vol_res_b }
+}
+
+/// GPU storage buffer holding the latest 3D froxel volumetric in-scattered radiance (`array<vec4f>`).
+pub fn MegaLightsLiveStage.froxel_scatter_buf(s: view MegaLightsLiveStage) -> pe_gpu_abi.Buffer {
+    s.gpu.vol_out_buf
+}
+
+/// Latest live telemetry snapshot (`light_count`, `bvh_node_count`, `blas_count`, `bvh_rebuilds`, etc.).
+pub fn MegaLightsLiveStage.stats(s: view MegaLightsLiveStage) -> MegaLightsStats { s.last_stats }
+
+/// Releases EVERY GPU buffer, texture, view, shader module, pipeline, and bind group with 0 leaks.
+pub fn MegaLightsLiveStage.give_back(s: MegaLightsLiveStage, mut k: pe_render.Keeper) {
+    k.release(.Rest, s.resolved_radiance_tex)
+    k.release(.Rest, s.dummy_motion_tex)
+    k.release(.Rest, s.dummy_depth_tex)
+    k.release(.Rest, s.dummy_class_mask_tex)
+    k.release_buffer(.Rest, s.gbuf_info_buf)
+    k.release_buffer(.Rest, s.prev_clip_buf)
+    k.release_buffer(.Rest, s.copy_dims_buf)
+    k.release_buffer(.Rest, s.svgf_u_temp)
+    k.release_buffer(.Rest, s.svgf_u_at1)
+    k.release_buffer(.Rest, s.svgf_u_at2)
+    k.release_buffer(.Rest, s.svgf_u_at4)
+    k.release_buffer(.Rest, s.svgf_hist_a)
+    k.release_buffer(.Rest, s.svgf_hist_b)
+    k.release_buffer(.Rest, s.svgf_ping_buf)
+    k.release_buffer(.Rest, s.svgf_pong_buf)
+    let leases = Vec.with_capacity<gpu.ResourceId>(28u64)
+    leases.push(s.pack_module.lease)
+    leases.push(s.pack_pipe.lease)
+    leases.push(s.pack_indirect_pipe.lease)
+    leases.push(s.copy_module.lease)
+    leases.push(s.copy_pipe.lease)
+    leases.push(s.svgf_temp_pipe.lease)
+    leases.push(s.svgf_atrous_pipe.lease)
+    leases.push(s.svgf_final_pipe.lease)
+    leases.push(s.dummy_motion_view.lease)
+    leases.push(s.dummy_depth_view.lease)
+    leases.push(s.dummy_class_mask_view.lease)
+    leases.push(s.resolved_radiance_view.lease)
+    leases.push(s.copy_bg.lease)
+    leases.push(s.svgf_at1_bg_0.lease)
+    leases.push(s.svgf_at1_bg_1.lease)
+    leases.push(s.svgf_at2_bg_0.lease)
+    leases.push(s.svgf_at2_bg_1.lease)
+    leases.push(s.svgf_at4_bg_0.lease)
+    leases.push(s.svgf_at4_bg_1.lease)
+    if s.svgf_temp_bg_0 is .Some(b0) { leases.push(b0.lease) }
+    if s.svgf_temp_bg_1 is .Some(b1) { leases.push(b1.lease) }
+    if s.pack_bg_0 is .Some(b0) { leases.push(b0.lease) }
+    if s.pack_bg_1 is .Some(b1) { leases.push(b1.lease) }
+    if s.pack_ind_bg_0 is .Some(b0) { leases.push(b0.lease) }
+    if s.pack_ind_bg_1 is .Some(b1) { leases.push(b1.lease) }
+    k.let_go(leases.view_of())
+    s.gpu.leave(mut k)
+    s.pipes.leave(mut k)
+}

@@ -1,0 +1,613 @@
+/// Features, samples and the reduced basis of the pose search.
+namespace pe_animation
+
+pub const POSE_FEATURE_DIM: u64 = 24u64
+pub const POSE_PCA_DIM: u64 = 8u64
+pub const POSE_KD_LEAF_SIZE: u64 = 24u64
+pub const POSE_KD_LEAF_AXIS: u32 = 4294967295u32
+pub const POSE_INVALID_FRAME: u32 = 4294967295u32
+
+// ============================================================================
+// Compact Value Types (All `@derive(Copy)` structs strictly <= 48 B)
+// ============================================================================
+
+/// 16-byte per-frame metadata stored leaf-contiguously alongside KD-Tree coordinates.
+@derive(Copy, Eq, Show)
+pub struct PoseFrameMeta {
+    pub orig_index: u32
+    pub clip_id: u32
+    pub frame_in_clip: u32
+    pub flags: u32
+}
+
+/// 24-byte flat balanced KD-Tree node paired with tight 8D AABB bounds (`node_min`/`node_max`).
+@derive(Copy, Eq, Show)
+pub struct KdNode {
+    pub split_val: f32
+    pub axis: u32
+    pub left_or_start: u32
+    pub right_or_count: u32
+    pub clip_lo: u32
+    pub clip_hi: u32
+}
+
+/// 20-byte search configuration with continuation bias and inertialization controls.
+@derive(Copy, Eq, Show)
+pub struct PoseSearchConfig {
+    pub same_clip_bonus: f32
+    pub exact_full_dim: bool
+    pub min_blend_jump_frames: u32
+    pub blend_duration: f32
+    pub max_leaves: u32
+}
+
+pub fn PoseSearchConfig.fast_pca(same_clip_bonus: f32) -> PoseSearchConfig {
+    PoseSearchConfig {
+        same_clip_bonus: pe_math.f32_max(same_clip_bonus, 0.0f32)
+        exact_full_dim: false
+        min_blend_jump_frames: 4u32
+        blend_duration: 0.20f32
+        max_leaves: 0u32
+    }
+}
+
+pub fn PoseSearchConfig.exact_full(same_clip_bonus: f32) -> PoseSearchConfig {
+    PoseSearchConfig {
+        same_clip_bonus: pe_math.f32_max(same_clip_bonus, 0.0f32)
+        exact_full_dim: true
+        min_blend_jump_frames: 4u32
+        blend_duration: 0.20f32
+        max_leaves: 0u32
+    }
+}
+
+/// 36-byte deterministic nearest-neighbor pose search result.
+@derive(Copy, Eq, Show)
+pub struct PoseSearchResult {
+    pub frame_index: u32
+    pub clip_id: u32
+    pub frame_in_clip: u32
+    pub cost: f32
+    pub pca_dist_sq: f32
+    pub nodes_visited: u32
+    pub leaves_visited: u32
+    pub trigger_inertialize: bool
+    pub blend_duration: f32
+}
+
+pub fn PoseSearchResult.empty() -> PoseSearchResult {
+    PoseSearchResult {
+        frame_index: POSE_INVALID_FRAME
+        clip_id: 0u32
+        frame_in_clip: 0u32
+        cost: F32_MAX
+        pca_dist_sq: F32_MAX
+        nodes_visited: 0u32
+        leaves_visited: 0u32
+        trigger_inertialize: false
+        blend_duration: 0.0f32
+    }
+}
+
+/// 32-byte per-bone C¹ Hermite inertialization offset state.
+@derive(Copy, Eq, Show)
+pub struct PoseInertializeBone {
+    pub pos_offset: [f32; 3]
+    pub vel_offset: [f32; 3]
+    pub elapsed: f32
+    pub duration: f32
+}
+
+pub fn PoseInertializeBone.zero() -> PoseInertializeBone {
+    PoseInertializeBone {
+        pos_offset: ZERO_V3
+        vel_offset: ZERO_V3
+        elapsed: 0.0f32
+        duration: 0.0f32
+    }
+}
+
+// ============================================================================
+// Structured Feature Extraction (24D Canonical Motion Matching Schema)
+// ============================================================================
+
+/// Semantic pose sample input converted deterministically into the 24D feature vector.
+pub struct PoseSampleInput {
+    pub traj_pos_20: [f32; 2]
+    pub traj_dir_20: [f32; 2]
+    pub traj_pos_40: [f32; 2]
+    pub traj_dir_40: [f32; 2]
+    pub traj_pos_60: [f32; 2]
+    pub traj_dir_60: [f32; 2]
+    pub left_foot_pos: [f32; 3]
+    pub right_foot_pos: [f32; 3]
+    pub left_foot_vel: [f32; 2]
+    pub right_foot_vel: [f32; 2]
+    pub hip_vel: [f32; 2]
+}
+
+/// Packs semantic locomotion & foot kinematics into the canonical 24D feature array.
+@deterministic
+pub fn pack_pose_feature(s: PoseSampleInput) -> [f32; 24] {
+    let d20 = normalized2(s.traj_dir_20, [0.0f32, 1.0f32])
+    let d40 = normalized2(s.traj_dir_40, [0.0f32, 1.0f32])
+    let d60 = normalized2(s.traj_dir_60, [0.0f32, 1.0f32])
+    [
+        s.traj_pos_20[0u64], s.traj_pos_20[1u64], d20[0u64], d20[1u64],
+        s.traj_pos_40[0u64], s.traj_pos_40[1u64], d40[0u64], d40[1u64],
+        s.traj_pos_60[0u64], s.traj_pos_60[1u64], d60[0u64], d60[1u64],
+        s.left_foot_pos[0u64], s.left_foot_pos[1u64], s.left_foot_pos[2u64],
+        s.right_foot_pos[0u64], s.right_foot_pos[1u64], s.right_foot_pos[2u64],
+        s.left_foot_vel[0u64], s.left_foot_vel[1u64],
+        s.right_foot_vel[0u64], s.right_foot_vel[1u64],
+        s.hip_vel[0u64], s.hip_vel[1u64],
+    ]
+}
+
+/// Default balanced UE6 Pose Search channel weights for the 24D feature vector.
+@deterministic
+pub fn default_pose_feature_weights() -> [f32; 24] {
+    [
+        1.20f32, 1.20f32, 0.85f32, 0.85f32, // +0.2s pos XZ, facing XZ
+        1.35f32, 1.35f32, 0.90f32, 0.90f32, // +0.4s pos XZ, facing XZ
+        1.10f32, 1.10f32, 0.75f32, 0.75f32, // +0.6s pos XZ, facing XZ
+        1.15f32, 0.65f32, 1.15f32,          // left foot pos XYZ
+        1.15f32, 0.65f32, 1.15f32,          // right foot pos XYZ
+        0.95f32, 0.95f32,                   // left foot vel XZ
+        0.95f32, 0.95f32,                   // right foot vel XZ
+        1.10f32, 1.10f32,                   // hip vel XZ
+    ]
+}
+
+/// Per-performer query packet for `query_performers_batch` (non-Copy to avoid >64 B copy).
+pub struct PosePerformerQuery {
+    pub features: [f32; 24]
+    pub current_clip_id: u32
+    pub current_frame_in_clip: u32
+    pub current_frame_index: u32
+}
+
+pub fn PosePerformerQuery.new(
+    features: [f32; 24],
+    current_clip_id: u32,
+    current_frame_in_clip: u32,
+    current_frame_index: u32,
+) -> PosePerformerQuery {
+    PosePerformerQuery {
+        features
+        current_clip_id
+        current_frame_in_clip
+        current_frame_index
+    }
+}
+
+// ============================================================================
+// PCA Projection Basis & Flat Balanced KD-Tree (`PoseKdTree`)
+// ============================================================================
+
+/// Learned standardization statistics and orthonormal 8x24 PCA projection basis.
+pub struct PosePcaBasis {
+    pub mean: [f32; 24]
+    pub inv_scale: [f32; 24]
+    pub basis: Vec<f32>          // 8 * 24 row-major orthonormal basis vectors
+    pub eigenvalues: [f32; 8]
+    pub total_variance: f32
+    pub explained_variance_ratio: f32
+}
+
+/// Mutable database builder collecting 100,000+ animation frames before PCA + KD-Tree build.
+pub struct PoseDatabaseBuilder {
+    pub weights: [f32; 24]
+    pub raw_features: Vec<f32>   // flat N * 24
+    pub meta: Vec<PoseFrameMeta> // N entries
+}
+
+pub fn PoseDatabaseBuilder.with_capacity(cap_frames: u64, weights: [f32; 24]) -> PoseDatabaseBuilder {
+    PoseDatabaseBuilder {
+        weights
+        raw_features: Vec.with_capacity<f32>(cap_frames * POSE_FEATURE_DIM)
+        meta: Vec.with_capacity<PoseFrameMeta>(cap_frames)
+    }
+}
+
+pub fn PoseDatabaseBuilder.frame_count(b: PoseDatabaseBuilder) -> u64 {
+    b.meta.len()
+}
+
+pub fn PoseDatabaseBuilder.add_frame(
+    mut b: PoseDatabaseBuilder,
+    clip_id: u32,
+    frame_in_clip: u32,
+    flags: u32,
+    features: [f32; 24],
+) {
+    let idx = b.meta.len().to_u32()
+    b.meta.push(PoseFrameMeta { orig_index: idx, clip_id, frame_in_clip, flags })
+    for d in 0u64..POSE_FEATURE_DIM {
+        b.raw_features.push(canon_f32(features[d]))
+    }
+}
+
+pub fn PoseDatabaseBuilder.add_sample(
+    mut b: PoseDatabaseBuilder,
+    clip_id: u32,
+    frame_in_clip: u32,
+    flags: u32,
+    sample: PoseSampleInput,
+) {
+    b.add_frame(clip_id, frame_in_clip, flags, pack_pose_feature(sample))
+}
+
+/// Scalable PCA + flat balanced KD-Tree with tight 8D node AABBs for <20us O(log N) queries.
+pub struct PoseKdTree {
+    pub frame_count: u64
+    pub pca: PosePcaBasis
+    pub nodes: Vec<KdNode>
+    pub node_min: Vec<[f32; 8]>    // tight 8D AABB minimum per node
+    pub node_max: Vec<[f32; 8]>    // tight 8D AABB maximum per node
+    pub sorted_pca: Vec<[f32; 8]>  // N leaf-contiguous 8D PCA vectors (32 B each)
+    pub sorted_norm: Vec<[f32; 8]> // N * 3 leaf-contiguous 8D blocks of normalized 24D vectors
+    pub sorted_meta: Vec<PoseFrameMeta>
+    pub orig_to_sorted: Vec<u32>   // O(1) map from original frame_index -> sorted slot
+}
+
+// ============================================================================
+// Deterministic f64 Power-Iteration PCA (24D -> 8D) + Rayleigh-Ritz Refinement
+// ============================================================================
+
+@deterministic
+priv fn pca_dot24_f64(a: [f64; 24], b: [f64; 24]) -> f64 {
+    let s = 0.0
+    for d in 0u64..POSE_FEATURE_DIM {
+        s = s + a[d] * b[d]
+    }
+    s
+}
+
+@deterministic
+priv fn pca_ortho_against_prev(
+    mut v: [f64; 24],
+    basis_f64: [f64],
+    comp_count: u64,
+) -> [f64; 24] {
+    for _pass in 0u64..2u64 {
+        for prev in 0u64..comp_count {
+            let pbase = prev * POSE_FEATURE_DIM
+            let proj = 0.0
+            for d in 0u64..POSE_FEATURE_DIM {
+                proj = proj + v[d] * basis_f64[pbase + d]
+            }
+            for d in 0u64..POSE_FEATURE_DIM {
+                v[d] = v[d] - proj * basis_f64[pbase + d]
+            }
+        }
+    }
+    v
+}
+
+@deterministic
+priv fn pca_normalize_f64(v_in: [f64; 24]) -> ([f64; 24], f64) {
+    let v = v_in
+    let n2 = pca_dot24_f64(v, v)
+    if n2 <= 1.0e-24 {
+        return ([0.0; 24], 0.0)
+    }
+    let n = std.f64.sqrt(n2)
+    let inv = 1.0 / n
+    for d in 0u64..POSE_FEATURE_DIM {
+        v[d] = v[d] * inv
+    }
+    (v, n)
+}
+
+@deterministic
+priv fn compute_pca_basis(
+    raw_features: [f32],
+    frame_count: u64,
+    weights: [f32; 24],
+) -> (PosePcaBasis, Vec<f32>) {
+    let mean64: [f64; 24] = [0.0; 24]
+    let inv_n = if frame_count > 0u64 { 1.0 / frame_count.to_f64() } else { 1.0 }
+
+    for i in 0u64..frame_count {
+        let base = i * POSE_FEATURE_DIM
+        for d in 0u64..POSE_FEATURE_DIM {
+            mean64[d] = mean64[d] + raw_features[base + d].to_f64()
+        }
+    }
+    for d in 0u64..POSE_FEATURE_DIM {
+        mean64[d] = mean64[d] * inv_n
+    }
+
+    let var64: [f64; 24] = [0.0; 24]
+    for i in 0u64..frame_count {
+        let base = i * POSE_FEATURE_DIM
+        for d in 0u64..POSE_FEATURE_DIM {
+            let diff = raw_features[base + d].to_f64() - mean64[d]
+            var64[d] = var64[d] + diff * diff
+        }
+    }
+
+    let mean: [f32; 24] = [0.0f32; 24]
+    let inv_scale: [f32; 24] = [0.0f32; 24]
+    for d in 0u64..POSE_FEATURE_DIM {
+        mean[d] = canon_f32(mean64[d].to_f32())
+        let sd = std.f64.sqrt(var64[d] * inv_n)
+        if sd > 1.0e-5 && weights[d] > 0.0f32 {
+            inv_scale[d] = canon_f32((weights[d].to_f64() / sd).to_f32())
+        } else {
+            inv_scale[d] = 0.0f32
+        }
+    }
+
+    let norm_features = Vec.filled<f32>(frame_count * POSE_FEATURE_DIM, 0.0f32)
+    let cov = Vec.filled<f64>(POSE_FEATURE_DIM * POSE_FEATURE_DIM, 0.0)
+    let zbuf: [f64; 24] = [0.0; 24]
+
+    for i in 0u64..frame_count {
+        let base = i * POSE_FEATURE_DIM
+        for d in 0u64..POSE_FEATURE_DIM {
+            let z = (raw_features[base + d] - mean[d]) * inv_scale[d]
+            norm_features[base + d] = canon_f32(z)
+            zbuf[d] = z.to_f64()
+        }
+        for a in 0u64..POSE_FEATURE_DIM {
+            let za = zbuf[a]
+            if za == 0.0 { continue }
+            let row_off = a * POSE_FEATURE_DIM
+            for b in a..POSE_FEATURE_DIM {
+                cov[row_off + b] = cov[row_off + b] + za * zbuf[b]
+            }
+        }
+    }
+
+    let total_var = 0.0
+    for a in 0u64..POSE_FEATURE_DIM {
+        for b in a..POSE_FEATURE_DIM {
+            let v = cov[a * POSE_FEATURE_DIM + b] * inv_n
+            cov[a * POSE_FEATURE_DIM + b] = v
+            cov[b * POSE_FEATURE_DIM + a] = v
+        }
+        total_var = total_var + cov[a * POSE_FEATURE_DIM + a]
+    }
+
+    let work = Vec.with_capacity<f64>(POSE_FEATURE_DIM * POSE_FEATURE_DIM)
+    for idx in 0u64..(POSE_FEATURE_DIM * POSE_FEATURE_DIM) {
+        work.push(cov[idx])
+    }
+
+    let basis_f64 = Vec.filled<f64>(POSE_PCA_DIM * POSE_FEATURE_DIM, 0.0)
+    let basis_f32 = Vec.filled<f32>(POSE_PCA_DIM * POSE_FEATURE_DIM, 0.0f32)
+    let eigenvalues: [f32; 8] = [0.0f32; 8]
+
+    for comp in 0u64..POSE_PCA_DIM {
+        let best_col = comp % POSE_FEATURE_DIM
+        let best_col_norm = -1.0
+        for c in 0u64..POSE_FEATURE_DIM {
+            let cn = 0.0
+            for r in 0u64..POSE_FEATURE_DIM {
+                let x = work[r * POSE_FEATURE_DIM + c]
+                cn = cn + x * x
+            }
+            if cn > best_col_norm {
+                best_col_norm = cn
+                best_col = c
+            }
+        }
+
+        let v: [f64; 24] = [0.0; 24]
+        if best_col_norm > 1.0e-18 {
+            for r in 0u64..POSE_FEATURE_DIM {
+                v[r] = work[r * POSE_FEATURE_DIM + best_col]
+            }
+        } else {
+            v[comp] = 1.0
+        }
+        v = pca_ortho_against_prev(mut v, basis_f64.view_of(), comp)
+        let (vn, n0) = pca_normalize_f64(v)
+        if n0 <= 1.0e-12 {
+            for cand in 0u64..POSE_FEATURE_DIM {
+                let e: [f64; 24] = [0.0; 24]
+                e[cand] = 1.0
+                e = pca_ortho_against_prev(mut e, basis_f64.view_of(), comp)
+                let (en, en_len) = pca_normalize_f64(e)
+                if en_len > 1.0e-6 {
+                    v = en
+                    break
+                }
+            }
+        } else {
+            v = vn
+        }
+
+        // 80 deterministic power iterations with double Gram-Schmidt orthogonalization
+        for _iter in 0u64..80u64 {
+            let w: [f64; 24] = [0.0; 24]
+            for r in 0u64..POSE_FEATURE_DIM {
+                let row_off = r * POSE_FEATURE_DIM
+                let acc = 0.0
+                for c in 0u64..POSE_FEATURE_DIM {
+                    acc = acc + work[row_off + c] * v[c]
+                }
+                w[r] = acc
+            }
+            w = pca_ortho_against_prev(mut w, basis_f64.view_of(), comp)
+            let (wn, wlen) = pca_normalize_f64(w)
+            if wlen <= 1.0e-15 { break }
+            v = wn
+        }
+
+        let cv: [f64; 24] = [0.0; 24]
+        for r in 0u64..POSE_FEATURE_DIM {
+            let row_off = r * POSE_FEATURE_DIM
+            let acc = 0.0
+            for c in 0u64..POSE_FEATURE_DIM {
+                acc = acc + cov[row_off + c] * v[c]
+            }
+            cv[r] = acc
+        }
+        let eig = pca_dot24_f64(v, cv)
+        if eig < 0.0 { eig = 0.0 }
+
+        for r in 0u64..POSE_FEATURE_DIM {
+            let evr = eig * v[r]
+            let row_off = r * POSE_FEATURE_DIM
+            for c in 0u64..POSE_FEATURE_DIM {
+                work[row_off + c] = work[row_off + c] - evr * v[c]
+            }
+        }
+
+        let bbase = comp * POSE_FEATURE_DIM
+        for d in 0u64..POSE_FEATURE_DIM {
+            basis_f64[bbase + d] = v[d]
+        }
+    }
+
+    // Rayleigh-Ritz 8x8 symmetric Jacobi refinement inside the Power-Iteration subspace:
+    // cleanly separates near-degenerate eigenvalue doublets to f64 precision and sorts descending.
+    let h_mat = Vec.filled<f64>(POSE_PCA_DIM * POSE_PCA_DIM, 0.0)
+    for a in 0u64..POSE_PCA_DIM {
+        let ab = a * POSE_FEATURE_DIM
+        let cv: [f64; 24] = [0.0; 24]
+        for r in 0u64..POSE_FEATURE_DIM {
+            let ro = r * POSE_FEATURE_DIM
+            let acc = 0.0
+            for c in 0u64..POSE_FEATURE_DIM { acc = acc + cov[ro + c] * basis_f64[ab + c] }
+            cv[r] = acc
+        }
+        for b in a..POSE_PCA_DIM {
+            let bb = b * POSE_FEATURE_DIM
+            let s = 0.0
+            for r in 0u64..POSE_FEATURE_DIM { s = s + basis_f64[bb + r] * cv[r] }
+            h_mat[a * POSE_PCA_DIM + b] = s
+            h_mat[b * POSE_PCA_DIM + a] = s
+        }
+    }
+
+    let u_mat = Vec.filled<f64>(POSE_PCA_DIM * POSE_PCA_DIM, 0.0)
+    for i in 0u64..POSE_PCA_DIM { u_mat[i * POSE_PCA_DIM + i] = 1.0 }
+
+    for _sweep in 0u64..16u64 {
+        for p in 0u64..POSE_PCA_DIM {
+            for q in (p + 1u64)..POSE_PCA_DIM {
+                let hpq = h_mat[p * POSE_PCA_DIM + q]
+                if std.f64.abs(hpq) <= 1.0e-14 { continue }
+                let hpp = h_mat[p * POSE_PCA_DIM + p]
+                let hqq = h_mat[q * POSE_PCA_DIM + q]
+                let tau = (hqq - hpp) / (2.0 * hpq)
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + std.f64.sqrt(1.0 + tau * tau))
+                } else {
+                    -1.0 / (-tau + std.f64.sqrt(1.0 + tau * tau))
+                }
+                let cs = 1.0 / std.f64.sqrt(1.0 + t * t)
+                let sn = t * cs
+                for k in 0u64..POSE_PCA_DIM {
+                    if k != p && k != q {
+                        let hkp = h_mat[k * POSE_PCA_DIM + p]
+                        let hkq = h_mat[k * POSE_PCA_DIM + q]
+                        let np = cs * hkp - sn * hkq
+                        let nq = sn * hkp + cs * hkq
+                        h_mat[k * POSE_PCA_DIM + p] = np
+                        h_mat[p * POSE_PCA_DIM + k] = np
+                        h_mat[k * POSE_PCA_DIM + q] = nq
+                        h_mat[q * POSE_PCA_DIM + k] = nq
+                    }
+                    let ukp = u_mat[k * POSE_PCA_DIM + p]
+                    let ukq = u_mat[k * POSE_PCA_DIM + q]
+                    u_mat[k * POSE_PCA_DIM + p] = cs * ukp - sn * ukq
+                    u_mat[k * POSE_PCA_DIM + q] = sn * ukp + cs * ukq
+                }
+                h_mat[p * POSE_PCA_DIM + p] = hpp - t * hpq
+                h_mat[q * POSE_PCA_DIM + q] = hqq + t * hpq
+                h_mat[p * POSE_PCA_DIM + q] = 0.0
+                h_mat[q * POSE_PCA_DIM + p] = 0.0
+            }
+        }
+    }
+
+    let perm: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    for i in 0u64..POSE_PCA_DIM {
+        let best = i
+        for j in (i + 1u64)..POSE_PCA_DIM {
+            if h_mat[perm[j] * POSE_PCA_DIM + perm[j]] > h_mat[perm[best] * POSE_PCA_DIM + perm[best]] {
+                best = j
+            }
+        }
+        let tmp = perm[i]; perm[i] = perm[best]; perm[best] = tmp
+    }
+
+    let captured_var = 0.0
+    for out_k in 0u64..POSE_PCA_DIM {
+        let col = perm[out_k]
+        let eig = h_mat[col * POSE_PCA_DIM + col]
+        if eig < 0.0 { eig = 0.0 }
+        captured_var = captured_var + eig
+        eigenvalues[out_k] = canon_f32(eig.to_f32())
+        let v: [f64; 24] = [0.0; 24]
+        for r in 0u64..POSE_PCA_DIM {
+            let coeff = u_mat[r * POSE_PCA_DIM + col]
+            let rbase = r * POSE_FEATURE_DIM
+            for d in 0u64..POSE_FEATURE_DIM {
+                v[d] = v[d] + coeff * basis_f64[rbase + d]
+            }
+        }
+        let (vn, _) = pca_normalize_f64(v)
+        let max_abs = -1.0
+        let max_idx = 0u64
+        for d in 0u64..POSE_FEATURE_DIM {
+            let ad = std.f64.abs(vn[d])
+            if ad > max_abs { max_abs = ad; max_idx = d }
+        }
+        let sign = if vn[max_idx] < 0.0 { -1.0 } else { 1.0 }
+        let bbase = out_k * POSE_FEATURE_DIM
+        for d in 0u64..POSE_FEATURE_DIM {
+            basis_f32[bbase + d] = canon_f32((vn[d] * sign).to_f32())
+        }
+    }
+
+    let ratio = if total_var > 1.0e-12 {
+        pe_math.f32_clamp((captured_var / total_var).to_f32(), 0.0f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+
+    let pca = PosePcaBasis {
+        mean
+        inv_scale
+        basis: move basis_f32
+        eigenvalues
+        total_variance: canon_f32(total_var.to_f32())
+        explained_variance_ratio: canon_f32(ratio)
+    }
+    (move pca, move norm_features)
+}
+
+/// Normalizes a 24D raw feature vector using the learned `PosePcaBasis`.
+@deterministic
+pub fn PosePcaBasis.normalize(pca: PosePcaBasis, raw: [f32; 24]) -> [f32; 24] {
+    let out: [f32; 24] = [0.0f32; 24]
+    for d in 0u64..POSE_FEATURE_DIM {
+        out[d] = (raw[d] - pca.mean[d]) * pca.inv_scale[d]
+    }
+    out
+}
+
+/// Projects a normalized 24D feature vector into orthonormal 8D PCA space.
+@deterministic
+pub fn PosePcaBasis.project_norm(pca: PosePcaBasis, z: [f32; 24]) -> [f32; 8] {
+    let out: [f32; 8] = [0.0f32; 8]
+    let b = pca.basis.view_of()
+    for c in 0u64..POSE_PCA_DIM {
+        let off = c * POSE_FEATURE_DIM
+        let acc =
+            ((b[off + 0u64] * z[0u64] + b[off + 1u64] * z[1u64]) + (b[off + 2u64] * z[2u64] + b[off + 3u64] * z[3u64]))
+            + ((b[off + 4u64] * z[4u64] + b[off + 5u64] * z[5u64]) + (b[off + 6u64] * z[6u64] + b[off + 7u64] * z[7u64]))
+            + ((b[off + 8u64] * z[8u64] + b[off + 9u64] * z[9u64]) + (b[off + 10u64] * z[10u64] + b[off + 11u64] * z[11u64]))
+            + ((b[off + 12u64] * z[12u64] + b[off + 13u64] * z[13u64]) + (b[off + 14u64] * z[14u64] + b[off + 15u64] * z[15u64]))
+            + ((b[off + 16u64] * z[16u64] + b[off + 17u64] * z[17u64]) + (b[off + 18u64] * z[18u64] + b[off + 19u64] * z[19u64]))
+            + ((b[off + 20u64] * z[20u64] + b[off + 21u64] * z[21u64]) + (b[off + 22u64] * z[22u64] + b[off + 23u64] * z[23u64]))
+        out[c] = acc
+    }
+    out
+}

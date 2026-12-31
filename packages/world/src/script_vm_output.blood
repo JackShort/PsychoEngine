@@ -1,0 +1,698 @@
+/// Calls the hooks of a script, and puts its answers into the world.
+namespace world
+
+priv fn vm_ref_json(r: ActorRef) -> str {
+    "{\"world\":${std.json.encode(r.world_id)},\"id\":${std.json.encode(r.id)},\"generation\":${r.generation}}"
+}
+
+priv fn vm_message_fields(msg: MessageEvent) -> str {
+    ",\"name\":${std.json.encode(msg.name)},\"data\":${msg.data_json},\"sender\":${vm_ref_json(msg.sender)}"
+}
+
+priv fn vm_timer_fields(t: TimerEvent) -> str {
+    ",\"key\":${std.json.encode(t.key)},\"data\":${t.data_json}"
+}
+
+/// Add the call site to the same input that a normal tick sees, keeping game params distinct
+/// from those of a behavior binding.
+priv fn vm_hook_input(ctx: HookCtx, hook: str, extra: str, params: str, allowed: Option<Vec<str>>) -> str {
+    let raw = vm_build_input_json_for(ctx.view, allowed)
+    let text = vm_slice_str(raw, 0u64, raw.len() - 1u64)
+    let me = vm_ref_json(ctx.me)
+    let binding = std.json.encode(ctx.owner_binding)
+    "${text},\"hook\":\"${hook}\",\"me\":${me},\"generation\":${ctx.me.generation},\"binding\":${binding},\"settings\":${params}${extra}}"
+}
+
+fn VenomScriptModule.world_hook(mut m: VenomScriptModule, hook: str, extra: str, mut ctx: HookCtx) -> Result<(), ScriptError> {
+    let .Some(prog) = m.programs.get_view(hook) else { return .Ok(()) }
+    m.invocations += 1u64
+    let next = m.invoke_prog(prog, m.state_json, hook, extra, "{}", .None, mut ctx, .None)?
+    m.state_json = move next
+    .Ok(())
+}
+
+fn VenomScriptModule.behavior_hook(
+    mut m: VenomScriptModule, module_name: str, hook: str, extra: str, topic: str,
+    mut ctx: HookCtx, mut state: str, params: str,
+) -> Result<(), ScriptError> {
+    for i in 0u64..m.behaviors.len() {
+        let def = m.behaviors[i]
+        if def.name != module_name { continue }
+        if !def.hooks.is_empty() && !def.hooks.contains(hook) { return .Ok(()) }
+        if !topic.is_empty() && !def.subscribe.contains(topic) { return .Ok(()) }
+        if def.interval == 0u32 { return .Err(.InvalidState { msg: "${module_name}.interval must be positive" }) }
+        if (hook == "onTick" || hook == "onBatch") && (ctx.view.tick - 1u32) % def.interval != 0u32 { return .Ok(()) }
+        if def.callbacks.is_empty() { return .Err(.InvalidState { msg: "missing SDK script ${def.script} for ${module_name}" }) }
+        let prog_key = if def.programs.contains(hook) { hook } else {
+            if def.hooks.is_empty() && hook != "onTick" && hook != "onBatch" { return .Ok(()) }
+            if !def.programs.contains("step") {
+                if def.hooks.is_empty() { return .Ok(()) }
+                return .Err(.InvalidState { msg: "missing ${hook} in SDK script ${def.script}" })
+            }
+            "step"
+        }
+        let .Some(prog) = def.programs.get_view(prog_key) else { return .Ok(()) }
+        let limit = ctx.budget.limit
+        if def.budget < ctx.budget.remaining() { ctx.budget.limit = ctx.budget.used + def.budget }
+        m.invocations += 1u64
+        let next = m.invoke_prog(prog, state, hook, extra, params, .Some(def.read.clone()), mut ctx, .Some(i))
+        ctx.budget.limit = limit
+        state = next?
+        return .Ok(())
+    }
+    .Ok(())
+}
+
+/// Commands are collected before returning to the world. A rejected value or a hook over budget
+/// aborts the complete simulation tick, including any commands emitted by earlier bindings.
+priv fn VenomScriptModule.invoke_prog(
+    m: VenomScriptModule, prog: VmProgram, state: str, hook: str, extra: str, params: str,
+    move allowed: Option<Vec<str>>, mut ctx: HookCtx, behavior: Option<u64>,
+) -> Result<str, ScriptError> {
+    let state_val = std.json.Value.parse(state) catch { _ => return .Err(.InvalidState { msg: "script state must be JSON" }) }
+    let env = VmEnv.new(prog.slot_count, state, move state_val, hook, extra, params, move allowed)
+    let returned = vm_exec_stmts(prog, prog.root, mut env, mut ctx)?
+    let .Some(json) = returned else { return .Err(.Runtime { msg: "script hook returned no value" }) }
+    let out = std.json.Value.parse(json) catch { _ => return .Err(.Runtime { msg: "script step returned invalid JSON" }) }
+    let room = 18446744073709551615u64
+    if check_gameplay_result(out, mut room) is .Err(msg) { return .Err(.Runtime { msg }) }
+    let next = state.clone()
+    let has_sdk = vm_has_sdk_output(out, behavior)
+    if has_sdk { m.apply_sdk_output(out, behavior, mut ctx)? }
+    vm_apply_step_output(out, mut next, mut ctx)?
+    let schema = match behavior { .Some(i) => m.behaviors[i].state_schema.clone(), .None => m.state_schema.clone() }
+    if (!schema.is_empty() || m.state_limit > 0u64) && next != state {
+        let state_out = std.json.Value.parse(next) catch { _ => return .Err(.InvalidState { msg: "script state must be JSON" }) }
+        let filled = if schema.is_empty() { move state_out } else { vm_check_declared(schema, "state", move state_out)? }
+        if m.state_limit > 0u64 && check_state_value("state", filled, m.state_limit) is .Err(msg) {
+            return .Err(.InvalidState { msg })
+        }
+        if !schema.is_empty() { next = std.json.encode<std.json.Value>(filled) }
+    }
+    .Ok(move next)
+}
+
+/// Expand nested defaults before the first frame, including UI reads at tick zero.
+pub fn Project.initial_state_json(project: Project) -> Result<str, str> {
+    let .Some(play) = project.game.play else { return .Ok("{}") }
+    let budgets = project.budgets()
+    if play.state_json != "null" { check_state_for_budgets("play.state", play.state_json, 32u64, budgets)? }
+    if play.audio_json != "null" { check_audio_for_budgets(play.audio_json, budgets)? }
+    let .Some(sdk) = play.sdk_json else { return .Ok(play.state_json.clone()) }
+    let .Ok(config) = json_parse(sdk) else { return .Err("invalid sdk JSON") }
+    let .Some(schema) = config.get_view("stateSchema") else { return .Ok(play.state_json.clone()) }
+    if schema.is_null() { return .Ok(play.state_json.clone()) }
+    let .Ok(state) = json_parse(play.state_json) else { return .Err("initial state must be JSON") }
+    match vm_check_declared(std.json.encode<std.json.Value>(schema), "state", move state) {
+        .Ok(v) => .Ok(std.json.encode<std.json.Value>(v))
+        .Err(e) => .Err(e.message())
+    }
+}
+
+priv fn vm_check_declared(schema: str, path: str, move value: std.json.Value) -> Result<std.json.Value, ScriptError> {
+    let .Ok(raw) = json_parse(schema) else { return .Err(.InvalidState { msg: "${path}: invalid schema JSON" }) }
+    let issues = Vec.new<Issue>()
+    let .Some(def) = Schema.parse(raw, path, mut issues) else { return .Err(.InvalidState { msg: "${path}: invalid schema" }) }
+    if !issues.is_empty() { return .Err(.InvalidState { msg: "${issues[0].path}: ${issues[0].message}" }) }
+    match def.json_value(path, move value) {
+        .Ok(v) => .Ok(move v)
+        .Err(why) => .Err(.InvalidState { msg: why })
+    }
+}
+
+/// Resolve handles against this tick's immutable view plus this owner's provisional spawns.
+/// A stale handle must never address a subsequent occupant of the same slot.
+priv fn vm_target(v: std.json.Value, ctx: HookCtx) -> Result<ActorRef, ScriptError> {
+    if v is .Str { value: id } {
+        if id == "self" && !ctx.owner_actor.is_empty() { return .Ok(ctx.me.clone_ref()) }
+        if ctx.view.actor(id) is .Some(a) {
+            return .Ok(ActorRef { world_id: ctx.view.world_id.clone(), id: id.clone(), generation: a.generation })
+        }
+        for r in ctx.made { if r.id == id { return .Ok(r.clone_ref()) } }
+        return .Err(.Runtime { msg: "unknown actor ${id}" })
+    }
+    let generation = vm_member_u64(v, "generation", 0u64)
+    if generation == 0u64 || generation > 4294967295u64 || v.len() != 3u64 {
+        return .Err(.Runtime { msg: "expected an actor id or handle" })
+    }
+    let r = ActorRef {
+        world_id: vm_member_str(v, "world", "")
+        id: vm_member_str(v, "id", "")
+        generation: generation.to_u32()
+    }
+    if !ctx.valid(r) { return .Err(.Runtime { msg: "stale actor handle ${r.id}" }) }
+    .Ok(move r)
+}
+
+priv fn vm_patch_component(key: str) -> str {
+    if key == "translation" || key == "rotation" || key == "scale" || key == "snap" || key == "pose" || key == "flight" { return "Transform" }
+    if key == "body" || key == "velocity" || key == "angularVelocity" || key == "impulse" || key == "force" || key == "torque" || key == "enabled" || key == "gravityScale" || key == "kinematic" || key == "mass" || key == "friction" || key == "restitution" { return "Body" }
+    if key == "animation" || key == "clip" || key == "seconds" || key == "blend" { return "Animation" }
+    if key == "light" { return "Light" }
+    if key == "emitter" { return "Emitter" }
+    if key == "npc" { return "Npc" }
+    if key == "level" { return "Level" }
+    if key == "drive" || key == "walk" || key == "navigate" { return "Driver" }
+    "Visual"
+}
+
+priv fn VenomScriptModule.apply_patch(
+    m: VenomScriptModule, behavior: Option<u64>, actor: ActorRef, component: str, patch: std.json.Value, mut ctx: HookCtx,
+) -> Result<(), ScriptError> {
+    if behavior is .Some(i) && !m.behaviors[i].write.contains(component) {
+        return .Err(.Runtime { msg: "missing write capability for ${component}" })
+    }
+    if m.component_schemas.get_cloned(component) is .Some(schema) {
+        let value = patch.clone()
+        if ctx.view.actor(actor.id) is .Some(a) {
+            if a.components.get_cloned(component) is .Some(text) {
+                if json_parse(text) is .Ok(old) && old.is_object() {
+                    if !patch.is_object() { return .Err(.Runtime { msg: "object patch required" }) }
+                    value = arcade_merge_json_objs(old, patch)
+                }
+            } else {
+                return .Err(.Runtime { msg: "${actor.id}.${component} cannot write in its current state" })
+            }
+        }
+        value = vm_check_declared(schema, "${actor.id}.${component}", move value)?
+        let owner = ctx.owner_actor.clone()
+        ctx.write_component(owner, actor, component, std.json.encode<std.json.Value>(value))
+        return .Ok(())
+    }
+    let .Object { keys, .. } = patch else { return .Err(.Runtime { msg: "${component} patch must be an object" }) }
+    let data = patch.clone()
+    if component == "Light" || component == "Emitter" || component == "Npc" || component == "Animation" {
+        let nested = if component == "Light" { "light" } else if component == "Emitter" { "emitter" } else if component == "Npc" { "npc" } else { "animation" }
+        let wrapper = std.json.object()
+        wrapper.push(nested, patch.clone())
+        data = wrapper.finish()
+    } else {
+        for field in keys.view_of() {
+            let kind = vm_patch_component(field)
+            if component != kind { return .Err(.Runtime { msg: "${kind}.${field} cannot be set via ${component}" }) }
+        }
+    }
+    vm_apply_actor_patch(actor.id, data, mut ctx)
+}
+
+priv fn VenomScriptModule.apply_command(
+    m: VenomScriptModule, behavior: Option<u64>, op: str, item: std.json.Value, mut ctx: HookCtx,
+) -> Result<(), ScriptError> {
+    if item.is_null() { return .Ok(()) }
+    ctx.charge(1u64)?
+    if op == "spawn" {
+        let pool = item.as_str() ?? vm_member_str(item, "pool", "")
+        if behavior is .Some(i) && !m.behaviors[i].pools.contains(pool) { return .Err(.Runtime { msg: "spawn ${pool} not declared" }) }
+        let tr = vm_opt_vec3(item, "translation")
+        if item.get_view("translation") is .Some(_) && tr is .None { return .Err(.Runtime { msg: "spawn needs a vec3 translation" }) }
+        let _ = ctx.spawn(pool, tr)?
+    } else if op == "destroy" {
+        if item is .Bool { value } {
+            if !value { return .Ok(()) }
+            if ctx.owner_actor.is_empty() { return .Err(.Runtime { msg: "destroy needs an actor" }) }
+            ctx.destroy_self()
+        } else {
+            let actor = if item.get_view("target") is .Some(v) { vm_target(v.to_owned(), ctx)? } else { vm_target(item, ctx)? }
+            ctx.destroy(actor)
+        }
+    } else if op == "schedule" || op == "cancel" {
+        let key = item.as_str() ?? vm_member_str(item, "key", "")
+        if !valid_id(key) { return .Err(.Runtime { msg: "expected a stable key" }) }
+        if op == "cancel" { ctx.cancel(key); return .Ok(()) }
+        let delay = vm_member_u64(item, "delay", 4294967296u64)
+        let interval = vm_member_u64(item, "interval", 0u64)
+        let data = vm_member_json(item, "data", "null")
+        if delay > 2147483647u64 || interval > 2147483647u64 || data.len() > 2048u64 {
+            return .Err(.Runtime { msg: "timer outside allowed duration or data size" })
+        }
+        ctx.schedule(key, if delay == 0u64 { 1u32 } else { delay.to_u32() }, data, interval.to_u32())
+    } else if op == "send" {
+        let name = vm_member_str(item, "name", vm_member_str(item, "key", ""))
+        let .Some(schema) = m.event_schemas.get_cloned(name) else { return .Err(.Runtime { msg: "unknown event ${name}" }) }
+        if behavior is .Some(i) && !m.behaviors[i].publish.contains(name) { return .Err(.Runtime { msg: "publish ${name} not declared" }) }
+        let data = match item.get_view("data") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        data = vm_check_declared(schema, name, move data)?
+        let json = std.json.encode<std.json.Value>(data)
+        if json.len() > 4096u64 { return .Err(.Runtime { msg: "message payload exceeds 4096 bytes" }) }
+        let target = match item.get_view("to") {
+            .Some(v) => v.to_owned()
+            .None => match item.get_view("target") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        if target.is_null() || target.as_str() == .Some("world") {
+            let sender = if ctx.owner_actor.is_empty() { "world" } else { ctx.owner_actor.clone() }
+            ctx.send_world(sender, name, json)
+        } else {
+            let r = vm_target(target, ctx)?
+            ctx.send(r, vm_member_str(item, "binding", ""), name, json)
+        }
+    } else if op == "write" {
+        let actor = if item.get_view("target") is .Some(v) { vm_target(v.to_owned(), ctx)? } else { ctx.me.clone_ref() }
+        if !ctx.valid(actor) { return .Err(.Runtime { msg: "write needs a live actor" }) }
+        if item.get_view("key") is .Some(.Str { value: key }) && item.get_view("value") is .Some(v) {
+            m.apply_patch(behavior, actor, key.clone(), v.to_owned(), mut ctx)?
+        } else if item is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if keys[i] != "target" && keys[i] != "op" {
+                    m.apply_patch(behavior, actor, keys[i].clone(), values[i].clone(), mut ctx)?
+                }
+            }
+        } else { return .Err(.Runtime { msg: "write needs a component patch" }) }
+    } else {
+        return .Err(.Runtime { msg: "unknown SDK command ${op}" })
+    }
+    .Ok(())
+}
+
+priv fn vm_has_sdk_output(out: std.json.Value, behavior: Option<u64>) -> bool {
+    let .Object { keys, .. } = out else { return false }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "commands" || k == "spawn" || k == "schedule" || k == "cancel" || k == "write" || k == "send" || k == "destroy" {
+            return true
+        }
+        if behavior is .Some(_) && k == "actors" { return true }
+    }
+    false
+}
+
+priv fn VenomScriptModule.apply_sdk_output(
+    m: VenomScriptModule, out: std.json.Value, behavior: Option<u64>, mut ctx: HookCtx,
+) -> Result<(), ScriptError> {
+    if behavior is .Some(bi) && out.get_view("actors") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Object { keys: fields, .. } {
+                for k in fields.view_of() {
+                    let kind = vm_patch_component(k)
+                    if !m.behaviors[bi].write.contains(kind) { return .Err(.Runtime { msg: "missing write capability for ${kind}" }) }
+                }
+            }
+        }
+    }
+    if out.get_view("commands") is .Some(.List { items }) {
+        for item in items.view_of() { m.apply_command(behavior, vm_member_str(item, "op", ""), item, mut ctx)? }
+    }
+    for op in ["spawn", "schedule", "cancel", "write", "send", "destroy"] {
+        if out.get_view(op) is .Some(value) {
+            if value is .List { items } {
+                for item in items.view_of() { m.apply_command(behavior, op, item, mut ctx)? }
+            } else {
+                m.apply_command(behavior, op, value.to_owned(), mut ctx)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn vm_empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn vm_encode_morphs_array(v: std.json.Value) -> Option<str> {
+    match v {
+        .List { .. } => .Some(std.json.encode<std.json.Value>(v))
+        .Object { keys, values } => {
+            let jb = JsonBuf.with_capacity(128u64)
+            jb.push_byte(91u8)
+            for i in 0u64..keys.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                // Named shorthand drives every node with that target. Keep
+                // the original number for the common morph validator.
+                jb.push_raw("{\"node\":\"*\",\"target\":")
+                jb.push_str(keys[i])
+                jb.push_raw(",\"weight\":")
+                if values[i] is .Number { value } { jb.push_raw(value.text) } else { jb.push_raw("null") }
+                jb.push_raw(",\"mix\":1}")
+            }
+            jb.push_byte(93u8)
+            .Some(jb.into_str())
+        }
+        .Null => .None
+        _ => .Some(std.json.encode<std.json.Value>(v))
+    }
+}
+
+priv fn vm_is_material_override_field(k: str) -> bool {
+    k == "tint" || k == "emission" || k == "opacity" || k == "roughness" || k == "metallic"
+        || k == "wetness" || k == "wetnessDirect" || k == "layerBlend" || k == "layerBlendOffset"
+        || k == "coatWeight" || k == "sheenWeight" || k == "renderTarget"
+}
+
+priv fn vm_has_action_output_keys(parsed: std.json.Value) -> bool {
+    for cmd in ["commands", "spawn", "schedule", "cancel", "write", "send", "destroy", "updateState"] {
+        if parsed.get_view(cmd) is .Some(_) { return true }
+    }
+    !(parsed.get_view("actors") is .None)
+        || !(parsed.get_view("events") is .None)
+        || !(parsed.get_view("sounds") is .None)
+        || !(parsed.get_view("ui") is .None)
+        || !(parsed.get_view("finish") is .None)
+        || !(parsed.get_view("camera") is .None)
+        || !(parsed.get_view("debug") is .None)
+        || !(parsed.get_view("debugDraw") is .None)
+        || !(parsed.get_view("level") is .None)
+        || !(parsed.get_view("levels") is .None)
+        || !(parsed.get_view("npc") is .None)
+        || !(parsed.get_view("requests") is .None)
+        || !(parsed.get_view("queries") is .None)
+        || !(parsed.get_view("pluginCommands") is .None)
+        || !(parsed.get_view("weather") is .None)
+        || !(parsed.get_view("lighting") is .None)
+        || !(parsed.get_view("post") is .None)
+        || !(parsed.get_view("sequence") is .None)
+        || !(parsed.get_view("params") is .None)
+        || !(parsed.get_view("triggers") is .None)
+        || !(parsed.get_view("rumble") is .None)
+        || !(parsed.get_view("decals") is .None)
+        || !(parsed.get_view("bends") is .None)
+        || !(parsed.get_view("progress") is .None)
+        || !(parsed.get_view("joints") is .None)
+        || !(parsed.get_view("materials") is .None)
+        || !(parsed.get_view("materialParams") is .None)
+        || !(parsed.get_view("passes") is .None)
+        || !(parsed.get_view("views") is .None)
+        || !(parsed.get_view("renderTargets") is .None)
+        || !(parsed.get_view("distant") is .None)
+}
+
+priv fn vm_is_simple_sound_obj(keys: [str]) -> bool {
+    let has_cue = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "cue" { has_cue = true }
+        else if k != "pitch" && k != "gain" { return false }
+    }
+    has_cue
+}
+
+priv fn vm_emit_plugin_cmd(item: std.json.Value, default_key: str, mut ctx: HookCtx) {
+    if !item.is_object() { return }
+    let plugin = match item.get_view("plugin") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let method = match item.get_view("method") { .Some(.Str { value }) => value.clone(), _ => "" }
+    if plugin.is_empty() || method.is_empty() { return }
+    let owner = match item.get_view("owner") { .Some(.Str { value }) if !value.is_empty() => value.clone(), _ => "world" }
+    let key = match item.get_view("key") { .Some(.Str { value }) if !value.is_empty() => value.clone(), _ => default_key.clone() }
+    let args_json = match item.get_view("args") {
+        .Some(av) => std.json.encode<std.json.Value>(av)
+        .None => "{}"
+    }
+    ctx.plugin_call(owner, key, plugin, method, args_json)
+}
+
+/// JSON and typed guests share the same actor-field checks. A live map is
+/// inspected only once. Numeric rows go directly into the pending edit. Text
+/// spans are consumed here and never become part of a checkpoint.
+fn vm_actor_change(av: std.json.Value) -> Result<Option<ActorChange>, ScriptError> {
+    let .Object { keys, values } = av else { return .Err(.Runtime { msg: "expected an actor change" }) }
+    let change = ActorChange.none()
+    let any = false
+    let buffer = ScriptChanges { rows: [], data: std.bytes.Bytes.new(), log: [] }
+    let compat = false
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        if name == "npc" { continue }
+        let .Some(field) = world_field_of(name) else {
+            if name == "pose" || name == "body" || name == "material" || name == "shaderParams" || name == "morphs" || name == "weights" {
+                compat = true
+                continue
+            }
+            return .Err(.Runtime { msg: "unknown property ${name}" })
+        }
+        let row = match try checked_actor_field(pe.Id.none(), field, values[i], name, mut buffer.data) {
+            .Ok(r) => r
+            .Err(e) => return .Err(.Runtime { msg: e.why.clone() })
+        }
+        if row.flags & pe.ROW_NULL != 0u32 && !has_null(field) { continue }
+        if apply_set_row_into_change(row, buffer, mut change) is .Err(msg) { return .Err(.Runtime { msg }) }
+        any = true
+    }
+    if compat {
+        // Older projects can group fields under pose/body. Top-level actor
+        // fields win, independently of the order in which keys were written.
+        let grouped = ActorChange.none()
+        for section in ["pose", "body"] {
+            let .Some(raw) = av.get_view(section) else { continue }
+            let .Object { keys: names, values: items } = raw else { return .Err(.Runtime { msg: "${section} expects an object" }) }
+            for i in 0u64..names.len() {
+                let .Some(field) = world_field_of(names[i]) else { return .Err(.Runtime { msg: "unknown property ${section}.${names[i]}" }) }
+                let bit = component_of(field)
+                if bit != pe.component_bit(if section == "pose" { "Transform" } else { "Body" }) {
+                    return .Err(.Runtime { msg: "unknown property ${section}.${names[i]}" })
+                }
+                let row = match try checked_actor_field(pe.Id.none(), field, items[i], names[i], mut buffer.data) {
+                    .Ok(r) => r
+                    .Err(e) => return .Err(.Runtime { msg: e.why.clone() })
+                }
+                if row.flags & pe.ROW_NULL != 0u32 && !has_null(field) { continue }
+                if apply_set_row_into_change(row, buffer, mut grouped) is .Err(msg) { return .Err(.Runtime { msg }) }
+                any = true
+            }
+        }
+        grouped.take_over(move change)
+        change = move grouped
+        if change.materials_json is .None {
+            if av.get_view("material") is .Some(mv) && mv.is_object() {
+                let is_direct = false
+                if mv is .Object { keys: mkeys, .. } {
+                    for mi in 0u64..mkeys.len() {
+                        if vm_is_material_override_field(mkeys[mi]) { is_direct = true; break }
+                    }
+                }
+                let encoded = std.json.encode<std.json.Value>(mv)
+                change.materials_json = .Some(if is_direct { "{\"*\":${encoded}}" } else { move encoded })
+                any = true
+            } else if av.get_view("shaderParams") is .Some(sv) && sv.is_object() {
+                change.materials_json = .Some("{\"*\":${std.json.encode<std.json.Value>(sv)}}")
+                any = true
+            }
+        }
+        let morphs: Option<str> = if av.get_view("morphs") is .Some(v) { vm_encode_morphs_array(v.to_owned()) }
+            else if av.get_view("weights") is .Some(v) { vm_encode_morphs_array(v.to_owned()) } else { .None }
+        if morphs is .Some(marr) {
+            if change.animation_json is .Some(enc) {
+                if av.get_view("animation") is .Some(v) && v.is_object() && v.get_view("morphs") is .None {
+                    let pre = enc[0u64..enc.len() - 1u64].clone()
+                    let comma = if enc.len() == 2u64 { "" } else { "," }
+                    change.animation_json = .Some("${pre}${comma}\"morphs\":${marr}}")
+                }
+            } else { change.animation_json = .Some("{\"morphs\":${marr}}") }
+            any = true
+        }
+    }
+    if any { return .Ok(.Some(move change)) }
+    .Ok(.None)
+}
+
+
+priv fn vm_apply_actor_patch(aid: str, av: std.json.Value, mut ctx: HookCtx) -> Result<(), ScriptError> {
+    let decoded = match vm_actor_change(av) {
+        .Ok(value) => move value
+        .Err(e) => return .Err(.Runtime { msg: "actors.${aid}: ${e.message()}" })
+    }
+    if av.get_view("npc") is .Some(anpc) && !anpc.is_null() {
+        ctx.npc_actor(aid, std.json.encode<std.json.Value>(anpc))
+    }
+    if move decoded is .Some(change) { ctx.wish_actor(aid, move change) }
+    .Ok(())
+}
+
+priv fn vm_apply_step_output(
+    parsed: std.json.Value,
+    mut state: str,
+    mut ctx: HookCtx,
+) -> Result<(), ScriptError> {
+    // Fast single-pass dispatch for standard `{state, actors, events, sounds, ui}` outputs,
+    // avoiding 40+ linear `get_view` scans on every tick.
+    if parsed is .Object { keys, values } {
+        let n = keys.len()
+        let state_i = n
+        let actors_i = n
+        let events_i = n
+        let sounds_i = n
+        let ui_i = n
+        let standard_only = true
+        for i in 0u64..n {
+            let k = keys[i]
+            if k == "state" { state_i = i }
+            else if k == "actors" { actors_i = i }
+            else if k == "events" { events_i = i }
+            else if k == "sounds" { sounds_i = i }
+            else if k == "ui" { ui_i = i }
+            else { standard_only = false; break }
+        }
+        if standard_only && (state_i < n || actors_i < n || events_i < n || sounds_i < n || ui_i < n) {
+            if state_i < n { state = std.json.encode<std.json.Value>(values[state_i]) }
+            if actors_i < n {
+                let .Object { keys: akeys, values: avals } = values[actors_i] else { return .Err(.Runtime { msg: "actors expects an object" }) }
+                for i in 0u64..akeys.len() { vm_apply_actor_patch(akeys[i], avals[i], mut ctx)? }
+            }
+            if events_i < n && values[events_i] is .List { items } {
+                for i in 0u64..items.len() {
+                    if items[i].get_view("kind") is .Some(.Str { value: kind }) {
+                        let kind_owned = kind.clone()
+                        let detail = match items[i].get_view("detail") {
+                            .Some(d) => std.json.encode<std.json.Value>(d)
+                            .None => "{}"
+                        }
+                        ctx.event(kind_owned, detail)
+                    }
+                }
+            }
+            if sounds_i < n && values[sounds_i] is .List { items } && items.len() > 0u64 {
+                let emitter = if ctx.owner_actor.is_empty() { "world" } else { ctx.owner_actor.clone() }
+                for i in 0u64..items.len() {
+                    match items[i] {
+                        .Str { value: cue } => if !cue.is_empty() { ctx.sound(emitter, cue.clone(), 1.0f32, 1.0f32) }
+                        .Object { keys: skeys, .. } => {
+                            if skeys.len() == 0u64 { continue }
+                            if vm_is_simple_sound_obj(skeys.view_of()) {
+                                if items[i].get_view("cue") is .Some(.Str { value: cue }) && !cue.is_empty() {
+                                    let cue_owned = cue.clone()
+                                    let pitch = match items[i].get_view("pitch") { .Some(v) => (v.as_f64() ?? 1.0f64).to_f32(), .None => 1.0f32 }
+                                    let gain = match items[i].get_view("gain") { .Some(v) => (v.as_f64() ?? 1.0f64).to_f32(), .None => 1.0f32 }
+                                    ctx.sound(emitter, cue_owned, pitch, gain)
+                                }
+                            } else {
+                                ctx.sound_order(emitter, std.json.encode<std.json.Value>(items[i]))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if ui_i < n {
+                ctx.set_ui(std.json.encode<std.json.Value>(values[ui_i]))
+            }
+            return .Ok(())
+        }
+    }
+    if parsed.get_view("state") is .Some(st) {
+        state = std.json.encode<std.json.Value>(st)
+    } else if parsed.get_view("updateState") is .Some(patch) {
+        if !patch.is_object() { return .Err(.Runtime { msg: "updateState needs an object" }) }
+        let .Ok(base) = json_parse(state) else { return .Err(.InvalidState { msg: "invalid state JSON" }) }
+        state = std.json.encode<std.json.Value>(arcade_merge_json_objs(base, patch.to_owned()))
+    } else if parsed.is_object() && !vm_has_action_output_keys(parsed) {
+        state = std.json.encode<std.json.Value>(parsed)
+    }
+    if parsed.get_view("actors") is .Some(map) {
+        let .Object { keys, values } = map else { return .Err(.Runtime { msg: "actors expects an object" }) }
+        for i in 0u64..keys.len() { vm_apply_actor_patch(keys[i], values[i], mut ctx)? }
+    }
+    if parsed.get_view("camera") is .Some(cam_v) && !cam_v.is_null() {
+        if !cam_v.is_object() {
+            return .Err(.Runtime { msg: "camera: must be an object" })
+        }
+        let lens = match Lens.read_script(cam_v.encode(), .Some(ctx.view.camera ?? Lens.default())) {
+            .Ok(camera) => camera
+            .Err(msg) => return .Err(.Runtime { msg })
+        }
+        ctx.wish_camera(lens)
+    }
+    if parsed.get_view("events") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].get_view("kind") is .Some(.Str { value: kind }) {
+                let kind_owned = kind.clone()
+                let detail = match items[i].get_view("detail") {
+                    .Some(d) => std.json.encode<std.json.Value>(d)
+                    .None => "{}"
+                }
+                ctx.event(kind_owned, detail)
+            }
+        }
+    }
+    if parsed.get_view("sounds") is .Some(.List { items }) {
+        let emitter = if ctx.owner_actor.is_empty() { "world" } else { ctx.owner_actor.clone() }
+        for i in 0u64..items.len() {
+            match items[i] {
+                .Str { value: cue } => if !cue.is_empty() { ctx.sound(emitter, cue.clone(), 1.0f32, 1.0f32) }
+                .Object { keys, .. } => {
+                    if keys.len() == 0u64 { continue }
+                    if vm_is_simple_sound_obj(keys.view_of()) {
+                        if items[i].get_view("cue") is .Some(.Str { value: cue }) && !cue.is_empty() {
+                            let cue_owned = cue.clone()
+                            let pitch = match items[i].get_view("pitch") { .Some(v) => (v.as_f64() ?? 1.0f64).to_f32(), .None => 1.0f32 }
+                            let gain = match items[i].get_view("gain") { .Some(v) => (v.as_f64() ?? 1.0f64).to_f32(), .None => 1.0f32 }
+                            ctx.sound(emitter, cue_owned, pitch, gain)
+                        }
+                    } else {
+                        ctx.sound_order(emitter, std.json.encode<std.json.Value>(items[i]))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if parsed.get_view("debug") is .Some(dv) && !dv.is_null() {
+        ctx.debug_draw(std.json.encode<std.json.Value>(dv))
+    }
+    if parsed.get_view("debugDraw") is .Some(dv) && !dv.is_null() {
+        ctx.debug_draw(std.json.encode<std.json.Value>(dv))
+    }
+    if parsed.get_view("level") is .Some(lv) && !lv.is_null() {
+        ctx.level(std.json.encode<std.json.Value>(lv))
+    }
+    if parsed.get_view("levels") is .Some(lvs) && !lvs.is_null() {
+        ctx.level(std.json.encode<std.json.Value>(lvs))
+    }
+    if parsed.get_view("npc") is .Some(nv) && !nv.is_null() {
+        let is_empty_obj = match nv { .Object { keys, .. } => keys.len() == 0u64, _ => false }
+        if !is_empty_obj {
+            ctx.npc(std.json.encode<std.json.Value>(nv))
+            if nv.get_view("actors") is .Some(.Object { keys: akeys, values: avals }) {
+                for ni in 0u64..akeys.len() {
+                    if !avals[ni].is_null() {
+                        ctx.npc_actor(akeys[ni].clone(), std.json.encode<std.json.Value>(avals[ni]))
+                    }
+                }
+            }
+        }
+    }
+    if parsed.get_view("requests") is .Some(rv) && !rv.is_null() {
+        ctx.queries(std.json.encode<std.json.Value>(rv))
+    }
+    if parsed.get_view("queries") is .Some(qv) && !qv.is_null() {
+        ctx.queries(std.json.encode<std.json.Value>(qv))
+    }
+    if parsed.get_view("pluginCommands") is .Some(pcv) && !pcv.is_null() {
+        match pcv {
+            .List { items } => {
+                for pi in 0u64..items.len() {
+                    vm_emit_plugin_cmd(items[pi], "cmd_${pi}", mut ctx)
+                }
+            }
+            .Object { keys, values } => {
+                for pi in 0u64..keys.len() {
+                    vm_emit_plugin_cmd(values[pi], keys[pi], mut ctx)
+                }
+            }
+            _ => {}
+        }
+    }
+    if parsed.get_view("weather") is .Some(wv) && !wv.is_null() {
+        ctx.weather(std.json.encode<std.json.Value>(wv))
+    }
+    if parsed.get_view("sequence") is .Some(sv) && !sv.is_null() {
+        ctx.sequence(std.json.encode<std.json.Value>(sv))
+    }
+    if parsed.get_view("progress") is .Some(pv) && !pv.is_null() {
+        ctx.progress(std.json.encode<std.json.Value>(pv))
+    }
+    for area in [
+        "params", "triggers", "rumble", "decals", "bends", "materials", "materialParams",
+        "passes", "post", "views", "renderTargets", "distant", "lighting", "joints",
+    ] {
+        if parsed.get_view(area) is .Some(av) && !av.is_null() {
+            ctx.put_area(area, std.json.encode<std.json.Value>(av))
+        }
+    }
+    if parsed.get_view("ui") is .Some(ui_v) {
+        ctx.set_ui(std.json.encode<std.json.Value>(ui_v))
+    }
+    if parsed.get_view("finish") is .Some(fin) && !fin.is_null() {
+        if !fin.is_object() { return .Err(.Runtime { msg: "finish: must be an object" }) }
+        let win = match fin.get_view("win") { .Some(.Bool { value }) => value, _ => false }
+        let reason = match fin.get_view("reason") { .Some(.Str { value }) => value.clone(), _ => "finished" }
+        ctx.finish(win, reason)
+    }
+    .Ok(())
+}

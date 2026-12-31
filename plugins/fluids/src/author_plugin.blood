@@ -1,0 +1,568 @@
+/// `FluidsAuthorPlugin`, and the fluids of a project.
+namespace pe_fluids
+
+priv fn jclone_vec(xs: [std.json.Value]) -> Vec<std.json.Value> {
+    let out = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { out.push(jclone(xs[i])) }
+    out
+}
+
+/// Entrypoint for all 7 cooker methods (`describe`, `create`, `edit`, `translate`,
+/// `validate`, `budget`, `compile`).
+pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { FluidsError } {
+    if method == "describe" {
+        let empty_k: [str; 0] = []
+        check_keys(args, "args", empty_k)?
+        let pv = Vec.with_capacity<std.json.Value>(9u64)
+        for i in 0u64..9u64 { pv.push(jstr(PRESETS[i])) }
+        let sv = Vec.with_capacity<std.json.Value>(5u64)
+        for i in 0u64..5u64 { sv.push(jstr(SOLVER_NAMES[i])) }
+        let mv = Vec.with_capacity<std.json.Value>(3u64)
+        for i in 0u64..3u64 { mv.push(jstr(MODE_NAMES[i])) }
+        let pr = JObj.new()
+        pr.put("particles", ju64(MAX_PARCELS))
+        pr.put("cells", ju64(MAX_CELLS))
+        pr.put("resolutionAxis", ju64(MAX_RESOLUTION_AXIS))
+        pr.put("emittersPlusDrains", ju64(MAX_SOURCES))
+        pr.put("colliders", ju64(MAX_COLLIDERS))
+        pr.put("fields", ju64(MAX_FIELDS))
+        pr.put("watchers", ju64(MAX_SENSORS))
+        let lim = JObj.new()
+        lim.put("regions", ju64(MAX_REGIONS))
+        lim.put("perRegion", pr.build())
+        lim.put("work", ju64(WORK_LIMIT))
+        let m = JObj.new()
+        m.put("id", jstr("fluids"))
+        m.put("documents", doc_notes())
+        m.put("presets", jlist(move pv))
+        m.put("example", preset("flood")?)
+        m.put("materials", stock_raw())
+        m.put("fields", field_schema())
+        m.put("resources", allocations(jobj_empty())?)
+        m.put("solvers", jlist(move sv))
+        m.put("modes", jlist(move mv))
+        m.put("thermal", jstr("Optional region.radiator requires explicit enabled and a combined gas region. Exposes live blackbody point lights via LightFeed."))
+        m.put("detail", jstr("Optional region.detail requires explicit enabled and gas3d, shallow or flip3d. Adds a presentation-only detailed 3D GPU simulation lazily allocated only when enabled."))
+        m.put("units", jstr("SI world XYZ in metres. A linked center is local to its target. Solver interval and return delay use 60 Hz ticks."))
+        m.put("limits", lim.build())
+        m.put("context", jstr("entities optionally verifies target names. Supply providers for declared requirements and active for existing GPU allocations."))
+        m.put("execution", jstr("Apply pluginConfig via fluids.configure or issue plan.calls through game scripts at tick 1."))
+        m.put("methods", tools_raw())
+        return m.build()
+    }
+    let valid_m = method == "create" || method == "edit" || method == "translate"
+        || method == "validate" || method == "budget" || method == "compile"
+    if !valid_m { fail fluid_err("unknown method $method") }
+
+    if method == "edit" {
+        let ek: [str; 7] = ["preset", "source", "entities", "providers", "active", "ops", "expected"]
+        check_keys(args, "args", ek)?
+    } else if method == "translate" {
+        let tk: [str; 7] = ["preset", "source", "entities", "providers", "active", "offset", "expected"]
+        check_keys(args, "args", tk)?
+    } else {
+        let bk: [str; 5] = ["preset", "source", "entities", "providers", "active"]
+        check_keys(args, "args", bk)?
+    }
+
+    let source: std.json.Value = if jget(args, "preset") is .Some(pv) {
+        if jhas(args, "source") { fail fluid_err("choose one preset or source") }
+        let .Some(ps) = pv.as_str() else { fail fluid_err("preset expects a string") }
+        preset(ps)?
+    } else if method == "create" && !jhas(args, "source") {
+        preset("flood")?
+    } else {
+        let .Some(s) = jget(args, "source") else { fail fluid_err("supply source object or preset name") }
+        check_obj(s, "source")?
+        let enc = jencode_canonical(s)
+        let eb: [u8] = enc
+        if eb.len() > COOK_LIMIT { fail fluid_err("source exceeds document size limit") }
+        s
+    }
+    source = jnormalize(source)
+
+    if method == "edit" {
+        source = patch_document(source, args)?
+    }
+    if method == "translate" {
+        if jget(args, "expected") is .Some(exp) {
+            let dig = doc_digest(source)
+            match exp.as_str() {
+                .Some(es) => if es != dig { fail fluid_err("expected differs from source fingerprint") }
+                .None => fail fluid_err("expected differs from source fingerprint")
+            }
+        }
+        source = translate_doc(source, jget(args, "offset") ?? jnull())?
+        source = jnormalize(source)
+    }
+
+    let prep = try prepare(source, args)
+    match prep {
+        .Err(issue) => {
+            if method == "validate" {
+                let m = JObj.new()
+                m.put("ok", jbool(false))
+                let iv = Vec.new<std.json.Value>()
+                iv.push(jstr(issue.message))
+                m.put("issues", jlist(move iv))
+                return m.build()
+            }
+            fail issue
+        }
+        .Ok((report, plan)) => {
+            let out = report
+            if method == "create" || method == "edit" || method == "translate" {
+                jset(mut out, "source", jclone(source))
+            }
+            if method == "create" || method == "edit" || method == "translate" || method == "compile" {
+                jset(mut out, "plan", move plan)
+                jset(mut out, "pluginConfig", move source)
+            }
+            out
+        }
+    }
+}
+
+// ============================================================================
+// `pe_plugin.AuthorPlugin` Implementation (10 Commands + 5 Schemas + Grants)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct FluidsAuthorPlugin {}
+
+impl pe_plugin.AuthorPlugin for FluidsAuthorPlugin {
+    fn id(_p: FluidsAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn register_commands(_p: FluidsAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.describe", domain: "fluids", grant: .None, effect: .Read,
+            signature: "", result: "id presets:array materials:object fields:object resources:object methods:object limits:object",
+            summary: "Discover Fluids solver and input contracts, presets, stock materials, thermal radiator, detailed 3D GPU settings and limits.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.create", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object entities?:array providers?:array active?:object",
+            result: "ok:boolean source:object plan:object pluginConfig:object documentSha256",
+            summary: "Create an editable fluid recipe from a preset or source and compile its typed setup calls and pluginConfig.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.edit", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object ops:array expected? entities?:array providers?:array active?:object",
+            result: "ok:boolean source:object plan:object pluginConfig:object documentSha256",
+            summary: "Apply atomic JSON Pointer operations to a fluid recipe, revalidate references and recompute spatial and solver limits.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.translate", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object offset:array expected? entities?:array providers?:array active?:object",
+            result: "ok:boolean source:object plan:object pluginConfig:object documentSha256",
+            summary: "Shift every region, free source, nozzle, field, collider and watcher by a world-space vector in metres.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.validate", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object entities?:array providers?:array active?:object",
+            result: "ok:boolean issues:array warnings:array",
+            summary: "Validate a fluid recipe, material library, bindings, CFL stability, detail share and capacities.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.budget", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object entities?:array providers?:array active?:object",
+            result: "ok:boolean allocation:object diagnostics:array warnings:array",
+            summary: "Estimate per-region work, directional cell spacing, Courant substeps, detailed 3D GPU grid fit and memory budget.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.compile", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object entities?:array providers?:array active?:object",
+            result: "ok:boolean plan:object pluginConfig:object documentSha256",
+            summary: "Emit stable 24-bit IDs, game.pluginConfigs.fluids, ordered setup calls and a smoke probe.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.configure", domain: "fluids", grant: .Some(.Stage), effect: .Edit,
+            signature: "base level? preset? value?:object", result: "revision details:object",
+            summary: "Set game.pluginConfigs.fluids from a validated FluidsConfig object or built-in preset name.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.clear", domain: "fluids", grant: .Some(.Stage), effect: .Edit,
+            signature: "base level?", result: "revision details:object",
+            summary: "Remove game.pluginConfigs.fluids from the project.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.inspect", domain: "fluids", grant: .Some(.Read), effect: .Read,
+            signature: "revision? level?", result: "revision configured:boolean regions:integer detailEnabled:boolean limits:object",
+            summary: "Inspect the authored game.pluginConfigs.fluids config, entity fluid components and native limits.",
+        })?
+    }
+
+    fn register_schemas(_p: FluidsAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_DOMAIN
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Local bounded fluid simulation volume (smoke, fire, shallow water, or FLIP liquid) attached to an entity."
+            schema_json: std.Component.component_schema_json<FluidDomainMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_EMITTER
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Entity-attached fluid emitter or drain injecting or removing gas, heat, or liquid inside a FluidDomain."
+            schema_json: std.Component.component_schema_json<FluidEmitterMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_COLLIDER
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Entity-attached rigid or animated solid collider deflecting fluid flow inside a FluidDomain."
+            schema_json: std.Component.component_schema_json<FluidColliderMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_FIELD
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Entity-attached force field (wind, vortex, attractor, repulsion, thermal) acting on a FluidDomain."
+            schema_json: std.Component.component_schema_json<FluidFieldMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_WATCHER
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Entity-attached liquid contact watcher raising enter/exit contact events inside a FluidDomain."
+            schema_json: std.Component.component_schema_json<FluidWatcherMeta>()
+        })?
+    }
+
+    fn execute_command(
+        _p: FluidsAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
+        }
+        let cooker_cmds: [str; 7] = [
+            "fluids.describe", "fluids.create", "fluids.edit", "fluids.translate",
+            "fluids.validate", "fluids.budget", "fluids.compile",
+        ]
+        for i in 0u64..7u64 {
+            if cmd == cooker_cmds[i] {
+                let short_m = cmd[7u64..cmd.len()]
+                let res = cook_handle(short_m, args) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+                }
+                // Retain the normalized source order so the next edit can verify it.
+                return res.encode()
+            }
+        }
+        if cmd == "fluids.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = std.json.Value.parse(game_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+            }
+            let (next_game, details) = apply_fluids_game_edit(game_val, cmd, args, ctx.revision)?
+            if jget(next_game, "pluginConfigs") is .Some(pc) && jget(pc, PLUGIN_ID) is .Some(fc) {
+                let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), jencode_canonical(fc))
+            }
+            ctx.write("game.json", jencode_canonical(next_game))
+            return jencode_canonical(details)
+        }
+        if cmd == "fluids.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = std.json.Value.parse(game_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+            }
+            let (next_game, details) = apply_fluids_game_edit(game_val, cmd, args, ctx.revision)?
+            let _ = ctx.plugin_configs.remove(PLUGIN_ID)
+            ctx.write("game.json", jencode_canonical(next_game))
+            return jencode_canonical(details)
+        }
+        if cmd == "fluids.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = std.json.Value.parse(game_txt) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json" }
+            }
+            let scene_name: str = match check_level_in_game(game_val, args)? {
+                .Some(s) => s
+                .None => (jget(game_val, "scene") ?? jstr("main")).as_str() ?? "main"
+            }
+            let scene_opt: Option<std.json.Value> = match ctx.record("scenes/${scene_name}.scene.json")? {
+                .Some(stxt) => {
+                    let sv = std.json.Value.parse(stxt) catch {
+                        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in scenes/${scene_name}.scene.json" }
+                    }
+                    .Some(move sv)
+                }
+                .None => .None
+            }
+            let out = inspect_project_records(ctx.revision, game_val, scene_opt)?
+            return jencode_canonical(out)
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }
+    }
+}
+
+// ============================================================================
+// Project Record Helpers (`AuthorCtx` -> `game.json` & `scenes/<scene>.scene.json`)
+// ============================================================================
+
+priv fn check_level_in_game(game_val: std.json.Value, args: std.json.Value) -> Option<str> fails { pe_plugin.PluginError } {
+    let .Some(lv) = jget(args, "level") else { return .None }
+    if lv.is_null() { return .None }
+    let .Some(level_id) = lv.as_str() else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "level must be a string" }
+    }
+    let play = jget(game_val, "play") ?? jnull()
+    let levels = jget(play, "levels") ?? jnull()
+    let scenes = jget(levels, "scenes") ?? jnull()
+    if !scenes.is_object() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "set level.configure first" }
+    }
+    let .Some(scene_val) = jget(scenes, level_id) else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${level_id}" }
+    }
+    match scene_val.as_str() {
+        .Some(sname) => .Some(sname.clone())
+        .None => fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${level_id}" }
+    }
+}
+
+priv fn read_scene_entity_comp_json(ent: std.json.Value, kind: str) -> Option<std.json.Value> {
+    let comps = jget(ent, "components") ?? jnull()
+    let key = "fluids.${kind}"
+    if jget(comps, "PluginData") is .Some(pd) {
+        if jget(pd, key) is .Some(v) { return .Some(v) }
+    }
+    if jget(comps, "Extensions") is .Some(ext) {
+        if jget(ext, "fluids") is .Some(fo) {
+            if jget(fo, kind) is .Some(v) { return .Some(v) }
+            if kind == "Domain" && jget(fo, "domain") is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+/// Inspects a project from its raw `game.json` and `scenes/<scene>.scene.json` records
+/// (1:1 port of `origin/main:plugins/fluids/src/author.rs::inspect_authored`).
+pub fn inspect_project_records(
+    rev: str,
+    game_val: std.json.Value,
+    scene_opt: Option<std.json.Value>,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let pcfgs = jget(game_val, "pluginConfigs") ?? jobj_empty()
+    let raw_cfg_opt = jget(pcfgs, PLUGIN_ID)
+    let raw_cfg_str_opt: Option<str> = match raw_cfg_opt {
+        .Some(v) => .Some(jencode_canonical(v))
+        .None => .None
+    }
+
+    let proj_view = FluidsProjectView.default()
+    proj_view.plugin_config_raw = raw_cfg_str_opt
+
+    let domains: u64 = 0u64
+    let emitters: u64 = 0u64
+    let colliders: u64 = 0u64
+    let fields: u64 = 0u64
+    let watchers: u64 = 0u64
+    let extra_issues = Vec.new<ValidationIssue>()
+
+    if scene_opt is .Some(scene_val) {
+        if jget(scene_val, "entities") is .Some(ents_val) && ents_val is .List { items } {
+            for i in 0u64..items.len() {
+                let e = items[i]
+                let eid = (jget(e, "id") ?? jstr("")).as_str() ?? ""
+                let ev = FluidEntityView.new(eid)
+                if read_scene_entity_comp_json(e, "Domain") is .Some(v) {
+                    domains += 1u64
+                    match try FluidDomainComponent.from_json(v) {
+                        .Ok(c) => { ev.domain = .Some(move c) }
+                        .Err(err) => extra_issues.push(ValidationIssue {
+                            rule: "fluids.domain"
+                            path: "scene.entities.${eid}.components.PluginData.fluids.Domain"
+                            message: "invalid fluids.Domain: ${err.message}"
+                        })
+                    }
+                }
+                if read_scene_entity_comp_json(e, "Emitter") is .Some(v) {
+                    emitters += 1u64
+                    match try FluidEmitterComponent.from_json(v) {
+                        .Ok(c) => { ev.emitter = .Some(move c) }
+                        .Err(err) => extra_issues.push(ValidationIssue {
+                            rule: "fluids.emitter"
+                            path: "scene.entities.${eid}.components.PluginData.fluids.Emitter"
+                            message: "invalid fluids.Emitter: ${err.message}"
+                        })
+                    }
+                }
+                if read_scene_entity_comp_json(e, "Collider") is .Some(v) {
+                    colliders += 1u64
+                    match try FluidColliderComponent.from_json(v) {
+                        .Ok(c) => { ev.collider = .Some(move c) }
+                        .Err(err) => extra_issues.push(ValidationIssue {
+                            rule: "fluids.collider"
+                            path: "scene.entities.${eid}.components.PluginData.fluids.Collider"
+                            message: "invalid fluids.Collider: ${err.message}"
+                        })
+                    }
+                }
+                if read_scene_entity_comp_json(e, "Field") is .Some(v) {
+                    fields += 1u64
+                    match try FluidFieldComponent.from_json(v) {
+                        .Ok(c) => { ev.field = .Some(move c) }
+                        .Err(err) => extra_issues.push(ValidationIssue {
+                            rule: "fluids.field"
+                            path: "scene.entities.${eid}.components.PluginData.fluids.Field"
+                            message: "invalid fluids.Field: ${err.message}"
+                        })
+                    }
+                }
+                if read_scene_entity_comp_json(e, "Watcher") is .Some(v) {
+                    watchers += 1u64
+                    match try FluidWatcherComponent.from_json(v) {
+                        .Ok(c) => { ev.watcher = .Some(move c) }
+                        .Err(err) => extra_issues.push(ValidationIssue {
+                            rule: "fluids.watcher"
+                            path: "scene.entities.${eid}.components.PluginData.fluids.Watcher"
+                            message: "invalid fluids.Watcher: ${err.message}"
+                        })
+                    }
+                }
+                proj_view.entities.push(move ev)
+            }
+        }
+    }
+
+    let configured = false
+    let region_count: u64 = 0u64
+    let detail_enabled = false
+    let config_out = jnull()
+    if raw_cfg_opt is .Some(rv) {
+        if !(rv.as_bool() == .Some(false)) {
+            let parsed_cfg = FluidsConfig.from_json(rv) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            }
+            configured = true
+            region_count = parsed_cfg.regions.len()
+            detail_enabled = parsed_cfg.has_detail()
+            config_out = jnormalize(rv)
+        }
+    }
+
+    let issues = validate_project_issues(proj_view)
+    let issue_rows = Vec.with_capacity<std.json.Value>(issues.len() + extra_issues.len())
+    for i in 0u64..issues.len() {
+        let im = JObj.new()
+        im.put("rule", jstr(issues[i].rule))
+        im.put("path", jstr(issues[i].path))
+        im.put("message", jstr(issues[i].message))
+        issue_rows.push(im.build())
+    }
+    for i in 0u64..extra_issues.len() {
+        let im = JObj.new()
+        im.put("rule", jstr(extra_issues[i].rule))
+        im.put("path", jstr(extra_issues[i].path))
+        im.put("message", jstr(extra_issues[i].message))
+        issue_rows.push(im.build())
+    }
+
+    let comps_obj = JObj.new()
+    comps_obj.put("domains", ju64(domains))
+    comps_obj.put("emitters", ju64(emitters))
+    comps_obj.put("colliders", ju64(colliders))
+    comps_obj.put("fields", ju64(fields))
+    comps_obj.put("watchers", ju64(watchers))
+
+    let lim = JObj.new()
+    lim.put("regions", ju64(MAX_REGIONS))
+    lim.put("cells", ju64(MAX_CELLS))
+    lim.put("particles", ju64(MAX_PARCELS))
+    lim.put("resolutionAxis", ju64(MAX_RESOLUTION_AXIS))
+    lim.put("sources", ju64(MAX_SOURCES))
+    lim.put("colliders", ju64(MAX_COLLIDERS))
+    lim.put("fields", ju64(MAX_FIELDS))
+    lim.put("watchers", ju64(MAX_SENSORS))
+    lim.put("work", ju64(WORK_LIMIT))
+
+    let out = JObj.new()
+    out.put("revision", jstr(rev))
+    out.put("configured", jbool(configured))
+    out.put("regions", ju64(region_count))
+    out.put("detailEnabled", jbool(detail_enabled))
+    out.put("config", move config_out)
+    out.put("components", comps_obj.build())
+    out.put("issues", jlist(move issue_rows))
+    out.put("limits", lim.build())
+    out.build()
+}
+
+/// Applies `fluids.configure` or `fluids.clear` directly to a `game.json` JSON object
+/// (1:1 port of `origin/main:plugins/fluids/src/author.rs::apply_fluids_edit`).
+pub fn apply_fluids_game_edit(
+    game_val: std.json.Value,
+    op: str,
+    args: std.json.Value,
+    rev: str,
+) -> (std.json.Value, std.json.Value) fails { pe_plugin.PluginError } {
+    if !game_val.is_object() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "game.json must be a JSON object" }
+    }
+    let _ = check_level_in_game(game_val, args)?
+    let level_val = jget(args, "level") ?? jnull()
+    let updated_game = jclone(game_val)
+    let pcfgs = jget(updated_game, "pluginConfigs") ?? jobj_empty()
+    if !pcfgs.is_object() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "game.pluginConfigs must be a JSON object" }
+    }
+
+    if op == "fluids.configure" {
+        let raw = if jget(args, "preset") is .Some(pv) {
+            let .Some(ps) = pv.as_str() else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "preset must be a string" }
+            }
+            preset(ps) catch { e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message } }
+        } else {
+            let .Some(vv) = jget(args, "value") else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "fluids.configure requires value: object or preset: string" }
+            }
+            vv
+        }
+        let cfg = FluidsConfig.from_json(raw) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+        }
+        cfg.validate() catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+        }
+        let norm_cfg = jnormalize(raw)
+        jset(mut pcfgs, PLUGIN_ID, jclone(norm_cfg))
+        jset(mut updated_game, "pluginConfigs", move pcfgs)
+        let out = JObj.new()
+        out.put("op", jstr(op))
+        out.put("level", move level_val)
+        out.put("revision", jstr(rev))
+        out.put("regions", ju64(cfg.regions.len()))
+        out.put("detailEnabled", jbool(cfg.has_detail()))
+        out.put("materials", ju64(cfg.materials.len()))
+        out.put("sharedFields", ju64(cfg.shared_fields.len()))
+        return (updated_game, out.build())
+    }
+
+    if op == "fluids.clear" {
+        if !jhas(pcfgs, PLUGIN_ID) {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "no configured fluids plugin to clear" }
+        }
+        let _ = jremove(mut pcfgs, PLUGIN_ID)
+        jset(mut updated_game, "pluginConfigs", move pcfgs)
+        let out = JObj.new()
+        out.put("op", jstr(op))
+        out.put("level", move level_val)
+        out.put("revision", jstr(rev))
+        out.put("cleared", jbool(true))
+        return (updated_game, out.build())
+    }
+
+    fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: op.clone() }
+}

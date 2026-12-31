@@ -1,0 +1,448 @@
+/// The steps of a bake and how it ends.
+namespace pe_light_baker
+
+/// Builds a serializable `FolderState` snapshot for `.engine/light/<key>/state.json`.
+pub fn SceneBakeSession.folder_state(s: SceneBakeSession) -> FolderState {
+    let bounds = pe_codec.SortedMap.new<[f32; 6]>()
+    for pi in 0u64..s.scene.parts.len() {
+        let p = s.scene.parts[pi]
+        let _ = bounds.insert("${p.block.place}", p.bounds)
+    }
+    FolderState {
+        sun: [s.scene.env.sun_dir.x, s.scene.env.sun_dir.y, s.scene.env.sun_dir.z, s.scene.env.sun_strength]
+        layers: s.layers
+        bounds: move bounds
+        air: s.air_plan
+        mirror: match s.mirror_plan { .Some(m) => .Some(m.clone_m()), .None => .None }
+    }
+}
+
+/// Computes current bake progress on a `0..10_000` scale (matching `origin/main` `preview_worker/bake.rs:111`),
+/// guaranteeing `completed < 3000` whenever multi-part bakes have 0 persisted parts on disk yet.
+pub fn SceneBakeSession.progress_completed(s: SceneBakeSession, in_progress_work: u64, is_all_done: bool) -> u64 {
+    if is_all_done { return 10_000u64 }
+    let eff_work = s.done_work + in_progress_work
+    let raw = (eff_work * 10_000u64) / s.total_work
+    let clamped = if raw >= 10_000u64 { 9_999u64 } else { raw }
+    if s.persisted_parts == 0u64 && s.scene.parts.len() > 1u64 && clamped >= 3_000u64 {
+        2_999u64
+    } else {
+        clamped
+    }
+}
+
+/// Advances the bake by one chunk (up to `chunk_texels` texels on a large part, one small/incremental
+/// part, air probes, or reflection volumes) so callers can flush `parts.bin`, report progress, and check
+/// cancellation cooperatively between steps.
+@deterministic
+pub fn SceneBakeSession.step(mut s: SceneBakeSession, chunk_texels_in: u64) -> BakeStepResult {
+    let chunk_texels = if chunk_texels_in < 64u64 { 64u64 } else { chunk_texels_in }
+    let n_parts = s.scene.parts.len()
+
+    // 1. Continue an in-progress large chunked part if one is active
+    let active_opt = std.mem.replace<Option<ActiveChunkPart>>(mut s.active, .None)
+    if active_opt is .Some(act) {
+        let pi = act.part_idx
+        let part = s.scene.parts[pi]
+        let area = part.block.size[0u64].to_u64() * part.block.size[1u64].to_u64()
+        let total_cov = act.cover.texels.len()
+        let end_c = if act.cursor + chunk_texels < total_cov { act.cursor + chunk_texels } else { total_cov }
+        let slice_len = end_c - act.cursor
+        if slice_len > 0u64 {
+            let traced = bake_chunk_trace_slice(
+                s.scene, act.cover.texels.view_of()[act.cursor..end_c],
+                s.trace.samples, s.trace.bounces, s.trace.clamp, s.trace.seed, part.block.place,
+            )
+            for i in 0u64..traced.len() {
+                let r = traced[i]
+                act.dropped_sum += r.dropped_lum
+                if !r.valid { continue }
+                let idx_u = r.index.to_u64()
+                act.field.known[idx_u] = true
+                act.field.value[idx_u] = r.value
+                act.field.bright[idx_u] = r.bright
+                act.field.error[idx_u] = r.error
+                act.noise_sum += std.f64.sqrt(pe_math.f64_max(r.error.to_f64(), 0.0))
+                act.bright_sum += r.bright.to_f64()
+                act.noise_count += 1u64
+            }
+            s.traced_texels += slice_len
+            act.cursor = end_c
+        }
+        if act.cursor < total_cov {
+            let in_prog = if total_cov > 0u64 { (act.cursor * area) / total_cov } else { 0u64 }
+            let comp = s.progress_completed(in_prog, false)
+            s.active = .Some(move act)
+            return .ChunkProgress {
+                part_index: pi
+                place: part.block.place
+                completed: comp
+                total: 10_000u64
+                traced_texels: s.traced_texels
+                parts_done: s.persisted_parts
+                parts_total: n_parts
+            }
+        }
+        // Finalize this part identically to `radiance_path.blood::bake_scene_part`!
+        act.dropped_sum += act.field.calm()
+        act.field.smooth(s.trace.smooth)
+        let _filled = act.field.fill()
+        act.field.close(act.cover.seams.view_of())
+        let packed = act.field.pack_all(s.trace.shared)
+        s.noise_sum += act.noise_sum
+        s.noise_count += act.noise_count
+        s.bright_sum += act.bright_sum
+        s.dropped_sum += act.dropped_sum
+        s.part_texels[pi] = .Some(packed.clone())
+        s.done_work += area
+        s.persisted_parts += 1u64
+        s.order_cursor += 1u64
+        let comp = s.progress_completed(0u64, false)
+        return .PartDone {
+            part_index: pi
+            place: part.block.place
+            size: part.block.size
+            texels: move packed
+            completed: comp
+            total: 10_000u64
+            traced_texels: s.traced_texels
+            parts_done: s.persisted_parts
+            parts_total: n_parts
+        }
+    }
+
+    // 2. Skip already-carried scene parts in `bake_order`
+    while s.order_cursor < s.bake_order.len() {
+        let pi = s.bake_order[s.order_cursor]
+        if s.part_texels[pi] is .Some(_) {
+            s.order_cursor += 1u64
+        } else {
+            break
+        }
+    }
+
+    // 3. Bake next pending scene part (single-shot if small or incremental, chunked if large fresh part)
+    if s.order_cursor < s.bake_order.len() {
+        let pi = s.bake_order[s.order_cursor]
+        let part = s.scene.parts[pi]
+        let area = part.block.size[0u64].to_u64() * part.block.size[1u64].to_u64()
+        let prev_words: Option<Vec<u32>> = match s.old_kept {
+            .Some(ok) => match s.old_by_digest.get_cloned(part.block.digest) {
+                .Some(obi) => .Some(ok.part_texels(obi))
+                .None => .None
+            }
+            .None => .None
+        }
+        if prev_words is .None && area > chunk_texels {
+            let cover = build_cover(part.faces.view_of(), part.block.size)
+            if cover.texels.len() > chunk_texels {
+                let field = Field.new(part.block.size, cover.chart.clone())
+                s.active = .Some(ActiveChunkPart {
+                    part_idx: pi
+                    cover: move cover
+                    field: move field
+                    cursor: 0u64
+                    noise_sum: 0.0
+                    noise_count: 0u64
+                    bright_sum: 0.0
+                    dropped_sum: 0.0
+                })
+                return s.step(chunk_texels)
+            }
+        }
+        let res = bake_scene_part(s.scene, pi, s.trace, prev_words, s.change_boxes.view_of())
+        s.traced_texels += res.traced_texels
+        if res.kept_whole { s.kept_parts += 1u64 }
+        s.noise_sum += res.noise_sum
+        s.noise_count += res.noise_count
+        s.bright_sum += res.bright_sum
+        s.dropped_sum += res.dropped_sum
+        s.part_texels[pi] = .Some(res.texels.clone())
+        s.done_work += area
+        s.persisted_parts += 1u64
+        s.order_cursor += 1u64
+        let comp = s.progress_completed(0u64, false)
+        return .PartDone {
+            part_index: pi
+            place: part.block.place
+            size: part.block.size
+            texels: move res.texels
+            completed: comp
+            total: 10_000u64
+            traced_texels: s.traced_texels
+            parts_done: s.persisted_parts
+            parts_total: n_parts
+        }
+    }
+
+    // 4. Air probes
+    if !s.probes_done {
+        if s.air_plan is .Some(air) {
+            let ar = bake_air_probes(s.scene, air, s.trace)
+            s.probes = ar.probes.clone()
+            s.probes_inside = .Some(ar.inside)
+            s.probes_done = true
+            s.done_work += s.probe_weight
+            let comp = s.progress_completed(0u64, false)
+            return .ProbesDone {
+                air: ar.air
+                probes: move ar.probes
+                completed: comp
+                total: 10_000u64
+                traced_texels: s.traced_texels
+                parts_done: s.persisted_parts
+                parts_total: n_parts
+            }
+        }
+        s.probes_done = true
+    }
+
+    // 5. Reflection volumes
+    if !s.mirrors_done {
+        if s.mirror_plan is .Some(mir) {
+            let old_m: Option<Mirror> = match s.old_kept {
+                .Some(ok) => match ok.mirror { .Some(m) => .Some(m.clone_m()), .None => .None }
+                .None => .None
+            }
+            let old_c: Vec<u32> = match s.old_kept {
+                .Some(ok) => ok.cubes.clone()
+                .None => Vec.new<u32>()
+            }
+            let mr = bake_mirror_volumes(s.scene, mir.clone_m(), s.trace, old_m, old_c.view_of())
+            s.cubes = mr.cubes.clone()
+            s.refl_inside = move mr.inside_ids
+            s.mirrors_done = true
+            s.done_work += s.mirror_weight
+            let comp = s.progress_completed(0u64, false)
+            return .MirrorsDone {
+                mirror: move mr.mirror
+                cubes: move mr.cubes
+                completed: comp
+                total: 10_000u64
+                traced_texels: s.traced_texels
+                parts_done: s.persisted_parts
+                parts_total: n_parts
+            }
+        }
+        s.mirrors_done = true
+    }
+
+    .AllDone
+}
+
+/// Assembles `Kept` + `PELIGHT1` bytes + `PBUV1` sidecar + comparison camera list so the authoring GPU
+/// worker can execute `"light-bake-compare"` (`path_baked_view` vs `path_trace`) on real Metal/Vulkan/DX12!
+@deterministic
+pub fn SceneBakeSession.pack_for_compare(s: SceneBakeSession) -> (Vec<u8>, Vec<u8>, Vec<CompareCamera>) fails { pe_plugin.PluginError } {
+    let kept = Kept.default()
+    kept.layers = s.layers
+    kept.sun = [s.scene.env.sun_dir.x, s.scene.env.sun_dir.y, s.scene.env.sun_dir.z, s.scene.env.sun_strength]
+    for i in 0u64..s.around.len() {
+        if s.around.key_at(i) is .Some(k) && s.around.val_at_view(i) is .Some(v) {
+            let _ = kept.around.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    for pi in 0u64..s.scene.parts.len() {
+        let part = s.scene.parts[pi]
+        let .Some(words) = s.part_texels[pi] else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "incomplete bake: part ${pi} was not finished" }
+        }
+        kept.push_with_bounds(part.block.digest, part.block.size, .Some(part.bounds), words.view_of())?
+    }
+    if s.air_plan is .Some(a) && !s.probes.is_empty() {
+        kept.air = .Some(a)
+        kept.probes = s.probes.clone()
+    }
+    if s.mirror_plan is .Some(m) && !s.cubes.is_empty() {
+        kept.mirror = .Some(m.clone_m())
+        kept.cubes = s.cubes.clone()
+    }
+    let kept_bytes = kept.write()
+    let uv_bytes = encode_baked_uv_sidecar(s.scene.tris.view_of())
+    let cams = select_bake_compare_cameras(s.scene, kept)
+    (move kept_bytes, move uv_bytes, move cams)
+}
+
+/// Packs all finished parts (in canonical `0..scene.parts.len()` order), air probes, and reflection
+/// volumes into `PELIGHT1` bytes, validates `max_file_bytes`, and runs optional worst-view comparison.
+@deterministic
+pub fn SceneBakeSession.finish(s: SceneBakeSession, run_compare: bool) -> SceneBakeOutcome fails { pe_plugin.PluginError } {
+    let no_w: Option<WorstCompareResult> = .None
+    s.finish_with_gpu(run_compare, .None, .None, move no_w)?
+}
+
+/// Packs all finished parts using real GPU timings & optional GPU-rendered `WorstCompareResult`.
+@deterministic
+pub fn SceneBakeSession.finish_with_gpu(
+    s: SceneBakeSession,
+    run_compare: bool,
+    wall_seconds: Option<f64>,
+    trace_seconds: Option<f64>,
+    move gpu_worst: Option<WorstCompareResult>,
+) -> SceneBakeOutcome fails { pe_plugin.PluginError } {
+    let kept = Kept.default()
+    kept.layers = s.layers
+    kept.sun = [s.scene.env.sun_dir.x, s.scene.env.sun_dir.y, s.scene.env.sun_dir.z, s.scene.env.sun_strength]
+    for i in 0u64..s.around.len() {
+        if s.around.key_at(i) is .Some(k) && s.around.val_at_view(i) is .Some(v) {
+            let _ = kept.around.insert(k.to_owned(), v.to_owned())
+        }
+    }
+
+    for pi in 0u64..s.scene.parts.len() {
+        let part = s.scene.parts[pi]
+        let .Some(words) = s.part_texels[pi] else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "incomplete bake: part ${pi} was not finished" }
+        }
+        kept.push_with_bounds(part.block.digest, part.block.size, .Some(part.bounds), words.view_of())?
+    }
+    if s.air_plan is .Some(a) && !s.probes.is_empty() {
+        kept.air = .Some(a)
+        kept.probes = s.probes.clone()
+    }
+    if s.mirror_plan is .Some(m) && !s.cubes.is_empty() {
+        kept.mirror = .Some(m.clone_m())
+        kept.cubes = s.cubes.clone()
+    }
+
+    let bytes = kept.write()
+    if bytes.len() > s.max_file_bytes {
+        let mib = |n: f64| -> f64 { n / 1048576.0 }
+        let fits = s.ask.texels_per_meter.to_f64() * std.f64.sqrt(s.max_file_bytes.to_f64() / bytes.len().to_f64()) * 0.95
+        let shared_hint = if s.layers == 4u32 { ", or with shared" } else { "" }
+        let det = std.json.object()
+        det.push("fix", j_str("Bake with texelsPerMeter ${round4(fits)}${shared_hint}, or raise game.budgets.assets.maxFileBytes"))
+        fail pe_plugin.refused(
+            "baked_light_too_large",
+            "The light takes ${round4(mib(bytes.len().to_f64()))} MiB, more than the ${round4(mib(s.max_file_bytes.to_f64()))} MiB that an asset may have",
+            det.finish().encode(),
+        )
+    }
+
+    let digest = pe_codec.digest(bytes.view_of())
+    let atlas_area = s.scene.light.size[0u64].to_f64() * s.scene.light.size[1u64].to_f64() * s.scene.light.pages.to_f64()
+    let filled = if atlas_area > 0.0 { round4(s.total_texels.to_f64() / atlas_area) } else { 0.0 }
+    let shipped = s.scene.light.size[0u64].to_u64() * s.scene.light.size[1u64].to_u64() * s.scene.light.pages.to_u64() * s.layers.to_u64() * 4u64
+        + s.scene.light.count.to_u64() * 4u64
+        + (kept.probes.len() + kept.cubes.len()) * 4u64
+    let had_old = s.old_kept is .Some(_)
+
+    let build_base_report = || -> std.json.ObjectBuilder {
+        let atlas_o = std.json.object()
+        atlas_o.push("size", j_u32_arr2(s.scene.light.size))
+        atlas_o.push("pages", j_u64(s.scene.light.pages.to_u64()))
+        atlas_o.push("layers", j_u64(s.layers.to_u64()))
+        atlas_o.push("filled", j_f64(filled))
+
+        let bytes_o = std.json.object()
+        bytes_o.push("stored", j_u64(bytes.len()))
+        bytes_o.push("shipped", j_u64(shipped))
+
+        let rep = std.json.object()
+        rep.push("parts", j_u64(kept.blocks.len()))
+        rep.push("texels", j_u64(s.total_texels))
+        rep.push("atlas", atlas_o.finish())
+        rep.push("bytes", bytes_o.finish())
+
+        if kept.air is .Some(a) {
+            let po = std.json.object()
+            po.push("count", j_u64(a.count()))
+            let sp_arr = Vec.with_capacity<std.json.Value>(3u64)
+            for k in 0u64..3u64 { sp_arr.push(j_f64(round4(a.step[k].to_f64()))) }
+            po.push("spacing", j_list(sp_arr))
+            po.push("bytes", j_u64(kept.probes.len() * 4u64))
+            if s.probes_inside is .Some(ins) { po.push("inside", j_u64(ins)) }
+            rep.push("probes", po.finish())
+        }
+        if kept.mirror is .Some(m) {
+            let ro = std.json.object()
+            ro.push("volumes", j_u64(m.captures.len()))
+            ro.push("edge", j_u64(m.side.to_u64()))
+            ro.push("bytes", j_u64(kept.cubes.len() * 4u64))
+            if !s.refl_inside.is_empty() {
+                let ids = Vec.with_capacity<std.json.Value>(s.refl_inside.len())
+                for i in 0u64..s.refl_inside.len() { ids.push(j_str(s.refl_inside[i])) }
+                ro.push("inside", j_list(ids))
+            }
+            rep.push("reflections", ro.finish())
+        } else if s.without_refl is .Some(why) {
+            let ro = std.json.object()
+            ro.push("volumes", j_u64(0u64))
+            ro.push("why", j_str(why))
+            rep.push("reflections", ro.finish())
+        }
+        if s.noise_count > 0u64 {
+            let avg_noise = round4(s.noise_sum / s.noise_count.to_f64())
+            let dropped_share = if s.bright_sum > 1.0e-9 { round4(s.dropped_sum / (s.bright_sum + s.dropped_sum)) } else { 0.0 }
+            rep.push("noise", j_f64(avg_noise))
+            rep.push("dropped", j_f64(dropped_share))
+        }
+        rep
+    }
+
+    let stored_rep = build_base_report().finish()
+    let out_rep = build_base_report()
+    out_rep.push("state", j_str("baked"))
+    out_rep.push("asset", j_str(s.asset_id))
+    out_rep.push("level", match s.level { .Some(l) => j_str(l), .None => .Null })
+    out_rep.push("digest", j_str(digest))
+    if s.least_tpm < s.ask.texels_per_meter * 0.8f32 {
+        let co = std.json.object()
+        co.push("texelsPerMeter", j_f32(s.least_tpm))
+        co.push("why", j_str("parts that would be wider than a page"))
+        out_rep.push("coarsest", co.finish())
+    }
+    if had_old {
+        out_rep.push("kept", j_u64(s.kept_parts))
+        out_rep.push("traced", j_u64(s.traced_texels))
+    }
+    if s.carried_parts > 0u64 {
+        out_rep.push("carried", j_u64(s.carried_parts))
+    }
+    out_rep.push("left", group_reasons(s.scene.left.view_of()))
+    let est_trace_s = match trace_seconds {
+        .Some(ts) => round4(if ts > 0.0001 { ts } else { 0.0001 })
+        .None => round4((s.traced_texels.to_f64() * s.trace.samples.to_f64()) / 1_000_000.0)
+    }
+    let est_total_s = match wall_seconds {
+        .Some(ws) => round4(if ws > est_trace_s { ws } else { est_trace_s })
+        .None => round4(if est_trace_s > 0.001 { est_trace_s + 0.01 } else { 0.01 })
+    }
+    out_rep.push("seconds", j_f64(est_total_s))
+    out_rep.push("traceSeconds", j_f64(est_trace_s))
+
+    let worst_png: Option<Vec<u8>> = .None
+    if run_compare {
+        let wc_opt: Option<WorstCompareResult> = match move gpu_worst {
+            .Some(gw) => .Some(move gw)
+            .None => {
+                let sm_samps = if s.trace.samples < 32u32 { s.trace.samples } else { 32u32 }
+                let lg_samps = if s.trace.samples < 48u32 { s.trace.samples } else { 48u32 }
+                find_worst_comparison(s.scene, kept, s.trace.bounces, s.exposure, [48u32, 28u32], [96u32, 54u32], sm_samps, lg_samps)
+            }
+        }
+        if wc_opt is .Some(wc) {
+            out_rep.push("worst", wc.worst_json)
+            let png_dig = pe_codec.digest(wc.sheet_png.view_of())
+            let prevs = Vec.with_capacity<std.json.Value>(1u64)
+            prevs.push(j_str(".engine/previews/${png_dig}.png"))
+            out_rep.push("previews", j_list(prevs))
+            let thumbs = Vec.with_capacity<std.json.Value>(1u64)
+            thumbs.push(j_str(png_dig))
+            out_rep.push("thumbnails", j_list(thumbs))
+            worst_png = .Some(move wc.sheet_png)
+        }
+    }
+
+    let uv_sidecar_bytes = encode_baked_uv_sidecar(s.scene.tris.view_of())
+
+    SceneBakeOutcome {
+        kept: move kept
+        kept_bytes: move bytes
+        uv_sidecar_bytes: move uv_sidecar_bytes
+        digest: move digest
+        report: out_rep.finish()
+        report_without_transient: move stored_rep
+        worst_png: move worst_png
+    }
+}

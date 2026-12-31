@@ -1,0 +1,477 @@
+/// Reads CSS declarations into the style of a box.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// CSS Declaration -> (BoxStyle, Paint) Parser (`compute_style`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_align_items(v: str) -> AlignItems fails { UiError } {
+    if v == "center" { .Center }
+    else if v == "stretch" { .Stretch }
+    else if v == "start" || v == "flex-start" { .Start }
+    else if v == "end" || v == "flex-end" { .End }
+    else if v == "baseline" { .Baseline }
+    else if v == "auto" { .Auto }
+    else { fail UiError.Invalid("invalid item alignment ${v}") }
+}
+
+priv fn parse_align_content(v: str) -> AlignContent fails { UiError } {
+    if v == "center" { .Center }
+    else if v == "stretch" { .Stretch }
+    else if v == "start" || v == "flex-start" { .Start }
+    else if v == "end" || v == "flex-end" { .End }
+    else if v == "space-between" { .SpaceBetween }
+    else if v == "space-around" { .SpaceAround }
+    else if v == "space-evenly" { .SpaceEvenly }
+    else if v == "normal" { .Normal }
+    else { fail UiError.Invalid("invalid content alignment ${v}") }
+}
+
+priv fn parse_grid_placement(v: str) -> GridPlacement fails { UiError } {
+    let t = str_trim(v)
+    if t == "auto" { return .Auto }
+    if str_strip_prefix(t, "span ") is .Some(s) {
+        let num = match parse_u64_strict(str_trim(s)) {
+            .Some(n) => if n >= 1u64 && n <= 256u64 { n.to_u16() } else { fail UiError.Invalid("expected span 1..256") }
+            .None => fail UiError.Invalid("expected span 1..256")
+        }
+        return .Span(num)
+    }
+    let line_n = match parse_i64_strict(t) {
+        .Some(n) => {
+            let abs_n = if n < 0i64 { -n } else { n }
+            if n != 0i64 && abs_n <= 256i64 { n.to_i16() } else { fail UiError.Invalid("expected grid line -256..256") }
+        }
+        .None => fail UiError.Invalid("expected grid line -256..256")
+    }
+    .Line(line_n)
+}
+
+priv fn parse_grid_line_pair(v: str) -> (GridPlacement, GridPlacement) fails { UiError } {
+    match str_split_once_byte(v, 47u8) { // '/'
+        .Some((a, b)) => (parse_grid_placement(a)?, parse_grid_placement(b)?)
+        .None => (parse_grid_placement(v)?, .Auto)
+    }
+}
+
+priv fn parse_gradient_stop(v: str, default_place: f32) -> ([f32; 4], f32) fails { UiError } {
+    let parts = str_split_ws(v)
+    if parts.len() == 0u64 { fail UiError.Invalid("missing gradient stop color") }
+    if parts.len() == 1u64 {
+        return (css_color(parts[0u64])?, default_place)
+    }
+    if parts.len() > 2u64 {
+        fail UiError.Invalid("unexpected trailing token in gradient stop ${v}")
+    }
+    let tone = parts[0u64]
+    let at_s = parts[1u64]
+    let pct_str = match str_strip_suffix(at_s, "%") {
+        .Some(s) => s
+        .None => fail UiError.Invalid("Place a gradient color from 0% to 100%, got ${at_s}")
+    }
+    let at = css_number(pct_str) catch {
+        _ => fail UiError.Invalid("Place a gradient color from 0% to 100%, got ${at_s}")
+    }
+    if at < 0.0f32 || at > 100.0f32 {
+        fail UiError.Invalid("Place a gradient color from 0% to 100%, got ${at_s}")
+    }
+    (css_color(tone)?, at / 100.0f32)
+}
+
+priv struct UnitCtx {
+    size: [f32; 2]
+    em: f32
+}
+
+priv fn UnitCtx.px(u: UnitCtx, v: str) -> f32 fails { UiError } {
+    if str_strip_suffix(v, "px") is .Some(s) { return f32_clamp(css_number(s)?, -1.0e9f32, 1.0e9f32) }
+    if str_strip_suffix(v, "vw") is .Some(s) { return f32_clamp(css_number(s)? * (u.size[0u64] / 100.0f32), -1.0e9f32, 1.0e9f32) }
+    if str_strip_suffix(v, "vh") is .Some(s) { return f32_clamp(css_number(s)? * (u.size[1u64] / 100.0f32), -1.0e9f32, 1.0e9f32) }
+    if str_strip_suffix(v, "rem") is .Some(s) { return f32_clamp(css_number(s)? * 16.0f32, -1.0e9f32, 1.0e9f32) }
+    if str_strip_suffix(v, "em") is .Some(s) { return f32_clamp(css_number(s)? * u.em, -1.0e9f32, 1.0e9f32) }
+    css_number(v)?
+}
+
+priv fn UnitCtx.val(u: UnitCtx, v: str) -> (f32, bool) fails { UiError } {
+    if str_strip_suffix(v, "%") is .Some(s) {
+        (css_number(s)? / 100.0f32, true)
+    } else {
+        (u.px(v)?, false)
+    }
+}
+
+priv fn UnitCtx.len_val(u: UnitCtx, v: str) -> LengthVal fails { UiError } {
+    let (x, pct) = u.val(v)?
+    if pct { .Pct(x) } else { .Px(x) }
+}
+
+priv fn UnitCtx.dim(u: UnitCtx, v: str) -> Dim fails { UiError } {
+    if v == "auto" { return .Auto }
+    let (x, pct) = u.val(v)?
+    if pct { .Pct(x) } else { .Px(x) }
+}
+
+priv fn UnitCtx.tracks(u: UnitCtx, v: str) -> Vec<GridTrack> fails { UiError } {
+    let count: u64 = 1u64
+    let track_src = v.clone()
+    if str_strip_prefix(v, "repeat(") is .Some(s1) {
+        if str_strip_suffix(s1, ")") is .Some(rep) {
+            let (n_s, t_s) = match str_split_once_byte(rep, 44u8) {
+                .Some(pair) => pair
+                .None => fail UiError.Invalid("expected repeat(count, tracks)")
+            }
+            let n = match parse_u64_strict(str_trim(n_s)) {
+                .Some(k) => if k >= 1u64 && k <= 1024u64 { k } else { fail UiError.Invalid("repeat needs 1 to 1024 tracks") }
+                .None => fail UiError.Invalid("repeat needs 1 to 1024 tracks")
+            }
+            count = n
+            track_src = t_s
+        }
+    }
+    let tokens = str_split_ws(track_src)
+    let tracks = Vec.new<GridTrack>()
+    for _rep in 0u64..count {
+        for ti in 0u64..tokens.len() {
+            if tracks.len() >= 1024u64 { fail UiError.LimitExceeded("grid track limit") }
+            let tok = tokens[ti]
+            if str_strip_suffix(tok, "fr") is .Some(rel) {
+                tracks.push(.Fr(f32_max(css_number(rel)?, 0.0f32)))
+            } else {
+                match u.dim(tok)? {
+                    .Auto => tracks.push(.Auto)
+                    .Px(x) => tracks.push(.Px(x))
+                    .Pct(p) => tracks.push(.Pct(p))
+                }
+            }
+        }
+    }
+    if tracks.len() == 0u64 { fail UiError.Invalid("empty grid tracks") }
+    tracks
+}
+
+fn UnitCtx.transform(u: UnitCtx, src: str, origin: str) -> Transform fails { UiError } {
+    let tr = Transform.default()
+    let ow = str_split_ws(origin)
+    for i in 0u64..ow.len() {
+        if i > 1u64 { fail UiError.Invalid("expected x y pivot") }
+        let w = ow[i]
+        tr.pivot[i] = if w == "left" || w == "top" { 0.0f32 }
+            else if w == "center" { 0.5f32 }
+            else if w == "bottom" || w == "right" { 1.0f32 }
+            else {
+                match str_strip_suffix(w, "%") {
+                    .Some(s) => css_number(s)? / 100.0f32
+                    .None => fail UiError.Invalid("pivot expects percentages")
+                }
+            }
+    }
+    if src == "none" { return tr }
+    let items = str_split_byte(src, 41u8) // ')'
+    for ii in 0u64..items.len() {
+        let item = str_trim(items[ii])
+        if item.len() == 0u64 { continue }
+        let (key_raw, args_raw) = match str_split_once_byte(item, 40u8) { // '('
+            .Some(pair) => pair
+            .None => fail UiError.Invalid("expected transform function")
+        }
+        let key = str_trim(key_raw)
+        let args = str_split_byte(args_raw, 44u8)
+        let x = if args.len() > 0u64 { str_trim(args[0u64]) } else { "" }
+        if key == "translateX" {
+            let (vx, px) = u.val(x)?
+            tr.translate_x = vx
+            tr.translate_x_pct = px
+        } else if key == "translateY" {
+            let (vy, py) = u.val(x)?
+            tr.translate_y = vy
+            tr.translate_y_pct = py
+        } else if key == "translate" {
+            let y = if args.len() > 1u64 { str_trim(args[1u64]) } else { "0" }
+            let (vx, px) = u.val(x)?
+            let (vy, py) = u.val(y)?
+            tr.translate_x = vx
+            tr.translate_x_pct = px
+            tr.translate_y = vy
+            tr.translate_y_pct = py
+        } else if key == "scale" {
+            let y = if args.len() > 1u64 { str_trim(args[1u64]) } else { x.clone() }
+            tr.scale[0u64] = f32_clamp(css_number(x)?, 0.0f32, 64.0f32)
+            tr.scale[1u64] = f32_clamp(css_number(y)?, 0.0f32, 64.0f32)
+        } else if key == "rotate" {
+            let deg_s = match str_strip_suffix(x, "deg") {
+                .Some(s) => s
+                .None => fail UiError.Invalid("expected angle in degrees")
+            }
+            tr.radians = css_number(deg_s)? * pe_math.PI_F32 / 180.0f32
+        } else {
+            fail UiError.Unsupported("unsupported transform ${key}")
+        }
+    }
+    tr
+}
+
+priv fn expand_four_sides(props: Fields, key: str, fallback: str) -> [str; 4] fails { UiError } {
+    let raw = fields_get_or(props, key, fallback)
+    let ws = str_split_ws(raw)
+    let out: [str; 4] = if ws.len() == 1u64 {
+        [ws[0u64].clone(), ws[0u64].clone(), ws[0u64].clone(), ws[0u64].clone()]
+    } else if ws.len() == 2u64 {
+        [ws[0u64].clone(), ws[1u64].clone(), ws[0u64].clone(), ws[1u64].clone()]
+    } else if ws.len() == 3u64 {
+        [ws[0u64].clone(), ws[1u64].clone(), ws[2u64].clone(), ws[1u64].clone()]
+    } else if ws.len() == 4u64 {
+        [ws[0u64].clone(), ws[1u64].clone(), ws[2u64].clone(), ws[3u64].clone()]
+    } else {
+        fail UiError.Invalid("expected 1 to 4 lengths in ${key}")
+    }
+    let dirs: [str; 4] = ["top", "right", "bottom", "left"]
+    for i in 0u64..4u64 {
+        let side_key = if key == "inset" { dirs[i].clone() } else { "${key}-${dirs[i]}" }
+        if props.get_cloned(side_key) is .Some(v) {
+            out[i] = v
+        }
+    }
+    out
+}
+
+/// Computes `(BoxStyle, Paint)` from resolved CSS declarations, viewport, and tag.
+pub fn compute_style(props: Fields, v: Viewport, tag: str) -> (BoxStyle, Paint) fails { UiError } {
+    let u = UnitCtx { size: v.logical(), em: 16.0f32 }
+    let font_size_s = fields_get_or(props, "font-size", "16px")
+    let size = f32_clamp(u.px(font_size_s)? * v.text_scale, 3.0f32, 1024.0f32)
+    u.em = size
+    let lh_s = fields_get_or(props, "line-height", "1.3")
+    let line = if str_ends_with(lh_s, "px") || str_ends_with(lh_s, "em") {
+        u.px(lh_s)?
+    } else {
+        css_number(lh_s)? * size
+    }
+    let dir_s = fields_get_or(props, "direction", "auto")
+    let rtl = if dir_s == "auto" { v.rtl() }
+        else if dir_s == "ltr" { false }
+        else if dir_s == "rtl" { true }
+        else { fail UiError.Invalid("direction accepts auto, ltr or rtl") }
+    let weight_s = fields_get_or(props, "font-weight", "400")
+    let weight: u16 = if weight_s == "bold" { 700u16 }
+        else if weight_s == "normal" { 400u16 }
+        else {
+            match parse_u64_strict(weight_s) {
+                .Some(w) => if w <= 65535u64 { w.to_u16() } else { fail UiError.Invalid("expected font weight") }
+                .None => fail UiError.Invalid("expected font weight")
+            }
+        }
+    let default_align = if tag == "button" { "center" } else { "start" }
+    let text = TextStyle {
+        size
+        line: f32_clamp(line, 1.0f32, 2048.0f32)
+        letter: u.px(fields_get_or(props, "letter-spacing", "0"))?
+        family: str_trim_quotes(fields_get_or(props, "font-family", "system"))
+        weight
+        wrap: tag != "input" && fields_get_or(props, "white-space", "normal") != "nowrap"
+        editable: tag == "input" || tag == "textarea"
+        rtl
+        align: fields_get_or(props, "text-align", default_align)
+        lang: v.locale.clone()
+    }
+
+    let s = BoxStyle.default()
+    let disp = fields_get_or(props, "display", "flex")
+    s.display = if disp == "flex" { .Flex }
+        else if disp == "grid" { .Grid }
+        else if disp == "block" { .Block }
+        else if disp == "none" { .None }
+        else { fail UiError.Unsupported("unsupported display ${disp}") }
+    let pos = fields_get_or(props, "position", "relative")
+    s.position = if pos == "relative" { .Relative }
+        else if pos == "absolute" { .Absolute }
+        else { fail UiError.Unsupported("unsupported position ${pos}") }
+
+    let inset_s = expand_four_sides(props, "inset", "auto")?
+    s.inset = EdgesDim {
+        top: u.dim(inset_s[0u64])?
+        right: u.dim(inset_s[1u64])?
+        bottom: u.dim(inset_s[2u64])?
+        left: u.dim(inset_s[3u64])?
+    }
+    let margin_s = expand_four_sides(props, "margin", "0")?
+    s.margin = EdgesDim {
+        top: u.dim(margin_s[0u64])?
+        right: u.dim(margin_s[1u64])?
+        bottom: u.dim(margin_s[2u64])?
+        left: u.dim(margin_s[3u64])?
+    }
+    let padding_s = expand_four_sides(props, "padding", "0")?
+    s.padding = EdgesLen {
+        top: u.len_val(padding_s[0u64])?
+        right: u.len_val(padding_s[1u64])?
+        bottom: u.len_val(padding_s[2u64])?
+        left: u.len_val(padding_s[3u64])?
+    }
+
+    s.width = u.dim(fields_get_or(props, "width", "auto"))?
+    s.height = u.dim(fields_get_or(props, "height", "auto"))?
+    s.min_width = u.dim(fields_get_or(props, "min-width", "auto"))?
+    s.min_height = u.dim(fields_get_or(props, "min-height", "auto"))?
+    s.max_width = u.dim(fields_get_or(props, "max-width", "auto"))?
+    s.max_height = u.dim(fields_get_or(props, "max-height", "auto"))?
+    if props.get_cloned("aspect-ratio") is .Some(ar) {
+        s.aspect_ratio = .Some(f32_max(css_number(ar)?, 0.0001f32))
+    }
+
+    let gap_ws = str_split_ws(fields_get_or(props, "gap", "0"))
+    let row_g = if gap_ws.len() > 0u64 { gap_ws[0u64].clone() } else { "0" }
+    let col_g = if gap_ws.len() > 1u64 { gap_ws[1u64].clone() } else { row_g.clone() }
+    s.gap_col = u.len_val(fields_get_or(props, "column-gap", col_g))?
+    s.gap_row = u.len_val(fields_get_or(props, "row-gap", row_g))?
+
+    let fd = fields_get_or(props, "flex-direction", "row")
+    s.flex_direction = if fd == "row" { if rtl { .RowReverse } else { .Row } }
+        else if fd == "row-reverse" { if rtl { .Row } else { .RowReverse } }
+        else if fd == "column" { .Column }
+        else if fd == "column-reverse" { .ColumnReverse }
+        else { fail UiError.Unsupported("unsupported flex direction ${fd}") }
+
+    let fw = fields_get_or(props, "flex-wrap", "nowrap")
+    s.flex_wrap = if fw == "wrap" { .Wrap }
+        else if fw == "wrap-reverse" { .WrapReverse }
+        else if fw == "nowrap" { .NoWrap }
+        else { fail UiError.Invalid("invalid flex-wrap") }
+
+    if props.get_cloned("flex") is .Some(flex_s) {
+        if flex_s == "auto" { s.flex_grow = 1.0f32 }
+        else if flex_s == "none" { s.flex_shrink = 0.0f32 }
+        else {
+            let parts = str_split_ws(flex_s)
+            if parts.len() == 0u64 { fail UiError.Invalid("invalid flex") }
+            s.flex_grow = f32_max(css_number(parts[0u64])?, 0.0f32)
+            s.flex_shrink = if parts.len() > 1u64 { f32_max(css_number(parts[1u64])?, 0.0f32) } else { 1.0f32 }
+            s.flex_basis = if parts.len() > 2u64 { u.dim(parts[2u64])? } else { .Pct(0.0f32) }
+        }
+    }
+    if props.get_cloned("flex-grow") is .Some(g) { s.flex_grow = f32_max(css_number(g)?, 0.0f32) }
+    if props.get_cloned("flex-shrink") is .Some(g) { s.flex_shrink = f32_max(css_number(g)?, 0.0f32) }
+    if props.get_cloned("flex-basis") is .Some(g) { s.flex_basis = u.dim(g)? }
+
+    s.align_items = parse_align_items(fields_get_or(props, "align-items", "auto"))?
+    s.align_self = parse_align_items(fields_get_or(props, "align-self", "auto"))?
+    s.justify_items = parse_align_items(fields_get_or(props, "justify-items", "auto"))?
+    s.justify_self = parse_align_items(fields_get_or(props, "justify-self", "auto"))?
+    s.align_content = parse_align_content(fields_get_or(props, "align-content", "normal"))?
+    s.justify_content = parse_align_content(fields_get_or(props, "justify-content", "normal"))?
+
+    if props.get_cloned("grid-template-rows") is .Some(t) { s.grid_template_rows = u.tracks(t)? }
+    if props.get_cloned("grid-template-columns") is .Some(t) { s.grid_template_columns = u.tracks(t)? }
+    let (gr_s, gr_e) = parse_grid_line_pair(fields_get_or(props, "grid-row", "auto"))?
+    s.grid_row_start = gr_s
+    s.grid_row_end = gr_e
+    let (gc_s, gc_e) = parse_grid_line_pair(fields_get_or(props, "grid-column", "auto"))?
+    s.grid_column_start = gc_s
+    s.grid_column_end = gc_e
+
+    let default_ov = if tag == "textarea" { "auto" } else { "visible" }
+    let ov_s = fields_get_or(props, "overflow", default_ov)
+    let ov = if ov_s == "hidden" || ov_s == "clip" { Overflow.Hidden }
+        else if ov_s == "visible" { Overflow.Visible }
+        else if ov_s == "auto" || ov_s == "scroll" { Overflow.Scroll }
+        else { fail UiError.Invalid("invalid overflow") }
+    s.overflow_x = ov
+    s.overflow_y = ov
+
+    let border_ws = str_split_ws(fields_get_or(props, "border", "0 solid transparent"))
+    let bw_tok = if border_ws.len() > 0u64 { border_ws[0u64] } else { "0" }
+    let bw_fallback = if bw_tok == "none" { "0" } else { bw_tok }
+    let border_width = f32_max(u.px(fields_get_or(props, "border-width", bw_fallback))?, 0.0f32)
+    let color_tag = if border_ws.len() > 1u64 { border_ws[1u64] } else { "transparent" }
+    let border_color_fallback = if color_tag == "solid" {
+        if border_ws.len() > 2u64 { border_ws[2u64] } else { "transparent" }
+    } else {
+        color_tag
+    }
+    s.border = EdgesLen {
+        top: .Px(border_width)
+        right: .Px(border_width)
+        bottom: .Px(border_width)
+        left: .Px(border_width)
+    }
+
+    let shadow: Option<Shadow> = match props.get_cloned("text-shadow") {
+        .Some(sh) => {
+            if sh == "none" { .None }
+            else {
+                let args = str_split_ws(sh)
+                let (sx, sy, sb, sc) = if args.len() == 3u64 {
+                    (args[0u64].clone(), args[1u64].clone(), "0", args[2u64].clone())
+                } else if args.len() == 4u64 {
+                    (args[0u64].clone(), args[1u64].clone(), args[2u64].clone(), args[3u64].clone())
+                } else {
+                    fail UiError.Invalid("Expected text-shadow: x y color, or x y blur color")
+                }
+                let blur = u.px(sb)?
+                if blur < 0.0f32 { fail UiError.Invalid("The blur of a text shadow cannot be negative") }
+                .Some(Shadow { offset: [u.px(sx)?, u.px(sy)?], blur, color: css_color(sc)? })
+            }
+        }
+        .None => .None
+    }
+
+    let background = match props.get_cloned("background-color") {
+        .Some(bg_c) => bg_c
+        .None => fields_get_or(props, "background", "transparent")
+    }
+    let (bg, gradient) = match str_strip_prefix(background, "linear-gradient(") {
+        .Some(s1) => match str_strip_suffix(s1, ")") {
+            .Some(parts_s) => {
+                let raw_fields = str_split_byte(parts_s, 44u8)
+                let gf = Vec.with_capacity<str>(raw_fields.len())
+                for gi in 0u64..raw_fields.len() { gf.push(str_trim(raw_fields[gi])) }
+                let (degrees, s_end0, s_end1) = if gf.len() == 2u64 {
+                    (180.0f32, gf[0u64].clone(), gf[1u64].clone())
+                } else if gf.len() == 3u64 {
+                    let ang_s = gf[0u64]
+                    let deg = if ang_s == "to top" { 0.0f32 }
+                        else if ang_s == "to right" { 90.0f32 }
+                        else if ang_s == "to bottom" { 180.0f32 }
+                        else if ang_s == "to left" { 270.0f32 }
+                        else {
+                            match str_strip_suffix(ang_s, "deg") {
+                                .Some(ds) => css_number(ds)?
+                                .None => fail UiError.Invalid("Use a side or an angle in degrees for a linear gradient")
+                            }
+                        }
+                    (deg, gf[1u64].clone(), gf[2u64].clone())
+                } else {
+                    fail UiError.Invalid("Expected linear-gradient(direction, color, color) with two colors, each with an optional position such as 40%")
+                }
+                let (start_c, from) = parse_gradient_stop(s_end0, 0.0f32)?
+                let (end_c, to) = parse_gradient_stop(s_end1, 1.0f32)?
+                let stops: [f32; 2] = [from, f32_max(to, from)]
+                (start_c, Option<Gradient>.Some(Gradient { degrees: f32_rem_euclid(degrees, 360.0f32), end: end_c, stops }))
+            }
+            .None => (css_color(background)?, Option<Gradient>.None)
+        }
+        .None => (css_color(background)?, Option<Gradient>.None)
+    }
+
+    let paint = Paint {
+        text
+        color: css_color(fields_get_or(props, "color", "white"))?
+        bg
+        gradient
+        border: css_color(fields_get_or(props, "border-color", border_color_fallback))?
+        border_width
+        radius: f32_max(u.px(fields_get_or(props, "border-radius", "0"))?, 0.0f32)
+        alpha: f32_clamp(css_number(fields_get_or(props, "opacity", "1"))?, 0.0f32, 1.0f32)
+        transform: u.transform(
+            fields_get_or(props, "transform", "none"),
+            fields_get_or(props, "transform-origin", "50% 50%"),
+        )?
+        visible: s.display != .None && fields_get_or(props, "visibility", "visible") != "hidden"
+        interactive: fields_get_or(props, "pointer-events", "auto") != "none"
+        cursor: PointerShape.parse(fields_get_or(props, "cursor", "auto"))?
+        layer: css_number(fields_get_or(props, "z-index", "0"))?.to_i32()
+        shadow
+        clip: ov != .Visible
+        scrollable: ov == .Scroll
+    }
+    (s, paint)
+}

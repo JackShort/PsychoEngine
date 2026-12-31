@@ -1,0 +1,436 @@
+/// Starts a run from a project, a state or a compiled game.
+namespace world
+
+/// A run without plugins
+pub fn Run.new<M: GameplayModule + std.Storable>(move initial_state: SimState, move module: M, simulation_id: str) -> Result<Run<M, NoPlugins>, str> {
+    Run.with_plugins(move initial_state, move module, NoPlugins {}, simulation_id)
+}
+
+/// Derive the same simulation identity on initial load and program migration.
+pub fn gameplay_identity<M: GameplayModule>(simulation_id: str, module: M) -> str {
+    let tag = module.abi_tag()
+    let sim_hash_jb = JsonBuf.with_capacity(128u64)
+    sim_hash_jb.push_str(simulation_id)
+    sim_hash_jb.push_str(module.module_id())
+    sim_hash_jb.push_u64(tag.state_layout_hash)
+    sim_hash_jb.push_u64(tag.module_hash)
+    let sim_s = sim_hash_jb.into_str()
+    let sim_b: [u8] = sim_s
+    pe_codec.digest(sim_b)
+}
+
+fn Run.assemble<M: GameplayModule, P: PluginSet + std.Storable>(
+    move initial_state: SimState,
+    move module: M,
+    move initial_module: M,
+    move plugins: P,
+    simulation_id: str,
+) -> Result<Run<M, P>, str> {
+    let sim_digest = gameplay_identity(simulation_id, module)
+    if PluginSet.has_own_water(plugins) {
+        initial_state.play.water_records = PluginSet.surface_records(plugins)
+    }
+    // #if pe-vegetation
+    // A caller of with_plugins may have built its Arcade independently.
+    if initial_state.play.plant_pending { initial_state.play.seed_plant_contacts(plugins)? }
+    // #endif pe-vegetation
+    let init_copy = initial_state.clone()
+    let set_copy = PluginSet.duplicate(plugins)
+
+    let events = Vec.new<SimEvent>()
+    events.push(SimEvent.new(0u32, "match.started", ""))
+    .Ok(Run {
+        simulation: sim_digest
+        state: move initial_state
+        initial: move init_copy
+        inputs: Tape.new()
+        events: move events
+        receipts: Vec.new<Receipt>()
+        cache: Vec.new<SeekPoint<P>>()
+        module: move module
+        initial_module: move initial_module
+        plugins: move plugins
+        initial_plugins: move set_copy
+        walk: WalkGround.none()
+        is_game: false
+        template: .None
+        script_code: Vec.new<u8>()
+        horizon: 0u32
+        step_budget: DEFAULT_GAMEPLAY_MAX_STEPS
+        evicted: RetireBin.closed<Vec<SimState>>()
+        evicted_plugins: RetireBin { limit: RETIRE_BIN_LIMIT, open: false, items: [] }
+        exchange: ProgressExchange.new()
+    })
+}
+
+/// A run with plugins that have started already
+pub fn Run.with_plugins<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    move initial_state: SimState,
+    move module: M,
+    move plugins: P,
+    simulation_id: str,
+) -> Result<Run<M, P>, str> {
+    let mod_copy = module.clone_module()
+    Run.assemble(move initial_state, move module, move mod_copy, move plugins, simulation_id)
+}
+
+/// Builds a `Run` directly from an authored `Project` and its compiled script/source bytes,
+/// storing the authored `template` for live hand-editing `swap_scene` / `BakeSettled` (`8aa169cd5`)
+/// and script bytes for `mentions` (`342480d83`). It asks for nothing that a game needs and starts no
+/// plugin, so a game starts with `Run.start`.
+pub fn Run.from_project<M: GameplayModule + std.Storable>(
+    project: Project,
+    script_source: str,
+    move module: M,
+) -> Result<Run<M, NoPlugins>, str> {
+    run_of(project, script_source, move module, NoPlugins {}, Arcade.from_project(project)?, project.game.seed)
+}
+
+/// Starts the game of a project in a build without plugins. It needs what a scene to look at can do
+/// without: `game.play` with the state that the script starts with, and a camera. A project that names
+/// a plugin does not start.
+pub fn Run.start<M: GameplayModule + std.Storable>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    seed: u32,
+) -> Result<Run<M, NoPlugins>, str> {
+    let arc = Arcade.from_project(project)?
+    match PluginSet.start(NoPlugins {}, project, seed, arc.terrain) {
+        .Ok(set) => start_of(project, script_source, move module, move set, move arc, seed)
+        .Err(issues) => .Err(all_reasons(issues))
+    }
+}
+
+/// Build the opening window once. Plugins must bake their tables against
+/// the same scoped ground that physics and presentation use on tick zero.
+fn opening_runtime<P: PluginSet + std.Storable>(project: Project, like: P, seed: u32) -> Result<(Arcade, P), Vec<Issue>> {
+    let arc = match Arcade.from_project(project) {
+        .Ok(play) => move play
+        .Err(why) => return .Err([Issue { path: "game", message: why }])
+    }
+    let plugins = PluginSet.start_with_bodies(like, project, seed, arc.terrain, arc.physics)?
+    // #if pe-vegetation
+    if arc.seed_plant_contacts(plugins) is .Err(why) {
+        return .Err([Issue { path: "game.pluginConfigs.vegetation", message: why }])
+    }
+    // #endif pe-vegetation
+    .Ok((move arc, move plugins))
+}
+
+// #if pe-vegetation
+/// A host with an external plugin session has already checked and started
+/// its providers. Borrow them for tick zero before the first checkpoint.
+/// Subsequent ticks use the host's live hooks, never a second plugin set.
+pub fn Run.start_hosted<M: GameplayModule + std.Storable, P: PluginSet>(
+    project: Project, source: str, move module: M, plugins: P, seed: u32,
+) -> Result<Run<M, NoPlugins>, str> {
+    let arc = Arcade.from_project(project)?
+    arc.seed_plant_contacts(plugins)?
+    start_of(project, source, move module, NoPlugins {}, move arc, seed)
+}
+// #endif pe-vegetation
+
+/// Start the plugins on the opening ground. The first refresh supplies the
+/// bodies, poses and validated level placements.
+pub fn Run.start_with<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    like: P,
+    seed: u32,
+) -> Result<Run<M, P>, Vec<Issue>> {
+    match opening_runtime(project, like, seed) {
+        .Ok((arc, set)) => match start_of(project, script_source, move module, move set, move arc, seed) {
+            .Ok(run) => .Ok(move run)
+            .Err(why) => .Err([Issue { path: "game", message: why }])
+        }
+        .Err(issues) => .Err(move issues)
+    }
+}
+
+/// Like `Run.preview_with`, taking ownership of `project` so `r.template` moves it directly
+/// without deep-cloning all scene entities on large-world startup.
+pub fn Run.preview_owned<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    move project: Project,
+    script_source: str,
+    move module: M,
+    like: P,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    if project.game.play is .Some(_) {
+        return match Run.start_with_owned(move project, script_source, move module, like, seed) {
+            .Ok(r) => .Ok(move r)
+            .Err(issues) => .Err(all_reasons(issues))
+        }
+    }
+    match opening_runtime(project, like, seed) {
+        .Ok((arc, plugins)) => run_of_owned(move project, script_source, move module, move plugins, move arc, seed)
+        .Err(issues) => .Err(all_reasons(issues))
+    }
+}
+
+/// Like `Run.start_with`, moving `project` directly into `r.template` without cloning.
+pub fn Run.start_with_owned<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    move project: Project,
+    script_source: str,
+    move module: M,
+    like: P,
+    seed: u32,
+) -> Result<Run<M, P>, Vec<Issue>> {
+    match opening_runtime(project, like, seed) {
+        .Ok((arc, set)) => match start_of_owned(move project, script_source, move module, move set, move arc, seed) {
+            .Ok(run) => .Ok(move run)
+            .Err(why) => .Err([Issue { path: "game", message: why }])
+        }
+        .Err(issues) => .Err(move issues)
+    }
+}
+
+/// A static editor scene can be viewed before a game is authored. Keep
+/// plugin validation and startup identical in both paths. A playable project
+/// must use its actual script and simulation, including failures.
+pub fn Run.preview_with<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    like: P,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    if project.game.play is .Some(_) {
+        return match Run.start_with(project, script_source, move module, like, seed) {
+            .Ok(r) => .Ok(move r)
+            .Err(issues) => .Err(all_reasons(issues))
+        }
+    }
+    match opening_runtime(project, like, seed) {
+        .Ok((arc, plugins)) => run_of(project, script_source, move module, move plugins, move arc, seed)
+        .Err(issues) => .Err(all_reasons(issues))
+    }
+}
+
+/// Starts a compiled typed `pe.Frame` game in a build without plugins (`CompiledProgramModule<S>`).
+pub fn Run.start_compiled<S: pe.Program + ProgramFork>(
+    project: Project,
+    script_source: str,
+    move program: S,
+    seed: u32,
+) -> Result<Run<CompiledProgramModule<S>, NoPlugins>, str> {
+    match Run.start_compiled_with<S, NoPlugins>(project, script_source, move program, NoPlugins {}, seed) {
+        .Ok(r) => .Ok(move r)
+        .Err(issues) => .Err(all_reasons(issues))
+    }
+}
+
+/// Starts a compiled typed `pe.Frame` game from a pre-forked `(program, initial_program)` pair.
+pub fn Run.start_compiled_with_initial<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    project: Project,
+    script_source: str,
+    move program: S,
+    move initial_program: S,
+    like: P,
+    seed: u32,
+) -> Result<Run<CompiledProgramModule<S>, P>, Vec<Issue>> {
+    let .Some(_) = project.game.play else { return .Err([Issue { path: "game", message: "project requires game.play" }]) }
+    let .Some(lens) = project.opening_lens() else { return .Err([Issue { path: "game", message: "a scripted world needs an opening Camera" }]) }
+    if !lens.is_valid() { return .Err([Issue { path: "game", message: "camera requires distinct eye and target and FOV 5–155 degrees" }]) }
+    let (arc, plugins) = opening_runtime(project, like, seed)?
+    let methods = plugin_script_methods(plugins)
+    let methods_init = plugin_script_methods(plugins)
+    let module = match CompiledProgramModule.start<S>(project, move program, move methods, seed) {
+        .Ok(m) => move m
+        .Err(why) => { initial_program.drop_fork(); return .Err([Issue { path: "scripts", message: why }]) }
+    }
+    let init_module = match CompiledProgramModule.start<S>(project, move initial_program, move methods_init, seed) {
+        .Ok(m) => move m
+        .Err(why) => { module.close(); return .Err([Issue { path: "scripts", message: why }]) }
+    }
+    match run_of_pair<CompiledProgramModule<S>, P>(project, script_source, move module, move init_module, move plugins, move arc, seed) {
+        .Ok(run) => {
+            run.is_game = true
+            run.simulation = project.program_identity()
+            .Ok(move run)
+        }
+        .Err(why) => .Err([Issue { path: "game", message: why }])
+    }
+}
+
+/// Starts a compiled typed `pe.Frame` game in a build with plugins (`CompiledProgramModule<S>` + `P`).
+/// Wires `ScriptPlan`, `ScriptRun<S>`, plugin methods, `Arcade`, and `WalkGround` into a full `world.Run`.
+pub fn Run.start_compiled_with<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    project: Project,
+    script_source: str,
+    move program: S,
+    like: P,
+    seed: u32,
+) -> Result<Run<CompiledProgramModule<S>, P>, Vec<Issue>> {
+    let .Some(_) = project.game.play else { return .Err([Issue { path: "game", message: "project requires game.play" }]) }
+    let .Some(lens) = project.opening_lens() else { return .Err([Issue { path: "game", message: "a scripted world needs an opening Camera" }]) }
+    if !lens.is_valid() { return .Err([Issue { path: "game", message: "camera requires distinct eye and target and FOV 5–155 degrees" }]) }
+    let (arc, plugins) = opening_runtime(project, like, seed)?
+    let methods = plugin_script_methods(plugins)
+    let module = match CompiledProgramModule.start<S>(project, move program, move methods, seed) {
+        .Ok(m) => move m
+        .Err(why) => return .Err([Issue { path: "scripts", message: why }])
+    }
+    let init_module = module.clone_module()
+    match run_of_pair<CompiledProgramModule<S>, P>(project, script_source, move module, move init_module, move plugins, move arc, seed) {
+        .Ok(run) => {
+            run.is_game = true
+            run.simulation = project.program_identity()
+            .Ok(move run)
+        }
+        .Err(why) => .Err([Issue { path: "game", message: why }])
+    }
+}
+
+/// Checks whether `target` names a valid discrete scene or streamed cell in `project`'s `LevelPlan`.
+fn level_target_exists(project: Project, lv: LevelRuntime, target: str) -> bool {
+    let .Some(play) = project.game.play else { return false }
+    let .Some(plan) = play.levels else { return false }
+    for si in 0u64..plan.scenes.len() {
+        if plan.scenes[si].id == target { return true }
+    }
+    if plan.streamed {
+        if lv.grid is .Some(g) {
+            if g.find_origin(target) is .Some(_) { return true }
+            if stream_parse_cell(target) is .Some(c) { return g.exists(c) }
+        } else if plan.build_cell_grid() is .Ok(.Some(g)) {
+            if g.find_origin(target) is .Some(_) { return true }
+            if stream_parse_cell(target) is .Some(c) { return g.exists(c) }
+        }
+    }
+    false
+}
+
+/// Only the owner reports a failure. A speculative result that lost a race
+/// with new input must never pause the live simulation.
+fn Run.stop_before_commit<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, why: str) -> str {
+    let tick = r.state.tick + 1u32
+    let commands = r.inputs.at_tick(tick)
+    let message = "gameplay tick ${tick} stopped before commit: ${why}"
+    if !commands.is_empty() {
+        let ids = ""
+        for i in 0u64..std.num.min(8u64, commands.len()) {
+            if i != 0u64 { ids = "${ids}," }
+            ids = "${ids}${commands[i].id}"
+        }
+        message = "${message} [input ${ids}, ${commands.len()} total]"
+    }
+    r.paused_error = .Some(message.clone())
+    move message
+}
+
+priv fn start_of_owned<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    move project: Project,
+    script_source: str,
+    move module: M,
+    move plugins: P,
+    move arc: Arcade,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    if project.game.play is .None { return .Err("project requires game.play") }
+    let .Some(lens) = project.opening_lens() else { return .Err("a scripted world needs an opening Camera") }
+    if !lens.is_valid() { return .Err("camera requires distinct eye and target and FOV 5–155 degrees") }
+    if module.restore_state_json(project.initial_state_json()?) is .Err(e) { return .Err(e.message()) }
+    let run = run_of_owned(move project, script_source, move module, move plugins, move arc, seed)?
+    run.is_game = true
+    .Ok(move run)
+}
+
+priv fn run_of_owned<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    move project: Project,
+    script_source: str,
+    move module: M,
+    move plugins: P,
+    move arc: Arcade,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    module.bind_project(project, script_source)
+    PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)?
+    let walk = PluginSet.opening_walk(plugins, project, arc.terrain, arc.water_y, arc.physics)?
+    if walk.is_there() {
+        arc.navigation = .Some(pe_walk.NavAgents.new())
+        if project.game.play is .Some(p) { arc.walk_settings = p.navigation_json.clone() }
+    }
+    let sim = SimState.new(move arc, seed, project.game.tick_limit, 0u32)
+    let sim_id = project.simulation_identity()
+    let r = Run.with_plugins(move sim, move module, move plugins, sim_id)?
+    r.walk = move walk
+    r.template = .Some(move project)
+    let sb: [u8] = script_source
+    let code = Vec.with_capacity<u8>(sb.len())
+    for i in 0u64..sb.len() { code.push(sb[i]) }
+    r.script_code = move code
+    .Ok(move r)
+}
+
+priv fn start_of<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    move plugins: P,
+    move arc: Arcade,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    if project.game.play is .None { return .Err("project requires game.play") }
+    let .Some(lens) = project.opening_lens() else { return .Err("a scripted world needs an opening Camera") }
+    if !lens.is_valid() { return .Err("camera requires distinct eye and target and FOV 5–155 degrees") }
+    if module.restore_state_json(project.initial_state_json()?) is .Err(e) { return .Err(e.message()) }
+    let run = run_of(project, script_source, move module, move plugins, move arc, seed)?
+    run.is_game = true
+    .Ok(move run)
+}
+
+priv fn run_of_pair<M: GameplayModule, P: PluginSet + std.Storable>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    move initial_module: M,
+    move plugins: P,
+    move arc: Arcade,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    module.bind_project(project, script_source)
+    PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)?
+    let walk = PluginSet.opening_walk(plugins, project, arc.terrain, arc.water_y, arc.physics)?
+    if walk.is_there() {
+        arc.navigation = .Some(pe_walk.NavAgents.new())
+        if project.game.play is .Some(p) { arc.walk_settings = p.navigation_json.clone() }
+    }
+    let sim = SimState.new(move arc, seed, project.game.tick_limit, 0u32)
+    let r = Run.assemble(move sim, move module, move initial_module, move plugins, project.simulation_identity())?
+    r.walk = move walk
+    r.template = .Some(project.clone_project())
+    let sb: [u8] = script_source
+    let code = Vec.with_capacity<u8>(sb.len())
+    for i in 0u64..sb.len() { code.push(sb[i]) }
+    r.script_code = move code
+    .Ok(move r)
+}
+
+priv fn run_of<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    move plugins: P,
+    move arc: Arcade,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    module.bind_project(project, script_source)
+    PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)?
+    let walk = PluginSet.opening_walk(plugins, project, arc.terrain, arc.water_y, arc.physics)?
+    if walk.is_there() {
+        arc.navigation = .Some(pe_walk.NavAgents.new())
+        if project.game.play is .Some(p) { arc.walk_settings = p.navigation_json.clone() }
+    }
+    let sim = SimState.new(move arc, seed, project.game.tick_limit, 0u32)
+    let r = Run.with_plugins(move sim, move module, move plugins, project.simulation_identity())?
+    r.walk = move walk
+    r.template = .Some(project.clone_project())
+    let sb: [u8] = script_source
+    let code = Vec.with_capacity<u8>(sb.len())
+    for i in 0u64..sb.len() { code.push(sb[i]) }
+    r.script_code = move code
+    .Ok(move r)
+}

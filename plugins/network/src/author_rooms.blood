@@ -1,0 +1,790 @@
+/// The stored game services and the stored room document.
+namespace pe_network
+
+// ============================================================================
+// 2. Persistent Local Game Services Serialization (`network.services/enqueue/flush/cancel`)
+// ============================================================================
+
+priv fn service_status_str(st: ServiceOpStatus) -> str {
+    match st {
+        .Pending => "pending"
+        .Committed => "committed"
+        .Conflict => "conflict"
+        .Cancelled => "cancelled"
+    }
+}
+
+priv fn service_status_from_str(s: str) -> ServiceOpStatus {
+    if s == "committed" { return .Committed }
+    if s == "conflict" { return .Conflict }
+    if s == "cancelled" { return .Cancelled }
+    .Pending
+}
+
+priv fn services_to_json(svc: LocalGameServices) -> str {
+    let out = Vec.new<u8>()
+    push_bytes(mut out, b"{\"identities\":{")
+    for i in 0u64..svc.identities.len() {
+        if i > 0u64 { out.push(44u8) }
+        if svc.identities.key_at(i) is .Some(k) && svc.identities.val_at_view(i) is .Some(v) {
+            append_json_escaped_str(mut out, k); out.push(58u8); append_json_escaped_str(mut out, v)
+        }
+    }
+    push_bytes(mut out, b"},\"scores\":{")
+    for i in 0u64..svc.scores.len() {
+        if i > 0u64 { out.push(44u8) }
+        if svc.scores.key_at(i) is .Some(k) && svc.scores.val_at_view(i) is .Some(v) {
+            append_json_escaped_str(mut out, k); out.push(58u8)
+            let vs = "${v}"; let vb: [u8] = vs; push_bytes(mut out, vb)
+        }
+    }
+    push_bytes(mut out, b"},\"saves\":{")
+    for i in 0u64..svc.saves.len() {
+        if i > 0u64 { out.push(44u8) }
+        if svc.saves.key_at(i) is .Some(k) && svc.saves.val_at_view(i) is .Some(sl) {
+            append_json_escaped_str(mut out, k); out.push(58u8)
+            let entry = "{\"version\":${sl.version},\"device\":${json_str_lit(sl.device)},\"data\":${sl.data_json}}"
+            let eb: [u8] = entry; push_bytes(mut out, eb)
+        }
+    }
+    push_bytes(mut out, b"},\"conflicts\":[")
+    for i in 0u64..svc.conflicts.len() {
+        if i > 0u64 { out.push(44u8) }
+        let c = svc.conflicts[i]
+        let entry = "{\"id\":${json_str_lit(c.id)},\"profile\":${json_str_lit(c.profile)},\"slot\":${json_str_lit(c.slot)},\"currentVersion\":${c.current_version},\"current\":${c.current_json},\"incomingDevice\":${json_str_lit(c.incoming_device)},\"incoming\":${c.incoming_json},\"resolved\":${c.resolved}}"
+        let eb: [u8] = entry; push_bytes(mut out, eb)
+    }
+    push_bytes(mut out, b"],\"operations\":[")
+    for i in 0u64..svc.operations.len() {
+        if i > 0u64 { out.push(44u8) }
+        let o = svc.operations[i]
+        let ch = if o.choice == .Incoming { "incoming" } else { "current" }
+        let entry = "{\"id\":${json_str_lit(o.operation_id)},\"kind\":${json_str_lit(o.kind)},\"status\":${json_str_lit(service_status_str(o.status))},\"profile\":${json_str_lit(o.profile)},\"key\":${json_str_lit(o.key)},\"value\":${json_str_lit(o.value)},\"numArg\":${o.num_arg},\"baseVersion\":${o.base_version},\"choice\":${json_str_lit(ch)}}"
+        let eb: [u8] = entry; push_bytes(mut out, eb)
+    }
+    push_bytes(mut out, b"]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn services_from_json(raw: str) -> LocalGameServices {
+    let svc = LocalGameServices.new()
+    let val = std.json.Value.parse(raw) catch { _ => return svc }
+    if arg_opt_val(val, "identities") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Str { value } { let _ = svc.identities.insert(keys[i].clone(), value.clone()) }
+        }
+    }
+    if arg_opt_val(val, "scores") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Number { value } {
+                let n = std.num.parse_i64(value.text) catch { _ => 0i64 }
+                let _ = svc.scores.insert(keys[i].clone(), n)
+            }
+        }
+    }
+    if arg_opt_val(val, "saves") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let sv = values[i]
+            let ver = arg_opt_u64(sv, "version").unwrap_or(1u64).to_u32()
+            let dev = arg_opt_str(sv, "device").unwrap_or("device")
+            let data_j = json_raw_field(sv, "data").unwrap_or("{}")
+            let _ = svc.saves.insert(keys[i].clone(), ServiceSaveSlot { version: ver, device: move dev, data_json: move data_j })
+        }
+    }
+    if arg_opt_val(val, "conflicts") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let cv = items[i]
+            svc.conflicts.push(ServiceConflict {
+                id: arg_opt_str(cv, "id").unwrap_or("")
+                profile: arg_opt_str(cv, "profile").unwrap_or("")
+                slot: arg_opt_str(cv, "slot").unwrap_or("")
+                current_version: arg_opt_u64(cv, "currentVersion").unwrap_or(1u64).to_u32()
+                current_json: json_raw_field(cv, "current").unwrap_or("{}")
+                incoming_device: arg_opt_str(cv, "incomingDevice").unwrap_or("device")
+                incoming_json: json_raw_field(cv, "incoming").unwrap_or("{}")
+                resolved: arg_opt_bool(cv, "resolved").unwrap_or(false)
+            })
+        }
+    }
+    if arg_opt_val(val, "operations") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let ov = items[i]
+            let ch_s = arg_opt_str(ov, "choice").unwrap_or("current")
+            svc.operations.push(ServiceQueuedOp {
+                operation_id: arg_opt_str(ov, "id").unwrap_or("")
+                kind: arg_opt_str(ov, "kind").unwrap_or("")
+                status: service_status_from_str(arg_opt_str(ov, "status").unwrap_or("pending"))
+                profile: arg_opt_str(ov, "profile").unwrap_or("")
+                key: arg_opt_str(ov, "key").unwrap_or("")
+                value: arg_opt_str(ov, "value").unwrap_or("")
+                num_arg: arg_opt_i64(ov, "numArg").unwrap_or(0i64)
+                base_version: arg_opt_u64(ov, "baseVersion").unwrap_or(0u64).to_u32()
+                choice: if ch_s == "incoming" { .Incoming } else { .Current }
+            })
+        }
+    }
+    svc
+}
+
+priv fn count_pending_ops(svc: LocalGameServices) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..svc.operations.len() {
+        if svc.operations[i].status == .Pending { n += 1u64 }
+    }
+    n
+}
+
+priv fn exec_service_cmd(
+    mut ctx: pe_plugin.AuthorCtx,
+    cmd: str,
+    args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    let space = arg_opt_str(args, "space").unwrap_or("default")
+    if !valid_id(space) { fail pe_plugin.refused("invalid_space", "invalid service space ID", "{}") }
+    let rec_path = service_record_path(space)
+    let raw_opt = ctx.record(rec_path)?
+    let svc = match raw_opt {
+        .Some(raw) => services_from_json(raw)
+        .None => LocalGameServices.new()
+    }
+
+    if cmd == "network.services" {
+        let qkind = match arg_opt_val(args, "query") {
+            .Some(q) => arg_opt_str(q, "kind").unwrap_or("summary")
+            .None => "summary"
+        }
+        let qv = arg_opt_val(args, "query")
+        let res_json: str = if qkind.starts_with("online.") {
+            exec_online_query(mut ctx, space, qkind, qv)?
+        } else if qkind == "identity" {
+            let prof = match qv { .Some(q) => arg_opt_str(q, "profile").unwrap_or(""), .None => "" }
+            match svc.identities.get_view(prof) {
+                .Some(d) => "{\"profile\":${json_str_lit(prof)},\"display\":${json_str_lit(d)}}"
+                .None => "null"
+            }
+        } else if qkind == "save" {
+            let prof = match qv { .Some(q) => arg_opt_str(q, "profile").unwrap_or(""), .None => "" }
+            let slot = match qv { .Some(q) => arg_opt_str(q, "slot").unwrap_or(""), .None => "" }
+            match svc.saves.get_view("${prof}:${slot}") {
+                .Some(sl) => "{\"profile\":${json_str_lit(prof)},\"slot\":${json_str_lit(slot)},\"version\":${sl.version},\"data\":${sl.data_json}}"
+                .None => "null"
+            }
+        } else if qkind == "leaders" {
+            let board = match qv { .Some(q) => arg_opt_str(q, "board").unwrap_or(""), .None => "" }
+            let out = Vec.new<u8>()
+            out.push(91u8)
+            let first: bool = true
+            let prefix = "${board}:"
+            for i in 0u64..svc.scores.len() {
+                if svc.scores.key_at(i) is .Some(k) && k.starts_with(prefix) && svc.scores.val_at_view(i) is .Some(pts) {
+                    if !first { out.push(44u8) }
+                    first = false
+                    let prof = str_slice_from(k, prefix.len())
+                    let row = "{\"profile\":${json_str_lit(prof)},\"points\":${pts}}"
+                    let rb: [u8] = row; push_bytes(mut out, rb)
+                }
+            }
+            out.push(93u8)
+            "{\"board\":${json_str_lit(board)},\"entries\":${std.text.from_utf8_lossy(out.view_of())}}"
+        } else if qkind == "pending" {
+            let out = Vec.new<u8>()
+            out.push(91u8)
+            let first: bool = true
+            for i in 0u64..svc.operations.len() {
+                if svc.operations[i].status == .Pending {
+                    if !first { out.push(44u8) }
+                    first = false
+                    let row = "{\"operation\":${json_str_lit(svc.operations[i].operation_id)},\"kind\":${json_str_lit(svc.operations[i].kind)}}"
+                    let rb: [u8] = row; push_bytes(mut out, rb)
+                }
+            }
+            out.push(93u8)
+            std.text.from_utf8_lossy(out.view_of())
+        } else if qkind == "operation" {
+            let oid = match qv { .Some(q) => arg_opt_str(q, "operation").unwrap_or(""), .None => "" }
+            let found: str = "null"
+            for i in 0u64..svc.operations.len() {
+                if svc.operations[i].operation_id == oid {
+                    found = "{\"operation\":${json_str_lit(oid)},\"kind\":${json_str_lit(svc.operations[i].kind)},\"status\":${json_str_lit(service_status_str(svc.operations[i].status))}}"
+                    break
+                }
+            }
+            found
+        } else if qkind == "conflict" {
+            let cid = match qv { .Some(q) => arg_opt_str(q, "conflict").unwrap_or(""), .None => "" }
+            let found: str = "null"
+            for i in 0u64..svc.conflicts.len() {
+                if svc.conflicts[i].id == cid {
+                    let c = svc.conflicts[i]
+                    found = "{\"conflict\":${json_str_lit(c.id)},\"profile\":${json_str_lit(c.profile)},\"slot\":${json_str_lit(c.slot)},\"currentVersion\":${c.current_version},\"resolved\":${c.resolved}}"
+                    break
+                }
+            }
+            found
+        } else {
+            "{\"identities\":${svc.identities.len()},\"scores\":${svc.scores.len()},\"saves\":${svc.saves.len()},\"conflicts\":${svc.conflicts.len()}}"
+        }
+        return "{\"space\":${json_str_lit(space)},\"provider\":\"local\",\"configured\":true,\"pending\":${count_pending_ops(svc)},\"total\":${svc.operations.len()},\"result\":${res_json}}"
+    } else if cmd == "network.enqueue" {
+        let op_id = arg_req_str(args, "operation")?
+        let .Some(ch) = arg_opt_val(args, "change") else {
+            fail pe_plugin.refused("missing_change", "enqueue requires a `change` object", "{}")
+        }
+        let kind = arg_req_str(ch, "kind")?
+        let is_online = kind.starts_with("online.")
+        if is_online && !is_valid_online_op_kind(kind) {
+            fail pe_plugin.refused("unknown_online_op", "unsupported online operation kind `${kind}`", "{}")
+        }
+        let profile = arg_opt_str(ch, "profile").unwrap_or(arg_opt_str(ch, "puid").unwrap_or(arg_opt_str(ch, "host").unwrap_or("local")))
+        let key: str = if is_online { arg_opt_str(ch, "slot").unwrap_or(arg_opt_str(ch, "ticketId").unwrap_or(arg_opt_str(ch, "txId").unwrap_or(""))) }
+            else if kind == "save" { arg_opt_str(ch, "slot").unwrap_or("slot0") }
+            else if kind == "score" { arg_opt_str(ch, "board").unwrap_or("default") }
+            else if kind == "resolve" { arg_opt_str(ch, "conflict").unwrap_or("") }
+            else if kind == "lobby" || kind == "join" || kind == "leave" || kind == "close" { arg_opt_str(ch, "lobby").unwrap_or("lobby0") }
+            else if kind == "publish" { arg_opt_str(ch, "channel").unwrap_or("main") }
+            else { "" }
+        let value: str = if is_online { std.json.encode<std.json.Value>(ch) }
+            else if kind == "identity" { arg_opt_str(ch, "display").unwrap_or("") }
+            else if kind == "save" { json_raw_field(ch, "data").unwrap_or("{}") }
+            else { arg_opt_str(ch, "build").unwrap_or(arg_opt_str(ch, "path").unwrap_or("")) }
+        let num_arg: i64 = arg_opt_i64(ch, "points").unwrap_or(arg_opt_i64(ch, "seats").unwrap_or(0i64))
+        let base_ver: u32 = arg_opt_u64(ch, "base").unwrap_or(arg_opt_u64(ch, "version").unwrap_or(0u64)).to_u32()
+        let keep_s = arg_opt_str(ch, "keep").unwrap_or("current")
+        let choice = if keep_s == "incoming" { ConflictChoice.Incoming } else { ConflictChoice.Current }
+
+        svc.enqueue(ServiceQueuedOp {
+            operation_id: op_id.clone()
+            kind: kind.clone()
+            status: .Pending
+            profile: move profile
+            key: move key
+            value: move value
+            num_arg
+            base_version: base_ver
+            choice
+        }) catch { e => fail net_err_to_plugin(e) }
+        ctx.lean = true
+        ctx.write(rec_path, services_to_json(svc))
+        return "{\"space\":${json_str_lit(space)},\"provider\":\"local\",\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(kind)},\"status\":\"pending\"}"
+    } else if cmd == "network.flush" {
+        let op_id = arg_req_str(args, "operation")?
+        let op_idx: Option<u64> = .None
+        let kind: str = ""
+        for i in 0u64..svc.operations.len() {
+            if svc.operations[i].operation_id == op_id {
+                op_idx = .Some(i)
+                kind = svc.operations[i].kind.clone()
+                break
+            }
+        }
+        if op_idx is .Some(idx) && kind.starts_with("online.") {
+            let cur_status = svc.operations[idx].status
+            if cur_status != .Pending {
+                return "{\"space\":${json_str_lit(space)},\"provider\":\"local\",\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(kind)},\"status\":${json_str_lit(service_status_str(cur_status))},\"result\":{\"applied\":${cur_status == .Committed},\"conflict\":${cur_status == .Conflict}}}"
+            }
+            let raw_ch = svc.operations[idx].value.clone()
+            let (status, res_json) = exec_online_flush_op(mut ctx, space, kind, raw_ch)?
+            svc.operations[idx].status = status
+            ctx.lean = true
+            ctx.write(rec_path, services_to_json(svc))
+            return "{\"space\":${json_str_lit(space)},\"provider\":\"local\",\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(kind)},\"status\":${json_str_lit(service_status_str(status))},\"result\":${res_json}}"
+        }
+        let status = svc.flush(op_id) catch { e => fail net_err_to_plugin(e) }
+        ctx.lean = true
+        ctx.write(rec_path, services_to_json(svc))
+        return "{\"space\":${json_str_lit(space)},\"provider\":\"local\",\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(kind)},\"status\":${json_str_lit(service_status_str(status))},\"result\":{\"applied\":${status == .Committed},\"conflict\":${status == .Conflict}}}"
+    } else if cmd == "network.cancel" {
+        let op_id = arg_req_str(args, "operation")?
+        let kind: str = ""
+        for i in 0u64..svc.operations.len() {
+            if svc.operations[i].operation_id == op_id { kind = svc.operations[i].kind.clone(); break }
+        }
+        svc.cancel(op_id) catch { e => fail net_err_to_plugin(e) }
+        ctx.lean = true
+        ctx.write(rec_path, services_to_json(svc))
+        return "{\"space\":${json_str_lit(space)},\"provider\":\"local\",\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(kind)},\"status\":\"cancelled\"}"
+    }
+    fail pe_plugin.PluginError.UnknownMethod { plugin: "network", method: cmd.clone() }
+}
+
+// ============================================================================
+// 3. Persistent Authoritative Room Document (`documents/network-room-<id>.json`)
+// ============================================================================
+
+struct ActiveListenerDoc {
+    pub id: str
+    pub transport: str
+    pub url: str
+    pub ws_url: str
+    pub expires_at: u64
+    pub join_code: Option<str>
+    pub standby_token: Option<str>
+    pub datagram_json: Option<str>
+}
+
+pub struct RoomDocument {
+    pub id: str
+    pub version: u64
+    pub room: Room
+    listener: Option<ActiveListenerDoc>
+    clock: PacerClock
+    clock_seq: u32
+}
+
+priv fn parse_impairment(v: std.json.Value) -> Impairment fails { NetworkError } {
+    let imp = Impairment.default()
+    if arg_opt_u64(v, "latency") is .Some(x) { imp.latency = x.to_u32() }
+    if arg_opt_u64(v, "jitter") is .Some(x) { imp.jitter = x.to_u32() }
+    if arg_opt_f64(v, "loss") is .Some(x) { imp.loss = x }
+    if arg_opt_u64(v, "retry") is .Some(x) { imp.retry = x.to_u32() }
+    if arg_opt_u64(v, "seed") is .Some(x) { imp.seed = x.to_u32() }
+    if arg_opt_f64(v, "duplicateRate") is .Some(x) { imp.duplicate_rate = x }
+    if arg_opt_u64(v, "reorderWindow") is .Some(x) { imp.reorder_window = x.to_u32() }
+    imp.validate()?
+    imp
+}
+
+priv fn impairment_to_json(imp: Impairment) -> str {
+    "{\"latency\":${imp.latency},\"jitter\":${imp.jitter},\"loss\":${imp.loss},\"retry\":${imp.retry},\"seed\":${imp.seed},\"duplicateRate\":${imp.duplicate_rate},\"reorderWindow\":${imp.reorder_window}}"
+}
+
+priv fn parse_interest(v: std.json.Value) -> Interest fails { NetworkError } {
+    let it = Interest.default()
+    it.entity = arg_opt_str(v, "entity")
+    if arg_opt_f64(v, "radius") is .Some(r) { it.radius = .Some(r.to_f32()) }
+    if arg_opt_val(v, "center") is .Some(.List { items }) && items.len() == 3u64 {
+        let c: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        for a in 0u64..3u64 {
+            if items[a] is .Number { value } { c[a] = (std.num.parse_f64(value.text) catch { _ => 0.0 }).to_f32() }
+        }
+        it.center = .Some(c)
+    }
+    if arg_opt_val(v, "ids") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { it.ids.push(value.clone()) }
+        }
+    }
+    it.validate()?
+    it
+}
+
+priv fn parse_relevancy_overrides(mut rel: RelevancyConfig, rv: std.json.Value) {
+    if arg_opt_f64(rv, "cellSize") is .Some(x) { rel.cell_size = x.to_f32() }
+    if arg_opt_f64(rv, "radius") is .Some(x) { rel.radius = x.to_f32() }
+    if arg_opt_bool(rv, "occlusion") is .Some(x) { rel.occlusion = x }
+    if arg_opt_f64(rv, "occlusionEyeHeight") is .Some(x) { rel.occlusion_eye_height = x.to_f32() }
+    if arg_opt_u64(rv, "dormancyTicks") is .Some(x) { rel.dormancy_ticks = x.to_u32() }
+    if arg_opt_f64(rv, "viewConeDegrees") is .Some(x) { rel.view_cone_degrees = x.to_f32() }
+    if arg_opt_f64(rv, "viewConeBoost") is .Some(x) { rel.view_cone_boost = x.to_f32() }
+    if arg_opt_f64(rv, "ownerBoost") is .Some(x) { rel.owner_boost = x.to_f32() }
+    if arg_opt_u64(rv, "byteBudget") is .Some(x) { rel.byte_budget = x }
+}
+
+priv fn parse_f32_3(v: std.json.Value, fallback: [f32; 3]) -> [f32; 3] {
+    if v is .List { items } && items.len() == 3u64 {
+        let out = fallback
+        for a in 0u64..3u64 {
+            if items[a] is .Number { value } {
+                out[a] = (std.num.parse_f64(value.text) catch { _ => fallback[a].to_f64() }).to_f32()
+            }
+        }
+        return out
+    }
+    fallback
+}
+
+priv fn parse_f32_4(v: std.json.Value, fallback: [f32; 4]) -> [f32; 4] {
+    if v is .List { items } && items.len() == 4u64 {
+        let out = fallback
+        for a in 0u64..4u64 {
+            if items[a] is .Number { value } {
+                out[a] = (std.num.parse_f64(value.text) catch { _ => fallback[a].to_f64() }).to_f32()
+            }
+        }
+        return out
+    }
+    fallback
+}
+
+priv fn parse_canonical_map_field(v: std.json.Value, field: str) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    if arg_opt_val(v, field) is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let _ = out.insert(keys[i].clone(), canonical_json_value(values[i]))
+        }
+    }
+    out
+}
+
+priv fn seats_array_json(seats: [SeatConfig]) -> str {
+    let out = Vec.new<u8>()
+    out.push(91u8)
+    for si in 0u64..seats.len() {
+        if si > 0u64 { out.push(44u8) }
+        let s = seats[si]
+        push_bytes(mut out, b"{\"axes\":[")
+        for ai in 0u64..s.axes.len() { if ai > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.axes[ai]) }
+        push_bytes(mut out, b"],\"entities\":[")
+        for ei in 0u64..s.entities.len() { if ei > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.entities[ei]) }
+        push_bytes(mut out, b"],\"ui\":")
+        if s.ui { push_bytes(mut out, b"true") } else { push_bytes(mut out, b"false") }
+        if s.team is .Some(t) { push_bytes(mut out, b",\"team\":"); append_json_escaped_str(mut out, t) }
+        out.push(125u8)
+    }
+    out.push(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn room_doc_to_json(doc: RoomDocument) -> str {
+    room_json(doc.id, doc.version, doc.room, doc.listener, doc.clock, doc.clock_seq)
+}
+
+/// No invitation secrets or listener credentials are part of a transfer.
+pub fn Room.transfer_text(r: Room, id: str) -> str {
+    room_json(id, 1u64, r, .None, PacerClock.idle(), 0u32)
+}
+
+priv fn room_json(id: str, version: u64, room: Room, listener: Option<ActiveListenerDoc>, clock: PacerClock, clock_seq: u32) -> str {
+    let out = Vec.new<u8>()
+    let cfg = room.config
+    let world_b64 = pe_codec.base64_encode(room.server.world.snapshot_bytes().view_of())
+    let seats_j = seats_array_json(cfg.seats.view_of())
+
+    let head = "{\"id\":${json_str_lit(id)},\"version\":${version},\"build\":${json_str_lit(cfg.build)},\"revision\":${json_str_lit(cfg.revision)},\"simulation\":${json_str_lit(cfg.simulation)},\"seal\":${json_str_lit(cfg.seal)},\"seed\":${cfg.seed},\"mode\":${json_str_lit(cfg.mode.as_str())},\"diagnostics\":${json_str_lit(cfg.diagnostics.as_str())},\"diagnosticsSample\":${cfg.diagnostics_sample},\"compactInputs\":${cfg.compact_inputs},\"checkpointJournal\":${cfg.checkpoint_journal},\"retainRecording\":${cfg.retain_recording},\"snapshotTicks\":${cfg.snapshot_ticks},\"maxPrediction\":${cfg.max_prediction},\"graceTicks\":${cfg.grace_ticks},\"lagTicks\":${cfg.lag_ticks},\"link\":${impairment_to_json(cfg.link)},\"relevancy\":{\"cellSize\":${pe_codec.fmt_f32_shortest(cfg.relevancy.cell_size)},\"radius\":${pe_codec.fmt_f32_shortest(cfg.relevancy.radius)},\"occlusion\":${cfg.relevancy.occlusion},\"occlusionEyeHeight\":${pe_codec.fmt_f32_shortest(cfg.relevancy.occlusion_eye_height)},\"dormancyTicks\":${cfg.relevancy.dormancy_ticks},\"viewConeDegrees\":${pe_codec.fmt_f32_shortest(cfg.relevancy.view_cone_degrees)},\"viewConeBoost\":${pe_codec.fmt_f32_shortest(cfg.relevancy.view_cone_boost)},\"ownerBoost\":${pe_codec.fmt_f32_shortest(cfg.relevancy.owner_boost)},\"byteBudget\":${cfg.relevancy.byte_budget}},\"rules\":${room.rules.to_json()},\"config\":{\"build\":${json_str_lit(cfg.build)},\"seed\":${cfg.seed},\"mode\":${json_str_lit(cfg.mode.as_str())},\"seats\":${seats_j}},\"wireClock\":${room.wire_clock},\"interventions\":${room.interventions},\"closed\":${room.closed},\"authoritySteps\":${room.server.authority_steps},\"clockSeq\":${clock_seq},\"worldB64\":${json_str_lit(world_b64)},\"seats\":${seats_j}"
+    let hb: [u8] = head; push_bytes(mut out, hb)
+    push_bytes(mut out, b",\"journal\":")
+    append_json_escaped_str(mut out, room.progress())
+    push_bytes(mut out, b",\"peers\":[")
+    for pi in 0u64..room.peers.len() {
+        if pi > 0u64 { out.push(44u8) }
+        let p = room.peers[pi]
+        let disc = match p.disconnected_until { .Some(u) => "${u}", .None => "null" }
+        let p_world_b64 = pe_codec.base64_encode(p.confirmed.snapshot_bytes().view_of())
+        let row = "{\"id\":${json_str_lit(p.id)},\"seat\":${p.seat},\"generation\":${p.generation},\"nextSeq\":${p.next_seq},\"ack\":${p.ack},\"lastRequested\":${p.last_requested},\"lastArrival\":${p.last_arrival},\"lastProcessed\":${p.last_processed},\"sentTick\":${p.sent_tick},\"confirmedTick\":${p.confirmed_tick},\"confirmedDigest\":${json_str_lit(p.confirmed_digest_str())},\"replicaSteps\":${p.replica_steps},\"hasReplicas\":${p.has_replicas},\"disconnectedUntil\":${disc},\"link\":${impairment_to_json(p.link.upstream.link)},\"confirmedWorldB64\":${json_str_lit(p_world_b64)},\"faults\":["
+        let rb: [u8] = row; push_bytes(mut out, rb)
+        for fi in 0u64..p.pending_faults.len() {
+            if fi > 0u64 { out.push(44u8) }
+            let f = p.pending_faults[fi]
+            let fs = "{\"tick\":${f.tick},\"entity\":${json_str_lit(f.entity)},\"axis\":${f.axis},\"amount\":${pe_codec.fmt_f32_shortest(f.amount)}}"
+            let fb: [u8] = fs; push_bytes(mut out, fb)
+        }
+        push_bytes(mut out, b"]}")
+    }
+    push_bytes(mut out, b"],\"hotpatches\":{\"scheduled\":[")
+    for hi in 0u64..room.hotpatches.scheduled.len() {
+        if hi > 0u64 { out.push(44u8) }
+        let hp = room.hotpatches.scheduled[hi]
+        let ss = match hp.speed_scale { .Some(v) => pe_codec.fmt_f32_shortest(v), .None => "null" }
+        let dg = match hp.drag { .Some(v) => pe_codec.fmt_f32_shortest(v), .None => "null" }
+        let ssha = match hp.script_sha256 { .Some(s) => json_str_lit(s), .None => "null" }
+        let desc = match hp.description { .Some(d) => json_str_lit(d), .None => "null" }
+        let hs = "{\"patchId\":${json_str_lit(hp.patch_id)},\"version\":${hp.version},\"applyTick\":${hp.apply_tick},\"speedScale\":${ss},\"drag\":${dg},\"scriptSha256\":${ssha},\"description\":${desc},\"tuning\":${sorted_raw_json_map(hp.tuning)},\"tables\":${sorted_raw_json_map(hp.tables)},\"digest\":${json_str_lit(hp.digest)}}"
+        let hsb: [u8] = hs; push_bytes(mut out, hsb)
+    }
+    push_bytes(mut out, b"],\"applied\":[")
+    for ai in 0u64..room.hotpatches.applied.len() {
+        if ai > 0u64 { out.push(44u8) }
+        let s = room.hotpatches.applied[ai].to_json()
+        let sb: [u8] = s; push_bytes(mut out, sb)
+    }
+    let hp_tel = "],\"telemetry\":{\"scheduled\":${room.hotpatches.scheduled_count},\"applied\":${room.hotpatches.applied_count},\"rejectedInvalid\":${room.hotpatches.rejected_invalid},\"rollbacks\":${room.hotpatches.rolled_back},\"peerAcks\":${room.hotpatches.peer_acks}}},\"trace\":["
+    let htb: [u8] = hp_tel; push_bytes(mut out, htb)
+    for ti in 0u64..room.trace.entries.len() {
+        if ti > 0u64 { out.push(44u8) }
+        let e = room.trace.entries[ti]
+        let es = "{\"cursor\":${e.cursor},\"tick\":${e.tick},\"kind\":${json_str_lit(e.kind)},\"client\":${json_str_lit(e.client)},\"detail\":${json_str_lit(e.detail)}}"
+        let esb: [u8] = es; push_bytes(mut out, esb)
+    }
+    let clk_st = match clock.state {
+        .Idle => "idle"
+        .Queued => "queued"
+        .Running => "running"
+        .Paused => "paused"
+        .Finished => "finished"
+        .Expired => "expired"
+        .Failed => "failed"
+    }
+    let clk_j = "{\"id\":${json_str_lit(clock.id)},\"listener\":${json_str_lit(clock.listener)},\"startTick\":${clock.start_tick},\"targetTick\":${clock.target_tick},\"tick\":${clock.tick},\"state\":${json_str_lit(clk_st)},\"expiresAt\":${clock.expires_at_sec}}"
+    let lst_j = match listener {
+        .Some(l) => {
+            let jc = match l.join_code { .Some(s) => json_str_lit(s), .None => "null" }
+            let sb = match l.standby_token { .Some(s) => json_str_lit(s), .None => "null" }
+            let dg = match l.datagram_json { .Some(s) => s, .None => "null" }
+            "{\"id\":${json_str_lit(l.id)},\"transport\":${json_str_lit(l.transport)},\"url\":${json_str_lit(l.url)},\"wsUrl\":${json_str_lit(l.ws_url)},\"expiresAt\":${l.expires_at},\"joinCode\":${jc},\"standbyToken\":${sb},\"datagram\":${dg}}"
+        }
+        .None => "null"
+    }
+    let tail = "],\"clock\":${clk_j},\"listener\":${lst_j}}"
+    let tb: [u8] = tail; push_bytes(mut out, tb)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn room_doc_from_json(raw: str) -> RoomDocument fails { pe_plugin.PluginError } {
+    let val = std.json.Value.parse(raw) catch {
+        _ => fail pe_plugin.refused("corrupt_room", "corrupt persisted network room record", "{}")
+    }
+    let id = arg_opt_str(val, "id").unwrap_or("net_01")
+    let version = arg_opt_u64(val, "version").unwrap_or(1u64)
+    let seed = arg_opt_u64(val, "seed").unwrap_or(1u64).to_u32()
+    let seats = Vec.new<SeatConfig>()
+    if arg_opt_val(val, "seats") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let sv = items[i]
+            let sc = SeatConfig.default()
+            if arg_opt_val(sv, "axes") is .Some(.List { items: ax }) {
+                for j in 0u64..ax.len() { if ax[j] is .Str { value } { sc.axes.push(value.clone()) } }
+            }
+            if arg_opt_val(sv, "entities") is .Some(.List { items: en }) {
+                for j in 0u64..en.len() { if en[j] is .Str { value } { sc.entities.push(value.clone()) } }
+            }
+            sc.ui = arg_opt_bool(sv, "ui").unwrap_or(false)
+            sc.team = arg_opt_str(sv, "team")
+            seats.push(move sc)
+        }
+    }
+    let cfg = RoomConfig.default_with_seats(move seats, seed)
+    cfg.build = arg_opt_str(val, "build").unwrap_or("build-local")
+    cfg.revision = arg_opt_str(val, "revision").unwrap_or("rev-0")
+    if arg_opt_str(val, "simulation") is .Some(simulation) { cfg.simulation = move simulation }
+    cfg.seal = arg_opt_str(val, "seal").unwrap_or(cfg.seal)
+    cfg.mode = if arg_opt_str(val, "mode").unwrap_or("lockstep") == "projected" { .Projected } else { .Lockstep }
+    let dstr = arg_opt_str(val, "diagnostics").unwrap_or(RoomConfig.default_diagnostics(cfg.mode, cfg.seats.len()).as_str())
+    cfg.diagnostics = if dstr == "off" { .Off } else if dstr == "sampled" { .Sampled } else { .All }
+    if arg_opt_u64(val, "diagnosticsSample") is .Some(ds) { cfg.diagnostics_sample = ds }
+    if arg_opt_bool(val, "compactInputs") is .Some(ci) { cfg.compact_inputs = ci }
+    if arg_opt_bool(val, "checkpointJournal") is .Some(cj) { cfg.checkpoint_journal = cj }
+    if arg_opt_bool(val, "retainRecording") is .Some(rr) { cfg.retain_recording = rr }
+    cfg.snapshot_ticks = arg_opt_u64(val, "snapshotTicks").unwrap_or(1u64).to_u32()
+    cfg.max_prediction = arg_opt_u64(val, "maxPrediction").unwrap_or(16u64).to_u32()
+    cfg.grace_ticks = arg_opt_u64(val, "graceTicks").unwrap_or(300u64).to_u32()
+    cfg.lag_ticks = arg_opt_u64(val, "lagTicks").unwrap_or(18u64).to_u32()
+    if arg_opt_val(val, "link") is .Some(lv) {
+        cfg.link = parse_impairment(lv) catch { _ => Impairment.default() }
+    }
+    if arg_opt_val(val, "relevancy") is .Some(rv) {
+        parse_relevancy_overrides(mut cfg.relevancy, rv)
+    }
+
+    let rules = match arg_opt_val(val, "rules") {
+        .Some(rv) => NetworkRules.from_json(rv)
+        .None => NetworkRules.new()
+    }
+
+    let world = match arg_opt_str(val, "worldB64") {
+        .Some(b64) => {
+            let bytes = pe_codec.base64_decode(b64) catch { _ => Vec.new<u8>() }
+            decode_sim_world(bytes.view_of()) catch { _ => SimWorld.new(seed, MAX_TICKS) }
+        }
+        .None => SimWorld.new(seed, MAX_TICKS)
+    }
+
+    let room = Room.new(move cfg, move rules, move world)
+    room.wire_clock = arg_opt_u64(val, "wireClock").unwrap_or(0u64).to_u32()
+    room.interventions = arg_opt_u64(val, "interventions").unwrap_or(0u64).to_u32()
+    room.closed = arg_opt_bool(val, "closed").unwrap_or(false)
+    room.server.authority_steps = arg_opt_u64(val, "authoritySteps").unwrap_or(0u64)
+
+    if arg_opt_val(val, "peers") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let pv = items[i]
+            let pid = arg_opt_str(pv, "id").unwrap_or("p${i}")
+            let seat = counted_seat(arg_opt_u64(pv, "seat").unwrap_or(0u64)) catch { e => fail net_err_to_plugin(e) }
+            let gen = arg_opt_u64(pv, "generation").unwrap_or(1u64).to_u32()
+            let imp = match arg_opt_val(pv, "link") {
+                .Some(lv) => parse_impairment(lv) catch { _ => Impairment.default() }
+                .None => Impairment.default()
+            }
+            let has_rep = arg_opt_bool(pv, "hasReplicas").unwrap_or(true)
+            let peer = PeerReplica.attach(pid, seat, gen, Interest.default(), imp, room.config, room.server, has_rep)
+            peer.next_seq = arg_opt_u64(pv, "nextSeq").unwrap_or(1u64).to_u32()
+            peer.ack = arg_opt_u64(pv, "ack").unwrap_or(0u64).to_u32()
+            peer.last_requested = arg_opt_u64(pv, "lastRequested").unwrap_or(0u64).to_u32()
+            peer.last_arrival = arg_opt_u64(pv, "lastArrival").unwrap_or(0u64).to_u32()
+            peer.last_processed = arg_opt_u64(pv, "lastProcessed").unwrap_or(0u64).to_u32()
+            peer.sent_tick = arg_opt_u64(pv, "sentTick").unwrap_or(0u64).to_u32()
+            peer.confirmed_tick = arg_opt_u64(pv, "confirmedTick").unwrap_or(0u64).to_u32()
+            peer.confirmed_digest = arg_opt_str(pv, "confirmedDigest").unwrap_or(peer.confirmed_digest)
+            peer.replica_steps = arg_opt_u64(pv, "replicaSteps").unwrap_or(0u64)
+            if arg_opt_u64(pv, "disconnectedUntil") is .Some(du) { peer.disconnected_until = .Some(du.to_u32()) }
+            if arg_opt_str(pv, "confirmedWorldB64") is .Some(wb64) {
+                if (try pe_codec.base64_decode(wb64)) is .Ok(wb) {
+                    if (try decode_sim_world(wb.view_of())) is .Ok(cw) {
+                        peer.confirmed = cw.duplicate()
+                        peer.predicted = move cw
+                    }
+                }
+            }
+            if arg_opt_val(pv, "faults") is .Some(.List { items: flts }) {
+                for fi in 0u64..flts.len() {
+                    let fv = flts[fi]
+                    peer.pending_faults.push(DiagnosticFault {
+                        tick: arg_opt_u64(fv, "tick").unwrap_or(0u64).to_u32()
+                        entity: arg_opt_str(fv, "entity").unwrap_or("")
+                        axis: arg_opt_u64(fv, "axis").unwrap_or(0u64)
+                        amount: arg_opt_f64(fv, "amount").unwrap_or(0.0).to_f32()
+                    })
+                }
+            }
+            room.peers.push(move peer)
+        }
+    }
+
+    if arg_opt_val(val, "hotpatches") is .Some(hpv) {
+        if arg_opt_val(hpv, "scheduled") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let sv = items[i]
+                let ss: Option<f32> = match arg_opt_f64(sv, "speedScale") { .Some(v) => .Some(v.to_f32()), .None => .None }
+                let dg: Option<f32> = match arg_opt_f64(sv, "drag") { .Some(v) => .Some(v.to_f32()), .None => .None }
+                room.hotpatches.scheduled.push(HotPatch {
+                    patch_id: arg_opt_str(sv, "patchId").unwrap_or("")
+                    version: arg_opt_u64(sv, "version").unwrap_or(1u64).to_u32()
+                    apply_tick: arg_opt_u64(sv, "applyTick").unwrap_or(1u64).to_u32()
+                    speed_scale: ss
+                    drag: dg
+                    script_sha256: arg_opt_str(sv, "scriptSha256")
+                    description: arg_opt_str(sv, "description")
+                    tuning: parse_canonical_map_field(sv, "tuning")
+                    tables: parse_canonical_map_field(sv, "tables")
+                    digest: arg_opt_str(sv, "digest").unwrap_or("")
+                })
+            }
+        }
+        if arg_opt_val(hpv, "applied") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let av = items[i]
+                if av is .Str { value } {
+                    room.hotpatches.applied_ids.push(value.clone())
+                    room.hotpatches.applied.push(AppliedHotPatch {
+                        patch_id: value.clone(), version: 1u32, apply_tick: 0u32, digest: ""
+                        script_sha256: .None, tuning: pe_codec.SortedMap.new<str>(), tables: pe_codec.SortedMap.new<str>()
+                        description: .None, before_digest: "", after_digest: ""
+                    })
+                } else if av is .Object { .. } {
+                    let pid = arg_opt_str(av, "patchId").unwrap_or("")
+                    room.hotpatches.applied_ids.push(pid.clone())
+                    room.hotpatches.applied.push(AppliedHotPatch {
+                        patch_id: move pid
+                        version: arg_opt_u64(av, "version").unwrap_or(1u64).to_u32()
+                        apply_tick: arg_opt_u64(av, "applyTick").unwrap_or(0u64).to_u32()
+                        digest: arg_opt_str(av, "digest").unwrap_or("")
+                        script_sha256: arg_opt_str(av, "scriptSha256")
+                        tuning: parse_canonical_map_field(av, "tuning")
+                        tables: parse_canonical_map_field(av, "tables")
+                        description: arg_opt_str(av, "description")
+                        before_digest: arg_opt_str(av, "beforeDigest").unwrap_or("")
+                        after_digest: arg_opt_str(av, "afterDigest").unwrap_or("")
+                    })
+                }
+            }
+        }
+        if arg_opt_val(hpv, "telemetry") is .Some(tv) {
+            room.hotpatches.scheduled_count = arg_opt_u64(tv, "scheduled").unwrap_or(0u64)
+            room.hotpatches.applied_count = arg_opt_u64(tv, "applied").unwrap_or(room.hotpatches.applied.len())
+            room.hotpatches.rejected_invalid = arg_opt_u64(tv, "rejectedInvalid").unwrap_or(0u64)
+            room.hotpatches.rolled_back = arg_opt_u64(tv, "rollbacks").unwrap_or(0u64)
+            room.hotpatches.peer_acks = arg_opt_u64(tv, "peerAcks").unwrap_or(0u64)
+        }
+    }
+
+    if arg_opt_val(val, "trace") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let tv = items[i]
+            let cur = arg_opt_u64(tv, "cursor").unwrap_or(i + 1u64)
+            if cur > room.trace.cursor { room.trace.cursor = cur }
+            room.trace.entries.push(TraceEntry {
+                cursor: cur
+                tick: arg_opt_u64(tv, "tick").unwrap_or(0u64).to_u32()
+                kind: arg_opt_str(tv, "kind").unwrap_or("")
+                client: arg_opt_str(tv, "client").unwrap_or("")
+                detail: arg_opt_str(tv, "detail").unwrap_or("")
+            })
+        }
+    }
+
+    if arg_opt_str(val, "journal") is .Some(journal) {
+        room.restore_progress(journal) catch { e => fail net_err_to_plugin(e) }
+    }
+    let clock = PacerClock.idle()
+    if arg_opt_val(val, "clock") is .Some(cv) {
+        clock.id = arg_opt_str(cv, "id").unwrap_or("")
+        clock.listener = arg_opt_str(cv, "listener").unwrap_or("")
+        clock.start_tick = arg_opt_u64(cv, "startTick").unwrap_or(0u64).to_u32()
+        clock.target_tick = arg_opt_u64(cv, "targetTick").unwrap_or(0u64).to_u32()
+        clock.tick = arg_opt_u64(cv, "tick").unwrap_or(0u64).to_u32()
+        clock.expires_at_sec = arg_opt_u64(cv, "expiresAt").unwrap_or(0u64)
+        let st_s = arg_opt_str(cv, "state").unwrap_or("idle")
+        clock.state = if st_s == "queued" { .Queued }
+            else if st_s == "running" { .Running }
+            else if st_s == "paused" { .Paused }
+            else if st_s == "finished" { .Finished }
+            else if st_s == "expired" { .Expired }
+            else if st_s == "failed" { .Failed }
+            else { .Idle }
+    }
+
+    let listener: Option<ActiveListenerDoc> = match arg_opt_val(val, "listener") {
+        .Some(lv) => {
+            if lv is .Object { .. } {
+                .Some(ActiveListenerDoc {
+                    id: arg_opt_str(lv, "id").unwrap_or("")
+                    transport: arg_opt_str(lv, "transport").unwrap_or("ws")
+                    url: arg_opt_str(lv, "url").unwrap_or("")
+                    ws_url: arg_opt_str(lv, "wsUrl").unwrap_or("")
+                    expires_at: arg_opt_u64(lv, "expiresAt").unwrap_or(0u64)
+                    join_code: arg_opt_str(lv, "joinCode")
+                    standby_token: arg_opt_str(lv, "standbyToken")
+                    datagram_json: match json_raw_field(lv, "datagram") {
+                        .Some(s) => if s == "null" { Option<str>.None } else { Option<str>.Some(move s) }
+                        .None => Option<str>.None
+                    }
+                })
+            } else { .None }
+        }
+        .None => .None
+    }
+
+    RoomDocument {
+        id: move id
+        version
+        room: move room
+        listener: move listener
+        clock: move clock
+        clock_seq: arg_opt_u64(val, "clockSeq").unwrap_or(0u64).to_u32()
+    }
+}
+
+priv fn load_room_doc(mut ctx: pe_plugin.AuthorCtx, net_id: str) -> RoomDocument fails { pe_plugin.PluginError } {
+    if !valid_id(net_id) {
+        fail pe_plugin.refused("invalid_network", "invalid network room ID `${net_id}`", "{}")
+    }
+    let path = room_record_path(net_id)
+    let .Some(raw) = ctx.record(path)? else {
+        fail pe_plugin.refused("not_found", "unknown network room `${net_id}`", "{\"network\":${json_str_lit(net_id)}}")
+    }
+    room_doc_from_json(raw)?
+}
+
+priv fn check_doc_version(doc: RoomDocument, args: std.json.Value) fails { pe_plugin.PluginError } {
+    if arg_opt_u64(args, "version") is .Some(v) && v != doc.version {
+        fail pe_plugin.refused("version_conflict", "network room version mismatch (expected ${doc.version}, got ${v})", "{\"version\":${doc.version}}")
+    }
+}
+
+priv fn total_replica_steps(r: Room) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..r.peers.len() { n += r.peers[i].replica_steps }
+    n
+}
+
+priv fn clients_summary_json(r: Room) -> str {
+    let out = Vec.new<u8>()
+    out.push(91u8)
+    for i in 0u64..r.peers.len() {
+        if i > 0u64 { out.push(44u8) }
+        let p = r.peers[i]
+        let row = "{\"client\":${json_str_lit(p.id)},\"seat\":${p.seat},\"generation\":${p.generation},\"ack\":${p.ack},\"confirmedTick\":${p.confirmed_tick},\"connected\":${p.disconnected_until is .None},\"corrections\":${p.errors.corrections},\"repairs\":${p.errors.repairs}}"
+        let rb: [u8] = row; push_bytes(mut out, rb)
+    }
+    out.push(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}

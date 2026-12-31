@@ -1,0 +1,507 @@
+/// Generated meshes and the recipes that they are made from.
+namespace pe_pcg
+
+// ============================================================================
+// Mesh Slices, Product & GeometryRecipe (`lib.rs`, `recipes.rs`)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct MeshSlice {
+    pub level: u64
+    pub vertex_offset: u64
+    pub triangle_offset: u64
+    pub limit: Option<u64>
+}
+
+pub fn MeshSlice.from_json(v: std.json.Value) -> MeshSlice fails { PcgError } {
+    jcheck_fields(v, ["level", "vertexOffset", "triangleOffset", "limit"], "Slice")?
+    MeshSlice {
+        level: jget_u64(v, "level") ?? 0u64
+        vertex_offset: jget_u64(v, "vertexOffset") ?? 0u64
+        triangle_offset: jget_u64(v, "triangleOffset") ?? 0u64
+        limit: jget_u64(v, "limit")
+    }
+}
+
+pub fn mesh_buffers_slice(mesh: Mesh, slice: MeshSlice) -> std.json.Value fails { PcgError } {
+    let n = mesh.positions.len()
+    let t = mesh.indices.len() / 3u64
+    let v = slice.vertex_offset
+    let i = slice.triangle_offset
+    let limit = slice.limit ?? 1024u64
+    if v > n || i > t || limit < 1u64 || limit > 4096u64 {
+        fail pcg_err("Invalid mesh window. Use vertexOffset, triangleOffset and limit 1–4096")
+    }
+    let x = min_u64(v + limit, n)
+    let y = min_u64(i + limit, t)
+    let ps = Vec.with_capacity<std.json.Value>(x - v)
+    let ns = Vec.with_capacity<std.json.Value>(x - v)
+    let uvs = Vec.with_capacity<std.json.Value>(x - v)
+    for k in v..x {
+        ps.push(jvec3(mesh.positions[k]))
+        if k < mesh.normals.len() { ns.push(jvec3(mesh.normals[k])) }
+        if k < mesh.uv.len() { uvs.push(jvec2(mesh.uv[k])) }
+    }
+    let idxs = Vec.with_capacity<std.json.Value>((y - i) * 3u64)
+    for k in (i * 3u64)..(y * 3u64) { idxs.push(ju32(mesh.indices[k])) }
+    let o = JObj.new()
+    o.put("positions", jlist(move ps))
+    o.put("normals", jlist(move ns))
+    o.put("uv", jlist(move uvs))
+    o.put("indices", jlist(move idxs))
+    o.put("vertexOffset", ju64(v))
+    o.put("triangleOffset", ju64(i))
+    if x < n { o.put("nextVertex", ju64(x)) } else { o.put("nextVertex", jnull()) }
+    if y < t { o.put("nextTriangle", ju64(y)) } else { o.put("nextTriangle", jnull()) }
+    o.build()
+}
+
+pub struct MeshProduct {
+    pub levels: Vec<Mesh>
+    pub meta: std.json.Value
+}
+
+pub fn MeshProduct.from_sweep(input: Sweep, t: Terrain) -> MeshProduct fails { PcgError } {
+    let swept = input.build(t)?
+    let o = JObj.new()
+    o.put("length", jf64(swept.length))
+    o.put("start", jf64(swept.start))
+    o.put("end", jf64(swept.end))
+    let m0 = Vec.with_capacity<std.json.Value>(swept.mouth0.len())
+    for i in 0u64..swept.mouth0.len() { m0.push(jvec3(swept.mouth0[i])) }
+    let m1 = Vec.with_capacity<std.json.Value>(swept.mouth1.len())
+    for i in 0u64..swept.mouth1.len() { m1.push(jvec3(swept.mouth1[i])) }
+    let ms = Vec.with_capacity<std.json.Value>(2u64)
+    ms.push(jlist(move m0))
+    ms.push(jlist(move m1))
+    o.put("mouths", jlist(move ms))
+    MeshProduct { levels: move swept.levels, meta: o.build() }
+}
+
+pub fn MeshProduct.single(move mesh: Mesh) -> MeshProduct {
+    let lv = Vec.with_capacity<Mesh>(1u64)
+    lv.push(move mesh)
+    MeshProduct { levels: move lv, meta: jobj_empty() }
+}
+
+pub fn MeshProduct.summary(prod: MeshProduct, slice_opt: Option<MeshSlice>, include_buffers: bool) -> std.json.Value fails { PcgError } {
+    let levels = Vec.with_capacity<std.json.Value>(prod.levels.len())
+    if include_buffers && slice_opt is .None {
+        let total_v: u64 = 0u64
+        for i in 0u64..prod.levels.len() { total_v += prod.levels[i].positions.len() }
+        if total_v > 8000u64 {
+            fail pcg_err("Use slice for a mesh larger than 8000 vertices")
+        }
+    }
+    if slice_opt is .Some(sl) && sl.level >= prod.levels.len() {
+        fail pcg_err("Mesh LOD out of range")
+    }
+    for i in 0u64..prod.levels.len() {
+        let m = prod.levels[i]
+        let info = m.info()?
+        let iv = info.to_json()
+        let o = JObj.new()
+        match iv {
+            .Object { keys, values } => {
+                let n = min_u64(keys.len(), values.len())
+                for k in 0u64..n { o.put(keys[k], jclone(values[k])) }
+            }
+            _ => {}
+        }
+        o.put("digest", jstr(m.digest()))
+        if slice_opt is .Some(sl) {
+            if sl.level == i {
+                o.put("slice", mesh_buffers_slice(m, sl)?)
+            }
+        } else if include_buffers {
+            o.put("mesh", m.to_json())
+        }
+        levels.push(o.build())
+    }
+    let out = JObj.new()
+    match prod.meta {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for k in 0u64..n { out.put(keys[k], jclone(values[k])) }
+        }
+        _ => {}
+    }
+    out.put("levels", jlist(move levels))
+    out.build()
+}
+
+pub fn mesh_report(prod: MeshProduct, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let slice_opt: Option<MeshSlice> = match jget(args, "slice") {
+        .Some(sv) => if sv is .Null { .None } else { .Some(MeshSlice.from_json(sv)?) }
+        .None => .None
+    }
+    let buffers = jget_flag(args, "buffers")
+    prod.summary(slice_opt, buffers)?
+}
+
+pub struct GeometryRecipe {
+    pub sweep: Option<Sweep>
+    pub repeat: Option<Repeat>
+    pub junction: Option<Junction>
+    pub mesh: Option<Mesh>
+    pub polygon: Option<Polygon>
+    pub transform: Transform
+    pub lod: u64
+    pub collision: bool
+    pub collision_lod: Option<u64>
+    pub appearance: Visual
+    pub tags: Vec<str>
+}
+
+pub fn GeometryRecipe.from_json(v: std.json.Value) -> GeometryRecipe fails { PcgError } {
+    jcheck_fields(v, [
+        "sweep", "repeat", "junction", "mesh", "polygon",
+        "transform", "lod", "collision", "collisionLod", "appearance", "tags",
+    ], "Recipe")?
+    let sweep: Option<Sweep> = match jget(v, "sweep") {
+        .Some(sv) => if sv is .Null { .None } else { .Some(Sweep.from_json(sv)?) }
+        .None => .None
+    }
+    let repeat: Option<Repeat> = match jget(v, "repeat") {
+        .Some(rv) => if rv is .Null { .None } else { .Some(Repeat.from_json(rv)?) }
+        .None => .None
+    }
+    let junction: Option<Junction> = match jget(v, "junction") {
+        .Some(jv) => if jv is .Null { .None } else { .Some(Junction.from_json(jv)?) }
+        .None => .None
+    }
+    let mesh: Option<Mesh> = match jget(v, "mesh") {
+        .Some(mv) => if mv is .Null { .None } else { .Some(Mesh.from_json(mv)?) }
+        .None => .None
+    }
+    let polygon: Option<Polygon> = match jget(v, "polygon") {
+        .Some(pv) => if pv is .Null { .None } else { .Some(Polygon.from_json(pv)?) }
+        .None => .None
+    }
+    let transform = match jget(v, "transform") {
+        .Some(tv) => if tv is .Null { Transform.default() } else { Transform.from_json(tv)? }
+        .None => Transform.default()
+    }
+    let lod = jget_u64(v, "lod") ?? 0u64
+    let collision = jget_flag(v, "collision")
+    let collision_lod = jget_u64(v, "collisionLod")
+    let appearance = match jget(v, "appearance") {
+        .Some(av) => if av is .Null { Visual.default() } else { Visual.from_json(av)? }
+        .None => Visual.default()
+    }
+    let tags = match jget(v, "tags") {
+        .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>()
+        .None => Vec.new<str>()
+    }
+    GeometryRecipe {
+        sweep: move sweep, repeat: move repeat, junction: move junction, mesh: move mesh, polygon: move polygon,
+        transform, lod, collision, collision_lod, appearance: move appearance, tags: move tags,
+    }
+}
+
+pub fn GeometryRecipe.build(r: GeometryRecipe, t: Terrain) -> MeshProduct fails { PcgError } {
+    let chosen: u32 = 0u32
+    if r.sweep is .Some(_) { chosen += 1u32 }
+    if r.repeat is .Some(_) { chosen += 1u32 }
+    if r.junction is .Some(_) { chosen += 1u32 }
+    if r.mesh is .Some(_) { chosen += 1u32 }
+    if r.polygon is .Some(_) { chosen += 1u32 }
+    if chosen != 1u32 {
+        fail pcg_err("Choose exactly one of sweep, repeat, junction, polygon or mesh")
+    }
+    let prod = if r.sweep is .Some(s) {
+        MeshProduct.from_sweep(s, t)?
+    } else if r.repeat is .Some(rep) {
+        MeshProduct.single(rep.build(t)?)
+    } else if r.junction is .Some(j) {
+        MeshProduct.single(j.build()?)
+    } else if r.mesh is .Some(m) {
+        MeshProduct.single(m.clone_mesh().build()?)
+    } else if r.polygon is .Some(poly) {
+        let pr = poly.build(t)?
+        let .Some(pm) = pr.mesh else { fail pcg_err("Use triangulate in a polygon mesh recipe") }
+        MeshProduct.single(move pm)
+    } else {
+        fail pcg_err("Choose exactly one of sweep, repeat, junction, polygon or mesh")
+    }
+    let clod_ok = match r.collision_lod {
+        .Some(ci) => r.collision && ci < prod.levels.len()
+        .None => true
+    }
+    if r.lod >= prod.levels.len() || !clod_ok {
+        fail pcg_err("Select valid zero-based LOD indices. collisionLod requires collision")
+    }
+    if r.transform != Transform.default() {
+        let conforms = match r.sweep { .Some(s) => s.curve.conform, .None => false }
+            || match r.repeat { .Some(rep) => rep.curve.conform, .None => false }
+            || match r.polygon { .Some(.Triangulate { conform, .. }) => conform, _ => false }
+        if conforms {
+            fail pcg_err("Place a conforming curve with its world control points")
+        }
+        let next_levels = Vec.with_capacity<Mesh>(prod.levels.len())
+        for i in 0u64..prod.levels.len() {
+            let mc = prod.levels[i].clone_mesh()
+            next_levels.push(mc.transformed(r.transform)?)
+        }
+        prod.levels = move next_levels
+        if r.sweep is .Some(s) {
+            let n = s.profile.len() + (if s.closed_profile { 1u64 } else { 0u64 })
+            let pts = prod.levels[0u64].positions.view_of()
+            let m0 = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n { m0.push(jvec3(pts[i])) }
+            let m1 = Vec.with_capacity<std.json.Value>(n)
+            for i in (n * s.segments)..(n * (s.segments + 1u64)) { m1.push(jvec3(pts[i])) }
+            let ms = Vec.with_capacity<std.json.Value>(2u64)
+            ms.push(jlist(move m0))
+            ms.push(jlist(move m1))
+            let mo = JObj.new()
+            match prod.meta {
+                .Object { keys, values } => {
+                    let klen = min_u64(keys.len(), values.len())
+                    for ki in 0u64..klen {
+                        if keys[ki] != "mouths" { mo.put(keys[ki], jclone(values[ki])) }
+                    }
+                }
+                _ => {}
+            }
+            mo.put("mouths", jlist(move ms))
+            prod.meta = mo.build()
+        }
+    }
+    prod
+}
+
+pub fn GeometryRecipe.to_entity(r: GeometryRecipe, name: str, prod: MeshProduct, p: PcgProject) -> (Entity, [f32; 4]) fails { PcgError } {
+    let mesh = prod.levels[r.lod].clone_mesh()
+    let bounds = Bounds.measure(mesh.positions.view_of())?
+    for i in 0u64..prod.levels.len() {
+        let next = Bounds.measure(prod.levels[i].positions.view_of())?
+        for a in 0u64..3u64 {
+            bounds.min[a] = pe_math.f32_min(bounds.min[a], next.min[a])
+            bounds.max[a] = pe_math.f32_max(bounds.max[a], next.max[a])
+        }
+    }
+    let anchor = bounds.center()
+    let tr = Transform.at(anchor[0u64], anchor[1u64] - p.terrain.height(anchor[0u64], anchor[2u64]), anchor[2u64])
+    for i in 0u64..mesh.positions.len() {
+        mesh.positions[i] = [
+            mesh.positions[i][0u64] - anchor[0u64],
+            mesh.positions[i][1u64] - anchor[1u64],
+            mesh.positions[i][2u64] - anchor[2u64],
+        ]
+    }
+    let st = r.appearance
+    if st.kind != "group" || !st.parts.is_empty() || st.asset is .Some(_)
+        || st.size != [1.0f32, 1.0f32, 1.0f32] || st.scale != [1.0f32, 1.0f32, 1.0f32]
+        || st.rotation != UNIT_QUAT_F32 || st.translation != [0.0f32, 0.0f32, 0.0f32]
+        || !st.positions.is_empty() || !st.normals.is_empty() || !st.uv.is_empty() || !st.indices.is_empty()
+    {
+        fail pcg_err("appearance accepts Visual surface properties only. Use transform for geometry placement")
+    }
+    let vis = st.clone_visual()
+    vis.kind = "mesh"
+    vis.positions = move mesh.positions
+    vis.normals = move mesh.normals
+    vis.indices = move mesh.indices
+    vis.uv = move mesh.uv
+    vis.validate()?
+    let body: Option<Body> = if r.collision {
+        let clod = r.collision_lod ?? r.lod
+        let src = prod.levels[clod]
+        let uvs = Vec.new<[f32; 2]>()
+        if src.uv.len() == src.positions.len() {
+            let ok_uv = true
+            for i in 0u64..src.uv.len() {
+                if std.f32.abs(src.uv[i][0u64]) > 10_000.0f32 || std.f32.abs(src.uv[i][1u64]) > 10_000.0f32 {
+                    ok_uv = false; break
+                }
+            }
+            if ok_uv {
+                for i in 0u64..src.uv.len() { uvs.push(src.uv[i]) }
+            }
+        }
+        let b = Body.default()
+        b.kind = .Static
+        b.shape = src.collider(anchor)?
+        b.uvs = move uvs
+        .Some(move b)
+    } else {
+        .None
+    }
+    let comps = Components.default()
+    comps.transform = tr
+    comps.visual = .Some(move vis)
+    comps.body = move body
+    let tags = Vec.with_capacity<str>(r.tags.len())
+    for i in 0u64..r.tags.len() { tags.push(r.tags[i].clone()) }
+    let e = Entity {
+        id: name.clone(), name: name.clone(), parent: .None, tags: move tags, components: move comps,
+    }
+    let footprint = bounds.xz()
+    if r.sweep is .Some(s) && s.curve.conform {
+        let fp = s.curve.footprint()?
+        footprint = [
+            pe_math.f32_min(footprint[0u64], fp[0u64]),
+            pe_math.f32_min(footprint[1u64], fp[1u64]),
+            pe_math.f32_max(footprint[2u64], fp[2u64]),
+            pe_math.f32_max(footprint[3u64], fp[3u64]),
+        ]
+    } else if r.repeat is .Some(rep) && rep.curve.conform {
+        let fp = rep.curve.footprint()?
+        footprint = [
+            pe_math.f32_min(footprint[0u64], fp[0u64]),
+            pe_math.f32_min(footprint[1u64], fp[1u64]),
+            pe_math.f32_max(footprint[2u64], fp[2u64]),
+            pe_math.f32_max(footprint[3u64], fp[3u64]),
+        ]
+    }
+    (move e, footprint)
+}
+
+pub fn recipes_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.generate requires id") }
+    let name = check_pcg_id(raw_id)?
+    let k = recipe_key(name)
+    let old_opt: Option<std.json.Value> = match p.recipes.get_view(k) {
+        .Some(v) => .Some(jclone(v))
+        .None => .None
+    }
+    if old_opt is .Some(old) {
+        if jget_str(old, "kind") != .Some("geometry") || jget_u64(old, "version") != .Some(1u64) {
+            fail pcg_err("Recipe ID already in use")
+        }
+    }
+    let spec: std.json.Value = match jget(args, "recipe") {
+        .Some(rv) => if rv is .Null {
+            match old_opt { .Some(old) => jget(old, "spec") ?? fail pcg_err("Supply recipe to create a generated mesh"), .None => fail pcg_err("Supply recipe to create a generated mesh") }
+        } else { move rv }
+        .None => match old_opt {
+            .Some(old) => jget(old, "spec") ?? fail pcg_err("Supply recipe to create a generated mesh")
+            .None => fail pcg_err("Supply recipe to create a generated mesh")
+        }
+    }
+    let recipe = GeometryRecipe.from_json(spec)?
+    let prod = recipe.build(p.terrain)?
+    let (generated, bounds) = recipe.to_entity(name, prod, p)?
+    let original = entity_baseline(generated)
+    let overrides = Vec.new<str>()
+    let suppressed = false
+    let changed = false
+
+    if p.by_id_idx(name) is .Some(eidx) {
+        let .Some(before) = old_opt else { fail pcg_err("An unrelated entity already owns this ID") }
+        let cur = p.entities[eidx].clone_entity()
+        let old_orig = jget(before, "original") ?? jobj_empty()
+        let next_json = three_way_merge(old_orig, entity_baseline(cur), cur.to_json(), generated.to_json(), "", mut overrides)
+        let merged = Entity.from_json(next_json)?
+        changed = !(cur == merged)
+        p.entities[eidx] = move merged
+    } else if (old_opt is .None) || jget_flag(args, "restoreRemoved") {
+        if p.entities.len() >= p.budgets.entities {
+            fail pcg_err("Entity capacity exceeded (limit ${p.budgets.entities}; raise game.budgets.world.entities)")
+        }
+        if generated.components.body is .Some(_) {
+            let bc: u64 = 0u64
+            for i in 0u64..p.entities.len() { if p.entities[i].components.body is .Some(_) { bc += 1u64 } }
+            if bc >= p.budgets.bodies {
+                fail pcg_err("Body capacity exceeded (limit ${p.budgets.bodies}; raise game.budgets.world.bodies)")
+            }
+        }
+        p.entities.push(move generated)
+        changed = true
+    } else {
+        suppressed = true
+    }
+
+    let full_info = prod.summary(.None, false)?
+    let mouths_opt = jget(full_info, "mouths")
+    let io = JObj.new()
+    match full_info {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n { if keys[i] != "mouths" { io.put(keys[i], jclone(values[i])) } }
+        }
+        _ => {}
+    }
+    io.put("lod", ju64(recipe.lod))
+    if recipe.collision { io.put("collisionLod", ju64(recipe.collision_lod ?? recipe.lod)) }
+    else { io.put("collisionLod", jnull()) }
+    let info = io.build()
+
+    let rec = JObj.new()
+    rec.put("kind", jstr("geometry"))
+    rec.put("version", ju64(1u64))
+    rec.put("spec", jclone(spec))
+    rec.put("bounds", jvec4(bounds))
+    rec.put("original", move original)
+    rec.put("info", jclone(info))
+    let _ = p.recipes.insert(move k, rec.build())
+
+    let rep = JObj.new()
+    rep.put("id", jstr(name))
+    rep.put("changed", jbool(changed))
+    rep.put("overrides", jstr_list(overrides.view_of()))
+    rep.put("suppressed", jbool(suppressed))
+    rep.put("bounds", jvec4(bounds))
+    rep.put("info", move info)
+    if mouths_opt is .Some(mv) { rep.put("mouths", move mv) }
+    rep.build()
+}
+
+pub fn recipes_inspect(p: PcgProject, revision: str, args: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.inspect requires id") }
+    let name = check_pcg_id(raw_id)?
+    let .Some(rec) = p.recipes.get_view(recipe_key(name)) else { fail pcg_err("Unknown geometry recipe") }
+    if jget_str(rec, "kind") != .Some("geometry") { fail pcg_err("Unknown geometry recipe") }
+    let changes = Vec.new<str>()
+    let suppressed = true
+    if p.by_id_view(name) is .Some(e) {
+        suppressed = false
+        let orig = jget(rec, "original") ?? jobj_empty()
+        let _ = three_way_merge(orig, entity_baseline(e), e.to_json(), jclone(orig), "", mut changes)
+    }
+    let bounds_val = jget(rec, "bounds") ?? jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let b4 = j_as_vec4_f32(bounds_val) ?? [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let st = layers_stack(p)?
+    let reads = st.reads(b4)
+    let o = JObj.new()
+    o.put("id", jstr(name))
+    o.put("revision", jstr(revision))
+    o.put("bounds", move bounds_val)
+    o.put("info", jget(rec, "info") ?? jobj_empty())
+    o.put("suppressed", jbool(suppressed))
+    o.put("overrides", jstr_list(changes.view_of()))
+    o.put("version", jget(rec, "version") ?? ju64(1u64))
+    o.put("terrainLayers", jstr_list(reads.view_of()))
+    if jget_flag(args, "source") { o.put("recipe", jget(rec, "spec") ?? jnull()) }
+    o.build()
+}
+
+pub fn recipes_remove(mut p: PcgProject, name: str) -> std.json.Value fails { PcgError } {
+    let k = recipe_key(name)
+    let orig_opt: Option<std.json.Value> = match p.recipes.get_view(k) {
+        .Some(rec) => {
+            if jget_str(rec, "kind") != .Some("geometry") { fail pcg_err("Unknown geometry recipe") }
+            jget(rec, "original")
+        }
+        .None => fail pcg_err("Unknown geometry recipe")
+    }
+    let orig = orig_opt ?? jobj_empty()
+    let orphans = Vec.new<str>()
+    if p.by_id_idx(name) is .Some(idx) {
+        if jeq(entity_baseline(p.entities[idx]), orig) {
+            let kept = Vec.with_capacity<Entity>(p.entities.len() - 1u64)
+            for i in 0u64..p.entities.len() {
+                if i != idx { kept.push(p.entities[i].clone_entity()) }
+            }
+            p.entities = move kept
+        } else {
+            orphans.push(name.clone())
+        }
+    }
+    let _ = p.recipes.remove(k)
+    let o = JObj.new()
+    o.put("removed", jstr(name))
+    o.put("orphans", jstr_list(orphans.view_of()))
+    o.build()
+}

@@ -1,0 +1,555 @@
+/// The passes that choose the bricks and set what a cell holds.
+namespace pe_fluid_studio
+
+/// Inserts a free brick slot into the binary min-heap in `O(log B)` time.
+@deterministic
+fn push_min_free(mut free: Vec<u32>, slot: u32) {
+    let idx = free.len()
+    free.push(slot)
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if free[parent] <= free[idx] { break }
+        let tmp = free[parent]
+        free[parent] = free[idx]
+        free[idx] = tmp
+        idx = parent
+    }
+}
+
+/// Pops the minimum free brick slot from the binary min-heap in `O(log B)` time
+/// (exact same slot selection order as the legacy `O(B)` linear scan).
+@deterministic
+fn pop_min_free(mut free: Vec<u32>) -> Option<u32> {
+    let n = free.len()
+    if n == 0u64 { return .None }
+    let min_v = free[0u64]
+    let last_v = free[n - 1u64]
+    let _ = try free.pop()
+    let rem = free.len()
+    if rem > 0u64 {
+        free[0u64] = last_v
+        let idx: u64 = 0u64
+        loop {
+            let left = idx * 2u64 + 1u64
+            if left >= rem { break }
+            let right = left + 1u64
+            let best = if right < rem && free[right] < free[left] { right } else { left }
+            if free[idx] <= free[best] { break }
+            let tmp = free[idx]
+            free[idx] = free[best]
+            free[best] = tmp
+            idx = best
+        }
+    }
+    .Some(min_v)
+}
+
+priv fn filter_floor(move list: Vec<[i32; 3]>, floor: bool) -> Vec<[i32; 3]> {
+    if !floor { return list }
+    let out = Vec.with_capacity<[i32; 3]>(list.len())
+    for i in 0u64..list.len() {
+        if list[i][1u64] >= 0i32 { out.push(list[i]) }
+    }
+    out
+}
+
+priv fn ivec3_lists_eq(a: [[i32; 3]], b: [[i32; 3]]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i][0u64] != b[i][0u64] || a[i][1u64] != b[i][1u64] || a[i][2u64] != b[i][2u64] {
+            return false
+        }
+    }
+    true
+}
+
+/// Wakes active bricks + 2-brick halo, frees empty bricks, rebuilds multigrid (`solver.rs::Solver::lay_out`).
+@deterministic
+fn Solver.lay_out(mut s: Solver, things: [SimThing], dt: f32) -> Result<(), Stop> {
+    let h = s.doc.cell
+    let edge = h * 8.0f32
+    let want = Vec.new<[i32; 3]>()
+    for i in 0u64..s.guests.len() { want.push(s.guests[i]) }
+    let nm = if s.active.len() < s.measures.len() { s.active.len() } else { s.measures.len() }
+    for i in 0u64..nm {
+        let m = s.measures[i].most
+        if m[0u64] > SOLVER_NOTHING[0u64] || m[1u64] > SOLVER_NOTHING[1u64]
+            || m[2u64] > SOLVER_NOTHING[2u64] || m[3u64] > SOLVER_NOTHING[3u64]
+        {
+            want.push(s.active[i].place)
+        }
+    }
+    let sources_n = s.doc.sources.len()
+    let orig = pe_math.Vec3.from_array(s.origin)
+    for n in 0u64..sources_n {
+        let t = things[n]
+        if t.speed[3u64] <= 0.0f32 { continue }
+        let found_m: Option<u64> = .None
+        for mi in 0u64..s.models.len() {
+            if s.models[mi].thing == n { found_m = .Some(mi); break }
+        }
+        if found_m is .Some(mi) {
+            if s.models[mi].bricks.len() > s.limit {
+                return .Err(.Full { bricks: s.models[mi].bricks.len(), room: s.limit })
+            }
+            for bi in 0u64..s.models[mi].bricks.len() { want.push(s.models[mi].bricks[bi]) }
+        } else {
+            let sp_v = pe_math.Vec3.new(t.speed[0u64], t.speed[1u64], t.speed[2u64])
+            let reach = t.speed[3u64] + sp_v.length() * dt
+            let at = pe_math.Vec3.new(t.at[0u64], t.at[1u64], t.at[2u64]).sub(orig)
+            let lo_x = std.f32.floor((at.x - reach) / edge).to_i32()
+            let lo_y = std.f32.floor((at.y - reach) / edge).to_i32()
+            let lo_z = std.f32.floor((at.z - reach) / edge).to_i32()
+            let hi_x = std.f32.floor((at.x + reach) / edge).to_i32()
+            let hi_y = std.f32.floor((at.y + reach) / edge).to_i32()
+            let hi_z = std.f32.floor((at.z + reach) / edge).to_i32()
+            let many_x = (hi_x - lo_x).to_i64() + 1i64
+            let many_y = (hi_y - lo_y).to_i64() + 1i64
+            let many_z = (hi_z - lo_z).to_i64() + 1i64
+            let total_box = many_x * many_y * many_z
+            if total_box > s.limit.to_i64() * 8i64 {
+                return .Err(.Full { bricks: total_box.to_u64(), room: s.limit })
+            }
+            let z = lo_z
+            while z <= hi_z {
+                let y = lo_y
+                while y <= hi_y {
+                    let x = lo_x
+                    while x <= hi_x {
+                        let nx = pe_math.f32_clamp(at.x / edge, x.to_f32(), (x + 1i32).to_f32()) * edge
+                        let ny = pe_math.f32_clamp(at.y / edge, y.to_f32(), (y + 1i32).to_f32()) * edge
+                        let nz = pe_math.f32_clamp(at.z / edge, z.to_f32(), (z + 1i32).to_f32()) * edge
+                        let dx = nx - at.x; let dy = ny - at.y; let dz = nz - at.z
+                        if dx * dx + dy * dy + dz * dz <= reach * reach {
+                            want.push([x, y, z])
+                        }
+                        x += 1i32
+                    }
+                    y += 1i32
+                }
+                z += 1i32
+            }
+        }
+    }
+
+    let floor = s.doc.ground is .Some(_)
+    let live_raw = sort_and_dedup_ivec3(move want)
+    let live = filter_floor(move live_raw, floor)
+    if ivec3_lists_eq(live.view_of(), s.live.view_of()) && !s.active.is_empty() {
+        return .Ok(())
+    }
+
+    let solved_raw = grow_bricks(live.view_of())
+    let solved = filter_floor(move solved_raw, floor)
+    let all_raw = grow_bricks(solved.view_of())
+    let all = filter_floor(move all_raw, floor)
+    if all.len() + 2u64 > s.limit {
+        return .Err(.Full { bricks: all.len(), room: s.limit - 2u64 })
+    }
+
+    let all_entries = Vec.with_capacity<BrickSlot>(all.len())
+    for i in 0u64..all.len() { all_entries.push(BrickSlot { place: all[i], slot: 0u32 }) }
+    let all_tbl = BrickTable.new(all_entries.view_of())
+
+    let old_tbl = BrickTable.new(s.active.view_of())
+    let h3 = h.to_f64() * h.to_f64() * h.to_f64()
+    for i in 0u64..s.active.len() {
+        let bs = s.active[i]
+        if all_tbl.get(bs.place) is .None {
+            if i < s.measures.len() {
+                s.tally.dropped += s.measures[i].sums[0u64].to_f64() * h3
+            }
+            s.tally.freed += 1u64
+            push_min_free(mut s.free_slots, bs.slot)
+        }
+    }
+    if all.len() + 2u64 > s.room {
+        s.grow_pool(all.len() + 2u64)
+    }
+
+    let new_active = Vec.with_capacity<BrickSlot>(all.len())
+    let fresh = Vec.new<u32>()
+    for i in 0u64..all.len() {
+        let p = all[i]
+        match old_tbl.get(p) {
+            .Some(slot) => new_active.push(BrickSlot { place: p, slot })
+            .None => {
+                let .Some(slot) = pop_min_free(mut s.free_slots) else {
+                    return .Err(.Failed { reason: "the brick pool is empty" })
+                }
+                new_active.push(BrickSlot { place: p, slot })
+                fresh.push(slot)
+            }
+        }
+    }
+    s.tally.woken += fresh.len()
+    s.active = move new_active
+    s.measures.clear()
+
+    let active_tbl = BrickTable.new(s.active.view_of())
+    let inner = Vec.with_capacity<BrickSlot>(solved.len())
+    for i in 0u64..solved.len() {
+        let p = solved[i]
+        if active_tbl.get(p) is .Some(slot) {
+            inner.push(BrickSlot { place: p, slot })
+        }
+    }
+    s.solved = inner.len().to_u32()
+    s.solved_list = move inner
+
+    let max_sl: u64 = 2u64
+    for i in 0u64..s.active.len() {
+        let s1 = s.active[i].slot.to_u64() + 1u64
+        if s1 > max_sl { max_sl = s1 }
+    }
+    s.max_slot = max_sl
+
+    for i in 0u64..s.room {
+        s.active_mask[i] = false
+        s.solved_mask[i] = false
+        s.slot_to_active_idx[i] = -1i32
+    }
+    for i in 0u64..s.active.len() {
+        let sl = s.active[i].slot.to_u64()
+        let p = s.active[i].place
+        s.active_mask[sl] = true
+        s.slot_to_active_idx[sl] = i.to_i32()
+        s.places_buf[sl] = [p[0u64], p[1u64], p[2u64], 0i32]
+    }
+    for i in 0u64..s.solved_list.len() {
+        let sl = s.solved_list[i].slot.to_u64()
+        s.solved_mask[sl] = true
+        s.places_buf[sl][3u64] = 1i32
+    }
+
+    let lk = multigrid_links(s.active.view_of(), active_tbl, floor, max_sl)
+    for i in 0u64..lk.len() { s.links[i] = lk[i] }
+    s.grid.rebuild(s.solved_list.view_of(), floor, s.room)
+
+    // `fresh.wgsl` & `unmarked.wgsl`: initialize newly allocated bricks to still air
+    let w4: [f32; 4] = [s.doc.wind[0u64], s.doc.wind[1u64], s.doc.wind[2u64], 0.0f32]
+    for fi in 0u64..fresh.len() {
+        let sl = fresh[fi]
+        let base = sl.to_u64() * 512u64
+        for c in 0u64..512u64 {
+            s.gas0[base + c] = [0.0f32; 4]
+            s.flow0[base + c] = w4
+        }
+        s.pressure.zero_brick(sl)
+        if s.marked {
+            for c in 0u64..512u64 {
+                s.marks0[base + c] = [0.0f32; 4]
+                s.marks1[base + c] = [0.0f32; 4]
+            }
+        }
+    }
+    s.live = move live
+    .Ok(())
+}
+
+/// Ages detail surface marks (`solver.rs::Solver::age`).
+@deterministic
+fn Solver.age(mut s: Solver, dt: f32) {
+    s.stay = [1.0f32, 1.0f32]
+    if !s.marked { return }
+    if s.doc.repeat is .Some(r) {
+        if s.laps is .None && s.time >= -s.doc.warm * 0.5f32 {
+            let hi = pe_math.f32_max(r.seconds / SOLVER_STAY, 1.0f32)
+            let count = pe_math.f32_clamp(std.f32.round(r.seconds * s.pull / SOLVER_LIFE), 1.0f32, hi)
+            s.laps = .Some(count / r.seconds)
+        }
+    }
+    let rate = match s.laps { .Some(l) => l, .None => pe_math.f32_min(s.pull / SOLVER_LIFE, 1.0f32 / SOLVER_STAY) }
+    let turn = s.turn + dt * rate
+    if s.turn < 0.5f32 && turn >= 0.5f32 { s.stay[1u64] = 0.0f32 }
+    if turn >= 1.0f32 { s.stay[0u64] = 0.0f32 }
+    s.turn = turn - std.f32.floor(turn)
+}
+
+// ============================================================================
+// All 18 Simulation Kernels (`SimPool`-Parallel Per-Brick Execution)
+// ============================================================================
+
+/// `kinds.wgsl::kinds_of`
+@deterministic
+priv fn pass_kinds(
+    sp: StepParams,
+    places: [[i32; 4]],
+    active_mask: [bool],
+    max_slot: u64,
+    things: [SimThing],
+    fields: [MeshField],
+    mut kinds: Vec<u32>,
+) {
+    let do_brick = |b: u64, mut chunk: [u32]| {
+        if b < 2u64 || !active_mask[b] { return }
+        let pl = places[b]
+        let base_kind = if pl[3u64] == 1i32 { CELL_GAS } else { CELL_AIR }
+        let ox = sp.origin[0u64]; let oy = sp.origin[1u64]; let oz = sp.origin[2u64]
+        let h = sp.h
+        let bx8 = pl[0u64] * 8i32; let by8 = pl[1u64] * 8i32; let bz8 = pl[2u64] * 8i32
+        for cz in 0i32..8i32 {
+            let az = oz + ((bz8 + cz).to_f32() + 0.5f32) * h
+            for cy in 0i32..8i32 {
+                let ay = oy + ((by8 + cy).to_f32() + 0.5f32) * h
+                let gnd_solid = ay < sp.ground
+                for cx in 0i32..8i32 {
+                    let kind = if gnd_solid { CELL_SOLID } else { base_kind }
+                    if sp.colliders_n > 0u64 {
+                        let at = pe_math.Vec3.new(ox + ((bx8 + cx).to_f32() + 0.5f32) * h, ay, az)
+                        for k in 0u64..sp.colliders_n {
+                            if sim_thing_away(things[sp.sources_n + k], at, sp.origin, h, fields) < 0.0f32 {
+                                kind = CELL_SOLID + 1u32 + k.to_u32()
+                            }
+                        }
+                    }
+                    chunk[grid_inside(cx, cy, cz)] = kind
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<u32>(mut kinds.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [u32]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] { do_brick(b, mut kinds.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+}
+
+/// `matter.wgsl::matter`
+@deterministic
+priv fn pass_matter(
+    sp: StepParams,
+    places: [[i32; 4]],
+    active_mask: [bool],
+    max_slot: u64,
+    kinds: [u32],
+    things: [SimThing],
+    noise: [[f32; 4]],
+    forces: [SimForce],
+    fields: [MeshField],
+    mut gas: Vec<[f32; 4]>,
+    mut flow: Vec<[f32; 4]>,
+    mut swell: Vec<f32>,
+) {
+    let dt = sp.dt
+    let h = sp.h
+    let exp_mix = 1.0f32 - std.f32.exp(-20.0f32 * dt)
+    let exp_fade = std.f32.exp(-sp.fade * dt)
+    let exp_cool = std.f32.exp(-sp.cool * dt)
+    let exp_flame = std.f32.exp(-dt / sp.burn_flame)
+
+    let do_brick = |b: u64, mut g_ch: [[f32; 4]], mut f_ch: [[f32; 4]], mut sw_ch: [f32]| {
+        if b < 2u64 || !active_mask[b] { return }
+        let base = b * 512u64
+        let pl = places[b]
+        let bx8 = pl[0u64] * 8i32; let by8 = pl[1u64] * 8i32; let bz8 = pl[2u64] * 8i32
+        for cz in 0i32..8i32 {
+            let az = sp.origin[2u64] + ((bz8 + cz).to_f32() + 0.5f32) * h
+            for cy in 0i32..8i32 {
+                let ay = sp.origin[1u64] + ((by8 + cy).to_f32() + 0.5f32) * h
+                for cx in 0i32..8i32 {
+                    let local = grid_inside(cx, cy, cz)
+                    if kinds[base + local] >= CELL_SOLID {
+                        g_ch[local] = [0.0f32; 4]
+                        sw_ch[local] = 0.0f32
+                        continue
+                    }
+                    let ax = sp.origin[0u64] + ((bx8 + cx).to_f32() + 0.5f32) * h
+                    let at = pe_math.Vec3.new(ax, ay, az)
+                    let g0 = g_ch[local][0u64] * sp.keep[0u64]
+                    let g1 = g_ch[local][1u64] * sp.keep[1u64]
+                    let g2 = g_ch[local][2u64]
+                    let g3 = g_ch[local][3u64]
+                    let vx = f_ch[local][0u64]
+                    let vy = f_ch[local][1u64]
+                    let vz = f_ch[local][2u64]
+                    let grow: f32 = 0.0f32
+
+                    for k in 0u64..sp.sources_n {
+                        let t = things[k]
+                        if t.speed[3u64] <= 0.0f32 { continue }
+                        let dx_t = ax - t.at[0u64]; let dy_t = ay - t.at[1u64]; let dz_t = az - t.at[2u64]
+                        if dx_t * dx_t + dy_t * dy_t + dz_t * dz_t > t.speed[3u64] * t.speed[3u64] { continue }
+                        let d = sim_thing_away(t, at, sp.origin, h, fields)
+                        if t.more[1u64] > 0.0f32 {
+                            let n4 = noise_between(
+                                noise,
+                                ax * t.more[2u64], ay * t.more[2u64], az * t.more[2u64],
+                                [t.shift_a[0u64], t.shift_a[1u64], t.shift_a[2u64]],
+                                [t.shift_b[0u64], t.shift_b[1u64], t.shift_b[2u64]],
+                                t.more[3u64],
+                            )
+                            d += t.more[1u64] * n4[3u64]
+                        }
+                        let m = pe_math.f32_clamp(0.5f32 - d / (1.5f32 * h), 0.0f32, 1.0f32)
+                        if m <= 0.0f32 { continue }
+                        let gx = t.gives[0u64] * m
+                        let gy = t.gives[1u64] * m
+                        let gz = t.gives[2u64] * m
+                        if t.gives[3u64] > 0.0f32 {
+                            g0 += gx * dt; g1 += gy * dt; g2 += gz * dt
+                        } else {
+                            if gx > g0 { g0 = gx }
+                            g1 = if gy < 0.0f32 { pe_math.f32_min(g1, gy) } else { pe_math.f32_max(g1, gy) }
+                            if gz > g2 { g2 = gz }
+                        }
+                        let ox = dx_t; let oy = dy_t; let oz = dz_t
+                        let mvx: f32 = 0.0f32; let mvy: f32 = 0.0f32; let mvz: f32 = 0.0f32
+                        if t.at[3u64] == 5.0f32 {
+                            let qx = bx8 + cx; let qy = by8 + cy; let qz = bz8 + cz
+                            let fc = model_field_sample(fields, t, [qx, qy, qz])
+                            mvx = fc[0u64]; mvy = fc[1u64]; mvz = fc[2u64]
+                            ox = (pe_math.f32_clamp(model_field_sample(fields, t, [qx + 1i32, qy, qz])[3u64], -9.0f32, 9.0f32)
+                                - pe_math.f32_clamp(model_field_sample(fields, t, [qx - 1i32, qy, qz])[3u64], -9.0f32, 9.0f32)) * h
+                            oy = (pe_math.f32_clamp(model_field_sample(fields, t, [qx, qy + 1i32, qz])[3u64], -9.0f32, 9.0f32)
+                                - pe_math.f32_clamp(model_field_sample(fields, t, [qx, qy - 1i32, qz])[3u64], -9.0f32, 9.0f32)) * h
+                            oz = (pe_math.f32_clamp(model_field_sample(fields, t, [qx, qy, qz + 1i32])[3u64], -9.0f32, 9.0f32)
+                                - pe_math.f32_clamp(model_field_sample(fields, t, [qx, qy, qz - 1i32])[3u64], -9.0f32, 9.0f32)) * h
+                        }
+                        if t.shift_a[3u64] > 0.0f32 {
+                            let olen = pe_math.f32_max(std.f32.sqrt(ox * ox + oy * oy + oz * oz), h)
+                            let wx = t.push[0u64] + mvx + t.push[3u64] * ox / olen
+                            let wy = t.push[1u64] + mvy + t.push[3u64] * oy / olen
+                            let wz = t.push[2u64] + mvz + t.push[3u64] * oz / olen
+                            let alpha = m * exp_mix
+                            vx += (wx - vx) * alpha
+                            vy += (wy - vy) * alpha
+                            vz += (wz - vz) * alpha
+                        }
+                        grow += m * t.more[0u64]
+                    }
+
+                    // Combustion
+                    if g2 > 1.0e-5f32 && g1 > sp.burn_ignition {
+                        let air_f = 1.0f32 + (pe_math.f32_clamp(1.0f32 - g2, 0.03f32, 1.0f32) - 1.0f32) * sp.burn_smother
+                        let burnt = g2 * (1.0f32 - std.f32.exp(-sp.burn_rate * air_f * dt))
+                        g0 += burnt * sp.burn_soot
+                        g1 += burnt * sp.burn_heat
+                        g2 -= burnt
+                        g3 += burnt
+                        grow += sp.burn_expand * burnt / dt
+                    }
+                    // Stefan-Boltzmann radiative cooling
+                    if g1 > 1.0f32 {
+                        let u = g1 / 2000.0f32
+                        g1 = 2000.0f32 * std.f32.pow(1.0f32 / (u * u * u) + 3.0f32 * sp.burn_glow / 2000.0f32 * dt, -1.0f32 / 3.0f32)
+                    }
+                    g0 = pe_math.f32_max(g0 - sp.clear * dt, 0.0f32) * exp_fade
+                    g1 = g1 * exp_cool
+                    g3 = g3 * exp_flame
+
+                    // Shock waves (`kind == 4`)
+                    for k in 0u64..sp.forces_n {
+                        let q = forces[k]
+                        if q.at[3u64] != 4.0f32 { continue }
+                        let sx = ax - q.at[0u64]; let sy = ay - q.at[1u64]; let sz = az - q.at[2u64]
+                        let r = pe_math.f32_max(std.f32.sqrt(sx * sx + sy * sy + sz * sz), h)
+                        let x = (r - q.more[1u64]) / q.more[2u64]
+                        let fast = q.axis[3u64] * q.more[2u64] / q.more[3u64] * std.f32.exp(-x * x)
+                            * pe_math.f32_min(1.0f32, q.more[2u64] / pe_math.f32_max(q.more[1u64], q.more[2u64]))
+                            * pe_math.f32_clamp(4.0f32 - 4.0f32 * r / q.more[0u64], 0.0f32, 1.0f32)
+                        grow += fast * (2.0f32 / r - 2.0f32 * x / q.more[2u64])
+                    }
+
+                    let thin = std.f32.exp(-grow * dt)
+                    g_ch[local] = [pe_math.f32_max(g0, 0.0f32) * thin, g1, pe_math.f32_max(g2, 0.0f32) * thin, pe_math.f32_max(g3, 0.0f32) * thin]
+                    f_ch[local] = [vx, vy, vz, 0.0f32]
+                    sw_ch[local] = grow
+                }
+            }
+        }
+    }
+    // Since `matter` writes gas, flow, and swell per-cell with zero cross-brick reads,
+    // use SimPool across bricks when active bricks >= 4 by writing into a temporary per-brick output or sequentially.
+    // Wait: we can parallelize cleanly by splitting `matter` or running per-brick work when active >= 6!
+    // Even simpler: compute into `gas_out` / `flow_out`? `gas0` and `flow0` are mutated in place;
+    // since `SimPool` works on one slice at a time, pack `[g0..3, v0..2, grow]` or run per-brick!
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let total_b = max_slot
+        let packs = Vec.with_capacity<Option<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<f32>)>>(total_b)
+        for _ in 0u64..total_b { packs.push(.None) }
+        let gas_v = gas.view_of()
+        let flow_v = flow.view_of()
+        std.sync.SimPool.par_chunks_mut<Option<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<f32>)>>(mut packs.slice_mut(0u64, total_b), 1u64, |b: u64, mut slot: [Option<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<f32>)>]| {
+            if b < 2u64 || !active_mask[b] { return }
+            let base = b * 512u64
+            let gv = Vec.with_capacity<[f32; 4]>(512u64)
+            let fv = Vec.with_capacity<[f32; 4]>(512u64)
+            let sv = Vec.filled<f32>(512u64, 0.0f32)
+            for i in 0u64..512u64 {
+                gv.push(gas_v[base + i])
+                fv.push(flow_v[base + i])
+            }
+            do_brick(b, mut gv.slice_mut(0u64, 512u64), mut fv.slice_mut(0u64, 512u64), mut sv.slice_mut(0u64, 512u64))
+            slot[0u64] = .Some((move gv, move fv, move sv))
+        })
+        for b in 2u64..total_b {
+            if packs[b] is .Some((gv, fv, sv)) {
+                let base = b * 512u64
+                for i in 0u64..512u64 {
+                    gas[base + i] = gv[i]
+                    flow[base + i] = fv[i]
+                    swell[base + i] = sv[i]
+                }
+            }
+        }
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] {
+                let base = b * 512u64
+                do_brick(b, mut gas.slice_mut(base, base + 512u64), mut flow.slice_mut(base, base + 512u64), mut swell.slice_mut(base, base + 512u64))
+            }
+        }
+    }
+}
+
+/// `whirl.wgsl::whirl_of` — vorticity curl at cell centers into `whirl`.
+@deterministic
+priv fn pass_whirl(
+    h: f32,
+    links: [u32],
+    active_mask: [bool],
+    max_slot: u64,
+    flow: [[f32; 4]],
+    mut whirl: Vec<[f32; 4]>,
+) {
+    let inv2h = 0.5f32 / h
+    let at_mid = |b: u32, cx: i32, cy: i32, cz: i32, a: u64| -> f32 {
+        let nx = if a == 0u64 { cx + 1i32 } else { cx }
+        let ny = if a == 1u64 { cy + 1i32 } else { cy }
+        let nz = if a == 2u64 { cz + 1i32 } else { cz }
+        0.5f32 * (flow[grid_cell(links, b, cx, cy, cz)][a] + flow[grid_cell(links, b, nx, ny, nz)][a])
+    }
+    let do_brick = |b_u64: u64, mut chunk: [[f32; 4]]| {
+        if b_u64 < 2u64 || !active_mask[b_u64] { return }
+        let b = b_u64.to_u32()
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                for cx in 0i32..8i32 {
+                    let wx = (at_mid(b, cx, cy + 1i32, cz, 2u64) - at_mid(b, cx, cy - 1i32, cz, 2u64)
+                        - at_mid(b, cx, cy, cz + 1i32, 1u64) + at_mid(b, cx, cy, cz - 1i32, 1u64)) * inv2h
+                    let wy = (at_mid(b, cx, cy, cz + 1i32, 0u64) - at_mid(b, cx, cy, cz - 1i32, 0u64)
+                        - at_mid(b, cx + 1i32, cy, cz, 2u64) + at_mid(b, cx - 1i32, cy, cz, 2u64)) * inv2h
+                    let wz = (at_mid(b, cx + 1i32, cy, cz, 1u64) - at_mid(b, cx - 1i32, cy, cz, 1u64)
+                        - at_mid(b, cx, cy + 1i32, cz, 0u64) + at_mid(b, cx, cy - 1i32, cz, 0u64)) * inv2h
+                    chunk[grid_inside(cx, cy, cz)] = [wx, wy, wz, std.f32.sqrt(wx * wx + wy * wy + wz * wz)]
+                }
+            }
+        }
+    }
+    let total = max_slot * 512u64
+    if max_slot >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut whirl.slice_mut(0u64, total), 512u64, |b: u64, mut chunk: [[f32; 4]]| {
+            do_brick(b, mut chunk)
+        })
+    } else {
+        for b in 2u64..max_slot {
+            if active_mask[b] { do_brick(b, mut whirl.slice_mut(b * 512u64, (b + 1u64) * 512u64)) }
+        }
+    }
+}

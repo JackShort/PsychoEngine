@@ -1,0 +1,380 @@
+/// The columns of an entity table, and the table of one kind of entity.
+namespace world
+
+// ============================================================================
+// Component Metadata & Contiguous SoA `ColumnSlab`
+// ============================================================================
+
+/// Storage backing class for a `ColumnSlab`.
+/// All three kinds expose zero-copy contiguous little-endian binary views via `as_bytes()`.
+@derive(Copy, Eq, Show)
+pub enum ColumnKind {
+    /// Arbitrary fixed-stride `@pod` byte column (including 0-byte tag components).
+    RawBytes
+    /// 16-byte SIMD-friendly `EcsVec4` column (`stride_bytes == 16`).
+    Vec4F32
+    /// 4-byte-multiple aligned `EcsWord` column (`stride_bytes == 4 * k`).
+    WordsU32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ComponentDesc {
+    pub id: u32
+    pub stride_bytes: u32
+    pub align_bytes: u32
+    pub kind: ColumnKind
+    pub name_hash: u64
+}
+
+@deterministic
+@overflow(wrap)
+priv fn ecs_fnv1a_64(name: str) -> u64 {
+    let bs: [u8] = name
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..bs.len() {
+        h = (h ^ bs[i].to_u64()) * 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+/// Contiguous Structure-of-Arrays component column slab (zero JSON, fixed-stride binary).
+pub struct ColumnSlab {
+    pub component_id: u32
+    pub stride_bytes: u32
+    pub kind: ColumnKind
+    pub len: u64
+    pub bytes: Vec<u8>
+    pub vec4s: Vec<EcsVec4>
+    pub words: Vec<EcsWord>
+}
+
+pub fn ColumnSlab.empty(component_id: u32, stride_bytes: u32, kind: ColumnKind) -> ColumnSlab {
+    ColumnSlab {
+        component_id
+        stride_bytes
+        kind
+        len: 0u64
+        bytes: Vec.new<u8>()
+        vec4s: Vec.new<EcsVec4>()
+        words: Vec.new<EcsWord>()
+    }
+}
+
+pub fn ColumnSlab.with_capacity(
+    component_id: u32,
+    stride_bytes: u32,
+    kind: ColumnKind,
+    cap_rows: u64,
+) -> ColumnSlab {
+    match kind {
+        .RawBytes => ColumnSlab {
+            component_id, stride_bytes, kind, len: 0u64
+            bytes: Vec.with_capacity<u8>(cap_rows * stride_bytes.to_u64())
+            vec4s: Vec.new<EcsVec4>()
+            words: Vec.new<EcsWord>()
+        }
+        .Vec4F32 => ColumnSlab {
+            component_id, stride_bytes: 16u32, kind, len: 0u64
+            bytes: Vec.new<u8>()
+            vec4s: Vec.with_capacity<EcsVec4>(cap_rows)
+            words: Vec.new<EcsWord>()
+        }
+        .WordsU32 => {
+            let sw = stride_bytes.to_u64() / 4u64
+            ColumnSlab {
+                component_id, stride_bytes, kind, len: 0u64
+                bytes: Vec.new<u8>()
+                vec4s: Vec.new<EcsVec4>()
+                words: Vec.with_capacity<EcsWord>(cap_rows * sw)
+            }
+        }
+    }
+}
+
+pub fn ColumnSlab.clone_slab(s: ColumnSlab) -> ColumnSlab {
+    let bytes = Vec.with_capacity<u8>(s.bytes.len()); bytes.append_copy(s.bytes)
+    let vec4s = Vec.with_capacity<EcsVec4>(s.vec4s.len()); vec4s.append_copy(s.vec4s)
+    let words = Vec.with_capacity<EcsWord>(s.words.len()); words.append_copy(s.words)
+    ColumnSlab {
+        component_id: s.component_id
+        stride_bytes: s.stride_bytes
+        kind: s.kind
+        len: s.len
+        bytes: move bytes
+        vec4s: move vec4s
+        words: move words
+    }
+}
+
+/// Zero-copy raw binary view over the entire contiguous column slab!
+pub fn ColumnSlab.as_bytes(s: ColumnSlab) -> [u8] {
+    match s.kind {
+        .RawBytes => s.bytes.view_of()
+        .Vec4F32 => std.pod.vec_as_bytes<EcsVec4>(s.vec4s)
+        .WordsU32 => std.pod.vec_as_bytes<EcsWord>(s.words)
+    }
+}
+
+@deterministic
+@inline
+priv fn read_u32_le_ecs(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@deterministic
+@inline
+priv fn write_u32_le_ecs(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xffu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+/// Appends one zero-initialized row to the column slab.
+@deterministic
+pub fn ColumnSlab.push_zero(mut s: ColumnSlab) {
+    match s.kind {
+        .RawBytes => {
+            let stride = s.stride_bytes.to_u64()
+            for _ in 0u64..stride { s.bytes.push(0u8) }
+        }
+        .Vec4F32 => {
+            s.vec4s.push(EcsVec4.zero())
+        }
+        .WordsU32 => {
+            let sw = s.stride_bytes.to_u64() / 4u64
+            for _ in 0u64..sw { s.words.push(EcsWord { bits: 0u32 }) }
+        }
+    }
+    s.len = s.len + 1u64
+}
+
+/// Appends one row initialized from raw little-endian bytes (`raw.len() == stride_bytes`).
+@deterministic
+pub fn ColumnSlab.push_bytes(mut s: ColumnSlab, raw: [u8]) {
+    let stride = s.stride_bytes.to_u64()
+    match s.kind {
+        .RawBytes => {
+            for i in 0u64..stride {
+                s.bytes.push(if i < raw.len() { raw[i] } else { 0u8 })
+            }
+        }
+        .Vec4F32 => {
+            if raw.len() >= 16u64 {
+                s.vec4s.push(EcsVec4 {
+                    x: std.f32.from_bits(read_u32_le_ecs(raw, 0u64))
+                    y: std.f32.from_bits(read_u32_le_ecs(raw, 4u64))
+                    z: std.f32.from_bits(read_u32_le_ecs(raw, 8u64))
+                    w: std.f32.from_bits(read_u32_le_ecs(raw, 12u64))
+                })
+            } else {
+                s.vec4s.push(EcsVec4.zero())
+            }
+        }
+        .WordsU32 => {
+            let sw = stride / 4u64
+            for wi in 0u64..sw {
+                let off = wi * 4u64
+                let bits = if off + 4u64 <= raw.len() { read_u32_le_ecs(raw, off) } else { 0u32 }
+                s.words.push(EcsWord { bits })
+            }
+        }
+    }
+    s.len = s.len + 1u64
+}
+
+/// Overwrites row `row` with raw little-endian bytes (`raw.len() == stride_bytes`).
+@deterministic
+pub fn ColumnSlab.write_row_bytes(mut s: ColumnSlab, row: u64, raw: [u8]) {
+    if row >= s.len { return }
+    let stride = s.stride_bytes.to_u64()
+    match s.kind {
+        .RawBytes => {
+            let base = row * stride
+            let lim = if raw.len() < stride { raw.len() } else { stride }
+            for i in 0u64..lim { s.bytes[base + i] = raw[i] }
+        }
+        .Vec4F32 => {
+            if raw.len() >= 16u64 {
+                s.vec4s[row] = EcsVec4 {
+                    x: std.f32.from_bits(read_u32_le_ecs(raw, 0u64))
+                    y: std.f32.from_bits(read_u32_le_ecs(raw, 4u64))
+                    z: std.f32.from_bits(read_u32_le_ecs(raw, 8u64))
+                    w: std.f32.from_bits(read_u32_le_ecs(raw, 12u64))
+                }
+            }
+        }
+        .WordsU32 => {
+            let sw = stride / 4u64
+            let base = row * sw
+            for wi in 0u64..sw {
+                let off = wi * 4u64
+                if off + 4u64 <= raw.len() {
+                    s.words[base + wi] = EcsWord { bits: read_u32_le_ecs(raw, off) }
+                }
+            }
+        }
+    }
+}
+
+/// Copies row `src_row` from `src` and appends it to `dst` (for archetype migration).
+@deterministic
+pub fn ColumnSlab.push_row_from(mut dst: ColumnSlab, src: ColumnSlab, src_row: u64) {
+    let stride = dst.stride_bytes.to_u64()
+    match dst.kind {
+        .RawBytes => {
+            let base = src_row * stride
+            for i in 0u64..stride { dst.bytes.push(src.bytes[base + i]) }
+        }
+        .Vec4F32 => {
+            dst.vec4s.push(src.vec4s[src_row])
+        }
+        .WordsU32 => {
+            let sw = stride / 4u64
+            let base = src_row * sw
+            for wi in 0u64..sw { dst.words.push(src.words[base + wi]) }
+        }
+    }
+    dst.len = dst.len + 1u64
+}
+
+/// O(1) swap-remove of `row` (moves the last row into `row` and shrinks by 1).
+@deterministic
+pub fn ColumnSlab.swap_remove_row(mut s: ColumnSlab, row: u64) {
+    if s.len == 0u64 || row >= s.len { return }
+    let last = s.len - 1u64
+    let stride = s.stride_bytes.to_u64()
+    match s.kind {
+        .RawBytes => {
+            if row != last && stride > 0u64 {
+                let d_off = row * stride
+                let s_off = last * stride
+                for i in 0u64..stride { s.bytes[d_off + i] = s.bytes[s_off + i] }
+            }
+            for _ in 0u64..stride { let _ = s.bytes.pop() catch { _ => 0u8 } }
+        }
+        .Vec4F32 => {
+            if row != last { s.vec4s[row] = s.vec4s[last] }
+            let _ = s.vec4s.pop() catch { _ => EcsVec4.zero() }
+        }
+        .WordsU32 => {
+            let sw = stride / 4u64
+            if row != last && sw > 0u64 {
+                let d_off = row * sw
+                let s_off = last * sw
+                for wi in 0u64..sw { s.words[d_off + wi] = s.words[s_off + wi] }
+            }
+            for _ in 0u64..sw { let _ = s.words.pop() catch { _ => EcsWord { bits: 0u32 } } }
+        }
+    }
+    s.len = last
+}
+
+/// Reads row `row` as a freshly owned byte vector (`stride_bytes` bytes).
+pub fn ColumnSlab.read_row_bytes(s: ColumnSlab, row: u64) -> Vec<u8> {
+    let stride = s.stride_bytes.to_u64()
+    let out = Vec.filled<u8>(stride, 0u8)
+    if row >= s.len || stride == 0u64 { return out }
+    let raw = s.as_bytes()
+    let base = row * stride
+    for i in 0u64..stride { out[i] = raw[base + i] }
+    out
+}
+
+/// Loads a `@pod` value `T` directly from row `row` without JSON marshaling.
+pub fn ColumnSlab.get_pod<T: std.Pod + std.Copy>(s: ColumnSlab, row: u64) -> Option<T> {
+    let stride = s.stride_bytes.to_u64()
+    if row >= s.len || stride == 0u64 { return .None }
+    let raw = s.as_bytes()
+    let base = row * stride
+    match std.pod.from_bytes<T>(raw[base..base + stride]) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// Writes a `@pod` value `T` directly into row `row` without JSON marshaling.
+pub fn ColumnSlab.set_pod<T: std.Pod + std.Copy>(mut s: ColumnSlab, row: u64, val: T) {
+    let bs = std.pod.to_bytes<T>(val)
+    s.write_row_bytes(row, bs.view_of())
+}
+
+// ============================================================================
+// `ArchetypeTable` (Dense Entity Vector + Aligned Contiguous SoA Columns)
+// ============================================================================
+
+pub struct ArchetypeTable {
+    pub id: u32
+    pub mask: ComponentMask
+    pub entities: Vec<EcsEntity>
+    pub columns: Vec<ColumnSlab>
+    /// Direct O(1) map from `component_id (0..128)` -> column index (or `-1` if absent).
+    pub comp_to_col: Vec<i16>
+}
+
+pub fn ArchetypeTable.new(id: u32, mask: ComponentMask, registry: [ComponentDesc]) -> ArchetypeTable {
+    let comp_to_col = Vec.filled<i16>(ECS_MAX_COMPONENTS.to_u64(), -1i16)
+    let columns = Vec.new<ColumnSlab>()
+    for cid in 0u32..ECS_MAX_COMPONENTS {
+        if mask.has(cid) {
+            let desc = registry[cid.to_u64()]
+            comp_to_col[cid.to_u64()] = columns.len().to_i16()
+            columns.push(ColumnSlab.empty(cid, desc.stride_bytes, desc.kind))
+        }
+    }
+    ArchetypeTable {
+        id
+        mask
+        entities: Vec.new<EcsEntity>()
+        columns: move columns
+        comp_to_col: move comp_to_col
+    }
+}
+
+@deterministic
+@inline
+pub fn ArchetypeTable.len(t: ArchetypeTable) -> u64 {
+    t.entities.len()
+}
+
+@deterministic
+@inline
+pub fn ArchetypeTable.col_index(t: ArchetypeTable, comp_id: u32) -> Option<u64> {
+    if comp_id >= ECS_MAX_COMPONENTS { return .None }
+    let idx = t.comp_to_col[comp_id.to_u64()]
+    if idx < 0i16 { .None } else { .Some(idx.to_u64()) }
+}
+
+@deterministic
+pub fn ArchetypeTable.push_zero_entity(mut t: ArchetypeTable, ent: EcsEntity) -> u64 {
+    let row = t.entities.len()
+    t.entities.push(ent)
+    for ci in 0u64..t.columns.len() {
+        t.columns[ci].push_zero()
+    }
+    row
+}
+
+/// O(1) swap-remove of `row` from the archetype table.
+/// Returns `.Some(swapped_entity)` if the tail entity was moved into `row`.
+@deterministic
+pub fn ArchetypeTable.swap_remove(mut t: ArchetypeTable, row: u64) -> Option<EcsEntity> {
+    let n = t.entities.len()
+    if n == 0u64 || row >= n { return .None }
+    let last = n - 1u64
+    let moved: Option<EcsEntity> = if row != last {
+        let tail = t.entities[last]
+        t.entities[row] = tail
+        .Some(tail)
+    } else {
+        .None
+    }
+    let _ = t.entities.pop() catch { _ => EcsEntity.null() }
+    for ci in 0u64..t.columns.len() {
+        t.columns[ci].swap_remove_row(row)
+    }
+    moved
+}

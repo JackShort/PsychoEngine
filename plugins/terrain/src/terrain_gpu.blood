@@ -1,0 +1,212 @@
+/// The structures that the terrain shaders read, and their bytes.
+namespace pe_terrain
+
+pub const EROSION_WG_X: u32 = 8u32
+pub const EROSION_WG_Y: u32 = 8u32
+pub const EROSION_FLAG_HYDRAULIC: u32 = 1u32
+pub const EROSION_FLAG_THERMAL: u32 = 2u32
+pub const EROSION_SHADER_FILE: str = "plugins/terrain/src/erosion/shaders.wgsl"
+
+pub const EROSION_ENTRY_POINTS: [str; 6] = [
+    "rain_and_flux",
+    "water_and_velocity",
+    "erode_and_deposit",
+    "advect_and_evaporate",
+    "thermal_step",
+    "thermal_apply",
+]
+
+pub const TERRAIN_SNAP_MAGIC: u32 = 0x52544550u32 // b"PETR" LE
+pub const TERRAIN_SNAP_VERSION: u32 = 1u32
+
+// ============================================================================
+// Compile-Time Verified GPU Structs (Byte-for-Byte Lockstep with `shaders.wgsl`)
+// ============================================================================
+
+/// 1. 96-byte uniform struct matching `struct ErosionUniforms` in
+///    `plugins/terrain/src/erosion/shaders.wgsl` (lines 20-45) byte-for-byte.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct ErosionUniformsGpu {
+    pub cols: u32
+    pub rows: u32
+    pub iteration: u32
+    pub seed: u32
+    pub step_x: f32
+    pub step_z: f32
+    pub dt: f32
+    pub gravity: f32
+    pub pipe_height: f32
+    pub min_y: f32
+    pub max_y: f32
+    pub rain_rate: f32
+    pub evaporation: f32
+    pub sediment_capacity: f32
+    pub erosion_rate: f32
+    pub deposition_rate: f32
+    pub strata_strength: f32
+    pub talus_max_slope: f32
+    pub thermal_rate: f32
+    pub thermal_crumble: f32
+    pub crumble_threshold_slope: f32
+    pub flags: u32
+    pub _pad0: u32
+    pub _pad1: u32
+}
+
+/// 2. 16-byte storage element matching `@group(0) @binding(5) flux: array<vec4<f32>>`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct ErosionFluxGpu {
+    pub lr_ud: simd<f32, 4>
+}
+
+/// 3. 8-byte storage element matching `@group(0) @binding(6) vel: array<vec2<f32>>`.
+@repr(C, nopad)
+@align(8)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct ErosionVelGpu {
+    pub vx: f32
+    pub vz: f32
+}
+
+/// 4. 16-byte storage element matching `@group(0) @binding(9) accum: array<vec4<f32>>`
+///    (`x=wear, y=sediment, z=talus, w=flux`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct ErosionAccumGpu {
+    pub wear_sed_talus_flux: simd<f32, 4>
+}
+
+/// 5. 160-byte `std140` triplanar material parameter block matching the 10 packed
+///    `vec4f` rows of `terrain_triplanar` in `material.rs`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct TerrainTriplanarParamsGpu {
+    pub slots: simd<u32, 4>
+    pub color0: simd<f32, 4>
+    pub color1: simd<f32, 4>
+    pub color2: simd<f32, 4>
+    pub color3: simd<f32, 4>
+    pub scales: simd<f32, 4>
+    pub roughness: simd<f32, 4>
+    pub metallic: simd<f32, 4>
+    pub contrast: simd<f32, 4>
+    pub has_tex: simd<f32, 4>
+}
+
+/// 6. 96-byte `std140` per-partition draw uniform carrying floating-origin rebased
+///    chunk anchor (`anchor - frame.origin`) and lighting metadata.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct TerrainDrawUniformGpu {
+    pub chunk_origin: simd<f32, 4>
+    pub bounds_y: simd<f32, 4>
+    pub sun_dir_strength: simd<f32, 4>
+    pub camera_eye_time: simd<f32, 4>
+    pub origin_world: simd<f32, 4>
+    pub meta_flags: simd<u32, 4>
+}
+
+/// 7. 44-byte `std430` vertex matching `crates/art/src/visual.rs::ModelVertex` (`VIZ3`) byte-for-byte.
+@repr(C, nopad)
+@align(4)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct TerrainVertexGpu {
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub normal_packed: u32
+    pub color_packed: u32
+    pub joints01: u32
+    pub joints23: u32
+    pub uv_u: f32
+    pub uv_v: f32
+    pub weights_packed: u32
+    pub tangent_packed: u32
+}
+
+/// Build an exact `ErosionUniformsGpu` matching `plugins/terrain/src/erosion/{cpu.rs, shaders.wgsl}`.
+@deterministic
+pub fn build_erosion_uniforms_gpu(
+    field: TerrainField,
+    spec: TerrainSpec,
+    er: ErosionModifier,
+    iteration: u32,
+) -> ErosionUniformsGpu {
+    let step_x = pe_math.f32_max(field.step_x, 1.0e-3f32)
+    let step_z = pe_math.f32_max(field.step_z, 1.0e-3f32)
+    let dt = compute_stable_dt(step_x, step_z)
+    let hyd = er.hydraulic
+    let thm = er.thermal
+    let talus_max_slope = std.f32.tan(to_radians_f32(thm.talus_angle_deg))
+    let crumble_threshold_slope = std.f32.tan(to_radians_f32(thm.talus_angle_deg * 0.85f32))
+
+    let hydraulic_on = er.iterations > 0u32 && hyd.enabled
+    let thermal_on = er.iterations > 0u32 && thm.enabled && thm.rate > 0.0f32
+    let flags = (if hydraulic_on { EROSION_FLAG_HYDRAULIC } else { 0u32 })
+        | (if thermal_on { EROSION_FLAG_THERMAL } else { 0u32 })
+
+    ErosionUniformsGpu {
+        cols: field.cols.to_u32()
+        rows: field.rows.to_u32()
+        iteration
+        seed: spec.seed
+        step_x
+        step_z
+        dt
+        gravity: EROSION_GRAVITY
+        pipe_height: EROSION_PIPE_HEIGHT
+        min_y: field.bounds.min_y
+        max_y: field.bounds.max_y
+        rain_rate: hyd.rain_rate
+        evaporation: hyd.evaporation
+        sediment_capacity: hyd.sediment_capacity
+        erosion_rate: hyd.erosion_rate
+        deposition_rate: hyd.deposition_rate
+        strata_strength: hyd.strata_strength
+        talus_max_slope
+        thermal_rate: thm.rate
+        thermal_crumble: thm.crumble
+        crumble_threshold_slope
+        flags
+        _pad0: 0u32
+        _pad1: 0u32
+    }
+}
+
+/// Zero-unsafe `@pod` serialization of `ErosionUniformsGpu` to 96 little-endian bytes.
+pub fn erosion_uniforms_to_bytes(u: ErosionUniformsGpu) -> Vec<u8> {
+    let arr: [ErosionUniformsGpu; 1] = [u]
+    std.pod.slice_to_bytes<ErosionUniformsGpu>(arr)
+}
+
+/// Zero-unsafe `@pod` serialization of `TerrainTriplanarParamsGpu` to 160 little-endian bytes.
+pub fn triplanar_params_to_bytes(p: TerrainTriplanarParamsGpu) -> Vec<u8> {
+    let arr: [TerrainTriplanarParamsGpu; 1] = [p]
+    std.pod.slice_to_bytes<TerrainTriplanarParamsGpu>(arr)
+}
+
+/// Zero-unsafe `@pod` serialization of `TerrainDrawUniformGpu` to 96 little-endian bytes.
+pub fn draw_uniform_to_bytes(u: TerrainDrawUniformGpu) -> Vec<u8> {
+    let arr: [TerrainDrawUniformGpu; 1] = [u]
+    std.pod.slice_to_bytes<TerrainDrawUniformGpu>(arr)
+}
+
+/// Compute workgroup dispatch count `(ceil(cols / 8), ceil(rows / 8), 1)` matching `shaders.wgsl`.
+@inline
+pub fn erosion_dispatch_size(cols: u32, rows: u32) -> (u32, u32, u32) {
+    (art.div_ceil_u32(cols, EROSION_WG_X), art.div_ceil_u32(rows, EROSION_WG_Y), 1u32)
+}

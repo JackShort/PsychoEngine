@@ -1,0 +1,583 @@
+/// Buffer views and accessors of glTF, normals of vertices and morphs, and texture references.
+namespace pe_importers
+
+// ============================================================================
+// BufferViews & Accessor Decoder (All Component Types + Normalized + Sparse)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct GltfBufferView {
+    buffer: u64
+    byte_offset: u64
+    byte_length: u64
+    byte_stride: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct GltfSparseInfo {
+    count: u64
+    idx_view: u64
+    idx_offset: u64
+    idx_comp_type: u32
+    val_view: u64
+    val_offset: u64
+}
+
+@derive(Eq, Show)
+priv struct GltfAccessor {
+    buffer_view: Option<u64>
+    byte_offset: u64
+    component_type: u32
+    normalized: bool
+    count: u64
+    num_components: u64
+    sparse: Option<GltfSparseInfo>
+}
+
+priv fn comp_byte_size(comp_type: u32) -> u64 fails { ImportError } {
+    if comp_type == GLTF_COMP_I8 || comp_type == GLTF_COMP_U8 { return 1u64 }
+    if comp_type == GLTF_COMP_I16 || comp_type == GLTF_COMP_U16 { return 2u64 }
+    if comp_type == GLTF_COMP_U32 || comp_type == GLTF_COMP_F32 { return 4u64 }
+    fail .InvalidFormat { reason: "unsupported glTF componentType ${comp_type}" }
+}
+
+priv fn type_num_components(t: str) -> u64 fails { ImportError } {
+    if t == "SCALAR" { return 1u64 }
+    if t == "VEC2" { return 2u64 }
+    if t == "VEC3" { return 3u64 }
+    if t == "VEC4" { return 4u64 }
+    if t == "MAT2" { return 4u64 }
+    if t == "MAT3" { return 9u64 }
+    if t == "MAT4" { return 16u64 }
+    fail .InvalidFormat { reason: "unsupported glTF accessor type ${t}" }
+}
+
+priv fn read_component_f32(buf: [u8], at: u64, comp_type: u32, normalized: bool) -> f32 fails { ImportError } {
+    if comp_type == GLTF_COMP_F32 {
+        return read_f32_le(buf, at)?
+    }
+    if comp_type == GLTF_COMP_I8 {
+        if at >= buf.len() { fail .Truncated { reason: "accessor I8 EOF" } }
+        let v = buf[at].to_i8().to_f32()
+        return if normalized { pe_math.f32_max(v / 127.0f32, -1.0f32) } else { v }
+    }
+    if comp_type == GLTF_COMP_U8 {
+        if at >= buf.len() { fail .Truncated { reason: "accessor U8 EOF" } }
+        let v = buf[at].to_f32()
+        return if normalized { v / 255.0f32 } else { v }
+    }
+    if comp_type == GLTF_COMP_I16 {
+        let v = read_i16_le(buf, at)?.to_f32()
+        return if normalized { pe_math.f32_max(v / 32767.0f32, -1.0f32) } else { v }
+    }
+    if comp_type == GLTF_COMP_U16 {
+        let v = read_u16_le(buf, at)?.to_f32()
+        return if normalized { v / 65535.0f32 } else { v }
+    }
+    if comp_type == GLTF_COMP_U32 {
+        return read_u32_le(buf, at)?.to_f32()
+    }
+    fail .InvalidFormat { reason: "unsupported glTF componentType ${comp_type}" }
+}
+
+priv fn read_component_u32(buf: [u8], at: u64, comp_type: u32) -> u32 fails { ImportError } {
+    if comp_type == GLTF_COMP_U8 {
+        if at >= buf.len() { fail .Truncated { reason: "index U8 EOF" } }
+        return buf[at].to_u32()
+    }
+    if comp_type == GLTF_COMP_U16 {
+        return read_u16_le(buf, at)?.to_u32()
+    }
+    if comp_type == GLTF_COMP_U32 {
+        return read_u32_le(buf, at)?
+    }
+    fail .InvalidFormat { reason: "invalid integer componentType ${comp_type}" }
+}
+
+@inline @overflow(wrap)
+priv fn gltf_u16_le_unchecked(b: [u8], at: u64) -> u16 {
+    (b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32)).to_u16()
+}
+
+@inline @overflow(wrap)
+priv fn gltf_u32_le_unchecked(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+@inline @overflow(wrap)
+priv fn gltf_f32_le_unchecked(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(gltf_u32_le_unchecked(b, at))
+}
+
+@inline
+priv fn gltf_buf_slice(buf_idx: u64, glb_buf_idx: i64, glb_bin: [u8], buffers: [Vec<u8>]) -> [u8] {
+    if buf_idx.to_i64() == glb_buf_idx { glb_bin } else { buffers[buf_idx].view_of() }
+}
+
+/// Reads an accessor as flattened `f32` values (`count * num_components`), applying
+/// `byteStride`, `normalized` dequantization, and any `sparse` overrides cleanly.
+@overflow(wrap)
+priv fn read_accessor_f32_s(
+    acc: GltfAccessor,
+    views: [GltfBufferView],
+    glb_buf_idx: i64,
+    glb_bin: [u8],
+    buffers: [Vec<u8>],
+) -> Vec<f32> fails { ImportError } {
+    let ncomp = acc.num_components
+    let csize = comp_byte_size(acc.component_type)?
+    let elem_size = csize * ncomp
+    let total_floats = acc.count * ncomp
+    let out = Vec.filled<f32>(total_floats, 0.0f32)
+    let out_m = out.items.slice_mut(0u64, total_floats)
+
+    if acc.buffer_view is .Some(bvi) {
+        let bv = views[bvi]
+        let buf = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin, buffers)
+        let stride = match bv.byte_stride { .Some(s) => s, .None => elem_size }
+        if stride < elem_size || stride > 252u64 {
+            fail .ValidationFailed { reason: "invalid accessor stride or range ${stride}" }
+        }
+        if acc.byte_offset > bv.byte_length || elem_size > bv.byte_length - acc.byte_offset {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+        }
+        let max_extra = bv.byte_length - acc.byte_offset - elem_size
+        if (acc.count - 1u64) > max_extra / stride {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+        }
+        let end_off = acc.byte_offset + (acc.count - 1u64) * stride + elem_size
+        if bv.byte_offset + end_off > buf.len() {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+        }
+        let base0 = bv.byte_offset + acc.byte_offset
+        if acc.component_type == GLTF_COMP_F32 && stride == elem_size {
+            let at = base0
+            for k in 0u64..total_floats {
+                out_m[k] = gltf_f32_le_unchecked(buf, at)
+                at += 4u64
+            }
+        } else {
+            for i in 0u64..acc.count {
+                if (i & 255u64) == 0u64 { std.fuel.charge(1u64) }
+                let base = base0 + i * stride
+                for c in 0u64..ncomp {
+                    out_m[i * ncomp + c] = read_component_f32(buf, base + c * csize, acc.component_type, acc.normalized)?
+                }
+            }
+        }
+    }
+
+    if acc.sparse is .Some(sp) {
+        let iv = views[sp.idx_view]
+        let vv = views[sp.val_view]
+        let ibuf = gltf_buf_slice(iv.buffer, glb_buf_idx, glb_bin, buffers)
+        let vbuf = gltf_buf_slice(vv.buffer, glb_buf_idx, glb_bin, buffers)
+        let isize = comp_byte_size(sp.idx_comp_type)?
+        if iv.byte_stride is .Some(_) || vv.byte_stride is .Some(_) {
+            fail .ValidationFailed { reason: "sparse accessor views must not define byteStride" }
+        }
+        if sp.idx_offset + sp.count * isize > iv.byte_length
+            || sp.val_offset + sp.count * elem_size > vv.byte_length
+        {
+            fail .Truncated { reason: "sparse accessor exceeds bufferView bounds" }
+        }
+        let prev_idx: i64 = -1i64
+        for s in 0u64..sp.count {
+            let idx = read_component_u32(ibuf, iv.byte_offset + sp.idx_offset + s * isize, sp.idx_comp_type)?.to_u64()
+            if idx.to_i64() <= prev_idx || idx >= acc.count {
+                fail .ValidationFailed { reason: "unordered or out-of-range sparse accessor index ${idx}" }
+            }
+            prev_idx = idx.to_i64()
+            let vbase = vv.byte_offset + sp.val_offset + s * elem_size
+            for c in 0u64..ncomp {
+                out_m[idx * ncomp + c] = read_component_f32(vbuf, vbase + c * csize, acc.component_type, acc.normalized)?
+            }
+        }
+    }
+    out
+}
+
+/// Fast direct VEC3 reader (zero intermediate Vec<f32> for tightly packed f32 accessors).
+@overflow(wrap)
+priv fn read_accessor_vec3_s(
+    acc: GltfAccessor,
+    views: [GltfBufferView],
+    glb_buf_idx: i64,
+    glb_bin: [u8],
+    buffers: [Vec<u8>],
+    check_finite: bool,
+) -> Vec<[f32; 3]> fails { ImportError } {
+    let vcount = acc.count
+    if acc.component_type == GLTF_COMP_F32 && acc.sparse is .None {
+        if acc.buffer_view is .Some(bvi) {
+            let bv = views[bvi]
+            let buf = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin, buffers)
+            let stride = match bv.byte_stride { .Some(s) => s, .None => 12u64 }
+            if stride < 12u64 || stride > 252u64 {
+                fail .ValidationFailed { reason: "invalid accessor stride or range ${stride}" }
+            }
+            if acc.byte_offset > bv.byte_length || 12u64 > bv.byte_length - acc.byte_offset {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+            }
+            if (vcount - 1u64) > (bv.byte_length - acc.byte_offset - 12u64) / stride {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+            }
+            let end_off = acc.byte_offset + (vcount - 1u64) * stride + 12u64
+            if bv.byte_offset + end_off > buf.len() {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+            }
+            let out = Vec.filled<[f32; 3]>(vcount, [0.0f32; 3])
+            let out_m = out.items.slice_mut(0u64, vcount)
+            let at = bv.byte_offset + acc.byte_offset
+            if check_finite {
+                for i in 0u64..vcount {
+                    let x = gltf_f32_le_unchecked(buf, at)
+                    let y = gltf_f32_le_unchecked(buf, at + 4u64)
+                    let z = gltf_f32_le_unchecked(buf, at + 8u64)
+                    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+                        fail .ValidationFailed { reason: "non-finite vertex position" }
+                    }
+                    out_m[i] = [x, y, z]
+                    at += stride
+                }
+            } else {
+                for i in 0u64..vcount {
+                    out_m[i] = [
+                        gltf_f32_le_unchecked(buf, at),
+                        gltf_f32_le_unchecked(buf, at + 4u64),
+                        gltf_f32_le_unchecked(buf, at + 8u64),
+                    ]
+                    at += stride
+                }
+            }
+            return out
+        }
+    }
+    let raw = read_accessor_f32_s(acc, views, glb_buf_idx, glb_bin, buffers)?
+    let out = Vec.with_capacity<[f32; 3]>(vcount)
+    for vi in 0u64..vcount {
+        let px = raw[vi * 3u64]
+        let py = raw[vi * 3u64 + 1u64]
+        let pz = raw[vi * 3u64 + 2u64]
+        if check_finite && (!std.f32.is_finite(px) || !std.f32.is_finite(py) || !std.f32.is_finite(pz)) {
+            fail .ValidationFailed { reason: "non-finite vertex position" }
+        }
+        out.push([px, py, pz])
+    }
+    out
+}
+
+/// Fast direct VEC2 reader (zero intermediate Vec<f32> for tightly packed f32 accessors).
+@overflow(wrap)
+priv fn read_accessor_vec2_s(
+    acc: GltfAccessor,
+    views: [GltfBufferView],
+    glb_buf_idx: i64,
+    glb_bin: [u8],
+    buffers: [Vec<u8>],
+) -> Vec<[f32; 2]> fails { ImportError } {
+    let vcount = acc.count
+    if acc.component_type == GLTF_COMP_F32 && acc.sparse is .None {
+        if acc.buffer_view is .Some(bvi) {
+            let bv = views[bvi]
+            let buf = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin, buffers)
+            let stride = match bv.byte_stride { .Some(s) => s, .None => 8u64 }
+            if stride < 8u64 || stride > 252u64 {
+                fail .ValidationFailed { reason: "invalid accessor stride or range ${stride}" }
+            }
+            if acc.byte_offset > bv.byte_length || 8u64 > bv.byte_length - acc.byte_offset {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+            }
+            if (vcount - 1u64) > (bv.byte_length - acc.byte_offset - 8u64) / stride {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+            }
+            let end_off = acc.byte_offset + (vcount - 1u64) * stride + 8u64
+            if bv.byte_offset + end_off > buf.len() {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+            }
+            let out = Vec.filled<[f32; 2]>(vcount, [0.0f32; 2])
+            let out_m = out.items.slice_mut(0u64, vcount)
+            let at = bv.byte_offset + acc.byte_offset
+            for i in 0u64..vcount {
+                out_m[i] = [gltf_f32_le_unchecked(buf, at), gltf_f32_le_unchecked(buf, at + 4u64)]
+                at += stride
+            }
+            return out
+        }
+    }
+    let raw = read_accessor_f32_s(acc, views, glb_buf_idx, glb_bin, buffers)?
+    let out = Vec.with_capacity<[f32; 2]>(vcount)
+    for vi in 0u64..vcount {
+        out.push([raw[vi * 2u64], raw[vi * 2u64 + 1u64]])
+    }
+    out
+}
+
+/// Reads a scalar integer accessor (e.g., indices or joints) as `Vec<u32>`.
+@overflow(wrap)
+priv fn read_accessor_u32_s(
+    acc: GltfAccessor,
+    views: [GltfBufferView],
+    glb_buf_idx: i64,
+    glb_bin: [u8],
+    buffers: [Vec<u8>],
+) -> Vec<u32> fails { ImportError } {
+    let ncomp = acc.num_components
+    let csize = comp_byte_size(acc.component_type)?
+    let elem_size = csize * ncomp
+    let total = acc.count * ncomp
+    let out = Vec.filled<u32>(total, 0u32)
+    let out_m = out.items.slice_mut(0u64, total)
+
+    if acc.buffer_view is .Some(bvi) {
+        let bv = views[bvi]
+        let buf = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin, buffers)
+        let stride = match bv.byte_stride { .Some(s) => s, .None => elem_size }
+        if stride < elem_size || stride > 252u64 {
+            fail .ValidationFailed { reason: "invalid integer accessor stride" }
+        }
+        let end_off = acc.byte_offset + (acc.count - 1u64) * stride + elem_size
+        if end_off > bv.byte_length || bv.byte_offset + end_off > buf.len() {
+            fail .Truncated { reason: "integer accessor exceeds bufferView range" }
+        }
+        let base0 = bv.byte_offset + acc.byte_offset
+        if acc.component_type == GLTF_COMP_U32 && stride == elem_size {
+            let at = base0
+            for k in 0u64..total {
+                out_m[k] = gltf_u32_le_unchecked(buf, at)
+                at += 4u64
+            }
+        } else if acc.component_type == GLTF_COMP_U16 && stride == elem_size {
+            let at = base0
+            for k in 0u64..total {
+                out_m[k] = gltf_u16_le_unchecked(buf, at).to_u32()
+                at += 2u64
+            }
+        } else if acc.component_type == GLTF_COMP_U8 && stride == elem_size {
+            let at = base0
+            for k in 0u64..total {
+                out_m[k] = buf[at].to_u32()
+                at += 1u64
+            }
+        } else {
+            for i in 0u64..acc.count {
+                if (i & 255u64) == 0u64 { std.fuel.charge(1u64) }
+                let base = base0 + i * stride
+                for c in 0u64..ncomp {
+                    out_m[i * ncomp + c] = read_component_u32(buf, base + c * csize, acc.component_type)?
+                }
+            }
+        }
+    }
+    if acc.sparse is .Some(sp) {
+        let iv = views[sp.idx_view]
+        let vv = views[sp.val_view]
+        let ibuf = gltf_buf_slice(iv.buffer, glb_buf_idx, glb_bin, buffers)
+        let vbuf = gltf_buf_slice(vv.buffer, glb_buf_idx, glb_bin, buffers)
+        let isize = comp_byte_size(sp.idx_comp_type)?
+        let prev_idx: i64 = -1i64
+        for s in 0u64..sp.count {
+            let idx = read_component_u32(ibuf, iv.byte_offset + sp.idx_offset + s * isize, sp.idx_comp_type)?.to_u64()
+            if idx.to_i64() <= prev_idx || idx >= acc.count {
+                fail .ValidationFailed { reason: "unordered or out-of-range sparse index" }
+            }
+            prev_idx = idx.to_i64()
+            let vbase = vv.byte_offset + sp.val_offset + s * elem_size
+            for c in 0u64..ncomp {
+                out_m[idx * ncomp + c] = read_component_u32(vbuf, vbase + c * csize, acc.component_type)?
+            }
+        }
+    }
+    out
+}
+
+/// Direct COLOR_0 reader with gamma-2 RGB + alpha packing matching `gltf_scene.rs`.
+/// Uses a 256-entry LUT for normalized U8 accessors (zero temp `Vec<f32>`, zero per-vertex `sqrt`).
+@overflow(wrap)
+priv fn read_accessor_color0_s(
+    acc: GltfAccessor,
+    views: [GltfBufferView],
+    glb_buf_idx: i64,
+    glb_bin: [u8],
+    buffers: [Vec<u8>],
+) -> Vec<[u8; 4]> fails { ImportError } {
+    let vcount = acc.count
+    let ncomp = acc.num_components
+    if vcount == 0u64 { return Vec.new<[u8; 4]>() }
+    if acc.component_type == GLTF_COMP_U8 && acc.normalized && acc.sparse is .None && acc.buffer_view is .Some(bvi) {
+        let bv = views[bvi]
+        let buf = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin, buffers)
+        let elem_size = ncomp
+        let stride = match bv.byte_stride { .Some(s) => s, .None => elem_size }
+        if stride < elem_size || stride > 252u64 {
+            fail .ValidationFailed { reason: "invalid accessor stride or range ${stride}" }
+        }
+        if acc.byte_offset > bv.byte_length || elem_size > bv.byte_length - acc.byte_offset {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+        }
+        let max_extra = bv.byte_length - acc.byte_offset - elem_size
+        if (vcount - 1u64) > max_extra / stride {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+        }
+        let end_off = acc.byte_offset + (vcount - 1u64) * stride + elem_size
+        if bv.byte_offset + end_off > buf.len() {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+        }
+        let gamma_lut = [0u8; 256]
+        let alpha_lut = [0u8; 256]
+        for x in 0u64..256u64 {
+            let f = x.to_f32() / 255.0f32
+            gamma_lut[x] = std.f32.round(std.f32.sqrt(f) * 255.0f32).to_u8()
+            alpha_lut[x] = std.f32.round(f * 255.0f32).to_u8()
+        }
+        let out = Vec.with_capacity<[u8; 4]>(vcount)
+        let at = bv.byte_offset + acc.byte_offset
+        if ncomp == 4u64 {
+            for _ in 0u64..vcount {
+                out.push([
+                    gamma_lut[buf[at].to_u64()],
+                    gamma_lut[buf[at + 1u64].to_u64()],
+                    gamma_lut[buf[at + 2u64].to_u64()],
+                    alpha_lut[buf[at + 3u64].to_u64()],
+                ])
+                at += stride
+            }
+        } else {
+            for _ in 0u64..vcount {
+                out.push([
+                    gamma_lut[buf[at].to_u64()],
+                    gamma_lut[buf[at + 1u64].to_u64()],
+                    gamma_lut[buf[at + 2u64].to_u64()],
+                    255u8,
+                ])
+                at += stride
+            }
+        }
+        return move out
+    }
+    let craw = read_accessor_f32_s(acc, views, glb_buf_idx, glb_bin, buffers)?
+    let out = Vec.with_capacity<[u8; 4]>(vcount)
+    let craw_s = craw.view_of()
+    let off = 0u64
+    for _ in 0u64..vcount {
+        let r = pe_math.f32_clamp(craw_s[off], 0.0f32, 1.0f32)
+        let g = pe_math.f32_clamp(craw_s[off + 1u64], 0.0f32, 1.0f32)
+        let b = pe_math.f32_clamp(craw_s[off + 2u64], 0.0f32, 1.0f32)
+        let a = if ncomp == 4u64 { pe_math.f32_clamp(craw_s[off + 3u64], 0.0f32, 1.0f32) } else { 1.0f32 }
+        out.push([
+            std.f32.round(std.f32.sqrt(r) * 255.0f32).to_u8(),
+            std.f32.round(std.f32.sqrt(g) * 255.0f32).to_u8(),
+            std.f32.round(std.f32.sqrt(b) * 255.0f32).to_u8(),
+            std.f32.round(a * 255.0f32).to_u8(),
+        ])
+        off += ncomp
+    }
+    move out
+}
+
+/// Generate smooth area-weighted normals when a primitive has no `NORMAL` attribute.
+@deterministic @overflow(wrap)
+pub fn compute_vertex_normals(positions: [[f32; 3]], indices: [u32]) -> Vec<[f32; 3]> {
+    let n = positions.len()
+    let acc = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    let acc_m = acc.items.slice_mut(0u64, n)
+    let tris = indices.len() / 3u64
+    let base = 0u64
+    for _ in 0u64..tris {
+        let i0 = indices[base].to_u64()
+        let i1 = indices[base + 1u64].to_u64()
+        let i2 = indices[base + 2u64].to_u64()
+        base += 3u64
+        if i0 >= n || i1 >= n || i2 >= n { continue }
+        let a = pe_math.Vec3.from_array(positions[i0])
+        let b = pe_math.Vec3.from_array(positions[i1])
+        let c = pe_math.Vec3.from_array(positions[i2])
+        let fn_v = b.sub(a).cross(c.sub(a))
+        acc_m[i0] = acc_m[i0].add(fn_v)
+        acc_m[i1] = acc_m[i1].add(fn_v)
+        acc_m[i2] = acc_m[i2].add(fn_v)
+    }
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0u64..n {
+        let v = acc_m[i]
+        let nrm = if v.length_squared() < 1.0e-14f32 { pe_math.Vec3.unit_y() } else { v.normalize() }
+        out.push(nrm.to_array())
+    }
+    out
+}
+
+/// Generate normal deltas for a morph target on a mesh that had no authored base normals
+/// (exact port of `plugins/importers/src/model/morph.rs::generate_normals`).
+@deterministic
+pub fn generate_morph_normals(
+    positions: [[f32; 3]],
+    base_normals: [[f32; 3]],
+    indices: [u32],
+    mut deltas: Vec<MorphDeltaRaw>,
+) {
+    let n = positions.len()
+    let acc = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    let tris = indices.len() / 3u64
+    for ti in 0u64..tris {
+        let i0 = indices[ti * 3u64].to_u64()
+        let i1 = indices[ti * 3u64 + 1u64].to_u64()
+        let i2 = indices[ti * 3u64 + 2u64].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n { continue }
+        let a = pe_math.Vec3.from_array(positions[i0]).add(pe_math.Vec3.from_array(deltas[i0].position))
+        let b = pe_math.Vec3.from_array(positions[i1]).add(pe_math.Vec3.from_array(deltas[i1].position))
+        let c = pe_math.Vec3.from_array(positions[i2]).add(pe_math.Vec3.from_array(deltas[i2].position))
+        let fn_v = b.sub(a).cross(c.sub(a))
+        acc[i0] = acc[i0].add(fn_v)
+        acc[i1] = acc[i1].add(fn_v)
+        acc[i2] = acc[i2].add(fn_v)
+    }
+    for i in 0u64..n {
+        let base = if i < base_normals.len() {
+            art.vec3_normalize_or(pe_math.Vec3.from_array(base_normals[i]), pe_math.Vec3.unit_y())
+        } else {
+            pe_math.Vec3.unit_y()
+        }
+        let deformed = art.vec3_normalize_or(acc[i], base)
+        deltas[i].normal = deformed.sub(base).to_array()
+    }
+}
+
+priv fn parse_texture_ref(
+    obj: std.json.Value,
+    key: str,
+    tex_sources: [u32],
+    scale_key: Option<str>,
+) -> Option<TextureRef> {
+    let .Some(tv) = obj.get_view(key) else { return .None }
+    let .Some(tex_idx) = json_u64_opt(tv, "index") else { return .None }
+    if tex_idx >= tex_sources.len() { return .None }
+    let tc = (json_u64_opt(tv, "texCoord") ?? 0u64).to_u32()
+    let sc = match scale_key {
+        .Some(sk) => json_f32(tv, sk, 1.0f32)
+        .None => 1.0f32
+    }
+    let transform: Option<UvTransform> = match tv.get_view("extensions") {
+        .Some(ext) => match ext.get_view("KHR_texture_transform") {
+            .Some(tt) => .Some(UvTransform {
+                offset: json_vec2(tt, "offset", [0.0f32, 0.0f32])
+                scale: json_vec2(tt, "scale", [1.0f32, 1.0f32])
+                rotation: json_f32(tt, "rotation", 0.0f32)
+                tex_coord: match json_u64_opt(tt, "texCoord") {
+                    .Some(u) => .Some(u.to_u32())
+                    .None => .None
+                }
+            })
+            .None => .None
+        }
+        .None => .None
+    }
+    .Some(TextureRef {
+        image_index: tex_sources[tex_idx]
+        tex_coord: tc
+        scale: sc
+        transform
+    })
+}

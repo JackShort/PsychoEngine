@@ -1,0 +1,476 @@
+/// The records and flags of the visibility buffer.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Constants Matching `visbuffer.rs`, `vis_raster.wgsl`, and `refinement.wgsl`
+// ---------------------------------------------------------------------------
+
+pub const SW_CLUSTER_MAX_PX: f32      = 64.0f32
+pub const SW_TRI_MAX_PX: f32          = 4.0f32
+pub const SW_MAX_TRIS: u32            = 512u32
+pub const FOLIAGE_DENSE_TRI_PX: f32   = 6.0f32
+pub const VIS_TIMING_PAIR: u32        = 11u32
+pub const VIS_RASTER_WORKGROUPS: u32  = 512u32
+pub const MAX_RASTER_BBOX_PIXELS: i32 = 262144i32
+pub const MAX_VOXEL_SPLAT_RAD: i32    = 16i32
+pub const VIS_PLAIN_INDEX_BIT: u32    = 1u32 << 25u32
+pub const VIS_FOLIAGE_DENSE_BIT: u32  = 1u32 << 24u32
+pub const VIS_VOXEL_PAYLOAD_BIT: u32  = 0x8000_0000u32
+
+// Heightmap micro-displacement modes matching `vis_raster.wgsl::SW_DISP_*`.
+pub const SW_DISP_OFF: u32              = 0u32
+pub const SW_DISP_HEIGHTMAP_UV: u32     = 1u32
+pub const SW_DISP_ANALYTIC_WORLD_UV: u32 = 2u32
+pub const SW_DISP_HYBRID: u32           = 3u32
+
+// Feature flags in `SwMicroDispConfigGpu.grid_meta.w`.
+pub const SW_CFG_ALPHA_MAP: u32         = 1u32
+pub const SW_CFG_WIND_OVERRIDE: u32     = 2u32
+pub const SW_CFG_VOXEL_TEMPORAL: u32    = 4u32
+pub const SW_CFG_BACKFACE_CULL: u32     = 8u32
+pub const SW_CFG_HIER_TILE_CULL: u32    = 16u32
+pub const SW_CFG_RASTER_LARGE_SW: u32   = 32u32
+
+/// Maximum single-pass SW triangle bounding-box edge in pixels (`<= 64 px` -> SW, `> 64 px` -> HW indirect unless `SW_CFG_RASTER_LARGE_SW` is set).
+pub const SW_SINGLE_PASS_MAX_BBOX_EDGE: i32 = 64i32
+
+/// Optional GPU capability bit for native 64-bit integer atomics.
+/// Disjoint from `pe_gpu_abi.FEAT_*` bits 0..14 and `COLOR_BYTES_SHIFT` bits 24..31.
+/// Note: WebGPU / Dawn Tint does NOT support `enable shader_int64_atomic;` or `atomic<u64>`,
+/// so all `vis_raster.wgsl` codegen variants strictly emit portable Tint-valid `atomic<u32>`.
+pub const FEAT_SHADER_INT64_ATOMIC: u32 = 1u32 << 15u32
+
+/// Whether the active GPU device advertises `FEAT_SHADER_INT64_ATOMIC`.
+@inline
+pub fn device_has_int64_atomic(device: pe_gpu_abi.GpuDevice) -> bool {
+    (device.features & FEAT_SHADER_INT64_ATOMIC) != 0u32
+}
+
+/// WGSL codegen options for `vis_raster_shader_wgsl_variant`.
+/// Every configuration strictly produces 100% Tint-valid portable WebGPU WGSL (zero `atomic<u64>`):
+/// - `single_pass_packed = true` (default): 1-instruction race-free `atomicMax<u32>` packed 20:12
+///   visibility mode plus full 32+32-bit 2-pass tear-free depth-then-payload kernels.
+/// - `single_pass_packed = false`: exact full 32-bit depth + 32-bit payload 2-pass tear-free mode.
+/// - `int64_atomic` is kept for API compatibility and lowers cleanly to Tint-valid `atomic<u32>`.
+@derive(Copy, Eq, Show)
+pub struct VisRasterVariant {
+    pub subgroups: bool = false
+    pub single_pass_packed: bool = true
+    pub int64_atomic: bool = false
+}
+
+// Material & fast-path bits in `SwTriPacketGpu.info.y`.
+pub const SW_PKT_SINGLE_PX_BIT: u32     = 1u32 << 30u32
+pub const SW_PKT_ALPHA_MAP_BIT: u32     = 1u32 << 31u32
+
+// ---------------------------------------------------------------------------
+// `@pod` + `@gpu_layout` + `@derive(abi.C, abi.Wgsl)` Structs
+// Locked Against `vis_raster.wgsl`, `visibility.wgsl`, and `refinement.wgsl`
+// ---------------------------------------------------------------------------
+
+/// Exact 16-byte `std430` record matching `vis_raster.wgsl::SwCluster` & `refinement.wgsl::SwCluster`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwCluster {
+    pub first_index: u32
+    pub tri_count: u32
+    pub instance: u32
+    pub packed: u32
+}
+
+/// Exact 16-byte `std430` header matching `vis_raster.wgsl::SwQueue` & `refinement.wgsl::SwQueue`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwQueueHeader {
+    pub dispatch_x: u32
+    pub dispatch_y: u32
+    pub dispatch_z: u32
+    pub count: u32
+}
+
+/// Exact 192-byte `std430` instance record matching `vis_raster.wgsl::ModelInstance` (12 × `vec4`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct ModelInstanceGpu {
+    pub mx: simd<f32, 4>
+    pub my: simd<f32, 4>
+    pub mz: simd<f32, 4>
+    pub lx: simd<f32, 4>
+    pub ly: simd<f32, 4>
+    pub lz: simd<f32, 4>
+    pub tint: simd<f32, 4>
+    pub glow: simd<f32, 4>
+    pub response: simd<f32, 4>
+    pub refs: simd<u32, 4>
+    pub uv_xform: simd<f32, 4>
+    pub custom_mat: simd<u32, 4>
+}
+
+pub fn ModelInstanceGpu.identity(material_slot: u32, entity_tag: u32) -> ModelInstanceGpu {
+    ModelInstanceGpu {
+        mx: f32x4(1.0f32, 0.0f32, 0.0f32, 0.0f32)
+        my: f32x4(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+        mz: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        lx: f32x4(1.0f32, 0.0f32, 0.0f32, 0.0f32)
+        ly: f32x4(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+        lz: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        tint: f32x4(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        glow: f32x4_zero()
+        response: f32x4(0.5f32, 0.0f32, 1.0f32, 0.0f32)
+        refs: u32x4(material_slot, entity_tag, 0u32, 0u32)
+        uv_xform: f32x4(1.0f32, 1.0f32, 0.0f32, 0.0f32)
+        custom_mat: u32x4_zero()
+    }
+}
+
+/// Exact 128-byte `std430` skeletal joint record matching `vis_raster.wgsl::ModelJoint`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct ModelJointGpu {
+    pub current: Mat4Gpu
+    pub old: Mat4Gpu
+}
+
+pub fn ModelJointGpu.identity() -> ModelJointGpu {
+    ModelJointGpu { current: Mat4Gpu.identity(), old: Mat4Gpu.identity() }
+}
+
+/// Exact 64-byte `std430` clustered hierarchy node matching `vis_raster.wgsl::PatchNode`
+/// and `refinement.wgsl::PatchNode`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct PatchNodeGpu {
+    pub lower: simd<f32, 4>
+    pub upper: simd<f32, 4>
+    pub mesh: simd<u32, 4>
+    pub tree: simd<u32, 4>
+}
+
+/// Exact 176-byte `std430` apex floor record matching `vis_raster.wgsl::Floor`
+/// and `refinement.wgsl::Floor` (`lower`, `upper`, `range`, and 4 × `array<vec4, 2>`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct FloorGpu {
+    pub lower: simd<f32, 4>
+    pub upper: simd<f32, 4>
+    pub range: simd<u32, 4>
+    pub first: [simd<u32, 4>; 2]
+    pub count: [simd<u32, 4>; 2]
+    pub error: [simd<f32, 4>; 2]
+    pub page: [simd<u32, 4>; 2]
+}
+
+/// Exact 32-byte `std430` bind-pose bone AABB matching `vis_raster.wgsl::NodeBone`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct NodeBoneGpu {
+    pub min_joint: simd<f32, 4> // xyz = bind-pose min, w = bitcast<f32>(joint_u32)
+    pub max_pad: simd<f32, 4>   // xyz = bind-pose max, w = 0
+}
+
+/// Exact 48-byte `std430` cluster bounds matching `visibility.wgsl::Cluster`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct VisibilityClusterGpu {
+    pub sphere: simd<f32, 4>
+    pub coarse: simd<u32, 4>
+    pub fine: simd<u32, 4>
+}
+
+/// Exact 32-byte `std430` occlusion piece matching `visibility.wgsl::Piece`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct PieceGpu {
+    pub lo_draw: simd<f32, 4>   // xyz = lo, w = bitcast<f32>(draw_u32)
+    pub hi_first: simd<f32, 4>  // xyz = hi, w = bitcast<f32>(first_u32)
+}
+
+/// Exact 20-byte `std430` indirect draw record matching `visibility.wgsl::PieceDraw`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct PieceDrawGpu {
+    pub indices: u32
+    pub instances: u32
+    pub first_index: u32
+    pub base_vertex: i32
+    pub first_instance: u32
+}
+
+/// Exact 16-byte `std140` piece list uniform matching `visibility.wgsl::PieceList`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct PieceListGpu {
+    pub pieces: u32
+    pub row: u32
+    pub marks: u32
+    pub unused: u32
+}
+
+/// Exact 64-byte `std140` uniform matching `vis_raster.wgsl::SwMicroDispConfig`.
+/// `params.x == 0.0` or `grid_meta.z == SW_DISP_OFF` guarantees exact 0.0 displacement delta.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct SwMicroDispConfigGpu {
+    pub params: simd<f32, 4>       // x = disp_scale_m, y = disp_bias, z = uv_tile_x, w = uv_tile_y
+    pub wind_ctrl: simd<f32, 4>    // x = wind_amp, y = wind_phase, z = wind_freq, w = alpha_cutoff
+    pub grid_meta: simd<u32, 4>    // x = height_w, y = height_h, z = disp_mode, w = flags
+    pub origin_scale: simd<f32, 4> // x = world_origin_x, y = world_origin_z, z = world_freq, w = seam_blend
+}
+
+pub fn SwMicroDispConfigGpu.disabled() -> SwMicroDispConfigGpu {
+    SwMicroDispConfigGpu {
+        params: f32x4(0.0f32, 0.5f32, 1.0f32, 1.0f32)
+        wind_ctrl: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        grid_meta: u32x4(0u32, 0u32, SW_DISP_OFF, 0u32)
+        origin_scale: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    }
+}
+
+pub fn SwMicroDispConfigGpu.heightmap_uv(scale_m: f32, bias: f32, width: u32, height: u32, uv_tile: pe_math.Vec2) -> SwMicroDispConfigGpu {
+    SwMicroDispConfigGpu {
+        params: f32x4(scale_m, bias, uv_tile.x, uv_tile.y)
+        wind_ctrl: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        grid_meta: u32x4(width, height, SW_DISP_HEIGHTMAP_UV, 0u32)
+        origin_scale: f32x4(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    }
+}
+
+pub fn SwMicroDispConfigGpu.analytic_world_uv(scale_m: f32, bias: f32, world_freq: f32, seam_blend: f32, uv_tile: pe_math.Vec2) -> SwMicroDispConfigGpu {
+    SwMicroDispConfigGpu {
+        params: f32x4(scale_m, bias, uv_tile.x, uv_tile.y)
+        wind_ctrl: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        grid_meta: u32x4(0u32, 0u32, SW_DISP_ANALYTIC_WORLD_UV, 0u32)
+        origin_scale: f32x4(0.0f32, 0.0f32, world_freq, seam_blend)
+    }
+}
+
+pub fn SwMicroDispConfigGpu.with_wind(cfg: SwMicroDispConfigGpu, amp: f32, phase: f32, freq: f32) -> SwMicroDispConfigGpu {
+    let gm = std.simd.u32x4.to_array(cfg.grid_meta)
+    let wc = std.simd.f32x4.to_array(cfg.wind_ctrl)
+    let flags = gm[3u64] | SW_CFG_WIND_OVERRIDE
+    SwMicroDispConfigGpu {
+        params: cfg.params
+        wind_ctrl: f32x4(amp, phase, freq, wc[3u64])
+        grid_meta: u32x4(gm[0u64], gm[1u64], gm[2u64], flags)
+        origin_scale: cfg.origin_scale
+    }
+}
+
+pub fn SwMicroDispConfigGpu.with_alpha_cutout(cfg: SwMicroDispConfigGpu, cutoff: f32, use_map: bool, map_w: u32, map_h: u32) -> SwMicroDispConfigGpu {
+    let gm = std.simd.u32x4.to_array(cfg.grid_meta)
+    let wc = std.simd.f32x4.to_array(cfg.wind_ctrl)
+    let flags = if use_map { gm[3u64] | SW_CFG_ALPHA_MAP } else { gm[3u64] & (~SW_CFG_ALPHA_MAP) }
+    let w = if use_map && map_w > 0u32 { map_w } else { gm[0u64] }
+    let h = if use_map && map_h > 0u32 { map_h } else { gm[1u64] }
+    SwMicroDispConfigGpu {
+        params: cfg.params
+        wind_ctrl: f32x4(wc[0u64], wc[1u64], wc[2u64], cutoff)
+        grid_meta: u32x4(w, h, gm[2u64], flags)
+        origin_scale: cfg.origin_scale
+    }
+}
+
+/// Exact 64-byte (1 GPU cache line) `std430` compacted screen-space triangle packet matching `vis_raster.wgsl::SwTriPacket`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwTriPacketGpu {
+    pub p01: simd<f32, 4>
+    pub p2_z01: simd<f32, 4>
+    pub uv_z2: simd<u32, 4>
+    pub info: simd<u32, 4>
+}
+
+/// Exact 16-byte `std430` dual-stream header matching `vis_raster.wgsl::SwPacketBuffer`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwPacketQueueHeader {
+    pub single_count: u32
+    pub multi_count: u32
+    pub dispatch_z: u32
+    pub reserved: u32
+}
+
+/// Exact 64-byte `std430` 4×4×4 foliage micro-voxel brick matching `vis_raster.wgsl::FoliageVoxelBrick`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct FoliageVoxelBrickGpu {
+    pub aabb_min_area: simd<f32, 4> // xyz = local min, w = area_scale
+    pub aabb_max_cone: simd<f32, 4> // xyz = local max, w = normal_cone_cos
+    pub occ_attrs: simd<u32, 4>     // x = occ_lo, y = occ_hi, z = normal_oct, w = albedo_alpha
+    pub info: simd<u32, 4>          // x = dir_area, y = instance, z = cluster_id, w = packed_flags
+}
+
+pub fn FoliageVoxelBrickGpu.from_art(
+    brick: art.FoliageVoxelBrick,
+    instance: u32,
+    cluster_id: u32,
+    flags: u32,
+) -> FoliageVoxelBrickGpu {
+    FoliageVoxelBrickGpu {
+        aabb_min_area: f32x4(brick.min[0u64], brick.min[1u64], brick.min[2u64], brick.area_scale)
+        aabb_max_cone: f32x4(brick.max[0u64], brick.max[1u64], brick.max[2u64], brick.normal_cone_cos)
+        occ_attrs: u32x4(brick.occ_lo, brick.occ_hi, brick.normal_oct, brick.albedo_alpha)
+        info: u32x4(brick.dir_area, instance, cluster_id, flags)
+    }
+}
+
+/// Exact 16-byte `std430` header matching `vis_raster.wgsl::FoliageVoxelQueue`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct FoliageVoxelQueueHeader {
+    pub dispatch_x: u32
+    pub dispatch_y: u32
+    pub dispatch_z: u32
+    pub count: u32
+}
+
+/// Exact 64-byte (1 GPU cache line) `std430` screen-space micro-triangle matching `vis_raster.wgsl::SwMicroTri`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwMicroTriGpu {
+    pub p0_z0: simd<f32, 4>    // (p0.x, p0.y, z0, inv_w0)
+    pub p1_z1: simd<f32, 4>    // (p1.x, p1.y, z1, inv_w1)
+    pub p2_z2: simd<f32, 4>    // (p2.x, p2.y, z2, inv_w2)
+    pub tri_meta: simd<u32, 4> // (vis_id, instance_mat, normal_oct, flags)
+}
+
+/// Exact 16-byte `std430` header matching `vis_raster.wgsl::SwMicroTriQueue`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwMicroTriQueueHeader {
+    pub dispatch_x: u32
+    pub dispatch_y: u32
+    pub dispatch_z: u32
+    pub count: u32
+}
+
+/// Exact 32-byte `std430` HW overflow indirect draw record + SW telemetry matching `vis_raster.wgsl::SwHwIndirectArgs`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwHwIndirectArgsGpu {
+    pub index_count: u32
+    pub instance_count: u32
+    pub first_index: u32
+    pub base_vertex: i32
+    pub first_instance: u32
+    pub overflow_tris: u32
+    pub sw_raster_tris: u32
+    pub culled_tris: u32
+}
+
+pub fn SwHwIndirectArgsGpu.empty() -> SwHwIndirectArgsGpu {
+    SwHwIndirectArgsGpu {
+        index_count: 0u32, instance_count: 1u32, first_index: 0u32, base_vertex: 0i32
+        first_instance: 0u32, overflow_tris: 0u32, sw_raster_tris: 0u32, culled_tris: 0u32
+    }
+}
+
+pub fn SwMicroDispConfigGpu.with_backface_cull(cfg: SwMicroDispConfigGpu, enabled: bool) -> SwMicroDispConfigGpu {
+    let gm = std.simd.u32x4.to_array(cfg.grid_meta)
+    let flags = if enabled { gm[3u64] | SW_CFG_BACKFACE_CULL } else { gm[3u64] & (~SW_CFG_BACKFACE_CULL) }
+    SwMicroDispConfigGpu {
+        params: cfg.params
+        wind_ctrl: cfg.wind_ctrl
+        grid_meta: u32x4(gm[0u64], gm[1u64], gm[2u64], flags)
+        origin_scale: cfg.origin_scale
+    }
+}
+
+/// Enables or disables direct SW rasterization of `> 64 px` micro-triangles (when no HW indirect
+/// fallback draw pass is attached, setting `enabled = true` guarantees zero dropped triangles).
+pub fn SwMicroDispConfigGpu.with_raster_large_sw(cfg: SwMicroDispConfigGpu, enabled: bool) -> SwMicroDispConfigGpu {
+    let gm = std.simd.u32x4.to_array(cfg.grid_meta)
+    let flags = if enabled { gm[3u64] | SW_CFG_RASTER_LARGE_SW } else { gm[3u64] & (~SW_CFG_RASTER_LARGE_SW) }
+    SwMicroDispConfigGpu {
+        params: cfg.params
+        wind_ctrl: cfg.wind_ctrl
+        grid_meta: u32x4(gm[0u64], gm[1u64], gm[2u64], flags)
+        origin_scale: cfg.origin_scale
+    }
+}
+
+/// Exact 48-byte `std140` uniform for `vis_merge_to_color_wgsl` (`encode_merge_vis_to_color`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct VisMergeParamsGpu {
+    pub dims_mode: simd<u32, 4>         // (width, height, packed_mode, flags)
+    pub sun_dir_intensity: simd<f32, 4> // (sun_dir.xyz, sun_intensity)
+    pub tint_rough: simd<f32, 4>        // (base_tint.rgb, roughness)
+}
+
+pub fn VisMergeParamsGpu.make(
+    width: u32,
+    height: u32,
+    packed_mode: bool,
+    sun_dir: pe_math.Vec3,
+    sun_intensity: f32,
+    base_tint: pe_math.Vec3 = pe_math.Vec3.one(),
+    roughness: f32 = 0.45f32,
+) -> VisMergeParamsGpu {
+    let sd = sun_dir.normalize()
+    VisMergeParamsGpu {
+        dims_mode: u32x4(width, height, if packed_mode { 1u32 } else { 0u32 }, 0u32)
+        sun_dir_intensity: f32x4(sd.x, sd.y, sd.z, pe_math.f32_max(sun_intensity, 0.0f32))
+        tint_rough: f32x4(base_tint.x, base_tint.y, base_tint.z, pe_math.f32_clamp(roughness, 0.08f32, 1.0f32))
+    }
+}

@@ -1,0 +1,450 @@
+/// The inertia of a cooked assembly and the requests to the cooker.
+namespace pe_destruction
+
+// ============================================================================
+// Jacobi Principal-Axis Inertia Tensor Proxy (`cook::geometry::proxy`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct CookProxy {
+    pub pivot: [f64; 3]
+    pub centre: [f64; 3]
+    pub q: [f64; 4]
+    pub mass: f64
+    pub volume: f64
+    pub inertia: [f64; 3]
+    pub half: [f64; 3]
+    pub offset: [f64; 3]
+    pub excess: f64
+}
+
+@deterministic
+priv fn mat3_to_quat_f64(m: [[f64; 3]; 3]) -> [f64; 4] {
+    let t = m[0u64][0u64] + m[1u64][1u64] + m[2u64][2u64]
+    let q = if t > 0.0f64 {
+        let f = 0.5f64 / std.f64.sqrt(1.0f64 + t)
+        [
+            (m[2u64][1u64] - m[1u64][2u64]) * f,
+            (m[0u64][2u64] - m[2u64][0u64]) * f,
+            (m[1u64][0u64] - m[0u64][1u64]) * f,
+            0.25f64 / f,
+        ]
+    } else {
+        let i: u64 = 0u64
+        if m[1u64][1u64] > m[i][i] { i = 1u64 }
+        if m[2u64][2u64] > m[i][i] { i = 2u64 }
+        let j = (i + 1u64) % 3u64
+        let k = (i + 2u64) % 3u64
+        let f = 0.5f64 / std.f64.sqrt(1.0f64 + m[i][i] - m[j][j] - m[k][k])
+        let out = [0.0f64, 0.0f64, 0.0f64, (m[k][j] - m[j][k]) * f]
+        out[i] = 0.25f64 / f
+        out[j] = (m[j][i] + m[i][j]) * f
+        out[k] = (m[k][i] + m[i][k]) * f
+        out
+    }
+    let len = std.f64.sqrt(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64])
+    [q[0u64] / len, q[1u64] / len, q[2u64] / len, q[3u64] / len]
+}
+
+/// Dekker split of a bounded product. The cooker also runs with strict
+/// floating point, where a fused multiply-add is unavailable.
+@inline
+@deterministic
+priv fn jacobi_error(x: f64, y: f64, product: f64) -> f64 {
+    let sx = 134217729.0f64 * x
+    let sy = 134217729.0f64 * y
+    let a = sx - (sx - x)
+    let b = sy - (sy - y)
+    let r = x - a
+    let s = y - b
+    (((a * b - product) + a * s) + r * b) + r * s
+}
+
+/// The inertia frame is serialized into both the collision shape and every
+/// child transform. A one-ulp error in a Jacobi rotation can change their
+/// decimal encodings and therefore the size and identity of the binding.
+///
+/// Evaluate cos(x) on |x| <= pi/4, carrying the low word through
+/// the factorial recurrence. The first omitted cosine term is x^24/24!.
+@deterministic
+priv fn jacobi_cosine(z: f64, tail: f64) -> f64 {
+    let high = 1.0f64
+    let low = 0.0f64
+    for i in 0u64..11u64 {
+        let n = 22u64 - i * 2u64
+        let divisor = (n * (n - 1u64)).to_f64()
+        let product = high * z
+        let error = jacobi_error(high, z, product) + (low * z + high * tail)
+        let quotient = product / divisor
+        let taken = quotient * divisor
+        let remainder = ((product - taken) - jacobi_error(quotient, divisor, taken) + error) / divisor
+        high = 1.0f64 - quotient
+        low = ((1.0f64 - high) - quotient) - remainder
+    }
+    high + low
+}
+
+/// Reduce atan2 to an acute angle with tangent no larger than 1/2.
+/// Subtracting a separately rounded atan from pi can shift a principal
+/// moment one ulp even if the circular functions are correctly rounded.
+@deterministic
+priv fn jacobi_half_angle(y: f64, x: f64) -> f64 {
+    if x == 0.0f64 || y == 0.0f64 { return 0.5f64 * std.f64.atan2(y, x) }
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    let a = std.f64.min(ax, ay)
+    let b = std.f64.max(ax, ay)
+    // The axis nearer the vector sets the quadrant. Near a diagonal,
+    // subtract pi/4 before evaluating the odd Taylor expansion.
+    let diagonal = a > b * 0.5f64
+    let n = if diagonal { a - b } else { a }
+    let d = if diagonal { a + b } else { b }
+    let dl = if diagonal { (b - d) + a } else { 0.0f64 }
+    let t = n / d
+    let q = d * t
+    let tl = (((n - q) - jacobi_error(d, t, q)) - dl * t) / d
+    let z = t * t
+    let zl = jacobi_error(t, t, z) + 2.0f64 * t * tl
+    let hi = 0.0f64
+    let lo = 0.0f64
+    for i in 0u64..34u64 {
+        let divisor = (67u64 - 2u64 * i).to_f64()
+        let value = 1.0f64 / divisor
+        let product = value * divisor
+        let residual = ((1.0f64 - product) - jacobi_error(value, divisor, product)) / divisor
+        let term = hi * z
+        let error = jacobi_error(hi, z, term) + hi * zl + lo * z
+        hi = value - term
+        lo = ((value - hi) - term) + (residual - error)
+    }
+    let theta = t * hi
+    let tail = jacobi_error(t, hi, theta) + tl * hi + t * lo
+    let axis = if diagonal { 1.0f64 } else if ay > ax { 2.0f64 } else { 0.0f64 }
+    let quarters = if x < 0.0f64 { 4.0f64 - axis } else { axis }
+    let dir = if (ay > ax) != (x < 0.0f64) { -1.0f64 } else { 1.0f64 }
+    let base = quarters * 0.7853981633974483f64
+    let angle = base + dir * theta
+    let error = (base - angle) + dir * theta + (3.061616997868383e-17f64 * quarters + dir * tail)
+    (if y < 0.0f64 { -0.5f64 } else { 0.5f64 }) * (angle + error)
+}
+
+/// Jacobi uses half an atan2, so at most one quarter turn needs removing.
+@deterministic
+priv fn jacobi_rotation(angle: f64) -> (f64, f64) {
+    if angle == 0.0f64 { return (angle, 1.0f64) }
+    let a = std.f64.abs(angle)
+    let complement = a > 0.7853981633974483f64
+    let x = if complement { 1.5707963267948966f64 - a } else { a }
+    let offset = if complement { 6.123233995736766e-17f64 } else { 0.0f64 }
+    let z = x * x
+    let tail = jacobi_error(x, x, z) + 2.0f64 * x * offset
+    // Only the larger component needs the correction for the rounded
+    // square subtracted from one. Keep the ordinary reduced sine kernel.
+    let wide = jacobi_cosine(z, tail)
+    if complement {
+        (if angle < 0.0f64 { -wide } else { wide }, std.f64.cos(angle))
+    } else {
+        (std.f64.sin(angle), wide)
+    }
+}
+
+@deterministic
+pub fn jacobi_diagonalize(a_in: [[f64; 3]; 3]) -> ([f64; 4], [f64; 3]) {
+    let a = a_in
+    let axes: [[f64; 3]; 3] = [[1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64], [0.0f64, 0.0f64, 1.0f64]]
+    for _ in 0u64..24u64 {
+        let p: u64 = 0u64
+        let q: u64 = 1u64
+        if std.f64.abs(a[0u64][2u64]) > std.f64.abs(a[p][q]) { p = 0u64; q = 2u64 }
+        if std.f64.abs(a[1u64][2u64]) > std.f64.abs(a[p][q]) { p = 1u64; q = 2u64 }
+        let m0 = std.f64.abs(a[0u64][0u64])
+        let m1 = std.f64.abs(a[1u64][1u64])
+        let m2 = std.f64.abs(a[2u64][2u64])
+        let diag_max = if m0 > m1 { if m0 > m2 { m0 } else { m2 } } else { if m1 > m2 { m1 } else { m2 } }
+        let tol = if 1.0e-18f64 > 1.0e-14f64 * diag_max { 1.0e-18f64 } else { 1.0e-14f64 * diag_max }
+        if std.f64.abs(a[p][q]) < tol { break }
+        let angle = jacobi_half_angle(2.0f64 * a[p][q], a[p][p] - a[q][q])
+        let (s, c) = jacobi_rotation(angle)
+        for r in 0u64..3u64 {
+            let ap = a[r][p]; let aq = a[r][q]
+            a[r][p] = c * ap + s * aq
+            a[r][q] = c * aq - s * ap
+            let ep = axes[r][p]; let eq = axes[r][q]
+            axes[r][p] = c * ep + s * eq
+            axes[r][q] = c * eq - s * ep
+        }
+        for i in 0u64..3u64 {
+            let ap = a[p][i]; let aq = a[q][i]
+            a[p][i] = c * ap + s * aq
+            a[q][i] = c * aq - s * ap
+        }
+    }
+    (mat3_to_quat_f64(axes), [a[0u64][0u64], a[1u64][1u64], a[2u64][2u64]])
+}
+
+@deterministic
+pub fn cook_geometry_proxy(parts: [CookPart], mask: PartSet, dynamic: bool) -> CookProxy fails { DestructionError } {
+    let centre = [0.0f64, 0.0f64, 0.0f64]
+    let mass = 0.0f64
+    let volume = 0.0f64
+    let mems = mask.members()
+    for mi in 0u64..mems.len() {
+        let p = parts[mems[mi]]
+        mass += p.mass
+        volume += p.volume
+        centre = v64_add(centre, v64_scale(p.centre, p.mass))
+    }
+    if mass <= 0.0f64 || (dynamic && mass > 1.0e6f64) {
+        fail destr_err("Aggregate mass outside supported range")
+    }
+    centre = v64_scale(centre, 1.0f64 / mass)
+    let tensor: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for mi in 0u64..mems.len() {
+        let p = parts[mems[mi]]
+        let d = v64_sub(p.centre, centre)
+        let d2 = v64_dot(d, d)
+        for i in 0u64..3u64 {
+            for j in 0u64..3u64 {
+                if p.solid is .Some(solid) {
+                    let displacement = if i == j { d2 } else { 0.0f64 }
+                    tensor[i][j] += p.mass * (solid.inertia[i][j] + displacement - d[i] * d[j])
+                    continue
+                }
+                let diag = if i == j {
+                    let u = p.size[(i + 1u64) % 3u64]
+                    let v = p.size[(i + 2u64) % 3u64]
+                    (u * u + v * v) / 12.0f64 + d2
+                } else { 0.0f64 }
+                tensor[i][j] = tensor[i][j] + p.mass * (diag - d[i] * d[j])
+            }
+        }
+    }
+    let (q, inertia) = if dynamic { jacobi_diagonalize(tensor) } else { ([0.0f64, 0.0f64, 0.0f64, 1.0f64], [0.0f64, 0.0f64, 0.0f64]) }
+    let inv = q64_inv(q)
+    let inf = 1.0f64 / 0.0f64
+    let lo = [inf, inf, inf]
+    let hi = [-inf, -inf, -inf]
+    for mi in 0u64..mems.len() {
+        let p = parts[mems[mi]]
+        if p.solid is .Some(solid) {
+            for point in solid.vertices {
+                let at = q64_turn(inv, v64_sub(point, centre))
+                for j in 0u64..3u64 {
+                    if at[j] < lo[j] { lo[j] = at[j] }
+                    if at[j] > hi[j] { hi[j] = at[j] }
+                }
+            }
+            continue
+        }
+        let delta = v64_sub(p.centre, centre)
+        for ci in 0u64..8u64 {
+            let corner = [
+                delta[0u64] + p.size[0u64] * (if (ci & 1u64) != 0u64 { 0.5f64 } else { -0.5f64 }),
+                delta[1u64] + p.size[1u64] * (if ((ci >> 1u64) & 1u64) != 0u64 { 0.5f64 } else { -0.5f64 }),
+                delta[2u64] + p.size[2u64] * (if ((ci >> 2u64) & 1u64) != 0u64 { 0.5f64 } else { -0.5f64 }),
+            ]
+            let at = q64_turn(inv, corner)
+            for j in 0u64..3u64 {
+                if at[j] < lo[j] { lo[j] = at[j] }
+                if at[j] > hi[j] { hi[j] = at[j] }
+            }
+        }
+    }
+    let half = v64_scale(v64_sub(hi, lo), 0.5f64)
+    let offset = v64_scale(v64_add(lo, hi), -0.5f64)
+    let pivot = v64_sub(centre, q64_turn(q, offset))
+    for k in 0u64..3u64 {
+        if half[k] < 0.001f64 - 1.0e-10f64 || half[k] > 1000.0f64 { fail destr_err("Collider outside [0.001,1000] m half extents") }
+        if dynamic && (!std.f64.is_finite(inertia[k]) || inertia[k] <= 0.0f64) { fail destr_err("Invalid principal moments") }
+    }
+    let half_c = [
+        if half[0u64] < 0.001f64 { 0.001f64 } else { half[0u64] },
+        if half[1u64] < 0.001f64 { 0.001f64 } else { half[1u64] },
+        if half[2u64] < 0.001f64 { 0.001f64 } else { half[2u64] },
+    ]
+    let ex = 8.0f64 * half[0u64] * half[1u64] * half[2u64] / volume - 1.0f64
+    CookProxy {
+        pivot, centre, q, mass, volume, inertia, half: half_c, offset,
+        excess: if ex > 0.0f64 { ex } else { 0.0f64 }
+    }
+}
+
+/// Compiles a `CookAssembly` into a runtime `CollectionRuntime` ready for `DestructionState`.
+pub fn cook_assembly_to_runtime(a: CookAssembly) -> CollectionRuntime {
+    let n = a.parts.len()
+    let b = a.joins.len()
+    let rt = CollectionRuntime.new(a.name)
+    rt.collection.revision = 1u32
+    rt.collection.count = n.to_u32()
+    rt.collection.bonds = b.to_u32()
+    rt.collection.free = a.free
+    rt.collection.split = a.split
+    rt.collection.active = a.active
+    rt.collection.rate = a.rate
+    rt.collection.impulse_scale = a.impulse.to_f32()
+    rt.collection.impact_radius = a.radius.to_f32()
+    rt.collection.impact_floor = 0.0f32
+    rt.collection.rest = [a.rest[0u64].to_f32(), a.rest[1u64].to_f32(), a.rest[2u64].to_f32()]
+    rt.collection.original = a.pins.clone()
+    rt.collection.normalize()
+    for i in 0u64..n {
+        let p = a.parts[i]
+        rt.collection.part[i] = p.key
+        let local = p.bounds_centre()
+        rt.collection.local[i] = [local[0u64].to_f32(), local[1u64].to_f32(), local[2u64].to_f32()]
+        rt.collection.radius[i] = [(p.size[0u64] * 0.5f64).to_f32(), (p.size[1u64] * 0.5f64).to_f32(), (p.size[2u64] * 0.5f64).to_f32()]
+        rt.collection.material[i] = cook_tag_u32(jstr(p.profile))
+        rt.collection.hold[i] = .Some("${a.name}.hold.${p.name}")
+    }
+    let sz = rt.collection.size()
+    rt.links.fit(sz)
+    // Sort bond indices strictly ascending by `bd.key` (required by `Graph.validate`)
+    let bond_order = Vec.with_capacity<u64>(b)
+    for j in 0u64..b { bond_order.push(j) }
+    for ii in 1u64..b {
+        let cur = bond_order[ii]
+        let cur_k = a.joins[cur].key
+        let jj = ii
+        while jj > 0u64 && a.joins[bond_order[jj - 1u64]].key > cur_k {
+            bond_order[jj] = bond_order[jj - 1u64]
+            jj -= 1u64
+        }
+        bond_order[jj] = cur
+    }
+    for j in 0u64..b {
+        let bd = a.joins[bond_order[j]]
+        rt.links.id[j] = bd.key
+        let e = Edge.Pair { ends: [bd.a.to_u32(), bd.b.to_u32()] }
+        e.fit(n)
+        rt.links.edge[j] = e
+        rt.links.centre[j] = [bd.centre[0u64].to_f32(), bd.centre[1u64].to_f32(), bd.centre[2u64].to_f32()]
+        rt.links.material[j] = cook_tag_u32(jstr(bd.material))
+        rt.links.threshold[j] = bd.strength.to_f32()
+        rt.links.original[j] = bd.strength.to_f32()
+        rt.links.retention[j] = bd.retention.to_f32()
+        rt.links.brittle[j] = bd.brittle.to_f32()
+    }
+    rt.dispatch.fit(sz)
+    rt.dispatch.pins = a.pins.clone()
+    rt.dispatch.goal_pins = a.pins.clone()
+    rt.dispatch.supported = PartSet.first_n(n)
+    rt.dispatch.next_supported = PartSet.first_n(n)
+    for i in 0u64..n {
+        rt.dispatch.now[i] = rt.collection.hold[i].clone()
+        rt.dispatch.next[i] = rt.collection.hold[i].clone()
+    }
+    rt.normalize()
+    rt
+}
+
+// ============================================================================
+// Top-level Cooker Request Handler (`cook_handle`) for all 12 cooker methods
+// ============================================================================
+
+priv fn resolve_cook_source(method: str, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    let fields: Vec<str> = ["source", "preset", "expected"]
+    match method {
+        "inspect" => fields.push("part")
+        "connections" => fields.push("failed")
+        "edit" => fields.push("ops")
+        "fracture" => { for key in ["region","axis","weights","gap"] { fields.push(key.clone()) } }
+        _ => {}
+    }
+    cook_check_keys(args, fields.view_of(), "args")?
+    if jhas(args, "source") && jhas(args, "preset") { fail destr_err("Provide a source file, source argument or preset") }
+    if jhas(args, "preset") && jget_str(args, "preset") is .None { fail destr_err("preset expects a string") }
+    let doc = if jget(args, "source") is .Some(sv) {
+        jcanonicalize(sv)
+    } else {
+        let preset_name = jget_str(args, "preset") ?? "lintel"
+        assembly_preset(preset_name)?
+    }
+    if jhas(args, "expected") && jget_str(args, "expected") != .Some(cook_digest(doc)) {
+        fail destr_err("Stale canonical source digest")
+    }
+    if method == "edit" {
+        let .Some(opsv) = jget(args, "ops") else { fail destr_err("Missing ops") }
+        let .List { items } = opsv else { fail destr_err("ops expects a list") }
+        if items.len() == 0u64 || items.len() > 4096u64 { fail destr_err("ops expects 1 to 4096 entries") }
+        for i in 0u64..items.len() {
+            doc = cook_patch(doc, items[i])?
+        }
+        doc = jcanonicalize(doc)
+    } else if method == "fracture" {
+        let _ = cook_recipe_read(doc)?
+        doc = cook_fracture_slabs(doc, args)?
+    }
+    if doc.encode().len() > COOK_MAX_SOURCE { fail destr_err("Source document exceeds 64 MiB") }
+    doc
+}
+
+/// Executes any of the 12 native cooker methods (`describe`, `material`, `create`, `edit`,
+/// `fracture`, `connections`, `inspect`, `validate`, `prepare`, `inspectSolid`, `compileSolid`, `compile`).
+pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    let clean = jwithout(jwithout(jclone(args), "requestKey"), "session")
+    cook_request(method, clean) catch {
+        DestructionError { message } => {
+            if method != "validate" { fail destr_err(message) }
+            let invalid = JObj.new()
+            invalid.put("ok", jbool(false))
+            invalid.put("issue", jstr(message))
+            let result = invalid.build()
+            let products = jwith(jobj_empty(), "validation", jclone(result))
+            jwith(move result, "products", move products)
+        }
+    }
+}
+
+priv fn cook_request(method: str, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    if method == "inspectSolid" || method == "compileSolid" {
+        return cook_surface_solid(method, args)?
+    }
+    if method == "describe" {
+        cook_check_keys(args, [], "args")?
+        return cook_reference()?
+    }
+    if method == "material" {
+        cook_check_keys(args, ["name","properties"], "args")?
+        let name = cook_id(jget(args, "name") ?? jnull(), "material")?
+        let props = jget(args, "properties")
+        let values = material_resolve(name, props)?
+        let origin = JObj.new()
+        if values is .Object { keys, .. } {
+            for i in 0u64..keys.len() {
+                let label = if props is .Some(p) && jhas(p, keys[i]) { "overrides" } else { "preset/${name}" }
+                origin.put(keys[i], jstr(label))
+            }
+        }
+        let o = JObj.new()
+        o.put("preset", jstr(name))
+        o.put("values", move values)
+        o.put("origin", origin.build())
+        return o.build()
+    }
+    let source = resolve_cook_source(method, args)?
+    let asm = cook_recipe_read(source)?
+    let base = cook_graph_layout(asm, [])?
+    let cooked = cook_compile_package(asm, base, source)?
+    let out = move cooked.report
+    let products = JObj.new()
+    if method == "inspect" {
+        jset(mut out, "part", cook_inspect_part(asm, base, args)?)
+    } else if method == "connections" {
+        cook_project_joins(mut out, asm, base, args)?
+    } else if method == "compile" || method == "prepare" {
+        if method == "compile" {
+            jset(mut out, "bindingBytes", ju64(cooked.binding.encode().len()))
+            products.put("binding", move cooked.binding)
+            products.put("probe", move cooked.probe)
+        } else {
+            products.put("proxies", jget(cooked.binding, "publication") ?? jobj_empty())
+        }
+        products.put("recipe", cook_recipe_product(asm, source))
+    } else if method != "validate" && method != "create" && method != "edit" && method != "fracture" {
+        fail destr_err("Unknown assembly tool ${method}")
+    }
+    products.put("source", move source)
+    cook_products(mut out, products.build())
+    out
+
+}

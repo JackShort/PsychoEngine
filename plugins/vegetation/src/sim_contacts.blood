@@ -1,0 +1,519 @@
+/// What tramples the plants, and the air and ground around them.
+namespace pe_vegetation
+
+/// Move every world-space coordinate by `delta` metres using Venom `@world_coord`
+/// (`std.WorldCoord.shift_frame`), matching `sim.rs::VegetationState::shift` bit-for-bit!
+@deterministic
+pub fn VegetationState.shift(mut s: VegetationState, delta: [f32; 3]) {
+    s.sync_world_anchor()
+    // `std.WorldPos.shift` subtracts delta, so pass `-delta` to add `delta`.
+    let neg = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
+    let places = s.world_anchor.edit()
+    std.WorldCoord.shift_frame(mut places[0u64], neg)
+
+    s.frame[0u64] = s.frame[0u64] + delta[0u64]
+    s.frame[1u64] = s.frame[1u64] + delta[1u64]
+    s.frame[2u64] = s.frame[2u64] + delta[2u64]
+
+    let wx = s.resolved_wind[0u64]
+    let wz = s.resolved_wind[2u64]
+    let speed = std.f32.sqrt(wx * wx + wz * wz)
+    let dir: [f32; 2] = if speed > 1.0e-4f32 { [wx / speed, wz / speed] } else { [0.9325048f32, 0.3611576f32] }
+    s.front = f32_rem(
+        s.front + (delta[0u64] * dir[0u64] + delta[2u64] * dir[1u64]) * 0.09f32,
+        10.0f32 * VEG_TAU,
+    )
+    s.climate.water = s.climate.water + delta[1u64]
+
+    let rkeys = s.roster.keys_cloned()
+    for i in 0u64..rkeys.len() {
+        if s.roster.get_view(rkeys[i]) is .Some(reg) {
+            let r2 = reg.clone_val()
+            r2.authored_pos[0u64] = r2.authored_pos[0u64] + delta[0u64]
+            r2.authored_pos[1u64] = r2.authored_pos[1u64] + delta[1u64]
+            r2.authored_pos[2u64] = r2.authored_pos[2u64] + delta[2u64]
+            let _ = s.roster.insert(rkeys[i].clone(), move r2)
+        }
+    }
+    for i in 0u64..s.plants.len() {
+        s.plants[i].x = s.plants[i].x + delta[0u64]
+        s.plants[i].z = s.plants[i].z + delta[2u64]
+    }
+    for i in 0u64..s.dormant.len() {
+        s.dormant[i].x = s.dormant[i].x + delta[0u64]
+        s.dormant[i].z = s.dormant[i].z + delta[2u64]
+    }
+    let tkeys = s.tramplers.keys_cloned()
+    for i in 0u64..tkeys.len() {
+        if s.tramplers.get_view(tkeys[i]) is .Some(t) {
+            if t.prev_xz is .Some(xz) {
+                let t2 = t.clone_val()
+                t2.prev_xz = .Some([xz[0u64] + delta[0u64], xz[1u64] + delta[2u64]])
+                let _ = s.tramplers.insert(tkeys[i].clone(), move t2)
+            }
+        }
+    }
+    let bkeys = s.body_prev_xz.keys_cloned()
+    for i in 0u64..bkeys.len() {
+        if s.body_prev_xz.get_view(bkeys[i]) is .Some(xz) {
+            let _ = s.body_prev_xz.insert(bkeys[i].clone(), [xz[0u64] + delta[0u64], xz[1u64] + delta[2u64]])
+        }
+    }
+    for i in 0u64..s.contacts.len() {
+        s.contacts[i].from[0u64] = s.contacts[i].from[0u64] + delta[0u64]
+        s.contacts[i].from[1u64] = s.contacts[i].from[1u64] + delta[2u64]
+        s.contacts[i].to[0u64] = s.contacts[i].to[0u64] + delta[0u64]
+        s.contacts[i].to[1u64] = s.contacts[i].to[1u64] + delta[2u64]
+    }
+    let dvec = pe_math.Vec3.new(delta[0u64], delta[1u64], delta[2u64])
+    let stands = s.stand_entities.edit()
+    for i in 0u64..stands[0u64].len() { stands[0u64][i].origin = stands[0u64][i].origin.add(dvec) }
+    let grown = s.gpu_instances.edit()
+    for i in 0u64..grown[0u64].len() {
+        let inst = grown[0u64][i]
+        inst.shift_pos(delta)
+        grown[0u64][i] = inst
+    }
+    s.gpu_instances_generation = s.gpu_instances_generation.wrapping_add(1u64)
+    for i in 0u64..s.gpu_bend_sources.len() {
+        let src = s.gpu_bend_sources[i]
+        src.shift_xz(delta)
+        s.gpu_bend_sources[i] = src
+    }
+    if !s.bend_volumes.view().is_empty() {
+        let volumes = s.bend_volumes.edit()
+        for i in 0u64..volumes[0u64].len() { volumes[0u64][i] = volumes[0u64][i].shift_xz(delta) }
+    }
+    if !s.bend_grid.view().is_empty() {
+        let grid = s.bend_grid.edit()
+        grid[0u64].shift_frame(delta)
+    }
+    if !s.trample_grid.view().is_empty() || s.persistent_trampling {
+        let trodden = s.trample_grid.edit()
+        trodden[0u64].shift_frame(delta)
+    }
+}
+
+@inline
+priv fn VegetationState.trampler_place(s: VegetationState, authored: [f32; 3]) -> [f32; 3] {
+    [
+        authored[0u64] + s.frame[0u64],
+        authored[1u64] + s.frame[1u64],
+        authored[2u64] + s.frame[2u64],
+    ]
+}
+
+fn VegetationState.resolve_entity_pos(
+    _s: VegetationState,
+    id: str,
+    authored: [f32; 3],
+    physics: VegPhysics,
+    poses: pe_codec.SortedMap<[f32; 3]>,
+) -> [f32; 3] {
+    if physics.bodies.get_view(id) is .Some(p) {
+        return p.translation
+    }
+    if poses.get_view(id) is .Some(t) {
+        return [t[0u64], t[1u64], t[2u64]]
+    }
+    authored
+}
+
+pub fn VegetationState.update_environment_coupling<A: pe_plugin.AtmosphereField>(
+    mut s: VegetationState,
+    tick: u32,
+    stage: VegStage,
+    atmosphere: Option<A>,
+) {
+    let seconds = tick.to_f32() / SIM_HZ
+    let probe = pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+    let w = WeatherSample.sample_with_atmo<A>(probe, seconds, stage.weather, atmosphere)
+    s.resolved_wetness = unit(w.wetness)
+    s.resolved_snow = unit(w.snow_cover)
+
+    if s.climate.wind.enabled {
+        s.resolved_wind = s.climate.wind.actual
+    } else if !s.config.view().wind.enabled {
+        s.resolved_wind = [0.0f32, 0.0f32, 0.0f32]
+    } else if atmosphere is .Some(_) {
+        let c = unit(s.config.view().wind.atmosphere_coupling)
+        let base = s.config.view().wind.baseline
+        s.resolved_wind = [
+            base[0u64] + c * (w.wind_vec[0u64] - base[0u64]),
+            base[1u64] + c * (w.wind_vec[1u64] - base[1u64]),
+            base[2u64] + c * (w.wind_vec[2u64] - base[2u64]),
+        ]
+    } else {
+        let base = s.config.view().wind.baseline
+        let scale = if stage.weather.wind > 0.0f32 { stage.weather.wind } else { 1.0f32 }
+        s.resolved_wind = [base[0u64] * scale, base[1u64] * scale, base[2u64] * scale]
+    }
+}
+
+pub fn VegetationState.update_environment_coupling_services<O: world.PluginServices>(
+    mut s: VegetationState,
+    tick: u32,
+    stage: VegStage,
+    others: O,
+) {
+    let seconds = tick.to_f32() / SIM_HZ
+    let probe = pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+    if world.PluginServices.air(others, probe, seconds) is .Some(atmo) {
+        s.update_environment_coupling<FixedAtmoField>(tick, stage, .Some(FixedAtmoField { sample: atmo }))
+    } else {
+        s.update_environment_coupling<NoAtmosphereField>(tick, stage, Option<NoAtmosphereField>.None)
+    }
+}
+
+/// Direct world-borrowed environment coupling (zero `clone_terrain` per tick).
+pub fn VegetationState.update_environment_coupling_world<O: world.PluginServices>(
+    mut s: VegetationState,
+    tick: u32,
+    weather: VegStageWeather,
+    others: O,
+) {
+    let seconds = tick.to_f32() / SIM_HZ
+    let probe = pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+    let has_atmo = false
+    let w = if world.PluginServices.air(others, probe, seconds) is .Some(atmo) {
+        has_atmo = true
+        WeatherSample.sample_with_atmo<FixedAtmoField>(probe, seconds, weather, .Some(FixedAtmoField { sample: atmo }))
+    } else {
+        WeatherSample.sample_plain(weather)
+    }
+    s.resolved_wetness = unit(w.wetness)
+    s.resolved_snow = unit(w.snow_cover)
+
+    if s.climate.wind.enabled {
+        s.resolved_wind = s.climate.wind.actual
+    } else if !s.config.view().wind.enabled {
+        s.resolved_wind = [0.0f32, 0.0f32, 0.0f32]
+    } else if has_atmo {
+        let c = unit(s.config.view().wind.atmosphere_coupling)
+        let base = s.config.view().wind.baseline
+        s.resolved_wind = [
+            base[0u64] + c * (w.wind_vec[0u64] - base[0u64]),
+            base[1u64] + c * (w.wind_vec[1u64] - base[1u64]),
+            base[2u64] + c * (w.wind_vec[2u64] - base[2u64]),
+        ]
+    } else {
+        let base = s.config.view().wind.baseline
+        let scale = if weather.wind > 0.0f32 { weather.wind } else { 1.0f32 }
+        s.resolved_wind = [base[0u64] * scale, base[1u64] * scale, base[2u64] * scale]
+    }
+}
+
+priv fn VegetationState.resolve_entity_pos_world(
+    _s: VegetationState,
+    id: str,
+    authored: [f32; 3],
+    physics: world.Physics,
+    poses: world.Poses,
+) -> [f32; 3] {
+    if physics.pose(id) is .Some(p) {
+        return p.translation
+    }
+    if poses.get_view(id) is .Some(ap) {
+        return ap.at.translation
+    }
+    authored
+}
+
+/// Zero-allocation pre-physics trampler snapshot reading directly from borrowed `world.Physics` and `world.Poses`.
+pub fn VegetationState.snapshot_pre_physics_tramplers_world(
+    mut s: VegetationState,
+    physics: world.Physics,
+    poses: world.Poses,
+) {
+    if !s.config.view().trampling.enabled { return }
+    let n_tr = s.tramplers.len()
+    for i in 0u64..n_tr {
+        if s.tramplers.key_at(i) is .Some(id_v) && s.tramplers.val_at_view(i) is .Some(t_v) {
+            let authored = s.trampler_place(t_v.authored_pos)
+            let off = t_v.config.offset
+            let pos = s.resolve_entity_pos_world(id_v, authored, physics, poses)
+            let next_xz: [f32; 2] = [pos[0u64] + off[0u64], pos[2u64] + off[2u64]]
+            s.tramplers.with_val_mut(i, |mut t: TramplerRegistration| {
+                t.prev_xz = .Some(next_xz)
+            })
+        }
+    }
+    let n_ref = physics.ref_count()
+    for i in 0u64..n_ref {
+        let .Some(bref) = physics.ref_at(i) else { continue }
+        let .Some(e) = physics.body_at(bref) else { continue }
+        if !e.pose.enabled || !e.body.view().enabled { continue }
+        let xz: [f32; 2] = [e.pose.translation[0u64], e.pose.translation[2u64]]
+        if s.body_prev_xz.index_of(e.id) is .Some(bi) {
+            s.body_prev_xz.with_val_mut(bi, |mut slot: [f32; 2]| {
+                slot[0u64] = xz[0u64]
+                slot[1u64] = xz[1u64]
+            })
+        } else {
+            let _ = s.body_prev_xz.insert(e.id.clone(), xz)
+        }
+    }
+}
+
+/// Zero-clone trampling contact update reading directly from borrowed `world.Terrain`, `world.Physics`, and `world.Poses`.
+pub fn VegetationState.update_trampling_contacts_world(
+    mut s: VegetationState,
+    tick: u32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+) {
+    let recover = if s.config.view().trampling.recover_ticks > 1u32 { s.config.view().trampling.recover_ticks } else { 1u32 }
+    if !s.contacts.is_empty() {
+        let kept = Vec.with_capacity<BendContact>(s.contacts.len())
+        for i in 0u64..s.contacts.len() {
+            if tick.saturating_sub(s.contacts[i].born_tick) < recover {
+                kept.push(s.contacts[i])
+            }
+        }
+        s.contacts = move kept
+    }
+
+    if !s.config.view().trampling.enabled || s.config.view().trampling.strength <= 0.0f32 {
+        s.rebuild_gpu_bend_sources()
+        return
+    }
+
+    let raw_max = s.config.view().budgets.max_bend_contacts.to_u64()
+    let max_contacts = if raw_max < MAX_BEND_CONTACTS { raw_max } else { MAX_BEND_CONTACTS }
+    let global_strength = s.config.view().trampling.strength
+    let radius_scale = s.config.view().trampling.body_radius_scale
+
+    // 1. Explicit `vegetation.Trampler` entities (in-place update, zero key cloning).
+    let n_tr = s.tramplers.len()
+    for i in 0u64..n_tr {
+        if s.contacts.len() >= max_contacts { break }
+        if s.tramplers.key_at(i) is .Some(id_v) && s.tramplers.val_at_view(i) is .Some(t) {
+            let cfg = t.config
+            let authored = s.trampler_place(t.authored_pos)
+            let prev_xz = t.prev_xz
+            let pos = s.resolve_entity_pos_world(id_v, authored, physics, poses)
+            let curr: [f32; 2] = [pos[0u64] + cfg.offset[0u64], pos[2u64] + cfg.offset[2u64]]
+            let contact = step_contact(prev_xz, curr, cfg.radius, cfg.strength * global_strength, cfg.heading, tick, 2.5f32)
+            s.push_or_merge_contact(contact, max_contacts)
+            s.tramplers.with_val_mut(i, |mut tr: TramplerRegistration| {
+                tr.prev_xz = .Some(curr)
+            })
+        }
+    }
+
+    // 2. Automatic trampling from moving physics bodies near the ground (canonical body-ID order
+    // matching `VegPhysics` SortedMap iteration).
+    let has_ground = !(terrain.form is .Void)
+    let n_ref = physics.ref_count()
+    let moving = Vec.new<u64>()
+    for i in 0u64..n_ref {
+        let .Some(bref) = physics.ref_at(i) else { continue }
+        let .Some(e) = physics.body_at(bref) else { continue }
+        if !e.pose.enabled || !e.body.view().enabled { continue }
+        let vx = e.pose.velocity[0u64]
+        let vz = e.pose.velocity[2u64]
+        if vx * vx + vz * vz < 0.01f32 { continue }
+        if s.tramplers.contains(e.id) { continue }
+        moving.push(i)
+    }
+    // Sort moving indices lexicographically by body ID (typically 0..4 bodies) for bit-exact parity.
+    for a in 1u64..moving.len() {
+        let cur = moving[a]
+        let j = a
+        while j > 0u64 {
+            let prev = moving[j - 1u64]
+            let prev_id = match physics.ref_at(prev) {
+                .Some(br) => match physics.body_at(br) { .Some(be) => be.id, .None => "" }
+                .None => ""
+            }
+            let cur_id = match physics.ref_at(cur) {
+                .Some(br) => match physics.body_at(br) { .Some(be) => be.id, .None => "" }
+                .None => ""
+            }
+            if prev_id > cur_id {
+                moving[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        moving[j] = cur
+    }
+    for mi in 0u64..moving.len() {
+        if s.contacts.len() >= max_contacts { break }
+        let .Some(bref) = physics.ref_at(moving[mi]) else { continue }
+        let .Some(e) = physics.body_at(bref) else { continue }
+        let curr: [f32; 2] = [e.pose.translation[0u64], e.pose.translation[2u64]]
+        let ground_y: f32 = if has_ground {
+            match terrain.ground(curr[0u64], curr[1u64]) {
+                .Some(y) => y
+                .None => continue
+            }
+        } else {
+            0.0f32
+        }
+        if std.f32.abs(e.pose.translation[1u64] - ground_y) > 2.5f32 { continue }
+        let he = shape_half_extents(e.body.view().shape)
+        let rx = he[0u64]
+        let rz = he[2u64]
+        let r_raw = (if rx > rz { rx } else { rz }) * radius_scale
+        let radius = if r_raw < 0.15f32 { 0.15f32 } else if r_raw > 4.0f32 { 4.0f32 } else { r_raw }
+        let prev: Option<[f32; 2]> = match s.body_prev_xz.get_view(e.id) {
+            .Some(xz) => .Some([xz[0u64], xz[1u64]])
+            .None => .None
+        }
+        let heading = safe_dir_xz([e.pose.velocity[0u64], e.pose.velocity[2u64]])
+        let contact = step_contact(prev, curr, radius, global_strength, heading, tick, 2.5f32)
+        s.push_or_merge_contact(contact, max_contacts)
+        if s.body_prev_xz.index_of(e.id) is .Some(bi) {
+            s.body_prev_xz.with_val_mut(bi, |mut slot: [f32; 2]| {
+                slot[0u64] = curr[0u64]
+                slot[1u64] = curr[1u64]
+            })
+        } else {
+            let _ = s.body_prev_xz.insert(e.id.clone(), curr)
+        }
+    }
+
+    s.rebuild_gpu_bend_sources()
+}
+
+pub fn VegetationState.snapshot_pre_physics_tramplers(
+    mut s: VegetationState,
+    physics: VegPhysics,
+    poses: pe_codec.SortedMap<[f32; 3]>,
+) {
+    if !s.config.view().trampling.enabled { return }
+    let tkeys = s.tramplers.keys_cloned()
+    for i in 0u64..tkeys.len() {
+        let id = tkeys[i]
+        if s.tramplers.get_view(id) is .Some(t) {
+            let authored = s.trampler_place(t.authored_pos)
+            let pos = s.resolve_entity_pos(id, authored, physics, poses)
+            let t2 = t.clone_val()
+            let off = t2.config.offset
+            t2.prev_xz = .Some([pos[0u64] + off[0u64], pos[2u64] + off[2u64]])
+            let _ = s.tramplers.insert(id.clone(), move t2)
+        }
+    }
+    for i in 0u64..physics.bodies.len() {
+        if physics.bodies.key_at(i) is .Some(id) && physics.bodies.val_at_view(i) is .Some(pose) {
+            if pose.enabled {
+                let _ = s.body_prev_xz.insert(id.to_owned(), [pose.translation[0u64], pose.translation[2u64]])
+            }
+        }
+    }
+}
+
+pub fn VegetationState.push_or_merge_contact(mut s: VegetationState, contact: BendContact, max_contacts: u64) {
+    if s.persistent_trampling {
+        let recovery = s.trample_grid.view().default_recovery_ticks
+        let trodden = s.trample_grid.edit()
+        trodden[0u64].stamp_actor(contact.from, contact.to, contact.radius, contact.strength, contact.heading, recovery)
+    }
+    for i in 0u64..s.contacts.len() {
+        let dx = s.contacts[i].to[0u64] - contact.to[0u64]
+        let dz = s.contacts[i].to[1u64] - contact.to[1u64]
+        if dx * dx + dz * dz < 0.04f32 {
+            s.contacts[i] = contact
+            return
+        }
+    }
+    if s.contacts.len() >= max_contacts {
+        if !s.contacts.is_empty() {
+            let oldest_idx: u64 = 0u64
+            let oldest_tick = s.contacts[0u64].born_tick
+            for i in 1u64..s.contacts.len() {
+                if s.contacts[i].born_tick < oldest_tick {
+                    oldest_tick = s.contacts[i].born_tick
+                    oldest_idx = i
+                }
+            }
+            s.contacts[oldest_idx] = contact
+        }
+    } else {
+        s.contacts.push(contact)
+    }
+}
+
+pub fn VegetationState.update_trampling_contacts(
+    mut s: VegetationState,
+    tick: u32,
+    stage: VegStage,
+    physics: VegPhysics,
+    poses: pe_codec.SortedMap<[f32; 3]>,
+) {
+    let recover = if s.config.view().trampling.recover_ticks > 1u32 { s.config.view().trampling.recover_ticks } else { 1u32 }
+    // Prune fully recovered contacts.
+    let kept = Vec.with_capacity<BendContact>(s.contacts.len())
+    for i in 0u64..s.contacts.len() {
+        if tick.saturating_sub(s.contacts[i].born_tick) < recover {
+            kept.push(s.contacts[i])
+        }
+    }
+    s.contacts = move kept
+
+    if !s.config.view().trampling.enabled || s.config.view().trampling.strength <= 0.0f32 {
+        s.rebuild_gpu_bend_sources()
+        return
+    }
+
+    let raw_max = s.config.view().budgets.max_bend_contacts.to_u64()
+    let max_contacts = if raw_max < MAX_BEND_CONTACTS { raw_max } else { MAX_BEND_CONTACTS }
+    let global_strength = s.config.view().trampling.strength
+    let radius_scale = s.config.view().trampling.body_radius_scale
+
+    // 1. Explicit `vegetation.Trampler` entities.
+    let tkeys = s.tramplers.keys_cloned()
+    for i in 0u64..tkeys.len() {
+        if s.contacts.len() >= max_contacts { break }
+        let id = tkeys[i]
+        if s.tramplers.get_view(id) is .Some(t) {
+            let cfg = t.config
+            let authored = s.trampler_place(t.authored_pos)
+            let prev_xz = t.prev_xz
+            let pos = s.resolve_entity_pos(id, authored, physics, poses)
+            let curr: [f32; 2] = [pos[0u64] + cfg.offset[0u64], pos[2u64] + cfg.offset[2u64]]
+            let contact = step_contact(prev_xz, curr, cfg.radius, cfg.strength * global_strength, cfg.heading, tick, 2.5f32)
+            s.push_or_merge_contact(contact, max_contacts)
+            let t2 = t.clone_val()
+            t2.prev_xz = .Some(curr)
+            let _ = s.tramplers.insert(id.clone(), move t2)
+        }
+    }
+
+    // 2. Automatic trampling from moving physics bodies near the ground.
+    for i in 0u64..physics.bodies.len() {
+        if s.contacts.len() >= max_contacts { break }
+        if physics.bodies.key_at(i) is .Some(id) && physics.bodies.val_at_view(i) is .Some(pose) {
+            if !pose.enabled || s.tramplers.contains(id) { continue }
+            let speed2 = pose.velocity[0u64] * pose.velocity[0u64] + pose.velocity[2u64] * pose.velocity[2u64]
+            if speed2 < 0.01f32 { continue }
+            let curr: [f32; 2] = [pose.translation[0u64], pose.translation[2u64]]
+            let ground_y: f32 = if stage.terrain.has_ground() {
+                match stage.terrain.ground_at(pose.translation, 0.25f32) {
+                    .Some(y) => y
+                    .None => continue
+                }
+            } else {
+                0.0f32
+            }
+            if std.f32.abs(pose.translation[1u64] - ground_y) > 2.5f32 { continue }
+            let rx = pose.half_extents[0u64]
+            let rz = pose.half_extents[2u64]
+            let r_raw = (if rx > rz { rx } else { rz }) * radius_scale
+            let radius = if r_raw < 0.15f32 { 0.15f32 } else if r_raw > 4.0f32 { 4.0f32 } else { r_raw }
+            let prev: Option<[f32; 2]> = match s.body_prev_xz.get_view(id) {
+                .Some(xz) => .Some([xz[0u64], xz[1u64]])
+                .None => .None
+            }
+            let heading = safe_dir_xz([pose.velocity[0u64], pose.velocity[2u64]])
+            let contact = step_contact(prev, curr, radius, global_strength, heading, tick, 2.5f32)
+            s.push_or_merge_contact(contact, max_contacts)
+            let _ = s.body_prev_xz.insert(id.to_owned(), curr)
+        }
+    }
+
+    s.rebuild_gpu_bend_sources()
+}

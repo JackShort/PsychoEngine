@@ -1,0 +1,649 @@
+/// Writes the parts of the physics state as JSON.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Exact `serde_json::to_vec(&Physics)` Serializer for Bit-Exact Fingerprints
+// ---------------------------------------------------------------------------
+
+priv fn push_spring_json(mut jb: JsonBuf, s: Spring) {
+    jb.push_raw("{\"stiffness\":")
+    jb.push_f32(s.stiffness)
+    jb.push_raw(",\"damping\":")
+    jb.push_f32(s.damping)
+    if s.rest != 0.0f32 {
+        jb.push_raw(",\"rest\":")
+        jb.push_f32(s.rest)
+    }
+    if s.max_force != 0.0f32 {
+        jb.push_raw(",\"maxForce\":")
+        jb.push_f32(s.max_force)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn is_identity_quat(q: [f32; 4]) -> bool {
+    q[0u64] == 0.0f32 && q[1u64] == 0.0f32 && q[2u64] == 0.0f32 && q[3u64] == 1.0f32
+}
+
+fn push_joint_kind_json(mut jb: JsonBuf, k: JointKind) {
+    match k {
+        .Ball => jb.push_raw("{\"type\":\"ball\"}")
+        .Distance { distance, spring } => {
+            jb.push_raw("{\"type\":\"distance\",\"distance\":")
+            jb.push_f32(distance)
+            if spring is .Some(sp) {
+                jb.push_raw(",\"spring\":")
+                push_spring_json(mut jb, sp)
+            }
+            jb.push_byte(125u8)
+        }
+        .Rope { length } => {
+            jb.push_raw("{\"type\":\"rope\",\"length\":")
+            jb.push_f32(length)
+            jb.push_byte(125u8)
+        }
+        .Hinge { axis_a, axis_b, motor_speed, max_torque, limits, spring } => {
+            jb.push_raw("{\"type\":\"hinge\",\"axisA\":")
+            jb.push_f32_3(axis_a)
+            jb.push_raw(",\"axisB\":")
+            jb.push_f32_3(axis_b)
+            jb.push_raw(",\"motorSpeed\":")
+            jb.push_f32(motor_speed)
+            jb.push_raw(",\"maxTorque\":")
+            jb.push_f32(max_torque)
+            if limits is .Some(lim) {
+                jb.push_raw(",\"limits\":")
+                jb.push_f32_2(lim)
+            }
+            if spring is .Some(sp) {
+                jb.push_raw(",\"spring\":")
+                push_spring_json(mut jb, sp)
+            }
+            jb.push_byte(125u8)
+        }
+        .Fixed { rotation } => {
+            jb.push_raw("{\"type\":\"fixed\",\"rotation\":")
+            jb.push_f32_4(rotation)
+            jb.push_byte(125u8)
+        }
+        .Slider { axis_b, rotation, limits, motor_speed, max_force, spring } => {
+            jb.push_raw("{\"type\":\"slider\",\"axisB\":")
+            jb.push_f32_3(axis_b)
+            if !is_identity_quat(rotation) {
+                jb.push_raw(",\"rotation\":")
+                jb.push_f32_4(rotation)
+            }
+            if limits is .Some(lim) {
+                jb.push_raw(",\"limits\":")
+                jb.push_f32_2(lim)
+            }
+            if motor_speed != 0.0f32 {
+                jb.push_raw(",\"motorSpeed\":")
+                jb.push_f32(motor_speed)
+            }
+            if max_force != 0.0f32 {
+                jb.push_raw(",\"maxForce\":")
+                jb.push_f32(max_force)
+            }
+            if spring is .Some(sp) {
+                jb.push_raw(",\"spring\":")
+                push_spring_json(mut jb, sp)
+            }
+            jb.push_byte(125u8)
+        }
+        .ConeTwist { axis_a, axis_b, swing, twist, spring, target } => {
+            jb.push_raw("{\"type\":\"coneTwist\",\"axisA\":")
+            jb.push_f32_3(axis_a)
+            jb.push_raw(",\"axisB\":")
+            jb.push_f32_3(axis_b)
+            jb.push_raw(",\"swing\":")
+            jb.push_f32(swing)
+            if twist is .Some(tw) {
+                jb.push_raw(",\"twist\":")
+                jb.push_f32_2(tw)
+            }
+            if spring is .Some(sp) {
+                jb.push_raw(",\"spring\":")
+                push_spring_json(mut jb, sp)
+            }
+            if target is .Some(tq) {
+                jb.push_raw(",\"target\":")
+                jb.push_f32_4(tq)
+            }
+            jb.push_byte(125u8)
+        }
+    }
+}
+
+priv fn push_joint_json(mut jb: JsonBuf, j: Joint) {
+    jb.push_byte(123u8)
+    let first: bool = true
+    if j.id is .Some(jid) {
+        jb.push_raw("\"id\":")
+        jb.push_str(jid)
+        first = false
+    }
+    if !first { jb.push_byte(44u8) }
+    jb.push_raw("\"a\":")
+    jb.push_str(j.a)
+    jb.push_raw(",\"b\":")
+    jb.push_str(j.b)
+    jb.push_raw(",\"anchorA\":")
+    jb.push_f32_3(j.anchor_a)
+    jb.push_raw(",\"anchorB\":")
+    jb.push_f32_3(j.anchor_b)
+    jb.push_raw(",\"kind\":")
+    push_joint_kind_json(mut jb, j.kind)
+    jb.push_raw(",\"contacts\":")
+    jb.push_bool(j.contacts)
+    if !j.enabled {
+        jb.push_raw(",\"enabled\":false")
+    }
+    if j.break_force is .Some(bf) {
+        jb.push_raw(",\"breakForce\":")
+        jb.push_f32(bf)
+    }
+    if j.break_torque is .Some(bt) {
+        jb.push_raw(",\"breakTorque\":")
+        jb.push_f32(bt)
+    }
+    jb.push_byte(125u8)
+}
+
+fn push_shape_json(mut jb: JsonBuf, s: Shape) {
+    match s {
+        .Sphere { radius } => {
+            jb.push_raw("{\"type\":\"sphere\",\"radius\":")
+            jb.push_f32(radius)
+            jb.push_byte(125u8)
+        }
+        .Box { half_extents } => {
+            jb.push_raw("{\"type\":\"box\",\"halfExtents\":")
+            jb.push_f32_3(half_extents)
+            jb.push_byte(125u8)
+        }
+        .Capsule { radius, half_height } => {
+            jb.push_raw("{\"type\":\"capsule\",\"radius\":")
+            jb.push_f32(radius)
+            jb.push_raw(",\"halfHeight\":")
+            jb.push_f32(half_height)
+            jb.push_byte(125u8)
+        }
+        .Cylinder { radius, half_height, center, axis } => {
+            jb.push_raw("{\"type\":\"cylinder\",\"radius\":")
+            jb.push_f32(radius)
+            jb.push_raw(",\"halfHeight\":")
+            jb.push_f32(half_height)
+            if !is_centered_f32(center) {
+                jb.push_raw(",\"center\":")
+                jb.push_f32_3(center)
+            }
+            if !is_upright_axis(axis) {
+                jb.push_raw(",\"axis\":")
+                jb.push_f32_3(axis)
+            }
+            jb.push_byte(125u8)
+        }
+        .Cone { radius, half_height, center, axis } => {
+            jb.push_raw("{\"type\":\"cone\",\"radius\":")
+            jb.push_f32(radius)
+            jb.push_raw(",\"halfHeight\":")
+            jb.push_f32(half_height)
+            if !is_centered_f32(center) {
+                jb.push_raw(",\"center\":")
+                jb.push_f32_3(center)
+            }
+            if !is_upright_axis(axis) {
+                jb.push_raw(",\"axis\":")
+                jb.push_f32_3(axis)
+            }
+            jb.push_byte(125u8)
+        }
+        .Mesh { vertices, triangles } => {
+            jb.push_raw("{\"type\":\"mesh\"")
+            push_surface_json(mut jb, vertices.view_of(), triangles.view_of())
+        }
+        .Convex { vertices, triangles } => {
+            jb.push_raw("{\"type\":\"convex\"")
+            push_surface_json(mut jb, vertices.view_of(), triangles.view_of())
+        }
+        .Compound { parts } => {
+            jb.push_raw("{\"type\":\"compound\",\"parts\":[")
+            for i in 0u64..parts.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                push_shape_json(mut jb, parts[i])
+            }
+            jb.push_raw("]}")
+        }
+    }
+}
+
+priv fn push_surface_json(mut jb: JsonBuf, vertices: [[f32; 3]], triangles: [[u16; 3]]) {
+    jb.push_raw(",\"vertices\":[")
+    for i in 0u64..vertices.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_f32_3(vertices[i])
+    }
+    jb.push_raw("],\"triangles\":[")
+    for i in 0u64..triangles.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_u16_3(triangles[i])
+    }
+    jb.push_raw("]}")
+}
+
+/// Default fields emitted by a sealed player document and by a body snapshot.
+pub fn Body.default_json() -> str {
+    let out = JsonBuf.with_capacity(384u64)
+    push_body_json(mut out,Body.default())
+    out.into_str()
+}
+
+fn push_body_json(mut jb: JsonBuf, b: Body) {
+    jb.push_raw("{\"kind\":")
+    match b.kind {
+        .Static => jb.push_raw("\"static\"")
+        .Dynamic => jb.push_raw("\"dynamic\"")
+        .Kinematic => jb.push_raw("\"kinematic\"")
+    }
+    jb.push_raw(",\"shape\":")
+    push_shape_json(mut jb, b.shape)
+    jb.push_raw(",\"enabled\":")
+    jb.push_bool(b.enabled)
+    jb.push_raw(",\"sensor\":")
+    jb.push_bool(b.sensor)
+    jb.push_raw(",\"layer\":")
+    jb.push_u32(b.layer)
+    jb.push_raw(",\"mask\":")
+    jb.push_u32(b.mask)
+    if b.group != 0u32 {
+        jb.push_raw(",\"group\":")
+        jb.push_u32(b.group)
+    }
+    jb.push_raw(",\"terrain\":")
+    jb.push_bool(b.terrain)
+    jb.push_raw(",\"mass\":")
+    jb.push_f32(b.mass)
+    if b.inertia is .Some(in_v) {
+        jb.push_raw(",\"inertia\":")
+        jb.push_f32_3(in_v)
+    }
+    if b.inertia_orientation is .Some(io_q) {
+        jb.push_raw(",\"inertiaOrientation\":")
+        jb.push_f32_4(io_q)
+    }
+    if b.center_of_mass[0u64] != 0.0f32 || b.center_of_mass[1u64] != 0.0f32 || b.center_of_mass[2u64] != 0.0f32 {
+        jb.push_raw(",\"centerOfMass\":")
+        jb.push_f32_3(b.center_of_mass)
+    }
+    jb.push_raw(",\"friction\":")
+    jb.push_f32(b.friction)
+    jb.push_raw(",\"restitution\":")
+    jb.push_f32(b.restitution)
+    jb.push_raw(",\"gravityScale\":")
+    jb.push_f32(b.gravity_scale)
+    jb.push_raw(",\"linearDamping\":")
+    jb.push_f32(b.linear_damping)
+    jb.push_raw(",\"angularDamping\":")
+    jb.push_f32(b.angular_damping)
+    jb.push_raw(",\"velocity\":")
+    jb.push_f32_3(b.velocity)
+    jb.push_raw(",\"angularVelocity\":")
+    jb.push_f32_3(b.angular_velocity)
+    jb.push_raw(",\"lockRotation\":")
+    jb.push_bool(b.lock_rotation)
+    jb.push_raw(",\"ccd\":")
+    jb.push_bool(b.ccd)
+    jb.push_raw(",\"canSleep\":")
+    jb.push_bool(b.can_sleep)
+    jb.push_raw(",\"buoyancy\":")
+    jb.push_f32(b.buoyancy)
+    if b.surface is .Some(sf) {
+        jb.push_raw(",\"surface\":")
+        jb.push_str(sf)
+    }
+    if !b.part_surfaces.is_empty() {
+        jb.push_raw(",\"partSurfaces\":[")
+        for i in 0u64..b.part_surfaces.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            match b.part_surfaces[i] {
+                .Some(s) => jb.push_str(s)
+                .None => jb.push_raw("null")
+            }
+        }
+        jb.push_byte(93u8)
+    }
+    if !b.surfaces.is_empty() {
+        jb.push_raw(",\"surfaces\":[")
+        for i in 0u64..b.surfaces.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(b.surfaces[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if !b.triangle_surfaces.is_empty() {
+        jb.push_raw(",\"triangleSurfaces\":[")
+        for i in 0u64..b.triangle_surfaces.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_u16(b.triangle_surfaces[i])
+        }
+        jb.push_byte(93u8)
+    }
+    for i in 0u64..b.triangle_sections.len() {
+        jb.push_raw(if i == 0u64 { ",\"triangleSections\":[" } else { "," })
+        jb.push_u16(b.triangle_sections[i])
+    }
+    if !b.triangle_sections.is_empty() { jb.push_byte(93u8) }
+    if b.separate_sections { jb.push_raw(",\"separateSections\":true") }
+    if !b.uvs.is_empty() {
+        jb.push_raw(",\"uvs\":[")
+        for i in 0u64..b.uvs.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_f32_2(b.uvs[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if b.frame is .Some(fr) {
+        jb.push_raw(",\"frame\":")
+        jb.push_str(fr)
+    }
+    jb.push_byte(125u8)
+}
+
+/// `[[version,[[[x,y,z],[x,y,z]],...]],...]`
+priv fn push_changes_json(mut jb: JsonBuf, changes: Vec<ShapeChange>) {
+    jb.push_byte(91u8)
+    for i in 0u64..changes.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_byte(91u8)
+        jb.push_u64(changes[i].version)
+        jb.push_raw(",[")
+        for k in 0u64..changes[i].boxes.len() {
+            jb.push_raw(if k == 0u64 { "[" } else { ",[" })
+            jb.push_f32_3(changes[i].boxes[k][0u64])
+            jb.push_byte(44u8)
+            jb.push_f32_3(changes[i].boxes[k][1u64])
+            jb.push_byte(93u8)
+        }
+        jb.push_raw("]]")
+    }
+    jb.push_byte(93u8)
+}
+
+priv fn push_hit_json(mut jb: JsonBuf, h: Hit) {
+    jb.push_raw("{\"id\":")
+    jb.push_str(h.id)
+    jb.push_raw(",\"sensor\":")
+    jb.push_bool(h.sensor)
+    jb.push_raw(",\"point\":")
+    jb.push_f32_3(h.point)
+    jb.push_raw(",\"normal\":")
+    jb.push_f32_3(h.normal)
+    jb.push_raw(",\"distance\":")
+    jb.push_f32(h.distance)
+    jb.push_raw(",\"fraction\":")
+    jb.push_f32(h.fraction)
+    jb.push_raw(",\"penetration\":")
+    jb.push_f32(h.penetration)
+    if h.surface is .Some(sf) {
+        jb.push_raw(",\"surface\":")
+        jb.push_str(sf)
+    }
+    if h.triangle is .Some(tr) {
+        jb.push_raw(",\"triangle\":")
+        jb.push_u32(tr)
+    }
+    if h.part is .Some(pt) {
+        jb.push_raw(",\"part\":")
+        jb.push_u16(pt)
+    }
+    if h.section is .Some(n) {
+        jb.push_raw(",\"section\":")
+        jb.push_u32(n)
+    }
+    if h.uv is .Some(uv) {
+        jb.push_raw(",\"uv\":")
+        jb.push_f32_2(uv)
+    }
+    if h.hit_region is .Some(reg) {
+        jb.push_raw(",\"region\":")
+        jb.push_str(reg)
+    }
+    if h.bone is .Some(bn) {
+        jb.push_raw(",\"bone\":")
+        jb.push_str(bn)
+    }
+    jb.push_byte(125u8)
+}
+
+/// Hits as JSON text with the names of `main`, for the answers to a script.
+pub fn hits_json(hits: [Hit]) -> str {
+    let jb = JsonBuf.with_capacity(64u64 + hits.len() * 256u64)
+    jb.push_byte(91u8)
+    for i in 0u64..hits.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_hit_json(mut jb, hits[i])
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+fn push_movement_json(mut jb: JsonBuf, m: Movement) {
+    jb.push_raw("{\"translation\":")
+    jb.push_f32_3(m.translation)
+    if m.rotation is .Some(rq) {
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(rq)
+    }
+    jb.push_raw(",\"displacement\":")
+    jb.push_f32_3(m.displacement)
+    jb.push_raw(",\"grounded\":")
+    jb.push_bool(m.grounded)
+    jb.push_raw(",\"support\":")
+    match m.support {
+        .Some(sup) => jb.push_str(sup)
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"normal\":")
+    jb.push_f32_3(m.normal)
+    jb.push_raw(",\"stepped\":")
+    jb.push_bool(m.stepped)
+    jb.push_raw(",\"blocked\":")
+    jb.push_bool(m.blocked)
+    jb.push_raw(",\"hits\":[")
+    for i in 0u64..m.hits.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_hit_json(mut jb, m.hits[i])
+    }
+    jb.push_raw("]}")
+}
+
+priv fn push_wheel_json(mut jb: JsonBuf, w: Wheel) {
+    jb.push_raw("{\"mount\":")
+    jb.push_f32_3(w.mount)
+    jb.push_raw(",\"axis\":")
+    jb.push_f32_3(w.axis)
+    jb.push_raw(",\"forward\":")
+    jb.push_f32_3(w.forward)
+    jb.push_raw(",\"radius\":")
+    jb.push_f32(w.radius)
+    jb.push_raw(",\"restLength\":")
+    jb.push_f32(w.rest_length)
+    if w.landing_window > 0.0f32 {
+        jb.push_raw(",\"landingWindow\":")
+        jb.push_f32(w.landing_window)
+    }
+    if w.mask != std.u32.MAX {
+        jb.push_raw(",\"mask\":")
+        jb.push_u32(w.mask)
+    }
+    jb.push_raw(",\"stiffness\":")
+    jb.push_f32(w.stiffness)
+    jb.push_raw(",\"damping\":")
+    jb.push_f32(w.damping)
+    jb.push_raw(",\"friction\":")
+    jb.push_f32(w.friction)
+    jb.push_raw(",\"drive\":")
+    jb.push_f32(w.drive)
+    jb.push_raw(",\"brake\":")
+    jb.push_f32(w.brake)
+    jb.push_byte(125u8)
+}
+
+priv fn push_wheel_contact_json(mut jb: JsonBuf, wc: WheelContact) {
+    jb.push_raw("{\"hit\":")
+    match wc.hit {
+        .Some(h) => push_hit_json(mut jb, h)
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"center\":")
+    jb.push_f32_3(wc.center)
+    jb.push_raw(",\"compression\":")
+    jb.push_f32(wc.compression)
+    jb.push_raw(",\"forwardSpeed\":")
+    jb.push_f32(wc.forward_speed)
+    jb.push_raw(",\"lateralSpeed\":")
+    jb.push_f32(wc.lateral_speed)
+    jb.push_raw(",\"force\":")
+    jb.push_f32_3(wc.force)
+    jb.push_byte(125u8)
+}
+
+fn push_pose_json(mut jb: JsonBuf, p: Pose) {
+    jb.push_raw("{\"translation\":")
+    jb.push_f32_3(p.translation)
+    jb.push_raw(",\"rotation\":")
+    jb.push_f32_4(p.rotation)
+    jb.push_raw(",\"velocity\":")
+    jb.push_f32_3(p.velocity)
+    jb.push_raw(",\"angularVelocity\":")
+    jb.push_f32_3(p.angular_velocity)
+    jb.push_raw(",\"enabled\":")
+    jb.push_bool(p.enabled)
+    jb.push_raw(",\"sleeping\":")
+    jb.push_bool(p.sleeping)
+    jb.push_raw(",\"grounded\":")
+    jb.push_bool(p.grounded)
+    jb.push_raw(",\"support\":")
+    match p.support {
+        .Some(sup) => jb.push_str(sup)
+        .None => jb.push_raw("null")
+    }
+    if p.frame is .Some(fr) {
+        jb.push_raw(",\"frame\":")
+        jb.push_str(fr)
+    }
+    if p.movement is .Some(mv) {
+        jb.push_raw(",\"movement\":")
+        push_movement_json(mut jb, mv)
+    }
+    if !p.wheels.is_empty() {
+        jb.push_raw(",\"wheels\":[")
+        for i in 0u64..p.wheels.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_wheel_contact_json(mut jb, p.wheels[i])
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_character_move_json(mut jb: JsonBuf, m: CharacterMove) {
+    jb.push_raw("{\"displacement\":")
+    jb.push_f32_3(m.displacement)
+    jb.push_raw(",\"stepHeight\":")
+    jb.push_f32(m.step_height)
+    jb.push_raw(",\"snapDistance\":")
+    jb.push_f32(m.snap_distance)
+    jb.push_raw(",\"maxSlopeDegrees\":")
+    jb.push_f32(m.max_slope_degrees)
+    jb.push_raw(",\"carry\":")
+    jb.push_bool(m.carry)
+    if m.carry_rotation {
+        jb.push_raw(",\"carryRotation\":true")
+    }
+    if m.local_space {
+        jb.push_raw(",\"localSpace\":true")
+    }
+    jb.push_raw(",\"maxSlides\":")
+    jb.push_u8(m.max_slides)
+    jb.push_byte(125u8)
+}
+
+fn push_contact_event_json(mut jb: JsonBuf, e: ContactEvent) {
+    jb.push_raw("{\"a\":")
+    jb.push_str(e.a)
+    jb.push_raw(",\"b\":")
+    jb.push_str(e.b)
+    jb.push_raw(",\"phase\":")
+    match e.phase {
+        .Begin => jb.push_raw("\"begin\"")
+        .Stay => jb.push_raw("\"stay\"")
+        .End => jb.push_raw("\"end\"")
+    }
+    jb.push_raw(",\"sensor\":")
+    jb.push_bool(e.sensor)
+    jb.push_raw(",\"point\":")
+    jb.push_f32_3(e.point)
+    jb.push_raw(",\"normal\":")
+    jb.push_f32_3(e.normal)
+    jb.push_raw(",\"penetration\":")
+    jb.push_f32(e.penetration)
+    jb.push_raw(",\"impulse\":")
+    jb.push_f32(e.impulse)
+    if e.tangent_impulse != 0.0f32 {
+        jb.push_raw(",\"tangentImpulse\":")
+        jb.push_f32(e.tangent_impulse)
+    }
+    if e.closing_speed != 0.0f32 {
+        jb.push_raw(",\"closingSpeed\":")
+        jb.push_f32(e.closing_speed)
+    }
+    if e.tangent_speed != 0.0f32 {
+        jb.push_raw(",\"tangentSpeed\":")
+        jb.push_f32(e.tangent_speed)
+    }
+    if e.part_a is .Some(pa) {
+        jb.push_raw(",\"partA\":")
+        jb.push_u16(pa)
+    }
+    if e.part_b is .Some(pb) {
+        jb.push_raw(",\"partB\":")
+        jb.push_u16(pb)
+    }
+    if e.surface_a is .Some(sa) {
+        jb.push_raw(",\"surfaceA\":")
+        jb.push_str(sa)
+    }
+    if e.surface_b is .Some(sb) {
+        jb.push_raw(",\"surfaceB\":")
+        jb.push_str(sb)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_cached_manifold_json(mut jb: JsonBuf, m: CachedManifold) {
+    jb.push_raw("{\"a\":")
+    jb.push_str(m.a)
+    jb.push_raw(",\"b\":")
+    jb.push_str(m.b)
+    jb.push_raw(",\"normal\":")
+    jb.push_f32_3(m.normal)
+    jb.push_raw(",\"points\":[")
+    for i in 0u64..m.points.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let pt = m.points[i]
+        jb.push_raw("{\"localA\":")
+        jb.push_f32_3(pt.local_a)
+        jb.push_raw(",\"localB\":")
+        jb.push_f32_3(pt.local_b)
+        jb.push_raw(",\"feature\":")
+        jb.push_u64(pt.feature)
+        jb.push_raw(",\"normalImpulse\":")
+        jb.push_f32(pt.normal_impulse)
+        jb.push_raw(",\"tangentImpulse\":")
+        jb.push_f32_3(pt.tangent_impulse)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+}

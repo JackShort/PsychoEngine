@@ -1,0 +1,499 @@
+/// A bone hierarchy with its pose, two-bone reach and damped springs.
+namespace pe_animation
+
+// ============================================================================
+// Shared Hierarchical Skeleton (`RigHierarchy`) & Evaluatable Pose (`RigPose`)
+// ============================================================================
+
+/// Topological skeleton hierarchy (`parent[i] < i`, `-1` for root) shared by Pose Warping
+/// and Control Rig / Multi-Effector Full-Body PBIK.
+pub struct RigHierarchy {
+    pub names: Vec<str>
+    pub parents: Vec<i32>
+    pub rest_local_pos: Vec<[f32; 3]>
+    pub rest_local_rot: Vec<[f32; 4]>
+    pub rest_global_pos: Vec<[f32; 3]>
+    pub rest_global_rot: Vec<[f32; 4]>
+    pub bone_lengths: Vec<f32>
+}
+
+@deterministic
+pub fn RigHierarchy.new(
+    move names: Vec<str>,
+    move parents: Vec<i32>,
+    move rest_local_pos: Vec<[f32; 3]>,
+    move rest_local_rot: Vec<[f32; 4]>,
+) -> RigHierarchy {
+    let n = parents.len()
+    let (gpos, grot) = compute_skeleton_fk(parents.view_of(), rest_local_pos.view_of(), rest_local_rot.view_of())
+    let lengths = Vec.filled<f32>(n, 0.0f32)
+    for i in 0u64..n {
+        let p = parents[i]
+        if p >= 0i32 && p.to_u64() < i {
+            lengths[i] = length3(sub3(gpos[i], gpos[p.to_u64()]))
+        }
+    }
+    RigHierarchy {
+        names: move names
+        parents: move parents
+        rest_local_pos: move rest_local_pos
+        rest_local_rot: move rest_local_rot
+        rest_global_pos: move gpos
+        rest_global_rot: move grot
+        bone_lengths: move lengths
+    }
+}
+
+pub fn RigHierarchy.clone_hierarchy(h: RigHierarchy) -> RigHierarchy {
+    let names = Vec.with_capacity<str>(h.names.len())
+    for i in 0u64..h.names.len() { names.push(h.names[i].clone()) }
+    let parents = Vec.with_capacity<i32>(h.parents.len())
+    for i in 0u64..h.parents.len() { parents.push(h.parents[i]) }
+    RigHierarchy {
+        names: move names
+        parents: move parents
+        rest_local_pos: clone_vec_v3(h.rest_local_pos.view_of())
+        rest_local_rot: clone_vec_v4(h.rest_local_rot.view_of())
+        rest_global_pos: clone_vec_v3(h.rest_global_pos.view_of())
+        rest_global_rot: clone_vec_v4(h.rest_global_rot.view_of())
+        bone_lengths: clone_vec_f32(h.bone_lengths.view_of())
+    }
+}
+
+pub fn RigHierarchy.find_bone(h: RigHierarchy, name: str) -> Option<u32> {
+    for i in 0u64..h.names.len() {
+        if h.names[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Appends a child bone (e.g., ponytail, cape, weapon socket) to a `RigHierarchy` and returns its bone index.
+@deterministic
+pub fn RigHierarchy.add_bone(
+    mut h: RigHierarchy,
+    name: str,
+    parent: i32,
+    local_pos: [f32; 3],
+    local_rot: [f32; 4],
+) -> u32 {
+    let idx = h.parents.len()
+    let lr = qnorm(local_rot)
+    let (gp, gr, blen) = if parent >= 0i32 && parent.to_u64() < idx {
+        let pu = parent.to_u64()
+        let p = add3(h.rest_global_pos[pu], rot3(h.rest_global_rot[pu], local_pos))
+        let r = qnorm(qmul(h.rest_global_rot[pu], lr))
+        (p, r, length3(sub3(p, h.rest_global_pos[pu])))
+    } else {
+        (local_pos, lr, 0.0f32)
+    }
+    h.names.push(name.clone())
+    h.parents.push(parent)
+    h.rest_local_pos.push(local_pos)
+    h.rest_local_rot.push(lr)
+    h.rest_global_pos.push(gp)
+    h.rest_global_rot.push(gr)
+    h.bone_lengths.push(blen)
+    idx.to_u32()
+}
+
+/// Canonical 22-bone humanoid rig (pelvis, 3 spine + neck/head, L/R arms with forearm twist,
+/// L/R legs, and ponytail spring chain) for tests, presets, and Control Rig authoring.
+///
+/// Indices:
+/// `0: pelvis`, `1: spine_01`, `2: spine_02`, `3: chest`, `4: neck`, `5: head`,
+/// `6: l_clavicle`, `7: l_upper_arm`, `8: l_forearm`, `9: l_hand`, `10: l_forearm_twist`,
+/// `11: r_clavicle`, `12: r_upper_arm`, `13: r_forearm`, `14: r_hand`, `15: r_forearm_twist`,
+/// `16: l_thigh`, `17: l_shin`, `18: l_foot`,
+/// `19: r_thigh`, `20: r_shin`, `21: r_foot`
+@deterministic
+pub fn RigHierarchy.humanoid_22() -> RigHierarchy {
+    let names: Vec<str> = [
+        "pelvis", "spine_01", "spine_02", "chest", "neck", "head",
+        "l_clavicle", "l_upper_arm", "l_forearm", "l_hand", "l_forearm_twist",
+        "r_clavicle", "r_upper_arm", "r_forearm", "r_hand", "r_forearm_twist",
+        "l_thigh", "l_shin", "l_foot",
+        "r_thigh", "r_shin", "r_foot",
+    ]
+    let parents: Vec<i32> = [
+        -1i32, 0i32, 1i32, 2i32, 3i32, 4i32,
+        3i32, 6i32, 7i32, 8i32, 8i32,
+        3i32, 11i32, 12i32, 13i32, 13i32,
+        0i32, 16i32, 17i32,
+        0i32, 19i32, 20i32,
+    ]
+    let rest_local_pos: Vec<[f32; 3]> = [
+        [0.0f32, 0.95f32, 0.0f32],    // 0 pelvis
+        [0.0f32, 0.16f32, 0.0f32],    // 1 spine_01 (y=1.11)
+        [0.0f32, 0.17f32, 0.0f32],    // 2 spine_02 (y=1.28)
+        [0.0f32, 0.17f32, 0.0f32],    // 3 chest    (y=1.45)
+        [0.0f32, 0.14f32, 0.0f32],    // 4 neck     (y=1.59)
+        [0.0f32, 0.13f32, 0.0f32],    // 5 head     (y=1.72)
+        [-0.08f32, 0.02f32, 0.0f32],  // 6 l_clavicle
+        [-0.12f32, -0.02f32, 0.0f32], // 7 l_upper_arm (-0.20, 1.45, 0)
+        [-0.30f32, 0.0f32, 0.0f32],   // 8 l_forearm   (-0.50, 1.45, 0)
+        [-0.28f32, 0.0f32, 0.0f32],   // 9 l_hand      (-0.78, 1.45, 0)
+        [-0.14f32, 0.0f32, 0.0f32],   // 10 l_forearm_twist
+        [0.08f32, 0.02f32, 0.0f32],   // 11 r_clavicle
+        [0.12f32, -0.02f32, 0.0f32],  // 12 r_upper_arm (+0.20, 1.45, 0)
+        [0.30f32, 0.0f32, 0.0f32],    // 13 r_forearm   (+0.50, 1.45, 0)
+        [0.28f32, 0.0f32, 0.0f32],    // 14 r_hand      (+0.78, 1.45, 0)
+        [0.14f32, 0.0f32, 0.0f32],    // 15 r_forearm_twist
+        [-0.10f32, -0.03f32, 0.0f32], // 16 l_thigh (-0.10, 0.92, 0)
+        [0.0f32, -0.44f32, 0.0f32],   // 17 l_shin  (-0.10, 0.48, 0)
+        [0.0f32, -0.43f32, 0.0f32],   // 18 l_foot  (-0.10, 0.05, 0)
+        [0.10f32, -0.03f32, 0.0f32],  // 19 r_thigh (+0.10, 0.92, 0)
+        [0.0f32, -0.44f32, 0.0f32],   // 20 r_shin  (+0.10, 0.48, 0)
+        [0.0f32, -0.43f32, 0.0f32],   // 21 r_foot  (+0.10, 0.05, 0)
+    ]
+    let rest_local_rot = Vec.filled<[f32; 4]>(22u64, IDENTITY)
+    RigHierarchy.new(move names, move parents, move rest_local_pos, move rest_local_rot)
+}
+
+pub fn RigHierarchy.encode(h: RigHierarchy, mut w: BinWriter) {
+    w.u32(h.names.len().to_u32())
+    for i in 0u64..h.names.len() { w.str(h.names[i]) }
+    w.u32(h.parents.len().to_u32())
+    for i in 0u64..h.parents.len() { w.u32(h.parents[i].to_u32()) }
+    w.vec_v3(h.rest_local_pos.view_of())
+    w.vec_v4(h.rest_local_rot.view_of())
+}
+
+pub fn RigHierarchy.decode(mut r: BinReader, data: [u8]) -> RigHierarchy fails { AnimError } {
+    let nn = r.seq_len(data, 4u64)?
+    let names = Vec.with_capacity<str>(nn)
+    for _ in 0u64..nn { names.push(r.string(data, MAX_STRING_LEN)?) }
+    let np = r.seq_len(data, 4u64)?
+    let parents = Vec.with_capacity<i32>(np)
+    for _ in 0u64..np { parents.push(r.u32(data)?.to_i32()) }
+    let rlp = r.vec_v3(data)?
+    let rlr = r.vec_v4(data)?
+    if names.len() != parents.len() || rlp.len() != parents.len() || rlr.len() != parents.len() {
+        fail anim_err("RigHierarchy decode: mismatched bone arrays")
+    }
+    RigHierarchy.new(move names, move parents, move rlp, move rlr)
+}
+
+/// Evaluatable hierarchical bone pose (both local and component-space global transforms).
+pub struct RigPose {
+    pub local_pos: Vec<[f32; 3]>
+    pub local_rot: Vec<[f32; 4]>
+    pub global_pos: Vec<[f32; 3]>
+    pub global_rot: Vec<[f32; 4]>
+}
+
+@deterministic
+pub fn RigPose.from_rest(h: view RigHierarchy) -> RigPose {
+    RigPose {
+        local_pos: clone_vec_v3(h.rest_local_pos.view_of())
+        local_rot: clone_vec_v4(h.rest_local_rot.view_of())
+        global_pos: clone_vec_v3(h.rest_global_pos.view_of())
+        global_rot: clone_vec_v4(h.rest_global_rot.view_of())
+    }
+}
+
+pub fn RigPose.empty() -> RigPose {
+    RigPose {
+        local_pos: Vec.new<[f32; 3]>()
+        local_rot: Vec.new<[f32; 4]>()
+        global_pos: Vec.new<[f32; 3]>()
+        global_rot: Vec.new<[f32; 4]>()
+    }
+}
+
+pub fn RigPose.clone_pose(p: RigPose) -> RigPose {
+    RigPose {
+        local_pos: clone_vec_v3(p.local_pos.view_of())
+        local_rot: clone_vec_v4(p.local_rot.view_of())
+        global_pos: clone_vec_v3(p.global_pos.view_of())
+        global_rot: clone_vec_v4(p.global_rot.view_of())
+    }
+}
+
+/// Zero-allocation in-place forward kinematics updating `global_pos` and `global_rot`.
+@deterministic
+pub fn RigPose.recompute_fk(mut p: RigPose, parents: [i32]) {
+    let n = parents.len()
+    for i in 0u64..n {
+        let lp = if i < p.local_pos.len() { p.local_pos[i] } else { ZERO_V3 }
+        let lr = if i < p.local_rot.len() { qnorm(p.local_rot[i]) } else { IDENTITY }
+        let par = parents[i]
+        if par < 0i32 || par.to_u64() >= i {
+            p.global_pos[i] = lp
+            p.global_rot[i] = lr
+        } else {
+            let pu = par.to_u64()
+            p.global_pos[i] = add3(p.global_pos[pu], rot3(p.global_rot[pu], lp))
+            p.global_rot[i] = qnorm(qmul(p.global_rot[pu], lr))
+        }
+    }
+}
+
+/// Synchronizes `local_rot` (and root `local_pos`) from modified `global_rot` / `global_pos`.
+@deterministic
+pub fn RigPose.sync_local_rot_from_global(mut p: RigPose, parents: [i32]) {
+    let n = parents.len()
+    for i in 0u64..n {
+        let par = parents[i]
+        if par < 0i32 || par.to_u64() >= i {
+            p.local_pos[i] = p.global_pos[i]
+            p.local_rot[i] = qnorm(p.global_rot[i])
+        } else {
+            let pu = par.to_u64()
+            p.local_rot[i] = qnorm(qmul(qinv(p.global_rot[pu]), p.global_rot[i]))
+        }
+    }
+}
+
+/// Converts solved component-space pose into world-space 4x4 joint matrices for `pose_cache`.
+@deterministic
+pub fn RigPose.to_world_matrices(p: RigPose, root: ActorPose) -> Vec<pe_math.Mat4> {
+    let n = p.global_pos.len()
+    let out = Vec.with_capacity<pe_math.Mat4>(n)
+    for i in 0u64..n {
+        out.push(root.joint_world_matrix(p.global_pos[i], p.global_rot[i]))
+    }
+    out
+}
+
+/// Reconstructs an exact hierarchical `RigPose` (local + global transforms) from component-space
+/// global joint positions and rotations (e.g., live `PostureComponent` or `pose_cache` animation).
+@deterministic
+pub fn RigPose.from_global_transforms(
+    parents: [i32],
+    gpos: [[f32; 3]],
+    grot: [[f32; 4]],
+) -> RigPose {
+    let n = parents.len()
+    let local_pos = Vec.with_capacity<[f32; 3]>(n)
+    let local_rot = Vec.with_capacity<[f32; 4]>(n)
+    let global_pos = Vec.with_capacity<[f32; 3]>(n)
+    let global_rot = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n {
+        let gp = if i < gpos.len() { gpos[i] } else { ZERO_V3 }
+        let gr = if i < grot.len() { qnorm(grot[i]) } else { IDENTITY }
+        global_pos.push(gp)
+        global_rot.push(gr)
+        let par = parents[i]
+        if par < 0i32 || par.to_u64() >= i {
+            local_pos.push(gp)
+            local_rot.push(gr)
+        } else {
+            let pu = par.to_u64()
+            let inv_p = qinv(global_rot[pu])
+            local_pos.push(rot3(inv_p, sub3(gp, global_pos[pu])))
+            local_rot.push(qnorm(qmul(inv_p, gr)))
+        }
+    }
+    let pose = RigPose {
+        local_pos: move local_pos
+        local_rot: move local_rot
+        global_pos: move global_pos
+        global_rot: move global_rot
+    }
+    pose.recompute_fk(parents)
+    pose
+}
+
+pub fn RigPose.encode(p: RigPose, mut w: BinWriter) {
+    w.vec_v3(p.local_pos.view_of())
+    w.vec_v4(p.local_rot.view_of())
+    w.vec_v3(p.global_pos.view_of())
+    w.vec_v4(p.global_rot.view_of())
+}
+
+pub fn RigPose.decode(mut r: BinReader, data: [u8]) -> RigPose fails { AnimError } {
+    RigPose {
+        local_pos: r.vec_v3(data)?
+        local_rot: r.vec_v4(data)?
+        global_pos: r.vec_v3(data)?
+        global_rot: r.vec_v4(data)?
+    }
+}
+
+// ============================================================================
+// Exact Analytical 2-Bone IK Helper on `RigPose`
+// ============================================================================
+
+/// 40-byte leg/arm 2-bone IK chain descriptor.
+@derive(Copy, Eq, Show)
+pub struct LegIkChain {
+    pub thigh: u32
+    pub shin: u32
+    pub foot: u32
+    pub pole_dir: [f32; 3]
+    pub sole_height: f32
+    pub is_left: bool
+}
+
+/// 12-byte options struct for `solve_two_bone_ik_on_pose`.
+@derive(Copy, Eq, Show)
+pub struct TwoBoneIkOptions {
+    pub pole_is_world_pos: bool
+    pub allow_stretch: bool
+    pub max_stretch: f32
+}
+
+pub fn TwoBoneIkOptions.rigid_dir() -> TwoBoneIkOptions {
+    TwoBoneIkOptions { pole_is_world_pos: false, allow_stretch: false, max_stretch: 1.0f32 }
+}
+
+/// Solves exact analytical law-of-cosines 2-bone IK on `(root_idx -> mid_idx -> end_idx)`
+/// inside `pose`, updating `local_rot` and recomputing FK cleanly.
+/// Returns the achieved end-effector position in component space.
+@deterministic
+pub fn solve_two_bone_ik_on_pose(
+    parents: [i32],
+    mut pose: RigPose,
+    root_idx: u64,
+    mid_idx: u64,
+    end_idx: u64,
+    target_pos: [f32; 3],
+    pole_hint: [f32; 3],
+    weight: f32,
+    opts: TwoBoneIkOptions,
+) -> [f32; 3] {
+    let n = parents.len()
+    if root_idx >= n || mid_idx >= n || end_idx >= n || weight <= 1.0e-5f32 {
+        return if end_idx < n { pose.global_pos[end_idx] } else { ZERO_V3 }
+    }
+    let w = saturate(weight)
+    let p_a = pose.global_pos[root_idx]
+    let p_b = pose.global_pos[mid_idx]
+    let p_c = pose.global_pos[end_idx]
+
+    let ab = sub3(p_b, p_a)
+    let bc = sub3(p_c, p_b)
+    let l1 = length3(ab)
+    let l2 = length3(bc)
+    if l1 < 1.0e-5f32 || l2 < 1.0e-5f32 {
+        return p_c
+    }
+
+    let goal = lerp3(p_c, target_pos, w)
+    let to_goal = sub3(goal, p_a)
+    let dist_raw = length3(to_goal)
+    let min_d = std.f32.abs(l1 - l2) + 1.0e-4f32
+    let max_d = (l1 + l2) - 1.0e-4f32
+
+    let eff_l1 = l1
+    let eff_l2 = l2
+    if opts.allow_stretch && opts.max_stretch > 1.0f32 && dist_raw > max_d {
+        let stretch = pe_math.f32_min(dist_raw / (l1 + l2), opts.max_stretch)
+        eff_l1 = l1 * stretch
+        eff_l2 = l2 * stretch
+        max_d = (eff_l1 + eff_l2) - 1.0e-4f32
+    }
+
+    let d = pe_math.f32_clamp(dist_raw, min_d, max_d)
+    let dir = normalized3(to_goal, normalized3(ab, [0.0f32, -1.0f32, 0.0f32]))
+
+    // Law of cosines for exact knee/elbow triangle height `h` and radius `r`
+    let h = (eff_l1 * eff_l1 - eff_l2 * eff_l2 + d * d) / (2.0f32 * d)
+    let r = sqrt_f32(pe_math.f32_max(eff_l1 * eff_l1 - h * h, 0.0f32))
+
+    let pole_vec = if opts.pole_is_world_pos { sub3(pole_hint, p_a) } else { pole_hint }
+    let proj_pole = sub3(pole_vec, scale3(dir, dot3(pole_vec, dir)))
+    let proj_cur = sub3(ab, scale3(dir, dot3(ab, dir)))
+    let bend_dir = if len_sq3(proj_pole) > 1.0e-6f32 {
+        normalized3(proj_pole, orthogonal(dir))
+    } else if len_sq3(proj_cur) > 1.0e-6f32 {
+        normalized3(proj_cur, orthogonal(dir))
+    } else {
+        orthogonal(dir)
+    }
+
+    let new_b = add3(p_a, add3(scale3(dir, h), scale3(bend_dir, r)))
+    let new_c = add3(p_a, scale3(dir, d))
+
+    // Rotate root bone so `ab` aligns with `new_b - p_a`
+    let q_delta_a = turn(ab, sub3(new_b, p_a))
+    let new_rot_a = qnorm(qmul(q_delta_a, pose.global_rot[root_idx]))
+    let par_a = parents[root_idx]
+    pose.local_rot[root_idx] = if par_a >= 0i32 && par_a.to_u64() < root_idx {
+        qnorm(qmul(qinv(pose.global_rot[par_a.to_u64()]), new_rot_a))
+    } else {
+        new_rot_a
+    }
+
+    // Rotate mid bone (starting from its rotated-by-root orientation) so `bc'` aligns with `new_c - new_b`
+    let bc_after_a = rot3(q_delta_a, bc)
+    let mid_rot_after_a = qnorm(qmul(q_delta_a, pose.global_rot[mid_idx]))
+    let q_delta_b = turn(bc_after_a, sub3(new_c, new_b))
+    let new_rot_b = qnorm(qmul(q_delta_b, mid_rot_after_a))
+    pose.local_rot[mid_idx] = qnorm(qmul(qinv(new_rot_a), new_rot_b))
+
+    if opts.allow_stretch && opts.max_stretch > 1.0f32 && dist_raw > (l1 + l2) {
+        let stretch = pe_math.f32_min(dist_raw / (l1 + l2), opts.max_stretch)
+        pose.local_pos[mid_idx] = scale3(pose.local_pos[mid_idx], stretch)
+        pose.local_pos[end_idx] = scale3(pose.local_pos[end_idx], stretch)
+    }
+
+    pose.recompute_fk(parents)
+    pose.global_pos[end_idx]
+}
+
+// ============================================================================
+// Critically-Damped Deterministic Springs (`SpringF32`, `SpringV3`)
+// ============================================================================
+
+/// 8-byte unconditionally stable implicit critically-damped scalar spring.
+@derive(Copy, Eq, Show)
+pub struct SpringF32 {
+    pub value: f32
+    pub velocity: f32
+}
+
+pub fn SpringF32.at(v: f32) -> SpringF32 {
+    SpringF32 { value: v, velocity: 0.0f32 }
+}
+
+@deterministic
+pub fn SpringF32.step(mut s: SpringF32, target: f32, omega: f32, dt: f32) -> f32 {
+    if dt <= 0.0f32 || omega <= 0.0f32 {
+        s.value = target
+        s.velocity = 0.0f32
+        return target
+    }
+    let f = 1.0f32 + 2.0f32 * dt * omega
+    let oo = omega * omega
+    let hoo = dt * oo
+    let hhoo = dt * hoo
+    let det_inv = 1.0f32 / (f + hhoo)
+    let x = f * s.value + dt * s.velocity + hhoo * target
+    let v = s.velocity + hoo * (target - s.value)
+    s.value = x * det_inv
+    s.velocity = v * det_inv
+    s.value
+}
+
+/// 24-byte unconditionally stable implicit critically-damped 3D vector spring.
+@derive(Copy, Eq, Show)
+pub struct SpringV3 {
+    pub value: [f32; 3]
+    pub velocity: [f32; 3]
+}
+
+pub fn SpringV3.at(v: [f32; 3]) -> SpringV3 {
+    SpringV3 { value: v, velocity: ZERO_V3 }
+}
+
+@deterministic
+pub fn SpringV3.step(mut s: SpringV3, target: [f32; 3], omega: f32, dt: f32) -> [f32; 3] {
+    if dt <= 0.0f32 || omega <= 0.0f32 {
+        s.value = target
+        s.velocity = ZERO_V3
+        return target
+    }
+    let f = 1.0f32 + 2.0f32 * dt * omega
+    let oo = omega * omega
+    let hoo = dt * oo
+    let hhoo = dt * hoo
+    let det_inv = 1.0f32 / (f + hhoo)
+    for k in 0u64..3u64 {
+        let x = f * s.value[k] + dt * s.velocity[k] + hhoo * target[k]
+        let v = s.velocity[k] + hoo * (target[k] - s.value[k])
+        s.value[k] = x * det_inv
+        s.velocity[k] = v * det_inv
+    }
+    s.value
+}

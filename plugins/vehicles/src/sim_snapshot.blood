@@ -1,0 +1,689 @@
+/// The saved form of a `VehiclesState`.
+namespace pe_vehicles
+
+impl pe_plugin.PluginState for VehiclesState {
+    fn snapshot(s: Self) -> Vec<u8> {
+        let w = BinWriter.new()
+        w.push_bytes(SNAPSHOT_MAGIC)
+        let pulled = false
+        let extended = false
+        for i in 0u64..s.vehicles.len() {
+            if s.vehicles.val_at_view(i) is .Some(entry) {
+                if has_nonzero_pull(entry.runtime.pull) { pulled = true }
+                if entry_has_extended(entry) { extended = true }
+            }
+        }
+        let ver = if extended {
+            SNAPSHOT_EXTENDED
+        } else if pulled {
+            SNAPSHOT_PULLED
+        } else {
+            SNAPSHOT_VERSION
+        }
+        let write_pull = ver >= SNAPSHOT_PULLED
+        w.push_u32(ver)
+        w.push_u32(s.tick)
+        w.push_u32(s.world_seed)
+
+        // Config as canonical struct-ordered JSON with normalized zero floats (matches Rust `serde_json::to_vec`).
+        let cfg_str = jencode_ordered(s.config.view().to_json_norm0())
+        let cfg_bytes: [u8] = cfg_str
+        w.push_u32(cfg_bytes.len().to_u32())
+        w.push_bytes(cfg_bytes)
+
+        // Roads (SortedMap canonical order)
+        w.push_u32(s.roads.len().to_u32())
+        for i in 0u64..s.roads.len() {
+            if s.roads.key_at(i) is .Some(id) && s.roads.val_at_view(i) is .Some(r) {
+                w.push_str(id.to_owned())
+                w.push_f32(r.grip)
+                w.push_f32(r.rolling)
+                w.push_f32_3(r.belt)
+                w.push_bool(r.reaction)
+                w.push_u32(r.material)
+            }
+        }
+
+        // Vehicles (SortedMap canonical order)
+        w.push_u32(s.vehicles.len().to_u32())
+        for i in 0u64..s.vehicles.len() {
+            if s.vehicles.key_at(i) is .Some(id) && s.vehicles.val_at_view(i) is .Some(entry) {
+                w.push_str(id.to_owned())
+                let vc = entry.vehicle
+                w.push_u32(vc.count)
+                w.push_bool(vc.sweep)
+                w.push_u32(vc.mask)
+                w.push_v4_vec(vc.mounts.view_of())
+                w.push_v4_vec(vc.struts.view_of())
+                w.push_v4_vec(vc.rubber.view_of())
+                w.push_v4_vec(vc.roles.view_of())
+                w.push_f32_vec(vc.anti_roll.view_of())
+                w.push_f32(vc.rebound)
+                w.push_f32(vc.bump_stop)
+                w.push_f32(vc.steer_limit)
+                w.push_f32(vc.steer_rate)
+                w.push_f32(vc.speed_fade)
+                w.push_f32(vc.ackermann)
+                w.push_f32(vc.motor_torque)
+                w.push_f32(vc.power_kw)
+                w.push_f32(vc.reduction)
+                w.push_f32(vc.efficiency)
+                w.push_f32(vc.rpm_limit)
+                w.push_f32(vc.coupling)
+                w.push_f32(vc.brake_torque)
+                w.push_f32(vc.park_torque)
+                w.push_f32(vc.traction)
+                w.push_f32(vc.abs)
+                w.push_f32(vc.stability)
+                w.push_f32_2(vc.terrain)
+                w.push_f32(vc.wet_loss)
+                w.push_f32_2(vc.aero)
+                w.push_u32(vc.owner)
+                w.push_u32(vc.hold)
+                w.push_f32_4(vc.controls)
+
+                let rt = entry.runtime
+                w.push_bool(rt.ready)
+                w.push_f32(rt.rack)
+                w.push_u32(rt.contacts)
+                w.push_f32(rt.speed)
+                w.push_f32(rt.lateral_speed)
+                w.push_f32(rt.yaw_rate)
+                w.push_f32(rt.motor_rpm)
+                w.push_f32(rt.drive_kw)
+                w.push_f32(rt.downforce)
+                w.push_f32_3(rt.drag)
+                w.push_v4_vec(rt.wheels.view_of())
+                w.push_v4_vec(rt.forces.view_of())
+                w.push_v4_vec(rt.slip.view_of())
+                w.push_v4_vec(rt.torques.view_of())
+                w.push_v3_vec(rt.points.view_of())
+                w.push_v3_vec(rt.normals.view_of())
+                w.push_u32_vec(rt.support.view_of())
+                w.push_u32_vec(rt.material.view_of())
+                w.push_v3_vec(rt.contact_speed.view_of())
+                w.push_u32(rt.pending_owner)
+                w.push_u32(rt.handover_tick)
+                w.push_u32(rt.input_tick)
+                w.push_u32(rt.tick)
+                w.push_u32(rt.result_tick)
+                w.push_f32_4(rt.previous)
+                w.push_f32_3(rt.acceleration)
+                w.push_f32_3(rt.proper_g)
+                w.push_f32_3(rt.rates)
+                w.push_f32_4(rt.kinematics)
+                w.push_f32_4(rt.landing)
+                w.push_v4_vec(rt.events.view_of())
+                w.push_u32(rt.sequence)
+                w.push_f32_4(rt.assisted)
+                if write_pull {
+                    w.push_f32_3(rt.pull[0u64])
+                    w.push_f32_3(rt.pull[1u64])
+                }
+
+                // Optional Ground
+                match entry.ground {
+                    .None => w.push_bool(false)
+                    .Some(g) => {
+                        w.push_bool(true)
+                        w.push_u32_vec(g.config.ids.view_of())
+                        w.push_u32(g.config.active)
+                        w.push_bool_vec(g.config.active_slots.view_of())
+                        w.push_v3_vec(g.config.axes.view_of())
+                        w.push_f32_vec(g.config.widths.view_of())
+                        w.push_u32_vec(g.config.groups.view_of())
+                        w.push_f32_3(g.config.group_inputs)
+                        w.push_u32_vec(g.config.axle.view_of())
+                        w.push_v4_vec(g.config.curve.view_of())
+                        w.push_f32_vec(g.config.drive_scale.view_of())
+                        w.push_f32_vec(g.config.surface_wet.view_of())
+                        w.push_f32_3(g.config.wind)
+                        w.push_f32_3(g.config.ambient)
+                        w.push_f32_3(g.config.aero_point)
+                        w.push_f32_3(g.config.normal_area)
+                        w.push_u32_vec(g.runtime.detached.view_of())
+                        w.push_v2_vec(g.runtime.assistance.view_of())
+                        w.push_f32_vec(g.runtime.condition.view_of())
+                        w.push_u32_vec(g.runtime.contact_limit.view_of())
+                        w.push_u32_vec(g.runtime.wet_stamp.view_of())
+                        w.push_u32_vec(g.runtime.wet_source.view_of())
+                        w.push_u32(g.runtime.wind_stamp)
+                        w.push_u32(g.runtime.wind_source)
+                    }
+                }
+
+                // Optional Drive
+                match entry.drive {
+                    .None => w.push_bool(false)
+                    .Some(d) => {
+                        w.push_bool(true)
+                        w.push_u32(d.config.model)
+                        w.push_bool(d.config.automatic)
+                        w.push_v2_vec(d.config.curve.view_of())
+                        w.push_f32(d.config.idle_rpm)
+                        w.push_f32(d.config.redline)
+                        w.push_f32(d.config.inertia)
+                        w.push_f32(d.config.engine_brake)
+                        w.push_f32(d.config.clutch)
+                        w.push_f32(d.config.capacity)
+                        w.push_u32(d.config.gear_count)
+                        w.push_i32(d.config.gear)
+                        w.push_i32(d.config.pending_gear)
+                        w.push_f32_vec(d.config.ratios.view_of())
+                        w.push_f32(d.config.reverse)
+                        w.push_f32(d.config.final_drive)
+                        w.push_f32(d.config.up_rpm)
+                        w.push_f32(d.config.down_rpm)
+                        w.push_u32(d.config.shift_ticks)
+                        w.push_u32(d.config.lockout)
+                        w.push_u32(d.config.differential)
+                        w.push_f32(d.config.bias)
+                        w.push_f32(d.config.top_speed)
+                        w.push_f32(d.config.lateral_aid)
+                        w.push_f32(d.config.yaw_aid)
+                        w.push_f32(d.runtime.crank)
+                        w.push_u32(d.runtime.remaining)
+                        w.push_u32(d.runtime.next_shift)
+                        w.push_f32(d.runtime.shaft)
+                        w.push_f32(d.runtime.slip)
+                        w.push_f32(d.runtime.engagement)
+                        w.push_f32(d.runtime.engine_torque)
+                        w.push_f32(d.runtime.axle_torque)
+                        w.push_f32(d.runtime.phase)
+                        w.push_v4_vec(d.runtime.axles.view_of())
+                    }
+                }
+
+                // Optional Parts
+                match entry.parts {
+                    .None => w.push_bool(false)
+                    .Some(p) => {
+                        w.push_bool(true)
+                        w.push_u32(p.config.count)
+                        w.push_u32_vec(p.config.ids.view_of())
+                        w.push_u32_vec(p.config.kind.view_of())
+                        w.push_v3_vec(p.config.mounts.view_of())
+                        w.push_v3_vec(p.config.axes.view_of())
+                        w.push_v3_vec(p.config.up.view_of())
+                        w.push_v4_vec(p.config.tuning.view_of())
+                        w.push_v4_vec(p.config.extra.view_of())
+                        w.push_v4_vec(p.config.lift.view_of())
+                        w.push_v4_vec(p.config.drag.view_of())
+                        w.push_v2_vec(p.config.controls.view_of())
+                        w.push_u32(p.config.owner)
+                        w.push_f32_3(p.config.wind)
+                        w.push_u32(p.config.mask)
+                        w.push_u32(p.config.active)
+                        w.push_bool_vec(p.config.active_slots.view_of())
+                        w.push_u32(p.config.hold)
+                        w.push_u32_vec(p.runtime.provider.view_of())
+                        w.push_u32_vec(p.runtime.stamp.view_of())
+                        w.push_f32_vec(p.runtime.height.view_of())
+                        w.push_v3_vec(p.runtime.flow.view_of())
+                        w.push_f32_vec(p.runtime.wetness.view_of())
+                        w.push_v2_vec(p.runtime.applied.view_of())
+                        w.push_v3_vec(p.runtime.force.view_of())
+                        w.push_v3_vec(p.runtime.moment.view_of())
+                        w.push_v3_vec(p.runtime.point.view_of())
+                        w.push_v3_vec(p.runtime.velocity.view_of())
+                        w.push_v3_vec(p.runtime.relative.view_of())
+                        w.push_v4_vec(p.runtime.motion.view_of())
+                        w.push_v4_vec(p.runtime.state.view_of())
+                        w.push_u32_vec(p.runtime.limit.view_of())
+                        w.push_u32_vec(p.runtime.source.view_of())
+                        w.push_u32_vec(p.runtime.source_tick.view_of())
+                        w.push_u32_vec(p.runtime.available.view_of())
+                        w.push_u32_vec(p.runtime.body.view_of())
+                        w.push_u32(p.runtime.tick)
+                        w.push_u32_vec(p.runtime.detached.view_of())
+                        w.push_u32_vec(p.runtime.input_tick.view_of())
+                    }
+                }
+
+                // Optional Mass
+                match entry.mass {
+                    .None => w.push_bool(false)
+                    .Some(m) => {
+                        w.push_bool(true)
+                        w.push_u32(m.config.count)
+                        w.push_f32_4(m.config.base)
+                        w.push_f32_3(m.config.inertia)
+                        w.push_u32(m.config.wheel_slot_offset)
+                        w.push_u32_vec(m.config.slots.view_of())
+                        w.push_opt_str_vec(m.config.free.view_of())
+                        w.push_v4_vec(m.config.solids.view_of())
+                        w.push_v3_vec(m.config.moments.view_of())
+                        w.push_f32_3(m.config.fixed_products)
+                        w.push_v3_vec(m.config.products.view_of())
+                        w.push_f32_4(m.runtime.current)
+                        w.push_f32_3(m.runtime.current_inertia)
+                        w.push_f32_3(m.runtime.current_principal)
+                        w.push_f32_4(m.runtime.current_orientation)
+                        w.push_f32_4(m.runtime.handoff_energy)
+                        w.push_u32(m.runtime.handoff_tick)
+                        w.push_u32(m.runtime.mask)
+                        w.push_bool_vec(m.runtime.attached.view_of())
+                        w.push_u32(m.runtime.updated)
+                    }
+                }
+
+                // Optional Extended Pacejka MF 6.1 Thermal & Tracked Treads State (PEVH v4 only)
+                if extended {
+                    w.push_u32(vc.tire_model)
+                    w.push_u32(vc.drive_train)
+                    match vc.pacejka {
+                        .None => w.push_bool(false)
+                        .Some(pc) => {
+                            w.push_bool(true)
+                            w.push_f32(pc.b_x); w.push_f32(pc.c_x); w.push_f32(pc.d_x); w.push_f32(pc.e_x)
+                            w.push_f32(pc.b_y); w.push_f32(pc.c_y); w.push_f32(pc.d_y); w.push_f32(pc.e_y)
+                            w.push_f32(pc.fz0); w.push_f32(pc.load_sens_x); w.push_f32(pc.load_sens_y)
+                            w.push_f32(pc.camber_deg); w.push_f32(pc.camber_thrust); w.push_f32(pc.pneumatic_trail)
+                            w.push_f32(pc.ambient_temp_c); w.push_f32(pc.initial_temp_c); w.push_f32(pc.optimal_temp_c)
+                            w.push_f32(pc.cold_sigma_c); w.push_f32(pc.hot_sigma_c)
+                            w.push_f32(pc.cold_grip_floor); w.push_f32(pc.hot_grip_floor)
+                            w.push_f32(pc.nominal_pressure_kpa); w.push_f32(pc.wear_rate); w.push_f32(pc.wear_grip_loss)
+                        }
+                    }
+                    match vc.track {
+                        .None => w.push_bool(false)
+                        .Some(tc) => {
+                            w.push_bool(true)
+                            w.push_f32(tc.track_width); w.push_f32(tc.sprocket_radius); w.push_f32(tc.track_inertia)
+                            w.push_f32(tc.pre_tension_n); w.push_f32(tc.tension_stiffness); w.push_f32(tc.load_sharing)
+                            w.push_f32(tc.skid_steer_gain); w.push_f32(tc.neutral_turn_gain); w.push_f32(tc.lateral_friction_scale)
+                            w.push_f32(tc.soil_cohesion_pa); w.push_f32(tc.soil_friction_tan)
+                            w.push_f32(tc.soil_kc); w.push_f32(tc.soil_kphi); w.push_f32(tc.soil_n)
+                            w.push_f32(tc.soil_shear_k); w.push_f32(tc.soil_softness)
+                        }
+                    }
+                    w.push_u32(rt.tire_thermal.len().to_u32())
+                    for ti in 0u64..rt.tire_thermal.len() {
+                        let th = rt.tire_thermal[ti]
+                        w.push_f32(th.surface_temp_c); w.push_f32(th.core_temp_c); w.push_f32(th.gas_temp_c)
+                        w.push_f32(th.pressure_kpa); w.push_f32(th.wear); w.push_f32(th.grip_scale)
+                        w.push_f32(th.aligning_torque); w.push_f32(th.camber_rad)
+                    }
+                    match rt.tracks {
+                        .None => w.push_bool(false)
+                        .Some(tr) => {
+                            w.push_bool(true)
+                            push_track_side(mut w, tr.left)
+                            push_track_side(mut w, tr.right)
+                            w.push_bool(tr.neutral_turning)
+                        }
+                    }
+                }
+            }
+        }
+        w.buf
+    }
+
+    fn restore(mut s: Self, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let r = BinReader { pos: 0u64 }
+        if bytes.len() < 4u64
+            || bytes[0u64] != SNAPSHOT_MAGIC[0u64]
+            || bytes[1u64] != SNAPSHOT_MAGIC[1u64]
+            || bytes[2u64] != SNAPSHOT_MAGIC[2u64]
+            || bytes[3u64] != SNAPSHOT_MAGIC[3u64]
+        {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid pe-vehicles snapshot magic" }
+        }
+        r.pos = 4u64
+        let ver = br_u32(bytes, mut r)?
+        if ver != SNAPSHOT_VERSION && ver != SNAPSHOT_PULLED && ver != SNAPSHOT_EXTENDED {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported pe-vehicles snapshot version ${ver}" }
+        }
+        let tick = br_u32(bytes, mut r)?
+        let world_seed = br_u32(bytes, mut r)?
+
+        let cfg_len = br_u32(bytes, mut r)?.to_u64()
+        if cfg_len > 64u64 * 1024u64 * 1024u64 || r.pos + cfg_len > bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "pe-vehicles snapshot config length out of bounds" }
+        }
+        let cfg_text = std.text.from_utf8_slice(bytes[r.pos..(r.pos + cfg_len)]) catch {
+            std.Malformed => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid utf-8 config JSON" }
+        }
+        r.pos += cfg_len
+        let cfg_val = std.json.Value.parse(cfg_text) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.RestoreFailed { reason: "malformed config JSON" }
+        }
+        let config = VehiclesConfig.from_json(cfg_val) catch {
+            VehiclesError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+        config.validate() catch {
+            VehiclesError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+
+        let road_len = br_u32(bytes, mut r)?.to_u64()
+        if road_len > MAX_SNAPSHOT_ENTITIES {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "pe-vehicles snapshot road count out of bounds" }
+        }
+        let roads = pe_codec.SortedMap.with_capacity<RoadComponent>(road_len)
+        for _i in 0u64..road_len {
+            let id = br_str(bytes, mut r, 128u64)?
+            let road = RoadComponent {
+                grip: br_f32(bytes, mut r)?
+                rolling: br_f32(bytes, mut r)?
+                belt: br_f32_3(bytes, mut r)?
+                reaction: br_bool(bytes, mut r)?
+                material: br_u32(bytes, mut r)?
+            }
+            let _ = roads.insert(move id, road)
+        }
+
+        let veh_len = br_u32(bytes, mut r)?.to_u64()
+        if veh_len > MAX_SNAPSHOT_ENTITIES {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "pe-vehicles snapshot vehicle count out of bounds" }
+        }
+        let vehicles = pe_codec.SortedMap.with_capacity<VehicleEntry>(veh_len)
+        for _i in 0u64..veh_len {
+            let id = br_str(bytes, mut r, 128u64)?
+            let vehicle = VehicleComponent {
+                count: br_u32(bytes, mut r)?
+                sweep: br_bool(bytes, mut r)?
+                mask: br_u32(bytes, mut r)?
+                mounts: br_v4_vec(bytes, mut r, MAX_WHEELS)?
+                struts: br_v4_vec(bytes, mut r, MAX_WHEELS)?
+                rubber: br_v4_vec(bytes, mut r, MAX_WHEELS)?
+                roles: br_v4_vec(bytes, mut r, MAX_WHEELS)?
+                anti_roll: br_f32_vec(bytes, mut r, MAX_WHEELS)?
+                rebound: br_f32(bytes, mut r)?
+                bump_stop: br_f32(bytes, mut r)?
+                steer_limit: br_f32(bytes, mut r)?
+                steer_rate: br_f32(bytes, mut r)?
+                speed_fade: br_f32(bytes, mut r)?
+                ackermann: br_f32(bytes, mut r)?
+                motor_torque: br_f32(bytes, mut r)?
+                power_kw: br_f32(bytes, mut r)?
+                reduction: br_f32(bytes, mut r)?
+                efficiency: br_f32(bytes, mut r)?
+                rpm_limit: br_f32(bytes, mut r)?
+                coupling: br_f32(bytes, mut r)?
+                brake_torque: br_f32(bytes, mut r)?
+                park_torque: br_f32(bytes, mut r)?
+                traction: br_f32(bytes, mut r)?
+                abs: br_f32(bytes, mut r)?
+                stability: br_f32(bytes, mut r)?
+                terrain: br_f32_2(bytes, mut r)?
+                wet_loss: br_f32(bytes, mut r)?
+                aero: br_f32_2(bytes, mut r)?
+                owner: br_u32(bytes, mut r)?
+                hold: br_u32(bytes, mut r)?
+                controls: br_f32_4(bytes, mut r)?
+                tire_model: TIRE_MODEL_DEFAULT
+                drive_train: DRIVE_TRAIN_WHEELED
+                pacejka: .None
+                track: .None
+            }
+            let rt_ready = br_bool(bytes, mut r)?
+            let rt_rack = br_f32(bytes, mut r)?
+            let rt_contacts = br_u32(bytes, mut r)?
+            let rt_speed = br_f32(bytes, mut r)?
+            let rt_lat = br_f32(bytes, mut r)?
+            let rt_yaw = br_f32(bytes, mut r)?
+            let rt_rpm = br_f32(bytes, mut r)?
+            let rt_kw = br_f32(bytes, mut r)?
+            let rt_df = br_f32(bytes, mut r)?
+            let rt_drag = br_f32_3(bytes, mut r)?
+            let rt_wheels = br_v4_vec(bytes, mut r, MAX_WHEELS)?
+            let rt_forces = br_v4_vec(bytes, mut r, MAX_WHEELS)?
+            let rt_slip = br_v4_vec(bytes, mut r, MAX_WHEELS)?
+            let rt_torques = br_v4_vec(bytes, mut r, MAX_WHEELS)?
+            let rt_points = br_v3_vec(bytes, mut r, MAX_WHEELS)?
+            let rt_normals = br_v3_vec(bytes, mut r, MAX_WHEELS)?
+            let rt_support = br_u32_vec(bytes, mut r, MAX_WHEELS)?
+            let rt_material = br_u32_vec(bytes, mut r, MAX_WHEELS)?
+            let rt_cspeed = br_v3_vec(bytes, mut r, MAX_WHEELS)?
+            let rt_powner = br_u32(bytes, mut r)?
+            let rt_htick = br_u32(bytes, mut r)?
+            let rt_itick = br_u32(bytes, mut r)?
+            let rt_tick = br_u32(bytes, mut r)?
+            let rt_rtick = br_u32(bytes, mut r)?
+            let rt_prev = br_f32_4(bytes, mut r)?
+            let rt_acc = br_f32_3(bytes, mut r)?
+            let rt_pg = br_f32_3(bytes, mut r)?
+            let rt_rates = br_f32_3(bytes, mut r)?
+            let rt_kin = br_f32_4(bytes, mut r)?
+            let rt_land = br_f32_4(bytes, mut r)?
+            let rt_ev = br_v4_vec(bytes, mut r, MAX_WHEELS)?
+            let rt_seq = br_u32(bytes, mut r)?
+            let rt_ast = br_f32_4(bytes, mut r)?
+            let rt_pull = if ver >= SNAPSHOT_PULLED {
+                [br_f32_3(bytes, mut r)?, br_f32_3(bytes, mut r)?]
+            } else {
+                [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+            }
+            let runtime = VehicleRuntime {
+                ready: rt_ready, rack: rt_rack, contacts: rt_contacts, speed: rt_speed,
+                lateral_speed: rt_lat, yaw_rate: rt_yaw, motor_rpm: rt_rpm, drive_kw: rt_kw,
+                downforce: rt_df, drag: rt_drag, wheels: move rt_wheels, forces: move rt_forces,
+                slip: move rt_slip, torques: move rt_torques, points: move rt_points,
+                normals: move rt_normals, support: move rt_support, material: move rt_material,
+                contact_speed: move rt_cspeed, pending_owner: rt_powner, handover_tick: rt_htick,
+                input_tick: rt_itick, tick: rt_tick, result_tick: rt_rtick, previous: rt_prev,
+                acceleration: rt_acc, proper_g: rt_pg, rates: rt_rates, kinematics: rt_kin,
+                landing: rt_land, events: move rt_ev, sequence: rt_seq, assisted: rt_ast,
+                pull: rt_pull, foreseen: .None,
+                tire_thermal: Vec.new<TireThermal>(),
+                tracks: .None,
+            }
+
+            let ground: Option<GroundEntry> = if br_bool(bytes, mut r)? {
+                .Some(GroundEntry {
+                    config: GroundComponent {
+                        ids: br_u32_vec(bytes, mut r, MAX_WHEELS)?
+                        active: br_u32(bytes, mut r)?
+                        active_slots: br_bool_vec(bytes, mut r, MAX_WHEELS)?
+                        axes: br_v3_vec(bytes, mut r, MAX_WHEELS)?
+                        widths: br_f32_vec(bytes, mut r, MAX_WHEELS)?
+                        groups: br_u32_vec(bytes, mut r, MAX_WHEELS)?
+                        group_inputs: br_f32_3(bytes, mut r)?
+                        axle: br_u32_vec(bytes, mut r, MAX_WHEELS)?
+                        curve: br_v4_vec(bytes, mut r, MAX_WHEELS)?
+                        drive_scale: br_f32_vec(bytes, mut r, MAX_WHEELS)?
+                        surface_wet: br_f32_vec(bytes, mut r, MAX_WHEELS)?
+                        wind: br_f32_3(bytes, mut r)?
+                        ambient: br_f32_3(bytes, mut r)?
+                        aero_point: br_f32_3(bytes, mut r)?
+                        normal_area: br_f32_3(bytes, mut r)?
+                    }
+                    runtime: GroundRuntime {
+                        detached: br_u32_vec(bytes, mut r, MAX_WHEELS)?
+                        assistance: br_v2_vec(bytes, mut r, MAX_WHEELS)?
+                        condition: br_f32_vec(bytes, mut r, MAX_WHEELS)?
+                        contact_limit: br_u32_vec(bytes, mut r, MAX_WHEELS)?
+                        wet_stamp: br_u32_vec(bytes, mut r, MAX_WHEELS)?
+                        wet_source: br_u32_vec(bytes, mut r, MAX_WHEELS)?
+                        wind_stamp: br_u32(bytes, mut r)?
+                        wind_source: br_u32(bytes, mut r)?
+                    }
+                })
+            } else { .None }
+
+            let drive: Option<DriveEntry> = if br_bool(bytes, mut r)? {
+                .Some(DriveEntry {
+                    config: DriveComponent {
+                        model: br_u32(bytes, mut r)?
+                        automatic: br_bool(bytes, mut r)?
+                        curve: br_v2_vec(bytes, mut r, MAX_PARTS)?
+                        idle_rpm: br_f32(bytes, mut r)?
+                        redline: br_f32(bytes, mut r)?
+                        inertia: br_f32(bytes, mut r)?
+                        engine_brake: br_f32(bytes, mut r)?
+                        clutch: br_f32(bytes, mut r)?
+                        capacity: br_f32(bytes, mut r)?
+                        gear_count: br_u32(bytes, mut r)?
+                        gear: br_i32(bytes, mut r)?
+                        pending_gear: br_i32(bytes, mut r)?
+                        ratios: br_f32_vec(bytes, mut r, MAX_PARTS)?
+                        reverse: br_f32(bytes, mut r)?
+                        final_drive: br_f32(bytes, mut r)?
+                        up_rpm: br_f32(bytes, mut r)?
+                        down_rpm: br_f32(bytes, mut r)?
+                        shift_ticks: br_u32(bytes, mut r)?
+                        lockout: br_u32(bytes, mut r)?
+                        differential: br_u32(bytes, mut r)?
+                        bias: br_f32(bytes, mut r)?
+                        top_speed: br_f32(bytes, mut r)?
+                        lateral_aid: br_f32(bytes, mut r)?
+                        yaw_aid: br_f32(bytes, mut r)?
+                    }
+                    runtime: DriveRuntime {
+                        crank: br_f32(bytes, mut r)?
+                        remaining: br_u32(bytes, mut r)?
+                        next_shift: br_u32(bytes, mut r)?
+                        shaft: br_f32(bytes, mut r)?
+                        slip: br_f32(bytes, mut r)?
+                        engagement: br_f32(bytes, mut r)?
+                        engine_torque: br_f32(bytes, mut r)?
+                        axle_torque: br_f32(bytes, mut r)?
+                        phase: br_f32(bytes, mut r)?
+                        axles: br_v4_vec(bytes, mut r, MAX_WHEELS)?
+                    }
+                })
+            } else { .None }
+
+            let parts: Option<PartsEntry> = if br_bool(bytes, mut r)? {
+                .Some(PartsEntry {
+                    config: PartsComponent {
+                        count: br_u32(bytes, mut r)?
+                        ids: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        kind: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        mounts: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                        axes: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                        up: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                        tuning: br_v4_vec(bytes, mut r, MAX_PARTS)?
+                        extra: br_v4_vec(bytes, mut r, MAX_PARTS)?
+                        lift: br_v4_vec(bytes, mut r, MAX_PARTS)?
+                        drag: br_v4_vec(bytes, mut r, MAX_PARTS)?
+                        controls: br_v2_vec(bytes, mut r, MAX_PARTS)?
+                        owner: br_u32(bytes, mut r)?
+                        wind: br_f32_3(bytes, mut r)?
+                        mask: br_u32(bytes, mut r)?
+                        active: br_u32(bytes, mut r)?
+                        active_slots: br_bool_vec(bytes, mut r, MAX_PARTS)?
+                        hold: br_u32(bytes, mut r)?
+                    }
+                    runtime: PartsRuntime {
+                        provider: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        stamp: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        height: br_f32_vec(bytes, mut r, MAX_PARTS)?
+                        flow: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                        wetness: br_f32_vec(bytes, mut r, MAX_PARTS)?
+                        applied: br_v2_vec(bytes, mut r, MAX_PARTS)?
+                        force: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                        moment: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                        point: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                        velocity: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                        relative: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                        motion: br_v4_vec(bytes, mut r, MAX_PARTS)?
+                        state: br_v4_vec(bytes, mut r, MAX_PARTS)?
+                        limit: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        source: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        source_tick: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        available: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        body: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        tick: br_u32(bytes, mut r)?
+                        detached: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        input_tick: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                    }
+                })
+            } else { .None }
+
+            let mass: Option<MassEntry> = if br_bool(bytes, mut r)? {
+                .Some(MassEntry {
+                    config: MassComponent {
+                        count: br_u32(bytes, mut r)?
+                        base: br_f32_4(bytes, mut r)?
+                        inertia: br_f32_3(bytes, mut r)?
+                        wheel_slot_offset: br_u32(bytes, mut r)?
+                        slots: br_u32_vec(bytes, mut r, MAX_PARTS)?
+                        free: br_opt_str_vec(bytes, mut r, MAX_PARTS, 128u64)?
+                        solids: br_v4_vec(bytes, mut r, MAX_PARTS)?
+                        moments: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                        fixed_products: br_f32_3(bytes, mut r)?
+                        products: br_v3_vec(bytes, mut r, MAX_PARTS)?
+                    }
+                    runtime: MassRuntime {
+                        current: br_f32_4(bytes, mut r)?
+                        current_inertia: br_f32_3(bytes, mut r)?
+                        current_principal: br_f32_3(bytes, mut r)?
+                        current_orientation: br_f32_4(bytes, mut r)?
+                        handoff_energy: br_f32_4(bytes, mut r)?
+                        handoff_tick: br_u32(bytes, mut r)?
+                        mask: br_u32(bytes, mut r)?
+                        attached: br_bool_vec(bytes, mut r, MAX_PARTS)?
+                        updated: br_u32(bytes, mut r)?
+                    }
+                })
+            } else { .None }
+
+            if ver == SNAPSHOT_EXTENDED {
+                vehicle.tire_model = br_u32(bytes, mut r)?
+                vehicle.drive_train = br_u32(bytes, mut r)?
+                if br_bool(bytes, mut r)? {
+                    vehicle.pacejka = .Some(PacejkaConfig {
+                        b_x: br_f32(bytes, mut r)?, c_x: br_f32(bytes, mut r)?, d_x: br_f32(bytes, mut r)?, e_x: br_f32(bytes, mut r)?,
+                        b_y: br_f32(bytes, mut r)?, c_y: br_f32(bytes, mut r)?, d_y: br_f32(bytes, mut r)?, e_y: br_f32(bytes, mut r)?,
+                        fz0: br_f32(bytes, mut r)?, load_sens_x: br_f32(bytes, mut r)?, load_sens_y: br_f32(bytes, mut r)?,
+                        camber_deg: br_f32(bytes, mut r)?, camber_thrust: br_f32(bytes, mut r)?, pneumatic_trail: br_f32(bytes, mut r)?,
+                        ambient_temp_c: br_f32(bytes, mut r)?, initial_temp_c: br_f32(bytes, mut r)?, optimal_temp_c: br_f32(bytes, mut r)?,
+                        cold_sigma_c: br_f32(bytes, mut r)?, hot_sigma_c: br_f32(bytes, mut r)?,
+                        cold_grip_floor: br_f32(bytes, mut r)?, hot_grip_floor: br_f32(bytes, mut r)?,
+                        nominal_pressure_kpa: br_f32(bytes, mut r)?, wear_rate: br_f32(bytes, mut r)?, wear_grip_loss: br_f32(bytes, mut r)?,
+                    })
+                }
+                if br_bool(bytes, mut r)? {
+                    vehicle.track = .Some(TrackConfig {
+                        track_width: br_f32(bytes, mut r)?, sprocket_radius: br_f32(bytes, mut r)?, track_inertia: br_f32(bytes, mut r)?,
+                        pre_tension_n: br_f32(bytes, mut r)?, tension_stiffness: br_f32(bytes, mut r)?, load_sharing: br_f32(bytes, mut r)?,
+                        skid_steer_gain: br_f32(bytes, mut r)?, neutral_turn_gain: br_f32(bytes, mut r)?, lateral_friction_scale: br_f32(bytes, mut r)?,
+                        soil_cohesion_pa: br_f32(bytes, mut r)?, soil_friction_tan: br_f32(bytes, mut r)?,
+                        soil_kc: br_f32(bytes, mut r)?, soil_kphi: br_f32(bytes, mut r)?, soil_n: br_f32(bytes, mut r)?,
+                        soil_shear_k: br_f32(bytes, mut r)?, soil_softness: br_f32(bytes, mut r)?,
+                    })
+                }
+                let th_len = br_u32(bytes, mut r)?.to_u64()
+                if th_len > MAX_WHEELS {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "tire_thermal vec exceeds limit in vehicles snapshot" }
+                }
+                let th_cap = if th_len < 4096u64 { th_len } else { 4096u64 }
+                let th_vec = Vec.with_capacity<TireThermal>(th_cap)
+                for _ti in 0u64..th_len {
+                    th_vec.push(TireThermal {
+                        surface_temp_c: br_f32(bytes, mut r)?, core_temp_c: br_f32(bytes, mut r)?, gas_temp_c: br_f32(bytes, mut r)?,
+                        pressure_kpa: br_f32(bytes, mut r)?, wear: br_f32(bytes, mut r)?, grip_scale: br_f32(bytes, mut r)?,
+                        aligning_torque: br_f32(bytes, mut r)?, camber_rad: br_f32(bytes, mut r)?,
+                    })
+                }
+                runtime.tire_thermal = move th_vec
+                if br_bool(bytes, mut r)? {
+                    let ls = br_track_side(bytes, mut r)?
+                    let rs = br_track_side(bytes, mut r)?
+                    let nt = br_bool(bytes, mut r)?
+                    runtime.tracks = .Some(TrackRuntime { left: ls, right: rs, neutral_turning: nt })
+                }
+            }
+
+            let entry = VehicleEntry {
+                vehicle: move vehicle, runtime: move runtime,
+                ground: move ground, drive: move drive, parts: move parts, mass: move mass,
+            }
+            entry.ensure_len()
+            let _ = vehicles.insert(move id, move entry)
+        }
+
+        if r.pos != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in pe-vehicles snapshot" }
+        }
+
+        s.tick = tick
+        s.world_seed = world_seed
+        s.config = std.Cow.new(move config)
+        s.roads = move roads
+        s.vehicles = move vehicles
+        s.rebuild_derived()
+        s.sync_world_anchor()
+    }
+}

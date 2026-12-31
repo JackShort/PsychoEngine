@@ -1,0 +1,661 @@
+/// `Physics`: all bodies of a world, and how bodies and joints come and go.
+namespace world
+
+/// Body snapshot hash-bucket index thresholds (`crates/world/src/shared/blocks.rs`, ER-113 `e4131bbf3`, `4afe466c7`).
+/// Built by `prepare_reads` when `entries.len() >= 128` (`2 * MOST`) so bodyless
+/// actor lookups terminate on an empty bucket and colliding names probe up to `BODY_SLOT_PROBES`
+/// neighbours before falling back to ordered binary search.
+priv const BODY_SLOT_THRESHOLD: u64 = 128u64
+priv const BODY_SLOT_EMPTY: u32 = 4294967295u32
+priv const BODY_SLOT_PROBES: u64 = 4u64
+
+@inline @deterministic
+priv fn body_slot_bucket(id: str, mask: u64) -> u64 {
+    pe.hash_text(id) & mask
+}
+
+@deterministic
+priv fn build_body_slots(entries: [std.Cow<BodyEntry>]) -> Vec<u32> {
+    let n = entries.len()
+    if n < BODY_SLOT_THRESHOLD { return Vec.new<u32>() }
+    let pow2 = 1u64
+    while pow2 < n { pow2 = pow2 << 1u64 }
+    let count = pow2 << 1u64
+    let mask = count - 1u64
+    let slots = Vec.filled<u32>(count, BODY_SLOT_EMPTY)
+    for i in 0u64..n {
+        let first = body_slot_bucket(entries[i].view().id, mask)
+        for offset in 0u64..BODY_SLOT_PROBES {
+            let at = (first + offset) & mask
+            if slots[at] == BODY_SLOT_EMPTY {
+                slots[at] = i.to_u32()
+                break
+            }
+        }
+    }
+    slots
+}
+
+pub struct Physics {
+    /// Goes up with each change of a definition or of the table's rows, not with motion.
+    body_revision: u64 = 0u64
+    // Derived collision data only.
+    recent_solids: RecentSolids = RecentSolids {}
+    // Only actor motion is staged here. The body table keeps its order
+    // throughout that pass, and is queried by the solver after it ends.
+    staging_fixed: bool = false
+    fixed_edits: Vec<bool> = []
+    /// Pre-physics requests, consumed by the solver and never included in a snapshot.
+    held_pieces: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
+    /// Always positive. The world consumes a zero rate as a hold before integration.
+    step_rate: f32 = 1.0f32
+    /// Duration used by cached constraint impulses, in multiples of a normal tick.
+    impulse_rate: f32 = 1.0f32
+    pub config: PhysicsConfig
+    pub water_tick: Option<u32>
+    /// Bodies kept in strict lexicographical UTF-8 byte order by `id` (matching Rust `BTreeMap`).
+    /// Copies of the world share the rows until a body changes.
+    pub entries: Vec<std.Cow<BodyEntry>>
+    /// Read-only hash-bucket lookup hints of a large world (`>= 128` bodies), see `prepare_reads`.
+    /// Cleared whenever bodies are inserted or removed; preserved across value-only mutations.
+    body_slots: std.Cow<Vec<u32>>
+    pub events: Vec<ContactEvent>
+    pub broken_joints: Vec<JointBreakEvent>
+    pub joint_impulses: Vec<[f32; 6]>
+    pub contact_impulses: Vec<std.Cow<CachedManifold>>
+    pub callbacks_consumed: bool
+    pub body_limit: Option<u64>
+    pub pair_limit: Option<u64>
+    /// Whether a body with `ccd` ever came in. It spares every other world the search for one.
+    holds_ccd: bool
+    /// How often the own body of an entity was replaced
+    shape_versions: pe_codec.SortedMap<u64>
+    /// Where the latest versions of a shape differ from the ones before, see `Physics.reshaped`
+    shape_changes: pe_codec.SortedMap<std.Cow<Vec<ShapeChange>>>
+    indices: std.Cow<BodyIndices>
+    pub fixed_bvh: std.Cow<QueryBvh>
+    pub fixed_bvh_valid: bool
+    pub probe_fixed: std.Cow<ProbeFixed>
+    pub resting_bvh: std.Cow<QueryBvh>
+    pub resting_bvh_valid: bool
+    pub static_broad_bvh: std.Cow<QueryBvh>
+    pub static_broad_valid: bool
+    pub joint_body_cache: Vec<(u32, u32)>
+    pub joint_body_cache_valid: bool
+    /// Derived from joint names on demand. The canonical joint order stays in config.
+    joint_names: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub has_sleep_groups: bool
+    pub sleep_groups: std.Cow<SleepGroups>
+    pub sleep_watch: SleepWatch
+    /// Optional CoW-backed Neo-Hookean XPBD softbody world (`.None` when a scene has 0 softbodies -> 0 overhead).
+    pub softbodies: Option<std.Cow<SoftBodyWorld>> = .None
+    /// Optional CoW-backed Unified Physics Fields store (`.None` when a scene has 0 fields -> O(1) dormant).
+    pub fields: Option<std.Cow<PhysicsFieldStore>> = .None
+    /// Exact count of entries with queued `wheels` actions (O(1) `plan_wheels` dormancy).
+    wheel_body_count: u64 = 0u64
+    /// Exact count of entries with queued `controller` (`CharacterMove`) actions (O(1) `plan_character_moves` dormancy).
+    controller_body_count: u64 = 0u64
+}
+
+pub fn Physics.new(move config: PhysicsConfig) -> Result<Physics, str> {
+    config.validate()?
+    config.canonicalize()
+    .Ok(Physics {
+        config: move config
+        water_tick: .None
+        entries: Vec.new<std.Cow<BodyEntry>>()
+        body_slots: std.Cow.new(Vec.new<u32>())
+        events: Vec.new<ContactEvent>()
+        broken_joints: Vec.new<JointBreakEvent>()
+        joint_impulses: Vec.new<[f32; 6]>()
+        contact_impulses: Vec.new<std.Cow<CachedManifold>>()
+        callbacks_consumed: false
+        body_limit: .None
+        pair_limit: .None
+        holds_ccd: false
+        shape_versions: pe_codec.SortedMap.new<u64>()
+        shape_changes: pe_codec.SortedMap.new<std.Cow<Vec<ShapeChange>>>()
+        indices: std.Cow.new(BodyIndices.new())
+        fixed_bvh: std.Cow.new(QueryBvh.empty())
+        fixed_bvh_valid: false
+        probe_fixed: std.Cow.new(ProbeFixed.empty())
+        resting_bvh: std.Cow.new(QueryBvh.empty())
+        resting_bvh_valid: false
+        static_broad_bvh: std.Cow.new(QueryBvh.empty())
+        static_broad_valid: false
+        joint_body_cache: Vec.new<(u32, u32)>()
+        joint_body_cache_valid: false
+        has_sleep_groups: false
+        sleep_groups: std.Cow.new(SleepGroups.empty())
+        sleep_watch: SleepWatch.default()
+    })
+}
+
+pub fn Physics.default() -> Physics {
+    Physics {
+        config: PhysicsConfig.default()
+        water_tick: .None
+        entries: Vec.new<std.Cow<BodyEntry>>()
+        body_slots: std.Cow.new(Vec.new<u32>())
+        events: Vec.new<ContactEvent>()
+        broken_joints: Vec.new<JointBreakEvent>()
+        joint_impulses: Vec.new<[f32; 6]>()
+        contact_impulses: Vec.new<std.Cow<CachedManifold>>()
+        callbacks_consumed: false
+        body_limit: .None
+        pair_limit: .None
+        holds_ccd: false
+        shape_versions: pe_codec.SortedMap.new<u64>()
+        shape_changes: pe_codec.SortedMap.new<std.Cow<Vec<ShapeChange>>>()
+        indices: std.Cow.new(BodyIndices.new())
+        fixed_bvh: std.Cow.new(QueryBvh.empty())
+        fixed_bvh_valid: false
+        probe_fixed: std.Cow.new(ProbeFixed.empty())
+        resting_bvh: std.Cow.new(QueryBvh.empty())
+        resting_bvh_valid: false
+        static_broad_bvh: std.Cow.new(QueryBvh.empty())
+        static_broad_valid: false
+        joint_body_cache: Vec.new<(u32, u32)>()
+        joint_body_cache_valid: false
+        has_sleep_groups: false
+        sleep_groups: std.Cow.new(SleepGroups.empty())
+        sleep_watch: SleepWatch.default()
+    }
+}
+
+pub fn Physics.forget_sleep_groups(mut w: Physics) {
+    if w.has_sleep_groups {
+        w.sleep_watch.ended(w.sleep_groups.view().age)
+        w.has_sleep_groups = false
+    }
+}
+
+pub fn Physics.len(w: Physics) -> u64 { w.entries.len() }
+pub fn Physics.is_empty(w: Physics) -> bool { w.entries.is_empty() }
+@inline
+pub fn Physics.queued_wheel_bodies(w: Physics) -> u64 { w.wheel_body_count }
+@inline
+pub fn Physics.queued_controller_bodies(w: Physics) -> u64 { w.controller_body_count }
+
+/// A world for at most so many bodies (`crates/world/src/physics.rs::with_body_limit`).
+pub fn Physics.with_body_limit(move config: PhysicsConfig, bodies: u64) -> Result<Physics, str> {
+    if bodies == 0u64 { return .Err("physics body limit must be at least 1") }
+    let w = Physics.new(move config)?
+    // Only a limit that means something goes into the state
+    if bodies < UNLIMITED_COUNT { w.body_limit = .Some(bodies) }
+    .Ok(move w)
+}
+
+pub fn Physics.max_bodies(w: Physics) -> u64 {
+    w.body_limit ?? UNLIMITED_COUNT
+}
+
+/// Set the limit on overlapping pairs in one tick (`crates/world/src/physics.rs::limit_pairs`).
+pub fn Physics.limit_pairs(mut w: Physics, pairs: Option<u64>) {
+    w.pair_limit = pairs
+}
+
+/// Most pairs of overlapping bodies allowed in one tick (`crates/world/src/physics.rs::most_pairs`).
+pub fn Physics.most_pairs(w: Physics) -> u64 {
+    match w.pair_limit {
+        .Some(p) => p
+        .None => {
+            let by_bodies = w.entries.len() * 64u64
+            if by_bodies > DEFAULT_WORLD_PAIRS { by_bodies } else { DEFAULT_WORLD_PAIRS }
+        }
+    }
+}
+
+/// Lookup a body's current pose by ID.
+pub fn Physics.pose(w: Physics, id: str) -> Option<Pose> {
+    match w.find_body_present(id) {
+        .Some(idx) => .Some(w.entries[idx].view().pose.clone_pose())
+        .None => .None
+    }
+}
+
+/// Lookup a body's static definition by ID.
+pub fn Physics.body(w: Physics, id: str) -> Option<Body> {
+    match w.find_body_present(id) {
+        .Some(idx) => .Some(w.entries[idx].view().body.get())
+        .None => .None
+    }
+}
+
+/// Transfers a live body's motion into a freshly staged physics world during live scene reload
+/// (`crates/world/src/physics.rs::inherit_motion`, `8aa169cd5`).
+pub fn Physics.inherit_motion(
+    mut w: Physics,
+    id: str,
+    old: Pose,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    stop: bool,
+) -> Result<(), str> {
+    if !bounded3(translation, MAX_POSITION) {
+        return .Err("Physics position outside position bounds or not a number")
+    }
+    if !valid_rotation(rotation) {
+        return .Err("invalid physics rotation")
+    }
+    let (found, idx) = w.find_body(id)
+    if !found {
+        return .Err("missing destination body ${id}")
+    }
+    let own = w.entries[idx].edit()
+    own[0u64].pose.translation = zero3(translation)
+    own[0u64].pose.rotation = unit_quat(rotation)
+    own[0u64].pose.enabled = old.enabled
+    own[0u64].pose.velocity = if stop { [0.0f32, 0.0f32, 0.0f32] } else { old.velocity }
+    own[0u64].pose.angular_velocity = if stop { [0.0f32, 0.0f32, 0.0f32] } else { old.angular_velocity }
+    if w.entries[idx].view().body.view().kind is .Static {
+        w.fixed_bvh_valid = false
+        w.static_broad_valid = false
+    }
+    if w.entries[idx].view().body.view().kind is .Dynamic {
+        w.resting_bvh_valid = false
+    }
+    w.forget_sleep_groups()
+    .Ok(())
+}
+
+/// Returns IDs of all non-static bodies stopped at the world edge (`>= 99 km`), in canonical order.
+pub fn Physics.bodies_at_edge(w: Physics) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i].view()
+        if !(e.body.view().kind is .Static) && physics_at_edge(e.pose.translation) {
+            out.push(e.id.clone())
+        }
+    }
+    out
+}
+
+/// Returns `(total, active, sleeping, static_count)` matching `crates/world/src/physics.rs::body_counts`.
+pub fn Physics.body_counts(w: Physics) -> (u64, u64, u64, u64) {
+    let active: u64 = 0u64
+    let sleeping: u64 = 0u64
+    let stat: u64 = 0u64
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i].view()
+        match e.body.view().kind {
+            .Static => { stat += 1u64 }
+            _ => {
+                if !e.pose.enabled || e.pose.sleeping {
+                    sleeping += 1u64
+                } else {
+                    active += 1u64
+                }
+            }
+        }
+    }
+    (w.entries.len(), active, sleeping, stat)
+}
+
+/// Builds the lookup hints of a large table, if they are not there. It belongs before many reads:
+/// at the start of a step, and after a large edit (such as a wreck's) within one, but never in the
+/// middle of a batch of edits (`shared/blocks.rs::Blocks::prepare_reads`, `4afe466c7`).
+pub fn Physics.prepare_reads(mut w: Physics) {
+    if w.entries.len() >= BODY_SLOT_THRESHOLD && w.body_slots.view().is_empty() {
+        w.body_slots = std.Cow.new(build_body_slots(w.entries.view_of()))
+    }
+}
+
+/// Bodies came or left, so the hints count them by wrong places.
+priv fn Physics.forget_slots(mut w: Physics) {
+    if !w.body_slots.view().is_empty() { w.body_slots = std.Cow.new(Vec.new<u32>()) }
+}
+
+/// Fast lookup returning the index of an existing body, or `.None` if absent.
+/// Many actors have no physics body: an empty bucket rules one out, and colliding names probe
+/// `BODY_SLOT_PROBES` neighbours before falling back to ordered binary search. Never trusts a
+/// hash without comparing the key (`shared/blocks.rs::Blocks::find`, `4afe466c7`).
+pub fn Physics.find_body_present(w: Physics, id: str) -> Option<u64> {
+    let slots = w.body_slots.view().view_of()
+    if !slots.is_empty() {
+        let mask = slots.len() - 1u64
+        let first = body_slot_bucket(id, mask)
+        for offset in 0u64..BODY_SLOT_PROBES {
+            let slot = slots[(first + offset) & mask]
+            if slot == BODY_SLOT_EMPTY { return .None }
+            let idx = slot.to_u64()
+            if w.entries[idx].view().id == id { return .Some(idx) }
+        }
+    }
+    let (found, idx) = w.find_body_ordered(id)
+    if found { .Some(idx) } else { .None }
+}
+
+priv fn Physics.find_body_ordered(w: Physics, id: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = w.entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(w.entries[mid].view().id, id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return (true, mid) }
+        }
+    }
+    (false, lo)
+}
+
+/// Binary search `entries` by `id` (lexicographical UTF-8 byte order), accelerating direct
+/// hits via `body_slots` while preserving exact insertion-point `lo` when absent.
+pub fn Physics.find_body(w: Physics, id: str) -> (bool, u64) {
+    let slots = w.body_slots.view().view_of()
+    if !slots.is_empty() {
+        let mask = slots.len() - 1u64
+        let first = body_slot_bucket(id, mask)
+        for offset in 0u64..BODY_SLOT_PROBES {
+            let slot = slots[(first + offset) & mask]
+            if slot == BODY_SLOT_EMPTY { break }
+            let idx = slot.to_u64()
+            if w.entries[idx].view().id == id { return (true, idx) }
+        }
+    }
+    w.find_body_ordered(id)
+}
+
+/// Validates placing a body at `translation`/`rotation` in this world (`568fdadfe`).
+fn Physics.check_place(w: Physics, body: Body, translation: [f32; 3], rotation: [f32; 4]) -> Result<(), str> {
+    check_transform(translation, rotation)?
+    if w.config.plane is .Some(plane) {
+        plane.check_body(body, rotation)?
+    }
+    .Ok(())
+}
+
+/// Whether a body may come in. `others` more come with it, and the one at `besides` leaves.
+fn Physics.check_new(
+    w: Physics, id: str, body: Body, translation: [f32; 3], rotation: [f32; 4], others: u64, besides: u64,
+) -> Result<(), str> {
+    let limit = w.max_bodies()
+    let (found, _) = w.find_body(id)
+    if !valid_id(id) || found || w.entries.len() + others >= limit {
+        return .Err("Expected a unique body ID and at most ${limit} bodies, got \"${id}\"")
+    }
+    w.check_place(body, translation, rotation)?
+    body.validate()?
+    w.check_ccd_of(id, body, besides)
+}
+
+/// CCD is fully supported (`ccd.blood`).
+fn Physics.check_ccd_of(w: Physics, id: str, body: Body, besides: u64) -> Result<(), str> {
+    let _ = besides
+    .Ok(())
+}
+
+/// A body that has just come in, after its checks.
+fn body_entry(id: str, body_in: Body, translation: [f32; 3], rotation: [f32; 4], index: u32) -> BodyEntry {
+    let body = body_in.clone_body()
+    body.canonicalize()
+    let built = std.Cow.new(Built.of_body(body))
+    entry_of(id, move body, move built, translation, rotation, index)
+}
+
+fn entry_of(
+    id: str, move body: Body, move built: std.Cow<Built>, translation: [f32; 3], rotation: [f32; 4], index: u32,
+) -> BodyEntry {
+    let (moments, principal) = body.mass_frame(built.view())
+    let pose = Pose {
+        translation: zero3(translation)
+        rotation: unit_quat(rotation)
+        velocity: zero3(body.velocity)
+        angular_velocity: zero3(body.angular_velocity)
+        enabled: body.enabled
+        sleeping: false
+        grounded: false
+        support: .None
+        frame: match body.frame { .Some(f) => .Some(f.clone()), .None => .None }
+        movement: .None
+        wheels: Vec.new<WheelContact>()
+    }
+    BodyEntry {
+        id: id.clone()
+        index: index
+        body: std.Cow.new(move body)
+        moments: moments
+        principal: principal
+        built: move built
+        pose: move pose
+        force: [0.0f32, 0.0f32, 0.0f32]
+        torque: [0.0f32, 0.0f32, 0.0f32]
+        quiet: 0u16
+        target: .None
+        controller: .None
+        wheels: Vec.new<Wheel>()
+        frame_motion: .None
+        lift: .None
+        owner: .None
+        prev_pose: .None
+    }
+}
+
+/// Bodies came, left or changed their shape, so nothing holds that counts them by their places.
+fn Physics.forget_places(mut w: Physics) {
+    w.forget_slots()
+    w.fixed_bvh_valid = false
+    w.resting_bvh_valid = false
+    w.static_broad_valid = false
+    w.joint_body_cache_valid = false
+    w.forget_sleep_groups()
+}
+
+/// Batch body insertion descriptor for O(N log N) demand-grown bulk inserts up to 65,536+ bodies.
+pub struct BodyInsert {
+    pub id: str
+    pub body: Body
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+/// Inserts a batch of bodies transactionally in O((N + M) log M) regardless of ID ordering,
+/// preserving exact lexicographical `entries` order, `BodyIndices` numbering, and zero upfront
+/// memory for small worlds.
+pub fn Physics.insert_batch(mut w: Physics, items: [BodyInsert]) -> Result<(), str> {
+    if items.is_empty() { return .Ok(()) }
+    let old = w.entries.len()
+    let limit = w.max_bodies()
+    let ccd = false
+    for i in 0u64..items.len() {
+        w.check_new(items[i].id, items[i].body, items[i].translation, items[i].rotation, i, NO_PLACE)?
+        if items[i].body.ccd { ccd = true }
+    }
+    let order = Vec.with_capacity<u64>(items.len())
+    for i in 0u64..items.len() { order.push(i) }
+    pe_codec.sort_u64_by(mut order, |m: u64, n: u64| -> Ordering { pe_codec.cmp_str_bytes(items[m].id, items[n].id) })
+    for k in 1u64..order.len() {
+        let id = items[order[k]].id
+        if id == items[order[k - 1u64]].id {
+            return .Err("Expected a unique body ID and at most ${limit} bodies, got \"${id}\"")
+        }
+    }
+    let layout = w.before_body_edits([])
+    let places = Vec.with_capacity<u64>(order.len())
+    for k in 0u64..order.len() {
+        let (_, at) = w.find_body(items[order[k]].id)
+        places.push(at + k)
+    }
+    if ccd { w.holds_ccd = true }
+
+    let goes = Vec.with_capacity<u64>(old + order.len())
+    let before = 0u64
+    for i in 0u64..old {
+        while before < places.len() && places[before] <= i + before { before += 1u64 }
+        goes.push(i + before)
+    }
+    let numbers = Vec.with_capacity<u32>(items.len())
+    let indices = w.indices.edit()
+    for _ in 0u64..items.len() { numbers.push(indices[0u64].take(0u64)) }
+    w.entries.reserve(order.len())
+    for k in 0u64..order.len() {
+        let item = items[order[k]]
+        let index = numbers[order[k]]
+        w.entries.push(std.Cow.new(body_entry(item.id, item.body, item.translation, item.rotation, index)))
+        goes.push(places[k])
+    }
+    for i in 0u64..goes.len() {
+        while goes[i] != i {
+            let to = goes[i]
+            w.entries.swap(i, to)
+            goes.swap(i, to)
+        }
+    }
+    for i in places[0u64]..w.entries.len() {
+        indices[0u64].moved(w.entries[i].view().index, i)
+    }
+    w.forget_places()
+    w.after_body_edits(layout.view_of())
+    .Ok(())
+}
+
+pub fn Physics.insert(
+    mut w: Physics,
+    id: str,
+    body: Body,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) -> Result<(), str> {
+    w.check_new(id, body, translation, rotation, 0u64, NO_PLACE)?
+    if body.ccd { w.holds_ccd = true }
+    let layout = w.before_body_edits([])
+    let (_, idx) = w.find_body(id)
+    let numbers = w.indices.edit()
+    let index = numbers[0u64].take(idx)
+    let j = w.entries.len()
+    w.entries.push(std.Cow.new(body_entry(id, body, translation, rotation, index)))
+    while j > idx {
+        w.entries.swap(j - 1u64, j)
+        numbers[0u64].moved(w.entries[j].view().index, j)
+        j -= 1u64
+    }
+    w.forget_places()
+    w.after_body_edits(layout.view_of())
+    .Ok(())
+}
+
+/// Wakes the body at a place, and leaves its row alone if it is as awake as can be.
+fn Physics.rouse(mut w: Physics, idx: u64) {
+    let e = w.entries[idx].view()
+    if e.quiet == 0u16 && e.lift is .None && !e.pose.sleeping { return }
+    if e.pose.sleeping { w.resting_bvh_valid = false }
+    let own = w.entries[idx].edit()
+    own[0u64].quiet = 0u16
+    own[0u64].lift = .None
+    own[0u64].pose.sleeping = false
+}
+
+/// Whether anything was asked of the body for the coming tick
+@inline
+fn BodyEntry.has_requests(e: BodyEntry) -> bool {
+    let still = [0.0f32, 0.0f32, 0.0f32]
+    e.force != still || e.torque != still || e.target is .Some(_) || e.controller is .Some(_) || !e.wheels.is_empty()
+}
+
+/// The tick has done what was asked for it.
+fn BodyEntry.drop_requests(mut e: BodyEntry) {
+    e.force = [0.0f32, 0.0f32, 0.0f32]
+    e.torque = [0.0f32, 0.0f32, 0.0f32]
+    e.target = .None
+    e.controller = .None
+    e.wheels.clear()
+}
+
+/// Drops queued per-tick requests on `entries[idx]` while keeping `wheel_body_count` and
+/// `controller_body_count` exact.
+fn Physics.drop_entry_requests(mut w: Physics, idx: u64) {
+    let (had_ctrl, had_wheels) = {
+        let e = w.entries[idx].view()
+        (e.controller is .Some(_), !e.wheels.is_empty())
+    }
+    let own = w.entries[idx].edit()
+    own[0u64].drop_requests()
+    if had_ctrl && w.controller_body_count != 0u64 { w.controller_body_count -= 1u64 }
+    if had_wheels && w.wheel_body_count != 0u64 { w.wheel_body_count -= 1u64 }
+}
+
+/// Adjusts queued request counters before `entries[idx]` is removed or replaced with a fresh entry.
+fn Physics.note_entry_removed(mut w: Physics, idx: u64) {
+    let e = w.entries[idx].view()
+    if e.controller is .Some(_) && w.controller_body_count != 0u64 { w.controller_body_count -= 1u64 }
+    if !e.wheels.is_empty() && w.wheel_body_count != 0u64 { w.wheel_body_count -= 1u64 }
+}
+
+/// Wakes a body that has changed, and tells everything that ticks and rays keep from one tick to the
+/// next. Every change of a body ends here. `beyond` says that the change may matter to bodies that
+/// have nothing to do with this one yet.
+fn Physics.touch(mut w: Physics, idx: u64, beyond: bool, old: Option<Bounds> = .None) {
+    let fixed = w.entries[idx].view().body.view().kind is .Static
+    if fixed {
+        w.fixed_bvh_valid = false
+        w.static_broad_valid = false
+    }
+    w.rouse(idx)
+    if fixed && w.has_sleep_groups {
+        let bounds = w.entries[idx].view().footprint(w.config.plane)
+        if w.staging_fixed {
+            if w.fixed_edits.is_empty() { w.fixed_edits = Vec.filled<bool>(w.entries.len(), false) }
+            w.fixed_edits[idx] = true
+        }
+        let groups = w.sleep_groups.edit()
+        groups[0u64].move_fixed(idx, old, bounds, w.staging_fixed)
+    } else if beyond {
+        w.forget_sleep_groups()
+    } else {
+        w.disturb_group(idx)
+    }
+}
+
+/// Brings the group of a body into the next solve.
+fn Physics.disturb_group(mut w: Physics, idx: u64) {
+    if !w.has_sleep_groups { return }
+    let groups = w.sleep_groups.edit()
+    if !groups[0u64].touch_body(idx) { w.forget_sleep_groups() }
+}
+
+/// A joint brings only its two groups into the next solve. A fixed endpoint
+/// participates too but does not disturb unrelated contacts on the same body.
+fn Physics.wake_joint(mut w: Physics, index: u64) {
+    let ((fa, a), (fb, b)) = w.joint_ends(index)
+    if w.has_sleep_groups {
+        let groups = w.sleep_groups.edit()
+        if !fa || !fb || !groups[0u64].link(index.to_u32(), a, b) { w.forget_sleep_groups() }
+    }
+    if fa { w.rouse(a) }
+    if fb { w.rouse(b) }
+}
+
+/// Connects two bodies from the next tick on. The answer is the place of the joint in the list.
+pub fn Physics.add_joint(mut w: Physics, move joint: Joint) -> Result<u64, str> {
+    w.check_joint(joint)?
+    let index = w.config.joints.len()
+    if index >= MAX_JOINTS { return .Err("At most ${MAX_JOINTS} joints") }
+    if joint.id is .Some(id) {
+        if w.joint_index(id) is .Some(_) { return .Err("Duplicate joint id ${id}") }
+        if !w.joint_names.is_empty() { let _ = w.joint_names.insert(id.clone(), index) }
+    }
+    joint.canonicalize()
+    w.config.joints.push(move joint)
+    if w.joint_body_cache_valid { w.append_joint_ends(index) }
+    if !w.joint_impulses.is_empty() {
+        w.joint_impulses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    w.wake_joint(index)
+    .Ok(index)
+}
+
+/// Changes what a joint bears before it breaks. The same limits again wake nobody.
+pub fn Physics.set_joint_break(mut w: Physics, index: u64, break_force: Option<f32>, break_torque: Option<f32>) -> Result<(), str> {
+    if index >= w.config.joints.len() { return .Err("Unknown joint ${index}") }
+    w.check_cell_joint(index)?
+    let next = w.config.joints[index].clone_joint()
+    next.break_force = break_force
+    next.break_torque = break_torque
+    w.check_joint(next)?
+    let same = w.config.joints[index].break_force == break_force && w.config.joints[index].break_torque == break_torque
+    if same { return .Ok(()) }
+    w.config.joints[index] = move next
+    w.wake_joint(index)
+    .Ok(())
+}

@@ -1,0 +1,283 @@
+/// Goes back in a run: reset, seek, forks and recordings.
+namespace world
+
+/// The tick that `seek` would replay from to reach `tick` (`origin/main:crates/world/src/run.rs::nearest`).
+pub fn Run.nearest<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32) -> u32 {
+    if r.state.tick <= tick && (r.paused_error is .None) { return r.state.tick }
+    let i = r.cache.len()
+    while i > 0u64 {
+        i -= 1u64
+        if r.cache[i].state.tick <= tick {
+            return r.cache[i].state.tick
+        }
+    }
+    0u32
+}
+
+/// Resets a run back to tick 0 with a new `seed` and `seat`, dropping all recorded inputs,
+/// snapshots, events, receipts, and pending progress (`origin/main:crates/world/src/run.rs::reset`).
+pub fn Run.reset<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, seed: u32, seat: u32) -> Result<(), str> {
+    let st = r.initial.clone()
+    st.seed = seed
+    st.player = seat
+    r.initial.seed = seed
+    r.initial.player = seat
+    r.state = move st
+    r.state.play.poses.jumped()
+    r.module.reset_from(r.initial_module)
+    r.module.on_reset_seed(seed)
+    r.plugins = PluginSet.duplicate(r.initial_plugins)
+    r.inputs = Tape { commands: [], revision: r.inputs.revision.wrapping_add(1u32) }
+    r.events.clear()
+    r.events.push(SimEvent.new(0u32, "match.started", ""))
+    r.receipts.clear()
+    r.cache.clear()
+    let _ = r.evicted.release_all()
+    let _ = r.evicted_plugins.release_all()
+    r.horizon = 0u32
+    r.paused_error = .None
+    r.exchange = ProgressExchange.new()
+    .Ok(())
+}
+
+/// Whether nothing has happened in this run since it opened: no tick, no input and no document that waits
+/// for the first tick. A reset to the same seed would then change nothing.
+pub fn Run.untouched<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> bool {
+    r.state.tick == 0u32 && r.state.result is .None && r.paused_error is .None && r.inputs.commands.is_empty()
+        && r.interventions.is_empty() && r.exchange.offered is .None && r.exchange.returned is .None
+}
+
+/// Creates a fresh run of the same game at tick 0 with an empty input tape
+/// (`origin/main:crates/world/src/run.rs::fork_empty`).
+pub fn Run.fork_empty<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(r: Run<M, P>) -> Result<Run<M, P>, str> {
+    let plugins = PluginSet.duplicate(r.initial_plugins)
+    let child = Run.with_plugins(r.initial.clone(), r.initial_module.clone_module(), move plugins, "")?
+    child.simulation = r.simulation.clone()
+    child.copy_programs_from(r)
+    child.is_game = r.is_game
+    child.walk = r.walk.duplicate()
+    child.template = r.template()
+    let ccode = Vec.with_capacity<u8>(r.script_code.len())
+    for i in 0u64..r.script_code.len() { ccode.push(r.script_code[i]) }
+    child.script_code = move ccode
+    child.step_budget = r.step_budget
+    child.seek_interventions(.None)
+    child.rewind_parameters(.None)
+    if !child.program_epochs.is_empty() {
+        child.applied_programs = 0u64
+        child.template = .Some(child.program_epochs[0u64].previous.clone_project())
+        child.script_code = child.program_epochs[0u64].previous_code.clone()
+        child.simulation = child.program_epochs[0u64].stamp.source.clone()
+    }
+    .Ok(move child)
+}
+
+/// Fast deterministic replay of a single already-committed tick (`<= r.horizon`) during `seek`.
+/// Matches `Ahead.prepare_one` + `commit_stepped`, and keeps no copy to go back to.
+priv fn Run.step_replay_fast<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>) -> Result<(), str> {
+    if r.paused_error is .Some(why) { return .Err(why.clone()) }
+    r.hand_progress()
+    if !(r.state.result is .None) { return .Err("match_finished") }
+    r.hand_voters()?
+    let next_tick = r.state.tick + 1u32
+    let cmds = r.inputs.at_tick(next_tick)
+    r.state.play.metrics = RuntimeMetrics.empty()
+    r.state.play.physics.prepare_reads()
+    let step = match r.state.step_in_place(cmds.view_of(), mut r.module, mut r.plugins, mut r.walk, r.step_budget, r.template) {
+        .Ok(done) => move done
+        .Err(why) => return .Err(r.stop_before_commit(why))
+    }
+    if PluginSet.has_own_water(r.plugins) { r.state.play.water_records = PluginSet.surface_records(r.plugins) }
+    r.paused_error = .None
+    r.commit_stepped(next_tick, cmds.view_of(), move step)
+    .Ok(())
+}
+
+/// Seeks deterministically to any tick `<= horizon` using the nearest checkpoint + exact replay,
+/// returning the reached tick without computing an unneeded full-world digest (`origin/main:crates/world/src/run.rs::seek`).
+pub fn Run.seek_tick<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, target_tick: u32) -> Result<u32, str> {
+    if target_tick > r.horizon { return .Err("seek_past_horizon") }
+    if target_tick == r.state.tick && (r.paused_error is .None) { return .Ok(r.state.tick) }
+
+    if r.state.tick > target_tick || !(r.paused_error is .None) {
+        while r.cache.len() > 0u64 && r.cache[r.cache.len() - 1u64].state.tick > target_tick {
+            r.cache.truncate(r.cache.len() - 1u64)
+        }
+        if r.cache.len() > 0u64 {
+            let last = r.cache.len() - 1u64
+            r.rewind_program(.Some(r.cache[last].tick()))
+            r.restore_cached(last)?
+        } else {
+            let old_state = std.mem.replace(mut r.state, r.initial.clone())
+            r.retire_state(move old_state)
+            r.module.reset_from(r.initial_module)
+            r.plugins = PluginSet.duplicate(r.initial_plugins)
+            r.events.clear()
+            r.events.push(SimEvent.new(0u32, "match.started", ""))
+            r.receipts.clear()
+            r.rewind_program(.None)
+            r.cross_program()?
+        }
+        r.paused_error = .None
+    }
+    let can_fast_replay = r.program_epochs.is_empty() && r.interventions.is_empty() && !r.profile.enabled
+    while r.state.tick < target_tick && (r.state.result is .None) {
+        if can_fast_replay && r.state.play.runtime.levels is .None {
+            r.step_replay_fast()?
+        } else {
+            r.step()?
+        }
+    }
+    // A picture has seen none of the ticks on the way here
+    r.state.play.poses.jumped()
+    .Ok(r.state.tick)
+}
+
+/// Seeks deterministically to any tick `<= horizon` using the nearest checkpoint + exact replay
+/// (`origin/main:crates/world/src/run.rs::seek`).
+pub fn Run.seek<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, target_tick: u32) -> Result<str, str> {
+    let _ = r.seek_tick(target_tick)?
+    .Ok(r.digest())
+}
+
+/// Forks an independent deterministic `Run<M, P>` branched at `tick` (dropping future inputs after `tick`).
+pub fn Run.fork<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut r: Run<M, P>, tick: u32) -> Result<Run<M, P>, str> {
+    let saved_tick = r.state.tick
+    let _ = r.seek(tick)?
+    let forked_state = r.state.clone()
+    let forked_mod = r.module.clone_module()
+    let forked_tape = r.inputs.clone_tape()
+    forked_tape.cut(tick)
+    let child = Run.with_plugins(
+        r.initial.clone(), r.initial_module.clone_module(), PluginSet.duplicate(r.initial_plugins), r.simulation,
+    )?
+    // It plays the same game
+    child.simulation = r.simulation.clone()
+    child.copy_programs_from(r)
+    child.program_epochs.truncate(child.applied_programs)
+    child.truncate_interventions()
+    child.state = move forked_state
+    child.state.play.poses.jumped()
+    child.plugins = PluginSet.duplicate(r.plugins)
+    child.is_game = r.is_game
+    child.walk = r.walk.duplicate()
+    child.module = move forked_mod
+    child.inputs = move forked_tape
+    child.template = r.template()
+    let ccode = Vec.with_capacity<u8>(r.script_code.len())
+    for i in 0u64..r.script_code.len() { ccode.push(r.script_code[i]) }
+    child.script_code = move ccode
+    child.horizon = tick
+    child.step_budget = r.step_budget
+    child.events.clear()
+    for i in 0u64..r.events.len() {
+        child.events.push(SimEvent.new(r.events[i].tick, r.events[i].kind, r.events[i].detail))
+    }
+    child.receipts.clear()
+    for i in 0u64..r.receipts.len() {
+        let rc = r.receipts[i]
+        child.receipts.push(Receipt { tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone() })
+    }
+    if saved_tick != tick {
+        let _ = r.seek(saved_tick)?
+    }
+    .Ok(move child)
+}
+
+/// Full `origin/main`-format `SavedRecording` including both full-state `digest` and
+/// player-visible `seen`, sealed with `origin/main`'s exact BLAKE3 checksum.
+pub fn Run.full_recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SavedRecording {
+    let out = r.recording_frame(r.digest(), r.seen())
+    out.inputs = r.inputs.commands.clone()
+    out.seal()
+    out
+}
+
+fn Run.recording_frame<M, P>(r: Run<M, P>, move digest: str, move seen: str) -> SavedRecording {
+    SavedRecording {
+        epochs: r.epoch_stamps()
+        version: ENGINE_API
+        simulation: r.simulation.clone()
+        seed: r.initial.seed
+        seat: r.initial.player
+        inputs: []
+        ticks: r.state.tick
+        digest: move digest
+        seen: move seen
+        integrity: ""
+    }
+}
+
+/// Byte-for-byte `origin/main` JSON text of the current run's recording.
+pub fn Run.recording_text<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
+    r.recording_frame(r.digest(), r.seen()).tape_text(r.inputs)
+}
+
+/// Writes the exact recording JSON UTF-8 bytes directly into a reusable `Bytes` buffer.
+pub fn Run.recording_bytes_into<M: GameplayModule, P: PluginSet>(r: Run<M, P>, mut out: std.bytes.Bytes) {
+    r.recording_frame(r.digest(), r.seen()).tape_bytes_into(r.inputs, mut out)
+}
+
+/// Recording of ticks strictly after `after` up to `r.state.tick` alone (for a journal written
+/// while the game plays). Has no `digest` or `seen` (`origin/main:crates/world/src/run.rs::stretch`).
+pub fn Run.stretch<M: GameplayModule, P: PluginSet>(r: Run<M, P>, after: u32) -> SavedRecording {
+    let end = r.inputs.after(r.state.tick)
+    let start = if after < r.state.tick { r.inputs.after(after) } else { end }
+    let inputs = Vec.with_capacity<Command>(end - start)
+    for i in start..end { inputs.push(r.inputs.commands[i].clone_cmd()) }
+    let out = r.recording_frame("", "")
+    out.inputs = move inputs
+    out
+}
+
+/// Whether this run produces exactly `rec` (`origin/main:crates/world/src/run.rs::recorded`).
+/// Older recordings lack `seen`, and journals lack both `digest` and `seen`.
+pub fn Run.recorded<M: GameplayModule, P: PluginSet>(r: Run<M, P>, rec: SavedRecording) -> bool {
+    let now = r.full_recording()
+    if rec.digest.is_empty() { now.digest = "" }
+    if rec.seen.is_empty() { now.seen = "" }
+    if rec.digest.is_empty() || rec.seen.is_empty() { now.seal() }
+    now.equals(rec)
+}
+
+pub fn Run.recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Recording {
+    r.full_recording().to_recording()
+}
+
+pub fn Run.count_events<M: GameplayModule, P: PluginSet>(r: Run<M, P>, kind: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..r.events.len() {
+        if r.events[i].kind == kind { n += 1u64 }
+    }
+    n
+}
+
+/// Budget telemetry JSON including world-edge warnings (`eb89a7473`).
+pub fn Run.budget_telemetry_json<M: GameplayModule, P: PluginSet>(r: Run<M, P>, budgets: ResolvedBudgets) -> str {
+    r.state.play.telemetry.to_json(budgets)
+}
+
+/// Before the very first tick advances (`tick == 0 && horizon == 0`), mirror any programmatic
+/// tick-0 CoW extensions (`archetype_ecs`, `softbodies`, `enhanced_input`, `movers`) into
+/// `r.initial` with O(1) refcount sharing so `Run.seek(0)` and early rollback replay cleanly
+/// from tick 0 without deep copies.
+fn Run.sync_initial_extensions<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) {
+    if r.state.tick != 0u32 || r.horizon != 0u32 { return }
+    if r.state.play.archetype_ecs is .Some(_) {
+        r.initial.play.archetype_ecs = r.state.play.archetype_ecs.clone()
+        r.initial.play.archetype_schedule = r.state.play.archetype_schedule.clone()
+        r.initial.play.ecs_auto_step = r.state.play.ecs_auto_step
+        r.initial.play.ecs_entity_bindings = r.state.play.ecs_entity_bindings.clone()
+    }
+    if r.state.play.physics.softbodies is .Some(_) {
+        r.initial.play.physics.softbodies = r.state.play.physics.softbodies.clone()
+    }
+    if r.state.play.enhanced_input is .Some(_) {
+        r.initial.play.enhanced_input = r.state.play.enhanced_input.clone()
+        r.initial.play.input_context_catalog = r.state.play.input_context_catalog.clone()
+    }
+    if r.state.play.movers is .Some(_) {
+        r.initial.play.movers = r.state.play.movers.clone()
+        r.initial.play.mover_sync_modes = r.state.play.mover_sync_modes.clone()
+    }
+}

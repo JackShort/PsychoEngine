@@ -1,0 +1,572 @@
+/// The passes of the pressure solver between its levels.
+namespace pe_fluid_studio
+
+// ============================================================================
+// Exact Multigrid Compute Kernels (1:1 vs `relax/coarser/coarser_kinds/finer.wgsl`)
+// ============================================================================
+
+@inline(always)
+priv fn child_cell(children: [u32], b: u32, cx: i32, cy: i32, cz: i32, k: u32) -> u64 {
+    let qx = cx * 2i32 + (k & 1u32).to_i32()
+    let qy = cy * 2i32 + ((k >> 1u32) & 1u32).to_i32()
+    let qz = cz * 2i32 + (k >> 2u32).to_i32()
+    let ox = qx >> 3i32
+    let oy = qy >> 3i32
+    let oz = qz >> 3i32
+    let cb = children[b.to_u64() * 8u64 + (ox + 2i32 * oy + 4i32 * oz).to_u64()]
+    cb.to_u64() * 512u64 + ((qx & 7i32) + 8i32 * ((qy & 7i32) + 8i32 * (qz & 7i32))).to_u64()
+}
+
+/// `coarser_kinds.wgsl::gather_kinds`
+@deterministic
+priv fn run_gather_kinds(
+    first: bool,
+    links: [u32],
+    in_list: [bool],
+    slots: u64,
+    children: [u32],
+    fine_kinds: [u32],
+    mut own_kinds: Vec<u32>,
+) {
+    let do_brick = |b_u64: u64, mut dst: [u32]| {
+        if b_u64 < 2u64 || !in_list[b_u64] { return }
+        let b = b_u64.to_u32()
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                for cx in 0i32..8i32 {
+                    let air = false
+                    let gas = false
+                    for k in 0u32..8u32 {
+                        let v = fine_kinds[child_cell(children, b, cx, cy, cz, k)]
+                        let kd = if first { v } else { v & 255u32 }
+                        if kd == CELL_AIR { air = true }
+                        if kd == CELL_GAS { gas = true }
+                    }
+                    let out: u32 = if air { CELL_AIR } else if gas { CELL_GAS } else { CELL_SOLID }
+                    for a in 0u32..3u32 {
+                        let ax = if a == 0u32 { 1i32 } else { 0i32 }
+                        let ay = if a == 1u32 { 1i32 } else { 0i32 }
+                        let az = if a == 2u32 { 1i32 } else { 0i32 }
+                        let at = grid_cell(links, b, cx - ax, cy - ay, cz - az)
+                        let nb = (at >> 9u64).to_u32()
+                        let dx = (at & 7u64).to_i32()
+                        let dy = ((at >> 3u64) & 7u64).to_i32()
+                        let dz = ((at >> 6u64) & 7u64).to_i32()
+                        let sum: f32 = 0.0f32
+                        for k in 0u32..8u32 {
+                            if ((k >> a) & 1u32) == 1u32 { continue }
+                            let ci = child_cell(children, b, cx, cy, cz, k)
+                            if first {
+                                if fine_kinds[ci] < CELL_SOLID && fine_kinds[child_cell(children, nb, dx, dy, dz, k | (1u32 << a))] < CELL_SOLID {
+                                    sum += 1.0f32
+                                }
+                            } else {
+                                sum += open_of_coarse(fine_kinds[ci], a)
+                            }
+                        }
+                        let scaled = sum * 0.25f32 * 255.0f32 - 0.01f32
+                        let byte_v: u32 = if scaled <= 0.0f32 { 0u32 } else {
+                            let c = std.f32.ceil(scaled).to_u32()
+                            if c > 255u32 { 255u32 } else { c }
+                        }
+                        out = out | (byte_v << (8u32 + 8u32 * a))
+                    }
+                    dst[grid_inside(cx, cy, cz)] = out
+                }
+            }
+        }
+    }
+    let total = slots * 512u64
+    if slots >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<u32>(mut own_kinds.slice_mut(0u64, total), 512u64, |b_u64: u64, mut chunk: [u32]| {
+            do_brick(b_u64, mut chunk)
+        })
+    } else {
+        for b_u64 in 2u64..slots {
+            if in_list[b_u64] {
+                do_brick(b_u64, mut own_kinds.slice_mut(b_u64 * 512u64, (b_u64 + 1u64) * 512u64))
+            }
+        }
+    }
+}
+
+/// Propagates fine cell kinds up through all coarse multigrid levels (`multigrid.rs::Grid::kinds`).
+@deterministic
+pub fn MultigridGrid.gather_all_kinds(mut g: MultigridGrid, fine_kinds: [u32]) {
+    for l in 0u64..g.used {
+        let slots = g.levels[l].slots
+        if l == 0u64 {
+            run_gather_kinds(
+                true,
+                g.levels[0u64].links.view_of(),
+                g.levels[0u64].in_list.view_of(),
+                slots,
+                g.levels[0u64].children.view_of(),
+                fine_kinds,
+                mut g.levels[0u64].kinds,
+            )
+        } else {
+            let prev_len = g.levels[l - 1u64].slots * 512u64
+            let below_cp = Vec.with_capacity<u32>(prev_len)
+            for i in 0u64..prev_len { below_cp.push(g.levels[l - 1u64].kinds[i]) }
+            run_gather_kinds(
+                false,
+                g.levels[l].links.view_of(),
+                g.levels[l].in_list.view_of(),
+                slots,
+                g.levels[l].children.view_of(),
+                below_cp.view_of(),
+                mut g.levels[l].kinds,
+            )
+        }
+    }
+}
+
+@inline(always)
+priv fn open_to_cell(kinds: [u32], first: bool, i: u64, j: u64, k: i32) -> f32 {
+    if first {
+        if kinds[j] < CELL_SOLID { 1.0f32 } else { 0.0f32 }
+    } else {
+        let src = if (k & 1i32) == 0i32 { i } else { j }
+        open_of_coarse(kinds[src], (k / 2i32).to_u32())
+    }
+}
+
+/// `relax.wgsl::relax` — zero-copy parallel Red-Black Gauss-Seidel half-sweep.
+/// Reads ONLY `other_p` (opposite color) and writes ONLY `dst_p` (`color`).
+@deterministic
+priv fn run_relax_color(
+    first: bool,
+    color: i32,
+    links: [u32],
+    in_list: [bool],
+    slots: u64,
+    kinds: [u32],
+    want: [f32],
+    other_p: [f32],
+    mut dst_p: Vec<f32>,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [f32]| {
+        if b_u64 < 2u64 || !in_list[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                let start_x = ((cy + cz) ^ color) & 1i32
+                let cx = start_x
+                while cx < 8i32 {
+                    let local = (cx + 8i32 * (cy + 8i32 * cz)).to_u64()
+                    let i = base + local
+                    if is_gas_cell(kinds[i], first) {
+                        let sum: f32 = 0.0f32
+                        let n: f32 = 0.0f32
+                        let j0 = grid_cell(links, b, cx - 1i32, cy, cz)
+                        let o0 = open_to_cell(kinds, first, i, j0, 0i32)
+                        if o0 > 0.0f32 { sum += o0 * other_p[rb_half_idx(j0)]; n += o0 }
+                        let j1 = grid_cell(links, b, cx + 1i32, cy, cz)
+                        let o1 = open_to_cell(kinds, first, i, j1, 1i32)
+                        if o1 > 0.0f32 { sum += o1 * other_p[rb_half_idx(j1)]; n += o1 }
+                        let j2 = grid_cell(links, b, cx, cy - 1i32, cz)
+                        let o2 = open_to_cell(kinds, first, i, j2, 2i32)
+                        if o2 > 0.0f32 { sum += o2 * other_p[rb_half_idx(j2)]; n += o2 }
+                        let j3 = grid_cell(links, b, cx, cy + 1i32, cz)
+                        let o3 = open_to_cell(kinds, first, i, j3, 3i32)
+                        if o3 > 0.0f32 { sum += o3 * other_p[rb_half_idx(j3)]; n += o3 }
+                        let j4 = grid_cell(links, b, cx, cy, cz - 1i32)
+                        let o4 = open_to_cell(kinds, first, i, j4, 4i32)
+                        if o4 > 0.0f32 { sum += o4 * other_p[rb_half_idx(j4)]; n += o4 }
+                        let j5 = grid_cell(links, b, cx, cy, cz + 1i32)
+                        let o5 = open_to_cell(kinds, first, i, j5, 5i32)
+                        if o5 > 0.0f32 { sum += o5 * other_p[rb_half_idx(j5)]; n += o5 }
+                        if n > 0.0f32 {
+                            chunk[local >> 1u64] = (sum - want[i]) / n
+                        }
+                    }
+                    cx += 2i32
+                }
+            }
+        }
+    }
+    let total = slots * 256u64
+    if slots >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<f32>(mut dst_p.slice_mut(0u64, total), 256u64, |b_u64: u64, mut chunk: [f32]| {
+            do_brick(b_u64, mut chunk)
+        })
+    } else {
+        for b_u64 in 2u64..slots {
+            if in_list[b_u64] {
+                do_brick(b_u64, mut dst_p.slice_mut(b_u64 * 256u64, (b_u64 + 1u64) * 256u64))
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn run_sweep(
+    first: bool,
+    start_color: i32,
+    links: [u32],
+    in_list: [bool],
+    slots: u64,
+    kinds: [u32],
+    want: [f32],
+    mut p: RbPressure,
+) {
+    if start_color == 0i32 {
+        run_relax_color(first, 0i32, links, in_list, slots, kinds, want, p.black.view_of(), mut p.red)
+        run_relax_color(first, 1i32, links, in_list, slots, kinds, want, p.red.view_of(), mut p.black)
+    } else {
+        run_relax_color(first, 1i32, links, in_list, slots, kinds, want, p.red.view_of(), mut p.black)
+        run_relax_color(first, 0i32, links, in_list, slots, kinds, want, p.black.view_of(), mut p.red)
+    }
+}
+
+/// `relax.wgsl::missing` — computes residual `rest = want - L(pressure)`.
+@deterministic
+priv fn run_missing(
+    first: bool,
+    links: [u32],
+    in_list: [bool],
+    slots: u64,
+    kinds: [u32],
+    want: [f32],
+    p: RbPressure,
+    mut rest: Vec<f32>,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [f32]| {
+        if b_u64 < 2u64 || !in_list[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                for cx in 0i32..8i32 {
+                    let local = (cx + 8i32 * (cy + 8i32 * cz)).to_u64()
+                    let i = base + local
+                    if !is_gas_cell(kinds[i], first) {
+                        chunk[local] = 0.0f32
+                        continue
+                    }
+                    let pi = p.get(i)
+                    let sum: f32 = 0.0f32
+                    let j0 = grid_cell(links, b, cx - 1i32, cy, cz)
+                    let o0 = open_to_cell(kinds, first, i, j0, 0i32)
+                    if o0 > 0.0f32 { sum += o0 * (p.get(j0) - pi) }
+                    let j1 = grid_cell(links, b, cx + 1i32, cy, cz)
+                    let o1 = open_to_cell(kinds, first, i, j1, 1i32)
+                    if o1 > 0.0f32 { sum += o1 * (p.get(j1) - pi) }
+                    let j2 = grid_cell(links, b, cx, cy - 1i32, cz)
+                    let o2 = open_to_cell(kinds, first, i, j2, 2i32)
+                    if o2 > 0.0f32 { sum += o2 * (p.get(j2) - pi) }
+                    let j3 = grid_cell(links, b, cx, cy + 1i32, cz)
+                    let o3 = open_to_cell(kinds, first, i, j3, 3i32)
+                    if o3 > 0.0f32 { sum += o3 * (p.get(j3) - pi) }
+                    let j4 = grid_cell(links, b, cx, cy, cz - 1i32)
+                    let o4 = open_to_cell(kinds, first, i, j4, 4i32)
+                    if o4 > 0.0f32 { sum += o4 * (p.get(j4) - pi) }
+                    let j5 = grid_cell(links, b, cx, cy, cz + 1i32)
+                    let o5 = open_to_cell(kinds, first, i, j5, 5i32)
+                    if o5 > 0.0f32 { sum += o5 * (p.get(j5) - pi) }
+                    chunk[local] = want[i] - sum
+                }
+            }
+        }
+    }
+    let total = slots * 512u64
+    if slots >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<f32>(mut rest.slice_mut(0u64, total), 512u64, |b_u64: u64, mut chunk: [f32]| {
+            do_brick(b_u64, mut chunk)
+        })
+    } else {
+        for b_u64 in 2u64..slots {
+            if in_list[b_u64] {
+                do_brick(b_u64, mut rest.slice_mut(b_u64 * 512u64, (b_u64 + 1u64) * 512u64))
+            }
+        }
+    }
+}
+
+/// `coarser.wgsl::gather` — restricts fine residual to coarse `want` and zeroes coarse `pressure`.
+@deterministic
+priv fn run_gather_rhs(
+    in_list: [bool],
+    slots: u64,
+    coarse_kinds: [u32],
+    children: [u32],
+    fine_rest: [f32],
+    mut coarse_want: Vec<f32>,
+    mut coarse_p: RbPressure,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [f32]| {
+        if b_u64 < 2u64 || !in_list[b_u64] { return }
+        let b = b_u64.to_u32()
+        let base = b_u64 * 512u64
+        for cz in 0i32..8i32 {
+            for cy in 0i32..8i32 {
+                for cx in 0i32..8i32 {
+                    let local = (cx + 8i32 * (cy + 8i32 * cz)).to_u64()
+                    let sum: f32 = 0.0f32
+                    if kind_of_coarse(coarse_kinds[base + local]) == CELL_GAS {
+                        for k in 0u32..8u32 {
+                            sum += fine_rest[child_cell(children, b, cx, cy, cz, k)]
+                        }
+                    }
+                    chunk[local] = sum * 0.5f32
+                }
+            }
+        }
+    }
+    let total = slots * 512u64
+    if slots >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<f32>(mut coarse_want.slice_mut(0u64, total), 512u64, |b_u64: u64, mut chunk: [f32]| {
+            do_brick(b_u64, mut chunk)
+        })
+    } else {
+        for b_u64 in 2u64..slots {
+            if in_list[b_u64] {
+                do_brick(b_u64, mut coarse_want.slice_mut(b_u64 * 512u64, (b_u64 + 1u64) * 512u64))
+            }
+        }
+    }
+    for b_u64 in 2u64..slots {
+        if in_list[b_u64] {
+            coarse_p.zero_brick(b_u64.to_u32())
+        }
+    }
+}
+
+/// `finer.wgsl::spread` — wall-aware trilinear prolongation from coarse correction onto fine pressure.
+@deterministic
+priv fn run_spread_color(
+    first: bool,
+    color: i32,
+    up_links: [u32],
+    up_kinds: [u32],
+    up_p: RbPressure,
+    parents: [u32],
+    fine_in_list: [bool],
+    fine_slots: u64,
+    fine_kinds: [u32],
+    mut fine_p_color: Vec<f32>,
+) {
+    let do_brick = |b_u64: u64, mut chunk: [f32]| {
+        if b_u64 < 2u64 || !fine_in_list[b_u64] { return }
+        let up = parents[b_u64]
+        let up_b = up >> 3u32
+        let ox = (up & 1u32).to_i32() * 8i32
+        let oy = ((up >> 1u32) & 1u32).to_i32() * 8i32
+        let oz = ((up >> 2u32) & 1u32).to_i32() * 8i32
+        let base_off = b_u64 * 512u64
+        for cz in 0i32..8i32 {
+            let qz = oz + cz
+            let bz = qz >> 1i32
+            let tz = (qz & 1i32) * 2i32 - 1i32
+            for cy in 0i32..8i32 {
+                let qy = oy + cy
+                let by = qy >> 1i32
+                let ty = (qy & 1i32) * 2i32 - 1i32
+                let cx = ((cy + cz) ^ color) & 1i32
+                while cx < 8i32 {
+                    let local = (cx + 8i32 * (cy + 8i32 * cz)).to_u64()
+                    if is_gas_cell(fine_kinds[base_off + local], first) {
+                        let qx = ox + cx
+                        let bx = qx >> 1i32
+                        let tx = (qx & 1i32) * 2i32 - 1i32
+                        let own = grid_cell(up_links, up_b, bx, by, bz)
+                        let open_x: f32 = if open_of_coarse(up_kinds[if tx < 0i32 { own } else { grid_cell(up_links, up_b, bx + tx, by, bz) }], 0u32) > 0.0f32 { 1.0f32 } else { 0.0f32 }
+                        let open_y: f32 = if open_of_coarse(up_kinds[if ty < 0i32 { own } else { grid_cell(up_links, up_b, bx, by + ty, bz) }], 1u32) > 0.0f32 { 1.0f32 } else { 0.0f32 }
+                        let open_z: f32 = if open_of_coarse(up_kinds[if tz < 0i32 { own } else { grid_cell(up_links, up_b, bx, by, bz + tz) }], 2u32) > 0.0f32 { 1.0f32 } else { 0.0f32 }
+                        let sum: f32 = 0.0f32
+                        let all_of: f32 = 0.0f32
+                        for k in 0i32..8i32 {
+                            let sx = k & 1i32
+                            let sy = (k >> 1i32) & 1i32
+                            let sz = k >> 2i32
+                            let ex = if sx == 0i32 { 0.75f32 } else { 0.25f32 * open_x }
+                            let ey = if sy == 0i32 { 0.75f32 } else { 0.25f32 * open_y }
+                            let ez = if sz == 0i32 { 0.75f32 } else { 0.25f32 * open_z }
+                            let w = ex * ey * ez
+                            if w > 0.0f32 {
+                                let j = grid_cell(up_links, up_b, bx + sx * tx, by + sy * ty, bz + sz * tz)
+                                if kind_of_coarse(up_kinds[j]) < CELL_SOLID {
+                                    sum += w * up_p.get(j)
+                                    all_of += w
+                                }
+                            }
+                        }
+                        if all_of > 0.0f32 {
+                            chunk[local >> 1u64] += sum / all_of
+                        }
+                    }
+                    cx += 2i32
+                }
+            }
+        }
+    }
+    let total = fine_slots * 256u64
+    if fine_slots >= 6u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<f32>(mut fine_p_color.slice_mut(0u64, total), 256u64, |b_u64: u64, mut chunk: [f32]| {
+            do_brick(b_u64, mut chunk)
+        })
+    } else {
+        for b_u64 in 2u64..fine_slots {
+            if fine_in_list[b_u64] {
+                do_brick(b_u64, mut fine_p_color.slice_mut(b_u64 * 256u64, (b_u64 + 1u64) * 256u64))
+            }
+        }
+    }
+}
+
+priv fn run_level_missing(mut lvl: MultigridLevel) {
+    run_missing(
+        false,
+        lvl.links.view_of(),
+        lvl.in_list.view_of(),
+        lvl.slots,
+        lvl.kinds.view_of(),
+        lvl.want.view_of(),
+        lvl.pressure,
+        mut lvl.rest,
+    )
+}
+
+priv fn run_level_sweep(mut lvl: MultigridLevel, first_color: i32) {
+    run_sweep(
+        false, first_color,
+        lvl.links.view_of(),
+        lvl.in_list.view_of(),
+        lvl.slots,
+        lvl.kinds.view_of(),
+        lvl.want.view_of(),
+        mut lvl.pressure,
+    )
+}
+
+priv fn run_level_spread(mut lvl: MultigridLevel, up_links: [u32], up_kinds: [u32], up_p: RbPressure) {
+    run_spread_color(
+        false, 0i32,
+        up_links, up_kinds, up_p,
+        lvl.parents.view_of(),
+        lvl.in_list.view_of(),
+        lvl.slots,
+        lvl.kinds.view_of(),
+        mut lvl.pressure.red,
+    )
+    run_spread_color(
+        false, 1i32,
+        up_links, up_kinds, up_p,
+        lvl.parents.view_of(),
+        lvl.in_list.view_of(),
+        lvl.slots,
+        lvl.kinds.view_of(),
+        mut lvl.pressure.black,
+    )
+}
+
+/// Executes one complete Multigrid V-cycle (`multigrid.rs::Grid::cycle`):
+/// 2 pre-sweeps -> residual -> restrict down to coarsest -> 20 top sweeps -> prolongate & 2 post-sweeps up.
+@deterministic
+pub fn MultigridGrid.v_cycle(
+    mut g: MultigridGrid,
+    fine_links: [u32],
+    fine_in_list: [bool],
+    fine_slots: u64,
+    fine_kinds: [u32],
+    fine_want: [f32],
+    mut fine_p: RbPressure,
+    mut fine_rest: Vec<f32>,
+) {
+    if g.used == 0u64 { return }
+    // Down-stroke: level 0 (fine) then coarse levels 1..used-1
+    for l in 0u64..g.used {
+        if l == 0u64 {
+            for _ in 0u32..2u32 {
+                run_sweep(true, 0i32, fine_links, fine_in_list, fine_slots, fine_kinds, fine_want, mut fine_p)
+            }
+            run_missing(true, fine_links, fine_in_list, fine_slots, fine_kinds, fine_want, fine_p, mut fine_rest)
+            run_gather_rhs(
+                g.levels[0u64].in_list.view_of(),
+                g.levels[0u64].slots,
+                g.levels[0u64].kinds.view_of(),
+                g.levels[0u64].children.view_of(),
+                fine_rest.view_of(),
+                mut g.levels[0u64].want,
+                mut g.levels[0u64].pressure,
+            )
+        } else {
+            let cur = l - 1u64
+            let c_slots = g.levels[cur].slots
+            for _ in 0u32..2u32 {
+                run_level_sweep(mut g.levels[cur], 0i32)
+            }
+            run_level_missing(mut g.levels[cur])
+            let rest_len = c_slots * 512u64
+            let rest_cp = Vec.with_capacity<f32>(rest_len)
+            for i in 0u64..rest_len { rest_cp.push(g.levels[cur].rest[i]) }
+            run_gather_rhs(
+                g.levels[l].in_list.view_of(),
+                g.levels[l].slots,
+                g.levels[l].kinds.view_of(),
+                g.levels[l].children.view_of(),
+                rest_cp.view_of(),
+                mut g.levels[l].want,
+                mut g.levels[l].pressure,
+            )
+        }
+    }
+
+    // Coarsest level solve: 20 full Red-Black sweeps
+    let top = g.used - 1u64
+    for _ in 0u32..20u32 {
+        run_level_sweep(mut g.levels[top], 0i32)
+    }
+
+    // Up-stroke: prolongate + 2 post-sweeps (black then red) back to level 0 (fine)
+    let li = g.used
+    while li > 0u64 {
+        li -= 1u64
+        if li == 0u64 {
+            run_spread_color(
+                true, 0i32,
+                g.levels[0u64].links.view_of(),
+                g.levels[0u64].kinds.view_of(),
+                g.levels[0u64].pressure,
+                g.parents.view_of(),
+                fine_in_list,
+                fine_slots,
+                fine_kinds,
+                mut fine_p.red,
+            )
+            run_spread_color(
+                true, 1i32,
+                g.levels[0u64].links.view_of(),
+                g.levels[0u64].kinds.view_of(),
+                g.levels[0u64].pressure,
+                g.parents.view_of(),
+                fine_in_list,
+                fine_slots,
+                fine_kinds,
+                mut fine_p.black,
+            )
+            for _ in 0u32..2u32 {
+                run_sweep(true, 1i32, fine_links, fine_in_list, fine_slots, fine_kinds, fine_want, mut fine_p)
+            }
+        } else {
+            let cur = li - 1u64
+            let up_links_cp = Vec.with_capacity<u32>(g.levels[li].slots * 27u64)
+            for i in 0u64..(g.levels[li].slots * 27u64) { up_links_cp.push(g.levels[li].links[i]) }
+            let up_kinds_cp = Vec.with_capacity<u32>(g.levels[li].slots * 512u64)
+            for i in 0u64..(g.levels[li].slots * 512u64) { up_kinds_cp.push(g.levels[li].kinds[i]) }
+            let up_pr = Vec.with_capacity<f32>(g.levels[li].slots * 256u64)
+            let up_pb = Vec.with_capacity<f32>(g.levels[li].slots * 256u64)
+            for i in 0u64..(g.levels[li].slots * 256u64) {
+                up_pr.push(g.levels[li].pressure.red[i])
+                up_pb.push(g.levels[li].pressure.black[i])
+            }
+            let up_p = RbPressure { red: move up_pr, black: move up_pb }
+            run_level_spread(mut g.levels[cur], up_links_cp.view_of(), up_kinds_cp.view_of(), up_p)
+            for _ in 0u32..2u32 {
+                run_level_sweep(mut g.levels[cur], 1i32)
+            }
+        }
+    }
+}

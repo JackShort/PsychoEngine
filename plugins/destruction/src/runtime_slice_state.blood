@@ -1,0 +1,735 @@
+/// The sliced entities of a level: saved form, arguments and script calls.
+namespace pe_destruction
+
+// ============================================================================
+// Live Simulation State, CoW Storage, Snapshot Serialization & Script Helpers
+// ============================================================================
+
+pub const RUNTIME_SLICE_SNAPSHOT_VER: u32 = 1u32
+pub const MAX_SNAPSHOT_SLICED_ENTITIES: u64 = 4096u64
+pub const MAX_SNAPSHOT_SLICE_CHUNKS: u64 = 256u64
+pub const MAX_SNAPSHOT_SLICE_VERTS: u64 = 65536u64
+pub const MAX_SNAPSHOT_SLICE_TRIS: u64 = 65536u64
+
+/// Deterministic child chunk stored inside `DestructionState.runtime_slices` (`std.Cow`).
+pub struct RuntimeSlicedChunkState {
+    pub chunk_id: u32
+    pub parent_chunk_id: u32
+    pub mesh: RuntimeMesh
+    pub props: RuntimeChunkMassProps
+    pub impulse_vel: [f32; 3]
+    pub impulse_ang_vel: [f32; 3]
+    pub created_tick: u32
+}
+
+/// Per-entity runtime impact-plane fracture record stored inside `std.Cow<RuntimeSlicedEntity>`
+/// so cloning `SimState` / `DestructionState` shares untouched entities in O(1) refcounts.
+pub struct RuntimeSlicedEntity {
+    pub target: str
+    pub sequence: u32
+    pub last_tick: u32
+    pub total_slices: u32
+    pub next_chunk_id: u32
+    pub hit_pos: [f32; 3]
+    pub impact_dir: [f32; 3]
+    pub parent_volume: f32
+    pub total_child_volume: f32
+    pub capped_by_depth: bool
+    pub planes_used: Vec<RuntimeSlicePlane>
+    pub chunks: Vec<RuntimeSlicedChunkState>
+}
+
+pub fn RuntimeSlicedEntity.new(target: str) -> RuntimeSlicedEntity {
+    RuntimeSlicedEntity {
+        target: target.clone()
+        sequence: 0u32
+        last_tick: 0u32
+        total_slices: 0u32
+        next_chunk_id: 1u32
+        hit_pos: [0.0f32, 0.0f32, 0.0f32]
+        impact_dir: [0.0f32, 0.0f32, -1.0f32]
+        parent_volume: 0.0f32
+        total_child_volume: 0.0f32
+        capped_by_depth: false
+        planes_used: Vec.new<RuntimeSlicePlane>()
+        chunks: Vec.new<RuntimeSlicedChunkState>()
+    }
+}
+
+/// Shifts all world-space coordinates in a `RuntimeSlicedEntity` for floating-origin streaming.
+pub fn RuntimeSlicedEntity.shift(mut e: RuntimeSlicedEntity, delta: [f32; 3]) {
+    let dx = delta[0u64]; let dy = delta[1u64]; let dz = delta[2u64]
+    e.hit_pos = [e.hit_pos[0u64] + dx, e.hit_pos[1u64] + dy, e.hit_pos[2u64] + dz]
+    for pi in 0u64..e.planes_used.len() {
+        let p = e.planes_used[pi]
+        e.planes_used[pi] = RuntimeSlicePlane {
+            point: [p.point[0u64] + dx, p.point[1u64] + dy, p.point[2u64] + dz]
+            normal: p.normal
+        }
+    }
+    for ci in 0u64..e.chunks.len() {
+        let verts = e.chunks[ci].mesh.vertices.items.slice_mut(0u64, e.chunks[ci].mesh.vertices.len())
+        for vi in 0u64..verts.len() {
+            let v = verts[vi]
+            verts[vi] = RuntimeVertex {
+                pos: [v.pos[0u64] + dx, v.pos[1u64] + dy, v.pos[2u64] + dz]
+                normal: v.normal
+                uv: v.uv
+            }
+        }
+        let pr = e.chunks[ci].props
+        pr.center_of_mass = [pr.center_of_mass[0u64] + dx, pr.center_of_mass[1u64] + dy, pr.center_of_mass[2u64] + dz]
+        pr.aabb_min = [pr.aabb_min[0u64] + dx, pr.aabb_min[1u64] + dy, pr.aabb_min[2u64] + dz]
+        pr.aabb_max = [pr.aabb_max[0u64] + dx, pr.aabb_max[1u64] + dy, pr.aabb_max[2u64] + dz]
+        e.chunks[ci].props = pr
+    }
+}
+
+pub fn RuntimeSlicedChunkState.to_json(c: RuntimeSlicedChunkState) -> std.json.Value {
+    let o = JObj.new()
+    o.put("chunkId", ju32(c.chunk_id))
+    o.put("parentChunkId", ju32(c.parent_chunk_id))
+    o.put("fractureDepth", ju32(c.mesh.fracture_depth.to_u32()))
+    o.put("density", jf32(c.mesh.material_density))
+    o.put("vertices", ju64(c.mesh.vertices.len()))
+    o.put("triangles", ju64(c.mesh.triangles.len()))
+    o.put("volume", jf32(c.props.volume))
+    o.put("mass", jf32(c.props.mass))
+    o.put("surfaceArea", jf32(c.props.surface_area))
+    o.put("openEdges", ju32(c.props.open_edges))
+    o.put("centerOfMass", jvec3(c.props.center_of_mass))
+    o.put("principalInertia", jvec3(c.props.principal_inertia))
+    o.put("inertiaOrientation", jvec4(c.props.inertia_orientation))
+    o.put("aabbMin", jvec3(c.props.aabb_min))
+    o.put("aabbMax", jvec3(c.props.aabb_max))
+    o.put("impulseVel", jvec3(c.impulse_vel))
+    o.put("impulseAngVel", jvec3(c.impulse_ang_vel))
+    o.put("createdTick", ju32(c.created_tick))
+    o.build()
+}
+
+pub fn RuntimeSlicedEntity.to_json(e: RuntimeSlicedEntity) -> std.json.Value {
+    let o = JObj.new()
+    o.put("target", jstr(e.target))
+    o.put("sequence", ju32(e.sequence))
+    o.put("lastTick", ju32(e.last_tick))
+    o.put("totalSlices", ju32(e.total_slices))
+    o.put("hitPos", jvec3(e.hit_pos))
+    o.put("impactDir", jvec3(e.impact_dir))
+    o.put("parentVolume", jf32(e.parent_volume))
+    o.put("totalChildVolume", jf32(e.total_child_volume))
+    o.put("cappedByDepth", jbool(e.capped_by_depth))
+    let pls = Vec.with_capacity<std.json.Value>(e.planes_used.len())
+    for i in 0u64..e.planes_used.len() {
+        let p = e.planes_used[i]
+        let po = JObj.new()
+        po.put("point", jvec3(p.point))
+        po.put("normal", jvec3(p.normal))
+        pls.push(po.build())
+    }
+    o.put("planesUsed", jlist(move pls))
+    let chs = Vec.with_capacity<std.json.Value>(e.chunks.len())
+    for i in 0u64..e.chunks.len() { chs.push(e.chunks[i].to_json()) }
+    o.put("chunkCount", ju64(chs.len()))
+    o.put("chunks", jlist(move chs))
+    o.build()
+}
+
+// ============================================================================
+// Canonical Binary Snapshot Codec for `runtime_slices` (`b"PERS"` v1)
+// ============================================================================
+
+priv fn rt_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn rt_push_f32_le(mut out: Vec<u8>, v: f32) {
+    rt_push_u32_le(mut out, std.f32.to_bits(canon_f32(v)))
+}
+
+priv fn rt_push_v3_le(mut out: Vec<u8>, v: [f32; 3]) {
+    rt_push_f32_le(mut out, v[0u64])
+    rt_push_f32_le(mut out, v[1u64])
+    rt_push_f32_le(mut out, v[2u64])
+}
+
+priv fn rt_push_v4_le(mut out: Vec<u8>, v: [f32; 4]) {
+    rt_push_f32_le(mut out, v[0u64])
+    rt_push_f32_le(mut out, v[1u64])
+    rt_push_f32_le(mut out, v[2u64])
+    rt_push_f32_le(mut out, v[3u64])
+}
+
+priv fn rt_push_str_le(mut out: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    rt_push_u32_le(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+priv struct RtBinReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn RtBinReader.new(bytes: [u8]) -> RtBinReader {
+    let data = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() { data.push(bytes[i]) }
+    RtBinReader { data: move data, pos: 0u64 }
+}
+
+priv fn RtBinReader.u8_val(mut r: RtBinReader) -> u8 fails { DestructionError } {
+    if r.pos >= r.data.len() { fail destr_err("truncated pe-destruction runtime slice snapshot") }
+    let b = r.data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn RtBinReader.u32_val(mut r: RtBinReader) -> u32 fails { DestructionError } {
+    if 4u64 > r.data.len() - r.pos { fail destr_err("truncated pe-destruction runtime slice snapshot") }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1u64].to_u32()
+    let b2 = r.data[r.pos + 2u64].to_u32()
+    let b3 = r.data[r.pos + 3u64].to_u32()
+    r.pos += 4u64
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn RtBinReader.f32_val(mut r: RtBinReader) -> f32 fails { DestructionError } {
+    let v = std.f32.from_bits(r.u32_val()?)
+    if !std.f32.is_finite(v) { fail destr_err("non-finite f32 in runtime slice snapshot") }
+    canon_f32(v)
+}
+
+priv fn RtBinReader.v3_val(mut r: RtBinReader) -> [f32; 3] fails { DestructionError } {
+    [r.f32_val()?, r.f32_val()?, r.f32_val()?]
+}
+
+priv fn RtBinReader.v4_val(mut r: RtBinReader) -> [f32; 4] fails { DestructionError } {
+    [r.f32_val()?, r.f32_val()?, r.f32_val()?, r.f32_val()?]
+}
+
+priv fn RtBinReader.str_val(mut r: RtBinReader, max_len: u64) -> str fails { DestructionError } {
+    let len = r.u32_val()?.to_u64()
+    if len > max_len || len > r.data.len() - r.pos {
+        fail destr_err("invalid string length in runtime slice snapshot")
+    }
+    let raw = Vec.with_capacity<u8>(len)
+    for i in 0u64..len { raw.push(r.data[r.pos + i]) }
+    r.pos += len
+    std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail destr_err("invalid UTF-8 in runtime slice snapshot")
+    }
+}
+
+/// Encodes all runtime-sliced entities and monotonic slice sequence in deterministic key order.
+pub fn encode_runtime_slices(
+    map: pe_codec.SortedMap<std.Cow<RuntimeSlicedEntity>>,
+    global_seq: u32,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(512u64)
+    out.push(80u8); out.push(69u8); out.push(82u8); out.push(83u8) // "PERS"
+    rt_push_u32_le(mut out, RUNTIME_SLICE_SNAPSHOT_VER)
+    rt_push_u32_le(mut out, global_seq)
+    rt_push_u32_le(mut out, map.len().to_u32())
+    for i in 0u64..map.len() {
+        let .Some(id) = map.key_at(i) else { continue }
+        let shared: view std.Cow<RuntimeSlicedEntity> = map.val(i)
+        let e = shared.view()
+        rt_push_str_le(mut out, id.to_owned())
+        rt_push_u32_le(mut out, e.sequence)
+        rt_push_u32_le(mut out, e.last_tick)
+        rt_push_u32_le(mut out, e.total_slices)
+        rt_push_u32_le(mut out, e.next_chunk_id)
+        rt_push_v3_le(mut out, e.hit_pos)
+        rt_push_v3_le(mut out, e.impact_dir)
+        rt_push_f32_le(mut out, e.parent_volume)
+        rt_push_f32_le(mut out, e.total_child_volume)
+        out.push(if e.capped_by_depth { 1u8 } else { 0u8 })
+        rt_push_u32_le(mut out, e.planes_used.len().to_u32())
+        for pi in 0u64..e.planes_used.len() {
+            rt_push_v3_le(mut out, e.planes_used[pi].point)
+            rt_push_v3_le(mut out, e.planes_used[pi].normal)
+        }
+        rt_push_u32_le(mut out, e.chunks.len().to_u32())
+        for ci in 0u64..e.chunks.len() {
+            let ch = e.chunks[ci]
+            rt_push_u32_le(mut out, ch.chunk_id)
+            rt_push_u32_le(mut out, ch.parent_chunk_id)
+            rt_push_u32_le(mut out, ch.created_tick)
+            rt_push_v3_le(mut out, ch.impulse_vel)
+            rt_push_v3_le(mut out, ch.impulse_ang_vel)
+            rt_push_f32_le(mut out, ch.mesh.material_density)
+            out.push(ch.mesh.fracture_depth)
+            rt_push_u32_le(mut out, ch.mesh.vertices.len().to_u32())
+            for vi in 0u64..ch.mesh.vertices.len() {
+                let v = ch.mesh.vertices[vi]
+                rt_push_v3_le(mut out, v.pos)
+                rt_push_v3_le(mut out, v.normal)
+                rt_push_f32_le(mut out, v.uv[0u64])
+                rt_push_f32_le(mut out, v.uv[1u64])
+            }
+            rt_push_u32_le(mut out, ch.mesh.triangles.len().to_u32())
+            for ti in 0u64..ch.mesh.triangles.len() {
+                let t = ch.mesh.triangles[ti]
+                rt_push_u32_le(mut out, t.v[0u64])
+                rt_push_u32_le(mut out, t.v[1u64])
+                rt_push_u32_le(mut out, t.v[2u64])
+                rt_push_u32_le(mut out, t.material)
+            }
+            let pr = ch.props
+            rt_push_f32_le(mut out, pr.volume)
+            rt_push_f32_le(mut out, pr.mass)
+            rt_push_v3_le(mut out, pr.center_of_mass)
+            rt_push_v3_le(mut out, pr.principal_inertia)
+            rt_push_v4_le(mut out, pr.inertia_orientation)
+            rt_push_v3_le(mut out, pr.aabb_min)
+            rt_push_v3_le(mut out, pr.aabb_max)
+            rt_push_u32_le(mut out, pr.open_edges)
+            rt_push_f32_le(mut out, pr.surface_area)
+        }
+    }
+    out
+}
+
+/// Decodes runtime-sliced entities and monotonic slice sequence from canonical `b"PERS"` v1 bytes.
+pub fn decode_runtime_slices(
+    bytes: [u8],
+) -> (pe_codec.SortedMap<std.Cow<RuntimeSlicedEntity>>, u32) fails { DestructionError } {
+    let r = RtBinReader.new(bytes)
+    let m0 = r.u8_val()?; let m1 = r.u8_val()?; let m2 = r.u8_val()?; let m3 = r.u8_val()?
+    if m0 != 80u8 || m1 != 69u8 || m2 != 82u8 || m3 != 83u8 {
+        fail destr_err("invalid pe-destruction runtime slice snapshot magic")
+    }
+    let ver = r.u32_val()?
+    if ver != RUNTIME_SLICE_SNAPSHOT_VER {
+        fail destr_err("unsupported runtime slice snapshot version ${ver}")
+    }
+    let global_seq = r.u32_val()?
+    let n_ent = r.u32_val()?.to_u64()
+    if n_ent > MAX_SNAPSHOT_SLICED_ENTITIES {
+        fail destr_err("runtime slice snapshot entity count out of bounds")
+    }
+    let out = pe_codec.SortedMap.new<std.Cow<RuntimeSlicedEntity>>()
+    for _ in 0u64..n_ent {
+        let id = r.str_val(128u64)?
+        let sequence = r.u32_val()?
+        let last_tick = r.u32_val()?
+        let total_slices = r.u32_val()?
+        let next_chunk_id = r.u32_val()?
+        let hit_pos = r.v3_val()?
+        let impact_dir = r.v3_val()?
+        let parent_volume = r.f32_val()?
+        let total_child_volume = r.f32_val()?
+        let capped_b = r.u8_val()?
+        if capped_b > 1u8 { fail destr_err("invalid bool in runtime slice snapshot") }
+        let n_planes = r.u32_val()?.to_u64()
+        if n_planes > 64u64 { fail destr_err("runtime slice snapshot plane count out of bounds") }
+        let planes = Vec.with_capacity<RuntimeSlicePlane>(n_planes)
+        for _ in 0u64..n_planes {
+            let pt = r.v3_val()?
+            let nm = r.v3_val()?
+            planes.push(RuntimeSlicePlane { point: pt, normal: nm })
+        }
+        let n_chunks = r.u32_val()?.to_u64()
+        if n_chunks > MAX_SNAPSHOT_SLICE_CHUNKS {
+            fail destr_err("runtime slice snapshot chunk count out of bounds")
+        }
+        let chunks = Vec.with_capacity<RuntimeSlicedChunkState>(n_chunks)
+        for _ in 0u64..n_chunks {
+            let chunk_id = r.u32_val()?
+            let parent_chunk_id = r.u32_val()?
+            let created_tick = r.u32_val()?
+            let impulse_vel = r.v3_val()?
+            let impulse_ang_vel = r.v3_val()?
+            let density = r.f32_val()?
+            let fracture_depth = r.u8_val()?
+            let n_verts = r.u32_val()?.to_u64()
+            if n_verts > MAX_SNAPSHOT_SLICE_VERTS {
+                fail destr_err("runtime slice snapshot vertex count out of bounds")
+            }
+            let verts = Vec.with_capacity<RuntimeVertex>(n_verts)
+            for _ in 0u64..n_verts {
+                let pos = r.v3_val()?
+                let normal = r.v3_val()?
+                let u = r.f32_val()?
+                let v = r.f32_val()?
+                verts.push(RuntimeVertex { pos, normal, uv: [u, v] })
+            }
+            let n_tris = r.u32_val()?.to_u64()
+            if n_tris > MAX_SNAPSHOT_SLICE_TRIS {
+                fail destr_err("runtime slice snapshot triangle count out of bounds")
+            }
+            let tris = Vec.with_capacity<RuntimeTri>(n_tris)
+            for _ in 0u64..n_tris {
+                let i0 = r.u32_val()?; let i1 = r.u32_val()?; let i2 = r.u32_val()?
+                let mat = r.u32_val()?
+                if i0.to_u64() >= n_verts || i1.to_u64() >= n_verts || i2.to_u64() >= n_verts {
+                    fail destr_err("runtime slice snapshot triangle index out of bounds")
+                }
+                tris.push(RuntimeTri { v: [i0, i1, i2], material: mat })
+            }
+            let props = RuntimeChunkMassProps {
+                volume: r.f32_val()?
+                mass: r.f32_val()?
+                center_of_mass: r.v3_val()?
+                principal_inertia: r.v3_val()?
+                inertia_orientation: r.v4_val()?
+                aabb_min: r.v3_val()?
+                aabb_max: r.v3_val()?
+                open_edges: r.u32_val()?
+                surface_area: r.f32_val()?
+            }
+            chunks.push(RuntimeSlicedChunkState {
+                chunk_id, parent_chunk_id
+                mesh: RuntimeMesh {
+                    vertices: move verts
+                    triangles: move tris
+                    material_density: density
+                    fracture_depth
+                }
+                props, impulse_vel, impulse_ang_vel, created_tick
+            })
+        }
+        let ent = RuntimeSlicedEntity {
+            target: id.clone()
+            sequence, last_tick, total_slices, next_chunk_id
+            hit_pos, impact_dir, parent_volume, total_child_volume
+            capped_by_depth: capped_b == 1u8
+            planes_used: move planes
+            chunks: move chunks
+        }
+        let _ = out.insert(move id, std.Cow.new(move ent))
+    }
+    if r.pos != r.data.len() {
+        fail destr_err("trailing bytes in runtime slice snapshot")
+    }
+    (move out, global_seq)
+}
+
+// ============================================================================
+// JSON Argument Parsing & Authoring / Script Dispatch Helpers
+// ============================================================================
+
+priv fn rt_parse_vec3_opt(args: std.json.Value, key: str) -> Option<[f32; 3]> fails { DestructionError } {
+    let .Some(val) = jget(args, key) else { return .None }
+    if val is .Null { return .None }
+    let .List { items } = val else { fail destr_err("${key} must be a 3-element number array") }
+    if items.len() != 3u64 { fail destr_err("${key} must have 3 elements") }
+    let .Some(x) = j_as_f32_finite(items[0u64]) else { fail destr_err("${key}[0] must be finite number") }
+    let .Some(y) = j_as_f32_finite(items[1u64]) else { fail destr_err("${key}[1] must be finite number") }
+    let .Some(z) = j_as_f32_finite(items[2u64]) else { fail destr_err("${key}[2] must be finite number") }
+    .Some([x, y, z])
+}
+
+/// Parses an explicit closed `RuntimeMesh` from JSON args (`box`, `min`+`max`, `halfExtents`,
+/// or `positions`+`indices`) with optional `density` and `fractureDepth`.
+pub fn parse_runtime_mesh_from_args(
+    args: std.json.Value, default_density: f32,
+) -> Option<RuntimeMesh> fails { DestructionError } {
+    let density = match jget(args, "density") {
+        .Some(v) => {
+            if v is .Null { default_density } else {
+                let .Some(f) = j_as_f32_finite(v) else { fail destr_err("density must be a finite number") }
+                if f <= 0.0f32 || f > 1.0e5f32 { fail destr_err("density out of range (0, 100000]") }
+                f
+            }
+        }
+        .None => default_density
+    }
+    let depth: u8 = match jget(args, "fractureDepth") {
+        .Some(v) => {
+            if v is .Null { 0u8 } else {
+                let .Some(u) = j_as_u32_exact(v) else { fail destr_err("fractureDepth must be an integer") }
+                if u > 8u32 { fail destr_err("fractureDepth must be within [0, 8]") }
+                u.to_u8()
+            }
+        }
+        .None => 0u8
+    }
+
+    if jget(args, "positions") is .Some(pos_v) && !(pos_v is .Null) {
+        let .List { items: p_items } = pos_v else { fail destr_err("positions must be an array of [x,y,z]") }
+        if p_items.len() < 4u64 || p_items.len() > MAX_SNAPSHOT_SLICE_VERTS {
+            fail destr_err("positions count must be within [4, 65536]")
+        }
+        let positions = Vec.with_capacity<[f32; 3]>(p_items.len())
+        for i in 0u64..p_items.len() {
+            let .List { items: c } = p_items[i] else { fail destr_err("positions[${i}] must be [x,y,z]") }
+            if c.len() != 3u64 { fail destr_err("positions[${i}] must have 3 numbers") }
+            let .Some(x) = j_as_f32_finite(c[0u64]) else { fail destr_err("positions[${i}][0] must be finite") }
+            let .Some(y) = j_as_f32_finite(c[1u64]) else { fail destr_err("positions[${i}][1] must be finite") }
+            let .Some(z) = j_as_f32_finite(c[2u64]) else { fail destr_err("positions[${i}][2] must be finite") }
+            positions.push([x, y, z])
+        }
+        let .Some(idx_v) = jget(args, "indices") else { fail destr_err("positions requires indices array") }
+        let .List { items: i_items } = idx_v else { fail destr_err("indices must be an integer array") }
+        if i_items.len() < 12u64 || (i_items.len() % 3u64) != 0u64 || i_items.len() > MAX_SNAPSHOT_SLICE_TRIS * 3u64 {
+            fail destr_err("indices length must be a non-empty multiple of 3")
+        }
+        let indices = Vec.with_capacity<u32>(i_items.len())
+        for i in 0u64..i_items.len() {
+            let .Some(u) = j_as_u32_exact(i_items[i]) else { fail destr_err("indices[${i}] must be an integer") }
+            if u.to_u64() >= positions.len() { fail destr_err("indices[${i}] out of bounds") }
+            indices.push(u)
+        }
+        let m = RuntimeMesh.from_indexed(positions.view_of(), indices.view_of(), density)
+        m.fracture_depth = depth
+        return .Some(move m)
+    }
+
+    if jget(args, "box") is .Some(bv) && !(bv is .Null) {
+        let .List { items } = bv else { fail destr_err("box must be [minX,minY,minZ,maxX,maxY,maxZ]") }
+        if items.len() != 6u64 { fail destr_err("box must have 6 numbers") }
+        let vals: [f32; 6] = [0.0f32; 6]
+        for i in 0u64..6u64 {
+            let .Some(f) = j_as_f32_finite(items[i]) else { fail destr_err("box[${i}] must be finite number") }
+            vals[i] = f
+        }
+        let lo = [vals[0u64], vals[1u64], vals[2u64]]
+        let hi = [vals[3u64], vals[4u64], vals[5u64]]
+        if hi[0u64] <= lo[0u64] || hi[1u64] <= lo[1u64] || hi[2u64] <= lo[2u64] {
+            fail destr_err("box max must exceed min on every axis")
+        }
+        let m = RuntimeMesh.box(lo, hi, density)
+        m.fracture_depth = depth
+        return .Some(move m)
+    }
+
+    if rt_parse_vec3_opt(args, "min")? is .Some(lo) && rt_parse_vec3_opt(args, "max")? is .Some(hi) {
+        if hi[0u64] <= lo[0u64] || hi[1u64] <= lo[1u64] || hi[2u64] <= lo[2u64] {
+            fail destr_err("max must exceed min on every axis")
+        }
+        let m = RuntimeMesh.box(lo, hi, density)
+        m.fracture_depth = depth
+        return .Some(move m)
+    }
+
+    if rt_parse_vec3_opt(args, "halfExtents")? is .Some(he) {
+        if he[0u64] <= 0.0f32 || he[1u64] <= 0.0f32 || he[2u64] <= 0.0f32 {
+            fail destr_err("halfExtents must be positive on every axis")
+        }
+        let ctr = rt_parse_vec3_opt(args, "center")? ?? [0.0f32, 0.0f32, 0.0f32]
+        let lo = [ctr[0u64] - he[0u64], ctr[1u64] - he[1u64], ctr[2u64] - he[2u64]]
+        let hi = [ctr[0u64] + he[0u64], ctr[1u64] + he[1u64], ctr[2u64] + he[2u64]]
+        let m = RuntimeMesh.box(lo, hi, density)
+        m.fracture_depth = depth
+        return .Some(move m)
+    }
+
+    .None
+}
+
+/// Runs either a single explicit impact-plane cut (`normal` / `planeNormal` with `pieces <= 2`)
+/// or multi-chunk runtime impact fracture (`2..=8` pieces) on `parent`, returning
+/// `(result, hit_pos, impact_dir, cut_face_tris)`.
+@deterministic
+pub fn runtime_slice_mesh_args(
+    parent: RuntimeMesh,
+    args: std.json.Value,
+    default_limits: RuntimeFractureLimits,
+    default_seed: u32,
+) -> (RuntimeFractureResult, [f32; 3], [f32; 3], u32) fails { DestructionError } {
+    let (_, parent_com, _, _) = rt_mesh_volume_and_center(parent)
+    let hit_pos = match rt_parse_vec3_opt(args, "point")? {
+        .Some(v) => v
+        .None => match rt_parse_vec3_opt(args, "hitPos")? {
+            .Some(v) => v
+            .None => parent_com
+        }
+    }
+    let plane_normal_opt: Option<[f32; 3]> = match rt_parse_vec3_opt(args, "normal")? {
+        .Some(v) => .Some(v)
+        .None => rt_parse_vec3_opt(args, "planeNormal")?
+    }
+    let impact_dir = match rt_parse_vec3_opt(args, "direction")? {
+        .Some(v) => v
+        .None => match rt_parse_vec3_opt(args, "impactDir")? {
+            .Some(v) => v
+            .None => match plane_normal_opt {
+                .Some(n) => n
+                .None => [0.0f32, 0.0f32, -1.0f32]
+            }
+        }
+    }
+    let impulse = match jget(args, "impulse") {
+        .Some(v) => {
+            if v is .Null { 300.0f32 } else {
+                let .Some(f) = j_as_f32_finite(v) else { fail destr_err("impulse must be a finite number") }
+                if f < 0.0f32 || f > 1.0e9f32 { fail destr_err("impulse must be within [0, 1e9]") }
+                f
+            }
+        }
+        .None => 300.0f32
+    }
+    let pieces_opt: Option<u32> = match jget(args, "pieces") {
+        .Some(v) => {
+            if v is .Null { .None } else {
+                let .Some(u) = j_as_u32_exact(v) else { fail destr_err("pieces must be an integer") }
+                .Some(u)
+            }
+        }
+        .None => .None
+    }
+    let seed = match jget(args, "seed") {
+        .Some(v) => {
+            if v is .Null { default_seed } else {
+                let .Some(u) = j_as_u32_exact(v) else { fail destr_err("seed must be an integer") }
+                u
+            }
+        }
+        .None => default_seed
+    }
+    let limits = default_limits
+    if jget(args, "maxDepth") is .Some(v) && !(v is .Null) {
+        let .Some(u) = j_as_u32_exact(v) else { fail destr_err("maxDepth must be an integer") }
+        if u == 0u32 || u > 8u32 { fail destr_err("maxDepth must be within [1, 8]") }
+        limits.max_depth = u.to_u8()
+    }
+    if jget(args, "maxPieces") is .Some(v) && !(v is .Null) {
+        let .Some(u) = j_as_u32_exact(v) else { fail destr_err("maxPieces must be an integer") }
+        if u < RUNTIME_SLICE_MIN_PIECES || u > RUNTIME_SLICE_MAX_PIECES {
+            fail destr_err("maxPieces must be within [2, 8]")
+        }
+        limits.max_pieces = u
+    }
+    if jget(args, "cutMaterial") is .Some(v) && !(v is .Null) {
+        let .Some(u) = j_as_u32_exact(v) else { fail destr_err("cutMaterial must be an integer") }
+        limits.cut_material_id = u
+    }
+    if jget(args, "cutUvScale") is .Some(v) && !(v is .Null) {
+        let .Some(f) = j_as_f32_finite(v) else { fail destr_err("cutUvScale must be a finite number") }
+        if f <= 0.0f32 || f > 1000.0f32 { fail destr_err("cutUvScale must be within (0, 1000]") }
+        limits.cut_uv_scale = f
+    }
+
+    // Explicit single-plane cut path when caller supplies a plane normal and wants 2 halves.
+    let single_plane = plane_normal_opt is .Some(_) && match pieces_opt { .Some(n) => n <= 2u32, .None => true }
+    if single_plane {
+        let .Some(raw_n) = plane_normal_opt else { fail destr_err("missing plane normal") }
+        let unit_n = rt_norm3(raw_n, [0.0f32, 1.0f32, 0.0f32])
+        let (pvol64, _, _, _) = rt_mesh_volume_and_center(parent)
+        let pvol = pvol64.to_f32()
+        if parent.fracture_depth >= limits.max_depth || impulse < limits.min_impulse {
+            return (
+                RuntimeFractureResult {
+                    chunks: Vec.new<RuntimeChunk>()
+                    planes_used: Vec.new<RuntimeSlicePlane>()
+                    parent_volume: pvol
+                    total_child_volume: 0.0f32
+                    capped_by_depth: parent.fracture_depth >= limits.max_depth
+                },
+                hit_pos,
+                unit_n,
+                0u32,
+            )
+        }
+        let plane = RuntimeSlicePlane { point: hit_pos, normal: unit_n }
+        match slice_mesh_by_plane(parent, plane, limits.cut_material_id, limits.cut_uv_scale) {
+            .Split { back, front, cut_face_tris } => {
+                let bp = compute_chunk_mass_props(back)
+                let fp = compute_chunk_mass_props(front)
+                let dir_n = rt_norm3(impact_dir, unit_n)
+                let push_chunk = |move m: RuntimeMesh, props: RuntimeChunkMassProps, sign: f32, cid: u32| -> RuntimeChunk {
+                    let eff_m = pe_math.f32_max(props.mass, 0.25f32)
+                    let dv = pe_math.f32_min((impulse / eff_m) * 0.5f32, 32.0f32)
+                    let vel = rt_add3(rt_scale3(dir_n, dv * 0.65f32), rt_scale3(unit_n, sign * dv * 0.45f32))
+                    let lever = rt_sub3(hit_pos, props.center_of_mass)
+                    let ang_vel = rt_scale3(rt_cross3(lever, dir_n), pe_math.f32_min(dv * 0.4f32, 12.0f32))
+                    RuntimeChunk { mesh: move m, props, impulse_vel: vel, impulse_ang_vel: ang_vel, child_id: cid }
+                }
+                let out_chunks = Vec.with_capacity<RuntimeChunk>(2u64)
+                out_chunks.push(push_chunk(move back, bp, -1.0f32, 0u32))
+                out_chunks.push(push_chunk(move front, fp, 1.0f32, 1u32))
+                let used = Vec.with_capacity<RuntimeSlicePlane>(1u64)
+                used.push(plane)
+                let total_v = bp.volume + fp.volume
+                return (
+                    RuntimeFractureResult {
+                        chunks: move out_chunks
+                        planes_used: move used
+                        parent_volume: pvol
+                        total_child_volume: total_v
+                        capped_by_depth: false
+                    },
+                    hit_pos,
+                    unit_n,
+                    cut_face_tris,
+                )
+            }
+            .AllBack { mesh: _ } | .AllFront { mesh: _ } => {
+                return (
+                    RuntimeFractureResult {
+                        chunks: Vec.new<RuntimeChunk>()
+                        planes_used: Vec.new<RuntimeSlicePlane>()
+                        parent_volume: pvol
+                        total_child_volume: 0.0f32
+                        capped_by_depth: false
+                    },
+                    hit_pos,
+                    unit_n,
+                    0u32,
+                )
+            }
+        }
+    }
+
+    let target_pieces = pieces_opt ?? 4u32
+    let res = fracture_runtime_impact(parent, hit_pos, impact_dir, impulse, target_pieces, seed, limits)
+    let cut_tris: u32 = 0u32
+    for ci in 0u64..res.chunks.len() {
+        for ti in 0u64..res.chunks[ci].mesh.triangles.len() {
+            if res.chunks[ci].mesh.triangles[ti].material == limits.cut_material_id {
+                cut_tris += 1u32
+            }
+        }
+    }
+    (move res, hit_pos, rt_norm3(impact_dir, [0.0f32, 0.0f32, -1.0f32]), cut_tris)
+}
+
+/// Stateless authoring helper for `destruction.slice` (`DestructionAuthorPlugin`):
+/// slices a submitted closed watertight mesh (box/min+max/halfExtents/positions+indices)
+/// along an impact plane or multi-plane impact and returns exact watertight chunk summaries.
+pub fn author_runtime_slice(args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    let .Some(mesh) = parse_runtime_mesh_from_args(args, 2400.0f32)? else {
+        fail destr_err("destruction.slice requires mesh geometry (box, min+max, halfExtents, or positions+indices)")
+    }
+    let (res, hit_pos, dir, cut_tris) = runtime_slice_mesh_args(
+        mesh, args, RuntimeFractureLimits.default(), 1u32,
+    )?
+    let chunks_json = Vec.with_capacity<std.json.Value>(res.chunks.len())
+    for i in 0u64..res.chunks.len() {
+        let ch = res.chunks[i]
+        let st = RuntimeSlicedChunkState {
+            chunk_id: ch.child_id + 1u32
+            parent_chunk_id: 0u32
+            mesh: ch.mesh.duplicate()
+            props: ch.props
+            impulse_vel: ch.impulse_vel
+            impulse_ang_vel: ch.impulse_ang_vel
+            created_tick: 0u32
+        }
+        chunks_json.push(st.to_json())
+    }
+    let pls = Vec.with_capacity<std.json.Value>(res.planes_used.len())
+    for i in 0u64..res.planes_used.len() {
+        let po = JObj.new()
+        po.put("point", jvec3(res.planes_used[i].point))
+        po.put("normal", jvec3(res.planes_used[i].normal))
+        pls.push(po.build())
+    }
+    let o = JObj.new()
+    o.put("ok", jbool(!res.chunks.is_empty()))
+    o.put("hitPos", jvec3(hit_pos))
+    o.put("impactDir", jvec3(dir))
+    o.put("parentVolume", jf32(res.parent_volume))
+    o.put("totalChildVolume", jf32(res.total_child_volume))
+    o.put("cutFaceTris", ju32(cut_tris))
+    o.put("cappedByDepth", jbool(res.capped_by_depth))
+    o.put("planesUsed", jlist(move pls))
+    o.put("chunkCount", ju64(chunks_json.len()))
+    o.put("chunks", jlist(move chunks_json))
+    o.build()
+}

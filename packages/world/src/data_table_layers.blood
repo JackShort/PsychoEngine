@@ -1,0 +1,293 @@
+/// Data tables in layers, of which the upper ones win.
+namespace world
+
+// ============================================================================
+// 7. Layered `CompositeDataTable` (Zero-Copy CoW Stack)
+// ============================================================================
+
+/// Ordered stack of `std.Cow<DataTable>` layers (base + DLC / mod / balance patches).
+/// Later layers override matching rows/columns without copying or mutating lower layers.
+/// Optional per-layer registry table names (`layer_names`) allow `DataTableRegistry` to
+/// automatically propagate hot-reloaded tables to every referencing composite in O(1) CoW share.
+@derive(Eq)
+pub struct CompositeDataTable {
+    pub name: str
+    pub revision: u64
+    priv layers: Vec<std.Cow<DataTable>>
+    priv layer_names: Vec<str>
+}
+
+@deterministic
+pub fn CompositeDataTable.new(name: str) -> CompositeDataTable {
+    CompositeDataTable {
+        name: name.clone()
+        revision: 0u64
+        layers: Vec.new<std.Cow<DataTable>>()
+        layer_names: Vec.new<str>()
+    }
+}
+
+@deterministic
+pub fn CompositeDataTable.from_base(name: str, base: std.Cow<DataTable>) -> CompositeDataTable {
+    let layers = Vec.with_capacity<std.Cow<DataTable>>(2u64)
+    layers.push(base.clone())
+    let names = Vec.with_capacity<str>(2u64)
+    names.push("")
+    CompositeDataTable {
+        name: name.clone()
+        revision: 1u64
+        layers: move layers
+        layer_names: move names
+    }
+}
+
+/// Constructs a `CompositeDataTable` whose base layer tracks registry table `base_name`
+/// for automatic hot-reload propagation.
+@deterministic
+pub fn CompositeDataTable.from_named_base(name: str, base_name: str, base: std.Cow<DataTable>) -> CompositeDataTable {
+    let layers = Vec.with_capacity<std.Cow<DataTable>>(2u64)
+    layers.push(base.clone())
+    let names = Vec.with_capacity<str>(2u64)
+    names.push(base_name.clone())
+    CompositeDataTable {
+        name: name.clone()
+        revision: 1u64
+        layers: move layers
+        layer_names: move names
+    }
+}
+
+@deterministic @inline
+pub fn CompositeDataTable.layer_count(c: CompositeDataTable) -> u64 {
+    c.layers.len()
+}
+
+@deterministic
+pub fn CompositeDataTable.layer_at(c: CompositeDataTable, idx: u64) -> Option<std.Cow<DataTable>> {
+    if idx >= c.layers.len() { return .None }
+    .Some(c.layers[idx].clone())
+}
+
+@deterministic
+pub fn CompositeDataTable.layer_name_at(c: CompositeDataTable, idx: u64) -> Option<str> {
+    if idx >= c.layer_names.len() || c.layer_names[idx].is_empty() { return .None }
+    .Some(c.layer_names[idx].clone())
+}
+
+@deterministic
+pub fn CompositeDataTable.set_layer_name(mut c: CompositeDataTable, idx: u64, table_name: str) -> bool {
+    if idx >= c.layer_names.len() { return false }
+    c.layer_names[idx] = table_name.clone()
+    true
+}
+
+@deterministic
+pub fn CompositeDataTable.references_table(c: CompositeDataTable, table_name: str) -> bool {
+    if table_name.is_empty() { return false }
+    for i in 0u64..c.layer_names.len() {
+        if c.layer_names[i] == table_name { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn validate_composite_layer_compat(layers: [std.Cow<DataTable>], skip_idx: Option<u64>, candidate: DataTable) -> Result<(), TableError> {
+    for li in 0u64..layers.len() {
+        if skip_idx is .Some(sk) && sk == li { continue }
+        let existing = layers[li].view()
+        for ci in 0u64..candidate.schema.columns.len() {
+            let col = candidate.schema.columns[ci]
+            if existing.schema.column_kind(col.name) is .Some(ekind) {
+                if ekind != col.kind {
+                    return .Err(TableError.new(
+                        0u64,
+                        col.name,
+                        "",
+                        "composite layer column '${col.name}' has type ${col.kind.as_str()}, conflicting with existing layer type ${ekind.as_str()}",
+                    ))
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Pushes an override layer onto the top of the stack without copying any existing layers.
+@deterministic
+pub fn CompositeDataTable.push_layer(mut c: CompositeDataTable, layer: std.Cow<DataTable>) -> Result<(), TableError> {
+    validate_composite_layer_compat(c.layers.view_of(), .None, layer.view())?
+    c.layers.push(layer.clone())
+    c.layer_names.push("")
+    c.revision += 1u64
+    .Ok(())
+}
+
+/// Pushes a named override layer onto the top of the stack so hot-reloading `table_name` in
+/// `DataTableRegistry` automatically updates this layer via O(1) CoW sharing.
+@deterministic
+pub fn CompositeDataTable.push_named_layer(
+    mut c: CompositeDataTable,
+    table_name: str,
+    layer: std.Cow<DataTable>,
+) -> Result<(), TableError> {
+    validate_composite_layer_compat(c.layers.view_of(), .None, layer.view())?
+    c.layers.push(layer.clone())
+    c.layer_names.push(table_name.clone())
+    c.revision += 1u64
+    .Ok(())
+}
+
+/// Atomically replaces the layer at `idx` (e.g. after hot-reloading a DLC/patch table).
+@deterministic
+pub fn CompositeDataTable.replace_layer(mut c: CompositeDataTable, idx: u64, layer: std.Cow<DataTable>) -> Result<(), TableError> {
+    if idx >= c.layers.len() {
+        return .Err(TableError.simple("composite layer index ${idx} out of bounds (len=${c.layers.len()})"))
+    }
+    validate_composite_layer_compat(c.layers.view_of(), .Some(idx), layer.view())?
+    c.layers[idx] = layer.clone()
+    c.revision += 1u64
+    .Ok(())
+}
+
+/// Validates that replacing all layers referencing `table_name` with `candidate` preserves schema compatibility.
+@deterministic
+pub fn CompositeDataTable.validate_named_layer_compat(
+    c: CompositeDataTable,
+    table_name: str,
+    candidate: DataTable,
+) -> Result<(), TableError> {
+    if table_name.is_empty() { return .Ok(()) }
+    for li in 0u64..c.layers.len() {
+        if li < c.layer_names.len() && c.layer_names[li] == table_name { continue }
+        let existing = c.layers[li].view()
+        for ci in 0u64..candidate.schema.columns.len() {
+            let col = candidate.schema.columns[ci]
+            if existing.schema.column_kind(col.name) is .Some(ekind) {
+                if ekind != col.kind {
+                    return .Err(TableError.new(
+                        0u64,
+                        col.name,
+                        "",
+                        "composite '${c.name}' layer '${table_name}' column '${col.name}' has type ${col.kind.as_str()}, conflicting with existing layer type ${ekind.as_str()}",
+                    ))
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Atomically replaces all layers referencing `table_name` with `layer`, returning the count replaced.
+@deterministic
+pub fn CompositeDataTable.replace_named_layer(
+    mut c: CompositeDataTable,
+    table_name: str,
+    layer: std.Cow<DataTable>,
+) -> Result<u64, TableError> {
+    if table_name.is_empty() { return .Ok(0u64) }
+    c.validate_named_layer_compat(table_name, layer.view())?
+    let replaced: u64 = 0u64
+    for i in 0u64..c.layer_names.len() {
+        if c.layer_names[i] == table_name {
+            c.layers[i] = layer.clone()
+            replaced += 1u64
+        }
+    }
+    if replaced > 0u64 {
+        c.revision += 1u64
+    }
+    .Ok(replaced)
+}
+
+/// Removes the top layer if present.
+@deterministic
+pub fn CompositeDataTable.pop_layer(mut c: CompositeDataTable) -> Option<std.Cow<DataTable>> {
+    if c.layers.is_empty() { return .None }
+    let popped = c.layers.pop() catch { _ => return .None }
+    let _ = c.layer_names.pop() catch { _ => "" }
+    c.revision += 1u64
+    .Some(move popped)
+}
+
+@deterministic
+pub fn CompositeDataTable.has_row(c: CompositeDataTable, row_id: str) -> bool {
+    let i = c.layers.len()
+    while i > 0u64 {
+        i -= 1u64
+        let layer = c.layers[i].view()
+        if layer.has_row(row_id) { return true }
+    }
+    false
+}
+
+/// Returns the deterministic sorted union of row IDs across all layers.
+@deterministic
+pub fn CompositeDataTable.row_ids(c: CompositeDataTable) -> Vec<str> {
+    let n = c.layers.len()
+    if n == 0u64 { return Vec.new<str>() }
+    if n == 1u64 {
+        let base = c.layers[0u64].view()
+        return base.row_ids()
+    }
+    let union_map = pe_codec.SortedMap.new<bool>()
+    for li in 0u64..n {
+        let layer = c.layers[li].view()
+        let ids = layer.row_ids_view()
+        for j in 0u64..ids.len() {
+            if !union_map.contains(ids[j]) {
+                let _ = union_map.insert(ids[j].clone(), true)
+            }
+        }
+    }
+    union_map.keys_cloned()
+}
+
+/// Looks up `(row_id, column)` from highest-priority layer down to base without copying any table.
+@deterministic
+pub fn CompositeDataTable.get_cell(c: CompositeDataTable, row_id: str, column: str) -> Option<CellValue> {
+    let i = c.layers.len()
+    while i > 0u64 {
+        i -= 1u64
+        let layer = c.layers[i].view()
+        if layer.get_cell(row_id, column) is .Some(val) {
+            return .Some(move val)
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn CompositeDataTable.get_bool(c: CompositeDataTable, row_id: str, column: str) -> Option<bool> {
+    match c.get_cell(row_id, column) { .Some(v) => v.as_bool(), .None => .None }
+}
+
+@deterministic
+pub fn CompositeDataTable.get_i64(c: CompositeDataTable, row_id: str, column: str) -> Option<i64> {
+    match c.get_cell(row_id, column) { .Some(v) => v.as_i64(), .None => .None }
+}
+
+@deterministic
+pub fn CompositeDataTable.get_f64(c: CompositeDataTable, row_id: str, column: str) -> Option<f64> {
+    match c.get_cell(row_id, column) { .Some(v) => v.as_f64(), .None => .None }
+}
+
+@deterministic
+pub fn CompositeDataTable.get_str(c: CompositeDataTable, row_id: str, column: str) -> Option<str> {
+    match c.get_cell(row_id, column) { .Some(v) => v.as_str(), .None => .None }
+}
+
+@deterministic
+pub fn CompositeDataTable.get_vec3(c: CompositeDataTable, row_id: str, column: str) -> Option<[f64; 3]> {
+    match c.get_cell(row_id, column) { .Some(v) => v.as_vec3(), .None => .None }
+}
+
+@deterministic
+pub fn CompositeDataTable.digest_u64(c: CompositeDataTable) -> u64 {
+    let h = dt_hash_str(DT_FNV_OFFSET, c.name)
+    h = dt_hash_u64(h, c.layers.len())
+    for i in 0u64..c.layers.len() {
+        let layer = c.layers[i].view()
+        h = dt_hash_u64(h, layer.digest_u64())
+    }
+    h
+}

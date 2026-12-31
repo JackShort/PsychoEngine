@@ -1,0 +1,259 @@
+/// Loads, compares, checks and publishes effect documents.
+namespace pe_vfx
+
+// ============================================================================
+// Document Loading, Diff, Baseline Check, Publish & `compile_doc`
+// ============================================================================
+
+pub fn assets_describe() -> std.json.Value {
+    let o = JObj.new()
+    o.put("schema", ju32(1u32)); o.put("plugin", jstr("vfx")); o.put("version", jstr(PLUGIN_VERSION)); o.put("stepHz", ju32(60u32))
+    let u = JObj.new()
+    u.put("distance", jstr("m")); u.put("velocity", jstr("m/s")); u.put("angular", jstr("rad"))
+    u.put("space", jstr("Y up")); u.put("color", jstr("linear RGBA or #rrggbb[aa]"))
+    o.put("units", u.build())
+    let pnames = preset_names()
+    o.put("presets", jstrs(pnames.view_of()))
+    o.put("shapes", jstrs(["point", "line", "box", "sphere", "disc", "cone", "spline", "mask", "mesh"]))
+    o.put("modules", jstrs([
+        "gravity", "drag", "speedLimit", "attract", "repel", "vortex", "orbit", "curlNoise", "wind", "collide",
+        "sizeOverLife", "opacityOverLife", "colorOverLife", "stretchOverLife", "custom", "followSpline",
+        "vectorField", "rotationOverLife", "dragOverLife", "temperatureOverLife",
+    ]))
+    let res = JObj.new()
+    res.put("kinds", jstrs(["curve", "gradient", "spline", "mesh", "mask", "vectorField", "distanceField"]))
+    res.put("pointLimitPerEmitter", ju32(32u32))
+    res.put("binding", jstr("Use asset on an update or shape. It names a resource with type and data. External dependencies require a SHA-256 digest of canonical resource JSON."))
+    o.put("resources", res.build())
+    let m0 = JObj.new(); m0.put("id", jstr("oak")); m0.put("preset", jstr("leaves"))
+    let m1 = JObj.new(); m1.put("id", jstr("fire")); m1.put("preset", jstr("campfire"))
+    let mlist = Vec.with_capacity<std.json.Value>(2u64)
+    mlist.push(m0.build()); mlist.push(m1.build())
+    let largs = JObj.new(); largs.put("id", jstr("grove")); largs.put("members", jlist(move mlist))
+    let lnk = JObj.new()
+    lnk.put("method", jstr("compose")); lnk.put("args", largs.build())
+    lnk.put("runtime", jstrs(["start", "startSet"]))
+    lnk.put("selection", jstr("pass member key as effect. Prefix parameters, emitters and programs with member ID and a dot"))
+    o.put("link", lnk.build())
+    let lim = JObj.new()
+    lim.put("slots", ju32(PLAN_MAX_SLOTS)); lim.put("defaultSlots", ju64(PLAN_SLOTS))
+    lim.put("emitters", ju64(PLAN_EMITTERS)); lim.put("instances", ju64(ENGINE_INSTANCES))
+    lim.put("programs", ju64(PLAN_PROGRAMS)); lim.put("curves", ju64(PLAN_CURVES))
+    lim.put("updatesPerEmitter", ju32(16u32)); lim.put("combinedSpawnAndUpdateSteps", ju32(16u32))
+    lim.put("params", ju32(16u32))
+    o.put("limits", lim.build())
+    let ex_p = JObj.new(); ex_p.put("flow", ju32(2u32))
+    let ex = JObj.new(); ex.put("preset", jstr("waterfall")); ex.put("seconds", ju32(4u32)); ex.put("params", ex_p.build())
+    o.put("example", ex.build())
+    let ch0 = JObj.new(); ch0.put("path", jstr("emitters/spray/capacity")); ch0.put("value", ju32(64u32))
+    let chlist = Vec.with_capacity<std.json.Value>(1u64); chlist.push(ch0.build())
+    let pat = JObj.new(); pat.put("changes", jlist(move chlist))
+    o.put("patch", pat.build())
+    o.put("source", jstr("Pass args.effect, args.preset, or an input named source. Supply args.expected for a patch or variant."))
+    o.build()
+}
+
+pub fn assets_document(method: str, a: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> std.json.Value fails { VfxError } {
+    let n_src: u32 = (if jhas(a, "effect") { 1u32 } else { 0u32 })
+        + (if jhas(a, "preset") { 1u32 } else { 0u32 })
+        + (if files.contains("source") { 1u32 } else { 0u32 })
+    if n_src != 1u32 { fail vfx_err("choose exactly one args.effect, args.preset, or source file") }
+    let d = if jget(a, "effect") is .Some(v) {
+        v
+    } else if jget_or_null(a, "preset").as_str() is .Some(label) {
+        preset_doc(label)?
+    } else {
+        assets_read_file(files, "source")?
+    }
+    if jhas(d, "format") {
+        let eff = jget_or_null(d, "effect")
+        if jget_or_null(d, "format").as_str().unwrap_or("") != "vfx.asset/1"
+            || jget_or_null(d, "compatibility").as_str().unwrap_or("") != "0.1"
+            || jget_or_null(d, "digest").as_str().unwrap_or("") != doc_digest(eff) {
+            fail vfx_err("unsupported library format, version or dependency digest")
+        }
+        d = move eff
+    }
+    check_obj(d, "effect")?
+    if !jhas(d, "schema") { jset(mut d, "schema", ju32(1u32)) }
+    let old = doc_digest(d)
+    let needs_exp = method == "patch" || method == "derive" || method == "flatten" || method == "rebase"
+    let exp_bad = match jget(a, "expected") {
+        .Some(v) => v.as_str().unwrap_or("") != old
+        .None => needs_exp
+    }
+    if exp_bad { fail vfx_err("stale or missing effect digest. Expected ${old}") }
+    if method == "flatten" {
+        let _ = jremove(mut d, "parent")
+        let _ = jremove(mut d, "overrides")
+    }
+    let changes = check_arr(a, "changes", if method == "patch" { 1u64 } else { 0u64 }, 128u64)?
+    if method == "derive" {
+        let label = check_name(check_string(a, "id")?)?
+        let ancestors = Vec.new<std.json.Value>()
+        if jget(jget_or_null(d, "parent"), "ancestors") is .Some(av) && av is .List { items } {
+            for i in 0u64..items.len() { ancestors.push(jclone(items[i])) }
+        }
+        ancestors.push(jget_or_null(d, "id"))
+        if ancestors.len() > 16u64 { fail vfx_err("cycle or excessive variant depth") }
+        for i in 0u64..ancestors.len() {
+            if ancestors[i].as_str().unwrap_or("") == label { fail vfx_err("cycle or excessive variant depth") }
+        }
+        let po = JObj.new()
+        po.put("id", jget_or_null(d, "id")); po.put("digest", jstr(old))
+        po.put("ancestors", jlist(move ancestors))
+        jset(mut d, "parent", po.build())
+        jset(mut d, "id", jstr(label))
+        let ch_copy = Vec.with_capacity<std.json.Value>(changes.len())
+        for i in 0u64..changes.len() { ch_copy.push(jclone(changes[i])) }
+        jset(mut d, "overrides", jlist(move ch_copy))
+    }
+    if (method == "rebase" || method == "flatten") && !changes.is_empty() {
+        fail vfx_err("apply other changes separately")
+    }
+    if method != "derive" && jhas(d, "parent") {
+        let ov = jget_or_null(d, "overrides")
+        if !(ov is .List { .. }) { fail vfx_err("malformed variant overrides") }
+        for i in 0u64..changes.len() { jlist_push(mut ov, jclone(changes[i])) }
+        jset(mut d, "overrides", move ov)
+    }
+    for i in 0u64..changes.len() {
+        let first = path_first_seg(check_string(changes[i], "path")?)
+        if first == "id" || first == "parent" || first == "overrides" || first == "schema" {
+            fail vfx_err("use derive or flatten to change effect identity or ancestry")
+        }
+        assets_patch(mut d, changes[i])?
+    }
+    inheritance_validate(d)?
+    d
+}
+
+pub fn assets_package(doc: std.json.Value, report: std.json.Value) -> std.json.Value {
+    let o = JObj.new()
+    o.put("format", jstr("vfx.asset/1")); o.put("compatibility", jstr("0.1")); o.put("plugin", jstr("vfx"))
+    o.put("effect", jclone(doc)); o.put("digest", jget_or_null(report, "digest"))
+    o.put("parameters", jget_or_null(report, "parameters")); o.put("modules", jget_or_null(report, "modules"))
+    o.put("dependencies", jget_or_null(doc, "dependencies")); o.put("resources", jget_or_null(report, "resources"))
+    o.put("members", jget_or_null(report, "members")); o.put("graphics", jget_or_null(report, "graphics"))
+    o.build()
+}
+
+priv fn diff_walk(path: str, a: std.json.Value, b: std.json.Value, mut out: Vec<std.json.Value>) {
+    if jequal(a, b) || out.len() >= 256u64 { return }
+    match (a, b) {
+        (.Object { keys: ak, .. }, .Object { keys: bk, .. }) => {
+            let all_keys = pe_codec.SortedMap.new<bool>()
+            for i in 0u64..ak.len() { let _ = all_keys.insert(ak[i].clone(), true) }
+            for i in 0u64..bk.len() { let _ = all_keys.insert(bk[i].clone(), true) }
+            let ks = all_keys.keys_cloned()
+            for i in 0u64..ks.len() {
+                diff_walk("${path}/${ks[i]}", jget_or_null(a, ks[i]), jget_or_null(b, ks[i]), mut out)
+            }
+        }
+        (.List { items: ax }, .List { items: ay }) => {
+            let m = if ax.len() > ay.len() { ax.len() } else { ay.len() }
+            for i in 0u64..m {
+                let va = if i < ax.len() { jclone(ax[i]) } else { jnull() }
+                let vb = if i < ay.len() { jclone(ay[i]) } else { jnull() }
+                let seg = match jget_or_null(va, "id").as_str() {
+                    .Some(s) => s.clone()
+                    .None => "${i}"
+                }
+                diff_walk("${path}/${seg}", va, vb, mut out)
+            }
+        }
+        _ => {
+            let e = JObj.new()
+            e.put("path", jstr(path)); e.put("before", jclone(a)); e.put("after", jclone(b))
+            out.push(e.build())
+        }
+    }
+}
+
+pub fn assets_diff(doc: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> std.json.Value fails { VfxError } {
+    let prev = assets_read_file(files, "before")?
+    let out = Vec.new<std.json.Value>()
+    diff_walk("", canonical_json(prev), canonical_json(doc), mut out)
+    let o = JObj.new()
+    o.put("from", jstr(doc_digest(prev))); o.put("to", jstr(doc_digest(doc)))
+    o.put("possiblyTruncated", jbool(out.len() == 256u64))
+    o.put("entries", jlist(move out)); o.put("limit", ju32(256u32))
+    o.build()
+}
+
+pub fn assets_check(report: std.json.Value, a: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> std.json.Value fails { VfxError } {
+    let prev = assets_read_file(files, "baseline")?
+    let x = jget_or_null(prev, "measurement")
+    let y = jget_or_null(report, "measurement")
+    if !jequal(jget_or_null(prev, "schema"), jget_or_null(report, "schema"))
+        || !jequal(jget_or_null(prev, "id"), jget_or_null(report, "id"))
+        || !jequal(canonical_json(jget_or_null(x, "conditions")), canonical_json(jget_or_null(y, "conditions"))) {
+        fail vfx_err("incompatible effect, clock, backend or measurement conditions")
+    }
+    let rules = check_arr(a, "thresholds", 1u64, 64u64)?
+    let tests = Vec.with_capacity<std.json.Value>(rules.len())
+    let all_pass = true
+    for i in 0u64..rules.len() {
+        let rule = rules[i]
+        let path = check_string(rule, "path")?
+        let .Some(bv) = jpointer(x, path) else { fail vfx_err("unavailable metric ${path}") }
+        let .Some(before) = bv.as_f64() else { fail vfx_err("unavailable metric ${path}") }
+        let .Some(av) = jpointer(y, path) else { fail vfx_err("unavailable metric ${path}") }
+        let .Some(after) = av.as_f64() else { fail vfx_err("unavailable metric ${path}") }
+        let max = check_num(rule, "maxDelta", 0.0f32, 0.0f32, 1.0e9f32)?
+        let ok = std.f64.abs(before - after) <= max.to_f64()
+        if !ok { all_pass = false }
+        let to = JObj.new()
+        to.put("path", jstr(path)); to.put("before", jf64(before)); to.put("after", jf64(after))
+        to.put("maxDelta", jf32(max)); to.put("pass", jbool(ok))
+        tests.push(to.build())
+    }
+    let o = JObj.new()
+    o.put("pass", jbool(all_pass)); o.put("tests", jlist(move tests)); o.put("before", jget_or_null(prev, "digest"))
+    o.build()
+}
+
+/// Compile an authored effect JSON document (single effect or composed library)
+/// into a deterministic `Plan`, GPU presentation/surface tables, and graphics bank.
+pub fn compile_doc(doc_in: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> CompiledEffect fails { VfxError } {
+    let doc = jclone(doc_in)
+    if jhas(doc, "format") {
+        let eff = jget_or_null(doc, "effect")
+        if jget_or_null(doc, "format").as_str().unwrap_or("") != "vfx.asset/1"
+            || jget_or_null(doc, "compatibility").as_str().unwrap_or("") != "0.1"
+            || jget_or_null(doc, "digest").as_str().unwrap_or("") != doc_digest(eff) {
+            fail vfx_err("unsupported library format, version or dependency digest")
+        }
+        doc = move eff
+    }
+    check_obj(doc, "effect")?
+    if !jhas(doc, "schema") { jset(mut doc, "schema", ju32(1u32)) }
+    resolve_include(mut doc, files)?
+    let sys = lower_compile(doc) catch {
+        VfxError { message } => fail vfx_err("effect ${jbrief(jget_or_null(doc, "id"))}: ${message}")
+    }
+    let report = sys.build_report(doc)
+    let bank = graphics_compile(doc, mut report)?
+    let products = Vec.new<CookProduct>()
+    presentation_product(sys, mut report, mut products)
+    surfaces_product(sys, mut report, mut products)
+    let presentation = Vec.new<u8>()
+    let surfaces = Vec.new<u8>()
+    for i in 0u64..products.len() {
+        if products[i].id == "presentation" {
+            for k in 0u64..products[i].data.len() { presentation.push(products[i].data[k]) }
+        } else if products[i].id == "surfaces" {
+            for k in 0u64..products[i].data.len() { surfaces.push(products[i].data[k]) }
+        }
+    }
+    CompiledEffect {
+        source: move doc
+        plan: move sys.plan
+        presentation: move presentation
+        surfaces: move surfaces
+        bank: move bank
+        report: move report
+        emitter_names: move sys.names
+        param_slots: move sys.params
+    }
+}

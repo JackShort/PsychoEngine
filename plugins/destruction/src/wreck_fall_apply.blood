@@ -1,0 +1,585 @@
+/// Applying a field at once, and the state of a wreck as JSON.
+namespace pe_destruction
+
+/// The standing pieces in a field that are not yet held as `pin` asks.
+priv fn wreck_to_pin(wk: Wreck, t: WreckTable, base: Motion, field: WreckField, pin: bool) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for i in 0u64..t.parts.len() {
+        if !wk.stands(i) || t.parts[i].low { continue }
+        if wreck_field_weight(field, base.at(t.parts[i].center)) > 0.0f32 && wk.is_anchored(t, i) != pin { out.push(i.to_u32()) }
+    }
+    out
+}
+
+pub fn Wrecks.apply_field_now<B: WreckBodies, P: WreckStands, G: WreckLand>(
+    mut w: Wrecks,
+    models: WreckModels,
+    mut bodies: B,
+    stands: P,
+    land: G,
+    tick: u32,
+    move target: Option<str>,
+    field: WreckField,
+) -> Result<u32, str> {
+    let targets = match target {
+        .Some(id) => {
+            let v = Vec.new<str>()
+            if models.defs.contains(id) { v.push(id.clone()) }
+            v
+        }
+        .None => models.defs.keys_cloned()
+    }
+    let named = target is .Some(_)
+    let total_affected: u32 = 0u32
+    let dur_f = (if field.duration == 0u32 { 1u32 } else { field.duration }).to_f32()
+    for ti in 0u64..targets.len() {
+        let id = targets[ti].clone()
+        let .Some(def) = models.defs.get_view(id) else { continue }
+        let .Some(base) = WreckStands.stand(stands, id) else { continue }
+        let t = def.table
+        if !named && !(field.shape is .Uniform) {
+            let reach = pe_math.f32_max(field.extent[0u64], pe_math.f32_max(field.extent[1u64], field.extent[2u64]))
+            let dist = if field.shape is .Ray && field.to is .Some(to) {
+                segment_point_distance(field.point, to, base.t)
+            } else {
+                let dx = field.point[0u64] - base.t[0u64]
+                let dy = field.point[1u64] - base.t[1u64]
+                let dz = field.point[2u64] - base.t[2u64]
+                std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            }
+            if dist > t.radius + reach + t.pitch { continue }
+        }
+        match field.mode {
+            .Strain => {
+                let per_tick = field.amount / dur_f
+                if per_tick <= 0.0f32 { continue }
+                let strain = match w.live.get_view(id) {
+                    .Some(wk) => wreck_strain(wk, t, base, field)
+                    .None => wreck_strain(Wreck.new(t), t, base, field)
+                }
+                if !strain.any { continue }
+                let weights = move strain.weights
+                let sum_stand = strain.standing
+                let sum_all = strain.all
+                let n = t.parts.len()
+                let row = w.live.ensure(id, || Wreck.new(t))
+                let own = w.live.edit(row)
+                own[0u64].cause = field.cause
+                let left = per_tick / def.traits.health
+                let knocked = Vec.new<u64>()
+                let took = Vec.with_capacity<f32>(n)
+                for _ in 0u64..n { took.push(0.0f32) }
+                let denom = if sum_stand > 0.0f32 { sum_stand } else { pe_math.f32_max(sum_all, 1.0e-6f32) }
+                for i in 0u64..n {
+                    if weights[i] > 0.0f32 {
+                        let sh = pe_math.f32_max(t.share[i], 1.0e-4f32)
+                        let gets = pe_math.f32_min(left * weights[i] / denom / sh, 1.0f32 - own[0u64].worn[i])
+                        own[0u64].worn[i] = own[0u64].worn[i] + gets
+                        took[i] = gets
+                        if own[0u64].worn[i] >= 0.9999f32 { own[0u64].worn[i] = 1.0f32; knocked.push(i) }
+                    }
+                }
+                if def.traits.propagation > 0.0f32 {
+                    let extra = Vec.with_capacity<f32>(n)
+                    for _ in 0u64..n { extra.push(0.0f32) }
+                    for i in 0u64..n {
+                        if took[i] <= 1.0e-6f32 { continue }
+                        let adj = t.touch[i]
+                        for k in 0u64..adj.len() {
+                            let ji = adj[k]
+                            if own[0u64].cut.has(ji) { continue }
+                            let other = t.joins[ji.to_u64()].other(i)
+                            if own[0u64].stands(other) && !t.parts[other].low && own[0u64].worn[other] < 1.0f32 {
+                                let mult = cluster_multiplier(t, ji.to_u64(), def.traits.cluster_strength)
+                                extra[other] = extra[other] + (took[i] * def.traits.propagation * 0.45f32) / mult
+                            }
+                        }
+                    }
+                    for i in 0u64..n {
+                        if extra[i] > 1.0e-6f32 && own[0u64].worn[i] < 1.0f32 {
+                            own[0u64].worn[i] = pe_math.f32_min(own[0u64].worn[i] + extra[i], 1.0f32)
+                            if own[0u64].worn[i] >= 0.9999f32 { own[0u64].worn[i] = 1.0f32; knocked.push(i) }
+                        }
+                    }
+                }
+                own[0u64].unsure = true
+                for ki in 0u64..knocked.len() {
+                    let adj = t.touch[knocked[ki]]
+                    for k in 0u64..adj.len() { own[0u64].cut.insert(adj[k]) }
+                }
+                let kden = (if knocked.len() > 0u64 { knocked.len() } else { 1u64 }).to_f32()
+                for ki in 0u64..knocked.len() {
+                    let i = knocked[ki]
+                    let p = t.parts[i]
+                    if own[0u64].place[i] is .Rests {
+                        let at = motion_map_get(own[0u64].lies.view_of(), i.to_u32()) ?? Motion.still()
+                        wreck_crumble(mut own[0u64], id, def, base, land, tick, mut w.log, i, at, 0.0f32)
+                        continue
+                    }
+                    let brittle = t.part_matter(i).brittleness
+                    if scene_roll(def.seed, i, tick, 1u32) < 0.2f32 + 0.4f32 * brittle * weights[i] {
+                        wreck_crumble(mut own[0u64], id, def, base, land, tick, mut w.log, i, Motion.still(), 0.0f32)
+                        continue
+                    }
+                    let wp = base.at(p.center)
+                    let dir = field_direction(field, wp)
+                    let speed = match field.impulse {
+                        .Some(imp) => pe_math.f32_min(imp * weights[i] / kden / t.mass[i], 40.0f32)
+                        .None => 4.0f32 + 4.0f32 * scene_roll(def.seed, i, tick, 3u32)
+                    }
+                    let max_h = pe_math.f32_max(pe_math.f32_max(p.half[0u64], pe_math.f32_max(p.half[1u64], p.half[2u64])), 0.3f32)
+                    let spin_s = pe_math.f32_min(speed / max_h, 3.0f32)
+                    let turn = [
+                        (scene_roll(def.seed, i, tick, 4u32) - 0.5f32) * spin_s,
+                        (scene_roll(def.seed, i, tick, 5u32) - 0.5f32) * spin_s,
+                        (scene_roll(def.seed, i, tick, 6u32) - 0.5f32) * spin_s,
+                    ]
+                    let single = Vec.with_capacity<u32>(1u64)
+                    single.push(i.to_u32())
+                    wreck_release(mut own[0u64], id, def, base, land, tick, mut w.log, move single, Motion.still(), dir.scale(speed).to_array(), turn, false)
+                    let last_i = own[0u64].groups.len() - 1u64
+                    own[0u64].groups[last_i].thrown = true
+                }
+                if knocked.len() == 0u64 {
+                    scene_tell_part(
+                        id, def, base, land, tick, mut w.log,
+                        .Hit, base.back(field.point), field.extent[0u64], 0.0f32, 0.0f32, field.cause, .None,
+                        [0.0f32, 1.0f32, 0.0f32], false, .None,
+                    )
+                } else {
+                    own[0u64].change()
+                }
+                total_affected += (if knocked.len() > 0u64 { knocked.len() } else { 1u64 }).to_u32()
+            }
+            .Impulse | .RadialVelocity => {
+                let .Some(row) = w.live.find(id) else { continue }
+                let per_tick = field.amount / dur_f
+                let is_radial = field.mode is .RadialVelocity
+                let ng = w.live.at(row).groups.len()
+                for gi in 0u64..ng {
+                    let update: Option<(pe_math.Vec3, pe_math.Vec3, f32)> = {
+                        let wk = w.live.at(row)
+                        let wp = base.at(wk.groups[gi].at.t)
+                        let wt = wreck_field_weight(field, wp)
+                        if wt <= 0.0f32 {
+                            .None
+                        } else {
+                            let dir = if is_radial { field_away(field, wp) } else { field_direction(field, wp) }
+                            let mass: f32 = 0.0f32
+                            for part in wk.groups[gi].parts { mass += t.mass[part.to_u64()] }
+                            mass = pe_math.f32_max(mass, 0.1f32)
+                            let mag = if is_radial {
+                                pe_math.f32_clamp(per_tick * wt, -80.0f32, 80.0f32)
+                            } else {
+                                pe_math.f32_clamp((per_tick * wt) / mass, -80.0f32, 80.0f32)
+                            }
+                            let dv = dir.scale(mag)
+                            let v = pe_math.Vec3.from_array(wk.groups[gi].speed).add(dv)
+                            // As `glam::Vec3::clamp_length_max` does it
+                            let long = v.length_squared()
+                            let clamped_v = if long > 80.0f32 * 80.0f32 {
+                                let len = std.f32.sqrt(long)
+                                pe_math.Vec3.new(80.0f32 * (v.x / len), 80.0f32 * (v.y / len), 80.0f32 * (v.z / len))
+                            } else { v }
+                            .Some((dv, clamped_v, mass))
+                        }
+                    }
+                    let .Some((dv, clamped_v, mass)) = update else { continue }
+                    let own = w.live.edit(row)
+                    own[0u64].groups[gi].speed = clamped_v.to_array()
+                    own[0u64].groups[gi].quiet = 0u32
+                    if own[0u64].groups[gi].solid {
+                        WreckBodies.push(mut bodies, own[0u64].groups[gi].body(id), dv.scale(mass).to_array())
+                    }
+                    total_affected += 1u32
+                }
+            }
+            .Crumble => {
+                let hits = match w.live.get_view(id) {
+                    .Some(wk) => wreck_in_field(wk, t, base, field)
+                    .None => wreck_in_field(Wreck.new(t), t, base, field)
+                }
+                if hits.is_empty() { continue }
+                let row = w.live.ensure(id, || Wreck.new(t))
+                let own = w.live.edit(row)
+                for hi in 0u64..hits.len() {
+                    let (i, at) = hits[hi]
+                    own[0u64].cause = field.cause
+                    own[0u64].worn[i] = 1.0f32
+                    let adj = t.touch[i]
+                    for k in 0u64..adj.len() { own[0u64].cut.insert(adj[k]) }
+                    u32_map_remove(mut own[0u64].rest_age, i.to_u32())
+                    wreck_crumble(mut own[0u64], id, def, base, land, tick, mut w.log, i, at, 0.0f32)
+                }
+                own[0u64].unsure = true
+                own[0u64].change()
+                total_affected += hits.len().to_u32()
+            }
+            .Anchor | .ReleaseAnchor => {
+                let pin = field.mode is .Anchor
+                let pinned = match w.live.get_view(id) {
+                    .Some(wk) => wreck_to_pin(wk, t, base, field, pin)
+                    .None => wreck_to_pin(Wreck.new(t), t, base, field, pin)
+                }
+                if pinned.is_empty() { continue }
+                let row = w.live.ensure(id, || Wreck.new(t))
+                let own = w.live.edit(row)
+                for pi in 0u64..pinned.len() { bool_map_set(mut own[0u64].anchors, pinned[pi], pin) }
+                own[0u64].unsure = true
+                if !pin { own[0u64].broken = true }
+                own[0u64].change()
+                total_affected += pinned.len().to_u32()
+            }
+            .Wake => {
+                let .Some(row) = w.live.find(id) else { continue }
+                let wk = w.live.at(row)
+                let to_wake = Vec.new<u32>()
+                for li in 0u64..wk.lies.len() {
+                    let e = wk.lies[li]
+                    if wk.place[e.part.to_u64()] is .Rests {
+                        let wp = base.at(e.motion.at(t.parts[e.part.to_u64()].center))
+                        if wreck_field_weight(field, wp) > 0.0f32 { to_wake.push(e.part) }
+                    }
+                }
+                if to_wake.len() > 0u64 {
+                    let lumps = wreck_lumps(wk, t, to_wake.view_of())
+                    let own = w.live.edit(row)
+                    for li in 0u64..lumps.len() {
+                        let lump = lumps[li].clone()
+                        let at = motion_map_get(own[0u64].lies.view_of(), lump[0u64]) ?? Motion.still()
+                        wreck_release(mut own[0u64], id, def, base, land, tick, mut w.log, move lump, at, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], true)
+                        total_affected += 1u32
+                    }
+                    own[0u64].change()
+                }
+            }
+            .Sleep => {
+                let .Some(row) = w.live.find(id) else { continue }
+                let reached = {
+                    let wk = w.live.at(row)
+                    for gi in 0u64..wk.groups.len() {
+                        if wreck_field_weight(field, base.at(wk.groups[gi].at.t)) > 0.0f32 { break true }
+                    } else { false }
+                }
+                if !reached { continue }
+                let gone = Vec.new<str>()
+                let own = w.live.edit(row)
+                let old_groups = std.mem.replace(mut own[0u64].groups, Vec.new<LumpGroup>())
+                let kept = Vec.new<LumpGroup>()
+                for g_in in move old_groups {
+                    let g = move g_in
+                    if wreck_field_weight(field, base.at(g.at.t)) > 0.0f32 {
+                        if g.solid { str_set_insert(mut gone, g.body(id)) }
+                        wreck_rest(mut own[0u64], id, def, base, land, tick, mut w.log, g)
+                        total_affected += 1u32
+                    } else {
+                        kept.push(move g)
+                    }
+                }
+                own[0u64].groups = move kept
+                own[0u64].change()
+                if gone.len() > 0u64 { WreckBodies.take_lumps(mut bodies, gone.view_of())? }
+            }
+            .Repair => {
+                let .Some(row) = w.live.find(id) else { continue }
+                let wk = w.live.at(row)
+                let cands = Vec.new<u64>()
+                for i in 0u64..t.parts.len() {
+                    if wk.place[i] is .Stands && wk.worn[i] <= 0.0f32 { continue }
+                    if wk.place[i] is .Loose { continue }
+                    if wreck_field_weight(field, base.at(t.parts[i].center)) > 0.0f32 { cands.push(i) }
+                }
+                let own_layer = match def.body { .Some(b) => b.layer, .None => 1u32 }
+                let own_mask = match def.body { .Some(b) => b.mask, .None => 0xffff_ffffu32 }
+                let restored = Vec.new<u64>()
+                for ci in 0u64..cands.len() {
+                    let i = cands[ci]
+                    let p = t.parts[i]
+                    if !(wk.place[i] is .Stands) {
+                        let he = [
+                            pe_math.f32_max(p.half[0u64] - 0.01f32, 0.02f32),
+                            pe_math.f32_max(p.half[1u64] - 0.01f32, 0.02f32),
+                            pe_math.f32_max(p.half[2u64] - 0.01f32, 0.02f32),
+                        ]
+                        let blocked = false
+                        let others = WreckBodies.in_box(bodies, he, Motion { t: base.at(p.center), q: base.q }, own_layer, own_mask, id)
+                        for hi in 0u64..others.len() {
+                            let own_piece = match WreckBodies.owner_of(bodies, others[hi]) { .Some(o) => o == id, .None => false }
+                            if !own_piece { blocked = true; break }
+                        }
+                        if blocked { continue }
+                    }
+                    restored.push(i)
+                }
+                if restored.is_empty() { continue }
+                let own = w.live.edit(row)
+                for ri in 0u64..restored.len() {
+                    let i = restored[ri]
+                    if !(own[0u64].place[i] is .Stands) {
+                        own[0u64].place[i] = .Stands
+                        motion_map_remove(mut own[0u64].lies, i.to_u32())
+                        u32_map_remove(mut own[0u64].rest_age, i.to_u32())
+                    }
+                    own[0u64].worn[i] = 0.0f32
+                }
+                let kept_cut = std.mem.replace(mut own[0u64].cut, WreckCuts.new())
+                let place = own[0u64].place.view_of()
+                kept_cut.retain(|j: u32| -> bool {
+                    let join = t.joins[j.to_u64()]
+                    !(place[join.a] is .Stands && place[join.b] is .Stands)
+                })
+                own[0u64].cut = move kept_cut
+                own[0u64].falling = false
+                own[0u64].unsure = true
+                own[0u64].reshape = true
+                own[0u64].change()
+                total_affected += restored.len().to_u32()
+            }
+        }
+    }
+    .Ok(total_affected)
+}
+
+pub fn Wrecks.condition(w: Wrecks, models: WreckModels, id: str) -> Option<WreckCondition> {
+    let .Some(def) = models.defs.get_view(id) else { return .None }
+    let t = def.table
+    let count: u64 = 0u64
+    for i in 0u64..t.parts.len() {
+        if !t.parts[i].low { count += 1u64 }
+    }
+    let .Some(wk) = w.live.get_view(id) else {
+        let top = t.floor
+        for i in 0u64..t.parts.len() {
+            top = pe_math.f32_max(top, t.parts[i].center[1u64] + t.parts[i].half[1u64])
+        }
+        return .Some(WreckCondition {
+            health: def.traits.health
+            most: def.traits.health
+            standing: count
+            pieces: count
+            moving: 0u64
+            top
+            broken: false
+            falling: false
+        })
+    }
+    let standing: u64 = 0u64
+    let top = t.floor
+    for i in 0u64..t.parts.len() {
+        if wk.stands(i) && !t.parts[i].low {
+            standing += 1u64
+            top = pe_math.f32_max(top, t.parts[i].center[1u64] + t.parts[i].half[1u64])
+        }
+    }
+    let moving: u64 = 0u64
+    for gi in 0u64..wk.groups.len() { moving += wk.groups[gi].parts.len() }
+    .Some(WreckCondition {
+        health: wk.left(t) * def.traits.health
+        most: def.traits.health
+        standing
+        pieces: count
+        moving
+        top
+        broken: wk.broken
+        falling: wk.falling
+    })
+}
+
+pub fn Wrecks.inspect_json<P: WreckStands>(
+    w: Wrecks, models: WreckModels, id: str, args: std.json.Value, stands: P,
+) -> std.json.Value {
+    let .Some(def) = models.defs.get_view(id) else {
+        let o = JObj.new()
+        o.put("available", jbool(false))
+        return o.build()
+    }
+    let t = def.table
+    let base = WreckStands.stand(stands, id) ?? Motion.still()
+    let wk_opt = w.live.get_view(id)
+    let stands_m = Vec.with_capacity<bool>(t.parts.len())
+    let anc_m = Vec.with_capacity<bool>(t.parts.len())
+    for i in 0u64..t.parts.len() {
+        let st = match wk_opt { .Some(wk) => wk.stands(i), .None => true }
+        let an = match wk_opt { .Some(wk) => wk.is_anchored(t, i), .None => t.parts[i].foot }
+        stands_m.push(st)
+        anc_m.push(an)
+    }
+    let joined_m = Vec.with_capacity<bool>(t.joins.len())
+    for j in 0u64..t.joins.len() {
+        let jn = match wk_opt { .Some(wk) => !wk.cut.has(j.to_u32()), .None => true }
+        joined_m.push(jn)
+    }
+    let carried = carry_anchored_masks(t, stands_m.view_of(), joined_m.view_of(), anc_m.view_of())
+
+    let want_lines = match jget(args, "lines") { .Some(v) => v.as_bool() ?? true, .None => true }
+    let want_hulls = match jget(args, "hulls") { .Some(v) => v.as_bool() ?? true, .None => true }
+    let want_clusters = match jget(args, "clusters") { .Some(v) => v.as_bool() ?? false, .None => false }
+
+    let loose_motion = Vec.new<PartMotionEntry>()
+    if wk_opt is .Some(wk) {
+        for gi in 0u64..wk.groups.len() {
+            let g = wk.groups[gi]
+            let m = g.motion(g.at)
+            for pi in 0u64..g.parts.len() { motion_map_set(mut loose_motion, g.parts[pi], m) }
+        }
+    }
+
+    let debug_lines = Vec.new<std.json.Value>()
+    let parts_json = Vec.with_capacity<std.json.Value>(t.parts.len())
+    let world_centers = Vec.with_capacity<[f32; 3]>(t.parts.len())
+    for i in 0u64..t.parts.len() {
+        let p = t.parts[i]
+        let pl: Place = match wk_opt { .Some(wk) => wk.place[i], .None => .Stands }
+        let st_name = match pl {
+            .Stands => "stands"
+            .Loose => "loose"
+            .Rests => "rests"
+            .Crumbles { .. } => "crumbles"
+            .Gone => "gone"
+        }
+        let local_m = match pl {
+            .Loose => motion_map_get(loose_motion.view_of(), i.to_u32()) ?? Motion.still()
+            .Rests | .Crumbles { .. } => {
+                match wk_opt {
+                    .Some(wk) => motion_map_get(wk.lies.view_of(), i.to_u32()) ?? Motion.still()
+                    .None => Motion.still()
+                }
+            }
+            _ => Motion.still()
+        }
+        let wc = base.at(local_m.at(p.center))
+        world_centers.push(wc)
+        let worn = match wk_opt { .Some(wk) => wk.worn[i], .None => 0.0f32 }
+        let po = JObj.new()
+        po.put("index", ju64(i))
+        po.put("state", jstr(st_name))
+        po.put("worn", jf32(worn))
+        po.put("material", jstr(t.part_matter(i).name))
+        po.put("anchored", jbool(anc_m[i]))
+        po.put("low", jbool(p.low))
+        po.put("held", jbool(carried.held[i]))
+        po.put("cluster", ju32_list(p.cluster.view_of()))
+        po.put("center", jvec3(wc))
+        parts_json.push(po.build())
+        if want_lines && anc_m[i] && stands_m[i] {
+            let lo = JObj.new()
+            lo.put("from", jvec3([wc[0u64], wc[1u64] - 0.15f32, wc[2u64]]))
+            lo.put("to", jvec3([wc[0u64], wc[1u64] + 0.15f32, wc[2u64]]))
+            lo.put("color", jvec3([0.2f32, 0.75f32, 0.98f32]))
+            lo.put("kind", jstr("anchor"))
+            debug_lines.push(lo.build())
+        }
+    }
+
+    let joins_json = Vec.with_capacity<std.json.Value>(t.joins.len())
+    let max_ratio: f32 = 0.0f32
+    for ji in 0u64..t.joins.len() {
+        let j = t.joins[ji]
+        let is_cut = !joined_m[ji] || !stands_m[j.a] || !stands_m[j.b]
+        let firm = match wk_opt { .Some(wk) => wk.firm(t, ji), .None => 1.0f32 }
+        let cap = join_strength(t, ji, def.traits.reserve, firm, def.traits.cluster_strength)
+        let force = if is_cut { 0.0f32 } else { carried.force[ji] }
+        let ratio = if is_cut { 0.0f32 } else { pe_math.f32_min(force / pe_math.f32_max(cap, 1.0e-4f32), 10.0f32) }
+        if ratio > max_ratio { max_ratio = ratio }
+        let jo = JObj.new()
+        jo.put("index", ju64(ji))
+        jo.put("a", ju64(j.a))
+        jo.put("b", ju64(j.b))
+        jo.put("cut", jbool(is_cut))
+        jo.put("level", ju32(j.level.to_u32()))
+        jo.put("area", jf32(j.area))
+        jo.put("strength", jf32(cap))
+        jo.put("force", jf32(force))
+        jo.put("ratio", jf32(ratio))
+        joins_json.push(jo.build())
+        if want_lines && !is_cut {
+            let color = if want_clusters && t.levels > 0u8 {
+                if j.level == t.levels { [0.95f32, 0.45f32, 0.15f32] } else { [0.25f32, 0.85f32, 0.75f32] }
+            } else if ratio >= 0.85f32 {
+                [0.95f32, 0.15f32, 0.12f32]
+            } else if ratio >= 0.40f32 {
+                [0.95f32, 0.72f32, 0.10f32]
+            } else {
+                [0.15f32, 0.85f32, 0.25f32]
+            }
+            let lo = JObj.new()
+            lo.put("from", jvec3(world_centers[j.a]))
+            lo.put("to", jvec3(world_centers[j.b]))
+            lo.put("color", jvec3(color))
+            lo.put("kind", jstr(if want_clusters && t.levels > 0u8 { "cluster" } else { "join" }))
+            lo.put("ratio", jf32(ratio))
+            debug_lines.push(lo.build())
+        }
+    }
+
+    let lumps_json = Vec.new<std.json.Value>()
+    if wk_opt is .Some(wk) {
+        for gi in 0u64..wk.groups.len() {
+            let g = wk.groups[gi]
+            let center = base.at(g.at.t)
+            let collider = if g.parts.len() > 1u64 && g.parts.len() <= 128u64 { "compound" } else { "convex" }
+            let lo = JObj.new()
+            lo.put("id", ju32(g.id))
+            lo.put("parts", ju32_list(g.parts.view_of()))
+            lo.put("solid", jbool(g.solid))
+            lo.put("collider", jstr(collider))
+            lo.put("center", jvec3(center))
+            lo.put("speed", jvec3(g.speed))
+            lo.put("age", ju32(g.age))
+            lo.put("quiet", ju32(g.quiet))
+            lumps_json.push(lo.build())
+            if want_lines && want_hulls {
+                let r = 0.25f32
+                for pi in 0u64..g.parts.len() {
+                    let h = t.parts[g.parts[pi].to_u64()].half
+                    r = pe_math.f32_max(r, pe_math.f32_max(h[0u64], pe_math.f32_max(h[1u64], h[2u64])))
+                }
+                let axes = [[1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32]]
+                for ai in 0u64..3u64 {
+                    let ax = axes[ai]
+                    let dl = JObj.new()
+                    dl.put("from", jvec3([center[0u64] - ax[0u64] * r, center[1u64] - ax[1u64] * r, center[2u64] - ax[2u64] * r]))
+                    dl.put("to", jvec3([center[0u64] + ax[0u64] * r, center[1u64] + ax[1u64] * r, center[2u64] + ax[2u64] * r]))
+                    dl.put("color", jvec3([0.92f32, 0.32f32, 0.92f32]))
+                    dl.put("kind", jstr("hull"))
+                    debug_lines.push(dl.build())
+                }
+            }
+        }
+    }
+
+    let union_group: std.json.Value = jnull()
+    let ukeys = w.unions.keys_cloned()
+    for ui in 0u64..ukeys.len() {
+        if w.unions.get_view(ukeys[ui]) is .Some(ms) && str_set_has(ms.view_of(), id) {
+            union_group = jstr(ukeys[ui])
+            break
+        }
+    }
+    let pb_val: std.json.Value = match w.playbacks.get_view(id) {
+        .Some(p) => {
+            let po = JObj.new()
+            po.put("name", jstr(p.name))
+            po.put("tick", jf32(p.tick_f))
+            po.put("rate", jf32(p.rate))
+            po.put("paused", jbool(p.paused))
+            po.put("loop", jbool(p.looping))
+            po.build()
+        }
+        .None => jnull()
+    }
+    let o = JObj.new()
+    o.put("available", jbool(true))
+    o.put("target", jstr(id))
+    o.put("broken", jbool(match wk_opt { .Some(wk) => wk.broken, .None => false }))
+    o.put("falling", jbool(match wk_opt { .Some(wk) => wk.falling, .None => false }))
+    o.put("levels", ju32(t.levels.to_u32()))
+    o.put("maxStressRatio", jf32(max_ratio))
+    o.put("union", move union_group)
+    o.put("playback", move pb_val)
+    o.put("parts", jlist(move parts_json))
+    o.put("joins", jlist(move joins_json))
+    o.put("lumps", jlist(move lumps_json))
+    o.put("debugLines", jlist(move debug_lines))
+    o.build()
+}

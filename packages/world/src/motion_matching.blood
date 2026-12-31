@@ -1,0 +1,579 @@
+/// Finds the motion that fits the pose and the wish of an actor best.
+namespace world
+
+// ============================================================================
+// 6. Motion Matching Index (`origin/main:crates/world/src/visual/matching.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct LocoLandmark {
+    point: pe_math.Vec3
+    velocity: pe_math.Vec3
+}
+
+priv struct LocoDescriptor {
+    landmarks: Vec<LocoLandmark>
+    future: [pe_math.Vec3; 3]
+    contacts: u8
+}
+
+priv fn LocoDescriptor.clone_desc(d: LocoDescriptor) -> LocoDescriptor {
+    let lms = Vec.with_capacity<LocoLandmark>(d.landmarks.len())
+    for i in 0u64..d.landmarks.len() { lms.push(d.landmarks[i]) }
+    LocoDescriptor { landmarks: move lms, future: d.future, contacts: d.contacts }
+}
+
+pub struct IndexedMotionClip {
+    pub kind: Gait
+    pub seconds: f32
+    pub looping: bool
+    pub stride: pe_math.Vec2
+    pub yaw: f32
+    pub follow_joint: Vec<f32>
+    samples: Vec<LocoDescriptor>
+    curved: Option<Vec<pe_math.Vec3>>
+}
+
+pub struct MotionIndex {
+    pub rig: GaitRig
+    pub clips: pe_codec.SortedMap<IndexedMotionClip>
+}
+
+@deterministic
+priv fn loco_compose_planar(a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    let r = loco_rotate(pe_math.Vec2.new(b.x, b.y), a.z)
+    pe_math.Vec3.new(a.x + r.x, a.y + r.y, a.z + b.z)
+}
+
+@deterministic
+priv fn loco_path_at_vec(t: f32, seconds: f32, looping: bool, pts: [pe_math.Vec3]) -> pe_math.Vec3 {
+    let end = pts.len() - 1u64
+    let u = t / seconds
+    let cycles: u64 = if looping {
+        let fl = std.f32.floor(u)
+        if fl > 0.0f32 { fl.to_u64() } else { 0u64 }
+    } else {
+        0u64
+    }
+    let f = pe_math.f32_clamp(u - cycles.to_f32(), 0.0f32, 1.0f32) * end.to_f32()
+    let i = f.to_u64()
+    if i > end - 1u64 { i = end - 1u64 }
+    let p = pts[i].lerp(pts[i + 1u64], f - i.to_f32())
+    if cycles == 0u64 { return p }
+    let delta = pts[end]
+    if delta.z == 0.0f32 {
+        return p.add(delta.scale(cycles.to_f32()))
+    }
+    let rem = cycles
+    while rem > 0u64 {
+        if (rem & 1u64) == 1u64 { p = loco_compose_planar(delta, p) }
+        rem >>= 1u64
+        if rem > 0u64 { delta = loco_compose_planar(delta, delta) }
+    }
+    p
+}
+
+priv fn IndexedMotionClip.build(t: GaitTrack, seconds: f32) -> IndexedMotionClip {
+    let end = t.samples.len() - 1u64
+    let step = seconds / end.to_f32()
+    let raw_pts = Vec.with_capacity<pe_math.Vec3>(end + 1u64)
+    for i in 0u64..(end + 1u64) {
+        let p = t.samples[i].path
+        raw_pts.push(pe_math.Vec3.new(
+            p[0u64].to_f32() * 0.001f32,
+            p[1u64].to_f32() * 0.001f32,
+            p[2u64].to_f32() * 0.001f32,
+        ))
+    }
+    let full = raw_pts[end]
+    let is_curved = false
+    if t.kind == .Cycle {
+        for i in 0u64..(end + 1u64) {
+            let v = raw_pts[i]
+            let lin = full.scale(i.to_f32() / end.to_f32())
+            if v.z != 0.0f32 || v.distance(lin) > 0.0015f32 {
+                is_curved = true
+                break
+            }
+        }
+    }
+    let samples = Vec.with_capacity<LocoDescriptor>(end + 1u64)
+    for i in 0u64..(end + 1u64) {
+        let time = i.to_f32() * step
+        let origin = raw_pts[i]
+        let fut: [pe_math.Vec3; 3] = [pe_math.Vec3.zero(); 3]
+        for hi in 0u64..3u64 {
+            let path = loco_path_at_vec(time + MOTION_HORIZONS[hi], seconds, t.looping, raw_pts.view_of()).sub(origin)
+            let rot_xy = loco_rotate(pe_math.Vec2.new(path.x, path.y), -origin.z)
+            fut[hi] = pe_math.Vec3.new(rot_xy.x, rot_xy.y, loco_wrap(path.z))
+        }
+        let a: u64 = if i == 0u64 && t.looping { end - 1u64 } else if i > 0u64 { i - 1u64 } else { 0u64 }
+        let b: u64 = if i == end && t.looping { 1u64 } else if i + 1u64 < end { i + 1u64 } else { end }
+        let span: f32 = if t.looping { step * 2.0f32 } else { (b - a).to_f32() * step }
+        let s = t.samples[i]
+        let lms = Vec.with_capacity<LocoLandmark>(s.pose.len())
+        for j in 0u64..s.pose.len() {
+            let pt = loco_xyz(s.pose[j])
+            let vel = loco_xyz(t.samples[b].pose[j]).sub(loco_xyz(t.samples[a].pose[j])).scale(1.0f32 / span)
+            lms.push(LocoLandmark { point: pt, velocity: vel })
+        }
+        samples.push(LocoDescriptor { landmarks: move lms, future: fut, contacts: s.contacts })
+    }
+    let fj = Vec.with_capacity<f32>(t.follow_joint.len())
+    for i in 0u64..t.follow_joint.len() { fj.push(t.follow_joint[i]) }
+    IndexedMotionClip {
+        kind: t.kind
+        seconds
+        looping: t.looping
+        stride: pe_math.Vec2.new(full.x / seconds, full.y / seconds)
+        yaw: full.z
+        follow_joint: move fj
+        samples: move samples
+        curved: if is_curved { .Some(move raw_pts) } else { .None }
+    }
+}
+
+priv fn IndexedMotionClip.count(c: IndexedMotionClip) -> u64 {
+    c.samples.len() - (if c.looping { 1u64 } else { 0u64 })
+}
+
+@deterministic
+priv fn IndexedMotionClip.phase(c: IndexedMotionClip, seconds: f32) -> f32 {
+    let t = seconds / c.seconds
+    if c.looping { loco_rem_euclid(t, 1.0f32) } else { pe_math.f32_clamp(t, 0.0f32, 1.0f32) }
+}
+
+@deterministic
+priv fn IndexedMotionClip.frame(c: IndexedMotionClip, seconds: f32) -> u64 {
+    let f = std.f32.round(c.phase(seconds) * (c.samples.len() - 1u64).to_f32()).to_u64()
+    if c.looping {
+        f % c.count()
+    } else {
+        let last = c.count() - 1u64
+        if f > last { last } else { f }
+    }
+}
+
+@deterministic
+priv fn IndexedMotionClip.time(c: IndexedMotionClip, index: u64) -> f32 {
+    (index.to_f32() / (c.samples.len() - 1u64).to_f32()) * c.seconds
+}
+
+@deterministic
+priv fn IndexedMotionClip.predict(c: IndexedMotionClip, frame: u64, rate: f32) -> [pe_math.Vec3; 3] {
+    let sample = c.samples[frame]
+    if rate == 1.0f32 { return sample.future }
+    match c.curved {
+        .None => {
+            let out: [pe_math.Vec3; 3] = [pe_math.Vec3.zero(); 3]
+            for hi in 0u64..3u64 {
+                let v = sample.future[hi]
+                out[hi] = pe_math.Vec3.new(v.x * rate, v.y * rate, v.z)
+            }
+            out
+        }
+        .Some(keys) => {
+            let origin = keys[frame]
+            let t = c.time(frame)
+            let out: [pe_math.Vec3; 3] = [pe_math.Vec3.zero(); 3]
+            for hi in 0u64..3u64 {
+                let path = loco_path_at_vec(t + MOTION_HORIZONS[hi] * rate, c.seconds, c.looping, keys.view_of()).sub(origin)
+                let rot_xy = loco_rotate(pe_math.Vec2.new(path.x, path.y), -origin.z)
+                out[hi] = pe_math.Vec3.new(rot_xy.x, rot_xy.y, loco_wrap(path.z))
+            }
+            out
+        }
+    }
+}
+
+pub fn IndexedMotionClip.follow_joint_at(c: IndexedMotionClip, foot: u64) -> f32 {
+    if foot < c.follow_joint.len() { c.follow_joint[foot] } else { 0.0f32 }
+}
+
+@deterministic
+pub fn IndexedMotionClip.sole(c: IndexedMotionClip, foot: u64, seconds: f32) -> (pe_math.Vec3, bool) {
+    let end = c.samples.len() - 1u64
+    let f = c.phase(seconds) * end.to_f32()
+    let i = f.to_u64()
+    if i > end - 1u64 { i = end - 1u64 }
+    let frac = f - i.to_f32()
+    let p0 = c.samples[i].landmarks[foot + 1u64].point
+    let p1 = c.samples[i + 1u64].landmarks[foot + 1u64].point
+    let fr = c.frame(seconds)
+    let on = (c.samples[fr].contacts.to_u32() & (1u32 << foot.to_u32())) != 0u32
+    (p0.lerp(p1, frac), on)
+}
+
+/// Extracts deterministic local-space per-tick root displacement and yaw delta directly from
+/// an indexed locomotion clip's curved or linear stride curve.
+@deterministic
+pub fn IndexedMotionClip.sample_root_delta(
+    c: IndexedMotionClip,
+    from_seconds: f32,
+    to_seconds: f32,
+) -> RootMotionDelta {
+    if !std.f32.is_finite(c.seconds) || c.seconds <= 1.0e-6f32
+        || !std.f32.is_finite(from_seconds) || !std.f32.is_finite(to_seconds)
+    {
+        return RootMotionDelta.none()
+    }
+    match c.curved {
+        .Some(pts) => {
+            let p0 = loco_path_at_vec(pe_math.f32_max(from_seconds, 0.0f32), c.seconds, c.looping, pts.view_of())
+            let p1 = loco_path_at_vec(pe_math.f32_max(to_seconds, 0.0f32), c.seconds, c.looping, pts.view_of())
+            let rot = loco_rotate(pe_math.Vec2.new(p1.x - p0.x, p1.y - p0.y), -p0.z)
+            RootMotionDelta.new([rot.x, 0.0f32, rot.y], loco_wrap(p1.z - p0.z))
+        }
+        .None => {
+            let t0 = if c.looping { from_seconds } else { pe_math.f32_clamp(from_seconds, 0.0f32, c.seconds) }
+            let t1 = if c.looping { to_seconds } else { pe_math.f32_clamp(to_seconds, 0.0f32, c.seconds) }
+            let dt = t1 - t0
+            RootMotionDelta.new([c.stride.x * dt, 0.0f32, c.stride.y * dt], (c.yaw / c.seconds) * dt)
+        }
+    }
+}
+
+/// Extracts local-space root motion delta for a named clip in `MotionIndex`.
+@deterministic
+pub fn MotionIndex.sample_root_delta(
+    idx: MotionIndex,
+    clip_name: str,
+    from_seconds: f32,
+    to_seconds: f32,
+) -> Option<RootMotionDelta> {
+    let .Some(ci) = idx.clips.index_of(clip_name) else { return .None }
+    let .Some(c) = idx.clips.val_at_view(ci) else { return .None }
+    .Some(c.sample_root_delta(from_seconds, to_seconds))
+}
+
+@derive(Copy)
+priv struct LocoGoal {
+    velocity: pe_math.Vec2
+    angle: f32
+    path: [pe_math.Vec2; 3]
+}
+
+@deterministic
+priv fn LocoGoal.from_request(q: LocomotionRequest) -> LocoGoal {
+    let v = match q.velocity { .Some(vv) => pe_math.Vec3.from_array(vv), .None => pe_math.Vec3.zero() }
+    let n = loco_vec3_normalize_or(
+        match q.normal { .Some(nn) => pe_math.Vec3.from_array(nn), .None => pe_math.Vec3.unit_y() },
+        pe_math.Vec3.unit_y(),
+    )
+    let v_xz = pe_math.Vec2.new(v.x, v.z)
+    let n_xz = pe_math.Vec2.new(n.x, n.z)
+    let v_xz_len = v_xz.length()
+    let ny = if n.y > 0.25f32 { n.y } else { 0.25f32 }
+    let grade = pe_math.f32_clamp(-v_xz.dot(n_xz) / ny, -v_xz_len, v_xz_len)
+    let slope_speed = pe_math.Vec3.new(v.x, grade, v.z).length()
+    let vel = loco_vec2_normalize_or_zero(v_xz).scale(slope_speed)
+    let angle = match q.facing { .Some(f) => loco_heading(pe_math.Vec2.new(f[0u64], f[1u64])), .None => 0.0f32 }
+    let path: [pe_math.Vec2; 3] = match q.path {
+        .Some(pp) => [
+            pe_math.Vec2.new(pp[0u64][0u64], pp[0u64][1u64]),
+            pe_math.Vec2.new(pp[1u64][0u64], pp[1u64][1u64]),
+            pe_math.Vec2.new(pp[2u64][0u64], pp[2u64][1u64]),
+        ]
+        .None => [
+            vel.scale(MOTION_HORIZONS[0u64]),
+            vel.scale(MOTION_HORIZONS[1u64]),
+            vel.scale(MOTION_HORIZONS[2u64]),
+        ]
+    }
+    LocoGoal { velocity: vel, angle, path }
+}
+
+priv struct LocoCandidate {
+    clip_idx: u64
+    name: str
+    frame: u64
+    rate: f32
+    continuing: bool
+    cost: MatchCost
+    rms: [f32; 2]
+    mismatch: u32
+}
+
+priv fn MotionIndex.evaluate_candidate(
+    idx: MotionIndex,
+    mut cand: LocoCandidate,
+    goal: LocoGoal,
+    old_idx: Option<u64>,
+    old_frame: u64,
+    old_rate: f32,
+) {
+    let .Some(clip) = idx.clips.val_at_view(cand.clip_idx) else { return }
+    let s = clip.samples[cand.frame]
+    let c = MatchCost.zero()
+    if old_idx is .Some(oi) {
+        if idx.clips.val_at_view(oi) is .Some(prev_clip) {
+            let previous = prev_clip.samples[old_frame]
+            let n = previous.landmarks.len().to_f32()
+            let pos_acc: f32 = 0.0f32
+            let vel_acc: f32 = 0.0f32
+            for li in 0u64..previous.landmarks.len() {
+                let a = previous.landmarks[li]
+                let b = s.landmarks[li]
+                pos_acc += a.point.distance_squared(b.point)
+                vel_acc += a.velocity.scale(old_rate).distance_squared(b.velocity.scale(cand.rate))
+            }
+            cand.rms = [std.f32.sqrt(pos_acc / n), std.f32.sqrt(vel_acc / n)]
+            cand.mismatch = loco_count_ones_u8(s.contacts ^ previous.contacts)
+            c.pose = pe_math.f32_min(2.2f32 * pos_acc / n, 1.0f32)
+            c.speed = pe_math.f32_min(0.012f32 * vel_acc / n, 0.35f32)
+            c.contact = cand.mismatch.to_f32() * 0.065f32
+            c.transition = if cand.continuing {
+                0.0f32
+            } else if cand.clip_idx == oi {
+                0.055f32
+            } else {
+                0.025f32
+            }
+        }
+    }
+    let predictions = clip.predict(cand.frame, cand.rate)
+    for hi in 0u64..3u64 {
+        let predicted = predictions[hi]
+        let desire = goal.angle * pe_math.f32_min(MOTION_HORIZONS[hi] / 0.4f32, 1.0f32)
+        let pred_xy = pe_math.Vec2.new(predicted.x, predicted.y)
+        let dpx = pred_xy.x - goal.path[hi].x
+        let dpy = pred_xy.y - goal.path[hi].y
+        c.trajectory += (dpx * dpx + dpy * dpy) / 3.0f32
+        let dw = loco_wrap(predicted.z - desire)
+        c.facing += dw * dw * 0.18f32
+    }
+    if clip.kind == .Cycle {
+        let dsx = clip.stride.x - goal.velocity.x
+        let dsy = clip.stride.y - goal.velocity.y
+        c.trajectory += 0.13f32 * (dsx * dsx + dsy * dsy)
+    }
+    c.total = c.pose + c.speed + c.contact + c.trajectory + c.facing + c.transition
+    cand.cost = c
+}
+
+pub fn MotionIndex.new(tracks: pe_codec.SortedMap<MotionClip>) -> Result<MotionIndex, str> {
+    validate_gait_tracks(tracks)?
+    let rig_opt: Option<GaitRig> = .None
+    let clips = pe_codec.SortedMap.new<IndexedMotionClip>()
+    let ks = tracks.keys_view()
+    for i in 0u64..ks.len() {
+        let .Some(c) = tracks.val_at_view(i) else { continue }
+        let .Some(t) = c.locomotion else { continue }
+        if rig_opt is .None { rig_opt = .Some(t.rig.clone_rig()) }
+        let _ = clips.insert(ks[i].clone(), IndexedMotionClip.build(t, c.seconds))
+    }
+    let .Some(rig) = move rig_opt else {
+        return .Err("model has no sampled locomotion tracks. Prepare with settings.locomotion")
+    }
+    .Ok(MotionIndex { rig: move rig, clips: move clips })
+}
+
+priv fn MotionIndex.has_kind(idx: MotionIndex, kind: Gait) -> bool {
+    for i in 0u64..idx.clips.len() {
+        if idx.clips.val_at_view(i) is .Some(c) && c.kind == kind { return true }
+    }
+    false
+}
+
+priv fn MotionIndex.intent(
+    idx: MotionIndex,
+    goal: LocoGoal,
+    old_idx: Option<u64>,
+    seconds: f32,
+) -> Result<Gait, str> {
+    let moving = goal.velocity.length() > 0.08f32
+    let turning = std.f32.abs(goal.angle) > 0.55f32
+    let previous: Option<Gait> = match old_idx {
+        .Some(oi) => match idx.clips.val_at_view(oi) { .Some(c) => .Some(c.kind), .None => .None }
+        .None => .None
+    }
+    if old_idx is .Some(oi) {
+        if idx.clips.val_at_view(oi) is .Some(prior) {
+            if prior.phase(seconds) < 0.94f32 {
+                let keep = match prior.kind {
+                    .Start => moving
+                    .Stop => !moving
+                    .Turn => turning
+                    _ => false
+                }
+                if keep { return .Ok(prior.kind) }
+            }
+        }
+    }
+    if turning && idx.has_kind(.Turn) { return .Ok(.Turn) }
+    if moving {
+        if (previous == .Some(.Idle) || previous == .Some(.Stop)) && idx.has_kind(.Start) && idx.has_kind(.Cycle) {
+            return .Ok(.Start)
+        }
+        if idx.has_kind(.Cycle) { return .Ok(.Cycle) }
+    } else {
+        if (previous == .Some(.Cycle) || previous == .Some(.Start)) && idx.has_kind(.Stop) {
+            return .Ok(.Stop)
+        }
+        if idx.has_kind(.Idle) { return .Ok(.Idle) }
+        if previous == .Some(.Stop) { return .Ok(.Stop) }
+    }
+    if idx.has_kind(.Cycle) { return .Ok(.Cycle) }
+    if idx.has_kind(.Idle) { return .Ok(.Idle) }
+    .Err("no idle or cycle in locomotion database. Request an indexed action or use manual mode")
+}
+
+/// Deterministic exhaustive motion-matching query in fitted model space
+/// (`origin/main:crates/world/src/visual/matching.rs::MotionIndex::select`).
+pub fn MotionIndex.select(
+    idx: MotionIndex,
+    q: LocomotionRequest,
+    clip_opt: Option<str>,
+    seconds: f32,
+    rate: f32,
+) -> Result<Selection, str> {
+    q.validate()?
+    if !q.enabled
+        || !std.f32.is_finite(seconds) || seconds < 0.0f32 || seconds > 1.0e7f32
+        || !std.f32.is_finite(rate) || rate < 0.0f32 || rate > 32.0f32
+    {
+        return .Err("match needs an enabled request, nonnegative time and playback rate")
+    }
+    let goal = LocoGoal.from_request(q)
+    let old_idx: Option<u64> = .None
+    let old_frame: u64 = 0u64
+    let old_kind: Option<Gait> = .None
+    let old_seconds: f32 = 0.0f32
+    if clip_opt is .Some(cname) {
+        if idx.clips.index_of(cname) is .Some(ci) {
+            if idx.clips.val_at_view(ci) is .Some(c) {
+                old_idx = .Some(ci)
+                old_frame = c.frame(seconds)
+                old_kind = .Some(c.kind)
+                old_seconds = c.seconds
+            }
+        }
+    }
+    let explicit: Option<str> = if q.mode == .Manual {
+        match clip_opt {
+            .Some(s) => .Some(s.clone())
+            .None => return .Err("manual locomotion needs a current clip")
+        }
+    } else {
+        match q.action { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+    let kind: Gait = match explicit {
+        .Some(name) => match idx.clips.index_of(name) {
+            .Some(ci) => match idx.clips.val_at_view(ci) {
+                .Some(c) => c.kind
+                .None => return .Err("unindexed clip ${name}")
+            }
+            .None => return .Err("unindexed clip ${name}")
+        }
+        .None => idx.intent(goal, old_idx, seconds)?
+    }
+    let hold = (explicit is .None)
+        && goal.velocity.length() <= 0.08f32
+        && (kind == .Cycle || (kind == .Stop && old_kind == .Some(.Stop) && seconds >= old_seconds))
+    let hold_current = hold && old_kind == .Some(kind)
+
+    let best: Option<LocoCandidate> = .None
+    let score: u64 = std.u64.MAX
+    let visited: u64 = 0u64
+    let ks = idx.clips.keys_view()
+    for ci in 0u64..ks.len() {
+        let name = ks[ci]
+        let .Some(c) = idx.clips.val_at_view(ci) else { continue }
+        if c.kind != kind { continue }
+        if explicit is .Some(en) && en != name { continue }
+        let same = match clip_opt { .Some(cn) => cn == name, .None => false }
+        if hold_current && !same { continue }
+        let here = c.frame(seconds)
+        let nominal = c.stride.length()
+        let warp: f32 = if hold {
+            0.0f32
+        } else if q.mode == .Manual {
+            rate
+        } else if c.kind == .Cycle && nominal > 0.05f32 {
+            pe_math.f32_clamp(goal.velocity.length() / nominal, q.min_rate, q.max_rate)
+        } else {
+            1.0f32
+        }
+        let enter = !c.kind.loops() || !(explicit is .None)
+        let count: u64 = if hold_current || q.mode != .Match || !(explicit is .None) || (enter && same) {
+            1u64
+        } else if enter {
+            (c.count() + 4u64) / 5u64
+        } else {
+            c.count()
+        }
+        for i in 0u64..count {
+            let frame = if count == 1u64 && same { here } else { i }
+            let trial = LocoCandidate {
+                clip_idx: ci
+                name: name.clone()
+                frame
+                rate: warp
+                continuing: same && frame == here
+                cost: MatchCost.zero()
+                rms: [0.0f32, 0.0f32]
+                mismatch: 0u32
+            }
+            let value: f32 = if q.mode != .Match {
+                let dy = loco_wrap(c.yaw - goal.angle)
+                let dsx = c.stride.x - goal.velocity.x
+                let dsy = c.stride.y - goal.velocity.y
+                (dsx * dsx + dsy * dsy)
+                    + 0.5f32 * dy * dy
+                    + (if same { 0.0f32 } else { 0.01f32 })
+            } else {
+                idx.evaluate_candidate(mut trial, goal, old_idx, old_frame, rate)
+                trial.cost.total
+            }
+            visited += 1u64
+            let rounded = std.f64.round(value.to_f64() * 1.0e6)
+            let key: u64 = if rounded <= 0.0 { 0u64 } else { rounded.to_u64() }
+            if best is .None || key < score {
+                score = key
+                best = .Some(move trial)
+            }
+        }
+    }
+    let .Some(b) = move best else { return .Err("no eligible indexed clips") }
+    if q.mode != .Match {
+        idx.evaluate_candidate(mut b, goal, old_idx, old_frame, rate)
+    }
+    let .Some(bc) = idx.clips.val_at_view(b.clip_idx) else { return .Err("no eligible indexed clips") }
+    let same_as_input = match clip_opt { .Some(cn) => cn == b.name, .None => false }
+    let reason: str = if hold {
+        "stationary"
+    } else if b.continuing {
+        "continue"
+    } else if !(explicit is .None) {
+        "action"
+    } else if same_as_input {
+        "phase"
+    } else {
+        match bc.kind {
+            .Start => "start"
+            .Turn => "turn"
+            .Stop => "stop"
+            .Cycle => "stride"
+            .Idle => "idle"
+            .Action => "action"
+        }
+    }
+    .Ok(Selection {
+        mode: q.mode
+        transition_mode: q.transition_mode
+        clip: b.name.clone()
+        kind: bc.kind
+        frame: b.frame
+        seconds: if b.continuing { seconds } else { bc.time(b.frame) }
+        rate: b.rate
+        nominal_speed: bc.stride.length()
+        reason: move reason
+        candidates: visited
+        contacts: bc.samples[b.frame].contacts
+        jump: !b.continuing
+        cost: b.cost
+        position_rms: b.rms[0u64]
+        velocity_rms: b.rms[1u64]
+        changed_contacts: b.mismatch
+    })
+}

@@ -1,0 +1,670 @@
+/// The bake commands: loading a project, baking its levels and storing the result.
+namespace pe_light_baker
+
+// ============================================================================
+// Project Loading & Level Scoping through `AuthorCtx`
+// ============================================================================
+
+priv struct LoadedProject {
+    pub project: world.Project
+    pub library: world.MaterialLibrary
+    pub raw_game: std.json.Value
+    pub raw_scene: std.json.Value
+    pub models: pe_codec.SortedMap<art.ModelFile>
+    pub clustered: pe_codec.SortedMap<bool>
+    pub sky_sh: Option<[pe_math.Vec4; 9]>
+    pub material_texts: pe_codec.SortedMap<str>
+    pub instance_texts: pe_codec.SortedMap<str>
+    pub function_texts: pe_codec.SortedMap<str>
+    pub asset_texts: pe_codec.SortedMap<str>
+}
+
+priv fn collect_visual_refs(v: world.VisualSpec, mut model_ids: Vec<str>, mut mat_ids: Vec<str>) {
+    if v.asset is .Some(a) { push_unique(mut model_ids, a) }
+    if v.material is .Some(m) { push_unique(mut mat_ids, m) }
+    for i in 0u64..v.materials.len() {
+        if v.materials.val_at_view(i) is .Some(m) { push_unique(mut mat_ids, m.to_owned()) }
+    }
+    for i in 0u64..v.parts.len() { collect_visual_refs(v.parts[i], mut model_ids, mut mat_ids) }
+}
+
+priv fn push_unique(mut list: Vec<str>, item: str) {
+    for i in 0u64..list.len() { if list[i] == item { return } }
+    list.push(item.clone())
+}
+
+/// Reads all required project records and stored blobs via `AuthorCtx` (`record` / `stored`),
+/// asking for everything up-front before any heavy baking work begins!
+priv fn load_project_via_ctx(mut ctx: pe_plugin.AuthorCtx, load_blobs: bool) -> LoadedProject fails { pe_plugin.PluginError } {
+    let .Some(game_text) = ctx.record("game.json")? else {
+        fail pe_plugin.refused("missing_project", "No `game.json` record in project.", "{}")
+    }
+    let raw_game = std.json.Value.parse(game_text) catch {
+        _ => fail pe_plugin.refused("invalid_project", "`game.json` is not valid JSON.", "{}")
+    }
+    let scene_name = match raw_game.get_view("scene") {
+        .Some(.Str { value }) => value.clone()
+        _ => "main"
+    }
+    let scene_path = "scenes/${scene_name}.scene.json"
+    let .Some(scene_text) = ctx.record(scene_path)? else {
+        fail pe_plugin.refused("missing_scene", "There is no scene record `${scene_path}`.", "{}")
+    }
+    let raw_scene = std.json.Value.parse(scene_text) catch {
+        _ => fail pe_plugin.refused("invalid_scene", "`${scene_path}` is not valid JSON.", "{}")
+    }
+
+    // Parse initial project structure to discover referenced models, sky, and materials
+    let pre_texts = world.ProjectTexts.new(game_text)
+    let _ = pre_texts.scenes.insert(scene_name.clone(), scene_text.clone())
+    let pre_read = world.read_project(pre_texts)
+
+    let model_ids = Vec.new<str>()
+    let mat_ids = Vec.new<str>()
+    for i in 0u64..pre_read.project.scene.entities.len() {
+        if pre_read.project.scene.entities[i].visual is .Some(v) {
+            collect_visual_refs(v, mut model_ids, mut mat_ids)
+        }
+    }
+    let sky_asset_opt: Option<str> = match pre_read.project.game.environment.sky {
+        .Some(sk) => sk.asset.clone()
+        .None => .None
+    }
+
+    // Ask for referenced asset records and stored blobs
+    let asset_texts = ctx.asset_records.clone_map()
+    let models = pe_codec.SortedMap.new<art.ModelFile>()
+    let clustered = pe_codec.SortedMap.new<bool>()
+    let sky_sh: Option<[pe_math.Vec4; 9]> = .None
+
+    for i in 0u64..model_ids.len() {
+        let aid = model_ids[i]
+        if ctx.record("assets/${aid}.asset.json")? is .Some(atxt) {
+            let _ = asset_texts.insert(aid.clone(), atxt.clone())
+            if (try std.json.Value.parse(atxt)) is .Ok(av) {
+                if av.get_view("settings") is .Some(sv) {
+                    if art_cook.asset_asks_for_clusters(sv.encode()) {
+                        let _ = clustered.insert(aid.clone(), true)
+                    }
+                }
+                if load_blobs {
+                    let fmt = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    let dig = match av.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    if (fmt == "model" || pe_plugin.model_exchange_format(fmt)) && !dig.is_empty() {
+                        if ctx.model_bytes_of(aid, av)? is .Some(bytes) {
+                            if (try art.ModelFile.read(bytes.view_of())) is .Ok(mf) {
+                                let _ = models.insert(aid.clone(), move mf)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if sky_asset_opt is .Some(sid) {
+        if ctx.record("assets/${sid}.asset.json")? is .Some(stxt) {
+            let _ = asset_texts.insert(sid.clone(), stxt.clone())
+            if load_blobs {
+                if (try std.json.Value.parse(stxt)) is .Ok(sv) {
+                    let fmt = match sv.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    let dig = match sv.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    if fmt == "sky" && !dig.is_empty() {
+                        if ctx.stored(dig, fmt)? is .Some(bytes) {
+                            if (try art.read_sky(bytes.view_of())) is .Ok(sp) {
+                                sky_sh = .Some(sp.bands)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Ask for referenced materials / instances / surfaces
+    let material_texts = ctx.material_masters.clone_map()
+    let instance_texts = ctx.material_instances.clone_map()
+    let function_texts = ctx.material_functions.clone_map()
+
+    for i in 0u64..mat_ids.len() {
+        let mid = mat_ids[i]
+        if ctx.record("materials/${mid}.json")? is .Some(mt) {
+            let _ = material_texts.insert(mid.clone(), mt.clone())
+        } else if ctx.record("material-instances/${mid}.json")? is .Some(it) {
+            let _ = instance_texts.insert(mid.clone(), it.clone())
+            if (try std.json.Value.parse(it)) is .Ok(iv) {
+                if iv.get_view("parent") is .Some(.Str { value }) {
+                    if !material_texts.contains(value) {
+                        if ctx.record("materials/${value}.json")? is .Some(pm) {
+                            let _ = material_texts.insert(value.clone(), pm.clone())
+                        }
+                    }
+                }
+            }
+        } else if ctx.record("assets/${mid}.asset.json")? is .Some(sat) {
+            let _ = asset_texts.insert(mid.clone(), sat.clone())
+        }
+    }
+
+    // Build final `world.Project` + `world.MaterialLibrary` with all loaded records
+    let full_texts = world.ProjectTexts.new(game_text)
+    let _ = full_texts.scenes.insert(scene_name.clone(), scene_text.clone())
+    full_texts.assets = asset_texts.clone_map()
+    full_texts.materials = material_texts.clone_map()
+    full_texts.material_instances = instance_texts.clone_map()
+    full_texts.material_functions = function_texts.clone_map()
+    let reading = world.read_project(full_texts)
+
+    LoadedProject {
+        project: move reading.project
+        library: move reading.library
+        raw_game: move raw_game
+        raw_scene: move raw_scene
+        models: move models
+        clustered: move clustered
+        sky_sh
+        material_texts: move material_texts
+        instance_texts: move instance_texts
+        function_texts: move function_texts
+        asset_texts: move asset_texts
+    }
+}
+
+/// Scopes `p` to one level (matching `bake.rs::scene` 1:1).
+priv fn scope_project_level(p: world.Project, level_arg: Option<str>) -> (Option<str>, world.Project) fails { pe_plugin.PluginError } {
+    let plan_opt: Option<world.LevelPlan> = match p.game.play {
+        .Some(play) => match play.levels { .Some(lp) => .Some(lp.clone_plan()), .None => .None }
+        .None => .None
+    }
+    let .Some(plan) = move plan_opt else {
+        if level_arg is .Some(_) {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "this project has no levels. Leave level out" }
+        }
+        return (.None, p.clone_project())
+    }
+    if plan.streamed {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "a world that is streamed in cells cannot be baked yet. Its places keep the live light" }
+    }
+    let name = match level_arg { .Some(n) => n.clone(), .None => plan.initial.clone() }
+    let idxs = match p.level_entities(plan, name) {
+        .Ok(v) => move v
+        .Err(_) => {
+            let avail = ""
+            for i in 0u64..plan.scenes.len() {
+                if i > 0u64 { avail = "${avail}, " }
+                avail = "${avail}${plan.scenes[i].id}"
+            }
+            fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${name}. The project has ${avail}" }
+        }
+    }
+    let scoped = p.clone_project()
+    let kept_ents = Vec.with_capacity<world.Entity>(idxs.len())
+    for i in 0u64..idxs.len() { kept_ents.push(p.scene.entities[idxs[i]].clone_entity()) }
+    scoped.scene.entities = move kept_ents
+    (.Some(move name), move scoped)
+}
+
+priv fn make_light_asset_record_json(digest: str, bytes_len: u64, settings: BakeSettings, distribute: bool) -> str {
+    let o = std.json.object()
+    o.push("digest", j_str(digest))
+    o.push("format", j_str(BAKED_LIGHT_FORMAT))
+    o.push("source", j_str("assets/data/${digest}.${BAKED_LIGHT_FORMAT}"))
+    o.push("license", j_str("Made from this project by scene.bake"))
+    o.push("author", j_str("scene.bake"))
+    o.push("distribute", j_bool(distribute))
+    o.push("bytes", j_u64(bytes_len))
+    o.push("settings", settings.to_json())
+    o.finish().encode()
+}
+
+priv fn same_answer_json(id: str, settings: BakeSettings, revision: str) -> str {
+    let out = std.json.object()
+    if (try std.json.Value.parse(settings.report_json)) is .Ok(.Object { keys, values }) {
+        for i in 0u64..keys.len() { out.push(keys[i].clone(), values[i].clone()) }
+    }
+    out.push("state", j_str("unchanged"))
+    out.push("asset", j_str(id))
+    out.push("level", match settings.level { .Some(l) => j_str(l), .None => .Null })
+    out.push("revision", j_str(revision))
+    out.push("note", j_str("The last bake still holds and had the same settings. Set again to repeat it."))
+    out.finish().encode()
+}
+
+/// Parses an optional custom bake IDs index from `documents/light-bakes.json`.
+priv fn read_custom_bake_ids(mut ctx: pe_plugin.AuthorCtx) -> Vec<str> fails { pe_plugin.PluginError } {
+    let out = Vec.new<str>()
+    for i in 0u64..ctx.asset_records.len() {
+        let .Some(text) = ctx.asset_records.val_at_view(i) else { continue }
+        if (try std.json.Value.parse(text)) is .Ok(item) && item.get_view("format") is .Some(.Str { value }) && value == BAKED_LIGHT_FORMAT {
+            push_unique(mut out,ctx.asset_records.keys_view()[i].clone())
+        }
+    }
+    if ctx.record(CUSTOM_BAKE_INDEX_PATH)? is .Some(raw) {
+        if (try std.json.Value.parse(raw)) is .Ok(v) {
+            if v.get_view("assets") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    if items[i] is .Str { value } { push_unique(mut out, value.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// `LightBakerPlugin: pe_plugin.AuthorPlugin` (`scene.bake`, `scene.bakes`)
+// ============================================================================
+
+pub fn light_baker_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let defs = Vec.with_capacity<pe_plugin.CommandDef>(2u64)
+    defs.push(pe_plugin.CommandDef {
+        name: OP_SCENE_BAKE
+        domain: "scene"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base level? id? texelsPerMeter?:number margin?:integer maxTriangles?:integer pageEdge?:integer samples?:integer bounces?:integer clamp?:number smooth?:integer shared?:boolean probeSpacing?:number reflectionEdge?:integer seed?:integer again?:boolean compare?:boolean background?:boolean distribute?:boolean requestKey"
+        result: "asset level? state revision? parts?:integer texels?:integer probes?:object reflections?:object noise?:number dropped?:number seconds?:number bytes?:object atlas?:object left?:array notTraced?:array carried?:integer kept?:integer traced?:integer worst?:object previews?:array thumbnails?:array old?:array"
+        summary: "Follow bounced light, skylight and glowing surfaces of a level with the path tracer, and keep what arrives at its fixed parts. The game samples it and traces nothing. Sun and lamps stay live. The answer brings the place that is farthest from the traced picture. Set background for a job with progress; job.cancel stops it and the same request carries on. See guide baked light."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: OP_SCENE_BAKES
+        domain: "scene"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision?"
+        result: "revision bakes:array"
+        summary: "List the bakes of the project's levels: whether each still holds, and what in the scene changed since."
+    })
+    defs
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        out.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn lookup_guide(topic: str) -> Option<str> {
+    let lower = ascii_lower(topic)
+    let norm = lower.replace(".", " ").replace("/", " ").replace("-", " ").replace("_", " ").trim()
+    if norm == "baked light" { .Some(GUIDE_BAKED_LIGHT) } else { .None }
+}
+
+pub fn matches_search_words(words: [str]) -> bool {
+    for i in 0u64..words.len() {
+        let w = words[i]
+        if w == "bake" || w == "baked" || w == "lightmap" || w == "lightmaps" || w == "baking" || w == "irradiance" {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub struct LightBakerPlugin {}
+
+impl pe_plugin.AuthorPlugin for LightBakerPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(LIGHT_BAKER_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: Self, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = light_baker_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone()
+                domain: d.domain.clone()
+                grant: d.grant
+                effect: d.effect
+                signature: d.signature.clone()
+                result: d.result.clone()
+                summary: d.summary.clone()
+            })?
+        }
+    }
+
+    fn register_schemas(_p: Self, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: "light-baker"
+            plugin: pe_plugin.PluginId.from_str_unchecked(LIGHT_BAKER_PLUGIN_ID)
+            summary: "Baked lightmap, SH air probe, and reflection volume settings."
+            schema_json: LIGHT_BAKER_SCHEMA_JSON
+        })?
+    }
+
+    fn execute_command(_p: Self, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON arguments" }
+        }
+        if cmd == OP_SCENE_BAKE {
+            return execute_scene_bake(mut ctx, args)?
+        }
+        if cmd == OP_SCENE_BAKES {
+            return execute_scene_bakes(mut ctx, args)?
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: LIGHT_BAKER_PLUGIN_ID, method: cmd.clone() }
+    }
+}
+
+/// Loads project records/blobs via `AuthorCtx`, validates `scene.bake` arguments, checks the
+/// `unchanged` short-circuit, and extracts the `BakeScene` ready for `SceneBakeSession`.
+pub fn prepare_scene_bake_via_ctx(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> SceneBakePrepareResult fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Stage, OP_SCENE_BAKE)?
+
+    // 1. Read real project records & blobs up-front via AuthorCtx
+    let loaded = load_project_via_ctx(mut ctx, true)?
+    let level_arg: Option<str> = match args.get_view("level") {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+    let (level, scoped_proj) = scope_project_level(loaded.project, level_arg)?
+
+    let default_id: str = match level {
+        .Some(lv) => "baked-light-${lv}"
+        .None => "baked-light"
+    }
+    let requested_id: Option<str> = match args.get_view("id") {
+        .Some(.Str { value }) => {
+            if !pe_plugin.valid_id(value) {
+                fail pe_plugin.PluginError.InvalidId { id: value.clone() }
+            }
+            .Some(value.clone())
+        }
+        _ => .None
+    }
+
+    // 2. Discover any existing bake asset for this level (default ID + custom tracked IDs + requested ID)
+    let custom_ids = read_custom_bake_ids(mut ctx)?
+    let probe_ids = Vec.new<str>()
+    push_unique(mut probe_ids, default_id.clone())
+    if requested_id is .Some(rid) { push_unique(mut probe_ids, rid) }
+    for i in 0u64..custom_ids.len() { push_unique(mut probe_ids, custom_ids[i]) }
+
+    let prev_id: Option<str> = .None
+    let prev_settings: Option<BakeSettings> = .None
+    let prev_distribute: bool = true
+    let prev_digest: Option<str> = .None
+    let requested_conflict: Option<str> = .None
+
+    for i in 0u64..probe_ids.len() {
+        let cid = probe_ids[i]
+        let .Some(atxt) = ctx.record("assets/${cid}.asset.json")? else { continue }
+        let .Ok(av) = (try std.json.Value.parse(atxt)) else { continue }
+        let fmt = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let asset_lvl: Option<str> = match av.get_view("settings") {
+            .Some(sv) => match sv.get_view("level") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+            .None => .None
+        }
+        if fmt == BAKED_LIGHT_FORMAT && asset_lvl == level {
+            if prev_id is .None || requested_id == .Some(cid.clone()) {
+                prev_id = .Some(cid.clone())
+                prev_distribute = match av.get_view("distribute") { .Some(v) => v.as_bool() ?? true, .None => true }
+                prev_digest = match av.get_view("digest") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+                if av.get_view("settings") is .Some(sv) {
+                    prev_settings = BakeSettings.from_json(sv.to_owned())
+                }
+            }
+        } else if requested_id == .Some(cid.clone()) || (requested_id is .None && cid == default_id) {
+            requested_conflict = .Some(cid.clone())
+        }
+    }
+
+    let id: str = match requested_id {
+        .Some(rid) => rid
+        .None => match prev_id { .Some(pid) => pid.clone(), .None => default_id.clone() }
+    }
+    if requested_conflict == .Some(id.clone()) {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "${id} is another asset. Choose another id" }
+    }
+
+    // 3. Parse & validate settings over previous bake settings (`wishes` 1:1)
+    let (ask, trace) = parse_wishes(args, prev_settings)?
+    let again = match args.get_view("again") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let run_compare = match args.get_view("compare") { .Some(v) => v.as_bool() ?? true, .None => true }
+    let distribute = match args.get_view("distribute") {
+        .Some(v) => match v.as_bool() { .Some(b) => b, .None => prev_distribute }
+        .None => prev_distribute
+    }
+
+    // 4. Compute current scene `around` map & digest
+    let around = compute_around(
+        scoped_proj, loaded.raw_game, loaded.raw_scene,
+        loaded.material_texts, loaded.instance_texts, loaded.function_texts, loaded.asset_texts,
+    )
+    let around_digest = fingerprint_around(around)
+
+    // 5. Unchanged short-circuit (`Out::Same` 1:1)
+    if !again {
+        if prev_id is .Some(old_id) {
+            if prev_settings is .Some(ps) {
+                if old_id == id && ps.ask == ask && ps.trace == trace && ps.around_digest == around_digest {
+                    return .Same { report_json: same_answer_json(id, ps, ctx.revision) }
+                }
+            }
+        }
+    }
+
+    // 6. Load previous `PELIGHT1` bytes if eligible for incremental tile reuse (same `trace` options & !again)
+    let old_kept: Option<Kept> = .None
+    if !again {
+        if prev_settings is .Some(ps) {
+            if ps.trace == trace {
+                if prev_digest is .Some(pd) {
+                    if ctx.stored(pd, BAKED_LIGHT_FORMAT)? is .Some(raw_bytes) {
+                        if (try Kept.read(raw_bytes.view_of())) is .Ok(k) {
+                            old_kept = .Some(move k)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Extract real scene geometry, UV2 charts, atlas layout, BVH, lamps, and sky
+    let scene = match extract_bake_scene(scoped_proj, loaded.library, loaded.models, loaded.clustered, loaded.sky_sh, ask) {
+        .Ok(sc) => move sc
+        .Err(why) => fail pe_plugin.PluginError.ValidationFailed { reason: move why }
+    }
+
+    let max_file_bytes = scoped_proj.budgets().assets.max_file_bytes
+    let exposure = scoped_proj.game.environment.exposure
+
+    .Ready {
+        prepared: PreparedSceneBake {
+            meta: BakeCommitMeta {
+                id: move id
+                default_id: move default_id
+                prev_id: move prev_id
+                custom_ids: move custom_ids
+                level: move level
+                ask
+                trace
+                around_digest: move around_digest
+                distribute
+                run_compare
+            }
+            max_file_bytes
+            exposure
+            scene: move scene
+            around: move around
+            old_kept: move old_kept
+        }
+    }
+}
+
+/// Persists `SceneBakeOutcome` blobs (`light`, `light-uv`, `png`) and project asset record into `ctx`.
+pub fn finalize_scene_bake_via_ctx(
+    mut ctx: pe_plugin.AuthorCtx,
+    meta: BakeCommitMeta,
+    move outcome: SceneBakeOutcome,
+) -> str {
+    let kept_len = outcome.kept_bytes.len()
+    let kept_digest = ctx.keep(BAKED_LIGHT_FORMAT, move outcome.kept_bytes)
+    let uv_digest_opt: Option<str> = if !outcome.uv_sidecar_bytes.is_empty() {
+        .Some(ctx.keep("light-uv", move outcome.uv_sidecar_bytes))
+    } else {
+        .None
+    }
+    if outcome.worst_png is .Some(png_bytes) {
+        let _ = ctx.keep("png", move png_bytes)
+    }
+
+    let final_settings = BakeSettings {
+        level: meta.level.clone()
+        ask: meta.ask
+        trace: meta.trace
+        around_digest: meta.around_digest.clone()
+        report_json: outcome.report_without_transient.encode()
+        uv_digest: move uv_digest_opt
+    }
+    let asset_json = make_light_asset_record_json(kept_digest, kept_len, final_settings, meta.distribute)
+
+    // If the level previously had a bake under a different ID, remove the old one (matching `bake.rs::put` 1:1)
+    if meta.prev_id is .Some(old_id) {
+        if old_id != meta.id {
+            ctx.remove("assets/${old_id}.asset.json")
+        }
+    }
+    ctx.write("assets/${meta.id}.asset.json", asset_json)
+
+    // Only write the optional custom-ID index if a non-default ID was requested
+    if meta.id != meta.default_id {
+        let custom_ids = Vec.with_capacity<str>(meta.custom_ids.len() + 1u64)
+        for i in 0u64..meta.custom_ids.len() { custom_ids.push(meta.custom_ids[i].clone()) }
+        push_unique(mut custom_ids, meta.id.clone())
+        let arr = Vec.with_capacity<std.json.Value>(custom_ids.len())
+        for i in 0u64..custom_ids.len() { arr.push(j_str(custom_ids[i])) }
+        let idx_o = std.json.object()
+        idx_o.push("assets", j_list(arr))
+        ctx.write(CUSTOM_BAKE_INDEX_PATH, idx_o.finish().encode())
+    }
+
+    ctx.lean = true
+    outcome.report.encode()
+}
+
+priv fn execute_scene_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let prep_res = prepare_scene_bake_via_ctx(mut ctx, args)?
+    let prepared = match move prep_res {
+        .Same { report_json } => return report_json
+        .Ready { prepared: p } => move p
+    }
+    let PreparedSceneBake { meta, max_file_bytes, exposure, scene, around, old_kept } = move prepared
+    let again = match args.get_view("again") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let carried_arg: u64 = match args.get_view("carriedParts") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match args.get_view("carried") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    }
+    let carried_parts = if again { 0u64 } else { carried_arg }
+    let outcome = bake_project_scene_resumed(
+        scene, around, meta.id, meta.level, meta.ask, meta.trace,
+        old_kept, max_file_bytes, meta.run_compare, exposure, carried_parts,
+    )?
+    finalize_scene_bake_via_ctx(mut ctx, meta, move outcome)
+}
+
+priv fn execute_scene_bakes(mut ctx: pe_plugin.AuthorCtx, _args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Read, OP_SCENE_BAKES)?
+    let loaded = load_project_via_ctx(mut ctx, false)?
+
+    // Collect all candidate bake asset IDs (default for single-scene or every level + any custom tracked IDs)
+    let cand_ids = Vec.new<str>()
+    let has_levels = false
+    let streamed = false
+    if loaded.project.game.play is .Some(play) {
+        if play.levels is .Some(plan) {
+            has_levels = true
+            streamed = plan.streamed
+            for i in 0u64..plan.scenes.len() {
+                push_unique(mut cand_ids, "baked-light-${plan.scenes[i].id}")
+            }
+        }
+    }
+    if !has_levels {
+        push_unique(mut cand_ids, "baked-light")
+    }
+    let custom_ids = read_custom_bake_ids(mut ctx)?
+    for i in 0u64..custom_ids.len() { push_unique(mut cand_ids, custom_ids[i]) }
+
+    // Fetch all existing light asset records + any stored headers needed for stale diffs up-front!
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..cand_ids.len() {
+        let aid = cand_ids[i]
+        let .Some(atxt) = ctx.record("assets/${aid}.asset.json")? else { continue }
+        let .Ok(av) = (try std.json.Value.parse(atxt)) else { continue }
+        let fmt = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if fmt != BAKED_LIGHT_FORMAT { continue }
+        let dig = match av.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let .Some(sv) = av.get_view("settings") else { continue }
+        let .Some(st) = BakeSettings.from_json(sv.to_owned()) else { continue }
+
+        let now_around_opt: Option<pe_codec.SortedMap<str>> = if streamed {
+            .None
+        } else {
+            match (try scope_project_level(loaded.project, st.level.clone())) {
+                .Ok((_, sc)) => .Some(compute_around(
+                    sc, loaded.raw_game, loaded.raw_scene,
+                    loaded.material_texts, loaded.instance_texts, loaded.function_texts, loaded.asset_texts,
+                ))
+                .Err(_) => .None
+            }
+        }
+        let holds = match now_around_opt {
+            .Some(na) => fingerprint_around(na) == st.around_digest
+            .None => false
+        }
+
+        let row = std.json.object()
+        row.push("asset", j_str(aid))
+        row.push("level", match st.level { .Some(l) => j_str(l), .None => .Null })
+        row.push("holds", j_bool(holds))
+        row.push("texelsPerMeter", j_f32(st.ask.texels_per_meter))
+        row.push("trace", st.trace.to_json())
+        if (try std.json.Value.parse(st.report_json)) is .Ok(.Object { keys, values }) {
+            for k in 0u64..keys.len() { row.push(keys[k].clone(), values[k].clone()) }
+        }
+
+        if !holds {
+            let changed_list = match now_around_opt {
+                .None => {
+                    let v = Vec.with_capacity<str>(1u64)
+                    v.push("the level (gone or streamed)")
+                    move v
+                }
+                .Some(na) => {
+                    match ctx.stored(dig, BAKED_LIGHT_FORMAT)? {
+                        .Some(raw_bytes) => match (try Kept.describe(raw_bytes.view_of())) {
+                            .Ok(desc) => diff_around(desc.around, na)
+                            .Err(_) => {
+                                let v = Vec.with_capacity<str>(1u64)
+                                v.push("the baked light file is damaged")
+                                move v
+                            }
+                        }
+                        .None => {
+                            let v = Vec.with_capacity<str>(1u64)
+                            v.push("the baked light file is missing")
+                            move v
+                        }
+                    }
+                }
+            }
+            row.push("changes", j_u64(changed_list.len()))
+            let shown = Vec.new<std.json.Value>()
+            let lim = if changed_list.len() < 24u64 { changed_list.len() } else { 24u64 }
+            for ci in 0u64..lim { shown.push(j_str(changed_list[ci])) }
+            row.push("changed", j_list(shown))
+        }
+        rows.push(row.finish())
+    }
+
+    let out = std.json.object()
+    out.push("revision", j_str(ctx.revision))
+    out.push("bakes", j_list(rows))
+    out.finish().encode()
+}

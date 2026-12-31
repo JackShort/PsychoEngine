@@ -1,0 +1,277 @@
+/// The fixed bodies that queries keep between two ticks.
+namespace world
+
+priv struct BodyHasher {
+    a: u64
+    b: u64
+}
+
+@deterministic
+priv fn BodyHasher.new() -> BodyHasher {
+    BodyHasher { a: 14695981039346656037u64, b: 11400714819323198485u64 }
+}
+
+@deterministic @inline
+priv fn BodyHasher.mix(mut h: BodyHasher, v: u64) {
+    h.a = (h.a ^ v).wrapping_mul(1099511628211u64)
+    h.b = (h.b ^ v.wrapping_add(11400714819323198485u64)).wrapping_mul(6364136223846793005u64) ^ (h.a >> 32u64)
+}
+
+@deterministic @inline
+priv fn BodyHasher.mix_f32(mut h: BodyHasher, x: f32) {
+    h.mix(std.f32.canonicalize_nan(zero_f32(x)).to_bits().to_u64())
+}
+
+@deterministic @inline
+priv fn BodyHasher.mix_f32x3(mut h: BodyHasher, v: [f32; 3]) {
+    h.mix_f32(v[0u64]); h.mix_f32(v[1u64]); h.mix_f32(v[2u64])
+}
+
+@deterministic
+priv fn BodyHasher.mix_str(mut h: BodyHasher, s: str) {
+    let n = s.len()
+    h.mix(n)
+    for i in 0u64..n { h.mix(s.byte(i).to_u64()) }
+}
+
+@deterministic
+priv fn BodyHasher.mix_opt_str(mut h: BodyHasher, s: Option<str>) {
+    match s {
+        .None => h.mix(0u64)
+        .Some(v) => { h.mix(1u64); h.mix_str(v) }
+    }
+}
+
+@deterministic
+priv fn BodyHasher.mix_shape(mut h: BodyHasher, s: Shape) {
+    match s {
+        .Sphere { radius } => { h.mix(1u64); h.mix_f32(radius) }
+        .Box { half_extents } => { h.mix(2u64); h.mix_f32x3(half_extents) }
+        .Capsule { radius, half_height } => { h.mix(3u64); h.mix_f32(radius); h.mix_f32(half_height) }
+        .Cylinder { radius, half_height, center, axis } => {
+            h.mix(4u64); h.mix_f32(radius); h.mix_f32(half_height); h.mix_f32x3(center); h.mix_f32x3(axis)
+        }
+        .Cone { radius, half_height, center, axis } => {
+            h.mix(5u64); h.mix_f32(radius); h.mix_f32(half_height); h.mix_f32x3(center); h.mix_f32x3(axis)
+        }
+        .Mesh { vertices, triangles } => {
+            h.mix(6u64)
+            h.mix(vertices.len())
+            for i in 0u64..vertices.len() { h.mix_f32x3(vertices[i]) }
+            h.mix(triangles.len())
+            for i in 0u64..triangles.len() {
+                let t = triangles[i]
+                h.mix(t[0u64].to_u64() | (t[1u64].to_u64() << 16u64) | (t[2u64].to_u64() << 32u64))
+            }
+        }
+        .Convex { vertices, triangles } => {
+            h.mix(7u64)
+            h.mix(vertices.len())
+            for i in 0u64..vertices.len() { h.mix_f32x3(vertices[i]) }
+            h.mix(triangles.len())
+            for i in 0u64..triangles.len() {
+                let t = triangles[i]
+                h.mix(t[0u64].to_u64() | (t[1u64].to_u64() << 16u64) | (t[2u64].to_u64() << 32u64))
+            }
+        }
+        .Compound { parts } => {
+            h.mix(8u64)
+            h.mix(parts.len())
+            for i in 0u64..parts.len() { h.mix_shape(parts[i]) }
+        }
+    }
+}
+
+@deterministic
+priv fn hash_body(b: Body) -> [u64; 2] {
+    let h = BodyHasher.new()
+    let kind_tag: u64 = match b.kind { .Static => 1u64, .Dynamic => 2u64, .Kinematic => 3u64 }
+    h.mix(kind_tag)
+    h.mix_shape(b.shape)
+    h.mix(if b.enabled { 1u64 } else { 0u64 })
+    h.mix(if b.sensor { 1u64 } else { 0u64 })
+    h.mix(b.layer.to_u64())
+    h.mix(b.mask.to_u64())
+    h.mix(b.group.to_u64())
+    h.mix(if b.terrain { 1u64 } else { 0u64 })
+    h.mix_f32(b.mass)
+    match b.inertia {
+        .None => h.mix(0u64)
+        .Some(v) => { h.mix(1u64); h.mix_f32x3(v) }
+    }
+    match b.inertia_orientation {
+        .None => h.mix(0u64)
+        .Some(q) => {
+            h.mix(1u64)
+            h.mix_f32(q[0u64]); h.mix_f32(q[1u64]); h.mix_f32(q[2u64]); h.mix_f32(q[3u64])
+        }
+    }
+    h.mix_f32x3(b.center_of_mass)
+    h.mix_f32(b.friction)
+    h.mix_f32(b.restitution)
+    h.mix_f32(b.gravity_scale)
+    h.mix_f32(b.linear_damping)
+    h.mix_f32(b.angular_damping)
+    h.mix_f32x3(b.velocity)
+    h.mix_f32x3(b.angular_velocity)
+    h.mix(if b.lock_rotation { 1u64 } else { 0u64 })
+    h.mix(if b.ccd { 1u64 } else { 0u64 })
+    h.mix(if b.can_sleep { 1u64 } else { 0u64 })
+    h.mix_f32(b.buoyancy)
+    h.mix_opt_str(b.surface)
+    h.mix(b.part_surfaces.len())
+    for i in 0u64..b.part_surfaces.len() { h.mix_opt_str(b.part_surfaces[i]) }
+    h.mix(b.surfaces.len())
+    for i in 0u64..b.surfaces.len() { h.mix_str(b.surfaces[i]) }
+    h.mix(b.triangle_surfaces.len())
+    for i in 0u64..b.triangle_surfaces.len() { h.mix(b.triangle_surfaces[i].to_u64()) }
+    h.mix(b.triangle_sections.len())
+    for i in 0u64..b.triangle_sections.len() { h.mix(b.triangle_sections[i].to_u64()) }
+    h.mix(if b.separate_sections { 1u64 } else { 0u64 })
+    h.mix(b.uvs.len())
+    for i in 0u64..b.uvs.len() { h.mix_f32(b.uvs[i][0u64]); h.mix_f32(b.uvs[i][1u64]) }
+    h.mix_opt_str(b.frame)
+    [h.a, h.b]
+}
+
+/// Snapshot of one enabled static body retained in `ProbeFixed` so isolated edits can reuse
+/// unchanged occlusion bounds without rebuilding the full town BVH (`query_index.rs::Fixed`).
+pub struct ProbeFixedRow {
+    pub id: str
+    pub body_ref: BodyRef
+    pub shape_version: u64
+    pub layer: u32
+    pub mask: u32
+    pub group: u32
+    /// The definition itself: a wall that nobody rebuilt since still shares it.
+    pub body: std.Cow<Body>
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+priv fn ProbeFixedRow.matches(row: ProbeFixedRow, w: Physics, e: BodyEntry) -> bool {
+    if row.translation != e.pose.translation || row.rotation != e.pose.rotation { return false }
+    if row.layer != e.body.view().layer || row.mask != e.body.view().mask || row.group != e.body.view().group { return false }
+    let cur_ref = BodyRef { index: e.index, generation: w.indices.view().generations[e.index.to_u64()] }
+    let cur_ver = w.shape_version(e.id)
+    if row.body_ref == cur_ref && row.shape_version == cur_ver { return true }
+    row.body.shares(e.body) || row.body == e.body
+}
+
+/// Cached static-body BVH retained across sparse edits for acoustic and occlusion probes
+/// (`crates/world/src/physics/query_index.rs::Fixed`).
+pub struct ProbeFixed {
+    /// `0` when unbuilt; incremented on each rebuild so clones share the same generation until rebuilt.
+    pub generation: u64
+    pub plane: Option<Plane>
+    pub rows: Vec<ProbeFixedRow>
+    pub bvh: QueryBvh
+}
+
+pub fn ProbeFixed.empty() -> ProbeFixed {
+    ProbeFixed {
+        generation: 0u64
+        plane: .None
+        rows: Vec.new<ProbeFixedRow>()
+        bvh: QueryBvh.empty()
+    }
+}
+
+/// Returns `.Some(remap)` when `pf` matches `w`'s current enabled static bodies exactly
+/// (`crates/world/src/physics/query_index.rs::Fixed::holds`), enabling zero-rebuild reuse across
+/// cloned snapshots while detaching cleanly on any edit (`99e355b26`).
+fn ProbeFixed.exact_remap(pf: ProbeFixed, w: Physics) -> Option<Vec<u32>> {
+    if pf.generation == 0u64 || pf.plane != w.config.plane { return .None }
+    let old_len = pf.rows.len()
+    let remap = Vec.with_capacity<u32>(old_len)
+    let oi = 0u64
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i].view()
+        if !e.pose.enabled || !(e.body.view().kind is .Static) { continue }
+        if oi >= old_len || pf.rows[oi].id != e.id || !pf.rows[oi].matches(w, e) {
+            return .None
+        }
+        remap.push(i.to_u32())
+        oi += 1u64
+    }
+    if oi != old_len { return .None }
+    .Some(move remap)
+}
+
+/// Whether `pf` matches `w`'s enabled static bodies exactly (`query_index.rs::Fixed::holds`).
+pub fn ProbeFixed.holds(pf: ProbeFixed, w: Physics) -> bool {
+    pf.exact_remap(w) is .Some(_)
+}
+
+/// Adopts a warmed `ProbeFixed` snapshot built by another listener/frame when `w` has not yet
+/// built its own tree (`crates/world/src/physics/query_index.rs::FixedCache`, ER-113 `99e355b26`).
+/// Every reader still validates the tree against its own snapshot; a rebuild detaches only `w`.
+pub fn Physics.adopt_probe_fixed(mut w: Physics, warmed: std.Cow<ProbeFixed>) {
+    if w.probe_fixed.view().generation == 0u64 && warmed.view().generation > 0u64 {
+        w.probe_fixed = warmed.clone()
+    }
+}
+
+/// Match the saved static bodies while collecting the mobile bodies.
+/// A changed or new wall joins the latter, with its current bounds
+/// (`crates/world/src/physics/query_index.rs::Fixed::for_probes`).
+fn ProbeFixed.for_probes(pf: ProbeFixed, w: Physics) -> Option<QueryIndex> {
+    if pf.generation == 0u64 || pf.plane != w.config.plane { return .None }
+    // Limit both the size of the temporary tree and the number of
+    // defunct walls retained by the old one. Rebuild after larger edits.
+    let old_len = pf.rows.len()
+    let limit = old_len / 8u64
+    let oi = 0u64
+    let remap = Vec.with_capacity<u32>(old_len)
+    let moving = Vec.new<QueryBvhItem>()
+    let changed = Vec.new<str>()
+    let gone = 0u64
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i].view()
+        if !e.pose.enabled { continue }
+        if e.body.view().kind is .Static {
+            let same = false
+            while oi < old_len {
+                match pe_codec.cmp_str_bytes(pf.rows[oi].id, e.id) {
+                    .Less => {
+                        remap.push(NO_PROBE_ENTRY)
+                        oi += 1u64
+                        gone += 1u64
+                    }
+                    .Equal => {
+                        same = pf.rows[oi].matches(w, e)
+                        remap.push(if same { i.to_u32() } else { NO_PROBE_ENTRY })
+                        oi += 1u64
+                        break
+                    }
+                    .Greater => break
+                }
+            }
+            if same { continue }
+            changed.push(e.id.clone())
+            if gone + changed.len() > limit { return .None }
+        }
+        moving.push(QueryBvhItem { bounds: e.bounds_in(pf.plane), entry_idx: i.to_u32() })
+    }
+    let trailing = old_len - oi
+    let edits = gone + changed.len() + trailing
+    if edits > limit { return .None }
+    while oi < old_len {
+        remap.push(NO_PROBE_ENTRY)
+        oi += 1u64
+    }
+    .Some(QueryIndex {
+        trees: true
+        fixed_kept: false
+        resting_kept: false
+        probe_kept: true
+        probe_generation: pf.generation
+        changed: if edits != 0u64 { .Some(move changed) } else { .None }
+        probe_remap: move remap
+        fixed: QueryBvh.empty()
+        resting: QueryBvh.empty()
+        rest: QueryBvh.build(move moving)
+        bodies: w.entries.len()
+        plane: pf.plane
+    })
+}

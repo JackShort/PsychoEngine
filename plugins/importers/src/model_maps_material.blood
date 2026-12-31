@@ -1,0 +1,346 @@
+/// Cooks one source material into a finish and its map streams.
+namespace pe_importers
+
+// ============================================================================
+// 4. Full Material Cooker (`PbrMaterial` + `settings` -> `art.Finish` + maps + groom)
+// ============================================================================
+
+pub struct CookedMaterialEntry {
+    pub finish: art.Finish
+    pub groom: Option<GroomSetting>
+    pub pigment: Option<GroomPigment>
+    pub relief_report: Option<(str, std.json.Value)>
+}
+
+pub fn cook_pbr_material(
+    pm: PbrMaterial,
+    images: [EmbeddedImage],
+    mut img_cache: ModelImageCache,
+    mut pool: ModelMapPool,
+    settings: std.json.Value,
+) -> CookedMaterialEntry fails { ImportError } {
+    cook_scene_pbr_material(pm, images, mut img_cache, mut pool, settings, .None)?
+}
+
+fn cook_scene_pbr_material(
+    pm: PbrMaterial,
+    images: [EmbeddedImage],
+    mut img_cache: ModelImageCache,
+    mut pool: ModelMapPool,
+    settings: std.json.Value,
+    scene: Option<view ImportedScene>,
+) -> CookedMaterialEntry fails { ImportError } {
+    let name = pm.name.clone()
+    let fin = art.Finish {}
+    fin.color = [
+        pe_math.f32_clamp(pm.base_color[0u64], 0.0f32, 1.0f32),
+        pe_math.f32_clamp(pm.base_color[1u64], 0.0f32, 1.0f32),
+        pe_math.f32_clamp(pm.base_color[2u64], 0.0f32, 1.0f32),
+        pe_math.f32_clamp(pm.base_color[3u64], 0.0f32, 1.0f32),
+    ]
+    // The texture average multiplies the base colour. A missing texture is white.
+    fin.average = [1.0f32; 3]
+    fin.roughness = pe_math.f32_clamp(pm.roughness, 0.0f32, 1.0f32)
+    fin.metallic = pe_math.f32_clamp(pm.metallic, 0.0f32, 1.0f32)
+    fin.glow = [
+        pe_math.f32_clamp(pm.emissive[0u64], 0.0f32, 4096.0f32),
+        pe_math.f32_clamp(pm.emissive[1u64], 0.0f32, 4096.0f32),
+        pe_math.f32_clamp(pm.emissive[2u64], 0.0f32, 4096.0f32),
+    ]
+    fin.blend = pm.alpha_mode == .Blend
+    fin.cutoff = if pm.alpha_mode == .Mask { pe_math.f32_clamp(pm.alpha_cutoff, 0.0f32, 1.0f32) } else { 0.0f32 }
+    fin.material_ref = match pm.material_ref { .Some(r) => .Some(r.clone()), .None => .None }
+
+    // 1. glTF KHR extensions -> `world.Shading` (`origin/main:gltf_scene.rs:270-314`).
+    let clamped_ior = pe_math.f32_clamp(pm.ior, 1.0f32, 2.5f32)
+    if pm.transmission > 0.0f32 {
+        fin.shading = .Some(world.Shading {
+            family: .Glass
+            weight: pe_math.f32_clamp(pm.transmission, 0.0f32, 1.0f32)
+            roughness: fin.roughness
+            ior: clamped_ior
+        })
+    } else if pm.clearcoat > 0.0f32 {
+        fin.shading = .Some(world.Shading {
+            family: .Clearcoat
+            weight: pe_math.f32_clamp(pm.clearcoat, 0.0f32, 1.0f32)
+            roughness: pe_math.f32_clamp(pm.clearcoat_roughness, 0.0f32, 1.0f32)
+            ior: clamped_ior
+        })
+    }
+
+    let opaque = pm.alpha_mode == .Opaque || (pm.alpha_mode == .Mask && fin.cutoff == 0.0f32)
+    if opaque { fin.color[3u64] = 1.0f32 }
+    let has_alpha = !opaque
+
+    // 2. Apply model-wide & per-material settings overrides (priority: settings.materials[name] > carried > settings).
+    if settings.get_view("roughness") is .Some(rv) {
+        if mo_json_f64_opt(rv.to_owned()) is .Some(rf) {
+            fin.roughness = pe_math.f32_clamp(rf.to_f32(), 0.0f32, 1.0f32)
+        }
+    }
+    if settings.get_view("metallic") is .Some(mv) {
+        if mo_json_f64_opt(mv.to_owned()) is .Some(mf) {
+            fin.metallic = pe_math.f32_clamp(mf.to_f32(), 0.0f32, 1.0f32)
+        }
+    }
+    if settings.get_view("emission") is .Some(ev) {
+        if mo_json_f64_opt(ev.to_owned()) is .Some(ef) {
+            let e = pe_math.f32_clamp(ef.to_f32(), 0.0f32, 4096.0f32)
+            fin.glow = [e, e, e]
+        }
+    }
+
+    // Shading override (explicit per-material > carried > model-wide)
+    let shading_val_opt: Option<std.json.Value> = if mo_has_explicit_mat_option(settings, name, "shading") {
+        mo_mat_option(settings, name, "shading")
+    } else if pm.carried_shading_json is .Some(cs) {
+        match try std.json.Value.parse(cs) { .Ok(v) => .Some(move v), .Err(_) => .None }
+    } else {
+        match settings.get_view("shading") { .Some(v) => .Some(v.to_owned()), .None => .None }
+    }
+    if shading_val_opt is .Some(sv) {
+        let has_explicit_rough = sv.get_view("roughness") is .Some(_)
+        fin.shading = mo_parse_shading_value(move sv)?
+        if fin.shading is .Some(sh) && sh.family == .Skin && sh.weight > 0.0f32 && has_explicit_rough {
+            fin.roughness = sh.roughness
+        }
+    }
+
+    // Groom setting (explicit per-material > carried > model-wide; only grows on Hair family)
+    let is_hair = match fin.shading { .Some(sh) => sh.family == .Hair, .None => false }
+    let explicit_groom = mo_has_explicit_mat_option(settings, name, "groom")
+    let groom_val_opt: Option<std.json.Value> = if explicit_groom {
+        mo_mat_option(settings, name, "groom")
+    } else if pm.carried_groom_json is .Some(cg) {
+        match try std.json.Value.parse(cg) { .Ok(v) => .Some(move v), .Err(_) => .None }
+    } else {
+        match settings.get_view("groom") { .Some(v) => .Some(v.to_owned()), .None => .None }
+    }
+    let groom_opt: Option<GroomSetting> = match groom_val_opt {
+        .Some(gv) => GroomSetting.parse(gv)?
+        .None => .None
+    }
+    if !is_hair && groom_opt is .Some(_) && (explicit_groom || pm.carried_groom_json is .Some(_)) {
+        fail .ValidationFailed { reason: "groom grows on a material of the hair family" }
+    }
+    if !is_hair { groom_opt = .None }
+
+    // Wetness, loadEarly, material ref, cutoff overrides
+    if mo_has_explicit_mat_option(settings, name, "wetness") {
+        if mo_mat_option(settings, name, "wetness") is .Some(wv) {
+            if wv is .Null { fin.wetness = 1.0f32 }
+            else if mo_json_f64_opt(wv) is .Some(wf) && wf >= 0.0 && wf <= 1.0 { fin.wetness = wf.to_f32() }
+            else { fail .ValidationFailed { reason: "wetness must be in 0..1 or null" } }
+        }
+    } else if pm.carried_wetness is .Some(cw) {
+        fin.wetness = pe_math.f32_clamp(cw, 0.0f32, 1.0f32)
+    } else if settings.get_view("wetness") is .Some(wv) {
+        if wv is .Null { fin.wetness = 1.0f32 }
+        else if mo_json_f64_opt(wv.to_owned()) is .Some(wf) && wf >= 0.0 && wf <= 1.0 { fin.wetness = wf.to_f32() }
+    }
+
+    if mo_has_explicit_mat_option(settings, name, "loadEarly") {
+        if mo_mat_option(settings, name, "loadEarly") is .Some(lv) {
+            let .Some(lb) = lv.as_bool() else { fail .ValidationFailed { reason: "loadEarly must be a boolean" } }
+            fin.load_early = lb
+        }
+    } else if pm.carried_load_early is .Some(cl) {
+        fin.load_early = cl
+    } else if settings.get_view("loadEarly") is .Some(lv) {
+        if lv.as_bool() is .Some(lb) { fin.load_early = lb }
+    }
+
+    if mo_mat_option(settings, name, "material") is .Some(mref_v) {
+        if mref_v is .Null { fin.material_ref = .None }
+        else if mref_v.as_str() is .Some(ms) { fin.material_ref = .Some(ms.clone()) }
+        else { fail .ValidationFailed { reason: "materials.${name}.material must be a string or null" } }
+    }
+
+    if mo_mat_option(settings, name, "cutoff") is .Some(cv) {
+        let .Some(cf) = mo_json_f64_opt(cv) else { fail .ValidationFailed { reason: "cutoff must be in 0..1" } }
+        if cf < 0.0 || cf > 1.0 { fail .ValidationFailed { reason: "cutoff must be in 0..1" } }
+        fin.cutoff = cf.to_f32()
+        has_alpha = cf > 0.0
+        fin.blend = false
+        if cf == 0.0 { fin.color[3u64] = 1.0f32 }
+    }
+    if has_alpha && !fin.blend && fin.cutoff == 0.0f32 {
+        fin.cutoff = 0.5f32
+    }
+
+    // 3. Relief configuration (`relief`, `heightMm`)
+    let living = match fin.shading {
+        .Some(sh) => sh.family == .Skin || sh.family == .Hair
+        .None => false
+    }
+    let want_relief = if mo_has_explicit_mat_option(settings, name, "relief") {
+        match mo_mat_option(settings, name, "relief") {
+            .Some(rv) => match rv.as_bool() { .Some(b) => b, .None => fail .ValidationFailed { reason: "relief must be a boolean" } }
+            .None => true
+        }
+    } else if pm.carried_relief is .Some(cr) {
+        cr
+    } else if settings.get_view("relief") is .Some(rv) {
+        match rv.as_bool() { .Some(b) => b, .None => fail .ValidationFailed { reason: "relief must be a boolean" } }
+    } else {
+        true
+    }
+
+    let max_mm = art.MAX_RELIEF_M.to_f64() * 1000.0
+    let height_mm: f32 = if mo_has_explicit_mat_option(settings, name, "heightMm") {
+        match mo_mat_option(settings, name, "heightMm") {
+            .Some(hv) => {
+                let .Some(hf) = mo_json_f64_opt(hv) else { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
+                if hf < 0.0 || hf > max_mm { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
+                hf.to_f32()
+            }
+            .None => RELIEF_DEFAULT_HEIGHT_MM
+        }
+    } else if pm.height_mm is .Some(ch) {
+        if ch < 0.0f32 || ch.to_f64() > max_mm { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
+        ch
+    } else if settings.get_view("heightMm") is .Some(hv) {
+        let .Some(hf) = mo_json_f64_opt(hv.to_owned()) else { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
+        if hf < 0.0 || hf > max_mm { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
+        hf.to_f32()
+    } else {
+        RELIEF_DEFAULT_HEIGHT_MM
+    }
+
+    // 4. Texture edge / virtual / flipGreen / gain / foliage options
+    let cap = mo_texture_edge(settings, name)?
+    let force_virtual = match mo_mat_option(settings, name, "virtual") {
+        .Some(vv) => vv.as_bool() ?? false
+        .None => false
+    }
+    let flip_green = mo_json_bool(settings, "flipGreen", false)
+    let gain = pe_math.f32_clamp(mo_json_f32(settings, "gain", 1.0f32), 0.05f32, 4.0f32)
+    let foliage = match mo_mat_option(settings, name, "foliage") {
+        .Some(fv) => match fv.as_bool() { .Some(b) => b, .None => fail .ValidationFailed { reason: "foliage must be a boolean" } }
+        .None => has_alpha && mo_is_foliage_name(name)
+    }
+
+    // 5. Decode bound embedded images (cached per image index)
+    let color_img = img_cache.get_or_decode(images, pm.base_color_tex)?
+    let normal_img = img_cache.get_or_decode(images, pm.normal_tex)?
+    let orm_img = img_cache.get_or_decode(images, pm.metallic_roughness_tex)?
+    let ao_img = img_cache.get_or_decode(images, pm.occlusion_tex)?
+    let emissive_img = img_cache.get_or_decode(images, pm.emissive_tex)?
+    let height_img = img_cache.get_or_decode(images, pm.height_tex)?
+    let aniso_img = img_cache.get_or_decode(images, pm.anisotropy_tex)?
+
+    let has_aniso = pm.anisotropy_strength > 0.0f32 || aniso_img is .Some(_)
+    let mapped = color_img is .Some(_) || normal_img is .Some(_) || orm_img is .Some(_) || ao_img is .Some(_)
+    let use_relief = (mapped || height_img is .Some(_) || has_aniso)
+        && want_relief
+        && !living
+        && (ao_img is .Some(_) || height_img is .Some(_) || has_aniso)
+
+    // 6. Encode primary colour + response texture stream into `pool`
+    let colour_virtual_edge: Option<u32> = .None
+    let pigment_opt: Option<GroomPigment> = .None
+    let relief_report: Option<(str, std.json.Value)> = .None
+
+    if mapped || use_relief {
+        let flags = art.MAT_FLAG_MODEL
+        if has_alpha { flags = flags | art.MAT_FLAG_ALPHA }
+        if foliage { flags = flags | art.MAT_FLAG_LEAVES }
+        if has_alpha && !fin.blend && fin.cutoff > 0.0f32 {
+            flags = flags | art.mat_cutout_flags(fin.cutoff / pe_math.f32_max(fin.color[3u64], 1e-8f32))
+        }
+        // When `use_relief`, occlusion moves to the relief map instead of baking into colour.
+        let color_ao_v: Option<view DecodedModelImage> = if use_relief {
+            .None
+        } else {
+            match ao_img { .Some(a) => .Some(a), .None => .None }
+        }
+        let color_v: Option<view DecodedModelImage> = match color_img { .Some(c) => .Some(c), .None => .None }
+        let normal_v: Option<view DecodedModelImage> = match normal_img { .Some(nm) => .Some(nm), .None => .None }
+        let orm_v: Option<view DecodedModelImage> = match orm_img { .Some(om) => .Some(om), .None => .None }
+        let usage = if has_alpha && !fin.blend && fin.cutoff > 0.0f32
+            && scene is .Some(source) && pm.base_color_tex is .Some(tex) {
+            CutoutUsage.for_image(source, tex.image_index)
+        } else { CutoutUsage {} }
+        let (raw_stream, v_edge) = mo_encode_pbr_stream(
+            color_v, normal_v, orm_v, color_ao_v, flags, cap, force_virtual, flip_green, gain, false,
+            usage, pm.normal_scale, pm.occlusion_strength,
+        )?
+        // Use the texels the player sees, including the colour codec.
+        let tiers = art.parse_material_stream(raw_stream.view_of()) catch {
+            e => fail .InvalidData { reason: "missing model texture fallback: ${e}" }
+        }
+        let tile = art.decode_material_tile(raw_stream.view_of(), tiers[0u64]) catch {
+            e => fail .InvalidData { reason: "invalid model texture fallback: ${e}" }
+        }
+        fin.average = art.mean_color_weighted(tile.color.view_of(), true)
+        colour_virtual_edge = v_edge
+        if groom_opt is .Some(_) {
+            if color_img is .Some(ci) {
+                let sq = mo_shrink_to_edge(ci, 128u32)
+                let sq_w = mo_min_u32(sq.width, 128u32)
+                let sq_rgba = if sq.width == sq_w && sq.height == sq_w {
+                    move sq.rgba
+                } else {
+                    mo_resize_rgba(sq.rgba.view_of(), sq.width, sq.height, sq_w, sq_w)
+                }
+                pigment_opt = GroomPigment.reduce(sq_rgba.view_of(), sq_w, 128u32)
+            }
+        }
+        let layer_idx = pool.insert(move raw_stream)?
+        fin.texture = .Some(layer_idx)
+
+        // 7. Encode companion relief map (`MAT1` + optional 4-plane `MVP1` virtual pages)
+        if use_relief {
+            let r_ao_v: Option<view DecodedModelImage> = match ao_img { .Some(a) => .Some(a), .None => .None }
+            let r_h_v: Option<view DecodedModelImage> = match height_img { .Some(h) => .Some(h), .None => .None }
+            let r_an_v: Option<view DecodedModelImage> = match aniso_img { .Some(a) => .Some(a), .None => .None }
+            let relief_stream = mo_encode_relief_stream(
+                r_ao_v, r_h_v, pm.anisotropy_strength, pm.anisotropy_rotation, r_an_v, colour_virtual_edge, pm.occlusion_strength,
+            )?
+            let r_idx = pool.insert(move relief_stream)?
+            fin.relief_map = .Some(r_idx)
+            let has_h = height_img is .Some(_) && height_mm > 0.0f32
+            fin.height = if has_h { height_mm * 0.001f32 } else { 0.0f32 }
+
+            let ro = std.json.object()
+            ro.push("occlusion", j_bool(ao_img is .Some(_)))
+            if has_h { ro.push("heightMm", mo_f32_json(height_mm)) } else { ro.push("heightMm", .Null) }
+            if has_aniso {
+                let ao_j = std.json.object()
+                ao_j.push("strength", mo_f32_json(pm.anisotropy_strength))
+                ao_j.push("rotation", mo_f32_json(pm.anisotropy_rotation))
+                ao_j.push("map", j_bool(aniso_img is .Some(_)))
+                ro.push("anisotropy", ao_j.finish())
+            } else {
+                ro.push("anisotropy", .Null)
+            }
+            relief_report = .Some((name.clone(), ro.finish()))
+        }
+    }
+
+    // 8. Encode emissive map (`origin/main:maps.rs:1013-1042`)
+    if emissive_img is .Some(em) {
+        let proxy = mo_shrink_to_edge(em, 512u32)
+        fin.emissive_average = .Some(art.mean_color_weighted(proxy.rgba.view_of(), false))
+        let (em_cap, em_virt) = match colour_virtual_edge {
+            .Some(_) => (cap, true)
+            .None => (if cap > 2048u32 { 512u32 } else { cap }, false)
+        }
+        let em_v: Option<view DecodedModelImage> = .Some(em)
+        let none_v: Option<view DecodedModelImage> = .None
+        let (em_stream, _ev) = mo_encode_pbr_stream(
+            em_v, none_v, none_v, none_v, art.MAT_FLAG_MODEL, em_cap, em_virt, false, 1.0f32, true,
+            CutoutUsage {}, 1.0f32, 1.0f32,
+        )?
+        let em_idx = pool.insert(move em_stream)?
+        fin.emissive_map = .Some(em_idx)
+    }
+
+    CookedMaterialEntry {
+        finish: move fin
+        groom: groom_opt
+        pigment: pigment_opt
+        relief_report
+    }
+}

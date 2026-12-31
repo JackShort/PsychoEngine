@@ -1,0 +1,541 @@
+/// The structures that the effect shaders read, and helpers that build pipelines.
+namespace pe_vfx
+
+pub const VFX_BIN_COUNT: u64 = 64u64
+pub const VFX_DEFAULT_INSTANCES: u32 = 16u32
+pub const VFX_COUNTER_WORDS: u64 = 128u64
+pub const VFX_LOOKS_WORDS: u64 = 200u64 * PLAN_EMITTERS + 4u64 * 208u64 // 4032 words = 16128 B
+pub const VFX_SURFACES_VEC4S: u64 = (PLAN_EMITTERS / 4u64) + PLAN_EMITTERS * (DECAL_FILTER_LIMIT / 4u64) // 516 vec4u = 8256 B
+pub const VFX_DEFAULT_MESH_VERTICES: u32 = 24u32 // 8-triangle octahedron default
+pub const PARTICLE_ORDER_STRETCH: u32 = 2048u32
+pub const VFX_MAX_STORAGE_BUFFER_BINDING_SIZE: u64 = 134_217_728u64 // 128 MiB WebGPU guaranteed minimum
+pub const VFX_MAX_WORKGROUPS_PER_DIM: u32 = 65_535u32              // WebGPU guaranteed minimum
+
+/// Computes the hardware-safe upper bound on GPU particle slots matching `render.rs::max_gpu_slots`.
+@deterministic
+pub fn vfx_max_gpu_slots(inst_cap: u32) -> u32 {
+    let max_storage = VFX_MAX_STORAGE_BUFFER_BINDING_SIZE
+    let by_particle = max_storage / 64u64
+    let max_words_bits = max_storage / (VFX_BIN_COUNT * 2u64 * 4u64)
+    let ic = if inst_cap > 1u32 { inst_cap.to_u64() } else { 1u64 }
+    let max_words_trails = max_storage / (ic * 4u64)
+    let mw = if max_words_bits < max_words_trails { max_words_bits } else { max_words_trails }
+    let by_words = mw * 32u64
+    let by_dispatch = VFX_MAX_WORKGROUPS_PER_DIM.to_u64() * 64u64
+    let by_layers: u64 = (0xffff_ffffu32 / 3u32).to_u64()
+    let m1 = if by_particle < by_words { by_particle } else { by_words }
+    let m2 = if m1 < by_dispatch { m1 } else { by_dispatch }
+    let m3 = if m2 < by_layers { m2 } else { by_layers }
+    let m4 = if m3 < PLAN_MAX_SLOTS.to_u64() { m3 } else { PLAN_MAX_SLOTS.to_u64() }
+    if m4 > 1u64 { m4.to_u32() } else { 1u32 }
+}
+
+// ============================================================================
+// 16 Compile-Time Verified GPU Uniform & Storage Structs (100% WGSL Lockstep)
+// Verified against all 22 untouched shaders in `plugins/vfx/shaders/*.wgsl`.
+// ============================================================================
+
+/// 1. `VfxUniform` (`std140`, 224 B) — `plugins/vfx/shaders/common.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct VfxUniformGpu {
+    pub clock: simd<f32, 4>       // (time_seconds, dt, tick_f, alpha)        @ 0
+    pub ids: simd<u32, 4>         // (tick, inst_cap, gpu_frame, flags)       @ 16
+    pub params: simd<u32, 4>      // (slots, emitters, extra0, extra1)        @ 32
+    pub eye: simd<f32, 4>         // (eye.xyz, 1.0)                           @ 48
+    pub screen: simd<f32, 4>      // (w, h, 1/w, 1/h)                         @ 64
+    pub clip_c0: simd<f32, 4>     // mat4x4f col 0                            @ 80
+    pub clip_c1: simd<f32, 4>     // mat4x4f col 1                            @ 96
+    pub clip_c2: simd<f32, 4>     // mat4x4f col 2                            @ 112
+    pub clip_c3: simd<f32, 4>     // mat4x4f col 3                            @ 128
+    pub origin: simd<f32, 4>      // floating origin offset xyz, 0            @ 144
+    pub soft_fade0: simd<f32, 4>  // emitters 0..3 softFadeDistance           @ 160
+    pub soft_fade1: simd<f32, 4>  // emitters 4..7 softFadeDistance           @ 176
+    pub soft_fade2: simd<f32, 4>  // emitters 8..11 softFadeDistance          @ 192
+    pub soft_fade3: simd<f32, 4>  // emitters 12..15 softFadeDistance         @ 208
+}
+
+/// 2. `VfxParticle` (`std430`, 64 B) — `plugins/vfx/shaders/common.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct VfxParticleGpu {
+    pub position_age: simd<f32, 4>  // @ 0
+    pub velocity_life: simd<f32, 4> // @ 16
+    pub color: simd<f32, 4>         // @ 32
+    pub data: simd<f32, 4>          // @ 48
+}
+
+/// 3. `VfxExtraGpu` (`std430`, 16 B) — `display.wgsl` / `classify.wgsl` (`prior` / `endpoints`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct VfxExtraGpu {
+    pub prev_pos_rot: simd<f32, 4>  // (prev.xyz, rotation) @ 0
+}
+
+/// 4. `VfxVeilGpu` (`std430`, 96 B = 6 * vec4f) — `plugins/vfx/shaders/veil.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct VfxVeilGpu {
+    pub a_life: simd<f32, 4>      // @ 0
+    pub b_stretch: simd<f32, 4>   // @ 16
+    pub launch_rate: simd<f32, 4> // @ 32
+    pub accel_drag: simd<f32, 4>  // @ 48
+    pub tint: simd<f32, 4>        // @ 64
+    pub cohort: simd<f32, 4>      // @ 80
+}
+
+/// 5. `VfxDisplayControlGpu` (`std430`, 272 B = 17 * vec4f) — `generate.wgsl` / `display.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct VfxDisplayControlGpu {
+    pub header: simd<f32, 4> // (age_s, owner_code, instance_tick_f, 0) @ 0
+    pub p0: simd<f32, 4>     // @ 16
+    pub p1: simd<f32, 4>     // @ 32
+    pub p2: simd<f32, 4>     // @ 48
+    pub p3: simd<f32, 4>     // @ 64
+    pub p4: simd<f32, 4>     // @ 80
+    pub p5: simd<f32, 4>     // @ 96
+    pub p6: simd<f32, 4>     // @ 112
+    pub p7: simd<f32, 4>     // @ 128
+    pub p8: simd<f32, 4>     // @ 144
+    pub p9: simd<f32, 4>     // @ 160
+    pub p10: simd<f32, 4>    // @ 176
+    pub p11: simd<f32, 4>    // @ 192
+    pub p12: simd<f32, 4>    // @ 208
+    pub p13: simd<f32, 4>    // @ 224
+    pub p14: simd<f32, 4>    // @ 240
+    pub p15: simd<f32, 4>    // @ 256
+}
+
+/// 6. `VfxTrailLinkGpu` (`std430`, 8 B = vec2u) — `link.wgsl` / `accumulate.wgsl` / `trail.wgsl`.
+@repr(C, nopad)
+@align(8)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct VfxTrailLinkGpu {
+    pub pair: simd<u32, 2> // (prev/next or prev/arc_len_bits) @ 0
+}
+
+/// 7. `Simulated` (`std430`, 48 B = 3 * vec4f) — `particles.wgsl` / `emission.wgsl` / `particle_order.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct VfxParticleSpriteGpu {
+    pub pos: simd<f32, 4>   // (xyz, radius) @ 0
+    pub color: simd<f32, 4> // (rgb, opacity) @ 16
+    pub shape: simd<f32, 4> // (kind, angle, seed, ratio) @ 32
+}
+
+/// 8. `SourceBlock` (`std430`, 176 B = 11 * vec4) — `plugins/vfx/shaders/emission.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct SourceBlockGpu {
+    pub indices: simd<u32, 4>      // @ 0
+    pub schedule: simd<u32, 4>     // @ 16
+    pub trail: simd<u32, 4>        // @ 32
+    pub origin: simd<f32, 4>       // @ 48
+    pub volume: simd<f32, 4>       // @ 64
+    pub velocity: simd<f32, 4>     // @ 80
+    pub spread: simd<f32, 4>       // @ 96
+    pub acceleration: simd<f32, 4> // @ 112
+    pub color: simd<f32, 4>        // @ 128
+    pub size: simd<f32, 4>         // @ 144
+    pub response: simd<f32, 4>     // @ 160
+}
+
+/// 9. `TrailSample` (`std430`, 64 B = 4 * vec4) — `plugins/vfx/shaders/emission.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct TrailSampleGpu {
+    pub pos_time: simd<f32, 4> // @ 0
+    pub rot: simd<f32, 4>      // @ 16
+    pub color: simd<f32, 4>    // @ 32
+    pub counts: simd<u32, 4>   // @ 48
+}
+
+/// 10. `Statistics` (`std430`, 32 B = 8 * atomic<u32>) — `plugins/vfx/shaders/emission.wgsl`.
+@repr(C, nopad)
+@align(4)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct ParticleStatsGpu {
+    pub evaluated: u32   // @ 0
+    pub hit: u32         // @ 4
+    pub submerged: u32   // @ 8
+    pub in_view: u32     // @ 12
+    pub scene_hit: u32   // @ 16
+    pub sub_spawned: u32 // @ 20
+    pub sub_cursor: u32  // @ 24
+    pub reserved: u32    // @ 28
+}
+
+/// 11. `SimEmitter` (`std430`, 224 B = 14 * vec4) — `plugins/vfx/shaders/emission.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct SimEmitterGpu {
+    pub slot_info: simd<u32, 4>    // @ 0
+    pub ribbon_info: simd<u32, 4>  // @ 16
+    pub origin_life: simd<f32, 4>  // @ 32
+    pub air: simd<f32, 4>          // @ 48
+    pub accel_rain: simd<f32, 4>   // @ 64
+    pub size_spin: simd<f32, 4>    // @ 80
+    pub turb_floor: simd<f32, 4>   // @ 96
+    pub collide_cfg: simd<f32, 4>  // @ 112
+    pub attr_pos: simd<f32, 4>     // @ 128
+    pub attr_axis: simd<f32, 4>    // @ 144
+    pub attr_weights: simd<f32, 4> // @ 160
+    pub sub_color: simd<f32, 4>    // @ 176
+    pub sub_cfg: simd<f32, 4>      // @ 192
+    pub carry: simd<f32, 4>        // @ 208
+}
+
+/// 12. `ParticleState` (`std430`, 80 B = 5 * vec4) — `plugins/vfx/shaders/emission.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct ParticleStateGpu {
+    pub pos_age: simd<f32, 4>       // @ 0
+    pub vel_life: simd<f32, 4>      // @ 16
+    pub color_alpha: simd<f32, 4>   // @ 32
+    pub state_meta: simd<u32, 4>    // @ 48
+    pub prev_pos_size: simd<f32, 4> // @ 64
+}
+
+/// 13. `SimStepParams` (`std140`, 64 B = 4 * vec4) — `plugins/vfx/shaders/emission.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct SimStepParamsGpu {
+    pub dt_time: simd<f32, 4> // @ 0
+    pub counts: simd<u32, 4>  // @ 16
+    pub offsets: simd<u32, 4> // @ 32
+    pub shift: simd<f32, 4>   // @ 48
+}
+
+/// 14. `Sheet` (`std430`, 80 B = 5 * vec4) — `plugins/vfx/shaders/particle_sheet_table.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct SheetGpu {
+    pub cells: simd<f32, 4> // @ 0
+    pub play: simd<f32, 4>  // @ 16
+    pub form: simd<f32, 4>  // @ 32
+    pub fire: simd<f32, 4>  // @ 48
+    pub ids: simd<u32, 4>   // @ 64
+}
+
+/// 15. `SceneNode` (`std430`, 48 B = 3 * vec4f) — `plugins/vfx/shaders/emission.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct SceneNodeGpu {
+    pub lo: simd<f32, 4>          // @ 0
+    pub hi: simd<f32, 4>          // @ 16
+    pub reflectance: simd<f32, 4> // @ 32
+}
+
+/// 16. `merge` uniform (`std140`, 16 B = vec4u) — `plugins/vfx/shaders/particle_order.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct OrderMergeUniformGpu {
+    pub block_gap: simd<u32, 4> // (block, gap, 0, 0) @ 0
+}
+
+// ============================================================================
+// GPU Pass Helpers, Default Octahedron Mesh & Bitonic Order Schedule
+// ============================================================================
+
+/// Returns the even pass count for ping-pong ribbon arc-length accumulation (A -> B -> A).
+@deterministic
+pub fn accumulate_passes(slots: u32) -> u32 {
+    let target = if slots > 1u32 { slots.to_u64() } else { 1u64 }
+    let span: u64 = 1u64
+    let passes: u32 = 0u32
+    while span < target {
+        span = span * 8u64
+        passes += 1u32
+    }
+    let p = if passes < 2u32 { 2u32 } else { passes }
+    if (p & 1u32) != 0u32 { p + 1u32 } else { p }
+}
+
+/// Bitonic sort merge steps joining `STRETCH = 2048`-entry sorted stretches (`emission.rs::merges`).
+@deterministic
+pub fn particle_order_merges(count: u32) -> Vec<[u32; 2]> {
+    let steps = Vec.new<[u32; 2]>()
+    let block = PARTICLE_ORDER_STRETCH
+    while block < count {
+        block = block * 2u32
+        let gap = block / 2u32
+        while gap >= PARTICLE_ORDER_STRETCH {
+            steps.push([block, gap])
+            gap = gap / 2u32
+        }
+        steps.push([block, 0u32])
+    }
+    steps
+}
+
+/// Built-in 8-triangle octahedron geometry table (32 B header + 2 * 24 * 16 B = 800 B),
+/// matching `plugins/vfx/src/render.rs::default_octahedron_geometry()` byte-for-byte.
+pub fn default_octahedron_geometry() -> Vec<u8> {
+    let verts: [[f32; 3]; 6] = [
+        [0.0f32, 0.5f32, 0.0f32],
+        [0.5f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.5f32],
+        [-0.5f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, -0.5f32],
+        [0.0f32, -0.5f32, 0.0f32],
+    ]
+    let tris: [[u64; 3]; 8] = [
+        [0u64, 2u64, 1u64], [0u64, 3u64, 2u64], [0u64, 4u64, 3u64], [0u64, 1u64, 4u64],
+        [5u64, 1u64, 2u64], [5u64, 2u64, 3u64], [5u64, 3u64, 4u64], [5u64, 4u64, 1u64],
+    ]
+    let out = Vec.with_capacity<u8>(32u64 + 2u64 * 24u64 * 16u64)
+    push_f32_raw_le(mut out, 1.0f32); push_f32_raw_le(mut out, 1.0f32)
+    push_f32_raw_le(mut out, 1.0f32); push_f32_raw_le(mut out, 0.5f32)
+    push_f32_raw_le(mut out, 24.0f32); push_f32_raw_le(mut out, 24.0f32)
+    push_f32_raw_le(mut out, 24.0f32); push_f32_raw_le(mut out, 0.0f32)
+    for _lod in 0u32..2u32 {
+        for ti in 0u64..8u64 {
+            for vi in 0u64..3u64 {
+                let p = verts[tris[ti][vi]]
+                push_f32_raw_le(mut out, p[0u64])
+                push_f32_raw_le(mut out, p[1u64])
+                push_f32_raw_le(mut out, p[2u64])
+                push_f32_raw_le(mut out, 1.0f32)
+            }
+        }
+    }
+    out
+}
+
+/// Packs `VfxUniformGpu` as 224 contiguous little-endian bytes via `std.pod.to_bytes`.
+pub fn pack_vfx_uniform_bytes(u: VfxUniformGpu) -> Vec<u8> {
+    let raw = std.pod.to_bytes<VfxUniformGpu>(u)
+    let out = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+    out
+}
+
+priv fn pack_u32x16_bytes(rows: [[u32; 16]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(rows.len() * 64u64)
+    for i in 0u64..rows.len() {
+        for w in 0u64..16u64 { push_u32_le(mut out, rows[i][w]) }
+    }
+    out
+}
+
+priv fn pack_u32x4_bytes(rows: [[u32; 4]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(rows.len() * 16u64)
+    for i in 0u64..rows.len() {
+        for w in 0u64..4u64 { push_u32_le(mut out, rows[i][w]) }
+    }
+    out
+}
+
+priv fn pack_f32x24_bytes(rows: [[f32; 24]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(rows.len() * 96u64)
+    for i in 0u64..rows.len() {
+        for w in 0u64..24u64 { push_f32_raw_le(mut out, rows[i][w]) }
+    }
+    out
+}
+
+priv fn pack_display_bytes(rows: [[[f32; 4]; 17]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(rows.len() * 272u64)
+    for i in 0u64..rows.len() {
+        for r in 0u64..17u64 {
+            for c in 0u64..4u64 { push_f32_raw_le(mut out, rows[i][r][c]) }
+        }
+    }
+    out
+}
+
+priv fn next_pow2_u32(v: u32) -> u32 {
+    let p: u32 = 1u32
+    while p < v && p < 2_147_483_648u32 { p = p * 2u32 }
+    p
+}
+
+// ============================================================================
+// Real WGSL Pipeline & BindGroupLayout Helpers (Zero Stand-In Shaders!)
+// Mirrors `plugins/vfx/src/render.rs` 1:1 over `pe-gpu-abi` wide WebGPU ABI.
+// ============================================================================
+
+priv const BLEND_KIND_ALPHA: u32   = 0u32
+priv const BLEND_KIND_ADD: u32     = 1u32
+priv const BLEND_KIND_REPLACE: u32 = 2u32
+
+priv fn bg_buf(binding: u32, buf: pe_gpu_abi.Buffer) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry {
+        binding
+        res_kind: pe_gpu_abi.RES_BUFFER
+        res_id: buf.id
+        offset: 0u32
+        size: buf.size.to_u32()
+    }
+}
+
+priv fn bg_tex(binding: u32, view_id: u32) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry {
+        binding
+        res_kind: pe_gpu_abi.RES_TEXTURE_VIEW
+        res_id: view_id
+        offset: 0u32
+        size: 0u32
+    }
+}
+
+priv fn mk_vfx_buf(mut dev: pe_gpu_abi.GpuDevice, label: str, size: u64, copy_dst: bool) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    let bits = if copy_dst { gpu.BUF_STORAGE | gpu.BUF_COPY_DST } else { gpu.BUF_STORAGE }
+    let sz = if size < 16u64 { 16u64 } else { size }
+    dev.create_buffer(label, gpu.BufferDesc { size: sz, usage: gpu.BufferUsage.from_bits(bits) }) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+priv fn mk_vfx_uniform(mut dev: pe_gpu_abi.GpuDevice, label: str, size: u64) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    dev.create_buffer(label, gpu.BufferDesc {
+        size
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn mk_vfx_scene_tex(
+    mut dev: pe_gpu_abi.GpuDevice,
+    w: u32,
+    h: u32,
+    usage_bits: u32,
+) -> (pe_gpu_abi.Texture, pe_gpu_abi.TextureView) fails { pe_plugin.PluginError } {
+    let cw = if w > 1u32 { w } else { 1u32 }
+    let ch = if h > 1u32 { h } else { 1u32 }
+    let tex = dev.create_texture(gpu.TextureDesc {
+        width: cw, height: ch, format: .Rgba16Float
+        usage: gpu.TextureUsage.from_bits(usage_bits)
+    }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let view = dev.create_texture_view(tex, 0u32, 1u32, 0u32) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    (tex, view)
+}
+
+priv fn mk_vfx_receiver_ids(mut dev: pe_gpu_abi.GpuDevice) -> (pe_gpu_abi.Image, pe_gpu_abi.ImageView) fails { pe_plugin.PluginError } {
+    let img = dev.create_image("vfx_dummy_receiver_ids", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 1u32, mips: 1u32, samples: 1u32
+        format: pe_gpu_abi.FMT_R32UINT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        dimension: pe_gpu_abi.TEX_2D
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let view = dev.create_image_view(img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_R32UINT, dimension: pe_gpu_abi.VIEW_2D
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    (img, view)
+}
+
+priv fn mk_vfx_layout(mut dev: pe_gpu_abi.GpuDevice, slots: [pe_gpu_abi.Slot]) -> pe_gpu_abi.BindGroupLayout fails { pe_plugin.PluginError } {
+    dev.create_layout(slots) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn mk_vfx_bg(
+    mut dev: pe_gpu_abi.GpuDevice,
+    bgl: pe_gpu_abi.BindGroupLayout,
+    entries: [pe_gpu_abi.BindGroupEntry],
+) -> pe_gpu_abi.BindGroup fails { pe_plugin.PluginError } {
+    dev.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+priv fn mk_vfx_cs(
+    mut dev: pe_gpu_abi.GpuDevice,
+    label: str,
+    bgl: pe_gpu_abi.BindGroupLayout,
+    wgsl: str,
+) -> (pe_gpu_abi.ShaderModule, pe_gpu_abi.PipelineLayout, pe_gpu_abi.ComputePipeline) fails { pe_plugin.PluginError } {
+    let m = dev.create_shader_module(label, wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let pl = dev.create_pipeline_layout([bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let empty_c: [pe_gpu_abi.Constant; 0] = []
+    let pipe = dev.create_wide_compute(label, pl.id, m, "cs_main", empty_c) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    (m, pl, pipe)
+}
+
+priv fn mk_vfx_rp(
+    mut dev: pe_gpu_abi.GpuDevice,
+    label: str,
+    frame_bgl: pe_gpu_abi.BindGroupLayout,
+    group1_bgl: pe_gpu_abi.BindGroupLayout,
+    wgsl: str,
+    blend_kind: u32,
+    depth_write: bool,
+    depth_cmp: u32,
+) -> (pe_gpu_abi.ShaderModule, pe_gpu_abi.PipelineLayout, pe_gpu_abi.RenderPipeline) fails { pe_plugin.PluginError } {
+    let m = dev.create_shader_module(label, wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let pl = dev.create_pipeline_layout([frame_bgl, group1_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let color_blend: Option<pe_gpu_abi.Blend> = if blend_kind == BLEND_KIND_ALPHA {
+        .Some(pe_gpu_abi.Blend {
+            color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+            alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+        })
+    } else if blend_kind == BLEND_KIND_ADD {
+        .Some(pe_gpu_abi.Blend {
+            color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_ADD }
+            alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_ADD }
+        })
+    } else {
+        .None
+    }
+    let targets = Vec.with_capacity<pe_gpu_abi.Target>(2u64)
+    targets.push(pe_gpu_abi.Target {
+        format: pe_gpu_abi.FMT_RGBA16FLOAT
+        write: pe_gpu_abi.WRITE_ALL
+        blend: color_blend
+    })
+    targets.push(pe_gpu_abi.Target {
+        format: pe_gpu_abi.FMT_RGBA16FLOAT
+        write: if blend_kind == BLEND_KIND_REPLACE { pe_gpu_abi.WRITE_ALL } else { 0u32 }
+        blend: .None
+    })
+    let pipe = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: label.clone()
+        layout: pl.id
+        vertex: m
+        vertex_entry: "vs_main"
+        fragment: .Some(m)
+        fragment_entry: "fs_main"
+        targets: move targets
+        depth: .Some(pe_gpu_abi.DepthState {
+            format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            write: depth_write
+            compare: depth_cmp
+        })
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    (m, pl, pipe)
+}

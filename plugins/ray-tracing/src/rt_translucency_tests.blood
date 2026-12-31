@@ -431,3 +431,28 @@ test "rt_translucency: RtTranslucencyStage pe-gpu-abi lifecycle, shared Radiance
     assert k.dev.leases.retired_count() == 0u64
     assert k.total() == 0u64
 }
+
+test "W12C-3: RtTranslucencyStage dry_scene disables water plane, glass bit excludes opaque, HWRT TLAS wired" {
+    let dry = RtSurfaceExtractConfigGpu.dry_scene(64u32, 64u32, true)
+    let df = dry.dims_flags.to_array()
+    assert (df[2u64] & RT_EXTRACT_WATER_PLANE) == 0u32
+    assert (df[2u64] & RT_EXTRACT_GBUF_GLASS) != 0u32
+    let ext = rt_translucency_extract_wgsl()
+    assert !(place(ext, "(g0.x & 0x80000000u) != 0u") is .None)
+    assert place(ext, "if (g0.x != 0u)") is .None
+    // W12D-5: VisBuffer writer (`deferred_vis_models_vs/fs`) sets DF_VIS_GLASS_BIT (`0x80000000u`)
+    // on `g0.x` ONLY for glass (`fam == 2u`) pixels so `RT_EXTRACT_GBUF_GLASS` fires on real glass
+    // while opaque pixels keep bit 31 == 0!
+    assert !(place(pe_render.WGSL_DEFERRED_LIGHT, "const DF_VIS_GLASS_BIT: u32") is .None)
+    assert !(place(pe_render.WGSL_DEFERRED_LIGHT, "let is_glass = fam == 2u;") is .None)
+    assert !(place(pe_render.WGSL_DEFERRED_LIGHT, "bitcast<u32>(v.pos.z) | select(0u, DF_VIS_GLASS_BIT, is_glass)") is .None)
+    assert pe_render.find_wgsl_hidden_builtins(ext).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(ext).is_empty()
+    assert pe_render.find_wgsl_lost_stores(ext).is_empty()
+    let tr = rt_translucency_trace_wgsl()
+    assert !(place(tr, "fn rt_hwrt_tlas_trace(") is .None)
+    assert !(place(tr, "rt_hwrt_tlas: array<u32>") is .None)
+    assert pe_render.find_wgsl_hidden_builtins(tr).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(tr).is_empty()
+    assert pe_render.find_wgsl_lost_stores(tr).is_empty()
+}

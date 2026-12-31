@@ -1,0 +1,314 @@
+/// Tests of `arcade.blood`.
+namespace world
+
+priv struct RootMoverModule {}
+
+impl GameplayModule for RootMoverModule {
+    fn abi_tag(_m: RootMoverModule) -> ScriptAbiTag {
+        ScriptAbiTag.new("root_mover.test", "1", SCRIPT_FLAG_DETERMINISTIC)
+    }
+    fn module_id(_m: RootMoverModule) -> str { "root_mover.test" }
+    fn clone_module(_m: RootMoverModule) -> RootMoverModule { RootMoverModule {} }
+    fn snapshot_state_json(_m: RootMoverModule) -> str { "{}" }
+    fn restore_state_json(mut _m: RootMoverModule, _json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn step(mut _m: RootMoverModule, mut ctx: HookCtx) -> Result<(), ScriptError> {
+        let ch = ActorChange.none()
+        ch.translation = .Some([ctx.view.tick.to_f32(), 1.0f32, 0.0f32])
+        ctx.wish_actor("mover", move ch)
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: RootMoverModule, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: RootMoverModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: RootMoverModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: RootMoverModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: RootMoverModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str, _hit: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: RootMoverModule, _module_name: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: RootMoverModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: RootMoverModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: RootMoverModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+priv fn root_mover_project() -> Project {
+    let sc = SceneData.new("main")
+    let mover = Entity.new("mover", "Mover")
+    mover.transform.translation = [0.0f32, 1.0f32, 0.0f32]
+    mover.driver = .Some(Driver {})
+    sc.entities.push(move mover)
+    let g = Game.default("root-test", "RootTest")
+    g.terrain = .Some(Terrain.flat(0.0f32))
+    Project.new(move g, move sc)
+}
+
+test "actor_root_never_requests_fracture_joints" {
+    let .Ok(run) = Run.from_project(root_mover_project(), "", RootMoverModule {}) else { assert false; return }
+    assert run.step_n(3u32) is .Ok(_)
+    let pieces = ShownPieces.new()
+    for _ in 0u64..16u64 {
+        let .Some(root) = run.state.root_presentation("mover", 0.5f32) else { assert false; return }
+        std.test.assert_eq("root translation", root.at.translation, [2.5f32, 1.0f32, 0.0f32])
+    }
+    let .Some(p) = run.presentation_into("mover", 0.5f32, mut pieces) else { assert false; return }
+    let shown = run.state.shown(0.5f32)
+    let .Some(s) = shown.get_into(run, "mover", mut pieces) else { assert false; return }
+    assert s.at.translation == p.at.translation && s.at.translation == [2.5f32, 1.0f32, 0.0f32]
+    assert pieces.version == 0u64 && pieces.joints.is_empty()
+}
+
+test "a_picture_root_presentation_matches_full_presentation" {
+    let .Ok(run) = Run.from_project(root_mover_project(), "", RootMoverModule {}) else { assert false; return }
+    assert run.step_n(3u32) is .Ok(_)
+    for i in 0u64..9u64 {
+        let p = ActorPose.new(Presentation {
+            translation: [0.0f32, 0.0f32, i.to_f32()]
+            rotation: IDENTITY_QUAT
+            scale: [1.0f32, 1.0f32, 1.0f32]
+        })
+        p.look.roughness = .Some(0.25f32)
+        if i == 6u64 { p.look.visible = false }
+        run.state.play.poses.set("n${i}", p.clone_pose())
+        if i != 4u64 {
+            let prev = p.clone_pose()
+            prev.at.translation[2u64] += 1.0f32
+            prev.look.visible = i != 5u64
+            if run.state.play.poses.ref_of("n${i}") is .Some(who) && run.state.play.poses.place_of(who) is .Some(pl) {
+                run.state.play.poses.set_before(pl, prev.at, std.Cow.new(move prev.look), 0.0f32)
+            }
+        }
+    }
+    for id in ["before", "n1", "n2", "n4a", "n6", "n8", "z"] {
+        let b = Body.default()
+        b.enabled = id == "n2"
+        assert run.state.play.physics.insert(id, b, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    let names: [str; 12] = ["mover", "n0", "n1", "n2", "n3", "n4", "n4a", "n5", "n6", "n7", "n8", "nobody"]
+    for alpha in [-0.25f32, 0.0f32, 0.3f32, 1.0f32, 1.5f32] {
+        let shown = run.state.shown(alpha)
+        for ni in 0u64..names.len() {
+            let id = names[ni]
+            let root = run.state.root_presentation(id, alpha)
+            let found = run.state.presentation(id, alpha)
+            match (root, found) {
+                (.None, .None) => {}
+                (.Some(r), .Some(f)) => assert r.looks_like(f)
+                _ => assert false
+            }
+            let seen = shown.get(run.state.play, id)
+            if id == "n6" {
+                let .Some(s) = seen else { assert false; return }
+                let .Some(f) = found else { assert false; return }
+                assert !s.look.visible && !f.look.visible && s.at.translation[2u64] == 6.0f32
+            } else {
+                match (seen, found) {
+                    (.None, .None) => {}
+                    (.Some(s), .Some(f)) => assert s.looks_like(f)
+                    _ => assert false
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct W12c8NoopModule {}
+impl GameplayModule for W12c8NoopModule {
+    fn abi_tag(_m: W12c8NoopModule) -> ScriptAbiTag { ScriptAbiTag.new("w12c8.noop", "1", SCRIPT_FLAG_DETERMINISTIC) }
+    fn module_id(_m: W12c8NoopModule) -> str { "w12c8.noop" }
+    fn clone_module(_m: W12c8NoopModule) -> W12c8NoopModule { W12c8NoopModule {} }
+    fn snapshot_state_json(_m: W12c8NoopModule) -> str { "{}" }
+    fn restore_state_json(mut _m: W12c8NoopModule, _json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn step(mut _m: W12c8NoopModule, mut _ctx: HookCtx) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_timer(mut _m: W12c8NoopModule, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: W12c8NoopModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+test "w12c8_mover_steps_before_anim_graph_eliminating_1_tick_lag_and_supports_player_control_fallback" {
+    let game = r##"{
+        "schema": 1,
+        "id": "w12c8-mover-anim",
+        "name": "Mover Anim Same-Tick",
+        "scene": "main",
+        "seed": 7,
+        "tickLimit": 120,
+        "rules": "game",
+        "environment": {},
+        "terrain": { "form": "flat" },
+        "inputContexts": [
+            {
+                "id": "move_ctx",
+                "priority": 0,
+                "autoEnable": true,
+                "actions": [
+                    { "name": "move", "valueKind": "axis2d" },
+                    { "name": "crouch", "valueKind": "digital", "triggers": ["down"] }
+                ],
+                "mappings": [
+                    { "action": "move", "source": "KeyW", "modifiers": ["swizzleYXZ"] },
+                    { "action": "move", "source": "KeyD" },
+                    { "action": "crouch", "source": "ControlLeft" }
+                ]
+            }
+        ],
+        "play": { "physics": { "gravity": [0, -9.81, 0] } }
+    }"##
+    let scene = r##"{
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+            {
+                "id": "cam",
+                "name": "Cam",
+                "components": {
+                    "Transform": { "translation": [0, 3, 8] },
+                    "Camera": { "target": [0, 1, 0], "fov": 50 }
+                }
+            },
+            {
+                "id": "hero",
+                "name": "Hero",
+                "tags": ["player"],
+                "components": {
+                    "Transform": { "translation": [0, 0.9, 0] },
+                    "Visual": { "kind": "capsule" },
+                    "Body": {
+                        "kind": "kinematic",
+                        "shape": { "type": "capsule", "radius": 0.3, "halfHeight": 0.6 },
+                        "terrain": false
+                    },
+                    "Mover": { "standingHeight": 1.8, "crouchHeight": 1.1, "walkSpeed": 5.0, "groundAccel": 300.0 }
+                }
+            }
+        ]
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }")
+    let Reading { project, issues } = read_project_playable(texts)
+    assert issues.is_empty()
+    let .Ok(run) = Run.from_project(project, "", W12c8NoopModule {}) else { assert false; return }
+    assert run.state.play.mover_player_control("hero") == .Some(0u32)
+
+    // Attach a live AnimGraphMachine (`idle` -> `run` when `speed > 2.0`, `run` -> `crouch` when `crouch > 0.5`).
+    let gm = AnimGraphMachine.new("idle")
+    gm.states.push(AnimGraphState { name: "idle", clip: "idle", looping: true, speed: 1.0f32 })
+    gm.states.push(AnimGraphState { name: "run", clip: "run", looping: true, speed: 1.0f32 })
+    gm.states.push(AnimGraphState { name: "crouch", clip: "crouch", looping: true, speed: 1.0f32 })
+    gm.edges.push(AnimGraphEdge {
+        from_state: "idle", to_state: "run",
+        conditions: [AnimCondition { param: "speed", op: .Gt, rhs: .Float(2.0f32) }],
+        fade_duration: 0.15f32, priority: 1i32,
+    })
+    gm.edges.push(AnimGraphEdge {
+        from_state: "run", to_state: "crouch",
+        conditions: [AnimCondition { param: "crouch", op: .Gt, rhs: .Float(0.5f32) }],
+        fade_duration: 0.15f32, priority: 2i32,
+    })
+    let _ = run.state.play.runtime.anim_graphs.insert("hero", move gm)
+
+    // Tick 1: Send ONLY raw Enhanced Input KeyW (NO script calling `set_mover_input`!)
+    // Player-control fallback drives Mover 2.0 AND `step_movers` runs BEFORE `step_animation_subsystems`,
+    // transitioning the AnimGraph from "idle" -> "run" on TICK 1 (zero 1-tick lag!).
+    assert run.input(Command.input("w1", 1u32, 0u32, "{\"rawKeys\":{\"KeyW\":1}}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    let .Some(pose1) = run.state.play.poses.get_view("hero") else { assert false; return }
+    std.test.assert_eq("same-tick anim graph transition on tick 1 (no 1-tick lag)", pose1.look.clip ?? "", "run")
+    let .Some(st1) = run.mover_state("hero") else { assert false; return }
+    assert st1.view().position[2u64] > 0.01f32
+
+    // Tick 2: Hold ControlLeft -> player-control fallback enters Crouching and AnimGraph switches to "crouch" SAME tick!
+    assert run.input(Command.input("c2", 2u32, 0u32, "{\"rawKeys\":{\"KeyW\":1,\"ControlLeft\":1}}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.mover_mode("hero") == .Some(.Crouching)
+    let .Some(pose2) = run.state.play.poses.get_view("hero") else { assert false; return }
+    std.test.assert_eq("same-tick crouch anim transition on tick 2", pose2.look.clip ?? "", "crouch")
+}
+
+test "w12c8_game_json_archetype_ecs_auto_seeds_dynamic_entities_with_zero_overhead_when_false" {
+    let game_on = r##"{
+        "schema": 1,
+        "id": "w12c8-ecs-seed",
+        "name": "ECS Auto-Seed",
+        "scene": "main",
+        "seed": 19,
+        "tickLimit": 120,
+        "rules": "",
+        "archetypeEcs": true,
+        "environment": {},
+        "terrain": { "form": "flat" }
+    }"##
+    let scene = r##"{
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+            {
+                "id": "cam",
+                "name": "Cam",
+                "components": {
+                    "Transform": { "translation": [0, 3, 8] },
+                    "Camera": { "target": [0, 0, 0], "fov": 50 }
+                }
+            },
+            {
+                "id": "floor",
+                "name": "Floor",
+                "components": {
+                    "Transform": { "translation": [0, -0.5, 0] },
+                    "Body": { "kind": "static", "shape": { "type": "box", "halfExtents": [10, 0.5, 10] } }
+                }
+            },
+            {
+                "id": "drone_a",
+                "name": "DroneA",
+                "components": {
+                    "Transform": { "translation": [-1, 2, 0] },
+                    "Visual": { "kind": "sphere" },
+                    "Driver": {},
+                    "Custom": { "ecsVelocity": [6.0, 0.0, 0.0] }
+                }
+            },
+            {
+                "id": "drone_b",
+                "name": "DroneB",
+                "components": {
+                    "Transform": { "translation": [1, 2, 0] },
+                    "Visual": { "kind": "box" },
+                    "Custom": { "ecsVelocity": [0.0, 0.0, 3.0] }
+                }
+            }
+        ]
+    }"##
+    let texts = ProjectTexts.new(game_on)
+    let _ = texts.scenes.insert("main", scene.clone())
+    let Reading { project, issues } = read_project_playable(texts)
+    assert issues.is_empty()
+    let .Ok(run) = Run.from_project(project, "", W12c8NoopModule {}) else { assert false; return }
+
+    // Immediately on load (before any manual spawn!), dynamic entities are auto-seeded & bound!
+    std.test.assert_eq("auto-seeded ECS count excludes camera and static floor", run.ecs_count(), 2u64)
+    assert run.state.play.ecs_entity_bindings is .Some(b) && b.view().len() == 2u64
+
+    // Stepping runs `ecs_step_parallel` + `ecs_sync_to_entities` and drives live scene poses!
+    assert run.step_n(6u32) is .Ok(6u32)
+    let .Some(pa) = run.state.play.poses.get_view("drone_a") else { assert false; return }
+    let .Some(pb) = run.state.play.poses.get_view("drone_b") else { assert false; return }
+    assert pa.at.translation[0u64] > -0.5f32 // -1 + 6 * 0.1 = -0.4
+    assert pb.at.translation[2u64] > 0.25f32 // 0 + 3 * 0.1 = +0.3
+
+    // Default `archetypeEcs: false` has zero overhead (`.None` world & bindings, omitted from snapshot).
+    let game_off = game_on.replace("\"archetypeEcs\": true,", "")
+    let texts_off = ProjectTexts.new(game_off)
+    let _ = texts_off.scenes.insert("main", scene)
+    let Reading { project: poff, issues: ioff } = read_project_playable(texts_off)
+    assert ioff.is_empty()
+    let .Ok(run_off) = Run.from_project(poff, "", W12c8NoopModule {}) else { assert false; return }
+    assert run_off.ecs_count() == 0u64
+    assert run_off.state.play.archetype_ecs is .None
+    assert run_off.state.play.ecs_entity_bindings is .None
+    assert !run_off.snapshot_json().contains("\"archetypeEcs\"")
+}

@@ -1,0 +1,762 @@
+/// Finds which targets can share memory, and makes them on the graphics card.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 6. RDG Transient Liveness Analyzer, Interval Coloring & Aliasing Compiler
+// ---------------------------------------------------------------------------
+
+priv fn spans_disjoint_from_all(span: RdgIntervalSpan, existing: [RdgIntervalSpan]) -> bool {
+    for i in 0u64..existing.len() {
+        if !span.strictly_disjoint(existing[i]) { return false }
+    }
+    true
+}
+
+/// Compiles `RdgGraph` into a hazard-verified `RdgAliasPlan` integrating async-wave safety,
+/// optimal interval-graph coloring for transient textures, and best-fit bin-packing for buffers.
+pub fn RdgGraph.compile(g: RdgGraph) -> RdgAliasPlan {
+    let async_schedule = build_async_compute_schedule(g)
+    let rcount = g.resources.len()
+    let pcount = g.passes.len()
+
+    let virtual_names = Vec.with_capacity<str>(rcount)
+    let virtual_kinds = Vec.with_capacity<RdgResourceKind>(rcount)
+    let liveness = Vec.with_capacity<RdgLiveness>(rcount)
+    let virtual_to_physical = Vec.filled<u32>(rcount, 0xffff_ffffu32)
+
+    for i in 0u64..rcount {
+        let r: view RdgTransientResource = g.resources[i]
+        virtual_names.push(r.name.clone())
+        virtual_kinds.push(r.kind)
+        liveness.push(RdgLiveness {
+            res_id: r.id
+            first_slot: 0xffff_ffffu32
+            last_slot: 0u32
+            eff_first_slot: 0xffff_ffffu32
+            eff_last_slot: 0u32
+            first_pass: 0xffff_ffffu32
+            last_pass: 0u32
+            eff_first_pass: 0xffff_ffffu32
+            eff_last_pass: 0u32
+            byte_size: r.byte_size
+            persistent: r.persistent
+            used: false
+        })
+    }
+
+    // Compute per-wave min/max pass indices so resources touched inside a concurrent async wave
+    // never alias any other resource active during that same concurrent wave!
+    let wave_n = async_schedule.waves.len()
+    let wave_min_pass = Vec.filled<u32>(wave_n, 0xffff_ffffu32)
+    let wave_max_pass = Vec.filled<u32>(wave_n, 0u32)
+    for pi in 0u64..pcount {
+        let wi = async_schedule.pass_wave[pi].to_u64()
+        if wi < wave_n {
+            let p32 = pi.to_u32()
+            if p32 < wave_min_pass[wi] { wave_min_pass[wi] = p32 }
+            if p32 > wave_max_pass[wi] { wave_max_pass[wi] = p32 }
+        }
+    }
+
+    // 1. Exact [first_slot, last_slot] and [first_pass, last_pass] liveness sweep.
+    for pi in 0u64..pcount {
+        let p: view RdgPassNode = g.passes[pi]
+        let p32 = pi.to_u32()
+        let sl = p.slot.ordinal()
+        let wi = async_schedule.pass_wave[pi].to_u64()
+        let w_sl_lo = if wi < wave_n { async_schedule.waves[wi].slot_span_start } else { sl }
+        let w_sl_hi = if wi < wave_n { async_schedule.waves[wi].slot_span_end } else { sl }
+        let w_p_lo = if wi < wave_n && wave_min_pass[wi] != 0xffff_ffffu32 { wave_min_pass[wi] } else { p32 }
+        let w_p_hi = if wi < wave_n { wave_max_pass[wi] } else { p32 }
+
+        for ui in 0u64..p.uses.len() {
+            let rid = p.uses[ui].res_id.to_u64()
+            if rid >= rcount { continue }
+            let lv = liveness[rid]
+            if !lv.used {
+                lv.used = true
+                lv.first_slot = sl
+                lv.last_slot = sl
+                lv.eff_first_slot = w_sl_lo
+                lv.eff_last_slot = w_sl_hi
+                lv.first_pass = p32
+                lv.last_pass = p32
+                lv.eff_first_pass = w_p_lo
+                lv.eff_last_pass = w_p_hi
+            } else {
+                if sl < lv.first_slot { lv.first_slot = sl }
+                if sl > lv.last_slot { lv.last_slot = sl }
+                if w_sl_lo < lv.eff_first_slot { lv.eff_first_slot = w_sl_lo }
+                if w_sl_hi > lv.eff_last_slot { lv.eff_last_slot = w_sl_hi }
+                if p32 < lv.first_pass { lv.first_pass = p32 }
+                if p32 > lv.last_pass { lv.last_pass = p32 }
+                if w_p_lo < lv.eff_first_pass { lv.eff_first_pass = w_p_lo }
+                if w_p_hi > lv.eff_last_pass { lv.eff_last_pass = w_p_hi }
+            }
+            liveness[rid] = lv
+        }
+    }
+
+    // 2. Partition used resources into textures vs buffers and sort deterministically.
+    let tex_keys = Vec.new<TexSortKey>()
+    let buf_keys = Vec.new<BufSortKey>()
+    let unaliased_tex_bytes = 0u64
+    let unaliased_buf_bytes = 0u64
+    let virtual_textures = 0u32
+    let virtual_buffers = 0u32
+
+    for i in 0u64..rcount {
+        let lv = liveness[i]
+        if !lv.used { continue }
+        let r: view RdgTransientResource = g.resources[i]
+        match r.kind {
+            .Texture => {
+                virtual_textures += 1u32
+                unaliased_tex_bytes += r.byte_size
+                tex_keys.push(TexSortKey {
+                    first_slot: lv.eff_first_slot
+                    last_slot: lv.eff_last_slot
+                    res_id: r.id
+                })
+            }
+            .Buffer => {
+                virtual_buffers += 1u32
+                unaliased_buf_bytes += r.byte_size
+                buf_keys.push(BufSortKey {
+                    byte_size: r.byte_size
+                    first_slot: lv.eff_first_slot
+                    last_slot: lv.eff_last_slot
+                    res_id: r.id
+                })
+            }
+        }
+    }
+
+    sort_tex_keys(mut tex_keys)
+    sort_buf_keys(mut buf_keys)
+
+    // 3. Optimal Greedy Interval-Graph Coloring for Transient Textures.
+    let physical_textures = Vec.new<RdgPhysicalTexture>()
+    let aliased_reuses = 0u32
+    for ti in 0u64..tex_keys.len() {
+        let rid = tex_keys[ti].res_id.to_u64()
+        let r: view RdgTransientResource = g.resources[rid]
+        let span = liveness[rid].effective_span()
+        let chosen = 0xffff_ffffu64
+
+        if !r.persistent {
+            for pi in 0u64..physical_textures.len() {
+                let pt: view RdgPhysicalTexture = physical_textures[pi]
+                if pt.persistent { continue }
+                if !pt.spec.bucket_matches(r.tex) { continue }
+                if spans_disjoint_from_all(span, pt.spans.view_of()) {
+                    chosen = pi
+                    break
+                }
+            }
+        }
+
+        if chosen != 0xffff_ffffu64 {
+            physical_textures[chosen].spec.usage = physical_textures[chosen].spec.usage | r.tex.usage
+            physical_textures[chosen].virtual_ids.push(r.id)
+            physical_textures[chosen].spans.push(span)
+            virtual_to_physical[rid] = chosen.to_u32()
+            aliased_reuses += 1u32
+        } else {
+            let pid = physical_textures.len().to_u32()
+            let vids = Vec.with_capacity<u32>(4u64)
+            vids.push(r.id)
+            let sps = Vec.with_capacity<RdgIntervalSpan>(4u64)
+            sps.push(span)
+            physical_textures.push(RdgPhysicalTexture {
+                physical_id: pid
+                label: "rdg_phys_tex_${pid}_${r.name}"
+                pool: r.pool
+                spec: r.tex
+                byte_size: r.byte_size
+                persistent: r.persistent
+                virtual_ids: move vids
+                spans: move sps
+            })
+            virtual_to_physical[rid] = pid
+        }
+    }
+
+    // 4. Best-Fit Descending Interval Bin-Packing for Transient Buffers.
+    let physical_buffers = Vec.new<RdgPhysicalBuffer>()
+    for bi in 0u64..buf_keys.len() {
+        let rid = buf_keys[bi].res_id.to_u64()
+        let r: view RdgTransientResource = g.resources[rid]
+        let span = liveness[rid].effective_span()
+        let mclass = r.buf.map_class()
+        let chosen = 0xffff_ffffu64
+        let best_slack = 0xffff_ffff_ffff_ffffu64
+
+        if !r.persistent {
+            for pi in 0u64..physical_buffers.len() {
+                let pb: view RdgPhysicalBuffer = physical_buffers[pi]
+                if pb.persistent || pb.map_class != mclass { continue }
+                if pb.byte_size < r.byte_size { continue }
+                if !spans_disjoint_from_all(span, pb.spans.view_of()) { continue }
+                let slack = pb.byte_size - r.byte_size
+                if slack < best_slack {
+                    best_slack = slack
+                    chosen = pi
+                }
+            }
+        }
+
+        if chosen != 0xffff_ffffu64 {
+            physical_buffers[chosen].spec.usage = physical_buffers[chosen].spec.usage | r.buf.usage
+            physical_buffers[chosen].virtual_ids.push(r.id)
+            physical_buffers[chosen].spans.push(span)
+            virtual_to_physical[rid] = chosen.to_u32()
+            aliased_reuses += 1u32
+        } else {
+            let pid = physical_buffers.len().to_u32()
+            let vids = Vec.with_capacity<u32>(4u64)
+            vids.push(r.id)
+            let sps = Vec.with_capacity<RdgIntervalSpan>(4u64)
+            sps.push(span)
+            let pspec = RdgBufferSpec { size: r.byte_size, usage: r.buf.usage, align: r.buf.align }
+            physical_buffers.push(RdgPhysicalBuffer {
+                physical_id: pid
+                label: "rdg_phys_buf_${pid}_${r.name}"
+                pool: r.pool
+                spec: pspec
+                map_class: mclass
+                byte_size: r.byte_size
+                persistent: r.persistent
+                virtual_ids: move vids
+                spans: move sps
+            })
+            virtual_to_physical[rid] = pid
+        }
+    }
+
+    // 5. Compute exact peak concurrent VRAM across all 10 SpineSlots and aliased totals.
+    let peak_concurrent_bytes = 0u64
+    for slot_ord in 0u32..10u32 {
+        let live_bytes = 0u64
+        for i in 0u64..rcount {
+            let lv = liveness[i]
+            if lv.used && slot_ord >= lv.eff_first_slot && slot_ord <= lv.eff_last_slot {
+                live_bytes += lv.byte_size
+            }
+        }
+        if live_bytes > peak_concurrent_bytes { peak_concurrent_bytes = live_bytes }
+    }
+
+    let aliased_tex_bytes = 0u64
+    for pi in 0u64..physical_textures.len() { aliased_tex_bytes += physical_textures[pi].byte_size }
+    let aliased_buf_bytes = 0u64
+    for pi in 0u64..physical_buffers.len() { aliased_buf_bytes += physical_buffers[pi].byte_size }
+
+    // 6. Independent exhaustive aliasing-hazard verifier (must be 0!).
+    let hazard_count = async_schedule.hazard_count
+    for pi in 0u64..physical_textures.len() {
+        let pt: view RdgPhysicalTexture = physical_textures[pi]
+        if pt.persistent && pt.virtual_ids.len() > 1u64 { hazard_count += 1u32 }
+        if (pt.spec.usage & gpu.TEX_STORAGE) != 0u32 && !rdg_format_supports_storage(pt.spec.format) {
+            hazard_count += 1u32
+        }
+        for a in 0u64..pt.virtual_ids.len() {
+            let va = pt.virtual_ids[a].to_u64()
+            let ra: view RdgTransientResource = g.resources[va]
+            if !pt.spec.bucket_matches(ra.tex) || (pt.spec.usage & ra.tex.usage) != ra.tex.usage {
+                hazard_count += 1u32
+            }
+            for b in (a + 1u64)..pt.virtual_ids.len() {
+                let vb = pt.virtual_ids[b].to_u64()
+                if !liveness[va].effective_span().strictly_disjoint(liveness[vb].effective_span()) {
+                    hazard_count += 1u32
+                }
+            }
+        }
+    }
+    for pi in 0u64..physical_buffers.len() {
+        let pb: view RdgPhysicalBuffer = physical_buffers[pi]
+        if pb.persistent && pb.virtual_ids.len() > 1u64 { hazard_count += 1u32 }
+        // Guard against illegal WebGPU MAP_READ + STORAGE mixing.
+        let has_map = (pb.spec.usage & (gpu.BUF_MAP_READ | gpu.BUF_MAP_WRITE)) != 0u32
+        let has_gpu_only = (pb.spec.usage & (gpu.BUF_STORAGE | gpu.BUF_UNIFORM | gpu.BUF_VERTEX | gpu.BUF_INDEX | gpu.BUF_INDIRECT)) != 0u32
+        if has_map && has_gpu_only { hazard_count += 1u32 }
+        for a in 0u64..pb.virtual_ids.len() {
+            let va = pb.virtual_ids[a].to_u64()
+            let ra: view RdgTransientResource = g.resources[va]
+            if pb.byte_size < ra.byte_size || (pb.spec.usage & ra.buf.usage) != ra.buf.usage {
+                hazard_count += 1u32
+            }
+            for b in (a + 1u64)..pb.virtual_ids.len() {
+                let vb = pb.virtual_ids[b].to_u64()
+                if !liveness[va].effective_span().strictly_disjoint(liveness[vb].effective_span()) {
+                    hazard_count += 1u32
+                }
+            }
+        }
+    }
+
+    let total_unaliased = unaliased_tex_bytes + unaliased_buf_bytes
+    let total_aliased = aliased_tex_bytes + aliased_buf_bytes
+    let savings_pct = if total_unaliased > 0u64 && total_unaliased >= total_aliased {
+        ((total_unaliased - total_aliased).to_f64() / total_unaliased.to_f64()) * 100.0f64
+    } else {
+        0.0f64
+    }
+
+    RdgAliasPlan {
+        width: g.width
+        height: g.height
+        virtual_count: rcount.to_u32()
+        virtual_names: move virtual_names
+        virtual_kinds: move virtual_kinds
+        liveness: move liveness
+        virtual_to_physical: move virtual_to_physical
+        physical_textures: move physical_textures
+        physical_buffers: move physical_buffers
+        metrics: RdgAliasingMetrics {
+            virtual_textures
+            physical_textures: physical_textures.len().to_u32()
+            virtual_buffers
+            physical_buffers: physical_buffers.len().to_u32()
+            hazard_count
+            aliased_reuses
+            unaliased_tex_bytes
+            aliased_tex_bytes
+            unaliased_buf_bytes
+            aliased_buf_bytes
+            peak_concurrent_bytes
+            savings_pct
+        }
+        async_schedule: move async_schedule
+    }
+}
+
+/// Emits a structured JSON telemetry report for `RdgAliasPlan` (VRAM savings, aliasing map,
+/// liveness intervals across all 10 `SpineSlot`s, and async compute wave schedule).
+pub fn RdgAliasPlan.to_json(p: RdgAliasPlan) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("width", p.width.to_u64())
+    w.field_u64("height", p.height.to_u64())
+    w.field_u64("virtualTextures", p.metrics.virtual_textures.to_u64())
+    w.field_u64("physicalTextures", p.metrics.physical_textures.to_u64())
+    w.field_u64("virtualBuffers", p.metrics.virtual_buffers.to_u64())
+    w.field_u64("physicalBuffers", p.metrics.physical_buffers.to_u64())
+    w.field_u64("aliasedReuses", p.metrics.aliased_reuses.to_u64())
+    w.field_u64("hazardCount", p.metrics.hazard_count.to_u64())
+    w.field_u64("unaliasedBytes", p.metrics.unaliased_total_bytes())
+    w.field_u64("aliasedBytes", p.metrics.aliased_total_bytes())
+    w.field_u64("savedBytes", p.metrics.saved_bytes())
+    w.field_f64("unaliasedMiB", p.metrics.unaliased_mib())
+    w.field_f64("aliasedMiB", p.metrics.aliased_mib())
+    w.field_f64("savedMiB", p.metrics.saved_mib())
+    w.field_f64("savingsPct", p.metrics.savings_pct)
+    w.field_u64("peakConcurrentBytes", p.metrics.peak_concurrent_bytes)
+    jw_field_json(mut w, "asyncSchedule", p.async_schedule.to_json())
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Live GPU Physical Backing Pool (`RdgAliasedPool` on `Keeper`)
+// ---------------------------------------------------------------------------
+
+/// Live physical GPU backing allocations for an `RdgAliasPlan`.
+/// Allocates ONLY the aliased physical textures/views/buffers on `Keeper`, serves every virtual
+/// RDG resource ID in O(1), and releases every lease cleanly via `give_back` (0 leaks!).
+pub struct RdgAliasedPool {
+    pub physical_images: Vec<pe_gpu_abi.Image>
+    pub physical_views: Vec<pe_gpu_abi.ImageView>
+    pub physical_image_pools: Vec<Pool>
+    pub physical_buffers: Vec<pe_gpu_abi.Buffer>
+    pub physical_buffer_pools: Vec<Pool>
+    pub virtual_kinds: Vec<RdgResourceKind>
+    pub virtual_to_physical: Vec<u32>
+    pub unaliased_bytes: u64
+    pub allocated_bytes: u64
+    pub released: bool
+}
+
+/// Allocates ONLY the aliased physical backing resources of `plan` on `Keeper`.
+pub fn RdgAliasedPool.allocate(mut k: Keeper, plan: RdgAliasPlan) -> RdgAliasedPool fails { KeepError, pe_gpu_abi.AbiError } {
+    let before_total = k.total()
+    let tex_n = plan.physical_textures.len()
+    let buf_n = plan.physical_buffers.len()
+    let images = Vec.with_capacity<pe_gpu_abi.Image>(tex_n)
+    let views = Vec.with_capacity<pe_gpu_abi.ImageView>(tex_n)
+    let img_pools = Vec.with_capacity<Pool>(tex_n)
+    let buffers = Vec.with_capacity<pe_gpu_abi.Buffer>(buf_n)
+    let buf_pools = Vec.with_capacity<Pool>(buf_n)
+
+    for i in 0u64..tex_n {
+        let pt: view RdgPhysicalTexture = plan.physical_textures[i]
+        let desc = pt.spec.to_image_desc()
+        let vdim = pt.spec.view_dimension()
+        let (img, iv) = k.seen(pt.pool, pt.label, desc, vdim) catch {
+            e => {
+                // Roll back partial allocations so 0 GPU leases ever leak on error!
+                let leases = Vec.with_capacity<gpu.ResourceId>(views.len())
+                for j in 0u64..images.len() {
+                    k.release(img_pools[j], images[j])
+                    leases.push(views[j].lease)
+                }
+                k.let_go(leases.view_of())
+                fail e
+            }
+        }
+        images.push(img)
+        views.push(iv)
+        img_pools.push(pt.pool)
+    }
+
+    for i in 0u64..buf_n {
+        let pb: view RdgPhysicalBuffer = plan.physical_buffers[i]
+        let b = k.buffer(pb.pool, pb.label, pb.byte_size, pb.spec.usage) catch {
+            e => {
+                let leases = Vec.with_capacity<gpu.ResourceId>(views.len())
+                for j in 0u64..images.len() {
+                    k.release(img_pools[j], images[j])
+                    leases.push(views[j].lease)
+                }
+                for j in 0u64..buffers.len() {
+                    k.release_buffer(buf_pools[j], buffers[j])
+                }
+                k.let_go(leases.view_of())
+                fail e
+            }
+        }
+        buffers.push(b)
+        buf_pools.push(pb.pool)
+    }
+
+    let vkinds = Vec.with_capacity<RdgResourceKind>(plan.virtual_kinds.len())
+    for i in 0u64..plan.virtual_kinds.len() { vkinds.push(plan.virtual_kinds[i]) }
+    let vmap = Vec.with_capacity<u32>(plan.virtual_to_physical.len())
+    for i in 0u64..plan.virtual_to_physical.len() { vmap.push(plan.virtual_to_physical[i]) }
+
+    let after_total = k.total()
+    let alloc_bytes = if after_total >= before_total { after_total - before_total } else { 0u64 }
+
+    RdgAliasedPool {
+        physical_images: move images
+        physical_views: move views
+        physical_image_pools: move img_pools
+        physical_buffers: move buffers
+        physical_buffer_pools: move buf_pools
+        virtual_kinds: move vkinds
+        virtual_to_physical: move vmap
+        unaliased_bytes: plan.metrics.unaliased_total_bytes()
+        allocated_bytes: alloc_bytes
+        released: false
+    }
+}
+
+/// Resolves virtual resource `virt_id` to its aliased physical GPU `Image` in O(1).
+pub fn RdgAliasedPool.image_for(p: RdgAliasedPool, virt_id: u32) -> Option<pe_gpu_abi.Image> {
+    let vid = virt_id.to_u64()
+    if vid >= p.virtual_to_physical.len() || p.virtual_kinds[vid] != .Texture { return .None }
+    let pid = p.virtual_to_physical[vid].to_u64()
+    if pid >= p.physical_images.len() { return .None }
+    .Some(p.physical_images[pid])
+}
+
+/// Resolves virtual resource `virt_id` to its aliased physical GPU `ImageView` in O(1).
+pub fn RdgAliasedPool.view_for(p: RdgAliasedPool, virt_id: u32) -> Option<pe_gpu_abi.ImageView> {
+    let vid = virt_id.to_u64()
+    if vid >= p.virtual_to_physical.len() || p.virtual_kinds[vid] != .Texture { return .None }
+    let pid = p.virtual_to_physical[vid].to_u64()
+    if pid >= p.physical_views.len() { return .None }
+    .Some(p.physical_views[pid])
+}
+
+/// Resolves virtual resource `virt_id` to its aliased physical GPU `Buffer` in O(1).
+pub fn RdgAliasedPool.buffer_for(p: RdgAliasedPool, virt_id: u32) -> Option<pe_gpu_abi.Buffer> {
+    let vid = virt_id.to_u64()
+    if vid >= p.virtual_to_physical.len() || p.virtual_kinds[vid] != .Buffer { return .None }
+    let pid = p.virtual_to_physical[vid].to_u64()
+    if pid >= p.physical_buffers.len() { return .None }
+    .Some(p.physical_buffers[pid])
+}
+
+/// Measured VRAM savings fraction (`[0.0, 100.0]`) verified directly from `Keeper.total()`.
+pub fn RdgAliasedPool.saved_pct(p: RdgAliasedPool) -> f64 {
+    if p.unaliased_bytes == 0u64 || p.allocated_bytes >= p.unaliased_bytes { return 0.0f64 }
+    ((p.unaliased_bytes - p.allocated_bytes).to_f64() / p.unaliased_bytes.to_f64()) * 100.0f64
+}
+
+/// Releases EVERY physical GPU texture, view, and buffer lease back to `Keeper` (idempotent, 0 leaks!).
+pub fn RdgAliasedPool.give_back(mut p: RdgAliasedPool, mut k: Keeper) {
+    if p.released { return }
+    p.released = true
+    let view_leases = Vec.with_capacity<gpu.ResourceId>(p.physical_views.len())
+    for i in 0u64..p.physical_images.len() {
+        k.release(p.physical_image_pools[i], p.physical_images[i])
+        view_leases.push(p.physical_views[i].lease)
+    }
+    for i in 0u64..p.physical_buffers.len() {
+        k.release_buffer(p.physical_buffer_pools[i], p.physical_buffers[i])
+    }
+    k.let_go(view_leases.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 8. Canonical Full W10/W12 10-Slot `LiveFrameSpine` RDG & Wave Dispatch Hook
+// ---------------------------------------------------------------------------
+
+/// Named virtual resource IDs for the canonical 10-slot W10/W12 `LiveFrameSpine` RDG.
+@derive(Copy, Eq, Show)
+pub struct W12SpineRdgHandles {
+    pub scene_depth: u32
+    pub vis_id_buf: u32
+    pub gbuf_albedo_rough: u32
+    pub gbuf_normal_metal: u32
+    pub motion_vec: u32
+    pub hdr_scene_color: u32
+    pub post_tonemapped: u32
+    pub upscaled_hdr: u32
+    pub display_pq_out: u32
+    pub hair_xpbd_buf: u32
+    pub hwrt_tlas_scratch: u32
+    pub pcg_scatter_buf: u32
+    pub froxel_grid_buf: u32
+    pub hillaire_lut_tex: u32
+}
+
+/// Builds the full canonical 10-slot `LiveFrameSpine` RDG (`PreCompute` -> `VisResolve` ->
+/// `DirectLight` -> `IndirectGI` -> `Reflections` -> `Hair` -> `Translucency` -> `PostToneMap`
+/// -> `Upscale` -> `DisplayEncode`) for resolution `(width, height)` and `RenderToggles`.
+///
+/// Models real transient intermediates + independent async-compute passes overlapping graphics
+/// rasterization (Hair XPBD, HWRT TLAS refit, PCG scatter, Hillaire LUTs, Froxel light cluster
+/// overlapping Depth/VisBuffer & VSM shadow rasterization).
+pub fn build_w12_spine_rdg(width: u32, height: u32, toggles: RenderToggles) -> (RdgGraph, W12SpineRdgHandles) {
+    let g = RdgGraph.new(width, height)
+    let hdr_rt_use = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_STORAGE | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    let hdr_spec = RdgTextureSpec { width, height, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: hdr_rt_use }
+    let depth_spec = RdgTextureSpec {
+        width, height
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+    }
+    let vis_spec = RdgTextureSpec {
+        width, height
+        format: pe_gpu_abi.FMT_RG32UINT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC
+    }
+    let motion_spec = RdgTextureSpec {
+        width, height
+        format: pe_gpu_abi.FMT_RG16FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC
+    }
+    let lut_spec = RdgTextureSpec {
+        width: 256u32, height: 128u32
+        format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED
+    }
+    let storage_use = gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST
+    let indirect_use = storage_use | gpu.BUF_INDIRECT
+    let pixel_count = width.to_u64() * height.to_u64()
+    // Scale transient scratch buffers proportionally with pixel count (baseline ~1440p).
+    let tile_buf_bytes = std.num.max<u64>(65536u64, pixel_count * 4u64)
+    let reservoir_bytes = std.num.max<u64>(65536u64, pixel_count * 6u64)
+    let work_buf_bytes = std.num.max<u64>(65536u64, pixel_count * 5u64)
+
+    // Core spine-spanning & transient textures across all 10 SpineSlots
+    let scene_depth = g.declare_transient_texture("scene_depth", .Rest, depth_spec)
+    let vis_id_buf = g.declare_transient_texture("vis_id_buf", .Rest, vis_spec)
+    let gbuf_albedo_rough = g.declare_transient_texture("gbuf_albedo_rough", .Rest, hdr_spec)
+    let gbuf_normal_metal = g.declare_transient_texture("gbuf_normal_metal", .Rest, hdr_spec)
+    let motion_vec = g.declare_transient_texture("motion_vec", .Rest, motion_spec)
+    let hdr_scene_color = g.declare_transient_texture("hdr_scene_color", .Rest, hdr_spec)
+
+    // Slot-local full-res RGBA16F transient intermediates (prime aliasing candidates!)
+    let vsm_shadow_mask = g.declare_transient_texture("vsm_shadow_mask", .Shadows, hdr_spec)
+    let direct_diffuse_tmp = g.declare_transient_texture("direct_diffuse_tmp", .Rest, hdr_spec)
+    let direct_spec_tmp = g.declare_transient_texture("direct_spec_tmp", .Rest, hdr_spec)
+    let gi_raw_radiance = g.declare_transient_texture("gi_raw_radiance", .Rest, hdr_spec)
+    let gi_atrous_ping = g.declare_transient_texture("gi_atrous_ping", .Rest, hdr_spec)
+    let gi_atrous_pong = g.declare_transient_texture("gi_atrous_pong", .Rest, hdr_spec)
+    let refl_raw_radiance = g.declare_transient_texture("refl_raw_radiance", .Rest, hdr_spec)
+    let refl_spatial_tmp = g.declare_transient_texture("refl_spatial_tmp", .Rest, hdr_spec)
+    let hair_coverage_hdr = g.declare_transient_texture("hair_coverage_hdr", .Rest, hdr_spec)
+    let hair_resolve_tmp = g.declare_transient_texture("hair_resolve_tmp", .Rest, hdr_spec)
+    let refraction_copy = g.declare_transient_texture("refraction_copy", .Rest, hdr_spec)
+    let trans_denoised = g.declare_transient_texture("trans_denoised", .Rest, hdr_spec)
+    let volumetric_scatter_tmp = g.declare_transient_texture("volumetric_scatter_tmp", .Rest, hdr_spec)
+    let dof_coc_tmp = g.declare_transient_texture("dof_coc_tmp", .Rest, hdr_spec)
+    let bloom_scratch = g.declare_transient_texture("bloom_scratch", .Rest, hdr_spec)
+    let post_tonemapped = g.declare_transient_texture("post_tonemapped", .Rest, hdr_spec)
+    let upscaled_hdr = g.declare_transient_texture("upscaled_hdr", .Rest, hdr_spec)
+    let display_pq_out = g.declare_transient_texture("display_pq_out", .Rest, hdr_spec)
+    let hillaire_lut_tex = g.declare_transient_texture("hillaire_sky_lut", .Textures, lut_spec)
+
+    // Transient storage/indirect scratch buffers across slots
+    let hwrt_tlas_scratch = g.declare_transient_buffer("hwrt_tlas_scratch", .Geometry, RdgBufferSpec { size: work_buf_bytes, usage: storage_use })
+    let hair_xpbd_buf = g.declare_transient_buffer("hair_xpbd_scratch", .Geometry, RdgBufferSpec { size: tile_buf_bytes, usage: storage_use })
+    let pcg_scatter_buf = g.declare_transient_buffer("pcg_scatter_indirect", .Geometry, RdgBufferSpec { size: tile_buf_bytes, usage: indirect_use })
+    let froxel_grid_buf = g.declare_transient_buffer("froxel_light_cluster", .Rest, RdgBufferSpec { size: tile_buf_bytes, usage: storage_use })
+    let vis_tile_bins = g.declare_transient_buffer("vis_tile_bins", .Geometry, RdgBufferSpec { size: tile_buf_bytes, usage: indirect_use })
+    let di_reservoir_tmp = g.declare_transient_buffer("di_reservoir_tmp", .Rest, RdgBufferSpec { size: reservoir_bytes, usage: storage_use })
+    let gi_reservoir_tmp = g.declare_transient_buffer("gi_reservoir_tmp", .Rest, RdgBufferSpec { size: reservoir_bytes, usage: storage_use })
+    let refl_ray_queue = g.declare_transient_buffer("refl_ray_queue", .Rest, RdgBufferSpec { size: tile_buf_bytes, usage: storage_use })
+    let hair_dsm_layers = g.declare_transient_buffer("hair_dsm_layers", .Shadows, RdgBufferSpec { size: work_buf_bytes, usage: storage_use })
+    let trans_surface_buf = g.declare_transient_buffer("trans_surface_buf", .Rest, RdgBufferSpec { size: tile_buf_bytes, usage: storage_use })
+    let histogram_scratch = g.declare_transient_buffer("histogram_scratch", .Rest, RdgBufferSpec { size: 4u64 << 20u64, usage: storage_use })
+
+    // --- Slot 0: PreCompute (Graphics Depth/VisBuffer + 5 Independent Async Compute Passes!) ---
+    let p_depth = g.add_pass("depth_vis_prepass", .PreCompute, .Graphics, 1450u32)
+    g.use_resource(p_depth, scene_depth, .Write)
+    g.use_resource(p_depth, vis_id_buf, .Write)
+    g.use_resource(p_depth, motion_vec, .Write)
+
+    let p_tlas = g.add_pass("hwrt_tlas_refit", .PreCompute, .AsyncCompute, 420u32)
+    g.use_resource(p_tlas, hwrt_tlas_scratch, .Write)
+
+    let p_hair_sim = g.add_pass("hair_xpbd_sim", .PreCompute, .AsyncCompute, 510u32)
+    g.use_resource(p_hair_sim, hair_xpbd_buf, .Write)
+
+    let p_pcg = g.add_pass("pcg_scatter_cull", .PreCompute, .AsyncCompute, 320u32)
+    g.use_resource(p_pcg, pcg_scatter_buf, .Write)
+
+    let p_sky_lut = g.add_pass("hillaire_sky_luts", .PreCompute, .AsyncCompute, 180u32)
+    g.use_resource(p_sky_lut, hillaire_lut_tex, .Write)
+
+    let p_froxel = g.add_pass("froxel_light_cluster", .PreCompute, .AsyncCompute, 260u32)
+    g.use_resource(p_froxel, froxel_grid_buf, .Write)
+
+    // --- Slot 1: VisResolve ---
+    let p_vis = g.add_pass("vis_material_bin", .VisResolve, .Graphics, 1850u32)
+    g.use_resource(p_vis, vis_id_buf, .Read)
+    g.use_resource(p_vis, scene_depth, .Read)
+    g.use_resource(p_vis, pcg_scatter_buf, .Read)
+    g.use_resource(p_vis, vis_tile_bins, .ReadWrite)
+    g.use_resource(p_vis, gbuf_albedo_rough, .Write)
+    g.use_resource(p_vis, gbuf_normal_metal, .Write)
+
+    // --- Slot 2: DirectLight ---
+    let p_direct = g.add_pass("direct_vsm_megalights", .DirectLight, .Graphics, 2100u32)
+    g.use_resource(p_direct, scene_depth, .Read)
+    g.use_resource(p_direct, gbuf_albedo_rough, .Read)
+    g.use_resource(p_direct, gbuf_normal_metal, .Read)
+    g.use_resource(p_direct, froxel_grid_buf, .Read)
+    g.use_resource(p_direct, hillaire_lut_tex, .Read)
+    g.use_resource(p_direct, vsm_shadow_mask, .ReadWrite)
+    g.use_resource(p_direct, di_reservoir_tmp, .ReadWrite)
+    g.use_resource(p_direct, direct_diffuse_tmp, .ReadWrite)
+    g.use_resource(p_direct, direct_spec_tmp, .ReadWrite)
+    g.use_resource(p_direct, hdr_scene_color, .Write)
+
+    // --- Slot 3: IndirectGI ---
+    let p_gi = g.add_pass("indirect_gi_restir_svgf", .IndirectGI, .AsyncCompute, 1650u32)
+    g.use_resource(p_gi, scene_depth, .Read)
+    g.use_resource(p_gi, gbuf_normal_metal, .Read)
+    g.use_resource(p_gi, hwrt_tlas_scratch, .Read)
+    g.use_resource(p_gi, gi_reservoir_tmp, .ReadWrite)
+    g.use_resource(p_gi, gi_raw_radiance, .ReadWrite)
+    g.use_resource(p_gi, gi_atrous_ping, .ReadWrite)
+    g.use_resource(p_gi, gi_atrous_pong, .ReadWrite)
+    g.use_resource(p_gi, hdr_scene_color, .ReadWrite)
+
+    // --- Slot 4: Reflections ---
+    if toggles.traces || toggles.rt_translucency {
+        let p_refl = g.add_pass("glossy_rt_reflections", .Reflections, .AsyncCompute, 1300u32)
+        g.use_resource(p_refl, scene_depth, .Read)
+        g.use_resource(p_refl, gbuf_normal_metal, .Read)
+        g.use_resource(p_refl, hwrt_tlas_scratch, .Read)
+        g.use_resource(p_refl, refl_ray_queue, .ReadWrite)
+        g.use_resource(p_refl, refl_raw_radiance, .ReadWrite)
+        g.use_resource(p_refl, refl_spatial_tmp, .ReadWrite)
+        g.use_resource(p_refl, hdr_scene_color, .ReadWrite)
+    }
+
+    // --- Slot 5: Hair ---
+    if toggles.hair_groom {
+        let p_hair = g.add_pass("hair_dsm_strand_resolve", .Hair, .Graphics, 980u32)
+        g.use_resource(p_hair, scene_depth, .Read)
+        g.use_resource(p_hair, hair_xpbd_buf, .Read)
+        g.use_resource(p_hair, hair_dsm_layers, .ReadWrite)
+        g.use_resource(p_hair, hair_coverage_hdr, .ReadWrite)
+        g.use_resource(p_hair, hair_resolve_tmp, .ReadWrite)
+        g.use_resource(p_hair, hdr_scene_color, .ReadWrite)
+    }
+
+    // --- Slot 6: Translucency ---
+    if toggles.rt_translucency || toggles.fog || toggles.clouds {
+        let p_trans = g.add_pass("rt_translucency_volumetrics", .Translucency, .Graphics, 1150u32)
+        g.use_resource(p_trans, scene_depth, .Read)
+        g.use_resource(p_trans, hillaire_lut_tex, .Read)
+        g.use_resource(p_trans, trans_surface_buf, .ReadWrite)
+        g.use_resource(p_trans, refraction_copy, .ReadWrite)
+        g.use_resource(p_trans, trans_denoised, .ReadWrite)
+        g.use_resource(p_trans, volumetric_scatter_tmp, .ReadWrite)
+        g.use_resource(p_trans, hdr_scene_color, .ReadWrite)
+    }
+
+    // --- Slot 7: PostToneMap ---
+    let p_post = g.add_pass("post_dof_bloom_aces2", .PostToneMap, .Graphics, 820u32)
+    g.use_resource(p_post, hdr_scene_color, .Read)
+    g.use_resource(p_post, motion_vec, .Read)
+    g.use_resource(p_post, dof_coc_tmp, .ReadWrite)
+    g.use_resource(p_post, bloom_scratch, .ReadWrite)
+    g.use_resource(p_post, histogram_scratch, .ReadWrite)
+    g.use_resource(p_post, post_tonemapped, .Write)
+
+    // --- Slot 8: Upscale ---
+    let p_upscale = g.add_pass("cross_vendor_upscale", .Upscale, .AsyncCompute, 640u32)
+    g.use_resource(p_upscale, post_tonemapped, .Read)
+    g.use_resource(p_upscale, scene_depth, .Read)
+    g.use_resource(p_upscale, motion_vec, .Read)
+    g.use_resource(p_upscale, upscaled_hdr, .Write)
+
+    // --- Slot 9: DisplayEncode ---
+    let p_disp = g.add_pass("hdr10_display_encode", .DisplayEncode, .Graphics, 290u32)
+    g.use_resource(p_disp, upscaled_hdr, .Read)
+    g.use_resource(p_disp, display_pq_out, .Write)
+
+    let handles = W12SpineRdgHandles {
+        scene_depth
+        vis_id_buf
+        gbuf_albedo_rough
+        gbuf_normal_metal
+        motion_vec
+        hdr_scene_color
+        post_tonemapped
+        upscaled_hdr
+        display_pq_out
+        hair_xpbd_buf
+        hwrt_tlas_scratch
+        pcg_scatter_buf
+        froxel_grid_buf
+        hillaire_lut_tex
+    }
+    (move g, handles)
+}
+
+/// Concurrent compute-encoder dispatch descriptor used by `encode_async_compute_wave`.
+pub struct AsyncComputeDispatch {
+    pub label: str
+    pub pipeline: pe_gpu_abi.ComputePipeline
+    pub bind_group: pe_gpu_abi.BindGroup
+    pub workgroups: [u32; 3]
+}
+
+/// Dawn/Metal concurrent compute-encoder dispatch hook:
+/// Emits a batch of DAG-verified independent compute passes onto a single `CommandEncoder`
+/// without artificial inter-pass serialization barriers so Apple Silicon Metal (and D3D12/Vulkan
+/// async compute queues) execute them concurrently alongside graphics encoders when
+/// `serialize_passes=false`.
+pub fn encode_async_compute_wave(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    dispatches: [AsyncComputeDispatch],
+) {
+    let no_dyn: [u32; 0] = []
+    for i in 0u64..dispatches.len() {
+        let d: view AsyncComputeDispatch = dispatches[i]
+        enc.begin_compute_pass(d.label)
+        enc.set_compute_pipeline(d.pipeline)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, d.bind_group, no_dyn)
+        enc.dispatch_workgroups(d.workgroups[0u64], d.workgroups[1u64], d.workgroups[2u64])
+        enc.end_compute_pass()
+    }
+}

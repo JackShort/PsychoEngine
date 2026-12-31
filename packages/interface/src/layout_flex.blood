@@ -1,0 +1,606 @@
+/// The layout of a flex container.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Flexbox Solver (`display: flex`)
+// ---------------------------------------------------------------------------
+
+priv fn layout_flex<M: MeasureCallback>(
+    mut tree: LayoutTree,
+    id: u64,
+    eff_w: Option<f32>,
+    eff_h: Option<f32>,
+    avail_w: AvailableSpace,
+    avail_h: AvailableSpace,
+    min_w: Option<f32>,
+    max_w: Option<f32>,
+    min_h: Option<f32>,
+    max_h: Option<f32>,
+    padding: ResolvedEdges,
+    border: ResolvedEdges,
+    perform_layout: bool,
+    mut measurer: M,
+) -> (f32, f32, f32, f32) {
+    let pb_h = padding.horiz() + border.horiz()
+    let pb_v = padding.vert() + border.vert()
+    let fd = tree.nodes[id].style.flex_direction
+    let fw = tree.nodes[id].style.flex_wrap
+    let is_row = fd == .Row || fd == .RowReverse
+    let is_rev = fd == .RowReverse || fd == .ColumnReverse
+    let align_items = tree.nodes[id].style.align_items
+    let justify_content = tree.nodes[id].style.justify_content
+    let align_content = tree.nodes[id].style.align_content
+
+    let def_inner_w: Option<f32> = match eff_w { .Some(w) => .Some(f32_max(w - pb_h, 0.0f32)), .None => .None }
+    let def_inner_h: Option<f32> = match eff_h { .Some(h) => .Some(f32_max(h - pb_v, 0.0f32)), .None => .None }
+
+    let avail_inner_w = match def_inner_w {
+        .Some(w) => AvailableSpace.Definite(w)
+        .None => match avail_w {
+            .Definite(w) => {
+                let cap = match max_w { .Some(mx) => f32_min(w, mx), .None => w }
+                AvailableSpace.Definite(f32_max(cap - pb_h, 0.0f32))
+            }
+            other => other
+        }
+    }
+    let avail_inner_h = match def_inner_h {
+        .Some(h) => AvailableSpace.Definite(h)
+        .None => match avail_h {
+            .Definite(h) => {
+                let cap = match max_h { .Some(mx) => f32_min(h, mx), .None => h }
+                AvailableSpace.Definite(f32_max(cap - pb_v, 0.0f32))
+            }
+            other => other
+        }
+    }
+
+    let gap_x = f32_max(tree.nodes[id].style.gap_col.resolve_opt(def_inner_w), 0.0f32)
+    let gap_y = f32_max(tree.nodes[id].style.gap_row.resolve_opt(def_inner_h), 0.0f32)
+    let main_gap = if is_row { gap_x } else { gap_y }
+    let cross_gap = if is_row { gap_y } else { gap_x }
+
+    let def_main = if is_row { def_inner_w } else { def_inner_h }
+    let def_cross = if is_row { def_inner_h } else { def_inner_w }
+    let avail_main_opt = if is_row { avail_inner_w.as_opt() } else { avail_inner_h.as_opt() }
+    let wrap_limit: Option<f32> = match def_main { .Some(m) => .Some(m), .None => avail_main_opt }
+
+    // 1. Collect in-flow items and compute flex base & hypothetical main sizes
+    let items = Vec.new<FlexItem>()
+    let num_children = tree.nodes[id].children.len()
+    for ci in 0u64..num_children {
+        let cid = tree.nodes[id].children[ci]
+        if tree.nodes[cid].style.display == .None {
+            if perform_layout { zero_subtree(mut tree, cid) }
+            continue
+        }
+        if tree.nodes[cid].style.position == .Absolute { continue }
+
+        let ml_auto = tree.nodes[cid].style.margin.left == .Auto
+        let mr_auto = tree.nodes[cid].style.margin.right == .Auto
+        let mt_auto = tree.nodes[cid].style.margin.top == .Auto
+        let mb_auto = tree.nodes[cid].style.margin.bottom == .Auto
+        let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(def_inner_w)
+        let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(def_inner_w)
+        let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(def_inner_w)
+        let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(def_inner_w)
+
+        let c_pb_h = resolve_edges_len(tree.nodes[cid].style.padding, def_inner_w).horiz()
+            + resolve_edges_len(tree.nodes[cid].style.border, def_inner_w).horiz()
+        let c_pb_v = resolve_edges_len(tree.nodes[cid].style.padding, def_inner_w).vert()
+            + resolve_edges_len(tree.nodes[cid].style.border, def_inner_w).vert()
+        let c_pb_main = if is_row { c_pb_h } else { c_pb_v }
+
+        let explicit_min_main = if is_row {
+            tree.nodes[cid].style.min_width.resolve(def_inner_w)
+        } else {
+            tree.nodes[cid].style.min_height.resolve(def_inner_h)
+        }
+        let c_min_main = match explicit_min_main {
+            .Some(v) => f32_max(v, c_pb_main)
+            .None => c_pb_main
+        }
+        let c_max_main = match (if is_row { tree.nodes[cid].style.max_width.resolve(def_inner_w) } else { tree.nodes[cid].style.max_height.resolve(def_inner_h) }) {
+            .Some(v) => v
+            .None => F32_INF
+        }
+
+        let basis_opt = tree.nodes[cid].style.flex_basis.resolve(def_main)
+        let style_main_opt = if is_row {
+            tree.nodes[cid].style.width.resolve(def_inner_w)
+        } else {
+            tree.nodes[cid].style.height.resolve(def_inner_h)
+        }
+        let style_cross_opt = if is_row {
+            tree.nodes[cid].style.height.resolve(def_inner_h)
+        } else {
+            tree.nodes[cid].style.width.resolve(def_inner_w)
+        }
+        let eff_a = effective_align(tree.nodes[cid].style.align_self, align_items)
+
+        let base_measured = false
+        let base_main = match basis_opt {
+            .Some(b) => b
+            .None => match style_main_opt {
+                .Some(m) => m
+                .None => {
+                    // Measure intrinsic main size
+                    let probe_aw = if is_row {
+                        if avail_inner_w == .MinContent {
+                            AvailableSpace.MinContent
+                        } else if fw == .NoWrap {
+                            AvailableSpace.MaxContent
+                        } else {
+                            avail_inner_w
+                        }
+                    } else {
+                        match style_cross_opt {
+                            .Some(cw) => AvailableSpace.Definite(cw)
+                            .None => match def_inner_w {
+                                .Some(w) => if eff_a == .Stretch { AvailableSpace.Definite(f32_max(w - ml - mr, 0.0f32)) } else { AvailableSpace.Definite(f32_max(w - ml - mr, 0.0f32)) }
+                                .None => avail_inner_w
+                            }
+                        }
+                    }
+                    let probe_ah = if is_row {
+                        match style_cross_opt {
+                            .Some(ch) => AvailableSpace.Definite(ch)
+                            .None => avail_inner_h
+                        }
+                    } else {
+                        if avail_inner_h == .MinContent { AvailableSpace.MinContent } else { AvailableSpace.MaxContent }
+                    }
+                    let probe_kw: Option<f32> = if !is_row {
+                        match style_cross_opt {
+                            .Some(cw) => .Some(cw)
+                            .None => if eff_a == .Stretch && !ml_auto && !mr_auto {
+                                match def_inner_w { .Some(w) => .Some(f32_max(w - ml - mr, 0.0f32)), .None => .None }
+                            } else { .None }
+                        }
+                    } else { .None }
+                    let saved_min_w = tree.nodes[cid].style.min_width
+                    let saved_max_w = tree.nodes[cid].style.max_width
+                    let saved_min_h = tree.nodes[cid].style.min_height
+                    let saved_max_h = tree.nodes[cid].style.max_height
+                    if is_row {
+                        tree.nodes[cid].style.min_width = .Auto
+                        tree.nodes[cid].style.max_width = .Auto
+                    } else {
+                        tree.nodes[cid].style.min_height = .Auto
+                        tree.nodes[cid].style.max_height = .Auto
+                    }
+                    let (mw, mh) = layout_node<M>(mut tree, cid, probe_kw, .None, probe_aw, probe_ah, def_inner_w, def_inner_h, false, mut measurer)
+                    tree.nodes[cid].style.min_width = saved_min_w
+                    tree.nodes[cid].style.max_width = saved_max_w
+                    tree.nodes[cid].style.min_height = saved_min_h
+                    tree.nodes[cid].style.max_height = saved_max_h
+                    base_measured = true
+                    if is_row { mw } else { mh }
+                }
+            }
+        }
+
+        // CSS Flexbox §4.5: Automatic minimum size for non-scroll leaf flex items with min-size: auto.
+        // Scoped to leaf items (`children.is_empty()`) so measurement stays strictly O(1) per item
+        // (zero recursive subtree blowup on deep flex trees) while preserving intrinsic text/icon height.
+        let overflow_main = if is_row { tree.nodes[cid].style.overflow_x } else { tree.nodes[cid].style.overflow_y }
+        let already_min_probe = if is_row { avail_inner_w == .MinContent } else { avail_inner_h == .MinContent }
+        if explicit_min_main is .None && overflow_main == .Visible && tree.nodes[cid].children.is_empty() && !already_min_probe && (def_main is .Some(_) || avail_main_opt is .Some(_)) {
+            let content_min = if !is_row && base_measured && tree.nodes[cid].children.is_empty() {
+                base_main
+            } else {
+                let min_aw = if is_row {
+                    AvailableSpace.MinContent
+                } else {
+                    match style_cross_opt {
+                        .Some(cw) => AvailableSpace.Definite(cw)
+                        .None => match def_inner_w {
+                            .Some(w) => AvailableSpace.Definite(f32_max(w - ml - mr, 0.0f32))
+                            .None => avail_inner_w
+                        }
+                    }
+                }
+                let min_ah = if is_row {
+                    match style_cross_opt {
+                        .Some(ch) => AvailableSpace.Definite(ch)
+                        .None => avail_inner_h
+                    }
+                } else {
+                    AvailableSpace.MinContent
+                }
+                let min_kw: Option<f32> = if !is_row {
+                    match style_cross_opt {
+                        .Some(cw) => .Some(cw)
+                        .None => if eff_a == .Stretch && !ml_auto && !mr_auto {
+                            match def_inner_w { .Some(w) => .Some(f32_max(w - ml - mr, 0.0f32)), .None => .None }
+                        } else { .None }
+                    }
+                } else { .None }
+                let saved_w = tree.nodes[cid].style.width
+                let saved_h = tree.nodes[cid].style.height
+                let saved_min_w = tree.nodes[cid].style.min_width
+                let saved_max_w = tree.nodes[cid].style.max_width
+                let saved_min_h = tree.nodes[cid].style.min_height
+                let saved_max_h = tree.nodes[cid].style.max_height
+                if is_row {
+                    tree.nodes[cid].style.width = .Auto
+                    tree.nodes[cid].style.min_width = .Auto
+                    tree.nodes[cid].style.max_width = .Auto
+                } else {
+                    tree.nodes[cid].style.height = .Auto
+                    tree.nodes[cid].style.min_height = .Auto
+                    tree.nodes[cid].style.max_height = .Auto
+                }
+                let (mmw, mmh) = layout_node<M>(mut tree, cid, min_kw, .None, min_aw, min_ah, def_inner_w, def_inner_h, false, mut measurer)
+                tree.nodes[cid].style.width = saved_w
+                tree.nodes[cid].style.height = saved_h
+                tree.nodes[cid].style.min_width = saved_min_w
+                tree.nodes[cid].style.max_width = saved_max_w
+                tree.nodes[cid].style.min_height = saved_min_h
+                tree.nodes[cid].style.max_height = saved_max_h
+                if is_row { mmw } else { mmh }
+            }
+            let capped_content = f32_min(content_min, c_max_main)
+            let auto_min = match style_main_opt {
+                .Some(sp) => f32_min(f32_min(sp, c_max_main), capped_content)
+                .None => capped_content
+            }
+            c_min_main = f32_max(auto_min, c_pb_main)
+        }
+        let hyp_main = f32_clamp(base_main, c_min_main, c_max_main)
+
+        items.push(FlexItem {
+            id: cid
+            base_main
+            hyp_main
+            target_main: hyp_main
+            min_main: c_min_main
+            max_main: c_max_main
+            margin_main_start: if is_row { ml } else { mt }
+            margin_main_end: if is_row { mr } else { mb }
+            margin_main_start_auto: if is_row { ml_auto } else { mt_auto }
+            margin_main_end_auto: if is_row { mr_auto } else { mb_auto }
+            margin_cross_start: if is_row { mt } else { ml }
+            margin_cross_end: if is_row { mb } else { mr }
+            margin_cross_start_auto: if is_row { mt_auto } else { ml_auto }
+            margin_cross_end_auto: if is_row { mb_auto } else { mr_auto }
+            grow: tree.nodes[cid].style.flex_grow
+            shrink: tree.nodes[cid].style.flex_shrink
+            frozen: false
+            cross_size: 0.0f32
+            cross_auto: style_cross_opt is .None
+            align_self: eff_a
+            main_pos: 0.0f32
+            cross_pos: 0.0f32
+        })
+    }
+
+    // 2. Break items into flex lines
+    let lines = Vec.new<FlexLine>()
+    if items.len() > 0u64 {
+        if fw == .NoWrap {
+            lines.push(FlexLine { start: 0u64, end: items.len(), cross_size: 0.0f32, cross_pos: 0.0f32 })
+        } else {
+            let lim = match wrap_limit { .Some(m) => m, .None => F32_INF }
+            let line_start: u64 = 0u64
+            let line_main = 0.0f32
+            for idx in 0u64..items.len() {
+                let outer = items[idx].hyp_main + items[idx].margin_main_start + items[idx].margin_main_end
+                let add = if idx == line_start { outer } else { main_gap + outer }
+                if idx > line_start && line_main + add > lim + 0.01f32 {
+                    lines.push(FlexLine { start: line_start, end: idx, cross_size: 0.0f32, cross_pos: 0.0f32 })
+                    line_start = idx
+                    line_main = outer
+                } else {
+                    line_main += add
+                }
+            }
+            lines.push(FlexLine { start: line_start, end: items.len(), cross_size: 0.0f32, cross_pos: 0.0f32 })
+        }
+    }
+
+    // 3. Resolve flexible lengths per line (CSS Flexbox 9.7)
+    let max_line_main = 0.0f32
+    for li in 0u64..lines.len() {
+        let s = lines[li].start
+        let e = lines[li].end
+        let count = e - s
+        let total_gaps = if count > 1u64 { main_gap * (count - 1u64).to_f32() } else { 0.0f32 }
+        let hyp_sum = total_gaps
+        for idx in s..e {
+            hyp_sum += items[idx].hyp_main + items[idx].margin_main_start + items[idx].margin_main_end
+        }
+        let target_line_main = match def_main {
+            .Some(m) => m
+            .None => match avail_main_opt {
+                .Some(am) => if hyp_sum > am { am } else { hyp_sum }
+                .None => hyp_sum
+            }
+        }
+        let growing = hyp_sum < target_line_main
+
+        for idx in s..e {
+            let freeze = if growing {
+                items[idx].grow == 0.0f32 || items[idx].base_main > items[idx].hyp_main
+            } else {
+                items[idx].shrink == 0.0f32 || items[idx].base_main < items[idx].hyp_main
+            }
+            items[idx].frozen = freeze
+            items[idx].target_main = if freeze { items[idx].hyp_main } else { items[idx].base_main }
+        }
+
+        let initial_free = target_line_main - total_gaps
+        for idx in s..e {
+            let sz = if items[idx].frozen { items[idx].target_main } else { items[idx].base_main }
+            initial_free -= sz + items[idx].margin_main_start + items[idx].margin_main_end
+        }
+
+        for _iter in 0u64..16u64 {
+            let unfrozen: u64 = 0u64
+            let rem_free = target_line_main - total_gaps
+            let factor_sum = 0.0f32
+            for idx in s..e {
+                let sz = if items[idx].frozen { items[idx].target_main } else { items[idx].base_main }
+                rem_free -= sz + items[idx].margin_main_start + items[idx].margin_main_end
+                if !items[idx].frozen {
+                    unfrozen += 1u64
+                    factor_sum += if growing { items[idx].grow } else { items[idx].shrink }
+                }
+            }
+            if unfrozen == 0u64 { break }
+            if factor_sum < 1.0f32 {
+                let scaled = initial_free * factor_sum
+                if std.f32.abs(scaled) < std.f32.abs(rem_free) { rem_free = scaled }
+            }
+            let total_violation = 0.0f32
+            if growing && rem_free > 0.0f32 {
+                let sum_g = 0.0f32
+                for idx in s..e { if !items[idx].frozen { sum_g += items[idx].grow } }
+                if sum_g > 0.0f32 {
+                    for idx in s..e {
+                        if !items[idx].frozen {
+                            let raw = items[idx].base_main + rem_free * (items[idx].grow / sum_g)
+                            let clamped = f32_clamp(raw, items[idx].min_main, items[idx].max_main)
+                            items[idx].target_main = clamped
+                            total_violation += clamped - raw
+                        }
+                    }
+                }
+            } else if !growing && rem_free < 0.0f32 {
+                let sum_s = 0.0f32
+                for idx in s..e {
+                    if !items[idx].frozen {
+                        sum_s += items[idx].shrink * f32_max(items[idx].base_main, 0.0f32)
+                    }
+                }
+                if sum_s > 0.0f32 {
+                    for idx in s..e {
+                        if !items[idx].frozen {
+                            let ratio = (items[idx].shrink * f32_max(items[idx].base_main, 0.0f32)) / sum_s
+                            let raw = items[idx].base_main + rem_free * ratio
+                            let clamped = f32_clamp(raw, items[idx].min_main, items[idx].max_main)
+                            items[idx].target_main = clamped
+                            total_violation += clamped - raw
+                        }
+                    }
+                } else {
+                    for idx in s..e {
+                        if !items[idx].frozen {
+                            items[idx].target_main = items[idx].hyp_main
+                            items[idx].frozen = true
+                        }
+                    }
+                    break
+                }
+            } else {
+                for idx in s..e {
+                    if !items[idx].frozen {
+                        items[idx].target_main = f32_clamp(items[idx].base_main, items[idx].min_main, items[idx].max_main)
+                        items[idx].frozen = true
+                    }
+                }
+                break
+            }
+
+            if std.f32.abs(total_violation) < 1.0e-4f32 {
+                for idx in s..e { items[idx].frozen = true }
+                break
+            }
+            for idx in s..e {
+                if !items[idx].frozen {
+                    if total_violation > 0.0f32 && items[idx].target_main <= items[idx].min_main + 1.0e-4f32 {
+                        items[idx].frozen = true
+                    } else if total_violation < 0.0f32 && items[idx].target_main >= items[idx].max_main - 1.0e-4f32 {
+                        items[idx].frozen = true
+                    }
+                }
+            }
+        }
+
+        let used_main = total_gaps
+        for idx in s..e {
+            used_main += items[idx].target_main + items[idx].margin_main_start + items[idx].margin_main_end
+        }
+        max_line_main = f32_max(max_line_main, used_main)
+    }
+
+    // 4. Determine cross size of each item and each line
+    let total_cross = 0.0f32
+    for li in 0u64..lines.len() {
+        let s = lines[li].start
+        let e = lines[li].end
+        let line_cross = 0.0f32
+        for idx in s..e {
+            let cid = items[idx].id
+            let kw: Option<f32> = if is_row { .Some(items[idx].target_main) } else { .None }
+            let kh: Option<f32> = if !is_row { .Some(items[idx].target_main) } else { .None }
+            let (cw, ch) = layout_node<M>(mut tree, cid, kw, kh, avail_inner_w, avail_inner_h, def_inner_w, def_inner_h, false, mut measurer)
+            let c_sz = if is_row { ch } else { cw }
+            items[idx].cross_size = c_sz
+            let outer_cross = c_sz + items[idx].margin_cross_start + items[idx].margin_cross_end
+            line_cross = f32_max(line_cross, outer_cross)
+        }
+        if lines.len() == 1u64 {
+            if def_cross is .Some(dc) {
+                line_cross = dc
+            }
+        }
+        lines[li].cross_size = line_cross
+        total_cross += line_cross
+    }
+    if lines.len() > 1u64 {
+        total_cross += cross_gap * (lines.len() - 1u64).to_f32()
+    }
+
+    // 5. Final container dimensions
+    let resolved_inner_main = match def_main { .Some(m) => m, .None => max_line_main }
+    let resolved_inner_cross = match def_cross { .Some(c) => c, .None => total_cross }
+    let final_w = match eff_w {
+        .Some(w) => w
+        .None => clamp_size((if is_row { resolved_inner_main } else { resolved_inner_cross }) + pb_h, min_w, max_w, pb_h)
+    }
+    let final_h = match eff_h {
+        .Some(h) => h
+        .None => clamp_size((if is_row { resolved_inner_cross } else { resolved_inner_main }) + pb_v, min_h, max_h, pb_v)
+    }
+    if !perform_layout {
+        return (final_w, final_h, final_w, final_h)
+    }
+
+    let inner_w = f32_max(final_w - pb_h, 0.0f32)
+    let inner_h = f32_max(final_h - pb_v, 0.0f32)
+    let inner_main = if is_row { inner_w } else { inner_h }
+    let inner_cross = if is_row { inner_h } else { inner_w }
+
+    // 6. Align-content (cross-axis line distribution)
+    let free_cross = inner_cross - total_cross
+    if (align_content == .Stretch || align_content == .Normal) && free_cross > 0.0f32 && lines.len() > 0u64 {
+        let extra = free_cross / lines.len().to_f32()
+        for li in 0u64..lines.len() {
+            lines[li].cross_size += extra
+        }
+        free_cross = 0.0f32
+    }
+    let (cross_start_off, cross_step_gap) = distribute_axis(align_content, free_cross, lines.len(), cross_gap)
+    let cur_cross = cross_start_off
+    if fw == .WrapReverse {
+        let li_i: i64 = lines.len().to_i64() - 1i64
+        while li_i >= 0i64 {
+            let li = li_i.to_u64()
+            lines[li].cross_pos = cur_cross
+            cur_cross += lines[li].cross_size + cross_step_gap
+            li_i -= 1i64
+        }
+    } else {
+        for li in 0u64..lines.len() {
+            lines[li].cross_pos = cur_cross
+            cur_cross += lines[li].cross_size + cross_step_gap
+        }
+    }
+
+    // 7. Stretch items & position each line's items, then perform final recursive layout
+    let content_max_x = padding.left + border.left
+    let content_max_y = padding.top + border.top
+    for li in 0u64..lines.len() {
+        let s = lines[li].start
+        let e = lines[li].end
+        let count = e - s
+        let line_cross = lines[li].cross_size
+        let line_cross_pos = lines[li].cross_pos
+        let total_gaps = if count > 1u64 { main_gap * (count - 1u64).to_f32() } else { 0.0f32 }
+        let used = total_gaps
+        let auto_margins: u64 = 0u64
+        for idx in s..e {
+            used += items[idx].target_main + items[idx].margin_main_start + items[idx].margin_main_end
+            if items[idx].margin_main_start_auto { auto_margins += 1u64 }
+            if items[idx].margin_main_end_auto { auto_margins += 1u64 }
+        }
+        let free_main = inner_main - used
+        let (main_off, step_gap) = if auto_margins > 0u64 && free_main > 0.0f32 {
+            let per = free_main / auto_margins.to_f32()
+            for idx in s..e {
+                if items[idx].margin_main_start_auto { items[idx].margin_main_start = per }
+                if items[idx].margin_main_end_auto { items[idx].margin_main_end = per }
+            }
+            (0.0f32, main_gap)
+        } else {
+            // In CSS Flexbox, `row-reverse` / `column-reverse` flips main-start and main-end:
+            // `justify-content: flex-start`/`normal` packs against the physical right/bottom edge!
+            let eff_jc = if is_rev {
+                match justify_content {
+                    .Start => AlignContent.End
+                    .Normal => AlignContent.End
+                    .Stretch => AlignContent.End
+                    .End => AlignContent.Start
+                    other => other
+                }
+            } else {
+                justify_content
+            }
+            distribute_axis(eff_jc, free_main, count, main_gap)
+        }
+
+        let cur_main = main_off
+        for k in 0u64..count {
+            let idx = if is_rev { e - 1u64 - k } else { s + k }
+            let m_start = if is_rev { items[idx].margin_main_end } else { items[idx].margin_main_start }
+            let m_end = if is_rev { items[idx].margin_main_start } else { items[idx].margin_main_end }
+            items[idx].main_pos = cur_main + m_start
+            cur_main += m_start + items[idx].target_main + m_end
+            if k + 1u64 < count { cur_main += step_gap }
+
+            // Stretch cross size if applicable
+            let cid = items[idx].id
+            let stretched_cross = if items[idx].cross_auto
+                && items[idx].align_self == .Stretch
+                && !items[idx].margin_cross_start_auto
+                && !items[idx].margin_cross_end_auto
+            {
+                let c_min = if is_row { tree.nodes[cid].style.min_height.resolve(.Some(inner_h)) } else { tree.nodes[cid].style.min_width.resolve(.Some(inner_w)) }
+                let c_max = if is_row { tree.nodes[cid].style.max_height.resolve(.Some(inner_h)) } else { tree.nodes[cid].style.max_width.resolve(.Some(inner_w)) }
+                clamp_size(line_cross - items[idx].margin_cross_start - items[idx].margin_cross_end, c_min, c_max, 0.0f32)
+            } else {
+                items[idx].cross_size
+            }
+            let kw = if is_row { Option<f32>.Some(items[idx].target_main) } else { Option<f32>.Some(stretched_cross) }
+            let kh = if is_row { Option<f32>.Some(stretched_cross) } else { Option<f32>.Some(items[idx].target_main) }
+            let (final_cw, final_ch) = layout_node<M>(
+                mut tree,
+                cid,
+                kw,
+                kh,
+                AvailableSpace.Definite(inner_w),
+                AvailableSpace.Definite(inner_h),
+                .Some(inner_w),
+                .Some(inner_h),
+                true,
+                mut measurer,
+            )
+            let actual_cross = if is_row { final_ch } else { final_cw }
+            let free_item_cross = line_cross - actual_cross - items[idx].margin_cross_start - items[idx].margin_cross_end
+            let cross_off = if items[idx].margin_cross_start_auto && items[idx].margin_cross_end_auto && free_item_cross > 0.0f32 {
+                items[idx].margin_cross_start + free_item_cross * 0.5f32
+            } else if items[idx].margin_cross_start_auto && free_item_cross > 0.0f32 {
+                items[idx].margin_cross_start + free_item_cross
+            } else if items[idx].margin_cross_end_auto {
+                items[idx].margin_cross_start
+            } else {
+                match items[idx].align_self {
+                    .End => items[idx].margin_cross_start + free_item_cross
+                    .Center => items[idx].margin_cross_start + free_item_cross * 0.5f32
+                    _ => items[idx].margin_cross_start
+                }
+            }
+            let cx = border.left + padding.left + (if is_row { items[idx].main_pos } else { line_cross_pos + cross_off })
+            let cy = border.top + padding.top + (if is_row { line_cross_pos + cross_off } else { items[idx].main_pos })
+            tree.nodes[cid].layout.x = cx
+            tree.nodes[cid].layout.y = cy
+
+            let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(.Some(inner_w))
+            let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(.Some(inner_w))
+            content_max_x = f32_max(content_max_x, cx + final_cw + mr)
+            content_max_y = f32_max(content_max_y, cy + final_ch + mb)
+        }
+    }
+    (final_w, final_h, content_max_x + padding.right, content_max_y + padding.bottom)
+}

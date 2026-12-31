@@ -1,0 +1,635 @@
+/// Building a groom, and the light in hair worked out on the processor.
+namespace pe_hair
+
+/// Adds one render hair strand curve (resampled to `builder.cvs_per_strand`) with per-strand groom attributes.
+pub fn HairGroomBuilder.add_strand_curve(
+    mut b: HairGroomBuilder,
+    points: [pe_math.Vec3],
+    root_width_m: f32,
+    tip_width_m: f32,
+    scalp_uv: pe_math.Vec2,
+    clump: f32,
+    frizz_amp_m: f32,
+    curl_freq: f32,
+    seed: u32,
+) {
+    resample_curve(points, b.cvs_per_strand, mut b.strand_points)
+    let denom = pe_math.f32_max((b.cvs_per_strand - 1u32).to_f32(), 1.0f32)
+    for k in 0u32..b.cvs_per_strand {
+        let s = k.to_f32() / denom
+        b.strand_widths.push(root_width_m + (tip_width_m - root_width_m) * s)
+    }
+    b.strand_uvs.push(scalp_uv)
+    b.strand_clumps.push(clump)
+    b.strand_frizz.push(frizz_amp_m)
+    b.strand_curls.push(curl_freq)
+    b.strand_seeds.push(seed)
+}
+
+/// Imports flat Alembic / USD `BasisCurves`-style arrays (`flat_points`, `curve_vertex_counts`)
+/// directly into render strands (auto-promoting every `guide_stride`-th curve to a guide when `guide_points` is empty).
+pub fn HairGroomBuilder.import_curves_flat(
+    mut b: HairGroomBuilder,
+    flat_points: [pe_math.Vec3],
+    curve_vertex_counts: [u32],
+    guide_stride: u32,
+    root_width_m: f32,
+    tip_width_m: f32,
+) {
+    let offset = 0u64
+    let stride = std.num.max(guide_stride, 1u32)
+    for ci in 0u64..curve_vertex_counts.len() {
+        let cnt = curve_vertex_counts[ci].to_u64()
+        if offset + cnt > flat_points.len() { break }
+        let slice = flat_points[offset..(offset + cnt)]
+        if (ci.to_u32() % stride) == 0u32 {
+            b.add_guide_curve(slice)
+        }
+        let u = (ci % 256u64).to_f32() / 255.0f32
+        let v = ((ci / 256u64) % 256u64).to_f32() / 255.0f32
+        b.add_strand_curve(
+            slice,
+            root_width_m,
+            tip_width_m,
+            pe_math.Vec2.new(u, v),
+            0.30f32,
+            0.003f32,
+            1.2f32,
+            hair_hash_u32(ci.to_u32() ^ 0x4abc_1234u32),
+        )
+        offset += cnt
+    }
+}
+
+/// Compiles imported curves into a compact `HairGroomAsset` using `SimPool` parallel 3-nearest-guide binding.
+pub fn HairGroomBuilder.build(b: view HairGroomBuilder) -> HairGroomAsset {
+    let n_cvs = b.cvs_per_strand
+    let n_cvs_u64 = n_cvs.to_u64()
+    let guide_count = (b.guide_points.len() / n_cvs_u64).to_u32()
+    let strand_count = b.strand_uvs.len().to_u32()
+    let total_cvs = strand_count * n_cvs
+    let total_segments = strand_count * (n_cvs - 1u32)
+
+    let guide_roots = Vec.with_capacity<pe_math.Vec3>(guide_count.to_u64())
+    let guides = Vec.with_capacity<HairGuideVertexGpu>(guide_count.to_u64() * n_cvs_u64)
+    let denom = pe_math.f32_max((n_cvs - 1u32).to_f32(), 1.0f32)
+
+    for gi in 0u64..guide_count.to_u64() {
+        let base = gi * n_cvs_u64
+        guide_roots.push(b.guide_points[base])
+        for k in 0u64..n_cvs_u64 {
+            let p = b.guide_points[base + k]
+            let s = k.to_f32() / denom
+            let rest_len = if k == 0u64 { 0.0f32 } else { p.sub(b.guide_points[base + k - 1u64]).length() }
+            let raw_t = if k == 0u64 {
+                b.guide_points[base + 1u64].sub(p)
+            } else if k + 1u64 == n_cvs_u64 {
+                p.sub(b.guide_points[base + k - 1u64])
+            } else {
+                b.guide_points[base + k + 1u64].sub(b.guide_points[base + k - 1u64])
+            }
+            let tan = hair_norm_or(raw_t, pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+            let inv_mass = if k == 0u64 { 0.0f32 } else { 1.0f32 }
+            let bend_stiff = 0.85f32 - 0.55f32 * s
+            guides.push(HairGuideVertexGpu {
+                pos_inv_mass: std.simd.f32x4.from_array([p.x, p.y, p.z, inv_mass])
+                prev_rest_len: std.simd.f32x4.from_array([p.x, p.y, p.z, rest_len])
+                tangent_stiff: std.simd.f32x4.from_array([tan.x, tan.y, tan.z, bend_stiff])
+                rest_pos_s: std.simd.f32x4.from_array([p.x, p.y, p.z, s])
+            })
+        }
+    }
+
+    let bvh = GuideRootBvh.build(guide_roots.view_of())
+    let strands = Vec.filled<HairStrandDescGpu>(strand_count.to_u64(), HairStrandDescGpu.zero())
+    let rest_cvs = Vec.filled<HairControlPointGpu>(total_cvs.to_u64(), HairControlPointGpu.zero())
+
+    let strand_n = strand_count.to_u64()
+    if strand_n >= 256u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let s_sl = strands.items.slice_mut(0u64, strand_n)
+        std.sync.SimPool.par_chunks_mut<HairStrandDescGpu>(mut s_sl, 256u64, |chunk_idx, mut chunk| {
+            let base_s = chunk_idx * 256u64
+            for j in 0u64..chunk.len() {
+                let si = base_s + j
+                let root_p = b.strand_points[si * n_cvs_u64]
+                let (g3, w3) = bvh.bind3(root_p)
+                chunk[j] = HairStrandDescGpu.new(
+                    g3, w3, (si * n_cvs_u64).to_u32(), n_cvs,
+                    b.strand_clumps[si], b.strand_seeds[si],
+                    b.strand_uvs[si], b.strand_frizz[si], b.strand_curls[si],
+                )
+            }
+        })
+        let cv_sl = rest_cvs.items.slice_mut(0u64, total_cvs.to_u64())
+        let cv_chunk = 256u64 * n_cvs_u64
+        std.sync.SimPool.par_chunks_mut<HairControlPointGpu>(mut cv_sl, cv_chunk, |chunk_idx, mut chunk| {
+            let base_s = chunk_idx * 256u64
+            let n_local = chunk.len() / n_cvs_u64
+            for j in 0u64..n_local {
+                let si = base_s + j
+                let src_base = si * n_cvs_u64
+                let dst_base = j * n_cvs_u64
+                for k in 0u64..n_cvs_u64 {
+                    let p = b.strand_points[src_base + k]
+                    let raw_t = if k == 0u64 {
+                        b.strand_points[src_base + 1u64].sub(p)
+                    } else if k + 1u64 == n_cvs_u64 {
+                        p.sub(b.strand_points[src_base + k - 1u64])
+                    } else {
+                        b.strand_points[src_base + k + 1u64].sub(b.strand_points[src_base + k - 1u64])
+                    }
+                    let tan = hair_norm_or(raw_t, pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+                    chunk[dst_base + k] = HairControlPointGpu.new(p, b.strand_widths[src_base + k], tan, k.to_f32() / denom)
+                }
+            }
+        })
+    } else {
+        for si in 0u64..strand_n {
+            let src_base = si * n_cvs_u64
+            let (g3, w3) = bvh.bind3(b.strand_points[src_base])
+            strands[si] = HairStrandDescGpu.new(
+                g3, w3, src_base.to_u32(), n_cvs,
+                b.strand_clumps[si], b.strand_seeds[si],
+                b.strand_uvs[si], b.strand_frizz[si], b.strand_curls[si],
+            )
+            for k in 0u64..n_cvs_u64 {
+                let p = b.strand_points[src_base + k]
+                let raw_t = if k == 0u64 {
+                    b.strand_points[src_base + 1u64].sub(p)
+                } else if k + 1u64 == n_cvs_u64 {
+                    p.sub(b.strand_points[src_base + k - 1u64])
+                } else {
+                    b.strand_points[src_base + k + 1u64].sub(b.strand_points[src_base + k - 1u64])
+                }
+                let tan = hair_norm_or(raw_t, pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+                rest_cvs[src_base + k] = HairControlPointGpu.new(p, b.strand_widths[src_base + k], tan, k.to_f32() / denom)
+            }
+        }
+    }
+
+    let bmin = pe_math.Vec3.new(1.0e30f32, 1.0e30f32, 1.0e30f32)
+    let bmax = pe_math.Vec3.new(-1.0e30f32, -1.0e30f32, -1.0e30f32)
+    for gi in 0u64..guides.len() {
+        let a = guides[gi].pos_inv_mass.to_array()
+        let p = pe_math.Vec3.new(a[0u64], a[1u64], a[2u64])
+        bmin = groom_v3_min(bmin, p)
+        bmax = groom_v3_max(bmax, p)
+    }
+    if guides.is_empty() {
+        bmin = pe_math.Vec3.new(-0.25f32, 1.2f32, -0.25f32)
+        bmax = pe_math.Vec3.new(0.25f32, 1.8f32, 0.25f32)
+    } else {
+        bmin = bmin.sub(pe_math.Vec3.splat(0.06f32))
+        bmax = bmax.add(pe_math.Vec3.splat(0.06f32))
+    }
+
+    let cols = Vec.with_capacity<HairColliderCapsuleGpu>(std.num.max(b.colliders.len(), 1u64))
+    for i in 0u64..b.colliders.len() { cols.push(b.colliders[i]) }
+    if cols.is_empty() {
+        let center = bmin.add(bmax).scale(0.5f32)
+        cols = hair_default_head_colliders(center, 0.095f32)
+    }
+
+    HairGroomAsset {
+        guide_count
+        strand_count
+        cvs_per_strand: n_cvs
+        total_cvs
+        total_segments
+        bounds_min: bmin
+        bounds_max: bmax
+        guides: move guides
+        strands: move strands
+        rest_cvs: move rest_cvs
+        colliders: move cols
+    }
+}
+
+/// Generates a full procedural 100k+ strand scalp groom (`100,000+` strands × `8..16` CVs)
+/// directly into compact GPU-ready flat buffers using `SimPool` parallel guide binding and
+/// zero intermediate copy storms!
+pub fn HairGroomBuilder.build_scalp_groom(cfg: HairGroomGenConfig) -> HairGroomAsset {
+    let n_cvs = std.num.clamp(cfg.cvs_per_strand, 2u32, HAIR_GROOM_MAX_CVS)
+    let n_cvs_u64 = n_cvs.to_u64()
+    let guide_count = std.num.max(cfg.guide_count, 3u32)
+    let strand_count = std.num.max(cfg.strand_count, 1u32)
+    let total_cvs = strand_count * n_cvs
+    let total_segments = strand_count * (n_cvs - 1u32)
+    let head_center = cfg.head_center()
+    let denom = pe_math.f32_max((n_cvs - 1u32).to_f32(), 1.0f32)
+
+    // 1. Generate guide strands on the Fibonacci scalp dome + collect guide roots for BVH
+    let guide_roots = Vec.with_capacity<pe_math.Vec3>(guide_count.to_u64())
+    let guides = Vec.with_capacity<HairGuideVertexGpu>(guide_count.to_u64() * n_cvs_u64)
+    let bmin = pe_math.Vec3.new(1.0e30f32, 1.0e30f32, 1.0e30f32)
+    let bmax = pe_math.Vec3.new(-1.0e30f32, -1.0e30f32, -1.0e30f32)
+
+    for gi in 0u32..guide_count {
+        let h0 = hair_hash_f32(cfg.seed ^ (gi.wrapping_mul(0x9e37_79b9u32)))
+        let h1 = hair_hash_f32(cfg.seed ^ (gi.wrapping_mul(0x85eb_ca6bu32) + 17u32))
+        let (sn, _) = fibonacci_scalp_normal(gi, guide_count, 0.5f32, 0.0f32)
+        let len_g = cfg.strand_length_m * (0.90f32 + 0.20f32 * h0)
+        let part_bias = if sn.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+
+        let pts: [pe_math.Vec3; 16] = [pe_math.Vec3.zero(); 16]
+        for k in 0u32..n_cvs {
+            let s = k.to_f32() / denom
+            let p = scalp_curve_point(head_center, cfg.scalp_radius_m, sn, len_g, s, part_bias)
+            pts[k.to_u64()] = p
+            bmin = groom_v3_min(bmin, p)
+            bmax = groom_v3_max(bmax, p)
+        }
+        guide_roots.push(pts[0u64])
+        for k in 0u32..n_cvs {
+            let ku = k.to_u64()
+            let p = pts[ku]
+            let s = k.to_f32() / denom
+            let rest_len = if k == 0u32 { 0.0f32 } else { p.sub(pts[ku - 1u64]).length() }
+            let raw_t = if k == 0u32 {
+                pts[1u64].sub(p)
+            } else if k + 1u32 == n_cvs {
+                p.sub(pts[ku - 1u64])
+            } else {
+                pts[ku + 1u64].sub(pts[ku - 1u64])
+            }
+            let tan = hair_norm_or(raw_t, pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+            let inv_mass = if k == 0u32 { 0.0f32 } else { 1.0f32 }
+            let bend_stiff = pe_math.f32_clamp(0.88f32 - 0.52f32 * s + (h1 - 0.5f32) * 0.08f32, 0.15f32, 0.95f32)
+            guides.push(HairGuideVertexGpu {
+                pos_inv_mass: std.simd.f32x4.from_array([p.x, p.y, p.z, inv_mass])
+                prev_rest_len: std.simd.f32x4.from_array([p.x, p.y, p.z, rest_len])
+                tangent_stiff: std.simd.f32x4.from_array([tan.x, tan.y, tan.z, bend_stiff])
+                rest_pos_s: std.simd.f32x4.from_array([p.x, p.y, p.z, s])
+            })
+        }
+    }
+
+    // 2. Build spatial BVH over guide roots for exact O(log G) 3-nearest-guide binding
+    let bvh = GuideRootBvh.build(guide_roots.view_of())
+
+    // 3. Allocate flat final GPU buffers ONCE (zero reallocations, zero copy storms!)
+    let strands = Vec.filled<HairStrandDescGpu>(strand_count.to_u64(), HairStrandDescGpu.zero())
+    let rest_cvs = Vec.filled<HairControlPointGpu>(total_cvs.to_u64(), HairControlPointGpu.zero())
+
+    let strand_n = strand_count.to_u64()
+    let use_pool = strand_n >= 512u64 && std.sync.SimPool.configured_threads() > 1u64
+
+    if use_pool {
+        // Parallel strand guide-binding & descriptor packing
+        let s_sl = strands.items.slice_mut(0u64, strand_n)
+        std.sync.SimPool.par_chunks_mut<HairStrandDescGpu>(mut s_sl, 512u64, |chunk_idx, mut chunk| {
+            let base_s = chunk_idx * 512u64
+            for j in 0u64..chunk.len() {
+                let si = (base_s + j).to_u32()
+                let seed_s = hair_hash_u32(cfg.seed ^ si.wrapping_mul(0x27d4_eb2du32))
+                let ju = hair_hash_f32(seed_s ^ 0x1111u32)
+                let jv = hair_hash_f32(seed_s ^ 0x2222u32)
+                let (sn, uv) = fibonacci_scalp_normal(si, strand_count, ju, jv)
+                let root_p = head_center.add(sn.scale(cfg.scalp_radius_m))
+                let (g3, w3) = bvh.bind3(root_p)
+                let clump_j = pe_math.f32_clamp(cfg.clump_strength * (0.75f32 + 0.50f32 * hair_hash_f32(seed_s ^ 0x3333u32)), 0.0f32, 0.95f32)
+                let frizz_j = cfg.frizz_amp_m * (0.60f32 + 0.80f32 * hair_hash_f32(seed_s ^ 0x4444u32))
+                let curl_j = cfg.curl_freq * (0.70f32 + 0.60f32 * hair_hash_f32(seed_s ^ 0x5555u32))
+                chunk[j] = HairStrandDescGpu.new(
+                    g3, w3, si * n_cvs, n_cvs,
+                    clump_j, seed_s, uv, frizz_j, curl_j,
+                )
+            }
+        })
+        // Parallel rest control-point & tangent generation directly into flat `rest_cvs`
+        let cv_sl = rest_cvs.items.slice_mut(0u64, total_cvs.to_u64())
+        let cv_chunk = 512u64 * n_cvs_u64
+        std.sync.SimPool.par_chunks_mut<HairControlPointGpu>(mut cv_sl, cv_chunk, |chunk_idx, mut chunk| {
+            let base_s = chunk_idx * 512u64
+            let local_strands = chunk.len() / n_cvs_u64
+            for j in 0u64..local_strands {
+                let si = (base_s + j).to_u32()
+                let seed_s = hair_hash_u32(cfg.seed ^ si.wrapping_mul(0x27d4_eb2du32))
+                let ju = hair_hash_f32(seed_s ^ 0x1111u32)
+                let jv = hair_hash_f32(seed_s ^ 0x2222u32)
+                let jl = hair_hash_f32(seed_s ^ 0x6666u32)
+                let (sn, _) = fibonacci_scalp_normal(si, strand_count, ju, jv)
+                let len_s = cfg.strand_length_m * (0.86f32 + 0.28f32 * jl)
+                let part_bias = if sn.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+
+                let pts: [pe_math.Vec3; 16] = [pe_math.Vec3.zero(); 16]
+                for k in 0u32..n_cvs {
+                    let s = k.to_f32() / denom
+                    pts[k.to_u64()] = scalp_curve_point(head_center, cfg.scalp_radius_m, sn, len_s, s, part_bias)
+                }
+                let dst_base = j * n_cvs_u64
+                for k in 0u32..n_cvs {
+                    let ku = k.to_u64()
+                    let s = k.to_f32() / denom
+                    let p = pts[ku]
+                    let raw_t = if k == 0u32 {
+                        pts[1u64].sub(p)
+                    } else if k + 1u32 == n_cvs {
+                        p.sub(pts[ku - 1u64])
+                    } else {
+                        pts[ku + 1u64].sub(pts[ku - 1u64])
+                    }
+                    let tan = hair_norm_or(raw_t, pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+                    let w_m = cfg.root_width_m + (cfg.tip_width_m - cfg.root_width_m) * s
+                    chunk[dst_base + ku] = HairControlPointGpu.new(p, w_m, tan, s)
+                }
+            }
+        })
+    } else {
+        for si_u64 in 0u64..strand_n {
+            let si = si_u64.to_u32()
+            let seed_s = hair_hash_u32(cfg.seed ^ si.wrapping_mul(0x27d4_eb2du32))
+            let ju = hair_hash_f32(seed_s ^ 0x1111u32)
+            let jv = hair_hash_f32(seed_s ^ 0x2222u32)
+            let jl = hair_hash_f32(seed_s ^ 0x6666u32)
+            let (sn, uv) = fibonacci_scalp_normal(si, strand_count, ju, jv)
+            let root_p = head_center.add(sn.scale(cfg.scalp_radius_m))
+            let (g3, w3) = bvh.bind3(root_p)
+            let clump_j = pe_math.f32_clamp(cfg.clump_strength * (0.75f32 + 0.50f32 * hair_hash_f32(seed_s ^ 0x3333u32)), 0.0f32, 0.95f32)
+            let frizz_j = cfg.frizz_amp_m * (0.60f32 + 0.80f32 * hair_hash_f32(seed_s ^ 0x4444u32))
+            let curl_j = cfg.curl_freq * (0.70f32 + 0.60f32 * hair_hash_f32(seed_s ^ 0x5555u32))
+            strands[si_u64] = HairStrandDescGpu.new(
+                g3, w3, si * n_cvs, n_cvs,
+                clump_j, seed_s, uv, frizz_j, curl_j,
+            )
+            let len_s = cfg.strand_length_m * (0.86f32 + 0.28f32 * jl)
+            let part_bias = if sn.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+            let pts: [pe_math.Vec3; 16] = [pe_math.Vec3.zero(); 16]
+            for k in 0u32..n_cvs {
+                let s = k.to_f32() / denom
+                pts[k.to_u64()] = scalp_curve_point(head_center, cfg.scalp_radius_m, sn, len_s, s, part_bias)
+            }
+            let dst_base = si_u64 * n_cvs_u64
+            for k in 0u32..n_cvs {
+                let ku = k.to_u64()
+                let s = k.to_f32() / denom
+                let p = pts[ku]
+                let raw_t = if k == 0u32 {
+                    pts[1u64].sub(p)
+                } else if k + 1u32 == n_cvs {
+                    p.sub(pts[ku - 1u64])
+                } else {
+                    pts[ku + 1u64].sub(pts[ku - 1u64])
+                }
+                let tan = hair_norm_or(raw_t, pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+                let w_m = cfg.root_width_m + (cfg.tip_width_m - cfg.root_width_m) * s
+                rest_cvs[dst_base + ku] = HairControlPointGpu.new(p, w_m, tan, s)
+            }
+        }
+    }
+
+    // Pad bounds slightly to cover wind/gravity sway and frizz amplitude
+    let margin = pe_math.Vec3.splat(0.08f32 + cfg.frizz_amp_m)
+    let colliders = hair_default_head_colliders(head_center, cfg.scalp_radius_m)
+
+    HairGroomAsset {
+        guide_count
+        strand_count
+        cvs_per_strand: n_cvs
+        total_cvs
+        total_segments
+        bounds_min: bmin.sub(margin)
+        bounds_max: bmax.add(margin)
+        guides: move guides
+        strands: move strands
+        rest_cvs: move rest_cvs
+        colliders: move colliders
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Deterministic CPU Reference: DSM Transmittance & Marschner + Zinke Dual-Scatter
+// ---------------------------------------------------------------------------
+
+/// Physically based hair absorption coefficient `sigma_a` from Chiang/d'Eon eumelanin &
+/// pheomelanin concentrations, optionally blended with `hair.blood::hair_takes(dye)`.
+@deterministic
+pub fn hair_pigment_sigma_a(
+    eumelanin: f32,
+    pheomelanin: f32,
+    dye: pe_math.Vec3,
+    dye_mix: f32,
+    absorption_scale: f32,
+) -> pe_math.Vec3 {
+    let eu = pe_math.f32_max(eumelanin, 0.0f32)
+    let ph = pe_math.f32_max(pheomelanin, 0.0f32)
+    let mel = pe_math.Vec3.new(
+        eu * 0.419f32 + ph * 0.187f32,
+        eu * 0.697f32 + ph * 0.400f32,
+        eu * 1.370f32 + ph * 1.050f32,
+    )
+    let dm = pe_math.f32_clamp(dye_mix, 0.0f32, 1.0f32)
+    let base = if dm > 0.0f32 {
+        // Aligns with `hair.blood::hair_takes` (metres^-1 scaled to effective fiber optical path)
+        let dye_sigma = pe_render.hair_takes(dye).scale(0.012f32)
+        mel.lerp(dye_sigma, dm)
+    } else {
+        mel
+    }
+    base.scale(pe_math.f32_max(absorption_scale, 0.01f32))
+}
+
+/// Evaluates continuous piecewise-linear 4-layer Deep Shadow Map transmittance
+/// `T_dsm(z) = exp(-integral_0^{dz} sigma_t(u) du)` and cumulative optical depth `tau_cum`.
+@deterministic
+pub fn hair_dsm_transmittance_from_layers(
+    dz_m: f32,
+    layer_thickness_m: f32,
+    tau0: f32,
+    tau1: f32,
+    tau2: f32,
+    tau3: f32,
+) -> (f32, f32) {
+    let d = pe_math.f32_max(dz_m, 0.0f32)
+    let step = pe_math.f32_max(layer_thickness_m, 1.0e-4f32)
+    let u = d / step
+    let tau_cum = if u <= 1.0f32 {
+        tau0 * u
+    } else if u <= 2.0f32 {
+        tau0 + tau1 * (u - 1.0f32)
+    } else if u <= 3.0f32 {
+        tau0 + tau1 + tau2 * (u - 2.0f32)
+    } else {
+        tau0 + tau1 + tau2 + tau3 * pe_math.f32_clamp(u - 3.0f32, 0.0f32, 1.0f32)
+    }
+    (std.f32.exp(-tau_cum), tau_cum)
+}
+
+@inline @deterministic
+priv fn hair_gauss_pdf(beta: f32, x: f32) -> f32 {
+    let b = pe_math.f32_max(beta, 0.03f32)
+    let inv = 1.0f32 / (2.50662827f32 * b)
+    inv * std.f32.exp(-(x * x) / (2.0f32 * b * b))
+}
+
+@inline @deterministic
+priv fn hair_fresnel_schlick(cos_t: f32, f0: f32) -> f32 {
+    let om = pe_math.f32_clamp(1.0f32 - cos_t, 0.0f32, 1.0f32)
+    let om2 = om * om
+    f0 + (1.0f32 - f0) * (om2 * om2 * om)
+}
+
+/// CPU reference evaluator matching `hair_dsm_resolve_marschner` WGSL bit-for-bit in structure:
+/// Full Marschner (R, TT, TRT) longitudinal + azimuthal hair scattering + Zinke Dual-Scattering.
+@deterministic
+pub fn hair_eval_marschner_dual_scatter(
+    tangent_raw: pe_math.Vec3,
+    view_dir_raw: pe_math.Vec3,
+    light_dir_raw: pe_math.Vec3,
+    t_dsm: f32,
+    tau_dsm: f32,
+    tau_total: f32,
+    mat: HairMaterialParamsGpu,
+) -> HairShadedSampleGpu {
+    let tan = hair_norm_or(tangent_raw, pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+    let v_dir = hair_norm_or(view_dir_raw, pe_math.Vec3.unit_z())
+    let l_dir = hair_norm_or(light_dir_raw, pe_math.Vec3.unit_y())
+
+    let p_l = mat.light_dir_intensity.to_array()
+    let p_c = mat.light_color_ambient.to_array()
+    let p_cam = mat.camera_pos_ior.to_array()
+    let p_pig = mat.pigment_params.to_array()
+    let p_rgh = mat.roughness_params.to_array()
+    let p_dye = mat.dye_tint.to_array()
+
+    let ior = pe_math.f32_max(p_cam[3u64], 1.1f32)
+    let alpha = p_pig[3u64]
+    let beta_m = pe_math.f32_clamp(p_rgh[0u64], 0.06f32, 1.0f32)
+    let beta_n = pe_math.f32_clamp(p_rgh[1u64], 0.08f32, 1.0f32)
+    let dual_gain = pe_math.f32_max(p_rgh[2u64], 0.0f32)
+    let back_gain = pe_math.f32_max(p_rgh[3u64], 0.0f32)
+
+    let sigma_a = hair_pigment_sigma_a(
+        p_pig[0u64], p_pig[1u64],
+        pe_math.Vec3.new(p_dye[0u64], p_dye[1u64], p_dye[2u64]),
+        p_pig[2u64], p_dye[3u64],
+    )
+
+    // Longitudinal angles
+    let sin_ti = pe_math.f32_clamp(l_dir.dot(tan), -0.999f32, 0.999f32)
+    let sin_tr = pe_math.f32_clamp(v_dir.dot(tan), -0.999f32, 0.999f32)
+    let theta_i = pe_math.libm_asin(sin_ti.to_f64()).to_f32()
+    let theta_r = pe_math.libm_asin(sin_tr.to_f64()).to_f32()
+    let theta_h = 0.5f32 * (theta_i + theta_r)
+    let theta_d = 0.5f32 * (theta_r - theta_i)
+    let cos_td = pe_math.f32_max(std.f32.cos(theta_d), 0.12f32)
+    let sin_td = std.f32.sin(theta_d)
+
+    // Azimuthal relative angle phi in [0, pi]
+    let l_perp = l_dir.sub(tan.scale(sin_ti))
+    let v_perp = v_dir.sub(tan.scale(sin_tr))
+    let lp_len = std.f32.sqrt(pe_math.f32_max(l_perp.dot(l_perp), 1.0e-8f32))
+    let vp_len = std.f32.sqrt(pe_math.f32_max(v_perp.dot(v_perp), 1.0e-8f32))
+    let cos_phi = pe_math.f32_clamp(l_perp.dot(v_perp) / (lp_len * vp_len), -1.0f32, 1.0f32)
+    let phi = pe_math.libm_acos_f32(cos_phi)
+    let cos_half_phi = std.f32.cos(0.5f32 * phi)
+
+    // Bravais modified IOR
+    let eta_p = std.f32.sqrt(pe_math.f32_max(ior * ior - sin_td * sin_td, 1.01f32)) / cos_td
+    let f0_r = (ior - 1.0f32) / (ior + 1.0f32)
+    let f0 = f0_r * f0_r
+
+    // Marschner longitudinal lobes M_R, M_TT, M_TRT
+    let m_r = hair_gauss_pdf(beta_m, theta_h + 2.0f32 * alpha)
+    let m_tt = hair_gauss_pdf(0.5f32 * beta_m, theta_h - alpha)
+    let m_trt = hair_gauss_pdf(2.0f32 * beta_m, theta_h - 4.0f32 * alpha)
+
+    // R lobe (primary cuticle specular reflection)
+    let f_r = hair_fresnel_schlick(cos_td * cos_half_phi, f0)
+    let n_r = 0.25f32 * pe_math.f32_max(cos_half_phi, 0.0f32)
+    let s_r_scalar = m_r * f_r * n_r
+    let s_r = pe_math.Vec3.splat(s_r_scalar)
+
+    // TT lobe (direct transmission through hair shaft)
+    let h_tt = pe_math.f32_clamp(cos_half_phi / (1.0f32 + (1.0f32 / eta_p)), 0.0f32, 0.98f32)
+    let sin_gt = pe_math.f32_clamp(h_tt / eta_p, 0.0f32, 0.98f32)
+    let cos_gt = std.f32.sqrt(pe_math.f32_max(1.0f32 - sin_gt * sin_gt, 0.02f32))
+    let path_tt = (2.0f32 * cos_gt) / cos_td
+    let att_tt = pe_math.Vec3.new(
+        std.f32.exp(-sigma_a.x * path_tt),
+        std.f32.exp(-sigma_a.y * path_tt),
+        std.f32.exp(-sigma_a.z * path_tt),
+    )
+    let f_tt_1 = 1.0f32 - hair_fresnel_schlick(cos_td * std.f32.sqrt(pe_math.f32_max(1.0f32 - h_tt * h_tt, 0.02f32)), f0)
+    let f_tt = f_tt_1 * f_tt_1
+    let b_ntt = pe_math.f32_max(0.35f32 * beta_n, 0.14f32)
+    let d_phi_tt = 3.14159265f32 - phi
+    let n_tt = (1.0f32 / (6.2831853f32 * b_ntt)) * std.f32.exp(-(d_phi_tt * d_phi_tt) / (2.0f32 * b_ntt * b_ntt))
+    let s_tt = att_tt.scale(m_tt * f_tt * n_tt)
+
+    // TRT lobe (colored secondary internal reflection + caustic glint)
+    let path_trt = (4.0f32 * 0.78f32) / cos_td
+    let att_trt = pe_math.Vec3.new(
+        std.f32.exp(-sigma_a.x * path_trt),
+        std.f32.exp(-sigma_a.y * path_trt),
+        std.f32.exp(-sigma_a.z * path_trt),
+    )
+    let f_trt = (1.0f32 - f0) * (1.0f32 - f0) * hair_fresnel_schlick(cos_td * 0.5f32, f0)
+    let n_trt = 0.15915494f32 + 0.35f32 * hair_gauss_pdf(pe_math.f32_max(beta_n, 0.20f32), phi - 0.65f32)
+    let s_trt = att_trt.scale(m_trt * f_trt * n_trt)
+
+    let inv_cos2 = 1.0f32 / pe_math.f32_max(cos_td * cos_td, 0.15f32)
+    let s_direct = s_r.add(s_tt).add(s_trt).scale(inv_cos2)
+
+    // Zinke Dual-Scattering (Global forward multiple-scattering + Local clump back-scattering)
+    let af = pe_math.Vec3.new(
+        (1.0f32 - f0) * (1.0f32 - f0) * std.f32.exp(-1.15f32 * sigma_a.x),
+        (1.0f32 - f0) * (1.0f32 - f0) * std.f32.exp(-1.15f32 * sigma_a.y),
+        (1.0f32 - f0) * (1.0f32 - f0) * std.f32.exp(-1.15f32 * sigma_a.z),
+    )
+    let ab = pe_math.Vec3.new(
+        f0 + (1.0f32 - f0) * (1.0f32 - f0) * f0 * std.f32.exp(-2.3f32 * sigma_a.x),
+        f0 + (1.0f32 - f0) * (1.0f32 - f0) * f0 * std.f32.exp(-2.3f32 * sigma_a.y),
+        f0 + (1.0f32 - f0) * (1.0f32 - f0) * f0 * std.f32.exp(-2.3f32 * sigma_a.z),
+    )
+    let tau_c = pe_math.f32_max(tau_dsm, 0.0f32)
+    let t_c = pe_math.f32_clamp(t_dsm, 0.0f32, 1.0f32)
+    let psi_global = pe_math.Vec3.new(
+        pe_math.f32_max(std.f32.exp(-tau_c * (1.0f32 - 0.85f32 * af.x)) - t_c, 0.0f32),
+        pe_math.f32_max(std.f32.exp(-tau_c * (1.0f32 - 0.85f32 * af.y)) - t_c, 0.0f32),
+        pe_math.f32_max(std.f32.exp(-tau_c * (1.0f32 - 0.85f32 * af.z)) - t_c, 0.0f32),
+    )
+    let vol_density = 1.0f32 - std.f32.exp(-pe_math.f32_max(tau_total, 0.0f32))
+    let m_scatter = 0.25f32 + 0.75f32 * hair_gauss_pdf(pe_math.f32_min(beta_m * 2.2f32, 0.95f32), theta_h)
+    let fwd_phase = 0.35f32 + 0.65f32 * (0.5f32 - 0.5f32 * cos_phi)
+    let back_phase = 0.35f32 + 0.65f32 * (0.5f32 + 0.5f32 * cos_phi)
+    let local_bounce = pe_math.Vec3.new(
+        (0.65f32 * ab.x + 0.35f32 * af.x * af.x) * vol_density,
+        (0.65f32 * ab.y + 0.35f32 * af.y * af.y) * vol_density,
+        (0.65f32 * ab.z + 0.35f32 * af.z * af.z) * vol_density,
+    )
+    let dual_rgb = pe_math.Vec3.new(
+        (psi_global.x * af.x * fwd_phase + local_bounce.x * t_c * back_phase * back_gain) * m_scatter * dual_gain,
+        (psi_global.y * af.y * fwd_phase + local_bounce.y * t_c * back_phase * back_gain) * m_scatter * dual_gain,
+        (psi_global.z * af.z * fwd_phase + local_bounce.z * t_c * back_phase * back_gain) * m_scatter * dual_gain,
+    )
+
+    let light_rad = pe_math.Vec3.new(p_c[0u64], p_c[1u64], p_c[2u64]).scale(p_l[3u64])
+    let direct_rad = pe_math.Vec3.new(
+        light_rad.x * s_direct.x * t_c,
+        light_rad.y * s_direct.y * t_c,
+        light_rad.z * s_direct.z * t_c,
+    )
+    let dual_rad = pe_math.Vec3.new(
+        light_rad.x * dual_rgb.x,
+        light_rad.y * dual_rgb.y,
+        light_rad.z * dual_rgb.z,
+    )
+    let amb_scale = p_c[3u64] * (0.30f32 + 0.70f32 * t_c)
+    let amb_rad = pe_math.Vec3.new(
+        (0.15f32 + 0.85f32 * af.x) * amb_scale,
+        (0.15f32 + 0.85f32 * af.y) * amb_scale,
+        (0.15f32 + 0.85f32 * af.z) * amb_scale,
+    )
+    let total = direct_rad.add(dual_rad).add(amb_rad)
+
+    let luma_w = pe_math.Vec3.new(0.2126f32, 0.7152f32, 0.0722f32)
+    let r_luma = s_r.scale(inv_cos2).dot(luma_w) * p_l[3u64]
+    let tt_luma = s_tt.scale(inv_cos2).dot(luma_w) * p_l[3u64]
+    let ds_luma = dual_rad.dot(luma_w)
+
+    HairShadedSampleGpu {
+        radiance_t_dsm: std.simd.f32x4.from_array([total.x, total.y, total.z, t_c])
+        diag_terms: std.simd.f32x4.from_array([r_luma, tt_luma, ds_luma, tau_c])
+    }
+}
