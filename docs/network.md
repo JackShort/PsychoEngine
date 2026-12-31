@@ -8,7 +8,7 @@ See [verification against P0-07 and chapter 18](#verification-against-p0-07-and-
 
 ## Export and play a local game
 
-Use the sealed build ID returned by `job.wait` and the session that owns the project. The [room plan](../examples/programs/network-game.venom) lists the operations. To open a two-seat room, supply those operations to the CLI or the registry.
+Use the sealed build ID returned by `job.wait` and the session that owns the project. The program [network-game.venom](../examples/programs/network-game.venom) does the first four steps: it opens the room, adds the players, exports and checks the package and opens the address. Its first lines show the input for a room with two seats. You can also call the operations one by one.
 
 1. Call `network.open` with `build` and `seats`. For a shared ship, assign `moveX` and `moveY` to the pilot and `fire` to the systems operator. Keep the response's `network` ID and `handshake`.
 2. Call `network.join` for each client with that handshake and the assigned seat index, starting at zero.
