@@ -585,9 +585,9 @@ test "gpu_path_tracer_preview_worker_controls_and_gaps" {
         defer { sess.close() }
 
         // 1. Determinism (same seed -> identical PNG bytes; different seed -> different PNG bytes)
-        let (r1, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[128,72],\"pathTrace\":{\"samples\":12,\"bounces\":2,\"seed\":0},\"outputPng\":\"${wdir}/s1.png\"}")
-        let (r2, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[128,72],\"pathTrace\":{\"samples\":12,\"bounces\":2,\"seed\":0},\"outputPng\":\"${wdir}/s2.png\"}")
-        let (r3, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[128,72],\"pathTrace\":{\"samples\":12,\"bounces\":2,\"seed\":1},\"outputPng\":\"${wdir}/s3.png\"}")
+        let (r1, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":${std.json.encode<str>(pdir)},\"resolution\":[128,72],\"pathTrace\":{\"samples\":12,\"bounces\":2,\"seed\":0},\"outputPng\":${std.json.encode<str>("${wdir}/s1.png")}}")
+        let (r2, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":${std.json.encode<str>(pdir)},\"resolution\":[128,72],\"pathTrace\":{\"samples\":12,\"bounces\":2,\"seed\":0},\"outputPng\":${std.json.encode<str>("${wdir}/s2.png")}}")
+        let (r3, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":${std.json.encode<str>(pdir)},\"resolution\":[128,72],\"pathTrace\":{\"samples\":12,\"bounces\":2,\"seed\":1},\"outputPng\":${std.json.encode<str>("${wdir}/s3.png")}}")
         assert r1.contains("\"ok\":true") && r2.contains("\"ok\":true") && r3.contains("\"ok\":true")
         assert r1.contains("\"feature\":\"particles\"")
         let b1 = std.sys.Fs.read("${wdir}/s1.png") catch { _ => { assert false; return } }
@@ -604,15 +604,15 @@ test "gpu_path_tracer_preview_worker_controls_and_gaps" {
         assert !same_13
 
         // 2. Noise target early stop (`done == "noise"`)
-        let (rn, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[96,54],\"pathTrace\":{\"samples\":512,\"bounces\":2,\"noise\":0.25},\"outputPng\":\"${wdir}/noise.png\"}")
+        let (rn, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":${std.json.encode<str>(pdir)},\"resolution\":[96,54],\"pathTrace\":{\"samples\":512,\"bounces\":2,\"noise\":0.25},\"outputPng\":${std.json.encode<str>("${wdir}/noise.png")}}")
         assert rn.contains("\"ok\":true") && rn.contains("\"done\":\"noise\"")
 
         // 3. Time limit early stop (`done == "time"`)
-        let (rt, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[96,54],\"pathTrace\":{\"samples\":65536,\"bounces\":2,\"timeLimit\":0.05},\"outputPng\":\"${wdir}/time.png\"}")
+        let (rt, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":${std.json.encode<str>(pdir)},\"resolution\":[96,54],\"pathTrace\":{\"samples\":65536,\"bounces\":2,\"timeLimit\":0.05},\"outputPng\":${std.json.encode<str>("${wdir}/time.png")}}")
         assert rt.contains("\"ok\":true") && rt.contains("\"done\":\"time\"")
 
         // 4. Reject samples=0
-        let (r0, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[64,36],\"pathTrace\":{\"samples\":0}}")
+        let (r0, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":${std.json.encode<str>(pdir)},\"resolution\":[64,36],\"pathTrace\":{\"samples\":0}}")
         assert r0.contains("\"ok\":false") && r0.contains("samples")
         std.sys.Stdio.eprintln("[gpu_path_tracer_controls] determinism + noise + timeLimit + notTraced(particles) + samples=0 PASSED")
     }
@@ -621,7 +621,7 @@ test "gpu_path_tracer_preview_worker_controls_and_gaps" {
 /// The picture that `path.show` writes, as RGBA.
 priv fn pt_test_shown(mut sess: PreviewWorkerSession, file: str) -> Vec<u8>
 needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
-    let (told, _) = pwe_dispatch_request(mut sess, "{\"op\":\"path.show\",\"outputPng\":\"${file}\"}")
+    let (told, _) = pwe_dispatch_request(mut sess, "{\"op\":\"path.show\",\"outputPng\":${std.json.encode<str>(file)}}")
     assert told.contains("\"ok\":true")
     let png = std.sys.Fs.read(file) catch { _ => { assert false; return Vec.new() } }
     let image = art.png_decode_rgba(png.view_of()) catch { _ => { assert false; return Vec.new() } }
@@ -666,14 +666,14 @@ test "a path trace that goes on from request to request has the samples of one a
         assert pt_test_write_project(pdir, game_json, scene_json) is .Ok(_)
         let sess = PreviewWorkerSession.open(wdir, 96u32, 54u32, .None)
         defer { sess.close() }
-        let begin = "\"op\":\"path.start\",\"project\":\"${pdir}\",\"resolution\":[96,54]"
+        let begin = "\"op\":\"path.start\",\"project\":${std.json.encode<str>(pdir)},\"resolution\":[96,54]"
 
         // At once
         let _ = pwe_dispatch_request(mut sess, "{${begin},\"options\":{\"samples\":12,\"bounces\":2,\"seed\":5}}")
         let (whole, _) = pwe_dispatch_request(mut sess, "{\"op\":\"path.step\",\"samples\":12}")
         assert whole.contains("\"samples\":12") && whole.contains("\"done\":\"samples\"") && whole.contains("\"denoised\":false")
         for part in ["color", "direct", "indirect", "emission"] {
-            let (told, _) = pwe_dispatch_request(mut sess, "{\"op\":\"path.pass\",\"pass\":\"${part}\",\"outDir\":\"${wdir}/whole\"}")
+            let (told, _) = pwe_dispatch_request(mut sess, "{\"op\":\"path.pass\",\"pass\":\"${part}\",\"outDir\":${std.json.encode<str>("${wdir}/whole")}}")
             assert told.contains("\"ok\":true")
         }
 
@@ -682,7 +682,7 @@ test "a path trace that goes on from request to request has the samples of one a
         assert first.contains("\"samples\":0") && first.contains("\"done\":null")
         let (some, _) = pwe_dispatch_request(mut sess, "{\"op\":\"path.step\",\"samples\":5}")
         assert some.contains("\"samples\":5") && some.contains("\"done\":null")
-        let (between, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[128,72],\"outputPng\":\"${wdir}/between.png\"}")
+        let (between, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":${std.json.encode<str>(pdir)},\"resolution\":[128,72],\"outputPng\":${std.json.encode<str>("${wdir}/between.png")}}")
         assert between.contains("\"ok\":true")
         let _ = pwe_dispatch_request(mut sess, "{\"op\":\"path.step\",\"samples\":1}")
         let (last, _) = pwe_dispatch_request(mut sess, "{\"op\":\"path.step\",\"samples\":64}")
@@ -690,7 +690,7 @@ test "a path trace that goes on from request to request has the samples of one a
         let (again, _) = pwe_dispatch_request(mut sess, "{\"op\":\"path.step\",\"samples\":4}")
         assert again.contains("\"samples\":12")
         for part in ["color", "direct", "indirect", "emission"] {
-            let _ = pwe_dispatch_request(mut sess, "{\"op\":\"path.pass\",\"pass\":\"${part}\",\"outDir\":\"${wdir}/steps\"}")
+            let _ = pwe_dispatch_request(mut sess, "{\"op\":\"path.pass\",\"pass\":\"${part}\",\"outDir\":${std.json.encode<str>("${wdir}/steps")}}")
             let one = std.sys.Fs.read("${wdir}/whole/path_${part}.bin") catch { _ => { assert false; return } }
             let other = std.sys.Fs.read("${wdir}/steps/path_${part}.bin") catch { _ => { assert false; return } }
             assert one.len() > 0u64 && pe_codec.digest(one.view_of()) == pe_codec.digest(other.view_of())
@@ -785,7 +785,7 @@ test "gpu_path_tracer_light_bake_json_ops_and_partial_rebake" {
 
             let sbin = "${scratch}/scene_${tag}.gbs1"
             assert (try std.sys.Fs.write(sbin, pe_light_baker.encode_bake_scene_bin(bsess.scene))).is_ok()
-            let (r_init, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-init\",\"project\":\"${pdir}\",\"sceneBin\":\"${sbin}\"}")
+            let (r_init, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-init\",\"project\":${std.json.encode<str>(pdir)},\"sceneBin\":${std.json.encode<str>(sbin)}}")
             assert r_init.contains("\"ok\":true") && r_init.contains("\"validationErrors\":0")
 
             let cidx = 0u64
@@ -797,7 +797,7 @@ test "gpu_path_tracer_light_bake_json_ops_and_partial_rebake" {
                         let op = "${scratch}/${tag}_out_${cidx}.bin"
                         assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
                         let cv = clamp ?? 0.0f32
-                        let (r_ch, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-chunk\",\"kind\":\"surface\",\"inBin\":\"${ip}\",\"outBin\":\"${op}\",\"count\":${item_count},\"samples\":${samples},\"bounces\":${bounces},\"seed\":${seed},\"clamp\":${cv},\"reach\":0}")
+                        let (r_ch, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-chunk\",\"kind\":\"surface\",\"inBin\":${std.json.encode<str>(ip)},\"outBin\":${std.json.encode<str>(op)},\"count\":${item_count},\"samples\":${samples},\"bounces\":${bounces},\"seed\":${seed},\"clamp\":${cv},\"reach\":0}")
                         assert r_ch.contains("\"ok\":true") && r_ch.contains("\"validationErrors\":0")
                         let raw = std.sys.Fs.read(op) catch { _ => Vec.new<u8>() }
                         let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin(raw.view_of()) else { assert false; break }
@@ -809,7 +809,7 @@ test "gpu_path_tracer_light_bake_json_ops_and_partial_rebake" {
                         let op = "${scratch}/${tag}_out_${cidx}.bin"
                         assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
                         let cv = clamp ?? 0.0f32
-                        let (r_ch, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-chunk\",\"kind\":\"air\",\"inBin\":\"${ip}\",\"outBin\":\"${op}\",\"count\":${item_count},\"samples\":${samples},\"bounces\":${bounces},\"seed\":${seed},\"clamp\":${cv},\"reach\":${reach}}")
+                        let (r_ch, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-chunk\",\"kind\":\"air\",\"inBin\":${std.json.encode<str>(ip)},\"outBin\":${std.json.encode<str>(op)},\"count\":${item_count},\"samples\":${samples},\"bounces\":${bounces},\"seed\":${seed},\"clamp\":${cv},\"reach\":${reach}}")
                         assert r_ch.contains("\"ok\":true") && r_ch.contains("\"validationErrors\":0")
                         let raw = std.sys.Fs.read(op) catch { _ => Vec.new<u8>() }
                         let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin(raw.view_of()) else { assert false; break }
@@ -821,7 +821,7 @@ test "gpu_path_tracer_light_bake_json_ops_and_partial_rebake" {
                         let op = "${scratch}/${tag}_out_${cidx}.bin"
                         assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
                         let cv = clamp ?? 0.0f32
-                        let (r_ch, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-chunk\",\"kind\":\"mirror\",\"inBin\":\"${ip}\",\"outBin\":\"${op}\",\"count\":${item_count},\"samples\":${samples},\"bounces\":${bounces},\"seed\":${seed},\"clamp\":${cv},\"reach\":0}")
+                        let (r_ch, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-chunk\",\"kind\":\"mirror\",\"inBin\":${std.json.encode<str>(ip)},\"outBin\":${std.json.encode<str>(op)},\"count\":${item_count},\"samples\":${samples},\"bounces\":${bounces},\"seed\":${seed},\"clamp\":${cv},\"reach\":0}")
                         assert r_ch.contains("\"ok\":true") && r_ch.contains("\"validationErrors\":0")
                         let raw = std.sys.Fs.read(op) catch { _ => Vec.new<u8>() }
                         let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin(raw.view_of()) else { assert false; break }
@@ -903,7 +903,7 @@ test "gpu_path_tracer_cancel_file_instant_abort" {
         let t0 = std.perf.now_ns()
         let (rc, _) = pwe_dispatch_request(
             mut sess,
-            "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[128,72],\"pathTrace\":{\"samples\":65536,\"bounces\":4,\"cancelFile\":\"${cancel_file}\"},\"outputPng\":\"${wdir}/c.png\"}",
+            "{\"op\":\"capture\",\"project\":${std.json.encode<str>(pdir)},\"resolution\":[128,72],\"pathTrace\":{\"samples\":65536,\"bounces\":4,\"cancelFile\":${std.json.encode<str>(cancel_file)}},\"outputPng\":${std.json.encode<str>("${wdir}/c.png")}}",
         )
         let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
         std.sys.Stdio.eprintln("[gpu_path_tracer_cancel] 65536-spp cancelled in ${ms}ms reply=${rc}")
