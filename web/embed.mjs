@@ -96,7 +96,8 @@ async function playerLocation(url, signal) {
       files?.['runtime.mjs']?.path !== 'app-' + build + '/runtime.mjs')
     throw new Error('Invalid Psycho Engine web manifest')
   const worker = root.pathname.endsWith('/app-' + build + '/') ? 'runtime.mjs' : files['runtime.mjs'].path
-  return {build, worker: new URL(worker, root)}
+  const file = files['world.json'], apart = file?.piece || file?.brotli?.only === 1
+  return {build, world: apart ? 'listed' : undefined, worker: new URL(worker, root)}
 }
 
 // Mount synchronously so a host can cancel even while fetching the manifest.
@@ -393,7 +394,7 @@ export function mount(container, options = {}) {
     observer = new ResizeObserver(() => { if (!closed && !manual) resize() })
     observer.observe(container)
     const surface = canvas.transferControlToOffscreen()
-    worker.postMessage({op: 'init', build, canvas: surface, renews: true, quality, ...size, scale, keep: options.keep}, [surface])
+    worker.postMessage({op: 'init', build, world: location.world, canvas: surface, renews: true, quality, ...size, scale, keep: options.keep}, [surface])
   }
 
   start().catch(fail)

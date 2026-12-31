@@ -9,7 +9,7 @@ import {phone,webgpuIssue,ShownCanvas,failureText,watchViewport,outputOptions} f
 
 const $=id=>document.getElementById(id)
 const canvas=$('world'),shown=new ShownCanvas(canvas),panel=$('panel')
-const build=document.querySelector('meta[name=build]').content
+const {content:build,dataset:{world}}=document.querySelector('meta[name=build]')
 const gui=element=>element?.closest?.('input,select,button,textarea,a,dialog,[contenteditable]')
 const now=()=>performance.now()
 const announce=(id,value)=>{$(id).textContent=String(value??'')}
@@ -837,6 +837,6 @@ try{
   worker.onmessage=afterRules(e=>{try{receive(e)}catch(error){fail(error.message)}},fail)
   worker.onerror=e=>fail(e.message)
   worker.onmessageerror=()=>fail('The game returned an unreadable frame.')
-  post('init',{canvas:surface,renews:true,build,arcade:startup,renderer:outputOptions()},[surface])
+  post('init',{canvas:surface,renews:true,build,world,arcade:startup,renderer:outputOptions()},[surface])
   requestAnimationFrame(frame)
 }catch(e){fail(e)}

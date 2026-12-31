@@ -22,7 +22,7 @@ function arrived(amount){
   startup.style.setProperty('--done',amount+(next-amount)*.8)
 }
 lookUnderMouse(globalThis,mirror.parentElement)
-const entry=document.querySelector('textarea'),build=document.querySelector('meta[name=build]').content
+const entry=document.querySelector('textarea'),{content:build,dataset:{world}}=document.querySelector('meta[name=build]')
 const prefs={sound:true,volume:.76,ambient:.78,music:.55,effects:.94,ui:.7,dialogue:1,captions:true}
 function preference(key){
   try{return localStorage.getItem(key)}catch{return null}
@@ -1505,7 +1505,7 @@ try{
  worker.addEventListener('message',afterRules(receive,fatal,bindings=>connectDisplay(bindings)))
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})
- send('init',{canvas,renews:true,build,displayInputs,renderer:outputOptions()},[canvas])
+ send('init',{canvas,renews:true,build,world,displayInputs,renderer:outputOptions()},[canvas])
  // Moving to a display with another range changes what auto presents.
  watchRange(output=>{if(output.output==='auto'&&ready){busy=true;send('output',{output})}})
  requestAnimationFrame(loop)

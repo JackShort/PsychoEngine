@@ -250,6 +250,22 @@ pub fn pack_html_page(template: str, build_id: str, p: Project) -> str {
         .replace("{{TITLE}}", title).replace("{{DISPLAY}}", display_mark(p))
 }
 
+/// The page asks for the world before it has the list of files, to save a round trip. Where the world lies
+/// only as a Brotli stream or in pieces nothing has its own name, so such an export tells its page to wait.
+fn page_for_files(page: str, world_whole: bool) -> str {
+    if world_whole || page.contains(WORLD_LISTED) { return page.clone() }
+    page.replace("name=\"build\"", "name=\"build\" ${WORLD_LISTED}")
+}
+
+priv const WORLD_LISTED: str = "data-world=\"listed\""
+
+priv fn count_value(n: u64) -> std.json.Value { .Number { value: std.json.Number { text: "${n}" } } }
+
+priv fn world_lies_whole(entries: [PackedFileEntry]) -> bool {
+    for e in entries { if e.logical_path == "world.json" { return !e.brotli_only && e.piece == 0u64 } }
+    true
+}
+
 /// The settings that the page opens with. It needs them before any other file is there.
 priv fn display_mark(p: Project) -> str { pack_escape_html_title(opening_display(p)) }
 
@@ -2192,7 +2208,7 @@ pub fn export_web_project(
     }
 
     // 9. Emit discovery documents last (`app-<build>/manifest.json`, `manifest.json`, `index.html`, `parts.b3`)
-    let html = pack_html_page(template, build_id, p)
+    let html = page_for_files(pack_html_page(template, build_id, p), world_lies_whole(entries.view_of()))
     let html_bytes = std.bytes.of_str(html)
     let html_gz = gzip_compress_bytes(html_bytes.view_of())
     initial_bytes += html_gz.len()
@@ -3046,6 +3062,7 @@ pub fn copy_web_export_dir(
 
     let updated_files = pe_codec.SortedMap.new<str>()
     let comp_only_count: u64 = 0u64
+    let world_whole = true
 
     match mv.get_view("files") {
         .Some(.Object { keys, values }) => {
@@ -3060,6 +3077,7 @@ pub fn copy_web_export_dir(
                 let .Some(made) = std.mem.take(mut slots[i].made) else { continue }
                 let (row, only) = (move made)?
                 if only { comp_only_count += 1u64 }
+                if keys[i] == "world.json" && (only || row.contains("\"piece\":")) { world_whole = false }
                 let _ = updated_files.insert(keys[i].clone(), move row)
             }
         }
@@ -3070,11 +3088,13 @@ pub fn copy_web_export_dir(
     let idx_bytes = std.sys.Fs.read("${src_dir}/index.html") catch {
         _ => return .Err(EngineFault.new("io_error", "missing index.html"))
     }
+    let page = page_for_files(std.text.from_utf8_lossy(idx_bytes.view_of()), world_whole)
+    let marked = page.len() != idx_bytes.len()
+    if marked { idx_bytes = std.bytes.of_str(page) }
     check_file_size_limit("index.html", idx_bytes.len(), options.max_file_bytes)?
     write_export_file_disk(dest_dir, "index.html", idx_bytes.view_of())?
-    let idx_gz = std.sys.Fs.read("${src_dir}/index.html.gz") catch {
-        _ => gzip_compress_bytes(idx_bytes.view_of())
-    }
+    let kept_gz: Option<Vec<u8>> = if marked { .None } else { try std.sys.Fs.read("${src_dir}/index.html.gz") }
+    let idx_gz = match move kept_gz { .Some(there) => move there, .None => gzip_compress_bytes(idx_bytes.view_of()) }
     check_file_size_limit("index.html.gz", idx_gz.len(), options.max_file_bytes)?
     write_export_file_disk(dest_dir, "index.html.gz", idx_gz.view_of())?
 
@@ -3089,6 +3109,15 @@ pub fn copy_web_export_dir(
             first_k = false
             mj.push_str(keys[i])
             mj.push_byte(58u8)
+            if marked && keys[i] == "entry" {
+                let entry = values[i].clone()
+                set_member(mut entry, "bytes", count_value(idx_bytes.len()))
+                set_member(mut entry, "transfer", count_value(idx_gz.len()))
+                set_member(mut entry, "gzipSha256", text_value(pe_codec.sha256(idx_gz.view_of())))
+                set_member(mut entry, "sha256", text_value(pe_codec.sha256(idx_bytes.view_of())))
+                mj.push_raw(std.json.encode<std.json.Value>(entry))
+                continue
+            }
             mj.push_raw(std.json.encode<std.json.Value>(values[i]))
         }
     }

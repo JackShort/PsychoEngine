@@ -1303,8 +1303,9 @@ async function start(data) {
   antiAliasing = data.antiAliasing??'tsr'
   scale = data.scale
   // The required world response also detects gzip-only static hosting.
-  // Verify its bytes against this build just like every other asset.
-  const pending = fetch(new URL('./world.json',import.meta.url))
+  // Verify its bytes against this build just like every other asset. A world that
+  // lies compressed only or in pieces has no such file; the page says so beforehand.
+  const pending = data.world === 'listed' ? null : fetch(new URL('./world.json',import.meta.url))
     .then(response=>({response}),error=>({error}))
   const [res, bindings, {LevelStream,CellFeed,readFoundation}, pipelines, store] = await Promise.all([
     fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs'), import('./pipelines.mjs'),

@@ -256,6 +256,31 @@ priv fn static_host(limit: u64) -> ExportOptions {
     ExportOptions { compressed_only: true, max_file_bytes: .Some(limit), originals_only: false, enable_brotli: true }
 }
 
+test "the page of a host with a limit does not ask for a world that lies there compressed or in pieces" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = test_folder.fresh("build-large-world")
+        for (kind, ending) in [("text", ".br"), ("noise", ".0")] {
+            let extra = pe_codec.SortedMap.new<Vec<u8>>()
+            let _ = extra.insert("world.json", if kind == "text" { std.bytes.of_str("a long row of the same words, ".repeat(6000u64)) } else { packed_noise(150000u64) })
+            let .Ok(b) = pack_project_bundle(Project.blank("folder", "Large world"), extra, ExportOptions.default()) else { assert false; return }
+            let dir = "${root}/${kind}"
+            assert b.write_dir(dir) is .Ok(_)
+            let page = "<!doctype html><meta name=\"build\" content=\"${b.build_id}\"><link rel=\"license\" href=\"app-${b.build_id}/${NOTICES_FILENAME}\">"
+            assert (try std.sys.Fs.write("${dir}/index.html", std.bytes.of_str(page))).is_ok()
+
+            // The manifest of the copy names the page that lies there, and that one waits for the list of files.
+            let copy = "${dir}-copy"
+            assert copy_web_export_dir(dir, copy, static_host(65536u64)) is .Ok(_)
+            let world = "${copy}/app-${b.build_id}/world.json"
+            assert piece_there("${world}${ending}") && !piece_there(world)
+            let marked = std.text.from_utf8_lossy(piece_bytes("${copy}/index.html").view_of())
+            assert marked == page.replace("name=\"build\"", "name=\"build\" data-world=\"listed\"")
+            assert page_for_files(marked, false) == marked && page_for_files(page, true) == page
+            assert verify_web_export_dir(copy, .Some(static_host(65536u64)), true, .None) is .Ok(_)
+        }
+    }
+}
+
 test "a file over the limit of its host lies there in pieces and comes back whole" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
         let root = test_folder.fresh("build-pieces")
