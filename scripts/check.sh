@@ -115,7 +115,7 @@ run_dev() {
   else
     run_venom_slot test test --dev --timeout=300 \
       --timeout="pe.every recipe gives the document that it always gave=400" \
-      packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/author-worker
+      packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker
   fi
 }
 
@@ -216,12 +216,12 @@ PY
   python3 -B "$ROOT/scripts/recipe_texts.py" --check
   python3 -B "$ROOT/scripts/project_texts.py" --check
 
-  echo "==> [fast] venom test --release (packages, plugins, ffi, targets/pe, targets/player-desktop, targets/author-worker)"
+  echo "==> [fast] venom test --release (packages, plugins, ffi, targets/pe, targets/player-desktop, targets/player-web, targets/kernel-yard, targets/author-worker)"
   # A test that waits for its turn on the graphics card needs more than the usual 30 seconds. The one that is named
   # compiles 17 recipes one after another when the cache of scripts is empty.
   run_venom_slot test test --release --timeout=300 \
     --timeout="pe.every recipe gives the document that it always gave=400" \
-    packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/author-worker
+    packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker
 
   echo "==> [fast] privacy check (staged tree)"
   python3 -B "$ROOT/scripts/check-privacy.py" --staged

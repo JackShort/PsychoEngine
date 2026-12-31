@@ -596,7 +596,8 @@ def tests(out, build_env=None):
         venom, "test", "--release", "--read-only-store", *test_store_args,
         "--timeout", "360",
         "--timeout=pe.every recipe gives the document that it always gave=400",
-        "packages/", "plugins/", "targets/pe", "targets/player-desktop", "targets/author-worker",
+        "packages/", "plugins/", "targets/pe", "targets/player-desktop", "targets/player-web", "targets/kernel-yard",
+        "targets/author-worker",
         env=env,
     )
     # Run hardware GPU / native FFI tests serially so Metal/D3D12 timing benchmarks and

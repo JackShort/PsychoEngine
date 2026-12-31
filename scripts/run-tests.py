@@ -76,7 +76,7 @@ def run_venom_tier(args, base_env):
     if args.vm:
         env["BLOOD_TEST_VM"] = "1"
     store_args = release_env.venom_store_args(env, slot="test")
-    targets = ["packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop", "targets/author-worker"]
+    targets = ["packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop", "targets/player-web", "targets/kernel-yard", "targets/author-worker"]
     mode_flag = "--dev" if args.dev else "--release"
     cmd = [env["VENOM_BIN"], "test", mode_flag, *store_args]
     if args.engine:
