@@ -334,8 +334,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
     let all_cp_match = true
     for fi in 0u64..3u64 {
         let cp_tick = std.f64.floor(length.to_f64() * fracs[fi]).to_u32()
-        let at = pe_linked.seek(proj, mut run, mut linked, cp_tick)?
-        let back = pe_linked.seek(proj, mut run, mut linked, length)?
+        let at = route_seek(proj, mut run, mut linked, cp_tick)?
+        let back = route_seek(proj, mut run, mut linked, length)?
         let matched = back == digest
         if !matched { all_cp_match = false }
         if fi > 0u64 { cp_jb.push_byte(44u8) }
@@ -370,12 +370,25 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
     )
 }
 
+/// Seeks and tells of it. The checks after a route play it five times over.
+priv fn route_seek(
+    proj: world.Project,
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    mut linked: Vec<world.CompiledProgramModule<pe_linked.Program>>,
+    target: u32,
+) -> Result<str, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if linked.is_empty() || target == run.state.tick { return pe_linked.seek(proj, mut run, mut linked, target) }
+    let rewind = pe_linked.rewind_from(.Some(proj), run, target)?
+    while !rewind.advance(TICKS_IN_A_STEP)? { note_work(.Replay) }
+    .Ok(rewind.finish(mut run, mut linked))
+}
+
 pub fn route_dev_seek(
     proj: world.Project,
     mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
     mut cb: DesktopCompiledBridge,
     target: u32,
-) -> Result<str, str> {
+) -> Result<str, str> needs { pe.ffi.wgpu.WgpuRaw } {
     if target > run.horizon { return .Err("seek_past_horizon") }
     if target == run.state.tick && run.paused_error is .None { return .Ok(run.digest()) }
     let next = run.fork_empty()?
@@ -387,6 +400,7 @@ pub fn route_dev_seek(
         return .Err(why)
     }
     while next.state.tick < target && next.state.result is .None {
+        if next.state.tick % TICKS_IN_A_STEP == 0u32 { note_work(.Replay) }
         if next.step_recorded(mut fresh_cb.module) is .Err(why) {
             fresh_cb.close()
             return .Err(why)
