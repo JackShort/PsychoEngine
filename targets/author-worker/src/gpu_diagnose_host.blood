@@ -266,7 +266,7 @@ priv fn gd_material_table_json(layers: [art.MaterialLayer]) -> str {
     w.finish()
 }
 
-priv fn gd_cook_diag_scene(root: str, move read: world.Reading, format: art.BlockFormat, stream_root: Option<str>) -> Result<CookedDiagScene, str> needs { std.sys.Fs } {
+priv fn gd_cook_diag_scene(root: str, move read: world.Reading, format: art.BlockFormat, stream_root: Option<str>) -> Result<CookedDiagScene, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let manifest = preview_scene_manifest(root, read.project, stream_root)?
     let pack = pe_stage.ScenePack.of(move read, manifest, "", format)?
 
@@ -469,7 +469,7 @@ priv fn gd_run_once(
     let run = PweRun.open(proj_for_run, seed, req, .None, prev_tick)?
     defer { run.close() }
     if run.state().tick < prev_tick {
-        if run.step_n(prev_tick) is .Err(why) {
+        if run.play(prev_tick) is .Err(why) {
             return .Err("simulation failed before tick ${prev_tick}: ${why}")
         }
     }
@@ -1315,95 +1315,5 @@ pub fn handle_gpu_profile_dissect(
             json
         }
         .Err(why) => gd_err_reply(why)
-    }
-}
-
-test "w12c5 Metal GPU: profile.gpu --project loads real VMD1 models, custom materials, and game.json renderToggles" {
-    provide {
-        std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv,
-        pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
-        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
-    } {
-        let stamp = std.perf.now_ns()
-        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
-        let root = "${tmp}/pe-w12c5-profile-proj-${stamp}"
-        assert (try std.sys.Fs.make_dir_all("${root}/scenes")) is .Ok(_)
-        assert (try std.sys.Fs.make_dir_all("${root}/assets")) is .Ok(_)
-        assert (try std.sys.Fs.make_dir_all("${root}/materials")) is .Ok(_)
-        assert (try std.sys.Fs.make_dir_all("${root}/.engine/blobs")) is .Ok(_)
-        defer { let _ = try std.sys.Fs.remove_tree(root) }
-
-        // Build a real valid `VMD1` model file and store it under `.engine/blobs/<digest>` + `assets/spire.asset.json`.
-        let vs = Vec.new<art.ModelVertex>()
-        vs.push(art.ModelVertex { pos: [0.0f32, 2.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 180u8, 60u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
-        vs.push(art.ModelVertex { pos: [-1.0f32, 0.0f32, -1.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 180u8, 60u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
-        vs.push(art.ModelVertex { pos: [1.0f32, 0.0f32, -1.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 180u8, 60u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
-        vs.push(art.ModelVertex { pos: [0.0f32, 0.0f32, 1.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 180u8, 60u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
-        let idxs: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 3u32, 1u32]
-        let model = art.Model.none()
-        model.pieces.push(art.Piece {
-            first: 0u32, count: 9u32, min: [-1.0f32, 0.0f32, -1.0f32], max: [1.0f32, 2.0f32, 1.0f32]
-            material: art.Finish {
-                color: [0.9f32, 0.7f32, 0.25f32, 1.0f32], roughness: 0.45f32, metallic: 0.2f32, average: [0.9f32, 0.7f32, 0.25f32],
-            }
-        })
-        let stream = art.VisualStream.new()
-        stream.vertices = move vs
-        stream.indices = move idxs
-        let vmd = art.ModelFile.write(art.ModelFile {
-            model: move model
-            stream: move stream
-            detail: art.VisualStream.new()
-            maps: []
-        })
-        let vmd_len = vmd.len()
-        let vmd_dig = pe_codec.hex_encode(std.hash.blake3(vmd.view_of()))
-        assert (try std.sys.Fs.write("${root}/.engine/blobs/${vmd_dig}", vmd)) is .Ok(_)
-        assert (try std.sys.Fs.write("${root}/assets/spire.asset.json", std.bytes.of_str(
-            "{\"digest\":\"${vmd_dig}\",\"format\":\"model\",\"source\":\"assets/spire.model\",\"bytes\":${vmd_len}}"))) is .Ok(_)
-
-        // Author a custom material master under `materials/gold_stone.json`.
-        assert (try std.sys.Fs.write("${root}/materials/gold_stone.json", std.bytes.of_str(
-            r##"{"schema":1,"id":"gold_stone","name":"Gold Stone","domain":"surface","blend":"opaque","shading":"lit","nodes":[{"id":"col","type":"vec3","value":[0.85,0.65,0.22]},{"id":"r","type":"float","value":0.35}],"outputs":{"baseColor":"col","roughness":"r"}}"##))) is .Ok(_)
-
-        // Author `game.json` with explicit `environment.renderToggles` (`vsm: true, megaLights: true, visBinned: true`).
-        assert (try std.sys.Fs.write("${root}/game.json", std.bytes.of_str(
-            r##"{"schema":1,"id":"w12c5-proj","name":"W12C5 Profile Project","scene":"main","seed":7,"tickLimit":600,"rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{"sun":[-0.4,0.8,-0.4],"sunStrength":3.2,"fog":0.2,"exposure":1.0,"clouds":0.2,"vegetation":0.0,"renderToggles":{"vsm":true,"megaLights":true,"visBinned":true}}}"##))) is .Ok(_)
-
-        assert (try std.sys.Fs.write("${root}/scenes/main.scene.json", std.bytes.of_str(
-            r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2.5,6]},"Camera":{"target":[0,1,0],"fov":50}}},{"id":"spire_ent","name":"Spire","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"spire","material":"gold_stone"}}}]}"##))) is .Ok(_)
-
-        let b = NativeGpuBackend.open_headless(160u32, 96u32, .None)
-        defer { b.close() }
-        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
-
-        let loaded = match gd_profile_project_picture(root, .None, b, 160u32, 96u32) {
-            .Ok(t) => move t
-            .Err(why) => { std.test.assert_eq("gd_profile_project_picture", why, ""); return }
-        }
-        let (pic, base_toggles, models_n, _tex_n, mats_n, _lm_n) = move loaded
-        assert models_n == 1u64
-        assert mats_n >= 1u64
-        assert !pic.models.meshes.is_empty()
-        assert base_toggles.vsm && base_toggles.mega_lights && base_toggles.vis_binned && !base_toggles.svgf_realtime
-
-        // Request without toggle flags preserves project `renderToggles`; explicit `--svgf-realtime` / `--no-vsm` override cleanly!
-        let req_empty = std.json.Value.parse("{}") catch { _ => { assert false; return } }
-        let t_kept = gd_apply_request_toggles(base_toggles, req_empty)
-        assert t_kept.vsm && t_kept.mega_lights && t_kept.vis_binned && !t_kept.svgf_realtime
-
-        let req_ovr = std.json.Value.parse("{\"svgfRealtime\":true,\"vsm\":false}") catch { _ => { assert false; return } }
-        let t_ovr = gd_apply_request_toggles(base_toggles, req_ovr)
-        assert !t_ovr.vsm && t_ovr.mega_lights && t_ovr.vis_binned && t_ovr.svgf_realtime
-
-        // Run real Metal hardware dissection with loaded assets & seeded toggles -> gpuMeasured=true & leakedLeases=0!
-        let res_json = match b.profile_gpu_dissect(pic, false, t_kept, 2u32) {
-            .Ok(j) => move j
-            .Err(why) => { std.test.assert_eq("profile_gpu_dissect", why, ""); return }
-        }
-        assert res_json.contains("\"gpuMeasured\":true")
-        assert res_json.contains("\"leakedLeases\":0")
-        assert res_json.contains("\"vsm\":true")
-        assert res_json.contains("\"megaLights\":true")
     }
 }

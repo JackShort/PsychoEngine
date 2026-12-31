@@ -233,7 +233,8 @@ priv fn LitScene.rubble_joints(s: LitScene) -> (u64, u64, u32) {
 
 /// One line for each picture, as the other side writes them: the joints, the rows, the boxes, what rays meet,
 /// how often who is posed, and what casts shadows.
-fn LitScene.rubble_lines(mut s: LitScene, mut t: RubbleTown, frames: u32, rests: bool, spread: f32) -> Vec<[u64; 6]> {
+fn LitScene.rubble_lines(mut s: LitScene, mut t: RubbleTown, frames: u32, rests: bool, spread: f32) -> Vec<[u64; 6]> needs { std.test.Asserts } {
+    let watch = BoxWatch.new()
     let mesh = assemble_trace([s.library], 0u32)
     let sums = Vec.filled<LitSum>(6u64, LitSum {})
     let out: Vec<[u64; 6]> = []
@@ -244,15 +245,9 @@ fn LitScene.rubble_lines(mut s: LitScene, mut t: RubbleTown, frames: u32, rests:
             sums[k].word((v & 0xffff_ffffu64).to_u32())
             sums[k].word((v >> 32u64).to_u32())
         }
-        for b in s.light.boxes.boxes { sums[2u64].row(b) }
-        for p in s.light.boxes.planes {
-            sums[2u64].word(p.index.to_u32())
-            sums[2u64].reals(p.row.min)
-            sums[2u64].reals(p.row.max)
-            sums[2u64].reals(p.row.albedo)
-        }
-        sums[2u64].word(s.light.boxes.turn)
-        if s.light.boxes.news is .Some(all) { for a in all { sums[2u64].word(a.from.to_u32()); sums[2u64].word(a.to.to_u32()) } }
+        sums[2u64].boxes(s.light)
+        s.light.check_room()
+        watch.look(mut s.light.boxes)
         let _ = mesh.refit_instances(0u32, s.light.updates)
         s.light.updates.clear()
         for i in mesh.placed {
@@ -299,7 +294,7 @@ priv fn made_town() -> (LitScene, RubbleTown) {
 }
 
 /// The sums of all pictures of that town.
-priv fn made_town_lines(budget: u32, rests: bool) -> [u64; 6] {
+priv fn made_town_lines(budget: u32, rests: bool) -> [u64; 6] needs { std.test.Asserts } {
     let (s, t) = made_town()
     s.posed.budget = budget
     s.rubble_lines(mut t, 48u32, rests, 1.0f32)[47u64]
@@ -308,9 +303,9 @@ priv fn made_town_lines(budget: u32, rests: bool) -> [u64; 6] {
 test "models that break are what they were" {
     // Once with pieces that lie still for a while, and once with nobody posed in every picture.
     let rests = made_town_lines(1000000u32, true)
-    assert rests == [6200341073611452631u64, 3395550462019543578u64, 16863481699587442162u64, 16701883064152114894u64, 410017463599777249u64, 11404336385318719769u64]
+    assert rests == [6200341073611452631u64, 3395550462019543578u64, 15363418364710802184u64, 16701883064152114894u64, 410017463599777249u64, 11404336385318719769u64]
     let turns = made_town_lines(0u32, false)
-    assert turns == [16343379316306775911u64, 4144471894092426947u64, 12455538640884807134u64, 16328346006168094328u64, 10623328299427700014u64, 13275969623744679554u64]
+    assert turns == [16343379316306775911u64, 4144471894092426947u64, 17606090779781525081u64, 16328346006168094328u64, 10623328299427700014u64, 13275969623744679554u64]
 }
 
 /// One building, whose whole model has a box of its own and a ball that belongs to it like its parent. The
@@ -399,7 +394,7 @@ test "a breaking model shows its whole or its pieces and never both" {
     s.stay(2u32)
     assert motion(s, 0u64, home, none) && motion(s, 1u64, moved, further)
     let boxes = s.light.boxes.boxes.clone()
-    assert boxes != whole && !boxes.is_empty()
+    assert boxes != whole && s.light.boxes.standing > 0u64
     // They lie still, and all of the picture but their motion stays as it was.
     // By frame 5 (`f == 5`), the broken part is settled and retained in draw lists (`73fec69e4`).
     list.changed.clear()

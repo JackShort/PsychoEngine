@@ -1,0 +1,94 @@
+/// Rows of a large table on the card that change in a picture, wherever they lie in it.
+///
+/// A write for each of them would cost more than the rows, and one for everything between them would
+/// send what the card has already. So they go there beside each other, each with its place, and a
+/// small pass puts them where they belong. It has to come before all that read the table.
+namespace pe_render
+
+/// As many as one picture usually changes, even while a street collapses. A picture that changes more
+/// writes the whole table.
+pub const PATCHES_MOST: u64 = 8192u64
+
+/// `Patch` in patches.wgsl
+@pod
+@repr(C, nopad)
+@derive(Copy)
+priv struct PatchRow {
+    row: art.BoxProxy
+    place: u32
+    /// Only the first tells
+    count: u32
+    unused: [u32; 2]
+}
+priv const PATCH_BYTES: u64 = 64u64
+
+pub struct RowPatches {
+    rows: Vec<PatchRow>
+    buffer: pe_gpu_abi.Buffer
+    pipeline: pe_gpu_abi.ComputePipeline
+    group: pe_gpu_abi.BindGroup
+    /// How many are on the card and wait for the pass
+    sent: u64 = 0u64
+}
+
+/// `table` has a row of 48 bytes for every place.
+pub fn RowPatches.new(mut k: Keeper, table: pe_gpu_abi.Buffer) -> RowPatches fails { KeepError, pe_gpu_abi.AbiError } {
+    let buffer = k.buffer(.Rest, "rows that changed", PATCHES_MOST * PATCH_BYTES, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    let code = k.dev.create_shader_module("rows that changed", WGSL_PATCHES)?
+    let pipeline = k.dev.create_compute_pipeline(0u32, code, "put_rows", false)?
+    let group = k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, buffer), whole(1u32, table)])?
+    RowPatches { rows: [], buffer, pipeline, group }
+}
+
+/// One of the rows of this picture, of which there may be `PATCHES_MOST`.
+@inline
+pub fn RowPatches.put(mut p: RowPatches, place: u64, row: art.BoxProxy) {
+    p.rows.push(PatchRow { row, place: place.to_u32(), count: 0u32, unused: [0u32; 2] })
+}
+
+/// How many there are for this picture. More than `PATCHES_MOST` cannot go this way.
+@inline
+pub fn RowPatches.count(p: RowPatches) -> u64 { p.rows.len() }
+
+/// Leaves out those for the places `from..to`, since all of these are written in another way.
+pub fn RowPatches.leave_out(mut p: RowPatches, from: u64, to: u64) {
+    let next = 0u64
+    for i in 0u64..p.rows.len() {
+        let row = p.rows[i]
+        if row.place.to_u64() >= from && row.place.to_u64() < to { continue }
+        p.rows[next] = row
+        next += 1u64
+    }
+    p.rows.truncate(next)
+}
+
+pub fn RowPatches.send(mut p: RowPatches, mut d: pe_gpu_abi.GpuDevice) fails { pe_gpu_abi.AbiError } {
+    // Those of a picture that was given up before its pass. A place may be there twice then, and the pass
+    // has no order.
+    if p.sent > 0u64 { p.keep_last() }
+    p.sent = p.rows.len()
+    if p.rows.is_empty() { return }
+    p.rows[0u64].count = p.sent.to_u32()
+    d.queue_write_buffer(p.buffer, 0u32, std.pod.vec_as_bytes<PatchRow>(p.rows))?
+}
+
+/// Of the rows for one place only the last counts.
+priv fn RowPatches.keep_last(mut p: RowPatches) {
+    let last = std.Map.new<u32, u32>()
+    for i in 0u64..p.rows.len() { last.insert(p.rows[i].place, i.to_u32()) }
+    let next = 0u64
+    for i in 0u64..p.rows.len() {
+        let row = p.rows[i]
+        if last.lookup(row.place) != .Some(i.to_u32()) { continue }
+        row.count = 0u32
+        p.rows[next] = row
+        next += 1u64
+    }
+    p.rows.truncate(next)
+}
+
+pub fn RowPatches.record(mut p: RowPatches, mut e: pe_gpu_abi.CommandEncoder) {
+    if p.sent > 0u64 { run_over(mut e, "rows that changed", p.pipeline, p.group, ((p.sent + 63u64) / 64u64).to_u32(), 1u32) }
+    p.rows.clear()
+    p.sent = 0u64
+}

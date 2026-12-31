@@ -108,6 +108,15 @@ function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes
    }
    return r.update({frame:begin+32,bytes,gpu,renderer,scalableTargetBytes,sunCascadeRefresh,memoryBudgetMiB,memoryPools,device:{timestampsAvailable:cost!==null}},targetHz)
 }
+test('a renderer opens with a scene for rays only when the settings ask for them',()=>{
+  const inputs={w:1920,h:1080,dpr:1,mobile:false,cores:8}
+  const opens=graphics=>bootDisplay(bindings,{...inputs,preferences:{graphics}}).traces
+  for(const [reflections,wanted] of [['low',false],['medium',false],['high',true],['auto',true]])
+    assert.equal(opens(JSON.stringify({reflections})),wanted,reflections)
+  assert.equal(opens(null),true)
+  assert.equal(opens(undefined),true)
+  assert.equal(bootDisplay(bindings,inputs).traces,undefined)
+})
 test('only explicit Auto opts into dynamic resolution at launch and under pressure',()=>{
   const inputs={w:1920,h:1080,dpr:1,mobile:false,cores:8}
   for(const resolution of [undefined,null,NaN,0,-1,3,true,'default','bogus']){

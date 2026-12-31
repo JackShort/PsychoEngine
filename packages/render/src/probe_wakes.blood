@@ -390,18 +390,16 @@ pub const GOING_STOP: u8 = 8u8
 
 pub fn GoingBoxes.new() -> GoingBoxes { GoingBoxes {} }
 
-/// `steps` are the boxes that moved a short way, in order. `now` gives a
-/// box's index in this frame, if it is still there and did not jump.
-/// Adds those that stopped to `stopped`.
-pub fn GoingBoxes.step(mut g: GoingBoxes, mut stopped: Vec<u32>, steps: [u32], now: |u32| -> Option<u32>) {
+/// `steps` are the places of the boxes that moved a short way, and `moved` those of all that moved, came or
+/// went. Both are in order. Adds the places of those that stopped to `stopped`.
+pub fn GoingBoxes.step(mut g: GoingBoxes, mut stopped: Vec<u32>, steps: [u32], moved: [u32]) {
     std.mem.swap(mut g.before, mut g.list)
     g.list.clear()
     for at in steps { g.list.push(GoingBox { at, still: 0u8 }) }
     for v in g.before {
-        if now(v.at) is .Some(at) {
-            if holds_sorted(steps, at) { continue }
-            if v.still + 1u8 >= GOING_STOP { stopped.push(at) } else { g.list.push(GoingBox { at, still: v.still + 1u8 }) }
-        }
+        // One that jumped or went is no longer on its way.
+        if holds_sorted(moved, v.at) { continue }
+        if v.still + 1u8 >= GOING_STOP { stopped.push(v.at) } else { g.list.push(GoingBox { at: v.at, still: v.still + 1u8 }) }
     }
 }
 
@@ -425,17 +423,6 @@ pub fn cover_boxes(mut boxes: [art.BoxProxy], covered: [u32]) {
     }
 }
 
-/// The owners of boxes, which are the runs of the same tag.
-pub fn box_owners(mut out: Vec<art.BoxModel>, boxes: [art.BoxProxy]) {
-    out.clear()
-    let start = 0u64
-    for i in 0u64..boxes.len() {
-        if i + 1u64 < boxes.len() && boxes[i].min[3] == boxes[i + 1u64].min[3] { continue }
-        out.push(art.BoxModel { key: boxes[start].min[3].to_i32().to_u32(), boxes: (i + 1u64 - start).to_u32() })
-        start = i + 1u64
-    }
-}
-
 /// Finds a box among others by all of its bits.
 priv struct BoxCounts {
     /// One more than the place of a box, or zero, by its mark
@@ -451,35 +438,6 @@ priv fn BoxCounts.slot(c: BoxCounts, boxes: [art.BoxProxy], b: art.BoxProxy) -> 
     let at = art.row_mark(b) & mask
     while c.slots[at] != 0u32 && !art.same_row(boxes[(c.slots[at] - 1u32).to_u64()], b) { at = (at + 1u64) & mask }
     at
-}
-
-/// Keep the last position that woke the probes until motion adds up to another wake.
-/// On insertion or removal the common prefix can stay put. Slide the shared tail
-/// before filling the gap so overlapping moves keep the previous positions too.
-pub fn remember_seen(mut seen: Vec<art.BoxProxy>, raw: [art.BoxProxy], head: u64, tail: u64, moved: [u32]) {
-    let (old, now) = (seen.len(), raw.len())
-    if old != now {
-        if old < now { art.push_rows(mut seen, raw[old..]) }
-        if tail > 0u64 {
-            let src = old - tail
-            let dst = now - tail
-            if dst > src {
-                let k = tail
-                while k > 0u64 {
-                    k -= 1u64
-                    seen[dst + k] = seen[src + k]
-                }
-            } else if dst < src {
-                for k in 0u64..tail {
-                    seen[dst + k] = seen[src + k]
-                }
-            }
-        }
-        seen.truncate(now)
-        let end = std.num.min(old, now - tail)
-        for i in head..end { seen[i] = raw[i] }
-    }
-    for i in moved { seen[i.to_u64()] = raw[i.to_u64()] }
 }
 
 @inline
@@ -593,25 +551,22 @@ pub fn dynamic_box_budget(static_boxes: u64, extra_boxes: u64) -> u64 {
 
 /// Select up to `limit` highest-priority box proxies around `focus` by solid
 /// angle (radius / distance) and emission boost, returning kept indices in
-/// ascending original order for deterministic trees and diffing.
+/// ascending original order for deterministic trees and diffing. Empty places are none.
 /// `keys` is kept for the room it has.
 pub fn prioritize_boxes(mut out: Vec<u32>, mut keys: Vec<u64>, boxes: [art.BoxProxy], focus: pe_math.Vec3, limit: u64) {
     out.clear()
     if limit == 0u64 { return }
-    if boxes.len() <= limit {
-        for i in 0u64..boxes.len() { out.push(i.to_u32()) }
-        return
-    }
     keys.clear()
     keys.reserve(boxes.len())
     for i in 0u64..boxes.len() {
+        if boxes[i].is_none() { continue }
         // No score is below zero, so their bits are in the same order. The first box goes
         // before one with the same score.
         let bits = std.f32.to_bits(box_score(boxes[i], focus))
         keys.push(((0xffff_ffffu32 - bits).to_u64() << 32u64) | i)
     }
-    art.select_nth<u64>(mut keys.slice_mut(0u64, keys.len()), limit, |a: u64, b: u64| -> bool { a < b })
-    for v in keys.view_of()[..limit] { out.push((v & 0xffff_ffffu64).to_u32()) }
+    if keys.len() > limit { art.select_nth<u64>(mut keys.slice_mut(0u64, keys.len()), limit, |a: u64, b: u64| -> bool { a < b }) }
+    for v in keys.view_of()[..std.num.min(limit, keys.len())] { out.push((v & 0xffff_ffffu64).to_u32()) }
     let kept = out.view_of_mut()
     kept.sort_u32()
 }
@@ -626,77 +581,54 @@ priv fn box_score(p: art.BoxProxy, focus: pe_math.Vec3) -> f32 {
     if std.f32.is_finite(score) { score } else { 0.0f32 }
 }
 
-/// A place that a box does not have.
-priv const LEFT_OUT: u32 = 0xffff_ffffu32
 /// Metres that the focus moves before the boxes are ranked again. The rows are
 /// for thousands of boxes, so the ones that would change places are far or tiny.
 priv const RANK_STEP: f32 = 4.0f32
 
-/// The moving boxes that are traced, when there are more of them than rows.
+/// Which of the moving boxes are traced, when there are more of them than rows.
 pub struct ChosenBoxes {
     /// Whether they all are
-    pub all: bool = false
-    /// The indices of those that are traced, if not all are
+    pub all: bool = true
+    /// The places of those that are traced, if not all are
     pub kept: Vec<u32> = Vec.new<u32>()
-    /// Place of each box among the traced ones now and in the frame before,
-    /// `LEFT_OUT` for one left out. Empty if all of them are in.
-    now: Vec<u32> = Vec.new<u32>()
-    before: Vec<u32> = Vec.new<u32>()
+    /// For each place whether it is traced now, and whether it was in the frame before. Empty if all are.
+    now: Vec<bool> = Vec.new<bool>()
+    before: Vec<bool> = Vec.new<bool>()
     focus: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
     limit: u64 = 0u64
+    /// How many boxes there were when they were ranked
+    standing: u64 = 0u64
     keys: Vec<u64> = Vec.new<u64>()
 }
 
 pub fn ChosenBoxes.new() -> ChosenBoxes { ChosenBoxes {} }
 
-pub fn ChosenBoxes.follow(mut c: ChosenBoxes, list: [art.BoxProxy], focus: pe_math.Vec3, limit: u64) {
-    c.all = list.len() <= limit
+/// `standing` of the places in `list` have a box.
+pub fn ChosenBoxes.follow(mut c: ChosenBoxes, list: [art.BoxProxy], standing: u64, focus: pe_math.Vec3, limit: u64) {
+    c.all = standing <= limit
     if c.all {
         c.kept.clear()
         c.now.clear()
         return
     }
-    if c.now.len() == list.len() && c.limit == limit && c.focus.distance(focus) <= RANK_STEP { return }
+    if c.now.len() == list.len() && c.standing == standing && c.limit == limit && c.focus.distance(focus) <= RANK_STEP { return }
     prioritize_boxes(mut c.kept, mut c.keys, list, focus, limit)
     c.now.clear()
     c.now.reserve(list.len())
-    for _ in 0u64..list.len() { c.now.push(LEFT_OUT) }
-    for to in 0u64..c.kept.len() { c.now[c.kept[to].to_u64()] = to.to_u32() }
+    for _ in 0u64..list.len() { c.now.push(false) }
+    for i in c.kept { c.now[i.to_u64()] = true }
     c.focus = focus
     c.limit = limit
+    c.standing = standing
 }
 
-/// Fill `out` with the boxes that are traced.
-pub fn ChosenBoxes.pick(c: ChosenBoxes, mut out: Vec<art.BoxProxy>, list: [art.BoxProxy]) {
-    out.clear()
-    if c.all {
-        art.push_rows(mut out, list)
-        return
-    }
-    out.reserve(c.kept.len())
-    for i in c.kept { out.push(list[i.to_u64()]) }
-}
-
+/// Whether the box of a place is traced.
 @inline
-priv fn place_in(places: [u32], i: u64) -> Option<u64> {
-    if places.is_empty() { return .Some(i) }
-    if i >= places.len() || places[i] == LEFT_OUT { .None } else { .Some(places[i].to_u64()) }
-}
+pub fn ChosenBoxes.has(c: ChosenBoxes, i: u64) -> bool { c.now.is_empty() || (i < c.now.len() && c.now[i]) }
 
-/// Where a box is among the traced ones.
+/// Whether it is traced now, or was in the frame before.
 @inline
-pub fn ChosenBoxes.place(c: ChosenBoxes, i: u64) -> Option<u64> { place_in(c.now, i) }
-
-/// Its place in the frame before and in this one, if it is traced in both.
-@inline
-pub fn ChosenBoxes.both(c: ChosenBoxes, i: u64) -> Option<(u64, u64)> {
-    if place_in(c.before, i) is .Some(was) { if place_in(c.now, i) is .Some(is_at) { return .Some((was, is_at)) } }
-    .None
-}
-
-/// Whether it is traced in one of them.
-@inline
-pub fn ChosenBoxes.any(c: ChosenBoxes, i: u64) -> bool { place_in(c.now, i) is .Some(_) || place_in(c.before, i) is .Some(_) }
+pub fn ChosenBoxes.any(c: ChosenBoxes, i: u64) -> bool { c.has(i) || c.before.is_empty() || (i < c.before.len() && c.before[i]) }
 
 /// Rank the boxes in the next `follow`, however near the last focus was.
 pub fn ChosenBoxes.forget(mut c: ChosenBoxes) { c.now.clear() }

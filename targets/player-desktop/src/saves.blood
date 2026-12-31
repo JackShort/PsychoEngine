@@ -45,6 +45,14 @@ pub fn Saves.open(mut s: Saves, slot: str) -> Option<pe_stage.SavedGame> needs {
     found
 }
 
+/// The tick of the save in a slot
+fn Saves.tick_of(mut s: Saves, slot: str) -> Option<u64> needs { std.sys.Fs } {
+    match s.open(slot) { .Some(found) => .Some(found.played.tick), .None => .None }
+}
+
+/// What is saved from now on names this build.
+fn Saves.belong_to(mut s: Saves, build: str) { s.build = build.clone() }
+
 /// Writes a save over the older of the two files. If the disk does not take it, the save before stays
 /// readable and this one is held in memory.
 pub fn Saves.commit(mut s: Saves, slot: str, move played: pe_stage.PlayedSave) -> Result<KeptSave, str> needs { std.sys.Fs } {
@@ -136,7 +144,7 @@ priv fn replace_extension(path: str, ext: str) -> str {
 }
 
 /// Parent directory of `path`, or `"."` when `path` has no slash.
-priv fn parent_dir_of(path: str) -> str {
+fn parent_dir_of(path: str) -> str {
     let bytes: [u8] = path
     let i = bytes.len()
     while i > 0u64 {
@@ -214,33 +222,32 @@ pub struct SidecarState {
 
 /// Packs a live `world.Run`'s state into a checksummed sidecar envelope scoped to `build` and `simulation`.
 pub fn pack_sidecar_state<M: world.GameplayModule, P: world.PluginSet>(build: str, run: world.Run<M, P>) -> Vec<u8> {
-    let rules = run.module.snapshot_state_json()
-    let snapshot = run.snapshot_json()
-    let digest = run.digest()
-    let out = world.JsonBuf.with_capacity(snapshot.len() + rules.len() + 256u64)
+    let kept = run.keep()
+    pack_kept_state(build, kept, kept.state_text())
+}
+
+/// The same for the copy of a run, whose state is text already.
+fn pack_kept_state<P: world.PluginSet>(build: str, kept: world.KeptRun<P>, text: world.KeptState) -> Vec<u8> {
+    let out = world.JsonBuf.with_capacity(text.snapshot.len() + text.snapshot.len() / 8u64 + kept.rules.len() + 512u64)
     out.push_raw("{\"format\":1,\"build\":")
     out.push_str(state_build(build))
     out.push_raw(",\"simulation\":")
-    out.push_str(run.simulation)
+    out.push_str(kept.simulation())
     out.push_raw(",\"tick\":")
-    out.push_u32(run.state.tick)
+    out.push_u32(kept.state.tick)
     out.push_raw(",\"seed\":")
-    out.push_u32(run.state.seed)
+    out.push_u32(kept.state.seed)
     out.push_raw(",\"seat\":")
-    out.push_seat(run.state.player)
+    out.push_seat(kept.state.player)
     out.push_raw(",\"digest\":")
-    out.push_str(digest)
+    out.push_str(text.digest)
     out.push_raw(",\"rules\":")
-    out.push_str(rules)
+    out.push_str(kept.rules)
     out.push_raw(",\"snapshot\":")
-    out.push_str(snapshot)
+    out.push_str(text.snapshot)
     let hash = pe_stage.checksum(out.bytes.view_of())
     out.push_raw(",\"hash\":\"${pe_stage.hash_text(hash)}\"}")
-    let text = out.into_str()
-    let raw: [u8] = text
-    let bytes = Vec.with_capacity<u8>(raw.len())
-    for i in 0u64..raw.len() { bytes.push(raw[i]) }
-    bytes
+    std.bytes.Bytes.into_vec(move out.bytes)
 }
 
 /// Verifies checksum, format, build tag, and simulation version of a sidecar state file.
@@ -323,7 +330,40 @@ pub struct LoadedSlot {
     pub from_other_version: bool
 }
 
-/// Saves a live `world.Run` (canonical recording + verified sidecar state) into `slot` on disk.
+/// What a save holds, taken from the game at the tick at which it was asked for.
+pub struct SaveAsk<P> {
+    pub slot: str
+    pub run: world.KeptRun<P>
+    pub camera: str
+    pub selection: str
+    pub next_id: Option<u64>
+    pub interface: Option<str>
+}
+
+/// Writes the recording of a save. The state that goes beside it comes back as text, for `put_state`.
+fn Saves.commit_kept<P: world.PluginSet>(mut s: Saves, ask: SaveAsk<P>) -> Result<(KeptSave, world.KeptState), str> needs { std.sys.Fs } {
+    let text = ask.run.state_text()
+    let played = pe_stage.PlayedSave {
+        tick: ask.run.state.tick.to_u64()
+        record: ask.run.recording_text(text.digest)
+        selection: ask.selection.clone()
+        camera: ask.camera.clone()
+        next_id: ask.next_id
+        interface: match ask.interface { .Some(st) => .Some(st.clone()), .None => .None }
+    }
+    let kept = s.commit(ask.slot, move played)?
+    .Ok((move kept, move text))
+}
+
+/// Writes the state of a save beside its recording. A save that only this session holds has no file.
+fn Saves.put_state<P: world.PluginSet>(s: Saves, ask: SaveAsk<P>, kept: KeptSave, text: world.KeptState) needs { std.sys.Fs } {
+    if s.state_file(kept.slot, kept.place) is .Some(file) {
+        let _ = file.write(pack_kept_state(s.build, ask.run, text).view_of())
+    }
+}
+
+/// Saves a live `world.Run` (canonical recording + verified sidecar state) into `slot` on disk, and
+/// waits for it. A game that is being played asks `Saving` instead.
 pub fn Saves.save_run<M: world.GameplayModule, P: world.PluginSet>(
     mut s: Saves,
     slot: str,
@@ -333,17 +373,13 @@ pub fn Saves.save_run<M: world.GameplayModule, P: world.PluginSet>(
     next_id: Option<u64>,
     iface_state: Option<str>,
 ) -> Result<KeptSave, str> needs { std.sys.Fs } {
-    let record = run.recording_text()
-    let played = pe_stage.PlayedSave {
-        tick: run.state.tick.to_u64()
-        record: move record
-        selection: selection_json.clone()
-        camera: camera_json.clone()
-        next_id
+    let ask = SaveAsk {
+        slot: slot.clone(), run: run.keep(), camera: camera_json.clone(), selection: selection_json.clone(), next_id
         interface: match iface_state { .Some(st) => .Some(st.clone()), .None => .None }
     }
-    let state_bytes = pack_sidecar_state(s.build, run)
-    s.commit_with_state(slot, move played, state_bytes.view_of())
+    let (kept, text) = s.commit_kept(ask)?
+    s.put_state(ask, kept, text)
+    .Ok(move kept)
 }
 
 /// Opens `slot` (same simulation or compatible older simulation via `openable`), replays its
@@ -366,328 +402,4 @@ pub fn Saves.load_run<M: world.GameplayModule + std.Storable, P: world.PluginSet
         .None => false
     }
     .Ok(LoadedSlot { item: move item, sidecar_verified, from_other_version: from_other })
-}
-
-// ---------------------------------------------------------------------------
-// Last-Second Crash Journal (`origin/main:crates/desktop/src/journal.rs`)
-// ---------------------------------------------------------------------------
-
-/// The most that an ungraceful exit / crash can cost: 1 second of play.
-pub const JOURNAL_EVERY_NS: u64 = 1_000_000_000u64
-/// How often a full sidecar state snapshot is taken beside the journal: 60 seconds.
-pub const JOURNAL_STATE_NS: u64 = 60_000_000_000u64
-/// Bounded rolling ring of recent journal checkpoints kept in memory for diagnostics/flush.
-pub const JOURNAL_RING_CAP: u64 = 64u64
-
-/// One checkpoint line written into the crash journal and held in its rolling ring.
-pub struct JournalCheckpoint {
-    pub tick: u32
-    pub record: str
-    pub next_id: u64
-    pub camera: str
-    pub build: str
-    pub resumed: Option<u64>
-    pub at_ns: u64
-}
-
-/// Rolling crash journal written while a game plays (`storage/game.<game>.journal.jsonl`)
-/// plus its periodic sidecar state snapshot (`storage/game.<game>.journal.state`).
-pub struct CrashJournal {
-    pub path: str
-    pub build: str
-    /// The current run has no line in the journal yet.
-    pub fresh: bool
-    /// Last tick written into the journal.
-    pub tick: u32
-    /// Last camera JSON written into the journal (only emitted when changed).
-    camera: str
-    /// Next time (ns) a journal stretch is due.
-    pub due_ns: u64
-    /// Next time (ns) a sidecar state snapshot is due.
-    pub state_due_ns: u64
-    /// Rolling ring of recent checkpoints (capped at `ring_cap`).
-    pub ring: Vec<JournalCheckpoint>
-    pub ring_cap: u64
-    /// Accumulated whole NDJSON lines for atomic rewrite on disk.
-    buffer: std.bytes.Bytes
-    pub lines_written: u64
-    pub states_written: u64
-    pub last_state_tick: u32
-}
-
-pub fn CrashJournal.new(path: str, build: str, now_ns: u64) -> CrashJournal {
-    CrashJournal {
-        path: path.clone()
-        build: build.clone()
-        fresh: true
-        tick: 0u32
-        camera: "null"
-        due_ns: now_ns
-        state_due_ns: now_ns
-        ring: Vec.new<JournalCheckpoint>()
-        ring_cap: JOURNAL_RING_CAP
-        buffer: std.bytes.Bytes.with_capacity(4096u64)
-        lines_written: 0u64
-        states_written: 0u64
-        last_state_tick: 0u32
-    }
-}
-
-/// Another run has begun, or this one rewound to an earlier tick.
-pub fn CrashJournal.restart(mut j: CrashJournal, now_ns: u64) {
-    j.fresh = true
-    j.tick = 0u32
-    j.camera = "null"
-    j.due_ns = now_ns
-    j.state_due_ns = now_ns
-    j.buffer.clear()
-    j.last_state_tick = 0u32
-}
-
-/// The run needs no crash recovery: it ended cleanly, or a save covers all of it.
-/// If `move_state_to` is `.Some(target)`, the journal's sidecar `.state` moves beside that save.
-pub fn CrashJournal.end(mut j: CrashJournal, move_state_to: Option<StateFile>, now_ns: u64) needs { std.sys.Fs } {
-    let side = StateFile.beside(j.path)
-    match move_state_to {
-        .Some(target) => side.go(target)
-        .None => side.remove()
-    }
-    let _ = try std.sys.Fs.remove(j.path)
-    j.restart(now_ns)
-}
-
-/// Records the stretch played since `j.tick` if due (once per second or when `force` is true),
-/// and refreshes the sidecar `.state` file periodically (with adaptive backoff if slow).
-pub fn CrashJournal.keep_run<M: world.GameplayModule, P: world.PluginSet>(
-    mut j: CrashJournal,
-    run: world.Run<M, P>,
-    next_id: u64,
-    camera_json: str,
-    resumed: Option<u64>,
-    now_ns: u64,
-    force: bool,
-) -> bool needs { std.sys.Fs } {
-    let tick = run.state.tick
-    if tick < j.tick {
-        j.restart(now_ns)
-    }
-    if tick == j.tick || (!force && now_ns < j.due_ns) {
-        return false
-    }
-    j.due_ns = now_ns + JOURNAL_EVERY_NS
-    let first = j.fresh
-    j.fresh = false
-    let cam = if camera_json.is_empty() || !pe_stage.is_one_json(camera_json) { "null" } else { camera_json.clone() }
-    let stretch = run.stretch(j.tick)
-    let stretch_text = stretch.text()
-    let jb = world.JsonBuf.with_capacity(stretch_text.len() + 192u64)
-    jb.push_raw("{\"record\":")
-    jb.push_raw(stretch_text)
-    jb.push_raw(",\"nextId\":")
-    jb.push_u64(next_id)
-    if first || cam != j.camera {
-        jb.push_raw(",\"camera\":[")
-        jb.push_raw(cam)
-        jb.push_raw("]")
-        j.camera = cam.clone()
-    }
-    if first {
-        jb.push_raw(",\"build\":")
-        jb.push_str(j.build)
-    }
-    if first {
-        if resumed is .Some(from) {
-            jb.push_raw(",\"resumed\":")
-            jb.push_u64(from)
-        }
-    }
-    jb.push_raw("}\n")
-    let line = jb.into_str()
-    j.tick = tick
-
-    if first {
-        // A new journal supersedes any previous run's journal and sidecar state.
-        j.buffer.clear()
-        StateFile.beside(j.path).remove()
-    }
-    j.buffer.push_str(line)
-    let wrote = write_journal_bytes(j.path, j.buffer.view_of())
-    if wrote {
-        j.lines_written += 1u64
-        j.push_ring(JournalCheckpoint {
-            tick, record: move stretch_text, next_id, camera: move cam,
-            build: j.build.clone(), resumed: if first { resumed } else { .None }, at_ns: now_ns,
-        })
-    }
-
-    // Periodic sidecar state snapshot beside the journal (`journal.rs::keep_state`).
-    if now_ns >= j.state_due_ns {
-        let start = std.perf.now_ns()
-        let bytes = pack_sidecar_state(j.build, run)
-        let end = std.perf.now_ns()
-        let took_ns = if end > start { end - start } else { 0u64 }
-        // A minute for each millisecond of snapshot work, at least 60 seconds.
-        let scaled = std.u64.saturating_mul(took_ns, 60_000u64)
-        let wait_ns = if scaled > JOURNAL_STATE_NS { scaled } else { JOURNAL_STATE_NS }
-        j.state_due_ns = now_ns + wait_ns
-        if StateFile.beside(j.path).write(bytes.view_of()) {
-            j.states_written += 1u64
-            j.last_state_tick = tick
-        }
-    }
-    wrote
-}
-
-priv fn CrashJournal.push_ring(mut j: CrashJournal, move cp: JournalCheckpoint) {
-    if j.ring_cap == 0u64 { return }
-    if j.ring.len() >= j.ring_cap {
-        let _ = try j.ring.remove(0u64)
-    }
-    j.ring.push(move cp)
-}
-
-priv fn write_journal_bytes(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
-    if bytes.len() >= LONGEST_FILE { return false }
-    if (try std.sys.Fs.make_dir_all(parent_dir_of(path))).is_err() { return false }
-    (try std.sys.Fs.write(path, vec_of_bytes(bytes))).is_ok()
-}
-
-/// Parsed single line of a crash journal (`origin/main:crates/desktop/src/journal.rs::Line`).
-priv struct ParsedJournalLine {
-    record: world.SavedRecording
-    next_id: u64
-    build: Option<str>
-    camera: Option<str>
-    resumed: Option<u64>
-}
-
-priv fn parse_journal_line(line: str) -> Option<ParsedJournalLine> {
-    if line.is_empty() { return .None }
-    let parsed = journal_line_of(line) catch { _ => .None }
-    parsed
-}
-
-priv fn journal_line_of(line: str) -> Option<ParsedJournalLine> fails { std.json.Bad } {
-    let all: [u8] = line
-    let c = std.json.Cursor.new(all)
-    let rec_text: Option<str> = .None
-    let next_id: Option<u64> = .None
-    let build: Option<str> = .None
-    let camera: Option<str> = .None
-    let resumed: Option<u64> = .None
-    while c.next_field()? is .Some(f) {
-        let name = std.text.from_utf8_lossy(f.key_raw)
-        if name == "record" {
-            rec_text = .Some(std.text.from_utf8_lossy(f.value.raw()?))
-        } else if name == "nextId" {
-            next_id = .Some(f.value.as_u64()?)
-        } else if name == "build" {
-            if !(f.value.kind()? is .Null) { build = .Some(f.value.as_str()?) }
-        } else if name == "camera" {
-            // Encoded as `[cameraVal]` so `null` is distinguished from omitted.
-            let arr = f.value
-            if arr.next_elem()? is .Some(first) {
-                camera = .Some(std.text.from_utf8_lossy(first.raw()?))
-            }
-        } else if name == "resumed" {
-            if !(f.value.kind()? is .Null) { resumed = .Some(f.value.as_u64()?) }
-        }
-    }
-    if !c.at_end() { return .None }
-    let (.Some(rt), .Some(nid)) = (rec_text, next_id) else { return .None }
-    let .Ok(rec) = world.read_recording(rt) else { return .None }
-    .Some(ParsedJournalLine { record: move rec, next_id: nid, build, camera, resumed })
-}
-
-/// Turns what an ungraceful exit left in `j.path` into a verified `recovery` save (up to its
-/// last whole line), moves any sidecar `.state` file alongside it, and cleans up the journal.
-/// Exact 1:1 port of `origin/main:crates/desktop/src/journal.rs::Journal::take`.
-/// Returns `true` if a new recovery save was promoted from the journal.
-pub fn CrashJournal.take(j: CrashJournal, mut saves: Saves) -> bool needs { std.sys.Fs } {
-    let side = StateFile.beside(j.path)
-    let raw = match try std.sys.Fs.read_regular_bounded(j.path, LONGEST_FILE - 1u64) {
-        .Ok(b) => move b
-        .Err(_) => {
-            // Either missing or oversized (>= LONGEST_FILE).
-            let _ = try std.sys.Fs.remove(j.path)
-            return false
-        }
-    }
-
-    let next_id: u64 = 1u64
-    let camera: str = "null"
-    let resumed: Option<u64> = .None
-    let own = false
-    let first_line = true
-    let records = Vec.new<world.SavedRecording>()
-
-    let bytes = raw.view_of()
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= bytes.len() {
-        let at_end = i == bytes.len()
-        if !at_end && bytes[i] != 10u8 {
-            i += 1u64
-            continue
-        }
-        let end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
-        if end > start {
-            let line_str = std.text.from_utf8_slice(bytes[start..end]) catch { _ => break }
-            let .Some(parsed) = parse_journal_line(line_str) else { break }
-            if first_line {
-                own = parsed.build == .Some(j.build.clone())
-                first_line = false
-            }
-            if !own { break }
-            next_id = parsed.next_id
-            if resumed is .None { resumed = parsed.resumed }
-            if parsed.camera is .Some(cam) { camera = move cam }
-            records.push(move parsed.record)
-        } else if !at_end {
-            // An empty line breaks parsing, matching `serde_json::from_slice` in `map_while`.
-            break
-        }
-        i += 1u64
-        start = i
-    }
-
-    let promoted = false
-    let persistent_or_none = true
-    if world.joined_recording(records.view_of()) is .Some(joined) && joined.ticks > 0u32 {
-        let rec_text = joined.text()
-        if !saves.covers(rec_text) {
-            let played = pe_stage.PlayedSave {
-                tick: joined.ticks.to_u64()
-                record: move rec_text
-                selection: "null"
-                camera: move camera
-                next_id: .Some(next_id)
-                interface: .None
-            }
-            match saves.keep_recovery(move played, resumed) {
-                .Ok(kept) => {
-                    promoted = true
-                    match saves.state_file("recovery", kept.place) {
-                        .Some(dst) => {
-                            side.go(dst)
-                            persistent_or_none = true
-                        }
-                        .None => {
-                            // Disk full: leave journal on disk so next start can retry.
-                            persistent_or_none = false
-                        }
-                    }
-                }
-                .Err(_) => {
-                    persistent_or_none = true
-                }
-            }
-        }
-    }
-
-    if persistent_or_none {
-        let _ = try std.sys.Fs.remove(j.path)
-        side.remove()
-    }
-    promoted
 }

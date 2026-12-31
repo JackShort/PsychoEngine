@@ -188,7 +188,7 @@ priv fn route_platform_json() -> str needs { std.sys.Env } {
 pub fn desktop_restore_compiled(
     mut run: world.Run<world.CompiledProgramModule<DesktopProgram>, pe_stock.DesktopPluginSet>,
     text: str,
-) -> Result<(),str> {
+) -> Result<(),str> needs { pe.ffi.wgpu.WgpuRaw } {
     let rec = match world.read_recording(text) {
         .Ok(r) => r.as_written()
         .Err(why) => return .Err("invalid recording: ${why}")
@@ -201,7 +201,7 @@ pub fn desktop_restore_compiled(
     for i in 0u64..rec.inputs.len() {
         let _ = run.enqueue(rec.inputs[i].clone_cmd())?
     }
-    let _ = run.step_compiled_n(rec.ticks)?
+    let _ = play_compiled(mut run, rec.ticks)?
     if !run.recorded(rec) { return .Err("recording_mismatch") }
     .Ok(())
 }
@@ -210,7 +210,7 @@ pub fn desktop_restore_compiled(
 /// live `pe_stock.DesktopPluginSet` runtime plugins and zero SDL/GPU initialization.
 /// Exact 1:1 parity with `origin/main:crates/desktop/src/route.rs` and `tests/runtime/measure.mjs`.
 pub fn run_route(cli: DesktopCli) -> Result<(), str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.wgpu.WgpuRaw } {
     let .Some(route_path) = cli.route else {
         return .Err("missing --route path")
     }
@@ -311,8 +311,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw } {
         .None => false
     }
     if !has_rec {
-        for _ in 0u64..ticks {
+        for at in 0u64..ticks {
             if run.state.result is .Some(_) { break }
+            if at % TICKS_IN_A_STEP.to_u64() == 0u64 { note_work(.Replay) }
             let step = if linked.is_empty() { run.step() } else { run.step_recorded(mut linked[0]) }
             if step is .Err(why) {
                 return .Err("route step failed: ${why}")
@@ -402,10 +403,10 @@ pub fn route_dev_restore(
     mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
     mut cb: DesktopCompiledBridge,
     recording: world.SavedRecording,
-) -> Result<(), str> {
+) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
     let replay = run.replay(recording)?
     let fresh_cb = cb.reopen(replay.run())?
-    while !replay.advance_recorded(mut fresh_cb.module, 256u32)? {}
+    while !replay.advance_recorded(mut fresh_cb.module, 256u32)? { note_work(.Replay) }
     let restored = replay.finish()?
     run = move restored
     cb.close()
@@ -420,7 +421,7 @@ priv fn run_route_dev_game(
     dev_game: Option<str>,
     dev_link: pe_script.DevLink,
 ) -> Result<(), str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_script.GameDlRaw, std.Unsafe } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.wgpu.WgpuRaw, pe_script.GameDlRaw, std.Unsafe } {
     let .Some(route_path) = cli.route else { return .Err("missing --route path") }
     let .Some(report_path) = cli.report else { return .Err("--route requires --report FILE") }
     let proj = target.reading.project.clone_project()
@@ -499,8 +500,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
         _ => false
     }
     if !has_rec {
-        for _ in 0u64..ticks {
+        for at in 0u64..ticks {
             if run.state.result is .Some(_) { break }
+            if at % TICKS_IN_A_STEP.to_u64() == 0u64 { note_work(.Replay) }
             if run.step_recorded(mut cb.module) is .Err(why) { return .Err("route step failed: ${why}") }
         }
     }
@@ -544,8 +546,18 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
 
 /// Runs headless `--route` with REAL compiled `pe.Frame` `pe_script.GameLibrary` execution AND ALL
 /// 14 live `pe_stock.DesktopPluginSet` runtime plugins (falling back to `run_route` for standalone scripts).
+/// Whoever started it hears how far it has got.
 pub fn run_route_compiled(cli: DesktopCli) -> Result<(), str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_script.GameDlRaw, std.Unsafe } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Stdio, std.sys.Net, std.sys.Poll,
+    pe.ffi.crash.CrashRaw, pe.ffi.wgpu.WgpuRaw, pe_script.GameDlRaw, std.Unsafe } {
+    let beat = Heartbeat.start(.Output)
+    let played = play_route(cli)
+    let _ = beat.stop()
+    played
+}
+
+priv fn play_route(cli: DesktopCli) -> Result<(), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.wgpu.WgpuRaw, pe_script.GameDlRaw, std.Unsafe } {
     let .Some(route_path) = cli.route else {
         return .Err("missing --route path")
     }
@@ -630,7 +642,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
             srun.close_compiled()
             return .Err("route restore failed: ${why}")
         }
-    } else if srun.step_compiled_n(ticks.to_u32()) is .Err(why) {
+    } else if play_compiled(mut srun, ticks.to_u32()) is .Err(why) {
         srun.close_compiled()
         return .Err("route step failed: ${why}")
     }
@@ -742,71 +754,4 @@ priv fn write_route_report(
         std.sys.IoError { kind, .. } => return .Err("${report_path}: ${kind.message()}")
     }
     .Ok(())
-}
-
-test "desktop run_route plays bell-yard miss and ring with full status, receipts, recording, checkpoints, and platform" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.crash.CrashRaw } {
-        let tmp = "/tmp/pe-desktop-route-test-${std.sys.Process.pid()}"
-        let _ = try std.sys.Fs.remove_tree(tmp)
-        assert (try std.sys.Fs.make_dir_all(tmp)).is_ok()
-
-        let expected_sim = "44e19dcda4f3d8799e955b6392ecc74c00616fdc703575006bffbada4f3d1f43"
-        let expected_miss = "0932c8b612e6a5347d93f8cdb111d4e7cf093438a4ab7005941803f1d07bdbc9"
-        let expected_ring = "08920b271d96bb4f92656f34b95eafa50e9538d861226ae9f5919288b7ea0ec9"
-
-        // 1. bell-yard `miss` route
-        let miss_rep = "${tmp}/miss.json"
-        let mc = parse_cli(["tests/fixtures/bell-yard", "--route", "tests/fixtures/bell-yard/routes/miss.json", "--report", miss_rep.clone(), "--data", "${tmp}/data"])
-        match run_route(mc) {
-            .Ok(()) => {}
-            .Err(why) => {
-                let _ = try std.sys.Fs.remove_tree(tmp)
-                std.test.assert_eq("miss run_route failed: ${why}", "err", "ok")
-                return
-            }
-        }
-        let miss_raw = text_or(miss_rep, "")
-        let .Ok(miss_v) = try std.json.Value.parse(miss_raw) else { assert false; return }
-        std.test.assert_eq("miss verdict", opt_str_field(miss_v, "verdict") ?? "", "pass")
-        std.test.assert_eq("miss digest", opt_str_field(miss_v, "digest") ?? "", expected_miss)
-        assert miss_raw.contains("\"restored\":true")
-        assert miss_raw.contains("\"platform\":{\"os\":")
-        let .Some(mst) = miss_v.get_view("status") else { assert false; return }
-        std.test.assert_eq("miss status.simulation", opt_str_field(mst, "simulation") ?? "", expected_sim)
-        std.test.assert_eq("miss status.digest", opt_str_field(mst, "digest") ?? "", expected_miss)
-        assert miss_v.get_view("receipts") is .Some(.List { .. })
-        if miss_v.get_view("checkpoints") is .Some(.List { items }) {
-            std.test.assert_eq("miss checkpoints count", items.len(), 3u64)
-            for i in 0u64..items.len() {
-                assert items[i].get_view("match") is .Some(.Bool { value: true })
-            }
-        } else { assert false; return }
-
-        // 2. bell-yard `ring` route + recording replay roundtrip
-        let ring_rep = "${tmp}/ring.json"
-        let rc = parse_cli(["tests/fixtures/bell-yard", "--route", "tests/fixtures/bell-yard/routes/ring.json", "--report", ring_rep.clone(), "--data", "${tmp}/data"])
-        assert run_route(rc) is .Ok(())
-        let ring_raw = text_or(ring_rep, "")
-        let .Ok(ring_v) = try std.json.Value.parse(ring_raw) else { assert false; return }
-        std.test.assert_eq("ring verdict", opt_str_field(ring_v, "verdict") ?? "", "pass")
-        std.test.assert_eq("ring digest", opt_str_field(ring_v, "digest") ?? "", expected_ring)
-        let .Some(ring_rec) = ring_v.get_view("recording") else { assert false; return }
-        std.test.assert_eq("ring recording.digest", opt_str_field(ring_rec, "digest") ?? "", expected_ring)
-        let rec_txt = std.json.Value.encode(ring_rec.to_owned())
-        let .Ok(parsed_rec) = world.read_recording(rec_txt) else { assert false; return }
-        assert parsed_rec.is_intact() && !parsed_rec.seen.is_empty()
-
-        // 3. Replay `ring` recording via `--route` with `recording` object
-        let replay_route = "${tmp}/replay-route.json"
-        let replay_rep = "${tmp}/replay-report.json"
-        assert (try std.sys.Fs.write(replay_route, std.bytes.of_str("{\"id\":\"replay\",\"seat\":0,\"seed\":${parsed_rec.seed},\"recording\":${rec_txt}}"))).is_ok()
-        let repc = parse_cli(["tests/fixtures/bell-yard", "--route", replay_route, "--report", replay_rep.clone(), "--data", "${tmp}/data"])
-        assert run_route(repc) is .Ok(())
-        let rep_raw = text_or(replay_rep, "")
-        let .Ok(rep_v) = try std.json.Value.parse(rep_raw) else { assert false; return }
-        std.test.assert_eq("replay verdict", opt_str_field(rep_v, "verdict") ?? "", "pass")
-        std.test.assert_eq("replay digest", opt_str_field(rep_v, "digest") ?? "", expected_ring)
-
-        let _ = try std.sys.Fs.remove_tree(tmp)
-    }
 }

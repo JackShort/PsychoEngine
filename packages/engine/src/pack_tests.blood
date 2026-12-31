@@ -1,0 +1,46 @@
+/// What a packed web game warns of, and what `export.web` refuses.
+namespace engine
+
+test "pack_warnings_json_and_native_export_web_refusal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
+        // 1. Structured JSON warning objects are emitted verbatim while plain strings stay quoted
+        let items: [str; 2] = [
+            "plain lack note",
+            "{\"severity\":\"warning\",\"kind\":\"models_not_clustered\",\"count\":1}",
+        ]
+        let encoded = format_warnings_json_array(items)
+        let parsed = std.json.Value.parse(encoded) catch { _ => { assert false; return } }
+        match parsed {
+            .List { items: arr } => {
+                assert arr.len() == 2u64
+                assert arr[0u64].as_str() == .Some("plain lack note")
+                assert j_opt_str(arr[1u64], "kind") == .Some("models_not_clustered")
+            }
+            _ => assert false
+        }
+
+        // 2. handle_export_web_op refuses projects with game.budgets.target == "native" and names export.native
+        let p_native = Project.blank("native-guard", "Native Guard")
+        let game_native = "{\"id\":\"native-guard\",\"name\":\"Native Guard\",\"budgets\":{\"target\":\"native\"}}"
+        let _ = p_native.files.set_text("game.json", game_native)
+        let web_args = parse_json_obj("{\"path\":\"dist/web\"}") catch { _ => { assert false; return } }
+        let err_proj = match handle_export_web_op("/tmp/pe-unused-native-guard", p_native, web_args) {
+            .Ok(_) => ""
+            .Err(f) => f.message
+        }
+        assert err_proj.contains("export.native")
+
+        // 3. copy_web_export_dir refuses a sealed build whose manifest.json has target == "native"
+        let tmp = test_folder.fresh("native-export-guard")
+        let src = "${tmp}/src"
+        let dst = "${tmp}/dst"
+        let _ = try std.sys.Fs.make_dir_all(src)
+        let native_manifest = "{\"kind\":\"local-webgpu\",\"schema\":1,\"build\":\"0123456789abcdef0123\",\"target\":\"native\",\"files\":{}}"
+        let _ = try std.sys.Fs.write("${src}/manifest.json", std.bytes.of_str(native_manifest))
+        let err_build = match copy_web_export_dir(src, dst, ExportOptions.default()) {
+            .Ok(_) => ""
+            .Err(f) => f.message
+        }
+        assert err_build.contains("export.native")
+    }
+}

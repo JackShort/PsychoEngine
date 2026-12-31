@@ -1,0 +1,460 @@
+/// Saving beside the game: what it costs the thread that draws, the order of the saves, and what a
+/// full disk or the end of the game does to them.
+namespace pe_player_desktop
+
+/// A level with `actors` things that a script may move, a quarter of them with a body
+priv fn crowded_folder(dir: str, actors: u32) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all("${dir}/scenes")).is_err() { return false }
+    if (try std.sys.Fs.make_dir_all("${dir}/scripts")).is_err() { return false }
+    let game = r#"{"schema":1,"id":"crowd","name":"Crowd","scene":"main","seed":1,"tickLimit":100000,"rules":"game","environment":{"waterY":-10.0},"play":{"state":{},"controls":{"move":false,"actions":[]},"physics":{"gravity":[0,-9.81,0]}}}"#
+    let scene = world.JsonBuf.with_capacity(actors.to_u64() * 260u64 + 512u64)
+    scene.push_raw(r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","tags":[],"components":{"Transform":{"translation":[0,3,9],"rotation":[0,0,0,1],"scale":[1,1,1]},"Camera":{"target":[0,1,0],"fov":50}}}"#)
+    for i in 0u32..actors {
+        let x = (i % 80u32) * 3u32
+        let z = (i / 80u32) * 3u32
+        let body = if i % 4u32 == 0u32 { r#","Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}"# } else { "" }
+        scene.push_raw(",{\"id\":\"unit-${i}\",\"name\":\"Unit ${i}\",\"tags\":[\"unit\"],\"components\":{\"Transform\":{\"translation\":[${x},1,${z}],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Driver\":{}${body}}}")
+    }
+    scene.push_raw("]}")
+    let script = "@deterministic\npub fn step(state: str, _input: str) -> Result<str, str> {\n    .Ok(\"{\\\"state\\\":$${state}}\")\n}\n"
+    (try std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game))).is_ok()
+        && (try std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene.into_str()))).is_ok()
+        && (try std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script))).is_ok()
+}
+
+priv fn middle(move times: Vec<u64>) -> f64 {
+    times.sort()
+    times[times.len() / 2u64].to_f64() * 0.000001f64
+}
+
+/// How many whole lines a file has
+fn lines_of(path: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return 0u64 }
+    let bytes: [u8] = text
+    let n = 0u64
+    for i in 0u64..bytes.len() { if bytes[i] == 10u8 { n += 1u64 } }
+    n
+}
+
+/// Times both ways of saving a level of 5000 things: with the writer in the way, as it was before it had
+/// a thread, and with the thread. `threaded` leaves the writer alone between two measurements.
+priv fn time_saving(dir: str, threaded: bool) -> (f64, f64, f64) needs { std.sys.Fs, std.sys.Threads, std.test.Asserts, pe.ffi.sdl3.Sdl3Raw } {
+    let read = read_folder(dir)
+    let project = read.project.clone_project()
+    let session = PlaySession.open(dir, read, "${dir}/data-${threaded}", "crowd", 0u64)
+    defer { PlaySession.release(move session) }
+    assert session.has_started()
+    if threaded { assert session.saving.start() is .Ok(_) }
+    let devices = DeviceInput.new(controls_of(project), true)
+    let speaker = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
+    defer { SoundOutput.close(move speaker) }
+    let saves = Vec.new<u64>()
+    let both = Vec.new<u64>()
+    let lines = Vec.new<u64>()
+    let now: u64 = 1_000_000_000u64
+    // A turn of the game comes before each of them, and nothing else is timed.
+    for _ in 0u64..7u64 {
+        now += 100_000_000_000u64
+        session.journal.due_ns = std.u64.MAX
+        assert session.step_turn(50_000_000u64, mut devices, false, mut speaker, 0u64) > 0u32
+        let begun = std.perf.now_ns()
+        assert session.ask_save("big") is .Ok(_)
+        saves.push(std.perf.now_ns() - begun)
+        session.saving.settle()
+        if session.run is .Some(run) {
+            session.journal.state_due_ns = 0u64
+            let at = std.perf.now_ns()
+            assert session.journal.keep_run(session.saving, run, 1u64, "{}", .None, now, true)
+            both.push(std.perf.now_ns() - at)
+        }
+        session.saving.settle()
+        session.journal.due_ns = std.u64.MAX
+        assert session.step_turn(50_000_000u64, mut devices, false, mut speaker, 0u64) > 0u32
+        if session.run is .Some(run) {
+            session.journal.state_due_ns = std.u64.MAX
+            let at = std.perf.now_ns()
+            assert session.journal.keep_run(session.saving, run, 1u64, "{}", .None, now, true)
+            lines.push(std.perf.now_ns() - at)
+        }
+        session.saving.settle()
+        session.saved()
+        assert interface.j_get_str(session.persistence, "mode") == .Some("persistent")
+    }
+    (middle(move saves), middle(move both), middle(move lines))
+}
+
+test "saving: what a save takes from the thread that draws" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = test_folder.fresh("saving-crowd")
+        assert crowded_folder(dir, 5000u32)
+        let (save, state, line) = time_saving(dir, false)
+        std.sys.Stdio.eprintln("saving 5000 actors without the thread: save ${save} ms, journal with state ${state} ms, journal line ${line} ms")
+        let (asked, handed, noted) = time_saving(dir, true)
+        std.sys.Stdio.eprintln("saving 5000 actors with the thread:    save ${asked} ms, journal with state ${handed} ms, journal line ${noted} ms")
+        assert asked < save && handed < state && noted < line
+    }
+}
+
+/// Sends every thing of the crowd to another place in the next tick.
+priv fn move_crowd(mut session: PlaySession, actors: u32, y: f32) needs { std.test.Asserts } {
+    let .Some(run) = session.run.take() else { assert false; return }
+    for i in 0u32..actors {
+        let .Some(actor) = run.state.play.sdk.find_actor("unit-${i}") else { assert false; return }
+        let change = world.ActorChange.none()
+        change.translation = .Some([(i % 80u32 * 3u32).to_f32(), y, (i / 80u32 * 3u32).to_f32()])
+        assert run.state.play.wish_actor(actor, move change) is .Ok(_)
+    }
+    session.run = .Some(move run)
+}
+
+test "saving: the tick after a save, which moves all that the save still shares with the game" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = test_folder.fresh("saving-moving")
+        assert crowded_folder(dir, 5000u32)
+        let read = read_folder(dir)
+        let project = read.project.clone_project()
+        let session = PlaySession.open(dir, read, "${dir}/data", "crowd", 0u64)
+        defer { PlaySession.release(move session) }
+        assert session.saving.start() is .Ok(_)
+        let devices = DeviceInput.new(controls_of(project), true)
+        let speaker = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
+        defer { SoundOutput.close(move speaker) }
+        let plain = Vec.new<u64>()
+        let after = Vec.new<u64>()
+        for round in 0u32..18u32 {
+            session.journal.due_ns = std.u64.MAX
+            let y = 2.0f32 + round.to_f32()
+            move_crowd(mut session, 5000u32, y)
+            let saves = round % 2u32 == 1u32
+            if saves { assert session.ask_save("big") is .Ok(_) }
+            let begun = std.perf.now_ns()
+            assert session.step_turn(17_000_000u64, mut devices, false, mut speaker, 0u64) == 1u32
+            let took = std.perf.now_ns() - begun
+            if saves { after.push(took) } else { plain.push(took) }
+            if session.run is .Some(run) {
+                for id in ["unit-1", "unit-4", "unit-4999"] {
+                    let .Some(pose) = run.state.play.poses.get_view(id) else { assert false; return }
+                    assert pose.at.translation[1u64] == y
+                }
+            }
+            session.saving.settle()
+            session.saved()
+        }
+        assert interface.j_get_str(session.persistence, "mode") == .Some("persistent")
+        std.sys.Stdio.eprintln("saving 5000 actors that all move: a tick ${middle(move plain)} ms, the tick after a save ${middle(move after)} ms")
+    }
+}
+
+priv fn small_run() -> Option<world.Run<world.StillModule, world.NoPlugins>> needs { std.sys.Fs } {
+    match move pe_project.start_game(read_folder(fixture_root("first-game")), .None) { .Ok(run) => .Some(move run), .Err(_) => .None }
+}
+
+priv fn ask_of(run: world.Run<world.StillModule, world.NoPlugins>, slot: str) -> SaveAsk<world.NoPlugins> {
+    SaveAsk { slot: slot.clone(), run: run.keep(), camera: "null", selection: "null", next_id: .Some(1u64), interface: .None }
+}
+
+priv fn note_of(run: world.Run<world.StillModule, world.NoPlugins>, path: str, after: u32, begins: bool) -> JournalNote {
+    JournalNote {
+        begins: if begins { .Some(JournalStart { path: path.clone(), build: "b", resumed: .None }) } else { .None }
+        stretch: run.stretch(after), next_id: 1u64, camera: .None
+    }
+}
+
+/// What waits, one letter for each: `S` and its slot, `P` and what it stores, `N` and how many lines, `K`, `F`
+priv fn waiting_of(s: Saving<world.NoPlugins>) -> str {
+    std.sync.Shared.with_mutex(s.box, { mut b =>
+        let out = ""
+        for i in 0u64..b.waiting.len() {
+            if i != 0u64 { out.push(" ") }
+            match b.waiting[i] {
+                .Save { ask } => out.push("S${ask.slot}@${ask.run.state.tick}")
+                .Store { ask } => out.push("P${ask.write.sections[0u64].data}")
+                .Note { notes } => out.push("N${notes.len()}")
+                .Keep { run, .. } => out.push("K@${run.state.tick}")
+                .Forget { .. } => out.push("F")
+            }
+        }
+        out
+    })
+}
+
+priv fn put_coins(s: Saving<world.NoPlugins>, n: u64) {
+    put_work(s, .Store { ask: ProgressAsk { build: "b", write: coins(n) } })
+}
+
+/// Puts work into the queue without anybody to do it.
+priv fn put_work(s: Saving<world.NoPlugins>, move work: SavingWork<world.NoPlugins>) {
+    let given = Option.Some(move work)
+    std.sync.Shared.with_mutex(s.box, { mut b => if given.take() is .Some(w) { b.queue(move w) } })
+}
+
+priv fn put_note(s: Saving<world.NoPlugins>, move note: JournalNote) {
+    let notes = Vec.new<JournalNote>()
+    notes.push(move note)
+    put_work(s, .Note { notes: move notes })
+}
+
+test "saving: the order stays, and only the newest of what waits twice is written" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = test_folder.fresh("saving-order")
+        let .Some(run) = small_run() else { assert false; return }
+        let saves = Saves.new("first-game", "b", run.simulation, SaveFolder.new(data))
+        let path = saves.journal_path()
+        let s = Saving.new<world.NoPlugins>(move saves)
+        defer { Saving.close(move s) }
+
+        assert run.step_n(3u32) is .Ok(_)
+        put_work(s, .Save { ask: ask_of(run, "one") })
+        put_note(s, note_of(run, path, 0u32, true))
+        put_work(s, .Keep { path: path.clone(), build: "b", run: run.keep() })
+        put_work(s, .Save { ask: ask_of(run, "two") })
+        std.test.assert_eq("in the order of asking", waiting_of(s), "Sone@3 N1 K@3 Stwo@3")
+
+        // A newer save of a slot stands where the older one stood.
+        assert run.step_n(2u32) is .Ok(_)
+        put_work(s, .Save { ask: ask_of(run, "one") })
+        // The state that waits is older than these lines, so they do not go in front of it.
+        put_note(s, note_of(run, path, 3u32, false))
+        std.test.assert_eq("a slot once", waiting_of(s), "Sone@5 N1 K@3 Stwo@3 N1")
+
+        // The newest state replaces the one that waits. It comes after the lines that lead to it.
+        assert run.step_n(2u32) is .Ok(_)
+        put_work(s, .Keep { path: path.clone(), build: "b", run: run.keep() })
+        std.test.assert_eq("one state, the newest", waiting_of(s), "Sone@5 N1 Stwo@3 N1 K@7")
+        put_work(s, .Save { ask: ask_of(run, "three") })
+        std.test.assert_eq("lines on both sides stay", waiting_of(s), "Sone@5 N1 Stwo@3 N1 K@7 Sthree@7")
+        // Lines go together while only saves lie between them.
+        put_note(s, note_of(run, path, 5u32, false))
+        put_work(s, .Save { ask: ask_of(run, "four") })
+        put_note(s, note_of(run, path, 6u32, false))
+        std.test.assert_eq("lines go together", waiting_of(s), "Sone@5 N1 Stwo@3 N1 K@7 Sthree@7 N2 Sfour@7")
+
+        // Progress waits once, and is in the way of nothing.
+        put_coins(s, 1u64)
+        put_work(s, .Save { ask: ask_of(run, "four") })
+        put_coins(s, 2u64)
+        put_note(s, note_of(run, path, 6u32, false))
+        std.test.assert_eq("the newest progress", waiting_of(s), "Sone@5 N1 Stwo@3 N1 K@7 Sthree@7 N3 Sfour@7 P{\"n\":2}")
+
+        while write_next(s.box) {}
+        let written = s.written()
+        let order = ""
+        for i in 0u64..written.len() {
+            let .Ok(kept) = written[i].result else { assert false; return }
+            order.push("${written[i].slot}@${kept.tick} ")
+        }
+        std.test.assert_eq("written in this order", order, "one@5 two@3 three@7 four@7 ")
+        assert lines_of(path) == 5u64
+        let stored = s.stored()
+        assert stored.len() == 1u64 && stored[0u64].given is .None && stored[0u64].status.serial == 1u64
+        assert std.sys.Fs.exists(StateFile.beside(path).path) catch { _ => false }
+        assert s.written().is_empty() && s.saves({ mut v => v.open("one") }) is .Some(one) && one.played.tick == 5u64
+
+        // A new run drops the lines and the state of the old one, and no save and no progress.
+        put_note(s, note_of(run, path, 6u32, false))
+        put_work(s, .Keep { path: path.clone(), build: "b", run: run.keep() })
+        put_work(s, .Save { ask: ask_of(run, "five") })
+        put_coins(s, 3u64)
+        put_note(s, note_of(run, path, 0u32, true))
+        std.test.assert_eq("a new run", waiting_of(s), "Sfive@7 P{\"n\":3} N1")
+        put_work(s, .Forget { path: path.clone(), to: .None })
+        std.test.assert_eq("the end of a run", waiting_of(s), "Sfive@7 P{\"n\":3} F")
+        while write_next(s.box) {}
+        assert !(std.sys.Fs.exists(path) catch { _ => true })
+        assert !(std.sys.Fs.exists(StateFile.beside(path).path) catch { _ => true })
+    }
+}
+
+test "saving: the thread writes all that was asked for before it ends" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live } {
+        let data = test_folder.fresh("saving-end")
+        let .Some(run) = small_run() else { assert false; return }
+        let sim = run.simulation.clone()
+        let s = Saving.new<world.NoPlugins>(Saves.new("first-game", "b", sim, SaveFolder.new(data)))
+        assert s.start() is .Ok(_) && s.start() is .Ok(_)
+        let journal = CrashJournal.new(s.saves({ mut v => v.journal_path() }), "b", 0u64)
+        let digests = Vec.new<str>()
+        let now = 0u64
+        for i in 0u64..12u64 {
+            assert run.step_n(4u32) is .Ok(_)
+            digests.push(run.digest())
+            now += JOURNAL_EVERY_NS
+            assert journal.keep_run(s, run, i + 1u64, "null", .None, now, false)
+            s.save(ask_of(run, "slot-${i}"))
+        }
+        // Nobody waited for one of them.
+        Saving.close(move s)
+
+        let after = Saves.new("first-game", "b", sim, SaveFolder.new(data))
+        for i in 0u64..12u64 {
+            let .Some(item) = after.open("slot-${i}") else { assert false; return }
+            assert item.played.tick == (i + 1u64) * 4u64
+            // The state beside each is the one of its tick.
+            let .Some(side) = unpack_sidecar_state(after.state("slot-${i}", item).view_of(), "b", sim) else { assert false; return }
+            assert side.tick.to_u64() == item.played.tick && side.digest == digests[i]
+        }
+        // The program ended without a word: the journal has all of the run.
+        assert journal.take(mut after)
+        let .Some(found) = after.recovery() else { assert false; return }
+        assert found.item.played.tick == 48u64
+        let .Some(again) = small_run() else { assert false; return }
+        assert after.load_run("recovery", mut again) is .Ok(_)
+        std.test.assert_eq("the run as it was", again.digest(), digests[11u64])
+    }
+}
+
+test "saving: the game sees its saves after the thread wrote them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live } {
+        let data = test_folder.fresh("saving-seen")
+        let .Some(run) = small_run() else { assert false; return }
+        let s = Saving.new<world.NoPlugins>(Saves.new("first-game", "b", run.simulation, SaveFolder.new(data)))
+        defer { Saving.close(move s) }
+        assert s.start() is .Ok(_)
+        for i in 1u64..=20u64 {
+            assert run.step() is .Ok(_)
+            s.save(ask_of(run, "local"))
+            // The question comes after the save, so the answer has it, with its state.
+            let (tick, state): (u64, u64) = s.saves({ mut v => match v.open("local") {
+                .Some(item) => (item.played.tick, v.state("local", item).len())
+                .None => (0u64, 0u64)
+            } })
+            assert tick == i && state > 0u64
+            let news = s.written()
+            assert news.len() == 1u64 && news[0u64].slot == "local" && news[0u64].result is .Ok(_)
+        }
+    }
+}
+
+test "saving: a disk that takes nothing is told to the player, and the save lives on in memory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let data = test_folder.fresh("saving-full")
+        let _ = try std.sys.Fs.make_dir_all(data)
+        // No folder can be made where a file lies.
+        assert (try std.sys.Fs.write("${data}/file", std.bytes.of_str("in the way"))).is_ok()
+        let root = fixture_root("first-game")
+        let read = read_folder(root)
+        let project = read.project.clone_project()
+        for threaded in [false, true] {
+            let session = PlaySession.open(root, read_folder(root), "${data}/file/inside", "b", 0u64)
+            defer { PlaySession.release(move session) }
+            if threaded { assert session.saving.start() is .Ok(_) }
+            let devices = DeviceInput.new(controls_of(project), true)
+            let speaker = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
+            defer { SoundOutput.close(move speaker) }
+            assert session.step_turn(100_000_000u64, mut devices, false, mut speaker, 2_000_000_000u64) > 0u32
+            let tick = session.tick()
+
+            session.ops.push(.Save { slot: "local" })
+            flush_desktop_ops(mut session, project, mut devices, mut speaker, 1u64, false)
+            session.finish_saves()
+            assert interface.j_get_str(session.persistence, "mode") == .Some("memory")
+            assert interface.j_get_str(session.persistence, "reason") == .Some(HELD_SAVE)
+            assert interface.j_get_str(session.persistence, "error") == .Some(HELD_SAVE) && session.ui.notice == HELD_SAVE
+            assert session.slot_available && session.last_saved_tick == .Some(tick.to_u64())
+
+            // A name that is no slot is an error, and the save before it stays the one that is told of.
+            assert session.save_slot("../out") is .Err(why) && why == "Invalid save slot name"
+            assert interface.j_get_str(session.persistence, "error") == .Some("Invalid save slot name")
+            assert interface.j_get_str(session.persistence, "slot") == .Some("local")
+
+            assert session.step_turn(100_000_000u64, mut devices, false, mut speaker, 3_000_000_000u64) > 0u32
+            assert session.load_slot("local", mut speaker, 2u64) is .Ok(_)
+            assert session.tick() == tick
+        }
+    }
+}
+
+test "saving: the journal gets over a disk that was full and a file that was taken away" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = test_folder.fresh("saving-journal")
+        let .Some(run) = small_run() else { assert false; return }
+        let saves = Saves.new("first-game", "b", run.simulation, SaveFolder.new(data))
+        let path = saves.journal_path()
+        let s = Saving.new<world.NoPlugins>(move saves)
+        defer { Saving.close(move s) }
+        let journal = CrashJournal.new(path, "b", 0u64)
+        let now = 0u64
+
+        // A folder in its place keeps the file away. The line waits, and there is no state without it.
+        let _ = try std.sys.Fs.make_dir_all("${path}/in-the-way")
+        assert run.step_n(5u32) is .Ok(_)
+        assert journal.keep_run(s, run, 1u64, "null", .None, now, true)
+        assert lines_of(path) == 0u64 && !(std.sys.Fs.exists(StateFile.beside(path).path) catch { _ => true })
+        let _ = try std.sys.Fs.remove_tree(path)
+        assert run.step_n(5u32) is .Ok(_)
+        now += JOURNAL_EVERY_NS
+        assert journal.keep_run(s, run, 1u64, "null", .None, now, false)
+        assert lines_of(path) == 2u64
+
+        // The rest of a line that broke off goes when the next one comes.
+        let whole = std.sys.Fs.read_text(path) catch { _ => "" }
+        assert (try std.sys.Fs.write(path, std.bytes.of_str("${whole}{\"record\":{\"ver"))).is_ok()
+        assert run.step_n(5u32) is .Ok(_)
+        now += JOURNAL_EVERY_NS
+        journal.state_due_ns = now
+        assert journal.keep_run(s, run, 1u64, "null", .None, now, false)
+        let text = std.sys.Fs.read_text(path) catch { _ => "" }
+        assert text.starts_with(whole) && lines_of(path) == 3u64 && text.ends_with("}\n")
+        assert std.sys.Fs.exists(StateFile.beside(path).path) catch { _ => false }
+
+        // Without the file only a new journal helps, and it has all of the run again.
+        assert (try std.sys.Fs.remove(path)).is_ok()
+        assert run.step_n(5u32) is .Ok(_)
+        now += JOURNAL_EVERY_NS
+        assert journal.keep_run(s, run, 1u64, "null", .None, now, false)
+        assert !(std.sys.Fs.exists(path) catch { _ => true })
+        assert run.step_n(5u32) is .Ok(_)
+        now += JOURNAL_EVERY_NS
+        assert journal.keep_run(s, run, 1u64, "null", .None, now, false)
+        assert lines_of(path) == 1u64
+        let after = Saves.new("first-game", "b", run.simulation, SaveFolder.new(data))
+        assert journal.take(mut after)
+        assert after.recovery() is .Some(found) && found.item.played.tick == 25u64
+    }
+}
+
+test "saving: a save leaves the journal alone, so that what comes after it is safe too" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let data = test_folder.fresh("saving-local")
+        let root = fixture_root("first-game")
+        let read = read_folder(root)
+        let project = read.project.clone_project()
+        let session = PlaySession.open(root, read, data, "b", 0u64)
+        defer { PlaySession.release(move session) }
+        assert session.saving.start() is .Ok(_)
+        let devices = DeviceInput.new(controls_of(project), true)
+        let speaker = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
+        defer { SoundOutput.close(move speaker) }
+        assert session.step_turn(200_000_000u64, mut devices, false, mut speaker, 2_000_000_000u64) > 0u32
+        let early = session.tick()
+        // This save is newer than the state of the journal, and the one beside it has to stay its own.
+        assert session.step_turn(200_000_000u64, mut devices, false, mut speaker, 2_100_000_000u64) > 0u32
+        let .Ok(kept) = session.save_slot("local") else { assert false; return }
+        assert kept.tick > early.to_u64()
+        let simulation = session.saving.saves({ mut v => v.simulation.clone() })
+        let side: Option<SidecarState> = session.saving.saves({ mut v => match v.open("local") {
+            .Some(item) => unpack_sidecar_state(v.state("local", item).view_of(), "b", v.simulation)
+            .None => Option<SidecarState>.None
+        } })
+        assert side is .Some(state) && state.tick.to_u64() == kept.tick && state.digest == session.digest()
+        assert session.step_turn(200_000_000u64, mut devices, false, mut speaker, 4_000_000_000u64) > 0u32
+        let last = session.tick()
+        session.saving.settle()
+
+        // Without a word the program is gone. The next start finds what came after the save.
+        let after = Saves.new(session.game_id, session.build, simulation, SaveFolder.new(data))
+        let journal = CrashJournal.new(after.journal_path(), session.build, 0u64)
+        assert journal.take(mut after)
+        assert after.recovery() is .Some(found) && found.item.played.tick == last.to_u64() && found.continues
+    }
+}
+
+test "saving: the last work of the program has a limit" {
+    provide { std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Clock.Live, pe.ffi.crash.CrashRaw } {
+        let quick = WriteLimit.start(CLOSING_WRITE_NS, false)
+        assert !WriteLimit.end(move quick)
+        let slow = WriteLimit.start(5_000_000u64, false)
+        std.sys.Clock.sleep(std.time.millis(100i64))
+        assert WriteLimit.end(move slow)
+    }
+}

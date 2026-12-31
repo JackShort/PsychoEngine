@@ -1,0 +1,71 @@
+/// The lists of programs that an export sends with a game, one for each kind of device.
+///
+/// A card takes seconds to compile the programs of a scene it has never seen. The page gives it the list for
+/// its device while the rest of the game still loads. `player-recorder`, which is built with the browser
+/// player, writes the lists by opening the exported scene without a card. A page without a list for its
+/// device compiles as the scene asks for each program.
+namespace engine
+
+pub const PROGRAM_RECORDER: str = "psychoengine-recorder"
+priv const PROGRAM_LISTS: str = "programs/"
+
+/// The kinds of devices that get a list: what the page tells the painter about an ordinary computer, at the
+/// quality that the game opens with, on a display with the standard range and on one with a high range.
+/// A game whose reflections do not ask for rays opens without the programs that trace them.
+fn program_devices(display: str) -> Vec<str> {
+    let (own, reflections): (Option<str>, str) = match parse_json_obj(display) {
+        .Ok(o) => (j_opt_str(o, "quality"), j_opt_str(o, "reflections") ?? "auto")
+        .Err(_) => (.None, "auto")
+    }
+    let traces = reflections == "auto" || reflections == "high"
+    let tiers: Vec<str> = match own { .Some(tier) => [tier], .None => ["standard", "compact"] }
+    let out: Vec<str> = []
+    for tier in tiers {
+        for range in ["standard", "high"] {
+            out.push("{\"tier\":\"${tier}\",\"output\":\"auto\",\"displayRange\":\"${range}\",\"extendedSurface\":true,\"traces\":${traces},\"shaderF16\":true,\"drawsOnce\":true,\"preferredFormat\":\"bgra8unorm\",\"maxTextureDimension2D\":16384,\"maxTextureArrayLayers\":2048}")
+        }
+    }
+    out
+}
+
+/// Adds the lists to the files of an export. What went wrong, if anything, is a warning: the game opens
+/// without them, only later.
+fn add_program_lists(p: Project, client: str, mut files: pe_codec.SortedMap<Vec<u8>>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let recorder = "${client}/${PROGRAM_RECORDER}${if std.os.target_os() == 2u8 { ".exe" } else { "" }}"
+    if !(std.sys.Fs.exists(recorder) catch { _ => false }) || !files.contains("scenery.json") { return .None }
+    let folder = work_folder(.None, "programs")
+    let _ = try std.sys.Fs.remove_tree(folder)
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+    match write_scene_files(folder, files) { .Ok(_) => {}, .Err(why) => return .Some("the programs of the scene could not be recorded • ${why}") }
+    let cmd = std.sys.command(recorder)
+    std.sys.arg(mut cmd, folder)
+    let devices = program_devices(opening_display(p))
+    for i in 0u64..devices.len() {
+        let name = "${folder}/device-${i}.json"
+        std.sys.Fs.write(name, std.bytes.of_str(devices[i])) catch { _ => return .Some("the programs of the scene could not be recorded • cannot write ${name}") }
+        std.sys.arg(mut cmd, name)
+    }
+    let ran = std.sys.Process.run_status(cmd) catch { _ => return .Some("the programs of the scene could not be recorded • ${recorder} did not start") }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return .Some("the programs of the scene could not be recorded • ${ran.stderr.trim()}") }
+    let lists = std.sys.Fs.list("${folder}/programs") catch { _ => return .Some("the programs of the scene could not be recorded • no list was written") }
+    for entry in lists {
+        if !entry.name.ends_with(".list") { continue }
+        if (try std.sys.Fs.read("${folder}/programs/${entry.name}")) is .Ok(bytes) { let _ = files.insert("${PROGRAM_LISTS}${entry.name}", move bytes) }
+    }
+    .None
+}
+
+/// The files that the recorder reads. Large geometry goes out in parts, which follow the first file by name.
+fn write_scene_files(folder: str, files: pe_codec.SortedMap<Vec<u8>>) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(folder) catch { _ => return .Err("cannot make ${folder}") }
+    for (from, to) in [("world.json", "world.json"), ("orders.venom", "orders.venom"), ("scenery.json", "scenery.json"), ("materials/coarse.mat", "coarse.mat"), ("world.sky", "world.sky")] {
+        if files.get_view(from) is .Some(bytes) { std.sys.Fs.write("${folder}/${to}", bytes) catch { _ => return .Err("cannot write ${to}") } }
+    }
+    let whole: Vec<u8> = []
+    if files.get_view("scenery/foundation.mesh") is .Some(bytes) { whole.push_bytes(bytes.view_of()) }
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(name) && name.starts_with("scenery/foundation-") && files.val_at_view(i) is .Some(bytes) { whole.push_bytes(bytes.view_of()) }
+    }
+    std.sys.Fs.write("${folder}/foundation.mesh", whole) catch { _ => return .Err("cannot write the geometry") }
+    .Ok(())
+}

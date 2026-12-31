@@ -338,7 +338,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 }
 
 test "W12-METAL-1: Live MaterialBinnedVisResolve + 48 Bindless Textures + 2560x1440 Metal GPU Benchmark vs main.wgsl" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+    provide { WgpuRaw, card_turn.Shared, std.sys.Env.Snapshot } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
             BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
@@ -502,7 +502,7 @@ test "W12-METAL-1: Live MaterialBinnedVisResolve + 48 Bindless Textures + 2560x1
 }
 
 test "W12-METAL-1B: 2560x1440 Material-Binned VisBuffer (46 Bindless Textures) vs Monolithic main.wgsl Metal GPU Benchmark" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+    provide { WgpuRaw, card_turn.Alone, std.sys.Env.Snapshot } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
             BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
@@ -608,11 +608,34 @@ struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
         let ts_res = kb.buffer(.Rest, "w12_ts_res", 256u64, gpu.BUF_QUERY_RESOLVE | gpu.BUF_COPY_SRC)?
         let ts_rb = kb.buffer(.Rest, "w12_ts_rb", 256u64, gpu.BUF_MAP_READ)?
 
+        // The monolithic `main.wgsl` forward pass at 2560x1440, on the same card with a device of its own.
+        let ctx_m = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_BINDLESS_TEXTURES | FEAT_SUBGROUPS | FEAT_TIMESTAMP_QUERY,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx_m == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx_m) }
+        assert WgpuRaw.context_measure_gpu(ctx_m, 1u32) == 1u32
+        let pic_m = w10b_build_metal_scene(wb, hb, 0u32, false, false)?
+        pic_m.traces = false
+        let km = pe_render.Keeper.new(wb, hb, 2u64 << 30u64)
+        let pm = match pe_render.Painter.open(mut km, pic_m, pe_render.PainterOptions {
+            opening_lamp_faces: 1u64
+            toggles: pe_render.RenderToggles { lamps: true, clouds: false, fog: false }
+        }) {
+            .Ok(one) => move one
+            .Err(why) => { std.test.assert_eq("open mono 1440p: ${why}", why, ""); return }
+        }
+
         let vis_totals = Vec.new<f64>()
         let vis_classify_v = Vec.new<f64>()
         let vis_resolve_v = Vec.new<f64>()
         let vis_comp_v = Vec.new<f64>()
-        for it in 0u32..4u32 {
+        let mono_fwd_v = Vec.new<f64>()
+        // By turns, because the card is slow when it wakes, and gets faster while it works.
+        for it in 0u32..8u32 {
             let enc_b = pe_gpu_abi.CommandEncoder.new()
             pipe_b.encode_live_passes_timed(mut enc_b, fbg_b, col_vb, wb, hb, qid_opt)
             if qset_opt is .Some(qs) {
@@ -625,7 +648,7 @@ struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
             assert kb.dev.complete_fence(fb_it)
             if has_ts {
                 let tb = w12_take_bytes(ctx, 1210u32 + it, 176u64)
-                if it >= 1u32 {
+                if it >= 2u32 {
                     let first_t0 = w12_vb_read_u64_le(tb.view_of(), 0u64)
                     let last_t1 = w12_vb_read_u64_le(tb.view_of(), 21u64 * 8u64)
                     let last_comp_t1 = 0u64
@@ -648,6 +671,17 @@ struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
                     vis_totals.push(wall_ns.to_f64() * 1.0e-6f64)
                 }
             }
+
+            let sent = match pm.next(mut km, pic_m, pe_render.Onset { cut: it == 0u32, jitter: false, read: false }) {
+                .Ok(f) => f
+                .Err(why) => { std.test.assert_eq("draw mono 1440p: ${why}", why, ""); return }
+            }
+            send(ctx_m, mut km.dev)
+            assert km.dev.complete_fence(sent)
+            let ts = w10b_drain_timings(ctx_m)
+            if !ts.is_empty() && it >= 2u32 {
+                mono_fwd_v.push(ts[ts.len() - 1u64].forward_ms)
+            }
         }
 
         pipe_b.retire(mut kb.dev)
@@ -667,35 +701,9 @@ struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
         assert kb.dev.complete_fence(fb_end)
         assert kb.dev.leases.live_count() == 0u64 && kb.dev.leases.retired_count() == 0u64
 
-        // Benchmark monolithic `main.wgsl` forward pass at 2560x1440 on the exact same Metal GPU!
-        WgpuRaw.clear_resources(ctx)
-        assert WgpuRaw.context_measure_gpu(ctx, 1u32) == 1u32
-        let pic_m = w10b_build_metal_scene(wb, hb, 0u32, false, false)?
-        pic_m.traces = false
-        let km = pe_render.Keeper.new(wb, hb, 2u64 << 30u64)
-        let pm = match pe_render.Painter.open(mut km, pic_m, pe_render.PainterOptions {
-            opening_lamp_faces: 1u64
-            toggles: pe_render.RenderToggles { lamps: true, clouds: false, fog: false }
-        }) {
-            .Ok(one) => move one
-            .Err(why) => { std.test.assert_eq("open mono 1440p: ${why}", why, ""); return }
-        }
-        let mono_fwd_v = Vec.new<f64>()
-        for fi in 0u32..4u32 {
-            let sent = match pm.next(mut km, pic_m, pe_render.Onset { cut: fi == 0u32, jitter: false, read: false }) {
-                .Ok(f) => f
-                .Err(why) => { std.test.assert_eq("draw mono 1440p: ${why}", why, ""); return }
-            }
-            send(ctx, mut km.dev)
-            assert km.dev.complete_fence(sent)
-            let ts = w10b_drain_timings(ctx)
-            if !ts.is_empty() && fi >= 1u32 {
-                mono_fwd_v.push(ts[ts.len() - 1u64].forward_ms)
-            }
-        }
         pm.leave(mut km)
         let fm_end = km.submit(pe_gpu_abi.CommandEncoder.new())?
-        send(ctx, mut km.dev)
+        send(ctx_m, mut km.dev)
         assert km.dev.complete_fence(fm_end)
         assert km.dev.leases.live_count() == 0u64
 
@@ -708,7 +716,7 @@ struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
         w12_vb_append_report(
             "[W12-METAL-1B 2560x1440 Benchmark] bindless=${active_bl} | vis_wall=${w10b_fmt_ms(vis_tot_m)}ms (classify=${w10b_fmt_ms(vis_cls_m)}ms resolve=${w10b_fmt_ms(vis_res_m)}ms comp_tail=${w10b_fmt_ms(vis_cmp_m)}ms) vs mono_main_fwd=${w10b_fmt_ms(mono_fwd_m)}ms (speedup=${w10b_fmt_ms(speedup)}x)",
         )
-        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+        assert WgpuRaw.context_is_device_lost(ctx) == 0u32 && WgpuRaw.context_is_device_lost(ctx_m) == 0u32
         if has_ts {
             assert vis_tot_m > 0.0f64 && mono_fwd_m > 0.0f64
             assert vis_tot_m < mono_fwd_m
@@ -717,7 +725,7 @@ struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
 }
 
 test "W12-METAL-2: HairGroomGpuStage.encode_strand_draw Reverse-Z occlusion + motion vectors + skeleton ingestion" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+    provide { WgpuRaw, card_turn.Shared, std.sys.Env.Snapshot } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
             BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
@@ -916,7 +924,7 @@ test "W12-METAL-2: HairGroomGpuStage.encode_strand_draw Reverse-Z occlusion + mo
 }
 
 test "W12-METAL-3: RtTranslucencyStage full-res 256x256 GPU extract + real BVH + 32 bindless + encode_composite" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+    provide { WgpuRaw, card_turn.Shared, std.sys.Env.Snapshot } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
             BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
@@ -1059,7 +1067,7 @@ test "W12-METAL-3: RtTranslucencyStage full-res 256x256 GPU extract + real BVH +
 }
 
 test "W12-METAL-4: GPU Dual-Quaternion Skinning vs LBS parity & zero candy-wrapper collapse on Metal" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+    provide { WgpuRaw, card_turn.Shared, std.sys.Env.Snapshot } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
             BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
@@ -1196,7 +1204,7 @@ test "W12-METAL-4: GPU Dual-Quaternion Skinning vs LBS parity & zero candy-wrapp
 }
 
 test "W12-METAL-5: Nanite 2.0 live SW micro-displacement upload + instanced prototype foliage voxels" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+    provide { WgpuRaw, card_turn.Shared, std.sys.Env.Snapshot } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
             BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,

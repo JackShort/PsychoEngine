@@ -95,6 +95,23 @@ Measured against 4,096 samples, as relative error over the whole picture:
 | Ball of glass | 0.038 | 0.021 | 0.021 | 0.012 |
 | Station with eleven lamps and mist | 0.284 | 0.139 | 0.145 | 0.085 |
 
+## From request to request
+
+The authoring player can also hold a path trace and go on with it when it is asked to, so that a picture can be looked at while it gets cleaner. These are requests to the preview worker (`psychoengine-player --preview-worker <folder>`), one JSON object a line with the request as its `op`. The worker holds one trace at a time.
+
+| Request | What it does |
+| --- | --- |
+| `path.start` | Takes `project`, `resolution` and the settings above as `options`, and gets the scene ready. It traces nothing yet. A trace that was still held ends. Without `options` it is a quick look: 16 samples with `temporalDenoise`. |
+| `path.step` | Traces `samples` more of each pixel, 4 when it does not say, until `samples`, `noise` or `timeLimit` of the start is reached. |
+| `path.pixels` | Traces nothing and gives the report again. |
+| `path.show` | Writes the picture as it stands to `outputPng`. |
+| `path.pass` | Writes one `pass` to `path_<pass>.bin` in `outDir`: `color`, `direct`, `indirect` or `emission`, four 32-bit floats a pixel, packed with zlib. It need not be asked for at the start. |
+| `path.stop` | Ends the trace and frees its memory on the card. |
+
+`path.start`, `path.step` and `path.pixels` answer with the report: `samples` so far and those `wanted`, `noise`, `points`, `traceMs`, `denoised`, `notTraced`, the settings, and `done`, which stays `null` until the trace has ended. It does not matter how the samples are split into steps, or what else the worker draws between them: the light is the same to the bit as that of a picture traced at once.
+
+`denoise` runs once, when the trace is done. `temporalDenoise` smooths the picture after each step instead, from the first sample on. It always works on all the samples so far. A pixel takes on the light of its neighbours by as much as noise explains how they differ, so real detail stays, and the picture comes closer to the traced one with each step. In a room lit by one small panel the picture was off by 12.2 of 255 after 4 samples, 7.3 after 16, 5.6 after 64 and 4.9 after 256. Without a filter it was off by 79 after 16 and 24 after 256, with `denoise` by 11.3 and 4.9. In the brighter scenes measured `denoise` was the more exact one: 1.4 against 2.3 after 16 samples. Neither filter touches what `path.pass`, `noise` and `points` tell.
+
 ## What it draws
 
 - **Shapes.** Every triangle of the frame as the real-time renderer poses it: skinning, morphs, streamed animation, wind and bends run the same vertex code. Models are cut from their full-detail clusters where the camera needs them. What is outside the view still casts shadows and shows in mirrors.

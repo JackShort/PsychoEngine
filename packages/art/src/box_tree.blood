@@ -1,36 +1,48 @@
 /// The hierarchy of box proxies, which stand for models in bounced light.
 ///
-/// A cut is chosen by surface area over the centroids of the boxes, so dense clusters and large
-/// outliers split cleanly. This only orders the boxes. None is simplified or left out.
+/// A level has tens of thousands of boxes, and in a picture some hundreds of them move, come or go.
+/// So `BoxTree` is edited where that happens and nowhere else. Every box has a place in the list
+/// of its caller, every row of the tree a place on the card, and both keep it. A box that moves
+/// changes its row and the rooms above it. One that comes gets a new pair of rows where the tree
+/// grows least by it. One that goes leaves its room to the row beside it. What has grown apart from
+/// its neighbours is taken out and put in again elsewhere, a few at a time, so the tree stays about
+/// as good as one that is built anew, and no picture ever pays for all of it.
 ///
-/// A level can have tens of thousands of boxes that may move. While they stay the same ones and
-/// few of them do, `BoxTree` only fits the rooms around those. Otherwise it cuts anew, looks at
-/// each box twice in a node, and copies what did not change. The boxes of a model stay together:
-/// it keeps a tree of its own, and only the models are cut anew. So a crowd that walks costs a
-/// cut of its people, not of all their limbs.
+/// The rows are threaded, so a ray needs no stack: each names the row that comes after all below
+/// it, and an inner one the first of the two below. Two trees follow each other: the boxes that
+/// all rays meet, and those that triangles stand for, which traced rays skip in one step.
 ///
-/// Port of `crates/art/src/trace/boxes.rs`, whose rows it gives bit for bit.
+/// Anew, a cut is chosen by surface area over the centroids of the boxes, so dense clusters and
+/// large outliers split cleanly. This only orders the boxes. None is simplified or left out.
 namespace art
 
 priv const BOX_BINS: u32 = 12u32
 /// Deeper nodes halve their boxes instead.
 priv const BOX_DEPTH: u32 = 40u32
 priv const NO_BOX: u32 = 0xffff_ffffu32
-/// Fitted rooms may be this much larger than they were when cut.
-priv const BOX_TIRED: f64 = 1.1
-/// As many rows without a change divide two ranges.
-priv const BOX_APART: u64 = 2048u64
-/// Models with fewer boxes have no tree.
-priv const MODEL_LEAST: u32 = 8u32
-/// The cuts in which every model is cut anew once, since its limbs turn.
-priv const MODEL_TURNS: u64 = 32u64
+/// A row behind all others. As a float it is exact, and so is every row before it.
+pub const BOX_END: u32 = 0x00ff_ffffu32
+/// Where a place has no box, and what a tree without boxes consists of. No ray comes there. Over the
+/// shortest step along an axis that a shader divides by, 1e-12, it is still a number.
+priv const BOX_NOWHERE: f32 = 1.0e20f32
+/// A room may grow so much by what moves in it before one of its two parts goes elsewhere.
+priv const ROOM_LOOSE: f32 = 1.5f32
+/// The parts that go elsewhere in one picture, and the rows that are looked at for the best place
+/// of one.
+priv const MOVES_MOST: u64 = 48u64
+priv const LOOKS_MOST: u64 = 384u64
+/// More new boxes than this and than half of those there are make a new tree.
+priv const MANY_BOXES: u64 = 512u64
+/// Boxes that come together stay together if their surfaces fill so much of what is around them.
+priv const FILLED: f32 = 0.5f32
 
-// Adjacent moving parts of a vehicle often stay within the same parent.
-// The existing coverage and surface checks still reject a poor fit.
-@inline
-priv fn refit_limit(count: u64) -> u64 {
-    if count >= 4096u64 { count / 2u64 } else { count / 4u64 }
+/// A place without a box.
+pub fn BoxProxy.none() -> BoxProxy {
+    BoxProxy { min: [BOX_NOWHERE, BOX_NOWHERE, BOX_NOWHERE, 0.0f32], max: [BOX_NOWHERE, BOX_NOWHERE, BOX_NOWHERE, 0.0f32], albedo: [0.0f32; 4] }
 }
+
+@inline(always)
+pub fn BoxProxy.is_none(b: BoxProxy) -> bool { b.min[0] == BOX_NOWHERE && b.max[0] == BOX_NOWHERE }
 
 /// The corners of a box. The fourth lanes mean nothing.
 @derive(Copy)
@@ -77,16 +89,14 @@ priv struct BoxItem {
     mid: simd<f32, 4>
     /// Its bin on each axis in the node that was split last.
     bins: [u8; 3]
-    /// The place of its box, or behind all boxes that of a model.
+    /// The place of its box.
     index: u32
-    /// Its boxes.
-    count: u32
 }
 
 @inline(always)
-priv fn box_item(row: BoxProxy, index: u32, count: u32) -> BoxItem {
+priv fn box_item(row: BoxProxy, index: u32) -> BoxItem {
     let room = room_of(row)
-    BoxItem { room, mid: (room.lo + room.hi) * std.simd.f32x4.splat(0.5f32), bins: [0u8; 3], index, count }
+    BoxItem { room, mid: (room.lo + room.hi) * std.simd.f32x4.splat(0.5f32), bins: [0u8; 3], index }
 }
 
 priv fn around_items(items: [BoxItem]) -> BoxAround {
@@ -99,23 +109,21 @@ priv fn around_items(items: [BoxItem]) -> BoxAround {
     BoxAround { boxes, mids }
 }
 
-/// Append the depth-first, stackless tree of `boxes`. A miss jumps to the row in `min[3]`, a hit
-/// goes on with the next row. A leaf stores its opacity in `max[3]`, or the number of its plane
-/// row among `planes`, either with a half added where it is the ground, and its glow in
-/// `albedo[3]`. An inner row has 0 there, and -1 as its glow if all of its boxes are covered:
+/// Append the tree of `boxes`, which ends where the rows then end.
+///
+/// A row that a ray misses leads to the row in `min[3]`, as does a leaf that it has met. An inner
+/// row that it meets leads to the one in `albedo[1]`. A leaf stores its opacity in `max[3]`, or the
+/// number of its plane row among `planes`, either with a half added where it is the ground, and its
+/// glow in `albedo[3]`. An inner row has 0 there, and -1 as its glow if its boxes are covered:
 /// triangles replace them, and rays that hit those skip it. Its red is 1 if one of its boxes is
 /// the ground, which rays look for farther away than for the others.
 pub fn flatten_boxes(mut out: Vec<BoxProxy>, boxes: [BoxProxy], planes: u64) {
+    if boxes.is_empty() { return }
     let t = BoxTree.new()
-    t.build(mut out, boxes, planes, .None)
-}
-
-/// Boxes that follow each other in the list and belong to one model.
-@derive(Copy, Eq, Show)
-pub struct BoxModel {
-    /// The same number in every frame.
-    pub key: u32
-    pub boxes: u32
+    t.base = out.len()
+    t.make(boxes, planes)
+    t.lead_on(1u64, (t.base + t.rows.len()).to_f32())
+    push_rows(mut out, t.rows.view_of())
 }
 
 /// The rows `from..to`.
@@ -125,124 +133,452 @@ pub struct RowRange {
     pub to: u64
 }
 
-/// What a model keeps from frame to frame.
-priv struct OwnTree {
-    key: u32 = 0u32
-    /// Its first box.
-    start: u64 = 0u64
-    /// The tree of its boxes as if it stood alone, and the sum of the marks below each row.
-    rows: Vec<BoxProxy> = Vec.new<BoxProxy>()
-    sums: Vec<u64> = Vec.new<u64>()
-    /// The row of each box, and the box of each row.
-    seats: Vec<u32> = Vec.new<u32>()
-    boxes: Vec<u32> = Vec.new<u32>()
-    /// Its boxes are cut together with all others.
-    loose: bool = false
+/// The tree of boxes that move, picture after picture.
+pub struct BoxTree {
+    /// As they lie on the card. The first is the room of the boxes that all rays meet, the second
+    /// that of the covered ones. All others come in pairs, which share the row above them.
+    pub rows: Vec<BoxProxy> = Vec.new<BoxProxy>()
+    /// The rows that differ from those of the last picture, each once. All do if `renewed`.
+    pub touched: Vec<u32> = Vec.new<u32>()
+    pub renewed: bool = false
+    /// The boxes in the tree
+    pub standing: u64 = 0u64
+    /// The rows on the card before these
+    priv base: u64 = 0u64
+    /// The row above each pair. Free pairs have none.
+    priv above: Vec<u32> = Vec.new<u32>()
+    /// The place of the box in each leaf
+    priv place: Vec<u32> = Vec.new<u32>()
+    /// The row of the box at each place
+    priv seats: Vec<u32> = Vec.new<u32>()
+    priv free: Vec<u32> = Vec.new<u32>()
+    /// The surface of each inner row when its two parts came together
+    priv formed: Vec<f32> = Vec.new<f32>()
+    /// Rows below which something changed, so that the rooms above them have to be fitted
+    priv stale: Vec<u32> = Vec.new<u32>()
+    /// For each row whether it is in `touched`, in `stale` and in `loose`, and how many ways lead to
+    /// it from below that have yet to come through
+    priv marks: Vec<RowMarks> = Vec.new<RowMarks>()
+    /// Rooms that have become too large for what is in them
+    priv loose: Vec<u32> = Vec.new<u32>()
+    /// Kept for the room they have
+    priv items: Vec<BoxItem> = Vec.new<BoxItem>()
+    priv come: Vec<u32> = Vec.new<u32>()
+    priv ways: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
 }
 
-/// The tree of boxes that move, frame after frame.
-pub struct BoxTree {
-    /// Whether there is a last frame.
-    priv made: bool = false
-    /// Prefer a few extra short queue writes over unchanged stretches.
-    priv short_uploads: bool = false
-    priv items: Vec<BoxItem> = Vec.new<BoxItem>()
-    /// The boxes of the last frame, and what was in the row of each, as one number. Those of the
-    /// models follow.
-    priv boxes: Vec<BoxProxy> = Vec.new<BoxProxy>()
-    priv marks: Vec<u64> = Vec.new<u64>()
-    priv models: Vec<OwnTree> = Vec.new<OwnTree>()
-    /// Owner runs used to lay out the current slots.
-    priv order: Vec<BoxModel> = Vec.new<BoxModel>()
-    /// Which models get new cuts next.
-    priv turn: u64 = 0u64
-    /// The rows of the last frame while new ones replace them, where they began, and the sum of
-    /// the marks below each. Rows whose room was fitted since their cut have another number.
-    priv last: Vec<BoxProxy> = Vec.new<BoxProxy>()
-    priv first: u64 = 0u64
-    priv sums: Vec<u64> = Vec.new<u64>()
-    priv new_sums: Vec<u64> = Vec.new<u64>()
-    /// The row of each box, but for those in parts that were copied until something asks.
-    priv rows: Vec<u32> = Vec.new<u32>()
-    /// The row above each row, once something asked.
-    priv above: Vec<u32> = Vec.new<u32>()
-    priv seated: bool = false
-    /// The surface of all inner rows, now and when they were cut.
-    priv surface: [f64; 2] = [0.0; 2]
-    /// The boxes that moved, and the rows that changed.
-    priv changed: Vec<u32> = Vec.new<u32>()
-    priv touched: Vec<u32> = Vec.new<u32>()
-    /// Kept for the room they have.
-    priv old: Vec<OwnTree> = Vec.new<OwnTree>()
-    priv places: Map<u32, u64> = Map.new<u32, u64>()
-    priv model_items: Vec<BoxItem> = Vec.new<BoxItem>()
+@derive(Copy)
+priv struct RowMarks {
+    touched: bool = false
+    stale: bool = false
+    loose: bool = false
+    waits: u8 = 0u8
 }
 
 pub fn BoxTree.new() -> BoxTree { BoxTree {} }
 
-/// For renderers that transfer each range into a submission packet.
-/// Tree rows and their order are independent of the transfer grouping.
-pub fn BoxTree.for_upload() -> BoxTree { BoxTree { short_uploads: true } }
+/// Let the next `follow` build everything, so that nothing before it matters.
+pub fn BoxTree.forget(mut t: BoxTree) { t.rows.clear() }
 
-/// Make `out` the rows of `head`, followed by the tree of `boxes`. From call to call it has
-/// to stay as it was left, and `head` too unless `moved`. Answers with the rows that differ
-/// from those of the last call.
-///
-/// While the boxes are the same ones, the tree keeps its cuts. So it depends on the calls
-/// before, unless `forget` came between. `models` names the owners of the first boxes.
-/// A caller retaining the previous packed leaves may supply all ranges it
-/// wrote, in increasing order. The default compares every leaf.
-pub fn BoxTree.follow(mut t: BoxTree, mut out: Vec<BoxProxy>, head: [BoxProxy], moved: bool, boxes: [BoxProxy], planes: u64, models: [BoxModel], written: Option<[RowRange]> = .None) -> Vec<RowRange> {
-    let known = t.made && out.len() == t.first + std.u64.saturating_sub(2u64 * t.boxes.len(), 1u64)
-    if known && !moved && t.first == head.len() && t.boxes.len() == boxes.len() {
-        if t.fit(mut out, boxes, planes, written) is .Some(rows) {
-            t.order.clear()
-            push_models(mut t.order, models)
-            return rows
+/// Take over the boxes at the places `news`, which are all that differ from the last picture.
+/// The others among `boxes` are not looked at. `base` rows lie on the card before those of the tree.
+pub fn BoxTree.follow(mut t: BoxTree, boxes: [BoxProxy], planes: u64, news: [u32], base: u64) {
+    if t.rows.is_empty() || t.base != base {
+        t.base = base
+        t.make(boxes, planes)
+        return
+    }
+    while t.seats.len() < boxes.len() { t.seats.push(NO_BOX) }
+    let come = std.mem.take(mut t.come)
+    come.clear()
+    for i in news {
+        let box = boxes[i.to_u64()]
+        let seat = t.seats[i.to_u64()]
+        if box.is_none() {
+            if seat != NO_BOX { t.leave(i) }
+            continue
+        }
+        if seat == NO_BOX { come.push(i); continue }
+        let at = seat.to_u64()
+        let row = box_leaf(box, planes)
+        let was = t.rows[at]
+        if (row.albedo[3] < 0.0f32) != (was.albedo[3] < 0.0f32) {
+            t.leave(i)
+            come.push(i)
+            continue
+        }
+        row.min[3] = was.min[3]
+        if same_row(row, was) { continue }
+        t.put(at, row)
+        if !same_bounds(row, was) || has_ground(row) != has_ground(was) { t.spoil(at) }
+    }
+    if come.len() > MANY_BOXES && come.len() > t.standing / 2u64 {
+        t.come = move come
+        t.make(boxes, planes)
+        return
+    }
+    // Those that came together are likely to be one thing.
+    let from = 0u64
+    while from < come.len() {
+        let covered = boxes[come[from].to_u64()].max[3] < 0.0f32
+        let to = from + 1u64
+        while to < come.len() && come[to] == come[to - 1u64] + 1u32 && (boxes[come[to].to_u64()].max[3] < 0.0f32) == covered { to += 1u64 }
+        let items = std.mem.take(mut t.items)
+        items.clear()
+        for k in from..to { items.push(box_item(boxes[come[k].to_u64()], come[k])) }
+        let around = around_items(items.view_of())
+        t.join(boxes, planes, mut items.slice_mut(0u64, to - from), around, if covered { 1u64 } else { 0u64 }, 0u32)
+        t.items = move items
+        from = to
+    }
+    t.come = move come
+    t.settle()
+    t.tidy()
+}
+
+/// The card has the rows now.
+pub fn BoxTree.handed(mut t: BoxTree) {
+    for at in t.touched { t.marks[at.to_u64()].touched = false }
+    t.touched.clear()
+    t.renewed = false
+}
+
+/// The row of the box at a place.
+pub fn BoxTree.seat(t: BoxTree, place: u64) -> Option<u64> {
+    if place >= t.seats.len() || t.seats[place] == NO_BOX { .None } else { .Some(t.seats[place].to_u64()) }
+}
+
+/// Build the tree anew.
+priv fn BoxTree.make(mut t: BoxTree, boxes: [BoxProxy], planes: u64) {
+    t.rows.clear()
+    t.touched.clear()
+    t.above.clear()
+    t.place.clear()
+    t.free.clear()
+    t.formed.clear()
+    t.stale.clear()
+    t.marks.clear()
+    t.loose.clear()
+    t.seats = Vec.filled<u32>(boxes.len(), NO_BOX)
+    t.renewed = true
+    let items = std.mem.take(mut t.items)
+    items.clear()
+    for side in 0u64..2u64 { for i in 0u64..boxes.len() { if !boxes[i].is_none() && (boxes[i].max[3] < 0.0f32) == (side == 1u64) { items.push(box_item(boxes[i], i.to_u32())) } } }
+    t.standing = 0u64
+    let open = 0u64
+    while open < items.len() && boxes[items[open].index.to_u64()].max[3] >= 0.0f32 { open += 1u64 }
+    let count = items.len()
+    let room = 2u64 * count + 2u64
+    t.rows.reserve(room)
+    t.above.reserve(room / 2u64)
+    t.place.reserve(room)
+    t.formed.reserve(room)
+    t.marks.reserve(room)
+    let _ = t.pair()
+    for side in 0u64..2u64 {
+        let next = if side == 0u64 { (t.base + 1u64).to_f32() } else { BOX_END.to_f32() }
+        let (from, to) = if side == 0u64 { (0u64, open) } else { (open, count) }
+        if from == to { t.put_none(side, next); continue }
+        let around = around_items(items.view_of()[from..to])
+        t.grow(boxes, planes, mut items.slice_mut(from, to), around, 0u32, side, next)
+    }
+    t.items = move items
+}
+
+/// Two rows beside each other that nothing uses.
+priv fn BoxTree.pair(mut t: BoxTree) -> u64 {
+    if t.free.try_pop() is .Some(at) { return at.to_u64() }
+    let at = t.rows.len()
+    for _ in 0u64..2u64 {
+        t.rows.push(BoxProxy.none())
+        t.place.push(NO_BOX)
+        t.formed.push(0.0f32)
+        t.marks.push(RowMarks {})
+    }
+    t.above.push(NO_BOX)
+    at
+}
+
+@inline
+priv fn BoxTree.put(mut t: BoxTree, at: u64, row: BoxProxy) {
+    t.rows[at] = row
+    if t.renewed || t.marks[at].touched { return }
+    t.marks[at].touched = true
+    t.touched.push(at.to_u32())
+}
+
+/// A tree without boxes, which no ray enters.
+priv fn BoxTree.put_none(mut t: BoxTree, at: u64, next: f32) {
+    let row = BoxProxy.none()
+    row.min[3] = next
+    row.albedo[1] = next
+    t.put(at, row)
+    t.place[at] = NO_BOX
+}
+
+@inline
+priv fn BoxTree.spoil(mut t: BoxTree, at: u64) {
+    if t.marks[at].stale { return }
+    t.marks[at].stale = true
+    t.stale.push(at.to_u32())
+}
+
+@inline
+priv fn is_inner(row: BoxProxy) -> bool { row.max[3] == 0.0f32 }
+
+/// The first of the two rows below an inner one.
+@inline
+priv fn BoxTree.below(t: BoxTree, row: BoxProxy) -> u64 { row.albedo[1].to_u64() - t.base }
+
+/// Whether the tree of this side has no box.
+@inline
+priv fn BoxTree.empty(t: BoxTree, root: u64) -> bool { t.rows[root].is_none() }
+
+/// Let what comes after a row and all below it be another one.
+@overflow(wrap)
+priv fn BoxTree.lead_on(mut t: BoxTree, at: u64, next: f32) {
+    let r = at
+    while true {
+        let row = t.rows[r]
+        let nothing = row.is_none()
+        row.min[3] = next
+        if nothing { row.albedo[1] = next }
+        t.put(r, row)
+        if nothing || !is_inner(row) { return }
+        r = t.below(row) + 1u64
+    }
+}
+
+/// Build the tree of `items` into row `at`, where `next` comes after it.
+priv fn BoxTree.grow(mut t: BoxTree, boxes: [BoxProxy], planes: u64, mut items: [BoxItem], around: BoxAround, depth: u32, at: u64, next: f32) {
+    if items.len() == 1u64 {
+        let index = items[0].index
+        let row = box_leaf(boxes[index.to_u64()], planes)
+        row.min[3] = next
+        t.put(at, row)
+        t.place[at] = index
+        t.seats[index.to_u64()] = at.to_u32()
+        t.standing += 1u64
+        return
+    }
+    let halves = cut_boxes(mut items, around, depth)
+    let pair = t.pair()
+    t.above[pair / 2u64] = at.to_u32()
+    let k = halves.at
+    t.grow(boxes, planes, mut items[..k], halves.left, depth + 1u32, pair, (t.base + pair + 1u64).to_f32())
+    t.grow(boxes, planes, mut items[k..], halves.right, depth + 1u32, pair + 1u64, next)
+    t.form(at, pair, next)
+}
+
+/// Make a row the room of a pair.
+priv fn BoxTree.form(mut t: BoxTree, at: u64, pair: u64, next: f32) {
+    let (row, cost) = t.around_pair(pair, next)
+    t.put(at, row)
+    t.place[at] = NO_BOX
+    t.formed[at] = cost
+}
+
+/// The room of a pair, and its surface.
+@inline
+priv fn BoxTree.around_pair(t: BoxTree, pair: u64, next: f32) -> (BoxProxy, f32) {
+    let (a, b) = (t.rows[pair], t.rows[pair + 1u64])
+    let other = room_of(b)
+    let all = room_of(a).with(other.lo, other.hi)
+    let lo = std.simd.f32x4.to_array(all.lo)
+    let hi = std.simd.f32x4.to_array(all.hi)
+    let covered = if a.albedo[3] < 0.0f32 && b.albedo[3] < 0.0f32 { -1.0f32 } else { 0.0f32 }
+    let row = BoxProxy {
+        min: [lo[0], lo[1], lo[2], next]
+        max: [hi[0], hi[1], hi[2], 0.0f32]
+        albedo: [ground_below(a, b), (t.base + pair).to_f32(), 0.0f32, covered]
+    }
+    (row, all.cost(1u32))
+}
+
+/// Move what a row holds, with all below it, to another one, where `next` comes after it.
+priv fn BoxTree.carry(mut t: BoxTree, from: BoxProxy, place: u32, formed: f32, to: u64, next: f32) {
+    let row = from
+    let same = row.min[3] == next
+    row.min[3] = next
+    t.put(to, row)
+    t.place[to] = place
+    t.formed[to] = formed
+    if place != NO_BOX { t.seats[place.to_u64()] = to.to_u32(); return }
+    let pair = t.below(row)
+    t.above[pair / 2u64] = to.to_u32()
+    if !same { t.lead_on(pair + 1u64, next) }
+}
+
+/// Take a row out, with all below it. What was beside it takes the room of both.
+priv fn BoxTree.take_out(mut t: BoxTree, at: u64) {
+    if at < 2u64 { t.put_none(at, t.rows[at].min[3]); return }
+    let up = t.above[at / 2u64].to_u64()
+    let kin = at ^ 1u64
+    t.carry(t.rows[kin], t.place[kin], t.formed[kin], up, t.rows[up].min[3])
+    let pair = at & ~1u64
+    t.above[pair / 2u64] = NO_BOX
+    for k in pair..pair + 2u64 {
+        // Some look at all rows, whether a ray comes to them or not.
+        t.put(k, BoxProxy.none())
+        t.place[k] = NO_BOX
+    }
+    t.free.push(pair.to_u32())
+    t.spoil(up)
+}
+
+/// The box of a place goes.
+priv fn BoxTree.leave(mut t: BoxTree, place: u32) {
+    let at = t.seats[place.to_u64()].to_u64()
+    t.seats[place.to_u64()] = NO_BOX
+    t.standing -= 1u64
+    t.take_out(at)
+}
+
+/// Make room beside all that a row holds. Answers with a pair whose first row is free and comes
+/// before the other. The row is still to become their room.
+priv fn BoxTree.make_way(mut t: BoxTree, at: u64) -> u64 {
+    let pair = t.pair()
+    let row = t.rows[at]
+    t.carry(row, t.place[at], t.formed[at], pair + 1u64, row.min[3])
+    // Rooms above it may not be fitted yet.
+    if t.marks[at].stale { t.spoil(pair + 1u64) }
+    t.above[pair / 2u64] = at.to_u32()
+    pair
+}
+
+/// Add boxes to the tree of one side: together, or in halves if they are far apart.
+priv fn BoxTree.join(mut t: BoxTree, boxes: [BoxProxy], planes: u64, mut items: [BoxItem], around: BoxAround, root: u64, depth: u32) {
+    if t.empty(root) {
+        t.grow(boxes, planes, mut items, around, 0u32, root, t.rows[root].min[3])
+        return
+    }
+    if items.len() > 1u64 {
+        let filled = 0.0f32
+        for v in items { filled += v.room.cost(1u32) }
+        if filled < around.boxes.cost(1u32) * FILLED {
+            let halves = cut_boxes(mut items, around, depth)
+            t.join(boxes, planes, mut items[..halves.at], halves.left, root, depth + 1u32)
+            t.join(boxes, planes, mut items[halves.at..], halves.right, root, depth + 1u32)
+            return
         }
     }
-    if known && !moved && t.first == 0u64 && head.is_empty()
-        && (t.boxes.len() != boxes.len() || !same_models(t.order.view_of(), models))
-        && t.resize(mut out, boxes, planes, models)
-    {
-        return [RowRange { from: 0u64, to: out.len() }]
-    }
-    t.order.clear()
-    push_models(mut t.order, models)
-    t.last.clear()
-    if known && t.first == 0u64 {
-        // Without a static prefix the output is exactly the previous tree.
-        std.mem.swap(mut out, mut t.last)
-    } else if known {
-        push_rows(mut t.last, out.view_of()[t.first..])
-    }
-    out.clear()
-    push_rows(mut out, head)
-    t.build(mut out, boxes, planes, .Some(models))
-    t.made = true
-    t.first = head.len()
-    std.mem.swap(mut t.sums, mut t.new_sums)
-    t.boxes.clear()
-    push_rows(mut t.boxes, boxes)
-    t.seated = false
-    if out.is_empty() { return [] }
-    [RowRange { from: 0u64, to: out.len() }]
+    let beside = t.best(around.boxes, root)
+    let next = t.rows[beside].min[3]
+    let pair = t.make_way(beside)
+    t.grow(boxes, planes, mut items, around, 0u32, pair, (t.base + pair + 1u64).to_f32())
+    t.form(beside, pair, next)
+    t.spoil(beside)
 }
 
-priv const RESIZE_CHANGED: u32 = 1u32 << 31u32
-
-priv fn push_models(mut to: Vec<BoxModel>, models: [BoxModel]) {
-    let at = to.len()
-    to.reserve(models.len())
-    to.items.copy_from_slice(at, models, 0u64, models.len())
+/// The row beside which a room adds the least surface to the tree.
+priv fn BoxTree.best(mut t: BoxTree, room: BoxRoom, root: u64) -> u64 {
+    let own = room.cost(1u32)
+    let ways = std.mem.take(mut t.ways)
+    ways.clear()
+    ways.push((root.to_u32(), 0.0f32))
+    let (at, least) = (root, std.f32.from_bits(0x7f80_0000u32))
+    let looks = 0u64
+    while looks < LOOKS_MOST {
+        let .Some(way) = ways.try_pop() else { break }
+        // What the rooms on the way grow by, and at least the box itself.
+        if way.1 + own >= least { continue }
+        looks += 1u64
+        let row = t.rows[way.0.to_u64()]
+        let here = room_of(row)
+        let both = here.with(room.lo, room.hi).cost(1u32)
+        if way.1 + both < least { least = way.1 + both; at = way.0.to_u64() }
+        if !is_inner(row) { continue }
+        let grown = way.1 + both - here.cost(1u32)
+        if grown + own >= least { continue }
+        let pair = t.below(row)
+        // The nearer one comes first, since the last way in is the first out.
+        let a = room_of(t.rows[pair]).with(room.lo, room.hi).cost(1u32) - room_of(t.rows[pair]).cost(1u32)
+        let b = room_of(t.rows[pair + 1u64]).with(room.lo, room.hi).cost(1u32) - room_of(t.rows[pair + 1u64]).cost(1u32)
+        let first = if b < a { 1u64 } else { 0u64 }
+        ways.push(((pair + 1u64 - first).to_u32(), grown))
+        ways.push(((pair + first).to_u32(), grown))
+    }
+    t.ways = move ways
+    at
 }
 
-priv fn same_models(a: [BoxModel], b: [BoxModel]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
-        if a[i].key != b[i].key || a[i].boxes != b[i].boxes { return false }
+/// Whether a row is part of the tree.
+@inline
+priv fn BoxTree.stands(t: BoxTree, at: u64) -> bool { at < 2u64 || t.above[at / 2u64] != NO_BOX }
+
+/// Fit all rooms above what changed, each once and after those below it.
+@overflow(wrap)
+priv fn BoxTree.settle(mut t: BoxTree) {
+    let stale = std.mem.take(mut t.stale)
+    for at in stale {
+        t.marks[at.to_u64()].stale = false
+        let r = at.to_u64()
+        if !t.stands(r) { continue }
+        while r >= 2u64 {
+            r = t.above[r / 2u64].to_u64()
+            t.marks[r].waits += 1u8
+            if t.marks[r].waits > 1u8 { break }
+        }
     }
-    true
+    for at in stale {
+        let r = at.to_u64()
+        if !t.stands(r) { continue }
+        while r >= 2u64 {
+            r = t.above[r / 2u64].to_u64()
+            t.marks[r].waits -= 1u8
+            if t.marks[r].waits > 0u8 { break }
+            t.fit(r)
+        }
+    }
+    stale.clear()
+    t.stale = move stale
+}
+
+priv fn BoxTree.fit(mut t: BoxTree, at: u64) {
+    let was = t.rows[at]
+    let (row, cost) = t.around_pair(t.below(was), was.min[3])
+    if !same_row(row, was) { t.put(at, row) }
+    if cost <= t.formed[at] * ROOM_LOOSE || t.marks[at].loose { return }
+    t.marks[at].loose = true
+    t.loose.push(at.to_u32())
+}
+
+/// Take some parts out of rooms that they have made too large, and put them where they fit best.
+priv fn BoxTree.tidy(mut t: BoxTree) {
+    if t.loose.is_empty() { return }
+    let loose = std.mem.take(mut t.loose)
+    let moves = 0u64
+    let left = loose.len()
+    while left > 0u64 && moves < MOVES_MOST {
+        left -= 1u64
+        let at = loose[left].to_u64()
+        // Another move may have changed it. If it is still too large, it comes up again.
+        t.marks[at].loose = false
+        if !t.stands(at) || !is_inner(t.rows[at]) || t.rows[at].is_none() { continue }
+        let cost = room_of(t.rows[at]).cost(1u32)
+        if cost <= t.formed[at] * ROOM_LOOSE { continue }
+        moves += 1u64
+        let pair = t.below(t.rows[at])
+        let small = room_of(t.rows[pair]).cost(1u32) <= room_of(t.rows[pair + 1u64]).cost(1u32)
+        t.move_part(if small { pair } else { pair + 1u64 })
+        t.settle()
+    }
+    // The rest waits for the next picture.
+    loose.truncate(left)
+    loose.append_copy(t.loose)
+    t.loose = move loose
+}
+
+priv fn BoxTree.move_part(mut t: BoxTree, at: u64) {
+    let root = if t.rows[at].albedo[3] < 0.0f32 { 1u64 } else { 0u64 }
+    let (row, place, formed) = (t.rows[at], t.place[at], t.formed[at])
+    t.take_out(at)
+    let beside = t.best(room_of(row), root)
+    let next = t.rows[beside].min[3]
+    let pair = t.make_way(beside)
+    t.carry(row, place, formed, pair, (t.base + pair + 1u64).to_f32())
+    t.form(beside, pair, next)
+    t.spoil(beside)
 }
 
 @inline(always)
@@ -256,230 +592,11 @@ priv fn same_bounds(a: BoxProxy, b: BoxProxy) -> bool {
     d == 0u32
 }
 
-@inline(always)
-priv fn extra_surface(v: BoxProxy, target: BoxRoom) -> f32 {
-    let r = room_of(v)
-    let was = r.cost(1u32)
-    r.with(target.lo, target.hi).cost(1u32) - was
-}
-
-priv fn resize_fill_boxes(mut v: Vec<BoxProxy>, n: u64) {
-    let blank = BoxProxy { min: [0.0f32; 4], max: [0.0f32; 4], albedo: [0.0f32; 4] }
-    if v.len() > n {
-        v.truncate(n)
-    } else if v.len() < n {
-        v.reserve(n - v.len())
-        while v.len() < n { v.push(blank) }
-    }
-}
-
-priv fn resize_fill_u32(mut v: Vec<u32>, n: u64, val: u32) {
-    if v.len() > n {
-        v.truncate(n)
-    } else if v.len() < n {
-        v.reserve(n - v.len())
-        while v.len() < n { v.push(val) }
-    }
-}
-
-priv fn resize_fill_u64(mut v: Vec<u64>, n: u64, val: u64) {
-    if v.len() > n {
-        v.truncate(n)
-    } else if v.len() < n {
-        v.reserve(n - v.len())
-        while v.len() < n { v.push(val) }
-    }
-}
-
-/// Insert or remove a few leaves in an otherwise stable tree. Matching
-/// owner runs suggests seats only. Every matched input is still compared
-/// bitwise, even when a key recurs or a run is out of order.
-@overflow(wrap)
-priv fn BoxTree.resize(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], planes: u64, models: [BoxModel]) -> bool {
-    if boxes.len() < 4096u64 || abs_diff_u64(t.boxes.len(), boxes.len()) > 64u64 || models.is_empty() || t.order.is_empty() {
-        return false
-    }
-    if !t.seated { t.seat(out.view_of()) }
-    if t.surface[0] > t.surface[1] * BOX_TIRED { return false }
-    // live maps each old tree row to a new box index. As we walk
-    // backwards, its high bit also records which rooms need refitting.
-    let displaced = 0u64
-    let live = Vec.filled<u32>(out.len(), NO_BOX)
-    let add: Vec<(u64, u64)> = []
-    let (a, b) = (0u64, 0u64)
-    let (i, j, changes) = (0u64, 0u64, 0u64)
-    while a < t.order.len() || b < models.len() {
-        let has_before = a < t.order.len()
-        let has_now = b < models.len()
-        let old = if has_before && (!has_now || t.order[a].key <= models[b].key) { t.order[a].boxes.to_u64() } else { 0u64 }
-        let new_n = if has_now && (!has_before || models[b].key <= t.order[a].key) { models[b].boxes.to_u64() } else { 0u64 }
-        changes += abs_diff_u64(old, new_n)
-        if (old == 0u64 && new_n == 0u64) || changes > 64u64 || i + old > t.boxes.len() || j + new_n > boxes.len() {
-            return false
-        }
-        let common = std.num.min(old, new_n)
-        for k in 0u64..common {
-            let at = t.rows[i + k].to_u64()
-            let changed = !same_row(t.boxes[i + k], boxes[j + k])
-            // leaf() copies glow into albedo.w. Read the sequential inputs
-            // here instead of probing every old leaf in tree order.
-            if changed && (t.boxes[i + k].max[3] < 0.0f32) != (boxes[j + k].max[3] < 0.0f32) {
-                return false
-            }
-            if changed && !same_bounds(t.boxes[i + k], boxes[j + k]) {
-                displaced += 1u64
-                if displaced > refit_limit(boxes.len()) { return false }
-            }
-            live[at] = (j + k).to_u32() | (if changed { RESIZE_CHANGED } else { 0u32 })
-        }
-        for k in old..new_n {
-            let at = 0u64
-            // Descend toward the child whose surface grows least.
-            // Keep covered and open boxes on their respective sides.
-            let target = room_of(boxes[j + k])
-            let covered = boxes[j + k].max[3] < 0.0f32
-            let depth = 0u32
-            while out[at].max[3] == 0.0f32 {
-                let left = at + 1u64
-                let right = out[left].min[3].to_u64()
-                depth += 1u32
-                if depth >= BOX_DEPTH { return false }
-                let choose_left = if (out[left].albedo[3] < 0.0f32) != (out[right].albedo[3] < 0.0f32) {
-                    (out[left].albedo[3] < 0.0f32) == covered
-                } else {
-                    extra_surface(out[left], target) <= extra_surface(out[right], target)
-                }
-                at = if choose_left { left } else { right }
-            }
-            if (out[at].albedo[3] < 0.0f32) != covered { return false }
-            add.push((at, j + k))
-        }
-        i += old
-        j += new_n
-        if old > 0u64 { a += 1u64 }
-        if new_n > 0u64 { b += 1u64 }
-    }
-    if i != t.boxes.len() || j != boxes.len() { return false }
-    // Reject piles of insertions in one place rather than growing a
-    // long chain of internal rows that wastes the ray visit budget.
-    add.sort_unstable()
-    let run_len = 0u64
-    for idx in 0u64..add.len() {
-        if idx > 0u64 && add[idx].0 == add[idx - 1u64].0 {
-            run_len += 1u64
-        } else {
-            run_len = 1u64
-        }
-        if run_len > 4u64 { return false }
-    }
-    // Backwards preorder visits both children first. NO_BOX means the
-    // entire branch went away. A single surviving child replaces its
-    // parent. A clean pair keeps its exact bounds and subtree sum.
-    let count = 2u64 * boxes.len() - 1u64
-    resize_fill_boxes(mut t.last, count)
-    resize_fill_u32(mut t.rows, boxes.len(), NO_BOX)
-    resize_fill_u64(mut t.marks, boxes.len(), 0u64)
-    resize_fill_u32(mut t.above, count, NO_BOX)
-    resize_fill_u64(mut t.new_sums, count, 1u64)
-    let at = count
-    let old = out.len()
-    while old > 0u64 {
-        old -= 1u64
-        let node = out[old]
-        if node.max[3] == 0.0f32 {
-            let left = live[old + 1u64]
-            let right = live[out[old + 1u64].min[3].to_u64()]
-            if left == NO_BOX || right == NO_BOX {
-                live[old] = if left == right { NO_BOX } else { RESIZE_CHANGED }
-                t.surface[0] -= room_of(node).cost(1u32).to_f64()
-            } else {
-                at -= 1u64
-                live[old] = (left | right) & RESIZE_CHANGED
-                if live[old] == 0u32 {
-                    let jump = at + (node.min[3].to_u64() - old)
-                    let second = at + (out[old + 1u64].min[3].to_u64() - old)
-                    t.last[at] = node
-                    t.last[at].min[3] = jump.to_f32()
-                    t.above[at + 1u64] = at.to_u32()
-                    t.above[second] = at.to_u32()
-                    t.new_sums[at] = t.sums[old]
-                } else {
-                    t.surface[0] -= room_of(node).cost(1u32).to_f64()
-                    t.put_parent(at)
-                }
-            }
-        } else {
-            if live[old] != NO_BOX {
-                at -= 1u64
-                let idx = (live[old] & 0x7fff_ffffu32).to_u64()
-                if (live[old] & RESIZE_CHANGED) != 0u32 {
-                    t.put_leaf(at, idx, boxes, planes)
-                } else {
-                    t.last[at] = node
-                    t.last[at].min[3] = (at + 1u64).to_f32()
-                    t.new_sums[at] = t.sums[old]
-                    t.marks[idx] = t.sums[old]
-                    t.rows[idx] = at.to_u32()
-                }
-            }
-            // New siblings were sorted by old leaf and input index.
-            while !add.is_empty() && add[add.len() - 1u64].0 == old {
-                let index = add[add.len() - 1u64].1
-                add.truncate(add.len() - 1u64)
-                at -= 1u64
-                t.put_leaf(at, index, boxes, planes)
-                if live[old] != NO_BOX {
-                    at -= 1u64
-                    t.put_parent(at)
-                }
-                live[old] = RESIZE_CHANGED
-            }
-        }
-    }
-    t.above[0] = NO_BOX
-    std.mem.swap(mut out, mut t.last)
-    std.mem.swap(mut t.sums, mut t.new_sums)
-    t.order.clear()
-    push_models(mut t.order, models)
-    t.boxes.clear()
-    push_rows(mut t.boxes, boxes)
-    true
-}
-
-/// Emit a new or moved leaf and keep both its row and its mark.
-priv fn BoxTree.put_leaf(mut t: BoxTree, at: u64, i: u64, boxes: [BoxProxy], planes: u64) {
-    let row = box_leaf(boxes[i], planes)
-    let m = row_mark(row)
-    t.new_sums[at] = m
-    t.marks[i] = m
-    t.rows[i] = at.to_u32()
-    row.min[3] = (at + 1u64).to_f32()
-    t.last[at] = row
-}
-
-/// Both children are already in the new row buffer.
-priv fn BoxTree.put_parent(mut t: BoxTree, at: u64) {
-    let last_slice = t.last.slice_mut(0u64, t.last.len())
-    let (surface, second) = fit_row(mut last_slice, at, 0u64)
-    t.above[at + 1u64] = at.to_u32()
-    t.above[second] = at.to_u32()
-    t.surface[0] += surface.to_f64()
-    let jump = t.last[second].min[3]
-    let covered = t.last[at + 1u64].albedo[3] < 0.0f32 && t.last[second].albedo[3] < 0.0f32
-    t.last[at].min[3] = jump
-    t.last[at].albedo[1] = 0.0f32
-    t.last[at].albedo[2] = 0.0f32
-    t.last[at].albedo[3] = if covered { -1.0f32 } else { 0.0f32 }
-    t.last[at].max[3] = 0.0f32
-    // A later full recut must not copy a refitted branch.
-    t.new_sums[at] = 1u64
-}
-
-/// Let the next `follow` build everything, so that nothing before it matters.
-pub fn BoxTree.forget(mut t: BoxTree) {
-    t.made = false
-    t.models.clear()
-    t.turn = 0u64
+/// Sort `items` into two halves.
+priv fn cut_boxes(mut items: [BoxItem], around: BoxAround, depth: u32) -> BoxCut {
+    if depth < BOX_DEPTH { if split_boxes(mut items, around.mids) is .Some(best) { return best } }
+    let k = halve_boxes(mut items, around.boxes)
+    BoxCut { at: k, left: around_items(items[..k]), right: around_items(items[k..]) }
 }
 
 /// Add rows to a list all at once.
@@ -487,109 +604,6 @@ pub fn push_rows(mut to: Vec<BoxProxy>, rows: [BoxProxy]) {
     let at = to.len()
     to.reserve(rows.len())
     to.items.copy_from_slice(at, rows, 0u64, rows.len())
-}
-
-/// Put the boxes that changed into their rows and fit the rooms above them. `None` if it is
-/// time for new cuts.
-@overflow(wrap)
-priv fn BoxTree.fit(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], planes: u64, written: Option<[RowRange]>) -> Option<Vec<RowRange>> {
-    find_changed(mut t.changed, boxes, t.boxes.view_of(), written)
-    if t.changed.is_empty() { return .Some([]) }
-    if t.changed.len() > refit_limit(boxes.len()) { return .None }
-    let first = t.first
-    if !t.seated { t.seat(out.view_of()[first..]) }
-    if t.surface[0] > t.surface[1] * BOX_TIRED { return .None }
-    let tree = out.slice_mut(first, out.len())
-    // Covered boxes stand apart from the others.
-    for i in t.changed {
-        if (box_leaf(boxes[i.to_u64()], planes).albedo[3] < 0.0f32) != (tree[t.rows[i.to_u64()].to_u64()].albedo[3] < 0.0f32) { return .None }
-    }
-    let dense = boxes.len() >= 4096u64 && t.changed.len() > boxes.len() / 8u64
-    t.touched.clear()
-    for changed in t.changed {
-        let i = changed.to_u64()
-        let at = t.rows[i].to_u64()
-        let row = box_leaf(boxes[i], planes)
-        let sum = row_mark(row)
-        t.boxes[i] = boxes[i]
-        t.marks[i] = sum
-        t.sums[at] = sum
-        row.min[3] = tree[at].min[3]
-        tree[at] = row
-        if dense {
-            t.sums[t.above[at].to_u64()] = 0u64
-        } else {
-            t.touched.push(at.to_u32())
-        }
-    }
-    if dense {
-        // Children follow their parent. Visit them first without sorting
-        // thousands of touched rows, then upload only the dynamic suffix.
-        let at = tree.len()
-        let surface = t.surface[0]
-        while at > 0u64 {
-            at -= 1u64
-            if t.sums[at] != 0u64 || tree[at].max[3] != 0.0f32 { continue }
-            let old = room_of(tree[at]).cost(1u32).to_f64()
-            surface += fit_row(mut tree, at, first).0.to_f64() - old
-            t.sums[at] = 1u64
-            if at != 0u64 { t.sums[t.above[at].to_u64()] = 0u64 }
-        }
-        t.surface[0] = surface
-        return .Some([RowRange { from: first, to: first + tree.len() }])
-    }
-    let leaves = t.touched.len()
-    for idx in 0u64..leaves {
-        let at = t.above[t.touched[idx].to_u64()]
-        // The sign that a row is in the list already is a number that no sum has.
-        while at != NO_BOX && t.sums[at.to_u64()] != 0u64 {
-            t.sums[at.to_u64()] = 0u64
-            t.touched.push(at)
-            at = t.above[at.to_u64()]
-        }
-    }
-    // Use one ordering for both passes. Reverse order puts each inner
-    // row after its children. Leaves already hold their new values.
-    let touched = t.touched.view_of_mut()
-    touched.sort_u32()
-    let surface = t.surface[0]
-    let left = t.touched.len()
-    while left > 0u64 {
-        left -= 1u64
-        let at = t.touched[left].to_u64()
-        if tree[at].max[3] != 0.0f32 { continue }
-        let old = room_of(tree[at]).cost(1u32).to_f64()
-        surface += fit_row(mut tree, at, first).0.to_f64() - old
-        // Not zero, so that the next change finds it, and not the sum of what is below, so
-        // that new cuts don't copy it.
-        t.sums[at] = 1u64
-    }
-    t.surface[0] = surface
-    let gap = if t.short_uploads { box_upload_gap(t.touched.view_of()) } else { (BOX_APART, 0u64) }
-    .Some(runs_of_sorted(t.touched.view_of(), first, gap))
-}
-
-/// The places at which two lists of the same length differ.
-@overflow(wrap)
-priv fn find_changed(mut to: Vec<u32>, a: [BoxProxy], b: [BoxProxy], written: Option<[RowRange]> = .None) {
-    to.clear()
-    let n = std.num.min(a.len(), b.len())
-    if written is .Some(ranges) {
-        let end = 0u64
-        let valid = true
-        for r in ranges {
-            if r.from < end || r.from > r.to || r.to > n { valid = false; break }
-            end = r.to
-            for i in r.from..r.to {
-                if !same_row(a[i], b[i]) { to.push(i.to_u32()) }
-            }
-        }
-        if valid { return }
-        to.clear()
-    }
-    for i in 0u64..n {
-        if !same_row(a[i], b[i]) { to.push(i.to_u32()) }
-    }
 }
 
 /// Whether two rows are the same, bit for bit.
@@ -604,244 +618,6 @@ pub fn same_row(a: BoxProxy, b: BoxProxy) -> bool {
 @inline(always)
 priv fn row_words(v: [f32; 4]) -> simd<u32, 4> {
     std.simd.u32x4.from_array([std.f32.to_bits(v[0]), std.f32.to_bits(v[1]), std.f32.to_bits(v[2]), std.f32.to_bits(v[3])])
-}
-
-/// Spend at most 16 additional writes on the longest clean gaps. The
-/// second value gives the number of ties to split at the cutoff. Large
-/// baseline breaks are always kept, even when this budget runs out.
-priv fn box_upload_gap(a: [u32]) -> (u64, u64) {
-    if a.len() < 2u64 || a[a.len() - 1u64].to_u64() <= a[0u64].to_u64() + 128u64 { return (BOX_APART, 0u64) }
-    let best = [128u64; 16]
-    for i in 1u64..a.len() {
-        let d = a[i].to_u64() - a[i - 1u64].to_u64()
-        if d > best[15u64] && d <= BOX_APART {
-            let at = 15u64
-            while at > 0u64 && best[at - 1u64] < d {
-                best[at] = best[at - 1u64]
-                at -= 1u64
-            }
-            best[at] = d
-        }
-    }
-    let cutoff = best[15u64]
-    let ties = 0u64
-    if cutoff > 128u64 {
-        for d in best { if d == cutoff { ties += 1u64 } }
-    }
-    (cutoff, ties)
-}
-
-/// The ranges that hold the rows of one sorted list, `first` rows on.
-@overflow(wrap)
-priv fn runs_of_sorted(a: [u32], first: u64, gap: (u64, u64)) -> Vec<RowRange> {
-    let ties = gap.1
-    let runs: Vec<RowRange> = []
-    let run = RowRange { from: 0u64, to: 0u64 }
-    for row in a {
-        let at = first + row.to_u64()
-        let tied = run.to > 0u64 && ties > 0u64 && at + 1u64 == run.to + gap.0
-        if tied { ties -= 1u64 }
-        if run.to > 0u64 && at < run.to + gap.0 && !tied {
-            run.to = at + 1u64
-        } else {
-            if run.to > 0u64 { runs.push(run) }
-            run = RowRange { from: at, to: at + 1u64 }
-        }
-    }
-    if run.to > 0u64 { runs.push(run) }
-    runs
-}
-
-/// Find the row of each box and the row above each row.
-fn BoxTree.seat(mut t: BoxTree, tree: [BoxProxy]) {
-    t.above.clear()
-    t.above.reserve(tree.len())
-    let known = Vec.filled<bool>(tree.len(), false)
-    // A copied subtree doesn't name the box at each leaf. Group its boxes by
-    // mark, using their vacant row slots as links. Walking backwards puts the
-    // lowest input index first, even when several boxes have the same mark.
-    let first = Map.new<u64, u32>()
-    let i = t.rows.len()
-    while i > 0u64 {
-        i -= 1u64
-        let r = t.rows[i]
-        if r == NO_BOX {
-            let prev = first.get(t.marks[i]) ?? NO_BOX
-            first.insert(t.marks[i], i.to_u32())
-            t.rows[i] = prev
-        } else {
-            known[r.to_u64()] = true
-        }
-    }
-    let open: Vec<(u32, u64)> = []
-    let surface = 0.0
-    for at in 0u64..tree.len() {
-        while !open.is_empty() && open[open.len() - 1u64].1 <= at { open.truncate(open.len() - 1u64) }
-        t.above.push(if open.is_empty() { NO_BOX } else { open[open.len() - 1u64].0 })
-        let row = tree[at]
-        if row.max[3] == 0.0f32 {
-            open.push((at.to_u32(), row.min[3].to_u64() - t.first))
-            surface += room_of(row).cost(1u32).to_f64()
-        } else if !known[at] {
-            // Rows arrive in order. Pair equal marks as sorting both lists
-            // by (mark, row) and (mark, input) would, without either sort.
-            let key = t.sums[at]
-            let head = first.get(key) ?? NO_BOX
-            if head != NO_BOX {
-                let next = t.rows[head.to_u64()]
-                t.rows[head.to_u64()] = at.to_u32()
-                first.insert(key, next)
-            }
-        }
-    }
-    t.surface = [surface, surface]
-    t.seated = true
-}
-
-/// Fit the tree of every model that moved, or cut it if it is new, has another number of boxes
-/// or has its turn. Adds one item for each, and one for each box without such a tree.
-priv fn BoxTree.gather(mut t: BoxTree, boxes: [BoxProxy], planes: u64, models: [BoxModel]) {
-    std.mem.swap(mut t.old, mut t.models)
-    t.models.clear()
-    t.places.clear()
-    for k in 0u64..t.old.len() { t.places.insert(t.old[k].key, k) }
-    t.turn = (t.turn + 1u64) % MODEL_TURNS
-    // Most street props have only one box. Append consecutive boxes
-    // together, stopping only where an owner's tree replaces them.
-    let (start, plain) = (0u64, 0u64)
-    for model in models {
-        let end = start + model.boxes.to_u64()
-        if model.boxes < MODEL_LEAST {
-            start = end
-            continue
-        }
-        let own = OwnTree {}
-        let known = false
-        if t.places.remove(model.key) is .Some(k) {
-            if t.old[k].seats.len() == end - start {
-                known = true
-                own = std.mem.replace(mut t.old[k], OwnTree {})
-            }
-        }
-        own.key = model.key
-        own.start = start
-        let part = boxes[start..end]
-        let marks = t.marks.view_of()[start..end]
-        let covered = covered_of(part)
-        let whole = covered == 0u64 || covered == part.len()
-        if !known || t.models.len() % MODEL_TURNS == t.turn || (!own.loose && !whole) {
-            own.cut(part, planes, marks, mut t.model_items)
-        } else if !own.loose && own.sums[0] != sum_of(marks) {
-            own.fit(part, planes, marks)
-        }
-        if !own.loose {
-            for i in plain..start { t.items.push(box_item(boxes[i], i.to_u32(), 1u32)) }
-            t.items.push(box_item(own.rows[0], (boxes.len() + t.models.len()).to_u32(), model.boxes))
-            plain = end
-        }
-        t.models.push(move own)
-        start = end
-    }
-    for i in plain..boxes.len() { t.items.push(box_item(boxes[i], i.to_u32(), 1u32)) }
-    for own in t.models { t.marks.push(if own.sums.is_empty() { 0u64 } else { own.sums[0] }) }
-}
-
-priv fn covered_of(boxes: [BoxProxy]) -> u64 {
-    let n = 0u64
-    for v in boxes { if v.max[3] < 0.0f32 { n += 1u64 } }
-    n
-}
-
-@overflow(wrap)
-priv fn sum_of(marks: [u64]) -> u64 {
-    let sum = 0u64
-    for v in marks { sum += v }
-    sum
-}
-
-priv fn OwnTree.cut(mut own: OwnTree, boxes: [BoxProxy], planes: u64, marks: [u64], mut items: Vec<BoxItem>) {
-    items.clear()
-    for i in 0u64..boxes.len() { items.push(box_item(boxes[i], i.to_u32(), 1u32)) }
-    let all = around_items(items.view_of())
-    own.seats.clear()
-    for _ in 0u64..boxes.len() { own.seats.push(NO_BOX) }
-    own.rows.clear()
-    own.sums.clear()
-    // Where a ray that enters the whole meets little, its boxes are better off on their own.
-    // Covered boxes stand apart from the others.
-    let filled = 0.0f32
-    for v in items { filled += v.room.cost(1u32) }
-    let covered = covered_of(boxes)
-    own.loose = filled < all.boxes.cost(1u32) * 0.5f32 || (covered > 0u64 && covered < boxes.len())
-    if own.loose { return }
-    let w = BoxWalk { head: 0u64, boxes, planes, marks, own: [], last: [], first: 0u64, old: [] }
-    let sum = w.sum(items.view_of())
-    let _ = w.node(mut own.rows, mut own.sums, mut own.seats, mut items.slice_mut(0u64, items.len()), all, .None, 0u32, sum, .None)
-    own.boxes.clear()
-    for _ in 0u64..own.rows.len() { own.boxes.push(NO_BOX) }
-    for i in 0u64..own.seats.len() { own.boxes[own.seats[i].to_u64()] = i.to_u32() }
-}
-
-/// Put its boxes where they are now. All of them are covered, or none.
-@overflow(wrap)
-priv fn OwnTree.fit(mut own: OwnTree, boxes: [BoxProxy], planes: u64, marks: [u64]) {
-    let tree = own.rows.slice_mut(0u64, own.rows.len())
-    let at = tree.len()
-    while at > 0u64 {
-        at -= 1u64
-        if own.boxes[at] != NO_BOX {
-            let i = own.boxes[at].to_u64()
-            let row = box_leaf(boxes[i], planes)
-            row.min[3] = tree[at].min[3]
-            tree[at] = row
-            own.sums[at] = marks[i]
-            continue
-        }
-        let second = fit_row(mut tree, at, 0u64).1
-        own.sums[at] = own.sums[at + 1u64] + own.sums[second]
-        let covered = tree[at + 1u64].albedo[3] < 0.0f32 && tree[second].albedo[3] < 0.0f32
-        tree[at].albedo[3] = if covered { -1.0f32 } else { 0.0f32 }
-    }
-}
-
-/// Without `models` nothing is kept for a next call.
-priv fn BoxTree.build(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], planes: u64, models: Option<[BoxModel]>) {
-    t.items.clear()
-    t.marks.clear()
-    t.new_sums.clear()
-    t.rows.clear()
-    if boxes.is_empty() { return }
-    if models is .Some(owners) {
-        t.marks.reserve(boxes.len() + owners.len())
-        for v in boxes { t.marks.push(row_mark(box_leaf(v, planes))) }
-        t.rows.reserve(boxes.len())
-        for _ in 0u64..boxes.len() { t.rows.push(NO_BOX) }
-        t.gather(boxes, planes, owners)
-    } else {
-        t.items.reserve(boxes.len())
-        for i in 0u64..boxes.len() { t.items.push(box_item(boxes[i], i.to_u32(), 1u32)) }
-    }
-    let items = t.items.slice_mut(0u64, t.items.len())
-    // Covered boxes stand on the right of the root, so that traced rays skip them in one step.
-    let open = 0u64
-    for i in 0u64..items.len() {
-        let at = items[i].index.to_u64()
-        let shown = if at < boxes.len() { boxes[at].max[3] >= 0.0f32 } else { t.models[at - boxes.len()].rows[0].albedo[3] >= 0.0f32 }
-        if shown {
-            if i != open { items.swap(i, open) }
-            open += 1u64
-        }
-    }
-    let cut: Option<u64> = if open > 0u64 && open < items.len() { .Some(open) } else { .None }
-    let all = around_items(items)
-    out.reserve(2u64 * boxes.len())
-    let w = BoxWalk {
-        head: out.len(), boxes, planes, marks: t.marks.view_of(), own: t.models.view_of()
-        last: t.last.view_of(), first: t.first, old: t.sums.view_of()
-    }
-    let sum = w.sum(items)
-    let at: Option<u64> = if t.last.is_empty() { .None } else { .Some(0u64) }
-    let _ = w.node(mut out, mut t.new_sums, mut t.rows, mut items, all, cut, 0u32, sum, at)
 }
 
 /// The row of a box, but for the row that follows it.
@@ -884,26 +660,6 @@ pub fn row_mark(row: BoxProxy) -> u64 {
     mix_mark(k, two_words(row.albedo[2], row.albedo[3]))
 }
 
-/// Let an inner row bound the two below it, in a tree that starts at `first`. Answers with its
-/// surface and the second of the two.
-@inline
-@overflow(wrap)
-priv fn fit_row(mut tree: [BoxProxy], at: u64, first: u64) -> (f32, u64) {
-    let second = tree[at + 1u64].min[3].to_u64() - first
-    let b = room_of(tree[second])
-    let all = room_of(tree[at + 1u64]).with(b.lo, b.hi)
-    let red = ground_below(tree[at + 1u64], tree[second])
-    let lo = std.simd.f32x4.to_array(all.lo)
-    let hi = std.simd.f32x4.to_array(all.hi)
-    let row = tree[at]
-    tree[at] = BoxProxy {
-        min: [lo[0], lo[1], lo[2], row.min[3]]
-        max: [hi[0], hi[1], hi[2], row.max[3]]
-        albedo: [red, row.albedo[1], row.albedo[2], row.albedo[3]]
-    }
-    (all.cost(1u32), second)
-}
-
 @inline
 priv fn has_ground(v: BoxProxy) -> bool {
     if v.max[3] == 0.0f32 { v.albedo[0] > 0.0f32 } else { v.max[3] > 1.0f32 && v.max[3] - std.f32.trunc(v.max[3]) > 0.25f32 }
@@ -913,110 +669,6 @@ priv fn has_ground(v: BoxProxy) -> bool {
 @inline
 priv fn ground_below(a: BoxProxy, b: BoxProxy) -> f32 {
     if has_ground(a) || has_ground(b) { 1.0f32 } else { 0.0f32 }
-}
-
-/// What the nodes of a tree are made of.
-priv struct BoxWalk {
-    /// Where the tree starts in the list of rows.
-    head: u64
-    boxes: [BoxProxy]
-    planes: u64
-    /// Empty when no later frame asks for this tree.
-    marks: [u64]
-    own: [OwnTree]
-    last: [BoxProxy]
-    first: u64
-    old: [u64]
-}
-
-@overflow(wrap)
-priv fn BoxWalk.sum(w: BoxWalk, items: [BoxItem]) -> u64 {
-    if w.marks.is_empty() { return 0u64 }
-    let sum = 0u64
-    for v in items { sum += w.marks[v.index.to_u64()] }
-    sum
-}
-
-@inline
-@overflow(wrap)
-priv fn BoxWalk.after(w: BoxWalk, at: u64) -> u64 { w.last[at].min[3].to_u64() - w.first }
-
-/// Copy rows that lie `by` rows further on now.
-priv fn push_moved(mut out: Vec<BoxProxy>, rows: [BoxProxy], by: f32) {
-    let start = out.len()
-    push_rows(mut out, rows)
-    let moved = out.slice_mut(start, start + rows.len())
-    for v in mut moved { v.min[3] += by }
-}
-
-priv fn push_sums(mut to: Vec<u64>, sums: [u64]) {
-    let at = to.len()
-    to.reserve(sums.len())
-    to.items.copy_from_slice(at, sums, 0u64, sums.len())
-}
-
-/// Add the rows of `items`, whose marks add up to `sum`. Row `at` of the last frame may have
-/// had the same. Answers whether all of them are covered.
-@overflow(wrap)
-priv fn BoxWalk.node(w: BoxWalk, mut out: Vec<BoxProxy>, mut sums: Vec<u64>, mut seats: Vec<u32>, mut items: [BoxItem], around: BoxAround, cut: Option<u64>, depth: u32, sum: u64, at: Option<u64>) -> bool {
-    let start = out.len()
-    if items.len() == 1u64 {
-        let index = items[0].index.to_u64()
-        if index >= w.boxes.len() {
-            let own = w.own[index - w.boxes.len()]
-            push_moved(mut out, own.rows.view_of(), start.to_f32())
-            push_sums(mut sums, own.sums.view_of())
-            for k in 0u64..own.seats.len() { seats[own.start + k] = (start - w.head).to_u32() + own.seats[k] }
-            return own.rows[0].albedo[3] < 0.0f32
-        }
-        let row = box_leaf(w.boxes[index], w.planes)
-        row.min[3] = (start + 1u64).to_f32()
-        out.push(row)
-        if !w.marks.is_empty() {
-            sums.push(sum)
-            seats[index] = (start - w.head).to_u32()
-        }
-        return row.albedo[3] < 0.0f32
-    }
-    let left_at: Option<u64> = .None
-    let right_at: Option<u64> = .None
-    if at is .Some(was) {
-        if w.old[was] == sum {
-            let end = w.after(was)
-            push_sums(mut sums, w.old[was..end])
-            push_moved(mut out, w.last[was..end], start.to_f32() - (w.first + was).to_f32())
-            return w.last[was].albedo[3] < 0.0f32
-        }
-        if w.last[was].max[3] == 0.0f32 {
-            left_at = .Some(was + 1u64)
-            right_at = .Some(w.after(was + 1u64))
-        }
-    }
-    if !w.marks.is_empty() { sums.push(sum) }
-    let lo = std.simd.f32x4.to_array(around.boxes.lo)
-    let hi = std.simd.f32x4.to_array(around.boxes.hi)
-    out.push(BoxProxy { min: [lo[0], lo[1], lo[2], 0.0f32], max: [hi[0], hi[1], hi[2], 0.0f32], albedo: [0.0f32; 4] })
-    let best: Option<BoxCut> = if cut is .None && depth < BOX_DEPTH { split_boxes(mut items, around.mids) } else { .None }
-    let halves = match move best {
-        .Some(v) => v
-        .None => {
-            let k = match cut { .Some(k) => k, .None => halve_boxes(mut items, around.boxes) }
-            BoxCut { at: k, left: around_items(items[..k]), right: around_items(items[k..]) }
-        }
-    }
-    let k = halves.at
-    // Adding up the smaller half gives both.
-    let smaller_left = k < items.len() - k
-    let few = if smaller_left { w.sum(items[..k]) } else { w.sum(items[k..]) }
-    let many = sum - few
-    let a = w.node(mut out, mut sums, mut seats, mut items[..k], halves.left, .None, depth + 1u32, if smaller_left { few } else { many }, left_at)
-    let second = out.len()
-    let b = w.node(mut out, mut sums, mut seats, mut items[k..], halves.right, .None, depth + 1u32, if smaller_left { many } else { few }, right_at)
-    let red = ground_below(out[start + 1u64], out[second])
-    out[start].min[3] = out.len().to_f32()
-    out[start].albedo[0] = red
-    if a && b { out[start].albedo[3] = -1.0f32 }
-    a && b
 }
 
 @inline(always)
@@ -1035,6 +687,7 @@ priv fn halve_boxes(mut items: [BoxItem], around: BoxRoom) -> u64 {
     k
 }
 
+@derive(Copy)
 priv struct BoxCut {
     at: u64
     left: BoxAround
@@ -1058,7 +711,7 @@ priv fn split_boxes(mut items: [BoxItem], mids: BoxRoom) -> Option<BoxCut> {
     let bins = [[BoxBin { room: no_room(), count: 0u32 }; 12]; 3]
     // A bit per bin with boxes. Most nodes have few.
     let used = [0u32; 3]
-    let total = 0u32
+    let total = items.len().to_u32()
     for v in mut items {
         // An axis without extent has all in its first bin, and so no cut.
         let place = std.simd.f32x4.to_array((v.mid - mids.lo) * scales)
@@ -1068,9 +721,8 @@ priv fn split_boxes(mut items: [BoxItem], mids: BoxRoom) -> Option<BoxCut> {
             v.bins[a] = k.to_u8()
             used[a] |= 1u32 << k
             let bin = bins[a][k.to_u64()]
-            bins[a][k.to_u64()] = BoxBin { room: bin.room.with(v.room.lo, v.room.hi), count: bin.count + v.count }
+            bins[a][k.to_u64()] = BoxBin { room: bin.room.with(v.room.lo, v.room.hi), count: bin.count + 1u32 }
         }
-        total += v.count
     }
     let best = std.f32.from_bits(0x7f80_0000u32)
     let (axis, last) = (3u64, 0u8)

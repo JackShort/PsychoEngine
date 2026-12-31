@@ -970,75 +970,6 @@ test "dormant actors keep their placement and wake on the first visible picture"
     })
 }
 
-test "unchanged proxy runs span movers and end when the order changes" {
-    let make_box = |x: f32, tag: u32| art.BoxProxy.bounds(pe_math.vec3(x - 1.0f32, 0.0f32, -0.1f32), pe_math.vec3(x + 1.0f32, 1.0f32, 0.1f32), pe_math.Vec3.one(), tag, 0.0f32)
-    let plane_row = art.BoxProxy { min: [1.0f32, 0.0f32, 0.0f32, 1.0f32], max: [0.0f32, 1.0f32, 0.0f32, 0.5f32], albedo: [0.0f32, 0.0f32, 1.0f32, 0.1f32] }
-    let (fast, slow) = (LightBoxes.new(), LightBoxes.new())
-    let runs = BoxRuns.new()
-    for frame in 0u32..28u32 {
-        let limit: u64 = if frame >= 15u32 && frame < 22u32 { 3u64 } else { 99u64 }
-        let b_visible = frame < 7u32 || frame >= 12u32
-        let b_x = frame.to_f32() * 0.1f32
-        let d_stamp = if frame >= 4u32 { 401u64 } else { 400u64 }
-        let d_color = if frame >= 4u32 { pe_math.Vec3.splat(0.25f32) } else { pe_math.Vec3.one() }
-        // Fast path with BoxRuns
-        fast.begin()
-        runs.begin(limit)
-        let emit_static = |mut lb: LightBoxes, mut r: BoxRuns, stamp: u64, x: f32, tag: u32, with_plane: bool, color: pe_math.Vec3| {
-            if r.retains(stamp, [lb.boxes.len(), lb.planes.len()]) { return }
-            lb.flush_runs(mut r)
-            let start = [lb.boxes.len(), lb.planes.len()]
-            if with_plane { lb.planes.push(PlaneRow { index: lb.boxes.len(), row: plane_row }) }
-            let b0 = make_box(x, tag)
-            b0.albedo = [color.x, color.y, color.z, 1.0f32]
-            lb.boxes.push(b0)
-            if limit > 3u64 {
-                let b1 = make_box(x + 2.0f32, tag)
-                b1.albedo = [color.x, color.y, color.z, 1.0f32]
-                lb.boxes.push(b1)
-            }
-            r.put(stamp, start, [lb.boxes.len(), lb.planes.len()])
-        }
-        emit_static(mut fast, mut runs, 100u64, 0.0f32, 1u32, true, pe_math.Vec3.one())
-        fast.flush_runs(mut runs)
-        if b_visible {
-            fast.planes.push(PlaneRow { index: fast.boxes.len(), row: plane_row })
-            fast.boxes.push(make_box(b_x, 2u32))
-        }
-        emit_static(mut fast, mut runs, 300u64, 10.0f32, 3u32, true, pe_math.Vec3.one())
-        emit_static(mut fast, mut runs, d_stamp, 20.0f32, 4u32, false, d_color)
-        fast.flush_runs(mut runs)
-        runs.end()
-        fast.settle_runs(runs)
-        // Slow reference path without BoxRuns
-        slow.begin()
-        let emit_ref = |mut lb: LightBoxes, x: f32, tag: u32, with_plane: bool, color: pe_math.Vec3| {
-            if with_plane { lb.planes.push(PlaneRow { index: lb.boxes.len(), row: plane_row }) }
-            let b0 = make_box(x, tag)
-            b0.albedo = [color.x, color.y, color.z, 1.0f32]
-            lb.boxes.push(b0)
-            if limit > 3u64 {
-                let b1 = make_box(x + 2.0f32, tag)
-                b1.albedo = [color.x, color.y, color.z, 1.0f32]
-                lb.boxes.push(b1)
-            }
-        }
-        emit_ref(mut slow, 0.0f32, 1u32, true, pe_math.Vec3.one())
-        if b_visible {
-            slow.planes.push(PlaneRow { index: slow.boxes.len(), row: plane_row })
-            slow.boxes.push(make_box(b_x, 2u32))
-        }
-        emit_ref(mut slow, 10.0f32, 3u32, true, pe_math.Vec3.one())
-        emit_ref(mut slow, 20.0f32, 4u32, false, d_color)
-        slow.settle()
-        if frame == 5u32 { assert runs.retained() >= 2u64 }
-        assert fast.boxes.len() == slow.boxes.len() && fast.planes.len() == slow.planes.len()
-        for i in 0u64..fast.boxes.len() { assert art.same_row(fast.boxes[i], slow.boxes[i]) }
-        for i in 0u64..fast.planes.len() { assert fast.planes[i].index == slow.planes[i].index && art.same_row(fast.planes[i].row, slow.planes[i].row) }
-        assert fast.news == slow.news
-    }
-}
-
 test "frame shadow frusta refresh after reconfiguration or no sun" {
     let frame = ListFrame.new()
     let all = OrthoFrustum.from_clip(pe_math.Mat4.identity())
@@ -1616,8 +1547,9 @@ test "distant_sun_keeps_camera_and_near_ranges_and_hashes_the_actual_mesh" {
             }
             let layers = [OrthoFrustum.from_clip(eye_clip); 5]
             if on {
-                layers[2u64].caster_texels_per_m = 10.0f32
-                layers[3u64].caster_texels_per_m = 1.0f32
+                // Two texels count as one pixel.
+                layers[2u64].caster_texels_per_m = 20.0f32
+                layers[3u64].caster_texels_per_m = 2.0f32
             }
             plan.frame.sight.look([view])
             plan.frame.sun = .Some(layers)
@@ -1661,8 +1593,8 @@ test "what a simulation moves takes the detail of its shadows where no camera se
     }
     let part = ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])
     let maps = [OrthoFrustum.from_clip(pe_math.Mat4.identity()); 5]
-    maps[2u64].caster_texels_per_m = 10.0f32
-    maps[3u64].caster_texels_per_m = 1.0f32
+    maps[2u64].caster_texels_per_m = 20.0f32
+    maps[3u64].caster_texels_per_m = 2.0f32
     let frame = ListFrame.new()
     frame.sight.look([ListView { eye: pe_math.Vec3.zero(), clip: pe_math.Mat4.identity(), px: 500.0f32, compact: false }])
     for map in maps { frame.sun_rows.push(map) }
@@ -1670,7 +1602,7 @@ test "what a simulation moves takes the detail of its shadows where no camera se
         at: 0u64, visible: false, px: 200.0f32, diameter: 2.0f32, sun: 12u32, shadow: false, high: true
         step: 0u8, request: .None, finer: .None
     }
-    // Twenty texels in the finer map, two in the other. The close maps say nothing of theirs.
+    // Worth twenty pixels in the finer map, two in the other. The close maps say nothing of theirs.
     for (sun, visible, shadow, want) in [
         (12u32, false, false, true), (8u32, false, false, false), (9u32, false, false, true)
         (8u32, true, false, true), (8u32, false, true, true), (0u32, false, false, true)
@@ -1688,6 +1620,14 @@ test "what a simulation moves takes the detail of its shadows where no camera se
     assert !part.moved_detail(frame, model, p)
     part.high = true
     assert part.moved_detail(frame, model, p)
+}
+
+test "a caster may be off by what the filter of a shadow map hides" {
+    // Two texels stand for one pixel of the standard view.
+    assert caster_threshold(false, 1.0f32) == 2.0f32
+    assert caster_threshold(true, 1.0f32) == 2.0f32
+    // A coarser view keeps its own bias.
+    assert caster_threshold(true, 3.0f32) == 1.23f32 * 3.0f32
 }
 
 test "sun_ranges_never_upgrade_the_camera_or_erase_a_piece" {

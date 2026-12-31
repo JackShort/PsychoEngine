@@ -55,6 +55,8 @@ pub struct Bounce {
     pub count: u32
     /// Boxes, then traced triangles
     pub rows: pe_gpu_abi.Buffer
+    /// Boxes of a picture on their way there
+    pub patches: RowPatches
     /// Scheduled probes, then a word for each box's inside test when tracing
     list: pe_gpu_abi.Buffer
     list_mirror: SentMirror = SentMirror.new(256u64)
@@ -62,7 +64,7 @@ pub struct Bounce {
     pub volumes: pe_gpu_abi.ImageView
     volume_image: pe_gpu_abi.Image
     volumes_out: pe_gpu_abi.ImageView
-    /// The tree prefix only. Plane records beyond it are never husk candidates.
+    /// The rows of both trees. Planes are never husk candidates.
     trace_nodes: u64 = BOX_ROWS
     /// GI-1.0 world-space spatial-hash radiance cache buffer & per-frame EMA/LRU resolve pass
     pub radiance_cache: pe_gpu_abi.Buffer
@@ -91,8 +93,9 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
     let size = (count + FAR_SIDES).to_u64() * PROBE_BYTES
     let probes = k.buffer(.Rest, "irradiance", size, kept | gpu.BUF_COPY_SRC)?
     let next = k.buffer(.Rest, "updated irradiance", size, kept | gpu.BUF_COPY_SRC)?
-    let rows = k.buffer(.Rest, "occluder hierarchy and traced geometry", BOX_ROWS * 48u64 + traced.len(), kept)?
+    let rows = k.buffer(.Rest, "occluder hierarchy and traced geometry", BOX_ROWS * 48u64 + traced.len(), kept | gpu.BUF_COPY_SRC)?
     if traced.len() > 0u64 { k.dev.queue_write_buffer(rows, (BOX_ROWS * 48u64).to_u32(), traced)? }
+    let patches = RowPatches.new(mut k, rows)?
     let rc_cfg = if count <= 2048u32 { RadianceCacheConfig.compact() } else { RadianceCacheConfig.standard() }
     let radiance_cache = rc_alloc_buffer(mut k, "probe radiance cache", rc_cfg)?
     let rc_cells = rc_cfg.cell_count()
@@ -108,7 +111,7 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
     let rc_resolve = k.dev.create_compute_pipeline(0u32, code, "resolve_radiance_cache", false)?
     let extra = if traced.len() > 0u64 { BOX_ROWS } else { 0u64 }
     Bounce {
-        probes, next, count, rows, volumes, carry, moved, glide, pace, volume_image: image
+        probes, next, count, rows, patches: move patches, volumes, carry, moved, glide, pace, volume_image: image
         radiance_cache, rc_cells, rc_resolve
         classifier: if extra > 0u64 { .Some(k.dev.create_compute_pipeline(0u32, code, "classify_probe_boxes", false)?) } else { .None }
         list: k.buffer(.Rest, "probes to update", (count.to_u64() + extra) * 4u64, kept)?

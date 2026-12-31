@@ -1,8 +1,6 @@
 /// What a running game finds of a draft on the disk, also after the service has started again.
 namespace engine
 
-const DRAFT_FILES_DIR: str = "/tmp/pe-engine-test-draft-files"
-
 /// A service on a project of its own whose first revision is built, with one draft of a change. The
 /// second value is the ID of the draft.
 priv fn service_with_a_draft(root: str) -> Result<(EngineService, SqliteProjectStore, str), EngineFault>
@@ -26,8 +24,8 @@ needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
 }
 
 test "a draft is on the disk for a running game, and found after a restart" {
-    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
-        let root = "${DRAFT_FILES_DIR}/kept"
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+        let root = test_folder.fresh("drafts-kept")
         let .Ok((svc, db, id)) = service_with_a_draft(root) else { assert false; return }
         assert db.save_drafts(mut svc.live.drafts, 100u64) is .Ok(_)
         assert svc.live.drafts.unsaved.is_empty() && svc.live.drafts.dropped.is_empty()
@@ -60,13 +58,12 @@ test "a draft is on the disk for a running game, and found after a restart" {
         let after = DraftStore.new()
         assert db.load_drafts(mut after) is .Ok(_) && after.drafts.is_empty() && after.dropped.is_empty()
         db.close()
-        let _ = try std.sys.Fs.remove_tree(root)
     }
 }
 
 test "a draft that is no longer kept takes its files with it, and one that cannot be written fails" {
-    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
-        let root = "${DRAFT_FILES_DIR}/gone"
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+        let root = test_folder.fresh("drafts-gone")
         let .Ok((svc, db, id)) = service_with_a_draft(root) else { assert false; return }
         // A file where the folder of the drafts would be.
         assert (try std.sys.Fs.write("${root}/.engine/drafts", std.bytes.of_str("in the way"))).is_ok()
@@ -83,6 +80,5 @@ test "a draft that is no longer kept takes its files with it, and one that canno
         assert other.save_drafts(mut again.live.drafts, 101u64) is .Ok(_)
         assert !(std.sys.Fs.exists(draft_place(root, same)) catch { _ => true })
         other.close()
-        let _ = try std.sys.Fs.remove_tree(root)
     }
 }

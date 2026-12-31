@@ -1,0 +1,36 @@
+namespace pe_player_web
+
+test "an export records the programs that a page asks for" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let .Ok(scoped) = scoped_project_for_active_level(g) else { assert false; return }
+    let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let .Ok(cooked) = try art_cook.cook_scene(scoped, empty_sources) else { assert false; return }
+    let .Some(scenery) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let .Some(foundation) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let scene = RecordedScene { world: FIRST_GAME_WORLD_JSON.clone() }
+    scene.scenery.push_bytes(scenery.view_of())
+    scene.foundation.push_bytes(foundation.view_of())
+
+    let options = r#"{"tier":"compact","output":"auto","displayRange":"standard","shaderF16":true,"drawsOnce":true}"#
+    let .Ok(list) = record_programs(scene, options, false) else { assert false; return }
+    // Every scene needs dozens of programs, and all of them are made from a few long texts.
+    assert list.count > 60u32 && list.texts.len() > 200_000u64
+    // The same scene on the same kind of device gives the same list, or a page would compile twice.
+    let .Ok(again) = record_programs(scene, options, false) else { assert false; return }
+    assert std.slice.eq<u8>(list.pack().view_of(), again.pack().view_of())
+    // Cards that take the first instance from a buffer pack their draws. They need no other program.
+    let packs = options.replace("\"drawsOnce\":true", "\"drawsOnce\":true,\"indirectFirstInstance\":true")
+    let .Ok(packed) = record_programs(scene, packs, false) else { assert false; return }
+    assert std.slice.eq<u8>(list.pack().view_of(), packed.pack().view_of()) && programs_key(packs, false) == programs_key(options, false)
+
+    // The size of a window decides nothing. What a device can do does.
+    let .Ok(key) = programs_key(options, false) else { assert false; return }
+    assert programs_key(r#"{"tier":"compact","output":"auto","displayRange":"standard","shaderF16":true,"drawsOnce":true,"scale":0.7}"#, false) == .Ok(key.clone())
+    assert programs_key(options.replace("\"shaderF16\":true", "\"shaderF16\":false"), false) != .Ok(key.clone())
+    let better = options.replace("compact", "standard")
+    assert programs_key(better, false) != .Ok(key.clone())
+    // Nor do rays that the profile never traces. Where it does, they have programs of their own.
+    let without = |o: str| -> str { o.replace("\"drawsOnce\"", "\"traces\":false,\"drawsOnce\"") }
+    assert programs_key(without(options), false) == .Ok(key.clone()) && programs_key(without(better), false) != programs_key(better, false)
+    assert programs_key(options.replace("standard", "high"), false) != .Ok(key)
+}

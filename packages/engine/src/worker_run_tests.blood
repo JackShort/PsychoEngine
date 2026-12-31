@@ -1,0 +1,241 @@
+/// Workers that are run once. Shell scripts stand in for them. Their limits are short, and what a test
+/// expects depends on whether the script reports and not on how fast it is.
+namespace engine
+
+priv const SECOND: u64 = 1_000_000_000u64
+
+priv fn patient(silence_s: u64, stall_s: u64) -> PreviewWorkerPatience {
+    PreviewWorkerPatience { silence_ns: silence_s * SECOND, stall_ns: stall_s * SECOND, ..PreviewWorkerPatience.default() }
+}
+
+priv fn hears(mut w: WorkerWatch, text: str, at_s: u64) -> Option<str> {
+    if w.hear(std.bytes.of_str(text).view_of(), at_s * SECOND) is .Some(fault) { return .Some(fault.code) }
+    w.next_line(at_s * SECOND)
+}
+
+priv fn verdict(w: WorkerWatch, at_s: u64) -> str {
+    match w.overdue(at_s * SECOND) { .Some(f) => "${f.code}: ${f.message}", .None => "wait" }
+}
+
+test "a worker may take any time while it gets on, and is overdue when it is silent" {
+    let w = WorkerWatch.start(patient(120u64, 600u64), 0u64)
+    std.test.assert_eq("at the start", verdict(w, 119u64), "wait")
+    // Ten hours, a step a minute
+    for minute in 1u64..=600u64 {
+        assert hears(mut w, "{\"steps\":${minute},\"progress\":{\"phase\":\"frames\",\"completed\":${minute},\"total\":600}}\n", minute * 60u64) is .None
+        std.test.assert_eq("minute ${minute}", verdict(w, minute * 60u64 + 59u64), "wait")
+    }
+    std.test.assert_eq("silent", verdict(w, 36_120u64),
+        "preview_worker_timeout: Preview worker stopped responding (frames, 600 of 600). Retry the same request.")
+    std.test.assert_eq("the answer", hears(mut w, "{\"ok\":true}\n", 36_119u64) ?? "none", "{\"ok\":true}")
+}
+
+test "a worker that only repeats itself is overdue after the longer limit" {
+    let w = WorkerWatch.start(patient(120u64, 600u64), 0u64)
+    for at in 1u64..600u64 {
+        assert hears(mut w, "{\"steps\":7,\"progress\":{\"phase\":\"trace\"}}\n", at) is .None
+        std.test.assert_eq("second ${at}", verdict(w, at), "wait")
+    }
+    assert hears(mut w, "{\"steps\":7,\"progress\":{\"phase\":\"trace\"}}\n", 601u64) is .None
+    std.test.assert_eq("stalled", verdict(w, 601u64),
+        "preview_worker_stalled: Preview made no progress for 600 seconds (trace). Try fewer frames or a smaller resolution.")
+    // Another piece of work begins anew
+    w.begin(patient(5u64, 5u64), 700u64 * SECOND)
+    std.test.assert_eq("begun", verdict(w, 704u64), "wait")
+    assert verdict(w, 705u64).starts_with("preview_worker_timeout: Preview worker stopped responding (load)")
+}
+
+test "reports are told from answers in any pieces, and one line has a limit" {
+    let w = WorkerWatch.start(PreviewWorkerPatience { max_line_bytes: 100u64, ..patient(9u64, 9u64) }, 0u64)
+    assert hears(mut w, "{\"steps\":1,\"progr", 1u64) is .None
+    assert hears(mut w, "ess\":{\"phase\":\"load\"}}\n\n{\"steps\":\"many\"}\nnoise\n{\"st", 1u64) == .Some("{\"steps\":\"many\"}")
+    assert w.next_line(SECOND) == .Some("noise")
+    assert w.next_line(SECOND) is .None
+    std.test.assert_eq("the rest", w.rest(), "{\"st")
+    std.test.assert_eq("reported", w.reported().len(), 1u64)
+    assert hears(mut w, std.text.repeat("x", 97u64), 1u64) == .Some("oversized_response")
+}
+
+priv fn stand_in(root: str, lines: str) -> std.sys.Command needs { std.sys.Fs, std.test.Asserts } {
+    let _ = try std.sys.Fs.remove_tree(root)
+    assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+    assert (try std.sys.Fs.write("${root}/worker", std.bytes.of_str(lines))).is_ok()
+    let cmd = std.sys.command("/bin/sh")
+    for word in ["${root}/worker", root.clone()] { std.sys.arg(mut cmd, word.clone()) }
+    cmd
+}
+
+/// Starts something of its own, notes both numbers and reports once.
+priv const WITH_CHILD: str = "sleep 600 & echo \"$$$$ $$!\" > \"$$1/pids\"\nprintf '%s\\n' '{\"steps\":1,\"progress\":{\"phase\":\"cook\"}}'\n"
+
+/// Whether the worker and what it started are gone. The system needs a moment to reap the second one.
+priv fn all_gone(root: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text = std.sys.Fs.read_text("${root}/pids") catch { _ => return false }
+    let pids = std.text.split(text.trim(), " ")
+    if pids.len() != 2u64 { return false }
+    for i in 0u64..2u64 {
+        let pid = std.num.parse_u64(pids[i]) catch { _ => return false }
+        let until = std.perf.now_ns() + 30u64 * SECOND
+        while (try std.sys.Process.kill(pid, 0i32)).is_ok() {
+            if std.perf.now_ns() >= until { return false }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+    }
+    true
+}
+
+priv fn ended_as(got: Result<std.sys.Output, WorkerLost>) -> str {
+    match got {
+        .Ok(out) => "ended itself: ${out.stdout}${out.stderr}"
+        .Err(.NotStarted) => "not started"
+        .Err(.Ended { fault }) => "${fault.code}: ${fault.message}"
+    }
+}
+
+test "a worker that reports for longer than the limit gives its answer" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = test_folder.fresh("worker-run-long")
+        let cmd = stand_in(root, std.text.join([
+            "n=0; begun=$$(date +%s)",
+            "while [ $$(($$(date +%s) - begun)) -lt 7 ]; do",
+            "  n=$$((n+1)); printf '{\"steps\":%d,\"progress\":{\"phase\":\"cook\"}}\\n' $$n; sleep 0.1",
+            "done",
+            "echo 'the answer'; printf 'and its end'",
+        ], "\n"))
+        let begun = std.perf.now_ns()
+        let got = run_worker(cmd, patient(5u64, 5u64))
+        std.test.assert_eq("answer", ended_as(got), "ended itself: the answer\nand its end")
+        assert std.perf.now_ns() - begun > 5u64 * SECOND
+    }
+}
+
+test "a worker that goes silent is ended with everything it started" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = test_folder.fresh("worker-run-silent")
+        // It asks not to be ended, too
+        let cmd = stand_in(root, "trap '' TERM INT HUP\necho 'the card does not answer' >&2\n${WITH_CHILD}wait")
+        let told = ended_as(run_worker(cmd, patient(6u64, 60u64)))
+        assert told.starts_with("preview_worker_timeout: Preview worker stopped responding (cook). Retry the same request.")
+        assert told.contains("the card does not answer")
+        assert all_gone(root)
+    }
+}
+
+test "a worker that gets no further is ended although it reports" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = test_folder.fresh("worker-run-stalled")
+        let cmd = stand_in(root, "${WITH_CHILD}while :; do printf '%s\\n' '{\"steps\":1,\"progress\":{\"phase\":\"cook\"}}'; sleep 0.1; done")
+        assert ended_as(run_worker(cmd, patient(60u64, 6u64))).starts_with("preview_worker_stalled: Preview made no progress for 6 seconds (cook).")
+        assert all_gone(root)
+    }
+}
+
+test "a worker that ends leaves nothing behind, whether it did its work or not" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = test_folder.fresh("worker-run-left")
+        // What it started keeps its output open. That holds nobody up.
+        let begun = std.perf.now_ns()
+        std.test.assert_eq("good", ended_as(run_worker(stand_in(root, "${WITH_CHILD}echo done"), patient(300u64, 300u64))), "ended itself: done\n")
+        assert all_gone(root)
+        let failed = run_worker(stand_in(root, "${WITH_CHILD}echo 'the shader does not compile' >&2; exit 3"), patient(300u64, 300u64))
+        std.test.assert_eq("bad", ended_as(failed), "ended itself: the shader does not compile\n")
+        assert failed is .Ok(std.sys.Output { status: std.sys.Exit.Code { code: 3u8 }, .. })
+        assert all_gone(root)
+        assert std.perf.now_ns() - begun < 300u64 * SECOND
+        std.test.assert_eq("missing", ended_as(run_worker(std.sys.command("${root}/no-such-player"), patient(300u64, 300u64))), "not started")
+    }
+}
+
+test "a worker is given its input while it writes, and its end" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = test_folder.fresh("worker-run-input")
+        // More than the pipes hold, in both directions
+        let cmd = stand_in(root, "printf '%300000s\\n' ' ' >&2\nprintf '%300000s\\n' ' '\ncat | wc -c | tr -d ' '")
+        match run_worker(cmd, patient(300u64, 300u64), std.text.repeat("x", 400_000u64)) {
+            .Ok(out) => {
+                std.test.assert_eq("read", out.stdout.trim(), "400000")
+                std.test.assert_eq("errors", out.stderr.len(), 300_001u64)
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "a cold preview is waited for while it reports, and ended when it is silent" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, PreviewWorkers.Once } {
+        let root = test_folder.fresh("worker-run-cold")
+        let asked = |lines: str| -> str {
+            let _ = stand_in(root, "")
+            let player = "${root}/player"
+            assert (try std.sys.Fs.write(player, std.bytes.of_str("#!/bin/sh\ncd '${root}'\nset -- '${root}'\n${lines}\n"))).is_ok()
+            let chmod = std.sys.command("/bin/chmod")
+            for word in ["+x", player.clone()] { std.sys.arg(mut chmod, word.clone()) }
+            assert (try std.sys.Process.run_status(chmod)).is_ok()
+            match run_authoring_preview_worker(player, "${root}/work", 32u32, 32u32, .None, "{\"op\":\"diagnose\"}", patient(5u64, 5u64), false, "") {
+                .Ok((.Some(v), _)) => "picture ${j_opt_str(v, "digest") ?? ""}"
+                .Ok((.None, _)) => "no worker"
+                .Err(f) => "${f.code}: ${f.message}"
+            }
+        }
+        let long = "n=0; begun=$$(date +%s)\nwhile [ $$(($$(date +%s) - begun)) -lt 7 ]; do n=$$((n+1)); printf '{\"steps\":%d,\"progress\":{\"phase\":\"cook\"}}\\n' $$n; sleep 0.1; done"
+        std.test.assert_eq("long", asked("${long}\nprintf '%s\\n' '{\"ok\":true,\"digest\":\"d\"}' > work/preview_response.json"), "picture d")
+        assert asked("${WITH_CHILD}wait").starts_with("preview_worker_timeout: ")
+        assert all_gone(root)
+        let failed = asked("echo 'the shader does not compile' >&2; exit 3")
+        assert failed.starts_with("preview_failed: ") && failed.contains("the shader does not compile")
+    }
+}
+
+priv const BROWSER_STAND_IN: str = r##"import net from 'node:net'; import path from 'node:path'; import fs from 'node:fs'; import {spawn} from 'node:child_process'
+const own = spawn('/bin/sleep', ['600'])
+fs.writeFileSync(path.join(path.dirname(process.argv[1]), 'pids'), process.pid + ' ' + own.pid)
+net.createServer(client => {
+  let text = ''
+  client.setEncoding('utf8').on('error', () => {}).on('data', part => {
+    text += part
+    if (!text.includes('\n')) return
+    const ask = JSON.parse(text)
+    if (ask.close) { own.kill(); process.exit(0) }
+    if (ask.mood === 'silent') return
+    let steps = 0
+    const begun = Date.now(), beat = setInterval(() => {
+      client.write(JSON.stringify({steps: ++steps, progress: {phase: 'replay'}}) + '\n')
+      if (Date.now() - begun > 7000) { clearInterval(beat); client.end(JSON.stringify({ok: true, digest: 'd'}) + '\n') }
+    }, 100)
+  })
+}).listen(path.join(process.argv[2], 'gpu'))
+"##
+
+test "a browser preview is waited for while it reports, and ended when it is silent" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let paths = std.sys.Env.var("PATH") ?? ""
+        let node = ""
+        for dir in paths.split(":") {
+            if node.is_empty() && is_regular_file("${dir}/node") { node = "${dir}/node" }
+        }
+        if node.is_empty() { return }
+        let root = test_folder.fresh("worker-run-browser")
+        let _ = stand_in(root, "")
+        assert (try std.sys.Fs.write("${root}/preview.mjs", std.bytes.of_str(BROWSER_STAND_IN))).is_ok()
+        let rt = BrowserPreviewRuntime {
+            node_bin: node, playwright_entry: "", chromium_bin: "", preview_mjs: "${root}/preview.mjs", child_env: ["PATH=${paths}"]
+        }
+        let asked = |mood: str, patience: PreviewWorkerPatience| -> str {
+            match run_browser_preview_worker(rt, "${root}/work", "cap-${mood}", "{\"mood\":\"${mood}\"}", patience) {
+                .Ok(v) => "picture ${j_opt_str(v, "digest") ?? ""}"
+                .Err(f) => "${f.code}: ${f.message}"
+            }
+        }
+        std.test.assert_eq("long", asked("long", patient(5u64, 5u64)), "picture d")
+        assert all_gone(root)
+        assert asked("silent", patient(6u64, 60u64)).starts_with("preview_worker_timeout: ")
+        assert all_gone(root)
+    }
+}

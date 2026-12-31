@@ -196,10 +196,7 @@ priv fn write_test_wrapper(path: str, py: str, py_script: str) -> Result<(), std
 test "preview_cli_warm_worker_protocol_reuse_errors_crash_restart_and_stall" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
         let .Some(py) = find_python3() else { assert false; return }
-        let base = "/tmp/pe-pw-proto-${std.sys.Process.pid()}"
-        let _ = try std.sys.Fs.remove_tree(base)
-        defer { let _ = try std.sys.Fs.remove_tree(base) }
-        assert (try std.sys.Fs.make_dir_all(base)).is_ok()
+        let base = test_folder.fresh("pw-proto")
 
         // Write a real warm persistent `--preview-worker <DIR>` harness reading preview_request.json & stdin lines
         let script = "${base}/mock_worker.py"
@@ -328,7 +325,7 @@ test "preview_cli_warm_worker_protocol_reuse_errors_crash_restart_and_stall" {
 // ---------------------------------------------------------------------------
 
 test "preview_cli_execute_render_capture_renders_real_scene_sensitive_png" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, card_turn.Shared } {
         let .Some(player_bin) = discover_native_player_bin(".") else {
             // If no local desktop player is built on this machine, verify honest refusal instead of faking!
             let svc_np = EngineService.local("/tmp/pe-cap-no-player", Project.blank("cap-np", "Cap NP"))
@@ -340,9 +337,7 @@ test "preview_cli_execute_render_capture_renders_real_scene_sensitive_png" {
             return
         }
 
-        let work_root = "/tmp/pe-real-render-capture-${std.sys.Process.pid()}"
-        let _ = try std.sys.Fs.remove_tree(work_root)
-        defer { let _ = try std.sys.Fs.remove_tree(work_root) }
+        let work_root = test_folder.fresh("real-render-capture")
 
         // Build a real project with an opening camera + bright pillar, then mutate the scene!
         let svc = EngineService.local(work_root, Project.blank("cap-scene", "Capture Scene"))
@@ -387,8 +382,7 @@ test "preview_cli_execute_render_capture_renders_real_scene_sensitive_png" {
         let sha1 = match j_req_str(cap1_v, "pngSha256") { .Ok(s) => s, .Err(_) => { assert false; return } }
         let b3_1 = match j_req_str(cap1_v, "pngBlake3") { .Ok(s) => s, .Err(_) => { assert false; return } }
         assert is_hex_64(sha1) && is_hex_64(b3_1)
-        let req_path1 = match j_req_str(cap1_v, "requestPath") { .Ok(s) => s, .Err(_) => { assert false; return } }
-        assert (std.sys.Fs.exists(req_path1) catch { _ => false })
+        assert work_left_in("${work_root}/.engine/work", "stage-").is_empty()
         let ev1_id = match cap1_v.get_view("image") {
             .Some(iv) => match j_req_str(iv, "id") { .Ok(s) => s, .Err(_) => { assert false; return } }
             .None => { assert false; return }
@@ -609,11 +603,8 @@ test "preview_cli_typed_flags_booleans_json_session_before_op_and_duplicates" {
 }
 
 test "preview_cli_io_reads_args_file_script_file_and_formats_oversized_error" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess } {
-        let dir = "/tmp/pe-cli-io-test-${std.sys.Process.pid()}"
-        let _ = try std.sys.Fs.remove_tree(dir)
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
-        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess } {
+        let dir = test_folder.fresh("cli-io")
 
         let args_file = "${dir}/args.json"
         let script_file = "${dir}/demo.venom"
@@ -658,10 +649,7 @@ test "preview_cli_io_reads_args_file_script_file_and_formats_oversized_error" {
 test "preview_cli_capture_manifest_export_sweep_and_debug_draw_contracts" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
         let .Some(py) = find_python3() else { assert false; return }
-        let work_root = "/tmp/pe-e2e-contracts-${std.sys.Process.pid()}"
-        let _ = try std.sys.Fs.remove_tree(work_root)
-        defer { let _ = try std.sys.Fs.remove_tree(work_root) }
-        assert (try std.sys.Fs.make_dir_all(work_root)).is_ok()
+        let work_root = test_folder.fresh("e2e-contracts")
 
         // Create an executable mock authoring preview-worker script matching the exact `--preview-worker` protocol
         let is_win = DesktopTarget.host().os is .Windows
@@ -842,6 +830,9 @@ test "preview_cli_capture_manifest_export_sweep_and_debug_draw_contracts" {
         let sw_manifest = match j_req_str(sw_v, "manifest") { .Ok(s) => s, .Err(_) => { assert false; return } }
         assert (std.sys.Fs.exists(sw_manifest) catch { _ => false })
 
+        // Captures, sweeps and exports have removed what they worked in. Only the stage is kept.
+        assert work_left_in("${proj_root}/.engine/work", "stage-").is_empty()
+
         // 7. render.close succeeds
         let cl_s = match execute_render_close(mut svc, "{\"session\":\"${sid}\"}") {
             .Ok(s) => s
@@ -853,9 +844,7 @@ test "preview_cli_capture_manifest_export_sweep_and_debug_draw_contracts" {
 
 test "native preview honors explicit binaries named like a shipping player before sibling discovery" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
-        let base = "/tmp/pe-player-location-${std.sys.Process.pid()}"
-        let _ = try std.sys.Fs.remove_tree(base)
-        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let base = test_folder.fresh("player-location")
         let name = DesktopTarget.host().player_filename()
         let folder = "${base}/target/native"
         let direct = "${folder}/${name}"
@@ -879,8 +868,7 @@ test "native preview honors explicit binaries named like a shipping player befor
 
 test "preview_discover_authoring_player_upgrades_shipping_player_for_sweep_and_capture" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
-        let base = "/tmp/pe-auth-upgrade-${std.sys.Process.pid()}"
-        let _ = try std.sys.Fs.remove_tree(base)
+        let base = test_folder.fresh("auth-upgrade")
         let rel_dir = "${base}/target/release"
         let auth_dir = "${base}/target/native/authoring"
         let proj_root = "${base}/proj"
@@ -928,6 +916,7 @@ test "preview_discover_authoring_player_upgrades_shipping_player_for_sweep_and_c
 
         // 2. render.sweep given the shipping binary upgrades automatically and succeeds with previews[0]!
         let svc = EngineService.local(proj_root, Project.blank("cutscene-test", "Cutscene"))
+        svc.folder = .Some(ProjectFolder { root: proj_root.clone(), handle: 0u64, notices: Vec.new<StoreNotice>(), unfinished: .None })
         let (sess, _) = match svc.store.open_session("local", .None, "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
             .Ok(x) => move x
             .Err(_) => { assert false; return }
@@ -947,6 +936,95 @@ test "preview_discover_authoring_player_upgrades_shipping_player_for_sweep_and_c
             _ => ""
         }
         assert sw_prev.len() > 0u64 && (std.sys.Fs.exists(sw_prev) catch { _ => false })
-        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}
+
+/// The names in a folder that do not begin with `kept`.
+priv fn work_left_in(folder: str, kept: str) -> Vec<str> needs { std.sys.Fs } {
+    let left = Vec.new<str>()
+    let entries = std.sys.Fs.list(folder) catch { _ => return move left }
+    for i in 0u64..entries.len() {
+        if !entries[i].name.starts_with(kept) { left.push(entries[i].name.clone()) }
+    }
+    move left
+}
+
+test "render.sweep and its neighbours remove their work folder, also when they fail" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, PreviewWorkers.Once } {
+        let .Some(py) = find_python3() else { assert false; return }
+        let base = test_folder.fresh("work-folders")
+        let .Ok(png) = encode_rgba_png(RgbaImage.solid(64u32, 64u32, 40u8, 90u8, 160u8, 255u8)) else { assert false; return }
+        assert (try std.sys.Fs.write("${base}/picture.png", png)).is_ok()
+        // A player that does what the file `how` says.
+        let script = "${base}/player.py"
+        let source = r###"
+import json, os, shutil, sys
+here = os.path.dirname(os.path.abspath(__file__))
+how = open(os.path.join(here, 'how')).read()
+work = sys.argv[sys.argv.index('--preview-worker') + 1]
+request = json.load(open(os.path.join(work, 'preview_request.json')))
+open(os.path.join(here, 'worked_in'), 'w').write(work)
+if how == 'stops':
+    sys.exit(3)
+out = request.get('outputPng', os.path.join(work, 'presented.png'))
+if how == 'no picture':
+    pass
+elif how == 'bad picture':
+    open(out, 'w').write('not a picture')
+else:
+    shutil.copy(os.path.join(here, 'picture.png'), out)
+tiles = [{'label': 'first', 'tick': 0, 'file': os.path.basename(out)}]
+answer = {'ok': True, 'image': out, 'columns': 1, 'tiles': tiles}
+if how == 'refuses':
+    answer = {'ok': False, 'error': 'nothing to draw'}
+open(os.path.join(work, 'preview_response.json'), 'w').write(json.dumps(answer))
+"###
+        assert (try std.sys.Fs.write(script, std.bytes.of_str(source))).is_ok()
+        let player = if DesktopTarget.host().os is .Windows { "${base}/player.cmd" } else { "${base}/player.sh" }
+        assert write_test_wrapper(player, py, script).is_ok()
+
+        // Without a folder: the work goes to the temporary files, and pictures stay in memory.
+        let mine = "pe-${std.sys.Process.pid()}-"
+        for in_project in [false, true] {
+            let root = "${base}/project"
+            let svc = EngineService.local(if in_project { root.clone() } else { "" }, Project.blank("left", "Left"))
+            if in_project {
+                svc.folder = .Some(ProjectFolder { root: root.clone(), handle: 0u64, notices: Vec.new<StoreNotice>(), unfinished: .None })
+            }
+            let .Ok((sess, _)) = svc.store.open_session("local", .None, "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) else { assert false; return }
+            for how in ["draws", "stops", "refuses", "no picture", "bad picture"] {
+                assert (try std.sys.Fs.write("${base}/how", std.bytes.of_str(how))).is_ok()
+                let series = "\"series\":[{\"samples\":[{\"tick\":0,\"label\":\"first\"}]}]"
+                let ask = "{\"session\":\"${sess.id}\",\"resolution\":[64,64],\"backend\":\"native\""
+                let sweep = execute_render_sweep_with_player(mut svc, .Some(player.clone()), .None, "${ask},${series}}")
+                let swept_in = std.sys.Fs.read_text("${base}/worked_in") catch { _ => { assert false; return } }
+                let shot = execute_render_capture_with_player(mut svc, .Some(player.clone()), .None, "${ask}}")
+                let shot_in = std.sys.Fs.read_text("${base}/worked_in") catch { _ => { assert false; return } }
+                let seen = execute_view_diagnose_with_hosts(mut svc, .Some(player.clone()), .None, .None, "${ask}}")
+                assert swept_in != shot_in
+                assert !(std.sys.Fs.exists(swept_in) catch { _ => true }) && !(std.sys.Fs.exists(shot_in) catch { _ => true })
+                assert sweep.is_ok() == (how == "draws") && shot.is_ok() == (how == "draws")
+                // This player writes no report, so looking closely fails each time.
+                assert seen is .Err(_)
+
+                if sweep is .Ok(answer) {
+                    let .Ok(v) = parse_json_obj(answer) else { assert false; return }
+                    let .Some(.List { items: files }) = v.get_view("previews") else { assert false; return }
+                    assert files.len() == (if in_project { 1u64 } else { 0u64 })
+                    let .Some(image) = v.get_view("image") else { assert false; return }
+                    assert svc.evidence.read_artifact_json(j_opt_str(image, "id") ?? "", .Some(0u64), .Some(16u64)) is .Ok(_)
+                    // What the answer names can still be exported.
+                    let list = j_opt_str(v, "manifest") ?? ""
+                    let out = execute_render_export(mut svc, "{\"session\":\"${sess.id}\",\"manifest\":\"${list}\",\"path\":\"kept\"}")
+                    let .Ok(exported) = out else { assert false; return }
+                    let .Ok(there) = parse_json_obj(exported) else { assert false; return }
+                    let place = j_opt_str(there, "path") ?? ""
+                    assert (std.sys.Fs.exists("${place}/sweep.png") catch { _ => false })
+                }
+            }
+            assert work_left_in("${root}/.engine/work", "stage-").is_empty()
+            let entries = std.sys.Fs.list(std.sys.temp_dir()) catch { _ => { assert false; return } }
+            for i in 0u64..entries.len() { assert !entries[i].name.starts_with(mine) }
+        }
     }
 }

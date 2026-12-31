@@ -529,7 +529,7 @@ pub fn Painter.over(
         .with_skin(options.skin)
         .with_feedback(wear.has_tiles())
         .with_indirect(!compact)
-        .with_glossy(!compact)
+        .with_glossy(!compact && p.traces)
         .with_toggles(options.toggles)
     let samplers = Samplers.new(mut k.dev)?
     let blank = Blank.new(mut k)?
@@ -1064,6 +1064,7 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         f.row(OFF_FRAME_DISPLAY + 48u64, pe_math.vec4(d3.x, d3.y, 0.0f32, d3.w))
     }
     t.frame_mirror.send(mut k.dev, t.frame, f.bytes.view_of())?
+    t.light.bounced.record_rows(mut e)
     if shadow_primary {
         if !shadow_request || shadow_collect { t.shadow_samples.clear() }
         if shadow_collect {
@@ -1517,7 +1518,7 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
 
 /// Same as `look_around` using explicit active lamp rows (e.g. from `SceneLamps`).
 priv fn look_around_with_lamps(mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, rows: [art.RadianceLight], fresh: bool, traces: bool) fails { pe_gpu_abi.AbiError } {
-    light.traced.follow(mut k.dev, light.bounced.card.rows, p.models.placed.view_of())?
+    if traces { light.traced.follow(mut k.dev, light.bounced.card.rows, p.models.placed.view_of())? }
     let others = light.traced.enter(mut f, traces)
     light.boxes.begin()
     for i in 0u64..p.models.placed.len() {
@@ -1529,7 +1530,9 @@ priv fn look_around_with_lamps(mut k: Keeper, mut light: Light, mut f: FrameBloc
         }
     }
     light.boxes.settle()
-    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.light_focus(), receiver: p.lens.probe_target, fresh, others, film: p.lens.rays }, p.terrain, p.ground(), light.boxes, p.extra_boxes.view_of(), rows)?
+    light.boxes.put_others(p.extra_boxes.view_of())
+    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.light_focus(), receiver: p.lens.probe_target, fresh, others, film: p.lens.rays }, p.terrain, p.ground(), light.boxes, rows)?
+    light.boxes.heard()
 }
 
 /// Whether one would see the light of a view that has just opened still change.
@@ -2745,8 +2748,9 @@ pub fn Painter.mesh_tracing_report_json(t: Painter, compact: bool) -> str {
         .Some((_, g)) => g.bytes()
         .None => 0u64
     }
+    let without: Option<str> = if compact || t.signals.glossy { .None } else { .Some(TRACES_UNASKED) }
     let scene_json = t.light.traced.mesh.summary(
-        t.light.traced.rows, t.light.traced.capacity, compact, .None, t.light.traced.refits,
+        t.light.traced.rows, t.light.traced.capacity, compact, without, t.light.traced.refits,
     )
     let w = std.json.Writer.new()
     w.begin_object()
@@ -2821,7 +2825,7 @@ pub fn Painter.light_clusters_report_json(t: Painter) -> str {
     lamps.lists.write_report(mut w, q.has(SHADE_LIGHT_CLUSTERS), q.proxy_lamp_visits)
     lamps.lists.write_shadow_telemetry(
         mut w, lamps.shadows.plan.modes, lamps.active, q.has(SHADE_LOCAL_MAPS), fallback,
-        t.light.bounced.nodes.len(), t.light.traced.rows, q.has(SHADE_MESH_TRACING) && t.light.traced.mesh.tree > 0u32,
+        t.light.bounced.box_rows(), t.light.traced.rows, q.has(SHADE_MESH_TRACING) && t.light.traced.mesh.tree > 0u32,
     )
     w.end_object()
     w.finish()

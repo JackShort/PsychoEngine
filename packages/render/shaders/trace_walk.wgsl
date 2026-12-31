@@ -266,22 +266,22 @@ fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
 // Lamp visibility along the segment from `a` to `a + delta` where traced
 // triangles stand in for the box proxies they cover: test any uncovered
 // static box proxies first (10x cheaper than triangle BVH traversal, and
-// exited in 1 node read when the root is fully covered by traced meshes),
-// then cast the bounded triangle shadow ray only for rays that survive.
+// one node read passes all covered ones), then cast the bounded triangle
+// shadow ray only for rays that survive.
 fn traced_proxy_visibility(a:vec3f,delta:vec3f,allow_mesh:bool)->f32{
     let lamp_limit=f.shading.z;
     let trace_mesh=allow_mesh&&lamp_limit>0u&&mesh_enabled(MESH_LAMPS);
     let count=oe_occluder_count();
     var transmission=1.;
-    if count>0u&&!(trace_mesh&&nodes[0u].reflectance.w<0.&&u32(nodes[0u].lo.w)>=count){
+    if count>0u{
         let inv=oe_inverse_ray(delta);
         let neg_a_inv=-a*inv;
         var i=0u;
-        let proxy_limit=select(oe_visit_limit,f.shading.w,f.shading.w>0u);
+        let proxy_limit=min(count,select(oe_visit_limit,f.shading.w,f.shading.w>0u));
         for(var step=0u;step<proxy_limit;step++){
             if i>=count{break;}
             // When tracing triangles, skip covered leaves and fully covered subtrees.
-            // lo.w is the escape index for both leaves (i + 1) and subtrees.
+            // lo.w names the row after both leaves and subtrees.
             if trace_mesh&&nodes[i].reflectance.w<0.{i=u32(nodes[i].lo.w);continue;}
             let n_lo=nodes[i].lo;
             let n_hi=nodes[i].hi;
@@ -290,10 +290,10 @@ fn traced_proxy_visibility(a:vec3f,delta:vec3f,allow_mesh:bool)->f32{
             let l=min(x,y);let u=max(x,y);
             let entry=max(l.x,max(l.y,l.z));let exit=min(u.x,min(u.y,u.z));
             if max(entry,.005)>min(exit,.997){i=u32(n_lo.w);continue;}
-            i++;
-            if n_hi.w<=0.{continue;}
+            if n_hi.w<=0.{i=u32(nodes[i].reflectance.y);continue;}
+            i=u32(n_lo.w);
             if n_hi.w>=2.{
-                let row=oe_occluder(count+u32(n_hi.w)-2u);
+                let row=oe_occluder(u32(n_hi.w)-2u);
                 let basis=mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
                 let ray=delta*basis;
                 let inverse=1./select(vec3f(1e-12),ray,abs(ray)>vec3f(1e-12));

@@ -1,4 +1,4 @@
-/// The boxes that stand for models in bounced light, and which of them differ from the last frame.
+/// The boxes that stand for models in bounced light, and which of them have changed.
 ///
 /// A mesh is divided once, in its own space (`art.solid_boxes`). Where a model stands, its boxes
 /// are the bounds of those in the world. A rigid one that leans gets three pairs of planes too,
@@ -169,35 +169,200 @@ pub fn LightShape.of_piece(p: art.Piece, s: art.VisualStream) -> LightShape {
     }
 }
 
-/// The boxes of a frame and what tightens them, in the order of the models.
+/// The boxes of a scene. Each keeps its place for as long as it stands, so that whoever follows them
+/// has to look only at the places in `news`.
 pub struct LightBoxes {
+    /// By place. A free place holds `art.BoxProxy.none`.
     pub boxes: Vec<art.BoxProxy>
-    /// Each with the place of its box, in that order
-    pub planes: Vec<PlaneRow>
-    /// Those of the last frame
-    old_boxes: Vec<art.BoxProxy>
-    old_planes: Vec<PlaneRow>
-    /// Follows that of the last frame by one, unless a frame was left out
-    pub turn: u32
-    /// The places that differ from the last frame, once they are known. `None` while other boxes
-    /// have planes than did then.
-    pub news: Option<Vec<art.RowRange>>
-    /// ActorLight.write kept every leaf and its plane index in the same place.
-    /// A rebuild can also produce news, but does not give this guarantee.
-    in_place: bool = false
+    /// For each place one more than the row in `planes` that tightens its box, or 0
+    pub tight: Vec<u32>
+    /// Three pairs of planes each. The rows keep their places too.
+    pub planes: Vec<art.BoxProxy>
+    /// The places that have changed since `heard`, each once and in no order
+    pub news: Vec<u32>
+    /// How many boxes there are
+    pub standing: u64 = 0u64
+    told: Vec<bool>
+    free_planes: Vec<u32>
+    /// Free runs of places by their size, and the first place after all runs
+    free: Vec<Vec<u32>>
+    end: u64 = 0u64
+    /// The runs of the models that `put` adds, in their order, and how many this frame has had
+    runs: Vec<BoxRun>
+    turn: u64 = 0u64
+    /// The boxes that this frame has had until now
+    used: u64 = 0u64
+    /// Those that stand for something other than models
+    others: BoxRun = BoxRun {}
+    /// What `put` makes, until it has a place
+    made: Vec<art.BoxProxy>
+    made_planes: Vec<PlaneRow>
 }
 
-pub fn LightBoxes.new() -> LightBoxes { LightBoxes { boxes: [], planes: [], old_boxes: [], old_planes: [], turn: 0u32, news: .None } }
+/// Places that follow each other. As many belong to it as `BoxRun.room` says, of which it uses the first.
+@derive(Copy, Eq)
+pub struct BoxRun {
+    pub at: u32 = 0u32
+    pub boxes: u32 = 0u32
+}
 
-/// Puts the last frame aside and begins with no boxes.
-pub fn LightBoxes.begin(mut l: LightBoxes) {
-    std.mem.swap(mut l.boxes, mut l.old_boxes)
-    std.mem.swap(mut l.planes, mut l.old_planes)
-    l.boxes.clear()
+/// Oriented planes for a box, which is this one of some that belong together
+@derive(Copy)
+pub struct PlaneRow {
+    pub index: u64
+    pub row: art.BoxProxy
+}
+
+/// The kind of a run with room for so many boxes, and that room. There are four sizes until each doubling,
+/// so that a run that is given back suits the next one that asks for about as much.
+priv fn run_kind(boxes: u64) -> (u64, u64) {
+    if boxes <= 8u64 { return (boxes, boxes) }
+    let step = 61u64 - (boxes - 1u64).leading_zeros()
+    let steps = ((boxes - 1u64) >> step) + 1u64
+    (4u64 * step + steps, steps << step)
+}
+
+pub fn LightBoxes.new() -> LightBoxes {
+    LightBoxes { boxes: [], tight: [], planes: [], news: [], told: [], free_planes: [], free: [], runs: [], made: [], made_planes: [] }
+}
+
+/// The caller knows all that has changed until now.
+pub fn LightBoxes.heard(mut l: LightBoxes) {
+    for at in l.news { l.told[at.to_u64()] = false }
+    l.news.clear()
+}
+
+@inline
+priv fn LightBoxes.tell(mut l: LightBoxes, at: u64) {
+    if l.told[at] { return }
+    l.told[at] = true
+    l.news.push(at.to_u32())
+}
+
+/// Frees all places. Those that are taken next are the same as in a new list, so that what then stands
+/// depends on nothing before it.
+pub fn LightBoxes.restart(mut l: LightBoxes) {
+    for at in 0u64..l.boxes.len() {
+        l.tell(at)
+        l.boxes[at] = art.BoxProxy.none()
+        l.tight[at] = 0u32
+    }
     l.planes.clear()
-    l.turn = std.num.max(std.u32.wrapping_add(l.turn, 1u32), 2u32)
-    l.news = .None
-    l.in_place = false
+    l.free_planes.clear()
+    l.free.clear()
+    l.runs.clear()
+    l.others = BoxRun {}
+    l.standing = 0u64
+    l.end = 0u64
+}
+
+/// Finds places for so many boxes, all of them free.
+pub fn LightBoxes.take(mut l: LightBoxes, boxes: u64) -> BoxRun {
+    if boxes == 0u64 { return BoxRun {} }
+    let (kind, room) = run_kind(boxes)
+    if kind < l.free.len() { if l.free[kind].try_pop() is .Some(at) { return BoxRun { at, boxes: boxes.to_u32() } } }
+    let at = l.end
+    l.end += room
+    while l.boxes.len() < l.end {
+        l.boxes.push(art.BoxProxy.none())
+        l.tight.push(0u32)
+        l.told.push(false)
+    }
+    BoxRun { at: at.to_u32(), boxes: boxes.to_u32() }
+}
+
+/// Removes the boxes of a run and gives its places back.
+pub fn LightBoxes.give_back(mut l: LightBoxes, run: BoxRun) {
+    if run.boxes == 0u32 { return }
+    for at in run.at.to_u64()..(run.at + run.boxes).to_u64() { l.set(at, art.BoxProxy.none(), .None) }
+    let (kind, _) = run_kind(run.boxes.to_u64())
+    while l.free.len() <= kind { l.free.push([]) }
+    l.free[kind].push(run.at)
+}
+
+/// A run for so many boxes: this one if it has just as many, or else another one in its place.
+pub fn LightBoxes.renew(mut l: LightBoxes, run: BoxRun, boxes: u64) -> BoxRun {
+    if run.boxes.to_u64() == boxes { return run }
+    l.give_back(run)
+    l.take(boxes)
+}
+
+/// Puts a box in a place, or none, with the planes that tighten it.
+pub fn LightBoxes.set(mut l: LightBoxes, at: u64, box: art.BoxProxy, planes: Option<art.BoxProxy>) {
+    let old = l.boxes[at]
+    let other = !art.same_row(old, box)
+    let row = l.tight[at]
+    if planes is .Some(now) {
+        if row == 0u32 {
+            row = l.free_planes.try_pop() ?? l.planes.len().to_u32()
+            if row.to_u64() == l.planes.len() { l.planes.push(now) } else { l.planes[row.to_u64()] = now }
+            l.tight[at] = row + 1u32
+            other = true
+        } else if !art.same_row(l.planes[(row - 1u32).to_u64()], now) {
+            l.planes[(row - 1u32).to_u64()] = now
+            other = true
+        }
+    } else if row != 0u32 {
+        l.free_planes.push(row - 1u32)
+        l.tight[at] = 0u32
+        other = true
+    }
+    if !other { return }
+    if old.is_none() { l.standing += 1u64 }
+    if box.is_none() { l.standing -= 1u64 }
+    l.boxes[at] = box
+    l.tell(at)
+}
+
+/// Puts boxes in the places of a run. `planes` belong to them, counted from `first` and in their order.
+/// Answers how many of the planes that were.
+pub fn LightBoxes.fill(mut l: LightBoxes, run: BoxRun, boxes: [art.BoxProxy], planes: [PlaneRow]) -> u64 {
+    let next = 0u64
+    for i in 0u64..run.boxes.to_u64() {
+        let own: Option<art.BoxProxy> = .None
+        if next < planes.len() && planes[next].index == i {
+            own = .Some(planes[next].row)
+            next += 1u64
+        }
+        l.set(run.at.to_u64() + i, boxes[i], own)
+    }
+    next
+}
+
+/// Begins a frame whose models `put` adds one by one. `settle` ends it.
+pub fn LightBoxes.begin(mut l: LightBoxes) {
+    l.turn = 0u64
+    l.used = 0u64
+}
+
+/// All models are there. Those that the last frame had beyond them go.
+pub fn LightBoxes.settle(mut l: LightBoxes) {
+    while l.runs.len() > l.turn { if l.runs.try_pop() is .Some(run) { l.give_back(run) } }
+}
+
+/// The boxes that keep light away and stand for no model, all of them.
+pub fn LightBoxes.put_others(mut l: LightBoxes, others: [art.BoxProxy]) {
+    l.others = l.renew(l.others, others.len())
+    let _ = l.fill(l.others, others, [])
+}
+
+/// Whether the box of a place stands for no model.
+@inline
+pub fn LightBoxes.is_other(l: LightBoxes, at: u64) -> bool { at >= l.others.at.to_u64() && at < (l.others.at + l.others.boxes).to_u64() }
+
+/// Gives the next model of this frame what was made for it.
+priv fn LightBoxes.place(mut l: LightBoxes) {
+    if l.turn == l.runs.len() { l.runs.push(BoxRun {}) }
+    let run = l.renew(l.runs[l.turn], l.made.len())
+    l.runs[l.turn] = run
+    let (made, planes) = (std.mem.take(mut l.made), std.mem.take(mut l.made_planes))
+    let _ = l.fill(run, made.view_of(), planes.view_of())
+    l.used += made.len()
+    l.turn += 1u64
+    made.clear()
+    planes.clear()
+    l.made = move made
+    l.made_planes = move planes
 }
 
 /// Colour and glow of all boxes of a model.
@@ -221,14 +386,19 @@ priv fn LightBoxes.leaf(mut l: LightBoxes, b: BoxSpan, dress: BoxDress, own: Box
     if dress.covered { proxy.max[3] = -1.0f32 - proxy.max[3] }
     if dress.leafy { proxy = proxy.leaves() }
     if stance is .Some(s) {
-        if s.planes(own, middle, mut proxy) is .Some(row) { l.planes.push(PlaneRow { index: l.boxes.len(), row }) }
+        if s.planes(own, middle, mut proxy) is .Some(row) { l.made_planes.push(PlaneRow { index: l.made.len(), row }) }
     }
-    l.boxes.push(proxy)
+    l.made.push(proxy)
 }
 
 /// Adds a model: as one box, or as several while there is room for them.
 /// `covered` says that rays meet its triangles, so that they pass its boxes.
 pub fn LightBoxes.put(mut l: LightBoxes, p: Placed, shape: LightShape, covered: bool) {
+    l.make(p, shape, covered)
+    l.place()
+}
+
+priv fn LightBoxes.make(mut l: LightBoxes, p: Placed, shape: LightShape, covered: bool) {
     let around = shape.rest.moved(p.place)
     if !p.bounces || p.look.opacity <= 0.45f32 || around.radius() <= BOX_LEAST { return }
     let glow = p.look.glow.mul(p.look.glow_mean)
@@ -244,7 +414,7 @@ pub fn LightBoxes.put(mut l: LightBoxes, p: Placed, shape: LightShape, covered: 
     let rigid = p.look.opacity >= 1.0f32 && !p.look.blend && stops >= 1.0f32 && art.VisualWind.unpack(p.look.shading) is .None
     let stance: Option<BoxStance> = if rigid { .Some(BoxStance.new(p.place, false)) } else { .None }
     let parts = shape.solids.len()
-    if parts == 0u64 || around.radius() <= 0.4f32 || l.boxes.len() + parts > SPLIT_BOXES {
+    if parts == 0u64 || around.radius() <= 0.4f32 || l.used + parts > SPLIT_BOXES {
         l.leaf(around, dress, shape.rest, stance, false)
         return
     }
@@ -255,162 +425,4 @@ pub fn LightBoxes.put(mut l: LightBoxes, p: Placed, shape: LightShape, covered: 
         if rigid { if solid.slant is .Some(slant) { own = .Some(BoxStance.new(p.place.mul_mat4(slant), true)) } }
         l.leaf(BoxSpan { lo: part.lo, hi: part.hi }.moved(p.place), dress, BoxSpan { lo: solid.lo, hi: solid.hi }, own, solid.ground)
     }
-}
-
-/// A prepared row keeps its boxes exactly until it changes or sways. Keeping its identity
-/// (`stamp`) ensures freeing and rebuilding a row can never reuse stale boxes (`visual_boxes.rs::Runs`, ER-113).
-@derive(Copy)
-priv struct BoxRunEntry {
-    stamp: u64
-    start: [u64; 2]
-    end: [u64; 2]
-}
-
-/// Tracks stretches of consecutive unmoved boxes and planes across frames so they can be
-/// bulk-copied and skipped during diffing (`visual_boxes.rs::Runs`, ER-113).
-pub struct BoxRuns {
-    entries: Vec<BoxRunEntry>
-    used: u64
-    limit: u64
-    through: [u64; 2]
-    kept: Vec<([u64; 2], [u64; 2])>
-}
-
-pub fn BoxRuns.new() -> BoxRuns {
-    BoxRuns { entries: [], used: 0u64, limit: 0u64, through: [0u64, 0u64], kept: [] }
-}
-
-/// Starts a frame with split budget `limit`. A different budget could change which pieces split.
-pub fn BoxRuns.begin(mut r: BoxRuns, limit: u64) {
-    if r.limit != limit {
-        r.entries.clear()
-        r.limit = limit
-    }
-    r.used = 0u64
-    r.through = [0u64, 0u64]
-    r.kept.clear()
-}
-
-/// Number of retained unchanged box/plane spans copied in bulk this frame.
-pub fn BoxRuns.retained(r: BoxRuns) -> u64 { r.kept.len() }
-
-pub fn BoxRuns.end(mut r: BoxRuns) { r.entries.truncate(r.used) }
-
-pub fn BoxRuns.retains(mut r: BoxRuns, stamp: u64, at: [u64; 2]) -> bool {
-    let start = if r.through[0u64] == 0u64 && r.through[1u64] == 0u64 { at } else { r.through }
-    if r.used >= r.entries.len() { return false }
-    let e = r.entries[r.used]
-    if e.start[0u64] != start[0u64] || e.start[1u64] != start[1u64] || e.stamp != stamp { return false }
-    r.used += 1u64
-    r.through = e.end
-    true
-}
-
-pub fn BoxRuns.put(mut r: BoxRuns, stamp: u64, start: [u64; 2], end: [u64; 2]) {
-    let e = BoxRunEntry { stamp, start, end }
-    if r.used < r.entries.len() { r.entries[r.used] = e } else { r.entries.push(e) }
-    r.used += 1u64
-}
-
-pub fn BoxRuns.flush(mut r: BoxRuns, from_boxes: [art.BoxProxy], from_planes: [PlaneRow], mut boxes: Vec<art.BoxProxy>, mut planes: Vec<PlaneRow>) {
-    if r.through[0u64] != 0u64 || r.through[1u64] != 0u64 {
-        let cur = [boxes.len(), planes.len()]
-        r.kept.push((cur, r.through))
-        art.push_rows(mut boxes, from_boxes[cur[0u64]..r.through[0u64]])
-        for i in cur[1u64]..r.through[1u64] { planes.push(from_planes[i]) }
-        r.through = [0u64, 0u64]
-    }
-}
-
-/// Copies any queued retained runs from `old_boxes`/`old_planes` into `boxes`/`planes`.
-pub fn LightBoxes.flush_runs(mut l: LightBoxes, mut r: BoxRuns) {
-    r.flush(l.old_boxes.view_of(), l.old_planes.view_of(), mut l.boxes, mut l.planes)
-}
-
-/// As few boxes as are worth another thread when settling diffs.
-priv const BOX_DIFF_SHARE: u64 = 4096u64
-
-priv struct BoxDiffChunk {
-    from: u64
-    to: u64
-    out: Vec<u64>
-}
-
-/// Finds out what differs, now that all of them are there.
-pub fn LightBoxes.settle(mut l: LightBoxes) {
-    l.settle_runs(BoxRuns.new())
-}
-
-/// Finds out what differs while skipping unchanged runs copied verbatim from the previous frame
-/// (`visual_boxes.rs::List::settle`, ER-113).
-pub fn LightBoxes.settle_runs(mut l: LightBoxes, runs: BoxRuns) {
-    let both = std.num.min(l.boxes.len(), l.old_boxes.len())
-    let other: Vec<u64> = []
-    let turned: Vec<u64> = []
-    let prior: [u64; 2] = [0u64, 0u64]
-    let tail: [u64; 2] = [both, std.num.max(l.planes.len(), l.old_planes.len())]
-    let span_count = runs.kept.len() + 1u64
-    for s in 0u64..span_count {
-        let (end, next) = if s < runs.kept.len() { runs.kept[s] } else { (tail, tail) }
-        let (first, plane) = (prior[0u64], prior[1u64])
-        prior = next
-        let last = std.num.min(end[0u64], both)
-        let now_end = std.num.min(end[1u64], l.planes.len())
-        let old_end = std.num.min(end[1u64], l.old_planes.len())
-        let (ni, oi) = (plane, plane)
-        while ni < now_end && l.planes[ni].index < both && oi < old_end && l.old_planes[oi].index < both {
-            if l.planes[ni].index != l.old_planes[oi].index { return }
-            if !art.same_row(l.planes[ni].row, l.old_planes[oi].row) { turned.push(l.planes[ni].index) }
-            ni += 1u64
-            oi += 1u64
-        }
-        if (ni < now_end && l.planes[ni].index < both) || (oi < old_end && l.old_planes[oi].index < both) { return }
-        if last > first {
-            if last - first <= BOX_DIFF_SHARE {
-                for at in first..last {
-                    if !art.same_row(l.boxes[at], l.old_boxes[at]) { other.push(at) }
-                }
-            } else {
-                let chunks: Vec<BoxDiffChunk> = []
-                let at = first
-                while at < last {
-                    let to = std.num.min(at + BOX_DIFF_SHARE, last)
-                    chunks.push(BoxDiffChunk { from: at, to, out: [] })
-                    at = to
-                }
-                let cur_boxes: [art.BoxProxy] = l.boxes
-                let prev_boxes: [art.BoxProxy] = l.old_boxes
-                pe_codec.PreparePool.par_chunks_mut<BoxDiffChunk>(mut chunks.slice_mut(0u64, chunks.len()), 2u64, |_: u64, mut batch: [BoxDiffChunk]| {
-                    for b in 0u64..batch.len() {
-                        for idx in batch[b].from..batch[b].to {
-                            if !art.same_row(cur_boxes[idx], prev_boxes[idx]) { batch[b].out.push(idx) }
-                        }
-                    }
-                })
-                for c in chunks { other.append_copy(c.out) }
-            }
-        }
-    }
-    if !turned.is_empty() {
-        other.append_copy(turned)
-        other.sort_by({ a: u64, b: u64 => a.cmp(b) })
-        let write = 0u64
-        for i in 0u64..other.len() {
-            if write == 0u64 || other[write - 1u64] != other[i] {
-                other[write] = other[i]
-                write += 1u64
-            }
-        }
-        other.truncate(write)
-    }
-    let news = Vec.new<art.RowRange>()
-    for at in other {
-        let n = news.len()
-        if n > 0u64 && news[n - 1u64].to == at { news[n - 1u64].to = at + 1u64 } else { news.push(art.RowRange { from: at, to: at + 1u64 }) }
-    }
-    for at in both..l.boxes.len() {
-        let n = news.len()
-        if n > 0u64 && news[n - 1u64].to == at { news[n - 1u64].to = at + 1u64 } else { news.push(art.RowRange { from: at, to: at + 1u64 }) }
-    }
-    l.news = .Some(move news)
 }

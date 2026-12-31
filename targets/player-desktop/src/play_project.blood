@@ -7,7 +7,7 @@
 ///   system `clipboard`, and accessibility tree semantics)
 /// - Real audio file loading (`SoundOutput.load_project_files`), music `tension`, and cutscene `gains`
 /// - Real controller rumble / haptics & custom keybinding / glyph persistence (`device_input.blood`)
-/// - Real disk saves across restarts (`Saves.save_run` / `Saves.load_run`), persistent progress
+/// - Real disk saves across restarts, written beside the game (`Saving`), persistent progress
 ///   (`ProgressKeeper` <-> `Run.offer_progress` / `Run.take_progress`), and last-second crash journal
 ///   with sidecar `.state` (`CrashJournal` / `StateFile`)
 /// - GPU device-loss recovery (`GpuRecovery`: releases input, reopens GPU surface/device, resumes
@@ -1761,13 +1761,13 @@ priv fn persistence_json_none() -> std.json.Value {
 
 priv fn persistence_json_kept(slot: str, tick: u64, place: Option<pe_stage.SavePlace>, recovered: bool) -> std.json.Value {
     let o = std.json.object()
-    o.push("mode", interface.j_str("persistent"))
+    o.push("mode", interface.j_str(if place is .Some(_) { "persistent" } else { "memory" }))
     o.push("slot", interface.j_str(slot))
     o.push("tick", interface.j_u64(tick))
     if place is .Some(p) {
         o.push("generation", interface.j_u64(p.generation))
         o.push("index", interface.j_u64(p.index))
-    }
+    } else { o.push("reason", interface.j_str(HELD_SAVE)) }
     if recovered {
         o.push("recovered", interface.j_bool(true))
     }
@@ -2042,7 +2042,8 @@ pub struct PlaySession {
     import_replay: bool = false
     drop_parts: Vec<u8> = Vec.new<u8>()
     pub stops: Vec<str>
-    pub saves: Saves
+    /// The saves of this edition, and what writes them and the crash journal while the game goes on
+    pub saving: Saving<pe_stock.DesktopPluginSet>
     /// Unsaved slots belonging to a different live script edition.
     pub live_saves: Vec<Saves>
     pub progress: ProgressKeeper
@@ -2189,6 +2190,7 @@ pub fn PlaySession.open(
         ui.notice = "Recovered unsaved progress from previous session"
     }
     let pending_recovery = saves.recovery()
+    let other_saves = saves.others()
     let (slot_available, last_saved_tick, persistence): (bool, Option<u64>, std.json.Value) = match saves.open("local") {
         .Some(saved) => (
             true,
@@ -2198,16 +2200,17 @@ pub fn PlaySession.open(
         .None => (false, Option<u64>.None, persistence_json_none())
     }
 
-    let progress = ProgressKeeper.new(Progress.new(game_id, active_build, SaveFolder.new(data_dir)))
+    let saving = Saving.new<pe_stock.DesktopPluginSet>(move saves)
+    let progress = ProgressKeeper.new(active_build)
     let now_ms = now_ns / 1_000_000u64
     if run_opt.take() is .Some(r) {
-        let _ = progress.attach_run(mut r, false, false, now_ms)
+        let _ = progress.attach_run(saving, mut r, false, false, now_ms)
         run_opt = .Some(move r)
     }
 
     let opened=PlaySession {
         description:project_for_snap.game.description.clone()
-        other_saves:saves.others()
+        other_saves: move other_saves
         root: root.clone()
         name: move name
         game_id: move game_id
@@ -2217,7 +2220,7 @@ pub fn PlaySession.open(
         run: move run_opt
         compiled: Vec.new<DesktopCompiledBridge>()
         stops: move stops
-        saves: move saves
+        saving: move saving
         live_saves: Vec.new<Saves>()
         progress: move progress
         journal: move journal
@@ -3527,13 +3530,14 @@ fn PlaySession.step_with_worker(
         }
     }
     let now_ms = now_ns / 1_000_000u64
-    if s.mode!="replay" { let _ = s.progress.sync_run(mut run, now_ms) }
+    if s.mode!="replay" { let _ = s.progress.sync_run(s.saving, mut run, now_ms) }
     if played > 0u32 {
         let live=s.mode=="playing" && s.fault.is_empty() && !s.paused && devices.focused && !s.ui.is_menu_open()
         let start=std.num.min(events_before,run.events.len())
         devices.accept_haptics(run.events.view_of()[start..run.events.len()],run.state.tick,live,false)
-        let cam_json = s.selected_camera.encode()
-        if s.mode!="replay" { let _ = s.journal.keep_run(run, s.next_input_id, cam_json, s.resumed_from, now_ns, false) }
+        if s.mode!="replay" && s.journal.is_due(run.state.tick,now_ns) {
+            let _ = s.journal.keep_run(s.saving, run, s.next_input_id, s.selected_camera.encode(), s.resumed_from, now_ns, false)
+        }
     }
     if s.mode=="replay" && run.state.tick>=s.replay_until {
         s.mode="paused"
@@ -3574,32 +3578,71 @@ priv fn run_camera_json<M: world.GameplayModule, P: world.PluginSet>(run: world.
     jb.into_str()
 }
 
-/// Saves the live run to `slot` on disk (canonical recording + sidecar `.state` + UI snapshot)
-/// so closing and restarting the player reopens the exact same tick & digest cleanly.
-pub fn PlaySession.save_slot(mut s: PlaySession, slot: str, now_ns: u64) -> Result<KeptSave, str> needs { std.sys.Fs } {
-    let .Some(run) = s.run.take() else { return .Err("No active game to save") }
+/// Asks for a save of the live run in `slot`: the recording, the state beside it and the interface, all
+/// as they are now. It is written while the game goes on, and `saved` tells the player what became of it.
+pub fn PlaySession.ask_save(mut s: PlaySession, slot: str) -> Result<(), str> needs { std.sys.Fs } {
+    s.hand_save(slot)?
+    s.saved()
+    .Ok(())
+}
+
+priv fn PlaySession.hand_save(mut s: PlaySession, slot: str) -> Result<(), str> needs { std.sys.Fs } {
+    if s.run is .None { return .Err("No active game to save") }
     if is_slot(slot) {
         s.ui.slot_name = slot.clone()
         let _ = s.ui.surface.router.input.text.insert("pause-slot", slot.clone())
     }
-    let cam = s.selected_camera.encode()
-    let ui_snap = s.ui.snapshot_json()
-    let res = s.saves.save_run(slot, run, cam, "null", .Some(s.next_input_id), .Some(ui_snap))
-    s.run = .Some(move run)
-    match move res {
+    let interface_state = s.ui.snapshot_json()
+    let .Some(run) = s.run else { return .Ok(()) }
+    s.saving.save(SaveAsk {
+        slot: slot.clone(), run: run.keep(), camera: s.selected_camera.encode(), selection: "null"
+        next_id: .Some(s.next_input_id), interface: .Some(move interface_state)
+    })
+    .Ok(())
+}
+
+/// Tells the player of every save that was written since the last call. Comes once in every turn.
+fn PlaySession.saved(mut s: PlaySession) {
+    let news = s.saving.written()
+    for save in move news { s.hear_save(save) }
+}
+
+/// Waits for the saves that were asked for, and tells of them.
+fn PlaySession.finish_saves(mut s: PlaySession) {
+    s.saving.saves({ mut _v => () })
+    s.saved()
+}
+
+/// Saves in `slot` and waits until it is done, for a caller that needs the save at once.
+pub fn PlaySession.save_slot(mut s: PlaySession, slot: str) -> Result<KeptSave, str> needs { std.sys.Fs } {
+    s.finish_saves()
+    s.hand_save(slot)?
+    s.saving.saves({ mut _v => () })
+    let news = s.saving.written()
+    let out = Result<KeptSave, str>.Err("The save was not written")
+    for save in move news {
+        s.hear_save(save)
+        out = move save.result
+    }
+    out
+}
+
+/// A save that the disk did not take is held in memory until the game ends. The player hears of that too.
+const HELD_SAVE: str = "Save available in this session only"
+
+priv fn PlaySession.hear_save(mut s: PlaySession, save: WrittenSave) {
+    match save.result {
         .Ok(kept) => {
-            if slot == "local" {
-                let target = s.saves.state_file(slot, kept.place)
-                s.journal.end(target, now_ns)
+            s.persistence = persistence_json_kept(save.slot, kept.tick, kept.place, false)
+            if kept.place is .None { s.persistence_error(HELD_SAVE) }
+            else { s.ui.notice = "Saved '${save.slot}' at tick ${kept.tick}" }
+            if save.slot == "local" {
+                s.slot_available = true
+                s.last_saved_tick = .Some(kept.tick)
+                s.pending_recovery = match save.recovery { .Some(r) => .Some(r.clone()), .None => .None }
             }
-            s.persistence = persistence_json_kept(slot, kept.tick, kept.place, false)
-            s.ui.notice = "Saved '${slot}' at tick ${kept.tick}"
-            .Ok(move kept)
         }
-        .Err(why) => {
-            s.ui.notice = why.clone()
-            .Err(why)
-        }
+        .Err(why) => s.persistence_error(why)
     }
 }
 
@@ -3688,7 +3731,7 @@ pub fn PlaySession.load_recovery(
     mut speaker: SoundOutput,
     now_ns: u64,
 ) -> Result<LoadedSlot, str> needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
-    let .Some(rec) = s.saves.recovery() else { return .Err("No recovery save available") }
+    let .Some(rec) = s.saving.saves({ mut v => v.recovery() }) else { return .Err("No recovery save available") }
     let tick = rec.item.played.tick
     let loaded = s.load_slot("recovery", mut speaker, now_ns)?
     s.resumed_from = .Some(tick)
@@ -3814,7 +3857,7 @@ fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u3
     s.leave_opening()
     close_desktop_guests(mut s.old_guests)
     s.replay_until=0u32
-    let _ = s.progress.attach_run(mut fresh,false,false,now_ns/1_000_000u64)
+    let _ = s.progress.attach_run(s.saving,mut fresh,false,false,now_ns/1_000_000u64)
     s.ticks.forget(mut s.compiled)
     s.run = .Some(move fresh)
     s.stage_replaced = true
@@ -3838,7 +3881,7 @@ fn PlaySession.close_compiled_bridge(mut s: PlaySession) {
 }
 
 /// Clean shutdown: flushes pending progress, saves settings and custom keybindings, clears crash
-/// journal, marks recovery seen when played, and silences rumble motors.
+/// journal, marks recovery seen when played, silences rumble motors, and waits for the last save.
 pub fn PlaySession.close(mut s: PlaySession, mut devices: DeviceInput, now_ns: u64) needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
     // #if pe-network
     s.close_voip_mic()
@@ -3849,17 +3892,26 @@ pub fn PlaySession.close(mut s: PlaySession, mut devices: DeviceInput, now_ns: u
     s.ui.close_dev_menus()
     let now_ms = now_ns / 1_000_000u64
     if s.run.take() is .Some(r) {
-        s.progress.finish_run(mut r, now_ms)
+        s.progress.finish_run(s.saving, mut r, now_ms)
         s.run = .Some(move r)
     } else {
-        let _ = s.progress.flush(now_ms)
+        s.progress.flush(s.saving, now_ms)
     }
     let folder = SaveFolder.new(s.data_dir)
     let _ = s.settings.save(folder, s.game_id)
     let _ = devices.save_bindings(folder, s.game_id)
-    s.journal.end(.None, now_ns)
-    s.saves.closed(s.played_any, s.returned_on_load)
+    s.journal.end(s.saving, .None, now_ns)
+    let (played, returned) = (s.played_any, s.returned_on_load)
+    s.saving.saves({ mut v => v.closed(played, returned) })
+    s.saving.settle()
     devices.stop_rumble()
+}
+
+/// Lets go of the session. What it asked to save is written before this returns, and the thread that
+/// writes it has ended.
+pub fn PlaySession.release(move s: PlaySession) {
+    let PlaySession { saving, .. } = move s
+    Saving.close(move saving)
 }
 
 // ---------------------------------------------------------------------------
@@ -3869,7 +3921,7 @@ pub fn PlaySession.close(mut s: PlaySession, mut devices: DeviceInput, now_ns: u
 priv const LIVE_WINDOW_COPY_WGSL: str = "@group(0) @binding(0) var picture: texture_2d<f32>;\n@group(0) @binding(1) var between: sampler;\nstruct Corner { @builtin(position) at: vec4f, @location(0) uv: vec2f }\n@vertex fn corner(@builtin(vertex_index) i: u32) -> Corner {\n    let x = f32((i << 1u) & 2u);\n    let y = f32(i & 2u);\n    return Corner(vec4f(x * 2. - 1., 1. - y * 2., 0., 1.), vec2f(x, y));\n}\n@fragment fn shown(c: Corner) -> @location(0) vec4f {\n    return vec4f(textureSampleLevel(picture, between, c.uv, 0.).rgb, 1.);\n}\n"
 
 @derive(Copy)
-priv struct LiveWindowCopy {
+struct LiveWindowCopy {
     pipeline: pe_gpu_abi.RenderPipeline
     group: pe_gpu_abi.BindGroup
 }
@@ -3913,7 +3965,7 @@ priv linear enum LiveMaps {
     Inline { reader: art.PackReader }
 }
 
-priv linear struct LiveStageFiles {
+linear struct LiveStageFiles {
     files: art.PackFiles
     maps: LiveMaps
     tiles: art.PackReader
@@ -3970,8 +4022,24 @@ priv fn LiveStageFiles.close(move sf: LiveStageFiles) {
     art.PackFiles.close(move files)
 }
 
+/// What the player's settings say about the next picture that opens.
+@derive(Eq)
+struct PictureWish {
+    profile: Option<str>
+    /// See `GraphicsSettings.wants_traces`
+    traces: bool = true
+}
+
+fn PlaySession.wish(s: PlaySession) -> PictureWish {
+    PictureWish { profile: s.settings.profile(), traces: s.settings.video.graphics.wants_traces() }
+}
+
 priv struct ResolvedDesktopPools {
     choice: pe_render.LevelChoice
+    /// See `pe_stage.SceneOptions.traces`
+    traces: bool
+    /// Why there are none
+    untraced: Option<str>
     asked: pe_render.RenderBudgets
     live: pe_render.RenderBudgets
     limits: pe_render.PoolLimits
@@ -3981,7 +4049,7 @@ priv struct ResolvedDesktopPools {
 /// Resolves quality tier, asked/live render budgets, and pool limits honoring CLI `--profile`
 /// and `origin/main` `--script` semantics (a scripted run without `--profile` defaults to the
 /// project's own tier, or `Standard`, so scripted captures/timings do not depend on the card).
-priv fn resolve_desktop_pools(b: NativeGpuBackend, p: world.Project, profile: Option<str>, scripted: bool) -> ResolvedDesktopPools needs { pe.ffi.wgpu.WgpuRaw } {
+priv fn resolve_desktop_pools(b: NativeGpuBackend, p: world.Project, wish: PictureWish, scripted: bool) -> ResolvedDesktopPools needs { pe.ffi.wgpu.WgpuRaw } {
     let card = b.graphics_card()
     let said = pe.ffi.wgpu.PeWgpuLimits {
         max_buffer_size: 0u64, max_storage_buffer_binding_size: 0u64, max_uniform_buffer_binding_size: 0u64,
@@ -3990,11 +4058,11 @@ priv fn resolve_desktop_pools(b: NativeGpuBackend, p: world.Project, profile: Op
     }
     let _ = pe.ffi.wgpu.WgpuRaw.context_limits(b.wgpu_ctx, mut said)
     let side = if said.max_texture_dimension_2d == 0u32 { 8192u32 } else { said.max_texture_dimension_2d }
-    let explicit_auto = match profile {
+    let explicit_auto = match wish.profile {
         .Some(prof) => prof == "auto"
         .None => false
     }
-    let named: Option<pe_render.QualityTier> = match profile {
+    let named: Option<pe_render.QualityTier> = match wish.profile {
         .Some(prof) if !prof.is_empty() && prof != "auto" => pe_render.QualityTier.parse(prof)
         _ => .None
     }
@@ -4014,7 +4082,8 @@ priv fn resolve_desktop_pools(b: NativeGpuBackend, p: world.Project, profile: Op
     let c2 = pe_render.GpuCard { kind: card.kind, total: card.total, budget: card.budget, used: card.used, source: card.source.clone() }
     let live = pe_render.fit_pool_budgets(asked, .Some(move c1))
     let limits = pe_render.PoolLimits.of(asked, .Some(move c2))
-    ResolvedDesktopPools { choice: move choice, asked, live, limits, card: move card }
+    let untraced: Option<str> = if choice.tier.is_compact() { .Some(pe_render.TRACES_COMPACT) } else if wish.traces { .None } else { .Some(pe_render.TRACES_UNASKED) }
+    ResolvedDesktopPools { choice: move choice, traces: untraced is .None, untraced, asked, live, limits, card: move card }
 }
 
 /// Resolves the currently active level ID from the live `Arcade` runtime (if any) or the project's
@@ -4141,7 +4210,7 @@ pub fn desktop_scope_project_for_level(
     }
 }
 
-priv linear struct LiveWindowPicture {
+linear struct LiveWindowPicture {
     limits: pe_render.PoolLimits
     pools: DesktopPoolControl
     keeper: pe_render.Keeper
@@ -4155,7 +4224,7 @@ priv linear struct LiveWindowPicture {
 
 /// A second, paused stage on the same device. Its map reader, GPU handles
 /// and window pass always travel together. The Keeper counts both stages.
-priv linear struct ResidentLevel {
+linear struct ResidentLevel {
     id: str
     scene: ShownScene
     files: Option<LiveStageFiles>
@@ -4165,7 +4234,7 @@ priv linear struct ResidentLevel {
     budgets: pe_render.RenderBudgets
 }
 
-priv fn ResidentLevel.close(move saved: ResidentLevel, mut k: pe_render.Keeper) needs { pe.ffi.wgpu.WgpuRaw } {
+fn ResidentLevel.close(move saved: ResidentLevel, mut k: pe_render.Keeper) needs { pe.ffi.wgpu.WgpuRaw } {
     let ResidentLevel { scene, files, .. } = move saved
     scene.close_all_videos(mut k)
     if move files is .Some(sf) { LiveStageFiles.close(move sf) }
@@ -4173,7 +4242,7 @@ priv fn ResidentLevel.close(move saved: ResidentLevel, mut k: pe_render.Keeper) 
 
 /// Graphics hot reload marks the window for a full replacement. Live
 /// script/UI swaps can also advance the build without reopening the stage.
-priv fn ResidentLevel.current(
+fn ResidentLevel.current(
     saved: ResidentLevel, level: str, build: str, size: [u32; 2],
     budgets: pe_render.RenderBudgets, reloading: bool,
 ) -> bool {
@@ -4182,7 +4251,7 @@ priv fn ResidentLevel.current(
 
 /// Estimate one more stage from the current footprint, then check the real
 /// allocations after opening. Reserve room for the next frame and streams.
-priv fn room_for_resident(k: pe_render.Keeper, budget_mib: u32, opening: bool) -> bool {
+fn room_for_resident(k: pe_render.Keeper, budget_mib: u32, opening: bool) -> bool {
     let cap = std.num.min(k.limits.card, std.num.min(k.limits.sum, budget_mib.to_u64() * 1048576u64))
     let reserve = std.num.max(134217728u64, cap / 8u64)
     let used = k.on_card()
@@ -4199,7 +4268,7 @@ priv fn room_for_resident(k: pe_render.Keeper, budget_mib: u32, opening: bool) -
     true
 }
 
-priv fn LiveWindowPicture.swap_resident(
+fn LiveWindowPicture.swap_resident(
     mut g: LiveWindowPicture, move saved: ResidentLevel, a: world.Arcade, tick: u32,
 ) needs { pe.ffi.wgpu.WgpuRaw } {
     let group = g.inactive_group()
@@ -4231,12 +4300,13 @@ priv fn LiveWindowPicture.add_resident(
     let tier = g.pools.live.tier
     let opts = pe_stage.SceneOptions {
         gpu_cloth: true, drawn: size, shown: size, tier, binding: b.largest_binding(), shared_forward,
-        pages: .Some(g.pools.live.geometry_budget), notes: b.material_notes(),
+        pages: .Some(g.pools.live.geometry_budget), notes: b.material_notes(), traces: g.scene.traces(),
     }
     let stage = ShownScene.open_stage(mut g.keeper, move pack, a, move opts, .Some(plugins))?
     // can_keep_pair excludes hardware ray queries. Read the stage's real
     // software trace instead of rebuilding its models and BVH for reporting.
-    let (enabled, scene_json, rays) = prepare_ray_queries(mut b, mut g.keeper, stage.stage[0u64].painter.traced_scene(), tier.is_compact())
+    let without: Option<str> = if tier.is_compact() { .Some(pe_render.TRACES_COMPACT) } else if g.scene.traces() { .None } else { .Some(pe_render.TRACES_UNASKED) }
+    let (enabled, scene_json, rays) = prepare_ray_queries(mut b, mut g.keeper, stage.stage[0u64].painter.traced_scene(), without)
     stage.mesh_tracing_enabled = enabled
     stage.mesh_tracing_scene_json = move scene_json
     stage.ray_scene = move rays
@@ -4266,7 +4336,7 @@ priv fn LiveWindowPicture.can_keep_pair(
     !plan.streamed && plan.scenes.len() >= 2u64 && project.game.videos.is_empty()
 }
 
-priv fn LiveWindowPicture.inactive_group(g: LiveWindowPicture) -> u32 {
+fn LiveWindowPicture.inactive_group(g: LiveWindowPicture) -> u32 {
     if g.keeper.dev.current_group()==1u32 { 2u32 } else { 1u32 }
 }
 
@@ -4282,7 +4352,7 @@ fn PlaySession.can_archive_menu(s: PlaySession) -> bool {
 
 /// The displayed stage remains interactive up to the handoff. Retire only
 /// the least recently displayed stage through the next normal submission.
-priv fn LiveWindowPicture.evict_parked(mut g: LiveWindowPicture) -> bool needs { pe.ffi.wgpu.WgpuRaw } {
+fn LiveWindowPicture.evict_parked(mut g: LiveWindowPicture) -> bool needs { pe.ffi.wgpu.WgpuRaw } {
     let .Some(held) = move g.parked.take() else { return false }
     ResidentLevel.close(move held, mut g.keeper)
     let group = g.inactive_group()
@@ -4427,7 +4497,6 @@ priv fn LiveWindowPicture.measure_transfer(picture: LiveWindowPicture, mut sessi
     if !picture.scene.stage.is_empty() { session.live_transfer = picture.scene.stage[0u64].feed.virtual_transfer() }
 }
 
-
 priv fn DesktopVideo.feedback(mut v: DesktopVideo, frame: u32, interval_ns: u64, refresh_hz: f32, gpu: Vec<f32>, timestamps: bool, shown: LiveWindowPicture) {
     v.frame = frame
     v.cadence.display_rate(refresh_hz.to_f64())
@@ -4443,7 +4512,7 @@ priv fn DesktopVideo.feedback(mut v: DesktopVideo, frame: u32, interval_ns: u64,
     v.pacing.update(frame, memory, gpu, timestamps, v.cadence.selected)
 }
 
-priv fn LiveWindowPicture.close(move g: LiveWindowPicture) needs { pe.ffi.wgpu.WgpuRaw } {
+fn LiveWindowPicture.close(move g: LiveWindowPicture) needs { pe.ffi.wgpu.WgpuRaw } {
     let LiveWindowPicture { keeper, scene, stage_files, parked, .. } = move g
     scene.close_all_videos(mut keeper)
     if move parked is .Some(saved) { ResidentLevel.close(move saved, mut keeper) }
@@ -4525,11 +4594,11 @@ priv fn prepare_ray_queries(
     mut b: NativeGpuBackend,
     mut k: pe_render.Keeper,
     traced: pe_render.TracedScene,
-    compact: bool,
+    without: Option<str>,
 ) -> (bool, Option<str>, Option<pe_render.RayScene>) needs { pe.ffi.wgpu.WgpuRaw } {
-    let enabled = !compact && traced.rows > 0u64 && traced.mesh.tree > 0u32
-    let scene_json: Option<str> = .Some(traced.mesh.summary(traced.rows, traced.capacity, compact, .None, traced.refits))
-    if !b.ray_choice.probes() || compact {
+    let enabled = without is .None && traced.rows > 0u64 && traced.mesh.tree > 0u32
+    let scene_json: Option<str> = .Some(traced.mesh.summary(traced.rows, traced.capacity, !(without is .None), without, traced.refits))
+    if !b.ray_choice.probes() || without is .Some(_) {
         return (enabled, scene_json, .None)
     }
     // 1. Validate hardware ray-query probe shader (also exercises `PSYCHOENGINE_RAY_QUERY=fail-pipeline`).
@@ -4645,7 +4714,7 @@ priv linear struct OpenedBackend {
 priv fn open_window_graphics(
     move choices: BackendChoices, surf: pe.ffi.sdl3.PeSdlSurfaceHandles,
     ray_switch: pe_render.RaySwitch, root: str, project: world.Project,
-    a: Option<view world.Arcade>, size: [u32; 2], profile: Option<str>,
+    a: Option<view world.Arcade>, size: [u32; 2], wish: PictureWish,
     pretend_mib: Option<u32>, scripted: bool, planar: bool,
     plugins: Option<view pe_stock.DesktopPluginSet> = .None,
 ) -> Result<OpenedBackend, str> needs {
@@ -4670,7 +4739,7 @@ priv fn open_window_graphics(
             continue
         }
         b.launch.device = std.perf.now_ns()
-        let pair = match move LiveWindowPicture.open_project(root, project, mut b, a, size, profile, pretend_mib, scripted, planar, plugins) {
+        let pair = match move LiveWindowPicture.open_project(root, project, mut b, a, size, wish, pretend_mib, scripted, planar, plugins) {
             .Ok(value) => move value
             .Err(why) => {
                 b.close()
@@ -4775,7 +4844,7 @@ priv fn LiveWindowPicture.open_sealed(
     mut backend: NativeGpuBackend,
     a: world.Arcade,
     size: [u32; 2],
-    profile: Option<str>,
+    wish: PictureWish,
     pretend_mib: Option<u32>,
     scripted: bool,
     plugins: Option<view pe_stock.DesktopPluginSet> = .None,
@@ -4783,14 +4852,14 @@ priv fn LiveWindowPicture.open_sealed(
     shared_forward: u32 = 0u32,
 ) -> Result<OpenedWindowPicture,str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
     let LiveSealedScene { manifest, pack, level } = move prepared
-    let rp = resolve_desktop_pools(backend, pack.project, profile, scripted)
+    let rp = resolve_desktop_pools(backend, pack.project, wish, scripted)
     let limits = rp.limits
     let pools = DesktopPoolControl.new(rp.asked, rp.live, .Some(move rp.card), pretend_mib)
     pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
     let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
     let _ = keeper.dev.set_allocation_group(1u32)
-    let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), !rp.choice.tier.is_compact())
-    let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.choice.tier.is_compact())
+    let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), rp.traces)
+    let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.untraced)
     let hair_assets = pe_codec.SortedMap.new<Vec<u8>>()
     // #if pe-hair
     hair_assets = if source_root.is_empty() {
@@ -4803,7 +4872,7 @@ priv fn LiveWindowPicture.open_sealed(
     let opts = pe_stage.SceneOptions {
         gpu_cloth: true, drawn: size, shown: size, tier: rp.choice.tier, binding: backend.largest_binding(),
         pages: .Some(rp.live.geometry_budget),
-        notes: backend.material_notes(),
+        notes: backend.material_notes(), traces: rp.traces,
         shared_forward,
     }
     let pack_lacks = issue_lines(pack.issues)
@@ -4850,17 +4919,17 @@ priv fn LiveWindowPicture.reload_live(
     let plugins_opt: Option<view pe_stock.DesktopPluginSet> = match session.run {
         .Some(r) => .Some(r.plugins), .None => .None
     }
-    let profile = session.settings.profile()
+    let wish = session.wish()
     let pretend = shown.pools.pretend_mib
     let rebuilt = match move staged {
         .Some(pack) => {
             let .Some(a) = active else { return .Err("No active game for the new scene") }
-            LiveWindowPicture.open_sealed(move pack,mut backend,a,size,profile,pretend,scripted,plugins_opt,
+            LiveWindowPicture.open_sealed(move pack,mut backend,a,size,wish,pretend,scripted,plugins_opt,
                 "",pe_stage.shared_level_forward(session.launch_template(project)))?
         }
         .None => {
             let proj = session.launch_template(project)
-            LiveWindowPicture.open_project(session.root,proj,mut backend,active,size,profile,pretend,scripted,session.ui.surface.package.config.plane is .Some(_),plugins_opt)?
+            LiveWindowPicture.open_project(session.root,proj,mut backend,active,size,wish,pretend,scripted,session.ui.surface.package.config.plane is .Some(_),plugins_opt)?
         }
     }
     let OpenedWindowPicture { picture: next_pic, lacks: _ } = move rebuilt
@@ -4886,7 +4955,7 @@ priv fn LiveWindowPicture.open_project(
     mut backend: NativeGpuBackend,
     a_opt: Option<view world.Arcade>,
     size: [u32; 2],
-    profile: Option<str>,
+    wish: PictureWish,
     pretend_mib: Option<u32>,
     scripted: bool,
     planar: bool,
@@ -4894,7 +4963,7 @@ priv fn LiveWindowPicture.open_project(
 ) -> Result<OpenedWindowPicture, str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
     let active_level = desktop_active_level_id(project, a_opt)
     if planar {
-        let rp=resolve_desktop_pools(backend,project,profile,scripted)
+        let rp=resolve_desktop_pools(backend,project,wish,scripted)
         let limits=rp.limits
         let pools=DesktopPoolControl.new(rp.asked,rp.live,.Some(move rp.card),pretend_mib)
         pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
@@ -4915,7 +4984,7 @@ priv fn LiveWindowPicture.open_project(
         let sealed_err = ""
         match move prepare_live_sealed_scene(root, project, a_opt, backend.texture_format()) {
             .Ok(prepared) => {
-                match move LiveWindowPicture.open_sealed(move prepared, mut backend, a, size, profile, pretend_mib, scripted,
+                match move LiveWindowPicture.open_sealed(move prepared, mut backend, a, size, wish, pretend_mib, scripted,
                     plugins, "", pe_stage.shared_level_forward(project)) {
                     .Ok(opened) => return .Ok(move opened)
                     .Err(why) => sealed_err = why
@@ -4929,15 +4998,16 @@ priv fn LiveWindowPicture.open_project(
             let scoped = project.clone_project()
             let world_txt = desktop_world_text(root)
             desktop_scope_project_for_level(mut scoped, a_opt, world_txt, active_level, true)
-            let rp = resolve_desktop_pools(backend, scoped, profile, scripted)
+            let rp = resolve_desktop_pools(backend, scoped, wish, scripted)
             let (picture, _, lacks) = opening_picture(root, scoped, backend, rp.choice.tier, size[0u64], size[1u64])
+            picture.traces = rp.traces
             if !sealed_err.is_empty() { lacks.push("sealed stage fallback: ${sealed_err}") }
             let limits = rp.limits
             let pools = DesktopPoolControl.new(rp.asked, rp.live, .Some(move rp.card), pretend_mib)
             pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
             let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
-            let traced_fb1 = if !rp.choice.tier.is_compact() { pe_render.TracedScene.new(picture.scenery, picture.models) } else { pe_render.TracedScene.none() }
-            let (mt_en1, mt_sc1, mt_rq1) = prepare_ray_queries(mut backend, mut keeper, traced_fb1, rp.choice.tier.is_compact())
+            let traced_fb1 = if rp.traces { pe_render.TracedScene.new(picture.scenery, picture.models) } else { pe_render.TracedScene.none() }
+            let (mt_en1, mt_sc1, mt_rq1) = prepare_ray_queries(mut backend, mut keeper, traced_fb1, rp.untraced)
             let scene = ShownScene.open(mut keeper, move picture)?
             scene.mesh_tracing_enabled = mt_en1
             scene.mesh_tracing_scene_json = move mt_sc1
@@ -4961,14 +5031,14 @@ priv fn LiveWindowPicture.open_project(
     if a_opt is .Some(a) {
         match move cooked_scene(root, move read, backend.texture_format()) {
             .Ok((pack, files, lacks)) => {
-                let rp = resolve_desktop_pools(backend, pack.project, profile, scripted)
+                let rp = resolve_desktop_pools(backend, pack.project, wish, scripted)
                 let limits = rp.limits
                 let pools = DesktopPoolControl.new(rp.asked, rp.live, .Some(move rp.card), pretend_mib)
                 pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
                 let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
                 let _ = keeper.dev.set_allocation_group(1u32)
-                let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), !rp.choice.tier.is_compact())
-                let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.choice.tier.is_compact())
+                let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), rp.traces)
+                let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.untraced)
                 let hair_assets = pe_codec.SortedMap.new<Vec<u8>>()
                 // #if pe-hair
                 hair_assets = desktop_load_project_hair_assets(root, pack.project)
@@ -4976,7 +5046,7 @@ priv fn LiveWindowPicture.open_project(
                 let opts = pe_stage.SceneOptions {
                     gpu_cloth: true, drawn: size, shown: size, tier: rp.choice.tier, binding: backend.largest_binding(),
                     pages: .Some(rp.live.geometry_budget),
-                    notes: backend.material_notes(),
+                    notes: backend.material_notes(), traces: rp.traces,
                     shared_forward: pe_stage.shared_level_forward(project),
                 }
                 match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins, move hair_assets) {
@@ -5017,14 +5087,15 @@ priv fn LiveWindowPicture.open_project(
     // A static opening picture suffices only when there is no running simulation.
     let scoped_fb = project.clone_project()
     desktop_scope_project_for_level(mut scoped_fb, a_opt, raw_game, active_level, true)
-    let rp = resolve_desktop_pools(backend, scoped_fb, profile, scripted)
+    let rp = resolve_desktop_pools(backend, scoped_fb, wish, scripted)
     let (picture, _, lacks) = opening_picture(root, scoped_fb, backend, rp.choice.tier, size[0u64], size[1u64])
+    picture.traces = rp.traces
     let limits = rp.limits
     let pools = DesktopPoolControl.new(rp.asked, rp.live, .Some(move rp.card), pretend_mib)
     pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
     let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
-    let traced_fb2 = if !rp.choice.tier.is_compact() { pe_render.TracedScene.new(picture.scenery, picture.models) } else { pe_render.TracedScene.none() }
-    let (mt_en2, mt_sc2, mt_rq2) = prepare_ray_queries(mut backend, mut keeper, traced_fb2, rp.choice.tier.is_compact())
+    let traced_fb2 = if rp.traces { pe_render.TracedScene.new(picture.scenery, picture.models) } else { pe_render.TracedScene.none() }
+    let (mt_en2, mt_sc2, mt_rq2) = prepare_ray_queries(mut backend, mut keeper, traced_fb2, rp.untraced)
     let scene = ShownScene.open(mut keeper, move picture)?
     scene.mesh_tracing_enabled = mt_en2
     scene.mesh_tracing_scene_json = move mt_sc2
@@ -5173,6 +5244,10 @@ priv fn LiveWindowPicture.show(
             let _ = g.scene.tick_and_present_videos(mut g.keeper, r.state.tick, size, g.scene.planar)
         }
     }
+    if g.scene.prepares_later() && session.run is .Some(r) {
+        let wishes = g.scene.wishes ?? LaterWishes.of(r)
+        g.scene.prepare_later(mut g.keeper, wishes)?
+    }
     let before=g.scene.apply_view(session.presentation_lens())
     let reduce=!g.scene.menu && interface.j_get_flag(session.ui.viewport_preferences,"reducedMotion")
     let draw=if g.scene.planar { Result<(),str>.Ok(()) } else { match session.run {
@@ -5216,6 +5291,8 @@ priv fn LiveWindowPicture.send(mut g: LiveWindowPicture, b: NativeGpuBackend, di
     // batch off the surface until its separate window copy.
     let last = if display { g.keeper.dev.submit_serial } else { 0u32 }
     let (status, report) = send_stream(ctx, mut g.keeper, .Some(last))
+    g.scene.compiling = report.pipelines_open
+    if g.scene.frames_drawn > 1u32 { g.scene.programs_awaited += report.pipelines_awaited }
     if status == 0i32 && report.validation_errors == 0u32 { return .Ok(()) }
     if b.is_device_lost() { return .Err("the graphics card was lost: ${last_words(ctx)}") }
     .Err("the graphics card refused the picture (status ${status}, ${report.validation_errors} errors): ${last_words(ctx)}")
@@ -5310,6 +5387,8 @@ needs {
     let session = PlaySession.open(root, read, data, build_id, started_ns, std.sys.Env.var("ENGINE_HOME"), dev_game)
     session.settings.profile_override = cli.profile.clone()
     session.launch_seed = LaunchSeed.for_window()
+    // It ends with every save on disk, on whatever way this function is left.
+    defer { PlaySession.release(move session) }
     // Load typed project code before acquiring a window. A failed load must
     // prevent the player from running a different script at the same path.
     let _ = session.attach_compiled_game()?
@@ -5405,7 +5484,7 @@ needs {
     let window_ready = std.perf.now_ns()
     let installed = match move open_window_graphics(
         BackendChoices.read(window.surface.kind), window.surface, ray_switch, root, project_copy,
-        arcade_opt, size, session.settings.profile(), cli.graphics_memory_mib, !(cli.script is .None),
+        arcade_opt, size, session.wish(), cli.graphics_memory_mib, !(cli.script is .None),
         session.ui.surface.package.config.plane is .Some(_), plugins_opt,
     ) {
         .Ok(value) => move value
@@ -5471,6 +5550,7 @@ needs {
     // #endif pe-network
 
     let tick_worker = DesktopTickWorker.start()
+    if session.saving.start() is .Err(why) { std.sys.Stdio.eprintln("player-desktop: ${why}. Saves are written between two pictures.") }
     let exit_code = play_until_closed_session(
         cli, project_copy, started_ns,
         mut window, mut backend, mut shown, mut devices, mut hold, mut session, mut speaker,
@@ -5485,7 +5565,9 @@ needs {
     // Clean or failure shutdown: flush stored ops, persist placement, dump WAV if requested, close session.
     let now_end = std.perf.now_ns()
     if session.mode != "failure" {
+        let limit = WriteLimit.start(CLOSING_WRITE_NS, true)
         flush_desktop_ops(mut session, project_copy, mut devices, mut speaker, now_end, true)
+        let _ = WriteLimit.end(move limit)
     }
     if cli.audio_dump is .Some(dump_path) {
         speaker.tend(std.perf.now_ns())
@@ -5501,9 +5583,10 @@ needs {
     // #if pe-network
     session.close_multiplayer_client()
     // #endif pe-network
-    if session.mode != "failure" {
-        session.close(mut devices, now_end)
-    }
+    let limit = WriteLimit.start(CLOSING_WRITE_NS, true)
+    if session.mode != "failure" { session.close(mut devices, now_end) }
+    else { session.saving.settle() }
+    let _ = WriteLimit.end(move limit)
     LiveWindowPicture.close(move shown)
     backend.close()
     // The sound ends before SDL does, whatever became of the game.
@@ -5538,7 +5621,7 @@ priv fn apply_ui_actions(
         } else if act.starts_with("save:") {
             let b: [u8] = act
             let slot = std.text.from_utf8_lossy(b[5u64..b.len()])
-            let _ = session.save_slot(slot, now_ns)
+            if session.ask_save(slot) is .Err(why) { session.ui.notice = why }
         } else if act.starts_with("load:") {
             let b: [u8] = act
             let slot = std.text.from_utf8_lossy(b[5u64..b.len()])
@@ -5823,10 +5906,10 @@ needs {
                     warm.key == session.live_current.picture_key() && a_view_op is .Some(a) &&
                     warm.take_level(cur_level_op) is .Some(prepared) {
                     let source=if session.live_current.sealed { "" } else { session.root.clone() }
-                    LiveWindowPicture.open_sealed(move prepared, mut backend, a, sz_op, session.settings.profile(), saved_pretend, scripted,
+                    LiveWindowPicture.open_sealed(move prepared, mut backend, a, sz_op, session.wish(), saved_pretend, scripted,
                         plugins_op, source, pe_stage.shared_level_forward(active_proj_op))
                 } else {
-                    LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_op)
+                    LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.wish(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_op)
                 }
                 match move rebuilt_op {
                     .Ok(rebuilt) => {
@@ -5986,7 +6069,7 @@ needs {
                 let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(backend.wgpu_ctx, 0u64, 50u32)
                 let active_proj_lvl = session.launch_template(project)
                 let plugins_lvl: Option<view pe_stock.DesktopPluginSet> = match session.run { .Some(r) => .Some(r.plugins), .None => .None }
-                match move LiveWindowPicture.open_project(session.root, active_proj_lvl, mut backend, a_view_lvl, sz_lvl, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_lvl) {
+                match move LiveWindowPicture.open_project(session.root, active_proj_lvl, mut backend, a_view_lvl, sz_lvl, session.wish(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_lvl) {
                     .Ok(rebuilt) => {
                         let OpenedWindowPicture { picture: next_pic, lacks: lvl_lacks } = move rebuilt
                         for li in 0u64..lvl_lacks.len() {
@@ -6139,7 +6222,7 @@ needs {
                     let a_view: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
                     let reopened = match move open_window_graphics(
                         move choices, window.surface, saved_ray_switch, session.root, project, a_view,
-                        sz, session.settings.profile(), shown.pools.pretend_mib, scripted,
+                        sz, session.wish(), shown.pools.pretend_mib, scripted,
                         session.ui.surface.package.config.plane is .Some(_),
                     ) {
                         .Ok(value) => move value
@@ -6361,675 +6444,3 @@ fn PlayerUi.script_input(
     }
     (false,.Some(o.finish()))
 }
-
-test "resident level pair accounts for both stages and keeps headroom" {
-    let k = pe_render.Keeper.new(640u32, 360u32, 6144u64 * 1048576u64)
-    k.bytes = [75498912u64, 0u64, 336108612u64, 412623648u64]
-    assert room_for_resident(k, 6144u32, true)
-    assert !room_for_resident(k, 1024u32, true)
-    k.limits.own[2] = 512u64 * 1048576u64
-    assert !room_for_resident(k, 6144u32, true)
-    assert room_for_resident(k, 6144u32, false)
-    k.limits.card = 860u64 * 1048576u64
-    assert !room_for_resident(k, 6144u32, false)
-}
-
-test "resident level pair counts parked shadow copies once until submit" {
-    let k = pe_render.Keeper.new(640u32, 360u32, 6144u64 * 1048576u64)
-    k.bytes = [111849760u64, 0u64, 336108612u64, 320549908u64]
-    k.limits.own[2] = 1207959552u64
-    let copies = k.buffer(.Shadows, "transient depth copies", 335544320u64, gpu.BUF_COPY_SRC)?
-    assert k.bytes[2]==671652932u64 && !room_for_resident(k, 6144u32, true)
-    let billed = k.on_card()
-    k.release_buffer(.Shadows, copies)
-    k.release_buffer(.Shadows, copies)
-    assert k.on_card()==billed && k.bytes[2]==671652932u64
-    assert k.retained_bytes()[2]==336108612u64 && room_for_resident(k, 6144u32, true)
-    k.limits.own[2] = 1007761543u64
-    assert !room_for_resident(k, 6144u32, true)
-    k.limits.own[2] = 1207959552u64
-    assert !room_for_resident(k, 1536u32, true)
-    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
-    assert k.on_card()==billed && k.retained_bytes()==k.bytes && k.bytes[2]==336108612u64
-    assert room_for_resident(k, 6144u32, true)
-}
-
-test "resident level pair rejects stale builds, reloads, other levels, resize and budget changes" {
-    provide { pe.ffi.wgpu.WgpuRaw } {
-        let k = pe_render.Keeper.new(640u32, 360u32, 6144u64 * 1048576u64)
-        let budgets = pe_render.resolve_render_budgets(.High, pe_render.BudgetOverrides.none(), 8192u32)
-        let smaller = pe_render.resolve_render_budgets(.High, pe_render.BudgetOverrides.none(), 4096u32)
-        let size = [640u32, 360u32]
-        let held = ResidentLevel { id:"b", scene:ShownScene.open_plane(), files:.None, copy:.None, size, build:"one", budgets }
-        assert held.current("b", "one", size, budgets, false)
-        assert !held.current("a", "one", size, budgets, false)
-        assert !held.current("b", "two", size, budgets, false)
-        assert !held.current("b", "one", size, budgets, true)
-        assert !held.current("b", "one", [1280u32, 720u32], budgets, false)
-        assert !held.current("b", "one", size, smaller, false)
-        ResidentLevel.close(move held, mut k)
-    }
-}
-
-// #if pe-ui
-test "resident level pair keeps the live glyph texture and resets at tick zero" {
-    provide { pe.ffi.wgpu.WgpuRaw } {
-        let .Ok(phys) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
-        let a = world.Arcade.bare(move phys, world.Terrain.flat(0.0f32), -100.0f32, world.SdkStore.new("t"))
-        let budgets = pe_render.resolve_render_budgets(.High, pe_render.BudgetOverrides.none(), 8192u32)
-        let limits = pe_render.PoolLimits.shared(6144u64 * 1048576u64)
-        let size = [640u32, 360u32]
-        let g = LiveWindowPicture {
-            limits, pools: DesktopPoolControl.new(budgets, budgets, .None, .None)
-            keeper: pe_render.Keeper.within(size[0], size[1], limits)
-            stage_files: .None, copy: .None, scene: ShownScene.open_plane(), size: SizeWatch.of(size), shown_level: "a"
-        }
-        g.keeper.bytes = [10u64, 20u64, 30u64, 40u64]
-        g.scene.ticks = 121u32
-        g.scene.frames_drawn = 77u32
-        g.keeper.dev.begin_frame()
-        let .Ok(ui) = (try pe_ui.UiOverlayPipelines.create(mut g.keeper.dev, 128u32, 128u32, 1u32, 64u64)) else {
-            LiveWindowPicture.close(move g); assert false; return
-        }
-        let glyph_id = ui.glyph_img.id
-        g.scene.ui_pipe = .Some(move ui)
-        let second = ResidentLevel { id:"b", scene:ShownScene.open_plane(), files:.None, copy:.None, size, build:"one", budgets }
-        g.swap_resident(move second, a, 0u32)
-        assert g.shown_level == "b" && g.scene.ticks == 0u32 && g.scene.frames_drawn == 0u32
-        assert g.scene.ui_pipe is .Some(live_ui) && live_ui.glyph_img.id == glyph_id
-        for i in 0u32..101u32 {
-            g.scene.fresh = false
-            g.scene.ticks = i + 1u32
-            match move g.parked.take() {
-                .Some(saved) => g.swap_resident(move saved, a, 0u32)
-                .None => { assert false }
-            }
-            assert g.scene.ticks == 0u32 && g.scene.fresh && g.keeper.total() == 100u64
-            assert g.scene.ui_pipe is .Some(live) && live.glyph_img.id == glyph_id
-            assert g.parked is .Some(held) && held.scene.ui_pipe is .None
-            assert g.shown_level == (if i % 2u32 == 0u32 { "a" } else { "b" })
-        }
-        assert g.shown_level == "a" && g.scene.frames_drawn == 77u32
-        let active = g.keeper.dev.current_group()
-        let other = g.inactive_group()
-        let active_buffer: Option<pe_gpu_abi.Buffer> = try g.keeper.buffer(.Geometry,"displayed",64u64,gpu.BUF_COPY_SRC)
-        let .Some(stays) = active_buffer else {
-            LiveWindowPicture.close(move g); assert false; return
-        }
-        let _ = g.keeper.dev.set_allocation_group(other)
-        let parked_buffer: Option<pe_gpu_abi.Buffer> = try g.keeper.buffer(.Geometry,"parked",128u64,gpu.BUF_COPY_SRC)
-        let .Some(cold) = parked_buffer else {
-            LiveWindowPicture.close(move g); assert false; return
-        }
-        let _ = g.keeper.dev.set_allocation_group(active)
-        assert g.keeper.release_group(0u32)==0u64 && g.keeper.release_group(active)==0u64
-        assert g.evict_parked() && g.shown_level=="a" && g.parked is .None
-        assert g.keeper.bytes[1]==212u64 && g.keeper.retained_bytes()[1]==84u64
-        let .Ok(_) = (try g.keeper.submit(pe_gpu_abi.CommandEncoder.new())) else {
-            LiveWindowPicture.close(move g); assert false; return
-        }
-        assert !g.keeper.dev.leases.is_live(cold.lease) && g.keeper.dev.leases.is_live(stays.lease)
-        assert g.scene.ui_pipe is .Some(active_ui) && g.keeper.dev.leases.is_live(active_ui.glyph_img.lease)
-        let third = ResidentLevel { id:"c", scene:ShownScene.open_plane(), files:.None, copy:.None, size, build:"one", budgets }
-        g.swap_resident(move third, a, 0u32)
-        assert g.shown_level=="c" && g.parked is .Some(recent) && recent.id=="a"
-        assert g.scene.ui_pipe is .Some(switched_ui) && switched_ui.glyph_img.id==glyph_id
-        LiveWindowPicture.close(move g)
-    }
-}
-// #endif pe-ui
-
-test "w12c6_desktop_play_session_enhanced_input_auto_bind_and_step" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
-        let root = "tests/fixtures/bell-yard"
-        let read = read_folder(root)
-        let ctx_json = "[{\"id\":\"gameplay\",\"priority\":0,\"autoEnable\":true,\"actions\":[{\"name\":\"throw\",\"valueKind\":\"digital\",\"triggers\":[\"pressed\"]}],\"mappings\":[{\"action\":\"throw\",\"source\":\"throw\"}]}]"
-        let .Ok(ctx_val) = (try std.json.Value.parse(ctx_json)) else { assert false; return }
-        let issues = Vec.new<world.Issue>()
-        read.project.game.input_contexts = world.read_input_contexts(ctx_val, "game.inputContexts", mut issues)
-        assert issues.is_empty() && read.project.game.input_contexts.len() == 1u64
-
-        let proj_copy = read.project.clone_project()
-        let data_dir = "/tmp/pe-w12c6-enh-input"
-        std.sys.Fs.make_dir_all(data_dir) catch { _ => { assert false; return } }
-        defer {
-            match try std.sys.Fs.remove_tree(data_dir) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
-        }
-        let session = PlaySession.open(root, read, data_dir, "w12c6-test", 1_000_000_000u64)
-        assert session.has_started()
-
-        let devices = DeviceInput.new(controls_of(proj_copy), true)
-        assert devices.bind_project_enhanced_contexts(proj_copy)
-        assert devices.enhanced is .Some(_)
-
-        let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
-        defer { SoundOutput.close(move speaker) }
-        session.begin_sound(mut speaker)
-
-        // Press Space: a 0-tick render frame must NOT advance enhanced input.
-        let one_tick_ns: u64 = 16_666_667u64
-        devices.input.key_down("Space", world.Modifiers.none())
-        let n0 = session.step_turn(0u64, mut devices, false, mut speaker, 1_005_000_000u64)
-        assert n0 == 0u32 && devices.enhanced_tick == 0u32
-
-        // Tick 1: Space pressed -> Enhanced Input evaluates tick 1 and triggers `throw`!
-        let n1 = session.step_turn(one_tick_ns, mut devices, false, mut speaker, 1_020_000_000u64)
-        assert n1 == 1u32 && devices.enhanced_tick == 1u32
-        let .Some(enh1) = devices.enhanced else { assert false; return }
-        let .Some(st1) = enh1.get(0u32) else { assert false; return }
-        assert st1.event("throw") == .Triggered
-
-        // Tick 2 while Space remains held: `pressed` trigger must NOT re-fire!
-        let n2 = session.step_turn(one_tick_ns, mut devices, false, mut speaker, 1_040_000_000u64)
-        assert n2 == 1u32 && devices.enhanced_tick == 2u32
-        let .Some(enh2) = devices.enhanced else { assert false; return }
-        let .Some(st2) = enh2.get(0u32) else { assert false; return }
-        assert st2.event("throw") == .None
-        session.close(mut devices, 1_060_000_000u64)
-    }
-}
-
-// #if pe-network
-test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
-        let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
-            pe.ffi.net_tls.loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32,
-        ) else {
-            assert false
-            return
-        }
-        defer { srv.close() }
-        assert srv.local_port != 0u16
-
-        let root = "tests/fixtures/first-game"
-        let read = read_folder(root)
-        let data_dir = "/tmp/pe-w12c6-mp-quic"
-        std.sys.Fs.make_dir_all(data_dir) catch { _ => { assert false; return } }
-        defer {
-            match try std.sys.Fs.remove_tree(data_dir) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
-        }
-        let session = PlaySession.open(root, read, data_dir, "w12c6-mp", 2_000_000_000u64)
-        assert session.has_started()
-
-        let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
-        defer { SoundOutput.close(move speaker) }
-        session.begin_sound(mut speaker)
-
-        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", 1u16, mut speaker, "crate") is .Ok(())
-        defer { session.close_multiplayer_client() }
-
-        // Complete QUIC handshake and observe client's `"hello"` datagram on the server!
-        let srv_conn_id: u64 = 0u64
-        let saw_hello = false
-        for _ in 0u32..800u32 {
-            let _ = srv.poll(16u32)
-            let _ = session.pump_multiplayer_transport(mut speaker, 10u32)
-            if srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                srv_conn_id = rx.conn_id
-                let txt = std.text.from_utf8_lossy(rx.data.view_of())
-                if txt.contains("\"type\":\"hello\"") {
-                    saw_hello = true
-                    break
-                }
-            }
-        }
-        assert saw_hello && srv_conn_id != 0u64
-
-        // Predict a local multiplayer tick and queue 960 samples of 48 kHz mic PCM -> pump QUIC!
-        assert session.predict_multiplayer_tick("{}", mut speaker) is .Ok(1u32)
-        let mic: [f32; 960] = [0.0f32; 960]
-        for i in 0u64..960u64 {
-            mic[i] = 0.35f32 * std.f32.sin(6.2831853f32 * 440.0f32 * i.to_f32() / 48000.0f32)
-        }
-        assert session.queue_voip_mic_pcm(mic)
-
-        let saw_input = false
-        let saw_voip = false
-        for _ in 0u32..400u32 {
-            let _ = session.pump_multiplayer_transport(mut speaker, 20u32)
-            let _ = srv.poll(16u32)
-            while srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                let d = rx.data.view_of()
-                if d.len() >= 16u64 && d[0u64] == pe_network.VOIP_MAGIC_0 && d[1u64] == pe_network.VOIP_MAGIC_1 && d[2u64] == pe_network.VOIP_MAGIC_2 && d[3u64] == pe_network.VOIP_MAGIC_3 {
-                    saw_voip = true
-                } else if std.text.from_utf8_lossy(d).contains("\"type\":\"input\"") {
-                    saw_input = true
-                }
-            }
-            if saw_input && saw_voip { break }
-        }
-        assert saw_input && saw_voip
-
-        // Server sends back an authoritative JSON snapshot + a remote-seat spatial VOIP wire packet!
-        let auth_json = "{\"type\":\"authority\",\"tick\":1,\"ackSeq\":1,\"digest\":\"${session.digest()}\",\"poses\":{\"crate\":{\"at\":[0.0,3.95,0.0],\"rotation\":[0.0,0.0,0.0,1.0]}}}"
-        let auth_bytes: [u8] = auth_json
-        assert srv.send_datagram(srv_conn_id, auth_bytes) is .Ok(_)
-
-        let remote_cap = pe_network.VoipMicCapture.new(pe_network.VoipCaptureConfig.default(2u16))
-        let remote_pkts = remote_cap.push_sdl3_capture_pcm(mic)
-        assert !remote_pkts.is_empty()
-        let .Ok(voip_wire) = (try pe_network.encode_voip_packet(remote_pkts[0u64])) else { assert false; return }
-        assert srv.send_datagram(srv_conn_id, voip_wire.view_of()) is .Ok(_)
-
-        let reconciled_ok = false
-        let voip_rx_ok = false
-        for _ in 0u32..400u32 {
-            let _ = srv.poll(16u32)
-            let _ = session.pump_multiplayer_transport(mut speaker, 40u32)
-            if session.multiplayer is .Some(mp) {
-                reconciled_ok = mp.authority_frames_reconciled >= 1u64
-                voip_rx_ok = mp.voip_packets_recv >= 1u64
-            }
-            if reconciled_ok && voip_rx_ok { break }
-        }
-        assert reconciled_ok && voip_rx_ok
-
-        session.close_multiplayer_client()
-        assert session.multiplayer is .None
-    }
-}
-// #endif pe-network
-
-test "w12d3_desktop_standalone_input_contexts_without_play_controls_and_remap" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
-        let dir = "/tmp/pe-w12d3-standalone-ic"
-        let _ = try std.sys.Fs.remove_tree(dir)
-        std.sys.Fs.make_dir_all("${dir}/scenes") catch { _ => { assert false; return } }
-        std.sys.Fs.make_dir_all("${dir}/scripts") catch { _ => { assert false; return } }
-        std.sys.Fs.make_dir_all("${dir}/data") catch { _ => { assert false; return } }
-        defer {
-            match try std.sys.Fs.remove_tree(dir) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
-        }
-        // Authored with standalone `"inputContexts"` and ZERO legacy `play.controls`!
-        let game_json = r#"{
-            "schema": 1,
-            "id": "w12d3-standalone-ic",
-            "name": "W12D3 Standalone InputContexts",
-            "scene": "main",
-            "seed": 7,
-            "tickLimit": 120,
-            "rules": "game",
-            "environment": {},
-            "terrain": { "form": "flat" },
-            "play": { "state": {} },
-            "inputContexts": [
-                {
-                    "id": "standalone_play",
-                    "priority": 0,
-                    "autoEnable": true,
-                    "actions": [
-                        { "name": "Move", "valueKind": "axis2d" },
-                        { "name": "Jump", "valueKind": "digital", "triggers": ["pressed"] },
-                        { "name": "Fire", "valueKind": "digital", "triggers": ["pressed"] }
-                    ],
-                    "mappings": [
-                        { "action": "Move", "source": "KeyW", "modifiers": ["swizzleYXZ"] },
-                        { "action": "Move", "source": "KeyS", "modifiers": ["swizzleYXZ", "negate"] },
-                        { "action": "Move", "source": "KeyD" },
-                        { "action": "Move", "source": "KeyA", "modifiers": ["negate"] },
-                        { "action": "Jump", "source": "Space" },
-                        { "action": "Fire", "source": "Mouse0" }
-                    ]
-                }
-            ]
-        }"#
-        let scene_json = r#"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
-        let script_src = r#"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }
-"#
-        std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game_json)) catch { _ => { assert false; return } }
-        std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => { assert false; return } }
-        std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => { assert false; return } }
-
-        let read = read_folder(dir)
-        assert read.issues.is_empty()
-        assert read.project.game.input_contexts.len() == 1u64
-        // Confirm `desktop_control_layout` sees no legacy `play.controls` (`"null"`).
-        assert desktop_control_layout(dir, desktop_presentation(dir, read.project)) == "null"
-
-        let proj_copy = read.project.clone_project()
-        let session = PlaySession.open(dir, read, "${dir}/data", "w12d3-ic", 1_000_000_000u64)
-        assert session.has_started()
-
-        let devices = open_desktop_device_input(dir, proj_copy, "${dir}/data", session.game_id, true)
-        assert devices.layout == "null"
-        assert devices.input.plan.bindings.len() >= 6u64
-        assert devices.enhanced is .Some(_)
-
-        // Remapping a standalone inputContext key AND resetting MUST preserve all standalone bindings!
-        let remap_req = std.json.object()
-        remap_req.push("ref", interface.j_str("Space+"))
-        remap_req.push("key", interface.j_str("KeyF"))
-        assert devices.change_controls(remap_req.finish()) is .Ok(())
-        assert devices.input.plan.bindings.len() >= 6u64
-        assert devices.input.plan.mapping_json().contains("KeyF")
-        let reset_req = interface.j_set(interface.j_empty_obj(), "reset", interface.j_bool(true))
-        assert devices.change_controls(reset_req) is .Ok(())
-        assert devices.input.plan.bindings.len() >= 6u64
-        assert devices.input.plan.mapping_json().contains("Space")
-
-        let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
-        defer { SoundOutput.close(move speaker) }
-        session.begin_sound(mut speaker)
-
-        // Press physical KeyW + Space + Mouse0 -> drives DeviceInput + EnhancedInputSeats + Arcade!
-        let one_tick_ns: u64 = 16_666_667u64
-        devices.input.key_down("KeyW", world.Modifiers.none())
-        devices.input.key_down("Space", world.Modifiers.none())
-        devices.input.button_down(0u32, world.Modifiers.none())
-
-        let n1 = session.step_turn(one_tick_ns, mut devices, false, mut speaker, 1_020_000_000u64)
-        assert n1 == 1u32
-        assert devices.action_triggered(0u32, "Jump")
-        assert devices.action_triggered(0u32, "Fire")
-        let dev_mv = devices.action_value(0u32, "Move").as_axis2d()
-        assert dev_mv.y > 0.9f32 && std.f32.abs(dev_mv.x) < 1e-4f32
-
-        // Verify `world.Arcade.enhanced_input` inside `session.run` ALSO received the same physical input!
-        let .Some(run) = session.run else { assert false; return }
-        let .Some(arc_ei) = run.state.play.enhanced_input else { assert false; return }
-        let .Some(arc_s0) = arc_ei.view().get(0u32) else { assert false; return }
-        assert arc_s0.triggered("Jump")
-        assert arc_s0.triggered("Fire")
-        let arc_mv = arc_s0.value("Move").as_axis2d()
-        assert arc_mv.y > 0.9f32 && std.f32.abs(arc_mv.x) < 1e-4f32
-
-        session.close(mut devices, 1_050_000_000u64)
-    }
-}
-
-// #if pe-network
-test "w12d3_desktop_play_session_voip_mic_headless_safe_lifecycle" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
-        let root = "tests/fixtures/first-game"
-        let read = read_folder(root)
-        let data_dir = "/tmp/pe-w12d3-voip-mic"
-        let _ = try std.sys.Fs.remove_tree(data_dir)
-        std.sys.Fs.make_dir_all(data_dir) catch { _ => { assert false; return } }
-        defer {
-            match try std.sys.Fs.remove_tree(data_dir) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
-        }
-
-        // Verify `desktop_voip_mic_wanted` honors `play.network.voip: true`.
-        let voip_game = r#"{"schema":1,"id":"w12d3-voip-cfg","name":"W12D3 Voip","scene":"main","seed":1,"tickLimit":60,"rules":"","environment":{},"terrain":{"form":"flat"},"play":{"network":{"host":"127.0.0.1:9000","voip":true}}}"#
-        let voip_texts = world.ProjectTexts.new(voip_game)
-        let _ = voip_texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[]}"#)
-        let proj_voip = world.read_project_playable(voip_texts).project
-        if std.sys.Env.var("PE_VOIP_MIC") is .None {
-            assert desktop_voip_mic_wanted(proj_voip)
-        }
-
-        let session = PlaySession.open(root, read, data_dir, "w12d3-mic", 2_000_000_000u64)
-        assert session.has_started()
-        // Zero overhead when multiplayer is inactive.
-        assert !session.voip_mic_enabled && session.voip_mic is .None
-        assert session.poll_voip_mic() == 0u64
-        assert session.voip_mic is .None
-
-        let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
-            pe.ffi.net_tls.loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32,
-        ) else { assert false; return }
-        defer { srv.close() }
-
-        let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
-        defer { SoundOutput.close(move speaker) }
-        session.begin_sound(mut speaker)
-
-        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", 0u16, mut speaker, "crate") is .Ok(())
-        defer { session.close_multiplayer_client() }
-
-        // Headless-safe lazy mic open: never crashes when SDL audio isn't initialized or no mic exists.
-        let opened = session.enable_voip_mic()
-        assert session.voip_mic_enabled && session.voip_mic_tried
-        if !opened { assert session.voip_mic is .None }
-
-        // Polling mic + queueing explicit PCM -> pumps cleanly over QUIC!
-        let _ = session.poll_voip_mic()
-        let pcm: [f32; 960] = [0.0f32; 960]
-        for i in 0u64..960u64 {
-            pcm[i] = 0.25f32 * std.f32.sin(6.2831853f32 * 440.0f32 * i.to_f32() / 48000.0f32)
-        }
-        assert session.queue_voip_mic_pcm(pcm)
-        let saw_voip = false
-        for _ in 0u32..500u32 {
-            let _ = srv.poll(16u32)
-            let _ = session.pump_multiplayer_transport(mut speaker, 20u32)
-            while srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                let d = rx.data.view_of()
-                if d.len() >= 16u64 && d[0u64] == pe_network.VOIP_MAGIC_0 && d[1u64] == pe_network.VOIP_MAGIC_1 && d[2u64] == pe_network.VOIP_MAGIC_2 && d[3u64] == pe_network.VOIP_MAGIC_3 {
-                    saw_voip = true
-                }
-            }
-            if saw_voip { break }
-        }
-        assert saw_voip
-
-        // Clean shutdown closes any open AudioMic handle and resets VOIP mic state.
-        session.close_multiplayer_client()
-        assert session.multiplayer is .None
-        assert session.voip_mic is .None && !session.voip_mic_enabled && !session.voip_mic_tried
-    }
-}
-// #endif pe-network
-
-test "w12d3_desktop_graphless_project_ray_acoustics_spatial_mode" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
-        let dir = "/tmp/pe-w12d3-ray-audio"
-        let _ = try std.sys.Fs.remove_tree(dir)
-        std.sys.Fs.make_dir_all("${dir}/scenes") catch { _ => { assert false; return } }
-        std.sys.Fs.make_dir_all("${dir}/scripts") catch { _ => { assert false; return } }
-        std.sys.Fs.make_dir_all("${dir}/data") catch { _ => { assert false; return } }
-        defer {
-            match try std.sys.Fs.remove_tree(dir) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
-        }
-        let game_json = r#"{
-            "schema": 1,
-            "id": "w12d3-ray-audio",
-            "name": "W12D3 RayAcoustics Graphless",
-            "scene": "main",
-            "seed": 1,
-            "tickLimit": 60,
-            "rules": "game",
-            "environment": {},
-            "terrain": { "form": "flat" },
-            "play": {
-                "audio": {
-                    "reverb": 0.12,
-                    "spatialMode": "rayAcoustics",
-                    "cues": {
-                        "ping": { "wave": "sine", "hz": 520, "seconds": 0.2, "gain": 0.5, "bus": "effects" }
-                    }
-                }
-            }
-        }"#
-        let scene_json = r#"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
-        let script_src = r#"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }
-"#
-        std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game_json)) catch { _ => { assert false; return } }
-        std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => { assert false; return } }
-        std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => { assert false; return } }
-
-        let read = read_folder(dir)
-        assert read.issues.is_empty()
-        let proj_copy = read.project.clone_project()
-        let session = PlaySession.open(dir, read, "${dir}/data", "w12d3-audio", 1_000_000_000u64)
-        let plan = sounds_of_game(proj_copy)
-        assert plan.graph_plans.is_empty()
-        assert plan.spatial_mode == .Some(.AmbisonicsFoa)
-
-        let speaker = SoundOutput.open(.File, move plan, session.settings.sound)
-        defer { SoundOutput.close(move speaker) }
-        load_session_audio_files(mut speaker, dir, proj_copy, mut session)
-        assert speaker.here[0u64].mixer.spatial_mode != .Legacy
-        assert speaker.here[0u64].mixer.spatial_mode == .AmbisonicsFoa
-    }
-}
-
-// #if pe-network
-test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopback" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
-        let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
-            pe.ffi.net_tls.loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32,
-        ) else { assert false; return }
-        defer { srv.close() }
-
-        // Build a real `pe_network.RoomHostRuntime` mirroring `HostNetworkListener`'s `type:"input"` -> `type:"state"` protocol.
-        let s0 = pe_network.SeatConfig.default()
-        s0.axes.push("moveX")
-        s0.axes.push("moveY")
-        s0.entities.push("crate")
-        let cfg = pe_network.RoomConfig.default_with_seats([move s0], 1u32)
-        let sim = pe_network.SimWorld.new(1u32, pe_network.MAX_TICKS)
-        sim.add_entity(pe_network.SimEntity.new("crate", [0.0f32, 2.0f32, 0.0f32], .Some(0u32)))
-        let room = pe_network.Room.new(move cfg, pe_network.NetworkRules.new(), move sim)
-        let rt = pe_network.RoomHostRuntime.new("w12d3-loop", move room, pe_network.Lobby.new(false, .None, 0u64, 0u64), .None, "k-w12d3")
-
-        let root = "tests/fixtures/first-game"
-        let read = read_folder(root)
-        let data_dir = "/tmp/pe-w12d3-mp-loop"
-        let _ = try std.sys.Fs.remove_tree(data_dir)
-        std.sys.Fs.make_dir_all(data_dir) catch { _ => { assert false; return } }
-        defer {
-            match try std.sys.Fs.remove_tree(data_dir) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
-        }
-        let session = PlaySession.open(root, read, data_dir, "w12d3-loop", 3_000_000_000u64)
-        assert session.has_started()
-        let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
-        defer { SoundOutput.close(move speaker) }
-        session.begin_sound(mut speaker)
-
-        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", 0u16, mut speaker, "crate") is .Ok(())
-        defer { session.close_multiplayer_client() }
-
-        // Complete QUIC handshake and accept client's hello.
-        let got_hello = false
-        for _ in 0u32..800u32 {
-            let _ = srv.poll(16u32)
-            let _ = session.pump_multiplayer_transport(mut speaker, 10u32)
-            if srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                let txt = std.text.from_utf8_lossy(rx.data.view_of())
-                if txt.contains("\"type\":\"hello\"") {
-                    let _ = try rt.room.join("quic_seat_0", 0u32, pe_network.Impairment.default(), pe_network.Interest.default())
-                    let rep_b: [u8] = "{\"type\":\"hello\",\"bound\":true,\"ok\":true,\"transport\":\"quic-wt\",\"network\":\"w12d3-loop\"}"
-                    let _ = srv.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rep_b)
-                    got_hello = true
-                    break
-                }
-            }
-        }
-        assert got_hello
-
-        // Predict ticks 1 & 2 on Desktop -> send `type:"input"` -> RoomHostRuntime steps & replies `type:"state"` with `"entities"`!
-        assert session.predict_multiplayer_tick("{\"moveX\":1.0}", mut speaker) is .Ok(1u32)
-        assert session.predict_multiplayer_tick("{\"moveX\":1.0}", mut speaker) is .Ok(2u32)
-
-        let host_inputs: u64 = 0u64
-        let reconciled: u64 = 0u64
-        for step in 0u32..800u32 {
-            let _ = session.pump_multiplayer_transport(mut speaker, 20u32 + step)
-            let _ = srv.poll(16u32)
-            while srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                let txt = std.text.from_utf8_lossy(rx.data.view_of())
-                if (try std.json.Value.parse(txt)) is .Ok(v) && v.is_object() {
-                    if interface.j_get_str(v, "type") == .Some("input") {
-                        let seq_n = interface.j_get_u64(v, "seq") ?? 1u64
-                        let tick_n = (interface.j_get_u64(v, "tick") ?? (rt.room.tick().to_u64() + 1u64)).to_u32()
-                        let axes = pe_codec.SortedMap.new<i16>()
-                        if v.get_view("input") is .Some(iv) {
-                            if interface.j_get_f64(iv, "moveX") is .Some(mx) {
-                                let _ = axes.insert("moveX", std.f64.round(mx * 1000.0).to_i16())
-                            }
-                        }
-                        if (try rt.room.submit_input("quic_seat_0", tick_n, 0u32, move axes, .None, "{\"moveX\":1.0}")).is_ok() {
-                            let _ = try rt.room.advance(1u32, true)
-                            host_inputs += 1u64
-                            let ent = rt.room.server.world.entities[0u64]
-                            let state_j = "{\"type\":\"state\",\"tick\":${rt.room.tick()},\"ack\":${seq_n},\"digest\":\"${rt.room.server.world.digest()}\",\"entities\":[{\"id\":\"crate\",\"at\":[${pe_codec.fmt_f32_shortest(ent.translation[0u64])},${pe_codec.fmt_f32_shortest(ent.translation[1u64])},${pe_codec.fmt_f32_shortest(ent.translation[2u64])}],\"rotation\":[0,0,0,1]}]}"
-                            let sb: [u8] = state_j
-                            let _ = srv.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, sb)
-                        }
-                    }
-                }
-            }
-            if session.multiplayer is .Some(mp) {
-                reconciled = mp.authority_frames_reconciled
-            }
-            if host_inputs >= 2u64 && reconciled >= 2u64 { break }
-        }
-        assert host_inputs == 2u64
-        assert rt.room.tick() == 2u32
-        assert rt.room.server.world.entities[0u64].translation[0u64] > 0.0f32
-        assert reconciled >= 2u64
-        let .Some(mp_end) = session.multiplayer else { assert false; return }
-        let .Some(last_rec) = mp_end.last_reconcile else { assert false; return }
-        assert last_rec.ack_tick == 2u32 && last_rec.ack_seq == 2u64
-
-        session.close_multiplayer_client()
-    }
-}
-// #endif pe-network
-
-// #if pe-hair
-test "W13B-6: desktop_load_project_hair_assets loads stored HGRM hair blobs from .engine/blobs and assets/hair" {
-    provide { std.sys.SystemFs } {
-        let tmp = "/tmp/pe-desktop-w13b6-hair"
-        let _ = try std.sys.Fs.remove_tree(tmp)
-        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
-        assert (try std.sys.Fs.make_dir_all("${tmp}/.engine/blobs")).is_ok()
-        assert (try std.sys.Fs.make_dir_all("${tmp}/assets/hair")).is_ok()
-
-        let hgrm = Vec.filled<u8>(80u64, 0u8)
-        hgrm[0u64] = 72u8; hgrm[1u64] = 71u8; hgrm[2u64] = 82u8; hgrm[3u64] = 77u8
-        hgrm[4u64] = 1u8; hgrm[8u64] = 3u8; hgrm[12u64] = 9u8; hgrm[16u64] = 6u8
-        let dig = pe_codec.hex_encode(std.hash.blake3(hgrm.view_of()))
-        assert (try std.sys.Fs.write("${tmp}/.engine/blobs/${dig}", hgrm)).is_ok()
-
-        let hgrm2 = Vec.filled<u8>(80u64, 0u8)
-        hgrm2[0u64] = 72u8; hgrm2[1u64] = 71u8; hgrm2[2u64] = 82u8; hgrm2[3u64] = 77u8
-        hgrm2[4u64] = 1u8; hgrm2[8u64] = 4u8; hgrm2[12u64] = 12u8; hgrm2[16u64] = 8u8
-        assert (try std.sys.Fs.write("${tmp}/assets/hair/side_hair.hgrm", hgrm2)).is_ok()
-
-        let scene = world.SceneData.new("main")
-        let e = world.Entity.new("hero", "Hero")
-        let _ = e.custom_json.insert("hairGroom", r#"{"asset":"side_hair"}"#)
-        scene.entities.push(move e)
-        let proj = world.Project.new(world.Game.default("desk_hair", "Desk Hair"), move scene)
-        let _ = proj.assets.insert("hero_hair", world.Asset {
-            digest: dig.clone()
-            format: "hair"
-            source: "assets/data/${dig}.hair"
-            license: "CC0-1.0"
-            author: "GroomArtist"
-            distribute: true
-            bytes: hgrm.len()
-            settings: "{}"
-            surface: .None
-        })
-
-        let loaded = desktop_load_project_hair_assets(tmp, proj)
-        assert loaded.contains("hero_hair")
-        assert loaded.contains("side_hair")
-        let .Some(b1) = loaded.get_view("hero_hair") else { assert false; return }
-        let .Some(b2) = loaded.get_view("side_hair") else { assert false; return }
-        assert std.bytes.eq(b1.view_of(), hgrm.view_of())
-        assert std.bytes.eq(b2.view_of(), hgrm2.view_of())
-    }
-}
-// #endif pe-hair

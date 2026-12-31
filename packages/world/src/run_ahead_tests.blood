@@ -705,3 +705,36 @@ test "city-scale worker throughput benchmark 60 ticks" {
     assert live.state.tick == 61u32
 }
 
+/// The texts of a run: its state, digest and recording
+priv fn texts_at_tick(run: Run<AheadTestModule, NoPlugins>) -> (str, str, str) { (run.snapshot_json(), run.digest(), run.recording_text()) }
+
+test "a kept run gives the texts of its tick while the run goes on, and shares what is long" {
+    let .Ok(run) = city_scale_run(1500u32, 50u32, 100u32, 50u32) else { assert false; return }
+    let texts = Vec.new<(str, str, str)>()
+    let copies = Vec.new<KeptRun<NoPlugins>>()
+    // Commands enough for a few parts of the text
+    for round in 0u32..12u32 {
+        let next = run.state.tick + 1u32
+        for i in 0u32..100u32 {
+            let id = "order-${next}-${i}"
+            assert run.issue(Command.input(id, next, 0u32, "{\"right\":${(round + i) % 2u32}}")) is .Ok(_)
+        }
+        if round == 5u32 { assert run.issue(Command.input("later", next + 4u32, 0u32, "{\"right\":1}")) is .Ok(_) }
+        assert run.step() is .Ok(_)
+        texts.push(texts_at_tick(run))
+        copies.push(run.keep())
+    }
+    assert run.step_n(3u32) is .Ok(_)
+    for i in 0u64..copies.len() {
+        let state = copies[i].state_text()
+        std.test.assert_eq("state", state.snapshot, texts[i].0)
+        std.test.assert_eq("digest", state.digest, texts[i].1)
+        std.test.assert_eq("recording", copies[i].recording_text(state.digest), texts[i].2)
+    }
+    // The last copy holds full parts, and they are the same ones that the run goes on with.
+    let last = copies.len() - 1u64
+    let full = copies[last].tape.written[0u64].body.full.len()
+    assert full >= 2u64 && run.inputs.written[0u64].body.full.len() >= full
+    for i in 0u64..full { assert copies[last].tape.written[0u64].body.full[i].shares(run.inputs.written[0u64].body.full[i]) }
+    assert shares_level(copies[last].state.play, run.state.play)
+}

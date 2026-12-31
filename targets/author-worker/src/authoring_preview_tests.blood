@@ -28,10 +28,10 @@ priv fn test_verify_png_header(png: [u8], want_w: u32, want_h: u32) -> bool {
 
 test "preview-worker opens request files and renders real GPU PNGs that change with camera, tick, and scene" {
     provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
-        std.sys.SystemFs,
-        std.sys.SystemStdio,
+        std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live,
         pe.ffi.sdl3.Sdl3Raw,
         pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
         pe.ffi.wgpu.MetalVramObjc,
         objc.Runtime,
         objc.TryRuntime,
@@ -40,10 +40,7 @@ test "preview-worker opens request files and renders real GPU PNGs that change w
         pe.ffi.crash.CrashRaw,
         pe.ffi.net_tls.NetTlsRaw,
     } {
-        let wdir = "/tmp/pe-test-pw-reqfile"
-        let _ = try std.sys.Fs.remove_tree(wdir)
-        std.sys.Fs.make_dir_all(wdir) catch { _ => { assert false; return } }
-        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+        let wdir = test_folder.fresh("pw-reqfile")
 
         let run_req = |req_json: str| -> Result<(DesktopRunSummary, Vec<u8>, str), str> {
             std.sys.Fs.write("${wdir}/preview_request.json", std.bytes.of_str(req_json)) catch {
@@ -123,22 +120,21 @@ test "preview-worker opens request files and renders real GPU PNGs that change w
 
 test "preview-worker session handles diagnostics, frame.json SHA-256, render.export safety, depth-tested debug-draw, and UI compositing" {
     provide {
-        std.sys.SystemFs,
+        std.sys.SystemEnv,
         pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
         pe.ffi.wgpu.MetalVramObjc,
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
         objc.DarwinArc,
     } {
-        let base = "/tmp/pe-test-pw-diag"
+        let base = test_folder.fresh("pw-diag")
         let proj = "${base}/project"
         let wdir = "${base}/worker"
-        let _ = try std.sys.Fs.remove_tree(base)
         std.sys.Fs.make_dir_all("${proj}/scenes") catch { _ => { assert false; return } }
         std.sys.Fs.make_dir_all("${proj}/scripts") catch { _ => { assert false; return } }
         std.sys.Fs.make_dir_all("${proj}/ui") catch { _ => { assert false; return } }
-        defer { let _ = try std.sys.Fs.remove_tree(base) }
 
         let game_j = "{\"schema\":1,\"id\":\"diag-wall\",\"name\":\"DiagWall\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"sun\":[0.5,0.8,0.6],\"sunStrength\":3.5,\"fog\":0,\"exposure\":1.0,\"wind\":0,\"clouds\":0,\"rain\":0,\"waterY\":-5,\"vegetation\":0},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#48556a\"}}"
         let scene_j = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,9]},\"Camera\":{\"target\":[0,1.4,0],\"fov\":50}}},{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[0,1.5,-4]},\"Visual\":{\"kind\":\"box\",\"size\":[8,3,0.3],\"color\":\"#475975\",\"roughness\":0.8}}},{\"id\":\"cube\",\"name\":\"Cube\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1.2,1.2,1.2],\"color\":\"#804020\",\"roughness\":0.4,\"metallic\":0.2}}}]}"
@@ -234,18 +230,16 @@ test "preview-worker session handles diagnostics, frame.json SHA-256, render.exp
 
 test "preview-worker path tracer & light baker compile GPU WGSL, converge deterministically, denoise, and resume" {
     provide {
-        std.sys.SystemFs,
+        std.sys.SystemEnv,
         pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
         pe.ffi.wgpu.MetalVramObjc,
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
         objc.DarwinArc,
     } {
-        let wdir = "/tmp/pe-test-pw-pathbake"
-        let _ = try std.sys.Fs.remove_tree(wdir)
-        std.sys.Fs.make_dir_all(wdir) catch { _ => { assert false; return } }
-        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+        let wdir = test_folder.fresh("pw-pathbake")
 
         let sess = PreviewWorkerSession.open(wdir, 64u32, 36u32, .None)
         defer { sess.close() }
@@ -320,18 +314,15 @@ test "preview-worker path tracer & light baker compile GPU WGSL, converge determ
 
 test "pwe_dispatch_request handles exact passes, pathTrace+passes, series sweep, and multi-frame clip" {
     provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
-        std.sys.SystemFs,
         pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
         pe.ffi.wgpu.MetalVramObjc,
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
         objc.DarwinArc,
     } {
-        let wdir = "/tmp/pe-test-pwe-dispatch"
-        let _ = try std.sys.Fs.remove_tree(wdir)
-        std.sys.Fs.make_dir_all(wdir) catch { _ => { assert false; return } }
-        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+        let wdir = test_folder.fresh("pwe-dispatch")
 
         let sess = PreviewWorkerSession.open(wdir, 128u32, 72u32, .None)
         defer { sess.close() }
@@ -481,16 +472,15 @@ test "pwe_dispatch_request handles exact passes, pathTrace+passes, series sweep,
 
 test "debug_draw_e2e_script_overlays_and_interface_fade_transition_parity" {
     provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
-        std.sys.SystemFs,
         pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
         pe.ffi.wgpu.MetalVramObjc,
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
         objc.DarwinArc,
     } {
-        let wdir = "/tmp/pe-test-debug-draw-e2e"
-        let _ = try std.sys.Fs.remove_tree(wdir)
+        let wdir = test_folder.fresh("debug-draw-e2e")
         let proj = "${wdir}/project"
         std.sys.Fs.make_dir_all("${proj}/scenes") catch { _ => { assert false; return } }
         std.sys.Fs.make_dir_all("${proj}/scripts") catch { _ => { assert false; return } }
@@ -597,22 +587,20 @@ test "debug_draw_e2e_script_overlays_and_interface_fade_transition_parity" {
             }
         }
         assert max_err <= 3.0f32
-        let _ = try std.sys.Fs.remove_tree(wdir)
     }
 }
 
 test "metals_and_milky_traced_vs_live_gpu_parity" {
     provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
-        std.sys.SystemFs,
         pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
         pe.ffi.wgpu.MetalVramObjc,
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
         objc.DarwinArc,
     } {
-        let wdir = "/tmp/pe-test-metals-milky-e2e"
-        let _ = try std.sys.Fs.remove_tree(wdir)
+        let wdir = test_folder.fresh("metals-milky-e2e")
         let proj = "${wdir}/project"
         std.sys.Fs.make_dir_all("${proj}/scenes") catch { _ => { assert false; return } }
         std.sys.Fs.make_dir_all("${proj}/scripts") catch { _ => { assert false; return } }
@@ -706,22 +694,20 @@ test "metals_and_milky_traced_vs_live_gpu_parity" {
             std.test.assert_eq("milky spot ${i} live brightness=${bmax}", bmax > 60.0f32, true)
             std.test.assert_eq("milky spot ${i} diff=${d} (traced=${a[0u64]},${a[1u64]},${a[2u64]} live=${b[0u64]},${b[1u64]},${b[2u64]})", d < 20.0f32, true)
         }
-        let _ = try std.sys.Fs.remove_tree(wdir)
     }
 }
 
 test "cutscene_pictures_v1_e2e_gpu_parity" {
     provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
-        std.sys.SystemFs,
         pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
         pe.ffi.wgpu.MetalVramObjc,
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
         objc.DarwinArc,
     } {
-        let wdir = "/tmp/pe-test-cutscene-e2e"
-        let _ = try std.sys.Fs.remove_tree(wdir)
+        let wdir = test_folder.fresh("cutscene-e2e")
         let proj = "${wdir}/project"
         std.sys.Fs.make_dir_all("${proj}/scenes") catch { _ => { assert false; return } }
         std.sys.Fs.make_dir_all("${proj}/scripts") catch { _ => { assert false; return } }
@@ -885,7 +871,6 @@ test "cutscene_pictures_v1_e2e_gpu_parity" {
             let along_sc = tile_apart(p_a0.view_of(), p_a1.view_of(), false)
             std.test.assert_eq("${prof} along edges (${ea0[0u64]},${ea0[1u64]} vs ${ea1[0u64]},${ea1[1u64]}) scene=${along_sc}", std.f32.abs(ea0[0u64] - ea1[0u64]) < 0.01f32 && std.f32.abs(ea0[1u64] - ea1[1u64]) < 0.01f32 && along_sc > 40.0f32, true)
         }
-        let _ = try std.sys.Fs.remove_tree(wdir)
     }
 }
 

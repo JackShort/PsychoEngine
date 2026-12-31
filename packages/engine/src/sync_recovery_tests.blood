@@ -3,8 +3,6 @@
 /// unknown JSON fields), and automatic disk write-back on commit and service close.
 namespace engine
 
-const SYNC_RECOVERY_DIR: str = "/tmp/pe-engine-test-sync-recovery"
-
 const ALL_REAL_PROJECTS: [str; 6] = [
     "examples/after-hours",
     "examples/low-signal",
@@ -14,9 +12,8 @@ const ALL_REAL_PROJECTS: [str; 6] = [
     "tests/fixtures/bell-yard",
 ]
 
-priv fn sync_recovery_blank(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
-    let root = "${SYNC_RECOVERY_DIR}/${name}"
-    let _ = try std.sys.Fs.remove_tree(root)
+priv fn sync_recovery_blank(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let root = test_folder.fresh("sync-recovery-${name}")
     assert (try std.sys.Fs.make_dir_all("${root}/scripts")).is_ok()
     assert write_project_dir(root, Project.blank("demo", "Demo")) is .Ok(_)
     root
@@ -75,7 +72,7 @@ test "recover_partial_sync_and_import_external_changes" {
     }
 }
 
-fn run_recover_partial_sync_and_import_external_changes() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn run_recover_partial_sync_and_import_external_changes() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = sync_recovery_blank("recover-partial-sync")
     let db = SqliteProjectStore.open(root, .None, "ada", .Full)?
     let (svc, sid) = service_for_actor(db, "ada")?
@@ -200,10 +197,10 @@ test "lossless_roundtrip_all_example_and_fixture_projects_preserves_unknown_fiel
     }
 }
 
-fn run_lossless_roundtrip_all_projects() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn run_lossless_roundtrip_all_projects() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     for idx in 0u64..ALL_REAL_PROJECTS.len() {
         let src = ALL_REAL_PROJECTS[idx]
-        let dst = "${SYNC_RECOVERY_DIR}/roundtrip-${idx}"
+        let dst = test_folder.fresh("roundtrip-${idx}")
         let orig_files = copy_project_files_to(src, dst)?
 
         // Part A: Exact Rust-compatible roundtrip on the unmodified real project.
@@ -253,12 +250,11 @@ fn run_lossless_roundtrip_all_projects() -> Result<(), EngineFault> needs { Erra
         let reading = pe_project.game_project_playable(reloaded.files)
         std.test.assert_eq("${src} playable issues", pe_project.playable_issues(reading).len(), 0u64)
         opens_quietly(dst, rev2)?
-        let _ = try std.sys.Fs.remove_tree(dst)
 
         // Part B: Unknown fields that this version does not know (`futureCustomField`,
         // `futureAtmosphere`, `futureSceneMeta`, `futureEntityTag`, `FuturePluginComp`) are preserved
         // byte-cleanly across open -> commit auto write-back -> service close -> reload!
-        let dst_unk = "${SYNC_RECOVERY_DIR}/roundtrip-unknown-${idx}"
+        let dst_unk = test_folder.fresh("roundtrip-unknown-${idx}")
         let _ = copy_project_files_to(src, dst_unk)?
 
         let game_v = parse_json_obj(text_on_disk(dst_unk, "game.json"))?
@@ -325,7 +321,6 @@ fn run_lossless_roundtrip_all_projects() -> Result<(), EngineFault> needs { Erra
         assert unk_scene_text.contains("\"label\": \"preserved\"")
 
         opens_quietly(dst_unk, rev_u2)?
-        let _ = try std.sys.Fs.remove_tree(dst_unk)
     }
     .Ok(())
 }
@@ -340,7 +335,7 @@ test "automatic_writeback_on_commit_and_service_close_persists_changed_scene" {
     }
 }
 
-fn run_automatic_writeback_and_close() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn run_automatic_writeback_and_close() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let (svc, db, sid) = service_with_folder("auto-writeback")?
     let root = db.root.clone()
     let h0 = svc.store.branch_head("main")?
@@ -391,13 +386,13 @@ fn run_automatic_writeback_and_close() -> Result<(), EngineFault> needs { Errand
 // ---------------------------------------------------------------------------
 
 test "unfinished_save_recovery_detects_external_deletion_and_recovers_cleanly" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } {
         ended_well(run_unfinished_save_deletion_protection())
     }
 }
 
-fn run_unfinished_save_deletion_protection() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let root = saved_project("unfinished-delete")
+fn run_unfinished_save_deletion_protection() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("unfinished-delete")
     let first = open_checkout(root)?
     let lamp = set_lamp("lamp")
     let rev = next_revision(mut first, "${TOUR_ONE},${lamp}")?

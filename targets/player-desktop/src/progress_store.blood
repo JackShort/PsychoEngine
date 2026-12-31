@@ -45,76 +45,134 @@ fn SaveFolder.write_book(f: SaveFolder, actions: [pe_stage.BookWrite]) -> bool n
     true
 }
 
-/// Between the store and the run. Each call may give a document to hand to the run. `now` is a clock
-/// in milliseconds that never goes back.
+/// What a run returned for the store
+struct ProgressAsk {
+    /// The build that returned it
+    build: str
+    write: world.ProgressWrite
+}
+
+/// What the store says to it
+struct StoredProgress {
+    /// A newer document that the run did not know
+    given: Option<world.ProgressDocument>
+    status: pe_stage.ProgressStatus
+    /// The same with what is stored, as the interface sees it
+    ui: str
+}
+
+fn Progress.answer(mut p: Progress, ask: ProgressAsk) -> StoredProgress needs { std.sys.Fs } {
+    p.book.build = ask.build.clone()
+    let given = p.store(ask.write)
+    StoredProgress { given: move given, status: p.book.status.clone(), ui: p.book.ui_text() }
+}
+
+/// A run begins. A `foreign` one gets nothing.
+fn Progress.begin(mut p: Progress, build: str, resumed: bool, foreign: bool) -> StoredProgress needs { std.sys.Fs } {
+    p.book.build = build.clone()
+    p.book.reset()
+    let given: Option<world.ProgressDocument> = if foreign { .None } else { p.offer(resumed) }
+    StoredProgress { given: move given, status: p.book.status.clone(), ui: p.book.ui_text() }
+}
+
+/// Between the store and the run. The store reads and writes on the thread that saves (`Saving`), so what
+/// it says comes some frames later. Each call may give a document to hand to the run. `now` is a clock in
+/// milliseconds that never goes back.
 pub struct ProgressKeeper {
-    pub progress: Progress
+    /// The build that plays
+    pub build: str
+    /// What the store said last, for the interface
+    pub status: pe_stage.ProgressStatus
+    /// The same with what is stored
+    pub ui: str
     waiting: Option<world.ProgressWrite>
     last: Option<u64>
     foreign: bool
 }
 
-pub fn ProgressKeeper.new(move progress: Progress) -> ProgressKeeper {
-    ProgressKeeper { progress: move progress, waiting: .None, last: .None, foreign: false }
+pub fn ProgressKeeper.new(build: str) -> ProgressKeeper {
+    ProgressKeeper {
+        build: build.clone()
+        status: pe_stage.ProgressStatus { mode: .None, serial: 0u64, reason: "", newer: Vec.new<str>() }
+        ui: "null"
+        waiting: .None, last: .None, foreign: false
+    }
 }
 
-/// A run starts, or goes on from a save. Call it once the new one is there. The progress of this
-/// player has no business in a recording from somebody else, which is `foreign`.
-pub fn ProgressKeeper.start(mut k: ProgressKeeper, resumed: bool, foreign: bool, now: u64) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
-    // The run that this could go to has ended.
-    let _ = k.flush(now)
+/// A run starts, or goes on from a save. Call it once the new one is there. It waits for the store, as a
+/// run gets its progress before its first tick. The progress of this player has no business in a recording
+/// from somebody else, which is `foreign`.
+pub fn ProgressKeeper.start<P: world.PluginSet + std.Storable>(
+    mut k: ProgressKeeper, saving: Saving<P>, resumed: bool, foreign: bool, now: u64,
+) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+    k.flush(saving, now)
     k.foreign = foreign
-    k.progress.book.reset()
-    if foreign { .None } else { k.progress.offer(resumed) }
+    let StoredProgress { given, status, ui } = saving.offer_progress(k.build, resumed, foreign)
+    k.status = move status
+    k.ui = move ui
+    given
 }
 
 /// What the game returned since the last frame.
-pub fn ProgressKeeper.take(mut k: ProgressKeeper, move write: world.ProgressWrite, now: u64) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+pub fn ProgressKeeper.take<P: world.PluginSet + std.Storable>(
+    mut k: ProgressKeeper, saving: Saving<P>, move write: world.ProgressWrite, now: u64,
+) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
     if !k.foreign { k.waiting = .Some(move write) }
-    k.tick(now)
+    k.tick(saving, now)
 }
 
 /// Once per frame.
-pub fn ProgressKeeper.tick(mut k: ProgressKeeper, now: u64) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+pub fn ProgressKeeper.tick<P: world.PluginSet + std.Storable>(
+    mut k: ProgressKeeper, saving: Saving<P>, now: u64,
+) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
     let due = match k.last { .Some(t) => now >= t + PROGRESS_EVERY_MS, .None => true }
-    if due { k.flush(now) } else { .None }
+    if due { k.flush(saving, now) }
+    let given: Option<world.ProgressDocument> = .None
+    let news = saving.stored()
+    for answer in move news {
+        k.status = answer.status.clone()
+        k.ui = answer.ui.clone()
+        if answer.given is .Some(document) { given = .Some(document.clone()) }
+    }
+    given
 }
 
-/// Before the player closes the game or leaves the run.
-pub fn ProgressKeeper.flush(mut k: ProgressKeeper, now: u64) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
-    let waiting = k.waiting.clone()
-    let .Some(write) = waiting else { return .None }
-    k.waiting = .None
-    k.last = .Some(now)
-    k.progress.store(write)
+/// Before the player closes the game or leaves the run. The end of `saving` waits until it is stored.
+pub fn ProgressKeeper.flush<P: world.PluginSet + std.Storable>(mut k: ProgressKeeper, saving: Saving<P>, now: u64) needs { std.sys.Fs } {
+    if k.waiting.take() is .Some(write) {
+        k.last = .Some(now)
+        saving.store(ProgressAsk { build: k.build.clone(), write: move write })
+    }
 }
 
 /// Connects stored progress to a live `world.Run`: offers any persisted document via `run.offer_progress`.
 /// Returns `true` if a progress document was offered to the run.
-pub fn ProgressKeeper.attach_run<M: world.GameplayModule, P: world.PluginSet>(
+pub fn ProgressKeeper.attach_run<M: world.GameplayModule, P: world.PluginSet + std.Storable>(
     mut k: ProgressKeeper,
+    saving: Saving<P>,
     mut run: world.Run<M, P>,
     resumed: bool,
     foreign: bool,
     now_ms: u64,
 ) -> bool needs { std.sys.Fs } {
-    if k.start(resumed, foreign, now_ms) is .Some(doc) {
+    if k.start(saving, resumed, foreign, now_ms) is .Some(doc) {
         return run.offer_progress(doc).is_ok()
     }
     false
 }
 
-/// Syncs progress between a running `world.Run` and disk once per frame/turn:
-/// persists any `run.take_progress()` (throttled to `PROGRESS_EVERY_MS`) and hands back any newer
-/// document discovered on disk via `run.offer_progress`.
-pub fn ProgressKeeper.sync_run<M: world.GameplayModule, P: world.PluginSet>(
+/// Syncs progress between a running `world.Run` and the store once per frame/turn: asks to store any
+/// `run.take_progress()` (throttled to `PROGRESS_EVERY_MS`), and hands back any newer document that the
+/// store found on disk via `run.offer_progress`.
+pub fn ProgressKeeper.sync_run<M: world.GameplayModule, P: world.PluginSet + std.Storable>(
     mut k: ProgressKeeper,
+    saving: Saving<P>,
     mut run: world.Run<M, P>,
     now_ms: u64,
 ) -> bool needs { std.sys.Fs } {
     let offered: Option<world.ProgressDocument> = match run.take_progress() {
-        .Some(write) => k.take(move write, now_ms)
-        .None => k.tick(now_ms)
+        .Some(write) => k.take(saving, move write, now_ms)
+        .None => k.tick(saving, now_ms)
     }
     if offered is .Some(doc) {
         return run.offer_progress(doc).is_ok()
@@ -122,14 +180,15 @@ pub fn ProgressKeeper.sync_run<M: world.GameplayModule, P: world.PluginSet>(
     false
 }
 
-/// Drains any pending `run.take_progress()` and flushes immediately before closing or switching runs.
-pub fn ProgressKeeper.finish_run<M: world.GameplayModule, P: world.PluginSet>(
+/// Drains any pending `run.take_progress()` and asks to store it at once, before closing or switching runs.
+pub fn ProgressKeeper.finish_run<M: world.GameplayModule, P: world.PluginSet + std.Storable>(
     mut k: ProgressKeeper,
+    saving: Saving<P>,
     mut run: world.Run<M, P>,
     now_ms: u64,
 ) needs { std.sys.Fs } {
     if run.take_progress() is .Some(write) {
         if !k.foreign { k.waiting = .Some(move write) }
     }
-    let _ = k.flush(now_ms)
+    k.flush(saving, now_ms)
 }

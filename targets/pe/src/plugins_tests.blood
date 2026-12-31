@@ -1,0 +1,24 @@
+/// The process that serves a network, started from the command line.
+namespace pe
+
+test "w12d3_cli_run_pe_host_cli_leading_plugins_flag_network_worker_uses_quic" {
+    provide {
+        std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folderless,
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw,
+        pe_script.ScriptDlRaw, pe_script.GameDlRaw, std.Unsafe,
+    } {
+        let dir = test_folder.fresh("cli-quic-nw")
+        let proj = engine.Project.blank("w12d3_nw", "W12D3 Network Worker")
+        let startup = "{\"kind\":\"standby\",\"network\":\"net-w12d3\",\"listener\":\"lst-w12d3\",\"bind\":\"127.0.0.1:0\",\"ttlSeconds\":0,\"datagram\":true,\"lobby\":false,\"replyJson\":\"{}\",\"project\":${std.json.encode(proj.to_json())}}"
+        std.sys.Fs.write("${dir}/startup.json", std.bytes.of_str(startup)) catch { _ => { assert false; return } }
+
+        // Leading `--plugins=network` bypasses the fast raw_args[0]==" __network" branch and enters `run_pe_host_cli` (`cli.blood:7575`)!
+        let outcome = execute_cli_live(["--plugins=network", "__network", dir.clone()], .None)
+        assert outcome.exit_code == 0u8
+        let ready = std.sys.Fs.read_text("${dir}/ready.json") catch { _ => { assert false; return } }
+        assert ready.contains("\"ready\":true")
+        assert ready.contains("quic-wt-rfc9221")
+    }
+}

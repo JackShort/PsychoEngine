@@ -228,107 +228,109 @@ priv fn w10b_append_report(line: str) needs { std.sys.Env, std.sys.Fs } {
     let _ = try std.sys.Fs.write(path, std.bytes.of_str(next))
 }
 
-test "W10B-SPINE-METAL-1: Specialized strip_lamps=true compiles cleanly on Metal and speeds up 0-lamp 1440p pass" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
-        let no_path: [u8; 0] = []
-        let ctx = WgpuRaw.context_create(
-            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
-            0u32, 0u64, 0u64, 0u32, FEAT_TIMESTAMP_QUERY, MEMORY_HINT_PERFORMANCE,
-        )
-        if ctx == 0u64 { assert false; return }
-        defer { WgpuRaw.context_destroy(ctx) }
-        assert WgpuRaw.context_measure_gpu(ctx, 1u32) == 1u32
+/// One way to draw the scene, with a device of its own, so that several can be measured by turns.
+priv struct W10bView {
+    ctx: u64
+    k: pe_render.Keeper
+    painter: pe_render.Painter
+    pic: pe_render.Picture
+    forward: Vec<f64>
+    whole: Vec<f64>
+}
 
+priv fn W10bView.open(
+    name: str, size: [u32; 2], lamps: u32, clouds: bool, fog: bool, options: pe_render.PainterOptions,
+) -> Result<W10bView, str> needs { WgpuRaw } {
+    let no_path: [u8; 0] = []
+    let ctx = WgpuRaw.context_create(
+        BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+        0u32, 0u64, 0u64, 0u32, FEAT_TIMESTAMP_QUERY, MEMORY_HINT_PERFORMANCE,
+    )
+    if ctx == 0u64 { return .Err("${name}: no graphics card") }
+    if WgpuRaw.context_measure_gpu(ctx, 1u32) != 1u32 { return .Err("${name}: the card has no clock") }
+    let pic = w10b_build_metal_scene(size[0u64], size[1u64], lamps, clouds, fog) catch {
+        _ => return .Err("${name}: no scene")
+    }
+    let k = pe_render.Keeper.new(size[0u64], size[1u64], 2u64 << 30u64)
+    let painter = pe_render.Painter.open(mut k, pic, options)?
+    .Ok(W10bView {
+        ctx, k: move k, painter: move painter, pic: move pic
+        forward: Vec.new<f64>(), whole: Vec.new<f64>()
+    })
+}
+
+/// Draws one picture and waits for it. Its times count only when `keep` is set.
+priv fn W10bView.draw(mut v: W10bView, onset: pe_render.Onset, keep: bool) needs { WgpuRaw, std.test.Asserts } {
+    let sent = match v.painter.next(mut v.k, v.pic, onset) {
+        .Ok(f) => f
+        .Err(why) => { std.test.assert_eq("draw: ${why}", why, ""); return }
+    }
+    send(v.ctx, mut v.k.dev)
+    assert v.k.dev.complete_fence(sent)
+    let times = w10b_drain_timings(v.ctx)
+    if keep && !times.is_empty() {
+        let last = times[times.len() - 1u64]
+        v.forward.push(last.forward_ms)
+        v.whole.push(last.whole_ms)
+    }
+}
+
+/// Gives all back and tells how many leases were left over.
+priv fn W10bView.close(mut v: W10bView) -> u64 needs { WgpuRaw, std.test.Asserts } fails { pe_gpu_abi.AbiError } {
+    v.painter.leave(mut v.k)
+    let end = v.k.submit(pe_gpu_abi.CommandEncoder.new())?
+    send(v.ctx, mut v.k.dev)
+    assert v.k.dev.complete_fence(end)
+    assert WgpuRaw.context_is_device_lost(v.ctx) == 0u32
+    let left = v.k.dev.leases.live_count()
+    WgpuRaw.context_destroy(v.ctx)
+    left
+}
+
+test "W10B-SPINE-METAL-1: Specialized strip_lamps=true compiles cleanly on Metal and speeds up 0-lamp 1440p pass" {
+    provide { WgpuRaw, card_turn.Alone, std.sys.Env.Snapshot } {
         let (w, h) = (2560u32, 1440u32)
-        // Case A: Monolithic shader with lamp loops compiled in (`opening_lamp_faces: 1`), 0 active lamps in scene!
-        WgpuRaw.clear_resources(ctx)
-        let pic_a = w10b_build_metal_scene(w, h, 0u32, false, false)?
-        let ka = pe_render.Keeper.new(w, h, 2u64 << 30u64)
-        let pa = match pe_render.Painter.open(mut ka, pic_a, pe_render.PainterOptions {
+        // Case A: the shader still holds the lamp loops, and the scene has no lamp.
+        let mono = match W10bView.open("mono", [w, h], 0u32, false, false, pe_render.PainterOptions {
             opening_lamp_faces: 1u64
             toggles: pe_render.RenderToggles { lamps: true, clouds: false, fog: false }
         }) {
             .Ok(one) => move one
             .Err(why) => { std.test.assert_eq("open mono: ${why}", why, ""); return }
         }
-        let _ = w10b_drain_timings(ctx)
-        let mono_fwd = Vec.new<f64>()
-        let mono_whole = Vec.new<f64>()
-        let mono_px = Vec.new<u32>()
-        for fi in 0u32..7u32 {
-            let read_it = fi == 6u32
-            let sent = match pa.next(mut ka, pic_a, pe_render.Onset { cut: fi == 0u32 || read_it, jitter: false, read: read_it }) {
-                .Ok(f) => f
-                .Err(why) => { std.test.assert_eq("draw mono: ${why}", why, ""); return }
-            }
-            send(ctx, mut ka.dev)
-            assert ka.dev.complete_fence(sent)
-            let ts = w10b_drain_timings(ctx)
-            if !ts.is_empty() && fi >= 2u32 && !read_it {
-                let last = ts[ts.len() - 1u64]
-                mono_fwd.push(last.forward_ms)
-                mono_whole.push(last.whole_ms)
-            }
-            if read_it {
-                mono_px = answer(ctx, pe_render.PICTURE_READBACK, (w * h).to_u64())
-            }
-        }
-        pa.leave(mut ka)
-        let fad = ka.submit(pe_gpu_abi.CommandEncoder.new())?
-        send(ctx, mut ka.dev)
-        assert ka.dev.complete_fence(fad)
-        assert ka.dev.leases.live_count() == 0u64
-
-        // Case B: Specialized `strip_lamps = true` (`toggles.lamps = false`) strips monolithic lamp loops!
-        WgpuRaw.clear_resources(ctx)
-        let pic_b = w10b_build_metal_scene(w, h, 0u32, false, false)?
-        let kb = pe_render.Keeper.new(w, h, 2u64 << 30u64)
-        let pb = match pe_render.Painter.open(mut kb, pic_b, pe_render.PainterOptions {
+        // Case B: `toggles.lamps = false` leaves the lamp loops out of the shader.
+        let spec = match W10bView.open("spec", [w, h], 0u32, false, false, pe_render.PainterOptions {
             opening_lamp_faces: 1u64
             toggles: pe_render.RenderToggles { lamps: false, clouds: false, fog: false }
         }) {
             .Ok(one) => move one
             .Err(why) => { std.test.assert_eq("open spec: ${why}", why, ""); return }
         }
-        let _ = w10b_drain_timings(ctx)
-        let spec_fwd = Vec.new<f64>()
-        let spec_whole = Vec.new<f64>()
-        let spec_px = Vec.new<u32>()
-        for fi in 0u32..7u32 {
-            let read_it = fi == 6u32
-            let sent = match pb.next(mut kb, pic_b, pe_render.Onset { cut: fi == 0u32 || read_it, jitter: false, read: read_it }) {
-                .Ok(f) => f
-                .Err(why) => { std.test.assert_eq("draw spec: ${why}", why, ""); return }
-            }
-            send(ctx, mut kb.dev)
-            assert kb.dev.complete_fence(sent)
-            let ts = w10b_drain_timings(ctx)
-            if !ts.is_empty() && fi >= 2u32 && !read_it {
-                let last = ts[ts.len() - 1u64]
-                spec_fwd.push(last.forward_ms)
-                spec_whole.push(last.whole_ms)
-            }
-            if read_it {
-                spec_px = answer(ctx, pe_render.PICTURE_READBACK, (w * h).to_u64())
-            }
-        }
-        pb.leave(mut kb)
-        let fbd = kb.submit(pe_gpu_abi.CommandEncoder.new())?
-        send(ctx, mut kb.dev)
-        assert kb.dev.complete_fence(fbd)
-        assert kb.dev.leases.live_count() == 0u64
 
-        let mono_fwd_m = w10b_median(mut mono_fwd)
-        let spec_fwd_m = w10b_median(mut spec_fwd)
-        let mono_whole_m = w10b_median(mut mono_whole)
-        let spec_whole_m = w10b_median(mut spec_whole)
+        // By turns, because the card is slow when it wakes, and gets faster while it works.
+        for round in 0u32..8u32 {
+            let onset = pe_render.Onset { cut: round == 0u32, jitter: false, read: false }
+            mono.draw(onset, round >= 2u32)
+            spec.draw(onset, round >= 2u32)
+        }
+        let last = pe_render.Onset { cut: true, jitter: false, read: true }
+        mono.draw(last, false)
+        let mono_px = answer(mono.ctx, pe_render.PICTURE_READBACK, (w * h).to_u64())
+        spec.draw(last, false)
+        let spec_px = answer(spec.ctx, pe_render.PICTURE_READBACK, (w * h).to_u64())
+        assert mono.close()? == 0u64
+        assert spec.close()? == 0u64
+
+        let mono_fwd_m = w10b_median(mut mono.forward)
+        let spec_fwd_m = w10b_median(mut spec.forward)
+        let mono_whole_m = w10b_median(mut mono.whole)
+        let spec_whole_m = w10b_median(mut spec.whole)
         let psnr = w10b_psnr_words(mono_px.view_of(), spec_px.view_of())
         let fwd_delta = spec_fwd_m - mono_fwd_m
         let whole_delta = spec_whole_m - mono_whole_m
         w10b_append_report(
             "[METAL-1 2560x1440 0-LAMP] mono_fwd=${w10b_fmt_ms(mono_fwd_m)}ms spec_fwd=${w10b_fmt_ms(spec_fwd_m)}ms (delta=${w10b_fmt_ms(fwd_delta)}ms) | mono_whole=${w10b_fmt_ms(mono_whole_m)}ms spec_whole=${w10b_fmt_ms(spec_whole_m)}ms (delta=${w10b_fmt_ms(whole_delta)}ms) | PSNR=${w10b_fmt_ms(psnr)}dB",
         )
-        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
         assert mono_fwd_m > 0.0f64 && spec_fwd_m > 0.0f64
         assert spec_fwd_m < mono_fwd_m
         assert psnr > 55.0f64
@@ -336,7 +338,7 @@ test "W10B-SPINE-METAL-1: Specialized strip_lamps=true compiles cleanly on Metal
 }
 
 test "W10B-SPINE-METAL-2: LiveFrameSpine activates all 7 W10 stages on real Metal with 0 validation errors and 0 leaks" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+    provide { WgpuRaw, card_turn.Shared, std.sys.Env.Snapshot } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
             BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
@@ -450,24 +452,9 @@ test "W10B-SPINE-METAL-2: LiveFrameSpine activates all 7 W10 stages on real Meta
 }
 
 test "W10B-SPINE-METAL-3: Real Apple Metal profile.gpu --dissect across all 8 RenderToggles ablations" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
-        let no_path: [u8; 0] = []
-        let ctx = WgpuRaw.context_create(
-            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
-            0u32, 0u64, 0u64, 0u32, FEAT_TIMESTAMP_QUERY, MEMORY_HINT_PERFORMANCE,
-        )
-        if ctx == 0u64 { assert false; return }
-        defer { WgpuRaw.context_destroy(ctx) }
-        assert WgpuRaw.context_measure_gpu(ctx, 1u32) == 1u32
-
-        let info = PeWgpuAdapterInfo {
-            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
-            features: 0u32, name_len: 0u32, name: [0u8; 96],
-        }
-        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
-        let is_metal = info.backend == BACKEND_METAL
-
+    provide { WgpuRaw, card_turn.Alone, std.sys.Env.Snapshot } {
         let (w, h) = (1280u32, 720u32)
+        let kept_rounds = 6u32
         let cases = pe_render.RenderToggles.dissect_cases()
         let samples = Vec.with_capacity<pe_render.GpuDissectSample>(cases.len())
         let full_fwd_ms = 0.0f64
@@ -477,51 +464,41 @@ test "W10B-SPINE-METAL-3: Real Apple Metal profile.gpu --dissect across all 8 Re
         let base_only_fwd_ms = 0.0f64
         let full_whole_ms = 0.0f64
 
+        let views = Vec.with_capacity<W10bView>(cases.len())
         for ci in 0u64..cases.len() {
             let (case_name, toggles) = cases[ci]
-            WgpuRaw.clear_resources(ctx)
-            let pic = w10b_build_metal_scene(w, h, 4u32, true, true)?
-            let k = pe_render.Keeper.new(w, h, 2u64 << 30u64)
-            let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions { toggles }) {
+            views.push(match W10bView.open(case_name, [w, h], 4u32, true, true, pe_render.PainterOptions { toggles }) {
                 .Ok(one) => move one
                 .Err(why) => { std.test.assert_eq("dissect open ${case_name}: ${why}", why, ""); return }
-            }
-            let _ = w10b_drain_timings(ctx)
-            let w_vals = Vec.new<f64>()
-            let f_vals = Vec.new<f64>()
-            let last_disp = 0u64
-            let last_draws = 0u64
-            let spine_json = "{}"
-            for fi in 0u32..5u32 {
-                let d0 = k.dev.stream.compute_dispatches
-                let r0 = k.dev.stream.draw_calls
-                let sent = match painter.next(mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false }) {
-                    .Ok(f) => f
-                    .Err(why) => { std.test.assert_eq("dissect draw ${case_name}: ${why}", why, ""); return }
-                }
-                send(ctx, mut k.dev)
-                assert k.dev.complete_fence(sent)
-                let ts = w10b_drain_timings(ctx)
-                if !ts.is_empty() && fi >= 2u32 {
-                    let last = ts[ts.len() - 1u64]
-                    w_vals.push(last.whole_ms)
-                    f_vals.push(last.forward_ms)
-                }
-                if fi == 4u32 {
-                    last_disp = std.u32.saturating_sub(k.dev.stream.compute_dispatches, d0).to_u64()
-                    last_draws = std.u32.saturating_sub(k.dev.stream.draw_calls, r0).to_u64()
-                    spine_json = painter.frame_spine_json()
-                }
-            }
-            painter.leave(mut k)
-            let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
-            send(ctx, mut k.dev)
-            assert k.dev.complete_fence(fd)
-            let leaked = k.dev.leases.live_count()
-            assert leaked == 0u64
+            })
+        }
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(views[0u64].ctx, mut info) == 0i32
+        let is_metal = info.backend == BACKEND_METAL
 
-            let wm = w10b_median(mut w_vals)
-            let fm = w10b_median(mut f_vals)
+        // By turns, because the card is slow when it wakes, and gets faster while it works.
+        let work = Vec.filled<[u32; 2]>(cases.len(), [0u32, 0u32])
+        for round in 0u32..(2u32 + kept_rounds) {
+            for ci in 0u64..cases.len() {
+                let before = [views[ci].k.dev.stream.compute_dispatches, views[ci].k.dev.stream.draw_calls]
+                views[ci].draw(pe_render.Onset { cut: round == 0u32, jitter: false }, round >= 2u32)
+                work[ci] = [
+                    std.u32.saturating_sub(views[ci].k.dev.stream.compute_dispatches, before[0u64]),
+                    std.u32.saturating_sub(views[ci].k.dev.stream.draw_calls, before[1u64]),
+                ]
+            }
+        }
+
+        for ci in 0u64..cases.len() {
+            let (case_name, toggles) = cases[ci]
+            let spine_json = views[ci].painter.frame_spine_json()
+            let leaked = views[ci].close()?
+            assert leaked == 0u64
+            let wm = w10b_median(mut views[ci].whole)
+            let fm = w10b_median(mut views[ci].forward)
             if case_name == "full" { full_whole_ms = wm; full_fwd_ms = fm }
             else if case_name == "no_lamps" { no_lamps_fwd_ms = fm }
             else if case_name == "no_soft_shadows" { no_soft_fwd_ms = fm }
@@ -535,20 +512,19 @@ test "W10B-SPINE-METAL-3: Real Apple Metal profile.gpu --dissect across all 8 Re
                 toggles
                 ms: wm
                 forward_ms: fm
-                dispatches: last_disp
-                draw_calls: last_draws
+                dispatches: work[ci][0u64].to_u64()
+                draw_calls: work[ci][1u64].to_u64()
                 leaked_leases: leaked
                 spine_json: move spine_json
             })
         }
 
-        let report_json = pe_render.format_gpu_dissect_json([w, h], 3u32, "dissect", pe_render.RenderToggles.default(), samples.view_of())
+        let report_json = pe_render.format_gpu_dissect_json([w, h], kept_rounds, "dissect", pe_render.RenderToggles.default(), samples.view_of())
         assert report_json.contains("\"operation\":\"profile.gpu\"")
         assert report_json.contains("\"case\":\"full\"")
         assert report_json.contains("\"case\":\"no_lamps\"")
         assert report_json.contains("\"case\":\"no_soft_shadows\"")
         assert report_json.contains("\"case\":\"base_only\"")
-        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
         assert full_whole_ms > 0.0f64 && full_fwd_ms > 0.0f64
         assert no_lamps_fwd_ms < full_fwd_ms
         assert no_soft_fwd_ms < full_fwd_ms

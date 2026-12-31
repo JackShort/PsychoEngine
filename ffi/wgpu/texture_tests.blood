@@ -65,7 +65,7 @@ fn settle(mut k: pe_render.Keeper, mut s: pe_render.TextureStore, demand: [f32])
 fn edges_of(s: pe_render.TextureStore) -> [u32; 3] { [s.held(0u32), s.held(1u32), s.held(2u32)] }
 
 test "textures get coarser and finer again with the right texels when the pool changes" {
-    provide { WgpuRaw } {
+    provide { WgpuRaw, card_turn.Shared } {
         let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
         defer { WgpuRaw.context_destroy(ctx) }
         let layers: Vec<art.MaterialLayer> = []
@@ -175,7 +175,7 @@ fn curtain() -> (pe_render.ParticlePlan, world.EmitterBook) {
 }
 
 test "a surface shows its finer maps from the picture after they arrived" {
-    provide { WgpuRaw } {
+    provide { WgpuRaw, card_turn.Shared } {
         let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
         defer { WgpuRaw.context_destroy(ctx) }
         let scenery = art.Geometry.new()
@@ -351,45 +351,47 @@ fn play_boxes(ctx: u64, p0: pe_render.Picture, mut files: art.PackFiles, reader:
 }
 
 test "a running game brings the finer maps of what it shows, and a broken file changes nothing" {
-    provide { WgpuRaw, std.sys.MemFs, std.tasks.PoolTasks } {
-        let ctx = { let .Some(c) = Card.open(FEAT_BC | FEAT_ASTC | FEAT_ETC2) else { return }; c.ctx }
-        defer { WgpuRaw.context_destroy(ctx) }
-        std.sys.Fs.make_dir_all("/g/materials")?
-        let list = "{\"schema\":1,\"build\":\"b\",\"files\":{"
-        for (slot, edge) in [(70u32, 1024u32), (71u32, 2048u32), (72u32, 2048u32)] {
-            let name = art.material_file("", slot, edge)
-            let bytes = green_file(slot, edge)?
-            // The last one is cut off, and its list knows no better.
-            if slot == 72u32 { bytes.truncate(bytes.len() / 2u64) }
-            std.sys.Fs.write("/g/${name}", bytes.clone())?
-            if slot > 70u32 { list.push(",") }
-            list.push("\"${name}\":{\"bytes\":${bytes.len()},\"sha256\":\"${pe_codec.sha256(bytes.view_of())}\"}")
+    provide { card_turn.Shared } {
+        provide { WgpuRaw, std.sys.MemFs, std.tasks.PoolTasks } {
+            let ctx = { let .Some(c) = Card.open(FEAT_BC | FEAT_ASTC | FEAT_ETC2) else { return }; c.ctx }
+            defer { WgpuRaw.context_destroy(ctx) }
+            std.sys.Fs.make_dir_all("/g/materials")?
+            let list = "{\"schema\":1,\"build\":\"b\",\"files\":{"
+            for (slot, edge) in [(70u32, 1024u32), (71u32, 2048u32), (72u32, 2048u32)] {
+                let name = art.material_file("", slot, edge)
+                let bytes = green_file(slot, edge)?
+                // The last one is cut off, and its list knows no better.
+                if slot == 72u32 { bytes.truncate(bytes.len() / 2u64) }
+                std.sys.Fs.write("/g/${name}", bytes.clone())?
+                if slot > 70u32 { list.push(",") }
+                list.push("\"${name}\":{\"bytes\":${bytes.len()},\"sha256\":\"${pe_codec.sha256(bytes.view_of())}\"}")
+            }
+            list.push("}}")
+            let m = art.PackManifest.read("/g", list)?
+            let p = red_boxes(3u32, 8.0f32)?
+            p.lens.eye.z = 22.0f32
+            let files = art.PackFiles.new(m.clone())
+            let reader = files.reader(.Maps)
+            play_boxes(ctx, p, mut files, reader)
+            art.PackReader.close(move reader)
+            art.PackFiles.close(move files)
+            // In blocks several maps are read at once.
+            let info = PeWgpuAdapterInfo {
+                backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+                features: 0u32, name_len: 0u32, name: [0u8; 96],
+            }
+            assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+            let format = art.BlockFormat.select(info.features & FEAT_BC != 0u32, info.features & FEAT_ASTC != 0u32, info.features & FEAT_ETC2 != 0u32)
+            p.textures.format = format
+            for i in 0u64..3u64 { p.textures.all[i].packet = art.prepare_material(even_file(70u32 + i.to_u32(), 512u32, [192u8, 16u8, 16u8])?.view_of(), format, .None)? }
+            let beside = art.with_pack_files(move m, art.PackThreads { maps: 4u32, tiles: 2u32 }, |mut files: art.PackFiles| { play_beside(ctx, p, mut files) })
+            std.test.assert_eq("with threads and format ${format.code()}: ${beside}", beside, "1024 2048 512")
         }
-        list.push("}}")
-        let m = art.PackManifest.read("/g", list)?
-        let p = red_boxes(3u32, 8.0f32)?
-        p.lens.eye.z = 22.0f32
-        let files = art.PackFiles.new(m.clone())
-        let reader = files.reader(.Maps)
-        play_boxes(ctx, p, mut files, reader)
-        art.PackReader.close(move reader)
-        art.PackFiles.close(move files)
-        // In blocks several maps are read at once.
-        let info = PeWgpuAdapterInfo {
-            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
-            features: 0u32, name_len: 0u32, name: [0u8; 96],
-        }
-        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
-        let format = art.BlockFormat.select(info.features & FEAT_BC != 0u32, info.features & FEAT_ASTC != 0u32, info.features & FEAT_ETC2 != 0u32)
-        p.textures.format = format
-        for i in 0u64..3u64 { p.textures.all[i].packet = art.prepare_material(even_file(70u32 + i.to_u32(), 512u32, [192u8, 16u8, 16u8])?.view_of(), format, .None)? }
-        let beside = art.with_pack_files(move m, art.PackThreads { maps: 4u32, tiles: 2u32 }, |mut files: art.PackFiles| { play_beside(ctx, p, mut files) })
-        std.test.assert_eq("with threads and format ${format.code()}: ${beside}", beside, "1024 2048 512")
     }
 }
 
 test "a picture that waits for its textures has all finer maps in it" {
-    provide { WgpuRaw } {
+    provide { WgpuRaw, card_turn.Shared } {
         let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
         defer { WgpuRaw.context_destroy(ctx) }
         let p = red_boxes(2u32, 4.0f32)?

@@ -61,31 +61,31 @@ fn reference_hit(o:vec3f,d:vec3f,range:f32,skin:f32)->ReferenceHit{
     if soil.t<range{h.t=soil.t;h.n=soil.n;h.albedo=soil.albedo;}
     let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
     var i=0u;
-    loop{
+    for(var step=0u;step<f.counts.y;step++){
         if i>=f.counts.y{break;}
         let node=nodes[i];
-        if traced&&node.reflectance.w<0.{i=max(i+1u,u32(node.lo.w));continue;}
+        if traced&&node.reflectance.w<0.{i=u32(node.lo.w);continue;}
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
-        if entry>h.t||exit<max(.009,entry){i=max(i+1u,u32(node.lo.w));continue;}
+        if entry>h.t||exit<max(.009,entry){i=u32(node.lo.w);continue;}
+        i=oe_node_after(node);
         if node.hi.w>0.{
-           if node.hi.w<1.&&reference_random()>=node.hi.w{i++;continue;}
+           if node.hi.w<1.&&reference_random()>=node.hi.w{continue;}
            var axis=vec3f(0.,0.,1.);
            if c.x>=max(c.y,c.z){axis=vec3f(1.,0.,0.);}
            else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
            var near=entry;var normal=-sign(d)*axis;
            if node.hi.w>=2.{
                let hit=oe_rigid_clip(node,o,d);
-               if hit.near>h.t||hit.far<max(.009,hit.near){i++;continue;}
+               if hit.near>h.t||hit.far<max(.009,hit.near){continue;}
                near=hit.near;normal=hit.normal;
            }
-           if near<=0.{i++;continue;}
+           if near<=0.{continue;}
            h.t=max(.001,near);h.n=normal;
            h.albedo=box_albedo(node);
            h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
         }
-        i++;
     }
     if traced{
         var start=.009;

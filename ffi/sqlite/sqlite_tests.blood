@@ -1,14 +1,5 @@
 namespace pe.ffi.sqlite
 
-const TEST_DIR: str = "/tmp/pe-ffi-sqlite-test"
-
-fn fresh(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
-    let dir = "${TEST_DIR}/${name}"
-    let _ = try std.sys.Fs.remove_tree(dir)
-    assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
-    "${dir}/a b ü.sqlite"
-}
-
 fn opened(path: str) -> u64 needs { SqliteRaw, std.test.Asserts } {
     match open(path, 1000u32) {
         .Ok(db) => db
@@ -22,9 +13,10 @@ test "the result has the layout that the C file checks" {
 }
 
 test "a script gives its rows as text and a closed database is an error" {
-    provide { std.sys.SystemFs, SqliteRaw } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, SqliteRaw } {
         assert SqliteRaw.version() >= 3024000i32
-        let db = opened(fresh("rows"))
+        let dir = test_folder.fresh("rows")
+        let db = opened("${dir}/a b ü.sqlite")
         assert run(db, "CREATE TABLE a(id INTEGER PRIMARY KEY, t TEXT); -- a note\nINSERT INTO a VALUES(1,'x'),(2,NULL),(3,'ä'); SELECT id,t,'e' FROM a;") == .Ok("1|x|e\n2||e\n3|ä|e\n")
         assert run(db, "") == .Ok("")
         assert SqliteRaw.close(db) == STATUS_OK
@@ -34,7 +26,7 @@ test "a script gives its rows as text and a closed database is an error" {
         }
         assert SqliteRaw.close(db) == STATUS_BAD_HANDLE
         // The next database takes the same place, and the old handle does not reach it.
-        let other = opened("${TEST_DIR}/rows/other.sqlite")
+        let other = opened("${dir}/other.sqlite")
         assert other != db
         assert run(db, "SELECT 1;") is .Err(_)
         assert SqliteRaw.close(other) == STATUS_OK
@@ -42,8 +34,8 @@ test "a script gives its rows as text and a closed database is an error" {
 }
 
 test "an error or a forgotten commit undoes the whole transaction" {
-    provide { std.sys.SystemFs, SqliteRaw } {
-        let db = opened(fresh("undo"))
+    provide { std.sys.SystemEnv, std.sys.SystemFs, SqliteRaw } {
+        let db = opened("${test_folder.fresh("undo")}/a b ü.sqlite")
         assert run(db, "CREATE TABLE a(id INTEGER PRIMARY KEY); INSERT INTO a VALUES(1);") == .Ok("")
         match run(db, "BEGIN IMMEDIATE; INSERT INTO a VALUES(2); INSERT INTO a VALUES(1); INSERT INTO a VALUES(3); COMMIT;") {
             .Ok(_) => assert false
@@ -56,8 +48,8 @@ test "an error or a forgotten commit undoes the whole transaction" {
 }
 
 test "a folder that is not there is an error" {
-    provide { SqliteRaw } {
-        match open("${TEST_DIR}/not/there.sqlite", 0u32) {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, SqliteRaw } {
+        match open("${test_folder.fresh("missing")}/not/there.sqlite", 0u32) {
             .Ok(_) => assert false
             .Err(e) => assert e.message == "unable to open database file"
         }
@@ -65,8 +57,8 @@ test "a folder that is not there is an error" {
 }
 
 test "run_bin streams raw BLOB, TEXT, INTEGER, and NULL columns without hex encoding" {
-    provide { std.sys.SystemFs, SqliteRaw } {
-        let db = opened(fresh("bin"))
+    provide { std.sys.SystemEnv, std.sys.SystemFs, SqliteRaw } {
+        let db = opened("${test_folder.fresh("bin")}/a b ü.sqlite")
         assert run(db, "CREATE TABLE b(id INTEGER PRIMARY KEY, name TEXT, payload BLOB); INSERT INTO b VALUES(7,'a|b',X'00017C0AFFFE'),(8,NULL,X'');") == .Ok("")
         let .Ok(raw) = run_bin(db, "SELECT id, name, payload FROM b ORDER BY id;") else { assert false; return }
         let s = raw.view_of()

@@ -1,0 +1,172 @@
+/// What a game shows for the first time while it runs: text, a fading actor, clouds, an effect. The card's compiler
+/// needs up to a second and more for such a program, and no picture may stand still for it.
+namespace pe_player_desktop
+
+/// How many pipelines the next stream asks for, and how many of them its end does not wait for.
+priv fn asked_pipelines(d: pe_gpu_abi.GpuDevice) -> (u32, u32) {
+    let (at, asked, later) = (0u64, 0u32, 0u32)
+    while at < d.stream.cmds.len() {
+        let op = d.stream.cmds[at] & 0xffffu32
+        if op == pe_gpu_abi.OP_PIPELINE_LATER { later += 1u32 }
+        if op == pe_gpu_abi.OP_CREATE_RENDER_PIPELINE || op == pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE
+            || op == pe_gpu_abi.OP_WIDE_RENDER_PIPELINE || op == pe_gpu_abi.OP_WIDE_COMPUTE_PIPELINE { asked += 1u32 }
+        at += (d.stream.cmds[at] >> 16u32).to_u64()
+    }
+    (asked, later)
+}
+
+test "text, a fading actor and clouds find their programs made when they first show" {
+    provide {
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        pe.ffi.sdl3.Sdl3Raw,
+        card_turn.Shared,
+    } {
+        let backend = NativeGpuBackend.open_headless(256u32, 144u32, .None)
+        if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 { return }
+        defer { backend.close() }
+        assert backend.configure_swapchain(256u32, 144u32)
+        let ctx = backend.wgpu_ctx
+        let root = fixture_root("first-uses")
+        let read = read_folder(root)
+        let proj = read.project.clone_project()
+        let .Ok(run) = pe_project.start_game_venom(read, .None) else { assert false; return }
+        let .Ok((pack, files, _)) = cooked_scene(root, read_folder(root), backend.texture_format()) else { assert false; return }
+        defer { art.PackFiles.close(files) }
+        let (choice, limits) = backend.level(pack.project)
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+        let keeper = pe_render.Keeper.within(256u32, 144u32, limits)
+        let opts = pe_stage.SceneOptions {
+            drawn: [256u32, 144u32], shown: [256u32, 144u32], tier: choice.tier, binding: backend.largest_binding(),
+            notes: backend.material_notes(),
+        }
+        let .Ok(scene) = ShownScene.open_stage(mut keeper, move pack, run.state.play, move opts) else { assert false; return }
+        assert scene.enable_swapchain_present(mut keeper).is_ok()
+        let ui = PlayerUi.new(proj)
+        let dev = DeviceInput.new(controls_of(proj), true)
+        let (frames, quads, faded, cloudy) = (0u32, 0u32, false, false)
+        // The game stands still until everything for later is made. Then one tick goes with each picture,
+        // and the pause menu brings the first text at tick 2.
+        for _ in 0u32..60000u32 {
+            let ready = frames > 0u32 && !scene.more_programs && scene.compiling == 0u32
+            if ready { assert run.step_n(1u32).is_ok() } else { std.sys.Clock.sleep(std.time.millis(1i64)) }
+            scene.tick(run.state.play)
+            assert scene.stream_stage(mut keeper, mut files) is .Ok(())
+            if scene.prepares_later() { assert scene.prepare_later(mut keeper, LaterWishes {}).is_ok() }
+            let (later_asked, later) = asked_pipelines(keeper.dev)
+            if frames > 0u32 { assert later_asked == later }
+            assert scene.draw(mut keeper, run.state.play, 1.0f32) is .Ok(())
+            if run.state.tick == 2u32 { ui.open_pause() }
+            let _ = ui.update(proj.game.name, "{}", PlayerSettings.default(), dev, 256u32, 144u32, 1.0f32, 16.0f32)
+            let .Ok(drawn) = scene.draw_ui(mut keeper, mut ui.surface, mut ui.atlas, [256u32, 144u32]) else { assert false; return }
+            quads = std.num.max(quads, drawn)
+            // No picture asks for a program that it needs itself.
+            let (asked, _) = asked_pipelines(keeper.dev)
+            if frames > 0u32 { assert asked == later_asked }
+            if ready { assert asked == 0u32 }
+            assert pe.ffi.wgpu.WgpuRaw.context_begin_window(ctx, 0u32, 1u32) == pe.ffi.wgpu.IMAGE_READY
+            let (status, report) = send_stream(ctx, mut keeper)
+            assert status == 0i32 && report.validation_errors == 0u32
+            if ready { assert report.pipelines_awaited == 0u32 }
+            scene.compiling = report.pipelines_open
+            frames += 1u32
+            let (clear, clouds) = scene.stage[0u64].painter.showed()
+            faded = faded || clear
+            cloudy = cloudy || clouds
+            if run.state.tick >= 12u32 { break }
+        }
+        // All three were there.
+        assert quads > 0u32 && faded && cloudy
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    }
+}
+
+test "effects that start in the middle of a game bring no program of their own" {
+    let project = world.Project.new(world.Game.default("later", "Later"), world.SceneData.new("main"))
+    let (picture, _) = project_picture(project, pe_render.Library.none(), 64u32, 32u32)
+    let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 31u64)
+    let .Ok(scene) = ShownScene.open(mut k, move picture) else { assert false; return }
+    let painter: view pe_render.Painter = scene.painter[0u64]
+    let shown: view pe_render.Picture = scene.picture[0u64]
+
+    let sea_config = pe_ocean.OceanConfig.default()
+    sea_config.spectral = .Some(pe_ocean.SpectralConfig.default())
+    let sea = pe_ocean.OceanState.new(pe_ocean.TerrainSurface.flat(-5.0f32, .Sea), sea_config, 7u32, 0.0f32, .None)?
+    let fluid_config = pe_fluids.FluidsConfig.default()
+    for detailed in [false, true] {
+        let pool = pe_fluids.RegionConfig.default()
+        pool.id = pe_fluids.IdSpec.Num { num: if detailed { 2u32 } else { 1u32 } }
+        pool.size = [4.0f32, 4.0f32, 4.0f32]
+        pool.resolution = [4u32, 1u32, 4u32]
+        pool.initial_volume = 4.0f32
+        if detailed { pool.detail = .Some(pe_fluids.DetailConfig.default()) }
+        fluid_config.regions.push(move pool)
+    }
+    let smoke = pe_fluids.FluidsState.from_project(pe_fluids.FluidsProjectView.default(), fluid_config, 77u32)?
+    assert smoke.has_coarse_visible && smoke.has_detail_active
+
+    // A game that cannot start them gets nothing.
+    let fx = DesktopEffects {}
+    let (before, before_later) = asked_pipelines(k.dev)
+    assert fx.prepare_next_program(mut k, painter, LaterWishes {}) == .Ok(false)
+    assert asked_pipelines(k.dev) == (before, before_later)
+    // The others get theirs in some steps, and nobody waits for any of them.
+    let steps = 0u32
+    while steps < 100u32 {
+        let .Ok(more) = fx.prepare_next_program(mut k, painter, LaterWishes { water: true, fluids: true }) else { assert false; return }
+        if !more { break }
+        steps += 1u32
+    }
+    assert steps > 1u32 && steps < 100u32 && !k.dev.compiles_later
+    let (made, later) = asked_pipelines(k.dev)
+    assert made > before + 30u32 && made - before == later - before_later
+    // Then they start, and also a larger pool of the detailed fluid needs no other programs.
+    assert fx.ocean.prepare(mut k, painter, shown, sea, 1.0f32).is_ok()
+    assert fx.fluids.prepare(mut k, painter, shown, smoke, 1.0f32).is_ok()
+    assert asked_pipelines(k.dev) == (made, later)
+    fluid_config.detail_bricks = .Some(4096u32)
+    let larger = pe_fluids.FluidsState.from_project(pe_fluids.FluidsProjectView.default(), fluid_config, 77u32)?
+    assert larger.has_detail_active && larger.detail_bricks() != smoke.detail_bricks()
+    assert fx.fluids.prepare(mut k, painter, shown, larger, 1.0f32).is_ok()
+    assert asked_pipelines(k.dev) == (made, later)
+
+    // The smoke of a gas that was clear at the start, a sky, and things that break into pieces on the card.
+    let gas_config = pe_fluids.FluidsConfig.default()
+    let gas_region = pe_fluids.RegionConfig.default()
+    gas_region.solver = pe_fluids.SolverSpec.Code { code: pe_fluids.SOLVER_GAS3D }
+    gas_region.size = [4.0f32, 2.0f32, 2.0f32]
+    gas_region.resolution = [16u32, 8u32, 8u32]
+    gas_config.regions.push(move gas_region)
+    let gas = pe_fluids.FluidsState.from_project(pe_fluids.FluidsProjectView.default(), gas_config, 77u32)?
+    assert gas.can_smoke() && !gas.has_gas3d_volume()
+    let sky = pe_atmosphere.AtmosphereState.default()
+    sky.optics = .Some(world.AtmosphereOptics.default())
+    let late = DesktopEffects {}
+    steps = 0u32
+    while steps < 100u32 {
+        let .Ok(more) = late.prepare_next_program(mut k, painter, LaterWishes { smoke: true, sky: true, pieces: 256u32 }) else { assert false; return }
+        if !more { break }
+        steps += 1u32
+    }
+    assert steps == 4u32
+    let (_, late_ones) = asked_pipelines(k.dev)
+    assert late.fluids.prepare(mut k, painter, shown, gas, 1.0f32).is_ok()
+    let (clear_gas, _) = asked_pipelines(k.dev)
+    for cell in [0u64, 15u64] {
+        // The second time the smoke has spread and its buffers are too small.
+        gas.regions[0u64].cells[cell * gas.regions[0u64].domain.stride[0u64]].d = 1.0f32
+        gas.tick += 1u32
+        assert gas.has_gas3d_volume()
+        assert late.fluids.prepare(mut k, painter, shown, gas, 1.0f32).is_ok()
+        assert late.fluids.has_heterogeneous() && asked_pipelines(k.dev) == (clear_gas, late_ones)
+    }
+    assert late.atmosphere.prepare(mut k, painter, shown, sky, 1.0f32, true).is_ok() && late.atmosphere.active
+    let packet = pe_destruction.DebrisPacket.zero()
+    packet.rows[5u64] = [0.0f32, 1.0f32, 8.0f32, 8.0f32]
+    assert late.debris.prepare(mut k, painter, shown, 1u32, [packet], 1.0f32, 134217728u64).is_ok() && late.debris.active
+    assert asked_pipelines(k.dev) == (clear_gas, late_ones)
+}

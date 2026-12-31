@@ -87,3 +87,59 @@ pub fn Closing.model_value(c: Closing) -> std.json.Value {
     o = interface.j_set(o, "requested", interface.j_bool(c.requested()))
     o
 }
+
+/// The most that the last saves may take (10 seconds).
+pub const CLOSING_WRITE_NS: u64 = 10_000_000_000u64
+
+/// A limit for the last work of the program. A disk that does not answer would keep the game open for
+/// ever. If `ends`, the program ends then, with the code 1. The files that are there stay whole.
+linear struct WriteLimit {
+    /// Closed when the work is done
+    done: std.sync.Channel<bool>
+    /// Without it the work has all the time it wants. It says whether the time was over.
+    thread: Option<std.sys.Thread<bool>>
+}
+
+priv linear struct WriteLimitJob {
+    done: std.sync.Receiver<bool>
+    limit_ns: u64
+    ends: bool
+}
+
+fn WriteLimit.start(limit_ns: u64, ends: bool) -> WriteLimit needs { std.sys.Threads, std.sys.Stdio, pe.ffi.crash.CrashRaw } {
+    let done = std.sync.Channel.new<bool>(1u64)
+    let job = WriteLimitJob { done: done.with_receiver({ r => r.share() }), limit_ns, ends }
+    let thread: Option<std.sys.Thread<bool>> = match move std.sys.Thread.spawn(
+        move job, std.sys.Thread.Options { name: .Some("closing") }, { move j => watch_the_end(move j) },
+    ) {
+        .Ok(running) => .Some(move running)
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move failed
+            let WriteLimitJob { done: unused, .. } = move arg
+            std.sync.Receiver.release(move unused)
+            .None
+        }
+    }
+    WriteLimit { done: move done, thread: move thread }
+}
+
+priv fn watch_the_end(move job: WriteLimitJob) -> bool needs { std.sys.Stdio, pe.ffi.crash.CrashRaw } {
+    let WriteLimitJob { done, limit_ns, ends } = move job
+    let late = done.recv_timeout(limit_ns) is .Err(std.sync.RecvTimeoutError.Timeout)
+    std.sync.Receiver.release(move done)
+    if late && ends {
+        std.sys.Stdio.eprintln("The game closed before its last save was written.")
+        // Without the ends of the libraries, which could wait for the thread that hangs.
+        pe.ffi.crash.CrashRaw.exit_now(1i32)
+    }
+    late
+}
+
+/// The work is done. True if it took longer than it might.
+fn WriteLimit.end(move w: WriteLimit) -> bool {
+    let WriteLimit { done, thread } = move w
+    std.sync.Channel.close(done)
+    let late = match move thread { .Some(running) => std.sys.Thread.join(move running), .None => false }
+    std.sync.Channel.release(move done)
+    late
+}

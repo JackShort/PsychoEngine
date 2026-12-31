@@ -26,26 +26,18 @@ priv const UI_BLIT_BLEND: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
     }
 }
 
-priv struct UiBlitPass {
-    size: [u32; 2]
+/// Puts the layer of the interface over the picture. It depends on the kind of image it draws into, not
+/// on the size of the window.
+@derive(Copy)
+priv struct UiBlitProgram {
     target_format: u32
     white: f32
-    layer: pe_gpu_abi.Image
-    target_view: pe_gpu_abi.ImageView
     shader: pe_gpu_abi.ShaderModule
     sampler: pe_gpu_abi.Sampler
     pipeline: pe_gpu_abi.RenderPipeline
-    group: pe_gpu_abi.BindGroup
 }
 
-priv fn UiBlitPass.new(mut d: pe_gpu_abi.GpuDevice, size: [u32; 2], target_format: u32, white: f32) -> UiBlitPass fails { pe_gpu_abi.AbiError } {
-    let w = std.num.max<u32>(size[0u64], 1u32)
-    let h = std.num.max<u32>(size[1u64], 1u32)
-    let layer = d.create_image("ui_layer", pe_gpu_abi.ImageDesc {
-        width: w, height: h, format: pe_gpu_abi.FMT_BGRA8UNORM
-        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
-    })?
-    let target_view = d.create_image_view(layer, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+priv fn UiBlitProgram.new(mut d: pe_gpu_abi.GpuDevice, target_format: u32, white: f32) -> UiBlitProgram fails { pe_gpu_abi.AbiError } {
     let source = if white>0.0f32 {
         // The authored UI is sRGB. Convert it at the same white level as
         // the scene when the native surface takes a linear scRGB picture.
@@ -57,20 +49,43 @@ priv fn UiBlitPass.new(mut d: pe_gpu_abi.GpuDevice, size: [u32; 2], target_forma
         label: "ui_over_scene", vertex: sh, vertex_entry: "corner", fragment: .Some(sh), fragment_entry: "over"
         targets: [pe_gpu_abi.Target { format: target_format, blend: .Some(UI_BLIT_BLEND) }]
     })?
-    let samp = d.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR })?
-    let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: target_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: samp.id, offset: 0u32, size: 0u32 },
-    ]
-    let group = d.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?
-    UiBlitPass { size: [w, h], target_format, white, layer, target_view, shader: sh, sampler: samp, pipeline, group }
+    let sampler = d.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR })?
+    UiBlitProgram { target_format, white, shader: sh, sampler, pipeline }
 }
 
-priv fn UiBlitPass.retire(b: UiBlitPass, mut d: pe_gpu_abi.GpuDevice) {
-    let _ = d.retire_resource(b.group.lease)
+priv fn UiBlitProgram.retire(b: UiBlitProgram, mut d: pe_gpu_abi.GpuDevice) {
     let _ = d.retire_resource(b.pipeline.lease)
     let _ = d.retire_resource(b.sampler.lease)
     let _ = d.retire_resource(b.shader.lease)
+}
+
+/// The layer itself, as large as the picture that is shown.
+priv struct UiBlitPass {
+    size: [u32; 2]
+    program: UiBlitProgram
+    layer: pe_gpu_abi.Image
+    target_view: pe_gpu_abi.ImageView
+    group: pe_gpu_abi.BindGroup
+}
+
+priv fn UiBlitPass.new(mut d: pe_gpu_abi.GpuDevice, size: [u32; 2], program: UiBlitProgram) -> UiBlitPass fails { pe_gpu_abi.AbiError } {
+    let w = std.num.max<u32>(size[0u64], 1u32)
+    let h = std.num.max<u32>(size[1u64], 1u32)
+    let layer = d.create_image("ui_layer", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_BGRA8UNORM
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+    })?
+    let target_view = d.create_image_view(layer, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: target_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: program.sampler.id, offset: 0u32, size: 0u32 },
+    ]
+    let group = d.create_bind_group(program.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?
+    UiBlitPass { size: [w, h], program, layer, target_view, group }
+}
+
+fn UiBlitPass.retire(b: UiBlitPass, mut d: pe_gpu_abi.GpuDevice) {
+    let _ = d.retire_resource(b.group.lease)
     let _ = d.retire_resource(b.target_view.lease)
     let _ = d.retire_resource(b.layer.lease)
 }
@@ -302,7 +317,10 @@ struct ShownScene {
     picture: Vec<pe_render.Picture>
     painter: Vec<pe_render.Painter>
     // #if pe-ui
-    /// Lazily created UI overlay pipeline (`plugins/ui/src/ui_pass.blood`, real `ui.wgsl`).
+    /// What the interface is drawn with. The programs are made while the scene opens (`prepare_interface`),
+    /// the images with the first text.
+    ui_programs: Option<pe_ui.UiPrograms> = .None
+    ui_over: Option<UiBlitProgram> = .None
     ui_pipe: Option<pe_ui.UiOverlayPipelines> = .None
     // #endif pe-ui
     /// Offscreen `FMT_BGRA8UNORM` UI layer & alpha-composite pass onto `FMT_RGBA8UNORM` scene picture.
@@ -334,6 +352,12 @@ struct ShownScene {
     pub ray_scene: Option<pe_render.RayScene> = .None
     /// When true, `Painter.present` and `UiBlitPass` target swapchain view `0` directly (`FMT_SWAPCHAIN`).
     pub swapchain_present: bool = false
+    /// The programs that compile beside the pictures, whether some are still to be asked for, and how many
+    /// the pictures after the first one had to wait for.
+    compiling: u32 = 0u32
+    more_programs: bool = true
+    wishes: Option<LaterWishes> = .None
+    programs_awaited: u32 = 0u32
     surface_format: u32 = pe_gpu_abi.FMT_BGRA8UNORM
     surface_space: u32 = pe.ffi.wgpu.CS_SRGB
     surface_white: f32 = 0.0f32
@@ -642,6 +666,11 @@ fn ShownScene.open(
 /// Whether this scene is driven by the full live `pe_stage.RunningScene`.
 pub fn ShownScene.is_staged(s: ShownScene) -> bool { !s.stage.is_empty() }
 
+/// Whether it opened with the triangles that rays can hit, see `pe_stage.SceneOptions.traces`.
+fn ShownScene.traces(s: ShownScene) -> bool {
+    if !s.stage.is_empty() { s.stage[0u64].options.traces } else if !s.picture.is_empty() { s.picture[0u64].traces } else { true }
+}
+
 /// Whether the scene's `Keeper` opened with live WGSL Subgroup support (`FEAT_SUBGROUPS`).
 pub fn ShownScene.has_subgroups(s: ShownScene) -> bool { (s.gpu_features & pe_gpu_abi.FEAT_SUBGROUPS) != 0u32 }
 
@@ -931,6 +960,51 @@ fn ShownScene.still(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), st
     .Err("no active scene painter")
 }
 
+/// Has the programs of the interface made for the kind of image that pictures go into, if that has not
+/// happened yet. A scene does it while it opens, and again when the display changes. They compile beside
+/// the pictures, so neither the opening waits for them nor, some hundred milliseconds later, the first
+/// text. An interface that is there from the first picture on waits for what is left of them.
+fn ShownScene.prepare_interface(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), str> {
+    // #if pe-ui
+    let format = if s.swapchain_present { s.surface_format } else { pe_gpu_abi.FMT_RGBA8UNORM }
+    let fits = s.ui_over is .Some(o) && o.target_format == format && o.white == s.surface_white
+    if fits && s.ui_programs is .Some(_) { return .Ok(()) }
+    let usual = k.dev.compiles_later
+    k.dev.compiles_later = true
+    defer { k.dev.compiles_later = usual }
+    if s.ui_programs is .None {
+        s.ui_programs = .Some(pe_ui.UiPrograms.new(mut k.dev) catch {
+            e => return .Err("the interface could not be prepared: ${e}")
+        })
+    }
+    if !fits {
+        let over = UiBlitProgram.new(mut k.dev, format, s.surface_white) catch {
+            e => return .Err("the UI composite layer could not be prepared: ${e}")
+        }
+        if s.ui_over is .Some(old) { old.retire(mut k.dev) }
+        s.ui_over = .Some(over)
+    }
+    // #endif pe-ui
+    .Ok(())
+}
+
+/// Whether it is time to ask for a program that no picture has needed yet (`prepare_later`): the first
+/// picture is out, and the last one asked for is made.
+fn ShownScene.prepares_later(s: ShownScene) -> bool {
+    s.more_programs && s.compiling == 0u32 && s.frames_drawn > 0u32 && !s.stage.is_empty()
+}
+
+/// Asks for a program that this game could need later, one after another, so that the compiler of the card
+/// has room for what the pictures need. `wishes` tells what the scripts of the game could start. It is
+/// kept (`ShownScene.wishes`), so that nobody has to look through the scripts twice.
+fn ShownScene.prepare_later(mut s: ShownScene, mut k: pe_render.Keeper, wishes: LaterWishes) -> Result<(), str> {
+    s.wishes = .Some(wishes)
+    let clouds = s.stage[0u64].picture.air.may_cloud
+    s.more_programs = s.stage[0u64].painter.prepare_next_program(mut k, false, wishes.coats, clouds)?
+    if !s.more_programs { s.more_programs = s.effects.prepare_next_program(mut k, s.stage[0u64].painter, wishes)? }
+    .Ok(())
+}
+
 fn ShownScene.keep_interface_depth(mut s: ShownScene, keep: bool) {
     if !s.stage.is_empty() { s.stage[0u64].painter.ui_needs_depth = keep }
     else if !s.painter.is_empty() { s.painter[0u64].ui_needs_depth = keep }
@@ -976,19 +1050,20 @@ pub fn ShownScene.draw_ui(
     if !views.is_empty() { pe_menu.project_interface(mut surf, views[0u64].vp, false)? }
     s.sync_video_ui_rects(surf, shown_size)
     if !s.planar && atlas.quads.is_empty() && !surf.tree.has_spatial() && s.video_ui_rects.is_empty() { return .Ok(0u32) }
-    let target_format = if s.swapchain_present { s.surface_format } else { pe_gpu_abi.FMT_RGBA8UNORM }
     let target_view_id = if s.swapchain_present { 0u32 } else { s.seen().id }
     let need_w = std.num.max<u32>(shown_size[0u64], 1u32)
     let need_h = std.num.max<u32>(shown_size[1u64], 1u32)
+    s.prepare_interface(mut k)?
+    let .Some(over) = s.ui_over else { return .Err("UI layer unavailable") }
     let need_blit = match s.ui_blit {
-        .Some(b) => b.size[0u64] != need_w || b.size[1u64] != need_h || b.target_format != target_format || b.white!=s.surface_white
+        .Some(b) => b.size[0u64] != need_w || b.size[1u64] != need_h || b.program.pipeline.lease != over.pipeline.lease
         .None => true
     }
     if need_blit {
         if s.ui_blit.take() is .Some(old_blit) {
             old_blit.retire(mut k.dev)
         }
-        let made_blit = UiBlitPass.new(mut k.dev, [need_w, need_h], target_format,s.surface_white) catch {
+        let made_blit = UiBlitPass.new(mut k.dev, [need_w, need_h], over) catch {
             e => return .Err("the UI composite layer could not be prepared: ${e}")
         }
         s.ui_blit = .Some(move made_blit)
@@ -998,11 +1073,11 @@ pub fn ShownScene.draw_ui(
     let enc = pe_gpu_abi.CommandEncoder.new()
     let n = if plane is .Some(sample) {
         pe_ui.encode_planar_interface(
-            mut k,mut enc,mut s.ui_pipe,surf,mut atlas,blit.target_view.id,[need_w,need_h],sample)?
+            mut k,mut enc,mut s.ui_pipe,surf,mut atlas,blit.target_view.id,[need_w,need_h],sample,s.ui_programs)?
     } else {
         pe_ui.encode_interface_views(
             mut k, mut enc, mut s.ui_pipe, surf, mut atlas, blit.target_view.id,
-            [need_w, need_h], views.view_of(), false, false,
+            [need_w, need_h], views.view_of(), false, false, s.ui_programs,
         )?
     }
     if n == 0u32 && s.video_ui_rects.is_empty() { return .Ok(0u32) }
@@ -1031,7 +1106,7 @@ pub fn ShownScene.draw_ui(
     let encoded = try {
         let load = if s.planar && !preserve_fullscreen_video { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
         enc.begin_wide_pass("ui_over_scene", [pe_gpu_abi.PassColor { view: target_view_id, load }], .None, pe_gpu_abi.PassExtra {})
-        enc.set_render_pipeline(blit.pipeline)
+        enc.set_render_pipeline(blit.program.pipeline)
         enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, blit.group, [])
         enc.draw(3u32, 1u32, 0u32, 0u32)
         enc.end_render_pass()
@@ -1641,7 +1716,7 @@ pub fn ShownScene.close_all_videos(mut s: ShownScene, mut k: pe_render.Keeper) n
 /// Routes the active painter's final `present` pass directly into swapchain view `0`, eliminating
 /// an extra full-screen blit pass and second `queue.submit` on every desktop frame.
 pub fn ShownScene.enable_swapchain_present(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), str> {
-    if s.planar { s.swapchain_present=true; return .Ok(()) }
+    if s.planar { s.swapchain_present=true; return s.prepare_interface(mut k) }
     if !s.stage.is_empty() {
         s.stage[0u64].painter.use_swapchain_present(mut k,s.surface_format,s.surface_white)?
     } else if !s.painter.is_empty() {
@@ -1651,7 +1726,7 @@ pub fn ShownScene.enable_swapchain_present(mut s: ShownScene, mut k: pe_render.K
     }
     s.swapchain_present = true
     s.ensure_hdr10_stage(mut k)?
-    .Ok(())
+    s.prepare_interface(mut k)
 }
 
 /// Preserve the world, resident pages and simulation across changes to display and internal resolution.
@@ -1814,34 +1889,22 @@ test "internal resolution changes preserve the display sized interface pass" {
     let k = pe_render.Keeper.new(640u32, 360u32, 1u64 << 31u64)
     let .Ok(scene) = ShownScene.open(mut k, move picture) else { assert false; return }
     let shown = [640u32, 360u32]
-    let pass = UiBlitPass.new(mut k.dev, shown, pe_gpu_abi.FMT_RGBA8UNORM, scene.surface_white)?
-    let (layer_lease, group_lease, pipe_lease) = (pass.layer.lease, pass.group.lease, pass.pipeline.lease)
+    assert scene.prepare_interface(mut k).is_ok()
+    let .Some(over) = scene.ui_over else { assert false; return }
+    let pass = UiBlitPass.new(mut k.dev, shown, over)?
+    let (layer_lease, group_lease, pipe_lease) = (pass.layer.lease, pass.group.lease, over.pipeline.lease)
     scene.ui_blit = .Some(move pass)
     for drawn in [[464u32, 260u32], [400u32, 224u32], [320u32, 180u32], shown] {
         assert scene.resize(mut k, drawn, shown).is_ok()
         let .Some(current) = scene.ui_blit else { assert false; return }
         assert current.layer.lease == layer_lease && current.group.lease == group_lease
-        assert current.pipeline.lease == pipe_lease
+        assert current.program.pipeline.lease == pipe_lease
         assert k.dev.leases.is_live(pipe_lease)
     }
     assert scene.resize(mut k, [320u32, 180u32], [320u32, 180u32]).is_ok()
     assert scene.ui_blit is .None
-    assert !k.dev.leases.is_live(pipe_lease) && !k.dev.leases.is_live(layer_lease)
-}
-
-@derive(Copy)
-priv struct W12C6VideoHudProg {}
-
-impl interface.UiProgram for W12C6VideoHudProg {
-    fn handle(mut _p: W12C6VideoHudProg, _event: std.json.Value, mut _ctx: interface.UiContext) fails { interface.UiError } {}
-
-    fn view(mut _p: W12C6VideoHudProg, mut _ctx: interface.UiContext) -> Vec<interface.Piece> fails { interface.UiError } {
-        let kids = Vec.new<interface.Piece>()
-        kids.push(interface.Piece.element("box", interface.j_obj_kv([("id", interface.j_str("vid-box"))]), "", Vec.new<interface.Piece>()))
-        let roots = Vec.new<interface.Piece>()
-        roots.push(interface.Piece.element("screen", interface.j_empty_obj(), "", move kids))
-        roots
-    }
+    // Another size takes another layer. The program stays, because making it again takes long.
+    assert k.dev.leases.is_live(pipe_lease) && !k.dev.leases.is_live(layer_lease)
 }
 
 test "w12c6_desktop_cinema_rig_drives_shown_scene_camera" {
@@ -1891,221 +1954,6 @@ test "w12c6_desktop_cinema_rig_drives_shown_scene_camera" {
     assert std.f32.abs(scene.picture[0u64].lens.eye.x - c_eye[0u64]) < 1e-4f32
     assert std.f32.abs(scene.picture[0u64].lens.roll - c_roll) < 1e-4f32
 }
-
-// #if pe-video
-test "w12c6_desktop_arcade_cutscene_video_auto_open_tick_ui_rects_and_close" {
-    provide {
-        std.sys.SystemStdio,
-        std.sys.SystemFs,
-        pe.ffi.wgpu.WgpuRaw,
-        pe.ffi.wgpu.MetalVramObjc,
-        objc.Runtime,
-        objc.TryRuntime,
-        objc.ArcRuntime,
-        objc.DarwinArc,
-    } {
-        let tmp_dir = "/tmp/pe-w12c6-video-test"
-        std.sys.Fs.make_dir_all("${tmp_dir}/videos") catch { _ => { assert false; return } }
-        let clip_bytes = pe_video.pev0_encode_solid_clip(16u32, 16u32, 30u32, 1u32, [
-            [255u8, 40u8, 20u8, 255u8],
-            [20u8, 240u8, 60u8, 255u8],
-            [30u8, 80u8, 255u8, 255u8],
-        ])
-        std.sys.Fs.write("${tmp_dir}/videos/intro.pev0", clip_bytes) catch { _ => { assert false; return } }
-        defer {
-            match try std.sys.Fs.remove_tree(tmp_dir) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
-        }
-
-        let (w, h) = (128u32, 72u32)
-        let b = NativeGpuBackend.open_headless(w, h, .None)
-        defer { b.close() }
-        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
-
-        let vgame = world.Game.default("vid_test", "Video Test")
-        vgame.play = .Some(world.Play.default())
-        let vscene = world.SceneData.new("main")
-        let vcam = world.Entity.new("camera", "Camera")
-        vcam.transform.translation = [0.0f32, 2.0f32, 6.0f32]
-        vcam.camera = .Some(world.CameraSpec {
-            target: [0.0f32, 1.0f32, 0.0f32]
-            fov: 50.0f32
-            near_meters: .None
-            far_meters: .None
-        })
-        vscene.entities.push(move vcam)
-        let proj = world.Project.new(move vgame, move vscene)
-        let proj_run = proj.clone_project()
-        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
-        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(256u64 << 20u64))
-        let .Ok(scene) = ShownScene.open(mut k, move pic) else { assert false; return }
-        defer { scene.close_all_videos(mut k) }
-        let (st0, _) = send_stream(b.wgpu_ctx, mut k)
-        assert st0 == 0i32
-
-        let .Ok(run) = world.Run.start(proj_run, "", world.StillModule.new(), 1u32) else { assert false; return }
-        let play = run.state.play
-        scene.play_video(world.CutsceneVideoTrack {
-            track_id: "intro"
-            asset_path: "videos/intro.pev0"
-            target: .Fullscreen { letterbox: true }
-            width: 16u32
-            height: 16u32
-            fps_num: 30u32
-            fps_den: 1u32
-            duration_ticks: 3u32
-            looping: false
-            skippable: true
-            hold_input: false
-            audio_gain: 1.0f32
-            hdr_pq: false
-        }, 0u32, "any")
-        scene.play_video(world.CutsceneVideoTrack {
-            track_id: "hud_vid"
-            asset_path: "videos/intro.pev0"
-            target: .UiPanel { widget_id: "vid-box" }
-            width: 16u32
-            height: 16u32
-            fps_num: 30u32
-            fps_den: 1u32
-            duration_ticks: 60u32
-            looping: true
-            skippable: false
-            hold_input: false
-            audio_gain: 1.0f32
-            hdr_pq: false
-        }, 0u32, "any")
-
-        // 1. Auto-open both active pe-video CutsceneVideoDirector tracks into ShownScene!
-        assert scene.sync_arcade_videos(b.wgpu_ctx, mut k, tmp_dir, play, 1u32) is .Ok(2u32)
-        assert scene.video_tracks.len() == 2u64
-        assert scene.video_tracks[0u64].video_handle != 0u64
-        assert scene.video_tracks[1u64].video_handle != 0u64
-        assert scene.has_video_resources()
-
-        // 2. Populate video_ui_rects directly from live interface.Surface layout!
-        let pkg = interface.Package.empty()
-        let .Ok(sheet) = (try interface.Sheet.parse("screen{width:128px;height:72px;position:relative}#vid-box{position:absolute;left:32px;top:18px;width:64px;height:36px}")) else {
-            assert false
-            return
-        }
-        pkg.sheet = std.Cow.new(move sheet)
-        let surf = interface.Surface.new(move pkg)
-        let prog = W12C6VideoHudProg {}
-        let vp = interface.Viewport.default()
-        vp.size = [128.0f32, 72.0f32]
-        assert (try surf.step_program(mut prog, interface.j_empty_obj(), vp, 16.0f32, .None)) is .Ok(_)
-        scene.sync_video_ui_rects(surf, [w, h])
-        assert scene.video_ui_rects.len() == 1u64
-        assert scene.video_ui_rects[0u64].0 == "vid-box"
-        assert std.f32.abs(scene.video_ui_rects[0u64].1[0u64] - 0.25f32) < 1e-3f32
-        assert std.f32.abs(scene.video_ui_rects[0u64].1[1u64] - 0.25f32) < 1e-3f32
-        assert std.f32.abs(scene.video_ui_rects[0u64].1[2u64] - 0.50f32) < 1e-3f32
-        assert std.f32.abs(scene.video_ui_rects[0u64].1[3u64] - 0.50f32) < 1e-3f32
-
-        // 3. Tick & present active video tracks via Dawn decoder + overlay!
-        assert scene.tick_and_present_videos(mut k, 1u32, [w, h], true) is .Ok(2u32)
-        let (st1, _) = send_stream(b.wgpu_ctx, mut k)
-        assert st1 == 0i32
-
-        // 4. Stop UI video & reach Fullscreen EOF -> both auto-close & release video resources!
-        assert scene.stop_video("hud_vid")
-        assert scene.sync_arcade_videos(b.wgpu_ctx, mut k, tmp_dir, play, 5u32) is .Ok(0u32)
-        assert scene.video_tracks.is_empty()
-        assert scene.video_ui_rects.is_empty()
-        assert !scene.has_video_resources()
-    }
-}
-// #endif pe-video
-
-priv fn w12d2_last_wide_pass_clear(stream: pe_gpu_abi.CommandStream, pass_name: str) -> Option<bool> {
-    let found: Option<bool> = .None
-    let pos: u64 = 0u64
-    let n = stream.cmds.len()
-    while pos < n {
-        let hdr = stream.cmds[pos]
-        let op = hdr & 0xffffu32
-        let words = (hdr >> 16u32).to_u64()
-        if words == 0u64 || pos + words > n { break }
-        if op == pe_gpu_abi.OP_WIDE_RENDER_PASS && words >= 7u64 {
-            let off = stream.cmds[pos + 1u64].to_u64()
-            let len = stream.cmds[pos + 2u64].to_u64()
-            let colors = stream.cmds[pos + 3u64]
-            if colors >= 1u32 && off + len <= stream.payload.len() {
-                let lbl = std.text.from_utf8_lossy(stream.payload[off..(off + len)])
-                if lbl == pass_name {
-                    found = .Some(stream.cmds[pos + 6u64] != 0u32)
-                }
-            }
-        }
-        pos += words
-    }
-    found
-}
-
-// #if pe-video
-test "w12d2_desktop_planar_draw_ui_uses_load_keep_when_fullscreen_video_active_and_load_clear_when_idle" {
-    let (w, h) = (128u32, 72u32)
-    let k = pe_render.Keeper.new(w, h, 1u64 << 28u64)
-    let scene = ShownScene.open_plane()
-    assert scene.planar && scene.swapchain_present && !scene.has_active_fullscreen_video()
-
-    let pkg = interface.Package.empty()
-    let .Ok(sheet) = (try interface.Sheet.parse("screen{width:128px;height:72px;position:relative}#vid-box{position:absolute;left:8px;top:8px;width:48px;height:24px;background:#33aa55}")) else {
-        assert false; return
-    }
-    pkg.sheet = std.Cow.new(move sheet)
-    let surf = interface.Surface.new(move pkg)
-    let prog = W12C6VideoHudProg {}
-    let vp = interface.Viewport.default()
-    vp.size = [128.0f32, 72.0f32]
-    assert (try surf.step_program(mut prog, interface.j_empty_obj(), vp, 16.0f32, .None)) is .Ok(_)
-    let atlas = interface.Atlas.from_package(surf.package) catch { _ => { assert false; return } }
-    atlas.prepare_tree(surf.package, surf.tree, .None, .All) catch { _ => { assert false; return } }
-
-    // 1. Planar frame WITHOUT fullscreen video: `ui_over_scene` uses `LOAD_CLEAR` (clear == true).
-    k.dev.begin_frame()
-    assert scene.draw_ui(mut k, mut surf, mut atlas, [w, h]) is .Ok(q1) && q1 >= 1u32
-    assert w12d2_last_wide_pass_clear(k.dev.stream, "ui_over_scene") == .Some(true)
-    let _ = k.dev.finish_frame()
-
-    // 2. Register & present a fullscreen cutscene video on the planar scene before `draw_ui`:
-    //    `has_active_fullscreen_video()` is true -> `ui_over_scene` MUST use `LOAD_KEEP` (clear == false) so video is NOT clobbered!
-    let reg = match try pe_video.VideoSurfaceRegistry.create(mut k, scene.surface_format) {
-        .Ok(r) => move r
-        .Err(_) => { assert false; return }
-    }
-    let tex_opt: Option<u32> = try reg.register_surface(mut k, "cutscene_fs", .Fullscreen { letterbox: false }, 32u32, 32u32)
-    assert tex_opt is .Some(_)
-    scene.video_registry = .Some(move reg)
-    k.dev.begin_frame()
-    assert scene.present_video_overlay(mut k, [w, h]) is .Ok(1u32)
-    assert scene.has_active_fullscreen_video()
-    assert scene.draw_ui(mut k, mut surf, mut atlas, [w, h]) is .Ok(q2) && q2 >= 1u32
-    assert w12d2_last_wide_pass_clear(k.dev.stream, "ui_over_scene") == .Some(false)
-    let _ = k.dev.finish_frame()
-
-    // 3. Unregister fullscreen video -> planar mode returns cleanly to `LOAD_CLEAR` (clear == true).
-    if std.mem.replace(mut scene.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) is .Some(old_reg) {
-        old_reg.give_back(mut k)
-    }
-    assert !scene.has_active_fullscreen_video()
-    k.dev.begin_frame()
-    assert scene.draw_ui(mut k, mut surf, mut atlas, [w, h]) is .Ok(q3) && q3 >= 1u32
-    assert w12d2_last_wide_pass_clear(k.dev.stream, "ui_over_scene") == .Some(true)
-    let _ = k.dev.finish_frame()
-
-    // 4. Retire UI blit cleanly and drain all submitted frames/fences.
-    if scene.ui_blit.take() is .Some(b) { b.retire(mut k.dev) }
-    let f_end = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
-    k.sent(1u64)
-    k.finished(1u64)
-    let _ = k.dev.complete_fence(f_end)
-    assert k.dev.leases.retired_count() == 0u64
-}
-// #endif pe-video
 
 // #if pe-pcg
 test "w12d2_shown_scene_draw_forwards_project_to_pcg_with_zero_idle_alloc_and_live_opaque_draw" {

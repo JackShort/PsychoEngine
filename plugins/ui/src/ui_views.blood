@@ -29,19 +29,19 @@ pub fn project_interface(mut surf: interface.Surface, vp: [f32; 16], changed: bo
 pub fn encode_planar_interface(
     mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder, mut pipelines: Option<UiOverlayPipelines>,
     surf: interface.Surface, mut atlas: interface.Atlas, target: u32,
-    size: [u32; 2], plane: interface.PlaneBatch,
+    size: [u32; 2], plane: interface.PlaneBatch, ready: Option<UiPrograms> = .None,
 ) -> Result<u32, str> {
     if pipelines is .None { atlas.new_target(surf.package) catch { e => return .Err(e.message()) } }
     atlas.prepare(surf) catch { e => return .Err(e.message()) }
     atlas.composite_plane(plane) catch { e => return .Err(e.message()) }
     let full = UiOverlayView.screen_default(size[0u64],size[1u64],0u32)
-    encode_interface_batch(mut k,mut enc,mut pipelines,mut atlas,target,full,true,true)
+    encode_interface_batch(mut k,mut enc,mut pipelines,mut atlas,target,full,true,ready,true)
 }
 
 priv fn encode_interface_batch(
     mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder,
     mut pipelines: Option<UiOverlayPipelines>, mut atlas: interface.Atlas,
-    target: u32, view: UiOverlayView, first: bool, planar: bool = false,
+    target: u32, view: UiOverlayView, first: bool, ready: Option<UiPrograms>, planar: bool = false,
 ) -> Result<u32, str> {
     if atlas.quads.is_empty() { return .Ok(0u32) }
     // Each camera writes the same quad and display buffers. Order the
@@ -51,7 +51,7 @@ priv fn encode_interface_batch(
         let _ = k.submit(before) catch { e => return .Err("could not submit the preceding UI view: ${e}") }
     }
     if pipelines is .None {
-        let made = UiOverlayPipelines.create(mut k.dev, atlas.size[0u64], atlas.size[1u64], atlas.page_count().to_u32(), 512u64) catch {
+        let made = UiOverlayPipelines.create(mut k.dev, atlas.size[0u64], atlas.size[1u64], atlas.page_count().to_u32(), 512u64, ready) catch {
             e => return .Err("could not prepare the UI pipeline: ${e}")
         }
         pipelines = .Some(move made)
@@ -66,10 +66,13 @@ priv fn encode_interface_batch(
     .Ok(count)
 }
 
+/// The images and buffers of the interface are made with the first text. `ready` are its programs if
+/// the scene has had them made before, otherwise they are made here too and the picture waits for them.
 pub fn encode_interface_views(
     mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder, mut pipelines: Option<UiOverlayPipelines>,
     surf: interface.Surface, mut atlas: interface.Atlas, target: u32,
     size: [u32; 2], views: [UiOverlayView], stereo: bool, clear_empty: bool,
+    ready: Option<UiPrograms> = .None,
 ) -> Result<u32, str> {
     if pipelines is .None {
         atlas.new_target(surf.package) catch { e => return .Err(e.message()) }
@@ -89,22 +92,22 @@ pub fn encode_interface_views(
                 atlas.prepare_for_view(surf.package, surf.tree, surf.router.input.ray_hit, view.vp, logical, .WorldOnly) catch {
                     e => return .Err(e.message())
                 }
-                total += encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, view, total == 0u32)?
+                total += encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, view, total == 0u32, ready)?
             }
         }
         // A headset shows game menus only on projected 3D panels. A split
         // display receives one shared screen-space HUD over all its cameras.
         if !stereo {
             atlas.prepare_filtered(surf, .ScreenOnly) catch { e => return .Err(e.message()) }
-            total += encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, full, total == 0u32)?
+            total += encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, full, total == 0u32, ready)?
         }
     } else {
         atlas.prepare(surf) catch { e => return .Err(e.message()) }
         if views.is_empty() {
-            total = encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, full, true)?
+            total = encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, full, true, ready)?
         } else {
             let first_view: view UiOverlayView = views[0u64]
-            total = encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, first_view, true)?
+            total = encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, first_view, true, ready)?
         }
     }
     if total == 0u32 && clear_empty {

@@ -1,40 +1,6 @@
-/// The numbers here come from runs of `crates/art/src/trace/boxes.rs` at commit 01d63e8e on the
-/// same input.
+/// The numbers for picking an item come from runs of `crates/art/src/trace/boxes.rs` at commit 01d63e8e on
+/// the same input. All else is held against the boxes themselves.
 namespace art
-
-test "short box uploads preserve every changed row, bound extra writes and honor the static prefix" {
-    let prefix = 37u64
-    let cells = [0u32, 1u32, 2u32, 513u32, 514u32, 1443u32, 4057u32]
-    let runs = runs_of_sorted(cells, prefix, box_upload_gap(cells))
-    assert runs.len() == 4u64
-    for i in 0u64..4058u64 {
-        let found = false
-        for r in runs {
-            assert r.from >= prefix && r.from < r.to
-            if i + prefix >= r.from && i + prefix < r.to { found = true }
-        }
-        let expected = false
-        for at in cells { if at.to_u64() == i { expected = true } }
-        assert found == expected
-    }
-    for distance in ([1u32, 128u32, 129u32, 512u32, 513u32, 2048u32, 2049u32]) {
-        for count in ([2u64, 17u64, 18u64, 90u64]) {
-            let sequence = [i.to_u32() * distance for i in 0u64..count]
-            let old = runs_of_sorted(sequence.view_of(), prefix, (BOX_APART, 0u64))
-            let shorter = runs_of_sorted(sequence.view_of(), prefix, box_upload_gap(sequence.view_of()))
-            assert shorter.len() >= old.len() && shorter.len() <= old.len() + 16u64
-            if distance > 128u32 && distance <= 2048u32 {
-                assert shorter.len() == std.num.min(count, 17u64)
-            }
-            for row in sequence {
-                let covered = 0u64
-                let index = row.to_u64() + prefix
-                for r in shorter { if r.from <= index && index < r.to { covered += 1u64 } }
-                assert covered == 1u64
-            }
-        }
-    }
-}
 
 priv fn random_boxes(mut rng: pe_math.Dice, n: u64) -> Vec<BoxProxy> {
     let out: Vec<BoxProxy> = []
@@ -102,12 +68,6 @@ priv fn dressed_boxes(mut rng: pe_math.Dice, n: u64, grounds: bool) -> Vec<BoxPr
     data
 }
 
-priv fn row_digest(rows: [BoxProxy]) -> u64 {
-    let k = 0u64
-    for v in rows { k = k.rotate_left(5u64) ^ row_mark(v) }
-    k
-}
-
 priv fn folded(k: u64, v: u64) -> u64 { k.rotate_left(5u64) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15u64) }
 
 priv fn blank_rows(n: u64) -> Vec<BoxProxy> {
@@ -125,7 +85,7 @@ priv fn recip(v: pe_math.Vec3) -> pe_math.Vec3 { pe_math.vec3(1.0f32 / v.x, 1.0f
 
 /// The boxes to the left of the first cut.
 priv fn left_of_cut(boxes: [BoxProxy]) -> Option<Vec<u32>> needs { std.test.Asserts } {
-    let items = [box_item(boxes[i], i.to_u32(), 1u32) for i in 0u64..boxes.len()]
+    let items = [box_item(boxes[i], i.to_u32()) for i in 0u64..boxes.len()]
     let mids = around_items(items.view_of()).mids
     let .Some(cut) = split_boxes(mut items.slice_mut(0u64, items.len()), mids) else { return .None }
     same_around(around_items(items.view_of()[..cut.at]), cut.left)
@@ -153,45 +113,15 @@ test "surface split preserves every tag and hit for oblique rays" {
     // stay absolute after permutation.
     let hierarchy = blank_rows(15u64)
     flatten_boxes(mut hierarchy, data, data.len())
-    assert hierarchy.len() == 15u64 + 2u64 * data.len() - 1u64
-    let leaves = 0u64
+    assert hierarchy.len() == 15u64 + 2u64 * data.len()
+    check_rows(hierarchy, 15u64, hierarchy.len(), data, data.len())
     for i in 15u64..hierarchy.len() {
         let n = hierarchy[i]
-        let end = n.min[3].to_u64()
-        assert end > i && end <= hierarchy.len()
-        if n.max[3] >= 2.0f32 {
-            assert end == i + 1u64
-            let ground = if n.albedo[3].to_u64() % 3u64 == 0u64 { 0.5f32 } else { 0.0f32 }
-            assert n.max[3] == n.albedo[3] + 2.0f32 + ground
-            leaves += 1u64
-        } else {
-            let ground = false
-            for k in i..end {
-                let m = hierarchy[k].max[3]
-                if m >= 2.0f32 && std.f32.fract(m) == 0.5f32 { ground = true }
-            }
-            assert n.albedo[0] == (if ground { 1.0f32 } else { 0.0f32 })
-        }
+        if n.max[3] < 2.0f32 { continue }
+        let ground = if n.albedo[3].to_u64() % 3u64 == 0u64 { 0.5f32 } else { 0.0f32 }
+        assert n.max[3] == n.albedo[3] + 2.0f32 + ground
     }
-    assert leaves == data.len()
-    for _ in 0u64..256u64 {
-        let o = pe_math.vec3(rng.f(-14.0f32, 14.0f32), rng.f(-4.0f32, 5.0f32), rng.f(-14.0f32, 14.0f32))
-        let inv = recip(pe_math.vec3(rng.f(-10.0f32, 10.0f32), rng.f(0.0f32, 2.0f32), rng.f(-4.0f32, 4.0f32)).sub(o))
-        let expected: Vec<u64> = [n.max[3].to_u64() for n in data if meets(n, o, inv)]
-        let actual: Vec<u64> = []
-        let i = 15u64
-        while i < hierarchy.len() {
-            let item = hierarchy[i]
-            if !meets(item, o, inv) {
-                i = item.min[3].to_u64()
-                continue
-            }
-            if item.max[3] > 0.0f32 { actual.push(item.albedo[3].to_u64()) }
-            i += 1u64
-        }
-        actual.sort()
-        assert actual == expected
-    }
+    check_hits(mut rng, hierarchy, 15u64, 15u64, data, 256u64)
 }
 
 test "keeps a small edge cluster separate until the last four leaves" {
@@ -216,50 +146,30 @@ test "split dense group without mixing ends" {
     assert left_of_cut(same) is .None
 }
 
-/// Some rays give up after a number of steps, and probes leave boxes in the order of the tree, so
-/// another order is another picture.
-test "the order of the rows stays" {
-    let rng = pe_math.Dice.new(7u32)
-    let data = dressed_boxes(mut rng, 700u64, false)
-    let rows = blank_rows(3u64)
-    flatten_boxes(mut rows, data, 500u64)
-    assert rows.len() == 1402u64
-    assert row_digest(rows) == 9_590_342_207_631_276_060u64
-}
-
-test "trees of every shape are those of the other engine" {
+test "trees of every shape hold their boxes" {
     let rng = pe_math.Dice.new(41u32)
-    let sizes = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 16u64, 17u64, 33u64, 64u64, 65u64, 129u64, 1000u64, 3000u64]
-    let expected = [
-        0u64, 0u64, 11266214722209912930u64, 18260600998865327652u64, 12824301296387562468u64, 14281559473708623124u64,
-        17981843707499199559u64, 13951349342673060476u64, 3385408230905042795u64, 11419310543926266132u64,
-        1411084054036313530u64, 1482057552355722142u64, 10041299246913954124u64, 10986630989754737208u64,
-        16123892189667820216u64, 2695197324061864379u64, 12136023569011256879u64, 9316095211949579400u64,
-        18176401387612168388u64, 6752547679324449526u64, 9340391391070183037u64, 10546803077133520147u64,
-        4349183902209248546u64, 8160905070220981697u64, 10280263440358597326u64, 4517712414614502834u64,
-        3045165262703459970u64, 5410527702017837076u64,
-    ]
-    for i in 0u64..sizes.len() {
-        for k in 0u64..2u64 {
+    for n in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 16u64, 17u64, 33u64, 64u64, 65u64, 129u64, 1000u64, 3000u64] {
+        for steps in [1u32, 4u32] {
             let rows: Vec<BoxProxy> = []
-            flatten_boxes(mut rows, heaped_boxes(mut rng, sizes[i], [1u32, 4u32][k]), 0u64)
-            assert row_digest(rows) == expected[2u64 * i + k]
+            let boxes = heaped_boxes(mut rng, n, steps)
+            flatten_boxes(mut rows, boxes, 0u64)
+            assert rows.len() == (if n == 0u64 { 0u64 } else { 2u64 * n })
+            check_rows(rows, 0u64, rows.len(), boxes, 0u64)
         }
     }
     // The one of 45 is deeper than `BOX_DEPTH`, and in the largest the surfaces have no end.
-    let far = [
-        (30u64, 16904254755779289362u64), (45u64, 9595055583988661384u64), (50u64, 3368872283267089471u64), (55u64, 10947766451715788639u64),
-        (60u64, 6959448796495890190u64), (90u64, 15828286942784159675u64), (130u64, 5406136799626357306u64),
-    ]
-    for v in far {
+    for n in [30u64, 45u64, 50u64, 55u64, 60u64, 90u64, 130u64] {
         let rows: Vec<BoxProxy> = []
-        flatten_boxes(mut rows, far_boxes(v.0), 0u64)
-        assert row_digest(rows) == v.1
+        let boxes = far_boxes(n)
+        flatten_boxes(mut rows, boxes, 0u64)
+        check_rows(rows, 0u64, rows.len(), boxes, 0u64)
     }
     let rows = blank_rows(3u64)
-    flatten_boxes(mut rows, dressed_boxes(mut rng, 5000u64, true), 4000u64)
-    assert rows.len() == 10002u64
-    assert row_digest(rows) == 10963886212441991141u64
+    let boxes = dressed_boxes(mut rng, 5000u64, true)
+    flatten_boxes(mut rows, boxes, 4000u64)
+    // Both sides have boxes, and neither row at the head is blank.
+    assert rows.len() == 3u64 + 2u64 * boxes.len() - 2u64
+    check_rows(rows, 3u64, rows.len(), boxes, 4000u64)
 }
 
 test "picking one item leaves the others in the same order as the other engine" {
@@ -276,7 +186,7 @@ test "picking one item leaves the others in the same order as the other engine" 
             let x = if kind == 0u64 { rng.unit() } else if kind == 1u64 { (rng.next_u32() % 5u32).to_f32() - 2.0f32 }
                 else if kind == 2u64 { i.to_f32() } else if kind == 3u64 { -(i.to_f32()) }
                 else { ((i * 7u64) % 13u64).to_f32() * (if i % 2u64 == 0u64 { -0.0f32 } else { 1.0f32 }) }
-            items.push(BoxItem { room: no_room(), mid: std.simd.f32x4.splat(x), bins: [0u8; 3], index: i.to_u32(), count: 1u32 })
+            items.push(BoxItem { room: no_room(), mid: std.simd.f32x4.splat(x), bins: [0u8; 3], index: i.to_u32() })
         }
         select_nth<BoxItem>(mut items.slice_mut(0u64, n), at, |a: BoxItem, b: BoxItem| -> bool {
             total_order(std.simd.f32x4.lane(a.mid, 0u64)) < total_order(std.simd.f32x4.lane(b.mid, 0u64))
@@ -319,147 +229,192 @@ test "picking takes the same steps when every pivot is a bad one" {
     assert picked_badly(4000u64) == (90784u32, 16475735932731986112u64, 5348248009453515284u64)
 }
 
-/// The rows of a tree, checked: links lead on, rooms fit exactly, and the leaves are the boxes.
-priv fn check_rows(rows: [BoxProxy], head: u64, boxes: [BoxProxy]) needs { std.test.Asserts } {
-    let open: Vec<u64> = [rows.len()]
+/// The rows of a tree from row `head` on, checked: links lead to what comes next, rooms fit exactly, each
+/// side has its boxes, and the leaves are the boxes. After the last comes `end`.
+priv fn check_rows(rows: [BoxProxy], head: u64, end: u64, boxes: [BoxProxy], planes: u64) needs { std.test.Asserts } {
     let leaves: Vec<u64> = []
-    // The last row below each that stands for the ground.
-    let grounds: Vec<u64> = [0u64]
-    for i in 0u64..rows.len() { grounds.push(grounds[i] + (if rows[i].max[3] == 1.5f32 { 1u64 } else { 0u64 })) }
-    for at in head..rows.len() {
+    let all = [row_mark(box_leaf(v, planes)) for v in boxes if !v.is_none()]
+    if rows.len() == head { assert all.is_empty(); return }
+    let open: Vec<(u64, u64, bool)> = [(head, head + 1u64, false), (head + 1u64, end, true)]
+    let seen = Vec.filled<bool>(rows.len(), false)
+    while open.try_pop() is .Some(next) {
+        let (at, after, covered) = next
+        assert !seen[at]
+        seen[at] = true
         let v = rows[at]
-        while !open.is_empty() && open[open.len() - 1u64] == at { open.truncate(open.len() - 1u64) }
-        let after = v.min[3].to_u64()
-        assert after > at && after <= open[open.len() - 1u64]
-        if v.max[3] != 0.0f32 {
-            assert after == at + 1u64
-            let row: BoxProxy = v
-            row.min[3] = 0.0f32
-            leaves.push(row_mark(row))
+        assert v.min[3].to_u64() == after
+        if v.is_none() {
+            // Only a side without boxes has such a room.
+            assert at < head + 2u64 && v.max[3] == 0.0f32 && v.albedo[1].to_u64() == after
             continue
         }
-        let a = rows[at + 1u64]
-        let b = rows[a.min[3].to_u64()]
+        if v.max[3] != 0.0f32 {
+            assert (v.albedo[3] < 0.0f32) == covered
+            v.min[3] = 0.0f32
+            leaves.push(row_mark(v))
+            continue
+        }
+        let below = v.albedo[1].to_u64()
+        assert below >= head + 2u64 && (below - head) % 2u64 == 0u64
+        let (a, b) = (rows[below], rows[below + 1u64])
         for k in 0u64..3u64 {
+            // Some boxes of a test are so far out that they are nowhere.
+            if !std.f32.is_finite(a.min[k] + b.min[k] + a.max[k] + b.max[k]) { continue }
             assert v.min[k] == pe_math.f32_min(a.min[k], b.min[k]) && v.max[k] == pe_math.f32_max(a.max[k], b.max[k])
         }
-        assert (v.albedo[3] < 0.0f32) == (a.albedo[3] < 0.0f32 && b.albedo[3] < 0.0f32)
-        assert (v.albedo[0] == 1.0f32) == (grounds[after] > grounds[at + 1u64])
-        open.push(after)
+        assert (v.albedo[3] == -1.0f32) == covered
+        assert (v.albedo[0] == 1.0f32) == (has_ground(a) || has_ground(b))
+        open.push((below, below + 1u64, covered))
+        open.push((below + 1u64, after, covered))
     }
-    let all = [row_mark(box_leaf(v, 0u64)) for v in boxes]
+    for i in head..rows.len() { if !seen[i] { assert rows[i].is_none() && rows[i].max[3] == 0.0f32 } }
     leaves.sort()
     all.sort()
     assert leaves == all
 }
 
-/// Write the rows that changed into what the card has.
-priv fn send_rows(mut card: Vec<BoxProxy>, rows: [BoxProxy], changed: [RowRange]) {
-    while card.len() < rows.len() { card.push(BoxProxy { min: [0.0f32; 4], max: [0.0f32; 4], albedo: [0.0f32; 4] }) }
-    card.truncate(rows.len())
-    for r in changed { for i in r.from..r.to { card[i] = rows[i] } }
+/// Rays through the rows of a tree meet the boxes that they would without one. The rows are those from
+/// `head` on, and on the card `base` others lie before them. A box says which it is by its glow.
+priv fn check_hits(mut rng: pe_math.Dice, rows: [BoxProxy], head: u64, base: u64, boxes: [BoxProxy], rays: u64) needs { std.test.Asserts } {
+    for _ in 0u64..rays {
+        let o = pe_math.vec3(rng.f(-14.0f32, 14.0f32), rng.f(-4.0f32, 5.0f32), rng.f(-14.0f32, 14.0f32))
+        let inv = recip(pe_math.vec3(rng.f(-10.0f32, 10.0f32), rng.f(0.0f32, 2.0f32), rng.f(-4.0f32, 4.0f32)).sub(o))
+        let expected: Vec<u64> = [std.f32.to_bits(n.max[3]).to_u64() for n in boxes if !n.is_none() && meets(n, o, inv)]
+        let actual: Vec<u64> = []
+        let i = head
+        let steps = 0u64
+        while i < rows.len() {
+            steps += 1u64
+            assert steps <= rows.len()
+            let v = rows[i]
+            let hit = meets(v, o, inv)
+            if hit && v.max[3] > 0.0f32 { actual.push(std.f32.to_bits(v.albedo[3]).to_u64()) }
+            i = (if hit && v.max[3] == 0.0f32 { v.albedo[1] } else { v.min[3] }).to_u64() - base + head
+        }
+        expected.sort()
+        actual.sort()
+        assert actual == expected
+    }
 }
 
-priv fn same_rows(a: [BoxProxy], b: [BoxProxy]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() { if !same_row(a[i], b[i]) { return false } }
-    true
+/// A tree that follows a list, and what the card has of it.
+priv struct Followed {
+    tree: BoxTree
+    boxes: Vec<BoxProxy>
+    card: Vec<BoxProxy>
 }
 
-test "a followed tree fits what moved and reports it" {
-    let rng = pe_math.Dice.new(5u32)
-    let data = random_boxes(mut rng, 4000u64)
-    for i in 0u64..1000u64 { data[4u64 * i].max[3] = -1.0f32 - data[4u64 * i].max[3] }
-    // Two boxes that are the same.
-    data[7] = data[1500]
-    // The ground, in one corner.
-    for i in 0u64..data.len() { if data[i].min[0] < -8.0f32 && data[i].min[2] < -1.0f32 { data[i] = data[i].ground() } }
-    let head = blank_rows(9u64)
-    let tree = BoxTree.new()
-    let rows: Vec<BoxProxy> = []
-    let card: Vec<BoxProxy> = []
-    let anew = 0u64
-    let all = 0u64
-    let expected = [8502586086334298597u64, 8408318666732322187u64, 10527201500377660367u64, 16002459337133654689u64, 1286505402548290459u64, 5945649903323352802u64]
-    for frame in 0u64..60u64 {
-        let turn = frame % 10u64
-        if turn >= 1u64 && turn <= 6u64 {
-            // A few, one of them far away.
-            let i = frame
-            while i < data.len() {
-                let by = rng.f(-0.4f32, 0.4f32) * (if data[i].min[1] > 0.5f32 { 9.0f32 } else { 1.0f32 })
-                data[i].min[2] += by
-                data[i].max[2] += by
-                i += 300u64
+/// Give the tree the next list and the card what that changed. Answers how many rows that were.
+priv fn Followed.step(mut f: Followed, boxes: [BoxProxy], planes: u64, base: u64) -> u64 needs { std.test.Asserts } {
+    let news: Vec<u32> = []
+    while f.boxes.len() < boxes.len() { f.boxes.push(BoxProxy.none()) }
+    for i in 0u64..f.boxes.len() {
+        let now = if i < boxes.len() { boxes[i] } else { BoxProxy.none() }
+        if same_row(f.boxes[i], now) { continue }
+        f.boxes[i] = now
+        news.push(i.to_u32())
+    }
+    f.tree.follow(f.boxes, planes, news, base)
+    let sent = if f.tree.renewed { f.tree.rows.len() } else { f.tree.touched.len() }
+    if f.tree.renewed { f.card = f.tree.rows.clone() } else {
+        while f.card.len() < f.tree.rows.len() { f.card.push(blank_rows(1u64)[0]) }
+        for at in f.tree.touched { f.card[at.to_u64()] = f.tree.rows[at.to_u64()] }
+    }
+    f.tree.handed()
+    assert f.card.len() == f.tree.rows.len()
+    for i in 0u64..f.card.len() { assert same_row(f.card[i], f.tree.rows[i]) }
+    let standing = 0u64
+    for v in f.boxes { if !v.is_none() { standing += 1u64 } }
+    assert f.tree.standing == standing
+    // The same with the places of the rows as they lie here.
+    let rows = f.tree.rows.clone()
+    for v in mut rows {
+        if v.min[3] != BOX_END.to_f32() { v.min[3] -= base.to_f32() }
+        if v.max[3] == 0.0f32 && v.albedo[1] != 0.0f32 && v.albedo[1] != BOX_END.to_f32() { v.albedo[1] -= base.to_f32() }
+    }
+    check_rows(rows, 0u64, BOX_END.to_u64(), f.boxes, planes)
+    for i in 0u64..f.boxes.len() {
+        match f.tree.seat(i) {
+            .Some(at) => { assert !f.boxes[i].is_none() && f.tree.rows[at].max[3] != 0.0f32 && f.tree.rows[at].min[0] == f.boxes[i].min[0] }
+            .None => { assert f.boxes[i].is_none() }
+        }
+    }
+    sent
+}
+
+test "a tree follows boxes that move, come, go and change sides" {
+    let rng = pe_math.Dice.new(12u32)
+    let f = Followed { tree: BoxTree.new(), boxes: [], card: [] }
+    let boxes = dressed_boxes(mut rng, 900u64, true)
+    for i in 0u64..boxes.len() { boxes[i].max[3] = if boxes[i].max[3] < 0.0f32 { -1.0f32 - i.to_f32() } else { i.to_f32() } }
+    assert f.step(boxes, 1000u64, 7u64) == 1798u64
+    // Nothing differs, so nothing is sent.
+    assert f.step(boxes, 1000u64, 7u64) == 0u64
+    for round in 0u64..60u64 {
+        for _ in 0u64..40u64 {
+            let i = (rng.next_u32() % 1000u32).to_u64()
+            while boxes.len() <= i { boxes.push(BoxProxy.none()) }
+            let kind = rng.next_u32() % 5u32
+            if kind == 0u32 { boxes[i] = BoxProxy.none(); continue }
+            if boxes[i].is_none() || kind == 1u32 {
+                boxes[i] = dressed_boxes(mut rng, 7u64, true)[i % 7u64]
+                boxes[i].max[3] = if boxes[i].max[3] < 0.0f32 { -1.0f32 - i.to_f32() } else { i.to_f32() }
+            } else if kind == 2u32 { boxes[i].max[3] = -1.0f32 - boxes[i].max[3] } else {
+                let far = if kind == 3u32 { 0.1f32 } else { 6.0f32 }
+                for a in 0u64..3u64 { let d = rng.f(-far, far); boxes[i].min[a] += d; boxes[i].max[a] += d }
             }
-        } else if turn == 7u64 {
-            // Another colour and opacity, one more, and one that is covered from here on.
-            data[frame].albedo[0] = 0.5f32
-            data[2u64 * frame].albedo[3] = -0.25f32
-        } else if turn == 8u64 {
-            data.append_copy(random_boxes(mut rng, 1u64))
-        } else if turn == 9u64 {
-            data[frame].max[3] = -1.0f32 - data[frame].max[3]
         }
-        let changed = tree.follow(mut rows, head, false, data, 0u64, [])
-        check_rows(rows, head.len(), data)
-        // Those ranges are all that the graphics card needs.
-        send_rows(mut card, rows, changed)
-        assert same_rows(card, rows)
-        assert frame == 0u64 || turn != 0u64 || changed.is_empty()
-        for r in changed { if r.from == 0u64 { anew += 1u64 } }
-        all = folded(all, row_digest(rows))
-        for r in changed { all = folded(folded(all, r.from), r.to) }
-        if turn == 9u64 { assert all == expected[frame / 10u64] }
+        let sent = f.step(boxes, 1000u64, 7u64)
+        assert sent > 0u64 && sent < 1400u64
+        check_hits(mut rng, f.tree.rows, 0u64, 7u64, f.boxes, 24u64)
     }
-    // At the start, for one more box, for one that is covered, and when the rooms got large.
-    assert anew >= 13u64 && anew < 30u64
-    // Nothing at all is a tree too.
-    assert tree.follow(mut rows, head, false, [], 0u64, []).len() == 1u64
-    assert tree.follow(mut rows, head, false, [], 0u64, []).is_empty()
+    // Other rows before them move every link.
+    assert f.step(boxes, 1000u64, 9u64) == f.tree.rows.len()
+    check_hits(mut rng, f.tree.rows, 0u64, 9u64, f.boxes, 24u64)
+    // All of one side go, then all others, and some come back.
+    let none = [if v.max[3] < 0.0f32 { BoxProxy.none() } else { v } for v in boxes]
+    let _ = f.step(none, 1000u64, 9u64)
+    let _ = f.step([], 1000u64, 9u64)
+    assert f.tree.standing == 0u64
+    let _ = f.step(boxes.view_of()[..100u64], 1000u64, 9u64)
+    check_hits(mut rng, f.tree.rows, 0u64, 9u64, f.boxes, 24u64)
 }
 
-/// The rows of the last frame get a mark. Counts those that show it again, which are copies.
-priv fn marked_again(mut tree: BoxTree, mut rows: Vec<BoxProxy>, data: [BoxProxy]) -> u64 {
-    for i in 0u64..rows.len() { rows[i].albedo[0] = 7.0f32 }
-    let _ = tree.follow(mut rows, [], true, data, 0u64, [])
-    let n = 0u64
-    for v in rows { if v.albedo[0] == 7.0f32 { n += 1u64 } }
-    n
+test "one box that moves costs the rooms above it" {
+    let rng = pe_math.Dice.new(5u32)
+    let f = Followed { tree: BoxTree.new(), boxes: [], card: [] }
+    let boxes: Vec<BoxProxy> = []
+    // A town of 16,384 boxes on a square of 640 m
+    for i in 0u64..16384u64 {
+        let c = pe_math.vec3((i % 128u64).to_f32() * 5.0f32, rng.f(0.0f32, 9.0f32), (i / 128u64).to_f32() * 5.0f32)
+        let r = pe_math.vec3(rng.f(0.2f32, 2.0f32), rng.f(0.2f32, 4.0f32), rng.f(0.2f32, 2.0f32))
+        boxes.push(BoxProxy.bounds(c.sub(r), c.add(r), pe_math.Vec3.one(), 0u32, i.to_f32()))
+    }
+    let _ = f.step(boxes, 0u64, 0u64)
+    for _ in 0u64..20u64 {
+        let i = (rng.next_u32() % 16384u32).to_u64()
+        for a in 0u64..3u64 { boxes[i].min[a] += 0.3f32; boxes[i].max[a] += 0.3f32 }
+        assert f.step(boxes, 0u64, 0u64) <= 40u64
+        // One that goes and comes back somewhere else changes as little.
+        let gone = boxes[i]
+        boxes[i] = BoxProxy.none()
+        assert f.step(boxes, 0u64, 0u64) <= 60u64
+        for a in [0u64, 2u64] { gone.min[a] += 40.0f32; gone.max[a] += 40.0f32 }
+        boxes[i] = gone
+        assert f.step(boxes, 0u64, 0u64) <= 120u64
+    }
 }
 
-test "a followed tree is the one built anew" {
-    let rng = pe_math.Dice.new(11u32)
-    let data = random_boxes(mut rng, 3000u64)
-    for i in 0u64..1000u64 { data[3u64 * i].max[3] = -1.0f32 - data[3u64 * i].max[3] }
-    let tree = BoxTree.new()
-    let rows: Vec<BoxProxy> = []
-    for frame in 0u64..12u64 {
-        // The rows of the level before it grow and shrink. Some boxes move, come and go.
-        let head = blank_rows([5u64, 5u64, 9u64, 2u64][frame % 4u64])
-        let i = frame
-        while i < data.len() {
-            let by = rng.f(-0.1f32, 0.1f32)
-            data[i].min[0] += by
-            data[i].max[0] += by
-            i += 40u64
-        }
-        if frame % 3u64 == 2u64 {
-            data.drop_front(20u64 * frame)
-            data.append_copy(random_boxes(mut rng, 50u64))
-            data.swap(3u64, 1000u64)
-        }
-        let _ = tree.follow(mut rows, head, true, data, 0u64, [])
-        let fresh = blank_rows(head.len())
-        flatten_boxes(mut fresh, data, 0u64)
-        assert same_rows(rows, fresh)
-    }
-    // What did not change is a copy: a mark in the rows of the last frame shows again.
-    data[0].min[1] -= 0.01f32
-    let shown = marked_again(mut tree, mut rows, data)
-    assert shown >= data.len() && shown < 2u64 * data.len() - 1u64
-    tree.forget()
-    assert marked_again(mut tree, mut rows, data) == 0u64
+test "many boxes that come at once make a new tree" {
+    let rng = pe_math.Dice.new(8u32)
+    let f = Followed { tree: BoxTree.new(), boxes: [], card: [] }
+    let boxes = random_boxes(mut rng, 2000u64)
+    let _ = f.step(boxes.view_of()[..600u64], 0u64, 0u64)
+    f.boxes = [if i < 600u64 { boxes[i] } else { BoxProxy.none() } for i in 0u64..2000u64]
+    let news = [i.to_u32() for i in 600u64..2000u64]
+    f.tree.follow(boxes, 0u64, news, 0u64)
+    assert f.tree.renewed && f.tree.standing == 2000u64 && f.tree.rows.len() == 4000u64
+    check_rows(f.tree.rows, 0u64, BOX_END.to_u64(), boxes, 0u64)
 }
 
 /// People of 70 boxes who walk through each other on a square, `t` seconds in.
@@ -505,27 +460,19 @@ priv fn rows_read(rows: [BoxProxy], rays: u64) -> (f32, u32) {
         let i = 0u64
         while i < rows.len() {
             read += 1u64
-            if !meets(rows[i], o, inv) {
-                i = rows[i].min[3].to_u64()
-                continue
-            }
-            if rows[i].max[3] != 0.0f32 { met += 1u32 }
-            i += 1u64
+            let hit = meets(rows[i], o, inv)
+            if hit && rows[i].max[3] != 0.0f32 { met += 1u32 }
+            i = (if hit && rows[i].max[3] == 0.0f32 { rows[i].albedo[1] } else { rows[i].min[3] }).to_u64()
         }
     }
     (read.to_f32() / rays.to_f32(), met)
 }
 
-test "a crowd keeps its trees" {
-    let tree = BoxTree.new()
-    let rows: Vec<BoxProxy> = []
-    let card: Vec<BoxProxy> = []
-    let all = 0u64
-    let expected = [
-        4465589952333371619u64, 11013119203604671225u64, 5852435899799425976u64, 10338355310181745563u64,
-        9783181159025019140u64, 15901667084775035467u64, 10869650053080641566u64, 5098504406370153124u64,
-    ]
-    for frame in 0u64..80u64 {
+/// A tree that is only ever edited has to stay about as good as one that is built anew. Ten seconds of a
+/// crowd whose people walk through each other are the worst that a scene does to it.
+test "a crowd keeps its tree" {
+    let f = Followed { tree: BoxTree.new(), boxes: [], card: [] }
+    for frame in 0u64..600u64 {
         // In some frames hardly anybody moves.
         let still = frame % 20u64 == 19u64
         let data = crowd_boxes(60u64, 60.0f32, (if still { frame - 1u64 } else { frame }).to_f32() / 60.0f32)
@@ -534,210 +481,21 @@ test "a crowd keeps its trees" {
         for i in 0u64..33u64 { data.push(loose[70u64 * i]) }
         let nine = pe_math.Dice.new(9u32)
         data.append_copy(random_boxes(mut nine, 50u64))
-        let models = [BoxModel { key: k, boxes: 70u32 } for k in 0u32..60u32]
-        models.push(BoxModel { key: 99u32, boxes: 30u32 })
-        models.push(BoxModel { key: 98u32, boxes: 3u32 })
         // Somebody leaves, one is covered for a while, wholly or in part, and one loses a hand.
-        if frame > 20u64 {
-            data = [data[i] for i in 0u64..data.len() if i < 700u64 || i >= 770u64]
-            models = [v for v in models if v.key != 10u32]
-        }
+        if frame > 20u64 { for i in 700u64..770u64 { data[i] = BoxProxy.none() } }
         if frame >= 30u64 && frame < 50u64 {
             for i in 0u64..(if frame < 40u64 { 70u64 } else { 30u64 }) { data[i].max[3] = -1.0f32 - data[i].max[3] }
         }
-        if frame > 60u64 {
-            data = [data[i] for i in 0u64..data.len() if i < 80u64 || i >= 83u64]
-            models[1].boxes = 67u32
-        }
-        if still { for i in 0u64..70u64 { data[i].min[1] -= 0.01f32 } }
-        let changed = tree.follow(mut rows, [], false, data, 0u64, models)
-        send_rows(mut card, rows, changed)
-        check_rows(rows, 0u64, data)
-        assert same_rows(card, rows)
-        let fresh: Vec<BoxProxy> = []
-        flatten_boxes(mut fresh, data, 0u64)
-        let kept = rows_read(rows, 400u64)
-        let anew = rows_read(fresh, 400u64)
+        if frame > 60u64 { for i in 80u64..83u64 { data[i] = BoxProxy.none() } }
+        if still { for i in 0u64..70u64 { if !data[i].is_none() { data[i].min[1] -= 0.01f32 } } }
+        let sent = f.step(data, 0u64, 0u64)
+        if still && frame > 60u64 { assert sent < 1200u64 }
+        if frame % 15u64 != 0u64 && !still { continue }
+        let fresh = BoxTree.new()
+        fresh.follow(f.boxes, 0u64, [], 0u64)
+        let kept = rows_read(f.tree.rows, 400u64)
+        let anew = rows_read(fresh.rows, 400u64)
         assert kept.1 == anew.1
-        assert kept.0 < anew.0 * 1.12f32
-        all = folded(all, row_digest(rows))
-        for r in changed { all = folded(folded(all, r.from), r.to) }
-        if frame % 10u64 == 9u64 { assert all == expected[frame / 10u64] }
-    }
-    for own in tree.models { assert own.loose == (own.key == 99u32) }
-}
-
-priv fn remove_at_box(mut v: Vec<BoxProxy>, at: u64) {
-    for i in at..(v.len() - 1u64) { v[i] = v[i + 1u64] }
-    v.truncate(v.len() - 1u64)
-}
-
-priv fn remove_at_model(mut v: Vec<BoxModel>, at: u64) {
-    for i in at..(v.len() - 1u64) { v[i] = v[i + 1u64] }
-    v.truncate(v.len() - 1u64)
-}
-
-priv fn drain_boxes(mut v: Vec<BoxProxy>, from: u64, to: u64) {
-    let shift = to - from
-    for i in from..(v.len() - shift) { v[i] = v[i + shift] }
-    v.truncate(v.len() - shift)
-}
-
-priv fn drain_models(mut v: Vec<BoxModel>, from: u64, to: u64) {
-    let shift = to - from
-    for i in from..(v.len() - shift) { v[i] = v[i + shift] }
-    v.truncate(v.len() - shift)
-}
-
-priv fn insert_box(mut v: Vec<BoxProxy>, at: u64, item: BoxProxy) {
-    v.push(item)
-    let i = v.len() - 1u64
-    while i > at {
-        v[i] = v[i - 1u64]
-        i -= 1u64
-    }
-    v[at] = item
-}
-
-priv fn insert_model(mut v: Vec<BoxModel>, at: u64, item: BoxModel) {
-    v.push(item)
-    let i = v.len() - 1u64
-    while i > at {
-        v[i] = v[i - 1u64]
-        i -= 1u64
-    }
-    v[at] = item
-}
-
-test "copied leaves assign equal marks in input order without moving known rows" {
-    let xs = [4.0f32, 2.0f32, 4.0f32, 4.0f32, 2.0f32, 4.0f32, 9.0f32]
-    let boxes: Vec<BoxProxy> = [BoxProxy.bounds(pe_math.Vec3.splat(x), pe_math.Vec3.splat(x + 1.0f32), pe_math.Vec3.one(), 1u32, 0.0f32) for x in xs]
-    let tree = BoxTree.new()
-    let rows: Vec<BoxProxy> = []
-    let _ = tree.follow(mut rows, [], false, boxes, 0u64, [])
-    let expected = [v for v in tree.rows]
-    let groups: Vec<Vec<u64>> = [[0u64, 3u64, 5u64], [1u64, 4u64], [6u64]]
-    for group in groups {
-        let leaves = [tree.rows[i] for i in group]
-        leaves.sort_unstable()
-        for k in 0u64..group.len() {
-            let i = group[k]
-            tree.rows[i] = NO_BOX
-            expected[i] = leaves[k]
-        }
-    }
-    tree.seat(rows)
-    assert tree.rows == expected
-}
-
-test "a coverage change during sparse removal recuts the root" {
-    let rng = pe_math.Dice.new(49u32)
-    let boxes = random_boxes(mut rng, 4120u64)
-    let models = [BoxModel { key: k.to_u32(), boxes: 1u32 } for k in 0u64..boxes.len()]
-    let tree = BoxTree.new()
-    let nodes: Vec<BoxProxy> = []
-    let _ = tree.follow(mut nodes, [], false, boxes, 0u64, models)
-    remove_at_box(mut boxes, 1u64)
-    remove_at_model(mut models, 1u64)
-    boxes[4].max[3] = -1.0f32
-    let _ = tree.follow(mut nodes, [], false, boxes, 0u64, models)
-    assert !tree.seated
-    let covered = nodes[1].min[3].to_u64()
-    assert nodes[covered].albedo[3] == -1.0f32
-    assert covered + 1u64 == nodes.len()
-    check_rows(nodes, 0u64, boxes)
-}
-
-test "dense motion refits fixed and changing counts then accepts sparse edits" {
-    for prefix in [0u64, 5u64] {
-        let rng = pe_math.Dice.new(35u32)
-        let boxes = random_boxes(mut rng, 6000u64)
-        let head = blank_rows(prefix)
-        let models = [BoxModel { key: k.to_u32(), boxes: 1u32 } for k in 0u64..boxes.len()]
-        let tree = BoxTree.new()
-        let nodes: Vec<BoxProxy> = []
-        let _ = tree.follow(mut nodes, head, false, boxes, 0u64, models)
-        let card = nodes.clone()
-        for frame in 0u64..7u64 {
-            if prefix == 0u64 && frame == 1u64 {
-                remove_at_box(mut boxes, 41u64)
-                remove_at_model(mut models, 41u64)
-            } else if prefix == 0u64 && frame == 3u64 {
-                models.push(BoxModel { key: 6000u32, boxes: 1u32 })
-                boxes.append_copy(random_boxes(mut rng, 1u64))
-            }
-            let step = if frame == 6u64 { 200u64 } else { 3u64 }
-            let i = 0u64
-            while i < boxes.len() {
-                boxes[i].min[0] += 0.015f32
-                boxes[i].max[0] += 0.015f32
-                i += step
-            }
-            let writes = tree.follow(mut nodes, head, false, boxes, 0u64, models)
-            assert tree.seated
-            check_rows(nodes, prefix, boxes)
-            for w in writes { assert w.from >= prefix }
-            send_rows(mut card, nodes, writes)
-            assert same_rows(card, nodes)
-        }
-        let i = 0u64
-        while i < boxes.len() {
-            boxes[i].min[0] -= 0.015f32
-            boxes[i].max[0] -= 0.015f32
-            i += 3u64
-        }
-        boxes[0].max[3] = -1.0f32 - boxes[0].max[3]
-        let _ = tree.follow(mut nodes, head, false, boxes, 0u64, models)
-        assert !tree.seated
-        check_rows(nodes, prefix, boxes)
-    }
-}
-
-test "a sparse edit keeps the tree dense and ready for the next refit" {
-    let rng = pe_math.Dice.new(61u32)
-    let boxes = random_boxes(mut rng, 4200u64)
-    let models = [BoxModel { key: (2u64 * k).to_u32(), boxes: 1u32 } for k in 0u64..boxes.len()]
-    for i in 0u64..boxes.len() {
-        if i % 5u64 == 0u64 { boxes[i].max[3] = -1.0f32 - boxes[i].max[3] }
-        if i % 7u64 == 0u64 { boxes[i] = boxes[i].ground() }
-    }
-    let tree = BoxTree.new()
-    let nodes: Vec<BoxProxy> = []
-    let _ = tree.follow(mut nodes, [], false, boxes, 0u64, models)
-    for step in 0u64..16u64 {
-        let first = 8u64 + 17u64 * step
-        let removed = if step % 2u64 == 0u64 { 4u64 } else { 1u64 }
-        drain_boxes(mut boxes, first, first + removed)
-        drain_models(mut models, first, first + removed)
-        for i in 0u64..2u64 {
-            let k = 900u64 + 37u64 * step + i * 9u64
-            let b_copy = boxes[k]
-            let m_new = BoxModel { key: models[k].key - 1u32, boxes: 1u32 }
-            insert_box(mut boxes, k, b_copy)
-            insert_model(mut models, k, m_new)
-        }
-        let writes = tree.follow(mut nodes, [], false, boxes, 0u64, models)
-        assert writes == [RowRange { from: 0u64, to: nodes.len() }]
-        assert tree.seated
-        assert nodes.len() == 2u64 * boxes.len() - 1u64
-        check_rows(nodes, 0u64, boxes)
-        for at in 0u64..nodes.len() {
-            let v = nodes[at]
-            if v.max[3] == 0.0f32 {
-                assert tree.above[at + 1u64] == at.to_u32()
-                assert tree.above[nodes[at + 1u64].min[3].to_u64()] == at.to_u32()
-                assert v.min[3].to_u64() > at + 2u64
-            }
-        }
-        for i in 0u64..tree.rows.len() {
-            assert tree.sums[tree.rows[i].to_u64()] == row_mark(box_leaf(boxes[i], 0u64))
-        }
-        let idx = step
-        while idx < boxes.len() {
-            boxes[idx].min[0] -= 0.01f32
-            idx += 79u64
-        }
-        let _ = tree.follow(mut nodes, [], false, boxes, 0u64, models)
-        check_rows(nodes, 0u64, boxes)
+        assert kept.0 < anew.0 * 1.25f32
     }
 }

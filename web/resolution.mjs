@@ -69,6 +69,8 @@ export class GraphicsSettings {
     return this.model()
   }
   model(){this.connect();return {...this._model}}
+  // Whether the renderer needs the scene that reflections are traced in.
+  traces(){this.connect();return settings({stored:this._stored}).traces}
   compile(relief=null){
     this.connect()
     const key=JSON.stringify(relief)
@@ -111,7 +113,7 @@ export function bootDisplay(bindings,inputs,descriptor,startup){
   if(preferences){
     const saved=startupPreferences(inputs,startup)
     const grid=planGrid(w,h,dpr,MAX_CANVAS_DIMENSION,saved.quality,mobile,cores,saved.outputResolution,false,saved.resolution==='auto'?0:saved.resolution)
-    return {...grid,antiAliasing:saved.antiAliasing}
+    return {...grid,antiAliasing:saved.antiAliasing,traces:GraphicsSettings.fromStored(preferences.graphics??null).traces()}
   }
   return planGrid(w,h,dpr,MAX_CANVAS_DIMENSION,choice,mobile,cores,mode,false,fixed)
 }

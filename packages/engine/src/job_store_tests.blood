@@ -2,12 +2,8 @@
 /// again, as two services after each other do.
 namespace engine
 
-const JOB_STORE_DIR: str = "/tmp/pe-engine-test-job-store"
-
-fn job_project(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
-    let root = "${JOB_STORE_DIR}/${name}"
-    let _ = try std.sys.Fs.remove_tree(root)
-    assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+fn job_project(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let root = test_folder.fresh("job-store-${name}")
     assert write_project_dir(root, Project.blank("demo", "Demo")) is .Ok(_)
     root
 }
@@ -50,10 +46,10 @@ fn json_of_job(svc: EngineService, id: str) -> str {
 }
 
 test "a job that came with a new session is there after a restart" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_the_first_job()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_the_first_job()) }
 }
 
-fn keeps_the_first_job() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn keeps_the_first_job() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = job_project("first")
     let (db, svc) = started(root, "a", 100u64)?
     let (sid, id) = new_job(mut svc)?
@@ -77,10 +73,10 @@ fn keeps_the_first_job() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.s
 }
 
 test "jobs that have ended keep their result, their error and their order" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_ended_jobs()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_ended_jobs()) }
 }
 
-fn keeps_ended_jobs() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn keeps_ended_jobs() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = job_project("ended")
     let (db, svc) = started(root, "a", 100u64)?
     let ids = Vec.new<str>()
@@ -120,10 +116,10 @@ fn keeps_ended_jobs() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqli
 }
 
 test "a job that was running gets one more attempt, then it has failed" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(goes_on_once()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(goes_on_once()) }
 }
 
-fn goes_on_once() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn goes_on_once() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = job_project("running")
     let (db, svc) = started(root, "a", 100u64)?
     let (_, id) = new_job(mut svc)?
@@ -154,10 +150,10 @@ fn goes_on_once() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.S
 }
 
 test "a job that the service gave back when it ended has lost no attempt" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(gives_back()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(gives_back()) }
 }
 
-fn gives_back() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn gives_back() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = job_project("given-back")
     let (db, svc) = started(root, "a", 100u64)?
     let (_, id) = new_job(mut svc)?
@@ -174,10 +170,10 @@ fn gives_back() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.Sql
 }
 
 test "the job of a service that crashed goes to the one that was watching" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(takes_over()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(takes_over()) }
 }
 
-fn takes_over() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn takes_over() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = job_project("takes-over")
     let (db, svc) = started(root, "a", 100u64)?
     svc.jobs.hold = JobHold.take(root)
@@ -208,10 +204,10 @@ fn takes_over() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.Sql
 }
 
 test "jobs that cannot be saved are tried again" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(tries_again()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(tries_again()) }
 }
 
-fn tries_again() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn tries_again() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = job_project("again")
     let (db, svc) = started(root, "a", 100u64)?
     let (_, id) = new_job(mut svc)?
@@ -235,10 +231,10 @@ fn one_row(db: SqliteProjectStore, query: str) -> Result<str, EngineFault> needs
 }
 
 test "a job, its session and the answer to its request are saved together or not at all" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(saves_together()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(saves_together()) }
 }
 
-fn saves_together() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn saves_together() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = job_project("together")
     let (db, svc) = started(root, "a", 100u64)?
     let count = "SELECT (SELECT count(*) FROM sessions), (SELECT count(*) FROM receipts), (SELECT count(*) FROM jobs);"
@@ -280,10 +276,10 @@ test "progress is not written" {
 }
 
 test "a sealed build is known after a restart" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_seals()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_seals()) }
 }
 
-fn keeps_seals() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn keeps_seals() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = job_project("seals")
     let (db, svc) = started(root, "a", 100u64)?
     let head = svc.store.branch_head("main")?
@@ -300,10 +296,10 @@ fn keeps_seals() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.Sq
 }
 
 test "a damaged job is an error with its name" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(names_a_damaged_job()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(names_a_damaged_job()) }
 }
 
-fn names_a_damaged_job() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn names_a_damaged_job() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = job_project("damaged")
     let (db, svc) = started(root, "a", 100u64)?
     let (_, id) = new_job(mut svc)?
@@ -322,10 +318,10 @@ fn names_a_damaged_job() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.s
 }
 
 test "all non-build job kinds persist across restarts with progress, results and previous builds" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_multi_kind_jobs_and_builds()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_multi_kind_jobs_and_builds()) }
 }
 
-fn keeps_multi_kind_jobs_and_builds() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn keeps_multi_kind_jobs_and_builds() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = job_project("multi-kind-store")
     let (db, svc) = started(root, "a", 500u64)?
     let sid = text_named(svc.call("session.open", "{}")?, "session")?

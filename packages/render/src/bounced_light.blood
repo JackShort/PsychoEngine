@@ -32,16 +32,19 @@ pub struct BouncedLight {
     statics: Vec<art.BoxProxy>
     statics_all: Vec<art.BoxProxy>
     statics_focus: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    /// Whether the card has it
+    statics_sent: bool = false
     chosen: ChosenBoxes
+    /// All others, whose rows on the card follow those
     tree: art.BoxTree
-    planes: PlaneRows
-    /// The rows of the tree, statics first
-    nodes: Vec<art.BoxProxy>
-    owners: Vec<art.BoxModel>
-    /// All boxes of the frame, the traced ones of them, and those that were traced in the last one
-    raw: Vec<art.BoxProxy>
-    dynamic: Vec<art.BoxProxy>
-    last: Vec<art.BoxProxy>
+    /// For each place of `LightBoxes` what the tree has there. Its owner has made way for its planes.
+    traced: Vec<art.BoxProxy>
+    /// For each place one more than the number of the planes that tighten its box, or 0, and those planes
+    tight: Vec<u32>
+    planes: Vec<art.BoxProxy>
+    /// Planes past this number have no room, and how many boxes go without theirs for that
+    plane_room: u64 = 0u64
+    without_planes: u64 = 0u64
     /// Boxes and lamps as they were when they last woke probes, so that a slow change adds up
     seen: Vec<art.BoxProxy>
     seen_lamps: Vec<art.RadianceLight>
@@ -55,10 +58,8 @@ pub struct BouncedLight {
     hot: Vec<pe_math.Vec4>
     glow: u32 = 0u32
     clouds: pe_math.Vec2 = pe_math.Vec2 { x: 0.0f32, y: 0.0f32 }
-    /// The turn of the boxes that came last, and how many those were
-    heard: (u32, u64)
-    /// Previous preparation packed all actor planes with unchanged owner order.
-    packed: bool = false
+    /// Whether the last frame has left what this one needs, so that only places with news matter
+    known: bool = false
     /// Rays for the volumes in this frame
     texels: u32 = 0u32
     /// How far the light goes in this frame, and the frames since a cut in which it arrives at once
@@ -101,8 +102,8 @@ pub fn BouncedLight.new(
     }
     BouncedLight {
         card, grids: move grids, volumes: move turns, relief: move relief, stands: if compact { .Some(Stands.new()) } else { .None }, compact, statics: move statics, statics_all: move all
-        chosen: ChosenBoxes.new(), tree: art.BoxTree.for_upload(), planes: PlaneRows.new(), nodes: [], owners: [], raw: [], dynamic: [], last: [], seen: []
-        seen_lamps: [], lamps: [], matched: LampMatch.new(), going: GoingBoxes.new(), drift: ProbeDrift.new(), watched: [], hot: [], heard: (0u32, 0u64)
+        chosen: ChosenBoxes.new(), tree: art.BoxTree.new(), traced: [], tight: [], planes: [], seen: []
+        seen_lamps: [], lamps: [], matched: LampMatch.new(), going: GoingBoxes.new(), drift: ProbeDrift.new(), watched: [], hot: []
     }
 }
 
@@ -122,10 +123,10 @@ priv fn nearest_statics(mut out: Vec<art.BoxProxy>, all: [art.BoxProxy], focus: 
 }
 
 /// Takes over what moved, came or went since the last frame, enters into `f` what its shaders read,
-/// and sends the card what changed. `boxes` stand for the models of the frame, and `extra` for
-/// what else keeps light away in it.
+/// and sends the card what changed. `boxes` stand for all that keeps light away. Whoever keeps them calls
+/// `LightBoxes.heard` afterwards.
 pub fn BouncedLight.follow(
-    mut t: BouncedLight, mut k: Keeper, mut f: FrameBlock, cells: pe_gpu_abi.Buffer, ask: BounceAsk, terrain: world.Terrain, ground: ReliefGround, boxes: LightBoxes, extra: [art.BoxProxy], lamps: [art.RadianceLight],
+    mut t: BouncedLight, mut k: Keeper, mut f: FrameBlock, cells: pe_gpu_abi.Buffer, ask: BounceAsk, terrain: world.Terrain, ground: ReliefGround, boxes: LightBoxes, lamps: [art.RadianceLight],
 ) fails { pe_gpu_abi.AbiError } {
     if ask.receiver is .Some(receiver) && world.Lens.validate_probe_target(.Some(receiver.to_array())) is .Err(_) {
         fail pe_gpu_abi.AbiError.InvalidPassState
@@ -154,62 +155,39 @@ pub fn BouncedLight.follow(
     if renewed {
         nearest_statics(mut t.statics, t.statics_all.view_of(), focus)
         t.statics_focus = focus
+        t.statics_sent = false
     }
-    // The usual game camera adds nothing. Its actor slice is already complete.
-    let joined = !boxes.boxes.is_empty() && !extra.is_empty()
-    if joined {
-        t.raw.clear()
-        art.push_rows(mut t.raw, boxes.boxes.view_of())
-        art.push_rows(mut t.raw, extra)
-    }
-    let raw: [art.BoxProxy] = if extra.is_empty() {
-        boxes.boxes.view_of()
-    } else if boxes.boxes.is_empty() {
-        extra
-    } else {
-        t.raw.view_of()
-    }
+    let raw: [art.BoxProxy] = boxes.boxes.view_of()
     if film {
         t.chosen.forget()
         t.tree.forget()
         if fresh { t.forget() }
     }
-    t.chosen.follow(raw, focus, (BOX_ROWS - t.statics.len() + 1u64) / 2u64)
+    let few = t.chosen.all
+    t.chosen.follow(raw, boxes.standing, focus, most_moving(t.statics.len()))
+    // Planes get the rows that the tree leaves.
+    let most = 2u64 * std.num.min(boxes.standing, most_moving(t.statics.len())) + 2u64
+    let room = BOX_ROWS - t.statics.len() - std.num.max(most, t.tree.rows.len())
+    let crowded = room != t.plane_room && std.num.min(room, t.plane_room) < boxes.planes.len()
+    t.plane_room = room
     // Other triangles change what every probe sees.
     let changed = fresh || ask.others
     let relight = !same_lamps(t.lamps.view_of(), lamps)
     let lit = if relight { t.lit_volumes(lamps) } else { Option<[u32; 2]>.None }
-    let had = [t.nodes.len(), t.nodes.len() + t.planes.rows.len()]
-    let count = boxes.boxes.len()
-    let alike = t.seen.len() == raw.len()
-    let follows = boxes.turn == std.u32.wrapping_add(t.heard.0, 1u32) && t.heard.1 == count && alike
-    t.heard = (boxes.turn, count)
-    let news = Vec.new<art.RowRange>()
-    let told = false
-    if boxes.news is .Some(places) {
-        if follows && t.chosen.all && !renewed && t.carried is .None {
-            told = true
-            news.append_copy(places)
-        }
+    let whole = film || begins || !t.known || !few || !t.chosen.all || crowded || !(t.carried is .None)
+    let news = if whole { [i.to_u32() for i in 0u64..raw.len()] } else { boxes.news.clone() }
+    if !whole {
+        let places = news.view_of_mut()
+        places.sort_u32()
     }
-    if !told { news.push(art.RowRange { from: 0u64, to: count }) }
-    news.push(art.RowRange { from: count, to: raw.len() })
-    let eligible = told && !film && !changed && !begins && extra.is_empty()
-    let edited = eligible && boxes.in_place && t.packed
-        && t.planes.edit_packed(mut t.dynamic, mut t.last, raw, t.seen.view_of(), boxes.planes.view_of(), news.view_of())
-    let slots = edited || t.pack_boxes(raw, boxes.planes.view_of(), film)
-    t.packed = slots && t.chosen.all && !film && extra.is_empty()
     // What moves is left out, or it would jump from square to square.
-    if alike || film || begins { t.stand(mut k.dev, cells, focus.y, raw, film || begins)? }
-    t.planes.compare(t.dynamic.view_of(), if told && slots { .Some(news.view_of()) } else { .None })
-    let moved = t.wake(f, terrain, lamps, raw, news.view_of(), changed, relight, begins)
-
-    let nodes = t.statics.len() + std.u64.saturating_sub(2u64 * t.dynamic.len(), 1u64)
-    let written = t.tree.follow(mut t.nodes, t.statics.view_of(), renewed, t.dynamic.view_of(), t.planes.rows.len(), t.owners.view_of(),
-        if edited { .Some(news.view_of()) } else { .None })
-    t.send_boxes(mut k.dev, move written, had)?
+    t.stand(mut k.dev, cells, focus.y, raw, film || begins)?
+    let moves = t.take_over(boxes, news.view_of())
+    let moved = t.wake(f, terrain, lamps, raw, moves, changed, relight, begins)
+    t.tree.follow(t.traced.view_of(), BOX_ROWS, news.view_of(), t.statics.len())
+    t.send_boxes(mut k.dev)?
     t.chosen.keep()
-    std.mem.swap(mut t.last, mut t.dynamic)
+    t.known = true
 
     let rays = if film { std.num.min(ask.film, FILM_RAYS) } else if t.compact { BOUNCE_RAYS[0u64] } else { BOUNCE_RAYS[1u64] }
     // More rays near bright lamps leave less sparkle in what they send on.
@@ -242,11 +220,15 @@ pub fn BouncedLight.follow(
     t.texels = texels
     t.volumes.enter(mut f, first_layer, t.origin)
     enter_spots(mut f, lamps)
+    let nodes = t.box_rows()
     f.word(OFF_FRAME_COUNTS + 4u64, nodes.to_u32())
     t.card.trace_nodes = if (f.read_word(OFF_FRAME_MESH + 8u64) & TRACE_FOR_PROBES) != 0u32 { nodes } else { 0u64 }
     t.lamps.clear()
     for i in 0u64..lamps.len() { t.lamps.push(lamps[i]) }
 }
+
+/// Puts the rows of boxes that changed in their places, before anything reads them.
+pub fn BouncedLight.record_rows(mut t: BouncedLight, mut e: pe_gpu_abi.CommandEncoder) { t.card.patches.record(mut e) }
 
 /// The passes of the frame that `follow` was called for.
 pub fn BouncedLight.record(mut t: BouncedLight, mut d: pe_gpu_abi.GpuDevice, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_abi.BindGroup) fails { pe_gpu_abi.AbiError } {
@@ -275,65 +257,98 @@ priv fn shines_at(lamps: [art.RadianceLight], place: pe_math.Vec4) -> bool {
     false
 }
 
-/// Repack every leaf after any change in owner order, coverage or selection.
-priv fn BouncedLight.pack_boxes(mut t: BouncedLight, raw: [art.BoxProxy], planes: [PlaneRow], film: bool) -> bool {
-    t.chosen.pick(mut t.dynamic, raw)
-    // A box names its owner until the planes take that place.
-    box_owners(mut t.owners, t.dynamic.view_of())
-    let prior: Option<PlanePrior> = if !film && t.chosen.all {
-        .Some(PlanePrior { last: t.last.view_of(), seen: t.seen.view_of(), raw })
-    } else {
-        .None
-    }
-    if t.chosen.all {
-        return t.planes.prepare_with_prior(t.statics.len(), mut t.dynamic.slice_mut(0u64, t.dynamic.len()), 0u64, planes, prior)
-    }
-    let placed = Vec.new<PlaneRow>()
-    for i in 0u64..planes.len() {
-        if t.chosen.place(planes[i].index) is .Some(index) { placed.push(PlaneRow { index, row: planes[i].row }) }
-    }
-    t.planes.prepare_with_prior(t.statics.len(), mut t.dynamic.slice_mut(0u64, t.dynamic.len()), 0u64, placed.view_of(), prior)
+/// The rows of the boxes on the card, from the first to the last of both trees.
+pub fn BouncedLight.box_rows(t: BouncedLight) -> u64 { t.statics.len() + t.tree.rows.len() }
+
+/// All rows as the card has them once `record_rows` has run: those of both trees, and those of the planes
+/// from the first that is used to the end of the room.
+pub fn BouncedLight.held_rows(t: BouncedLight) -> (Vec<art.BoxProxy>, Vec<art.BoxProxy>) {
+    let all = t.statics.clone()
+    art.push_rows(mut all, t.tree.rows.view_of())
+    (all, [t.planes[t.planes.len() - 1u64 - i] for i in 0u64..t.planes.len()])
 }
 
-/// Sends the rows that changed. What the last frame had beyond them becomes empty.
-priv fn BouncedLight.send_boxes(mut t: BouncedLight, mut d: pe_gpu_abi.GpuDevice, move written: Vec<art.RowRange>, had: [u64; 2]) fails { pe_gpu_abi.AbiError } {
-    let valid = t.nodes.len()
-    // An unchanged start and end preserve all other plane slots. A new
-    // shape must still move the whole table and clear its abandoned tail.
-    let narrow = t.planes.renewed && !t.planes.changes.is_empty()
-        && had[0u64] == valid && had[1u64] == valid + t.planes.rows.len()
-    if !narrow && (had[0u64] != valid || t.planes.renewed) {
-        art.push_rows(mut t.nodes, t.planes.rows.view_of())
-        while t.nodes.len() < had[1u64] { t.nodes.push(art.BoxProxy { min: [0.0f32; 4], max: [0.0f32; 4], albedo: [0.0f32; 4] }) }
-        written.push(art.RowRange { from: valid, to: t.nodes.len() })
+/// How many boxes may be traced beside those that never move. A tree has two rows for each and two more.
+@inline
+priv fn most_moving(statics: u64) -> u64 { (BOX_ROWS - statics) / 2u64 - 1u64 }
+
+/// Sends the rows that changed.
+priv fn BouncedLight.send_boxes(mut t: BouncedLight, mut d: pe_gpu_abi.GpuDevice) fails { pe_gpu_abi.AbiError } {
+    if !t.statics_sent {
+        t.card.patches.leave_out(0u64, t.statics.len())
+        if !t.statics.is_empty() { d.queue_write_late(t.card.rows, 0u32, std.pod.vec_as_bytes<art.BoxProxy>(t.statics))? }
+        t.statics_sent = true
     }
-    let bytes = std.pod.vec_as_bytes<art.BoxProxy>(t.nodes)
-    for r in written {
-        if r.to > r.from { d.queue_write_late(t.card.rows, (r.from * art.BOX_PROXY_BYTES).to_u32(), bytes[r.from * art.BOX_PROXY_BYTES..r.to * art.BOX_PROXY_BYTES])? }
+    let base = t.statics.len()
+    let first = BOX_ROWS - t.planes.len()
+    // Those are the changed planes until here.
+    if t.card.patches.count() > PATCHES_MOST / 2u64 {
+        let all = [t.planes[t.planes.len() - 1u64 - i] for i in 0u64..t.planes.len()]
+        t.card.patches.leave_out(first, BOX_ROWS)
+        d.queue_write_late(t.card.rows, (first * art.BOX_PROXY_BYTES).to_u32(), std.pod.vec_as_bytes<art.BoxProxy>(all))?
     }
-    t.nodes.truncate(valid)
-    if narrow {
-        let planes = std.pod.vec_as_bytes<art.BoxProxy>(t.planes.rows)
-        for r in t.planes.changes {
-            if r.to > r.from {
-                d.queue_write_late(t.card.rows, ((valid + r.from) * art.BOX_PROXY_BYTES).to_u32(),
-                    planes[r.from * art.BOX_PROXY_BYTES..r.to * art.BOX_PROXY_BYTES])?
+    if t.tree.renewed || t.tree.touched.len() + t.card.patches.count() > PATCHES_MOST {
+        t.card.patches.leave_out(base, first)
+        d.queue_write_late(t.card.rows, (base * art.BOX_PROXY_BYTES).to_u32(), std.pod.vec_as_bytes<art.BoxProxy>(t.tree.rows))?
+    } else {
+        for at in t.tree.touched { t.card.patches.put(base + at.to_u64(), t.tree.rows[at.to_u64()]) }
+    }
+    t.tree.handed()
+    t.card.patches.send(mut d)?
+}
+
+/// Takes over the boxes at the places `news`, and tells what that means to the probes.
+priv fn BouncedLight.take_over(mut t: BouncedLight, boxes: LightBoxes, news: [u32]) -> BoxMoves {
+    while t.seen.len() < boxes.boxes.len() { t.seen.push(art.BoxProxy.none()) }
+    while t.traced.len() < boxes.boxes.len() { t.traced.push(art.BoxProxy.none()); t.tight.push(0u32) }
+    while t.planes.len() < boxes.planes.len() { t.planes.push(art.BoxProxy.none()) }
+    let moves = BoxMoves {}
+    for place in news {
+        let i = place.to_u64()
+        let now = boxes.boxes[i]
+        let there = !now.is_none() && t.chosen.has(i)
+        let number = if there && boxes.tight[i].to_u64() <= t.plane_room { boxes.tight[i] } else { 0u32 }
+        // The box of something that turned can be the same.
+        let turned = (number == 0u32) != (t.tight[i] == 0u32)
+        if number != 0u32 {
+            let own = (number - 1u32).to_u64()
+            let planes = boxes.planes[own]
+            if t.tight[i] != 0u32 && planes_turned(t.planes[(t.tight[i] - 1u32).to_u64()], planes, now) { turned = true }
+            if !art.same_row(t.planes[own], planes) {
+                t.planes[own] = planes
+                t.card.patches.put(plane_place(own), planes)
             }
         }
+        t.tight[i] = number
+        let row = if there { now } else { art.BoxProxy.none() }
+        row.min[3] = if number == 0u32 { 0.0f32 } else { plane_tag((number - 1u32).to_u64()) }
+        t.traced[i] = row
+        t.look_at(mut moves, place, now, turned)
     }
+    t.without_planes = 0u64
+    if t.plane_room < boxes.planes.len() {
+        for i in 0u64..boxes.tight.len() { if boxes.tight[i].to_u64() > t.plane_room && t.chosen.has(i) { t.without_planes += 1u64 } }
+    }
+    moves
+}
+
+/// How many boxes have planes on the card.
+pub fn BouncedLight.boxes_with_planes(t: BouncedLight) -> u64 {
+    let count = 0u64
+    for number in t.tight { if number != 0u32 { count += 1u64 } }
+    count
 }
 
 /// Enters what keeps its place into the map of what stands around the camera, whose rows follow
 /// those of the ground.
 priv fn BouncedLight.stand(mut t: BouncedLight, mut d: pe_gpu_abi.GpuDevice, cells: pe_gpu_abi.Buffer, height: f32, raw: [art.BoxProxy], all: bool) fails { pe_gpu_abi.AbiError } {
     let .Some(stands) = std.mem.take(mut t.stands) else { return }
-    let alike = t.seen.len() == raw.len()
     let statics_len = t.statics.len()
     let seen_slice = t.seen.view_of()
     let changed = stands.follow_proxies(
         t.relief.near[0u64], t.relief.near[1u64], height, t.statics.view_of(), raw, all,
         |i: u64, b: art.BoxProxy| -> bool {
-            if !alike || i < statics_len { return true }
+            if i < statics_len || i - statics_len >= seen_slice.len() { return true }
             let was = seen_slice[i - statics_len]
             was.min == b.min && was.max == b.max
         },
@@ -381,7 +396,7 @@ priv fn enter_spots(mut f: FrameBlock, lamps: [art.RadianceLight]) {
 /// Forgets what last woke probes. Else a box or lamp that moved in the picture before, or a slow
 /// change that added up over several, would wake probes in the middle of the next one.
 priv fn BouncedLight.forget(mut t: BouncedLight) {
-    t.packed = false
+    t.known = false
     t.seen.clear()
     t.seen_lamps.clear()
     t.hot.clear()
@@ -406,6 +421,7 @@ priv fn BouncedLight.shift(mut t: BouncedLight, origin: pe_math.Vec3, by: pe_mat
     t.grids.shift(origin)
     let step = by.to_array()
     for i in 0u64..t.seen.len() {
+        if t.seen[i].is_none() { continue }
         for a in 0u64..3u64 {
             t.seen[i].min[a] += step[a]
             t.seen[i].max[a] += step[a]
@@ -448,13 +464,9 @@ priv fn quiet_probe_mover(b: art.BoxProxy) -> bool {
     span.length_squared() < 0.1225f32
 }
 
-/// Whether two boxes may be the same one at another place.
-@inline
-priv fn same_owner(a: art.BoxProxy, b: art.BoxProxy) -> bool { a.min[3u64] == b.min[3u64] && a.albedo == b.albedo }
-
-/// Restarts the probes that this frame's changes reach. Answers whether an object moved. While as
-/// many boxes stand as before, only those of `news` can have.
-priv fn BouncedLight.wake(mut t: BouncedLight, f: FrameBlock, terrain: world.Terrain, lamps: [art.RadianceLight], raw: [art.BoxProxy], news: [art.RowRange], changed: bool, relight: bool, begins: bool) -> bool {
+/// Restarts the probes that this frame's changes reach. Answers whether an object moved. `moves` is what
+/// `look_at` found.
+priv fn BouncedLight.wake(mut t: BouncedLight, f: FrameBlock, terrain: world.Terrain, lamps: [art.RadianceLight], raw: [art.BoxProxy], move moves: BoxMoves, changed: bool, relight: bool, begins: bool) -> bool {
     let clouds = cloud_travel(f)
     let slid = if begins { 0.0f32 } else { clouds.sub(t.clouds).length() }
     t.clouds = clouds
@@ -464,24 +476,9 @@ priv fn BouncedLight.wake(mut t: BouncedLight, f: FrameBlock, terrain: world.Ter
     if changed || slid > CLOUD_LEAP { t.grids.wake_all(SAMPLES_CHANGED) } else if slow is .Some(samples) { t.grids.wake_all(samples) }
     if relight || changed { t.wake_by_lamps(lamps, changed) }
 
-    // The boxes before and after the ones that came or went belong together.
-    let (old, now) = (t.seen.len(), raw.len())
-    let (head, tail) = (now, 0u64)
-    if old != now {
-        let both = std.num.min(old, now)
-        head = 0u64
-        while head < both && same_owner(t.seen[head], raw[head]) { head += 1u64 }
-        while tail < both - head && same_owner(t.seen[old - 1u64 - tail], raw[now - 1u64 - tail]) { tail += 1u64 }
-    }
-    let moves = BoxMoves {}
-    if old == now {
-        for r in news { t.look_at(mut moves, raw, r.from, r.to, 0u64, 0u64, true) }
-    } else {
-        t.look_at(mut moves, raw, 0u64, head, 0u64, 0u64, false)
-        t.look_at(mut moves, raw, now - tail, now, now, old, false)
-    }
+    // Many boxes that come are ones that went, now at another place of the list.
     let replaced = Vec.new<art.BoxProxy>()
-    if old != now { boxes_came_or_went(mut replaced, t.seen.view_of()[head..old - tail], raw[head..now - tail]) }
+    boxes_came_or_went(mut replaced, moves.went.view_of(), moves.came.view_of())
     let arrivals = 0u64
     let prior_owner = 0.0f32
     for b in replaced {
@@ -495,12 +492,7 @@ priv fn BouncedLight.wake(mut t: BouncedLight, f: FrameBlock, terrain: world.Ter
         prior_owner = owner
     }
     let stopped = Vec.new<u32>()
-    let (steps, moved) = (moves.steps.view_of(), moves.moved.view_of())
-    t.going.step(mut stopped, steps, |k: u32| -> Option<u32> {
-        let at = k.to_u64()
-        let i = if at < head { k } else if at >= old - tail { (at + now - old).to_u32() } else { return .None }
-        if holds_sorted(steps, i) || !holds_sorted(moved, i) { .Some(i) } else { .None }
-    })
+    t.going.step(mut stopped, moves.steps.view_of(), moves.moved.view_of())
     // A short move already woke both ends. When its box finally rests,
     // keep that history while taking one last look. Restarting it as a
     // new arrival gives a handful of rays too much weight on a still floor.
@@ -517,7 +509,6 @@ priv fn BouncedLight.wake(mut t: BouncedLight, f: FrameBlock, terrain: world.Ter
             wake_box_probes(mut t.grids, moves.passing.view_of(), BOX_MOVING, sun, floor)
         }
     }
-    remember_seen(mut t.seen, raw, head, tail, moves.moved.view_of())
     !moves.boxes.is_empty() || !moves.passing.is_empty()
 }
 
@@ -527,39 +518,44 @@ priv struct BoxMoves {
     boxes: Vec<BoxSpan> = Vec.new<BoxSpan>()
     /// Around both places of a short way
     passing: Vec<BoxSpan> = Vec.new<BoxSpan>()
-    /// The boxes that went such a way, and all that moved, in order
+    /// The places in the list of the boxes that went such a way, and of all that moved, came or went, in order
     steps: Vec<u32> = Vec.new<u32>()
     moved: Vec<u32> = Vec.new<u32>()
+    /// What was at places that something else has now or nothing, and what has come to such places
+    went: Vec<art.BoxProxy> = Vec.new<art.BoxProxy>()
+    came: Vec<art.BoxProxy> = Vec.new<art.BoxProxy>()
 }
 
 @inline
 priv fn moved_apart(a: [f32; 4], b: [f32; 4]) -> bool { xyz_of(a).distance_squared(xyz_of(b)) >= 0.00036f32 }
 
-/// Compares the boxes `from..to` with what they were. Those counted from `now` were counted from `old`.
-priv fn BouncedLight.look_at(t: BouncedLight, mut out: BoxMoves, raw: [art.BoxProxy], from: u64, to: u64, now: u64, old: u64, turns: bool) {
-    for i in from..to {
-        let (a, b) = (t.seen[i + old - now], raw[i])
-        // The prefix and suffix already matched by owner and colour.
-        // After an insertion a steady box needs no distance or plane test.
-        if !turns && art.same_row(a, b) { continue }
-        // A plane that turned keeps its box. Its rows compare with last frame's.
-        let turned = false
-        if turns { if t.chosen.both(i) is .Some(places) { if places.0 < t.last.len() { turned = t.planes.changed(t.last[places.0], t.dynamic[places.1]) } } }
-        if !(moved_apart(a.min, b.min) || moved_apart(a.max, b.max) || a.albedo != b.albedo || a.max[3u64] != b.max[3u64] || turned) { continue }
-        out.moved.push(i.to_u32())
-        // Keep the last pose up to date, including the transition from
-        // a sub-cell mover into a larger or luminous object and back.
-        if quiet_probe_mover(a) && quiet_probe_mover(b) { continue }
-        // Nothing is traced against a box that was left out, wherever it goes.
-        if !t.chosen.any(i) { continue }
-        let (was, is_at) = (box_span(a), box_span(b))
-        if was.lo.sub(is_at.lo).abs().max(was.hi.sub(is_at.hi).abs()).max_element() < 1.0f32 {
-            out.passing.push(BoxSpan { lo: was.lo.min(is_at.lo), hi: was.hi.max(is_at.hi) })
-            out.steps.push(i.to_u32())
-        } else {
-            out.boxes.push(was)
-            out.boxes.push(is_at)
-        }
+/// Compares the box of a place with what it was when it last woke probes.
+priv fn BouncedLight.look_at(mut t: BouncedLight, mut out: BoxMoves, place: u32, b: art.BoxProxy, turned: bool) {
+    let i = place.to_u64()
+    let a = t.seen[i]
+    if a.is_none() || b.is_none() || a.min[3u64] != b.min[3u64] {
+        if art.same_row(a, b) { return }
+        if !a.is_none() { out.went.push(a) }
+        if !b.is_none() { out.came.push(b) }
+        out.moved.push(place)
+        t.seen[i] = b
+        return
+    }
+    if !(turned || moved_apart(a.min, b.min) || moved_apart(a.max, b.max) || a.albedo != b.albedo || a.max[3u64] != b.max[3u64]) { return }
+    out.moved.push(place)
+    t.seen[i] = b
+    // Keep the last pose up to date, including the transition from
+    // a sub-cell mover into a larger or luminous object and back.
+    if quiet_probe_mover(a) && quiet_probe_mover(b) { return }
+    // Nothing is traced against a box that was left out, wherever it goes.
+    if !t.chosen.any(i) { return }
+    let (was, is_at) = (box_span(a), box_span(b))
+    if was.lo.sub(is_at.lo).abs().max(was.hi.sub(is_at.hi).abs()).max_element() < 1.0f32 {
+        out.passing.push(BoxSpan { lo: was.lo.min(is_at.lo), hi: was.hi.max(is_at.hi) })
+        out.steps.push(place)
+    } else {
+        out.boxes.push(was)
+        out.boxes.push(is_at)
     }
 }
 
@@ -576,6 +572,20 @@ priv fn BouncedLight.wake_by_lamps(mut t: BouncedLight, lamps: [art.RadianceLigh
     t.seen_lamps = [match t.matched.was[i] { .Some(k) => t.seen_lamps[k], .None => lamps[i] } for i in 0u64..lamps.len()]
 }
 
+/// Takes over other boxes and wakes probes by what that changes, without a card. Answers whether one moved.
+priv fn BouncedLight.heed(mut t: BouncedLight, f: FrameBlock, terrain: world.Terrain, mut l: LightBoxes, now: [art.BoxProxy], focus: pe_math.Vec3, begins: bool) -> bool {
+    l.put_others(now)
+    t.chosen.follow(l.boxes.view_of(), l.standing, focus, 1000u64)
+    let news = l.news.clone()
+    let places = news.view_of_mut()
+    places.sort_u32()
+    let moves = t.take_over(l, news.view_of())
+    let moved = t.wake(f, terrain, [], l.boxes.view_of(), moves, false, false, begins)
+    t.chosen.keep()
+    l.heard()
+    moved
+}
+
 /// The eight-frame stop timer is a quiet interval. No fresh occluder
 /// has appeared, so probes should keep the history of the short move.
 test "stopping a nearby proxy keeps its moving probe history" {
@@ -584,20 +594,17 @@ test "stopping a nearby proxy keeps its moving probe history" {
     let terrain = world.Terrain.default()
     let ground = ReliefGround { water_y: -10.0f32, painted: false }
     let light = BouncedLight.new(mut k, cells, terrain, ground, [], [], .High, 256u32, []) catch { _ => { assert false; return } }
+    let list = LightBoxes.new()
     let frame = FrameBlock.new()
     let focus = pe_math.vec3(-3.05f32, 1.0f32, 9.86f32)
     light.grids.follow(focus)
     let id = light.grids.offset(1u64) + light.grids.levels[1].slot(grid_cell(-3i32, 1i32, 8i32))
-    let rows = [art.RowRange { from: 0u64, to: 1u64 }]
     for tick in 0u32..15u32 {
         let shift = if tick == 0u32 { 0.0f32 } else if tick < 14u32 { 0.05f32 } else { 1.79f32 }
         let offset = pe_math.vec3(shift, 0.0f32, 0.0f32)
         let proxy = art.BoxProxy.bounds(pe_math.vec3(-3.14f32, 0.97f32, 9.59f32).add(offset),
             pe_math.vec3(-2.73f32, 1.49f32, 9.91f32).add(offset), pe_math.Vec3.one(), 1u32, 0.0f32)
-        let boxes = [proxy]
-        light.chosen.follow(boxes, focus, 1000u64)
-        let _ = light.wake(frame, terrain, [], boxes, rows, false, false, tick == 0u32)
-        light.chosen.keep()
+        let _ = light.heed(frame, terrain, mut list, [proxy], focus, tick == 0u32)
         if tick == 0u32 {
             for i in 0u64..light.grids.samples.len() { light.grids.samples[i] = 60u8 }
         }
@@ -608,20 +615,53 @@ test "stopping a nearby proxy keeps its moving probe history" {
     }
 }
 
+test "a slow way adds up while others come and go" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let cells = k.buffer(.Rest, "test", (FLOOR_WORDS_OFFSET.to_u64() + RELIEF_WORDS) * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) catch { _ => { assert false; return } }
+    let light = BouncedLight.new(mut k, cells, world.Terrain.default(), ReliefGround { water_y: -10.0f32, painted: false }, [], [], .High, 256u32, []) catch { _ => { assert false; return } }
+    let list = LightBoxes.new()
+    let runs: Vec<BoxRun> = [list.take(1u64)]
+    let steps = 0u64
+    for tick in 0u32..61u32 {
+        // Two millimetres in each picture. A step counts from two centimetres on.
+        let x = tick.to_f32() * 0.002f32
+        list.set(runs[0u64].at.to_u64(), art.BoxProxy.bounds(pe_math.vec3(x, 0.0f32, 0.0f32), pe_math.vec3(x + 1.0f32, 1.0f32, 1.0f32), pe_math.Vec3.one(), 1u32, 0.0f32), .None)
+        if tick % 7u32 == 3u32 && runs.len() > 2u64 {
+            list.give_back(runs[1u64])
+            let _ = runs.try_remove(1u64)
+        }
+        if tick % 3u32 == 1u32 {
+            let run = list.take((tick % 5u32).to_u64() + 1u64)
+            for i in 0u64..run.boxes.to_u64() { list.set(run.at.to_u64() + i, art.BoxProxy.bounds(pe_math.vec3(30.0f32, 0.0f32, 0.0f32), pe_math.vec3(31.0f32, 1.0f32, 1.0f32), pe_math.Vec3.one(), tick, 0.0f32), .None) }
+            runs.push(run)
+        }
+        light.chosen.follow(list.boxes.view_of(), list.standing, pe_math.Vec3.zero(), 1000u64)
+        let news = list.news.clone()
+        let places = news.view_of_mut()
+        places.sort_u32()
+        let moves = light.take_over(list, news.view_of())
+        for i in moves.steps { assert i == runs[0u64].at; steps += 1u64 }
+        assert moves.boxes.is_empty() && moves.passing.len() == moves.steps.len()
+        light.chosen.keep()
+        list.heard()
+    }
+    assert steps == 6u64
+}
+
 test "tiny moving effects keep indirect history through appearance motion and removal" {
     let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
     let cells = k.buffer(.Rest, "test", (FLOOR_WORDS_OFFSET.to_u64() + RELIEF_WORDS) * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) catch { _ => { assert false; return } }
     let terrain = world.Terrain.default()
     let ground = ReliefGround { water_y: -10.0f32, painted: false }
     let light = BouncedLight.new(mut k, cells, terrain, ground, [], [], .High, 256u32, []) catch { _ => { assert false; return } }
+    let list = LightBoxes.new()
     let frame = FrameBlock.new()
     let focus = pe_math.vec3(-3.05f32, 1.0f32, 9.86f32)
     light.grids.follow(focus)
-    let _ = light.wake(frame, terrain, [], [], [], false, false, true)
+    let _ = light.heed(frame, terrain, mut list, [], focus, true)
     let id = light.grids.offset(1u64) + light.grids.levels[1].slot(grid_cell(-3i32, 1i32, 8i32))
     for i in 0u64..light.grids.samples.len() { light.grids.samples[i] = 60u8 }
     let count = BOX_CROWD + 1u64
-    let rows = [art.RowRange { from: 0u64, to: count }]
     let proxies = Vec.with_capacity<art.BoxProxy>(count)
     let point = pe_math.vec3(-3.06f32, 1.00f32, 9.62f32)
     for i in 0u64..count {
@@ -638,11 +678,9 @@ test "tiny moving effects keep indirect history through appearance motion and re
         if tick == 1u32 { proxies[0].min[1] += 0.04f32; proxies[0].max[1] += 0.04f32 }
         if tick == 2u32 { proxies[0].min[1] += 1.4f32; proxies[0].max[1] += 1.4f32 }
         if tick == 3u32 { proxies.clear() }
-        light.chosen.follow(proxies.view_of(), focus, 1000u64)
-        let moved = light.wake(frame, terrain, [], proxies.view_of(), rows, false, false, false)
-        light.chosen.keep()
+        let moved = light.heed(frame, terrain, mut list, proxies.view_of(), focus, false)
         assert !moved && light.grids.samples[id] == 60u8
-        assert light.seen.len() == proxies.len()
+        assert [b for b in light.seen if !b.is_none()].len() == proxies.len()
         if tick < 3u32 { assert light.seen[0].min == proxies[0].min }
     }
     let big = art.BoxProxy.bounds(point, point.add(pe_math.Vec3.splat(0.38f32)), pe_math.Vec3.one(), 2u32, 0.0f32)
@@ -653,7 +691,7 @@ test "tiny moving effects keep indirect history through appearance motion and re
     assert !quiet_probe_mover(lamp)
     lamp.max[3] = -1.7f32
     assert !quiet_probe_mover(lamp)
-    let _ = light.wake(frame, terrain, [], [big], [], false, false, false)
+    let _ = light.heed(frame, terrain, mut list, [big], focus, false)
     assert light.grids.levels[1].held(light.grids.samples[id]) == SAMPLES_NEAR
 
     // Many moving submeshes of one owner in the replacement range should
@@ -665,12 +703,37 @@ test "tiny moving effects keep indirect history through appearance motion and re
         part.min[3] = 920.0f32
         proxies.push(part)
     }
-    assert light.wake(frame, terrain, [], proxies.view_of(), [], false, false, false)
+    assert light.heed(frame, terrain, mut list, proxies.view_of(), focus, false)
     assert light.grids.levels[1].held(light.grids.samples[id]) == SAMPLES_NEAR
     assert light.grids.samples[far] == 60u8
     // An actual crowd of different models still counts.
     for i in 0u64..count { proxies[i].min[3] = i.to_f32() + 1.0f32 }
     proxies.push(big)
-    assert light.wake(frame, terrain, [], proxies.view_of(), [], false, false, false)
+    assert light.heed(frame, terrain, mut list, proxies.view_of(), focus, false)
     assert light.grids.levels[1].held(light.grids.samples[far]) == SAMPLES_CHANGED
+}
+
+test "boxes have room beside what never moves, and planes get what is left" {
+    // Two rows for each box and two more, for both trees.
+    for boxes in [0u64, 1u64, 1000u64, 32_768u64, MOST_STATIC_BOXES] {
+        let statics = 2u64 * boxes
+        assert statics + 2u64 * most_moving(statics) + 2u64 <= BOX_ROWS && most_moving(statics) + 1u64 >= LEAST_DYNAMIC_BOXES
+    }
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let cells = k.buffer(.Rest, "test", (FLOOR_WORDS_OFFSET.to_u64() + RELIEF_WORDS) * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) catch { _ => { assert false; return } }
+    let light = BouncedLight.new(mut k, cells, world.Terrain.default(), ReliefGround { water_y: -10.0f32, painted: false }, [], [], .High, 256u32, []) catch { _ => { assert false; return } }
+    let list = LightBoxes.new()
+    let run = list.take(4u64)
+    let planes = art.BoxProxy { min: [1.0f32, 0.0f32, 0.0f32, 1.0f32], max: [0.0f32, 1.0f32, 0.0f32, 1.0f32], albedo: [0.0f32, 0.0f32, 1.0f32, 1.0f32] }
+    let box = art.BoxProxy.bounds(pe_math.Vec3.zero(), pe_math.Vec3.one(), pe_math.Vec3.one(), 3u32, 0.0f32)
+    for i in 0u64..4u64 { list.set(run.at.to_u64() + i, box, if i == 1u64 { .None } else { .Some(planes) }) }
+    let all: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
+    light.plane_room = 2u64
+    let _ = light.take_over(list, all.view_of())
+    // The third one goes without, and is still in the way of light.
+    assert light.tight == [1u32, 0u32, 2u32, 0u32] && light.without_planes == 1u64 && light.boxes_with_planes() == 2u64
+    assert [b.min[3] for b in light.traced] == [plane_tag(0u64), 0.0f32, plane_tag(1u64), 0.0f32]
+    light.plane_room = 100u64
+    let _ = light.take_over(list, all.view_of())
+    assert light.tight == [1u32, 0u32, 2u32, 3u32] && light.without_planes == 0u64
 }

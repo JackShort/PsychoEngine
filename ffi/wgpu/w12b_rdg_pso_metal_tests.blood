@@ -202,13 +202,13 @@ priv fn w12b_interval_frame_to_summary(f: StageIntervalFrame) -> pe_render.GpuIn
 test "W12B-METAL-1: RDG Transient Heap Aliasing @ 1440p on real Apple M2 Max Metal (VRAM savings + 0 hazards + 0 leaks)" {
     provide {
         WgpuRaw,
+        card_turn.Shared,
         MetalVramObjc,
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
         objc.DarwinArc,
         std.sys.Env.Snapshot,
-        std.sys.SystemFs,
     } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
@@ -329,7 +329,7 @@ test "W12B-METAL-1: RDG Transient Heap Aliasing @ 1440p on real Apple M2 Max Met
 }
 
 test "W12B-METAL-2: Real Apple M2 Max Metal Async Compute Queue Overlap (serialize_passes=true vs false)" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+    provide { WgpuRaw, card_turn.Alone, std.sys.Env.Snapshot } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
             BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
@@ -608,13 +608,13 @@ priv fn w12b_build_pso_recipes(salt_base: u32) -> (Vec<pe_render.PsoComputeRecip
 }
 
 test "W12B-METAL-3: PSO Pre-Warming Cache Cold Frame 1 vs Manifest Reload Pre-Warm on real Apple M2 Max Metal" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+    provide { WgpuRaw, card_turn.Alone, std.sys.Env.Snapshot } {
         let no_path: [u8; 0] = []
         // Use distinct WGSL salt for cold vs fresh-uncached prewarm so Apple Metal's OS shader
         // binary cache cannot mask real scene-load compilation cost, plus test manifest reload!
         let (c_cold, r_cold) = w12b_build_pso_recipes(1000u32)
         let (c_warm, r_warm) = w12b_build_pso_recipes(2000u32)
-        let manifest_path = "/tmp/pe_w12b_pso_manifest_test.json"
+        let manifest_path = "${test_folder.fresh("pso-manifest")}/manifest.json"
 
         // --- Session A: COLD Frame 1 (NO pre-warm -> on-demand Metal MSL compilation during Frame 1!) ---
         let ctx_cold = WgpuRaw.context_create(
@@ -791,7 +791,6 @@ test "W12B-METAL-3: PSO Pre-Warming Cache Cold Frame 1 vs Manifest Reload Pre-Wa
         let st_rel = cache_rel.stats()
         assert st_rel.cache_hits == 12u64 && st_rel.cache_misses == 0u64
 
-        let _ = try std.sys.Fs.remove(manifest_path)
         cache_rel.give_back(mut k_rel)
         let f_rdone = k_rel.submit(pe_gpu_abi.CommandEncoder.new())?
         w12b_exec_checked(ctx_reload, mut k_rel.dev)

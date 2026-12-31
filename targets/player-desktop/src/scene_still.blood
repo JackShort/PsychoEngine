@@ -61,30 +61,44 @@ priv const STILL_LOOKS: u32 = 4u32
 
 /// The scene of a project's folder, ready for the card, with its files and one line for each thing that
 /// is wrong with it or missing in it.
-fn cooked_scene(root: str, move read: world.Reading, format: art.BlockFormat) -> Result<(pe_stage.ScenePack, art.PackFiles, Vec<str>), str> needs { std.sys.Fs } {
-    let (pack, manifest, lines) = cooked_manifest(root, move read, format)?
+fn cooked_scene(root: str, move read: world.Reading, format: art.BlockFormat) -> Result<(pe_stage.ScenePack, art.PackFiles, Vec<str>), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let sources = scene_sources(root, read.project)
+    let whole = sources_whole(read, sources)
+    let cooked = cook_in_steps(read.project, sources, read.library) catch { why => return .Err("the scene cannot be made: ${why}") }
+    let (pack, manifest, lines) = cooked_manifest(move read, move cooked, format, whole)?
     .Ok((move pack, art.PackFiles.new(move manifest), move lines))
+}
+
+/// The files that the assets of a scene lie in. A cook that nobody waits for any more reads no further.
+fn scene_sources(root: str, project: world.Project,
+    cancel: Option<view std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+) -> pe_codec.SortedMap<Result<Vec<u8>, str>> needs { std.sys.Fs } {
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    for name in art_cook.scene_assets(project) {
+        if menu_cook_canceled(cancel) { break }
+        if project.assets.get_view(name) is .Some(a) { let _ = sources.insert(name.clone(), asset_bytes(root, a)) }
+    }
+    move sources
+}
+
+/// Whether what is cooked from these files is all that the scene names, and depends on nothing else. Only
+/// that may be kept for another time. A derived model depends on a second artifact outside the raw pin.
+fn sources_whole(read: view world.Reading, sources: view pe_codec.SortedMap<Result<Vec<u8>, str>>) -> bool {
+    if !read.issues.is_empty() { return false }
+    for name in art_cook.scene_assets(read.project) {
+        let .Some(a) = read.project.assets.get_view(name) else { return false }
+        let .Some(loaded) = sources.get_view(name) else { return false }
+        if loaded is .Err(_) || pe_plugin.model_exchange_format(a.format) { return false }
+    }
+    true
 }
 
 /// Readers own threads and queues. A background cook can transfer a plain
 /// manifest first and leave opening those readers to the presentation thread.
-fn cooked_manifest(root: str, move read: world.Reading, format: art.BlockFormat,
-    cancel: Option<view std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+fn cooked_manifest(
+    move read: world.Reading, move cooked: art_cook.CookedScene, format: art.BlockFormat, reusable: bool,
 ) -> Result<(pe_stage.ScenePack, art.PackManifest, Vec<str>), str> needs { std.sys.Fs } {
-    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let reusable=read.issues.is_empty()
-    for name in art_cook.scene_assets(read.project) {
-        if menu_cook_canceled(cancel) { return .Err("Selection changed") }
-        if read.project.assets.get_view(name) is .Some(a) {
-            let loaded=asset_bytes(root,a)
-            // A derived model depends on a second artifact outside the raw pin.
-            if loaded is .Err(_) || pe_plugin.model_exchange_format(a.format) { reusable=false }
-            let _ = sources.insert(name.clone(), move loaded)
-        } else { reusable=false }
-    }
-    let art_cook.CookedScene { files, faults, lacks } = art_cook.cook_player_scene(read.project, sources, pe_stock.DesktopPluginSet.static_water(read.project), art.scene_cell_patch(read.project), .None, read.library) catch { why => return .Err("the scene cannot be made: ${why}") }
-    sources.clear()
-    if menu_cook_canceled(cancel) { return .Err("Selection changed") }
+    let art_cook.CookedScene { files, faults, lacks } = move cooked
     let lines = issue_lines(faults)
     lines.append_move(issue_lines(lacks))
     let manifest = art.PackManifest.of_files(move files, reusable && lines.is_empty())

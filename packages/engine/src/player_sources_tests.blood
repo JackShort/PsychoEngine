@@ -7,10 +7,8 @@ priv fn digest_of(c: str) -> str { std.text.repeat(c, 64u64) }
 
 priv fn fault_text(f: Option<EngineFault>) -> str { match f { .Some(f) => "${f.code}: ${f.message}", .None => "none" } }
 
-priv fn player_folder_for(name: str) -> str needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
-    let root = "/tmp/pe-player-sources-${name}-${std.sys.Process.pid()}"
-    let _ = try std.sys.Fs.remove_tree(root)
-    assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+priv fn player_folder_for(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    let root = test_folder.fresh("player-sources-${name}")
     root
 }
 
@@ -40,10 +38,13 @@ priv fn date_file(path: str, year: str) needs { std.sys.Process, std.test.Assert
 }
 
 priv fn worker_result(player: str, root: str, own: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    match run_authoring_preview_worker(player, "${root}/work", 32u32, 32u32, .None, "{\"op\":\"capture\"}", 20_000_000_000u64, false, own) {
-        .Ok((.Some(v), _)) => "picture ${j_opt_str(v, "digest") ?? ""}"
-        .Ok((.None, _)) => "no worker"
-        .Err(f) => "${f.code}: ${f.message}"
+    let patience = PreviewWorkerPatience.once(20_000_000_000u64)
+    provide { PreviewWorkers.Once } {
+        match run_authoring_preview_worker(player, "${root}/work", 32u32, 32u32, .None, "{\"op\":\"capture\"}", patience, false, own) {
+            .Ok((.Some(v), _)) => "picture ${j_opt_str(v, "digest") ?? ""}"
+            .Ok((.None, _)) => "no worker"
+            .Err(f) => "${f.code}: ${f.message}"
+        }
     }
 }
 
@@ -149,7 +150,7 @@ test "a screenshot of an outdated player is refused" {
             ("before", ":", OUTDATED_PLAYER),
         ] {
             let player = script_player(root, name, "${line}\n${draws}")
-            let got = capture_project_screenshot(player, root, "${root}/out.png", 32u32, 32u32, "standard", .None, 20_000_000_000u64, own)
+            let got = capture_project_screenshot(player, root, "${root}/out.png", 32u32, 32u32, "standard", .None, PreviewWorkerPatience.once(20_000_000_000u64), own)
             std.test.assert_eq(name, match got { .Ok(_) => "", .Err(f) => f.code }, code)
         }
     }
@@ -261,7 +262,7 @@ priv fn stored_brotli(data: [u8]) -> Vec<u8> {
 }
 
 test "a finished build is played only with the browser player of this engine" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let root = player_folder_for("build")
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let own = digest_of("a")

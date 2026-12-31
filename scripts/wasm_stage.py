@@ -18,6 +18,10 @@ else:
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# The program that an export runs to list the programs of a scene. It links the browser player.
+RECORDER = "player-recorder"
+RECORDER_ENTRY = "pe_player_recorder.main"
+RECORDER_FILE = "psychoengine-recorder" + (".exe" if os.name == "nt" else "")
 
 
 def prepare(root, stage):
@@ -25,7 +29,7 @@ def prepare(root, stage):
         'Workspace { members: ["pkg/*", "packages/*", "plugins/*", "targets/*"] }\n'
     )
     # What the manifests link, and nothing else. A list by hand would miss the next package.
-    folders = {p.relative_to(root).as_posix() for p in player_sources.linked(root, player_sources.WEB_PLAYER)}
+    folders = {p.relative_to(root).as_posix() for p in player_sources.linked(root, RECORDER)}
     for path in ["pkg", *sorted(p for p in folders if not p.startswith("pkg/"))]:
         shutil.copytree(root / path, stage / path, symlinks=True)
     for path in player_sources.PINS[player_sources.WEB_PLAYER]:
@@ -144,6 +148,9 @@ def build(root, database, output, threaded, compiler):
         from transfer import build as build_transfer
         decoder = pending / "transfer.wasm"
         build_transfer(root, compiler[0], decoder)
+        recorder = pending / RECORDER_FILE
+        native = compiler_db.parent / (compiler_db.name + "-recorder")
+        run([compiler[0], "build", RECORDER_ENTRY, "--opt", "2", "--db", str(native), "-o", str(recorder)], stage)
         if threaded:
             configure_threads(root, stage, database)
         run([*compiler, "--db", str(compiler_db), "-o", str(wasm)], stage)
@@ -162,7 +169,7 @@ def build(root, database, output, threaded, compiler):
         run([sys.executable, "-B", root / "scripts/release_env.py", "game", wasm], root)
         if link:
             link.verify_player(wasm)
-        files = [decoder, wasm, video, adapter]
+        files = [decoder, recorder, wasm, video, adapter]
         if os.name == "nt":
             windows_build.publish(files, output)
             return windows_build.private_copy(output / wasm.name)

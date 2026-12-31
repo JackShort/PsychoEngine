@@ -198,6 +198,7 @@ export const OP = Object.freeze({
   CREATE_UPSCALER: 69,
   DISPATCH_UPSCALER: 70,
   DESTROY_UPSCALER: 71,
+  PIPELINE_LATER: 77,
 })
 
 export const FORMATS = Object.freeze([
@@ -2608,6 +2609,7 @@ function createGpuExecutor(device, options = {}) {
           break
         }
         case OP.SCENE_READY:
+        case OP.PIPELINE_LATER: // Every pipeline that is asked for ahead compiles without a wait here.
           break
         case OP.CREATE_UPSCALER: {
           if (ip + 11 > ip + words) throw new Error('GPU operation 69 ends early')
@@ -4984,6 +4986,127 @@ function gpuSystem() {
   return 'other'
 }
 
+// What the scene painter hears of the device that it draws with.
+function sceneOptions(options, plan, surface, scale, features) {
+  const can = name => Boolean(features?.has?.(name))
+  return {
+    ...options,
+    submitWorker: undefined,
+    submitWorkerUrl: undefined,
+    shaderF16: can('shader-f16'),
+    drawsOnce: plan.drawsOnce,
+    indirectFirstInstance: can('indirect-first-instance'),
+    tier: plan.tier,
+    scale,
+    output: plan.requested,
+    displayRange: plan.displayRange,
+    extendedSurface: surface.extendedSurface,
+    preferredFormat: surface.descriptor.format,
+    maxTextureDimension2D: plan.maxTextureDimension2D,
+    maxTextureArrayLayers: plan.maxTextureArrayLayers,
+  }
+}
+
+// Open the device that a renderer draws with. Until `configureSurface` answers
+// nothing else knows of the session, so whoever stops half way closes it.
+async function openGpuSession(host, ask, e) {
+  const { options, compact, pages, scene, resolveWidth, resolveHeight } = ask
+  const sessionId = host.allocSessionId()
+  // Its hooks hear of the adapter and the device before the renderer registers.
+  host.activeSessionId = sessionId
+  try {
+    const adapterRes = await host.rpc({ type: 'openAdapter', sessionId, preferredFormatHint: options.preferredFormat })
+    currentRenderer(e)
+    const adapterObj = hydrateGpuCaps(adapterRes.adapterCaps)
+    const context = adapterRes.configurable ? { configure() {} } : null
+    const preferredFormat = options.preferredFormat ?? adapterRes.preferredFormat
+    const request = gpuDevicePlan(adapterObj, options, compact, preferredFormat, context, pages)
+    const deviceRes = await host.rpc({ type: 'openDevice', sessionId, descriptor: request.descriptor })
+    currentRenderer(e)
+    const deviceObj = hydrateGpuCaps(deviceRes.deviceCaps)
+    const plan = gpuDevicePlan(deviceObj, options, compact, preferredFormat, context)
+    const size = shownSize(e, ask, plan)
+    const queryLayout = gpuLayout(e, 'pe_gpu_query_layout', [Boolean(deviceObj.features.has('timestamp-query'))], 6)
+    const cfgRes = await host.rpc({
+      type: 'configureSurface',
+      sessionId,
+      width: size.width,
+      height: size.height,
+      surfaces: plan.surfaces,
+      useAsyncPipelines: Boolean(options.useAsyncPipelines),
+      queryLayout: Array.from(queryLayout),
+    })
+    currentRenderer(e)
+    return { sessionId, adapterRes, adapterObj, deviceRes, deviceObj, plan, queryLayout, cfgRes, ...size }
+  } catch (error) {
+    try { host.post({ type: 'close', sessionId }) } catch {}
+    throw error
+  }
+}
+
+function shownSize(e, ask, plan) {
+  let { width, height, resolveWidth, resolveHeight } = ask
+  let rw = Math.max(1, (resolveWidth ?? width) >>> 0), rh = Math.max(1, (resolveHeight ?? height) >>> 0)
+  if (ask.scene && typeof e.pe_gpu_open_scene === 'function') {
+    ;[width, height, rw, rh] = gpuLayout(e, 'pe_display_targets',
+      [width, height, resolveWidth ?? 0, resolveHeight ?? 0, plan.maxTextureDimension2D], 4)
+  }
+  return { width, height, rw, rh }
+}
+
+// The session that `openGpuEarly` began for this canvas, if it fits. Only the
+// size of the window may have changed since.
+async function takeGpuSession(host, ask, e) {
+  const early = host.early
+  host.early = null
+  const opened = early && early.key === deviceAsk(ask) ? await early.session.catch(() => null) : null
+  if (!opened) {
+    early?.session.then(({ sessionId }) => host.post({ type: 'close', sessionId })).catch(() => {})
+    return openGpuSession(host, ask, e)
+  }
+  const size = shownSize(e, ask, opened.plan)
+  if (size.width !== opened.width || size.height !== opened.height)
+    host.post({ type: 'resizeCanvas', sessionId: opened.sessionId, width: size.width, height: size.height })
+  return { ...opened, ...size }
+}
+const deviceAsk = ({ options, compact, scene }) =>
+  JSON.stringify({ ...options, submitWorker: undefined, submitWorkerUrl: undefined, compact, scene })
+
+/**
+ * Open the device of a scene and start its programs while the game itself still
+ * opens. The renderer that connects next takes this device. `programs` are the
+ * lists that the export recorded, one for each kind of device, and the one for
+ * this device is used, if there is one. Resolves once the card is at work.
+ */
+export async function openGpuEarly(canvas, { width, height, resolveWidth, resolveHeight, scale = 1, compact = false, options = {}, pages, programs = {} }) {
+  const host = canvas && typeof canvas === 'object' ? canvasGpuHosts.get(canvas) : null
+  if (!host || host.early || options.device != null || options.submitThread === false) return null
+  const { exports: e } = requireWasm()
+  if (typeof e.pe_gpu_programs_key !== 'function') return null
+  const ask = { options, compact: Boolean(compact), pages, scene: true, resolveWidth, resolveHeight, width: Math.max(1, width >>> 0), height: Math.max(1, height >>> 0) }
+  const session = openGpuSession(host, ask, e)
+  host.early = { key: deviceAsk(ask), session }
+  const opened = await session
+  const { plan, deviceObj, cfgRes, sessionId } = opened
+  if (!plan.prewarm) return null
+  const asked = JSON.stringify(sceneOptions(options, plan, cfgRes.surface, scale, deviceObj?.features))
+  const key = withU8(e, asked, (ptr, len) => {
+    const out = allocBytes(e, 256, 16)
+    try { return decodePlayerText(new Uint8Array(e.memory.buffer, out.ptr, e.pe_gpu_programs_key(ptr, len, ask.compact ? 1 : 0, out.ptr, 256) >>> 0)) }
+    finally { freeBytes(e, out.ptr, out.cap) }
+  })
+  const list = programs[key]
+  if (!list) return { key, started: false }
+  // The mark, the number of commands and of their words, then both streams.
+  const head = new Uint32Array(list.buffer.slice(list.byteOffset, list.byteOffset + 12))
+  if (head[0] !== 0x4c524750) throw Error('This is no list of programs')
+  const cmdsBuf = list.buffer.slice(list.byteOffset + 12, list.byteOffset + 12 + head[2] * 4)
+  const payBuf = list.buffer.slice(list.byteOffset + 12 + head[2] * 4, list.byteOffset + list.byteLength)
+  host.rpc({ type: 'prewarm', sessionId, cmdsBuf, cmdWords: head[2], payBuf, payloadBytes: payBuf.byteLength }, [cmdsBuf, payBuf])
+    .catch(error => console.warn('Programs could not be started early: ' + error.message))
+  return { key, started: true }
+}
+
 function gpuDevicePlan(device, options, compact, preferredFormat, context, pages) {
   const e = requireWasm().exports
   const l = device.limits ?? {}
@@ -5439,50 +5562,10 @@ export class Renderer {
           host = attachGpuSubmitWorker(canvas, worker, { useSharedSync: options.useSharedSync })
         }
       }
-      const sessionId = host.allocSessionId()
-      const adapterRes = await host.rpc({
-        type: 'openAdapter',
-        sessionId,
-        preferredFormatHint: options.preferredFormat,
-      })
-      try { currentRenderer(e) } catch (error) {
-        try { host.post({ type: 'close', sessionId }) } catch {}
-        throw error
-      }
-      const adapterObj = hydrateGpuCaps(adapterRes.adapterCaps)
-      const ctxShim = adapterRes.configurable ? { configure() {} } : null
-      const preferredFormat = options.preferredFormat ?? adapterRes.preferredFormat
-      const request = gpuDevicePlan(adapterObj, options, compact, preferredFormat, ctxShim, scenery?.pages)
-      const deviceRes = await host.rpc({
-        type: 'openDevice',
-        sessionId,
-        descriptor: request.descriptor,
-      })
-      try { currentRenderer(e) } catch (error) {
-        try { host.post({ type: 'close', sessionId }) } catch {}
-        throw error
-      }
-      const deviceObj = hydrateGpuCaps(deviceRes.deviceCaps)
-      plan = gpuDevicePlan(deviceObj, options, compact, preferredFormat, ctxShim)
-      if (mode !== 'planar' && attachedGame?._handle && typeof e.pe_gpu_open_scene === 'function') {
-        ;[width, height, rw, rh] = gpuLayout(e, 'pe_display_targets',
-          [width, height, resolveWidth ?? 0, resolveHeight ?? 0, plan.maxTextureDimension2D], 4)
-      }
-      const hasTs = Boolean(deviceObj.features.has('timestamp-query'))
-      const queryLayout = gpuLayout(e, 'pe_gpu_query_layout', [hasTs], 6)
-      const cfgRes = await host.rpc({
-        type: 'configureSurface',
-        sessionId,
-        width,
-        height,
-        surfaces: plan.surfaces,
-        useAsyncPipelines: Boolean(options.useAsyncPipelines),
-        queryLayout: Array.from(queryLayout),
-      })
-      try { currentRenderer(e) } catch (error) {
-        try { host.post({ type: 'close', sessionId }) } catch {}
-        throw error
-      }
+      const ask = { options, compact, pages: scenery?.pages, scene: mode !== 'planar' && Boolean(attachedGame?._handle), width, height, resolveWidth, resolveHeight }
+      const opened = await takeGpuSession(host, ask, e)
+      const { sessionId, adapterRes, adapterObj, deviceRes, deviceObj, queryLayout, cfgRes } = opened
+      ;({ plan, width, height, rw, rh } = opened)
       adapter = adapterObj
       device = deviceObj
       surface = cfgRes.surface
@@ -5546,22 +5629,7 @@ export class Renderer {
     const { blockFormat } = plan
     const deviceReport = describeWebGpuDevice(adapter, device, hasSurface, blockFormat)
     const bindingLimit = BigInt(plan.bindingLimit)
-    const openPayload = {
-      ...options,
-      submitWorker: undefined,
-      submitWorkerUrl: undefined,
-      shaderF16: deviceReport.f16Enabled,
-      drawsOnce: plan.drawsOnce,
-      indirectFirstInstance: deviceReport.indirectFirstInstanceEnabled,
-      tier: plan.tier,
-      scale,
-      output: plan.requested,
-      displayRange: plan.displayRange,
-      extendedSurface,
-      preferredFormat: surfaceFormat,
-      maxTextureDimension2D: plan.maxTextureDimension2D,
-      maxTextureArrayLayers: plan.maxTextureArrayLayers,
-    }
+    const openPayload = sceneOptions(options, plan, surface, scale, device?.features)
     const optsJson = JSON.stringify(openPayload)
 
     let handle = 0n

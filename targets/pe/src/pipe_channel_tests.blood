@@ -241,8 +241,7 @@ test "daemon_pipe_is_claimed_once_and_answers_the_shared_protocol" {
         }
 
         // POSIX: real owner-only (0o600) Unix domain socket single-claim + shared protocol roundtrips
-        let sock = "/tmp/pe-pipe-proto-${std.sys.Process.pid()}.sock"
-        let _ = try std.sys.Fs.remove(sock)
+        let sock = "${test_folder.fresh("pipe-proto")}/s.sock"
         let door = match bind_unix_daemon_socket(sock) {
             .Ok(fd) => move fd
             .Err(_) => {
@@ -315,7 +314,7 @@ test "pipe_channel stay service address resolution, offer JSON, and single-claim
         std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live,
         pe.ffi.pipe.PipeRaw,
     } {
-        let home = "/tmp/pe-stay-test-home-${std.sys.Process.pid()}"
+        let home = test_folder.fresh("stay-home")
         // Windows address MUST be a validated `\\.\pipe\pe-res-...` name (never `/tmp/...sock`)
         let win_addr = match stay_channel_address_for_os(home, true) {
             .Ok(a) => a
@@ -354,8 +353,7 @@ test "pipe_channel stay service address resolution, offer JSON, and single-claim
 
         // Single-claim stay-alive spawning: when already bound, `ensure_stay_service_with` returns `.Ok(false)`
         if !channel_is_pipe() {
-            let sock = "/tmp/pe-stay-live-${std.sys.Process.pid()}.sock"
-            let _ = try std.sys.Fs.remove(sock)
+            let sock = "${test_folder.fresh("stay-live")}/s.sock"
             assert !stay_channel_is_alive(sock)
             let listener = match bind_unix_daemon_socket(sock) {
                 .Ok(fd) => move fd
@@ -374,8 +372,7 @@ test "pipe_channel stay service address resolution, offer JSON, and single-claim
             // and reports alive, then verify a second call returns `.Ok(false)` without re-spawning!
             let py = "/usr/bin/python3"
             if (std.sys.Fs.exists(py) catch { _ => false }) {
-                let stop_file = "/tmp/pe-stay-stop-${std.sys.Process.pid()}"
-                let _ = try std.sys.Fs.remove(stop_file)
+                let stop_file = "${test_folder.fresh("stay-stop")}/stop"
                 let py_code = "import os,socket,sys,time\np=sys.argv[1]; sf=sys.argv[2]\ns=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns.bind(p); os.chmod(p,0o600); s.listen(4); s.settimeout(0.05)\nt0=time.time()\nwhile not os.path.exists(sf) and time.time()-t0<5.0:\n  try:\n    c,_=s.accept(); c.close()\n  except socket.timeout:\n    pass\ns.close()\ntry: os.unlink(p)\nexcept OSError: pass\n"
                 let worker = JobWorker { program: py, args: ["-c", py_code, sock.clone(), stop_file.clone()] }
                 let first_spawn = match ensure_stay_service_with(sock, .Some(worker), .None, 2000u64) {
@@ -391,8 +388,6 @@ test "pipe_channel stay service address resolution, offer JSON, and single-claim
                 assert !second_spawn
                 let _ = try std.sys.Fs.write(stop_file, std.bytes.of_str("1"))
                 std.sys.Clock.sleep(std.time.millis(120i64))
-                let _ = try std.sys.Fs.remove(stop_file)
-                let _ = try std.sys.Fs.remove(sock)
             }
         }
     }

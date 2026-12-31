@@ -1,8 +1,6 @@
 /// A build as a folder: written, checked and moved to its place.
 namespace engine
 
-const BUILD_FOLDER_DIR: str = "/tmp/pe-engine-test-build-folder"
-
 priv fn packed_project(name: str) -> Option<PackedBundle> needs { pe.ffi.codecs.CodecsRaw } {
     match pack_project_bundle(Project.blank("folder", name), pe_codec.SortedMap.new<Vec<u8>>(), ExportOptions.default()) {
         .Ok(b) => .Some(move b)
@@ -11,9 +9,8 @@ priv fn packed_project(name: str) -> Option<PackedBundle> needs { pe.ffi.codecs.
 }
 
 test "every file of a build is in its folder as it was packed" {
-    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
-        let dir = "${BUILD_FOLDER_DIR}/written"
-        let _ = try std.sys.Fs.remove_tree(dir)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let dir = test_folder.fresh("build-written")
         let .Some(b) = packed_project("Written") else { assert false; return }
         let .Ok(bytes) = b.write_dir(dir) else { assert false; return }
         let total: u64 = 0u64
@@ -28,7 +25,6 @@ test "every file of a build is in its folder as it was packed" {
         // A folder that cannot be made is an error with its path and the reason.
         let blocked = "${dir}/manifest.json/below"
         assert b.write_dir(blocked) is .Err(EngineFault { code: "io_error", .. })
-        let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
 
@@ -38,9 +34,8 @@ priv fn said_of(b: PackedBundle) -> str {
 }
 
 test "a finished build moves to its place once, and a different one never replaces it" {
-    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
-        let root = "${BUILD_FOLDER_DIR}/publish"
-        let _ = try std.sys.Fs.remove_tree(root)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = test_folder.fresh("build-publish")
         let .Some(b) = packed_project("Publish") else { assert false; return }
         let job = "${root}/.engine/work/job_a"
         assert b.write_dir("${job}/out") is .Ok(_)
@@ -70,14 +65,12 @@ test "a finished build moves to its place once, and a different one never replac
         let wrong = said_of(b).replace(b.build_id, "0123456789abcdef0123")
         assert MadeBuild.read(job, "r_1", wrong) is .Err(EngineFault { code: "build_damaged", .. })
         assert MadeBuild.read("${root}/nothing", "r_1", said_of(b)) is .Err(EngineFault { code: "build_damaged", .. })
-        let _ = try std.sys.Fs.remove_tree(root)
     }
 }
 
 test "a build that a program holds open is published later" {
-    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
-        let root = "${BUILD_FOLDER_DIR}/held"
-        let _ = try std.sys.Fs.remove_tree(root)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = test_folder.fresh("build-held")
         let .Some(b) = packed_project("Held") else { assert false; return }
         let job = "${root}/.engine/work/job_a"
         assert b.write_dir("${job}/out") is .Ok(_)
@@ -89,14 +82,12 @@ test "a build that a program holds open is published later" {
         }
         let _ = try std.sys.Fs.close(move fd)
         assert made.publish(root, mut q) == .Ok(true)
-        let _ = try std.sys.Fs.remove_tree(root)
     }
 }
 
 test "a draft can start from a build that was made before a restart" {
-    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
-        let root = "${BUILD_FOLDER_DIR}/draft"
-        let _ = try std.sys.Fs.remove_tree(root)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = test_folder.fresh("build-draft")
         let svc = EngineService.local(root, Project.blank("folder", "Draft"))
         let sid = match svc.call("session.open", "{}") {
             .Ok(t) => match parse_json_obj(t) { .Ok(v) => match j_opt_str(v, "session") { .Some(s) => s, .None => "" }, .Err(_) => "" }
@@ -122,16 +113,13 @@ test "a draft can start from a build that was made before a restart" {
         }
         assert svc.call("runtime.draft", ask) is .Ok(_)
         assert svc.jobs.read_sealed_build(svc.store, root, "0123456789abcdef0123") is .Err(EngineFault { code: "unknown_build", .. })
-        let _ = try std.sys.Fs.remove_tree(root)
     }
 }
 
 test "a flipped last byte in parts.b3 produces a mismatched draft build id even with web template and warm cache" {
-    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
-        let root = "${BUILD_FOLDER_DIR}/corrupt-parts"
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = test_folder.fresh("build-corrupt-parts")
         let fake_home = "${root}/engine-home"
-        let _ = try std.sys.Fs.remove_tree(root)
-        defer { let _ = try std.sys.Fs.remove_tree(root) }
         assert (try std.sys.Fs.make_dir_all("${fake_home}/web")).is_ok()
 
         // Custom web/platform.html template distinct from `pack_default_template` (matching real builds)

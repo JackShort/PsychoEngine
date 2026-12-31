@@ -14387,6 +14387,16 @@ struct NotedOut{
 }
 "#
 
+pub const WGSL_PATCHES: str = r#"
+struct Patch{row:array<vec4u,3>,place:vec4u}
+@group(0) @binding(0) var<storage,read> patches:array<Patch>;
+@group(0) @binding(1) var<storage,read_write> patched:array<array<vec4u,3>>;
+@compute @workgroup_size(64) fn put_rows(@builtin(global_invocation_id) id:vec3u){
+    if id.x>=patches[0].place.y{return;}
+    patched[patches[id.x].place.x]=patches[id.x].row;
+}
+"#
+
 pub const WGSL_PROBE_CARRY: str = r#"
 
 struct Record{pos:vec4u,light:array<vec4u,3>}
@@ -14761,40 +14771,39 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
     let soil=ground_hit(o,d,ground);
     if soil.t<ground{far=soil.t;h.d=min(range,soil.t);h.n=soil.n;h.albedo=soil.albedo;}
     let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
-
-
     var i=0u;
-    loop{
+    for(var step=0u;step<f.counts.y;step++){
         if i>=f.counts.y{break;}
         let node=nodes[i];
-        if traced&&node.reflectance.w<0.{i=max(i+1u,u32(node.lo.w));continue;}
+        if traced&&node.reflectance.w<0.{i=u32(node.lo.w);continue;}
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
         let near=select(min(h.d,range),far,box_ground(node));
-        if entry>near||exit<max(.009,entry){i=max(i+1u,u32(node.lo.w));continue;}
+        if entry>near||exit<max(.009,entry){i=u32(node.lo.w);continue;}
+        i=oe_node_after(node);
         if node.hi.w>0.{
-           if mover_near>0.&&entry<mover_near&&box_probe_mover(node){i++;continue;}
+           if mover_near>0.&&entry<mover_near&&box_probe_mover(node){continue;}
 
 
-           if node.hi.w<1.&&hash2(d.xy*145.1+d.z*631.7+node.lo.xz*41.3+node.hi.y)>=node.hi.w{i++;continue;}
+           if node.hi.w<1.&&hash2(d.xy*145.1+d.z*631.7+node.lo.xz*41.3+node.hi.y)>=node.hi.w{continue;}
 
 
-           if node.reflectance.x<0.&&(entry<=0.||(node.reflectance.w>.02&&box_model(node)==model)){i++;continue;}
+           if node.reflectance.x<0.&&(entry<=0.||(node.reflectance.w>.02&&box_model(node)==model)){continue;}
 
 
 
 
            if node.reflectance.x<0.&&entry<footprint&&max(node.reflectance.w,-1.-node.reflectance.w)<=.02{
                let coverage=smoothstep(.6*footprint,footprint,entry);
-               if hash2(d.xy*145.1+d.z*631.7+box_model(node))>=coverage{i++;continue;}
+               if hash2(d.xy*145.1+d.z*631.7+box_model(node))>=coverage{continue;}
            }
            var axis=vec3f(0.,0.,1.);
            if c.x>=max(c.y,c.z){axis=vec3f(1.,0.,0.);}
            else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
            if node.hi.w>=2.{
                let hit=oe_rigid_clip(node,o,d);
-               if hit.near>near||hit.far<max(.009,hit.near){i++;continue;}
+               if hit.near>near||hit.far<max(.009,hit.near){continue;}
                h.n=hit.normal;
                h.d=max(.001,hit.near);
            }else{
@@ -14808,7 +14817,6 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
            h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
            far=h.d;
         }
-        i++;
     }
     if traced{
 
@@ -14864,14 +14872,15 @@ fn husk_around(p:vec3f,step_size:f32)->Husk{
         let hi=select(h.hi+vec3f(.02,0.,.02),p+.1*step_size,first);
         var grown=false;
         var i=0u;
-        loop{
+        for(var step=0u;step<f.counts.y;step++){
             if i>=f.counts.y{break;}
             let a=nodes[i];
-            if any(a.lo.xyz>hi)||any(a.hi.xyz<lo){i=max(i+1u,u32(a.lo.w));continue;}
-            i++;
+            if any(a.lo.xyz>hi)||any(a.hi.xyz<lo){i=u32(a.lo.w);continue;}
+            let own=i;
+            i=oe_node_after(a);
 
             if a.hi.w<.999||a.reflectance.x<0.||box_probe_mover(a)||box_ground(a)||husk_holds(h,a){continue;}
-            let small=all(a.hi.xz-a.lo.xz<vec2f(.5*step_size))&&!box_hollow(i-1u,a);
+            let small=all(a.hi.xz-a.lo.xz<vec2f(.5*step_size))&&!box_hollow(own,a);
             if first{
                 if !small||max(a.reflectance.w,-1.-a.reflectance.w)>.02{continue;}
             }else{
@@ -14898,15 +14907,15 @@ fn husk_exit(h:Husk,o:vec3f,d:vec3f)->f32{
     var way=min(e.x,min(e.y,e.z));
     if way<=max(0.,max(c.x,max(c.y,c.z))){return 0.;}
     var i=0u;
-    loop{
+    for(var step=0u;step<f.counts.y;step++){
         if i>=f.counts.y{break;}
         let node=nodes[i];
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));
-        if entry>way||min(e.x,min(e.y,e.z))<max(0.,entry){i=max(i+1u,u32(node.lo.w));continue;}
+        if entry>way||min(e.x,min(e.y,e.z))<max(0.,entry){i=u32(node.lo.w);continue;}
+        i=oe_node_after(node);
         if node.hi.w>=.999&&entry>0.&&!box_probe_mover(node)&&!husk_holds(h,node){way=max(0.,entry-.01);}
-        i++;
     }
     return way;
 }
@@ -14922,13 +14931,14 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
     if !floor_open(p.xz){q.y=max(p.y,floor_at(p.xz)+.191);}
     var i=0u;var valid=1.;
     let traced=mesh_enabled(MESH_PROBES);
-    loop{
+    for(var step=0u;step<f.counts.y;step++){
        if i>=f.counts.y{break;}
        let a=nodes[i];
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
        let deep=min(d0,d1);
-       if any(deep<vec3f(-gap)){i=max(i+1u,u32(a.lo.w));continue;}
-       if a.hi.w>0.&&(box_probe_mover(a)||husk_holds(husk,a)){i++;continue;}
+       if any(deep<vec3f(-gap)){i=u32(a.lo.w);continue;}
+       i=oe_node_after(a);
+       if a.hi.w>0.&&(box_probe_mover(a)||husk_holds(husk,a)){continue;}
        if any(deep<vec3f(0.)){
 
           let large=any(a.hi.xz-a.lo.xz>vec2f(.5*step_size));
@@ -14939,25 +14949,25 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
              gap=-deep[k];
              away=select(vec3f(0.),vec3f(select(-1.,1.,d0[k]>d1[k])),vec3u(0u,1u,2u)==vec3u(k));
           }
-          i++;continue;
+          continue;
        }
 
 
-       if a.hi.w>0.&&a.reflectance.x<0.{valid=1.+box_model(a);i++;continue;}
+       if a.hi.w>0.&&a.reflectance.x<0.{valid=1.+box_model(a);continue;}
 
 
        if traced&&a.reflectance.w<0.&&a.hi.w>=.999{
           let m=probe_mesh(q,vec3f(0.,1.,0.),.001,1e4,rig_footprint(step_size));
-          if m.t>=1e4||m.front{i++;continue;}
+          if m.t>=1e4||m.front{continue;}
        }
        if a.hi.w>=.999{
           var way=vec3f(0.);
           if a.hi.w>=2.{
-              let row=nodes[f.counts.y+u32(a.hi.w)-2u];
+              let row=nodes[u32(a.hi.w)-2u];
               let basis=oe_leaf_basis(row);
               let local=(q-.5*(a.lo.xyz+a.hi.xyz))*basis;
               let d=oe_leaf_extent(row)-abs(local);
-              if any(d<vec3f(0.)){i++;continue;}
+              if any(d<vec3f(0.)){continue;}
               let k=select(select(2u,1u,d.y<=d.z),0u,d.x<=min(d.y,d.z));
               way=basis[k]*(select(-1.,1.,local[k]>0.)*(d[k]+.041));
           }else{
@@ -14976,7 +14986,6 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
           let beside=abs(way.y)<.7*length(way)&&all(a.hi.xz-a.lo.xz<vec2f(.25*step_size));
           if under||beside||length(q-p)>step_size*.52{valid=0.;break;}
        }
-       i++;
     }
 
 
@@ -15885,31 +15894,31 @@ fn reference_hit(o:vec3f,d:vec3f,range:f32,skin:f32)->ReferenceHit{
     if soil.t<range{h.t=soil.t;h.n=soil.n;h.albedo=soil.albedo;}
     let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
     var i=0u;
-    loop{
+    for(var step=0u;step<f.counts.y;step++){
         if i>=f.counts.y{break;}
         let node=nodes[i];
-        if traced&&node.reflectance.w<0.{i=max(i+1u,u32(node.lo.w));continue;}
+        if traced&&node.reflectance.w<0.{i=u32(node.lo.w);continue;}
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
-        if entry>h.t||exit<max(.009,entry){i=max(i+1u,u32(node.lo.w));continue;}
+        if entry>h.t||exit<max(.009,entry){i=u32(node.lo.w);continue;}
+        i=oe_node_after(node);
         if node.hi.w>0.{
-           if node.hi.w<1.&&reference_random()>=node.hi.w{i++;continue;}
+           if node.hi.w<1.&&reference_random()>=node.hi.w{continue;}
            var axis=vec3f(0.,0.,1.);
            if c.x>=max(c.y,c.z){axis=vec3f(1.,0.,0.);}
            else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
            var near=entry;var normal=-sign(d)*axis;
            if node.hi.w>=2.{
                let hit=oe_rigid_clip(node,o,d);
-               if hit.near>h.t||hit.far<max(.009,hit.near){i++;continue;}
+               if hit.near>h.t||hit.far<max(.009,hit.near){continue;}
                near=hit.near;normal=hit.normal;
            }
-           if near<=0.{i++;continue;}
+           if near<=0.{continue;}
            h.t=max(.001,near);h.n=normal;
            h.albedo=box_albedo(node);
            h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
         }
-        i++;
     }
     if traced{
         var start=.009;
@@ -21388,11 +21397,11 @@ fn traced_proxy_visibility(a:vec3f,delta:vec3f,allow_mesh:bool)->f32{
     let trace_mesh=allow_mesh&&lamp_limit>0u&&mesh_enabled(MESH_LAMPS);
     let count=oe_occluder_count();
     var transmission=1.;
-    if count>0u&&!(trace_mesh&&nodes[0u].reflectance.w<0.&&u32(nodes[0u].lo.w)>=count){
+    if count>0u{
         let inv=oe_inverse_ray(delta);
         let neg_a_inv=-a*inv;
         var i=0u;
-        let proxy_limit=select(oe_visit_limit,f.shading.w,f.shading.w>0u);
+        let proxy_limit=min(count,select(oe_visit_limit,f.shading.w,f.shading.w>0u));
         for(var step=0u;step<proxy_limit;step++){
             if i>=count{break;}
 
@@ -21405,10 +21414,10 @@ fn traced_proxy_visibility(a:vec3f,delta:vec3f,allow_mesh:bool)->f32{
             let l=min(x,y);let u=max(x,y);
             let entry=max(l.x,max(l.y,l.z));let exit=min(u.x,min(u.y,u.z));
             if max(entry,.005)>min(exit,.997){i=u32(n_lo.w);continue;}
-            i++;
-            if n_hi.w<=0.{continue;}
+            if n_hi.w<=0.{i=u32(nodes[i].reflectance.y);continue;}
+            i=u32(n_lo.w);
             if n_hi.w>=2.{
-                let row=oe_occluder(count+u32(n_hi.w)-2u);
+                let row=oe_occluder(u32(n_hi.w)-2u);
                 let basis=mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
                 let ray=delta*basis;
                 let inverse=1./select(vec3f(1e-12),ray,abs(ray)>vec3f(1e-12));
@@ -24638,6 +24647,13 @@ fn oe_shadow_face(d:vec3f)->u32{
 
 
 
+
+
+
+fn oe_node_after(node:OESceneNode)->u32{return u32(select(node.lo.w,node.reflectance.y,node.hi.w==0.));}
+
+
+
 struct OEInterval { near:f32, far:f32, normal:vec3f }
 fn oe_leaf_basis(row:OESceneNode)->mat3x3f{
     return mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
@@ -24646,7 +24662,7 @@ fn oe_leaf_extent(row:OESceneNode)->vec3f{
     return vec3f(row.lo.w,row.hi.w,row.reflectance.w);
 }
 fn oe_rigid_clip(node:OESceneNode,o:vec3f,d:vec3f)->OEInterval{
-    let row=oe_occluder(oe_occluder_count()+u32(node.hi.w)-2u);
+    let row=oe_occluder(u32(node.hi.w)-2u);
     let basis=oe_leaf_basis(row);
     let radius=oe_leaf_extent(row);
     let origin=(o-.5*(node.lo.xyz+node.hi.xyz))*basis;
@@ -24665,7 +24681,7 @@ fn oe_proxy_visibility(a:vec3f,delta:vec3f,inv:vec3f)->OEVisibility{
     var transmission=1.;
     var i=0u;
     let count=oe_occluder_count();
-    for(var step=0u;step<oe_visit_limit;step++){
+    for(var step=0u;step<min(count,oe_visit_limit);step++){
         if i>=count{break;}
         let node=oe_occluder(i);
         let x=(node.lo.xyz-a)*inv;
@@ -24673,9 +24689,9 @@ fn oe_proxy_visibility(a:vec3f,delta:vec3f,inv:vec3f)->OEVisibility{
         let l=min(x,y);let u=max(x,y);
         let entry=max(l.x,max(l.y,l.z));let exit=min(u.x,min(u.y,u.z));
         if (entry>.997)|(exit<max(.005,entry)){i=u32(node.lo.w);continue;}
-        i++;
+        i=oe_node_after(node);
         if node.hi.w>=2.{
-            let row=oe_occluder(count+u32(node.hi.w)-2u);
+            let row=oe_occluder(u32(node.hi.w)-2u);
             let basis=mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
             let ray=delta*basis;
             let inverse=1./select(vec3f(1e-12),ray,abs(ray)>vec3f(1e-12));
@@ -24768,7 +24784,7 @@ fn oe_cascade_visibility(p:vec3f,n:vec3f,sun:vec3f,wide:bool,
 "#
 
 /// Every shader above with its file.
-pub const WGSL_FILES: [(str, str); 56] = [
+pub const WGSL_FILES: [(str, str); 57] = [
     ("packages/render/shaders/air.wgsl", WGSL_AIR),
     ("packages/render/shaders/area.wgsl", WGSL_AREA),
     ("packages/render/shaders/baked.wgsl", WGSL_BAKED),
@@ -24804,6 +24820,7 @@ pub const WGSL_FILES: [(str, str); 56] = [
     ("packages/render/shaders/material_detail.wgsl", WGSL_MATERIAL_DETAIL),
     ("packages/render/shaders/material_virtual.wgsl", WGSL_MATERIAL_VIRTUAL),
     ("packages/render/shaders/notes.wgsl", WGSL_NOTES),
+    ("packages/render/shaders/patches.wgsl", WGSL_PATCHES),
     ("packages/render/shaders/probe_carry.wgsl", WGSL_PROBE_CARRY),
     ("packages/render/shaders/probes.wgsl", WGSL_PROBES),
     ("packages/render/shaders/radiance_cache.wgsl", WGSL_RADIANCE_CACHE),

@@ -934,6 +934,15 @@ async function bodyBytes(name, response, size, nearingEnd, into) {
   if (written !== size) throw Error('Incomplete file • '+name)
   return bytes
 }
+// What the browser has stored is taken in one go. Read in steps, such an answer
+// can give all its bytes and then never say that it has ended.
+async function wholeBytes(name,response,size,into) {
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  if (bytes.byteLength !== size) throw Error('Incomplete file • '+name)
+  if (!into) return bytes
+  into.set(bytes)
+  return into
+}
 // The bytes are in `into`, if it is given and they came unpacked.
 async function asset(name, module = false, signal, pending, nearingEnd, into) {
   const file = manifest.files[name]
@@ -965,7 +974,9 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
       const packed=suffix && res.headers.get('Content-Encoding')!=='br'
       if (!packed) nearingEnd?.()
       const compiled = module && !packed && WebAssembly.compileStreaming ? WebAssembly.compileStreaming(res.clone()).catch(()=>null) : null
-      let bytes = packed ? await bodyBytes(name,res,file.brotli.bytes,nearingEnd) :
+      if (stored) nearingEnd?.()
+      let bytes = packed ? await (stored ? wholeBytes(name,res,file.brotli.bytes) : bodyBytes(name,res,file.brotli.bytes,nearingEnd)) :
+        stored && into ? await wholeBytes(name,res,file.bytes,into) :
         into && res.body ? await bodyBytes(name,res,file.bytes,undefined,into) : await res.arrayBuffer()
       if (packed) {
         await checked(name+'.br',bytes,file.brotli)
@@ -1108,11 +1119,22 @@ function watchDevices(adapter=self.GPUAdapter?.prototype,device=self.GPUDevice?.
     }
   }
 }
+// The card opens and starts on the programs of this scene before the game takes
+// this thread for a second or two. If that fails, the renderer does it all.
+let cardOpen=false
+async function openCard(bindings,programs){
+  try{
+    const options=connectOptions()
+    cardOpen=!!await bindings.openGpuEarly?.(output,{options:options?JSON.parse(options):{},compact:reduced(),pages:scenery.pages,
+      width,height,resolveWidth,resolveHeight,scale,programs})
+  }catch(e){console.warn('The graphics could not be opened early: '+message(e))}
+}
 // Create a renderer. A device that is lost meanwhile rejects as `device_lost`,
 // whatever the first call to fail said. Only a connection that has ended may
 // be followed by another, so one that goes on without its device is `final`.
 async function createRenderer(){
-  graphics=null
+  if(!cardOpen||graphics?.lost)graphics=null
+  cardOpen=false
   const batch=pipelineBatch(),begin=now()
   let watch,report=0,said
   const stuck=new Promise((_,reject)=>{
@@ -1292,7 +1314,8 @@ async function start(data) {
   const gameWasmKey = (typeof manifest.gameWasm === 'string' && manifest.files[manifest.gameWasm])
     ? manifest.gameWasm
     : (manifest.files['scripts/game.wasm'] ? 'scripts/game.wasm' : null)
-  const [module, world, code, meta, foundation, materials, skyData, uiData, levelIndex, walkTiles, gameWasmModule] = await Promise.all([
+  const programs = planar ? [] : Object.keys(manifest.files).filter(name=>/^programs\/[\w-]+\.list$/.test(name))
+  const [module, world, code, meta, foundation, materials, skyData, uiData, levelIndex, walkTiles, gameWasmModule, ...lists] = await Promise.all([
     asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset('orders.venom'),
     planar?null:asset('scenery.json'),planar?null:readFoundation(manifest.files,'',(key,into)=>asset(key,false,undefined,null,undefined,into)),
     !coarse ? null : tail ? tail.then(()=>asset('materials/coarse.mat')) : asset('materials/coarse.mat'),
@@ -1300,7 +1323,8 @@ async function start(data) {
     manifest.files['interface.pui']?asset('interface.pui'):null,
     manifest.files['levels.json']?asset('levels.json'):null,
     manifest.files['navigation.tiles']?asset('navigation.tiles'):null,
-    gameWasmKey?asset(gameWasmKey,true):null
+    gameWasmKey?asset(gameWasmKey,true):null,
+    ...programs.map(name=>asset(name).catch(()=>null))
   ])
   const loaded = now()
   source = JSON.parse(text(world))
@@ -1324,6 +1348,7 @@ async function start(data) {
     const grid=bootDisplay(bindings,data.displayInputs,streamPolicy.display,manifest.presentation?.startup)
     ;({width,height,resolveWidth,resolveHeight,profile:quality,scale}=grid)
     antiAliasing=grid.antiAliasing??antiAliasing
+    if(grid.traces!==undefined)rendererOptions={...rendererOptions,traces:grid.traces}
   }
   startTicks(bindings,module,wasm.memory)
   startGpuWorker(bindings)
@@ -1337,6 +1362,7 @@ async function start(data) {
       ;({quality,width,height,scale}=boot.display)
     }finally{rules.free()}
   }
+  if(gpuWorker&&!planar)await openCard(bindings,Object.fromEntries(programs.map((name,i)=>[name.slice(9,-5),lists[i]])))
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
   if(data.speakerHandle)speakerHandle=BigInt(data.speakerHandle)
   lastAcousticsJson=''
@@ -2093,6 +2119,7 @@ async function handle(data) {
     case 'quality':
       if (quality===data.quality) return send('recovered',{id,quality,tick:g.tick()})
       quality=data.quality
+      if(data.traces!==undefined)rendererOptions={...rendererOptions,traces:data.traces}
       suspended=true
       await connect()
       suspended=false

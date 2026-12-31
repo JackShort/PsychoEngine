@@ -87,7 +87,7 @@ pub struct Picture {
 /// tier, anti-aliasing mode, and internal render height.
 pub fn Picture.resolved_shading(p: Picture, smooth: AntiAliasing, height: f32) -> ShadingQuality {
     let req = p.shading
-    if req.mesh_tracing is .None && !p.traces { req.mesh_tracing = .Some(false) }
+    if !p.traces { req.mesh_tracing = .Some(false) }
     if req.outer_sun_cascade is .None { req.outer_sun_cascade = p.outer_sun_cascade }
     if req.distant_caster_lod is .None { req.distant_caster_lod = p.distant_caster_lod }
     if req.extended_light_grid is .None { req.extended_light_grid = p.extended_light_grid }
@@ -331,7 +331,7 @@ fn Light.new(mut k: Keeper, p: Picture, move traced: TracedScene, still: bool, o
     let (image, sky) = k.seen(.Textures, "environment radiance", pe_gpu_abi.ImageDesc { width, height, format: HDR, usage: SEEN | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
     k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [width, height, 1u32], width * 8u32, height, p.sky.table.view_of())?
     let lamps = LampLight.new(mut k, p.lamps.view_of(), p.profiles.view_of(), p.tier, still, opening_lamp_faces)?
-    let sun = SunShadows.new(mut k, p.tier.sun_shadow())?
+    let sun = SunShadows.new(mut k, k.limits.sun_side(p.tier))?
     // A mesh of which only pieces are shown needs no boxes.
     let shapes = [LightShape { rest: BoxSpan.nothing(), solids: [], paint: pe_math.Vec3.one() } for _ in 0u64..p.models.meshes.len()]
     let known = Vec.filled<bool>(shapes.len(), false)
@@ -609,7 +609,7 @@ fn sun_ask(p: Picture, q: ShadingQuality, count: u32, fresh: bool) -> SunAsk {
 /// Finds the boxes of the models, wakes the probes that see something else than before, and enters
 /// both into the frame of a picture. It comes after the lamps.
 fn look_around(mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, fresh: bool, traces: bool) fails { pe_gpu_abi.AbiError } {
-    light.traced.follow(mut k.dev, light.bounced.card.rows, p.models.placed.view_of())?
+    if traces { light.traced.follow(mut k.dev, light.bounced.card.rows, p.models.placed.view_of())? }
     let others = light.traced.enter(mut f, traces)
     light.boxes.begin()
     for i in 0u64..p.models.placed.len() {
@@ -621,8 +621,10 @@ fn look_around(mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, f
         }
     }
     light.boxes.settle()
+    light.boxes.put_others(p.extra_boxes.view_of())
     let rows = [p.lamps[i].light for i in 0u64..p.lamps.len()]
-    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.light_focus(), receiver: p.lens.probe_target, fresh, others, film: p.lens.rays }, p.terrain, p.ground(), light.boxes, p.extra_boxes.view_of(), rows.view_of())?
+    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.light_focus(), receiver: p.lens.probe_target, fresh, others, film: p.lens.rays }, p.terrain, p.ground(), light.boxes, rows.view_of())?
+    light.boxes.heard()
 }
 
 /// Sorts the lamps of a picture into cells, decides their shadow maps, and enters

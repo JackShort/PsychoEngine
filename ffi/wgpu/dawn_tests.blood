@@ -2,7 +2,7 @@
 namespace pe.ffi.wgpu
 
 test "invalid streams release the current encoder without submitting" {
-    provide { WgpuRaw } {
+    provide { WgpuRaw, card_turn.Shared } {
         let .Some(c) = Card.open(0u32) else { assert false; return }
         defer { WgpuRaw.context_destroy(c.ctx) }
         let report = PeWgpuExecReport.zero()
@@ -21,7 +21,7 @@ test "invalid streams release the current encoder without submitting" {
 }
 
 test "Metal timestamps sample the core and tagged screen passes without a CPU timer" {
-    provide { WgpuRaw } {
+    provide { WgpuRaw, card_turn.Shared } {
         let .Some(c) = Card.open(FEAT_TIMESTAMP_QUERY) else { assert false; return }
         defer { WgpuRaw.context_destroy(c.ctx) }
         if WgpuRaw.context_measure_gpu(c.ctx, 1u32) == 0u32 { return }
@@ -74,7 +74,7 @@ test "Metal timestamps sample the core and tagged screen passes without a CPU ti
 /// Completion can arrive after a pipeline has been retired and its numeric
 /// slot reused. A failed request must never erase the later successful one.
 test "Metal pipeline requests report failures without overwriting a reused slot" {
-    provide { WgpuRaw } {
+    provide { WgpuRaw, card_turn.Shared } {
         let .Some(c) = Card.open(0u32) else { assert false; return }
         defer { WgpuRaw.context_destroy(c.ctx) }
         let report = PeWgpuExecReport.zero()
@@ -98,7 +98,7 @@ test "Metal pipeline requests report failures without overwriting a reused slot"
 }
 
 test "Metal pipeline requests are drained after a truncated command" {
-    provide { WgpuRaw } {
+    provide { WgpuRaw, card_turn.Shared } {
         let .Some(c) = Card.open(0u32) else { assert false; return }
         defer { WgpuRaw.context_destroy(c.ctx) }
         let report = PeWgpuExecReport.zero()
@@ -112,8 +112,88 @@ test "Metal pipeline requests are drained after a truncated command" {
     }
 }
 
+/// Work that takes the compiler of the card a while.
+priv fn slow_shader(rounds: u32) -> str {
+    let body = std.text.Builder.new()
+    body.push_str("@group(0) @binding(0) var<storage, read_write> out: array<f32>;\n")
+    for i in 0u32..rounds {
+        body.push_str("fn work${i}(x: f32) -> f32 { var a = x; for (var i = 0; i < ${(i + 3u32)}; i++) { a = sin(a * ${(i + 1u32)}.5) + sqrt(abs(a)) * cos(a + f32(i)); } return a; }\n")
+    }
+    body.push_str("@compute @workgroup_size(1) fn main() { var v = out[0];\n")
+    for i in 0u32..rounds { body.push_str("v += work${i}(v);\n") }
+    body.push_str("out[0] = 7.0 + v * 0.0; }\n")
+    body.finish()
+}
+
+test "a stream does not wait for a pipeline for later, and the first command that needs it does" {
+    provide { WgpuRaw, card_turn.Shared } {
+        let .Some(c) = Card.open(0u32) else { assert false; return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        let report = PeWgpuExecReport.zero()
+        let out = c.d.create_buffer("out", gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC) })?
+        // Another text each time, or the machine remembers the program from the last run.
+        let salt = (std.perf.now_ns() % 50u64).to_u32()
+        let module = c.d.create_shader_module("slow", slow_shader(150u32 + salt))?
+        c.d.compiles_later = true
+        let slow = c.d.create_compute_pipeline(0u32, module, "main", false)?
+        c.d.compiles_later = false
+        assert execute_stream(c.ctx, c.d.stream.cmds.view_of(), c.d.stream.payload.view_of(), mut report) == 0i32
+        assert report.validation_errors == 0u32 && report.pipelines_open == 1u32
+        assert report.pipelines_awaited == 0u32 && report.compute_pipelines_ok == 0u32
+        // Its inferred layout is needed here, so this stream waits, and the program works.
+        c.d.begin_frame()
+        let group = c.d.create_bind_group(slow.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: out.id, offset: 0u32, size: 16u32 }
+        ])?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_compute_pass("slow")
+        e.set_compute_pipeline(slow)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+        e.dispatch_workgroups(1u32, 1u32, 1u32)
+        e.end_compute_pass()
+        let _ = c.d.submit_hidden(e)?
+        assert execute_stream(c.ctx, c.d.stream.cmds.view_of(), c.d.stream.payload.view_of(), mut report) == 0i32
+        assert report.validation_errors == 0u32 && report.compute_pipelines_ok == 1u32
+        assert report.pipelines_awaited <= 1u32
+        // From then on nothing is open and nobody waits.
+        c.d.begin_frame()
+        assert execute_stream(c.ctx, c.d.stream.cmds.view_of(), c.d.stream.payload.view_of(), mut report) == 0i32
+        assert report.pipelines_open == 0u32 && report.pipelines_awaited == 0u32
+    }
+}
+
+test "a pipeline for later may be given back or refused before it is ready" {
+    provide { WgpuRaw, card_turn.Shared } {
+        let .Some(c) = Card.open(0u32) else { assert false; return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        let report = PeWgpuExecReport.zero()
+        let module = c.d.create_shader_module("batch", "@compute @workgroup_size(1) fn ready() {}")?
+        c.d.compiles_later = true
+        let old = c.d.create_compute_pipeline(0u32, module, "ready", false)?
+        assert c.d.retire_resource(old.lease)
+        // The same number again, for a program that does not exist.
+        let bad = c.d.create_compute_pipeline(0u32, module, "missing", false)?
+        assert bad.id == old.id
+        assert execute_stream(c.ctx, c.d.stream.cmds.view_of(), c.d.stream.payload.view_of(), mut report) == 0i32
+        // The error comes with the stream that finds it, never silently.
+        let errors = report.validation_errors
+        let began = std.perf.now_ns()
+        while std.perf.now_ns() - began < 20_000_000_000u64 {
+            c.d.begin_frame()
+            assert execute_stream(c.ctx, c.d.stream.cmds.view_of(), c.d.stream.payload.view_of(), mut report) == 0i32
+            errors += report.validation_errors
+            if report.pipelines_open == 0u32 { break }
+            let _ = WgpuRaw.context_poll_timeout(c.ctx, 0u64, 5u32)
+        }
+        assert errors > 0u32 && report.pipelines_open == 0u32
+        // Lists of other threads cannot ask for one.
+        let hint: [u32; 2] = [(2u32 << 16u32) | pe_gpu_abi.OP_PIPELINE_LATER, 1u32]
+        assert record_stream(c.ctx, hint, b"", mut report) == 0u64
+    }
+}
+
 test "Metal scene hints require a pass boundary and leave eager submissions intact" {
-    provide { WgpuRaw } {
+    provide { WgpuRaw, card_turn.Shared } {
         let .Some(c) = Card.open(0u32) else { assert false; return }
         defer { WgpuRaw.context_destroy(c.ctx) }
         let report = PeWgpuExecReport.zero()
@@ -155,7 +235,7 @@ priv fn measured_tick(data: [u8], at: u64) -> u64 {
 }
 
 test "Metal timestamps span both submissions when the scene precedes window acquisition" {
-    provide { WgpuRaw } {
+    provide { WgpuRaw, card_turn.Shared } {
         let .Some(c) = Card.open(FEAT_TIMESTAMP_QUERY) else { assert false; return }
         defer { WgpuRaw.context_destroy(c.ctx) }
         if WgpuRaw.context_measure_gpu(c.ctx, 1u32) == 0u32 { return }
@@ -210,7 +290,7 @@ test "Metal timestamps span both submissions when the scene precedes window acqu
 /// Asleep for a fixed time, a thread on Windows wakes only with the clock tick, up to 15.6 ms later.
 /// The card needs far less for one of these frames, so half of them have to be heard within 4 ms.
 test "a finished frame is heard when the card reports it, not at the next clock tick" {
-    provide { WgpuRaw } {
+    provide { WgpuRaw, card_turn.Alone } {
         let .Some(c) = Card.open(0u32) else { return }
         defer { WgpuRaw.context_destroy(c.ctx) }
         let pipe = c.compute("@group(0) @binding(0) var<storage, read_write> x: array<u32>;\n@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) at: vec3<u32>) { for (var i = 0u; i < 256u; i++) { x[at.x % 4u] += i; } }", "main")?
@@ -265,7 +345,7 @@ priv fn er188_run_cache_probe(code: str) -> (bool, u32) needs { WgpuRaw, std.tes
 /// ER-188: Verify Dawn's persistent disk `BlobCache` survives full device/instance teardown
 /// and warms a fresh context compiling the same non-trivial linked WGSL compute pipeline.
 test "ER-188: Dawn BlobCache persists compiled pipeline blobs across fresh contexts" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+    provide { WgpuRaw, card_turn.Shared, std.sys.Env.Snapshot } {
         let code = pe_render.linked_text(
             "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n@compute @workgroup_size(64) fn er188_cache_probe(@builtin(global_invocation_id) id: vec3u) { if id.x < 4u { out[id.x] = model_vertex_number(0u) + id.x * 7u + 3u; } }",
             pe_render.TextOptions {},

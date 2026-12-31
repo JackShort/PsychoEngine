@@ -1114,8 +1114,8 @@ priv struct AtmosphereGpuLive {
     scene_extent: [u32; 2]
 }
 
-priv fn AtmosphereGpuLive.create(mut d: pe_gpu_abi.GpuDevice) -> AtmosphereGpuLive fails { pe_plugin.PluginError } {
-    let hillaire = HillaireSkyGpu.create(mut d)?
+priv fn AtmosphereGpuLive.create(mut d: pe_gpu_abi.GpuDevice, programs: HillairePrograms) -> AtmosphereGpuLive fails { pe_plugin.PluginError } {
+    let hillaire = HillaireSkyGpu.create_with(mut d, programs)?
     let (dome_tex, dome_view) = mk_storage_tex(mut d, DOME_EXTENT[0u64], DOME_EXTENT[1u64], .Rgba16Float)?
     hillaire.bind_output_ids(mut d, dome_view.id, 0u32, 0u32, .None)?
     AtmosphereGpuLive {
@@ -1163,9 +1163,12 @@ priv fn AtmosphereGpuLive.retire_all(mut g: AtmosphereGpuLive, mut d: pe_gpu_abi
 /// Live Hillaire 2020 4-LUT + 32^3 Aerial Perspective, Storm (`storm_passes.blood`), and
 /// Interactive Weather Surface (`weather_surface.blood`) GPU presentation mounted in
 /// `DesktopEffects` and `WebEffects` across `.PreCompute`, `.SkyAndAtmosphere`, and `.Translucent`.
-/// Strictly O(1) dormant: allocates 0 GPU resources and compiles 0 shaders until each subsystem is enabled.
+/// Strictly O(1) dormant: allocates 0 GPU resources and compiles 0 shaders until each subsystem is enabled;
+/// only the programs of a sky can come before (`prepare_next_program`).
 pub struct AtmospherePresentation {
     live: Vec<AtmosphereGpuLive> = []
+    /// The programs for a sky that has not shown yet. The live one takes them over.
+    programs: Option<HillairePrograms> = .None
     pub active: bool = false
     pub apply_sky: bool = true
     pub apply_aerial: bool = true
@@ -1227,9 +1230,22 @@ priv fn AtmospherePresentation.ensure_live(
             old_g.retire_all(mut d)
         }
     }
-    let created = AtmosphereGpuLive.create(mut d)?
+    let programs = match p.programs.take() {
+        .Some(held) if held.device_gen == d.device_gen && d.leases.is_live(held.aerial_resolve_pipe.lease) => held
+        _ => HillairePrograms.new(mut d)?
+    }
+    let created = AtmosphereGpuLive.create(mut d, programs)?
     p.live.push(move created)
     true
+}
+
+/// Has the programs made for a sky that may come later. Whether they were missing.
+pub fn AtmospherePresentation.prepare_next_program(mut p: AtmospherePresentation, mut k: pe_render.Keeper) -> Result<bool, str> {
+    if !p.live.is_empty() || p.programs is .Some(_) { return .Ok(false) }
+    p.programs = .Some(HillairePrograms.new(mut k.dev) catch {
+        why => return .Err("prepare the programs of the atmosphere: ${why}")
+    })
+    .Ok(true)
 }
 
 /// Precompiles the 10 `StormPrograms` shaders & pipelines during scene open without
@@ -1723,6 +1739,7 @@ pub fn AtmospherePresentation.retire_all(mut p: AtmospherePresentation, mut d: p
         let g = move item
         g.retire_all(mut d)
     }
+    if p.programs.take() is .Some(held) { held.retire(mut d) }
     if std.mem.replace(mut p.storm, Option<Storm>.None) is .Some(st_in) {
         let st = move st_in
         st.retire_all(mut d)

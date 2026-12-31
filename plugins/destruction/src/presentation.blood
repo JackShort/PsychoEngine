@@ -302,6 +302,7 @@ pub fn DestructionPresentation.retire_all(mut p: DestructionPresentation, mut d:
     if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
         let sim = move taken
         sim.retire_all(mut d)
+        sim.retire_programs(mut d)
         p.sim32k = .Some(move sim)
     }
     let old_insts = std.mem.replace(mut p.instances, Vec.new<DestructionRenderInst>())
@@ -360,7 +361,13 @@ pub fn DestructionPresentation.configure_gpu_debris_32k(
         .None => true
     }
     if need_new {
-        p.sim32k = .Some(GpuDebrisSim32k.new(clamped))
+        let next = GpuDebrisSim32k.new(clamped)
+        // Programs do not depend on the number of pieces.
+        if p.sim32k is .Some(old) {
+            next.field.programs = old.field.programs
+            next.draw_program = old.draw_program
+        }
+        p.sim32k = .Some(move next)
         p.last_hf_sig = 0u64
         p.last_collider_sig = 0u64
         p.synced_heightfield_samples = 0u32
@@ -407,6 +414,22 @@ pub fn DestructionPresentation.precompile(
     p.compile_count += 1u64
     p.cached.push(CachedDebrisPrograms { key, programs: move programs })
     .Ok(())
+}
+
+/// Has one more group of programs made that the first breaking thing would need, in a game that simulates
+/// up to `pieces` of them on the card. Whether one was missing. `precompile` has made those of the other games.
+pub fn DestructionPresentation.prepare_next_program(
+    mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout, pieces: u32,
+) -> Result<bool, str> {
+    if pieces == 0u32 { return .Ok(false) }
+    p.configure_gpu_debris_32k(true, pieces)
+    let .Some(sim) = std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) else { return .Ok(false) }
+    let made = try sim.prepare_next_program(mut d, frame)
+    p.sim32k = .Some(move sim)
+    match made {
+        .Ok(more) => .Ok(more)
+        .Err(why) => .Err("prepare the programs of debris: ${why}")
+    }
 }
 
 fn DestructionPresentation.start(

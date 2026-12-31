@@ -43,6 +43,18 @@ fn LitSum.row(mut d: LitSum, b: art.BoxProxy) {
     if b.albedo[3u64] < 0.0f32 && b.albedo[3u64] > -1.0f32 { d.near(b.albedo[3u64]) } else { d.word(std.f32.to_bits(b.albedo[3u64])) }
 }
 
+/// The boxes and planes of actors, piece by piece.
+fn LitSum.boxes(mut d: LitSum, l: ActorLight) {
+    let (boxes, planes) = l.in_order()
+    for b in boxes { d.row(b) }
+    for p in planes {
+        d.word(p.index.to_u32())
+        d.reals(p.row.min)
+        d.reals(p.row.max)
+        d.reals(p.row.albedo)
+    }
+}
+
 /// Triangles around `middle`, in `groups` boxes.
 fn lit_soup(mut g: art.VisualStream, mut r: LitDice, n: u32, middle: pe_math.Vec3, size: f32, groups: u32) -> art.Piece {
     let first = g.indices.len()
@@ -396,31 +408,25 @@ priv fn LitScene.go(mut s: LitScene, before: [LitPose], now: [LitPose], f: u32) 
 }
 
 @derive(Copy)
-priv struct LitDigest { rows: LitSum, news: LitSum, rays: LitSum, seen: u64 }
+priv struct LitDigest { rows: LitSum, rays: LitSum, seen: u64 }
 
-/// Digests of the boxes with their planes, of the places that differ and of what rays meet, and how many
-/// actors were looked at.
-priv fn lit_run(seed: u32, limit: u64) -> ([u64; 3], u64) {
+/// Digests of the boxes with their planes and of what rays meet, and how many actors were looked at.
+priv fn lit_run(seed: u32, limit: u64) -> ([u64; 2], u64) needs { std.test.Asserts } {
     let s = lit_scene(120u32, seed)
     s.light.limit = limit
     let mesh = assemble_trace([s.library], 0u32)
     let r = LitDice { state: seed + 100u32 }
     let now: Vec<LitPose> = []
-    let d = LitDigest { rows: LitSum {}, news: LitSum {}, rays: LitSum {}, seen: 0u64 }
+    let d = LitDigest { rows: LitSum {}, rays: LitSum {}, seen: 0u64 }
+    let watch = BoxWatch.new()
     for f in 0u32..40u32 {
         let before = now.clone()
         lit_poses(mut r, f, s.p, mut now)
         if f == 0u32 { before = now.clone() }
         s.go(before, now, f)
-        for b in s.light.boxes.boxes { d.rows.row(b) }
-        for p in s.light.boxes.planes {
-            d.rows.word(p.index.to_u32())
-            d.rows.reals(p.row.min)
-            d.rows.reals(p.row.max)
-            d.rows.reals(p.row.albedo)
-        }
-        d.news.word(s.light.boxes.turn)
-        if s.light.boxes.news is .Some(all) { for a in all { d.news.word(a.from.to_u32()); d.news.word(a.to.to_u32()) } }
+        d.rows.boxes(s.light)
+        s.light.check_room()
+        watch.look(mut s.light.boxes)
         let _ = mesh.refit_instances(0u32, s.light.updates)
         s.light.updates.clear()
         for i in mesh.placed {
@@ -432,14 +438,53 @@ priv fn lit_run(seed: u32, limit: u64) -> ([u64; 3], u64) {
         }
         d.seen += s.light.seen
     }
-    ([d.rows.sum, d.news.sum, d.rays.sum], d.seen)
+    ([d.rows.sum, d.rays.sum], d.seen)
 }
 
 test "boxes, planes and traced places of moving actors are what they were" {
-    // With room for all to stand as several boxes, and with less.
-    assert lit_run(31u32, 4000u64) == ([9694180966371574747u64, 13684388538496418453u64, 10985306589252692557u64], 983u64)
-    assert lit_run(32u32, 200u64) == ([9703855307419267095u64, 616690898204396451u64, 7848319163227672185u64], 1067u64)
-    assert lit_run(33u32, 330u64) == ([17572048814810246758u64, 1979727412832147030u64, 6005613596793833815u64], 1065u64)
+    assert lit_run(31u32, 4000u64) == ([9694180966371574747u64, 10985306589252692557u64], 983u64)
+    // With less room than all ask for, whoever stands as several boxes goes on to do so. The commit gave the room
+    // to the first in every picture.
+    let (some, seen) = lit_run(32u32, 200u64)
+    assert some[1u64] == 7848319163227672185u64 && seen == 1067u64
+    let (more, looked) = lit_run(33u32, 330u64)
+    assert more[1u64] == 6005613596793833815u64 && looked == 1065u64
+}
+
+test "pictures without rays tell nobody, and the first with them finds everyone" {
+    let (always, paused) = (lit_scene(120u32, 31u32), lit_scene(120u32, 31u32))
+    let (whole, late) = (assemble_trace([always.library], 0u32), assemble_trace([paused.library], 0u32))
+    let r = LitDice { state: 131u32 }
+    let now: Vec<LitPose> = []
+    let watch = BoxWatch.new()
+    let covered = |l: ActorLight| -> u64 { [b for b in standing_boxes(l.boxes) if b.max[3u64] < 0.0f32].len() }
+    for f in 0u32..40u32 {
+        let before = now.clone()
+        lit_poses(mut r, f, always.p, mut now)
+        if f == 0u32 { before = now.clone() }
+        let on = f < 9u32 || f >= 24u32
+        paused.light.use_rays(on)
+        always.go(before, now, f)
+        paused.go(before, now, f)
+        always.light.boxes.heard()
+        watch.look(mut paused.light.boxes)
+        assert covered(always.light) > 0u64
+        if !on { assert paused.light.updates.is_empty() && covered(paused.light) == 0u64 }
+        let _ = whole.refit_instances(0u32, always.light.updates)
+        let _ = late.refit_instances(0u32, paused.light.updates)
+        always.light.updates.clear()
+        paused.light.updates.clear()
+        // Nodes far away are told in every fourth picture.
+        if on && (f < 9u32 || f >= 28u32) {
+            assert covered(paused.light) == covered(always.light)
+            for i in 0u64..whole.placed.len() {
+                let (w, v) = (whole.placed[i], late.placed[i])
+                assert v.active == w.active
+                // Told in another picture, a node at rest may differ in its last digit.
+                if w.active { assert near_place(v.world, w.world) && v.tint == w.tint }
+            }
+        }
+    }
 }
 
 /// People, houses and crates in rows, most of which play a clip.
@@ -537,7 +582,8 @@ priv fn LitScene.crowd_picture(mut s: LitScene, before: pe_codec.SortedMap<TestP
 
 /// How often somebody kept a pose in sixty pictures and how many joints were sent, and digests of the
 /// tables, of the rows that name them, of the boxes, of what rays meet, and of who is posed how often.
-priv fn lit_walk(budget: u32, far: f32, film: bool) -> (u32, u64, [u64; 5]) {
+priv fn lit_walk(budget: u32, far: f32, film: bool) -> (u32, u64, [u64; 5]) needs { std.test.Asserts } {
+    let watch = BoxWatch.new()
     let s = lit_crowd(90u32, true)
     let mesh = assemble_trace([s.library], 0u32)
     s.lists.frame.sight = ListSight.of(crowd_view())
@@ -572,15 +618,8 @@ priv fn lit_walk(budget: u32, far: f32, film: bool) -> (u32, u64, [u64; 5]) {
             for w in [b.load, std.f32.to_bits(b.px), b.every, if b.holds { 1u32 } else { 0u32 }] { sums[4u64].word(w) }
             if b.holds { kept += 1u32 }
         }
-        for b in s.light.boxes.boxes { sums[2u64].row(b) }
-        for p in s.light.boxes.planes {
-            sums[2u64].word(p.index.to_u32())
-            sums[2u64].reals(p.row.min)
-            sums[2u64].reals(p.row.max)
-            sums[2u64].reals(p.row.albedo)
-        }
-        sums[2u64].word(s.light.boxes.turn)
-        if s.light.boxes.news is .Some(all) { for a in all { sums[2u64].word(a.from.to_u32()); sums[2u64].word(a.to.to_u32()) } }
+        sums[2u64].boxes(s.light)
+        watch.look(mut s.light.boxes)
         let _ = mesh.refit_instances(0u32, s.light.updates)
         s.light.updates.clear()
         for i in mesh.placed {
@@ -596,9 +635,9 @@ priv fn lit_walk(budget: u32, far: f32, film: bool) -> (u32, u64, [u64; 5]) {
 
 test "a crowd posed in turns is what it was" {
     // In the distance with no room for anybody, nearer with little room, with enough of it, and in a film.
-    assert lit_walk(0u32, -400.0f32, false) == (2783u32, 11766u64, [5162578644986130736u64, 16432390772908166661u64, 17881332920162257896u64, 10466954806228378287u64, 17221219814661692653u64])
-    assert lit_walk(100u32, -100.0f32, false) == (2489u32, 10206u64, [16511141839287330645u64, 4110959339188988996u64, 7021485421403663262u64, 13524629081400558718u64, 6682118169110914338u64])
-    let all = (0u32, 11526u64, [15441458702662186833u64, 10259695160957367470u64, 11233637530428726245u64, 18443951424237658172u64, 8669996374578980016u64])
+    assert lit_walk(0u32, -400.0f32, false) == (2783u32, 11766u64, [5162578644986130736u64, 16432390772908166661u64, 15273376259176410383u64, 10466954806228378287u64, 17221219814661692653u64])
+    assert lit_walk(100u32, -100.0f32, false) == (2489u32, 10206u64, [16511141839287330645u64, 4110959339188988996u64, 8530117192694126873u64, 13524629081400558718u64, 6682118169110914338u64])
+    let all = (0u32, 11526u64, [15441458702662186833u64, 10259695160957367470u64, 12981874855929851052u64, 18443951424237658172u64, 8669996374578980016u64])
     assert lit_walk(8000u32, -400.0f32, false) == all
     assert lit_walk(0u32, -400.0f32, true) == all
 }
@@ -649,7 +688,7 @@ test "an actor that rests is left alone and stands as if it were not" {
                 sum.reals(row.bounds.hi.to_array())
                 for w in [row.morph, row.joints, if row.drift is .None { 0u32 } else { 1u32 }] { sum.word(w) }
             }
-            for b in s.light.boxes.boxes { sum.row(b) }
+            sum.boxes(s.light)
         }
         (sum.sum, kept)
     }
@@ -748,7 +787,8 @@ test "rays meet a house until it breaks, and then the pieces that are still ther
     s.states.scatter(0u64, pieces)
     s.look()
     assert mesh.refit_instances(0u32, s.light.updates) && shown(mesh) == [-1.0f32]
-    for b in s.light.boxes.boxes { assert b.max[3u64] < 0.0f32 }
+    for b in standing_boxes(s.light.boxes) { assert b.max[3u64] < 0.0f32 }
+    s.light.check_room()
     // Nobody has emptied the list, so what comes later goes behind it.
     let count = s.light.updates.len()
     s.look()
@@ -771,20 +811,21 @@ test "boxes take the colour of the level that shows and go with the mesh of thei
     let s = lit_stage(lit_alone("tree", .None), [m], move g)
     s.go([LIT_HOME], [LIT_HOME], 0u32)
     let colour = |l: ActorLight| -> [bool; 2] { [l.boxes.boxes[0u64].albedo[0u64] > 0.5f32, l.boxes.boxes[0u64].albedo[1u64] > 0.5f32] }
-    assert s.light.boxes.boxes.len() == 1u64 && colour(s.light) == [false, true]
+    assert s.light.boxes.standing == 1u64 && colour(s.light) == [false, true]
+    s.light.boxes.heard()
     s.look()
-    assert s.light.seen == 0u64
+    assert s.light.seen == 0u64 && s.light.boxes.news.is_empty()
     s.lists.groups[0u64].actors[0u64].parts[0u64].high = true
     s.look()
     assert s.light.seen == 1u64 && colour(s.light) == [true, false]
-    assert s.light.boxes.news == .Some([art.RowRange { from: 0u64, to: 1u64 }])
+    assert s.light.boxes.news == [0u32]
     let base = s.lists.models[0u64].base
     s.lists.models[0u64].base = .None
     s.look()
-    assert s.light.boxes.boxes.is_empty()
+    assert s.light.boxes.standing == 0u64
     s.lists.models[0u64].base = base
     s.look()
-    assert s.light.boxes.boxes.len() == 1u64
+    assert s.light.boxes.standing == 1u64
 }
 
 test "what a joint covers follows the mesh that is there" {
@@ -866,7 +907,7 @@ test "compact light passes between raised sections of large skins" {
         actor.look.clip = .Some("lift")
         let _ = now.insert("e000", TestPose { pose: move actor, seconds: t })
         s.crowd_picture(before, now, t, cut)
-        assert s.light.boxes.boxes.len() == 2u64
+        assert s.light.boxes.standing == 2u64
         assert s.light.boxes.boxes[0].max[1] == 1.0f32
         assert s.light.boxes.boxes[1].min[1] == 8.0f32 + t * 4.0f32
         before = move now
@@ -879,7 +920,7 @@ test "compact light passes between raised sections of large skins" {
         let next = lit_map([now])
         s.crowd_picture(before, next, 0.0f32, true)
         assert s.states.rows[0].scale.x == scale
-        assert s.light.boxes.boxes.len() == 1u64
+        assert s.light.boxes.standing == 1u64
         before = move next
     }
 }
@@ -945,7 +986,7 @@ test "compact probe cells preserve open space on broad scenery and respect the g
     for limit in [2u64, 2u64, 1u64, 2u64] {
         s.light.set_model_bias(limit, 3.0f32)
         s.crowd_picture(empty, empty, 0.0f32, false)
-        assert s.light.boxes.boxes.len() == limit
+        assert s.light.boxes.standing == limit
         if limit == 2u64 {
             assert s.light.boxes.boxes[0].max[0] == 3.0f32
             assert s.light.boxes.boxes[1].min[0] == 165.0f32

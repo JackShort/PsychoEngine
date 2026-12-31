@@ -1,8 +1,10 @@
 namespace pe_fluids
 
-/// Per-renderer state. No pipelines, buffers or textures are allocated until
-/// the game exposes a visible fluid, and only one view advances a given tick.
+/// Per-renderer state. No buffers or textures are allocated until the game
+/// exposes a visible fluid, and only one view advances a given tick. The programs
+/// can come before (`prepare_next_program`), because the card's compiler needs long for them.
 pub struct FluidsPresentation {
+    programs: FluidsPrograms = FluidsPrograms {}
     pub active: Vec<FluidsRenderInst> = []
     hetero_standalone: Option<HeterogeneousGpu> = .None
     first_error: Option<str> = .None
@@ -43,7 +45,8 @@ priv fn FluidsPresentation.update_standalone_volume(
         }
         hg.retire_all(mut d)
     }
-    let hg = HeterogeneousGpu.new(mut d, svt, iw, ih, cfg) catch {
+    let programs = p.programs.volumes(mut d) catch { e => return .Err("create hetero gpu: ${e}") }
+    let hg = HeterogeneousGpu.new(mut d, svt, iw, ih, cfg, .Some(programs)) catch {
         e => return .Err("create hetero gpu: ${e}")
     }
     p.hetero_standalone = .Some(move hg)
@@ -117,6 +120,14 @@ priv fn bytes_start_with_svt1(raw: [u8]) -> bool {
         && raw[1u64] == SVT1_MAGIC[1u64]
         && raw[2u64] == SVT1_MAGIC[2u64]
         && raw[3u64] == SVT1_MAGIC[3u64]
+}
+
+/// Whether there is a region that gas can fill, with or without smoke in it now.
+pub fn FluidsState.can_smoke(s: FluidsState) -> bool {
+    for ri in 0u64..s.regions.len() {
+        if s.regions[ri].domain.solver == SOLVER_GAS3D { return true }
+    }
+    false
 }
 
 /// Whether `FluidsState` has an active 3D gas/smoke/fire region with live density or heat
@@ -242,7 +253,7 @@ pub fn FluidsPresentation.prepare(
     p.retire_standalone(mut k.dev)
     let fresh = p.active.is_empty()
     if fresh {
-        let inst = FluidsRenderInst.new_with_frame_layout(mut k.dev, painter.plugin_frame_layout()) catch {
+        let inst = FluidsRenderInst.new_with_frame_layout(mut k.dev, painter.plugin_frame_layout(), p.programs) catch {
             why => return .Err("create fluids: ${why}")
         }
         p.active.push(move inst)
@@ -260,6 +271,19 @@ pub fn FluidsPresentation.prepare(
         why => return .Err("prepare fluids: ${why}")
     }
     .Ok(())
+}
+
+/// Has one more group of programs made for `fluids`, or for the `smoke` of a gas, that may come later.
+/// Whether one was missing.
+pub fn FluidsPresentation.prepare_next_program(
+    mut p: FluidsPresentation, mut k: pe_render.Keeper, painter: pe_render.Painter, fluids: bool, smoke: bool,
+) -> Result<bool, str> {
+    let held = if p.active.is_empty() { p.programs } else { p.active[0u64].programs }
+    let made = held.prepare_next(mut k.dev, painter.plugin_frame_layout(), fluids, smoke) catch {
+        why => return .Err("prepare the programs of fluids: ${why}")
+    }
+    if p.active.is_empty() { p.programs = held } else { p.active[0u64].programs = held }
+    .Ok(made)
 }
 
 /// Prepares heterogeneous `SVT1` volume rendering (either from an authored `.svt1` asset in
@@ -447,7 +471,10 @@ pub fn FluidsPresentation.retire_all(mut p: FluidsPresentation, mut d: pe_gpu_ab
     p.retire_standalone(mut d)
     if !p.active.is_empty() {
         p.active[0u64].clear_svt1(mut d)
+        if p.active[0u64].programs.hetero.take() is .Some(made) { made.retire(mut d) }
     }
+    // They can be the same ones as those of the live fluid. Giving a thing back twice does nothing.
+    if p.programs.hetero.take() is .Some(made) { made.retire(mut d) }
     p.manual_svt = false
     p.auto_svt_asset_digest = ""
     p.auto_svt_region_id = 0u32

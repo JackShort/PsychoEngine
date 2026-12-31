@@ -67,6 +67,16 @@ Guards:
          loops without an asset pre-index map built beforehand
        - Fails on new by-value `ObjectRow` copies (`let <id> = ...lists.instances[...]` without
          `: view`) inside loops (with a frozen 3-site legacy ratchet for pre-existing render sites)
+ 11. Folders of Tests:
+       - Only `*_tests.blood` files use `test_folder`: a custom build has no packages for tests
+       - No test keeps its files in a fixed place such as `/tmp/pe-my-test`, where two runs on one
+         machine delete each other's files. `test_folder.fresh("my-test")` gives it a folder of its own.
+         A path that is only a name goes straight into the call and is not looked at
+ 12. Turns at the Graphics Card:
+       - A test that is given the card (`WgpuRaw`), or that starts the real player, takes a turn in the same
+         `provide`: `card_turn.Shared`, or `card_turn.Alone` if it measures time. Without one it slows down
+         the tests that measure, in this run and in others on the same computer
+       - Such a test is in a `*_tests.blood` file: a custom build has no packages for tests
 """
 
 from __future__ import annotations
@@ -2516,6 +2526,100 @@ def guard_no_dormant_hot_scans(
 
 
 # ---------------------------------------------------------------------------
+# Guard 11: Folders of Tests
+# ---------------------------------------------------------------------------
+
+# `let dir = "/tmp/..."`, `const DIR: str = "/tmp/..."`, `let (a, b) = ("/tmp/...", ...)` and `Fs.write("/tmp/...", ...)`
+FIXED_TEST_PLACE = re.compile(r'(?:\b(?:let|const)\b[^="]*=\s*\(?|\bFs\.\w+\()b?"(?:/private)?/tmp/')
+
+
+def guard_test_folders(root: Path) -> dict[str, Any]:
+    """Tests write into folders of `test_folder`, not into fixed ones that other runs share."""
+    violations: list[dict[str, Any]] = []
+    scanned = 0
+    for top in SCAN_ROOTS:
+        for path in sorted((root / top).rglob("*.blood")):
+            rel = path.relative_to(root).as_posix()
+            if "target" in path.relative_to(root).parts:
+                continue
+            whole = in_test = path.name.endswith("_tests.blood")
+            scanned += 1
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if not whole:
+                    in_test = line.startswith('test "') or in_test and line != "}"
+                if in_test and not line.lstrip().startswith("//") and FIXED_TEST_PLACE.search(line):
+                    violations.append({
+                        "rule": "fixed_test_folder",
+                        "file": rel,
+                        "line": number,
+                        "message": 'another run of the tests uses this place too: take `test_folder.fresh("<name>")`',
+                        "snippet": line.strip()[:160],
+                    })
+                if not whole and "test_folder.fresh(" in line and not line.lstrip().startswith("//"):
+                    violations.append({
+                        "rule": "test_folder_outside_tests",
+                        "file": rel,
+                        "line": number,
+                        "message": "a custom build has no `test_folder`: move this test into a `*_tests.blood` file",
+                        "snippet": line.strip()[:160],
+                    })
+    return {
+        "guard": "11_test_folders",
+        "ok": len(violations) == 0,
+        "violations": violations,
+        "notes": [],
+        "stats": {"scanned_files": scanned, "violations": len(violations)},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Guard 12: Turns at the Graphics Card
+# ---------------------------------------------------------------------------
+
+# What gives a test the card: the interface to the driver, or a real player as a child process
+CARD_IN_TEST = re.compile(r"\bWgpuRaw\b|\bdiscover_native_player_bin\(")
+CARD_TURN = re.compile(r"\bcard_turn\.(?:Shared|Alone)\b")
+TEXT_OR_COMMENT = re.compile(r'""".*?"""|^[ \t]*//[^\n]*', re.DOTALL | re.MULTILINE)
+
+
+def guard_card_turns(root: Path) -> dict[str, Any]:
+    """Tests that draw wait for their turn, so that those which measure time can have the card alone."""
+    violations: list[dict[str, Any]] = []
+    tests = 0
+    for top in SCAN_ROOTS:
+        for path in sorted((root / top).rglob("*.blood")):
+            if "target" in path.relative_to(root).parts:
+                continue
+            whole = path.name.endswith("_tests.blood")
+            # Shaders and comments keep their line breaks and lose the rest.
+            text = TEXT_OR_COMMENT.sub(lambda m: "\n" * m[0].count("\n"), path.read_text(encoding="utf-8"))
+            for test in re.finditer(r'^test "([^\n]*)" \{$.*?^\}$', text, re.DOTALL | re.MULTILINE):
+                if not CARD_IN_TEST.search(test[0]):
+                    continue
+                tests += 1
+                if whole and CARD_TURN.search(test[0]):
+                    continue
+                violations.append({
+                    "rule": "card_without_turn" if whole else "card_outside_tests",
+                    "file": path.relative_to(root).as_posix(),
+                    "line": text.count("\n", 0, test.start()) + 1,
+                    "message": (
+                        "this test draws beside those that measure time: provide `card_turn.Shared`, or `card_turn.Alone` if it measures too"
+                        if whole else
+                        "a custom build has no `card_turn`: move this test into a `*_tests.blood` file"
+                    ),
+                    "snippet": test[1][:160],
+                })
+    return {
+        "guard": "12_card_turns",
+        "ok": len(violations) == 0,
+        "violations": violations,
+        "notes": [],
+        "stats": {"tests_with_card": tests, "violations": len(violations)},
+    }
+
+
+# ---------------------------------------------------------------------------
 # Fail-First Self-Test Suite (`--self-test`)
 # ---------------------------------------------------------------------------
 
@@ -2527,7 +2631,7 @@ def _write_tree(base: Path, files: dict[str, str]) -> None:
 
 
 def _clean_synthetic_repo() -> dict[str, str]:
-    """Minimal clean synthetic workspace where all 10 guards pass 100%."""
+    """Minimal clean synthetic workspace where all 12 guards pass 100%."""
     return {
         "blood-lint.json": json.dumps({"allow": ["silent_catch", "clone_in_loop"]}, indent=2),
         "plugins/destruction/package.blood": """
@@ -2644,11 +2748,34 @@ priv fn render_motion(prior: Option<std.Box<PweFilmPrevious>>) {
     }
 }
 """,
+        "packages/engine/src/saving_tests.blood": """
+namespace engine
+test "a save" {
+    let root = test_folder.fresh("save")
+    assert parse_cli(["--data", "/tmp/a"]).data == .Some("/tmp/a")
+}
+""",
+        "ffi/wgpu/card_tests.blood": """
+namespace pe.ffi.wgpu
+// WgpuRaw
+fn helper(ctx: u64) needs { WgpuRaw } { WgpuRaw.context_destroy(ctx) }
+test "a picture" {
+    provide {
+        WgpuRaw,
+        card_turn.Shared,
+    } { draw() }
+}
+test "a shader is only text" {
+    let code = \"\"\"
+fn main() { WgpuRaw }
+\"\"\"
+}
+""",
     }
 
 
 def run_self_tests(as_json: bool = False) -> int:
-    """Run synthetic fail-first tests proving all 10 guards catch injected faults."""
+    """Run synthetic fail-first tests proving all 12 guards catch injected faults."""
     cases: list[dict[str, Any]] = []
 
     def check(name: str, condition: bool, detail: str = "") -> None:
@@ -2679,6 +2806,8 @@ def run_self_tests(as_json: bool = False) -> int:
         r8_ok = guard_player_manifest_purity(clean_dir)
         r9_ok = guard_custom_player_ifdef_completeness(clean_dir)
         r10_ok = guard_no_dormant_hot_scans(clean_dir)
+        r11_ok = guard_test_folders(clean_dir)
+        r12_ok = guard_card_turns(clean_dir)
         check("baseline_clean_g1_allows_96B_in_targets", r1_ok["ok"], str(r1_ok["violations"]))
         check("baseline_clean_g2_allows_two_step_view", r2_ok["ok"], str(r2_ok["violations"]))
         check("baseline_clean_g3_allows_direct_copy", r3_ok["ok"], str(r3_ok["violations"]))
@@ -2689,6 +2818,8 @@ def run_self_tests(as_json: bool = False) -> int:
         check("baseline_clean_g8_allows_clean_player_manifests", r8_ok["ok"], str(r8_ok["violations"]))
         check("baseline_clean_g9_allows_balanced_handled_ifdefs", r9_ok["ok"], str(r9_ok["violations"]))
         check("baseline_clean_g10_allows_clean_hot_scans", r10_ok["ok"], str(r10_ok["violations"]))
+        check("baseline_clean_g11_allows_own_folders_and_names", r11_ok["ok"], str(r11_ok["violations"]))
+        check("baseline_clean_g12_allows_turns", r12_ok["ok"] and r12_ok["stats"]["tests_with_card"] == 1, str(r12_ok))
 
         # 1d. Guard 1 catches temp_view_clone findings emitted by venom-v14+
         lint_tvc = {
@@ -3226,6 +3357,59 @@ test "inline test ignored" {
             str(r10_row["violations"]),
         )
 
+        # 11. Guard 11 catches fixed places in a file of tests and in the tests of a product file, not in the product
+        g11_bad = tmp_root / "g11_bad"
+        files = _clean_synthetic_repo()
+        files["packages/engine/src/saving_tests.blood"] = """
+namespace engine
+const SAVING_DIR: str = "/tmp/pe-saving"
+test "a save" {
+    let (a, b) = ("/tmp/pe-a", "/tmp/pe-b")
+    std.sys.Fs.write("/tmp/pe-c", [])?
+}
+"""
+        files["packages/engine/src/pack.blood"] = """
+namespace engine
+fn socket() -> str {
+    let place = "/tmp/pe-res.sock"
+    place
+}
+test "a pack" {
+    let dir = "/tmp/pe-pack-${std.sys.Process.pid()}"
+    let own = test_folder.fresh("pack")
+}
+"""
+        _write_tree(g11_bad, files)
+        r11_bad = guard_test_folders(g11_bad)
+        found = {(Path(v["file"]).name, v["line"]) for v in r11_bad["violations"]}
+        check("g11_catches_fixed_test_folders", not r11_bad["ok"] and found == {("saving_tests.blood", 3), ("saving_tests.blood", 5), ("saving_tests.blood", 6), ("pack.blood", 8), ("pack.blood", 9)}, str(found))
+
+        # 12. Guard 12 catches a test without a turn, one that starts the player, and one in a product file
+        g12_bad = tmp_root / "g12_bad"
+        files = _clean_synthetic_repo()
+        files["ffi/wgpu/card_tests.blood"] = """
+namespace pe.ffi.wgpu
+test "a picture" {
+    let code = \"\"\"
+}
+\"\"\"
+    provide { WgpuRaw } { draw(code) }
+}
+test "a player" {
+    provide { std.sys.SystemEnv } { let bin = discover_native_player_bin(".") }
+}
+"""
+        files["ffi/wgpu/commands.blood"] = """
+namespace pe.ffi.wgpu
+test "a command" {
+    provide { WgpuRaw, card_turn.Shared } { draw() }
+}
+"""
+        _write_tree(g12_bad, files)
+        r12_bad = guard_card_turns(g12_bad)
+        found = {(v["rule"], v["line"]) for v in r12_bad["violations"]}
+        check("g12_catches_cards_without_turns", found == {("card_without_turn", 3), ("card_without_turn", 9), ("card_outside_tests", 3)}, str(found))
+
     passed = sum(1 for c in cases if c["ok"])
     failed = len(cases) - passed
     if as_json:
@@ -3304,6 +3488,10 @@ def _print_human_report(results: list[dict[str, Any]]) -> None:
                 f"tags={len(stats.get('tags_used', []))}/{stats.get('runtime_handled_tags', 0)}, "
                 f"violations={stats.get('violations', 0)}"
             )
+        elif guard == "11_test_folders":
+            summary = f"scanned={stats.get('scanned_files', 0)} files, violations={stats.get('violations', 0)}"
+        elif guard == "12_card_turns":
+            summary = f"tests with the card={stats.get('tests_with_card', 0)}, violations={stats.get('violations', 0)}"
         elif guard == "10_no_dormant_hot_scans":
             summary = (
                 f"scanned={stats.get('scanned_files', 0)} files, "
@@ -3358,7 +3546,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run fail-first synthetic fault-injection tests for all 10 guards and exit",
+        help="Run fail-first synthetic fault-injection tests for all 12 guards and exit",
     )
     args = parser.parse_args(argv)
 
@@ -3403,6 +3591,8 @@ def main(argv: list[str] | None = None) -> int:
             strict_hot_scans=args.strict_workspace_lint,
         )
     )
+    results.append(guard_test_folders(root))
+    results.append(guard_card_turns(root))
 
     all_ok = all(r["ok"] for r in results)
     if args.json:

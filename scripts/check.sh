@@ -4,7 +4,7 @@
 # Usage:
 #   ./scripts/check.sh              # Tier 1: fast Venom check, lint, release tests, privacy (default)
 #   ./scripts/check.sh --fast       # Tier 1: venom check --all-errors, venom lint + perf guards, venom test --release, privacy
-#   ./scripts/check.sh --perf-guards # Static perf & structural CI guards (lint ratchets, Box copy trap, plugin copy, shared plugin states)
+#   ./scripts/check.sh --perf-guards # Static perf & structural CI guards (lint ratchets, Box copy trap, plugin copy, shared plugin states, folders of tests)
 #   ./scripts/check.sh --verify     # Tier 2: pe-verify (4,560+ PBT, 5,378 BFS, 8 mutants) + pe-examples + pe-kits
 #   ./scripts/check.sh --faults     # Mutation-testing guard: verify all 8/8 fail-first verify.breaks gates
 #   ./scripts/check.sh --strict-lint # Full Venom lint gate across {packages,plugins,ffi,targets}
@@ -62,8 +62,9 @@ run_fast() {
   python3 -B "$ROOT/scripts/project_texts.py" --check
 
   echo "==> [fast] venom test --release (packages, plugins, ffi, targets/pe, targets/player-desktop, targets/author-worker)"
-  # That test compiles 17 recipes one after another when the cache of scripts is empty.
-  (cd "$ROOT" && "$VENOM_BIN" test --release --db "$VENOM_DB" --timeout="pe.every recipe gives the document that it always gave=400" packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/author-worker)
+  # A test that waits for its turn on the graphics card needs more than the usual 30 seconds. The one that is named
+  # compiles 17 recipes one after another when the cache of scripts is empty.
+  (cd "$ROOT" && "$VENOM_BIN" test --release --db "$VENOM_DB" --timeout=300 --timeout="pe.every recipe gives the document that it always gave=400" packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/author-worker)
 
   echo "==> [fast] privacy check (staged tree)"
   python3 -B "$ROOT/scripts/check-privacy.py" --staged

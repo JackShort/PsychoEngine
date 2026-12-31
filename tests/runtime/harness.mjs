@@ -6,6 +6,14 @@ import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import {pipelineBatch} from '../../web/pipelines.mjs'
 export {delay}
+/** Tells the engine once a second how far this process has got, as a player does. Call what it returns
+ * whenever something is done, with the name of what comes next. Ends the process once the engine is gone. */
+export function heartbeat(phase){
+  let steps=0
+  process.stdout.on('error',()=>process.exit(1))
+  setInterval(()=>process.stdout.write(JSON.stringify({steps,progress:{phase}})+'\n'),1000).unref()
+  return next=>{steps++;if(next)phase=next}
+}
 export const types={'.html':'text/html; charset=utf-8','.txt':'text/plain; charset=utf-8','.css':'text/css','.js':'text/javascript','.mjs':'text/javascript','.json':'application/json','.wasm':'application/wasm','.svg':'image/svg+xml','.woff2':'font/woff2','.png':'image/png','.ico':'image/x-icon'}
 export async function serve(root, {fixture=false,gzip=true,brotli=true,cache=false,link=null}={}){
   const transfer={bytes:0,files:[],requests:0}

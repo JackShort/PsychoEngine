@@ -12,8 +12,7 @@ pub struct PreviewWorkerSession {
     pub worker_dir: str
     pub backend: NativeGpuBackend
     pub svgf_history: GpuSvgfHostHistory = GpuSvgfHostHistory {}
-    pub active_gpu_path: Option<GpuInteractivePathSession> = .None
-    pub active_path: Option<PwPathTracer>
+    pub active_path: Option<GpuInteractivePathSession> = .None
     pub active_bake: Option<PwLightBaker>
     pub last_export_dir: Option<str>
     pub last_frame_json: Option<str>
@@ -39,7 +38,6 @@ pub fn PreviewWorkerSession.open(
     PreviewWorkerSession {
         worker_dir: worker_dir.clone()
         backend: move backend
-        active_path: .None
         active_bake: .None
         last_export_dir: .None
         last_frame_json: .None
@@ -63,16 +61,23 @@ pub fn PreviewWorkerSession.clear_warm_stage(mut s: PreviewWorkerSession) needs 
     }
 }
 
+/// Ends the path trace that `path.start` began and gives its memory on the card back.
+priv fn PreviewWorkerSession.end_path(mut s: PreviewWorkerSession) needs { pe.ffi.wgpu.WgpuRaw } {
+    if s.take_path() is .Some(pt) { pt.close() }
+}
+
+/// Whoever takes the path trace out to work with it puts it back.
+priv fn PreviewWorkerSession.take_path(mut s: PreviewWorkerSession) -> Option<GpuInteractivePathSession> {
+    std.mem.replace(mut s.active_path, Option<GpuInteractivePathSession>.None)
+}
+
 pub fn PreviewWorkerSession.close(mut s: PreviewWorkerSession) needs { pe.ffi.wgpu.WgpuRaw } {
     s.clip.clear(s.backend.wgpu_ctx)
-    if std.mem.replace(mut s.active_gpu_path, Option<GpuInteractivePathSession>.None) is .Some(gp) {
-        gp.close()
-    }
+    s.end_path()
     s.svgf_history.reset()
     s.clear_warm_stage()
     s.held_cook = .None
     s.fluid_lead.close()
-    s.active_path = .None
     s.active_bake = .None
     s.backend.close()
 }
@@ -657,8 +662,14 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
     "{\"ok\":true,\"op\":\"sweep\",\"image\":\"${out_png}\",\"width\":${sw},\"height\":${sh},\"viewCount\":${labels.len()},\"blake3\":\"${b3}\"}"
 }
 
+// `path.start`, `path.step`, `path.show`, `path.pixels`, `path.pass` and `path.stop`: a path trace that goes on
+// from request to request. `start`, `step` and `pixels` answer with the report that `docs/path-tracer.md` tells of
+// (`pe_path_tracer.format_path_status_json`). Without `options` the trace is a quick look: few samples, smoothed.
+
+priv const NO_PATH: str = "no active path trace job; call path.start first"
+
 priv fn pws_handle_path_start(mut s: PreviewWorkerSession, req: std.json.Value) -> str
-needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let (width, height) = pws_parse_resolution(req, 160u32, 90u32)
     let pt_val = match pws_j_get(req, "pathTrace") {
         .Some(v) => v
@@ -678,124 +689,67 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
         .Ok(p) => move p
         .Err(e) => return pws_err_json(e)
     }
-    // Close any prior persistent GPU path session cleanly before starting a new one.
-    if std.mem.replace(mut s.active_gpu_path, Option<GpuInteractivePathSession>.None) is .Some(old_gp) {
-        old_gp.close()
+    s.end_path()
+    note_work(.Trace)
+    match GpuInteractivePathSession.start(prep.picture, prep.proj, prep.limits, move prep.air, move pt_req) {
+        .Ok(pt) => { s.active_path = .Some(move pt); pws_path_report(mut s) }
+        .Err(e) => pws_err_json(e)
     }
-    // Prefer real GPU path tracer + persistent multi-frame GPU Temporal SVGF for interactive
-    // viewport sessions (`temporalDenoise: true`, no AOV `passes` or probe `points`).
-    if s.backend.has_wgpu_native && s.backend.wgpu_ctx != 0u64
-        && pt_req.core.temporal_denoise && pt_req.passes.is_empty() && pt_req.points.is_empty()
-    {
-        s.clear_warm_stage()
-        let gp_res = GpuInteractivePathSession.start(
-            s.backend, prep.picture, prep.proj, prep.limits, move prep.air, move pt_req,
-        )
-        match gp_res {
-            .Ok(gp) => {
-                let status = gp.status_json()
-                s.active_gpu_path = .Some(move gp)
-                s.active_path = .None
-                s.requests_handled += 1u32
-                return status
-            }
-            .Err(e) => return pws_err_json(e)
-        }
-    }
-    let wgsl_ok = match compile_path_tracer_wgsl_on_gpu(s.backend) {
-        .Ok(n) => n
-        .Err(e) => return pws_err_json(e)
-    }
-    let geom = PwSceneGeom.from_picture(prep.picture)
-    let pt = PwPathTracer.start(move geom, prep.pw_cam, move pt_req, wgsl_ok)
-    let status = pt.status_json()
+}
+
+priv fn pws_path_report(mut s: PreviewWorkerSession) -> str needs { pe.ffi.wgpu.WgpuRaw } {
+    let .Some(pt) = s.take_path() else { return pws_err_json(NO_PATH) }
+    let told = pt.status_json()
     s.active_path = .Some(move pt)
-    s.requests_handled += 1u32
-    status
+    match told {
+        .Ok(report) => { s.requests_handled += 1u32; report }
+        .Err(e) => pws_err_json(e)
+    }
 }
 
 priv fn pws_handle_path_step(mut s: PreviewWorkerSession, req: std.json.Value) -> str
-needs { pe.ffi.wgpu.WgpuRaw } {
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let count = pws_j_u32(req, "samples", pws_j_u32(req, "steps", 4u32))
-    if std.mem.replace(mut s.active_gpu_path, Option<GpuInteractivePathSession>.None) is .Some(gp_in) {
-        let gp = move gp_in
-        let step_res = gp.step(count)
-        let status = gp.status_json()
-        s.active_gpu_path = .Some(move gp)
-        if step_res is .Err(e) { return pws_err_json(e) }
-        s.requests_handled += 1u32
-        return status
-    }
-    let taken = std.mem.replace(mut s.active_path, Option<PwPathTracer>.None)
-    let .Some(pt) = taken else { return pws_err_json("no active path trace job; call path.start first") }
-    pt.step(count)
-    let status = pt.status_json()
+    let .Some(pt) = s.take_path() else { return pws_err_json(NO_PATH) }
+    note_work(.Trace)
+    let stepped = pt.step(count)
     s.active_path = .Some(move pt)
-    s.requests_handled += 1u32
-    status
+    if stepped is .Err(e) { return pws_err_json(e) }
+    pws_path_report(mut s)
 }
 
 priv fn pws_handle_path_show(mut s: PreviewWorkerSession, req: std.json.Value) -> str
 needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let out_png = pws_j_str(req, "outputPng") ?? (pws_j_str(req, "out") ?? "${s.worker_dir}/path_trace.png")
-    if std.mem.replace(mut s.active_gpu_path, Option<GpuInteractivePathSession>.None) is .Some(gp_in) {
-        let gp = move gp_in
-        let rgba_res = gp.to_rgba8()
-        let w = gp.width; let h = gp.height; let smps = gp.samples; let den = gp.denoised
-        s.active_gpu_path = .Some(move gp)
-        let rgba = match rgba_res { .Ok(b) => move b, .Err(e) => return pws_err_json(e) }
-        let b3 = pe_codec.digest(rgba.view_of())
-        let png = match encode_rgba8_png(w, h, rgba.view_of()) { .Ok(b) => move b, .Err(e) => return pws_err_json(e) }
-        let _ = try std.sys.Fs.make_dir_all(s.worker_dir)
-        if (try std.sys.Fs.write(out_png, png)).is_err() { return pws_err_json("failed writing '${out_png}'") }
-        s.requests_handled += 1u32
-        return "{\"ok\":true,\"op\":\"path.show\",\"backend\":\"gpu_svgf\",\"image\":\"${out_png}\",\"width\":${w},\"height\":${h},\"samples\":${smps},\"denoised\":${den},\"blake3\":\"${b3}\"}"
-    }
-    let taken = std.mem.replace(mut s.active_path, Option<PwPathTracer>.None)
-    let .Some(pt) = taken else { return pws_err_json("no active path trace job") }
-    let rgba = pt.to_rgba8()
-    let w = pt.width; let h = pt.height; let smps = pt.samples; let den = pt.denoised
-    let b3 = pe_codec.digest(rgba.view_of())
-    let png_res = encode_rgba8_png(w, h, rgba.view_of())
+    let .Some(pt) = s.take_path() else { return pws_err_json(NO_PATH) }
+    let shown = pt.to_rgba8()
+    let size = pt.size()
+    let samples = pt.run.samples
+    let denoised = pt.run.denoised
     s.active_path = .Some(move pt)
-    let png = match png_res { .Ok(b) => move b, .Err(e) => return pws_err_json(e) }
+    let rgba = match shown { .Ok(b) => move b, .Err(e) => return pws_err_json(e) }
+    let b3 = pe_codec.digest(rgba.view_of())
+    let png = match encode_rgba8_png(size[0u64], size[1u64], rgba.view_of()) { .Ok(b) => move b, .Err(e) => return pws_err_json(e) }
     let _ = try std.sys.Fs.make_dir_all(s.worker_dir)
     if (try std.sys.Fs.write(out_png, png)).is_err() { return pws_err_json("failed writing '${out_png}'") }
     s.requests_handled += 1u32
-    "{\"ok\":true,\"op\":\"path.show\",\"image\":\"${out_png}\",\"width\":${w},\"height\":${h},\"samples\":${smps},\"denoised\":${den},\"blake3\":\"${b3}\"}"
+    "{\"ok\":true,\"op\":\"path.show\",\"image\":\"${out_png}\",\"width\":${size[0u64]},\"height\":${size[1u64]},\"samples\":${samples},\"denoised\":${denoised},\"blake3\":\"${b3}\"}"
 }
 
-priv fn pws_handle_path_pixels(mut s: PreviewWorkerSession, req: std.json.Value) -> str {
-    if std.mem.replace(mut s.active_gpu_path, Option<GpuInteractivePathSession>.None) is .Some(gp_in) {
-        let gp = move gp_in
-        let status = gp.status_json()
-        s.active_gpu_path = .Some(move gp)
-        s.requests_handled += 1u32
-        return status
-    }
-    let taken = std.mem.replace(mut s.active_path, Option<PwPathTracer>.None)
-    let .Some(pt) = taken else { return pws_err_json("no active path trace job") }
-    let status = pt.status_json()
-    s.active_path = .Some(move pt)
-    s.requests_handled += 1u32
-    status
-}
-
-priv fn pws_handle_path_pass(mut s: PreviewWorkerSession, req: std.json.Value) -> str needs { std.sys.Fs } {
+priv fn pws_handle_path_pass(mut s: PreviewWorkerSession, req: std.json.Value) -> str needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let pass_name = pws_j_str(req, "pass") ?? "color"
     let out_dir = pws_j_str(req, "outDir") ?? s.worker_dir.clone()
-    let _ = try std.sys.Fs.make_dir_all(out_dir)
-    let taken = std.mem.replace(mut s.active_path, Option<PwPathTracer>.None)
-    let .Some(pt) = taken else { return pws_err_json("no active path trace job") }
-    let w = pt.width; let h = pt.height
-    let res = pt.export_light_pass_zlib(pass_name)
+    let .Some(pt) = s.take_path() else { return pws_err_json(NO_PATH) }
+    let found = pt.light_pass(pass_name)
+    let size = pt.size()
     s.active_path = .Some(move pt)
-    let zbytes = match res { .Ok(b) => move b, .Err(e) => return pws_err_json(e) }
+    let zbytes = match found { .Ok(b) => move b, .Err(e) => return pws_err_json(e) }
     let fpath = "${out_dir}/path_${pass_name}.bin"
     let sha = pe_codec.sha256(zbytes.view_of())
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
     if (try std.sys.Fs.write(fpath, zbytes)).is_err() { return pws_err_json("failed writing '${fpath}'") }
     s.requests_handled += 1u32
-    "{\"ok\":true,\"op\":\"path.pass\",\"pass\":\"${pass_name}\",\"file\":\"${fpath}\",\"sha256\":\"${sha}\",\"width\":${w},\"height\":${h},\"pixelFormat\":\"4xf32\",\"stride\":16}"
+    "{\"ok\":true,\"op\":\"path.pass\",\"pass\":\"${pass_name}\",\"file\":\"${fpath}\",\"sha256\":\"${sha}\",\"width\":${size[0u64]},\"height\":${size[1u64]},\"pixelFormat\":\"4xf32\",\"stride\":16}"
 }
 
 priv fn pws_handle_bake_start(mut s: PreviewWorkerSession, req: std.json.Value, run_all: bool) -> str
@@ -895,13 +849,10 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
     if op == "path.start" { return (pws_handle_path_start(mut s, val), false) }
     if op == "path.step" { return (pws_handle_path_step(mut s, val), false) }
     if op == "path.show" { return (pws_handle_path_show(mut s, val), false) }
-    if op == "path.pixels" { return (pws_handle_path_pixels(mut s, val), false) }
+    if op == "path.pixels" { return (pws_path_report(mut s), false) }
     if op == "path.pass" { return (pws_handle_path_pass(mut s, val), false) }
     if op == "path.stop" {
-        if std.mem.replace(mut s.active_gpu_path, Option<GpuInteractivePathSession>.None) is .Some(gp) {
-            gp.close()
-        }
-        s.active_path = .None
+        s.end_path()
         s.requests_handled += 1u32
         return ("{\"ok\":true,\"op\":\"path.stop\"}", false)
     }

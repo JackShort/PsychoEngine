@@ -1,0 +1,92 @@
+/// Cooked parts on the shelf of a project, on a real disk.
+namespace engine
+
+test "shelf: a part comes back whole or not at all" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = test_folder.fresh("shelf-unit")
+
+        // Outside a project (no `.engine` dir): keeps nothing and never creates `.engine`.
+        let outside = CookPartsShelf.of(root)
+        assert !outside.is_active()
+        outside.keep("a", std.bytes.of_str("part").view_of())
+        assert outside.find("a") is .None
+        assert !(std.sys.Fs.exists("${root}/.engine") catch { _ => true })
+
+        // Inside a project (`.engine` exists): round-trips non-empty & empty parts cleanly.
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine")).is_ok()
+        let parts = CookPartsShelf.of(root)
+        assert parts.is_active()
+        parts.keep("a", std.bytes.of_str("part").view_of())
+        parts.keep("b", [])
+        let .Some(got_a) = parts.find("a") else { assert false; return }
+        assert std.text.from_utf8_lossy(got_a.view_of()) == "part"
+        let .Some(got_b) = parts.find("b") else { assert false; return }
+        assert got_b.is_empty()
+        assert parts.find("c") is .None
+
+        // Damaged byte invalidates the seal.
+        let file_a = "${root}/.engine/cook-parts/a"
+        let raw_a = std.sys.Fs.read(file_a) catch { _ => { assert false; return } }
+        let copy_a = Vec.with_capacity<u8>(raw_a.len())
+        copy_a.push_bytes(raw_a.view_of())
+        assert (try std.sys.Fs.write("${root}/.engine/cook-parts/copied", copy_a)).is_ok()
+        // File copied over another key fails its filename-bound seal.
+        assert parts.find("copied") is .None
+
+        raw_a[raw_a.len() - 1u64] = raw_a[raw_a.len() - 1u64] ^ 1u8
+        assert (try std.sys.Fs.write(file_a, raw_a)).is_ok()
+        assert parts.find("a") is .None
+
+        // Trim respects byte limit and keeps used entries over unused ones.
+        let big = Vec.filled<u8>(256u64, 65u8)
+        parts.keep("keep-me", big.view_of())
+        let other = CookPartsShelf.of(root)
+        other.keep("drop-me", big.view_of())
+        // Mark only `keep-me` used and trim to 320 bytes (fits 1 entry + 32-byte seal, not 2).
+        let trimmer = CookPartsShelf.of(root)
+        trimmer.mark_used("keep-me")
+        trimmer.trim(320u64)
+        assert trimmer.find("keep-me") is .Some(_)
+        assert trimmer.find("drop-me") is .None
+    }
+}
+
+test "shelf: cook_project_scenery_disk populates, reuses, and bit-exact rebuilds after removing cook-parts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = test_folder.fresh("shelf-cook-roundtrip")
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine")).is_ok()
+
+        let p = Project.blank("shelf-city", "Shelf City")
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,4,10],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":52}}},{\"id\":\"box1\",\"name\":\"Box\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0.5,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#cc4422\"}}}]}"
+        assert p.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+        assert write_project_dir(root, p) is .Ok(_)
+
+        // First cook populates `.engine/cook-parts`
+        let .Ok(c1) = cook_project_scenery_disk(p, root, true) else { assert false; return }
+        assert (std.sys.Fs.exists("${root}/.engine/cook-parts") catch { _ => false })
+        let entries = std.sys.Fs.list("${root}/.engine/cook-parts") catch { _ => { assert false; return } }
+        assert !entries.is_empty()
+
+        // Second cook hits `.engine/cook-parts` and returns bit-exact files
+        let .Ok(c2) = cook_project_scenery_disk(p, root, true) else { assert false; return }
+        std.test.assert_eq("file count cached", c1.files.len(), c2.files.len())
+        for i in 0u64..c1.files.len() {
+            if c1.files.key_at(i) is .Some(k) && c1.files.val_at_view(i) is .Some(v1) {
+                let .Some(v2) = c2.files.get_view(k) else { assert false; return }
+                std.test.assert_eq("cached file ${k}", pe_codec.sha256(v1.view_of()), pe_codec.sha256(v2.view_of()))
+            }
+        }
+
+        // Deleting `.engine/cook-parts` rebuilds bit-exact identical output and recreates the folder
+        assert (try std.sys.Fs.remove_tree("${root}/.engine/cook-parts")).is_ok()
+        let .Ok(c3) = cook_project_scenery_disk(p, root, true) else { assert false; return }
+        assert (std.sys.Fs.exists("${root}/.engine/cook-parts") catch { _ => false })
+        std.test.assert_eq("file count from-nothing", c1.files.len(), c3.files.len())
+        for i in 0u64..c1.files.len() {
+            if c1.files.key_at(i) is .Some(k) && c1.files.val_at_view(i) is .Some(v1) {
+                let .Some(v3) = c3.files.get_view(k) else { assert false; return }
+                std.test.assert_eq("rebuilt file ${k}", pe_codec.sha256(v1.view_of()), pe_codec.sha256(v3.view_of()))
+            }
+        }
+    }
+}

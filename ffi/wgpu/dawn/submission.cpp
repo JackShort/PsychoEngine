@@ -140,6 +140,7 @@ Q Job::send() {
     auto start = std::chrono::steady_clock::now();
     c.queue.Submit(batch.size(), batch.data());
     c.handoff.submit += nanos(start);
+    advance();
     batch.clear();
     Q seq = ++signals->sent;
     c.handoff.submitted = seq;
@@ -228,6 +229,7 @@ extern "C" PE_WGPU_EXPORT Q pe_wgpu_dawn_begin(Q id, U recording) {
         return 0;
     current = std::make_unique<Job>(std::move(c), recording != 0);
     ticket = allocate.fetch_add(1);
+    advance();
     return ticket;
 }
 extern "C" PE_WGPU_EXPORT Q pe_wgpu_dawn_finish(Q token, U valid, U *errors) {

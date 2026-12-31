@@ -79,9 +79,7 @@ pub fn build_ui_game_model(
     g.push("cameras",session.cameras)
     g.push("view",session.selected_camera)
     g.push("controller",std.json.Value.parse(devices.input.hub.controller_json()) catch { _=>std.json.Value.Null })
-    let progress = if session.mode == "replay" || session.progress.foreign {
-        session.progress.progress.book.status.text()
-    } else { session.progress.progress.book.ui_text() }
+    let progress = if session.mode == "replay" || session.progress.foreign { session.progress.status.text() } else { session.progress.ui.clone() }
     g.push("progress",std.json.Value.parse(progress) catch { _=>std.json.Value.Null })
 
     if session.run is .Some(r) {
@@ -294,7 +292,7 @@ fn PlaySession.choose_quality(mut session: PlaySession, data: std.json.Value) {
     if !(data.get_view("keepOverrides") is .Some(.Bool { value: true })) {
         session.settings.video.graphics.reset()
     }
-    if session.settings.profile() != .Some(mode.clone()) { session.scene_reload_needed = true }
+    if session.settings.profile() != .Some(mode.clone()) || session.settings.video.lacks_traces() { session.scene_reload_needed = true }
     session.settings.quality = mode.clone()
     session.settings.profile_override = .Some(move mode)
 }
@@ -458,6 +456,7 @@ pub fn dispatch_desktop_command(
         if session.settings.video.graphics.apply_patch(data) is .Err(why) {
             session.ui.notice = why.clone()
         }
+        if session.settings.video.lacks_traces() { session.scene_reload_needed = true }
     } else if name == "outputResolution" {
         let mode = interface.j_get_str(data, "mode") ?? ""
         if !session.settings.video.choose_output(mode, picture_size(window.seen)) {
@@ -528,6 +527,7 @@ pub fn flush_desktop_ops(
         session.changed_preferences=false
     }
     devices.commit_controls(SaveFolder.new(session.data_dir),session.game_id)
+    session.saved()
     if !only_stored {
         session.update_opening(mut devices,mut speaker,now_ns,4_000_000u64)
     }
@@ -557,7 +557,7 @@ pub fn flush_desktop_ops(
                 session.log.told = 0u64
                 devices.let_go()
                 if menu {
-                    session.journal.end(.None, now_ns)
+                    session.journal.end(session.saving, .None, now_ns)
                     devices.stop_rumble()
                 } else {
                     session.played_any = true
@@ -567,13 +567,7 @@ pub fn flush_desktop_ops(
             }
             .Save { slot } => {
                 if !session.opening.is_empty() { session.waiting.push(.Save {slot:slot.clone()});continue }
-                if session.save_slot(slot.clone(), now_ns) is .Ok(kept) {
-                    if slot == "local" {
-                        session.slot_available = true
-                        session.last_saved_tick = .Some(kept.tick)
-                        session.pending_recovery = session.saves.recovery()
-                    }
-                }
+                let _ = session.ask_save(slot)
             }
             .Load { slot,replay } => {
                 let use_recovery = !replay && (slot=="recovery"
@@ -797,6 +791,8 @@ pub struct DesktopGraphicsExtra {
     pub mesh_tracing_scene_json: Option<str> = .None
     pub mesh_tracing_rays_json: Option<str> = .None
     pub gpu_rows: Vec<f32> = Vec.new<f32>()
+    /// The programs that compile beside the pictures, and those that pictures after the first one had to wait for
+    pub programs: [u32; 2] = [0u32; 2]
 }
 
 priv fn inspect_hud(mut out: std.json.ObjectBuilder, hud: std.json.Value) {
@@ -1085,6 +1081,7 @@ pub fn build_inspect_json(
     gfx.push("geometry", geo_obj.finish())
     gfx.push("memoryPools", mem_pools.finish())
     gfx.push("virtualTexture", vt_obj.finish())
+    gfx.push("programs", interface.j_obj_kv([("compiling", interface.j_u64(gfx_extra.programs[0u64].to_u64())), ("awaited", interface.j_u64(gfx_extra.programs[1u64].to_u64()))]))
     gfx.push("scalableTargetBytes", interface.j_u64(gfx_extra.scalable))
     if gfx_extra.lamps is .Object { keys, values } {
         for i in 0u64..keys.len() { gfx.push(keys[i], values[i].clone()) }
@@ -1187,11 +1184,8 @@ pub fn record_session_failure(
             next_id: .Some(session.next_input_id)
             interface: .Some(session.ui.snapshot_json())
         }
-        let kept = session.saves.keep_recovery(move played, session.resumed_from)
-        if kept is .Ok(k) && (k.place is .Some(_)) {
-            let dst = session.saves.state_file("recovery", k.place)
-            session.journal.end(dst, now_ns)
-        }
+        let file = session.saving.keep_recovery(move played, session.resumed_from)
+        if file is .Some(_) { session.journal.end(session.saving, move file, now_ns) }
     }
     session.run = .Some(move run)
 }
@@ -1483,6 +1477,7 @@ pub fn step_desktop_script(
         }
         if interface.j_get_str(step, "inspect") is .Some(rel) {
             let path = script.resolve_path(rel)
+            session.finish_saves()
             let state_val = build_inspect_json(session, window, mode_keeper, backend, keeper, scene.pool_report(keeper), pools, scene.presented_views.view_of(), scene.stage.view_of(), scene.graphics_extra(keeper, gpu_rows, page_resizing), devices, hold, speaker, true, screen, watched_now, times, pictures)
             let encoded = std.json.encode<std.json.Value>(state_val)
             std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {

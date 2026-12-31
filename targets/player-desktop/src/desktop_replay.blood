@@ -148,8 +148,7 @@ priv fn PlaySession.restore_failure(
 )->str needs { std.sys.Fs } {
     if !why.contains(world.OTHER_VERSION) { return why.clone() }
     if external { return "This recording is from another version of the game and does not fit this one." }
-    s.saves.refuse(slot,item)
-    s.other_saves=s.saves.others()
+    s.other_saves=s.saving.saves({ mut v => v.refuse(slot,item); v.others() })
     if slot=="local" { s.slot_available=false }
     why.clone()
 }
@@ -158,11 +157,12 @@ fn PlaySession.begin_opening(
     mut s:PlaySession, asked:str, slot:str, playback:bool, move external:Option<pe_stage.SavedGame>,
 ) -> Result<(),str> needs { std.sys.Fs } {
     s.leave_opening()
+    s.finish_saves()
     s.persist_field("error",.Null)
     let imported = external is .Some(_)
     let item = match move external {
         .Some(data) => move data
-        .None => match s.saves.openable(slot) {
+        .None => match s.saving.saves({ mut v => v.openable(slot) }) {
             .Some(found) => move found
             .None => return .Err("No save in slot '${slot}'")
         }
@@ -207,6 +207,11 @@ priv fn PlaySession.advance_copy(
     .Ok(true)
 }
 
+/// The state that lies beside a save, if it belongs to this game.
+priv fn PlaySession.state_beside(s: PlaySession, slot: str, item: pe_stage.SavedGame) -> Option<SidecarState> needs { std.sys.Fs } {
+    s.saving.saves({ mut v => unpack_sidecar_state(v.state(slot,item).view_of(),v.build,v.simulation) })
+}
+
 fn PlaySession.finish_opening(
     mut s: PlaySession, mut speaker: SoundOutput, now_ns:u64, budget_ns:u64,
 ) -> Result<Option<LoadedSlot>,str> needs { std.sys.Fs,pe.ffi.sdl3.Sdl3Raw } {
@@ -231,8 +236,8 @@ fn PlaySession.finish_opening(
     }
     let verified = false
     if !o.external {
-        let bytes=s.saves.state(o.slot,o.item)
-        if unpack_sidecar_state(bytes.view_of(),s.saves.build,s.saves.simulation) is .Some(check) {
+        let state=s.state_beside(o.slot,o.item)
+        if state is .Some(check) {
             verified=check.tick==run.state.tick && check.digest==run.digest()
         }
     }
@@ -272,11 +277,11 @@ fn PlaySession.finish_opening(
     s.resumed_from=.None
     if o.slot=="recovery" {
         s.resumed_from=.Some(o.item.played.tick)
-        let _=s.saves.recovery_taken()
+        let _=s.saving.saves({ mut v => v.recovery_taken() })
         s.pending_recovery=.None
         s.recovered_from_journal=true
     }
-    let _=s.progress.attach_run(mut run,true,o.external,now_ns/1_000_000u64)
+    let _=s.progress.attach_run(s.saving,mut run,true,o.external,now_ns/1_000_000u64)
     s.journal.restart(now_ns)
     speaker.set_named(listener_cursors(run.state.play))
     speaker.set_seed(run.state.seed)
@@ -348,7 +353,7 @@ priv fn next_desktop_id(tape:world.Tape) -> u64 {
 }
 
 fn PlaySession.export_recording(mut s:PlaySession,slot:str) -> Result<(),str> needs { std.sys.Fs } {
-    let record=s.saves.recording(slot)?
+    let record=s.saving.saves({ mut v => v.recording(slot) })?
     let .Some(row)=pe_stage.RecordOutline.read(record) else { return .Err("Invalid recording") }
     let folder="${s.data_dir}/recordings"
     let game=s.game_id
@@ -369,7 +374,7 @@ fn PlaySession.open_drop(mut s:PlaySession,path:str,playback:bool) -> Result<(),
     if !(st.kind is std.sys.FileKind.File) { return .Err("Choose a recording file") }
     if st.len>=536870912u64 { return .Err("Recording must be under 512 MiB.") }
     let record=std.sys.Fs.read_text(path) catch { _ => return .Err("Cannot read recording") }
-    let item=s.saves.import_recording(record)?
+    let item=s.saving.saves({ mut v => v.import_recording(record) })?
     s.begin_opening("","",playback,.Some(move item))
 }
 
@@ -401,11 +406,7 @@ fn PlaySession.update_opening(
                         if s.seek_to(tick,mut speaker,now_ns) is .Err(why) { s.ui.notice=why }
                     }
                     .Save { slot } => {
-                        if s.save_slot(slot,now_ns) is .Ok(kept) && slot=="local" {
-                            s.slot_available=true
-                            s.last_saved_tick=.Some(kept.tick)
-                            s.pending_recovery=s.saves.recovery()
-                        }
+                        let _=s.ask_save(slot)
                     }
                     _ => {}
                 }

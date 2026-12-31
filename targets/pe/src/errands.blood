@@ -1118,7 +1118,7 @@ fn cinema_copy_tree_if_present(src: str, dst: str, depth: u32) needs { std.sys.F
 struct CinemaWarmNativeWorker {
     channel_dir: str
     child: std.sys.IoChild
-    rx: std.bytes.Bytes
+    watch: engine.WorkerWatch
     stderr_buf: engine.LogTail
     hidden: world.Hidden
 }
@@ -1138,34 +1138,27 @@ priv fn CinemaWarmNativeWorker.stopped(mut w: CinemaWarmNativeWorker, why: str) 
     engine.EngineFault.new("preview_worker_stopped","${why}.${note}")
 }
 
+/// The next message that is not a report on the progress. The worker may take any time as long as it
+/// gets on: `timeout_ns` begins again with each step that it reports.
 priv fn CinemaWarmNativeWorker.read_json_line(
     mut w: CinemaWarmNativeWorker,
     timeout_ns: u64,
 ) -> Result<std.json.Value, engine.EngineFault> {
     let chunk = std.bytes.Bytes.with_capacity(65536u64)
-    let t0 = std.perf.now_ns()
+    w.watch.begin(engine.PreviewWorkerPatience {
+        silence_ns: timeout_ns, stall_ns: timeout_ns, max_line_bytes: CINEMA_GPU_MAX_LINE_BYTES
+        ..engine.PreviewWorkerPatience.default()
+    }, std.perf.now_ns())
+    let now = std.perf.now_ns()
     loop {
-        let nl_opt: Option<u64> = .None
-        let bv = w.rx.view_of()
-        for bi in 0u64..bv.len() {
-            if bv[bi] == 10u8 { nl_opt = .Some(bi); break }
-        }
-        if nl_opt is .Some(pos) {
-            let line = std.text.from_utf8_lossy(bv[0u64..pos]).trim()
-            let rem_start = pos + 1u64
-            let rem_len = bv.len() - rem_start
-            if rem_len == 0u64 {
-                w.rx.clear()
-            } else {
-                let tail = std.bytes.Bytes.with_capacity(rem_len)
-                tail.push_bytes(bv[rem_start..bv.len()])
-                w.rx = move tail
-            }
+        while w.watch.next_line(std.perf.now_ns()) is .Some(line) {
             if !line.starts_with("{") { continue }
             let .Ok(msg) = engine.parse_json_obj(line) else { continue }
-            if msg.get_view("steps") is .Some(.Number { .. }) { continue }
             return .Ok(move msg)
         }
+        // What came with the last look is read above, so the time before it counts here
+        if w.watch.overdue(now) is .Some(fault) { return .Err(move fault) }
+        now = std.perf.now_ns()
         w.drain_stderr(0u64)
         chunk.clear()
         let read_res = try w.child.read_stdout_within(mut chunk, 25_000_000u64)
@@ -1174,18 +1167,12 @@ priv fn CinemaWarmNativeWorker.read_json_line(
                 if n == 0u64 {
                     return .Err(w.stopped("GPU preview worker closed before replying"))
                 }
-                if w.rx.len() + n > CINEMA_GPU_MAX_LINE_BYTES {
-                    return .Err(engine.EngineFault.new("oversized_response", "Native GPU preview worker reply exceeded 16 MiB"))
-                }
-                w.rx.push_bytes(chunk.view_of())
+                if w.watch.hear(chunk.view_of(), std.perf.now_ns()) is .Some(fault) { return .Err(move fault) }
             }
             .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) | .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
                 let exited = w.child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
                 if exited is .Some(_) {
                     return .Err(w.stopped("GPU preview worker exited unexpectedly"))
-                }
-                if std.perf.now_ns() - t0 >= timeout_ns {
-                    return .Err(engine.EngineFault.new("preview_worker_timeout", "Native GPU preview worker timed out"))
                 }
             }
             .Err(_) => return .Err(w.stopped("Native GPU preview worker pipe read failed"))
@@ -1232,7 +1219,7 @@ priv fn CinemaWarmNativeWorker.open_channel(
     let w = CinemaWarmNativeWorker {
         channel_dir: channel_dir.clone()
         child: move child
-        rx: std.bytes.Bytes.with_capacity(4096u64)
+        watch: engine.WorkerWatch.start(engine.PreviewWorkerPatience.default(), std.perf.now_ns())
         stderr_buf: engine.LogTail.new(), hidden: engine.worker_hidden()
     }
     match w.read_json_line(CINEMA_GPU_STARTUP_TIMEOUT_NS) {
@@ -1272,7 +1259,7 @@ priv fn CinemaWarmNativeWorker.request(
 }
 
 priv fn CinemaWarmNativeWorker.close(move w: CinemaWarmNativeWorker) needs { std.sys.Fs, std.sys.Process } {
-    let CinemaWarmNativeWorker { channel_dir, child, rx: _, stderr_buf: _, hidden: _ } = move w
+    let CinemaWarmNativeWorker { channel_dir, child, watch: _, stderr_buf: _, hidden: _ } = move w
     let _ = try child.write_all(std.bytes.of_str("{\"close\":true}\n").view_of())
     child.close_stdin()
     child.abort()
@@ -2572,7 +2559,8 @@ priv fn CinemaWarmNativeWorker.browser(
     }
     let worker = CinemaWarmNativeWorker {
         channel_dir: dir.clone(), child: move child,
-        rx: std.bytes.Bytes.with_capacity(4096u64), stderr_buf: engine.LogTail.new(), hidden: engine.worker_hidden()
+        watch: engine.WorkerWatch.start(engine.PreviewWorkerPatience.default(), std.perf.now_ns())
+        stderr_buf: engine.LogTail.new(), hidden: engine.worker_hidden()
     }
     let hello = pe_cinema.JObj.new()
     hello.put("op", pe_cinema.jstr("open"))
@@ -2595,7 +2583,7 @@ priv fn CinemaWarmNativeWorker.stop_browser(mut w: CinemaWarmNativeWorker) needs
 }
 
 priv fn CinemaWarmNativeWorker.wait_browser(move w: CinemaWarmNativeWorker, until: u64) needs { std.sys.Process } {
-    let CinemaWarmNativeWorker { channel_dir: _, child, rx: _, stderr_buf: _, hidden: _ } = move w
+    let CinemaWarmNativeWorker { channel_dir: _, child, watch: _, stderr_buf: _, hidden: _ } = move w
     let now = std.perf.now_ns()
     let remaining = if now < until { until - now } else { 1u64 }
     if (try child.wait_within(remaining)) is .Ok(.Some(_)) {
@@ -2639,7 +2627,7 @@ priv fn CinemaWarmNativeWorker.browser_wait(
         }
         let reply = match w.read_json_line(250_000_000u64) {
             .Err(problem) => {
-                if problem.code == "preview_worker_timeout" { continue }
+                if problem.code == "preview_worker_timeout" || problem.code == "preview_worker_stalled" { continue }
                 return .Err(move problem)
             }
             .Ok(v) => move v
@@ -3670,37 +3658,4 @@ test "resolve_preview_paths_json escapes Windows backslash roots as valid JSON" 
     let .Ok(posix_v) = engine.parse_json_obj(posix_out) else { assert false; return }
     let .Some(.List { items: p_items }) = posix_v.get_view("previews") else { assert false; return }
     assert p_items[0u64].as_str() == .Some("/tmp/proj/.engine/previews/a.png")
-}
-
-test "W7-F1 regression: fluid.export honors replace=false atomically on differing files" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess } {
-        let root = "/tmp/pe-w7f1-fluid-export-${std.sys.Process.pid()}-${std.perf.now_ns()}"
-        let _ = try std.sys.Fs.remove_tree(root)
-        defer { let _ = try std.sys.Fs.remove_tree(root) }
-        std.sys.Fs.make_dir_all("${root}/dist") catch { _ => { assert false; return } }
-
-        let b_png = std.bytes.of_str("NEW_PNG_BYTES")
-        let b_json = std.bytes.of_str("{\"edge\":512}")
-        let d_png = pe_codec.digest(b_png.view_of())
-        let d_json = pe_codec.digest(b_json.view_of())
-        let kept = Vec.new<pe_plugin.KeptFile>()
-        kept.push(pe_plugin.KeptFile { format: "png", digest: d_png.clone(), bytes: b_png.clone() })
-        kept.push(pe_plugin.KeptFile { format: "json", digest: d_json.clone(), bytes: b_json.clone() })
-        let out_json = "{\"asset\":\"fire\",\"files\":[{\"path\":\"dist/fire.png\",\"digest\":\"${d_png}\"},{\"path\":\"dist/fire.json\",\"digest\":\"${d_json}\"}]}"
-
-        // Pre-existing differing second file must refuse the entire multi-file export when replace=false
-        std.sys.Fs.write("${root}/dist/fire.json", std.bytes.of_str("PREEXISTING_OTHER")) catch { _ => { assert false; return } }
-        let res_conflict = materialize_plugin_kept_files(root, "fluid.export", out_json, [], kept.view_of(), false)
-        assert res_conflict is .Err(engine.EngineFault { code: "export_exists", .. })
-        // First file must NOT have been partially written!
-        assert !(std.sys.Fs.exists("${root}/dist/fire.png") catch { _ => true })
-
-        // With replace=true, both files publish cleanly
-        let .Ok(w1) = materialize_plugin_kept_files(root, "fluid.export", out_json, [], kept.view_of(), true) else { assert false; return }
-        assert w1.len() == 2u64
-
-        // Re-exporting identical bytes with replace=false succeeds idempotently (0 rewrites)
-        let .Ok(w2) = materialize_plugin_kept_files(root, "fluid.export", out_json, [], kept.view_of(), false) else { assert false; return }
-        assert w2.is_empty()
-    }
 }

@@ -165,10 +165,8 @@ test "store_revisions_branches_three_way_merge_undo_redo_and_checkpoint_rollback
 }
 
 test "store_disk_persistence_and_sealed_checkpoint_roundtrip" {
-    provide { std.sys.SystemFs } {
-        let dir = "/tmp/pe-engine-disk-roundtrip-test"
-        let _ = try std.sys.Fs.remove_tree(dir)
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = test_folder.fresh("disk-roundtrip")
 
         let p = Project.blank("disk-game", "Disk Game")
         let st = ProjectStore.open_in_memory(dir, p, "bob")
@@ -497,9 +495,7 @@ test "live_pe_script_venom_execution_and_hot_reload_against_project_store" {
         std.sys.SystemProcess,
         pe_script.ScriptDlRaw,
     } {
-        let cache_dir = host_temp_dir("pe-engine-live-script-cache")
-        let _ = try std.sys.Fs.remove_tree(cache_dir)
-        defer { let _ = try std.sys.Fs.remove_tree(cache_dir) }
+        let cache_dir = test_folder.fresh("live-cache")
 
         let st = ProjectStore.open_in_memory("/projects/script-demo", Project.blank("script-demo", "Script Demo"), "alice")
         let host = VenomScriptHost.default_v4(cache_dir)
@@ -833,10 +829,8 @@ test "verify_pbt_pack_content_dedup_and_zip_tar_roundtrip" {
 // ---------------------------------------------------------------------------
 
 test "sqlite_wal_store_acid_commits_branches_rollback_and_reopen" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } {
-        let root = "/tmp/pe-engine-test-sqlite-wal"
-        let _ = try std.sys.Fs.remove_tree(root)
-        defer { let _ = try std.sys.Fs.remove_tree(root) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } {
+        let root = test_folder.fresh("sqlite-wal")
 
         let initial = Project.blank("wal-demo", "SQLite WAL Demo")
         let db = match SqliteProjectStore.open(root, .Some(initial), "alice", .Normal) {
@@ -941,10 +935,7 @@ test "clip_wav_png_and_real_ffmpeg_mp4_assembly" {
         assert validate_wav_48k_stereo(resampled.view_of(), 480u64) is .Ok(())
 
         // 2. Pure-Venom RGBA PNG encoding + real ffmpeg H.264 MP4 clip assembly
-        let work = "/tmp/pe-engine-test-clip-mp4"
-        let _ = try std.sys.Fs.remove_tree(work)
-        defer { let _ = try std.sys.Fs.remove_tree(work) }
-        assert (try std.sys.Fs.make_dir_all(work)).is_ok()
+        let work = test_folder.fresh("clip-mp4")
 
         for f in 1u32..7u32 {
             let img = RgbaImage.solid(64u32, 64u32, (f * 35u32).to_u8(), 96u8, (255u32 - f * 30u32).to_u8(), 255u8)
@@ -988,7 +979,7 @@ test "clip_wav_png_and_real_ffmpeg_mp4_assembly" {
 // ---------------------------------------------------------------------------
 
 test "preview_worker_live_subprocess_and_binary_http_framing" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, card_turn.Shared } {
         // Binary HTTP/1.1 Content-Length framing & MIME types
         assert mime_type_for_path("/player_bg.wasm") == "application/wasm"
         assert mime_type_for_path("/web/player.mjs") == "application/javascript; charset=utf-8"
@@ -1017,9 +1008,7 @@ test "preview_worker_live_subprocess_and_binary_http_framing" {
         // Real subprocess preview worker roundtrip if target/native/psychoengine-player is present
         let repo_root = "."
         if discover_native_player_bin(repo_root) is .Some(bin) {
-            let wdir = "/tmp/pe-engine-test-preview-worker"
-            let _ = try std.sys.Fs.remove_tree(wdir)
-            defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+            let wdir = test_folder.fresh("preview-worker")
             let req = PreviewRequest {
                 id: "cap-live-1"
                 session_id: "s_test"
@@ -1034,7 +1023,7 @@ test "preview_worker_live_subprocess_and_binary_http_framing" {
                 camera_eye: [0.0f32, 6.0f32, 14.0f32]
                 camera_target: [0.0f32, 1.0f32, 0.0f32]
             }
-            let resp = match invoke_preview_worker(bin, req) {
+            let resp = match invoke_preview_worker(bin, req, PreviewWorkerPatience.once()) {
                 .Ok(r) => move r
                 .Err(_) => { assert false; return }
             }
@@ -1053,7 +1042,7 @@ test "preview_worker_live_subprocess_and_binary_http_framing" {
 // ---------------------------------------------------------------------------
 
 test "origin_main_browser_layers_hand_tools_jobs_and_harness_fault_parity" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
         // 1. browser_layers.blood (`0af3367f3`)
         assert browser_layers_scene_name("scenery.json") == .Some("initial")
         assert browser_layers_scene_name("levels/a/scenery.json") == .Some("levels/a")
@@ -1102,13 +1091,12 @@ test "origin_main_browser_layers_hand_tools_jobs_and_harness_fault_parity" {
         // 4. jobs.blood forgotten work folder sweep (`10160f553`) + adaptive wait
         assert is_forgotten_work_folder_name("cinema_00112233445566778899aabbccddeeff")
         assert !is_forgotten_work_folder_name("lease_00112233445566778899aabbccddeeff")
-        assert !is_forgotten_work_folder_name("trial-stage")
+        assert is_forgotten_work_folder_name("sweep-swp_50a6ee5dd91efd01") && is_forgotten_work_folder_name("stage-stg_00112233445566778899")
+        assert !is_forgotten_work_folder_name("trial-stage") && !is_forgotten_work_folder_name("job_notes") && !is_forgotten_work_folder_name("light_bake")
         assert adaptive_job_wait_ms(0u64) == 5u64
         assert adaptive_job_wait_ms(2000u64) == 60u64
 
-        let work_root = "/tmp/pe-engine-test-forgotten-work"
-        let _ = try std.sys.Fs.remove_tree(work_root)
-        defer { let _ = try std.sys.Fs.remove_tree(work_root) }
+        let work_root = test_folder.fresh("forgotten-work")
         assert (try std.sys.Fs.make_dir_all("${work_root}/.engine/work/cinema_00112233445566778899aabbccddeeff")).is_ok()
         assert (try std.sys.Fs.make_dir_all("${work_root}/.engine/work/lease_00112233445566778899aabbccddeeff")).is_ok()
         assert (try std.sys.Fs.make_dir_all("${work_root}/.engine/work/trial-stage")).is_ok()
@@ -1353,7 +1341,7 @@ priv fn draft_test_scene() -> Project {
 }
 
 test "a_draft_has_the_id_and_the_files_of_the_whole_build" {
-    provide { pe.ffi.codecs.CodecsRaw, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, pe.ffi.codecs.CodecsRaw, std.sys.SystemFs } {
         let old = draft_test_scene()
         let extra = pe_codec.SortedMap.new<Vec<u8>>()
         let _ = extra.insert("player.js", std.bytes.of_str("export {}"))
@@ -1365,10 +1353,7 @@ test "a_draft_has_the_id_and_the_files_of_the_whole_build" {
         assert is_valid_build_id(base_bundle.build_id)
 
         // parts.b3 binary encode/decode & disk roundtrip
-        let tmp_dir = "/tmp/pe-engine-test-draft-parts"
-        let _ = try std.sys.Fs.remove_tree(tmp_dir)
-        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
-        assert (try std.sys.Fs.make_dir_all(tmp_dir)).is_ok()
+        let tmp_dir = test_folder.fresh("draft-parts")
         assert base_bundle.parts.write_dir(tmp_dir) is .Ok(_)
         let parts = match BuildParts.read_dir(tmp_dir) {
             .Ok(.Some(p)) => move p

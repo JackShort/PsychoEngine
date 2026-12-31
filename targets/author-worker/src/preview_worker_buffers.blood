@@ -1661,24 +1661,27 @@ pub fn PwPathTracer.to_rgba8(pt: PwPathTracer) -> Vec<u8> {
 
 /// Exports one linear `4xf32` pass (`color`, `direct`, `indirect`, `emission`) from the path tracer as zlib `.bin`.
 pub fn PwPathTracer.export_light_pass_zlib(pt: PwPathTracer, pass_name: str) -> Result<Vec<u8>, str> {
-    let n_px = pt.width.to_u64() * pt.height.to_u64()
-    let inv_s = 1.0f32 / pe_math.f32_max(pt.samples.to_f32(), 1.0f32)
-    let raw = Vec.with_capacity<u8>(n_px * 16u64)
-    for i in 0u64..n_px {
-        let c = if pass_name == "color" { pt.sums[i] }
-            else if pass_name == "direct" { pt.direct[i] }
-            else if pass_name == "indirect" { pt.indirect[i] }
-            else if pass_name == "emission" { pt.emission[i] }
-            else { return .Err("the path tracer has no light pass '${pass_name}'") }
-        pw_push_f32_le(mut raw, c[0u64] * inv_s)
-        pw_push_f32_le(mut raw, c[1u64] * inv_s)
-        pw_push_f32_le(mut raw, c[2u64] * inv_s)
-        pw_push_f32_le(mut raw, 1.0f32)
-    }
-    .Ok(std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8))
+    if pass_name == "color" { return .Ok(pw_light_pass_zlib(pt.sums.view_of(), pt.samples)) }
+    if pass_name == "direct" { return .Ok(pw_light_pass_zlib(pt.direct.view_of(), pt.samples)) }
+    if pass_name == "indirect" { return .Ok(pw_light_pass_zlib(pt.indirect.view_of(), pt.samples)) }
+    if pass_name == "emission" { return .Ok(pw_light_pass_zlib(pt.emission.view_of(), pt.samples)) }
+    .Err("the path tracer has no light pass '${pass_name}'")
 }
 
-/// Formats path-tracer status JSON using `pe_path_tracer.format_path_status_json` (+ `denoiseMs`).
+/// The mean of the samples of each pixel as four floats, packed: what a file of `path.pass` holds.
+pub fn pw_light_pass_zlib(sums: [[f32; 4]], samples: u32) -> Vec<u8> {
+    let share = 1.0f32 / pe_math.f32_max(samples.to_f32(), 1.0f32)
+    let raw = Vec.with_capacity<u8>(sums.len * 16u64)
+    for c in sums {
+        pw_push_f32_le(mut raw, c[0u64] * share)
+        pw_push_f32_le(mut raw, c[1u64] * share)
+        pw_push_f32_le(mut raw, c[2u64] * share)
+        pw_push_f32_le(mut raw, 1.0f32)
+    }
+    std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
+}
+
+/// Formats path-tracer status JSON using `pe_path_tracer.format_path_status_json`.
 pub fn PwPathTracer.status_json(pt: PwPathTracer) -> str {
     let pts = pe_path_tracer.sample_path_points(
         pt.sums.view_of(),
@@ -1686,7 +1689,7 @@ pub fn PwPathTracer.status_json(pt: PwPathTracer) -> str {
         std.num.max(pt.samples, 1u32),
         pt.req.points.view_of(),
     )
-    let base = pe_path_tracer.format_path_status_json(
+    pe_path_tracer.format_path_status_json(
         [pt.width, pt.height],
         pt.samples,
         pt.req,
@@ -1697,12 +1700,8 @@ pub fn PwPathTracer.status_json(pt: PwPathTracer) -> str {
         pt.done,
         pt.gaps.view_of(),
         pts.view_of(),
+        if pt.denoised { .Some(pt.denoise_ms) } else { .None },
     )
-    if pt.denoised && base.ends_with("}") {
-        let head = base[0u64..(base.len() - 1u64)]
-        return "${head},\"denoiseMs\":${pt.denoise_ms}}"
-    }
-    base
 }
 
 // ---------------------------------------------------------------------------

@@ -62,7 +62,8 @@ function makeHost(saved = new Map(), resizeAtConnection = null) {
     sample: (items, msg) => items.push(msg),
     errors: [],
     windowDisplay: () => ({ windowMode: 'windowed', windowModes: ['windowed'], windowPending: false, windowError: null }),
-    send: (op, fields) => sent.push({ op, ...fields }),
+    // The code under test runs in a realm of its own, whose objects are never equal to those here.
+    send: (op, fields) => sent.push(structuredClone({ op, ...fields })),
   }
   const api = vm.runInNewContext(
     [
@@ -188,7 +189,7 @@ test('web player supports command("graphics"), command("quality"), and persists 
   assert.equal(api.read().graphics.customized, false)
   assert.equal(saved.get('game.renderer.profile'), 'compact')
   assert.equal(saved.has('game.renderer.graphics'), false)
-  assert.deepEqual(sent.at(-1), { op: 'quality', quality: 'compact' })
+  assert.deepEqual(sent.at(-1), { op: 'quality', quality: 'compact', traces: true })
 
   // Invalid commands report clean errors and leave state intact.
   api.command('quality', { mode: 'extreme' })
@@ -225,7 +226,7 @@ test('live displayControl applies session-scoped settings without polluting loca
   assert.equal(qRes.display.profile, 'high')
   assert.equal(qRes.display.graphics.shadows, 'medium')
   assert.equal(saved.size, 0)
-  assert.deepEqual(sent.at(-1), { op: 'quality', quality: 'high' })
+  assert.deepEqual(sent.at(-1), { op: 'quality', quality: 'high', traces: true })
 
   // Reset restores fixed rendering while leaving automatic quality and cadence independent.
   const reset = api.ctrl.apply({ resetAll: true })
@@ -309,4 +310,33 @@ test('a resize during startup changes the viewport without splitting the worker 
   assert.equal(api.ctrl.read().graphics.ambientOcclusion,'low')
   assert.equal(api.ctrl.apply({quality:'compact'}).display.scale,.72)
   assert.equal(api.ctrl.read().targetHz,90)
+})
+
+test('reflections asked for later open a renderer with rays, once, and only where there can be any', () => {
+  const low = new Map([['game.renderer.graphics', JSON.stringify({ reflections: 'low' })]])
+  const { api, sent } = makeHost(new Map(low))
+  api.command('graphics', { ambientOcclusion: 'low' })
+  assert.deepEqual(sent, [])
+  api.command('graphics', { reflections: 'high' })
+  assert.deepEqual(sent, [{ op: 'output', output: { traces: true } }])
+  assert.equal(api.busy, true)
+  api.command('graphics', { reflections: 'low' })
+  api.command('graphics', { reflections: 'high' })
+  assert.equal(sent.length, 1, 'the scene stays until the renderer opens anew')
+
+  const settings = makeHost(new Map(low))
+  assert.equal(settings.api.ctrl.apply({ reflections: 'high' }).reconnected, true)
+  assert.deepEqual(settings.sent, [{ op: 'output', output: { traces: true } }])
+
+  // One new renderer is enough for a new quality and rays together.
+  const both = makeHost(new Map(low))
+  assert.equal(both.api.ctrl.apply({ quality: 'high', reflections: 'high' }).reconnected, true)
+  assert.deepEqual(both.sent, [{ op: 'quality', quality: 'high', traces: true }])
+  const without = makeHost(new Map(low))
+  without.api.ctrl.apply({ quality: 'high', keepOverrides: true })
+  assert.deepEqual(without.sent, [{ op: 'quality', quality: 'high', traces: false }])
+
+  const compact = makeHost(new Map([...low, ['game.renderer.profile', 'compact']]))
+  compact.api.command('graphics', { reflections: 'high' })
+  assert.deepEqual(compact.sent, [])
 })

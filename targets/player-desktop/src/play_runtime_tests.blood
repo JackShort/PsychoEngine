@@ -3,7 +3,7 @@
 /// GPU Device-Loss Recovery, and Live Editing Player Parity (Rows #14, #15, #17, #21).
 namespace pe_player_desktop
 
-priv fn fixture_root(name: str) -> str needs { std.sys.Fs } {
+fn fixture_root(name: str) -> str needs { std.sys.Fs } {
     let at_root = "tests/fixtures/${name}"
     let found: Option<str> = try std.sys.Fs.read_text("${at_root}/game.json")
     if found is .Some(_) { return at_root }
@@ -56,7 +56,7 @@ test "play_runtime: a_damaged_generation_falls_back_to_the_previous_one with sid
         let root = fixture_root("first-game")
         let read = read_folder(root)
         let .Ok(run) = pe_project.start_game(read, .None) else { assert false; return }
-        let data = fresh_saves("pr-damaged-sidecar")
+        let data = test_folder.fresh("pr-damaged-sidecar")
         let folder = SaveFolder.new(data)
         let sim = run.simulation.clone()
         let s = Saves.new("game", "build-1", sim, SaveFolder.new(data))
@@ -100,21 +100,21 @@ test "play_runtime: a_damaged_generation_falls_back_to_the_previous_one with sid
         assert k3.place is .Some(p3) && p3.generation == 3u64
         let left = s.read_file(sim, "local", 0u64)
         assert left is .Some(before) && before.played.tick == 4u64
-        let _ = try std.sys.Fs.remove_tree(data)
     }
 }
 
 test "play_runtime: save across player restart restores exact tick, digest, sidecar and progress" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
         let root = fixture_root("first-game")
-        let data = fresh_saves("pr-restart-save")
+        let data = test_folder.fresh("pr-restart-save")
         let t0: u64 = 10_000_000_000u64
 
         // 1. Start session #1, advance 18 ticks, save slot `"camp"`, close cleanly.
         let read1 = read_folder(root)
         let proj1 = read1.project.clone_project()
         let s1 = PlaySession.open(root, read1, data, "build-test", t0)
-        assert s1.has_started()
+        defer { PlaySession.release(move s1) }
+        assert s1.has_started() && s1.saving.start() is .Ok(_)
         let dev1 = DeviceInput.new(controls_of(proj1), true)
         let spk1 = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
         s1.begin_sound(mut spk1)
@@ -125,16 +125,16 @@ test "play_runtime: save across player restart restores exact tick, digest, side
         s1.ui.slot_name = "camp"
         s1.ui.notice = "checkpoint alpha"
 
-        let .Ok(kept) = s1.save_slot("camp", t0 + 400_000_000u64) else { assert false; return }
+        let .Ok(kept) = s1.save_slot("camp") else { assert false; return }
         assert kept.slot == "camp" && kept.tick == 18u64
-        assert s1.saves.open("camp") is .Some(fc) && s1.saves.state_file_of("camp", fc) is .Some(_)
+        assert s1.saving.saves({ mut v => match v.open("camp") { .Some(fc) => v.state_file_of("camp", fc) is .Some(_), .None => false } })
 
         // Persist a progress section through the live run's `wish_progress` -> `take_progress`
         if s1.run.take() is .Some(r1) {
             r1.state.play.progress.most = 4096u64
             assert r1.state.play.wish_progress("{\"sections\":{\"purse\":{\"version\":1,\"data\":{\"coins\":42}}}}") is .Ok(())
             assert r1.step() is .Ok(())
-            let _ = s1.progress.sync_run(mut r1, 10_500u64)
+            let _ = s1.progress.sync_run(s1.saving, mut r1, 10_500u64)
             s1.run = .Some(move r1)
         }
         s1.close(mut dev1, t0 + 500_000_000u64)
@@ -144,9 +144,10 @@ test "play_runtime: save across player restart restores exact tick, digest, side
         let read2 = read_folder(root)
         let proj2 = read2.project.clone_project()
         let s2 = PlaySession.open(root, read2, data, "build-test", t0 + 2_000_000_000u64)
+        defer { PlaySession.release(move s2) }
         assert s2.has_started() && s2.tick() == 0u32
         // Stored progress was offered back to the live run on startup!
-        assert s2.progress.progress.offer(true) is .Some(doc) && doc.text().contains("\"coins\":42")
+        assert s2.saving.offer_progress(s2.build, true, false).given is .Some(doc) && doc.text().contains("\"coins\":42")
 
         let spk2 = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
         s2.begin_sound(mut spk2)
@@ -159,24 +160,26 @@ test "play_runtime: save across player restart restores exact tick, digest, side
         let dev2 = DeviceInput.new(controls_of(proj2), true)
         s2.close(mut dev2, t0 + 2_200_000_000u64)
         SoundOutput.close(move spk2)
-        let _ = try std.sys.Fs.remove_tree(data)
     }
 }
 
-test "play_runtime: crash journal rolling ring, periodic sidecar, truncated tail, and restart recovery" {
+test "play_runtime: crash journal lines, periodic sidecar, truncated tail, and restart recovery" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let root = fixture_root("first-game")
-        let data = fresh_saves("pr-crash-journal")
+        let data = test_folder.fresh("pr-crash-journal")
         let read = read_folder(root)
         let .Ok(run) = pe_project.start_game(read, .None) else { assert false; return }
         let saves = Saves.new("first-game", "build-j", run.simulation, SaveFolder.new(data))
         let t0: u64 = 5_000_000_000u64
-        let journal = CrashJournal.new(saves.journal_path(), "build-j", t0)
+        let file = saves.journal_path()
+        let journal = CrashJournal.new(file, "build-j", t0)
+        let saving = Saving.new<world.NoPlugins>(move saves)
+        defer { Saving.close(move saving) }
 
         // Advance 20 ticks -> stretch #1 written after 2 seconds
         assert run.step_n(20u32) is .Ok(20u32)
-        assert journal.keep_run(run, 1u64, "{}", .None, t0 + 2_000_000_000u64, false)
-        assert journal.ring.len() == 1u64 && journal.tick == 20u32
+        assert journal.keep_run(saving, run, 1u64, "{}", .None, t0 + 2_000_000_000u64, false)
+        assert lines_of(file) == 1u64 && journal.tick == 20u32
 
         // Snapshot work can extend the interval beyond one minute. Use
         // the scheduled instant so a busy host also saves tick 45.
@@ -185,15 +188,14 @@ test "play_runtime: crash journal rolling ring, periodic sidecar, truncated tail
         assert run.issue(world.Command.input("move-1", 21u32, 0u32, "{\"move_x\":0.5}")) is .Ok(21u32)
         assert run.step_n(25u32) is .Ok(45u32)
         let crash_digest = run.digest()
-        assert journal.keep_run(run, 2u64, "{\"eye\":[0,4,7]}", .None, checkpoint_ns, false)
-        assert journal.ring.len() == 2u64 && journal.tick == 45u32
-        assert journal.states_written == 2u64 && journal.last_state_tick == 45u32
+        assert journal.keep_run(saving, run, 2u64, "{\"eye\":[0,4,7]}", .None, checkpoint_ns, false)
+        assert lines_of(file) == 2u64 && journal.tick == 45u32
 
         // Simulate abrupt crash mid-write by appending a truncated JSON line to the journal file!
-        let existing = std.sys.Fs.read_text(saves.journal_path()) catch { _ => "" }
+        let existing = std.sys.Fs.read_text(file) catch { _ => "" }
         assert !existing.is_empty()
         let corrupted = "${existing}{\"version\":1,\"ticks\":99,\"trunc"
-        let _ = try std.sys.Fs.write(saves.journal_path(), std.bytes.of_str(corrupted))
+        let _ = try std.sys.Fs.write(file, std.bytes.of_str(corrupted))
 
         // Restart with a fresh `Saves` & `CrashJournal` -> `take` recovers tick 45 + moves sidecar!
         let saves2 = Saves.new("first-game", "build-j", run.simulation, SaveFolder.new(data))
@@ -212,10 +214,13 @@ test "play_runtime: crash journal rolling ring, periodic sidecar, truncated tail
         assert loaded.sidecar_verified
 
         // Clean `end` removes journal files cleanly
-        let _ = journal2.keep_run(run2, 3u64, "{}", .None, checkpoint_ns + 10_000_000_000u64, true)
-        journal2.end(.None, checkpoint_ns + 11_000_000_000u64)
-        assert !(std.sys.Fs.exists(saves2.journal_path()) catch { _ => false })
-        let _ = try std.sys.Fs.remove_tree(data)
+        let saving2 = Saving.new<world.NoPlugins>(move saves2)
+        defer { Saving.close(move saving2) }
+        assert run2.step_n(5u32) is .Ok(_)
+        assert journal2.keep_run(saving2, run2, 3u64, "{}", .None, checkpoint_ns + 10_000_000_000u64, true)
+        assert lines_of(file) == 1u64
+        journal2.end(saving2, .None, checkpoint_ns + 11_000_000_000u64)
+        assert !(std.sys.Fs.exists(file) catch { _ => false })
     }
 }
 
@@ -284,7 +289,7 @@ test "play_runtime: DeviceInput families, glyphs, custom keybindings persistence
         assert dev.rebind("record", "KeyR") is .Ok(())
         assert dev.binding_glyph("record") == "R"
 
-        let data = fresh_saves("pr-bindings")
+        let data = test_folder.fresh("pr-bindings")
         let folder = SaveFolder.new(data)
         assert dev.save_bindings(folder, "testgame")
         let dev2 = DeviceInput.new(plan.clone_plan(), true)
@@ -297,7 +302,6 @@ test "play_runtime: DeviceInput families, glyphs, custom keybindings persistence
         let pulses: [world.RumbleState; 1] = [world.RumbleState { seat: 0u32, low: 0.8f32, high: 0.4f32, remaining_ticks: 10u32 }]
         let _ = dev2.apply_rumble(pulses)
         dev2.stop_rumble()
-        let _ = try std.sys.Fs.remove_tree(data)
     }
 }
 
@@ -352,13 +356,12 @@ test "play_runtime: PlayerUi pause menu, settings persistence, TextEntry, clipbo
         settings.sound.volume = 0.45f64
         settings.rumble_enabled = false
         settings.window_mode = .Borderless
-        let data = fresh_saves("pr-settings")
+        let data = test_folder.fresh("pr-settings")
         let folder = SaveFolder.new(data)
         assert settings.save(folder, "first-game")
         let reloaded = PlayerSettings.load(folder, "first-game", .Null)
         assert !reloaded.sound.on && std.f64.abs(reloaded.sound.volume - 0.45f64) < 0.001f64
         assert !reloaded.rumble_enabled && reloaded.window_mode == .Borderless
-        let _ = try std.sys.Fs.remove_tree(data)
     }
 }
 
@@ -393,8 +396,8 @@ test "play_runtime: GpuRecovery allows 2 recoveries, resets after 60s, and gives
 
 test "play_runtime: ShownScene live RunningScene interpolation and real UI overlay pass" {
     provide {
-        std.sys.SystemFs,
         pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
         pe.ffi.wgpu.MetalVramObjc,
         objc.Runtime,
         objc.TryRuntime,
@@ -703,9 +706,7 @@ test "play_runtime: LiveSession takes other scripts between two ticks, or leaves
 
 test "play_runtime: LiveSession plays a compiled script, changes it and goes back" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
-        let tmp = "${test_temp_dir()}/pe-test-live-session-typed"
-        let _ = try std.sys.Fs.remove_tree(tmp)
-        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let tmp = test_folder.fresh("live-session-typed")
         assert typed_live_fixture("${tmp}/a", "1i64") && typed_live_fixture("${tmp}/b", "7i64")
         assert typed_live_fixture("${tmp}/bad", "invalid.no_such_function()")
         let session = LiveSession.new()

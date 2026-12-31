@@ -510,28 +510,37 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
 /// Bind saves, progress and the next journal segment to the edition the
 /// player is actually running. Preserve memory-only saves for a later undo.
 priv fn adopt_live_edition(mut s: PlaySession, simulation: str) needs { std.sys.Fs } {
-    s.progress.progress.book.build = s.build.clone()
-    if s.journal.build!=s.build || s.saves.simulation!=simulation {
+    s.progress.build = s.build.clone()
+    // What was asked for belongs to the edition that is left.
+    s.finish_saves()
+    let same = s.saving.saves({ mut v => v.simulation==simulation })
+    if s.journal.build!=s.build || !same {
         s.journal.build = s.build.clone()
         s.journal.restart(std.perf.now_ns())
     }
-    if s.saves.simulation!=simulation {
-        let next = Saves.new(s.game_id,s.build,simulation,SaveFolder.new(s.data_dir))
-        for i in 0u64..s.live_saves.len() {
-            if s.live_saves[i].simulation==simulation {
-                if (try s.live_saves.remove(i)) is .Ok(held) { next = move held }
-                break
-            }
-        }
-        let old = std.mem.replace(mut s.saves,move next)
-        if old.memory.len()>0u64 || !old.refused.is_empty() { s.live_saves.push(move old) }
-        s.other_saves=s.saves.others()
-        s.slot_available = false
-        s.last_saved_tick = .None
-        if s.saves.open("local") is .Some(slot) {
-            s.slot_available = true
-            s.last_saved_tick = .Some(slot.played.tick)
+    if !same {
+        let edition = s.saves_of(simulation)
+        s.saving.swap(mut edition)
+        // These are the ones of the edition that was left.
+        if edition.memory.len()>0u64 || !edition.refused.is_empty() { s.live_saves.push(move edition) }
+        s.other_saves = s.saving.saves({ mut v => v.others() })
+        s.last_saved_tick = s.saving.saves({ mut v => v.tick_of("local") })
+        s.slot_available = s.last_saved_tick is .Some(_)
+    }
+    s.saves_belong_to(s.build.clone())
+}
+
+/// The saves of an edition: those that were put aside when it was left, or what is on disk.
+priv fn PlaySession.saves_of(mut s: PlaySession, simulation: str) -> Saves needs { std.sys.Fs } {
+    for i in 0u64..s.live_saves.len() {
+        if s.live_saves[i].simulation==simulation {
+            if (try s.live_saves.remove(i)) is .Ok(held) { return move held }
+            break
         }
     }
-    s.saves.build = s.build.clone()
+    Saves.new(s.game_id,s.build,simulation,SaveFolder.new(s.data_dir))
+}
+
+priv fn PlaySession.saves_belong_to(s: PlaySession, build: str) {
+    s.saving.saves({ mut v => v.belong_to(build) })
 }

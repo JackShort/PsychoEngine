@@ -447,13 +447,87 @@ priv fn epoch_of(row: std.json.Cursor) -> Result<RecordingEpoch, str> fails { st
     .Ok(move e)
 }
 
+/// How much text a part of `WrittenText` holds before the next one begins
+priv const WRITTEN_PART: u64 = 32_768u64
+
+/// Text that only ever grows, in parts. A full part never changes again and is shared by every copy, so
+/// a copy costs a count for each part and the part that is not full yet, however long the text is.
+struct WrittenText {
+    full: Vec<std.Cow<std.bytes.Bytes>>
+    last: JsonBuf
+    len: u64
+}
+
+fn WrittenText.new() -> WrittenText {
+    WrittenText { full: Vec.new<std.Cow<std.bytes.Bytes>>(), last: JsonBuf.with_capacity(512u64), len: 0u64 }
+}
+
+fn WrittenText.keep(t: WrittenText) -> WrittenText {
+    WrittenText { full: t.full.clone(), last: JsonBuf { bytes: t.last.bytes.clone() }, len: t.len }
+}
+
+/// Counts what was written to `last` from `from` on, and closes the part if it is full.
+priv fn WrittenText.grown(mut t: WrittenText, from: u64) {
+    let end = t.last.bytes.len()
+    t.len += end - from
+    if end < WRITTEN_PART { return }
+    let part = std.mem.replace(mut t.last, JsonBuf.with_capacity(WRITTEN_PART + 1024u64))
+    t.full.push(std.Cow.new(move part.bytes))
+}
+
+priv fn WrittenText.push_to(t: WrittenText, mut out: std.bytes.Bytes) {
+    for i in 0u64..t.full.len() { out.push_bytes(t.full[i].view().view_of()) }
+    out.push_bytes(t.last.bytes.view_of())
+}
+
+priv fn WrittenText.hash_to(t: WrittenText, mut h: pe_codec.Blake3Hasher) {
+    for i in 0u64..t.full.len() { h.update(t.full[i].view().view_of()) }
+    h.update(t.last.bytes.view_of())
+}
+
+/// Writes the text from the start of `out` on, which has room for it.
+priv fn WrittenText.copy_to(t: WrittenText, mut out: [u8]) {
+    let at = 0u64
+    for i in 0u64..t.full.len() {
+        let part = t.full[i].view().view_of()
+        let _ = std.slice.copy_bytes(mut out[at..at + part.len()], part)
+        at += part.len()
+    }
+    let rest = t.last.bytes.view_of()
+    if !rest.is_empty() { let _ = std.slice.copy_bytes(mut out[at..at + rest.len()], rest) }
+}
+
 /// An optional serialization of the committed prefix. It never owns the
 /// commands or determines the replay state. Forks can rebuild it on demand.
 struct WrittenInputs {
     head: str
-    body: JsonBuf
+    body: WrittenText
     count: u64
     hash: pe_codec.Blake3Hasher
+}
+
+/// The text of a tape and the commands that are not in it yet, for `Run.keep`
+struct KeptTape {
+    written: Vec<WrittenInputs>
+    pending: Vec<Command>
+}
+
+/// The commands that `written` does not have yet
+priv fn Tape.pending(t: Tape) -> [Command] from { t } {
+    let from = if t.written.is_empty() { 0u64 } else { std.num.min(t.written[0u64].count, t.commands.len()) }
+    t.commands.view_of()[from..]
+}
+
+fn Tape.keep(t: Tape) -> KeptTape {
+    let written = Vec.new<WrittenInputs>()
+    if !t.written.is_empty() {
+        let w = t.written[0u64]
+        written.push(WrittenInputs { head: w.head.clone(), body: w.body.keep(), count: w.count, hash: w.hash.clone() })
+    }
+    let rest = t.pending()
+    let pending = Vec.with_capacity<Command>(rest.len())
+    for i in 0u64..rest.len() { pending.push(rest[i].clone_cmd()) }
+    KeptTape { written: move written, pending: move pending }
 }
 
 fn Tape.unwrite_after(mut t: Tape, count: u64) {
@@ -469,52 +543,56 @@ fn Run.write_inputs<M, P>(mut r: Run<M, P>, tick: u32) {
         let head = out.into_str()
         let hash = pe_codec.Blake3Hasher.new()
         hash.update_str(head)
-        r.inputs.written.push(WrittenInputs { head: move head, hash: move hash, count: 0u64, body: JsonBuf.with_capacity(512u64) })
+        r.inputs.written.push(WrittenInputs { head: move head, hash: move hash, count: 0u64, body: WrittenText.new() })
     }
     r.inputs.written[0u64].append(r.inputs.commands.view_of(), end)
 }
 
 priv fn WrittenInputs.append(mut w: WrittenInputs, commands: [Command], end: u64) {
     if end <= w.count { return }
-    let start = w.body.bytes.len()
+    let start = w.body.last.bytes.len()
     for i in w.count..end {
-        if i != 0u64 { w.body.push_byte(44u8) }
-        push_command(mut w.body, commands[i])
+        if i != 0u64 { w.body.last.push_byte(44u8) }
+        push_command(mut w.body.last, commands[i])
     }
-    w.hash.update(w.body.bytes.view_of()[start..])
+    w.hash.update(w.body.last.bytes.view_of()[start..])
+    w.body.grown(start)
     w.count = end
 }
 
+/// `first`: no command comes before these.
 @cold
-priv fn push_pending_commands(commands: [Command], from: u64, mut out: JsonBuf) {
-    for i in from..commands.len() {
-        if i != 0u64 { out.push_byte(44u8) }
-        push_command(mut out, commands[i])
+priv fn push_pending_commands(pending: [Command], first: bool, mut out: JsonBuf) {
+    for i in 0u64..pending.len() {
+        if !first || i != 0u64 { out.push_byte(44u8) }
+        push_command(mut out, pending[i])
     }
 }
 
 /// Writes the exact recording JSON UTF-8 bytes directly into a reusable `Bytes` buffer,
 /// avoiding fresh allocation and UTF-8 re-validation on every save.
 fn SavedRecording.tape_bytes_into(r: SavedRecording, t: Tape, mut buf: std.bytes.Bytes) {
-    let written = if t.written.is_empty() { 0u64 } else { t.written[0u64].count }
-    let bytes = if written == 0u64 { 0u64 } else { t.written[0u64].body.bytes.len() }
-    let need = 512u64 + bytes + (t.commands.len() - written) * 128u64
+    r.parts_into(t.written.view_of(), t.pending(), mut buf)
+}
+
+/// `written` holds one text or none, and `pending` the commands after it.
+priv fn SavedRecording.parts_into(r: SavedRecording, written: [WrittenInputs], pending: [Command], mut buf: std.bytes.Bytes) {
+    let none = written.is_empty() || written[0u64].count == 0u64
+    let bytes = if none { 0u64 } else { written[0u64].body.len }
+    let need = 512u64 + bytes + pending.len() * 128u64
     buf.clear()
     buf.reserve(need)
     let out = JsonBuf { bytes: std.mem.replace(mut buf, std.bytes.Bytes.new()) }
     r.push_head(mut out)
     let same = false
-    if written != 0u64 {
-        let cache = t.written[0u64]
-        let hb: [u8] = cache.head
+    if !none {
+        let hb: [u8] = written[0u64].head
         same = std.bytes.eq(hb, out.bytes.view_of())
-        out.bytes.push_bytes(cache.body.bytes.view_of())
+        written[0u64].body.push_to(mut out.bytes)
     }
     let hashed = if same { out.bytes.len() } else { 0u64 }
-    let hash = if same { t.written[0u64].hash.clone() } else { pe_codec.Blake3Hasher.new() }
-    if written < t.commands.len() {
-        push_pending_commands(t.commands.view_of(), written, mut out)
-    }
+    let hash = if same { written[0u64].hash.clone() } else { pe_codec.Blake3Hasher.new() }
+    if !pending.is_empty() { push_pending_commands(pending, none, mut out) }
     r.push_tail(mut out)
     hash.update(out.bytes.view_of()[hashed..])
     hash.update_str("\"\"}")
@@ -527,7 +605,7 @@ fn SavedRecording.tape_bytes_into(r: SavedRecording, t: Tape, mut buf: std.bytes
 priv fn hash_recording_full(head_bytes: [u8], t: Tape, body_len: u64, suffix_body: [u8]) -> str {
     let h = pe_codec.Blake3Hasher.new()
     h.update(head_bytes)
-    if body_len > 0u64 { h.update(t.written[0u64].body.bytes.view_of()) }
+    if body_len > 0u64 { t.written[0u64].body.hash_to(mut h) }
     h.update(suffix_body)
     h.update_str("\"\"}")
     h.finish_hex()
@@ -545,9 +623,7 @@ priv fn fill_save_fallback(
     fallback.clear()
     fallback.reserve(total)
     fallback.push_bytes(head_bytes)
-    if body_len > 0u64 {
-        fallback.push_bytes(t.written[0u64].body.bytes.view_of())
-    }
+    if body_len > 0u64 { t.written[0u64].body.push_to(mut fallback) }
     fallback.push_bytes(suffix_all)
     (total, false)
 }
@@ -563,15 +639,13 @@ fn SavedRecording.tape_bytes_direct_or_buf(
     mut fallback: std.bytes.Bytes,
 ) -> (u64, bool) {
     let written = if t.written.is_empty() { 0u64 } else { t.written[0u64].count }
-    let body_len = if written == 0u64 { 0u64 } else { t.written[0u64].body.bytes.len() }
-    let pending = if t.commands.len() > written { t.commands.len() - written } else { 0u64 }
+    let body_len = if written == 0u64 { 0u64 } else { t.written[0u64].body.len }
+    let pending = t.pending()
 
-    let scratch = JsonBuf.with_capacity(512u64 + r.epochs.len() * 256u64 + pending * 128u64)
+    let scratch = JsonBuf.with_capacity(512u64 + r.epochs.len() * 256u64 + pending.len() * 128u64)
     r.push_head(mut scratch)
     let head_len = scratch.bytes.len()
-    if pending > 0u64 {
-        push_pending_commands(t.commands.view_of(), written, mut scratch)
-    }
+    if !pending.is_empty() { push_pending_commands(pending, written == 0u64, mut scratch) }
     r.push_tail(mut scratch)
 
     let pre = scratch.bytes.view_of()
@@ -607,7 +681,7 @@ fn SavedRecording.tape_bytes_direct_or_buf(
         pos = head_len
     }
     if body_len > 0u64 {
-        let _ = std.slice.copy_bytes(mut out[pos..pos + body_len], t.written[0u64].body.bytes.view_of())
+        t.written[0u64].body.copy_to(mut out[pos..pos + body_len])
         pos += body_len
     }
     if !suffix_out.is_empty() {
@@ -633,6 +707,12 @@ pub fn Run.recording_bytes_direct_or_buf<M: GameplayModule, P: PluginSet>(
 fn SavedRecording.tape_text(r: SavedRecording, t: Tape) -> str {
     let buf = std.bytes.Bytes.new()
     r.tape_bytes_into(t, mut buf)
+    buf.into_str_lossy()
+}
+
+fn SavedRecording.kept_text(r: SavedRecording, t: KeptTape) -> str {
+    let buf = std.bytes.Bytes.new()
+    r.parts_into(t.written.view_of(), t.pending.view_of(), mut buf)
     buf.into_str_lossy()
 }
 
@@ -677,7 +757,7 @@ test "SavedRecording.tape_bytes_direct_or_buf matches tape_bytes_into across cac
     let head = head_buf.into_str()
     let hash = pe_codec.Blake3Hasher.new()
     hash.update_str(head)
-    let wi = WrittenInputs { head: move head, hash: move hash, count: 0u64, body: JsonBuf.with_capacity(256u64) }
+    let wi = WrittenInputs { head: move head, hash: move hash, count: 0u64, body: WrittenText.new() }
     wi.append(tape.commands.view_of(), 2u64)
     tape.written.push(move wi)
 

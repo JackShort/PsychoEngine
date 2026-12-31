@@ -1,12 +1,8 @@
 /// What a save writes, and that a restart finds the same state again.
 namespace engine
 
-const SAVING_DIR: str = "/tmp/pe-engine-test-saving"
-
-fn saving_project(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
-    let root = "${SAVING_DIR}/${name}"
-    let _ = try std.sys.Fs.remove_tree(root)
-    assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+fn saving_project(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let root = test_folder.fresh("saving-${name}")
     assert write_project_dir(root, Project.blank("demo", "Demo")) is .Ok(_)
     root
 }
@@ -40,10 +36,10 @@ fn rename(mut st: ProjectStore, sess: Session, mut p: Project, name: str) -> Res
 }
 
 test "a change writes as much after a thousand revisions as after ten" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(writes_only_the_change()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(writes_only_the_change()) }
 }
 
-fn writes_only_the_change() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn writes_only_the_change() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = saving_project("thousand")
     let db = open_saved(root)?
     let (sess, _) = db.store.open_session("alice", .Some("main"), "main", all_rights(), all_rights())?
@@ -92,10 +88,10 @@ fn branches_of(journal: str) -> str {
 }
 
 test "undo and redo go on after a restart" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(keeps_undo_and_redo()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(keeps_undo_and_redo()) }
 }
 
-fn keeps_undo_and_redo() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn keeps_undo_and_redo() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let db = open_saved(saving_project("undo"))?
     let (sess, _) = db.store.open_session("alice", .Some("main"), "main", all_rights(), all_rights())?
     let start = db.store.branch_head("main")?
@@ -125,10 +121,10 @@ fn keeps_undo_and_redo() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.s
 }
 
 test "a saved change that is taken back is gone after a restart" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(forgets_what_was_taken_back()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(forgets_what_was_taken_back()) }
 }
 
-fn forgets_what_was_taken_back() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn forgets_what_was_taken_back() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let db = open_saved(saving_project("back"))?
     let (sess, _) = db.store.open_session("alice", .Some("main"), "main", all_rights(), all_rights())?
     let p = db.store.read_revision(db.store.branch_head("main")?)?
@@ -158,10 +154,10 @@ fn forgets_what_was_taken_back() -> Result<(), EngineFault> needs { std.sys.Fs, 
 }
 
 test "a committed stage, a closed session and a receipt are saved" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(saves_the_other_rows()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(saves_the_other_rows()) }
 }
 
-fn saves_the_other_rows() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn saves_the_other_rows() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let db = open_saved(saving_project("others"))?
     let (sess, _) = db.store.open_session("alice", .Some("new"), "main", all_rights(), all_rights())?
     let head = db.store.branch_head(sess.branch)?
@@ -197,10 +193,10 @@ fn journal_count(db: SqliteProjectStore) -> Result<u64, EngineFault> needs { pe.
 }
 
 test "journal keeps only new pieces and reads every revision after restart" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(journal_roundtrip()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(journal_roundtrip()) }
 }
 
-fn journal_roundtrip() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn journal_roundtrip() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = saving_project("large-pieces")
     let db = open_saved(root)?
     let (sess, _) = db.open_session("alice", .Some("main"), "main", all_rights(), all_rights())?
@@ -233,10 +229,10 @@ fn journal_roundtrip() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sql
 }
 
 test "journal compact upgrades whole trees once and detects missing or corrupt pieces" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(journal_upgrade()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(journal_upgrade()) }
 }
 
-fn journal_upgrade() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn journal_upgrade() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = saving_project("old-pieces")
     let db = open_saved(root)?
     let data = journal_sample(160000u64)

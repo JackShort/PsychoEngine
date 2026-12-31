@@ -1,0 +1,362 @@
+/// What was played, on disk while the game runs. A trap, a fault in native code, a forced end or a power
+/// cut leaves nobody to ask for the state. The next start makes the `recovery` save from this.
+///
+/// Each line holds a stretch of the recording. `CrashJournal` says when one is due and takes it from the
+/// game. The writer of `Saving` turns it into text and puts it into the file (`JournalFile`), and the file
+/// goes when the game ends in order. Beside it lies one state of the run, not much older than a minute, so
+/// that the recovery opens without a replay of all that was played. Without one that fits, the inputs
+/// alone still do.
+namespace pe_player_desktop
+
+/// The most that an end without a word can cost: 1 second of play.
+pub const JOURNAL_EVERY_NS: u64 = 1_000_000_000u64
+/// How long a state beside the journal is good for: 60 seconds.
+pub const JOURNAL_STATE_NS: u64 = 60_000_000_000u64
+
+/// When the next line of the journal (`storage/game.<game>.journal.jsonl`) is due, and what it needs to know
+/// of the lines before it. It is on the thread of the game and never waits for the disk.
+pub struct CrashJournal {
+    pub path: str
+    pub build: str
+    /// The current run has no line in the journal yet.
+    pub fresh: bool
+    /// Last tick handed to the journal.
+    pub tick: u32
+    /// Last camera JSON handed to the journal. A line has one only when it changed.
+    camera: str
+    /// Next time (ns) a journal stretch is due.
+    pub due_ns: u64
+    /// Next time (ns) a sidecar state snapshot is due.
+    pub state_due_ns: u64
+}
+
+/// What starts a new journal, which takes the place of the one before.
+struct JournalStart {
+    path: str
+    build: str
+    /// The tick at which the run took up a recovery
+    resumed: Option<u64>
+}
+
+/// What was played since the note before. One line of the file.
+struct JournalNote {
+    begins: Option<JournalStart>
+    stretch: world.SavedRecording
+    next_id: u64
+    camera: Option<str>
+}
+
+pub fn CrashJournal.new(path: str, build: str, now_ns: u64) -> CrashJournal {
+    CrashJournal {
+        path: path.clone()
+        build: build.clone()
+        fresh: true
+        tick: 0u32
+        camera: "null"
+        due_ns: now_ns
+        state_due_ns: now_ns
+    }
+}
+
+/// Another run has begun, or this one rewound to an earlier tick.
+pub fn CrashJournal.restart(mut j: CrashJournal, now_ns: u64) {
+    j.fresh = true
+    j.tick = 0u32
+    j.camera = "null"
+    j.due_ns = now_ns
+    // The run may have a long way behind it, so its first state does not wait either.
+    j.state_due_ns = now_ns
+}
+
+/// The run needs no crash recovery: it ended cleanly, or a save covers all of it.
+/// If `move_state_to` is `.Some(target)`, the journal's sidecar `.state` moves beside that save.
+pub fn CrashJournal.end<P: world.PluginSet + std.Storable>(mut j: CrashJournal, saving: Saving<P>, move move_state_to: Option<StateFile>, now_ns: u64) needs { std.sys.Fs } {
+    j.restart(now_ns)
+    saving.forget(j.path, move move_state_to)
+}
+
+/// Whether `keep_run` has something to do at this tick.
+pub fn CrashJournal.is_due(j: CrashJournal, tick: u32, now_ns: u64) -> bool {
+    tick != j.tick && (now_ns >= j.due_ns || tick < j.tick)
+}
+
+/// Hands over the stretch played since `j.tick` if one is due (once per second or when `force` is true),
+/// and a copy of the state once in a while. True if there was a stretch.
+pub fn CrashJournal.keep_run<M: world.GameplayModule, P: world.PluginSet + std.Storable>(
+    mut j: CrashJournal,
+    saving: Saving<P>,
+    run: world.Run<M, P>,
+    next_id: u64,
+    camera_json: str,
+    resumed: Option<u64>,
+    now_ns: u64,
+    force: bool,
+) -> bool needs { std.sys.Fs } {
+    let tick = run.state.tick
+    if tick < j.tick { j.restart(now_ns) }
+    if tick == j.tick || (!force && now_ns < j.due_ns) { return false }
+    // Somebody took the file away. The next one has all of the run again.
+    if saving.lost_journal() { j.restart(now_ns) }
+    j.due_ns = now_ns + JOURNAL_EVERY_NS
+    let first = j.fresh
+    j.fresh = false
+    let camera = if camera_json.is_empty() || !pe_stage.is_one_json(camera_json) { "null" } else { camera_json.clone() }
+    let changed = first || camera != j.camera
+    if changed { j.camera = camera.clone() }
+    saving.note(JournalNote {
+        begins: if first { .Some(JournalStart { path: j.path.clone(), build: j.build.clone(), resumed }) } else { .None }
+        stretch: run.stretch(j.tick)
+        next_id
+        camera: if changed { .Some(move camera) } else { .None }
+    })
+    j.tick = tick
+    if now_ns >= j.state_due_ns {
+        let start = std.perf.now_ns()
+        let kept = run.keep()
+        let took_ns = std.perf.now_ns() - start
+        // A large state takes longer, and then the next one waits longer: a minute for each millisecond.
+        j.state_due_ns = now_ns + std.num.max(std.u64.saturating_mul(took_ns, 60_000u64), JOURNAL_STATE_NS)
+        saving.keep(j.path, j.build, move kept)
+    }
+    true
+}
+
+fn JournalNote.line(n: JournalNote) -> str {
+    let stretch = n.stretch.text()
+    let jb = world.JsonBuf.with_capacity(stretch.len() + 192u64)
+    jb.push_raw("{\"record\":")
+    jb.push_raw(stretch)
+    jb.push_raw(",\"nextId\":")
+    jb.push_u64(n.next_id)
+    if n.camera is .Some(camera) {
+        jb.push_raw(",\"camera\":[")
+        jb.push_raw(camera)
+        jb.push_raw("]")
+    }
+    if n.begins is .Some(start) {
+        jb.push_raw(",\"build\":")
+        jb.push_str(start.build)
+        if start.resumed is .Some(from) {
+            jb.push_raw(",\"resumed\":")
+            jb.push_u64(from)
+        }
+    }
+    jb.push_raw("}\n")
+    jb.into_str()
+}
+
+/// The file of the journal, for the one who writes it. Lines are added at its end. What an earlier try
+/// left there of a line is overwritten, so all but its last line is always whole.
+struct JournalFile {
+    /// Empty while no run has a journal
+    path: str = ""
+    /// The file is the one of this run. Before that it may still be the one of the run before.
+    begun: bool = false
+    /// Its length up to the end of the last whole line
+    whole: u64 = 0u64
+    /// Lines that the disk did not take. They come first the next time.
+    owed: str = ""
+}
+
+/// Adds lines. False if the file is not there any more or lost some of its text: then only a new
+/// journal helps.
+fn JournalFile.add(mut f: JournalFile, notes: [JournalNote]) -> bool needs { std.sys.Fs } {
+    for i in 0u64..notes.len() {
+        if notes[i].begins is .Some(start) {
+            f = JournalFile { path: start.path.clone() }
+            // The state of the run before does not fit this one.
+            StateFile.beside(f.path).remove()
+        }
+        if !f.path.is_empty() { f.owed.push(notes[i].line()) }
+    }
+    if f.path.is_empty() || f.owed.is_empty() { return true }
+    let bytes: [u8] = f.owed
+    // The next start would not read a longer one. This one stays as it is.
+    if f.whole + bytes.len() >= LONGEST_FILE { f.owed = ""; return true }
+    let there = true
+    if !f.begun {
+        // The old journal stays until the new one is complete.
+        let made = (try std.sys.Fs.make_dir_all(parent_dir_of(f.path))).is_ok()
+        if !made || (try std.sys.Fs.write(f.path, std.bytes.of_str(f.owed))).is_err() { return true }
+        f.begun = true
+    } else {
+        match append_lines(f.path, f.whole, bytes) {
+            .Written => {}
+            .Refused => return true
+            .Gone => there = false
+        }
+    }
+    if there {
+        f.whole += bytes.len()
+        f.owed = ""
+    } else { f = JournalFile {} }
+    there
+}
+
+/// Whether every line is on disk that a state of this journal would build on.
+fn JournalFile.takes_state(f: JournalFile, path: str) -> bool { f.begun && f.owed.is_empty() && f.path == path }
+
+@derive(Copy)
+priv enum LinesAdded {
+    Written
+    /// The disk did not take them, and the file has its whole lines still.
+    Refused
+    /// The file is missing or shorter than it was.
+    Gone
+}
+
+priv fn append_lines(path: str, at: u64, bytes: [u8]) -> LinesAdded needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite) catch { _ => return .Gone }
+    let done = add_at(fd, at, bytes) catch { _ => .Refused }
+    let _ = try std.sys.Fs.close(move fd)
+    done
+}
+
+priv fn add_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> LinesAdded needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    if size < at { return .Gone }
+    // The rest of a line that broke off
+    if size > at { std.sys.Fs.truncate(fd, at)? }
+    let _ = std.sys.Fs.write_at(fd, at, bytes)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    .Written
+}
+
+/// Parsed single line of a crash journal.
+priv struct ParsedJournalLine {
+    record: world.SavedRecording
+    next_id: u64
+    build: Option<str>
+    camera: Option<str>
+    resumed: Option<u64>
+}
+
+priv fn parse_journal_line(line: str) -> Option<ParsedJournalLine> {
+    if line.is_empty() { return .None }
+    let parsed = journal_line_of(line) catch { _ => .None }
+    parsed
+}
+
+priv fn journal_line_of(line: str) -> Option<ParsedJournalLine> fails { std.json.Bad } {
+    let all: [u8] = line
+    let c = std.json.Cursor.new(all)
+    let rec_text: Option<str> = .None
+    let next_id: Option<u64> = .None
+    let build: Option<str> = .None
+    let camera: Option<str> = .None
+    let resumed: Option<u64> = .None
+    while c.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        if name == "record" {
+            rec_text = .Some(std.text.from_utf8_lossy(f.value.raw()?))
+        } else if name == "nextId" {
+            next_id = .Some(f.value.as_u64()?)
+        } else if name == "build" {
+            if !(f.value.kind()? is .Null) { build = .Some(f.value.as_str()?) }
+        } else if name == "camera" {
+            // Encoded as `[cameraVal]` so `null` is distinguished from omitted.
+            let arr = f.value
+            if arr.next_elem()? is .Some(first) {
+                camera = .Some(std.text.from_utf8_lossy(first.raw()?))
+            }
+        } else if name == "resumed" {
+            if !(f.value.kind()? is .Null) { resumed = .Some(f.value.as_u64()?) }
+        }
+    }
+    if !c.at_end() { return .None }
+    let (.Some(rt), .Some(nid)) = (rec_text, next_id) else { return .None }
+    let .Ok(rec) = world.read_recording(rt) else { return .None }
+    .Some(ParsedJournalLine { record: move rec, next_id: nid, build, camera, resumed })
+}
+
+/// Turns what an ungraceful exit left in `j.path` into a verified `recovery` save (up to its
+/// last whole line), moves any sidecar `.state` file alongside it, and cleans up the journal.
+/// Returns `true` if a new recovery save was promoted from the journal.
+pub fn CrashJournal.take(j: CrashJournal, mut saves: Saves) -> bool needs { std.sys.Fs } {
+    let side = StateFile.beside(j.path)
+    let raw = match try std.sys.Fs.read_regular_bounded(j.path, LONGEST_FILE - 1u64) {
+        .Ok(b) => move b
+        .Err(_) => {
+            // Either missing or oversized (>= LONGEST_FILE).
+            let _ = try std.sys.Fs.remove(j.path)
+            return false
+        }
+    }
+
+    let next_id: u64 = 1u64
+    let camera: str = "null"
+    let resumed: Option<u64> = .None
+    let own = false
+    let first_line = true
+    let records = Vec.new<world.SavedRecording>()
+
+    let bytes = raw.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len() {
+        let at_end = i == bytes.len()
+        if !at_end && bytes[i] != 10u8 {
+            i += 1u64
+            continue
+        }
+        let end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+        if end > start {
+            let line_str = std.text.from_utf8_slice(bytes[start..end]) catch { _ => break }
+            let .Some(parsed) = parse_journal_line(line_str) else { break }
+            if first_line {
+                own = parsed.build == .Some(j.build.clone())
+                first_line = false
+            }
+            if !own { break }
+            next_id = parsed.next_id
+            if resumed is .None { resumed = parsed.resumed }
+            if parsed.camera is .Some(cam) { camera = move cam }
+            records.push(move parsed.record)
+        } else if !at_end {
+            // An empty line breaks parsing, matching `serde_json::from_slice` in `map_while`.
+            break
+        }
+        i += 1u64
+        start = i
+    }
+
+    let promoted = false
+    let persistent_or_none = true
+    if world.joined_recording(records.view_of()) is .Some(joined) && joined.ticks > 0u32 {
+        let rec_text = joined.text()
+        if !saves.covers(rec_text) {
+            let played = pe_stage.PlayedSave {
+                tick: joined.ticks.to_u64()
+                record: move rec_text
+                selection: "null"
+                camera: move camera
+                next_id: .Some(next_id)
+                interface: .None
+            }
+            match saves.keep_recovery(move played, resumed) {
+                .Ok(kept) => {
+                    promoted = true
+                    match saves.state_file("recovery", kept.place) {
+                        .Some(dst) => {
+                            side.go(dst)
+                            persistent_or_none = true
+                        }
+                        .None => {
+                            // Disk full: leave journal on disk so next start can retry.
+                            persistent_or_none = false
+                        }
+                    }
+                }
+                .Err(_) => {
+                    persistent_or_none = true
+                }
+            }
+        }
+    }
+
+    if persistent_or_none {
+        let _ = try std.sys.Fs.remove(j.path)
+        side.remove()
+    }
+    promoted
+}

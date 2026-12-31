@@ -957,7 +957,7 @@ priv fn emit_logical_into_map(
 }
 
 /// Packs a `Project` + optional extra logical payloads (`path -> bytes`) into a deterministic
-/// static web bundle with real scenery cooking (`art.cook_scene`), real portable UI compilation
+/// static web bundle with real scenery cooking (`art_cook.cook_scene`), real portable UI compilation
 /// (`interface.pui`), real pure-Venom script bundling (`scripts/*.venom`, `orders.venom`),
 /// real audio cooking, BLAKE3 content deduplication, Gzip + Brotli sidecars / compressed-only
 /// delivery, `THIRD-PARTY-NOTICES.txt` + `index.html` license link, and SHA-256 sealed `manifest.json`.
@@ -1000,7 +1000,7 @@ pub fn pack_project_bundle(
     let packed_ui = inputs.contains("interface.pui")
     pack_played_world(p, "", mut inputs, packed_ui)?
 
-    // 3. Real scenery, models, materials & sky via `art.cook_scene` (unless caller overrides scenery.json)
+    // 3. Real scenery, models, materials & sky via `art_cook.cook_scene` (unless caller overrides scenery.json)
     if !extra_files.contains("scenery.json") {
         let sc = cook_project_scenery_mem(p, extra_files, false, reader)?
         for si in 0u64..sc.files.len() {
@@ -2015,6 +2015,10 @@ pub fn export_web_project(
             copy.push_bytes(lbytes.view_of())
             let _ = inputs.insert(lname.clone(), move copy)
         }
+    }
+
+    if req.include_frontend && !scenery.is_native_target && !is_planar {
+        if add_program_lists(p, web_client_dir(home.clone())?, mut inputs) is .Some(why) { warnings.push(why) }
     }
 
     // 6. Compute deterministic build ID, BLAKE3/SHA-256 digests (once per file in parallel),
@@ -3732,50 +3736,4 @@ test "pack_er113_threaded_web_player_selection_and_validation" {
     let iso = web_serve_isolation_headers(true)
     assert iso.contains("Cross-Origin-Opener-Policy: same-origin")
     assert iso.contains("Cross-Origin-Embedder-Policy: require-corp")
-}
-
-test "pack_warnings_json_and_native_export_web_refusal" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
-        // 1. Structured JSON warning objects are emitted verbatim while plain strings stay quoted
-        let items: [str; 2] = [
-            "plain lack note",
-            "{\"severity\":\"warning\",\"kind\":\"models_not_clustered\",\"count\":1}",
-        ]
-        let encoded = format_warnings_json_array(items)
-        let parsed = std.json.Value.parse(encoded) catch { _ => { assert false; return } }
-        match parsed {
-            .List { items: arr } => {
-                assert arr.len() == 2u64
-                assert arr[0u64].as_str() == .Some("plain lack note")
-                assert j_opt_str(arr[1u64], "kind") == .Some("models_not_clustered")
-            }
-            _ => assert false
-        }
-
-        // 2. handle_export_web_op refuses projects with game.budgets.target == "native" and names export.native
-        let p_native = Project.blank("native-guard", "Native Guard")
-        let game_native = "{\"id\":\"native-guard\",\"name\":\"Native Guard\",\"budgets\":{\"target\":\"native\"}}"
-        let _ = p_native.files.set_text("game.json", game_native)
-        let web_args = parse_json_obj("{\"path\":\"dist/web\"}") catch { _ => { assert false; return } }
-        let err_proj = match handle_export_web_op("/tmp/pe-unused-native-guard", p_native, web_args) {
-            .Ok(_) => ""
-            .Err(f) => f.message
-        }
-        assert err_proj.contains("export.native")
-
-        // 3. copy_web_export_dir refuses a sealed build whose manifest.json has target == "native"
-        let tmp = "/tmp/pe-test-native-export-guard-${std.sys.Process.pid()}"
-        let src = "${tmp}/src"
-        let dst = "${tmp}/dst"
-        let _ = try std.sys.Fs.remove_tree(tmp)
-        let _ = try std.sys.Fs.make_dir_all(src)
-        let native_manifest = "{\"kind\":\"local-webgpu\",\"schema\":1,\"build\":\"0123456789abcdef0123\",\"target\":\"native\",\"files\":{}}"
-        let _ = try std.sys.Fs.write("${src}/manifest.json", std.bytes.of_str(native_manifest))
-        let err_build = match copy_web_export_dir(src, dst, ExportOptions.default()) {
-            .Ok(_) => ""
-            .Err(f) => f.message
-        }
-        let _ = try std.sys.Fs.remove_tree(tmp)
-        assert err_build.contains("export.native")
-    }
 }

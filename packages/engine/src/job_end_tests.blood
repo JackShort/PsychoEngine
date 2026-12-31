@@ -2,8 +2,6 @@
 /// is started here.
 namespace engine
 
-const JOB_END_DIR: str = "/tmp/pe-engine-test-job-end"
-
 priv fn log_of(text: str) -> LogTail {
     let t = LogTail.new()
     let bytes: [u8] = text
@@ -122,9 +120,8 @@ test "an error quotes at most twenty lines and two thousand bytes" {
 }
 
 test "the log stays after a failure and goes after a success" {
-    provide { std.sys.SystemFs } {
-        let root = "${JOB_END_DIR}/log"
-        let _ = try std.sys.Fs.remove_tree(root)
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = test_folder.fresh("job-log")
         let path = "${root}/${job_log_path("job_a")}"
         let log = log_of("it broke\n")
         assert keep_job_log(root, "job_a", .Done { result_json: "{}" }, log) is .Ok(_)
@@ -135,7 +132,6 @@ test "the log stays after a failure and goes after a success" {
         assert (std.sys.Fs.read_text(path) catch { _ => "" }) == "again\n"
         assert keep_job_log(root, "job_a", .Done { result_json: "{}" }, log) is .Ok(_)
         assert !(std.sys.Fs.exists(path) catch { _ => true })
-        let _ = try std.sys.Fs.remove_tree(root)
     }
 }
 
@@ -146,9 +142,8 @@ priv fn changed_at(path: str) -> u64 needs { std.sys.Fs } {
 }
 
 test "a work folder goes only when nothing in it has changed for a day" {
-    provide { std.sys.SystemFs } {
-        let root = "${JOB_END_DIR}/sweep"
-        let _ = try std.sys.Fs.remove_tree(root)
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = test_folder.fresh("job-sweep")
         let name = "cinema_00112233445566778899aabbccddeeff"
         let folder = "${root}/.engine/work/${name}"
         let deep = "${folder}/states/late"
@@ -174,14 +169,12 @@ test "a work folder goes only when nothing in it has changed for a day" {
             .Err(_) => assert false
         }
         assert !(std.sys.Fs.exists(folder) catch { _ => true })
-        let _ = try std.sys.Fs.remove_tree(root)
     }
 }
 
 test "the log of a failed job goes after a week, and nothing else with it" {
-    provide { std.sys.SystemFs } {
-        let root = "${JOB_END_DIR}/old-logs"
-        let _ = try std.sys.Fs.remove_tree(root)
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = test_folder.fresh("job-old-logs")
         assert sweep_old_job_logs(root, 4102444800u64) == 0u64
         let id = "job_00112233445566778899aabbccddeeff"
         let failed: JobEnd = .Failed { fault: EngineFault.new("a", "b"), recovery: "" }
@@ -196,6 +189,5 @@ test "the log of a failed job goes after a week, and nothing else with it" {
         assert sweep_old_job_logs(root, made + JOB_LOG_KEPT_SECONDS + 60u64) == 1u64
         assert !(std.sys.Fs.exists(path) catch { _ => true })
         assert (std.sys.Fs.exists(notes) catch { _ => false })
-        let _ = try std.sys.Fs.remove_tree(root)
     }
 }

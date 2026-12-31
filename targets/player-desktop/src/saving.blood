@@ -1,0 +1,409 @@
+/// Writes the saves, the progress and the crash journal on a thread of its own, so that none of them ever
+/// costs a picture.
+///
+/// The game hands over a copy of its run (`world.Run.keep`), which costs little. To turn it into text, to
+/// calculate its digests and to wait for the disk is the work of the writer. What the game asks for is
+/// done in order, with these exceptions:
+///
+/// * A save of a slot takes the place of one of the same slot that still waits.
+/// * Progress takes the place of progress that still waits: each answer of the game holds all of it.
+/// * Lines of the journal that wait together are written together.
+/// * A new state for the journal replaces one that still waits, and goes to the end, behind the lines that
+///   lead to it.
+/// * The journal of a new run, and the end of a journal, drop what still waits of the old one.
+///
+/// `saves` gives the saves to the game, once all that it asked for is in them. A save counts as done when
+/// it is on disk, and `written` tells of it. `stored` does so for progress. The program ends with `close`, which waits for the last save.
+/// Without a thread (`start` was not called, or the system gives none) the caller writes by itself.
+namespace pe_player_desktop
+
+/// A save that was asked for, and what became of it.
+pub struct WrittenSave {
+    pub slot: str
+    pub result: Result<KeptSave, str>
+    /// After a save in `local`: what an error left behind, as `Saves.recovery` offers it from now on
+    pub recovery: Option<Recovery>
+}
+
+enum SavingWork<P> {
+    Save { ask: SaveAsk<P> }
+    /// What the game wants to keep from this run to the next
+    Store { ask: ProgressAsk }
+    /// Lines for the journal
+    Note { notes: Vec<JournalNote> }
+    /// A state to lie beside the journal
+    Keep { path: str, build: str, run: world.KeptRun<P> }
+    /// The end of a journal. Its state goes to a save that came without one, or away.
+    Forget { path: str, to: Option<StateFile> }
+}
+
+fn SavingWork.is_save<P>(w: SavingWork<P>) -> bool { w is .Save { .. } }
+
+priv fn SavingWork.is_progress<P>(w: SavingWork<P>) -> bool { w is .Store { .. } }
+
+/// What the game and the writer share. Neither holds it while it works on something long.
+struct SavingBox<P> {
+    waiting: Vec<SavingWork<P>> = []
+    /// Replaced before it was written. The writer lets go of it, because a large state takes a while.
+    dropped: Vec<SavingWork<P>> = []
+    /// Empty while the writer has them for a save, or the game in `Saving.saves`
+    saves: Vec<Saves>
+    /// Empty while the writer has it for a line or a state.
+    journal: Vec<JournalFile>
+    /// Empty while the writer stores progress, or the game asks for what is stored.
+    progress: Vec<Progress>
+    written: Vec<WrittenSave> = []
+    stored: Vec<StoredProgress> = []
+    /// The file of the journal was taken away.
+    lost: bool = false
+}
+
+/// One piece of work, with what it needs from the box
+struct SavingTurn<P> {
+    work: SavingWork<P>
+    saves: Vec<Saves>
+    journal: Vec<JournalFile>
+    progress: Vec<Progress>
+}
+
+fn SavingBox.queue<P: std.Storable>(mut b: SavingBox<P>, move work: SavingWork<P>) {
+    match move work {
+        .Save { ask } => {
+            for i in 0u64..b.waiting.len() {
+                if b.waiting[i].saves_in(ask.slot) {
+                    b.dropped.push(std.mem.replace(mut b.waiting[i], .Save { ask: move ask }))
+                    return
+                }
+            }
+            b.waiting.push(.Save { ask: move ask })
+        }
+        .Store { ask } => {
+            for i in 0u64..b.waiting.len() {
+                if b.waiting[i].is_progress() {
+                    b.dropped.push(std.mem.replace(mut b.waiting[i], .Store { ask: move ask }))
+                    return
+                }
+            }
+            b.waiting.push(.Store { ask: move ask })
+        }
+        .Note { notes } => {
+            if !notes.is_empty() && notes[0u64].begins is .Some(_) { b.drop_journal(true) }
+            else if b.open_lines() is .Some(i) {
+                let lines = std.mem.replace(mut b.waiting[i], .Note { notes: Vec.new<JournalNote>() })
+                if move lines is .Note { notes: before } {
+                    for note in move notes { before.push(move note) }
+                    b.waiting[i] = .Note { notes: move before }
+                }
+                return
+            }
+            b.waiting.push(.Note { notes: move notes })
+        }
+        .Keep { path, build, run } => {
+            b.drop_journal(false)
+            b.waiting.push(.Keep { path: move path, build: move build, run: move run })
+        }
+        .Forget { path, to } => {
+            // A save may want the state that waits.
+            if to is .None { b.drop_journal(true) }
+            b.waiting.push(.Forget { path: move path, to: move to })
+        }
+    }
+}
+
+/// Drops the states that wait for the journal, and with `lines` the lines too.
+priv fn SavingBox.drop_journal<P: std.Storable>(mut b: SavingBox<P>, lines: bool) {
+    let all = std.mem.replace(mut b.waiting, Vec.new<SavingWork<P>>())
+    for work in move all {
+        if work.is_state() || (lines && work.is_note()) { b.dropped.push(move work) }
+        else { b.waiting.push(move work) }
+    }
+}
+
+priv fn SavingWork.saves_in<P>(w: SavingWork<P>, slot: str) -> bool {
+    match w { .Save { ask } => ask.slot == slot, _ => false }
+}
+
+priv fn SavingWork.is_state<P>(w: SavingWork<P>) -> bool { w is .Keep { .. } }
+
+priv fn SavingWork.is_note<P>(w: SavingWork<P>) -> bool { w is .Note { .. } }
+
+/// The lines that others can join: the last work for the journal that waits, if it is lines.
+priv fn SavingBox.open_lines<P>(b: SavingBox<P>) -> Option<u64> {
+    let i = b.waiting.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b.waiting[i].is_note() { return .Some(i) }
+        if !b.waiting[i].is_save() && !b.waiting[i].is_progress() { return .None }
+    }
+    .None
+}
+
+priv fn SavingBox.is_saving<P>(b: SavingBox<P>) -> bool {
+    if b.saves.is_empty() { return true }
+    for i in 0u64..b.waiting.len() { if b.waiting[i].is_save() { return true } }
+    false
+}
+
+priv fn SavingBox.is_storing<P>(b: SavingBox<P>) -> bool {
+    if b.progress.is_empty() { return true }
+    for i in 0u64..b.waiting.len() { if b.waiting[i].is_progress() { return true } }
+    false
+}
+
+priv fn SavingBox.is_busy<P>(b: SavingBox<P>) -> bool {
+    !b.waiting.is_empty() || b.saves.is_empty() || b.journal.is_empty() || b.progress.is_empty()
+}
+
+priv fn SavingBox.take_turn<P>(mut b: SavingBox<P>) -> Option<SavingTurn<P>> {
+    let work = try { b.waiting.remove(0u64)? } catch { _ => return .None }
+    let saves = Vec.new<Saves>()
+    let journal = Vec.new<JournalFile>()
+    let progress = Vec.new<Progress>()
+    if work.is_save() { std.mem.swap(mut b.saves, mut saves) }
+    else if work.is_progress() { std.mem.swap(mut b.progress, mut progress) }
+    else { std.mem.swap(mut b.journal, mut journal) }
+    .Some(SavingTurn { work: move work, saves: move saves, journal: move journal, progress: move progress })
+}
+
+linear struct SavingJob<P> {
+    box: std.sync.Shared<std.sync.Mutex<SavingBox<P>>>
+    /// Rings when there is work. It is closed when no more comes.
+    bell: std.sync.Receiver<bool>
+    /// Rings after each piece of work.
+    done: std.sync.Sink<bool>
+}
+
+pub linear struct Saving<P> {
+    box: std.sync.Shared<std.sync.Mutex<SavingBox<P>>>
+    // Both bells have room for one ring. One is enough: who hears it looks into the box.
+    bell: std.sync.Channel<bool>
+    done: std.sync.Channel<bool>
+    /// The writer. Empty without one
+    thread: Vec<std.sys.Thread<()>>
+}
+
+/// Progress goes into the folder of the saves.
+pub fn Saving.new<P: std.Storable>(move saves: Saves) -> Saving<P> {
+    let progress = Vec.new<Progress>()
+    progress.push(Progress.new(saves.game, saves.build, SaveFolder { dir: saves.folder.dir.clone() }))
+    let held = Vec.new<Saves>()
+    held.push(move saves)
+    let journal = Vec.new<JournalFile>()
+    journal.push(JournalFile {})
+    Saving {
+        box: std.sync.Shared.new_mutex<SavingBox<P>>(SavingBox { saves: move held, journal: move journal, progress: move progress })
+        bell: std.sync.Channel.new<bool>(1u64)
+        done: std.sync.Channel.new<bool>(1u64)
+        thread: Vec.new_linear<std.sys.Thread<()>>()
+    }
+}
+
+/// From now on a thread writes. If the system gives none, the caller goes on to do it.
+pub fn Saving.start<P: world.PluginSet + std.Storable>(mut s: Saving<P>) -> Result<(), str> needs { std.sys.Threads, std.sys.Fs } {
+    if !s.thread.is_empty() { return .Ok(()) }
+    let job = SavingJob {
+        box: std.sync.Shared.share(s.box)
+        bell: s.bell.with_receiver({ r => r.share() })
+        done: s.done.sink()
+    }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("saves") }, { move j => write_until_closed(move j) }) {
+        .Ok(running) => {
+            s.thread.push(move running)
+            .Ok(())
+        }
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = move failed
+            SavingJob.release(move arg)
+            .Err("Cannot start the thread that saves: ${error}")
+        }
+    }
+}
+
+priv fn SavingJob.release<P: std.Storable>(move j: SavingJob<P>) {
+    let SavingJob { box, bell, done } = move j
+    std.sync.Shared.release_mutex(move box)
+    std.sync.Receiver.release(move bell)
+    std.sync.Sink.release(move done)
+}
+
+priv fn write_until_closed<P: world.PluginSet + std.Storable>(move job: SavingJob<P>) needs { std.sys.Fs } {
+    loop {
+        while write_next(job.box) { let _ = job.done.try_send(true) }
+        let _ = try { job.bell.recv()? } catch { std.sync.ChannelClosed => break }
+    }
+    // The last things may have come between the last look and the end of the bell.
+    while write_next(job.box) { let _ = job.done.try_send(true) }
+    SavingJob.release(move job)
+}
+
+/// Does the next piece of work. False if none waits.
+fn write_next<P: world.PluginSet + std.Storable>(box: std.sync.Shared<std.sync.Mutex<SavingBox<P>>>) -> bool needs { std.sys.Fs } {
+    let dropped = Vec.new<SavingWork<P>>()
+    let next = std.sync.Shared.with_mutex(box, { mut b =>
+        std.mem.swap(mut b.dropped, mut dropped)
+        b.take_turn()
+    })
+    dropped.clear()
+    let .Some(turn) = move next else { return false }
+    let SavingTurn { work, saves, journal, progress } = move turn
+    let there = true
+    match work {
+        .Save { ask } => write_save(box, mut saves[0u64], ask)
+        .Store { ask } => tell_stored(box, progress[0u64].answer(ask))
+        .Note { notes } => there = journal[0u64].add(notes.view_of())
+        .Keep { path, build, run } => {
+            if journal[0u64].takes_state(path) {
+                let _ = StateFile.beside(path).write(pack_kept_state(build, run, run.state_text()).view_of())
+            }
+        }
+        .Forget { path, to } => {
+            let side = StateFile.beside(path)
+            match to { .Some(file) => side.go(file), .None => side.remove() }
+            let _ = try std.sys.Fs.remove(path)
+            journal[0u64] = JournalFile {}
+        }
+    }
+    std.sync.Shared.with_mutex(box, { mut b =>
+        if !saves.is_empty() { std.mem.swap(mut b.saves, mut saves) }
+        if !journal.is_empty() { std.mem.swap(mut b.journal, mut journal) }
+        if !progress.is_empty() { std.mem.swap(mut b.progress, mut progress) }
+        if !there { b.lost = true }
+    })
+    true
+}
+
+priv fn write_save<P: world.PluginSet + std.Storable>(
+    box: std.sync.Shared<std.sync.Mutex<SavingBox<P>>>, mut saves: Saves, ask: SaveAsk<P>,
+) needs { std.sys.Fs } {
+    match move saves.commit_kept(ask) {
+        .Ok((kept, text)) => {
+            let recovery: Option<Recovery> = if ask.slot == "local" { saves.recovery() } else { .None }
+            // The recording is on disk, and it alone is a whole save. The state only makes it open sooner.
+            tell_written(box, WrittenSave { slot: ask.slot.clone(), result: .Ok(kept.clone()), recovery: move recovery })
+            saves.put_state(ask, kept, text)
+        }
+        .Err(why) => tell_written(box, WrittenSave { slot: ask.slot.clone(), result: .Err(move why), recovery: .None })
+    }
+}
+
+priv fn tell_written<P: std.Storable>(box: std.sync.Shared<std.sync.Mutex<SavingBox<P>>>, move save: WrittenSave) {
+    let given = Option.Some(move save)
+    std.sync.Shared.with_mutex(box, { mut b => if given.take() is .Some(news) { b.written.push(move news) } })
+}
+
+priv fn tell_stored<P: std.Storable>(box: std.sync.Shared<std.sync.Mutex<SavingBox<P>>>, move answer: StoredProgress) {
+    let given = Option.Some(move answer)
+    std.sync.Shared.with_mutex(box, { mut b => if given.take() is .Some(news) { b.stored.push(move news) } })
+}
+
+priv fn Saving.ask<P: world.PluginSet + std.Storable>(s: Saving<P>, move work: SavingWork<P>) needs { std.sys.Fs } {
+    let given = Option.Some(move work)
+    std.sync.Shared.with_mutex(s.box, { mut b => if given.take() is .Some(w) { b.queue(move w) } })
+    if !s.thread.is_empty() { let _ = s.bell.try_send(true) }
+    else { while write_next(s.box) {} }
+}
+
+/// Asks for a save. `written` tells what became of it.
+pub fn Saving.save<P: world.PluginSet + std.Storable>(s: Saving<P>, move ask: SaveAsk<P>) needs { std.sys.Fs } {
+    s.ask(.Save { ask: move ask })
+}
+
+/// Asks to store progress. `stored` tells what became of it.
+fn Saving.store<P: world.PluginSet + std.Storable>(s: Saving<P>, move ask: ProgressAsk) needs { std.sys.Fs } {
+    s.ask(.Store { ask: move ask })
+}
+
+fn Saving.note<P: world.PluginSet + std.Storable>(s: Saving<P>, move note: JournalNote) needs { std.sys.Fs } {
+    let notes = Vec.new<JournalNote>()
+    notes.push(move note)
+    s.ask(.Note { notes: move notes })
+}
+
+fn Saving.keep<P: world.PluginSet + std.Storable>(s: Saving<P>, path: str, build: str, move run: world.KeptRun<P>) needs { std.sys.Fs } {
+    s.ask(.Keep { path: path.clone(), build: build.clone(), run: move run })
+}
+
+fn Saving.forget<P: world.PluginSet + std.Storable>(s: Saving<P>, path: str, move to: Option<StateFile>) needs { std.sys.Fs } {
+    s.ask(.Forget { path: path.clone(), to: move to })
+}
+
+/// Whether the file of the journal was taken away since the last question.
+fn Saving.lost_journal<P: std.Storable>(s: Saving<P>) -> bool {
+    std.sync.Shared.with_mutex(s.box, { mut b => std.mem.replace(mut b.lost, false) })
+}
+
+/// The saves that were written since the last question.
+pub fn Saving.written<P: std.Storable>(s: Saving<P>) -> Vec<WrittenSave> {
+    std.sync.Shared.with_mutex(s.box, { mut b => std.mem.replace(mut b.written, Vec.new<WrittenSave>()) })
+}
+
+/// What became of the progress since the last question.
+fn Saving.stored<P: std.Storable>(s: Saving<P>) -> Vec<StoredProgress> {
+    std.sync.Shared.with_mutex(s.box, { mut b => std.mem.replace(mut b.stored, Vec.new<StoredProgress>()) })
+}
+
+/// A run begins. It gets what is stored, with all that the run before it asked for, unless it is `foreign`.
+/// An answer to the run before it has nobody to go to any more.
+fn Saving.offer_progress<P: std.Storable>(s: Saving<P>, build: str, resumed: bool, foreign: bool) -> StoredProgress needs { std.sys.Fs } {
+    while std.sync.Shared.with_mutex(s.box, { mut b => b.is_storing() }) { let _ = try s.done.recv() }
+    let held = std.sync.Shared.with_mutex(s.box, { mut b =>
+        b.stored.clear()
+        std.mem.replace(mut b.progress, Vec.new<Progress>())
+    })
+    let offer = held[0u64].begin(build, resumed, foreign)
+    std.sync.Shared.with_mutex(s.box, { mut b => std.mem.swap(mut b.progress, mut held) })
+    offer
+}
+
+/// Gives the saves to `f`, with all in them that was asked for before. `f` must not ask for them again.
+pub fn Saving.saves<P: std.Storable, R>(s: Saving<P>, f: |mut Saves| -> R) -> R {
+    let held = s.take_saves()
+    let out = f(mut held[0u64])
+    s.give_saves(move held)
+    out
+}
+
+/// Puts other saves in the place of these. What was asked for before is in these, which are in `other` then.
+fn Saving.swap<P: std.Storable>(s: Saving<P>, mut other: Saves) {
+    let held = s.take_saves()
+    std.mem.swap(mut held[0u64], mut other)
+    s.give_saves(move held)
+}
+
+/// Writes a recovery save right here, for a game that has no next picture. The state of the journal
+/// belongs into the file that comes back. There is none if the disk did not take the save.
+fn Saving.keep_recovery<P: std.Storable>(s: Saving<P>, move played: pe_stage.PlayedSave, resumed: Option<u64>) -> Option<StateFile> needs { std.sys.Fs } {
+    let held = s.take_saves()
+    let file: Option<StateFile> = match held[0u64].keep_recovery(move played, resumed) {
+        .Ok(kept) => held[0u64].state_file("recovery", kept.place)
+        .Err(_) => .None
+    }
+    s.give_saves(move held)
+    file
+}
+
+/// Waits for the saves that were asked for. Only the game asks for them, so none begins while it has them
+/// here. The journal goes on.
+priv fn Saving.take_saves<P: std.Storable>(s: Saving<P>) -> Vec<Saves> {
+    while std.sync.Shared.with_mutex(s.box, { mut b => b.is_saving() }) { let _ = try s.done.recv() }
+    std.sync.Shared.with_mutex(s.box, { mut b => std.mem.replace(mut b.saves, Vec.new<Saves>()) })
+}
+
+priv fn Saving.give_saves<P: std.Storable>(s: Saving<P>, move held: Vec<Saves>) {
+    std.sync.Shared.with_mutex(s.box, { mut b => std.mem.swap(mut b.saves, mut held) })
+}
+
+/// Waits until everything is written that was asked for.
+pub fn Saving.settle<P: std.Storable>(s: Saving<P>) {
+    while std.sync.Shared.with_mutex(s.box, { mut b => b.is_busy() }) { let _ = try s.done.recv() }
+}
+
+/// Writes what still waits and ends the thread.
+pub fn Saving.close<P: std.Storable>(move s: Saving<P>) {
+    let Saving { box, bell, done, thread } = move s
+    std.sync.Channel.close(bell)
+    for running in move thread { std.sys.Thread.join(move running) }
+    std.sync.Channel.release(move bell)
+    std.sync.Channel.release(move done)
+    std.sync.Shared.release_mutex(move box)
+}

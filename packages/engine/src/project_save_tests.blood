@@ -1,22 +1,11 @@
 /// Saving a project into its files, with the database that remembers it.
 namespace engine
 
-const SAVED_DIR: str = "/tmp/pe-engine-test-project-save"
 const TOUR: str = "routes/tour.json"
 const START_SCENE: str = "scenes/main.scene.json"
 const TOUR_ONE: str = "{\"op\":\"route.set\",\"id\":\"tour\",\"route\":{\"laps\":1}}"
 const TOUR_TWO: str = "{\"op\":\"route.set\",\"id\":\"tour\",\"route\":{\"laps\":2}}"
 const NO_DOOR: str = "{\"op\":\"script.remove\",\"id\":\"door\"}"
-
-/// The project of `checkout_project` in a folder of its own.
-fn saved_project(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
-    let from = checkout_project("saved-${name}")
-    let root = "${SAVED_DIR}/${name}"
-    let _ = try std.sys.Fs.remove_tree(root)
-    assert (try std.sys.Fs.make_dir_all(SAVED_DIR)).is_ok()
-    assert (try std.sys.Fs.rename(from, root)).is_ok()
-    root
-}
 
 /// What the host of a service does, on a database that a test has opened itself.
 fn save_revision_files(mut db: SqliteProjectStore, revision: str) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
@@ -78,11 +67,11 @@ fn opens_quietly(root: str, revision: str) -> Result<(), EngineFault> needs { st
 }
 
 test "a saved change is no change from outside for the next start" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(saves_quietly()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(saves_quietly()) }
 }
 
-fn saves_quietly() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let root = saved_project("quiet")
+fn saves_quietly() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("quiet")
     let db = open_checkout(root)?
     let rev = next_revision(mut db, "${TOUR_ONE},${NO_DOOR}")?
     let saved = save_revision_files(mut db, rev)?
@@ -99,11 +88,11 @@ fn saves_quietly() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock,
 }
 
 test "a file that changed outside stops a save, and nothing is announced" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(stops_before_writing()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(stops_before_writing()) }
 }
 
-fn stops_before_writing() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let root = saved_project("outside")
+fn stops_before_writing() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("outside")
     let db = open_checkout(root)?
     let rev = next_revision(mut db, TOUR_ONE)?
     write_text(root, DOOR, script("theirs"))
@@ -141,13 +130,13 @@ priv layer HeldStartSceneFs: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
 }
 
 test "a save stopped by a held file goes on with a newer revision" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } {
         provide { HeldStartSceneFs } { ended_well(goes_on_with_a_newer_one()) }
     }
 }
 
-fn goes_on_with_a_newer_one() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let root = saved_project("held")
+fn goes_on_with_a_newer_one() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("held")
     let db = open_checkout(root)?
     let first = next_revision(mut db, "${TOUR_ONE},{\"op\":\"rename\",\"entity\":\"camera\",\"name\":\"Held\"}")?
     refused(save_revision_files(mut db, first), "file_in_use", START_SCENE)
@@ -162,11 +151,11 @@ fn goes_on_with_a_newer_one() -> Result<(), EngineFault> needs { std.sys.Fs, std
 }
 
 test "a newer revision can be saved after a save that an earlier run left" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(saves_a_newer_one_after_a_crash()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(saves_a_newer_one_after_a_crash()) }
 }
 
-fn saves_a_newer_one_after_a_crash() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let root = saved_project("newer")
+fn saves_a_newer_one_after_a_crash() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("newer")
     let first = open_checkout(root)?
     let lamp = set_lamp("lamp")
     let rev = next_revision(mut first, "${TOUR_ONE},${lamp}")?
@@ -184,11 +173,11 @@ fn saves_a_newer_one_after_a_crash() -> Result<(), EngineFault> needs { std.sys.
 }
 
 test "a save that an earlier run left goes on" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(goes_on_after_a_crash()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(goes_on_after_a_crash()) }
 }
 
-fn goes_on_after_a_crash() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let root = saved_project("crash")
+fn goes_on_after_a_crash() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("crash")
     let first = open_checkout(root)?
     let lamp = set_lamp("lamp")
     let rev = next_revision(mut first, "${TOUR_ONE},${lamp},${NO_DOOR}")?
@@ -212,11 +201,11 @@ fn goes_on_after_a_crash() -> Result<(), EngineFault> needs { std.sys.Fs, std.sy
 }
 
 test "a save that stopped before `game.lock` still writes it" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(writes_the_lock_at_last()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(writes_the_lock_at_last()) }
 }
 
-fn writes_the_lock_at_last() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let root = saved_project("lock")
+fn writes_the_lock_at_last() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("lock")
     let first = open_checkout(root)?
     let rev = next_revision(mut first, set_lamp("lamp"))?
     let old = text_on_disk(root, "game.lock")
@@ -229,11 +218,11 @@ fn writes_the_lock_at_last() -> Result<(), EngineFault> needs { std.sys.Fs, std.
 }
 
 test "the lock of another version stays until something changes" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(leaves_the_lock_alone()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(leaves_the_lock_alone()) }
 }
 
-fn leaves_the_lock_alone() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let root = saved_project("other-lock")
+fn leaves_the_lock_alone() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("other-lock")
     let other = "{\"schema\":1,\"engine\":\"another\"}\n"
     write_text(root, "game.lock", other)
     let db = open_checkout(root)?
@@ -248,11 +237,11 @@ fn leaves_the_lock_alone() -> Result<(), EngineFault> needs { std.sys.Fs, std.sy
 }
 
 test "sync_main_to_disk writes committed main edits directly from SqliteProjectStore" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(syncs_main_directly()) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(syncs_main_directly()) }
 }
 
-fn syncs_main_directly() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let root = saved_project("direct-sync")
+fn syncs_main_directly() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("direct-sync")
     let db = open_checkout(root)?
     let rev = next_revision(mut db, "${TOUR_ONE},{\"op\":\"rename\",\"entity\":\"camera\",\"name\":\"DirectSynced\"}")?
     let saved = db.sync_main_to_disk()?

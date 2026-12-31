@@ -5,7 +5,7 @@ namespace pe
 priv fn digest_of(c: str) -> str { std.text.repeat(c, 64u64) }
 
 /// Runs these lines when it is started. `line` is the interpreter.
-priv fn stand_in_program(path: str, line: str, lines: str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+fn stand_in_program(path: str, line: str, lines: str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
     assert (try std.sys.Fs.write(path, std.bytes.of_str("${line}\n${lines}\n"))).is_ok()
     let chmod = std.sys.command("/bin/chmod")
     std.sys.arg(mut chmod, "+x")
@@ -45,8 +45,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let _ = try std.sys.Fs.write("${work}/preview_request.json", std.bytes.of_str("{\"op\":\"capture\",\"session\":\"s1\"}"))
     let cmd = std.sys.command(player)
     for word in ["--preview-worker", work.clone(), "--headless"] { std.sys.arg(mut cmd, word.clone()) }
-    std.sys.timeout(mut cmd, 20_000_000_000u64)
-    match try_warm_preview_worker_cmd(root, cmd, own) {
+    match try_warm_preview_worker_cmd(root, cmd, engine.PreviewWorkerPatience.once(20_000_000_000u64), own) {
         .Ok(.Some(out)) => {
             let reply = std.sys.Fs.read_text("${work}/preview_response.json") catch { _ => "no work done" }
             "${engine.said_player_sources(out.stdout) ?? "nothing said"} ${reply.trim()}"
@@ -58,11 +57,8 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
 
 test "a warm preview worker gets work only with the sources of this engine" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live } {
-        let root = "/tmp/pe-warm-sources-${std.sys.Process.pid()}"
-        let _ = try std.sys.Fs.remove_tree(root)
-        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
-        defer { let _ = try std.sys.Fs.remove_tree(root) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live } {
+        let root = test_folder.fresh("warm-sources")
         let own = digest_of("a")
         let player = "${root}/player"
         listening_worker(player, .Some(own.clone()))
@@ -94,10 +90,7 @@ priv fn fluid_result(root: str, lines: str, own: str) -> str needs { std.sys.Env
 test "the fluid tool is heard only with the sources of this engine" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
-        let root = "/tmp/pe-fluid-sources-${std.sys.Process.pid()}"
-        let _ = try std.sys.Fs.remove_tree(root)
-        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
-        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let root = test_folder.fresh("fluid-sources")
         let own = digest_of("a")
         let failed = "printf '%s\\n' '${pe_fluid_studio.encode_worker_word_failed("no gas")}'"
         let says = |s: str| -> str { "printf '%s\\n' '{\"ready\":true,\"sources\":\"${s}\"}'\n" }
@@ -118,7 +111,7 @@ test "a live player with other sources gets no game, and the caller hears why" {
         ] {
             let .Some(r) = waiting_room() else { assert false; return }
             let .Some(a) = visitor(mut r, .Unix, 101u64) else { assert false; return }
-            r.opts.live_player = .Some(stand_in(name))
+            r.opts.live_player = .Some(stand_in(test_folder.fresh(name)))
             let h = LiveHost.new(mut r.svc, r.opts)
             h.own_sources = own.clone()
             asks_game(r, mut a, "runtime.open", ",\"requestKey\":\"a\"")
@@ -135,7 +128,7 @@ test "a live player with other sources gets no game, and the caller hears why" {
             }
             raw_fd_close_quiet(raw)
             leave(mut r, mut a)
-            close_games(move h, mut r, name)
+            close_games(move h, mut r)
         }
     }
 }

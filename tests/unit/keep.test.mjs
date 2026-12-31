@@ -23,7 +23,7 @@ function browser(quota=1e9){
 }
 const files=all=>Object.fromEntries(Object.entries(all).map(([name,text])=>[name,{bytes:text.length,sha256:sha(text)}]))
 // One visit: the loader of runtime.mjs with a host that answers from `all`.
-async function visit(site,build,all,{wanted,url=`https://game.test/city/app-${build}/runtime.mjs`,cached=true}={}){
+async function visit(site,build,all,{wanted,room=false,url=`https://game.test/city/app-${build}/runtime.mjs`,cached=true}={}){
   const source=fs.readFileSync('web/runtime.mjs','utf8')
   const part=source.slice(source.indexOf('let explicitTransfer'),source.indexOf('function nextGeneration()'))
     .replaceAll('import.meta.url',JSON.stringify(url)).replaceAll('self.location.origin',JSON.stringify(new URL(url).origin))
@@ -38,7 +38,7 @@ async function visit(site,build,all,{wanted,url=`https://game.test/city/app-${bu
   const kept=await openKept(wanted,url,site.caches,site.storage)
   const asset=new Function('manifest','fetch','store',`${part}\nkept=store\nreturn asset`)(manifest,get,kept)
   const texts={}
-  for(const name of Object.keys(all))texts[name]=new TextDecoder().decode(await asset(name))
+  for(const name of Object.keys(all))texts[name]=new TextDecoder().decode(await asset(name,false,undefined,null,undefined,room?new Uint8Array(all[name].length):undefined))
   const before=globalThis.fetch;globalThis.fetch=get
   try{
     for(let i=0;kept&&i<5;i++){kept.write(manifest);await kept.writing}
@@ -91,6 +91,17 @@ test('a game runs without a store, without room and without the cache of the bro
     }
   }
   assert.deepEqual(await visit(browser(),'1',first,{wanted:true,url:'http://localhost:1/app-1/runtime.mjs'}),all)
+})
+test('what is in the store is taken in one go', async()=>{
+  // Chrome can give all bytes of such an answer in steps and then never its end.
+  const site=browser()
+  await visit(site,'1',first,{room:true})
+  for(const store of site.stores.values())for(const answer of store.values()){
+    const copy=answer.clone.bind(answer)
+    answer.clone=()=>Object.defineProperty(copy(),'body',{get(){return {getReader:()=>({read:()=>new Promise(()=>{}),releaseLock(){}})}}})
+  }
+  const waits=new Promise(resolve=>setTimeout(resolve,2000,'waits forever').unref())
+  assert.deepEqual(await Promise.race([visit(site,'1',first,{room:true}),waits]),[])
 })
 test('files that the host sends packed are kept as they came', async()=>{
   const all=sizes({a:{bytes:9,sha256:'x',brotli:{bytes:4,sha256:'y'}}})

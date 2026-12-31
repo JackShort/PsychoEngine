@@ -1,0 +1,221 @@
+/// How a player that works for the engine tells it how far it has got.
+///
+/// The engine waits for as long as a worker gets on (`WorkerWatch` in packages/engine/src/worker_run.blood).
+/// So a thread beside the work writes a line a second,
+/// `{"steps":812,"progress":{"phase":"frames"}}`: to the output, or to the client of a worker that
+/// listens. `steps` counts what is really done: what went to the graphics card or came back from it,
+/// and what [[note_work]] says of the work on the processor. It doesn't rise while the player hangs.
+///
+/// Nobody ends a player whose engine has died, so the same thread does it. An output that is closed has
+/// nobody who waits for the picture.
+namespace pe_player_desktop
+
+/// Where the work is. The browser's preview uses the same words (`tools/preview.mjs`).
+@derive(Copy)
+pub enum WorkStage { Load, Cook, Replay, Frames, Trace, Diagnose }
+
+priv const WORK_STAGES: [str; 6] = ["load", "cook", "replay", "frames", "trace", "diagnose"]
+
+/// How many ticks of a game count as one step.
+const TICKS_IN_A_STEP: u32 = 64u32
+
+priv const BEAT_NS: u64 = 1_000_000_000u64
+
+/// How long a client may leave a line unread before it counts as gone.
+priv const SEND_LIMIT_NS: u64 = 10_000_000_000u64
+
+priv fn WorkStage.number(stage: WorkStage) -> u32 {
+    match stage {
+        .Load => 0u32
+        .Cook => 1u32
+        .Replay => 2u32
+        .Frames => 3u32
+        .Trace => 4u32
+        .Diagnose => 5u32
+    }
+}
+
+/// Something is done, and what follows belongs to `stage`.
+pub fn note_work(stage: WorkStage) needs { pe.ffi.wgpu.WgpuRaw } { pe.ffi.wgpu.WgpuRaw.work_note(stage.number()) }
+
+/// The line of this moment.
+fn progress_line() -> str needs { pe.ffi.wgpu.WgpuRaw } {
+    let stage = 0u32
+    let steps = pe.ffi.wgpu.WgpuRaw.work_done(mut stage)
+    let phase = if stage.to_u64() < WORK_STAGES.len() { WORK_STAGES[stage.to_u64()] } else { "load" }
+    "{\"steps\":${steps},\"progress\":{\"phase\":\"${phase}\"}}\n"
+}
+
+/// The line for a client whose turn has not come. Its steps are those of the work before it.
+fn queued_line() -> str needs { pe.ffi.wgpu.WgpuRaw } {
+    let stage = 0u32
+    "{\"steps\":${pe.ffi.wgpu.WgpuRaw.work_done(mut stage)},\"progress\":{\"phase\":\"queued\"}}\n"
+}
+
+/// Plays `ticks` ticks of a compiled game, or fewer if it ends before, and tells of them.
+fn play_compiled(
+    mut run: world.Run<world.CompiledProgramModule<DesktopProgram>, pe_stock.DesktopPluginSet>, ticks: u32,
+) -> Result<u32, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let left = ticks
+    while left > 0u32 && run.state.result is .None {
+        let n = std.num.min(left, TICKS_IN_A_STEP)
+        let _ = run.step_compiled_n(n)?
+        note_work(.Replay)
+        left -= n
+    }
+    .Ok(run.state.tick)
+}
+
+/// What `art_cook.cook_player_scene` makes, with a word after each part of the work.
+fn cook_in_steps(
+    project: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, library: world.MaterialLibrary,
+) -> art_cook.CookedScene needs { pe.ffi.wgpu.WgpuRaw } fails { art.ArtError } {
+    note_work(.Cook)
+    let scene = art_cook.prepare_scene(project, sources, .None, library)?
+    note_work(.Cook)
+    let _ = scene.make_drafts()
+    note_work(.Cook)
+    let made = art_cook.cook_prepared_player_scene(
+        project, sources, pe_stock.DesktopPluginSet.static_water(project), art.scene_cell_patch(project), library, move scene,
+    )?
+    note_work(.Load)
+    move made
+}
+
+/// Who hears how the work gets on.
+@derive(Copy)
+pub enum Listener {
+    Output
+    /// The engine at `client`, or nobody yet if that is negative. Meanwhile others that call at `door`
+    /// are let in and told that they have to wait.
+    Socket { client: i32, door: i32 }
+}
+
+priv linear struct Beater {
+    listener: Listener
+    waiting: Vec<i32>
+    /// Goes with the player when it ends itself.
+    folder: str
+    end: std.sync.Shared<std.sync.WaitFlag>
+}
+
+/// The thread that reports while this one works.
+pub linear struct Heartbeat {
+    end: std.sync.Shared<std.sync.WaitFlag>
+    thread: Option<std.sys.Thread<Vec<i32>>>
+    waiting: Vec<i32>
+}
+
+pub fn Heartbeat.start(listener: Listener, move waiting: Vec<i32> = Vec.new<i32>(), folder: str = "") -> Heartbeat
+needs { std.sys.Threads, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, pe.ffi.wgpu.WgpuRaw } {
+    let end = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let job = Beater { listener, waiting: move waiting, folder: folder.clone(), end: end.share() }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("heartbeat") }, keep_beating) {
+        .Ok(thread) => Heartbeat { end: move end, thread: .Some(move thread), waiting: Vec.new<i32>() }
+        .Err(failed) => {
+            // The work is done without a word, and the engine is as patient as it is with silence
+            let std.sys.Thread.SpawnError { arg, .. } = move failed
+            let Beater { waiting: back, end: other, .. } = move arg
+            std.sync.Shared.release(move other)
+            Heartbeat { end: move end, thread: .None, waiting: move back }
+        }
+    }
+}
+
+/// No line follows, so the answer can be written. Returns the clients that wait.
+pub fn Heartbeat.stop(move h: Heartbeat) -> Vec<i32> {
+    let Heartbeat { end, thread, waiting } = move h
+    end.with { f => f.notify_all() }
+    let out = match move thread {
+        .Some(t) => std.sys.Thread.join(move t)
+        .None => move waiting
+    }
+    std.sync.Shared.release(move end)
+    move out
+}
+
+priv fn keep_beating(move b: Beater) -> Vec<i32>
+needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, pe.ffi.wgpu.WgpuRaw } {
+    let Beater { listener, waiting, folder, end } = move b
+    loop {
+        if end.with({ f => f.wait_timeout(BEAT_NS) }) { break }
+        let heard = match listener {
+            .Output => !((try std.sys.Stdio.write_out(progress_line())) is .Err(std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, .. }))
+            .Socket { client, .. } => client < 0i32 || send_whole(client, std.bytes.of_str(progress_line()).view_of())
+        }
+        if !heard {
+            if !folder.is_empty() { let _ = try std.sys.Fs.remove_tree(folder) }
+            // At once: the work may take minutes to notice anything else
+            let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9i32)
+        }
+        if listener is .Socket { door, .. } { waiting = tell_waiting(door, move waiting) }
+    }
+    std.sync.Shared.release(move end)
+    move waiting
+}
+
+/// Lets in whoever calls at `door`, and forgets those that have gone.
+priv fn tell_waiting(door: i32, move waiting: Vec<i32>) -> Vec<i32>
+needs { std.sys.Net, std.sys.Poll, pe.ffi.wgpu.WgpuRaw } {
+    loop {
+        let .Some(raw) = let_in(door) else { break }
+        waiting.push(raw)
+    }
+    let line = queued_line()
+    let here = Vec.with_capacity<i32>(waiting.len())
+    for i in 0u64..waiting.len() {
+        if send_whole(waiting[i], std.bytes.of_str(line).view_of()) {
+            here.push(waiting[i])
+        } else {
+            std.sys.Net.close_quiet(std.os.from_raw(waiting[i]))
+        }
+    }
+    move here
+}
+
+/// Lets in a client that has called at `door`.
+fn let_in(door: i32) -> Option<i32> needs { std.sys.Net } {
+    let lfd = std.os.from_raw(door)
+    let acc = try std.sys.Net.accept_nonblocking(lfd)
+    let _ = std.os.into_raw(move lfd)
+    match move acc {
+        .Ok(cfd) => {
+            let _ = try std.sys.Net.set_nonblocking(cfd, true)
+            .Some(std.os.into_raw(move cfd))
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Whether the client took all of it.
+fn send_whole(fd_raw: i32, data: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if data.is_empty() { return true }
+    let poller = std.sys.Poll.open() catch { _ => return false }
+    defer {
+        let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let _ = try std.sys.Poll.register(mut poller, fd_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let off = 0u64
+    let events = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline_ns = std.perf.now_ns() + SEND_LIMIT_NS
+    while off < tx.len() {
+        let cfd = std.os.from_raw(fd_raw)
+        let wres = try std.sys.Net.send_from(cfd, tx, off)
+        let _ = std.os.into_raw(move cfd)
+        match wres {
+            .Ok(n) if n > 0u64 => off += n
+            .Ok(_) => return false
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                let now = std.perf.now_ns()
+                if now >= deadline_ns { return false }
+                events.clear()
+                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(deadline_ns - now, 100_000_000u64)))
+            }
+            .Err(_) => return false
+        }
+    }
+    true
+}

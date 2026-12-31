@@ -271,9 +271,11 @@ fn collide_scene_bvh(prev_p:vec3f,next_p:vec3f,radius:f32)->BvhHit{
             i=u32(node.lo.w);
             continue;
         }
+        // An inner row leads to the first one below it, and a leaf to the next.
+        i=u32(select(node.lo.w,node.reflectance.y,node.hi.w==0.));
         if node.hi.w>0.{
             if node.hi.w>=2.{
-                let row=scene_nodes[count+u32(node.hi.w)-2u];
+                let row=scene_nodes[u32(node.hi.w)-2u];
                 let basis=mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
                 let ext=vec3f(row.lo.w,row.hi.w,row.reflectance.w)+r_vec;
                 let center=.5*(node.lo.xyz+node.hi.xyz);
@@ -336,7 +338,6 @@ fn collide_scene_bvh(prev_p:vec3f,next_p:vec3f,radius:f32)->BvhHit{
                 }
             }
         }
-        i=i+1u;
     }
     return res;
 }

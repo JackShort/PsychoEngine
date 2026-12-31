@@ -86,3 +86,31 @@ test "frame pipelines keep malformed packets and forward references untouched" {
     s.push_hdr(OP_CREATE_BUFFER, 12u32)
     assert !s.overlap_pipelines()
 }
+
+test "a pipeline for later is named after its creation and moves in front of the groups with it" {
+    let d = GpuDevice.new(64u32, 48u32, 1u64)
+    let module = d.create_shader_module("later", "@compute @workgroup_size(1) fn main() {}")?
+    let now = d.create_compute_pipeline(0u32, module, "main", false)?
+    let entries: [BindGroupEntry; 0] = []
+    let _ = d.create_bind_group(now.id, BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+    d.compiles_later = true
+    let made = [d.create_wide_compute("wide", 0u32, module, "main", [])?.id, d.create_compute_pipeline(0u32, module, "main", false)?.id
+        d.create_uncleared_compute(module, "main")?.id]
+    d.compiles_later = false
+    let last = d.create_wide_compute("needed", 0u32, module, "main", [])?
+    assert validate_command_words(d.stream.cmds.view_of()) == .Some(d.stream.cmd_count)
+    assert d.stream.overlap_pipelines()
+    let (at, named, order) = (0u64, Vec.new<u32>(), Vec.new<u32>())
+    while at < d.stream.cmds.len() {
+        let op = d.stream.cmds[at] & 65535u32
+        order.push(op)
+        if op == OP_PIPELINE_LATER { named.push(d.stream.cmds[at + 1u64]) }
+        at += (d.stream.cmds[at] >> 16u32).to_u64()
+    }
+    assert named.len() == 3u64
+    for i in 0u64..3u64 { assert named[i] == made[i] && named[i] != last.id }
+    let expected = [OP_CREATE_SHADER_MODULE, OP_CREATE_COMPUTE_PIPELINE, OP_WIDE_COMPUTE_PIPELINE, OP_PIPELINE_LATER
+        OP_CREATE_COMPUTE_PIPELINE, OP_PIPELINE_LATER, OP_CREATE_COMPUTE_PIPELINE, OP_PIPELINE_LATER, OP_WIDE_COMPUTE_PIPELINE, OP_CREATE_BIND_GROUP]
+    assert order.len() == expected.len()
+    for i in 0u64..expected.len() { assert order[i] == expected[i] }
+}

@@ -190,22 +190,21 @@ test "many large boxes wake at least what each one does" {
 test "a box that stops settles fast and a slow one never stops" {
     let going = GoingBoxes.new()
     let ends: Vec<u32> = []
-    going.step(mut ends, [2u32, 5u32], |k: u32| -> Option<u32> { .Some(k) })
+    going.step(mut ends, [2u32, 5u32], [2u32, 5u32])
     assert ends.is_empty()
     // Box 5 takes a step that counts in every third frame, box 2 none.
     for i in 1u32..30u32 {
         ends.clear()
-        if i % 3u32 == 0u32 { going.step(mut ends, [5u32], |k: u32| -> Option<u32> { .Some(k) }) }
-        else { going.step(mut ends, [], |k: u32| -> Option<u32> { .Some(k) }) }
+        if i % 3u32 == 0u32 { going.step(mut ends, [5u32], [5u32]) } else { going.step(mut ends, [], []) }
         if i == GOING_STOP.to_u32() { assert ends.len() == 1u64 && ends[0] == 2u32 } else { assert ends.is_empty() }
     }
-    // A box that went is forgotten, and one behind it keeps its count.
+    // A box that went is forgotten, and the others keep their count.
     let others = GoingBoxes.new()
-    others.step(mut ends, [2u32, 5u32], |k: u32| -> Option<u32> { .Some(k) })
-    others.step(mut ends, [], |k: u32| -> Option<u32> { if k == 2u32 { .None } else { .Some(k - 1u32) } })
+    others.step(mut ends, [2u32, 5u32], [2u32, 5u32])
+    others.step(mut ends, [], [2u32])
     assert ends.is_empty()
-    for _ in 0u32..10u32 { others.step(mut ends, [], |k: u32| -> Option<u32> { .Some(k) }) }
-    assert ends.len() == 1u64 && ends[0] == 4u32
+    for _ in 0u32..10u32 { others.step(mut ends, [], []) }
+    assert ends.len() == 1u64 && ends[0] == 5u32
 }
 
 priv fn plain_lamp(x: f32, watts: f32) -> art.RadianceLight {
@@ -350,35 +349,36 @@ test "boxes that are left out change no light" {
         all.push(art.BoxProxy.bounds(p, more_by(p, 0.4f32), pe_math.Vec3.one(), i + 1u32, 0.0f32))
     }
     let chosen = ChosenBoxes.new()
-    let picked: Vec<art.BoxProxy> = []
-    chosen.follow(all, pe_math.Vec3.zero(), 200u64)
+    chosen.follow(all, 600u64, pe_math.Vec3.zero(), 200u64)
     chosen.keep()
-    chosen.pick(mut picked, all)
-    assert picked.len() == 200u64
-    assert chosen.both(3u64) == .Some((3u64, 3u64)) && !chosen.any(599u64)
+    assert !chosen.all && chosen.kept.len() == 200u64
+    assert chosen.has(3u64) && !chosen.any(599u64)
     // A short way keeps the choice, and a longer one takes the boxes that are near now.
     let before = chosen.kept.clone()
-    chosen.follow(all, pe_math.vec3(3.0f32, 0.0f32, 0.0f32), 200u64)
+    chosen.follow(all, 600u64, pe_math.vec3(3.0f32, 0.0f32, 0.0f32), 200u64)
     assert chosen.kept == before
-    chosen.follow(all, pe_math.vec3(75.0f32, 0.0f32, 0.0f32), 200u64)
-    let .Some(places) = chosen.both(150u64) else { assert false; return }
-    chosen.pick(mut picked, all)
-    assert places.1 < places.0 && picked[places.1].min == all[150].min
+    chosen.follow(all, 600u64, pe_math.vec3(75.0f32, 0.0f32, 0.0f32), 200u64)
+    assert chosen.has(150u64)
     // A picture of a film chooses as if it were the first.
     let kept = chosen.kept.clone()
     let near = pe_math.vec3(78.0f32, 0.0f32, 0.0f32)
-    chosen.follow(all, near, 200u64)
+    chosen.follow(all, 600u64, near, 200u64)
     assert chosen.kept == kept
     chosen.forget()
-    chosen.follow(all, near, 200u64)
+    chosen.follow(all, 600u64, near, 200u64)
     assert chosen.kept == prioritized(all, near, 200u64)
     assert chosen.kept != kept
-    assert chosen.any(0u64) && chosen.place(0u64) is .None && chosen.both(0u64) is .None
+    assert chosen.any(0u64) && !chosen.has(0u64)
+    for i in 0u64..600u64 { assert chosen.has(i) == chosen.kept.contains(i.to_u32()) }
+    // Places without a box are nobody's choice, and one box less makes room for another.
+    let gone = chosen.kept[7u64].to_u64()
+    all[gone] = art.BoxProxy.none()
+    chosen.follow(all, 599u64, near, 200u64)
+    assert chosen.kept.len() == 200u64 && !chosen.has(gone)
     // All of them fit again.
     chosen.keep()
-    chosen.follow(all, pe_math.Vec3.zero(), 600u64)
-    chosen.pick(mut picked, all)
-    assert chosen.all && picked.len() == 600u64 && chosen.place(599u64) == .Some(599u64)
+    chosen.follow(all, 599u64, pe_math.Vec3.zero(), 600u64)
+    assert chosen.all && chosen.kept.is_empty() && chosen.has(598u64)
 }
 
 priv fn lit_box(x: f32, power: f32) -> art.BoxProxy {
@@ -434,10 +434,21 @@ test "two trees in one list lead on to their own ends" {
     let out: Vec<art.BoxProxy> = []
     art.flatten_boxes(mut out, boxes.view_of()[..50u64], 0u64)
     art.flatten_boxes(mut out, boxes.view_of()[50u64..], 0u64)
-    assert out.len() == 198u64
-    assert out[0].min[3] == 99.0f32
-    assert out[99].min[3] == 198.0f32
-    for i in 0u64..out.len() { assert out[i].min[3].to_u64() > i && out[i].min[3].to_u64() <= out.len() }
+    assert out.len() == 200u64
+    // A ray that meets nothing passes both sides of both trees.
+    let (at, rows): (u64, Vec<u64>) = (0u64, [])
+    while at < out.len() { rows.push(at); at = out[at].min[3].to_u64() }
+    assert at == 200u64 && rows == [0u64, 1u64, 100u64, 101u64]
+    // One that meets everything comes to every box once.
+    let (steps, leaves) = (0u64, 0u64)
+    at = 0u64
+    while at < out.len() {
+        steps += 1u64
+        assert steps <= 200u64
+        if out[at].max[3] != 0.0f32 { leaves += 1u64 }
+        at = (if out[at].max[3] == 0.0f32 { out[at].albedo[1] } else { out[at].min[3] }).to_u64()
+    }
+    assert at == 200u64 && leaves == 100u64
 }
 
 test "the budget of moving boxes never starves actors and prioritizes by solid angle" {
@@ -536,7 +547,7 @@ priv fn changing_lamps() -> Vec<u64> {
 
 /// Boxes that wake what is around them, then steps, choices and changes of lists of boxes, all
 /// from one series of numbers.
-priv fn changing_boxes() -> Vec<u64> {
+priv fn changing_boxes() -> Vec<u64> needs { std.test.Asserts } {
     let rng = pe_math.Dice.new(29u32)
     let f = rested_at(pe_math.Vec3.unit_y())
     let rest = f.samples.clone()
@@ -557,7 +568,7 @@ priv fn changing_boxes() -> Vec<u64> {
         all = fold_woken(all, mut f, rest)
         if round % 40u64 == 39u64 { out.push(all) }
     }
-    out.push(stepping_boxes(mut rng))
+    stepping_boxes(mut rng)
     let list: Vec<art.BoxProxy> = []
     for i in 0u32..900u32 { list.push(some_box(mut rng, 60.0f32, i % 50u32 + 1u32)) }
     out.push(chosen_boxes(mut rng, mut list))
@@ -574,38 +585,65 @@ priv fn changing_boxes() -> Vec<u64> {
     out
 }
 
-priv fn stepping_boxes(mut rng: pe_math.Dice) -> u64 {
-    let all = 0u64
+/// Every box that takes steps stops once, eight pictures after the last, unless it jumps or goes.
+priv fn stepping_boxes(mut rng: pe_math.Dice) needs { std.test.Asserts } {
     let going = GoingBoxes.new()
+    let still = Vec.filled<Option<u8>>(40u64, .None)
     let ends: Vec<u32> = []
-    for round in 0u64..400u64 {
-        let steps: Vec<u32> = []
+    for _ in 0u64..400u64 {
+        let (steps, moved): (Vec<u32>, Vec<u32>) = ([], [])
         for i in 0u32..40u32 { if one_of(mut rng, 9u64) == 0u64 { steps.push(i) } }
-        let gone = one_of(mut rng, 160u64).to_u32()
+        let jumps = one_of(mut rng, 160u64).to_u32()
+        steps = [i for i in steps if i != jumps]
+        for i in 0u32..40u32 { if i == jumps || steps.contains(i) { moved.push(i) } }
         ends.clear()
-        going.step(mut ends, steps, |k: u32| -> Option<u32> { if k == gone { .None } else if k > gone { .Some(k - 1u32) } else { .Some(k) } })
-        for v in ends { all = grid_fold(all, v.to_u64() + round) }
+        going.step(mut ends, steps, moved)
+        let expected: Vec<u32> = []
+        for i in 0u32..40u32 {
+            if i == jumps { still[i.to_u64()] = .None; continue }
+            if steps.contains(i) { still[i.to_u64()] = .Some(0u8); continue }
+            let .Some(since) = still[i.to_u64()] else { continue }
+            still[i.to_u64()] = if since + 1u8 == GOING_STOP { .None } else { .Some(since + 1u8) }
+            if since + 1u8 == GOING_STOP { expected.push(i) }
+        }
+        ends.sort()
+        assert ends == expected
     }
-    all
 }
 
-priv fn chosen_boxes(mut rng: pe_math.Dice, mut list: Vec<art.BoxProxy>) -> u64 {
+/// Where a box is among those that are traced. The list is empty if all are.
+priv fn place_among(places: [u32], i: u64) -> Option<u64> {
+    if places.is_empty() { return .Some(i) }
+    if i >= places.len() || places[i] == std.u32.MAX { .None } else { .Some(places[i].to_u64()) }
+}
+
+priv fn chosen_boxes(mut rng: pe_math.Dice, mut list: Vec<art.BoxProxy>) -> u64 needs { std.test.Asserts } {
     let all = 0u64
     let chosen = ChosenBoxes.new()
-    let picked: Vec<art.BoxProxy> = []
+    let (now, before): (Vec<u32>, Vec<u32>) = ([], [])
     for round in 0u64..200u64 {
         let n = if round % 50u64 > 40u64 { 250u64 } else { 900u64 - round }
         if round == 77u64 { chosen.forget() }
         for i in 0u64..list.len() { if one_of(mut rng, 30u64) == 0u64 { list[i].max[3] = -1.0f32 - list[i].max[3] } }
         let part = list.view_of()[..n]
-        chosen.follow(part, pe_math.vec3(round.to_f32() * 0.9f32 - 80.0f32, 1.0f32, 5.0f32), 300u64)
-        chosen.pick(mut picked, part)
+        chosen.follow(part, n, pe_math.vec3(round.to_f32() * 0.9f32 - 80.0f32, 1.0f32, 5.0f32), 300u64)
+        now.clear()
+        if !chosen.all {
+            now = Vec.filled<u32>(n, std.u32.MAX)
+            for k in 0u64..chosen.kept.len() { now[chosen.kept[k].to_u64()] = k.to_u32() }
+        }
+        let picked = if chosen.all { [b for b in part] } else { [part[k.to_u64()] for k in chosen.kept] }
         all = fold_rows(grid_fold(all, if chosen.all { 1u64 } else { 0u64 }), picked)
         for k in 0u64..129u64 {
-            all = grid_fold(all, if chosen.both(7u64 * k) is .Some(v) { 1000u64 * v.0 + v.1 } else { 0u64 })
+            let (was, is_at) = (place_among(before.view_of(), 7u64 * k), place_among(now.view_of(), 7u64 * k))
+            assert chosen.has(7u64 * k) == !(is_at is .None)
+            let both = 0u64
+            if was is .Some(a) { if is_at is .Some(b) { both = 1000u64 * a + b } }
+            all = grid_fold(all, both)
             all = grid_fold(all, if chosen.any(7u64 * k) { 1u64 } else { 0u64 })
         }
         chosen.keep()
+        before = now.clone()
     }
     all
 }
@@ -613,7 +651,6 @@ priv fn chosen_boxes(mut rng: pe_math.Dice, mut list: Vec<art.BoxProxy>) -> u64 
 priv fn replaced_boxes(mut rng: pe_math.Dice, mut list: Vec<art.BoxProxy>) -> u64 {
     let all = 0u64
     let gone: Vec<art.BoxProxy> = []
-    let owners: Vec<art.BoxModel> = []
     for round in 0u32..100u32 {
         let now = list.clone()
         for _ in 0u64..one_of(mut rng, 30u64) { let _ = now.try_remove(one_of(mut rng, now.len())) }
@@ -629,8 +666,13 @@ priv fn replaced_boxes(mut rng: pe_math.Dice, mut list: Vec<art.BoxProxy>) -> u6
         now.truncate(900u64)
         boxes_came_or_went(mut gone, list, now)
         all = fold_rows(all, gone)
-        box_owners(mut owners, now)
-        for o in owners { all = grid_fold(grid_fold(all, o.key.to_u64()), o.boxes.to_u64()) }
+        let own = 0u64
+        for i in 0u64..now.len() {
+            own += 1u64
+            if i + 1u64 < now.len() && now[i].min[3] == now[i + 1u64].min[3] { continue }
+            all = grid_fold(grid_fold(all, now[i].min[3].to_u64()), own)
+            own = 0u64
+        }
         let covered = now.clone()
         let tags: Vec<u32> = [round % 50u32, 7u32, 31u32, 60u32]
         tags.sort()
@@ -682,8 +724,8 @@ test "boxes that change wake and choose what they do in the other engine" {
     let expected: Vec<u64> = [
         // What they wake
         7747326367030316714u64, 10194041862555451078u64, 7591383151010419761u64, 17812388290992790445u64,
-        // Those that stop, are chosen, and come or go
-        7783229801578247586u64, 394629600537495797u64, 17029342437474812252u64,
+        // Those that are chosen, and come or go
+        394629600537495797u64, 17029342437474812252u64,
         // The budget, and unpacked probes
         5739193690198375632u64, 15340050144506662029u64,
     ]
@@ -692,35 +734,6 @@ test "boxes that change wake and choose what they do in the other engine" {
 
 test "a sky that changes counts as in the other engine" {
     assert changing_sky() == (16482895886863746292u64, 212u32)
-}
-
-test "slow motion survives insertions and removals among the boxes" {
-    let make_row = |i: u64| -> art.BoxProxy {
-        art.BoxProxy { min: [i.to_f32(); 4], max: [0.0f32; 4], albedo: [0.0f32; 4] }
-    }
-    for old in 0u64..9u64 {
-        for now in 0u64..9u64 {
-            let raw = [make_row(20u64 + i) for i in 0u64..now]
-            let lim = std.num.min(old, now)
-            for head in 0u64..lim + 1u64 {
-                for tail in 0u64..(lim - head) + 1u64 {
-                    if old == now && (head != now || tail != 0u64) { continue }
-                    let seen = [make_row(i) for i in 0u64..old]
-                    let expected = raw.clone()
-                    let moved: Vec<u32> = []
-                    for i in 0u64..head {
-                        if i % 3u64 == 1u64 { moved.push(i.to_u32()) } else { expected[i] = seen[i] }
-                    }
-                    for i in (now - tail)..now {
-                        let k = old - (now - i)
-                        if i % 3u64 == 1u64 { moved.push(i.to_u32()) } else { expected[i] = seen[k] }
-                    }
-                    remember_seen(mut seen, raw, head, tail, moved)
-                    assert same_boxes(seen, expected)
-                }
-            }
-        }
-    }
 }
 
 test "lamp strips keep the first match and bright position order" {

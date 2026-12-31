@@ -215,8 +215,7 @@ pub fn step(state: str, _input: str) -> Result<str, str> {
 
 test "live_stdin: end_to_end_session_status_swap_fence_unchanged_rollback_redo_and_restart" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
-        let tmp = fresh_saves("live-stdin-e2e-${std.sys.Process.pid()}")
-        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let tmp = test_folder.fresh("live-stdin-e2e")
 
         let b1 = "${tmp}/b1"
         let b1_same = "${tmp}/b1-same"
@@ -229,6 +228,7 @@ test "live_stdin: end_to_end_session_status_swap_fence_unchanged_rollback_redo_a
 
         let read1 = read_folder(b1)
         let session = PlaySession.open(b1, read1, "${tmp}/data", "build-0001", 1000u64)
+        defer { PlaySession.release(move session) }
         assert session.has_started()
         let times = FrameTimesTracker.new()
         let c = FrameClock.start(0u64)
@@ -296,9 +296,7 @@ priv fn typed_live_step(mut session: PlaySession) -> str {
 
 test "live_stdin: typed program, invalid reload, undo and redo all use the current tick" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
-        let tmp = "${test_temp_dir()}/pe-test-live-typed-bridge"
-        let _ = try std.sys.Fs.remove_tree(tmp)
-        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let tmp = test_folder.fresh("live-typed-bridge")
         let a = "${tmp}/a"
         let b = "${tmp}/b"
         let bad = "${tmp}/bad"
@@ -308,6 +306,7 @@ test "live_stdin: typed program, invalid reload, undo and redo all use the curre
         assert typed_live_fixture(b,"7i64")
         assert typed_live_fixture(bad,"invalid.no_such_function()")
         let live = PlaySession.open_compiled(a,read_folder(a),"${tmp}/data","first",0u64)
+        defer { PlaySession.release(move live) }
         if live.compiled.is_empty() {
             std.test.assert_eq("open",std.text.join(live.stops,"; "),"")
             assert false
@@ -316,14 +315,14 @@ test "live_stdin: typed program, invalid reload, undo and redo all use the curre
         defer { live.leave_opening(); close_desktop_guests(mut live.old_guests); live.close_compiled_bridge() }
         let first = read_folder(a).project.program_identity()
         let second = read_folder(b).project.program_identity()
-        assert first!=second && first==live.saves.simulation
+        assert first!=second && first==live.saving.saves({ mut v => v.simulation.clone() })
         std.test.assert_eq("first",typed_live_step(mut live),"{\"n\":1}")
         let receipt = match live.live_swap(b) {
             .Ok(reply) => move reply
             .Err(why) => { std.test.assert_eq("reload",why,""); return }
         }
         assert receipt.contains("program")
-        assert live.saves.simulation==second && live.saves.build==live.build
+        assert live.saving.saves({ mut v => v.simulation.clone() })==second && live.saving.saves({ mut v => v.build.clone() })==live.build
         if live.run is .Some(r) {
             let stamps = r.epoch_stamps()
             assert stamps.len()==1u64 && stamps[0u64].source==first && stamps[0u64].target==second
@@ -339,7 +338,7 @@ test "live_stdin: typed program, invalid reload, undo and redo all use the curre
         assert live.build==current && live.live_history.len()==1u64 && live.live_redo.is_empty()
         std.test.assert_eq("active code survived rejection",typed_live_step(mut live),"{\"n\":15}")
         assert live.rollback_live_swap().is_ok()
-        assert live.build=="first" && live.tick()==3u32 && live.saves.simulation==first
+        assert live.build=="first" && live.tick()==3u32 && live.saving.saves({ mut v => v.simulation.clone() })==first
         std.test.assert_eq("restored old code",typed_live_step(mut live),"{\"n\":16}")
         assert live.redo_live_swap().is_ok()
         assert live.build==current && live.tick()==4u32
@@ -350,7 +349,7 @@ test "live_stdin: typed program, invalid reload, undo and redo all use the curre
         let audio=SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
         defer { SoundOutput.close(move audio) }
         let latest=live.digest()
-        assert live.save_slot("edits",11000u64).is_ok()
+        assert live.save_slot("edits").is_ok()
         assert live.seek_to(0u32,mut audio,12000u64).is_ok()
         assert live.tick()==0u32 && live.compiled[0u64].simulation==first
         if live.seek_to(5u32,mut audio,13000u64) is .Err(why) {
@@ -394,8 +393,7 @@ priv fn live_number(s: PlaySession, key: str) -> f32 {
 
 test "live_stdin: parameter batches and previews are atomic, fenced and recoverable" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
-        let tmp = fresh_saves("live-editor-parameters-${std.sys.Process.pid()}")
-        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let tmp = test_folder.fresh("live-editor-parameters")
         let a = "${tmp}/a"
         let b = "${tmp}/b"
         assert write_live_fixture(a,"yard","1","dark")
@@ -405,6 +403,7 @@ test "live_stdin: parameter batches and previews are atomic, fenced and recovera
         let with_params = base.replace("\"state\":{}",params)
         assert (try std.sys.Fs.write("${a}/game.json",std.bytes.of_str(with_params))).is_ok()
         let session = PlaySession.open(a,read_folder(a),"${tmp}/data","first",1000u64)
+        defer { PlaySession.release(move session) }
         assert session.has_started()
         assert live_number(session,"glow")==1.0f32
         for bad in [
@@ -460,9 +459,8 @@ test "live_stdin: parameter batches and previews are atomic, fenced and recovera
 
 
 test "live_stdin: packaged UI replacement retains live controls and commits presentation atomically" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
-        let tmp = fresh_saves("live-ui-state-${std.sys.Process.pid()}")
-        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = test_folder.fresh("live-ui-state")
         assert write_live_fixture(tmp,"ui-live","1","dark")
         let read = read_folder(tmp)
         let ui = PlayerUi.new(read.project)
@@ -506,8 +504,7 @@ test "live_stdin: packaged UI replacement retains live controls and commits pres
 
 test "live_stdin: damaged sealed scenery cannot publish state, a receipt or history" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
-        let dir = fresh_saves("live-bad-scenery-${std.sys.Process.pid()}")
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let dir = test_folder.fresh("live-bad-scenery")
         let a = "${dir}/a"
         let b = "${dir}/b"
         assert write_live_fixture(a,"yard","1","dark")
@@ -526,6 +523,7 @@ test "live_stdin: damaged sealed scenery cannot publish state, a receipt or hist
         assert (try std.sys.Fs.write("${b}/orders.venom",std.bytes.of_str(code))).is_ok()
         assert (try std.sys.Fs.write("${b}/scenery.json",std.bytes.of_str("{}"))).is_ok()
         let live = PlaySession.open(a,read_folder(a),"${dir}/data","first",0u64)
+        defer { PlaySession.release(move live) }
         live.live_format = .Some(.Bc7)
         let digest = live.digest()
         let receipt = live.last_live_swap.encode()
@@ -538,9 +536,8 @@ test "live_stdin: damaged sealed scenery cannot publish state, a receipt or hist
 }
 
 test "live_stdin: unsealed UI compiles JSX, prevents commands during mount and restores later faults" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = fresh_saves("live-local-entries-${std.sys.Process.pid()}")
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = test_folder.fresh("live-local-entries")
         assert write_live_fixture(dir,"ui-live","1","dark")
         let config = r#"{"version":1,"initial":{"score":2},"presentation":{"opacity":1}}"#
         let a = r#"function view(u) { return <screen><text id="before">First</text></screen> }"#
@@ -591,12 +588,12 @@ test "live_stdin: unsealed UI compiles JSX, prevents commands during mount and r
 
 test "live_stdin: scripted UI commands are ordered, repeated, recorded once and reset with devices" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
-        let dir = fresh_saves("live-input-pulses-${std.sys.Process.pid()}")
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let dir = test_folder.fresh("live-input-pulses")
         assert write_live_fixture(dir,"ui-pulses","1","dark")
         let read = read_folder(dir)
         let devices = DeviceInput.new(controls_of(read.project),true)
         let session = PlaySession.open(dir,read,"${dir}/data","active",1000u64)
+        defer { PlaySession.release(move session) }
         assert session.has_started()
         session.paused = false
         session.mode = "playing"
@@ -695,11 +692,10 @@ test "live_stdin: actual Toolkit handle moves items across collections and prese
 }
 
 test "live_stdin: invalid desktop programs and late handlers never publish failed commands or state" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
         assert !pe_menu.UiScript.parse("function view(").has_view
         assert !pe_menu.UiScript.parse("function view(){return []} /*").has_view
-        let dir = fresh_saves("live-ui-events-${std.sys.Process.pid()}")
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let dir = test_folder.fresh("live-ui-events")
         assert write_live_fixture(dir,"ui-events","1","dark")
         let path = "${dir}/ui/game.jsx"
         let before = r#"function view(u){ return <screen><text id="before">Original</text></screen> }"#
@@ -811,10 +807,10 @@ test "live_stdin: authored controls receive touch, wheel, modifier and field inp
 
 test "live_stdin: quality profile commands preserve pending work and reset graphics independently" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
-        let dir = fresh_saves("live-quality-profile-${std.sys.Process.pid()}")
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let dir = test_folder.fresh("live-quality-profile")
         assert write_live_fixture(dir,"ui-quality","1","dark")
         let session = PlaySession.open(dir,read_folder(dir),"${dir}/data","active",1000u64)
+        defer { PlaySession.release(move session) }
         assert session.has_started()
         session.settings.profile_override = .Some("compact")
         assert session.settings.video.graphics.apply_patch(script_step_options(r#"{"extendedLightGrid":true}"#)) is .Ok(_)
@@ -834,13 +830,22 @@ test "live_stdin: quality profile commands preserve pending work and reset graph
         assert !session.scene_reload_needed
         session.choose_quality(script_step_options(r#"{"mode":"high"}"#))
         assert session.scene_reload_needed && session.settings.profile() == .Some("high")
+        // Reflections that are asked for later need a scene that opens with triangles for them.
+        session.scene_reload_needed = false
+        session.settings.video.tier = .High
+        session.settings.video.traced = false
+        assert session.settings.video.graphics.apply_patch(script_step_options(r#"{"reflections":"low"}"#)) is .Ok(_)
+        assert !session.wish().traces && !session.settings.video.lacks_traces()
+        assert session.settings.video.graphics.apply_patch(script_step_options(r#"{"reflections":"high"}"#)) is .Ok(_)
+        assert session.wish().traces && session.settings.video.lacks_traces()
+        session.settings.video.tier = .Compact
+        assert !session.settings.video.lacks_traces()
     }
 }
 
 test "level selection on menu, start and retry keeps the current run on a bad target" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
-        let dir = fresh_saves("platform-level-selection")
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let dir = test_folder.fresh("platform-level-selection")
         assert write_live_fixture(dir,"ui-levels","1","dark")
         let game = r#"{"schema":1,"id":"ui-levels","name":"Levels","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"fog":0.25},"play":{"levels":{"version":1,"initial":"a","scenes":{"a":{"camera":"cam_a"},"b":{"roots":["cam_b"],"camera":"cam_b","environment":{"fog":1.75,"exposure":0.5}}}}}}"#
         let scene = r#"{"schema":1,"scene":"main","entities":[
@@ -852,6 +857,7 @@ test "level selection on menu, start and retry keeps the current run on a bad ta
         let project = read_folder(dir).project
         let devices = DeviceInput.new(controls_of(project),true)
         let session = PlaySession.open(dir,read_folder(dir),"${dir}/data","active",1000u64)
+        defer { PlaySession.release(move session) }
         assert session.has_started()
         let audio = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
         defer { SoundOutput.close(move audio) }
@@ -929,12 +935,12 @@ test "live_stdin: start and restart honor seed, seat and speed and reset active 
     assert seed.select(interface.j_str("session"),1u32)==stable
     assert seed.select(.Null,42u32)==42u32
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
-        let dir = fresh_saves("live-restart-input-${std.sys.Process.pid()}")
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let dir = test_folder.fresh("live-restart-input")
         assert write_live_fixture(dir,"ui-restart","1","dark")
         let project = read_folder(dir).project
         let devices = DeviceInput.new(controls_of(project),true)
         let session = PlaySession.open(dir,read_folder(dir),"${dir}/data","active",1000u64)
+        defer { PlaySession.release(move session) }
         assert session.has_started()
         let audio = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
         defer { SoundOutput.close(move audio) }
@@ -971,13 +977,12 @@ test "live_stdin: start and restart honor seed, seat and speed and reset active 
 test "a stopped gameplay tick can restart from the keyboard without polling game input" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw,
               std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
-        let dir = "${test_temp_dir()}/pe-retry-${std.sys.Process.pid()}"
-        let _ = try std.sys.Fs.remove_tree(dir)
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let dir = test_folder.fresh("retry")
         assert write_live_fixture(dir,"retry","1","dark")
         let project = read_folder(dir).project
         let devices = DeviceInput.new(controls_of(project),true)
         let session = PlaySession.open(dir,read_folder(dir),"${dir}/data","active",1000u64)
+        defer { PlaySession.release(move session) }
         let audio = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
         defer { SoundOutput.close(move audio) }
         session.queue_launch("start",script_step_options(r#"{"seed":46,"seat":3}"#))
@@ -1013,35 +1018,38 @@ test "a stopped gameplay tick can restart from the keyboard without polling game
 test "live_stdin: openings, cancellation, deferred actions, exported files and playback preserve the exact input tape" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw,
               std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
-        let root="${test_temp_dir()}/pe-open-${std.sys.Process.pid()}"
-        let _=try std.sys.Fs.remove_tree(root)
-        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let root = test_folder.fresh("open")
         assert write_live_fixture(root,"opening","1","dark")
         let project=read_folder(root).project
         let devices=DeviceInput.new(controls_of(project),true)
         let folder="${root}/data/multi chunk drop path with unicode η"
         let session=PlaySession.open(root,read_folder(root),folder,"live",0u64)
+        defer { PlaySession.release(move session) }
         let audio=SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
         defer { SoundOutput.close(move audio) }
         session.queue_launch("start",script_step_options(r#"{"seed":63,"seat":0}"#))
         flush_desktop_ops(mut session,project,mut devices,mut audio,2u64,false)
         assert session.step_turn(100_000_000u64,mut devices,false,mut audio,100_000_002u64)==6u32
         let saved=session.digest()
-        assert session.save_slot("original",110_000_000u64).is_ok()
+        assert session.save_slot("original").is_ok()
         assert session.export_recording("original").is_ok()
         let .Some(path)=interface.j_get_str(session.persistence,"exported") else { assert false; return }
         assert path.len()>64u64 && path.ends_with("-6.recording.json")
         assert session.step_turn(50_000_000u64,mut devices,false,mut audio,150_000_002u64)==3u32
         let active=session.digest()
         let previous_ui=session.ui.snapshot_json()
-        let .Some(previous)=session.saves.open("original") else {assert false;return}
+        let .Some(previous)=session.saving.saves({ mut v => v.open("original") }) else {assert false;return}
         let broken=move previous.played
         broken.interface=.Some(r#"{"version":999,"state":{"text":"wrong"}}"#)
-        assert session.saves.commit("wrong-ui",move broken).is_ok()
+        let changed = Option.Some(move broken)
+        assert session.saving.saves({ mut v => match move changed.take() {
+            .Some(save) => v.commit("wrong-ui",move save).is_ok()
+            .None => false
+        } })
         assert session.load_slot("wrong-ui",mut audio,151_000_000u64).is_err()
         assert session.tick()==9u32 && session.digest()==active
         assert session.ui.snapshot_json()==previous_ui
-        assert session.saves.openable("wrong-ui") is .Some(_)
+        assert session.saving.saves({ mut v => v.openable("wrong-ui") }) is .Some(_)
         assert session.begin_opening("original","original",false,.None).is_ok()
         assert !session.is_playing()
         assert session.finish_opening(mut audio,170_000_000u64,0u64) is .Ok(.None)
@@ -1056,14 +1064,14 @@ test "live_stdin: openings, cancellation, deferred actions, exported files and p
         session.cancel_opening()
         assert session.ops.is_empty() && session.opening.is_empty()
         assert session.digest()==active && session.tick()==9u32 && session.is_playing()
-        assert session.saves.open("discarded") is .None
+        assert session.saving.saves({ mut v => v.open("discarded") }) is .None
 
         assert session.begin_opening("original","original",false,.None).is_ok()
         session.waiting.push(.Seek {tick:3u32})
         session.waiting.push(.Save {slot:"deferred"})
         session.update_opening(mut devices,mut audio,180_000_000u64,100_000_000u64)
         assert session.tick()==3u32
-        let .Some(deferred)=session.saves.open("deferred") else { assert false;return }
+        let .Some(deferred)=session.saving.saves({ mut v => v.open("deferred") }) else { assert false;return }
         assert deferred.played.tick==3u64
         assert session.seek_to(6u32,mut audio,190_000_000u64).is_ok()
         assert session.digest()==saved
@@ -1100,11 +1108,11 @@ test "live_stdin: openings, cancellation, deferred actions, exported files and p
 }
 
 test "live_stdin: presentation cameras validate the whole lens without changing gameplay or saves" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.sdl3.Sdl3Raw, std.sys.Threads.Live } {
-        let dir = fresh_saves("live-camera-commands-${std.sys.Process.pid()}")
-        defer {let _=try std.sys.Fs.remove_tree(dir)}
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw, std.sys.Threads.Live } {
+        let dir = test_folder.fresh("camera-commands")
         assert write_live_fixture(dir,"live-camera","1","light")
         let session=PlaySession.open(dir,read_folder(dir),"${dir}/data","current",0u64)
+        defer { PlaySession.release(move session) }
         session.mode="playing"
         let before=session.digest()
         assert session.set_view(script_step_options(r#"{"id":"camera","cut":true}"#)).is_ok()
@@ -1132,7 +1140,7 @@ test "live_stdin: presentation cameras validate the whole lens without changing 
         }
         let audio=SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
         defer {SoundOutput.close(move audio)}
-        assert session.save_slot("view",3u64).is_ok()
+        assert session.save_slot("view").is_ok()
         assert session.set_view(interface.j_empty_obj()).is_ok()
         assert session.presentation_lens() is .None && session.follows_default
         assert session.load_slot("view",mut audio,4u64).is_ok()
@@ -1142,12 +1150,11 @@ test "live_stdin: presentation cameras validate the whole lens without changing 
 }
 
 test "live_stdin: menu axes, key assignments, viewport settings and unbind are atomic" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let dir="${test_temp_dir()}/pe-control-remap-${std.sys.Process.pid()}"
-        let _=try std.sys.Fs.remove_tree(dir)
-        defer {let _=try std.sys.Fs.remove_tree(dir)}
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = test_folder.fresh("control-remap")
         assert write_live_fixture(dir,"remap","1","light")
         let session=PlaySession.open(dir,read_folder(dir),"${dir}/data","current",0u64)
+        defer { PlaySession.release(move session) }
         let source=r#"{"move":true,"look":false}"#
         let .Ok(plan)=world.ControlPlan.resolve(source,"{}") else {assert false;return}
         let source_map=plan.mapping_json()
@@ -1211,13 +1218,12 @@ test "live_stdin: menu axes, key assignments, viewport settings and unbind are a
 
 
 test "live_stdin: persisted cursor, haptics, bus settings and timed captions use the running mixer" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, pe.ffi.sdl3.Sdl3Raw, std.sys.Threads.Live } {
-        let root="${test_temp_dir()}/pe-live-menu-audio-${std.sys.Process.pid()}"
-        let _=try std.sys.Fs.remove_tree(root)
-        defer { let _=try std.sys.Fs.remove_tree(root) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw, std.sys.Threads.Live } {
+        let root = test_folder.fresh("live-menu-audio")
         assert write_live_fixture(root,"menu-audio","1","dark")
         let folder=SaveFolder.new("${root}/data")
         let session=PlaySession.open(root,read_folder(root),"${root}/data","edition",0u64)
+        defer { PlaySession.release(move session) }
         let initial=session.settings.audio_model()
         assert interface.j_get_f64(initial,"music")==.Some(0.55f64)
         assert interface.j_get_f64(initial,"effects")==.Some(0.94f64)
@@ -1309,9 +1315,8 @@ test "live_stdin: a display turn bridges time between ticks without changing inp
 }
 
 test "live_stdin: committed view tracks just the fields read by the desktop JSX script" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = fresh_saves("live-retained-ui-${std.sys.Process.pid()}")
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = test_folder.fresh("retained-ui")
         assert write_live_fixture(dir,"ui-reads","1","dark")
         let code = r#"
           function handle(e,s,u){

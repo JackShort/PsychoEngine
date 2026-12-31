@@ -70,6 +70,14 @@ struct Response {
     bool ok;
     Bytes data;
 };
+// How far this process has got: a count that rises with every piece of work that went to the card or
+// came back from it, and the kind of work it is at (`WorkStage` in progress.blood). Nothing here takes
+// a lock, so the thread that reports progress never waits for the one that draws.
+inline std::atomic<Q> workDone{0};
+inline std::atomic<U> workStage{0};
+inline void advance() {
+    workDone.fetch_add(1, std::memory_order_relaxed);
+}
 struct Signals {
     std::mutex lock;
     std::atomic<bool> lost{false};
@@ -90,6 +98,7 @@ struct Signals {
         ++validation;
     }
     void finish(Q submission) {
+        advance();
         Q v = done.load();
         while (v < submission && !done.compare_exchange_weak(v, submission)) {
         }
@@ -105,6 +114,8 @@ struct PipelineTicket {
     ComputePipeline compute;
     std::string error;
     bool complete = false;
+    // The stream that asked for it does not wait for it, see `compile_later`.
+    bool later = false;
     PipelineTicket(U id, std::string label) : id(id), label(std::move(label)) {}
 };
 using Ticket = std::shared_ptr<PipelineTicket>;
@@ -266,6 +277,8 @@ struct Context {
     std::mutex shaderCacheLock;
     std::unordered_map<std::string, ShaderModule> shaderCache;
     std::unordered_map<Q, CommandBuffer> lists;
+    // Pipelines that no stream has needed yet. They compile on the worker threads while pictures go on.
+    std::vector<Ticket> later;
     // The submissions that the card has not finished yet, the oldest first.
     std::deque<std::pair<Q, Future>> works;
     QuerySet clock;
@@ -398,9 +411,13 @@ struct Job {
     ComputePassEncoder compute;
     PipelineBuilder pipeline;
     std::vector<Ticket> pending;
-    U renderReady = 0, computeReady = 0;
+    // `awaited` counts the pipelines that this stream had to have: those that it asked for itself, and
+    // those for later that were not ready when it used them.
+    U renderReady = 0, computeReady = 0, awaited = 0;
+    bool ready(const Ticket &item) const;
     void waitFor(const Ticket &item);
     void waitAll();
+    U settleLater();
     std::vector<BindGroupLayoutEntry> layout;
     std::vector<BindGroupEntry> group;
     std::vector<RenderPassColorAttachment> colors;

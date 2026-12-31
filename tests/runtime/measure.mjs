@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import os from 'node:os'
-import { openGPU, serve, initFixture, delay } from './harness.mjs'
+import { openGPU, serve, initFixture, delay, heartbeat } from './harness.mjs'
 import { shots } from './shots.mjs'
 
 const [root, output]=process.argv.slice(2)
@@ -24,10 +24,12 @@ const report={
   layer:release?'static release':operation==='route.play'?'browser simulation':'instrumented camera'
 }
 let browser,page,server
+const moved=heartbeat('load')
 async function snap(label,debug=0){
   const file=label+'.png'
   await page.screenshot({path:path.join(output,file),animations:'disabled',timeout:15000})
   report.captures.push({label,file,debug})
+  moved('capture')
 }
 async function camera(){
   const {shot,debug=0}=args
@@ -49,6 +51,7 @@ async function camera(){
   return camera
 }
 async function trial(){
+  await page.exposeFunction('routeMoved',()=>moved('route'))
   const result=await page.evaluate(async({route,folder})=>{
     const [{default:init,Game},world,code]=await Promise.all([
         import('./'+folder+'/player.js'),fetch(folder+'/world.json').then(r=>r.text()),
@@ -60,7 +63,7 @@ async function trial(){
     game.reset(route.seed??config.seed,route.seat??255)
     for(const item of route.commands||[])game.command(JSON.stringify(item))
     if(route.recording)game.restore(route.recordingText??JSON.stringify(route.recording))
-    else game.advance(route.ticks??config.tickLimit)
+    else for(let left=route.ticks??config.tickLimit;left>0;left-=1800){game.advance(Math.min(left,1800));await routeMoved()}
     const ms=performance.now()-t0
     const status=JSON.parse(game.status())
     const saved=game.save(),recording=JSON.parse(saved)
@@ -111,12 +114,13 @@ try{
   page.setDefaultTimeout(25000)
   page.on('console',m=>{if(m.type()==='error'&&report.errors.length<12)report.errors.push(m.text().slice(0,1000))})
   page.on('pageerror',e=>report.errors.push(e.message.slice(0,1000)))
-  page.on('request',r=>{if(!r.url().startsWith(server.url)&&!r.url().startsWith('data:')&&!r.url().startsWith('blob:'))report.external.push(new URL(r.url()).origin)})
+  page.on('request',r=>{moved();if(!r.url().startsWith(server.url)&&!r.url().startsWith('data:')&&!r.url().startsWith('blob:'))report.external.push(new URL(r.url()).origin)})
   if(release){
     const {profileRelease}=await import('./profile.mjs')
     await profileRelease({page,report,url:server.url,manifest,args,transfer:server.transfer})
   }else{
     await page.goto(server.url)
+    moved(operation)
     if(operation==='route.play')await trial()
     else{
       const info=await initFixture(page,{width,height,client:folder,content:folder,compact,scale:(cost||forward)?(args.scale??1):1,

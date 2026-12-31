@@ -1,0 +1,61 @@
+/// The programs of a game's opening, recorded without a card.
+///
+/// An export opens the game the way the page does and keeps the commands that make programs. The page plays
+/// them back as soon as it has a device, long before the game itself is there. When the painter then asks for
+/// its programs, they are done or on their way.
+namespace pe_player_web
+
+/// What decides which programs a scene asks for, as the name of a list. The page and the export get it from
+/// the same options, so they cannot disagree about it. Neither the size of the window nor what a surface is
+/// called is in it: at worst a program or two of a list is made in vain.
+/// Nor is whether the card takes the first instance of a draw from a buffer. That only packs draws together.
+/// The compact profile never traces, whatever the settings ask.
+pub fn programs_key(options_json: str, compact: bool) -> Result<str, str> {
+    let o = parse_web_scene_open_opts(320u32, 180u32, 320u32, 180u32, compact, 0u32, 0u64, options_json)?
+    let rays = o.traces && !o.tier.is_compact()
+    .Ok("${o.tier.name()}-${o.smooth.name()}-${o.output_mode}-${if o.half_floats { "f16" } else { "f32" }}-${if o.draws_once { "once" } else { "twice" }}-${if rays { "rays" } else { "boxes" }}-${o.gpu_features & ~pe_gpu_abi.FEAT_INDIRECT_FIRST_INSTANCE}")
+}
+
+@export("pe_gpu_programs_key")
+pub fn pe_gpu_programs_key(options_json: [u8], compact: u32, mut out: [u8]) -> u32 {
+    match programs_key(std.text.from_utf8_lossy(options_json), compact != 0u32) {
+        .Ok(key) => write_str_out(key, mut out)
+        .Err(_) => 0u32
+    }
+}
+
+/// The files of an export that the opening of its scene reads
+pub struct RecordedScene {
+    pub world: str
+    pub code: Vec<u8> = []
+    pub scenery: Vec<u8> = []
+    pub foundation: Vec<u8> = []
+    pub coarse: Vec<u8> = []
+    pub sky: Vec<u8> = []
+}
+
+/// The list for a device that these options describe, as `sceneOptions` of the page writes them.
+pub fn record_programs(scene: RecordedScene, options_json: str, compact: bool) -> Result<pe_gpu_abi.ProgramList, str> {
+    let game = WebGameSession.open_boxed(scene.world, scene.code.view_of())?
+    let (painter_box, _) = WebScenePainter.open_boxed(
+        game.view_of()[0u64], scene.scenery.view_of(), scene.foundation.view_of(), scene.coarse.view_of(), scene.sky.view_of(),
+        1280u32, 720u32, 1280u32, 720u32, compact, 0u32, 0u64, true, options_json,
+    )?
+    let list = pe_gpu_abi.ProgramList {}
+    let painters = painter_box.view_of_mut()
+    if !painters[0u64].take_programs(mut list) { return .Err("the opening of the scene wrote a broken frame") }
+    // Then those that the painter asks for once the first picture stands.
+    painters[0u64].pending_setup = false
+    for _ in 0u32..256u32 {
+        let kind = painters[0u64].later_surface()
+        if kind == 0xffff_ffffu32 { break }
+        let _ = painters[0u64].prepare_later(kind)?
+        if !painters[0u64].take_programs(mut list) { return .Err("a later surface wrote a broken frame") }
+        painters[0u64].accept_later(kind)
+    }
+    .Ok(move list)
+}
+
+priv fn WebScenePainter.take_programs(sp: WebScenePainter, mut list: pe_gpu_abi.ProgramList) -> bool {
+    list.add(sp.keeper.dev.stream.cmds.view_of(), sp.keeper.dev.stream.payload.view_of())
+}

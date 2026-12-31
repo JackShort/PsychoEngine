@@ -1250,19 +1250,12 @@ pub struct HeterogeneousGpu {
     pub voxels_cap_bytes: u64
     pub shadow_lut_cap_bytes: u64
 
-    pub bgl: pe_gpu_abi.BindGroupLayout
-    pub pipe_layout: pe_gpu_abi.PipelineLayout
     pub bind_group: pe_gpu_abi.BindGroup
-    pub shader_module: pe_gpu_abi.ShaderModule
-    pub shadow_pipe: pe_gpu_abi.ComputePipeline
-    pub world_shadow_pipe: pe_gpu_abi.ComputePipeline
-    pub march_pipe: pe_gpu_abi.ComputePipeline
+    pub programs: HeteroPrograms
+    /// Whether the programs go when this volume goes.
+    owns_programs: bool
 
     // Depth-aware `.Translucent` compositor resources
-    pub composite_bgl: pe_gpu_abi.BindGroupLayout
-    pub composite_pipe_layout: pe_gpu_abi.PipelineLayout
-    pub composite_shader: pe_gpu_abi.ShaderModule
-    pub composite_pipe: pe_gpu_abi.RenderPipeline
     pub fallback_depth_tex: pe_gpu_abi.Texture
     pub fallback_depth_view: pe_gpu_abi.TextureView
     pub composite_bg: pe_gpu_abi.BindGroup
@@ -1291,17 +1284,101 @@ priv fn mk_hetero_composite_bg(
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 }
 
+/// What a volume of smoke and fire is computed and drawn with. It is the same for every volume, so a
+/// volume that grows or a window that changes its size needs no new programs.
+@derive(Copy)
+pub struct HeteroPrograms {
+    bgl: pe_gpu_abi.BindGroupLayout
+    pipe_layout: pe_gpu_abi.PipelineLayout
+    shader_module: pe_gpu_abi.ShaderModule
+    shadow_pipe: pe_gpu_abi.ComputePipeline
+    world_shadow_pipe: pe_gpu_abi.ComputePipeline
+    march_pipe: pe_gpu_abi.ComputePipeline
+    composite_bgl: pe_gpu_abi.BindGroupLayout
+    composite_pipe_layout: pe_gpu_abi.PipelineLayout
+    composite_shader: pe_gpu_abi.ShaderModule
+    composite_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn HeteroPrograms.new(mut d: pe_gpu_abi.GpuDevice) -> HeteroPrograms fails { pe_plugin.PluginError } {
+    let cs = pe_gpu_abi.STAGE_COMPUTE
+    let bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(2u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(5u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(6u32, cs, pe_gpu_abi.BIND_STORAGE),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let pipe_layout = d.create_pipeline_layout([bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let shader_module = d.create_shader_module("pe-fluids.heterogeneous_volume", WGSL_FLUIDS_HETEROGENEOUS_VOLUME) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let shadow_pipe = d.create_compute_pipeline(pipe_layout.id, shader_module, "cs_volume_shadow", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let world_shadow_pipe = d.create_compute_pipeline(pipe_layout.id, shader_module, "cs_world_shadow_map", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let march_pipe = d.create_compute_pipeline(pipe_layout.id, shader_module, "cs_volume_march", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Depth-aware `.Translucent` fullscreen composite pipeline (premultiplied transmittance blend)
+    let fr = pe_gpu_abi.STAGE_FRAGMENT
+    let composite_bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, fr, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, fr, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(2u32, fr, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(3u32, fr, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, fr, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.texture(5u32, fr, pe_gpu_abi.SAMPLE_DEPTH, pe_gpu_abi.VIEW_2D),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let composite_pipe_layout = d.create_pipeline_layout([composite_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let composite_shader = d.create_shader_module("pe-fluids.hetero_composite", WGSL_FLUIDS_HETERO_COMPOSITE) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let composite_pipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "pe-fluids.hetero.composite"
+        layout: composite_pipe_layout.id
+        vertex: composite_shader
+        vertex_entry: "vs_hetero_composite"
+        fragment: .Some(composite_shader)
+        fragment_entry: "fs_hetero_composite"
+        targets: [
+            pe_gpu_abi.Target {
+                format: pe_gpu_abi.FMT_RGBA16FLOAT
+                write: pe_gpu_abi.WRITE_ALL
+                blend: .Some(pe_gpu_abi.Blend {
+                    color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+                    alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+                })
+            },
+        ]
+        depth: .None
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    HeteroPrograms {
+        bgl, pipe_layout, shader_module, shadow_pipe, world_shadow_pipe, march_pipe
+        composite_bgl, composite_pipe_layout, composite_shader, composite_pipe
+    }
+}
+
+pub fn HeteroPrograms.retire(p: HeteroPrograms, mut d: pe_gpu_abi.GpuDevice) {
+    for lease in [
+        p.shadow_pipe.lease, p.world_shadow_pipe.lease, p.march_pipe.lease, p.shader_module.lease, p.pipe_layout.lease, p.bgl.lease,
+        p.composite_pipe.lease, p.composite_shader.lease, p.composite_pipe_layout.lease, p.composite_bgl.lease,
+    ] { let _ = d.retire_resource(lease) }
+}
+
+/// `shared` are programs that serve more volumes than this one and stay when it goes.
 pub fn HeterogeneousGpu.new(
     mut d: pe_gpu_abi.GpuDevice,
     svt: RuntimeSvtVolume,
     img_width: u32,
     img_height: u32,
     cfg: FluidsHeteroConfig = FluidsHeteroConfig.default(),
+    shared: Option<HeteroPrograms> = .None,
 ) -> HeterogeneousGpu fails { pe_plugin.PluginError } {
     let iw = if img_width > 0u32 { img_width } else { 1u32 }
     let ih = if img_height > 0u32 { img_height } else { 1u32 }
     let sw = if cfg.shadow_width > 0u32 { cfg.shadow_width } else { 1u32 }
     let sh = if cfg.shadow_height > 0u32 { cfg.shadow_height } else { 1u32 }
+
+    let programs = match shared { .Some(made) => made, .None => HeteroPrograms.new(mut d)? }
+    let bgl = programs.bgl
+    let composite_bgl = programs.composite_bgl
 
     let h = svt.header
     let min_origin = svt.world_min()
@@ -1359,18 +1436,6 @@ pub fn HeterogeneousGpu.new(
     let world_shadow_buf = d.create_buffer("pe-fluids.hetero.worldShadow", gpu.BufferDesc { size: sm_sz, usage: s_rw }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
     let image_buf = d.create_buffer("pe-fluids.hetero.image", gpu.BufferDesc { size: img_sz, usage: s_rw }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
-    let cs = pe_gpu_abi.STAGE_COMPUTE
-    let bgl = d.create_layout([
-        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM),
-        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_UNIFORM),
-        pe_gpu_abi.Slot.buffer(2u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
-        pe_gpu_abi.Slot.buffer(3u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
-        pe_gpu_abi.Slot.buffer(4u32, cs, pe_gpu_abi.BIND_STORAGE),
-        pe_gpu_abi.Slot.buffer(5u32, cs, pe_gpu_abi.BIND_STORAGE),
-        pe_gpu_abi.Slot.buffer(6u32, cs, pe_gpu_abi.BIND_STORAGE),
-    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let pipe_layout = d.create_pipeline_layout([bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
     let bind_group = d.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: grid_buf.id, offset: 0u32, size: 80u32 },
         pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: render_buf.id, offset: 0u32, size: 96u32 },
@@ -1380,43 +1445,6 @@ pub fn HeterogeneousGpu.new(
         pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: world_shadow_buf.id, offset: 0u32, size: sm_sz.to_u32() },
         pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: image_buf.id, offset: 0u32, size: img_sz.to_u32() },
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
-    let shader_module = d.create_shader_module("pe-fluids.heterogeneous_volume", WGSL_FLUIDS_HETEROGENEOUS_VOLUME) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let shadow_pipe = d.create_compute_pipeline(pipe_layout.id, shader_module, "cs_volume_shadow", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let world_shadow_pipe = d.create_compute_pipeline(pipe_layout.id, shader_module, "cs_world_shadow_map", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let march_pipe = d.create_compute_pipeline(pipe_layout.id, shader_module, "cs_volume_march", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
-    // Depth-aware `.Translucent` fullscreen composite pipeline (premultiplied transmittance blend)
-    let fr = pe_gpu_abi.STAGE_FRAGMENT
-    let composite_bgl = d.create_layout([
-        pe_gpu_abi.Slot.buffer(0u32, fr, pe_gpu_abi.BIND_UNIFORM),
-        pe_gpu_abi.Slot.buffer(1u32, fr, pe_gpu_abi.BIND_UNIFORM),
-        pe_gpu_abi.Slot.buffer(2u32, fr, pe_gpu_abi.BIND_UNIFORM),
-        pe_gpu_abi.Slot.buffer(3u32, fr, pe_gpu_abi.BIND_READ_STORAGE),
-        pe_gpu_abi.Slot.buffer(4u32, fr, pe_gpu_abi.BIND_READ_STORAGE),
-        pe_gpu_abi.Slot.texture(5u32, fr, pe_gpu_abi.SAMPLE_DEPTH, pe_gpu_abi.VIEW_2D),
-    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let composite_pipe_layout = d.create_pipeline_layout([composite_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let composite_shader = d.create_shader_module("pe-fluids.hetero_composite", WGSL_FLUIDS_HETERO_COMPOSITE) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let composite_pipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
-        label: "pe-fluids.hetero.composite"
-        layout: composite_pipe_layout.id
-        vertex: composite_shader
-        vertex_entry: "vs_hetero_composite"
-        fragment: .Some(composite_shader)
-        fragment_entry: "fs_hetero_composite"
-        targets: [
-            pe_gpu_abi.Target {
-                format: pe_gpu_abi.FMT_RGBA16FLOAT
-                write: pe_gpu_abi.WRITE_ALL
-                blend: .Some(pe_gpu_abi.Blend {
-                    color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
-                    alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
-                })
-            },
-        ]
-        depth: .None
-    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     let fallback_depth_tex = d.create_texture(gpu.TextureDesc {
         width: 1u32, height: 1u32, format: .Depth32Float
@@ -1451,9 +1479,7 @@ pub fn HeterogeneousGpu.new(
         grid: g, render: r, comp
         grid_buf, render_buf, comp_buf, indirection_buf, voxels_buf, shadow_lut_buf, world_shadow_buf, image_buf
         indirection_cap_bytes: ind_sz, voxels_cap_bytes: vox_sz, shadow_lut_cap_bytes: lut_sz
-        bgl, pipe_layout, bind_group, shader_module
-        shadow_pipe, world_shadow_pipe, march_pipe
-        composite_bgl, composite_pipe_layout, composite_shader, composite_pipe
+        bind_group, programs, owns_programs: shared is .None
         fallback_depth_tex, fallback_depth_view, composite_bg
         bound_depth_id: fallback_depth_view.id
         bound_depth_lease: .Some(fallback_depth_view.lease)
@@ -1588,7 +1614,7 @@ pub fn HeterogeneousGpu.bind_composite_depth(
         return
     }
     let next_bg = mk_hetero_composite_bg(
-        mut d, h.composite_bgl, h.grid_buf, h.render_buf, h.comp_buf, h.image_buf, h.world_shadow_buf, depth_view_id,
+        mut d, h.programs.composite_bgl, h.grid_buf, h.render_buf, h.comp_buf, h.image_buf, h.world_shadow_buf, depth_view_id,
     )?
     let _ = d.retire_resource(h.composite_bg.lease)
     h.composite_bg = next_bg
@@ -1682,12 +1708,12 @@ pub fn HeterogeneousGpu.encode_precompute(
     enc.begin_compute_pass("pe-fluids.heterogeneous.volume")
     enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, h.bind_group, empty_dyn)
     if h.active_bricks > 0u32 {
-        enc.set_compute_pipeline(h.shadow_pipe)
+        enc.set_compute_pipeline(h.programs.shadow_pipe)
         enc.dispatch_workgroups(h.active_bricks, 1u32, 2u32)
     }
-    enc.set_compute_pipeline(h.world_shadow_pipe)
+    enc.set_compute_pipeline(h.programs.world_shadow_pipe)
     enc.dispatch_workgroups(div_ceil_u32(h.shadow_width, 8u32), div_ceil_u32(h.shadow_height, 8u32), 1u32)
-    enc.set_compute_pipeline(h.march_pipe)
+    enc.set_compute_pipeline(h.programs.march_pipe)
     enc.dispatch_workgroups(div_ceil_u32(h.img_width, 8u32), div_ceil_u32(h.img_height, 8u32), 1u32)
     enc.end_compute_pass()
 }
@@ -1703,14 +1729,14 @@ pub fn HeterogeneousGpu.encode_translucent_composite(
     let empty_dyn: [u32; 0] = []
     let hdr = pe_gpu_abi.PassColor { view: color_view_id, load: pe_gpu_abi.LOAD_KEEP }
     enc.begin_wide_pass("pe-fluids.heterogeneous.composite", [hdr], .None, pe_gpu_abi.PassExtra {})
-    enc.set_render_pipeline(h.composite_pipe)
+    enc.set_render_pipeline(h.programs.composite_pipe)
     enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, h.composite_bg, empty_dyn)
     enc.draw(3u32, 1u32, 0u32, 0u32)
     enc.end_render_pass()
     h.composite_passes += 1u64
 }
 
-/// Retires every GPU buffer, layout, bind group, shader module, texture, and pipeline cleanly.
+/// Retires every GPU buffer, bind group and texture cleanly, and the programs unless other volumes share them.
 pub fn HeterogeneousGpu.retire_all(h: HeterogeneousGpu, mut d: pe_gpu_abi.GpuDevice) {
     let _ = d.retire_resource(h.grid_buf.lease)
     let _ = d.retire_resource(h.render_buf.lease)
@@ -1721,17 +1747,8 @@ pub fn HeterogeneousGpu.retire_all(h: HeterogeneousGpu, mut d: pe_gpu_abi.GpuDev
     let _ = d.retire_resource(h.world_shadow_buf.lease)
     let _ = d.retire_resource(h.image_buf.lease)
     let _ = d.retire_resource(h.bind_group.lease)
-    let _ = d.retire_resource(h.shadow_pipe.lease)
-    let _ = d.retire_resource(h.world_shadow_pipe.lease)
-    let _ = d.retire_resource(h.march_pipe.lease)
-    let _ = d.retire_resource(h.shader_module.lease)
-    let _ = d.retire_resource(h.pipe_layout.lease)
-    let _ = d.retire_resource(h.bgl.lease)
     let _ = d.retire_resource(h.composite_bg.lease)
-    let _ = d.retire_resource(h.composite_pipe.lease)
-    let _ = d.retire_resource(h.composite_shader.lease)
-    let _ = d.retire_resource(h.composite_pipe_layout.lease)
-    let _ = d.retire_resource(h.composite_bgl.lease)
+    if h.owns_programs { h.programs.retire(mut d) }
     let _ = d.retire_resource(h.fallback_depth_view.lease)
     let _ = d.retire_resource(h.fallback_depth_tex.lease)
 }

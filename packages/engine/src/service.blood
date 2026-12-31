@@ -5696,6 +5696,9 @@ priv fn svc_route_harness_fault(log: str) -> str {
     msg[0u64..lim].clone()
 }
 
+/// The silence of a player or a browser that plays a route or measures.
+priv const ROUTE_SILENCE_NS: u64 = 180_000_000_000u64
+
 priv fn svc_route_run_desktop(
     root: str,
     engine_home: str,
@@ -5723,16 +5726,15 @@ priv fn svc_route_run_desktop(
     std.sys.arg(mut cmd, route_path)
     std.sys.arg(mut cmd, "--report")
     std.sys.arg(mut cmd, report_path)
-    std.sys.timeout(mut cmd, 180_000_000_000u64)
 
-    let out_res = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => {
+    let out_res = match run_worker(cmd, PreviewWorkerPatience.once(ROUTE_SILENCE_NS)) {
+        .Ok(out) => move out
+        .Err(lost) => {
             let _ = try std.sys.Fs.remove_tree(work_dir)
-            return .Err(EngineFault.new("route_timeout", "desktop route timed out"))
-        }
-        std.sys.IoError { .. } => {
-            let _ = try std.sys.Fs.remove_tree(work_dir)
-            return .Err(EngineFault.new("missing_player", "the desktop runner needs the native player, run scripts/native.sh"))
+            return .Err(match lost {
+                .NotStarted => EngineFault.new("missing_player", "the desktop runner needs the native player, run scripts/native.sh")
+                .Ended { fault } => EngineFault.new("route_timeout", "The desktop player was ended while it played the route. ${fault.message}")
+            })
         }
     }
     match out_res.status {
@@ -5827,23 +5829,13 @@ fn run_browser_harness(
     std.sys.in_dir(mut cmd, measure_cwd)
     cmd.env = .Some(rt.child_env.clone())
     let seconds = j_opt_u64(picture_field(input_obj, "args"), "seconds", 0u64)?
-    let limit = std.num.min(seconds, 4294967295u64) + 180u64
-    std.sys.timeout(mut cmd, limit * 1_000_000_000u64)
-
-    let child = std.sys.spawn_stdin(cmd) catch {
-        std.sys.IoError { .. } => {
-            return .Err(EngineFault.new("browser_unavailable", "browser diagnostics require Node.js and Playwright"))
-        }
-    }
-    let ib: [u8] = input_json
-    let _ = try child.write_all(ib)
-    let out_res = child.close() catch {
-        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => {
-            return .Err(EngineFault.new("route_timeout", "browser diagnostic timed out"))
-        }
-        std.sys.IoError { .. } => {
-            return .Err(EngineFault.new("route_failed", "browser harness failed waiting for exit"))
-        }
+    // It may do nothing but measure for that long
+    let patience = PreviewWorkerPatience.once(ROUTE_SILENCE_NS)
+    patience.stall_ns += std.num.min(seconds, 4294967295u64) * 1_000_000_000u64
+    let out_res = match run_worker(cmd, patience, input_json) {
+        .Ok(out) => move out
+        .Err(.NotStarted) => return .Err(EngineFault.new("browser_unavailable", "browser diagnostics require Node.js and Playwright"))
+        .Err(.Ended { fault }) => return .Err(EngineFault.new("route_timeout", "The browser was ended while it measured. ${fault.message}"))
     }
 
     let report_path = "${work_dir}/report.json"

@@ -2171,78 +2171,40 @@ priv fn hil_mk_tex(
     (tex, view)
 }
 
-pub fn HillaireSkyGpu.create(mut device: pe_gpu_abi.GpuDevice) -> HillaireSkyGpu fails { pe_plugin.PluginError } {
-    let medium_buf = device.create_buffer("pe-atmosphere.hillaireMedium", gpu.BufferDesc {
-        size: std.GpuLayout.gpu_size<HillaireMediumGpu>()
-        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
-    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let view_buf = device.create_buffer("pe-atmosphere.hillaireView", gpu.BufferDesc {
-        size: std.GpuLayout.gpu_size<HillaireViewGpu>()
-        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
-    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let resolve_buf = device.create_buffer("pe-atmosphere.hillaireResolve", gpu.BufferDesc {
-        size: std.GpuLayout.gpu_size<HillaireResolveGpu>()
-        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
-    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let linear_clamp = device.create_sampler(pe_gpu_abi.SamplerDesc {
-        address_mode: 0u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32,
-    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+/// What the sky is computed and drawn with. A game whose scripts can bring a sky has them made long
+/// before it does, because the card's compiler needs long for them.
+@derive(Copy)
+struct HillairePrograms {
+    device_gen: u64
+    shader: pe_gpu_abi.ShaderModule
+    dome_shader: pe_gpu_abi.ShaderModule
+    resolve_shader: pe_gpu_abi.ShaderModule
+    transmittance_pipe: pe_gpu_abi.ComputePipeline
+    multiscatter_pipe: pe_gpu_abi.ComputePipeline
+    sky_view_pipe: pe_gpu_abi.ComputePipeline
+    aerial_pipe: pe_gpu_abi.ComputePipeline
+    dome_bridge_pipe: pe_gpu_abi.ComputePipeline
+    aerial_resolve_pipe: pe_gpu_abi.RenderPipeline
+}
 
-    let (transmittance_tex, transmittance_view) = hil_mk_tex(mut device, HILLAIRE_TRANSMITTANCE_W, HILLAIRE_TRANSMITTANCE_H)?
-    let (multiscatter_tex, multiscatter_view) = hil_mk_tex(mut device, HILLAIRE_MULTISCATTER_W, HILLAIRE_MULTISCATTER_H)?
-    let (sky_view_tex, sky_view_view) = hil_mk_tex(mut device, HILLAIRE_SKY_VIEW_W, HILLAIRE_SKY_VIEW_H)?
-    let (aerial_volume_tex, aerial_volume_view) = hil_mk_tex(mut device, HILLAIRE_AERIAL_W, HILLAIRE_AERIAL_H * HILLAIRE_AERIAL_D)?
-
+fn HillairePrograms.new(mut device: pe_gpu_abi.GpuDevice) -> HillairePrograms fails { pe_plugin.PluginError } {
     let shader = device.create_shader_module("pe-atmosphere.hillaireSky", RAW_WGSL_HILLAIRE_ATMOSPHERE) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
 
-    // Pass 1: Transmittance LUT (auto-derived layout -> exact storage texture format on Metal/Dawn)
+    // The layouts come from the shader, so the storage images have the exact formats.
     let transmittance_pipe = device.create_compute_pipeline(0u32, shader, "cs_transmittance_lut", false) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
-    let transmittance_bg = device.create_bind_group(transmittance_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
-    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
-    // Pass 2: Multi-Scattering LUT (bindings 0, 2, 3, 6)
     let multiscatter_pipe = device.create_compute_pipeline(0u32, shader, "cs_multiscatter_lut", false) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
-    let multiscatter_bg = device.create_bind_group(multiscatter_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
-    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
-    // Pass 3: Sky-View LUT (bindings 0, 1, 2, 3, 4, 7)
     let sky_view_pipe = device.create_compute_pipeline(0u32, shader, "cs_sky_view_lut", false) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
-    let sky_view_bg = device.create_bind_group(sky_view_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: view_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: sky_view_view.id, offset: 0u32, size: 0u32 },
-    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
-    // Pass 4: 32x32x32 Aerial Perspective Volume LUT (bindings 0, 1, 2, 3, 4, 8)
     let aerial_pipe = device.create_compute_pipeline(0u32, shader, "cs_aerial_perspective_lut", false) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
-    let aerial_bg = device.create_bind_group(aerial_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: view_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 8u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: aerial_volume_view.id, offset: 0u32, size: 0u32 },
-    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
     // Bridge Pass A: Sky-View LUT -> stormDome (`128x64` Rgba16Float)
     let dome_shader = device.create_shader_module("pe-atmosphere.hillaireDomeBridge", RAW_WGSL_HILLAIRE_DOME_BRIDGE) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
@@ -2265,6 +2227,86 @@ pub fn HillaireSkyGpu.create(mut device: pe_gpu_abi.GpuDevice) -> HillaireSkyGpu
         alpha_blend: false
         samples: 1u32
     }, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    HillairePrograms {
+        device_gen: device.device_gen
+        shader, dome_shader, resolve_shader, transmittance_pipe, multiscatter_pipe, sky_view_pipe, aerial_pipe
+        dome_bridge_pipe, aerial_resolve_pipe
+    }
+}
+
+fn HillairePrograms.retire(p: HillairePrograms, mut d: pe_gpu_abi.GpuDevice) {
+    for lease in [
+        p.transmittance_pipe.lease, p.multiscatter_pipe.lease, p.sky_view_pipe.lease, p.aerial_pipe.lease,
+        p.dome_bridge_pipe.lease, p.aerial_resolve_pipe.lease, p.shader.lease, p.dome_shader.lease, p.resolve_shader.lease,
+    ] { let _ = d.retire_resource(lease) }
+}
+
+pub fn HillaireSkyGpu.create(mut device: pe_gpu_abi.GpuDevice) -> HillaireSkyGpu fails { pe_plugin.PluginError } {
+    let programs = HillairePrograms.new(mut device)?
+    HillaireSkyGpu.create_with(mut device, programs)?
+}
+
+/// The images and buffers of a sky whose programs are there already.
+fn HillaireSkyGpu.create_with(mut device: pe_gpu_abi.GpuDevice, programs: HillairePrograms) -> HillaireSkyGpu fails { pe_plugin.PluginError } {
+    let HillairePrograms {
+        shader, dome_shader, resolve_shader, transmittance_pipe, multiscatter_pipe, sky_view_pipe, aerial_pipe
+        dome_bridge_pipe, aerial_resolve_pipe, ..
+    } = programs
+    let medium_buf = device.create_buffer("pe-atmosphere.hillaireMedium", gpu.BufferDesc {
+        size: std.GpuLayout.gpu_size<HillaireMediumGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let view_buf = device.create_buffer("pe-atmosphere.hillaireView", gpu.BufferDesc {
+        size: std.GpuLayout.gpu_size<HillaireViewGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let resolve_buf = device.create_buffer("pe-atmosphere.hillaireResolve", gpu.BufferDesc {
+        size: std.GpuLayout.gpu_size<HillaireResolveGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let linear_clamp = device.create_sampler(pe_gpu_abi.SamplerDesc {
+        address_mode: 0u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32,
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let (transmittance_tex, transmittance_view) = hil_mk_tex(mut device, HILLAIRE_TRANSMITTANCE_W, HILLAIRE_TRANSMITTANCE_H)?
+    let (multiscatter_tex, multiscatter_view) = hil_mk_tex(mut device, HILLAIRE_MULTISCATTER_W, HILLAIRE_MULTISCATTER_H)?
+    let (sky_view_tex, sky_view_view) = hil_mk_tex(mut device, HILLAIRE_SKY_VIEW_W, HILLAIRE_SKY_VIEW_H)?
+    let (aerial_volume_tex, aerial_volume_view) = hil_mk_tex(mut device, HILLAIRE_AERIAL_W, HILLAIRE_AERIAL_H * HILLAIRE_AERIAL_D)?
+
+    // Pass 1: Transmittance LUT (auto-derived layout -> exact storage texture format on Metal/Dawn)
+    let transmittance_bg = device.create_bind_group(transmittance_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Pass 2: Multi-Scattering LUT (bindings 0, 2, 3, 6)
+    let multiscatter_bg = device.create_bind_group(multiscatter_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Pass 3: Sky-View LUT (bindings 0, 1, 2, 3, 4, 7)
+    let sky_view_bg = device.create_bind_group(sky_view_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: view_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: sky_view_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Pass 4: 32x32x32 Aerial Perspective Volume LUT (bindings 0, 1, 2, 3, 4, 8)
+    let aerial_bg = device.create_bind_group(aerial_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: view_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 8u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: aerial_volume_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     HillaireSkyGpu {
         medium_buf, view_buf, resolve_buf, linear_clamp,

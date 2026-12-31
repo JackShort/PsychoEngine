@@ -1,0 +1,49 @@
+/// psychoengine-recorder <folder with the files of a scene> <options.json>...
+///
+/// Each file of options describes one kind of device. Its list goes to `<folder>/programs/<name>.list`, and
+/// the name goes to the output. Kinds that need the same list share it.
+namespace pe_player_recorder
+
+priv fn file_of(folder: str, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read("${folder}/${name}") catch { _ => return [] }
+}
+
+priv fn record(folder: str, devices: [str]) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+    let scene = pe_player_web.RecordedScene {
+        world: std.sys.Fs.read_text("${folder}/world.json") catch { _ => return .Err("no world.json in ${folder}") }
+        code: file_of(folder, "orders.venom")
+        scenery: file_of(folder, "scenery.json")
+        foundation: file_of(folder, "foundation.mesh")
+        coarse: file_of(folder, "coarse.mat")
+        sky: file_of(folder, "world.sky")
+    }
+    let done: Vec<str> = []
+    for i in 0u64..devices.len() {
+        let options = std.sys.Fs.read_text(devices[i]) catch { _ => return .Err("cannot read ${devices[i]}") }
+        let key = pe_player_web.programs_key(options, false)?
+        if done.contains(key) { continue }
+        let list = pe_player_web.record_programs(scene, options, false)?
+        let to = "${folder}/programs"
+        std.sys.Fs.make_dir_all(to) catch { _ => return .Err("cannot make ${to}") }
+        std.sys.Fs.write("${to}/${key}.list", list.pack()) catch { _ => return .Err("cannot write ${to}/${key}.list") }
+        std.sys.Stdio.write_out("${key} ${list.count} commands, ${list.texts.len()} bytes of texts\n") catch { _ => {} }
+        done.push(key)
+    }
+    .Ok(())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(one) { args.push(one) }
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: psychoengine-recorder <folder> <options.json>...")
+            return 2u8
+        }
+        if record(args[0u64], args.view_of()[1u64..]) is .Err(why) {
+            std.sys.Stdio.eprintln(why)
+            return 1u8
+        }
+        0u8
+    }
+}

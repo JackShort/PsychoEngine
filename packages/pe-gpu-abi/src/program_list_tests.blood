@@ -1,0 +1,66 @@
+namespace pe_gpu_abi
+
+priv const DRAWN: str = "@group(0) @binding(0) var<uniform> f: vec4f;\noverride deep: f32 = 1.0;\n@vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return f * f32(i); }\n@fragment fn shade() -> @location(0) vec4f { return f * deep; }\n@compute @workgroup_size(1) fn sum() { _ = f.x * deep; }"
+
+/// What a stream makes: for each program its kind, its texts and its other words.
+priv fn made(words: [u32], payload: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < words.len() {
+        let next = at + (words[at] >> 16u32).to_u64()
+        let op = words[at] & 0xffffu32
+        if makes_programs(op) {
+            let texts = text_words(words[at..next]) ?? []
+            let line = "${op}"
+            for i in at + 1u64..next {
+                if texts.contains(i - at) {
+                    let from = words[i].to_u64()
+                    line = "${line} '${std.text.from_utf8_lossy(payload[from..from + words[i + 1u64].to_u64()])}'"
+                } else { line = "${line} ${words[i]}" }
+            }
+            out.push(line)
+        }
+        at = next
+    }
+    out
+}
+
+test "a list of programs makes the same programs as the frames it was taken from" {
+    let d = GpuDevice.new(8u32, 8u32, 1u64)
+    let list = ProgramList {}
+    let before: Vec<str> = []
+    for round in 0u32..3u32 {
+        d.begin_frame()
+        let layout = d.create_layout([Slot.buffer(0u32, 3u32, 1u32)])?
+        let whole = d.create_pipeline_layout([layout])?
+        let module = d.create_shader_module("surface", DRAWN)?
+        let wide = d.create_wide_pipeline(PipelineDesc {
+            label: "wide ${round}", layout: whole.id, vertex: module, vertex_entry: "corner", fragment: .Some(module), fragment_entry: "shade"
+            fragment_constants: [Constant { name: "deep", value: round.to_f64() + 0.5f64 }]
+            targets: [Target { format: FMT_RGBA8UNORM }]
+        })?
+        let _ = d.create_wide_compute("count ${round}", 0u32, module, "sum", [Constant { name: "deep", value: 2.0f64 }])?
+        let _ = d.create_compute_pipeline(0u32, module, "sum", false)?
+        let _ = d.retire_resource(wide.lease)
+        let _ = d.finish_frame()
+        for line in made(d.stream.cmds.view_of(), d.stream.payload.view_of()) { before.push(line.clone()) }
+        assert list.add(d.stream.cmds.view_of(), d.stream.payload.view_of())
+    }
+    assert before.len() == list.count.to_u64() && list.count > 12u32
+    assert made(list.words.view_of(), list.texts.view_of()) == before
+    assert validate_command_words(list.words.view_of()) == .Some(list.count)
+    // A text that three frames sent is there once.
+    assert std.text.from_utf8_lossy(list.texts.view_of()).split("fn corner").len() == 2u64
+    let file = list.pack()
+    assert file.len() == 12u64 + list.words.len() * 4u64 + list.texts.len()
+}
+
+test "a broken frame leaves a list of programs as it was" {
+    let list = ProgramList {}
+    let wrong = [(6u32 << 16u32) | OP_CREATE_SHADER_MODULE, 1u32, 0u32, 9u32, 0u32, 0u32]
+    assert !list.add(wrong, "short")
+    assert !list.add([(3u32 << 16u32) | OP_CREATE_SHADER_MODULE, 1u32, 0u32], "")
+    assert !list.add([(9u32 << 16u32) | OP_WIDE_COMPUTE_PIPELINE, 1u32, 0u32, 2u32, 0u32, 0u32, 40u32, 0u32, 0u32], "")
+    assert !list.add([(4u32 << 16u32) | OP_SUBMIT], "")
+    assert list.count == 0u32 && list.words.is_empty() && list.texts.is_empty()
+}

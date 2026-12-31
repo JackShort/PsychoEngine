@@ -1,0 +1,80 @@
+/// Tests that use the graphics card take turns, across all processes of the computer.
+///
+/// `venom test` gives every test a process of its own and runs many at once, and several runs can go on
+/// side by side. If all of them drew at once, each would be slow in a way that no test can foresee. So a
+/// test names its turn next to the card, and waits for it there:
+///
+///     provide { pe.ffi.wgpu.WgpuRaw, card_turn.Shared, .. }    with at most `MOST` others
+///     provide { pe.ffi.wgpu.WgpuRaw, card_turn.Alone, .. }     if the test measures time
+///
+/// Both also give the test the files and the clock of this computer, because a turn is a lock on real files.
+/// A test that wants pretended ones provides them inside. The system takes a lock back when the process ends,
+/// however it ends, so a test that was killed keeps nobody waiting. The children of a test take no turns.
+namespace card_turn
+
+/// Tests that may use the card at the same time.
+pub const MOST: u64 = 4u64
+
+/// How long the first in the line sleeps before it looks for a free place again.
+priv const LOOK_AGAIN_MS: i64 = 5i64
+
+/// Not the temporary folder of the process: `venom test` gives each test another one.
+priv fn common_folder() -> str {
+    if std.os.target() is .Windows { "C:/Users/Public/psychoengine-card" } else { "/tmp/psychoengine-card" }
+}
+
+/// The right to use the card, until it is given back.
+pub linear struct Turn { priv places: Vec<std.sys.Fs.Lock> }
+
+/// Waits for a turn. All wait at the door, and only the first of them looks for places. So nobody is
+/// overtaken, least of all a test that needs all places at once.
+pub fn Turn.take(folder: str, alone: bool) -> Turn needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let door = std.sys.Fs.lock_path("${folder}/door")?
+    defer door.release()
+    let places = Vec.new_linear<std.sys.Fs.Lock>()
+    errdefer Turn.leave(move places)
+    if alone {
+        for i in 0u64..MOST { places.push(std.sys.Fs.lock_path("${folder}/place-${i}")?) }
+        return Turn { places: move places }
+    }
+    loop {
+        for i in 0u64..MOST {
+            if std.sys.Fs.try_lock_path("${folder}/place-${i}")? is .Some(place) {
+                places.push(move place)
+                return Turn { places: move places }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+}
+
+priv fn Turn.leave(move places: Vec<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    for place in move places { place.release() }
+}
+
+pub fn Turn.give_back(move turn: Turn) needs { std.sys.Fs } {
+    let Turn { places } = move turn
+    Turn.leave(move places)
+}
+
+/// A turn that lasts from the start of a `provide` to its end.
+pub service CardTurn { fn is_alone() -> bool }
+
+pub layer CardTurn.Shared: CardTurn needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let turn: Turn = Turn.take(common_folder(), false)?
+    defer Turn.give_back(move turn)
+    fn is_alone() -> bool { false }
+}
+
+pub layer CardTurn.Alone: CardTurn needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let turn: Turn = Turn.take(common_folder(), true)?
+    defer Turn.give_back(move turn)
+    fn is_alone() -> bool { true }
+}
+
+/// For a test that needs a card, and does not mind others.
+pub layer Shared = { std.sys.SystemFs, std.sys.Clock.Live, CardTurn.Shared }
+
+/// For a test that measures how long something takes.
+pub layer Alone = { std.sys.SystemFs, std.sys.Clock.Live, CardTurn.Alone }

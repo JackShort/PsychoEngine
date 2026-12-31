@@ -1,0 +1,80 @@
+/// What the engine hears while a player works for it.
+namespace pe_player_desktop
+
+/// The steps and the phase of the next report on `fd`, or `(0, "")` if none comes.
+priv fn next_report(fd: std.os.Fd, mut rest: str) -> (u64, str) needs { std.sys.Net, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let until = std.perf.now_ns() + 60_000_000_000u64
+    while std.perf.now_ns() < until {
+        if (try std.text.find(rest, "\n")) is .Ok(end) {
+            let line = rest[0u64..end].clone()
+            rest = rest[end + 1u64..rest.len()].clone()
+            let said = std.json.Value.parse(line) catch { _ => return (0u64, "") }
+            let .Some(progress) = pwe_j_get(said, "progress") else { return (0u64, "") }
+            return (pwe_j_u64(said, "steps", 0u64), pwe_j_str(progress, "phase") ?? "")
+        }
+        chunk.clear()
+        match try std.sys.Net.recv_upto(fd, mut chunk, 4096u64) {
+            .Ok(n) if n > 0u64 => rest.push(std.text.from_utf8_lossy(chunk.view_of()))
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => std.sys.Clock.sleep(std.time.millis(5i64))
+            _ => return (0u64, "")
+        }
+    }
+    (0u64, "")
+}
+
+priv fn caller(port: u16) -> std.os.Fd needs { std.sys.Net, std.test.Asserts } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None) catch { _ => std.os.from_raw(-1i32) }
+    assert (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+    fd
+}
+
+test "a client hears how the work gets on, and one that calls meanwhile hears that it has to wait" {
+    provide {
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Threads.Live,
+        pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
+    } {
+        let options = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32, v6_only: .None }
+        let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), options) else { assert false; return }
+        let port = std.sys.Net.local_port(listener) catch { _ => 0u16 }
+        assert (try std.sys.Net.set_nonblocking(listener, true)).is_ok()
+        let door = std.os.into_raw(move listener)
+        let first = caller(port)
+        let client = -1i32
+        let until = std.perf.now_ns() + 60_000_000_000u64
+        while client < 0i32 && std.perf.now_ns() < until { client = let_in(door) ?? -1i32 }
+        assert client >= 0i32
+
+        note_work(.Cook)
+        let beat = Heartbeat.start(.Socket { client, door })
+        let second = caller(port)
+        let (heard, late) = ("", "")
+        let (steps, phase) = next_report(first, mut heard)
+        assert steps > 0u64
+        std.test.assert_eq("the work", phase, "cook")
+        std.test.assert_eq("the other one", next_report(second, mut late).1, "queued")
+        note_work(.Frames)
+        // A line of the time before may still be on its way
+        let next = next_report(first, mut heard)
+        if next.1 == "cook" { next = next_report(first, mut heard) }
+        std.test.assert_eq("the work", next.1, "frames")
+        assert next.0 > steps
+
+        let waiting = beat.stop()
+        std.test.assert_eq("still waiting", waiting.len(), 1u64)
+        // Nothing comes between the reports and the answer
+        assert send_whole(client, std.bytes.of_str("{\"steps\":0,\"progress\":{\"phase\":\"answer\"}}\n").view_of())
+        let last = next_report(first, mut heard).1
+        while last == "frames" { last = next_report(first, mut heard).1 }
+        std.test.assert_eq("the end", last, "answer")
+
+        std.sys.Net.close_quiet(move first)
+        std.sys.Net.close_quiet(move second)
+        for raw in [client, waiting[0u64], door] { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    }
+}

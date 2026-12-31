@@ -1,0 +1,64 @@
+/// Routes that the player plays by itself.
+namespace pe_player_desktop
+
+test "desktop run_route plays bell-yard miss and ring with full status, receipts, recording, checkpoints, and platform" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe.ffi.crash.CrashRaw, pe.ffi.wgpu.WgpuRaw, card_turn.Shared } {
+        let tmp = test_folder.fresh("desktop-route")
+
+        let expected_sim = "44e19dcda4f3d8799e955b6392ecc74c00616fdc703575006bffbada4f3d1f43"
+        let expected_miss = "0932c8b612e6a5347d93f8cdb111d4e7cf093438a4ab7005941803f1d07bdbc9"
+        let expected_ring = "08920b271d96bb4f92656f34b95eafa50e9538d861226ae9f5919288b7ea0ec9"
+
+        // 1. bell-yard `miss` route
+        let miss_rep = "${tmp}/miss.json"
+        let mc = parse_cli(["tests/fixtures/bell-yard", "--route", "tests/fixtures/bell-yard/routes/miss.json", "--report", miss_rep.clone(), "--data", "${tmp}/data"])
+        match run_route(mc) {
+            .Ok(()) => {}
+            .Err(why) => {
+                std.test.assert_eq("miss run_route failed: ${why}", "err", "ok")
+                return
+            }
+        }
+        let miss_raw = text_or(miss_rep, "")
+        let .Ok(miss_v) = try std.json.Value.parse(miss_raw) else { assert false; return }
+        std.test.assert_eq("miss verdict", opt_str_field(miss_v, "verdict") ?? "", "pass")
+        std.test.assert_eq("miss digest", opt_str_field(miss_v, "digest") ?? "", expected_miss)
+        assert miss_raw.contains("\"restored\":true")
+        assert miss_raw.contains("\"platform\":{\"os\":")
+        let .Some(mst) = miss_v.get_view("status") else { assert false; return }
+        std.test.assert_eq("miss status.simulation", opt_str_field(mst, "simulation") ?? "", expected_sim)
+        std.test.assert_eq("miss status.digest", opt_str_field(mst, "digest") ?? "", expected_miss)
+        assert miss_v.get_view("receipts") is .Some(.List { .. })
+        if miss_v.get_view("checkpoints") is .Some(.List { items }) {
+            std.test.assert_eq("miss checkpoints count", items.len(), 3u64)
+            for i in 0u64..items.len() {
+                assert items[i].get_view("match") is .Some(.Bool { value: true })
+            }
+        } else { assert false; return }
+
+        // 2. bell-yard `ring` route + recording replay roundtrip
+        let ring_rep = "${tmp}/ring.json"
+        let rc = parse_cli(["tests/fixtures/bell-yard", "--route", "tests/fixtures/bell-yard/routes/ring.json", "--report", ring_rep.clone(), "--data", "${tmp}/data"])
+        assert run_route(rc) is .Ok(())
+        let ring_raw = text_or(ring_rep, "")
+        let .Ok(ring_v) = try std.json.Value.parse(ring_raw) else { assert false; return }
+        std.test.assert_eq("ring verdict", opt_str_field(ring_v, "verdict") ?? "", "pass")
+        std.test.assert_eq("ring digest", opt_str_field(ring_v, "digest") ?? "", expected_ring)
+        let .Some(ring_rec) = ring_v.get_view("recording") else { assert false; return }
+        std.test.assert_eq("ring recording.digest", opt_str_field(ring_rec, "digest") ?? "", expected_ring)
+        let rec_txt = std.json.Value.encode(ring_rec.to_owned())
+        let .Ok(parsed_rec) = world.read_recording(rec_txt) else { assert false; return }
+        assert parsed_rec.is_intact() && !parsed_rec.seen.is_empty()
+
+        // 3. Replay `ring` recording via `--route` with `recording` object
+        let replay_route = "${tmp}/replay-route.json"
+        let replay_rep = "${tmp}/replay-report.json"
+        assert (try std.sys.Fs.write(replay_route, std.bytes.of_str("{\"id\":\"replay\",\"seat\":0,\"seed\":${parsed_rec.seed},\"recording\":${rec_txt}}"))).is_ok()
+        let repc = parse_cli(["tests/fixtures/bell-yard", "--route", replay_route, "--report", replay_rep.clone(), "--data", "${tmp}/data"])
+        assert run_route(repc) is .Ok(())
+        let rep_raw = text_or(replay_rep, "")
+        let .Ok(rep_v) = try std.json.Value.parse(rep_raw) else { assert false; return }
+        std.test.assert_eq("replay verdict", opt_str_field(rep_v, "verdict") ?? "", "pass")
+        std.test.assert_eq("replay digest", opt_str_field(rep_v, "digest") ?? "", expected_ring)
+    }
+}

@@ -65,7 +65,7 @@ fn PweRun.open(
     replay_at: u32,
     root: str = "",
 ) -> Result<PweRun, str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.wgpu.WgpuRaw, pe_script.GameDlRaw, std.Unsafe } {
     let out = PweRun {}
     let folder = pwe_j_str(req, "streamRoot") ?? (pwe_j_str(req, "sceneryRoot") ?? "")
     let tiles = desktop_navigation(folder, proj)?
@@ -109,7 +109,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     .Ok(move out)
 }
 
-fn PweRun.load_private(mut r: PweRun, proj: world.Project, req: std.json.Value, commands: Option<std.json.Value>, replay_at: u32) -> Result<(), str> {
+fn PweRun.load_private(mut r: PweRun, proj: world.Project, req: std.json.Value, commands: Option<std.json.Value>, replay_at: u32) -> Result<(), str>
+needs { pe.ffi.wgpu.WgpuRaw } {
     pe_linked.publish_opening(mut r.script[0u64], r.recorded[0u64].module)?
     if req.get_view("recording") is .Some(value) && !(value is .Null) {
         let recording = pwe_recording(value)?
@@ -121,7 +122,8 @@ fn PweRun.load_private(mut r: PweRun, proj: world.Project, req: std.json.Value, 
     pwe_load_commands(mut r.script[0u64], req, commands)
 }
 
-fn PweRun.load_linked(mut r: PweRun, req: std.json.Value, commands: Option<std.json.Value>, replay_at: u32) -> Result<(), str> {
+fn PweRun.load_linked(mut r: PweRun, req: std.json.Value, commands: Option<std.json.Value>, replay_at: u32) -> Result<(), str>
+needs { pe.ffi.wgpu.WgpuRaw } {
     if req.get_view("recording") is .Some(value) && !(value is .Null) {
         let recording = pwe_recording(value)?
         if replay_at > recording.ticks { return .Err("Requested tick exceeds recording") }
@@ -173,4 +175,17 @@ fn PweRun.step_n(mut r: PweRun, n: u32) -> Result<u32, str> {
         return .Ok(r.script[0u64].state.tick)
     }
     if !r.linked.is_empty() { r.linked[0u64].step_compiled_n(n) } else { r.script[0u64].step_n(n) }
+}
+
+/// Plays `ticks` ticks, or fewer if the game ends before, and tells of them.
+fn PweRun.play(mut r: PweRun, ticks: u32) -> Result<u32, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if !r.linked.is_empty() { return play_compiled(mut r.linked[0u64], ticks) }
+    let left = ticks
+    while left > 0u32 && r.script[0u64].state.result is .None {
+        let n = std.num.min(left, TICKS_IN_A_STEP)
+        let _ = r.script[0u64].step_n(n)?
+        note_work(.Replay)
+        left -= n
+    }
+    .Ok(r.script[0u64].state.tick)
 }

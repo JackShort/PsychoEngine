@@ -1,0 +1,116 @@
+/// The programs of a scene, taken out of the commands that opened it.
+///
+/// A card compiles programs for seconds, and it needs nothing of the scene for it. So an export opens the
+/// scene once, keeps what its programs are made of, and the player hands that to the card before anything
+/// else is there. When the scene then asks for the same programs, they are done or on their way.
+namespace pe_gpu_abi
+
+/// A stream of commands that make programs and nothing else. It is played back like any other stream.
+pub struct ProgramList {
+    pub words: Vec<u32> = []
+    pub count: u32 = 0u32
+    /// The texts that the commands name, each of them once
+    pub texts: Vec<u8> = []
+    /// Where a text begins, by its hash
+    known: std.Map<u64, u32> = std.Map.new<u64, u32>()
+}
+
+/// Whether a program cannot be made without this command. A number that was given back may stand for
+/// something else later, so that belongs to it as well.
+pub fn makes_programs(op: u32) -> bool {
+    op == OP_CREATE_SHADER_MODULE || op == OP_CREATE_BIND_GROUP_LAYOUT || op == OP_WIDE_LAYOUT
+        || op == OP_CREATE_PIPELINE_LAYOUT || op == OP_CREATE_RENDER_PIPELINE || op == OP_CREATE_COMPUTE_PIPELINE
+        || op == OP_WIDE_RENDER_PIPELINE || op == OP_WIDE_COMPUTE_PIPELINE || op == OP_DESTROY_RESOURCE
+}
+
+/// The words behind `count` constants, each a name and a number of two words. `count` stands at `at`.
+priv fn note_constants(command: [u32], at: u64, mut texts: Vec<u64>) -> Option<u64> {
+    if at >= command.len() { return .None }
+    let next = at + 1u64
+    for _ in 0u32..command[at] {
+        texts.push(next)
+        next += 4u64
+        if next > command.len() { return .None }
+    }
+    .Some(next)
+}
+
+/// Which words of a command name the start of a text. The length of the text follows each.
+priv fn text_words(command: [u32]) -> Option<Vec<u64>> {
+    let op = command[0u64] & 0xffffu32
+    let at: Vec<u64> = []
+    if op == OP_CREATE_SHADER_MODULE { at.push(2u64); at.push(4u64) }
+    else if op == OP_CREATE_RENDER_PIPELINE { at.push(4u64); at.push(6u64) }
+    else if op == OP_CREATE_COMPUTE_PIPELINE { at.push(4u64) }
+    else if op == OP_WIDE_COMPUTE_PIPELINE {
+        at.push(4u64)
+        let label = note_constants(command, 6u64, mut at)?
+        at.push(label)
+    } else if op == OP_WIDE_RENDER_PIPELINE {
+        at.push(3u64)
+        at.push(6u64)
+        let fragment = note_constants(command, 8u64, mut at)?
+        at.push(fragment + 1u64)
+        let _ = note_constants(command, fragment + 3u64, mut at)?
+    }
+    for one in at { if one + 1u64 >= command.len() { return .None } }
+    .Some(move at)
+}
+
+/// Takes the programs out of one more frame. Numbers go on from frame to frame, so all frames of one device
+/// belong into one list, in their order. False if the frame is broken; the list is as it was then.
+pub fn ProgramList.add(mut l: ProgramList, words: [u32], payload: [u8]) -> bool {
+    if validate_command_words(words) is .None { return false }
+    let at = 0u64
+    while at < words.len() {
+        let next = at + (words[at] >> 16u32).to_u64()
+        if makes_programs(words[at] & 0xffffu32) {
+            let .Some(texts) = text_words(words[at..next]) else { return false }
+            for one in texts {
+                if words[at + one].to_u64() + words[at + one + 1u64].to_u64() > payload.len() { return false }
+            }
+        }
+        at = next
+    }
+    at = 0u64
+    while at < words.len() {
+        let next = at + (words[at] >> 16u32).to_u64()
+        if makes_programs(words[at] & 0xffffu32) {
+            let first = l.words.len()
+            for i in at..next { l.words.push(words[i]) }
+            l.count += 1u32
+            if text_words(words[at..next]) is .Some(texts) {
+                for one in texts {
+                    let from = words[at + one].to_u64()
+                    l.words[first + one] = l.keep_text(payload[from..from + words[at + one + 1u64].to_u64()])
+                }
+            }
+        }
+        at = next
+    }
+    true
+}
+
+priv fn ProgramList.keep_text(mut l: ProgramList, text: [u8]) -> u32 {
+    if text.is_empty() { return 0u32 }
+    let hash = hash_of(text)
+    if l.known.lookup(hash) is .Some(at) {
+        let from = at.to_u64()
+        if from + text.len() <= l.texts.len() && std.slice.eq<u8>(l.texts.view_of()[from..from + text.len()], text) { return at }
+    }
+    let at = l.texts.len().to_u32()
+    l.texts.push_bytes(text)
+    let _ = l.known.insert(hash, at)
+    at
+}
+
+priv const LIST_MARK: u32 = 0x4c52_4750u32
+
+/// One file: a mark, the number of commands and of their words, the words, the texts.
+pub fn ProgramList.pack(l: ProgramList) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(12u64 + l.words.len() * 4u64 + l.texts.len())
+    for word in [LIST_MARK, l.count, l.words.len().to_u32()] { out.push_u32_le(word) }
+    for word in l.words { out.push_u32_le(word) }
+    out.push_bytes(l.texts.view_of())
+    out
+}

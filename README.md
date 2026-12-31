@@ -240,7 +240,7 @@ You can also invoke the Venom v4 compiler directly inside `blood/`:
 venom load --stage-only .
 venom check --all-errors packages/ plugins/ ffi/ targets/
 venom lint packages/ plugins/ ffi/ targets/
-venom test --release packages/ plugins/ ffi/ targets/
+venom test --release --timeout=300 packages/ plugins/ ffi/ targets/
 ```
 
 On Windows (`windows-x64`), install the Visual Studio C++ build tools, Venom v4, and Python 3, and run the build scripts in Git Bash. In PowerShell, invoke the compiled `pe` executable in place of `./pe`.
@@ -259,7 +259,9 @@ python3 -B scripts/run-tests.py --list --tier unit-node --tier unit-py --tier e2
 
 Tests are organized at the workspace root (`*_tests.blood`, `packages/pe-verify/`) and [tests/](tests/) (`unit/`, `e2e/`, `runtime/`, `plugins/`, `fixtures/`), indexed in [tests/manifest.json](tests/manifest.json), and guarded against drift by `tests/unit/manifest.test.mjs`. Local checks default `ENGINE_STATE` into `target/test-state` so test runs stay isolated from live sessions. `run-tests.py` passes a test the arguments in its `run` field of the manifest, names the tests that it can't run without arguments of yours, and prints below a passed test what that test left out. For packaged collections, run `./scripts/with-env node tests/e2e/delivery.mjs <collection-dir> target/delivery-proof`.
 
-Tests that open a graphics card take turns via `card-turn` so a driver does not stall under concurrent devices across threads. One test process holds the card at a time, and at most four of its tests open devices together. A new test that opens an adapter calls `card_turn.take()` first, and one that starts a player calls `card_turn.take_all()`. See [card-turn](packages/card-turn/src/lib.blood). `venom test -p card-turn` needs no card. Games and the scripts in `tests/e2e` take no turn, so run those one at a time.
+Tests that use the graphics card take turns, over all runs and checkouts on the computer. `venom test` gives each test a process of its own, so a test takes its turn in the `provide` that also gives it the card: `card_turn.Shared` lets at most four such tests draw at once, and a test that measures time takes `card_turn.Alone`. Both bring the real files and clock along, so leave `std.sys.SystemFs` and `std.sys.Clock.Live` out of that list. The system takes a turn back from a test that was killed. `scripts/check-perf-guards.py` refuses a test that has the card and no turn. See [card-turn](packages/card-turn/src/card_turn.blood). The wait counts towards the time limit of a test, so give it more than the usual 30 seconds with `--timeout=300`. Games and the scripts in `tests/e2e` take no turn, so run those one at a time.
+
+A test that writes files takes a folder from `test_folder.fresh("name")`, so that tests and runs at the same time do not disturb each other. See [test-folder](packages/test-folder/src/test_folder.blood). `scripts/check-perf-guards.py` refuses fixed folders below `/tmp` in tests.
 
 Use fresh output directories for independent runs. Inspect [raw performance measurements](docs/profiling.md) on a quiet machine with browser and GPU adapter recorded.
 

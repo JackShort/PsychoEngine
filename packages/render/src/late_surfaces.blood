@@ -100,6 +100,35 @@ pub fn Painter.admit_surface_program(mut t: Painter, mut k: Keeper, pending: Pre
     }
 }
 
+/// Has one more program made that no picture has needed yet but that this game could need: for glass and
+/// fading actors, for the kinds of surface that other levels bring, and for clouds. It compiles beside the
+/// pictures (`GpuDevice.compile_later`), and a picture that needs it earlier waits only for what is left.
+/// Whether there was one. Without this the first pane of glass in a game stops it for a second and more.
+pub fn Painter.prepare_next_program(mut t: Painter, mut k: Keeper, switching: bool, coats: bool, clouds: bool) -> Result<bool, str> {
+    let usual = k.dev.compiles_later
+    k.dev.compiles_later = true
+    defer { k.dev.compiles_later = usual }
+    let more = t.next_program(mut k, switching, coats, clouds) catch {
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        e => return .Err("a program for later could not be made: ${e}")
+    }
+    .Ok(more)
+}
+
+priv fn Painter.next_program(mut t: Painter, mut k: Keeper, switching: bool, coats: bool, clouds: bool) -> bool fails { ShaderError, pe_gpu_abi.AbiError } {
+    if t.next_surface_program(switching, coats) is .Some(kind) {
+        let .Some(made) = t.prepare_surface_program(mut k, kind)? else { return false }
+        t.admit_surface_program(mut k, made)
+        return true
+    }
+    clouds && t.air.prepare_clouds(mut k)?
+}
+
+/// Whether the last picture had something to see through, and whether it had clouds.
+pub fn Painter.showed(t: Painter) -> (bool, bool) {
+    (!t.scene.is_empty() && !t.scene[0u64].lists.clear_ones.draws.is_empty(), !t.air.clouds.is_empty())
+}
+
 /// The opacity of an animated actor also fades its attached pieces. Inspect the
 /// resolved paints, including material overrides, before the lists take them.
 /// Custom masters prepare their own blend programs with the material batch.

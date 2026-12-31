@@ -2,8 +2,6 @@
 /// it has to: they all look again and again until the job has ended, for at most 20 seconds.
 namespace engine
 
-const JOB_RUNNER_DIR: str = "/tmp/pe-engine-test-job-runner"
-
 /// The same work for both shells.
 priv struct Script {
     posix: str
@@ -33,13 +31,6 @@ priv fn leaves_a_child(then: Script) -> Script {
         posix: "(while :; do echo x >> ticks.txt; sleep 1; done) & ${then.posix}"
         windows: "start /b cmd /q /d /c \"for /l %i in (1,1,60) do (echo x>>ticks.txt& ping -n 2 127.0.0.1 >nul)\"& ${then.windows}"
     }
-}
-
-priv fn work_root(name: str) -> str needs { std.sys.Fs } {
-    let root = "${JOB_RUNNER_DIR}/${name}"
-    let _ = try std.sys.Fs.remove_tree(root)
-    let _ = try std.sys.Fs.make_dir_all(root)
-    root
 }
 
 priv fn start_of(script: Script, folder: str, input: str, limit_s: Option<u64>) -> Result<JobStart, EngineFault> needs { std.sys.Env } {
@@ -95,7 +86,7 @@ priv fn has_stopped(root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
 
 test "a job gets its input, and its result is kept" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
-        let root = work_root("result")
+        let root = test_folder.fresh("job-result")
         let q = JobQueue.new("a")
         let r = JobRunner.new(root)
         let id = build_job(mut q, "ada")
@@ -118,7 +109,7 @@ test "a job gets its input, and its result is kept" {
 test "how far a job has come is told while it runs, and stays when it fails" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
         let q = JobQueue.new("a")
-        let r = JobRunner.new(work_root("progress"))
+        let r = JobRunner.new(test_folder.fresh("job-progress"))
         let id = build_job(mut q, "ada")
         let script = Script {
             posix: "echo '{\"progress\":{\"done\":1}}'; ${sleeps().posix}"
@@ -141,7 +132,7 @@ test "how far a job has come is told while it runs, and stays when it fails" {
 
 test "the job runs until the service has taken the result over" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
-        let root = work_root("settle")
+        let root = test_folder.fresh("job-settle")
         let q = JobQueue.new("a")
         let r = JobRunner.new(root)
         let id = build_job(mut q, "ada")
@@ -165,7 +156,7 @@ test "the job runs until the service has taken the result over" {
 
 test "an error of the process is the error of the job, without a second start" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
-        let root = work_root("error")
+        let root = test_folder.fresh("job-error")
         let q = JobQueue.new("a")
         let r = JobRunner.new(root)
         let id = build_job(mut q, "ada")
@@ -180,7 +171,7 @@ test "an error of the process is the error of the job, without a second start" {
 
 test "a process that crashes is started twice" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
-        let root = work_root("crash")
+        let root = test_folder.fresh("job-crash")
         let q = JobQueue.new("a")
         let r = JobRunner.new(root)
         let id = build_job(mut q, "ada")
@@ -203,7 +194,7 @@ test "a process that crashes is started twice" {
 /// Starts a job, cancels it or waits for its end, and says whether everything that it started is gone.
 priv fn nobody_stays(name: str, script: Script, by_cancelling: bool) -> bool
 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
-    let root = work_root(name)
+    let root = test_folder.fresh("job-${name}")
     let q = JobQueue.new("a")
     let r = JobRunner.new(root)
     let id = build_job(mut q, "ada")
@@ -246,7 +237,7 @@ test "a job that has ended leaves nobody behind" {
 
 test "ten megabytes of complaints leave the last 64 KiB" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
-        let root = work_root("flood")
+        let root = test_folder.fresh("job-flood")
         let q = JobQueue.new("a")
         let r = JobRunner.new(root)
         let id = build_job(mut q, "ada")
@@ -264,7 +255,7 @@ test "ten megabytes of complaints leave the last 64 KiB" {
 
 test "two jobs run at once, the third waits its turn" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
-        let root = work_root("three")
+        let root = test_folder.fresh("job-three")
         let q = JobQueue.new("a")
         let r = JobRunner.new(root)
         let first = build_job(mut q, "ada")
@@ -287,7 +278,7 @@ test "two jobs run at once, the third waits its turn" {
 test "a job with a limit is stopped after it" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
         let q = JobQueue.new("a")
-        let r = JobRunner.new(work_root("limit"))
+        let r = JobRunner.new(test_folder.fresh("job-limit"))
         let id = build_job(mut q, "ada")
         q.now = 1000u64
         one_round(mut r, mut q, sleeps(), .Some(60u64))
@@ -305,7 +296,7 @@ test "a job with a limit is stopped after it" {
 test "a process that talks nonsense is stopped at once" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
         let q = JobQueue.new("a")
-        let r = JobRunner.new(work_root("nonsense"))
+        let r = JobRunner.new(test_folder.fresh("job-nonsense"))
         let id = build_job(mut q, "ada")
         // It would sleep for half a minute, longer than `work_off` looks.
         let script = Script { posix: "echo hello; ${sleeps().posix}", windows: "echo hello& ${sleeps().windows}" }
@@ -319,7 +310,7 @@ test "a process that talks nonsense is stopped at once" {
 test "a program that is not there is named" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
         let q = JobQueue.new("a")
-        let r = JobRunner.new(work_root("missing"))
+        let r = JobRunner.new(test_folder.fresh("job-missing"))
         let id = build_job(mut q, "ada")
         let nowhere = JobStart { command: std.sys.command("/no/such/program"), input_json: "{}", limit_s: .None }
         r.start(mut q, .None, id, .Ok(move nowhere))
@@ -360,7 +351,7 @@ needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.S
 
 test "runner renews lease heartbeats and blocks third launch after two worker panics" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
-        let root = work_root("heartbeat-and-crash")
+        let root = test_folder.fresh("job-heartbeat-and-crash")
         let q = JobQueue.new("hb")
         q.now = 1000u64
         let r = JobRunner.new(root)

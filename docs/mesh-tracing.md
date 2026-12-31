@@ -2,6 +2,10 @@
 
 On the standard profile the renderer traces rays against the triangles of a level's opaque rigid geometry, in a compute-friendly two-level hierarchy that runs on the WebGPU baseline (and through hardware ray queries on Windows and Linux where the adapter offers `EXPERIMENTAL_RAY_QUERY`). Three consumers use it: the irradiance probe update, whose rays stop at real surfaces and take their colour; glossy reflections, which find off-screen and hidden geometry where they used to fall back to the 18 × 18 box reflection probes or the sky; and lamp shadows that fall back to proxies, which see through hollow meshes. Static placements, static physics bodies, and moving rigid opaque props/bodies all share each model's resident BLAS triangle tree, updating moving placements via fast per-frame TLAS-only refit. Skinned and deforming meshes, foliage, blended and cut-out surfaces keep their box proxies, and the compact profile uses only box proxies.
 
+## Only where it is wanted
+
+The traced scene takes memory on the card and beside it, and time to build, so a renderer has it only if it opens with `traces`, which is on by default. A player opens without it when the graphics settings leave reflections on `low` or `medium`. Asking for `high` or `auto` reflections later opens the renderer anew, as another quality does. A renderer without the scene has no targets for the pass for glossy surfaces either, ignores `shading.meshTracing`, and its probe rays meet the box proxies of everything, as on the compact profile.
+
 ## Switch it off for one draw
 
 ```js
@@ -10,7 +14,7 @@ r.draw(game, JSON.stringify({eye, target, fov, shading: {meshTracing: false}}))
 
 `shading: {glossyPass: false}` keeps the traced scene and only switches off the [pass for glossy surfaces](#a-pass-for-glossy-surfaces).
 
-As with the other [lighting depth](lighting-depth.md) features, the member can only remove work: the compact profile cannot be asked to trace. `renderer.report().shading.meshTracing` holds:
+As with the other [lighting depth](lighting-depth.md) features, the member can only remove work: the compact profile cannot be asked to trace, and neither can a renderer that opened without the scene. `renderer.report().shading.meshTracing` holds:
 
 | Field | Meaning |
 | --- | --- |

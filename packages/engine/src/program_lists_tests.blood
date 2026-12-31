@@ -1,0 +1,28 @@
+namespace engine
+
+test "an export describes the devices of its game to the recorder" {
+    // A game that names its quality needs the lists of that one only, for both kinds of displays.
+    let own = program_devices(r#"{"quality":"compact","shadows":"medium"}"#)
+    assert own.len() == 2u64
+    for device in own { assert parse_json_obj(device) is .Ok(o) && j_opt_str(o, "tier") == .Some("compact") }
+    // Rays need programs of their own, so the recorder has to hear whether the game asks for them.
+    for (reflections, rays) in [("low", false), ("medium", false), ("high", true), ("auto", true)] {
+        for device in program_devices("{\"quality\":\"high\",\"reflections\":\"${reflections}\"}") { assert device.contains("\"traces\":${rays}") }
+    }
+    // Without a wish the page picks one of two by the device.
+    assert program_devices("{}").len() == 4u64
+}
+
+test "the recorder gets the files of the opening scene, with the geometry in one piece" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let folder = test_folder.fresh("program-lists")
+        let files = pe_codec.SortedMap.new<Vec<u8>>()
+        for (name, text) in [("world.json", "{}"), ("scenery.json", "{\"a\":1}"), ("scenery/foundation-b.mesh", "third"), ("scenery/foundation-a.mesh", "second "), ("scenery/foundation.mesh", "first "), ("levels/x/world.json", "no")] {
+            let _ = files.insert(name.clone(), move std.bytes.of_str(text))
+        }
+        assert write_scene_files(folder, files) is .Ok(_)
+        assert std.sys.Fs.read_text("${folder}/foundation.mesh")? == "first second third"
+        assert std.sys.Fs.read_text("${folder}/scenery.json")? == "{\"a\":1}"
+        assert !std.sys.Fs.exists("${folder}/coarse.mat")?
+    }
+}

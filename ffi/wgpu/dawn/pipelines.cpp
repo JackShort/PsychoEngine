@@ -43,11 +43,17 @@ StencilOperation stencil(U value) {
 // WaitAnyOnly delivers the callback on this thread. Never publish an old
 // pipeline over a newer object that reused its resource id.
 // ER-188: use blocking WaitAny(UINT64_MAX) instead of polling with 50us sleeps.
+bool Job::ready(const Ticket &item) const {
+    return item->complete || c.instance.WaitAny(item->future, 0) != WaitStatus::TimedOut;
+}
 void Job::waitFor(const Ticket &item) {
     if (item->complete)
         return;
+    if (!item->later || !ready(item))
+        ++awaited;
     WaitStatus status = c.waitFuture(item->future);
     item->complete = true;
+    advance();
     if (status != WaitStatus::Success || (!item->render && !item->compute))
         c.fail("WebGPU pipeline " + std::to_string(item->id) + " (" + item->label + "): " +
                (item->error.empty() ? "request failed" : item->error));
@@ -73,6 +79,39 @@ void Job::waitAll() {
         waitFor(item);
     pending.clear();
 }
+// Puts the pipelines that have finished since the last stream into their places. How many still compile.
+U Job::settleLater() {
+    std::vector<Ticket> open;
+    for (const auto &item : std::exchange(c.later, {})) {
+        if (!ready(item))
+            open.push_back(item);
+        else
+            waitFor(item);
+    }
+    c.later = std::move(open);
+    return static_cast<U>(c.later.size());
+}
+// How many were open before this stream, so that it counts and reports them.
+DRIVER(settle_later, U *open) {
+    JOB;
+    const auto before = static_cast<int>(c.later.size());
+    *open = j.settleLater();
+    return before;
+}
+// The end of this stream does not wait for the pipeline `id`, which the stream has just asked for.
+DRIVER(compile_later, U id) {
+    JOB;
+    // An id that was given back can come twice. The last request is the one that is meant.
+    for (size_t i = j.pending.size(); i-- > 0;) {
+        if (j.pending[i]->id != id)
+            continue;
+        j.pending[i]->later = true;
+        c.later.push_back(std::move(j.pending[i]));
+        j.pending.erase(j.pending.begin() + static_cast<std::ptrdiff_t>(i));
+        return 0;
+    }
+    return 1;
+}
 DRIVER(ready_pipeline, U id) {
     JOB;
     if (auto *slot = c.findSlot(id)) {
@@ -83,11 +122,12 @@ DRIVER(ready_pipeline, U id) {
     }
     return 0;
 }
-DRIVER(pipeline_batch, U *render, U *compute) {
+DRIVER(pipeline_batch, U *render, U *compute, U *awaited) {
     JOB;
     j.waitAll();
     *render = j.renderReady;
     *compute = j.computeReady;
+    *awaited = j.awaited;
     return 0;
 }
 DRIVER(constant, U stage, const uint8_t *key, size_t len, double value) {

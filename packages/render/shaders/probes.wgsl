@@ -303,40 +303,39 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
     let soil=ground_hit(o,d,ground);
     if soil.t<ground{far=soil.t;h.d=min(range,soil.t);h.n=soil.n;h.albedo=soil.albedo;}
     let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
-    // Only ever forward, whatever a row says. No limit ends this walk, and one
-    // that goes in circles holds up the graphics card until the computer restarts.
     var i=0u;
-    loop{
+    for(var step=0u;step<f.counts.y;step++){
         if i>=f.counts.y{break;}
         let node=nodes[i];
-        if traced&&node.reflectance.w<0.{i=max(i+1u,u32(node.lo.w));continue;}
+        if traced&&node.reflectance.w<0.{i=u32(node.lo.w);continue;}
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
         let near=select(min(h.d,range),far,box_ground(node));
-        if entry>near||exit<max(.009,entry){i=max(i+1u,u32(node.lo.w));continue;}
+        if entry>near||exit<max(.009,entry){i=u32(node.lo.w);continue;}
+        i=oe_node_after(node);
         if node.hi.w>0.{
-           if mover_near>0.&&entry<mover_near&&box_probe_mover(node){i++;continue;}
+           if mover_near>0.&&entry<mover_near&&box_probe_mover(node){continue;}
            // A fixed direction and proxy select the same cutout sample
            // across frames. The usual probe history integrates other rays.
-           if node.hi.w<1.&&hash2(d.xy*145.1+d.z*631.7+node.lo.xz*41.3+node.hi.y)>=node.hi.w{i++;continue;}
+           if node.hi.w<1.&&hash2(d.xy*145.1+d.z*631.7+node.lo.xz*41.3+node.hi.y)>=node.hi.w{continue;}
            // From within, the box around a rigged surface is not in the way,
            // and its own plates hide the lights that the model carries.
-           if node.reflectance.x<0.&&(entry<=0.||(node.reflectance.w>.02&&box_model(node)==model)){i++;continue;}
+           if node.reflectance.x<0.&&(entry<=0.||(node.reflectance.w>.02&&box_model(node)==model)){continue;}
            // A bone envelope right beside a probe can occupy half its sky,
            // projecting a moving patch of its own colour back onto the rig.
            // Give close, non-luminous envelopes a soft footprint like cutouts.
            // Key this by direction and rig so overlapping bones fade together.
            if node.reflectance.x<0.&&entry<footprint&&max(node.reflectance.w,-1.-node.reflectance.w)<=.02{
                let coverage=smoothstep(.6*footprint,footprint,entry);
-               if hash2(d.xy*145.1+d.z*631.7+box_model(node))>=coverage{i++;continue;}
+               if hash2(d.xy*145.1+d.z*631.7+box_model(node))>=coverage{continue;}
            }
            var axis=vec3f(0.,0.,1.);
            if c.x>=max(c.y,c.z){axis=vec3f(1.,0.,0.);}
            else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
            if node.hi.w>=2.{
                let hit=oe_rigid_clip(node,o,d);
-               if hit.near>near||hit.far<max(.009,hit.near){i++;continue;}
+               if hit.near>near||hit.far<max(.009,hit.near){continue;}
                h.n=hit.normal;
                h.d=max(.001,hit.near);
            }else{
@@ -350,7 +349,6 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
            h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
            far=h.d;
         }
-        i++;
     }
     if traced{
         // Ground may be a mesh too, so traced surfaces count as far as the ground.
@@ -406,14 +404,15 @@ fn husk_around(p:vec3f,step_size:f32)->Husk{
         let hi=select(h.hi+vec3f(.02,0.,.02),p+.1*step_size,first);
         var grown=false;
         var i=0u;
-        loop{
+        for(var step=0u;step<f.counts.y;step++){
             if i>=f.counts.y{break;}
             let a=nodes[i];
-            if any(a.lo.xyz>hi)||any(a.hi.xyz<lo){i=max(i+1u,u32(a.lo.w));continue;}
-            i++;
+            if any(a.lo.xyz>hi)||any(a.hi.xyz<lo){i=u32(a.lo.w);continue;}
+            let own=i;
+            i=oe_node_after(a);
             // Leaves, the boxes of rigged models and the ground don't count.
             if a.hi.w<.999||a.reflectance.x<0.||box_probe_mover(a)||box_ground(a)||husk_holds(h,a){continue;}
-            let small=all(a.hi.xz-a.lo.xz<vec2f(.5*step_size))&&!box_hollow(i-1u,a);
+            let small=all(a.hi.xz-a.lo.xz<vec2f(.5*step_size))&&!box_hollow(own,a);
             if first{
                 if !small||max(a.reflectance.w,-1.-a.reflectance.w)>.02{continue;}
             }else{
@@ -440,15 +439,15 @@ fn husk_exit(h:Husk,o:vec3f,d:vec3f)->f32{
     var way=min(e.x,min(e.y,e.z));
     if way<=max(0.,max(c.x,max(c.y,c.z))){return 0.;}
     var i=0u;
-    loop{
+    for(var step=0u;step<f.counts.y;step++){
         if i>=f.counts.y{break;}
         let node=nodes[i];
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));
-        if entry>way||min(e.x,min(e.y,e.z))<max(0.,entry){i=max(i+1u,u32(node.lo.w));continue;}
+        if entry>way||min(e.x,min(e.y,e.z))<max(0.,entry){i=u32(node.lo.w);continue;}
+        i=oe_node_after(node);
         if node.hi.w>=.999&&entry>0.&&!box_probe_mover(node)&&!husk_holds(h,node){way=max(0.,entry-.01);}
-        i++;
     }
     return way;
 }
@@ -464,13 +463,14 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
     if !floor_open(p.xz){q.y=max(p.y,floor_at(p.xz)+.191);}
     var i=0u;var valid=1.;
     let traced=mesh_enabled(MESH_PROBES);
-    loop{
+    for(var step=0u;step<f.counts.y;step++){
        if i>=f.counts.y{break;}
        let a=nodes[i];
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
        let deep=min(d0,d1);
-       if any(deep<vec3f(-gap)){i=max(i+1u,u32(a.lo.w));continue;}
-       if a.hi.w>0.&&(box_probe_mover(a)||husk_holds(husk,a)){i++;continue;}
+       if any(deep<vec3f(-gap)){i=u32(a.lo.w);continue;}
+       i=oe_node_after(a);
+       if a.hi.w>0.&&(box_probe_mover(a)||husk_holds(husk,a)){continue;}
        if any(deep<vec3f(0.)){
           // Something small fills too little of the view to matter.
           let large=any(a.hi.xz-a.lo.xz>vec2f(.5*step_size));
@@ -481,25 +481,25 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
              gap=-deep[k];
              away=select(vec3f(0.),vec3f(select(-1.,1.,d0[k]>d1[k])),vec3u(0u,1u,2u)==vec3u(k));
           }
-          i++;continue;
+          continue;
        }
        // The box of a bone reaches past the surface that moves with it. The
        // probes in a large one light that surface, so they stay.
-       if a.hi.w>0.&&a.reflectance.x<0.{valid=1.+box_model(a);i++;continue;}
+       if a.hi.w>0.&&a.reflectance.x<0.{valid=1.+box_model(a);continue;}
        // A covered box stands for a traced mesh, which may be hollow. Leave
        // the probe unless a ray from it leaves the mesh through a back face.
        if traced&&a.reflectance.w<0.&&a.hi.w>=.999{
           let m=probe_mesh(q,vec3f(0.,1.,0.),.001,1e4,rig_footprint(step_size));
-          if m.t>=1e4||m.front{i++;continue;}
+          if m.t>=1e4||m.front{continue;}
        }
        if a.hi.w>=.999{
           var way=vec3f(0.);
           if a.hi.w>=2.{
-              let row=nodes[f.counts.y+u32(a.hi.w)-2u];
+              let row=nodes[u32(a.hi.w)-2u];
               let basis=oe_leaf_basis(row);
               let local=(q-.5*(a.lo.xyz+a.hi.xyz))*basis;
               let d=oe_leaf_extent(row)-abs(local);
-              if any(d<vec3f(0.)){i++;continue;}
+              if any(d<vec3f(0.)){continue;}
               let k=select(select(2u,1u,d.y<=d.z),0u,d.x<=min(d.y,d.z));
               way=basis[k]*(select(-1.,1.,local[k]>0.)*(d[k]+.041));
           }else{
@@ -518,7 +518,6 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
           let beside=abs(way.y)<.7*length(way)&&all(a.hi.xz-a.lo.xz<vec2f(.25*step_size));
           if under||beside||length(q-p)>step_size*.52{valid=0.;break;}
        }
-       i++;
     }
     // Deep in a mountain the rays of a wide probe end before they meet its
     // slopes. A look straight up tells that it is buried.

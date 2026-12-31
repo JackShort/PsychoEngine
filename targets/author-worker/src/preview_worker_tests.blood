@@ -1,0 +1,541 @@
+/// Tests of the authoring worker: the sound of a clip, several views at once and clustered geometry.
+namespace pe_player_desktop
+
+priv fn pwe_test_wav_pcm16(wav: [u8]) -> Vec<i16> {
+    let n = if wav.len() > 44u64 { (wav.len() - 44u64) / 2u64 } else { 0u64 }
+    let out = Vec.with_capacity<i16>(n)
+    for i in 0u64..n {
+        let off = 44u64 + i * 2u64
+        let u = wav[off].to_u16() | (wav[off + 1u64].to_u16() << 8u16)
+        let s = if u >= 32768u16 { (u.to_i32() - 65536i32).to_i16() } else { u.to_i32().to_i16() }
+        out.push(s)
+    }
+    out
+}
+
+priv fn pwe_test_tick_sides_energy(pcm: [i16], tick_idx: u64, ticks_n: u64) -> (f64, f64) {
+    let start_f = tick_idx * 800u64
+    let end_f = start_f + ticks_n * 800u64
+    let el = 0.0
+    let er = 0.0
+    for f in start_f..end_f {
+        let l = pcm[f * 2u64].to_i32().to_f64()
+        let r = pcm[f * 2u64 + 1u64].to_i32().to_f64()
+        el += l * l
+        er += r * r
+    }
+    (el, er)
+}
+
+priv fn pwe_test_write_project(dir: str, game_json: str, scene_json: str, script_src: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all("${dir}/scenes")
+    let _ = try std.sys.Fs.make_dir_all("${dir}/scripts")
+    let _ = try std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game_json))
+    let _ = try std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene_json))
+    let _ = try std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script_src))
+}
+
+test "pwe_clip_audio_moving_motor_matches_bank_mix_render_exact_parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared } {
+        let dir = test_folder.fresh("pwe-audio-check")
+        let audio_cfg = "{\"reverb\":0,\"graphs\":{\"motor\":{\"continuous\":true,\"bus\":\"effects\",\"gain\":0.35,\"spatial\":{\"distance\":{\"model\":\"inverse\",\"min\":3,\"max\":100,\"rolloff\":0.05}},\"nodes\":[{\"type\":\"oscillator\",\"id\":\"hum\",\"hz\":450}]}},\"graphMix\":{\"spatial\":{\"panning\":\"pan\"}}}"
+        let game_json = "{\"schema\":1,\"id\":\"check\",\"name\":\"Check\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"terrain\":{\"form\":\"flat\"},\"play\":{\"state\":{},\"controls\":{\"move\":false,\"look\":false},\"audio\":${audio_cfg}}}"
+        let scene_json = "{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}]}"
+        let script = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.i64_or(\"tick\", 0i64) catch { _ => 0i64 }\n    let cam = \"\\\"camera\\\":{\\\"eye\\\":[0,1,1],\\\"target\\\":[0,1,0],\\\"fov\\\":50}\"\n    if tick == 1i64 { return .Ok(\"{$${cam},\\\"sounds\\\":[{\\\"cue\\\":\\\"motor\\\",\\\"instance\\\":\\\"craft\\\",\\\"at\\\":[-3,1,0],\\\"velocity\\\":[0,0,0]}]}\") }\n    if tick == 8i64 { return .Ok(\"{$${cam},\\\"sounds\\\":[{\\\"move\\\":\\\"craft\\\",\\\"at\\\":[3,1,0],\\\"velocity\\\":[1,0,0]}]}\") }\n    if tick == 15i64 { return .Ok(\"{$${cam},\\\"sounds\\\":[{\\\"stop\\\":\\\"craft\\\"}]}\") }\n    .Ok(\"{$${cam}}\")\n}\n"
+        pwe_test_write_project(dir, game_json, scene_json, script)
+
+        let req_str = "{\"camera\":\"$$game\",\"tick\":0,\"frames\":10,\"fps\":30,\"audio\":true,\"audioSamples\":16000,\"audioOut\":\"${dir}/mix.wav\"}"
+        let req = match try std.json.Value.parse(req_str) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let res = match pwe_render_clip_audio(dir, req, 0u32, 10u32, 30u32, dir, dir) {
+            .Ok(r) => move r
+            .Err(e) => { std.test.assert_eq("check audio: ${e}", e, ""); return }
+        }
+        let rep = match try std.json.Value.parse(res.report_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert pwe_j_u64(rep, "samples", 0u64) == 16000u64
+        assert pwe_j_u64(rep, "maxDriftSamples", 99u64) <= 1u64
+        let cont = pwe_j_get(rep, "continuous") ?? std.json.Value.Null
+        let cstate = pwe_j_get(cont, "state") ?? std.json.Value.Null
+        assert pwe_j_u64(cstate, "dropped", 99u64) == 0u64
+
+        let wav = match try std.sys.Fs.read(res.wav_path) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+        assert wav.len() == 44u64 + 16000u64 * 4u64
+        let clip = pwe_test_wav_pcm16(wav.view_of())
+        let (bl, br) = pwe_test_tick_sides_energy(clip.view_of(), 4u64, 2u64)
+        let (al, ar) = pwe_test_tick_sides_energy(clip.view_of(), 11u64, 2u64)
+        let (sl, sr) = pwe_test_tick_sides_energy(clip.view_of(), 18u64, 2u64)
+        assert bl > br
+        assert ar > al
+        let min_active = if bl < ar { bl } else { ar }
+        assert (sl + sr) * 100.0 < min_active
+
+        // Compare sample-by-sample against `sound.bank_mix_render` (`film_audio.py::same()` < 4 LSB!)
+        let bank = match move sound.GraphBank.compile(audio_cfg) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("bank", e, ""); return } }
+        let mix_req = "{\"samples\":16000,\"listeners\":[{\"sample\":0,\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}],\"events\":[{\"cue\":\"motor\",\"instance\":\"craft\",\"sample\":800,\"at\":[-3,1,0],\"velocity\":[0,0,0]},{\"move\":\"craft\",\"sample\":6400,\"at\":[3,1,0],\"velocity\":[1,0,0]},{\"stop\":\"craft\",\"sample\":12000}]}"
+        let mixed = match move sound.bank_mix_render(mut bank, mix_req) { .Ok(m) => move m, .Err(e) => { std.test.assert_eq("mix", e, ""); return } }
+        let enc_want = match sound.encode_wav_pcm16(mixed.pcm.view_of()) { .Ok(e) => move e, .Err(e) => { std.test.assert_eq("enc", e, ""); return } }
+        let want = pwe_test_wav_pcm16(enc_want.wav.view_of())
+        assert clip.len() == want.len()
+        let ab = 0.0
+        let bb = 0.0
+        for i in 0u64..clip.len() {
+            let a = clip[i].to_i32().to_f64()
+            let b = want[i].to_i32().to_f64()
+            ab += a * b
+            bb += b * b
+        }
+        assert bb > 0.0
+        let level = ab / bb
+        let max_err = 0.0
+        for i in 0u64..clip.len() {
+            let d = std.f64.abs(clip[i].to_i32().to_f64() - level * want[i].to_i32().to_f64())
+            if d > max_err { max_err = d }
+        }
+        assert max_err < 4.0
+    }
+}
+
+test "pwe_clip_audio_moving_room_wall_occlusion_and_tension_swell" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared } {
+        // 1. Moving reverb room (`film_audio.py::room` exact 1:1 setup)
+        let dir_r = test_folder.fresh("pwe-audio-room")
+        let room_audio = "{\"reverb\":0,\"graphs\":{\"clap\":{\"duration\":0.05,\"gain\":0.9,\"nodes\":[{\"type\":\"noise\",\"id\":\"n\",\"seed\":8}]}},\"graphMix\":{\"zones\":[{\"id\":\"hut\",\"entity\":\"hut\",\"center\":[0,1,0],\"halfExtents\":[3,2,3],\"send\":1,\"room\":0.8}]}}"
+        let room_game = "{\"schema\":1,\"id\":\"room\",\"name\":\"Room\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"state\":{},\"controls\":{\"move\":false,\"look\":false},\"audio\":${room_audio}}}"
+        let room_scene = "{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,3,9]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"hut\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{}}}]}"
+        let room_script = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.i64_or(\"tick\", 0i64) catch { _ => 0i64 }\n    let hx = 90i64\n    if tick < 50i64 { hx = 0i64 }\n    if tick == 2i64 || tick == 20i64 || tick == 62i64 {\n        return .Ok(\"{\\\"actors\\\":{\\\"hut\\\":{\\\"translation\\\":[$${hx},0,0]}},\\\"camera\\\":{\\\"eye\\\":[0,1,1],\\\"target\\\":[0,1,0],\\\"fov\\\":50},\\\"sounds\\\":[{\\\"cue\\\":\\\"clap\\\"}]}\")\n    }\n    .Ok(\"{\\\"actors\\\":{\\\"hut\\\":{\\\"translation\\\":[$${hx},0,0]}},\\\"camera\\\":{\\\"eye\\\":[0,1,1],\\\"target\\\":[0,1,0],\\\"fov\\\":50}}\")\n}\n"
+        pwe_test_write_project(dir_r, room_game, room_scene, room_script)
+        let req_r = match try std.json.Value.parse("{\"camera\":\"$$game\",\"tick\":0,\"frames\":50,\"fps\":30,\"audio\":true,\"audioSamples\":80000,\"audioOut\":\"${dir_r}/mix.wav\"}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let res_r = match pwe_render_clip_audio(dir_r, req_r, 0u32, 50u32, 30u32, dir_r, dir_r) { .Ok(r) => move r, .Err(e) => { std.test.assert_eq("room audio: ${e}", e, ""); return } }
+        let wav_r = match try std.sys.Fs.read(res_r.wav_path) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+        let pcm_r = pwe_test_wav_pcm16(wav_r.view_of())
+        let (f_l, f_r) = pwe_test_tick_sides_energy(pcm_r.view_of(), 6u64, 12u64)
+        let (in_l, in_r) = pwe_test_tick_sides_energy(pcm_r.view_of(), 28u64, 12u64)
+        let (aw_l, aw_r) = pwe_test_tick_sides_energy(pcm_r.view_of(), 70u64, 12u64)
+        let first_e = f_l + f_r
+        let inside = in_l + in_r
+        let away = aw_l + aw_r
+        assert first_e > 1000000.0
+        assert inside > 1000000.0
+        assert away * 1000.0 < inside
+        // Verify exact < 1% parity with Chrome WebAudio `bank_zone_impulse()` (`64291696921`, `11115720076`)!
+        std.test.assert_eq("room first=${first_e} inside=${inside} away=${away}", std.f64.abs(first_e / 64291696921.0 - 1.0) < 0.01 && std.f64.abs(inside / 11115720076.0 - 1.0) < 0.01, true)
+
+        // 2. Wall occlusion (`film_audio.py::wall` exact 1:1 setup)
+        let dir_w = test_folder.fresh("pwe-audio-wall")
+        let wall_audio = "{\"reverb\":0,\"graphs\":{\"clap\":{\"duration\":0.05,\"gain\":0.5,\"nodes\":[{\"type\":\"noise\",\"id\":\"n\",\"seed\":8}]},\"hum\":{\"continuous\":true,\"gain\":0.3,\"fade\":0.01,\"nodes\":[{\"type\":\"noise\",\"id\":\"n\",\"seed\":8}]}},\"graphMix\":{\"spatial\":{\"distance\":{\"model\":\"linear\",\"min\":20,\"max\":100,\"rolloff\":1},\"occlusion\":{\"default\":{\"transmission\":0.1,\"lowpass\":800}}}}}"
+        let wall_game = "{\"schema\":1,\"id\":\"wall\",\"name\":\"Wall\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"state\":{},\"controls\":{\"move\":false,\"look\":false},\"physics\":{\"gravity\":[0,0,0]},\"audio\":${wall_audio}}}"
+        let wall_scene = "{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"wall\",\"components\":{\"Transform\":{\"translation\":[0,1,-2]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[4,4,0.1]}}}}]}"
+        let wall_script = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.i64_or(\"tick\", 0i64) catch { _ => 0i64 }\n    let cam = \"\\\"camera\\\":{\\\"eye\\\":[0,1,1],\\\"target\\\":[0,1,0],\\\"fov\\\":50}\"\n    if tick == 10i64 { return .Ok(\"{$${cam},\\\"sounds\\\":[{\\\"cue\\\":\\\"clap\\\",\\\"at\\\":[0,1,-4]}]}\") }\n    if tick == 20i64 { return .Ok(\"{$${cam},\\\"sounds\\\":[{\\\"cue\\\":\\\"clap\\\",\\\"at\\\":[0,1,6]}]}\") }\n    if tick == 30i64 { return .Ok(\"{$${cam},\\\"sounds\\\":[{\\\"cue\\\":\\\"hum\\\",\\\"instance\\\":\\\"h\\\",\\\"at\\\":[0,1,-4]}]}\") }\n    if tick == 42i64 { return .Ok(\"{$${cam},\\\"sounds\\\":[{\\\"move\\\":\\\"h\\\",\\\"at\\\":[0,1,6]}]}\") }\n    if tick == 54i64 { return .Ok(\"{$${cam},\\\"sounds\\\":[{\\\"stop\\\":\\\"h\\\"}]}\") }\n    .Ok(\"{$${cam}}\")\n}\n"
+        pwe_test_write_project(dir_w, wall_game, wall_scene, wall_script)
+        let req_w = match try std.json.Value.parse("{\"camera\":\"$$game\",\"tick\":0,\"frames\":30,\"fps\":30,\"audio\":true,\"audioSamples\":48000,\"audioOut\":\"${dir_w}/mix.wav\"}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let res_w = match pwe_render_clip_audio(dir_w, req_w, 0u32, 30u32, 30u32, dir_w, dir_w) { .Ok(r) => move r, .Err(e) => { std.test.assert_eq("wall audio: ${e}", e, ""); return } }
+        let wav_w = match try std.sys.Fs.read(res_w.wav_path) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+        let pcm_w = pwe_test_wav_pcm16(wav_w.view_of())
+        let (cl1, cr1) = pwe_test_tick_sides_energy(pcm_w.view_of(), 10u64, 4u64)
+        let (cl2, cr2) = pwe_test_tick_sides_energy(pcm_w.view_of(), 20u64, 4u64)
+        let (hl1, hr1) = pwe_test_tick_sides_energy(pcm_w.view_of(), 34u64, 4u64)
+        let (hl2, hr2) = pwe_test_tick_sides_energy(pcm_w.view_of(), 46u64, 4u64)
+        let clap_occ = cl1 + cr1
+        let clap_clr = cl2 + cr2
+        let hum_occ = hl1 + hr1
+        let hum_clr = hl2 + hr2
+        assert clap_occ > 0.0 && clap_clr > 10.0 * clap_occ
+        assert hum_occ > 0.0 && hum_clr > 10.0 * hum_occ
+
+        // 3. Tension swell (`film_audio.py::tension`)
+        let dir_c = test_folder.fresh("pwe-audio-calm")
+        let dir_t = test_folder.fresh("pwe-audio-tense")
+        let t_audio = "{\"reverb\":0,\"ambient\":{\"preset\":\"crowd\",\"gain\":0.3}}"
+        let t_game = "{\"schema\":1,\"id\":\"tens\",\"name\":\"Tens\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"state\":{},\"audio\":${t_audio}}}"
+        let t_scene = "{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}]}"
+        let calm_s = "@deterministic\npub fn step(_state: str, _input: str) -> Result<str, str> {\n    .Ok(\"{\\\"ui\\\":{\\\"tension\\\":0},\\\"camera\\\":{\\\"eye\\\":[0,1,1],\\\"target\\\":[0,1,0],\\\"fov\\\":50}}\")\n}\n"
+        let tense_s = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.i64_or(\"tick\", 0i64) catch { _ => 0i64 }\n    let lv = if tick >= 10i64 && tick < 40i64 { 1i64 } else { 0i64 }\n    .Ok(\"{\\\"ui\\\":{\\\"tension\\\":$${lv}},\\\"camera\\\":{\\\"eye\\\":[0,1,1],\\\"target\\\":[0,1,0],\\\"fov\\\":50}}\")\n}\n"
+        pwe_test_write_project(dir_c, t_game, t_scene, calm_s)
+        pwe_test_write_project(dir_t, t_game, t_scene, tense_s)
+        let req_c = match try std.json.Value.parse("{\"camera\":\"$$game\",\"tick\":0,\"frames\":30,\"fps\":30,\"audio\":true,\"audioSamples\":48000,\"audioOut\":\"${dir_c}/mix.wav\"}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let req_t = match try std.json.Value.parse("{\"camera\":\"$$game\",\"tick\":0,\"frames\":30,\"fps\":30,\"audio\":true,\"audioSamples\":48000,\"audioOut\":\"${dir_t}/mix.wav\"}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let rc = match pwe_render_clip_audio(dir_c, req_c, 0u32, 30u32, 30u32, dir_c, dir_c) { .Ok(r) => move r, .Err(e) => { std.test.assert_eq("calm", e, ""); return } }
+        let rt = match pwe_render_clip_audio(dir_t, req_t, 0u32, 30u32, 30u32, dir_t, dir_t) { .Ok(r) => move r, .Err(e) => { std.test.assert_eq("tense", e, ""); return } }
+        let wc = match try std.sys.Fs.read(rc.wav_path) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+        let wt = match try std.sys.Fs.read(rt.wav_path) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+        let pc = pwe_test_wav_pcm16(wc.view_of())
+        let pt = pwe_test_wav_pcm16(wt.view_of())
+        let ticks_chk: [u64; 6] = [4u64, 12u64, 24u64, 36u64, 44u64, 54u64]
+        let glide = |tk: f64| -> f64 { 1.0 - std.f64.exp(-tk / 60.0 / 0.31) }
+        let top = 1.6 * glide(30.0)
+        let want_rise: [f64; 6] = [1.0, 1.0 + 1.6 * glide(4.0), 1.0 + 1.6 * glide(16.0), 1.0 + 1.6 * glide(28.0), 1.0 + top * (1.0 - glide(6.0)), 1.0 + top * (1.0 - glide(16.0))]
+        for i in 0u64..6u64 {
+            let (cl, _) = pwe_test_tick_sides_energy(pc.view_of(), ticks_chk[i], 4u64)
+            let (tl, _) = pwe_test_tick_sides_energy(pt.view_of(), ticks_chk[i], 4u64)
+            assert cl > 0.0
+            let ratio = std.f64.sqrt(tl / cl)
+            assert std.f64.abs(ratio - want_rise[i]) < 0.05
+        }
+    }
+}
+
+priv fn pwe_test_make_clustered_wall_model(seed: u32, cols: u32, rows: u32, color: [f32; 4]) -> Vec<u8> {
+    let verts = Vec.with_capacity<art.ModelVertex>((cols + 1u32).to_u64() * (rows + 1u32).to_u64())
+    let inds = Vec.with_capacity<u32>(cols.to_u64() * rows.to_u64() * 6u64)
+    let phase = seed.to_f32() * 1.7f32
+    for y in 0u32..(rows + 1u32) {
+        let v = y.to_f32() / rows.to_f32()
+        for x in 0u32..(cols + 1u32) {
+            let u = x.to_f32() / cols.to_f32()
+            let px = (u - 0.5f32) * 8.0f32
+            let py = v * 6.0f32
+            let pz = 0.45f32 * std.f32.sin(u * 18.0f32 + phase) * std.f32.cos(v * 14.0f32 + phase)
+                + 0.15f32 * std.f32.sin((u + v) * 37.0f32 + phase)
+            verts.push(art.ModelVertex.new(
+                pe_math.vec3(px, py, pz),
+                pe_math.Vec3.unit_z(),
+                pe_math.vec2(u, v),
+            ))
+        }
+    }
+    for y in 0u32..rows {
+        for x in 0u32..cols {
+            let a = y * (cols + 1u32) + x
+            let b = a + 1u32
+            let c = a + cols + 1u32
+            let d = c + 1u32
+            inds.push(a); inds.push(b); inds.push(d)
+            inds.push(d); inds.push(c); inds.push(a)
+        }
+    }
+    let m = art.Model.none()
+    m.source = "wall_${seed}"
+    let pc = art.Piece {
+        first: 0u32
+        count: inds.len().to_u32()
+        min: [-4.1f32, -0.1f32, -0.8f32]
+        max: [4.1f32, 6.1f32, 0.8f32]
+    }
+    pc.material.color = color
+    pc.material.roughness = 0.65f32
+    m.pieces.push(move pc)
+    let st = art.VisualStream.new()
+    st.vertices = move verts
+    st.indices = move inds
+    let mf = art.ModelFile { model: move m, stream: move st, detail: art.VisualStream.new(), maps: [] }
+    mf.write()
+}
+
+priv fn pwe_test_img_diff(a: [u8], b: [u8]) -> (f64, f64) {
+    assert a.len() == b.len() && a.len() >= 4u64
+    let n_px = a.len() / 4u64
+    let sum = 0.0
+    let far = 0u64
+    for p in 0u64..n_px {
+        let o = p * 4u64
+        let dr = std.f64.abs(a[o].to_f64() - b[o].to_f64())
+        let dg = std.f64.abs(a[o + 1u64].to_f64() - b[o + 1u64].to_f64())
+        let db = std.f64.abs(a[o + 2u64].to_f64() - b[o + 2u64].to_f64())
+        let px_mean = (dr + dg + db) / 3.0
+        sum += px_mean
+        if px_mean > 12.0 { far += 1u64 }
+    }
+    (sum / n_px.to_f64(), far.to_f64() / n_px.to_f64())
+}
+
+test "pwe_multi_view_grid_layout_and_camera_resolution" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let dir = test_folder.fresh("pwe-multiview")
+        let wdir = test_folder.fresh("pwe-multiview-work")
+        let game_json = "{\"schema\":1,\"id\":\"mv\",\"name\":\"MV\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"terrain\":{\"form\":\"flat\"},\"environment\":{\"sun\":[0.2,0.9,0.2],\"sunStrength\":2.0}}"
+        let scene_json = "{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,2.5,0]},\"Camera\":{\"target\":[0,2.5,-10],\"fov\":55}}},{\"id\":\"front_wall\",\"components\":{\"Transform\":{\"translation\":[0,2.5,-6]},\"Visual\":{\"kind\":\"box\",\"size\":[16,8,0.5],\"color\":\"#e02828\",\"roughness\":0.7}}},{\"id\":\"back_wall\",\"components\":{\"Transform\":{\"translation\":[0,2.5,6]},\"Visual\":{\"kind\":\"box\",\"size\":[16,8,0.5],\"color\":\"#2448e0\",\"roughness\":0.7}}}]}"
+        pwe_test_write_project(dir, game_json, scene_json, "")
+
+        let tw = 160u32; let th = 90u32
+        let sess = PreviewWorkerSession.open(wdir, tw, th, .None)
+        defer { sess.close() }
+
+        let front = "{\"eye\":[0,2.5,0],\"target\":[0,2.5,-10],\"fov\":55}"
+        let back = "{\"eye\":[0,2.5,0],\"target\":[0,2.5,10],\"fov\":55}"
+
+        // 1. Two-view grid (`2*tw x th`, zero cross-view ghosting even when `eye` is identical)
+        let out2 = "${wdir}/grid2.png"
+        let (rep2_s, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${dir}\",\"resolution\":[${tw},${th}],\"warmup\":2,\"views\":[${front},${back}],\"outputPng\":\"${out2}\"}")
+        let rep2 = match try std.json.Value.parse(rep2_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        std.test.assert_eq("rep2: ${rep2_s}", pwe_j_bool(rep2, "ok", false), true)
+        assert pwe_j_u32(rep2, "width", 0u32) == tw * 2u32
+        assert pwe_j_u32(rep2, "height", 0u32) == th
+        assert pwe_j_get(rep2, "geometryPages") is .None
+        if pwe_j_get(rep2, "lenses") is .Some(.List { items }) {
+            assert items.len() == 2u64
+        } else {
+            assert false
+        }
+        let png2 = match try std.sys.Fs.read(out2) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+        let img2 = try { art.png_decode_rgba(png2.view_of())? } catch { _ => { assert false; return } }
+        assert img2.width == tw * 2u32 && img2.height == th
+
+        // Center of left tile (front red wall) vs center of right tile (back blue wall)
+        let sample_rgb = |rgba: [u8], w: u32, x0: u32, y0: u32, cw: u32, ch: u32| -> [f64; 3] {
+            let s = [0.0f64; 3]
+            let n = (cw.to_u64() * ch.to_u64()).to_f64()
+            for y in y0..(y0 + ch) {
+                for x in x0..(x0 + cw) {
+                    let o = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                    s[0u64] += rgba[o].to_f64()
+                    s[1u64] += rgba[o + 1u64].to_f64()
+                    s[2u64] += rgba[o + 2u64].to_f64()
+                }
+            }
+            [s[0u64] / n, s[1u64] / n, s[2u64] / n]
+        }
+        let left_rgb = sample_rgb(img2.rgba.view_of(), img2.width, tw / 4u32, th / 4u32, tw / 2u32, th / 2u32)
+        let right_rgb = sample_rgb(img2.rgba.view_of(), img2.width, tw + tw / 4u32, th / 4u32, tw / 2u32, th / 2u32)
+        std.test.assert_eq("left tile red (${left_rgb[0u64]} vs ${left_rgb[2u64]})", left_rgb[0u64] > left_rgb[2u64] + 25.0, true)
+        std.test.assert_eq("right tile blue (${right_rgb[2u64]} vs ${right_rgb[0u64]})", right_rgb[2u64] > right_rgb[0u64] + 25.0, true)
+
+        // 2. Three-view grid (`2*tw x 2*th`, including camera entity name resolution)
+        let out3 = "${wdir}/grid3.png"
+        let (rep3_s, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${dir}\",\"resolution\":[${tw},${th}],\"warmup\":1,\"views\":[${front},${back},\"cam\"],\"outputPng\":\"${out3}\"}")
+        let rep3 = match try std.json.Value.parse(rep3_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        std.test.assert_eq("the answer ${rep3_s}", pwe_j_bool(rep3, "ok", false), true)
+        assert pwe_j_u32(rep3, "width", 0u32) == tw * 2u32
+        assert pwe_j_u32(rep3, "height", 0u32) == th * 2u32
+        if pwe_j_get(rep3, "lenses") is .Some(.List { items }) {
+            assert items.len() == 3u64
+        } else {
+            assert false
+        }
+
+        // 3. Unknown camera entity returns clean error JSON
+        let (bad_s, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${dir}\",\"resolution\":[${tw},${th}],\"warmup\":1,\"views\":[\"no_such_cam\"],\"outputPng\":\"${wdir}/bad.png\"}")
+        let bad = match try std.json.Value.parse(bad_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert !pwe_j_bool(bad, "ok", true)
+        assert (pwe_j_str(bad, "error") ?? "").contains("Unknown camera")
+    }
+}
+
+test "pwe_stage_pools_and_grid_composition_parity" {
+    provide { pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        // 1. Grid composition dimensions (`ceil(sqrt(N))` cols, `ceil(N / cols)` rows, no footer)
+        let make_tile = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let buf = Vec.filled<u8>(4u64 * 2u64 * 4u64, 0u8)
+            for p in 0u64..8u64 {
+                buf[p * 4u64] = r
+                buf[p * 4u64 + 1u64] = g
+                buf[p * 4u64 + 2u64] = b
+                buf[p * 4u64 + 3u64] = 255u8
+            }
+            move buf
+        }
+        let t0 = make_tile(200u8, 10u8, 10u8)
+        let t1 = make_tile(10u8, 200u8, 10u8)
+        let t2 = make_tile(10u8, 10u8, 200u8)
+        let t3 = make_tile(200u8, 200u8, 10u8)
+        let t4 = make_tile(200u8, 10u8, 200u8)
+        let (w1, h1, _) = match pwe_compose_grid_rgba8([t0.clone()], 4u32, 2u32) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert w1 == 4u32 && h1 == 2u32
+        let (w2, h2, g2) = match pwe_compose_grid_rgba8([t0.clone(), t1.clone()], 4u32, 2u32) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert w2 == 8u32 && h2 == 2u32 && g2[0u64] == 200u8 && g2[4u64 * 4u64 + 1u64] == 200u8
+        let (w3, h3, g3) = match pwe_compose_grid_rgba8([t0.clone(), t1.clone(), t2.clone()], 4u32, 2u32) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert w3 == 8u32 && h3 == 4u32
+        // Unused bottom-right slot has opaque black `[0, 0, 0, 255]` (`origin/main` `compose_grid`)
+        let br_off = (2u64 * 8u64 + 4u64) * 4u64
+        assert g3[br_off] == 0u8 && g3[br_off + 1u64] == 0u8 && g3[br_off + 2u64] == 0u8 && g3[br_off + 3u64] == 255u8
+        let (w5, h5, _) = match pwe_compose_grid_rgba8([move t0, move t1, move t2, move t3, move t4], 4u32, 2u32) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert w5 == 12u32 && h5 == 4u32
+
+        // 2. Pool budget resolution (`geometryPoolMiB`, `tier`, `profile`, `graphicsMemoryMiB`, `wholeTextures`)
+        let backend = NativeGpuBackend.open_headless(64u32, 64u32, .None)
+        defer { backend.close() }
+        let g_cfg = world.Game.default("pools", "Pools")
+        let b_cfg = world.Budgets.default()
+        b_cfg.target = .Some(.Native)
+        b_cfg.rendering.tier = .Some(.High)
+        b_cfg.rendering.texture_pool_mib = .Some(64u32)
+        b_cfg.rendering.geometry_pool_mib = .Some(18u32)
+        b_cfg.rendering.shadow_pool_mib = .Some(256u32)
+        g_cfg.budgets = .Some(move b_cfg)
+        let proj = world.Project.new(move g_cfg, world.SceneData.new("main"))
+        let pools_for = |p: world.Project, text: str| -> PweStagePools {
+            let req = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+            match pwe_resolve_stage_pools(backend, p, req) {
+                .Ok(pools) => pools
+                .Err(why) => { std.test.assert_eq(text, why, ""); PweStagePools { tier: .Mobile, geometry_budget: 0u64, limits: pe_render.PoolLimits.shared(0u64) } }
+            }
+        }
+        let own = pools_for(proj, "{}")
+        assert own.tier == .High
+        assert own.geometry_budget == 18u64 * pe_render.MIB_U64
+        assert own.limits.own[0u64] >= std.u64.MAX / 4u64
+
+        // Another level comes with its own limits. What the project sets holds from Standard up.
+        for (name, tier) in [("mobile", pe_render.QualityTier.Mobile), ("compact", .Compact), ("standard", .Standard), ("high", .High), ("ultra", .Ultra)] {
+            let asked = pools_for(proj, "{\"profile\":\"${name}\"}")
+            std.test.assert_eq("asked", asked.tier.name(), name)
+            let small = tier.is_compact()
+            assert asked.tier == tier && asked.geometry_budget == (if small { tier.geometry_budget() } else { 18u64 * pe_render.MIB_U64 })
+            std.test.assert_eq("${name} has the total of its level", asked.limits.sum == std.u64.MAX, !small)
+        }
+
+        // A project for small devices keeps its level unless another is named. A film of it is standard.
+        let compact = world.Budgets.default()
+        compact.rendering.tier = .Some(.Compact)
+        compact.rendering.sun_shadow = .Some(1024u32)
+        proj.game.budgets = .Some(move compact)
+        for (text, name) in [("{}", "compact"), ("{\"profile\":\"standard\"}", "standard"), ("{\"profile\":\"mobile\"}", "mobile"), ("{\"filmLinear\":true}", "standard"), ("{\"pathTrace\":true}", "standard"), ("{\"pathTrace\":false}", "compact")] {
+            std.test.assert_eq(text, pools_for(proj, text).tier.name(), name)
+        }
+        let film = std.json.Value.parse("{\"filmLinear\":true,\"profile\":\"compact\"}") catch { _ => std.json.Value.Null }
+        let .Err(refused) = pwe_resolve_stage_pools(backend, proj, film) else { assert false; return }
+        assert refused.contains("choose standard, high or ultra")
+
+        let fit = pools_for(proj, "{\"profile\":\"standard\",\"graphicsMemoryMiB\":256}")
+        assert fit.geometry_budget < pools_for(proj, "{\"profile\":\"standard\"}").geometry_budget
+
+        // 3. `geometryPages` JSON encoding matches exact camelCase schema
+        let jb = sound.SoundJson.with_capacity(256u64)
+        pwe_write_geometry_pages_json(mut jb, [PweGeometryPagesRow {
+            frames: 22u32, pages: 14u64, resident_pages: 27u64, missing_pages: 0u64, error_scale: 1.0f32, settled: true
+        }])
+        let gp_str = jb.into_str()
+        let gp_v = match try std.json.Value.parse(gp_str) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let .Some(.List { items }) = Option<std.json.Value>.Some(gp_v) else { assert false; return }
+        assert items.len() == 1u64
+        assert pwe_j_u32(items[0u64], "frames", 0u32) == 22u32
+        assert pwe_j_u64(items[0u64], "pages", 0u64) == 14u64
+        assert pwe_j_u64(items[0u64], "residentPages", 0u64) == 27u64
+        assert pwe_j_u64(items[0u64], "missingPages", 9u64) == 0u64
+        assert std.f32.abs(pwe_j_f32(items[0u64], "errorScale", 0.0f32) - 1.0f32) < 1.0e-5f32
+        assert pwe_j_bool(items[0u64], "settled", false)
+    }
+}
+
+test "pwe_clustered_geometry_pages_whole_single_and_tight_parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let dir = test_folder.fresh("pwe-geo-pages")
+        let wdir = test_folder.fresh("pwe-geo-pages-work")
+        let _ = try std.sys.Fs.make_dir_all("${dir}/scenes")
+        let _ = try std.sys.Fs.make_dir_all("${dir}/assets")
+        let _ = try std.sys.Fs.make_dir_all("${dir}/.engine/blobs")
+
+        // Use the same 62% and 6% budgets as native_pages.py. Scale the
+        // simulated adapter to exercise fractional MiB with two dense walls.
+        let models_meta: [(str, u32, [f32; 4], [f32; 3], [f32; 4]); 2] = [
+            ("fw0", 1u32, [0.85f32, 0.30f32, 0.25f32, 1.0f32], [0.0f32, 0.0f32, -1.5f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+            ("bw0", 3u32, [0.22f32, 0.50f32, 0.88f32, 1.0f32], [0.0f32, 0.0f32,  5.5f32], [0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+        ]
+        for i in 0u64..2u64 {
+            let (aid, seed, col, _, _) = models_meta[i]
+            // Leave space for efficient block packing while keeping a single
+            // view above the minimum pool size on shared-memory adapters.
+            let bytes = pwe_test_make_clustered_wall_model(seed, 96u32, 72u32, col)
+            let dig = pe_codec.digest(bytes.view_of())
+            let sz = bytes.len()
+            let _ = try std.sys.Fs.write("${dir}/.engine/blobs/${dig}", bytes)
+            let asset_json = "{\"id\":\"${aid}\",\"format\":\"model\",\"source\":\"assets/${aid}.model\",\"digest\":\"${dig}\",\"bytes\":${sz},\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"clustered\":{\"pageKiB\":32}}}"
+            let _ = try std.sys.Fs.write("${dir}/assets/${aid}.asset.json", std.bytes.of_str(asset_json))
+        }
+
+        let scene_b = std.bytes.Bytes.with_capacity(2048u64)
+        scene_b.push_str("{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,3.0,2]},\"Camera\":{\"target\":[0,3.0,-1.5],\"fov\":55}}}")
+        for i in 0u64..2u64 {
+            let (aid, _, _, tr, rot) = models_meta[i]
+            scene_b.push_str(",{\"id\":\"e_${aid}\",\"components\":{\"Transform\":{\"translation\":[${tr[0u64]},${tr[1u64]},${tr[2u64]}],\"rotation\":[${rot[0u64]},${rot[1u64]},${rot[2u64]},${rot[3u64]}]},\"Visual\":{\"kind\":\"model\",\"asset\":\"${aid}\"}}}")
+        }
+        scene_b.push_str("]}")
+        let _ = try std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.Bytes.into_vec(move scene_b))
+
+        let write_game = |pool_mib: u32| {
+            let g = "{\"schema\":1,\"id\":\"gp\",\"name\":\"GP\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"terrain\":{\"form\":\"flat\"},\"environment\":{\"sun\":[0.2,0.9,0.2],\"sunStrength\":2.0},\"budgets\":{\"target\":\"native\",\"rendering\":{\"tier\":\"standard\",\"sunShadow\":1024,\"localShadowAtlas\":1024,\"texturePoolMiB\":2048,\"geometryPoolMiB\":${pool_mib},\"shadowPoolMiB\":2048}}}"
+            let _ = try std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(g))
+        }
+
+        // Measure cooked clustered pages & MiB using the exact formula from `tests/e2e/native_pages.py`.
+        write_game(64u32)
+        let read0 = read_folder(dir)
+        let srcs0 = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+        for name in art_cook.scene_assets(read0.project) {
+            if read0.project.assets.get_view(name) is .Some(a) {
+                let _ = srcs0.insert(name.clone(), asset_bytes(dir, a))
+            }
+        }
+        let cooked0 = art_cook.cook_scene(read0.project, srcs0) catch { _ => { assert false; return } }
+        let .Some(sc0) = cooked0.files.get_view("scenery.json") else { assert false; return }
+        let cat0 = art.Catalogue.read(sc0.view_of()) catch { _ => { assert false; return } }
+        let cluster_pages = 0u64
+        let held_bytes = 0u64
+        for pi in 0u64..cat0.scene.pages.len() {
+            let pg = cat0.scene.pages[pi]
+            if pg.id >= art.CLUSTER_FIRST_PAGE {
+                cluster_pages += 1u64
+                let tris = pg.visual_indices.to_u64() / 3u64
+                let runs = (pg.visual_indices.to_u64() + 767u64) / 768u64
+                held_bytes += pg.visual_blocks.to_u64() * 256u64 + tris * 4u64 + runs * 4u64
+            }
+        }
+        let held_mib = held_bytes.to_f64() / (1024.0 * 1024.0)
+        std.test.assert_eq("cluster_pages=${cluster_pages} held_mib=${held_mib}", cluster_pages >= 16u64 && held_mib > 0.25, true)
+
+        let tw = 640u32; let th = 360u32
+        let sess = PreviewWorkerSession.open(wdir, tw, th, .None)
+        defer { sess.close() }
+        let front = "{\"eye\":[0,3.0,2],\"target\":[0,3.0,-1.5],\"fov\":55}"
+        let back = "{\"eye\":[0,3.0,2],\"target\":[0,3.0,5.5],\"fov\":55}"
+
+        let share = if sess.backend.graphics_card().is_shared() { pe_render.POOL_SHARE_SHARED } else { pe_render.POOL_SHARE_DISCRETE }
+        let single_gmem = std.num.max(std.f64.round((held_mib * 0.62) * 4097.0 / share).to_u32(), 512u32)
+        let tight_gmem = std.num.max(std.f64.round((held_mib * 0.06) * 4097.0 / share).to_u32(), 1u32)
+
+        let run_cap = |mut ss: PreviewWorkerSession, tag: str, pool_mib: u32, extra_json: str| -> (std.json.Value, Vec<u8>) {
+            write_game(pool_mib)
+            let outp = "${wdir}/${tag}.png"
+            let (rs_s, _) = pwe_dispatch_request(mut ss, "{\"op\":\"capture\",\"project\":\"${dir}\",\"profile\":\"standard\",\"resolution\":[${tw},${th}],\"tick\":0,\"warmup\":16,\"views\":[${front},${back}],\"outputPng\":\"${outp}\"${extra_json}}")
+            let rv = match try std.json.Value.parse(rs_s) { .Ok(v) => move v, .Err(_) => std.json.Value.Null }
+            assert pwe_j_bool(rv, "ok", false)
+            let pb = match try std.sys.Fs.read(outp) { .Ok(b) => move b, .Err(_) => Vec.new<u8>() }
+            let dec = try { art.png_decode_rgba(pb.view_of())? } catch { _ => return (move rv, Vec.new<u8>()) }
+            assert dec.width == tw * 2u32 && dec.height == th
+            (move rv, move dec.rgba)
+        }
+
+        // 1. Whole pool: fits everything -> NO `"geometryPages"`
+        let (whole_j, whole_rgba) = run_cap(mut sess, "whole", 64u32, "")
+        assert pwe_j_get(whole_j, "geometryPages") is .None
+
+        // 2. Single-wall pool: fits one wall, not both -> settled, missingPages == 0, errorScale == 1,
+        //    residentPages < cluster_pages, any(pages > 0)
+        let (single_j, single_rgba) = run_cap(mut sess, "single", 1u32, ",\"graphicsMemoryMiB\":${single_gmem}")
+        let .Some(.List { items: s_rows }) = pwe_j_get(single_j, "geometryPages") else {
+            assert false
+            return
+        }
+        assert s_rows.len() == 2u64
+        let any_served = false
+        for ri in 0u64..2u64 {
+            let row = s_rows[ri]
+            let settled = pwe_j_bool(row, "settled", false)
+            let missing = pwe_j_u64(row, "missingPages", 99u64)
+            let es = pwe_j_f32(row, "errorScale", 0.0f32)
+            let res_p = pwe_j_u64(row, "residentPages", 999999u64)
+            let srv = pwe_j_u64(row, "pages", 0u64)
+            if srv > 0u64 { any_served = true }
+            std.test.assert_eq("single[${ri}] settled=${settled} missing=${missing} es=${es} res=${res_p}/${cluster_pages} srv=${srv}",
+                settled && missing == 0u64 && std.f32.abs(es - 1.0f32) < 1.0e-4f32 && res_p < cluster_pages, true)
+        }
+        std.test.assert_eq("single any_served", any_served, true)
+
+        // 3. Tight pool: fits neither wall -> every view raises `errorScale > 1`
+        let (tight_j, tight_rgba) = run_cap(mut sess, "tight", 1u32, ",\"graphicsMemoryMiB\":${tight_gmem}")
+        let .Some(.List { items: t_rows }) = pwe_j_get(tight_j, "geometryPages") else {
+            assert false
+            return
+        }
+        assert t_rows.len() == 2u64
+        for ri in 0u64..2u64 {
+            let es = pwe_j_f32(t_rows[ri], "errorScale", 0.0f32)
+            std.test.assert_eq("tight[${ri}] errorScale=${es} > 1.0", es > 1.0f32, true)
+        }
+
+        // 4. Picture parity vs `whole` (exact `native_pages.py` assertions!)
+        let (s_mean, s_far) = pwe_test_img_diff(whole_rgba.view_of(), single_rgba.view_of())
+        let (t_mean, t_far) = pwe_test_img_diff(whole_rgba.view_of(), tight_rgba.view_of())
+        std.test.assert_eq("single diff mean=${s_mean} far=${s_far}", s_mean < 0.5 && s_far < 0.001, true)
+        std.test.assert_eq("tight diff mean=${t_mean} > single=${s_mean}, far=${t_far}", t_mean > s_mean && t_far < 0.02, true)
+    }
+}

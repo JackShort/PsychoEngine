@@ -3,13 +3,8 @@
 /// player that is built, or depends on how fast one is.
 namespace pe
 
-const LIVE_HOST_DIR: str = "/tmp/pe-test-live-host"
-
 /// A program that stays until there is a file `go` in this folder. Then it says why and ends with 3.
-priv fn stand_in(name: str) -> JobWorker needs { std.sys.Env, std.sys.Fs } {
-    let root = "${LIVE_HOST_DIR}/${name}"
-    let _ = try std.sys.Fs.remove_tree(root)
-    let _ = try std.sys.Fs.make_dir_all(root)
+priv fn stand_in(root: str) -> JobWorker needs { std.sys.Env, std.sys.Fs } {
     if std.os.target() is .Windows {
         let there = root.replace("/", "\\")
         let _ = try std.sys.Fs.write("${root}/player.cmd", std.bytes.of_str(
@@ -23,9 +18,9 @@ priv fn stand_in(name: str) -> JobWorker needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-/// Ends the programs of `stand_in` with this name.
-priv fn let_it_end(name: str) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.write("${LIVE_HOST_DIR}/${name}/go", std.bytes.of_str("go"))
+/// Ends the programs of `stand_in` in this folder.
+priv fn let_it_end(root: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write("${root}/go", std.bytes.of_str("go"))
 }
 
 /// Calls the service as a player does, with this as its first line.
@@ -109,12 +104,11 @@ priv fn question_id(line: str) -> str {
 }
 
 /// The end of a test: all players stop, and nothing stays open.
-priv fn close_games(move h: LiveHost, mut r: WaitingRoom, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.test.Asserts } {
+priv fn close_games(move h: LiveHost, mut r: WaitingRoom) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.test.Asserts } {
     h.stop(mut r.svc, mut r.poller)
     assert has_no_players(h)
     h.end(mut r.poller)
     let _ = try std.sys.Poll.close(mut r.poller)
-    let _ = try std.sys.Fs.remove_tree("${LIVE_HOST_DIR}/${name}")
 }
 
 priv fn has_no_players(h: LiveHost) -> bool { h.players.is_empty() && h.strangers.is_empty() && h.door < 0i32 }
@@ -124,7 +118,7 @@ test "two games run at once, and nobody waits for the game of another" {
         let .Some(r) = waiting_room() else { assert false; return }
         let .Some(a) = visitor(mut r, .Unix, 101u64) else { assert false; return }
         let .Some(b) = visitor(mut r, .Unix, 102u64) else { assert false; return }
-        r.opts.live_player = .Some(stand_in("two"))
+        r.opts.live_player = .Some(stand_in(test_folder.fresh("two")))
         let h = LiveHost.new(mut r.svc, r.opts)
         assert h.door < 0i32
 
@@ -177,7 +171,7 @@ test "two games run at once, and nobody waits for the game of another" {
         raw_fd_close_quiet(pb)
         leave(mut r, mut a)
         leave(mut r, mut b)
-        close_games(move h, mut r, "two")
+        close_games(move h, mut r)
     }
 }
 
@@ -185,7 +179,8 @@ test "a player that ends in the middle of a question gives its last words" {
     provide { std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
         let .Some(r) = waiting_room() else { assert false; return }
         let .Some(a) = visitor(mut r, .Unix, 101u64) else { assert false; return }
-        r.opts.live_player = .Some(stand_in("dies"))
+        let root = test_folder.fresh("dies")
+        r.opts.live_player = .Some(stand_in(root))
         let h = LiveHost.new(mut r.svc, r.opts)
         let raw = opened(mut h, mut r, mut a, "a")
         let game = game_text(answered(mut h, mut r, mut a), "instance")
@@ -196,7 +191,7 @@ test "a player that ends in the middle of a question gives its last words" {
         assert attend(mut r, mut a, false) == 0u64
         assert heard_by_player(mut h, mut r, raw).contains("\"op\":\"look\"")
 
-        let_it_end("dies")
+        let_it_end(root)
         let told = answered(mut h, mut r, mut a)
         assert told.contains("\"code\":\"live_ended\"") && told.contains("The player of this game ended with exit code 3")
         assert told.contains("the disk is full") && h.players.is_empty()
@@ -206,7 +201,7 @@ test "a player that ends in the middle of a question gives its last words" {
 
         raw_fd_close_quiet(raw)
         leave(mut r, mut a)
-        close_games(move h, mut r, "dies")
+        close_games(move h, mut r)
     }
 }
 
@@ -214,7 +209,7 @@ test "a player that never calls is stopped, and one that hangs up too" {
     provide { std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
         let .Some(r) = waiting_room() else { assert false; return }
         let .Some(a) = visitor(mut r, .Unix, 101u64) else { assert false; return }
-        r.opts.live_player = .Some(stand_in("silent"))
+        r.opts.live_player = .Some(stand_in(test_folder.fresh("silent")))
         let h = LiveHost.new(mut r.svc, r.opts)
         asks_game(r, mut a, "runtime.open", ",\"requestKey\":\"a\"")
         assert attend(mut r, mut a, false) == 0u64
@@ -248,7 +243,7 @@ test "a player that never calls is stopped, and one that hangs up too" {
         assert heard(a).contains("The player of this game closed its connection and was stopped")
 
         leave(mut r, mut a)
-        close_games(move h, mut r, "silent")
+        close_games(move h, mut r)
     }
 }
 
@@ -257,7 +252,7 @@ test "a service that ends tells whoever waits for a game" {
         let .Some(r) = waiting_room() else { assert false; return }
         let .Some(a) = visitor(mut r, .Unix, 101u64) else { assert false; return }
         let .Some(b) = visitor(mut r, .Unix, 102u64) else { assert false; return }
-        r.opts.live_player = .Some(stand_in("ends"))
+        r.opts.live_player = .Some(stand_in(test_folder.fresh("ends")))
         let h = LiveHost.new(mut r.svc, r.opts)
         let raw = opened(mut h, mut r, mut a, "a")
         let _ = answered(mut h, mut r, mut a)
@@ -279,6 +274,6 @@ test "a service that ends tells whoever waits for a game" {
         raw_fd_close_quiet(raw)
         leave(mut r, mut a)
         leave(mut r, mut b)
-        close_games(move h, mut r, "ends")
+        close_games(move h, mut r)
     }
 }

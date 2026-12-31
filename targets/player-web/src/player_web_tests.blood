@@ -2875,6 +2875,56 @@ test "web_scene_painter_debug_linear_readback_full_shading_reset_and_weather_ove
     assert rep_compact.contains("\"sunShadows\":{\"enabled\":true,\"cascades\":3")
 }
 
+/// A world with one triangle for a model, and what an export cooks for it: the scenery and its foundation.
+priv fn web_world_with_a_model() -> Result<(WebGameSession, Vec<u8>, Vec<u8>), str> {
+    let stream = art.VisualStream.new()
+    for at in [[-1.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 2.0f32]] {
+        stream.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(at[0u64], at[1u64], 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32)))
+    }
+    stream.indices = [0u32, 1u32, 2u32]
+    let model = art.Model.none()
+    model.source = "sail.model"
+    model.pieces.push(art.Piece { first: 0u32, count: 3u32, min: [-1.0f32, 0.0f32, 0.0f32], max: [1.0f32, 2.0f32, 0.0f32] })
+    let raw = art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] }.write()
+    let world_json = "{\"game\":{\"schema\":1,\"id\":\"sail\",\"name\":\"Sail\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"terrain\":{\"form\":\"flat\",\"water\":\"dry\"},\"play\":{\"state\":{},\"controls\":{\"move\":false}}},\"scene\":{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,1.5,4]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"sail\",\"name\":\"Sail\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"model\",\"asset\":\"sail\"}}}]},\"assets\":{\"sail\":{\"format\":\"model\",\"digest\":\"${pe_codec.digest(raw.view_of())}\",\"source\":\"sail.model\",\"license\":\"fixture\",\"bytes\":${raw.len()}}},\"scripts\":{\"game\":\"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }\"}}"
+    let g = WebGameSession.open(world_json, [])?
+    let cooked = {
+        let .Some(project) = g.run.template else { return .Err("no template") }
+        let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+        let _ = inputs.insert("sail", .Ok(move raw))
+        art_cook.cook_scene(project, inputs) catch { e => return .Err("cooking: ${e}") }
+    }
+    if !cooked.faults.is_empty() { return .Err("${cooked.faults[0u64]}") }
+    if !cooked.lacks.is_empty() { return .Err("${cooked.lacks.len()} files lack") }
+    let .Some(scenery) = cooked.files.get_cloned("scenery.json") else { return .Err("no scenery") }
+    let .Some(foundation) = cooked.files.get_cloned("scenery/foundation.mesh") else { return .Err("no foundation") }
+    .Ok((move g, move scenery, move foundation))
+}
+
+test "a scene that opens without rays builds nothing for them, whatever a picture asks" {
+    let (g, scenery, foundation) = match web_world_with_a_model() {
+        .Ok(w) => move w
+        .Err(why) => { std.test.assert_eq("the world with a model: ${why}", why, ""); return }
+    }
+    let ui = WebUiSession.new(160u32, 90u32)
+    let held: Vec<u64> = []
+    for options in ["{\"traces\":true}", "{\"traces\":false}"] {
+        let .Ok((sp, _)) = WebScenePainter.open(
+            g, scenery.view_of(), foundation.view_of(), [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true, options,
+        ) else { assert false; return }
+        let with = options.contains("true")
+        let .Ok(_) = sp.draw_frame(g, mut ui, 1.0f32, "{\"shading\":{\"meshTracing\":true,\"glossyPass\":true}}") else { assert false; return }
+        assert sp.running.view_of()[0u64].picture.traces == with
+        assert (sp.running.view_of()[0u64].painter.traced_scene().rows > 0u64) == with
+        let said = sp.report_json(ui, false)
+        assert said.contains("\"meshTracing\":{\"requested\":${with}")
+        assert said.contains("The graphics settings ask for no traced reflections.") != with
+        assert said.contains("\"targetBytes\":0,\"rayQueries\"") != with
+        held.push(sp.keeper.retained_bytes()[0u64] + sp.keeper.retained_bytes()[1u64] + sp.keeper.retained_bytes()[2u64] + sp.keeper.retained_bytes()[3u64])
+    }
+    assert held[1u64] < held[0u64]
+}
+
 test "web live weather updates sky, surface and view overrides without mutating the game" {
     let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
     let .Ok((sp, _)) = WebScenePainter.open(

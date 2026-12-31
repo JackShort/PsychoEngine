@@ -1,0 +1,87 @@
+/// The folder in which one operation works, and what it keeps from there.
+namespace engine
+
+/// Where an operation works: in the project, or among the temporary files of the system. The
+/// operation removes the folder on every way out. `name` ends in a token of the store, so
+/// `sweep_forgotten_work_dirs` recognises what a killed process has left in a project.
+fn work_folder(root: Option<str>, name: str) -> str needs { std.sys.Env, std.sys.Process } {
+    match root {
+        .Some(r) => "${r}/.engine/work/${name}"
+        .None => "${std.sys.temp_dir()}/pe-${std.sys.Process.pid()}-${name}"
+    }
+}
+
+/// The folder of the service's project, if it has one.
+fn folder_root(svc: EngineService) -> Option<str> {
+    match svc.folder {
+        .Some(folder) => .Some(folder.root.clone())
+        .None => .None
+    }
+}
+
+/// Keeps `data` as evidence, in a project also as files below `.engine`. Returns the file to open.
+/// A service without a folder has none: its evidence is in memory and is read by its id.
+fn keep_evidence(
+    mut svc: EngineService, revision: str, kind: str, data: [u8], meta_json: str, preview_ext: Option<str>,
+) -> Result<(EvidenceDescriptor, Option<str>), EngineFault> needs { std.sys.Fs } {
+    let ev = svc.retain_evidence(revision, kind, data, meta_json)?
+    let .Some(root) = folder_root(svc) else { return .Ok((move ev, .None)) }
+    let copy = Vec.with_capacity<u8>(data.len())
+    copy.push_bytes(data)
+    let path: Option<str> = .None
+    let ev_dir = "${root}/.engine/evidence"
+    if (try std.sys.Fs.make_dir_all(ev_dir)).is_ok() {
+        let by_digest = "${ev_dir}/${ev.digest}"
+        if !(std.sys.Fs.exists(by_digest) catch { _ => false }) {
+            let _ = try std.sys.Fs.write(by_digest, copy)
+        }
+        path = .Some(by_digest)
+    }
+    if preview_ext is .Some(ext) {
+        let prev_dir = "${root}/.engine/previews"
+        if (try std.sys.Fs.make_dir_all(prev_dir)).is_ok() {
+            let dest = "${prev_dir}/${ev.id}.${ext}"
+            if (try std.sys.Fs.write(dest, copy)).is_ok() { path = .Some(dest) }
+        }
+    }
+    .Ok((move ev, path))
+}
+
+/// Keeps the list of the files of a capture. Returns what `render.export` takes for it: the file in
+/// a project, and the id of the evidence without one.
+fn keep_manifest(
+    mut svc: EngineService, revision: str, manifest_json: str,
+) -> Result<(EvidenceDescriptor, str), EngineFault> needs { std.sys.Fs } {
+    let raw = std.bytes.of_str(manifest_json)
+    let ev = svc.retain_evidence(revision, "application/json", raw.view_of(), "{\"operation\":\"render.capture.bundle\"}")?
+    let .Some(root) = folder_root(svc) else {
+        let id = ev.id.clone()
+        return .Ok((move ev, id))
+    }
+    let ev_dir = "${root}/.engine/evidence"
+    let path = "${ev_dir}/${ev.id}.json"
+    if (try std.sys.Fs.make_dir_all(ev_dir)).is_err()
+        || (try std.sys.Fs.write("${ev_dir}/${ev.digest}", raw)).is_err()
+        || (try std.sys.Fs.write(path, raw)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed writing capture manifest '${path}'"))
+    }
+    .Ok((move ev, path))
+}
+
+/// `path` as the list of files in an answer.
+fn as_list(path: Option<str>) -> Vec<str> {
+    let paths = Vec.new<str>()
+    if path is .Some(p) { paths.push(p.clone()) }
+    move paths
+}
+
+/// Writes `,"<name>":<evidence>`, and `,"<name>Path":<file>` if there is a file.
+fn push_kept_file(mut out: JsonOut, name: str, kept: Option<EvidenceDescriptor>, path: Option<str>) {
+    let .Some(ev) = kept else { return }
+    out.push_raw(",\"${name}\":")
+    out.push_raw(ev.to_json())
+    if path is .Some(p) {
+        out.push_raw(",\"${name}Path\":")
+        out.push_str(p)
+    }
+}

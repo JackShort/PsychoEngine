@@ -78,6 +78,38 @@ test "each pool has its room, and a compact level one sum for all" {
     std.test.assert_eq("a project's total", PoolLimits.of(level_with_total(.Standard, 512u32), .None).sum, 512u64 * MIB_U64)
 }
 
+test "the maps have the sizes their pool is measured for" {
+    let tiers: [QualityTier; 5] = [.Mobile, .Compact, .Standard, .High, .Ultra]
+    for tier in tiers {
+        let limits = PoolLimits.of(level(tier), .None)
+        assert limits.sun_side(tier) == tier.sun_shadow() && limits.lamps(tier) == LampBudget.new(tier)
+        // Without a project the level speaks for itself.
+        let plain = PoolLimits.shared(GIB_U64)
+        assert plain.sun_side(tier) == tier.sun_shadow() && plain.lamps(tier) == LampBudget.new(tier)
+    }
+    let own = BudgetOverrides.none()
+    own.sun_shadow = .Some(1024u32)
+    own.local_shadow_atlas = .Some(1024u32)
+    let small = PoolLimits.of(resolve_render_budgets(.High, own, 16384u32), .None)
+    let lamps = small.lamps(.High)
+    std.test.assert_eq("a project's own sizes", [small.sun_side(.High), lamps.edge, lamps.largest, lamps.preferred], [1024u32; 4])
+    // Every map and a kept copy of each, whatever sizes a project chooses
+    let sizes: [(u32, u32); 3] = [(1024u32, 1024u32), (1024u32, 8192u32), (8192u32, 2048u32)]
+    for (sun, atlas) in sizes {
+        own.sun_shadow = .Some(sun)
+        own.local_shadow_atlas = .Some(atlas)
+        let limits = PoolLimits.of(resolve_render_budgets(.High, own, 16384u32), .None)
+        let (side, edge) = (limits.sun_side(.High), limits.lamps(.High).edge)
+        let live = 5u64 * 4u64 * side.to_u64() * side.to_u64() + 2u64 * 4u64 * edge.to_u64() * edge.to_u64()
+        let every: [bool; 5] = [true; 5]
+        let kept = ShadowPolicy {}
+        assert kept.assign(ShadowBudget.pooled(.None, limits.own[2u64], live, side), every, every) == every
+    }
+    own.sun_shadow = .Some(4096u32)
+    let compact = PoolLimits.of(resolve_render_budgets(.Compact, own, 16384u32), .None)
+    std.test.assert_eq("compact", compact.sun_side(.Compact), 1024u32)
+}
+
 test "cards pick a level by kind and size" {
     let cards: [(GpuCardKind, f64, QualityTier); 11] = [
         (.Discrete, 15.99f64, .Ultra), (.Discrete, 11.7f64, .Ultra), (.Discrete, 7.8f64, .High), (.Discrete, 5.8f64, .High),

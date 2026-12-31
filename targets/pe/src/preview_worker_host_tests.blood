@@ -1,0 +1,132 @@
+/// The listening preview worker stays only while it answers. A program that listens stands in for the
+/// player. What it does with a request is in a file beside it, so one worker can be good and then bad.
+namespace pe
+
+priv const SECOND: u64 = 1_000_000_000u64
+
+/// Starts something of its own and notes both numbers. `answer` replies at once, `long` reports for
+/// 7 s before, `silent` never says a word, `stuck` reports the same for ever and `hangs up` does that.
+priv fn worker_with_moods(path: str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    stand_in_program(path, "#!/usr/bin/env python3", std.text.join([
+        "import json,os,socket,subprocess,sys,time",
+        "d=sys.argv[sys.argv.index('--preview-worker')+1]",
+        "own=subprocess.Popen(['/bin/sleep','600'])",
+        "open(__file__+'.pids','w').write('%d %d'%(os.getpid(),own.pid))",
+        "s=socket.create_server(('127.0.0.1',0)); s.settimeout(120)",
+        "open(os.path.join(d,'port.new'),'w').write(str(s.getsockname()[1])+'\\n')",
+        "os.rename(os.path.join(d,'port.new'),os.path.join(d,'port'))",
+        "kept=[]; n=0",
+        "while True:",
+        "    c,_=s.accept(); kept.append(c); f=c.makefile('rw')",
+        "    line=f.readline()",
+        "    if not line: continue",
+        "    if json.loads(line).get('close'): own.kill(); break",
+        "    n+=1; mood=open(__file__+'.mood').read()",
+        "    def say(o): f.write(json.dumps(o)+'\\n'); f.flush()",
+        "    begun=time.monotonic(); at=0",
+        "    while mood=='long' and time.monotonic()-begun<7:",
+        "        at+=1; say({'steps':at,'progress':{'phase':'cook'}}); time.sleep(0.1)",
+        "    while mood=='stuck': say({'steps':1,'progress':{'phase':'trace'}}); time.sleep(0.1)",
+        "    if mood=='silent': continue",
+        "    if mood!='hangs up': say({'ok':True,'had':n})",
+        "    f.close(); c.shutdown(socket.SHUT_RDWR); c.close()",
+    ], "\n"))
+}
+
+priv fn asked(root: str, mood: str, silence_s: u64, stall_s: u64) -> str
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let work = "${root}/work"
+    let _ = try std.sys.Fs.make_dir_all(work)
+    let _ = try std.sys.Fs.remove("${work}/preview_response.json")
+    let _ = try std.sys.Fs.write("${root}/player.mood", std.bytes.of_str(mood))
+    let _ = try std.sys.Fs.write("${work}/preview_request.json", std.bytes.of_str("{\"op\":\"diagnose\",\"session\":\"s1\"}"))
+    let cmd = std.sys.command("${root}/player")
+    for word in ["--preview-worker", work.clone(), "--headless"] { std.sys.arg(mut cmd, word.clone()) }
+    let patience = engine.PreviewWorkerPatience { silence_ns: silence_s * SECOND, stall_ns: stall_s * SECOND, ..engine.PreviewWorkerPatience.default() }
+    match try_warm_preview_worker_cmd(root, cmd, patience, "") {
+        .Ok(.Some(_)) => (std.sys.Fs.read_text("${work}/preview_response.json") catch { _ => "no answer" }).trim()
+        .Ok(.None) => "a cold one has to do it"
+        .Err(.NotStarted) => "not started"
+        .Err(.Ended { fault }) => "${fault.code}: ${fault.message}"
+    }
+}
+
+priv fn noted_pids(root: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("${root}/player.pids") catch { _ => "" } }
+
+priv fn runs(pid: str) -> bool needs { std.sys.Process } {
+    let number = std.num.parse_u64(pid) catch { _ => return false }
+    (try std.sys.Process.kill(number, 0i32)).is_ok()
+}
+
+/// Whether both processes in `noted` are gone. The system needs a moment to reap them.
+priv fn both_gone(noted: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let pids = noted.trim().split(" ")
+    if pids.len() != 2u64 { return false }
+    let until = std.perf.now_ns() + 30u64 * SECOND
+    while runs(pids[0u64]) || runs(pids[1u64]) {
+        if std.perf.now_ns() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    true
+}
+
+test "a warm preview worker is waited for while it reports, and stays" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live } {
+        let root = test_folder.fresh("warm-long")
+        worker_with_moods("${root}/player")
+        std.test.assert_eq("long", asked(root, "long", 5u64, 5u64), "{\"ok\": true, \"had\": 1}")
+        let noted = noted_pids(root)
+        std.test.assert_eq("the same one", asked(root, "answer", 60u64, 60u64), "{\"ok\": true, \"had\": 2}")
+        std.test.assert_eq("its number", noted_pids(root), noted)
+        // Another engine asks: this one is told to close, and the file has its number for the worst case
+        let .Some(worker) = pwh_read_worker(pwh_meta_path(root, "s1")) else { assert false; return }
+        assert noted.starts_with("${worker.pid} ") && pwh_still_runs(worker)
+        pwh_end_worker(pwh_meta_path(root, "s1"), worker)
+        assert both_gone(noted)
+        assert !pwh_still_runs(worker)
+    }
+}
+
+test "a warm preview worker that does not answer is ended with everything it started" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live } {
+        let root = test_folder.fresh("warm-silent")
+        worker_with_moods("${root}/player")
+        for (mood, silence, stall, starts) in [
+            ("silent", 2u64, 60u64, "preview_worker_timeout: Preview worker stopped responding"),
+            ("stuck", 60u64, 2u64, "preview_worker_stalled: Preview made no progress for 2 seconds (trace)."),
+            ("hangs up", 60u64, 60u64, "a cold one has to do it"),
+        ] {
+            // A new one, and one that has given an answer before
+            for used in [false, true] {
+                if used { assert asked(root, "answer", 60u64, 60u64).contains("\"had\": 1") }
+                let before = noted_pids(root)
+                let got = asked(root, mood, silence, stall)
+                if !got.starts_with(starts) { std.test.assert_eq("${mood} ${used}", got, starts) }
+                if used { assert both_gone(before) }
+                assert both_gone(noted_pids(root))
+                assert !(std.sys.Fs.exists(pwh_meta_path(root, "s1")) catch { _ => true })
+                let left = std.sys.Fs.list("${root}/.engine/preview-workers") catch { _ => Vec.new() }
+                std.test.assert_eq("folders left", left.len(), 0u64)
+            }
+        }
+    }
+}
+
+test "a process that is not the worker any more is left alone" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let sleeper = std.sys.command("/bin/sleep")
+        std.sys.arg(mut sleeper, "600")
+        let child = std.sys.spawn_io(sleeper, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+        }) catch { _ => { assert false; return } }
+        let pid = child.pid().to_u64()
+        let worker = PwhWorker { channel: "run-pe-pw-1-abc", dir: "", fingerprint: "", pid, group: pid }
+        pwh_end_worker("/tmp/pe-warm-other-${pid}.json", worker)
+        let lives = (try child.try_wait()) is .Ok(.None)
+        child.abort()
+        assert lives
+    }
+}

@@ -971,11 +971,70 @@ pub struct GpuDebrisGpuResources {
     pub indirect_reset_buf: pe_gpu_abi.Buffer
     pub bgl: pe_gpu_abi.BindGroupLayout
     pub bind_group: pe_gpu_abi.BindGroup
-    pub pipe_layout: pe_gpu_abi.PipelineLayout
-    pub shader: pe_gpu_abi.ShaderModule
     pub step_pipeline: pe_gpu_abi.ComputePipeline
     pub reset_pipeline: pe_gpu_abi.ComputePipeline
     pub storage_buffer_count: u32
+}
+
+/// What the pieces are moved with. The programs stay when the buffers of a field are made anew.
+@derive(Copy)
+pub struct Debris32kPrograms {
+    device_gen: u64
+    bgl: pe_gpu_abi.BindGroupLayout
+    layout: pe_gpu_abi.PipelineLayout
+    shader: pe_gpu_abi.ShaderModule
+    step_pipeline: pe_gpu_abi.ComputePipeline
+    reset_pipeline: pe_gpu_abi.ComputePipeline
+}
+
+fn Debris32kPrograms.new(mut d: pe_gpu_abi.GpuDevice) -> Debris32kPrograms fails { pe_gpu_abi.AbiError } {
+    let cs = pe_gpu_abi.STAGE_COMPUTE
+    let bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(2u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(5u32, cs, pe_gpu_abi.BIND_STORAGE),
+    ])?
+    let layout = d.create_pipeline_layout([bgl])?
+    let shader = d.create_shader_module("pe-destruction.debris_sim_32k", WGSL_DEBRIS_SIM_32K)?
+    let step_pipeline = d.create_compute_pipeline(layout.id, shader, "cs_step", false)?
+    let reset_pipeline = d.create_compute_pipeline(layout.id, shader, "cs_reset_indirect", false)?
+    Debris32kPrograms { device_gen: d.device_gen, bgl, layout, shader, step_pipeline, reset_pipeline }
+}
+
+priv fn Debris32kPrograms.fits(p: Debris32kPrograms, d: pe_gpu_abi.GpuDevice) -> bool {
+    p.device_gen == d.device_gen && d.leases.is_live(p.bgl.lease)
+        && d.leases.is_live(p.step_pipeline.lease) && d.leases.is_live(p.reset_pipeline.lease)
+}
+
+/// What the pieces are drawn with. It depends on the frame layout of the scene.
+@derive(Copy)
+pub struct Debris32kDrawProgram {
+    device_gen: u64
+    frame_id: u32
+    frame_lease: gpu.ResourceId
+    bgl: pe_gpu_abi.BindGroupLayout
+    layout: pe_gpu_abi.PipelineLayout
+    shader: pe_gpu_abi.ShaderModule
+    pipe: pe_gpu_abi.RenderPipeline
+}
+
+fn Debris32kDrawProgram.new(mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout) -> Debris32kDrawProgram fails { pe_gpu_abi.AbiError } {
+    let bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_READ_STORAGE),
+    ])?
+    let linked = pe_render.linked_text("${WGSL_SHAPES}\n${WGSL_DEBRIS_DRAW_32K}", pe_render.TextOptions { lighting: true }) catch {
+        _ => fail pe_gpu_abi.AbiError.InvalidLayout
+    }
+    let (pipe, layout, shader) = fragment_render_pipeline_with_handles(mut d, "pe-destruction.debrisDraw32k", frame, bgl, linked, false)?
+    Debris32kDrawProgram { device_gen: d.device_gen, frame_id: frame.id, frame_lease: frame.lease, bgl, layout, shader, pipe }
+}
+
+fn Debris32kDrawProgram.fits(p: Debris32kDrawProgram, d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout) -> bool {
+    p.device_gen == d.device_gen && p.frame_id == frame.id && p.frame_lease == frame.lease && d.leases.is_live(frame.lease)
+        && d.leases.is_live(p.bgl.lease) && d.leases.is_live(p.pipe.lease)
 }
 
 /// Complete 32,768-chunk colliding rigid debris field owning CPU mirror state,
@@ -992,6 +1051,7 @@ pub struct GpuDebrisField {
     pub instances: Vec<GpuDebrisInstance>
     pub indirect: GpuDebrisIndirectArgs
     pub gpu: Option<GpuDebrisGpuResources>
+    programs: Option<Debris32kPrograms> = .None
     pub steps_encoded: u64
 }
 
@@ -1206,24 +1266,20 @@ pub fn GpuDebrisField.workgroups(f: GpuDebrisField) -> u32 {
     (f.active_count + GPU_DEBRIS_WORKGROUP_SIZE - 1u32) / GPU_DEBRIS_WORKGROUP_SIZE
 }
 
-/// Allocates WebGPU buffers, bind group layout (1 uniform + 5 storage <= 8 limit),
-/// compute pipelines (`cs_step` + `cs_reset_indirect`), and uploads initial state.
+/// Makes the programs if they are not there. Whether they were missing.
+fn GpuDebrisField.make_programs(mut f: GpuDebrisField, mut d: pe_gpu_abi.GpuDevice) -> bool fails { pe_gpu_abi.AbiError } {
+    if f.programs is .Some(made) && made.fits(d) { return false }
+    f.programs = .Some(Debris32kPrograms.new(mut d)?)
+    true
+}
+
+/// Allocates WebGPU buffers and the bind group (1 uniform + 5 storage <= 8 limit), makes the compute
+/// programs (`cs_step` + `cs_reset_indirect`) if they are missing, and uploads the initial state.
 pub fn GpuDebrisField.init_gpu(
     mut f: GpuDebrisField, mut d: pe_gpu_abi.GpuDevice,
 ) fails { pe_gpu_abi.AbiError } {
-    let cs = pe_gpu_abi.STAGE_COMPUTE
-    let bgl = d.create_layout([
-        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM),
-        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_STORAGE),
-        pe_gpu_abi.Slot.buffer(2u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
-        pe_gpu_abi.Slot.buffer(3u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
-        pe_gpu_abi.Slot.buffer(4u32, cs, pe_gpu_abi.BIND_STORAGE),
-        pe_gpu_abi.Slot.buffer(5u32, cs, pe_gpu_abi.BIND_STORAGE),
-    ])?
-    let layout = d.create_pipeline_layout([bgl])?
-    let shader = d.create_shader_module("pe-destruction.debris_sim_32k", WGSL_DEBRIS_SIM_32K)?
-    let step_pipeline = d.create_compute_pipeline(layout.id, shader, "cs_step", false)?
-    let reset_pipeline = d.create_compute_pipeline(layout.id, shader, "cs_reset_indirect", false)?
+    let _ = f.make_programs(mut d)?
+    let .Some(Debris32kPrograms { bgl, step_pipeline, reset_pipeline, .. }) = f.programs else { return }
 
     let cap64 = f.capacity.to_u64()
     let uniform_buf = d.create_buffer("pe-destruction.debris32k.params", gpu.BufferDesc {
@@ -1271,7 +1327,7 @@ pub fn GpuDebrisField.init_gpu(
 
     f.gpu = .Some(GpuDebrisGpuResources {
         uniform_buf, chunks_buf, colliders_buf, heightfield_buf, instances_buf,
-        indirect_buf, indirect_reset_buf, bgl, bind_group, pipe_layout: layout, shader,
+        indirect_buf, indirect_reset_buf, bgl, bind_group,
         step_pipeline, reset_pipeline,
         storage_buffer_count: GPU_DEBRIS_STORAGE_BUFFERS,
     })
@@ -1515,8 +1571,6 @@ fn debris32k_light(surface: RigidDebrisMat, wi: vec3f, nl: f32) -> vec3f {
 
 pub struct GpuDebrisDrawResources {
     pub draw_pipe: pe_gpu_abi.RenderPipeline
-    pub draw_pipe_layout: pe_gpu_abi.PipelineLayout
-    pub draw_shader: pe_gpu_abi.ShaderModule
     pub draw_bgl: pe_gpu_abi.BindGroupLayout
     pub draw_bg: pe_gpu_abi.BindGroup
     pub cube_indices: pe_gpu_abi.Buffer
@@ -1545,6 +1599,7 @@ pub struct GpuDebrisSim32k {
     pub ingested_slice_seq: u32 = 0u32
     pub draws_encoded: u64 = 0u64
     pub draw_res: Option<GpuDebrisDrawResources> = .None
+    draw_program: Option<Debris32kDrawProgram> = .None
     seen_keys: Vec<u64> = []
     seen_cursor: u64 = 0u64
 }
@@ -1836,12 +1891,10 @@ priv fn gpu_debris_draw_live(
 
 priv fn create_debris_draw_32k(
     mut d: pe_gpu_abi.GpuDevice,
-    frame: pe_gpu_abi.BindGroupLayout,
+    program: Debris32kDrawProgram,
     instances_buf: pe_gpu_abi.Buffer,
 ) -> GpuDebrisDrawResources fails { pe_gpu_abi.AbiError } {
-    let draw_bgl = d.create_layout([
-        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_READ_STORAGE),
-    ])?
+    let draw_bgl = program.bgl
     let draw_bg = d.create_bind_group(draw_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         pe_gpu_abi.BindGroupEntry {
             binding: 0u32
@@ -1851,12 +1904,6 @@ priv fn create_debris_draw_32k(
             size: instances_buf.size.to_u32()
         },
     ])?
-    let linked = pe_render.linked_text("${WGSL_SHAPES}\n${WGSL_DEBRIS_DRAW_32K}", pe_render.TextOptions { lighting: true }) catch {
-        _ => fail pe_gpu_abi.AbiError.InvalidLayout
-    }
-    let (draw_pipe, draw_pipe_layout, draw_shader) = fragment_render_pipeline_with_handles(
-        mut d, "pe-destruction.debrisDraw32k", frame, draw_bgl, linked, false,
-    )?
     let cube_indices = d.create_buffer("pe-destruction.debris32k.indices", gpu.BufferDesc {
         size: 72u64
         usage: gpu.BufferUsage.from_bits(gpu.BUF_INDEX | gpu.BUF_COPY_DST)
@@ -1868,9 +1915,21 @@ priv fn create_debris_draw_32k(
     }
     d.queue_write_buffer(cube_indices, 0u32, idx_bytes.view_of())?
     GpuDebrisDrawResources {
-        draw_pipe, draw_pipe_layout, draw_shader, draw_bgl, draw_bg, cube_indices
-        frame_id: frame.id, frame_lease: frame.lease, device_gen: d.device_gen
+        draw_pipe: program.pipe, draw_bgl, draw_bg, cube_indices
+        frame_id: program.frame_id, frame_lease: program.frame_lease, device_gen: program.device_gen
     }
+}
+
+/// Makes the program that draws the pieces if there is none for this frame layout. Whether it was missing.
+priv fn GpuDebrisSim32k.make_draw_program(mut s: GpuDebrisSim32k, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout) -> bool fails { pe_gpu_abi.AbiError } {
+    if s.draw_program is .Some(made) && made.fits(d, frame) { return false }
+    s.draw_program = .Some(Debris32kDrawProgram.new(mut d, frame)?)
+    true
+}
+
+/// Has one more group of programs made that the first broken piece needs. Whether one was missing.
+fn GpuDebrisSim32k.prepare_next_program(mut s: GpuDebrisSim32k, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout) -> bool fails { pe_gpu_abi.AbiError } {
+    s.field.make_programs(mut d)? || s.make_draw_program(mut d, frame)?
 }
 
 /// Ensures GPU compute & optional instanced draw resources are allocated and uploads ONLY
@@ -1962,8 +2021,11 @@ pub fn GpuDebrisSim32k.sync_gpu(
             .None => false
         }
         if !draw_ok {
-            let dr = create_debris_draw_32k(mut d, fl, res.instances_buf)?
-            s.draw_res = .Some(move dr)
+            let _ = s.make_draw_program(mut d, fl)?
+            if s.draw_program is .Some(program) {
+                let dr = create_debris_draw_32k(mut d, program, res.instances_buf)?
+                s.draw_res = .Some(move dr)
+            }
         }
     }
 }
@@ -1971,27 +2033,25 @@ pub fn GpuDebrisSim32k.sync_gpu(
 /// Retires every GPU compute & instanced draw resource lease owned by `GpuDebrisSim32k` cleanly.
 pub fn GpuDebrisSim32k.retire_all(mut s: GpuDebrisSim32k, mut d: pe_gpu_abi.GpuDevice) {
     if std.mem.replace(mut s.draw_res, Option<GpuDebrisDrawResources>.None) is .Some(dr) {
-        let _ = d.retire_resource(dr.draw_pipe.lease)
-        let _ = d.retire_resource(dr.draw_pipe_layout.lease)
-        let _ = d.retire_resource(dr.draw_shader.lease)
-        let _ = d.retire_resource(dr.draw_bgl.lease)
-        let _ = d.retire_resource(dr.draw_bg.lease)
-        let _ = d.retire_resource(dr.cube_indices.lease)
+        for id in [dr.draw_bg.lease, dr.cube_indices.lease] { let _ = d.retire_resource(id) }
     }
     if std.mem.replace(mut s.field.gpu, Option<GpuDebrisGpuResources>.None) is .Some(res) {
-        let _ = d.retire_resource(res.uniform_buf.lease)
-        let _ = d.retire_resource(res.chunks_buf.lease)
-        let _ = d.retire_resource(res.colliders_buf.lease)
-        let _ = d.retire_resource(res.heightfield_buf.lease)
-        let _ = d.retire_resource(res.instances_buf.lease)
-        let _ = d.retire_resource(res.indirect_buf.lease)
-        let _ = d.retire_resource(res.indirect_reset_buf.lease)
-        let _ = d.retire_resource(res.bgl.lease)
-        let _ = d.retire_resource(res.bind_group.lease)
-        let _ = d.retire_resource(res.pipe_layout.lease)
-        let _ = d.retire_resource(res.shader.lease)
-        let _ = d.retire_resource(res.step_pipeline.lease)
-        let _ = d.retire_resource(res.reset_pipeline.lease)
+        for id in [res.uniform_buf.lease, res.chunks_buf.lease, res.colliders_buf.lease, res.heightfield_buf.lease,
+                   res.instances_buf.lease, res.indirect_buf.lease, res.indirect_reset_buf.lease, res.bind_group.lease] {
+            let _ = d.retire_resource(id)
+        }
+    }
+}
+
+/// Gives the programs back too. They outlive buffers that are made anew, so this is for the end.
+fn GpuDebrisSim32k.retire_programs(mut s: GpuDebrisSim32k, mut d: pe_gpu_abi.GpuDevice) {
+    if s.field.programs.take() is .Some(p) {
+        for id in [p.step_pipeline.lease, p.reset_pipeline.lease, p.layout.lease, p.shader.lease, p.bgl.lease] {
+            let _ = d.retire_resource(id)
+        }
+    }
+    if s.draw_program.take() is .Some(p) {
+        for id in [p.pipe.lease, p.layout.lease, p.shader.lease, p.bgl.lease] { let _ = d.retire_resource(id) }
     }
 }
 

@@ -109,6 +109,8 @@ All are optional fields of `game.budgets.rendering`:
 | `texturePoolMiB` | Limit of the texture pool |
 | `virtualCacheMiB` | The part of the texture pool that virtual tiles may take. A value above the tier's raises the texture pool by the difference, unless `texturePoolMiB` is set too |
 | `geometryPoolMiB` | Limit of the detailed geometry pool |
+| `sunShadow` | Side of the sun's shadow maps in texels, a power of two. Compact and Mobile keep their own |
+| `localShadowAtlas` | Longest side of the atlas for lamp shadows. Compact and Mobile keep their own |
 | `shadowPoolMiB` | Limit of the shadow pool. `sunShadow` and `localShadowAtlas` change the default with the size of the maps |
 | `gpuBudgetMiB` | A total for the whole renderer. The pools together stay within 70% of it, and automatic resolution counts them against it |
 

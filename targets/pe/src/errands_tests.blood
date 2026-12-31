@@ -37,7 +37,7 @@ test "every recipe gives the document that it always gave" {
 
 test "model.build runs a recipe and tells its mistakes with their lines" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
-        let root = "/tmp/pe-recipe-tests"
+        let root = test_folder.fresh("recipes")
         std.sys.Fs.make_dir_all("$root/recipes")?
         let head = "pub fn model() needs { Recipe } {\n"
         let told = |source: str| -> str { model_build(root, "{\"id\":\"crate\",\"dryRun\":true,\"source\":${std.json.encode(source)}}") }
@@ -91,11 +91,43 @@ test "all installed versions of the tool share one place for what belongs to the
         assert user_state_folder("target/state-test/none") == "C:\\Users\\somebody/.psychoengine/state"
         std.sys.Env.Test.set("LOCALAPPDATA", "D:/local")
         assert user_state_folder("target/state-test/none") == "D:/local/.psychoengine/state"
-        let installed = "target/state-test/versions/1.0.0"
+        let place = provide { std.sys.SystemEnv } { test_folder.fresh("versions-of-the-tool") }
+        let installed = "${place}/versions/1.0.0"
         assert (try std.sys.Fs.make_dir_all(installed)).is_ok()
         assert (try std.sys.Fs.write("${installed}/distribution.json", std.bytes.of_str("{}"))).is_ok()
-        assert user_state_folder(installed) == "target/state-test/state"
+        assert user_state_folder(installed) == "${place}/state"
         std.sys.Env.Test.set("ENGINE_STATE", "/elsewhere")
         assert user_state_folder(installed) == "/elsewhere"
+    }
+}
+
+test "W7-F1 regression: fluid.export honors replace=false atomically on differing files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = test_folder.fresh("w7f1-fluid-export")
+        std.sys.Fs.make_dir_all("${root}/dist") catch { _ => { assert false; return } }
+
+        let b_png = std.bytes.of_str("NEW_PNG_BYTES")
+        let b_json = std.bytes.of_str("{\"edge\":512}")
+        let d_png = pe_codec.digest(b_png.view_of())
+        let d_json = pe_codec.digest(b_json.view_of())
+        let kept = Vec.new<pe_plugin.KeptFile>()
+        kept.push(pe_plugin.KeptFile { format: "png", digest: d_png.clone(), bytes: b_png.clone() })
+        kept.push(pe_plugin.KeptFile { format: "json", digest: d_json.clone(), bytes: b_json.clone() })
+        let out_json = "{\"asset\":\"fire\",\"files\":[{\"path\":\"dist/fire.png\",\"digest\":\"${d_png}\"},{\"path\":\"dist/fire.json\",\"digest\":\"${d_json}\"}]}"
+
+        // Pre-existing differing second file must refuse the entire multi-file export when replace=false
+        std.sys.Fs.write("${root}/dist/fire.json", std.bytes.of_str("PREEXISTING_OTHER")) catch { _ => { assert false; return } }
+        let res_conflict = materialize_plugin_kept_files(root, "fluid.export", out_json, [], kept.view_of(), false)
+        assert res_conflict is .Err(engine.EngineFault { code: "export_exists", .. })
+        // First file must NOT have been partially written!
+        assert !(std.sys.Fs.exists("${root}/dist/fire.png") catch { _ => true })
+
+        // With replace=true, both files publish cleanly
+        let .Ok(w1) = materialize_plugin_kept_files(root, "fluid.export", out_json, [], kept.view_of(), true) else { assert false; return }
+        assert w1.len() == 2u64
+
+        // Re-exporting identical bytes with replace=false succeeds idempotently (0 rewrites)
+        let .Ok(w2) = materialize_plugin_kept_files(root, "fluid.export", out_json, [], kept.view_of(), false) else { assert false; return }
+        assert w2.is_empty()
     }
 }

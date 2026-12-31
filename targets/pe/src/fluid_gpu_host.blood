@@ -449,40 +449,6 @@ test "fluid worker progress accepts both native tool revisions and leaves driver
     assert drawing.contains("\"say\":\"drawing\"") && drawing.contains("\"of\":4")
 }
 
-test "W7-F1 regression: fluid authoring player discovery and cached_player_sha256" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
-        let base = "/tmp/pe-w7f1-fluid-host-${std.sys.Process.pid()}-${std.perf.now_ns()}"
-        let _ = try std.sys.Fs.remove_tree(base)
-        defer { let _ = try std.sys.Fs.remove_tree(base) }
-        let bin = engine.DesktopTarget.host().player_filename()
-        let auth_dir = "${base}/repo/target/native/authoring"
-        let ship_dir = "${base}/repo/target/native"
-        let proj = "${base}/proj"
-        for d in [auth_dir.clone(), ship_dir.clone(), proj.clone()] {
-            std.sys.Fs.make_dir_all(d) catch { _ => { assert false; return } }
-        }
-        let auth_bin = "${auth_dir}/${bin}"
-        let ship_bin = "${ship_dir}/${bin}"
-        std.sys.Fs.write(ship_bin, std.bytes.of_str("shipping-binary-v1")) catch { _ => { assert false; return } }
-        std.sys.Fs.write(auth_bin, std.bytes.of_str("authoring-binary-v1")) catch { _ => { assert false; return } }
-
-        // 1. Authoring player under repo_root is preferred over shipping binary
-        let found = discover_fluid_authoring_player("${base}/repo", proj)
-        if std.sys.Env.var("PSYCHOENGINE_PLAYER_BIN") is .None {
-            assert found == .Some(auth_bin.clone())
-        }
-
-        // 2. cached_player_sha256 caches digest and invalidates when file contents change
-        let .Ok(s1) = cached_player_sha256(proj, auth_bin) else { assert false; return }
-        let .Ok(s2) = cached_player_sha256(proj, auth_bin) else { assert false; return }
-        assert s1 == s2 && s1.len() == 64u64
-        assert fluid_host_exists("${proj}/.engine/fluid/.player-sha")
-        std.sys.Fs.write(auth_bin, std.bytes.of_str("authoring-binary-v2-longer")) catch { _ => { assert false; return } }
-        let .Ok(s3) = cached_player_sha256(proj, auth_bin) else { assert false; return }
-        assert s3 != s1 && s3.len() == 64u64
-    }
-}
-
 /// Consume worker outputs a moment at a time. This avoids copying hundreds
 /// of megabytes of Light and Glow planes through the JSON command protocol.
 priv fn host_trim_fluid_film(

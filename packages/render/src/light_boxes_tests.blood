@@ -1,0 +1,166 @@
+/// Boxes keep their places while they stand, and whoever follows them hears of all that changed.
+namespace pe_render
+
+/// The boxes that a list has, in the order of their places.
+fn standing_boxes(l: LightBoxes) -> Vec<art.BoxProxy> { [b for b in l.boxes if !b.is_none()] }
+
+/// The boxes of all actors, piece by piece, and their planes with the place of their box in that list. This is
+/// how a list would look that is made anew for every picture.
+fn ActorLight.in_order(l: ActorLight) -> (Vec<art.BoxProxy>, Vec<PlaneRow>) {
+    let boxes: Vec<art.BoxProxy> = []
+    let planes: Vec<PlaneRow> = []
+    for r in l.rows {
+        for at in r.run.at.to_u64()..(r.run.at + r.run.boxes).to_u64() {
+            let b = l.boxes.boxes[at]
+            if b.is_none() { continue }
+            let own = l.boxes.tight[at]
+            if own != 0u32 { planes.push(PlaneRow { index: boxes.len(), row: l.boxes.planes[(own - 1u32).to_u64()] }) }
+            boxes.push(b)
+        }
+    }
+    (boxes, planes)
+}
+
+/// Every piece has the boxes that it says, and one that waits for room asks for more than there is.
+fn ActorLight.check_room(l: ActorLight) needs { std.test.Asserts } {
+    let most = std.num.max(l.limit, l.compact_room)
+    for r in l.rows {
+        let stands = 0u32
+        for at in r.run.at.to_u64()..(r.run.at + r.run.boxes).to_u64() { if !l.boxes.boxes[at].is_none() { stands += 1u32 } }
+        assert stands == r.stands
+        if r.split { assert r.asks != NEVER_SPLIT; continue }
+        assert r.run.boxes <= 1u32
+        if r.asks != NEVER_SPLIT { assert r.waits && l.boxes.standing - r.stands.to_u64() + r.asks.to_u64() > most }
+    }
+}
+
+/// What a list was when it was last looked at.
+struct BoxWatch { boxes: Vec<art.BoxProxy>, planes: Vec<art.BoxProxy> }
+
+fn BoxWatch.new() -> BoxWatch { BoxWatch { boxes: [], planes: [] } }
+
+/// All that differs from the last time is among the news, each place once. No two boxes have the same planes.
+fn BoxWatch.look(mut w: BoxWatch, mut l: LightBoxes) needs { std.test.Asserts } {
+    let told = Vec.filled<bool>(l.boxes.len(), false)
+    for at in l.news {
+        assert !told[at.to_u64()]
+        told[at.to_u64()] = true
+    }
+    while w.boxes.len() < l.boxes.len() { w.boxes.push(art.BoxProxy.none()); w.planes.push(art.BoxProxy.none()) }
+    let taken = Vec.filled<bool>(l.planes.len(), false)
+    let standing = 0u64
+    for i in 0u64..l.boxes.len() {
+        let planes = art.BoxProxy.none()
+        if l.tight[i] != 0u32 {
+            let own = (l.tight[i] - 1u32).to_u64()
+            assert !taken[own] && !l.boxes[i].is_none()
+            taken[own] = true
+            planes = l.planes[own]
+        }
+        if !told[i] { assert art.same_row(w.boxes[i], l.boxes[i]) && art.same_row(w.planes[i], planes) }
+        w.boxes[i] = l.boxes[i]
+        w.planes[i] = planes
+        if !l.boxes[i].is_none() { standing += 1u64 }
+    }
+    assert standing == l.standing
+    l.heard()
+}
+
+priv fn numbered_box(tag: u32, x: f32) -> art.BoxProxy {
+    art.BoxProxy.bounds(pe_math.vec3(x, 0.0f32, 0.0f32), pe_math.vec3(x + 1.0f32, 1.0f32, 1.0f32), pe_math.Vec3.one(), tag, 0.0f32)
+}
+
+priv fn numbered_planes(tag: u32, half: f32) -> art.BoxProxy {
+    art.BoxProxy { min: [1.0f32, 0.0f32, 0.0f32, half], max: [0.0f32, 1.0f32, 0.0f32, 0.12f32], albedo: [0.0f32, 0.0f32, 1.0f32, tag.to_f32()] }
+}
+
+test "rooms for boxes suit those that ask for about as much" {
+    let last = 0u64
+    for boxes in 1u64..5000u64 {
+        let (kind, room) = run_kind(boxes)
+        assert room >= boxes && room * 4u64 <= boxes * 5u64 + 4u64
+        assert kind == last || kind == last + 1u64
+        assert run_kind(room) == (kind, room)
+        last = kind
+    }
+}
+
+test "what stands keeps its places while others come, change and go" {
+    let dice = pe_math.Dice.new(5u32)
+    let l = LightBoxes.new()
+    let watch = BoxWatch.new()
+    // Forty things of up to sixty boxes. Every third box has planes.
+    let sizes: Vec<u64> = [(dice.next_u32() % 60u32).to_u64() for _ in 0u64..40u64]
+    let runs = Vec.filled<BoxRun>(40u64, BoxRun {})
+    let shifts = Vec.filled<f32>(40u64, 0.0f32)
+    let most = 0u64
+    for turn in 0u32..400u32 {
+        let who = (dice.next_u32() % 40u32).to_u64()
+        let kept = runs.clone()
+        let resized = turn >= 40u32 && dice.next_u32() % 3u32 == 0u32
+        if turn < 40u32 { who = turn.to_u64() } else if resized { sizes[who] = (dice.next_u32() % 60u32).to_u64() } else { shifts[who] += 0.25f32 }
+        let boxes = [numbered_box(who.to_u32() * 100u32 + i.to_u32(), shifts[who]) for i in 0u64..sizes[who]]
+        let planes = [PlaneRow { index: i, row: numbered_planes(who.to_u32() * 100u32 + i.to_u32(), shifts[who]) } for i in 0u64..sizes[who] if i % 3u64 == 0u64]
+        runs[who] = l.renew(runs[who], boxes.len())
+        assert l.fill(runs[who], boxes.view_of(), planes.view_of()) == planes.len()
+        if !resized && turn >= 40u32 { assert l.news.len() == boxes.len() && runs[who] == kept[who] }
+        watch.look(mut l)
+        // Nobody else has been touched.
+        let all = 0u64
+        for k in 0u64..40u64 {
+            if k != who { assert runs[k] == kept[k] }
+            if turn < 40u32 && k > who { continue }
+            all += sizes[k]
+            for i in 0u64..sizes[k] {
+                let at = runs[k].at.to_u64() + i
+                let tag = k.to_u32() * 100u32 + i.to_u32()
+                assert art.same_row(l.boxes[at], numbered_box(tag, shifts[k])) && (l.tight[at] != 0u32) == (i % 3u64 == 0u64)
+                if l.tight[at] != 0u32 { assert art.same_row(l.planes[(l.tight[at] - 1u32).to_u64()], numbered_planes(tag, shifts[k])) }
+            }
+        }
+        assert l.standing == all
+        // What was given back is used again.
+        most = std.num.max(most, all)
+        assert l.boxes.len() <= 4u64 * most + 60u64
+    }
+    // The same boxes again are no news, and a plane alone is.
+    let boxes = [numbered_box(9000u32 + i.to_u32(), 0.0f32) for i in 0u64..4u64]
+    let run = l.take(4u64)
+    let _ = l.fill(run, boxes.view_of(), [PlaneRow { index: 2u64, row: numbered_planes(1u32, 0.5f32) }])
+    watch.look(mut l)
+    let _ = l.fill(run, boxes.view_of(), [PlaneRow { index: 2u64, row: numbered_planes(1u32, 0.5f32) }])
+    assert l.news.is_empty()
+    let _ = l.fill(run, boxes.view_of(), [PlaneRow { index: 2u64, row: numbered_planes(1u32, 0.25f32) }])
+    assert l.news == [run.at + 2u32]
+    watch.look(mut l)
+    let _ = l.fill(run, boxes.view_of(), [])
+    assert l.news == [run.at + 2u32]
+    watch.look(mut l)
+    // A list that begins again gives the places that a new one would.
+    l.restart()
+    assert l.standing == 0u64 && standing_boxes(l).is_empty()
+    assert l.take(3u64) == BoxRun { at: 0u32, boxes: 3u32 } && l.take(20u64) == BoxRun { at: 3u32, boxes: 20u32 }
+    watch.look(mut l)
+}
+
+test "models and other things of a picture keep apart" {
+    let l = LightBoxes.new()
+    let watch = BoxWatch.new()
+    let shape = LightShape { rest: BoxSpan { lo: pe_math.Vec3.splat(-1.0f32), hi: pe_math.Vec3.one() }, solids: [], paint: pe_math.Vec3.one() }
+    let at = |x: f32| -> Placed { Placed { mesh: 0u32, tag: 7u32, look: Look {}, place: pe_math.Mat4.from_translation(pe_math.vec3(x, 0.0f32, 0.0f32)) } }
+    for turn in 0u32..12u32 {
+        l.begin()
+        let count = [3u32, 5u32, 5u32, 1u32][(turn / 3u32).to_u64()]
+        for i in 0u32..count { l.put(at(i.to_f32() * 4.0f32 + (if i == 2u32 { turn.to_f32() * 0.1f32 } else { 0.0f32 })), shape, false) }
+        l.settle()
+        let others = [numbered_box(50u32 + i, 0.0f32) for i in 0u32..turn % 4u32]
+        l.put_others(others.view_of())
+        assert l.standing == (count + turn % 4u32).to_u64()
+        let counted = 0u32
+        for i in 0u64..l.boxes.len() { if l.is_other(i) { assert l.boxes[i].min[3] >= 50.0f32; counted += 1u32 } }
+        assert counted == turn % 4u32
+        // Only the one that moves is news.
+        if turn % 3u32 != 0u32 && count > 2u32 { for i in l.news { assert l.boxes[i.to_u64()].is_none() || l.is_other(i.to_u64()) || l.boxes[i.to_u64()].min[0] > 6.0f32 } }
+        watch.look(mut l)
+    }
+}

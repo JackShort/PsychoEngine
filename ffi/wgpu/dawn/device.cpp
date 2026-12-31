@@ -756,6 +756,7 @@ PE_WGPU_EXPORT void pe_wgpu_context_destroy(Q id) {
     if (c->configured && c->surface)
         c->surface.Unconfigure();
     c->lists.clear();
+    c->later.clear();
     c->clearTable();
     c->clearShaderCache();
     c->boundary = nullptr;
@@ -958,11 +959,20 @@ PE_WGPU_EXPORT void pe_wgpu_clear_resources(Q id) {
         std::lock_guard guard(c->lock);
         c->check(0, 30000);
         c->lists.clear();
+        c->later.clear();
         c->clearTable();
         c->nextFrame = 0;
         Lock g(c->signals->lock);
         c->signals->answers.clear();
     }
+}
+PE_WGPU_EXPORT Q pe_wgpu_work_done(U *stage) {
+    *stage = workStage.load(std::memory_order_relaxed);
+    return workDone.load(std::memory_order_relaxed);
+}
+PE_WGPU_EXPORT void pe_wgpu_work_note(U stage) {
+    workStage.store(stage, std::memory_order_relaxed);
+    advance();
 }
 PE_WGPU_EXPORT void pe_wgpu_broken_off_listen() {
     listening = true;

@@ -678,6 +678,17 @@ priv fn model_threshold(view: view ListView, bias: f32) -> f32 {
     compact_threshold(view.compact, bias)
 }
 
+/// Texels of a distant sun map that count as one pixel when a caster picks its detail. Levels are
+/// measured on a sharp screen, where a place may be off by one pixel. A lookup in these maps never
+/// shows so sharp an edge: its narrowest filter reaches 1.15 texels to both sides.
+const CASTER_TEXELS_PER_PIXEL: f32 = 2.0f32
+
+/// By how much the size of a caster in texels is divided before its detail is chosen. Never finer than
+/// the view's own bias.
+fn caster_threshold(compact: bool, bias: f32) -> f32 {
+    pe_math.f32_max(compact_threshold(compact, bias), CASTER_TEXELS_PER_PIXEL)
+}
+
 /// Keeps the full submission's matrices and casting state off the camera-only fast path (`8bf227edd`).
 priv fn CompactProp.submit(mut p: CompactProp, mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, model: DrawModel, now: view PartNow, hits: PieceHits, away: f32) {
     let b = p.bounds
@@ -1452,7 +1463,7 @@ fn ActorPart.moved_detail(part: ActorPart, f: ListFrame, model: DrawModel, p: vi
         if maps[k].caster_texels_per_m <= 0.0f32 { return p.high }
         texels = pe_math.f32_max(texels, maps[k].caster_texels_per_m)
     }
-    let across = p.diameter * texels / model_threshold(f.sight.views[0u64], f.model_bias)
+    let across = p.diameter * texels / caster_threshold(f.sight.views[0u64].compact, f.model_bias)
     across >= detail.threshold * (if part.high { 0.82f32 } else { 1.0f32 })
 }
 
@@ -2787,7 +2798,7 @@ priv fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, 
                 let cascade_item = item
                 let coarse = false
                 if can_reduce && map.caster_texels_per_m > 0.0f32 {
-                    let shadow_px = now.diameter * map.caster_texels_per_m / compact_threshold(now.compact, f.model_bias)
+                    let shadow_px = now.diameter * map.caster_texels_per_m / caster_threshold(now.compact, f.model_bias)
                     if sun_range(model, i, info.step, shadow_px, model.base, model.loaded, made.count) is .Some((r_start, r_count, reduced)) {
                         coarse = reduced
                         cascade_item.start = r_start

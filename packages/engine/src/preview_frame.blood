@@ -111,11 +111,9 @@ fn replay_frame_bundle(
         set_member(mut out, "digest", digest.to_owned())
     }
     let cap_id = svc.store.mint_token("cap")
-    let dir = match svc.folder {
-        .Some(folder) => "${folder.root}/.engine/previews"
-        .None => "/tmp/pe-preview-${std.sys.Process.pid()}-${cap_id}"
-    }
-    if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+    // Without a folder the pictures are read by their ids.
+    let previews_dir: Option<str> = match svc.folder { .Some(folder) => .Some("${folder.root}/.engine/previews"), .None => .None }
+    if previews_dir is .Some(dir) && (try std.sys.Fs.make_dir_all(dir)).is_err() {
         return .Err(EngineFault.new("io_error", "failed creating preview directory '${dir}'"))
     }
     let captures = empty_object()
@@ -130,7 +128,6 @@ fn replay_frame_bundle(
         let name = if i == 0u64 { "beauty" } else { names.keys_view()[i - 1u64].clone() }
         let key = if i == 0u64 { "presented" } else { names.get_cloned(name) ?? name.clone() }
         let image_id = if i == 0u64 { beauty.clone() } else { j_req_str(images, "context-${key}")? }
-        let path = frame_preview_path(svc, dir, image_id, cap_id)?
         let row = empty_object()
         set_member(mut captures, name, text_value(image_id))
         set_member(mut row, "preview", frame_file(svc, image_id, name, true)?)
@@ -139,8 +136,11 @@ fn replay_frame_bundle(
             set_member(mut buffers, name, text_value(buf))
             set_member(mut row, "buffers", frame_file(svc, buf, name, false)?)
         }
-        set_member(mut paths, name, text_value(path))
-        previews.push(text_value(path))
+        if previews_dir is .Some(dir) {
+            let path = frame_preview_path(svc, dir, image_id, cap_id)?
+            set_member(mut paths, name, text_value(path))
+            previews.push(text_value(path))
+        }
         set_member(mut files, name, move row)
     }
     let mask = empty_object()
@@ -153,7 +153,7 @@ fn replay_frame_bundle(
     let bundle = out.clone()
     set_member(mut bundle, "operation", text_value("render.capture.bundle"))
     set_member(mut bundle, "files", move files)
-    let (doc, path) = write_manifest_bundle_to_disk(mut svc, revision, std.json.encode<std.json.Value>(bundle), dir)?
+    let (doc, path) = keep_manifest(mut svc, revision, std.json.encode<std.json.Value>(bundle))?
     set_member(mut out, "id", text_value(cap_id))
     set_member(mut out, "ok", std.json.Value.Bool { value: true })
     set_member(mut out, "width", std.json.Value.from_u64(settings.width.to_u64()))

@@ -1,0 +1,57 @@
+/// A run as it was at one tick, for a thread that writes it down while the game goes on.
+///
+/// `Run.keep` costs little: the state and the plugins share with the run every row that it does not
+/// change afterwards, and the tape shares the finished parts of its text. All that takes long, which is
+/// to write the state as text and to calculate the digests, is left to the functions of `KeptRun`. They
+/// give to the byte what the run itself gave at that tick.
+namespace world
+
+pub struct KeptRun<P> {
+    pub state: SimState
+    plugins: P
+    /// What the rules say of their state, for the text of the state and for what a player sees
+    pub rules: str
+    visible: str
+    compiled: bool
+    /// The recording without its inputs and its digests
+    frame: SavedRecording
+    tape: KeptTape
+}
+
+/// The state as text, and the digest of it. Both come from one writing of the state.
+pub struct KeptState {
+    pub snapshot: str
+    pub digest: str
+}
+
+pub fn Run.keep<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> KeptRun<P> {
+    let state = r.state.clone()
+    // The times of the last tick belong to the run that goes on.
+    state.play.metrics = RuntimeMetrics.empty()
+    KeptRun {
+        state: move state
+        plugins: PluginSet.duplicate(r.plugins)
+        rules: r.module.snapshot_state_json()
+        visible: r.module.visible_state_json()
+        compiled: r.module.snapshot_is_compiled()
+        frame: r.recording_frame("", "")
+        tape: r.inputs.keep()
+    }
+}
+
+pub fn KeptRun.simulation<P>(k: KeptRun<P>) -> str { k.frame.simulation.clone() }
+
+pub fn KeptRun.state_text<P: PluginSet>(k: KeptRun<P>) -> KeptState {
+    let text = k.state.snapshot_json_buf(k.rules, PluginSet.states(k.plugins), k.compiled)
+    let digest = text.blake3_hex()
+    KeptState { snapshot: text.into_str(), digest: move digest }
+}
+
+/// The recording up to the tick of the copy, as `Run.recording_text` gives it. `digest` is the one of
+/// `state_text`.
+pub fn KeptRun.recording_text<P>(k: KeptRun<P>, digest: str) -> str {
+    let frame = k.frame.clone()
+    frame.digest = digest.clone()
+    frame.seen = k.state.seen(k.visible)
+    frame.kept_text(k.tape)
+}

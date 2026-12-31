@@ -1,0 +1,313 @@
+/// How the engine works with a program that draws for it, such as a player or a browser.
+///
+/// While such a worker works it writes a line once a second that says how far it has got:
+/// `{"steps":7,"progress":{"phase":"draw","completed":3,"total":16}}`. `steps` rises only when
+/// something was done. A worker that gets on may take as long as it needs, on a slow machine too. One
+/// that says nothing for a while, or says the same for a long while, is ended. [[WorkerWatch]] decides
+/// that for every worker, whether it is asked over a pipe, a socket or only once.
+///
+/// [[run_worker]] runs one for a single piece of work and leaves nothing of it behind, however it
+/// ends. The worker has a process group of its own, which is ended and reaped before the call returns.
+/// It also ends when the engine is gone: its input and output are pipes that only the engine holds, and
+/// a worker that finds them closed when it reports has nobody left to work for.
+namespace engine
+
+/// How long the engine waits for a worker.
+@derive(Copy)
+pub struct PreviewWorkerPatience {
+    /// From the start of a worker that stays until it is ready.
+    pub startup_ns: u64
+    /// Without a word from it.
+    pub silence_ns: u64
+    /// While it reports, but gets no further.
+    pub stall_ns: u64
+    pub max_line_bytes: u64
+}
+
+pub fn PreviewWorkerPatience.default() -> PreviewWorkerPatience {
+    PreviewWorkerPatience {
+        startup_ns: PREVIEW_STARTUP_TIMEOUT_NS
+        silence_ns: PREVIEW_PATIENCE_SILENCE_NS
+        stall_ns: PREVIEW_PATIENCE_STALL_NS
+        max_line_bytes: TRANSPORT_RESPONSE_LIMIT
+    }
+}
+
+/// For a worker that is started for one piece of work. It may be silent for longer than one that is
+/// ready, because its start counts too. It may report the same for longer, because it makes the whole
+/// scene ready, and that has a few large steps.
+pub fn PreviewWorkerPatience.once(silence_ns: u64 = PREVIEW_SUBPROCESS_TIMEOUT_NS) -> PreviewWorkerPatience {
+    PreviewWorkerPatience {
+        silence_ns
+        stall_ns: std.num.max(PREVIEW_ONCE_STALL_NS, silence_ns)
+        ..PreviewWorkerPatience.default()
+    }
+}
+
+priv const PREVIEW_ONCE_STALL_NS: u64 = 600_000_000_000u64
+
+/// Where a worker is, for a person to read: `draw, 3 of 16`.
+pub fn format_preview_progress(progress: std.json.Value) -> str {
+    let phase = match j_opt_str(progress, "phase") { .Some(p) => p, .None => "load" }
+    match (progress.get_view("completed"), progress.get_view("total")) {
+        (.Some(.Number { value: cv }), .Some(.Number { value: tv })) => "${phase}, ${cv.text} of ${tv.text}"
+        _ => phase
+    }
+}
+
+/// Longer lines are answers. This saves reading a large one twice.
+priv const HEARTBEAT_LIMIT: u64 = 4096u64
+
+/// What the engine knows of a worker from what it has said, and when that is reason to end it.
+pub struct WorkerWatch {
+    priv patience: PreviewWorkerPatience
+    priv rx: std.bytes.Bytes
+    /// How much of `rx` has no end of a line.
+    priv searched: u64
+    priv steps: u64
+    priv place: str
+    /// Every place it has reported, in order.
+    priv places: Vec<str>
+    priv heard_ns: u64
+    priv moved_ns: u64
+}
+
+/// `now` is `std.perf.now_ns()`, here and below.
+pub fn WorkerWatch.start(patience: PreviewWorkerPatience, now: u64) -> WorkerWatch {
+    WorkerWatch {
+        patience
+        rx: std.bytes.Bytes.with_capacity(4096u64)
+        searched: 0u64
+        steps: 0u64
+        place: "load"
+        places: Vec.new<str>()
+        heard_ns: now
+        moved_ns: now
+    }
+}
+
+/// The same worker gets another piece of work. What it wrote since the last one stays.
+pub fn WorkerWatch.begin(mut w: WorkerWatch, patience: PreviewWorkerPatience, now: u64) {
+    w.patience = patience
+    w.steps = 0u64
+    w.place = "load"
+    w.places = Vec.new<str>()
+    w.heard_ns = now
+    w.moved_ns = now
+}
+
+/// Takes what the worker wrote. A fault if one line of it is larger than an answer may be.
+pub fn WorkerWatch.hear(mut w: WorkerWatch, bytes: [u8], now: u64) -> Option<EngineFault> {
+    if w.rx.len() + bytes.len() > w.patience.max_line_bytes {
+        let mb = w.patience.max_line_bytes >> 20u64
+        return .Some(EngineFault.new(
+            "oversized_response",
+            "The preview's answer is larger than ${mb} MB. Ask for fewer frames, views or points at once.",
+        ))
+    }
+    w.rx.push_bytes(bytes)
+    w.heard_ns = now
+    .None
+}
+
+/// The next line that is not a report on the progress. The reports before it are noted.
+pub fn WorkerWatch.next_line(mut w: WorkerWatch, now: u64) -> Option<str> {
+    loop {
+        let .Some(line) = w.take_line() else { return .None }
+        if line.is_empty() || w.is_report(line, now) { continue }
+        return .Some(line)
+    }
+}
+
+priv fn WorkerWatch.take_line(mut w: WorkerWatch) -> Option<str> {
+    let end: Option<u64> = .None
+    let len = w.rx.len()
+    let bytes = w.rx.view_of()
+    for i in w.searched..len {
+        if bytes[i] == 10u8 { end = .Some(i); break }
+    }
+    let .Some(at) = end else {
+        w.searched = len
+        return .None
+    }
+    let line = std.text.from_utf8_lossy(bytes[0u64..at]).trim()
+    w.rx.consume(at + 1u64)
+    w.searched = 0u64
+    .Some(line)
+}
+
+priv fn WorkerWatch.is_report(mut w: WorkerWatch, line: str, now: u64) -> bool {
+    if line.len() > HEARTBEAT_LIMIT || !line.starts_with("{") || !line.contains("\"steps\"") { return false }
+    let .Ok(said) = parse_json_obj(line) else { return false }
+    let steps = match said.get_view("steps") {
+        .Some(.Number { value }) => std.num.parse_u64(value.text) catch { _ => w.steps }
+        _ => return false
+    }
+    if said.get_view("progress") is .Some(progress) {
+        w.place = format_preview_progress(progress)
+        w.places.push(w.place.clone())
+    }
+    if steps != w.steps {
+        w.steps = steps
+        w.moved_ns = now
+    }
+    true
+}
+
+/// What the worker wrote after its last whole line.
+pub fn WorkerWatch.rest(w: WorkerWatch) -> str { std.text.from_utf8_lossy(w.rx.view_of()) }
+
+/// The places it has reported since it began.
+pub fn WorkerWatch.reported(w: WorkerWatch) -> Vec<str> { w.places.clone() }
+
+/// Why the engine should wait no longer. `now` is the time before the last look at what the worker has
+/// written: on a busy machine more may have come since.
+pub fn WorkerWatch.overdue(w: WorkerWatch, now: u64) -> Option<EngineFault> {
+    if now > w.heard_ns && now - w.heard_ns >= w.patience.silence_ns {
+        return .Some(EngineFault.new("preview_worker_timeout", "Preview worker stopped responding (${w.place}). Retry the same request."))
+    }
+    if now > w.moved_ns && now - w.moved_ns >= w.patience.stall_ns {
+        let secs = w.patience.stall_ns / 1_000_000_000u64
+        return .Some(EngineFault.new(
+            "preview_worker_stalled",
+            "Preview made no progress for ${secs} seconds (${w.place}). Try fewer frames or a smaller resolution.",
+        ))
+    }
+    .None
+}
+
+/// The fault for a worker that ended, or closed its channel, before it answered.
+pub fn WorkerWatch.gone(w: WorkerWatch) -> EngineFault {
+    EngineFault.new("preview_worker_stopped", "${PREVIEW_GONE_PREFIX}${w.place}). Retry the same request.")
+}
+
+/// Why there is no answer from a worker that was to be run once.
+pub enum WorkerLost {
+    /// The program is missing or can't be started.
+    NotStarted
+    /// It was ended, for the reason in `fault`, which also quotes what it said last.
+    Ended { fault: EngineFault }
+}
+
+/// Runs the workers that are started for one piece of work. A host can hand the work to one that it
+/// keeps, so that the next picture comes sooner.
+pub service PreviewWorkers {
+    fn run(cmd: std.sys.Command, patience: PreviewWorkerPatience) -> Result<std.sys.Output, WorkerLost>
+}
+
+/// A new process for each piece of work.
+pub layer PreviewWorkers.Once: PreviewWorkers needs { std.sys.Env, std.sys.Process } {
+    fn run(cmd: std.sys.Command, patience: PreviewWorkerPatience) -> Result<std.sys.Output, WorkerLost> { run_worker(cmd, patience) }
+}
+
+/// Runs `cmd` until it ends or `patience` does. Nothing that it started is left afterwards.
+///
+/// The output has everything the worker wrote except its reports. It is given `input` and then the end
+/// of its input. Without `input` that end comes only when the engine is gone.
+pub fn run_worker(cmd: std.sys.Command, patience: PreviewWorkerPatience, input: str = "") -> Result<std.sys.Output, WorkerLost>
+needs { std.sys.Env, std.sys.Process } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { _ => return .Err(.NotStarted) }
+    let errors = std.bytes.Bytes.with_capacity(4096u64)
+    let ended = hear_worker_out(mut child, patience, input, mut errors)
+    // After a good end too: something that the worker started may still be running
+    child.abort()
+    let told = std.text.from_utf8_lossy(errors.view_of())
+    match move ended {
+        .Ok((status, stdout)) => .Ok(std.sys.Output { status, stdout, stderr: told })
+        .Err(fault) => {
+            let last = quote_worker(told, .None, worker_hidden())
+            .Err(.Ended { fault: EngineFault.new(fault.code, "${fault.message}${last}") })
+        }
+    }
+}
+
+/// How long one look at the pipes of a worker may take, and one while it has not read its input yet.
+priv const WORKER_LOOK_NS: u64 = 25_000_000u64
+priv const WORKER_FEED_NS: u64 = 1_000_000u64
+
+priv fn hear_worker_out(
+    mut child: std.sys.IoChild, patience: PreviewWorkerPatience, input: str, mut errors: std.bytes.Bytes,
+) -> Result<(std.sys.Exit, str), EngineFault> needs { std.sys.Process } {
+    let watch = WorkerWatch.start(patience, std.perf.now_ns())
+    let said = std.text.Builder.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let feed: [u8] = input
+    let fed = 0u64
+    let open = true
+    loop {
+        let now = std.perf.now_ns()
+        // First whether it has ended: then everything it wrote is in the pipes already. Something
+        // that it started may hold them open, so nobody waits for their end.
+        let ended = child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+        if fed < feed.len() {
+            fed = feed_worker(mut child, feed, fed)
+            if fed == feed.len() { child.close_stdin() }
+        }
+        read_worker_errors(mut child, mut errors, patience.max_line_bytes)
+        let wait = if ended is .Some(_) { 0u64 } else if fed < feed.len() { WORKER_FEED_NS } else { WORKER_LOOK_NS }
+        let empty = !open
+        if open {
+            chunk.clear()
+            match try child.read_stdout_within(mut chunk, wait) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        open = false
+                        empty = true
+                    } else if watch.hear(chunk.view_of(), std.perf.now_ns()) is .Some(fault) {
+                        return .Err(move fault)
+                    }
+                }
+                .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) | .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => { empty = true }
+                .Err(_) => {
+                    if ended is .None { return .Err(watch.gone()) }
+                    empty = true
+                }
+            }
+        } else if ended is .None {
+            let _ = try child.wait_within(wait)
+        }
+        while watch.next_line(std.perf.now_ns()) is .Some(line) {
+            said.push_str(line)
+            said.push_str("\n")
+        }
+        if ended is .Some(status) && empty {
+            read_worker_errors(mut child, mut errors, patience.max_line_bytes)
+            said.push_str(watch.rest())
+            return .Ok((status, said.finish()))
+        }
+        if watch.overdue(now) is .Some(fault) { return .Err(move fault) }
+    }
+}
+
+/// Writes as much of `feed` as the pipe takes, and returns how much of it is written. A worker that
+/// ends before it has read everything says why itself.
+priv fn feed_worker(mut child: std.sys.IoChild, feed: [u8], from: u64) -> u64 {
+    let at = from
+    while at < feed.len() {
+        match try child.write_some(feed[at..feed.len()]) {
+            .Ok(n) => at += n
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => return at
+            .Err(_) => return feed.len()
+        }
+    }
+    at
+}
+
+/// Keeps the end if the worker writes more than `most`.
+priv fn read_worker_errors(mut child: std.sys.IoChild, mut errors: std.bytes.Bytes, most: u64) {
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    for _ in 0u64..1024u64 {
+        chunk.clear()
+        let got = child.read_stderr_within(mut chunk, 0u64) catch { _ => 0u64 }
+        if got == 0u64 { return }
+        errors.push_bytes(chunk.view_of())
+        if errors.len() > most { errors.consume(errors.len() - most / 2u64) }
+    }
+}

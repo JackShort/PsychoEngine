@@ -28,9 +28,16 @@ fn oe_shadow_face(d:vec3f)->u32{
     if a.y>=a.z{return select(3u,2u,d.y>=0.);}
     return select(5u,4u,d.z>=0.);
 }
+// The rows of the boxes form trees that a ray walks without a stack. One that
+// misses a row goes on with the row in lo.w, and so does one that has met a leaf.
+// One that meets an inner row, whose hi.w is 0, goes on with the first row below
+// it. Boxes keep their rows while others come and go, so the way can lead back.
+// It never comes to a row twice, but a walk must not rely on that: one without an
+// end holds up the graphics card until the computer restarts.
+fn oe_node_after(node:OESceneNode)->u32{return u32(select(node.lo.w,node.reflectance.y,node.hi.w==0.));}
 // A leaf with hi.w >= 2 has an exact second test for its transformed
-// local box. Three unit plane normals and half widths fit in one spare
-// row after the traversal range. These rows have no children or material.
+// local box. Three unit plane normals and half widths fit in one row
+// that hi.w names. These rows have no children or material.
 struct OEInterval { near:f32, far:f32, normal:vec3f }
 fn oe_leaf_basis(row:OESceneNode)->mat3x3f{
     return mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
@@ -39,7 +46,7 @@ fn oe_leaf_extent(row:OESceneNode)->vec3f{
     return vec3f(row.lo.w,row.hi.w,row.reflectance.w);
 }
 fn oe_rigid_clip(node:OESceneNode,o:vec3f,d:vec3f)->OEInterval{
-    let row=oe_occluder(oe_occluder_count()+u32(node.hi.w)-2u);
+    let row=oe_occluder(u32(node.hi.w)-2u);
     let basis=oe_leaf_basis(row);
     let radius=oe_leaf_extent(row);
     let origin=(o-.5*(node.lo.xyz+node.hi.xyz))*basis;
@@ -58,7 +65,7 @@ fn oe_proxy_visibility(a:vec3f,delta:vec3f,inv:vec3f)->OEVisibility{
     var transmission=1.;
     var i=0u;
     let count=oe_occluder_count();
-    for(var step=0u;step<oe_visit_limit;step++){
+    for(var step=0u;step<min(count,oe_visit_limit);step++){
         if i>=count{break;}
         let node=oe_occluder(i);
         let x=(node.lo.xyz-a)*inv;
@@ -66,9 +73,9 @@ fn oe_proxy_visibility(a:vec3f,delta:vec3f,inv:vec3f)->OEVisibility{
         let l=min(x,y);let u=max(x,y);
         let entry=max(l.x,max(l.y,l.z));let exit=min(u.x,min(u.y,u.z));
         if (entry>.997)|(exit<max(.005,entry)){i=u32(node.lo.w);continue;}
-        i++;
+        i=oe_node_after(node);
         if node.hi.w>=2.{
-            let row=oe_occluder(count+u32(node.hi.w)-2u);
+            let row=oe_occluder(u32(node.hi.w)-2u);
             let basis=mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
             let ray=delta*basis;
             let inverse=1./select(vec3f(1e-12),ray,abs(ray)>vec3f(1e-12));

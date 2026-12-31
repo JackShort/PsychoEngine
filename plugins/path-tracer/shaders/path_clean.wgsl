@@ -119,6 +119,11 @@ const SVGF_FLAG_RESET:u32=1u;
 const SVGF_FLAG_FINAL:u32=2u;
 const SVGF_FLAG_REMODULATE:u32=4u;
 const SVGF_FLAG_FIREFLY_CLAMP:u32=8u;
+// The view stands still and the sums hold all its samples: there is no history,
+// and the samples themselves tell how far their mean may be off.
+const SVGF_FLAG_STILL:u32=16u;
+// In a still view, noise of this share of the light is plain to see.
+const SVGF_PLAIN_NOISE:f32=.2;
 
 @group(0) @binding(4) var<uniform> svgf:SvgfParams;
 // Packed temporal history buffer (3 * width * height vec4f):
@@ -361,6 +366,7 @@ fn pt_temporal_accumulate(
         let alb_l=max(pc_luma(alb),.02);
         let raw_l2=max(0.,svgf_finite1(pc_sums[i].w*inv_n));
         out_var=max(0.,raw_l2/(alb_l*alb_l)-curr_luma*curr_luma)/max(n_f-1.,1.);
+        if (svgf.size.w&SVGF_FLAG_STILL)!=0u{hist_len=4.;}
     }
 
     svgf_hist_out[i]=vec4f(svgf_finite3(out_irrad),max(0.,svgf_finite1(out_var)));
@@ -382,7 +388,9 @@ fn pt_filter_moments(@builtin(global_invocation_id) gid:vec3u){
     let h1=svgf_hist_in[pixels+i];
     let hist_len=h1.z;
     let center_id=bitcast<u32>(h1.w);
-    if hist_len>=4.||center_id==0u{
+    // Of a still view one sample alone tells nothing yet and goes the way of a new pixel.
+    let still=(svgf.size.w&SVGF_FLAG_STILL)!=0u&&hist_len>=4.;
+    if center_id==0u||(hist_len>=4.&&!still){
         let v=max(0.,svgf_finite1(h1.y-h1.x*h1.x));
         svgf_dst[i]=vec4f(max(vec3f(0.),svgf_finite3(h0.rgb)),v);
         return;
@@ -398,7 +406,8 @@ fn pt_filter_moments(@builtin(global_invocation_id) gid:vec3u){
     let dzx=select(center_z-zl,zr-center_z,abs(zr-center_z)<abs(center_z-zl));
     let dzy=select(center_z-zu,zd-center_z,abs(zd-center_z)<abs(center_z-zu));
 
-    let radius=select(1,2,hist_len<2.);
+    let radius=select(1,2,hist_len<2.||still);
+    var sum_v=max(0.,svgf_finite1(h0.w));
     var sum_irrad=max(vec3f(0.),svgf_finite3(h0.rgb));
     var sum_m1=max(0.,svgf_finite1(h1.x));
     var sum_m2=max(0.,svgf_finite1(h1.y));
@@ -425,6 +434,7 @@ fn pt_filter_moments(@builtin(global_invocation_id) gid:vec3u){
             sum_irrad+=wt*max(vec3f(0.),svgf_finite3(q0.rgb));
             sum_m1+=wt*max(0.,svgf_finite1(q1.x));
             sum_m2+=wt*max(0.,svgf_finite1(q1.y));
+            sum_v+=wt*max(0.,svgf_finite1(q0.w));
             sum_w+=wt;
         }
     }
@@ -432,6 +442,19 @@ fn pt_filter_moments(@builtin(global_invocation_id) gid:vec3u){
     let m1=sum_m1*inv_w;
     let m2=sum_m2*inv_w;
     let spatial_var=max(0.,m2-m1*m1);
+    if still{
+        // The mean of the neighbours counts for as much as noise explains how they
+        // differ, and only where noise shows. So real detail stays as it was traced,
+        // and with more samples the picture comes to the traced one. The error is
+        // taken over the neighbours too: few samples know their own badly.
+        let near_v=sum_v*inv_w;
+        let noise=near_v/max(m1*m1,1e-12);
+        let share=clamp(near_v/max(spatial_var,1e-12),0.,1.)*noise/(noise+SVGF_PLAIN_NOISE*SVGF_PLAIN_NOISE);
+        let own=max(vec3f(0.),svgf_finite3(h0.rgb));
+        let v=max(near_v,svgf_finite1(h0.w));
+        svgf_dst[i]=vec4f(mix(own,svgf_finite3(sum_irrad*inv_w),share),svgf_finite1(mix(v,max(v,4.*spatial_var),share)));
+        return;
+    }
     let boost=4./max(hist_len,1.);
     let var_out=max(max(0.,svgf_finite1(h0.w)),spatial_var*boost);
     svgf_dst[i]=vec4f(svgf_finite3(sum_irrad*inv_w),svgf_finite1(var_out));

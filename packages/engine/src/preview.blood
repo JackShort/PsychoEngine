@@ -16,7 +16,9 @@ pub const MAX_STILL_PIXELS: u64 = 16384u64 * 16384u64
 pub const PREVIEW_PATIENCE_SILENCE_NS: u64 = 60_000_000_000u64
 pub const PREVIEW_PATIENCE_STALL_NS: u64 = 240_000_000_000u64
 pub const PREVIEW_STARTUP_TIMEOUT_NS: u64 = 6_000_000_000u64
+/// The silence of a worker that is started for one picture, or for a clip or a traced one.
 pub const PREVIEW_SUBPROCESS_TIMEOUT_NS: u64 = 120_000_000_000u64
+pub const PREVIEW_LONG_SILENCE_NS: u64 = 300_000_000_000u64
 
 /// Canonical error prefixes matching `crates/engine/src/preview.rs`.
 pub const PREVIEW_FAILED_PREFIX: str = "Preview failed: "
@@ -947,32 +949,6 @@ pub fn explain_preview_error(err_msg: str, backend: PreviewBackend) -> str {
 // Warm Persistent Unix-Socket Preview Worker Pool (`preview.rs::send` & `follow` 1:1)
 // ---------------------------------------------------------------------------
 
-/// Timeout and line-size patience settings for warm preview workers (`preview.rs::Patience`).
-pub struct PreviewWorkerPatience {
-    pub startup_ns: u64
-    pub silence_ns: u64
-    pub stall_ns: u64
-    pub max_line_bytes: u64
-}
-
-pub fn PreviewWorkerPatience.default() -> PreviewWorkerPatience {
-    PreviewWorkerPatience {
-        startup_ns: PREVIEW_STARTUP_TIMEOUT_NS
-        silence_ns: PREVIEW_PATIENCE_SILENCE_NS
-        stall_ns: PREVIEW_PATIENCE_STALL_NS
-        max_line_bytes: TRANSPORT_RESPONSE_LIMIT
-    }
-}
-
-/// Formats a worker heartbeat `progress` JSON object (`preview.rs::place` 1:1).
-pub fn format_preview_progress(progress: std.json.Value) -> str {
-    let phase = match j_opt_str(progress, "phase") { .Some(p) => p, .None => "load" }
-    match (progress.get_view("completed"), progress.get_view("total")) {
-        (.Some(.Number { value: cv }), .Some(.Number { value: tv })) => "${phase}, ${cv.text} of ${tv.text}"
-        _ => phase
-    }
-}
-
 /// Linearly owned warm worker process entry (`player --preview-worker <channel_dir>`).
 priv struct PreviewWorkerSlot {
     session_id: str
@@ -1062,105 +1038,39 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
     }
 }
 
-/// Reads newline-delimited JSON progress heartbeats and the final reply line from a connected
-/// warm preview worker socket (`crates/engine/src/preview.rs::follow` 1:1).
-/// Returns `(reply_json, progress_labels, worker_lost)`.
+/// The answer in `line`. The flag says whether the worker can't be used any more.
+priv fn worker_answer(line: str, watch: WorkerWatch) -> (Result<(str, Vec<str>), EngineFault>, bool) {
+    let msg = parse_json_obj(line) catch {
+        _ => return (.Err(EngineFault.new("preview_worker_failed", "Preview host interrupted. Retry the same request.")), true)
+    }
+    if j_opt_str(msg, "error") is .Some(why) {
+        return (.Err(EngineFault.new("preview_failed", "${PREVIEW_FAILED_PREFIX}${why}")), false)
+    }
+    (.Ok((line.clone(), watch.reported())), false)
+}
+
+/// Waits for the answer of a warm worker on its socket. Returns the answer with the places that the
+/// worker has reported, and whether the worker is lost. One that is ended for its silence is.
 priv fn follow_worker_socket(
     fd: std.os.Fd,
     patience: PreviewWorkerPatience,
 ) -> (Result<(str, Vec<str>), EngineFault>, bool) needs { std.sys.Net, std.sys.Clock } {
     let _ = try std.sys.Net.set_nonblocking(fd, true)
-    let buf = std.bytes.Bytes.with_capacity(4096u64)
     let chunk = std.bytes.Bytes.with_capacity(65536u64)
-    let progress_labels = Vec.new<str>()
-    let last_place: str = "load"
-    let steps: u64 = 0u64
-    let last_rx_ns = std.perf.now_ns()
-    let last_moved_ns = last_rx_ns
-
+    let watch = WorkerWatch.start(patience, std.perf.now_ns())
     loop {
-        // Check if a complete '\n'-terminated line is already buffered
-        let nl_opt: Option<u64> = .None
-        let bv = buf.view_of()
-        for bi in 0u64..bv.len() {
-            if bv[bi] == 10u8 { nl_opt = .Some(bi); break }
-        }
-        if nl_opt is .Some(pos) {
-            let line = std.text.from_utf8_lossy(bv[0u64..pos]).trim()
-            let rem_start = pos + 1u64
-            let rem_len = bv.len() - rem_start
-            if rem_len == 0u64 {
-                buf.clear()
-            } else {
-                let tail = std.bytes.Bytes.with_capacity(rem_len)
-                tail.push_bytes(bv[rem_start..bv.len()])
-                buf = move tail
-            }
-            if line.len() == 0u64 { continue }
-            let msg = parse_json_obj(line) catch {
-                _ => return (.Err(EngineFault.new("preview_worker_failed", "Preview host interrupted. Retry the same request.")), true)
-            }
-            if msg.get_view("steps") is .Some(.Number { value: sv }) {
-                let count = std.num.parse_u64(sv.text) catch { _ => steps }
-                if msg.get_view("progress") is .Some(pv) {
-                    last_place = format_preview_progress(pv)
-                    progress_labels.push(last_place.clone())
-                }
-                let now = std.perf.now_ns()
-                if count != steps {
-                    steps = count
-                    last_moved_ns = now
-                }
-                if now - last_moved_ns >= patience.stall_ns {
-                    let secs = patience.stall_ns / 1_000_000_000u64
-                    return (.Err(EngineFault.new(
-                        "preview_worker_stalled",
-                        "Preview made no progress for ${secs} seconds (${last_place}). Try fewer frames or a smaller resolution.",
-                    )), false)
-                }
-                continue
-            }
-            if j_opt_str(msg, "error") is .Some(err_str) {
-                return (.Err(EngineFault.new("preview_failed", "${PREVIEW_FAILED_PREFIX}${err_str}")), false)
-            }
-            return (.Ok((line, move progress_labels)), false)
-        }
-
+        let now = std.perf.now_ns()
         chunk.clear()
-        let rres = try std.sys.Net.recv_upto(fd, mut chunk, 65536u64)
-        match rres {
+        match try std.sys.Net.recv_upto(fd, mut chunk, 65536u64) {
             .Ok(n) => {
-                if n == 0u64 {
-                    return (.Err(EngineFault.new("preview_worker_stopped", "${PREVIEW_GONE_PREFIX}${last_place}). Retry the same request.")), true)
-                }
-                if buf.len() + n > patience.max_line_bytes {
-                    let mb = patience.max_line_bytes >> 20u64
-                    return (.Err(EngineFault.new(
-                        "oversized_response",
-                        "The preview's answer is larger than ${mb} MB. Ask for fewer frames, views or points at once.",
-                    )), false)
-                }
-                buf.push_bytes(chunk.view_of())
-                last_rx_ns = std.perf.now_ns()
+                if n == 0u64 { return (.Err(watch.gone()), true) }
+                if watch.hear(chunk.view_of(), std.perf.now_ns()) is .Some(fault) { return (.Err(move fault), true) }
             }
-            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
-                let now = std.perf.now_ns()
-                if now - last_rx_ns >= patience.silence_ns {
-                    return (.Err(EngineFault.new("preview_worker_timeout", "Preview worker stopped responding (${last_place}). Retry the same request.")), true)
-                }
-                if now - last_moved_ns >= patience.stall_ns {
-                    let secs = patience.stall_ns / 1_000_000_000u64
-                    return (.Err(EngineFault.new(
-                        "preview_worker_stalled",
-                        "Preview made no progress for ${secs} seconds (${last_place}). Try fewer frames or a smaller resolution.",
-                    )), false)
-                }
-                std.sys.Clock.sleep(std.time.millis(5i64))
-            }
-            .Err(_) => {
-                return (.Err(EngineFault.new("preview_worker_stopped", "${PREVIEW_GONE_PREFIX}${last_place}). Retry the same request.")), true)
-            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => std.sys.Clock.sleep(std.time.millis(5i64))
+            .Err(_) => return (.Err(watch.gone()), true)
         }
+        if watch.next_line(std.perf.now_ns()) is .Some(line) { return worker_answer(line, watch) }
+        if watch.overdue(now) is .Some(fault) { return (.Err(move fault), true) }
     }
 }
 
@@ -1349,7 +1259,7 @@ priv struct WarmPipeSlot {
     channel_dir: str
     player_fingerprint: str
     child: std.sys.IoChild
-    rx: std.bytes.Bytes
+    watch: WorkerWatch
     stderr_tail: LogTail
 }
 
@@ -1401,7 +1311,7 @@ priv fn drain_pipe_stderr(mut slot: WarmPipeSlot, wait_ns: u64) {
 }
 
 priv fn dismiss_pipe_slot(move slot: WarmPipeSlot) needs { std.sys.Fs, std.sys.Process } {
-    let WarmPipeSlot { session_id: _, channel_id, channel_dir, player_fingerprint: _, child, rx: _, stderr_tail: _ } = move slot
+    let WarmPipeSlot { session_id: _, channel_id, channel_dir, player_fingerprint: _, child, watch: _, stderr_tail: _ } = move slot
     let close_msg = "{\"close\":true,\"detach\":true,\"channel\":\"${channel_id}\"}\n"
     let _ = try child.write_all(std.bytes.of_str(close_msg).view_of())
     child.close_stdin()
@@ -1426,103 +1336,31 @@ pub fn WarmPreviewPipePool.close_all(move pool: WarmPreviewPipePool) needs { std
     }
 }
 
+/// The same over the pipes of a worker.
 priv fn follow_pipe_slot(
     mut slot: WarmPipeSlot,
     patience: PreviewWorkerPatience,
 ) -> (Result<(str, Vec<str>), EngineFault>, bool) {
     let chunk = std.bytes.Bytes.with_capacity(65536u64)
-    let progress_labels = Vec.new<str>()
-    let last_place: str = "load"
-    let steps: u64 = 0u64
-    let last_rx_ns = std.perf.now_ns()
-    let last_moved_ns = last_rx_ns
-
+    slot.watch.begin(patience, std.perf.now_ns())
+    if slot.watch.next_line(std.perf.now_ns()) is .Some(line) { return worker_answer(line, slot.watch) }
     loop {
-        let nl_opt: Option<u64> = .None
-        let bv = slot.rx.view_of()
-        for bi in 0u64..bv.len() {
-            if bv[bi] == 10u8 { nl_opt = .Some(bi); break }
-        }
-        if nl_opt is .Some(pos) {
-            let line = std.text.from_utf8_lossy(bv[0u64..pos]).trim()
-            let rem_start = pos + 1u64
-            let rem_len = bv.len() - rem_start
-            if rem_len == 0u64 {
-                slot.rx.clear()
-            } else {
-                let tail = std.bytes.Bytes.with_capacity(rem_len)
-                tail.push_bytes(bv[rem_start..bv.len()])
-                slot.rx = move tail
-            }
-            if line.len() == 0u64 { continue }
-            let msg = parse_json_obj(line) catch {
-                _ => return (.Err(EngineFault.new("preview_worker_failed", "Preview host interrupted. Retry the same request.")), true)
-            }
-            if msg.get_view("steps") is .Some(.Number { value: sv }) {
-                let count = std.num.parse_u64(sv.text) catch { _ => steps }
-                if msg.get_view("progress") is .Some(pv) {
-                    last_place = format_preview_progress(pv)
-                    progress_labels.push(last_place.clone())
-                }
-                let now = std.perf.now_ns()
-                if count != steps {
-                    steps = count
-                    last_moved_ns = now
-                }
-                if now - last_moved_ns >= patience.stall_ns {
-                    let secs = patience.stall_ns / 1_000_000_000u64
-                    return (.Err(EngineFault.new(
-                        "preview_worker_stalled",
-                        "Preview made no progress for ${secs} seconds (${last_place}). Try fewer frames or a smaller resolution.",
-                    )), true)
-                }
-                continue
-            }
-            if j_opt_str(msg, "error") is .Some(err_str) {
-                return (.Err(EngineFault.new("preview_failed", "${PREVIEW_FAILED_PREFIX}${err_str}")), false)
-            }
-            return (.Ok((line, move progress_labels)), false)
-        }
-
+        let now = std.perf.now_ns()
         drain_pipe_stderr(mut slot, 0u64)
         chunk.clear()
-        let read_res = try slot.child.read_stdout_within(mut chunk, 25_000_000u64)
-        match read_res {
+        match try slot.child.read_stdout_within(mut chunk, 25_000_000u64) {
             .Ok(n) => {
-                if n == 0u64 {
-                    return (.Err(EngineFault.new("preview_worker_stopped", "${PREVIEW_GONE_PREFIX}${last_place}). Retry the same request.")), true)
-                }
-                if slot.rx.len() + n > patience.max_line_bytes {
-                    let mb = patience.max_line_bytes >> 20u64
-                    return (.Err(EngineFault.new(
-                        "oversized_response",
-                        "The preview's answer is larger than ${mb} MB. Ask for fewer frames, views or points at once.",
-                    )), true)
-                }
-                slot.rx.push_bytes(chunk.view_of())
-                last_rx_ns = std.perf.now_ns()
+                if n == 0u64 { return (.Err(slot.watch.gone()), true) }
+                if slot.watch.hear(chunk.view_of(), std.perf.now_ns()) is .Some(fault) { return (.Err(move fault), true) }
             }
             .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) | .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
                 let exited = slot.child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
-                if exited is .Some(_) {
-                    return (.Err(EngineFault.new("preview_worker_stopped", "${PREVIEW_GONE_PREFIX}${last_place}). Retry the same request.")), true)
-                }
-                let now = std.perf.now_ns()
-                if now - last_rx_ns >= patience.silence_ns {
-                    return (.Err(EngineFault.new("preview_worker_timeout", "Preview worker stopped responding (${last_place}). Retry the same request.")), true)
-                }
-                if now - last_moved_ns >= patience.stall_ns {
-                    let secs = patience.stall_ns / 1_000_000_000u64
-                    return (.Err(EngineFault.new(
-                        "preview_worker_stalled",
-                        "Preview made no progress for ${secs} seconds (${last_place}). Try fewer frames or a smaller resolution.",
-                    )), true)
-                }
+                if exited is .Some(_) { return (.Err(slot.watch.gone()), true) }
             }
-            .Err(_) => {
-                return (.Err(EngineFault.new("preview_worker_stopped", "${PREVIEW_GONE_PREFIX}${last_place}). Retry the same request.")), true)
-            }
+            .Err(_) => return (.Err(slot.watch.gone()), true)
         }
+        if slot.watch.next_line(std.perf.now_ns()) is .Some(line) { return worker_answer(line, slot.watch) }
+        if slot.watch.overdue(now) is .Some(fault) { return (.Err(move fault), true) }
     }
 }
 
@@ -1594,7 +1432,7 @@ pub fn WarmPreviewPipePool.send_request(
             channel_dir: cdir.clone()
             player_fingerprint: fp.clone()
             child: move child
-            rx: std.bytes.Bytes.with_capacity(4096u64)
+            watch: WorkerWatch.start(patience, std.perf.now_ns())
             stderr_tail: LogTail.new()
         }
         let start_pat = PreviewWorkerPatience {
@@ -1662,12 +1500,21 @@ pub fn WarmPreviewPipePool.send_request(
 // Direct Subprocess Preview Worker & `--project --screenshot` Execution
 // ---------------------------------------------------------------------------
 
-/// Spawns `player_bin --preview-worker <worker_dir> --headless --frames <N> ...` via `std.sys.Process`,
+/// The fault for a worker without an answer. `code` and `unborn` are for one that can't be started.
+priv fn lost_worker(lost: WorkerLost, backend: PreviewBackend, code: str, unborn: str) -> EngineFault {
+    match lost {
+        .NotStarted => EngineFault.new(code, unborn)
+        .Ended { fault } => EngineFault.new(fault.code, explain_preview_error(fault.message, backend))
+    }
+}
+
+/// Spawns `player_bin --preview-worker <worker_dir> --headless --frames <N> ...`,
 /// exchanges `<worker_dir>/preview_request.json` and `<worker_dir>/preview_report.json`, and returns
 /// the parsed `PreviewResponse` with live rendered readback & shapes BLAKE3 digests.
 pub fn invoke_preview_worker(
     player_bin: str,
     req: PreviewRequest,
+    patience: PreviewWorkerPatience,
 ) -> Result<PreviewResponse, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !is_regular_file(player_bin) {
         return .Err(EngineFault.new("missing_player", "native preview player binary not found at '${player_bin}'"))
@@ -1685,15 +1532,10 @@ pub fn invoke_preview_worker(
     for i in 0u64..argv.len() {
         std.sys.arg(mut cmd, argv[i])
     }
-    std.sys.timeout(mut cmd, PREVIEW_SUBPROCESS_TIMEOUT_NS)
 
-    let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => {
-            return .Err(EngineFault.new("preview_worker_timeout", "preview worker timed out running '${player_bin}'"))
-        }
-        std.sys.IoError { .. } => {
-            return .Err(EngineFault.new("preview_worker_spawn", "failed spawning '${player_bin}'"))
-        }
+    let out = match run_worker(cmd, patience) {
+        .Ok(out) => move out
+        .Err(lost) => return .Err(lost_worker(lost, .Native, "preview_worker_spawn", "failed spawning '${player_bin}'"))
     }
     match out.status {
         std.sys.Exit.Code { code } => {
@@ -1752,7 +1594,7 @@ pub fn execute_preview_capture_with_player(
     let resolved = resolve_preview_backend(backend_req, local_player_bin)?
     match resolved.backend {
         .Native => match resolved.player_bin {
-            .Some(bin) => invoke_preview_worker(bin, req)
+            .Some(bin) => invoke_preview_worker(bin, req, PreviewWorkerPatience.once())
             .None => .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
         }
         .Browser => {
@@ -1786,7 +1628,7 @@ pub fn capture_project_screenshot(
     height: u32,
     profile: str,
     graphics_memory_mib: Option<u32>,
-    timeout_ns: u64,
+    patience: PreviewWorkerPatience,
     own_sources: str = world.player_sources(),
 ) -> Result<(Vec<u8>, Vec<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !is_regular_file(player_bin) {
@@ -1814,16 +1656,10 @@ pub fn capture_project_screenshot(
         std.sys.arg(mut cmd, "--graphics-memory")
         std.sys.arg(mut cmd, "${mb}")
     }
-    let limit = if timeout_ns == 0u64 { PREVIEW_SUBPROCESS_TIMEOUT_NS } else { timeout_ns }
-    std.sys.timeout(mut cmd, limit)
 
-    let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => {
-            return .Err(EngineFault.new("preview_worker_timeout", "Preview worker timed out capturing '${project_dir}'"))
-        }
-        std.sys.IoError { .. } => {
-            return .Err(EngineFault.new("preview_worker_spawn", "Could not launch native preview worker. Check ${player_bin}"))
-        }
+    let out = match run_worker(cmd, patience) {
+        .Ok(out) => move out
+        .Err(lost) => return .Err(lost_worker(lost, .Native, "preview_worker_spawn", "Could not launch native preview worker. Check ${player_bin}"))
     }
 
     let diags = Vec.new<str>()
@@ -1931,86 +1767,6 @@ pub fn validate_export_leaf(path: str) -> Result<str, EngineFault> {
     .Ok(leaf)
 }
 
-/// Retains bytes in `svc.evidence` AND writes content-addressed blob to `.engine/evidence/<digest>`
-/// (matching `origin/main` `evidence.rs:15`) plus optional `.engine/previews/<ev_id>.<ext>`.
-priv fn retain_evidence_to_disk(
-    mut svc: EngineService,
-    revision: str,
-    kind: str,
-    data: [u8],
-    meta_json: str,
-    work_base: str,
-    preview_ext: Option<str>,
-) -> Result<(EvidenceDescriptor, str), EngineFault> needs { std.sys.Fs } {
-    let ev = svc.retain_evidence(revision, kind, data, meta_json)?
-    let copy_vec = Vec.with_capacity<u8>(data.len())
-    copy_vec.push_bytes(data)
-
-    let out_path = ""
-    if svc.folder is .Some(folder) {
-        let ev_dir = "${folder.root}/.engine/evidence"
-        if (try std.sys.Fs.make_dir_all(ev_dir)).is_ok() {
-            let dig_path = "${ev_dir}/${ev.digest}"
-            if !(std.sys.Fs.exists(dig_path) catch { _ => false }) {
-                let _ = try std.sys.Fs.write(dig_path, copy_vec)
-            }
-            out_path = dig_path
-        }
-        if preview_ext is .Some(ext) {
-            let prev_dir = "${folder.root}/.engine/previews"
-            if (try std.sys.Fs.make_dir_all(prev_dir)).is_ok() {
-                let dest = "${prev_dir}/${ev.id}.${ext}"
-                if (try std.sys.Fs.write(dest, copy_vec)).is_ok() {
-                    out_path = dest
-                }
-            }
-        }
-    } else {
-        let _ = try std.sys.Fs.make_dir_all(work_base)
-        let dig_path = "${work_base}/${ev.digest}"
-        let _ = try std.sys.Fs.write(dig_path, copy_vec)
-        out_path = dig_path
-        if preview_ext is .Some(ext) {
-            let dest = "${work_base}/${ev.id}.${ext}"
-            if (try std.sys.Fs.write(dest, copy_vec)).is_ok() {
-                out_path = dest
-            }
-        }
-    }
-    .Ok((move ev, out_path))
-}
-
-/// Writes a capture/sweep manifest JSON to `svc.evidence` AND `.engine/evidence/<ev.id>.json` + `<digest>`.
-fn write_manifest_bundle_to_disk(
-    mut svc: EngineService,
-    revision: str,
-    manifest_json: str,
-    work_base: str,
-) -> Result<(EvidenceDescriptor, str), EngineFault> needs { std.sys.Fs } {
-    let raw = std.bytes.of_str(manifest_json)
-    let ev = svc.retain_evidence(revision, "application/json", raw.view_of(), "{\"operation\":\"render.capture.bundle\"}")?
-    let file_path = ""
-    if svc.folder is .Some(folder) {
-        let ev_dir = "${folder.root}/.engine/evidence"
-        if (try std.sys.Fs.make_dir_all(ev_dir)).is_ok() {
-            let _ = try std.sys.Fs.write("${ev_dir}/${ev.digest}", raw)
-            let mpath = "${ev_dir}/${ev.id}.json"
-            if (try std.sys.Fs.write(mpath, raw)).is_ok() {
-                file_path = mpath
-            }
-        }
-    }
-    if file_path.is_empty() {
-        let _ = try std.sys.Fs.make_dir_all(work_base)
-        let mpath = "${work_base}/${ev.id}.json"
-        if (try std.sys.Fs.write(mpath, std.bytes.of_str(manifest_json))).is_err() {
-            return .Err(EngineFault.new("io_error", "failed writing capture manifest '${mpath}'"))
-        }
-        file_path = mpath
-    }
-    .Ok((move ev, file_path))
-}
-
 /// Runs `player_bin --preview-worker <work_base> --headless --width <W> --height <H>`, passing
 /// `<work_base>/preview_request.json` and reading `<work_base>/preview_response.json`.
 /// An unresolved shipping hint can use its sibling authoring build. A
@@ -2024,10 +1780,10 @@ fn run_authoring_preview_worker(
     height: u32,
     graphics_memory_mib: Option<u32>,
     req_json: str,
-    timeout_ns: u64,
+    patience: PreviewWorkerPatience,
     shipping_hint: bool = false,
     own_sources: str = world.player_sources(),
-) -> Result<(Option<std.json.Value>, Vec<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<(Option<std.json.Value>, Vec<str>), EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let eff_bin = if shipping_hint && path_looks_like_shipping_player(player_bin) {
         discover_authoring_player_bin(".", player_bin) ?? player_bin.clone()
     } else {
@@ -2046,7 +1802,6 @@ fn run_authoring_preview_worker(
         return .Err(EngineFault.new("io_error", "failed writing '${req_path}'"))
     }
 
-    let limit = if timeout_ns == 0u64 { PREVIEW_SUBPROCESS_TIMEOUT_NS } else { timeout_ns }
     let attempt_bin = eff_bin.clone()
     let retried_auth = false
     let diags = Vec.new<str>()
@@ -2064,15 +1819,10 @@ fn run_authoring_preview_worker(
             std.sys.arg(mut cmd, "--graphics-memory")
             std.sys.arg(mut cmd, "${mb}")
         }
-        std.sys.timeout(mut cmd, limit)
 
-        let out = std.sys.Process.run_status(cmd) catch {
-            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => {
-                return .Err(EngineFault.new("preview_worker_timeout", "Preview worker timed out running '${attempt_bin}'"))
-            }
-            std.sys.IoError { .. } => {
-                return .Err(EngineFault.new("preview_worker_spawn", "Could not launch native preview worker. Check ${attempt_bin}"))
-            }
+        let out = match PreviewWorkers.run(cmd, patience) {
+            .Ok(out) => move out
+            .Err(lost) => return .Err(lost_worker(lost, .Native, "preview_worker_spawn", "Could not launch native preview worker. Check ${attempt_bin}"))
         }
 
         said = said_player_sources(out.stdout)
@@ -2529,12 +2279,12 @@ priv fn preview_locate_sealed_build(
     .Ok((bid, bdir, seal))
 }
 
-priv fn run_browser_preview_worker(
+fn run_browser_preview_worker(
     rt: BrowserPreviewRuntime,
     work_base: str,
     cap_id: str,
     req_json: str,
-    timeout_ns: u64,
+    patience: PreviewWorkerPatience,
 ) -> Result<std.json.Value, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if (try std.sys.Fs.make_dir_all(work_base)).is_err() {
         return .Err(EngineFault.new("io_error", "failed creating browser preview work directory '${work_base}'"))
@@ -2547,7 +2297,10 @@ priv fn run_browser_preview_worker(
     }
     // Keep Unix socket path short (< 60 bytes) for macOS sun_path limit (104 bytes).
     let sock_dir = "/tmp/pe-br-${std.sys.Process.pid()}-${short_digest(pe_codec.digest_str(cap_id), 12u64)}"
-    let driver_js = "import net from 'node:net'; import fs from 'node:fs'; import path from 'node:path'; import {spawn} from 'node:child_process'; const [previewMjs, sockDir, reqPath, respPath] = process.argv.slice(1); fs.rmSync(sockDir, {recursive: true, force: true}); fs.mkdirSync(sockDir, {recursive: true, mode: 0o700}); const channel = path.basename(sockDir); const sockPath = path.join(sockDir, 'gpu'); const child = spawn(process.execPath, [previewMjs, sockDir], {stdio: ['ignore', 'ignore', 'pipe']}); let errBuf = ''; child.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-32768); }); let childExit = null; const ended = () => !childExit ? '' : childExit.sig ? ' (signal: '+childExit.sig+')' : ' (exit status: '+childExit.code+')'; child.on('exit', (code, sig) => { childExit = {code, sig}; }); const connect = () => new Promise((res, rej) => { const s = net.connect(sockPath); s.once('connect', () => res(s)); s.once('error', rej); }); const deadline = Date.now() + 12000; let sock = null; while (!sock) { if (childExit) { console.error('Preview worker failed to start'+ended()+'. ' + errBuf); process.exit(2); } if (Date.now() > deadline) { child.kill(); console.error('Preview worker startup timeout. ' + errBuf); process.exit(3); } try { sock = await connect(); } catch { await new Promise(r => setTimeout(r, 25)); } } const q = JSON.parse(fs.readFileSync(reqPath, 'utf8')); q.channel = channel; sock.write(JSON.stringify(q) + '\\n'); const reply = await new Promise((resolve, reject) => { let buf = ''; sock.setEncoding('utf8'); sock.on('data', chunk => { buf += chunk; let nl; while ((nl = buf.indexOf('\\n')) !== -1) { const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1); if (!line) continue; const msg = JSON.parse(line); if (msg && msg.progress && msg.steps !== undefined && msg.error === undefined && msg.ok === undefined && msg.frames === undefined && msg.tiles === undefined) continue; resolve(msg); sock.end(); return; } }); sock.on('end', () => setTimeout(() => reject(new Error('Preview worker closed connection before replying'+ended()+'. ' + errBuf)), 100)); sock.on('error', e => reject(new Error(String(e.message || e) + ' ' + errBuf))); }); fs.writeFileSync(respPath, JSON.stringify(reply)); try { const c = await connect(); c.end(JSON.stringify({close: true, channel}) + '\\n'); } catch {} await new Promise(r => setTimeout(r, 150)); try { if (!childExit) child.kill(); } catch {} try { fs.rmSync(sockDir, {recursive: true, force: true}); } catch {} process.exit(0);"
+    // The driver removes it too, unless it is stopped or fails.
+    defer { let _ = try std.sys.Fs.remove_tree(sock_dir) }
+    // It passes on the reports of the preview, and ends it when its input ends: then the engine is gone.
+    let driver_js = "import net from 'node:net'; import fs from 'node:fs'; import path from 'node:path'; import {spawn} from 'node:child_process'; const [previewMjs, sockDir, reqPath, respPath] = process.argv.slice(1); fs.rmSync(sockDir, {recursive: true, force: true}); fs.mkdirSync(sockDir, {recursive: true, mode: 0o700}); const channel = path.basename(sockDir); const sockPath = path.join(sockDir, 'gpu'); const child = spawn(process.execPath, [previewMjs, sockDir], {stdio: ['ignore', 'ignore', 'pipe']}); let errBuf = ''; child.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-32768); }); let childExit = null; const ended = () => !childExit ? '' : childExit.sig ? ' (signal: '+childExit.sig+')' : ' (exit status: '+childExit.code+')'; child.on('exit', (code, sig) => { childExit = {code, sig}; }); const quit = () => { child.kill(); process.exit(1); }; process.stdin.on('end', quit); process.stdin.resume(); process.stdout.on('error', quit); const connect = () => new Promise((res, rej) => { const s = net.connect(sockPath); s.once('connect', () => res(s)); s.once('error', rej); }); const deadline = Date.now() + 12000; let sock = null; while (!sock) { if (childExit) { console.error('Preview worker failed to start'+ended()+'. ' + errBuf); process.exit(2); } if (Date.now() > deadline) { child.kill(); console.error('Preview worker startup timeout. ' + errBuf); process.exit(3); } try { sock = await connect(); } catch { await new Promise(r => setTimeout(r, 25)); } } const q = JSON.parse(fs.readFileSync(reqPath, 'utf8')); q.channel = channel; sock.write(JSON.stringify(q) + '\\n'); const reply = await new Promise((resolve, reject) => { let buf = ''; sock.setEncoding('utf8'); sock.on('data', chunk => { buf += chunk; let nl; while ((nl = buf.indexOf('\\n')) !== -1) { const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1); if (!line) continue; const msg = JSON.parse(line); if (msg && msg.progress && msg.steps !== undefined && msg.error === undefined && msg.ok === undefined && msg.frames === undefined && msg.tiles === undefined) { process.stdout.write(line + '\\n'); continue; } resolve(msg); sock.end(); return; } }); sock.on('end', () => setTimeout(() => reject(new Error('Preview worker closed connection before replying'+ended()+'. ' + errBuf)), 100)); sock.on('error', e => reject(new Error(String(e.message || e) + ' ' + errBuf))); }); fs.writeFileSync(respPath, JSON.stringify(reply)); try { const c = await connect(); c.end(JSON.stringify({close: true, channel}) + '\\n'); } catch {} await new Promise(r => setTimeout(r, 150)); try { if (!childExit) child.kill(); } catch {} try { fs.rmSync(sockDir, {recursive: true, force: true}); } catch {} process.exit(0);"
 
     let cmd = std.sys.command(rt.node_bin)
     std.sys.arg(mut cmd, "--input-type=module")
@@ -2558,16 +2311,13 @@ priv fn run_browser_preview_worker(
     std.sys.arg(mut cmd, req_path)
     std.sys.arg(mut cmd, resp_path)
     cmd.env = .Some(rt.child_env.clone())
-    let limit = if timeout_ns == 0u64 { PREVIEW_SUBPROCESS_TIMEOUT_NS } else { timeout_ns }
-    std.sys.timeout(mut cmd, limit)
 
-    let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => {
-            return .Err(EngineFault.new("preview_worker_timeout", "Browser preview worker timed out"))
-        }
-        std.sys.IoError { .. } => {
-            return .Err(EngineFault.new("browser_preview_unavailable", BROWSER_PREVIEW_UNAVAILABLE_MSG))
-        }
+    let ran = run_worker(cmd, patience)
+    // The worker that was ended could not do this itself
+    let _ = try std.sys.Fs.remove_tree(sock_dir)
+    let out = match move ran {
+        .Ok(out) => move out
+        .Err(lost) => return .Err(lost_worker(lost, .Browser, "browser_preview_unavailable", BROWSER_PREVIEW_UNAVAILABLE_MSG))
     }
     match out.status {
         std.sys.Exit.Code { code } => {
@@ -2604,6 +2354,15 @@ pub fn execute_render_capture(
     repo_root: str,
     args_json: str,
 ) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    provide { PreviewWorkers.Once } { execute_render_capture_with_workers(mut svc, repo_root, args_json) }
+}
+
+/// The same for a host that has workers of its own.
+pub fn execute_render_capture_with_workers(
+    mut svc: EngineService,
+    repo_root: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
     execute_render_capture_impl(
         mut svc,
         discover_native_player_bin(repo_root),
@@ -2623,7 +2382,9 @@ pub fn execute_render_capture_with_player(
     env_backend: Option<str>,
     args_json: str,
 ) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    execute_render_capture_impl(mut svc, local_player_bin, .None, env_backend, .None, args_json, true, .None)
+    provide { PreviewWorkers.Once } {
+        execute_render_capture_impl(mut svc, local_player_bin, .None, env_backend, .None, args_json, true, .None)
+    }
 }
 
 priv fn execute_render_capture_impl(
@@ -2635,7 +2396,7 @@ priv fn execute_render_capture_impl(
     args_json: str,
     shipping_hint: bool = false,
     lazy_browser_repo_root: Option<str> = .None,
-) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = parse_json_obj(args_json)?
     let sid = j_req_str(args, "session")?
     let sess = svc.store.get_session(svc.actor, sid)?
@@ -2705,11 +2466,8 @@ priv fn execute_render_capture_impl(
         let (bid, bdir, seal) = preview_locate_sealed_build(svc, explicit_build)?
         let cap_id = svc.store.mint_token("cap")
         let stage_key = compute_preview_cook_key(proj, settings.width, settings.height)
-        let work_base = match svc.folder {
-            .Some(folder) => "${folder.root}/.engine/work/preview-${cap_id}"
-            .None => "/tmp/pe-preview-${std.sys.Process.pid()}-${cap_id}"
-        }
-        let _ = try std.sys.Fs.remove_tree(work_base)
+        let work_base = work_folder(folder_root(svc), "preview-${cap_id}")
+        defer { let _ = try std.sys.Fs.remove_tree(work_base) }
         if (try std.sys.Fs.make_dir_all(work_base)).is_err() {
             return .Err(EngineFault.new("io_error", "failed creating preview work directory '${work_base}'"))
         }
@@ -2768,7 +2526,7 @@ priv fn execute_render_capture_impl(
         }
         bjb.push_byte(125u8)
 
-        let br = run_browser_preview_worker(brt, work_base, cap_id, bjb.into_str(), PREVIEW_SUBPROCESS_TIMEOUT_NS)?
+        let br = run_browser_preview_worker(brt, work_base, cap_id, bjb.into_str(), PreviewWorkerPatience.once())?
         let out_png = "${work_base}/image.png"
         let png_bytes = std.sys.Fs.read(out_png) catch {
             _ => return .Err(EngineFault.new("preview_failed", "browser preview did not write '${out_png}'"))
@@ -2792,9 +2550,9 @@ priv fn execute_render_capture_impl(
         set_member(mut meta_val, "tick", std.json.Value.from_u64(settings.tick.to_u64()))
         set_member(mut meta_val, "digest", text_value(sim_digest))
         set_member(mut meta_val, "frameStamp", frame_stamp.clone())
-        let (ev_desc, beauty_path) = retain_evidence_to_disk(
+        let (ev_desc, beauty_path) = keep_evidence(
             mut svc, selected_rev, "image/png", png_bytes.view_of(),
-            std.json.encode<std.json.Value>(meta_val), work_base, .Some("png"),
+            std.json.encode<std.json.Value>(meta_val), .Some("png"),
         )?
 
         let iface_layers_json_opt: Option<str> = .None
@@ -2813,13 +2571,15 @@ priv fn execute_render_capture_impl(
                 }
                 let layer_png = browser_unpremultiply_rgba_to_png(raw_rgba.view_of(), settings.width, settings.height)?
                 let il_meta = "{\"operation\":\"render.capture\",\"backend\":\"browser\",\"interface\":\"layer\",\"tick\":${settings.tick},\"index\":${vi},\"over\":\"${ev_desc.id}\"}"
-                let (il_ev, il_prev) = retain_evidence_to_disk(
-                    mut svc, selected_rev, "image/png", layer_png.view_of(), il_meta, work_base, .Some("png"),
+                let (il_ev, il_prev) = keep_evidence(
+                    mut svc, selected_rev, "image/png", layer_png.view_of(), il_meta, .Some("png"),
                 )?
                 il_jb.push_raw("{\"image\":")
                 il_jb.push_str(il_ev.id)
-                il_jb.push_raw(",\"path\":")
-                il_jb.push_str(il_prev)
+                if il_prev is .Some(path) {
+                    il_jb.push_raw(",\"path\":")
+                    il_jb.push_str(path)
+                }
                 il_jb.push_byte(125u8)
             }
             il_jb.push_byte(93u8)
@@ -2844,11 +2604,11 @@ priv fn execute_render_capture_impl(
                 validate_wav_48k_stereo(wav_bytes.view_of(), audio_samples)?
                 let rep_raw = br_audio_report_opt ?? "null"
                 let audio_meta = "{\"operation\":\"render.capture\",\"build\":${json_str_literal(bid)},\"revision\":${json_str_literal(selected_rev)},\"tick\":${settings.tick},\"frames\":${settings.frames},\"fps\":${settings.fps},\"rate\":48000,\"channels\":2,\"samples\":${audio_samples},\"report\":${rep_raw}}"
-                let (aev, apath) = retain_evidence_to_disk(
-                    mut svc, selected_rev, "audio/wav", wav_bytes.view_of(), audio_meta, work_base, .Some("wav"),
+                let (aev, apath) = keep_evidence(
+                    mut svc, selected_rev, "audio/wav", wav_bytes.view_of(), audio_meta, .Some("wav"),
                 )?
                 br_audio_ev_opt = .Some(move aev)
-                br_audio_path_opt = .Some(apath)
+                br_audio_path_opt = apath
             }
             let clip_dest = "${work_base}/clip.${settings.clip_format}"
             let (_, _, _, dur_s) = preview_encode_clip_video(
@@ -2867,11 +2627,11 @@ priv fn execute_render_capture_impl(
             }
             let vid_mime = if settings.clip_format == "webm" { "video/webm" } else { "video/mp4" }
             let vid_meta = "{\"operation\":\"render.capture\",\"backend\":\"browser\",\"format\":\"${settings.clip_format}\",\"frames\":${settings.frames},\"fps\":${settings.fps},\"width\":${settings.width},\"height\":${settings.height},\"hasAudio\":${if settings.audio { "true" } else { "false" }}}"
-            let (vev, vpath) = retain_evidence_to_disk(
-                mut svc, selected_rev, vid_mime, vid_bytes.view_of(), vid_meta, work_base, .Some(settings.clip_format.clone()),
+            let (vev, vpath) = keep_evidence(
+                mut svc, selected_rev, vid_mime, vid_bytes.view_of(), vid_meta, .Some(settings.clip_format.clone()),
             )?
             br_video_ev_opt = .Some(move vev)
-            br_video_path_opt = .Some(vpath)
+            br_video_path_opt = vpath
             br_video_dur = dur_s
         }
 
@@ -2911,9 +2671,8 @@ priv fn execute_render_capture_impl(
         out_jb.push_raw(ev_desc.to_json())
         out_jb.push_raw(",\"thumbnails\":[")
         out_jb.push_str(ev_desc.id)
-        out_jb.push_raw("],\"previews\":[")
-        out_jb.push_str(beauty_path)
-        out_jb.push_raw("]")
+        out_jb.push_raw("],\"previews\":")
+        out_jb.push_str_list(as_list(beauty_path).view_of())
         if br_lenses_opt is .Some(l_raw) {
             out_jb.push_raw(",\"lenses\":")
             out_jb.push_raw(l_raw)
@@ -2932,17 +2691,9 @@ priv fn execute_render_capture_impl(
             out_jb.push_raw(",\"audioReport\":")
             out_jb.push_raw(ar_raw)
         }
-        if br_audio_ev_opt is .Some(aev) && br_audio_path_opt is .Some(apath) {
-            out_jb.push_raw(",\"audio\":")
-            out_jb.push_raw(aev.to_json())
-            out_jb.push_raw(",\"audioPath\":")
-            out_jb.push_str(apath)
-        }
-        if br_video_ev_opt is .Some(vev) && br_video_path_opt is .Some(vpath) {
-            out_jb.push_raw(",\"video\":")
-            out_jb.push_raw(vev.to_json())
-            out_jb.push_raw(",\"videoPath\":")
-            out_jb.push_str(vpath)
+        push_kept_file(mut out_jb, "audio", br_audio_ev_opt, br_audio_path_opt)
+        if br_video_ev_opt is .Some(_) {
+            push_kept_file(mut out_jb, "video", br_video_ev_opt, br_video_path_opt)
             out_jb.push_raw(",\"format\":")
             out_jb.push_str(settings.clip_format)
             out_jb.push_raw(",\"duration\":")
@@ -2970,10 +2721,8 @@ priv fn execute_render_capture_impl(
     let cap_id = svc.store.mint_token("cap")
     let (stage_key, proj_fp) = compute_preview_cook_key_with_fp(proj, settings.width, settings.height)
     let build_id = j_opt_str(args, "build") ?? stage_key.clone()
-    let work_base = match svc.folder {
-        .Some(folder) => "${folder.root}/.engine/work/preview-${cap_id}"
-        .None => "/tmp/pe-preview-${std.sys.Process.pid()}-${cap_id}"
-    }
+    let work_base = work_folder(folder_root(svc), "preview-${cap_id}")
+    defer { let _ = try std.sys.Fs.remove_tree(work_base) }
     let cacheable_stage = (svc.folder is .Some(_)) && proj.assets.is_empty() && (settings.interface_mode is .None)
     let stage_dir = match svc.folder {
         .Some(folder) if cacheable_stage => "${folder.root}/.engine/work/stage-${stage_key}"
@@ -2995,9 +2744,10 @@ priv fn execute_render_capture_impl(
             stage_project_blobs_if_present(folder.root, stage_dir)
             stage_exchange_models(folder.root, stage_dir, proj, svc.plugins.model_reader)?
         }
-        if cacheable_stage {
-            let _ = try std.sys.Fs.write(stage_ready_path, std.bytes.of_str("1\n"))
-        }
+    }
+    // Written again at each use: `sweep_forgotten_work_dirs` removes a stage that nobody has used for a day.
+    if cacheable_stage {
+        let _ = try std.sys.Fs.write(stage_ready_path, std.bytes.of_str("1\n"))
     }
 
     // Build complete authoring `--preview-worker` request JSON
@@ -3096,11 +2846,7 @@ priv fn execute_render_capture_impl(
 
     // Execute authoring `--preview-worker` first; fall back to `--project --screenshot` ONLY for
     // plain single-frame beauty captures on a shipping player binary.
-    let worker_timeout = if settings.has_path_trace || settings.frames > 1u32 {
-        300_000_000_000u64
-    } else {
-        PREVIEW_SUBPROCESS_TIMEOUT_NS
-    }
+    let patience = PreviewWorkerPatience.once(if settings.has_path_trace || settings.frames > 1u32 { PREVIEW_LONG_SILENCE_NS } else { PREVIEW_SUBPROCESS_TIMEOUT_NS })
     let (worker_resp_opt, diags) = run_authoring_preview_worker(
         player_bin,
         work_base,
@@ -3108,7 +2854,7 @@ priv fn execute_render_capture_impl(
         settings.height,
         settings.graphics_memory_mib,
         req_json,
-        worker_timeout,
+        patience,
         shipping_hint,
     )?
 
@@ -3199,7 +2945,7 @@ priv fn execute_render_capture_impl(
                 settings.height,
                 settings.profile,
                 settings.graphics_memory_mib,
-                PREVIEW_SUBPROCESS_TIMEOUT_NS,
+                patience,
             )?
             png_bytes = move fb_png
             for i in 0u64..fb_diags.len() { diags.push(fb_diags[i].clone()) }
@@ -3227,13 +2973,12 @@ priv fn execute_render_capture_impl(
     if settings.debug_draw {
         set_member(mut meta_val, "debugDraw", std.json.Value.Bool { value: true })
     }
-    let (ev_desc, beauty_preview_path) = retain_evidence_to_disk(
+    let (ev_desc, beauty_preview_path) = keep_evidence(
         mut svc,
         selected_rev,
         "image/png",
         png_bytes.view_of(),
         std.json.encode<std.json.Value>(meta_val),
-        work_base,
         .Some("png"),
     )?
     let png_blake3 = ev_desc.digest.clone()
@@ -3245,8 +2990,10 @@ priv fn execute_render_capture_impl(
     let files_obj = empty_object()
     let previews_list = Vec.new<str>()
     set_member(mut captures_obj, "beauty", text_value(ev_desc.id))
-    set_member(mut paths_obj, "beauty", text_value(beauty_preview_path))
-    previews_list.push(beauty_preview_path.clone())
+    if beauty_preview_path is .Some(path) {
+        set_member(mut paths_obj, "beauty", text_value(path))
+        previews_list.push(path)
+    }
 
     let has_exported_passes = false
     if frame_json_path_opt is .Some(fj_path) {
@@ -3285,20 +3032,21 @@ priv fn execute_render_capture_impl(
                                     set_member(mut pmeta, "width", std.json.Value.from_u64(settings.width.to_u64()))
                                     set_member(mut pmeta, "height", std.json.Value.from_u64(settings.height.to_u64()))
                                     set_member(mut pmeta, "frameStamp", frame_stamp.clone())
-                                    let (pev, ppath) = retain_evidence_to_disk(
+                                    let (pev, ppath) = keep_evidence(
                                         mut svc,
                                         selected_rev,
                                         "image/png",
                                         pb.view_of(),
                                         std.json.encode<std.json.Value>(pmeta),
-                                        work_base,
                                         .Some("png"),
                                     )?
                                     p_ev_id = pev.id
                                     p_ev_dig = pev.digest
                                     set_member(mut captures_obj, view, text_value(p_ev_id))
-                                    set_member(mut paths_obj, view, text_value(ppath))
-                                    previews_list.push(ppath)
+                                    if ppath is .Some(path) {
+                                        set_member(mut paths_obj, view, text_value(path))
+                                        previews_list.push(path)
+                                    }
                                 }
                             }
                             let pm = empty_object()
@@ -3350,13 +3098,12 @@ priv fn execute_render_capture_impl(
                                 set_member(mut bmeta, "pixelFormat", text_value(pfmt))
                                 set_member(mut bmeta, "stride", std.json.Value.from_u64(stride))
                                 set_member(mut bmeta, "frameStamp", frame_stamp.clone())
-                                let (bev, _) = retain_evidence_to_disk(
+                                let (bev, _) = keep_evidence(
                                     mut svc,
                                     selected_rev,
                                     DIAG_BUFFER_MIME,
                                     bb.view_of(),
                                     std.json.encode<std.json.Value>(bmeta),
-                                    work_base,
                                     .None,
                                 )?
                                 b_ev_id = bev.id
@@ -3417,20 +3164,21 @@ priv fn execute_render_capture_impl(
         if iface_layer_path_opt is .Some(il_path) {
             if (try std.sys.Fs.read(il_path)) is .Ok(il_bytes) {
                 let il_meta = "{\"operation\":\"render.capture\",\"interface\":\"layer\",\"tick\":${settings.tick},\"over\":\"${ev_desc.id}\"}"
-                let (il_ev, il_preview) = retain_evidence_to_disk(
+                let (il_ev, il_preview) = keep_evidence(
                     mut svc,
                     selected_rev,
                     "image/png",
                     il_bytes.view_of(),
                     il_meta,
-                    work_base,
                     .Some("png"),
                 )?
                 let il_jb = JsonOut.with_capacity(256u64)
                 il_jb.push_raw("[{\"image\":")
                 il_jb.push_str(il_ev.id)
-                il_jb.push_raw(",\"path\":")
-                il_jb.push_str(il_preview)
+                if il_preview is .Some(path) {
+                    il_jb.push_raw(",\"path\":")
+                    il_jb.push_str(path)
+                }
                 il_jb.push_raw("}]")
                 iface_layers_json_opt = .Some(il_jb.into_str())
             }
@@ -3451,17 +3199,16 @@ priv fn execute_render_capture_impl(
             validate_wav_48k_stereo(wav_bytes.view_of(), audio_samples)?
             let rep_raw = audio_report_raw_opt ?? "null"
             let audio_meta = "{\"operation\":\"render.capture\",\"build\":${json_str_literal(build_id)},\"revision\":${json_str_literal(selected_rev)},\"tick\":${settings.tick},\"frames\":${settings.frames},\"fps\":${settings.fps},\"rate\":48000,\"channels\":2,\"samples\":${audio_samples},\"report\":${rep_raw}}"
-            let (aev, apath) = retain_evidence_to_disk(
+            let (aev, apath) = keep_evidence(
                 mut svc,
                 selected_rev,
                 "audio/wav",
                 wav_bytes.view_of(),
                 audio_meta,
-                work_base,
                 .Some("wav"),
             )?
             audio_ev_opt = .Some(move aev)
-            audio_path_opt = .Some(apath)
+            audio_path_opt = apath
         }
         let clip_dest = "${work_base}/clip.${settings.clip_format}"
         let (_, _, _, dur_s) = preview_encode_clip_video(
@@ -3480,17 +3227,16 @@ priv fn execute_render_capture_impl(
         }
         let vid_mime = if settings.clip_format == "webm" { "video/webm" } else { "video/mp4" }
         let vid_meta = "{\"operation\":\"render.capture\",\"format\":\"${settings.clip_format}\",\"frames\":${settings.frames},\"fps\":${settings.fps},\"width\":${settings.width},\"height\":${settings.height},\"hasAudio\":${if settings.audio { "true" } else { "false" }}}"
-        let (vev, vpath) = retain_evidence_to_disk(
+        let (vev, vpath) = keep_evidence(
             mut svc,
             selected_rev,
             vid_mime,
             vid_bytes.view_of(),
             vid_meta,
-            work_base,
             .Some(settings.clip_format.clone()),
         )?
         video_ev_opt = .Some(move vev)
-        video_path_opt = .Some(vpath)
+        video_path_opt = vpath
         video_dur = dur_s
     }
 
@@ -3507,15 +3253,13 @@ priv fn execute_render_capture_impl(
     set_member(mut manifest_doc, "tick", std.json.Value.from_u64(settings.tick.to_u64()))
     set_member(mut manifest_doc, "digest", text_value(sim_digest))
     set_member(mut manifest_doc, "frameStamp", frame_stamp.clone())
-    set_member(mut manifest_doc, "sourceDir", text_value(if has_exported_passes { passes_dir.clone() } else { work_base.clone() }))
     set_member(mut manifest_doc, "captures", captures_obj.clone())
     set_member(mut manifest_doc, "buffers", buffers_obj.clone())
     set_member(mut manifest_doc, "files", move files_obj)
-    let (manifest_ev, manifest_path) = write_manifest_bundle_to_disk(
+    let (manifest_ev, manifest_path) = keep_manifest(
         mut svc,
         selected_rev,
         std.json.encode<std.json.Value>(manifest_doc),
-        work_base,
     )?
 
     let out_jb = JsonOut.with_capacity(1536u64)
@@ -3607,17 +3351,9 @@ priv fn execute_render_capture_impl(
         out_jb.push_raw(",\"audioReport\":")
         out_jb.push_raw(ar_raw)
     }
-    if audio_ev_opt is .Some(aev) && audio_path_opt is .Some(apath) {
-        out_jb.push_raw(",\"audio\":")
-        out_jb.push_raw(aev.to_json())
-        out_jb.push_raw(",\"audioPath\":")
-        out_jb.push_str(apath)
-    }
-    if video_ev_opt is .Some(vev) && video_path_opt is .Some(vpath) {
-        out_jb.push_raw(",\"video\":")
-        out_jb.push_raw(vev.to_json())
-        out_jb.push_raw(",\"videoPath\":")
-        out_jb.push_str(vpath)
+    push_kept_file(mut out_jb, "audio", audio_ev_opt, audio_path_opt)
+    if video_ev_opt is .Some(_) {
+        push_kept_file(mut out_jb, "video", video_ev_opt, video_path_opt)
         out_jb.push_raw(",\"format\":")
         out_jb.push_str(settings.clip_format)
         out_jb.push_raw(",\"duration\":")
@@ -3631,8 +3367,6 @@ priv fn execute_render_capture_impl(
     out_jb.push_str(png_sha256)
     out_jb.push_raw(",\"pngBlake3\":")
     out_jb.push_str(png_blake3)
-    out_jb.push_raw(",\"requestPath\":")
-    out_jb.push_str(req_path)
     out_jb.push_raw(",\"diagnostics\":")
     out_jb.push_str_list(diags.view_of())
     out_jb.push_byte(125u8)
@@ -3649,7 +3383,16 @@ pub fn execute_render_sweep(
     repo_root: str,
     args_json: str,
 ) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    execute_render_sweep_with_player(
+    provide { PreviewWorkers.Once } { execute_render_sweep_with_workers(mut svc, repo_root, args_json) }
+}
+
+/// The same for a host that has workers of its own.
+pub fn execute_render_sweep_with_workers(
+    mut svc: EngineService,
+    repo_root: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    execute_render_sweep_impl(
         mut svc,
         discover_native_player_bin(repo_root),
         std.sys.Env.var("PSYCHOENGINE_PREVIEW_BACKEND"),
@@ -3666,6 +3409,18 @@ pub fn execute_render_sweep_with_player(
     args_json: str,
     shipping_hint: bool = true,
 ) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    provide { PreviewWorkers.Once } {
+        execute_render_sweep_impl(mut svc, local_player_bin, env_backend, args_json, shipping_hint)
+    }
+}
+
+priv fn execute_render_sweep_impl(
+    mut svc: EngineService,
+    local_player_bin: Option<str>,
+    env_backend: Option<str>,
+    args_json: str,
+    shipping_hint: bool,
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = parse_json_obj(args_json)?
     let sid = j_req_str(args, "session")?
     let sess = svc.store.get_session(svc.actor, sid)?
@@ -3709,15 +3464,12 @@ pub fn execute_render_sweep_with_player(
     let stage_key = compute_preview_cook_key(proj, settings.width, settings.height)
     let build_id = j_opt_str(args, "build") ?? stage_key.clone()
     let columns = (j_opt_u64(args, "columns", 0u64)?).to_u32()
-    let work_base = match svc.folder {
-        .Some(folder) => "${folder.root}/.engine/work/sweep-${sweep_id}"
-        .None => "/tmp/pe-sweep-${std.sys.Process.pid()}-${sweep_id}"
-    }
+    let work_base = work_folder(folder_root(svc), "sweep-${sweep_id}")
+    defer { let _ = try std.sys.Fs.remove_tree(work_base) }
     let stage_dir = "${work_base}/project"
     let sweep_dir = "${work_base}/sweep"
     let out_png = "${sweep_dir}/sweep.png"
 
-    let _ = try std.sys.Fs.remove_tree(work_base)
     if (try std.sys.Fs.make_dir_all(sweep_dir)).is_err() {
         return .Err(EngineFault.new("io_error", "failed creating sweep work directory '${sweep_dir}'"))
     }
@@ -3767,7 +3519,7 @@ pub fn execute_render_sweep_with_player(
         settings.height,
         settings.graphics_memory_mib,
         req_jb.into_str(),
-        300_000_000_000u64,
+        PreviewWorkerPatience.once(PREVIEW_LONG_SILENCE_NS),
         shipping_hint,
     )?
     let .Some(wr) = wr_opt else {
@@ -3786,13 +3538,12 @@ pub fn execute_render_sweep_with_player(
     }
 
     let sheet_meta = "{\"operation\":\"render.sweep\",\"revision\":\"${selected_rev}\",\"build\":\"${build_id}\",\"width\":${sw},\"height\":${sh},\"quality\":\"${settings.profile}\"}"
-    let (sheet_ev, sheet_preview) = retain_evidence_to_disk(
+    let (sheet_ev, sheet_preview) = keep_evidence(
         mut svc,
         selected_rev,
         "image/png",
         sheet_bytes.view_of(),
         sheet_meta,
-        work_base,
         .Some("png"),
     )?
 
@@ -3811,17 +3562,16 @@ pub fn execute_render_sweep_with_player(
             set_member(mut row, "stageKey", text_value(stage_key))
             if (try std.sys.Fs.read("${sweep_dir}/${tfile}")) is .Ok(tb) {
                 let tmeta = "{\"operation\":\"render.sweep\",\"tile\":${ti},\"label\":${std.json.encode<str>(tlabel)},\"tick\":${ttick}}"
-                let (tev, tpath) = retain_evidence_to_disk(
+                let (tev, tpath) = keep_evidence(
                     mut svc,
                     selected_rev,
                     "image/png",
                     tb.view_of(),
                     tmeta,
-                    work_base,
                     .Some("png"),
                 )?
                 set_member(mut row, "image", text_value(tev.id))
-                set_member(mut row, "path", text_value(tpath))
+                if tpath is .Some(path) { set_member(mut row, "path", text_value(path)) }
             }
             if t.get_view("virtualTiles") is .Some(vtv) && !(vtv is .Null) {
                 set_member(mut row, "virtualTiles", vtv.to_owned())
@@ -3848,7 +3598,6 @@ pub fn execute_render_sweep_with_player(
     set_member(mut sw_manifest, "stageKey", text_value(stage_key))
     set_member(mut sw_manifest, "width", std.json.Value.from_u64(sw.to_u64()))
     set_member(mut sw_manifest, "height", std.json.Value.from_u64(sh.to_u64()))
-    set_member(mut sw_manifest, "sourceDir", text_value(sweep_dir))
     let sw_files = empty_object()
     let sw_pm = empty_object()
     set_member(mut sw_pm, "width", std.json.Value.from_u64(sw.to_u64()))
@@ -3864,11 +3613,10 @@ pub fn execute_render_sweep_with_player(
     set_member(mut sw_row, "preview", move sw_pe)
     set_member(mut sw_files, "beauty", move sw_row)
     set_member(mut sw_manifest, "files", move sw_files)
-    let (manifest_ev, manifest_path) = write_manifest_bundle_to_disk(
+    let (manifest_ev, manifest_path) = keep_manifest(
         mut svc,
         selected_rev,
         std.json.encode<std.json.Value>(sw_manifest),
-        work_base,
     )?
 
     let out_jb = JsonOut.with_capacity(1024u64)
@@ -3898,9 +3646,9 @@ pub fn execute_render_sweep_with_player(
     out_jb.push_raw(sheet_ev.to_json())
     out_jb.push_raw(",\"thumbnails\":[")
     out_jb.push_str(sheet_ev.id)
-    out_jb.push_raw("],\"previews\":[")
-    out_jb.push_str(sheet_preview)
-    out_jb.push_raw("],\"manifest\":")
+    out_jb.push_raw("],\"previews\":")
+    out_jb.push_str_list(as_list(sheet_preview).view_of())
+    out_jb.push_raw(",\"manifest\":")
     out_jb.push_str(manifest_path)
     out_jb.push_raw(",\"manifestId\":")
     out_jb.push_str(manifest_ev.id)
@@ -3966,7 +3714,7 @@ priv fn load_export_file_bytes(
 pub fn execute_render_export(
     mut svc: EngineService,
     args_json: str,
-) -> Result<str, EngineFault> needs { std.sys.Fs } {
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = parse_json_obj(args_json)?
     let sid = j_req_str(args, "session")?
     let sess = svc.store.get_session(svc.actor, sid)?
@@ -3991,19 +3739,19 @@ pub fn execute_render_export(
     // Resolve manifest JSON from disk file, directory (`frame.json`), in-memory EvidenceStore,
     // or `<project_root>/.engine/evidence/<manifest_arg>.json`.
     let manifest_raw = ""
-    let fallback_src_dir = ""
+    let source_dir = ""
     if is_regular_file(manifest_arg) {
         manifest_raw = std.sys.Fs.read_text(manifest_arg) catch {
             _ => return .Err(EngineFault.new("not_found", "could not read capture manifest '${manifest_arg}'"))
         }
         if rsplit_once_byte(manifest_arg, 47u8) is .Some((par, _)) {
-            fallback_src_dir = par
+            source_dir = par
         }
     } else if is_regular_file("${manifest_arg}/frame.json") {
         manifest_raw = std.sys.Fs.read_text("${manifest_arg}/frame.json") catch {
             _ => return .Err(EngineFault.new("not_found", "could not read '${manifest_arg}/frame.json'"))
         }
-        fallback_src_dir = manifest_arg.clone()
+        source_dir = manifest_arg.clone()
     } else if svc.evidence.descriptors.get_view(manifest_arg) is .Some(desc) {
         let meta_v: std.json.Value = match parse_json_obj(desc.metadata_json) { .Ok(v) => move v, .Err(_) => empty_object() }
         if j_opt_str(meta_v, "operation") != .Some("render.capture.bundle") {
@@ -4022,22 +3770,17 @@ pub fn execute_render_export(
     }
 
     let frame = parse_json_obj(manifest_raw)?
-    let source_dir = j_opt_str(frame, "sourceDir") ?? fallback_src_dir
 
     let captures_root = match svc.folder {
         .Some(folder) => "${folder.root}/.engine/captures"
-        .None => "/tmp/pe-captures"
+        .None => "${std.sys.temp_dir()}/pe-captures"
     }
     let dest = "${captures_root}/${leaf}"
     if (std.sys.Fs.exists(dest) catch { _ => false }) {
         return .Err(EngineFault.new("already_exists", "choose a fresh capture directory"))
     }
-    let scratch_tok = svc.store.mint_token("frame")
-    let scratch = match svc.folder {
-        .Some(folder) => "${folder.root}/.engine/work/${scratch_tok}"
-        .None => "/tmp/pe-export-work-${scratch_tok}"
-    }
-    let _ = try std.sys.Fs.remove_tree(scratch)
+    let scratch = work_folder(folder_root(svc), svc.store.mint_token("frame"))
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
     if (try std.sys.Fs.make_dir_all(scratch)).is_err() {
         return .Err(EngineFault.new("io_error", "failed creating export scratch dir '${scratch}'"))
     }
@@ -4062,7 +3805,6 @@ pub fn execute_render_export(
                     let bytes = load_export_file_bytes(svc, pv, source_dir, fname)?
                     let s = pe_codec.sha256(bytes.view_of())
                     if (try std.sys.Fs.write("${scratch}/${fname}", bytes)).is_err() {
-                        let _ = try std.sys.Fs.remove_tree(scratch)
                         return .Err(EngineFault.new("io_error", "failed writing exported file '${fname}'"))
                     }
                     let _ = checksums.insert(fname.clone(), s.clone())
@@ -4087,7 +3829,6 @@ pub fn execute_render_export(
                     let bytes = load_export_file_bytes(svc, bv, source_dir, bname)?
                     let s = pe_codec.sha256(bytes.view_of())
                     if (try std.sys.Fs.write("${scratch}/${bname}", bytes)).is_err() {
-                        let _ = try std.sys.Fs.remove_tree(scratch)
                         return .Err(EngineFault.new("io_error", "failed writing exported file '${bname}'"))
                     }
                     let _ = checksums.insert(bname.clone(), s.clone())
@@ -4110,17 +3851,14 @@ pub fn execute_render_export(
     let out_frame = frame.clone()
     set_member(mut out_frame, "files", move out_files_obj)
     if (try std.sys.Fs.write("${scratch}/frame.json", std.bytes.of_str(std.json.encode<std.json.Value>(out_frame)))).is_err() {
-        let _ = try std.sys.Fs.remove_tree(scratch)
         return .Err(EngineFault.new("io_error", "failed writing exported frame.json"))
     }
     if (try std.sys.Fs.make_dir_all(captures_root)).is_err() {
-        let _ = try std.sys.Fs.remove_tree(scratch)
         return .Err(EngineFault.new("io_error", "failed creating captures root '${captures_root}'"))
     }
     if (try std.sys.Fs.rename(scratch, dest)).is_err() {
         // Fallback copy if rename crosses mount boundary
         copy_tree_if_present(scratch, dest, 0u32)
-        let _ = try std.sys.Fs.remove_tree(scratch)
     }
 
     let out_jb = JsonOut.with_capacity(512u64)
@@ -4266,6 +4004,15 @@ pub fn execute_view_diagnose(
     repo_root: str,
     args_json: str,
 ) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    provide { PreviewWorkers.Once } { execute_view_diagnose_with_workers(mut svc, repo_root, args_json) }
+}
+
+/// The same for a host that has workers of its own.
+pub fn execute_view_diagnose_with_workers(
+    mut svc: EngineService,
+    repo_root: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
     execute_view_diagnose_with_hosts(
         mut svc,
         discover_native_player_bin(repo_root),
@@ -4282,7 +4029,7 @@ pub fn execute_view_diagnose_with_hosts(
     browser_rt_opt: Option<BrowserPreviewRuntime>,
     env_backend: Option<str>,
     args_json: str,
-) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = parse_json_obj(args_json)?
     let sid = j_req_str(args, "session")?
     let sess = svc.store.get_session(svc.actor, sid)?
@@ -4324,12 +4071,9 @@ pub fn execute_view_diagnose_with_hosts(
         .Some(f) => f.root.clone()
         .None => svc.store.root_label.clone()
     }
-    let work_base = if !proj_root.is_empty() && (std.sys.Fs.exists(proj_root) catch { _ => false }) {
-        "${proj_root}/.engine/work/diagnose-${diag_id}"
-    } else {
-        "/tmp/pe-diagnose-${std.sys.Process.pid()}-${diag_id}"
-    }
-    let _ = try std.sys.Fs.remove_tree(work_base)
+    let in_project = !proj_root.is_empty() && (std.sys.Fs.exists(proj_root) catch { _ => false })
+    let work_base = work_folder(if in_project { .Some(proj_root.clone()) } else { .None }, "diagnose-${diag_id}")
+    defer { let _ = try std.sys.Fs.remove_tree(work_base) }
     if (try std.sys.Fs.make_dir_all(work_base)).is_err() {
         return .Err(EngineFault.new("io_error", "failed creating diagnostic work directory '${work_base}'"))
     }
@@ -4404,7 +4148,7 @@ pub fn execute_view_diagnose_with_hosts(
         }
         bjb.push_byte(125u8)
 
-        let br = run_browser_preview_worker(brt, work_base, diag_id, bjb.into_str(), PREVIEW_SUBPROCESS_TIMEOUT_NS)?
+        let br = run_browser_preview_worker(brt, work_base, diag_id, bjb.into_str(), PreviewWorkerPatience.once())?
         if j_opt_str(br, "reportFile") is .Some(rf) { report_file = rf }
         if j_opt_str(br, "presentedFile") is .Some(pf) { presented_file = pf }
     } else {
@@ -4414,7 +4158,7 @@ pub fn execute_view_diagnose_with_hosts(
         }
         let stage_dir = "${work_base}/project"
         let _ = write_project_dir(stage_dir, proj)?
-        if !proj_root.is_empty() && (std.sys.Fs.exists(proj_root) catch { _ => false }) {
+        if in_project {
             stage_project_blobs_if_present(proj_root, stage_dir)
             stage_exchange_models(proj_root, stage_dir, proj, svc.plugins.model_reader)?
         }
@@ -4478,7 +4222,7 @@ pub fn execute_view_diagnose_with_hosts(
         njb.push_byte(125u8)
 
         let (resp_opt, _) = run_authoring_preview_worker(
-            player_bin, work_base, req.width, req.height, .None, njb.into_str(), PREVIEW_SUBPROCESS_TIMEOUT_NS,
+            player_bin, work_base, req.width, req.height, .None, njb.into_str(), PreviewWorkerPatience.once(),
         )?
         let .Some(rv) = resp_opt else {
             return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
@@ -4491,7 +4235,7 @@ pub fn execute_view_diagnose_with_hosts(
     let out = diag_ingest_worker_report(mut svc, selected_rev, req, args, worker_report_json, presented_png.view_of(), raw_files)?
 
     // Mirror newly retained evidence blobs onto `.engine/evidence/<digest>` when a project dir exists.
-    if !proj_root.is_empty() && (std.sys.Fs.exists(proj_root) catch { _ => false }) {
+    if in_project {
         let ev_dir = "${proj_root}/.engine/evidence"
         if (try std.sys.Fs.make_dir_all(ev_dir)).is_ok() {
             for ei in before_n..svc.evidence.order.len() {

@@ -90,6 +90,45 @@ priv const UI_ALPHA_BLEND: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
     }
 }
 
+/// The programs that draw an interface: flat on the screen, and on panels that stand in the world.
+/// They need nothing of the interface itself, so a scene can have them made while it opens, long
+/// before there is a text to show. Compiling them takes some hundred milliseconds.
+@derive(Copy)
+pub struct UiPrograms {
+    /// Holds the entry points of both.
+    pub module: pe_gpu_abi.ShaderModule
+    pub flat: pe_gpu_abi.RenderPipeline
+    pub panel: pe_gpu_abi.RenderPipeline
+}
+
+pub fn UiPrograms.new(mut device: pe_gpu_abi.GpuDevice) -> UiPrograms fails { pe_gpu_abi.AbiError } {
+    let text = ui_shader_wgsl(true) catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
+    let module = device.create_shader_module("pe_portable_ui", text)?
+    let flat = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "pe_portable_ui"
+        vertex: module
+        vertex_entry: "uiVertex"
+        fragment: .Some(module)
+        fragment_entry: "uiFragment"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_BGRA8UNORM, blend: .Some(UI_ALPHA_BLEND) }]
+    })?
+    let panel = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "pe_portable_ui_surface"
+        vertex: module
+        vertex_entry: "surfaceVertex"
+        fragment: .Some(module)
+        fragment_entry: "surfaceFragment"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_BGRA8UNORM, blend: .Some(UI_ALPHA_BLEND) }]
+    })?
+    UiPrograms { module, flat, panel }
+}
+
+pub fn UiPrograms.retire(p: UiPrograms, mut device: pe_gpu_abi.GpuDevice) {
+    let _ = device.retire_resource(p.flat.lease)
+    let _ = device.retire_resource(p.panel.lease)
+    let _ = device.retire_resource(p.module.lease)
+}
+
 /// GPU resources and dual pipelines (2D screen overlay + 3D world/diegetic panel surface)
 /// for portable `interface` rendering over `pe-gpu-abi`, including paged R8 glyph arrays
 /// (Latin/Arabic/Hindi + `COLR` v0/v1 layers) and paged RGBA8 bitmap color emoji arrays
@@ -112,12 +151,11 @@ pub struct UiOverlayPipelines {
     pub dummy_depth_view: pe_gpu_abi.ImageView
     pub bound_depth_view_id: u32
     pub sampler: pe_gpu_abi.Sampler
-    pub ui_module: pe_gpu_abi.ShaderModule
-    pub surface_module: pe_gpu_abi.ShaderModule
+    pub programs: UiPrograms
+    /// Whether they were made for this overlay alone. Those that a scene had ready stay with the scene.
+    own_programs: bool
     pub bg: pe_gpu_abi.BindGroup
     pub surface_bg: pe_gpu_abi.BindGroup
-    pub ui_pipe: pe_gpu_abi.RenderPipeline
-    pub surface_pipe: pe_gpu_abi.RenderPipeline
     pub uploaded_patches: u64
     pub uploaded_color_patches: u64
     pub memory_bytes: u64
@@ -161,6 +199,7 @@ pub fn UiOverlayPipelines.create(
     atlas_h: u32,
     glyph_pages: u32,
     initial_quads: u64,
+    ready: Option<UiPrograms> = .None,
 ) -> UiOverlayPipelines fails { pe_gpu_abi.AbiError } {
     let aw = if atlas_w > 0u32 { atlas_w } else { 64u32 }
     let ah = if atlas_h > 0u32 { atlas_h } else { 64u32 }
@@ -205,33 +244,14 @@ pub fn UiOverlayPipelines.create(
         mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR
     })?
 
-    let ui_wgsl = ui_shader_wgsl(false) catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
-    let surface_wgsl = ui_shader_wgsl(true) catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
-    let ui_module = device.create_shader_module("pe_portable_ui", ui_wgsl)?
-    let surface_module = device.create_shader_module("pe_portable_ui_surface", surface_wgsl)?
-
-    let ui_pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
-        label: "pe_portable_ui"
-        vertex: ui_module
-        vertex_entry: "uiVertex"
-        fragment: .Some(ui_module)
-        fragment_entry: "uiFragment"
-        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_BGRA8UNORM, blend: .Some(UI_ALPHA_BLEND) }]
-    })?
-    let surface_pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
-        label: "pe_portable_ui_surface"
-        vertex: surface_module
-        vertex_entry: "surfaceVertex"
-        fragment: .Some(surface_module)
-        fragment_entry: "surfaceFragment"
-        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_BGRA8UNORM, blend: .Some(UI_ALPHA_BLEND) }]
-    })?
+    let own_programs = ready is .None
+    let programs = match ready { .Some(made) => made, .None => UiPrograms.new(mut device)? }
 
     let bg = make_ui_bind_group(
-        mut device, ui_pipe, quad_buf, atlas_view, samp, screen_buf, dummy_depth_view.id, glyph_view, color_glyph_view,
+        mut device, programs.flat, quad_buf, atlas_view, samp, screen_buf, dummy_depth_view.id, glyph_view, color_glyph_view,
     )?
     let surface_bg = make_ui_bind_group(
-        mut device, surface_pipe, quad_buf, atlas_view, samp, screen_buf, dummy_depth_view.id, glyph_view, color_glyph_view,
+        mut device, programs.panel, quad_buf, atlas_view, samp, screen_buf, dummy_depth_view.id, glyph_view, color_glyph_view,
     )?
 
     let out = UiOverlayPipelines {
@@ -240,7 +260,7 @@ pub fn UiOverlayPipelines.create(
         glyph_pages: gp, glyph_img, glyph_view
         color_glyph_pages: cp, color_glyph_img, color_glyph_view
         dummy_depth_img, dummy_depth_view, bound_depth_view_id: dummy_depth_view.id, sampler: samp
-        ui_module, surface_module, bg, surface_bg, ui_pipe, surface_pipe
+        programs, own_programs, bg, surface_bg
         uploaded_patches: 0u64, uploaded_color_patches: 0u64, memory_bytes: 0u64
     }
     out.memory_bytes = ui_recompute_bytes(out)
@@ -251,10 +271,7 @@ pub fn UiOverlayPipelines.create(
 pub fn UiOverlayPipelines.retire(move ui: UiOverlayPipelines, mut device: pe_gpu_abi.GpuDevice) {
     let _ = device.retire_resource(ui.bg.lease)
     let _ = device.retire_resource(ui.surface_bg.lease)
-    let _ = device.retire_resource(ui.ui_pipe.lease)
-    let _ = device.retire_resource(ui.surface_pipe.lease)
-    let _ = device.retire_resource(ui.ui_module.lease)
-    let _ = device.retire_resource(ui.surface_module.lease)
+    if ui.own_programs { ui.programs.retire(mut device) }
     let _ = device.retire_resource(ui.sampler.lease)
     let _ = device.retire_resource(ui.dummy_depth_view.lease)
     let _ = device.retire_resource(ui.dummy_depth_img.lease)
@@ -272,11 +289,11 @@ priv fn UiOverlayPipelines.rebind_all(mut ui: UiOverlayPipelines, mut device: pe
     let old_bg = ui.bg
     let old_surface_bg = ui.surface_bg
     ui.bg = make_ui_bind_group(
-        mut device, ui.ui_pipe, ui.quad_buf, ui.atlas_view, ui.sampler, ui.screen_buf,
+        mut device, ui.programs.flat, ui.quad_buf, ui.atlas_view, ui.sampler, ui.screen_buf,
         ui.bound_depth_view_id, ui.glyph_view, ui.color_glyph_view,
     )?
     ui.surface_bg = make_ui_bind_group(
-        mut device, ui.surface_pipe, ui.quad_buf, ui.atlas_view, ui.sampler, ui.screen_buf,
+        mut device, ui.programs.panel, ui.quad_buf, ui.atlas_view, ui.sampler, ui.screen_buf,
         ui.bound_depth_view_id, ui.glyph_view, ui.color_glyph_view,
     )?
     let _ = device.retire_resource(old_bg.lease)
@@ -516,7 +533,7 @@ pub fn encode_ui_overlay(
         depth_clear: 0.0f32
     })
     let use_surface = panel_cap > 0u64
-    let pipe = if use_surface { ui.surface_pipe } else { ui.ui_pipe }
+    let pipe = if use_surface { ui.programs.panel } else { ui.programs.flat }
     let bg = if use_surface { ui.surface_bg } else { ui.bg }
     enc.set_render_pipeline(pipe)
     enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, no_dyn)

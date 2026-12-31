@@ -64,7 +64,7 @@ test "the desktop and the browser store progress alike" {
         let cases = std.json.Cursor.new(all)
         let count = 0u64
         while cases.next_elem()? is .Some(case) {
-            let data = fresh_saves("progress-${count}")
+            let data = test_folder.fresh("progress-${count}")
             count += 1u64
             let title = case.field("name")?.as_str()?
             let names = Vec.new<str>()
@@ -94,71 +94,156 @@ test "the desktop and the browser store progress alike" {
                 std.test.assert_eq(at, text, raw_text(step.field("gives")?)?)
                 if step.opt_field("status")? is .Some(status) { std.test.assert_eq("${at}: status", players[i].book.status.text(), raw_text(status)?) }
             }
-            let _ = try std.sys.Fs.remove_tree(data)
         }
         // A list that was not found would test nothing.
         assert count == 7u64
     }
 }
 
-fn coins(n: u64) -> world.ProgressWrite {
+fn coins(n: u64) -> world.ProgressWrite { coins_after(n, 0u64) }
+
+/// Returned by a run that knew the document `read`
+fn coins_after(n: u64, read: u64) -> world.ProgressWrite {
     let sections = Vec.new<world.ProgressSection>()
     sections.push(world.ProgressSection { name: "a", version: 1u64, data: "{\"n\":${n}}" })
-    world.ProgressWrite { read: 0u64, sections: move sections }
+    world.ProgressWrite { read, sections: move sections }
+}
+
+/// The saves of a game without a level, which hold its progress
+priv fn store_of(data: str) -> Saving<world.NoPlugins> {
+    Saving.new<world.NoPlugins>(Saves.new("g", "b", "s", SaveFolder.new(data)))
+}
+
+/// Hands progress in, and gives what the store said to it.
+priv fn take_and_wait(mut k: ProgressKeeper, s: Saving<world.NoPlugins>, n: u64, now: u64) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+    if k.take(s, coins(n), now) is .Some(document) { return .Some(document) }
+    s.settle()
+    k.tick(s, now)
 }
 
 test "level selection can read verified progress on the menu before the first tick" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let data = fresh_saves("menu")
-        defer { let _ = try std.sys.Fs.remove_tree(data) }
-        let k = ProgressKeeper.new(Progress.new("g", "b", SaveFolder.new(data)))
-        assert k.start(false, false, 0u64) is .None
-        assert k.progress.book.ui_text() == k.progress.book.status.text()
-        assert k.take(coins(23u64), 0u64) is .None
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let data = test_folder.fresh("menu")
+        let s = store_of(data)
+        defer { Saving.close(move s) }
+        let k = ProgressKeeper.new("b")
+        assert k.start(s, false, false, 0u64) is .None
+        assert k.ui == k.status.text()
+        assert take_and_wait(mut k, s, 23u64, 0u64) is .None
         let doc = r#"{"mode":"persistent","serial":1,"sections":{"a":{"version":1,"data":{"n":23}}}}"#
-        assert k.progress.book.ui_text() == doc
-        let fresh = ProgressKeeper.new(Progress.new("g", "b", SaveFolder.new(data)))
-        assert fresh.start(false, false, 1000u64) is .Some(_)
-        assert fresh.progress.book.ui_text() == doc
-        assert fresh.progress.book.status.text() == r#"{"mode":"persistent","serial":1}"#
+        assert k.ui == doc
+        let fresh = ProgressKeeper.new("b")
+        assert fresh.start(s, false, false, 1000u64) is .Some(_)
+        assert fresh.ui == doc
+        assert fresh.status.text() == r#"{"mode":"persistent","serial":1}"#
     }
 }
 
 test "a folder that nobody can write to keeps progress until the end" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let data = fresh_saves("denied")
-        assert (try std.sys.Fs.make_dir_all(save_test_dir())).is_ok()
-        std.sys.Fs.write(data, std.bytes.of_str("a file where the folder should be"))?
-        let k = ProgressKeeper.new(Progress.new("g", "b", SaveFolder.new(data)))
-        assert k.start(false, false, 0u64) is .None
-        assert k.take(coins(1u64), 0u64) is .None
-        std.test.assert_eq("first", k.progress.book.status.text(), "{\"mode\":\"memory\",\"serial\":1}")
-        // Writes that come soon after wait for each other, and a new run waits for none.
-        for n in 2u64..9u64 { assert k.take(coins(n), n * 100u64) is .None }
-        assert k.progress.book.status.serial == 1u64
-        let again = k.start(true, false, 900u64)
-        assert again is .Some(d) && d.sections[0u64].data == "{\"n\":8}" && d.serial == 2u64 && d.resumed
-        // A recording from somebody else neither gets nor changes it.
-        assert k.start(true, true, 950u64) is .None
-        assert k.take(coins(50u64), 5000u64) is .None
-        assert k.flush(5000u64) is .None
-        std.sys.Fs.remove(data)?
-        let own = k.start(false, false, 6000u64)
-        assert own is .Some(d) && d.serial == 2u64 && !d.resumed
-        assert k.take(coins(9u64), 7000u64) is .None
-        std.test.assert_eq("room again", k.progress.book.status.text(), "{\"mode\":\"persistent\",\"serial\":3}")
-        // The time between two writes is a second.
-        assert k.take(coins(10u64), 7999u64) is .None
-        assert k.progress.book.status.serial == 3u64
-        assert k.tick(8000u64) is .None
-        assert k.progress.book.status.serial == 4u64
-        let _ = try std.sys.Fs.remove_tree(data)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live } {
+        for threaded in [false, true] {
+            let data = "${test_folder.fresh("denied")}/saves"
+            std.sys.Fs.write(data, std.bytes.of_str("a file where the folder should be"))?
+            let s = store_of(data)
+            defer { Saving.close(move s) }
+            if threaded { assert s.start() is .Ok(_) }
+            let k = ProgressKeeper.new("b")
+            assert k.start(s, false, false, 0u64) is .None
+            assert take_and_wait(mut k, s, 1u64, 0u64) is .None
+            std.test.assert_eq("first", k.status.text(), "{\"mode\":\"memory\",\"serial\":1}")
+            // Writes that come soon after wait for each other, and a new run waits for none.
+            for n in 2u64..9u64 { assert take_and_wait(mut k, s, n, n * 100u64) is .None }
+            assert k.status.serial == 1u64
+            let again = k.start(s, true, false, 900u64)
+            assert again is .Some(d) && d.sections[0u64].data == "{\"n\":8}" && d.serial == 2u64 && d.resumed
+            // A recording from somebody else neither gets nor changes it.
+            assert k.start(s, true, true, 950u64) is .None
+            assert take_and_wait(mut k, s, 50u64, 5000u64) is .None
+            k.flush(s, 5000u64)
+            std.sys.Fs.remove(data)?
+            let own = k.start(s, false, false, 6000u64)
+            assert own is .Some(d) && d.serial == 2u64 && !d.resumed
+            assert take_and_wait(mut k, s, 9u64, 7000u64) is .None
+            std.test.assert_eq("room again", k.status.text(), "{\"mode\":\"persistent\",\"serial\":3}")
+            // The time between two writes is a second.
+            assert take_and_wait(mut k, s, 10u64, 7999u64) is .None
+            assert k.status.serial == 3u64
+            assert k.tick(s, 8000u64) is .None
+            s.settle()
+            assert k.tick(s, 8000u64) is .None
+            assert k.status.serial == 4u64
+            let _ = try std.sys.Fs.remove_tree(data)
+        }
+    }
+}
+
+test "progress of a run that ended is stored first, and its answer goes to nobody" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live } {
+        let data = test_folder.fresh("progress-answers")
+        let s = store_of(data)
+        assert s.start() is .Ok(_)
+        let k = ProgressKeeper.new("b")
+        assert k.start(s, false, false, 0u64) is .None
+        assert take_and_wait(mut k, s, 1u64, 0u64) is .None
+
+        // Another player of the same game stores something newer. This run hears of it, some frames later.
+        let other = Progress.new("g", "b", SaveFolder.new(data))
+        assert other.offer(false) is .Some(_) && other.store(coins_after(7u64, 1u64)) is .None
+        let given = take_and_wait(mut k, s, 2u64, 1000u64)
+        assert given is .Some(d) && d.serial == 2u64 && d.resumed && d.sections[0u64].data == "{\"n\":7}"
+        // Once is enough.
+        assert k.tick(s, 1001u64) is .None
+
+        // The same for a run that ends before the answer comes. The next one gets the document as its own.
+        assert other.store(coins(8u64)) is .None
+        let _ = k.take(s, coins(3u64), 2000u64)
+        let next = k.start(s, false, false, 2001u64)
+        assert next is .Some(d) && d.serial == 3u64 && !d.resumed
+        s.settle()
+        assert s.stored().is_empty()
+
+        // What the game returned last is on disk when the thread has ended.
+        assert k.take(s, coins_after(20u64, 3u64), 3000u64) is .None
+        for n in 21u64..30u64 { assert k.take(s, coins_after(n, 3u64), 3000u64 + n) is .None }
+        k.flush(s, 3100u64)
+        Saving.close(move s)
+        assert other.offer(false) is .Some(d) && d.sections[0u64].data == "{\"n\":29}"
+    }
+}
+
+priv fn time_progress(data: str, threaded: bool) -> f64 needs { std.sys.Fs, std.sys.Threads, std.test.Asserts } {
+    let s = store_of(data)
+    defer { Saving.close(move s) }
+    if threaded { assert s.start() is .Ok(_) }
+    let k = ProgressKeeper.new("b")
+    assert k.start(s, false, false, 0u64) is .None
+    let times = Vec.new<u64>()
+    for n in 1u64..=15u64 {
+        let write = coins(n)
+        let begun = std.perf.now_ns()
+        assert k.take(s, move write, n * PROGRESS_EVERY_MS) is .None
+        times.push(std.perf.now_ns() - begun)
+        s.settle()
+        assert k.tick(s, n * PROGRESS_EVERY_MS) is .None
+        std.test.assert_eq("stored", k.status.serial, n)
+    }
+    times.sort()
+    times[7u64].to_f64() * 0.000001f64
+}
+
+test "what stored progress takes from the thread that draws" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Threads.Live } {
+        let data = test_folder.fresh("progress-time")
+        let plain = time_progress("${data}/plain", false)
+        let asked = time_progress("${data}/asked", true)
+        std.sys.Stdio.eprintln("progress: ${plain} ms without the thread, ${asked} ms with it")
+        assert asked < plain
     }
 }
 
 test "progress that got too large leaves the last one in place" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let data = fresh_saves("large")
+        let data = test_folder.fresh("large")
         let p = Progress.new("g", "b", SaveFolder.new(data))
         assert p.store(coins(1u64)) is .None
         let large = coins(2u64)
@@ -166,6 +251,5 @@ test "progress that got too large leaves the last one in place" {
         assert p.store(large) is .None
         std.test.assert_eq("status", p.book.status.text(), "{\"mode\":\"persistent\",\"serial\":1,\"reason\":\"size\"}")
         assert p.offer(false) is .Some(d) && d.sections[0u64].data == "{\"n\":1}"
-        let _ = try std.sys.Fs.remove_tree(data)
     }
 }

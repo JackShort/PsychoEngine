@@ -1252,6 +1252,11 @@ pub fn GpuPathTraceSession.create(
     })
 }
 
+/// The first block after the sum and what the noise filters keep. The parts of the light begin there.
+pub fn GpuPathTraceSession.first_own_block(s: GpuPathTraceSession) -> u64 {
+    (if s.denoise { 3u64 } else { 1u64 }) + (if (s.switches & PT_SWITCH_TEMPORAL) != 0u32 { 3u64 } else { 0u64 })
+}
+
 /// Encodes one tiled `path_trace` compute pass (with exact `rows | (first_gx << 16)` packing!).
 pub fn GpuPathTraceSession.encode_sample_band(
     s: GpuPathTraceSession,
@@ -1352,7 +1357,7 @@ pub fn GpuPathTraceSession.encode_view_pass(
     k.dev.queue_write_buffer(s.run_buf, 0u32, std.pod.to_bytes<PathRunGpu>(run).view_of()) catch {
         err => return .Err("pt view run write: ${err}")
     }
-    let first: u64 = (if s.denoise { 3u64 } else { 1u64 }) + (if (s.switches & PT_SWITCH_TEMPORAL) != 0u32 { 3u64 } else { 0u64 })
+    let first = s.first_own_block()
     let e = pe_gpu_abi.CommandEncoder.new()
     encode_path_view_pass(mut e, kernels.trace, s.trace_g0, s.trace_g1, s.trace_g2, s.width, s.height)
     e.copy_buffer_to_buffer(s.sums_buf, (first * s.block_bytes).to_u32(), s.read_staging, 0u32, s.block_bytes.to_u32())
@@ -2723,6 +2728,7 @@ pub fn GpuPathTracer.ensure_svgf(
 
 /// Encodes all 6 SVGF passes (`pt_temporal_accumulate` -> `pt_filter_moments` ->
 /// 4-level `pt_atrous_wavelet` with step sizes `1, 2, 4, 8`) into an existing `CommandEncoder`.
+/// `still` says that the view does not move and `sums_buf` holds all its samples. It goes with `force_reset`.
 pub fn GpuPathTracer.encode_svgf_into(
     mut pt: GpuPathTracer,
     mut k: pe_render.Keeper,
@@ -2735,6 +2741,7 @@ pub fn GpuPathTracer.encode_svgf_into(
     height: u32,
     scene_epoch: u64,
     force_reset: bool,
+    still: bool = false,
 ) -> Result<(), str> {
     let was_reset = pt.ensure_svgf(mut k, kernels, sums_buf, width, height, scene_epoch)?
     let do_reset = force_reset || was_reset || pt.pending_reset
@@ -2743,7 +2750,7 @@ pub fn GpuPathTracer.encode_svgf_into(
 
     let write_slot: u32 = 1u32 - st.ping_slot
     let fidx = if do_reset { 0u32 } else { st.frame_index }
-    let t_flags = if do_reset { SVGF_FLAG_RESET } else { 0u32 }
+    let t_flags = (if do_reset { SVGF_FLAG_RESET } else { 0u32 }) | (if still { SVGF_FLAG_STILL } else { 0u32 })
     let u_temp = gpu_pt_make_svgf_uniform(width, height, aov_base_block, t_flags, samples, 1u32, fidx, pt.svgf_config)
     k.dev.queue_write_buffer(st.u_temporal, 0u32, std.pod.to_bytes<PathSvgfUniformGpu>(u_temp).view_of()) catch {
         err => { pt.svgf = .Some(move st); return .Err("svgf temp uniform: ${err}") }
@@ -2786,9 +2793,10 @@ pub fn GpuPathTracer.encode_svgf_frame(
     height: u32,
     scene_epoch: u64,
     force_reset: bool,
+    still: bool = false,
 ) -> Result<(), str> {
     let e = pe_gpu_abi.CommandEncoder.new()
-    pt.encode_svgf_into(mut k, mut e, kernels, sums_buf, aov_base_block, samples, width, height, scene_epoch, force_reset)?
+    pt.encode_svgf_into(mut k, mut e, kernels, sums_buf, aov_base_block, samples, width, height, scene_epoch, force_reset, still)?
     let _ = k.submit(e) catch { err => return .Err("svgf submit: ${err}") }
     .Ok(())
 }

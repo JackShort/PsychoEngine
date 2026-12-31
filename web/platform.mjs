@@ -44,12 +44,13 @@ const displayInputs={
     antiAliasing:preference('game.renderer.antiAliasing')??authored.antiAliasing??null,
     frameLimit:Number(preference('game.renderer.cadence')??authored.frameLimit),
     shadowCacheMiB:preference(shadowKey)??authored.shadowCacheMiB??null,
+    graphics:preference(graphicsKey)??JSON.stringify(authored),
   }
 }
 const resolveProfile=choice=>deviceProfile(choice,phone(),innerWidth,navigator.hardwareConcurrency)
 const resolution=new Resolution()
 const cadence=new Cadence()
-const graphicsSettings=GraphicsSettings.fromStored(preference(graphicsKey)??JSON.stringify(authored))
+const graphicsSettings=GraphicsSettings.fromStored(displayInputs.preferences.graphics)
 let qualityChoice,profile,outputResolution,antiAliasing,shadowLimit
 let renderFeatures={},reportDisplay=false
 function restoreDisplay(config){
@@ -61,7 +62,16 @@ function restoreDisplay(config){
   profile=deviceProfile(qualityChoice,displayInputs.mobile,displayInputs.w,displayInputs.cores)
   resolution.retarget(profile,0,0,saved.resolution)
   cadence.retarget(profile,0,saved.frameLimit)
-  graphicsSettings.connect()
+  traced=graphicsSettings.traces()
+}
+// The renderer builds the scene that reflections are traced in when it opens, and only if they are wanted. When the
+// player asks for them later it opens anew. Nothing waits for the scene to go: the next renderer is without it.
+let traced=true
+function followTraces(){
+  if(traced||resolution.low||!graphicsSettings.traces())return false
+  traced=busy=true
+  send('output',{output:{traces:true}})
+  return true
 }
 export function setShadowCacheBudget(value,persist=true){
   const next=shadowCacheBudget(value)
@@ -388,7 +398,7 @@ function setQuality(mode,persist=true,keepOverrides=false){
   const next=resolveProfile(mode)
   if(next===profile){
     reportDisplay=true
-    return {ok:true,reconnected:false}
+    return {ok:true,reconnected:followTraces()}
   }
   profile=next
   resolution.retarget(profile,currentFrame())
@@ -397,7 +407,8 @@ function setQuality(mode,persist=true,keepOverrides=false){
   reportDisplay=true
   if(typeof send==='function'){
     busy=true
-    send('quality',{quality:profile})
+    traced=graphicsSettings.traces()
+    send('quality',{quality:profile,traces:traced})
     return {ok:true,reconnected:true}
   }
   return {ok:true,reconnected:false}
@@ -756,6 +767,7 @@ function command(c,list){
         graphicsSettings.applyPatch(d)
         saveGraphics(true)
         reportDisplay=true
+        followTraces()
       }catch(e){sample(errors,e.message,24)}
       break
     case 'vsync':
@@ -1382,6 +1394,10 @@ export function displayControl(){
      if(Object.keys(gfxPatch).length){
        const probe=new GraphicsSettings(graphicsSettings.model())
        probe.applyPatch(gfxPatch)
+       // What reopens the renderer below shall know them.
+       graphicsSettings.applyPatch(gfxPatch)
+       saveGraphics(persist)
+       reportDisplay=true
      }
      if(resetAll){
        if(patch.quality===undefined){
@@ -1461,12 +1477,8 @@ export function displayControl(){
      if(patch.vsync!==undefined&&patch.vsync!=='on'){
        throw Error('VSync is controlled by the browser (only "on" is supported)')
      }
-     if(Object.keys(gfxPatch).length){
-       graphicsSettings.applyPatch(gfxPatch)
-       saveGraphics(persist)
-       reportDisplay=true
-       for(const k of Object.keys(gfxPatch))applied.push(k)
-     }
+     for(const k of Object.keys(gfxPatch))applied.push(k)
+     if(!reconnected&&followTraces())reconnected=true
      return {applied,reconnected,display:this.read()}
    }
  }

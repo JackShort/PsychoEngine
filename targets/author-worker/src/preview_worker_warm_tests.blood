@@ -1,0 +1,59 @@
+/// A warm capture against a cold one.
+namespace pe_player_desktop
+
+test "pwe_warm_stage_reuse_matches_cold_capture_bit_exact_parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let dir = test_folder.fresh("pwe-warm-parity")
+        let wdir = test_folder.fresh("pwe-warm-parity-work")
+        let _ = try std.sys.Fs.make_dir_all("${dir}/scenes")
+
+        let game = "{\"schema\":1,\"id\":\"wp\",\"name\":\"WP\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"terrain\":{\"form\":\"flat\",\"elevation\":0,\"water\":\"dry\",\"turf\":\"#485566\"},\"environment\":{\"sun\":[-0.55,0.72,-0.42],\"sunStrength\":4.2,\"fog\":0.15,\"exposure\":1.05,\"clouds\":0.25,\"vegetation\":0.0}}"
+        let scene = "{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,6,12]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"box0\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[2,2,2],\"color\":\"#867558\",\"roughness\":0.55}}}]}"
+        let _ = try std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game))
+        let _ = try std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene))
+
+        let cam_a = "{\"eye\":[0,6,12],\"target\":[0,1,0],\"fov\":50}"
+        let cam_b = "{\"eye\":[10,5,8],\"target\":[0,1,0],\"fov\":48}"
+        let png_a1 = "${wdir}/a1.png"
+        let png_b_warm = "${wdir}/b_warm.png"
+        let png_a_warm = "${wdir}/a_warm.png"
+        let png_b_cold = "${wdir}/b_cold.png"
+
+        let sess = PreviewWorkerSession.open(wdir, 320u32, 180u32, .None)
+        defer { sess.close() }
+        if !sess.backend.has_wgpu_native { return }
+
+        let req_a1 = "{\"project\":\"${dir}\",\"revision\":\"rev1\",\"stageKey\":\"sk1\",\"session\":\"s1\",\"camera\":${cam_a},\"warmup\":4,\"width\":320,\"height\":180,\"out\":\"${png_a1}\",\"fastReport\":true}"
+        let (r1, _) = pwe_dispatch_request(mut sess, req_a1)
+        let j1 = std.json.Value.parse(r1) catch { _ => std.json.Value.Null }
+        std.test.assert_eq("first capture ok", pww_j_bool(j1, "ok", false), true)
+        std.test.assert_eq("first capture reloaded full", pww_j_str(j1, "reloaded") ?? "", "full")
+
+        let req_b = "{\"project\":\"${dir}\",\"revision\":\"rev1\",\"stageKey\":\"sk1\",\"session\":\"s1\",\"camera\":${cam_b},\"warmup\":4,\"width\":320,\"height\":180,\"out\":\"${png_b_warm}\",\"fastReport\":true}"
+        let (r2, _) = pwe_dispatch_request(mut sess, req_b)
+        let j2 = std.json.Value.parse(r2) catch { _ => std.json.Value.Null }
+        std.test.assert_eq("second capture ok", pww_j_bool(j2, "ok", false), true)
+        std.test.assert_eq("second capture reloaded none", pww_j_str(j2, "reloaded") ?? "", "none")
+
+        let req_a2 = "{\"project\":\"${dir}\",\"revision\":\"rev1\",\"stageKey\":\"sk1\",\"session\":\"s1\",\"camera\":${cam_a},\"warmup\":4,\"width\":320,\"height\":180,\"out\":\"${png_a_warm}\",\"fastReport\":true}"
+        let (r3, _) = pwe_dispatch_request(mut sess, req_a2)
+        let j3 = std.json.Value.parse(r3) catch { _ => std.json.Value.Null }
+        std.test.assert_eq("third capture ok", pww_j_bool(j3, "ok", false), true)
+        std.test.assert_eq("third capture reloaded none", pww_j_str(j3, "reloaded") ?? "", "none")
+
+        // Force cold capture of cam_b (different stageKey bypasses warm hit) and verify bit-exact PNG bytes!
+        let req_b_cold = "{\"project\":\"${dir}\",\"revision\":\"rev1\",\"stageKey\":\"sk_cold\",\"session\":\"s1\",\"camera\":${cam_b},\"warmup\":4,\"width\":320,\"height\":180,\"out\":\"${png_b_cold}\",\"fastReport\":true}"
+        let (r4, _) = pwe_dispatch_request(mut sess, req_b_cold)
+        let j4 = std.json.Value.parse(r4) catch { _ => std.json.Value.Null }
+        std.test.assert_eq("cold capture ok", pww_j_bool(j4, "ok", false), true)
+        std.test.assert_eq("cold capture reloaded full", pww_j_str(j4, "reloaded") ?? "", "full")
+
+        let b_a1 = std.sys.Fs.read(png_a1) catch { _ => Vec.new<u8>() }
+        let b_a2 = std.sys.Fs.read(png_a_warm) catch { _ => Vec.new<u8>() }
+        let b_bw = std.sys.Fs.read(png_b_warm) catch { _ => Vec.new<u8>() }
+        let b_bc = std.sys.Fs.read(png_b_cold) catch { _ => Vec.new<u8>() }
+        assert b_a1.len() > 100u64 && b_bw.len() > 100u64
+        std.test.assert_eq("cam_a warm matches cam_a cold bit-for-bit", pe_codec.digest(b_a2.view_of()), pe_codec.digest(b_a1.view_of()))
+        std.test.assert_eq("cam_b warm matches cam_b cold bit-for-bit", pe_codec.digest(b_bw.view_of()), pe_codec.digest(b_bc.view_of()))
+    }
+}
