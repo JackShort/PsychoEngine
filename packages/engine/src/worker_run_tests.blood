@@ -239,3 +239,43 @@ test "a browser preview is waited for while it reports, and ended when it is sil
         assert all_gone(root)
     }
 }
+
+/// Listens as `listenLocal` of harness.mjs does, and answers once.
+priv const PIPE_STAND_IN: str = r##"import net from 'node:net'; import path from 'node:path'; import fs from 'node:fs'
+const file = path.join(process.argv[2], 'gpu'), windows = process.platform === 'win32', name = 'test-' + process.pid
+net.createServer(client => {
+  let text = ''
+  client.setEncoding('utf8').on('error', () => {}).on('data', part => {
+    text += part
+    if (!text.includes('\n')) return
+    const ask = JSON.parse(text)
+    if (ask.close) process.exit(0)
+    client.end(JSON.stringify({ok: true, digest: ask.mood}) + '\n')
+  })
+}).listen(windows ? '\\\\.\\pipe\\psychoengine-' + name : file, () => { if (windows) fs.writeFileSync(file, name) })
+"##
+
+test "a browser preview reaches its worker on every system" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let windows = std.os.target() is .Windows
+        let paths = std.sys.Env.var("PATH") ?? ""
+        let node = ""
+        for dir in paths.split(if windows { ";" } else { ":" }) {
+            let file = if windows { "${dir}/node.exe" } else { "${dir}/node" }
+            if node.is_empty() && is_regular_file(file) { node = file }
+        }
+        if node.is_empty() { return }
+        let root = test_folder.fresh("worker-run-pipe")
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        assert (try std.sys.Fs.write("${root}/preview.mjs", std.bytes.of_str(PIPE_STAND_IN))).is_ok()
+        let env: Vec<str> = ["PATH=${paths}"]
+        if std.sys.Env.var("SystemRoot") is .Some(folder) { env.push("SystemRoot=${folder}") }
+        let rt = BrowserPreviewRuntime {
+            node_bin: node, playwright_entry: "", chromium_bin: "", preview_mjs: "${root}/preview.mjs", child_env: env
+        }
+        match run_browser_preview_worker(rt, "${root}/work", "cap-pipe", "{\"mood\":\"found\"}", patient(20u64, 20u64)) {
+            .Ok(v) => std.test.assert_eq("answer", j_opt_str(v, "digest") ?? "", "found")
+            .Err(f) => std.test.assert_eq("fault", "${f.code}: ${f.message}", "")
+        }
+    }
+}
