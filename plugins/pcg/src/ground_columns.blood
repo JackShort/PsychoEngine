@@ -1,0 +1,107 @@
+/// The columns of a project's terrain meshes, for one evaluation of a scatter or a graph.
+///
+/// The terrain plugin prepares every terrain again for each call, so nothing is sampled one place
+/// at a time. An evaluation that needs a column it does not have goes on without it and asks for it
+/// here. Then `refill` samples all of these at once and the evaluation starts again. It draws the
+/// same random numbers each time, so the last round is as if every column had been there.
+namespace pe_pcg
+
+const NOT_SAMPLED: u32 = 0xffff_ffffu32
+
+/// The terrain meshes of a project and the way to sample them.
+pub struct GroundMeshes {
+    reader: pe_plugin.TerrainReader
+    documents: pe_codec.SortedMap<str>
+}
+
+fn GroundMeshes.clone_meshes(g: GroundMeshes) -> GroundMeshes {
+    GroundMeshes { reader: g.reader, documents: g.documents.clone_map() }
+}
+
+/// From here on, scatters and graphs of the project stand on its terrain meshes, if it has any.
+pub fn PcgProject.stand_on(mut p: PcgProject, reader: pe_plugin.TerrainReader, documents: pe_codec.SortedMap<str>) {
+    if documents.is_empty() { return }
+    p.mesh_terrain = .Meshes
+    p.ground = .Some(GroundMeshes { reader, documents: documents.clone_map() })
+}
+
+/// Some modes read only the height field of the game. Over terrain meshes without one, they would
+/// put everything at height 0.
+fn PcgProject.need_height_field(p: PcgProject, mode: str) fails { PcgError } {
+    if p.mesh_terrain is .Meshes && p.terrain.form == .Void {
+        fail pcg_err("${mode} reads only the height field of the game, and this game has terrain meshes instead. Leave ${mode} out: the placements then stand on the meshes")
+    }
+}
+
+/// The height field for a `biomeConfig` that does not bring its own.
+fn PcgProject.biome_ground(p: PcgProject, spec: std.json.Value) -> Terrain fails { PcgError } {
+    if !(jget(spec, "terrain") is .Some(.Object { .. })) { p.need_height_field("biomeConfig")? }
+    p.terrain.clone_terrain()
+}
+
+struct GroundColumns {
+    known: std.Map<u64, u32>
+    rows: Vec<Vec<pe_plugin.TerrainSurfaceSample>>
+    asked: Vec<[f32; 2]>
+    /// How many columns one slot may ask for in this round, and has asked for.
+    most: u64
+    slot_asked: u64
+}
+
+fn GroundColumns.new() -> GroundColumns {
+    GroundColumns { known: std.Map.new<u64, u32>(), rows: [], asked: [], most: 4u64, slot_asked: 0u64 }
+}
+
+/// Call it before the attempts of each slot.
+fn GroundColumns.begin_slot(mut g: GroundColumns) { g.slot_asked = 0u64 }
+
+/// Whether the slot has asked for enough. Most slots need few of their attempts.
+fn GroundColumns.slot_waits(g: GroundColumns) -> bool { g.slot_asked >= g.most }
+
+/// All surfaces at one place, the lowest first. Empty where there is no terrain, or not yet.
+fn GroundColumns.at(mut g: GroundColumns, p: PcgProject, x: f32, z: f32) -> Vec<pe_plugin.TerrainSurfaceSample> {
+    if !(p.mesh_terrain is .Meshes) { return sample_mesh_terrain_column(p.mesh_terrain, x, z) }
+    let key = (x.to_bits().to_u64() << 32u64) | z.to_bits().to_u64()
+    if (try g.known.get(key)).ok() is .Some(row) {
+        if row != NOT_SAMPLED { return [s.clone_sample() for s in g.rows[row.to_u64()]] }
+    } else {
+        let _ = g.known.insert(key, NOT_SAMPLED)
+        g.asked.push([x, z])
+    }
+    g.slot_asked += 1u64
+    []
+}
+
+/// Samples what the last round asked for. False if that was nothing, so that its result counts.
+fn GroundColumns.refill(mut g: GroundColumns, p: PcgProject) -> bool {
+    if g.asked.is_empty() { return false }
+    let .Some(ground) = p.ground else { return false }
+    let sample = ground.reader.columns
+    let found = sample(ground.documents, g.asked.view_of())
+    for at in g.asked {
+        let key = (at[0u64].to_bits().to_u64() << 32u64) | at[1u64].to_bits().to_u64()
+        let _ = g.known.insert(key, g.rows.len().to_u32())
+        g.rows.push([])
+    }
+    let first = g.rows.len() - g.asked.len()
+    for i in 0u64..min_u64(found.len(), g.asked.len()) {
+        g.rows[first + i] = [s.clone_sample() for s in found[i]]
+    }
+    g.asked = []
+    g.most *= 4u64
+    true
+}
+
+/// Evaluates the nodes in order. `space` holds the bodies of the scene, for the nodes that ask for clearance.
+@deterministic
+pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<AuthoredSpace>) -> PcgResult fails { PcgError } {
+    let ground = GroundColumns.new()
+    loop {
+        let round = try g.evaluate_round(project, space, mut ground)
+        if ground.refill(project) { continue }
+        match round {
+            .Ok(done) => return move done
+            .Err(e) => fail e
+        }
+    }
+}

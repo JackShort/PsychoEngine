@@ -150,6 +150,8 @@ Only spatial partitions overlapped by 3D modifiers allocate narrow-band 3D SDF g
 - Physical erosion & volumetric filters: `minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`, `caveInterior`, `overhang`
 - Semantic filters: `terrainMaterial`, `terrainRegion`, and `avoidRoads` (skips `roadMask > 0.25`)
 
+The `gpuPlan` and `higen` of a PCG graph and a `biomeConfig` without its own `terrain` read only the height field. In a game that has terrain meshes and no height field (`terrain.form` is `void`) they are refused.
+
 See [geometry.md](geometry.md) for scatter and PCG graph details.
 
 ---
