@@ -78,9 +78,8 @@ Guards:
          the tests that measure, in this run and in others on the same computer
        - Such a test is in a `*_tests.blood` file: a custom build has no packages for tests
  13. Non-Regression 800-LOC File-Size Ratchet:
-       - Scans every non-test, non-generated `.blood` file under `{packages, plugins, ffi, targets}`
-         (excluding `*_tests.blood`, `*_test.blood`, `tests.blood`, `/tests/`, `*_files.blood`,
-         `*_texts.blood`, `shaders_text.blood`, and `guide_text.blood`)
+       - Scans every non-test `.blood` file under `{packages, plugins, ffi, targets}`, also those that a
+         script writes (excluding `*_tests.blood`, `*_test.blood`, `tests.blood`, `/tests/`)
        - Hard-fails if any new/unlisted file exceeds 800 LOC or any legacy file grows past its
          frozen `LEGACY_MAX_FILE_LOC` ceiling (pass `--strict-file-loc` to enforce <= 800 LOC everywhere)
 """
@@ -2829,8 +2828,6 @@ def guard_card_turns(
 # ---------------------------------------------------------------------------
 
 MAX_FILE_LOC = 800
-GENERATED_BLOOD_SUFFIXES: tuple[str, ...] = ("_files.blood", "_texts.blood")
-GENERATED_BLOOD_NAMES: frozenset[str] = frozenset({"shaders_text.blood", "guide_text.blood"})
 
 # Frozen per-file LOC ceilings for pre-existing >800-LOC non-test `.blood` files.
 # Every unlisted file (including ALL newly created files and all split monoliths) has a
@@ -2933,7 +2930,6 @@ LEGACY_MAX_FILE_LOC: dict[str, int] = {
     "packages/recipe/src/stock.blood": 1042,
     "packages/render/src/actor_light.blood": 987,
     "packages/render/src/cascades.blood": 914,
-    "packages/render/src/cloud_text.blood": 1125,
     "packages/render/src/cut.blood": 1421,
     "packages/render/src/debug_draw.blood": 1043,
     "packages/render/src/decal_rows.blood": 1070,
@@ -3034,7 +3030,6 @@ LEGACY_MAX_FILE_LOC: dict[str, int] = {
     "plugins/atmosphere/src/schema.blood": 1866,
     "plugins/atmosphere/src/sim.blood": 846,
     "plugins/atmosphere/src/sky.blood": 1139,
-    "plugins/atmosphere/src/storm_text.blood": 1689,
     "plugins/atmosphere/src/weather_surface.blood": 1734,
     "plugins/audio/src/acoustics.blood": 1909,
     "plugins/audio/src/arrange.blood": 1014,
@@ -3176,7 +3171,6 @@ LEGACY_MAX_FILE_LOC: dict[str, int] = {
     "plugins/modeler/src/levels_collapse.blood": 1398,
     "plugins/modeler/src/live_hand.blood": 1346,
     "plugins/modeler/src/place.blood": 823,
-    "plugins/modeler/src/stock_source.blood": 1272,
     "plugins/modeler/src/textures.blood": 1003,
     "plugins/nanite-ext/src/nanite_assemblies.blood": 2034,
     "plugins/nanite-ext/src/nanite_tessellation.blood": 1401,
@@ -3339,10 +3333,6 @@ def _is_test_blood_file(rel: str, name: str) -> bool:
     return "tests" in rel.split("/")
 
 
-def _is_generated_blood_file(name: str) -> bool:
-    return name in GENERATED_BLOOD_NAMES or any(name.endswith(sfx) for sfx in GENERATED_BLOOD_SUFFIXES)
-
-
 def guard_file_loc_ratchet(
     root: Path,
     strict_file_loc: bool = False,
@@ -3358,7 +3348,7 @@ def guard_file_loc_ratchet(
 
     for top in SCAN_ROOTS:
         for path, rel in cache.blood_files(top, skip_target_dir=True):
-            if _is_test_blood_file(rel, path.name) or _is_generated_blood_file(path.name):
+            if _is_test_blood_file(rel, path.name):
                 continue
             scanned += 1
             loc = len(cache.read_text(path).splitlines())
@@ -4278,17 +4268,19 @@ test "a command" {
                 str(r13_leg["violations"]),
             )
 
-        # 13c. Guard 13 ignores generated (*_files.blood, *_texts.blood, shaders_text.blood) and test files
+        # 13c. Guard 13 ignores test files, and counts files that a script writes like any other
         g13_ign = tmp_root / "g13_ignored"
         files = _clean_synthetic_repo()
         big_body = "namespace world\n" + ("// big\n" * (MAX_FILE_LOC + 100))
-        files["packages/render/src/shader_files.blood"] = big_body
-        files["packages/world/src/from_texts.blood"] = big_body
-        files["plugins/vfx/src/shaders_text.blood"] = big_body
         files["packages/world/src/big_tests.blood"] = big_body
         _write_tree(g13_ign, files)
         r13_ign = guard_file_loc_ratchet(g13_ign)
-        check("g13_ignores_generated_and_test_files", r13_ign["ok"], str(r13_ign["violations"]))
+        check("g13_ignores_test_files", r13_ign["ok"], str(r13_ign["violations"]))
+        g13_gen = tmp_root / "g13_generated"
+        generated = {"packages/render/src/shader_files.blood", "packages/world/src/from_texts.blood", "plugins/vfx/src/shaders_text.blood"}
+        _write_tree(g13_gen, {**_clean_synthetic_repo(), **dict.fromkeys(generated, big_body)})
+        found = {v["file"] for v in guard_file_loc_ratchet(g13_gen)["violations"]}
+        check("g13_counts_generated_files", found == generated, str(found))
 
     passed = sum(1 for c in cases if c["ok"])
     failed = len(cases) - passed

@@ -65,23 +65,23 @@ class FileLocRatchet(unittest.TestCase):
             self.assertEqual(res_bad["violations"][0]["rule"], "legacy_file_loc_regression")
             self.assertEqual(res_bad["violations"][0]["loc"], sample_cap + 1)
 
-    def test_generated_and_test_files_are_excluded(self):
+    def test_generated_files_count_and_test_files_do_not(self):
         with tempfile.TemporaryDirectory(prefix="pe-loc-skip-") as tmp:
             root = Path(tmp)
             big = "namespace world\n" + ("// line\n" * 1000)
-            for rel in (
+            generated = [
                 "packages/render/src/shader_files.blood",
                 "packages/world/src/from_texts.blood",
+                "plugins/fluid-studio/src/guide_text.blood",
                 "plugins/vfx/src/shaders_text.blood",
-                "packages/world/src/huge_tests.blood",
-                "targets/pe/tests/helper.blood",
-            ):
+            ]
+            for rel in (*generated, "packages/world/src/huge_tests.blood", "targets/pe/tests/helper.blood"):
                 p = root / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(big, encoding="utf-8")
             res = guards.guard_file_loc_ratchet(root)
-            self.assertTrue(res["ok"], res["violations"])
-            self.assertEqual(res["stats"]["scanned_files"], 0)
+            self.assertEqual(sorted(v["file"] for v in res["violations"]), generated)
+            self.assertEqual(res["stats"]["scanned_files"], len(generated))
 
     def test_split_monoliths_are_locked_under_800_loc(self):
         for rel in (
