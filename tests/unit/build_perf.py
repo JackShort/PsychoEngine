@@ -742,12 +742,31 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
             self.assertIn("packages/pe-script", plan["testTargets"])
             self.assertIn("packages/pe-script/src/compile.blood", plan["testTargets"])
             self.assertEqual(plan["lintFiles"], ["packages/pe-script/src/compile.blood"])
-            # Shaders map to their generated .blood embeds.
+            # Shaders map to their generated .blood embeds (falling back to shader_files.blood when unsplit).
             self.assertIn("packages/render/src/shader_files.blood", plan["testTargets"])
             self.assertIn("packages/world/src/game_material_texts.blood", plan["testTargets"])
             self.assertIn("packages/render/src/particle_shader_files.blood", plan["testTargets"])
             self.assertIn("plugins/vfx/src/shader_files.blood", plan["testTargets"])
             self.assertIn("plugins/vegetation/src/pressure_shaders.blood", plan["testTargets"])
+            # When split per-shader files exist in pe-render-shaders, map directly to those leaf files.
+            for rel in (
+                "packages/pe-render-shaders/package.blood",
+                "packages/pe-render-shaders/src/wgsl_main.blood",
+                "packages/pe-render-shaders/src/wgsl_main_part_0.blood",
+                "packages/pe-render-shaders/src/particle_particles.blood",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("", encoding="utf-8")
+            split_plan = changed_targets.plan_changed_targets(
+                root,
+                ["packages/render/shaders/main.wgsl", "plugins/vfx/shaders/particles.wgsl"],
+                base_ref="origin/main",
+            )
+            self.assertIn("packages/pe-render-shaders/src/wgsl_main.blood", split_plan["testTargets"])
+            self.assertIn("packages/pe-render-shaders/src/wgsl_main_part_0.blood", split_plan["testTargets"])
+            self.assertIn("packages/pe-render-shaders/src/particle_particles.blood", split_plan["testTargets"])
+            self.assertNotIn("packages/render/src/shader_files.blood", split_plan["testTargets"])
             # Native FFI C++ maps to ffi/wgpu package + non-test .blood entry points.
             self.assertIn("ffi/wgpu", plan["testTargets"])
             self.assertIn("ffi/wgpu/raw.blood", plan["testTargets"])

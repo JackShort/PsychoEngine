@@ -129,6 +129,7 @@ run_dev() {
     esac
     shift
   done
+  python3 -B "$ROOT/scripts/native_libraries.py"
   "$ROOT/scripts/wgpu.sh"
   echo "==> [dev] venom load --stage-only + check --all-errors (--slot test)"
   run_venom_slot test load --stage-only .
@@ -282,7 +283,8 @@ run_changed() {
 
   if [ "$target_count" -gt 0 ] || [ "$lint_count" -gt 0 ]; then
     require_venom
-    "$ROOT/scripts/wgpu.sh"
+    python3 -B "$ROOT/scripts/native_libraries.py"
+  "$ROOT/scripts/wgpu.sh"
     echo "==> [changed] venom load --stage-only + check --all-errors (packages, plugins, ffi, targets)"
     run_venom_slot test load --stage-only .
     run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
@@ -373,6 +375,7 @@ run_fast() {
     echo "error: scripts/venom.pin and VENOM_TOOLCHAIN in packages/pe-script name different versions" >&2
     exit 1
   }
+  python3 -B "$ROOT/scripts/native_libraries.py"
   "$ROOT/scripts/wgpu.sh"
   echo "==> [fast] venom load --stage-only + check --all-errors (packages, plugins, ffi, targets)"
   run_venom_slot test load --stage-only .
@@ -464,6 +467,7 @@ run_fast() {
 
 run_verify() {
   require_venom
+  python3 -B "$ROOT/scripts/native_libraries.py"
   "$ROOT/scripts/wgpu.sh"
   echo "==> [verify] venom test --release packages/pe-verify packages/pe-examples packages/pe-kits"
   run_venom_slot test test --release --timeout=300 \
@@ -677,7 +681,8 @@ run_headless() {
 run_gpu() {
   if [ "${PE_SKIP_GPU_BENCH:-0}" != "1" ]; then
     require_venom
-    "$ROOT/scripts/wgpu.sh"
+    python3 -B "$ROOT/scripts/native_libraries.py"
+  "$ROOT/scripts/wgpu.sh"
     echo "==> [gpu] venom test --release --tag gpu-bench (workspace)"
     run_venom_slot test test --release --timeout=300 --tag gpu-bench \
       packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker

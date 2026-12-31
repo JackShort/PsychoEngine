@@ -152,16 +152,36 @@ def plan_changed_targets(
                 test_targets.add(pkg)
         elif rel.endswith(".wgsl"):
             check_shaders = True
-            if rel.startswith("packages/world/shaders/"):
+            stem = Path(rel).stem
+            if rel.startswith("packages/render/shaders/"):
+                shader_dir = root / "packages/pe-render-shaders/src"
+                hits = [p.relative_to(root).as_posix() for p in sorted(shader_dir.glob(f"wgsl_{stem}*.blood"))] if shader_dir.is_dir() else []
+                if hits:
+                    test_targets.update(hits)
+                else:
+                    _add_if_file(root, test_targets, "packages/render/src/shader_files.blood")
+            elif rel.startswith("packages/world/shaders/illumination/"):
+                if not _add_if_file(root, test_targets, f"packages/pe-render-shaders/src/wgsl_world_{stem}.blood"):
+                    _add_if_file(root, test_targets, "packages/world/src/game_material_texts.blood")
+            elif rel.startswith("packages/world/shaders/"):
                 _add_if_file(root, test_targets, "packages/world/src/game_material_texts.blood")
             elif rel.startswith("plugins/vegetation/shaders/pressure/"):
                 _add_if_file(root, test_targets, "plugins/vegetation/src/pressure_shaders.blood")
             elif rel.startswith("plugins/vfx/shaders/"):
                 check_particle_shaders = True
-                _add_if_file(root, test_targets, "packages/render/src/particle_shader_files.blood")
+                shader_dir = root / "packages/pe-render-shaders/src"
+                hits = [p.relative_to(root).as_posix() for p in sorted(shader_dir.glob(f"particle_{stem}*.blood"))] if shader_dir.is_dir() else []
+                if hits:
+                    test_targets.update(hits)
+                else:
+                    _add_if_file(root, test_targets, "packages/render/src/particle_shader_files.blood")
                 _add_if_file(root, test_targets, "plugins/vfx/src/shader_files.blood")
             elif pkg:
-                if not _add_if_file(root, test_targets, f"{pkg}/src/shader_files.blood"):
+                src_dir = root / pkg / "src"
+                hits = [p.relative_to(root).as_posix() for p in sorted(src_dir.glob(f"wgsl_{stem}*.blood"))] if src_dir.is_dir() else []
+                if hits:
+                    test_targets.update(hits)
+                elif not _add_if_file(root, test_targets, f"{pkg}/src/shader_files.blood"):
                     test_targets.add(pkg)
         elif rel.startswith("ffi/") and pkg and rel.endswith(NATIVE_FFI_EXTS):
             test_targets.add(pkg)

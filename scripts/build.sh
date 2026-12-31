@@ -181,6 +181,10 @@ for lib_path in (
     root / "ffi/wgpu/lib/pe_wgpu.lib",
     root / "ffi/codecs/vendor" / host_plat / "lib/libmeshoptimizer.a",
     root / "ffi/codecs/vendor" / host_plat / "lib/meshoptimizer.lib",
+    root / "ffi/codecs/vendor" / host_plat / "lib/libufbx.a",
+    root / "ffi/codecs/vendor" / host_plat / "lib/ufbx.lib",
+    root / "ffi/codecs/vendor" / host_plat / "lib/libminiaudio.a",
+    root / "ffi/codecs/vendor" / host_plat / "lib/miniaudio.lib",
 ):
     if lib_path.is_file():
         st = lib_path.stat()

@@ -1,0 +1,421 @@
+/// Concrete frame-draw finish phases for `Painter.draw_deformed_ext<E>` (split from `painter_phases.blood`).
+namespace pe_render
+
+@inline(never)
+fn Painter.draw_phase_shadows_to_forward(
+    mut t: Painter,
+    mut k: Keeper,
+    mut ds: DrawFrameState,
+    p: Picture,
+    how: Onset,
+    ext_shadow: ExtShadowStatus,
+    sh_leases: i64,
+    sh_disp: u32,
+) -> Option<gpu.Fence> fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let ext_shadow_handled = ext_shadow is .Handled
+    match ext_shadow {
+        .Handled => {
+            t.extras.spine.record_executed(.DirectLight, "vsm_shadows", "game.json", "shadow_mode", true, k.dev.leases.live_count().to_i64() - sh_leases, std.u32.saturating_sub(ds.e.stream.compute_dispatches, sh_disp), 0u32)
+        }
+        .Fallback => {
+            t.extras.spine.record_skipped(.DirectLight, "vsm_shadows", "provider_fallback", "game.json", "shadow_mode", t.shadow_mode == .Vsm)
+        }
+        .NotAttempted => {
+            if !ds.secondary {
+                t.extras.spine.record_skipped(.DirectLight, "vsm_shadows", if t.shadow_mode == .Vsm { "gated" } else { "csm_default" }, "game.json", "shadow_mode", t.shadow_mode == .Vsm)
+            }
+        }
+    }
+    let skip_csm_sun = !ds.secondary && !ds.ids && !how.unseen && ext_shadow_handled
+    let skip_lamp_shadows = !ds.secondary && !ds.ids && !how.unseen && should_skip_mapped_lamp_shadows_for(t, p, ds.ext_replaces_direct_lamps)
+    if !ds.follower { draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, ds.state_wind, mut ds.e, skip_csm_sun, skip_lamp_shadows) }
+    if !ds.follower { t.journal.shadows(t.light) }
+    if !ds.ids {
+        t.air.record_hidden(mut ds.e)
+        t.journal.add(.Refine)
+        t.scenery.refine(mut k, mut ds.e, t.frame, t.air.hidden(), true, p.cluster_depth)?
+    }
+    if ds.moves && !ds.ids {
+        t.scene[0u64].cull(mut k, mut ds.e, t.frame, t.air.hidden(), true, p.cluster_depth)?
+        t.scene[0u64].ask(mut ds.e)
+        t.record_visibility(mut k, mut ds.e)?
+        if t.visibility_drawn { t.journal.add(.VisRaster) }
+        t.draw_late(mut ds.e)
+        let before_custom = ds.e.stream.cmd_count
+        t.scene[0u64].write_surfaces(mut ds.e, t.canvas.depth, t.feedback_view)
+        if before_custom != ds.e.stream.cmd_count { t.journal.add(.CustomGbuf) }
+    }
+    if !ds.secondary && !ds.ids && !how.unseen {
+        t.record_w10_vis_binned(mut k, mut ds.e, p)?
+    }
+    if !ds.follower && ds.toggles.ddgi {
+        let before_light = ds.e.stream.compute_dispatches
+        t.light.bounced.record(mut k.dev, mut ds.e, t.bounce)?
+        if before_light != ds.e.stream.compute_dispatches { t.journal.add(.Bounce) }
+        if !ds.secondary {
+            t.extras.spine.record_executed(.IndirectGI, "gi10_ddgi", "default", "ddgi", true, 0i64, std.u32.saturating_sub(ds.e.stream.compute_dispatches, before_light), 0u32)
+        }
+    } else if !ds.secondary {
+        t.extras.spine.record_skipped(.IndirectGI, "gi10_ddgi", if ds.toggles.ddgi { "follower_view" } else { "toggle_off" }, "default", "ddgi", ds.toggles.ddgi)
+    }
+    t.extras.last_quality = ds.q
+    t.extras.last_sun_near = ds.ask_near_width
+    if how.unseen {
+        t.extras.last_glossy_drawn = false
+        t.last = std.mem.replace(mut ds.f, FrameBlock { bytes: Vec.new<u8>() })
+        t.lit = t.lit.saturating_add(1u32)
+        return .Some(k.submit(ds.e)?)
+    }
+    if ds.moves && !ds.ids { t.scene[0u64].light_surfaces(mut ds.e, t.canvas.depth) }
+    if !ds.secondary {
+        if ds.toggles.fog {
+            t.air.record_air(mut ds.e, ds.f, ds.turn)
+            if ds.f.has_air() { t.journal.add(.Volume) }
+            t.keep_view_air(mut ds.e, ds.f, ds.turn)
+        }
+    }
+    ds.before_fwd_draws = ds.e.stream.draw_calls
+    .None
+}
+
+@inline(never)
+fn Painter.draw_forward_opaque_pass(mut t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
+    let c = t.canvas
+    let formats = t.signals.formats()
+    let into: Vec<pe_gpu_abi.PassColor> = [pe_gpu_abi.PassColor { view: c.color.id }, pe_gpu_abi.PassColor { view: c.motion.id }]
+    for i in 0u64..c.more.len() {
+        let is_tag = formats[i + 2u64] == pe_gpu_abi.FMT_R32UINT
+        let load = if is_tag { pe_gpu_abi.LOAD_KEEP } else { pe_gpu_abi.LOAD_CLEAR }
+        into.push(pe_gpu_abi.PassColor { view: c.more[i].id, load })
+    }
+    e.begin_wide_pass("sky and forward", into.view_of(), .Some(pe_gpu_abi.PassDepth { view: c.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
+    t.draw_scenery(mut e)
+    for i in 0u64..t.surfaces.models.len() {
+        let (program, pipeline, group) = t.surfaces.models[i]
+        t.crowd.draw(mut e, pipeline, group, t.crowd.draws.view_of(), |r: Run| r.program == program)
+    }
+    if !t.scene.is_empty() { t.scene[0u64].draw_lit(mut e) }
+    t.resolve_visibility(mut e)
+    t.draw_far_field(mut e)
+    let (sky, sky_group) = t.sky
+    e.set_render_pipeline(sky)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sky_group, [])
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+}
+
+@inline(never)
+fn Painter.draw_phase_after_forward_draw(mut t: Painter, ds: DrawFrameState) {
+    t.journal.add(.Forward)
+    if !ds.secondary {
+        t.extras.spine.record_executed(.DirectLight, "forward_direct", "default", "lamps", ds.toggles.lamps, 0i64, 0u32, std.u32.saturating_sub(ds.e.stream.draw_calls, ds.before_fwd_draws))
+    }
+}
+
+@inline(never)
+fn Painter.draw_phase_post_forward(
+    mut t: Painter,
+    mut k: Keeper,
+    mut ds: DrawFrameState,
+) fails { pe_gpu_abi.AbiError } {
+    if !ds.q.offline && !ds.secondary && t.feedback_view is .Some(fb) {
+        if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut ds.e, fb, t.drawn)? }
+    }
+    let before_glow = ds.e.stream.cmd_count
+    if !ds.q.offline && !ds.secondary && t.smooth.is_temporal() && !ds.ext_wants_bloom { t.finish.glow(mut k, mut ds.e, ds.f, ds.turn, t.shown_before())? }
+    if before_glow != ds.e.stream.cmd_count { t.journal.add(.Glow) }
+    let before_glossy = ds.e.stream.cmd_count
+    let before_glossy_disp = ds.e.stream.compute_dispatches
+    if ds.glossy && ds.toggles.traces { if t.glossy is .Some(both) { both.1.record(mut ds.e, both.0, ds.turn, t.canvas.color) } }
+    if before_glossy != ds.e.stream.cmd_count {
+        t.journal.add(.Glossy)
+        if !ds.secondary {
+            t.extras.spine.record_executed(.Reflections, "glossy_reflections", "default", "traces", ds.toggles.traces, 0i64, std.u32.saturating_sub(ds.e.stream.compute_dispatches, before_glossy_disp), 0u32)
+        }
+    } else if !ds.secondary {
+        t.extras.spine.record_skipped(.Reflections, "glossy_reflections", if !ds.toggles.traces { "toggle_off" } else { "inactive" }, "default", "traces", ds.toggles.traces)
+    }
+    if !ds.secondary && !ds.ids {
+        let hair_disp = t.extras.last_opaque_plugin_dispatches
+        let hair_draws = t.extras.last_opaque_plugin_draws
+        if ds.toggles.hair_groom && (hair_disp > 0u32 || hair_draws > 0u32) {
+            t.extras.spine.record_executed(.Hair, "hair_groom_resolve", "plugin", "hair_groom", true, 0i64, hair_disp, hair_draws)
+        } else {
+            t.extras.spine.record_skipped(.Hair, "hair_groom_resolve", if ds.toggles.hair_groom { "no_provider" } else { "toggle_off" }, "toggle", "hair_groom", ds.toggles.hair_groom)
+        }
+    }
+}
+
+@inline(never)
+fn Painter.draw_phase_compose(
+    mut t: Painter,
+    mut k: Keeper,
+    mut ds: DrawFrameState,
+    p: Picture,
+    ext_sss_handled: bool,
+) fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
+    if ext_sss_handled {
+        t.extras.skin.last_active = true
+    } else {
+        t.record_skin_diffusion(mut k, mut ds.e, ds.spread_skin)?
+    }
+    if ds.before_skin != ds.e.stream.cmd_count || ext_sss_handled { t.journal.add(.Subsurface) }
+    if ds.ids { t.glass.rest(mut ds.e) } else { t.draw_clear(mut k, mut ds.e, t.surfaces.absent, ds.q.has(SHADE_REFRACTION))? }
+    t.contact.record(mut ds.e)
+    t.journal.add(.Occlusion)
+    if !ds.secondary && ds.toggles.ddgi && t.near is .Some(near) && frame_word_at(ds.f, OFF_FRAME_SETTINGS + 12u64) != 3u32 && p.debug == 0u32 { near.record(mut ds.e, ds.turn) }
+    let before_clouds = ds.e.stream.compute_dispatches
+    if ds.toggles.clouds { t.air.record_clouds(mut ds.e, ds.f, ds.turn) }
+    if before_clouds != ds.e.stream.compute_dispatches { t.journal.add(.Clouds) }
+    if !ds.secondary {
+        if ds.toggles.clouds || ds.toggles.fog {
+            t.extras.spine.record_executed(.Translucency, "atmosphere_fog_clouds", "default", "clouds", ds.toggles.clouds || ds.toggles.fog, 0i64, std.u32.saturating_sub(ds.e.stream.compute_dispatches, before_clouds), 1u32)
+        } else {
+            t.extras.spine.record_skipped(.Translucency, "atmosphere_fog_clouds", "toggle_off", "default", "clouds", false)
+        }
+    }
+    let flies = !t.particles.is_empty()
+    let before_particles = ds.e.stream.compute_dispatches
+    if flies {
+        if ds.secondary { t.rebind_particles(mut k)? }
+        if ds.secondary || (t.seats.active ?? 0u64) > 0u64 {
+            t.particles[0u64].draw_again(mut k, mut ds.e)?
+        } else { t.particles[0u64].move_all(mut k, mut ds.e)? }
+    }
+    if before_particles != ds.e.stream.compute_dispatches { t.journal.add(.Particles) }
+    let apart = !ds.q.offline && t.smooth.is_temporal()
+    ds.apart = apart
+    if !t.gas.is_empty() {
+        let reads = GasReads.of(t)
+        t.gas[0u64].prepare(mut k, p, reads, apart)?
+    }
+    let use_w12_compose = !ds.secondary && !ds.ids
+        && (t.last_ext_compose.direct_view != 0u32 || t.last_ext_compose.indirect_view != 0u32 || t.last_mega_fog_used)
+    if use_w12_compose {
+        t.prepare_w12_compose(mut k, ds.toggles.ddgi)?
+    }
+    let (compose, joined, joined_more) = t.compose
+    t.journal.add(.Compose)
+    let compose_live = if use_w12_compose { compose } else { t.lookup_live_compose_pso(compose) }
+    ds.e.begin_wide_pass("contact, atmosphere, water and particles", [pe_gpu_abi.PassColor { view: t.canvas.composed.id }], .None, pe_gpu_abi.PassExtra {})
+    if use_w12_compose {
+        if t.w12_compose_pipe is .Some(w12_pipe) && t.w12_compose_g0 is .Some(w12_g0) && t.w12_compose_g1 is .Some(w12_g1) {
+            ds.e.set_render_pipeline(w12_pipe)
+            ds.e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, w12_g0[ds.turn], [])
+            ds.e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, w12_g1, [])
+            ds.e.draw(3u32, 1u32, 0u32, 0u32)
+        } else {
+            ds.e.set_render_pipeline(compose_live)
+            ds.e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, joined[ds.turn], [])
+            ds.e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
+            ds.e.draw(3u32, 1u32, 0u32, 0u32)
+        }
+    } else {
+        ds.e.set_render_pipeline(compose_live)
+        ds.e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, joined[ds.turn], [])
+        ds.e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
+        ds.e.draw(3u32, 1u32, 0u32, 0u32)
+    }
+    if !ds.secondary { t.record_display_override_picture(mut ds.e) }
+    if !apart && !t.gas.is_empty() { t.gas[0u64].draw(mut ds.e) }
+    if !apart && flies && t.particles[0u64].card.any() { t.particles[0u64].draw_within(mut ds.e) }
+    ds.e.end_render_pass()
+}
+
+@inline(never)
+fn Painter.draw_phase_secondary_finish(
+    mut t: Painter,
+    mut k: Keeper,
+    move ds: DrawFrameState,
+) -> gpu.Fence fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.target_plan is .Some(plan) {
+        let shown = ds.turn
+        if plan.taa {
+            cover(mut ds.e, "secondary temporal", t.together.0, [t.together.1[ds.turn]], t.canvas.history[ds.turn])
+            if ds.apart && t.draw_apart(mut k, mut ds.e, ds.turn)? {
+                shown = t.aloft[0u64].lay(mut ds.e, t.layers[0u64], ds.turn)
+            }
+        }
+        if t.atlas is .Some(a) { a.resolve(mut ds.e, plan, shown) }
+    }
+    t.last = move ds.f
+    t.settled = t.settled.saturating_add(1u32)
+    k.submit(ds.e)?
+}
+
+@inline(never)
+fn Painter.draw_phase_post_linear(
+    mut t: Painter,
+    mut k: Keeper,
+    mut ds: DrawFrameState,
+    p: Picture,
+) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.extras.screen.programs is .Some(sp) {
+        sp.record(mut ds.e)
+        if !sp.over_budget() { for i in 0u64..sp.graph.passes.len() { t.journal.add(.Program(i.to_u32())) } }
+        if !sp.over_budget() && !sp.graph.passes.is_empty() { t.extras.last_passes.push("screen programs") }
+    }
+    let laid = false
+    if ds.apart { laid = t.draw_apart(mut k, mut ds.e, ds.turn)? }
+    else if !t.aloft.is_empty() { t.aloft[0u64].rest() }
+    if laid { t.journal.add(.ParticleLayer) }
+    ds.laid = laid
+    if t.present_to_swapchain && !ds.secondary && t.seats.active is .None && !ds.q.offline && p.debug == 0u32 {
+        ds.e.scene_ready()
+    }
+    if t.record_display_override_resolve(mut ds.e, t.canvas.history[ds.turn]) {
+        t.journal.add(.PathResolve)
+        t.extras.spine.record_executed(.Upscale, "path_resolve", "default", "path_shown", true, 0i64, 0u32, 1u32)
+        return true
+    }
+    false
+}
+
+@inline(never)
+fn Painter.draw_phase_resolve_develop(
+    mut t: Painter,
+    mut k: Keeper,
+    mut ds: DrawFrameState,
+    how: Onset,
+    source: ResolveSource,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if source is .Override {
+        // Already resolved by display override.
+    } else if source is .ExtUpscaler {
+        t.journal.add(if ds.apart { .Temporal } else { .Spatial })
+        t.last_upscaler_used = true
+        t.extras.last_passes.push("ext upscaler")
+        t.extras.spine.record_executed(.Upscale, "ext_upscaler", "plugin", "upscaler_provider", true, 0i64, 1u32, 0u32)
+    } else if ds.apart {
+        let (together, history) = t.together
+        let is_upscaling = (t.drawn[0u64].to_f32() / t.shown[0u64].to_f32()) < 0.99f32
+        let rkind = if is_upscaling { ResolvePsoKind.TemporalUpscale } else { ResolvePsoKind.TemporalNative }
+        let together_live = t.lookup_live_resolve_pso(rkind, together)
+        t.journal.add(.Temporal)
+        cover(mut ds.e, "motion reprojection and upscale", together_live, [history[ds.turn]], t.canvas.history[ds.turn])
+        t.extras.spine.record_executed(.Upscale, "tsr_resolve", "default", "temporal", true, 0i64, 0u32, 1u32)
+    } else {
+        let (alone, group) = t.alone
+        let alone_live = t.lookup_live_resolve_pso(.Spatial, alone)
+        t.journal.add(.Spatial)
+        cover(mut ds.e, "spatial resolve", alone_live, [group], t.canvas.history[ds.turn])
+        t.extras.spine.record_executed(.Upscale, "spatial_resolve", "default", "spatial", true, 0i64, 0u32, 1u32)
+    }
+    let display = !ds.q.offline || how.read
+    let aloft = ds.laid && display && !ds.q.offline && !how.draws_overlay && t.finish.is_done(ds.f)
+        && !t.present_to_swapchain && !t.finish.hdr10_direct && !ds.toggles.hdr10_display && !ds.ext_wants_bloom && t.seats.active is .None
+    let from = ds.turn
+    if ds.laid && !aloft {
+        from = t.aloft[0u64].lay(mut ds.e, t.layers[0u64], ds.turn)
+        t.journal.add(.ParticleOverlay)
+    }
+    t.last_shown_turn = from
+    let resolved = from
+    if display && !aloft {
+        let before_dev = ds.e.stream.draw_calls
+        if !ds.ext_wants_bloom && ds.f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
+        resolved = t.finish.develop(mut k, mut ds.e, ds.f, from)?
+        t.extras.spine.record_executed(.PostToneMap, "aces2_agx_lut_optics", "default", "post_tonemap", true, 0i64, 0u32, std.u32.saturating_sub(ds.e.stream.draw_calls, before_dev))
+    } else {
+        t.extras.spine.record_skipped(.PostToneMap, "aces2_agx_lut_optics", if !display { "offline" } else { "present_aloft" }, "default", "post_tonemap", display)
+    }
+    let image = t.canvas.history_images[from]
+    let overlay_view = t.canvas.history[from]
+    if resolved == 2u64 && t.finish.lens is .Some(work) {
+        image = work.images[0u64]
+        overlay_view = work.blurred
+    }
+    t.last_ext_bloom_view_id = 0u32
+    ds.display = display
+    ds.aloft = aloft
+    ds.from = from
+    ds.resolved = resolved
+    ds.image = image
+    ds.overlay_view = overlay_view
+    ds.ext_bloom_view_id = 0u32
+}
+
+@inline(never)
+fn Painter.draw_phase_after_ext_bloom(
+    mut t: Painter,
+    mut k: Keeper,
+    mut ds: DrawFrameState,
+    ext_bloom_view_id: u32,
+) fails { pe_gpu_abi.AbiError } {
+    ds.ext_bloom_view_id = ext_bloom_view_id
+    if ext_bloom_view_id != 0u32 {
+        t.last_ext_bloom_view_id = ext_bloom_view_id
+        t.last_ext_bloom_size = t.shown
+        ds.overlay_view = pe_gpu_abi.ImageView { id: ext_bloom_view_id, lease: ds.overlay_view.lease }
+    } else if ds.fft_grade_bloom > 0.0f32 {
+        let d3 = ds.f.row_at(OFF_FRAME_DISPLAY + 48u64)
+        ds.f.row(OFF_FRAME_DISPLAY + 48u64, pe_math.vec4(d3.x, d3.y, ds.fft_grade_bloom, d3.w))
+        t.frame_mirror.send(mut k.dev, t.frame, ds.f.bytes.view_of())?
+        t.finish.bloom.record(mut ds.e, ds.resolved)
+        t.journal.add(.Bloom)
+    }
+}
+
+@inline(never)
+fn Painter.draw_phase_present_finish(
+    mut t: Painter,
+    mut k: Keeper,
+    move ds: DrawFrameState,
+    p: Picture,
+    how: Onset,
+) -> gpu.Fence fails { KeepError, pe_gpu_abi.AbiError } {
+    let prev_hdr10_direct = t.finish.hdr10_direct
+    let skip_sdr_swapchain = false
+    {
+        defer { t.finish.hdr10_direct = prev_hdr10_direct }
+        if ds.display && t.present_to_swapchain && ds.toggles.hdr10_display && !t.finish.hdr10_direct {
+            t.finish.hdr10_direct = true
+        }
+        if ds.display {
+            t.record_w10_hdr10_display(mut k, mut ds.e, ds.overlay_view)?
+        } else {
+            t.extras.spine.record_skipped(.DisplayEncode, "hdr10_display", "offline", "toggle", "hdr10_display", ds.toggles.hdr10_display)
+        }
+        if ds.display && t.present_to_swapchain && t.finish.hdr10_direct && t.extras.w10.last_hdr10_used {
+            t.hdr10_swapchain_frame = t.count
+        }
+        skip_sdr_swapchain = ds.display && t.present_to_swapchain && (t.finish.hdr10_direct || ds.toggles.hdr10_display)
+    }
+    if ds.aloft && !skip_sdr_swapchain {
+        t.aloft[0u64].present(mut ds.e, t.layers[0u64], t.canvas.shown.id, ds.turn)
+        t.journal.add(.PresentAloft)
+        t.extras.spine.record_executed(.DisplayEncode, "sdr_present_aloft", "default", "present", true, 0i64, 0u32, 1u32)
+    } else if ds.display && !skip_sdr_swapchain {
+        let _ = t.lookup_live_present_pso(t.finish.present)
+        t.journal.add(.Present)
+        let target_view = if t.present_to_swapchain {
+            pe_gpu_abi.ImageView { id: 0u32, lease: t.canvas.shown.lease }
+        } else {
+            t.picture_view()
+        }
+        let seat_port: Option<[u32; 4]> = match t.seats.active { .Some(i) => .Some(t.seats.screens[i].size.port), .None => .None }
+        let seat_keep = match t.seats.active { .Some(i) => i > 0u64, .None => false }
+        if ds.ext_bloom_view_id != 0u32 && ds.ext_bloom_view_id != t.canvas.history[ds.from].id {
+            t.transfer_ext_bloom_present(mut k, mut ds.e, ds.overlay_view, target_view, seat_port, seat_keep)?
+        } else {
+            t.finish.transfer(mut ds.e, target_view, ds.resolved, seat_port, seat_keep)
+        }
+        t.extras.spine.record_executed(.DisplayEncode, "sdr_present", "default", "present", true, 0i64, 0u32, 1u32)
+    } else if skip_sdr_swapchain {
+        t.journal.add(.Present)
+        t.extras.spine.record_skipped(.DisplayEncode, "sdr_present", "hdr10_direct", "toggle", "hdr10_display", true)
+    }
+    t.keep_view(mut k, mut ds.e, ds.turn, ds.laid)?
+    if how.read { t.read(mut k, mut ds.e)? }
+    if t.extras.display_override.armed { t.extras.display_override.armed_drawn = true }
+    t.extras.last_quality = ds.q
+    t.extras.last_glossy_drawn = ds.glossy
+    t.extras.last_sun_near = ds.ask_near_width
+    if !ds.secondary {
+        t.prev_lens = .Some(Lens { width: t.drawn[0u64], height: t.drawn[1u64], ..p.lens })
+    }
+    t.last = move ds.f
+    t.settled += 1u32
+    t.lit = t.lit.saturating_add(1u32)
+    k.submit(ds.e)?
+}
