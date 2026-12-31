@@ -98,6 +98,11 @@ priv fn hook_session_pre_script(
     .Ok(move frame_json)
 }
 
+priv fn answer_scene_query(mut set: PeWorldPluginSet, args_json: str, at: world.PluginTick, mut play: world.Arcade) -> Result<str, str> {
+    let query = std.json.Value.parse(args_json) catch { _ => return .Err("a query of the scene is no JSON") }
+    play.script_scene(mut set, at, query)
+}
+
 priv fn hook_session_command(
     handle: u64,
     plugin_id: str,
@@ -107,6 +112,12 @@ priv fn hook_session_command(
     seed: u32,
     play: world.Arcade,
 ) -> Result<engine.WorldPluginStepOut, str> {
+    if handle == 0u64 && method == "scene" {
+        let out_play = play.clone()
+        let none = PeWorldPluginSet.with_filter(PluginFilter { bits: 0u64 })
+        let answer = answer_scene_query(mut none, args_json, pe_plugin_tick(tick, seed, out_play), mut out_play)?
+        return .Ok(engine.WorldPluginStepOut { states_json: "", play: move out_play, extra_json: move answer })
+    }
     let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
         return .Err("stale world plugin session handle")
     }
@@ -157,41 +168,9 @@ priv fn hook_session_command(
                 extra_json: ""
             })
         }
-        if method == "npc_finish" {
-            let hits_json = "{}"
-            if !set.slots.is_empty() && set.slots[0u64].npc is .Some(_) {
-                let npc_changes = ""
-                let queries_j = ""
-                let pre_sensed = false
-                if (try std.json.Value.parse(args_json)) is .Ok(av) {
-                    if av.get_view("preSensed") is .Some(.Bool { value }) { pre_sensed = value }
-                    if av.get_view("npcChanges") is .Some(.Str { value }) { npc_changes = value.clone() }
-                    if av.get_view("queries") is .Some(.Str { value }) { queries_j = value.clone() }
-                }
-                if pre_sensed {
-                    let trimmed_ch = npc_changes.trim()
-                    let batch_json = if !trimmed_ch.is_empty() && trimmed_ch != "null" { trimmed_ch } else { "{}" }
-                    let has_plan = match set.slots[0u64].npc {
-                        .Some(st) => {
-                            let sv = st.view()
-                            let tv = sv.tables.view()
-                            tv.plan is .Some(_)
-                        }
-                        .None => false
-                    }
-                    if has_plan {
-                        let _ = world.PluginSet.command(
-                            mut set, "npc", "commit", batch_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
-                        )?
-                    }
-                }
-                hits_json = evaluate_npc_spots_queries(set, queries_j, at, out_play)?
-            }
-            return .Ok(engine.WorldPluginStepOut {
-                states_json: ""
-                play: move out_play
-                extra_json: move hits_json
-            })
+        if method == "scene" {
+            let answer = answer_scene_query(mut set, args_json, at, mut out_play)?
+            return .Ok(engine.WorldPluginStepOut { states_json: "", play: move out_play, extra_json: move answer })
         }
         return .Err("unknown internal plugin command ${method}")
     }

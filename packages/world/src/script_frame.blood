@@ -201,16 +201,22 @@ fn ParamStore.fill_values(store: ParamStore, mut seen: ScriptSeen) {
     if !triggers.is_empty() { seen.values.push(SeenValue { area: pe.VALUE_TRIGGERS, key: "", data: move triggers }) }
 }
 
-priv fn normalize_hits_array_json(hits_json: str) -> str {
+/// The answers to the queries by name: each for `f.result`, and the hits of all of them in one list for
+/// `f.hits`. There `id` and `query` are the name of the query, and `actor` is what it struck.
+priv fn see_answers(hits_json: str, mut seen: ScriptSeen) {
     let trimmed = hits_json.trim()
-    if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" { return "" }
-    if trimmed.starts_with("[") { return trimmed.clone() }
-    let .Ok(.Object { keys, values }) = json_parse(trimmed) else { return "" }
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" { return }
+    if trimmed.starts_with("[") {
+        seen.values.push(SeenValue { area: pe.VALUE_HITS, key: "", data: trimmed.clone() })
+        return
+    }
+    let .Ok(.Object { keys, values }) = json_parse(trimmed) else { return }
     let jb = JsonBuf.with_capacity(trimmed.len() + 64u64)
     jb.push_byte(91u8)
     let first = true
     for i in 0u64..keys.len() {
         let qname = keys[i]
+        seen.values.push(SeenValue { area: pe.VALUE_RESULTS, key: qname.clone(), data: std.json.encode<std.json.Value>(values[i]) })
         match values[i] {
             .List { items } => {
                 for hi in 0u64..items.len() {
@@ -220,10 +226,11 @@ priv fn normalize_hits_array_json(hits_json: str) -> str {
                         .Object { keys: hk, values: hv } => {
                             jb.push_raw("{\"id\":")
                             jb.push_str(qname)
+                            jb.push_raw(",\"query\":")
+                            jb.push_str(qname)
                             for fi in 0u64..hk.len() {
-                                if hk[fi] == "id" { continue }
                                 jb.push_byte(44u8)
-                                jb.push_key(hk[fi])
+                                jb.push_key(if hk[fi] == "id" { "actor" } else { hk[fi] })
                                 jb.push_raw(std.json.encode<std.json.Value>(hv[fi]))
                             }
                             jb.push_byte(125u8)
@@ -236,7 +243,7 @@ priv fn normalize_hits_array_json(hits_json: str) -> str {
         }
     }
     jb.push_byte(93u8)
-    if first { "" } else { jb.into_str() }
+    if !first { seen.values.push(SeenValue { area: pe.VALUE_HITS, key: "", data: jb.into_str() }) }
 }
 
 /// Populates every field of `ScriptSeen` per `docs/scripts-in-the-world.md` Section 2 before
@@ -454,10 +461,7 @@ priv fn Arcade.read_script_frame_core(
     }
     a.runtime.sequences.script_rows(mut seen)
     // 16. VALUE_HITS
-    let norm_hits = normalize_hits_array_json(a.hits_json)
-    if !norm_hits.is_empty() {
-        seen.values.push(SeenValue { area: pe.VALUE_HITS, key: "", data: move norm_hits })
-    }
+    see_answers(a.hits_json, mut seen)
 
     // Markers, people (`agents[id]`), and deciding actors
     seen.markers.clear()

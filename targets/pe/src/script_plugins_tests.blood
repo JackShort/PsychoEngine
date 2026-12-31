@@ -1,0 +1,82 @@
+/// What a compiled script hears from the plugins of the program.
+namespace pe
+
+/// The state of the script after some ticks in a scene with a floor, a courier and a crate, or what went wrong.
+priv fn state_with_plugins(configs: str, source: str, ticks: u32) -> str
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, engine.Errands } {
+    let proj = engine.Project.blank("heard", "Heard")
+    let game = r##"{"schema":1,"id":"heard","name":"Heard","scene":"main","seed":1,"tickLimit":600,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{},"sdk":{"version":1},"navigation":{"bounds":[-6,-6,6,6],"cell":0.5}},"pluginConfigs":{CONFIGS}}"##
+    let scene = r##"{"schema":1,"scene":"main","entities":[
+      {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,8,14]},"Camera":{"target":[0,0,0],"fov":50}}},
+      {"id":"courier","name":"courier","components":{"Transform":{"translation":[-4,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},
+      {"id":"crate","name":"crate","components":{"Transform":{"translation":[4,0.5,4]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}}]}"##
+    if proj.put_record("game.json", .Some(game.replace("CONFIGS", configs))) is .Err(why) { return "game: ${why.message}" }
+    if proj.put_record("scenes/main.scene.json", .Some(scene)) is .Err(why) { return "scene: ${why.message}" }
+    if proj.put_record("scripts/game.venom", .Some(source.clone())) is .Err(why) { return "script: ${why.message}" }
+    let svc = engine.EngineService.local("heard", proj)
+    if register_stock_plugins(mut svc.plugins, PluginFilter.all_compiled()) is .Err(_) { return "the plugins did not start" }
+    svc.sync_world_hooks()
+    let opened = svc.call("session.open", "{\"requestKey\":\"open\"}") catch { why => return "session.open: ${why.message}" }
+    let sid = heard_field(opened, "session")
+    let begun = svc.run_compiled_op_with_host("", "run.start", "{\"session\":\"${sid}\",\"requestKey\":\"a\"}") catch { why => return "run.start: ${why.message}" }
+    let run = heard_field(begun, "run")
+    let stepped = svc.run_compiled_op_with_host("", "run.step", "{\"session\":\"${sid}\",\"run\":\"${run}\",\"ticks\":${ticks},\"requestKey\":\"b\"}") catch { why => return "run.step: ${why.message}" }
+    let stopped = heard_field(stepped, "error")
+    if !stopped.is_empty() { return stopped }
+    let seen = svc.run_compiled_op_with_host("", "play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run}\"}") catch { why => return "play.inspect: ${why.message}" }
+    match engine.parse_json_obj(seen) {
+        .Ok(all) => if all.get_view("state") is .Some(state) { std.json.encode<std.json.Value>(state) } else { "no state in ${seen}" }
+        .Err(why) => why.message.clone()
+    }
+}
+
+priv fn heard_field(json: str, name: str) -> str {
+    match engine.parse_json_obj(json) { .Ok(v) => engine.j_opt_str(v, name) ?? "", .Err(_) => "" }
+}
+
+test "queries by name of a script reach the plugins" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, engine.Errands.Folderless } {
+        let source = r###"@derive(std.Json)
+pub struct State { pub way: str = "", pub best: u64 = 0u64, pub depth: f32 = 0.0f32, pub same: bool = false }
+
+@derive(std.Json)
+struct Asked { way: Route, best: Spots, sea: Spot }
+@derive(std.Json)
+struct Route { r#type: str, from: [f32; 3], to: [f32; 3] }
+@derive(std.Json)
+struct Spot { r#type: str, point: [f32; 3] }
+@derive(std.Json)
+struct Spots { r#type: str, origin: [f32; 3], from: Grid, limit: u32 }
+@derive(std.Json)
+struct Grid { kind: str, center: [f32; 3], halfExtent: f32, spacing: f32 }
+@derive(std.Json)
+struct Planned { status: str }
+@derive(std.Json)
+struct Water { depth: f32 }
+@derive(std.Json)
+struct Best { returned: u64 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let sea = Spot { r#type: "water", point: [0.0f32, 0.0f32, 0.0f32] }
+    if f.tick == 1u32 {
+        f.queries(Asked {
+            way: Route { r#type: "route", from: [0.0f32, 0.0f32, 0.0f32], to: [3.0f32, 0.0f32, 3.0f32] }
+            best: Spots { r#type: "spots", origin: [0.0f32, 0.0f32, 0.0f32], from: Grid { kind: "navGrid", center: [0.0f32, 0.0f32, 0.0f32], halfExtent: 2.0f32, spacing: 1.0f32 }, limit: 3u32 }
+            sea: sea.clone()
+        })
+    }
+    if f.tick != 2u32 { return }
+    if f.result<Planned>("way") is .Some(plan) { s.way = plan.status }
+    if f.result<Best>("best") is .Some(all) { s.best = all.returned }
+    if f.result<Option<Water>>("sea") is .Some(.Some(w)) {
+        s.depth = w.depth
+        s.same = f.scene<Spot, Option<Water>>(sea) is .Some(.Some(now)) && now.depth == w.depth
+    }
+}
+"###
+        assert state_with_plugins("", source, 3u32) == "{\"way\":\"ready\",\"best\":3,\"depth\":0.0,\"same\":false}"
+        // Nobody walks in the water of the ocean plugin
+        let wet = state_with_plugins("\"ocean\":{\"spectral\":{\"level\":0.75,\"wind\":[6,0]}}", source, 3u32)
+        assert wet.starts_with("{\"way\":\"blocked\",\"best\":0,\"depth\":0.3") && wet.ends_with("\"same\":true}")
+    }
+}

@@ -1,4 +1,4 @@
-/// What a compiled script reads of the world, asked as a client asks for it: rays with their names.
+/// What a compiled script reads of the world, asked as a client asks for it: rays, queries by name and their answers.
 namespace engine
 
 priv const READ_GAME: str = r##"{"schema":1,"id":"reads","name":"Reads","scene":"main","seed":1,"tickLimit":300,"rules":"game","environment":{},
@@ -51,5 +51,62 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 }
 "###
         assert read_state(READ_REGIONS, "", source, 2u32) == "{\"wall\":\"oak\",\"zone\":\"skull head root\",\"all\":1}"
+    }
+}
+
+test "a script hears whom its named queries struck, and the whole answer of each" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, Errands.Folderless } {
+        let source = r###"@derive(std.Json)
+pub struct State { pub hits: Vec<str> = [], pub height: f32 = 0.0f32, pub shot: u64 = 0u64, pub sea: str = "", pub never: bool = false }
+
+@derive(std.Json)
+struct Asked { shot: Shot, ground: Place, sea: Spot }
+@derive(std.Json)
+struct Place { r#type: str, point: [f32; 2] }
+@derive(std.Json)
+struct Shot { r#type: str, origin: [f32; 3], direction: [f32; 3], distance: f32 }
+@derive(std.Json)
+struct Spot { r#type: str, point: [f32; 3] }
+@derive(std.Json)
+struct Hit { id: str, query: str, actor: str }
+@derive(std.Json)
+struct Struck { id: str }
+@derive(std.Json)
+struct Ground { height: f32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if f.tick == 1u32 {
+        f.queries(Asked {
+            shot: Shot { r#type: "ray", origin: [4.0f32, 1.0f32, 0.0f32], direction: [0.0f32, 0.0f32, -1.0f32], distance: 10.0f32 }
+            ground: Place { r#type: "terrain", point: [1.0f32, 1.0f32] }
+            sea: Spot { r#type: "water", point: [0.0f32, 0.0f32, 0.0f32] }
+        })
+        return
+    }
+    if f.tick > 2u32 { return }
+    for h in f.hits<Hit>() { s.hits.push("${h.id} ${h.query} ${h.actor}") }
+    if f.result<Vec<Struck>>("shot") is .Some(all) { s.shot = all.len() }
+    s.sea = f.result_text("sea") ?? "none"
+    if f.result<Ground>("ground") is .Some(g) { s.height = g.height }
+    s.never = f.result_text("other") is .Some(_)
+}
+"###
+        assert read_state("{}", "", source, 2u32) == "{\"hits\":[\"shot shot wall\"],\"height\":0.0,\"shot\":1,\"sea\":\"null\",\"never\":false}"
+    }
+}
+
+test "a query of a type that does not exist names those that do" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, Errands.Folderless } {
+        let source = r###"@derive(std.Json)
+pub struct State { pub n: u32 = 0u32 }
+@derive(std.Json)
+struct Asked { a: Kind }
+@derive(std.Json)
+struct Kind { r#type: str }
+
+pub fn step(mut _s: State, mut f: pe.Frame) { f.queries(Asked { a: Kind { r#type: "smell" } }) }
+"###
+        let why = read_state("{}", "", source, 2u32)
+        assert why.contains("the query a: unknown query type smell. Use one of ray, sweep, overlap, terrain, water,") && why.contains("spots")
     }
 }

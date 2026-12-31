@@ -402,6 +402,34 @@ priv fn vm_emit_plugin_cmd(item: std.json.Value, default_key: str, mut ctx: Hook
     ctx.plugin_call(owner, key, plugin, method, args_json)
 }
 
+/// `requests` and `queries`: questions by name, whose answers are in `results` of the next tick. One of
+/// type `nativePlugin` calls a plugin, and a `transition` changes the level.
+priv fn vm_requests(parsed: std.json.Value, mut ctx: HookCtx) -> Result<(), ScriptError> {
+    let asked = std.json.object()
+    let any = false
+    for area in ["requests", "queries"] {
+        let .Some(all) = parsed.get_view(area) else { continue }
+        if all.is_null() { continue }
+        let .Object { keys, values } = all else { return .Err(.Runtime { msg: "${area}: needs an object with a query in each field" }) }
+        for i in 0u64..keys.len() {
+            let q = values[i]
+            if q.is_null() { continue }
+            let kind = vm_member_str(q, "type", "")
+            if kind == "nativePlugin" {
+                vm_emit_plugin_cmd(q, keys[i], mut ctx)
+            } else if kind == "transition" {
+                let .Some(level) = q.get_view("value") else { return .Err(.Runtime { msg: "${area}.${keys[i]}: a transition needs a level request in value" }) }
+                ctx.level(std.json.encode<std.json.Value>(level))
+            } else {
+                asked.push(keys[i], q)
+                any = true
+            }
+        }
+    }
+    if any { ctx.queries(std.json.encode<std.json.Value>(asked.finish())) }
+    .Ok(())
+}
+
 /// JSON and typed guests share the same actor-field checks. A live map is
 /// inspected only once. Numeric rows go directly into the pending edit. Text
 /// spans are consumed here and never become part of a checkpoint.
@@ -651,12 +679,7 @@ priv fn vm_apply_step_output(
             }
         }
     }
-    if parsed.get_view("requests") is .Some(rv) && !rv.is_null() {
-        ctx.queries(std.json.encode<std.json.Value>(rv))
-    }
-    if parsed.get_view("queries") is .Some(qv) && !qv.is_null() {
-        ctx.queries(std.json.encode<std.json.Value>(qv))
-    }
+    vm_requests(parsed, mut ctx)?
     if parsed.get_view("pluginCommands") is .Some(pcv) && !pcv.is_null() {
         match pcv {
             .List { items } => {

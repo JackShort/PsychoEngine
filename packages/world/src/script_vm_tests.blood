@@ -96,3 +96,15 @@ test "script vm: a project names each script that it cannot run" {
     std.test.assert_eq("count", told.len(), 1u64)
     std.test.assert_eq("path", told[0u64].path, "scripts/legs")
 }
+
+test "script vm: requests and queries are answered together in the next tick" {
+    let body = r###"    let all = std.json.Value.parse(input) catch { _ => return .Err("no input") }
+    let seen = if all.get_view("results") is .Some(r) { std.json.encode(r) } else { "{}" }
+    .Ok("{\"state\":{\"seen\":${seen}},\"requests\":{\"ground\":{\"type\":\"terrain\",\"point\":[1,2]}},\"queries\":{\"shot\":{\"type\":\"ray\",\"origin\":[0,1,0],\"direction\":[0,0,1],\"distance\":4}}}")"###
+    let state = vm_state_after(body, 2u32)
+    assert state.contains("\"shot\":[]") && state.contains("\"ground\":{\"height\":0.0,")
+    let list = vm_state_after(r###"    .Ok("{\"state\":{},\"requests\":[{\"type\":\"ray\"}]}")"###, 1u32)
+    assert list.contains("requests: needs an object with a query in each field")
+    let level = vm_state_after(r###"    .Ok("{\"state\":{},\"requests\":{\"go\":{\"type\":\"transition\"}}}")"###, 1u32)
+    assert level.contains("requests.go: a transition needs a level request in value")
+}
