@@ -561,7 +561,6 @@ pub struct CoarseGpu {
 
 /// What the coarse fluid is drawn with. The card's compiler needs long for it and it takes no graphics
 /// memory to speak of, so it can be there before the first drop is.
-@derive(Copy)
 pub struct CoarsePrograms {
     pub clear_bgl: pe_gpu_abi.BindGroupLayout
     pub clear_mass_pipe: pe_gpu_abi.ComputePipeline
@@ -904,7 +903,6 @@ pub struct DetailGpu {
 }
 
 /// What the detailed fluid is solved and drawn with. It stays when the pools below get another size.
-@derive(Copy)
 pub struct DetailPrograms {
     pub setup_bgl: pe_gpu_abi.BindGroupLayout
     pub setup_pipe: pe_gpu_abi.ComputePipeline
@@ -1395,7 +1393,6 @@ pub struct FluidsKeptHistory {
 // ============================================================================
 
 /// What fluids are drawn with, made once for a renderer.
-@derive(Copy)
 pub struct FluidsPrograms {
     pub coarse: Option<CoarsePrograms> = .None
     pub detail: Option<DetailPrograms> = .None
@@ -1410,16 +1407,13 @@ pub fn FluidsPrograms.prepare_next(
 ) -> bool fails { pe_plugin.PluginError } {
     if fluids && p.coarse is .None { p.coarse = .Some(CoarsePrograms.new(mut d, frame_bgl)?); return true }
     if fluids && p.detail is .None { p.detail = .Some(DetailPrograms.new(mut d, frame_bgl)?); return true }
-    if smoke && p.hetero is .None { let _ = p.volumes(mut d)?; return true }
+    if smoke && p.hetero is .None { p.make_volumes(mut d)?; return true }
     false
 }
 
-/// The programs for volumes of smoke and fire, made now if this is the first one.
-fn FluidsPrograms.volumes(mut p: FluidsPrograms, mut d: pe_gpu_abi.GpuDevice) -> HeteroPrograms fails { pe_plugin.PluginError } {
-    if p.hetero is .Some(made) { return made }
-    let made = HeteroPrograms.new(mut d)?
-    p.hetero = .Some(made)
-    made
+/// Has the programs for volumes of smoke and fire made if this is the first one.
+fn FluidsPrograms.make_volumes(mut p: FluidsPrograms, mut d: pe_gpu_abi.GpuDevice) fails { pe_plugin.PluginError } {
+    if p.hetero is .None { p.hetero = .Some(HeteroPrograms.new(mut d)?) }
 }
 
 pub struct FluidsRenderInst {
@@ -1454,7 +1448,7 @@ pub fn FluidsRenderInst.new_with_frame_layout(
     let (scene_copy, scene_copy_view) = mk_scene_copy(mut device, w, h)?
     let coarse = CoarseGpu.new(mut device, coarse_programs, scene_copy_view)?
     FluidsRenderInst {
-        programs: FluidsPrograms { coarse: .Some(coarse_programs), detail: programs.detail, hetero: programs.hetero }
+        programs: FluidsPrograms { coarse: .Some(coarse_programs), detail: programs.detail.clone(), hetero: programs.hetero.clone() }
         extent: [w, h], frame_bgl, scene_copy, scene_copy_view,
         coarse: move coarse,
         detail: .None,
@@ -1471,11 +1465,14 @@ pub fn FluidsRenderInst.new_with_frame_layout(
     }
 }
 
-priv fn FluidsRenderInst.detail_programs(mut inst: FluidsRenderInst, mut device: pe_gpu_abi.GpuDevice) -> DetailPrograms fails { pe_plugin.PluginError } {
-    if inst.programs.detail is .Some(made) { return made }
-    let made = DetailPrograms.new(mut device, inst.frame_bgl)?
-    inst.programs.detail = .Some(made)
-    made
+/// Pools of this size, with the programs that the ones before had.
+priv fn FluidsRenderInst.new_detail(
+    mut inst: FluidsRenderInst, mut device: pe_gpu_abi.GpuDevice, slots: u32, bricks: u32, particles: u32,
+) -> DetailGpu fails { pe_plugin.PluginError } {
+    let programs = match inst.programs.detail.take() { .Some(made) => made, .None => DetailPrograms.new(mut device, inst.frame_bgl)? }
+    let made = try DetailGpu.new(mut device, programs, inst.coarse, inst.scene_copy_view, slots, bricks, particles)
+    inst.programs.detail = .Some(move programs)
+    (move made)?
 }
 
 pub fn FluidsRenderInst.has_detail_gpu(inst: FluidsRenderInst) -> bool {
@@ -1514,8 +1511,8 @@ pub fn FluidsRenderInst.attach_svt1_volume(
     let h = if img_height > 0u32 { img_height } else { inst.extent[1u64] }
     let prev = std.mem.replace(mut inst.hetero, Option<HeterogeneousGpu>.None)
     if prev is .Some(old_h) { old_h.retire_all(mut device) }
-    let programs = inst.programs.volumes(mut device) catch { e => return .Err("attach heterogeneous volume: ${e}") }
-    let next = HeterogeneousGpu.new(mut device, svt, w, h, cfg, .Some(programs)) catch {
+    inst.programs.make_volumes(mut device) catch { e => return .Err("attach heterogeneous volume: ${e}") }
+    let next = HeterogeneousGpu.new(mut device, svt, w, h, cfg, inst.programs.hetero) catch {
         e => return .Err("attach heterogeneous volume: ${e}")
     }
     inst.hetero = .Some(move next)
@@ -1653,11 +1650,7 @@ pub fn FluidsRenderInst.resume(
         let chosen = if size[0u64] > 0u32 { size } else { rest }
         let prev = std.mem.replace(mut inst.detail, Option<DetailGpu>.None)
         if prev is .Some(old_det) { old_det.retire_all(mut device) }
-        let programs = inst.detail_programs(mut device)?
-        let nd = DetailGpu.new(
-            mut device, programs, inst.coarse, inst.scene_copy_view,
-            chosen[0u64], chosen[1u64], chosen[2u64],
-        )?
+        let nd = inst.new_detail(mut device, chosen[0u64], chosen[1u64], chosen[2u64])?
         inst.detail = .Some(move nd)
         inst.last_ground_gen = 0u32
     }
@@ -2082,8 +2075,7 @@ impl pe_plugin.RenderPlugin<FluidsState, FluidsRenderInst> for FluidsRenderPlugi
             if needs_alloc {
                 let prev = std.mem.replace(mut inst.detail, Option<DetailGpu>.None)
                 if prev is .Some(old_det) { old_det.retire_all(mut device) }
-                let programs = inst.detail_programs(mut device)?
-                let nd = DetailGpu.new(mut device, programs, inst.coarse, inst.scene_copy_view, want_detail_slots, want_bricks, want_particles)?
+                let nd = inst.new_detail(mut device, want_detail_slots, want_bricks, want_particles)?
                 inst.detail = .Some(move nd)
                 inst.last_ground_gen = 0u32
                 detail_reallocated = true

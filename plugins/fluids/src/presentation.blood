@@ -45,8 +45,8 @@ priv fn FluidsPresentation.update_standalone_volume(
         }
         hg.retire_all(mut d)
     }
-    let programs = p.programs.volumes(mut d) catch { e => return .Err("create hetero gpu: ${e}") }
-    let hg = HeterogeneousGpu.new(mut d, svt, iw, ih, cfg, .Some(programs)) catch {
+    p.programs.make_volumes(mut d) catch { e => return .Err("create hetero gpu: ${e}") }
+    let hg = HeterogeneousGpu.new(mut d, svt, iw, ih, cfg, p.programs.hetero) catch {
         e => return .Err("create hetero gpu: ${e}")
     }
     p.hetero_standalone = .Some(move hg)
@@ -278,12 +278,16 @@ pub fn FluidsPresentation.prepare(
 pub fn FluidsPresentation.prepare_next_program(
     mut p: FluidsPresentation, mut k: pe_render.Keeper, painter: pe_render.Painter, fluids: bool, smoke: bool,
 ) -> Result<bool, str> {
-    let held = if p.active.is_empty() { p.programs } else { p.active[0u64].programs }
-    let made = held.prepare_next(mut k.dev, painter.plugin_frame_layout(), fluids, smoke) catch {
-        why => return .Err("prepare the programs of fluids: ${why}")
+    let layout = painter.plugin_frame_layout()
+    let made = if p.active.is_empty() {
+        try p.programs.prepare_next(mut k.dev, layout, fluids, smoke)
+    } else {
+        try p.active[0u64].programs.prepare_next(mut k.dev, layout, fluids, smoke)
     }
-    if p.active.is_empty() { p.programs = held } else { p.active[0u64].programs = held }
-    .Ok(made)
+    match made {
+        .Ok(missing) => .Ok(missing)
+        .Err(why) => .Err("prepare the programs of fluids: ${why}")
+    }
 }
 
 /// Prepares heterogeneous `SVT1` volume rendering (either from an authored `.svt1` asset in

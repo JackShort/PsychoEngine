@@ -28,7 +28,6 @@ priv const UI_BLIT_BLEND: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
 
 /// Puts the layer of the interface over the picture. It depends on the kind of image it draws into, not
 /// on the size of the window.
-@derive(Copy)
 priv struct UiBlitProgram {
     target_format: u32
     white: f32
@@ -62,7 +61,7 @@ priv fn UiBlitProgram.retire(b: UiBlitProgram, mut d: pe_gpu_abi.GpuDevice) {
 /// The layer itself, as large as the picture that is shown.
 priv struct UiBlitPass {
     size: [u32; 2]
-    program: UiBlitProgram
+    pipeline: pe_gpu_abi.RenderPipeline
     layer: pe_gpu_abi.Image
     target_view: pe_gpu_abi.ImageView
     group: pe_gpu_abi.BindGroup
@@ -81,7 +80,7 @@ priv fn UiBlitPass.new(mut d: pe_gpu_abi.GpuDevice, size: [u32; 2], program: UiB
         pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: program.sampler.id, offset: 0u32, size: 0u32 },
     ]
     let group = d.create_bind_group(program.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?
-    UiBlitPass { size: [w, h], program, layer, target_view, group }
+    UiBlitPass { size: [w, h], pipeline: program.pipeline, layer, target_view, group }
 }
 
 fn UiBlitPass.retire(b: UiBlitPass, mut d: pe_gpu_abi.GpuDevice) {
@@ -1056,7 +1055,7 @@ pub fn ShownScene.draw_ui(
     s.prepare_interface(mut k)?
     let .Some(over) = s.ui_over else { return .Err("UI layer unavailable") }
     let need_blit = match s.ui_blit {
-        .Some(b) => b.size[0u64] != need_w || b.size[1u64] != need_h || b.program.pipeline.lease != over.pipeline.lease
+        .Some(b) => b.size[0u64] != need_w || b.size[1u64] != need_h || b.pipeline.lease != over.pipeline.lease
         .None => true
     }
     if need_blit {
@@ -1106,7 +1105,7 @@ pub fn ShownScene.draw_ui(
     let encoded = try {
         let load = if s.planar && !preserve_fullscreen_video { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
         enc.begin_wide_pass("ui_over_scene", [pe_gpu_abi.PassColor { view: target_view_id, load }], .None, pe_gpu_abi.PassExtra {})
-        enc.set_render_pipeline(blit.program.pipeline)
+        enc.set_render_pipeline(blit.pipeline)
         enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, blit.group, [])
         enc.draw(3u32, 1u32, 0u32, 0u32)
         enc.end_render_pass()
@@ -1898,7 +1897,7 @@ test "internal resolution changes preserve the display sized interface pass" {
         assert scene.resize(mut k, drawn, shown).is_ok()
         let .Some(current) = scene.ui_blit else { assert false; return }
         assert current.layer.lease == layer_lease && current.group.lease == group_lease
-        assert current.program.pipeline.lease == pipe_lease
+        assert current.pipeline.lease == pipe_lease
         assert k.dev.leases.is_live(pipe_lease)
     }
     assert scene.resize(mut k, [320u32, 180u32], [320u32, 180u32]).is_ok()
