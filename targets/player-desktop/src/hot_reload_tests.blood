@@ -1,0 +1,192 @@
+/// Unit tests for `targets/player-desktop/src/hot_reload.blood`:
+/// zero-cost opt-in parsing, filtered `std.sys.Env` layer, JSON publication protocol,
+/// error retention, atomic status receipts, and `HotPatchSession` integration.
+namespace pe_player_desktop
+
+test "hot-reload probe hooks return deterministic baseline values" {
+    assert hot_reload_probe_value(1u64, 7i64) == 18i64
+    assert hot_reload_probe_value(5u64, 0i64) == 51i64
+    assert hot_reload_probe_banner(3u64) == "pe-hot-v1:tick=3"
+    assert hot_reload_patch_anchor() == 0u8
+}
+
+test "parse_hot_reload_config supports flags, env fallback, clamping, and arg forwarding" {
+    let args: Vec<str> = [
+        "--hot-reload", "/tmp/hot-dir",
+        "--hot-reload-poll-ms=2",
+        "--headless",
+        "--self-test",
+    ]
+    let cfg = parse_hot_reload_config(args.view_of(), .Some("/tmp/env-fallback"))
+    assert cfg.mistake is .None
+    assert cfg.dir == .Some("/tmp/hot-dir")
+    assert cfg.poll_ms == HOT_RELOAD_MIN_POLL_MS
+    assert !cfg.list_slots && !cfg.probe_mode && !cfg.stdin_mode
+    assert cfg.forwarded_args.len() == 2u64
+    assert cfg.forwarded_args[0u64] == "--headless"
+    assert cfg.forwarded_args[1u64] == "--self-test"
+
+    // Env fallback when no CLI flag is passed.
+    let plain: Vec<str> = ["--frames", "4"]
+    let cfg_env = parse_hot_reload_config(plain.view_of(), .Some("  /var/hot  "))
+    assert cfg_env.mistake is .None
+    assert cfg_env.dir == .Some("/var/hot")
+    assert cfg_env.poll_ms == HOT_RELOAD_DEFAULT_POLL_MS
+    assert cfg_env.forwarded_args.len() == 2u64
+
+    // Equal-sign variants, probe/stdin/list/max-ticks flags.
+    let probe_args: Vec<str> = [
+        "--hot-reload-dir=/dev/hot",
+        "--hot-reload-poll-ms", "99999",
+        "--hot-reload-max-ticks=12",
+        "--hot-reload-stdin",
+        "--hot-reload-list",
+    ]
+    let cfg_probe = parse_hot_reload_config(probe_args.view_of(), .None)
+    assert cfg_probe.mistake is .None
+    assert cfg_probe.dir == .Some("/dev/hot")
+    assert cfg_probe.poll_ms == HOT_RELOAD_MAX_POLL_MS
+    assert cfg_probe.max_ticks == 12u64
+    assert cfg_probe.probe_mode && cfg_probe.stdin_mode && cfg_probe.list_slots
+    assert cfg_probe.forwarded_args.is_empty()
+
+    // Malformed flag values produce clean mistakes without crashing.
+    let bad_dir: Vec<str> = ["--hot-reload"]
+    assert parse_hot_reload_config(bad_dir.view_of(), .None).mistake is .Some(_)
+    let bad_poll: Vec<str> = ["--hot-reload-poll-ms=abc"]
+    assert parse_hot_reload_config(bad_poll.view_of(), .None).mistake is .Some(_)
+    let bad_ticks: Vec<str> = ["--hot-reload-max-ticks", "nope"]
+    assert parse_hot_reload_config(bad_ticks.view_of(), .None).mistake is .Some(_)
+}
+
+test "HotReloadFilteredEnv strips hot-reload args while forwarding remaining args" {
+    provide { std.sys.Env.Snapshot } {
+        let kept: Vec<str> = ["--headless", "--frames", "2"]
+        provide { HotReloadFilteredEnv(kept) } {
+            assert std.sys.Env.arg(0u64) == .Some("--headless")
+            assert std.sys.Env.arg(1u64) == .Some("--frames")
+            assert std.sys.Env.arg(2u64) == .Some("2")
+            assert std.sys.Env.arg(3u64) is .None
+            assert std.sys.Env.arg_bytes(0u64) is .Some(_)
+            assert std.sys.Env.arg_bytes(3u64) is .None
+        }
+    }
+}
+
+test "parse_hot_reload_directive handles single patch, batch patches, rollback, error, and invalid JSON" {
+    let single = "{\"seq\":7,\"action\":\"patch\",\"def\":\"pe_player_desktop.hot_reload_probe_value\",\"dylib\":\"/abs/gen-7.dylib\",\"sigHash\":\"9333832424398103121\",\"compileMs\":185}"
+    match parse_hot_reload_directive(single) {
+        .Ok(d) => {
+            assert d.seq == 7u64
+            match d.action {
+                .Patch { items } => {
+                    assert items.len() == 1u64
+                    assert items[0u64].def_fqn == "pe_player_desktop.hot_reload_probe_value"
+                    assert items[0u64].dylib_path == "/abs/gen-7.dylib"
+                    assert items[0u64].expected_sig_hash == .Some(9333832424398103121u64)
+                    assert items[0u64].compile_ms == 185u64
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    let batch = "{\"seq\":8,\"action\":\"patch\",\"patches\":[{\"def\":\"a.one\",\"dylib\":\"/1.dylib\"},{\"def\":\"a.two\",\"dylib\":\"/2.dylib\",\"sigHash\":42}]}"
+    match parse_hot_reload_directive(batch) {
+        .Ok(d) => {
+            assert d.seq == 8u64
+            match d.action {
+                .Patch { items } => {
+                    assert items.len() == 2u64
+                    assert items[0u64].expected_sig_hash is .None
+                    assert items[1u64].expected_sig_hash == .Some(42u64)
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    assert parse_hot_reload_directive("{\"seq\":9,\"action\":\"rollback\"}") is .Ok(HotReloadDirective { seq: 9u64, action: .Rollback })
+    assert parse_hot_reload_directive("{\"seq\":10,\"action\":\"error\",\"message\":\"syntax error\"}") is .Ok(HotReloadDirective { seq: 10u64, action: .BuildError { message: "syntax error" } })
+    assert parse_hot_reload_directive("not json") is .Err(_)
+    assert parse_hot_reload_directive("{\"seq\":1,\"action\":\"unknown\"}") is .Err(_)
+    assert parse_hot_reload_directive("{\"seq\":1,\"action\":\"patch\",\"patches\":[]}") is .Err(_)
+}
+
+test "HotReloadStatus JSON escaping and controller error resilience with atomic status receipts" {
+    let sample = HotReloadStatus {
+        ok: false
+        seq: 3u64
+        action: "error"
+        def_fqn: "pe_player_desktop.hot_reload_probe_value"
+        generation: 1u32
+        patched_count: 0u64
+        swap_us: 12u64
+        active_depth: 1u64
+        total_applied: 1u64
+        total_rollbacks: 0u64
+        total_rejected: 2u64
+        error: "bad \"quote\" \\ line1\nline2"
+    }
+    let encoded = sample.to_json()
+    let parsed = std.json.Value.parse(encoded) catch { _ => { assert false; return } }
+    assert parsed.get_view("ok") is .Some(.Bool { value: false })
+    assert parsed.get_view("seq") is .Some(v) && v.as_u64() == .Some(3u64)
+    assert parsed.get_view("error") is .Some(.Str { value }) && value == "bad \"quote\" \\ line1\nline2"
+
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio } {
+        let dir = test_folder.fresh("hot-reload-controller")
+        let ctrl = HotReloadController.open(dir)
+        // 1. Empty dir -> O(1) None.
+        assert ctrl.poll_once() is .None
+
+        // 2. Build error publication -> logs error, increments total_rejected, keeps host alive, writes status.json.
+        let cur_path = "${dir}/${HOT_RELOAD_CURRENT_FILE}"
+        assert (try std.sys.Fs.write(cur_path, std.bytes.of_str("{\"seq\":1,\"action\":\"error\",\"message\":\"type mismatch\"}"))).is_ok()
+        match ctrl.poll_once() {
+            .Some(st) => {
+                assert !st.ok
+                assert st.seq == 1u64
+                assert st.action == "error"
+                assert st.total_rejected == 1u64
+            }
+            .None => assert false
+        }
+        // Identical content deduplicates cleanly.
+        assert ctrl.poll_once() is .None
+
+        // 3. Verify atomic status.json was written and parses cleanly.
+        let status_raw = (try std.sys.Fs.read_text("${dir}/${HOT_RELOAD_STATUS_FILE}")).ok() ?? ""
+        assert status_raw.contains("\"seq\":1")
+        assert status_raw.contains("type mismatch")
+
+        // 4. Malformed JSON -> rejected cleanly without crashing.
+        assert (try std.sys.Fs.write(cur_path, std.bytes.of_str("{broken"))).is_ok()
+        match ctrl.poll_once() {
+            .Some(st) => {
+                assert !st.ok
+                assert st.action == "parse"
+                assert st.total_rejected == 2u64
+            }
+            .None => assert false
+        }
+
+        // 5. Patch request on non-hotswap test runner -> clean rejection, process stays alive.
+        assert (try std.sys.Fs.write(cur_path, std.bytes.of_str("{\"seq\":2,\"action\":\"patch\",\"def\":\"pe_player_desktop.hot_reload_probe_value\",\"dylib\":\"${dir}/missing.dylib\"}"))).is_ok()
+        match ctrl.poll_once() {
+            .Some(st) => {
+                assert !st.ok
+                assert st.seq == 2u64
+                assert st.action == "patch"
+                assert st.total_rejected == 3u64
+            }
+            .None => assert false
+        }
+
+        // 6. Slots JSON formats cleanly.
+        let slots_json = format_hot_reload_slots_json(ctrl.sess)
+        assert (try std.json.Value.parse(slots_json)).is_ok()
+    }
+}

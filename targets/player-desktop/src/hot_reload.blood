@@ -1,0 +1,779 @@
+/// Opt-in desktop player hot-reload host controller (Venom `--dev --hot-swap` +
+/// `--emit patch-dylib --patch-def <FQN>` via `pe_script.HotPatchSession` / `std.hot_swap`).
+///
+/// Zero-cost dormancy (`AGENTS.md` §3):
+/// - Normal shipping builds omit `--hot-swap`, so `@hot_swappable` emits 0 dispatch slots,
+///   0 trampolines, and 0 global constructors.
+/// - Normal runs without `PE_HOT_RELOAD_DIR` or `--hot-reload*` flags return `false` from
+///   `hot_reload_requested()` in O(1) with 0 threads spawned and 0 heap allocations.
+namespace pe_player_desktop
+
+pub const HOT_RELOAD_ENV_DIR: str = "PE_HOT_RELOAD_DIR"
+pub const HOT_RELOAD_CURRENT_FILE: str = "current.json"
+pub const HOT_RELOAD_STATUS_FILE: str = "status.json"
+pub const HOT_RELOAD_DEFAULT_POLL_MS: u64 = 50u64
+pub const HOT_RELOAD_MIN_POLL_MS: u64 = 10u64
+pub const HOT_RELOAD_MAX_POLL_MS: u64 = 5000u64
+
+/// Built-in `@hot_swappable` numeric probe hook used by `--hot-reload-probe` and live E2E tests.
+@hot_swappable
+pub fn hot_reload_probe_value(tick: u64, seed: i64) -> i64 {
+    tick.to_i64() * 10i64 + seed + 1i64
+}
+
+/// Built-in `@hot_swappable` string-formatting probe hook exercising host runtime allocations.
+@hot_swappable
+pub fn hot_reload_probe_banner(tick: u64) -> str {
+    "pe-hot-v1:tick=${tick}"
+}
+
+/// Zero-parameter fast patch-closure anchor for `--emit patch-dylib` (closes only the hot
+/// probe definitions instead of the entire 49k-unit desktop player graph for sub-second patches).
+pub fn hot_reload_patch_anchor() -> u8 {
+    let _ = hot_reload_probe_value(0u64, 0i64)
+    let _ = hot_reload_probe_banner(0u64)
+    0u8
+}
+
+priv fn is_hot_reload_flag(arg: str) -> bool {
+    arg == "--hot-reload"
+        || arg.starts_with("--hot-reload=")
+        || arg == "--hot-reload-dir"
+        || arg.starts_with("--hot-reload-dir=")
+        || arg == "--hot-reload-poll-ms"
+        || arg.starts_with("--hot-reload-poll-ms=")
+        || arg == "--hot-reload-list"
+        || arg == "--hot-reload-probe"
+        || arg == "--hot-reload-stdin"
+        || arg == "--hot-reload-max-ticks"
+        || arg.starts_with("--hot-reload-max-ticks=")
+}
+
+/// O(1) zero-allocation opt-in check run before `run_desktop_entry()`.
+pub fn hot_reload_requested() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(HOT_RELOAD_ENV_DIR) is .Some(v) && !v.trim().is_empty() {
+        return true
+    }
+    let i: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                if is_hot_reload_flag(a) { return true }
+                i += 1u64
+            }
+            .None => return false
+        }
+    }
+}
+
+pub struct HotReloadConfig {
+    pub dir: Option<str>
+    pub poll_ms: u64
+    pub list_slots: bool
+    pub probe_mode: bool
+    pub stdin_mode: bool
+    pub max_ticks: u64
+    pub forwarded_args: Vec<str>
+    pub mistake: Option<str>
+}
+
+pub fn HotReloadConfig.default() -> HotReloadConfig {
+    HotReloadConfig {
+        dir: .None
+        poll_ms: HOT_RELOAD_DEFAULT_POLL_MS
+        list_slots: false
+        probe_mode: false
+        stdin_mode: false
+        max_ticks: 0u64
+        forwarded_args: Vec.new<str>()
+        mistake: .None
+    }
+}
+
+priv fn hr_parse_u64(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        let digit = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - digit) / 10u64 { return .None }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn hr_clamp_poll_ms(ms: u64) -> u64 {
+    if ms < HOT_RELOAD_MIN_POLL_MS { HOT_RELOAD_MIN_POLL_MS }
+    else if ms > HOT_RELOAD_MAX_POLL_MS { HOT_RELOAD_MAX_POLL_MS }
+    else { ms }
+}
+
+priv fn hr_set_dir(mut cfg: HotReloadConfig, val: str, flag: str) {
+    let trimmed = val.trim()
+    if trimmed.is_empty() { cfg.mistake = .Some("${flag} requires a non-empty directory path") }
+    else { cfg.dir = .Some(trimmed.clone()) }
+}
+
+priv fn hr_set_poll(mut cfg: HotReloadConfig, val: str, flag: str) {
+    match hr_parse_u64(val) {
+        .Some(ms) => cfg.poll_ms = hr_clamp_poll_ms(ms)
+        .None => cfg.mistake = .Some("${flag} expects an integer millisecond value")
+    }
+}
+
+priv fn hr_set_ticks(mut cfg: HotReloadConfig, val: str, flag: str) {
+    match hr_parse_u64(val) {
+        .Some(t) => cfg.max_ticks = t
+        .None => cfg.mistake = .Some("${flag} expects a non-negative integer")
+    }
+}
+
+/// Parses `--hot-reload*` flags and `PE_HOT_RELOAD_DIR`, returning all non-hot-reload arguments
+/// in `forwarded_args` so `run_desktop_entry()` sees the exact normal player CLI.
+pub fn parse_hot_reload_config(args: [str], env_dir: Option<str>) -> HotReloadConfig {
+    let cfg = HotReloadConfig.default()
+    if env_dir is .Some(v) && !v.trim().is_empty() { cfg.dir = .Some(v.trim().clone()) }
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--hot-reload" || a == "--hot-reload-dir" {
+            if i + 1u64 < n { hr_set_dir(mut cfg, args[i + 1u64], a); i += 1u64 }
+            else { cfg.mistake = .Some("${a} requires a directory path") }
+        } else if a.starts_with("--hot-reload=") {
+            hr_set_dir(mut cfg, a[13u64..a.len()], "--hot-reload=")
+        } else if a.starts_with("--hot-reload-dir=") {
+            hr_set_dir(mut cfg, a[17u64..a.len()], "--hot-reload-dir=")
+        } else if a == "--hot-reload-poll-ms" {
+            if i + 1u64 < n { hr_set_poll(mut cfg, args[i + 1u64], a); i += 1u64 }
+            else { cfg.mistake = .Some("--hot-reload-poll-ms requires a millisecond value") }
+        } else if a.starts_with("--hot-reload-poll-ms=") {
+            hr_set_poll(mut cfg, a[21u64..a.len()], "--hot-reload-poll-ms=")
+        } else if a == "--hot-reload-max-ticks" {
+            if i + 1u64 < n { hr_set_ticks(mut cfg, args[i + 1u64], a); i += 1u64 }
+            else { cfg.mistake = .Some("--hot-reload-max-ticks requires a tick count") }
+        } else if a.starts_with("--hot-reload-max-ticks=") {
+            hr_set_ticks(mut cfg, a[23u64..a.len()], "--hot-reload-max-ticks=")
+        } else if a == "--hot-reload-list" { cfg.list_slots = true }
+        else if a == "--hot-reload-probe" { cfg.probe_mode = true }
+        else if a == "--hot-reload-stdin" { cfg.stdin_mode = true; cfg.probe_mode = true }
+        else { cfg.forwarded_args.push(a.clone()) }
+        i += 1u64
+    }
+    cfg
+}
+
+/// Strips `--hot-reload*` CLI flags from `std.sys.Env.arg` while forwarding all other args
+/// and environment variables untouched to `run_desktop_entry()`.
+pub layer HotReloadFilteredEnv(kept_args: Vec<str>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> std.Option<str> { std.sys.Env.var(name) }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> { std.sys.Env.var_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> std.Option<str> {
+        if i < kept_args.len() { .Some(kept_args[i].clone()) } else { .None }
+    }
+    fn arg0_bytes() -> std.Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes> {
+        if i < kept_args.len() {
+            let b = std.bytes.Bytes.new()
+            b.push_str(kept_args[i])
+            .Some(move b)
+        } else {
+            .None
+        }
+    }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+// ---------------------------------------------------------------------------
+// Publication & Status JSON Protocol (`current.json` -> `status.json`)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct HotReloadPatchItem {
+    pub def_fqn: str
+    pub dylib_path: str
+    pub expected_sig_hash: Option<u64>
+    pub compile_ms: u64
+}
+
+@derive(std.Eq, std.Show)
+pub enum HotReloadAction {
+    Patch { items: Vec<HotReloadPatchItem> }
+    Rollback
+    BuildError { message: str }
+}
+
+@derive(std.Eq, std.Show)
+pub struct HotReloadDirective {
+    pub seq: u64
+    pub action: HotReloadAction
+}
+
+@derive(std.Eq, std.Show)
+pub struct HotReloadStatus {
+    pub ok: bool
+    pub seq: u64
+    pub action: str
+    pub def_fqn: str
+    pub generation: u32
+    pub patched_count: u64
+    pub swap_us: u64
+    pub active_depth: u64
+    pub total_applied: u64
+    pub total_rollbacks: u64
+    pub total_rejected: u64
+    pub error: str
+}
+
+priv fn hr_json_escape(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 8u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 { out.push_byte(32u8) }
+        else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+/// Parses an optional unsigned 64-bit integer encoded as either a decimal string (lossless
+/// for full 64-bit `sig_hash` values) or a JSON number.
+priv fn hr_json_u64(val: std.json.Value, key: str) -> Option<u64> {
+    let .Some(field) = val.get_view(key) else { return .None }
+    match field {
+        .Str { value } => hr_parse_u64(value)
+        _ => field.as_u64()
+    }
+}
+
+priv fn hr_json_str(val: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = val.get_view(key) else { return .None }
+    match field {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn parse_patch_item(v: std.json.Value) -> Result<HotReloadPatchItem, str> {
+    let def_fqn = match hr_json_str(v, "def") {
+        .Some(s) if !s.trim().is_empty() => s.trim().clone()
+        _ => return .Err("patch entry requires non-empty string field `def`")
+    }
+    let dylib_path = match hr_json_str(v, "dylib") {
+        .Some(s) if !s.trim().is_empty() => s.trim().clone()
+        _ => return .Err("patch entry requires non-empty string field `dylib`")
+    }
+    let expected_sig_hash: Option<u64> = match hr_json_u64(v, "sigHash") {
+        .Some(h) if h != 0u64 => .Some(h)
+        _ => .None
+    }
+    let compile_ms = hr_json_u64(v, "compileMs") ?? 0u64
+    .Ok(HotReloadPatchItem { def_fqn, dylib_path, expected_sig_hash, compile_ms })
+}
+
+/// Parses a `current.json` hot-reload publication written atomically by `scripts/hot_reload.py`.
+pub fn parse_hot_reload_directive(raw: str) -> Result<HotReloadDirective, str> {
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => return .Err("invalid JSON in hot-reload publication")
+    }
+    if !parsed.is_object() {
+        return .Err("hot-reload publication must be a JSON object")
+    }
+    let seq = hr_json_u64(parsed, "seq") ?? 0u64
+    let action_name = hr_json_str(parsed, "action") ?? "patch"
+    if action_name == "rollback" {
+        return .Ok(HotReloadDirective { seq, action: .Rollback })
+    }
+    if action_name == "error" {
+        let message = hr_json_str(parsed, "message") ?? "hot-reload build failed"
+        return .Ok(HotReloadDirective { seq, action: .BuildError { message } })
+    }
+    if action_name != "patch" {
+        return .Err("unknown hot-reload action `${action_name}`")
+    }
+    let items = Vec.new<HotReloadPatchItem>()
+    if parsed.get_view("patches") is .Some(.List { items: arr }) {
+        for i in 0u64..arr.len() {
+            items.push(parse_patch_item(arr[i])?)
+        }
+        if items.is_empty() {
+            return .Err("hot-reload `patches` array must not be empty")
+        }
+    } else {
+        items.push(parse_patch_item(parsed)?)
+    }
+    .Ok(HotReloadDirective { seq, action: .Patch { items } })
+}
+
+pub fn HotReloadStatus.to_json(st: HotReloadStatus) -> str {
+    let ok_s = if st.ok { "true" } else { "false" }
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"ok\":${ok_s},\"seq\":${st.seq},\"action\":\"${hr_json_escape(st.action)}\",")
+    b.push_str("\"def\":\"${hr_json_escape(st.def_fqn)}\",\"generation\":${st.generation},")
+    b.push_str("\"patchedCount\":${st.patched_count},\"swapUs\":${st.swap_us},")
+    b.push_str("\"activeDepth\":${st.active_depth},\"totalApplied\":${st.total_applied},")
+    b.push_str("\"totalRollbacks\":${st.total_rollbacks},\"totalRejected\":${st.total_rejected},")
+    b.push_str("\"error\":\"${hr_json_escape(st.error)}\"}")
+    b.into_str_lossy()
+}
+
+pub fn format_hot_reload_slots_json(sess: pe_script.HotPatchSession) -> str {
+    let defs = sess.registered_defs()
+    let hs_s = if sess.slot_count() > 0u64 { "true" } else { "false" }
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"hotSwapHost\":${hs_s},\"slotCount\":${sess.slot_count()},\"slots\":[")
+    for i in 0u64..defs.len() {
+        if i > 0u64 { b.push_str(",") }
+        let name = defs[i]
+        let sig = sess.sig_hash_of(name) ?? 0u64
+        b.push_str("{\"name\":\"${hr_json_escape(name)}\",\"sigHash\":\"${sig}\"}")
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+priv fn format_hot_patch_error(err: pe_script.HotPatchError) -> str {
+    match err {
+        .InvalidDefFqn { fqn, reason } => "invalid def `${fqn}`: ${reason}"
+        .Io { msg } => "io error: ${msg}"
+        .CompilerFailed { exit_code, stderr, .. } => "compiler exited ${exit_code}: ${stderr}"
+        .NotHotSwapHost => "host binary was not built with `--hot-swap` (0 registered slots)"
+        .SlotNotFound { fqn } => "no @hot_swappable slot registered for `${fqn}`"
+        .ExpectedSigMismatch { fqn, expected, actual } => "ABI sig_hash mismatch for `${fqn}` (expected ${expected}, host ${actual})"
+        .HostSwap { err: se } => "hot-swap load/apply failed: ${se}"
+        .NoActivePatch => "no active hot-patch to roll back"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateful Live Host Controller (`HotReloadController`)
+// ---------------------------------------------------------------------------
+
+pub struct HotReloadController {
+    pub dir: str
+    pub sess: pe_script.HotPatchSession
+    pub last_raw: str
+    pub last_seq: u64
+    pub last_status: HotReloadStatus
+}
+
+pub fn HotReloadController.open(dir: str) -> HotReloadController {
+    let sess = pe_script.HotPatchSession.attach()
+    let init = HotReloadStatus {
+        ok: true
+        seq: 0u64
+        action: "ready"
+        def_fqn: ""
+        generation: sess.generation
+        patched_count: 0u64
+        swap_us: 0u64
+        active_depth: sess.active_patch_depth()
+        total_applied: sess.total_applied
+        total_rollbacks: sess.total_rollbacks
+        total_rejected: sess.total_rejected
+        error: ""
+    }
+    HotReloadController {
+        dir: dir.clone()
+        sess: move sess
+        last_raw: ""
+        last_seq: 0u64
+        last_status: move init
+    }
+}
+
+priv fn write_status_atomic(dir: str, st: HotReloadStatus) needs { std.sys.Fs, std.sys.Stdio } {
+    if dir.is_empty() { return }
+    std.sys.Fs.make_dir_all(dir) catch {
+        err => {
+            std.sys.Stdio.eprintln("[hot-reload] cannot create status dir ${dir}: ${err.kind.message()}")
+            return
+        }
+    }
+    let tmp = "${dir}/${HOT_RELOAD_STATUS_FILE}.tmp"
+    let dst = "${dir}/${HOT_RELOAD_STATUS_FILE}"
+    let payload = "${st.to_json()}\n"
+    std.sys.Fs.write(tmp, std.bytes.of_str(payload)) catch {
+        err => {
+            std.sys.Stdio.eprintln("[hot-reload] cannot write ${tmp}: ${err.kind.message()}")
+            return
+        }
+    }
+    std.sys.Fs.rename(tmp, dst) catch {
+        err => std.sys.Stdio.eprintln("[hot-reload] cannot publish ${dst}: ${err.kind.message()}")
+    }
+}
+
+priv fn controller_status(
+    c: HotReloadController,
+    ok: bool,
+    seq: u64,
+    action: str,
+    def_fqn: str,
+    patched_count: u64,
+    swap_us: u64,
+    error: str,
+) -> HotReloadStatus {
+    HotReloadStatus {
+        ok
+        seq
+        action: action.clone()
+        def_fqn: def_fqn.clone()
+        generation: c.sess.generation
+        patched_count
+        swap_us
+        active_depth: c.sess.active_patch_depth()
+        total_applied: c.sess.total_applied
+        total_rollbacks: c.sess.total_rollbacks
+        total_rejected: c.sess.total_rejected
+        error: error.clone()
+    }
+}
+
+/// Applies one parsed `HotReloadDirective` atomically; any failure keeps the previous working
+/// generation live and records a structured diagnostic.
+pub fn HotReloadController.apply_directive(mut c: HotReloadController, directive: HotReloadDirective) -> HotReloadStatus
+needs { std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let st = match directive.action {
+        .Patch { items } => {
+            let applied_in_batch: u64 = 0u64
+            let total_slots: u64 = 0u64
+            let last_def = ""
+            let batch_err: Option<str> = .None
+            for i in 0u64..items.len() {
+                let item = items[i]
+                last_def = item.def_fqn.clone()
+                match pe_script.apply_def_patch(mut c.sess, item.def_fqn, item.dylib_path, item.expected_sig_hash) {
+                    .Ok(ap) => {
+                        applied_in_batch += 1u64
+                        total_slots += ap.patched_count
+                    }
+                    .Err(err) => {
+                        batch_err = .Some(format_hot_patch_error(err))
+                        break
+                    }
+                }
+            }
+            let swap_us = (std.perf.now_ns() - t0) / 1000u64
+            match batch_err {
+                .None => {
+                    std.sys.Stdio.eprintln(
+                        "[hot-reload] applied seq=${directive.seq} gen=${c.sess.generation} def=${last_def} slots=${total_slots} swap_us=${swap_us}",
+                    )
+                    controller_status(c, true, directive.seq, "patch", last_def, total_slots, swap_us, "")
+                }
+                .Some(why) => {
+                    // Roll back any partial batch commits so multi-def updates stay atomic.
+                    for _ in 0u64..applied_in_batch {
+                        let _ = pe_script.rollback_def_patch(mut c.sess)
+                    }
+                    std.sys.Stdio.eprintln(
+                        "[hot-reload] rejected seq=${directive.seq} def=${last_def} (keeping gen=${c.sess.generation} live): ${why}",
+                    )
+                    controller_status(c, false, directive.seq, "patch", last_def, 0u64, swap_us, why)
+                }
+            }
+        }
+        .Rollback => {
+            let res = pe_script.rollback_def_patch(mut c.sess)
+            let swap_us = (std.perf.now_ns() - t0) / 1000u64
+            match res {
+                .Ok(rb) => {
+                    std.sys.Stdio.eprintln(
+                        "[hot-reload] rolled back seq=${directive.seq} def=${rb.def_fqn} restored=${rb.restored_count} depth=${rb.remaining_depth} swap_us=${swap_us}",
+                    )
+                    controller_status(c, true, directive.seq, "rollback", rb.def_fqn, rb.restored_count, swap_us, "")
+                }
+                .Err(err) => {
+                    let why = format_hot_patch_error(err)
+                    std.sys.Stdio.eprintln("[hot-reload] rollback rejected seq=${directive.seq}: ${why}")
+                    controller_status(c, false, directive.seq, "rollback", "", 0u64, swap_us, why)
+                }
+            }
+        }
+        .BuildError { message } => {
+            c.sess.total_rejected += 1u64
+            std.sys.Stdio.eprintln(
+                "[hot-reload] build error seq=${directive.seq} (keeping gen=${c.sess.generation} live): ${message}",
+            )
+            controller_status(c, false, directive.seq, "error", "", 0u64, 0u64, message)
+        }
+    }
+    c.last_status = st.clone()
+    st
+}
+
+/// Polls `<dir>/current.json` once. Returns `.None` in O(1) when unchanged or absent.
+pub fn HotReloadController.poll_once(mut c: HotReloadController) -> Option<HotReloadStatus>
+needs { std.sys.Fs, std.sys.Stdio } {
+    if c.dir.is_empty() { return .None }
+    let pub_path = "${c.dir}/${HOT_RELOAD_CURRENT_FILE}"
+    let raw = match (try std.sys.Fs.read_text(pub_path)).ok() {
+        .Some(text) => text
+        .None => return .None
+    }
+    if raw.trim().is_empty() || raw == c.last_raw {
+        return .None
+    }
+    c.last_raw = raw.clone()
+    let directive = match parse_hot_reload_directive(raw) {
+        .Ok(d) => move d
+        .Err(why) => {
+            c.sess.total_rejected += 1u64
+            std.sys.Stdio.eprintln(
+                "[hot-reload] malformed publication (keeping gen=${c.sess.generation} live): ${why}",
+            )
+            let bad = controller_status(c, false, c.last_seq, "parse", "", 0u64, 0u64, why)
+            c.last_status = bad.clone()
+            write_status_atomic(c.dir, bad)
+            return .Some(bad)
+        }
+    }
+    if directive.seq != 0u64 && directive.seq == c.last_seq {
+        return .None
+    }
+    if directive.seq != 0u64 {
+        c.last_seq = directive.seq
+    }
+    let st = c.apply_directive(directive)
+    write_status_atomic(c.dir, st)
+    .Some(st)
+}
+
+// ---------------------------------------------------------------------------
+// Background Watcher Thread for Live `run_desktop_entry()` Sessions
+// ---------------------------------------------------------------------------
+
+priv linear struct HotReloadWatcherJob {
+    stop_rx: std.sync.Receiver<bool>
+    dir: str
+    poll_ns: u64
+}
+
+pub linear struct HotReloadWatcher {
+    stop: std.sync.Channel<bool>
+    thread: Option<std.sys.Thread<u64>>
+}
+
+priv fn run_hot_reload_watcher_thread(move job: HotReloadWatcherJob) -> u64
+needs { std.sys.Fs, std.sys.Stdio } {
+    let HotReloadWatcherJob { stop_rx, dir, poll_ns } = move job
+    let ctrl = HotReloadController.open(dir)
+    write_status_atomic(ctrl.dir, ctrl.last_status)
+    std.sys.Stdio.eprintln(
+        "[hot-reload] watcher active dir=${ctrl.dir} slots=${ctrl.sess.slot_count()}",
+    )
+    let events: u64 = 0u64
+    loop {
+        if ctrl.poll_once() is .Some(_) {
+            events += 1u64
+        }
+        match stop_rx.recv_timeout(poll_ns) {
+            .Err(std.sync.RecvTimeoutError.Timeout) => {}
+            _ => break
+        }
+    }
+    std.sync.Receiver.release(move stop_rx)
+    events
+}
+
+pub fn HotReloadWatcher.start(dir: str, poll_ms: u64) -> HotReloadWatcher
+needs { std.sys.Threads, std.sys.Fs, std.sys.Stdio } {
+    let stop = std.sync.Channel.new<bool>(1u64)
+    let job = HotReloadWatcherJob {
+        stop_rx: stop.with_receiver(|r| r.share())
+        dir: dir.clone()
+        poll_ns: hr_clamp_poll_ms(poll_ms) * 1_000_000u64
+    }
+    let thread: Option<std.sys.Thread<u64>> = match move std.sys.Thread.spawn(
+        move job,
+        std.sys.Thread.Options { name: .Some("hot-reload") },
+        { move j => run_hot_reload_watcher_thread(move j) },
+    ) {
+        .Ok(running) => .Some(move running)
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = move failed
+            let HotReloadWatcherJob { stop_rx: unused, .. } = move arg
+            std.sync.Receiver.release(move unused)
+            std.sys.Stdio.eprintln("[hot-reload] failed to start watcher thread: ${error}")
+            .None
+        }
+    }
+    HotReloadWatcher { stop: move stop, thread: move thread }
+}
+
+pub fn HotReloadWatcher.stop(move w: HotReloadWatcher) -> u64 {
+    let HotReloadWatcher { stop, thread } = move w
+    std.sync.Channel.close(stop)
+    let events = match move thread {
+        .Some(running) => std.sys.Thread.join(move running)
+        .None => 0u64
+    }
+    std.sync.Channel.release(move stop)
+    events
+}
+
+// ---------------------------------------------------------------------------
+// Headless Resident Probe Loop (`--hot-reload-probe` / `--hot-reload-stdin`)
+// ---------------------------------------------------------------------------
+
+priv fn probe_eval_json(event: str, tick: u64, ctrl: HotReloadController) -> str {
+    let val = hot_reload_probe_value(tick, 7i64)
+    let banner = hot_reload_probe_banner(tick)
+    "{\"event\":\"${hr_json_escape(event)}\",\"tick\":${tick},\"generation\":${ctrl.sess.generation},\"slots\":${ctrl.sess.slot_count()},\"value\":${val},\"banner\":\"${hr_json_escape(banner)}\"}\n"
+}
+
+priv fn probe_status_json(st: HotReloadStatus, tick: u64) -> str {
+    "{\"event\":\"status\",\"status\":${st.to_json()},\"value\":${hot_reload_probe_value(tick, 7i64)},\"banner\":\"${hr_json_escape(hot_reload_probe_banner(tick))}\"}\n"
+}
+
+priv fn read_stdin_lines_loop(mut ctrl: HotReloadController) -> u8
+needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tick: u64 = 1u64
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => 0u64 }
+        if n == 0u64 { break }
+        pending.push_bytes(chunk.view_of())
+        loop {
+            let view = pending.view_of()
+            let nl_pos: Option<u64> = for i in 0u64..view.len() {
+                if view[i] == 10u8 { break .Some(i) }
+            } else { .None }
+            let .Some(pos) = nl_pos else { break }
+            let line = std.text.from_utf8_lossy(view[0u64..pos]).trim().clone()
+            let rest_len = view.len() - (pos + 1u64)
+            let next_buf = std.bytes.Bytes.with_capacity(rest_len)
+            if rest_len > 0u64 { next_buf.push_bytes(view[(pos + 1u64)..view.len()]) }
+            pending = move next_buf
+            if line.is_empty() { continue }
+            if line == "quit" || line == "exit" { return 0u8 }
+            if line == "eval" {
+                let _ = ctrl.poll_once()
+                std.sys.Stdio.write_out(probe_eval_json("eval", tick, ctrl))?
+                tick += 1u64
+            } else if line == "poll" {
+                match ctrl.poll_once() {
+                    .Some(st) => std.sys.Stdio.write_out(probe_status_json(st, tick))?
+                    .None => std.sys.Stdio.write_out("{\"event\":\"unchanged\",\"generation\":${ctrl.sess.generation}}\n")?
+                }
+            } else if line == "slots" {
+                std.sys.Stdio.write_out("${format_hot_reload_slots_json(ctrl.sess)}\n")?
+            } else if line == "rollback" {
+                let st = ctrl.apply_directive(HotReloadDirective { seq: ctrl.last_seq + 1u64, action: .Rollback })
+                write_status_atomic(ctrl.dir, st)
+                std.sys.Stdio.write_out(probe_status_json(st, tick))?
+            } else if line.starts_with("apply ") {
+                let rest = line[6u64..line.len()].trim()
+                let sp_pos: Option<u64> = for k in 0u64..rest.len() {
+                    if rest.byte(k) == 32u8 { break .Some(k) }
+                } else { .None }
+                match sp_pos {
+                    .Some(sp) => {
+                        let item = HotReloadPatchItem {
+                            def_fqn: rest[0u64..sp].trim().clone()
+                            dylib_path: rest[(sp + 1u64)..rest.len()].trim().clone()
+                            expected_sig_hash: .None
+                            compile_ms: 0u64
+                        }
+                        let st = ctrl.apply_directive(HotReloadDirective { seq: ctrl.last_seq + 1u64, action: .Patch { items: [move item] } })
+                        write_status_atomic(ctrl.dir, st)
+                        std.sys.Stdio.write_out(probe_status_json(st, tick))?
+                    }
+                    .None => std.sys.Stdio.write_out("{\"event\":\"error\",\"error\":\"usage: apply <fqn> <dylib_path>\"}\n")?
+                }
+            } else {
+                std.sys.Stdio.write_out("{\"event\":\"error\",\"error\":\"unknown command `${hr_json_escape(line)}`\"}\n")?
+            }
+        }
+    }
+    0u8
+}
+
+priv fn run_hot_reload_probe(cfg: HotReloadConfig) -> u8
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = cfg.dir ?? ""
+    let ctrl = HotReloadController.open(dir)
+    if !ctrl.dir.is_empty() { write_status_atomic(ctrl.dir, ctrl.last_status) }
+    std.sys.Stdio.write_out(probe_eval_json("ready", 1u64, ctrl))?
+    if cfg.stdin_mode { return read_stdin_lines_loop(mut ctrl)? }
+    let tick: u64 = 1u64
+    let sleep_dur = std.time.millis(cfg.poll_ms.to_i64())
+    loop {
+        if ctrl.poll_once() is .Some(st) { std.sys.Stdio.write_out(probe_status_json(st, tick))? }
+        tick += 1u64
+        if cfg.max_ticks > 0u64 && tick > cfg.max_ticks { break }
+        std.sys.Clock.sleep(sleep_dur)
+    }
+    0u8
+}
+
+/// Hot-reload opt-in entrypoint called from `targets/player-desktop-bin/src/main.blood`
+/// ONLY when `hot_reload_requested()` returns `true`.
+pub fn run_hot_reload_entry() -> u8
+needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Threads,
+    pe.ffi.sdl3.Sdl3Raw,
+    pe.ffi.wgpu.WgpuRaw,
+    pe.ffi.wgpu.MetalVramObjc,
+    objc.ObjcArc,
+    pe.ffi.crash.CrashRaw,
+    // #if pe-network
+    pe.ffi.net_tls.NetTlsRaw,
+    // #endif pe-network
+    pe_script.GameDlRaw,
+    std.Unsafe,
+}
+fails { std.sys.IoError } {
+    let raw_args = collect_cli_args()
+    let env_dir = std.sys.Env.var(HOT_RELOAD_ENV_DIR)
+    let cfg = parse_hot_reload_config(raw_args.view_of(), env_dir)
+    if cfg.mistake is .Some(why) {
+        std.sys.Stdio.eprintln("FAIL: player-desktop hot-reload: ${why}")
+        return 1u8
+    }
+    if cfg.list_slots {
+        let sess = pe_script.HotPatchSession.attach()
+        std.sys.Stdio.write_out("${format_hot_reload_slots_json(sess)}\n")?
+        return 0u8
+    }
+    if cfg.probe_mode {
+        return run_hot_reload_probe(cfg)?
+    }
+    if cfg.dir is .Some(dir) {
+        let watcher = HotReloadWatcher.start(dir, cfg.poll_ms)
+        let res = try {
+            provide { HotReloadFilteredEnv(cfg.forwarded_args) } {
+                run_desktop_entry()?
+            }
+        }
+        let _ = HotReloadWatcher.stop(move watcher)
+        return match res {
+            .Ok(code) => code
+            .Err(err) => fail err
+        }
+    }
+    provide { HotReloadFilteredEnv(cfg.forwarded_args) } {
+        run_desktop_entry()?
+    }
+}
