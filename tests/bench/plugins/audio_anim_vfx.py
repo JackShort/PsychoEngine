@@ -462,9 +462,7 @@ def _run_audio_cook_author_cli(ctx: BenchContext, cfg: EngineConfig, _idx: int) 
             "edit_chord_spectrogram_sha": str(ed_chord["products"]["spectrogram"]["sha256"]),
             "analyze_chord_sha": sha256_json(canon_json(an_chord["report"])),
             "arrange_hall_source_sha": str(arr_hall["products"]["source"]["sha256"]),
-            "arrange_hall_install_sha": hashlib.sha256(
-                str(arr_hall["report"]["install"]["source"]).encode("utf-8")
-            ).hexdigest(),
+            "arrange_hall_install_sha": sha256_json(canon_json(arr_hall["report"]["install"])),
             "arrange_flyby_source_sha": str(arr_flyby["products"]["source"]["sha256"]),
             "configure_details_sha": sha256_json(canon_json(strip_volatile(conf_res.get("details", {})))),
             "probe_sha": sha256_json(canon_json(strip_volatile(probe_res))),

@@ -1,42 +1,101 @@
-// Pure-Venom authoring script converted from `plugins/audio/examples/hall.psy` (`caps: []`, `@deterministic`).
-// A walk from a street into a hall with music and an organ behind a gate. audio.arrange turns the score and
-// the rooms into sound graphs and a library, and the game script drives them. Pass input.score for your own.
+// A walk from a street into a hall with music and an organ behind a gate. `audio.arrange` turns the score and the rooms into
+// sound graphs and into the settings of the plugin. The game script moves the listener, opens the gate and picks the
+// sections. The score is examples/hall.json. Give another one as `score` in the input. Run it with script.run in a blank
+// project. It plays the walk and returns what the plugin says at its end.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
+priv const GAME: str = r##"@derive(std.Json)
+pub struct State { pub audio: std.json.Value = std.json.Value.Null }
+@derive(std.Json)
+struct Listener { at: [f32; 3], room: str }
+@derive(std.Json)
+struct Portal { id: str, open: bool }
+@derive(std.Json)
+struct Music { section: str }
+@derive(std.Json)
+struct Nothing {}
+@derive(std.Json)
+struct Cam { eye: [f32; 3], target: [f32; 3], fov: f32 }
 
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let audio = f.plugin("audio")
+    // Walk from the street through the wall's gate in three seconds.
+    let t = f.tick.to_f32() / 60.0f32
+    let x = -4.0f32 + 2.0f32 * (if t < 3.0f32 { t } else { 3.0f32 })
+    let inside = x > 0.0f32
+    audio.call(mut f, "ear", "setListener", Listener { at: [x, 1.6f32, 3.0f32], room: if inside { "nave" } else { "street" } })
+    if f.tick == 90u32 {
+        audio.call(mut f, "gate", "setPortal", Portal { id: "gate", open: true })
+        f.set_visible("gate", false)
     }
+    if f.tick == 130u32 { audio.call(mut f, "score", "setSection", Music { section: "crossing" }) }
+    if audio.query<Nothing, std.json.Value>(mut f, "status", Nothing {}) is .Some(now) { s.audio = now }
+    f.camera(Cam { eye: [x - 5.0f32, 2.6f32, 5.0f32], target: [x + 2.0f32, 1.5f32, 2.0f32], fov: 55.0f32 })
 }
+"##
 
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/audio/examples/hall.venom\",\"name\":\"hall\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"audio.describe\",\"args\":{}}]}")
+priv const BUILD: str = r##"{
+  "calls": [
+    {
+      "op": "scene.patch",
+      "args": {
+        "base": "$revision", "requestKey": "$task/scene",
+        "ops": [
+          {"op": "game.set", "field": "name", "value": "Into the hall"},
+          {"op": "terrain.configure", "value": {"form": "flat", "water": "dry", "elevation": 0}},
+          {"op": "game.set", "field": "play.audio", "value": "AUDIO"},
+          {
+            "op": "create", "id": "partition", "at": [0, 2, 0],
+            "components": {
+              "Visual": {"kind": "box", "size": [0.4, 4, 4], "color": "#9a8f80"},
+              "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [0.2, 2, 2]}}
+            }
+          },
+          {
+            "op": "create", "id": "gate", "at": [0, 1.5, 3],
+            "components": {"Visual": {"kind": "box", "size": [0.15, 3, 2], "color": "#5b3d28"}, "Driver": {}}
+          },
+          {
+            "op": "create", "id": "organ", "at": [4, 1, 0],
+            "components": {"Visual": {"kind": "box", "size": [1, 2, 2], "color": "#b88b4a", "metallic": 0.6, "roughness": 0.4}}
+          },
+          {"op": "game.set", "field": "rules", "value": "game"},
+          {"op": "script.set", "id": "game", "source": "GAME"}
+        ]
+      }
+    },
+    {"op": "audio.configure", "args": {"base": "$revision", "value": "SETTINGS", "requestKey": "$task/audio"}},
+    {"op": "run.start", "args": {"revision": "$revision", "requestKey": "$task/run"}},
+    {"op": "run.step", "args": {"run": "$run", "expectedTick": 0, "ticks": 240, "requestKey": "$task/step"}},
+    {"op": "play.inspect", "args": {"run": "$run"}}
+  ],
+  "return": {"revision": "$revision", "tick": "$last.tick", "audio": "$last.state.audio"}
+}"##
+
+/// The value at a path such as "result.report", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
 }
 
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    // The plugin describes the same score as an example. Arrange it first and build the project from the answer.
+    if at(req, "lastResults").is_null() {
+        let score = at(req, "score")
+        if score.is_null() {
+            return .Ok(r##"{"continue":true,"calls":[{"op":"audio.describe","args":{}},{"op":"audio.arrange","args":{"args":"$calls.0.examples.arrangement"}}]}"##)
+        }
+        return .Ok("{\"continue\":true,\"calls\":[{\"op\":\"audio.describe\",\"args\":{}},{\"op\":\"audio.arrange\",\"args\":{\"args\":${score.encode()}}}]}")
+    }
+    let install = at(req, "lastResults.1.result.report.install")
+    .Ok(BUILD.replace("\"AUDIO\"", at(install, "audio").encode()).replace("\"SETTINGS\"", at(install, "settings").encode())
+        .replace("\"GAME\"", std.json.encode(GAME)))
 }

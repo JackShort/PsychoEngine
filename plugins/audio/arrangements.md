@@ -5,10 +5,12 @@ A score can keep two stems in phase while the player changes rooms. A source in 
 ## Install a score
 
 1. Read [hall.json](examples/hall.json). It plays two procedural stems and an oscillator. It needs no WAVs. The optional wall is the physical body `partition`.
-2. Pass the arrangement to `audio.arrange` as `args`. The project does not change. `report.install.audio` has the graphs and parameters. The report also has the workload.
+2. Pass the arrangement to `audio.arrange` as `args`. The project does not change. `report.install` has the graphs and parameters under `audio` and the settings of the plugin under `settings`. The report also has the workload.
 3. Set `play.audio` to `install.audio` with a `game.set` in `scene.patch`. If the game has sound already, merge the graphs and parameters into it.
-4. Give `music` and `acoustics` of the arrangement to `audio.configure` as `value`. Replace the `source` of each stem and emitter by its `voice`. This is the name of its graph: `hall_m_drone` for the stem `drone` and `hall_s_organ` for the emitter `organ`. For a pulse, also set `pulseFrames` to the length of its sample at 48 kHz.
+4. Give `install.settings` to `audio.configure` as `value`. It has the music and the rooms, and each stem and emitter names its graph as `voice`. If the plugin has settings already, merge them.
 5. The plugin now plays the score by itself. The game script moves the listener and changes portals and sections.
+
+[hall.venom](examples/hall.venom) does all of this in a blank project and returns what the plugin says after the walk. Its game script is much like this one:
 
 ```venom
 @derive(std.Json)
