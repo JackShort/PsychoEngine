@@ -61,7 +61,13 @@ fn check_interface(p: Project, mut f: GameFaults) -> u64 {
     let used = 0u64
     let has_handle = names_word(source, "handle")
     match move lowered(source) {
-        .Ok(code) => { used = check_elements(code, source, css, has_handle, mut f) }
+        .Ok(code) => {
+            used = check_elements(code, source, css, has_handle, mut f)
+            let script = pe_menu.UiScript.parse(code)
+            for i in 0u64..script.faults.len() {
+                f.error("ui_compile_error", "ui/game.jsx:${script.faults[i].line}", "The code of the interface cannot run: ${script.faults[i].why}", "Change that line with ui.set. docs/portable-ui.md tells what the code can use.")
+            }
+        }
         .Err(why) => f.error("ui_compile_error", "ui/game.jsx", "The code of the interface cannot be read: ${why}", "Fix the JSX with ui.set.")
     }
     if !names_word(source, "view") {
@@ -216,6 +222,7 @@ priv fn after_view_text(b: [u8], from: u64) -> u64 {
     while i < b.len() {
         if b[i] == '\\' { i += 2u64; continue }
         if b[i] == b[from] { return i + 1u64 }
+        if b[from] == '`' && b[i] == '$' && i + 1u64 < b.len() && b[i + 1u64] == '{' { i = after_brackets(b, i + 1u64); continue }
         i += 1u64
     }
     b.len()
@@ -255,7 +262,7 @@ priv fn after_brackets(b: [u8], from: u64) -> u64 {
 }
 
 /// The elements in code that `interface.jsx_transform` has written: each is
-/// `__jsx(tag,{"name":value,...(more)},[children],"file:line:column")`.
+/// `__jsx(tag,{"name":value,...(more)},[children],"file:line:column")`, with empty lines in front of names, children and the end.
 priv fn collect_elements(code: str, mut out: Vec<ViewElement>, deep: u64) {
     if deep > interface.JSX_MAX_DEPTH { return }
     let b: [u8] = code
@@ -274,7 +281,7 @@ priv fn collect_elements(code: str, mut out: Vec<ViewElement>, deep: u64) {
         let spread = false
         i = end + 2u64
         while at(i) != '}' {
-            if at(i) == ',' { i += 1u64; continue }
+            if at(i) == ',' || at(i) == '\n' { i += 1u64; continue }
             if at(i) == '.' {
                 let close = after_brackets(b, i + 3u64)
                 spread = true

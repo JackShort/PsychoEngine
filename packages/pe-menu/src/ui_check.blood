@@ -1,0 +1,324 @@
+/// Tells what the code of an interface has that the interpreter cannot run, without running it. `ui.test` and the build ask here.
+namespace pe_menu
+
+/// The methods of lists, texts, numbers and objects.
+const UI_METHODS: [str; 46] = [
+    "at", "concat", "endsWith", "entries", "every", "fill", "filter", "find", "findIndex", "flat", "flatMap", "forEach", "hasOwnProperty",
+    "includes", "indexOf", "join", "keys", "lastIndexOf", "map", "padEnd", "padStart", "pop", "push", "reduce", "repeat", "replace", "replaceAll",
+    "reverse", "shift", "slice", "some", "sort", "splice", "split", "startsWith", "substring", "charAt", "toFixed", "toLowerCase", "toString",
+    "toUpperCase", "trim", "trimEnd", "trimStart", "unshift", "values",
+]
+
+priv struct UiNames {
+    /// The names of the functions and blocks around a place, and in how many functions each of them stands
+    names: Vec<str>
+    levels: Vec<u64>
+    level: u64 = 0u64
+    /// The names of the whole file
+    wide: std.Set<str>
+    /// The names of fields that may hold a function
+    fields: std.Set<str>
+    /// The names of the declaration that is read now
+    pending: Vec<str>
+    pending_level: u64 = 0u64
+    /// The names that a function uses from the code around it, and those that change
+    kept: std.Set<str>
+    changed: std.Set<str>
+    /// The names of the blocks around a place, also those that are declared behind it
+    all: Vec<str>
+    all_levels: Vec<u64>
+    early: std.Set<str>
+    faults: Vec<UiFault>
+}
+
+fn UiNames.declare(mut n: UiNames, name: str) {
+    n.names.push(name.clone())
+    n.levels.push(n.level)
+}
+
+fn UiNames.truncate(mut n: UiNames, len: u64) {
+    n.names.truncate(len)
+    n.levels.truncate(len)
+}
+
+/// In how many functions the innermost name of this kind stands.
+fn UiNames.level_of(n: UiNames, name: str) -> Option<u64> {
+    let i = n.names.len()
+    while i > 0u64 {
+        i -= 1u64
+        if n.names[i] == name { return .Some(n.levels[i]) }
+    }
+    .None
+}
+
+priv fn is_ui_word(words: [str], name: str) -> bool {
+    for i in 0u64..words.len() { if words[i] == name { return true } }
+    false
+}
+
+/// What to use in place of a name that browsers have.
+priv fn ui_name_hint(name: str) -> str {
+    match name {
+        "Date" | "performance" => ". There is no clock here. Count with ui.game.tick"
+        "setTimeout" | "setInterval" | "requestAnimationFrame" => ". There are no timers here. Use ui.game.tick, or an animation in the style"
+        "console" => ". Show the value in an element, or read it with ui.test"
+        "window" | "document" | "localStorage" | "navigator" => ". An interface runs without a browser. Use command and ui"
+        "Map" => ". Use an object"
+        "Set" => ". Use a list and includes"
+        "fetch" | "Promise" => ". handle and view give their answer at once"
+        _ => ""
+    }
+}
+
+priv fn ui_method_hint(name: str) -> str {
+    match name {
+        "match" | "matchAll" | "test" | "exec" | "search" => ". There are no regular expressions here. Use includes, startsWith, indexOf, split or replace"
+        "localeCompare" => ". Compare two texts with < and >"
+        "toLocaleString" | "toPrecision" => ". Use toFixed or String"
+        "charCodeAt" | "codePointAt" => ". Compare characters as texts"
+        _ => ""
+    }
+}
+
+/// Whether `Math.name` and the like exist.
+priv fn is_ui_part(owner: str, name: str) -> bool {
+    match owner {
+        "Math" => is_ui_word(["PI", "E", "SQRT2", "LN2", "LN10"], name) || (ui_number_fn("Math.${name}", [.Num { v: 1.0 }, .Num { v: 1.0 }]) is .Some(_))
+        "Number" => is_ui_word(["MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "EPSILON", "NaN", "POSITIVE_INFINITY", "NEGATIVE_INFINITY"], name)
+            || (ui_number_fn("Number.${name}", [.Num { v: 1.0 }]) is .Some(_))
+        "Array" => is_ui_word(["isArray", "from", "of"], name)
+        "Object" => is_ui_word(["keys", "values", "entries", "assign", "freeze", "isFrozen", "fromEntries"], name)
+        "JSON" => is_ui_word(["parse", "stringify"], name)
+        _ => true
+    }
+}
+
+fn UiNames.know(mut n: UiNames, s: UiScript, at: u64, name: str) {
+    let inside = n.level > n.pending_level && is_ui_word(n.pending.view_of(), name)
+    if inside || (n.level_of(name) is .Some(level) && level < n.level) { let _ = n.kept.insert(name.clone()) }
+    if n.level_of(name) is .None {
+        let i = n.all.len()
+        while i > 0u64 && n.all[i - 1u64] != name { i -= 1u64 }
+        if i > 0u64 && n.all_levels[i - 1u64] < n.level {
+            let _ = n.kept.insert(name.clone())
+            let _ = n.early.insert(name.clone())
+            inside = true
+        }
+    }
+    if inside {
+        let _ = n.changed.insert(name.clone())
+        return
+    }
+    if n.level_of(name) is .Some(_) || n.wide.contains(name) || is_ui_word(UI_HOST_NAMES, name) || is_ui_word(["Math", "NaN", "Infinity"], name) { return }
+    let why = if is_ui_word(n.pending.view_of(), name) {
+        "`${name}` is not known yet where its own value uses it. Declare it before"
+    } else if is_ui_word(n.all.view_of(), name) { "`${name}` is declared behind this line. Declare it before" } else { "`${name}` is not known here${ui_name_hint(name)}" }
+    add_ui_fault(mut n.faults, s.lines[at], why)
+}
+
+/// Notes the name that gets a new value, or a part of one.
+fn UiNames.change(mut n: UiNames, s: UiScript, target: u64) {
+    let at = target
+    loop {
+        match s.exprs[at] {
+            .Ident { name } => {
+                if n.level_of(name) is .Some(_) { let _ = n.changed.insert(name.clone()) }
+                return
+            }
+            .Member { obj, .. } | .Index { obj, .. } => at = obj
+            _ => return
+        }
+    }
+}
+
+priv fn UiScript.walk_stmt(s: UiScript, at: u64, mut n: UiNames) {
+    let mark = n.names.len()
+    match s.stmts[at] {
+        .VarDecl { names, inits, wide } => {
+            for i in 0u64..names.len() {
+                if inits[i] is .Some(e) {
+                    let (around, level) = (std.mem.replace(mut n.pending, names.clone()), n.pending_level)
+                    n.pending_level = n.level
+                    s.walk_expr(e, mut n)
+                    n.pending = move around
+                    n.pending_level = level
+                    if wide { let _ = n.changed.insert(names[i].clone()) }
+                }
+                if !wide { n.declare(names[i]) }
+            }
+            return
+        }
+        .If { cond, then_s, else_s } => {
+            s.walk_expr(cond, mut n)
+            s.walk_stmt(then_s, mut n)
+            if else_s is .Some(e) { s.walk_stmt(e, mut n) }
+        }
+        .Return { val } => if val is .Some(e) { s.walk_expr(e, mut n) }
+        .Throw { val } => s.walk_expr(val, mut n)
+        .ForOf { name, source, body, .. } => {
+            s.walk_expr(source, mut n)
+            n.declare(name)
+            s.walk_stmt(body, mut n)
+        }
+        .ForLoop { init, cond, step, body } => {
+            if init is .Some(i) { s.walk_stmt(i, mut n) }
+            if cond is .Some(e) { s.walk_expr(e, mut n) }
+            if step is .Some(e) { s.walk_expr(e, mut n) }
+            s.walk_stmt(body, mut n)
+        }
+        .While { cond, body } => {
+            s.walk_expr(cond, mut n)
+            s.walk_stmt(body, mut n)
+        }
+        .Break | .Continue => {}
+        .Block { stmts, .. } => {
+            let begin = n.all.len()
+            for i in 0u64..stmts.len() {
+                if s.stmts[stmts[i]] is .VarDecl { names, .. } { for k in 0u64..names.len() { n.all.push(names[k].clone()); n.all_levels.push(n.level) } }
+            }
+            for i in 0u64..stmts.len() { s.walk_stmt(stmts[i], mut n) }
+            n.all.truncate(begin)
+            n.all_levels.truncate(begin)
+        }
+        .ExprStmt { expr } => s.walk_expr(expr, mut n)
+    }
+    n.truncate(mark)
+}
+
+/// The body of an arrow function. One that a method of a list calls right away runs in the scope around it.
+priv fn UiScript.walk_arrow(s: UiScript, at: u64, right_away: bool, mut n: UiNames) {
+    let .Arrow { params, body_expr, body_stmt } = s.exprs[at] else { return }
+    let mark = n.names.len()
+    if !right_away { n.level += 1u64 }
+    for i in 0u64..params.len() { n.declare(params[i]) }
+    if body_expr is .Some(e) { s.walk_expr(e, mut n) }
+    if body_stmt is .Some(b) { s.walk_stmt(b, mut n) }
+    if !right_away { n.level -= 1u64 }
+    n.truncate(mark)
+}
+
+priv fn UiScript.walk_call(s: UiScript, at: u64, callee: u64, args: Vec<u64>, maybe: bool, mut n: UiNames) {
+    let from = 0u64
+    match s.exprs[callee] {
+        .Ident { name } if name == "__jsx" => {
+            let own = args.len() > 1u64 && (s.exprs[args[0u64]] is .Str { .. })
+            if own && s.exprs[args[1u64]] is .Object { keys, vals, .. } {
+                for i in 0u64..keys.len() {
+                    if s.exprs[vals[i]] is .Arrow { .. } {
+                        add_ui_fault(mut n.faults, s.lines[vals[i]], "`${keys[i]}` of an element takes no function. Give it the name of an action, and answer that in handle(event, state, ui)")
+                    }
+                }
+            }
+        }
+        .Member { obj, prop, .. } => {
+            let owner = match s.exprs[obj] {
+                .Ident { name } if n.level_of(name) is .None && !n.wide.contains(name) => name.clone()
+                _ => ""
+            }
+            let host = is_ui_word(["Math", "Number", "Array", "Object", "JSON"], owner)
+            if host {
+                if !is_ui_part(owner, prop) {
+                    let why = if owner == "Math" && prop == "random" { ". Take random numbers in the game script, with f.draw()" } else { "" }
+                    add_ui_fault(mut n.faults, s.lines[at], "`${owner}.${prop}()` is not known here${why}")
+                }
+            } else {
+                s.walk_expr(obj, mut n)
+                if !maybe && !is_ui_word(UI_METHODS, prop) && !n.fields.contains(prop) {
+                    add_ui_fault(mut n.faults, s.lines[at], "`${prop}()` is not known here${ui_method_hint(prop)}")
+                }
+                if ui_changes_list(prop) { n.change(s, obj) }
+                if ui_walk_of(prop) != WALK_NONE && !n.fields.contains(prop) && !args.is_empty() && s.exprs[args[0u64]] is .Arrow { .. } {
+                    s.walk_arrow(args[0u64], true, mut n)
+                    from = 1u64
+                }
+            }
+        }
+        _ => s.walk_expr(callee, mut n)
+    }
+    for i in from..args.len() { s.walk_expr(args[i], mut n) }
+}
+
+priv fn UiScript.walk_expr(s: UiScript, at: u64, mut n: UiNames) {
+    match s.exprs[at] {
+        .Null | .Undefined | .Bool { .. } | .Num { .. } | .Str { .. } | .Fault { .. } => {}
+        .Ident { name } => n.know(s, at, name)
+        .Array { items } => for i in 0u64..items.len() { s.walk_expr(items[i], mut n) }
+        .Object { vals, .. } => for i in 0u64..vals.len() { s.walk_expr(vals[i], mut n) }
+        // `typeof name` may ask for a name that nobody declared
+        .Unary { op, arg } => if op != TK_TYPEOF || !(s.exprs[arg] is .Ident { .. }) { s.walk_expr(arg, mut n) }
+        .Binary { lhs, rhs, .. } => { s.walk_expr(lhs, mut n); s.walk_expr(rhs, mut n) }
+        .Ternary { cond, then_e, else_e } => { s.walk_expr(cond, mut n); s.walk_expr(then_e, mut n); s.walk_expr(else_e, mut n) }
+        .Member { obj, prop, .. } => {
+            s.walk_expr(obj, mut n)
+            if s.exprs[obj] is .Ident { name } && n.level_of(name) is .None && !n.wide.contains(name) && !is_ui_part(name, prop) {
+                add_ui_fault(mut n.faults, s.lines[at], "`${name}.${prop}` is not known here")
+            }
+        }
+        .Index { obj, idx, .. } => { s.walk_expr(obj, mut n); s.walk_expr(idx, mut n) }
+        .Call { callee, args, optional } => s.walk_call(at, callee, args, optional, mut n)
+        .Assign { target, val } => { n.change(s, target); s.walk_expr(target, mut n); s.walk_expr(val, mut n) }
+        .Update { target, .. } => { n.change(s, target); s.walk_expr(target, mut n) }
+        .Arrow { .. } => s.walk_arrow(at, false, mut n)
+        .Spread { arg } => s.walk_expr(arg, mut n)
+        .Entry { key, val } => { s.walk_expr(key, mut n); s.walk_expr(val, mut n) }
+        .Default { val, otherwise } => { s.walk_expr(val, mut n); s.walk_expr(otherwise, mut n) }
+        .Without { obj, .. } => s.walk_expr(obj, mut n)
+    }
+}
+
+/// Finds everything in the code that cannot run here, and the names that need a cell.
+fn UiScript.check_names(mut s: UiScript) {
+    let n = UiNames {
+        names: Vec.new<str>(), levels: Vec.new<u64>(), wide: Set.new<str>(), fields: Set.new<str>(), pending: Vec.new<str>(), faults: std.mem.take(mut s.faults)
+        kept: Set.new<str>(), changed: Set.new<str>()
+        all: Vec.new<str>(), all_levels: Vec.new<u64>(), early: Set.new<str>()
+    }
+    for i in 0u64..s.funcs.len() {
+        if !n.wide.insert(s.funcs[i].name.clone()) {
+            add_ui_fault(mut n.faults, s.funcs[i].line, "there is another function ${s.funcs[i].name}, and only the first one is called")
+        }
+    }
+    for i in 0u64..s.top_stmts.len() {
+        if s.stmts[s.top_stmts[i]] is .VarDecl { names, .. } { for k in 0u64..names.len() { let _ = n.wide.insert(names[k].clone()) } }
+    }
+    for i in 0u64..s.exprs.len() {
+        if s.exprs[i] is .Object { keys, .. } { for k in 0u64..keys.len() { let _ = n.fields.insert(keys[k].clone()) } }
+        if s.exprs[i] is .Assign { target, .. } && s.exprs[target] is .Member { prop, .. } { let _ = n.fields.insert(prop.clone()) }
+    }
+    for i in 0u64..s.top_stmts.len() {
+        s.walk_stmt(s.top_stmts[i], mut n)
+        n.truncate(0u64)
+    }
+    n.level = 1u64
+    for i in 0u64..s.funcs.len() {
+        for k in 0u64..s.funcs[i].params.len() { n.declare(s.funcs[i].params[k]) }
+        s.walk_stmt(s.funcs[i].body, mut n)
+        n.truncate(0u64)
+    }
+    std.slice.sort_by_key(mut n.faults, |f: UiFault| -> u32 { f.line })
+    for name in n.kept.items_view() { if n.changed.contains(name) { let _ = s.shared.insert(name.clone()) } }
+    s.faults = move n.faults
+    if n.early.is_empty() { return }
+    for i in 0u64..s.stmts.len() {
+        let names = Vec.new<str>()
+        if s.stmts[i] is .Block { stmts, .. } {
+            for k in 0u64..stmts.len() {
+                if s.stmts[stmts[k]] is .VarDecl { names: more, wide: false, .. } {
+                    for m in 0u64..more.len() { if n.early.contains(more[m]) { names.push(more[m].clone()) } }
+                }
+            }
+        }
+        if names.is_empty() { continue }
+        if std.mem.replace(mut s.stmts[i], UiStmt.Break) is .Block { stmts, .. } { s.stmts[i] = .Block { stmts, early: move names } }
+    }
+}
+
+/// What cannot run in this code, one line of text for each fault.
+fn UiScript.told_faults(s: UiScript) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..s.faults.len() { out.push("${interface.JSX_FILE}:${s.faults[i].line}: ${s.faults[i].why}") }
+    out
+}
+
+/// What cannot run in code that `interface.jsx_transform` made.
+pub fn told_ui_faults(code: str) -> Vec<str> { UiScript.parse(code).told_faults() }

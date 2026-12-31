@@ -159,7 +159,6 @@ SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
     "packages/kernel": 3,
     "packages/pe-codec": 8,
     "packages/pe-gpu-abi": 2,
-    "packages/pe-menu": 6,
     "packages/pe-play": 4,
     "packages/pe-project": 9,
     "packages/pe-script": 43,

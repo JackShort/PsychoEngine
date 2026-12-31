@@ -1,0 +1,294 @@
+/// What the interpreter of interfaces knows of JavaScript, and what it says about the rest.
+namespace pe_menu
+
+priv const NAMES: str = r#"
+const LIST=[3,1,2], WORDS=["pear","fig","apple"]
+const ROWS=[{id:"a",n:2,tags:["x","y"]},{id:"b",n:5},{id:"c",n:2}]
+const HERO={name:"Ada",hp:7,pos:[1,2,3]}
+"#
+
+priv fn made(source: str) -> str {
+    match try interface.jsx_transform(source) { .Ok(code) => code, .Err(why) => why.message() }
+}
+
+test "a function of the file finds its names again at the next event" {
+    let pkg = interface.Package.empty()
+    pkg.code = std.bytes.of_str(made(r#"let kept = null
+const all = []
+function make() { let m = 1; return () => { m *= 2; return m } }
+function view(u) {
+  if (!kept) kept = make()
+  if (all.length < 2) { let n = 0; all.push(() => ++n) }
+  let own = 0
+  const add = () => ++own
+  add()
+  return <text>{kept()} {all.map(f => f()).join()} {add()}</text>
+}"#))
+    let rt = UiScriptRuntime.from_package(pkg)
+    for wanted in ["2 1 2", "4 2,1 2", "8 3,2 2"] {
+        let (pieces, _) = rt.eval_view(interface.j_empty_obj())
+        std.test.assert_eq(rt.told_error(), pieces[0u64].text, wanted)
+        rt.invalidate()
+    }
+}
+
+/// The text that `view` gives for a source, or the error with its line.
+priv fn shown(source: str) -> str {
+    let pkg = interface.Package.empty()
+    pkg.code = std.bytes.of_str(made(source))
+    let rt = UiScriptRuntime.from_package(pkg)
+    let (pieces, _) = rt.eval_view(interface.j_empty_obj())
+    if !rt.error.is_empty() { return rt.told_error() }
+    if pieces.is_empty() { "nothing" } else { pieces[0u64].text.clone() }
+}
+
+test "expressions give what JavaScript gives" {
+    // A JavaScript engine gave the answers
+    let cases = [
+        (r#""a" + 1 + `b${LIST.length}c`"#, r#""a1b3c""#),
+        (r#"`${HERO.name}: ${HERO.hp > 5 ? `fit ${HERO.hp}` : "hurt"} {x} $5`"#, r#""Ada: fit 7 {x} $5""#),
+        (r#"`line one
+two`.split("\n")"#, r#"["line one","two"]"#),
+        (r#"WORDS.indexOf("fig") + "," + WORDS.indexOf("kiwi") + "," + [1,2,1].lastIndexOf(1)"#, r#""1,-1,2""#),
+        (r#""hello world".indexOf("o") + "," + "hello world".indexOf("o", 5) + "," + "hello".indexOf("z") + "," + "hello world".lastIndexOf("o")"#, r#""4,7,-1,7""#),
+        (r#""a,b,,c".split(",")"#, r#"["a","b","","c"]"#),
+        (r#""abc".split("")"#, r#"["a","b","c"]"#),
+        (r#""a-b-c".split("-", 2)"#, r#"["a","b"]"#),
+        (r#"[...LIST].sort()"#, r#"[1,2,3]"#),
+        (r#"[10,9,1].sort()"#, r#"[1,10,9]"#),
+        (r#"[10,9,1].sort((a,b) => a - b)"#, r#"[1,9,10]"#),
+        (r#"[...WORDS].sort()"#, r#"["apple","fig","pear"]"#),
+        (r#"[...ROWS].sort((a, b) => b.n - a.n).map(r => r.id)"#, r#"["b","a","c"]"#),
+        (r#"[...ROWS].sort((a, b) => a.id < b.id ? 1 : -1).map(({id}) => id)"#, r#"["c","b","a"]"#),
+        (r#"Math.pow(2, 10) + 2 ** 3 ** 2"#, r#"1536"#),
+        (r#"[Math.min(4,2,8), Math.max(4,2,8), Math.min(...LIST), Math.max(7)]"#, r#"[2,8,1,7]"#),
+        (r#"[Math.round(2.5), Math.round(-2.5), Math.round(1.4999), Math.trunc(-3.7), Math.sign(-2), Math.hypot(3,4)]"#, r#"[3,-2,1,-3,-1,5]"#),
+        (r#"[Math.sin(0), Math.cos(0), Math.atan2(0, 1), Math.log(1), Math.exp(0), Math.PI > 3.14 && Math.PI < 3.15]"#, r#"[0,1,0,0,1,true]"#),
+        (r#"[-7 % 5, 7 % 5, 7 % -5, 5.5 % 2]"#, r#"[-2,2,2,1.5]"#),
+        (r#"["b" > "a", "B" < "a", "10" < "9", 10 < 9, "abc" < "abd"]"#, r#"[true,true,true,false,true]"#),
+        (r#"[5 & 3, 5 | 3, 5 ^ 3, ~5, 1 << 4, -16 >> 2, -1 >>> 28, 7.9 | 0]"#, r#"[1,7,6,-6,16,-4,15,7]"#),
+        (r#""hello"[1] + "hello".charAt(0) + "hello".at(-1)"#, r#""eho""#),
+        (r#"["héllo".slice(1, 3), "héllo".length, "a🚀b".length, "a🚀b".slice(1, 3), "a🚀b".indexOf("b")]"#, r#"["él",5,4,"🚀",3]"#),
+        (r#"["hello".slice(-3), "hello".slice(1, -1), "hello".substring(3, 1), "hello".substring(2), "hello".slice(9)]"#, r#"["llo","ell","el","llo",""]"#),
+        (r#"["7".padStart(3, "0"), "ab".padEnd(5, ".-"), "7".padStart(3), "abc".padStart(2)]"#, r#"["007","ab.-.","  7","abc"]"#),
+        (r#"["ab".repeat(3), "a-b-c".replace("-", "+"), "a-b-c".replaceAll("-", "+"), " x ".trim() + "|", " x ".trimStart() + "|", " x ".trimEnd() + "|"]"#, r#"["ababab","a+b-c","a+b+c","x|","x |"," x|"]"#),
+        (r#"[1,2,3,4].slice(1, 3).concat([9], 8)"#, r#"[2,3,9,8]"#),
+        (r#"[[1,2,3].slice(-2), [1,2,3].slice(), [1,2,3].at(-1), [1,2,3].slice(5)]"#, r#"[[2,3],[1,2,3],3,[]]"#),
+        (r#"[1,2,3].reverse()"#, r#"[3,2,1]"#),
+        (r#"LIST.reduce((sum, v) => sum + v, 10)"#, r#"16"#),
+        (r#"LIST.reduce((best, v) => v > best ? v : best)"#, r#"3"#),
+        (r#"LIST.reduce((out, v, i) => out + i + ":" + v + " ", "")"#, r#""0:3 1:1 2:2 ""#),
+        (r#"[LIST.every(v => v > 0), LIST.every(v => v > 1), LIST.some(v => v > 2), [].every(v => false)]"#, r#"[true,false,true,true]"#),
+        (r#"[LIST.findIndex(v => v === 2), LIST.findIndex(v => v === 9), LIST.find(v => v > 1)]"#, r#"[2,-1,3]"#),
+        (r#"[[1, [2, [3]]].flat(), [1, [2, [3]]].flat(2), LIST.flatMap(v => [v, v * 2])]"#, r#"[[1,2,[3]],[1,2,3],[3,6,1,2,2,4]]"#),
+        (r#"LIST.map((v, i, all) => i === all.length - 1 ? "last" : v)"#, r#"[3,1,"last"]"#),
+        (r#"[[1,2].join(), [1,2].join("-"), [1,null,undefined,2].join("."), String([1,[2,3]])]"#, r#"["1,2","1-2","1...2","1,2,3"]"#),
+        (r#"[parseInt("42px"), parseInt("-7.9"), parseInt("ff", 16), parseInt("0x1f"), parseFloat("3.5em"), parseFloat("-.5"), parseFloat("1e3x")]"#, r#"[42,-7,255,31,3.5,-0.5,1000]"#),
+        (r#"[isNaN("x"), isNaN("3"), Number.isInteger(3), Number.isInteger(3.5), Number.isFinite("3"), isFinite("3"), Number.isNaN(Number("x"))]"#, r#"[true,false,true,false,false,true,true]"#),
+        (r#"String(Number("x")) + Number("") + Number(" 12 ") + Number(true) + Number(null)"#, r#""NaN01210""#),
+        (r#"[1 == "1", 0 == "", null == undefined, null == 0, "a" == "a", true == 1, 1 === "1"]"#, r#"[true,true,true,false,true,true,false]"#),
+        (r#"[{...HERO, hp: 9}, {["k" + 1]: 2, "a b": 1}]"#, r#"[{"name":"Ada","hp":9,"pos":[1,2,3]},{"k1":2,"a b":1}]"#),
+        (r#"Object.entries({a:1,b:2}).map(([k, v]) => k + v)"#, r#"["a1","b2"]"#),
+        (r#"Object.fromEntries([["a", 1], ["b", 2]])"#, r#"{"a":1,"b":2}"#),
+        (r#"Object.fromEntries(Object.entries({a:1,b:2}).map(([k, v]) => [k, v * 2]))"#, r#"{"a":2,"b":4}"#),
+        (r#"Array.from({length: 3}, (_, i) => i * i)"#, r#"[0,1,4]"#),
+        (r#"[Array.from("abc"), Array(3).fill(0), new Array(2).fill("x"), Array.isArray([]), Array.isArray("a")]"#, r#"[["a","b","c"],[0,0,0],["x","x"],true,false]"#),
+        (r#"[...LIST, 4, ...WORDS.slice(0, 1), ..."hi"]"#, r#"[3,1,2,4,"pear","h","i"]"#),
+        (r#"[...LIST.entries()].map(([i, v]) => i * v)"#, r#"[0,1,4]"#),
+        (r#"((a, b = 5, {c, d = a} = {c: 1}) => [a, b, c, d])(2)"#, r#"[2,5,1,2]"#),
+        (r#"(({name, pos: [x, , z], missing = "none", ...rest}) => [name, x, z, missing, rest])(HERO)"#, r#"["Ada",1,3,"none",{"hp":7}]"#),
+        (r#"(([first, ...others]) => [first, others])(LIST)"#, r#"[3,[1,2]]"#),
+        (r#"(function (a, b) { return a * b })(3, 4)"#, r#"12"#),
+        (r#"[typeof HERO, typeof "x", typeof 1, typeof undefined, typeof nobody]"#, r#"["object","string","number","undefined","undefined"]"#),
+        (r#"[ROWS[0].tags?.length, ROWS[1].tags?.length, ROWS[1].tags?.[0], HERO.jump?.()].map(v => v === undefined ? "none" : v)"#, r#"[2,"none","none","none"]"#),
+        (r#"[null ?? 1, 0 ?? 1, 0 || 1, 1 && 2, !0, void 0 === undefined]"#, r#"[1,0,1,2,true,true]"#),
+        (r#"(5).toFixed(2) + (0.1 + 0.2).toString() + (1.005).toFixed(1)"#, r#""5.000.300000000000000041.0""#),
+        (r#"[0xff, 1_000, 1e3, .5]"#, r#"[255,1000,1000,0.5]"#),
+        (r#""a\tb\u0041\
+c""#, r#""a\tbAc""#),
+        (r#"{f(x) { return x + 1 }}.f(1)"#, r#"2"#),
+        (r#"[HERO.hasOwnProperty("hp"), HERO.hasOwnProperty("mana")]"#, r#"[true,false]"#),
+        (r#"["a".concat("b", 1), [...["x", "y"].keys()], [...["x"].values()], "abc".charAt(9), "a,b".includes(","), "abc".startsWith("b", 1), "abc".endsWith("c")]"#, r#"["ab1",[0,1],["x"],"",true,true,true]"#),
+        (r#"JSON.stringify({a: [1, "x", null, true]})"#, r#""{\"a\":[1,\"x\",null,true]}""#),
+        (r#"[[1,2] + "", {} + "", [NaN, 1/2, -0.5].map(String)]"#, r#"["1,2","[object Object]",["NaN","0.5","-0.5"]]"#)
+    ]
+    let wrong = Vec.new<str>()
+    for i in 0u64..cases.len() {
+        let (code, wanted) = cases[i]
+        let got = shown("${NAMES}function view(u) { return <text>{JSON.stringify(${code})}</text> }")
+        if got != wanted { wrong.push("${code} gives ${got} and not ${wanted}") }
+        let faults = told_ui_faults(made("${NAMES}function view(u) { return <text>{JSON.stringify(${code})}</text> }"))
+        if !faults.is_empty() { wrong.push("${code}: ${faults[0u64]}") }
+    }
+    std.test.assert_eq(std.text.join(wrong, "\n"), wrong.len(), 0u64)
+}
+
+test "functions, patterns, blocks and lists keep their values where JavaScript keeps them" {
+    let cases = [
+        (r#"function Row({label, count = 1, children}) { return <text>{label}x{count}{children}</text> }
+            function view(u) { return <Row label="rope">!</Row> }"#, "ropex1!")
+        (r#"const ITEMS = [{n: 1}, {n: 2}]
+            function view(u) {
+              let total = 0, own = [1, 2]
+              ITEMS.forEach(({n}) => { total += n })
+              own.forEach(n => { total += n * 10 })
+              return <text>{total}</text>
+            }"#, "33")
+        (r#"const BASE = 10
+            const add = n => n + BASE
+            const ROWS = [1, 2].map(add)
+            let calls = 0
+            const count = () => { calls++; return calls }
+            function view(u) { return <text>{ROWS.join()} {count()}{count()}</text> }"#, "11,12 12")
+        (r#"function view(u) {
+              const x = 1
+              for (const x of [5, 6]) { const y = x }
+              if (true) { const x = 9; let z = x }
+              for (let x = 0; x < 3; x++) {}
+              return <text>{x}</text>
+            }"#, "1")
+        (r#"function view(u) { if (true) { var late = 4 } return <text>{late}</text> }"#, "4")
+        (r#"function view(u) {
+              const out = []
+              for (const [key, {hp}] of Object.entries({ada: {hp: 3}, bo: {hp: 5}})) out.push(`${key}=${hp}`)
+              for (const c of "ab") out.push(c)
+              return <text>{out.join(" ")}</text>
+            }"#, "ada=3 bo=5 a b")
+        (r#"function view(u) {
+              const list = [1, 2, 3, 4]
+              const last = list.pop(), first = list.shift()
+              list.unshift(9, 8)
+              const gone = list.splice(1, 2, "x")
+              list.sort((a, b) => String(a) < String(b) ? -1 : 1)
+              const o = {in: [3, 1]}
+              o.in.reverse()
+              o.in.push(...list)
+              return <text>{last}{first} {list.join()} {gone.join()} {o.in.join()}</text>
+            }"#, "41 3,9,x 8,2 1,3,3,9,x")
+        (r#"function view(u) {
+              const names = ["b", "a"]
+              const sorted = [...names].sort()
+              const o = {a: 1, fn(x) { return x * 2 }}
+              o.a ??= 5
+              o.b ||= 6
+              o.deep = {}
+              o.deep.er = [1]
+              o.deep.er[1] = o.fn
+              delete o.b
+              Object.assign(o, {c: 3}, {a: 7})
+              return <text>{names.join("")}{sorted.join("")}{o.deep.er[1](o.c)}{o.a}{Object.keys(o).join()}</text>
+            }"#, "baab67a,fn,deep,c")
+        (r#"function view(u) {
+              const seen = [], put = (list) => list.map(x => pin(x))
+              let sum = 0, step = 1
+              const add = n => { sum += n * step; return sum }
+              const pin = x => { if (seen.find(s => s === x)) return "-"; seen.push(x); add(x); return x }
+              const down = n => n > 0 ? n + down(n - 1) : 0
+              step = 10
+              const marks = [1, 2, 1].map(x => pin(x)).join("")
+              const later = []
+              for (let i = 0; i < 3; i++) later.push(() => i)
+              for (const w of ["a", "b"]) later.push(() => { w += "!"; return w })
+              return <text>{marks} {seen.length} {sum} {down(4)} {later.map(f => f()).join("")}</text>
+            }"#, "12- 2 30 10 012a!b!")
+        (r#"function view(u) {
+              const base = 10
+              return <text>{row(1)} {even(4) ? "even" : "odd"} {late()}</text>
+              function row(x) { return base + x }
+              function even(n) { return n === 0 ? true : odd(n - 1) }
+              function odd(n) { return n === 0 ? false : even(n - 1) }
+              function late() { if (true) { function deep() { return base } return deep() } }
+            }"#, "11 even 10")
+        (r#"const counter = (() => { let n = 5; return () => ++n })()
+            let kept = null
+            function make() { let m = 1; return () => { m *= 2; return m } }
+            function view(u) {
+              kept = kept || make()
+              return <text>{counter()}{counter()} {kept()}{kept()}</text>
+            }"#, "67 24")
+        (r#"function local(id) { return "mine " + id }
+            function view(u) { return <text>{local("x")}</text> }"#, "mine x")
+        (r#"function view({viewport, state: {open = "shut"} = {}}) { return <text>{open}</text> }"#, "shut")
+    ]
+    for i in 0u64..cases.len() {
+        let (code, wanted) = cases[i]
+        std.test.assert_eq(code, shown(code), wanted)
+        let faults = told_ui_faults(made(code))
+        std.test.assert_eq(std.text.join(faults, "\n"), faults.len(), 0u64)
+    }
+}
+
+test "code that cannot run here is told with its line" {
+    let cases = [
+        ("const ok = /a+/.test('x')", "ui/game.jsx:3:12 a regular expression is not known here")
+        ("const m = new Map()", "ui/game.jsx:3: `new Map` is not known here. Use an object")
+        ("const t = Date.now()", "ui/game.jsx:3: `Date` is not known here. There is no clock here")
+        ("switch (u.a) { case 1: return null }", "ui/game.jsx:3: `switch` is not known here. Write if and else")
+        ("try { x() } catch (e) { }", "ui/game.jsx:3: `try` is not known here")
+        ("class A { b() {} }", "ui/game.jsx:3: `class` is not known here")
+        ("const n = u.names.localeCompare('a')", "ui/game.jsx:3: `localeCompare()` is not known here. Compare two texts with < and >")
+        ("const r = Math.random()", "ui/game.jsx:3: `Math.random()` is not known here. Take random numbers in the game script, with f.draw()")
+        ("const r = Math.fround(1)", "ui/game.jsx:3: `Math.fround()` is not known here")
+        ("const r = Object.groupBy([], x => x)", "ui/game.jsx:3: `Object.groupBy()` is not known here")
+        ("const n = nmae.length", "ui/game.jsx:3: `nmae` is not known here")
+        ("const b = 'a' in u", "ui/game.jsx:3: `in` is known here only in a for loop")
+        ("const b = u instanceof Array", "ui/game.jsx:3: `instanceof` is not known here")
+        ("[a, b] = [1, 2]", "ui/game.jsx:3: nothing can be assigned to what stands in front of `=`. A pattern needs const or let")
+        ("const f = (...all) => all", "ui/game.jsx:3: `...` before a parameter is not known here")
+        ("const x = 1 2", "ui/game.jsx:3: `2` cannot stand here")
+        ("const x = u.a # 2", "ui/game.jsx:3: a character here belongs to no word")
+        ("const f = f + 1", "ui/game.jsx:3: `f` is not known yet where its own value uses it")
+        ("const b = <button onPress={() => emit('a')}>x</button>", "ui/game.jsx:3: `onPress` of an element takes no function")
+        ("const b = <Missing/>", "ui/game.jsx:3: `Missing` is not known here")
+        ("const a = b + 1; const b = 2", "ui/game.jsx:3: `b` is declared behind this line")
+        ("const s = 'a", "ui/game.jsx")
+        ("if (u.a) { return null", "ui/game.jsx:2: `{` is not closed")
+    ]
+    for i in 0u64..cases.len() {
+        let (code, wanted) = cases[i]
+        let source = "// a menu\nfunction view(u) {\n${code}\nreturn <screen/>\n}"
+        let lowered = made(source)
+        let faults = if lowered.starts_with("ui/game.jsx:") { [lowered].to_vec() } else { told_ui_faults(lowered) }
+        std.test.assert_eq("${code}: ${std.text.join(faults, " / ")}", faults.len() == 1u64 && faults[0u64].starts_with(wanted), true)
+    }
+}
+
+test "a line stays the same through the elements around it" {
+    let source = r##"function view(u) {
+  return <screen
+    id="a"
+    class="b">
+    {/* two
+        lines */}
+    <text>one
+      two</text>
+    {u.list.map(x => <text>{x}</text>)}
+    <panel
+      style={{width: 5}}
+    >
+      {nobody}
+    </panel>
+  </screen>
+}
+const after = nothing"##
+    let faults = told_ui_faults(made(source))
+    std.test.assert_eq(std.text.join(faults, " / "), faults.len(), 2u64)
+    assert faults[0u64].starts_with("ui/game.jsx:13: `nobody`") && faults[1u64].starts_with("ui/game.jsx:17: `nothing`")
+}
+
+test "a value that does not fit stops the interface with its line" {
+    let cases = [
+        ("const n = 5\nreturn <text>{n.nope()}</text>", "ui/game.jsx:3: A number has no `nope()` here")
+        ("const go = u.go\nreturn <text>{go()}</text>", "ui/game.jsx:3: `go` is not a function")
+        ("const a = u.none\nreturn <text>{[\n...a]}</text>", "ui/game.jsx")
+        ("return <text>{[].reduce((a, b) => a + b)}</text>", "ui/game.jsx:2: reduce needs a first value")
+        ("throw new Error('no menu')", "ui/game.jsx:2: no menu")
+        // A value that is missing counts as 0, and a part of it is missing too
+        ("return <text>{u.none.deep + 1} {5 / 0}</text>", "1 0")
+    ]
+    for i in 0u64..cases.len() {
+        let (code, wanted) = cases[i]
+        let got = shown("function view(u) {\n${code}\n}")
+        std.test.assert_eq("${code}: ${got}", got.starts_with(wanted), true)
+    }
+}

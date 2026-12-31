@@ -102,7 +102,7 @@ The error comes from `script.set`, with the script and the line: ``script 'game'
 
 The words are free in comments and in the text of a string. Code inside `${}` is checked like any other code.
 
-`ui/game.jsx` is not Venom. It runs in an interpreter for a [small part of JavaScript](portable-ui.md#formatting-and-resources) without a clock, random numbers or timers.
+`ui/game.jsx` is not Venom. It runs in an interpreter for a [part of JavaScript](portable-ui.md#formatting-and-resources) without a clock, random numbers or timers.
 
 ### Where a script can keep values
 
