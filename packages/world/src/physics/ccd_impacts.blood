@@ -158,6 +158,34 @@ priv fn ccd_inside_pairs(
     }
 }
 
+/// A solve appends observations in two consecutive ordered runs. Search
+/// each run in publication order, without moving a contact or allocating
+/// an index. Small sets are cheaper to scan directly.
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn ccd_previous_contact(obs: [ObsRec], start: u64, split: u64, pair: BodyPair) -> Option<u64> {
+    if obs.len() - start < 16u64 {
+        for i in start..obs.len() {
+            if obs[i].pair == pair && !obs[i].sensor { return .Some(i) }
+        }
+        return .None
+    }
+    for run in 0u64..2u64 {
+        let lo = if run == 0u64 { start } else { split }
+        let hi = if run == 0u64 { split } else { obs.len() }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let p = obs[mid].pair
+            if p == pair {
+                if !obs[mid].sensor { return .Some(mid) }
+                break
+            }
+            if p.a < pair.a || (p.a == pair.a && p.b < pair.b) { lo = mid + 1u64 } else { hi = mid }
+        }
+    }
+    .None
+}
+
 @deterministic
 priv fn solve_local_impact(
     config: PhysicsConfig,
@@ -185,6 +213,7 @@ priv fn solve_local_impact(
     mut member_bounds: Vec<Bounds>,
     mut impact_pairs: Vec<BodyPair>,
     mut slots: Vec<u32>,
+    mut contact_start: u64,
 ) -> Result<Option<BodyPair>, str> {
     let terrain_idx = base_bodies.len() - 1u64
     let flat = terrain.is_flat_plane()
@@ -249,6 +278,9 @@ priv fn solve_local_impact(
         }
         active_patches.push(WitnessedPatch { pair, patch })
     }
+    // Deduplicated impact order gives one run of sensor or immovable
+    // observations followed by the dynamic subset in that same order.
+    contact_start = local_obs.len()
     if active_patches.is_empty() { return .Ok(.None) }
 
     for k in 0u64..island.links.len() {
@@ -498,6 +530,7 @@ priv fn advance_island(
     let local_witnesses = Vec.new<ContactWitness>()
     // #endif pe-contact-witnesses
     let last_solve = 0u64
+    let contact_start = 0u64
     let local_supports = Vec.new<(u64, u64, f64)>()
     let t_elapsed = 0.0
     let left = dt
@@ -587,18 +620,15 @@ priv fn advance_island(
                         }
                     }
                     let solved: Option<Feature> = .None
-                    for j in last_solve..local_obs.len() {
-                        if local_obs[j].pair == pair && !local_obs[j].sensor {
-                            // Use the actual manifold point. A separation
-                            // query outside CAST_EPS may only have an axis
-                            // and a gap, with a placeholder point at zero.
-                            let witness = local_obs[j].contact
-                            let va = a.v.add(a.w.cross(witness.p.sub(a.p)))
-                            let vb = b.v.add(b.w.cross(witness.p.sub(b.p)))
-                            if std.f64.abs(va.sub(vb).dot(witness.n)) * left <= PHYS_SLOP {
-                                solved = .Some(local_obs[j].feature)
-                            }
-                            break
+                    if ccd_previous_contact(local_obs.view_of(), last_solve, contact_start, pair) is .Some(j) {
+                        // Use the actual manifold point. A separation
+                        // query outside CAST_EPS may only have an axis
+                        // and a gap, with a placeholder point at zero.
+                        let witness = local_obs[j].contact
+                        let va = a.v.add(a.w.cross(witness.p.sub(a.p)))
+                        let vb = b.v.add(b.w.cross(witness.p.sub(b.p)))
+                        if std.f64.abs(va.sub(vb).dot(witness.n)) * left <= PHYS_SLOP {
+                            solved = .Some(local_obs[j].feature)
                         }
                     }
                     // Later hits cannot affect the island. Include the same
@@ -662,6 +692,7 @@ priv fn advance_island(
 
         left *= 1.0 - local_fraction
         last_solve = local_obs.len()
+        contact_start = last_solve
         if solve_local_impact(
             config, entries, terrain, rules, links, excluded, fixed_bounds, base_bodies, body_island,
             mobile_t0_bounds, sweep_index, mobile_index, island_id, island, mut local_members.slice_mut(0u64, nm),
@@ -670,7 +701,7 @@ priv fn advance_island(
                 mut local_witnesses,
                 // #endif pe-contact-witnesses
                 mut local_supports,
-            mut mb_list, mut local_cands, mut slots,
+            mut mb_list, mut local_cands, mut slots, mut contact_start,
         )? is .Some(esc_pair) {
             return .Ok(.Escalate { pair: esc_pair })
         }
