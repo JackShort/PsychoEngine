@@ -1,0 +1,500 @@
+/// Reads a scene: its lens, grade, sky, terrain and entities with their components.
+namespace world
+
+priv fn read_mover_component(move f: Fields, mut issues: Vec<Issue>) -> (MoverConfig, RootMotionSyncMode) {
+    let c = MoverConfig.default()
+    c.capsule_radius = f.within("capsuleRadius", c.capsule_radius, 0.05f32, 4.0f32)
+    c.standing_half_height = f.within("standingHalfHeight", c.standing_half_height, 0.05f32, 8.0f32)
+    if f.maybe_within("standingHeight", 0.2f32, 16.0f32) is .Some(sh) {
+        c.standing_half_height = pe_math.f32_max(0.05f32, sh * 0.5f32 - c.capsule_radius)
+    }
+    c.crouch_half_height = f.within("crouchHalfHeight", c.crouch_half_height, 0.05f32, 8.0f32)
+    if f.maybe_within("crouchHeight", 0.2f32, 16.0f32) is .Some(ch) {
+        c.crouch_half_height = pe_math.f32_max(0.05f32, ch * 0.5f32 - c.capsule_radius)
+    }
+    if c.crouch_half_height > c.standing_half_height {
+        f.issue("crouchHeight", "crouch height must not exceed standing height")
+        c.crouch_half_height = c.standing_half_height
+    }
+    c.crouch_resize_rate = f.within("crouchResizeRate", c.crouch_resize_rate, 0.1f32, 60.0f32)
+    c.headroom_margin = f.within("headroomMargin", c.headroom_margin, 0.0f32, 1.0f32)
+
+    c.walk_speed = f.within("walkSpeed", c.walk_speed, 0.1f32, 100.0f32)
+    c.sprint_speed = f.within("sprintSpeed", c.sprint_speed, 0.1f32, 200.0f32)
+    c.crouch_speed_scale = f.within("crouchSpeedScale", c.crouch_speed_scale, 0.05f32, 2.0f32)
+    c.ground_accel = f.within("groundAccel", c.ground_accel, 0.1f32, 500.0f32)
+    c.ground_decel = f.within("groundDecel", c.ground_decel, 0.1f32, 500.0f32)
+    c.air_accel = f.within("airAccel", c.air_accel, 0.0f32, 500.0f32)
+    c.gravity = f.within("gravity", c.gravity, 0.0f32, 200.0f32)
+    c.max_fall_speed = f.within("maxFallSpeed", c.max_fall_speed, 0.5f32, 300.0f32)
+    c.jump_speed = f.within("jumpSpeed", c.jump_speed, 0.0f32, 100.0f32)
+    c.walkable_min_ny = f.within("walkableMinNy", c.walkable_min_ny, 0.0f32, 1.0f32)
+    c.ground_snap_distance = f.within("groundSnapDistance", c.ground_snap_distance, 0.0f32, 2.0f32)
+    c.wall_skin = f.within("wallSkin", c.wall_skin, 0.0f32, 0.2f32)
+    c.wall_probe_distance = f.within("wallProbeDistance", c.wall_probe_distance, 0.05f32, 4.0f32)
+
+    c.min_ledge_height = f.within("minLedgeHeight", c.min_ledge_height, 0.05f32, 10.0f32)
+    c.max_mantle_height = f.within("maxMantleHeight", c.max_mantle_height, 0.1f32, 10.0f32)
+    if f.maybe_within("mantleHeight", 0.1f32, 10.0f32) is .Some(mh) { c.max_mantle_height = mh }
+    c.max_vault_height = f.within("maxVaultHeight", c.max_vault_height, 0.1f32, 10.0f32)
+    c.max_vault_thickness = f.within("maxVaultThickness", c.max_vault_thickness, 0.05f32, 5.0f32)
+    c.ledge_reach = f.within("ledgeReach", c.ledge_reach, 0.1f32, 5.0f32)
+    c.mantle_ticks = f.whole("mantleTicks", c.mantle_ticks.to_i64(), 1i64, 600i64).to_u32()
+    c.vault_ticks = f.whole("vaultTicks", c.vault_ticks.to_i64(), 1i64, 600i64).to_u32()
+    c.mantle_lift_fraction = f.within("mantleLiftFraction", c.mantle_lift_fraction, 0.1f32, 0.9f32)
+    c.vault_lift_fraction = f.within("vaultLiftFraction", c.vault_lift_fraction, 0.1f32, 0.9f32)
+    c.mantle_clearance_y = f.within("mantleClearanceY", c.mantle_clearance_y, 0.0f32, 2.0f32)
+    c.vault_clearance_y = f.within("vaultClearanceY", c.vault_clearance_y, 0.0f32, 2.0f32)
+    c.vault_landing_margin = f.within("vaultLandingMargin", c.vault_landing_margin, 0.0f32, 2.0f32)
+    c.vault_exit_speed = f.within("vaultExitSpeed", c.vault_exit_speed, 0.0f32, 30.0f32)
+
+    let water_swim = f.flag("waterSwim", true)
+    c.swim_entry_depth = f.within("swimEntryDepth", c.swim_entry_depth, 0.05f32, 20.0f32)
+    c.swim_exit_depth = f.within("swimExitDepth", c.swim_exit_depth, 0.0f32, 20.0f32)
+    if !water_swim { c.swim_entry_depth = MOVER_FAR_DIST }
+    c.swim_gravity = f.within("swimGravity", c.swim_gravity, 0.0f32, 100.0f32)
+    c.buoyancy_accel = f.within("buoyancyAccel", c.buoyancy_accel, 0.0f32, 100.0f32)
+    c.swim_quad_drag = f.within("swimQuadDrag", c.swim_quad_drag, 0.0f32, 20.0f32)
+    c.swim_linear_drag = f.within("swimLinearDrag", c.swim_linear_drag, 0.0f32, 20.0f32)
+    c.swim_accel = f.within("swimAccel", c.swim_accel, 0.1f32, 100.0f32)
+    c.swim_max_speed = f.within("swimMaxSpeed", c.swim_max_speed, 0.1f32, 50.0f32)
+    c.swim_vertical_accel = f.within("swimVerticalAccel", c.swim_vertical_accel, 0.0f32, 100.0f32)
+    c.swim_breach_speed = f.within("swimBreachSpeed", c.swim_breach_speed, 0.0f32, 50.0f32)
+
+    let climb_enabled = f.flag("climb", true)
+    c.climb_layer = f.count("climbLayer", c.climb_layer)
+    c.climb_reach = f.within("climbReach", c.climb_reach, 0.0f32, 5.0f32)
+    if !climb_enabled { c.climb_reach = 0.0f32 }
+    c.climb_max_abs_ny = f.within("climbMaxAbsNy", c.climb_max_abs_ny, 0.0f32, 1.0f32)
+    c.climb_speed = f.within("climbSpeed", c.climb_speed, 0.1f32, 30.0f32)
+    c.climb_standoff = f.within("climbStandoff", c.climb_standoff, 0.0f32, 1.0f32)
+    c.climb_reproject_max_step = f.within("climbReprojectMaxStep", c.climb_reproject_max_step, 0.01f32, 2.0f32)
+    c.wall_jump_push_speed = f.within("wallJumpPushSpeed", c.wall_jump_push_speed, 0.0f32, 50.0f32)
+    c.wall_jump_up_speed = f.within("wallJumpUpSpeed", c.wall_jump_up_speed, 0.0f32, 50.0f32)
+    c.wall_jump_lateral_speed = f.within("wallJumpLateralSpeed", c.wall_jump_lateral_speed, 0.0f32, 50.0f32)
+    c.climb_detach_cooldown_ticks = f.whole("climbDetachCooldownTicks", c.climb_detach_cooldown_ticks.to_i64(), 0i64, 600i64).to_u32()
+
+    c.root_motion_gravity = f.flag("rootMotionGravity", c.root_motion_gravity)
+    c.yaw_turn_rate = f.within("yawTurnRate", c.yaw_turn_rate, 0.1f32, 100.0f32)
+
+    let sync_mode: RootMotionSyncMode = .PhysicsDriven
+    if f.maybe("rootMotionSync") is .Some(rv) {
+        match rv {
+            .Bool { value } => {
+                if value { sync_mode = .FullRootMotion }
+            }
+            .Str { value } => {
+                sync_mode = match value {
+                    "physicsDriven" | "physics" => .PhysicsDriven
+                    "fullRootMotion" | "full" => .FullRootMotion
+                    "blendedRootMotion" | "blended" => .BlendedRootMotion { weight: 0.5f32 }
+                    _ => {
+                        f.issue("rootMotionSync", "expected physicsDriven, fullRootMotion, or blendedRootMotion")
+                        .PhysicsDriven
+                    }
+                }
+            }
+            .Number { .. } => {
+                let w = (rv.as_f64() ?? 0.0).to_f32()
+                if w <= 0.0f32 { sync_mode = .PhysicsDriven }
+                else if w >= 1.0f32 { sync_mode = .FullRootMotion }
+                else { sync_mode = .BlendedRootMotion { weight: w } }
+            }
+            .Object { .. } => {
+                if Fields.of(rv.clone(), "${f.path}.rootMotionSync", mut f.found) is .Some(rf) {
+                    let m = rf.text("mode", "blendedRootMotion")
+                    let w = rf.within("weight", 0.5f32, 0.0f32, 1.0f32)
+                    rf.end([], mut f.found)
+                    sync_mode = match m {
+                        "physicsDriven" | "physics" => .PhysicsDriven
+                        "fullRootMotion" | "full" => .FullRootMotion
+                        "blendedRootMotion" | "blended" => .BlendedRootMotion { weight: w }
+                        _ => .PhysicsDriven
+                    }
+                }
+            }
+            _ => f.issue("rootMotionSync", "expected boolean, string, number, or object")
+        }
+    }
+    f.end([], mut issues)
+    (move c, sync_mode)
+}
+
+priv fn read_lens_optics(move f: Fields, mut issues: Vec<Issue>) -> LensOptics {
+    let o = LensOptics.default()
+    o.chromatic_aberration = f.within("chromaticAberration", o.chromatic_aberration, 0.0f32, 0.04f32)
+    o.lens_distortion = f.within("lensDistortion", o.lens_distortion, -0.4f32, 0.4f32)
+    o.bloom_streak = f.within("bloomStreak", o.bloom_streak, 0.0f32, 1.0f32)
+    o.lut_strength = f.within("lutStrength", o.lut_strength, 0.0f32, 1.0f32)
+    f.end([], mut issues)
+    o
+}
+
+priv fn read_color_lut(move f: Fields, mut issues: Vec<Issue>) -> ColorLutConfig {
+    let c = ColorLutConfig.default()
+    c.contrast = f.within("contrast", c.contrast, 0.0f32, 3.0f32)
+    c.warmth = f.within("warmth", c.warmth, -2.0f32, 2.0f32)
+    c.teal_shadows = f.within("tealShadows", c.teal_shadows, -2.0f32, 2.0f32)
+    c.saturation = f.within("saturation", c.saturation, 0.0f32, 3.0f32)
+    f.end([], mut issues)
+    c
+}
+
+/// Three numbers of a grade, each from `lo` to `hi`.
+priv fn Fields.tones(mut f: Fields, name: str, default: [f32; 3], lo: f32, hi: f32) -> [f32; 3] {
+    let v = f.triple(name, default)
+    for i in 0u64..3u64 {
+        if !(v[i] >= lo && v[i] <= hi) { f.issue(name, "needs numbers from ${lo} to ${hi}"); return default }
+    }
+    v
+}
+
+/// The lens of a camera whose angle of view is `fov` degrees.
+fn read_lens(move f: Fields, fov: f32, mut issues: Vec<Issue>) -> CameraOptics {
+    f.needs(["focusMeters", "aperture"])
+    let o = CameraOptics {
+        focus_meters: f.within("focusMeters", 10.0f32, 0.05f32, 10000.0f32)
+        aperture: f.within("aperture", 5.6f32, 0.5f32, 128.0f32)
+        sensor_height_mm: f.within("sensorHeightMm", 24.0f32, 1.0f32, 100.0f32)
+        max_radius_px: f.within("maxRadiusPx", 10.0f32, 0.0f32, 24.0f32)
+        blades: f.whole("blades", 0i64, 0i64, 16i64).to_u32()
+        shutter_angle: f.within("shutterAngle", 0.0f32, 0.0f32, 360.0f32)
+    }
+    if o.blades == 1u32 || o.blades == 2u32 { f.issue("blades", "needs to be 0 for a round opening, or 3 to 16"); o.blades = 0u32 }
+    if o.compile(fov, 1.0f32) is .Err(why) { f.issue("focusMeters", why) }
+    f.end([], mut issues)
+    o
+}
+
+/// How a picture is developed, with the limits that `crates/world/src/grading.rs` sets.
+fn read_grade(move f: Fields, mut issues: Vec<Issue>) -> Grade {
+    let g = Grade.default()
+    let curves: [GradeCurve; 6] = [.Film, .Neutral, .Linear, .Aces2, .Agx, .AgxPunchy]
+    g.curve = curves[f.choice("curve", ["film", "neutral", "linear", "aces2", "agx", "agxPunchy"], 0u64)]
+    g.stops = f.within("stops", g.stops, -10.0f32, 10.0f32)
+    g.white_balance = f.tones("whiteBalance", g.white_balance, 0.05f32, 8.0f32)
+    g.contrast = f.within("contrast", g.contrast, 0.0f32, 3.0f32)
+    g.saturation = f.within("saturation", g.saturation, 0.0f32, 3.0f32)
+    g.lift = f.tones("lift", g.lift, -1.0f32, 1.0f32)
+    g.gain = f.tones("gain", g.gain, 0.0f32, 8.0f32)
+    g.gamma = f.within("gamma", g.gamma, 0.2f32, 5.0f32)
+    g.vignette = f.within("vignette", g.vignette, 0.0f32, 4.0f32)
+    g.bloom = f.within("bloom", g.bloom, 0.0f32, 4.0f32)
+    g.bloom_threshold = f.within("bloomThreshold", g.bloom_threshold, 0.0f32, 256.0f32)
+    g.sharpen = f.within("sharpen", g.sharpen, 0.0f32, 1.0f32)
+    g.grain = f.within("grain", g.grain, 0.0f32, 16.0f32)
+    if f.object("autoExposure") is .Some(a) {
+        let eye = AutoExposure.default()
+        eye.key = a.within("key", eye.key, 0.02f32, 1.0f32)
+        eye.min_exposure = a.within("minExposure", eye.min_exposure, 0.01f32, 16.0f32)
+        eye.max_exposure = a.within("maxExposure", eye.max_exposure, 0.01f32, 64.0f32)
+        if eye.min_exposure > eye.max_exposure { a.issue("minExposure", "must not be above maxExposure") }
+        eye.speed = a.within("speed", eye.speed, 0.05f32, 30.0f32)
+        a.end([], mut f.found)
+        g.auto_exposure = .Some(eye)
+    }
+    if f.object("motionBlur") is .Some(m) {
+        let blur = MotionBlurConfig.default()
+        blur.shutter_angle = m.within("shutterAngle", blur.shutter_angle, 0.0f32, 360.0f32)
+        blur.max_radius_px = m.within("maxRadiusPx", blur.max_radius_px, 0.0f32, 64.0f32)
+        m.end([], mut f.found)
+        g.motion_blur = .Some(blur)
+    }
+    if f.object("lensOptics") is .Some(lo) {
+        g.lens_optics = .Some(read_lens_optics(move lo, mut f.found))
+    }
+    if f.object("colorLut") is .Some(cl) {
+        g.color_lut = .Some(read_color_lut(move cl, mut f.found))
+    }
+    f.end([], mut issues)
+    g
+}
+
+/// Whether no number of a direction is further from 0 than `most`.
+@deterministic
+priv fn within_reach(v: [f32; 3], most: f32) -> bool {
+    for i in 0u64..3u64 { if !(std.f32.abs(v[i]) <= most) { return false } }
+    true
+}
+
+priv fn read_sky(move f: Fields, mut issues: Vec<Issue>) -> Sky {
+    let s = Sky.default()
+    s.asset = f.maybe_text("asset")
+    s.tint = f.color_text("tint", s.tint)
+    s.brightness = f.within("brightness", s.brightness, 0.0f32, 64.0f32)
+    s.yaw = f.within("yaw", s.yaw, -100.0f32, 100.0f32)
+    s.ambient = f.within("ambient", s.ambient, 0.0f32, 64.0f32)
+    if f.has("filter") {
+        s.filter = .Some(if f.choice("filter", ["ggx", "box"], 0u64) == 0u64 { SkyFilter.Ggx } else { SkyFilter.Box })
+    }
+    f.end([], mut issues)
+    s
+}
+
+/// The ground from `terrain` of a game, or everything that is wrong with it.
+pub fn Terrain.from_text(text: str) -> Result<Terrain, Vec<Issue>> {
+    let issues = Vec.new<Issue>()
+    let t = match move Fields.of_text(text, "game.terrain", mut issues) {
+        .Some(f) => read_terrain(move f, mut issues)
+        .None => Terrain.default()
+    }
+    issues.retain(|issue: Issue| -> bool { !issue.is_later() })
+    if issues.is_empty() { .Ok(move t) } else { .Err(move issues) }
+}
+
+priv fn read_terrain(move f: Fields, mut issues: Vec<Issue>) -> Terrain {
+    let t = Terrain.default()
+    let forms: [Landform; 5] = [.Flat, .Hills, .Island, .Valley, .Void]
+    t.form = forms[f.choice("form", ["flat", "hills", "island", "valley", "void"], 0u64)]
+    let waters: [Water; 3] = [.Dry, .Sea, .River]
+    t.water = waters[f.choice("water", ["dry", "sea", "river"], 0u64)]
+    t.seed = f.count("seed", t.seed)
+    t.elevation = f.number("elevation", t.elevation)
+    t.relief = f.number("relief", t.relief)
+    t.wavelength = f.number("wavelength", t.wavelength)
+    t.center = f.pair("center", t.center)
+    t.radius = f.pair("radius", t.radius)
+    t.shore = f.number("shore", t.shore)
+    t.max_grade = f.number("maxGrade", t.max_grade)
+    t.wade_depth = f.number("wadeDepth", t.wade_depth)
+    let colors = [
+        f.color_text("turf", terrain_tint(t.turf)),
+        f.color_text("beach", terrain_tint(t.beach)),
+        f.color_text("trail", terrain_tint(t.trail)),
+        f.color_text("waterColor", terrain_tint(t.water_color)),
+    ]
+    t.turf = color_of(colors[0u64]) ?? t.turf
+    t.beach = color_of(colors[1u64]) ?? t.beach
+    t.trail = color_of(colors[2u64]) ?? t.trail
+    t.water_color = color_of(colors[3u64]) ?? t.water_color
+    t.written_colors = .Some(move colors)
+    for part in move f.objects("paths") {
+        part.needs(["points", "width"])
+        let points = part.pairs("points")
+        t.paths.push(Trail { points: move points, width: part.number("width", 1.0f32) })
+        part.end([], mut f.found)
+    }
+    for part in move f.objects("brushes") {
+        part.needs(["center", "radius"])
+        t.brushes.push(Brush {
+            center: part.pair("center", [0.0f32, 0.0f32])
+            radius: part.number("radius", 1.0f32)
+            core: part.number("core", 0.0f32)
+            add: part.number("add", 0.0f32)
+            level: part.maybe_number("level")
+        })
+        part.end([], mut f.found)
+    }
+    if f.object("field") is .Some(h) {
+        h.needs(["origin", "spacing", "columns", "rows", "cm"])
+        let samples = h.list("cm")
+        let cm = Vec.with_capacity<i16>(samples.len())
+        let whole = true
+        for i in 0u64..samples.len() {
+            match i64_of(samples[i]) {
+                .Some(v) if v >= -32767i64 && v <= 32767i64 => cm.push(v.to_i16())
+                _ => { whole = false; break }
+            }
+        }
+        if !whole { h.issue("cm", "needs whole centimetres from -32767 to 32767") }
+        t.field = .Some(HeightField {
+            columns: h.count("columns", 2u32).to_u64()
+            rows: h.count("rows", 2u32).to_u64()
+            spacing: h.number("spacing", 1.0f32)
+            origin: h.pair("origin", [0.0f32, 0.0f32])
+            cm: std.Cow.new(move cm)
+        })
+        h.end([], mut f.found)
+    }
+    if t.validate() is .Err(why) { f.found.push(Issue { path: f.path.clone(), message: why }) }
+    if f.object("surfaces") is .Some(s) { t.surfaces = .Some(read_ground_surfaces(move s, mut f.found)) }
+    f.end([], mut issues)
+    t
+}
+
+priv fn read_scene(move f: Fields, mut issues: Vec<Issue>) -> SceneData {
+    read_scene_mode(move f, true, mut issues)
+}
+
+priv fn read_scene_file(text: str, path: str, scene: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> SceneData {
+    let bytes: [u8] = text
+    read_scene_bytes(bytes, path, scene, legacy_advisories, mut issues)
+}
+
+fn read_scene_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>, move entities: Vec<Entity> = [], move found: Vec<Issue> = []) -> SceneData {
+    f.needs(["schema", "scene", "entities"])
+    let s = SceneData.new(f.text("scene", ""))
+    s.schema = f.count("schema", ENGINE_API)
+    if s.schema != ENGINE_API { f.issue("schema", "needs to be ${ENGINE_API}") }
+    let base = f.path.clone()
+    f.path = "${base}: entities"
+    s.entities = move entities
+    for issue in move found { f.found.push(move issue) }
+    let items = f.list("entities")
+    for i in 0u64..items.len() {
+        let v = std.mem.replace(mut items[i], std.json.Value.Null)
+        if Fields.of(move v, "${f.path}[${i}]", mut f.found) is .Some(e) {
+            s.entities.push(read_entity_mode(move e, f.path, legacy_advisories, mut f.found))
+        }
+    }
+    check_parents(s, f.path, mut f.found)
+    f.path = move base
+    s.prefabs = read_prefabs(mut f)
+    s.instances = read_instances(mut f)
+    s.recipes = f.raw_texts("recipes")
+    s.archetype_ecs = f.flag("archetypeEcs", false)
+    s.check_prefabs(f.path, mut f.found)
+    f.end([], mut issues)
+    s
+}
+
+fn read_entity_mode(move f: Fields, list: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> Entity {
+    f.needs(["id", "name", "components"])
+    let named = f.has("id")
+    let id = f.text("id", "")
+    // From here on the path names the entity and not its number
+    if valid_id(id) { f.path = "${list}.${id}" } else if named { f.issue("id", "needs 1 to 96 letters, digits, dots, dashes or underscores") }
+    let e = Entity.new(id, f.text("name", ""))
+    e.parent = f.maybe_text("parent")
+    e.tags = f.texts("tags")
+    if f.object("components") is .Some(c) { read_components_mode(move c, legacy_advisories, mut e, mut f.found) }
+    f.end([], mut issues)
+    e
+}
+
+fn read_components(move c: Fields, mut e: Entity, mut issues: Vec<Issue>) {
+    read_components_mode(move c, true, mut e, mut issues)
+}
+
+priv fn read_components_mode(move c: Fields, legacy_advisories: bool, mut e: Entity, mut issues: Vec<Issue>) {
+    if c.object("Transform") is .Some(t) {
+        e.transform.translation = t.triple("translation", e.transform.translation)
+        e.transform.rotation = t.unit("rotation", e.transform.rotation, 0.001f32)
+        e.transform.scale = t.triple("scale", e.transform.scale)
+        for i in 0u64..3u64 {
+            if !(e.transform.scale[i] > 0.0f32) { t.issue("scale", "needs 3 numbers above 0"); break }
+        }
+        t.end([], mut c.found)
+    }
+    if c.object("Visual") is .Some(v) {
+        let parts = 0u64
+        e.visual = .Some(read_visual(move v, 0u64, false, mut parts, mut c.found))
+    }
+    e.plugin_data = c.raw_texts("PluginData")
+    e.custom_json = c.raw_texts("Custom")
+    if c.object("Driver") is .Some(d) { e.driver = .Some(read_driver(move d, mut e.plugin_data, mut c.found)) }
+    if c.object("Light") is .Some(l) { e.light = .Some(read_light(move l, mut c.found)) }
+    if c.object("Camera") is .Some(v) { e.camera = .Some(read_camera(move v, mut c.found)) }
+    if c.maybe("Body") is .Some(v) {
+        e.body = Body.from_json(move v, "${c.path}.Body", mut c.found)
+    }
+    if c.object("SoftBody") is .Some(sb) {
+        e.soft_body = .Some(read_softbody_spec(move sb, mut c.found))
+    }
+    if c.object("Mover") is .Some(mv) {
+        let (mcfg, msync) = read_mover_component(move mv, mut c.found)
+        e.mover = .Some(move mcfg)
+        e.mover_sync = msync
+    }
+    // Preserve top-level `Policy` and `Spot` components for `pe-npc` & `tests/e2e/npc_ai.py`!
+    if c.maybe("Policy") is .Some(pv) {
+        if pv.is_object() {
+            let _ = e.plugin_data.insert("npc.Policy", pv.encode())
+        } else {
+            c.issue("Policy", "needs an object")
+        }
+    }
+    if c.maybe("Spot") is .Some(sv) {
+        if sv.is_object() {
+            let _ = e.plugin_data.insert("npc.Spot", sv.encode())
+        } else {
+            c.issue("Spot", "needs an object")
+        }
+    }
+    e.has_prop = c.has("Prop")
+    e.has_torch = c.names_in("Prop", "kind", "torch")
+    e.has_water = c.names_in("Prop", "kind", "water")
+    if c.maybe("Clearing") is .Some(cv) {
+        e.has_clearing = true
+        let _ = e.plugin_data.insert("world.Clearing", cv.encode())
+        if Fields.of(move cv, "${c.path}.Clearing", mut c.found) is .Some(cf) {
+            check_clearing(move cf, mut c.found)
+        }
+    }
+    e.has_render_target = c.has("RenderTarget")
+    e.has_emitter = c.has("Emitter")
+    if c.object("Emitter") is .Some(v) { e.emitter = .Some(read_emitter(move v, EMITTER_MAX_SOURCE, mut c.found)) }
+    if c.object("Gas") is .Some(v) { e.gas = .Some(read_gas(move v, mut c.found)) }
+    e.has_decal = c.has("Decal")
+    e.has_bend_volume = c.has("BendVolume")
+    if legacy_advisories {
+        for cname in ["Prop", "RenderTarget", "Decal", "BendVolume"] {
+            if c.peek_object_json(cname) is .Some(raw_obj) {
+                let _ = e.plugin_data.insert("world.${cname}", raw_obj)
+            }
+        }
+        c.end([
+            "Prop", "RenderTarget", "Decal", "BendVolume",
+            "Ragdoll", "Collider", "Visibility", "visibility",
+        ], mut issues)
+    } else {
+        if c.maybe("Decal") is .Some(dv) {
+            if dv.is_object() {
+                let _ = e.plugin_data.insert("world.Decal", dv.encode())
+                if Fields.of(move dv, "${c.path}.Decal", mut c.found) is .Some(df) {
+                    df.needs(["size", "color"])
+                    let sz = df.triple("size", [1.0f32, 1.0f32, 1.0f32])
+                    for si in 0u64..3u64 {
+                        if !(sz[si] >= 0.01f32 && sz[si] <= 64.0f32) {
+                            df.issue("size", "needs 3 numbers from 0.01 to 64.0")
+                            break
+                        }
+                    }
+                    let _ = df.color_text("color", "#ffffff")
+                    let _ = df.within("opacity", 1.0f32, 0.0f32, 1.0f32)
+                    let _ = df.choice("shape", ["box", "disc"], 0u64)
+                    let _ = df.flag("oneSided", false)
+                    let _ = df.flag("pooled", false)
+                    let _ = df.within("edge", 0.1f32, 0.0f32, 1.0f32)
+                    if df.has("roughness") { let _ = df.within("roughness", 0.5f32, 0.0f32, 1.0f32) }
+                    if df.has("metallic") { let _ = df.within("metallic", 0.0f32, 0.0f32, 1.0f32) }
+                    let _ = df.within("normal", 1.0f32, 0.0f32, 2.0f32)
+                    let _ = df.within("emission", 0.0f32, 0.0f32, 128.0f32)
+                    let _ = df.maybe_text("texture")
+                    let _ = df.maybe_text("emissive")
+                    df.end([], mut c.found)
+                }
+            } else {
+                c.issue("Decal", "needs an object")
+            }
+        }
+        if c.maybe("Prop") is .Some(pv) {
+            if pv.is_object() {
+                let _ = e.plugin_data.insert("world.Prop", pv.encode())
+                if Fields.of(move pv, "${c.path}.Prop", mut c.found) is .Some(pf) {
+                    let _ = pf.text("kind", "box")
+                    let _ = pf.color_text("tint", "#ffffff")
+                    let _ = pf.within("roughness", 0.72f32, 0.0f32, 1.0f32)
+                    let _ = pf.within("metallic", 0.0f32, 0.0f32, 1.0f32)
+                    let _ = pf.flag("castsShadow", true)
+                    let _ = pf.maybe_text("asset")
+                    let _ = pf.triple("size", [1.0f32, 1.0f32, 1.0f32])
+                    let _ = pf.count("variant", 0u32)
+                    pf.end([], mut c.found)
+                }
+            } else {
+                c.issue("Prop", "needs an object")
+            }
+        }
+        for cname in ["RenderTarget", "BendVolume", "Ragdoll", "Collider", "Visibility", "visibility"] {
+            if c.maybe(cname) is .Some(cv) {
+                if cv.is_object() {
+                    let _ = e.plugin_data.insert("world.${cname}", cv.encode())
+                } else {
+                    c.issue(cname, "needs an object")
+                }
+            }
+        }
+        c.end([], mut issues)
+    }
+}

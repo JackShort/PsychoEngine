@@ -1,0 +1,405 @@
+/// Reads what an entity shows: its driver, mesh, light and camera. Checks who its parent is.
+namespace world
+
+priv fn read_driver(move f: Fields, mut extra: pe_codec.SortedMap<str>, mut issues: Vec<Issue>) -> Driver {
+    let d = Driver { data: f.raw_text("data"), hidden: f.flag("hidden", false), receive: f.maybe_flag("receive") }
+    if f.maybe("pool") is .Some(pv) {
+        let _ = extra.insert("driver.pool", pv.encode())
+    }
+    if f.maybe("components") is .Some(cv) {
+        let _ = extra.insert("driver.components", cv.encode())
+    }
+    if f.maybe("bindings") is .Some(bv) {
+        let _ = extra.insert("driver.bindings", bv.encode())
+    }
+    if f.maybe("visibility") is .Some(vv) {
+        let _ = extra.insert("driver.visibility", vv.encode())
+    }
+    if f.maybe("componentVisibility") is .Some(cv) {
+        let _ = extra.insert("driver.componentVisibility", cv.encode())
+    }
+    f.end([], mut issues)
+    d
+}
+
+/// Whether the object in a field, which nobody has taken yet, holds this word.
+fn Fields.names_in(f: Fields, name: str, member: str, word: str) -> bool {
+    for i in 0u64..f.names.len() {
+        if !f.left[i] || f.names[i] != name { continue }
+        if f.values[i] is .Object { keys, values } {
+            for k in 0u64..keys.len() { if keys[k] == member { if values[k] is .Str { value } { return value == word } } }
+        }
+    }
+    false
+}
+
+/// How many positions, and how many triangles, a mesh in a scene may have
+priv const MESH_POINTS: u64 = 240000u64
+
+/// The furthest that see-through pieces may be sorted from where they are, in metres
+const MAX_SORT_OFFSET: f32 = 10000.0f32
+
+/// How many slots of a part may have a material of their own
+priv const MAX_SLOTS: u64 = 256u64
+
+/// The count of parts once a Visual has more than it may have.
+priv const TOO_MANY: u64 = 1000000u64
+
+/// `held` tells whether it is part of something that the player holds.
+priv fn read_visual(move f: Fields, depth: u64, held: bool, mut count: u64, mut issues: Vec<Issue>) -> VisualSpec {
+    let v = VisualSpec.default()
+    count += 1u64
+    if depth > 16u64 || count > 2048u64 {
+        // Said once for a whole tree
+        if count < TOO_MANY { f.found.push(Issue { path: f.path.clone(), message: "a Visual may nest 16 levels and hold up to 2048 parts" }) }
+        count = TOO_MANY
+        f.leave(mut issues)
+        return v
+    }
+    let kinds = ["group", "box", "plane", "sphere", "cylinder", "cone", "capsule", "tube", "torus", "model", "mesh"]
+    let before = f.found.len()
+    v.kind = kinds[f.choice("kind", kinds, 0u64)].clone()
+    let known = f.found.len() == before
+    v.asset = f.maybe_text("asset")
+    v.translation = f.triple("translation", v.translation)
+    if !within_reach(v.translation, 2000.0f32) { f.issue("translation", "needs numbers from -2000 to 2000") }
+    v.rotation = f.unit("rotation", v.rotation, 0.001f32)
+    v.scale = f.sizes("scale", v.scale)
+    v.size = f.sizes("size", v.size)
+    v.color = f.color_text(if f.has("tint") { "tint" } else { "color" }, v.color)
+    v.material = f.maybe_text("material")
+    v.materials = f.named_texts("materials")
+    if v.materials.len() > MAX_SLOTS { f.issue("materials", "holds up to ${MAX_SLOTS} slots") }
+    for slot in v.materials.keys_view() { if !valid_material_slot(slot) { f.issue("materials", "has a slot without a proper name, ${std.json.encode(slot)}") } }
+    v.render_target = f.maybe_text("renderTarget")
+    v.roughness = f.within("roughness", v.roughness, 0.0f32, 1.0f32)
+    v.metallic = f.within("metallic", v.metallic, 0.0f32, 1.0f32)
+    if f.object("shading") is .Some(s) { v.shading = .Some(Shading.read(move s, mut f.found)) }
+    if f.object("iridescence") is .Some(ir_f) {
+        let ir = IridescenceSlab.read(move ir_f, mut f.found)
+        let sh = v.shading ?? Shading.default()
+        if sh.iridescence is .Some(_) {
+            f.issue("iridescence", "specify iridescence either on Visual.iridescence or Visual.shading.iridescence, not both")
+        } else {
+            sh.iridescence = .Some(ir)
+            v.shading = .Some(sh)
+        }
+    }
+    v.wetness = f.maybe_within("wetness", 0.0f32, 1.0f32)
+    v.emission = f.within("emission", v.emission, 0.0f32, 128.0f32)
+    v.opacity = f.within("opacity", v.opacity, 0.0f32, 1.0f32)
+    v.casts_shadow = f.flag("castsShadow", v.casts_shadow)
+    v.shadow_only = f.flag("shadowOnly", v.shadow_only)
+    v.viewmodel = f.flag("viewmodel", v.viewmodel)
+    v.viewmodel_shadow = f.flag("viewmodelShadow", v.viewmodel_shadow)
+    let in_hand = held || v.viewmodel
+    if v.shadow_only && !v.casts_shadow { f.issue("shadowOnly", "needs castsShadow") }
+    if v.shadow_only && in_hand { f.issue("shadowOnly", "cannot be part of a viewmodel, which has viewmodelShadow") }
+    if v.viewmodel_shadow && !in_hand { f.issue("viewmodelShadow", "needs viewmodel here or on a group above") }
+    v.sort_offset = f.within("sortOffset", v.sort_offset, -MAX_SORT_OFFSET, MAX_SORT_OFFSET)
+    v.section_mask = f.count("sectionMask", v.section_mask)
+    if f.maybe_text("form") is .Some(form) {
+        if form == "whole" { v.form = .Some(.Whole) } else if form == "broken" { v.form = .Some(.Broken) } else { f.issue("form", "needs whole or broken") }
+    }
+    v.receives_decals = f.flag("receivesDecals", v.receives_decals)
+    v.gi = f.flag("gi", v.gi)
+    v.visible = f.flag("visible", v.visible)
+    v.segments = f.whole("segments", v.segments.to_i64(), 3i64, 128i64).to_u32()
+    v.tube = f.within("tube", v.tube, 0.001f32, if v.kind == "torus" { 0.24999f32 } else { 0.49999f32 })
+    v.bevel = f.within("bevel", v.bevel, 0.0f32, 2048.0f32)
+    v.repeat = f.within("repeat", v.repeat, 0.001f32, 1024.0f32)
+    v.uv_meters = f.maybe_pair("uvMeters")
+    if v.uv_meters is .Some(m) {
+        let shaped = v.kind == "box" || v.kind == "plane" || v.kind == "cylinder" || v.kind == "tube" || v.kind == "cone"
+        if !shaped || !(m[0u64] >= 0.001f32 && m[0u64] <= 4096.0f32 && m[1u64] >= 0.001f32 && m[1u64] <= 4096.0f32) {
+            f.issue("uvMeters", "needs 2 distances from 0.001 to 4096 on a box, plane, cylinder, cone or tube")
+        }
+    }
+    v.clip = f.maybe_text("clip")
+    if v.clip is .Some(c) { if c.is_empty() || c.len() > VISUAL_MAX_CLIP_NAME { f.issue("clip", "needs a name of 1 to ${VISUAL_MAX_CLIP_NAME} letters") } }
+    v.speed = f.within("speed", v.speed, -32.0f32, 32.0f32)
+    v.looping = f.flag("looping", v.looping)
+    v.mesh = read_mesh(mut f, v.kind == "mesh")
+    for part in move f.objects("parts") { v.parts.push(read_visual(move part, depth + 1u64, in_hand, mut count, mut f.found)) }
+    if known && v.kind == "group" && v.parts.is_empty() { f.issue("parts", "a group needs at least one") }
+    if v.kind == "group" {
+        for (name, there) in [
+            ("material", !(v.material is .None)), ("materials", !v.materials.is_empty()), ("shading", !(v.shading is .None))
+            ("wetness", !(v.wetness is .None)), ("renderTarget", !(v.render_target is .None))
+        ] { if there { f.issue(name, "belongs on geometry, not on a group") } }
+    }
+    if v.form == .Some(.Broken) && known && v.kind != "model" { f.issue("form", "only a model can be broken") }
+    if v.kind == "model" && v.asset is .None { f.issue("asset", "a model needs one") }
+    if known && v.kind != "model" && v.asset is .Some(_) { f.issue("asset", "belongs on a model") }
+    if known && v.kind != "model" && v.clip is .Some(_) { f.issue("clip", "belongs on a model") }
+    f.end([], mut issues)
+    v
+}
+
+/// The triangles of a `mesh`; anything else may not have any.
+priv fn read_mesh(mut f: Fields, wanted: bool) -> VisualMesh {
+    if !wanted {
+        for name in ["positions", "indices", "normals", "uv"] {
+            if f.has(name) { let _ = f.take(name); f.issue(name, "belongs on a mesh") }
+        }
+        return VisualMesh.none()
+    }
+    let m = VisualMesh { positions: f.triples("positions"), indices: f.counts("indices").map(|i: u64| i.to_u32()), normals: f.triples("normals"), uv: f.pairs("uv") }
+    let n = m.positions.len()
+    if n < 3u64 || n > MESH_POINTS || !m.positions.all(|p: [f32; 3]| within_reach(p, 4096.0f32)) {
+        f.issue("positions", "needs 3 to ${MESH_POINTS} places within 4096 m")
+        return VisualMesh.none()
+    }
+    let corners = if m.indices.is_empty() { n } else { m.indices.len() }
+    if corners % 3u64 != 0u64 || corners > 3u64 * MESH_POINTS || !m.indices.all(|i: u32| i.to_u64() < n) {
+        f.issue("indices", "needs 3 numbers of positions, counted from 0, for each triangle, and up to ${MESH_POINTS} triangles")
+        return VisualMesh.none()
+    }
+    let long = |p: [f32; 3]| -> bool {
+        let l = p[0u64] * p[0u64] + p[1u64] * p[1u64] + p[2u64] * p[2u64]
+        l >= 0.000000000001f32 && l <= 1000000000000.0f32
+    }
+    if !m.normals.is_empty() && (m.normals.len() != n || !m.normals.all(long)) {
+        f.issue("normals", "needs one for each position, none of them 0, 0, 0")
+        m.normals = []
+    }
+    let near = |p: [f32; 2]| -> bool { std.f32.abs(p[0u64]) <= 1024.0f32 && std.f32.abs(p[1u64]) <= 1024.0f32 }
+    if !m.uv.is_empty() && (m.uv.len() != n || !m.uv.all(near)) {
+        f.issue("uv", "needs one pair from -1024 to 1024 for each position")
+        m.uv = []
+    }
+    m
+}
+
+/// Read a single Light from a cooked cell with the same validation as an authored one.
+pub fn LightSpec.from_payload(v: std.json.Value) -> Result<LightSpec, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of(v.clone(), "Light", mut issues) else { return .Err("expected a Light object") }
+    let light = read_light(move f, mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Ok(move light)
+}
+
+/// Authored lights and runtime changes share shape and modulation rules.
+/// Omitting source or flicker preserves it. An explicit null clears it.
+fn LightSpec.read_effects(mut l: LightSpec, mut f: Fields) {
+    let has_source = f.has("source")
+    if f.object("spot") is .Some(s) {
+        s.needs(["inner", "outer"])
+        let spot = SpotSpec {
+            direction: s.triple("direction", [0.0f32, 0.0f32, -1.0f32])
+            inner: s.within("inner", 0.0f32, 0.0f32, 88.9f32)
+            outer: s.within("outer", 45.0f32, 0.1f32, 89.0f32)
+        }
+        let d = spot.direction
+        let long = d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64]
+        if !(long >= 0.00000001f32 && long <= 100000000.0f32) { s.issue("direction", "needs a direction other than 0, 0, 0") }
+        if !(spot.outer - spot.inner >= 0.09999f32) { s.issue("outer", "needs to be at least 0.1 degrees past inner") }
+        l.spot = .Some(spot)
+        s.end([], mut f.found)
+    }
+    if has_source { l.source = .None }
+    if f.object("source") is .Some(s) {
+        s.needs(["kind"])
+        let kind = s.choice("kind", ["sphere", "rect", "tube"], 0u64)
+        let (shape, reach) = if kind == 0u64 {
+            s.needs(["radius"])
+            let r = s.within("radius", 0.05f32, 0.001f32, 2.0f32)
+            (LightSourceShape.Sphere { radius: r }, r)
+        } else if kind == 1u64 {
+            s.needs(["width", "height"])
+            let w = s.within("width", 1.0f32, 0.01f32, 20.0f32)
+            let h = s.within("height", 1.0f32, 0.01f32, 20.0f32)
+            (LightSourceShape.Rect { width: w, height: h }, 0.5f32 * std.f32.hypot(w, h))
+        } else {
+            s.needs(["length"])
+            let len = s.within("length", 1.0f32, 0.01f32, 20.0f32)
+            let r = s.within("radius", 0.0f32, 0.0f32, 1.0f32)
+            (LightSourceShape.Tube { length: len, radius: r }, 0.5f32 * len + r)
+        }
+        if kind != 0u64 && l.spot is .Some(_) { s.issue("kind", "a rectangle or tube cannot also be a spot") }
+        l.source = .Some(shape)
+        s.end([], mut f.found)
+        if reach >= l.radius { f.issue("radius", "needs to reach past the light's source") }
+    }
+    if !has_source && l.source is .Some(old) {
+        // A change to radius or cone must remain valid with an inherited source.
+        let reach = match old {
+            .Point => 0.0f32
+            .Sphere { radius } => radius
+            .Rect { width, height } => 0.5f32 * std.f32.hypot(width, height)
+            .Tube { length, radius } => 0.5f32 * length + radius
+        }
+        if l.spot is .Some(_) && (old is .Rect { .. } || old is .Tube { .. }) {
+            f.issue("source", "a rectangle or tube cannot also be a spot")
+        }
+        if reach >= l.radius { f.issue("radius", "needs to reach past the light's source") }
+    }
+    if f.has("flicker") { l.flicker = .None }
+    if f.object("flicker") is .Some(s) {
+        s.needs(["amount", "rate"])
+        l.flicker = .Some(FlickerSpec {
+            amount: s.within("amount", 0.0f32, 0.0f32, 1.0f32)
+            rate: s.within("rate", 1.0f32, 0.1f32, 60.0f32)
+            sway: s.within("sway", 0.0f32, 0.0f32, 10.0f32)
+        })
+        s.end([], mut f.found)
+    }
+}
+
+priv fn read_light(move f: Fields, mut issues: Vec<Issue>) -> LightSpec {
+    f.needs(["color", "lumens", "radius"])
+    let l = LightSpec.default()
+    l.color = f.color_text("color", l.color)
+    l.lumens = f.within("lumens", l.lumens, 0.0f32, 3.4028235e38f32)
+    l.radius = f.number("radius", l.radius)
+    if !(l.radius > 0.0f32) { f.issue("radius", "needs a distance above 0") }
+    l.scattering = f.maybe_within("scattering", 0.0f32, 4.0f32)
+    if f.has("shadow") {
+        let modes: [LightShadowMode; 3] = [.Proxy, .Map, .None]
+        l.shadow = .Some(modes[f.choice("shadow", ["proxy", "map", "none"], 0u64)])
+    }
+    l.read_effects(mut f)
+    if f.object("profile") is .Some(s) {
+        s.needs(["asset"])
+        l.profile = .Some(ProfileSpec { asset: s.text("asset", ""), roll: s.within("roll", 0.0f32, -360.0f32, 360.0f32) })
+        s.end([], mut f.found)
+        if l.spot is .None { f.issue("profile", "needs a spot, whose light it spreads") }
+    }
+    l.emissive = f.maybe_text("emissive")
+    f.end([], mut issues)
+    l
+}
+
+priv fn read_camera(move f: Fields, mut issues: Vec<Issue>) -> CameraSpec {
+    f.needs(["target", "fov"])
+    let c = CameraSpec {
+        target: f.triple("target", [0.0f32, 0.0f32, 0.0f32])
+        fov: f.within("fov", 49.0f32, 1.0f32, 175.0f32)
+        near_meters: f.maybe_within("nearMeters", 0.01f32, 10000000.0f32)
+        far_meters: f.maybe_within("farMeters", 0.01f32, 10000000.0f32)
+    }
+    let near = c.near_meters ?? 0.07f32
+    let far = c.far_meters ?? 490.0f32
+    if !(far >= near * 1.0001f32 && far <= near * 1000000000.0f32) { f.issue("farMeters", "needs to be past nearMeters") }
+    if f.object("grade") is .Some(g) { c.grade = .Some(read_grade(move g, mut f.found)) }
+    if f.object("optics") is .Some(o) { c.optics = .Some(read_lens(move o, c.fov, mut f.found)) }
+    c.reference_aspect = f.maybe_number("referenceAspect")
+    if Lens.validate_reference_aspect(c.reference_aspect) is .Err(why) { f.issue("referenceAspect", why) }
+    c.viewmodel_fov = f.maybe_within("viewmodelFov", 10.0f32, 120.0f32)
+    c.viewmodel_near_meters = f.maybe_within("viewmodelNearMeters", 0.002f32, 1.0f32)
+    c.viewmodel = f.maybe_flag("viewmodel")
+    f.end([], mut issues)
+    c
+}
+
+/// SDK v2 enables a live hierarchy. Earlier projects opt in with sceneGraph.
+pub fn Project.uses_scene_graph(project: Project) -> bool {
+    let .Some(play) = project.game.play else { return false }
+    let .Some(text) = play.sdk_json else { return false }
+    let sdk = std.json.Cursor.new(text)
+    let enabled = sdk.bool_or("sceneGraph", false) catch { _ => false }
+    let version = sdk.i64_or("version", 1i64) catch { _ => 1i64 }
+    enabled || version >= 2i64
+}
+
+/// Without the live hierarchy only fixed colliders belong on scene children.
+/// Full CCD / shape / surface / plane / ragdoll / hitRegions validation is delegated to `Physics`.
+priv fn check_bodies(s: SceneData, path: str, mut issues: Vec<Issue>) {
+    for i in 0u64..s.entities.len() {
+        let e = s.entities[i]
+        if e.body is .Some(b) {
+            if !(e.parent is .None) && !(b.kind is .Static) {
+                issues.push(Issue { path: "${path}.${e.id}.components.Body", message: "Body belongs on scene roots" })
+            }
+        }
+    }
+}
+
+/// Every ID once, every parent there and of unit scale, and no way up that comes back to itself.
+fn check_parents(s: SceneData, path: str, mut issues: Vec<Issue>) {
+    let n = s.entities.len()
+    let has_parent = false
+    for i in 0u64..n {
+        if s.entities[i].parent is .Some(_) { has_parent = true; break }
+    }
+    if !has_parent {
+        let seen = std.Set.with_capacity<str>(n)
+        for i in 0u64..n {
+            let id = s.entities[i].id
+            if !seen.insert(id.clone()) {
+                issues.push(Issue { path: "${path}.${id}", message: "is there twice" })
+            }
+        }
+        return
+    }
+    check_parents_hierarchy(s, path, mut issues)
+}
+
+@cold
+priv fn check_parents_hierarchy(s: SceneData, path: str, mut issues: Vec<Issue>) {
+    let n = s.entities.len()
+    let places = std.Map.with_capacity<str, u64>(n)
+    for i in 0u64..n {
+        let id = s.entities[i].id
+        if places.contains(id) {
+            issues.push(Issue { path: "${path}.${id}", message: "is there twice" })
+        } else {
+            let _ = places.insert(id.clone(), i)
+        }
+    }
+    // 0 is not looked at yet, 1 is on the way up that we follow, 2 is done
+    let state = Vec.filled<u8>(n, 0u8)
+    let way = Vec.new<u64>()
+    for first in 0u64..n {
+        if state[first] != 0u8 { continue }
+        if s.entities[first].parent is .None { state[first] = 2u8; continue }
+        way.clear()
+        let at = first
+        while state[at] == 0u8 {
+            state[at] = 1u8
+            way.push(at)
+            let .Some(parent) = s.entities[at].parent else { break }
+            let where_to = "${path}.${s.entities[at].id}.parent"
+            let .Some(next) = places.lookup(parent) else {
+                issues.push(Issue { path: move where_to, message: "there is no entity '${parent}'" })
+                break
+            }
+            if s.entities[next].transform.scale != [1.0f32, 1.0f32, 1.0f32] {
+                issues.push(Issue { path: where_to.clone(), message: "a parent needs a scale of 1" })
+            }
+            if state[next] == 1u8 {
+                issues.push(Issue { path: move where_to, message: "leads back to itself" })
+                break
+            }
+            at = next
+        }
+        for i in 0u64..way.len() { state[way[i]] = 2u8 }
+    }
+}
+
+/// Extracts the raw JSON of `assets.<id>.settings.motion` when present on an asset record.
+pub fn Asset.motion_json(a: Asset) -> Option<str> {
+    if a.settings.trim().is_empty() { return .None }
+    let root = std.json.Value.parse(a.settings) catch { _ => return .None }
+    match root.get_view("motion") {
+        .Some(mv) if !(mv is .Null) => .Some(std.json.encode<std.json.Value>(mv))
+        _ => .None
+    }
+}
+
+test "from_texts preserves assets settings.motion and builds MotionIndex on Arcade" {
+    let db = test_motion_db()
+    let settings_json = test_motion_settings_json(db)
+    let texts = ProjectTexts.new(r##"{"schema":1,"id":"loco-ft","name":"LocoFT","scene":"main","seed":1,"tickLimit":60,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat"}}"##)
+    let _ = texts.scenes.insert("main", r##"{"schema":1,"scene":"main","entities":[{"id":"runner","name":"Runner","components":{"Transform":{"translation":[0,0,0]},"Driver":{},"Visual":{"kind":"model","asset":"walker","clip":"idle"}}}]}"##)
+    let _ = texts.scripts.insert("game", "pub fn step(s: str, _i: str) -> Result<str, str> { .Ok(s) }")
+    let asset_text = "{\"digest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"format\":\"model\",\"source\":\"assets/walker.glb\",\"license\":\"CC0\",\"settings\":${settings_json}}"
+    let _ = texts.assets.insert("walker", move asset_text)
+    let .Ok(project) = Project.from_texts(texts) else { assert false; return }
+    let .Some(asset) = project.assets.get_view("walker") else { assert false; return }
+    assert asset.motion_json() is .Some(_)
+    let .Ok(arcade) = Arcade.from_project(project) else { assert false; return }
+    assert arcade.timelines.require_locomotion("runner") is .Ok(_)
+    assert arcade.timelines.indexes.contains("walker")
+}

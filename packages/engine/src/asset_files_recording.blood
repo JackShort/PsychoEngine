@@ -1,0 +1,191 @@
+/// Reads a recording: WAV directly, other formats with the codecs of the system.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Recordings (PCM WAV + Streamed IMA-ADPCM / RFC 9639 FLAC)
+// ---------------------------------------------------------------------------
+
+pub struct Recording {
+    pub rate: u64
+    pub channels: u64
+    pub frames: u64
+}
+
+priv fn le16(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) }
+priv fn le32(b: [u8], at: u64) -> u64 { le16(b, at) | (le16(b, at + 2u64) << 16u64) }
+
+priv fn has_tag(b: [u8], at: u64, tag: str) -> bool {
+    let t: [u8] = tag
+    for i in 0u64..4u64 { if b[at + i] != t[i] { return false } }
+    true
+}
+
+/// Reads the chunks of a WAV file. It must hold one stream of 16-bit samples for one or two speakers.
+pub fn read_recording(raw: [u8]) -> Result<Recording, EngineFault> {
+    if raw.len() < 12u64 { return .Err(wrong_file("truncated WAV header")) }
+    if !has_tag(raw, 0u64, "RIFF") || !has_tag(raw, 8u64, "WAVE") { return .Err(wrong_file("expected RIFF/WAVE")) }
+    let end = le32(raw, 4u64) + 8u64
+    if end > raw.len() { return .Err(wrong_file("truncated RIFF")) }
+    let form: Option<(u64, u64)> = .None
+    let size: Option<u64> = .None
+    let at = 12u64
+    while at + 8u64 <= end {
+        let long = le32(raw, at + 4u64)
+        let from = at + 8u64
+        if long > end - from { return .Err(wrong_file("invalid WAV chunk")) }
+        if has_tag(raw, at, "fmt ") {
+            if form is .Some(_) || long < 16u64 || le16(raw, from) != 1u64 || le16(raw, from + 14u64) != 16u64 { return .Err(wrong_file("expected one 16-bit PCM format")) }
+            let channels = le16(raw, from + 2u64)
+            if channels < 1u64 || channels > 2u64 || le16(raw, from + 12u64) != 2u64 * channels { return .Err(wrong_file("invalid channels or WAV alignment")) }
+            form = .Some((channels, le32(raw, from + 4u64)))
+        } else if has_tag(raw, at, "data") {
+            if size is .Some(_) { return .Err(wrong_file("multiple PCM streams")) }
+            size = .Some(long)
+        }
+        at = from + long + (long & 1u64)
+    }
+    let .Some((channels, rate)) = form else { return .Err(wrong_file("missing WAV format")) }
+    let .Some(bytes) = size else { return .Err(wrong_file("missing PCM stream")) }
+    if rate < 8000u64 || rate > 96000u64 || bytes == 0u64 || bytes % (2u64 * channels) != 0u64 { return .Err(wrong_file("invalid sampling rate or PCM size")) }
+    .Ok(Recording { rate, channels, frames: bytes / (2u64 * channels) })
+}
+
+/// Decodes a WAV recording (1..8 channels, 8/16/24/32-bit PCM or 32-bit IEEE float) to interleaved f32.
+priv fn decode_wav_to_f32(raw: [u8]) -> Result<DecodedAudio, EngineFault> {
+    if raw.len() < 12u64 { return .Err(wrong_file("truncated WAV header")) }
+    if !has_tag(raw, 0u64, "RIFF") || !has_tag(raw, 8u64, "WAVE") { return .Err(wrong_file("expected RIFF/WAVE")) }
+    let end = le32(raw, 4u64) + 8u64
+    if end > raw.len() { return .Err(wrong_file("truncated RIFF")) }
+    let fmt_tag = 0u64
+    let channels = 0u64
+    let rate = 0u64
+    let bits_per_sample = 0u64
+    let has_fmt = false
+    let data_start = 0u64
+    let data_len = 0u64
+    let has_data = false
+    let at = 12u64
+    while at + 8u64 <= end {
+        let long = le32(raw, at + 4u64)
+        let from = at + 8u64
+        if long > end - from { return .Err(wrong_file("invalid WAV chunk")) }
+        if has_tag(raw, at, "fmt ") {
+            if long < 16u64 { return .Err(wrong_file("truncated WAV fmt chunk")) }
+            let tag = le16(raw, from)
+            if tag == 2u64 || tag == 0x11u64 {
+                return .Err(wrong_file("ADPCM WAV sources are not supported. Use PCM or floating point samples"))
+            }
+            if tag == 0xFFFEu64 && long >= 40u64 {
+                fmt_tag = le16(raw, from + 24u64)
+            } else {
+                fmt_tag = tag
+            }
+            channels = le16(raw, from + 2u64)
+            rate = le32(raw, from + 4u64)
+            bits_per_sample = le16(raw, from + 14u64)
+            has_fmt = true
+        } else if has_tag(raw, at, "data") {
+            data_start = from
+            data_len = long
+            has_data = true
+        }
+        at = from + long + (long & 1u64)
+    }
+    if !has_fmt || !has_data { return .Err(wrong_file("missing WAV format or PCM stream")) }
+    if rate == 0u64 { return .Err(wrong_file("the WAV header states a sample rate of 0")) }
+    if channels < 1u64 || channels > 8u64 || rate < 8000u64 || rate > 96000u64 {
+        return .Err(wrong_file("unsupported recording format: use 1 to 8 channels at 8,000 to 96,000 Hz"))
+    }
+    if fmt_tag != 1u64 && fmt_tag != 3u64 {
+        return .Err(wrong_file("unsupported WAV format tag ${fmt_tag}"))
+    }
+    let bytes_per_sample = bits_per_sample / 8u64
+    if bytes_per_sample == 0u64 || bits_per_sample % 8u64 != 0u64 || data_len == 0u64 || data_len % (bytes_per_sample * channels) != 0u64 {
+        return .Err(wrong_file("invalid WAV sample depth or alignment"))
+    }
+    let total_samples = data_len / bytes_per_sample
+    let frames = total_samples / channels
+    let samples = Vec.with_capacity<f32>(total_samples)
+    let p = data_start
+    for _ in 0u64..total_samples {
+        let f: f32 = if fmt_tag == 3u64 && bits_per_sample == 32u64 {
+            std.f32.from_bits(le32(raw, p).to_u32())
+        } else if fmt_tag == 1u64 && bits_per_sample == 8u64 {
+            (raw[p].to_f32() - 128.0f32) / 128.0f32
+        } else if fmt_tag == 1u64 && bits_per_sample == 16u64 {
+            le16(raw, p).to_u16().to_i16().to_f32() / 32768.0f32
+        } else if fmt_tag == 1u64 && bits_per_sample == 24u64 {
+            let u = raw[p].to_u32() | (raw[p + 1u64].to_u32() << 8u32) | (raw[p + 2u64].to_u32() << 16u32)
+            let s = if (u & 0x800000u32) != 0u32 { (u | 0xFF000000u32).to_i32() } else { u.to_i32() }
+            s.to_f32() / 8388608.0f32
+        } else if fmt_tag == 1u64 && bits_per_sample == 32u64 {
+            le32(raw, p).to_u32().to_i32().to_f32() / 2147483648.0f32
+        } else {
+            return .Err(wrong_file("unsupported WAV bit depth ${bits_per_sample}"))
+        }
+        samples.push(f)
+        p += bytes_per_sample
+    }
+    .Ok(DecodedAudio { channels, sample_rate: rate.to_u32(), frames, samples: move samples })
+}
+
+/// The worker rejects unsupported ADPCM input before entering miniaudio.
+/// Otherwise a previous stream could accidentally be recooked as source.
+pub fn decode_recording_native(raw: [u8], ending: str)
+    -> Result<DecodedAudio,EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    if raw.len() >= 12u64 && has_tag(raw,0u64,"RIFF") && has_tag(raw,8u64,"WAVE") {
+        let at = 12u64
+        while at+8u64 <= raw.len() {
+            let size = le32(raw,at+4u64)
+            if size > raw.len()-at-8u64 { return .Err(wrong_file("truncated WAV chunk")) }
+            if has_tag(raw,at,"fmt ") && size>=2u64 {
+                let tag = le16(raw,at+8u64)
+                if tag==2u64 || tag==0x11u64 {
+                    return .Err(wrong_file("ADPCM WAV sources are not supported. Use PCM or floating point samples"))
+                }
+            }
+            at += 8u64+size+(size&1u64)
+        }
+    }
+    decode_audio_with_codecs(raw,ending)
+}
+
+/// Decodes a FLAC, MP3, or WAV recording via native vendored miniaudio (`pe.ffi.codecs.CodecsRaw`).
+pub fn decode_audio_with_codecs(
+    raw: [u8],
+    ending: str,
+) -> Result<DecodedAudio, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    if ending != "wav" && ending != "flac" && ending != "mp3" && ending != "ogg" {
+        return .Err(wrong_file("settings.stream needs a WAV, FLAC, Ogg Vorbis or MP3 recording"))
+    }
+    let res = pe.ffi.codecs.PeMiniaudioDecodeResult {
+        pcm_ptr: 0u64
+        frame_count: 0u64
+        sample_rate: 0u32
+        channels: 0u32
+        status: -99i32
+        _pad: 0u32
+    }
+    pe.ffi.codecs.CodecsRaw.miniaudio_decode_memory(raw, 0u32, 0u32, mut res)
+    if res.status != pe.ffi.codecs.CODEC_OK {
+        if res.pcm_ptr != 0u64 { pe.ffi.codecs.CodecsRaw.miniaudio_free_pcm(res.pcm_ptr) }
+        return .Err(wrong_file("unreadable ${ending} recording (codec status ${res.status})"))
+    }
+    let total = res.frame_count * res.channels.to_u64()
+    if total == 0u64 || res.channels == 0u32 || res.channels > 8u32 || res.sample_rate < 8000u32 || res.sample_rate > 96000u32 {
+        pe.ffi.codecs.CodecsRaw.miniaudio_free_pcm(res.pcm_ptr)
+        return .Err(wrong_file("unsupported recording format: use 1 to 8 channels at 8,000 to 96,000 Hz"))
+    }
+    let samples = Vec.filled<f32>(total, 0.0f32)
+    let copy_rc = pe.ffi.codecs.CodecsRaw.miniaudio_copy_pcm(res.pcm_ptr, total, mut samples.items.slice_mut(0u64, total))
+    pe.ffi.codecs.CodecsRaw.miniaudio_free_pcm(res.pcm_ptr)
+    if copy_rc != pe.ffi.codecs.CODEC_OK {
+        return .Err(EngineFault.new("codec_error", "failed copying decoded PCM samples"))
+    }
+    .Ok(DecodedAudio {
+        channels: res.channels.to_u64()
+        sample_rate: res.sample_rate
+        frames: res.frame_count
+        samples: move samples
+    })
+}

@@ -1,0 +1,420 @@
+/// Reads the rules, the environment and the videos of a game, and checks its lights, screens and materials.
+namespace world
+
+/// How many surfaces a project may have, `MAX_LAYERS` in `art`.
+pub const MAX_SURFACES: i64 = 2016i64
+
+/// What the settings of a surface say about its textures. Whatever else is in them tells how the
+/// surface was brought in.
+fn Fields.of_settings(mut f: Fields, text: str) -> Option<SurfaceSlot> {
+    let .Some(s) = Fields.of_text(text, "${f.path}.settings", mut f.found) else { return .None }
+    s.needs(["slot"])
+    let own = SurfaceSlot { slot: s.whole("slot", 0i64, 0i64, MAX_SURFACES - 1i64).to_u32(), flags: s.whole("flags", 0i64, 0i64, 65535i64).to_u32() }
+    s.leave(mut f.found)
+    .Some(own)
+}
+
+/// Whether what the lights name is there, and no torch glows for two of them.
+priv fn check_lights(p: Project, list: str, mut issues: Vec<Issue>) {
+    let has_emissive = false
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let .Some(light) = e.light else { continue }
+        if light.emissive is .Some(_) { has_emissive = true }
+        if light.profile is .Some(profile) {
+            let there = match p.assets.get_view(profile.asset) { .Some(a) => a.format == "profile", .None => false }
+            if !there { issues.push(Issue { path: "${list}.${e.id}.components.Light.profile.asset", message: "there is no profile '${profile.asset}'" }) }
+        }
+    }
+    if !has_emissive { return }
+    let driven = std.Set.new<str>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let .Some(light) = e.light else { continue }
+        if light.emissive is .Some(id) {
+            let torch = match p.find_entity(id) { .Some(at) => p.scene.entities[at].has_torch, .None => false }
+            let first = driven.insert(id.clone())
+            if !first || !torch { issues.push(Issue { path: "${list}.${e.id}.components.Light.emissive", message: "needs an entity with a torch that no other light drives" }) }
+        }
+    }
+}
+
+/// Whether every part whose surface shows the picture of a camera names one that makes such pictures.
+fn Project.check_screens(p: Project, v: VisualSpec, path: str, mut issues: Vec<Issue>) {
+    if v.render_target is .Some(id) {
+        let there = match p.find_entity(id) { .Some(at) => p.scene.entities[at].has_render_target, .None => false }
+        if !there { issues.push(Issue { path: "${path}.renderTarget", message: "there is no entity '${id}' with a RenderTarget" }) }
+    }
+    for i in 0u64..v.parts.len() { p.check_screens(v.parts[i], "${path}.parts[${i}]", mut issues) }
+}
+
+/// Whether every part wears surfaces or materials that the project has.
+priv fn check_materials(v: VisualSpec, assets: pe_codec.SortedMap<Asset>, library: MaterialLibrary, path: str, mut issues: Vec<Issue>) {
+    if v.material is .Some(id) {
+        if !library.has_look(assets, id) { issues.push(Issue { path: "${path}.material", message: "there is no surface and no material '${id}'" }) }
+    }
+    for i in 0u64..v.materials.len() {
+        let id = v.materials.val_at_view(i) ?? ""
+        if !library.has_look(assets, id) { issues.push(Issue { path: "${path}.materials.${v.materials.keys_view()[i]}", message: "there is no surface and no material '${id}'" }) }
+    }
+    for i in 0u64..v.parts.len() { check_materials(v.parts[i], assets, library, "${path}.parts[${i}]", mut issues) }
+}
+
+fn MaterialLibrary.has_look(l: MaterialLibrary, assets: pe_codec.SortedMap<Asset>, id: str) -> bool {
+    if l.masters.contains(id) || l.instances.contains(id) { return true }
+    match assets.get_view(id) { .Some(a) => a.format == "surface", .None => false }
+}
+
+/// A static editor scene needs no entry point. A playable world or any
+/// explicit entry must resolve the named script in this project's sources.
+/// Presence is separate from confinement and the choice of guest or link.
+pub fn rules_issue(rules: str, plays: bool, scripts: pe_codec.SortedMap<str>) -> Option<Issue> {
+    if rules.is_empty() {
+        if !plays { return .None }
+        return .Some(Issue { path: "game.rules", message: "needs the name of a gameplay script when game.play is present" })
+    }
+    if !scripts.contains(rules) {
+        return .Some(Issue { path: "game.rules", message: "there is no script '${rules}'" })
+    }
+    .None
+}
+
+priv fn read_game(move f: Fields, mut issues: Vec<Issue>) -> Game {
+    read_game_mode(move f, true, mut issues)
+}
+
+fn read_game_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Game {
+    f.needs(["schema", "id", "name", "scene", "seed", "tickLimit", "environment"])
+    if f.member_is_object("play") { f.needs(["rules"]) }
+    let g = Game.default(f.text("id", ""), f.text("name", ""))
+    g.schema = f.count("schema", ENGINE_API)
+    if g.schema != ENGINE_API { f.issue("schema", "needs to be ${ENGINE_API}") }
+    if !valid_id(g.id) { f.issue("id", "needs 1 to 96 letters, digits, dots, dashes or underscores") }
+    if g.name.is_empty() || g.name.len() > 100u64 { f.issue("name", "needs 1 to 100 characters") }
+    g.scene = f.text("scene", "main")
+    if !valid_id(g.scene) { f.issue("scene", "needs the name of a scene") }
+    g.seed = f.count("seed", g.seed)
+    g.tick_limit = f.whole("tickLimit", g.tick_limit.to_i64(), 1i64, 2147483647i64).to_u32()
+    g.rules = f.text("rules", "")
+    g.cache_seeks = f.maybe_flag("cacheSeeks")
+    g.description = f.text("description", "")
+    g.requirements = f.texts("requirements")
+    g.plugin_configs = f.raw_texts("pluginConfigs")
+    if f.object("environment") is .Some(e) { g.environment = read_environment_mode(move e, legacy_advisories, mut f.found) }
+    if f.object("terrain") is .Some(t) { g.terrain = .Some(read_terrain(move t, mut f.found)) }
+    if f.object("play") is .Some(p) { g.play = .Some(read_play_mode(move p, legacy_advisories, mut f.found)) }
+    if f.object("budgets") is .Some(b) { g.budgets = .Some(read_budgets(move b, mut f.found)) }
+    if f.maybe("videos") is .Some(vv) {
+        g.videos = read_cutscene_videos(vv, "${f.path}.videos", mut f.found)
+    }
+    if f.maybe("inputContexts") is .Some(iv) {
+        g.input_contexts = read_input_contexts(iv, "${f.path}.inputContexts", mut f.found)
+    }
+    g.archetype_ecs = f.flag("archetypeEcs", false)
+    // What an export says about the game. No part of a run
+    let _ = f.take("release")
+    // From before the battle mode went. An empty list, or the project belongs to it
+    if !f.list("armies").is_empty() { f.issue("armies", "belong to the battle mode, which the engine no longer has") }
+    if legacy_advisories {
+        f.end(["gpu"], mut issues)
+    } else {
+        if f.object("gpu") is .Some(gv) { g.gpu = .Some(read_screen_graph(move gv, mut f.found)) }
+        f.end([], mut issues)
+    }
+    g
+}
+
+/// Use the same defaults and schema for discrete level lighting as the scene renderer.
+/// Streamed cells keep one continuous atmosphere as the origin moves.
+pub fn LevelPlan.scene_environment(plan: LevelPlan, level: str) -> Result<Option<Environment>, str> {
+    if plan.streamed { return .Ok(.None) }
+    for scene in plan.scenes {
+        if scene.id == level && scene.environment_json is .Some(raw) {
+            let issues = Vec.new<Issue>()
+            let path = "game.play.levels.scenes.${level}.environment"
+            let .Some(fields) = Fields.of_text(raw, path, mut issues) else { return .Err("${path} needs an object") }
+            let env = read_environment_mode(move fields, false, mut issues)
+            if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+            return .Ok(.Some(move env))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn read_environment_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Environment {
+    let e = Environment.default()
+    e.sun = f.triple("sun", e.sun)
+    let long = 0.0f32
+    for i in 0u64..3u64 { long += e.sun[i] * e.sun[i] }
+    if !(long >= 0.00000001f32 && within_reach(e.sun, 5.0f32)) { f.issue("sun", "needs a direction with numbers from -5 to 5") }
+    e.sun_strength = f.within("sunStrength", e.sun_strength, 0.0f32, 1000.0f32)
+    e.fog = f.within("fog", e.fog, 0.0f32, 4.0f32)
+    e.exposure = f.within("exposure", e.exposure, 0.1f32, 64.0f32)
+    e.wind = f.within("wind", e.wind, -340.0f32, 340.0f32)
+    let layer: Option<Clouds> = .None
+    if f.member_is_object("clouds") {
+        if legacy_advisories {
+            let _ = f.take("clouds")
+            f.issue("clouds", "this version reads their cover as a number, and cannot read more yet")
+        } else if f.object("clouds") is .Some(cf) {
+            let clouds = read_clouds(move cf, mut f.found, true)
+            e.clouds = clouds.coverage ?? e.clouds
+            layer = .Some(clouds)
+        }
+    } else {
+        e.clouds = f.within("clouds", e.clouds, 0.0f32, 1.0f32)
+    }
+    e.rain = f.within("rain", e.rain, 0.0f32, 1.0f32)
+    e.water_y = f.within("waterY", e.water_y, -100000.0f32, 100000.0f32)
+    e.vegetation = f.within("vegetation", e.vegetation, 0.0f32, 2.0f32)
+    e.day_cycle = f.within("dayCycle", e.day_cycle, 0.0f32, 60.0f32)
+    e.terrain_seed = f.count("terrainSeed", e.terrain_seed)
+    if f.object("sky") is .Some(s) { e.sky = .Some(read_sky(move s, mut f.found)) }
+    if f.object("atmosphere") is .Some(a) { e.atmosphere = .Some(read_atmosphere(move a, mut f.found)) }
+    if layer is .Some(clouds) {
+        let air = e.atmosphere.take() ?? Atmosphere {}
+        if air.clouds is .Some(_) {
+            f.issue("clouds", "specify clouds either as an object on environment.clouds or on environment.atmosphere.clouds, not both")
+        } else { air.clouds = .Some(clouds) }
+        e.atmosphere = .Some(move air)
+    }
+    if f.object("grade") is .Some(g) { e.grade = .Some(read_grade(move g, mut f.found)) }
+    if f.object("lensOptics") is .Some(lo) { e.lens_optics = .Some(read_lens_optics(move lo, mut f.found)) }
+    if f.object("colorLut") is .Some(cl) { e.color_lut = .Some(read_color_lut(move cl, mut f.found)) }
+    let has_shadow_mode = f.has("shadowMode")
+    let has_mega_lights = f.has("megaLights")
+    let shadow_modes: [ShadowMode; 2] = [.Csm, .Vsm]
+    e.shadow_mode = shadow_modes[f.choice("shadowMode", ["csm", "vsm"], 0u64)]
+    e.mega_lights = f.flag("megaLights", false)
+    let sky_models: [SkyModel; 2] = [.Legacy, .Hillaire]
+    e.sky_model = sky_models[f.choice("skyModel", ["legacy", "hillaire"], 0u64)]
+    let upscalers: [UpscalerMode; 3] = [.Tsr, .Metalfx, .MetalfxTemporal]
+    e.upscaler = upscalers[f.choice("upscaler", ["tsr", "metalfx", "metalfxTemporal"], 0u64)]
+    if f.object("renderToggles") is .Some(rt) {
+        let toggles = read_render_toggles(move rt, mut f.found)
+        if !has_shadow_mode && toggles.vsm == .Some(true) { e.shadow_mode = .Vsm }
+        if !has_mega_lights && toggles.mega_lights is .Some(ml) { e.mega_lights = ml }
+        e.render_toggles = .Some(toggles)
+    }
+    e.reflection_probes = f.reflection_probes()
+    f.end([], mut issues)
+    e
+}
+
+priv fn read_render_toggles(move f: Fields, mut issues: Vec<Issue>) -> RenderToggles {
+    let t = RenderToggles {
+        vsm: f.maybe_flag("vsm")
+        mega_lights: f.maybe_flag("megaLights")
+        hwrt_tlas: f.maybe_flag("hwrtTlas")
+        vis_binned: f.maybe_flag("visBinned")
+        hair_groom: f.maybe_flag("hairGroom")
+        rt_translucency: f.maybe_flag("rtTranslucency")
+        restir_gi_pt: f.maybe_flag("restirGiPt")
+        hdr10_display: f.maybe_flag("hdr10Display")
+        cross_vendor_upscale: f.maybe_flag("crossVendorUpscale")
+        rvt: f.maybe_flag("rvt")
+        weather_surface: f.maybe_flag("weatherSurface")
+        sss_profiles: f.maybe_flag("sssProfiles")
+        fft_bloom: f.maybe_flag("fftBloom")
+        eye_photoreal: f.maybe_flag("eyePhotoreal")
+        neural_radiance_cache: f.maybe_flag("neuralRadianceCache")
+        nanite_tessellation: f.maybe_flag("naniteTessellation")
+    }
+    f.end([], mut issues)
+    t
+}
+
+priv fn read_one_video_spec(move f: Fields, default_id: str, mut issues: Vec<Issue>) -> Option<CutsceneVideoSpec> {
+    let track_id = if f.has("id") {
+        f.text("id", default_id)
+    } else if f.has("trackId") {
+        f.text("trackId", default_id)
+    } else {
+        default_id.clone()
+    }
+    if !valid_id(track_id) {
+        f.issue("id", "needs a valid video track identifier")
+        f.leave(mut issues)
+        return .None
+    }
+    let asset_path = if f.has("source") {
+        f.text("source", "")
+    } else if f.has("uri") {
+        f.text("uri", "")
+    } else if f.has("assetPath") {
+        f.text("assetPath", "")
+    } else {
+        f.text("asset", "")
+    }
+    if asset_path.is_empty() { f.issue("source", "needs a video source URI or asset path") }
+
+    // Support both flat `mode` + target fields and structured `target: { mode, ... }`.
+    let mode_str = "fullscreen"
+    let letterbox = true
+    let widget_id = ""
+    let entity_id = ""
+    let material_slot: u32 = 0u32
+    if f.object("target") is .Some(tf) {
+        mode_str = if tf.has("mode") { tf.text("mode", "fullscreen") } else { tf.text("type", "fullscreen") }
+        letterbox = tf.flag("letterbox", true)
+        widget_id = if tf.has("widgetId") { tf.text("widgetId", "") } else { tf.text("widget", "") }
+        entity_id = if tf.has("entityId") {
+            tf.text("entityId", "")
+        } else if tf.has("entity") {
+            tf.text("entity", "")
+        } else if tf.has("surface") {
+            tf.text("surface", "")
+        } else {
+            tf.text("material", "")
+        }
+        material_slot = if tf.has("materialSlot") { tf.count("materialSlot", 0u32) } else { tf.count("slot", 0u32) }
+        tf.end([], mut f.found)
+    } else {
+        mode_str = f.text("mode", "fullscreen")
+        letterbox = f.flag("letterbox", true)
+        widget_id = if f.has("widgetId") {
+            f.text("widgetId", "")
+        } else if f.has("widget") {
+            f.text("widget", "")
+        } else {
+            f.text("targetWidget", "")
+        }
+        entity_id = if f.has("entityId") {
+            f.text("entityId", "")
+        } else if f.has("entity") {
+            f.text("entity", "")
+        } else if f.has("targetSurface") {
+            f.text("targetSurface", "")
+        } else if f.has("surface") {
+            f.text("surface", "")
+        } else {
+            f.text("targetMaterial", "")
+        }
+        material_slot = if f.has("materialSlot") { f.count("materialSlot", 0u32) } else { f.count("slot", 0u32) }
+    }
+
+    let target: CutsceneVideoTarget = match mode_str {
+        "fullscreen" | "Fullscreen" => .Fullscreen { letterbox }
+        "ui" | "uiPanel" | "UiPanel" => {
+            if widget_id.is_empty() { widget_id = track_id.clone() }
+            .UiPanel { widget_id: move widget_id }
+        }
+        "world" | "worldSurface" | "WorldSurface" => {
+            if entity_id.is_empty() { entity_id = track_id.clone() }
+            .WorldSurface { entity_id: move entity_id, material_slot }
+        }
+        _ => {
+            f.issue("mode", "expected fullscreen, ui, or world")
+            .Fullscreen { letterbox: true }
+        }
+    }
+
+    let start_tick = f.count("startTick", 0u32)
+    let duration_ticks = f.whole("durationTicks", 60i64, 1i64, 2147483647i64).to_u32()
+    let fps_num = f.whole("fpsNum", 60i64, 1i64, 1000i64).to_u32()
+    let fps_den = f.whole("fpsDen", 1i64, 1i64, 1000i64).to_u32()
+    let width = f.whole("width", 1920i64, 1i64, 16384i64).to_u32()
+    let height = f.whole("height", 1080i64, 1i64, 16384i64).to_u32()
+    let looping = f.flag("looping", false)
+    let skippable = f.flag("skippable", true)
+    let hold_input = f.flag("holdInput", match target { .Fullscreen { .. } => true, _ => false })
+    let audio_gain = f.within("audioGain", 1.0f32, 0.0f32, 4.0f32)
+    let hdr_pq = f.flag("hdrPq", false)
+    let auto_play = f.flag("autoPlay", false)
+
+    let skip_by = "all"
+    let skip_num = 1u32
+    let skip_den = 1u32
+    let strict_majority = false
+    if f.has("skipBy") {
+        let sb = f.text("skipBy", "all")
+        if sb == "one" || sb == "majority" || sb == "all" {
+            skip_by = move sb
+        } else {
+            f.issue("skipBy", "expected one, majority, or all")
+        }
+    }
+    if f.maybe("skipThreshold") is .Some(tv) {
+        match tv {
+            .Str { value } => {
+                if value == "one" || value == "majority" || value == "all" {
+                    skip_by = value.clone()
+                } else {
+                    f.issue("skipThreshold", "expected one, majority, all, ratio number, or {num,den}")
+                }
+            }
+            .Number { .. } => {
+                let ratio = tv.as_f64() ?? 1.0
+                if !(ratio > 0.0 && ratio <= 1.0) {
+                    f.issue("skipThreshold", "needs a number in (0, 1]")
+                } else {
+                    skip_by = "ratio"
+                    skip_num = std.num.max(1u32, std.f64.round(ratio * 1000.0).to_u32())
+                    skip_den = 1000u32
+                    strict_majority = false
+                }
+            }
+            .Object { .. } => {
+                if Fields.of(tv.clone(), "${f.path}.skipThreshold", mut f.found) is .Some(sf) {
+                    skip_by = "ratio"
+                    skip_num = sf.whole("num", 1i64, 1i64, 10000i64).to_u32()
+                    skip_den = sf.whole("den", 1i64, 1i64, 10000i64).to_u32()
+                    strict_majority = sf.flag("strictMajority", false)
+                    sf.end([], mut f.found)
+                }
+            }
+            _ => f.issue("skipThreshold", "expected string, number in (0, 1], or {num,den}")
+        }
+    }
+
+    f.end([], mut issues)
+    .Some(CutsceneVideoSpec {
+        track: CutsceneVideoTrack {
+            track_id: move track_id
+            asset_path: move asset_path
+            target: move target
+            start_tick
+            duration_ticks
+            fps_num
+            fps_den
+            width
+            height
+            looping
+            skippable
+            hold_input
+            audio_gain
+            hdr_pq
+        }
+        skip_by: move skip_by
+        skip_threshold_num: skip_num
+        skip_threshold_den: skip_den
+        strict_majority
+        auto_play
+    })
+}
+
+priv fn read_cutscene_videos(v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Vec<CutsceneVideoSpec> {
+    let out = Vec.new<CutsceneVideoSpec>()
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if Fields.of(items[i].clone(), "${path}[${i}]", mut issues) is .Some(vf) {
+                    if read_one_video_spec(move vf, "", mut issues) is .Some(spec) {
+                        out.push(move spec)
+                    }
+                }
+            }
+        }
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if Fields.of(values[i].clone(), "${path}.${keys[i]}", mut issues) is .Some(vf) {
+                    if read_one_video_spec(move vf, keys[i], mut issues) is .Some(spec) {
+                        out.push(move spec)
+                    }
+                }
+            }
+        }
+        _ => issues.push(Issue { path: path.clone(), message: "needs a list or map of cutscene video tracks" })
+    }
+    out
+}

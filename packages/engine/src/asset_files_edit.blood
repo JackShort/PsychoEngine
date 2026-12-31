@@ -1,0 +1,213 @@
+/// Pictures that stand in a scene, light profiles, and recordings that are folded, cut and faded.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Pictures in the scene
+// ---------------------------------------------------------------------------
+
+/// A picture stands in the scene as a panel one metre high, made of up to 96 squares each way. Squares
+/// that one can see through are left out. Tells how large its mesh is.
+priv fn panel_report(image: art.RgbaImage) -> Result<str, EngineFault> {
+    let (w, h) = (image.width.to_u64(), image.height.to_u64())
+    let aspect = w.to_f32() / h.to_f32()
+    if aspect < 0.02f32 || aspect > 50.0f32 { return .Err(wrong_file("invalid panel aspect")) }
+    let (across, down) = (std.num.min(w, 96u64), std.num.min(h, 96u64))
+    let (step_x, step_y) = (aspect / across.to_f32(), 1.0f32 / down.to_f32())
+    let squares = 0u64
+    let (left, right) = (std.f32.INFINITY, -std.f32.INFINITY)
+    let (low, high) = (std.f32.INFINITY, -std.f32.INFINITY)
+    for y in 0u64..down {
+        let v = std.num.min(((y.to_f32() + 0.5f32) / down.to_f32() * h.to_f32()).to_u64(), h - 1u64)
+        for x in 0u64..across {
+            let u = std.num.min(((x.to_f32() + 0.5f32) / across.to_f32() * w.to_f32()).to_u64(), w - 1u64)
+            if image.rgba[(v * w + u) * 4u64 + 3u64] < 128u8 { continue }
+            squares += 1u64
+            let x0 = (x.to_f32() / across.to_f32() - 0.5f32) * aspect
+            let y0 = 1.0f32 - y.to_f32() / down.to_f32()
+            left = pe_math.f32_min(left, x0); right = pe_math.f32_max(right, x0 + step_x)
+            low = pe_math.f32_min(low, y0 - step_y); high = pe_math.f32_max(high, y0)
+        }
+    }
+    if squares == 0u64 { return .Err(wrong_file("fully transparent panel")) }
+    // The two sides of each square have four corners and two triangles each
+    let (mx, my) = ((left + right) * 0.5f32, (low + high) * 0.5f32)
+    let jb = JsonOut.with_capacity(192u64)
+    jb.push_raw("{\"vertices\":"); jb.push_u64(squares * 8u64)
+    jb.push_raw(",\"triangles\":"); jb.push_u64(squares * 4u64)
+    jb.push_raw(",\"sphere\":"); jb.push_f32_4([mx, my, 0.0f32, std.f32.sqrt((right - mx) * (right - mx) + (high - my) * (high - my))])
+    jb.push_raw(",\"meters\":true,\"material\":\"baked vertex PBR\"}")
+    .Ok(jb.into_str())
+}
+
+// ---------------------------------------------------------------------------
+// Light profiles
+// ---------------------------------------------------------------------------
+
+priv fn read_profile(name: str, ending: str, raw: [u8]) -> Result<AssetFile, EngineFault> {
+    let profile = if ending == "ies" {
+        let text = std.text.from_utf8_slice(raw) catch { _ => return .Err(wrong_file("an IES file must be text")) }
+        measured_profile(read_ies(text)?)
+    } else if ending == "png" {
+        let image = picture_in(raw)?
+        projected_profile(image.rgba.view_of(), image.width.to_u64(), image.height.to_u64())?
+    } else if ending == "jpg" || ending == "jpeg" {
+        let image = art.jpeg_decode(raw, .Rgba, false) catch { e => return .Err(art_fault(e)) }
+        projected_profile(image.pixels.view_of(), image.width.to_u64(), image.height.to_u64())?
+    } else {
+        return .Err(wrong_file("use an IES file or a PNG or JPEG image for a light profile"))
+    }
+    let report = object_value(profile.to_json(false))
+    set_member(mut report, "source", text_value(name))
+    let settings = object_value("{\"kind\":\"profile\"}")
+    set_member(mut settings, "profile", object_value(profile.to_json(true)))
+    set_member(mut settings, "sourceDigest", text_value(pe_codec.digest(raw)))
+    set_member(mut settings, "report", report.clone())
+    set_member(mut settings, "importer", std.json.Value.from_u64(1u64))
+    .Ok(AssetFile { format: "profile", settings: move settings, report: move report, cooked: .None, importer: 1u64 })
+}
+
+
+priv fn recording_fold(src_ch: u64, mono: bool) -> ([f32;8],[f32;8],u64) {
+    let out_ch: u64 = if mono || src_ch == 1u64 { 1u64 } else { 2u64 }
+
+    // Deterministic ITU-R BS.775 fold-down weights from 1..=8 channels to mono or stereo
+    let lw: [f32; 8] = [0.0f32; 8]
+    let rw: [f32; 8] = [0.0f32; 8]
+    if src_ch == 1u64 {
+        lw[0u64] = 1.0f32
+    } else if src_ch == 2u64 {
+        if mono { lw[0u64] = 0.5f32; lw[1u64] = 0.5f32 } else { lw[0u64] = 1.0f32; rw[1u64] = 1.0f32 }
+    } else {
+        let s = 0.70710678f32
+        lw[0u64] = 1.0f32; rw[1u64] = 1.0f32
+        if src_ch >= 3u64 { lw[2u64] = s; rw[2u64] = s }
+        if src_ch >= 4u64 { lw[3u64] = 0.5f32; rw[3u64] = 0.5f32 }
+        if src_ch >= 5u64 { lw[4u64] = s }
+        if src_ch >= 6u64 { rw[5u64] = s }
+        if src_ch >= 7u64 { lw[6u64] = s }
+        if src_ch >= 8u64 { rw[7u64] = s }
+        let lsum = 0.0f32; let rsum = 0.0f32
+        for ci in 0u64..src_ch { lsum += lw[ci]; rsum += rw[ci] }
+        let denom = pe_math.f32_max(pe_math.f32_max(lsum, rsum), 1.0f32)
+        let norm = 1.0f32 / denom
+        for ci in 0u64..src_ch { lw[ci] *= norm; rw[ci] *= norm }
+        if mono {
+            for ci in 0u64..src_ch { lw[ci] = (lw[ci] + rw[ci]) * 0.5f32; rw[ci] = 0.0f32 }
+        }
+    }
+
+    (lw,rw,out_ch)
+}
+
+pub fn recording_ending(name: str) -> Result<str,EngineFault> {
+    if rsplit_once_byte(name,46u8) is .Some((_,extension)) {
+        let lower = std.text.ascii_lower_str(extension)
+        if lower=="wav" || lower=="flac" || lower=="ogg" || lower=="mp3" { return .Ok(lower) }
+    }
+    .Err(wrong_file("use a WAV, FLAC, Ogg Vorbis or MP3 recording"))
+}
+
+/// The worker uses the same fold and encoder for a stream regardless of
+/// whether it came from a local file or an acquired data-only archive.
+pub fn finish_recording(id: str, name: str, raw: [u8], settings: std.json.Value, fab: bool, move pcm: DecodedAudio)
+    -> Result<AssetFile,EngineFault> {
+    if pcm.channels < 1u64 || pcm.channels > 8u64 || pcm.sample_rate < 8000u32 || pcm.sample_rate > 96000u32
+        || pcm.frames == 0u64 || pcm.frames > pcm.samples.len() || pcm.frames*pcm.channels != pcm.samples.len() {
+        return .Err(wrong_file("unsupported recording format: use 1 to 8 channels at 8,000 to 96,000 Hz"))
+    }
+    let stream = match settings.get_view("stream") {
+        .Some(.Bool {value}) => value
+        .None | .Some(.Null) => false
+        _ => return .Err(wrong_file("settings.stream must be true or false"))
+    }
+    if !stream && !fab { return .Err(wrong_file("settings.stream must be true, on a recording")) }
+    let ending = recording_ending(name)?
+    let out = if stream {
+        read_stream_recording(id,ending,raw,settings,.Some(move pcm))?
+    } else {
+        edit_recording(pcm,settings)?
+    }
+    if fab {
+        let saved = std.json.object()
+        if settings is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let key = keys[i]
+                if key!="stream" && key!="audio" && key!="file" && key!="provenance" && key!="importer" {
+                    saved.push(key,values[i])
+                }
+            }
+        }
+        if settings.get_view("cue") is .None { saved.push("cue",text_value(id)) }
+        saved.push("file",text_value(name))
+        if out.settings.get_view("stream") is .Some(info) { saved.push("stream",info.to_owned()) }
+        saved.push("audio",out.report.clone())
+        out.settings = saved.finish()
+    }
+    .Ok(move out)
+}
+
+/// Build a PCM16 cue with the selected start, duration, gain and endpoint
+/// ramp. Round only after the fold and fade, preserving the unclipped peak.
+priv fn edit_recording(decoded: DecodedAudio, settings: std.json.Value) -> Result<AssetFile,EngineFault> {
+    let start = stream_number(settings,"start",0.0,0.0,36000.0)?
+    let duration = stream_number(settings,"seconds",10.0,0.01,36000.0)?
+    let gain = stream_number(settings,"gain",1.0,0.0,8.0)?.to_f32()
+    let fade = stream_number(settings,"fade",0.006,0.0,60.0)?
+    let mono = match settings.get_view("mono") {
+        .None | .Some(.Null) => false
+        .Some(.Bool {value}) => value
+        _ => return .Err(wrong_file("settings.mono must be true or false"))
+    }
+    let rate = decoded.sample_rate.to_u64()
+    let first = (start*rate.to_f64()+0.5).to_u64()
+    let end = std.num.min(decoded.frames,((start+duration)*rate.to_f64()+0.5).to_u64())
+    let (left,right,channels) = recording_fold(decoded.channels,mono)
+    if end<=first || (end-first)*channels*2u64 > 1073741824u64 {
+        return .Err(wrong_file("audio selection empty or larger than 1 GiB"))
+    }
+    let frames = end-first
+    let size = frames*channels*2u64
+    let wav = Vec.with_capacity<u8>(44u64+size)
+    wav.push_bytes("RIFF")
+    stream_push_u32_le(mut wav,(size+36u64).to_u32())
+    wav.push_bytes("WAVEfmt ")
+    stream_push_u32_le(mut wav,16u32)
+    stream_push_u16_le(mut wav,1u16)
+    stream_push_u16_le(mut wav,channels.to_u16())
+    stream_push_u32_le(mut wav,rate.to_u32())
+    stream_push_u32_le(mut wav,(rate*channels*2u64).to_u32())
+    stream_push_u16_le(mut wav,(channels*2u64).to_u16())
+    stream_push_u16_le(mut wav,16u16)
+    wav.push_bytes("data")
+    stream_push_u32_le(mut wav,size.to_u32())
+    let ramp = (fade*rate.to_f64()).to_u64()
+    let peak = 0.0f32
+    for i in 0u64..frames {
+        let base = (first+i)*decoded.channels
+        let amp = if ramp==0u64 { 1.0f32 } else {
+            std.num.min(std.num.min(i,frames-1u64-i),ramp).to_f32()/ramp.to_f32()
+        }
+        for c in 0u64..channels {
+            let sample = 0.0f32
+            for j in 0u64..decoded.channels {
+                sample += decoded.samples[base+j]*(if c==0u64 { left[j] } else { right[j] })
+            }
+            let v = sample*gain*amp
+            if !std.f32.is_finite(v) { return .Err(wrong_file("non-finite audio sample")) }
+            peak = pe_math.f32_max(peak,std.f32.abs(v))
+            let q = pe_math.f32_max(-1.0f32,pe_math.f32_min(v,1.0f32))*32767.0f32
+            let rounded = if q>=0.0f32 { q+0.5f32 } else { q-0.5f32 }
+            stream_push_u16_le(mut wav,rounded.to_i32().to_i16().to_u16())
+        }
+    }
+    let report = std.json.object()
+    report.push("channels",std.json.Value.from_u64(channels))
+    report.push("rate",std.json.Value.from_u64(rate))
+    report.push("frames",std.json.Value.from_u64(frames))
+    report.push("peakBeforeClipping",std.json.Value.from_f64(peak.to_f64()))
+    if decoded.channels>2u64 {
+        report.push("sourceChannels",std.json.Value.from_u64(decoded.channels))
+        report.push("folded",std.json.Value.Bool {value:true})
+    }
+    .Ok(AssetFile {format:"wav",settings:empty_object(),report:report.finish(),cooked:.Some(move wav)})
+}

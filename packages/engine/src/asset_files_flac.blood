@@ -1,0 +1,386 @@
+/// The lossless FLAC encoder (RFC 9639) of a streamed recording, with its table of seek points.
+namespace engine
+
+// --- RFC 9639 Lossless FLAC Encoder with SEEKTABLE ---
+
+priv struct FlacBitWriter {
+    bytes: Vec<u8>
+    acc: u8
+    bits: u8
+}
+
+priv fn FlacBitWriter.with_cap(cap: u64) -> FlacBitWriter {
+    FlacBitWriter { bytes: Vec.with_capacity<u8>(cap), acc: 0u8, bits: 0u8 }
+}
+
+priv fn FlacBitWriter.write_bits(mut w: FlacBitWriter, value: u64, count_in: u32) {
+    let count = count_in
+    while count > 0u32 {
+        let space = 8u32 - w.bits.to_u32()
+        let take = if count < space { count } else { space }
+        let shift = count - take
+        let mask = if take == 64u32 { std.u64.MAX } else { (1u64 << take.to_u64()) - 1u64 }
+        let chunk = ((value >> shift.to_u64()) & mask).to_u8()
+        if take == 8u32 {
+            w.bytes.push(chunk)
+        } else {
+            w.acc = (w.acc << take.to_u8()) | chunk
+            w.bits += take.to_u8()
+            if w.bits == 8u8 {
+                w.bytes.push(w.acc)
+                w.acc = 0u8
+                w.bits = 0u8
+            }
+        }
+        count -= take
+    }
+}
+
+priv fn FlacBitWriter.write_signed(mut w: FlacBitWriter, value: i32, bits: u32) {
+    let mask = if bits == 32u32 { 0xFFFF_FFFFu64 } else { (1u64 << bits.to_u64()) - 1u64 }
+    w.write_bits(value.to_i64().to_u64() & mask, bits)
+}
+
+priv fn FlacBitWriter.write_unary(mut w: FlacBitWriter, zeros_in: u32) {
+    let zeros = zeros_in
+    while zeros >= 32u32 {
+        w.write_bits(0u64, 32u32)
+        zeros -= 32u32
+    }
+    if zeros > 0u32 { w.write_bits(0u64, zeros) }
+    w.write_bits(1u64, 1u32)
+}
+
+priv fn FlacBitWriter.align_zero(mut w: FlacBitWriter) {
+    if w.bits > 0u8 {
+        w.bytes.push(w.acc << (8u8 - w.bits))
+        w.acc = 0u8
+        w.bits = 0u8
+    }
+}
+
+priv fn FlacBitWriter.bit_len(w: FlacBitWriter) -> u64 { w.bytes.len() * 8u64 + w.bits.to_u64() }
+
+priv fn flac_write_utf8_num(mut out: Vec<u8>, v: u64) {
+    if v < 0x80u64 {
+        out.push(v.to_u8())
+    } else if v < 0x800u64 {
+        out.push(0xC0u8 | ((v >> 6u64).to_u8()))
+        out.push(0x80u8 | ((v & 0x3Fu64).to_u8()))
+    } else if v < 0x1_0000u64 {
+        out.push(0xE0u8 | ((v >> 12u64).to_u8()))
+        out.push(0x80u8 | (((v >> 6u64) & 0x3Fu64).to_u8()))
+        out.push(0x80u8 | ((v & 0x3Fu64).to_u8()))
+    } else if v < 0x20_0000u64 {
+        out.push(0xF0u8 | ((v >> 18u64).to_u8()))
+        out.push(0x80u8 | (((v >> 12u64) & 0x3Fu64).to_u8()))
+        out.push(0x80u8 | (((v >> 6u64) & 0x3Fu64).to_u8()))
+        out.push(0x80u8 | ((v & 0x3Fu64).to_u8()))
+    } else {
+        out.push(0xF8u8 | ((v >> 24u64).to_u8()))
+        out.push(0x80u8 | (((v >> 18u64) & 0x3Fu64).to_u8()))
+        out.push(0x80u8 | (((v >> 12u64) & 0x3Fu64).to_u8()))
+        out.push(0x80u8 | (((v >> 6u64) & 0x3Fu64).to_u8()))
+        out.push(0x80u8 | ((v & 0x3Fu64).to_u8()))
+    }
+}
+
+priv fn flac_sr_code(rate: u32) -> u8 {
+    if rate == 88200u32 { 1u8 }
+    else if rate == 8000u32 { 4u8 }
+    else if rate == 16000u32 { 5u8 }
+    else if rate == 22050u32 { 6u8 }
+    else if rate == 24000u32 { 7u8 }
+    else if rate == 32000u32 { 8u8 }
+    else if rate == 44100u32 { 9u8 }
+    else if rate == 48000u32 { 10u8 }
+    else if rate == 96000u32 { 11u8 }
+    else { 0u8 }
+}
+
+@overflow(wrap)
+priv fn flac_crc8(data: [u8]) -> u8 {
+    let crc = 0u8
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i]
+        for _ in 0u32..8u32 {
+            if (crc & 0x80u8) != 0u8 { crc = (crc << 1u8) ^ 0x07u8 } else { crc = crc << 1u8 }
+        }
+    }
+    crc
+}
+
+@overflow(wrap)
+priv fn flac_crc16(data: [u8]) -> u16 {
+    let crc = 0u16
+    for i in 0u64..data.len() {
+        crc = crc ^ (data[i].to_u16() << 8u16)
+        for _ in 0u32..8u32 {
+            if (crc & 0x8000u16) != 0u16 { crc = (crc << 1u16) ^ 0x8005u16 } else { crc = crc << 1u16 }
+        }
+    }
+    crc
+}
+
+priv fn flac_zigzag(r: i32) -> u32 {
+    if r >= 0i32 { r.to_u32() << 1u32 } else { (((-r - 1i32).to_u32()) << 1u32) | 1u32 }
+}
+
+priv fn u64_highest_bit(v_in: u64) -> u32 {
+    let v = v_in
+    let b = 0u32
+    while v > 1u64 { v = v >> 1u64; b += 1u32 }
+    b
+}
+
+priv fn encode_flac_subframe(samples: [i32], bps: u32, mut dst: FlacBitWriter) {
+    let n = samples.len()
+    let all_same = true
+    for i in 1u64..n { if samples[i] != samples[0u64] { all_same = false; break } }
+    if all_same {
+        dst.write_bits(0u64, 8u32)
+        dst.write_signed(samples[0u64], bps)
+        return
+    }
+    let verbatim_bits = 8u64 + n * bps.to_u64()
+    let best_bits = verbatim_bits
+    let best_order: Option<u64> = .None
+    let best_po = 0u32
+    let best_method = 0u32
+    let best_params: [u32; 16] = [0u32; 16]
+    let best_residuals = Vec.new<i32>()
+    let residuals = Vec.filled<i32>(n, 0i32)
+
+    for order in 0u64..5u64 {
+        if n <= order { continue }
+        let fit = true
+        for i in order..n {
+            let pred: i64 = if order == 0u64 {
+                0i64
+            } else if order == 1u64 {
+                samples[i - 1u64].to_i64()
+            } else if order == 2u64 {
+                2i64 * samples[i - 1u64].to_i64() - samples[i - 2u64].to_i64()
+            } else if order == 3u64 {
+                3i64 * samples[i - 1u64].to_i64() - 3i64 * samples[i - 2u64].to_i64() + samples[i - 3u64].to_i64()
+            } else {
+                4i64 * samples[i - 1u64].to_i64() - 6i64 * samples[i - 2u64].to_i64()
+                    + 4i64 * samples[i - 3u64].to_i64() - samples[i - 4u64].to_i64()
+            }
+            let diff = samples[i].to_i64() - pred
+            if diff < -1073741824i64 || diff > 1073741823i64 { fit = false; break }
+            residuals[i] = diff.to_i32()
+        }
+        if !fit { continue }
+        for po in 0u32..5u32 {
+            let parts = 1u64 << po.to_u64()
+            if n % parts != 0u64 || (n >> po.to_u64()) <= order { break }
+            let part_len = n >> po.to_u64()
+            let params: [u32; 16] = [0u32; 16]
+            let need_rice2 = false
+            let total_bits = 8u64 + order * bps.to_u64() + 6u64
+            let cursor = order
+            let viable = true
+            for part in 0u64..parts {
+                let count = if part == 0u64 { part_len - order } else { part_len }
+                let sum = 0u64
+                let max_u = 0u32
+                for ri in cursor..(cursor + count) {
+                    let u = flac_zigzag(residuals[ri])
+                    sum += u.to_u64()
+                    if u > max_u { max_u = u }
+                }
+                let mean = sum / (if count > 0u64 { count } else { 1u64 })
+                let est = if mean == 0u64 { 0u32 } else { let hb = u64_highest_bit(mean); if hb > 24u32 { 24u32 } else { hb } }
+                let min_k = if max_u > 4096u32 {
+                    let hb = u64_highest_bit((max_u / 4096u32).to_u64()) + 1u32
+                    if hb > 24u32 { 24u32 } else { hb }
+                } else { 0u32 }
+                let c0 = if est > 0u32 { est - 1u32 } else { 0u32 }
+                let c0m = if c0 < min_k { min_k } else { c0 }
+                let c1m = if est < min_k { min_k } else { est }
+                let c2 = if est + 1u32 > 24u32 { 24u32 } else { est + 1u32 }
+                let c2m = if c2 < min_k { min_k } else { c2 }
+                let cands: [u32; 3] = [c0m, c1m, c2m]
+                let pick_k = c1m
+                let pick_bits = std.u64.MAX
+                for ci in 0u64..3u64 {
+                    let cand = cands[ci]
+                    let bits = 0u64
+                    for ri in cursor..(cursor + count) {
+                        bits += (flac_zigzag(residuals[ri]) >> cand).to_u64() + 1u64 + cand.to_u64()
+                    }
+                    if bits < pick_bits { pick_bits = bits; pick_k = cand }
+                }
+                cursor += count
+                if pick_k > 30u32 || pick_bits > count * 32u64 { viable = false; break }
+                if pick_k >= 15u32 { need_rice2 = true }
+                params[part] = pick_k
+                total_bits += pick_bits
+            }
+            if !viable { continue }
+            total_bits += parts * (if need_rice2 { 5u64 } else { 4u64 })
+            if total_bits < best_bits {
+                best_bits = total_bits
+                best_order = .Some(order)
+                best_po = po
+                best_method = if need_rice2 { 1u32 } else { 0u32 }
+                best_params = params
+                best_residuals.clear()
+                for ri in 0u64..n { best_residuals.push(residuals[ri]) }
+            }
+        }
+    }
+
+    let .Some(order) = best_order else {
+        dst.write_bits(2u64, 8u32)
+        for i in 0u64..n { dst.write_signed(samples[i], bps) }
+        return
+    }
+    dst.write_bits(((8u64 + order) << 1u64) & 0x7Eu64, 8u32)
+    for i in 0u64..order { dst.write_signed(samples[i], bps) }
+    dst.write_bits(best_method.to_u64(), 2u32)
+    dst.write_bits(best_po.to_u64(), 4u32)
+    let parts = 1u64 << best_po.to_u64()
+    let part_len = n >> best_po.to_u64()
+    let param_bits = if best_method == 1u32 { 5u32 } else { 4u32 }
+    let cursor = order
+    for part in 0u64..parts {
+        let count = if part == 0u64 { part_len - order } else { part_len }
+        let k = best_params[part]
+        dst.write_bits(k.to_u64(), param_bits)
+        let mask = if k == 0u32 { 0u32 } else { (1u32 << k) - 1u32 }
+        for ri in cursor..(cursor + count) {
+            let u = flac_zigzag(best_residuals[ri])
+            dst.write_unary(u >> k)
+            if k > 0u32 { dst.write_bits((u & mask).to_u64(), k) }
+        }
+        cursor += count
+    }
+}
+
+priv fn encode_flac_frame(rate: u32, channels: u64, block_index: u64, interleaved: [i16]) -> Vec<u8> {
+    let n = interleaved.len() / channels
+    let header = Vec.with_capacity<u8>(16u64)
+    header.push(0xFFu8)
+    header.push(0xF8u8)
+    let bs_code: u8 = if n == STREAM_FLAC_BLOCK { 0xBu8 } else { 0x7u8 }
+    let sr_code = flac_sr_code(rate)
+    header.push((bs_code << 4u8) | sr_code)
+    header.push(0u8)
+    flac_write_utf8_num(mut header, block_index)
+    if bs_code == 0x7u8 { stream_push_u16_be(mut header, (n - 1u64).to_u16()) }
+
+    let best_payload = Vec.new<u8>()
+    let best_ch_assign = 0u8
+    if channels == 1u64 {
+        let mono = Vec.with_capacity<i32>(n)
+        for i in 0u64..n { mono.push(interleaved[i].to_i32()) }
+        let bw = FlacBitWriter.with_cap(n * 2u64 + 16u64)
+        encode_flac_subframe(mono.view_of(), 16u32, mut bw)
+        bw.align_zero()
+        best_payload = move bw.bytes
+        best_ch_assign = 0u8
+    } else {
+        let left = Vec.with_capacity<i32>(n)
+        let right = Vec.with_capacity<i32>(n)
+        let side = Vec.with_capacity<i32>(n)
+        let mid = Vec.with_capacity<i32>(n)
+        for i in 0u64..n {
+            let l = interleaved[i * 2u64].to_i32()
+            let r = interleaved[i * 2u64 + 1u64].to_i32()
+            left.push(l); right.push(r); side.push(l - r); mid.push((l + r) >> 1i32)
+        }
+        let assigns: [u8; 4] = [1u8, 8u8, 9u8, 10u8]
+        let best_bits = std.u64.MAX
+        for ci in 0u64..4u64 {
+            let bw = FlacBitWriter.with_cap(n * 4u64 + 16u64)
+            if ci == 0u64 {
+                encode_flac_subframe(left.view_of(), 16u32, mut bw)
+                encode_flac_subframe(right.view_of(), 16u32, mut bw)
+            } else if ci == 1u64 {
+                encode_flac_subframe(left.view_of(), 16u32, mut bw)
+                encode_flac_subframe(side.view_of(), 17u32, mut bw)
+            } else if ci == 2u64 {
+                encode_flac_subframe(side.view_of(), 17u32, mut bw)
+                encode_flac_subframe(right.view_of(), 16u32, mut bw)
+            } else {
+                encode_flac_subframe(mid.view_of(), 16u32, mut bw)
+                encode_flac_subframe(side.view_of(), 17u32, mut bw)
+            }
+            let bits = bw.bit_len()
+            if bits < best_bits {
+                bw.align_zero()
+                best_bits = bits
+                best_payload = move bw.bytes
+                best_ch_assign = assigns[ci]
+            }
+        }
+    }
+    header[3u64] = (best_ch_assign << 4u8) | 8u8
+    let c8 = flac_crc8(header.view_of())
+    header.push(c8)
+    let frame = Vec.with_capacity<u8>(header.len() + best_payload.len() + 2u64)
+    frame.push_bytes(header.view_of())
+    frame.push_bytes(best_payload.view_of())
+    let c16 = flac_crc16(frame.view_of())
+    stream_push_u16_be(mut frame, c16)
+    move frame
+}
+
+/// Encodes interleaved 1- or 2-channel i16 PCM into lossless RFC 9639 FLAC with a SEEKTABLE.
+priv fn encode_flac_stream(pcm: [i16], channels: u64, rate: u32) -> Result<Vec<u8>, EngineFault> {
+    let total_frames = pcm.len() / channels
+    let frames_buf = Vec.new<u8>()
+    let seekpoints = Vec.new<(u64, u64, u16)>()
+    let min_frame = 0xFFFF_FFFFu32
+    let max_frame = 0u32
+    let pos = 0u64
+    let block_idx = 0u64
+    while pos < total_frames {
+        let count = std.num.min(STREAM_FLAC_BLOCK, total_frames - pos)
+        let slice = pcm[(pos * channels)..((pos + count) * channels)]
+        let encoded = encode_flac_frame(rate, channels, block_idx, slice)
+        let seek_bytes = (seekpoints.len() + 1u64) * 18u64
+        let header_bytes = 4u64 + 38u64 + 4u64 + seek_bytes
+        if header_bytes + frames_buf.len() + encoded.len() > STREAM_MAX_BYTES {
+            return .Err(wrong_file("FLAC stream of ${channels} channel(s) at ${rate} Hz exceeded 24 MiB: shorten it with settings.seconds, set settings.mono, or use settings.codec=\"adpcm\""))
+        }
+        let rel_offset = frames_buf.len()
+        let enc_len = encoded.len().to_u32()
+        if enc_len < min_frame { min_frame = enc_len }
+        if enc_len > max_frame { max_frame = enc_len }
+        seekpoints.push((block_idx * STREAM_FLAC_BLOCK, rel_offset, count.to_u16()))
+        frames_buf.push_bytes(encoded.view_of())
+        pos += count
+        block_idx += 1u64
+    }
+    let seek_len = seekpoints.len() * 18u64
+    if seek_len >= (1u64 << 24u64) { return .Err(wrong_file("FLAC seektable exceeds metadata limit")) }
+    let total_len = 4u64 + 38u64 + 4u64 + seek_len + frames_buf.len()
+    if total_len > STREAM_MAX_BYTES { return .Err(wrong_file("streamed audio exceeds 24 MiB")) }
+    let out = Vec.with_capacity<u8>(total_len)
+    out.push_bytes(b"fLaC")
+    out.push(0x00u8); out.push(0x00u8); out.push(0x00u8); out.push(34u8)
+    let bs16 = STREAM_FLAC_BLOCK.to_u16()
+    stream_push_u16_be(mut out, bs16)
+    stream_push_u16_be(mut out, bs16)
+    stream_push_u24_be(mut out, if min_frame == 0xFFFF_FFFFu32 { 0u32 } else { min_frame })
+    stream_push_u24_be(mut out, max_frame)
+    let packed = (rate.to_u64() << 44u64)
+        | ((channels - 1u64) << 41u64)
+        | (15u64 << 36u64)
+        | (total_frames & 0xF_FFFF_FFFFu64)
+    stream_push_u64_be(mut out, packed)
+    for _ in 0u64..16u64 { out.push(0u8) }
+    out.push(0x83u8)
+    stream_push_u24_be(mut out, seek_len.to_u32())
+    for i in 0u64..seekpoints.len() {
+        let (s_start, s_off, s_cnt) = seekpoints[i]
+        stream_push_u64_be(mut out, s_start)
+        stream_push_u64_be(mut out, s_off)
+        stream_push_u16_be(mut out, s_cnt)
+    }
+    out.push_bytes(frames_buf.view_of())
+    .Ok(move out)
+}

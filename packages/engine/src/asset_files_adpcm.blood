@@ -1,0 +1,149 @@
+/// The limits and byte writers of a streamed recording, and its IMA-ADPCM encoder.
+namespace engine
+
+// --- Stream Audio Encoding (IMA-ADPCM WAV 0x11 & Lossless RFC 9639 FLAC with SEEKTABLE) ---
+
+priv const STREAM_MAX_BYTES: u64 = 24u64 * 1024u64 * 1024u64
+priv const STREAM_ADPCM_HEADER: u64 = 60u64
+priv const STREAM_ADPCM_ALIGN: u64 = 1024u64
+priv const STREAM_ADPCM_BLOCK: u64 = 2041u64
+priv const STREAM_FLAC_BLOCK: u64 = 2048u64
+
+priv fn stream_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push(((v >> 8u16) & 255u16).to_u8())
+}
+
+priv fn stream_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn stream_push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 255u16).to_u8())
+    out.push((v & 255u16).to_u8())
+}
+
+priv fn stream_push_u24_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+priv fn stream_push_u64_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 56u64) & 255u64).to_u8())
+    out.push(((v >> 48u64) & 255u64).to_u8())
+    out.push(((v >> 40u64) & 255u64).to_u8())
+    out.push(((v >> 32u64) & 255u64).to_u8())
+    out.push(((v >> 24u64) & 255u64).to_u8())
+    out.push(((v >> 16u64) & 255u64).to_u8())
+    out.push(((v >> 8u64) & 255u64).to_u8())
+    out.push((v & 255u64).to_u8())
+}
+
+priv fn clamp_i32_stream(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@derive(Copy)
+priv struct AdpcmChState {
+    predictor: i32
+    index: i32
+}
+
+priv fn AdpcmChState.step(mut s: AdpcmChState, code: u8) {
+    let step = world.AUDIO_ADPCM_STEPS[s.index.to_u64()]
+    let delta = step >> 3i32
+    if (code & 4u8) != 0u8 { delta += step }
+    if (code & 2u8) != 0u8 { delta += step >> 1i32 }
+    if (code & 1u8) != 0u8 { delta += step >> 2i32 }
+    let next_p = if (code & 8u8) != 0u8 { s.predictor - delta } else { s.predictor + delta }
+    s.predictor = clamp_i32_stream(next_p, -32768i32, 32767i32)
+    s.index = clamp_i32_stream(s.index + world.AUDIO_ADPCM_MOVES[(code & 7u8).to_u64()], 0i32, 88i32)
+}
+
+priv fn AdpcmChState.encode(mut s: AdpcmChState, sample: i16) -> u8 {
+    let step = world.AUDIO_ADPCM_STEPS[s.index.to_u64()]
+    let diff = sample.to_i32() - s.predictor
+    let rest = if diff < 0i32 { -diff } else { diff }
+    let code: u8 = if diff < 0i32 { 8u8 } else { 0u8 }
+    if rest >= step { code |= 4u8; rest -= step }
+    let half = step >> 1i32
+    if rest >= half { code |= 2u8; rest -= half }
+    let qtr = step >> 2i32
+    if rest >= qtr { code |= 1u8 }
+    s.step(code)
+    code
+}
+
+/// Encodes interleaved 1- or 2-channel i16 PCM into a canonical RIFF/WAVE IMA-ADPCM (`0x11`) stream.
+priv fn encode_ima_adpcm_stream(pcm: [i16], channels: u64, rate: u32) -> Result<Vec<u8>, EngineFault> {
+    let total_frames = pcm.len() / channels
+    let blocks = (total_frames + STREAM_ADPCM_BLOCK - 1u64) / STREAM_ADPCM_BLOCK
+    let align = STREAM_ADPCM_ALIGN * channels
+    let data_bytes = blocks * align
+    if STREAM_ADPCM_HEADER + data_bytes > STREAM_MAX_BYTES {
+        let fit = (STREAM_MAX_BYTES - STREAM_ADPCM_HEADER) / align * STREAM_ADPCM_BLOCK / rate.to_u64()
+        let hint = if channels == 2u64 { " or set settings.mono" } else { "" }
+        return .Err(wrong_file("a stream of ${channels} channel(s) at ${rate} Hz holds about ${fit / 60u64} minutes ${fit % 60u64} seconds: shorten it with settings.seconds${hint}"))
+    }
+    let out = Vec.with_capacity<u8>(STREAM_ADPCM_HEADER + data_bytes)
+    let size32 = data_bytes.to_u32()
+    out.push_bytes(b"RIFF")
+    stream_push_u32_le(mut out, (STREAM_ADPCM_HEADER - 8u64).to_u32() + size32)
+    out.push_bytes(b"WAVEfmt ")
+    stream_push_u32_le(mut out, 20u32)
+    stream_push_u16_le(mut out, world.AUDIO_ADPCM_TAG)
+    stream_push_u16_le(mut out, channels.to_u16())
+    stream_push_u32_le(mut out, rate)
+    stream_push_u32_le(mut out, (rate.to_u64() * align / STREAM_ADPCM_BLOCK).to_u32())
+    stream_push_u16_le(mut out, align.to_u16())
+    stream_push_u16_le(mut out, 4u16)
+    stream_push_u16_le(mut out, 2u16)
+    stream_push_u16_le(mut out, STREAM_ADPCM_BLOCK.to_u16())
+    out.push_bytes(b"fact")
+    stream_push_u32_le(mut out, 4u32)
+    stream_push_u32_le(mut out, total_frames.to_u32())
+    out.push_bytes(b"data")
+    stream_push_u32_le(mut out, size32)
+
+    let st: [AdpcmChState; 2] = [AdpcmChState { predictor: 0i32, index: 0i32 }; 2]
+    let block_pcm = Vec.filled<i16>(STREAM_ADPCM_BLOCK * channels, 0i16)
+    let frame_pos = 0u64
+    for _ in 0u64..blocks {
+        let take = std.num.min(STREAM_ADPCM_BLOCK, total_frames - frame_pos)
+        for fi in 0u64..take {
+            for ch in 0u64..channels {
+                block_pcm[fi * channels + ch] = pcm[(frame_pos + fi) * channels + ch]
+            }
+        }
+        // Short final block repeats its last frame (header keeps true length)
+        for fi in take..STREAM_ADPCM_BLOCK {
+            for ch in 0u64..channels {
+                block_pcm[fi * channels + ch] = block_pcm[(take - 1u64) * channels + ch]
+            }
+        }
+        frame_pos += take
+        for ch in 0u64..channels {
+            let first = block_pcm[ch]
+            st[ch].predictor = first.to_i32()
+            stream_push_u16_le(mut out, first.to_u16())
+            out.push(st[ch].index.to_u8())
+            out.push(0u8)
+        }
+        let groups = (STREAM_ADPCM_BLOCK - 1u64) / 8u64
+        for grp in 0u64..groups {
+            for ch in 0u64..channels {
+                for pair in 0u64..4u64 {
+                    let at = (1u64 + grp * 8u64 + pair * 2u64) * channels + ch
+                    let lo = st[ch].encode(block_pcm[at])
+                    let hi = st[ch].encode(block_pcm[at + channels])
+                    out.push(lo | (hi << 4u8))
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}

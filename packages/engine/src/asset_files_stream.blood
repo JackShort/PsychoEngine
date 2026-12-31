@@ -1,0 +1,189 @@
+/// Checks a streamed recording that is cooked already, and cooks one from a file.
+namespace engine
+
+/// Parses and validates a cooked streamed audio asset (IMA-ADPCM WAV `0x11` or RFC 9639 FLAC).
+pub fn parse_cooked_stream(data: [u8]) -> Result<Option<world.AudioStreamInfo>, EngineFault> {
+    if data.len() >= 42u64 && has_tag(data, 0u64, "fLaC") {
+        let blk_type = data[4u64] & 0x7Fu8
+        let blk_len = (data[5u64].to_u64() << 16u64) | (data[6u64].to_u64() << 8u64) | data[7u64].to_u64()
+        if blk_type != 0u8 || blk_len != 34u64 { return .Err(wrong_file("invalid FLAC STREAMINFO block")) }
+        let bs_min = (data[8u64].to_u64() << 8u64) | data[9u64].to_u64()
+        let packed = (data[18u64].to_u64() << 56u64) | (data[19u64].to_u64() << 48u64)
+            | (data[20u64].to_u64() << 40u64) | (data[21u64].to_u64() << 32u64)
+            | (data[22u64].to_u64() << 24u64) | (data[23u64].to_u64() << 16u64)
+            | (data[24u64].to_u64() << 8u64) | data[25u64].to_u64()
+        let rate = (packed >> 44u64) & 0xFFFFFu64
+        let channels = ((packed >> 41u64) & 7u64) + 1u64
+        let frames = packed & 0xF_FFFF_FFFFu64
+        return .Ok(.Some(world.AudioStreamInfo {
+            codec: .Flac
+            channels
+            rate
+            frames
+            block_frames: bs_min
+        }))
+    }
+    if data.len() >= STREAM_ADPCM_HEADER && has_tag(data, 0u64, "RIFF") && has_tag(data, 8u64, "WAVE") && has_tag(data, 12u64, "fmt ") {
+        let tag = le16(data, 20u64)
+        if tag != world.AUDIO_ADPCM_TAG.to_u64() { return .Ok(.None) }
+        let channels = le16(data, 22u64)
+        let rate = le32(data, 24u64)
+        let block_frames = le16(data, 38u64)
+        if !has_tag(data, 40u64, "fact") || !has_tag(data, 52u64, "data") {
+            return .Err(wrong_file("invalid IMA-ADPCM stream header"))
+        }
+        let frames = le32(data, 48u64)
+        return .Ok(.Some(world.AudioStreamInfo {
+            codec: .ImaAdpcm
+            channels
+            rate
+            frames
+            block_frames
+        }))
+    }
+    .Ok(.None)
+}
+
+priv fn stream_number(settings: std.json.Value, key: str, default_v: f64, lo: f64, hi: f64) -> Result<f64, EngineFault> {
+    let v = match settings.get_view(key) {
+        .None | .Some(.Null) => default_v
+        .Some(x) => match x.as_f64() {
+            .Some(f) => f
+            .None => return .Err(wrong_file("settings.${key} must be a number"))
+        }
+    }
+    if !std.f64.is_finite(v) || v < lo || v > hi {
+        return .Err(wrong_file("settings.${key} must be within ${lo} to ${hi}"))
+    }
+    .Ok(v)
+}
+
+/// Cooks a recording with `settings.stream: true` into IMA-ADPCM WAV or lossless RFC 9639 FLAC.
+priv fn read_stream_recording(
+    asset_id: str,
+    ending: str,
+    raw: [u8],
+    settings: std.json.Value,
+    move predecoded: Option<DecodedAudio>,
+) -> Result<AssetFile, EngineFault> {
+    if ending != "wav" && ending != "flac" && ending != "ogg" && ending != "mp3" {
+        return .Err(wrong_file("settings.stream needs a WAV, FLAC, Ogg Vorbis or MP3 recording"))
+    }
+    let codec: world.AudioStreamCodec = match settings.get_view("codec") {
+        .None | .Some(.Null) => .ImaAdpcm
+        .Some(.Str { value }) => {
+            if value == "adpcm" || value == "ima-adpcm" { .ImaAdpcm }
+            else if value == "flac" { .Flac }
+            else { return .Err(wrong_file("settings.codec must be adpcm or flac")) }
+        }
+        _ => return .Err(wrong_file("settings.codec must be adpcm or flac"))
+    }
+    let start_s = stream_number(settings, "start", 0.0, 0.0, 1.0e12)?
+    let seconds_s = stream_number(settings, "seconds", 1.0e12, 0.05, 1.0e12)?
+    let gain = stream_number(settings, "gain", 1.0, 0.0, 8.0)?.to_f32()
+    let mono = match settings.get_view("mono") {
+        .None | .Some(.Null) => false
+        .Some(.Bool { value }) => value
+        _ => return .Err(wrong_file("settings.mono must be true or false"))
+    }
+
+    let decoded = match move predecoded {
+        .Some(d) => move d
+        .None => {
+            if ending == "wav" {
+                decode_wav_to_f32(raw)?
+            } else {
+                return .Err(EngineFault.new("not_ported", "streaming '${ending}' requires native CodecsRaw (use read_asset_file_with_codecs or import_asset_with_host)"))
+            }
+        }
+    }
+
+    let src_ch = decoded.channels
+    let rate = decoded.sample_rate
+    let (lw,rw,out_ch) = recording_fold(src_ch,mono)
+    let first_f = (start_s * rate.to_f64() + 0.5).to_u64()
+    let end_limit = if seconds_s >= 1.0e11 { decoded.frames } else {
+        let raw_end = ((start_s + seconds_s) * rate.to_f64() + 0.5).to_u64()
+        std.num.min(raw_end, decoded.frames)
+    }
+    if first_f >= end_limit { return .Err(wrong_file("audio selection is empty")) }
+    let sel_frames = end_limit - first_f
+    let pcm = Vec.with_capacity<i16>(sel_frames * out_ch)
+    let peak = 0.0f32
+    for fi in first_f..end_limit {
+        let base = fi * src_ch
+        let fl = 0.0f32; let fr = 0.0f32
+        for ci in 0u64..src_ch {
+            let smp = decoded.samples[base + ci]
+            fl += smp * lw[ci]
+            if out_ch == 2u64 { fr += smp * rw[ci] }
+        }
+        let vl = fl * gain
+        if !std.f32.is_finite(vl) { return .Err(wrong_file("non-finite audio sample")) }
+        let al = std.f32.abs(vl)
+        if al > peak { peak = al }
+        pcm.push(f32_to_pcm16_stream(vl))
+        if out_ch == 2u64 {
+            let vr = fr * gain
+            if !std.f32.is_finite(vr) { return .Err(wrong_file("non-finite audio sample")) }
+            let ar = std.f32.abs(vr)
+            if ar > peak { peak = ar }
+            pcm.push(f32_to_pcm16_stream(vr))
+        }
+    }
+
+    let cooked = match codec {
+        .ImaAdpcm => encode_ima_adpcm_stream(pcm.view_of(), out_ch, rate)?
+        .Flac => encode_flac_stream(pcm.view_of(), out_ch, rate)?
+    }
+    let .Some(info) = parse_cooked_stream(cooked.view_of())? else {
+        return .Err(wrong_file("invalid cooked stream"))
+    }
+    let block_frames = codec.block_frames()
+    let blocks = info.blocks()
+
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"stream\":true,\"codec\":"); jb.push_str(codec.as_str())
+    jb.push_raw(",\"rate\":"); jb.push_u64(info.rate)
+    jb.push_raw(",\"channels\":"); jb.push_u64(info.channels)
+    jb.push_raw(",\"frames\":"); jb.push_u64(info.frames)
+    jb.push_raw(",\"seconds\":"); jb.push_f64(info.frames.to_f64() / info.rate.to_f64())
+    jb.push_raw(",\"blocks\":"); jb.push_u64(blocks)
+    jb.push_raw(",\"encodedBytes\":"); jb.push_u64(cooked.len())
+    jb.push_raw(",\"sourceBytes\":"); jb.push_u64(raw.len())
+    jb.push_raw(",\"peakBeforeClipping\":"); jb.push_f32(peak)
+    if src_ch > 2u64 {
+        jb.push_raw(",\"sourceChannels\":"); jb.push_u64(src_ch)
+        jb.push_raw(",\"folded\":true")
+    }
+    jb.push_byte(125u8)
+    let report = object_value(jb.into_str())
+
+    let stream_info = object_value("{\"codec\":\"${codec.as_str()}\",\"sampleRate\":${info.rate},\"channels\":${info.channels},\"frames\":${info.frames},\"blockFrames\":${block_frames}}")
+    let cue = j_opt_str(settings, "cue") ?? (if asset_id.is_empty() { "stream" } else { asset_id.clone() })
+    let out_settings = empty_object()
+    set_member(mut out_settings, "cue", text_value(cue))
+    set_member(mut out_settings, "stream", move stream_info)
+    set_member(mut out_settings, "sourceDigest", text_value(pe_codec.digest(raw)))
+    set_member(mut out_settings, "recipe", settings.clone())
+    set_member(mut out_settings, "report", report.clone())
+    set_member(mut out_settings, "importer", std.json.Value.from_u64(1u64))
+    if settings.get_view("caption") is .Some(cap_v) {
+        set_member(mut out_settings, "caption", cap_v.to_owned())
+    }
+
+    .Ok(AssetFile {
+        format: "wav"
+        settings: move out_settings
+        report: move report
+        cooked: .Some(move cooked)
+        importer: 1u64
+    })
+}
+
+priv fn f32_to_pcm16_stream(v: f32) -> i16 {
+    let scaled = v.to_f64() * 32768.0
+    let rounded = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    let clamped = if rounded < -32768.0 { -32768.0 } else if rounded > 32767.0 { 32767.0 } else { rounded }
+    clamped.to_i32().to_i16()
+}
