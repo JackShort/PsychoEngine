@@ -66,6 +66,52 @@ priv fn run_exe(path: str, args: [str]) -> Option<std.sys.Output> needs { std.sy
     }
 }
 
+priv linear struct WarmCustomSlot {
+    pub dir: str
+    priv hold: Option<std.sys.Fs.Lock>
+}
+
+priv fn WarmCustomSlot.release(move s: WarmCustomSlot) needs { std.sys.Fs } {
+    let WarmCustomSlot { dir: _, hold } = move s
+    match move hold {
+        .Some(lock) => lock.release()
+        .None => {}
+    }
+}
+
+/// Acquires a persistent per-worktree warm staging workspace+`--db` for target kind `slot`
+/// (`desktop`, `web`, `pe`), serialized by a file lock so concurrent runs never race. Tests write
+/// with `force: true` so every stale plugin/source file is removed while unchanged core packages
+/// stay warm in `<slot>/.db`. Set `PE_FRESH_CUSTOM_TEST=1` to force a brand-new temp dir.
+priv fn acquire_warm_custom_slot(slot: str, fallback: str) -> WarmCustomSlot needs { std.sys.Env, std.sys.Fs } {
+    if (std.sys.Env.var("PE_FRESH_CUSTOM_TEST") ?? "") == "1" {
+        return WarmCustomSlot { dir: fallback.clone(), hold: .None }
+    }
+    let home = std.sys.Env.var("ENGINE_HOME") ?? "."
+    let norm_home = match try std.sys.Fs.resolve(normalize_path(home)) {
+        .Ok(h) => normalize_path(h)
+        .Err(_) => return WarmCustomSlot { dir: fallback.clone(), hold: .None }
+    }
+    let base = "${norm_home}/target/custom-player-tests"
+    let dir = "${base}/${slot}"
+    if std.os.target_os() == 2u8 {
+        if check_windows_path_budget(dir, "${dir}/.db", 96u64, "") is .Some(_) {
+            return WarmCustomSlot { dir: fallback.clone(), hold: .None }
+        }
+    }
+    if (try std.sys.Fs.make_dir_all(base)).is_err() {
+        return WarmCustomSlot { dir: fallback.clone(), hold: .None }
+    }
+    let lock = match try std.sys.Fs.lock_path("${base}/${slot}.lock") {
+        .Ok(l) => move l
+        .Err(_) => return WarmCustomSlot { dir: fallback.clone(), hold: .None }
+    }
+    if (std.sys.Fs.exists(dir) catch { _ => false }) && !(std.sys.Fs.exists("${dir}/${PLAYER_MARK}") catch { _ => false }) {
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    WarmCustomSlot { dir, hold: .Some(move lock) }
+}
+
 test "custom desktop retains the fluid solver only in a player linked against fluids" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = test_folder.fresh("fluid-drawing")
@@ -129,7 +175,7 @@ test "no file of a player names a plugin that the player does not link" {
                 }
                 for path in player.files.keys_view() {
                     if !path.starts_with("program/src/") { continue }
-                    let source = without_comments(text_of(player.files, path))
+                    let source = text_of(player.files, path)
                     for plugin in plugin_catalog() {
                         let there = linked.contains(plugin.package_name)
                         std.test.assert_eq("${path} of web ${web} names ${plugin.id}", there || !source.contains("${plugin.namespace_name}."), true)
@@ -400,9 +446,12 @@ test "custom desktop player compiles and runs real ticks with chosen external pl
         assert copy_first_game_with_configs(game_bad, "{\"stand-in-units\":{\"prefix\":\"crate\"}}")
         assert copy_first_game_with_configs(game_missing, "{\"stand-in-units\":{\"prefix\":\"crate\",\"speed\":2},\"crowdz\":{}}")
 
-        let out = "${tmp}/player-out"
+        let slot = acquire_warm_custom_slot("desktop-ext", "${tmp}/player-out")
+        defer slot.release()
+        let out = slot.dir.clone()
         let req = player_request(out, game_ok)
         req.compile = true
+        req.force = true
         let receipt = match run_custom_build(req) {
             .Ok(r) => r
             .Err(e) => {
@@ -455,7 +504,9 @@ test "custom web player compiles to freestanding 0-import wasm32 with ONLY chose
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = test_folder.fresh("e2e-custom-web")
 
-        let out = "${tmp}/web-out"
+        let slot = acquire_warm_custom_slot("web", "${tmp}/web-out")
+        defer slot.release()
+        let out = slot.dir.clone()
         let ids = Vec.new<str>()
         ids.push("ocean")
         let tp = Vec.new<ThirdPartyPlugin>()
@@ -468,7 +519,7 @@ test "custom web player compiles to freestanding 0-import wasm32 with ONLY chose
             third_party: move tp
             compile: true
             release: false
-            force: false
+            force: true
             engine_root: "."
         }
         let receipt = match run_custom_build(req) {
@@ -527,7 +578,9 @@ test "custom desktop player compiles and ticks mixed first-party WorldPlugins (o
         let game = "${tmp}/game"
         assert copy_first_game_with_configs(game, "{\"ocean\":{},\"cloth\":{},\"crowds\":{}}")
 
-        let out = "${tmp}/player-out"
+        let slot = acquire_warm_custom_slot("desktop-multi", "${tmp}/player-out")
+        defer slot.release()
+        let out = slot.dir.clone()
         let ids = Vec.new<str>()
         ids.push("ocean")
         ids.push("cloth")
@@ -540,7 +593,7 @@ test "custom desktop player compiles and ticks mixed first-party WorldPlugins (o
             third_party: Vec.new<ThirdPartyPlugin>()
             compile: true
             release: false
-            force: false
+            force: true
             engine_root: "."
         }
         let receipt = match run_custom_build(req) {
@@ -552,6 +605,7 @@ test "custom desktop player compiles and ticks mixed first-party WorldPlugins (o
         }
         assert receipt.contains("\"compiled\":true")
         assert receipt.contains("\"inWorld\":[\"pe-cloth\",\"pe-crowds\",\"pe-ocean\"]")
+        assert !(std.sys.Fs.exists("${out}/linked/stand-in-units") catch { _ => true })
 
         let exe = "${out}/player"
         let .Some(about) = run_exe(exe, ["--about"]) else { assert false; return }
@@ -569,7 +623,9 @@ test "custom pe tool compiles and plugins list reports ONLY chosen plugins" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = test_folder.fresh("e2e-custom-pe")
 
-        let out = "${tmp}/pe-out"
+        let slot = acquire_warm_custom_slot("pe", "${tmp}/pe-out")
+        defer slot.release()
+        let out = slot.dir.clone()
         let ids = Vec.new<str>()
         ids.push("ocean")
         ids.push("navigation")
@@ -581,7 +637,7 @@ test "custom pe tool compiles and plugins list reports ONLY chosen plugins" {
             third_party: Vec.new<ThirdPartyPlugin>()
             compile: true
             release: false
-            force: false
+            force: true
             engine_root: "."
         }
         let receipt = match run_custom_build(req) {

@@ -35,7 +35,14 @@ class Libraries(unittest.TestCase):
         self.entry = dict(package="thing", url="https://example.invalid/v1/thing.zip", sha256=sha(self.raw),
                           files={"include/f.h": ("include/f.h", sha(HEADER)), "lib/f.lib": ("lib/f.lib", sha(LIBRARY))}, trees={"include/more": "more"})
         built = lambda name, check: True
-        for name, value in dict(ROOT=self.root, ARCHIVES={"here": [self.entry]}, tools_beside_checkout=lambda: Path(temp.name) / "none", meshoptimizer=built).items():
+        self.real_codecs_vendor = libs.codecs_vendor
+        for name, value in dict(
+            ROOT=self.root,
+            ARCHIVES={"here": [self.entry]},
+            tools_beside_checkout=lambda: Path(temp.name) / "none",
+            meshoptimizer=built,
+            codecs_vendor=built,
+        ).items():
             patch = unittest.mock.patch.object(libs, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -175,6 +182,57 @@ class Libraries(unittest.TestCase):
                     contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
                 self.assertEqual(libs.main(), 0)
             self.assertNotIn("brotli:", said.getvalue())
+
+    def test_codecs_vendor_builds_checks_repairs_on_posix_and_windows(self):
+        codecs = self.root / "ffi/codecs"
+        (codecs / "vendor/ufbx").mkdir(parents=True, exist_ok=True)
+        (codecs / "vendor/miniaudio").mkdir(parents=True, exist_ok=True)
+        (codecs / "c").mkdir(parents=True, exist_ok=True)
+        (codecs / "vendor/ufbx/ufbx.c").write_bytes(b"int ufbx_ok(void) { return 1; }\n")
+        (codecs / "vendor/ufbx/ufbx.h").write_bytes(b"int ufbx_ok(void);\n")
+        (codecs / "c/miniaudio_impl.c").write_bytes(b"int ma_ok(void) { return 2; }\n")
+        (codecs / "vendor/miniaudio/miniaudio.h").write_bytes(b"int ma_ok(void);\n")
+
+        for plat, cc_name, ar_name, ufbx_lib, ma_lib in (
+            ("macos-arm64", "fake-clang", "fake-ar", "lib/libufbx.a", "lib/libminiaudio.a"),
+            ("windows-x64", "cl", "lib", "lib/ufbx.lib", "lib/miniaudio.lib"),
+        ):
+            vendor = codecs / "vendor" / plat
+            vendor.mkdir(parents=True, exist_ok=True)
+            mesh_receipt = b'{"from": "mesh", "files": {}}\n'
+            (vendor / "libraries.json").write_bytes(mesh_receipt)
+
+            def fake_run(cmd, cwd=None, check=False, stdout=None):
+                if cmd[0] == "fake-clang":
+                    out = Path(cmd[cmd.index("-o") + 1])
+                    out.write_bytes(b"obj:" + Path(cmd[-3]).name.encode())
+                elif cmd[0] == "fake-ar":
+                    Path(cmd[2]).write_bytes(b"AR:" + Path(cmd[3]).read_bytes())
+                elif cmd[0] == "cl":
+                    out = Path(next(a.removeprefix("/Fo") for a in cmd if a.startswith("/Fo")))
+                    out.write_bytes(b"winobj:" + Path(cmd[-2]).name.encode())
+                elif cmd[0] == "lib":
+                    out = Path(next(a.removeprefix("/out:") for a in cmd if a.startswith("/out:")))
+                    out.write_bytes(b"LIB:" + Path(cmd[-1]).read_bytes())
+                else:
+                    raise AssertionError(cmd)
+
+            with unittest.mock.patch.object(libs, "codecs_vendor", self.real_codecs_vendor), \
+                    unittest.mock.patch.object(libs, "here", lambda p=plat: p), \
+                    unittest.mock.patch.object(libs, "c_compiler", lambda c=cc_name, a=ar_name: (c, a)), \
+                    unittest.mock.patch.object(libs.subprocess, "run", side_effect=fake_run):
+                self.assertFalse(libs.codecs_vendor(plat, check=True))
+                self.assertTrue(libs.codecs_vendor(plat, check=False))
+                self.assertTrue((vendor / ufbx_lib).is_file())
+                self.assertTrue((vendor / ma_lib).is_file())
+                self.assertEqual((vendor / "libraries.json").read_bytes(), mesh_receipt)
+                self.assertTrue(libs.codecs_vendor(plat, check=True))
+
+                (vendor / ufbx_lib).write_bytes(b"tampered")
+                self.assertFalse(libs.codecs_vendor(plat, check=True))
+                self.assertTrue(libs.codecs_vendor(plat, check=False))
+                self.assertNotEqual((vendor / ufbx_lib).read_bytes(), b"tampered")
+                self.assertTrue(libs.codecs_vendor(plat, check=True))
 
     @staticmethod
     def real_module():

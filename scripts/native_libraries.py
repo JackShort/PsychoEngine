@@ -36,6 +36,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 RECEIPT = "libraries.json"
 BROTLI_RECEIPT = "brotli.json"
+CODECS_VENDOR_RECEIPT = "lib/codecs-vendor.json"
 SDL = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/"
 BROTLI = dict(
     package="codecs",
@@ -180,7 +181,80 @@ def compiler():
 
 def c_compiler():
     """clang and its archiver, or cl and lib."""
-    return _find_compiler("CC", "clang", "cc", "brotli needs clang. Install LLVM, or set CC")
+    return _find_compiler("CC", "clang", "cc", "native C codecs need clang. Install LLVM, or set CC")
+
+
+def codecs_vendor(name, check):
+    """Pre-build vendored C codecs (`ufbx` and `miniaudio`) into static libraries under
+    `ffi/codecs/vendor/<platform>/lib/` so cold builds skip recompiling ~3 MB of upstream C."""
+    codecs_root = ROOT / "ffi/codecs"
+    inputs = [
+        codecs_root / "vendor/ufbx/ufbx.c",
+        codecs_root / "vendor/ufbx/ufbx.h",
+        codecs_root / "c/miniaudio_impl.c",
+        codecs_root / "vendor/miniaudio/miniaudio.h",
+    ]
+    target = codecs_root / "vendor" / name
+    wanted = "codecs-vendor-c11-o2 " + hashlib.sha256(
+        b"".join(p.relative_to(codecs_root).as_posix().encode() + b"\0" + p.read_bytes() for p in inputs)
+    ).hexdigest()
+    if current(target, wanted, receipt=CODECS_VENDOR_RECEIPT):
+        return True
+    if check:
+        return False
+    if name != here():
+        raise ValueError(f"codecs-vendor for {name} has to be built on a computer of that kind")
+    cc, archiver = c_compiler()
+    if not archiver:
+        raise ValueError("no archiver beside " + cc)
+    windows, visual = name.startswith("windows"), Path(cc).stem.lower() == "cl"
+    includes = [
+        str(codecs_root / "c"),
+        str(codecs_root / "vendor/ufbx"),
+        str(codecs_root / "vendor/miniaudio"),
+    ]
+    if visual:
+        flags = ["/nologo", "/c", "/O2", "/DNDEBUG", "/MD", "/Zl", *(f"/I{inc}" for inc in includes)]
+    else:
+        flags = [
+            "-c", "-std=c11", "-O2", "-DNDEBUG", "-ffile-compilation-dir=.",
+            "-Wno-unused-function", "-Wno-unused-parameter",
+            *(f"-I{inc}" for inc in includes),
+        ]
+        if windows:
+            flags += ["--target=x86_64-pc-windows-msvc", "-fms-runtime-lib=dll"]
+        elif name.startswith("macos"):
+            flags += ["-arch", "arm64", "-mmacosx-version-min=13.0"]
+        else:
+            flags += ["-fPIC"]
+
+    units = [
+        ("ufbx", codecs_root / "vendor/ufbx/ufbx.c", "ufbx.lib" if windows else "libufbx.a"),
+        ("miniaudio", codecs_root / "c/miniaudio_impl.c", "miniaudio.lib" if windows else "libminiaudio.a"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="codecs-vendor-") as folder:
+        work = Path(folder)
+
+        def build_one(unit):
+            stem, src, lib_name = unit
+            obj = work / (stem + (".obj" if windows else ".o"))
+            subprocess.run(
+                [cc, *flags, str(src), *(["/Fo" + str(obj)] if visual else ["-o", str(obj)])],
+                cwd=codecs_root,
+                check=True,
+                stdout=subprocess.DEVNULL if visual else None,
+            )
+            made = work / lib_name
+            subprocess.run(
+                [archiver, "/nologo", f"/out:{made}", str(obj)] if windows else [archiver, "rcs", str(made), str(obj)],
+                check=True,
+            )
+            return "lib/" + lib_name, made.read_bytes()
+
+        with ThreadPoolExecutor(max_workers=len(units)) as pool:
+            contents = dict(pool.map(build_one, units))
+        place(target, wanted, contents, receipt=CODECS_VENDOR_RECEIPT)
+    return True
 
 
 def meshoptimizer(name, check):
@@ -336,6 +410,7 @@ def main():
             return True
         report(entry["package"], fetch)
     report("meshoptimizer", lambda: meshoptimizer(args.platform, args.check))
+    report("codecs-vendor", lambda: codecs_vendor(args.platform, args.check))
     if args.platform.startswith("windows"):
         report("brotli", lambda: brotli(args.platform, args.check, args.source and Path(args.source), args.offline))
     return int(bad)
