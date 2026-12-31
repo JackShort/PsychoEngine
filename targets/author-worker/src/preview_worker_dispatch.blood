@@ -367,6 +367,7 @@ priv struct PwePreparedScene {
     sim_state_opt: Option<world.SimState>
     fluids: Option<pe_fluids.FluidsState> = .None
     ocean: Vec<pe_ocean.OceanState> = []
+    weather: Vec<pe_atmosphere.AtmosphereState> = []
     debris: pe_destruction.DebrisFrame = pe_destruction.DebrisFrame {}
     library: world.MaterialLibrary
     raw_texts: PweRawTexts
@@ -2319,6 +2320,7 @@ priv fn pwe_prepare_scene(
     let fluids: Option<pe_fluids.FluidsState> = .None
     let pieces = pe_render.PieceSamples {}
     let ocean: Vec<pe_ocean.OceanState> = []
+    let weather: Vec<pe_atmosphere.AtmosphereState> = []
     let debris = pe_destruction.DebrisFrame {}
     lead.close()
     match PweRun.open(proj, seed, req, commands_opt, if has_v1_seqs { 0u32 } else { tick }, root) {
@@ -2418,6 +2420,7 @@ priv fn pwe_prepare_scene(
             fluids = run.fluid_frame()
             pieces = run.fractures(proj_stage, alpha)
             if run.water_ref() is .Some(water) { ocean.push(water.to_owned()) }
+            if run.weather_ref() is .Some(air) { weather.push(air.to_owned()) }
             debris = run.debris_frame()
             if !applied_v1_cutscene {
                 sim_state_opt = .Some(run.state().to_owned())
@@ -2556,6 +2559,7 @@ priv fn pwe_prepare_scene(
         sim_state_opt: move sim_state_opt
         fluids: move fluids
         ocean: move ocean
+        weather: move weather
         debris: move debris
         library: move library
         raw_texts: move raw_texts
@@ -3033,6 +3037,7 @@ priv fn pwe_draw_with_effects(
     mut scene: pe_stage.RunningScene, mut k: pe_render.Keeper, a: world.Arcade,
     prep: PwePreparedScene, mut fluids: pe_fluids.FluidsPresentation, mut lead: PweFluidLead,
     mut water: pe_ocean.OceanPresentation,
+    mut weather: pe_atmosphere.AtmospherePresentation,
     mut debris: pe_destruction.DestructionPresentation,
 ) -> Result<gpu.Fence, str> {
     if prep.fluids is .Some(sim) {
@@ -3043,16 +3048,24 @@ priv fn pwe_draw_with_effects(
     if !prep.ocean.is_empty() {
         water.prepare(mut k, scene.painter, scene.picture, prep.ocean[0u64], prep.alpha)?
     }
+    let restart_weather = !weather.active
+    weather.clear_frame_flags()
+    if !prep.weather.is_empty() {
+        weather.prepare(mut k, scene.painter, scene.picture, prep.weather[0u64], prep.alpha, restart_weather)?
+    }
+    scene.painter.set_plugin_needs_mapped_lamp_shadows(weather.uses_storm())
     debris.prepare(mut k, scene.painter, scene.picture, prep.debris.tick, prep.debris.packets.view_of(), prep.alpha, scene.options.binding)?
     let wet = prep.fluids is .Some(_)
-    if !wet && !debris.active && !water.active { return skin.draw(mut k, mut scene, a, prep.alpha) }
+    if !wet && !debris.active && !water.active && !weather.active { return skin.draw(mut k, mut scene, a, prep.alpha) }
     let sent = skin.draw_staged(mut k, mut scene, a, prep.alpha,
         { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             if wet { fluids.encode(stage, ctx, mut e) }
+            weather.encode(stage, ctx, mut e, mut d)
             water.encode(stage, ctx, mut e, mut d)
             debris.encode(stage, ctx, mut e, mut d)
         })?
     if wet { fluids.check()? }
+    if weather.active { weather.check()? }
     water.check()?
     debris.check()?
     .Ok(sent)
@@ -3224,7 +3237,7 @@ priv fn pwe_render_stage_views_once(
     // reader clears cook_key for level changes and dynamic shot lighting.
     let eligible = (clip.more || !clip.resident.is_empty()) && !prep.raw_texts.cook_key.is_empty()
         && prep.sim_state_opt is .Some(_) && prep.candidate is .None && prep.scenery_root is .None
-        && prep.stream_root is .None && prep.fluids is .None && prep.ocean.is_empty()
+        && prep.stream_root is .None && prep.fluids is .None && prep.ocean.is_empty() && prep.weather.is_empty()
         && prep.debris.packets.is_empty() && lead.saved.is_empty() && passes.is_empty()
         && !prep.motion && prep.film is .None && views.len() == 1u64
     if !clip.resident.is_empty() && (!eligible || clip.ctx != ctx || clip.source != prep.raw_texts.cook_key) {
@@ -3244,6 +3257,7 @@ priv fn pwe_render_stage_views_once(
         // #endif pe-sdf
     } = move draw
     let water = pe_ocean.OceanPresentation {}
+    let weather = pe_atmosphere.AtmospherePresentation {}
     let debris = pe_destruction.DestructionPresentation {}
     let pack_files = art.PackFiles.new(move manifest)
     defer { art.PackFiles.close(move pack_files) }
@@ -3381,7 +3395,7 @@ priv fn pwe_render_stage_views_once(
         // Let bounced light (and any remaining textures/sky) settle before visible draws.
         let need_light = rs.is_loading(pack_files) || still.warmup >= LIGHT_WARMUP
         let static_ok = !paged && prep.stream_root is .None && prep.fluids is .None
-            && prep.ocean.is_empty() && prep.debris.packets.is_empty()
+            && prep.ocean.is_empty() && prep.weather.is_empty() && prep.debris.packets.is_empty()
             && pwe_static_still_ok(rs, a)
         let sampled_view = false
         if need_light {
@@ -3471,7 +3485,7 @@ priv fn pwe_render_stage_views_once(
                     draws_overlay: true
                 })?
             } else {
-                let _ = pwe_draw_with_effects(mut skin, mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut debris)?
+                let _ = pwe_draw_with_effects(mut skin, mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut weather, mut debris)?
                 sampled_view = true
             }
             if has_cuts {
@@ -3492,7 +3506,7 @@ priv fn pwe_render_stage_views_once(
             })?
         } else {
             rs.options.read = true
-            let _ = pwe_draw_with_effects(mut skin, mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut debris)?
+            let _ = pwe_draw_with_effects(mut skin, mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut weather, mut debris)?
             rs.options.read = false
         }
         let report = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
@@ -3530,7 +3544,7 @@ priv fn pwe_render_stage_views_once(
     let card_bytes = keeper.total()
     // A scene that stays has no files, and another view of it would want other tiles.
     let can_cache_warm = !paged && !rs.is_loading(pack_files) && !rs.painter.wear.has_tiles() && !separate && !prep.motion && prep.film is .None
-        && prep.stream_root is .None && prep.fluids is .None && prep.ocean.is_empty()
+        && prep.stream_root is .None && prep.fluids is .None && prep.ocean.is_empty() && prep.weather.is_empty()
         && prep.debris.packets.is_empty() && lead.saved.is_empty() && passes.is_empty()
     if retain && clip.files is .Some(_) && !paged && !rs.is_loading(pack_files)
         && pack_files.waiting(.Maps) == 0u64 && pack_files.waiting(.Tiles) == 0u64 {

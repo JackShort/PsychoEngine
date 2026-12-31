@@ -1,10 +1,11 @@
-/// A warm capture against a cold one.
+/// A warm capture against a cold one, and the weather of the plugin in a capture.
 namespace pe_player_desktop
 
 test "pwe_warm_stage_reuse_matches_cold_capture_bit_exact_parity" {
     provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
-        let dir = test_folder.fresh("pwe-warm-parity")
-        let wdir = test_folder.fresh("pwe-warm-parity-work")
+        // A Windows path has to go into the JSON of a request with forward slashes.
+        let dir = std.text.replace(test_folder.fresh("pwe-warm-parity"), "\\", "/")
+        let wdir = std.text.replace(test_folder.fresh("pwe-warm-parity-work"), "\\", "/")
         let _ = try std.sys.Fs.make_dir_all("${dir}/scenes")
 
         let game = "{\"schema\":1,\"id\":\"wp\",\"name\":\"WP\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"terrain\":{\"form\":\"flat\",\"elevation\":0,\"water\":\"dry\",\"turf\":\"#485566\"},\"environment\":{\"sun\":[-0.55,0.72,-0.42],\"sunStrength\":4.2,\"fog\":0.15,\"exposure\":1.05,\"clouds\":0.25,\"vegetation\":0.0}}"
@@ -55,5 +56,34 @@ test "pwe_warm_stage_reuse_matches_cold_capture_bit_exact_parity" {
         assert b_a1.len() > 100u64 && b_bw.len() > 100u64
         std.test.assert_eq("cam_a warm matches cam_a cold bit-for-bit", pe_codec.digest(b_a2.view_of()), pe_codec.digest(b_a1.view_of()))
         std.test.assert_eq("cam_b warm matches cam_b cold bit-for-bit", pe_codec.digest(b_bw.view_of()), pe_codec.digest(b_bc.view_of()))
+    }
+}
+
+test "a capture shows the weather of the atmosphere plugin" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let wdir = std.text.replace(test_folder.fresh("pwe-plugin-weather"), "\\", "/")
+        let sess = PreviewWorkerSession.open(wdir, 320u32, 180u32, .None)
+        defer { sess.close() }
+        if !sess.backend.has_wgpu_native { return }
+        let scene = r#"{"scene":"main","entities":[{"id":"cam","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
+        // The snow of the second one lies on the ground only through the plugin's own passes.
+        let plugins = ["{}", r#"{"atmosphere":{"active":true,"effects":4,"surfaces":[{"id":1,"center":[0,0,0],"radii":[30,4,30],"wetness":0,"standing":0,"snowCover":1}]}}"#]
+        let seen = Vec.new<str>()
+        for i in 0u64..2u64 {
+            let dir = std.text.replace(test_folder.fresh("pwe-plugin-weather-${i}"), "\\", "/")
+            let _ = try std.sys.Fs.make_dir_all("${dir}/scenes")
+            let game = "{\"schema\":1,\"id\":\"wx${i}\",\"name\":\"WX\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"terrain\":{\"form\":\"flat\",\"elevation\":0,\"water\":\"dry\",\"turf\":\"#304030\"},\"pluginConfigs\":${plugins[i]}}"
+            let _ = try std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game))
+            let _ = try std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene))
+            let png = "${wdir}/${i}.png"
+            let req = "{\"project\":\"${dir}\",\"revision\":\"rev1\",\"stageKey\":\"wx${i}\",\"session\":\"s1\",\"camera\":{\"eye\":[0,3,9],\"target\":[0,0,0],\"fov\":50},\"tick\":2,\"warmup\":4,\"width\":320,\"height\":180,\"out\":\"${png}\",\"fastReport\":true}"
+            let (answer, _) = pwe_dispatch_request(mut sess, req)
+            let said = std.json.Value.parse(answer) catch { _ => std.json.Value.Null }
+            std.test.assert_eq(answer, pww_j_bool(said, "ok", false), true)
+            let bytes = std.sys.Fs.read(png) catch { _ => Vec.new<u8>() }
+            assert bytes.len() > 100u64
+            seen.push(pe_codec.digest(bytes.view_of()))
+        }
+        assert seen[0u64] != seen[1u64]
     }
 }
