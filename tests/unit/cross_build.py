@@ -625,14 +625,17 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
             launcher = mock.patch("windows_build.adapter", lambda folder, name, clang: folder / (name + ".exe"))
             launcher.start()
             self.addCleanup(launcher.stop)
-        with mock.patch.dict(os.environ, env), mock.patch("link_game.configured"), \
+        with mock.patch.dict(os.environ, env), mock.patch("link_game.configured") as configured, \
                 mock.patch("transfer.build"), \
                 mock.patch.object(wasm_stage, "run", compiler), self.assertRaises(InterruptedError):
+            configured.return_value.game = "table"
             wasm_stage.build(self.base, database, self.base / "player", True, ["venom"])
         self.assertTrue(paths["db"].is_relative_to(paths["stage"]))
         self.assertFalse(paths["objects"].is_relative_to(paths["stage"]))
         self.assertEqual(paths["objects"].parent, database)
-        self.assertFalse(paths["stage"].exists())
+        # The next build of this game goes on from here, also after one that stopped
+        self.assertEqual(paths["stage"], (self.base / "target/games/table/build/web-threaded").resolve())
+        self.assertTrue(paths["stage"].exists())
 
     def test_stage_holds_what_the_manifests_link(self):
         stage = self.base / "stage"

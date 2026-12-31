@@ -134,7 +134,7 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
             with self.assertRaisesRegex(ValueError, "does not contain"):
                 player.native(self.root / "player")
         self.assertEqual(len(seen), 1)
-        self.assertFalse(seen[0].exists())
+        self.assertEqual(seen[0].relative_to(self.root).parts[:2], ("target", "games"))
 
     def test_source_digest_tracks_venom_sources_and_ignores_tests(self):
         self.sources()

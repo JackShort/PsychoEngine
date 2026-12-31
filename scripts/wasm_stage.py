@@ -298,18 +298,31 @@ def build(root, database, output, threaded, compiler, *, direct=False, slot=None
                 fcntl.flock(lock, fcntl.LOCK_EX)
         link = None
         if os.environ.get("PE_LINK_GAME"):
-            from link_game import configured
+            from link_game import configured, lasting_stage
             link = configured()
         use_direct = bool(direct and link is None and (root / "workspace.blood").is_file())
 
         pending = Path(resources.enter_context(temporary_directory(dir=output.parent, prefix=".player-web.")))
-        if use_direct:
-            stage = root
-            mark_root = root
+        sources = {}
+        if use_direct or link:
             tools_dir = (
                 Path(resources.enter_context(temporary_directory(prefix="pe-wasm-threads-tools.")))
                 if threaded else None
             )
+        if use_direct:
+            stage = root
+            mark_root = root
+        elif link:
+            mark_root = None
+            if os.name == "nt":
+                windows_build.forget_killed_build(database / ".player-web.stage", [pending])
+
+            def fill(folder):
+                prepare(root, folder)
+                sources.update(player_sources.digests(folder, [player_sources.WEB_PLAYER]))
+                link.install(folder)
+
+            stage = resources.enter_context(lasting_stage(root, link, "web-threaded" if threaded else "web", fill))
         else:
             stage = Path(resources.enter_context(temporary_directory(prefix="pe-player-web-stage.")))
             mark_root = None
@@ -320,16 +333,15 @@ def build(root, database, output, threaded, compiler, *, direct=False, slot=None
 
         # The engine is marked with the same digest, so it can refuse a player that nobody built again.
         # Taken from the copy that is compiled, before a linked game joins it.
-        sources = player_sources.digests(stage, [player_sources.WEB_PLAYER])
+        sources = sources or player_sources.digests(stage, [player_sources.WEB_PLAYER])
         web_digest = sources[player_sources.WEB_PLAYER]
         # The object cache must live outside the staged checkout. The
         # compiler database, unlike the cache, records its input checkout.
         if link:
-            link.install(stage)
             # A --db associated with an existing stock checkout redirects
             # Venom away from our staged source. Keep linked projects local.
             compiler_db = stage / "target/linked-player-db"
-            compiler_db.mkdir(parents=True)
+            compiler_db.mkdir(parents=True, exist_ok=True)
             web_store_args = ["--db", str(compiler_db)]
             rec_store_args = ["--db", str(compiler_db.parent / (compiler_db.name + "-recorder"))]
         elif use_direct and slot:
@@ -341,8 +353,8 @@ def build(root, database, output, threaded, compiler, *, direct=False, slot=None
 
         # Preserve a persistent un-mutated `.raw` `-o` path in direct mode so Venom's
         # `build_product_hit` fires in ~40 ms on 0-edit rebuilds instead of missing on output.
-        if use_direct:
-            raw_dir = root / "target/wasm-raw" / output.name
+        if use_direct or link:
+            raw_dir = stage / "target/wasm-raw" / output.name
             raw_dir.mkdir(parents=True, exist_ok=True)
             raw_wasm = raw_dir / "player_bg.raw.wasm"
             raw_recorder = raw_dir / (RECORDER_FILE.removesuffix(".exe") + ".raw" + (".exe" if os.name == "nt" else ""))

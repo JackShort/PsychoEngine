@@ -263,7 +263,7 @@ def native(binary, jobs=None, entry=ENTRY, *, dev=False, lto=None, symbols=None)
         f"==> [native] Building Venom {package} ({entry} {' '.join(opt_flags)} --fp-strict --lto {eff_lto}{sym_note})...",
         file=sys.stderr,
     )
-    with link_game.native_workspace(ROOT, sources(ROOT, package)) as workspace:
+    with link_game.native_workspace(ROOT, sources(ROOT, package), slot_name) as workspace:
         if link:
             db_dir = workspace / "target/linked-player-db"
             db_dir.mkdir(parents=True, exist_ok=True)

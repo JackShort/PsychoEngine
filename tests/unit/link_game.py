@@ -210,6 +210,30 @@ pub fn handle(_e: std.json.Value, _g: std.json.Value, _f: std.json.Value, mut _s
         with self.assertRaisesRegex(ValueError, "pure Venom"):
             link_game.Link(self.root / "proj")
 
+    def test_the_next_build_of_a_game_finds_the_last_one(self):
+        link = mock.Mock(game="table")
+
+        def build(files):
+            def fill(stage):
+                for name, text in files.items():
+                    (stage / name).parent.mkdir(parents=True, exist_ok=True)
+                    (stage / name).write_text(text)
+            with link_game.lasting_stage(self.root, link, "web", fill) as stage:
+                return stage
+
+        stage = build({"packages/a/one.blood": "1", "packages/a/two.blood": "2", "packages/b/three.blood": "3", "pkg": "file"})
+        self.assertEqual(stage, self.root / "target/games/table/build/web")
+        (stage / "target/db").mkdir(parents=True)
+        (stage / "target/db/object").write_text("compiled")
+        os.utime(stage / "packages/a/one.blood", ns=(5, 5))
+        self.assertEqual(build({"packages/a/one.blood": "1", "packages/a/two.blood": "new", "pkg/four.blood": "4"}), stage)
+        self.assertEqual((stage / "packages/a/one.blood").stat().st_mtime_ns, 5)
+        self.assertEqual((stage / "packages/a/two.blood").read_text(), "new")
+        self.assertEqual((stage / "pkg/four.blood").read_text(), "4")
+        self.assertFalse((stage / "packages/b").exists())
+        self.assertEqual((stage / "target/db/object").read_text(), "compiled")
+        self.assertEqual(sorted(p.name for p in stage.parent.iterdir()), [".web.lock", "web"])
+
     def test_project_local_link_json_precedence_and_explicit_state_mode(self):
         self.write("proj/game.json", json.dumps({"schema": 1, "id": "manifest-win", "rules": "game"}))
         self.write("proj/pkg-json/package.blood",

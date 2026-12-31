@@ -1407,18 +1407,84 @@ def configured():
     return Link(path) if path else None
 
 
+def _same(one, two):
+    if one.is_symlink() or two.is_symlink():
+        return one.is_symlink() and two.is_symlink() and os.readlink(one) == os.readlink(two)
+    return two.is_file() and one.stat().st_size == two.stat().st_size and one.read_bytes() == two.read_bytes()
+
+
+def renew(new, stage):
+    """Make `stage` hold the files of `new`. One that is the same stays untouched, and so does `target`."""
+    wanted = set()
+    for folder, dirs, files in os.walk(new):
+        here = Path(folder)
+        links = [name for name in dirs if (here / name).is_symlink()]
+        for name in [*files, *links]:
+            path = here / name
+            rel = path.relative_to(new)
+            wanted.add(rel)
+            wanted.update(rel.parents)
+            old = stage / rel
+            if _same(path, old):
+                continue
+            if old.is_dir() and not old.is_symlink():
+                shutil.rmtree(old)
+            for parent in reversed(rel.parents[:-1]):
+                if (stage / parent).is_symlink() or (stage / parent).is_file():
+                    (stage / parent).unlink()
+            old.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(path, old)
+    for folder, dirs, files in os.walk(stage):
+        here = Path(folder)
+        if here == stage:
+            dirs[:] = [name for name in dirs if name != "target"]
+        for name in [*files, *dirs]:
+            path = here / name
+            if path.relative_to(stage) in wanted:
+                continue
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+                dirs.remove(name)
+            else:
+                path.unlink()
+
+
 @contextlib.contextmanager
-def native_workspace(root, sources):
+def lasting_stage(root, link, kind, fill):
+    """The folder in which the player of a game is compiled, the same one for every build.
+
+    Venom keeps what it compiled beside the sources it belongs to, and a stock checkout is no place for a
+    game's. A new folder each time would mean to compile everything again. `fill` writes the sources into an
+    empty folder, and what differs from the last build goes into this one. A second build waits for the first.
+    """
+    stage = Path(root) / "target/games" / link.game / "build" / kind
+    stage.mkdir(parents=True, exist_ok=True)
+    with (stage.parent / f".{kind}.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import windows_build
+            windows_build.lock(lock)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        with tempfile.TemporaryDirectory(dir=stage.parent, prefix=f".{kind}.") as new:
+            fill(Path(new))
+            renew(Path(new), stage)
+        yield stage
+
+
+@contextlib.contextmanager
+def native_workspace(root, sources, kind="native"):
     link = configured()
     if not link:
         yield root
         return
-    with tempfile.TemporaryDirectory(prefix="pe-player-native-stage.") as tmp:
-        stage = Path(tmp)
+
+    def fill(stage):
         for rel in sources:
             src = root / rel
             dest = stage / rel
             if src.is_file():
+                dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dest)
             elif src.is_dir():
                 # Stage Venom sources and native libraries, skipping large
@@ -1426,6 +1492,8 @@ def native_workspace(root, sources):
                 shutil.copytree(src, dest, symlinks=True,
                                 ignore=shutil.ignore_patterns("target", ".git", ".cache"))
         link.install(stage)
+
+    with lasting_stage(root, link, kind, fill) as stage:
         yield stage
 
 
