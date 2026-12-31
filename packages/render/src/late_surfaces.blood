@@ -4,7 +4,6 @@
 /// immediately while a background compile is pending.
 namespace pe_render
 
-@derive(Copy)
 pub struct PreparedSurface {
     pub kind: u32
     module: pe_gpu_abi.ShaderModule
@@ -12,6 +11,12 @@ pub struct PreparedSurface {
     pub pipeline: pe_gpu_abi.RenderPipeline
     /// Both plain transparent entries travel through the same Sheer request.
     fade: Option<pe_gpu_abi.RenderPipeline> = .None
+}
+
+/// A deferred compile owns both variants until the painter accepts it.
+pub fn PreparedSurface.give_back(p: PreparedSurface, mut k: Keeper) {
+    k.let_go([p.pipeline.lease])
+    if p.fade is .Some(fade) { k.let_go([fade.lease]) }
 }
 
 fn SceneModels.active_surface_programs(m: SceneModels) -> SurfaceKindSet {
@@ -100,8 +105,7 @@ pub fn Painter.admit_surface_program(mut t: Painter, mut k: Keeper, pending: Pre
     let i = pending.kind.to_u64()
     if t.scene.is_empty() || pending.module != t.module || pending.absent & ~t.surfaces.absent != 0u32
         || t.scene[0u64].active_surface_programs().has(SURFACE_KIND_ALL[i]) {
-        k.let_go([pending.pipeline.lease])
-        if pending.fade is .Some(fade) { k.let_go([fade.lease]) }
+        pending.give_back(mut k)
         return
     }
     if i < 5u64 {
