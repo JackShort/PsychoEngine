@@ -115,14 +115,15 @@ def internal(engine, env, params, api):
     resources = next(replies)["resources"]
     uris = {unquote(row["uri"]) for row in resources}
     assert {"psychoengine://guide/" + t for t in api["topics"]} <= uris
-    overloads = re.findall(r'declare function call\(name: "([^"]+)"', api["declarations"])
-    assert len(set(overloads)) == len(overloads)
+    operations = api["declarations"].split("// ===== operations\n")[1]
+    declared = re.findall(r"^([\w.]+) \{.*\} -> ", operations, re.M)
+    assert len(set(declared)) == len(declared)
     for name, contract in commands.items():
         t = tools[name.replace(".", "_")]
         for key in ("inputSchema", "outputSchema"):
             assert t[key] == contract[key], (name, key)
             assert isinstance(t[key].get("properties"), dict), (name, key)
-        assert (name in overloads) == ("venom" in contract["targets"]), name
+        assert (name in declared) == ("venom" in contract["targets"]), name
         desc = json.loads(next(replies)["content"][0]["text"])
         assert desc == contract, f"description disagrees for {name}"
     for topic in api["topics"]:
@@ -131,7 +132,7 @@ def internal(engine, env, params, api):
     assert next(replies)["contents"][0]["text"] == api["declarations"]
     assert next(replies, None) is None
     print(f"{' '.join(params) or 'stock'} matched {len(commands)} MCP tools, "
-          f"{len(overloads)} SDK overloads and {len(api['topics'])} guides")
+          f"{len(declared)} declared operations and {len(api['topics'])} guides")
 
 
 def main():
