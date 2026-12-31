@@ -142,14 +142,19 @@ fn find_pairs(
 }
 
 @deterministic
-priv fn examine_pair(entries: [std.Cow<BodyEntry>], bodies: [Rigid], rules: TickRules, terrain: Terrain, swept: bool, exact_ccd: bool, pad: f64, p: BodyPair) -> Patch {
-    if swept { return patch_tick_pair(entries, bodies, terrain, rules.gravity, rules.spec_cfg, rules.tick_dt, p.a, p.b) }
+priv fn examine_pair(entries: [std.Cow<BodyEntry>], bodies: [Rigid], rules: TickRules, terrain: Terrain, swept: bool, exact_ccd: bool, pad: f64, p: BodyPair) -> WitnessedPatch {
+    if swept {
+        return WitnessedPatch {
+            pair: p, patch: patch_tick_pair(entries, bodies, terrain, rules.gravity, rules.spec_cfg, rules.tick_dt, p.a, p.b)
+        }
+    }
     // Keep TOI pairs out of the speculative manifold until impact. Other
     // pairs in this substep still need their normal speculative distance.
-    let exact = bodies[p.a].sensor || bodies[p.b].sensor
-        || (exact_ccd && (bodies[p.a].ccd || bodies[p.b].ccd))
-    let margin = if exact { PHYS_MARGIN } else { pad }
-    patch_at_pair(entries, bodies, terrain, p.a, p.b, margin)
+    // A pair of slow bodies is one of those, even if both ask for sweeps.
+    let toi = exact_ccd && (bodies[p.a].ccd || bodies[p.b].ccd)
+        && ccd_pair_outruns(entries, bodies[p.a], bodies[p.b], p.b + 1u64 == bodies.len(), rules.h, rules.spec_cfg)
+    let margin = if toi || bodies[p.a].sensor || bodies[p.b].sensor { PHYS_MARGIN } else { pad }
+    WitnessedPatch { pair: p, patch: patch_at_pair(entries, bodies, terrain, p.a, p.b, margin), swept: toi }
 }
 
 /// Where the bodies of each pair touch, or nearly do. Threads share the work if it is worth it
@@ -189,13 +194,13 @@ fn examine_pairs(
         std.sync.SimPool.par_chunks_mut(mut psl, chunk_len, |_ci, mut chunk| {
             for k in 0u64..chunk.len() {
                 let p = chunk[k].pair
-                chunk[k].patch = examine_pair(entries, bodies, rules, terrain, swept, exact_ccd, pad, p)
+                chunk[k] = examine_pair(entries, bodies, rules, terrain, swept, exact_ccd, pad, p)
             }
         })
     } else {
         for k in 0u64..nc {
             let p = patches[k].pair
-            patches[k].patch = examine_pair(entries, bodies, rules, terrain, swept, exact_ccd, pad, p)
+            patches[k] = examine_pair(entries, bodies, rules, terrain, swept, exact_ccd, pad, p)
         }
     }
     patches

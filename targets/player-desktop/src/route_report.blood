@@ -1,0 +1,85 @@
+/// What `--route` writes: the end of the game, its checks and how long the ticks took.
+namespace pe_player_desktop
+
+/// The ticks of one row of `pace`: ten seconds of play
+priv const PACE_TICKS: u64 = 600u64
+
+/// How long each tick of a route took. A game that fills up slowly is judged by its last rows, not by the mean.
+struct RoutePace { ticks_ns: Vec<u64> }
+
+fn RoutePace.new() -> RoutePace { RoutePace { ticks_ns: [] } }
+
+fn RoutePace.add(mut p: RoutePace, ns: u64) { p.ticks_ns.push(ns) }
+
+/// `,"pace":[{"from":1,"to":600,"medianMs":..,"p95Ms":..,"maxMs":..}]`, or nothing without ticks
+fn RoutePace.push(p: RoutePace, mut jb: world.JsonBuf) {
+    if p.ticks_ns.is_empty() { return }
+    jb.push_raw(",\"pace\":[")
+    let from = 0u64
+    while from < p.ticks_ns.len() {
+        let to = std.num.min(from + PACE_TICKS, p.ticks_ns.len())
+        let row = p.ticks_ns[from..to].to_vec()
+        row.sort()
+        if from > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"from\":")
+        jb.push_u64(from + 1u64)
+        jb.push_raw(",\"to\":")
+        jb.push_u64(to)
+        for (name, at) in [("medianMs", row.len() / 2u64), ("p95Ms", row.len() * 95u64 / 100u64), ("maxMs", row.len() - 1u64)] {
+            jb.push_raw(",\"${name}\":")
+            jb.push_f64(row[at].to_f64() / 1_000_000.0f64)
+        }
+        jb.push_byte(125u8)
+        from = to
+    }
+    jb.push_byte(93u8)
+}
+
+fn write_route_report(
+    report_path: str,
+    route_id: str,
+    length: u32,
+    digest: str,
+    restored: Option<bool>,
+    pass: Option<bool>,
+    elapsed_ms: f64,
+    build: str,
+    status_json: str,
+    recording_json: str,
+    receipts_json: str,
+    checkpoints_json: str,
+    pace: RoutePace = RoutePace.new(),
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let jb = world.JsonBuf.with_capacity(1024u64 + status_json.len() + recording_json.len() + receipts_json.len())
+    jb.push_raw("{\"status\":")
+    jb.push_raw(status_json)
+    jb.push_raw(",\"recording\":")
+    jb.push_raw(recording_json)
+    jb.push_raw(",\"receipts\":")
+    jb.push_raw(receipts_json)
+    jb.push_raw(",\"ms\":")
+    jb.push_f64(elapsed_ms)
+    pace.push(mut jb)
+    jb.push_raw(",\"checkpoints\":")
+    jb.push_raw(checkpoints_json)
+    jb.push_raw(",\"restored\":")
+    if restored is .Some(same) { jb.push_bool(same) } else { jb.push_raw("null") }
+    jb.push_raw(",\"verdict\":")
+    jb.push_str(match pass { .Some(true) => "pass", .Some(false) => "fail", .None => "unchecked" })
+    jb.push_raw(",\"route\":")
+    jb.push_str(route_id)
+    jb.push_raw(",\"tick\":")
+    jb.push_u64(length.to_u64())
+    jb.push_raw(",\"digest\":")
+    jb.push_str(digest)
+    jb.push_raw(",\"runner\":\"desktop\",\"build\":")
+    jb.push_str(build)
+    jb.push_raw(",\"layer\":\"native player simulation\",\"platform\":")
+    jb.push_raw(route_platform_json())
+    jb.push_byte(125u8)
+    let out_bytes = std.bytes.of_str(jb.into_str())
+    std.sys.Fs.write(report_path, out_bytes) catch {
+        std.sys.IoError { kind, .. } => return .Err("${report_path}: ${kind.message()}")
+    }
+    .Ok(())
+}

@@ -121,27 +121,33 @@ test "ccd saturated ricochet stays contained while other bodies keep moving" {
     assert std.f32.abs(free.translation[0] - 0.4f32) < 0.01f32
 }
 
-test "ccd impact uses exact margins only for participating pairs" {
+test "ccd sweeps a pair once it outruns the contact solver" {
     let w = Physics.default()
     w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
     w.config.substeps = 4u8
-    for i in 0u64..2u64 {
+    // Speed, and whether the ball asks for a sweep.
+    let balls = [(4.0f32, false), (4.0f32, true), (8.0f32, true)]
+    for i in 0u64..balls.len() {
         let y = 2.0f32 + i.to_f32() * 3.0f32
         let wall = parity_box(.Static, 0.25f32, 0.6f32, 1.0f32)
         let ball = parity_sphere(.Dynamic, 0.25f32)
-        ball.ccd = i == 1u64
+        ball.ccd = balls[i].1
         ball.restitution = 1.0f32
-        ball.velocity = [4.0f32, 0.0f32, 0.0f32]
+        ball.velocity = [balls[i].0, 0.0f32, 0.0f32]
         assert w.insert("wall${i}", wall, [0.504f32, y, 0.0f32], IDENTITY_QUAT) is .Ok(_)
         assert w.insert("ball${i}", ball, [0.0f32, y, 0.0f32], IDENTITY_QUAT) is .Ok(_)
     }
     assert w.step(parity_flat_terrain(), 0.0f32) is .Ok(_)
     let .Some(ordinary) = w.pose("ball0") else { assert false; return }
-    let .Some(swept) = w.pose("ball1") else { assert false; return }
-    // At 4 m/s, impact after travelling 4 mm leaves 62.667 mm for rebound.
-    // The separate ordinary pair keeps its speculative four-substep response.
-    assert std.f32.abs(swept.translation[0u64] + 0.05866667f32) < 0.000002f32
+    let .Some(slow) = w.pose("ball1") else { assert false; return }
+    let .Some(fast) = w.pose("ball2") else { assert false; return }
+    // A 4 m/s ball moves 16.7 mm a substep. The solver sees the wall 20 mm
+    // ahead and holds it: 4 mm in, then three substeps of rebound.
     assert std.f32.abs(ordinary.translation[0u64] + 0.046f32) < 0.000002f32
+    assert slow.translation[0u64] == ordinary.translation[0u64]
+    // At 8 m/s it could pass that margin. The sweep turns it at the wall and
+    // the rest of the tick, 129.333 mm, is rebound.
+    assert std.f32.abs(fast.translation[0u64] + 0.12533333f32) < 0.000004f32
 }
 
 test "ccd impact transfers momentum through a joint before the substep ends" {

@@ -48,6 +48,94 @@ priv fn ccd_travel_bound(entries: [std.Cow<BodyEntry>], bodies: [Rigid], r: Rigi
     lin + ang
 }
 
+/// How two bodies move, as far as their distance goes.
+@derive(Copy)
+priv struct CcdMover {
+    center: pe_math.DVec3
+    v: pe_math.DVec3
+    w: pe_math.DVec3
+    /// From the centre of mass to the farthest point
+    reach: f64
+}
+
+@deterministic
+priv fn ccd_mover(entries: [std.Cow<BodyEntry>], r: Rigid) -> CcdMover {
+    let still = !r.enabled || r.sleeping || (r.kind is .Static)
+    let round = match entries[r.entry_idx.to_u64()].view().body.view().shape {
+        .Sphere { radius } => radius.to_f64()
+        .Capsule { radius, .. } => radius.to_f64()
+        _ => 0.0
+    }
+    CcdMover {
+        center: r.p
+        v: if still { pe_math.DVec3.zero() } else { r.v }
+        w: if still { pe_math.DVec3.zero() } else { r.w }
+        reach: ccd_angular_reach(entries, r) + round
+    }
+}
+
+/// How far the two can move against each other within `dt`, at most, at a place that both of them have.
+/// Bodies that move and turn as one get next to nothing, however fast they are.
+@deterministic
+priv fn CcdMover.travel(a: CcdMover, b: CcdMover, dt: f64) -> f64 {
+    let gap = b.center.sub(a.center)
+    let v = a.v.sub(b.v)
+    let turn = a.w.sub(b.w).length()
+    // Seen from either centre. Of a wall and a stone, the stone gives the smaller number.
+    let from_a = v.add(b.w.cross(gap)).length() + turn * a.reach
+    let from_b = v.add(a.w.cross(gap)).length() + turn * b.reach
+    // A turn moves points along arcs
+    let bend = 0.5 * dt * dt * (a.w.length_squared() * a.reach + b.w.length_squared() * b.reach)
+    pe_math.f64_min(from_a, from_b) * dt + bend
+}
+
+/// Whether a pair may cover more than `ahead` within `dt`. The solver holds apart what comes together within
+/// its speculative distance, so a slower pair needs no sweep, however thin its bodies are.
+@deterministic
+fn ccd_pair_outruns(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrain: bool, dt: f64, ahead: f64) -> bool {
+    if ahead <= 0.0 || a.sensor || b.sensor || (a.frame is .Some(_)) || (b.frame is .Some(_)) { return true }
+    let ma = ccd_mover(entries, a)
+    if is_terrain {
+        return (ma.v.length() + ma.w.length() * ma.reach) * dt > ahead
+    }
+    ma.travel(ccd_mover(entries, b), dt) > ahead
+}
+
+/// The same for two bodies of different islands, with the speeds before and after their impacts.
+@deterministic
+priv fn ccd_ends_outrun(
+    entries: [std.Cow<BodyEntry>], bodies: [Rigid], a: MemberState, b: MemberState, toi: [BodyPair], pair: BodyPair, dt: f64, ahead: f64,
+) -> bool {
+    let ra: view Rigid = bodies[a.index]
+    let rb: view Rigid = bodies[b.index]
+    if holds_body_pair(toi, pair) || ccd_pair_outruns(entries, ra, rb, false, dt, ahead) { return true }
+    let changed = !dvec3_eq(ra.v, a.v) || !dvec3_eq(ra.w, a.w) || !dvec3_eq(rb.v, b.v) || !dvec3_eq(rb.w, b.w)
+    if !changed { return false }
+    let from = ccd_mover(entries, ra)
+    let to = ccd_mover(entries, rb)
+    let from_end = CcdMover { center: a.p, v: a.v, w: a.w, reach: from.reach }
+    let to_end = CcdMover { center: b.p, v: b.v, w: b.w, reach: to.reach }
+    from_end.travel(to_end, dt) > PHYS_SLOP || from_end.travel(to, dt) > PHYS_SLOP || from.travel(to_end, dt) > PHYS_SLOP
+}
+
+@deterministic
+@inline(always)
+priv fn ccd_same_speed(a: Rigid, b: Rigid) -> bool { dvec3_eq(a.v, b.v) && dvec3_eq(a.w, b.w) }
+
+/// Whether a sorted list has the pair.
+@deterministic
+priv fn holds_body_pair(sorted: [BodyPair], pair: BodyPair) -> bool {
+    let lo = 0u64
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let p = sorted[mid]
+        if p.a == pair.a && p.b == pair.b { return true }
+        if p.a < pair.a || (p.a == pair.a && p.b < pair.b) { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
 @deterministic
 pub fn needs_bullet_toi(
     entries: [std.Cow<BodyEntry>],

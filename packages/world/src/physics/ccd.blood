@@ -103,34 +103,13 @@ priv fn ccd_restore_islands(mut ids: [u32], mut jobs: [Option<Result<IslandOutco
     }
 }
 
-/// Advance all bodies across substep `rules.h` with Box3D-style per-island bullet TOI.
+/// Advance all bodies across substep `rules.h` with Box3D-style per-island bullet TOI. A pair that is no
+/// faster than the solver looks ahead has its contact there already and is not swept, unless it is one of
+/// `toi`, which the solver was told to leave to the sweep.
 /// Returns `Ok(false)` if a partial sleep-group tick expanded and must restart.
-pub fn travel_islands(
-    mut w: Physics,
-    rules: TickRules,
-    terrain: Terrain,
-    is_partial: bool,
-    links: [LinkItem],
-    excluded: [BodyPair],
-    mut bodies: [Rigid],
-    mut substep_unseen: Vec<ObsRec>,
-    // #if pe-contact-witnesses
-    mut witnesses: Vec<ContactWitness>,
-    // #endif pe-contact-witnesses
-) -> Result<bool, str> {
-    let mobile_tree = QueryBvh.empty()
-    travel_islands_refit(
-        mut w, rules, terrain, is_partial, links, excluded,
-        mut bodies, mut substep_unseen, mut mobile_tree,
-        // #if pe-contact-witnesses
-        mut witnesses,
-        // #endif pe-contact-witnesses
-    )
-}
-
 fn travel_islands_refit(
     mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool,
-    links: [LinkItem], excluded: [BodyPair], mut bodies: [Rigid],
+    links: [LinkItem], excluded: [BodyPair], toi: [BodyPair], mut bodies: [Rigid],
     mut substep_unseen: Vec<ObsRec>, mut mobile_tree: QueryBvh,
     // #if pe-contact-witnesses
     mut witnesses: Vec<ContactWitness>,
@@ -225,6 +204,7 @@ fn travel_islands_refit(
     let nc = candidates.len()
     let threads = std.sync.SimPool.configured_threads()
     let pl = w.config.plane
+    let ahead = rules.spec_cfg
     if nc >= CCD_CAST_PARALLEL_THRESHOLD && threads > 1u64 {
         let hits = Vec.with_capacity<Option<InitialHit>>(nc)
         for _ in 0u64..nc { hits.push(.None) }
@@ -238,9 +218,10 @@ fn travel_islands_refit(
         std.sync.SimPool.par_chunks_mut(mut hsl, share, |ci, mut chunk| {
             for k in 0u64..chunk.len() {
                 let pair = c_ro[ci * share + k]
-                let a = b_ro[pair.a]
-                let b = b_ro[pair.b]
+                let a: view Rigid = b_ro[pair.a]
+                let b: view Rigid = b_ro[pair.b]
                 if dvec3_eq(a.v, b.v) && dvec3_is_zero(a.w) && dvec3_is_zero(b.w) { continue }
+                if !ccd_pair_outruns(ev, a, b, pair.b == end, dt, ahead) && !holds_body_pair(toi, pair) { continue }
                 if ccd_cast_pair(ev, a, b, pair.b == end, terrain, dt, pl) is .Some(h) {
                     if h.fraction > 1.0e-10 {
                         let sensor = a.sensor || b.sensor
@@ -263,9 +244,10 @@ fn travel_islands_refit(
         for k in 0u64..nc {
             let ordinal = if order.is_empty() { k } else { order[k] }
             let pair = candidates[ordinal]
-            let a = bodies[pair.a]
-            let b = bodies[pair.b]
+            let a: view Rigid = bodies[pair.a]
+            let b: view Rigid = bodies[pair.b]
             if dvec3_eq(a.v, b.v) && dvec3_is_zero(a.w) && dvec3_is_zero(b.w) { continue }
+            if !ccd_pair_outruns(ev, a, b, pair.b == end, dt, ahead) && !holds_body_pair(toi, pair) { continue }
             // Every hit joining two dynamic bodies has already run at full
             // extent. A later one-dynamic solid only matters through this
             // component's earliest impact, even after a subsequent merge.
@@ -428,7 +410,7 @@ fn travel_islands_refit(
                     let iid = order[task].to_u64()
                     chunk[0u64] = .Some(advance_island(
                         cfg_ro, ev, terrain, rules, links, excluded, fb_ro, bb_ro, bi_ro, mt_ro,
-                        sweep_index, mobile_index, iid.to_u32(), isl_ro[iid], dt, allow_escalate,
+                        sweep_index, mobile_index, iid.to_u32(), isl_ro[iid], toi, dt, allow_escalate,
                     ))
                 })
             }
@@ -439,7 +421,7 @@ fn travel_islands_refit(
                 outcomes[iid] = .Some(advance_island(
                     w.config, ev, terrain, rules, links, excluded, fixed_ivs.view_of(),
                     bodies, body_island.view_of(), mobile_ivs.view_of(),
-                    sweep_index, mobile_index, iid.to_u32(), islands[iid], dt, allow_escalate,
+                    sweep_index, mobile_index, iid.to_u32(), islands[iid], toi, dt, allow_escalate,
                 ))
             }
         }
@@ -472,7 +454,8 @@ fn travel_islands_refit(
                             if !(bodies[ma].ccd || bodies[mb].ccd) { continue }
                             if ba.intersects(done_list[ib].member_swept[lb]) {
                                 let pair = ccd_canon(ma, mb)
-                                if ccd_pairs_collide(bodies[ma], bodies[mb], pair, excluded) {
+                                if ccd_pairs_collide(bodies[ma], bodies[mb], pair, excluded)
+                                    && ccd_ends_outrun(ev, bodies, done_list[ia].members[la], done_list[ib].members[lb], toi, pair, dt, ahead) {
                                     merges.push(pair)
                                     found_m = true
                                     break
