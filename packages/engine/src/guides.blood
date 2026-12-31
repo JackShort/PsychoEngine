@@ -21,7 +21,7 @@ Use a fresh key for a new observation. Identical retries can return the original
 
 ## Capture
 
-Use scene.query to inspect a revision and scene.patch to commit an edit. Pass the same revision and tick to each capture for a direct comparison. The following shell examples use a session ID in $SID.
+Use scene.query to inspect a revision and scene.patch to commit an edit. To undo an edit, pass that edit to revision.revert. Later edits stay. Pass the same tick and lens to each capture for a direct comparison. The following shell examples use a session ID in $SID.
 
 ```sh
 pe --session "$SID" render.capture --camera '{"eye":[12,1.98,11],"target":[5,1.4,0],"fov":38}' --tick 160 --warmup 16 --key bow-1
@@ -32,7 +32,7 @@ pe --session "$SID" render.close
 
 A camera ID uses its authored transform. $game uses the gameplay camera. Omit camera to use gameplay with an opening camera fallback. Use an inline lens for a temporary view. The fov is vertical in degrees. To preserve the horizontal span of a 16:10 shot, set referenceAspect to 1.6. Narrower views widen up to 155 vertical degrees. Wider views stay unchanged. Name additional cameras by creating entities with a Camera component. Captures start at the opening state or use a supplied recording. Ticks are absolute at 60 Hz. Clips sample the nearest tick for each frame. Verify digest and tick before comparing.
 
-On the default native backend (`backend: "auto"` or `"native"`), omitting `build` stages `world.json`, `orders.venom`, and cooked assets directly from the revision without bundling `player_bg.wasm` or Brotli archives. Subsequent captures reuse the warm `psychoengine-player` GPU worker (keeping `wgpu::Device` and compiled shader pipelines resident) and hot-reload only the changed tier—scripts/lighting, materials, visual models, or full level commit—in place. When `build` is explicitly pinned or `backend: "browser"` is selected, the host seals/loads the web build instead. Check `backend`, `warm`, `loaded`, `reloaded`, `build`, and `elapsedMs`. The worker expires after three idle minutes; `render.close` releases it early and stops a capture in progress. A capture can start in any level and cross into another.
+On the default native backend (`backend: "auto"` or `"native"`), omitting `build` stages `world.json`, compiled `orders.venom`, and cooked assets directly from the revision without bundling `player_bg.wasm` or Brotli archives. Subsequent captures reuse the warm `psychoengine-player` GPU worker (keeping `wgpu::Device` and compiled shader pipelines resident) and hot-reload only the changed tier—scripts/lighting, materials, visual models, or full level commit—in place. When `build` is explicitly pinned or `backend: "browser"` is selected, the host seals/loads the web build instead. Check `backend`, `warm`, `loaded`, `reloaded`, `build`, and `elapsedMs`. The worker expires after three idle minutes; `render.close` releases it early and stops a capture in progress. A capture can start in any level and cross into another.
 
 Resolution defaults to 1280×720 per view, min 64×64 and max 3840×2160. Warmup defaults to 16 draws at the same tick and accepts 0–96. Materials with virtual texture tiles load the view's tiles first, as extra draws reported in `virtualTiles`. `settled:false` means the view still wanted tiles. Textures are always at full detail here, even where a full texture pool blurs them in the player. Use `source:"live"` to see that. Live cloth, hair, ribbons and droplets, fire and splashes of detailed `fluids` and the foam of an `ocean` are simulated on the way to a picture, from up to 8 seconds before it. That can add several seconds to a picture of a detailed fire. In a streamed world `streamedCells` reports the same way whether the ground and objects of every cell in view were loaded. Choose 1–8 still views up to 16 million combined pixels or one camera with up to 600 frames (`frames: 2..600` or `duration` in seconds up to 60 s) at 1–60 fps and 300 million total pixels. Clips encode to verified VP9 WebM (`format: "webm"`, default) or H.264 MP4 (`format: "mp4"`, even width/height required, using AVFoundation on macOS or FFmpeg elsewhere) with a PNG poster and JPEG thumbnail. Set `audio: true` on any clip to synthesize the deterministic 48 kHz stereo simulation mix (music, ambient beds, cues, procedural DSP graphs, continuous streams and spatial listener movement), mux it into the video (Opus in WebM, AAC in MP4) with verified waveform alignment, and retain the standalone WAV in `audioPath`. `audioReport` counts the `cues` that started and the sounds `dropped`. `maxDriftSamples` is the largest gap between where a sound was asked for and where it began, and `null` when none started. `continuous` holds the state of the stream that plays continuous sounds. Set optional `pass` (`beauty`, `direct`, `indirect`, `specular`, `normals`, `shadows`, `albedo`, `bounce`, `emission`, `fog`, `material`, `localRadiance`, `airVisibility`) on any still or video clip to inspect lighting or G-buffer behavior in motion. Set `interface: "composite"` to draw the player's interface into the picture or clip, or `"layer"` to get it beside a clean still as a PNG with alpha (`interfaceLayers`). It runs from tick 0, so captions and transitions stand where they stood in the game. Menu choices are not in a recording. Pass `{mode,phase,size,settings,viewport}` for another phase, `settings` such as `{captions:false}`, `viewport` fields such as `textScale`, or the window's `size` in CSS pixels when the picture is smaller or larger than the window. Without it a capture has no interface. Each artifact is capped at 64 MiB. Use `film.render` / `film.direct` for larger deliveries.
 
@@ -65,15 +65,26 @@ pe --session "$SID" render.capture --camera camera --tick 80 --duration 2 --fps 
 | script.run | 10,000,000 / 64 / 190,000 | 20,000,000 / 128 / 190,000 |
 | script.submit | 100,000,000 / 128 / 600,000 | 500,000,000 / 512 / 1,800,000 |
 
-Use --max-steps, --heap-mib (or JSON heapMiB) and --timeout-ms. Script execution uses thread CPU time. The host also checks elapsed time before each call. An in-flight host call has its own deadline. Keep source within 128 KiB, each call under 1 MiB, total host results within 8 MiB and at most 128 calls. Inspect usage and subtract hostLines from error line numbers. Gameplay limits are independent.
+Use --max-steps, --heap-mib (or JSON heapMiB) and --timeout-ms. Script execution uses thread CPU time. The host also checks elapsed time before each call. An in-flight host call has its own deadline. A script may be 4 MiB long, make 4,096 calls and continue 16 times. The results of its calls count toward the heap. Inspect usage. Gameplay limits are independent.
 
 ```sh
-pe --session "$SID" script.submit --source "$(cat ship.venom)" --max-steps 150000000 --key ship-1
+pe --session "$SID" script.submit ship.venom --max-steps 150000000 --key ship-1
 pe --session "$SID" job.status "$JOB"
 pe --session "$SID" job.wait "$JOB" --timeout-ms 120000
 ```
 
-Poll job.status to monitor progress. Read result.result and result.previews on success. Repeat job.wait if the script is still running. Use job.cancel with the job ID and a distinct request key to cancel work.
+A script cannot wait for a call. It returns a list of calls, and the engine makes them in order. A later call can use an earlier result: `$last` is the one before it, `$calls.0` the first, and a path such as `$last.rows.0.id` reads a part. This script finds the first camera and takes a picture through it.
+
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[{"op":"scene.query","args":{"component":"Camera"}},{"op":"render.capture","args":{"camera":"$last.rows.0.id","tick":"$input.tick"}}],"return":{"camera":"$calls.0.rows.0.id","image":"$last.image.id"}}"#)
+}
+```
+
+To compute something from the results, return `"continue":true` with the calls. The engine then runs the script again, with `lastResults` in its input: a list of `{index,step,op,ok,result}`. The fields of `nextInput` come along if you return that too.
+
+In a submitted script the call `{"op":"script.checkpoint","args":{"percent":25,"data":{"next":4}}}` saves a small JSON cursor of at most 64 KiB. Poll job.status for progress.checkpoint, then read result.result and result.previews on success. Repeat job.wait if the script is still running. Use `job.cancel "$JOB" --key stop-1` to cancel. Work already running may finish, but the worker looks for the cancellation before each call. To resume, submit again and pass the cursor as input. A script that fails or runs out of its budget leaves the project as it was.
 
 ## Inspect a synchronized frame
 
@@ -81,10 +92,12 @@ Use `passes` for diagnostic capture. Without that option the regular preview, sh
 
 ```sh
 pe --session "$SID" render.capture --tick 360 --resolution '[960,540]' --passes '["beauty","depth","normals","albedo","objectIds","direct","indirect","shadows"]' --preview-stops '{"indirect":4}' --key layers-1
-pe --session "$SID" render.export --manifest "$MANIFEST" --path ./diagnostics --key export-layers-1
+pe --session "$SID" render.export --manifest "$MANIFEST" --path diagnostics --key export-layers-1
+pe --session "$SID" view.buffer --artifact "$BUFFER" --points '[[480,270]]'
+pe --session "$SID" view.buffer --artifact "$BUFFER" --region '[450,240,60,60]'
 ```
 
-Use `passes:"all"` for the complete renderer set, including cost, velocity, wireframe and `skin`, which shows how thin skin is and how much of its scattering the screen pass takes. Each request pins one build, camera and replay. Supply `build` and either `recording` or `run` to reproduce inputs. Set `camera.alpha` for sub-tick interpolation. A camera override is an object, not a camera ID. For frame comparison call `await frame.compare(previousFrame, "beauty", {threshold:2})` and inspect both differences and mismatched conditions. Return `frame.data` for JSON without methods.
+Use `passes:"all"` for the complete renderer set, including cost, velocity, wireframe and `skin`, which shows how thin skin is and how much of its scattering the screen pass takes. Each request pins one build, camera and replay. Supply `build` and either `recording` or `run` to reproduce inputs. Set `camera.alpha` for sub-tick interpolation. A camera override is an object, not a camera ID. To compare two frames, give the evidence IDs of their pictures to `view.compare` as `left` and `right`, and check that both have the same tick, camera and build.
 
 `previews` lists the PNG files with the beauty picture first, and `paths` gives the file of each pass by name. `captures` holds their evidence IDs. Read the raw `buffers` handles with `view.buffer`. Top-left pixel coordinates are zero based. Object IDs, material IDs and depths share the sight buffer. Geometry samples refer to the front surface. Particles and postprocessing can affect the displayed beauty image independently. The 128 MiB readback limit applies to all requested channels together. Reduce resolution or request fewer passes if necessary. Optional `previewStops` adjusts only the PNG displays of selected direct, indirect, specular, localRadiance, bounce, emission and fog channels by up to 12 stops in either direction.
 
@@ -123,19 +136,19 @@ pe --session "$SID" film.direct --action preview --camera camera --tick 160 --du
 pe --session "$SID" film.direct --action still --camera camera --tick 160 --aperture 2.8 --focus 8 --quality master --resolution 1080p --key lens-still
 ```
 
-A short-form still freezes the simulation at the requested 60 Hz tick. A movie begins exposure at the shot origin and samples the centers of frame intervals. Select a frame of a stored sequence with `film.still({sequence:"arrival",frame:24})`. Use the same method with fromPreview to sample a saved preview's film clock.
+A short-form still freezes the simulation at the requested 60 Hz tick. A movie begins exposure at the shot origin and samples the centers of frame intervals. Select a frame of a stored sequence with `--action still --sequence arrival --frame 24`. Use `--from-preview "$PLAN"` in place of the sequence to sample a saved preview's film clock.
 
 ## Keep the horizon steady
 
 For an overhead move, set `stabilization` on a shot. This shot carries the horizon over a fixed point. A separate roll track adds a deliberate bank in radians.
 
 ```sh
-pe --session "$SID" film.direct --action preview --frames '[0,11,12,23]' --shots '[{"id":"overhead","camera":"camera","duration":1,"tick":0,"stabilization":{"version":1,"mode":"transport","up":[0,0,-1]},"tracks":{"eye":{"keys":[{"frame":0,"value":[-0.6,4,0]},{"frame":23,"value":[0.6,4,0]}]},"target":[0,1,0],"roll":{"keys":[{"frame":0,"value":0},{"frame":23,"value":0.09}]}}}]' --key overhead
+pe --session "$SID" film.direct --action preview --frames '[0,11,12,23]' --fps 24 --shots '[{"id":"overhead","camera":"camera","duration":1,"tick":0,"stabilization":{"version":1,"mode":"transport","up":[0,0,-1]},"tracks":{"eye":{"keys":[{"frame":0,"value":[-0.6,4,0]},{"frame":23,"value":[0.6,4,0]}]},"target":[0,1,0],"roll":{"keys":[{"frame":0,"value":0},{"frame":23,"value":0.09}]}}}]' --key overhead
 ```
 
 `transport` starts from an optional world-space up vector at each cut and carries the unbanked axes between film centres. `worldUp` projects a fixed up vector at each sample. Choose an axis that stays clear of the viewing direction. Both modes hold damping weights at shot and level boundaries. To keep the historical defaults or use `tracks.rotation`, omit stabilization. Inspect the final axes with `sequence.sample` in `views[].camera.stabilization`.
 
-Use the same setting in a version 1 timeline, in a single `film.shot` or in each entry of `film.direct.shots`. A short-form shots entry can also include `follow`, `lookAt`, `local`, `dampingFrames` and `lights`.
+Use the same setting in a version 1 timeline, directly on `film.direct` for a single shot, or in each entry of its `shots`. A short-form shots entry can also include `follow`, `lookAt`, `local`, `dampingFrames` and `lights`.
 
 ## Set the depth interval
 
@@ -151,7 +164,7 @@ Distances follow the camera axis in metres. The original range is 0.07–490. A 
 
 ```sh
 SHOTS='[{"id":"wide","camera":"camera","tick":0,"duration":2},{"id":"near","camera":{"eye":[3,2,7],"target":[0,1,0],"fov":38},"duration":2}]'
-pe --session "$SID" film.direct --action estimate --shots "$SHOTS" --title Arrival --fps 24 --quality review --benchmark true --key cut-estimate
+pe --session "$SID" film.direct --action estimate --shots "$SHOTS" --title Arrival --fps 24 --quality review --key cut-estimate
 pe --session "$SID" film.direct --action preview --shots "$SHOTS" --title Arrival --fps 24 --key cut-proof
 ```
 
@@ -163,7 +176,7 @@ Preview selects first, midpoint and last frame of each of the first 16 shots. Us
 pe --session "$SID" film.direct --action render --from-preview "$PLAN" --quality master --resolution 4k --format mp4 --wait-ms 0 --key cut-master
 ```
 
-To deliver without a proof, call `shot.render(options)`, `cut.render(options)` or `film.render({camera:"camera",duration:2})`. A movie uses WebM by default. MP4 uses AVFoundation on macOS or a configured FFmpeg adapter. The default mix is stereo WAV. Use audio:false for silence or format:"png" for an image sequence without movie encoding. Master also retains OpenEXR. Successful results include the verified plan, imagePath, previews and, for a movie, videoPath and encoding.decoded. MCP returns inline JPEG previews. Check state and error before reporting delivery.
+To deliver without a proof, use `--action render` with the same shot options and no `--from-preview`. A movie uses WebM by default. MP4 uses AVFoundation on macOS or a configured FFmpeg adapter. The default mix is stereo WAV. Use audio:false for silence or format:"png" for an image sequence without movie encoding. Master also retains OpenEXR. Successful results include the verified plan, imagePath, previews and, for a movie, videoPath and encoding.decoded. MCP returns inline JPEG previews. Check state and error before reporting delivery.
 
 | Quality | Default resolution | Temporal × spatial | Warmup draws |
 | --- | --- | --- | --- |
@@ -171,7 +184,7 @@ To deliver without a proof, call `shot.render(options)`, `cut.render(options)` o
 | review | 1280×720 | 3 × 2 | 4 |
 | master | 3840×2160 | 8 × 4 | 8 |
 
-Use resolution "720p", "1080p", "4k" or an even [width,height] pair. Estimate reports draw counts and memory and storage estimates. Optional benchmark:true renders one sample frame with the requested settings. Its render time projection excludes encoding, audio, additional master formats and changes in scene complexity.
+Use resolution "720p", "1080p", "4k" or an even [width,height] pair. Estimate reports draw counts and memory and storage estimates. It does not predict the render time. Preview one frame to learn that.
 
 ## Path trace a film
 
@@ -185,7 +198,7 @@ Use `subjects:["hero","companion"],focusTolerancePx:1` in sequence.sample, film.
 
 ## Jobs and recovery
 
-Preview and estimate are synchronous. A render or still waits up to waitMs after queuing, 90000 by default and 180000 maximum. Use zero to return the job immediately. Inspect job.status or use `await film.wait(ctx.input.job, 120000)` in a fresh script. Reusing the original key returns the saved receipt. A queued or running state needs another wait. Only cancel your own jobs with job.cancel. Keep the session open until delivery.
+Preview and estimate are synchronous. With waitMs a render or still returns its job if it takes longer than that, at most 3600000. Use zero to return the job immediately. Inspect job.status or use `job.wait "$JOB" --timeout-ms 120000`. Reusing the original key returns the saved receipt. A queued or running state needs another wait. Only cancel your own jobs with job.cancel. Keep the session open until delivery.
 
 If interrupted, use job.wait to reconnect. For a failed job inspect error and film.preflight. Retry the same cut and delivery with a new key to reuse verified passes. If only encoding failed, use film.verify and film.encode on the retained plan. Use film.compare in pose mode to confirm shared frames kept the same camera and clock across resolutions.
 
@@ -209,7 +222,6 @@ Use the engine's built-in visual evidence tools to diagnose lighting, material, 
 | `runtime.open` (`editable: true`) / `pe play --edit` | Launches a local development browser with the interactive **F1** 60 fps live GPU buffer inspector, free-fly camera, 1-pixel GPU picker, entity isolation, X-ray overlays, and Sun cache readout (dev-only; never bundled in standalone exports). |
 | `runtime.edit` / `runtime.selection` | Programmatically toggles live-edit pause, free-fly camera, any of the 20 GPU buffer `viewMode` channels, spatial overlays, `xray`, `isolate`, GPU picking, and annotated selection captures. |
 | `runtime.graphics` | Reads or changes live graphics and display settings on a running game (quality tier, resolution, render scale, anti-aliasing, frame cap, shadows, AO, reflections, geometry LOD, surface detail, post-processing) in sync with the F1 **Graphics** drawer. |
-| `runtime.graphics` | Reads or changes live graphics and display settings on a running game (quality tier, resolution, render scale, anti-aliasing, frame cap, shadows, AO, reflections, geometry LOD, surface detail, post-processing) in sync with the F1 **Graphics** drawer. |
 | `view.diagnose` | Renders one committed tick in isolation and in context with lossless passes (`color`, `albedo`, `normals`, `material`, `direct`, `indirect`, `specular`, `shadow`, `fog`, `emission`, `depth`, `ids`, `cost`, `wireframe`) and overlays (`bounds`, `colliders`, `skeleton`, `joints`, `navigation`). Defaults to `backend: "auto"` on the warm native headless GPU worker directly from `revision` (no sealed `build` or Chromium required); pass `backend: "browser"` for browser parity. |
 | `terrain.inspect` | Audits authored Partitioned 3D Mesh Terrain (`pe-terrain`): pad flatness & flood margin, road max-grade compliance, river monotonicity, cave vertical headroom, 3D landmark sightlines, elevation profiles, slope histograms, and renders an annotated 2×2 composite or single-channel topographic PNG (`topo: true`, attached inline over MCP). |
 | `scene.audit` | Runs deterministic spatial & gameplay checks across an authored revision or live run: `floating`, `overlaps`, `clearance`, `sightlines`, `reachability`, and `terrain`. |
@@ -232,7 +244,6 @@ Launch a local development session with `pe play <project> --edit` or `runtime.o
 - **1-pixel GPU picker & multi-select**: Hover or click any pixel (`Shift+click` for multi-select up to 64 entities, `F` to frame, `Esc` to clear) to read exact entity ID, render tag, material slot/class, world position, and axial/device depth directly from the GPU (`livePick`). From an agent, call `runtime.edit({attachment, pick: {u, v, select: true}})` and `runtime.selection({attachment, capture: true, annotate: true})`.
 - **Entity isolation & X-ray overlays**: Press **I** (`isolate: true`) to isolate selected entities on the GPU without re-running the scene. Press **X** (`xray: true`) to draw overlays through opaque geometry, and toggle spatial overlays (`bounds`, `colliders`, `navigation`, `skeleton`, `joints`) from the bar or `runtime.edit({attachment, overlays, xray, isolate})`.
 - **Sun shadow cache inspector (`F1 → Sun cache`)**: Shows estimated GPU memory, cached cascade layer counts/names, reuse and eviction counters, and separate near/far GPU timings when timestamp queries are supported. Toggle **Show in play** to keep a compact HUD readout during gameplay, or switch between **Auto**, **Off**, and fixed MiB budgets.
-- **Live graphics drawer (`F1 → Graphics`)**: Adjusts quality tier, resolution, render scale, anti-aliasing, frame cap, shadows, AO, reflections, geometry LOD, surface detail, and post-processing toggles session-scoped in the running window, staying in sync with `runtime.graphics`.
 - **Live graphics drawer (`F1 → Graphics`)**: Adjusts quality tier, resolution, render scale, anti-aliasing, frame cap, shadows, AO, reflections, geometry LOD, surface detail, and post-processing toggles session-scoped in the running window, staying in sync with `runtime.graphics`.
 - **Activity Feed & live revert (`H`)**: Opens revision diffs, `view.compare` visual diffs, and transactional one-click revert + `runtime.apply` live hot-swap (see `docs/live.md`).
 
@@ -267,7 +278,7 @@ description: Build, inspect and render PsychoEngine WebGPU games using the pe CL
 
 # PsychoEngine
 
-Run `pe doctor` to locate the player, verify the Venom v4 toolchain, and check the installation. In a built source checkout use `./pe` (built via `./scripts/build.sh`). Run `pe guide start`, `pe guide scripts`, `pe search "water"`, `pe describe scene.patch` or `pe schema.describe Camera` to discover the installed version. `--text` prints a guide as plain text instead of JSON. Prefer the public operations. The engine handles packaging, native/browser WebGPU rendering, and GPU readback.
+Run `pe doctor` to locate the player, verify the pinned Venom toolchain, and check the installation. In a built source checkout use `./pe` (built via `./scripts/build.sh`). Run `pe guide start`, `pe guide scripts`, `pe search "water"`, `pe describe scene.patch` or `pe schema.describe Camera` to discover the installed version. `--text` prints a guide as plain text instead of JSON. Prefer the public operations. The engine handles packaging, native/browser WebGPU rendering, and GPU readback.
 
 ## Start or reconnect
 
@@ -285,7 +296,7 @@ For existing work use `pe session.list` and attach. Connect the `psychoengine` M
 
 ## Decide what to load
 
-Use `pe guide start` and `pe guide scripts` for pure-Venom scripting (`pe run *.venom` + `--fuel`), `pe guide gameplay` to add mechanics, `pe guide terrain` for Partitioned 3D Mesh Terrain (GPU erosion, caves/arches/overhangs, pads, switchback roads, rivers, 3D PCG coupling & topo maps), `pe guide materials` for custom programmable materials, WPO vertex displacement and texture baking, `pe guide ui` for JSX and portable styles, `pe guide audio` for procedural and spatial audio, `pe guide animation` for graphs/IK/FBIK/ragdolls, `pe guide navigation` for navmesh/crowds, `pe guide npc` for perception/policies, `pe guide model` to make your own 3D models, `pe guide diagnostics` for live F1 and offline GPU inspection, or `pe guide plugins` to inspect the 22 compiled Venom plugins (`plugins/*`) and pure-Venom kits (`packages/pe-kits/`, `kits/*`). Before acquiring Fab assets, inspect the listing, present its terms and obtain the user’s agreement for the project. Preserve license records through export.
+Use `pe guide start` and `pe guide scripts` for pure-Venom scripting (`pe run *.venom` + `--fuel`), `pe guide gameplay` to add mechanics, `pe guide terrain` for Partitioned 3D Mesh Terrain (GPU erosion, caves/arches/overhangs, pads, switchback roads, rivers, 3D PCG coupling & topo maps), `pe guide materials` for custom programmable materials, WPO vertex displacement and texture baking, `pe guide ui` for JSX and portable styles, `pe guide audio` for procedural and spatial audio, `pe guide animation` for graphs/IK/FBIK/ragdolls, `pe guide navigation` for navmesh/crowds, `pe guide npc` for perception/policies, `pe guide model` to make your own 3D models, `pe guide diagnostics` for live F1 and offline GPU inspection, or `pe guide plugins` to inspect the compiled Venom plugins (`plugins/*`) and pure-Venom kits (`packages/pe-kits/`, `kits/*`). Before acquiring Fab assets, inspect the listing, present its terms and obtain the user’s agreement for the project. Preserve license records through export.
 
 **Architecture rule:** Psychoscript is retired. Keep authoritative gameplay (physics, AI, navigation, audio cues, inventory, UI state) inside confined pure-Venom `@deterministic` modules (`caps: []`, `--fuel`-metered) installed with `script.set` / compiled via `pe-script`, not external browser JS over `embed.mjs`.
 
@@ -328,7 +339,7 @@ Use `pe guide start` and `pe guide scripts` for pure-Venom scripting (`pe run *.
 | Simulate smoke, fire or an explosion | `fluid.build` from a recipe, `fluid.inspect` for views, moments and numbers (`pe guide fluid`, `docs/fluid-studio.md`). Use `fluid.bake` for a film or `volumeEdge` for a 3D `Gas` clip. The `fluids` plugin simulates live flow. |
 | Custom materials, WPO, instances & baking | `material.validate`, `material.set`, `material.instance`, `material.function`, `material.presets`, `material.bake`, `material.inspect`, `material.remove` (`pe guide materials`, `docs/custom-materials.md`) |
 | Blender / glTF / FBX models | `asset.import` (`lightmap: true` for UV2 lightmaps; optional `tools/blender/bake_lightmap_glb.py` helper), `models.prepare`, `models.replace`, `models.swap` (`guide models`, `docs/blender-lightmaps.md`) |
-| First-party compiled Venom plugins (22) | Tier 1 pure-Venom plugin packages under `plugins/*` (zero runtime cost when disabled; stripped targets via `pe build --custom --plugins=...`): `<plugin>.describe`/`configure` for `atmosphere`, `audio`, `cloth`, `crowds`, `destruction`, `fluids`, `vegetation`, `vehicles`, `vfx`; `water.configure`/`ocean.*` for `ocean`; `animation.configure` for `character-animation`; `terrain.*` for `pe-terrain`; `navigation.*`, `npc.*`, `geometry.*` (`pe-pcg`), `ui.*`, `models.*`/`fab.*` (`pe-importers`), `model.*` (`pe-modeler`), `fluid.*` (`pe-fluid-studio`), `scene.bake` (`pe-light-baker`), `sequence.*`/`film.*` (`pe-cinema`), `network.*`. See `pe guide plugins`, `PLUGINS.md`, and `plugins/*/README.md` |
+| First-party compiled Venom plugins | Tier 1 pure-Venom plugin packages under `plugins/*` (zero runtime cost when disabled; stripped targets via `pe build --custom --plugins=...`): `<plugin>.describe`/`configure` for `atmosphere`, `audio`, `cloth`, `crowds`, `destruction`, `fluids`, `vegetation`, `vehicles`, `vfx`; `water.configure`/`ocean.*` for `ocean`; `animation.configure` for `character-animation`; `terrain.*` for `pe-terrain`; `navigation.*`, `npc.*`, `geometry.*` (`pe-pcg`), `ui.*`, `models.*`/`fab.*` (`pe-importers`), `model.*` (`pe-modeler`), `fluid.*` (`pe-fluid-studio`), `scene.bake` (`pe-light-baker`), `sequence.*`/`film.*` (`pe-cinema`), `network.*`. See `pe guide plugins`, `PLUGINS.md`, and `plugins/*/README.md` |
 | Source checkout freshness | Check `checkout.binaryStale`, `checkout.playerStale` and `checkout.nativePlayerStale` in `./pe doctor`; rebuild with `./scripts/build.sh`, `./scripts/wasm.sh web` or `./scripts/native.sh`. A player from other sources than the engine is refused with `outdated_player` |
 
 ## Make 3D models

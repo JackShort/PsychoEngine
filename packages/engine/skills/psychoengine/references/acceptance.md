@@ -2,9 +2,9 @@
 
 Give a new agent this brief, the installed skill, the path to a built engine and an empty work directory. Do not provide the implementation, existing scenes, tests, example solutions or past conversation.
 
-> Build a small original ship crossing a rough sea. Use a curved hull, rigging and six curved sails with at least a 14 by 9 grid per sail panel. Add lanterns and water-driven motion. Capture a named bow camera at tick 160, a four-angle contact sheet and a three-second clip. Change the lighting, measure the image change, then undo it. Leave me the captures, editable Psychoscript and a short account of any friction.
+> Build a small original ship crossing a rough sea. Use a curved hull, rigging and six curved sails with at least a 14 by 9 grid per sail panel. Add lanterns and water-driven motion. Capture a named bow camera at tick 160, a four-angle contact sheet and a three-second clip. Change the lighting, measure the image change, then undo it. Leave me the captures, the editable Venom scripts and a short account of any friction.
 
-Use only the public CLI or MCP, the skill, built-in discovery, text editing for Psychoscript and an image viewer. Let the engine manage builds, rendering and encoding. Keep the original geometry budget. Record any workaround or missing API.
+Use only the public CLI or MCP, the skill, built-in discovery, text editing for Venom and an image viewer. Let the engine manage builds, rendering and encoding. Keep the original geometry budget. Record any workaround or missing API.
 
 Assess the following from the run transcript and artifacts.
 
