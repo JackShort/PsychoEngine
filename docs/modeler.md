@@ -24,7 +24,7 @@ pub fn model() needs { Recipe } {
 pe --session "$SID" model.build --base "$REV" --id cupboard --path recipes/cupboard.venom --key cupboard-1
 ```
 
-Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model scattering`, `model forms`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
+Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model scattering`, `model forms`, `model variants`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
 
 ## Build
 
@@ -39,6 +39,7 @@ Read `pe guide model` for the way to work and `pe guide "model api"` for every f
 | `reference` | Compare the model with a picture, through the camera of a photograph if there is one. |
 | `restore` | Bring one part back from an earlier revision. |
 | `place` | Put the model in the scene with working physics. |
+| `variants` | Make this many more models from the recipe, up to 24. An object takes `count`, `seed`, `prefabs` and `body`. `true` makes the stored ones anew. |
 | `quality` | `draft`, `standard`, `high` or `ultra`. Limits textures to 512, 1024, 2048 or 4096 pixels and sets how much detail the distant version keeps. |
 | `strict` | Refuse to save a model that has a problem. |
 | `author`, `license`, `distribute` | The asset's rights. A new model belongs to the session's actor and may be distributed. A rebuild keeps what was set. |
@@ -157,6 +158,20 @@ let filter = cylinder(0.05, 0.1).lattice(.Gyroid, 0.03, 0.004)
 ```
 
 `blend` melts shapes into one, with a radius for each, `soften` rounds every edge at once, `inflate` grows or shrinks a shape, `lattice` leaves only curved sheets or bars inside it, and `warp` pushes it softly out of shape. Balls, boxes with or without round edges, cylinders, cones, capsules and rings are measured by formula, so the number of their segments does not show, except for prisms and pyramids with 3 or 4. Everything else is measured from its triangles, with the curves that they stand for. The surface comes from a sparse grid that follows it ([Ju et al. 2002](https://doi.org/10.1145/566654.566586)) and gets even triangles, sharp lines where the shape has them, and the names and materials of what it was made from. Cuts, bevels and unions remain exact and don't go through a grid. `guide "model forms"` has every option.
+
+## Variants
+
+A recipe says how far each parameter may vary, and `variants` makes that many models from it:
+
+```venom
+let tall = param("tall", 0.8, min: 0.4, max: 1.4, vary: 0.3)
+let form = param("form", 4.0, min: 0.0, vary: 500.0, step: 1.0).to_u32()
+let mossy = param_flag("mossy", true, vary: true)
+```
+
+`model.build {id: "boulder", variants: 6}` saves `boulder` and `boulder_v1` to `boulder_v6`, each an ordinary recipe model with its own values, and shows all of them in one picture at the same scale. The values come from the `seed`, spread evenly over their ranges, and the first ones stay the same when more are asked for. The shapes of all are made before any textures, so a value that breaks the model is found early.
+
+The scene gets a prefab for each, with its colliders as one fixed body. `spawnPrefab` in a [placement graph](geometry.md#composable-pcg-graphs-geometrypcg) takes them as `prefabs` and chooses one for each point. Everything happens while authoring: a game holds ordinary models and entities. A later build without `variants` leaves them as they are and says so. Building with fewer leaves the surplus models in the project.
 
 ## Inspect
 

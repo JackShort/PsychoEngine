@@ -2,6 +2,66 @@
 /// `scripts/recipe_texts.py` writes this file. Change those, then run it.
 namespace pe_modeler
 
+priv const GUIDE_MODEL_BAKING: str = r###"Give a cheap mesh the look of a detailed one. Rays go inward from every texel of the cheap surface, and what they meet on the detailed one ends up in the cheap one's normal, colour, roughness, metal and light maps.
+
+```json
+{"name":"model.bake","args":{"base":"r_…","id":"statue_game","high":"statue","low":"statue_low","size":2048,"requestKey":"statue-bake"}}
+```
+
+For a cheaper version of the same model you do not need this: `finish(levels: [far(1500, maps: 512)])` makes the mesh, the layout and the maps in one step (guide `model levels`). Bake when the cheap mesh is one you made yourself, or when several detailed models become one.
+
+1. **Both must lie over each other.** `high` is a model, a level of one, a mesh in lists, or a list of up to 8 of these. `low` is any one of them. Neither changes. The result keeps the parts, joints, skin and clips of `low`.
+2. **Look at `rays` and `advice` first**, then at the pictures: detailed, cheap with its maps, and the distance. `worst` names the places where most rays failed, and two of them are in the pictures.
+3. Change what `advice` says and bake again. Usual causes:
+   - `missed`: the cheap surface stands where the detailed model has nothing, or further away than the rays go. Raise `extrude` (outward) and `reach` (inward), both in metres. Without them each place gets half again the gap that is there.
+   - `beyond`: a horn, a strap or a nose sticks out further than the rays start. Raise `extrude`, or give the cheap mesh a few triangles there.
+   - `back`: the detailed model is open or its faces look inward.
+   - `steep`: one flat cheap face stands for a sharp corner. Give the cheap mesh a hard edge or a bevel there.
+   - `layout`: two places share texels. `uv: "new"` lays the cheap mesh out again.
+   - `texels`: the maps are too small for the size at which the model will be seen. `sharpTo` is that size in pixels.
+
+- A normal map bends light, not the outline. Spend triangles on the outline and on what is thicker than a finger, and leave the rest to the map.
+- Keep the normals of the cheap mesh smooth. A hard edge needs a seam in the layout, which `uv: "new"` makes.
+- Parts with equal names in both models go together, so a door does not end up on its frame. `match: false` turns that off.
+- `maps: ["normal"]` keeps the colours of the cheap model. `"ao"` adds the shade that the detailed shape throws on itself. The game already darkens corners that it can see, so use it for depth that is only in the maps.
+- `files: ["curvature", "thickness"]` writes more maps as pictures for a material of your own. Those in metres, or one over metres, have 16 bits and say in `range` what black and white mean.
+- `to: "vertices"` puts the colours into the corners of the mesh and needs no texture. Good for things that stay small or far away. It cannot hold anything smaller than a triangle.
+- `slots` bakes only some materials of the cheap model. Glass, leaves, hair and materials of the project always keep their own."###
+
+priv const GUIDE_MODEL_EXPORT: str = r###"One GLB beneath `dist`, for other programs. It works for recipes and for imported models.
+
+```json
+{"name":"model.export","args":{"id":"chair","path":"dist/chair.glb","budget":{"triangles":20000,"bytes":3000000,"maxTexture":1024},"requestKey":"chair-glb"}}
+```
+
+**Say what the file may hold.** There is no budget unless you give one. With `triangles`, `vertices`, `bytes`, `materials` or `bones` in it, a file that holds more is not written: the error `over_budget` has the excess in `over`, the costliest parts, images and levels in `costs`, and what to try first in `fix`. `maxTexture` is different. It halves larger images until they fit, in the file only. A start for one model, to be shared out if many are on the screen:
+
+| For | triangles | bytes | materials | bones | maxTexture |
+| --- | --- | --- | --- | --- | --- |
+| a web page | 50000 | 3000000 | 4 | 60 | 1024 |
+| a phone, main figure | 15000 | 2000000 | 2 | 60 | 1024 |
+| a phone, small thing | 2000 | 300000 | 1 | 0 | 512 |
+| a PC, main figure | 100000 | 30000000 | 8 | 150 | 2048 |
+| a PC, small thing | 10000 | 5000000 | 3 | 0 | 1024 |
+
+**Read `contents`.** It counts what a reader finds in the file:
+
+- `triangles` and `vertices` as shown, so a mesh that three parts share counts three times. In `stored` it counts once, with the cheaper `levels`.
+- `bytes`: `geometry`, `levels`, `textures` with each of the `images`, `animation`, and `other`, which is text.
+- `mesh`: `flat` triangles without area, `open` edges with one face, `crowded` edges with more than two, and `doubled` triangles that lie on another one and face the same way, which flickers. `worst` names a part for each. Cloth, leaves and cards are open on purpose. A recipe's solids are closed.
+- `uv`: triangles `outside` the image, and the `shared` part of the image that several faces show although it holds painted shadows. `of` names the materials.
+- `texels` for a metre: a twentieth of the surface has fewer than `least`, half has fewer than `middle`. 500 is plenty for a thing in a room, and 1000 for one in the hand. `coarsest` is the material to look at first.
+
+**Too large?** In this order:
+
+1. `level: 1` writes a cheaper version alone, if the recipe has `levels`. `levels: false` leaves them out.
+2. `maxTexture`. Half the edge is about a quarter of the bytes.
+3. `compress: true` packs meshes and clips to about a quarter, and images a little. The reader needs `EXT_meshopt_compression` and `KHR_mesh_quantization`, which most web viewers and this engine have and many editors do not. `compressed.moved` is the most that a point moves, in metres, and never more than 0.00005.
+
+- Surfaces with a map of normals get tangents, so that light bends the same everywhere. `tangents: true` gives them to all surfaces with an image, `false` to none.
+- In a recipe's file every part has `mass` in kilograms and `centerOfMass` in its own space in its `extras`, beside its `joint`.
+- An imported model goes out as the game has it, with its nodes, skins, blend shapes and clips. `level` chooses one of its levels. `notices` says what a file cannot hold, such as wind."###
+
 priv const GUIDE_MODEL_LIBRARY: str = r###"Do not model a bolt, hinge, handle, wheel or pipe yourself. `model.parts {"query": "door handle"}` finds one, with a picture. `model.parts {"entry": "stock.hinge"}` gives its parameters, ranges and the line to copy.
 
 ```venom
@@ -412,11 +472,11 @@ clip(name: str, tracks: Vec<Track>, o: ClipMore = ClipMore {})
 bone(name: str, tail: [f64; 3], o: BoneMore) -> Bone
 rig(bones: Vec<Bone>, o: RigMore = RigMore {})
 
-struct ParamMore { min: f64 = UNSET, max: f64 = UNSET, about: str = "" }
+struct ParamMore { min: f64 = UNSET, max: f64 = UNSET, vary: f64 = UNSET, step: f64 = UNSET, about: str = "" }
 
-struct WordMore { options: Vec<str> = [], about: str = "" }
+struct WordMore { options: Vec<str> = [], vary: bool = false, about: str = "" }
 
-struct FlagMore { about: str = "" }
+struct FlagMore { vary: bool = false, about: str = "" }
 
 struct BudgetMore {
     triangles: u32 = 0

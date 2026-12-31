@@ -130,7 +130,7 @@ A graph declares `{ seed, nodes: [...] }` evaluated in topological order (up to 
 | `filter` | Prune points by `heightRange`, `minSlopeDegrees` / `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths`, `includeRegions`, `excludeRegions`, `excludeTags` + `excludeRadius`, `requireTags`, `clearance`, `spacing`, `density`, and 3D mesh terrain filters (`surfaceMode`, `minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`, `caveInterior`, `overhang`, `terrainMaterial`, `terrainRegion`, `avoidRoads`). |
 | `transform` | Apply deterministic seeded `offset`, `jitterTranslation`, `yawDegrees` / `pitchDegrees` / `rollDegrees`, uniform `scale` range, `alignNormal`, `snapTerrain` (layer-preserving with optional `surfaceMode`), and `addTags`. |
 | `merge` | Union multiple point streams in stable node order. |
-| `spawnPrefab` | Instantiate a declared flat or nested `prefab` (with optional per-node `overrides`, `tags`, and `maxInstances`) at each surviving point. |
+| `spawnPrefab` | Instantiate a declared flat or nested `prefab` (with optional per-node `overrides`, `tags`, and `maxInstances`) at each surviving point. `prefabs` in its place lists several, as names or `{prefab, weight}`, and each point gets one of them. The choice depends on the seed and the point alone, so a point keeps its prefab when others are added or filtered out. `model.build` makes such sets from one recipe: see [variants](modeler.md#variants). |
 
 ## 2D floorplans to 1:1 walkable 3D interiors (`geometry.interior`)
 
