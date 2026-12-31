@@ -8,6 +8,8 @@ priv struct GlbPaint {
     normal:u64
     orm:u64
     glow:Option<u64> = .None
+    /// The packed masks of finish(masks: true), for shaders that know them.
+    masks:Option<u64> = .None
     colour_only:bool = false
 }
 
@@ -86,7 +88,8 @@ priv fn glb_paint(mut out:GlbArchive,set:MeshSet,model:Option<kernel.Model>,limi
                 else { glow = .Some(idx) }
                 ei += 1u64
             }
-            pages.push(GlbPaint{slot:0u32,color,normal,orm,glow})
+            let masks:Option<u64> = if f.masks is .Some(bytes) {.Some(glb_png(mut out,"shapeMasks",bytes,edge,true,limit))} else {.None}
+            pages.push(GlbPaint{slot:0u32,color,normal,orm,glow,masks})
         }
         for p in set.pieces {
             let .Some(kind)=p.coat else {continue}
@@ -178,13 +181,19 @@ priv fn glb_material(mut out:GlbArchive,p:MeshPiece,model:Option<kernel.Model>,p
     } else {.None}
     glb_layers(mut out,mut extensions,finish,spec)
     let extras=Fields.new()
+    let details=Fields.new()
     if spec is .Some(own) && (own.preset is .Some(_) || !own.settings.is_empty() || own.shared is .Some(_)) {
-        let details=Fields.new()
         if own.preset is .Some(name) {details.put("preset",name)}
         details.put("settings",own.settings)
         if own.shared is .Some(name) {details.put("shared",name)}
-        extras.raw("modeler",details.text())
     }
+    if atlas && pages[page].masks is .Some(index) {
+        let named=Fields.new()
+        named.put("index",index)
+        named.put("channels",kernel.finish.MASKS)
+        details.raw("masks",named.text())
+    }
+    if !details.is_empty() {extras.raw("modeler",details.text())}
     if finish.shading is .Some(s) {
         extras.raw("psychoengine","{\"shading\":${s.to_json()},\"version\":1}")
     }

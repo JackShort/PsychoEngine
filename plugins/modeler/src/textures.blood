@@ -73,9 +73,11 @@ priv fn wears_project_material(model:kernel.Model,part:kernel.Part)->bool {
     false
 }
 
+/// Where each triangle lies in the texture and the number of its chart, how many metres the texture is wide, and
+/// the area in it. `alike` says whether two equal parts look the same where they stand and may share a place.
 priv fn model_atlas(
-    model:kernel.Model,settings:Map<str,std.json.Value>,textured:[bool],atlas:Option<u32>,
-)->(Vec<Vec<[[f32;2];3]>>,f64,f64) fails {kernel.Fault} {
+    model:kernel.Model,settings:Map<str,std.json.Value>,textured:[bool],atlas:Option<u32>,alike:|u64,u64|->bool,
+)->(Vec<Vec<[[f32;2];3]>>,Vec<Vec<u32>>,f64,f64) fails {kernel.Fault} {
     let n=model.parts.len()
     let uvs:Vec<Vec<[[f32;2];3]>>=[Vec.new<[[f32;2];3]>() for _ in 0..n]
     let weight=Vec.filled<f64>(n,1.0)
@@ -90,7 +92,7 @@ priv fn model_atlas(
         let part=model.parts[i]
         if !skinned[i] {
             for j in 0..i {
-                if !skinned[j] && weight[i]==weight[j] && same_atlas_part(part,model.parts[j]) {twin[i]=j;break}
+                if !skinned[j] && weight[i]==weight[j] && same_atlas_part(part,model.parts[j]) && alike(i,j) {twin[i]=j;break}
             }
         }
         if twin[i]!=i {continue}
@@ -100,7 +102,7 @@ priv fn model_atlas(
         }
         area+=used*weight[i]*weight[i]
     }
-    if area<=0.0 {return (move uvs,1.0,0.0)}
+    if area<=0.0 {return (move uvs,[],1.0,0.0)}
     let limit=pe_math.libm_exp2(kernel.round(pe_math.libm_log2(kernel.max(std.f64.sqrt(area*1.3)*1.5,1.0e-9))*2.0)*0.5)
     let charts=kernel.check.each(n,1,|i:u64|->Vec<unwrap.Chart> {
         let part=model.parts[i]
@@ -126,17 +128,20 @@ priv fn model_atlas(
     let .Some((density,places))=unwrap.pack(pieces,edge) else {fail crowd}
     let grid=unwrap.GRID.to_f64()
     let j=0u64
+    let numbers:Vec<Vec<u32>>=[[] for _ in 0..n]
     for i in 0..n {
-        if twin[i]!=i {uvs[i]=uvs[twin[i]].clone();continue}
+        if twin[i]!=i {uvs[i]=uvs[twin[i]].clone();numbers[i]=numbers[twin[i]].clone();continue}
         if charts[i].is_empty() {continue}
         // Faces with a material of the project repeat its image in metres, beside those of the atlas.
         uvs[i]=if wears_project_material(model,model.parts[i]) {real_layout(model.parts[i].solid)}
             else {Vec.filled<[[f32;2];3]>(model.parts[i].solid.triangles.len(),[[0.0f32;2];3])}
+        numbers[i]=Vec.filled<u32>(model.parts[i].solid.triangles.len(),0u32)
         for chart in charts[i] {
             let placement=places[j]
             j+=1
             for t in 0..chart.triangles.len() {
                 let index=chart.triangles[t].to_u64()
+                numbers[i][index]=(j-1).to_u32()
                 for k in 0..3u64 {
                     let q=placement.apply(chart.uv[t][k])/grid
                     uvs[i][index][k]=[q.x.to_f32(),(1.0-q.y).to_f32()]
@@ -144,7 +149,7 @@ priv fn model_atlas(
             }
         }
     }
-    (move uvs,grid/kernel.max(density,1.0e-9),mapped_area)
+    (move uvs,move numbers,grid/kernel.max(density,1.0e-9),mapped_area)
 }
 
 priv fn atlas_resolution(model:kernel.Model,area:f64,grade:u32)->u32 {
@@ -249,108 +254,17 @@ pub fn validate_only_selector(model: kernel.Model, only: Option<kernel.finish.On
     fail kernel.Fault.new("unknown_layer", "There is no layer `$target`. Known: ${std.text.join(known, ", ")}.").with_fix(fix)
 }
 
-/// Pre-compiled layer rule clause (eliminates per-texel JSON/string parsing).
-priv struct CompiledRuleClause {
-    is_fallback: bool = false
-    strength: f32 = 1.0f32
-    has_edges: bool = false
-    has_corners: bool = false
-    slope_mode: u8 = 0u8 // 0=none, 1=top, 2=bottom, 3=side, 4=default(up)
-    has_below: bool = false
-    below_y0: f32 = 0.05f32
-    below_w: f32 = 0.1f32
-    has_above: bool = false
-    above_y0: f32 = 0.5f32
-    above_w: f32 = 0.1f32
-    has_height: bool = false
-    has_near: bool = false
-}
-
-priv fn compile_rule_clauses(v: std.json.Value, mut out: Vec<CompiledRuleClause>) {
-    match v {
-        .List { items } => {
-            for ii in 0u64..items.len() {
-                compile_rule_clauses(items[ii], mut out)
-            }
-        }
-        .Object { .. } => {
-            let c = CompiledRuleClause {}
-            if v.get_view("strength") is .Some(.Number { value }) {
-                c.strength = ((try std.num.parse_f64(value.text)).ok() ?? 1.0).to_f32()
-            }
-            if v.get_view("edges") is .Some(_) { c.has_edges = true }
-            if v.get_view("corners") is .Some(_) || v.get_view("cavities") is .Some(_) { c.has_corners = true }
-            if v.get_view("slope") is .Some(sv) {
-                c.slope_mode = match sv {
-                    .Str { value } => if value == "top" { 1u8 } else if value == "bottom" { 2u8 } else { 3u8 }
-                    _ => 4u8
-                }
-            }
-            if v.get_view("below") is .Some(.Number { value }) {
-                c.has_below = true
-                c.below_y0 = ((try std.num.parse_f64(value.text)).ok() ?? 0.05).to_f32()
-                c.below_w = match v.get_view("width") {
-                    .Some(.Number { value: wv }) => ((try std.num.parse_f64(wv.text)).ok() ?? 0.1).to_f32()
-                    _ => 0.1f32
-                }
-            }
-            if v.get_view("above") is .Some(.Number { value }) {
-                c.has_above = true
-                c.above_y0 = ((try std.num.parse_f64(value.text)).ok() ?? 0.5).to_f32()
-                c.above_w = match v.get_view("width") {
-                    .Some(.Number { value: wv }) => ((try std.num.parse_f64(wv.text)).ok() ?? 0.1).to_f32()
-                    _ => 0.1f32
-                }
-            }
-            if v.get_view("height") is .Some(_) { c.has_height = true }
-            if v.get_view("near") is .Some(_) { c.has_near = true }
-            out.push(move c)
-        }
-        _ => {
-            out.push(CompiledRuleClause { is_fallback: true })
-        }
-    }
-}
-
-@inline @deterministic
-priv fn eval_compiled_rule(clauses: [CompiledRuleClause], edge_m: f32, corner_m: f32, height_f: f32, up_m: f32, world_y: f32) -> f32 {
-    let best = 0.0f32
-    for ii in 0u64..clauses.len() {
-        let c = clauses[ii]
-        let val = if c.is_fallback {
-            0.5f32
-        } else {
-            let mask = 0.0f32
-            if c.has_edges { mask = pe_math.f32_max(mask, edge_m) }
-            if c.has_corners { mask = pe_math.f32_max(mask, corner_m) }
-            if c.slope_mode != 0u8 {
-                let s = if c.slope_mode == 1u8 || c.slope_mode == 4u8 { up_m }
-                    else if c.slope_mode == 2u8 { 1.0f32 - up_m }
-                    else { 1.0f32 - std.f32.abs(up_m - 0.5f32) * 2.0f32 }
-                mask = pe_math.f32_max(mask, pe_math.f32_clamp((s - 0.35f32) * 2.0f32, 0.0f32, 1.0f32))
-            }
-            if c.has_below {
-                mask = pe_math.f32_max(mask, pe_math.f32_clamp(1.0f32 - (world_y - c.below_y0) / pe_math.f32_max(c.below_w, 0.01f32), 0.0f32, 1.0f32))
-            }
-            if c.has_above {
-                mask = pe_math.f32_max(mask, pe_math.f32_clamp((world_y - c.above_y0) / pe_math.f32_max(c.above_w, 0.01f32), 0.0f32, 1.0f32))
-            }
-            if c.has_height { mask = pe_math.f32_max(mask, height_f) }
-            if c.has_near { mask = pe_math.f32_max(mask, 0.45f32) }
-            pe_math.f32_clamp(mask * c.strength, 0.0f32, 1.0f32)
-        }
-        if val > best { best = val }
-    }
-    best
-}
-
 priv struct CompiledLayer {
     amount: f32
     uneven: f32
-    has_on: bool
-    on_clauses: Vec<CompiledRuleClause>
-    has_except: bool
-    except_clauses: Vec<CompiledRuleClause>
+    /// 0 has crisp rims, as chipped paint does. 1 thins out, as dust does.
+    soft: f32
+    /// How large the bites in its rims are, in metres.
+    bite: f32
+    /// Where it lies and where it is gone. With neither it covers everything.
+    on: Vec<MaskTerm>
+    except: Vec<MaskTerm>
+    masked: bool
     color_opt: Option<Vec3>
     color_list_fallback: bool
     color_list_vals: [Option<f32>; 3]
@@ -370,15 +284,10 @@ priv struct CompiledMaterial {
     layers: Vec<CompiledLayer>
 }
 
-priv fn compile_materials(model: kernel.Model, only: Option<kernel.finish.Only>) -> (Vec<CompiledMaterial>, u8) {
-    let only_builtin: u8 = match only {
-        .Some(.Mask(mname)) => if mname == "edges" { 1u8 }
-            else if mname == "corners" || mname == "cavities" { 2u8 }
-            else if mname == "height" { 3u8 }
-            else if mname == "slope" { 4u8 }
-            else { 0u8 }
-        _ => 0u8
-    }
+priv fn compile_materials(model: kernel.Model, settings: Map<str, std.json.Value>, only: Option<kernel.finish.Only>, mut plan: MaskPlan) -> Vec<CompiledMaterial> fails { kernel.Fault } {
+    // Those of finish(), for materials that say none of their own.
+    let aged = |key: str| -> f32 { if settings.get_cloned(key) is .Some(v) { (v.as_f64() ?? 0.0).to_f32() } else { 0.0f32 } }
+    let (wear_of_all, dirt_of_all) = (aged("wear"), aged("dirt"))
     let out = Vec.with_capacity<CompiledMaterial>(model.materials.len())
     for k in 0u64..model.materials.len() {
         let mat = model.materials[k]
@@ -393,13 +302,14 @@ priv fn compile_materials(model: kernel.Model, only: Option<kernel.finish.Only>)
         let mortar_color = if preset_kind == 1u8 {
             json_color_linear(mat.settings.get_cloned("mortar"), kernel.preview.hex(0x7c756c))
         } else { kernel.preview.hex(0x7c756c) }
-        let wear = mat_num(mat, "wear", 0.0f32)
-        let dirt = mat_num(mat, "dirt", 0.0f32)
+        let wear = mat_num(mat, "wear", wear_of_all)
+        let dirt = mat_num(mat, "dirt", dirt_of_all)
         let is_base_only = match only {
             .Some(.Layer(lname)) => lname == "${mat.name}.base" || lname == "base"
             _ => false
         }
         let layers = Vec.new<CompiledLayer>()
+        let widest = 0.0f32
         if mat.settings.get_cloned("layers") is .Some(.List { items }) {
             for li in 0u64..items.len() {
                 let layer = items[li]
@@ -408,22 +318,14 @@ priv fn compile_materials(model: kernel.Model, only: Option<kernel.finish.Only>)
                     .Some(.Number { value }) => ((try std.num.parse_f64(value.text)).ok() ?? 1.0).to_f32()
                     _ => 1.0f32
                 }
-                let uneven = match layer.get_view("uneven") {
-                    .Some(.Number { value }) => ((try std.num.parse_f64(value.text)).ok() ?? 0.0).to_f32()
-                    _ => 0.0f32
-                }
-                let has_on = false
-                let on_clauses = Vec.new<CompiledRuleClause>()
-                if layer.get_view("on") is .Some(on_v) {
-                    has_on = true
-                    compile_rule_clauses(on_v, mut on_clauses)
-                }
-                let has_except = false
-                let except_clauses = Vec.new<CompiledRuleClause>()
-                if layer.get_view("except") is .Some(ex_v) {
-                    has_except = true
-                    compile_rule_clauses(ex_v, mut except_clauses)
-                }
+                let at = "Layer \"$lname\" of material \"${mat.name}\""
+                let on = mask_terms(layer, "on", model, at, mut plan, mut widest)?
+                let except = mask_terms(layer, "except", model, at, mut plan, mut widest)?
+                let masked = !on.is_empty() || !except.is_empty()
+                let uneven = f64_arg(layer, "uneven", if masked { 1.0 } else { 0.0 }).to_f32()
+                // Coats chip, and what merely settled thins out.
+                let settled = layer.get_view("preset") is .None && except.is_empty()
+                let soft = f64_arg(layer, "soft", if settled { 1.0 } else { 0.0 }).to_f32()
                 let full_name = "${mat.name}.${lname}"
                 let only_mask_match = match only { .Some(.Mask(t)) => t == lname || t == full_name, _ => false }
                 let only_layer_match = match only { .Some(.Layer(t)) => t == lname || t == full_name, _ => false }
@@ -463,12 +365,14 @@ priv fn compile_materials(model: kernel.Model, only: Option<kernel.finish.Only>)
                     }
                 }
                 layers.push(CompiledLayer {
-                    amount, uneven, has_on, on_clauses: move on_clauses, has_except, except_clauses: move except_clauses,
+                    amount, uneven, soft, bite: 0.03f32, on: move on, except: move except, masked,
                     color_opt, color_list_fallback, color_list_vals, rough_opt, metal_opt, only_mask_match, only_layer_match
                 })
             }
         }
+        // One rhythm for all layers of a material, so that they wear together.
+        if widest > 0.0f32 { for i in 0..layers.len() { layers[i].bite = kernel.single.clamp(widest * 1.3f32, 0.003f32, 0.06f32) } }
         out.push(CompiledMaterial { look, preset_kind, mortar_color, wear, dirt, is_base_only, layers: move layers })
     }
-    (move out, only_builtin)
+    move out
 }

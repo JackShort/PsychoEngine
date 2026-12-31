@@ -1,18 +1,14 @@
 /// The colour of a point, its decals, and the finished textures of a model.
 namespace pe_modeler
 
-/// Evaluate pre-compiled procedural material preset + layers at 3D world point `p` with unit normal `n`.
+/// Evaluate pre-compiled procedural material preset + layers at 3D world point `p`. `site` is what the masks found there.
 @deterministic
 priv fn sample_material_compiled(
     compiled: [CompiledMaterial],
     bare_look: kernel.preview.Look,
-    only_builtin: u8,
     mat_idx: u64,
     p: DVec3,
-    n: DVec3,
-    edge_mask: f32,
-    corner_mask: f32,
-    height_frac: f32,
+    site: MaskSite,
 ) -> (kernel.finish.Raw, f32) {
     let has_mat = mat_idx < compiled.len()
     let look = if has_mat { compiled[mat_idx].look } else { bare_look }
@@ -21,20 +17,9 @@ priv fn sample_material_compiled(
         rough: look.roughness
         metal: look.metal
         height: 0.5f32
-        sky: 1.0f32 - corner_mask * 0.35f32
+        sky: site.sky
         glow: look.glow
     }
-    let up_mask = pe_math.f32_clamp(n.y.to_f32(), 0.0f32, 1.0f32)
-
-    // Handle built-in shape masks immediately if requested.
-    if only_builtin != 0u8 {
-        let v = if only_builtin == 1u8 { edge_mask }
-            else if only_builtin == 2u8 { corner_mask }
-            else if only_builtin == 3u8 { height_frac }
-            else { up_mask }
-        return (kernel.finish.Raw { color: Vec3.splat(v), rough: 0.9f32, metal: 0.0f32, height: 0.5f32, sky: 1.0f32, glow: Vec3.ZERO }, 0.5f32)
-    }
-
     if !has_mat { return (raw, 0.5f32) }
     let mat = compiled[mat_idx]
     let px = p.x.to_f32(); let py = p.y.to_f32(); let pz = p.z.to_f32()
@@ -89,14 +74,9 @@ priv fn sample_material_compiled(
     }
 
     if mat.wear > 0.0f32 {
-        let w = pe_math.f32_clamp(edge_mask * mat.wear, 0.0f32, 1.0f32)
+        let w = worn_share(mat.wear, site, p)
         raw.color = kernel.single.lerp(raw.color, raw.color * 1.25f32 + Vec3.splat(0.06f32), w * 0.5f32)
         raw.rough = pe_math.f32_clamp(raw.rough - w * 0.15f32, 0.05f32, 1.0f32)
-    }
-    if mat.dirt > 0.0f32 {
-        let d = pe_math.f32_clamp((corner_mask * 0.7f32 + (1.0f32 - height_frac) * 0.3f32) * mat.dirt, 0.0f32, 1.0f32)
-        raw.color = kernel.single.lerp(raw.color, kernel.preview.hex(0x282118), d * 0.65f32)
-        raw.rough = pe_math.f32_clamp(raw.rough + d * 0.35f32, 0.05f32, 1.0f32)
     }
 
     if mat.is_base_only { return (raw, h) }
@@ -106,17 +86,11 @@ priv fn sample_material_compiled(
         let n_noise = fbm3(px * 9.0f32 + 7.1f32, py * 9.0f32 + 3.7f32, pz * 9.0f32 + 13.3f32)
         for li in 0u64..mat.layers.len() {
             let layer = mat.layers[li]
-            let cover = if layer.has_on {
-                eval_compiled_rule(layer.on_clauses.view_of(), edge_mask, corner_mask, height_frac, up_mask, py)
-            } else { 1.0f32 }
-            if layer.has_except {
-                let ex = eval_compiled_rule(layer.except_clauses.view_of(), edge_mask, corner_mask, height_frac, up_mask, py)
-                cover = cover * (1.0f32 - ex)
+            let cover = if layer.masked { masked_cover(layer, site, p) } else { layer.amount }
+            if !layer.masked && layer.uneven > 0.0f32 {
+                cover = pe_math.f32_clamp(1.0f32 - layer.uneven * 0.6f32 + n_noise * layer.uneven * 0.9f32, 0.0f32, 1.0f32) * layer.amount
             }
-            if layer.uneven > 0.0f32 {
-                cover = pe_math.f32_clamp(cover * (1.0f32 - layer.uneven * 0.6f32 + n_noise * layer.uneven * 0.9f32), 0.0f32, 1.0f32)
-            }
-            let w = pe_math.f32_clamp(cover * layer.amount, 0.0f32, 1.0f32)
+            let w = pe_math.f32_clamp(cover, 0.0f32, 1.0f32)
             if layer.only_mask_match {
                 return (kernel.finish.Raw { color: Vec3.splat(w), rough: 0.9f32, metal: 0.0f32, height: 0.5f32, sky: 1.0f32, glow: Vec3.ZERO }, 0.5f32)
             }
@@ -138,6 +112,13 @@ priv fn sample_material_compiled(
             raw.rough = raw.rough + (lr - raw.rough) * w
             raw.metal = raw.metal + (lm - raw.metal) * w
         }
+    }
+    if mat.dirt > 0.0f32 {
+        // It settles on whatever coats lie there.
+        let d = dirty_share(mat.dirt, site, p)
+        raw.color = kernel.single.lerp(raw.color, mud_on(raw.color) * (0.75f32 + 0.5f32 * wave_haze(p, 0.012f32, 3, 0.6f32, 42, site.texel)), d)
+        raw.rough = raw.rough + (0.92f32 - raw.rough) * d
+        raw.metal = raw.metal * (1.0f32 - d)
     }
     raw.height = h
     (raw, h)
@@ -242,18 +223,18 @@ priv fn sample_decals_compiled(
     .None
 }
 
-/// Pre-binned textured triangle ready for row-band `SimPool` rasterization.
+/// A textured triangle, ready for the texels of its band of rows.
 priv struct AtlasTri {
     c0: DVec3
     c1: DVec3
     c2: DVec3
     n_local: DVec3
-    n_world: DVec3
     w: kernel.Affine
-    p_mid: DVec3
-    p_half: DVec3
     part_idx: u64
     mat_idx: u64
+    /// Its place in the part, and its chart.
+    t: u64
+    chart: u32
     x0: f32
     y0: f32
     x1: f32
@@ -265,7 +246,37 @@ priv struct AtlasTri {
     max_x: u64
     min_y: u64
     max_y: u64
+    /// How far the surface runs in one texel to the right and one down, in metres.
+    right: Vec3
+    up: Vec3
+    /// How wide a texel is on this part, in metres.
+    texel: f32
 }
+/// How wide a texel is on a part: its area on the model over that in the texture. One triangle alone may be a
+/// sliver that has next to none.
+priv fn part_texel(part: kernel.Part, uvs: [[[f32; 2]; 3]], textured: [bool], edge: f32) -> f32 {
+    let (real, flat) = (0.0f64, 0.0f64)
+    for t in 0..part.solid.triangles.len() {
+        if !textured_face(part, part.solid.owner[t].to_u64(), textured) { continue }
+        let c = uvs[t]
+        flat += std.f32.abs((c[1][1] - c[2][1]) * (c[0][0] - c[2][0]) + (c[2][0] - c[1][0]) * (c[0][1] - c[2][1])).to_f64()
+        real += DVec3.length(part.solid.cross(t))
+    }
+    if flat <= 0.0 { 0.0f32 } else { (std.f64.sqrt(real / flat) / edge.to_f64()).to_f32() }
+}
+/// The shares of the three corners at the middle of a texel.
+@inline @deterministic
+fn AtlasTri.at(t: AtlasTri, x: u64, y: u64) -> [f32; 3] {
+    let (dx, dy) = (x.to_f32() + 0.5f32 - t.x2, y.to_f32() + 0.5f32 - t.y2)
+    let w0 = ((t.y1 - t.y2) * dx + (t.x2 - t.x1) * dy) / t.denom
+    let w1 = ((t.y2 - t.y0) * dx + (t.x0 - t.x2) * dy) / t.denom
+    [w0, w1, 1.0f32 - w0 - w1]
+}
+/// The place in the space of its part.
+@inline @deterministic
+fn AtlasTri.place(t: AtlasTri, at: [f32; 3]) -> Vec3 { kernel.single.of(t.c0 * at[0].to_f64() + t.c1 * at[1].to_f64() + t.c2 * at[2].to_f64()) }
+@inline @deterministic
+fn AtlasTri.face(t: AtlasTri) -> Vec3 { kernel.single.of(t.n_local) }
 
 /// Synthesize procedural PBR textures and UV atlas for `model`, attaching `model.finish`.
 /// Respects `quality_edge` cap, recipe `finish.atlas`, and optional `only` (`Layer` / `Mask`).
@@ -285,16 +296,38 @@ pub fn finish_model(
             model.parts[i].material=.Some(plain)
         }
     }
+    // A mask of the shape is there to look at, so it also covers what a material of the project will paint.
+    let bare_shape=only is .Some(.Mask(mask)) && (for known in SHAPE_MASKS {if known==mask {break true}} else {false})
     let textured:Vec<bool>=[]
     for i in 0..model.materials.len() {
         let m=model.materials[i]
-        textured.push(m.shared is .None && m.family()!=.Eye && m.family()!=.Glass && !model.look(.Some(i.to_u32())).clear())
+        textured.push((m.shared is .None || bare_shape) && m.family()!=.Eye && m.family()!=.Glass && !model.look(.Some(i.to_u32())).clear())
     }
     // Recipe settings use JSON numbers, including the integral spelling 256.0.
     let asked_atlas: Option<u32> = if doc_finish.get_cloned("atlas") is .Some(value) && value.as_f64() is .Some(n) {
         .Some(kernel.clamp(n,256.0,4096.0).to_u32())
     } else {.None}
-    let (uvs,span,area)=model_atlas(model,doc_finish,textured.view_of(),asked_atlas)?
+    let used=Vec.filled<bool>(model.materials.len(),false)
+    for part in model.parts {
+        if part.solid.triangles.is_empty() {continue}
+        for paint in part.paints() {if paint is .Some(m) {used[m.to_u64()]=true}}
+    }
+    // What each material has to know about the shape around it. Most need nothing, and then nothing is measured.
+    let plan=MaskPlan.new()
+    let compiled_mats=compile_materials(model,doc_finish,only,mut plan)?
+    let seen=seen_mask(only,model,mut plan)
+    let packed:Option<[u64;3]> = if only is .None {packed_masks(doc_finish,model,mut plan)} else {.None}
+    let painted=for i in 0..used.len() {if used[i] && textured[i] {break true}} else {false}
+    // The mask that the whole model shows, and with those that go into the texture of masks all that is measured
+    // on every part.
+    let shown=0u32
+    if painted && seen is .Some(k) {shown=1u32<<k.to_u32()}
+    let every=shown
+    if painted && packed is .Some(list) {for k in list {every|=1u32<<k.to_u32()}}
+    let needs=[if used[k] && textured[k] && seen is .None {compiled_mats[k].needs()} else {0u32} for k in 0..used.len()]
+    let marks=Marks.new(model,plan,needs.view_of(),every)
+    let stamps=Map.new<u64,Vec<f32>>()
+    let (uvs,charts,span,area)=model_atlas(model,doc_finish,textured.view_of(),asked_atlas,|i:u64,j:u64|->bool {marks.alike(model,needs.view_of(),every,i,j,mut stamps)})?
     if area<=0.0 {return}
     validate_only_selector(model,only.clone())?
     let wanted=asked_atlas ?? atlas_resolution(model,area,quality_edge)
@@ -302,8 +335,7 @@ pub fn finish_model(
     let edge = 64u64
     while edge * 2u64 <= render_edge.to_u64() { edge *= 2u64 }
 
-    // Pre-compile materials, layers, and decal images once before parallel rasterization.
-    let (compiled_mats, only_builtin) = compile_materials(model, only.clone())
+    // Decode decal images once before parallel rasterization.
     let bare_look = model.look(.None)
     let apply_decals = only is .None
 
@@ -324,10 +356,7 @@ pub fn finish_model(
         }
     }
 
-    let bounds = model.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ONE }
     let world = model.rest()
-    let bmin_y = bounds.min.y
-    let bsize_y = kernel.max(bounds.size().y, 1.0e-6)
     let edge_f32 = edge.to_f32()
     let edge_max_i = edge.to_i64() - 1i64
     let no_mat = compiled_mats.len()
@@ -345,9 +374,7 @@ pub fn finish_model(
         let w = world[pi]
         let p_uvs = uvs[pi]
         if p_uvs.is_empty() { continue }
-        let p_bounds = solid.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ONE }
-        let p_half = p_bounds.size() * 0.5
-        let p_mid = p_bounds.center()
+        let texel = part_texel(part, p_uvs, textured.view_of(), edge_f32)
         for t in 0u64..solid.triangles.len() {
             let own_s = solid.owner[t].to_u64()
             if !textured_face(part, own_s, textured.view_of()) { continue }
@@ -366,18 +393,25 @@ pub fn finish_model(
             let max_y = std.num.clamp(std.f32.ceil(pe_math.f32_max(y0, pe_math.f32_max(y1, y2))).to_i64(), 0i64, edge_max_i).to_u64()
             let c = solid.corners(t)
             let n_local = solid.normal(t)
-            let n_world = kernel.normalize_or(w.vector(n_local), DVec3.Y)
             let mat_idx = match part.paint(own_s) { .Some(m) => m.to_u64(), .None => no_mat }
             let tid = tris.len()
+            // Rounding sends the texels of a sliver far away, so none is taken for more than two of the part's.
+            let across = |a: f32, b: f32| -> Vec3 {
+                let step = kernel.single.of(c[0u64] * a.to_f64() + c[1u64] * b.to_f64() - c[2u64] * (a + b).to_f64())
+                step * kernel.single.min(1.0f32, 2.0f32 * texel / kernel.single.max(step.length(), 1.0e-18f32))
+            }
             tris.push(AtlasTri {
-                c0: c[0u64], c1: c[1u64], c2: c[2u64], n_local, n_world, w, p_mid, p_half,
-                part_idx: pi, mat_idx, x0, y0, x1, y1, x2, y2, denom, min_x, max_x, min_y, max_y
+                c0: c[0u64], c1: c[1u64], c2: c[2u64], n_local, w,
+                part_idx: pi, mat_idx, t, chart: charts[pi][t], texel, x0, y0, x1, y1, x2, y2, denom, min_x, max_x, min_y, max_y
+                right: across((y1 - y2) / denom, (y2 - y0) / denom), up: across((x2 - x1) / denom, (x0 - x2) / denom)
             })
             let b0 = min_y / band_h
             let b1 = max_y / band_h
             for b in b0..=b1 { band_tris[b].push(tid) }
         }
     }
+
+    marks.look(tris.view_of(), band_tris.view_of(), band_h, edge, needs.view_of(), every, quality_edge > 512u32)
 
     // Use `height < 0.0` as the unseen sentinel so a single `raw_buf` carries texels, heights, and coverage.
     let n_texels = edge * edge
@@ -414,17 +448,16 @@ pub fn finish_model(
                     let w0 = (dy_12 * sx_x2 + t0_y) / tri.denom
                     let w1 = (dy_20 * sx_x2 + t1_y) / tri.denom
                     let w2 = 1.0f32 - w0 - w1
-                    if w0 < -0.05f32 || w1 < -0.05f32 || w2 < -0.05f32 { continue }
+                    if w0 < BLEED || w1 < BLEED || w2 < BLEED { continue }
                     let p_loc = tri.c0 * w0.to_f64() + tri.c1 * w1.to_f64() + tri.c2 * w2.to_f64()
                     let p_w = tri.w.point(p_loc)
-                    let dx = if tri.p_half.x > 1.0e-5 { std.f64.abs(p_loc.x - tri.p_mid.x) / tri.p_half.x } else { 0.0 }
-                    let dy = if tri.p_half.y > 1.0e-5 { std.f64.abs(p_loc.y - tri.p_mid.y) / tri.p_half.y } else { 0.0 }
-                    let dz = if tri.p_half.z > 1.0e-5 { std.f64.abs(p_loc.z - tri.p_mid.z) / tri.p_half.z } else { 0.0 }
-                    let near_axes = (if dx > 0.85 { 1.0f32 } else { 0.0f32 }) + (if dy > 0.85 { 1.0f32 } else { 0.0f32 }) + (if dz > 0.85 { 1.0f32 } else { 0.0f32 })
-                    let edge_m = pe_math.f32_clamp((near_axes - 1.0f32) * 0.7f32, 0.0f32, 1.0f32)
-                    let corner_m = pe_math.f32_clamp((1.0f32 - edge_m) * (1.0f32 - ((p_w.y - bmin_y) / bsize_y).to_f32()) * 0.5f32, 0.0f32, 1.0f32)
-                    let h_frac = kernel.clamp((p_w.y - bmin_y) / bsize_y, 0.0, 1.0).to_f32()
-                    let (sample, sh) = sample_material_compiled(mats_view, bare_look, only_builtin, tri.mat_idx, p_w, tri.n_world, edge_m, corner_m, h_frac)
+                    let need = shown | (if tri.mat_idx < needs.len() { needs[tri.mat_idx] } else { 0u32 })
+                    let site = if need == 0u32 { MaskSite.NONE } else { marks.read(tri, px, py, [w0, w1, w2], need) }
+                    if seen is .Some(k) {
+                        band_out[row_off + px] = kernel.finish.Raw { color: Vec3.splat(site.marks[k]), rough: 0.9f32, metal: 0.0f32, height: 0.5f32, sky: 1.0f32, glow: Vec3.ZERO }
+                        continue
+                    }
+                    let (sample, sh) = sample_material_compiled(mats_view, bare_look, tri.mat_idx, p_w, site)
                     if has_decals {
                         if sample_decals_compiled(p_decals, p_loc, tri.n_local, imgs_view) is .Some((dc, dr, dm, dg, da)) {
                             sample.color = kernel.single.lerp(sample.color, dc, da)
@@ -484,7 +517,7 @@ pub fn finish_model(
         coats: move coats
         texel: texel_m
         wanted
-        masks: .None
+        masks: if packed is .Some(list) { .Some(marks.pack(list, tris_view, band_tris.view_of(), band_h, edge)) } else { .None }
         brush: .None
         idle: []
         fine: []
