@@ -11,8 +11,9 @@ Regional weather for a game: wind, gusts, rain, snow, hail, clouds, lightning an
 ## Examples
 
 - [use.venom](examples/use.venom) starts rain and reads the weather at one point.
+- [weather.venom](examples/weather.venom) lets the front of the `harbour` preset cross a pier, with lightning at the press of a key and thunder that arrives later.
 
-Run it with `script.run` in a blank project.
+Run them with `script.run` in a blank project.
 
 [METHODS.md](METHODS.md) lists every method with its ranges.
 
