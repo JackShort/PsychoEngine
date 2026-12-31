@@ -180,13 +180,62 @@ pub fn levels_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { p
             let .Str{value}=items[i] else { fail pe_plugin.refused("invalid_request", "`ids` is a list of model ids.", "{}") }
             ids.push(value.clone())
         }
-        ask_models(mut ctx,ids)?
         let rows=Vec.with_capacity<str>(ids.len())
-        for id in ids {rows.push(levels_of(mut ctx,args,id)?)}
+        for id in ids {rows.push(levels_once(mut ctx,args,id)?)}
         return "{\"models\":[${std.text.join(rows,",")}]}"
     }
-    let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.levels needs `id` or `ids`.", "{}") }
+    if args.get_view("all") is .Some(_) {return levels_of_all(mut ctx,args)?}
+    let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.levels needs `id`, `ids` or `all`.", "{}") }
     levels_of(mut ctx,args,id)?
+}
+
+/// One model of several. Its work is done once, however often the command starts again for the others.
+priv fn levels_once(mut ctx:pe_plugin.AuthorCtx,args:std.json.Value,id:str)->str fails {pe_plugin.PluginError} {
+    if ctx.finished_as(id) is .Some(row) {return row}
+    let row=levels_of(mut ctx,args,id)?
+    ctx.finish(id,row)
+    row
+}
+
+/// Every model of the project that has no levels yet, the largest first. One that takes none is named with
+/// the reason and stops nothing.
+priv fn levels_of_all(mut ctx:pe_plugin.AuthorCtx,args:std.json.Value)->str fails {pe_plugin.PluginError} {
+    if !bool_arg(args,"all",false) {fail pe_plugin.refused("invalid_request","`all` is true or left out.","{}")}
+    let waiting=Vec.new<(u64,str)>()
+    for i in 0..ctx.asset_records.len() {
+        let .Some(asset)=(try std.json.Value.parse(ctx.asset_records.val(i))).ok() else {continue}
+        if text_arg(asset,"format")!=.Some("model") {continue}
+        if asset.get_view("settings") is .Some(settings) {
+            if settings.get_view(RECORD_FIELD) is .Some(_) {continue}
+            if settings.get_view("levels") is .Some(_) {continue}
+        }
+        waiting.push((u64_arg(asset,"bytes",0),ctx.asset_records.keys_view()[i].clone()))
+    }
+    waiting.sort_by {a,b=>match unwrap.u64_cmp(b.0,a.0) {.Equal=>a.1.cmp(b.1),other=>other}}
+    let most=u64_arg(args,"most",waiting.len())
+    let rows=Vec.new<str>()
+    let refused=Vec.new<str>()
+    for i in 0..std.num.min(most,waiting.len()) {
+        let id=waiting[i].1.clone()
+        if ctx.finished_as("refused $id") is .Some(row) {refused.push(row);continue}
+        match try levels_once(mut ctx,args,id) {
+            .Ok(row)=>rows.push(row.clone())
+            .Err(.Refused{message,..})=>{
+                let row=Fields.new()
+                row.put("id",id)
+                row.put("why",message)
+                refused.push(row.text())
+                ctx.finish("refused $id",refused[refused.len()-1])
+            }
+            .Err(.Waiting)=>fail pe_plugin.PluginError.Waiting
+            .Err(_)=>fail pe_plugin.refused("levels_failed","`$id` could not be read.","{}")
+        }
+    }
+    let out=Fields.new()
+    out.raw("models","[${std.text.join(rows,",")}]")
+    if !refused.is_empty() {out.raw("refused","[${std.text.join(refused,",")}]")}
+    out.put("left",waiting.len()-std.num.min(most,waiting.len()))
+    out.text()
 }
 
 priv fn levels_of(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, id: str) -> str fails { pe_plugin.PluginError } {

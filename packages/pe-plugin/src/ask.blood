@@ -4,7 +4,8 @@
 /// [[AuthorCtx.record]], [[AuthorCtx.file]], [[AuthorCtx.file_bytes]], [[AuthorCtx.stored]] or
 /// [[AuthorCtx.script]]. When the host has not answered yet, the command ends there with
 /// `PluginError.Waiting`, and the host calls it again with the answer. So a command asks first and does
-/// its slow work after that. What it writes counts only when it has come to its end.
+/// its slow work after that. A command that goes through many assets calls [[AuthorCtx.finish]] after each,
+/// so that it does none of them twice. What it writes counts only when it has come to its end.
 namespace pe_plugin
 
 @derive(Eq, Show)
@@ -64,7 +65,10 @@ priv fn AuthorCtx.told_text(mut ctx: AuthorCtx, move ask: Ask) -> Option<str> fa
 
 /// A record of the project, or none. The command's own changes count.
 pub fn AuthorCtx.record(mut ctx: AuthorCtx, path: str) -> Option<str> fails { PluginError } {
-    for c in ctx.changed { if c.path == path { return c.text.clone() } }
+    for i in 0u64..ctx.changed.len() {
+        let c: view Change = ctx.changed[ctx.changed.len() - 1u64 - i]
+        if c.path == path { return c.text.clone() }
+    }
     if !ctx.asset_records.is_empty() && path.starts_with("assets/") && path.ends_with(".asset.json") && path.len()>18u64 {
         return ctx.asset_records.get_cloned(path[7u64..path.len()-11u64])
     }
@@ -126,7 +130,8 @@ pub fn AuthorCtx.write(mut ctx: AuthorCtx, path: str, text: str) { ctx.change(pa
 pub fn AuthorCtx.remove(mut ctx: AuthorCtx, path: str) { ctx.change(path, .None) }
 
 priv fn AuthorCtx.change(mut ctx: AuthorCtx, path: str, move text: Option<str>) {
-    for i in 0u64..ctx.changed.len() {
+    // What a finished part wrote stays as it is, since this part may start again.
+    for i in ctx.changed_done..ctx.changed.len() {
         if ctx.changed[i].path == path { ctx.changed[i].text = move text; return }
     }
     ctx.changed.push(Change { path: path.clone(), text: move text })
@@ -143,10 +148,38 @@ pub fn AuthorCtx.keep(mut ctx: AuthorCtx, format: str, move bytes: Vec<u8>) -> s
 /// What the command waits for. For the host.
 pub fn AuthorCtx.take_open(mut ctx: AuthorCtx) -> Option<Ask> { ctx.open.take() }
 
-/// Tell the answer and forget what the unfinished command wrote. For the host.
+/// Tell the answer and forget what the unfinished part of the command wrote. For the host.
 pub fn AuthorCtx.answer(mut ctx: AuthorCtx, move ask: Ask, move answer: Answer) {
     ctx.asked.push(move ask)
     ctx.answers.push(move answer)
-    ctx.changed.clear()
-    ctx.kept.clear()
+    ctx.changed.truncate(ctx.changed_done)
+    ctx.kept.truncate(ctx.kept_done)
+}
+
+/// Notes that the part `key` of the work is done, and in `text` what the command needs to know of it when it
+/// starts again. What the part wrote and kept stays. All that the command was told is let go, so that one
+/// over many assets holds the data of one at a time.
+pub fn AuthorCtx.finish(mut ctx: AuthorCtx, key: str, text: str) {
+    ctx.finished.push((key.clone(), text.clone()))
+    ctx.changed_done = ctx.changed.len()
+    ctx.kept_done = ctx.kept.len()
+    ctx.asked.clear()
+    ctx.answers.clear()
+}
+
+/// What [[AuthorCtx.finish]] noted for a part, or none if it is still to be done.
+pub fn AuthorCtx.finished_as(ctx: AuthorCtx, key: str) -> Option<str> {
+    for part in ctx.finished { if part.0 == key { return .Some(part.1.clone()) } }
+    .None
+}
+
+/// How many parts are done. For the host, which allows each its own questions.
+pub fn AuthorCtx.parts_done(ctx: AuthorCtx) -> u64 { ctx.finished.len() }
+
+/// The files of finished parts, for the host to store before it answers. Those of the unfinished part are
+/// forgotten, as with an answer.
+pub fn AuthorCtx.take_done(mut ctx: AuthorCtx) -> Vec<KeptFile> {
+    ctx.kept.truncate(ctx.kept_done)
+    ctx.kept_done = 0u64
+    std.mem.replace(mut ctx.kept, [])
 }
