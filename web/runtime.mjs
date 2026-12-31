@@ -2202,7 +2202,9 @@ async function recover(e,request){
    // What fails on a lost device can give any reason.
    const reason = renderer&&graphics?.lost?'device_lost: '+graphics.lost:message(e)
    const at=performance.now()
-   const action=g?GpuPolicy.recover(reason,!!e?.final,!!e?.unavailable,opened,recoveryCount,at-lastLoss):0
+   // A program that stopped on an error of its own takes no more calls. The page still needs the reason.
+   let action=0
+   try{if(g)action=GpuPolicy.recover(reason,!!e?.final,!!e?.unavailable,opened,recoveryCount,at-lastLoss)}catch{}
    if(action===1){
        // Nothing was playable yet, so nothing needs saving or restoring. One
        // new start tells a crash from a device that cannot run the game. The
@@ -2240,8 +2242,12 @@ function fatal(reason){
    if(typeof closeEnhancedInput==='function')closeEnhancedInput()
    if(typeof videoSurfaces!=='undefined')videoSurfaces?.dispose()
    saveOpening.leave()
-   if (g) {try {checkpoint('recovery')}catch{}}
-   send('error',{reason,tick:g?.tick()??0})
+   let tick=0
+   if(g){
+       try{checkpoint('recovery')}catch{}
+       try{tick=g.tick()}catch{}
+   }
+   send('error',{reason,tick})
 }
 let work=Promise.resolve()
 // Run `step` between two messages.

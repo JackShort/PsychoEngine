@@ -181,6 +181,20 @@ fill:
     return ir + "\n" + threads_ll.read_text(encoding="utf-8")
 
 
+def lock_per_thread(ir):
+    # Venom's entry lock says that this instance is running Venom code. A second entry stops the
+    # program for good. Every thread has an instance of its own, but they all share one memory.
+    # As a plain global the lock would take a worker's call for a second entry of the main thread.
+    row = "@__blood_wasm_latch = "
+    if row not in ir:
+        return ir
+    ir, count = re.subn(rf"^({row}(?:external )?(?:hidden )?)(?:thread_local )?global i32\b",
+                        r"\1thread_local global i32", ir, flags=re.M)
+    if count != ir.count(row):
+        raise ValueError("unexpected Venom WebAssembly ABI for the entry lock")
+    return ir
+
+
 def scoped_batches(ir):
     # Keep Venom in charge of slice addressing, checked bounds and invocation
     # of the typed closure. Reuse the compiler's original function for each
@@ -254,6 +268,7 @@ declare hidden i8 @pe_thread_settle()
 
 def lower(ir):
     ir = ir.replace('"target-features"="+simd128', '"target-features"="+atomics,+simd128')
+    ir = lock_per_thread(ir)
     if "define private noalias ptr @__blood_wasm_alloc(" in ir:
         return lock_runtime(ir)
     ir = scoped_batches(ir)

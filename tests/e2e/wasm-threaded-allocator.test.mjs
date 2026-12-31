@@ -463,6 +463,17 @@ function instantiate(mod = wasmO3Mod, pages = minPagesO3) {
   return {memory, e}
 }
 
+// More instances over the memory of `e`, as threads have them.
+function beside(memory, e, count, mod = wasmO3Mod) {
+  return allocWorkerStacks(e, count).map(({stack, tls, role}) => {
+    const other = new WebAssembly.Instance(mod, {env: {memory}}).exports
+    other.__stack_pointer.value = stack
+    other.__wasm_init_tls(tls)
+    other.pe_thread_lane(role)
+    return other
+  })
+}
+
 function allocWorkerStacks(e, count) {
   const stacks = []
   const tlsSize = Math.max(16, e.__tls_size.value)
@@ -892,15 +903,16 @@ test('memory settles when most of the blocks go and others come, again and again
 
 test('a second free traps wherever the block lies, and the heap stays open for the others', async () => {
   for (const size of [8, 64, 488, 2000, 8192, 20000, 65536, 100000]) {
-    // In the thread's cache or the heap.
-    const own = instantiate()
-    const p = own.e.t_malloc(size) >>> 0
-    own.e.t_free(p)
-    assert.throws(() => own.e.t_free(p), WebAssembly.RuntimeError, `second free of ${size} bytes`)
-    assert.throws(() => own.e.t_realloc(p, size * 2), WebAssembly.RuntimeError, `realloc of ${size} freed bytes`)
-    const again = own.e.t_malloc(300000) >>> 0
-    assert.ok(again && own.e.t_malloc(size) >>> 0, 'a trap must not leave the heap locked')
-    own.e.t_free(again)
+    // In the thread's cache or the heap. A thread that trapped takes no more calls.
+    const {memory, e} = instantiate()
+    const [second, third] = beside(memory, e, 2)
+    const p = e.t_malloc(size) >>> 0
+    e.t_free(p)
+    assert.throws(() => e.t_free(p), WebAssembly.RuntimeError, `second free of ${size} bytes`)
+    assert.throws(() => second.t_realloc(p, size * 2), WebAssembly.RuntimeError, `realloc of ${size} freed bytes`)
+    const again = third.t_malloc(300000) >>> 0
+    assert.ok(again && third.t_malloc(size) >>> 0, 'a trap must not leave the heap locked')
+    third.t_free(again)
   }
   // On a shelf, freed again by another thread.
   const {memory, e} = instantiate()
