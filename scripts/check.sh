@@ -72,6 +72,7 @@ load_workspace() {
 
 # Fails on every lint error, and on a warning in targets/, pe-verify, pe-examples and pe-kits, from the JSON report $1
 # of `venom lint`. With a second argument it names the warnings elsewhere, which older code still has.
+# It leaves swallowed errors to check-perf-guards.py, which holds each package to a cap.
 strict_lint() {
   python3 -B - "$@" <<'PY'
 import json, sys
@@ -79,12 +80,13 @@ from pathlib import Path
 
 data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 strict_prefixes = ("targets/", "packages/pe-verify/", "packages/pe-examples/", "packages/pe-kits/")
+capped_rules = ("silent_catch", "empty_catch_swallow")
 if "findings" not in data:
     sys.exit(f"error: venom lint gave no report: {data.get('message', '')}")
 bad, known = [], []
 for f in data.get("findings", []):
     sev = f.get("severity", "")
-    if sev not in ("error", "warning"):
+    if sev not in ("error", "warning") or (sev == "warning" and f.get("rule") in capped_rules):
         continue
     span = f.get("span") or {}
     fp = str(span.get("file", "")).replace("\\", "/")
@@ -324,6 +326,7 @@ run_changed() {
         exit "$lint_rc"
       fi
       strict_lint "$changed_dir/lint.json" show
+      python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --show-swallowed-errors "$changed_dir/lint.json"
     fi
 
     echo "==> [changed] static perf & structural guards"

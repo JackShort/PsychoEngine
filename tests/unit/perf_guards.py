@@ -2,6 +2,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,6 +24,35 @@ class LintReport(unittest.TestCase):
     def test_a_report_without_findings_passes(self):
         said = {"schema_version": 1, "count": 0, "errors": 0, "warnings": 0, "advice": 0, "findings": []}
         self.assertTrue(guards.guard_venom_lint(ROOT, lint_data=said)["ok"])
+
+    def test_a_swallowed_error_above_the_cap_names_its_added_line(self):
+        def git(*args):
+            subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@example.com", *args], check=True, capture_output=True)
+
+        with tempfile.TemporaryDirectory(prefix="pe-swallowed-") as tmp, \
+                patch.dict(guards.SWALLOWED_ERRORS_BY_PKG, {"packages/world": 1}):
+            old = Path(tmp) / "packages/world/src/old.blood"
+            old.parent.mkdir(parents=True)
+            old.write_text("a\nb\n", encoding="utf-8")
+            git("init", "-q")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            old.write_text("a\nb\nc\n", encoding="utf-8")
+            (old.parent / "fresh.blood").write_text("a\n", encoding="utf-8")
+
+            def report(*sites):
+                rows = [{"rule": "silent_catch", "severity": "warning", "message": "drops the failure",
+                         "span": {"file": f"packages/world/src/{name}.blood", "line": line}} for name, line in sites]
+                return guards.guard_venom_lint(Path(tmp), lint_data={"warnings": len(rows), "findings": rows})
+
+            self.assertTrue(report(("old", 1))["ok"])
+            bad = report(("old", 1), ("old", 3), ("fresh", 1))
+            self.assertFalse(bad["ok"])
+            said = bad["violations"][0]["message"]
+            self.assertIn("3 > cap 1", said)
+            self.assertIn("old.blood:3", said)
+            self.assertIn("fresh.blood:1", said)
+            self.assertNotIn("old.blood:1", said)
 
     def test_every_venom_has_its_own_store(self):
         with patch.dict(os.environ):
