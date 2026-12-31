@@ -2,7 +2,17 @@
 ///
 /// The files of an export can all be right while the game stops before its first picture. So the folder is
 /// opened in a browser without a window, its start button is pressed and the game runs for some seconds.
+/// Supports live WGSL shader overrides (`--shader`), timed screenshots (`--at`), and per-pass GPU timings.
 namespace engine
+
+/// A single live WGSL shader override loaded from disk and injected into WebGPU during `pe verify --play`.
+@derive(Eq, Show)
+pub struct ShaderOverride {
+    /// Path to the replacement `.wgsl` file on disk.
+    pub path: str
+    /// Optional explicit target label, shader stem, or repo `.wgsl` path (`--shader target=path`).
+    pub target: Option<str> = .None
+}
 
 pub struct ExportPlay {
     /// The exported folder
@@ -12,30 +22,523 @@ pub struct ExportPlay {
     pub start: Option<str> = .None
     /// Where pictures of the menu and of the running game go. Nothing for none.
     pub pictures: Option<str> = .None
+    /// Live WGSL shader overrides applied in the browser without rebuilding the export.
+    pub shaders: Vec<ShaderOverride> = []
+    /// Timestamps in seconds after gameplay starts at which to save `at-<sec>s.png` captures.
+    pub capture_at: Vec<f64> = []
 }
 
-/// What came of it, as JSON, and whether the game ran without an error.
-pub fn ExportPlay.run(play: ExportPlay, engine_home: str) -> Result<(str, bool), EngineFault>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if play.seconds < 3u64 || play.seconds > 600u64 { return .Err(EngineFault.new("invalid_request", "choose 3 to 600 seconds")) }
-    let folder = std.sys.Fs.resolve(play.folder) catch { _ => return .Err(EngineFault.new("verify_failed", "cannot open '${play.folder}'")) }
-    let manifest = std.sys.Fs.read_text("${folder}/manifest.json") catch { _ => return .Err(EngineFault.new("verify_failed", "missing manifest.json in '${folder}'")) }
-    let build = j_req_str(parse_json_obj(manifest)?, "build")?
-    let home = std.sys.Fs.resolve(engine_home) catch { _ => engine_home.clone() }
+priv struct PreparedShaderOverride {
+    name: str
+    path: str
+    targets: Vec<str>
+    explicit_target: bool
+    code: str
+    original_code: Option<str>
+}
 
-    let start = match play.start { .Some(id) => ",\"start\":${std.json.encode<str>(check_id(id)?)}", .None => "" }
-    let input = parse_json_obj("{\"operation\":\"export.play\",\"args\":{\"build\":${std.json.encode<str>(build)},\"seconds\":${play.seconds},\"width\":1280,\"height\":720${start}}}")?
-    let work = work_folder(.None, "play")
-    defer { let _ = try std.sys.Fs.remove_tree(work) }
-    let report = run_browser_harness(home, folder, "", work, input)?
+priv const MAX_CAPTURE_AT_COUNT: u64 = 64u64
+priv const MAX_SHADER_OVERRIDE_COUNT: u64 = 64u64
 
-    let runs = j_opt_str(report, "verdict") == .Some("pass")
-    let jb = JsonOut.with_capacity(512u64)
-    jb.push_raw("{\"path\":"); jb.push_str(folder)
-    for key in ["build", "verdict", "reason", "failed", "errors", "external", "firstPlayableMs", "ticks", "framesPerSecond", "browser", "adapter"] {
-        if report.get_view(key) is .Some(v) { jb.push_raw(",\"${key}\":${std.json.encode<std.json.Value>(v.to_owned())}") }
+/// Parses `--shader <path>` or `--shader <target>=<path>` into a `ShaderOverride`.
+pub fn ShaderOverride.parse(spec: str) -> Result<ShaderOverride, EngineFault> {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return .Err(EngineFault.new("invalid_request", "expected a shader path or target=path for --shader"))
     }
-    if play.pictures is .Some(place) {
+    match split_once_byte(trimmed, 61u8) {
+        .Some((raw_target, raw_path)) => {
+            let t = raw_target.trim()
+            let p = raw_path.trim()
+            if t.is_empty() || p.is_empty() {
+                return .Err(EngineFault.new("invalid_request", "expected target=path for --shader, not '${spec}'"))
+            }
+            .Ok(ShaderOverride { path: p.clone(), target: .Some(t.clone()) })
+        }
+        .None => .Ok(ShaderOverride { path: trimmed.clone(), target: .None })
+    }
+}
+
+priv fn take_flag_value(args: [str], flag_name: str, inline: Option<str>, idx: u64) -> Result<(str, u64), EngineFault> {
+    match inline {
+        .Some(v) => .Ok((v.clone(), idx + 1u64))
+        .None => {
+            if idx + 1u64 >= args.len() {
+                return .Err(EngineFault.new("invalid_request", "missing value for ${flag_name}"))
+            }
+            .Ok((args[idx + 1u64].clone(), idx + 2u64))
+        }
+    }
+}
+
+/// Parses `pe verify --play` CLI arguments into an `ExportPlay`.
+/// Accepts optional leading `"verify"`, positional `[dir]` (default `"dist/web"`),
+/// `--seconds N`, `--start ID`, `--pictures DIR`, repeatable `--shader [target=]path`,
+/// and repeatable/comma-separated `--at sec[,sec...]`.
+pub fn ExportPlay.parse_args(args: [str]) -> Result<ExportPlay, EngineFault> {
+    let folder = "dist/web"
+    let has_folder = false
+    let seconds: u64 = 5u64
+    let start: Option<str> = .None
+    let pictures: Option<str> = .None
+    let shaders: Vec<ShaderOverride> = []
+    let capture_at: Vec<f64> = []
+
+    let i: u64 = if !args.is_empty() && args[0u64] == "verify" { 1u64 } else { 0u64 }
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--play" || arg == "--pretty" || arg == "--json" {
+            i += 1u64
+            continue
+        }
+        if !arg.starts_with("--") {
+            if has_folder {
+                return .Err(EngineFault.new("invalid_request", "unexpected extra path '${arg}' for verify --play"))
+            }
+            folder = arg.clone()
+            has_folder = true
+            i += 1u64
+            continue
+        }
+        let (flag, inline_val): (str, Option<str>) = match split_once_byte(arg, 61u8) {
+            .Some((k, v)) => (k, .Some(v))
+            .None => (arg.clone(), .None)
+        }
+        if flag == "--seconds" {
+            let (text, next_i) = take_flag_value(args, flag, inline_val, i)?
+            seconds = std.num.parse_u64(text) catch {
+                _ => return .Err(EngineFault.new("invalid_request", "expected a number of seconds, not '${text}'"))
+            }
+            i = next_i
+        } else if flag == "--start" {
+            let (text, next_i) = take_flag_value(args, flag, inline_val, i)?
+            if text.trim().is_empty() { return .Err(EngineFault.new("invalid_request", "expected a start node ID for --start")) }
+            start = .Some(text)
+            i = next_i
+        } else if flag == "--pictures" {
+            let (text, next_i) = take_flag_value(args, flag, inline_val, i)?
+            if text.trim().is_empty() { return .Err(EngineFault.new("invalid_request", "expected a directory path for --pictures")) }
+            pictures = .Some(text)
+            i = next_i
+        } else if flag == "--shader" {
+            let (text, next_i) = take_flag_value(args, flag, inline_val, i)?
+            shaders.push(ShaderOverride.parse(text)?)
+            i = next_i
+        } else if flag == "--at" {
+            let (text, next_i) = take_flag_value(args, flag, inline_val, i)?
+            parse_at_list(text, mut capture_at)?
+            i = next_i
+        } else {
+            return .Err(EngineFault.new("invalid_request", "unknown option '${arg}' for verify --play"))
+        }
+    }
+
+    if seconds < 3u64 || seconds > 600u64 {
+        return .Err(EngineFault.new("invalid_request", "choose 3 to 600 seconds"))
+    }
+    let normalized_at = normalize_capture_at(capture_at.view_of(), seconds)?
+    if shaders.len() > MAX_SHADER_OVERRIDE_COUNT {
+        return .Err(EngineFault.new("invalid_request", "at most ${MAX_SHADER_OVERRIDE_COUNT} --shader overrides are supported"))
+    }
+    .Ok(ExportPlay { folder, seconds, start, pictures, shaders: move shaders, capture_at: move normalized_at })
+}
+
+priv fn parse_at_list(raw: str, mut out: Vec<f64>) -> Result<(), EngineFault> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(EngineFault.new("invalid_request", "expected one or more seconds for --at"))
+    }
+    let rest = trimmed
+    while true {
+        let (part, more): (str, Option<str>) = match split_once_byte(rest, 44u8) {
+            .Some((a, b)) => (a, .Some(b))
+            .None => (rest.clone(), .None)
+        }
+        let tok = part.trim()
+        if tok.is_empty() {
+            return .Err(EngineFault.new("invalid_request", "empty timestamp in --at '${raw}'"))
+        }
+        let sec = std.num.parse_f64(tok) catch {
+            _ => return .Err(EngineFault.new("invalid_request", "expected seconds in --at, not '${tok}'"))
+        }
+        if !std.f64.is_finite(sec) || sec < 0.0 {
+            return .Err(EngineFault.new("invalid_request", "capture time '${tok}' must be a non-negative number of seconds"))
+        }
+        out.push(sec)
+        match more {
+            .Some(next_rest) => { rest = next_rest }
+            .None => break
+        }
+    }
+    .Ok(())
+}
+
+/// Validates, sorts ascending, and deduplicates `capture_at` timestamps against `seconds`.
+pub fn normalize_capture_at(raw: [f64], seconds: u64) -> Result<Vec<f64>, EngineFault> {
+    if raw.len() > MAX_CAPTURE_AT_COUNT {
+        return .Err(EngineFault.new("invalid_request", "at most ${MAX_CAPTURE_AT_COUNT} timed --at captures are supported"))
+    }
+    let max_sec = seconds.to_f64()
+    let sorted = Vec.with_capacity<f64>(raw.len())
+    for i in 0u64..raw.len() {
+        let t = raw[i]
+        if !std.f64.is_finite(t) || t < 0.0 {
+            return .Err(EngineFault.new("invalid_request", "capture time must be between 0 and ${seconds} seconds"))
+        }
+        if t > max_sec {
+            return .Err(EngineFault.new("invalid_request", "capture time ${pe_codec.fmt_f64_shortest(t)}s exceeds --seconds ${seconds} (increase --seconds or lower --at)"))
+        }
+        // Insertion sort ascending
+        sorted.push(t)
+        let j = sorted.len() - 1u64
+        while j > 0u64 && sorted[j - 1u64] > sorted[j] {
+            let tmp = sorted[j - 1u64]
+            sorted[j - 1u64] = sorted[j]
+            sorted[j] = tmp
+            j -= 1u64
+        }
+    }
+    // Deduplicate timestamps within 0.5 ms (same `at-<sec>s.png` label)
+    let dedup = Vec.with_capacity<f64>(sorted.len())
+    for i in 0u64..sorted.len() {
+        let t = sorted[i]
+        if dedup.is_empty() || (t - dedup[dedup.len() - 1u64]) >= 0.0005 {
+            dedup.push(t)
+        }
+    }
+    .Ok(move dedup)
+}
+
+priv fn push_unique_str(mut list: Vec<str>, s: str) {
+    let t = s.trim()
+    if t.is_empty() { return }
+    for i in 0u64..list.len() {
+        if list[i] == t { return }
+    }
+    list.push(t.clone())
+}
+
+priv fn strip_wgsl_ext(s: str) -> str {
+    let lower = ascii_lower(s)
+    if lower.ends_with(".wgsl") { s[0u64..s.len() - 5u64].clone() } else { s.clone() }
+}
+
+priv fn ensure_wgsl_ext(s: str) -> str {
+    if ascii_lower(s).ends_with(".wgsl") { s.clone() } else { "${s}.wgsl" }
+}
+
+priv fn path_basename(p: str) -> str {
+    let norm = p.replace("\\", "/")
+    match rsplit_once_byte(norm, 47u8) {
+        .Some((_, name)) => name
+        .None => norm
+    }
+}
+
+priv fn is_generic_shader_stem(stem: str) -> bool {
+    let low = ascii_lower(stem)
+    low == "common" || low == "main" || low == "render" || low == "shader" || low == "index" || low == "default"
+}
+
+priv fn extract_path_targets(raw: str, mut out: Vec<str>) {
+    let norm = raw.trim().replace("\\", "/")
+    if norm.is_empty() { return }
+    push_unique_str(mut out, norm)
+    if norm.starts_with("plugins/") {
+        let after = norm[8u64..norm.len()]
+        if split_once_byte(after, 47u8) is .Some((plugin, rest)) {
+            let shader_rel: Option<str> = if rest.starts_with("shaders/") {
+                .Some(rest[8u64..rest.len()].clone())
+            } else if rest.starts_with("src/shaders/") {
+                .Some(rest[12u64..rest.len()].clone())
+            } else { .None }
+            if shader_rel is .Some(sr) {
+                let no_ext = strip_wgsl_ext(sr)
+                push_unique_str(mut out, "${plugin}/${no_ext}")
+                push_unique_str(mut out, "pe-${plugin}.${no_ext}")
+                let stem = strip_wgsl_ext(path_basename(sr))
+                if !is_generic_shader_stem(stem) { push_unique_str(mut out, stem) }
+                return
+            }
+        }
+    }
+    if norm.starts_with("packages/render/shaders/") {
+        let sub = norm[24u64..norm.len()].clone()
+        let no_ext = strip_wgsl_ext(sub)
+        push_unique_str(mut out, "render/${no_ext}")
+        push_unique_str(mut out, strip_wgsl_ext(path_basename(no_ext)))
+        return
+    }
+    if norm.starts_with("packages/world/shaders/") {
+        let sub = norm[23u64..norm.len()].clone()
+        let no_ext = strip_wgsl_ext(sub)
+        push_unique_str(mut out, "world/${no_ext}")
+        push_unique_str(mut out, strip_wgsl_ext(path_basename(no_ext)))
+        return
+    }
+    let base = strip_wgsl_ext(path_basename(norm))
+    if !base.is_empty() && !is_generic_shader_stem(base) {
+        push_unique_str(mut out, base)
+    }
+}
+
+priv fn rel_to_home(abs_path: str, home: str) -> Option<str> {
+    let np = abs_path.replace("\\", "/")
+    let nh = home.replace("\\", "/")
+    let prefix = if nh.ends_with("/") { nh } else { "${nh}/" }
+    if np.starts_with(prefix) && np.len() > prefix.len() {
+        .Some(np[prefix.len()..np.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn fs_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn read_git_head_text(home: str, rel_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if home.is_empty() || rel_path.is_empty() { return .None }
+    let has_git = std.sys.Fs.exists("${home}/.git") catch { _ => false }
+    if !has_git { return .None }
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, home)
+    std.sys.arg(mut cmd, "show")
+    std.sys.arg(mut cmd, "HEAD:${rel_path}")
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if (out.status is std.sys.Exit.Code { code: 0u8 }) && !out.stdout.is_empty() {
+                .Some(out.stdout)
+            } else { .None }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Locates a repo `.wgsl` file directly on disk under `home` without parsing `shader_files.blood`.
+priv fn find_repo_wgsl_on_disk(spec: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    let s = spec.trim().replace("\\", "/")
+    if s.is_empty() || home.is_empty() { return .None }
+    let with_ext = ensure_wgsl_ext(s)
+
+    if ascii_lower(s).ends_with(".wgsl") || s.contains("/") {
+        if fs_is_file(with_ext) { return .Some(with_ext) }
+        let direct_home = "${home}/${with_ext}"
+        if fs_is_file(direct_home) { return .Some(direct_home) }
+    }
+
+    let core_candidates: [str; 3] = [
+        "${home}/packages/render/shaders/${with_ext}",
+        "${home}/packages/world/shaders/${with_ext}",
+        "${home}/packages/world/shaders/illumination/${with_ext}",
+    ]
+    for i in 0u64..3u64 {
+        if fs_is_file(core_candidates[i]) { return .Some(core_candidates[i].clone()) }
+    }
+
+    // Plugin-qualified forms: `atmosphere/clouds`, `pe-atmosphere.clouds`, `fluid-studio/advect`
+    let qualified: Option<(str, str)> = if s.starts_with("pe-") {
+        match split_once_byte(s[3u64..s.len()], 46u8) {
+            .Some((p, r)) => .Some((p, r.replace(".", "/")))
+            .None => .None
+        }
+    } else if s.contains("/") {
+        split_once_byte(s, 47u8)
+    } else { .None }
+
+    if qualified is .Some((plugin, rest)) {
+        let rest_ext = ensure_wgsl_ext(rest)
+        let p1 = "${home}/plugins/${plugin}/shaders/${rest_ext}"
+        if fs_is_file(p1) { return .Some(p1) }
+        let p2 = "${home}/plugins/${plugin}/src/shaders/${rest_ext}"
+        if fs_is_file(p2) { return .Some(p2) }
+    }
+
+    // Unique stem scan across `plugins/*/shaders/` and `plugins/*/src/shaders/`
+    if !s.contains("/") {
+        let entries = std.sys.Fs.list("${home}/plugins") catch { _ => return .None }
+        let found: Option<str> = .None
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if !(e.kind is .Dir) { continue }
+            let c1 = "${home}/plugins/${e.name}/shaders/${with_ext}"
+            let c2 = "${home}/plugins/${e.name}/src/shaders/${with_ext}"
+            let hit: Option<str> = if fs_is_file(c1) { .Some(c1) } else if fs_is_file(c2) { .Some(c2) } else { .None }
+            if hit is .Some(h) {
+                if found is .Some(_) { return .None }
+                found = .Some(h)
+            }
+        }
+        return found
+    }
+    .None
+}
+
+priv fn prepare_shader_overrides(
+    shaders: [ShaderOverride], home: str,
+) -> Result<Vec<PreparedShaderOverride>, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+    if shaders.len() > MAX_SHADER_OVERRIDE_COUNT {
+        return .Err(EngineFault.new("invalid_request", "at most ${MAX_SHADER_OVERRIDE_COUNT} --shader overrides are supported"))
+    }
+    let out = Vec.with_capacity<PreparedShaderOverride>(shaders.len())
+    for i in 0u64..shaders.len() {
+        let ov: view ShaderOverride = shaders[i]
+        let actual_path = if fs_is_file(ov.path) {
+            ov.path.clone()
+        } else if !home.is_empty() && fs_is_file("${home}/${ov.path}") {
+            "${home}/${ov.path}"
+        } else {
+            return .Err(EngineFault.new("invalid_request", "cannot read shader override '${ov.path}'"))
+        }
+        let code = std.sys.Fs.read_text(actual_path) catch {
+            _ => return .Err(EngineFault.new("invalid_request", "cannot read shader override '${ov.path}'"))
+        }
+        if code.trim().is_empty() {
+            return .Err(EngineFault.new("invalid_request", "shader override '${ov.path}' is empty"))
+        }
+        let resolved_path = std.sys.Fs.resolve(actual_path) catch { _ => actual_path.clone() }
+        let repo_rel = rel_to_home(resolved_path, home)
+
+        let targets: Vec<str> = []
+        let explicit_target = ov.target is .Some(_)
+        let name = match ov.target {
+            .Some(t) => {
+                extract_path_targets(t, mut targets)
+                t.clone()
+            }
+            .None => {
+                if repo_rel is .Some(rel) {
+                    extract_path_targets(rel, mut targets)
+                } else {
+                    extract_path_targets(ov.path, mut targets)
+                }
+                ov.path.clone()
+            }
+        }
+
+        // Resolve original unmodified WGSL from disk (or git HEAD when editing a repo file in place)
+        // so concatenated/prefixed modules (`common.wgsl + shader.wgsl`) splice cleanly.
+        let original_code: Option<str> = match ov.target {
+            .Some(t) => {
+                match find_repo_wgsl_on_disk(t, home) {
+                    .Some(orig_p) => {
+                        let orig_res = std.sys.Fs.resolve(orig_p) catch { _ => orig_p.clone() }
+                        if orig_res != resolved_path {
+                            (try std.sys.Fs.read_text(orig_p)).ok()
+                        } else {
+                            match rel_to_home(orig_res, home) {
+                                .Some(rel) => read_git_head_text(home, rel)
+                                .None => .None
+                            }
+                        }
+                    }
+                    .None => .None
+                }
+            }
+            .None => {
+                match repo_rel {
+                    .Some(rel) => read_git_head_text(home, rel)
+                    .None => {
+                        let base = path_basename(ov.path)
+                        match find_repo_wgsl_on_disk(base, home) {
+                            .Some(orig_p) => {
+                                let orig_res = std.sys.Fs.resolve(orig_p) catch { _ => orig_p.clone() }
+                                if orig_res != resolved_path { (try std.sys.Fs.read_text(orig_p)).ok() } else { .None }
+                            }
+                            .None => .None
+                        }
+                    }
+                }
+            }
+        }
+
+        out.push(PreparedShaderOverride {
+            name
+            path: resolved_path
+            targets: move targets
+            explicit_target
+            code: move code
+            original_code: move original_code
+        })
+    }
+    .Ok(move out)
+}
+
+/// Builds the JSON payload sent to `tests/runtime/measure.mjs` on stdin.
+pub fn ExportPlay.build_harness_input(
+    play: ExportPlay, build: str, home: str,
+) -> Result<std.json.Value, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+    if play.seconds < 3u64 || play.seconds > 600u64 {
+        return .Err(EngineFault.new("invalid_request", "choose 3 to 600 seconds"))
+    }
+    let capture_at = normalize_capture_at(play.capture_at.view_of(), play.seconds)?
+    let prepared_shaders = prepare_shader_overrides(play.shaders.view_of(), home)?
+
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"operation\":\"export.play\",\"args\":{\"build\":")
+    jb.push_str(build)
+    jb.push_raw(",\"seconds\":")
+    jb.push_u64(play.seconds)
+    jb.push_raw(",\"width\":1280,\"height\":720")
+    if play.start is .Some(id) {
+        jb.push_raw(",\"start\":")
+        jb.push_str(check_id(id)?)
+    }
+    if !capture_at.is_empty() {
+        jb.push_raw(",\"captureAt\":[")
+        for i in 0u64..capture_at.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_f64(capture_at[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if !prepared_shaders.is_empty() {
+        jb.push_raw(",\"shaders\":[")
+        for i in 0u64..prepared_shaders.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            let s: view PreparedShaderOverride = prepared_shaders[i]
+            jb.push_raw("{\"name\":")
+            jb.push_str(s.name)
+            jb.push_raw(",\"path\":")
+            jb.push_str(s.path)
+            jb.push_raw(",\"targets\":")
+            jb.push_str_list(s.targets.view_of())
+            jb.push_raw(",\"explicitTarget\":")
+            jb.push_bool(s.explicit_target)
+            jb.push_raw(",\"code\":")
+            jb.push_str(s.code)
+            if s.original_code is .Some(orig) {
+                jb.push_raw(",\"originalCode\":")
+                jb.push_str(orig)
+            }
+            jb.push_byte(125u8)
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_raw("}}")
+    parse_json_obj(jb.into_str())
+}
+
+/// Formats the final `pe verify --play` JSON envelope and copies any captured PNGs into `pictures`.
+pub fn format_export_play_output(
+    folder: str, report: std.json.Value, work: str, pictures: Option<str>,
+) -> Result<(str, bool), EngineFault> needs { std.sys.Fs } {
+    let runs = j_opt_str(report, "verdict") == .Some("pass")
+    let jb = JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"path\":"); jb.push_str(folder)
+    for key in [
+        "build", "verdict", "reason", "failed", "errors", "external",
+        "firstPlayableMs", "ticks", "framesPerSecond", "browser", "adapter",
+        "gpuPassTimings", "gpuPasses", "shaderOverrides", "unmatchedShaders",
+    ] {
+        if report.get_view(key) is .Some(v) {
+            jb.push_raw(",\"${key}\":${std.json.encode<std.json.Value>(v.to_owned())}")
+        }
+    }
+    if pictures is .Some(place) {
         jb.push_raw(",\"pictures\":[")
         let said = keep_pictures(report, work, place)?
         for i in 0u64..said.len() {
@@ -48,12 +551,29 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     .Ok((jb.into_str(), runs))
 }
 
+/// What came of it, as JSON, and whether the game ran without an error.
+pub fn ExportPlay.run(play: ExportPlay, engine_home: str) -> Result<(str, bool), EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if play.seconds < 3u64 || play.seconds > 600u64 { return .Err(EngineFault.new("invalid_request", "choose 3 to 600 seconds")) }
+    let folder = std.sys.Fs.resolve(play.folder) catch { _ => return .Err(EngineFault.new("verify_failed", "cannot open '${play.folder}'")) }
+    let manifest = std.sys.Fs.read_text("${folder}/manifest.json") catch { _ => return .Err(EngineFault.new("verify_failed", "missing manifest.json in '${folder}'")) }
+    let build = j_req_str(parse_json_obj(manifest)?, "build")?
+    let home = std.sys.Fs.resolve(engine_home) catch { _ => engine_home.clone() }
+
+    let input = play.build_harness_input(build, home)?
+    let work = work_folder(.None, "play")
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let report = run_browser_harness(home, folder, "", work, input)?
+    format_export_play_output(folder, report, work, play.pictures)
+}
+
 priv fn keep_pictures(report: std.json.Value, work: str, place: str) -> Result<Vec<str>, EngineFault> needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all(place) catch { _ => return .Err(EngineFault.new("io_error", "cannot make '${place}'")) }
     let kept: Vec<str> = []
     let .Some(.List { items }) = report.get_view("captures") else { return .Ok(kept) }
     for i in 0u64..items.len() {
         let .Some(file) = j_opt_str(items[i], "file") else { continue }
+        if !art.is_plain_name(file) { continue }
         let bytes = std.sys.Fs.read("${work}/${file}") catch { _ => continue }
         std.sys.Fs.write("${place}/${file}", bytes) catch { _ => return .Err(EngineFault.new("io_error", "cannot write '${place}/${file}'")) }
         kept.push("${place}/${file}")

@@ -7,6 +7,7 @@ import { openGPU, serve, initFixture, delay, heartbeat } from './harness.mjs'
 import { shots } from './shots.mjs'
 import { startReport } from './start-report.mjs'
 import { recordOpening } from './opening.mjs'
+import { installShaderOverrides, collectShaderOverrides } from './shader-override.mjs'
 
 const [root, output]=process.argv.slice(2)
 const {operation,args,route,recording,recordingText}=JSON.parse(fs.readFileSync(0,'utf8'))
@@ -29,10 +30,10 @@ const report={
 }
 let browser,page,server
 const moved=heartbeat('load')
-async function snap(label,debug=0){
+async function snap(label,debug=0,extra){
   const file=label+'.png'
   await page.screenshot({path:path.join(output,file),animations:'disabled',timeout:15000})
-  report.captures.push({label,file,debug})
+  report.captures.push({label,file,debug,...(extra||{})})
   moved('capture')
 }
 async function camera(){
@@ -119,11 +120,14 @@ try{
   page.on('console',m=>{if(m.type()==='error'&&report.errors.length<12)report.errors.push(m.text().slice(0,1000))})
   page.on('pageerror',e=>report.errors.push(e.message.slice(0,1000)))
   page.on('request',r=>{moved();if(!r.url().startsWith(server.url)&&!r.url().startsWith('data:')&&!r.url().startsWith('blob:'))report.external.push(new URL(r.url()).origin)})
+  const hasShaderOverrides=Array.isArray(args.shaders)&&args.shaders.length>0
+  if(hasShaderOverrides)await installShaderOverrides(page,args.shaders)
   if(release){
     const {profileRelease}=await import('./profile.mjs')
     const opening=opens&&recordOpening(page,manifest)
     const show=opens?label=>label==='menu'?opening.menu():null:starts?snap:undefined
     await profileRelease({page,report,url:server.url,manifest,args,transfer:server.transfer,show,own:starts})
+    if(hasShaderOverrides)await collectShaderOverrides(page,report)
     if(starts)Object.assign(report,startReport(report))
     if(opens)report.opening=opening.lists()
   }else{
@@ -150,9 +154,13 @@ try{
         await measure({operation,args,page,report,snap,camera,shots,output})
       }
     }
+    if(hasShaderOverrides)await collectShaderOverrides(page,report)
   }
   if(report.external.length||report.errors.length)report.verdict='fail'
 }catch(e){
+  if(Array.isArray(args.shaders)&&args.shaders.length>0&&page){
+    await collectShaderOverrides(page,report).catch(()=>{})
+  }
   const text=String(e?.message||e).split('\n')[0].replaceAll(root,'<export>').replaceAll(process.cwd(),'<host>')
   report.verdict=/No WebGPU|browserType.launch|playwright|adapter|not installed|local test server unavailable/i.test(text)?'unavailable':'error'
   report.reason=text.slice(0,1200)

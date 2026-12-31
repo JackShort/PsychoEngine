@@ -1,0 +1,230 @@
+/// Unit tests for `pe verify --play` live WGSL shader overrides, timed captures (`--at`),
+/// CLI argument parsing, and GPU pass timing output formatting (`export_play.blood`).
+namespace engine
+
+test "ExportPlay.parse_args parses --shader, --at, --seconds, --start, --pictures and positional dir" {
+    let args: [str; 14] = [
+        "verify", "--play", "dist/custom", "--seconds", "12", "--start=enter",
+        "--pictures", "out/shots",
+        "--shader", "packages/render/shaders/screen.wgsl",
+        "--shader=atmosphere/clouds=/tmp/clouds.wgsl",
+        "--at", "5,1,2.5",
+        "--at=2.5,0",
+    ]
+    let play = match ExportPlay.parse_args(args) {
+        .Ok(p) => move p
+        .Err(f) => { std.test.assert_eq(f.message, "", "parse_args failed"); return }
+    }
+    assert play.folder == "dist/custom"
+    assert play.seconds == 12u64
+    assert play.start == .Some("enter")
+    assert play.pictures == .Some("out/shots")
+    assert play.shaders.len() == 2u64
+    assert play.shaders[0u64].path == "packages/render/shaders/screen.wgsl"
+    assert play.shaders[0u64].target is .None
+    assert play.shaders[1u64].path == "/tmp/clouds.wgsl"
+    assert play.shaders[1u64].target == .Some("atmosphere/clouds")
+    // Sorted ascending and deduplicated (2.5 appeared twice)
+    assert play.capture_at.len() == 4u64
+    assert play.capture_at[0u64] == 0.0
+    assert play.capture_at[1u64] == 1.0
+    assert play.capture_at[2u64] == 2.5
+    assert play.capture_at[3u64] == 5.0
+}
+
+test "ExportPlay.parse_args validates --seconds bounds, --at range, malformed --shader, and unknown flags" {
+    let too_short: [str; 4] = ["verify", "--play", "--seconds", "2"]
+    assert ExportPlay.parse_args(too_short) is .Err(_)
+
+    let too_long: [str; 4] = ["verify", "--play", "--seconds", "601"]
+    assert ExportPlay.parse_args(too_long) is .Err(_)
+
+    let at_past_end: [str; 6] = ["verify", "--play", "--seconds", "5", "--at", "5.5"]
+    match ExportPlay.parse_args(at_past_end) {
+        .Err(f) => {
+            assert f.code == "invalid_request"
+            assert f.message.contains("exceeds --seconds 5")
+        }
+        .Ok(_) => assert false
+    }
+
+    let neg_at: [str; 4] = ["verify", "--play", "--at", "-1"]
+    assert ExportPlay.parse_args(neg_at) is .Err(_)
+
+    let bad_shader_1: [str; 4] = ["verify", "--play", "--shader", "=only_path.wgsl"]
+    assert ExportPlay.parse_args(bad_shader_1) is .Err(_)
+
+    let bad_shader_2: [str; 4] = ["verify", "--play", "--shader", "only_target="]
+    assert ExportPlay.parse_args(bad_shader_2) is .Err(_)
+
+    let unknown_flag: [str; 3] = ["verify", "--play", "--bogus"]
+    assert ExportPlay.parse_args(unknown_flag) is .Err(_)
+
+    let missing_val: [str; 3] = ["verify", "--play", "--shader"]
+    assert ExportPlay.parse_args(missing_val) is .Err(_)
+}
+
+test "ExportPlay.build_harness_input loads shaders, resolves repo originals from disk, and rejects missing files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = test_folder.fresh("export-play-shaders")
+        let core_dir = "${root}/packages/render/shaders"
+        let plug_dir = "${root}/plugins/atmosphere/shaders"
+        let user_dir = "${root}/overrides"
+        assert (try std.sys.Fs.make_dir_all(core_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(plug_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(user_dir)).is_ok()
+
+        let orig_screen = "@fragment fn fs_screen() -> @location(0) vec4f { return vec4f(0.1, 0.2, 0.3, 1.0); }\n"
+        let edited_screen = "@fragment fn fs_screen() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.5, 1.0); }\n"
+        let orig_clouds = "@compute @workgroup_size(8, 8) fn cs_clouds() { /* original */ }\n"
+        let edited_clouds = "@compute @workgroup_size(8, 8) fn cs_clouds() { /* edited */ }\n"
+
+        assert (try std.sys.Fs.write("${core_dir}/screen.wgsl", std.bytes.of_str(orig_screen))).is_ok()
+        assert (try std.sys.Fs.write("${plug_dir}/clouds.wgsl", std.bytes.of_str(orig_clouds))).is_ok()
+        assert (try std.sys.Fs.write("${user_dir}/my_screen.wgsl", std.bytes.of_str(edited_screen))).is_ok()
+        assert (try std.sys.Fs.write("${user_dir}/my_clouds.wgsl", std.bytes.of_str(edited_clouds))).is_ok()
+
+        // Missing override file must fail loudly
+        let missing_play = ExportPlay {
+            folder: "dist/web"
+            seconds: 5u64
+            shaders: [ShaderOverride { path: "${user_dir}/does_not_exist.wgsl", target: .None }]
+        }
+        match missing_play.build_harness_input("build123", root) {
+            .Err(f) => {
+                assert f.code == "invalid_request"
+                assert f.message.contains("cannot read shader override")
+            }
+            .Ok(_) => assert false
+        }
+
+        // Valid overrides: core target `screen` + plugin target `atmosphere/clouds` + timed captures
+        let play = ExportPlay {
+            folder: "dist/web"
+            seconds: 10u64
+            start: .Some("begin")
+            shaders: [
+                ShaderOverride { path: "${user_dir}/my_screen.wgsl", target: .Some("screen") },
+                ShaderOverride { path: "${user_dir}/my_clouds.wgsl", target: .Some("atmosphere/clouds") },
+            ]
+            capture_at: [4.5, 1.0, 1.0]
+        }
+        let payload = match play.build_harness_input("build123", root) {
+            .Ok(v) => move v
+            .Err(f) => { std.test.assert_eq(f.message, "", "build_harness_input failed"); return }
+        }
+        assert j_opt_str(payload, "operation") == .Some("export.play")
+        let .Some(args_v) = payload.get_view("args") else { assert false; return }
+        let args_obj = args_v.to_owned()
+        assert j_opt_str(args_obj, "build") == .Some("build123")
+        assert j_opt_str(args_obj, "start") == .Some("begin")
+
+        // Verify sorted deduplicated captureAt
+        let .Some(.List { items: at_items }) = args_obj.get_view("captureAt") else { assert false; return }
+        assert at_items.len() == 2u64
+
+        // Verify prepared shaders carry both replacement code and disk originalCode
+        let .Some(.List { items: sh_items }) = args_obj.get_view("shaders") else { assert false; return }
+        assert sh_items.len() == 2u64
+        assert j_opt_str(sh_items[0u64], "name") == .Some("screen")
+        assert j_opt_str(sh_items[0u64], "code") == .Some(edited_screen.clone())
+        assert j_opt_str(sh_items[0u64], "originalCode") == .Some(orig_screen.clone())
+        assert j_opt_str(sh_items[1u64], "name") == .Some("atmosphere/clouds")
+        assert j_opt_str(sh_items[1u64], "code") == .Some(edited_clouds.clone())
+        assert j_opt_str(sh_items[1u64], "originalCode") == .Some(orig_clouds.clone())
+    }
+}
+
+test "ExportPlay.build_harness_input rejects empty override file and out-of-range capture_at" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = test_folder.fresh("export-play-empty")
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        let empty_wgsl = "${root}/empty.wgsl"
+        assert (try std.sys.Fs.write(empty_wgsl, std.bytes.of_str("   \n\t "))).is_ok()
+
+        let empty_play = ExportPlay {
+            folder: "dist/web"
+            seconds: 5u64
+            shaders: [ShaderOverride { path: empty_wgsl, target: .Some("screen") }]
+        }
+        assert empty_play.build_harness_input("b1", root) is .Err(_)
+
+        let oob_play = ExportPlay {
+            folder: "dist/web"
+            seconds: 5u64
+            capture_at: [6.0]
+        }
+        assert oob_play.build_harness_input("b1", root) is .Err(_)
+    }
+}
+
+test "format_export_play_output surfaces gpuPassTimings, gpuPasses, shaderOverrides, and copies all timed pictures" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = test_folder.fresh("export-play-output")
+        let work = "${root}/work"
+        let out_pics = "${root}/pics"
+        assert (try std.sys.Fs.make_dir_all(work)).is_ok()
+
+        for name in ["menu.png", "at-1s.png", "at-2.5s.png", "playing.png"] {
+            assert (try std.sys.Fs.write("${work}/${name}", std.bytes.of_str("PNG:${name}"))).is_ok()
+        }
+
+        let report_raw = r#"{
+            "build": "b999",
+            "verdict": "pass",
+            "failed": [],
+            "errors": [],
+            "external": [],
+            "firstPlayableMs": 420.5,
+            "ticks": 300,
+            "framesPerSecond": 60.0,
+            "browser": "147.0",
+            "adapter": {"vendor": "apple", "arch": "metal-3"},
+            "gpuPassTimings": {
+                "available": true,
+                "frames": 120,
+                "totalMs": {"p50": 3.4, "p95": 4.2, "mean": 3.5, "max": 5.1},
+                "overlapped": false,
+                "overlapRatioP50": 1.0,
+                "passes": [
+                    {"name": "forward", "p50Ms": 1.8, "p95Ms": 2.2, "meanMs": 1.85, "maxMs": 2.6, "samples": 120},
+                    {"name": "shadowNear", "p50Ms": 0.6, "p95Ms": 0.8, "meanMs": 0.62, "maxMs": 1.0, "samples": 120}
+                ]
+            },
+            "gpuPasses": {"available": true, "frames": 120},
+            "shaderOverrides": [
+                {"name": "screen", "path": "/tmp/screen.wgsl", "matchedCount": 1, "matchedLabels": ["image formation"], "mode": "splice"}
+            ],
+            "captures": [
+                {"label": "menu", "file": "menu.png", "debug": 0},
+                {"label": "at-1s", "file": "at-1s.png", "debug": 0, "atSeconds": 1},
+                {"label": "at-2.5s", "file": "at-2.5s.png", "debug": 0, "atSeconds": 2.5},
+                {"label": "playing", "file": "playing.png", "debug": 0}
+            ]
+        }"#
+        let report = match parse_json_obj(report_raw) {
+            .Ok(v) => move v
+            .Err(f) => { std.test.assert_eq(f.message, "", "parse report failed"); return }
+        }
+        let (json_out, runs) = match format_export_play_output("/abs/dist/web", report, work, .Some(out_pics.clone())) {
+            .Ok(pair) => move pair
+            .Err(f) => { std.test.assert_eq(f.message, "", "format output failed"); return }
+        }
+        assert runs
+        let parsed = match parse_json_obj(json_out) {
+            .Ok(v) => move v
+            .Err(_) => { assert false; return }
+        }
+        assert j_opt_str(parsed, "path") == .Some("/abs/dist/web")
+        assert j_opt_str(parsed, "build") == .Some("b999")
+        assert j_opt_str(parsed, "verdict") == .Some("pass")
+        assert parsed.get_view("gpuPassTimings") is .Some(_)
+        assert parsed.get_view("gpuPasses") is .Some(_)
+        assert parsed.get_view("shaderOverrides") is .Some(_)
+        let .Some(.List { items: pic_items }) = parsed.get_view("pictures") else { assert false; return }
+        assert pic_items.len() == 4u64
+        assert (try std.sys.Fs.read_text("${out_pics}/at-2.5s.png")).ok() == .Some("PNG:at-2.5s.png")
+        assert (try std.sys.Fs.read_text("${out_pics}/menu.png")).ok() == .Some("PNG:menu.png")
+        assert (try std.sys.Fs.read_text("${out_pics}/playing.png")).ok() == .Some("PNG:playing.png")
+    }
+}

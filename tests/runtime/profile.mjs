@@ -78,6 +78,7 @@ export function passOverlapSummary(gpu,buffers=[]){
   const passes=passCols.map(name=>({
     name,
     raw:dist(rawByPass[name]),
+    meanRawMs:mean(rawByPass[name]),
     meanShare:mean(shareByPass[name]),
     meanNormalizedMs:mean(normByPass[name]),
     normalizedShare:dist(shareByPass[name]),
@@ -90,8 +91,10 @@ export function passOverlapSummary(gpu,buffers=[]){
     const byPass=new Map()
     for(const snap of timedSnapshots){
       for(const p of snap.passes){
-        let entry=byPass.get(p.name)
-        if(!entry){entry={raw:[],exclusive:[],attributed:[],share:[],watermark:[]};byPass.set(p.name,entry)}
+        const passName=p.name??p.label
+        if(!passName)continue
+        let entry=byPass.get(passName)
+        if(!entry){entry={raw:[],exclusive:[],attributed:[],share:[],watermark:[]};byPass.set(passName,entry)}
         entry.raw.push(p.rawMs);entry.exclusive.push(p.exclusiveMs);entry.attributed.push(p.attributedMs)
         entry.share.push(p.attributedShare);entry.watermark.push(p.watermarkDeltaMs)
       }
@@ -104,13 +107,28 @@ export function passOverlapSummary(gpu,buffers=[]){
       passes:[...byPass.entries()].map(([name,v])=>({
         name,rawMs:dist(v.raw),exclusiveMs:dist(v.exclusive),attributedMs:dist(v.attributed),
         attributedShare:dist(v.share),watermarkDeltaMs:dist(v.watermark),
-      })).sort((a,b)=>(b.watermarkDeltaMs.p50??0)-(a.watermarkDeltaMs.p50??0)),
+      })).sort((a,b)=>(b.watermarkDeltaMs.p50??b.attributedMs.p50??b.rawMs.p50??0)-(a.watermarkDeltaMs.p50??a.attributedMs.p50??a.rawMs.p50??0)),
     }
   }
+  const stagesByName=new Map()
+  for(const b of buffers){
+    for(const st of b?.programs?.stages??[]){
+      const ms=st?.timing?.gpuMs
+      if(st?.id&&Number.isFinite(ms)&&ms>=0){
+        let xs=stagesByName.get(st.id)
+        if(!xs){xs=[];stagesByName.set(st.id,xs)}
+        xs.push(ms)
+      }
+    }
+  }
+  const stages=[...stagesByName.entries()].map(([name,xs])=>({
+    name,raw:dist(xs),meanMs:mean(xs),
+  })).sort((a,b)=>(b.meanMs??0)-(a.meanMs??0))
   return {
     available:totals.length>0,
     frames:totals.length,
     totalMs:dist(totals),
+    meanTotalMs:mean(totals),
     passSumMs:dist(sums),
     overlapRatio,
     overlappedFrames,
@@ -118,6 +136,7 @@ export function passOverlapSummary(gpu,buffers=[]){
     overlapped,
     passes,
     ...(intervals&&{intervals}),
+    ...(stages.length&&{stages}),
     ...(overlapped&&{note:'Sum of raw GPU pass durations exceeds total GPU frame time (async/TBDR pass overlap). Use normalizedMs, intervals.attributedMs/watermarkDeltaMs, or profile.forward to attribute per-feature cost.'}),
   }
 }
@@ -192,6 +211,39 @@ export function startupTransfer(manifest,files,firstBytes){
 export function profileCheck(observed,expected,own=false){
   return {assert:'profile',observed,pass:own?Boolean(observed):observed===expected}
 }
+export function formatCaptureAtLabel(seconds){
+  const rounded=Number(seconds.toFixed(3))
+  const text=Object.is(rounded,-0)?'0':String(rounded)
+  return 'at-'+text+'s'
+}
+
+export function buildGameplayTimeline(schedule,captureAt,duration){
+  const events=[]
+  for(let i=0;i<schedule.length;i++){
+    const action=schedule[i]
+    events.push({kind:'action',timeMs:action.at*duration*1000,order:i,action})
+  }
+  if(captureAt!=null){
+    if(!Array.isArray(captureAt)||captureAt.length>64)throw Error('captureAt accepts up to 64 timestamps')
+    const normalized=[]
+    for(const raw of captureAt){
+      const sec=Number(raw)
+      if(!Number.isFinite(sec)||sec<0||sec>duration)throw Error(`Invalid captureAt timestamp ${raw} (must be between 0 and ${duration} seconds)`)
+      normalized.push(sec)
+    }
+    normalized.sort((a,b)=>a-b)
+    const seen=new Set()
+    let j=0
+    for(const sec of normalized){
+      const label=formatCaptureAtLabel(sec)
+      if(seen.has(label))continue
+      seen.add(label)
+      events.push({kind:'capture',timeMs:sec*1000,order:100000+j++,sec,label})
+    }
+  }
+  events.sort((a,b)=>a.timeMs-b.timeMs||a.order-b.order)
+  return events
+}
 
 // `show(label)` takes a picture of the menu and of the running game. A picture holds the page up, so a measurement has none.
 // With `own` the page keeps the quality that it chooses for a visitor.
@@ -212,12 +264,15 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
        ['node','key','up','down'].filter(k=>valid(item[k])).length!==1)throw Error('Invalid scheduled input')
     prior=item.at
   }
+  const captureAt=args.captureAt??[]
+  const timeline=buildGameplayTimeline(schedule,captureAt,duration)
   report.profileHarness=createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex')
   const scale=args.scale??'auto'
   const frameLimit=args.frameLimit??'auto'
   if(frameLimit!=='auto'&&(!portable||![30,40,60,90,120].includes(frameLimit)))throw Error('Fixed frameLimit requires a supported cap and portable UI')
   report.settings={warm,duration,link,scale,frameLimit,route:args.actions?'custom':workload.name||'play',
-    project:manifest.project,startNode,schedule,motion:true,portable,protocol:3}
+    project:manifest.project,startNode,schedule,motion:true,portable,protocol:3,
+    ...(captureAt.length&&{captureAt})}
   await page.addInitScript(({profile,scale,frameLimit,own})=>{
      if(!own){
         if(frameLimit!=='auto')localStorage.setItem('game.renderer.cadence',String(frameLimit))
@@ -290,13 +345,19 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
       const wait=start+fraction*size-performance.now()
       if(wait>0)await delay(wait)
   }
-  for(const action of schedule){
-     await at(action.at)
-     if(action.key)await page.keyboard.press(action.key)
-     else if(action.up)await page.keyboard.up(action.up)
-     else if(action.down)await page.keyboard.down(action.down)
-     else await click(action.node)
-     actions.push({...action,elapsed:performance.now()-start})
+  for(const ev of timeline){
+     const wait=start+ev.timeMs-performance.now()
+     if(wait>0)await delay(wait)
+     if(ev.kind==='action'){
+        const action=ev.action
+        if(action.key)await page.keyboard.press(action.key)
+        else if(action.up)await page.keyboard.up(action.up)
+        else if(action.down)await page.keyboard.down(action.down)
+        else await click(action.node)
+        actions.push({...action,elapsed:performance.now()-start})
+     }else if(ev.kind==='capture'&&show){
+        await show(ev.label,0,{atSeconds:ev.sec,elapsedMs:performance.now()-start})
+     }
   }
   await at(1)
   const end=await timed(page)
