@@ -107,7 +107,6 @@ priv fn profile_fault(mut replay: ProfileReplay,expected: str) -> Result<std.jso
     out.push("reproduced",profile_bool(true))
     out.push("prefixDigest",text_value(digest))
     out.push("elapsedMs",profile_value(elapsed))
-    out.push("rejection",.Null)
     out.push("rows",profile_modules(replay.run.profile))
     .Ok(out.finish())
 }
@@ -190,7 +189,7 @@ priv fn profile_header(
     out.push("rows",profile_modules(p))
     out.push("window",profile_count(4096u64))
     out.push("coverage",text_value("Totals and max cover the replay. Distributions and windowMax cover the latest 4096 calls per module."))
-    out.push("instrumentation",text_value("Native host and guest boundary intervals. Counters unavailable to a guest backend are null."))
+    out.push("instrumentation",text_value("Native host intervals. A script call counts its steps."))
     let memory = std.json.object()
     memory.push("worldStateBytes",profile_count(world.GameplayModule.snapshot_state_json(mr.run.module).len()))
     if svc.runner.compiled.get_view(mr.id) is .Some(session) {
@@ -207,7 +206,7 @@ priv fn profile_header(
     profile.push("overhead",text_value("Request pairs for a matched timing trial."))
     let unavailable = Vec.new<std.json.Value>()
     unavailable.push(text_value("GPU and browser presentation in headless mode"))
-    unavailable.push(text_value("VM allocation counts"))
+    unavailable.push(text_value("allocation counts of scripts"))
     profile.push("unavailable",list_value(move unavailable))
     out.push("profile",profile.finish())
     out.finish()
@@ -340,7 +339,7 @@ test "run_profile: typed marks preserve owner scope, invocation context and step
         let start = m.now_ns()
         m.rows.push(world.RuntimeCall {
             owner:"batch", module:"agent.move", phase:"step", rows:2u64, tick,
-            start_ns:start, end_ns:start, costs_json:"{}"
+            start_ns:start, end_ns:start, costs_json:"{\"instructionBudget\":900,\"instructions\":7,\"commands\":2,\"directRows\":1}"
         })
         m.rows.push(world.RuntimeCall {
             owner:"door", module:"agent.move", phase:"step", rows:0u64, tick,
@@ -354,6 +353,14 @@ test "run_profile: typed marks preserve owner scope, invocation context and step
         })
         profile.finish(tick,mut m)
     }
+    // A module has the totals that its calls recorded, and no place for what nobody records
+    let .List { items: modules } = profile_modules(profile) else { assert false; return }
+    let .Object { keys, .. } = modules[0u64] else { assert false; return }
+    let names = Vec.with_capacity<str>(keys.len())
+    for i in 0u64..keys.len() { names.push(keys[i].clone()) }
+    std.test.assert_eq("totals",std.text.join(names,","),"module,invocations,rows,samples,scriptMs,commands,directRows,instructionBudget,instructions")
+    assert profile_field(modules[0u64],"instructions").as_u64()==.Some(21u64)
+    assert profile_field(modules[0u64],"directRows").as_u64()==.Some(3u64)
     let all = object_value("{\"radius\":2,\"center\":2}")
     let .Ok(win) = profile_window(profile,all) else { assert false; return }
     let marks = profile_marks(profile,win)

@@ -41,7 +41,7 @@ In `on_batch`, call `f.speak_for(all[i].owner)` before the marks of an individua
 
 ## Separate transfer from execution
 
-A script is compiled and reads the world in place, so the call of a module is one interval. `rows[].scriptMs` has its distribution, and `module.world` its samples in the selected ticks. The module's per-call telemetry has `costs` with `instructions`, `instructionBudget`, `commands` and `directRows`. A named span is the right way to isolate a part of a call. Pose gathering before the call is part of `cpu.frame`, and applying what the script asked for is `cpu.applyChanges`. The fields `vmTotals`, `hostMs`, `inputBytes`, `outputBytes` and `heapGrowthBytes` are `null`.
+A script is compiled and reads the world in place, so the call of a module is one interval. `rows[].scriptMs` has its distribution, and `module.world` its samples in the selected ticks. The module's per-call telemetry has `costs` with `instructions`, `instructionBudget`, `commands` and `directRows`. A named span is the right way to isolate a part of a call. Pose gathering before the call is part of `cpu.frame`, and applying what the script asked for is `cpu.applyChanges`. `rows[]` has the totals of the same four costs.
 
 Do not add overlapping measures to estimate total tick time. Browser precision can put short intervals below a measurable increment.
 
@@ -81,7 +81,7 @@ pe --session "$SID" run.profile --run "$RUN" --center 24 --radius 4 --trace true
 | `instructions.traffic` | Steps per call. Its `max` against the module’s budget shows how close the largest call came to the limit. |
 | `observer.telemetry.traffic` | Time in the telemetry callbacks. Argument conversion, post-call buffering and export are outside this number. |
 
-A walking or formation simulation uses its own stages. Missing markers are omitted. `instructions` counts the steps that finished calls took, in the unit of `instructionBudget`, which is a reservation. The count includes the engine’s own part of a call and is the same in every run, so it compares two versions of a script without noise. It leaves out what the engine does for a script, such as a scene query. Without a clock and for a call that failed it is missing. Allocation counts are unavailable and reported as `null`.
+A walking or formation simulation uses its own stages. Missing markers are omitted. `instructions` counts the steps that finished calls took, in the unit of `instructionBudget`, which is a reservation. The count includes the engine’s own part of a call and is the same in every run, so it compares two versions of a script without noise. It leaves out what the engine does for a script, such as a scene query. Without a clock and for a call that failed it is missing. Allocations are not counted.
 
 The browser runtime exposes the same script hierarchy, inclusive and exclusive timings and owner labels when a development observer enables profiling. Use `runtime.window` with `raw:true` for a frame range and `runtime.trace` to retain a compressed timeline. Browser CPU timings use the player’s existing seven boundaries, so browser movement includes locomotion where the offline replay separates it. GPU time is a distinct clock. See [spatial cost buffers](visual-diagnostics.md) for per-pixel work and [profile comparison](profiling.md) for hardware, build and workload matching.
 
