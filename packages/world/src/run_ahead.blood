@@ -262,6 +262,12 @@ pub fn Ahead.calculate_with<M: GameplayModule, P: PluginSet>(
     row.outcome = a.finished(move commands, move result, keep_module && !row.staged)
 }
 
+/// The validated public report of the detached tick, without a copy of
+/// the module's code, schemas or private state.
+pub fn Ahead.report<M: GameplayModule, P: PluginSet>(a: Ahead<M, P>) -> str {
+    a.shadow_module.snapshot_state_json()
+}
+
 /// Hands over a copy of the tick. The next one goes on from the same state, and the two share all
 /// that it leaves as it is.
 priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
@@ -336,6 +342,16 @@ pub fn Run.valid_ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: 
 /// Publish once, transferring ownership of the completed state. A command
 /// arriving after submission invalidates that result and all its successors.
 pub fn Run.publish_row<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, move row: AheadRow<M, P>) -> Result<bool, str> {
+    r.publish_row_with(move row, .None, { mut _m, move _report => () })
+}
+
+/// For a host that keeps its original module, move the worker's validated
+/// report into that module after every rejection check and before the
+/// periodic checkpoint sees it. An unchanged report needs no transfer.
+pub fn Run.publish_row_with<M: GameplayModule, P: PluginSet + std.Storable>(
+    mut r: Run<M, P>, move row: AheadRow<M, P>, move report: Option<str>,
+    install: |mut M, move str| -> () from {},
+) -> Result<bool, str> {
     let tick = row.tick
     if !r.valid_ahead_row(tick, row.stamp) || r.inputs.after(tick) != row.through { return .Ok(false) }
     match move row.outcome {
@@ -343,6 +359,7 @@ pub fn Run.publish_row<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Ru
         .Failed { error } => .Err(r.stop_before_commit(error))
         .Ready { commit } => {
             if !r.has_bodies_of(commit) { return .Ok(false) }
+            if move report is .Some(json) { install(mut r.module, move json) }
             r.accept_prepared(tick, move commit)
             .Ok(true)
         }

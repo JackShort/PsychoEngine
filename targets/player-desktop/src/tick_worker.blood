@@ -10,6 +10,7 @@ struct DesktopTickSlot {
     elapsed: u64 = 0u64
     ready: bool = true
     checkpoints: Vec<world.WorkerCheckpoint<pe_linked.ProgramState>> = []
+    report: Option<str> = .None
     guests: Vec<DesktopGuestFrame> = []
     shadow: Vec<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = []
     row: Vec<world.AheadRow<world.VenomScriptModule, pe_stock.DesktopPluginSet>>
@@ -150,6 +151,7 @@ priv fn tick_thread(move job: DesktopTickJob) {
                                 commands.view_of(), mut linked[0u64], mut updates)
                             (move commands, move result)
                         }, true)
+                    if slot.row[0u64].prepared() { slot.report = .Some(states[0u64].report()) }
                     slot.checkpoints = move updates
                 } else { states[0u64].calculate(mut slot.row[0u64]) }
                 slot.elapsed += std.perf.now_ns() - start
@@ -414,12 +416,13 @@ fn DesktopTicks.take(
         let .Ok(row) = try slot.row.pop() else { b.forget(mut compiled); return .Ok(false) }
         // An incomplete guest result cannot be repaired once publish_row
         // has moved the world. Discard the batch and let the owner retry.
-        if b.linked && row.prepared() && slot.checkpoints.len() != 1u64 {
+        if b.linked && row.prepared() && (slot.checkpoints.len() != 1u64 || slot.report is .None) {
             b.forget(mut compiled)
             return .Ok(false)
         }
         let _ = b.pending.pop_front()
-        let accepted = run.publish_row(move row)?
+        let accepted = run.publish_row_with(move row, move slot.report,
+            { mut script, move json => script.state_json = move json })?
         if accepted {
             if b.linked {
                 let .Ok(checkpoint) = try slot.checkpoints.pop() else {
