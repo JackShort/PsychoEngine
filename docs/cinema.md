@@ -112,7 +112,7 @@ Choose a single `frame`, explicit `frames`, a named `shot` or a half-open `range
 | `focus` | Focal plane distance and signed error for a tracked subject. |
 | `depthOfField` | Predicted circle of confusion in output pixels, near and far focus limits, and shared focus suggestions. Set `focusTolerancePx` for a custom criterion or use the 1 px default. |
 | `clearance`, `obstruction` | Swept camera sphere, near-plane tests and independent sight lines against sampled terrain and conservative scene proxies. These geometric checks do not establish exact pixel visibility. |
-| `meshClearance` | Test the camera volume, finite near plane and anchor rays against the finest sealed static triangles. Reports [fallback geometry](cinema-actors.md#test-camera-clearance), terrain and animated scenery at rest. |
+| `meshClearance` | Test the camera volume, finite near plane and anchor rays against the finest triangles of what stands still. Reports [fallback geometry](cinema-actors.md#test-camera-clearance), terrain and animated scenery at rest. |
 | `visibility` | In a GPU preview, compare a subject-only mask with a full-scene depth test at shutter center. Red records the isolated silhouette, green the visible pixels. Return visible area, occluders and contiguous intervals. Missing, offscreen and unmeasured subjects remain distinguishable. A zero-area silhouette has no fraction. |
 
 Supply up to 16 distinct `subjects` and the required `measures`. An interval summary records the worst frame, first violation, duration and whether measurement was exhaustive. Sparse sampling only establishes what happened at those samples.

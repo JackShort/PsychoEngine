@@ -85,7 +85,7 @@ pub struct MovingTrack {
 }
 
 @deterministic
-priv fn entity_controller(scene: CinemaScene, entity_idx: u64) -> Option<(str, DMat4)> {
+fn entity_controller(scene: CinemaScene, entity_idx: u64) -> Option<(str, DMat4)> {
     let cur_idx = entity_idx
     let rel = DMat4.identity()
     let steps: u64 = 0u64
@@ -157,12 +157,16 @@ priv fn MovingTrack.sample(mt: MovingTrack, take: Take, c: CameraSample, shot: S
 }
 
 /// Extracts static world-space bounding boxes from a real `CinemaScene` matching `clearance.rs::Scene::new`.
-pub fn static_boxes_from_scene(scene: CinemaScene) -> Vec<StaticBox> {
+pub fn static_boxes_from_scene(scene: CinemaScene) -> Vec<StaticBox> { scene_boxes(scene, false) }
+
+/// The boxes of a scene as it is authored. `driven` adds what a driver or a body moves in a game,
+/// where the scene puts it.
+fn scene_boxes(scene: CinemaScene, driven: bool) -> Vec<StaticBox> {
     let out = Vec.new<StaticBox>()
     for i in 0u64..scene.entities.len() {
         let e = scene.entities[i]
         if e.body_sensor || e.collider_sensor || e.is_water_prop { continue }
-        if scene.has_play && entity_controller(scene, i) is .Some(_) {
+        if !driven && scene.has_play && entity_controller(scene, i) is .Some(_) {
             // Dynamic/driven entity is tracked as a moving obstacle.
             continue
         }
@@ -222,6 +226,27 @@ pub fn ClearanceScene.from_scene(scene: CinemaScene, enabled: bool) -> Clearance
         survey: .None
         source: "scene components"
     }
+}
+
+/// Test the triangles of `survey` in place of the boxes that they stand for.
+fn ClearanceScene.use_survey(mut cs: ClearanceScene, move survey: MeshSurvey) {
+    cs.boxes = uncovered_boxes(cs.boxes.view_of(), survey)
+    cs.survey = .Some(move survey)
+    cs.source = "triangle meshes and fallback bounds"
+}
+
+fn uncovered_boxes(boxes: [StaticBox], survey: MeshSurvey) -> Vec<StaticBox> {
+    let out = Vec.new<StaticBox>()
+    for i in 0u64..boxes.len() {
+        if !survey.covers(boxes[i].id) { out.push(StaticBox { id: boxes[i].id.clone(), bounds: boxes[i].bounds }) }
+    }
+    out
+}
+
+/// What kind of shape an answer means by `id`.
+priv fn hit_source(survey: MeshSurvey, id: Option<str>) -> std.json.Value {
+    let .Some(i) = id else { return jnull() }
+    jstr(if i == "@terrain" { "terrain" } else if survey.covers(i) { "triangles" } else { "bounds" })
 }
 
 priv fn clearance_time_json(frame: u32, has_prev: bool, t: f64, fps: [u32; 2]) -> std.json.Value {
@@ -345,6 +370,11 @@ pub fn ClearanceScene.measure(
     o.put("blocker", match obstacle { .Some(n) => jstr(n), .None => jnull() })
     o.put("contact", if obstacle is .Some(_) { clearance_time_json(frame, has_prev, hit, d.seq.fps) } else { jnull() })
     o.put("nearPlane", np.build())
+    if cs.survey is .Some(sv) {
+        o.put("nearestSource", hit_source(sv, nearest))
+        o.put("blockerSource", hit_source(sv, obstacle))
+        o.put("mesh", jclone(sv.report))
+    }
     o.build()
 }
 
