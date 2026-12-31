@@ -2,7 +2,7 @@
 
 Make a model with `model.build`, then check its shape, dimensions and materials with `model.inspect`. For geometry computed by a script or fitted cloth with `anchoredCloth`, use `model.mesh` (see `pe guide "model levels"`). For existing asset files, read `pe guide models`.
 
-`model.build` turns a recipe, a Venom program with a `pub fn model() needs { Recipe }` entry point, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model scattering` for rivets, pebbles, moss and other pieces that find their own places, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
+`model.build` turns a recipe, a Venom program with a `pub fn model() needs { Recipe }` entry point, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model scattering` for rivets, pebbles, moss and other pieces that find their own places, `model forms` for rounding, padding, lattices and warping, `model variants` for many models from one recipe, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
 
 ```json
 {"name": "model.build", "args": {"base": "r_…", "id": "chair", "source": "pub fn model() needs { Recipe } { part(\"seat\", box(0.45, 0.04, 0.45).shift([0.0, 0.45, 0.0])) }", "requestKey": "chair-1"}}
@@ -20,6 +20,7 @@ Make a model with `model.build`, then check its shape, dimensions and materials 
 - `restore: {"part": "seat", "revision": "r_…"}` brings one part back and leaves the rest alone.
 - `place: {"as": "chair_1", "at": [0, 0, 2], "turn": 90}` puts it in the scene with colliders and working joints. The height in `at` counts from the ground there, also on terrain from `terrain.build`. Grass of the ground stays out of its floor by a `Clearing` component. A model with bones gets a kinematic capsule for `moveAndSlide` and plays its first clip, or `"clip": "walk"`.
 - `update: true` moves a model to the newest version of the libraries it uses.
+- `variants: 6` makes six more models from the recipe, with other values for the parameters that may vary, and a prefab for each: guide `model variants`.
 - `quality`: `draft`, `standard`, `high` or `ultra` textures. `draft` also leaves out the fine bumps of `displace`, so rough models rebuild faster. It stays until you name another.
 - `ms` in the answer says where the time went. Most of a large model goes to `textures` and `levels`. Both are kept with the project while the shapes, masks and level settings stay, so a build that only changes colours is quick, also from a new command. Settle the shapes with `quality: "draft"` or `only` first.
 
@@ -365,6 +366,53 @@ pub fn model() needs { Recipe } {
 - **`warp(by, size, seed:)`** pushes a shape softly to every side, up to `by` and about `size` from one push to the next. For driftwood, old stone, hand-made pots, tentacles. `by` stays under a quarter of `size`. It bends what is there and adds no bumps, which `displace` does. Names and flat faces survive, but the faces are no longer flat.
 - `cell` is the smallest detail that is kept. Leave it out first. A smaller one costs time and triangles with its square.
 - Plain boxes, balls, cylinders, cones, capsules and rings are measured by formula here, so their number of segments does not matter from 5 on. With 3 or 4 they are prisms and pyramids and stay so. After a `cut`, a `bevel` or a `union` their triangles count, so give round things enough segments first.
+
+## variants
+
+One recipe can make many models that are alike and never the same: boulders, trees, crates, books, houses of one street. The recipe says what may differ, and the build makes each of them. A placement graph then lays them out.
+
+```venom
+pub fn model() needs { Recipe } {
+    let wide = param("wide", 1.1, min: 0.5, vary: 0.4)
+    let tall = param("tall", 0.8, min: 0.4, vary: 0.3)
+    let form = param("form", 4.0, min: 0.0, vary: 500.0, step: 1.0).to_u32()
+    let mossy = param_flag("mossy", true, vary: true)
+    let tone = param_word("tone", "#8d897f", options: ["#8d897f", "#7c7f86", "#9a8f7d"], vary: true)
+    let stone = material("stone", .Stone, color: tone)
+    let moss = material("moss", .Plain, color: "#4d6b2a", roughness: 1.0)
+    // It lies in the earth a little, so no stone balances on its tip.
+    let boulder = rock(wide, tall, wide * 0.8, seed: form, worn: 0.4).on(ground()).shift([0.0, -0.15 * tall, 0.0]).paint(stone)
+    let whole: Vec<Shape> = [boulder]
+    if mossy {
+        let tuft = blend([sphere(0.03), sphere(0.022).shift([0.03, -0.005, 0.01])], 0.01).reduce(80).paint(moss)
+        whole.push(scatter_on(boulder, tuft, every: 0.05, facing: UP, angle: 45.0, patches: 0.35, cover: 0.5, vary: 0.4, sink: 0.012, seed: form))
+    }
+    part("boulder", union(whole))
+    budget(held: true)
+}
+```
+
+```json
+{"name": "model.build", "args": {"base": "r_…", "id": "boulder", "path": "recipes/boulder.venom", "variants": {"count": 6, "seed": 1}, "requestKey": "boulder-1"}}
+```
+
+- **What may differ**: `vary` on a `param` is how far a variant may go to either side of its value, in the parameter's own unit and inside `min` and `max`. `step: 1.0` keeps to whole numbers, as counts and seeds need. `param_word` with `options` and `param_flag` take `vary: true`. A parameter without `vary` is the same in all of them.
+- **A form for each**: let one parameter be the seed of `rock`, `displace`, `random` and `scatter_on`, with a wide `vary` and `step: 1.0`. Then no two have the same bumps.
+- **What comes out**: `boulder` itself and the models `boulder_v1` to `boulder_v6`. Each keeps the recipe with its own values, so `model.inspect` and `model.export` work on it. The last picture shows all of them at one scale. `variants` in the answer lists their values, sizes and findings.
+- **Look first**: `quality: "draft"` with `dryRun: true` shows them soon and saves nothing. Another `seed` gives other ones. More of them leave the first ones as they are.
+- **After a change of the recipe** the variants stay behind until a build says `variants: true`, which makes the same ones anew. `variants: false` lets go of them.
+- **In the scene**: a prefab with the name of each model, with its colliders as one fixed body. Joints stay at rest. `variants: {"count": 6, "body": false}` leaves the bodies out, for pebbles and plants. `"prefabs": false` leaves the scene alone. A prefab that is there keeps what you set on it.
+- **Lay them out** with `geometry.pcg`. Each point gets one of `prefabs`, and `weight` makes some more frequent:
+
+```json
+{"name": "geometry.pcg", "args": {"base": "r_…", "id": "boulders", "recipe": {"seed": 3, "nodes": [
+  {"id": "at", "type": "sample", "bounds": [-30, -30, 30, 30], "count": 80, "spacing": 3},
+  {"id": "turn", "type": "transform", "input": "at", "yawDegrees": [0, 360], "scale": [0.8, 1.2]},
+  {"id": "out", "type": "spawnPrefab", "input": "turn", "prefabs": [{"prefab": "boulder", "weight": 2}, "boulder_v1", "boulder_v2", "boulder_v3"]}
+]}, "requestKey": "boulders-1"}}
+```
+
+- Copies of one model share its mesh and textures, and each variant has its own. Four to eight are enough for a field: turned and scaled, nobody finds the same one twice.
 
 ## layers
 

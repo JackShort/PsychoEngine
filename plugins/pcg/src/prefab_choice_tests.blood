@@ -1,0 +1,44 @@
+/// A graph that chooses among several prefabs for each point.
+namespace pe_pcg
+
+priv fn choice_project() -> PcgProject {
+    let p = PcgProject.blank()
+    for name in ["rock", "rock_v1", "rock_v2"] { let _ = p.prefabs.insert(name.clone(), Components.default()) }
+    p
+}
+priv fn chosen(spawn: str, more: str = "") -> Vec<PcgSpawn> fails { PcgError } {
+    let graph = PcgGraph.from_json(parse_json_str(
+        "{\"seed\":5,\"nodes\":[{\"id\":\"g\",\"type\":\"sample\",\"mode\":\"grid\",\"bounds\":[-20,-20,20,20],\"spacing\":2.0},{\"id\":\"f\",\"type\":\"filter\",\"input\":\"g\"$more},{\"id\":\"s\",\"type\":\"spawnPrefab\",\"input\":\"f\",\"maxInstances\":1000,$spawn}]}"
+    )?)?
+    graph.evaluate(choice_project(), .None)?.spawns
+}
+priv fn how_many(spawns: [PcgSpawn], name: str) -> u64 { [s.slot for s in spawns if s.prefab == name].len() }
+
+test "each point gets one of the prefabs by their weights, and keeps it when others go" {
+    let even = chosen("\"prefabs\":[\"rock\",\"rock_v1\",\"rock_v2\"]")?
+    assert even.len() > 300
+    for name in ["rock", "rock_v1", "rock_v2"] {
+        let n = how_many(even, name)
+        assert n * 5 > even.len() && n * 2 < even.len()
+    }
+    let again = chosen("\"prefabs\":[\"rock\",\"rock_v1\",\"rock_v2\"]")?
+    for i in 0u64..even.len() { assert again[i].prefab == even[i].prefab }
+
+    let heavy = chosen("\"prefabs\":[{\"prefab\":\"rock\",\"weight\":9},\"rock_v1\"]")?
+    assert how_many(heavy, "rock") * 100 > heavy.len() * 82 && how_many(heavy, "rock_v1") > 10
+
+    // Half of the points go. Those that stay show what they showed.
+    let fewer = chosen("\"prefabs\":[\"rock\",\"rock_v1\",\"rock_v2\"]", ",\"includeRegions\":[{\"outer\":[[-20,-20],[0,-20],[0,20],[-20,20]]}]")?
+    assert fewer.len() > 100 && fewer.len() < even.len()
+    for s in fewer { for e in even { if e.slot == s.slot { assert e.prefab == s.prefab } } }
+
+    let one = chosen("\"prefab\":\"rock_v2\"")?
+    assert how_many(one, "rock_v2") == one.len()
+}
+
+test "a choice of prefabs that makes no sense is refused" {
+    for bad in [
+        "\"prefabs\":[]", "\"prefab\":\"rock\",\"prefabs\":[\"rock\"]", "\"prefabs\":[\"rock\",\"gone\"]", "\"tags\":[\"a\"]",
+        "\"prefabs\":[{\"prefab\":\"rock\",\"weight\":0}]", "\"prefabs\":[{\"weight\":1}]", "\"prefabs\":\"rock\"", "\"prefabs\":[7]",
+    ] { assert (try chosen(bad)).is_err() }
+}

@@ -1,0 +1,127 @@
+/// Variants of one model, and the prefabs that show them.
+namespace pe_modeler
+
+priv fn varied_rows(answer: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if answer.get_view("variants") is .Some(.List { items }) { for i in 0u64..items.len() { out.push(items[i].clone()) } }
+    out
+}
+priv fn scene_now(lab: ModelerLab) -> std.json.Value {
+    let project = lab.revisions.get_cloned(lab.head) ?? Map.new<str, str>()
+    (try std.json.Value.parse(project.get_cloned("scenes/main.scene.json") ?? "{}")).ok() ?? std.json.Value.Null
+}
+priv fn refused_code(mut lab: ModelerLab, args: str) -> str {
+    match lab.call_raw("model.build", args) {
+        .Err(.Refused { code, .. }) => code.clone()
+        _ => "built"
+    }
+}
+
+test "one recipe makes variants that are models of their own, with a prefab for each" {
+    let lab = ModelerLab.new()
+    let made = lab.call_json("model.build", r#"{"id":"post","source":"VARIED_POST","variants":{"count":4,"seed":7},"views":["front"]}"#)
+    let rows = varied_rows(made)
+    assert rows.len() == 4
+    let seen: Vec<str> = []
+    for i in 0u64..4u64 {
+        let id = "post_v${i + 1}"
+        assert text_arg(rows[i], "id") == .Some(id.clone())
+        let given = place_child(rows[i], "params")
+        let tall = f64_arg(given, "tall", 0.0)
+        assert tall >= 0.6 && tall <= 1.2
+        let boards = f64_arg(given, "boards", 0.0)
+        assert boards >= 1.0 && boards <= 5.0 && boards == std.f64.floor(boards)
+        let size = (try std.json.decode<[f64; 3]>(place_child(rows[i], "size").encode())).ok() ?? [0.0f64, 0.0, 0.0]
+        assert near(size[1], tall, 1.0e-3)
+        let digest = lab.asset_digest(id)
+        assert !digest.is_empty() && !seen.contains(digest)
+        seen.push(digest)
+    }
+    // The pictures: those of the model, and one sheet with it and its variants.
+    let .Some(.List { items: pictures }) = made.get_view("previews") else { assert false; return }
+    assert pictures.len() == 2
+
+    let prefabs = place_child(scene_now(lab), "prefabs")
+    for id in ["post", "post_v1", "post_v2", "post_v3", "post_v4"] {
+        let one = place_child(prefabs, id)
+        assert text_arg(place_child(one, "Visual"), "asset") == .Some(id.clone())
+        assert text_arg(place_child(one, "Body"), "kind") == .Some("static")
+        assert place_child(one, "Body").get_view("shape") is .Some(_)
+    }
+    // The same call once more finds everything as it is.
+    let head = lab.head.clone()
+    let again = lab.call_json("model.build", r#"{"id":"post","variants":true,"views":[]}"#)
+    assert varied_rows(again).len() == 4 && lab.head == head
+
+    // A variant is an ordinary model, and a change of the first one says that they are behind.
+    let look = lab.call_json("model.inspect", r#"{"id":"post_v2"}"#)
+    assert look.get_view("rows") is .Some(_)
+    let taller = lab.call_json("model.build", r#"{"id":"post","params":{"tall":1.1},"views":[]}"#)
+    assert std.json.encode(taller).contains("variants: true")
+}
+
+test "a prefab keeps what somebody set, and another one with the same name is left alone" {
+    let lab = ModelerLab.new()
+    lab.write_record("scenes/main.scene.json", r#"{"entities":[],"prefabs":{"post_v1":{"Visual":{"kind":"box","size":[1,1,1]}}}}"#)
+    let first = lab.call_json("model.build", r#"{"id":"post","source":"VARIED_POST","variants":2,"views":[]}"#)
+    assert std.json.encode(place_child(first, "prefabs")) == r#"["post","post_v2"]"#
+    assert text_arg(place_child(place_child(place_child(scene_now(lab), "prefabs"), "post_v1"), "Visual"), "kind") == .Some("box")
+
+    // Someone takes the body away and writes something of their own.
+    let scene = scene_now(lab)
+    let all = place_fields(place_child(scene, "prefabs"))
+    all.raw("post_v2", r#"{"Visual":{"asset":"post_v2","kind":"model","layer":"yard"}}"#)
+    let next = place_fields(scene)
+    next.raw("prefabs", all.text())
+    lab.write_record("scenes/main.scene.json", next.text())
+    let _ = lab.call_json("model.build", r#"{"id":"post","params":{"tall":0.8},"variants":true,"views":[]}"#)
+    let kept = place_child(place_child(scene_now(lab), "prefabs"), "post_v2")
+    assert kept.get_view("Body") is .None && text_arg(place_child(kept, "Visual"), "layer") == .Some("yard")
+}
+
+test "what cannot be varied is refused, and a dry run saves nothing" {
+    let lab = ModelerLab.new()
+    let _ = lab.call_json("model.build", r#"{"id":"box_v2","source":"PARAMS_AB","views":[]}"#)
+    assert refused_code(mut lab, r#"{"id":"plain","source":"PARAMS_AB","variants":3}"#) == "nothing_varies"
+    assert refused_code(mut lab, r#"{"id":"post","source":"VARIED_POST","variants":0}"#) == "bad_variants"
+    assert refused_code(mut lab, r#"{"id":"post","source":"VARIED_POST","variants":25}"#) == "bad_variants"
+    assert refused_code(mut lab, r#"{"id":"post","source":"VARIED_POST","variants":true}"#) == "bad_variants"
+    assert refused_code(mut lab, r#"{"id":"post","source":"VARIED_POST","variants":{"count":2,"sead":1}}"#) == "bad_variants"
+    assert refused_code(mut lab, r#"{"id":"post","source":"VARIED_POST","only":["post"],"variants":2}"#) == "bad_variants"
+    assert refused_code(mut lab, r#"{"id":"box","source":"VARIED_POST","variants":2}"#) == "name_taken"
+    let head = lab.head.clone()
+    let dry = lab.call_json("model.build", r#"{"id":"post","source":"VARIED_POST","variants":2,"dryRun":true,"views":[]}"#)
+    assert varied_rows(dry).len() == 2 && dry.get_view("prefabs") is .None && lab.head == head
+}
+
+test "values of variants spread over their ranges and stay when more are asked for" {
+    let params = Map.new<str, recipe.DocParam>()
+    let number = |text: str| (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null
+    params.insert("tall", recipe.DocParam { value: number("1"), min: .Some(0.5), max: .Some(1.2), vary: .Some(0.4) })
+    params.insert("wide", recipe.DocParam { value: number("2"), vary: .Some(1.0) })
+    params.insert("lid", recipe.DocParam { value: .Bool { value: true }, vary: .Some(1.0) })
+    params.insert("deep", recipe.DocParam { value: number("3") })
+    let few = drawn_values(params, VariantRequest { count: 4 })?
+    let many = drawn_values(params, VariantRequest { count: 12 })?
+    for i in 0u64..4u64 { assert std.json.encode(few[i]) == std.json.encode(many[i]) }
+    for name in ["tall", "wide"] {
+        let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+        for row in many {
+            let x = match row.get_view(name) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+            low = kernel.min(low, x)
+            high = kernel.max(high, x)
+        }
+        let (from, to): (f64, f64) = if name == "tall" { (0.6, 1.2) } else { (1.0, 3.0) }
+        assert low >= from && high <= to && high - low > (to - from) * 0.7
+    }
+    let lids = [i for i in 0u64..many.len() if std.json.encode(many[i]).contains("true")].len()
+    assert lids > 2 && lids < 10
+    assert many[0].get_view("deep") is .None
+    assert std.json.encode(drawn_values(params, VariantRequest { count: 4, seed: 2 })?) != std.json.encode(few)
+
+    // Two flags have three forms besides the first one.
+    let flags = Map.new<str, recipe.DocParam>()
+    for name in ["a", "b"] { flags.insert(name.clone(), recipe.DocParam { value: .Bool { value: true }, vary: .Some(1.0) }) }
+    assert drawn_values(flags, VariantRequest { count: 3 })?.len() == 3
+    assert (try drawn_values(flags, VariantRequest { count: 4 })).is_err()
+}

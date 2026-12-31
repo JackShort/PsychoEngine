@@ -41,6 +41,49 @@ pub fn SampleMode.from_str(s: str) -> SampleMode fails { PcgError } {
     fail pcg_err("Unknown SampleMode $s")
 }
 
+/// A prefab that a point may get, and how often against the others.
+pub struct PrefabChoice {
+    pub prefab: str
+    pub weight: f64
+}
+/// `prefab`, or `prefabs` with names and `{prefab, weight}` in any mix.
+priv fn prefab_choices(v: std.json.Value) -> Vec<PrefabChoice> fails { PcgError } {
+    let one = jget_str(v, "prefab")
+    let .Some(list) = jget(v, "prefabs") else {
+        let .Some(prefab) = one else { fail pcg_err("PcgNode.spawnPrefab requires prefab or prefabs") }
+        return [PrefabChoice { prefab, weight: 1.0 }]
+    }
+    if one is .Some(_) { fail pcg_err("PcgNode.spawnPrefab takes prefab or prefabs, not both") }
+    let .List { items } = list else { fail pcg_err("PcgNode.spawnPrefab prefabs must be a list of prefab names or {prefab, weight}") }
+    let out: Vec<PrefabChoice> = []
+    for i in 0u64..items.len() {
+        if items[i] is .Str { value } { out.push(PrefabChoice { prefab: value.clone(), weight: 1.0 }); continue }
+        jcheck_fields(items[i], ["prefab", "weight"], "PcgNode.spawnPrefab.prefabs")?
+        let .Some(prefab) = jget_str(items[i], "prefab") else { fail pcg_err("PcgNode.spawnPrefab prefabs[$i] requires prefab") }
+        let weight = (jget_f32(items[i], "weight") ?? 1.0f32).to_f64()
+        if !(std.f64.is_finite(weight) && weight > 0.0) { fail pcg_err("PcgNode.spawnPrefab prefabs[$i] weight must be above 0") }
+        out.push(PrefabChoice { prefab, weight })
+    }
+    if out.is_empty() { fail pcg_err("PcgNode.spawnPrefab prefabs is empty") }
+    out
+}
+/// The prefab for a point. It depends on the seed and the point's slot alone, so a point keeps its prefab when
+/// others come or go.
+@deterministic
+priv fn pick_prefab(choices: [PrefabChoice], luck: RandomStream, slot: u32) -> str fails { PcgError } {
+    if choices.len() > 1u64 {
+        let total = 0.0f64
+        for c in choices { total += c.weight }
+        let own = luck.fork_fast(slot)
+        let left = own.unit()? * total
+        for c in choices {
+            left -= c.weight
+            if left < 0.0 { return c.prefab.clone() }
+        }
+    }
+    choices[choices.len() - 1u64].prefab.clone()
+}
+
 pub enum PcgNode {
     Sample {
         id: str
@@ -111,7 +154,7 @@ pub enum PcgNode {
     SpawnPrefab {
         id: str
         input: str
-        prefab: str
+        prefabs: Vec<PrefabChoice>
         overrides: pe_codec.SortedMap<std.json.Value>
         tags: Vec<str>
         max_instances: Option<u64>
@@ -215,9 +258,9 @@ pub fn PcgNode.from_json(v: std.json.Value) -> PcgNode fails { PcgError } {
         return .Merge { id, inputs: move inputs }
     }
     if ty == "spawnPrefab" {
-        jcheck_fields(v, ["type", "id", "input", "prefab", "overrides", "tags", "maxInstances"], "PcgNode.spawnPrefab")?
+        jcheck_fields(v, ["type", "id", "input", "prefab", "prefabs", "overrides", "tags", "maxInstances"], "PcgNode.spawnPrefab")?
         let .Some(input) = jget_str(v, "input") else { fail pcg_err("PcgNode.spawnPrefab requires input") }
-        let .Some(prefab) = jget_str(v, "prefab") else { fail pcg_err("PcgNode.spawnPrefab requires prefab") }
+        let prefabs = prefab_choices(v)?
         let ovs = pe_codec.SortedMap.new<std.json.Value>()
         if jget(v, "overrides") is .Some(ov) {
             match ov {
@@ -229,7 +272,7 @@ pub fn PcgNode.from_json(v: std.json.Value) -> PcgNode fails { PcgError } {
             }
         }
         let tags = match jget(v, "tags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
-        return .SpawnPrefab { id, input, prefab, overrides: move ovs, tags: move tags, max_instances: jget_u64(v, "maxInstances") }
+        return .SpawnPrefab { id, input, prefabs: move prefabs, overrides: move ovs, tags: move tags, max_instances: jget_u64(v, "maxInstances") }
     }
     fail pcg_err("Unknown PCG node type $ty")
 }

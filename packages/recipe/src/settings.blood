@@ -1,12 +1,21 @@
 /// What holds for the whole model: its parameters, what it may cost and how it is finished.
 namespace recipe
 
-pub struct ParamMore { min: f64 = UNSET, max: f64 = UNSET, about: str = "" }
+pub struct ParamMore { min: f64 = UNSET, max: f64 = UNSET, vary: f64 = UNSET, step: f64 = UNSET, about: str = "" }
 
-/// A number that the caller may choose. It gives back the chosen one, or `value`.
+/// A number that the caller may choose. It gives back the chosen one, or `value`. The variants of the model get values up to
+/// `vary` to either side of it, within the limits. With `step` they lie whole steps away.
 pub fn param(name: str, value: f64, o: ParamMore = ParamMore {}, @caller site: std.Site) -> f64 needs { Recipe } {
     let line = line_of("$site")
-    let spec = DocParam { value: number_value(value), min: option(o.min), max: option(o.max), about: o.about.clone() }
+    if given(o.vary) && !(std.f64.is_finite(o.vary) && o.vary > 0.0) {
+        refuse("bad_vary", "param(\"$name\") has vary: ${o.vary}. It is how far a variant may go to either side of $value, so it is above 0.", "vary: ${std.num.max(std.f64.abs(value) * 0.2, 0.1)}", line)
+        return value
+    }
+    if given(o.step) && !(std.f64.is_finite(o.step) && o.step > 0.0 && given(o.vary) && o.step <= o.vary) {
+        refuse("bad_vary", "param(\"$name\") has step: ${o.step}. It goes with a `vary` of at least one step.", "vary: 3.0, step: 1.0", line)
+        return value
+    }
+    let spec = DocParam { value: number_value(value), min: option(o.min), max: option(o.max), vary: option(o.vary), step: option(o.step), about: o.about.clone() }
     let out = value
     match asked_param(name, spec, line) {
         .None => {}
@@ -29,15 +38,16 @@ priv fn below(a: f64, b: f64) -> bool { given(a) && given(b) && a < b }
 
 priv fn bound(n: f64) -> str { if given(n) { "$n" } else { "anything" } }
 
-pub struct WordMore { options: Vec<str> = [], about: str = "" }
+pub struct WordMore { options: Vec<str> = [], vary: bool = false, about: str = "" }
 
-/// A word that the caller may choose, such as a color.
+/// A word that the caller may choose, such as a color. With `vary` each variant of the model gets one of the `options`.
 pub fn param_word(name: str, value: str, o: WordMore = WordMore {}, @caller site: std.Site) -> str needs { Recipe } {
     let line = line_of("$site")
     let options: Vec<std.json.Value> = []
     for w in o.options { options.push(text_value(w)) }
     if o.options.len() != 0u64 && !holds(o.options, value) { refuse("param_out_of_range", "param_word(\"$name\") has the default \"$value\", which is not one of its options ${listed(o.options)}.", "", line) }
-    let spec = DocParam { value: text_value(value), options, about: o.about.clone() }
+    if o.vary && o.options.len() < 2 { refuse("bad_vary", "param_word(\"$name\") varies, so it needs at least two `options` to choose from.", "options: [\"$value\", \"other\"], vary: true", line) }
+    let spec = DocParam { value: text_value(value), options, vary: varies(o.vary), about: o.about.clone() }
     match asked_param(name, spec, line) {
         .None => value.clone()
         .Some(.Str { value: w }) => {
@@ -49,10 +59,13 @@ pub fn param_word(name: str, value: str, o: WordMore = WordMore {}, @caller site
     }
 }
 
-pub struct FlagMore { about: str = "" }
+priv fn varies(yes: bool) -> Option<f64> { if yes { .Some(1.0) } else { .None } }
 
+pub struct FlagMore { vary: bool = false, about: str = "" }
+
+/// A choice between yes and no. With `vary` about half of the model's variants get each.
 pub fn param_flag(name: str, value: bool, o: FlagMore = FlagMore {}, @caller site: std.Site) -> bool needs { Recipe } {
-    match asked_param(name, DocParam { value: .Bool { value }, about: o.about.clone() }, line_of("$site")) {
+    match asked_param(name, DocParam { value: .Bool { value }, vary: varies(o.vary), about: o.about.clone() }, line_of("$site")) {
         .None => value
         .Some(.Bool { value: chosen }) => chosen
         .Some(other) => { wrong_param(name, other, "true or false", "$value"); value }

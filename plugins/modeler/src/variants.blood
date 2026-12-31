@@ -1,0 +1,358 @@
+/// Variants of one model: its recipe with other values for the parameters that may vary. Each is a model of its own, and a
+/// prefab shows each in the scene, so a placement graph can choose among them.
+namespace pe_modeler
+
+priv const MOST_VARIANTS: u64 = 24
+/// Settings of an asset: what variants a model has, and what model a variant comes from.
+const VARIANT_MARKS: [str; 2] = ["modelerVariants", "modelerVariant"]
+/// The parameters walk through their ranges in strides whose multiples never meet, so a few variants already differ well.
+priv const STRIDES: [f64; 12] = [
+    0.414213562373, 0.732050807569, 0.236067977500, 0.645751311065, 0.316624790355, 0.605551275464,
+    0.358898943541, 0.795831523313, 0.385164807135, 0.567764362830, 0.403124237433, 0.557438524302,
+]
+
+/// How a tile and a prefab of a model are made when it stands beside its variants.
+@derive(Copy)
+struct VariantView {
+    /// Pixels along a side of its tile, or 0 for none.
+    tile: u32 = 0
+    /// Metres that every tile shows, so sizes can be compared.
+    wide: f64 = 0.0
+    prefab: bool = false
+    body: bool = true
+}
+
+struct VariantPlan {
+    view: VariantView
+    briefs: Vec<BuildBrief>
+    values: Vec<Map<str, std.json.Value>>
+}
+
+@derive(Copy)
+priv struct VariantRequest { count: u64, seed: u32 = 1, prefabs: bool = true, body: bool = true }
+
+priv fn bad_variants(message: str) -> pe_plugin.PluginError {
+    explained(kernel.Fault.new("bad_variants", message).with_fix("variants: 6, or variants: {count: 6, seed: 2}"))
+}
+
+/// What the call or the stored model says about variants.
+priv fn read_variants(value: std.json.Value) -> VariantRequest fails { pe_plugin.PluginError } {
+    let asked = VariantRequest { count: 0 }
+    match value {
+        .Object { keys, .. } => {
+            let known: Vec<str> = ["count", "seed", "prefabs", "body"]
+            for i in 0u64..keys.len() { if !is_listed(known, keys[i]) { fail bad_variants("`variants` takes ${std.text.join(known, ", ")} and not `${keys[i]}`.") } }
+            asked.count = u64_arg(value, "count", 0)
+            let seed = u64_arg(value, "seed", 1)
+            if seed > 0xffff_ffffu64 { fail bad_variants("The `seed` of variants is a whole number up to 4294967295.") }
+            asked.seed = seed.to_u32()
+            asked.prefabs = bool_arg(value, "prefabs", true)
+            asked.body = bool_arg(value, "body", true)
+        }
+        _ => { asked.count = value.as_u64() ?? 0 }
+    }
+    if asked.count < 1 || asked.count > MOST_VARIANTS { fail bad_variants("A model has from 1 to $MOST_VARIANTS variants.") }
+    asked
+}
+
+/// The builds of all variants, with everything they ask for. None when the call wants no variants.
+fn variant_plan(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, mut own: BuildBrief) -> Option<VariantPlan> fails { pe_plugin.PluginError } {
+    let .Some(value) = args.get_view("variants") else { return .None }
+    if value is .Null { return .None }
+    let asked = VariantRequest { count: 0 }
+    if value is .Bool { value: yes } {
+        let stored = own.extras.get_cloned("modelerVariants")
+        if !yes { let _ = own.extras.remove("modelerVariants"); return .None }
+        let .Some(text) = stored else { fail bad_variants("`${own.id}` has no variants yet, so say how many it gets.") }
+        asked = read_variants(place_value(text)?)?
+    } else { asked = read_variants(value)? }
+    if !own.only_parts.is_empty() { fail bad_variants("`only` draws parts and saves nothing, and variants are whole models. Leave one of them out.") }
+
+    let values = drawn_values(own.own_doc.params, asked)?
+    let count = asked.count + 1
+    let shows = !(args.get_view("views") is .Some(.List { items }) && items.len() == 0)
+    let edge = if !shows { 0u32 } else if count <= 4 { 480u32 } else if count <= 9 { 400u32 } else { 320u32 }
+    let view = VariantView { tile: edge, prefab: asked.prefabs && !own.dry_run, body: asked.body }
+    let start = own.before_record.clone() ?? Record {}
+    start.source = own.source.clone()
+    start.params = own.params.clone()
+    start.kept = own.kept.clone()
+    start.images = own.images.clone()
+    start.libraries = own.libraries.clone()
+    start.quality = own.quality_name.clone()
+
+    let briefs: Vec<BuildBrief> = []
+    for i in 0u64..values.len() {
+        let name = "${own.id}_v${i + 1}"
+        if !world.valid_id(name) { fail pe_plugin.refused("invalid_id", "`$name` is too long for the name of a variant. Give the model a shorter one.", "{}") }
+        if ctx.record("assets/${name}.asset.json")? is .Some(text) {
+            let from = place_child(place_child(place_value(text)?, "settings"), "modelerVariant")
+            if text_arg(from, "of") != .Some(own.id.clone()) {
+                fail pe_plugin.refused("name_taken", "`$name` is a model of its own, so no variant of `${own.id}` can take that name.", "{\"fix\":\"Rename one of the two models.\"}")
+            }
+        }
+        let request = Fields.new()
+        request.put("id", name)
+        request.put("params", values[i])
+        request.raw("views", "[]")
+        request.put("dryRun", own.dry_run)
+        request.put("strict", own.strict)
+        for right in ["author", "license", "distribute"] { if args.get_view(right) is .Some(v) { request.raw(right, v.encode()) } }
+        if own.before_loaded is .Some(bl) {
+            if text_arg(args, "author") is .None { request.put("author", bl.author) }
+            if text_arg(args, "license") is .None { request.put("license", bl.license) }
+            if args.get_view("distribute") is .None { request.put("distribute", bl.distribute) }
+        }
+        let brief = prepare_build(mut ctx, place_value(request.text())?, .Some(start.clone())) catch { e => fail of_variant(name, values[i], e) }
+        brief.merged = false
+        brief.variant = .Some(view)
+        let from = Fields.new()
+        from.put("of", own.id)
+        from.put("number", i + 1)
+        brief.extras.clear()
+        brief.extras.insert("modelerVariant", from.text())
+        briefs.push(move brief)
+    }
+    let left: Vec<str> = []
+    for i in asked.count..MOST_VARIANTS {
+        let name = "${own.id}_v${i + 1}"
+        let .Some(_) = ctx.record("assets/${name}.asset.json")? else { break }
+        left.push("`$name`")
+    }
+    if !left.is_empty() { own.notices.push("${std.text.join(left, ", ")} came from an earlier build with more variants and stay as they were. Remove them if nothing shows them.") }
+    if view.prefab { let _ = scene_of(mut ctx)? }
+
+    let mark = Fields.new()
+    mark.put("count", asked.count)
+    mark.put("seed", asked.seed)
+    mark.put("prefabs", asked.prefabs)
+    mark.put("body", asked.body)
+    own.extras.insert("modelerVariants", mark.text())
+    own.variant = .Some(view)
+    .Some(VariantPlan { view, briefs, values })
+}
+
+/// What to tell when a model changes and its variants do not.
+fn variants_behind(mut ctx: pe_plugin.AuthorCtx, mut own: BuildBrief) -> Option<str> fails { pe_plugin.PluginError } {
+    let .Some(text) = own.extras.get_cloned("modelerVariants") else { return .None }
+    if own.dry_run || !own.only_parts.is_empty() { return .None }
+    if ctx.record("assets/${own.id}_v1.asset.json")? is .None { let _ = own.extras.remove("modelerVariants"); return .None }
+    .Some("The variants of `${own.id}` still follow the model as it was before. Build with variants: true to bring them along (${u64_arg(place_value(text)?, "count", 0)} models).")
+}
+
+/// A refusal that names the variant which it is about.
+priv fn of_variant(id: str, values: Map<str, std.json.Value>, e: pe_plugin.PluginError) -> pe_plugin.PluginError {
+    if e is .Refused { code, message, details } { return pe_plugin.refused(code, "`$id` with ${std.json.encode(values)}: $message", details) }
+    e.clone()
+}
+
+/// Where a parameter stands between the ends of its range for the variant with this number, from 0 up to 1.
+@deterministic
+priv fn share_of(seed: u32, name: str, order: u64, number: u64) -> f64 {
+    let start = (kernel.preview.radix16(pe_codec.digest_str("variant $seed $name")[0u64..8u64]) ?? 0u32).to_f64() / 4294967296.0
+    let at = start + number.to_f64() * STRIDES[order % STRIDES.len()]
+    at - std.f64.floor(at)
+}
+
+/// The value of one parameter at a share of its range.
+priv fn value_at(p: recipe.DocParam, share: f64) -> std.json.Value {
+    if p.value is .Bool { .. } { return .Bool { value: share < 0.5 } }
+    let .Some(middle) = p.value.as_f64() else {
+        let at = std.num.min((share * p.options.len().to_f64()).to_u64(), p.options.len() - 1)
+        return p.options[at].clone()
+    }
+    let far = p.vary ?? 0.0
+    let low = kernel.max(middle - far, p.min ?? -std.f64.INFINITY)
+    let high = kernel.min(middle + far, p.max ?? std.f64.INFINITY)
+    let x = low + (high - low) * share
+    if p.step is .Some(step) {
+        let first = std.f64.ceil((low - middle) / step - 1.0e-9)
+        let last = std.f64.floor((high - middle) / step + 1.0e-9)
+        x = middle + kernel.min(first + std.f64.floor(share * (last - first + 1.0)), last) * step
+    }
+    let text = std.json.encode(tidy(x))
+    (try std.json.Value.parse(text)).ok() ?? p.value.clone()
+}
+
+/// The values of each variant. The first ones stay the same when more are asked for.
+priv fn drawn_values(params: Map<str, recipe.DocParam>, asked: VariantRequest) -> Vec<Map<str, std.json.Value>> fails { pe_plugin.PluginError } {
+    let names = [params.keys_view()[i].clone() for i in 0u64..params.len() if params.values_view()[i].vary is .Some(_)]
+    if names.is_empty() {
+        let first = if params.is_empty() { "height" } else { params.keys_view()[0u64].clone() }
+        fail explained(kernel.Fault.new("nothing_varies", "No parameter of this recipe says how far it may vary, so all variants would be the same.").with_fix("param(\"$first\", 1.0, vary: 0.2)"))
+    }
+    let seen: Vec<str> = []
+    let own = Map.new<str, std.json.Value>()
+    for n in names { if params.get_view(n) is .Some(p) { own.insert(n.clone(), p.value.clone()) } }
+    seen.push(std.json.encode(own))
+    let out: Vec<Map<str, std.json.Value>> = []
+    // Flags and short lists soon repeat themselves. Those are passed over.
+    for number in 1u64..=(asked.count * 8 + 64) {
+        if out.len() == asked.count { break }
+        let row = Map.new<str, std.json.Value>()
+        for j in 0u64..names.len() {
+            if params.get_view(names[j]) is .Some(p) { row.insert(names[j].clone(), value_at(p, share_of(asked.seed, names[j], j, number))) }
+        }
+        let text = std.json.encode(row)
+        if seen.contains(text) { continue }
+        seen.push(text)
+        out.push(move row)
+    }
+    if out.len() < asked.count {
+        fail explained(kernel.Fault.new("too_few_variants", "What may vary gives only ${out.len()} variants that differ, not ${asked.count}.").with_fix(if out.is_empty() { "Let another param vary." } else { "variants: ${out.len()}" }))
+    }
+    out
+}
+
+/// Build the model and all of its variants. The shapes of all come first: one that cannot be made ends the command before the
+/// slow textures.
+fn build_with_variants(
+    mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, move own: BuildBrief, move plan: VariantPlan, mark: |str| -> (),
+) -> str fails { pe_plugin.PluginError } {
+    let VariantPlan { view, briefs, values } = move plan
+    mark("shapes")
+    let (first, _) = kernel.eval.evaluate(own.doc, mut cache) catch { e => fail explained(e) }
+    let wide = across(first)
+    for i in 0u64..briefs.len() {
+        let (model, _) = kernel.eval.evaluate(briefs[i].doc, mut cache) catch { e => fail of_variant(briefs[i].id, values[i], explained(e)) }
+        wide = kernel.max(wide, across(model))
+    }
+    view.wide = wide
+    let id = own.id.clone()
+    let dry = own.dry_run
+    own.variant = .Some(view)
+    let built = finish_build(mut cache, mut ctx, move own, mark)?
+    let tiles: Vec<Picture> = []
+    let prefabs: Vec<(str, str)> = [(id.clone(), built.prefab.clone())]
+    if built.tile.take() is .Some(t) { tiles.push(t) }
+    let rows: Vec<str> = []
+    let count = briefs.len()
+    let number = 0u64
+    for b in move briefs {
+        mark("variant ${number + 1} of $count")
+        let start = std.perf.now_ns()
+        b.variant = .Some(view)
+        b.before_record = .Some(built.record.clone())
+        let name = b.id.clone()
+        let one = finish_build(mut cache, mut ctx, move b, |_phase| {}) catch { e => fail of_variant(name, values[number], e) }
+        let row = Fields.new()
+        row.put("id", name)
+        row.put("params", values[number])
+        row.put("size", one.record.size)
+        row.put("triangles", one.record.triangles)
+        row.put("ms", measured_ms(std.perf.now_ns() - start))
+        if one.findings > 0 { if one.out.rows.get_cloned("report") is .Some(r) { row.raw("report", r) } }
+        rows.push(row.text())
+        prefabs.push((name, one.prefab.clone()))
+        if one.tile.take() is .Some(t) { tiles.push(t) }
+        number += 1
+    }
+    built.out.raw("variants", "[${std.text.join(rows, ",")}]")
+    if !tiles.is_empty() {
+        let sheet = picture_grid(tiles, grid_columns(tiles.len()))
+        let (_, path, thumb) = keep_preview_picture(mut ctx, sheet, "$id and its variants")
+        built.previews.push(path)
+        built.thumbs.push(thumb)
+    }
+    if view.prefab && !dry {
+        let names = write_prefabs(mut ctx, prefabs, mut built.notices)?
+        built.out.put("prefabs", names)
+    }
+    built.text()
+}
+
+priv fn across(model: kernel.Model) -> f64 { if model.bounds() is .Some(b) { b.size().length() } else { 0.0 } }
+
+/// The model from the usual side, at the scale that all variants share.
+fn variant_tile(model: kernel.Model, id: str, view: VariantView) -> Picture {
+    let shot = PreviewShot.named("hero")
+    shot.label = id.clone()
+    if model.bounds() is .Some(b) && view.wide > 0.0 {
+        shot.focus_point = .Some(b.center())
+        shot.focus_size = .Some(view.wide)
+    }
+    let marks: Vec<kernel.check.Finding> = []
+    render_model_tile(model, shot, view.tile, view.tile, marks)
+}
+
+/// The prefab that shows a model at rest, with the colliders of its parts as one fixed body.
+fn variant_prefab(
+    id: str, model: kernel.Model, fits: [Vec<FitRow>], body: bool, mut notices: Vec<str>,
+) -> str fails { pe_plugin.PluginError } {
+    let visual = Fields.new()
+    visual.put("asset", id)
+    visual.put("kind", "model")
+    if !model.clips.is_empty() {
+        visual.put("clip", model.clips[0u64].name)
+        visual.put("looping", model.clips[0u64].looping)
+    }
+    let out = Fields.new()
+    out.raw("Transform", "{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}")
+    out.raw("Visual", visual.text())
+    if body && fits.any({ f => !f.is_empty() }) {
+        let all = [i for i in 0u64..model.parts.len()]
+        let shape = body_geometry(model, all, fits, model.rest(), DVec3.ZERO, false, mut notices)?
+        let fixed = Fields.new()
+        fixed.put("kind", "static")
+        fixed.raw("shape", shape.to_json().encode())
+        out.raw("Body", fixed.text())
+    }
+    out.text()
+}
+
+/// The scene that the project starts with: its name, and its record.
+priv fn scene_of(mut ctx: pe_plugin.AuthorCtx) -> (str, std.json.Value) fails { pe_plugin.PluginError } {
+    let game = place_value(ctx.record("game.json")? ?? "{}")?
+    let name = text_arg(game, "scene") ?? "main"
+    let scene = place_value(ctx.record("scenes/${name}.scene.json")? ?? "{\"entities\":[]}")?
+    (name, scene)
+}
+
+/// Write a prefab for each model and tell their names. One that is there keeps what somebody has set on it. Only the shape of
+/// its body follows the model.
+priv fn write_prefabs(mut ctx: pe_plugin.AuthorCtx, made: [(str, str)], mut notices: Vec<str>) -> Vec<str> fails { pe_plugin.PluginError } {
+    let (name, scene) = scene_of(mut ctx)?
+    let there = place_child(scene, "prefabs")
+    let all = place_fields(there)
+    let names: Vec<str> = []
+    let changed = false
+    for (id, text) in made {
+        let next = text.clone()
+        if there.get_view(id) is .Some(old) {
+            if text_arg(place_child(old, "Visual"), "asset") != .Some(id.clone()) {
+                notices.push("The scene has a prefab `$id` that shows something else, so it was left alone. Give the model another name to get prefabs of it.")
+                continue
+            }
+            let kept = place_fields(old)
+            if old.get_view("Body") is .Some(body) && place_child(place_value(text)?, "Body").get_view("shape") is .Some(shape) {
+                let fixed = place_fields(body)
+                fixed.raw("shape", shape.encode())
+                kept.raw("Body", fixed.text())
+            }
+            next = kept.text()
+        }
+        names.push(id.clone())
+        if there.get_view(id) is .Some(old) && old.encode() == place_value(next)?.encode() { continue }
+        all.raw(id, next)
+        changed = true
+    }
+    if changed {
+        let out = place_fields(scene)
+        out.put("scene", name)
+        if scene.get_view("schema") is .None { out.put("schema", 1u32) }
+        out.raw("prefabs", all.text())
+        ctx.write("scenes/${name}.scene.json", out.text())
+    }
+    names
+}
+
+/// Whether the stored asset says the same about variants.
+fn same_marks(asset: std.json.Value, marks: Map<str, str>) -> bool {
+    let settings = place_child(asset, "settings")
+    for name in VARIANT_MARKS {
+        let old = match settings.get_view(name) { .Some(v) => v.encode(), .None => "" }
+        let new = match marks.get_view(name) { .Some(text) => (try std.json.Value.parse(text)).map({ move v => v.encode() }).ok() ?? "", .None => "" }
+        if old != new { return false }
+    }
+    true
+}
