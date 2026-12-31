@@ -609,7 +609,8 @@ def resolve_venom_toolchain(
     env["VENOM_BIN"] = venom_bin
     env.setdefault("ENGINE_HOME", str(root))
 
-    db_dir = Path(db_arg) if db_arg else Path(env.get("VENOM_DB") or (root / "target" / "venom-db"))
+    # One Venom cannot open the store of another, so each has its own.
+    db_dir = Path(db_arg or env.get("VENOM_DB") or root / "target" / f"perf-guards-{Path(venom_bin).parent.name or 'venom'}")
     return venom_bin, env, db_dir
 
 
@@ -690,7 +691,19 @@ def guard_venom_lint(
                     "stats": {},
                 }
 
-    findings = lint_data.get("findings", [])
+    # A lint that did not run answers in JSON too, for example {"ok": false, "error": "host_refused"}.
+    findings = lint_data.get("findings")
+    if not isinstance(findings, list):
+        return {
+            "guard": "1_venom_lint_ratchets",
+            "ok": False,
+            "violations": [{
+                "rule": "venom_lint_no_report",
+                "message": f"venom lint gave no findings: {lint_data.get('message') or json.dumps(lint_data)[:400]}",
+            }],
+            "notes": [],
+            "stats": {},
+        }
     reported_errors = int(lint_data.get("errors", 0))
     reported_warnings = int(lint_data.get("warnings", 0))
     reported_advice = int(lint_data.get("advice", 0))
