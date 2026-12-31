@@ -297,6 +297,39 @@ pub fn Web.flip(mut w: Web, h: u32) {
     w.join(t * 3 + 2, s * 3 + 2)
 }
 
+/// How high a triangle stands on its longest edge, and that edge.
+@deterministic
+priv fn Web.height(w: Web, t: u32) -> (f64, u32) {
+    let long = t * 3
+    for h in t * 3 + 1..t * 3 + 3 { if w.length(h) > w.length(long) { long = h } }
+    (w.cross(t).length() / kernel.max(w.length(long), 1.0e-300), long)
+}
+/// Remove triangles that are less than `least` high. They have no direction to speak of, so nothing can tell
+/// from them which side is inside.
+@deterministic
+pub fn Web.drop_slivers(mut w: Web, least: f64) {
+    for _ in 0u64..4u64 {
+        let changed = false
+        for h in 0u32..w.halves() {
+            if w.is_live(h / 3) && w.length(h) < least && w.may_collapse(h) {
+                w.collapse(h, w.point(w.from(h)))
+                changed = true
+            }
+        }
+        for t in 0u32..w.halves() / 3 {
+            if !w.is_live(t) { continue }
+            let (high, h) = w.height(t)
+            if high >= least || !w.may_flip(h) { continue }
+            // Its long edge goes to the neighbour, which then has the corner in the middle.
+            let other = w.twin(h) / 3
+            let (way, old) = (w.cross(other), kernel.min(high, w.height(other).0))
+            w.flip(h)
+            if kernel.min(w.height(t).0, w.height(other).0) > old && w.cross(t).dot(way) >= 0.0 && w.cross(other).dot(way) >= 0.0 { changed = true } else { w.flip(t * 3 + 2) }
+        }
+        if !changed { break }
+    }
+}
+
 /// The live points and triangles, renumbered in order of use.
 @deterministic
 pub fn Web.finish(w: Web) -> (Vec<DVec3>, Vec<[u32; 3]>) {

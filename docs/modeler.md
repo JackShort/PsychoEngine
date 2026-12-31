@@ -24,7 +24,7 @@ pub fn model() needs { Recipe } {
 pe --session "$SID" model.build --base "$REV" --id cupboard --path recipes/cupboard.venom --key cupboard-1
 ```
 
-Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
+Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model scattering`, `model forms`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
 
 ## Build
 
@@ -110,13 +110,13 @@ A model stores the version, licence and digest of each library it used, with the
 
 ## Textures
 
-Materials become one shared set of textures for the whole model: colour, normal, roughness and metal, and light where something glows. The size follows from the model: enough to look sharp when it fills a view 700 pixels wide, or 1,400 pixels for `ultra`. It is worked out from the area to cover and the finest decal, never from an earlier build, so the same recipe always gives the same size. `changes.texture` says when an edit moved it. `quality` caps it. `finish({ atlas })` in the recipe asks for a size instead. The answer gives the size as `texture`, and why. `finish({ bake: false })` leaves plain colours. The pictures from `model.build` show the same textures that are saved.
+Materials become one shared set of textures for the whole model: colour, normal, roughness and metal, and light where something glows. The size follows from the model: enough to look sharp when it fills a view 700 pixels wide, or 1,400 pixels for `ultra`. It is worked out from the area to cover and the finest decal, never from an earlier build, so the same recipe always gives the same size. `changes.texture` says when an edit moved it. `quality` caps it. `finish(atlas: 2048)` in the recipe asks for a size instead. The answer gives the size as `texture`, and why. `finish(bake: false)` leaves plain colours. The pictures from `model.build` show the same textures that are saved.
 
-On a large model, such as a house, the shared set would be coarse up close. Its large plain faces of brick, wood, plaster, concrete, stone, fabric and the like then repeat an image of their own at full sharpness, in register with their neighbours. Dirt and shade there come from vertex colours, and edges do not wear. Small pieces, signs and bodies with bones stay in the shared set. `finish({ repeat: false })` keeps everything in it.
+On a large model, such as a house, the shared set would be coarse up close. Its large plain faces of brick, wood, plaster, concrete, stone, fabric and the like then repeat an image of their own at full sharpness, in register with their neighbours. Dirt and shade there come from vertex colours, and edges do not wear. Small pieces, signs and bodies with bones stay in the shared set. `finish(repeat: false)` keeps everything in it.
 
 Every pattern has a real size, which `guide "model materials"` lists in millimetres. When the textures have no room for one, `texture` in the answer says how much larger it is drawn, or that it hardly shows and which `scale` would.
 
-A material can carry up to six layers, such as paint over primer over steel. Each uses a preset or a colour and lies where masks of the finished shape let it: near outer edges or inner corners, in cavities, by height, by slope, or near a named part. The masks are measured on the model, so a changed shape wears in the right places without new numbers. A model uses at most eight different ones. Everything is painted into the shared textures, so layers cost nothing to draw, and materials with layers do not repeat an image of their own on a large model. `finish({ masks: true })` also exports the masks as one linear RGBA texture: edges in red, corners and cavities in green, height from the bottom to the top in blue, and up in alpha. The GLB names it in the material's `extras.modeler.masks`. It is off by default, because it costs a texture.
+A material can carry up to six layers, such as paint over primer over steel. Each uses a preset or a colour and lies where masks of the finished shape let it: near outer edges or inner corners, in cavities, by height, by slope, or near a named part. The masks are measured on the model, so a changed shape wears in the right places without new numbers. A model uses at most eight different ones. Everything is painted into the shared textures, so layers cost nothing to draw, and materials with layers do not repeat an image of their own on a large model. `finish(masks: true)` also exports the masks as one linear RGBA texture: edges in red, corners and cavities in green, height from the bottom to the top in blue, and up in alpha. The GLB names it in the material's `extras.modeler.masks`. It is off by default, because it costs a texture.
 
 `anisotropy` stretches highlights as on brushed metal. The recipe's `rotation` counts from the grain of each piece, or from its longest side. The model keeps the direction in one image for all its materials, so it does not turn where the texture is cut, and dirt and paint over the metal are not brushed. The engine puts it in the relief map that the baked shade already uses.
 
@@ -138,6 +138,25 @@ The pieces hang on the finished surface. They follow it from root to tip, point 
 A coat is only for looking at. Shapes are cut, bevelled and unwrapped without it, and colliders, weight, `touches` and the checks read the body alone. The same recipe always gives the same coat, and a changed colour moves no piece.
 
 A model with a coat gets two cheaper levels unless `finish(levels: levels)` says otherwise. In the first some pieces are gone and the others wider, so that the coat covers as much and keeps its colour. With less than a fifth of its pieces it would look worse than none, so the last level is the painted body alone. `guide "model coats"` has every option.
+
+Pieces that belong to the shape itself find their places with `scatter_on`, over a surface, and `scatter_along`, in rows on edges:
+
+```venom
+let moss = scatter_on(boulder, tuft, every: 0.045, facing: UP, angle: 50.0, patches: 0.35, cover: 0.6)
+let rivets = scatter_along(plate, "top", rivet, every: 0.06, face: "top", inset: 0.03)
+```
+
+Slope, height, noise, nearness to another shape and the names of surfaces say where pieces may lie. All of them are cut, joined, unwrapped, checked and exported like any other shape, up to 10,000 in one call. The same recipe gives the same places, and nothing is left to do in the game. `guide "model scattering"` has every option.
+
+Some forms are easier to say with distances than with edges:
+
+```venom
+let head = blend([skull, nose, ears], 0.04, radii: [0.04, 0.006, 0.04])
+let grip = union([bar, post, ring]).soften(0.004)
+let filter = cylinder(0.05, 0.1).lattice(.Gyroid, 0.03, 0.004)
+```
+
+`blend` melts shapes into one, with a radius for each, `soften` rounds every edge at once, `inflate` grows or shrinks a shape, `lattice` leaves only curved sheets or bars inside it, and `warp` pushes it softly out of shape. Balls, boxes with or without round edges, cylinders, cones, capsules and rings are measured by formula, so the number of their segments does not show, except for prisms and pyramids with 3 or 4. Everything else is measured from its triangles, with the curves that they stand for. The surface comes from a sparse grid that follows it ([Ju et al. 2002](https://doi.org/10.1145/566654.566586)) and gets even triangles, sharp lines where the shape has them, and the names and materials of what it was made from. Cuts, bevels and unions remain exact and don't go through a grid. `guide "model forms"` has every option.
 
 ## Inspect
 

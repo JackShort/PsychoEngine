@@ -26,6 +26,10 @@ priv fn Made.of(move shape: Shape) -> Made { Made { shape: move shape, remark: .
 /// several take the pool and the numbers, so that no mesh is copied.
 pub fn run(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
     let made = make(op, pool)?
+    // Everything that changes the form loses its formulas.
+    if !(op is .Transform { .. } | .Place { .. } | .Reach { .. } | .Follow { .. } | .Mirror { .. } | .Array { .. } | .Paint { .. } | .Rename { .. } | .Mark { .. }) {
+        made.shape.exact = kernel.organic.exact_of(op)
+    }
     if !(op is .Paint { .. } | .Rename { .. } | .Mark { .. }) { trust(op, made.shape.solid)? }
     made
 }
@@ -40,15 +44,15 @@ priv fn make(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
         }
         .Union { items } => {
             some(items.view_of(), "union")?
-            Made.of(Shape { solid: kernel.csg.union(solids_of(pool, items).view_of())?, marks: marks(pool, items, .None) })
+            Made.of(Shape { solid: kernel.csg.union(solids_of(pool, items).view_of())?, marks: marks(pool, items, .None), exact: [] })
         }
         .Intersect { items } => {
             some(items.view_of(), "intersect")?
-            Made.of(Shape { solid: kernel.csg.intersect(solids_of(pool, items).view_of())?, marks: marks(pool, items, .None) })
+            Made.of(Shape { solid: kernel.csg.intersect(solids_of(pool, items).view_of())?, marks: marks(pool, items, .None), exact: [] })
         }
         .Hull { items } => {
             some(items.view_of(), "hull")?
-            Made.of(Shape { solid: kernel.csg.hull(solids_of(pool, items).view_of())?, marks: marks(pool, items, .None) })
+            Made.of(Shape { solid: kernel.csg.hull(solids_of(pool, items).view_of())?, marks: marks(pool, items, .None), exact: [] })
         }
         .Cut { from, tools, label } => Made.of(cut(pool[from.to_u64()], pool, tools, label, .None)?)
         .Slice { of, point, normal, label } => {
@@ -100,7 +104,7 @@ priv fn make(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
             let .Some(turn) = kernel.motion.stand(far - near) else {
                 let at = [kernel.round(x * 1.0e4) / 1.0e4 for x in near.to_array()]
                 fail Fault.new("reach_nowhere", "The two places that it reaches between are one point, ${shown(at)}, so there is no way to turn it.")
-                    .with_fix("reach: { from: boom.at(\"pin\"), to: stick.at(\"pin\") }, with a distance between the two")
+                    .with_fix("reach(boom.at(\"pin\"), stick.at(\"pin\")), with a distance between the two")
             }
             let s = pool[of.to_u64()].clone()
             s.transform(Affine.from_rotation_translation(turn, near))
@@ -112,6 +116,10 @@ priv fn make(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
             let copies: Vec<Affine> = [m]
             if both { copies = [Affine.IDENTITY, m] }
             Made.of(repeat(pool[of.to_u64()], copies.view_of())?)
+        }
+        .Scatter { items, over, places, stance, seed } => {
+            some(items.view_of(), "scatter")?
+            Made.of(Shape.of(kernel.scatter.scatter([pool[i.to_u64()].solid.clone() for i in items].view_of(), pool[over.to_u64()].solid, places, stance, seed, pool)?))
         }
         .Array { of, layout } => Made.of(repeat(pool[of.to_u64()], kernel.place.copies(layout)?.view_of())?)
         .Bend { of, axis, angle, toward, hold } => {
@@ -181,13 +189,29 @@ priv fn make(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
             let own = pool[of.to_u64()]
             Made.of(own.with_solid(kernel.organic.subdivide(own.solid, levels, keep, hold)?))
         }
-        .Blend { items, radius, cell, minus } => {
+        .Blend { items, radius, cell, minus, radii, minus_radius } => {
             some(items.view_of(), "blend")?
-            Made.of(Shape { solid: kernel.organic.blend(pool, items.view_of(), minus.view_of(), radius, cell)?, marks: marks(pool, items, .None) })
+            Made.of(Shape { solid: kernel.organic.blend(pool, items.view_of(), minus.view_of(), kernel.organic.Melting { radius, radii: radii.clone(), cut: minus_radius, cell })?, marks: marks(pool, items, .None), exact: [] })
         }
         .Reduce { of, triangles } => {
             let own = pool[of.to_u64()]
             Made.of(own.with_solid(kernel.organic.reduce(own.solid, triangles)?))
+        }
+        .Inflate { of, by, cell } => {
+            let own = pool[of.to_u64()]
+            Made.of(own.with_solid(kernel.organic.inflate(own, by, cell)?))
+        }
+        .Soften { of, outer, inner, cell } => {
+            let own = pool[of.to_u64()]
+            Made.of(own.with_solid(kernel.organic.soften(own, outer, inner, cell)?))
+        }
+        .Lattice { of, kind, size, wall, cell } => {
+            let own = pool[of.to_u64()]
+            Made.of(own.with_solid(kernel.organic.lattice(own, kind, size, wall, cell)?))
+        }
+        .Warp { of, by, size, seed } => {
+            let own = pool[of.to_u64()]
+            Made.of(own.with_solid(kernel.organic.warp(own.solid, by, size, seed)?))
         }
         .Displace { of, by, size, relief, seed, detail, stretch } => {
             let own = pool[of.to_u64()]
@@ -211,7 +235,7 @@ priv fn cut(of: Shape, pool: [Shape], tools: Vec<u32>, label: Option<str>, known
     for t in tools { all.push(opened(of.solid, pool[t.to_u64()].solid)) }
     let solid = kernel.csg.cut_again(all.view_of(), label, known)?
     kernel.inherit.close(mut solid)
-    Shape { solid: move solid, marks: move kept }
+    Shape { solid: move solid, marks: move kept, exact: [] }
 }
 /// A tool with its unpainted faces marked.
 pub fn opened(from: Solid, tool: Solid) -> Solid {
@@ -337,6 +361,7 @@ priv fn repeat(shape: Shape, copies: [Affine]) -> Shape fails { Fault } {
     let families = [family(shape.marks, name) for name in old]
     let marks = std.BTreeMap.new<str, Frame>()
     let solids: Vec<Solid> = []
+    let shapes: Vec<kernel.organic.Exact> = []
     for i in 0..copies.len() {
         let copy = shape.clone()
         if copies[i] != Affine.IDENTITY { copy.transform(copies[i]) }
@@ -346,11 +371,13 @@ priv fn repeat(shape: Shape, copies: [Affine]) -> Shape fails { Fault } {
             marks.insert(if i == 0 { old[k].clone() } else { "${own.stem}.${i * own.count + own.number}" }, f)
         }
         solids.push(copy.solid.clone())
+        for e in copy.exact { shapes.push(e.clone()) }
     }
-    if !apart(solids.view_of()) { return Shape { solid: kernel.csg.union(solids.view_of())?, marks: move marks } }
+    if !apart(solids.view_of()) { return Shape { solid: kernel.csg.union(solids.view_of())?, marks: move marks, exact: [] } }
     let solid = solids[0].clone()
     for i in 1..solids.len() { solid.append(solids[i]) }
-    Shape { solid: move solid, marks: move marks }
+    // They stand apart, so the nearest of them has the distance.
+    Shape { solid: move solid, marks: move marks, exact: if shapes.len() <= kernel.organic.MOST_EXACT { move shapes } else { [] } }
 }
 
 /// Marks that an earlier pattern copied are `pin`, `pin.1` and so on. The first name, the number and
@@ -385,7 +412,7 @@ priv fn apart(solids: [Solid]) -> bool {
 }
 
 /// The surfaces that a paint or a new name is for.
-priv fn surfaces_named(solid: Solid, query: Option<str>, verb: str) -> Vec<u64> fails { Fault } {
+pub fn surfaces_named(solid: Solid, query: Option<str>, verb: str) -> Vec<u64> fails { Fault } {
     let .Some(word) = query else { return [i for i in 0..solid.surfaces.len()] }
     let found: Vec<u64> = []
     for i in 0..solid.surfaces.len() { if solid.surfaces[i].answers(word) { found.push(i) } }

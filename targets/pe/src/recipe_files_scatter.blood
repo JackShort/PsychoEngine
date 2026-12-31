@@ -1,0 +1,137 @@
+/// The text of `packages/recipe/src/scatter.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const RECIPE_SCATTER: str = r##"/// Pieces that find their own places on a shape: rivets along an edge, pebbles on a slope, moss in the
+/// shade. A recipe says where they may go, and the build finds the places once the shape is there.
+namespace recipe
+
+pub struct ScatterOnMore {
+    /// No two are nearer to each other than this.
+    every: f64 = UNSET
+    /// So many, as evenly spread as they can be. With `every` at most so many.
+    count: u32 = 0
+    seed: u32 = 1
+    /// Only there, and not there: `[patch("top"), patch_inside(shape)]`.
+    on: Vec<CoatRegion> = []
+    bare: Vec<CoatRegion> = []
+    /// Only where the surface looks that way, give or take `angle` degrees. `facing: UP, angle: 40.0` keeps
+    /// to level ground.
+    facing: [f64; 3] = UNSET3
+    angle: f64 = 45.0
+    /// Only above and below these heights.
+    above: f64 = UNSET
+    below: f64 = UNSET
+    /// In patches about so many metres apart, which cover this share of the rest.
+    patches: f64 = UNSET
+    cover: f64 = 0.5
+    /// Only within `reach` metres of another shape.
+    near: Shape = Shape { node: own_NO }
+    reach: f64 = UNSET
+    /// Metres that they go into the surface. Without it as deep as the underside needs to rest there all round.
+    sink: f64 = UNSET
+    /// The way their fronts look, as far as the surface lets them.
+    front: [f64; 3] = UNSET3
+    /// The most degrees that each turns either way about its own up. Without it any way round, unless there is a `front`.
+    spin: f64 = UNSET
+    /// The most degrees that each tips over.
+    lean: f64 = 0.0
+    /// From 0, away from the surface, to 1, straight up whatever the slope.
+    upright: f64 = 0.0
+    /// The most that sizes differ, as a share. 0.3 gives 0.7 to 1.3 times the size.
+    vary: f64 = 0.0
+}
+
+priv fn own_stance_of(sink: f64, front: [f64; 3], spin: f64, lean: f64, upright: f64, vary: f64, call: str, line: Option<u32>) -> ScatterStance needs { Recipe } {
+    let some = |x: f64| -> Option<f64> { if x == 0.0 { .None } else { .Some(x) } }
+    ScatterStance {
+        sink: if own_given(sink) { .Some(own_at_least_0(sink, "$call() sink", line)) } else { .None }
+        front: if own_given(front[0]) { .Some(own_way_of(front, "$call() front", line)) } else { .None }
+        spin: own_within_option(spin, 0.0, 180.0, "$call() spin", line)
+        lean: some(own_within(lean, 0.0, 90.0, "$call() lean", line))
+        upright: some(own_within(upright, 0.0, 1.0, "$call() upright", line))
+        vary: some(own_within(vary, 0.0, 0.9, "$call() vary", line))
+    }
+}
+
+/// The step between two pieces and their number, one of which has to be given.
+priv fn own_steps_of(every: f64, count: u32, call: str, line: Option<u32>) -> (Option<f64>, Option<u32>) needs { Recipe } {
+    if !own_given(every) && count == 0u32 { own_refuse("missing_argument", "$call() needs to know how close the pieces lie, or how many there are.", "every: 0.1", line) }
+    (if own_given(every) { .Some(own_above(every, "$call() every", line)) } else { .None }, own_some_u32(count))
+}
+
+/// What pieces lie on: its shape, and the part that it is.
+priv fn own_laid<T: Target, S: Solids>(target: T, pieces: S, places: ScatterPlaces, stance: ScatterStance, seed: u32, call: str, line: Option<u32>) -> Shape needs { Recipe } {
+    let (goal, near) = own_solid_target(target, call, line)
+    let items = own_nodes_of(own_wholes(pieces, call, line))
+    let node = own_emit(.Scatter { items, over: own_fused(goal, line).node, places: places.clone(), stance: stance.clone(), seed }, call, line)
+    Shape { node, near: if near == own_NO { goal.near } else { near }, sunk: near != own_NO || goal.sunk }
+}
+
+/// Pieces all over a shape or a part, one of them at each place: `scatter_on(rock, [pebble, moss], every: 0.05)`.
+/// Gives the pieces alone. Join them to the shape with [[union]], or make them a part of their own.
+/// Name a piece twice for twice as many of it.
+pub fn scatter_on<T: Target, S: Solids>(target: T, pieces: S, o: ScatterOnMore, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = own_line_of("$site")
+    let (every, count) = own_steps_of(o.every, o.count, "scatter_on", line)
+    let way = own_given(o.facing[0])
+    let near = o.near.node != own_NO
+    if near != own_given(o.reach) { own_refuse("missing_argument", "scatter_on() near is a shape and reach is how far around it the pieces lie, so one needs the other.", "near: post, reach: 0.2", line) }
+    if own_given(o.above) && own_given(o.below) && o.above >= o.below { own_refuse("out_of_range", "scatter_on() above is ${o.above} and below is ${o.below}, which leaves no height between them.", "", line) }
+    own_laid(target, pieces, .Over {
+        every, count, on: o.on.clone(), bare: o.bare.clone()
+        facing: if way { .Some(own_way_of(o.facing, "scatter_on() facing", line)) } else { .None }
+        angle: if way { .Some(own_within(o.angle, 1.0, 180.0, "scatter_on() angle", line)) } else { .None }
+        above: if own_given(o.above) { .Some(own_sound(o.above, "scatter_on() above", line)) } else { .None }
+        below: if own_given(o.below) { .Some(own_sound(o.below, "scatter_on() below", line)) } else { .None }
+        patches: if own_given(o.patches) { .Some(own_above(o.patches, "scatter_on() patches", line)) } else { .None }
+        cover: if own_given(o.patches) { .Some(own_within(o.cover, 0.01, 1.0, "scatter_on() cover", line)) } else { .None }
+        near: if near { .Some(own_fused(o.near, line).node) } else { .None }
+        reach: if near && own_given(o.reach) { .Some(own_above(o.reach, "scatter_on() reach", line)) } else { .None }
+    }, own_stance_of(o.sink, o.front, o.spin, o.lean, o.upright, o.vary, "scatter_on", line), o.seed, "scatter_on", line)
+}
+
+pub struct ScatterAlongMore {
+    /// About so far apart, evened out so that each edge has whole steps.
+    every: f64 = UNSET
+    /// So many on each edge instead.
+    count: u32 = 0
+    seed: u32 = 1
+    /// The face to stand on. Without it they stand on the edge, away from both.
+    face: str = ""
+    /// How far in from the edge, on that face.
+    inset: f64 = 0.0
+    /// How far the first and the last stay from the ends of an edge. Without it half a step, so that steps go
+    /// on evenly around a corner. With the same as `inset`, two rows share the piece in the corner.
+    margin: f64 = UNSET
+    /// The most that each one slides along the edge.
+    slide: f64 = 0.0
+    /// Metres that they go into the surface. Without it as deep as the underside needs to rest there all round.
+    sink: f64 = UNSET
+    /// The way their fronts look, as far as the surface lets them.
+    front: [f64; 3] = UNSET3
+    /// The most degrees that each turns either way about its own up. Without it their sides stay along the edge.
+    spin: f64 = UNSET
+    /// The most degrees that each tips over.
+    lean: f64 = 0.0
+    /// From 0, away from the surface, to 1, straight up whatever the slope.
+    upright: f64 = 0.0
+    /// The most that sizes differ, as a share. 0.3 gives 0.7 to 1.3 times the size.
+    vary: f64 = 0.0
+}
+
+/// Pieces in even steps along the edges of a shape or a part, with their sides along the edge:
+/// `scatter_along(hatch, "top", rivet, every: 0.04, face: "top", inset: 0.01)`.
+pub fn scatter_along<T: Target, E: Edges, S: Solids>(target: T, edges: E, pieces: S, o: ScatterAlongMore, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = own_line_of("$site")
+    let (every, count) = own_steps_of(o.every, o.count, "scatter_along", line)
+    let inset = own_at_least_0(o.inset, "scatter_along() inset", line)
+    if inset > 0.0 && o.face.is_empty() { own_refuse("missing_argument", "scatter_along() inset moves in from the edge along a face, so it needs that face.", "face: \"top\", inset: 0.01", line) }
+    own_laid(target, pieces, .Along {
+        edges: E.query(edges), every, count, face: own_text_option(o.face)
+        inset: if inset > 0.0 { .Some(inset) } else { .None }
+        margin: if own_given(o.margin) { .Some(own_at_least_0(o.margin, "scatter_along() margin", line)) } else { .None }
+        slide: if o.slide == 0.0 { .None } else { .Some(own_at_least_0(o.slide, "scatter_along() slide", line)) }
+    }, own_stance_of(o.sink, o.front, o.spin, o.lean, o.upright, o.vary, "scatter_along", line), o.seed, "scatter_along", line)
+}
+"##

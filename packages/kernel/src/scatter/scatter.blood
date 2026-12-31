@@ -1,0 +1,128 @@
+/// Pieces laid on a finished shape: rivets along an edge, pebbles on a slope, moss in the shade.
+///
+/// First the places are found, over the surface (`over.blood`) or along edges (`along.blood`). Then each
+/// one gets a piece, a size and a turn from its own number, so that one place more changes no other.
+/// Pieces that overlap are joined, and the rest stand side by side as they are.
+namespace kernel.scatter
+
+/// A place for a piece, and the way its back looks if the place says so.
+pub struct Spot {
+    pub point: DVec3
+    pub normal: DVec3
+    pub back: Option<DVec3>
+}
+
+/// The shape that pieces lie on, as the finders read it.
+priv struct Bed {
+    ground: kernel.coat.Ground
+    size: f64
+}
+
+/// Copies of `items` on `over`, without `over` itself. `pool` has the shapes that hold them to a place.
+pub fn scatter(items: [kernel.Solid], over: kernel.Solid, places: recipe.ScatterPlaces, stance: recipe.ScatterStance, seed: u32, pool: [kernel.Shape]) -> kernel.Solid fails { kernel.Fault } {
+    let bed = Bed { ground: kernel.coat.Ground.new(over), size: if over.bounds() is .Some(b) { DVec3.length(b.size()) } else { 0.0 } }
+    let spots = match places {
+        .Over { .. } => spots_over(bed, places, seed.to_u64(), pool)?
+        .Along { .. } => spots_along(bed, places, seed.to_u64())?
+    }
+    let ways: Vec<Pose> = [pose(bed, items, spots[i], stance, seed.to_u64(), i) for i in 0..spots.len()]
+    let total = 0u64
+    for w in ways { total += items[w.item].triangles.len() }
+    if total > kernel.MAX_TRIANGLES {
+        fail kernel.Fault.new("too_many_triangles", "${ways.len()} pieces have $total triangles together, over the limit of ${kernel.MAX_TRIANGLES}.")
+            .with_fix("Use fewer pieces, or lower `segments` on them.")
+    }
+    joined(items, ways)?
+}
+
+/// More pieces than one step may lay. `every` is the step that was asked for, if there was one.
+priv fn too_many(count: u64, every: Option<f64>) -> kernel.Fault {
+    let fault = kernel.Fault.new("copy_count", "That makes $count pieces, and one scatter lays at most ${kernel.place.MAX_COPIES}.")
+    let .Some(d) = every else { return fault.with_fix("count: ${kernel.place.MAX_COPIES}") }
+    fault.with_fix("every: ${kernel.short(d * std.f64.sqrt(count.to_f64() / kernel.place.MAX_COPIES.to_f64()) * 1.05)}")
+}
+
+/// Which item stands where.
+priv struct Pose {
+    item: u64
+    place: kernel.Affine
+}
+/// Points around the underside at which its depth is measured, and how far out they lie.
+priv const FEET: u64 = 8
+priv const FOOT: f64 = 0.7
+
+priv fn pose(bed: Bed, items: [kernel.Solid], s: Spot, stance: recipe.ScatterStance, seed: u64, number: u64) -> Pose {
+    // Always the same draws, so that one setting does not change what another one does.
+    let dice = kernel.coat.dice_of(seed << 32 ^ number)
+    let item = std.num.min((kernel.coat.chance(mut dice) * items.len().to_f64()).to_u64(), items.len() - 1)
+    let grow = 1.0 + (stance.vary ?? 0.0) * (kernel.coat.chance(mut dice) * 2.0 - 1.0)
+    let turn = kernel.coat.chance(mut dice) * 2.0 - 1.0
+    let (toward, tip) = (kernel.coat.chance(mut dice) * 360.0, std.f64.sqrt(kernel.coat.chance(mut dice)) * (stance.lean ?? 0.0))
+    let up = kernel.normalize_or(kernel.lerp(s.normal, DVec3.Y, stance.upright ?? 0.0), s.normal)
+    let back: Option<DVec3> = match stance.front { .Some(f) => .Some(-DVec3.from_array(f)), .None => s.back }
+    let frame = match back { .Some(b) => kernel.Frame.with_up(s.point, up, b), .None => kernel.Frame.new(s.point, up) }
+    let spin = turn * (stance.spin ?? if back is .Some(_) { 0.0 } else { 180.0 })
+    let side = kernel.place.rotation(DVec3.Y, toward).vec(DVec3.X)
+    let stood = frame.stand().matrix.mul(kernel.place.rotation(side, tip)).mul(kernel.place.rotation(DVec3.Y, spin))
+    let box = items[item].bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO }
+    let (half, middle) = (box.size() * (0.5 * grow), box.center())
+    let down = -stood.y_axis
+    let sink = stance.sink ?? kernel.min(hollow(bed, s.point, stood, half) + half.y * 0.1, half.y)
+    let turned = kernel.Mat3 { x_axis: stood.x_axis * grow, y_axis: stood.y_axis * grow, z_axis: stood.z_axis * grow }
+    let foot = DVec3.new(middle.x, box.min.y, middle.z)
+    Pose { item, place: kernel.Affine.new(turned, s.point + down * sink - turned.vec(foot)) }
+}
+/// How far below its underside the surface lies at the worst, for a piece of this half size.
+priv fn hollow(bed: Bed, at: DVec3, stood: kernel.Mat3, half: DVec3) -> f64 {
+    let (down, high) = (-stood.y_axis, half.y * 2.0)
+    let most = 0.0
+    for k in 0..FEET {
+        let (s, c) = kernel.place.sin_cos(360.0 * k.to_f64() / FEET.to_f64())
+        let foot = at + stood.x_axis * (c * half.x * FOOT) + stood.z_axis * (s * half.z * FOOT)
+        // From inside the surface the foot is deep enough already.
+        let .Some(hit) = bed.ground.body.ray(foot - down * high, down, 0.0, high * 2.0) else { continue }
+        most = kernel.max(most, hit.distance - high)
+    }
+    most
+}
+
+/// The posed copies as one solid. Those that touch, straight or by way of others, are joined.
+priv fn joined(items: [kernel.Solid], ways: [Pose]) -> kernel.Solid fails { kernel.Fault } {
+    let all: Vec<kernel.Solid> = [{ let s = items[w.item].clone(); s.transform(w.place); s } for w in ways]
+    let group = groups(all)
+    let members: Vec<Vec<u64>> = [[] for _ in all]
+    for i in 0..all.len() { members[group[i]].push(i) }
+    let out = kernel.Solid.empty()
+    for list in members {
+        if list.is_empty() { continue }
+        if list.len() == 1 { out.append(all[list[0]]) } else { out.append(kernel.csg.union([all[i].clone() for i in list].view_of())?) }
+    }
+    out
+}
+/// The first solid of the crowd that each one belongs to. A crowd is held together by bounds that touch.
+@deterministic
+priv fn groups(all: [kernel.Solid]) -> Vec<u64> {
+    let boxes = [s.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO } for s in all]
+    let order = [i for i in 0..all.len()]
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        if boxes[a].min.x < boxes[b].min.x { .Less } else if boxes[a].min.x > boxes[b].min.x { .Greater } else { Ord.cmp(a, b) }
+    })
+    let up = [i for i in 0..all.len()]
+    let open: Vec<u64> = []
+    for i in order {
+        open.retain({ j => boxes[j].max.x + 1.0e-6 >= boxes[i].min.x })
+        for j in open {
+            if !boxes[i].overlaps(boxes[j], 1.0e-6) { continue }
+            let (a, b) = (first_of(up, i), first_of(up, j))
+            up[std.num.max(a, b)] = std.num.min(a, b)
+        }
+        open.push(i)
+    }
+    [first_of(up, i) for i in 0..all.len()]
+}
+@deterministic
+priv fn first_of(up: [u64], i: u64) -> u64 {
+    let at = i
+    while up[at] != at { at = up[at] }
+    at
+}

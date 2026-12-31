@@ -151,6 +151,23 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
 // 2. `model.levels`: LOD Generation & Optional Hull Fitting on Any Model Asset
 // ============================================================================
 
+/// Levels that were asked for as arguments, the way a recipe says them.
+priv fn levels_as_written(asked: Option<view std.json.Value>) -> str {
+    let .Some(levels) = asked else { return "" }
+    let list: Vec<std.json.Value> = match levels { .List { items } => [items[i].clone() for i in 0u64..items.len()], _ => [levels.to_owned()] }
+    let out: Vec<str> = []
+    for one in list {
+        if !(one is .Object { .. }) { out.push("far(${one.encode()})"); continue }
+        let text = match one.get_view("triangles") { .Some(n) => "far(${n.encode()}", .None => "far(0" }
+        if one.get_view("error") is .Some(e) { text = "$text, error: ${e.encode()}" }
+        if one.get_view("maps") is .Some(.Number { value }) { text = "$text, maps: ${value.text}" }
+        if one.get_view("maps") is .Some(.Bool { value }) { if value { text = "$text, maps: 1024" } }
+        if one.get_view("shell") is .Some(.Bool { value }) { if value { text = "$text, shell: true" } }
+        out.push("$text)")
+    }
+    std.text.join(out, ", ")
+}
+
 pub fn levels_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
     let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "Arguments are not valid JSON.", "{}") }
     let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.levels needs `id`.", "{}") }
@@ -158,9 +175,8 @@ pub fn levels_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { p
     let (asset_val,mf,_)=load_vmd1_asset(mut ctx,id)?
     anchor_no_replace(asset_val,id)?
     if asset_val.get_view("settings") is .Some(settings) && settings.get_view(RECORD_FIELD) is .Some(_) {
-        let req_str = match args.get_view("levels") { .Some(lv) => lv.encode(), .None => "[]" }
         let fix_f = Fields.new()
-        fix_f.put("fix", "finish({ levels: ${req_str} })")
+        fix_f.put("fix", "finish(levels: [${levels_as_written(args.get_view("levels"))}])")
         fail pe_plugin.refused("levels_in_recipe", "`$id` is built from a recipe, which would lose the levels at its next build.", fix_f.text())
     }
     let .Some(request)=args.get_view("levels") else {

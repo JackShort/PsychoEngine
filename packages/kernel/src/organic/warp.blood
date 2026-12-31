@@ -1,0 +1,49 @@
+/// Push a solid out of shape by smooth, seeded drifts to every side: worn stone, hand-made clay, old timber.
+namespace kernel.organic
+
+/// Drifts steeper than this, as a share of the distance between them, could fold a surface over itself.
+priv const STEEPEST: f64 = 0.25
+/// Triangle edges to a drift.
+priv const FINE: f64 = 5.0
+
+@deterministic
+pub fn warp(solid: kernel.Solid, by: f64, size: f64, seed: u32) -> kernel.Solid fails { kernel.Fault } {
+    if !(by > 0.0 && std.f64.is_finite(by) && size > 0.0 && std.f64.is_finite(size)) {
+        fail kernel.Fault.new("warp_size", "`by` and `size` must be above 0, not ${kernel.short(by)} and ${kernel.short(size)}.").with_fix("warp(0.01, 0.2)")
+    }
+    if by > STEEPEST * size {
+        fail kernel.Fault.new("warp_steep", "Pushing by ${length_text(by)} with only ${length_text(size)} from one push to the next would fold the surface over itself.")
+            .with_fix("Use a `size` of ${length_text(by / STEEPEST)} or more, or push less.")
+    }
+    let edge = size / FINE
+    let count = solid.area() / (0.43 * edge * edge)
+    if count > MOST_BUMPS {
+        fail kernel.Fault.new("warp_too_fine", "Drifts of ${length_text(size)} over ${kernel.fixed(solid.area(), 2)} m² need ${kernel.fixed(count, 0)} triangles. The limit is ${kernel.short(MOST_BUMPS)}.")
+            .with_fix("size: ${neat_up(size * std.f64.sqrt(count / MOST_BUMPS))}, or `displace` for finer relief")
+    }
+    let source = Source.new(solid)
+    let web = open_web(solid, "warp")?
+    hold_corners(mut web, |p: DVec3, mut s: Scratch| -> Place { source.onto(p, mut s) })
+    remesh(mut web, Wanted { error: edge, shortest: edge, longest: edge, rounds: 2 }, |p: DVec3, mut s: Scratch| -> Place { source.onto(p, mut s) })
+    // Surfaces are looked up where the triangles were before they moved.
+    let out = solid_of(web, freed(solid), |p: DVec3, mut s: Scratch| -> u32 { source.label(p, mut s) })
+    let moved = Vec.filled<DVec3>(web.points.len(), DVec3.ZERO)
+    each(mut moved, 64, |i: u64, mut _s: Scratch| -> DVec3 { web.points[i] + drift(kernel.over(web.points[i], size), seed) * by })
+    web.points = move moved
+    let (points, _) = web.finish()
+    out.points = move points
+    out
+}
+/// A smooth push at a place, each way from -1 to 1.
+@deterministic
+priv fn drift(p: DVec3, seed: u32) -> DVec3 {
+    let way = |k: u64| -> f64 { kernel.clamp(hills(p + DVec3.splat(k.to_f64() * 31.7), seed.to_u64() << 8 | k) * 1.4, -1.0, 1.0) }
+    DVec3.new(way(1), way(2), way(3))
+}
+/// Two significant digits, rounded up.
+@deterministic
+priv fn neat_up(x: f64) -> str {
+    let scale = 1.0
+    while x * scale < 10.0 && scale < 1.0e9 { scale *= 10.0 }
+    kernel.short(std.f64.ceil(x * scale) / scale)
+}

@@ -72,7 +72,25 @@ pub enum Op {
     /// in `detail` layers, each half as large as the one before.
     Displace { of: u32, by: f64, size: f64, relief: Relief = Relief.Soft, seed: u32 = 0, detail: Option<u32>, stretch: Stretch = Stretch.Axes([1.0, 1.0, 1.0]) }
     /// Organic union. `radius` is how far neighbours melt into each other.
-    Blend { items: Vec<u32>, radius: f64, cell: Option<f64>, minus: Vec<u32> = [] }
+    Blend {
+        items: Vec<u32>
+        radius: f64
+        cell: Option<f64>
+        minus: Vec<u32> = []
+        /// One radius for each item in place of `radius`. A seam takes the smaller of its two.
+        @std.Json(omit_empty) radii: Vec<f64> = []
+        /// How far `minus` melts in, if not by `radius`.
+        @std.Json(omit_empty) minus_radius: Option<f64>
+    }
+
+    /// The whole surface moved outward by `by`, or inward by less than 0. Outer corners grow round.
+    Inflate { of: u32, by: f64, cell: Option<f64> }
+    /// Every outer edge rounded by `outer` and every inner one by `inner`.
+    Soften { of: u32, outer: f64, inner: f64, cell: Option<f64> }
+    /// Only a lattice of the solid, with one repeat every `size` and walls or bars `wall` thick.
+    Lattice { of: u32, kind: Lattice, size: f64, wall: f64, cell: Option<f64> }
+    /// Smooth seeded pushes to every side, up to `by` and about `size` apart.
+    Warp { of: u32, by: f64, size: f64, seed: u32 = 0 }
 
     // Placement.
     /// Scale, then turn about X, then Y, then Z, around `pivot`, then move.
@@ -102,6 +120,9 @@ pub enum Op {
     /// `both` keeps the original too.
     Mirror { of: u32, axis: Axis, at: f64 = 0.0, both: bool = true }
     Array { of: u32, layout: ArrayLayout }
+    /// Copies of `items`, one of them at each place, that find their places on `over`. Gives the copies
+    /// alone. An item that is named twice comes twice as often.
+    Scatter { items: Vec<u32>, over: u32, places: ScatterPlaces, stance: ScatterStance = ScatterStance {}, seed: u32 = 1 }
 
     // Naming.
     /// `bare` leaves surfaces alone that already have a material. `grain` is the way wood runs;
@@ -160,6 +181,11 @@ pub fn Op.inputs(op: Op) -> Vec<u32> {
             for i in 0u64..items.len() { out.push(items[i]) }
             for i in 0u64..minus.len() { out.push(minus[i]) }
         }
+        .Scatter { items, over, places, .. } => {
+            for i in 0u64..items.len() { out.push(items[i]) }
+            out.push(over)
+            for r in places.shapes() { out.push(r) }
+        }
         .Follow { of, to } => { out.push(of); out.push(to) }
         .Cut { from, tools, .. } => {
             out.push(from)
@@ -173,6 +199,7 @@ pub fn Op.inputs(op: Op) -> Vec<u32> {
         .Slice { of, .. } | .Bevel { of, .. } | .Shell { of, .. }
         | .Bend { of, .. } | .Twist { of, .. } | .Taper { of, .. }
         | .Subdivide { of, .. } | .Reduce { of, .. } | .Displace { of, .. }
+        | .Inflate { of, .. } | .Soften { of, .. } | .Lattice { of, .. } | .Warp { of, .. }
         | .Transform { of, .. } | .Mirror { of, .. } | .Array { of, .. }
         | .Paint { of, .. } | .Rename { of, .. } | .Mark { of, .. } => {
             out.push(of)
@@ -193,7 +220,13 @@ pub fn Op.with_inputs(op: Op, to: [u32]) -> Op {
         .Intersect { .. } => .Intersect { items: all }
         .Hull { .. } => .Hull { items: all }
         .Group { .. } => .Group { items: all }
-        .Blend { items, radius, cell, minus } => .Blend { items: [to[i] for i in 0..items.len()], radius, cell, minus: [to[items.len() + i] for i in 0..minus.len()] }
+        .Blend { items, radius, cell, minus, radii, minus_radius } => .Blend {
+            items: [to[i] for i in 0..items.len()], radius, cell, minus: [to[items.len() + i] for i in 0..minus.len()], radii: radii.clone(), minus_radius
+        }
+        .Scatter { items, places, stance, seed, .. } => .Scatter {
+            items: [to[i] for i in 0..items.len()], over: to[items.len()]
+            places: places.with_shapes([to[i] for i in items.len() + 1..to.len()].view_of()), stance: stance.clone(), seed
+        }
         .Follow { .. } => .Follow { of: one, to: to[1] }
         .Cut { tools, label, .. } => .Cut { from: one, tools: [to[1 + i] for i in 0..tools.len()], label: label.clone() }
         .Place { from, to: there, gap, offset, spin, face, contact, tilt, .. } => {
@@ -213,6 +246,10 @@ pub fn Op.with_inputs(op: Op, to: [u32]) -> Op {
         .Subdivide { levels, keep, hold, .. } => .Subdivide { of: one, levels, keep: keep.clone(), hold }
         .Reduce { triangles, .. } => .Reduce { of: one, triangles }
         .Displace { by, size, relief, seed, detail, stretch, .. } => .Displace { of: one, by, size, relief, seed, detail, stretch }
+        .Inflate { by, cell, .. } => .Inflate { of: one, by, cell }
+        .Soften { outer, inner, cell, .. } => .Soften { of: one, outer, inner, cell }
+        .Lattice { kind, size, wall, cell, .. } => .Lattice { of: one, kind, size, wall, cell }
+        .Warp { by, size, seed, .. } => .Warp { of: one, by, size, seed }
         .Transform { move_by, rotate, scale, pivot, .. } => .Transform { of: one, move_by, rotate, scale, pivot }
         .Mirror { axis, at, both, .. } => .Mirror { of: one, axis, at, both }
         .Array { layout, .. } => .Array { of: one, layout: layout.clone() }
