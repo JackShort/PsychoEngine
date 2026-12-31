@@ -1,0 +1,81 @@
+/// What the plugins of a run show in a picture of the authoring player.
+namespace pe_player_desktop
+
+/// Draws one picture with everything that the plugins of the run show.
+fn pwe_draw_with_effects(
+    mut skin: StillSkin,
+    mut scene: pe_stage.RunningScene, mut k: pe_render.Keeper, a: world.Arcade,
+    prep: PwePreparedScene, mut fluids: pe_fluids_render.FluidsPresentation, mut lead: PweFluidLead,
+    mut water: pe_ocean_render.OceanPresentation,
+    mut weather: pe_atmosphere_render.AtmospherePresentation,
+    mut debris: pe_destruction_render.DestructionPresentation,
+    mut effects: pe_vfx.VfxPresentation,
+) -> Result<gpu.Fence, str> {
+    if prep.fluids is .Some(sim) {
+        let before = lead.before(k)
+        fluids.prepare(mut k, scene.painter, scene.picture, sim, prep.alpha)?
+        lead.include(k, before)
+    }
+    if !prep.ocean.is_empty() {
+        water.prepare(mut k, scene.painter, scene.picture, prep.ocean[0u64], prep.alpha)?
+    }
+    let restart_weather = !weather.active
+    weather.clear_frame_flags()
+    if !prep.weather.is_empty() {
+        weather.prepare(mut k, scene.painter, scene.picture, prep.weather[0u64], prep.alpha, restart_weather)?
+    }
+    scene.painter.set_plugin_needs_mapped_lamp_shadows(weather.uses_storm())
+    debris.prepare(mut k, scene.painter, scene.picture, prep.debris.tick, prep.debris.packets.view_of(), prep.alpha, scene.options.binding)?
+    if !prep.effects.is_empty() {
+        let restart = !effects.active
+        let view = scene.painter.frame_view(scene.picture, restart)
+        view.alpha = prep.alpha
+        view.restart = restart
+        view.origin = scene.picture.origin.truncate()
+        effects.prepare_simulated(mut k.dev, scene.painter.plugin_frame_layout(), prep.effects[0u64], view)?
+    }
+    let wet = prep.fluids is .Some(_)
+    if !wet && !debris.active && !water.active && !weather.active && !effects.active { return skin.draw(mut k, mut scene, a, prep.alpha) }
+    let sent = skin.draw_staged(mut k, mut scene, a, prep.alpha,
+        { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            if wet { fluids.encode(stage, ctx, mut e) }
+            weather.encode(stage, ctx, mut e, mut d)
+            water.encode(stage, ctx, mut e, mut d)
+            debris.encode(stage, ctx, mut e, mut d)
+            effects.encode(stage, mut e, ctx.frame_group, ctx.pass_ctx, mut d, ctx.path_shown, .Some(ctx.color_image.id), ctx.motion_view.id)
+        })?
+    if wet { fluids.check()? }
+    if weather.active { weather.check()? }
+    water.check()?
+    debris.check()?
+    effects.check()?
+    .Ok(sent)
+}
+
+/// What a picture of this scene leaves out, in the words of docs/quality-notices.md.
+fn pwe_notices(prep: PwePreparedScene) -> Vec<pe_render.QualityNotice> {
+    let out: Vec<pe_render.QualityNotice> = []
+    if prep.effects.is_empty() { return out }
+    let names = pe_vfx.vfx_emitters_on_card(prep.effects[0u64])
+    if names.is_empty() { return out }
+    out.push(pe_render.QualityNotice {
+        kind: "particles_left_out"
+        message: "The particles of ${std.text.join(names, ", ")} live on the graphics card, so a picture of one moment has none of them."
+        hint: "Look at them in a running player, or lower the capacity of the emitter below 4096 and leave out gpuSim."
+    })
+    out
+}
+
+fn pwe_write_notices(mut jw: std.json.Writer, notices: [pe_render.QualityNotice]) {
+    if notices.is_empty() { return }
+    jw.key("notices")
+    jw.begin_array()
+    for told in notices {
+        jw.begin_object()
+        jw.field_str("kind", told.kind)
+        jw.field_str("message", told.message)
+        jw.field_str("hint", told.hint)
+        jw.end_object()
+    }
+    jw.end_array()
+}

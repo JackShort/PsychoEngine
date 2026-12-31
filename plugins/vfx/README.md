@@ -305,6 +305,8 @@ The runtime query `sample` takes `emitter`, `seed`, `ordinal`, `position` and `a
 
 Use the queries `stats`, `inspect`, `particle` and `value` of `f.plugin("vfx")` in the game script. `render.capture` gives the picture.
 
+Particles, ribbons and decals of the simulation show in every player, in stills, sweeps and films. An emitter with a `capacity` of 4096 or more, or with `gpuSim`, keeps its particles on the graphics card. Only a running player shows those, and a still names them in `notices`. A path traced picture shows no effects and says so in `pathTrace.notTraced`.
+
 Every particle, instance and parameter result carries the queried tick, including missing rows (status 5), expired handles (3) and rejected requests (4). Check status before using other fields.
 
 Each emitter of a report has `appearanceSources`. It lists what sets the alpha and the width: the first value, the last program that writes it and the curves that multiply it. A true `zeroFromSource` means that the authored value is zero and no program replaces it. In other cases, check the program, inherited event values, live parameters, curves and instance fade together. A contributor alone may not explain the result. After a repair, compare the new value with a `vfx.baseline` through `vfx.check`.

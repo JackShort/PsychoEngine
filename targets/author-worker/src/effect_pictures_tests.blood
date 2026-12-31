@@ -1,0 +1,51 @@
+/// The effects of a game in the pictures of the authoring player.
+namespace pe_player_desktop
+
+priv const FIRE_SCRIPT: str = r##"@derive(std.Json)
+pub struct State { pub burns: bool = false }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if f.tick != 1u32 || !s.burns { return }
+    let play = std.json.Value.parse("{\"request\":1,\"seed\":7,\"position\":[0,0.3,0],\"count\":0,\"params\":[0,0,0,0],\"values\":[[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]}") catch { _ => return }
+    f.plugin("vfx").call(mut f, "launched", "playSet", play)
+}
+"##
+
+test "a sweep plays each series with its own state and shows the effect that it starts" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let work = test_folder.fresh("effect-pictures")
+        for folder in ["scenes", "scripts"] { let _ = try std.sys.Fs.make_dir_all("${work}/game/${folder}") }
+        for (file, text) in [
+            ("game.json", "{\"schema\":1,\"id\":\"fire\",\"name\":\"Fire\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\"},\"environment\":{\"vegetation\":0.0,\"clouds\":0.0},\"pluginConfigs\":{\"vfx\":{\"preset\":\"campfire\"}}}"),
+            ("scenes/main.scene.json", "{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,1.2,4]},\"Camera\":{\"target\":[0,0.7,0],\"fov\":50}}}]}"),
+            ("scripts/game.venom", FIRE_SCRIPT),
+        ] { assert (try std.sys.Fs.write("${work}/game/${file}", std.bytes.of_str(text))).is_ok() }
+
+        let s = PreviewWorkerSession.open(work, 320u32, 180u32, .None)
+        defer { s.close() }
+        if !s.backend.has_wgpu_native { return }
+        let places = "\"project\":${std.json.encode<str>("${work}/game")},\"resolution\":[320,180],\"width\":320,\"height\":180,\"warmup\":2,\"outDir\":${std.json.encode<str>("${work}/out")},\"outputPng\":${std.json.encode<str>("${work}/out/sheet.png")}"
+        let burns = "{\"state\":{\"burns\":true},\"samples\":[{\"tick\":90,\"label\":\"fire\"}]}"
+        let cold = "{\"samples\":[{\"tick\":90,\"label\":\"none\"}]}"
+        let (text, _) = pwe_dispatch_request(mut s, "{\"op\":\"sweep\",${places},\"series\":[${cold},${burns},${burns}]}")
+        let told = std.json.Value.parse(text) catch { _ => { assert false; return } }
+        std.test.assert_eq(text, pwe_j_bool(told, "ok", false), true)
+        let seen: Vec<str> = []
+        for i in 0u64..3u64 {
+            let png = std.sys.Fs.read("${work}/out/tile-${i}.png") catch { _ => { assert false; return } }
+            assert png.len() > 100u64
+            seen.push(pe_codec.digest(png.view_of()))
+        }
+        // A comparison sees that the first tile began in another state.
+        let of = |i: u64, key: str| match told.get_view("tiles") {
+            .Some(.List { items }) if i < items.len() => (pwe_j_get(items[i], key) ?? std.json.Value.Null).encode()
+            _ => ""
+        }
+        std.test.assert_eq("another state", of(0u64, "commandDigest") == of(1u64, "commandDigest"), false)
+        std.test.assert_eq("the same state", of(1u64, "commandDigest"), of(2u64, "commandDigest"))
+        std.test.assert_eq("the seed of the game", of(1u64, "seed"), "1")
+        std.test.assert_eq("the camera", of(1u64, "lens").contains("\"fov\":50"), true)
+        std.test.assert_eq("the fire is in the picture", seen[0u64] == seen[1u64], false)
+        std.test.assert_eq("and looks the same twice", seen[1u64], seen[2u64])
+    }
+}

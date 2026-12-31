@@ -33,6 +33,7 @@ Models that ask for clusters and can't have them are also [warnings of `build.cr
 | `lamp_shadows_cut` | Lamps found no room in the [shadow atlas](local-shadows.md) |
 | `lamp_shadows_waiting` | Lamps have tiles and use simpler shadows while their maps update |
 | `decals_cut` | More decals overlap than one place can hold |
+| `particles_left_out` | A capture shows one moment, and the particles of the named [emitters](../plugins/vfx/README.md) live on the graphics card |
 | `rays_simplified` | [Traced](mesh-tracing.md) light sees boxes in place of the models |
 
 `visuals.refinement.waiting` lists the models behind `detail_waiting` with their missing pages, and `errorScaleCause` is `"pool"` or `"output"` while `errorScale` is above 1.
