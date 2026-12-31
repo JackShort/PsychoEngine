@@ -4,7 +4,8 @@
 A report holds the calls as program and offset, because an exported game has
 no symbols. They are in psychoengine_player.pdb or, for a Mac, in
 psychoengine-player.symbols. scripts/native.sh puts that file beside the
-player. Keep it for each version you ship.
+player. Keep it for each version you ship. On a Mac those of the last builds
+also stay in target/symbols, where the report's own one is found by itself.
 
 A profile that macOS writes with `sample PID SECONDS -file REPORT` is told
 apart by itself. The functions come first, by the time each spent, then the
@@ -17,12 +18,17 @@ import bisect
 import collections
 import ctypes as c
 import functools
+import os
 from pathlib import Path
 import re
 import struct
 import sys
 
+import release_env
+
 ROOT = Path(__file__).resolve().parents[1]
+KEPT = ROOT / "target/symbols"
+KEPT_BUILDS = 8
 BASE = 0x10000000
 MACH = 0xfeedfacf
 
@@ -95,6 +101,35 @@ class Mach:
     def name(self, offset):
         i = bisect.bisect_right(self.at, offset) - 1
         return plain(self.names[i]) if i >= 0 else None
+
+
+def keep(path, folder=KEPT, most=KEPT_BUILDS):
+    """Files the names of a build under the ID that its reports carry, and lets go of the oldest."""
+    with path.open("rb") as file:
+        data = file.read(1 << 16)
+    at = 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        kind, size = struct.unpack_from("<II", data, at)
+        if kind == 0x1b:  # LC_UUID
+            folder.mkdir(parents=True, exist_ok=True)
+            there = folder / (data[at+8:at+24].hex().upper() + ".symbols")
+            there.unlink(missing_ok=True)
+            release_env.clone_file(path, there)
+            os.utime(there)
+            break
+        at += size
+    builds = sorted(folder.glob("*.symbols"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in builds[most:]:
+        old.unlink(missing_ok=True)
+
+
+def kept_for(text, folder=KEPT):
+    """The names that were kept for the build in a report, if it is one of the last."""
+    for found in re.finditer(r"^Symbols: +([0-9A-F]{32})|<([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})>", text, re.M):
+        path = folder / ((found[1] or found[2]).replace("-", "") + ".symbols")
+        if path.is_file():
+            return path
+    return None
 
 
 def plain(name):
@@ -192,8 +227,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("report", type=Path)
     kept = "psychoengine_player.pdb" if sys.platform == "win32" else "psychoengine-player.symbols"
-    parser.add_argument("--symbols", "--pdb", type=Path, default=ROOT / "target/native" / kept)
+    parser.add_argument("--symbols", "--pdb", type=Path)
     args = parser.parse_args()
+    text = args.report.read_text(encoding="utf-8", errors="replace")
+    args.symbols = args.symbols or kept_for(text) or ROOT / "target/native" / kept
     if not args.symbols.is_file():
         raise ValueError(f"there is no {args.symbols}. Build the player with scripts/native.sh, or name the file you kept with --symbols")
     with args.symbols.open("rb") as file:
@@ -201,7 +238,6 @@ def main():
     if not mac and sys.platform != "win32":
         raise ValueError("reading a PDB needs Windows")
     read = Mach if mac else Pdb
-    text = args.report.read_text(encoding="utf-8", errors="replace")
     named = profile if text.startswith("Analysis of sampling") else explain
     sys.stdout.write(named(text, read(args.symbols.resolve())))
 

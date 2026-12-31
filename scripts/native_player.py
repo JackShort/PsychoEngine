@@ -24,6 +24,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+import crash_symbols
 import release_env
 import link_game
 import player_sources
@@ -313,6 +314,7 @@ def native(binary, jobs=None, entry=ENTRY, *, dev=False, lto=None, symbols=None,
         sym_file = binary.with_name(binary.name + ".symbols")
         if want_symbols:
             release_env.clone_file(built, sym_file)
+            crash_symbols.keep(sym_file)
         else:
             sym_file.unlink(missing_ok=True)
     if link:

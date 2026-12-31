@@ -404,7 +404,7 @@ Stack of the main thread, innermost call first
 
 **What is left out.** The text holds neither the player's name nor the PC's. Of each path only the last part stays, or its place under a label such as `<game data>`. The dump holds the addresses on the threads' stacks and the names of the loaded libraries. Its other values, folders and text are filtered out. It still is a piece of the game's memory, so ask for it only when the text is not enough.
 
-**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and in `psychoengine-player.symbols` on a Mac. That file is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses the file of another build:
+**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and in `psychoengine-player.symbols` on a Mac. That file is not exported. Keep it for each version you ship. On a Mac those of the last eight builds with names also stay in `target/symbols`, and without `--symbols` the report's own one is found there. With it, this prints the report with function names, and refuses the file of another build:
 
 ```sh
 ./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --symbols psychoengine-player.symbols
