@@ -155,7 +155,8 @@ priv fn vm_target(v: std.json.Value, ctx: HookCtx) -> Result<ActorRef, ScriptErr
     .Ok(move r)
 }
 
-priv fn vm_patch_component(key: str) -> str {
+/// What this form took a few fields for before. A game that declares it still runs.
+priv fn vm_older_component(key: str) -> str {
     if key == "translation" || key == "rotation" || key == "scale" || key == "snap" || key == "pose" || key == "flight" { return "Transform" }
     if key == "body" || key == "velocity" || key == "angularVelocity" || key == "impulse" || key == "force" || key == "torque" || key == "enabled" || key == "gravityScale" || key == "kinematic" || key == "mass" || key == "friction" || key == "restitution" { return "Body" }
     if key == "animation" || key == "clip" || key == "seconds" || key == "blend" { return "Animation" }
@@ -165,6 +166,17 @@ priv fn vm_patch_component(key: str) -> str {
     if key == "level" { return "Level" }
     if key == "drive" || key == "walk" || key == "navigate" { return "Driver" }
     "Visual"
+}
+
+/// The component that a field of an actor belongs to, as in the typed form
+priv fn vm_patch_component(key: str) -> str {
+    let own = match world_field_of(key) { .Some(field) => component_name(component_of(field)), .None => "" }
+    if own.is_empty() { vm_older_component(key) } else { move own }
+}
+
+/// Whether a field may be set through a component, or by a behavior that may write it
+priv fn vm_is_field_of(key: str, component: str) -> bool {
+    component == vm_patch_component(key) || component == vm_older_component(key)
 }
 
 priv fn VenomScriptModule.apply_patch(
@@ -199,8 +211,7 @@ priv fn VenomScriptModule.apply_patch(
         data = wrapper.finish()
     } else {
         for field in keys.view_of() {
-            let kind = vm_patch_component(field)
-            if component != kind { return .Err(.Runtime { msg: "${kind}.${field} cannot be set via ${component}" }) }
+            if !vm_is_field_of(field, component) { return .Err(.Runtime { msg: "${vm_patch_component(field)}.${field} cannot be set via ${component}" }) }
         }
     }
     vm_apply_actor_patch(actor.id, data, mut ctx)
@@ -294,7 +305,7 @@ priv fn VenomScriptModule.apply_sdk_output(
             if values[i] is .Object { keys: fields, .. } {
                 for k in fields.view_of() {
                     let kind = vm_patch_component(k)
-                    if !m.behaviors[bi].write.contains(kind) { return .Err(.Runtime { msg: "missing write capability for ${kind}" }) }
+                    if !m.behaviors[bi].write.contains(kind) && !m.behaviors[bi].write.contains(vm_older_component(k)) { return .Err(.Runtime { msg: "missing write capability for ${kind}" }) }
                 }
             }
         }

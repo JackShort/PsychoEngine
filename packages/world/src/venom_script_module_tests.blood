@@ -1491,3 +1491,32 @@ pub fn step(state: str, _input: str) -> Result<str, str> {
     let ctx = HookCtx.new(move view, "", "", ActorRef { world_id: "main", id: "world", generation: 0u32 }, StepBudget.new(3000u64))
     assert m.step(mut ctx) is .Err(.BudgetExceeded { .. })
 }
+
+/// A game of the JSON form in which a behavior with this right walks an actor for ten ticks. The place of the actor, or the error.
+priv fn walked_with(right: str) -> str {
+    let game = r##"{"schema":1,"id":"walk","name":"Walk","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{"form":"flat"},
+        "play":{"state":{},"navigation":{"bounds":[-4,-4,4,4],"cell":0.5},"sdk":{"version":1,"behaviors":{"go":{"script":"go","hooks":["onTick"],"read":["Body"],"write":["RIGHT"]}}}}}"##
+    let scene = r##"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,1,0],"fov":45}}},
+        {"id":"courier","name":"Courier","components":{"Transform":{"translation":[-2,0.9,0]},"Driver":{"bindings":{"move":{"module":"go"}}},
+            "Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}}]}"##
+    let world_script = "pub fn step(state: str, input: str) -> Result<str, str> {\n    .Ok(\"{}\")\n}\n"
+    let go = r###"pub fn step(state: str, input: str) -> Result<str, str> {
+    .Ok(r#"{"actors":{"courier":{"navigate":{"to":[2,0,0],"speed":3}}}}"#)
+}
+"###
+    let p = vm_test_project(game.replace("RIGHT", right), scene, world_script)
+    let _ = p.scripts.insert("go", go.clone())
+    let run = match Run.start(p, world_script, VenomScriptModule.for_script(world_script, "game"), 1u32) { .Ok(r) => move r, .Err(e) => return e }
+    if run.step_n(10u32) is .Err(e) { return e }
+    let .Some(courier) = run.state.play.poses.get_view("courier") else { return "no courier" }
+    if courier.at.translation[0] > -1.9f32 { "walked" } else { "stood" }
+}
+
+test "a behavior of the JSON form may walk an actor with the right to write Body" {
+    std.test.assert_eq("Body", walked_with("Body"), "walked")
+    // What this form asked for before
+    std.test.assert_eq("Driver", walked_with("Driver"), "walked")
+    let refused = walked_with("Visual")
+    std.test.assert_eq(refused, refused.contains("missing write capability for Body"), true)
+}

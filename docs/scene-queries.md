@@ -92,9 +92,9 @@ pe --session "$SID" script.run tests/fixtures/navigation_sdk.venom --key crossin
 
 It links an irregular collision mesh and a landing with a moving platform. A sensor closes a gate. The bound controller waits until its saved route, ray, sphere sweep and speculative capsule motion agree about the obstruction. The world receives the behavior's verification message, reopens the gate and rechecks the route. The result is the route that `navigation.route` finds over the platform.
 
-In the 360-tick fixture the courier climbed 0.60 m with a short downhill section. It spent 57 ticks riding and missed support on zero ticks. The sensor fired at tick 225, the obstructed route appeared on tick 226, the route cleared on tick 252 and arrival was observed on tick 356.
+In the 360-tick fixture the courier climbed 0.60 m with a short downhill section. It spent 57 ticks riding and missed support on zero ticks. The sensor fired at tick 225, the obstructed route appeared on tick 226, the route cleared on tick 252 and arrival was observed on tick 350.
 
-The behavior also probed 64 remote sensors' layer. Its 2,160 immediate items triggered 3,020 physical scans, including controller subqueries. A lazily built tree reduced candidate visits from a full-scan baseline of 211,400 to 4,661, with 40,792 bounds checks. These are counts of work in this fixture. Construction cost, shape complexity and the density of nearby candidates affect actual frame times.
+The behavior also probed 64 remote sensors' layer. With an earlier version of its scripts, its 2,160 immediate items triggered 3,020 physical scans, including controller subqueries. A lazily built tree reduced candidate visits from a full-scan baseline of 211,400 to 4,661, with 40,792 bounds checks. These are counts of work in this fixture. Construction cost, shape complexity and the density of nearby candidates affect actual frame times.
 
 
 ## Spatial Audits (`scene.audit`) and Causal Inspection (`play.why`)

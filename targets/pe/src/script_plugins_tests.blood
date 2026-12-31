@@ -13,11 +13,22 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     if proj.put_record("game.json", .Some(game.replace("CONFIGS", configs))) is .Err(why) { return "game: ${why.message}" }
     if proj.put_record("scenes/main.scene.json", .Some(scene)) is .Err(why) { return "scene: ${why.message}" }
     if proj.put_record("scripts/game.venom", .Some(source.clone())) is .Err(why) { return "script: ${why.message}" }
+    let .Some((svc, sid)) = heard_service(proj) else { return "the service did not start" }
+    played_state(mut svc, sid, ticks)
+}
+
+/// A service with all plugins and an open session on this project.
+priv fn heard_service(proj: engine.Project) -> Option<(engine.EngineService, str)> {
     let svc = engine.EngineService.local("heard", proj)
-    if register_stock_plugins(mut svc.plugins, PluginFilter.all_compiled()) is .Err(_) { return "the plugins did not start" }
+    if register_stock_plugins(mut svc.plugins, PluginFilter.all_compiled()) is .Err(_) { return .None }
     svc.sync_world_hooks()
-    let opened = svc.call("session.open", "{\"requestKey\":\"open\"}") catch { why => return "session.open: ${why.message}" }
-    let sid = heard_field(opened, "session")
+    let .Ok(opened) = svc.call("session.open", "{\"requestKey\":\"open\"}") else { return .None }
+    .Some((move svc, heard_field(opened, "session")))
+}
+
+/// Play the game of a session for some ticks. The state of its script, or what went wrong.
+priv fn played_state(mut svc: engine.EngineService, sid: str, ticks: u32) -> str
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, engine.Errands } {
     let begun = svc.run_compiled_op_with_host("", "run.start", "{\"session\":\"${sid}\",\"requestKey\":\"a\"}") catch { why => return "run.start: ${why.message}" }
     let run = heard_field(begun, "run")
     let stepped = svc.run_compiled_op_with_host("", "run.step", "{\"session\":\"${sid}\",\"run\":\"${run}\",\"ticks\":${ticks},\"requestKey\":\"b\"}") catch { why => return "run.step: ${why.message}" }
@@ -101,5 +112,24 @@ pub fn step(mut s: State, mut f: pe.Frame) {
         // Nobody walks in the water of the ocean plugin
         let wet = state_with_plugins("\"ocean\":{\"spectral\":{\"level\":0.75,\"wind\":[6,0]}}", source, 3u32)
         assert wet.starts_with("{\"way\":\"blocked\",\"best\":0,\"depth\":0.3") && wet.ends_with("\"same\":true}")
+    }
+}
+
+test "the navigation fixture makes a crossing that its courier walks" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.GameDlRaw, std.Unsafe, engine.Errands.Folderless } {
+        let program = std.sys.Fs.read_text("tests/fixtures/navigation_sdk.venom") catch { _ => "" }
+        assert !program.is_empty()
+        let .Some((svc, sid)) = heard_service(engine.Project.blank("heard", "Heard")) else { assert false; return }
+        let made = svc.run_script_hosted("{\"session\":\"${sid}\",\"source\":${std.json.encode<str>(program)},\"requestKey\":\"cross\"}",
+            |mut s: engine.EngineService, op: str, args: str| -> Result<str, engine.EngineFault> {
+                // The host sends the commands of plugins past the service. The play below shows the way that the courier finds
+                if op == "navigation.route" { .Ok("{\"status\":\"ready\"}") } else { s.call(op, args) }
+            }) catch { why => "script.run: ${why.message}" }
+        std.test.assert_eq(made, made.contains("\"status\":\"ready\""), true)
+        let state = played_state(mut svc, sid, 360u32)
+        // Not one tick without support, 57 on the deck, and the ticks in which the gate shuts, the gate opens and the courier arrives
+        for part in ["\"unsupported\":0,", "\"ride\":57,", "\"closed\":226,\"open\":252,\"done\":350,", "\"obstruction\":\"gate\",\"deferred\":\"gate\""] {
+            std.test.assert_eq("${part} in ${state}", state.contains(part), true)
+        }
     }
 }
