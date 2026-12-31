@@ -2,7 +2,125 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_VIS_RASTER_PART_2: str = r#"
+priv const WGSL_VIS_RASTER_PART_2: str = r#"                w1 += e1_dx;
+                w2 += e2_dx;
+            }
+            w0_row += e0_dy;
+            w1_row += e1_dy;
+            w2_row += e2_dy;
+        }
+        return 0u;
+    }
+
+
+    let tx_min = s.min_px.x >> 3u;
+    let ty_min = s.min_px.y >> 3u;
+    let tx_max = s.max_px.x >> 3u;
+    let ty_max = s.max_px.y >> 3u;
+    for (var ty = ty_min; ty <= ty_max; ty++) {
+        let y0 = max(s.min_px.y, ty << 3u);
+        let y1 = min(s.max_px.y, (ty << 3u) + 7);
+        let fy0 = f32(y0) + 0.5;
+        let fy1 = f32(y1) + 0.5;
+        for (var tx = tx_min; tx <= tx_max; tx++) {
+            let x0 = max(s.min_px.x, tx << 3u);
+            let x1 = min(s.max_px.x, (tx << 3u) + 7);
+            let fx0 = f32(x0) + 0.5;
+            let fx1 = f32(x1) + 0.5;
+
+            let r0 = edge_fn(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.), select(fy0, fy1, e0_dy > 0.)));
+            if (r0 < 0.) || ((r0 == 0.) && (!tl0)) { continue; }
+            let r1 = edge_fn(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.), select(fy0, fy1, e1_dy > 0.)));
+            if (r1 < 0.) || ((r1 == 0.) && (!tl1)) { continue; }
+            let r2 = edge_fn(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.), select(fy0, fy1, e2_dy > 0.)));
+            if (r2 < 0.) || ((r2 == 0.) && (!tl2)) { continue; }
+
+            let a0 = edge_fn(s.p1, s.p2, vec2f(select(fx1, fx0, e0_dx > 0.), select(fy1, fy0, e0_dy > 0.)));
+            let a1 = edge_fn(s.p2, s.p0, vec2f(select(fx1, fx0, e1_dx > 0.), select(fy1, fy0, e1_dy > 0.)));
+            let a2 = edge_fn(s.p0, s.p1, vec2f(select(fx1, fx0, e2_dx > 0.), select(fy1, fy0, e2_dy > 0.)));
+            let all_inside = (a0 > 0.) && (a1 > 0.) && (a2 > 0.);
+
+            let t_start = vec2f(fx0, fy0);
+            var w0_row = edge_fn(s.p1, s.p2, t_start);
+            var w1_row = edge_fn(s.p2, s.p0, t_start);
+            var w2_row = edge_fn(s.p0, s.p1, t_start);
+            if all_inside {
+                for (var py = y0; py <= y1; py++) {
+                    var w0 = w0_row;
+                    var w1 = w1_row;
+                    let row_off = u32(py) * stride;
+                    for (var px = x0; px <= x1; px++) {
+                        let l0 = w0 * s.inv_area;
+                        let l1 = w1 * s.inv_area;
+                        let l2 = (1. - l0) - l1;
+                        let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
+                        if (z > 0.) && (z <= 1.) {
+                            vis_commit_depth(row_off + u32(px), bitcast<u32>(z));
+                        }
+                        w0 += e0_dx;
+                        w1 += e1_dx;
+                    }
+                    w0_row += e0_dy;
+                    w1_row += e1_dy;
+                }
+            } else {
+                for (var py = y0; py <= y1; py++) {
+                    var w0 = w0_row;
+                    var w1 = w1_row;
+                    var w2 = w2_row;
+                    let row_off = u32(py) * stride;
+                    for (var px = x0; px <= x1; px++) {
+                        let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
+                        let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
+                        let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
+                        if in0 && in1 && in2 {
+                            let l0 = w0 * s.inv_area;
+                            let l1 = w1 * s.inv_area;
+                            let l2 = (1. - l0) - l1;
+                            let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
+                            if (z > 0.) && (z <= 1.) {
+                                vis_commit_depth(row_off + u32(px), bitcast<u32>(z));
+                            }
+                        }
+                        w0 += e0_dx;
+                        w1 += e1_dx;
+                        w2 += e2_dx;
+                    }
+                    w0_row += e0_dy;
+                    w1_row += e1_dy;
+                    w2_row += e2_dy;
+                }
+            }
+        }
+    }
+    return 0u;
+}
+
+
+
+fn rasterize_tri_payload_pass(
+    p0_raw: vec2f,
+    p1_raw: vec2f,
+    p2_raw: vec2f,
+    z0_raw: f32,
+    z1_raw: f32,
+    z2_raw: f32,
+    payload: u32,
+    dim_i: vec2i,
+    stride: u32,
+    backface_cull: bool,
+    route_large_to_hw: bool,
+) -> u32 {
+    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull, route_large_to_hw);
+    if s.status != 0u { return s.status; }
+
+    let tl0 = (s.tl_mask & 1u) != 0u;
+    let tl1 = (s.tl_mask & 2u) != 0u;
+    let tl2 = (s.tl_mask & 4u) != 0u;
+    let e0_dx = s.p1.y - s.p2.y; let e0_dy = s.p2.x - s.p1.x;
+    let e1_dx = s.p2.y - s.p0.y; let e1_dy = s.p0.x - s.p2.x;
+    let e2_dx = s.p0.y - s.p1.y; let e2_dy = s.p1.x - s.p0.x;
+
     if (s.span.x <= 4) && (s.span.y <= 4) {
         let p_start = vec2f(f32(s.min_px.x) + 0.5, f32(s.min_px.y) + 0.5);
         var w0_row = edge_fn(s.p1, s.p2, p_start);
@@ -604,122 +722,4 @@ fn voxel_directional_coverage(brick: FoliageVoxelBrick, local_view_dir: vec3f) -
     let ad = abs(d);
     let l1 = max((ad.x + ad.y) + ad.z, 1e-5);
     let da = unpack4x8unorm(brick.info.x);
-    let diag_gain = da.w * 2.0;
-    let cardinal = dot(ad, da.xyz) / l1;
-    let iso = clamp((l1 - 1.0) / 0.7320508, 0.0, 1.0);
-    let gain = 1.0 + (diag_gain - 1.0) * iso;
-    return clamp(cardinal * brick.aabb_min_area.w * gain, 0.0, 1.0);
-}
-
-
-fn voxel_ign_hash(px: i32, py: i32, seed: u32, frame_phase: f32) -> f32 {
-    let s = f32(seed & 1023u);
-    let p = vec2f(f32(px) + s * 5.588238, f32(py) + s * 3.719231);
-    return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))) + frame_phase);
-}
-
-struct VoxelCellSplat {
-    valid: bool,
-    min_px: vec2i,
-    max_px: vec2i,
-    p_lo: vec2f,
-    p_hi: vec2f,
-    z_bits: u32,
-}
-
-fn voxel_bit_set(occ_lo: u32, occ_hi: u32, bit: u32) -> bool {
-    let w = select(occ_lo, occ_hi, bit >= 32u);
-    return ((w >> (bit & 31u)) & 1u) != 0u;
-}
-
-
-fn setup_voxel_cell(
-    lane: u32,
-    has_wind: bool,
-    dim: vec2f,
-    dim_i: vec2i,
-) -> VoxelCellSplat {
-    var out: VoxelCellSplat;
-    out.valid = false;
-    let occ_lo = wg_brick.occ_attrs.x;
-    let occ_hi = wg_brick.occ_attrs.y;
-    if !voxel_bit_set(occ_lo, occ_hi, lane) { return out; }
-
-    let ix = lane & 3u;
-    let iy = (lane >> 2u) & 3u;
-    let iz = lane >> 4u;
-
-
-    if ((ix == 1u) || (ix == 2u)) && ((iy == 1u) || (iy == 2u)) && ((iz == 1u) || (iz == 2u)) {
-        let enclosed = voxel_bit_set(occ_lo, occ_hi, lane - 1u)
-            && voxel_bit_set(occ_lo, occ_hi, lane + 1u)
-            && voxel_bit_set(occ_lo, occ_hi, lane - 4u)
-            && voxel_bit_set(occ_lo, occ_hi, lane + 4u)
-            && voxel_bit_set(occ_lo, occ_hi, lane - 16u)
-            && voxel_bit_set(occ_lo, occ_hi, lane + 16u);
-        if enclosed { return out; }
-    }
-    let local_c = wg_brick.aabb_min_area.xyz + (vec3f(f32(ix), f32(iy), f32(iz)) + vec3f(0.5)) * wg_cell_size;
-    var clip_c: vec4f;
-    if !has_wind {
-        clip_c = wg_mvp * vec4f(local_c, 1.);
-    } else {
-        var world_c = (wg_base_m * vec4f(local_c, 1.)).xyz;
-        let use_ovr = ((sw_cfg.grid_meta.w & SW_CFG_WIND_OVERRIDE) != 0u) && (sw_cfg.wind_ctrl.x > 0.);
-        let w_amp = select(0., sw_cfg.wind_ctrl.x, use_ovr);
-        let w_ph = select(0., sw_cfg.wind_ctrl.y, use_ovr);
-        let w_fq = select(1., sw_cfg.wind_ctrl.z, use_ovr);
-        let bend_w = (f32(iy) + 0.5) * 0.25;
-        world_c = sw_apply_foliage(world_c, wg_base_m[3].xyz, bend_w, wg_inst.refs.z, wg_inst.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
-        clip_c = f.clip * vec4f(world_c, 1.);
-    }
-
-    let near_guard = camera_near() * 0.5;
-    if clip_c.w <= near_guard { return out; }
-    let inv_w = 1. / clip_c.w;
-    let ndc = clip_c.xy * inv_w;
-    let p_c = (ndc * vec2f(0.5, -0.5) + 0.5) * dim;
-
-    let cx = wg_clip_dx;
-    let cy = wg_clip_dy;
-    let cz = wg_clip_dz;
-    let dpx = ((cx.xy - ndc * cx.w) * inv_w) * vec2f(0.5, -0.5) * dim;
-    let dpy = ((cy.xy - ndc * cy.w) * inv_w) * vec2f(0.5, -0.5) * dim;
-    let dpz = ((cz.xy - ndc * cz.w) * inv_w) * vec2f(0.5, -0.5) * dim;
-    let full_aabb = abs(dpx) + abs(dpy) + abs(dpz);
-
-
-    let exact_area = abs(dpx.x * dpy.y - dpx.y * dpy.x)
-        + abs(dpy.x * dpz.y - dpy.y * dpz.x)
-        + abs(dpz.x * dpx.y - dpz.y * dpx.x);
-    let aabb_area = full_aabb.x * full_aabb.y;
-    let area_fit = sqrt(clamp(exact_area / max(aabb_area, 1e-6), 0.5, 1.0));
-    let half_px = min(
-        full_aabb * (0.5 * area_fit),
-        vec2f(f32(MAX_VOXEL_SPLAT_RAD)),
-    );
-
-
-    let z_ndc = clip_c.z * inv_w;
-    let dz_x = abs((cx.z - z_ndc * cx.w) * inv_w);
-    let dz_y = abs((cy.z - z_ndc * cy.w) * inv_w);
-    let dz_z = abs((cz.z - z_ndc * cz.w) * inv_w);
-    let z_front = clamp(z_ndc + ((dz_x + dz_y) + dz_z) * 0.5, 0.0, 1.0);
-    if z_front <= 0. { return out; }
-
-    let p_lo = p_c - half_px;
-    let p_hi = p_c + half_px;
-    let min_px = max(vec2i(0), vec2i(floor(p_lo)));
-    let max_px = min(dim_i - vec2i(1), vec2i(floor(p_hi)));
-    if (min_px.x > max_px.x) || (min_px.y > max_px.y) { return out; }
-
-    out.valid = true;
-    out.min_px = min_px;
-    out.max_px = max_px;
-    out.p_lo = p_lo;
-    out.p_hi = p_hi;
-    out.z_bits = bitcast<u32>(z_front);
-    return out;
-}
-
 "#

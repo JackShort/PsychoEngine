@@ -14,6 +14,7 @@
 //      compacts only depth-winning triangles into `SwTriPacket`s via WGSL
 //      subgroups (`subgroupExclusiveAdd`/`subgroupAdd`) or 2-level tiled
 //      workgroup scan, and replays zero-transform packets for `vis_payload`.
+//      `vis_raster_payload_left` then draws the clusters whose packets found no room.
 //   3. `vis_raster_foliage_voxels` -> `vis_raster_foliage_voxels_payload` ->
 //      `vis_unpack_voxels`: 64-lane 4x4x4 area-preserving micro-voxel foliage
 //      splat kernels for `FOLIAGE_DENSE` sub-pixel clusters, eliminating thin
@@ -67,14 +68,19 @@ struct SwTriPacket {
     uv_z2: vec4u,  // x = bitcast<u32>(z2), y = bitcast<u32>(inv_area), z = pack2x16float(uv0), w = pack2x16float(uv1)
     info: vec4u,   // (payload, inst|tl|cut|flags, pack2x16float(uv2), 0)
 }
-// Dual-stream compacted packet buffer (16B header + 16B-aligned vec4u arena):
+// Dual-stream compacted packet buffer (16B header + marks + 16B-aligned vec4u arena):
 //   - Single-pixel depth winners grow UP from index 0 at 16 bytes each (4 per cache line!).
 //   - Multi-pixel `SwTriPacket`s grow DOWN from the top of `items` at 64 bytes (4 vec4u) each.
+// Each stream has its own room, so every slot below its count was written in this frame. A
+// triangle that finds no room marks its cluster in `left`, and `vis_raster_payload_left` draws
+// those clusters again. Without that its pixels had a depth and no triangle: a hole.
+const SW_LEFT_WORDS: u32 = 256u; // One bit for a cluster, by the low 13 bits of its place in the queue.
 struct SwPacketBuffer {
     single_count: atomic<u32>,
     multi_count: atomic<u32>,
     dispatch_z: u32,
     reserved: u32,
+    left: array<atomic<u32>, 256>,
     items: array<vec4u>,
 }
 
@@ -125,6 +131,8 @@ struct SwHwIndirectArgs {
 @group(0) @binding(4) var<storage, read> model_instances: array<ModelInstance>;
 @group(0) @binding(5) var<storage, read> model_joints: array<ModelJoint>;
 @group(0) @binding(6) var<storage, read_write> vis_depth: array<atomic<u32>>;
+// One word for a pixel, then `SwPacketBuffer.left` and a word that says whether it has any mark:
+// the pass that reads the marks has no storage buffer to spare.
 @group(0) @binding(7) var<storage, read_write> vis_payload: array<atomic<u32>>;
 @group(0) @binding(8) var vis_gbuf0: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(9) var vis_gbuf1: texture_storage_2d<rgba32uint, write>;
@@ -417,7 +425,8 @@ var<workgroup> wg_mvp: mat4x4f;
 var<workgroup> wg_joint_base: u32;
 var<workgroup> wg_flags: u32; // bit0=wind, bit1=cutout, bit2=disp, bit3=alpha_map, bit4=rigid_mvp
 var<workgroup> wg_cutoff: f32;
-var<workgroup> wg_pkt_base: array<vec2u, 2>;
+var<workgroup> wg_pkt_base: array<u32, 2>;
+var<workgroup> wg_left: u32;
 
 var<workgroup> sizes: array<u32, 64>;
 var<workgroup> scan_tiles: array<u32, 8>;
@@ -847,6 +856,18 @@ fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
 //   - Reads ONLY surviving compacted `SwTriPacket`s with ZERO vertex fetches, ZERO
 //     matrix transforms, ZERO skinning/wind/displacement, and writes `vis_payload`.
 
+// Pass 3 (`vis_raster_payload_left`):
+//   - Draws the clusters again of which a triangle found no room for its packet. Usually none.
+
+fn sw_single_room() -> u32 { return arrayLength(&sw_packets.items) / 4u; }
+fn sw_multi_room() -> u32 {
+    let all = arrayLength(&sw_packets.items);
+    return (all - (all / 4u)) / 4u;
+}
+fn sw_leave(cluster_idx: u32) {
+    atomicOr(&sw_packets.left[(cluster_idx >> 5u) % SW_LEFT_WORDS], 1u << (cluster_idx & 31u));
+}
+
 @compute @workgroup_size(64)
 fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32/*OE_SG_PARAMS*/) {
     let total = min(sw_queue.count, arrayLength(&sw_queue.items));
@@ -995,9 +1016,10 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                         // Rare multi-pixel survivor (~6% of micro-tris): emit 64B `SwTriPacket` immediately
                         // so none of its 16 packet registers stay live across `vis_scan64`!
                         let m_slot = atomicAdd(&sw_packets.multi_count, 1u);
-                        let m_need = (m_slot + 1u) * 4u;
-                        if (m_need <= cap_vec4) && ((cap_vec4 - m_need) >= atomicLoad(&sw_packets.single_count)) {
-                            let base_v = cap_vec4 - m_need;
+                        if m_slot >= sw_multi_room() {
+                            sw_leave(cluster_idx);
+                        } else {
+                            let base_v = cap_vec4 - ((m_slot + 1u) * 4u);
                             let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
                             let tl_bits = (select(0u, 1u, tl0) << 19u) | (select(0u, 1u, tl1) << 20u) | (select(0u, 1u, tl2) << 21u);
                             let cut_u8 = cut_u8_raw << 22u;
@@ -1025,19 +1047,15 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
             let parity = (base >> 6u) & 1u;
             if lane == 0u {
                 var sb = 0u;
-                var ok = 0u;
-                if scan.y > 0u {
-                    sb = atomicAdd(&sw_packets.single_count, scan.y);
-                    let m_end4 = atomicLoad(&sw_packets.multi_count) * 4u;
-                    ok = select(0u, 1u, (m_end4 <= cap_vec4) && ((sb + scan.y) <= (cap_vec4 - m_end4)));
-                }
-                wg_pkt_base[parity] = vec2u(sb, ok);
+                if scan.y > 0u { sb = atomicAdd(&sw_packets.single_count, scan.y); }
+                wg_pkt_base[parity] = sb;
             }
             workgroupBarrier();
             if win_single {
-                let bases = wg_pkt_base[parity];
-                if bases.y != 0u {
-                    let s_slot = bases.x + scan.x;
+                let s_slot = wg_pkt_base[parity] + scan.x;
+                if s_slot >= sw_single_room() {
+                    sw_leave(cluster_idx);
+                } else {
                     let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
                     sw_packets.items[s_slot] = vec4u(payload, win_z, win_idx, 0u);
                 }
@@ -1050,11 +1068,8 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
 @compute @workgroup_size(64)
 fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
     let cap_vec4 = arrayLength(&sw_packets.items);
-    let raw_single = atomicLoad(&sw_packets.single_count);
-    let raw_multi = atomicLoad(&sw_packets.multi_count);
-    let single_n = min(raw_single, cap_vec4);
-    let max_multi = (cap_vec4 - single_n) >> 2u;
-    let multi_n = min(raw_multi, max_multi);
+    let single_n = min(atomicLoad(&sw_packets.single_count), sw_single_room());
+    let multi_n = min(atomicLoad(&sw_packets.multi_count), sw_multi_room());
     if (wg.x == 0u) && (lane == 0u) {
         let any_sw = min(single_n + multi_n, 1u);
         vis_resolve_args[1] = any_sw;
@@ -1064,6 +1079,14 @@ fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
     }
     let total_lanes = VIS_RASTER_WORKGROUPS * 64u;
     let tid = (wg.x * 64u) + lane;
+    if tid < SW_LEFT_WORDS {
+        let marks = atomicLoad(&sw_packets.left[tid]);
+        if marks != 0u {
+            let first = arrayLength(&vis_payload) - (SW_LEFT_WORDS + 1u);
+            atomicStore(&vis_payload[first + tid], marks);
+            atomicStore(&vis_payload[first + SW_LEFT_WORDS], 1u);
+        }
+    }
 
     // Stream A: densely packed 16-byte single-pixel winners (4 per cache line, zero divergence, zero edge math!).
     for (var i = tid; i < single_n; i += total_lanes) {
@@ -1155,6 +1178,101 @@ fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
             w1_row += e1_dy;
             w2_row += e2_dy;
         }
+    }
+}
+
+// The clusters of which a triangle found no room for its packet, once more from their vertices.
+// The depth is final by now. Two programs may round the same depth differently in its last bits,
+// so what lies that close to it counts as the surface that was drawn.
+const SW_LEFT_ROUNDING: u32 = 16u;
+@compute @workgroup_size(64)
+fn vis_raster_payload_left(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let first = arrayLength(&vis_payload) - (SW_LEFT_WORDS + 1u);
+    if lane == 0u { wg_left = atomicLoad(&vis_payload[first + SW_LEFT_WORDS]); }
+    if workgroupUniformLoad(&wg_left) == 0u { return; }
+    let total = min(sw_queue.count, arrayLength(&sw_queue.items));
+    let dim = f.screen.xy;
+    let dim_i = vec2i(dim);
+    let stride = u32(dim_i.x);
+    let cfg_disp = (sw_cfg.params.x != 0.) && (sw_cfg.grid_meta.z != SW_DISP_OFF);
+    let cfg_wind_ovr = ((sw_cfg.grid_meta.w & SW_CFG_WIND_OVERRIDE) != 0u) && (sw_cfg.wind_ctrl.x > 0.);
+    let cfg_alpha_map = ((sw_cfg.grid_meta.w & SW_CFG_ALPHA_MAP) != 0u) && (sw_cfg.grid_meta.x > 0u) && (sw_cfg.grid_meta.y > 0u);
+    for (var cluster_idx = wg.x; cluster_idx < total; cluster_idx += VIS_RASTER_WORKGROUPS) {
+        let cluster = sw_queue.items[cluster_idx];
+        if lane == 0u {
+            let marks = atomicLoad(&vis_payload[first + ((cluster_idx >> 5u) % SW_LEFT_WORDS)]);
+            wg_left = (marks >> (cluster_idx & 31u)) & 1u;
+            let inst = model_instances[cluster.instance];
+            let bm = affine(inst.mx, inst.my, inst.mz);
+            wg_inst = inst;
+            wg_base_m = bm;
+            wg_mvp = f.clip * bm;
+            wg_joint_base = inst.refs.y & JOINT_MASK;
+            let wind_on = cfg_wind_ovr || (sw_has_instance_wind(inst.refs.z) && ((f.weather.x != 0.) || (f.bend.x != 0u)));
+            let cut_thr = sw_alpha_cutoff(inst, sw_cfg.wind_ctrl.w);
+            wg_cutoff = cut_thr;
+            wg_flags = select(0u, 1u, wind_on)
+                | select(0u, 2u, cut_thr > 0.)
+                | select(0u, 4u, cfg_disp)
+                | select(0u, 8u, cfg_alpha_map && (cut_thr > 0.));
+        }
+        if workgroupUniformLoad(&wg_left) == 0u { continue; }
+        let joint_base = wg_joint_base;
+        let has_wind = (wg_flags & 1u) != 0u;
+        let has_cutout = (wg_flags & 2u) != 0u;
+        let has_disp = (wg_flags & 4u) != 0u;
+        let has_alpha_map = (wg_flags & 8u) != 0u;
+        let cutoff = wg_cutoff;
+        let tri_n = triangles(cluster);
+        for (var tri = lane; tri < tri_n; tri += 64u) {
+            let t = setup_tri_displaced(cluster, tri, dim, dim_i, joint_base, has_wind, has_cutout, has_disp);
+            if (!t.valid) || (has_cutout && (!has_alpha_map) && (t.tri_alpha < cutoff)) { continue; }
+            let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
+            let tl0 = is_top_left(t.p1, t.p2);
+            let tl1 = is_top_left(t.p2, t.p0);
+            let tl2 = is_top_left(t.p0, t.p1);
+            let eff_cutoff = f32(u32(round(sat(cutoff / max(t.tri_alpha, 1e-4)) * 255.)) & 255u) * (1. / 255.);
+            let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
+            let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
+            let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
+            let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
+            var w0_row = edge_fn(t.p1, t.p2, p_start);
+            var w1_row = edge_fn(t.p2, t.p0, p_start);
+            var w2_row = edge_fn(t.p0, t.p1, p_start);
+            for (var py = t.min_px.y; py <= t.max_px.y; py++) {
+                var w0 = w0_row;
+                var w1 = w1_row;
+                var w2 = w2_row;
+                let row_off = u32(py) * stride;
+                for (var px = t.min_px.x; px <= t.max_px.x; px++) {
+                    let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
+                    let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
+                    let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
+                    if in0 && in1 && in2 {
+                        let l0 = w0 * t.inv_area;
+                        let l1 = w1 * t.inv_area;
+                        let l2 = (1. - l0) - l1;
+                        let z = l0 * t.z0 + l1 * t.z1 + l2 * t.z2;
+                        var keep_px = (z > 0.) && (z <= 1.);
+                        if keep_px && has_alpha_map {
+                            let p_uv = t.uv0 * l0 + t.uv1 * l1 + t.uv2 * l2;
+                            keep_px = sw_sample_height_alpha(p_uv * sw_cfg.params.zw, sw_cfg.grid_meta.x, sw_cfg.grid_meta.y).y >= eff_cutoff;
+                        }
+                        let idx = row_off + u32(px);
+                        if keep_px && ((bitcast<u32>(z) + SW_LEFT_ROUNDING) >= atomicLoad(&vis_depth[idx])) {
+                            atomicMax(&vis_payload[idx], payload);
+                        }
+                    }
+                    w0 += e0_dx;
+                    w1 += e1_dx;
+                    w2 += e2_dx;
+                }
+                w0_row += e0_dy;
+                w1_row += e1_dy;
+                w2_row += e2_dy;
+            }
+        }
+        workgroupBarrier();
     }
 }
 

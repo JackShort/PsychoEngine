@@ -246,6 +246,7 @@ pub struct VisBufferPipelines {
     pub payload_bg: pe_gpu_abi.BindGroup
     pub depth_cached_bg: pe_gpu_abi.BindGroup
     pub payload_cached_bg: pe_gpu_abi.BindGroup
+    pub payload_left_bg: pe_gpu_abi.BindGroup
     pub sw_depth_bg: pe_gpu_abi.BindGroup
     pub sw_payload_bg: pe_gpu_abi.BindGroup
     pub single_pass_packed_bg: pe_gpu_abi.BindGroup
@@ -262,6 +263,7 @@ pub struct VisBufferPipelines {
     pub raster_payload_pipe: pe_gpu_abi.ComputePipeline
     pub raster_depth_cached_pipe: pe_gpu_abi.ComputePipeline
     pub raster_payload_cached_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_payload_left_pipe: pe_gpu_abi.ComputePipeline
     pub raster_sw_depth_pipe: pe_gpu_abi.ComputePipeline
     pub raster_sw_payload_pipe: pe_gpu_abi.ComputePipeline
     pub raster_single_pass_packed_pipe: pe_gpu_abi.ComputePipeline
@@ -277,19 +279,21 @@ pub struct VisBufferPipelines {
     pub buffer_bytes: u64
 }
 
+/// `packets` is how many 64-byte packets have room, by default 64 for each cluster.
 pub fn VisBufferPipelines.create(
     mut device: pe_gpu_abi.GpuDevice,
     frame_buf: pe_gpu_abi.Buffer,
     width: u32,
     height: u32,
     max_clusters: u32,
+    packets: Option<u64> = .None,
 ) -> VisBufferPipelines fails { pe_gpu_abi.AbiError } {
     let w = if width > 0u32 { width } else { 1u32 }
     let h = if height > 0u32 { height } else { 1u32 }
     let pixels = w.to_u64() * h.to_u64()
     let sw_bytes = 16u64 + max_clusters.to_u64() * 16u64
-    let max_pkts = std.num.max(max_clusters.to_u64() * 64u64, 4096u64)
-    let pkt_bytes = 16u64 + max_pkts * std.Pod.pod_size<SwTriPacketGpu>()
+    let max_pkts = packets ?? std.num.max(max_clusters.to_u64() * 64u64, 4096u64)
+    let pkt_bytes = SW_PACKET_HEAD_BYTES + max_pkts * std.Pod.pod_size<SwTriPacketGpu>()
     let voxel_cap = std.num.max(max_clusters.to_u64(), 16u64)
     let voxel_bytes = 16u64 + voxel_cap * std.Pod.pod_size<FoliageVoxelBrickGpu>()
     let micro_tri_bytes = 16u64 + std.Pod.pod_size<SwMicroTriGpu>()
@@ -337,7 +341,7 @@ pub fn VisBufferPipelines.create(
         usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
     })?
     let payload_buf = device.create_buffer("visbuffer_payload_u32", gpu.BufferDesc {
-        size: pixels * 4u64
+        size: pixels * 4u64 + SW_LEFT_TAIL_BYTES
         usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
     })?
     let resolve_args_buf = device.create_buffer("visbuffer_resolve_args", gpu.BufferDesc {
@@ -458,6 +462,7 @@ pub fn VisBufferPipelines.create(
     let raster_payload_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_payload", false)?
     let raster_depth_cached_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_depth_cached", false)?
     let raster_payload_cached_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_payload_cached", false)?
+    let raster_payload_left_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_payload_left", false)?
     let raster_sw_depth_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_sw_depth", false)?
     let raster_sw_payload_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_sw_payload", false)?
     let raster_single_pass_packed_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_single_pass_packed", false)?
@@ -504,6 +509,11 @@ pub fn VisBufferPipelines.create(
     let payload_cached_bg = device.create_bind_group(raster_payload_cached_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, global_frame), whole(6u32, depth_buf), whole(7u32, payload_buf),
         whole(16u32, resolve_args_buf), whole(17u32, sw_cfg_buf), whole(18u32, sw_packets_buf), whole(19u32, sw_height_alpha_buf),
+    ])?
+    let payload_left_bg = device.create_bind_group(raster_payload_left_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
+        whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf), whole(7u32, payload_buf),
+        whole(17u32, sw_cfg_buf), whole(19u32, sw_height_alpha_buf), whole(60u32, vertices_buf),
     ])?
     let sw_depth_bg = device.create_bind_group(raster_sw_depth_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
@@ -582,12 +592,12 @@ pub fn VisBufferPipelines.create(
         sun_wide_img, sun_wide_view, sun_pair_img, sun_pair_view
         profiles_img, profiles_view, clouds_img, clouds_view
         nearer_sampler, tile_sampler, raster_module, resolve_module
-        depth_bg, payload_bg, depth_cached_bg, payload_cached_bg
+        depth_bg, payload_bg, depth_cached_bg, payload_cached_bg, payload_left_bg
         sw_depth_bg, sw_payload_bg, single_pass_packed_bg
         micro_tris_depth_bg, micro_tris_payload_bg, micro_tris_packed_bg
         foliage_voxels_bg, foliage_voxels_payload_bg
         unpack_bg, unpack_displaced_bg, unpack_voxels_bg, resolve_bg
-        raster_depth_pipe, raster_payload_pipe, raster_depth_cached_pipe, raster_payload_cached_pipe
+        raster_depth_pipe, raster_payload_pipe, raster_depth_cached_pipe, raster_payload_cached_pipe, raster_payload_left_pipe
         raster_sw_depth_pipe, raster_sw_payload_pipe, raster_single_pass_packed_pipe
         raster_micro_tris_depth_pipe, raster_micro_tris_payload_pipe, raster_micro_tris_packed_pipe
         raster_foliage_voxels_pipe, raster_foliage_voxels_payload_pipe
@@ -658,7 +668,7 @@ pub fn encode_visbuffer_compute(
 
 /// Encodes the Nanite 2.0 single-transform compacted-packet + area-preserving micro-voxel foliage
 /// compute visibility pipeline (`vis_raster_depth_cached` + `vis_raster_foliage_voxels` ->
-/// `vis_raster_payload_cached` + `vis_raster_foliage_voxels_payload` -> `vis_unpack_displaced` +
+/// `vis_raster_payload_cached` + `vis_raster_payload_left` + `vis_raster_foliage_voxels_payload` -> `vis_unpack_displaced` +
 /// `vis_unpack_voxels`) onto `pe-gpu-abi`.
 pub fn encode_visbuffer_nanite2_compute(
     vis: VisBufferPipelines,
@@ -682,8 +692,7 @@ pub fn encode_visbuffer_nanite2_compute(
     }
     enc.clear_buffer(vis.depth_buf, 0u32, vis.depth_buf.size.to_u32())
     enc.clear_buffer(vis.payload_buf, 0u32, vis.payload_buf.size.to_u32())
-    // Clear the 16-byte `SwPacketBuffer` header (dispatch_x/y/z + atomic count).
-    enc.clear_buffer(vis.sw_packets_buf, 0u32, 16u32)
+    enc.clear_buffer(vis.sw_packets_buf, 0u32, SW_PACKET_HEAD_BYTES.to_u32())
 
     if tri_wg > 0u32 {
         run_over(mut enc, "visbuffer_raster_depth_cached", vis.raster_depth_cached_pipe, vis.depth_cached_bg, tri_wg, 1u32)
@@ -693,6 +702,7 @@ pub fn encode_visbuffer_nanite2_compute(
     }
     if tri_wg > 0u32 {
         run_over(mut enc, "visbuffer_raster_payload_cached", vis.raster_payload_cached_pipe, vis.payload_cached_bg, VIS_RASTER_WORKGROUPS, 1u32)
+        run_over(mut enc, "visbuffer_raster_payload_left", vis.raster_payload_left_pipe, vis.payload_left_bg, tri_wg, 1u32)
     }
     if vox_wg > 0u32 {
         run_over(mut enc, "visbuffer_raster_foliage_voxels_payload", vis.raster_foliage_voxels_payload_pipe, vis.foliage_voxels_payload_bg, vox_wg, 1u32)

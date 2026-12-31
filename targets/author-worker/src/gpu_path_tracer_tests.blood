@@ -1299,6 +1299,124 @@ test "w9_r2_gpu_shared_radiance_cache_bounce_and_glossy_metal" {
     }
 }
 
+/// The visibility buffer of a box of 12 triangles in two clusters, with room for this many packets: the bytes
+/// of both targets.
+priv fn box_through_packets(
+    ctx: u64, mut k: pe_render.Keeper, frame: pe_gpu_abi.Buffer, side: u32, packets: Option<u64>, first_read: u32,
+) -> (Vec<u8>, Vec<u8>) needs { pe.ffi.wgpu.WgpuRaw, std.test.Asserts } fails { pe_gpu_abi.AbiError, art.ArtError } {
+    let none = || -> (Vec<u8>, Vec<u8>) { (Vec.new<u8>(), Vec.new<u8>()) }
+    let vis = pe_render.VisBufferPipelines.create(mut k.dev, frame, side, side, 64u32, packets)?
+    let mesh = art.build_primitive(art.VisualSpec.new("box", [0.8f32, 0.8f32, 0.8f32]))?
+    assert mesh.indices.len() == 36u64
+    let vertices = art.pack_vertices(mesh.vertices.view_of())
+    let placed: Vec<pe_render.ModelInstanceGpu> = [pe_render.ModelInstanceGpu.identity(0u32, 0u32)]
+    let flat: Vec<pe_render.SwMicroDispConfigGpu> = [pe_render.SwMicroDispConfigGpu.disabled()]
+    let head: Vec<pe_render.SwQueueHeader> = [pe_render.SwQueueHeader { dispatch_x: 2u32, dispatch_y: 1u32, dispatch_z: 1u32, count: 2u32 }]
+    let halves: Vec<pe_render.SwCluster> = [
+        pe_render.SwCluster { first_index: 0u32, tri_count: 6u32, instance: 0u32, packed: pe_render.VIS_PLAIN_INDEX_BIT }
+        pe_render.SwCluster { first_index: 18u32, tri_count: 6u32, instance: 0u32, packed: pe_render.VIS_PLAIN_INDEX_BIT }
+    ]
+    k.dev.queue_write_buffer(vis.sw_cfg_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwMicroDispConfigGpu>(flat))?
+    k.dev.queue_write_buffer(vis.instances_buf, 0u32, std.pod.vec_as_bytes<pe_render.ModelInstanceGpu>(placed))?
+    k.dev.queue_write_buffer(vis.vertices_buf, 0u32, pe_path_tracer.gpu_pt_u32_to_bytes(vertices.view_of()).view_of())?
+    k.dev.queue_write_buffer(vis.indices_buf, 0u32, pe_path_tracer.gpu_pt_u32_to_bytes(mesh.indices.view_of()).view_of())?
+    k.dev.queue_write_buffer(vis.sw_queue_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwQueueHeader>(head))?
+    k.dev.queue_write_buffer(vis.sw_queue_buf, 16u32, std.pod.vec_as_bytes<pe_render.SwCluster>(halves))?
+
+    let row_bytes = ((side * 16u32 + 255u32) / 256u32) * 256u32
+    let size = row_bytes.to_u64() * side.to_u64()
+    let e = pe_gpu_abi.CommandEncoder.new()
+    // Twice: the marks and counts of one frame must not reach the next.
+    for _ in 0u32..2u32 { pe_render.encode_visbuffer_nanite2_compute(vis, mut e, 2u32, 0u32) }
+    let targets = [vis.gbuf0_img.id, vis.gbuf1_img.id]
+    for i in 0u64..2u64 {
+        let back = k.dev.create_buffer("visibility readback", gpu.BufferDesc {
+            size, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        })?
+        e.copy_image(
+            pe_gpu_abi.CopySide.Image { image: targets[i], mip: 0u32, origin: [0u32; 3] },
+            pe_gpu_abi.CopySide.Texels { buffer: back.id, offset: 0u32, row_bytes, rows: side }, [side, side, 1u32],
+        )
+        e.read_later(first_read + i.to_u32(), back, 0u32, size.to_u32())
+    }
+    let .Ok(_) = try k.submit(e) else { assert false; return none() }
+    let .Ok(done) = send_and_wait(ctx, mut k) else { assert false; return none() }
+    assert done.validation_errors == 0u32
+    let .Ok(first) = w9_r2_metal_take_rb(ctx, first_read, size) else { assert false; return none() }
+    let .Ok(second) = w9_r2_metal_take_rb(ctx, first_read + 1u32, size) else { assert false; return none() }
+    (move first, move second)
+}
+
+test "a triangle without room for its packet still reaches the visibility buffer" {
+    provide {
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let side = 64u32
+        let backend = NativeGpuBackend.open_headless(side, side, .None)
+        defer { backend.close() }
+        assert backend.has_wgpu_native && backend.wgpu_ctx != 0u64
+        let ctx = backend.wgpu_ctx
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+        defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+        let k = pe_render.Keeper.new(side, side, 1u64 << 28u64)
+        let frame = k.dev.create_buffer("visibility frame", gpu.BufferDesc {
+            size: pe_render.GLOBAL_FRAME_BYTES
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        })?
+        // Seen past an edge, so that three faces show and both clusters have a part in the picture.
+        let lens = pe_render.Lens {
+            eye: pe_math.Vec3.new(1.7f32, 1.4f32, 2.1f32)
+            target: pe_math.Vec3.zero()
+            near: 0.1f32, far: 100.0f32, width: side, height: side
+        }
+        let sight = lens.sight()
+        let fb = pe_render.FrameBlock.new()
+        fb.matrix(pe_render.OFF_FRAME_CLIP, sight.clip)
+        fb.matrix(pe_render.OFF_FRAME_PREVIOUS, sight.clip)
+        fb.matrix(pe_render.OFF_FRAME_INV_CLIP, sight.inverse)
+        fb.row(pe_render.OFF_FRAME_EYE, lens.eye.extend(0.0f32))
+        fb.row(pe_render.OFF_FRAME_VIEW, lens.target.extend(0.0f32))
+        fb.row(pe_render.OFF_FRAME_SCREEN, pe_math.Vec4.new(side.to_f32(), side.to_f32(), side.to_f32(), side.to_f32()))
+        fb.row(pe_render.OFF_FRAME_LENS, pe_math.Vec4.new(sight.pixels, 0.0f32, 0.0f32, 1.0f32))
+        fb.row(pe_render.OFF_FRAME_CLIP_PLANES, pe_math.Vec4.new(lens.near, lens.far, 1.0f32 / lens.near, 1.0f32 / lens.far))
+        k.dev.queue_write_buffer(frame, 0u32, fb.bytes.view_of())?
+
+        let (all0, all1) = box_through_packets(ctx, mut k, frame, side, .None, 98_201u32)?
+        // Two packets of 64 bytes: a quarter for triangles of one pixel leaves room for one larger triangle.
+        let (few0, few1) = box_through_packets(ctx, mut k, frame, side, .Some(2u64), 98_203u32)?
+        assert all0.len() == few0.len() && !all0.is_empty()
+        let seen = 0u64
+        let lost = 0u64
+        let other = 0u64
+        let at = 0u64
+        while at < all0.len() {
+            let there = std.bytes.load_u32_le(all0.view_of(), at) != 0u32
+            if there { seen += 1u64 }
+            if there && std.bytes.load_u32_le(few0.view_of(), at) == 0u32 {
+                lost += 1u64
+            } else {
+                for c in 0u64..4u64 {
+                    if std.bytes.load_u32_le(all0.view_of(), at + c * 4u64) != std.bytes.load_u32_le(few0.view_of(), at + c * 4u64)
+                        || std.bytes.load_u32_le(all1.view_of(), at + c * 4u64) != std.bytes.load_u32_le(few1.view_of(), at + c * 4u64)
+                    { other += 1u64; break }
+                }
+            }
+            at += 16u64
+        }
+        std.sys.Stdio.eprintln("[packets] adapter=${backend.gpu_adapter} seen=${seen} lost=${lost} other=${other}")
+        assert seen > 300u64
+        assert lost == 0u64
+        assert other == 0u64
+    }
+}
+
 test "w9_r2_gpu_nanite2_cached_sw_raster_bit_exact_and_foliage_voxels_metal" {
     provide {
         std.sys.SystemStdio,
