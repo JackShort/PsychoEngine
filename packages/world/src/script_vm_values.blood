@@ -11,6 +11,8 @@ priv const VM_CALL_COS32: u8 = 5u8
 priv const VM_CALL_ABS32: u8 = 6u8
 priv const VM_CALL_UTF8: u8 = 7u8
 priv const VM_CALL_CURSOR: u8 = 8u8
+priv const VM_CALL_PARSE: u8 = 9u8
+priv const VM_CALL_ENCODE: u8 = 10u8
 
 priv const VM_MEM_STRUCT: u8 = 0u8
 priv const VM_MEM_X: u8 = 1u8
@@ -35,7 +37,20 @@ priv const VM_MEM_INT_OR: u8 = 19u8
 priv const VM_MEM_F32_OR: u8 = 20u8
 priv const VM_MEM_F64_OR: u8 = 21u8
 priv const VM_MEM_STR_OR: u8 = 22u8
+/// A member that gives back what it is called on, such as `clone()`.
 priv const VM_MEM_NOOP: u8 = 23u8
+priv const VM_MEM_LEN: u8 = 24u8
+priv const VM_MEM_IS_NULL: u8 = 25u8
+priv const VM_MEM_NEXT: u8 = 26u8
+priv const VM_MEM_CONTAINS: u8 = 27u8
+priv const VM_MEM_STARTS: u8 = 28u8
+priv const VM_MEM_ENDS: u8 = 29u8
+priv const VM_MEM_REPLACE: u8 = 30u8
+priv const VM_MEM_TRIM: u8 = 31u8
+
+priv const VM_FLOW_ON: u8 = 0u8
+priv const VM_FLOW_BREAK: u8 = 1u8
+priv const VM_FLOW_CONTINUE: u8 = 2u8
 
 @derive(Copy)
 priv struct VmSpan {
@@ -76,6 +91,10 @@ priv enum VmStmt {
     PushByte { slot: u32, expr: u32 }
     AssignVar { slot: u32, op_kind: u8, expr: u32 }
     AssignField { obj_slot: u32, field: str, op_kind: u8, expr: u32 }
+    /// Runs `body` if there is no value. It is the `else` of a `let`, or a `catch` that returns.
+    LetElse { slot: u32, expr: u32, body: VmSpan }
+    Break
+    Continue
 }
 
 priv enum VmExpr {
@@ -103,6 +122,15 @@ priv enum VmExpr {
     Clamp { is_f64: bool, v: u32, lo: u32, hi: u32 }
     StructLit { fields: VmSpan }
     Member { recv: u32, kind: u8, field: str, args: VmSpan }
+    Missing
+    /// `inner is .Some(name)`, or `inner is .None` without `some`
+    Is { inner: u32, some: bool, slot: u32 }
+}
+
+/// Something in a script that the interpreter cannot run.
+priv struct VmFault {
+    line: u32
+    why: str
 }
 
 /// Pre-parsed, slot-indexed bytecode/AST for one standalone `.venom` callback body.
@@ -112,6 +140,8 @@ priv struct VmProgram {
     needs_full_view: bool
     root: VmSpan
     stmts: Vec<VmStmt>
+    /// The line of each statement
+    lines: Vec<u32>
     stmt_lists: Vec<u32>
     exprs: Vec<VmExpr>
     arg_ids: Vec<u32>
@@ -119,6 +149,7 @@ priv struct VmProgram {
     if_branches: Vec<VmIfBranch>
     expr_branches: Vec<VmExprBranch>
     field_inits: Vec<VmFieldInit>
+    faults: Vec<VmFault>
 }
 
 priv fn VmStmt.clone_stmt(st: VmStmt) -> VmStmt {
@@ -133,6 +164,9 @@ priv fn VmStmt.clone_stmt(st: VmStmt) -> VmStmt {
         .PushByte { slot, expr } => .PushByte { slot, expr }
         .AssignVar { slot, op_kind, expr } => .AssignVar { slot, op_kind, expr }
         .AssignField { obj_slot, field, op_kind, expr } => .AssignField { obj_slot, field: field.clone(), op_kind, expr }
+        .LetElse { slot, expr, body } => .LetElse { slot, expr, body }
+        .Break => .Break
+        .Continue => .Continue
     }
 }
 
@@ -162,6 +196,8 @@ priv fn VmExpr.clone_expr(ex: VmExpr) -> VmExpr {
         .Clamp { is_f64, v, lo, hi } => .Clamp { is_f64, v, lo, hi }
         .StructLit { fields } => .StructLit { fields }
         .Member { recv, kind, field, args } => .Member { recv, kind, field: field.clone(), args }
+        .Missing => .Missing
+        .Is { inner, some, slot } => .Is { inner, some, slot }
     }
 }
 
@@ -187,6 +223,7 @@ priv fn VmProgram.clone_prog(p: VmProgram) -> VmProgram {
         needs_full_view: p.needs_full_view
         root: p.root
         stmts: move stmts
+        lines: p.lines.clone()
         stmt_lists: p.stmt_lists.clone()
         exprs: move exprs
         arg_ids: p.arg_ids.clone()
@@ -194,6 +231,7 @@ priv fn VmProgram.clone_prog(p: VmProgram) -> VmProgram {
         if_branches: p.if_branches.clone()
         expr_branches: p.expr_branches.clone()
         field_inits: move field_inits
+        faults: [VmFault { line: f.line, why: f.why.clone() } for f in p.faults]
     }
 }
 
@@ -202,16 +240,6 @@ priv fn vm_clone_program_map(m: pe_codec.SortedMap<VmProgram>) -> pe_codec.Sorte
     for i in 0u64..m.len() {
         if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
             let _ = out.insert(k.to_owned(), v.clone_prog())
-        }
-    }
-    out
-}
-
-priv fn vm_compile_callbacks(callbacks: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<VmProgram> {
-    let out = pe_codec.SortedMap.new<VmProgram>()
-    for i in 0u64..callbacks.len() {
-        if callbacks.key_at(i) is .Some(k) && callbacks.val_at_view(i) is .Some(body) {
-            let _ = out.insert(k.to_owned(), vm_compile_body(body.to_owned(), ""))
         }
     }
     out
@@ -339,7 +367,8 @@ priv fn vm_val_to_str(val: VmVal, mut env: VmEnv, ctx: HookCtx) -> str {
         }
         .Bytes { buf } => std.text.from_utf8_lossy(buf.bytes.view_of())
         .Vec3 { x, y, z } => "[${vm_fmt_f32(x)},${vm_fmt_f32(y)},${vm_fmt_f32(z)}]"
-        _ => ""
+        .Fail => ""
+        _ => { env.fault = VM_NO_TEXT.clone(); "" }
     }
 }
 
@@ -362,9 +391,12 @@ priv fn vm_push_val_into(mut dst: JsonBuf, val: VmVal, mut env: VmEnv, ctx: Hook
             dst.push_f32(z)
             dst.push_byte(93u8)
         }
-        _ => {}
+        .Fail => {}
+        _ => env.fault = VM_NO_TEXT.clone()
     }
 }
+
+priv const VM_NO_TEXT: str = "a struct or a JSON value cannot be put into a text. Put its fields there, or the text that `raw()` gives"
 
 priv struct VmEnv {
     slots: Vec<VmVal>
@@ -376,6 +408,10 @@ priv struct VmEnv {
     extra: str
     params: str
     allowed: Option<Vec<str>>
+    /// What the loop around has to do after a `break` or a `continue`
+    flow: u8
+    /// Why a value could not be worked out
+    fault: str
 }
 
 fn VmEnv.new(
@@ -402,6 +438,8 @@ fn VmEnv.new(
         extra: extra.clone()
         params: params.clone()
         allowed: move allowed
+        flow: VM_FLOW_ON
+        fault: ""
     }
 }
 
@@ -430,6 +468,8 @@ fn VmEnv.for_migrate(
         extra: ""
         params: "{}"
         allowed: .None
+        flow: VM_FLOW_ON
+        fault: ""
     }
 }
 

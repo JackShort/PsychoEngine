@@ -168,7 +168,7 @@ SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
     "packages/recipe": 1,
     "packages/render": 39,
     "packages/sound": 6,
-    "packages/world": 94,
+    "packages/world": 91,
     "plugins/atmosphere": 2,
     "plugins/atmosphere-render": 1,
     "plugins/audio": 3,
