@@ -27,22 +27,8 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
             s.kit_generate(cargs)
         } else if cop == "sdk.invoke" {
             s.sdk_invoke_native(cargs)
-        } else if cop == "render.capture" {
-            host_execute_render_capture(mut s, home, cargs)
-        } else if cop == "view.diagnose" {
-            host_execute_view_diagnose(mut s, home, cargs)
-        } else if cop == "render.sweep" {
-            host_execute_render_sweep(mut s, home, cargs)
-        } else if cop == "render.export" {
-            engine.execute_render_export(mut s, cargs)
-        } else if cop == "render.close" {
-            host_close_session_preview_worker(s, cargs)
-            engine.execute_render_close(mut s, cargs)
-        } else if cop == "session.close" {
-            host_close_session_preview_worker(s, cargs)
-            s.run(cop, cargs)
-        } else if cop == "asset.import" {
-            import_model_asset_host(mut s, cargs)
+        } else if host_request(cop) {
+            run_host_request(mut s, home, cop, cargs)
         } else if engine.is_compiled_run_op(cop) {
             run_compiled_op(mut s, home, cop, cargs)
         } else if s.plugins.commands.contains(cop) {
@@ -66,6 +52,8 @@ priv fn dispatch_program(
 needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe.ffi.net_tls.NetTlsRaw } {
     if browser_game_operation(svc, op, payload) {
         execute_host_runtime_op(mut svc, home, op, payload)
+    } else if host_request(op) {
+        run_host_request(mut svc, home, op, payload)
     } else if op == "script.run" {
         execute_host_script(mut svc, bundle, home, payload, run_compiled_op)
     } else if op == "build.verify" {
@@ -89,7 +77,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
     }
 }
 
-priv fn try_mcp_execution_call(
+fn try_mcp_execution_call(
     mcp: engine.McpServer,
     bundle: StockPluginBundle,
     pdir: str,
@@ -137,7 +125,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
     } else if op_name == "run.sweep" {
         let sweep = run_compiled_op(mut svc, home, op_name, eff_args)
         submit_checked_sweep(pdir, mut svc, mut direct_db, home, move sweep)
-    } else if op_name == "script.submit" {
+    } else if op_name == "script.submit" || (host_request(op_name) && asks_for_job(op_name, eff_args)) {
         execute_direct_cli_background_job_unlocked(pdir, mut svc, mut direct_db, home, op_name, eff_args)
     } else if op_name == "job.wait" {
         execute_direct_cli_job_wait_unlocked(pdir, mut svc, mut direct_db, eff_args)
@@ -149,7 +137,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
         dispatch_program(mut svc, bundle, home, op_name, eff_args, run_compiled_op)
     }
     match move outcome {
-        .Ok(val) => .Some(mcp_stdio_tool_reply(id_json, val, false))
+        .Ok(val) => .Some(mcp_stdio_tool_reply_with_thumbs(svc, id_json, val, false))
         .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
     }
 }

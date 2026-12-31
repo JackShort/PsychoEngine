@@ -152,6 +152,74 @@ test "host_wiring ImportersAssetCooker cooks GLB, glTF, OBJ, USDA, and ZIP into 
     }
 }
 
+priv fn hw_no_compiler(op: str) -> Result<str, engine.EngineFault> {
+    .Err(engine.EngineFault.new("no_compiler", "this test compiles no games: ${op}"))
+}
+
+/// What the tool answers to one call of an MCP client over the standard streams.
+priv fn hw_mcp_call(mut svc: engine.EngineService, bundle: StockPluginBundle, session: str, op: str, args: str) -> str
+needs {
+    std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw,
+    std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
+    let mcp = engine.McpServer.compact([], .Some(session.clone()), true)
+    let db: Option<engine.SqliteProjectStore> = .None
+    let home = svc.store.root_label.clone()
+    let message = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"call\",\"arguments\":{\"name\":\"${op}\",\"session\":\"${session}\",\"args\":${args}}}}"
+    match try_mcp_execution_call(mcp, bundle, home, mut db, mut svc, home, message,
+        |mut _s: engine.EngineService, _home: str, wanted: str, _args: str| -> Result<str, engine.EngineFault> { hw_no_compiler(wanted) }) {
+        .Some(reply) => reply
+        .None => handle_program_tools(mut mcp, mut svc, bundle, message, |mut s: engine.EngineService, wanted: str, payload: str| -> Result<str, engine.EngineFault> {
+            dispatch_program(mut s, bundle, home, wanted, payload,
+                |mut _s: engine.EngineService, _home: str, wanted: str, _args: str| -> Result<str, engine.EngineFault> { hw_no_compiler(wanted) })
+        }) ?? ""
+    }
+}
+
+test "an MCP client imports model files and gets pictures like the command line does" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let (root, svc, bundle, sid, head) = hw_setup_project("mcp-host")
+        svc.folder = .Some(engine.ProjectFolder { root: root.clone(), handle: 0u64, notices: Vec.new<engine.StoreNotice>(), unfinished: .None })
+        let tetra = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nf 1 2 4\n"
+        assert (try std.sys.Fs.write("${root}/assets/in/tetra.obj", std.bytes.of_str(tetra))).is_ok()
+        let credit = "\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true"
+        let first = hw_mcp_call(mut svc, bundle, sid, "asset.import", "{\"base\":\"${head}\",\"id\":\"from_file\",\"path\":\"assets/in/tetra.obj\",${credit},\"requestKey\":\"file\"}")
+        std.test.assert_eq("asset.import: ${first}", first.contains("\"isError\":false") && first.contains("\"triangles\":2"), true)
+
+        // The same model from its bytes, with everything that makes an asset of it.
+        let next = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let data = pe_codec.base64_encode(std.bytes.of_str(tetra).view_of())
+        let second = hw_mcp_call(mut svc, bundle, sid, "import.model", "{\"base\":\"${next}\",\"id\":\"from_bytes\",\"file\":\"tetra.obj\",\"dataBase64\":\"${data}\",\"settings\":{\"triangles\":2},${credit},\"requestKey\":\"bytes\"}")
+        std.test.assert_eq("import.model: ${second}", second.contains("\"isError\":false"), true)
+        let last = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let project = match svc.store.read_revision(last) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        assert project.assets.get_view("from_file") is .Some(_) && project.assets.get_view("from_bytes") is .Some(_)
+
+        // A machine for tests may have no player, and there is no build here for a browser to show. The tool
+        // then says what it lacks. An answer without an error would be a plan that nobody draws.
+        let shot = hw_mcp_call(mut svc, bundle, sid, "render.capture", "{\"backend\":\"browser\",\"requestKey\":\"shot\"}")
+        std.test.assert_eq("render.capture: ${shot}", shot.contains("\"isError\":true") && !shot.contains("stageKey"), true)
+        for op in ["render.capture", "render.sweep", "render.export", "render.close", "view.diagnose", "session.close"] { assert host_request(op) }
+
+        // The picture of a capture is a whole PNG. The client gets a small copy of it with the text.
+        let gray = Vec.filled<u8>(1600u64 * 900u64 * 4u64, 128u8)
+        let png = art.png_encode_rgba(gray.view_of(), 1600u32, 900u32) catch { _ => { assert false; return } }
+        let kept = match svc.retain_evidence(last, "image/png", png.view_of(), "{}") { .Ok(d) => move d, .Err(_) => { assert false; return } }
+        let shown = mcp_stdio_tool_reply_with_thumbs(svc, "1", "{\"thumbnails\":[\"${kept.id}\"]}", false)
+        assert shown.contains("{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"/9j/") && shown.len() < 400_000u64
+
+        // A capture that runs as a job works in the folder of the project, where the assets are.
+        assert capture_folder(root).root == root
+
+        let closed = hw_mcp_call(mut svc, bundle, sid, "session.close", "{\"requestKey\":\"end\"}")
+        std.test.assert_eq("session.close: ${closed}", closed.contains("\"isError\":false"), true)
+    }
+}
+
 priv fn hw_network_build(mut svc: engine.EngineService, session: str) -> str
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw, std.test.Asserts } {
     let result = execute_sync_build_create(mut svc, "{\"session\":\"${session}\",\"requestKey\":\"host-test-build\"}")
