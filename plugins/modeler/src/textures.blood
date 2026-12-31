@@ -73,12 +73,25 @@ priv fn wears_project_material(model:kernel.Model,part:kernel.Part)->bool {
     false
 }
 
-/// Where each triangle lies in the texture and the number of its chart, how many metres the texture is wide, and
-/// the area in it. `alike` says whether two equal parts look the same where they stand and may share a place.
+priv struct ModelAtlas {
+    /// Where each triangle lies in the texture, and the number of its chart.
+    uvs:Vec<Vec<[[f32;2];3]>>
+    charts:Vec<Vec<u32>>
+    /// How many metres the texture is wide, and the area in it.
+    span:f64
+    area:f64
+    /// The faces that repeat a picture instead, and the materials of those pictures.
+    coats:Vec<kernel.finish.Coat>
+    pictures:Vec<u32>
+}
+/// `alike` says whether two equal parts look the same where they stand and may share a place. `repeats` has the
+/// materials whose wide faces repeat a picture.
 priv fn model_atlas(
-    model:kernel.Model,settings:Map<str,std.json.Value>,textured:[bool],atlas:Option<u32>,alike:|u64,u64|->bool,
-)->(Vec<Vec<[[f32;2];3]>>,Vec<Vec<u32>>,f64,f64) fails {kernel.Fault} {
+    model:kernel.Model,settings:Map<str,std.json.Value>,textured:[bool],atlas:Option<u32>,compiled:[CompiledMaterial],repeats:[bool],alike:|u64,u64|->bool,
+)->ModelAtlas fails {kernel.Fault} {
     let n=model.parts.len()
+    let coats:Vec<kernel.finish.Coat>=[kernel.finish.Coat.NONE.clone() for _ in 0..n]
+    let pictures:Vec<u32>=[]
     let uvs:Vec<Vec<[[f32;2];3]>>=[Vec.new<[[f32;2];3]>() for _ in 0..n]
     let weight=Vec.filled<f64>(n,1.0)
     if settings.get_cloned("detail") is .Some(detail) {
@@ -102,7 +115,7 @@ priv fn model_atlas(
         }
         area+=used*weight[i]*weight[i]
     }
-    if area<=0.0 {return (move uvs,[],1.0,0.0)}
+    if area<=0.0 {return ModelAtlas{uvs:move uvs,charts:[],span:1.0,area:0.0,coats:move coats,pictures:[]}}
     let limit=pe_math.libm_exp2(kernel.round(pe_math.libm_log2(kernel.max(std.f64.sqrt(area*1.3)*1.5,1.0e-9))*2.0)*0.5)
     let charts=kernel.check.each(n,1,|i:u64|->Vec<unwrap.Chart> {
         let part=model.parts[i]
@@ -113,11 +126,15 @@ priv fn model_atlas(
         for j in 0..list.len() {list[j].settle(weight[i])}
         move list
     })
+    // Wide faces that repeat a picture need no room.
+    let some=for r in repeats {if r {break true}} else {false}
+    let loose:Vec<Vec<u64>>=[if !some || skinned[i] {[]} else {[k for k in 0..charts[i].len() if repeat_loose(model.parts[i],charts[i][k],repeats,weight[i])]} for i in 0..n]
     let pieces:Vec<unwrap.Piece>=[]
     let mapped_area=0.0
     for i in 0..n {
-        for chart in charts[i] {
-            let piece=unwrap.Piece.of(chart)
+        for k in 0..charts[i].len() {
+            if loose[i].contains(k) {continue}
+            let piece=unwrap.Piece.of(charts[i][k])
             mapped_area+=piece.area
             pieces.push(move piece)
         }
@@ -125,18 +142,35 @@ priv fn model_atlas(
     let crowd=kernel.Fault.new("too_many_charts","The surface falls into ${pieces.len()} pieces, too many for one texture.").with_fix("Use smooth shapes with fewer loose triangles or disable baking.")
     if pieces.len()>60000 {fail crowd}
     let edge:Option<u64> = if atlas is .Some(a) {.Some(a.to_u64())} else {.None}
-    let .Some((density,places))=unwrap.pack(pieces,edge) else {fail crowd}
     let grid=unwrap.GRID.to_f64()
+    let packed:Option<(f64,Vec<unwrap.Place>)>=if pieces.is_empty() {.Some((grid,[]))} else {unwrap.pack(pieces,edge)}
+    let .Some((density,places))=move packed else {fail crowd}
     let j=0u64
     let numbers:Vec<Vec<u32>>=[[] for _ in 0..n]
     for i in 0..n {
-        if twin[i]!=i {uvs[i]=uvs[twin[i]].clone();numbers[i]=numbers[twin[i]].clone();continue}
+        if twin[i]!=i {uvs[i]=uvs[twin[i]].clone();coats[i]=coats[twin[i]].clone();numbers[i]=numbers[twin[i]].clone();continue}
         if charts[i].is_empty() {continue}
         // Faces with a material of the project repeat its image in metres, beside those of the atlas.
-        uvs[i]=if wears_project_material(model,model.parts[i]) {real_layout(model.parts[i].solid)}
+        uvs[i]=if !loose[i].is_empty() || wears_project_material(model,model.parts[i]) {real_layout(model.parts[i].solid)}
             else {Vec.filled<[[f32;2];3]>(model.parts[i].solid.triangles.len(),[[0.0f32;2];3])}
         numbers[i]=Vec.filled<u32>(model.parts[i].solid.triangles.len(),0u32)
-        for chart in charts[i] {
+        if !loose[i].is_empty() {
+            coats[i].of=Vec.filled<u16>(model.parts[i].solid.triangles.len(),0u16)
+            coats[i].tint=Vec.filled<[[u8;3];3]>(model.parts[i].solid.triangles.len(),[[255u8;3];3])
+        }
+        for c in 0..charts[i].len() {
+            let chart=charts[i][c]
+            if loose[i].contains(c) {
+                for t in chart.triangles {
+                    let index=t.to_u64()
+                    let m=model.parts[i].paint(model.parts[i].solid.owner[index].to_u64()) ?? 0u32
+                    if !pictures.contains(m) {pictures.push(m)}
+                    coats[i].of[index]=((for k in 0..pictures.len() {if pictures[k]==m {break k}} else {0u64})+1).to_u16()
+                    let size=repeat_span(compiled[m.to_u64()].preset_kind)
+                    for k in 0..3u64 {uvs[i][index][k]=[uvs[i][index][k][0]/size[0],uvs[i][index][k][1]/size[1]]}
+                }
+                continue
+            }
             let placement=places[j]
             j+=1
             for t in 0..chart.triangles.len() {
@@ -149,7 +183,7 @@ priv fn model_atlas(
             }
         }
     }
-    (move uvs,move numbers,grid/kernel.max(density,1.0e-9),mapped_area)
+    ModelAtlas{uvs:move uvs,charts:move numbers,span:grid/kernel.max(density,1.0e-9),area:mapped_area,coats:move coats,pictures:move pictures}
 }
 
 priv fn atlas_resolution(model:kernel.Model,area:f64,grade:u32)->u32 {

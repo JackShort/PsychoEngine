@@ -327,10 +327,18 @@ pub fn finish_model(
     let needs=[if used[k] && textured[k] && seen is .None {compiled_mats[k].needs()} else {0u32} for k in 0..used.len()]
     let marks=Marks.new(model,plan,needs.view_of(),every)
     let stamps=Map.new<u64,Vec<f32>>()
-    let (uvs,charts,span,area)=model_atlas(model,doc_finish,textured.view_of(),asked_atlas,|i:u64,j:u64|->bool {marks.alike(model,needs.view_of(),every,i,j,mut stamps)})?
-    if area<=0.0 {return}
+    // Exported masks need every face in one picture, and so does a look at one layer.
+    let repeats=if only is .None && packed is .None {repeating_materials(model,doc_finish,compiled_mats.view_of(),textured.view_of())} else {Vec.filled<bool>(used.len(),false)}
+    let laid=model_atlas(model,doc_finish,textured.view_of(),asked_atlas,compiled_mats.view_of(),repeats.view_of(),|i:u64,j:u64|->bool {marks.alike(model,needs.view_of(),every,i,j,mut stamps)})?
+    let uvs=std.mem.take(mut laid.uvs)
+    let charts=std.mem.take(mut laid.charts)
+    let coats=std.mem.take(mut laid.coats)
+    let pictures=std.mem.take(mut laid.pictures)
+    let (span,area)=(laid.span,laid.area)
+    if area<=0.0 && pictures.is_empty() {return}
     validate_only_selector(model,only.clone())?
-    let wanted=asked_atlas ?? atlas_resolution(model,area,quality_edge)
+    // With nothing left for the shared picture, its smallest size does.
+    let wanted=if area<=0.0 {64u32} else {asked_atlas ?? atlas_resolution(model,area,quality_edge)}
     let render_edge = std.num.min(wanted, quality_edge)
     let edge = 64u64
     while edge * 2u64 <= render_edge.to_u64() { edge *= 2u64 }
@@ -378,6 +386,7 @@ pub fn finish_model(
         for t in 0u64..solid.triangles.len() {
             let own_s = solid.owner[t].to_u64()
             if !textured_face(part, own_s, textured.view_of()) { continue }
+            if t < coats[pi].of.len() && coats[pi].of[t] > 0u16 { continue }
             let tri_uv = p_uvs[t]
             let x0 = tri_uv[0u64][0u64] * edge_f32
             let y0 = tri_uv[0u64][1u64] * edge_f32
@@ -503,7 +512,8 @@ pub fn finish_model(
     let img = kernel.finish.Image.new(edge, raw_view, normals.view_of(), |i: u64| -> bool { raw_view[i].height >= 0.0f32 })
     let n_mats = model.materials.len()
     let lights = [img.glows() for _ in 0u64..n_mats]
-    let coats = [kernel.finish.Coat.NONE.clone() for _ in 0u64..model.parts.len()]
+    let sharp = std.num.min(REPEAT_EDGE, quality_edge).to_u64()
+    let held: Option<str> = if only is .None { repeat_held(model, doc_finish, compiled_mats.view_of(), textured.view_of(), used.view_of(), packed is .Some(_)) } else { .None }
     let texel_m = span / kernel.max(edge.to_f64(), 1.0)
 
     model.finish = .Some(kernel.finish.Finish {
@@ -512,8 +522,8 @@ pub fn finish_model(
         lights: move lights
         bright: if img.glows() { 1.0f32 } else { 0.0f32 }
         image: move img
-        tiles: []
-        repeating: []
+        tiles: [kernel.finish.Tile { material: pictures[k], level: false, size: repeat_span(compiled_mats[pictures[k].to_u64()].preset_kind), color: Vec3.ONE, image: k } for k in 0..pictures.len()]
+        repeating: [repeat_picture(mats_view, bare_look, m.to_u64(), sharp) for m in pictures]
         coats: move coats
         texel: texel_m
         wanted
@@ -521,7 +531,7 @@ pub fn finish_model(
         brush: .None
         idle: []
         fine: []
-        held: .None
+        held
     })
 }
 

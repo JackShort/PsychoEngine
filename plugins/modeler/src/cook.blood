@@ -15,6 +15,8 @@ pub struct MeshPiece {
     pub pivot:DVec3 = DVec3.ZERO
     pub tress:Option<art.Tress> = .None
     pub coat:Option<recipe.CoatKind> = .None
+    /// One more than the repeating picture of the model's finish that it shows, or zero.
+    pub tile:u32 = 0u32
     pub tint16:Vec<[u16;4]> = []
     pub morphs:Vec<MeshBlend> = []
     pub tangents:Vec<[i8;4]> = []
@@ -151,6 +153,8 @@ priv struct MeshCorner {
 }
 
 priv struct BuiltSubPiece {
+    /// One more than the repeating picture that its faces show, or zero.
+    tile: u32
     exact: Vec<DVec3>
     mat_idx: Option<u32>
     node: u64
@@ -183,11 +187,12 @@ priv fn build_part_subpieces(
         .None => .None
     }
 
-    // Group triangles by material key (u32::MAX means bare/clay).
-    let mat_keys: Vec<u32> = []
-    let tri_mat: Vec<u32> = Vec.with_capacity<u32>(solid.triangles.len())
+    // Group triangles by material key (u32::MAX means bare/clay) and the repeating picture they show.
+    let mat_keys: Vec<(u32, u32)> = []
+    let tri_mat: Vec<(u32, u32)> = Vec.with_capacity(solid.triangles.len())
+    let coat: Vec<u16> = if model.finish is .Some(f) { if part_idx < f.coats.len() { f.coats[part_idx].of.clone() } else { [] } } else { [] }
     for t in 0u64..solid.triangles.len() {
-        let m = p.paint(solid.owner[t].to_u64()) ?? 0xffff_ffffu32
+        let m = (p.paint(solid.owner[t].to_u64()) ?? 0xffff_ffffu32, if t < coat.len() { coat[t].to_u32() } else { 0u32 })
         tri_mat.push(m)
         if !mat_keys.contains(m) { mat_keys.push(m) }
     }
@@ -260,8 +265,8 @@ priv fn build_part_subpieces(
         }
         if inds.is_empty() { continue }
         let _ = art.tangent_generate(mut verts, inds.view_of())
-        let mat_opt: Option<u32> = if mk == 0xffff_ffffu32 { .None } else { .Some(mk) }
-        out.push(BuiltSubPiece { exact: move exact, mat_idx: mat_opt, node: node_idx, skin: skin_opt, verts: move verts, inds: move inds, min: lo, max: hi })
+        let mat_opt: Option<u32> = if mk.0 == 0xffff_ffffu32 { .None } else { .Some(mk.0) }
+        out.push(BuiltSubPiece { tile: mk.1, exact: move exact, mat_idx: mat_opt, node: node_idx, skin: skin_opt, verts: move verts, inds: move inds, min: lo, max: hi })
     }
     out
 }
@@ -372,6 +377,16 @@ pub fn cook_kernel_model(
         if part.joint is .Some(_) || part.reach is .Some(_) {moves.push(part.name.clone())}
     }
     coat_pages(mut set)?
+    if model.finish is .Some(f) {
+        let done=Vec.new<u32>()
+        for i in 0..set.pieces.len() {
+            let tile=set.pieces[i].tile
+            if tile==0u32 || done.contains(tile) {continue}
+            done.push(tile)
+            let slot=if set.pieces[i].finish is .Some(own) {own.texture ?? 0u32} else {0u32}
+            set.maps.push(encode_finish_mat1(f.repeating[f.tiles[tile.to_u64()-1].image],slot)?)
+        }
+    }
     cook_layers("modeler:${id}",set,wants,moves)?
 }
 
@@ -527,6 +542,7 @@ priv fn portable_recipe_mesh(model:kernel.Model,reader:kernel.coat.Reader = .Squ
                 name:model.parts[i].name.clone()
                 node:.Some(i)
                 skin:sub.skin
+                tile:sub.tile
                 material_index:sub.mat_idx ?? 0xffff_ffffu32
                 material_name:name ?? "clay"
                 color:finish.color
@@ -545,6 +561,14 @@ priv fn portable_recipe_mesh(model:kernel.Model,reader:kernel.coat.Reader = .Squ
         }
         coat_mesh(model,i,motion.skins[i],reader,mut used,mut pieces)
         i += 1u64
+    }
+    // The repeating pictures take the slots behind the shared one and those of the coats.
+    for k in 0..pieces.len() {
+        if pieces[k].tile==0u32 {continue}
+        let .Some(own)=std.mem.take(mut pieces[k].finish) else {continue}
+        let f=move own
+        f.texture=.Some(used.len().to_u32()+pieces[k].tile)
+        pieces[k].finish=.Some(move f)
     }
     MeshSet{pieces:move pieces,rig:move motion.rig,keys:move motion.keys,maps:[]}
 }
