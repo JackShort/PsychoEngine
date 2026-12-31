@@ -99,6 +99,64 @@ priv fn profile_gpu_worker_req_json(
     jb.into_str()
 }
 
+/// Records the frames of `pe profile.gpu` without a graphics card. The times are those of recording.
+priv fn run_profile_gpu_without_card(
+    opts: engine.ProfileGpuOptions, project_dir: Option<str>, scene_name: Option<str>,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let project: Option<str> = match project_dir {
+        .Some(dir) => .Some(engine.profile_gpu_project_json(dir, scene_name)?)
+        .None => .None
+    }
+    record_profile_gpu(opts, project)
+}
+
+/// `profile.gpu` of an MCP message that names no project folder, also inside a batch: the test picture.
+fn mcp_profile_gpu_test_picture(args_json: str) -> Result<str, engine.EngineFault> {
+    let (opts, project_dir, _) = engine.parse_profile_gpu_args_json(args_json)?
+    if project_dir is .Some(_) {
+        return .Err(engine.EngineFault.new("invalid_request", "profile.gpu with 'project' requires a native host (run via `pe mcp` or `pe profile.gpu --project <dir>`)"))
+    }
+    record_profile_gpu(opts, .None)
+}
+
+priv fn record_profile_gpu(opts: engine.ProfileGpuOptions, project: Option<str>) -> Result<str, engine.EngineFault> {
+    let t = opts.toggles
+    let run = pe_profile_gpu.ProfileGpuRun {
+        dissect: opts.dissect, gpu: opts.gpu, width: opts.width, height: opts.height, frames: opts.frames
+        toggles: pe_render.RenderToggles {
+            lamps: t.lamps
+            traces: t.traces
+            soft_shadows: t.soft_shadows
+            ddgi: t.ddgi
+            clouds: t.clouds
+            fog: t.fog
+            vsm: t.vsm
+            mega_lights: t.mega_lights
+            svgf_realtime: t.svgf_realtime
+            vis_binned: t.vis_binned
+            hwrt_tlas: t.hwrt_tlas
+            hair_groom: t.hair_groom
+            rt_translucency: t.rt_translucency
+            restir_gi_pt: t.restir_gi_pt
+            hdr10_display: t.hdr10_display
+            cross_vendor_upscale: t.cross_vendor_upscale
+            serialize_passes: t.serialize_passes
+        }
+    }
+    let report = pe_profile_gpu.run_profile_gpu(
+        run, project, 0u32,
+        |_serialize: bool| -> () {},
+        |mut dev: pe_gpu_abi.GpuDevice| -> Result<pe_profile_gpu.ProfileGpuSubmitResult, str> {
+            dev.begin_frame()
+            .Ok(pe_profile_gpu.ProfileGpuSubmitResult {})
+        },
+    )
+    match report {
+        .Ok(json) => .Ok(json)
+        .Err(why) => .Err(engine.EngineFault.new("render_error", why))
+    }
+}
+
 /// Executes `pe profile.gpu` on real Dawn/Metal/Vulkan/D3D12 hardware via the native
 /// `psychoengine-player --preview-worker` GPU host (`NativeGpuBackend.profile_gpu_dissect`,
 /// hardware GPU timestamps, optional `serializePasses`, and optional `--project DIR --scene NAME`).
@@ -118,14 +176,7 @@ priv fn run_native_profile_gpu(
                 "profile.gpu --gpu requires the native psychoengine-player binary (build with `./scripts/with-env venom build targets/player-desktop` or set PSYCHOENGINE_PLAYER_BIN)",
             ))
         }
-        return engine.run_profile_gpu_project_json(
-            opts, project_dir, scene_name, 0u32,
-            |_ser: bool| -> () {},
-            |mut d: pe_gpu_abi.GpuDevice| -> Result<engine.ProfileGpuSubmitResult, str> {
-                d.begin_frame()
-                .Ok(engine.ProfileGpuSubmitResult {})
-            },
-        )
+        return run_profile_gpu_without_card(opts, project_dir, scene_name)
     }
     let stamp = std.perf.now_ns()
     let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
@@ -653,14 +704,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let project_dir = extract_flag_value(args, "project")
     let scene_name = extract_flag_value(args, "scene")
     let out = if force_cpu {
-        engine.run_profile_gpu_project_json(
-            opts, project_dir, scene_name, 0u32,
-            |_ser: bool| -> () {},
-            |mut d: pe_gpu_abi.GpuDevice| -> Result<engine.ProfileGpuSubmitResult, str> {
-                d.begin_frame()
-                .Ok(engine.ProfileGpuSubmitResult {})
-            },
-        )
+        run_profile_gpu_without_card(opts, project_dir, scene_name)
     } else {
         run_native_profile_gpu(home, opts, project_dir, scene_name, want_gpu, ov)
     }

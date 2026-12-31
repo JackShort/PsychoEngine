@@ -10,9 +10,10 @@ namespace pe_render
 pub fn with_graph_surfaces(source: str, g: Option<world.ScreenGraph>) -> str fails { ShaderError } {
     let .Some(own) = g else { return source.clone() }
     if own.materials.is_empty() { return source.clone() }
-    let at = "/*OE_CUSTOM_MATERIAL_SURFACE*/"
-    let text = put_code(source, at, "${own.surface_calls()}\n   ${at}", 1u64)?
-    "${own.surface_functions()}${text}"
+    match pe_render_abi.link_graph_surfaces(source, own) {
+        .Ok(text) => text
+        .Err(found) => fail .Mark { mark: pe_render_abi.GRAPH_SURFACE_MARK.clone(), found }
+    }
 }
 
 /// One pass of a project, ready to run.
@@ -215,13 +216,13 @@ pub fn ScreenPrograms.record(s: ScreenPrograms, mut e: pe_gpu_abi.CommandEncoder
 /// The graph for the report of the renderer, as JSON.
 pub fn ScreenPrograms.report(s: ScreenPrograms) -> str {
     let w = std.json.Writer.new()
-    write_graph_report_into(mut w, s.graph, s.plan, s.times.view_of())
+    pe_render_abi.write_screen_graph_report(mut w, s.graph, s.plan, s.times.view_of())
     w.finish()
 }
 
 pub fn Painter.write_graph_report(t: Painter, mut w: std.json.Writer) {
     if t.extras.screen.programs is .Some(s) {
-        write_graph_report_into(mut w, s.graph, s.plan, s.times.view_of())
+        pe_render_abi.write_screen_graph_report(mut w, s.graph, s.plan, s.times.view_of())
     } else {
         w.begin_object()
         w.field_bool("enabled", false)
@@ -242,106 +243,9 @@ pub fn Painter.sample_screen_pass(mut t: Painter, group: u32, stage: u32, frame:
     }
 }
 
-priv fn untimed(mut w: std.json.Writer, reason: str) {
-    w.key("timing")
-    w.begin_object()
-    w.field_null("gpuMs")
-    w.field_str("reason", reason)
-    w.end_object()
-}
-
 priv fn text_list(mut w: std.json.Writer, name: str, texts: [str]) {
     w.key(name)
     w.begin_array()
     for i in 0u64..texts.len() { w.str(texts[i]) }
     w.end_array()
-}
-
-/// The same from the graph and the plan that runs, or none if the picture is too large.
-fn graph_report(g: world.ScreenGraph, plan: Option<world.GraphPlan>) -> str {
-    let w = std.json.Writer.new()
-    write_graph_report_into(mut w, g, plan, [])
-    w.finish()
-}
-
-priv fn write_graph_report_into(mut w: std.json.Writer, g: world.ScreenGraph, plan: Option<world.GraphPlan>, times: [Option<(u32, f32)>]) {
-    let over = plan is .None && !g.passes.is_empty()
-    w.begin_object()
-    w.field_bool("enabled", true)
-    w.key("budget")
-    w.begin_object()
-    w.field_u64("width", g.budget.width.to_u64())
-    w.field_u64("height", g.budget.height.to_u64())
-    w.field_u64("bytes", g.budget.bytes)
-    w.field_u64("operationsPerPixel", g.budget.operations_per_pixel.to_u64())
-    w.end_object()
-    w.key("stages")
-    w.begin_array()
-    for m in g.materials {
-        w.begin_object()
-        w.field_str("id", m.id)
-        w.field_str("stage", "material")
-        text_list(mut w, "targets", m.entities.view_of())
-        w.field_bool("terrain", m.terrain)
-        untimed(mut w, "Included in forward lighting")
-        w.end_object()
-    }
-    for i in 0u64..g.passes.len() {
-        let p: view world.GraphPass = g.passes[i]
-        w.begin_object()
-        w.field_str("id", p.id)
-        w.field_str("stage", p.stage.name())
-        text_list(mut w, "inputs", p.inputs.view_of())
-        w.field_str("output", p.output)
-        if !over && i < times.len() && times[i] is .Some((frame, ms)) {
-            w.key("timing")
-            w.begin_object()
-            w.field_u64("frame", frame.to_u64())
-            w.field_f64("gpuMs", ms.to_f64())
-            w.field_str("source", "timestamp-query")
-            w.end_object()
-        } else {
-            untimed(mut w, if over { "Screen pass exceeds declared dimensions" } else { "Timestamp query unavailable, below resolution, or awaiting a completed batch" })
-        }
-        w.field_bool("executing", !over)
-        w.end_object()
-    }
-    w.end_array()
-    if plan is .Some(p) {
-        w.key("allocationPlan")
-        w.begin_object()
-        w.key("resources")
-        w.begin_array()
-        for r in p.resources {
-            w.begin_object()
-            w.field_str("logical", r.logical)
-            w.field_u64("physical", r.physical.to_u64())
-            w.field_u64("writer", r.writer.to_u64())
-            w.key("readers")
-            w.begin_array()
-            for x in r.readers { w.u64(x.to_u64()) }
-            w.end_array()
-            w.field_u64("lastUse", r.last_use.to_u64())
-            w.key("extent")
-            w.begin_array()
-            w.u64(p.width.to_u64())
-            w.u64(p.height.to_u64())
-            w.end_array()
-            w.field_u64("bytes", p.bytes)
-            w.field_str("format", "rgba16float")
-            w.field_u64("samples", 1u64)
-            w.end_object()
-        }
-        w.end_array()
-        text_list(mut w, "order", [x.id.clone() for x in g.passes].view_of())
-        w.field_u64("physicalCount", p.physical_count.to_u64())
-        w.field_u64("logicalBytes", p.logical_bytes)
-        w.field_u64("physicalBytes", p.physical_bytes)
-        w.field_u64("savedBytes", p.logical_bytes - p.physical_bytes)
-        w.field_bool("dedicated", g.dedicated)
-        w.end_object()
-    } else { w.field_null("allocationPlan") }
-    w.field_bool("overBudget", over)
-    w.field_u64("scratchBytes", match plan { .Some(p) => p.physical_bytes, .None => 0u64 })
-    w.end_object()
 }

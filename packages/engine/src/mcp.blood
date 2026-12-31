@@ -152,12 +152,10 @@ priv fn all_mcp_builtin_commands() -> Vec<CommandSpec> {
     move cmds
 }
 
-priv fn mcp_dispatch_profile_gpu_fallback(args_json: str) -> Result<str, EngineFault> {
-    let (opts, project_dir, _) = parse_profile_gpu_args_json(args_json)?
-    if project_dir is .Some(_) {
-        return .Err(EngineFault.new("invalid_request", "profile.gpu with 'project' requires a native host (run via `pe mcp` or `pe profile.gpu --project <dir>`)"))
-    }
-    run_profile_gpu_json(opts)
+/// `profile.gpu` draws, so a server without a host that has the renderer cannot run it.
+priv fn profile_gpu_without_host(args_json: str) -> Result<str, EngineFault> {
+    let _ = parse_profile_gpu_args_json(args_json)?
+    .Err(EngineFault.new("invalid_request", "profile.gpu requires a native host (run via `pe mcp` or `pe profile.gpu`)"))
 }
 
 /// A dynamically loaded tool belongs to the session whose schema was
@@ -574,7 +572,7 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
                 }
                 let outcome: Result<str, EngineFault> = match host(mut svc, "profile.gpu", inner_args, srv.active_session) {
                     .Some(handled) => handled
-                    .None => mcp_dispatch_profile_gpu_fallback(inner_args)
+                    .None => profile_gpu_without_host(inner_args)
                 }
                 return match outcome {
                     .Ok(val) => .Some(rpc_ok(id_json, mcp_tool_result(val, false)))
@@ -646,7 +644,7 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
                 }
                 let outcome = match host(mut svc, c.name, checked, srv.active_session) {
                     .Some(handled) => handled
-                    .None => if c.name == "profile.gpu" { mcp_dispatch_profile_gpu_fallback(checked) } else { svc.run(c.name, checked) }
+                    .None => if c.name == "profile.gpu" { profile_gpu_without_host(checked) } else { svc.run(c.name, checked) }
                 }
                 match outcome {
                     .Ok(val) => {

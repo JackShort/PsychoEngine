@@ -1,0 +1,319 @@
+/// The run of `pe profile.gpu`: a test picture or the scene of a project, drawn once per case.
+namespace pe_profile_gpu
+
+/// What to draw and how often.
+@derive(Copy, Eq, Show)
+pub struct ProfileGpuRun {
+    pub dissect: bool = false
+    /// A graphics card runs the frames. It gets one more frame to warm up.
+    pub gpu: bool = false
+    pub width: u32 = 128u32
+    pub height: u32 = 64u32
+    pub frames: u32 = 2u32
+    pub toggles: pe_render.RenderToggles = pe_render.RenderToggles {}
+}
+
+/// Per-frame GPU hardware submission timing returned by native WebGPU/Metal/Vulkan/D3D12 hosts.
+@derive(Copy)
+pub struct ProfileGpuSubmitResult {
+    pub whole_ms: f64 = 0.0f64
+    pub forward_ms: f64 = 0.0f64
+    pub gpu_measured: bool = false
+}
+
+priv fn profile_gpu_point_lamp(id: str, pos: pe_math.Vec3, rgb: [f32; 3], watts: f32, radius: f32) -> pe_render.Lamp {
+    pe_render.Lamp {
+        id: id.clone()
+        light: art.RadianceLight {
+            pos_radius: [pos.x, pos.y, pos.z, radius]
+            color_watts: [rgb[0u64], rgb[1u64], rgb[2u64], watts]
+            direction: [0.0f32, -1.0f32, 0.0f32, 0.0f32]
+            cone: [-1.0f32, -1.0f32, 0.0f32, 0.0f32]
+        }
+        shadow: .Proxy
+    }
+}
+
+priv fn profile_gpu_sky_from_env(env: world.Environment) -> pe_render.SkyLight {
+    let sx = env.sun[0u64]
+    let sy = env.sun[1u64]
+    let sz = env.sun[2u64]
+    let slen = std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+    let dir = if slen > 1.0e-5f32 {
+        pe_math.vec3(sx / slen, sy / slen, sz / slen)
+    } else {
+        pe_math.vec3(0.32f32, 0.86f32, 0.39f32)
+    }
+    let strength = if env.sun_strength > 0.0f32 { env.sun_strength } else { 3.2f32 }
+    let none = pe_math.Vec4.zero()
+    pe_render.SkyLight {
+        sun: pe_math.vec4(dir.x, dir.y, dir.z, strength)
+        direct: pe_math.vec4(1.0f32, 0.95f32, 0.88f32, 1.0f32)
+        solar: pe_math.vec4(dir.x, dir.y, dir.z, 1.0f32)
+        lunar: none, aerial: none
+        ambient_gain: 1.0f32, ambient: pe_math.vec3(0.30f32, 0.35f32, 0.45f32)
+        diffuse: [none; 9]
+        table: Vec.filled<u8>(8u64 * 4u64 * 8u64, 0u8), table_size: [8u32, 4u32]
+    }
+}
+
+priv fn profile_gpu_test_picture(width: u32, height: u32) -> Result<pe_render.Picture, str> {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32])) catch {
+        e => return .Err("profile.gpu box mesh failed: ${e}")
+    }
+    let sphere_mesh = art.build_primitive(art.VisualSpec.new("sphere", [1.0f32, 1.0f32, 1.0f32])) catch {
+        e => return .Err("profile.gpu sphere mesh failed: ${e}")
+    }
+    let scenery = art.Geometry.new()
+    let ground_mesh = art.Mesh.new()
+    ground_mesh.cuboid(pe_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pe_math.Vec3.new(120.0f32, 1.0f32, 120.0f32), art.surface_mat(0x6c8054u32, art.MAT_GROUND))
+    scenery.add(ground_mesh, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+
+    let models = pe_render.Models.none()
+    models.meshes.push(move box_mesh)
+    models.meshes.push(move sphere_mesh)
+    let still = Vec.new<art.BoxProxy>()
+
+    let rich = width >= 256u32 || height >= 144u32
+    if rich {
+        for wk in 0u32..6u32 {
+            let wall = art.Mesh.new()
+            let wx = -20.0f32 + wk.to_f32() * 8.0f32
+            wall.cuboid(pe_math.Vec3.new(wx, 2.5f32, -16.0f32), pe_math.Vec3.new(3.0f32, 5.0f32, 1.5f32), art.surface_mat(0x88847cu32, art.MAT_ROCK))
+            scenery.add(wall, 1010u32 + wk, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+        }
+        for row in 0u32..3u32 {
+            for col in 0u32..5u32 {
+                let x = -8.8f32 + col.to_f32() * 4.4f32
+                let z = -2.5f32 - row.to_f32() * 3.8f32
+                let idx = row * 5u32 + col
+                let is_sphere = (idx & 1u32) == 1u32
+                let place = pe_math.Mat4.from_scale_rotation_translation(
+                    pe_math.Vec3.new(1.6f32, 2.2f32, 1.6f32),
+                    pe_math.Quat.identity(),
+                    pe_math.Vec3.new(x, 1.1f32, z),
+                )
+                models.placed.push(pe_render.Placed {
+                    mesh: if is_sphere { 1u32 } else { 0u32 }
+                    tag: 2000u32 + idx
+                    look: pe_render.Look {
+                        color: pe_math.vec3(0.55f32 + 0.06f32 * (col % 4u32).to_f32(), 0.52f32, 0.48f32 + 0.06f32 * (row % 3u32).to_f32())
+                        roughness: 0.18f32 + 0.18f32 * (col % 4u32).to_f32()
+                        metallic: if (idx % 3u32) == 0u32 { 0.8f32 } else { 0.05f32 }
+                    }
+                    place
+                })
+                still.push(art.BoxProxy {
+                    min: [x - 0.8f32, 0.0f32, z - 0.8f32, 0.0f32]
+                    max: [x + 0.8f32, 2.2f32, z + 0.8f32, 0.0f32]
+                    albedo: [0.55f32, 0.52f32, 0.48f32, 1.0f32]
+                })
+            }
+        }
+    } else {
+        models.placed.push(pe_render.Placed {
+            mesh: 0u32, tag: 1u32
+            look: pe_render.Look { color: pe_math.vec3(0.65f32, 0.62f32, 0.58f32), roughness: 0.42f32 }
+            place: pe_math.Mat4.from_scale_rotation_translation(
+                pe_math.Vec3.new(1.5f32, 1.5f32, 1.5f32), pe_math.Quat.identity(), pe_math.vec3(-1.2f32, 0.75f32, 0.0f32))
+        })
+        models.placed.push(pe_render.Placed {
+            mesh: 1u32, tag: 2u32
+            look: pe_render.Look { color: pe_math.vec3(0.75f32, 0.78f32, 0.85f32), roughness: 0.18f32, metallic: 0.85f32 }
+            place: pe_math.Mat4.from_scale_rotation_translation(
+                pe_math.Vec3.new(1.2f32, 1.2f32, 1.2f32), pe_math.Quat.identity(), pe_math.vec3(1.4f32, 0.6f32, -0.4f32))
+        })
+        still.push(art.BoxProxy {
+            min: [-2.0f32, 0.0f32, -0.8f32, 0.0f32], max: [-0.4f32, 1.5f32, 0.8f32, 0.0f32]
+            albedo: [0.65f32, 0.62f32, 0.58f32, 1.0f32]
+        })
+    }
+
+    let lamps: Vec<pe_render.Lamp> = [
+        profile_gpu_point_lamp("key", pe_math.vec3(-4.0f32, 3.6f32, 2.5f32), [1.0f32, 0.86f32, 0.70f32], 260.0f32, 20.0f32),
+        profile_gpu_point_lamp("rim", pe_math.vec3(4.2f32, 3.0f32, -2.2f32), [0.45f32, 0.72f32, 1.0f32], 210.0f32, 20.0f32),
+        profile_gpu_point_lamp("fill_l", pe_math.vec3(-7.0f32, 4.0f32, -6.0f32), [0.95f32, 0.76f32, 0.58f32], 190.0f32, 18.0f32),
+        profile_gpu_point_lamp("fill_r", pe_math.vec3(7.0f32, 4.0f32, -8.0f32), [0.65f32, 0.82f32, 1.0f32], 190.0f32, 18.0f32),
+    ]
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.32f32, 0.34f32, 0.30f32, 0.0f32)
+    .Ok(pe_render.Picture {
+        lens: pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 4.2f32, 9.5f32)
+            target: pe_math.vec3(0.0f32, 1.1f32, -4.5f32)
+            near: 0.1f32, far: 300.0f32, width, height
+        }
+        scenery: move scenery
+        models: move models
+        textures: pe_render.Textures.none()
+        lamps: move lamps
+        still: move still
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 3.2f32)
+            direct: pe_math.vec4(1.0f32, 0.95f32, 0.88f32, 1.0f32)
+            solar: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 1.0f32)
+            lunar: none, aerial: none
+            ambient_gain: 1.0f32, ambient: pe_math.vec3(0.3f32, 0.35f32, 0.45f32)
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(8u64 * 4u64 * 8u64, 0u8), table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            display: [none; 5]
+            weather: pe_math.vec4(0.0f32, 0.45f32, 0.0f32, -10.0f32)
+            fog: 0.22f32
+            land: gray, trail: gray, lake: gray
+        }
+        tier: .Standard, traces: true
+    })
+}
+
+/// The picture of a project from `engine.profile_gpu_project_json`.
+priv fn profile_gpu_picture_for_project(project_json: str, width: u32, height: u32) -> pe_render.Picture {
+    let reading = world.read_world(project_json)
+    let wp = move reading.project
+    let staged = pe_render.Staged.of(wp, pe_render.Library.none(), width, height, false, .None, false, .Some(reading.library))
+    let still = Vec.new<art.BoxProxy>()
+    for i in 0u64..staged.models.placed.len() {
+        let p = staged.models.placed[i]
+        let cols = p.place.to_cols_array()
+        let cx = cols[12u64]
+        let cy = cols[13u64]
+        let cz = cols[14u64]
+        still.push(art.BoxProxy {
+            min: [cx - 0.6f32, cy - 0.6f32, cz - 0.6f32, 0.0f32]
+            max: [cx + 0.6f32, cy + 0.6f32, cz + 0.6f32, 0.0f32]
+            albedo: [p.look.color.x, p.look.color.y, p.look.color.z, 1.0f32]
+        })
+    }
+    pe_render.Picture {
+        lens: staged.lens
+        scenery: move staged.scenery
+        terrain: move staged.terrain
+        models: move staged.models
+        textures: pe_render.Textures.none()
+        lamps: move staged.lamps
+        still: move still
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: profile_gpu_sky_from_env(wp.game.environment)
+        now: staged.now
+        tiles: staged.tiles
+        own: move staged.own
+        tier: .Standard
+        traces: true
+    }
+}
+
+priv fn profile_gpu_median(mut vals: Vec<f64>) -> f64 {
+    if vals.is_empty() { return 0.0f64 }
+    let n = vals.len()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if vals[j] < vals[i] {
+                let tmp = vals[i]
+                vals[i] = vals[j]
+                vals[j] = tmp
+            }
+        }
+    }
+    vals[n / 2u64]
+}
+
+/// Runs `profile.gpu` over the cases of `RenderToggles.dissect_cases_from` if `opts.dissect` is set, else with
+/// `opts.toggles` alone. `project_json` is the scene to draw, a small test picture without one.
+/// `on_reset(serialize_passes)` comes before each case and `on_submit` after each frame. A host with a graphics
+/// card returns the times that it measured there, any other gets the time of recording the frame.
+pub fn run_profile_gpu(
+    opts: ProfileGpuRun,
+    project_json: Option<str>,
+    device_features: u32,
+    on_reset: |bool| -> (),
+    on_submit: |mut pe_gpu_abi.GpuDevice| -> Result<ProfileGpuSubmitResult, str>,
+) -> Result<str, str> {
+    let w = std.num.clamp(opts.width, 16u32, 3840u32)
+    let h = std.num.clamp(opts.height, 16u32, 2160u32)
+    let frames = std.num.clamp(opts.frames, 1u32, 32u32)
+    let cases: Vec<(str, pe_render.RenderToggles)> = if opts.dissect {
+        pe_render.RenderToggles.dissect_cases_from(opts.toggles)
+    } else {
+        [("custom", opts.toggles)]
+    }
+    let samples = Vec.with_capacity<pe_render.GpuDissectSample>(cases.len())
+    let warmup_frames: u32 = if opts.gpu { 2u32 } else { 1u32 }
+    for ci in 0u64..cases.len() {
+        let (case_name, toggles) = cases[ci]
+        on_reset(toggles.serialize_passes)
+        let pic = match project_json {
+            .Some(text) => profile_gpu_picture_for_project(text, w, h)
+            .None => profile_gpu_test_picture(w, h)?
+        }
+        let k = pe_render.Keeper.new(w, h, 2u64 << 30u64)
+        if device_features != 0u32 { k.dev.set_features(device_features) }
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions { toggles }) {
+            .Ok(p) => move p
+            .Err(err) => return .Err("profile.gpu open (${case_name}): ${err}")
+        }
+        let w_vals = Vec.with_capacity<f64>(frames.to_u64())
+        let f_vals = Vec.with_capacity<f64>(frames.to_u64())
+        let last_dispatches = 0u64
+        let last_draws = 0u64
+        let spine_json = "{}"
+        let total_runs = frames + warmup_frames
+        for fi in 0u32..total_runs {
+            let d0 = k.dev.stream.compute_dispatches
+            let r0 = k.dev.stream.draw_calls
+            let t0 = world.profile_clock_ns()
+            let fence = match painter.next(mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false }) {
+                .Ok(f) => f
+                .Err(err) => {
+                    painter.leave(mut k)
+                    return .Err("profile.gpu draw (${case_name}): ${err}")
+                }
+            }
+            let disp = std.u32.saturating_sub(k.dev.stream.compute_dispatches, d0).to_u64()
+            let draws = std.u32.saturating_sub(k.dev.stream.draw_calls, r0).to_u64()
+            let submitted = match on_submit(mut k.dev) {
+                .Ok(res) => res
+                .Err(err) => {
+                    painter.leave(mut k)
+                    return .Err("profile.gpu submit (${case_name}): ${err}")
+                }
+            }
+            let _ = k.dev.complete_fence(fence)
+            let wall_ms = (world.profile_clock_ns() - t0).to_f64() / 1.0e6f64
+            let frame_ms = if submitted.gpu_measured && submitted.whole_ms > 0.0f64 { submitted.whole_ms } else { wall_ms }
+            let fwd_ms = if submitted.gpu_measured && submitted.forward_ms > 0.0f64 { submitted.forward_ms } else { frame_ms }
+            if fi >= warmup_frames {
+                w_vals.push(frame_ms)
+                f_vals.push(fwd_ms)
+                last_dispatches = disp
+                last_draws = draws
+            }
+            if fi + 1u32 == total_runs {
+                spine_json = painter.frame_spine_json()
+            }
+        }
+        painter.leave(mut k)
+        let f_done = k.submit(pe_gpu_abi.CommandEncoder.new()) catch {
+            e => return .Err("profile.gpu teardown (${case_name}): ${e}")
+        }
+        let _ = on_submit(mut k.dev)
+        let _ = k.dev.complete_fence(f_done)
+        let leaked = k.dev.leases.live_count()
+        let med_ms = profile_gpu_median(mut w_vals)
+        let med_fwd_ms = profile_gpu_median(mut f_vals)
+        samples.push(pe_render.GpuDissectSample {
+            case_name: case_name.clone()
+            toggles
+            ms: med_ms
+            forward_ms: med_fwd_ms
+            dispatches: last_dispatches
+            draw_calls: last_draws
+            leaked_leases: leaked
+            spine_json: move spine_json
+        })
+    }
+    let mode = if opts.dissect { "dissect" } else { "single" }
+    .Ok(pe_render.format_gpu_dissect_json([w, h], frames, mode, opts.toggles, samples.view_of()))
+}

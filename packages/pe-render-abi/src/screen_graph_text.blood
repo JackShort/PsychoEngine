@@ -1,0 +1,153 @@
+/// The text and the report of a project's screen graph, as the renderer makes them.
+/// Authoring uses the same allocation plan and source fragments as a draw.
+namespace pe_render_abi
+
+/// Where the code of a project's surfaces goes in a shader that draws them.
+pub const GRAPH_SURFACE_MARK: str = "/*OE_CUSTOM_MATERIAL_SURFACE*/"
+priv const FOLIAGE_MARK: str = "/*OE_FOLIAGE*/"
+
+/// `source` with `code` at the one place of `mark`, or how often the mark occurs instead.
+priv fn put_once(source: str, mark: str, code: str) -> Result<str, u64> {
+    let found = 0u64
+    let first = 0u64
+    let at = 0u64
+    while (try std.text.find_from(source, mark, at)) is .Ok(k) {
+        if found == 0u64 { first = k }
+        found += 1u64
+        at = k + mark.len
+    }
+    if found != 1u64 { return .Err(found) }
+    .Ok("${source[0u64..first]}${code}${source[first + mark.len..source.len]}")
+}
+
+/// The code of a project's surfaces in a shader that draws them, before anything else is linked in.
+/// `.Err` tells how often the mark occurs where it should occur once.
+pub fn link_graph_surfaces(source: str, g: world.ScreenGraph) -> Result<str, u64> {
+    if g.materials.is_empty() { return .Ok(source.clone()) }
+    let text = put_once(source, GRAPH_SURFACE_MARK, "${g.surface_calls()}\n   ${GRAPH_SURFACE_MARK}")?
+    .Ok("${g.surface_functions()}${text}")
+}
+
+/// The shader that draws the surfaces of a graph, for a check before it is saved.
+/// `.Err` names a mark that does not occur exactly once, and how often it does.
+pub fn screen_material_source(g: world.ScreenGraph) -> Result<str, (str, u64)> {
+    let linked = match link_graph_surfaces(pe_render_shaders.WGSL_MAIN, g) {
+        .Ok(text) => text
+        .Err(found) => return .Err((GRAPH_SURFACE_MARK.clone(), found))
+    }
+    let material = match put_once(linked, FOLIAGE_MARK, pe_render_shaders.WGSL_FOLIAGE) {
+        .Ok(text) => text
+        .Err(found) => return .Err((FOLIAGE_MARK.clone(), found))
+    }
+    let local = "${pe_render_shaders.WGSL_WORLD_LOCAL}\n${pe_render_shaders.WGSL_SOURCES}\n${pe_render_shaders.WGSL_TRACE_WALK}"
+    let sun = "${pe_render_shaders.WGSL_WORLD_SUN}\n${pe_render_shaders.WGSL_LIGHT}\n${pe_render_shaders.WGSL_AREA}"
+    .Ok("${pe_render_shaders.WGSL_GLOBAL}\n${local}\n${sun}\n${pe_render_shaders.WGSL_TRACE}\n${material}")
+}
+
+pub fn screen_pass_source(p: world.GraphPass, index: u64) -> str {
+    "${pe_render_shaders.WGSL_GLOBAL}\n${p.wgsl(index)}"
+}
+
+pub fn screen_allocation_json(g: world.ScreenGraph) -> str {
+    let w = std.json.Writer.new()
+    write_screen_graph_report(mut w, g, .Some(g.schedule(g.budget.width, g.budget.height)), [])
+    w.finish()
+}
+
+priv fn untimed(mut w: std.json.Writer, reason: str) {
+    w.key("timing")
+    w.begin_object()
+    w.field_null("gpuMs")
+    w.field_str("reason", reason)
+    w.end_object()
+}
+
+priv fn text_list(mut w: std.json.Writer, name: str, texts: [str]) {
+    w.key(name)
+    w.begin_array()
+    for i in 0u64..texts.len() { w.str(texts[i]) }
+    w.end_array()
+}
+
+/// The graph as JSON, with the plan that runs, or none if the picture is too large.
+pub fn write_screen_graph_report(mut w: std.json.Writer, g: world.ScreenGraph, plan: Option<world.GraphPlan>, times: [Option<(u32, f32)>]) {
+    let over = plan is .None && !g.passes.is_empty()
+    w.begin_object()
+    w.field_bool("enabled", true)
+    w.key("budget")
+    w.begin_object()
+    w.field_u64("width", g.budget.width.to_u64())
+    w.field_u64("height", g.budget.height.to_u64())
+    w.field_u64("bytes", g.budget.bytes)
+    w.field_u64("operationsPerPixel", g.budget.operations_per_pixel.to_u64())
+    w.end_object()
+    w.key("stages")
+    w.begin_array()
+    for m in g.materials {
+        w.begin_object()
+        w.field_str("id", m.id)
+        w.field_str("stage", "material")
+        text_list(mut w, "targets", m.entities.view_of())
+        w.field_bool("terrain", m.terrain)
+        untimed(mut w, "Included in forward lighting")
+        w.end_object()
+    }
+    for i in 0u64..g.passes.len() {
+        let p: view world.GraphPass = g.passes[i]
+        w.begin_object()
+        w.field_str("id", p.id)
+        w.field_str("stage", p.stage.name())
+        text_list(mut w, "inputs", p.inputs.view_of())
+        w.field_str("output", p.output)
+        if !over && i < times.len() && times[i] is .Some((frame, ms)) {
+            w.key("timing")
+            w.begin_object()
+            w.field_u64("frame", frame.to_u64())
+            w.field_f64("gpuMs", ms.to_f64())
+            w.field_str("source", "timestamp-query")
+            w.end_object()
+        } else {
+            untimed(mut w, if over { "Screen pass exceeds declared dimensions" } else { "Timestamp query unavailable, below resolution, or awaiting a completed batch" })
+        }
+        w.field_bool("executing", !over)
+        w.end_object()
+    }
+    w.end_array()
+    if plan is .Some(p) {
+        w.key("allocationPlan")
+        w.begin_object()
+        w.key("resources")
+        w.begin_array()
+        for r in p.resources {
+            w.begin_object()
+            w.field_str("logical", r.logical)
+            w.field_u64("physical", r.physical.to_u64())
+            w.field_u64("writer", r.writer.to_u64())
+            w.key("readers")
+            w.begin_array()
+            for x in r.readers { w.u64(x.to_u64()) }
+            w.end_array()
+            w.field_u64("lastUse", r.last_use.to_u64())
+            w.key("extent")
+            w.begin_array()
+            w.u64(p.width.to_u64())
+            w.u64(p.height.to_u64())
+            w.end_array()
+            w.field_u64("bytes", p.bytes)
+            w.field_str("format", "rgba16float")
+            w.field_u64("samples", 1u64)
+            w.end_object()
+        }
+        w.end_array()
+        text_list(mut w, "order", [x.id.clone() for x in g.passes].view_of())
+        w.field_u64("physicalCount", p.physical_count.to_u64())
+        w.field_u64("logicalBytes", p.logical_bytes)
+        w.field_u64("physicalBytes", p.physical_bytes)
+        w.field_u64("savedBytes", p.logical_bytes - p.physical_bytes)
+        w.field_bool("dedicated", g.dedicated)
+        w.end_object()
+    } else { w.field_null("allocationPlan") }
+    w.field_bool("overBudget", over)
+    w.field_u64("scratchBytes", match plan { .Some(p) => p.physical_bytes, .None => 0u64 })
+    w.end_object()
+}
